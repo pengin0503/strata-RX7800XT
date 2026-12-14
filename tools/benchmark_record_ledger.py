@@ -1,25 +1,10 @@
 #!/usr/bin/env python3
 """Benchmark Record Schema v1.4.0 Unified Ledger & Cross-Gate Auditor.
 
-Stdlib-only Python 3 CLI and library that:
-  - Ingests JSON records produced by:
-      * track1_ab_evaluator.py          (kind: track1_ab)
-      * rocpd_compact_summarizer.py     (kind: rocpd)
-      * m9_ja_lora_6axis_eval.py        (kind: m9_lora)
-      * bilingual_needle_512k_suite.py  (kind: needle_512k)
-  - Appends validated entries into a deterministic JSONL ledger with SHA-256
-    deduplication and UTC timestamps.
-  - Cross-audits a run bundle against v1.4.0 hard gates:
-      * cumulative delta-KLD <= 0.01
-      * strict 0-SSD (pswpin/pswpout/pgmajfault == 0, STRATA_DRIVE_TEMP unset)
-      * STRATA_HC_Q8=0 and STRATA_KV_FP8=0
-      * M9 >= 100 tok/s & no-stacking invariant
-      * Needle 3/3 PASS
-      * rocpd RDNA 3 AUTO zero-read trap (profile_standard / STABLE_STD -> BLOCKED)
-  - Computes power efficiency comparison (tok/J and JPY/1M tok @ 31.0 JPY/kWh)
-    against baseline.
-  - Emits compact JSON strictly <= 1600 chars or a Markdown ledger table
-    (`render-md`), plus `--smoke` / `--dry-run` self-check mode.
+Stdlib-only Python 3 CLI and library for ingesting, deduplicating (SHA-256),
+cross-auditing (KLD, 0-SSD, HC_Q8=0, KV_FP8=0, M9 >= 100 tok/s & no-stacking,
+Needle 3/3 PASS, rocpd zero-read trap), power efficiency comparison, and
+compact JSON / Markdown rendering.
 """
 
 from __future__ import annotations
@@ -50,6 +35,18 @@ KIND_NEEDLE = "needle_512k"
 VALID_KINDS = (KIND_TRACK1, KIND_ROCPD, KIND_M9, KIND_NEEDLE)
 VALID_VERDICTS = ("ACCEPT", "REJECT", "DEAD_END", "BLOCKED")
 
+_ADAPTER_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_ROCPD_ZERO_READ_RE = re.compile(r"zero[-_]read|profile_standard|stable_std", re.IGNORECASE)
+_ROCPD_REQUIRED_METRICS = (
+    "L2_hit_rate_pct", "effective_bw_gbs", "bw_util_pct",
+    "total_hip_launches_per_tok", "host_dispatch_gap_pct", "hip_sync_stall_ms",
+)
+_VMSTAT_ZERO_SSD_KEYS = (
+    ("pswpin", "pswpin_delta"),
+    ("pswpout", "pswpout_delta"),
+    ("pgmajfault", "pgmajfault_delta"),
+)
+
 
 def _utc_now_iso() -> str:
     return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -57,6 +54,14 @@ def _utc_now_iso() -> str:
 
 def _canonical_json(obj: Any) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def _dump_compact_ascii(obj: Any) -> str:
+    return json.dumps(obj, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+
+
+def _as_dict(val: Any) -> Dict[str, Any]:
+    return val if isinstance(val, dict) else {}
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -87,8 +92,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 def compute_record_sha256(kind: str, record: Dict[str, Any]) -> str:
     """Compute a deterministic SHA-256 digest over (kind, canonical JSON record)."""
-    payload = {"kind": kind, "record": record}
-    return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
+    return hashlib.sha256(_canonical_json({"kind": kind, "record": record}).encode("utf-8")).hexdigest()
 
 
 def _as_int_zero(value: Any) -> bool:
@@ -126,17 +130,16 @@ def _safe_int(val: Any) -> Optional[int]:
         return int(val) if (math.isfinite(val) and val.is_integer()) else None
     if isinstance(val, str):
         s = val.strip()
-        if not s:
-            return None
-        try:
-            return int(s)
-        except ValueError:
-            return None
+        if s:
+            try:
+                return int(s)
+            except ValueError:
+                return None
     return None
 
 
 def _normalize_adapter_name(name: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "", name.strip().lower())
+    return _ADAPTER_NON_ALNUM_RE.sub("", name.strip().lower())
 
 
 def compute_efficiency(
@@ -145,18 +148,28 @@ def compute_efficiency(
     jpy_per_kwh: float = ELECTRICITY_JPY_PER_KWH,
 ) -> Dict[str, Optional[float]]:
     """Compute tok/J and JPY per 1M tokens at the configured electricity rate."""
-    tps = _safe_float(tok_per_s)
-    watts = _safe_float(avg_power_w)
-    rate = _safe_float(jpy_per_kwh)
+    tps, watts, rate = _safe_float(tok_per_s), _safe_float(avg_power_w), _safe_float(jpy_per_kwh)
     if tps is None or watts is None or tps <= 0.0 or watts <= 0.0:
         return {"tok_j": None, "jpy_per_1m_tok": None}
     tok_j = tps / watts
     # 1 kWh = 3.6e6 J -> JPY per 1M tok = (1e6 / tok_j) / 3.6e6 * jpy_per_kwh
-    jpy_per_1m_tok = ((rate / 3.6) / tok_j) if (rate is not None and rate >= 0.0) else None
-    return {
-        "tok_j": round(tok_j, 4),
-        "jpy_per_1m_tok": round(jpy_per_1m_tok, 2) if jpy_per_1m_tok is not None else None,
-    }
+    jpy_val = round((rate / 3.6) / tok_j, 2) if (rate is not None and rate >= 0.0) else None
+    return {"tok_j": round(tok_j, 4), "jpy_per_1m_tok": jpy_val}
+
+
+def _resolve_eff(
+    tok_s: Optional[float],
+    power_w: Optional[float],
+    fallback_tok_j: Optional[float],
+    jpy_per_kwh: float,
+    rate: Optional[float],
+) -> Dict[str, Optional[float]]:
+    eff = compute_efficiency(tok_s, power_w, jpy_per_kwh=jpy_per_kwh)
+    raw_tj = _safe_float(fallback_tok_j)
+    if eff["tok_j"] is None and raw_tj is not None and raw_tj > 0.0:
+        jpy_val = round((rate / 3.6) / raw_tj, 2) if (rate is not None and rate >= 0.0) else None
+        return {"tok_j": round(raw_tj, 4), "jpy_per_1m_tok": jpy_val}
+    return eff
 
 
 def compare_power_efficiency(
@@ -171,29 +184,19 @@ def compare_power_efficiency(
 ) -> Dict[str, Any]:
     """Compute candidate vs baseline power efficiency (tok/J and JPY/1M tok)."""
     rate = _safe_float(jpy_per_kwh)
-    cand_eff = compute_efficiency(cand_tok_s, cand_power_w, jpy_per_kwh=jpy_per_kwh)
-    cand_tj_raw = _safe_float(cand_tok_j)
-    if cand_eff["tok_j"] is None and cand_tj_raw is not None and cand_tj_raw > 0.0:
-        tj = round(cand_tj_raw, 4)
-        jpy_val = round((rate / 3.6) / cand_tj_raw, 2) if (rate is not None and rate >= 0.0) else None
-        cand_eff = {"tok_j": tj, "jpy_per_1m_tok": jpy_val}
+    cand_eff = _resolve_eff(cand_tok_s, cand_power_w, cand_tok_j, jpy_per_kwh, rate)
+    base_eff = _resolve_eff(base_tok_s, base_power_w, base_tok_j, jpy_per_kwh, rate)
 
-    base_eff = compute_efficiency(base_tok_s, base_power_w, jpy_per_kwh=jpy_per_kwh)
-    base_tj_raw = _safe_float(base_tok_j)
-    if base_eff["tok_j"] is None and base_tj_raw is not None and base_tj_raw > 0.0:
-        btj = round(base_tj_raw, 4)
-        bjpy_val = round((rate / 3.6) / base_tj_raw, 2) if (rate is not None and rate >= 0.0) else None
-        base_eff = {"tok_j": btj, "jpy_per_1m_tok": bjpy_val}
-
-    tok_j_delta_pct: Optional[float] = None
-    jpy_1m_delta: Optional[float] = None
-    if cand_eff["tok_j"] is not None and base_eff["tok_j"] is not None and base_eff["tok_j"] > 0.0:
-        tok_j_delta_pct = round(
-            100.0 * (cand_eff["tok_j"] - base_eff["tok_j"]) / base_eff["tok_j"], 2
-        )
-    if cand_eff["jpy_per_1m_tok"] is not None and base_eff["jpy_per_1m_tok"] is not None:
-        jpy_1m_delta = round(cand_eff["jpy_per_1m_tok"] - base_eff["jpy_per_1m_tok"], 2)
-
+    tok_j_delta_pct = (
+        round(100.0 * (cand_eff["tok_j"] - base_eff["tok_j"]) / base_eff["tok_j"], 2)
+        if cand_eff["tok_j"] is not None and base_eff["tok_j"] is not None and base_eff["tok_j"] > 0.0
+        else None
+    )
+    jpy_1m_delta = (
+        round(cand_eff["jpy_per_1m_tok"] - base_eff["jpy_per_1m_tok"], 2)
+        if cand_eff["jpy_per_1m_tok"] is not None and base_eff["jpy_per_1m_tok"] is not None
+        else None
+    )
     return {
         "jpy_kwh": rate,
         "tok_j": cand_eff["tok_j"],
@@ -209,50 +212,31 @@ def detect_record_kind(record: Dict[str, Any]) -> str:
     """Auto-detect producer kind for a benchmark JSON record."""
     if not isinstance(record, dict):
         raise ValueError("Record must be a JSON object.")
+    metrics = record.get("metrics")
+    gates = record.get("gates")
 
-    # 1. m9_ja_lora_6axis_eval.py
     if (
         str(record.get("spec", "")).startswith("m9_ja_lora")
-        or (
-            "adapter" in record
-            and isinstance(record.get("gates"), dict)
-            and "tok_s_ge_100" in record["gates"]
-        )
-        or (
-            isinstance(record.get("metrics"), dict)
-            and "leakage_per_1k_ja_chars" in record["metrics"]
-        )
+        or ("adapter" in record and isinstance(gates, dict) and "tok_s_ge_100" in gates)
+        or (isinstance(metrics, dict) and "leakage_per_1k_ja_chars" in metrics)
     ):
         return KIND_M9
 
-    # 2. rocpd_compact_summarizer.py
     if (
         record.get("overhead_tier") == "tier1_on_demand_diagnostic"
         or "top3_kernels" in record
         or "zero_read_trap" in record
-        or (
-            isinstance(record.get("metrics"), dict)
-            and "L2_hit_rate_pct" in record["metrics"]
-        )
+        or (isinstance(metrics, dict) and "L2_hit_rate_pct" in metrics)
     ):
         return KIND_ROCPD
 
-    # 3. bilingual_needle_512k_suite.py
-    if (
-        "needles" in record
-        and "verification" in record
-        and ("ctx_tokens_target" in record or "needle_depths" in record)
-    ):
+    if "needles" in record and "verification" in record and ("ctx_tokens_target" in record or "needle_depths" in record):
         return KIND_NEEDLE
 
-    # 4. track1_ab_evaluator.py (evaluated single arm, evaluated suite, or raw arm)
     if (
         record.get("track") == "track1"
         or (record.get("schema") == SCHEMA_NAME and ("arms" in record or "gates" in record))
-        or (
-            "arm" in record
-            and any(k in record for k in ("delta_kld", "vmstat", "needle_256k_q4_0", "env"))
-        )
+        or ("arm" in record and any(k in record for k in ("delta_kld", "vmstat", "needle_256k_q4_0", "env")))
     ):
         return KIND_TRACK1
 
@@ -263,7 +247,6 @@ def validate_record(record: Dict[str, Any], kind: Optional[str] = None) -> str:
     """Validate minimal structural invariants for the record and return its kind."""
     if not isinstance(record, dict):
         raise ValueError("Record must be a JSON object.")
-
     resolved = kind or detect_record_kind(record)
     if resolved not in VALID_KINDS:
         raise ValueError(f"Unsupported record kind '{resolved}'; expected one of {VALID_KINDS}.")
@@ -271,9 +254,7 @@ def validate_record(record: Dict[str, Any], kind: Optional[str] = None) -> str:
     if resolved == KIND_TRACK1:
         has_suite = isinstance(record.get("arms"), list)
         has_eval = isinstance(record.get("gates"), dict) and isinstance(record.get("metrics"), dict)
-        has_raw = "arm" in record and any(
-            k in record for k in ("delta_kld", "vmstat", "env", "needle_256k_q4_0")
-        )
+        has_raw = "arm" in record and any(k in record for k in ("delta_kld", "vmstat", "env", "needle_256k_q4_0"))
         if not (has_suite or has_eval or has_raw):
             raise ValueError("Invalid track1_ab record: missing arms, gates/metrics, or raw arm fields.")
     elif resolved == KIND_ROCPD:
@@ -294,6 +275,23 @@ def validate_record(record: Dict[str, Any], kind: Optional[str] = None) -> str:
     return resolved
 
 
+def _rocpd_incomplete(record: Dict[str, Any]) -> bool:
+    if record.get("status") == "UNMEASURED":
+        return True
+    if "trace" not in record:
+        return False  # legacy summary
+    metrics = _as_dict(record.get("metrics"))
+    return record.get("status") != "MEASURED" or any(_safe_float(metrics.get(k)) is None for k in _ROCPD_REQUIRED_METRICS)
+
+
+def _is_rocpd_zero_read(record: Dict[str, Any]) -> bool:
+    """Detect RDNA 3 AUTO zero-read trap flag or profile_standard/STABLE_STD warning."""
+    if bool(record.get("zero_read_trap", False)):
+        return True
+    warnings = record.get("warnings")
+    return isinstance(warnings, list) and any(_ROCPD_ZERO_READ_RE.search(str(w)) for w in warnings)
+
+
 def _extract_entry_summary(kind: str, record: Dict[str, Any]) -> Dict[str, Any]:
     """Build a compact summary dict for ledger storage and Markdown rendering."""
     if kind == KIND_TRACK1:
@@ -303,36 +301,32 @@ def _extract_entry_summary(kind: str, record: Dict[str, Any]) -> Dict[str, Any]:
                 "verdict": record.get("verdict", "UNKNOWN"),
                 "arms": len(arms),
                 "max_dkld": max(
-                    (
-                        dk
-                        for a in arms
-                        if isinstance(a, dict) and (dk := _safe_float(a.get("dkld"))) is not None
-                    ),
+                    (dk for a in arms if isinstance(a, dict) and (dk := _safe_float(a.get("dkld"))) is not None),
                     default=None,
                 ),
             }
-        metrics = record.get("metrics") or {}
+        m = _as_dict(record.get("metrics"))
         return {
             "arm": record.get("arm", "unknown"),
             "verdict": record.get("verdict", "RAW"),
-            "dkld": metrics.get("delta_kld", record.get("delta_kld")),
-            "tok_s": metrics.get("tok_s", record.get("tok_per_s")),
-            "tok_j": metrics.get("tok_j"),
-            "needle": metrics.get("needle"),
+            "dkld": m.get("delta_kld", record.get("delta_kld")),
+            "tok_s": m.get("tok_s", record.get("tok_per_s")),
+            "tok_j": m.get("tok_j"),
+            "needle": m.get("needle"),
         }
 
     if kind == KIND_ROCPD:
-        m = record.get("metrics") or {}
+        m = _as_dict(record.get("metrics"))
+        zero_read = _is_rocpd_zero_read(record)
         return {
-            "verdict": ("BLOCKED" if _is_rocpd_zero_read(record) else
-                        "UNMEASURED" if _rocpd_incomplete(record) else "OK"),
+            "verdict": ("BLOCKED" if zero_read else "UNMEASURED" if _rocpd_incomplete(record) else "OK"),
             "l2_hit_pct": m.get("L2_hit_rate_pct"),
             "bw_gbs": m.get("effective_bw_gbs"),
-            "zero_read_trap": bool(_is_rocpd_zero_read(record)),
+            "zero_read_trap": bool(zero_read),
         }
 
     if kind == KIND_M9:
-        m = record.get("metrics") or {}
+        m = _as_dict(record.get("metrics"))
         return {
             "adapter": record.get("adapter", "unknown"),
             "verdict": record.get("verdict", "UNKNOWN"),
@@ -343,7 +337,7 @@ def _extract_entry_summary(kind: str, record: Dict[str, Any]) -> Dict[str, Any]:
         }
 
     if kind == KIND_NEEDLE:
-        v = record.get("verification") or {}
+        v = _as_dict(record.get("verification"))
         return {
             "verdict": v.get("status", "UNKNOWN"),
             "ctx": record.get("ctx_tokens_target"),
@@ -404,15 +398,9 @@ def ingest_record(
     for row in existing:
         if row.get("sha256") == digest:
             return {
-                "schema": SCHEMA_NAME,
-                "schema_version": SCHEMA_VERSION,
-                "action": "ingest",
-                "appended": False,
-                "duplicate": True,
-                "kind": resolved_kind,
-                "run_id": row.get("run_id"),
-                "sha256": digest,
-                "ledger_entries": len(existing),
+                "schema": SCHEMA_NAME, "schema_version": SCHEMA_VERSION, "action": "ingest",
+                "appended": False, "duplicate": True, "kind": resolved_kind,
+                "run_id": row.get("run_id"), "sha256": digest, "ledger_entries": len(existing),
             }
 
     entry: Dict[str, Any] = {
@@ -425,7 +413,6 @@ def ingest_record(
         "summary": _extract_entry_summary(resolved_kind, record),
         "record": record,
     }
-
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as fh:
         fh.write(_canonical_json(entry) + "\n")
@@ -433,47 +420,10 @@ def ingest_record(
         os.fsync(fh.fileno())
 
     return {
-        "schema": SCHEMA_NAME,
-        "schema_version": SCHEMA_VERSION,
-        "action": "ingest",
-        "appended": True,
-        "duplicate": False,
-        "kind": resolved_kind,
-        "run_id": entry["run_id"],
-        "sha256": digest,
-        "ledger_entries": len(existing) + 1,
+        "schema": SCHEMA_NAME, "schema_version": SCHEMA_VERSION, "action": "ingest",
+        "appended": True, "duplicate": False, "kind": resolved_kind,
+        "run_id": entry["run_id"], "sha256": digest, "ledger_entries": len(existing) + 1,
     }
-
-
-def _rocpd_incomplete(record: Dict[str, Any]) -> bool:
-    if record.get("status") == "UNMEASURED":
-        return True
-    if "trace" not in record:
-        return False  # legacy summary
-    metrics = record.get("metrics") or {}
-    return record.get("status") != "MEASURED" or any(
-        _safe_float(metrics.get(name)) is None for name in (
-            "L2_hit_rate_pct", "effective_bw_gbs", "bw_util_pct",
-            "total_hip_launches_per_tok", "host_dispatch_gap_pct", "hip_sync_stall_ms",
-        )
-    )
-
-
-def _is_rocpd_zero_read(record: Dict[str, Any]) -> bool:
-    """Detect RDNA 3 AUTO zero-read trap flag or profile_standard/STABLE_STD warning."""
-    if bool(record.get("zero_read_trap", False)):
-        return True
-    warnings = record.get("warnings") or []
-    for w in warnings:
-        low = str(w).lower()
-        if (
-            "zero-read" in low
-            or "zero_read" in low
-            or "profile_standard" in low
-            or "stable_std" in low
-        ):
-            return True
-    return False
 
 
 def _audit_track1_record(
@@ -485,16 +435,8 @@ def _audit_track1_record(
     dead_end_reasons: List[str],
     gate_flags: Dict[str, bool],
 ) -> Tuple[Optional[float], Optional[float], Optional[float], Optional[float], Optional[float], Optional[float]]:
-    """Audit a Track 1 record (raw, evaluated single-arm, or evaluated suite).
-
-    Returns (cand_tok_s, cand_power_w, cand_tok_j, base_tok_s, base_power_w, base_tok_j).
-    """
-    cand_tok_s: Optional[float] = None
-    cand_power_w: Optional[float] = None
-    cand_tok_j: Optional[float] = None
-    base_tok_s: Optional[float] = None
-    base_power_w: Optional[float] = None
-    base_tok_j: Optional[float] = None
+    """Audit a Track 1 record (raw, evaluated single-arm, or evaluated suite)."""
+    cand_tok_s = cand_power_w = cand_tok_j = base_tok_s = base_power_w = base_tok_j = None
 
     # Case A: Evaluated suite from track1_ab_evaluator.py
     if isinstance(record.get("arms"), list):
@@ -518,10 +460,9 @@ def _audit_track1_record(
             needle_str = arm.get("needle")
             if needle_str is not None and str(needle_str) != "3/3":
                 gate_flags["needle_ok"] = False
-                if str(needle_str).lower() == "n/a":
-                    block_reasons.append(f"{arm_name}:needle_na")
-                else:
-                    reject_reasons.append(f"{arm_name}:needle={needle_str}")
+                (block_reasons if str(needle_str).lower() == "n/a" else reject_reasons).append(
+                    f"{arm_name}:needle_na" if str(needle_str).lower() == "n/a" else f"{arm_name}:needle={needle_str}"
+                )
 
             if arm_verdict == "REJECT":
                 reject_reasons.append(f"{arm_name}:track1_reject")
@@ -530,32 +471,26 @@ def _audit_track1_record(
             elif arm_verdict == "DEAD_END":
                 dead_end_reasons.append(f"{arm_name}:track1_dead_end")
 
-            is_base = "arm0" in arm_name.lower() or "baseline" in arm_name.lower()
-            if is_base:
-                base_tok_s = _safe_float(arm.get("tok_s"))
-                base_tok_j = _safe_float(arm.get("tok_j"))
-            else:
-                ts = _safe_float(arm.get("tok_s"))
-                tj = _safe_float(arm.get("tok_j"))
-                if ts is not None and (cand_tok_s is None or ts > cand_tok_s):
-                    cand_tok_s = ts
-                    cand_tok_j = tj
+            low_name = arm_name.lower()
+            ts, tj = _safe_float(arm.get("tok_s")), _safe_float(arm.get("tok_j"))
+            if "arm0" in low_name or "baseline" in low_name:
+                base_tok_s, base_tok_j = ts, tj
+            elif ts is not None and (cand_tok_s is None or ts > cand_tok_s):
+                cand_tok_s, cand_tok_j = ts, tj
 
         suite_verdict = str(record.get("verdict", "")).upper()
-        if suite_verdict == "REJECT" and not reject_reasons:
-            reject_reasons.append("track1_suite_reject")
-        elif suite_verdict == "BLOCKED" and not block_reasons:
-            block_reasons.append("track1_suite_blocked")
-        elif suite_verdict == "DEAD_END" and not dead_end_reasons:
-            dead_end_reasons.append("track1_suite_dead_end")
-
+        for v_name, bucket, tag in (
+            ("REJECT", reject_reasons, "track1_suite_reject"),
+            ("BLOCKED", block_reasons, "track1_suite_blocked"),
+            ("DEAD_END", dead_end_reasons, "track1_suite_dead_end"),
+        ):
+            if suite_verdict == v_name and not bucket:
+                bucket.append(tag)
         return cand_tok_s, cand_power_w, cand_tok_j, base_tok_s, base_power_w, base_tok_j
 
     # Case B: Evaluated single-arm output from track1_ab_evaluator.py
     if isinstance(record.get("gates"), dict) and isinstance(record.get("metrics"), dict):
-        gates = record["gates"]
-        metrics = record["metrics"]
-
+        gates, metrics = record["gates"], record["metrics"]
         dkld = _safe_float(metrics.get("delta_kld"))
         if dkld is None:
             gate_flags["kld_ok"] = False
@@ -564,50 +499,43 @@ def _audit_track1_record(
             gate_flags["kld_ok"] = False
             reject_reasons.append(f"delta_kld={dkld:.5f}>{max_delta_kld}")
 
-        if gates.get("hard_locks_ok") is False:
-            gate_flags["hard_locks_ok"] = False
-            reject_reasons.append("hard_locks_failed")
-        if gates.get("zero_ssd_ok") is False:
-            gate_flags["zero_ssd_ok"] = False
-            reject_reasons.append("zero_ssd_failed")
-        if gates.get("needle_256k_q4_0_ok") is False:
-            gate_flags["needle_ok"] = False
-            reject_reasons.append("track1_needle_failed")
+        for g_key, flag_key, reason in (
+            ("hard_locks_ok", "hard_locks_ok", "hard_locks_failed"),
+            ("zero_ssd_ok", "zero_ssd_ok", "zero_ssd_failed"),
+            ("needle_256k_q4_0_ok", "needle_ok", "track1_needle_failed"),
+        ):
+            if gates.get(g_key) is False:
+                gate_flags[flag_key] = False
+                reject_reasons.append(reason)
 
         verdict = str(record.get("verdict", "")).upper()
-        if verdict == "REJECT" and not reject_reasons:
-            reject_reasons.extend(str(r) for r in (record.get("reasons") or ["track1_reject"]))
-        elif verdict == "BLOCKED" and not block_reasons:
-            block_reasons.extend(str(r) for r in (record.get("reasons") or ["track1_blocked"]))
-        elif verdict == "DEAD_END" and not dead_end_reasons:
-            dead_end_reasons.extend(str(r) for r in (record.get("reasons") or ["track1_dead_end"]))
+        for v_name, bucket, default_tag in (
+            ("REJECT", reject_reasons, "track1_reject"),
+            ("BLOCKED", block_reasons, "track1_blocked"),
+            ("DEAD_END", dead_end_reasons, "track1_dead_end"),
+        ):
+            if verdict == v_name and not bucket:
+                bucket.extend(str(r) for r in (record.get("reasons") or [default_tag]))
 
-        cand_tok_s = _safe_float(metrics.get("tok_s"))
-        cand_power_w = _safe_float(metrics.get("avg_w"))
-        cand_tok_j = _safe_float(metrics.get("tok_j"))
-        return cand_tok_s, cand_power_w, cand_tok_j, base_tok_s, base_power_w, base_tok_j
+        return (
+            _safe_float(metrics.get("tok_s")),
+            _safe_float(metrics.get("avg_w")),
+            _safe_float(metrics.get("tok_j")),
+            base_tok_s, base_power_w, base_tok_j,
+        )
 
     # Case C: Raw Track 1 arm record
-    env = record.get("env") or {}
-    vmstat = record.get("vmstat") or {}
-    ref = record.get("reference") or {}
-
-    if not _as_int_zero(env.get("STRATA_HC_Q8")):
-        gate_flags["hard_locks_ok"] = False
-        reject_reasons.append("STRATA_HC_Q8_not_0")
-    if not _as_int_zero(env.get("STRATA_KV_FP8")):
-        gate_flags["hard_locks_ok"] = False
-        reject_reasons.append("STRATA_KV_FP8_not_0")
+    env, vmstat, ref = _as_dict(record.get("env")), _as_dict(record.get("vmstat")), _as_dict(record.get("reference"))
+    for env_key, reason in (("STRATA_HC_Q8", "STRATA_HC_Q8_not_0"), ("STRATA_KV_FP8", "STRATA_KV_FP8_not_0")):
+        if not _as_int_zero(env.get(env_key)):
+            gate_flags["hard_locks_ok"] = False
+            reject_reasons.append(reason)
     if not _is_env_unset(env, "STRATA_DRIVE_TEMP"):
         gate_flags["hard_locks_ok"] = False
         gate_flags["zero_ssd_ok"] = False
         reject_reasons.append("STRATA_DRIVE_TEMP_must_be_unset")
 
-    for short_name, delta_name in (
-        ("pswpin", "pswpin_delta"),
-        ("pswpout", "pswpout_delta"),
-        ("pgmajfault", "pgmajfault_delta"),
-    ):
+    for short_name, delta_name in _VMSTAT_ZERO_SSD_KEYS:
         val = vmstat.get(delta_name, vmstat.get(short_name, record.get(delta_name, record.get(short_name))))
         if val is None:
             gate_flags["zero_ssd_ok"] = False
@@ -618,11 +546,9 @@ def _audit_track1_record(
 
     dkld = _safe_float(record.get("delta_kld"))
     if dkld is None:
-        c_kld = _safe_float(record.get("candidate_kld"))
-        r_kld = _safe_float(record.get("reference_kld"))
-        if c_kld is not None and r_kld is not None:
-            diff = c_kld - r_kld
-            dkld = diff if math.isfinite(diff) else None
+        c_kld, r_kld = _safe_float(record.get("candidate_kld")), _safe_float(record.get("reference_kld"))
+        if c_kld is not None and r_kld is not None and math.isfinite(c_kld - r_kld):
+            dkld = c_kld - r_kld
     if dkld is None:
         gate_flags["kld_ok"] = False
         block_reasons.append("missing_delta_kld")
@@ -632,10 +558,8 @@ def _audit_track1_record(
 
     needle = record.get("needle_256k_q4_0")
     if isinstance(needle, dict):
-        raw_pass = needle.get("passed")
-        raw_tot = needle.get("total")
-        n_pass = _safe_int(raw_pass)
-        n_tot = _safe_int(raw_tot)
+        raw_pass, raw_tot = needle.get("passed"), needle.get("total")
+        n_pass, n_tot = _safe_int(raw_pass), _safe_int(raw_tot)
         if raw_pass is None or raw_tot is None:
             gate_flags["needle_ok"] = False
             block_reasons.append("incomplete_track1_needle")
@@ -646,11 +570,14 @@ def _audit_track1_record(
             gate_flags["needle_ok"] = False
             reject_reasons.append(f"track1_needle={n_pass}/{n_tot}")
 
-    cand_tok_s = _safe_float(record.get("tok_per_s"))
-    cand_power_w = _safe_float(record.get("avg_power_w"))
-    base_tok_s = _safe_float(ref.get("tok_per_s", record.get("baseline_tok_per_s")))
-    base_power_w = _safe_float(ref.get("avg_power_w", record.get("baseline_avg_power_w")))
-    return cand_tok_s, cand_power_w, cand_tok_j, base_tok_s, base_power_w, base_tok_j
+    return (
+        _safe_float(record.get("tok_per_s")),
+        _safe_float(record.get("avg_power_w")),
+        cand_tok_j,
+        _safe_float(ref.get("tok_per_s", record.get("baseline_tok_per_s"))),
+        _safe_float(ref.get("avg_power_w", record.get("baseline_avg_power_w"))),
+        base_tok_j,
+    )
 
 
 def audit_bundle(
@@ -667,38 +594,26 @@ def audit_bundle(
     """Cross-audit a bundle of (kind, record) tuples against v1.4.0 hard gates."""
     if not (math.isfinite(max_delta_kld) and math.isfinite(m9_min_tok_s)):
         raise ValueError("max_delta_kld and m9_min_tok_s must be finite")
-    reject_reasons: List[str] = []
-    block_reasons: List[str] = []
-    dead_end_reasons: List[str] = []
 
     gate_flags: Dict[str, bool] = {
-        "kld_ok": True,
-        "hard_locks_ok": True,
-        "zero_ssd_ok": True,
-        "m9_ok": True,
-        "needle_ok": True,
-        "rocpd_ok": True,
+        "kld_ok": True, "hard_locks_ok": True, "zero_ssd_ok": True,
+        "m9_ok": True, "needle_ok": True, "rocpd_ok": True,
     }
-
     if not items:
         return {
-            "schema": SCHEMA_NAME,
-            "schema_version": SCHEMA_VERSION,
-            "run_id": run_id,
-            "verdict": "BLOCKED",
-            "reasons": ["empty_bundle"],
-            "gates": {k: False for k in gate_flags},
-            "kinds": [],
+            "schema": SCHEMA_NAME, "schema_version": SCHEMA_VERSION, "run_id": run_id,
+            "verdict": "BLOCKED", "reasons": ["empty_bundle"],
+            "gates": {k: False for k in gate_flags}, "kinds": [],
             "power": compare_power_efficiency(None, None, baseline_tok_s, baseline_power_w, jpy_per_kwh=jpy_per_kwh),
         }
 
+    reject_reasons: List[str] = []
+    block_reasons: List[str] = []
+    dead_end_reasons: List[str] = []
     kinds_seen: List[str] = []
-    cand_tok_s: Optional[float] = None
-    cand_power_w: Optional[float] = None
-    cand_tok_j: Optional[float] = None
+    cand_tok_s = cand_power_w = cand_tok_j = inferred_base_tok_j = None
     inferred_base_tok_s = _safe_float(baseline_tok_s)
     inferred_base_power_w = _safe_float(baseline_power_w)
-    inferred_base_tok_j: Optional[float] = None
 
     for raw_kind, record in items:
         kind = validate_record(record, kind=raw_kind)
@@ -707,12 +622,8 @@ def audit_bundle(
 
         if kind == KIND_TRACK1:
             cts, cpw, ctj, bts, bpw, btj = _audit_track1_record(
-                record,
-                max_delta_kld=max_delta_kld,
-                reject_reasons=reject_reasons,
-                block_reasons=block_reasons,
-                dead_end_reasons=dead_end_reasons,
-                gate_flags=gate_flags,
+                record, max_delta_kld=max_delta_kld, reject_reasons=reject_reasons,
+                block_reasons=block_reasons, dead_end_reasons=dead_end_reasons, gate_flags=gate_flags,
             )
             if cts is not None:
                 cand_tok_s = cts
@@ -728,16 +639,12 @@ def audit_bundle(
                 inferred_base_tok_j = btj
 
         elif kind == KIND_M9:
-            metrics = record.get("metrics") or {}
-            gates = record.get("gates") or {}
+            metrics, gates = _as_dict(record.get("metrics")), _as_dict(record.get("gates"))
             tok_s = _safe_float(metrics.get("throughput_tok_s"))
             no_stack = gates.get("no_stacking_ok")
-
-            # Also double-check explicit adapters list if provided
             adapters = record.get("adapters")
             if isinstance(adapters, list):
-                cleaned = [_normalize_adapter_name(str(a)) for a in adapters if str(a).strip()]
-                if len(set(cleaned)) > 1:
+                if len({_normalize_adapter_name(str(a)) for a in adapters if str(a).strip()}) > 1:
                     no_stack = False
 
             if tok_s is None:
@@ -754,19 +661,15 @@ def audit_bundle(
             if str(record.get("verdict", "")).upper() != "KEEP_ENABLED":
                 gate_flags["m9_ok"] = False
                 fr = record.get("fail_reasons") or ["m9_fallback"]
-                tag = f"m9:{fr[0]}"
-                if tag not in reject_reasons:
-                    reject_reasons.append(tag)
+                reject_reasons.append(f"m9:{fr[0]}")
 
             if cand_tok_s is None and tok_s is not None:
                 cand_tok_s = tok_s
 
         elif kind == KIND_NEEDLE:
-            ver = record.get("verification") or {}
-            raw_passed = ver.get("passed")
-            raw_total = ver.get("total")
-            passed = _safe_int(raw_passed)
-            total = _safe_int(raw_total)
+            ver = _as_dict(record.get("verification"))
+            raw_passed, raw_total = ver.get("passed"), ver.get("total")
+            passed, total = _safe_int(raw_passed), _safe_int(raw_total)
             status = str(ver.get("status", ""))
             if raw_passed is None or raw_total is None:
                 gate_flags["needle_ok"] = False
@@ -788,41 +691,19 @@ def audit_bundle(
                 if profiling_claim:
                     block_reasons.append("rocpd_incomplete_trace")
 
-    # Deduplicate reasons preserving order
-    def _dedup(seq: List[str]) -> List[str]:
-        out: List[str] = []
-        for s in seq:
-            if s not in out:
-                out.append(s)
-        return out
-
-    reject_reasons = _dedup(reject_reasons)
-    block_reasons = _dedup(block_reasons)
-    dead_end_reasons = _dedup(dead_end_reasons)
+    reject_reasons = list(dict.fromkeys(reject_reasons))
+    block_reasons = list(dict.fromkeys(block_reasons))
+    dead_end_reasons = list(dict.fromkeys(dead_end_reasons))
 
     # Verdict precedence: REJECT > BLOCKED > DEAD_END > ACCEPT
     if reject_reasons:
-        verdict = "REJECT"
-        reasons = reject_reasons + block_reasons
+        verdict, reasons = "REJECT", reject_reasons + block_reasons
     elif block_reasons:
-        verdict = "BLOCKED"
-        reasons = block_reasons
+        verdict, reasons = "BLOCKED", block_reasons
     elif dead_end_reasons:
-        verdict = "DEAD_END"
-        reasons = dead_end_reasons
+        verdict, reasons = "DEAD_END", dead_end_reasons
     else:
-        verdict = "ACCEPT"
-        reasons = ["all_cross_gates_passed"]
-
-    power = compare_power_efficiency(
-        cand_tok_s,
-        cand_power_w,
-        inferred_base_tok_s,
-        inferred_base_power_w,
-        cand_tok_j=cand_tok_j,
-        base_tok_j=inferred_base_tok_j,
-        jpy_per_kwh=jpy_per_kwh,
-    )
+        verdict, reasons = "ACCEPT", ["all_cross_gates_passed"]
 
     return {
         "schema": SCHEMA_NAME,
@@ -833,34 +714,30 @@ def audit_bundle(
         "gates": gate_flags,
         "kinds": kinds_seen,
         "records_audited": len(items),
-        "power": power,
+        "power": compare_power_efficiency(
+            cand_tok_s, cand_power_w, inferred_base_tok_s, inferred_base_power_w,
+            cand_tok_j=cand_tok_j, base_tok_j=inferred_base_tok_j, jpy_per_kwh=jpy_per_kwh,
+        ),
     }
 
 
-def format_compact_json(
-    payload: Dict[str, Any],
-    max_chars: int = MAX_COMPACT_JSON_CHARS,
-) -> str:
+def format_compact_json(payload: Dict[str, Any], max_chars: int = MAX_COMPACT_JSON_CHARS) -> str:
     """Serialize payload as compact JSON strictly <= max_chars (default 1600)."""
-    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    encoded = _dump_compact_ascii(payload)
     if len(encoded) <= max_chars:
         return encoded
 
     trimmed = dict(payload)
-    if "reasons" in trimmed and isinstance(trimmed["reasons"], list):
+    if isinstance(trimmed.get("reasons"), list):
         trimmed["reasons"] = [str(r)[:48] for r in trimmed["reasons"][:3]]
-    encoded = json.dumps(trimmed, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    encoded = _dump_compact_ascii(trimmed)
     if len(encoded) <= max_chars:
         return encoded
 
-    if "power" in trimmed and isinstance(trimmed["power"], dict):
+    if isinstance(trimmed.get("power"), dict):
         p = trimmed["power"]
-        trimmed["power"] = {
-            "tok_j": p.get("tok_j"),
-            "jpy_1m": p.get("jpy_1m"),
-            "tok_j_delta_pct": p.get("tok_j_delta_pct"),
-        }
-    encoded = json.dumps(trimmed, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+        trimmed["power"] = {k: p.get(k) for k in ("tok_j", "jpy_1m", "tok_j_delta_pct")}
+    encoded = _dump_compact_ascii(trimmed)
     if len(encoded) <= max_chars:
         return encoded
 
@@ -871,16 +748,14 @@ def format_compact_json(
         "verdict": trimmed.get("verdict", "BLOCKED"),
         "reasons": [str(r)[:40] for r in (trimmed.get("reasons") or [])[:2]],
     }
-    encoded = json.dumps(minimal, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    encoded = _dump_compact_ascii(minimal)
     if len(encoded) <= max_chars:
         return encoded
-    ultra_minimal = {"verdict": trimmed.get("verdict", "BLOCKED")}
-    encoded = json.dumps(ultra_minimal, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+
+    encoded = _dump_compact_ascii({"verdict": trimmed.get("verdict", "BLOCKED")})
     if len(encoded) <= max_chars:
         return encoded
-    raise ValueError(
-        f"Cannot serialize valid compact JSON within max_chars={max_chars} (minimum {len(encoded)} chars)"
-    )
+    raise ValueError(f"Cannot serialize valid compact JSON within max_chars={max_chars} (minimum {len(encoded)} chars)")
 
 
 def _format_summary_cell(kind: str, summary: Dict[str, Any]) -> str:
@@ -898,17 +773,11 @@ def _format_summary_cell(kind: str, summary: Dict[str, Any]) -> str:
             parts.append(f"tok/J={summary['tok_j']}")
         return ", ".join(parts) or "-"
     if kind == KIND_ROCPD:
-        return (
-            f"L2={summary.get('l2_hit_pct')}%, "
-            f"BW={summary.get('bw_gbs')} GB/s, "
-            f"zero_read={summary.get('zero_read_trap')}"
-        )
+        return f"L2={summary.get('l2_hit_pct')}%, BW={summary.get('bw_gbs')} GB/s, zero_read={summary.get('zero_read_trap')}"
     if kind == KIND_M9:
         return (
-            f"adapter={summary.get('adapter')}, "
-            f"tok/s={summary.get('tok_s')}, "
-            f"leak={summary.get('leakage_1k')}/1k, "
-            f"json={summary.get('json_pct')}%"
+            f"adapter={summary.get('adapter')}, tok/s={summary.get('tok_s')}, "
+            f"leak={summary.get('leakage_1k')}/1k, json={summary.get('json_pct')}%"
         )
     if kind == KIND_NEEDLE:
         return f"ctx={summary.get('ctx')}, score={summary.get('passed')}/{summary.get('total')}"
@@ -921,143 +790,83 @@ def render_markdown_ledger(
     audit_result: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Render ledger entries as a clean Markdown table."""
+    def _esc(val: Any) -> str:
+        return str(val).replace("\r", " ").replace("\n", " ").replace("|", "\\|")
+
     lines = [
         f"# Benchmark Record Ledger ({SCHEMA_NAME} v{SCHEMA_VERSION})",
         "",
         "| Timestamp (UTC) | Run ID | Kind | Verdict | Key Metrics | SHA-256 |",
         "| --- | --- | --- | --- | --- | --- |",
     ]
-    def _esc_cell(val: Any) -> str:
-        return str(val).replace("\r", " ").replace("\n", " ").replace("|", "\\|")
-
     for e in entries:
-        ts = _esc_cell(e.get("timestamp_utc", "-"))
-        rid = _esc_cell(e.get("run_id", "-"))
-        kind = _esc_cell(e.get("kind", "-"))
-        summary = e.get("summary") or {}
-        verdict = _esc_cell(summary.get("verdict", "-"))
-        metrics_str = _esc_cell(_format_summary_cell(str(e.get("kind", "-")), summary))
-        sha_short = _esc_cell(str(e.get("sha256", ""))[:12])
-        lines.append(f"| {ts} | {rid} | {kind} | {verdict} | {metrics_str} | `{sha_short}` |")
-
+        summary = _as_dict(e.get("summary"))
+        kind_raw = str(e.get("kind", "-"))
+        lines.append(
+            f"| {_esc(e.get('timestamp_utc', '-'))} | {_esc(e.get('run_id', '-'))} | {_esc(kind_raw)} | "
+            f"{_esc(summary.get('verdict', '-'))} | {_esc(_format_summary_cell(kind_raw, summary))} | "
+            f"`{_esc(str(e.get('sha256', ''))[:12])}` |"
+        )
     if not entries:
         lines.append("| - | - | - | - | *(empty ledger)* | - |")
 
     if audit_result is not None:
-        p = audit_result.get("power") or {}
-        lines.extend(
-            [
-                "",
-                f"**Cross-Gate Audit (`{audit_result.get('run_id', 'bundle')}`)**: "
-                f"`{audit_result.get('verdict')}` "
-                f"(tok/J: `{p.get('tok_j')}`, JPY/1M tok @ {p.get('jpy_kwh')} JPY/kWh: `{p.get('jpy_1m')}`, "
-                f"vs baseline tok/J: `{p.get('tok_j_delta_pct')}%`)",
-            ]
-        )
-
+        p = _as_dict(audit_result.get("power"))
+        lines.extend([
+            "",
+            f"**Cross-Gate Audit (`{audit_result.get('run_id', 'bundle')}`)**: "
+            f"`{audit_result.get('verdict')}` "
+            f"(tok/J: `{p.get('tok_j')}`, JPY/1M tok @ {p.get('jpy_kwh')} JPY/kWh: `{p.get('jpy_1m')}`, "
+            f"vs baseline tok/J: `{p.get('tok_j_delta_pct')}%`)",
+        ])
     return "\n".join(lines) + "\n"
 
 
 def _build_smoke_records() -> List[Tuple[str, Dict[str, Any]]]:
     """Build synthetic v1.4.0 records covering all 4 producers for --smoke / --dry-run."""
-    track1_rec: Dict[str, Any] = {
-        "arm": "arm1_smoke_dpp",
-        "reference": {
-            "mode": "exact",
-            "all_off": True,
-            "tok_per_s": 50.0,
-            "avg_power_w": 200.0,
-        },
-        "env": {
-            "STRATA_HC_Q8": "0",
-            "STRATA_KV_FP8": "0",
-        },
-        "vmstat": {
-            "pswpin_delta": 0,
-            "pswpout_delta": 0,
-            "pgmajfault_delta": 0,
-        },
-        "delta_kld": 0.0035,
-        "tok_per_s": 56.0,
-        "avg_power_w": 200.0,
-        "needle_256k_q4_0": {
-            "context_len": 262144,
-            "kv_type": "q4_0",
-            "passed": 3,
-            "total": 3,
-        },
-    }
-    rocpd_rec: Dict[str, Any] = {
-        "schema_version": SCHEMA_VERSION,
-        "overhead_tier": "tier1_on_demand_diagnostic",
-        "target_gpu": "RX 7800 XT",
-        "bw_ceiling_gbs": 624.0,
-        "metrics": {
-            "L2_hit_rate_pct": 78.5,
-            "effective_bw_gbs": 412.0,
-            "bw_util_pct": 66.03,
-            "total_hip_launches_per_tok": 42.0,
-            "host_dispatch_gap_pct": 3.1,
-            "hip_sync_stall_ms": 0.25,
-        },
-        "top3_kernels": [
-            {"name": "flash_attn_rdna3_dpp", "dur_ms": 4.2, "calls": 32, "share_pct": 52.0}
-        ],
-        "zero_read_trap": False,
-        "warnings": [],
-    }
-    m9_rec: Dict[str, Any] = {
-        "spec": "m9_ja_lora_6axis_v1",
-        "schema_version": SCHEMA_VERSION,
-        "adapter": "LPFchan_ja_v1",
-        "axes": 6,
-        "prompts_evaluated": 12,
-        "metrics": {
-            "leakage_per_1k_ja_chars": 0.0,
-            "json_parse_rate_pct": 100.0,
-            "think_loop_incidents": 0,
-            "throughput_tok_s": 112.4,
-        },
-        "gates": {
-            "tok_s_ge_100": True,
-            "no_stacking_ok": True,
-        },
-        "verdict": "KEEP_ENABLED",
-        "fail_reasons": [],
-    }
-    needle_rec: Dict[str, Any] = {
-        "ctx_tokens_target": 524288,
-        "estimated_tokens": 524288,
-        "seed": 42,
-        "smoke": True,
-        "prompt_chars": 12000,
-        "prompt_sha256": "0" * 64,
-        "needle_depths": {
-            "jp_proper_noun": 0.15,
-            "en_numeric_passcode": 0.5,
-            "code_identifier": 0.85,
-        },
-        "needles": {
-            "jp_proper_noun": "蒼穹観測所・霧島第七棟",
-            "en_numeric_passcode": "STRATA-1234-5678",
-            "code_identifier": "mix_yarn_cold_kv_gate_4242",
-        },
-        "verification": {
-            "status": "3/3 PASS",
-            "passed": 3,
-            "total": 3,
-            "matched": {
-                "jp_proper_noun": True,
-                "en_numeric_passcode": True,
-                "code_identifier": True,
-            },
-        },
-    }
     return [
-        (KIND_TRACK1, track1_rec),
-        (KIND_ROCPD, rocpd_rec),
-        (KIND_M9, m9_rec),
-        (KIND_NEEDLE, needle_rec),
+        (KIND_TRACK1, {
+            "arm": "arm1_smoke_dpp",
+            "reference": {"mode": "exact", "all_off": True, "tok_per_s": 50.0, "avg_power_w": 200.0},
+            "env": {"STRATA_HC_Q8": "0", "STRATA_KV_FP8": "0"},
+            "vmstat": {"pswpin_delta": 0, "pswpout_delta": 0, "pgmajfault_delta": 0},
+            "delta_kld": 0.0035, "tok_per_s": 56.0, "avg_power_w": 200.0,
+            "needle_256k_q4_0": {"context_len": 262144, "kv_type": "q4_0", "passed": 3, "total": 3},
+        }),
+        (KIND_ROCPD, {
+            "schema_version": SCHEMA_VERSION, "overhead_tier": "tier1_on_demand_diagnostic",
+            "target_gpu": "RX 7800 XT", "bw_ceiling_gbs": 624.0,
+            "metrics": {
+                "L2_hit_rate_pct": 78.5, "effective_bw_gbs": 412.0, "bw_util_pct": 66.03,
+                "total_hip_launches_per_tok": 42.0, "host_dispatch_gap_pct": 3.1, "hip_sync_stall_ms": 0.25,
+            },
+            "top3_kernels": [{"name": "flash_attn_rdna3_dpp", "dur_ms": 4.2, "calls": 32, "share_pct": 52.0}],
+            "zero_read_trap": False, "warnings": [],
+        }),
+        (KIND_M9, {
+            "spec": "m9_ja_lora_6axis_v1", "schema_version": SCHEMA_VERSION, "adapter": "LPFchan_ja_v1",
+            "axes": 6, "prompts_evaluated": 12,
+            "metrics": {
+                "leakage_per_1k_ja_chars": 0.0, "json_parse_rate_pct": 100.0,
+                "think_loop_incidents": 0, "throughput_tok_s": 112.4,
+            },
+            "gates": {"tok_s_ge_100": True, "no_stacking_ok": True},
+            "verdict": "KEEP_ENABLED", "fail_reasons": [],
+        }),
+        (KIND_NEEDLE, {
+            "ctx_tokens_target": 524288, "estimated_tokens": 524288, "seed": 42, "smoke": True,
+            "prompt_chars": 12000, "prompt_sha256": "0" * 64,
+            "needle_depths": {"jp_proper_noun": 0.15, "en_numeric_passcode": 0.5, "code_identifier": 0.85},
+            "needles": {
+                "jp_proper_noun": "蒼穹観測所・霧島第七棟",
+                "en_numeric_passcode": "STRATA-1234-5678",
+                "code_identifier": "mix_yarn_cold_kv_gate_4242",
+            },
+            "verification": {
+                "status": "3/3 PASS", "passed": 3, "total": 3,
+                "matched": {"jp_proper_noun": True, "en_numeric_passcode": True, "code_identifier": True},
+            },
+        }),
     ]
 
 
@@ -1079,8 +888,7 @@ def run_smoke_self_check() -> Dict[str, Any]:
         if len(entries) != 4:
             raise RuntimeError(f"Expected 4 ledger entries, got {len(entries)}")
 
-        bundle = [(e["kind"], e["record"]) for e in entries]
-        audit_res = audit_bundle(bundle, run_id="smoke_run")
+        audit_res = audit_bundle([(e["kind"], e["record"]) for e in entries], run_id="smoke_run")
         if audit_res["verdict"] != "ACCEPT":
             raise RuntimeError(f"Smoke audit expected ACCEPT, got {audit_res['verdict']}: {audit_res['reasons']}")
 
@@ -1091,38 +899,36 @@ def run_smoke_self_check() -> Dict[str, Any]:
         compact = format_compact_json(audit_res)
         if len(compact) > MAX_COMPACT_JSON_CHARS:
             raise RuntimeError(f"Compact JSON exceeded {MAX_COMPACT_JSON_CHARS} chars: {len(compact)}")
-
     return audit_res
 
 
 def _load_json_file(path_str: str) -> Dict[str, Any]:
-    if path_str == "-":
-        data = json.load(sys.stdin)
-    else:
-        data = json.loads(Path(path_str).read_text(encoding="utf-8", errors="replace"))
+    data = json.load(sys.stdin) if path_str == "-" else json.loads(Path(path_str).read_text(encoding="utf-8", errors="replace"))
     if not isinstance(data, dict):
         raise ValueError(f"Expected JSON object in {path_str}")
     return data
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Benchmark Record Schema v1.4.0 Unified Ledger & Cross-Gate Auditor."
-    )
-    parser.add_argument(
-        "--smoke",
-        action="store_true",
-        help="Run built-in hardware-free self-check and emit compact JSON summary.",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Alias for --smoke self-check mode.",
-    )
+def _load_ledger_entries(ledger_path: str, run_id: Optional[str]) -> List[Dict[str, Any]]:
+    entries = read_ledger(ledger_path)
+    return [e for e in entries if e.get("run_id") == run_id] if run_id else entries
 
+
+def _entries_to_bundle(entries: Sequence[Dict[str, Any]]) -> List[Tuple[str, Dict[str, Any]]]:
+    bundle: List[Tuple[str, Dict[str, Any]]] = []
+    for e in entries:
+        if "kind" not in e or not isinstance(e.get("record"), dict):
+            raise ValueError("Malformed ledger entry: missing 'kind' or 'record' object.")
+        bundle.append((str(e["kind"]), e["record"]))
+    return bundle
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Benchmark Record Schema v1.4.0 Unified Ledger & Cross-Gate Auditor.")
+    parser.add_argument("--smoke", action="store_true", help="Run built-in hardware-free self-check and emit compact JSON summary.")
+    parser.add_argument("--dry-run", action="store_true", help="Alias for --smoke self-check mode.")
     sub = parser.add_subparsers(dest="command")
 
-    # ingest
     p_ing = sub.add_parser("ingest", help="Validate and append a JSON record into a JSONL ledger.")
     p_ing.add_argument("--ledger", required=True, help="Path to JSONL ledger file.")
     p_ing.add_argument("--input", "-i", required=True, help="Path to JSON record (or '-' for stdin).")
@@ -1130,7 +936,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ing.add_argument("--run-id", default=None, help="Run identifier for grouping bundles.")
     p_ing.add_argument("--timestamp", default=None, help="Optional UTC ISO-8601 timestamp override.")
 
-    # audit
     p_aud = sub.add_parser("audit", help="Cross-audit a run bundle from ledger and/or JSON files.")
     p_aud.add_argument("--ledger", default=None, help="Optional JSONL ledger path.")
     p_aud.add_argument("--run-id", default=None, help="Filter ledger entries by run_id.")
@@ -1141,26 +946,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--jpy-per-kwh", type=float, default=ELECTRICITY_JPY_PER_KWH)
     p_aud.add_argument("--baseline-tok-s", type=float, default=None)
     p_aud.add_argument("--baseline-power-w", type=float, default=None)
-    p_aud.add_argument(
-        "--no-profiling-claim",
-        action="store_true",
-        help="Do not treat rocpd zero-read trap as BLOCKED when no profiling claim depends on it.",
-    )
-    p_aud.add_argument(
-        "--fail-on-reject",
-        action="store_true",
-        default=False,
-        help="Exit non-zero when the audit verdict is not ACCEPT (e.g., REJECT/BLOCKED/DEAD_END).",
-    )
+    p_aud.add_argument("--no-profiling-claim", action="store_true",
+                       help="Do not treat rocpd zero-read trap as BLOCKED when no profiling claim depends on it.")
+    p_aud.add_argument("--fail-on-reject", action="store_true", default=False,
+                       help="Exit non-zero when the audit verdict is not ACCEPT (e.g., REJECT/BLOCKED/DEAD_END).")
     p_aud.add_argument("--output", "-o", default=None, help="Optional output file path.")
 
-    # render-md
     p_md = sub.add_parser("render-md", help="Render a JSONL ledger as a Markdown table.")
     p_md.add_argument("--ledger", required=True, help="Path to JSONL ledger file.")
     p_md.add_argument("--run-id", default=None, help="Optional run_id filter.")
     p_md.add_argument("--with-audit", action="store_true", help="Include cross-gate audit footer.")
     p_md.add_argument("--output", "-o", default=None, help="Optional output file path.")
-
     return parser
 
 
@@ -1169,45 +965,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     if args.smoke or args.dry_run:
-        res = run_smoke_self_check()
-        print(format_compact_json(res))
+        print(format_compact_json(run_smoke_self_check()))
         return 0
 
     if args.command == "ingest":
-        rec = _load_json_file(args.input)
         res = ingest_record(
-            args.ledger,
-            rec,
-            kind=args.kind,
-            run_id=args.run_id,
-            timestamp_utc=args.timestamp,
+            args.ledger, _load_json_file(args.input),
+            kind=args.kind, run_id=args.run_id, timestamp_utc=args.timestamp,
         )
         print(format_compact_json(res))
         return 0
 
     if args.command == "audit":
-        bundle: List[Tuple[str, Dict[str, Any]]] = []
-        if args.ledger:
-            entries = read_ledger(args.ledger)
-            if args.run_id:
-                entries = [e for e in entries if e.get("run_id") == args.run_id]
-            for e in entries:
-                if "kind" not in e or not isinstance(e.get("record"), dict):
-                    raise ValueError("Malformed ledger entry: missing 'kind' or 'record' object.")
-                bundle.append((str(e["kind"]), e["record"]))
+        bundle = _entries_to_bundle(_load_ledger_entries(args.ledger, args.run_id)) if args.ledger else []
         for inp in args.input:
             rec = _load_json_file(inp)
-            k = validate_record(rec, kind=args.kind)
-            bundle.append((k, rec))
-
+            bundle.append((validate_record(rec, kind=args.kind), rec))
         res = audit_bundle(
-            bundle,
-            run_id=args.run_id or "bundle",
-            max_delta_kld=args.max_delta_kld,
-            m9_min_tok_s=args.m9_min_tok_s,
-            jpy_per_kwh=args.jpy_per_kwh,
-            baseline_tok_s=args.baseline_tok_s,
-            baseline_power_w=args.baseline_power_w,
+            bundle, run_id=args.run_id or "bundle", max_delta_kld=args.max_delta_kld,
+            m9_min_tok_s=args.m9_min_tok_s, jpy_per_kwh=args.jpy_per_kwh,
+            baseline_tok_s=args.baseline_tok_s, baseline_power_w=args.baseline_power_w,
             profiling_claim=not args.no_profiling_claim,
         )
         compact = format_compact_json(res)
@@ -1215,22 +992,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             _atomic_write_text(Path(args.output), compact + "\n")
         else:
             print(compact)
-        if args.fail_on_reject and res.get("verdict") != "ACCEPT":
-            return 1
-        return 0
+        return 1 if (args.fail_on_reject and res.get("verdict") != "ACCEPT") else 0
 
     if args.command == "render-md":
-        entries = read_ledger(args.ledger)
-        if args.run_id:
-            entries = [e for e in entries if e.get("run_id") == args.run_id]
-        audit_res = None
-        if args.with_audit and entries:
-            bundle = []
-            for e in entries:
-                if "kind" not in e or not isinstance(e.get("record"), dict):
-                    raise ValueError("Malformed ledger entry: missing 'kind' or 'record' object.")
-                bundle.append((str(e["kind"]), e["record"]))
-            audit_res = audit_bundle(bundle, run_id=args.run_id or "ledger")
+        entries = _load_ledger_entries(args.ledger, args.run_id)
+        audit_res = audit_bundle(_entries_to_bundle(entries), run_id=args.run_id or "ledger") if (args.with_audit and entries) else None
         md = render_markdown_ledger(entries, audit_result=audit_res)
         if args.output:
             _atomic_write_text(Path(args.output), md)

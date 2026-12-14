@@ -179,10 +179,8 @@ bool native_supported(int gu_type, int d_type) {
     // STRATA_PF_MOE_FUSED_DEQUANT=1 (opt-in, default OFF, gfx11 WMMA): fused on-the-fly dequant+WMMA GEMM
     // (native_h11p_kernel) for both gate/up and 256-value super-block down formats when D_ROWS_K % 256 == 0.
     if constexpr (D_ROWS_K % 256 == 0) {
-        static const bool pf_fd = [] {
-            const char* v = std::getenv("STRATA_PF_MOE_FUSED_DEQUANT");
-            return v != nullptr && v[0] == '1';
-        }();
+        const char* fd_env = std::getenv("STRATA_PF_MOE_FUSED_DEQUANT");
+        const bool pf_fd = fd_env != nullptr && fd_env[0] == '1' && fd_env[1] == '\0';
         if (pf_fd) {
             const DevInfo& d = dev_info();
             if (d.ok && d.g11_wmma && !d.w12 && h11p_takes_pair(gu_type, d_type)) return true;
@@ -247,19 +245,16 @@ static thread_local size_t g_p1a_h_bytes = 0;
 static thread_local bool g_p1a_used = false;
 bool p1a_wanted() {
 #if defined(__HIPCC__)
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_PF_P1A");
-        return v != nullptr && v[0] == '1' && v[1] == '\0' && dev_info().g11_wmma;
-    }();
-    return on;
+    const char* v = std::getenv("STRATA_PF_P1A");
+    return v != nullptr && v[0] == '1' && v[1] == '\0' && dev_info().g11_wmma;
 #else
     return false;
 #endif
 }
 [[maybe_unused]] static bool p1a_l2() {
 #if defined(__HIPCC__)
-    static const bool on = [] { const char* v = std::getenv("STRATA_PF_P1A_L2"); return v != nullptr && v[0] == '1' && v[1] == '\0'; }();
-    return on;
+    const char* v = std::getenv("STRATA_PF_P1A_L2");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
 #else
     return false;   // (the P1A kernels run on gfx1151 only: p1a_wanted)
 #endif
@@ -416,7 +411,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #else
         // STRATA_PF_KQ_OCC=1 (a trial switch, off by default, HIP only): the K-quant kernels too (Q4_K / Q5_K gate/up, Q5_1 down) take the
         // occupancy launch above (the H tile on the weight buffers, occ_blocks per WGP; the VGPR cap only where nw_capped says so).
-        static const bool kq_occ = [] { const char* v = std::getenv("STRATA_PF_KQ_OCC"); return v != nullptr && v[0] == '1'; }();
+        const char* kq_env = std::getenv("STRATA_PF_KQ_OCC");
+        const bool kq_occ = kq_env != nullptr && kq_env[0] == '1';
         const bool occ_gu = g.gu_type == T_IQ2_XXS || g.gu_type == T_IQ2_XS || g.gu_type == T_IQ2_S ||
                             g.gu_type == T_IQ3_XXS || g.gu_type == T_IQ3_S || g.gu_type == T_IQ4_XS || g.gu_type == T_Q2_0 ||
                             (kq_occ && (g.gu_type == T_Q4_K || g.gu_type == T_Q5_K || g.gu_type == T_Q6_K));

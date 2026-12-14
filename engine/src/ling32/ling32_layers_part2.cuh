@@ -46,11 +46,12 @@ __global__ void __launch_bounds__(256) mla_prep_kernel(float* __restrict__ q, co
     const int t = blockIdx.x, pos = *d_pos0 + t, W = kv_lora + rope;
     // rotary angle position of pair j: the cache row (text), shifted by rdelta after a prompt with pictures, or the picture's own (T, H, W) triple (M-RoPE)
     const int rtext = pos + (d_rdelta ? *d_rdelta : 0);
-    auto rpos = [&](int j) { return d_mpos ? d_mpos[t * 3 + (j < 24 ? (j % 2 == 0 ? 1 : 2) : 0)] : rtext; };
+    auto rpos = [&](int j) { return d_mpos ? d_mpos[t * 3 + (j < 24 ? ((j & 1) == 0 ? 1 : 2) : 0)] : rtext; };
+    const int rope_half = rope >> 1;
     if (blockIdx.y > 0) {   // blocks 1..H: the rotary part of head (blockIdx.y - 1)'s query (the pairs are independent; the arithmetic is the one of the former single-block loop)
         const int h = blockIdx.y - 1;
         float* qh = q + static_cast<size_t>(t) * H * (nope + rope) + h * (nope + rope) + nope;
-        for (int j = threadIdx.x; j < rope / 2; j += blockDim.x) {
+        for (int j = threadIdx.x; j < rope_half; j += blockDim.x) {
             float c, s;
             rope_pair(theta, j, rope, rpos(j), c, s, rope_f32);
             float* p = qh + 2 * j;
@@ -70,7 +71,7 @@ __global__ void __launch_bounds__(256) mla_prep_kernel(float* __restrict__ q, co
     if (fmt <= 1 && emul_lat == 0 && emul_pe == 0) {   // the exact default and the fp16 cache: unchanged
         const int cache_f32 = fmt == 0;
         for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) stc(cache, cl + i, cr[i] * r * ln[i], cache_f32);
-        for (int j = threadIdx.x; j < rope / 2; j += blockDim.x) {
+        for (int j = threadIdx.x; j < rope_half; j += blockDim.x) {
             float c, s;
             rope_pair(theta, j, rope, rpos(j), c, s, rope_f32);
             const float xe = cr[kv_lora + 2 * j], xo = cr[kv_lora + 2 * j + 1];
@@ -87,7 +88,7 @@ __global__ void __launch_bounds__(256) mla_prep_kernel(float* __restrict__ q, co
             row[W + i] = __float2half_rn((v - __half2float(hi)) * 2048.0f);
         };
         for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) put(i, cr[i] * r * ln[i]);
-        for (int j = threadIdx.x; j < rope / 2; j += blockDim.x) {
+        for (int j = threadIdx.x; j < rope_half; j += blockDim.x) {
             float c, s;
             rope_pair(theta, j, rope, rpos(j), c, s, rope_f32);
             const float xe = cr[kv_lora + 2 * j], xo = cr[kv_lora + 2 * j + 1];
@@ -98,34 +99,36 @@ __global__ void __launch_bounds__(256) mla_prep_kernel(float* __restrict__ q, co
     }
     if (fmt == 0 && emul_lat >= 8) {   // study: Hadamard rotation (blocks of 128 / 512) before the block quantisation; the cache holds the rotated-quantised-unrotated values (the same numbers a rotated query would see)
         __shared__ float rv[512], rsc[16];
-        const int n = emul_lat == 8 ? 128 : 512, bs = emul_lat == 10 ? 128 : 32;
+        const int n_sh = emul_lat == 8 ? 7 : 9, n = 1 << n_sh, half_n_sh = n_sh - 1, half_n_mask = (1 << half_n_sh) - 1;
+        const int bs_sh = emul_lat == 10 ? 7 : 5, bs = 1 << bs_sh;
         for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) rv[i] = cr[i] * r * ln[i];
         l32_lds_barrier();
         for (int pass = 0; pass < 2; ++pass) {
             for (int h = 1; h < n; h <<= 1) {   // fast Walsh-Hadamard transform, in place, 256 butterflies per stage
-                const int p = threadIdx.x, b = p / (n / 2), q = p % (n / 2), i = b * n + (q / h) * 2 * h + (q % h), j = i + h;
-                if (p < kv_lora / 2) { const float u = rv[i], v = rv[j]; rv[i] = u + v; rv[j] = u - v; }
+                const int p = threadIdx.x, b = p >> half_n_sh, q = p & half_n_mask;
+                const int i = (b << n_sh) + ((q & ~(h - 1)) << 1) + (q & (h - 1)), j = i + h;
+                if (p < (kv_lora >> 1)) { const float u = rv[i], v = rv[j]; rv[i] = u + v; rv[j] = u - v; }
                 l32_lds_barrier();
             }
             const float nrm = rsqrtf(static_cast<float>(n));
             for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) rv[i] *= nrm;
             l32_lds_barrier();
             if (pass == 0) {   // quantise in the rotated domain: blocks of bs, fp16 scale amax / 127
-                if (threadIdx.x < kv_lora / bs) {
+                if (threadIdx.x < (kv_lora >> bs_sh)) {
                     float am = 0.0f;
-                    for (int k = 0; k < bs; ++k) am = fmaxf(am, fabsf(rv[threadIdx.x * bs + k]));
+                    for (int k = 0; k < bs; ++k) am = fmaxf(am, fabsf(rv[(threadIdx.x << bs_sh) + k]));
                     rsc[threadIdx.x] = __half2float(__float2half_rn(am / 127.0f));
                 }
                 l32_lds_barrier();
                 for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) {
-                    const float d = rsc[i / bs];
+                    const float d = rsc[i >> bs_sh];
                     rv[i] = d > 0.0f ? fminf(fmaxf(rintf(rv[i] / d), -127.0f), 127.0f) * d : 0.0f;
                 }
                 l32_lds_barrier();
             }
         }
         for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) static_cast<float*>(cache)[cl + i] = rv[i];
-        for (int j = threadIdx.x; j < rope / 2; j += blockDim.x) {
+        for (int j = threadIdx.x; j < rope_half; j += blockDim.x) {
             float c, s;
             rope_pair(theta, j, rope, rpos(j), c, s, rope_f32);
             const float xe = cr[kv_lora + 2 * j], xo = cr[kv_lora + 2 * j + 1];
@@ -137,15 +140,16 @@ __global__ void __launch_bounds__(256) mla_prep_kernel(float* __restrict__ q, co
     // Q8 planes, or an fp32 cache with rounded values (study): the latent goes through blocks of 32 (one warp lane each)
     const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nw = blockDim.x >> 5;
     const int qmax_emul = emul_lat == 2 ? 127 : emul_lat == 4 ? 511 : emul_lat == 5 ? 2047 : emul_lat == 6 ? 8191 : 32767;
-    for (int b = wid; b < kv_lora / 32; b += nw) {
-        const int i = b * 32 + lane;
+    const int kv_blk = kv_lora >> 5;
+    for (int b = wid; b < kv_blk; b += nw) {
+        const int i = (b << 5) + lane;
         const float v = cr[i] * r * ln[i];
         if (fmt == 2) {
             int qi;
             __half sh;
             blk_quant(v, 127, qi, sh);
             static_cast<int8_t*>(cache)[static_cast<size_t>(pos) * kv_lora + i] = static_cast<int8_t>(qi);
-            if (lane == 0) reinterpret_cast<__half*>(static_cast<char*>(cache) + static_cast<size_t>(max_ctx) * kv_lora)[static_cast<size_t>(pos) * (kv_lora / 32) + b] = sh;
+            if (lane == 0) reinterpret_cast<__half*>(static_cast<char*>(cache) + static_cast<size_t>(max_ctx) * kv_lora)[static_cast<size_t>(pos) * kv_blk + b] = sh;
         } else {
             float w = v;
             if (emul_lat == 1) w = __half2float(__float2half_rn(v));
@@ -154,13 +158,13 @@ __global__ void __launch_bounds__(256) mla_prep_kernel(float* __restrict__ q, co
             static_cast<float*>(cache)[cl + i] = w;
         }
     }
-    for (int j = threadIdx.x; j < rope / 2; j += blockDim.x) {
+    for (int j = threadIdx.x; j < rope_half; j += blockDim.x) {
         float c, s;
         rope_pair(theta, j, rope, rpos(j), c, s, rope_f32);
         const float xe = cr[kv_lora + 2 * j], xo = cr[kv_lora + 2 * j + 1];
         const float ye = xe * c - xo * s, yo = xo * c + xe * s;
         if (fmt == 2) {
-            __half* pe = reinterpret_cast<__half*>(static_cast<char*>(cache) + static_cast<size_t>(max_ctx) * kv_lora + static_cast<size_t>(max_ctx) * (kv_lora / 32) * 2);
+            __half* pe = reinterpret_cast<__half*>(static_cast<char*>(cache) + static_cast<size_t>(max_ctx) * kv_lora + static_cast<size_t>(max_ctx) * kv_blk * 2);
             pe[static_cast<size_t>(pos) * rope + 2 * j] = __float2half_rn(ye);
             pe[static_cast<size_t>(pos) * rope + 2 * j + 1] = __float2half_rn(yo);
         } else {
@@ -189,6 +193,26 @@ __global__ void __launch_bounds__(128) mla_qabs_kernel(const float* __restrict__
         for (int d = 0; d < nope; ++d) acc += qs[d] * bf16f(wk[(static_cast<size_t>(h) * nope + d) * kv_lora + k]);
         qabs[static_cast<size_t>(th) * kv_lora + k] = acc;
     }
+}
+
+__device__ __forceinline__ float dot_f32_vec4(const float4* a, const float4* b, int n4) {
+    float s = 0.0f;
+    for (int i = 0; i < n4; ++i) {
+        const float4 av = a[i], bv = b[i];
+        s += av.x * bv.x + av.y * bv.y + av.z * bv.z + av.w * bv.w;
+    }
+    return s;
+}
+__device__ __forceinline__ float dot_f16_vec4(const float4* a, const uint2* b, int n4) {
+    float s = 0.0f;
+    for (int i = 0; i < n4; ++i) {
+        const float4 av = a[i];
+        const uint2 pk = b[i];
+        const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&pk.x));
+        const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&pk.y));
+        s += av.x * lo.x + av.y * lo.y + av.z * hi.x + av.w * hi.y;
+    }
+    return s;
 }
 
 // absorbed attention over the latent cache (online softmax, 256 keys per step).  grid (N, H), block 256; dynamic smem (kv_lora + rope + 256) floats
@@ -228,32 +252,10 @@ __global__ void __launch_bounds__(kAttBlk) mla_attn_kernel(const float* __restri
                 const float4* qp4 = reinterpret_cast<const float4*>(qp);
                 if (cache_f32) {
                     const float4* cr4 = reinterpret_cast<const float4*>(static_cast<const float*>(cache) + row);
-                    for (int k = 0; k < (kv_lora >> 2); ++k) {
-                        const float4 qv = qa4[k], cv = cr4[k];
-                        a += qv.x * cv.x + qv.y * cv.y + qv.z * cv.z + qv.w * cv.w;
-                    }
-                    const float4* cp4 = cr4 + (kv_lora >> 2);
-                    for (int i = 0; i < (rope >> 2); ++i) {
-                        const float4 qv = qp4[i], cv = cp4[i];
-                        a += qv.x * cv.x + qv.y * cv.y + qv.z * cv.z + qv.w * cv.w;
-                    }
+                    a = dot_f32_vec4(qa4, cr4, kv_lora >> 2) + dot_f32_vec4(qp4, cr4 + (kv_lora >> 2), rope >> 2);
                 } else {
                     const uint2* cr4 = reinterpret_cast<const uint2*>(static_cast<const __half*>(cache) + row);
-                    for (int k = 0; k < (kv_lora >> 2); ++k) {
-                        const float4 qv = qa4[k];
-                        const uint2 pk = cr4[k];
-                        const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&pk.x));
-                        const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&pk.y));
-                        a += qv.x * lo.x + qv.y * lo.y + qv.z * hi.x + qv.w * hi.y;
-                    }
-                    const uint2* cp4 = cr4 + (kv_lora >> 2);
-                    for (int i = 0; i < (rope >> 2); ++i) {
-                        const float4 qv = qp4[i];
-                        const uint2 pk = cp4[i];
-                        const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&pk.x));
-                        const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&pk.y));
-                        a += qv.x * lo.x + qv.y * lo.y + qv.z * hi.x + qv.w * hi.y;
-                    }
+                    a = dot_f16_vec4(qa4, cr4, kv_lora >> 2) + dot_f16_vec4(qp4, cr4 + (kv_lora >> 2), rope >> 2);
                 }
             } else {
                 for (int k = 0; k < kv_lora; ++k) a += qa[k] * ldc(cache, row + k, cache_f32);
@@ -383,7 +385,8 @@ __global__ void __launch_bounds__(256) alflb_par_kernel(const float* __restrict_
     l32_lds_barrier();
     const int ncand = topk_group * per;
     for (int c = tid; c < ncand; c += blockDim.x) {
-        const int e = glist[c / per] * per + c % per;
+        const int gi = c / per;
+        const int e = glist[gi] * per + (c - gi * per);
         eid[c] = e;
         scc[c] = sc[e];
     }
@@ -419,7 +422,7 @@ __global__ void __launch_bounds__(256) router_fused_kernel(const float* x, const
                                                            const float* __restrict__ sel_bias, float* rlog, unsigned int* counter, int topk_group, float scale, int* out_idx,
                                                            float* out_w) {
     __shared__ __align__(16) float ys[RF_D];
-    __shared__ float part[32];
+    __shared__ float part[33];
     __shared__ float sig[RF_E], sc[RF_E];
     __shared__ float gscore[8], cv[8][8];
     __shared__ int ci[8][8], chosen[8];
@@ -442,16 +445,7 @@ __global__ void __launch_bounds__(256) router_fused_kernel(const float* x, const
     // rmsnorm: the code of rmsnorm_kernel (blockDim 256)
     float ss = 0.0f;
     for (int i = tid; i < RF_D; i += 256) ss += x[i] * x[i];
-    ss = warp_sum(ss);
-    if (lane == 0) part[warp] = ss;
-    __syncthreads();
-    if (tid < 32) {
-        float v = tid < 8 ? part[tid] : 0.0f;
-        v = warp_sum(v);
-        if (tid == 0) part[0] = v;
-    }
-    __syncthreads();
-    const float r = 1.0f / sqrtf(part[0] / static_cast<float>(RF_D) + eps);
+    const float r = 1.0f / sqrtf(block_sum(ss, part) / static_cast<float>(RF_D) + eps);
     {
         const float4* x4 = reinterpret_cast<const float4*>(x);
         const float4* g4 = reinterpret_cast<const float4*>(gamma);
@@ -615,6 +609,7 @@ __global__ void __launch_bounds__(32) alflb_kernel(const float* __restrict__ log
         for (int i = 0; i < top_n; ++i) tot += sig[chosen[i]];
         const float k = scale / (tot + 1e-20f);
         if (lane < top_n) out_w[static_cast<size_t>(t) * top_n + lane] = sig[chosen[lane]] * k;
+        if (lane + 32 < top_n) out_w[static_cast<size_t>(t) * top_n + lane + 32] = sig[chosen[lane + 32]] * k;
     }
 }
 

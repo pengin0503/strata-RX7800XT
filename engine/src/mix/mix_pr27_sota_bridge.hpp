@@ -1,22 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Strata RX 7800 XT contributors
 // SPDX-License-Identifier: 0BSD AND LGPL-3.0-or-later
 //
-// engine/src/mix/mix_pr27_sota_bridge.hpp
-// Opt-in runtime bridge wiring PR #27 model-agnostic SOTA planner headers into strata-mix:
-//   - STRATA_HIP_GRAPH_BUCKET=1       (hip_graph_bucket_planner.hpp)
-//   - STRATA_ADV_SAMPLER=1            (advanced_sampler_pipeline.hpp)
-//   - STRATA_DYNAMIC_ROPE_PLANNER=1   (dynamic_rope_ntk_yarn_planner.hpp)
-//   - STRATA_THERMAL_SUSTAIN_GOV=1    (thermal_sustain_governor.hpp)
-//   - STRATA_CHUNKED_PREFILL_SCHED=1  (chunked_prefill_scheduler.hpp)
-//   - STRATA_INFINITY_CACHE_TILER=1   (infinity_cache_tiling_planner.hpp)
-//   - STRATA_FLASH_SPLITKV_PLANNER=1  (flash_splitkv_planner.hpp)
-//   - STRATA_WAVE32_DPP_REDUCE=1      (wave32_dpp_reduction_plan.hpp)
-//   - STRATA_WAVE32_FUSED_NORM_QUANT=1(wave32_warp_fused_norm_quant.hpp)
-//   - STRATA_XGRAMMAR_BITMASK=1       (xgrammar_bitmask_fsm.hpp)
-//   - STRATA_GDN_HYBRID_COMPACTOR=1   (gdn_hybrid_state_compactor.hpp)
-//   - STRATA_ZERO_COPY_PINNED_STREAM=1(zero_copy_pinned_streamer.hpp)
-//   - STRATA_ZEN5_MALL_SHADOW_CACHE=1 (zen5_mall_shadow_cache.hpp)
-//   - STRATA_SNAPKV_HEAVY_HITTER=1    (snapkv_heavy_hitter_planner.hpp)
+// Opt-in runtime bridge wiring PR #27 model-agnostic SOTA planner headers into strata-mix.
 // All flags default OFF and are dynamically evaluated; zero runtime overhead when OFF.
 
 #pragma once
@@ -38,8 +23,7 @@
 
 #include <cstdio>
 #include <cstdint>
-#include <fstream>
-#include <string>
+#include <cstring>
 
 namespace strata::mix {
 
@@ -143,18 +127,27 @@ struct Pr27SotaMixBridge {
     strata::core::ThermalSustainAction poll_thermal_once() noexcept {
         strata::core::SystemThermalTelemetry tel{};
         double temp_c = 55.0;
+        char path[64];
+        char name_buf[32];
         for (int hw = 0; hw < 8; ++hw) {
-            std::string p = "/sys/class/hwmon/hwmon" + std::to_string(hw) + "/name";
-            std::ifstream nf(p);
-            std::string nm;
-            if (nf && std::getline(nf, nm) && nm == "amdgpu") {
-                std::ifstream tf("/sys/class/hwmon/hwmon" + std::to_string(hw) + "/temp1_input");
+            std::snprintf(path, sizeof(path), "/sys/class/hwmon/hwmon%d/name", hw);
+            FILE* nf = std::fopen(path, "r");
+            if (!nf) continue;
+            const bool is_amdgpu =
+                (std::fgets(name_buf, sizeof(name_buf), nf) != nullptr) &&
+                (std::strncmp(name_buf, "amdgpu", 6) == 0) &&
+                (name_buf[6] == '\n' || name_buf[6] == '\0');
+            std::fclose(nf);
+            if (!is_amdgpu) continue;
+            std::snprintf(path, sizeof(path), "/sys/class/hwmon/hwmon%d/temp1_input", hw);
+            if (FILE* tf = std::fopen(path, "r")) {
                 long milli = 0;
-                if (tf >> milli && milli > 0) {
+                if (std::fscanf(tf, "%ld", &milli) == 1 && milli > 0) {
                     temp_c = static_cast<double>(milli) / 1000.0;
                 }
-                break;
+                std::fclose(tf);
             }
+            break;
         }
         tel.amd_gpu.edge_temp_c = temp_c;
         tel.amd_gpu.hotspot_temp_c = temp_c + 8.0;

@@ -12,11 +12,12 @@ Standard library only.
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict, dataclass, replace
+from functools import lru_cache
 import heapq
 import json
 import math
 import sys
-from dataclasses import asdict, dataclass
 from typing import Any, Mapping, Sequence
 
 # ---------------------------------------------------------------------------
@@ -119,89 +120,29 @@ class MultitaskProfile:
 
 MODEL_QUANTS: dict[str, ModelQuantSpec] = {
     "IQ3_XXS": ModelQuantSpec(
-        name="IQ3_XXS",
-        total_model_gib=13.07,
-        trunk_with_unused_embd_mib=2894.28,
-        expert_mib=10489.40 / TOTAL_ROUTED_EXPERTS,  # 1.024355 MiB/expert -> 13,383.68 MiB total
-        quality_score=96.0,
-        base_decode_toks=148.0,
-        gguf_filename="Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.gguf",
+        "IQ3_XXS", 13.07, 2894.28, 10489.40 / TOTAL_ROUTED_EXPERTS, 96.0, 148.0,
+        "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.gguf",
     ),
     "IQ2_S": ModelQuantSpec(
-        name="IQ2_S",
-        total_model_gib=11.06,
-        trunk_with_unused_embd_mib=2723.84,
-        expert_mib=8601.60 / TOTAL_ROUTED_EXPERTS,   # 0.840000 MiB/expert -> 11,325.44 MiB total
-        quality_score=86.0,
-        base_decode_toks=168.0,
-        gguf_filename="Qwen4-35B-A3B-GSQ-RCO-IQ2_S.gguf",
+        "IQ2_S", 11.06, 2723.84, 8601.60 / TOTAL_ROUTED_EXPERTS, 86.0, 168.0,
+        "Qwen4-35B-A3B-GSQ-RCO-IQ2_S.gguf",
     ),
     "IQ4_XS": ModelQuantSpec(
-        name="IQ4_XS",
-        total_model_gib=19.11,
-        trunk_with_unused_embd_mib=3184.64,
-        expert_mib=16384.00 / TOTAL_ROUTED_EXPERTS,  # 1.600000 MiB/expert -> 19,568.64 MiB total
-        quality_score=99.5,
-        base_decode_toks=124.0,
-        gguf_filename="Qwen4-35B-A3B-UD-IQ4_XS.gguf",
+        "IQ4_XS", 19.11, 3184.64, 16384.00 / TOTAL_ROUTED_EXPERTS, 99.5, 124.0,
+        "Qwen4-35B-A3B-UD-IQ4_XS.gguf",
     ),
 }
 
 PLE_QUANTS: dict[str, PleQuantSpec] = {
-    "Q5_1": PleQuantSpec(
-        name="Q5_1",
-        ram_gib=14.31,
-        delta_kld=0.0006,
-        quality_score=97.0,
-        ple_filename="Qwen4-35B-A3B-engram-Q5_1.gguf",
-    ),
-    "Q4": PleQuantSpec(
-        name="Q4",
-        ram_gib=11.45,
-        delta_kld=0.0018,
-        quality_score=91.0,
-        ple_filename="Qwen4-35B-A3B-engram-Q4_0.gguf",
-    ),
-    "Q8_0": PleQuantSpec(
-        name="Q8_0",
-        ram_gib=20.27,
-        delta_kld=0.0001,
-        quality_score=100.0,
-        ple_filename="Qwen4-35B-A3B-engram-Q8_0.gguf",
-    ),
+    "Q5_1": PleQuantSpec("Q5_1", 14.31, 0.0006, 97.0, "Qwen4-35B-A3B-engram-Q5_1.gguf"),
+    "Q4": PleQuantSpec("Q4", 11.45, 0.0018, 91.0, "Qwen4-35B-A3B-engram-Q4_0.gguf"),
+    "Q8_0": PleQuantSpec("Q8_0", 20.27, 0.0001, 100.0, "Qwen4-35B-A3B-engram-Q8_0.gguf"),
 }
 
 KV_FORMATS: dict[str, KvFormatSpec] = {
-    "k8v4": KvFormatSpec(
-        name="k8v4",
-        cli_value="k8v4",
-        k_eff_bits=8.5,
-        v_eff_bits=4.5,
-        host_meta_mib_per_256k=153.6,
-        delta_kld=0.0002,
-        quality_score=99.0,
-        speed_factor=0.97,
-    ),
-    "Block-GTQ 3.5b": KvFormatSpec(
-        name="Block-GTQ 3.5b",
-        cli_value="block-gtq-3.5b",
-        k_eff_bits=3.75,  # RoPE 64d @ 5b + NoPE 192d @ 3b + scale metadata
-        v_eff_bits=3.75,
-        host_meta_mib_per_256k=76.8,
-        delta_kld=0.0004,
-        quality_score=97.5,
-        speed_factor=1.00,
-    ),
-    "Octave 3-bit": KvFormatSpec(
-        name="Octave 3-bit",
-        cli_value="octave-3b",
-        k_eff_bits=3.25,
-        v_eff_bits=3.25,
-        host_meta_mib_per_256k=64.0,
-        delta_kld=0.0014,
-        quality_score=90.0,
-        speed_factor=0.98,
-    ),
+    "k8v4": KvFormatSpec("k8v4", "k8v4", 8.5, 4.5, 153.6, 0.0002, 99.0, 0.97),
+    "Block-GTQ 3.5b": KvFormatSpec("Block-GTQ 3.5b", "block-gtq-3.5b", 3.75, 3.75, 76.8, 0.0004, 97.5, 1.00),
+    "Octave 3-bit": KvFormatSpec("Octave 3-bit", "octave-3b", 3.25, 3.25, 64.0, 0.0014, 90.0, 0.98),
 }
 
 KV_FORMAT_ALIASES: dict[str, str] = {
@@ -219,20 +160,14 @@ KV_FORMAT_ALIASES: dict[str, str] = {
 
 MULTITASK_PROFILES: dict[str, MultitaskProfile] = {
     "multitask_light": MultitaskProfile(
-        name="multitask_light",
-        description="Light multitasking: >= 6.50 GiB free RAM (25.50 GiB Strata+OS ceiling, strict 0-SSD)",
-        min_free_ram_gib=6.50,
-        max_ram_gib=25.50,
-        min_free_ram_mib=6656,
-        conversation_cache_slots=2,
+        "multitask_light",
+        "Light multitasking: >= 6.50 GiB free RAM (25.50 GiB Strata+OS ceiling, strict 0-SSD)",
+        6.50, 25.50, 6656, 2,
     ),
     "multitask_heavy": MultitaskProfile(
-        name="multitask_heavy",
-        description="Heavy multitasking (Browser + IDE + Mod build): >= 8.50 GiB free RAM (23.50 GiB ceiling, strict 0-SSD)",
-        min_free_ram_gib=8.50,
-        max_ram_gib=23.50,
-        min_free_ram_mib=8704,
-        conversation_cache_slots=1,
+        "multitask_heavy",
+        "Heavy multitasking (Browser + IDE + Mod build): >= 8.50 GiB free RAM (23.50 GiB ceiling, strict 0-SSD)",
+        8.50, 23.50, 8704, 1,
     ),
 }
 
@@ -372,15 +307,13 @@ def parse_ctx_k(raw: str | int) -> int:
     else:
         s = str(raw).strip().lower()
         if s.endswith("k"):
-            f = _require_finite("ctx", float(s[:-1]), strictly_positive=True)
-            val = int(round(f))
+            val = int(round(_require_finite("ctx", float(s[:-1]), strictly_positive=True)))
         elif s.endswith("m"):
-            f = _require_finite("ctx", float(s[:-1]), strictly_positive=True)
-            val = int(round(f * 1024.0))
+            val = int(round(_require_finite("ctx", float(s[:-1]), strictly_positive=True) * 1024.0))
         else:
             val = int(s)
     if val >= 65536 and val % 1024 == 0:
-        val = val // 1024
+        val //= 1024
     if val <= 0:
         raise ValueError(f"Context size must be > 0, got {raw!r}")
     return val
@@ -404,19 +337,13 @@ def default_qwen4_layer_weights(num_layers: int = NUM_MOE_LAYERS) -> list[float]
     return [1.35 if i <= 2 else (0.90 if i % 4 == 3 else 1.00) for i in range(num_layers)]
 
 
-def default_zipf_expert_scores(
-    num_layers: int = NUM_MOE_LAYERS,
-    experts_per_layer: int = NUM_EXPERTS_PER_LAYER,
-) -> list[list[float]]:
-    """Deterministic Zipfian expert activation frequency priors per layer.
-
-    Matches Qwen4-35B-A3B routed expert Zipf skew (slightly sharper in early/middle
-    GDN layers and flatter in QSA layers) so concave-knapsack produces optimal
-    nonuniform 40-layer pin allocation when VRAM cannot hold all 10,240 experts.
-    """
-    scores: list[list[float]] = []
+@lru_cache(maxsize=8)
+def _cached_default_zipf_scores(
+    num_layers: int,
+    experts_per_layer: int,
+) -> tuple[tuple[float, ...], ...]:
+    rows: list[tuple[float, ...]] = []
     for layer_idx in range(num_layers):
-        # Slightly varied Zipf exponent across layer bands
         if layer_idx <= 2:
             alpha = 0.88
         elif layer_idx % 4 == 3:
@@ -426,9 +353,17 @@ def default_zipf_expert_scores(
         else:
             alpha = 0.78
         row = [1.0 / ((rank + 1.0) ** alpha) for rank in range(experts_per_layer)]
-        total = sum(row)
-        scores.append([v / total for v in row])
-    return scores
+        inv_total = 1.0 / sum(row)
+        rows.append(tuple(v * inv_total for v in row))
+    return tuple(rows)
+
+
+def default_zipf_expert_scores(
+    num_layers: int = NUM_MOE_LAYERS,
+    experts_per_layer: int = NUM_EXPERTS_PER_LAYER,
+) -> list[list[float]]:
+    """Deterministic Zipfian expert activation frequency priors per layer."""
+    return [list(row) for row in _cached_default_zipf_scores(num_layers, experts_per_layer)]
 
 
 def allocate_nonuniform_moe_slots(
@@ -446,73 +381,68 @@ def allocate_nonuniform_moe_slots(
     total_experts = num_layers * experts_per_layer
     clamped = max(0, min(int(total_slots), total_experts))
 
-    if clamped == total_experts:
-        layer_slots = tuple([experts_per_layer] * num_layers)
+    if clamped == 0 or clamped == total_experts:
+        per_layer = experts_per_layer if clamped == total_experts else 0
         return MoePinPlan(
             num_layers=num_layers,
             experts_per_layer=experts_per_layer,
             total_experts=total_experts,
-            pinned_slots=total_experts,
-            cold_slots=0,
-            residency_pct=100.0,
-            layer_slots=layer_slots,
-            min_layer_slots=experts_per_layer,
-            max_layer_slots=experts_per_layer,
-            is_nonuniform=False,
-        )
-
-    if clamped == 0:
-        layer_slots = tuple([0] * num_layers)
-        return MoePinPlan(
-            num_layers=num_layers,
-            experts_per_layer=experts_per_layer,
-            total_experts=total_experts,
-            pinned_slots=0,
-            cold_slots=total_experts,
-            residency_pct=0.0,
-            layer_slots=layer_slots,
-            min_layer_slots=0,
-            max_layer_slots=0,
+            pinned_slots=clamped,
+            cold_slots=total_experts - clamped,
+            residency_pct=100.0 if clamped == total_experts else 0.0,
+            layer_slots=(per_layer,) * num_layers,
+            min_layer_slots=per_layer,
+            max_layer_slots=per_layer,
             is_nonuniform=False,
         )
 
     weights = list(layer_weights) if layer_weights is not None else default_qwen4_layer_weights(num_layers)
-    raw_scores = expert_scores if expert_scores is not None else default_zipf_expert_scores(num_layers, experts_per_layer)
-    sorted_scores = [sorted((float(v) for v in row), reverse=True) for row in raw_scores]
+    if len(weights) < num_layers:
+        raise ValueError(f"layer_weights length ({len(weights)}) < num_layers ({num_layers})")
+    if expert_scores is None:
+        # Cached Zipf priors are already strictly descending
+        sorted_scores: Sequence[Sequence[float]] = _cached_default_zipf_scores(num_layers, experts_per_layer)
+    else:
+        sorted_scores = [
+            sorted((float(v) if math.isfinite(float(v)) else 0.0 for v in row), reverse=True)
+            for row in expert_scores
+        ]
 
     base_min = min(min_per_layer, clamped // num_layers, experts_per_layer)
-    slots = [base_min for _ in range(num_layers)]
-    remaining = clamped - sum(slots)
+    slots = [base_min] * num_layers
+    remaining = clamped - base_min * num_layers
 
-    heap: list[tuple[float, int]] = []
-    for i in range(num_layers):
-        if slots[i] < experts_per_layer:
-            marginal = weights[i] * sorted_scores[i][slots[i]]
-            heapq.heappush(heap, (-marginal, i))
+    heap: list[tuple[float, int]] = [
+        (-weights[i] * sorted_scores[i][slots[i]], i)
+        for i in range(num_layers)
+        if slots[i] < experts_per_layer
+    ]
+    heapq.heapify(heap)
 
     while remaining > 0 and heap:
-        _, i = heapq.heappop(heap)
+        _, i = heap[0]
         slots[i] += 1
         remaining -= 1
         if slots[i] < experts_per_layer:
-            marginal = weights[i] * sorted_scores[i][slots[i]]
-            heapq.heappush(heap, (-marginal, i))
+            heapq.heapreplace(heap, (-weights[i] * sorted_scores[i][slots[i]], i))
+        else:
+            heapq.heappop(heap)
 
     layer_tuple = tuple(slots)
     pinned = sum(layer_tuple)
-    cold = total_experts - pinned
-    residency_pct = round(100.0 * pinned / total_experts, 2)
+    min_s = min(layer_tuple)
+    max_s = max(layer_tuple)
     return MoePinPlan(
         num_layers=num_layers,
         experts_per_layer=experts_per_layer,
         total_experts=total_experts,
         pinned_slots=pinned,
-        cold_slots=cold,
-        residency_pct=residency_pct,
+        cold_slots=total_experts - pinned,
+        residency_pct=round(100.0 * pinned / total_experts, 2),
         layer_slots=layer_tuple,
-        min_layer_slots=min(layer_tuple),
-        max_layer_slots=max(layer_tuple),
-        is_nonuniform=(min(layer_tuple) != max(layer_tuple)),
+        min_layer_slots=min_s,
+        max_layer_slots=max_s,
+        is_nonuniform=(min_s != max_s),
     )
 
 
@@ -563,7 +493,6 @@ def build_recommended_cli_args(
     kv_spec = KV_FORMATS[normalize_kv_format(cfg.kv_format)]
 
     ctx_tokens = int(cfg.ctx_k) * 1024
-    # Size conversation cache conservatively inside remaining RAM headroom
     safe_conv_cache_mib = max(1024, min(4096, int(max(1.0, ram_margin_gib * 0.5) * 1024)))
     safe_conv_cache_mib = (safe_conv_cache_mib // 512) * 512 or 1024
 
@@ -642,13 +571,11 @@ def evaluate_packing_config(
         if min_free_ram_gib_override is not None
         else base_profile.min_free_ram_gib
     )
-    eff_profile = MultitaskProfile(
-        name=base_profile.name,
-        description=base_profile.description,
+    eff_profile = replace(
+        base_profile,
         min_free_ram_gib=req_free_gib,
         max_ram_gib=total_ram_gib - req_free_gib,
         min_free_ram_mib=max(6656, int(round(req_free_gib * MIB_PER_GIB))),
-        conversation_cache_slots=base_profile.conversation_cache_slots,
     )
 
     # --- 1. VRAM non-expert accounting ---
@@ -659,12 +586,8 @@ def evaluate_packing_config(
     packed_recovered = 0.0 if cfg.q6_q8_packed else Q6_Q8_PACKED_OVERHEAD_MIB
 
     full_kv_mib = compute_full_kv_mib(cfg.ctx_k, kv_key)
-    if cfg.nosi:
-        kv_vram_mib = min(NOSI_HOT_KV_MIB, full_kv_mib)
-        kv_ram_mib = full_kv_mib
-    else:
-        kv_vram_mib = full_kv_mib
-        kv_ram_mib = 0.0
+    kv_vram_mib = min(NOSI_HOT_KV_MIB, full_kv_mib) if cfg.nosi else full_kv_mib
+    kv_ram_mib = full_kv_mib if cfg.nosi else 0.0
 
     ctx_scale_256k = float(cfg.ctx_k) / 256.0
     if cfg.lean_sparse:
@@ -721,8 +644,7 @@ def evaluate_packing_config(
     os_baseline_mib = os_baseline_ram_gib * MIB_PER_GIB
     ple_ram_mib = ple_spec.ram_gib * MIB_PER_GIB
     kv_host_meta_mib = kv_spec.host_meta_mib_per_256k * ctx_scale_256k if cfg.nosi else 0.0
-    ckpt_unit_mib = STATETIER_INT8_CKPT_MIB if cfg.statetier else GDN_FP32_CKPT_MIB
-    gdn_ckpts_mib = float(cfg.checkpoints) * ckpt_unit_mib
+    gdn_ckpts_mib = float(cfg.checkpoints) * (STATETIER_INT8_CKPT_MIB if cfg.statetier else GDN_FP32_CKPT_MIB)
     cold_experts_ram_mib = moe_pin.cold_slots * model_spec.expert_mib
 
     total_ram_mib = (
@@ -776,7 +698,6 @@ def evaluate_packing_config(
 
     # --- 5. Throughput & Composite Quality/Speed Scoring ---
     residency_ratio = moe_pin.pinned_slots / float(TOTAL_ROUTED_EXPERTS)
-    # Zipf residency penalty: <90% VRAM residency incurs PCIe/CPU cold-expert traffic
     if residency_ratio >= 0.999:
         residency_speed = 1.00
     elif residency_ratio >= 0.90:
@@ -784,17 +705,13 @@ def evaluate_packing_config(
     else:
         residency_speed = max(0.32, 0.32 + 0.56 * (residency_ratio / 0.90))
 
-    fr_spec_mult = 1.18 if cfg.fr_spec_48k else 1.00
-    lean_sparse_mult = 1.06 if cfg.lean_sparse else 0.92
-    ctx_penalty = 1.0 / (1.0 + 0.08 * max(0.0, ctx_scale_256k - 1.0))
-
     est_toks = (
         model_spec.base_decode_toks
         * kv_spec.speed_factor
         * residency_speed
-        * fr_spec_mult
-        * lean_sparse_mult
-        * ctx_penalty
+        * (1.18 if cfg.fr_spec_48k else 1.00)
+        * (1.06 if cfg.lean_sparse else 0.92)
+        / (1.0 + 0.08 * max(0.0, ctx_scale_256k - 1.0))
     )
 
     quality_score = (
@@ -803,7 +720,6 @@ def evaluate_packing_config(
         + 0.20 * kv_spec.quality_score
     )
 
-    # Composite score rewards Gold quality + high decode speed + 100% VRAM residency + comfortable RAM margin
     composite = (
         0.48 * quality_score
         + 0.34 * min(100.0, (est_toks / 180.0) * 100.0)
@@ -840,19 +756,7 @@ def evaluate_packing_config(
         )
 
     return PackingEvaluation(
-        config=PackingConfig(
-            ctx_k=cfg.ctx_k,
-            model_quant=cfg.model_quant,
-            ple_quant=cfg.ple_quant,
-            kv_format=kv_key,
-            nosi=cfg.nosi,
-            lean_sparse=cfg.lean_sparse,
-            statetier=cfg.statetier,
-            strip_unused_embd=cfg.strip_unused_embd,
-            q6_q8_packed=cfg.q6_q8_packed,
-            fr_spec_48k=cfg.fr_spec_48k,
-            checkpoints=cfg.checkpoints,
-        ),
+        config=replace(cfg, kv_format=kv_key),
         profile=profile_name,
         feasible=feasible,
         zero_ssd_ok=zero_ssd_ok,
@@ -891,36 +795,29 @@ def optimize_packing(
     p_list = list(ple_quants) if ple_quants else list(PLE_QUANTS.keys())
     k_list = [normalize_kv_format(k) for k in kv_formats] if kv_formats else list(KV_FORMATS.keys())
 
-    all_evals: list[PackingEvaluation] = []
-    for mq in m_list:
-        for pq in p_list:
-            for kv in k_list:
-                cfg = PackingConfig(
-                    ctx_k=ctx_k,
-                    model_quant=mq,
-                    ple_quant=pq,
-                    kv_format=kv,
-                    nosi=True,
-                    lean_sparse=True,
-                    statetier=True,
-                    strip_unused_embd=True,
-                    q6_q8_packed=False,
-                    fr_spec_48k=True,
-                    checkpoints=checkpoints,
-                )
-                ev = evaluate_packing_config(
-                    cfg,
-                    profile_name=profile_name,
-                    vram_cap_mib=vram_cap_mib,
-                    total_ram_gib=total_ram_gib,
-                    min_free_ram_gib_override=min_free_ram_gib_override,
-                    secondary_gpu_vram_mib=secondary_gpu_vram_mib,
-                )
-                all_evals.append(ev)
+    all_evals = [
+        evaluate_packing_config(
+            PackingConfig(
+                ctx_k=ctx_k,
+                model_quant=mq,
+                ple_quant=pq,
+                kv_format=kv,
+                checkpoints=checkpoints,
+            ),
+            profile_name=profile_name,
+            vram_cap_mib=vram_cap_mib,
+            total_ram_gib=total_ram_gib,
+            min_free_ram_gib_override=min_free_ram_gib_override,
+            secondary_gpu_vram_mib=secondary_gpu_vram_mib,
+        )
+        for mq in m_list
+        for pq in p_list
+        for kv in k_list
+    ]
 
-    feasible_evals = [e for e in all_evals if e.feasible]
-    feasible_evals.sort(
-        key=lambda e: (-e.composite_score, -e.quality_score, -e.estimated_decode_toks, e.ram.total_ram_mib)
+    feasible_evals = sorted(
+        (e for e in all_evals if e.feasible),
+        key=lambda e: (-e.composite_score, -e.quality_score, -e.estimated_decode_toks, e.ram.total_ram_mib),
     )
     infeasible_evals = [e for e in all_evals if not e.feasible]
 
@@ -928,26 +825,24 @@ def optimize_packing(
     profile_obj = MULTITASK_PROFILES[profile_name]
     req_free = min_free_ram_gib_override if min_free_ram_gib_override is not None else profile_obj.min_free_ram_gib
 
+    target_hw: dict[str, Any] = {
+        "gpu": GPU_NAME,
+        "arch": GPU_ARCH,
+        "vram_cap_mib": round(float(vram_cap_mib), 2),
+        "vram_cap_gib": round(float(vram_cap_mib) / MIB_PER_GIB, 2),
+        "cpu": CPU_NAME,
+        "total_ram_gib": round(float(total_ram_gib), 2),
+        "strict_zero_ssd": True,
+    }
+    if secondary_gpu_vram_mib > 0.0:
+        combined = float(vram_cap_mib) + float(secondary_gpu_vram_mib)
+        target_hw["secondary_gpu_vram_mib"] = round(float(secondary_gpu_vram_mib), 2)
+        target_hw["combined_vram_cap_mib"] = round(combined, 2)
+        target_hw["combined_vram_cap_gib"] = round(combined / MIB_PER_GIB, 2)
+
     return {
         "ok": best is not None,
-        "target_hardware": {
-            "gpu": GPU_NAME,
-            "arch": GPU_ARCH,
-            "vram_cap_mib": round(float(vram_cap_mib), 2),
-            "vram_cap_gib": round(float(vram_cap_mib) / MIB_PER_GIB, 2),
-            "cpu": CPU_NAME,
-            "total_ram_gib": round(float(total_ram_gib), 2),
-            "strict_zero_ssd": True,
-            **(
-                {
-                    "secondary_gpu_vram_mib": round(float(secondary_gpu_vram_mib), 2),
-                    "combined_vram_cap_mib": round(float(vram_cap_mib) + float(secondary_gpu_vram_mib), 2),
-                    "combined_vram_cap_gib": round((float(vram_cap_mib) + float(secondary_gpu_vram_mib)) / MIB_PER_GIB, 2),
-                }
-                if secondary_gpu_vram_mib > 0.0
-                else {}
-            ),
-        },
+        "target_hardware": target_hw,
         "request": {
             "ctx_k": ctx_k,
             "ctx_tokens": ctx_k * 1024,
@@ -1008,10 +903,7 @@ def _format_human_summary(result: Mapping[str, Any]) -> str:
             )
         return "\n".join(lines)
 
-    cfg = rec["config"]
-    vram = rec["vram"]
-    ram = rec["ram"]
-    moe = rec["moe_pin"]
+    cfg, vram, ram, moe = rec["config"], rec["vram"], rec["ram"], rec["moe_pin"]
     lines.extend([
         "",
         f"Recommended: {cfg['model_quant']} + PLE {cfg['ple_quant']} + KV {cfg['kv_format']} "
@@ -1032,26 +924,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Strict 0-SSD 512K VRAM/RAM Packer for RX 7800 XT (gfx1101) + Ryzen 7 9700X + 32 GB DDR5"
     )
     p.add_argument("--ctx", default="512", help="Context size in K tokens (e.g. 256, 512, 1024, or 524288)")
-    p.add_argument(
-        "--profile",
-        choices=sorted(MULTITASK_PROFILES.keys()),
-        default="multitask_heavy",
-        help="Concurrent multitasking RAM profile",
-    )
+    p.add_argument("--profile", choices=sorted(MULTITASK_PROFILES.keys()), default="multitask_heavy", help="Concurrent multitasking RAM profile")
     p.add_argument("--min-free-ram-gib", type=float, default=None, help="Optional override for minimum free RAM (GiB)")
     p.add_argument("--vram-cap-mib", type=float, default=DEFAULT_VRAM_CAP_MIB, help="Hard VRAM cap in MiB (default 14848)")
-    p.add_argument(
-        "--secondary-gpu-vram-mib",
-        type=float,
-        default=0.0,
-        help="Optional secondary GPU safe VRAM cap in MiB (e.g. 11264 for RTX 3060 12 GiB CUDA sm_86)",
-    )
-    p.add_argument(
-        "--secondary-gpu-preset",
-        choices=sorted(SECONDARY_GPU_PRESETS.keys()),
-        default="none",
-        help="Optional secondary GPU preset (default: none; rtx3060_12g adds 11264 MiB safe CUDA cap)",
-    )
+    p.add_argument("--secondary-gpu-vram-mib", type=float, default=0.0, help="Optional secondary GPU safe VRAM cap in MiB (e.g. 11264 for RTX 3060 12 GiB CUDA sm_86)")
+    p.add_argument("--secondary-gpu-preset", choices=sorted(SECONDARY_GPU_PRESETS.keys()), default="none", help="Optional secondary GPU preset (default: none; rtx3060_12g adds 11264 MiB safe CUDA cap)")
     p.add_argument("--total-ram-gib", type=float, default=DEFAULT_TOTAL_RAM_GIB, help="Total physical RAM in GiB (default 32.0)")
     p.add_argument("--model-quant", choices=sorted(MODEL_QUANTS.keys()), default=None, help="Filter to a single model quant")
     p.add_argument("--ple-quant", choices=sorted(PLE_QUANTS.keys()), default=None, help="Filter to a single PLE quant")

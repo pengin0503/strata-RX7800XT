@@ -49,6 +49,8 @@ DFLASH2_GB = 0.552              # the DFlash 2 sidecar every build downloads bes
 DEFAULT_CONTEXT = 32768          # docs/10-GUI-TUI.md default: 32K (up to 1M available)
 CONTEXTS = [8192, 32768, 65536, 131072, 262144]
 MAX_CONTEXT = 1048576
+_MAX_CONTEXT_STEPS = tuple(sorted({*CONTEXTS, 393216, 524288, MAX_CONTEXT}))
+_FALLBACK_CONTEXT_STEPS = tuple(sorted({*CONTEXTS, 1024, 2048, 4096}, reverse=True))
 DEFAULT_PARALLEL = 1
 PARALLEL_CHOICES = (1, 4, 8, 32, 64)
 MAX_PARALLEL = 64
@@ -480,10 +482,11 @@ def compute(build: str, vram_gib: float, ram_gib: float, ctx: int | None = None,
         # and the global K/V when it is not moved to the host. That must fit the card beside the dense weights and the one-slot base.
         one = dict(vision=vision_in_vram, dspark=dspark, fp8_kv=fp8_kv, hybrid=True, host_offload_global_kv=True, backend=backend_low)
         base = non_expert_gb(ctx, 1, **one)
-        slot_extra = max(0.0, non_expert_gb(ctx, parallel, **one) - base)
+        par_offload = non_expert_gb(ctx, parallel, **one)
+        slot_extra = max(0.0, par_offload - base)
         kv_in_card = 0.0
         if not use_host_kv:
-            kv_in_card = non_expert_gb(ctx, parallel, **{**one, "host_offload_global_kv": False}) - non_expert_gb(ctx, parallel, **one)
+            kv_in_card = non_expert_gb(ctx, parallel, **{**one, "host_offload_global_kv": False}) - par_offload
         room = vram_gb - dense_total - base
         kv_fits = (room - slot_extra - kv_in_card) >= 0.0 if (not use_host_kv or slot_extra > 0.0) else True
     return {
@@ -541,19 +544,11 @@ def place(build: str, vram_gib: float | None, ram_gib: float, unified: bool = Fa
 
 def mode(placed: dict | float) -> str:
     """Placement verdict: full_vram (100% GPU/UMA), hybrid_ram_vram (zero SSD spill), near_resident_ssd, or cross_tier_ssd."""
-    if isinstance(placed, dict):
-        ssd_gb = _finite_nonneg(placed.get("ssd_gb", 0.0), 0.0)
-        if ssd_gb <= 0.05:
-            return "full_vram" if placed.get("full_vram") else "ram_vram_zero_ssd"
-        if ssd_gb <= SSD_NEAR_RESIDENT_GB:
-            return "near_resident_ssd"
-        return "cross_tier_ssd"
-    ssd_gb = _finite_nonneg(placed, 0.0)
+    is_dict = isinstance(placed, dict)
+    ssd_gb = _finite_nonneg(placed.get("ssd_gb", 0.0) if is_dict else placed, 0.0)
     if ssd_gb <= 0.05:
-        return "ram_vram_zero_ssd"
-    if ssd_gb <= SSD_NEAR_RESIDENT_GB:
-        return "near_resident_ssd"
-    return "cross_tier_ssd"
+        return "full_vram" if (is_dict and placed.get("full_vram")) else "ram_vram_zero_ssd"
+    return "near_resident_ssd" if ssd_gb <= SSD_NEAR_RESIDENT_GB else "cross_tier_ssd"
 
 
 def fits(build: str, vram_gib: float | None, ram_gib: float, unified: bool = False, ctx: int | None = None,
@@ -650,7 +645,7 @@ def max_context(build: str, vram_gib: float | None, ram_gib: float, unified: boo
     (never refused, never a smaller build): 0 when even the smallest context needs the SSD.  The K/V of a longer context goes to RAM
     first (Host KV Offload), then the experts' share of the card shrinks."""
     best = 0
-    for c in sorted({*CONTEXTS, 393216, 524288, MAX_CONTEXT}):
+    for c in _MAX_CONTEXT_STEPS:
         placed = place(build, vram_gib, ram_gib, unified, c, vision, parallel, dspark, extra_vram_gib=extra_vram_gib, backend=backend, desktop=desktop,
                        ram_free_gib=ram_free_gib, sm=sm)
         if placed["ssd_gb"] > 0.05 or not placed.get("kv_fits", True):
@@ -736,19 +731,22 @@ def group_gpus_by_backend(gpus: list[dict] | None) -> dict[str, list[dict]]:
     return groups
 
 
-def effective_extra_vram_gib(gpus: list[dict] | None, *, backend: str | None = None) -> float:
-    """Combined secondary-GPU VRAM (GiB) reachable within one runtime backend (never mixes ROCm + CUDA VRAM)."""
+def _same_backend_gpus(gpus: list[dict] | None, backend: str | None = None) -> list[dict]:
     groups = group_gpus_by_backend(gpus)
     if not groups:
-        return 0.0
+        return []
     want = _norm_backend(backend)
     if want:
-        pool = groups.get(want, [])
-    elif len(groups) == 1:
-        pool = next(iter(groups.values()))
-    else:
-        first = next((g for g in (gpus or []) if isinstance(g, dict)), None)
-        pool = groups.get(gpu_backend_of(first) or "unknown", [])
+        return groups.get(want, [])
+    if len(groups) == 1:
+        return next(iter(groups.values()))
+    first = next((g for g in (gpus or []) if isinstance(g, dict)), None)
+    return groups.get(gpu_backend_of(first) or "unknown", [])
+
+
+def effective_extra_vram_gib(gpus: list[dict] | None, *, backend: str | None = None) -> float:
+    """Combined secondary-GPU VRAM (GiB) reachable within one runtime backend (never mixes ROCm + CUDA VRAM)."""
+    pool = _same_backend_gpus(gpus, backend)
     if len(pool) < 2:
         return 0.0
     return round(sum(_finite_nonneg(g.get("vram_gib") if g.get("vram_gib") is not None else g.get("vram_gb"), 0.0) for g in pool[1:4]), 2)
@@ -758,16 +756,7 @@ def multi_gpu_flags(gpus: list[dict], *, windows: bool = False, backend: str | N
     """Automatic multi-GPU flags for 2..4 same-backend discrete GPUs: uses --layer-split auto across 2..4 GPUs
     so both experts AND global/SWA KV span the full combined VRAM without duplicating trunk/KV (#6592, #6631).
     On heterogeneous AMD ROCm + NVIDIA CUDA hosts, only same-backend cards are combined."""
-    groups = group_gpus_by_backend(gpus)
-    want = _norm_backend(backend)
-    if want:
-        same = groups.get(want, [])
-    elif len(groups) <= 1:
-        same = next(iter(groups.values()), [])
-    else:
-        first = next((g for g in (gpus or []) if isinstance(g, dict)), None)
-        same = groups.get(gpu_backend_of(first) or "unknown", [])
-    n = min(4, len(same))
+    n = min(4, len(_same_backend_gpus(gpus, backend)))
     if n < 2:
         return []
     return ["--gpus", str(n), "--layer-split", "auto"]
@@ -804,7 +793,7 @@ def max_parallel(build: str, vram_gib: float | None, ram_gib: float, unified: bo
     want = None if requested is None else _safe_slots(requested)
     ctx_at_want = 0
     if want is not None and want > best:
-        for c in sorted(set(CONTEXTS + [1024, 2048, 4096]), reverse=True):
+        for c in _FALLBACK_CONTEXT_STEPS:
             if c < n_ctx and parallel_fits(build, vram_gib, ram_gib, unified, c, want, **kw):
                 ctx_at_want = c
                 break

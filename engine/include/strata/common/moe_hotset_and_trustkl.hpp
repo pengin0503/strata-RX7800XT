@@ -32,6 +32,8 @@
 #include <utility>
 #include <vector>
 
+#include "strata/common/rx7800xt_env_guard.hpp"
+
 namespace strata::common {
 
 // ---------------------------------------------------------------------------
@@ -47,25 +49,6 @@ inline constexpr const char* kEnvColdDynamicTopK = "STRATA_COLD_DYNAMIC_TOPK";
 
 namespace moe_detail {
 
-inline const char* read_env_cstr(const char* name) noexcept {
-    if (name == nullptr || name[0] == '\0') {
-        return nullptr;
-    }
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4996)
-#endif
-    const char* val = std::getenv(name);
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-    return val;
-}
-
-inline bool is_exact_one(const char* val) noexcept {
-    return val != nullptr && val[0] == '1' && val[1] == '\0';
-}
-
 inline bool is_exact_zero(const char* val) noexcept {
     return val != nullptr && val[0] == '0' && val[1] == '\0';
 }
@@ -73,22 +56,22 @@ inline bool is_exact_zero(const char* val) noexcept {
 }  // namespace moe_detail
 
 inline bool moe_env_flag_enabled(const char* name) noexcept {
-    return moe_detail::is_exact_one(moe_detail::read_env_cstr(name));
+    return is_exact_one(default_env_lookup(name));
 }
 
 inline bool hotset_enabled_from_env() noexcept {
-    const char* primary = moe_detail::read_env_cstr(kEnvMoeRx7800XtHotset);
-    if (moe_detail::is_exact_one(primary)) return true;
+    const char* primary = default_env_lookup(kEnvMoeRx7800XtHotset);
+    if (is_exact_one(primary)) return true;
     if (moe_detail::is_exact_zero(primary)) return false;
-    return moe_detail::is_exact_one(moe_detail::read_env_cstr(kEnvMinicpm5HotsetRebalance));
+    return is_exact_one(default_env_lookup(kEnvMinicpm5HotsetRebalance));
 }
 
 inline bool trustkl_enabled_from_env() noexcept {
-    const char* primary = moe_detail::read_env_cstr(kEnvRx7800XtTrustKl);
-    if (moe_detail::is_exact_one(primary)) return true;
+    const char* primary = default_env_lookup(kEnvRx7800XtTrustKl);
+    if (is_exact_one(primary)) return true;
     if (moe_detail::is_exact_zero(primary)) return false;
-    return moe_detail::is_exact_one(moe_detail::read_env_cstr(kEnvMinicpm5TrustKlTopK)) ||
-           moe_detail::is_exact_one(moe_detail::read_env_cstr(kEnvColdDynamicTopK));
+    return is_exact_one(default_env_lookup(kEnvMinicpm5TrustKlTopK)) ||
+           is_exact_one(default_env_lookup(kEnvColdDynamicTopK));
 }
 
 // ---------------------------------------------------------------------------
@@ -176,13 +159,9 @@ public:
           tiers_(total_slots_, SlotTier::Cold),
           stage_hits_(total_slots_, 0),
           last_touch_(total_slots_, 0),
-          splits_(n_layers),
+          splits_(n_layers, compute_split(default_layer_capacity)),
           hot_members_(n_layers),
-          stage_members_(n_layers) {
-        for (std::uint32_t l = 0; l < n_layers_; ++l) {
-            splits_[l] = compute_split(default_layer_capacity);
-        }
-    }
+          stage_members_(n_layers) {}
 
     std::uint32_t n_layers() const noexcept { return n_layers_; }
     std::uint32_t n_experts() const noexcept { return n_experts_; }
@@ -191,8 +170,7 @@ public:
     const CacheStats& stats() const noexcept { return stats_; }
 
     LayerSplit layer_split(std::uint32_t layer) const noexcept {
-        if (layer >= n_layers_) return LayerSplit{};
-        return splits_[layer];
+        return (layer < n_layers_) ? splits_[layer] : LayerSplit{};
     }
 
     void set_layer_capacity(std::uint32_t layer, std::uint32_t total_capacity) {
@@ -219,8 +197,7 @@ public:
     }
 
     SlotTier tier_of(std::uint32_t layer, std::uint32_t expert) const noexcept {
-        if (!valid_index(layer, expert)) return SlotTier::Cold;
-        return tiers_[flat_index(layer, expert)];
+        return valid_index(layer, expert) ? tiers_[flat_index(layer, expert)] : SlotTier::Cold;
     }
 
     bool is_hot(std::uint32_t layer, std::uint32_t expert) const noexcept {
@@ -250,22 +227,14 @@ public:
         if (split.hot_capacity == 0) return false;
 
         const std::size_t idx = flat_index(layer, expert);
-        const std::uint64_t tick = ++clock_;
-        last_touch_[idx] = tick;
+        last_touch_[idx] = ++clock_;
 
-        if (tiers_[idx] == SlotTier::Hot) {
-            return true;
-        }
+        if (tiers_[idx] == SlotTier::Hot) return true;
         if (tiers_[idx] == SlotTier::Stage) {
             remove_member(stage_members_[layer], expert);
             stage_hits_[idx] = 0;
         }
-        if (hot_members_[layer].size() >= split.hot_capacity) {
-            evict_lru_from(layer, hot_members_[layer], SlotTier::Hot);
-            ++stats_.hot_evictions;
-        }
-        tiers_[idx] = SlotTier::Hot;
-        hot_members_[layer].push_back(expert);
+        admit_to_hot(layer, expert, idx, split.hot_capacity);
         return true;
     }
 
@@ -273,8 +242,7 @@ public:
         if (!valid_index(layer, expert)) return AccessOutcome::Invalid;
 
         const std::size_t idx = flat_index(layer, expert);
-        const std::uint64_t tick = ++clock_;
-        last_touch_[idx] = tick;
+        last_touch_[idx] = ++clock_;
         const LayerSplit split = splits_[layer];
 
         if (tiers_[idx] == SlotTier::Hot) {
@@ -284,16 +252,10 @@ public:
 
         if (tiers_[idx] == SlotTier::Stage) {
             ++stats_.stage_hits;
-            ++stage_hits_[idx];
-            if (stage_hits_[idx] >= promote_threshold_ && split.hot_capacity > 0) {
+            if (++stage_hits_[idx] >= promote_threshold_ && split.hot_capacity > 0) {
                 remove_member(stage_members_[layer], expert);
                 stage_hits_[idx] = 0;
-                if (hot_members_[layer].size() >= split.hot_capacity) {
-                    evict_lru_from(layer, hot_members_[layer], SlotTier::Hot);
-                    ++stats_.hot_evictions;
-                }
-                tiers_[idx] = SlotTier::Hot;
-                hot_members_[layer].push_back(expert);
+                admit_to_hot(layer, expert, idx, split.hot_capacity);
                 ++stats_.promotions;
                 return AccessOutcome::PromotedToHot;
             }
@@ -303,6 +265,11 @@ public:
         // Cold miss: admit into probationary STAGE (or HOT only if stage_capacity == 0).
         ++stats_.cold_misses;
         if (split.stage_capacity > 0) {
+            if (promote_threshold_ <= 1 && split.hot_capacity > 0) {
+                admit_to_hot(layer, expert, idx, split.hot_capacity);
+                ++stats_.promotions;
+                return AccessOutcome::PromotedToHot;
+            }
             if (stage_members_[layer].size() >= split.stage_capacity) {
                 evict_lru_from(layer, stage_members_[layer], SlotTier::Stage);
                 ++stats_.stage_evictions;
@@ -310,25 +277,8 @@ public:
             tiers_[idx] = SlotTier::Stage;
             stage_hits_[idx] = 1;
             stage_members_[layer].push_back(expert);
-            if (promote_threshold_ <= 1 && split.hot_capacity > 0) {
-                remove_member(stage_members_[layer], expert);
-                stage_hits_[idx] = 0;
-                if (hot_members_[layer].size() >= split.hot_capacity) {
-                    evict_lru_from(layer, hot_members_[layer], SlotTier::Hot);
-                    ++stats_.hot_evictions;
-                }
-                tiers_[idx] = SlotTier::Hot;
-                hot_members_[layer].push_back(expert);
-                ++stats_.promotions;
-                return AccessOutcome::PromotedToHot;
-            }
         } else if (split.hot_capacity > 0) {
-            if (hot_members_[layer].size() >= split.hot_capacity) {
-                evict_lru_from(layer, hot_members_[layer], SlotTier::Hot);
-                ++stats_.hot_evictions;
-            }
-            tiers_[idx] = SlotTier::Hot;
-            hot_members_[layer].push_back(expert);
+            admit_to_hot(layer, expert, idx, split.hot_capacity);
         }
         return AccessOutcome::MissCold;
     }
@@ -349,8 +299,7 @@ public:
 
 private:
     static double clamp_hot_ratio(double r) noexcept {
-        if (!std::isfinite(r)) return 0.85;
-        return std::min(1.0, std::max(0.0, r));
+        return std::isfinite(r) ? std::clamp(r, 0.0, 1.0) : 0.85;
     }
 
     bool valid_index(std::uint32_t layer, std::uint32_t expert) const noexcept {
@@ -360,6 +309,16 @@ private:
     std::size_t flat_index(std::uint32_t layer, std::uint32_t expert) const noexcept {
         return static_cast<std::size_t>(layer) * static_cast<std::size_t>(n_experts_) +
                static_cast<std::size_t>(expert);
+    }
+
+    void admit_to_hot(std::uint32_t layer, std::uint32_t expert,
+                      std::size_t idx, std::uint32_t hot_capacity) {
+        if (hot_members_[layer].size() >= hot_capacity) {
+            evict_lru_from(layer, hot_members_[layer], SlotTier::Hot);
+            ++stats_.hot_evictions;
+        }
+        tiers_[idx] = SlotTier::Hot;
+        hot_members_[layer].push_back(expert);
     }
 
     LayerSplit compute_split(std::uint32_t cap) const noexcept {
@@ -372,14 +331,14 @@ private:
         std::uint32_t hot = static_cast<std::uint32_t>(
             std::floor(static_cast<double>(cap) * hot_ratio_ + 1e-9));
         if (hot_ratio_ > 0.0 && hot_ratio_ < 1.0) {
-            hot = std::max<std::uint32_t>(1u, std::min<std::uint32_t>(hot, cap - 1u));
+            hot = std::clamp<std::uint32_t>(hot, 1u, cap - 1u);
         } else {
             hot = std::min<std::uint32_t>(hot, cap);
         }
         return LayerSplit{cap, hot, cap - hot};
     }
 
-    static void remove_member(std::vector<std::uint32_t>& members, std::uint32_t expert) {
+    static void remove_member(std::vector<std::uint32_t>& members, std::uint32_t expert) noexcept {
         for (std::size_t i = 0; i < members.size(); ++i) {
             if (members[i] == expert) {
                 members[i] = members.back();
@@ -391,19 +350,19 @@ private:
 
     void evict_lru_from(std::uint32_t layer,
                         std::vector<std::uint32_t>& members,
-                        SlotTier expected_tier) {
+                        SlotTier expected_tier) noexcept {
         if (members.empty()) return;
         std::size_t victim_pos = 0;
         std::uint64_t oldest_tick = std::numeric_limits<std::uint64_t>::max();
+        const std::size_t base = static_cast<std::size_t>(layer) * static_cast<std::size_t>(n_experts_);
         for (std::size_t i = 0; i < members.size(); ++i) {
-            const std::size_t idx = flat_index(layer, members[i]);
-            if (last_touch_[idx] < oldest_tick) {
-                oldest_tick = last_touch_[idx];
+            const std::uint64_t t = last_touch_[base + members[i]];
+            if (t < oldest_tick) {
+                oldest_tick = t;
                 victim_pos = i;
             }
         }
-        const std::uint32_t victim_expert = members[victim_pos];
-        const std::size_t victim_idx = flat_index(layer, victim_expert);
+        const std::size_t victim_idx = base + members[victim_pos];
         if (tiers_[victim_idx] == expected_tier) {
             tiers_[victim_idx] = SlotTier::Cold;
             stage_hits_[victim_idx] = 0;
@@ -438,11 +397,11 @@ public:
         Win11 = 1,
     };
 
-    static constexpr double kLinuxVramCapGiB = 15.50;
-    static constexpr double kWin11VramCapGiB = 14.50;
+    static constexpr double kLinuxVramCapGiB = kLinuxRocmVramCapGiB;       // 15.50 GiB
+    static constexpr double kWin11VramCapGiB = kWin11WddmVramCapGiB;       // 14.50 GiB
     static constexpr double kGiBToMiB = 1024.0;
-    static constexpr double kLinuxVramCapMiB = kLinuxVramCapGiB * kGiBToMiB;   // 15872.0 MiB
-    static constexpr double kWin11VramCapMiB = kWin11VramCapGiB * kGiBToMiB;   // 14848.0 MiB
+    static constexpr double kLinuxVramCapMiB = static_cast<double>(kLinuxRocmVramCapMiB);  // 15872.0 MiB
+    static constexpr double kWin11VramCapMiB = static_cast<double>(kWin11WddmVramCapMiB);  // 14848.0 MiB
 
     static constexpr OsPlatform default_platform() noexcept {
 #if defined(_WIN32)
@@ -507,8 +466,7 @@ public:
         const std::size_t idx = flat_index(layer, expert);
         const std::uint64_t cur = layer_steps_[layer];
         const double w = (std::isfinite(weight) && weight > 0.0) ? weight : 0.0;
-        const double decayed = decayed_value(idx, cur);
-        ema_scores_[idx] = decayed + ema_alpha_ * w;
+        ema_scores_[idx] = decayed_value(idx, cur) + ema_alpha_ * w;
         last_step_[idx] = cur;
     }
 
@@ -525,10 +483,12 @@ public:
         if (layer >= n_layers_ || count == 0 || n_experts_ == 0) return ids;
 
         const std::uint32_t k = std::min(count, n_experts_);
+        const std::size_t base = static_cast<std::size_t>(layer) * static_cast<std::size_t>(n_experts_);
+        const std::uint64_t cur_step = layer_steps_[layer];
         std::vector<std::pair<double, std::uint32_t>> scored;
         scored.reserve(n_experts_);
         for (std::uint32_t e = 0; e < n_experts_; ++e) {
-            scored.emplace_back(frequency(layer, e), e);
+            scored.emplace_back(decayed_value(base + e, cur_step), e);
         }
         std::partial_sort(
             scored.begin(),
@@ -554,28 +514,25 @@ public:
         HotsetPlan plan{};
         plan.vram_cap_mib = vram_cap_mib(platform);
         plan.layer_hot_counts.assign(n_layers_, 0);
-        if (n_layers_ == 0 || n_experts_ == 0) {
-            plan.total_estimated_vram_mib = std::max(0.0, fixed_vram_mib);
-            plan.within_vram_cap = (plan.total_estimated_vram_mib <= plan.vram_cap_mib);
-            return plan;
-        }
-
         const double safe_fixed = (std::isfinite(fixed_vram_mib) && fixed_vram_mib > 0.0)
                                       ? fixed_vram_mib
                                       : 0.0;
         const double budget_mib = std::max(0.0, plan.vram_cap_mib - safe_fixed);
-        if (!std::isfinite(expert_size_mib) || expert_size_mib <= 0.0 || budget_mib <= 0.0) {
+        if (n_layers_ == 0 || n_experts_ == 0 ||
+            !std::isfinite(expert_size_mib) || expert_size_mib <= 0.0 || budget_mib <= 0.0) {
             plan.total_estimated_vram_mib = safe_fixed;
             plan.within_vram_cap = (plan.total_estimated_vram_mib <= plan.vram_cap_mib);
             return plan;
         }
 
-        const std::uint64_t raw_max_slots = static_cast<std::uint64_t>(
-            std::floor(budget_mib / expert_size_mib));
-        const std::uint64_t max_possible =
-            static_cast<std::uint64_t>(n_layers_) * static_cast<std::uint64_t>(n_experts_);
-        const std::uint32_t total_slots = static_cast<std::uint32_t>(
-            std::min<std::uint64_t>(raw_max_slots, max_possible));
+        const std::uint64_t max_possible = std::min<std::uint64_t>(
+            static_cast<std::uint64_t>(n_layers_) * static_cast<std::uint64_t>(n_experts_),
+            std::numeric_limits<std::uint32_t>::max());
+        const double raw_slots_d = std::floor(budget_mib / expert_size_mib);
+        const std::uint32_t total_slots =
+            (!std::isfinite(raw_slots_d) || raw_slots_d >= static_cast<double>(max_possible))
+                ? static_cast<std::uint32_t>(max_possible)
+                : static_cast<std::uint32_t>(std::max(0.0, raw_slots_d));
 
         if (total_slots == 0) {
             plan.total_estimated_vram_mib = safe_fixed;
@@ -583,24 +540,22 @@ public:
             return plan;
         }
 
-        // Compute per-layer Zipf concentration/demand weights from observed EMA distributions.
-        // Layers with higher entropy/spread or active demand receive proportional priority,
-        // falling back to uniform allocation when cold/unobserved.
+        // Compute per-layer Zipf concentration/demand weights (inverse Simpson index).
         std::vector<double> layer_demand(n_layers_, 0.0);
         double total_demand = 0.0;
         for (std::uint32_t l = 0; l < n_layers_; ++l) {
+            const std::size_t base = static_cast<std::size_t>(l) * static_cast<std::size_t>(n_experts_);
+            const std::uint64_t cur_step = layer_steps_[l];
             double sum_f = 0.0;
             double sum_f2 = 0.0;
             for (std::uint32_t e = 0; e < n_experts_; ++e) {
-                const double f = frequency(l, e);
+                const double f = decayed_value(base + e, cur_step);
                 sum_f += f;
                 sum_f2 += f * f;
             }
-            // Effective active expert count (inverse Simpson index): 1/sum(p^2), bounded [1, n_experts].
             double eff_n = 1.0;
             if (sum_f > 0.0 && sum_f2 > 0.0) {
-                eff_n = std::min(static_cast<double>(n_experts_),
-                                 std::max(1.0, (sum_f * sum_f) / sum_f2));
+                eff_n = std::clamp((sum_f * sum_f) / sum_f2, 1.0, static_cast<double>(n_experts_));
             }
             layer_demand[l] = (sum_f > 0.0) ? eff_n : 1.0;
             total_demand += layer_demand[l];
@@ -609,15 +564,14 @@ public:
         const std::uint32_t floor_per_layer = std::min<std::uint32_t>(
             std::min(min_per_layer, n_experts_),
             total_slots / n_layers_);
-        std::uint32_t remaining = total_slots;
-        for (std::uint32_t l = 0; l < n_layers_; ++l) {
-            plan.layer_hot_counts[l] = floor_per_layer;
-            remaining -= floor_per_layer;
-        }
+        std::uint32_t remaining = total_slots - floor_per_layer * n_layers_;
+        std::fill(plan.layer_hot_counts.begin(), plan.layer_hot_counts.end(), floor_per_layer);
 
         // Proportional water-filling of remaining slots respecting [0, n_experts_].
         if (remaining > 0 && total_demand > 0.0) {
-            std::vector<double> remainders(n_layers_, 0.0);
+            std::vector<double> remainders(n_layers_, -1.0);
+            std::vector<std::uint32_t> eligible;
+            eligible.reserve(n_layers_);
             std::uint32_t assigned = 0;
             for (std::uint32_t l = 0; l < n_layers_; ++l) {
                 const std::uint32_t room = n_experts_ - plan.layer_hot_counts[l];
@@ -626,28 +580,39 @@ public:
                     room, static_cast<std::uint32_t>(std::floor(exact)));
                 plan.layer_hot_counts[l] += add;
                 assigned += add;
-                remainders[l] = (plan.layer_hot_counts[l] < n_experts_) ? (exact - static_cast<double>(add)) : -1.0;
+                if (plan.layer_hot_counts[l] < n_experts_) {
+                    remainders[l] = exact - static_cast<double>(add);
+                    eligible.push_back(l);
+                }
             }
 
             std::uint32_t leftover = remaining - assigned;
-            if (leftover > 0) {
-                std::vector<std::uint32_t> order(n_layers_);
-                std::iota(order.begin(), order.end(), 0u);
-                std::sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t b) {
+            if (leftover > 0 && !eligible.empty()) {
+                auto cmp = [&](std::uint32_t a, std::uint32_t b) {
                     if (remainders[a] != remainders[b]) return remainders[a] > remainders[b];
                     return a < b;
-                });
-                while (leftover > 0) {
-                    bool progressed = false;
-                    for (std::uint32_t l : order) {
-                        if (leftover == 0) break;
-                        if (plan.layer_hot_counts[l] < n_experts_) {
-                            ++plan.layer_hot_counts[l];
-                            --leftover;
-                            progressed = true;
-                        }
+                };
+                if (leftover < eligible.size()) {
+                    std::partial_sort(eligible.begin(),
+                                      eligible.begin() + static_cast<std::ptrdiff_t>(leftover),
+                                      eligible.end(), cmp);
+                    for (std::uint32_t i = 0; i < leftover; ++i) {
+                        ++plan.layer_hot_counts[eligible[i]];
                     }
-                    if (!progressed) break;
+                } else {
+                    std::sort(eligible.begin(), eligible.end(), cmp);
+                    while (leftover > 0) {
+                        bool progressed = false;
+                        for (std::uint32_t l : eligible) {
+                            if (leftover == 0) break;
+                            if (plan.layer_hot_counts[l] < n_experts_) {
+                                ++plan.layer_hot_counts[l];
+                                --leftover;
+                                progressed = true;
+                            }
+                        }
+                        if (!progressed) break;
+                    }
                 }
             }
         }
@@ -671,8 +636,7 @@ public:
 
 private:
     static double clamp_alpha(double alpha) noexcept {
-        if (!std::isfinite(alpha)) return 0.05;
-        return std::min(1.0, std::max(1e-6, alpha));
+        return std::isfinite(alpha) ? std::clamp(alpha, 1e-6, 1.0) : 0.05;
     }
 
     std::size_t flat_index(std::uint32_t layer, std::uint32_t expert) const noexcept {
@@ -685,8 +649,7 @@ private:
         if (val == 0.0) return 0.0;
         const std::uint64_t prev = last_step_[idx];
         if (cur_step <= prev) return val;
-        const std::uint64_t dt = cur_step - prev;
-        return val * std::pow(decay_base_, static_cast<double>(dt));
+        return val * std::pow(decay_base_, static_cast<double>(cur_step - prev));
     }
 
     std::uint32_t n_layers_ = 0;
@@ -789,9 +752,7 @@ public:
         }
 
         const std::size_t k = topk_experts.size();
-        if (k <= 1) {
-            return res;
-        }
+        if (k <= 1) return res;
 
         // Normalized probability distribution p_i = w_i / orig_sum and Shannon entropy H(p)/ln(K).
         std::vector<double> probs(k, 0.0);
@@ -807,9 +768,7 @@ public:
         res.normalized_entropy = (max_entropy > 0.0) ? (entropy / max_entropy) : 0.0;
 
         // Opt-in default-OFF fast path: exact baseline, zero pruning.
-        if (!cfg_.enabled) {
-            return res;
-        }
+        if (!cfg_.enabled) return res;
 
         // Bound check on config parameters.
         if (!std::isfinite(cfg_.kld_cap) || cfg_.kld_cap <= 0.0 ||
@@ -832,15 +791,7 @@ public:
                 cold_indices.push_back(i);
             }
         }
-        if (cold_indices.empty()) {
-            return res;
-        }
-
-        std::sort(cold_indices.begin(), cold_indices.end(),
-                  [&](std::size_t a, std::size_t b) {
-                      if (probs[a] != probs[b]) return probs[a] < probs[b];
-                      return topk_experts[a].expert_id < topk_experts[b].expert_id;
-                  });
+        if (cold_indices.empty()) return res;
 
         const std::size_t min_keep = std::max<std::size_t>(
             1u, std::min<std::size_t>(cfg_.min_active_experts, k));
@@ -848,25 +799,30 @@ public:
         const std::size_t max_drops_allowed = (cfg_.max_drops > 0)
             ? std::min<std::size_t>(cfg_.max_drops, max_drops_by_floor)
             : max_drops_by_floor;
+        if (max_drops_allowed == 0) return res;
 
-        std::vector<bool> drop_mask(k, false);
+        const std::size_t sort_limit = std::min(max_drops_allowed, cold_indices.size());
+        std::partial_sort(cold_indices.begin(),
+                          cold_indices.begin() + static_cast<std::ptrdiff_t>(sort_limit),
+                          cold_indices.end(),
+                          [&](std::size_t a, std::size_t b) {
+                              if (probs[a] != probs[b]) return probs[a] < probs[b];
+                              return topk_experts[a].expert_id < topk_experts[b].expert_id;
+                          });
+
+        std::vector<std::uint8_t> drop_mask(k, 0u);
         std::size_t drops = 0;
         double dropped_mass = 0.0;
-        for (std::size_t idx : cold_indices) {
-            if (drops >= max_drops_allowed) break;
+        for (std::size_t i = 0; i < sort_limit; ++i) {
+            const std::size_t idx = cold_indices[i];
             const double next_dropped = dropped_mass + probs[idx];
-            const double next_kld = 0.5 * next_dropped * next_dropped;
-            if (next_kld > cfg_.kld_cap) {
-                break;
-            }
-            drop_mask[idx] = true;
+            if (0.5 * next_dropped * next_dropped > cfg_.kld_cap) break;
+            drop_mask[idx] = 1u;
             dropped_mass = next_dropped;
             ++drops;
         }
 
-        if (drops == 0) {
-            return res;
-        }
+        if (drops == 0) return res;
 
         const double kld_est = 0.5 * dropped_mass * dropped_mass;
         const double surviving_prob_sum = 1.0 - dropped_mass;

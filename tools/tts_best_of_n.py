@@ -26,7 +26,6 @@ import os
 import re
 import shlex
 import socketserver
-import shlex
 import subprocess
 import sys
 import tempfile
@@ -87,6 +86,7 @@ _FINAL_ANSWER_PATTERNS = [
     re.compile(r"(?:final\s+answer|answer|最終回答|答え)\s*[:：]\s*([^\n]+)", re.IGNORECASE),
 ]
 _FENCE_RE = re.compile(r"```([a-zA-Z0-9_+-]*)[ \t]*\n(.*?)```", re.DOTALL)
+_TRAILING_ZERO_FLOAT_RE = re.compile(r"-?\d+\.0+")
 
 
 def strip_thinking(text: str) -> str:
@@ -151,11 +151,11 @@ def normalize_answer(ans: str) -> str:
         s = s[1:-1].strip()
     s = s.replace(r"\dfrac", r"\frac").replace(r"\tfrac", r"\frac")
     s = s.replace(r"\,", "").replace(r"\!", "").replace(r"\ ", " ")
-    s = re.sub(r"\s+", " ", s).strip()
-    if s.endswith(".") and not re.search(r"\d\.$", s):
+    s = " ".join(s.split())
+    if s.endswith(".") and not (len(s) >= 2 and s[-2].isdigit()):
         s = s[:-1].strip()
     # Normalize simple numeric strings like "42.0" -> "42"
-    if re.fullmatch(r"-?\d+\.0+", s):
+    if _TRAILING_ZERO_FLOAT_RE.fullmatch(s):
         s = s.split(".", 1)[0]
     return s
 
@@ -187,32 +187,33 @@ def extract_code_block(text: str, preferred_lang: str = "python") -> str:
 # OpenAI-Compatible API Client
 # ---------------------------------------------------------------------------
 
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _finite_logprob(cand: Candidate) -> float:
+    return float(cand.mean_logprob) if _is_finite_number(cand.mean_logprob) else float("-inf")
+
+
 def _extract_logprobs(choice: Dict[str, Any]) -> Tuple[Optional[float], Optional[float], int]:
     """Extract (mean_logprob, sum_logprob, token_count) from an OpenAI-compatible choice."""
     lp = choice.get("logprobs")
     if not isinstance(lp, dict):
         return None, None, 0
 
+    raw_vals: List[Any] = []
     content_lps = lp.get("content")
     if isinstance(content_lps, list) and content_lps:
-        vals = [
-            float(item["logprob"])
-            for item in content_lps
-            if isinstance(item, dict) and isinstance(item.get("logprob"), (int, float))
-            and math.isfinite(float(item["logprob"]))
-        ]
-        if vals:
-            s = sum(vals)
-            return s / len(vals), s, len(vals)
+        raw_vals = [item.get("logprob") for item in content_lps if isinstance(item, dict)]
+    else:
+        tok_lps = lp.get("token_logprobs")
+        if isinstance(tok_lps, list) and tok_lps:
+            raw_vals = tok_lps
 
-    # Legacy completions-style token_logprobs fallback
-    tok_lps = lp.get("token_logprobs")
-    if isinstance(tok_lps, list) and tok_lps:
-        vals = [float(v) for v in tok_lps if isinstance(v, (int, float)) and math.isfinite(float(v))]
-        if vals:
-            s = sum(vals)
-            return s / len(vals), s, len(vals)
-
+    vals = [float(v) for v in raw_vals if _is_finite_number(v)]
+    if vals:
+        s = sum(vals)
+        return s / len(vals), s, len(vals)
     return None, None, 0
 
 
@@ -233,9 +234,9 @@ def sample_one(
     payload: Dict[str, Any] = {
         "model": model,
         "messages": messages,
-        "temperature": temperature,
-        "top_p": top_p,
-        "max_tokens": max_tokens,
+        "temperature": float(temperature) if math.isfinite(temperature) else 0.7,
+        "top_p": float(top_p) if math.isfinite(top_p) else 0.95,
+        "max_tokens": max(1, int(max_tokens)),
         "stream": False,
     }
     if request_logprobs:
@@ -252,7 +253,7 @@ def sample_one(
         return Candidate(index=index, content="", latency_s=0.0, error=f"unsupported URL scheme: {scheme!r}")
     req = urllib.request.Request(
         base_url,
-        data=json.dumps(payload).encode("utf-8"),
+        data=json.dumps(payload, allow_nan=False).encode("utf-8"),
         headers=headers,
         method="POST",
     )
@@ -379,33 +380,20 @@ def select_math_qa(candidates: List[Candidate], voting: str = "logprob") -> Sele
         b["count"] += 1
         b["weight"] += weight
         b["indices"].append(c.index)
-        cur_best: Candidate = b["best_cand"]
-        c_lp = c.mean_logprob if (c.mean_logprob is not None and math.isfinite(c.mean_logprob)) else float("-inf")
-        b_lp = cur_best.mean_logprob if (cur_best.mean_logprob is not None and math.isfinite(cur_best.mean_logprob)) else float("-inf")
-        if c_lp > b_lp:
+        if _finite_logprob(c) > _finite_logprob(b["best_cand"]):
             b["best_cand"] = c
             b["display"] = raw_ans
 
-    if voting == "majority":
-        winner_norm, winner = max(
-            buckets.items(),
-            key=lambda kv: (
-                kv[1]["count"],
-                kv[1]["weight"],
-                kv[1]["best_cand"].mean_logprob if kv[1]["best_cand"].mean_logprob is not None else float("-inf"),
-                -kv[1]["best_cand"].index,
-            ),
-        )
-    else:
-        winner_norm, winner = max(
-            buckets.items(),
-            key=lambda kv: (
-                kv[1]["weight"],
-                kv[1]["count"],
-                kv[1]["best_cand"].mean_logprob if kv[1]["best_cand"].mean_logprob is not None else float("-inf"),
-                -kv[1]["best_cand"].index,
-            ),
-        )
+    is_maj = voting == "majority"
+    winner_norm, winner = max(
+        buckets.items(),
+        key=lambda kv: (
+            kv[1]["count"] if is_maj else kv[1]["weight"],
+            kv[1]["weight"] if is_maj else kv[1]["count"],
+            _finite_logprob(kv[1]["best_cand"]),
+            -kv[1]["best_cand"].index,
+        ),
+    )
 
     best_cand: Candidate = winner["best_cand"]
     total_weight = sum(b["weight"] for b in buckets.values())
@@ -580,10 +568,7 @@ def run_code_best_of_n(
 
     # No candidate passed: return highest-logprob valid candidate for inspection
     valid = [c for c in candidates if not c.error and c.content.strip()]
-    fallback = max(
-        valid,
-        key=lambda c: (c.mean_logprob if c.mean_logprob is not None else float("-inf"), -c.index),
-    ) if valid else None
+    fallback = max(valid, key=lambda c: (_finite_logprob(c), -c.index)) if valid else None
 
     return SelectionResult(
         mode="code",
@@ -866,10 +851,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 for c in result.candidates
             ],
         }
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+        print(json.dumps(out, ensure_ascii=False, indent=2, allow_nan=False))
     else:
         print(f"[tts_best_of_n] mode={result.mode} selected_index={result.selected_index} verified={result.verified}")
-        print(f"[tts_best_of_n] summary={json.dumps(result.vote_summary, ensure_ascii=False)}")
+        print(f"[tts_best_of_n] summary={json.dumps(result.vote_summary, ensure_ascii=False, allow_nan=False)}")
         print(result.selected_answer)
 
     if args.mode == "code" and not result.verified:

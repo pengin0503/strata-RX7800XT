@@ -29,7 +29,6 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <mutex>
 
 namespace strata::prefill::fused {
@@ -101,63 +100,47 @@ __device__ __forceinline__ int warp_xor_i32(int v) {
 #endif
 }
 
-template <int StartOff = 16>
 __device__ __forceinline__ float warp_reduce_max(float v) {
 #if STRATA_MF_DPP_WAVE32
-    if constexpr (StartOff >= 16) v = fmaxf(v, warp_xor_f32<16>(v));
-    if constexpr (StartOff >= 8)  v = fmaxf(v, warp_xor_f32<8>(v));
-    if constexpr (StartOff >= 4)  v = fmaxf(v, warp_xor_f32<4>(v));
-    if constexpr (StartOff >= 2)  v = fmaxf(v, warp_xor_f32<2>(v));
-    if constexpr (StartOff >= 1)  v = fmaxf(v, warp_xor_f32<1>(v));
-    return v;
+    v = fmaxf(v, warp_xor_f32<16>(v));
+    v = fmaxf(v, warp_xor_f32<8>(v));
+    v = fmaxf(v, warp_xor_f32<4>(v));
+    v = fmaxf(v, warp_xor_f32<2>(v));
+    v = fmaxf(v, warp_xor_f32<1>(v));
 #else
 #pragma unroll
-    for (int o = StartOff; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(kWarpFullMask, v, o));
-    return v;
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(kWarpFullMask, v, o));
 #endif
+    return v;
 }
 
-template <int StartOff = 16>
 __device__ __forceinline__ int warp_reduce_sum(int v) {
 #if STRATA_MF_DPP_WAVE32
-    if constexpr (StartOff >= 16) v += warp_xor_i32<16>(v);
-    if constexpr (StartOff >= 8)  v += warp_xor_i32<8>(v);
-    if constexpr (StartOff >= 4)  v += warp_xor_i32<4>(v);
-    if constexpr (StartOff >= 2)  v += warp_xor_i32<2>(v);
-    if constexpr (StartOff >= 1)  v += warp_xor_i32<1>(v);
-    return v;
+    v += warp_xor_i32<16>(v);
+    v += warp_xor_i32<8>(v);
+    v += warp_xor_i32<4>(v);
+    v += warp_xor_i32<2>(v);
+    v += warp_xor_i32<1>(v);
 #else
 #pragma unroll
-    for (int o = StartOff; o > 0; o >>= 1) v += __shfl_xor_sync(kWarpFullMask, v, o);
-    return v;
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(kWarpFullMask, v, o);
 #endif
+    return v;
 }
 
+#if !defined(__HIPCC__)
 __device__ __forceinline__ float warp_reduce_max_sub4(float v) {
-#if STRATA_MF_DPP_WAVE32
-    v = fmaxf(v, warp_xor_f32<4>(v));
-    v = fmaxf(v, warp_xor_f32<8>(v));
-    v = fmaxf(v, warp_xor_f32<16>(v));
-    return v;
-#else
 #pragma unroll
     for (int o = 4; o < 32; o <<= 1) v = fmaxf(v, __shfl_xor_sync(kWarpFullMask, v, o));
     return v;
-#endif
 }
 
 __device__ __forceinline__ int warp_reduce_sum_sub4(int v) {
-#if STRATA_MF_DPP_WAVE32
-    v += warp_xor_i32<4>(v);
-    v += warp_xor_i32<8>(v);
-    v += warp_xor_i32<16>(v);
-    return v;
-#else
 #pragma unroll
     for (int o = 4; o < 32; o <<= 1) v += __shfl_xor_sync(kWarpFullMask, v, o);
     return v;
-#endif
 }
+#endif
 
 __device__ __forceinline__ int warp_incl_scan(int x, int lane) {
 #if STRATA_MF_DPP_WAVE32
@@ -408,7 +391,7 @@ expert_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ act, c
         const int fb = w % NFB, e = tl.x, row0 = tl.y, nrows = min(kTileRows, tb.off[e + 1] - row0);
         const uint8_t* blob = b.blob[e - b.e0];
         const int rbase = fb * WROWS;
-        __syncthreads();                                          // the previous item is done with the buffers
+        if (w != blockIdx.x) __syncthreads();                     // the previous item is done with the buffers
         if (tid < kTileRows) {
             const int r = row0 + min(tid, nrows - 1);             // rows past the tile's end repeat its last one
             srow[tid] = GU ? src[r] : r;
@@ -583,7 +566,7 @@ expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ ac
         const int fb = w % NFB, e = tl.x, row0 = tl.y, nrows = min(kTileRows, tb.off[e + 1] - row0);
         const uint8_t* blob = b.blob[e - b.e0];
         const int rbase = fb * W_ROWS;
-        __syncthreads();                                          // the previous item is done with srow / wsc / hs
+        if (w != blockIdx.x) __syncthreads();                     // the previous item is done with srow / wsc / hs
         if (tid < kTileRows) {
             const int r = row0 + min(tid, nrows - 1);             // rows past the tile's end repeat its last one
             srow[tid] = GU ? src[r] : r;

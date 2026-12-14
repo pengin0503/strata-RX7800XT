@@ -27,7 +27,11 @@ inline bool topk_old_env() {
 
 // ROCm 6.3+ / 10.2 HIP warp-sync builtins require 64-bit lane masks even on Wave32 (gfx1101).
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
+#if defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 64
+constexpr unsigned long long kQsaWarpFullMask = 0xffffffffffffffffull;
+#else
 constexpr unsigned long long kQsaWarpFullMask = 0xffffffffull;
+#endif
 #else
 constexpr unsigned int kQsaWarpFullMask = 0xffffffffu;
 #endif
@@ -53,7 +57,7 @@ __device__ __forceinline__ int qsa_shfl_xor_i32(int v) {
     defined(__gfx1200__) || defined(__gfx1201__)
         return __builtin_amdgcn_mov_dpp(v, 0x160 | O, 0xF, 0xF, false);
 #else
-        return __builtin_amdgcn_ds_swizzle(v, (O << 10) | 0x1F);
+        return __builtin_amdgcn_ds_swizzle(v, 0x8000 | (O << 10) | 0x1F);
 #endif
     }
 #else

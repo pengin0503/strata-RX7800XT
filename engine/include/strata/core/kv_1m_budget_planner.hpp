@@ -1,15 +1,18 @@
 // engine/include/strata/core/kv_1m_budget_planner.hpp (PR #14 Package C + PR #19 Lane 02 + Wave T5)
 // 4K-1M Context Budget Planner for Qwen4-35B-A3B (MoE) and Qwen4-27B Dense on RX 7800 XT + 32 GiB DDR5.
-// Wired to strata::common (rx7800xt_env_guard.hpp, rx7800xt_kv_tiered_pager.hpp); default-OFF (Delta-KLD = 0.0).
+// Wired to strata::common (rx7800xt_env_guard.hpp, rx7800xt_kv_tiered_pager.hpp) and sota_common_primitives.hpp;
+// default-OFF (Delta-KLD = 0.0).
 #ifndef STRATA_CORE_KV_1M_BUDGET_PLANNER_HPP
 #define STRATA_CORE_KV_1M_BUDGET_PLANNER_HPP
 
+#include "strata/core/sota_common_primitives.hpp"
 #include "strata/common/rx7800xt_env_guard.hpp"
 #include "strata/common/rx7800xt_kv_tiered_pager.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace strata {
@@ -56,6 +59,17 @@ enum class KvPlacementPolicy : uint8_t {
 };
 
 namespace detail {
+
+inline constexpr uint64_t sat_add_u64_ce(uint64_t a, uint64_t b) noexcept {
+    constexpr uint64_t kMax = (std::numeric_limits<uint64_t>::max)();
+    return (a > kMax - b) ? kMax : (a + b);
+}
+
+inline constexpr uint64_t sat_mul_u64_ce(uint64_t a, uint64_t b) noexcept {
+    constexpr uint64_t kMax = (std::numeric_limits<uint64_t>::max)();
+    if (a == 0u || b == 0u) return 0u;
+    return (a > kMax / b) ? kMax : (a * b);
+}
 
 inline bool eval_opt_in_env(const char* name, const char* env_override = nullptr) noexcept {
     const char* env = (env_override != nullptr) ? env_override : strata::common::default_env_lookup(name);
@@ -139,15 +153,22 @@ inline constexpr uint64_t kv_bytes_per_cell(KvQuantFormat fmt, int64_t n_head_kv
     if (n_head_kv <= 0 || head_dim <= 0) return 0u;
     const uint64_t nh = static_cast<uint64_t>(n_head_kv);
     const uint64_t hd = static_cast<uint64_t>(head_dim);
+    const uint64_t k_q8 = detail::sat_add_u64_ce(hd, detail::sat_mul_u64_ce(hd / 64u, 2u));
     switch (fmt) {
         case KvQuantFormat::Int8:
-            return nh * (hd + (hd / 64u) * 2u) * 2u;
+            return detail::sat_mul_u64_ce(nh, detail::sat_mul_u64_ce(k_q8, 2u));
         case KvQuantFormat::K8V4:
-            return nh * ((hd + (hd / 64u) * 2u) + (hd / 32u) * 18u);
-        case KvQuantFormat::OctaveK3V4:
-            return nh * ((248u * hd) / 256u);
+            return detail::sat_mul_u64_ce(nh, detail::sat_add_u64_ce(k_q8, detail::sat_mul_u64_ce(hd / 32u, 18u)));
+        case KvQuantFormat::OctaveK3V4: {
+            // (248 * hd) / 256 without overflow: hd - ((8 * hd + 255) / 256) is not identical for remainder;
+            // decompose hd = 256*q + r => (248*hd)/256 = 248*q + (248*r)/256 (never overflows).
+            const uint64_t q = hd / 256u;
+            const uint64_t r = hd % 256u;
+            const uint64_t per_head = detail::sat_add_u64_ce(detail::sat_mul_u64_ce(248u, q), (248u * r) / 256u);
+            return detail::sat_mul_u64_ce(nh, per_head);
+        }
     }
-    return nh * (hd + (hd / 64u) * 2u) * 2u;
+    return detail::sat_mul_u64_ce(nh, detail::sat_mul_u64_ce(k_q8, 2u));
 }
 
 struct Qwen4_35BA3BGeometry {
@@ -343,12 +364,15 @@ inline double compute_kv_total_mib_raw(
     int64_t head_dim,
     int64_t fp16_sink_tokens,
     int64_t fp16_local_win) noexcept {
-    if (ctx_tokens <= 0 || n_qsa_layers <= 0) return 0.0;
+    if (ctx_tokens <= 0 || n_qsa_layers <= 0 || n_head_kv <= 0 || head_dim <= 0) return 0.0;
     const uint64_t bpc = kv_bytes_per_cell(fmt, n_head_kv, head_dim);
     double total_bytes = static_cast<double>(n_qsa_layers) * static_cast<double>(ctx_tokens) * static_cast<double>(bpc);
     if (fmt == KvQuantFormat::OctaveK3V4) {
-        const int64_t protected_toks = std::min(ctx_tokens, fp16_sink_tokens + fp16_local_win);
-        const double fp16_bpc = static_cast<double>(n_head_kv * head_dim * 2 * 2);
+        const uint64_t sink_u = (fp16_sink_tokens > 0) ? static_cast<uint64_t>(fp16_sink_tokens) : 0u;
+        const uint64_t win_u  = (fp16_local_win > 0) ? static_cast<uint64_t>(fp16_local_win) : 0u;
+        const uint64_t protected_toks = std::min<uint64_t>(
+            static_cast<uint64_t>(ctx_tokens), sota_common::saturating_add_u64(sink_u, win_u));
+        const double fp16_bpc = static_cast<double>(n_head_kv) * static_cast<double>(head_dim) * 4.0;
         total_bytes += static_cast<double>(n_qsa_layers) * static_cast<double>(protected_toks) *
                        (fp16_bpc - static_cast<double>(bpc));
     }
@@ -361,7 +385,7 @@ inline double compute_indexer_mib_raw(
     int64_t n_qsa_layers,
     int64_t idx_block) noexcept {
     if (ctx_tokens <= 0 || n_qsa_layers <= 0 || idx_block <= 0) return 0.0;
-    const int64_t n_blocks = (ctx_tokens + idx_block - 1) / idx_block;
+    const uint64_t n_blocks = static_cast<uint64_t>((ctx_tokens - 1) / idx_block) + 1ULL;
     return (static_cast<double>(n_qsa_layers) * static_cast<double>(n_blocks) *
             static_cast<double>(indexer_bytes_per_block(mode))) / kBytesPerMiB;
 }
@@ -373,25 +397,34 @@ inline double compute_photon_vram_mib_raw(
     int64_t n_head_kv,
     int64_t head_dim,
     int64_t gqa_group) noexcept {
+    using sota_common::saturating_add_u64;
+    using sota_common::saturating_mul_u64;
     if (mode == PhotonResidualMode::Disabled || ctx_tokens <= 0 ||
         n_qsa_layers <= 0 || n_head_kv <= 0 || head_dim <= 0 || gqa_group <= 0) {
         return 0.0;
     }
-    const uint64_t max_blks   = static_cast<uint64_t>((ctx_tokens + kPhotonBlockTokens - 1) / kPhotonBlockTokens);
-    const uint64_t hkv        = static_cast<uint64_t>(n_head_kv);
-    const uint64_t hd         = static_cast<uint64_t>(head_dim);
-    const uint64_t m          = static_cast<uint64_t>(kPhotonAtomsPerBlock);
-    const uint64_t nq         = static_cast<uint64_t>(kPhotonMaxNq);
-    const uint64_t splits     = static_cast<uint64_t>(kPhotonSplits);
-    const uint64_t gq         = static_cast<uint64_t>(gqa_group);
-    const uint64_t atom_bytes = max_blks * hkv * m * hd * sizeof(uint16_t) * 2u;
-    const uint64_t alw_bytes  = max_blks * hkv * m * sizeof(float);
-    const uint64_t scratch_b  = nq * hkv * splits * gq * (hd + 2u) * sizeof(float) + sizeof(int32_t);
+    const uint64_t max_blks = static_cast<uint64_t>((ctx_tokens - 1) / kPhotonBlockTokens) + 1ULL;
+    const uint64_t hkv      = static_cast<uint64_t>(n_head_kv);
+    const uint64_t hd       = static_cast<uint64_t>(head_dim);
+    const uint64_t m        = static_cast<uint64_t>(kPhotonAtomsPerBlock);
+    const uint64_t nq       = static_cast<uint64_t>(kPhotonMaxNq);
+    const uint64_t splits   = static_cast<uint64_t>(kPhotonSplits);
+    const uint64_t gq       = static_cast<uint64_t>(gqa_group);
+
+    const uint64_t blks_hkv_m = saturating_mul_u64(saturating_mul_u64(max_blks, hkv), m);
+    const uint64_t atom_bytes = saturating_mul_u64(blks_hkv_m, saturating_mul_u64(hd, sizeof(uint16_t) * 2u));
+    const uint64_t alw_bytes  = saturating_mul_u64(blks_hkv_m, sizeof(float));
+    const uint64_t scratch_b  = saturating_add_u64(
+        saturating_mul_u64(
+            saturating_mul_u64(saturating_mul_u64(nq, hkv), saturating_mul_u64(splits, gq)),
+            saturating_mul_u64(saturating_add_u64(hd, 2u), sizeof(float))),
+        sizeof(int32_t));
     const uint64_t pure_bytes = (mode == PhotonResidualMode::FullWithPureBuffers)
-                                    ? (nq * max_blks * (sizeof(float) + sizeof(int32_t)))
+                                    ? saturating_mul_u64(saturating_mul_u64(nq, max_blks), sizeof(float) + sizeof(int32_t))
                                     : 0u;
-    return static_cast<double>((atom_bytes + alw_bytes + scratch_b + pure_bytes) *
-                               static_cast<uint64_t>(n_qsa_layers)) / kBytesPerMiB;
+    const uint64_t per_layer = saturating_add_u64(
+        saturating_add_u64(atom_bytes, alw_bytes), saturating_add_u64(scratch_b, pure_bytes));
+    return static_cast<double>(saturating_mul_u64(per_layer, static_cast<uint64_t>(n_qsa_layers))) / kBytesPerMiB;
 }
 
 struct CoreBudgetSpec {
@@ -459,13 +492,31 @@ struct CoreBudgetOut {
 };
 
 inline CoreBudgetOut solve_core_budget(const CoreBudgetSpec& s, const BudgetHardwareProfile& hw) noexcept {
+    auto nonneg = [](double v) noexcept -> double {
+        const double f = sota_common::sanitize_finite_f64(v, 0.0);
+        return (f > 0.0) ? f : 0.0;
+    };
+
+    const double vram_cap_mib       = nonneg(hw.vram_safe_cap_mib);
+    const double host_ram_cap_mib   = nonneg(hw.host_ram_usable_mib);
+    const double wddm_pin_cap_mib   = nonneg(hw.wddm_pinned_cap_mib);
+    const double xfer_ring_mib      = nonneg(hw.transfer_ring_pinned_mib);
+    const double runtime_hdrm_mib   = nonneg(hw.runtime_pinned_headroom_mib);
+    const double autostream_thr_mib = nonneg(hw.vram_kv_autostream_threshold_mib);
+    const double vram_base_mib      = nonneg(s.vram_base_mib);
+    const double ram_extra_mib      = nonneg(s.ram_extra_fixed_mib);
+    const double item_size_mib      = nonneg(s.item_size_mib);
+
     CoreBudgetOut o{};
     o.safe_ctx = std::max<int64_t>(0, s.ctx_tokens);
     const int64_t gqa_group =
         (s.n_head_kv > 0 && s.n_head >= s.n_head_kv) ? (s.n_head / s.n_head_kv) : 8;
 
-    const double gdn_bytes = static_cast<double>(s.n_gdn_layers) * static_cast<double>(s.ssm_v_heads) *
-                             static_cast<double>(s.ssm_state_size) * static_cast<double>(s.ssm_state_size) * 2.0;
+    const double gdn_bytes =
+        (s.n_gdn_layers > 0 && s.ssm_v_heads > 0 && s.ssm_state_size > 0)
+            ? (static_cast<double>(s.n_gdn_layers) * static_cast<double>(s.ssm_v_heads) *
+               static_cast<double>(s.ssm_state_size) * static_cast<double>(s.ssm_state_size) * 2.0)
+            : 0.0;
     o.vram_gdn_state_mib                = gdn_bytes / kBytesPerMiB;
     o.vram_indexer_fp32_baseline_mib    = compute_indexer_mib_raw(o.safe_ctx, IndexerStorageMode::Fp32, s.n_qsa_layers, s.idx_block);
     o.vram_indexer_mib                  = compute_indexer_mib_raw(o.safe_ctx, s.idx_mode, s.n_qsa_layers, s.idx_block);
@@ -480,15 +531,15 @@ inline CoreBudgetOut solve_core_budget(const CoreBudgetSpec& s, const BudgetHard
     if (s.kv_policy == KvPlacementPolicy::ForceHostStreamSeparated) {
         stream_kv = true;
     } else if (s.kv_policy == KvPlacementPolicy::AutoStreamOnOverflow) {
-        const double vram_if_resident = s.vram_base_mib + o.vram_gdn_state_mib + o.vram_indexer_mib +
+        const double vram_if_resident = vram_base_mib + o.vram_gdn_state_mib + o.vram_indexer_mib +
                                         o.vram_photon_mib + o.vram_drafter_mib + full_kv_mib;
-        stream_kv = (full_kv_mib > hw.vram_kv_autostream_threshold_mib) ||
-                    (vram_if_resident > hw.vram_safe_cap_mib);
+        stream_kv = (full_kv_mib > autostream_thr_mib) || (vram_if_resident > vram_cap_mib);
     }
     o.kv_streamed_from_host = stream_kv;
 
     if (stream_kv) {
-        const int64_t vram_win_toks = std::min(o.safe_ctx, hw.vram_kv_stream_window_tokens);
+        const int64_t safe_win = std::max<int64_t>(0, hw.vram_kv_stream_window_tokens);
+        const int64_t vram_win_toks = std::min(o.safe_ctx, safe_win);
         o.vram_kv_mib = compute_kv_total_mib_raw(
             vram_win_toks, s.kv_fmt, s.n_qsa_layers, s.n_head_kv, s.head_dim, s.fp16_sink_tokens, s.fp16_local_win);
         o.ram_host_kv_pageable_mib = full_kv_mib;
@@ -496,46 +547,46 @@ inline CoreBudgetOut solve_core_budget(const CoreBudgetSpec& s, const BudgetHard
         o.vram_kv_mib = full_kv_mib;
     }
 
-    o.vram_fixed_total_mib = s.vram_base_mib + o.vram_gdn_state_mib + o.vram_indexer_mib +
+    o.vram_fixed_total_mib = vram_base_mib + o.vram_gdn_state_mib + o.vram_indexer_mib +
                              o.vram_photon_mib + o.vram_kv_mib + o.vram_drafter_mib;
 
-    o.vram_item_budget_mib = std::max(0.0, hw.vram_safe_cap_mib - o.vram_fixed_total_mib);
+    o.vram_item_budget_mib = std::max(0.0, vram_cap_mib - o.vram_fixed_total_mib);
     const uint32_t max_vram_items =
-        (s.item_size_mib > 0.0) ? clamp_double_to_u32(o.vram_item_budget_mib / s.item_size_mib) : 0u;
+        (item_size_mib > 0.0) ? clamp_double_to_u32(o.vram_item_budget_mib / item_size_mib) : 0u;
     o.vram_resident_items  = std::min(s.total_items, max_vram_items);
     o.vram_resident_ratio  = (s.total_items > 0u)
                                  ? (static_cast<double>(o.vram_resident_items) / static_cast<double>(s.total_items))
                                  : 1.0;
-    o.vram_items_mib       = static_cast<double>(o.vram_resident_items) * s.item_size_mib;
+    o.vram_items_mib       = static_cast<double>(o.vram_resident_items) * item_size_mib;
     o.vram_total_used_mib  = o.vram_fixed_total_mib + o.vram_items_mib;
-    o.vram_within_safe_cap = (o.vram_fixed_total_mib <= hw.vram_safe_cap_mib) &&
-                             (o.vram_total_used_mib <= hw.vram_safe_cap_mib + 1e-6);
+    o.vram_within_safe_cap = (o.vram_fixed_total_mib <= vram_cap_mib) &&
+                             (o.vram_total_used_mib <= vram_cap_mib + 1e-6);
 
-    o.ram_transfer_ring_mib    = hw.wddm_separate_host_kv ? hw.transfer_ring_pinned_mib : 0.0;
-    o.ram_runtime_overhead_mib = hw.runtime_pinned_headroom_mib;
+    o.ram_transfer_ring_mib    = hw.wddm_separate_host_kv ? xfer_ring_mib : 0.0;
+    o.ram_runtime_overhead_mib = runtime_hdrm_mib;
 
     const uint32_t remaining_items = s.total_items - o.vram_resident_items;
     const double ram_fixed_mib =
-        o.ram_host_kv_pageable_mib + s.ram_extra_fixed_mib + o.ram_transfer_ring_mib + o.ram_runtime_overhead_mib;
-    const double ram_for_items_mib = std::max(0.0, hw.host_ram_usable_mib - ram_fixed_mib);
+        o.ram_host_kv_pageable_mib + ram_extra_mib + o.ram_transfer_ring_mib + o.ram_runtime_overhead_mib;
+    const double ram_for_items_mib = std::max(0.0, host_ram_cap_mib - ram_fixed_mib);
     const uint32_t max_ram_items =
-        (s.item_size_mib > 0.0) ? clamp_double_to_u32(ram_for_items_mib / s.item_size_mib) : 0u;
+        (item_size_mib > 0.0) ? clamp_double_to_u32(ram_for_items_mib / item_size_mib) : 0u;
 
     o.host_ram_items        = std::min(remaining_items, max_ram_items);
     o.nvme_spill_items      = remaining_items - o.host_ram_items;
-    o.ram_host_items_mib    = static_cast<double>(o.host_ram_items) * s.item_size_mib;
+    o.ram_host_items_mib    = static_cast<double>(o.host_ram_items) * item_size_mib;
     o.ram_total_used_mib    = ram_fixed_mib + o.ram_host_items_mib;
-    o.ram_within_usable_cap = (o.ram_total_used_mib <= hw.host_ram_usable_mib + 1e-6);
+    o.ram_within_usable_cap = (o.ram_total_used_mib <= host_ram_cap_mib + 1e-6);
 
-    const double ram_overflow_mib = std::max(0.0, ram_fixed_mib - hw.host_ram_usable_mib);
-    o.nvme_spill_mib = static_cast<double>(o.nvme_spill_items) * s.item_size_mib + ram_overflow_mib;
+    const double ram_overflow_mib = std::max(0.0, ram_fixed_mib - host_ram_cap_mib);
+    o.nvme_spill_mib = static_cast<double>(o.nvme_spill_items) * item_size_mib + ram_overflow_mib;
     o.zero_ssd       = (o.nvme_spill_items == 0u) && (ram_overflow_mib <= 1e-6);
 
-    o.wddm_pinned_headroom_mib = hw.runtime_pinned_headroom_mib;
+    o.wddm_pinned_headroom_mib = runtime_hdrm_mib;
     if (hw.wddm_separate_host_kv) {
-        o.wddm_pinned_transfer_ring_mib = hw.transfer_ring_pinned_mib;
+        o.wddm_pinned_transfer_ring_mib = xfer_ring_mib;
         const double pin_budget = std::max(
-            0.0, hw.wddm_pinned_cap_mib - o.wddm_pinned_headroom_mib - o.wddm_pinned_transfer_ring_mib);
+            0.0, wddm_pin_cap_mib - o.wddm_pinned_headroom_mib - o.wddm_pinned_transfer_ring_mib);
         o.wddm_pinned_items_mib = std::min(o.ram_host_items_mib, pin_budget);
     } else {
         o.wddm_pinned_host_kv_mib = o.ram_host_kv_pageable_mib;
@@ -543,13 +594,54 @@ inline CoreBudgetOut solve_core_budget(const CoreBudgetSpec& s, const BudgetHard
     }
     o.wddm_pinned_total_mib = o.wddm_pinned_host_kv_mib + o.wddm_pinned_transfer_ring_mib +
                               o.wddm_pinned_headroom_mib + o.wddm_pinned_items_mib;
-    o.wddm_pinned_within_cap = (o.wddm_pinned_total_mib <= hw.wddm_pinned_cap_mib + 1e-6);
+    o.wddm_pinned_within_cap = (o.wddm_pinned_total_mib <= wddm_pin_cap_mib + 1e-6);
     o.legacy_unseparated_pinned_mib =
         o.ram_host_kv_pageable_mib + o.ram_host_items_mib + o.wddm_pinned_headroom_mib;
 
     o.feasible = o.vram_within_safe_cap && o.ram_within_usable_cap &&
                  o.wddm_pinned_within_cap && o.zero_ssd;
     return o;
+}
+
+template <typename PlanT>
+inline void populate_common_plan(
+    PlanT& p,
+    const CoreBudgetOut& o,
+    KvQuantFormat kv_fmt,
+    DrafterMode drafter,
+    IndexerStorageMode idx_mode,
+    const BudgetHardwareProfile& hw) noexcept {
+    p.ctx_tokens                        = o.safe_ctx;
+    p.kv_fmt                            = kv_fmt;
+    p.drafter                           = drafter;
+    p.idx_mode                          = idx_mode;
+    p.photon_mode                       = hw.photon_mode;
+    p.os_target                         = hw.os_target;
+    p.kv_streamed_from_host             = o.kv_streamed_from_host;
+    p.vram_gdn_state_mib                = o.vram_gdn_state_mib;
+    p.vram_indexer_mib                  = o.vram_indexer_mib;
+    p.vram_indexer_fp32_baseline_mib    = o.vram_indexer_fp32_baseline_mib;
+    p.vram_indexer_savings_mib          = o.vram_indexer_savings_mib;
+    p.vram_photon_mib                   = o.vram_photon_mib;
+    p.vram_photon_indexer_net_delta_mib = o.vram_photon_indexer_net_delta_mib;
+    p.vram_kv_mib                       = o.vram_kv_mib;
+    p.vram_drafter_mib                  = o.vram_drafter_mib;
+    p.vram_total_used_mib               = o.vram_total_used_mib;
+    p.vram_within_safe_cap              = o.vram_within_safe_cap;
+    p.vram_resident_ratio               = o.vram_resident_ratio;
+    p.ram_host_kv_pageable_mib          = o.ram_host_kv_pageable_mib;
+    p.ram_transfer_ring_mib             = o.ram_transfer_ring_mib;
+    p.ram_runtime_overhead_mib          = o.ram_runtime_overhead_mib;
+    p.ram_total_used_mib                = o.ram_total_used_mib;
+    p.ram_within_usable_cap             = o.ram_within_usable_cap;
+    p.wddm_pinned_host_kv_mib           = o.wddm_pinned_host_kv_mib;
+    p.wddm_pinned_transfer_ring_mib     = o.wddm_pinned_transfer_ring_mib;
+    p.wddm_pinned_headroom_mib          = o.wddm_pinned_headroom_mib;
+    p.wddm_pinned_total_mib             = o.wddm_pinned_total_mib;
+    p.wddm_pinned_within_cap            = o.wddm_pinned_within_cap;
+    p.nvme_spill_mib                    = o.nvme_spill_mib;
+    p.zero_ssd                          = o.zero_ssd;
+    p.feasible                          = o.feasible;
 }
 
 }  // namespace detail
@@ -571,9 +663,16 @@ inline Kv1mBudgetPlan plan_qwen4_35b_1m_budget(
     const BudgetHardwareProfile& hw = {},
     const Qwen4_35BA3BGeometry& g = {}) noexcept {
     const double expert_size_mib =
-        (3.0 * static_cast<double>(g.n_embd) * static_cast<double>(g.n_ff_expert) *
-         (hw.routed_bpw / 8.0)) / kBytesPerMiB;
-    const uint32_t total_experts = static_cast<uint32_t>(std::max<int64_t>(0, g.n_layers * g.n_experts));
+        (g.n_embd > 0 && g.n_ff_expert > 0)
+            ? ((3.0 * static_cast<double>(g.n_embd) * static_cast<double>(g.n_ff_expert) *
+                (hw.routed_bpw / 8.0)) / kBytesPerMiB)
+            : 0.0;
+    const uint64_t total_experts_u64 =
+        (g.n_layers > 0 && g.n_experts > 0)
+            ? sota_common::saturating_mul_u64(static_cast<uint64_t>(g.n_layers), static_cast<uint64_t>(g.n_experts))
+            : 0ULL;
+    const uint32_t total_experts = static_cast<uint32_t>(
+        std::min<uint64_t>(total_experts_u64, static_cast<uint64_t>(UINT32_MAX)));
     const double ple_mib = compute_ple_mib(ple_fmt, g);
 
     const detail::CoreBudgetSpec spec{
@@ -585,50 +684,20 @@ inline Kv1mBudgetPlan plan_qwen4_35b_1m_budget(
     const detail::CoreBudgetOut o = detail::solve_core_budget(spec, hw);
 
     Kv1mBudgetPlan p{};
-    p.ctx_tokens                        = o.safe_ctx;
-    p.kv_fmt                            = kv_fmt;
-    p.ple_fmt                           = ple_fmt;
-    p.drafter                           = drafter;
-    p.idx_mode                          = idx_mode;
-    p.photon_mode                       = hw.photon_mode;
-    p.os_target                         = hw.os_target;
-    p.kv_streamed_from_host             = o.kv_streamed_from_host;
-    p.vram_dense_workspace_mib          = hw.dense_and_workspace_vram_mib;
-    p.vram_gdn_state_mib                = o.vram_gdn_state_mib;
-    p.vram_indexer_mib                  = o.vram_indexer_mib;
-    p.vram_indexer_fp32_baseline_mib    = o.vram_indexer_fp32_baseline_mib;
-    p.vram_indexer_savings_mib          = o.vram_indexer_savings_mib;
-    p.vram_photon_mib                   = o.vram_photon_mib;
-    p.vram_photon_indexer_net_delta_mib = o.vram_photon_indexer_net_delta_mib;
-    p.vram_kv_mib                       = o.vram_kv_mib;
-    p.vram_drafter_mib                  = o.vram_drafter_mib;
-    p.vram_fixed_total_mib              = o.vram_fixed_total_mib;
-    p.vram_expert_budget_mib            = o.vram_item_budget_mib;
-    p.vram_total_used_mib               = o.vram_total_used_mib;
-    p.vram_within_safe_cap              = o.vram_within_safe_cap;
-    p.total_routed_experts              = total_experts;
-    p.expert_size_mib                   = expert_size_mib;
-    p.vram_resident_experts             = o.vram_resident_items;
-    p.vram_resident_ratio               = o.vram_resident_ratio;
-    p.host_ram_experts                  = o.host_ram_items;
-    p.nvme_spill_experts                = o.nvme_spill_items;
-    p.ram_host_kv_pageable_mib          = o.ram_host_kv_pageable_mib;
-    p.ram_ple_mib                       = ple_mib;
-    p.ram_host_experts_mib              = o.ram_host_items_mib;
-    p.ram_transfer_ring_mib             = o.ram_transfer_ring_mib;
-    p.ram_runtime_overhead_mib          = o.ram_runtime_overhead_mib;
-    p.ram_total_used_mib                = o.ram_total_used_mib;
-    p.ram_within_usable_cap             = o.ram_within_usable_cap;
-    p.wddm_pinned_host_kv_mib           = o.wddm_pinned_host_kv_mib;
-    p.wddm_pinned_transfer_ring_mib     = o.wddm_pinned_transfer_ring_mib;
-    p.wddm_pinned_headroom_mib          = o.wddm_pinned_headroom_mib;
-    p.wddm_pinned_experts_mib           = o.wddm_pinned_items_mib;
-    p.wddm_pinned_total_mib             = o.wddm_pinned_total_mib;
-    p.wddm_pinned_within_cap            = o.wddm_pinned_within_cap;
-    p.legacy_unseparated_pinned_mib     = o.legacy_unseparated_pinned_mib;
-    p.nvme_spill_mib                    = o.nvme_spill_mib;
-    p.zero_ssd                          = o.zero_ssd;
-    p.feasible                          = o.feasible;
+    detail::populate_common_plan(p, o, kv_fmt, drafter, idx_mode, hw);
+    p.ple_fmt                       = ple_fmt;
+    p.vram_dense_workspace_mib      = hw.dense_and_workspace_vram_mib;
+    p.vram_fixed_total_mib          = o.vram_fixed_total_mib;
+    p.vram_expert_budget_mib        = o.vram_item_budget_mib;
+    p.total_routed_experts          = total_experts;
+    p.expert_size_mib               = expert_size_mib;
+    p.vram_resident_experts         = o.vram_resident_items;
+    p.host_ram_experts              = o.host_ram_items;
+    p.nvme_spill_experts            = o.nvme_spill_items;
+    p.ram_ple_mib                   = ple_mib;
+    p.ram_host_experts_mib          = o.ram_host_items_mib;
+    p.wddm_pinned_experts_mib       = o.wddm_pinned_items_mib;
+    p.legacy_unseparated_pinned_mib = o.legacy_unseparated_pinned_mib;
     return p;
 }
 
@@ -640,7 +709,8 @@ inline Dense27bBudgetPlan plan_qwen4_27b_dense_budget(
     KvPlacementPolicy kv_policy = KvPlacementPolicy::AutoStreamOnOverflow,
     const BudgetHardwareProfile& hw = {},
     const Qwen4_27BDenseGeometry& g = {}) noexcept {
-    const uint32_t total_layers = static_cast<uint32_t>(std::max<int64_t>(1, g.n_layers));
+    const uint32_t total_layers = static_cast<uint32_t>(
+        std::clamp<int64_t>(g.n_layers, 1, static_cast<int64_t>(UINT32_MAX)));
     const double layer_size_mib =
         ((g.total_params_b * 1e9 * (g.weight_bpw / 8.0)) / kBytesPerMiB) / static_cast<double>(total_layers);
 
@@ -653,46 +723,16 @@ inline Dense27bBudgetPlan plan_qwen4_27b_dense_budget(
     const detail::CoreBudgetOut o = detail::solve_core_budget(spec, hw);
 
     Dense27bBudgetPlan p{};
-    p.ctx_tokens                        = o.safe_ctx;
-    p.kv_fmt                            = kv_fmt;
-    p.drafter                           = drafter;
-    p.idx_mode                          = idx_mode;
-    p.photon_mode                       = hw.photon_mode;
-    p.os_target                         = hw.os_target;
-    p.kv_streamed_from_host             = o.kv_streamed_from_host;
-    p.vram_workspace_mib                = g.workspace_vram_mib;
-    p.vram_gdn_state_mib                = o.vram_gdn_state_mib;
-    p.vram_indexer_mib                  = o.vram_indexer_mib;
-    p.vram_indexer_fp32_baseline_mib    = o.vram_indexer_fp32_baseline_mib;
-    p.vram_indexer_savings_mib          = o.vram_indexer_savings_mib;
-    p.vram_photon_mib                   = o.vram_photon_mib;
-    p.vram_photon_indexer_net_delta_mib = o.vram_photon_indexer_net_delta_mib;
-    p.vram_kv_mib                       = o.vram_kv_mib;
-    p.vram_drafter_mib                  = o.vram_drafter_mib;
-    p.vram_weights_mib                  = o.vram_items_mib;
-    p.vram_total_used_mib               = o.vram_total_used_mib;
-    p.vram_within_safe_cap              = o.vram_within_safe_cap;
-    p.total_layers                      = total_layers;
-    p.layer_size_mib                    = layer_size_mib;
-    p.vram_resident_layers              = o.vram_resident_items;
-    p.vram_resident_ratio               = o.vram_resident_ratio;
-    p.host_ram_layers                   = o.host_ram_items;
-    p.nvme_spill_layers                 = o.nvme_spill_items;
-    p.ram_host_kv_pageable_mib          = o.ram_host_kv_pageable_mib;
-    p.ram_host_weights_mib              = o.ram_host_items_mib;
-    p.ram_transfer_ring_mib             = o.ram_transfer_ring_mib;
-    p.ram_runtime_overhead_mib          = o.ram_runtime_overhead_mib;
-    p.ram_total_used_mib                = o.ram_total_used_mib;
-    p.ram_within_usable_cap             = o.ram_within_usable_cap;
-    p.wddm_pinned_host_kv_mib           = o.wddm_pinned_host_kv_mib;
-    p.wddm_pinned_transfer_ring_mib     = o.wddm_pinned_transfer_ring_mib;
-    p.wddm_pinned_headroom_mib          = o.wddm_pinned_headroom_mib;
-    p.wddm_pinned_weights_mib           = o.wddm_pinned_items_mib;
-    p.wddm_pinned_total_mib             = o.wddm_pinned_total_mib;
-    p.wddm_pinned_within_cap            = o.wddm_pinned_within_cap;
-    p.nvme_spill_mib                    = o.nvme_spill_mib;
-    p.zero_ssd                          = o.zero_ssd;
-    p.feasible                          = o.feasible;
+    detail::populate_common_plan(p, o, kv_fmt, drafter, idx_mode, hw);
+    p.vram_workspace_mib      = g.workspace_vram_mib;
+    p.vram_weights_mib        = o.vram_items_mib;
+    p.total_layers            = total_layers;
+    p.layer_size_mib          = layer_size_mib;
+    p.vram_resident_layers    = o.vram_resident_items;
+    p.host_ram_layers         = o.host_ram_items;
+    p.nvme_spill_layers       = o.nvme_spill_items;
+    p.ram_host_weights_mib    = o.ram_host_items_mib;
+    p.wddm_pinned_weights_mib = o.wddm_pinned_items_mib;
     return p;
 }
 

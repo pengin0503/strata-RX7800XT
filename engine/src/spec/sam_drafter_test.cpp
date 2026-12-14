@@ -177,6 +177,15 @@ int main() {
         }
     }
 
+    // Red-team R7: env_max_tokens must reject trailing junk
+    {
+        setenv("STRATA_SAM_MAX_TOKENS", "4096abc", 1);
+        CHECK(SamDrafter::env_max_tokens() == 65536);
+        setenv("STRATA_SAM_MAX_TOKENS", "8192", 1);
+        CHECK(SamDrafter::env_max_tokens() == 8192);
+        unsetenv("STRATA_SAM_MAX_TOKENS");
+    }
+
     if (g_fails == 0) std::printf("sam_drafter_test: OK\n");
     return g_fails == 0 ? 0 : 1;
 }

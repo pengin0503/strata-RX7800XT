@@ -17,8 +17,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -35,6 +37,31 @@ inline constexpr const char* kEnvMiniCpm5Hotset        = "STRATA_MINICPM5_HOTSET
 inline constexpr const char* kEnvRx7800XtDualStream    = "STRATA_RX7800XT_DUAL_STREAM";
 inline constexpr const char* kEnvMiniCpm5DualStream    = "STRATA_MINICPM5_DUAL_STREAM";
 
+namespace zen5_detail {
+
+inline constexpr uint64_t sat_add_u64(uint64_t a, uint64_t b) noexcept {
+    return (a > UINT64_MAX - b) ? UINT64_MAX : (a + b);
+}
+
+inline constexpr uint64_t sat_mul_u64(uint64_t a, uint64_t b) noexcept {
+    if (a == 0ULL || b == 0ULL) return 0ULL;
+    return (a > UINT64_MAX / b) ? UINT64_MAX : (a * b);
+}
+
+inline bool iequals_sv(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        char ca = a[i];
+        char cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+} // namespace zen5_detail
+
 struct Zen5EnvGuards {
     bool zen5_cold_enabled = false;
     bool hotset_rebalance_enabled = false;
@@ -46,26 +73,14 @@ struct Zen5EnvGuards {
 };
 
 inline bool parse_env_flag(const char* raw, bool default_value = false) noexcept {
-    if (raw == nullptr || raw[0] == '\0') {
-        return default_value;
-    }
-    auto eq_ci = [](const char* a, const char* b) noexcept {
-        while (*a != '\0' && *b != '\0') {
-            char ca = *a;
-            char cb = *b;
-            if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
-            if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
-            if (ca != cb) return false;
-            ++a;
-            ++b;
-        }
-        return *a == '\0' && *b == '\0';
-    };
-
-    if (eq_ci(raw, "1") || eq_ci(raw, "true") || eq_ci(raw, "on") || eq_ci(raw, "yes")) {
+    if (raw == nullptr || raw[0] == '\0') return default_value;
+    const std::string_view sv(raw);
+    if (sv == "1" || zen5_detail::iequals_sv(sv, "true") ||
+        zen5_detail::iequals_sv(sv, "on") || zen5_detail::iequals_sv(sv, "yes")) {
         return true;
     }
-    if (eq_ci(raw, "0") || eq_ci(raw, "false") || eq_ci(raw, "off") || eq_ci(raw, "no")) {
+    if (sv == "0" || zen5_detail::iequals_sv(sv, "false") ||
+        zen5_detail::iequals_sv(sv, "off") || zen5_detail::iequals_sv(sv, "no")) {
         return false;
     }
     return default_value;
@@ -74,27 +89,14 @@ inline bool parse_env_flag(const char* raw, bool default_value = false) noexcept
 inline bool read_env_flag(const char* primary_name,
                           const char* alias_name = nullptr,
                           bool default_value = false) noexcept {
-    if (primary_name != nullptr) {
-        const char* val = std::getenv(primary_name);
-        if (val != nullptr && val[0] != '\0') {
-            return parse_env_flag(val, default_value);
-        }
-    }
-    if (alias_name != nullptr) {
-        const char* val = std::getenv(alias_name);
+    for (const char* name : {primary_name, alias_name}) {
+        if (name == nullptr) continue;
+        const char* val = std::getenv(name);
         if (val != nullptr && val[0] != '\0') {
             return parse_env_flag(val, default_value);
         }
     }
     return default_value;
-}
-
-inline Zen5EnvGuards load_zen5_env_guards() noexcept {
-    Zen5EnvGuards guards;
-    guards.zen5_cold_enabled = read_env_flag(kEnvRx7800XtZen5Cold, kEnvMiniCpm5Zen5Cold, false);
-    guards.hotset_rebalance_enabled = read_env_flag(kEnvRx7800XtHotset, kEnvMiniCpm5Hotset, false);
-    guards.dual_stream_enabled = read_env_flag(kEnvRx7800XtDualStream, kEnvMiniCpm5DualStream, false);
-    return guards;
 }
 
 inline bool is_zen5_cold_enabled() noexcept {
@@ -107,6 +109,14 @@ inline bool is_hotset_rebalance_enabled() noexcept {
 
 inline bool is_dual_stream_enabled() noexcept {
     return read_env_flag(kEnvRx7800XtDualStream, kEnvMiniCpm5DualStream, false);
+}
+
+inline Zen5EnvGuards load_zen5_env_guards() noexcept {
+    return Zen5EnvGuards{
+        is_zen5_cold_enabled(),
+        is_hotset_rebalance_enabled(),
+        is_dual_stream_enabled(),
+    };
 }
 
 // ============================================================================
@@ -132,10 +142,9 @@ struct Zen5CorePinningPlan {
     }
 
     constexpr uint64_t worker_core_mask(uint32_t worker_idx) const noexcept {
-        if (worker_core_count == 0) {
-            return 0ULL;
-        }
-        return uint64_t{1} << (worker_idx % worker_core_count);
+        if (worker_core_count == 0) return 0ULL;
+        const uint32_t bit = worker_idx % worker_core_count;
+        return (bit < 64u) ? (uint64_t{1} << bit) : 0ULL;
     }
 };
 
@@ -152,25 +161,9 @@ struct Zen5AdaptiveSpinPolicy {
 };
 
 inline constexpr Zen5AdaptiveSpinPolicy plan_zen5_adaptive_spin(bool is_win11) noexcept {
-    if (is_win11) {
-        // Win11 WDDM / scheduler quantum contention: shorter busy-wait, earlier yield/sleep
-        // so Core 7 HIP dispatch and WDDM KMD remain responsive.
-        return Zen5AdaptiveSpinPolicy{
-            true,   // is_win11
-            1024,   // hot_spin_iters
-            128,    // yield_spin_iters
-            50,     // sleep_backoff_us
-            true    // allow_busy_wait
-        };
-    }
-    // Bare-metal Linux (ROCm 10.2 / amdgpu): tighter deterministic spin with low wakeup latency.
-    return Zen5AdaptiveSpinPolicy{
-        false,  // is_win11
-        4096,   // hot_spin_iters
-        256,    // yield_spin_iters
-        10,     // sleep_backoff_us
-        true    // allow_busy_wait
-    };
+    return is_win11
+        ? Zen5AdaptiveSpinPolicy{true,  1024, 128, 50, true}
+        : Zen5AdaptiveSpinPolicy{false, 4096, 256, 10, true};
 }
 
 inline void cpu_relax_pause() noexcept {
@@ -309,33 +302,9 @@ struct PlatformMemoryCaps {
 inline constexpr PlatformMemoryCaps make_platform_caps(TargetPlatform platform) noexcept {
     constexpr uint64_t kMiB = 1024ULL * 1024ULL;
     constexpr uint64_t kGiB = 1024ULL * kMiB;
-
-    if (platform == TargetPlatform::Win11Wddm) {
-        return PlatformMemoryCaps{
-            TargetPlatform::Win11Wddm,
-            16ULL * kGiB,       // vram_total_bytes
-            13824ULL * kMiB,    // vram_budget_bytes (~13.5 GiB after WDDM/DWM reservation)
-            28ULL * kGiB,       // host_ram_budget_bytes (conservative non-paged pool cap)
-            0ULL,               // swap_used_bytes == 0
-            20.0,               // pcie_bw_gbps
-            70.0,               // cpu_mem_bw_gbps
-            45.0,               // gpu_dispatch_overhead_us
-            18.0                // cpu_wakeup_overhead_us
-        };
-    }
-
-    // TargetPlatform::LinuxRocm102 (bare-metal Linux + ROCm 10.2)
-    return PlatformMemoryCaps{
-        TargetPlatform::LinuxRocm102,
-        16ULL * kGiB,           // vram_total_bytes
-        15155ULL * kMiB,        // vram_budget_bytes (~14.8 GiB usable on bare-metal amdgpu)
-        48ULL * kGiB,           // host_ram_budget_bytes
-        0ULL,                   // swap_used_bytes == 0
-        24.0,                   // pcie_bw_gbps
-        78.0,                   // cpu_mem_bw_gbps
-        12.0,                   // gpu_dispatch_overhead_us
-        4.0                     // cpu_wakeup_overhead_us
-    };
+    return (platform == TargetPlatform::Win11Wddm)
+        ? PlatformMemoryCaps{TargetPlatform::Win11Wddm,    16ULL * kGiB, 13824ULL * kMiB, 28ULL * kGiB, 0ULL, 20.0, 70.0, 45.0, 18.0}
+        : PlatformMemoryCaps{TargetPlatform::LinuxRocm102, 16ULL * kGiB, 15155ULL * kMiB, 48ULL * kGiB, 0ULL, 24.0, 78.0, 12.0,  4.0};
 }
 
 // Reference model geometry presets (all within kMaxHiddenDim = 4096, kMaxTopK = 16)
@@ -385,16 +354,10 @@ public:
                          uint32_t hidden_dim = 2048,
                          uint64_t kv_and_runtime_vram_bytes = 0,
                          uint64_t host_pinned_overhead_bytes = 0) noexcept
-        : geometry_{num_moe_layers,
-                    experts_per_layer,
-                    top_k,
-                    per_expert_bytes,
-                    hidden_dim,
-                    kv_and_runtime_vram_bytes,
-                    host_pinned_overhead_bytes},
-          caps_(make_platform_caps(platform)) {
-        caps_.swap_used_bytes = 0;
-    }
+        : HybridLayerCostModel(
+              ModelMoeGeometry{num_moe_layers, experts_per_layer, top_k, per_expert_bytes,
+                               hidden_dim, kv_and_runtime_vram_bytes, host_pinned_overhead_bytes},
+              make_platform_caps(platform)) {}
 
     const ModelMoeGeometry& geometry() const noexcept { return geometry_; }
     const PlatformMemoryCaps& caps() const noexcept { return caps_; }
@@ -415,8 +378,7 @@ public:
             plan.total_vram_used_bytes = geometry_.kv_and_runtime_vram_bytes;
             plan.total_host_ram_used_bytes = geometry_.host_pinned_overhead_bytes;
             plan.fits_without_swap = (plan.total_vram_used_bytes <= vram_budget) &&
-                                     (plan.total_host_ram_used_bytes <= host_budget) &&
-                                     (plan.swap_used_bytes == 0);
+                                     (plan.total_host_ram_used_bytes <= host_budget);
             return plan;
         }
 
@@ -425,10 +387,13 @@ public:
                                         : 0ULL;
 
         const uint64_t bytes_per_layer_slot =
-            static_cast<uint64_t>(geometry_.num_moe_layers) * geometry_.per_expert_bytes;
+            zen5_detail::sat_mul_u64(static_cast<uint64_t>(geometry_.num_moe_layers),
+                                     geometry_.per_expert_bytes);
 
         const uint64_t max_hot_per_layer_u64 =
-            (bytes_per_layer_slot > 0) ? (avail_vram / bytes_per_layer_slot) : 0ULL;
+            (bytes_per_layer_slot > 0ULL && bytes_per_layer_slot < UINT64_MAX)
+                ? (avail_vram / bytes_per_layer_slot)
+                : 0ULL;
 
         plan.gpu_hot_experts_per_layer = static_cast<uint32_t>(
             std::min<uint64_t>(max_hot_per_layer_u64, geometry_.experts_per_layer));
@@ -436,14 +401,14 @@ public:
             geometry_.experts_per_layer - plan.gpu_hot_experts_per_layer;
 
         plan.gpu_expert_vram_bytes =
-            static_cast<uint64_t>(plan.gpu_hot_experts_per_layer) * bytes_per_layer_slot;
+            zen5_detail::sat_mul_u64(plan.gpu_hot_experts_per_layer, bytes_per_layer_slot);
         plan.cpu_expert_ram_bytes =
-            static_cast<uint64_t>(plan.cpu_cold_experts_per_layer) * bytes_per_layer_slot;
+            zen5_detail::sat_mul_u64(plan.cpu_cold_experts_per_layer, bytes_per_layer_slot);
 
         plan.total_vram_used_bytes =
-            geometry_.kv_and_runtime_vram_bytes + plan.gpu_expert_vram_bytes;
+            zen5_detail::sat_add_u64(geometry_.kv_and_runtime_vram_bytes, plan.gpu_expert_vram_bytes);
         plan.total_host_ram_used_bytes =
-            geometry_.host_pinned_overhead_bytes + plan.cpu_expert_ram_bytes;
+            zen5_detail::sat_add_u64(geometry_.host_pinned_overhead_bytes, plan.cpu_expert_ram_bytes);
 
         plan.expected_cold_fraction =
             static_cast<double>(plan.cpu_cold_experts_per_layer) /
@@ -457,21 +422,29 @@ public:
 
         // RX 7800 XT ~624 GB/s memory bandwidth; DDR5 Zen 5 ~70-78 GB/s
         constexpr double kRx7800XtBwBytesPerMs = 624.0 * 1e6;
-        const double cpu_bw_bytes_per_ms = std::max(1.0, caps_.cpu_mem_bw_gbps) * 1e6;
+        const double safe_cpu_bw = std::isfinite(caps_.cpu_mem_bw_gbps)
+                                       ? std::max(1.0, caps_.cpu_mem_bw_gbps)
+                                       : 75.0;
+        const double cpu_bw_bytes_per_ms = safe_cpu_bw * 1e6;
+        const double gpu_ovh_ms = (std::isfinite(caps_.gpu_dispatch_overhead_us) &&
+                                   caps_.gpu_dispatch_overhead_us >= 0.0)
+                                      ? (caps_.gpu_dispatch_overhead_us * 1e-3)
+                                      : 0.0;
+        const double cpu_ovh_ms = (std::isfinite(caps_.cpu_wakeup_overhead_us) &&
+                                   caps_.cpu_wakeup_overhead_us >= 0.0)
+                                      ? (caps_.cpu_wakeup_overhead_us * 1e-3)
+                                      : 0.0;
         const double expert_bytes_d = static_cast<double>(geometry_.per_expert_bytes);
 
         plan.estimated_layer_gpu_ms =
-            (hot_active * expert_bytes_d) / kRx7800XtBwBytesPerMs +
-            (caps_.gpu_dispatch_overhead_us * 1e-3);
+            (hot_active * expert_bytes_d) / kRx7800XtBwBytesPerMs + gpu_ovh_ms;
 
         plan.estimated_layer_cpu_ms =
             (cold_active > 0.0)
-                ? ((cold_active * expert_bytes_d) / cpu_bw_bytes_per_ms +
-                   (caps_.cpu_wakeup_overhead_us * 1e-3))
+                ? ((cold_active * expert_bytes_d) / cpu_bw_bytes_per_ms + cpu_ovh_ms)
                 : 0.0;
 
-        const double sync_overhead_ms =
-            (cold_active > 0.0) ? (caps_.cpu_wakeup_overhead_us * 1e-3) : 0.0;
+        const double sync_overhead_ms = (cold_active > 0.0) ? cpu_ovh_ms : 0.0;
         plan.estimated_layer_dual_stream_ms =
             std::max(plan.estimated_layer_gpu_ms, plan.estimated_layer_cpu_ms) + sync_overhead_ms;
 
@@ -617,10 +590,10 @@ public:
             }
             if (spins < spin_policy_.hot_spin_iters) {
                 cpu_relax_pause();
+                ++spins;
             } else {
                 std::this_thread::yield();
             }
-            ++spins;
         }
 
         doorbell_.seq.store(seq, std::memory_order_release);
@@ -630,20 +603,23 @@ public:
     }
 
     bool wait_for_sequence(uint64_t target_seq) const {
-        uint32_t spins = 0;
+        const uint64_t hot_limit = spin_policy_.hot_spin_iters;
+        const uint64_t yield_limit = hot_limit + static_cast<uint64_t>(spin_policy_.yield_spin_iters);
+        uint64_t spins = 0;
         while (completed_seq_.load(std::memory_order_acquire) < target_seq) {
             if (stop_requested_.load(std::memory_order_acquire)) {
                 return false;
             }
-            if (spin_policy_.allow_busy_wait && spins < spin_policy_.hot_spin_iters) {
+            if (spin_policy_.allow_busy_wait && spins < hot_limit) {
                 cpu_relax_pause();
-            } else if (spins < spin_policy_.hot_spin_iters + spin_policy_.yield_spin_iters) {
+                ++spins;
+            } else if (spins < yield_limit) {
                 std::this_thread::yield();
+                ++spins;
             } else {
                 std::this_thread::sleep_for(
                     std::chrono::microseconds(spin_policy_.sleep_backoff_us));
             }
-            ++spins;
         }
         return true;
     }
@@ -662,7 +638,9 @@ private:
     };
 
     void worker_loop(uint32_t /*worker_idx*/) {
-        uint32_t idle_spins = 0;
+        const uint64_t hot_limit = spin_policy_.hot_spin_iters;
+        const uint64_t yield_limit = hot_limit + static_cast<uint64_t>(spin_policy_.yield_spin_iters);
+        uint64_t idle_spins = 0;
         while (!stop_requested_.load(std::memory_order_acquire)) {
             WorkItem item{};
             bool popped = false;
@@ -681,10 +659,10 @@ private:
                 continue;
             }
 
-            if (spin_policy_.allow_busy_wait && idle_spins < spin_policy_.hot_spin_iters) {
+            if (spin_policy_.allow_busy_wait && idle_spins < hot_limit) {
                 cpu_relax_pause();
                 ++idle_spins;
-            } else if (idle_spins < spin_policy_.hot_spin_iters + spin_policy_.yield_spin_iters) {
+            } else if (idle_spins < yield_limit) {
                 std::this_thread::yield();
                 ++idle_spins;
             } else {
@@ -733,6 +711,13 @@ inline void deterministic_reduce_layer_outputs(const float* shared,
     if (dst == nullptr || hidden_dim == 0) {
         return;
     }
+    if (shared != nullptr && gpu_hot != nullptr && cpu_cold != nullptr) {
+        for (size_t i = 0; i < hidden_dim; ++i) {
+            const float shared_plus_hot = shared[i] + gpu_hot[i];
+            dst[i] = shared_plus_hot + cpu_cold[i];
+        }
+        return;
+    }
     for (size_t i = 0; i < hidden_dim; ++i) {
         const float s_val = (shared != nullptr) ? shared[i] : 0.0f;
         const float hot_val = (gpu_hot != nullptr) ? gpu_hot[i] : 0.0f;
@@ -774,14 +759,10 @@ public:
         slot.clear_outputs(slot.hidden_dim);
 
         uint32_t cold_count = 0;
-        uint32_t hot_count = 0;
         for (uint32_t k = 0; k < slot.top_k; ++k) {
-            if (slot.is_cold_expert[k] != 0) {
-                ++cold_count;
-            } else {
-                ++hot_count;
-            }
+            cold_count += (slot.is_cold_expert[k] != 0) ? 1u : 0u;
         }
+        const uint32_t hot_count = slot.top_k - cold_count;
         slot.num_cold_experts = cold_count;
 
         const bool use_cold_pool =
@@ -790,10 +771,7 @@ public:
             cold_pool_->is_running() &&
             (env_.zen5_cold_enabled || env_.dual_stream_enabled);
 
-        bool submitted_async = false;
-        if (use_cold_pool) {
-            submitted_async = cold_pool_->submit(&slot);
-        }
+        const bool submitted_async = use_cold_pool && cold_pool_->submit(&slot);
 
         if (gpu_shared_and_hot_fn) {
             gpu_shared_and_hot_fn(slot);

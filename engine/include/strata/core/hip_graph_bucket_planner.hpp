@@ -174,6 +174,11 @@ inline bool hip_graph_bucket_shape_cache_enabled() noexcept {
     return sota_common::env_flag_enabled(kHipGraphBucketShapeCacheEnvVar);
 }
 
+// Dynamic std::getenv check for the global STRATA_HIP_GRAPH kill switch (0/false/off/no).
+inline bool hip_graph_bucket_global_disabled() noexcept {
+    return sota_common::env_flag_explicitly_disabled("STRATA_HIP_GRAPH");
+}
+
 // Dynamic std::getenv max-shapes cap (NEVER static-const cached).
 // Returns 0 when explicitly disabled via 0/false/off/no; otherwise clamps to [1, 64]
 // and caps config_max when set.
@@ -181,9 +186,6 @@ inline std::size_t hip_graph_bucket_effective_max_shapes(std::size_t config_max)
     const char* raw = hip_graph_bucket_detail::read_env_raw(kHipGraphBucketMaxShapesEnvVar);
     if (raw == nullptr || raw[0] == '\0') {
         return config_max;
-    }
-    if (sota_common::env_flag_explicitly_disabled(kHipGraphBucketMaxShapesEnvVar)) {
-        return 0u;
     }
     std::string_view sv(raw);
     while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
@@ -194,6 +196,10 @@ inline std::size_t hip_graph_bucket_effective_max_shapes(std::size_t config_max)
     }
     if (sv.empty()) {
         return config_max;
+    }
+    if (sv == "0" || sota_common::ascii_iequals(sv, "false") ||
+        sota_common::ascii_iequals(sv, "off") || sota_common::ascii_iequals(sv, "no")) {
+        return 0u;
     }
     std::uint64_t parsed = 0u;
     for (char c : sv) {
@@ -827,21 +833,17 @@ public:
         });
     }
 
+    std::size_t invalidate_on_kv_grow_or_pointer(std::uint32_t min_valid_kv_bucket,
+                                                 std::uint64_t current_pointer_signature) noexcept {
+        return invalidate_matching([min_valid_kv_bucket, current_pointer_signature](const HipGraphBucketKey& k) noexcept {
+            return k.kv_bucket < min_valid_kv_bucket || k.pointer_signature != current_pointer_signature;
+        });
+    }
+
     std::size_t invalidate_by_topology(std::uint64_t topology_signature) noexcept {
-        std::size_t removed = 0u;
-        for (auto it = lru_list_.begin(); it != lru_list_.end();) {
-            if (it->key.topology_signature == topology_signature) {
-                current_vram_bytes_ = (current_vram_bytes_ >= it->vram_metadata_bytes)
-                    ? (current_vram_bytes_ - it->vram_metadata_bytes)
-                    : 0u;
-                index_.erase(it->key);
-                it = lru_list_.erase(it);
-                ++removed;
-            } else {
-                ++it;
-            }
-        }
-        return removed;
+        return invalidate_matching([topology_signature](const HipGraphBucketKey& k) noexcept {
+            return k.topology_signature == topology_signature;
+        });
     }
 
     // Main planning & cache update entrypoint.
@@ -851,8 +853,9 @@ public:
         dec.unsafe_op_flags = req.unsafe_op_flags;
         dec.overhead = hip_graph_bucket_estimate_cpu_overhead(config_, req.num_kernels);
 
-        // 1. Dynamic runtime env toggle (NEVER static-const cached).
-        dec.env_enabled = hip_graph_bucket_enabled() || hip_graph_bucket_shape_cache_enabled();
+        // 1. Dynamic runtime env toggle (NEVER static-const cached; respects global STRATA_HIP_GRAPH=0).
+        dec.env_enabled = !hip_graph_bucket_global_disabled() &&
+                          (hip_graph_bucket_enabled() || hip_graph_bucket_shape_cache_enabled());
         if (!dec.env_enabled) {
             dec.action = HipGraphBucketAction::BypassEnvDisabled;
             dec.reason = HipGraphBucketFallbackReason::EnvDisabled;
@@ -956,7 +959,22 @@ public:
 
         ++tick_;
 
-        // 8. Check bounded LRU captured-graph cache.
+        // 8. Enforce dynamic STRATA_HIP_GRAPH_MAX_SHAPES cap before cache hit or capture.
+        const std::size_t effective_max_graphs =
+            hip_graph_bucket_effective_max_shapes(config_.max_cached_graphs);
+        if (effective_max_graphs == 0u) {
+            dec.action = HipGraphBucketAction::FallbackEager;
+            dec.reason = HipGraphBucketFallbackReason::GraphExceedsVramBudget;
+            ++stats_.eager_fallbacks;
+            return dec;
+        }
+        std::uint64_t evicted_now = 0u;
+        while (lru_list_.size() > effective_max_graphs) {
+            evict_lru_tail();
+            ++evicted_now;
+        }
+
+        // Check bounded LRU captured-graph cache.
         const auto found = index_.find(key);
         if (found != index_.end()) {
             // Promote to MRU (front of list).
@@ -976,6 +994,7 @@ public:
             dec.cache_hit = true;
             dec.graph_handle_id = entry.graph_handle_id;
             dec.estimated_vram_meta_bytes = entry.vram_metadata_bytes;
+            dec.evicted_count_this_step = evicted_now;
             return dec;
         }
 
@@ -985,34 +1004,25 @@ public:
             config_, req.num_kernels, req.explicit_graph_meta_bytes);
         dec.estimated_vram_meta_bytes = meta_bytes;
 
-        const std::size_t effective_max_graphs =
-            hip_graph_bucket_effective_max_shapes(config_.max_cached_graphs);
         const bool live_vram_exceeds_cap =
             req.live_vram_used_bytes > 0u &&
             (req.live_vram_used_bytes > config_.vram_cap_bytes ||
              meta_bytes > config_.vram_cap_bytes - req.live_vram_used_bytes);
-        if (effective_max_graphs == 0u ||
-            meta_bytes > config_.vram_metadata_budget_bytes ||
+        if (meta_bytes > config_.vram_metadata_budget_bytes ||
             live_vram_exceeds_cap) {
             dec.action = HipGraphBucketAction::FallbackEager;
             dec.reason = HipGraphBucketFallbackReason::GraphExceedsVramBudget;
+            dec.evicted_count_this_step = evicted_now;
             ++stats_.eager_fallbacks;
             return dec;
         }
 
         // Evict LRU entries until both VRAM metadata budget and effective_max_graphs are satisfied.
-        std::uint64_t evicted_now = 0u;
         while (!lru_list_.empty() &&
                (lru_list_.size() >= effective_max_graphs ||
                 current_vram_bytes_ > config_.vram_metadata_budget_bytes - meta_bytes)) {
-            const HipGraphBucketCacheEntry& victim = lru_list_.back();
-            current_vram_bytes_ = (current_vram_bytes_ >= victim.vram_metadata_bytes)
-                ? (current_vram_bytes_ - victim.vram_metadata_bytes)
-                : 0u;
-            index_.erase(victim.key);
-            lru_list_.pop_back();
+            evict_lru_tail();
             ++evicted_now;
-            ++stats_.evictions;
         }
 
         // Insert newly captured graph at MRU front.
@@ -1042,6 +1052,16 @@ public:
     }
 
 private:
+    void evict_lru_tail() {
+        const HipGraphBucketCacheEntry& victim = lru_list_.back();
+        current_vram_bytes_ = (current_vram_bytes_ >= victim.vram_metadata_bytes)
+            ? (current_vram_bytes_ - victim.vram_metadata_bytes)
+            : 0u;
+        index_.erase(victim.key);
+        lru_list_.pop_back();
+        ++stats_.evictions;
+    }
+
     template <typename Pred>
     std::size_t invalidate_matching(Pred&& pred) noexcept {
         std::size_t removed = 0u;

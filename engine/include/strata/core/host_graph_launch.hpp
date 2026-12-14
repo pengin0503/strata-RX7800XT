@@ -25,12 +25,18 @@ public:
         }
         if (threaded) {
             pending_.store(true, std::memory_order_release);
-            worker_ = std::thread([this, graph, device] {
-                auto error = cudaSetDevice(device);
-                if (error == cudaSuccess) error = cudaGraphLaunch(graph, stream_);
-                error_ = error;
+            try {
+                worker_ = std::thread([this, graph, device] {
+                    auto error = cudaSetDevice(device);
+                    if (error == cudaSuccess) error = cudaGraphLaunch(graph, stream_);
+                    error_ = error;
+                    pending_.store(false, std::memory_order_release);
+                });
+            } catch (...) {
+                error_ = cudaErrorLaunchFailure;
                 pending_.store(false, std::memory_order_release);
-            });
+                throw;
+            }
         } else {
             error_ = cudaGraphLaunch(graph, stream_);
         }

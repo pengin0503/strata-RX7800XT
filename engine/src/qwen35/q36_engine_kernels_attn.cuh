@@ -108,52 +108,34 @@ __device__ __forceinline__ void fwht256_row(float* b) {
     // Inter-wave stages h = 32, 64, 128 via LDS with WGP-safe lgkmcnt(0) barriers
     b[i] = v;
     q36_lds_barrier();
-    {
-        const float p = b[i ^ 32];
+#pragma unroll
+    for (int h = 32; h <= 128; h <<= 1) {
+        const float p = b[i ^ h];
         q36_lds_barrier();
-        v = (i & 32) ? (p - v) : (v + p);
-        b[i] = v;
-        q36_lds_barrier();
-    }
-    {
-        const float p = b[i ^ 64];
-        q36_lds_barrier();
-        v = (i & 64) ? (p - v) : (v + p);
-        b[i] = v;
-        q36_lds_barrier();
-    }
-    {
-        const float p = b[i ^ 128];
-        q36_lds_barrier();
-        v = (i & 128) ? (p - v) : (v + p);
-        b[i] = v * 0.0625f;
+        v = (i & h) ? (p - v) : (v + p);
+        b[i] = (h == 128) ? (v * 0.0625f) : v;
         q36_lds_barrier();
     }
 }
 
+__device__ __forceinline__ void rms_row_impl(const float* xr, const float* w, float* yr, int n, float eps, float* sh) {
+    float s = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) s = fmaf(xr[i], xr[i], s);
+    s = block_sum(s, sh);
+    const float r = rsqrtf(s / (float) n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = xr[i] * r * w[i];
+}
 /// y[r] = rms(x[r]) * w, one block per row of n.
 __global__ void __launch_bounds__(kThreads, 4) k_rms(const float* x, const float* w, float* y, int n, float eps) {
     __shared__ float sh[kThreads / 32];
-    const float* xr = x + (size_t) blockIdx.x * n;
-    float* yr = y + (size_t) blockIdx.x * n;
-    float s = 0.f;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) s = fmaf(xr[i], xr[i], s);
-    s = block_sum(s, sh);
-    const float r = rsqrtf(s / (float) n + eps);
-    for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = xr[i] * r * w[i];
+    rms_row_impl(x + (size_t) blockIdx.x * n, w, y + (size_t) blockIdx.x * n, n, eps, sh);
 }
-/// x[r] += y[r]; h[r] = rms(x[r]) * w (one block per row of n): the residual add and the next norm in one launch.
 /// out[r * ld_out + i] = rms(x[r * ldx + ..]) * w (one block per row of n): a norm into a slice of a wider row.
 __global__ void __launch_bounds__(kThreads, 4) k_rms_ld(const float* x, int ldx, const float* w, float* out, int ld_out, int n, float eps) {
     __shared__ float sh[kThreads / 32];
-    const float* xr = x + (size_t) blockIdx.x * ldx;
-    float* yr = out + (size_t) blockIdx.x * ld_out;
-    float s = 0.f;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) s = fmaf(xr[i], xr[i], s);
-    s = block_sum(s, sh);
-    const float r = rsqrtf(s / (float) n + eps);
-    for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = xr[i] * r * w[i];
+    rms_row_impl(x + (size_t) blockIdx.x * ldx, w, out + (size_t) blockIdx.x * ld_out, n, eps, sh);
 }
+/// x[r] += y[r]; h[r] = rms(x[r]) * w (one block per row of n): the residual add and the next norm in one launch.
 __global__ void __launch_bounds__(kThreads, 4) k_add_rms(float* x, const float* y, const float* w, float* h, int n, float eps) {
     __shared__ float sh[kThreads / 32];
     float* xr = x + (size_t) blockIdx.x * n;
@@ -211,7 +193,7 @@ __global__ void __launch_bounds__(kThreads, 4) k_gdn_ab(const float* Wa, const f
     const float4* wr = (const float4*) ((isb ? Wb : Wa) + (size_t) r * n_in);
     const float4* xr = (const float4*) (x + (size_t) blockIdx.y * n_in);
     float acc = 0.f;
-    for (int i = lane; i < n_in / 4; i += 32) {
+    for (int i = lane; i < (n_in >> 2); i += 32) {
         const float4 a = wr[i], b = xr[i];
         acc = fmaf(a.x, b.x, acc);
         acc = fmaf(a.y, b.y, acc);
@@ -240,7 +222,7 @@ __global__ void __launch_bounds__(kThreads, 4) k_gemv_f32(const float* W, const 
     const float4* wr = (const float4*) (W + (size_t) o * n_in);
     const float4* xr = (const float4*) (x + (size_t) blockIdx.y * n_in);
     float acc = 0.f;
-    for (int i = lane; i < n_in / 4; i += 32) {
+    for (int i = lane; i < (n_in >> 2); i += 32) {
         const float4 a = wr[i], b = xr[i];
         acc = fmaf(a.x, b.x, acc);
         acc = fmaf(a.y, b.y, acc);
@@ -250,7 +232,7 @@ __global__ void __launch_bounds__(kThreads, 4) k_gemv_f32(const float* W, const 
     acc = q36_warp_sum_f32(acc);
     if (lane == 0) y[(size_t) blockIdx.y * n_out + o] = acc;
 }
-unsigned rows8(int n) { return (unsigned) ((n + 7) / 8); }
+unsigned rows8(int n) { return (unsigned) ((n + 7) >> 3); }
 /// GDN gate / beta in place for T rows of HV: alpha -> softplus(alpha + dt) * ssm_a, beta -> sigmoid(beta).
 __global__ void __launch_bounds__(kThreads, 4) k_gdn_gb(float* alpha, const float* dt, const float* ssm_a, float* beta, int HV, int T) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -279,37 +261,26 @@ struct RowSel {
     float* const* vsc = nullptr;
 };
 
-/// The attention layer's per-token preparation for T rows at positions *pos0 + t: q (from the [q | gate] pairs) and k
-/// RMS-normed per head with their weights, NEOX RoPE over the first n_rot dims, k / v into the cache, the gate kept.
-/// Rotary position of a cell: the cell itself (text) plus *rdelta (what the pictures before a text run did not use
-/// of their cells, see mrope), or, with `mtab` (a request's prompt cells, device int32 [cell][3] = t, h, w), the
-/// interleaved M-RoPE position (llama.cpp's IMROPE with sections 11 / 11 / 10: pair p takes stream p % 3).
-/// grid (H + HKV, T), block 256 (HD <= 256).
-__global__ void __launch_bounds__(kThreads, 4) k_attn_prep(const float* qg, const float* kx, const float* vx, const float* qw, const float* kw,
-                            float* q, float* gate, float* kc, float* vc, int H, int HKV, int HD, int n_rot,
-                            const int32_t* pos0, int ctx, float base, float eps, const int32_t* rdelta,
-                            const int32_t* mtab, RowSel rs) {
-    __shared__ float sh[kThreads / 32];
-    __shared__ float buf[256];
-    const int head = blockIdx.x, t = blockIdx.y;
+/// Common per-token attention prep (RMSNorm + NEOX/IMROPE RoPE + Q/gate store). Returns true if head < H (Q handled).
+__device__ __forceinline__ bool attn_prep_common(const float* qg, const float* kx, const float* qw, const float* kw,
+                                                 float* q, float* gate, int H, int HKV, int HD, int n_rot,
+                                                 const int32_t* pos0, float base, float eps, const int32_t* rdelta,
+                                                 const int32_t* mtab, const RowSel& rs, float* sh, float* buf,
+                                                 int& pos_out, float& v_out) {
+    const int head = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
     const int pos = rs.cell ? rs.cell[t] : *pos0 + t;
     const int dl = rs.delta ? rs.delta[t] : (rdelta ? *rdelta : 0);
-    if (rs.kc) {
-        kc = rs.kc[rs.slot[t]];
-        vc = rs.vc[rs.slot[t]];
-    }
+    pos_out = pos;
     const bool isq = head < H;
     const float* src = isq ? qg + ((size_t) t * H + head) * 2 * HD : kx + ((size_t) t * HKV + head - H) * HD;
-    const int i = threadIdx.x;
     const float v0 = i < HD ? src[i] : 0.f;
     const float s = block_sum(v0 * v0, sh);
     const float r = rsqrtf(s / (float) HD + eps);
-    if (i < HD) buf[i] = v0 * r * (isq ? qw[i] : kw[i]);
+    buf[i] = i < HD ? v0 * r * (isq ? qw[i] : kw[i]) : 0.f;
     q36_lds_barrier();
-    if (i >= HD) return;
-    float v = buf[i];
-    const int half = n_rot / 2;
-    if (i < n_rot) {
+    float v = i < HD ? buf[i] : 0.f;
+    const int half = n_rot >> 1;
+    if (i < n_rot && i < HD) {
         const int p = i < half ? i : i - half;
         const int rp = mtab ? __ldg(mtab + (size_t) pos * 3 + p % 3) : pos + dl;
         const float theta = (float) rp * powf(base, -2.0f * (float) p / (float) n_rot);
@@ -318,13 +289,34 @@ __global__ void __launch_bounds__(kThreads, 4) k_attn_prep(const float* qg, cons
         v = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i - half] * sn + buf[i] * cs;
     }
     if (isq) {
-        q[((size_t) t * H + head) * HD + i] = v;
-        gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * 2 * HD + HD + i];
-    } else {
-        const int kh = head - H;
-        kc[((size_t) kh * ctx + pos) * HD + i] = v;
-        vc[((size_t) kh * ctx + pos) * HD + i] = vx[((size_t) t * HKV + kh) * HD + i];
+        if (i < HD) {
+            q[((size_t) t * H + head) * HD + i] = v;
+            gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * 2 * HD + HD + i];
+        }
+        return true;
     }
+    v_out = v;
+    return false;
+}
+
+/// The attention layer's per-token preparation for T rows at positions *pos0 + t: q (from the [q | gate] pairs) and k
+/// RMS-normed per head with their weights, NEOX RoPE over the first n_rot dims, k / v into the cache, the gate kept.
+/// grid (H + HKV, T), block 256 (HD <= 256).
+__global__ void __launch_bounds__(kThreads, 4) k_attn_prep(const float* qg, const float* kx, const float* vx, const float* qw, const float* kw,
+                            float* q, float* gate, float* kc, float* vc, int H, int HKV, int HD, int n_rot,
+                            const int32_t* pos0, int ctx, float base, float eps, const int32_t* rdelta,
+                            const int32_t* mtab, RowSel rs) {
+    __shared__ float sh[kThreads / 32], buf[256];
+    int pos = 0;
+    float v = 0.f;
+    if (attn_prep_common(qg, kx, qw, kw, q, gate, H, HKV, HD, n_rot, pos0, base, eps, rdelta, mtab, rs, sh, buf, pos, v)) return;
+    const int i = threadIdx.x;
+    if (i >= HD) return;
+    const int t = blockIdx.y, kh = blockIdx.x - H;
+    if (rs.kc) { kc = rs.kc[rs.slot[t]]; vc = rs.vc[rs.slot[t]]; }
+    const size_t idx = ((size_t) kh * ctx + pos) * HD + i;
+    kc[idx] = v;
+    vc[idx] = vx[((size_t) t * HKV + kh) * HD + i];
 }
 
 /// k_attn_prep with the cache in FP16 (--kv fp16): the same arithmetic, one conversion on each store.
@@ -333,43 +325,17 @@ __global__ void __launch_bounds__(kThreads, 4) k_attn_prep_h(const float* qg, co
                               float* q, float* gate, __half* kc, __half* vc, int H, int HKV, int HD, int n_rot,
                               const int32_t* pos0, int ctx, float base, float eps, const int32_t* rdelta,
                               const int32_t* mtab, RowSel rs) {
-    __shared__ float sh[kThreads / 32];
-    __shared__ float buf[256];
-    const int head = blockIdx.x, t = blockIdx.y;
-    const int pos = rs.cell ? rs.cell[t] : *pos0 + t;
-    const int dl = rs.delta ? rs.delta[t] : (rdelta ? *rdelta : 0);
-    if (rs.kc) {
-        kc = (__half*) rs.kc[rs.slot[t]];
-        vc = (__half*) rs.vc[rs.slot[t]];
-    }
-    const bool isq = head < H;
-    const float* src = isq ? qg + ((size_t) t * H + head) * 2 * HD : kx + ((size_t) t * HKV + head - H) * HD;
+    __shared__ float sh[kThreads / 32], buf[256];
+    int pos = 0;
+    float v = 0.f;
+    if (attn_prep_common(qg, kx, qw, kw, q, gate, H, HKV, HD, n_rot, pos0, base, eps, rdelta, mtab, rs, sh, buf, pos, v)) return;
     const int i = threadIdx.x;
-    const float v0 = i < HD ? src[i] : 0.f;
-    const float s = block_sum(v0 * v0, sh);
-    const float r = rsqrtf(s / (float) HD + eps);
-    if (i < HD) buf[i] = v0 * r * (isq ? qw[i] : kw[i]);
-    q36_lds_barrier();
     if (i >= HD) return;
-    float v = buf[i];
-    const int half = n_rot / 2;
-    if (i < n_rot) {
-        const int p = i < half ? i : i - half;
-        const int rp = mtab ? __ldg(mtab + (size_t) pos * 3 + p % 3) : pos + dl;
-        const float theta = (float) rp * powf(base, -2.0f * (float) p / (float) n_rot);
-        float sn, cs;
-        sincosf(theta, &sn, &cs);
-        v = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i - half] * sn + buf[i] * cs;
-    }
-    if (isq) {
-        q[((size_t) t * H + head) * HD + i] = v;
-        gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * 2 * HD + HD + i];
-    } else {
-        const int kh = head - H;
-        const size_t idx = ((size_t) kh * ctx + pos) * HD + i;
-        kc[idx] = __float2half(v);
-        vc[idx] = __float2half(vx[((size_t) t * HKV + kh) * HD + i]);
-    }
+    const int t = blockIdx.y, kh = blockIdx.x - H;
+    if (rs.kc) { kc = (__half*) rs.kc[rs.slot[t]]; vc = (__half*) rs.vc[rs.slot[t]]; }
+    const size_t idx = ((size_t) kh * ctx + pos) * HD + i;
+    kc[idx] = __float2half(v);
+    vc[idx] = __float2half(vx[((size_t) t * HKV + kh) * HD + i]);
 }
 
 /// k_attn_prep with the cache in INT8 (--kv int8): one scale per (KV head, cell), symmetric, from the row's largest
@@ -378,124 +344,61 @@ __global__ void __launch_bounds__(kThreads, 4) k_attn_prep_q8(const float* qg, c
                                float* q, float* gate, int8_t* kc, int8_t* vc, float* ksc, float* vsc, int H, int HKV,
                                int HD, int n_rot, const int32_t* pos0, int ctx, float base, float eps,
                                const int32_t* rdelta, const int32_t* mtab, RowSel rs) {
-    __shared__ float sh[kThreads / 32];
-    __shared__ float buf[256];
-    const int head = blockIdx.x, t = blockIdx.y;
-    const int pos = rs.cell ? rs.cell[t] : *pos0 + t;
-    const int dl = rs.delta ? rs.delta[t] : (rdelta ? *rdelta : 0);
+    __shared__ float sh[kThreads / 32], buf[256];
+    int pos = 0;
+    float v = 0.f;
+    if (attn_prep_common(qg, kx, qw, kw, q, gate, H, HKV, HD, n_rot, pos0, base, eps, rdelta, mtab, rs, sh, buf, pos, v)) return;
+    const int t = blockIdx.y, kh = blockIdx.x - H, i = threadIdx.x;
     if (rs.kc) {
-        kc = (int8_t*) rs.kc[rs.slot[t]];
-        vc = (int8_t*) rs.vc[rs.slot[t]];
-        ksc = rs.ksc[rs.slot[t]];
-        vsc = rs.vsc[rs.slot[t]];
+        kc = (int8_t*) rs.kc[rs.slot[t]]; vc = (int8_t*) rs.vc[rs.slot[t]];
+        ksc = rs.ksc[rs.slot[t]]; vsc = rs.vsc[rs.slot[t]];
     }
-    const bool isq = head < H;
-    const float* src = isq ? qg + ((size_t) t * H + head) * 2 * HD : kx + ((size_t) t * HKV + head - H) * HD;
-    const int i = threadIdx.x;
-    const float v0 = i < HD ? src[i] : 0.f;
-    const float s = block_sum(v0 * v0, sh);
-    const float r = rsqrtf(s / (float) HD + eps);
-    buf[i] = i < HD ? v0 * r * (isq ? qw[i] : kw[i]) : 0.f;
-    q36_lds_barrier();
-    float v = i < HD ? buf[i] : 0.f;
-    const int half = n_rot / 2;
-    if (i < n_rot && i < HD) {
-        const int p = i < half ? i : i - half;
-        const int rp = mtab ? __ldg(mtab + (size_t) pos * 3 + p % 3) : pos + dl;
-        const float theta = (float) rp * powf(base, -2.0f * (float) p / (float) n_rot);
-        float sn, cs;
-        sincosf(theta, &sn, &cs);
-        v = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i - half] * sn + buf[i] * cs;
-    }
-    if (isq) {
-        if (i < HD) {
-            q[((size_t) t * H + head) * HD + i] = v;
-            gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * 2 * HD + HD + i];
-        }
-    } else {
-        const int kh = head - H;
-        const size_t idx = ((size_t) kh * ctx + pos) * HD + i;
-        const size_t sl = (size_t) kh * ctx + pos;
-        const float vv = i < HD ? vx[((size_t) t * HKV + kh) * HD + i] : 0.f;
-        float sk = block_max(fabsf(v), sh);
-        sk = (sk > 1e-30f && isfinite(sk)) ? sk / 127.f : 1.f;
-        if (i < HD) kc[idx] = (int8_t) __float2int_rn(v / sk);
-        if (i == 0) ksc[sl] = sk;
-        float sv = block_max(fabsf(vv), sh);
-        sv = (sv > 1e-30f && isfinite(sv)) ? sv / 127.f : 1.f;
-        if (i < HD) vc[idx] = (int8_t) __float2int_rn(vv / sv);
-        if (i == 0) vsc[sl] = sv;
-    }
+    const size_t sl = (size_t) kh * ctx + pos;
+    const size_t idx = sl * HD + i;
+    const float vv = i < HD ? vx[((size_t) t * HKV + kh) * HD + i] : 0.f;
+    float sk = block_max(fabsf(v), sh);
+    sk = (sk > 1e-30f && isfinite(sk)) ? sk / 127.f : 1.f;
+    if (i < HD) kc[idx] = (int8_t) __float2int_rn(v / sk);
+    if (i == 0) ksc[sl] = sk;
+    float sv = block_max(fabsf(vv), sh);
+    sv = (sv > 1e-30f && isfinite(sv)) ? sv / 127.f : 1.f;
+    if (i < HD) vc[idx] = (int8_t) __float2int_rn(vv / sv);
+    if (i == 0) vsc[sl] = sv;
 }
 
 /// k_attn_prep with the cache in 4 bits (--kv fp4, q4_0 style): one fp16 scale per 32 values, and a warp covers
 /// exactly one 32-value block of a row, so the block's peak is a warp shuffle.  The row is rotated into the Hadamard
-/// basis first (fwht256_row, ported from kv_q4.hpp) — without it a single outlier channel flattens the other 31
-/// values of its block to zero and the cache is useless.  grid (H + HKV, T), block 256.
+/// basis first (fwht256_row, ported from kv_q4.hpp).  grid (H + HKV, T), block 256.
 __global__ void __launch_bounds__(kThreads, 2) k_attn_prep_q4(const float* qg, const float* kx, const float* vx, const float* qw, const float* kw,
                                float* q, float* gate, int8_t* kc, int8_t* vc, __half* ksc, __half* vsc, int H, int HKV,
                                int HD, int n_rot, const int32_t* pos0, int ctx, float base, float eps,
                                const int32_t* rdelta, const int32_t* mtab, RowSel rs) {
-    __shared__ float sh[kThreads / 32];
-    __shared__ float buf[256], kb[256], vb[256];
-    const int head = blockIdx.x, t = blockIdx.y;
-    const int pos = rs.cell ? rs.cell[t] : *pos0 + t;
-    const int dl = rs.delta ? rs.delta[t] : (rdelta ? *rdelta : 0);
+    __shared__ float sh[kThreads / 32], buf[256], kb[256], vb[256];
+    int pos = 0;
+    float v = 0.f;
+    if (attn_prep_common(qg, kx, qw, kw, q, gate, H, HKV, HD, n_rot, pos0, base, eps, rdelta, mtab, rs, sh, buf, pos, v)) return;
+    const int t = blockIdx.y, kh = blockIdx.x - H, i = threadIdx.x, lane = i & 31;
     if (rs.kc) {
-        kc = (int8_t*) rs.kc[rs.slot[t]];
-        vc = (int8_t*) rs.vc[rs.slot[t]];
-        ksc = (__half*) rs.ksc[rs.slot[t]];
-        vsc = (__half*) rs.vsc[rs.slot[t]];
+        kc = (int8_t*) rs.kc[rs.slot[t]]; vc = (int8_t*) rs.vc[rs.slot[t]];
+        ksc = (__half*) rs.ksc[rs.slot[t]]; vsc = (__half*) rs.vsc[rs.slot[t]];
     }
-    const bool isq = head < H;
-    const float* src = isq ? qg + ((size_t) t * H + head) * 2 * HD : kx + ((size_t) t * HKV + head - H) * HD;
-    const int i = threadIdx.x;
-    const float v0 = i < HD ? src[i] : 0.f;
-    const float s = block_sum(v0 * v0, sh);
-    const float r = rsqrtf(s / (float) HD + eps);
-    buf[i] = i < HD ? v0 * r * (isq ? qw[i] : kw[i]) : 0.f;
-    q36_lds_barrier();
-    float v = i < HD ? buf[i] : 0.f;
-    const int half = n_rot / 2;
-    if (i < n_rot && i < HD) {
-        const int p = i < half ? i : i - half;
-        const int rp = mtab ? __ldg(mtab + (size_t) pos * 3 + p % 3) : pos + dl;
-        const float theta = (float) rp * powf(base, -2.0f * (float) p / (float) n_rot);
-        float sn, cs;
-        sincosf(theta, &sn, &cs);
-        v = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i - half] * sn + buf[i] * cs;
-    }
-    if (isq) {
-        if (i < HD) {
-            q[((size_t) t * H + head) * HD + i] = v;
-            gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * 2 * HD + HD + i];
-        }
-    } else {
-        const int kh = head - H, lane = i & 31;
-        kb[i] = i < HD ? v : 0.f;
-        vb[i] = i < HD ? vx[((size_t) t * HKV + kh) * HD + i] : 0.f;
-        // always, for both: unrotated 4-bit codes are not offered.  K and V are rotated here, the query the same
-        // way (<Hq,Hk> = <q,k>), and the output (a mix of rotated V) is rotated back on the way out.
-        fwht256_row(kb);
-        fwht256_row(vb);
-        v = kb[i];
-        const float vv = vb[i];
-        const size_t base = (size_t) kh * ctx + pos;
-        float amk = fabsf(v);
-        amk = q36_warp_max_f32(amk);
-        const float sk = (amk > 1e-6f && isfinite(amk)) ? amk / 7.f : 1.f;
-        const int qk = max(-8, min(7, __float2int_rn(v / sk)));
-        const int qkp = q36_warp_pair_hi_i32(qk);
-        if (i < HD && (lane & 1) == 0) kc[base * (size_t) (HD / 2) + (size_t) (i >> 1)] = (int8_t) ((qk & 0xF) | ((qkp & 0xF) << 4));
-        if (i < HD && lane == 0) ksc[base * (size_t) (HD / 32) + (size_t) (i >> 5)] = __float2half(sk);
-        float amv = fabsf(vv);
-        amv = q36_warp_max_f32(amv);
-        const float sv = (amv > 1e-6f && isfinite(amv)) ? amv / 7.f : 1.f;
-        const int qv = max(-8, min(7, __float2int_rn(vv / sv)));
+    kb[i] = i < HD ? v : 0.f;
+    vb[i] = i < HD ? vx[((size_t) t * HKV + kh) * HD + i] : 0.f;
+    // always, for both: unrotated 4-bit codes are not offered.  K and V are rotated here, the query the same
+    // way (<Hq,Hk> = <q,k>), and the output (a mix of rotated V) is rotated back on the way out.
+    fwht256_row(kb);
+    fwht256_row(vb);
+    const size_t cell_base = (size_t) kh * ctx + pos;
+    auto quant4_store = [&](float val, int8_t* dst, __half* dst_sc) {
+        const float am = q36_warp_max_f32(fabsf(val));
+        const float sc_f = (am > 1e-6f && isfinite(am)) ? am / 7.f : 1.f;
+        const int qv = max(-8, min(7, __float2int_rn(val / sc_f)));
         const int qvp = q36_warp_pair_hi_i32(qv);
-        if (i < HD && (lane & 1) == 0) vc[base * (size_t) (HD / 2) + (size_t) (i >> 1)] = (int8_t) ((qv & 0xF) | ((qvp & 0xF) << 4));
-        if (i < HD && lane == 0) vsc[base * (size_t) (HD / 32) + (size_t) (i >> 5)] = __float2half(sv);
-    }
+        if (i < HD && (lane & 1) == 0) dst[cell_base * (size_t) (HD >> 1) + (size_t) (i >> 1)] = (int8_t) ((qv & 0xF) | ((qvp & 0xF) << 4));
+        if (i < HD && lane == 0) dst_sc[cell_base * (size_t) (HD >> 5) + (size_t) (i >> 5)] = __float2half(sc_f);
+    };
+    quant4_store(kb[i], kc, ksc);
+    quant4_store(vb[i], vc, vsc);
 }
 
 /// Split-K attention, one block per (chunk of 256 cells, query row): query row qi = t * H + h (t from t0) sees the
@@ -506,7 +409,7 @@ __global__ void __launch_bounds__(kChunkCells, 2) k_attn_part(const float* q, co
     constexpr int HD = 256;
     __shared__ float qs[HD], sc[kChunkCells], sh[kThreads / 32];
     const int c = blockIdx.x, row = blockIdx.y;
-    const int t = t0 + row / H, h = row % H, kvh = h / (H / HKV);
+    const int qrow = row / H, t = t0 + qrow, h = row - qrow * H, kvh = h / (H / HKV);
     const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
     if (rs.kc) {
         kc = rs.kc[rs.slot[t]];
@@ -555,7 +458,7 @@ __global__ void __launch_bounds__(kChunkCells, 2) k_attn_part16(const float* q, 
     constexpr int HD = 256;
     __shared__ float qs[HD], sc[kChunkCells], sh[kThreads / 32];
     const int c = blockIdx.x, row = blockIdx.y;
-    const int t = t0 + row / H, h = row % H, kvh = h / (H / HKV);
+    const int qrow = row / H, t = t0 + qrow, h = row - qrow * H, kvh = h / (H / HKV);
     const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
     if (rs.kc) {
         kc = (const __half*) rs.kc[rs.slot[t]];
@@ -605,7 +508,7 @@ __global__ void __launch_bounds__(kChunkCells, 2) k_attn_part8(const float* q, c
     constexpr int HD = 256;
     __shared__ float qs[HD], sc[kChunkCells], sh[kThreads / 32];
     const int c = blockIdx.x, row = blockIdx.y;
-    const int t = t0 + row / H, h = row % H, kvh = h / (H / HKV);
+    const int qrow = row / H, t = t0 + qrow, h = row - qrow * H, kvh = h / (H / HKV);
     const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
     if (rs.kc) {
         kc = (const int8_t*) rs.kc[rs.slot[t]];
@@ -659,7 +562,7 @@ __global__ void __launch_bounds__(kChunkCells, 2) k_attn_part4(const float* q, c
     constexpr int HD = 256;
     __shared__ float qs[HD], sc[kChunkCells], sh[kThreads / 32], ob[HD];
     const int c = blockIdx.x, row = blockIdx.y;
-    const int t = t0 + row / H, h = row % H, kvh = h / (H / HKV);
+    const int qrow = row / H, t = t0 + qrow, h = row - qrow * H, kvh = h / (H / HKV);
     const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
     if (rs.kc) {
         kc = (const int8_t*) rs.kc[rs.slot[t]];
@@ -724,9 +627,9 @@ __global__ void __launch_bounds__(kChunkCells, 2) k_attn_part4(const float* q, c
 __global__ void __launch_bounds__(256, 4) k_attn_merge(const float* pacc, const float* pm, const float* pl, const float* gate,
                              const int32_t* pos0, int t0, int H, int n_chunk, float* out, RowSel rs) {
     constexpr int HD = 256;
-    const int row = blockIdx.x, t = t0 + row / H, h = row % H, d = threadIdx.x;
+    const int row = blockIdx.x, qrow = row / H, t = t0 + qrow, h = row - qrow * H, d = threadIdx.x;
     const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
-    const int nc = min(n_chunk, max(0, (npos + kChunkCells - 1) / kChunkCells));
+    const int nc = min(n_chunk, max(0, (npos + kChunkCells - 1) >> 8));
     float M = -INFINITY;
     for (int c = 0; c < nc; ++c) M = fmaxf(M, pm[(size_t) row * n_chunk + c]);
     float num = 0.f, den = 0.f;

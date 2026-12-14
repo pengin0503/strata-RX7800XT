@@ -77,9 +77,25 @@ STRATA_MALL_HD constexpr bool line_offset(
     return true;
 }
 
+// Cap-enforced byte offset for a 128B cache line touch within <= 52 MiB MALL safe ceiling.
+STRATA_MALL_HD constexpr bool line_offset_capped(
+        unsigned long long line,
+        unsigned long long bytes,
+        unsigned long long& out_offset,
+        unsigned long long cap_bytes = kSafeCapBytes) noexcept {
+    return line_offset(line, clamp_bytes(bytes, cap_bytes), out_offset);
+}
+
 // Number of 128B lines containing a complete 4-byte word within [0, bytes). Overflow-safe at ULLONG_MAX.
 STRATA_MALL_HD constexpr unsigned long long line_count(unsigned long long bytes) noexcept {
     return bytes < kWordBytes ? 0ull : ((bytes - kWordBytes) >> kCacheLineShift) + 1ull;
+}
+
+// Cap-enforced line count bounded by <= 52 MiB MALL safe ceiling.
+STRATA_MALL_HD constexpr unsigned long long line_count_capped(
+        unsigned long long bytes,
+        unsigned long long cap_bytes = kSafeCapBytes) noexcept {
+    return line_count(clamp_bytes(bytes, cap_bytes));
 }
 
 // Overflow-safe stride step for CTA line loops.
@@ -103,6 +119,11 @@ constexpr unsigned long long cap_mib_from_env(const char* env_mib) noexcept {
     }
     if (acc == 0ull || acc > kSafeCapMiB) return kSafeCapMiB;
     return acc;
+}
+
+// Stateless byte cap parsed from STRATA_L2_PF_MIB, always within [1 MiB, 52 MiB].
+constexpr unsigned long long cap_bytes_from_env(const char* env_mib) noexcept {
+    return cap_mib_from_env(env_mib) << 20;
 }
 }  // namespace strata::kernels::swift_mall
 #undef STRATA_MALL_HD

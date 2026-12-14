@@ -16,8 +16,6 @@
 #include <cstdio>
 #include <cstdlib>
 
-#include "strata/quant/types.hpp"
-
 namespace strata::prefill::fp8_mxf_tc {
 namespace {
 
@@ -25,26 +23,7 @@ namespace {
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "moe_fp8_mxf_tc requires Wave32 (gfx1101)");
 #endif
 
-constexpr int T_Q5_1 = static_cast<int>(strata::quant::Type::Q5_1);
-constexpr int T_Q8_0 = static_cast<int>(strata::quant::Type::Q8_0);
-constexpr int T_Q4_K = static_cast<int>(strata::quant::Type::Q4_K);
-constexpr int T_Q5_K = static_cast<int>(strata::quant::Type::Q5_K);
-constexpr int T_IQ3_XXS = static_cast<int>(strata::quant::Type::IQ3_XXS);
-constexpr int T_IQ4_NL = static_cast<int>(strata::quant::Type::IQ4_NL);
-constexpr int T_IQ3_S = static_cast<int>(strata::quant::Type::IQ3_S);
-constexpr int T_IQ2_S = static_cast<int>(strata::quant::Type::IQ2_S);
-constexpr int T_IQ4_XS = static_cast<int>(strata::quant::Type::IQ4_XS);
-
 constexpr int K_STEP = 64;
-
-inline bool gu_covered(int t) {
-    return t == T_IQ3_S || t == T_IQ3_XXS || t == T_IQ2_S || t == T_IQ4_XS ||
-           t == T_Q4_K || t == T_Q5_K || t == T_Q8_0;
-}
-
-inline bool d_covered(int t) {
-    return t == T_IQ4_NL || t == T_Q5_1 || t == T_Q8_0;
-}
 
 }  // namespace
 
@@ -52,15 +31,7 @@ bool built() { return false; }
 
 bool available() { return false; }
 
-bool wanted(int gu_type, int d_type) {
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_PF_MXFP8_MOE");
-        if (v == nullptr || v[0] == '\0') return 0;
-        return std::atoi(v) != 0 ? 1 : 0;
-    }();
-    if (env == 0) return false;
-    return available() && gu_covered(gu_type) && d_covered(d_type);
-}
+bool wanted(int, int) { return false; }
 
 void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* stream) {
     (void) x;
@@ -610,6 +581,7 @@ __global__ void __launch_bounds__(NT, 1) fp8_mxf_tc_kernel(Batch b, NativeGeom g
     const int t0 = tb.ts[b.e0];
     const int nwork = (tb.ts[b.e1] - t0) * NFB;
 
+    bool first_item = true;
     for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
         const int2 tl = tb.tiles[t0 + w / NFB];
         const int e = tl.x;
@@ -627,7 +599,8 @@ __global__ void __launch_bounds__(NT, 1) fp8_mxf_tc_kernel(Batch b, NativeGeom g
                (size_t) (fb * (WR / 2) + 8 * (dec_r >> 4) + (dec_r & 7)) * geo.gu_row)
             : (blob + geo.down_off + (size_t) (rbase + dec_r) * geo.d_row);
 
-        __syncthreads();
+        if (!first_item) __syncthreads();
+        first_item = false;
         if (tid < TR) {
             s_row[tid] = tid < nrows ? (GU ? src[row0 + tid] : (row0 + tid)) : -1;
             if (tid >= nrows) {

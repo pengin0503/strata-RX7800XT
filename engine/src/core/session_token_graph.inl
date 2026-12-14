@@ -61,21 +61,71 @@ inline uint64_t token_graph_state_signature(const SessionState& s, const float* 
     h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(s.moe_arena));
     h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(s.block_arena));
     h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(s.block.R));
+    h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(s.block.mixed));
+    h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(s.moe.ids));
+    h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(s.ple_hist));
+    h = token_graph_mix64(h, static_cast<uint64_t>(s.ple.ready() ? 1u : 0u));
+    h = token_graph_mix64(h, static_cast<uint64_t>(s.max_cells));
     h = token_graph_mix64(h, static_cast<uint64_t>(s.k));
     h = token_graph_mix64(h, static_cast<uint64_t>(s.qsa_alloc));
+    // Fingerprint per-QSA-layer KV pool pointers and capacities so elastic KV-grow reallocations
+    // (which mutate QsaState fields in-place without moving s.qsa_states) always invalidate stale graphs.
+    if (s.qsa_states != nullptr && s.qsa_alloc > 0) {
+        for (int64_t i = 0; i < s.qsa_alloc; ++i) {
+            const QsaState& q = s.qsa_states[(size_t) i];
+            h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(q.k_pool));
+            h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(q.v_pool));
+            h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(q.k_q));
+            h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(q.v_q));
+            h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(q.k_scale));
+            h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(q.v_scale));
+            h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(q.k_q4));
+            h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(q.v_q4));
+            h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(q.page_table));
+            h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(q.idx_pooled));
+            h = token_graph_mix64(h, static_cast<uint64_t>(q.max_cells));
+            h = token_graph_mix64(h, static_cast<uint64_t>(q.n_pages));
+            h = token_graph_mix64(h, static_cast<uint64_t>(q.n_slots));
+            const uint64_t kv_flags =
+                (static_cast<uint64_t>(static_cast<uint32_t>(q.kv_mode)) << 8u) |
+                (q.kv_int8 ? 1ULL : 0ULL) | (q.kv_q4 ? 2ULL : 0ULL) |
+                (q.kv_hybrid ? 4ULL : 0ULL) | (q.kv_rot ? 8ULL : 0ULL);
+            h = token_graph_mix64(h, kv_flags);
+        }
+    }
     if (s.db != nullptr) {
         h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(s.db->d_flag));
         h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(s.db->d_seq));
+        h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(s.db->d_x_f));
+        h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(s.db->d_ids));
+        h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(s.db->d_weights));
     }
+    return h;
+}
+
+inline uint64_t token_graph_hits_signature(const TokenHits* hits) noexcept {
+    if (hits == nullptr) return 0u;
+    uint64_t h = 0x9e3779b97f4a7c15ULL;
+    h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(hits->d_res));
+    h = token_graph_mix64(h, static_cast<uint64_t>(hits->n_expert));
+    h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(hits->cache_base));
+    h = token_graph_mix64(h, static_cast<uint64_t>(hits->blob));
+    h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(hits->d_slot));
+    h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(hits->d_dst));
+    h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(hits->d_count));
+    h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(hits->x_q8));
+    h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(hits->x_scale));
+    h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(hits->scratch));
+    h = token_graph_mix64(h, reinterpret_cast<uintptr_t>(hits->hit_out));
     return h;
 }
 
 struct TokenGraphMetaEntry {
     const TokenGraph* tg = nullptr;
+    cudaGraphExec_t exec = nullptr;
     uint64_t state_sig = 0u;
     const void* parts_dev = nullptr;
-    const void* hits_res = nullptr;
-    const void* hits_cache = nullptr;
+    uint64_t hits_sig = 0u;
 };
 
 struct TokenGraphMetaStore {
@@ -93,30 +143,30 @@ struct TokenGraphMetaStore {
 
     void record(const TokenGraph* tg, uint64_t sig, const void* parts_dev, const TokenHits* hits) {
         acquire();
-        const void* hr = hits ? static_cast<const void*>(hits->d_res) : nullptr;
-        const void* hc = hits ? static_cast<const void*>(hits->cache_base) : nullptr;
+        const uint64_t hsig = token_graph_hits_signature(hits);
+        const cudaGraphExec_t ex = tg ? tg->exec : nullptr;
         for (auto& e : entries) {
             if (e.tg == tg) {
+                e.exec = ex;
                 e.state_sig = sig;
                 e.parts_dev = parts_dev;
-                e.hits_res = hr;
-                e.hits_cache = hc;
+                e.hits_sig = hsig;
                 release();
                 return;
             }
         }
-        entries.push_back(TokenGraphMetaEntry{tg, sig, parts_dev, hr, hc});
+        entries.push_back(TokenGraphMetaEntry{tg, ex, sig, parts_dev, hsig});
         release();
     }
 
     bool matches_capture(const TokenGraph* tg, uint64_t sig, const void* parts_dev, const TokenHits* hits) {
         acquire();
-        const void* hr = hits ? static_cast<const void*>(hits->d_res) : nullptr;
-        const void* hc = hits ? static_cast<const void*>(hits->cache_base) : nullptr;
+        const uint64_t hsig = token_graph_hits_signature(hits);
+        const cudaGraphExec_t ex = tg ? tg->exec : nullptr;
         for (const auto& e : entries) {
             if (e.tg == tg) {
-                const bool ok = (e.state_sig == sig && e.parts_dev == parts_dev &&
-                                 e.hits_res == hr && e.hits_cache == hc);
+                const bool ok = (e.exec == ex && e.state_sig == sig &&
+                                 e.parts_dev == parts_dev && e.hits_sig == hsig);
                 release();
                 return ok;
             }
@@ -127,9 +177,10 @@ struct TokenGraphMetaStore {
 
     bool matches_runtime(const TokenGraph* tg, uint64_t sig) {
         acquire();
+        const cudaGraphExec_t ex = tg ? tg->exec : nullptr;
         for (const auto& e : entries) {
             if (e.tg == tg) {
-                const bool ok = (e.state_sig == sig);
+                const bool ok = (e.exec == ex && e.state_sig == sig);
                 release();
                 return ok;
             }
@@ -161,6 +212,7 @@ inline TokenGraphMetaStore& token_graph_meta_store() {
 bool session_replay_stages_per_layer(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
                                      SessionGraphs& gr, void* stream, std::vector<double>& mixer_per_layer,
                                      double& ms_ffn, double& ms_post, std::string& err) {
+    if (token_graph_hip_blocked(err)) return false;
     if (!gr.split_captured || gr.preA == nullptr || gr.preB == nullptr || gr.posts == nullptr) {
         err = "session_replay_stages: not captured with the split";
         return false;
@@ -217,6 +269,7 @@ bool session_replay_stages(const ModelGeometry& g, int64_t pos, int32_t pos_base
 
 bool session_replay_stage_sweep(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
                                 SessionGraphs& gr, void* stream, int k, double& ms, std::string& err) {
+    if (token_graph_hip_blocked(err)) return false;
     if (k < 1 || k > 5) { err = "session_replay_stage_sweep: k must be 1..5"; return false; }
     if (!gr.split_captured || gr.preP[k - 1] == nullptr) {
         err = "session_replay_stage_sweep: not captured with the split";
@@ -253,6 +306,7 @@ bool session_replay_stage_sweep(const ModelGeometry& g, int64_t pos, int32_t pos
 bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
                                    SessionGraphs& gr, void* stream, std::vector<double>& stage_ms,
                                    std::vector<double>& mixer_per_layer, std::string& err) {
+    if (token_graph_hip_blocked(err)) return false;
     if (!gr.split_captured || gr.execs == nullptr ||
         gr.preP[0] == nullptr || gr.preP[1] == nullptr || gr.preP[2] == nullptr || gr.preP[3] == nullptr) {
         err = "session_replay_stage_prefixes: not captured with the split";
@@ -471,6 +525,12 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
     }();
     volatile uint32_t* const seq = s.db->h_seq;
     volatile uint32_t* const flag = s.db->h_flag;
+#if defined(__x86_64__) || defined(_M_X64)
+    const bool strict_fence = [] {
+        const char* e = std::getenv("STRATA_VERIFY_STRICT_FENCE");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+#endif
     using Clock = std::chrono::steady_clock;
     for (int64_t l = 0; l < g.n_layers; ++l) {
         const uint32_t want = (uint32_t) (l + 1);
@@ -502,8 +562,14 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
         const auto t1 = Clock::now();
         progress_at("token: the CPU experts of layer", l);
         if (pool != nullptr) pool(user, s.db->h_x_f, s.db->h_ids, s.db->h_weights, g.n_embd, s.k, y_miss_host);
+#if defined(__x86_64__) || defined(_M_X64)
+        if (strict_fence) std::atomic_thread_fence(std::memory_order_seq_cst);
+        else std::atomic_thread_fence(std::memory_order_release);
+        strata_store_fence();
+#else
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
+#endif
         *flag = want;
 #if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
         strata_store_fence();

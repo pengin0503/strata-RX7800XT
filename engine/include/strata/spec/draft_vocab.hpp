@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -152,7 +153,7 @@ inline TaskDraftDomain classify_task_domain_text(const char* utf8, size_t len) n
             const uint8_t b1 = static_cast<uint8_t>(utf8[i + 1]);
             if ((b0 == 0xE3u && b1 >= 0x80u && b1 <= 0x83u) ||
                 (b0 >= 0xE4u && b0 <= 0xE9u) ||
-                (b0 == 0xEFu && (b1 == 0xBCu || b1 == 0xBDu))) {
+                (b0 == 0xEFu && (b1 == 0xBCu || b1 == 0xBDu || b1 == 0xBEu))) {
                 ++ja_chars;
             }
             ++total_units;
@@ -299,7 +300,7 @@ public:
         if (d2t_ids == nullptr || n_draft == 0 || target_vocab <= 0) return false;
         target_vocab_ = target_vocab;
         t2d_.assign(static_cast<size_t>(target_vocab), kOovId);
-        d2t_.reserve(n_draft);
+        d2t_.reserve(std::min(n_draft, static_cast<size_t>(target_vocab)));
         for (size_t i = 0; i < n_draft; ++i) {
             const int32_t tid = d2t_ids[i];
             if (tid < 0 || tid >= target_vocab) continue;
@@ -405,10 +406,11 @@ class DraftVocabOovTracker {
 public:
     explicit DraftVocabOovTracker(double widen_threshold = 0.08, double full_threshold = 0.20,
                                   int min_samples = 16, double decay = 0.92) noexcept
-        : widen_threshold_(std::clamp(widen_threshold, 0.01, 0.50)),
-          full_threshold_(std::clamp(full_threshold, widen_threshold_, 0.90)),
+        : widen_threshold_(std::isfinite(widen_threshold) ? std::clamp(widen_threshold, 0.01, 0.50) : 0.08),
+          full_threshold_(std::isfinite(full_threshold) ? std::clamp(full_threshold, widen_threshold_, 0.90)
+                                                        : std::max(widen_threshold_, 0.20)),
           min_samples_(std::max(1, min_samples)),
-          decay_(std::clamp(decay, 0.50, 0.995)) {}
+          decay_(std::isfinite(decay) ? std::clamp(decay, 0.50, 0.995) : 0.92) {}
 
     void reset() noexcept {
         samples_ = 0;

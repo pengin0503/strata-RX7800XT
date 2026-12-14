@@ -181,7 +181,7 @@ inline UbTreeCompiledBudget ubtree_prune_connected_budget(const std::vector<UbTr
         while (cur >= 0 && static_cast<size_t>(cur) < n && chain.size() <= n) {
             const size_t u = static_cast<size_t>(cur);
             if (reachable[u] == 1u) { ok = true; break; }
-            if (reachable[u] == 2u) { break; }
+            if (reachable[u] >= 2u) { break; }
             reachable[u] = 2u;  // visiting
             chain.push_back(u);
             cur = candidates[u].parent_idx;

@@ -80,17 +80,24 @@ pub fn stamp(now: SystemTime) -> String {
     format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
-/// Keep the newest `KEEP` files whose name starts with `prefix` and ends with `.log` (names sort by their time stamp).
-fn prune(dir: &Path, prefix: &str, skip_crash: bool) {
-    let Ok(read) = std::fs::read_dir(dir) else { return };
+fn sorted_log_names(dir: &Path, prefix: &str, crash: bool) -> Vec<String> {
+    let Ok(read) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut names: Vec<String> = read
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| n.starts_with(prefix) && n.ends_with(".log") && !(skip_crash && n.starts_with("desktop-crash-")))
+        .filter(|n| n.starts_with(prefix) && n.ends_with(".log") && (n.starts_with("desktop-crash-") == crash))
         .collect();
     names.sort();
-    while names.len() > KEEP {
-        let _ = std::fs::remove_file(dir.join(names.remove(0)));
+    names
+}
+
+/// Keep the newest `KEEP` files whose name starts with `prefix` and ends with `.log` (names sort by their time stamp).
+fn prune(dir: &Path, prefix: &str, skip_crash: bool) {
+    let names = sorted_log_names(dir, prefix, !skip_crash);
+    if names.len() > KEEP {
+        for name in &names[..names.len() - KEEP] {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
     }
 }
 
@@ -132,12 +139,11 @@ impl Log {
         log
     }
     pub fn line(&self, who: &str, text: &str) {
-        // never panics: this runs inside the panic hook too
-        if let Ok(mut guard) = self.file.lock() {
-            if let Some(f) = guard.as_mut() {
-                let _ = writeln!(f, "[{who}] {text}");
-                let _ = f.flush();
-            }
+        // never panics: this runs inside the panic hook too, and recovers from a poisoned mutex so the final crash line still flushes
+        let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = guard.as_mut() {
+            let _ = writeln!(f, "[{who}] {text}");
+            let _ = f.flush();
         }
     }
 }
@@ -165,7 +171,7 @@ pub fn tee_with_wake<R: Read + Send + 'static>(
     std::thread::spawn(move || {
         const MAX_LOG_LINE_BYTES: u64 = 64 * 1024;
         let mut r = BufReader::new(reader);
-        let mut buf = Vec::new();
+        let mut buf = Vec::with_capacity(512);
         loop {
             buf.clear();
             match (&mut r).take(MAX_LOG_LINE_BYTES).read_until(b'\n', &mut buf) {
@@ -280,31 +286,32 @@ fn system_backtrace(pid: u32) -> Option<String> {
     if timed_out {
         return None;
     }
-    let out = out.trim().to_string();
-    if out.is_empty() || out.contains("No coredumps found") { None } else { Some(out) }
+    let trimmed = out.trim();
+    if trimmed.is_empty() || trimmed.contains("No coredumps found") { None } else { Some(trimmed.to_string()) }
 }
 
 /// What the crash log says, as text (so it can be tested without a crash).
 #[allow(clippy::too_many_arguments)]
 pub fn crash_report(what: &str, pid: u32, window_tail: &[String], host_tail: &[String], backtrace: Option<&str>, app_version: &str, log_path: Option<&Path>) -> String {
-    let mut t = String::new();
+    use std::fmt::Write as _;
+    let mut t = String::with_capacity(2048);
     t.push_str("Strata app window crash\n=======================\n\n");
-    t.push_str(&format!("When:     {} UTC\n", stamp(SystemTime::now())));
-    t.push_str(&format!("What:     the app window process (pid {pid}) stopped without being closed: {what}\n"));
+    let _ = writeln!(t, "When:     {} UTC", stamp(SystemTime::now()));
+    let _ = writeln!(t, "What:     the app window process (pid {pid}) stopped without being closed: {what}");
     t.push_str("Effect:   Strata kept running and opened in the web browser instead (browser mode); nothing was lost.\n");
-    t.push_str(&format!("App:      Strata desktop {app_version}\n"));
-    t.push_str(&format!("System:   {} / {}\n", os_pretty_name(), first_line("/proc/version").unwrap_or_default()));
+    let _ = writeln!(t, "App:      Strata desktop {app_version}");
+    let _ = writeln!(t, "System:   {} / {}", os_pretty_name(), first_line("/proc/version").unwrap_or_default());
     if let Some(v) = first_line("/proc/driver/nvidia/version") {
-        t.push_str(&format!("NVIDIA:   {v}\n"));
+        let _ = writeln!(t, "NVIDIA:   {v}");
     }
-    t.push_str(&format!("WebKit:   {}\n", bundled_webkit()));
+    let _ = writeln!(t, "WebKit:   {}", bundled_webkit());
     t.push_str("Graphics session:\n");
     for l in graphics_environment() {
         t.push_str(&l);
         t.push('\n');
     }
     if let Some(p) = log_path {
-        t.push_str(&format!("\nFull log of this run: {}\n", p.display()));
+        let _ = writeln!(t, "\nFull log of this run: {}", p.display());
     }
     t.push_str("\n== Backtrace ==\n");
     match backtrace {
@@ -336,15 +343,7 @@ pub fn write_crash_log(what: &str, pid: u32, window: &Ring, host: &Ring, log: &L
 }
 
 fn newest(dir: &Path, prefix: &str, crash: bool) -> Vec<PathBuf> {
-    let Ok(read) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut names: Vec<String> = read
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| n.starts_with(prefix) && n.ends_with(".log") && (n.starts_with("desktop-crash-") == crash))
-        .collect();
-    names.sort();
-    names.reverse();
-    names.into_iter().map(|n| dir.join(n)).collect()
+    sorted_log_names(dir, prefix, crash).into_iter().rev().map(|n| dir.join(n)).collect()
 }
 
 fn tail_lines(path: &Path, n: usize) -> String {
@@ -355,32 +354,34 @@ fn tail_lines(path: &Path, n: usize) -> String {
 
 /// `--save-logs`: one text file with what we need to look at a crash. Returns its path.
 pub fn save_logs(out_dir: &Path) -> std::io::Result<PathBuf> {
+    use std::fmt::Write as _;
     std::fs::create_dir_all(out_dir)?;
-    let path = out_dir.join(format!("strata-logs-{}.txt", stamp(SystemTime::now())));
-    let mut t = String::new();
-    t.push_str(&format!("Strata desktop logs {} UTC\nApp {}\nSystem: {} / {}\n", stamp(SystemTime::now()), env!("CARGO_PKG_VERSION"), os_pretty_name(), first_line("/proc/version").unwrap_or_default()));
+    let now = stamp(SystemTime::now());
+    let path = out_dir.join(format!("strata-logs-{now}.txt"));
+    let mut t = String::with_capacity(4096);
+    let _ = writeln!(t, "Strata desktop logs {now} UTC\nApp {}\nSystem: {} / {}", env!("CARGO_PKG_VERSION"), os_pretty_name(), first_line("/proc/version").unwrap_or_default());
     if let Some(v) = first_line("/proc/driver/nvidia/version") {
-        t.push_str(&format!("NVIDIA: {v}\n"));
+        let _ = writeln!(t, "NVIDIA: {v}");
     }
-    t.push_str(&format!("WebKit: {}\nGraphics session:\n{}\n", bundled_webkit(), graphics_environment().join("\n")));
+    let _ = writeln!(t, "WebKit: {}\nGraphics session:\n{}", bundled_webkit(), graphics_environment().join("\n"));
     let dir = logs_dir();
     let crashes = newest(&dir, "desktop-crash-", true);
-    t.push_str(&format!("\n\n##### Window crash logs ({} found, newest first, at most 3 shown)\n", crashes.len()));
+    let _ = writeln!(t, "\n\n##### Window crash logs ({} found, newest first, at most 3 shown)", crashes.len());
     for p in crashes.iter().take(3) {
-        t.push_str(&format!("\n----- {}\n{}\n", p.display(), std::fs::read_to_string(p).unwrap_or_default()));
+        let _ = writeln!(t, "\n----- {}\n{}", p.display(), std::fs::read_to_string(p).unwrap_or_default());
     }
     let runs = newest(&dir, "desktop-", false);
-    t.push_str(&format!("\n\n##### Shell logs ({} found, last 300 lines of the newest 2)\n", runs.len()));
+    let _ = writeln!(t, "\n\n##### Shell logs ({} found, last 300 lines of the newest 2)", runs.len());
     for p in runs.iter().take(2) {
-        t.push_str(&format!("\n----- {}\n{}\n", p.display(), tail_lines(p, 300)));
+        let _ = writeln!(t, "\n----- {}\n{}", p.display(), tail_lines(p, 300));
     }
     let runtime = data_dir().join("runtime");
     if let Ok(read) = std::fs::read_dir(&runtime) {
         let mut files: Vec<PathBuf> = read.flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().ends_with(".server.log")).collect();
         files.sort();
-        t.push_str(&format!("\n\n##### Engine server logs ({} found, last 200 lines each)\n", files.len()));
+        let _ = writeln!(t, "\n\n##### Engine server logs ({} found, last 200 lines each)", files.len());
         for p in files {
-            t.push_str(&format!("\n----- {}\n{}\n", p.display(), tail_lines(&p, 200)));
+            let _ = writeln!(t, "\n----- {}\n{}", p.display(), tail_lines(&p, 200));
         }
     }
     std::fs::write(&path, t)?;
@@ -470,15 +471,16 @@ pub fn plain_reason(detail: &str) -> String {
 
 /// The text of the crash file for a failed start, as text (so it can be tested without a failure).
 pub fn startup_report(detail: &str, app_version: &str, log_path: Option<&Path>) -> String {
-    let mut t = String::new();
+    use std::fmt::Write as _;
+    let mut t = String::with_capacity(512);
     t.push_str("Strata app start failure\n========================\n\n");
-    t.push_str(&format!("When:     {} UTC\n", stamp(SystemTime::now())));
-    t.push_str(&format!("App:      Strata desktop {app_version}\n"));
-    t.push_str(&format!("{}\n", system_line()));
-    t.push_str(&format!("What:     {detail}\n"));
-    t.push_str(&format!("Meaning:  {}\n", plain_reason(detail)));
+    let _ = writeln!(t, "When:     {} UTC", stamp(SystemTime::now()));
+    let _ = writeln!(t, "App:      Strata desktop {app_version}");
+    let _ = writeln!(t, "{}", system_line());
+    let _ = writeln!(t, "What:     {detail}");
+    let _ = writeln!(t, "Meaning:  {}", plain_reason(detail));
     if let Some(p) = log_path {
-        t.push_str(&format!("\nFull log of this run: {}\n", p.display()));
+        let _ = writeln!(t, "\nFull log of this run: {}", p.display());
     }
     t
 }
@@ -554,7 +556,8 @@ fn install_panic_hook() {
             "a panic without a message".to_string()
         };
         let place = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_else(|| "an unknown place".into());
-        let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
+        let current = std::thread::current();
+        let thread = current.name().unwrap_or("unnamed");
         report_failure(&format!("the app stopped unexpectedly: {message} (at {place}, thread {thread})"));
     }));
 }

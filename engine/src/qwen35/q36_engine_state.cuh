@@ -153,6 +153,7 @@
         }
         void alloc(size_t floats) {
             if (floats == 0) return;
+            if (floats > SIZE_MAX / 4) { std::fprintf(stderr, "strata-q36: pinned buffer size overflow\n"); std::exit(1); }
             void* ptr = nullptr;
             CK(cudaHostAlloc(&ptr, floats * 4, cudaHostAllocDefault));
             p = (float*) ptr;
@@ -316,7 +317,7 @@
     void after_rows(int n) {   // a decode step / verify window kept n rows: count them, rebalance at the boundary
         if (!m->hybrid) return;
         count_rows(n);
-        if (pos % kRebalanceEvery == 0) {
+        if ((pos & (kRebalanceEvery - 1)) == 0) {
             CK(cudaStreamSynchronize(st));
             rebalance(8);
             peer_rebalance(8);   // S6: the tier follows the same counts, on its own stream
@@ -328,9 +329,12 @@
     float* kv_alloc(size_t elems, size_t head_dim) const {
         if (kv_mode == KV_FP32) return dalloc(elems);
         if (head_dim == 0) return nullptr;
+        const size_t rows = elems / head_dim;
+        const size_t row_b = kv_row_bytes(head_dim, kv_mode);
+        if (rows == 0 || row_b == 0) return nullptr;
+        if (rows > SIZE_MAX / row_b) { std::fprintf(stderr, "strata-q36: KV cache size overflow\n"); std::exit(1); }
+        const size_t b = rows * row_b;   // elems = n_head_kv * ctx * head_dim
         void* p = nullptr;
-        const size_t b = (elems / head_dim) * kv_row_bytes(head_dim, kv_mode);   // elems = n_head_kv * ctx * head_dim
-        if (b == 0) return nullptr;
         CK(cudaMalloc(&p, b));
         CK(cudaMemsetAsync(p, 0, b, st));
         return (float*) p;
@@ -338,22 +342,30 @@
     /// --kv's scales: one float per (KV head, cell) for int8, one fp16 per 32 values for q4 (null otherwise).
     float* kv_alloc_scale(size_t n_head_kv, size_t head_dim) const {
         const size_t b = kv_scale_bytes(head_dim, kv_mode);
-        if (b == 0) return nullptr;
-        return (float*) dalloc_t<char>((size_t) n_head_kv * ctx * b);
+        if (b == 0 || n_head_kv == 0 || ctx <= 0) return nullptr;
+        const size_t c = (size_t) ctx;
+        if (n_head_kv > SIZE_MAX / c || n_head_kv * c > SIZE_MAX / b) {
+            std::fprintf(stderr, "strata-q36: KV scale buffer size overflow\n");
+            std::exit(1);
+        }
+        return (float*) dalloc_t<char>(n_head_kv * c * b);
     }
 
     void alloc_session(Sess& ss) const {
         const auto& g = m->g;
         const size_t C = (size_t) g.ssm_conv_channels;
         const size_t kvn = (size_t) g.n_head_kv * ctx * g.head_dim;
+        auto push_attn = [&]() {
+            ss.conv.push_back(nullptr);
+            ss.S.push_back(nullptr);
+            ss.kc.push_back(kv_alloc(kvn, (size_t) g.head_dim));
+            ss.vc.push_back(kv_alloc(kvn, (size_t) g.head_dim));
+            ss.ksc.push_back(kv_alloc_scale((size_t) g.n_head_kv, (size_t) g.head_dim));
+            ss.vsc.push_back(kv_alloc_scale((size_t) g.n_head_kv, (size_t) g.head_dim));
+        };
         for (const Layer& L : m->layers) {
             if (L.attn) {
-                ss.conv.push_back(nullptr);
-                ss.S.push_back(nullptr);
-                ss.kc.push_back(kv_alloc(kvn, (size_t) g.head_dim));
-                ss.vc.push_back(kv_alloc(kvn, (size_t) g.head_dim));
-                ss.ksc.push_back(kv_alloc_scale((size_t) g.n_head_kv, (size_t) g.head_dim));
-                ss.vsc.push_back(kv_alloc_scale((size_t) g.n_head_kv, (size_t) g.head_dim));
+                push_attn();
             } else {
                 ss.conv.push_back(dalloc(C * (size_t) std::max<int64_t>(0, g.ssm_d_conv - 1)));
                 ss.S.push_back(dalloc((size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size));
@@ -363,14 +375,7 @@
                 ss.vsc.push_back(nullptr);
             }
         }
-        if (m->has_mtp) {   // the MTP block's own K / V (an attention layer at index n_layers)
-            ss.conv.push_back(nullptr);
-            ss.S.push_back(nullptr);
-            ss.kc.push_back(kv_alloc(kvn, (size_t) g.head_dim));
-            ss.vc.push_back(kv_alloc(kvn, (size_t) g.head_dim));
-            ss.ksc.push_back(kv_alloc_scale((size_t) g.n_head_kv, (size_t) g.head_dim));
-            ss.vsc.push_back(kv_alloc_scale((size_t) g.n_head_kv, (size_t) g.head_dim));
-        }
+        if (m->has_mtp) push_attn();   // the MTP block's own K / V (an attention layer at index n_layers)
         ss.hlast = dalloc((size_t) g.n_embd);
     }
 
@@ -558,7 +563,7 @@
         amv = dalloc((size_t) kArgBlocks * kVerify);
         ami = dalloc_t<int32_t>((size_t) kArgBlocks * kVerify);
         CK(cudaHostAlloc((void**) &hpin, 64 * sizeof(int32_t), cudaHostAllocDefault));
-        n_chunk = (ctx + kChunkCells - 1) / kChunkCells;
+        n_chunk = (ctx + kChunkCells - 1) >> 8;
         att_rows = (int) (g.n_head * std::min<int64_t>((int64_t) T, 64));   // 64 query tokens per attention batch
         pacc = dalloc((size_t) att_rows * n_chunk * g.head_dim);
         pm = dalloc((size_t) att_rows * n_chunk);
@@ -596,7 +601,7 @@
                 std::fprintf(stderr, "strata-q36: %d sessions (--batch): %.2f GiB of VRAM each at a context of %d (%.2f GiB in "
                              "all), %.2f GiB free before them\n", n_sess, (double) per / (1 << 30), ctx,
                              (double) per * n_sess / (1 << 30), (double) fr0 / (1 << 30));
-            if (n_sess > 1 && per * (size_t) n_sess + ((size_t) 1 << 30) > fr0) {
+            if (n_sess > 1 && (fr0 < ((size_t) 1 << 30) || per > (fr0 - ((size_t) 1 << 30)) / (size_t) n_sess)) {
                 std::fprintf(stderr, "strata-q36: not enough VRAM for %d slots at a context of %d (%.2f GiB each, %.2f GiB "
                              "free): use fewer slots (\"parallel\" / --batch) or a shorter --max-context\n", n_sess, ctx,
                              (double) per / (1 << 30), (double) fr0 / (1 << 30));

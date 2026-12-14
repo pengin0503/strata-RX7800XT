@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -44,6 +45,7 @@
 #include <mutex>
 #include <random>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -76,26 +78,25 @@ inline void proto_flush() {
     FILE* o = g_out ? g_out : stdout;
     fflush(o);
 }
-inline void proto_buf(const char* fmt, ...) {
+inline void vproto(bool flush, const char* fmt, va_list ap) {
     char buf[2048];
-    va_list ap;
-    va_start(ap, fmt);
     vsnprintf(buf, sizeof buf, fmt, ap);
-    va_end(ap);
     FILE* o = g_out ? g_out : stdout;
     fputs(buf, o);
     fputc('\n', o);
+    if (flush) fflush(o);
+}
+inline void proto_buf(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vproto(false, fmt, ap);
+    va_end(ap);
 }
 inline void proto(const char* fmt, ...) {
-    char buf[2048];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(buf, sizeof buf, fmt, ap);
+    vproto(true, fmt, ap);
     va_end(ap);
-    FILE* o = g_out ? g_out : stdout;
-    fputs(buf, o);
-    fputc('\n', o);
-    fflush(o);
 }
 
 // Dynamic env-derived serve flags (evaluated per request so runtime env toggles are always respected).
@@ -178,67 +179,111 @@ struct GenReq {
     bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
 };
 
+inline int hex_digit(char c) noexcept {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
 // a picture path as the protocol writes it: %20 is a space, %25 a percent sign (any %XX is decoded)
-inline std::string pct_decode(const std::string& s) {
+inline std::string pct_decode(std::string_view s) {
     std::string o;
+    o.reserve(s.size());
     for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == '%' && i + 2 < s.size() + 0 && std::isxdigit(static_cast<unsigned char>(s[i + 1])) && std::isxdigit(static_cast<unsigned char>(s[i + 2]))) {
-            o += static_cast<char>(std::strtol(s.substr(i + 1, 2).c_str(), nullptr, 16));
-            i += 2;
-        } else {
-            o += s[i];
+        if (s[i] == '%' && i + 2 < s.size()) {
+            const int hi = hex_digit(s[i + 1]), lo = hex_digit(s[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                o += static_cast<char>((hi << 4) | lo);
+                i += 2;
+                continue;
+            }
         }
+        o += s[i];
     }
     return o;
 }
 
-// "GEN <max_new> [k=v ...] <ids>"
-inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
-    std::vector<std::string> w;
+// Zero-copy string_view parser for "GEN <max_new> [k=v ...] <ids>" (and BGEN/BCO tails).
+inline bool parse_gen_sv(std::string_view sv, bool expect_gen, bool has_max_new, GenReq& r, std::string& err) {
+    std::vector<std::string_view> w;
+    w.reserve(16);
     size_t i = 0;
-    while (i < line.size()) {
-        while (i < line.size() && line[i] == ' ') ++i;
-        size_t j = i;
-        while (j < line.size() && line[j] != ' ') ++j;
-        if (j > i) w.push_back(line.substr(i, j - i));
-        i = j;
+    while (i < sv.size()) {
+        while (i < sv.size() && sv[i] == ' ') ++i;
+        const size_t start = i;
+        while (i < sv.size() && sv[i] != ' ') ++i;
+        if (i > start) w.push_back(sv.substr(start, i - start));
     }
-    if (w.size() < 3 || w[0] != "GEN") {
-        err = "expected: GEN <max_new> [key=value ...] <ids>";
-        return false;
-    }
-    char* e = nullptr;
-    errno = 0;
-    const long mn = std::strtol(w[1].c_str(), &e, 10);
-    if (errno == ERANGE || e == w[1].c_str() || *e != '\0' || mn < 0 || mn > INT_MAX) {
-        err = "bad max_new";
-        return false;
-    }
-    r.max_new = static_cast<int>(mn);
-    for (size_t k = 2; k + 1 < w.size(); ++k) {
-        const size_t eq = w[k].find('=');
-        if (eq == std::string::npos) {
-            err = "bad key " + w[k];
+    size_t idx = 0;
+    if (expect_gen) {
+        if (w.size() < 3 || w[0] != "GEN") {
+            err = "expected: GEN <max_new> [key=value ...] <ids>";
             return false;
         }
-        const std::string key = w[k].substr(0, eq), val = w[k].substr(eq + 1);
+        idx = 1;
+    } else if (has_max_new) {
+        if (w.size() < 2) {
+            err = "expected: GEN <max_new> [key=value ...] <ids>";
+            return false;
+        }
+    } else {
+        if (w.empty()) {
+            err = "expected: GEN <max_new> [key=value ...] <ids>";
+            return false;
+        }
+        r.max_new = 1;
+    }
+
+    auto copy_short = [](std::string_view v, char (&buf)[128]) noexcept -> bool {
+        if (v.empty() || v.size() >= sizeof(buf)) return false;
+        std::memcpy(buf, v.data(), v.size());
+        buf[v.size()] = '\0';
+        return true;
+    };
+
+    if (has_max_new) {
+        char buf[128];
+        if (!copy_short(w[idx], buf)) { err = "bad max_new"; return false; }
+        char* e = nullptr;
+        errno = 0;
+        const long mn = std::strtol(buf, &e, 10);
+        if (errno == ERANGE || e == buf || *e != '\0' || mn < 0 || mn > INT_MAX) {
+            err = "bad max_new";
+            return false;
+        }
+        r.max_new = static_cast<int>(mn);
+        ++idx;
+    }
+
+    for (size_t k = idx; k + 1 < w.size(); ++k) {
+        const size_t eq = w[k].find('=');
+        if (eq == std::string_view::npos) {
+            err = "bad key " + std::string(w[k]);
+            return false;
+        }
+        const std::string_view key = w[k].substr(0, eq), val = w[k].substr(eq + 1);
         auto chk_f = [&](float& dst) -> bool {
+            char buf[128];
+            if (!copy_short(val, buf)) { err = "invalid or non-finite value for " + std::string(key); return false; }
             char* fe = nullptr;
             errno = 0;
-            const double d = std::strtod(val.c_str(), &fe);
-            if (errno == ERANGE || fe == val.c_str() || *fe != '\0' || !std::isfinite(d)) {
-                err = "invalid or non-finite value for " + key;
+            const double d = std::strtod(buf, &fe);
+            if (errno == ERANGE || fe == buf || *fe != '\0' || !std::isfinite(d)) {
+                err = "invalid or non-finite value for " + std::string(key);
                 return false;
             }
             dst = static_cast<float>(d);
             return true;
         };
         auto chk_i = [&](int& dst) -> bool {
+            char buf[128];
+            if (!copy_short(val, buf)) { err = "invalid integer value for " + std::string(key); return false; }
             char* ie = nullptr;
             errno = 0;
-            const long long iv = std::strtoll(val.c_str(), &ie, 10);
-            if (errno == ERANGE || ie == val.c_str() || *ie != '\0' || iv < INT_MIN || iv > INT_MAX) {
-                err = "invalid integer value for " + key;
+            const long long iv = std::strtoll(buf, &ie, 10);
+            if (errno == ERANGE || ie == buf || *ie != '\0' || iv < INT_MIN || iv > INT_MAX) {
+                err = "invalid integer value for " + std::string(key);
                 return false;
             }
             dst = static_cast<int>(iv);
@@ -250,11 +295,13 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         else if (key == "top_k") { int tk = 64; if (!chk_i(tk)) return false; r.top_k = (tk <= 0 || tk > 64) ? 64 : tk; }
         else if (key == "min_p") { if (!chk_f(r.min_p)) return false; }
         else if (key == "seed") {
+            char buf[128];
+            if (!copy_short(val, buf)) { err = "invalid seed"; return false; }
             char* se = nullptr;
             errno = 0;
-            const unsigned long long sv = std::strtoull(val.c_str(), &se, 10);
-            if (errno == ERANGE || se == val.c_str() || *se != '\0') { err = "invalid seed"; return false; }
-            r.seed = static_cast<uint64_t>(sv);
+            const unsigned long long sv_u = std::strtoull(buf, &se, 10);
+            if (errno == ERANGE || se == buf || *se != '\0') { err = "invalid seed"; return false; }
+            r.seed = static_cast<uint64_t>(sv_u);
         }
         else if (key == "penalty_repeat") {
             if (!chk_f(r.pen_repeat)) return false;
@@ -272,26 +319,60 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         else if (key == "loop_cd_omega" || key == "loop_cd_thinking") continue;   // the owner's Loop has its own </think> gate: nothing to set per request
         else if (key == "thinking" || key == "pcie_frac" || key == "spec_min_p" || key == "prefill_pipe") continue;   // not ours (the template is Python-side) / tuning keys of other engines
         else {
-            err = "unsupported key " + key;
+            err = "unsupported key " + std::string(key);
             return false;
         }
     }
-    const std::string& ids = w.back();
+    const std::string_view ids = w.back();
+    r.ids.clear();
     r.ids.reserve(ids.size() / 4 + 1);
-    size_t p = 0;
-    while (p < ids.size()) {
-        char* ee = nullptr;
-        errno = 0;
-        const long v = std::strtol(ids.c_str() + p, &ee, 10);
-        if (errno == ERANGE || ee == ids.c_str() + p || v < INT_MIN || v > INT_MAX) {
+    const char* p = ids.data();
+    const char* const end = p + ids.size();
+    while (p < end) {
+        int v = 0;
+        const auto [ptr, ec] = std::from_chars(p, end, v);
+        if (ec != std::errc{} || ptr == p) {
             err = "bad token id list";
             return false;
         }
-        r.ids.push_back(static_cast<int>(v));
-        p = static_cast<size_t>(ee - ids.c_str());
-        if (p < ids.size() && ids[p] == ',') ++p;
+        r.ids.push_back(v);
+        p = ptr;
+        if (p < end) {
+            if (*p != ',') { err = "bad token id list"; return false; }
+            ++p;
+        }
     }
     return true;
+}
+
+// "GEN <max_new> [k=v ...] <ids>"
+inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
+    return parse_gen_sv(line, /*expect_gen=*/true, /*has_max_new=*/true, r, err);
+}
+
+inline bool validate_prompt(const std::vector<int>& ids, int max_ctx, int V) {
+    const int T0 = static_cast<int>(ids.size());
+    if (T0 == 0) { proto("ERR empty prompt"); return false; }
+    if (T0 >= max_ctx) { proto("ERR prompt exceeds context (%d of %d)", T0, max_ctx); return false; }
+    for (int t : ids) {
+        if (t < 0 || t >= V) { proto("ERR token id out of range (vocab %d)", V); return false; }
+    }
+    return true;
+}
+
+inline int prefix_match_len(const std::vector<int>& resident, const std::vector<int>& prompt) noexcept {
+    const int m = static_cast<int>(std::min(resident.size(), prompt.size()));
+    int common = 0;
+    while (common < m && resident[common] == prompt[common]) ++common;
+    return common;
+}
+
+inline SpecSampling make_spec_sampling(const GenReq& q) noexcept {
+    SpecSampling sp;
+    sp.temperature = q.temperature; sp.top_p = q.top_p; sp.min_p = q.min_p; sp.top_k = q.top_k; sp.seed = q.seed;
+    sp.pen_repeat = q.pen_repeat; sp.pen_freq = q.pen_freq; sp.pen_present = q.pen_present; sp.pen_last_n = q.pen_last_n; sp.pen_from = q.pen_from;
+    sp.think_temp = q.think_temp; sp.answer_temp = q.answer_temp; sp.think_start_id = q.think_start_id; sp.think_end_id = q.think_end_id;
+    return sp;
 }
 
 // Full-vocab NaN/Inf guard: bitmask exponent check (0x7F800000) catches every NaN and +/-Inf without stride blind spots.
@@ -401,7 +482,7 @@ inline int pictures_prepare(const Q4Engine& E, const ServeCfg& cfg, GenReq& q, M
     for (size_t i = 0; i < mp.tokens.size(); ++i) proto("IMG %zu %d", i + 1, mp.tokens[i]);
     std::fprintf(stderr, "[vision] %zu picture(s), %zu picture rows, encoded in %.2f s (%s%s)\n", mp.tokens.size(), mp.D > 0 ? mp.emb.size() / static_cast<size_t>(mp.D) : size_t(0), mp.encode_ms / 1000.0,
                  cfg.vision->backend().c_str(), mp.any_cpu ? ", CPU for at least one" : "");
-    q.ids = mp.ids;
+    q.ids = std::move(mp.ids);
     return 1;
 }
 
@@ -497,23 +578,15 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             if (q.loop_passes == 1) bypass = cfg.loop_passes >= 2;
             else if (q.loop_passes != cfg.loop_passes) { proto("ERR loop_passes: 1 or %d (the loaded --loop), got %d", cfg.loop_passes >= 2 ? cfg.loop_passes : 1, q.loop_passes); continue; }
         }
+        if (!validate_prompt(q.ids, max_ctx, V)) continue;
         const int T0 = static_cast<int>(q.ids.size());
-        if (T0 == 0) { proto("ERR empty prompt"); continue; }
-        if (T0 >= max_ctx) { proto("ERR prompt exceeds context (%d of %d)", T0, max_ctx); continue; }
-        bool bad_id = false;
-        for (int t : q.ids) bad_id = bad_id || t < 0 || t >= V;
-        if (bad_id) { proto("ERR token id out of range (vocab %d)", V); continue; }
         std::mt19937_64 rng(q.seed ? q.seed : std::random_device{}());
         const int room = max_ctx - T0 - 1;
         const int limit = std::min(q.max_new, std::max(0, room));
         // ---- the M-RoPE table: a picture request has its own; the first text request after one puts the identity back and starts from an empty context (the resident cells were rotated by the picture's positions)
         { bool mf = false; if (mm_table_for(E, mm_req, mp, mm_dirty, err, mf)) { tok.clear(); fed = 0; } if (mf) { proto("ERR image: %s", err.c_str()); return 1; } }
         // ---- prefix reuse
-        int common = 0;
-        {
-            const int m = std::min<int>(static_cast<int>(tok.size()), T0);
-            while (common < m && tok[common] == q.ids[common]) ++common;
-        }
+        const int common = prefix_match_len(tok, q.ids);
         int start = 0;
         if (!mm_req && fed > 0 && E.pos() == fed && common >= fed && fed < T0) start = fed;   // the resident state is a prefix of this prompt (never for a picture request)
         if (start > 0 && bypass != res_bypass) start = 0;
@@ -596,10 +669,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             if (made >= limit) break;
             if (spec && !mm_req && made == 1) {
                 // speculative rounds for the rest of the request (the first token above came from the prefill logits through the normal sampler)
-                SpecSampling sp;
-                sp.temperature = q.temperature; sp.top_p = q.top_p; sp.min_p = q.min_p; sp.top_k = q.top_k; sp.seed = q.seed;
-                sp.pen_repeat = q.pen_repeat; sp.pen_freq = q.pen_freq; sp.pen_present = q.pen_present; sp.pen_last_n = q.pen_last_n; sp.pen_from = q.pen_from;
-                sp.think_temp = q.think_temp; sp.answer_temp = q.answer_temp; sp.think_start_id = q.think_start_id; sp.think_end_id = q.think_end_id;
+                const SpecSampling sp = make_spec_sampling(q);
                 SpecDecoder::DecodeEnd end = SpecDecoder::DecodeEnd::Done;
                 have_stats = true;
                 if (!spec->start(q.ids.data() + last_off, last_n, last_off, next, err) ||
@@ -643,9 +713,15 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                   sstats.rounds, sstats.tokens, sstats.width_sum, sstats.ext_accepted, sstats.ext_rounds, sstats.ext_drafted, sstats.src_rounds[0], sstats.src_drafted[0], sstats.src_accepted[0],
                   sstats.src_rounds[1], sstats.src_drafted[1], sstats.src_accepted[1], sstats.src_rounds[2], sstats.src_drafted[2], sstats.src_accepted[2], sstats.verify_ms);
         if (have_stats && sstats.rounds > 0 && sstats.src_rounds[0] > 0) {   // MTP chain: acceptance per depth (accepted/tried over the MTP rounds, comma separated)
-            std::string d;
-            for (int j = 0; j < 8 && sstats.tried[j] > 0; ++j) d += (j ? "," : "") + std::to_string(sstats.accepted[j]) + "/" + std::to_string(sstats.tried[j]);
-            proto("SPEC2 depth=%s", d.c_str());
+            char dbuf[256];
+            size_t pos = 0;
+            for (int j = 0; j < 8 && sstats.tried[j] > 0 && pos < sizeof(dbuf); ++j) {
+                const int w = std::snprintf(dbuf + pos, sizeof(dbuf) - pos, "%s%ld/%ld", j ? "," : "", sstats.accepted[j], sstats.tried[j]);
+                if (w <= 0) break;
+                pos += std::min(static_cast<size_t>(w), sizeof(dbuf) - pos - 1);
+            }
+            dbuf[pos] = '\0';
+            proto("SPEC2 depth=%s", dbuf);
         }
         proto("STAT prefetch_hit=0 h2d_mb_per_tok=%.2f ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.1f", cfg.h2d_mb_per_tok, made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,
               T0 - start > 0 ? (T0 - start) / std::max(1e-9, prompt_ms / 1000.0) : 0.0);

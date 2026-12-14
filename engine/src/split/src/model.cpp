@@ -270,7 +270,11 @@ struct Up {
         if (store) d = store->dev(c.dev, bytes);
         else ck(cudaMalloc(&d, bytes), "cudaMalloc");
         if (track) track->push_back(d);
-        ck(cudaMemcpy(d, host, bytes, cudaMemcpyDefault), "upload");
+        const cudaError_t ce = cudaMemcpy(d, host, bytes, cudaMemcpyDefault);
+        if (ce != cudaSuccess) {
+            if (!store && !track) cudaFree(d);
+            ck(ce, "upload");
+        }
         c.bytes += bytes;
         return (T*) d;
     }
@@ -377,8 +381,8 @@ struct Up {
         ec.ep_dn = put<const char*>(epd.data(), epd.size() * sizeof(char*));
         ec.host_gu = put<const char*>(hgu.data(), hgu.size() * sizeof(char*));
         ec.host_dn = put<const char*>(hdn.data(), hdn.size() * sizeof(char*));
-        c.ec_host_gu = hgu;
-        c.ec_host_dn = hdn;
+        if (&c.ec_host_gu != &hgu) c.ec_host_gu = hgu;
+        if (&c.ec_host_dn != &hdn) c.ec_host_dn = hdn;
         ec.slot_of = put<int>(slot_of.data(), slot_of.size() * sizeof(int));
         c.ec_owner0 = owner;
         c.ec_slot0 = slot_of;
@@ -539,6 +543,7 @@ struct Up {
     // rows `rows` of t1 then of t2 as f32 (F32 rows as they are, Q8_0 rows dequantized)
     float* f32_rows2(const Tensor& t1, const Tensor& t2, const std::vector<int>& rows, size_t row_floats) {
         std::vector<float> h;
+        h.reserve(2 * rows.size() * row_floats);
         for (const Tensor* t : {&t1, &t2}) {
             const size_t n = (size_t) t->ne[0];
             if (n != row_floats)
@@ -660,6 +665,7 @@ struct Up {
 
 std::vector<int> range(int a, int b) {
     std::vector<int> v;
+    if (b > a) v.reserve((size_t) (b - a));
     for (int i = a; i < b; ++i) v.push_back(i);
     return v;
 }
@@ -785,15 +791,19 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     conv_rows.insert(conv_rows.end(), vch.begin(), vch.end());
     std::vector<int> zrows;
     for (int ch : vch) zrows.push_back(ch - 2 * NKH * HS);
-    // attention rows: q heads (q + gate, 2 * HD rows each), KV heads; wo input blocks of the q heads
-    std::vector<int> qrows, kvrows, woblocks;
-    for (int h = c.q0; h < c.q0 + c.nq; ++h) {
-        for (int i = 0; i < 2 * HD; ++i) qrows.push_back(h * 2 * HD + i);
+    // attention rows: wo input blocks of the q heads (and q/kv rows for 27B)
+    std::vector<int> woblocks;
+    woblocks.reserve((size_t) c.nq * (HD / 32));
+    for (int h = c.q0; h < c.q0 + c.nq; ++h)
         for (int b = 0; b < HD / 32; ++b) woblocks.push_back(h * HD / 32 + b);
-    }
+#if FNX_27B
+    std::vector<int> qrows, kvrows;
+    qrows.reserve((size_t) c.nq * 2 * HD);
+    kvrows.reserve((size_t) c.nkv * HD);
+    for (int h = c.q0; h < c.q0 + c.nq; ++h)
+        for (int i = 0; i < 2 * HD; ++i) qrows.push_back(h * 2 * HD + i);
     for (int h = c.kv0; h < c.kv0 + c.nkv; ++h)
         for (int i = 0; i < HD; ++i) kvrows.push_back(h * HD + i);
-#if FNX_27B
     (void) resident, (void) arena_score, (void) host_experts;
     load_layers_27b(st, c, up, conv_rows, zrows, vblocks, qrows, kvrows, woblocks);
     return;
@@ -892,7 +902,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         Up ue{c, store, &c.expert_mem};
         ue.expert_cache(resident, hgu, hdn, arena_score);
         c.expert_bytes = c.bytes - before;
-    } else if (host_experts) c.ec_host_gu = hgu, c.ec_host_dn = hdn;   // the holder: placed by a worker
+    } else if (host_experts) c.ec_host_gu = std::move(hgu), c.ec_host_dn = std::move(hdn);   // the holder: placed by a worker
 }
 
 // ---------------------------------------------------------------- the draft layer
@@ -934,53 +944,71 @@ struct MtpFiles {
 #else
         const int fd = ::open((dir + "/dense.bin").c_str(), O_RDONLY);
         if (fd < 0) throw std::runtime_error("mtp: cannot open " + dir + "/dense.bin");
-        size = (size_t) lseek(fd, 0, SEEK_END);
+        const off_t fsz = lseek(fd, 0, SEEK_END);
+        if (fsz <= 0) {
+            ::close(fd);
+            throw std::runtime_error("mtp: empty or unreadable " + dir + "/dense.bin");
+        }
+        size = (size_t) fsz;
         base = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
         ::close(fd);
-        if (base == MAP_FAILED) throw std::runtime_error("mtp: cannot map dense.bin");
-#endif
-        std::ifstream idx(dir + "/dense.txt");
-        if (!idx) throw std::runtime_error("mtp: cannot open " + dir + "/dense.txt");
-        std::string line;
-        while (std::getline(idx, line)) {
-            if (line.empty()) continue;
-            std::istringstream is(line);
-            std::string name, kind;
-            int64_t rows, cols;
-            uint64_t off, bytes;
-            if (!(is >> name >> kind >> rows >> cols >> off >> bytes)) throw std::runtime_error("mtp: dense.txt: " + line);
-            Tensor x;
-            x.name = name;
-            x.type = kind == "q8_0" ? T_Q8_0 : kind == "bf16" ? T_BF16 : kind == "f32" ? T_F32 : 0xffffffffu;
-            if (x.type == 0xffffffffu) throw std::runtime_error("mtp: dense.txt: kind " + kind);
-            x.ne[0] = cols;
-            x.ne[1] = rows;
-            x.n_dims = 2;
-            x.data = (const uint8_t*) base + off;
-            x.nbytes = bytes;
-            if (off + bytes > size || x.row_bytes() * rows != bytes) throw std::runtime_error("mtp: dense.txt: " + name + " does not fit");
-            t[name] = x;
+        if (base == MAP_FAILED) {
+            base = nullptr;
+            throw std::runtime_error("mtp: cannot map dense.bin");
         }
-        // FNX_MTP_EXPERTS: q2_0 is Strata's experts.bin (unpacked to Q4_0 blocks), q4_0 is tools/mtp_experts.py's
-        // experts-q4_0.bin, made from the BF16 checkpoint; the same VRAM either way. Q8_0 drafted exactly as Q4_0 did
-        // for ~420 MiB more a card, which the arena's reserve does not count: not offered.
-        const char* ex_s = std::getenv("FNX_MTP_EXPERTS");
-        const std::string ex = ex_s ? ex_s : "q2_0";   // strata-split: Strata's draft-layer files (mtp/rt), no download; FNX_MTP_EXPERTS=q4_0 for sFNX's
-        if (ex == "q2_0") experts(dir + "/experts.bin");
-        else if (ex == "q4_0") experts_blocks(dir + "/experts-q4_0.bin", T_Q4_0, 18);
-        else throw std::runtime_error("mtp: FNX_MTP_EXPERTS=" + ex + ": q2_0 or q4_0");
-        std::fprintf(stderr, "fnx: draft layer experts %s\n", ex.c_str());
-        views();
+#endif
+        try {
+            std::ifstream idx(dir + "/dense.txt");
+            if (!idx) throw std::runtime_error("mtp: cannot open " + dir + "/dense.txt");
+            std::string line;
+            while (std::getline(idx, line)) {
+                if (line.empty()) continue;
+                std::istringstream is(line);
+                std::string name, kind;
+                int64_t rows, cols;
+                uint64_t off, bytes;
+                if (!(is >> name >> kind >> rows >> cols >> off >> bytes)) throw std::runtime_error("mtp: dense.txt: " + line);
+                if (rows <= 0 || cols <= 0) throw std::runtime_error("mtp: dense.txt: invalid shape for " + name);
+                Tensor x;
+                x.name = name;
+                x.type = kind == "q8_0" ? T_Q8_0 : kind == "bf16" ? T_BF16 : kind == "f32" ? T_F32 : 0xffffffffu;
+                if (x.type == 0xffffffffu) throw std::runtime_error("mtp: dense.txt: kind " + kind);
+                x.ne[0] = cols;
+                x.ne[1] = rows;
+                x.n_dims = 2;
+                x.data = (const uint8_t*) base + off;
+                x.nbytes = bytes;
+                if (off > size || bytes > size - off || x.row_bytes() * (uint64_t) rows != bytes)
+                    throw std::runtime_error("mtp: dense.txt: " + name + " does not fit");
+                t[name] = x;
+            }
+            // FNX_MTP_EXPERTS: q2_0 is Strata's experts.bin (unpacked to Q4_0 blocks), q4_0 is tools/mtp_experts.py's
+            // experts-q4_0.bin, made from the BF16 checkpoint; the same VRAM either way. Q8_0 drafted exactly as Q4_0 did
+            // for ~420 MiB more a card, which the arena's reserve does not count: not offered.
+            const char* ex_s = std::getenv("FNX_MTP_EXPERTS");
+            const std::string ex = ex_s ? ex_s : "q2_0";   // strata-split: Strata's draft-layer files (mtp/rt), no download; FNX_MTP_EXPERTS=q4_0 for sFNX's
+            if (ex == "q2_0") experts(dir + "/experts.bin");
+            else if (ex == "q4_0") experts_blocks(dir + "/experts-q4_0.bin", T_Q4_0, 18);
+            else throw std::runtime_error("mtp: FNX_MTP_EXPERTS=" + ex + ": q2_0 or q4_0");
+            std::fprintf(stderr, "fnx: draft layer experts %s\n", ex.c_str());
+            views();
+        } catch (...) {
+            cleanup();
+            throw;
+        }
     }
-    ~MtpFiles() {
+    void cleanup() {
 #ifdef _WIN32
         if (base) UnmapViewOfFile(base);
         if (hmap) CloseHandle((HANDLE) hmap);
         if (hfile && hfile != INVALID_HANDLE_VALUE) CloseHandle((HANDLE) hfile);
+        base = hmap = hfile = nullptr;
 #else
         if (base) munmap(base, size);
+        base = nullptr;
 #endif
     }
+    ~MtpFiles() { cleanup(); }
     const Tensor& operator[](const std::string& n) const {
         const auto it = t.find(n);
         if (it == t.end()) throw std::runtime_error("mtp: " + n + " is missing");
@@ -1100,13 +1128,10 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
         return (const uint16_t*) t.data;
     };
     auto q8 = [&](const char* name) { return up.q8split_bf16(bf16_of(f[name]), (size_t) f[name].ne[0] * f[name].ne[1]); };
-    std::vector<int> qrows, kvrows, woblocks;
-    for (int h = c.q0; h < c.q0 + c.nq; ++h) {
-        for (int i = 0; i < 2 * HD; ++i) qrows.push_back(h * 2 * HD + i);
+    std::vector<int> woblocks;
+    woblocks.reserve((size_t) c.nq * (HD / 32));
+    for (int h = c.q0; h < c.q0 + c.nq; ++h)
         for (int b = 0; b < HD / 32; ++b) woblocks.push_back(h * HD / 32 + b);
-    }
-    for (int h = c.kv0; h < c.kv0 + c.nkv; ++h)
-        for (int i = 0; i < HD; ++i) kvrows.push_back(h * HD + i);
     // the K/V cache is split by position: every card projects q for every head and k/v for both KV heads
     std::vector<int> qrows_all, kvrows_all;
     for (int i = 0; i < NQH * 2 * HD; ++i) qrows_all.push_back(i);
@@ -1169,37 +1194,46 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
 
 }  // namespace
 
+namespace {
+std::vector<int> load_mtp_vocab(const std::string& vf, int model_vocab) {
+    std::FILE* f = std::fopen(vf.c_str(), "rb");
+    if (!f) throw std::runtime_error("mtp: cannot open " + vf);
+#ifdef _WIN32
+    struct _stat64 stb{};
+    const int st_ok = _fstat64(_fileno(f), &stb);
+#else
+    struct stat stb{};
+    const int st_ok = fstat(fileno(f), &stb);
+#endif
+    if (st_ok != 0 || stb.st_size < 0 || stb.st_size % 4 != 0) {
+        std::fclose(f);
+        throw std::runtime_error("mtp: " + vf + " is not whole int32 token ids (" + std::to_string((long long) stb.st_size) + " bytes)");
+    }
+    const size_t n = (size_t) (stb.st_size / 4);
+    std::vector<int32_t> raw(n);
+    const size_t got = n ? std::fread(raw.data(), 4, n, f) : 0;
+    const bool io_bad = std::ferror(f) != 0;
+    std::fclose(f);
+    if (io_bad || got != n)
+        throw std::runtime_error("mtp: " + vf + " stopped at " + std::to_string(got * 4) +
+                                 " of its " + std::to_string((long long) stb.st_size) + " bytes");
+    if (raw.empty()) throw std::runtime_error("mtp: " + vf + " is empty");
+    std::vector<int> out(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (raw[i] < 0 || raw[i] >= model_vocab) throw std::runtime_error("mtp: " + vf + " holds a token outside the vocabulary");
+        out[i] = (int) raw[i];
+    }
+    return out;
+}
+}  // namespace
+
 #if FNX_27B
 // the 27B's draft head: this card's rows of output.weight for its share of the draft vocabulary (the layer itself came
 // with the model). dir names where the layer comes from, so a Flash-Next runtime directory in a 27B config fails here
 Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) {
     if (dir != "nextn") throw std::runtime_error("mtp: the 27B's draft layer is the GGUF's own: its directory is \"nextn\", not \"" + dir + "\"");
     if (vocab_file.empty()) throw std::runtime_error("mtp: the 27B needs a draft vocabulary file");
-    {
-        std::FILE* f = std::fopen(vocab_file.c_str(), "rb");
-        if (!f) throw std::runtime_error("mtp: cannot open " + vocab_file);
-#ifdef _WIN32
-        struct _stat64 stb{};
-        const int st_ok = _fstat64(_fileno(f), &stb);
-#else
-        struct stat stb{};
-        const int st_ok = fstat(fileno(f), &stb);
-#endif
-        if (st_ok != 0 || stb.st_size % 4 != 0) {
-            std::fclose(f);
-            throw std::runtime_error("mtp: " + vocab_file + " is not whole int32 token ids (" + std::to_string((long long) stb.st_size) + " bytes)");
-        }
-        int32_t id;
-        while (std::fread(&id, 4, 1, f) == 1) vocab.push_back(id);
-        const bool io_bad = std::ferror(f) != 0;
-        std::fclose(f);
-        if (io_bad || vocab.size() * 4 != (size_t) stb.st_size)
-            throw std::runtime_error("mtp: " + vocab_file + " stopped at " + std::to_string(vocab.size() * 4) +
-                                     " of its " + std::to_string((long long) stb.st_size) + " bytes");
-        if (vocab.empty()) throw std::runtime_error("mtp: " + vocab_file + " is empty");
-        for (int id2 : vocab)
-            if (id2 < 0 || id2 >= m.vocab) throw std::runtime_error("mtp: " + vocab_file + " holds a token outside the vocabulary");
-    }
+    vocab = load_mtp_vocab(vocab_file, m.vocab);
     cards.resize(NCARD);
     const int step = ((int) vocab.size() + NCARD - 1) / NCARD;
     std::vector<std::thread> th;
@@ -1228,32 +1262,7 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
 }
 #else
 Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) {
-    {
-        const std::string vf = vocab_file.empty() ? dir + "/draft_vocab.bin" : vocab_file;
-        std::FILE* f = std::fopen(vf.c_str(), "rb");
-        if (!f) throw std::runtime_error("mtp: cannot open " + vf);
-#ifdef _WIN32
-        struct _stat64 stb{};
-        const int st_ok = _fstat64(_fileno(f), &stb);
-#else
-        struct stat stb{};
-        const int st_ok = fstat(fileno(f), &stb);
-#endif
-        if (st_ok != 0 || stb.st_size % 4 != 0) {
-            std::fclose(f);
-            throw std::runtime_error("mtp: " + vf + " is not whole int32 token ids (" + std::to_string((long long) stb.st_size) + " bytes)");
-        }
-        int32_t id;
-        while (std::fread(&id, 4, 1, f) == 1) vocab.push_back(id);
-        const bool io_bad = std::ferror(f) != 0;
-        std::fclose(f);
-        if (io_bad || vocab.size() * 4 != (size_t) stb.st_size)
-            throw std::runtime_error("mtp: " + vf + " stopped at " + std::to_string(vocab.size() * 4) +
-                                     " of its " + std::to_string((long long) stb.st_size) + " bytes");
-        if (vocab.empty()) throw std::runtime_error("mtp: " + vf + " is empty");
-        for (int id2 : vocab)
-            if (id2 < 0 || id2 >= m.vocab) throw std::runtime_error("mtp: " + vf + " holds a token outside the vocabulary");
-    }
+    vocab = load_mtp_vocab(vocab_file.empty() ? dir + "/draft_vocab.bin" : vocab_file, m.vocab);
     const MtpFiles files(dir);
     cards.resize(NCARD);
     const int step = ((int) vocab.size() + NCARD - 1) / NCARD;
@@ -1506,7 +1515,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     // the disk rate only when the disk gave nearly all of it (tools/lab.sh estimates its next cold loads from it)
     const double disk = st.disk_bytes() / 1e9, cache = st.cache_bytes() / 1e9;
     char rate[64] = "";
-    if (cache < 0.05 * (disk + cache)) std::snprintf(rate, sizeof rate, " at %.2f GB/s", disk / st.read_seconds());
+    if (cache < 0.05 * (disk + cache) && st.read_seconds() > 0.0) std::snprintf(rate, sizeof rate, " at %.2f GB/s", disk / st.read_seconds());
     std::fprintf(stderr, "fnx: weights read in %.1f s of reading (%.1f GB from the disk%s, %.1f GB from the page cache), placed in %.1f s\n",
                  st.read_seconds(), disk, rate, cache, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 }
@@ -1525,9 +1534,7 @@ void Model::choose_residency() {
     const bool cache = !(ram_s && !std::strcmp(ram_s, "off"));
     double ram_gib = 3.0;
     if (ram_s && cache) {
-        char* end = nullptr;
-        ram_gib = std::strtod(ram_s, &end);
-        if (end == ram_s || *end || ram_gib < 0)
+        if (!parse_number(ram_s, ram_gib) || ram_gib < 0)
             throw std::runtime_error(std::string("fnx: FNX_EXPERT_RAM_GIB: GiB (0 or more) or off, not '") + ram_s + "'");
     }
     if (arena && !cache) throw std::runtime_error("fnx: FNX_EXPERT_RAM_GIB=off needs FNX_ARENA=0 (the arena lends the cache's slots)");
@@ -1539,9 +1546,9 @@ void Model::choose_residency() {
         std::vector<unsigned> cnt((size_t) 2 * NL * NEXP);
         {
             std::FILE* f = std::fopen(prof, "rb");
-            if (!f || std::fread(cnt.data(), sizeof(unsigned), cnt.size(), f) != cnt.size() || std::fgetc(f) != EOF)
-                throw std::runtime_error(std::string("fnx: FNX_EXPERT_PROFILE ") + prof + ": not " + std::to_string(cnt.size()) + " tallies");
-            std::fclose(f);
+            const bool ok = f && std::fread(cnt.data(), sizeof(unsigned), cnt.size(), f) == cnt.size() && std::fgetc(f) == EOF;
+            if (f) std::fclose(f);
+            if (!ok) throw std::runtime_error(std::string("fnx: FNX_EXPERT_PROFILE ") + prof + ": not " + std::to_string(cnt.size()) + " tallies");
         }
         // decode and prompt picks weighted equally (each kind's share of its total), per byte; the coldest go to RAM
         double td = 0, tp = 0;
@@ -1597,8 +1604,7 @@ void Model::place_experts() {
                 L.down_e.p = up.put<uint8_t>(c.ec_host_dn[(size_t) l * NEXP], (size_t) NEXP * L.down_e_stride);
             }
         } else {
-            const std::vector<const char*> hgu = c.ec_host_gu, hdn = c.ec_host_dn;
-            up.expert_cache(resident, hgu, hdn, arena ? &score : nullptr);
+            up.expert_cache(resident, c.ec_host_gu, c.ec_host_dn, arena ? &score : nullptr);
         }
         c.expert_bytes = c.bytes - before;
     });
@@ -1630,7 +1636,7 @@ struct Img {
     size_t at = 0;
     template <typename T> void put(const T& v) { s.append((const char*) &v, sizeof v); }
     template <typename T> void get(T& v) {
-        if (at + sizeof v > s.size()) throw std::runtime_error("fnx: the holder's image is short");
+        if (sizeof v > s.size() - at) throw std::runtime_error("fnx: the holder's image is short");
         std::memcpy((void*) &v, s.data() + at, sizeof v);
         at += sizeof v;
     }
@@ -1641,10 +1647,10 @@ struct Img {
     template <typename T> void get_vec(std::vector<T>& v) {
         uint64_t n = 0;
         get(n);
-        if (at + n * sizeof(T) > s.size()) throw std::runtime_error("fnx: the holder's image is short");
-        v.resize(n);
-        std::memcpy((void*) v.data(), s.data() + at, n * sizeof(T));
-        at += n * sizeof(T);
+        if (n > (s.size() - at) / sizeof(T)) throw std::runtime_error("fnx: the holder's image is short");
+        v.resize((size_t) n);
+        if (n) std::memcpy((void*) v.data(), s.data() + at, (size_t) n * sizeof(T));
+        at += (size_t) n * sizeof(T);
     }
 };
 template <typename F>

@@ -1,4 +1,5 @@
 #include "../src/prefill/swift_hipblaslt.hpp"
+#include "../src/prefill/prefill_env_config.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -97,6 +98,63 @@ int main() {
     CHECK(v2_kept.size() == 4);
     CHECK(v2_kept.count({32768, 11}) && v2_kept.count({32768, 12}) &&
           v2_kept.count({32768, 13}) && v2_kept.count({32768, 14}));
+
+    // Re-configuring SwiftWarm with incompatible arch/version must clear stale enabled/probe flags
+    v2_warm.configure("gfx1100", 100502, v2_table, "1", "1");
+    CHECK(!v2_warm.enabled && !v2_warm.probe);
+    CHECK(!v2_version_compatible(100499, 100500));
+    CHECK(!v2_version_compatible(100500, 100499));
+    CHECK(v2_version_compatible(100500, 100502));
+
+#if !defined(_WIN32)
+    // Dynamic std::getenv verification for prefill_env_config.hpp (zero static caching, =0/false/off/no parsing)
+    namespace env_cfg = strata::prefill::env_cfg;
+    unsetenv("STRATA_PLE_COPY_STREAM_GENERIC");
+    unsetenv("STRATA_PF_FUSED_BATCH_REL");
+    unsetenv("STRATA_PREFILL_COPY_WAIT_DEDUPE");
+    unsetenv("STRATA_PLE_WARM_CHUNK");
+    unsetenv("STRATA_PF_BATCH");
+    setenv("STRATA_PLE_COPY_STREAM_GENERIC", "1", 1);
+    CHECK(env_cfg::ple_copy_stream_generic_on());
+    setenv("STRATA_PLE_COPY_STREAM_GENERIC", "false", 1);
+    CHECK(!env_cfg::ple_copy_stream_generic_on());
+    setenv("STRATA_PLE_COPY_STREAM_GENERIC", "true", 1);
+    CHECK(env_cfg::ple_copy_stream_generic_on());
+    setenv("STRATA_PLE_COPY_STREAM_GENERIC", "0", 1);
+    CHECK(!env_cfg::ple_copy_stream_generic_on());
+    setenv("STRATA_PF_FUSED_BATCH_REL", "ON", 1);
+    CHECK(env_cfg::pf_fused_batch_rel());
+    setenv("STRATA_PF_FUSED_BATCH_REL", "OFF", 1);
+    CHECK(!env_cfg::pf_fused_batch_rel());
+    setenv("STRATA_PLE_WARM_CHUNK", "2048", 1);
+    CHECK(env_cfg::ple_warm_chunk() == 2048);
+    setenv("STRATA_PLE_WARM_CHUNK", "false", 1);
+    CHECK(env_cfg::ple_warm_chunk() == 0);
+    setenv("STRATA_PF_BATCH", "32", 1);
+    CHECK(env_cfg::pf_batch_override() == 32);
+    setenv("STRATA_PF_BATCH", "0", 1);
+    CHECK(env_cfg::pf_batch_override() == 0);
+    unsetenv("STRATA_PLE_COPY_STREAM_GENERIC");
+    unsetenv("STRATA_PF_FUSED_BATCH_REL");
+    unsetenv("STRATA_PREFILL_COPY_WAIT_DEDUPE");
+    unsetenv("STRATA_PLE_WARM_CHUNK");
+    unsetenv("STRATA_PF_BATCH");
+    // Preserve STRATA_HC_Q8=0 / STRATA_KV_FP8=0 default-OFF and dynamic std::getenv invariants
+    unsetenv("STRATA_HC_Q8");
+    unsetenv("STRATA_KV_FP8");
+    CHECK(!env_cfg::hc_q8_enabled());
+    CHECK(!env_cfg::kv_fp8_enabled());
+    setenv("STRATA_HC_Q8", "1", 1);
+    setenv("STRATA_KV_FP8", "1", 1);
+    CHECK(env_cfg::hc_q8_enabled());
+    CHECK(env_cfg::kv_fp8_enabled());
+    setenv("STRATA_HC_Q8", "0", 1);
+    setenv("STRATA_KV_FP8", "0", 1);
+    CHECK(!env_cfg::hc_q8_enabled());
+    CHECK(!env_cfg::kv_fp8_enabled());
+    unsetenv("STRATA_HC_Q8");
+    unsetenv("STRATA_KV_FP8");
+#endif
 
     return failures ? 1 : 0;
 }

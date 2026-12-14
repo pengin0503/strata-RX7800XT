@@ -315,7 +315,7 @@ int64_t FileExpertSource::wait_landed(int64_t layer, const int64_t* experts, int
 }
 
 bool FileExpertSource::zc_roles(int64_t layer, int64_t expert, const uint8_t** p) {
-    if (zc_keys_.empty()) return false;
+    if (zc_keys_.empty() || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return false;
     const int64_t key = layer * n_expert_ + expert;
     if (std::find(zc_keys_.begin(), zc_keys_.end(), key) == zc_keys_.end()) return false;
     for (int r = 0; r < 3; ++r) {
@@ -357,62 +357,68 @@ void FileExpertSource::prefetch_pairs(const std::pair<int32_t, int32_t>* pairs, 
     fill_many(todo);
 }
 
-bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const {
-    if (base_ == nullptr || unmapped_ || !direct_.empty() || !strata::platform::read_ahead_enabled()) return false;
-#if defined(__linux__)
-    if (pairs == nullptr || n <= 0) return true;
+namespace {
+#if !defined(_WIN32)
+inline uintptr_t posix_page_size() noexcept {
     static const uintptr_t pg = [] {
         const long s = sysconf(_SC_PAGESIZE);
         return s > 0 ? (uintptr_t) s : (uintptr_t) 4096;
     }();
+    return pg;
+}
+
+inline void append_page_span(std::vector<std::pair<uintptr_t, uintptr_t>>& spans,
+                             const uint8_t* ptr, uint64_t len, uintptr_t pg) {
+    if (ptr == nullptr || len == 0) return;
+    const uintptr_t p = (uintptr_t) ptr;
+    const uintptr_t max_u = std::numeric_limits<uintptr_t>::max();
+    if (p > max_u - (pg - 1) || len > (uint64_t) (max_u - (pg - 1) - p)) return;
+    const uintptr_t a0 = p & ~(pg - 1);
+    const uintptr_t a1 = (p + (uintptr_t) len + pg - 1) & ~(pg - 1);
+    if (a1 > a0) spans.emplace_back(a0, a1);
+}
+
+inline void madvise_coalesced_willneed(std::vector<std::pair<uintptr_t, uintptr_t>>& spans) {
+    if (spans.empty()) return;
     constexpr uintptr_t kMergeGap = 64ull << 10;
+    std::sort(spans.begin(), spans.end());
+    uintptr_t cur_a0 = spans[0].first;
+    uintptr_t cur_a1 = spans[0].second;
+    for (size_t i = 1; i < spans.size(); ++i) {
+        if (spans[i].first <= cur_a1 || spans[i].first - cur_a1 <= kMergeGap) {
+            if (spans[i].second > cur_a1) cur_a1 = spans[i].second;
+        } else {
+            (void) madvise((void*) cur_a0, (size_t) (cur_a1 - cur_a0), MADV_WILLNEED);
+            cur_a0 = spans[i].first;
+            cur_a1 = spans[i].second;
+        }
+    }
+    (void) madvise((void*) cur_a0, (size_t) (cur_a1 - cur_a0), MADV_WILLNEED);
+}
+#endif
+}  // namespace
+
+bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const {
+    if (base_ == nullptr || unmapped_ || !direct_.empty() || !strata::platform::read_ahead_enabled()) return false;
+#if defined(__linux__)
+    if (pairs == nullptr || n <= 0) return true;
+    const uintptr_t pg = posix_page_size();
     thread_local std::vector<std::pair<uintptr_t, uintptr_t>> spans;
     spans.clear();
     spans.reserve((size_t) n * (role_ptr_.empty() ? 1u : 3u));
     for (int64_t i = 0; i < n; ++i) {
         const int64_t l = pairs[i].first, e = pairs[i].second;
         if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) continue;
-        if (role_ptr_.empty()) {   // experts.bin: the blob is one contiguous range
-            if (const uint8_t* b = mapped_blob(l, e)) {
-                const uint64_t len = layer_blob_bytes_[(size_t) l];
-                if (len > 0) {
-                    const uintptr_t p = (uintptr_t) b;
-                    if (p <= std::numeric_limits<uintptr_t>::max() - (pg - 1) && len <= (uint64_t) (std::numeric_limits<uintptr_t>::max() - (pg - 1) - p)) {
-                        const uintptr_t a0 = p & ~(pg - 1);
-                        const uintptr_t a1 = (p + (uintptr_t) len + pg - 1) & ~(pg - 1);
-                        if (a1 > a0) spans.emplace_back(a0, a1);
-                    }
-                }
-            }
+        if (role_ptr_.empty()) {
+            append_page_span(spans, mapped_blob(l, e), layer_blob_bytes_[(size_t) l], pg);
             continue;
         }
         for (int r = 0; r < 3; ++r) {
             const size_t k = (size_t) (3 * l + r);
-            const uint64_t len = role_bytes_[k];
-            if (len == 0) continue;
-            const uintptr_t p = (uintptr_t) (role_ptr_[k] + (size_t) ((uint64_t) e * len));
-            if (p <= std::numeric_limits<uintptr_t>::max() - (pg - 1) && len <= (uint64_t) (std::numeric_limits<uintptr_t>::max() - (pg - 1) - p)) {
-                const uintptr_t a0 = p & ~(pg - 1);
-                const uintptr_t a1 = (p + (uintptr_t) len + pg - 1) & ~(pg - 1);
-                if (a1 > a0) spans.emplace_back(a0, a1);
-            }
+            append_page_span(spans, role_ptr_[k] + (size_t) ((uint64_t) e * role_bytes_[k]), role_bytes_[k], pg);
         }
     }
-    if (!spans.empty()) {
-        std::sort(spans.begin(), spans.end());
-        uintptr_t cur_a0 = spans[0].first;
-        uintptr_t cur_a1 = spans[0].second;
-        for (size_t i = 1; i < spans.size(); ++i) {
-            if (spans[i].first <= cur_a1 || spans[i].first - cur_a1 <= kMergeGap) {
-                if (spans[i].second > cur_a1) cur_a1 = spans[i].second;
-            } else {
-                (void) madvise((void*) cur_a0, (size_t) (cur_a1 - cur_a0), MADV_WILLNEED);
-                cur_a0 = spans[i].first;
-                cur_a1 = spans[i].second;
-            }
-        }
-        (void) madvise((void*) cur_a0, (size_t) (cur_a1 - cur_a0), MADV_WILLNEED);
-    }
+    madvise_coalesced_willneed(spans);
     return true;
 #else
     for (int64_t i = 0; pairs != nullptr && i < n; ++i) {
@@ -495,58 +501,22 @@ void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
             return v == nullptr || std::atoi(v) != 0;
         }();
         if (madv_on) {
-            static const uintptr_t pg = [] {
-                const long s = sysconf(_SC_PAGESIZE);
-                return s > 0 ? (uintptr_t) s : (uintptr_t) 4096;
-            }();
+            const uintptr_t pg = posix_page_size();
             thread_local std::vector<std::pair<uintptr_t, uintptr_t>> slices;
             slices.clear();
             if (!role_ptr_.empty()) {
                 slices.reserve(todo.size() * 3);
-                for (const Fill& f : todo) {
+                for (const Fill& f : todo)
                     for (int r = 0; r < 3; ++r) {
                         const size_t i = (size_t) (3 * f.layer + r);
-                        const uint64_t len = role_bytes_[i];
-                        if (len == 0) continue;
-                        const uintptr_t p = (uintptr_t) (role_ptr_[i] + (size_t) ((uint64_t) f.e * len));
-                        if (p <= std::numeric_limits<uintptr_t>::max() - (pg - 1) && len <= (uint64_t) (std::numeric_limits<uintptr_t>::max() - (pg - 1) - p)) {
-                            const uintptr_t a0 = p & ~(pg - 1);
-                            const uintptr_t a1 = (p + (uintptr_t) len + pg - 1) & ~(pg - 1);
-                            if (a1 > a0) slices.emplace_back(a0, a1);
-                        }
+                        append_page_span(slices, role_ptr_[i] + (size_t) ((uint64_t) f.e * role_bytes_[i]), role_bytes_[i], pg);
                     }
-                }
             } else if (base_ != nullptr) {
                 slices.reserve(todo.size());
-                for (const Fill& f : todo) {
-                    const uint8_t* ptr = mapped_blob(f.layer, f.e);
-                    if (ptr == nullptr) continue;
-                    const uint64_t len = layer_blob_bytes_[(size_t) f.layer];
-                    if (len == 0) continue;
-                    const uintptr_t p = (uintptr_t) ptr;
-                    if (p <= std::numeric_limits<uintptr_t>::max() - (pg - 1) && len <= (uint64_t) (std::numeric_limits<uintptr_t>::max() - (pg - 1) - p)) {
-                        const uintptr_t a0 = p & ~(pg - 1);
-                        const uintptr_t a1 = (p + (uintptr_t) len + pg - 1) & ~(pg - 1);
-                        if (a1 > a0) slices.emplace_back(a0, a1);
-                    }
-                }
+                for (const Fill& f : todo)
+                    append_page_span(slices, mapped_blob(f.layer, f.e), layer_blob_bytes_[(size_t) f.layer], pg);
             }
-            if (!slices.empty()) {
-                constexpr uintptr_t kMergeGap = 64ull << 10;
-                std::sort(slices.begin(), slices.end());
-                uintptr_t cur_a0 = slices[0].first;
-                uintptr_t cur_a1 = slices[0].second;
-                for (size_t i = 1; i < slices.size(); ++i) {
-                    if (slices[i].first <= cur_a1 || slices[i].first - cur_a1 <= kMergeGap) {
-                        if (slices[i].second > cur_a1) cur_a1 = slices[i].second;
-                    } else {
-                        (void) madvise((void*) cur_a0, (size_t) (cur_a1 - cur_a0), MADV_WILLNEED);
-                        cur_a0 = slices[i].first;
-                        cur_a1 = slices[i].second;
-                    }
-                }
-                (void) madvise((void*) cur_a0, (size_t) (cur_a1 - cur_a0), MADV_WILLNEED);
-            }
+            madvise_coalesced_willneed(slices);
         }
     }
 #endif
@@ -574,13 +544,46 @@ uint64_t FileExpertSource::expert_bytes() const {
     return total;
 }
 
+#if defined(_WIN32)
+namespace {
+std::vector<wchar_t> win32_utf8_to_wide(const std::string& path) {
+    const int wide = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    std::vector<wchar_t> w((size_t) (wide > 0 ? wide : 1), L'\0');
+    if (wide > 0) MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, w.data(), wide);
+    return w;
+}
+
+bool win32_map_readonly(const std::string& path, uint64_t expected_bytes, const std::string& label,
+                        void*& out_file, void*& out_mapping, const uint8_t*& out_base, std::string& why) {
+    const auto wpath = win32_utf8_to_wide(path);
+    HANDLE f = CreateFileW(wpath.data(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    LARGE_INTEGER sz{};
+    const bool same = f != INVALID_HANDLE_VALUE && GetFileSizeEx(f, &sz) && (uint64_t) sz.QuadPart == expected_bytes;
+    HANDLE m = same ? CreateFileMappingW(f, nullptr, PAGE_READONLY, 0, 0, nullptr) : nullptr;
+    void* view = m != nullptr ? MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0) : nullptr;
+    if (view == nullptr) {
+        why = f != INVALID_HANDLE_VALUE && !same
+                  ? (label + " changed size since it was opened")
+                  : (label + " could not be mapped again (error " +
+                     std::to_string((unsigned long long) GetLastError()) + ")");
+        if (m != nullptr) CloseHandle(m);
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        return false;
+    }
+    out_file = f;
+    out_mapping = m;
+    out_base = (const uint8_t*) view;
+    return true;
+}
+}  // namespace
+#endif
+
 bool FileExpertSource::open_direct(std::string& why) {
 #if defined(_WIN32)
     direct_sector_ = 4096;
     for (const std::string& path : paths_) {
-        const int wide = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
-        std::vector<wchar_t> w((size_t) (wide > 0 ? wide : 1), L'\0');
-        if (wide > 0) MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, w.data(), wide);
+        const auto w = win32_utf8_to_wide(path);
         HANDLE h = CreateFileW(w.data(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                                FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
         if (h == INVALID_HANDLE_VALUE) {
@@ -600,11 +603,6 @@ bool FileExpertSource::open_direct(std::string& why) {
         }
         direct_.push_back(h);
     }
-    if (role_ptr_.empty()) {   // experts.bin: blob() now assembles into the stage buffers, sized for the largest blob
-        std::lock_guard<std::mutex> lk(stage_mu_);
-        for (uint64_t b : layer_blob_bytes_) stage_blob_ = std::max(stage_blob_, b);
-    }
-    return true;
 #elif defined(__linux__)
     // O_DIRECT: the reads bypass the page cache, as FILE_FLAG_NO_BUFFERING does (4 KiB-aligned windows, read_direct)
     for (const std::string& path : paths_) {
@@ -617,14 +615,16 @@ bool FileExpertSource::open_direct(std::string& why) {
         }
         direct_.push_back((void*) (intptr_t) fd);
     }
+#else
+    (void) why;
+    return false;
+#endif
+#if defined(_WIN32) || defined(__linux__)
     if (role_ptr_.empty()) {   // experts.bin: blob() now assembles into the stage buffers, sized for the largest blob
         std::lock_guard<std::mutex> lk(stage_mu_);
         for (uint64_t b : layer_blob_bytes_) stage_blob_ = std::max(stage_blob_, b);
     }
     return true;
-#else
-    (void) why;
-    return false;
 #endif
 }
 
@@ -1008,32 +1008,12 @@ bool FileExpertSource::map_view(std::string& why) {
         for (size_t fi = 0; fi < maps_.size(); ++fi) {
             Map& gm = maps_[fi];
             if (!gm.closed) continue;
-            const std::string& path = paths_[fi];
-            const int wide = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
-            std::vector<wchar_t> wpath((size_t) (wide > 0 ? wide : 1), L'\0');
-            if (wide > 0) MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), wide);
-            HANDLE f = CreateFileW(wpath.data(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                   FILE_ATTRIBUTE_NORMAL, nullptr);
-            LARGE_INTEGER sz{};
-            const bool same = f != INVALID_HANDLE_VALUE && GetFileSizeEx(f, &sz) && (uint64_t) sz.QuadPart == gm.bytes;
-            HANDLE m = same ? CreateFileMappingW(f, nullptr, PAGE_READONLY, 0, 0, nullptr) : nullptr;
-            void* view = m != nullptr ? MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0) : nullptr;
-            if (view == nullptr) {
-                why = f != INVALID_HANDLE_VALUE && !same
-                          ? (path + " changed size since it was opened")
-                          : (path + " could not be mapped again (error " +
-                             std::to_string((unsigned long long) GetLastError()) + ")");
-                if (m != nullptr) CloseHandle(m);
-                if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
-                return false;
-            }
-            const uint8_t* new_base = (const uint8_t*) view;
-            for (size_t i = 0; i < role_file_.size(); ++i) {
-                if ((size_t) role_file_[i] == fi) {
-                    const uint64_t off = (uint64_t) (role_ptr_[i] - gm.base);
-                    role_ptr_[i] = new_base + off;
-                }
-            }
+            void* f = nullptr;
+            void* m = nullptr;
+            const uint8_t* new_base = nullptr;
+            if (!win32_map_readonly(paths_[fi], gm.bytes, paths_[fi], f, m, new_base, why)) return false;
+            for (size_t i = 0; i < role_file_.size(); ++i)
+                if ((size_t) role_file_[i] == fi) role_ptr_[i] = new_base + (uint64_t) (role_ptr_[i] - gm.base);
             gm.base = new_base;
             gm.file = f;
             gm.mapping = m;
@@ -1043,28 +1023,7 @@ bool FileExpertSource::map_view(std::string& why) {
         unmapped_ = false;
         return true;
     }
-    // open's mapping of experts.bin, again
-    const std::string& path = paths_.front();
-    const int wide = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
-    std::vector<wchar_t> wpath((size_t) (wide > 0 ? wide : 1), L'\0');
-    if (wide > 0) MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), wide);
-    HANDLE f = CreateFileW(wpath.data(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-                           nullptr);
-    LARGE_INTEGER sz{};
-    const bool same = f != INVALID_HANDLE_VALUE && GetFileSizeEx(f, &sz) && (uint64_t) sz.QuadPart == mapped_bytes_;
-    HANDLE m = same ? CreateFileMappingW(f, nullptr, PAGE_READONLY, 0, 0, nullptr) : nullptr;
-    void* view = m != nullptr ? MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0) : nullptr;
-    if (view == nullptr) {
-        why = f != INVALID_HANDLE_VALUE && !same
-                  ? std::string("experts.bin changed size since it was opened")
-                  : "experts.bin could not be mapped again (error " + std::to_string((unsigned long long) GetLastError()) + ")";
-        if (m != nullptr) CloseHandle(m);
-        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
-        return false;
-    }
-    file_ = f;
-    mapping_ = m;
-    base_ = (const uint8_t*) view;
+    if (!win32_map_readonly(paths_.front(), mapped_bytes_, "experts.bin", file_, mapping_, base_, why)) return false;
     unmapped_ = false;
     return true;
 #else

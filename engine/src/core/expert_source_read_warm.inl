@@ -151,21 +151,24 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
     constexpr uint64_t kSectorMask = kSector - 1;
     const auto& active_fds = direct_.empty() ? pdirect_ : direct_;
     if (active_fds.empty()) return false;
+    auto push_win = [&](int file, uint64_t base_off, uint64_t e, uint64_t per, uint64_t at, uint8_t* dst) -> bool {
+        if (per == 0) return true;
+        if (e > std::numeric_limits<uint64_t>::max() / per) return false;
+        const uint64_t eoff = e * per;
+        if (base_off > std::numeric_limits<uint64_t>::max() - eoff) return false;
+        const uint64_t off = base_off + eoff;
+        if (per > std::numeric_limits<uint64_t>::max() - off ||
+            off + per > std::numeric_limits<uint64_t>::max() - kSectorMask) return false;
+        const uint64_t a0 = off & ~kSectorMask, a1 = (off + per + kSectorMask) & ~kSectorMask;
+        sc.win.push_back({file, a0, a1 - a0, off - a0, per, at, dst, 0, 0});
+        return true;
+    };
     for (size_t k = 0; k < n; ++k) {
         const Fill& f = fills[k];
         if (f.dst == nullptr || f.layer < 0 || f.e < 0 || f.layer >= n_layers_ || f.e >= n_expert_) return false;
         if (role_ptr_.empty()) {   // experts.bin: the blob is one contiguous range
-            const uint64_t per = layer_blob_bytes_[(size_t) f.layer];
-            if (per == 0) continue;
-            if ((uint64_t) f.e > std::numeric_limits<uint64_t>::max() / per) return false;
-            const uint64_t eoff = (uint64_t) f.e * per;
-            const uint64_t base_off = layer_offsets_[(size_t) f.layer];
-            if (base_off > std::numeric_limits<uint64_t>::max() - eoff) return false;
-            const uint64_t off = base_off + eoff;
-            if (per > std::numeric_limits<uint64_t>::max() - off ||
-                off + per > std::numeric_limits<uint64_t>::max() - kSectorMask) return false;
-            const uint64_t a0 = off & ~kSectorMask, a1 = (off + per + kSectorMask) & ~kSectorMask;
-            sc.win.push_back({0, a0, a1 - a0, off - a0, per, 0, f.dst, 0, 0});
+            if (!push_win(0, layer_offsets_[(size_t) f.layer], (uint64_t) f.e, layer_blob_bytes_[(size_t) f.layer], 0, f.dst))
+                return false;
             continue;
         }
         uint64_t at = 0;
@@ -176,16 +179,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             if (rf < 0 || (size_t) rf >= maps_.size() || (size_t) rf >= active_fds.size()) return false;
             const Map& m = maps_[(size_t) rf];
             if (role_ptr_[i] < m.base) return false;
-            if (per == 0) continue;
-            if ((uint64_t) f.e > std::numeric_limits<uint64_t>::max() / per) return false;
-            const uint64_t base_off = (uint64_t) (role_ptr_[i] - m.base);
-            const uint64_t eoff = (uint64_t) f.e * per;
-            if (base_off > std::numeric_limits<uint64_t>::max() - eoff) return false;
-            const uint64_t off = base_off + eoff;
-            if (per > std::numeric_limits<uint64_t>::max() - off ||
-                off + per > std::numeric_limits<uint64_t>::max() - kSectorMask) return false;
-            const uint64_t a0 = off & ~kSectorMask, a1 = (off + per + kSectorMask) & ~kSectorMask;
-            sc.win.push_back({rf, a0, a1 - a0, off - a0, per, at, f.dst, 0, 0});
+            if (!push_win(rf, (uint64_t) (role_ptr_[i] - m.base), (uint64_t) f.e, per, at, f.dst)) return false;
             at += per;
         }
     }
@@ -395,10 +389,7 @@ void FileExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n) {
             if (per > 0) {
                 const uint8_t* p = mapped_blob(layer, e);
                 if (p != nullptr) {
-                    static const uintptr_t pg = [] {
-                        const long s = sysconf(_SC_PAGESIZE);
-                        return s > 0 ? (uintptr_t) s : (uintptr_t) 4096;
-                    }();
+                    const uintptr_t pg = (uintptr_t) os_page_size();
                     const uintptr_t a = (uintptr_t) p & ~(pg - 1);
                     (void) madvise((void*) a, (size_t) ((uintptr_t) p + per - a), MADV_WILLNEED);
                 }
@@ -414,10 +405,7 @@ void FileExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n) {
 #if defined(_WIN32)
             ranges.push_back({(PVOID) p, (SIZE_T) role_bytes_[i]});
 #else
-            static const uintptr_t pg = [] {
-                const long s = sysconf(_SC_PAGESIZE);
-                return s > 0 ? (uintptr_t) s : (uintptr_t) 4096;
-            }();
+            const uintptr_t pg = (uintptr_t) os_page_size();
             const uintptr_t a = (uintptr_t) p & ~(pg - 1);
             (void) madvise((void*) a, (size_t) ((uintptr_t) p + role_bytes_[i] - a), MADV_WILLNEED);
 #endif
@@ -678,7 +666,10 @@ void RouterLookahead::run() {
         const int kmax = stats_on_ ? (int) std::min<int64_t>(k_ + 10, n_expert_) : k_;
         const int ks[3] = {k_, (int) std::min<int64_t>(k_ + 4, n_expert_), kmax};
         const float depth_scale = 1.0f / (float) (1u << dj);
-        if (stats_on_) sm.assign((size_t) (3 * words_), 0);
+        if (stats_on_ && dj == 0) {
+            sm.assign((size_t) (3 * words_), 0);
+            votes.clear();   // (sum of 64 - rank, expert)
+        }
         for (int64_t t = 0; t < nt; ++t) {
             const float* lt = logits.data() + (size_t) (t * n_expert_);
             for (int64_t e = 0; e < n_expert_; ++e) order[(size_t) e] = (int32_t) e;
@@ -694,6 +685,11 @@ void RouterLookahead::run() {
                     const float c = (float) (k_ - j) / (float) k_ * depth_scale;
                     if (it == want.end()) { want.push_back(e); wconf.push_back(c); }
                     else if (scored && c > wconf[(size_t) (it - want.begin())]) wconf[(size_t) (it - want.begin())] = c;
+                    if (stats_on_ && dj == 0) {
+                        auto vit = std::find_if(votes.begin(), votes.end(), [&](const auto& v) { return v.second == (int32_t) e; });
+                        if (vit == votes.end()) votes.emplace_back(64 - j, (int32_t) e);
+                        else vit->first += 64 - j;
+                    }
                 }
                 if (stats_on_ && dj == 0)
                     for (int s = 0; s < 3; ++s)
@@ -701,21 +697,6 @@ void RouterLookahead::run() {
             }
         }
         if (stats_on_ && dj == 0) {
-            // votes: how many tokens put each non-resident expert in their top k_
-            votes.clear();   // (sum of 64 - rank, expert)
-            for (int64_t t = 0; t < nt; ++t) {
-                const float* lt = logits.data() + (size_t) (t * n_expert_);
-                for (int64_t e = 0; e < n_expert_; ++e) order[(size_t) e] = (int32_t) e;
-                std::partial_sort(order.begin(), order.begin() + k_, order.end(),
-                                  [&](int32_t a, int32_t b) { return lt[(size_t) a] > lt[(size_t) b]; });
-                for (int j = 0; j < k_; ++j) {
-                    const int32_t e = order[(size_t) j];
-                    if (host_res != nullptr && host_res[(size_t) ((layer - layer0) * n_expert_ + e)] >= 0) continue;
-                    auto it = std::find_if(votes.begin(), votes.end(), [&](const auto& v) { return v.second == e; });
-                    if (it == votes.end()) votes.emplace_back(64 - j, e);
-                    else it->first += 64 - j;
-                }
-            }
             std::sort(votes.begin(), votes.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
             for (int i = 0; i < kVoteN; ++i)
                 pvote_[(size_t) (layer * kVoteN + i)].store(i < (int) votes.size() ? votes[(size_t) i].second + 1 : 0,
@@ -783,10 +764,7 @@ double FileExpertSource::cached_share(int64_t samples) const {
             const size_t i = (size_t) (3 * layer + r);
             if (role_ptr_[i] == nullptr || role_bytes_[i] == 0) continue;
             const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) expert * role_bytes_[i]);
-            static const uintptr_t pg = [] {
-                const long s = sysconf(_SC_PAGESIZE);
-                return s > 0 ? (uintptr_t) s : (uintptr_t) 4096;
-            }();
+            const uintptr_t pg = (uintptr_t) os_page_size();
             const uintptr_t a = (uintptr_t) p & ~(pg - 1);
             const size_t len = (size_t) ((uintptr_t) p + role_bytes_[i] - a), np = (len + pg - 1) / pg;
             vec.resize(np);
@@ -838,10 +816,13 @@ bool FileExpertSource::copy_blobs(const int32_t* layers, const int32_t* experts,
         const int64_t l = layers[i], e = experts[i];
         if (base_ == nullptr || dst[i] == nullptr || l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) return false;
         const size_t index = (size_t) l * (size_t) n_expert_ + (size_t) e;
-        if (complement_ready_ &&
-            (resident_blob(index) != nullptr || (!override_.empty() && override_[index] != nullptr))) {
-            if (!copy_blob(l, e, dst[i])) return false;
-            continue;
+        if (complement_ready_) {
+            const uint8_t* held = resident_blob(index);
+            if (held == nullptr && !override_.empty()) held = override_[index];
+            if (held != nullptr) {
+                std::memcpy(dst[i], held, (size_t) layer_blob_bytes_[(size_t) l]);
+                continue;
+            }
         }
         fills.push_back({0, l, e, dst[i]});
         bytes += layer_blob_bytes_[(size_t) l];
@@ -876,26 +857,22 @@ const uint8_t* FileExpertSource::mapped_blob(int64_t layer, int64_t expert) cons
 uint64_t FileExpertSource::release(int64_t layer, int64_t expert) {
 #if defined(_WIN32)
     const char* v = std::getenv("STRATA_FILE_RELEASE");
-    const bool enabled = (v != nullptr && std::strcmp(v, "1") == 0);
-    if (!enabled || base_ == nullptr || unmapped_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_)
+    if (v == nullptr || std::strcmp(v, "1") != 0) return 0;
+#endif
+    if (base_ == nullptr || unmapped_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_)
         return 0;
-    static const uint64_t page = [] {
-        SYSTEM_INFO info{};
-        GetSystemInfo(&info);
-        return (uint64_t) info.dwPageSize;
-    }();
-    // These read-only file views are not CUDA-registered. blob() may instead return pinned RAM or an exchange
-    // buffer, so resolve the file spans directly. A shared boundary page stays for the neighboring expert.
+    const uint64_t page = os_page_size();
+    // These read-only file views are not CUDA-registered. Resolve the file spans directly; shared boundary pages stay.
     auto trim = [&](const uint8_t* p, uint64_t bytes) -> uint64_t {
         const uint64_t misalignment = (uintptr_t) p % page;
         const uint64_t skip = misalignment == 0 ? 0 : page - misalignment;
         if (bytes <= skip) return 0;
         const uint64_t whole = (bytes - skip) / page * page;
         if (whole == 0) return 0;
+#if defined(_WIN32)
         SetLastError(ERROR_SUCCESS);
         if (!VirtualUnlock((LPVOID) (p + (size_t) skip), (SIZE_T) whole)) {
             const DWORD error = GetLastError();
-            // VirtualUnlock trims an unlocked range and reports FALSE / ERROR_NOT_LOCKED for that success.
             if (error != ERROR_NOT_LOCKED) {
                 std::fprintf(stderr, "FileExpertSource: cannot trim mapped pages for layer %lld expert %lld "
                                      "(%llu bytes, Windows error %lu)\n",
@@ -905,32 +882,9 @@ uint64_t FileExpertSource::release(int64_t layer, int64_t expert) {
                 return 0;
             }
         }
-        return whole;   // bytes advised, not a measurement of physical RAM reclaimed
-    };
-    if (role_ptr_.empty()) {
-        const uint8_t* p = mapped_blob(layer, expert);
-        return p == nullptr ? 0 : trim(p, layer_blob_bytes_[(size_t) layer]);
-    }
-    uint64_t bytes = 0;
-    for (int r = 0; r < 3; ++r) {
-        const size_t i = (size_t) (3 * layer + r);
-        bytes += trim(role_ptr_[i] + (size_t) ((uint64_t) expert * role_bytes_[i]), role_bytes_[i]);
-    }
-    return bytes;
 #else
-    if (base_ == nullptr || unmapped_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_)
-        return 0;
-    static const uint64_t page = [] {
-        const long s = sysconf(_SC_PAGESIZE);
-        return s > 0 ? (uint64_t) s : (uint64_t) 4096;
-    }();
-    auto trim = [&](const uint8_t* p, uint64_t bytes) -> uint64_t {
-        const uint64_t misalignment = (uintptr_t) p % page;
-        const uint64_t skip = misalignment == 0 ? 0 : page - misalignment;
-        if (bytes <= skip) return 0;
-        const uint64_t whole = (bytes - skip) / page * page;
-        if (whole == 0) return 0;
         if (madvise((void*) (p + (size_t) skip), (size_t) whole, MADV_DONTNEED) != 0) return 0;
+#endif
         return whole;
     };
     if (role_ptr_.empty()) {
@@ -943,6 +897,5 @@ uint64_t FileExpertSource::release(int64_t layer, int64_t expert) {
         bytes += trim(role_ptr_[i] + (size_t) ((uint64_t) expert * role_bytes_[i]), role_bytes_[i]);
     }
     return bytes;
-#endif
 }
 

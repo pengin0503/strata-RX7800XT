@@ -100,6 +100,21 @@ STREAMED_KV_ARMS = {"kv-hot", "kv-cold-q4"}
 COMPUTE_WRAPPER = Path(__file__).with_name("RUN-WITH-GFX1101-COMPUTE-PROFILE.sh")
 LIMIT = 0.006
 
+_LT_LAUNCH_RE = re.compile(
+    r"^prefill gemm: Swift Lt launch warmed=([01]) dtype=(b?f16) "
+    r"T=([1-9]\d*) N=([1-9]\d*) K=([1-9]\d*) solution=(\d+)$",
+    re.M,
+)
+_MIX_S_RE = re.compile(r"mix[-_. ]?s\b|mix[-_. ]?s_", re.I)
+_MIX_S_META_RE = re.compile(r"mix[-_. ]?s\b", re.I)
+_STRATA_MIX_RE = re.compile(r"strata[-_]mix", re.I)
+_PLE_Q8_RE = re.compile(r"ple[-_]q8_0\.gguf$", re.I)
+_PROMPT_SPLIT_RE = re.compile(r"[\s,]+")
+_CARD_RE = re.compile(r"card\d+")
+_GPU_PROFILE_RE = re.compile(r"^GPU profile (\d+) -> (\d+) -> \1", re.M)
+_MALL_CTA_RE = re.compile(r"Swift MALL 128B CTAs: touched=(\d+) all_hits=(\d+) ready=(\d+) invalid=(\d+)")
+_KV_STREAM_RE = re.compile(r"KV streaming: [\d]+ of [\d]+ cells per QSA layer in VRAM")
+
 
 def clean_env():
     return {k: v for k, v in os.environ.items()
@@ -107,7 +122,7 @@ def clean_env():
 
 
 def arm_env(arm, cap_mib=DISPLAY_CAP_MIB):
-    require(cap_mib in VALID_CAP_MIBS,
+    require(not isinstance(cap_mib, bool) and cap_mib in VALID_CAP_MIBS,
             f"invalid VRAM cap: {cap_mib} (expected {DISPLAY_CAP_MIB} display or {HEADLESS_CAP_MIB} headless)")
     flag, a, b, extra = ARMS[arm]
     if flag in PRESENCE_ONLY_FLAGS:
@@ -125,6 +140,13 @@ def arm_env(arm, cap_mib=DISPLAY_CAP_MIB):
                 merged.pop(flag, None)
             else:
                 merged[flag] = value
+        if merged.get("L2_PF_MIB") is not None:
+            try:
+                mall_mib = int(str(merged["L2_PF_MIB"]).strip())
+            except ValueError as exc:
+                raise ValueError(f"invalid STRATA_L2_PF_MIB: {merged['L2_PF_MIB']!r}") from exc
+            require(0 <= mall_mib <= MALL_SAFE_CAP_MIB,
+                    f"STRATA_L2_PF_MIB={mall_mib} exceeds safe MALL cap {MALL_SAFE_CAP_MIB} MiB")
         envs.append({"STRATA_" + k: v for k, v in merged.items() if v is not None})
     return envs
 
@@ -146,8 +168,7 @@ def lt_launches(text, side):
     # A table load alone proves nothing: WMMA, workspace fallback or stale
     # calibration may bypass Lt. Require successful live calls with the same
     # algorithms in both processes. T is the actual token count, not a bucket.
-    found = re.findall(r"^prefill gemm: Swift Lt launch warmed=([01]) dtype=(b?f16) "
-                       r"T=([1-9]\d*) N=([1-9]\d*) K=([1-9]\d*) solution=(\d+)$", text, re.M)
+    found = _LT_LAUNCH_RE.findall(text)
     require(found, "no successful Swift hipBLASLt dispatch: check calibration, device and WMMA overrides")
     if side == "A":
         require(all(w == "0" for w, *_ in found), "baseline used warm cache")
@@ -171,7 +192,7 @@ def validate_assets(a, prompts, arm=None, candidate=None):
         files.append(lt_tuning)
     for f in files:
         require(f.is_file() and f.stat().st_size, f"missing or empty: {f}")
-        require(all(not re.search(r"mix[-_. ]?s\b|mix[-_. ]?s_", str(p), re.I) for p in (f, f.resolve())),
+        require(all(not _MIX_S_RE.search(str(p)) for p in (f, f.resolve())),
                 f"not a Swift asset: {f}")
     if lt_tuning:
         rows = [line.split() for line in lt_tuning.read_text().splitlines()
@@ -184,18 +205,17 @@ def validate_assets(a, prompts, arm=None, candidate=None):
                     and row[1] in ("8192", "4096", "2048", "512") and row[2] == "2048"
                     for row in rows[1:]), "missing calibrated Swift N x 2048 projections")
     require(os.access(a.binary, os.X_OK), "binary is not executable")
-    require(all(not p.name.lower().startswith("strata-mix") for p in (a.binary, a.binary.resolve())),
+    bin_names = (a.binary.name, a.binary.resolve().name)
+    require(not any(_STRATA_MIX_RE.search(name) for name in bin_names),
             "use the native Swift strata executable, not strata-mix")
-    require(not any(re.search(r"strata[-_]mix", name, re.I)
-                    for name in (a.binary.name, a.binary.resolve().name)), "use strata, not strata-mix")
     require(a.native.resolve() != a.ple.resolve(), "need separate native and PLE assets")
     require("swift" in str(a.native).lower(), "use an explicitly Swift-named native path")
-    require(re.search(r"ple[-_]q8_0\.gguf$", a.ple.name, re.I), "expected PLE-Q8_0.gguf")
+    require(_PLE_Q8_RE.search(a.ple.name), "expected PLE-Q8_0.gguf")
     ple = GGUFFile(a.ple)
     require(any(t.name == "per_layer_token_embd.weight" and t.type_id == 8 for t in ple.tensors),
             "not a Q8_0 PLE table")
     target = GGUFFile(a.native)
-    require(not re.search(r"mix[-_. ]?s\b", str(target.metadata.get("general.name", "")), re.I),
+    require(not _MIX_S_META_RE.search(str(target.metadata.get("general.name", ""))),
             "unexpected mix-s metadata")
     target_types = {t.name: t.type_id for t in target.tensors}
     if arm in ("q6k", "q6k-v2", "kquant-all"):
@@ -233,7 +253,7 @@ def validate_assets(a, prompts, arm=None, candidate=None):
 
 
 def read_prompt(path, vocab, max_new, max_context=32768):
-    prompt = [int(s) for s in re.split(r"[\s,]+", path.read_text().strip()) if s]
+    prompt = [int(s) for s in _PROMPT_SPLIT_RE.split(path.read_text().strip()) if s]
     require(len(prompt) >= 2 and min(prompt) >= 0 and max(prompt) < vocab, "bad prompt IDs")
     require(max_new >= 2 and len(prompt) + max_new <= max_context, "invalid generation/context length")
     return prompt
@@ -243,7 +263,7 @@ def validate(a):
     require((a.arm == "lt-warm") == bool(a.lt_tuning), "--lt-tuning is required only for --arm lt-warm")
     require((a.arm == "compute-profile") == bool(a.compute_card),
             "--compute-card is required only for --arm compute-profile")
-    require(not a.compute_card or re.fullmatch(r"card\d+", a.compute_card), "--compute-card must name a DRM card")
+    require(not a.compute_card or _CARD_RE.fullmatch(a.compute_card), "--compute-card must name a DRM card")
     require((a.arm == "nibble-layer") == (a.nibble_layer is not None),
             "--nibble-layer is required only for --arm nibble-layer")
     require(a.nibble_layer is None or 0 <= a.nibble_layer < 40, "--nibble-layer must be 0..39")
@@ -298,7 +318,7 @@ def compute_profile_plan(card):
     p = subprocess.run(["bash", str(COMPUTE_WRAPPER), "--dry-run", "--gpu-profile-only", "--card", card],
                        text=True, capture_output=True, timeout=10)
     require(p.returncode == 0, f"unsafe or unavailable GPU power profile: {p.stderr.strip()}")
-    ids = re.search(r"^GPU profile (\d+) -> (\d+) -> \1", p.stdout, re.M)
+    ids = _GPU_PROFILE_RE.search(p.stdout)
     require(ids and ids[1] != ids[2] and "DPM auto -> manual -> auto" in p.stdout,
             "COMPUTE control must start in auto DPM, not already in COMPUTE")
     return ids.groups()
@@ -321,14 +341,24 @@ def swap_used_kib(meminfo=Path("/proc/meminfo")):
             if len(parts) >= 2:
                 values[parts[0].rstrip(":")] = int(parts[1])
     require("SwapTotal" in values and "SwapFree" in values, "missing SwapTotal/SwapFree in /proc/meminfo")
+    require(values["SwapTotal"] >= 0 and values["SwapFree"] >= 0, "negative SwapTotal/SwapFree in /proc/meminfo")
     return max(0, values["SwapTotal"] - values["SwapFree"])
 
 
 def check_kld_gate(kl_values, limit=LIMIT):
+    require(not isinstance(limit, bool) and isinstance(limit, (int, float))
+            and math.isfinite(limit) and limit >= 0.0,
+            f"invalid KL limit: {limit!r}")
     require(bool(kl_values), "empty quality KL list")
-    require(all(math.isfinite(kl) and 0.0 <= kl <= limit for kl in kl_values),
-            f"KL non-finite or > {limit}")
-    return max(kl_values)
+    numeric_kls = []
+    for kl in kl_values:
+        require(not isinstance(kl, bool) and isinstance(kl, (int, float)),
+                f"non-numeric KL value: {kl!r}")
+        kl_f = float(kl)
+        require(math.isfinite(kl_f) and 0.0 <= kl_f <= limit,
+                f"KL non-finite, negative, or > {limit}")
+        numeric_kls.append(kl_f)
+    return max(numeric_kls)
 
 
 def needle_gate_report(passed, total):
@@ -365,7 +395,7 @@ def parse(text, prompt, count):
     metrics = {}
     for name, n in (("decode", count), ("prefill", len(prompt) - 1)):
         rate = float(match(rf"{name} +{n} tokens in [\d.]+ ms +-> +([\d.]+) tok/s"))
-        require(rate > 0, f"invalid {name} rate")
+        require(math.isfinite(rate) and rate > 0, f"invalid {name} rate")
         metrics[name] = rate
     return ids, metrics
 
@@ -475,18 +505,19 @@ def run(a):
             require(f"Swift mirror layer {a.nibble_layer}: 276 MiB, 256 GGUF round trips" in diagnostic,
                     "Swift one-layer nibble mirror not initialized (requires the optional HIP build)")
         if side == "B" and a.arm == "mall-cold":
-            counters = re.findall(r"Swift MALL 128B CTAs: touched=(\d+) all_hits=(\d+) ready=(\d+) invalid=(\d+)", diagnostic)
+            counters = _MALL_CTA_RE.findall(diagnostic)
             require(counters and any(int(t) > 0 for t, _, _, _ in counters)
                     and all(int(i) == 0 for _, _, _, i in counters),
                     "no successful cold-wait MALL prefetch evidence")
         if a.arm in STREAMED_KV_ARMS:
-            require(re.search(r"KV streaming: [\d]+ of [\d]+ cells per QSA layer in VRAM", diagnostic),
+            require(_KV_STREAM_RE.search(diagnostic),
                     "not a streamed Swift KV run")
         require("upload stream could not be created" not in diagnostic, "PLE stream unavailable")
         ids, metrics = parse(log.read_text(), prompt, count)
         if a.arm == "lt-warm":
             # Pre-resolving descriptors shifts some work into init. Report
             # process wall time as well as the engine's timed token rates.
+            require(math.isfinite(elapsed) and elapsed > 0, "invalid process elapsed seconds")
             metrics["process_seconds"] = elapsed
             keys = lt_launches(diagnostic, side)
             require(report.setdefault("lt_keys", keys) == keys, "Swift hipBLASLt shapes or solutions changed")

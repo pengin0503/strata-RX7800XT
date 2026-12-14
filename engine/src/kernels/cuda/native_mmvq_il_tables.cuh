@@ -233,8 +233,7 @@ constexpr Il1Arch kIl1Arch[] = {
     {89, kIl1Rows_89, sizeof(kIl1Rows_89) / sizeof(Il1Rows)},   // Ada: the RTX 4070 and 4080 agree
 };
 bool il_env_on(const char* name) {
-    const char* v = std::getenv(name);
-    return v == nullptr || v[0] != '0';
+    return mmvq_env_flag(name, true);
 }
 bool il_t1_on() { return il_env_on("STRATA_MMVQ_IL_T1"); }
 bool il_q3k_on() { return il_env_on("STRATA_MMVQ_IL_Q3K"); }
@@ -390,15 +389,15 @@ namespace {
 // sm_80 and newer (measured on sm_86 and sm_120), Volta (sm_70) and Pascal (sm_60, sm_61), each with its own table
 // above; Turing keeps native_mmvq's kernels unless STRATA_SM75_PERF=1 (kIlRows_75)
 // Volta (PR 1401): opt-in with STRATA_SM70_TABLE=1 until the author confirms on a V100 with the final code
-bool sm70_opt_in() { const char* v = std::getenv("STRATA_SM70_TABLE"); return v != nullptr && std::atoi(v) != 0; }
+bool sm70_opt_in() { return mmvq_env_flag("STRATA_SM70_TABLE", false); }
 // Pascal (sm_60, GP100): the same interleaved kernels (bitwise equal to native_mmvq's, mmvq_il_parity), its own table
 // kIlRows_60.  STRATA_SM60_TABLE=0 keeps native_mmvq's kernels on a P100; any other value (or unset) uses the table.
 // STRATA_SM75_IL=0 / 1 forces the table off / on; unset it follows STRATA_SM75_PERF=1 (Turing only)
 bool sm75_il_on(int major, int minor) { return strata::sm75_switch("STRATA_SM75_IL", major, minor); }
-bool sm60_table_on() { const char* v = std::getenv("STRATA_SM60_TABLE"); return v == nullptr || std::atoi(v) != 0; }
+bool sm60_table_on() { return mmvq_env_flag("STRATA_SM60_TABLE", true); }
 // Pascal (sm_61: Tesla P40 / P4, GTX 10 series; native dp4a): the same interleaved kernels (bitwise equal to
 // native_mmvq's, mmvq_il_parity), its own table kIlRows_61.  STRATA_SM61_TABLE=0 keeps native_mmvq's kernels.
-bool sm61_table_on() { const char* v = std::getenv("STRATA_SM61_TABLE"); return v == nullptr || std::atoi(v) != 0; }
+bool sm61_table_on() { return mmvq_env_flag("STRATA_SM61_TABLE", true); }
 bool il_arch_ok() {
     const IlHwInfo hw = il_hw_info();
     if (!hw.valid) return false;

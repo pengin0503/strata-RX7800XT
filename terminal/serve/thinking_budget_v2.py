@@ -37,7 +37,7 @@ import hashlib
 import math
 import re
 import time
-from typing import Any, Sequence
+from typing import Sequence
 
 DEFAULT_MIN_THINK_MAX_TOKENS: int = 32768
 DEFAULT_CLOSE_SEQUENCE: str = "</think>\n"
@@ -258,13 +258,8 @@ def _tokenize_bilingual(text: str) -> list[str]:
     return tokens
 
 
-def estimate_tokens(text: str) -> int:
-    """Fast heuristic token estimator for EN/JA mixed text."""
-    if not text:
-        return 0
-    ja_chars = len(_JA_CHAR_RE.findall(text))
-    non_ja_chars = max(0, len(text) - ja_chars)
-    return max(1, int(math.ceil(ja_chars * 0.75 + non_ja_chars / 3.8)))
+def _is_finite_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 # ---------------------------------------------------------------------------
@@ -284,7 +279,7 @@ class DECSState:
     redundancy_score: float = 0.0
     exploration_cooldown_steps: int = 0
     matched_markers: list[str] = field(default_factory=list)
-    _post_nrp_fingerprints: list[frozenset[str]] = field(default_factory=list)
+    _post_nrp_fingerprints: deque[frozenset[str]] = field(default_factory=lambda: deque(maxlen=4))
 
 
 class DECSRedundancyDetector:
@@ -305,7 +300,6 @@ class DECSRedundancyDetector:
             return False, "empty_chunk"
 
         st = self.state
-        markers = _REDUNDANT_MARKER_RE.findall(chunk_text)
         conclusion_match = _CONCLUSION_ANCHOR_RE.search(chunk_text)
         has_conclusion = conclusion_match is not None
         has_exploration = bool(_EXPLORATION_SIGNAL_RE.search(chunk_text))
@@ -320,48 +314,35 @@ class DECSRedundancyDetector:
             if has_conclusion and not has_exploration:
                 st.nrp_reached = True
                 st.nrp_reached_at_token = think_tokens_used
-                if conclusion_match is not None:
-                    tail = chunk_text[conclusion_match.end() :]
-                    tail_markers = _REDUNDANT_MARKER_RE.findall(tail)
-                    if tail_markers:
-                        st.post_nrp_redundant_markers += len(tail_markers)
-                        st.consecutive_redundant_steps += 1
-                        st.redundancy_score += 1.0 * len(tail_markers)
-                        st.matched_markers.extend(tail_markers)
-                        if len(st.matched_markers) > 128:
-                            del st.matched_markers[:-128]
+                tail_markers = _REDUNDANT_MARKER_RE.findall(chunk_text[conclusion_match.end() :])
+                if tail_markers:
+                    self._record_post_nrp_markers(st, tail_markers)
             else:
                 # Pre-NRP markers are legitimate exploratory steps -> DO NOT penalize.
+                markers = _REDUNDANT_MARKER_RE.findall(chunk_text)
                 if markers:
                     st.pre_nrp_exploratory_markers += len(markers)
                 return False, "pre_nrp_protected"
         else:
             # Post-NRP phase: detect redundant verification markers & semantic loops
+            markers = _REDUNDANT_MARKER_RE.findall(chunk_text)
             if st.exploration_cooldown_steps > 0:
                 st.exploration_cooldown_steps -= 1
                 if not markers:
                     return False, "exploration_cooldown"
 
             if markers:
-                st.post_nrp_redundant_markers += len(markers)
-                st.consecutive_redundant_steps += 1
-                st.redundancy_score += 1.0 * len(markers)
-                st.matched_markers.extend(markers)
-                if len(st.matched_markers) > 128:
-                    del st.matched_markers[:-128]
+                self._record_post_nrp_markers(st, markers)
             else:
                 chunk_fp = frozenset(_tokenize_bilingual(chunk_text))
                 is_sem_repeat = False
-                if len(chunk_fp) >= 4 and st._post_nrp_fingerprints:
-                    for prev_fp in st._post_nrp_fingerprints[-4:]:
+                if len(chunk_fp) >= 4:
+                    for prev_fp in st._post_nrp_fingerprints:
                         union_len = len(chunk_fp | prev_fp)
                         if union_len > 0 and (len(chunk_fp & prev_fp) / union_len) >= 0.55:
                             is_sem_repeat = True
                             break
-                if len(chunk_fp) >= 4:
                     st._post_nrp_fingerprints.append(chunk_fp)
-                    if len(st._post_nrp_fingerprints) > 8:
-                        st._post_nrp_fingerprints.pop(0)
 
                 if is_sem_repeat:
                     st.consecutive_redundant_steps += 1
@@ -385,6 +366,15 @@ class DECSRedundancyDetector:
 
         return False, "decs_continue"
 
+    @staticmethod
+    def _record_post_nrp_markers(st: DECSState, found: list[str]) -> None:
+        st.post_nrp_redundant_markers += len(found)
+        st.consecutive_redundant_steps += 1
+        st.redundancy_score += float(len(found))
+        st.matched_markers.extend(found)
+        if len(st.matched_markers) > 128:
+            del st.matched_markers[:-128]
+
 
 # ---------------------------------------------------------------------------
 # Component 2: EAT (Entropy After </think> / Confidence Early-Exit)
@@ -393,7 +383,7 @@ class DECSRedundancyDetector:
 
 def entropy_from_logprobs(logprobs: Sequence[float]) -> float:
     """Compute Shannon entropy (nats) from a list of top-k token log-probs."""
-    finite = [float(lp) for lp in (logprobs or ()) if isinstance(lp, (int, float)) and not isinstance(lp, bool) and math.isfinite(lp)]
+    finite = [float(lp) for lp in (logprobs or ()) if _is_finite_number(lp)]
     if not finite:
         return 0.0
     max_lp = max(finite)
@@ -411,7 +401,7 @@ def entropy_from_logprobs(logprobs: Sequence[float]) -> float:
 
 def entropy_from_confidence(confidence: float) -> float:
     """Map scalar confidence in [0, 1] to binary Shannon entropy (nats)."""
-    if not isinstance(confidence, (int, float)) or isinstance(confidence, bool) or not math.isfinite(confidence):
+    if not _is_finite_number(confidence):
         return 0.0
     p = min(max(float(confidence), 1e-9), 1.0 - 1e-9)
     return max(0.0, -(p * math.log(p) + (1.0 - p) * math.log(1.0 - p)))
@@ -460,7 +450,7 @@ class EATConvergenceMonitor:
             else:
                 return self.state
 
-        if not isinstance(entropy, (int, float)) or isinstance(entropy, bool) or not math.isfinite(entropy):
+        if not _is_finite_number(entropy):
             return self.state
         h = max(0.0, float(entropy))
         st = self.state
@@ -470,7 +460,7 @@ class EATConvergenceMonitor:
         st._recent_entropies.append(h)
 
         raw_alpha = self.profile.eat_ema_alpha
-        alpha = min(1.0, max(1e-6, float(raw_alpha))) if isinstance(raw_alpha, (int, float)) and not isinstance(raw_alpha, bool) and math.isfinite(raw_alpha) else 0.3
+        alpha = min(1.0, max(1e-6, float(raw_alpha))) if _is_finite_number(raw_alpha) else 0.3
         if st.ema_mean is None:
             st.ema_mean = h
             st.ema_var = 0.0
@@ -798,7 +788,7 @@ class ReasoningSkillMemory:
             procedure=procedure,
             trigger_keywords=tuple(keywords),
             regimes=(regime,),
-            avg_token_savings_ratio=min(max(float(tokens_saved_ratio), 0.0), 0.90) if isinstance(tokens_saved_ratio, (int, float)) and not isinstance(tokens_saved_ratio, bool) and math.isfinite(tokens_saved_ratio) else 0.0,
+            avg_token_savings_ratio=min(max(float(tokens_saved_ratio), 0.0), 0.90) if _is_finite_number(tokens_saved_ratio) else 0.0,
             use_count=1,
             success_count=1,
         )
@@ -954,7 +944,7 @@ class ThinkingBudgetControllerV2:
             )
             if retrieved:
                 raw_top = retrieved[0].score
-                top_score = min(1.0, max(0.0, float(raw_top))) if isinstance(raw_top, (int, float)) and not isinstance(raw_top, bool) and math.isfinite(raw_top) else 0.0
+                top_score = min(1.0, max(0.0, float(raw_top))) if _is_finite_number(raw_top) else 0.0
                 reduction_blend = 1.0 - (1.0 - profile.trs_budget_reduction_factor) * min(1.0, top_score / 0.6)
                 if not math.isfinite(reduction_blend):
                     reduction_blend = 1.0
@@ -1220,11 +1210,15 @@ def simulate_reasoning_trace(
     step_times: list[float] = []
 
     has_trs = len(plan.retrieved_skills) > 0
+    skip_clamped = (
+        min(0.95, float(trs_detour_skip_factor))
+        if has_trs and _is_finite_number(trs_detour_skip_factor) and trs_detour_skip_factor > 0.0
+        else 0.0
+    )
     for chunk in chunks:
         effective_chunk_tokens = max(0, int(chunk.tokens))
-        if has_trs and isinstance(trs_detour_skip_factor, (int, float)) and not isinstance(trs_detour_skip_factor, bool) and math.isfinite(trs_detour_skip_factor) and trs_detour_skip_factor > 0.0 and not chunk.is_critical_step:
-            skip_clamped = min(0.95, float(trs_detour_skip_factor))
-            effective_chunk_tokens = max(1, int(round(effective_chunk_tokens * (1.0 - skip_clamped)))) if effective_chunk_tokens > 0 else 0
+        if skip_clamped > 0.0 and not chunk.is_critical_step and effective_chunk_tokens > 0:
+            effective_chunk_tokens = max(1, int(round(effective_chunk_tokens * (1.0 - skip_clamped))))
 
         used_tokens += effective_chunk_tokens
         if chunk.is_critical_step:

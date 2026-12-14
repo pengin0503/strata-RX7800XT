@@ -585,14 +585,15 @@ std::string sysfs_root() {
 int cpu_numa_node(int cpu) {
     if (cpu < 0 || cpu >= 4096) return -1;
     const char* test_root = std::getenv("STRATA_TEST_SYSFS_ROOT");
-    if (test_root == nullptr || *test_root == '\0') {
+    const bool has_test_root = test_root != nullptr && *test_root != '\0';
+    if (!has_test_root) {
         static const int single_node = [] {
             const int n = numa_cpu_node_count_at("/sys/devices/system/node");
             return n == 1 ? 0 : -1;
         }();
         if (single_node == 0) return 0;
     }
-    const char* root = sysfs_root_cstr();
+    const char* root = has_test_root ? test_root : "/sys";
     char path[512];
     for (int node = 0; node < 64; ++node) {
         const int n = std::snprintf(path, sizeof path, "%s/devices/system/cpu/cpu%d/node%d", root, cpu, node);

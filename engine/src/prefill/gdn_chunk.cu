@@ -56,10 +56,12 @@ constexpr float kSubnormalFlushThresh = 1.17549435e-38f;  // FLT_MIN
 constexpr float kSafeExpMin = -80.0f;
 constexpr float kSafeExpMax = 20.0f;
 
+#if !defined(__HIPCC__)
 // the wmma kernel's dynamic shared memory: 84 KB (opt-in on Volta sm_70)
 constexpr int WMMA_SMEM = (2 * CH * S + S * NS) * (int) sizeof(__half) + S * NS * (int) sizeof(float) +
                           2 * CH * CH * (int) sizeof(__half) + CH * NS * (int) sizeof(float) +
                           CH * NS * (int) sizeof(__half);
+#endif
 
 __device__ __forceinline__ float gdn_sanitize_finite(float x) {
     if (!isfinite(x)) return 0.0f;
@@ -117,7 +119,8 @@ __device__ __forceinline__ float gdn_wave32_inclusive_scan(float val, int lane) 
 __global__ void __launch_bounds__(CH, 8) gdn_chunk_cumsum_kernel(
 #else
 __global__ void __launch_bounds__(CH, 4) gdn_chunk_cumsum_kernel(
-#endiffloat* __restrict__ gcum,
+#endif
+                                                                 float* __restrict__ gcum,
                                                                  const float* __restrict__ gate, int ntok) {
     const int h = blockIdx.y;
     const int tid = threadIdx.x;
@@ -233,7 +236,7 @@ __global__ void __launch_bounds__(kKktThreads, kKktMinBlocks) gdn_chunk_kkt_kern
     if (threadIdx.x < (CH / 2)) {
         const int t = (CH / 2) + threadIdx.x;
         const float g = __ldg(gcum + (base + t) * HV + hh);
-        const float dec = gdn_safe_exp(g - g);
+        const float dec = isfinite(g) ? 1.0f : 0.0f;
         Pp[t * CH + t] = gdn_sanitize_finite(kkt_dot_swizzled(qs, t, ks, t) * dec);
     }
 }
@@ -271,7 +274,8 @@ template <bool NT_STREAM = false>
 __global__ void __launch_bounds__(128, 1) gdn_chunk_fwd_kernel(
 #else
 __global__ void __launch_bounds__(128, 2) gdn_chunk_fwd_kernel(
-#endiffloat* __restrict__ state, float* __restrict__ oc,
+#endif
+                                                               float* __restrict__ state, float* __restrict__ oc,
                                                                const float* __restrict__ h,
                                                                const float* __restrict__ beta,
                                                                const float* __restrict__ gcum,
@@ -337,11 +341,20 @@ __global__ void __launch_bounds__(128, 2) gdn_chunk_fwd_kernel(
                 const float d = gdn_sanitize_finite(
                     wy_tri_fma(As, dlt, t, c, b * (v_t - ex[t][0] * u_t), -1.0f));
                 dlt[t][c] = d;
-                const float o = wy_tri_fma(Ps, dlt, t, c, ex[t][0] * qW_t + Ps[t][t] * d, 1.0f);
-                oc[((base + t) * HV + hh) * S + col] = gdn_sanitize_finite(o * rsqrt_S);
+                // Row t of As is dead after wy_tri_fma; stash qW_t there (0 extra LDS) so all 4 warps compute oc in parallel.
+#if defined(__HIPCC__)
+                asm volatile("" ::: "memory");
+#else
+                __syncwarp(kWarpFullMask);
+#endif
+                As[t][c] = qW_t;
             }
         }
-        STRATA_HIP_LDS_BARRIER();  // the last dlt row is visible for the update
+        STRATA_HIP_LDS_BARRIER();  // all dlt rows and stashed qW_t values are visible
+        for (int t = w; t < CH; t += 4) {
+            const float o = wy_tri_fma(Ps, dlt, t, c, ex[t][0] * As[t][c] + Ps[t][t] * dlt[t][c], 1.0f);
+            oc[((base + t) * HV + hh) * S + col] = gdn_sanitize_finite(o * rsqrt_S);
+        }
         // W_out = exp(sigma) W_in + sum_s k_s exp(sigma - c_s) delta_s^T
 #pragma unroll
         for (int r = 0; r < NS; ++r) W[r] *= sg_exp;
@@ -612,6 +625,7 @@ Ws& ws() {
     return w[dev];
 }
 
+#if !defined(__HIPCC__)
 int gdn_chunk_cc_of(int dev) {
     static int cc[64] = {};
     if (dev < 0 || dev >= 64) return 0;
@@ -626,6 +640,7 @@ int gdn_chunk_cc_of(int dev) {
     return cc[dev];
 }
 
+#if defined(STRATA_EXPERIMENTAL_SM60)
 int gdn_chunk_cc() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
@@ -634,6 +649,8 @@ int gdn_chunk_cc() {
     }
     return gdn_chunk_cc_of(dev);
 }
+#endif
+#endif
 
 }  // namespace
 

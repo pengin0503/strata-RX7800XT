@@ -188,37 +188,25 @@ int check_bits(int64_t T, uint64_t seed) {
 
 // The chunked recurrence against gdn_rec_kh_kernel (other bits: the largest |difference| over the largest |value|, the
 // output and the state after the chunk); a failure above 1e-4 (FP32 sums in another order stay near 1e-6).
-double max_rel(const float* a, const float* b, size_t n) {
-    thread_local std::vector<float> x, y;
-    if (x.size() < n) x.resize(n);
-    if (y.size() < n) y.resize(n);
-    hipStream_t s = default_work_stream();
-    ck(hipMemcpyAsync(x.data(), a, n * 4, hipMemcpyDeviceToHost, s), "copy");
-    ck(hipMemcpyAsync(y.data(), b, n * 4, hipMemcpyDeviceToHost, s), "copy");
-    ck(hipStreamSynchronize(s), "copy sync");
-    double md = 0.0, mv = 0.0;
-    for (size_t i = 0; i < n; ++i) {
-        md = std::max(md, (double) std::fabs(x[i] - y[i]));
-        mv = std::max(mv, (double) std::fabs(x[i]));
-    }
-    return mv > 0.0 ? md / mv : md;
-}
-double max_rel_f64(const float* a, const double* ref, size_t n) {   // max |a - ref| / max |ref|
+template <typename RefT, bool RefIsFirst>
+double max_rel_impl(const float* a, const RefT* b, size_t n) {
     thread_local std::vector<float> x;
-    thread_local std::vector<double> y;
+    thread_local std::vector<RefT> y;
     if (x.size() < n) x.resize(n);
     if (y.size() < n) y.resize(n);
     hipStream_t s = default_work_stream();
-    ck(hipMemcpyAsync(x.data(), a, n * 4, hipMemcpyDeviceToHost, s), "copy");
-    ck(hipMemcpyAsync(y.data(), ref, n * 8, hipMemcpyDeviceToHost, s), "copy");
+    ck(hipMemcpyAsync(x.data(), a, n * sizeof(float), hipMemcpyDeviceToHost, s), "copy");
+    ck(hipMemcpyAsync(y.data(), b, n * sizeof(RefT), hipMemcpyDeviceToHost, s), "copy");
     ck(hipStreamSynchronize(s), "copy sync");
     double md = 0.0, mv = 0.0;
     for (size_t i = 0; i < n; ++i) {
-        md = std::max(md, std::fabs(x[i] - y[i]));
-        mv = std::max(mv, std::fabs(y[i]));
+        md = std::max(md, std::fabs((double) x[i] - (double) y[i]));
+        mv = std::max(mv, std::fabs(RefIsFirst ? (double) x[i] : (double) y[i]));
     }
     return mv > 0.0 ? md / mv : md;
 }
+double max_rel(const float* a, const float* b, size_t n) { return max_rel_impl<float, true>(a, b, n); }
+double max_rel_f64(const float* a, const double* ref, size_t n) { return max_rel_impl<double, false>(a, ref, n); }
 // a recurrence of gdn_rec_chunked's shape (the FP32 chunked pair, the tensor-core scan) on the inputs given
 using RecLaunch = hipError_t (*)(float*, const float*, const float*, const float*, float*, int64_t, hipStream_t);
 int check_variant(const Inputs& in, const char* label, RecLaunch launch, const char* needs) {
@@ -463,48 +451,33 @@ void bench(int64_t T, bool tc_only = false) {
         return ms;
     };
     const int warm = 3, rounds = T >= 16384 ? 10 : 20;
-    std::vector<float> t_rec[kRecCount], t_norm[2];
-    for (int i = 0; !tc_only && i < warm + rounds; ++i) {
-        for (int j = 0; j < kRecCount; ++j) {
-            const Rec v = (Rec) ((i + j) % kRecCount);   // a different variant first in each round
-            const float ms = timed([&] { run_rec(v, state, in, oc); });
-            if (i >= warm) t_rec[v].push_back(ms);
-        }
+    auto run_alt = [&](std::vector<float> (&out)[2], auto&& fn0, auto&& fn1) {
+        for (int i = 0; i < warm + rounds; ++i)
+            for (int j = 0; j < 2; ++j) {
+                const int v = (i + j) % 2;   // a different variant first in each round
+                const float ms = timed([&] { if (v == 0) fn0(); else fn1(); });
+                if (i >= warm) out[v].push_back(ms);
+            }
+    };
+    std::vector<float> t_rec[2], t_norm[2], t_kc[2], t_tc[2];
+    if (!tc_only) {
+        run_alt(t_rec, [&] { run_rec(kBefore, state, in, oc); }, [&] { run_rec(kKeyHead, state, in, oc); });
+        run_alt(t_norm,
+                [&] { gdn_out_norm_old_kernel<<<dim3((unsigned) T, HV), S>>>(in.z, in.gamma, 1e-6f, oc, y16); },
+                [&] { gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S>>>(in.z, in.gamma, 1e-6f, oc, y16); });
     }
-    for (int i = 0; !tc_only && i < warm + rounds; ++i) {
-        for (int j = 0; j < 2; ++j) {
-            const int v = (i + j) % 2;
-            const float ms = timed([&] {
-                if (v == 0) gdn_out_norm_old_kernel<<<dim3((unsigned) T, HV), S>>>(in.z, in.gamma, 1e-6f, oc, y16);
-                else gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S>>>(in.z, in.gamma, 1e-6f, oc, y16);
-            });
-            if (i >= warm) t_norm[v].push_back(ms);
-        }
-    }
-    std::vector<float> t_kc[2];   // gdn_rec_kh_kernel and the chunked recurrence, alternating
     const bool can_chunk = !tc_only && gdn_rec_chunked(state, in.h, in.gate, in.beta, oc, in.T, 0) == hipSuccess &&
                            hipDeviceSynchronize() == hipSuccess;
-    for (int i = 0; can_chunk && i < warm + rounds; ++i)
-        for (int j = 0; j < 2; ++j) {
-            const int v = (i + j) % 2;
-            const float ms = timed([&] {
-                if (v == 0) gdn_rec_kh_kernel<<<HK * NCB, dim3(CB, RG)>>>(state, in.h, in.gate, in.beta, oc, in.T);
-                else ck(gdn_rec_chunked(state, in.h, in.gate, in.beta, oc, in.T, 0), "chunked");
-            });
-            if (i >= warm) t_kc[v].push_back(ms);
-        }
-    std::vector<float> t_tc[2];   // gdn_rec_kh_kernel and the tensor-core scan, alternating
+    if (can_chunk)
+        run_alt(t_kc,
+                [&] { gdn_rec_kh_kernel<<<HK * NCB, dim3(CB, RG)>>>(state, in.h, in.gate, in.beta, oc, in.T); },
+                [&] { ck(gdn_rec_chunked(state, in.h, in.gate, in.beta, oc, in.T, 0), "chunked"); });
     const bool can_tc = gdn_rec_tc(state, in.h, in.gate, in.beta, oc, in.T, 0) == hipSuccess &&
                         hipDeviceSynchronize() == hipSuccess;
-    for (int i = 0; can_tc && i < warm + rounds; ++i)
-        for (int j = 0; j < 2; ++j) {
-            const int v = (i + j) % 2;
-            const float ms = timed([&] {
-                if (v == 0) gdn_rec_kh_kernel<<<HK * NCB, dim3(CB, RG)>>>(state, in.h, in.gate, in.beta, oc, in.T);
-                else ck(gdn_rec_tc(state, in.h, in.gate, in.beta, oc, in.T, 0), "tc");
-            });
-            if (i >= warm) t_tc[v].push_back(ms);
-        }
+    if (can_tc)
+        run_alt(t_tc,
+                [&] { gdn_rec_kh_kernel<<<HK * NCB, dim3(CB, RG)>>>(state, in.h, in.gate, in.beta, oc, in.T); },
+                [&] { ck(gdn_rec_tc(state, in.h, in.gate, in.beta, oc, in.T, 0), "tc"); });
     const float r0 = median(t_rec[kBefore]), r1 = median(t_rec[kKeyHead]), n0 = median(t_norm[0]), n1 = median(t_norm[1]);
     std::printf("  T = %lld tokens, one layer (48 value heads), medians of %d alternating runs:\n", (long long) T, rounds);
     if (tc_only) {

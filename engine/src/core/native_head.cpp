@@ -54,36 +54,19 @@ void ck_cuda(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
-bool parse_env_bool(const char* name) noexcept {
+bool env_nonzero(const char* name) noexcept {
     const char* s = std::getenv(name);
-    if (s == nullptr || s[0] == '\0') return false;
-    if (s[0] == '1' || s[0] == 't' || s[0] == 'T' || s[0] == 'y' || s[0] == 'Y') return true;
-    if ((s[0] == 'o' || s[0] == 'O') && (s[1] == 'n' || s[1] == 'N') && s[2] == '\0') return true;
-    return false;
-}
-
-bool env_head_host() {
-    const char* s = std::getenv("STRATA_HEAD_HOST");
     return s != nullptr && s[0] != '\0' && s[0] != '0';
 }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
-bool env_peer_head_split() {
-    const char* s = std::getenv("STRATA_PEER_HEAD_SPLIT");
-    return s != nullptr && std::atoi(s) != 0;
-}
-bool env_peer_no_p2p() {
-    const char* s = std::getenv("STRATA_PEER_NO_P2P");
+bool env_atoi_nonzero(const char* name) noexcept {
+    const char* s = std::getenv(name);
     return s != nullptr && std::atoi(s) != 0;
 }
 #endif
-bool env_q8_sm60() {
-    const char* s = std::getenv("STRATA_Q8_SM60");
-    return s != nullptr && s[0] != '\0' && s[0] != '0';
-}
-bool env_head_host_off() {
-    const char* s = std::getenv("STRATA_HEAD_HOST_OFF");
-    return s != nullptr && s[0] != '\0' && s[0] != '0';
-}
+bool env_head_host()     { return env_nonzero("STRATA_HEAD_HOST"); }
+bool env_q8_sm60()       { return env_nonzero("STRATA_Q8_SM60"); }
+bool env_head_host_off() { return env_nonzero("STRATA_HEAD_HOST_OFF"); }
 bool env_embed_vram() {
     const char* s = std::getenv("STRATA_EMBED_VRAM");
     return s != nullptr && s[0] == '1';
@@ -115,17 +98,9 @@ bool current_device_spill_allowed() {
 }
 }  // namespace
 
-bool lm_head_nt_stream_enabled() noexcept {
-    return parse_env_bool("STRATA_LM_HEAD_NT_STREAM");
-}
-
-bool lm_head_wave32_opt_enabled() noexcept {
-    return parse_env_bool("STRATA_LM_HEAD_WAVE32_OPT");
-}
-
-bool vhead_bitplane_fast_enabled() noexcept {
-    return parse_env_bool("STRATA_VHEAD_BITPLANE_FAST");
-}
+bool lm_head_nt_stream_enabled() noexcept   { return strata::kernels::lm_head_nt_stream_enabled(); }
+bool lm_head_wave32_opt_enabled() noexcept  { return strata::kernels::lm_head_wave32_opt_enabled(); }
+bool vhead_bitplane_fast_enabled() noexcept { return strata::kernels::vhead_bitplane_fast_enabled(); }
 
 bool NativeHead::should_stream_nt() const noexcept {
     return loaded() && lm_head_nt_stream_enabled() && bytes_ >= kNtStreamThresholdBytes;
@@ -151,28 +126,23 @@ void NativeHead::unload() {
         if (peer_nf_) cudaFree(peer_nf_);
         (void) cudaGetLastError();
     }
-    if (device_ >= 0) {
-        ScopedDev on0(device_);
+    {
+        ScopedDev on0(device_);  // no-op when device_ < 0
         if (ev_in_) cudaEventDestroy((cudaEvent_t) ev_in_);
         if (max_val0_) cudaFree(max_val0_);
         if (max_idx0_) cudaFree(max_idx0_);
         if (max_val1_) cudaFree(max_val1_);
         if (max_idx1_) cudaFree(max_idx1_);
         if (nf1_) cudaFree(nf1_);
-        if (weights_) strata::kernels::native_q6_k_unpack(weights_);
-        if (weights_) strata::kernels::native_q8_0_sm60_release(weights_);
+        if (weights_) {
+            strata::kernels::native_q6_k_unpack(weights_);
+            strata::kernels::native_q8_0_sm60_release(weights_);
+        }
         if (scratch_il_) cudaFree(scratch_il_);
         if (scratch_) cudaFree(scratch_);
         if (host_) cudaFreeHost(host_);   // the mapped-host fallback (weights_ is its device alias)
         else if (weights_) cudaFree(weights_);
-        (void) cudaGetLastError();
-    } else {
-        if (weights_) strata::kernels::native_q6_k_unpack(weights_);
-        if (weights_) strata::kernels::native_q8_0_sm60_release(weights_);
-        if (scratch_il_) cudaFree(scratch_il_);
-        if (scratch_) cudaFree(scratch_);
-        if (host_) cudaFreeHost(host_);
-        else if (weights_) cudaFree(weights_);
+        if (device_ >= 0) (void) cudaGetLastError();
     }
     scratch_il_ = nullptr;
     scratch_ = nullptr;
@@ -225,9 +195,9 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         if (cudaGetDevice(&dev0) != cudaSuccess) { (void) cudaGetLastError(); dev0 = -1; }
         const bool ask_host = env_head_host();
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
-        if (env_peer_head_split() && peer_device >= 0 && peer_device != dev0 && dev0 >= 0 && !ask_host &&
+        if (env_atoi_nonzero("STRATA_PEER_HEAD_SPLIT") && peer_device >= 0 && peer_device != dev0 && dev0 >= 0 && !ask_host &&
             !strata::kernels::native_q6_k_packed_enabled() && !(tensor->type == 8 && env_q8_sm60()) &&
-            n_out >= 2 && !env_peer_no_p2p()) {
+            n_out >= 2 && !env_atoi_nonzero("STRATA_PEER_NO_P2P")) {
             int p01 = 0, p10 = 0;
             cudaDeviceCanAccessPeer(&p01, dev0, peer_device);
             cudaDeviceCanAccessPeer(&p10, peer_device, dev0);
@@ -356,7 +326,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         }
         weights_ = weights;
         host_ = host;
-        { int d = -1; if (cudaGetDevice(&d) == cudaSuccess) device_ = d; }
+        device_ = dev0;
         scratch_ = scratch;
         scratch_il_ = scratch_il;
         bytes_ = bytes;
@@ -770,6 +740,8 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
                 d = nullptr;
                 if (!upload_vram(d)) {
                     (void) cudaGetLastError();
+                    (void) cudaFreeHost(host_);
+                    host_ = nullptr;
                     err = "native embedding: no device alias for the mapped table, and no VRAM to copy it into";
                     return false;
                 }

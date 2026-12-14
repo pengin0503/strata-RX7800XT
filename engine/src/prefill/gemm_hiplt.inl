@@ -212,8 +212,8 @@ bool cached_hip_dev_arch(int device, std::string& arch_base_out, char* arch_raw_
 
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
 inline bool hipblaslt_verbose() {
-    const bool on = std::getenv("STRATA_HIPBLASLT_VERBOSE") != nullptr;
-    return on;
+    const char* v = std::getenv("STRATA_HIPBLASLT_VERBOSE");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
 }
 
 struct HipLtCallKey {

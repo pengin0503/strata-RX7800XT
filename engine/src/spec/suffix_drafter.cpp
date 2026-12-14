@@ -528,75 +528,57 @@ int SuffixDrafter::propose_lookup(int max_k, int32_t* out) {
 }
 
 int SuffixDrafter::propose(int max_k, int32_t* out) {
-    last_source_ = 0;
-    if (out == nullptr || max_k <= 0) { last_match_ = 0; return 0; }
-    int nn = 0;
-    int32_t nb[16];
-    if (digit0_ >= 0 && hist_.size() >= 8) {
-        const size_t w = std::min<size_t>(hist_.size(), static_cast<size_t>(kNumWindow));
-        nn = numeric_progression_draft_span(hist_.data() + (hist_.size() - w), static_cast<int>(w),
-                                            digit0_, std::min(max_k, 16), nb);
-    }
-    const int nl = propose_lookup(max_k, out);
-    if (nn > 0 && nn >= nl) {
-        std::copy(nb, nb + nn, out);
-        last_match_ = max_match_;
-        last_source_ = 2;
-        return nn;
-    }
-    if (nl > 0) last_source_ = 1;
-    // Phase H & Roadmap #11: opt-in lazy ShadowSam (default OFF). Only syncs/queries on demand when trigram match is short or absent.
-    if (shadow_sam_on_ && hist_.size() >= static_cast<size_t>(min_match_ + 1) && !(nl >= max_k && last_match_ >= 12)) {
-        sync_shadow_sam();
-        int32_t sb[kStackToksCap];
-        int sm = 0;
-        const int ns = sam_holder_->sam.propose_after(nullptr, 0, std::min(max_k, kStackToksCap), sb, &sm);
-        if (sm >= min_match_ && ns > 0 && (nl == 0 || sm > last_match_ || (sm == last_match_ && ns > nl))) {
-            std::copy(sb, sb + ns, out);
-            last_match_ = sm;
-            last_source_ = 3;
-            return ns;
-        }
-    }
-    return nl;
+    return propose_after(nullptr, 0, max_k, out);
 }
 
 int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, int32_t* out) {
     last_source_ = 0;
     if (out == nullptr || max_k <= 0) { last_match_ = 0; return 0; }
-    if (extra == nullptr || n_extra <= 0) return propose(max_k, out);
-    // Non-mutating virtual view over hist_ ++ extra[0..n_extra-1]: never resizes or reallocates hist_.
+    const int safe_extra = (extra != nullptr && n_extra > 0) ? n_extra : 0;
     const size_t n0 = hist_.size();
-    const size_t total = n0 + static_cast<size_t>(n_extra);
-    auto tok_at = [this, n0, extra](size_t idx) noexcept -> int32_t {
-        return idx < n0 ? hist_[idx] : extra[idx - n0];
-    };
+    const size_t total = n0 + static_cast<size_t>(safe_extra);
 
     int nn = 0;
     int32_t nb[16];
     if (digit0_ >= 0 && total >= 8) {
         const size_t w = std::min<size_t>(total, static_cast<size_t>(kNumWindow));
-        const size_t start = total - w;
-        int32_t tail[kNumWindow];
-        for (size_t i = 0; i < w; ++i) tail[i] = tok_at(start + i);
-        nn = numeric_progression_draft_span(tail, static_cast<int>(w), digit0_, std::min(max_k, 16), nb);
+        if (safe_extra == 0) {
+            nn = numeric_progression_draft_span(hist_.data() + (n0 - w), static_cast<int>(w),
+                                                digit0_, std::min(max_k, 16), nb);
+        } else {
+            int32_t tail[kNumWindow];
+            const size_t start = total - w;
+            const size_t from_hist = (start < n0) ? (n0 - start) : 0;
+            const size_t from_extra = w - from_hist;
+            if (from_hist > 0) std::memcpy(tail, hist_.data() + start, from_hist * sizeof(int32_t));
+            if (from_extra > 0) std::memcpy(tail + from_hist, extra + (static_cast<size_t>(safe_extra) - from_extra),
+                                            from_extra * sizeof(int32_t));
+            nn = numeric_progression_draft_span(tail, static_cast<int>(w), digit0_, std::min(max_k, 16), nb);
+        }
     }
 
-    last_match_ = 0;
     int nl = 0;
-    if (total >= 4) {
-        const size_t cur = total - 1;
-        Slot scratch;
-        const Slot* s = candidates(tok_at(cur - 3), tok_at(cur - 2), tok_at(cur - 1), tok_at(cur), scratch);
-        if (s != nullptr) {
-            nl = cons_single_ > 0
-                     ? match_consensus(s->pos, s->n, tok_at, cur, min_match_, max_match_, cons_single_, max_k, out, last_match_)
-                     : match_plain(s->pos, s->n, tok_at, cur, min_match_, max_match_, max_k, out, last_match_);
+    if (safe_extra == 0) {
+        nl = propose_lookup(max_k, out);
+    } else {
+        last_match_ = 0;
+        if (total >= 4) {
+            auto tok_at = [this, n0, extra](size_t idx) noexcept -> int32_t {
+                return idx < n0 ? hist_[idx] : extra[idx - n0];
+            };
+            const size_t cur = total - 1;
+            Slot scratch;
+            const Slot* s = candidates(tok_at(cur - 3), tok_at(cur - 2), tok_at(cur - 1), tok_at(cur), scratch);
+            if (s != nullptr) {
+                nl = cons_single_ > 0
+                         ? match_consensus(s->pos, s->n, tok_at, cur, min_match_, max_match_, cons_single_, max_k, out, last_match_)
+                         : match_plain(s->pos, s->n, tok_at, cur, min_match_, max_match_, max_k, out, last_match_);
+            }
         }
     }
 
     if (nn > 0 && nn >= nl) {
-        std::copy(nb, nb + nn, out);
+        std::memcpy(out, nb, static_cast<size_t>(nn) * sizeof(int32_t));
         last_match_ = max_match_;
         last_source_ = 2;
         return nn;
@@ -607,9 +589,10 @@ int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, i
         sync_shadow_sam();
         int32_t sb[kStackToksCap];
         int sm = 0;
-        const int ns = sam_holder_->sam.propose_after(extra, n_extra, std::min(max_k, kStackToksCap), sb, &sm);
+        const int ns = sam_holder_->sam.propose_after(safe_extra > 0 ? extra : nullptr, safe_extra,
+                                                      std::min(max_k, kStackToksCap), sb, &sm);
         if (sm >= min_match_ && ns > 0 && (nl == 0 || sm > last_match_ || (sm == last_match_ && ns > nl))) {
-            std::copy(sb, sb + ns, out);
+            std::memcpy(out, sb, static_cast<size_t>(ns) * sizeof(int32_t));
             last_match_ = sm;
             last_source_ = 3;
             return ns;

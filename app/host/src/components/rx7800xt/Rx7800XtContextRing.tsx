@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type FC,
 } from "react";
 import {
@@ -51,13 +52,77 @@ export interface Rx7800XtContextRingProps {
   onReloadRememberedModel?: (model: RememberedModelRecord) => void;
 }
 
-const TONE_COLORS: Record<string, string> = {
+const TONE_COLORS: Readonly<Record<string, string>> = {
   calm: "var(--st-accent)",
   growing: "var(--st-warn)",
   "near-cap": "var(--st-danger, #dc2626)",
 };
 
-const POPOVER_SELECT_STYLE = {
+const OS_PROFILE_LIST = Object.values(OS_PROFILES);
+
+const WRAP_STYLE: CSSProperties = {
+  position: "relative",
+  display: "inline-flex",
+  alignItems: "center",
+  gap: 6,
+};
+
+const RING_BTN_STYLE: CSSProperties = {
+  display: "inline-flex",
+  alignItems: "center",
+  justifyContent: "center",
+  width: 24,
+  height: 24,
+  padding: 0,
+  border: "none",
+  background: "transparent",
+  color: "var(--st-ink-soft)",
+  cursor: "pointer",
+  borderRadius: "var(--st-r-pill, 9999px)",
+};
+
+const SVG_STYLE: CSSProperties = { transform: "rotate(-90deg)" };
+
+const RING_STROKE_STYLE: CSSProperties = {
+  transition:
+    "stroke-dashoffset var(--st-t-local, 240ms) var(--st-ease-standard, ease), stroke var(--st-t-local, 240ms) var(--st-ease-standard, ease)",
+};
+
+const MIX_BAR_DOCK_STYLE: CSSProperties = {
+  position: "absolute",
+  bottom: "calc(100% + 10px)",
+  right: 0,
+  zIndex: 45,
+  width: "min(680px, calc(100vw - 48px))",
+  borderRadius: "var(--st-r-md, 14px)",
+};
+
+const POPOVER_STYLE: CSSProperties = {
+  position: "absolute",
+  bottom: "calc(100% + 8px)",
+  right: 0,
+  zIndex: 50,
+  width: 272,
+  padding: 14,
+  borderRadius: "var(--st-r-md, 14px)",
+  background: "var(--st-surface)",
+  color: "var(--st-ink)",
+  border: "1px solid var(--st-line)",
+  boxShadow: "var(--st-sh-card, 0 12px 28px rgba(0, 0, 0, 0.18))",
+  fontSize: "var(--st-fs-xs, 12px)",
+  fontFamily: "var(--st-font)",
+  lineHeight: 1.45,
+};
+
+const POPOVER_HEADER_STYLE: CSSProperties = {
+  display: "flex",
+  justifyContent: "space-between",
+  alignItems: "center",
+  marginBottom: 10,
+  fontWeight: 600,
+};
+
+const POPOVER_SELECT_STYLE: CSSProperties = {
   width: "100%",
   marginTop: 4,
   padding: "4px 8px",
@@ -67,7 +132,36 @@ const POPOVER_SELECT_STYLE = {
   color: "var(--st-ink)",
   fontSize: "var(--st-fs-xs, 12px)",
   fontFamily: "var(--st-font)",
-} as const;
+};
+
+const FIELD_LABEL_STYLE: CSSProperties = { display: "block", marginBottom: 8, color: "var(--st-ink-soft)" };
+const FIELD_ROW_STYLE: CSSProperties = { display: "flex", justifyContent: "space-between" };
+const RANGE_STYLE: CSSProperties = { width: "100%", accentColor: "var(--st-accent)" };
+const TABULAR_INK_STYLE: CSSProperties = { color: "var(--st-ink)", fontVariantNumeric: "tabular-nums" };
+const TABULAR_MUTED_STYLE: CSSProperties = { color: "var(--st-ink-muted)", fontVariantNumeric: "tabular-nums" };
+const FOOTER_STYLE: CSSProperties = {
+  display: "flex",
+  justifyContent: "space-between",
+  alignItems: "center",
+  paddingTop: 8,
+  borderTop: "1px solid var(--st-line-soft)",
+};
+const RESET_BTN_BASE: CSSProperties = {
+  padding: "3px 10px",
+  fontSize: 11,
+  fontWeight: 500,
+  borderRadius: "var(--st-r-pill, 9999px)",
+  border: "1px solid var(--st-line)",
+  background: "var(--st-surface-2)",
+  color: "var(--st-ink-soft)",
+};
+
+const finNonNeg = (v: unknown, fallback = 0): number =>
+  typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : fallback;
+const finPos = (v: unknown, fallback: number): number =>
+  typeof v === "number" && Number.isFinite(v) && v > 0 ? v : fallback;
+const clampUnit = (v: unknown, fallback: number): number =>
+  typeof v === "number" && Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : fallback;
 
 /**
  * Silent circular context ring + RX 7800 XT control-bar toggle harmonized
@@ -112,15 +206,14 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
     }
   }, [currentModelPath, currentModelName]);
 
+  const listenDismiss = popoverOpen || (mixBarOpen && !alwaysShowMixBar);
   useEffect(() => {
-    if ((!popoverOpen && !mixBarOpen) || typeof document === "undefined") return;
+    if (!listenDismiss || typeof document === "undefined") return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229 || event.key === "Process") return;
       if (event.key === "Escape") {
         setPopoverOpen(false);
-        if (!alwaysShowMixBar) {
-          setMixBarOpen(false);
-        }
+        if (!alwaysShowMixBar) setMixBarOpen(false);
       }
     };
     const handlePointerDown = (event: MouseEvent) => {
@@ -134,16 +227,14 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
       document.removeEventListener("keydown", handleKeyDown);
       document.removeEventListener("mousedown", handlePointerDown);
     };
-  }, [popoverOpen, mixBarOpen, alwaysShowMixBar]);
+  }, [listenDismiss, alwaysShowMixBar]);
 
   const activeOverrides =
     controlledOverrides !== undefined ? controlledOverrides : localOverrides;
 
   const updateOverrides = useCallback(
     (next: ManualAutoTuneOverrides | null) => {
-      if (controlledOverrides === undefined) {
-        setLocalOverrides(next);
-      }
+      if (controlledOverrides === undefined) setLocalOverrides(next);
       onOverridesChange?.(next);
     },
     [controlledOverrides, onOverridesChange]
@@ -181,11 +272,19 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
     [onReloadRememberedModel]
   );
 
-  const safeUsedTokens = typeof usedTokens === "number" && Number.isFinite(usedTokens) && usedTokens >= 0 ? usedTokens : 0;
-  const safePromptTokens = typeof promptTokens === "number" && Number.isFinite(promptTokens) && promptTokens >= 0 ? promptTokens : 0;
-  const safeCurrentCtx = typeof currentCtx === "number" && Number.isFinite(currentCtx) && currentCtx > 0 ? currentCtx : DEFAULT_INITIAL_CTX;
-  const safeAcceptance = typeof observedAcceptanceRate === "number" && Number.isFinite(observedAcceptanceRate) ? Math.min(1, Math.max(0, observedAcceptanceRate)) : 0.72;
-  const safePreviousEwma = typeof previousEwma === "number" && Number.isFinite(previousEwma) ? Math.min(1, Math.max(0, previousEwma)) : null;
+  const handleToggleMixBar = useCallback(() => {
+    setPopoverOpen(false);
+    setMixBarOpen((prev) => !prev);
+  }, []);
+
+  const safeUsedTokens = finNonNeg(usedTokens);
+  const safePromptTokens = finNonNeg(promptTokens);
+  const safeCurrentCtx = finPos(currentCtx, DEFAULT_INITIAL_CTX);
+  const safeAcceptance = clampUnit(observedAcceptanceRate, 0.72);
+  const safePreviousEwma =
+    typeof previousEwma === "number" && Number.isFinite(previousEwma)
+      ? Math.min(1, Math.max(0, previousEwma))
+      : null;
 
   const baseAutoTune = useMemo(
     () =>
@@ -219,18 +318,26 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
     [safeUsedTokens, effectiveTune]
   );
 
-  const safeRadius = Number.isFinite(ring.radius) && ring.radius > 0 ? ring.radius : 8;
-  const safeCircumference = Number.isFinite(ring.circumference) && ring.circumference > 0 ? ring.circumference : 2 * Math.PI * safeRadius;
-  const safeDashoffset = Number.isFinite(ring.strokeDashoffset) ? Math.min(safeCircumference, Math.max(0, ring.strokeDashoffset)) : safeCircumference;
-  const safePercent = Number.isFinite(ring.percent) ? Math.min(100, Math.max(0, Math.round(ring.percent))) : 0;
-  const safeTemp = Number.isFinite(effectiveTune.temperature) ? effectiveTune.temperature : DESKTOP_TEMPERATURE_SLIDER.min;
-  const safeDraftN = Number.isFinite(effectiveTune.draftN) ? Math.min(6, Math.max(0, Math.round(effectiveTune.draftN))) : 0;
+  const safeRadius = finPos(ring.radius, 8);
+  const safeCircumference = finPos(ring.circumference, 2 * Math.PI * safeRadius);
+  const safeDashoffset = Number.isFinite(ring.strokeDashoffset)
+    ? Math.min(safeCircumference, Math.max(0, ring.strokeDashoffset))
+    : safeCircumference;
+  const safePercent = Number.isFinite(ring.percent)
+    ? Math.min(100, Math.max(0, Math.round(ring.percent)))
+    : 0;
+  const safeTemp = Number.isFinite(effectiveTune.temperature)
+    ? effectiveTune.temperature
+    : DESKTOP_TEMPERATURE_SLIDER.min;
+  const safeDraftN = Number.isFinite(effectiveTune.draftN)
+    ? Math.min(6, Math.max(0, Math.round(effectiveTune.draftN)))
+    : 0;
 
   const strokeColor = TONE_COLORS[ring.tone] ?? TONE_COLORS.calm;
-  const safeMaxCtx = Number.isFinite(effectiveTune.maxCtx) && effectiveTune.maxCtx > 0 ? effectiveTune.maxCtx : DEFAULT_INITIAL_CTX;
-  const safeNCtx = Number.isFinite(effectiveTune.nCtx) && effectiveTune.nCtx > 0 ? effectiveTune.nCtx : DEFAULT_INITIAL_CTX;
-  const safeNBatch = Number.isFinite(effectiveTune.nBatch) && effectiveTune.nBatch >= 0 ? effectiveTune.nBatch : 0;
-  const safeNUbatch = Number.isFinite(effectiveTune.nUbatch) && effectiveTune.nUbatch >= 0 ? effectiveTune.nUbatch : 0;
+  const safeMaxCtx = finPos(effectiveTune.maxCtx, DEFAULT_INITIAL_CTX);
+  const safeNCtx = finPos(effectiveTune.nCtx, DEFAULT_INITIAL_CTX);
+  const safeNBatch = finNonNeg(effectiveTune.nBatch);
+  const safeNUbatch = finNonNeg(effectiveTune.nUbatch);
   const allowedTiers = useMemo(
     () => CONTEXT_TIERS.filter((tier) => tier <= safeMaxCtx),
     [safeMaxCtx]
@@ -239,19 +346,12 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
   const showMixBar = mixBarOpen || alwaysShowMixBar;
 
   return (
-    <div
-      ref={wrapRef}
-      className="strata-composer-context-ring-wrap"
-      style={{ position: "relative", display: "inline-flex", alignItems: "center", gap: 6 }}
-    >
+    <div ref={wrapRef} className="strata-composer-context-ring-wrap" style={WRAP_STYLE}>
       <Rx7800XtMixBarToggleButton
         isOpen={mixBarOpen}
         alwaysShow={alwaysShowMixBar}
         aria-controls={showMixBar ? mixBarId : undefined}
-        onToggle={() => {
-          setPopoverOpen(false);
-          setMixBarOpen((prev) => !prev);
-        }}
+        onToggle={handleToggleMixBar}
       />
 
       <button
@@ -270,27 +370,9 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
           setPopoverOpen((prev) => !prev);
           onInspect?.(effectiveTune);
         }}
-        style={{
-          display: "inline-flex",
-          alignItems: "center",
-          justifyContent: "center",
-          width: 24,
-          height: 24,
-          padding: 0,
-          border: "none",
-          background: "transparent",
-          color: "var(--st-ink-soft)",
-          cursor: "pointer",
-          borderRadius: "var(--st-r-pill, 9999px)",
-        }}
+        style={RING_BTN_STYLE}
       >
-        <svg
-          width="20"
-          height="20"
-          viewBox="0 0 20 20"
-          aria-hidden="true"
-          style={{ transform: "rotate(-90deg)" }}
-        >
+        <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true" style={SVG_STYLE}>
           <circle
             cx="10"
             cy="10"
@@ -310,24 +392,13 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
             strokeLinecap="round"
             strokeDasharray={safeCircumference}
             strokeDashoffset={safeDashoffset}
-            style={{ transition: "stroke-dashoffset var(--st-t-local, 240ms) var(--st-ease-standard, ease), stroke var(--st-t-local, 240ms) var(--st-ease-standard, ease)" }}
+            style={RING_STROKE_STYLE}
           />
         </svg>
       </button>
 
       {showMixBar && (
-        <div
-          id={mixBarId}
-          data-testid="rx7800xt-mix-bar-dock"
-          style={{
-            position: "absolute",
-            bottom: "calc(100% + 10px)",
-            right: 0,
-            zIndex: 45,
-            width: "min(680px, calc(100vw - 48px))",
-            borderRadius: "var(--st-r-md, 14px)",
-          }}
-        >
+        <div id={mixBarId} data-testid="rx7800xt-mix-bar-dock" style={MIX_BAR_DOCK_STYLE}>
           <Rx7800XtMixDesktopBar
             osProfile={osProfile}
             isOpen={mixBarOpen}
@@ -348,46 +419,23 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
           aria-modal="false"
           aria-label="RX 7800 XT Auto-Tune Inspector"
           data-testid="rx7800xt-context-popover"
-          style={{
-            position: "absolute",
-            bottom: "calc(100% + 8px)",
-            right: 0,
-            zIndex: 50,
-            width: 272,
-            padding: 14,
-            borderRadius: "var(--st-r-md, 14px)",
-            background: "var(--st-surface)",
-            color: "var(--st-ink)",
-            border: "1px solid var(--st-line)",
-            boxShadow: "var(--st-sh-card, 0 12px 28px rgba(0, 0, 0, 0.18))",
-            fontSize: "var(--st-fs-xs, 12px)",
-            fontFamily: "var(--st-font)",
-            lineHeight: 1.45,
-          }}
+          style={POPOVER_STYLE}
         >
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              marginBottom: 10,
-              fontWeight: 600,
-            }}
-          >
+          <div style={POPOVER_HEADER_STYLE}>
             <span>
               {effectiveTune.isOverridden
                 ? "Manual Override"
                 : `Auto (${effectiveTune.intentLabel})`}
             </span>
-            <span style={{ color: "var(--st-ink-muted)", fontVariantNumeric: "tabular-nums" }}>
+            <span style={TABULAR_MUTED_STYLE}>
               {safePercent}% · {ring.tierLabel}
             </span>
           </div>
 
-          <label style={{ display: "block", marginBottom: 8, color: "var(--st-ink-soft)" }}>
-            <div style={{ display: "flex", justifyContent: "space-between" }}>
+          <label style={FIELD_LABEL_STYLE}>
+            <div style={FIELD_ROW_STYLE}>
               <span>Temperature</span>
-              <span style={{ color: "var(--st-ink)", fontVariantNumeric: "tabular-nums" }}>{safeTemp.toFixed(2)}</span>
+              <span style={TABULAR_INK_STYLE}>{safeTemp.toFixed(2)}</span>
             </div>
             <input
               type="range"
@@ -398,26 +446,20 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
               onChange={(e) => {
                 const v = Number(e.target.value);
                 if (!Number.isFinite(v)) return;
-                updateOverrides({
-                  ...activeOverrides,
-                  temperature: v,
-                });
+                updateOverrides({ ...activeOverrides, temperature: v });
               }}
-              style={{ width: "100%", accentColor: "var(--st-accent)" }}
+              style={RANGE_STYLE}
             />
           </label>
 
-          <label style={{ display: "block", marginBottom: 8, color: "var(--st-ink-soft)" }}>
+          <label style={FIELD_LABEL_STYLE}>
             <div>Context Window (0-SSD)</div>
             <select
               value={safeNCtx}
               onChange={(e) => {
                 const v = Number(e.target.value);
                 if (!Number.isFinite(v) || v <= 0) return;
-                updateOverrides({
-                  ...activeOverrides,
-                  nCtx: v,
-                });
+                updateOverrides({ ...activeOverrides, nCtx: v });
               }}
               style={POPOVER_SELECT_STYLE}
             >
@@ -429,10 +471,10 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
             </select>
           </label>
 
-          <label style={{ display: "block", marginBottom: 8, color: "var(--st-ink-soft)" }}>
-            <div style={{ display: "flex", justifyContent: "space-between" }}>
+          <label style={FIELD_LABEL_STYLE}>
+            <div style={FIELD_ROW_STYLE}>
               <span>MTP Draft n</span>
-              <span style={{ color: "var(--st-ink)", fontVariantNumeric: "tabular-nums" }}>{safeDraftN}</span>
+              <span style={TABULAR_INK_STYLE}>{safeDraftN}</span>
             </div>
             <input
               type="range"
@@ -443,28 +485,22 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
               onChange={(e) => {
                 const v = Number(e.target.value);
                 if (!Number.isFinite(v)) return;
-                updateOverrides({
-                  ...activeOverrides,
-                  draftN: v,
-                });
+                updateOverrides({ ...activeOverrides, draftN: v });
               }}
-              style={{ width: "100%", accentColor: "var(--st-accent)" }}
+              style={RANGE_STYLE}
             />
           </label>
 
-          <label style={{ display: "block", marginBottom: 10, color: "var(--st-ink-soft)" }}>
+          <label style={{ ...FIELD_LABEL_STYLE, marginBottom: 10 }}>
             <div>OS VRAM Profile</div>
             <select
               value={effectiveTune.osProfile}
               onChange={(e) =>
-                updateOverrides({
-                  ...activeOverrides,
-                  osProfile: e.target.value as OsProfileId,
-                })
+                updateOverrides({ ...activeOverrides, osProfile: e.target.value as OsProfileId })
               }
               style={POPOVER_SELECT_STYLE}
             >
-              {Object.values(OS_PROFILES).map((p) => (
+              {OS_PROFILE_LIST.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.label} ({p.vramBudgetMib} MiB)
                 </option>
@@ -472,8 +508,8 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
             </select>
           </label>
 
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", paddingTop: 8, borderTop: "1px solid var(--st-line-soft)" }}>
-            <span style={{ color: "var(--st-ink-muted)", fontVariantNumeric: "tabular-nums" }}>
+          <div style={FOOTER_STYLE}>
+            <span style={TABULAR_MUTED_STYLE}>
               Batch {safeNBatch}/{safeNUbatch} · 0-SSD
             </span>
             <button
@@ -481,13 +517,7 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
               onClick={() => updateOverrides(null)}
               disabled={!effectiveTune.isOverridden}
               style={{
-                padding: "3px 10px",
-                fontSize: 11,
-                fontWeight: 500,
-                borderRadius: "var(--st-r-pill, 9999px)",
-                border: "1px solid var(--st-line)",
-                background: "var(--st-surface-2)",
-                color: "var(--st-ink-soft)",
+                ...RESET_BTN_BASE,
                 cursor: effectiveTune.isOverridden ? "pointer" : "default",
                 opacity: effectiveTune.isOverridden ? 1 : 0.45,
               }}

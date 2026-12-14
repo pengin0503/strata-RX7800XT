@@ -14,6 +14,46 @@
 
 namespace strata::q4lite::cpu {
 
+namespace {
+inline void prefetch_read(const void* p) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(p, 0, 1);
+#elif defined(_M_X64) || defined(_M_IX86)
+    _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T1);
+#else
+    (void) p;
+#endif
+}
+
+void matvec_rows(int code, const uint8_t* W, int n_rows, int K, const float* x, bool q8, float* y, const uint8_t* e8p) {
+    if (n_rows <= 0 || K <= 0) return;
+    if (code == 7 && !e8p) e8p = e8p_table();
+    const size_t row_stride = static_cast<size_t>(K / 256) * static_cast<size_t>(sb_bytes(code));
+    if (q8) {
+        alignas(64) Q8Block xq_stack[128];   // zero heap alloc for K <= 8192
+        Q8Block* xq_ptr = xq_stack;
+        const size_t nb = static_cast<size_t>(K / 64);
+        if (nb > 128) {
+            static thread_local std::vector<Q8Block> xq_heap;
+            xq_heap.resize(nb);
+            xq_ptr = xq_heap.data();
+        }
+        quant_q8(x, xq_ptr, K);
+        for (int r = 0; r < n_rows; ++r) {
+            const uint8_t* row = W + static_cast<size_t>(r) * row_stride;
+            if (r + 1 < n_rows) prefetch_read(row + row_stride);
+            y[r] = dot_row_q8(code, row, K, xq_ptr, e8p);
+        }
+    } else {
+        for (int r = 0; r < n_rows; ++r) {
+            const uint8_t* row = W + static_cast<size_t>(r) * row_stride;
+            if (r + 1 < n_rows) prefetch_read(row + row_stride);
+            y[r] = dot_row(code, row, K, x, e8p);
+        }
+    }
+}
+}  // namespace
+
 float half_to_float(uint16_t h) {
 #if defined(__F16C__)
     return _cvtsh_ss(h);
@@ -55,11 +95,15 @@ void sb_decode_raw(int code, const uint8_t* blk, int32_t q[256], float eff[4], c
     const uint8_t* pl = blk + 6;
     switch (code) {
     case 1:
-        for (int i = 0; i < 256; ++i) {
-            int b = pl[i / 5];
-            for (int k = i % 5; k > 0; --k) b /= 3;
-            q[i] = (b % 3) - 1;
+        for (int g = 0; g < 51; ++g) {
+            int b = pl[g];
+            q[5 * g + 0] = (b % 3) - 1; b /= 3;
+            q[5 * g + 1] = (b % 3) - 1; b /= 3;
+            q[5 * g + 2] = (b % 3) - 1; b /= 3;
+            q[5 * g + 3] = (b % 3) - 1; b /= 3;
+            q[5 * g + 4] = (b % 3) - 1;
         }
+        q[255] = (pl[51] % 3) - 1;
         break;
     case 2:
         for (int i = 0; i < 64; ++i) {
@@ -131,6 +175,7 @@ void sb_decode_raw(int code, const uint8_t* blk, int32_t q[256], float eff[4], c
 }
 
 void decode_row(int code, const uint8_t* row, int K, float* w, const uint8_t* e8p) {
+    if (code == 7 && !e8p) e8p = e8p_table();
     const int sbb = sb_bytes(code);
     const float half = sk_half(code);
     for (int sb = 0; sb < K / 256; ++sb) {
@@ -154,14 +199,15 @@ void decode_row(int code, const uint8_t* row, int K, float* w, const uint8_t* e8
 }
 
 float dot_row(int code, const uint8_t* row, int K, const float* x, const uint8_t* e8p) {
+    if (code == 7 && !e8p) e8p = e8p_table();
     const int sbb = sb_bytes(code);
     const float half = sk_half(code);
     alignas(64) float lane[32] = {};
     const int n_sb = K / 256;
     for (int sb = 0; sb < n_sb; ++sb) {
         if (sb + 1 < n_sb) {
-            __builtin_prefetch(row + static_cast<size_t>(sb + 1) * sbb, 0, 1);
-            __builtin_prefetch(x + (sb + 1) * 256, 0, 1);
+            prefetch_read(row + static_cast<size_t>(sb + 1) * sbb);
+            prefetch_read(x + (sb + 1) * 256);
         }
         alignas(64) int32_t q[256];
         float eff[4];
@@ -181,6 +227,7 @@ float dot_row(int code, const uint8_t* row, int K, const float* x, const uint8_t
 }
 
 float dot_row_q8(int code, const uint8_t* row, int K, const Q8Block* xq, const uint8_t* e8p) {
+    if (code == 7 && !e8p) e8p = e8p_table();
     const int sbb = sb_bytes(code);
     const float half = sk_half(code);
     const bool sgn = code_signed(code);
@@ -188,8 +235,8 @@ float dot_row_q8(int code, const uint8_t* row, int K, const Q8Block* xq, const u
     const int n_sb = K / 256;
     for (int sb = 0; sb < n_sb; ++sb) {
         if (sb + 1 < n_sb) {
-            __builtin_prefetch(row + static_cast<size_t>(sb + 1) * sbb, 0, 1);
-            __builtin_prefetch(xq + (sb + 1) * 4, 0, 1);
+            prefetch_read(row + static_cast<size_t>(sb + 1) * sbb);
+            prefetch_read(xq + (sb + 1) * 4);
         }
         alignas(64) int32_t q[256];
         float eff[4];
@@ -199,15 +246,17 @@ float dot_row_q8(int code, const uint8_t* row, int K, const Q8Block* xq, const u
         for (int g = 0; g < 4; ++g) {
             const Q8Block& xb = xq[sb * 4 + g];
             const int32_t* qg = q + g * 64;
+            const __m128i b0 = _mm512_cvtepi32_epi8(_mm512_load_si512(reinterpret_cast<const __m512i*>(qg + 0)));
+            const __m128i b1 = _mm512_cvtepi32_epi8(_mm512_load_si512(reinterpret_cast<const __m512i*>(qg + 16)));
+            const __m128i b2 = _mm512_cvtepi32_epi8(_mm512_load_si512(reinterpret_cast<const __m512i*>(qg + 32)));
+            const __m128i b3 = _mm512_cvtepi32_epi8(_mm512_load_si512(reinterpret_cast<const __m512i*>(qg + 48)));
             alignas(64) int32_t isum8[8];
             if (!sgn) {
                 // Unsigned codes 2..6: q in [0..63] fits in uint8_t, xb.qs is int8_t -> single Zen 5 AVX-512 VNNI vpdpbusd.
-                alignas(64) uint8_t wb[64];
-                _mm_store_si128(reinterpret_cast<__m128i*>(wb + 0), _mm512_cvtepi32_epi8(_mm512_load_si512(reinterpret_cast<const __m512i*>(qg + 0))));
-                _mm_store_si128(reinterpret_cast<__m128i*>(wb + 16), _mm512_cvtepi32_epi8(_mm512_load_si512(reinterpret_cast<const __m512i*>(qg + 16))));
-                _mm_store_si128(reinterpret_cast<__m128i*>(wb + 32), _mm512_cvtepi32_epi8(_mm512_load_si512(reinterpret_cast<const __m512i*>(qg + 32))));
-                _mm_store_si128(reinterpret_cast<__m128i*>(wb + 48), _mm512_cvtepi32_epi8(_mm512_load_si512(reinterpret_cast<const __m512i*>(qg + 48))));
-                const __m512i vw = _mm512_load_si512(reinterpret_cast<const __m512i*>(wb));
+                __m512i vw = _mm512_castsi128_si512(b0);
+                vw = _mm512_inserti32x4(vw, b1, 1);
+                vw = _mm512_inserti32x4(vw, b2, 2);
+                vw = _mm512_inserti32x4(vw, b3, 3);
                 const __m512i vx = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(xb.qs));
                 const __m512i p16 = _mm512_dpbusd_epi32(vzero, vw, vx);
                 alignas(64) int32_t p[16];
@@ -215,14 +264,11 @@ float dot_row_q8(int code, const uint8_t* row, int K, const Q8Block* xq, const u
                 for (int k = 0; k < 8; ++k) isum8[k] = p[2 * k] + p[2 * k + 1];
             } else {
                 // Signed codes 1, 7, 8: q in [-128..127], xb.qs in [-127..127] -> exact int16->int32 madd (zero overflow).
-                alignas(64) int8_t wb[64];
-                _mm_store_si128(reinterpret_cast<__m128i*>(wb + 0), _mm512_cvtepi32_epi8(_mm512_load_si512(reinterpret_cast<const __m512i*>(qg + 0))));
-                _mm_store_si128(reinterpret_cast<__m128i*>(wb + 16), _mm512_cvtepi32_epi8(_mm512_load_si512(reinterpret_cast<const __m512i*>(qg + 16))));
-                _mm_store_si128(reinterpret_cast<__m128i*>(wb + 32), _mm512_cvtepi32_epi8(_mm512_load_si512(reinterpret_cast<const __m512i*>(qg + 32))));
-                _mm_store_si128(reinterpret_cast<__m128i*>(wb + 48), _mm512_cvtepi32_epi8(_mm512_load_si512(reinterpret_cast<const __m512i*>(qg + 48))));
-                const __m512i w0 = _mm512_cvtepi8_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(wb + 0)));
+                const __m256i wb0 = _mm256_inserti128_si256(_mm256_castsi128_si256(b0), b1, 1);
+                const __m256i wb1 = _mm256_inserti128_si256(_mm256_castsi128_si256(b2), b3, 1);
+                const __m512i w0 = _mm512_cvtepi8_epi16(wb0);
                 const __m512i x0 = _mm512_cvtepi8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb.qs + 0)));
-                const __m512i w1 = _mm512_cvtepi8_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(wb + 32)));
+                const __m512i w1 = _mm512_cvtepi8_epi16(wb1);
                 const __m512i x1 = _mm512_cvtepi8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb.qs + 32)));
                 const __m512i m0 = _mm512_madd_epi16(w0, x0);
                 const __m512i m1 = _mm512_madd_epi16(w1, x1);
@@ -370,29 +416,12 @@ void fwht128(const float* x, float* y, int K) {
 }
 
 void expert_gu(const ExpertSlab& e, int D, int I, const float* x_rot, bool q8, float* gu, const uint8_t* e8p) {
-    const int sbb = sb_bytes(e.gu_code);
-    const uint8_t* W = e.body + 2 * I;
-    const size_t row_stride = static_cast<size_t>(D / 256) * sbb;
-    alignas(64) Q8Block xq_stack[128];   // zero heap alloc for D <= 8192
-    Q8Block* xq_ptr = xq_stack;
-    if (q8) {
-        const size_t nb = static_cast<size_t>(D / 64);
-        if (nb > 128) {
-            static thread_local std::vector<Q8Block> xq_heap;
-            xq_heap.resize(nb);
-            xq_ptr = xq_heap.data();
-        }
-        quant_q8(x_rot, xq_ptr, D);
-    }
-    const int n_rows = 2 * I;
-    for (int r = 0; r < n_rows; ++r) {
-        const uint8_t* row = W + static_cast<size_t>(r) * row_stride;
-        if (r + 1 < n_rows) __builtin_prefetch(row + row_stride, 0, 1);
-        gu[r] = q8 ? dot_row_q8(e.gu_code, row, D, xq_ptr, e8p) : dot_row(e.gu_code, row, D, x_rot, e8p);
-    }
+    if (D <= 0 || I <= 0) return;
+    matvec_rows(e.gu_code, e.body + 2 * I, 2 * I, D, x_rot, q8, gu, e8p);
 }
 
 void expert_act(const ExpertSlab& e, int I, const float* gu, float lim, bool post_silu, float* act) {
+    if (I <= 0) return;
     const int ps = post_silu ? 1 : 0;
     for (int i = 0; i < I; ++i) {
         const uint16_t h = static_cast<uint16_t>(e.body[2 * i] | (e.body[2 * i + 1] << 8));
@@ -402,28 +431,12 @@ void expert_act(const ExpertSlab& e, int I, const float* gu, float lim, bool pos
 }
 
 void expert_dn(const ExpertSlab& e, int D, int I, const float* act, bool q8, float* ye, const uint8_t* e8p) {
-    const int sbb = sb_bytes(e.dn_code);
-    const uint8_t* W = e.body + e.dn_off;
-    const size_t row_stride = static_cast<size_t>(I / 256) * sbb;
-    alignas(64) Q8Block aq_stack[128];   // zero heap alloc for I <= 8192
-    Q8Block* aq_ptr = aq_stack;
-    if (q8) {
-        const size_t nb = static_cast<size_t>(I / 64);
-        if (nb > 128) {
-            static thread_local std::vector<Q8Block> aq_heap;
-            aq_heap.resize(nb);
-            aq_ptr = aq_heap.data();
-        }
-        quant_q8(act, aq_ptr, I);
-    }
-    for (int r = 0; r < D; ++r) {
-        const uint8_t* row = W + static_cast<size_t>(r) * row_stride;
-        if (r + 1 < D) __builtin_prefetch(row + row_stride, 0, 1);
-        ye[r] = q8 ? dot_row_q8(e.dn_code, row, I, aq_ptr, e8p) : dot_row(e.dn_code, row, I, act, e8p);
-    }
+    if (D <= 0 || I <= 0) return;
+    matvec_rows(e.dn_code, e.body + e.dn_off, D, I, act, q8, ye, e8p);
 }
 
 void expert_forward(const ExpertSlab& e, int D, int I, const float* x_rot, float lim, bool post_silu, bool q8, float* ye, const uint8_t* e8p) {
+    if (D <= 0 || I <= 0) return;
     alignas(64) float gu_stack[8192];
     alignas(64) float act_stack[4096];
     float* gu_ptr = gu_stack;

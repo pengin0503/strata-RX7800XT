@@ -18,6 +18,8 @@ from pathlib import Path
 from strata_control import profiles
 
 ROOT = Path(__file__).resolve().parents[1]
+_RE_REQUIRED_SUBCMD = re.compile(r"required: \w+_command$")
+_RE_JOB_ID = re.compile(r"[0-9a-f]{8,64}")
 
 
 def _reject_json_constant(val: str):
@@ -37,7 +39,8 @@ def _preserve_rocm_env(env: dict[str, str]) -> dict[str, str]:
         rocm_root = "/opt/rocm"
     if not rocm_root:
         return env
-    extras = [str(Path(rocm_root) / sub) for sub in ("lib", "lib64") if (Path(rocm_root) / sub).is_dir()]
+    base = Path(rocm_root)
+    extras = [str(p) for sub in ("lib", "lib64") if (p := base / sub).is_dir()]
     if not extras:
         return env
     existing = [p for p in (env.get("LD_LIBRARY_PATH") or "").split(os.pathsep) if p]
@@ -64,15 +67,22 @@ def _kill_proc_group(proc: subprocess.Popen) -> None:
             except subprocess.TimeoutExpired:
                 continue
     else:
-        try:
-            proc.terminate()
-            proc.wait(timeout=2.0)
-            return
-        except (OSError, subprocess.TimeoutExpired):
+        if proc.poll() is None:
             try:
-                proc.kill()
-            except OSError:
+                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                               capture_output=True, stdin=subprocess.DEVNULL, timeout=15)
+            except (OSError, subprocess.TimeoutExpired):
                 pass
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+                return
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
     try:
         proc.wait(timeout=2.0)
     except (OSError, subprocess.TimeoutExpired):
@@ -103,10 +113,10 @@ class _StrataParser(argparse.ArgumentParser):
     usage error that names an internal word ("the following arguments are required: components_command"). The exit code stays 2."""
 
     def error(self, message: str):
-        if re.search(r"required: \w+_command$", message) and self._subcommand_lines():
+        if _RE_REQUIRED_SUBCMD.search(message) and (sub_lines := self._subcommand_lines()):
             print(f"{self.prog} needs one of these:")
-            print("\n".join(self._subcommand_lines()))
-            print(f"Add --help to one of them to see what it takes, for example: {self.prog} {self._subcommand_lines()[0].split()[0]} --help")
+            print("\n".join(sub_lines))
+            print(f"Add --help to one of them to see what it takes, for example: {self.prog} {sub_lines[0].split()[0]} --help")
             raise SystemExit(2)
         super().error(message)
 
@@ -2142,7 +2152,7 @@ def _workload_of(job: dict) -> dict:
 
 
 def _load_job(store_root: Path, job_id: str) -> dict | None:
-    if not re.fullmatch(r"[0-9a-f]{8,64}", str(job_id or "")):
+    if not _RE_JOB_ID.fullmatch(str(job_id or "")):
         return None
     path = Path(store_root) / job_id / "job.json"
     if not path.exists():

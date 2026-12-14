@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 
 #if !defined(_WIN32)
 #include <fcntl.h>
@@ -48,9 +49,10 @@ bool pread_exact(int fd, void* dst, size_t bytes, uint64_t abs_offset) noexcept 
 void advise_hugepage_buffer(void* ptr, size_t bytes) noexcept {
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
     constexpr size_t kHugeThresh = 2ULL << 20;
-    if (ptr == nullptr || bytes < kHugeThresh) return;
-    const uintptr_t p0 = (reinterpret_cast<uintptr_t>(ptr) + 4095u) & ~uintptr_t{4095u};
-    const uintptr_t p1 = (reinterpret_cast<uintptr_t>(ptr) + bytes) & ~uintptr_t{4095u};
+    const uintptr_t base = reinterpret_cast<uintptr_t>(ptr);
+    if (ptr == nullptr || bytes < kHugeThresh || bytes > (std::numeric_limits<uintptr_t>::max)() - base) return;
+    const uintptr_t p0 = (base + 4095u) & ~uintptr_t{4095u};
+    const uintptr_t p1 = (base + bytes) & ~uintptr_t{4095u};
     if (p1 > p0) {
         (void) ::madvise(reinterpret_cast<void*>(p0), static_cast<size_t>(p1 - p0), MADV_HUGEPAGE);
     }
@@ -98,45 +100,40 @@ bool StrataFileReader::is_vision_shard() const {
 
 bool StrataFileReader::open(const std::string& path, std::string& err) {
     close();
+    auto fail = [&](std::string msg) -> bool {
+        err = std::move(msg);
+        close();
+        return false;
+    };
+
     uint8_t frame[STRATA_PAGE_SIZE];
 #if !defined(_WIN32)
     // Strictly read-only NVMe open (0 B SSD writes, FD_CLOEXEC).
     int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        err = "Failed to open .strata file: " + path;
-        return false;
-    }
+    if (fd < 0) return fail("Failed to open .strata file: " + path);
 #if defined(POSIX_FADV_SEQUENTIAL)
     (void) ::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
 #endif
     struct stat st {};
     if (::fstat(fd, &st) != 0 || st.st_size < 0) {
         ::close(fd);
-        err = "Failed to stat .strata file: " + path;
-        return false;
+        return fail("Failed to stat .strata file: " + path);
     }
     file_size_ = static_cast<uint64_t>(st.st_size);
     if (!pread_exact(fd, frame, STRATA_PAGE_SIZE, 0)) {
         ::close(fd);
-        err = "Short read on .strata 4 KiB header frame";
-        return false;
+        return fail("Short read on .strata 4 KiB header frame");
     }
     fp_ = ::fdopen(fd, "rb");
     if (!fp_) {
         ::close(fd);
-        err = "Failed to wrap .strata file descriptor: " + path;
-        return false;
+        return fail("Failed to wrap .strata file descriptor: " + path);
     }
 #else
     fp_ = std::fopen(path.c_str(), "rb");
-    if (!fp_) {
-        err = "Failed to open .strata file: " + path;
-        return false;
-    }
+    if (!fp_) return fail("Failed to open .strata file: " + path);
     if (std::fread(frame, 1, STRATA_PAGE_SIZE, fp_) != STRATA_PAGE_SIZE) {
-        err = "Short read on .strata 4 KiB header frame";
-        close();
-        return false;
+        return fail("Short read on .strata 4 KiB header frame");
     }
     file_size_ = strata_file_size(fp_);
 #endif
@@ -152,75 +149,43 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
         return false;
     }
     if (!s0.empty()) {
-        // A 16 KiB-layout Section 0 (Ling-3.2-Air) is the manifest's zstd frame followed by a skippable alignment frame
-        // (magic 0x184D2A50..5F) that pads it to the page.  Decode only the first frame: the trailing one carries no data and
-        // a zstd build that does not step over skippable frames in ZSTD_decompress would fail on it.  A buffer that is not a
-        // zstd frame at all keeps the old path (and its error message).
+        // 16 KiB-layout Section 0 may have a trailing skippable alignment frame; decode only the first frame.
         size_t first_frame = ZSTD_findFrameCompressedSize(s0.data(), s0.size());
         if (ZSTD_isError(first_frame) || first_frame == 0 || first_frame > s0.size()) first_frame = s0.size();
         s0.resize(first_frame);
-        unsigned long long const rsize = ZSTD_getFrameContentSize(s0.data(), s0.size());
-        if (rsize == ZSTD_CONTENTSIZE_ERROR) {
-            err = "Section 0 manifest is not valid ZSTD";
-            close();
-            return false;
-        }
+        const unsigned long long rsize = ZSTD_getFrameContentSize(s0.data(), s0.size());
+        if (rsize == ZSTD_CONTENTSIZE_ERROR) return fail("Section 0 manifest is not valid ZSTD");
         constexpr uint64_t kMaxManifestBytes = 64ULL << 20;
         if (rsize != ZSTD_CONTENTSIZE_UNKNOWN) {
-            if (rsize > kMaxManifestBytes) {
-                err = "Section 0 manifest exceeds 64 MiB safety limit";
-                close();
-                return false;
-            }
+            if (rsize > kMaxManifestBytes) return fail("Section 0 manifest exceeds 64 MiB safety limit");
             manifest_json_.resize(static_cast<size_t>(rsize));
-            size_t const dsize = ZSTD_decompress(manifest_json_.data(), manifest_json_.size(), s0.data(), s0.size());
-            if (ZSTD_isError(dsize)) {
-                err = std::string("ZSTD decompress failed: ") + ZSTD_getErrorName(dsize);
-                close();
-                return false;
-            }
+            const size_t dsize = ZSTD_decompress(manifest_json_.data(), manifest_json_.size(), s0.data(), s0.size());
+            if (ZSTD_isError(dsize)) return fail(std::string("ZSTD decompress failed: ") + ZSTD_getErrorName(dsize));
             manifest_json_.resize(dsize);
         } else {
-            // Streaming decompress fallback
-            ZSTD_DCtx* dctx = ZSTD_createDCtx();
-            if (!dctx) {
-                err = "ZSTD_createDCtx failed";
-                close();
-                return false;
-            }
+            // Streaming decompress fallback (RAII dctx; loop until frame complete so buffered output flushes).
+            std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> dctx(ZSTD_createDCtx(), &ZSTD_freeDCtx);
+            if (!dctx) return fail("ZSTD_createDCtx failed");
             ZSTD_inBuffer in_b{s0.data(), s0.size(), 0};
-            std::vector<char> chunk(1 << 20);
+            const size_t chunk_sz = ZSTD_DStreamOutSize() ? ZSTD_DStreamOutSize() : (64u << 10);
+            std::vector<char> chunk(chunk_sz);
             size_t last_ret = 1;
-            while (in_b.pos < in_b.size) {
+            while (last_ret != 0) {
                 const size_t prev_pos = in_b.pos;
                 ZSTD_outBuffer out_b{chunk.data(), chunk.size(), 0};
-                last_ret = ZSTD_decompressStream(dctx, &out_b, &in_b);
+                last_ret = ZSTD_decompressStream(dctx.get(), &out_b, &in_b);
                 if (ZSTD_isError(last_ret)) {
-                    err = std::string("ZSTD stream decompress failed: ") + ZSTD_getErrorName(last_ret);
-                    ZSTD_freeDCtx(dctx);
-                    close();
-                    return false;
+                    return fail(std::string("ZSTD stream decompress failed: ") + ZSTD_getErrorName(last_ret));
                 }
                 if (out_b.pos > kMaxManifestBytes || manifest_json_.size() > kMaxManifestBytes - out_b.pos) {
-                    err = "Section 0 manifest stream exceeds 64 MiB safety limit";
-                    ZSTD_freeDCtx(dctx);
-                    close();
-                    return false;
+                    return fail("Section 0 manifest stream exceeds 64 MiB safety limit");
                 }
                 manifest_json_.append(chunk.data(), out_b.pos);
                 if (last_ret == 0) break;
                 if (in_b.pos == prev_pos && out_b.pos == 0) {
-                    err = "ZSTD stream decompress stalled without progress";
-                    ZSTD_freeDCtx(dctx);
-                    close();
-                    return false;
+                    return fail(in_b.pos >= in_b.size ? "Section 0 manifest ZSTD stream truncated"
+                                                      : "ZSTD stream decompress stalled without progress");
                 }
-            }
-            ZSTD_freeDCtx(dctx);
-            if (last_ret != 0) {
-                err = "Section 0 manifest ZSTD stream truncated";
-                close();
-                return false;
             }
         }
     }
@@ -233,7 +198,6 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
             return false;
         }
         const bool has_vram_order = ((hdr_.sections[3].flags & 1u) != 0);
-        // 4 KiB layout: the length is exact.  16 KiB layout: it is padded, the manifest says how many entries there are.
         const uint64_t manifest_n = (hdr_.layout == StrataLayout::Page16K) ? strata_manifest_expert_count(manifest_json_) : 0;
         size_t n = 0;
         if (!strata_section3_entry_count(hdr_, s3.size(), has_vram_order, manifest_n, n, err)) {
@@ -243,9 +207,7 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
         if (has_vram_order) {
             constexpr size_t kEntryPlusOrder = sizeof(StrataExpertEntry) + sizeof(uint16_t);
             if (n > s3.size() / kEntryPlusOrder) {
-                err = "Section 3 vram_load_order entry count exceeds section size";
-                close();
-                return false;
+                return fail("Section 3 vram_load_order entry count exceeds section size");
             }
             experts_.resize(n);
             vram_load_order_.resize(n);
@@ -255,14 +217,12 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
                 std::memcpy(vram_load_order_.data(), s3.data() + dir_bytes, n * sizeof(uint16_t));
             }
         } else {
-            // padded 16 KiB Section 3 of a manifest without a count (Hy4): the zero entries at its tail are padding, a real
-            // entry always has a body
             if (hdr_.layout == StrataLayout::Page16K && manifest_n == 0) {
                 static const uint8_t kZero[sizeof(StrataExpertEntry)] = {};
                 while (n > 0 && std::memcmp(s3.data() + (n - 1) * sizeof(StrataExpertEntry), kZero, sizeof(kZero)) == 0) --n;
             }
             experts_.resize(n);
-            if (n) std::memcpy(experts_.data(), s3.data(), n * sizeof(StrataExpertEntry));
+            if (n > 0) std::memcpy(experts_.data(), s3.data(), n * sizeof(StrataExpertEntry));
         }
     }
 
@@ -275,6 +235,10 @@ bool StrataFileReader::read_at(uint64_t abs_offset, void* dst, size_t bytes, std
         return false;
     }
     if (bytes == 0) return true;
+    if (dst == nullptr) {
+        err = "Null destination buffer";
+        return false;
+    }
 #if !defined(_WIN32)
     const int fd = ::fileno(fp_);
     if (fd < 0) {
@@ -305,7 +269,6 @@ bool StrataFileReader::read_section(uint32_t section_id, std::vector<uint8_t>& o
         return false;
     }
     const auto& sec = hdr_.sections[section_id];
-    // a header whose lengths run past the file would ask for an allocation of that size: say so instead
     if (sec.byte_length > static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
         err = "Section " + std::to_string(section_id) + " size exceeds addressable memory";
         return false;

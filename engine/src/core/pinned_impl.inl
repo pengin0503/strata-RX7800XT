@@ -16,22 +16,24 @@ struct SharedArenaHeader {
 };
 static_assert(sizeof(SharedArenaHeader) <= kSharedArenaHeaderBytes);
 
-// Cached environment variable accessors (evaluated once; STRATA_UNBUFFERED_LOAD is intentionally
-// excluded because engine/tests/core/file_expert_source_test.cpp mutates it dynamically).
-struct CachedEnvStr {
-    bool set = false;
-    std::string val;
-    const char* c_str() const noexcept { return set ? val.c_str() : nullptr; }
-};
-
-[[maybe_unused]] CachedEnvStr read_env_str(const char* name) {
-    CachedEnvStr out;
-    if (const char* e = std::getenv(name)) {
-        out.set = true;
-        out.val = e;
-    }
-    return out;
+SharedArenaHeader make_shared_header(uint64_t bytes, uint64_t pack_hash) noexcept {
+    SharedArenaHeader hdr{};
+    std::memcpy(hdr.magic, kSharedArenaMagic, sizeof hdr.magic);
+    hdr.version = 1;
+    hdr.header_bytes = (uint32_t) kSharedArenaHeaderBytes;
+    hdr.arena_bytes = bytes;
+    hdr.pack_hash = pack_hash;
+    return hdr;
 }
+
+#ifdef __linux__
+bool has_numa_node1() noexcept {
+    static const bool present = (access("/sys/devices/system/node/node1", F_OK) == 0);
+    return present;
+}
+#endif
+
+// Dynamic environment variable accessors (evaluated fresh on each call).
 
 [[maybe_unused]] bool env_no_largepages() {
     const char* e = std::getenv("STRATA_NO_LARGEPAGES");
@@ -204,7 +206,11 @@ uint64_t free_huge_bytes() {
                 c[n] = v;
                 q = e;
             }
-            for (int o = 9; o < n; ++o) total += c[o] * (4096ull << o);
+            for (int o = 9; o < n; ++o) {
+                const uint64_t unit = 4096ull << o;
+                const uint64_t add = (uint64_t) c[o] > UINT64_MAX / unit ? UINT64_MAX : (uint64_t) c[o] * unit;
+                total = add > UINT64_MAX - total ? UINT64_MAX : total + add;
+            }
         }
         std::fclose(f);
     }
@@ -286,12 +292,7 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
         bool empty = true;
         for (char c : hdr->magic) empty = empty && c == 0;
         if (empty) {
-            SharedArenaHeader fresh{};
-            std::memcpy(fresh.magic, kSharedArenaMagic, sizeof fresh.magic);
-            fresh.version = 1;
-            fresh.header_bytes = (uint32_t) kSharedArenaHeaderBytes;
-            fresh.arena_bytes = bytes;
-            fresh.pack_hash = shared_pack_hash;
+            const SharedArenaHeader fresh = make_shared_header(bytes, shared_pack_hash);
             // fields after the magic first, the magic last: an engine that sees the magic sees a complete header (the
             // state word, reserved[0], stays zero)
             std::memcpy(reinterpret_cast<char*>(hdr) + sizeof fresh.magic, reinterpret_cast<char*>(&fresh) + sizeof fresh.magic,
@@ -339,8 +340,7 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
             tp.PrivilegeCount = 1;
             if (LookupPrivilegeValueW(nullptr, L"SeLockMemoryPrivilege", &tp.Privileges[0].Luid)) {
                 tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-                if (!AdjustTokenPrivileges(tok, FALSE, &tp, 0, nullptr, nullptr) && GetLastError() != ERROR_NOT_ALL_ASSIGNED)
-                    (void) 0;   // nothing actionable: the large-page attempt below reports the outcome
+                (void) AdjustTokenPrivileges(tok, FALSE, &tp, 0, nullptr, nullptr);
             }
             CloseHandle(tok);
         }
@@ -355,10 +355,9 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
     // Linux twin asks for MADV_NOHUGEPAGE.  A host or pack the placement cannot serve keeps its large pages.
     const bool no_largepages = env_no_largepages();
     const bool numa_arena = numa_placeable && numa_arena_usable(bytes);
-    if (large > 0 && !no_largepages && !numa_arena) {
-        // MEM_LARGE_PAGES requires the allocation size to be an exact multiple of the large page size -
-        // anything else is ERROR_INVALID_PARAMETER (87), which reads like a privilege problem but is not.
-        // Round up: the slack is under 2 MB and the tail stays unused.
+    if (large > 0 && !no_largepages && !numa_arena &&
+        bytes <= (uint64_t) (std::numeric_limits<SIZE_T>::max)() - (large - 1)) {
+        // MEM_LARGE_PAGES requires an exact multiple of the large page size.
         const SIZE_T lbytes = (SIZE_T) (((SIZE_T) bytes + large - 1) / large * large);
         void* p = VirtualAlloc(nullptr, lbytes, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES,
                                PAGE_READWRITE);
@@ -388,7 +387,9 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
             note = "shared arena requires a nonzero pack hash";
             return nullptr;
         }
-        if (bytes > UINT64_MAX - kSharedArenaHeaderBytes) {
+        const uint64_t max_file = std::min<uint64_t>((uint64_t) (std::numeric_limits<off_t>::max)(),
+                                                     (uint64_t) (std::numeric_limits<size_t>::max)());
+        if (bytes > max_file - kSharedArenaHeaderBytes) {
             note = "shared arena size overflows its header";
             return nullptr;
         }
@@ -416,12 +417,7 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
                 note = "cannot size shared arena " + shared_file + ": " + std::strerror(e);
                 return nullptr;
             }
-            SharedArenaHeader hdr{};
-            std::memcpy(hdr.magic, kSharedArenaMagic, sizeof hdr.magic);
-            hdr.version = 1;
-            hdr.header_bytes = (uint32_t) kSharedArenaHeaderBytes;
-            hdr.arena_bytes = bytes;
-            hdr.pack_hash = shared_pack_hash;
+            const SharedArenaHeader hdr = make_shared_header(bytes, shared_pack_hash);
             errno = 0;
             if (!pwrite_exact(fd, &hdr, sizeof hdr, 0)) {
                 const int e = errno;
@@ -450,14 +446,8 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
             }
             if (got_header && std::memcmp(hdr.magic, kSharedArenaMagic, sizeof hdr.magic) != 0 &&
                 hdr.magic[0] == 0 && hdr.magic[1] == 0) {
-                // still no header after 10 s: the engine that sized the file died before writing it.  Every engine
-                // fills the arena itself, so nothing in the file is worth keeping: write the header as the creator would
-                std::memset(&hdr, 0, sizeof hdr);
-                std::memcpy(hdr.magic, kSharedArenaMagic, sizeof hdr.magic);
-                hdr.version = 1;
-                hdr.header_bytes = (uint32_t) kSharedArenaHeaderBytes;
-                hdr.arena_bytes = bytes;
-                hdr.pack_hash = shared_pack_hash;
+                // Still no header after 10 s: creator died before writing it; initialize as creator would.
+                hdr = make_shared_header(bytes, shared_pack_hash);
                 got_header = pwrite_exact(fd, &hdr, sizeof hdr, 0);
             }
             if (!got_header ||
@@ -489,7 +479,7 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
                 // a memfd (or any tmpfs file not capped by a mount size) would take the RAM and then the OOM killer: check the
                 // free RAM and the cgroup's room for the pages that are not there yet before taking them
                 struct stat st2{};
-                const uint64_t have = fstat(fd, &st2) == 0 ? (uint64_t) st2.st_blocks * 512u : 0;
+                const uint64_t have = (fstat(fd, &st2) == 0 && st2.st_blocks > 0) ? (uint64_t) st2.st_blocks * 512u : 0;
                 const uint64_t need = file_bytes > have ? file_bytes - have : 0;
                 if (need > 0) {
                     const uint64_t room = free_ram_room();
@@ -535,8 +525,7 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
     // STRATA_NUMA_ARENA=1 also uses 4 KB pages (MADV_NOHUGEPAGE) so per-role NUMA slices can be placed on separate sockets.
     const bool no_largepages = env_no_largepages();
 #ifdef __linux__
-    static const bool has_node1 = (access("/sys/devices/system/node/node1", F_OK) == 0);
-    const bool numa_arena = numa_placeable && env_numa_arena() && has_node1;
+    const bool numa_arena = numa_placeable && env_numa_arena() && has_numa_node1();
 #else
     const bool numa_arena = numa_placeable && env_numa_arena();
 #endif
@@ -554,7 +543,7 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
         // MAP_HUGETLB is all-or-nothing: a pool smaller than the mapping fails exactly like an absent
         // one, and the old message guessed "no hugetlb pool configured" either way. Name the shortfall:
         // how many 2 MiB pages the mapping needs against what vm.nr_hugepages actually holds.
-        const unsigned long long need = ((unsigned long long) bytes + (1ull << 21) - 1) / (1ull << 21);
+        const unsigned long long need = (unsigned long long) (bytes / (1ull << 21) + (bytes % (1ull << 21) != 0 ? 1 : 0));
         unsigned long long pool = 0;
         bool have_pool = false;
         if (std::FILE* f = std::fopen("/proc/sys/vm/nr_hugepages", "r")) {
@@ -609,9 +598,10 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
     const bool user_no_thp = no_thp != nullptr && no_thp[0] != '0';
     const bool skip_thp_request = arena_skip_thp_request(no_thp, thp_mode == "always", arena_no_thp_flag().load(std::memory_order_relaxed));
     auto strip_four_k = [&]() {
-        const std::string four_k = "; using 4 KB pages";
-        if (note.size() >= four_k.size() && note.compare(note.size() - four_k.size(), four_k.size(), four_k) == 0)
-            note.resize(note.size() - four_k.size());
+        static constexpr char kFourK[] = "; using 4 KB pages";
+        constexpr size_t kFourKLen = sizeof(kFourK) - 1;
+        if (note.size() >= kFourKLen && note.compare(note.size() - kFourKLen, kFourKLen, kFourK) == 0)
+            note.resize(note.size() - kFourKLen);
     };
     if (skip_thp_request) {
         strip_four_k();
@@ -622,23 +612,19 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
                     : "; huge pages not requested on this graphics chip";
     } else {
         const uint64_t huge_bytes = bytes & ~(kAlign - 1);
+        bool stall_risk = false;
         if (!env_arena_thp()) {
             const uint64_t free_huge = free_huge_bytes();
             if (free_huge < huge_bytes / 2) {
-                // #2126: THP "madvise" + defrag "madvise" makes every fault of a MADV_HUGEPAGE mapping reclaim and compact
-                // until it finds a 2 MiB block.  When less than half of the arena could be backed by blocks that are free
-                // now (a 62 GB box holding 47 GB of anonymous memory: 148K failed compactions, 100% system time, the load
-                // never ended), that is minutes of kernel work per GiB for a TLB gain.  Said, and STRATA_ARENA_THP=1 asks for it anyway.
+                stall_risk = true;
                 strip_four_k();
                 note += "; transparent huge pages NOT requested: only " + std::to_string(free_huge >> 30) +
                         " GiB of free 2 MiB blocks for a " + std::to_string(bytes >> 30) +
                         " GiB arena, compaction would stall the load (STRATA_ARENA_THP=1 requests them anyway) (#2126)";
-                std::fprintf(stderr, "strata: expert arena: %s\n", note.c_str());   // said now: the load that follows can take minutes
-            } else if (huge_bytes >= kAlign && madvise(p, huge_bytes, MADV_HUGEPAGE) == 0) {
-                strip_four_k();
-                note += "; transparent huge pages requested (2 MiB-aligned MADV_HUGEPAGE)";
+                std::fprintf(stderr, "strata: expert arena: %s\n", note.c_str());
             }
-        } else if (huge_bytes >= kAlign && madvise(p, huge_bytes, MADV_HUGEPAGE) == 0) {
+        }
+        if (!stall_risk && huge_bytes >= kAlign && madvise(p, huge_bytes, MADV_HUGEPAGE) == 0) {
             strip_four_k();
             note += "; transparent huge pages requested (2 MiB-aligned MADV_HUGEPAGE)";
         }
@@ -670,6 +656,29 @@ void release(void* p, uint64_t bytes) {
     munmap(p, bytes);
 #endif
 }
+
+#if defined(_WIN32) || defined(__linux__)
+template <typename LayoutT>
+void touch_numa_slice_pages(void* base, const LayoutT& lay, int k, int w, int workers_per_node) noexcept {
+    constexpr uint64_t kPage = 4096;
+    for (int64_t l = w; l < lay.n_layers; l += workers_per_node) {
+        const auto& fm = lay.fmt[(size_t) l];
+        const uint64_t blob = lay.blob_bytes(l);
+        const uint64_t per[3] = {fm.up_off, fm.down_off - fm.up_off, blob - fm.down_off};
+        for (int64_t e = 0; e < lay.n_expert; ++e) {
+            uint64_t start = lay.blob_offset(l, e);
+            for (int r = 0; r < 3; ++r) {
+                const uint64_t mid = start + per[r] / 2, end = start + per[r];
+                const uint64_t lo = k == 0 ? (start & ~(kPage - 1)) : ((mid + kPage - 1) & ~(kPage - 1));
+                const uint64_t hi = k == 0 ? ((mid + kPage - 1) & ~(kPage - 1)) : (end & ~(kPage - 1));
+                for (uint64_t at = lo; at < hi; at += kPage)
+                    ((volatile uint8_t*) base)[at] = 0;
+                start = end;
+            }
+        }
+    }
+}
+#endif
 
 #if defined(_WIN32)
 
@@ -776,24 +785,7 @@ void place_arena_numa_slices_win(void* base, uint64_t bytes, std::string& note) 
                 th.emplace_back([base, &lay, k, w, &topo, &pin_failures]() {
                     if (!SetThreadGroupAffinity(GetCurrentThread(), &topo.ga[(size_t) k], nullptr))
                         ++pin_failures;
-                    // the same page math as the Linux twin: within each role, the page-aligned first half is
-                    // slice 0 (node 0) and the second half is slice 1 (node 1); a role's halves are ~256-307 KB
-                    for (int64_t l = w; l < lay.n_layers; l += kWorkersPerNode) {
-                        const auto& fm = lay.fmt[(size_t) l];
-                        const uint64_t blob = lay.blob_bytes(l);
-                        const uint64_t per[3] = {fm.up_off, fm.down_off - fm.up_off, blob - fm.down_off};
-                        for (int64_t e = 0; e < lay.n_expert; ++e) {
-                            uint64_t start = lay.blob_offset(l, e);
-                            for (int r = 0; r < 3; ++r) {
-                                const uint64_t mid = start + per[r] / 2, end = start + per[r];
-                                const uint64_t lo = k == 0 ? (start & ~(kPage - 1)) : ((mid + kPage - 1) & ~(kPage - 1));
-                                const uint64_t hi = k == 0 ? ((mid + kPage - 1) & ~(kPage - 1)) : (end & ~(kPage - 1));
-                                for (uint64_t at = lo; at < hi; at += kPage)
-                                    ((volatile uint8_t*) base)[at] = 0;
-                                start = end;
-                            }
-                        }
-                    }
+                    touch_numa_slice_pages(base, lay, k, w, kWorkersPerNode);
                 });
             } catch (const std::exception&) {   // a worker could not start: join what exists and say the placement is partial
                 spawned_all = false;
@@ -825,9 +817,7 @@ void place_arena_numa_slices_win(void* base, uint64_t bytes, std::string& note) 
 // (such as numactl --interleave=all) with MPOL_DEFAULT on their pinned CPU core so first-touch allocates on the
 // local node of that slice.
 void place_arena_numa_slices(void* base, uint64_t bytes, std::string& note) {
-    if (!env_numa_arena() || base == nullptr || bytes == 0) return;
-    static const bool has_node1 = (access("/sys/devices/system/node/node1", F_OK) == 0);
-    if (!has_node1) return;
+    if (!env_numa_arena() || base == nullptr || bytes == 0 || !has_numa_node1()) return;
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (!lay.native || lay.n_layers <= 0 || lay.n_expert <= 0 || lay.fmt.size() != (size_t) lay.n_layers ||
         lay.total > bytes)
@@ -862,22 +852,7 @@ void place_arena_numa_slices(void* base, uint64_t bytes, std::string& note) {
                 (void) sched_setaffinity(0, sizeof set, &set);
                 // MPOL_DEFAULT (0): override any process-wide MPOL_INTERLEAVE so first-touch allocates on `cpu`'s node
                 (void) syscall(SYS_set_mempolicy, 0, nullptr, 0ul);
-                for (int64_t l = w; l < lay.n_layers; l += kWorkersPerNode) {
-                    const auto& fm = lay.fmt[(size_t) l];
-                    const uint64_t blob = lay.blob_bytes(l);
-                    const uint64_t per[3] = {fm.up_off, fm.down_off - fm.up_off, blob - fm.down_off};
-                    for (int64_t e = 0; e < lay.n_expert; ++e) {
-                        uint64_t start = lay.blob_offset(l, e);
-                        for (int r = 0; r < 3; ++r) {
-                            const uint64_t mid = start + per[r] / 2, end = start + per[r];
-                            const uint64_t lo = k == 0 ? (start & ~(kPage - 1)) : ((mid + kPage - 1) & ~(kPage - 1));
-                            const uint64_t hi = k == 0 ? ((mid + kPage - 1) & ~(kPage - 1)) : (end & ~(kPage - 1));
-                            for (uint64_t at = lo; at < hi; at += kPage)
-                                ((volatile uint8_t*) base)[at] = 0;
-                            start = end;
-                        }
-                    }
-                }
+                touch_numa_slice_pages(base, lay, k, w, kWorkersPerNode);
             });
             } catch (const std::exception&) {
                 spawned_all = false;
@@ -889,8 +864,11 @@ void place_arena_numa_slices(void* base, uint64_t bytes, std::string& note) {
     for (uint64_t at = lay.total & ~(kPage - 1); at < bytes; at += kPage)
         ((volatile uint8_t*) base)[at] = 0;
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    char msg[160];
-    std::snprintf(msg, sizeof msg, "; NUMA slice-placed (STRATA_NUMA_ARENA=1: slice 0 -> node 0, slice 1 -> node 1 in %.2f s)", secs);
+    char msg[224];
+    if (!spawned_all)
+        std::snprintf(msg, sizeof msg, "; STRATA_NUMA_ARENA=1: WARNING: slice placement partial (a worker could not start)");
+    else
+        std::snprintf(msg, sizeof msg, "; NUMA slice-placed (STRATA_NUMA_ARENA=1: slice 0 -> node 0, slice 1 -> node 1 in %.2f s)", secs);
     note += msg;
 }
 #endif

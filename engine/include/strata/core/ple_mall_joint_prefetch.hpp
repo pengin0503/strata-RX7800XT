@@ -250,19 +250,23 @@ public:
         if (tokens.empty()) return out;
 
         out.unique_token_ids.reserve(tokens.size());
-        std::unordered_set<std::uint32_t> seen;
-        seen.reserve(tokens.size());
-        for (std::uint32_t tok : tokens) {
-            if (seen.insert(tok).second) out.unique_token_ids.push_back(tok);
+        if (tokens.size() <= 32u) {
+            // Fast L1-resident zero-hash path for small decode / MTP draft trees.
+            for (std::uint32_t tok : tokens) {
+                if (std::find(out.unique_token_ids.begin(), out.unique_token_ids.end(), tok) ==
+                    out.unique_token_ids.end()) {
+                    out.unique_token_ids.push_back(tok);
+                }
+            }
+        } else {
+            std::unordered_set<std::uint32_t> seen;
+            seen.reserve(tokens.size());
+            for (std::uint32_t tok : tokens) {
+                if (seen.insert(tok).second) out.unique_token_ids.push_back(tok);
+            }
         }
 
-        out.unique_token_count = static_cast<std::uint64_t>(out.unique_token_ids.size());
-        out.duplicate_token_count = out.raw_token_count - out.unique_token_count;
-        out.raw_ple_bytes = ple_mall_sat_mul(out.raw_token_count, ple_row_bytes);
-        out.dedup_ple_bytes = ple_mall_sat_mul(out.unique_token_count, ple_row_bytes);
-        out.saved_ple_bytes = ple_mall_sat_mul(out.duplicate_token_count, ple_row_bytes);
-        out.dedup_savings_ratio = ple_mall_clamp01(
-            static_cast<double>(out.duplicate_token_count) / static_cast<double>(out.raw_token_count));
+        finalize_dedup_result_(out, ple_row_bytes);
         return out;
     }
 
@@ -316,18 +320,7 @@ public:
                     out.mtp_draft_dedup.unique_token_ids.push_back(tok);
                 }
             }
-            out.mtp_draft_dedup.unique_token_count =
-                static_cast<std::uint64_t>(out.mtp_draft_dedup.unique_token_ids.size());
-            out.mtp_draft_dedup.duplicate_token_count =
-                out.mtp_draft_dedup.raw_token_count - out.mtp_draft_dedup.unique_token_count;
-            out.mtp_draft_dedup.raw_ple_bytes = ple_mall_sat_mul(out.mtp_draft_dedup.raw_token_count, req.ple_row_bytes);
-            out.mtp_draft_dedup.dedup_ple_bytes =
-                ple_mall_sat_mul(out.mtp_draft_dedup.unique_token_count, req.ple_row_bytes);
-            out.mtp_draft_dedup.saved_ple_bytes =
-                ple_mall_sat_mul(out.mtp_draft_dedup.duplicate_token_count, req.ple_row_bytes);
-            out.mtp_draft_dedup.dedup_savings_ratio = ple_mall_clamp01(
-                static_cast<double>(out.mtp_draft_dedup.duplicate_token_count) /
-                static_cast<double>(out.mtp_draft_dedup.raw_token_count));
+            finalize_dedup_result_(out.mtp_draft_dedup, req.ple_row_bytes);
         }
 
         const std::uint64_t total_unique_ple_tokens = ple_mall_sat_add(
@@ -390,14 +383,27 @@ public:
         };
         std::vector<RankedExpert> unique_experts;
         unique_experts.reserve(req.layer_l1_experts.size());
-        std::unordered_set<std::uint32_t> seen_experts;
-        seen_experts.reserve(req.layer_l1_experts.size());
-
-        for (std::size_t i = 0; i < req.layer_l1_experts.size(); ++i) {
-            const auto& e = req.layer_l1_experts[i];
-            const double clean_score = ple_mall_sanitize_nonneg(e.predicted_score, sanitized);
-            if (!seen_experts.insert(e.expert_id).second || e.weight_bytes == 0u) continue;
-            unique_experts.push_back(RankedExpert{e.expert_id, e.weight_bytes, clean_score, e.is_shared_expert, i});
+        if (req.layer_l1_experts.size() <= 32u) {
+            for (std::size_t i = 0; i < req.layer_l1_experts.size(); ++i) {
+                const auto& e = req.layer_l1_experts[i];
+                const double clean_score = ple_mall_sanitize_nonneg(e.predicted_score, sanitized);
+                if (e.weight_bytes == 0u) continue;
+                bool dup = false;
+                for (const auto& prev : unique_experts) {
+                    if (prev.expert_id == e.expert_id) { dup = true; break; }
+                }
+                if (!dup) unique_experts.push_back(RankedExpert{e.expert_id, e.weight_bytes, clean_score, e.is_shared_expert, i});
+            }
+        } else {
+            std::unordered_set<std::uint32_t> seen_experts;
+            seen_experts.reserve(req.layer_l1_experts.size());
+            for (std::size_t i = 0; i < req.layer_l1_experts.size(); ++i) {
+                const auto& e = req.layer_l1_experts[i];
+                const double clean_score = ple_mall_sanitize_nonneg(e.predicted_score, sanitized);
+                if (e.weight_bytes == 0u) continue;
+                if (!seen_experts.insert(e.expert_id).second) continue;
+                unique_experts.push_back(RankedExpert{e.expert_id, e.weight_bytes, clean_score, e.is_shared_expert, i});
+            }
         }
 
         std::sort(unique_experts.begin(), unique_experts.end(), [](const RankedExpert& a, const RankedExpert& b) {
@@ -479,6 +485,18 @@ public:
     }
 
 private:
+    static void finalize_dedup_result_(PleTokenDedupResult& out, std::uint64_t ple_row_bytes) noexcept {
+        out.unique_token_count = static_cast<std::uint64_t>(out.unique_token_ids.size());
+        out.duplicate_token_count = out.raw_token_count - out.unique_token_count;
+        out.raw_ple_bytes = ple_mall_sat_mul(out.raw_token_count, ple_row_bytes);
+        out.dedup_ple_bytes = ple_mall_sat_mul(out.unique_token_count, ple_row_bytes);
+        out.saved_ple_bytes = ple_mall_sat_mul(out.duplicate_token_count, ple_row_bytes);
+        out.dedup_savings_ratio = (out.raw_token_count > 0u)
+                                      ? ple_mall_clamp01(static_cast<double>(out.duplicate_token_count) /
+                                                         static_cast<double>(out.raw_token_count))
+                                      : 0.0;
+    }
+
     PleMallPlannerConfig config_;
     bool config_sanitized_ = false;
 

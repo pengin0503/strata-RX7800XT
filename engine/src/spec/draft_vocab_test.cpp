@@ -150,6 +150,19 @@ int main() {
         CHECK(act == OovFallbackAction::WidenToJaCode);
     }
 
+    // Red-team R7: NaN thresholds/decay in DraftVocabOovTracker must sanitize safely (never UB / stuck Keep)
+    {
+        const double qnan = std::numeric_limits<double>::quiet_NaN();
+        DraftVocabOovTracker nan_tracker(qnan, qnan, 4, qnan);
+        OovFallbackAction act = OovFallbackAction::Keep;
+        for (int i = 0; i < 8; ++i) act = nan_tracker.observe(true, TaskDraftDomain::Code);
+        CHECK(std::isfinite(nan_tracker.oov_rate()) && nan_tracker.oov_rate() > 0.20);
+        CHECK(act == OovFallbackAction::FallbackToFullHead);
+
+        const char* hw_kata = "\xEF\xBE\x80\xEF\xBE\x81\xEF\xBE\x82\xEF\xBE\x83\xEF\xBE\x84";
+        CHECK(classify_task_domain_text(hw_kata, std::strlen(hw_kata)) == TaskDraftDomain::Japanese);
+    }
+
     if (g_fail == 0) std::printf("draft_vocab_test: all checks passed\n");
     return g_fail == 0 ? 0 : 1;
 }

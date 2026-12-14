@@ -135,5 +135,16 @@ class Capture(SwiftFiles):
             self.assertFalse((out / "swift.bin").exists())
 
 
+
+    def test_rejects_nonfinite_or_negative_done_timings(self):
+        for i, replacement in enumerate(("256 3 nan 11.1", "256 3 10.1 -1.0", "20 0 nan")):
+            with self.subTest(replacement=replacement):
+                old = "256 3 10.1 11.1" if replacement.startswith("256") else "20 0 0.0"
+                self.paths["binary"].write_text(SERVE.replace(old, replacement))
+                out = self.root / f"bad-timing-{i}"
+                self.assertNotEqual(self.start("--out", str(out)), 0)
+                self.assertFalse((out / "swift.bin").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

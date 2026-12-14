@@ -434,6 +434,10 @@ def evaluate_allocation(
     """Compute exact VRAM, DDR5 RAM, MALL MRCS, PCIe impact, and invariant proofs."""
     if not math.isfinite(profile.vram_cap_mib) or profile.vram_cap_mib <= 0.0:
         raise ValueError(f"profile.vram_cap_mib must be finite and > 0, got {profile.vram_cap_mib!r}")
+    if plan.extra_full_pinned_layers < 0 or plan.extra_zipf_hot_experts < 0:
+        raise ValueError("extra_full_pinned_layers and extra_zipf_hot_experts must be >= 0")
+    if not math.isfinite(plan.extra_zipf_hit_rate_gain):
+        raise ValueError(f"extra_zipf_hit_rate_gain must be finite, got {plan.extra_zipf_hit_rate_gain!r}")
     extra_layer_experts = plan.extra_full_pinned_layers * model.experts_per_layer
     total_extra_experts = extra_layer_experts + plan.extra_zipf_hot_experts
     extra_hot_moe_mib = round(total_extra_experts * model.expert_size_iq3_xxs_mib, 6)

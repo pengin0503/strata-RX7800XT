@@ -300,10 +300,6 @@ bool verify_tensor_all_zero(const uint8_t* data_base, size_t data_size, const Te
     return false;
 }
 
-bool ends_with(const std::string& s, const std::string& suffix) noexcept {
-    return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
-}
-
 bool parse_sidecar_json(const std::string& path, AdapterSidecarConfig& cfg, std::string& err) {
     std::ifstream ifs(path);
     if (!ifs.is_open()) { err = "failed to open alesha-v3 sidecar JSON: " + path; return false; }
@@ -351,6 +347,20 @@ inline void prefetch_l1(const void* p) noexcept {
 #else
     (void) p;
 #endif
+}
+
+inline double dot_f32_acc64(const float* a, const float* b, int n, bool prefetch_b = false) noexcept {
+    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    int i = 0;
+    for (; i + 3 < n; i += 4) {
+        if (prefetch_b && (i & 15) == 0 && i + 64 < n) prefetch_l1(b + i + 64);
+        s0 += static_cast<double>(a[i])     * static_cast<double>(b[i]);
+        s1 += static_cast<double>(a[i + 1]) * static_cast<double>(b[i + 1]);
+        s2 += static_cast<double>(a[i + 2]) * static_cast<double>(b[i + 2]);
+        s3 += static_cast<double>(a[i + 3]) * static_cast<double>(b[i + 3]);
+    }
+    for (; i < n; ++i) s0 += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+    return (s0 + s1) + (s2 + s3);
 }
 
 float stream_rms_f32(const float* x_stream, float eps) noexcept {
@@ -428,7 +438,7 @@ bool AleshaV3Adapter::load(const std::string& safetensors_path,
     cfg_ = AdapterSidecarConfig{};
 
     std::string json_path = sidecar_json_path;
-    if (json_path.empty() && ends_with(safetensors_path, ".safetensors")) {
+    if (json_path.empty() && safetensors_path.ends_with(".safetensors")) {
         const std::string candidate =
             safetensors_path.substr(0, safetensors_path.size() - std::strlen(".safetensors")) + ".json";
         std::ifstream test_f(candidate);
@@ -462,7 +472,7 @@ bool AleshaV3Adapter::load(const std::string& safetensors_path,
     }
 
     JsonValue root;
-    JsonParser parser(header_str);
+    JsonParser parser(std::move(header_str));
     if (!parser.parse(root, err) || !root.is_object()) {
         err = "invalid safetensors header JSON: " + err;
         return false;
@@ -552,7 +562,7 @@ bool AleshaV3Adapter::load(const std::string& safetensors_path,
 
     size_t zero_lora_b = 0;
     for (const auto& [name, tm] : index) {
-        if (ends_with(name, ".lora_b")) {
+        if (name.ends_with(".lora_b")) {
             if (!verify_tensor_all_zero(data_buf.data(), data_size, tm, name, err)) return false;
             ++zero_lora_b;
         }
@@ -582,43 +592,16 @@ void AleshaV3Adapter::apply_workspace_entry(const float* s_prev, const float* a,
     for (int r = 0; r < kRank; ++r) {
         const float* row = entry_.entry_a.data() + static_cast<size_t>(r) * kEntryInDim;
         if (r + 1 < kRank) prefetch_l1(row + kEntryInDim);
-        double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-        int i = 0;
-        for (; i + 3 < kStateDim; i += 4) {
-            if ((i & 15) == 0 && i + 64 < kStateDim) prefetch_l1(row + i + 64);
-            a0 += static_cast<double>(n_s[i])     * static_cast<double>(row[i]);
-            a1 += static_cast<double>(n_s[i + 1]) * static_cast<double>(row[i + 1]);
-            a2 += static_cast<double>(n_s[i + 2]) * static_cast<double>(row[i + 2]);
-            a3 += static_cast<double>(n_s[i + 3]) * static_cast<double>(row[i + 3]);
-        }
-        for (; i < kStateDim; ++i) a0 += static_cast<double>(n_s[i]) * static_cast<double>(row[i]);
-        const float* row2 = row + kStateDim;
-        i = 0;
-        for (; i + 3 < kStateDim; i += 4) {
-            if ((i & 15) == 0 && i + 64 < kStateDim) prefetch_l1(row2 + i + 64);
-            a0 += static_cast<double>(n_a[i])     * static_cast<double>(row2[i]);
-            a1 += static_cast<double>(n_a[i + 1]) * static_cast<double>(row2[i + 1]);
-            a2 += static_cast<double>(n_a[i + 2]) * static_cast<double>(row2[i + 2]);
-            a3 += static_cast<double>(n_a[i + 3]) * static_cast<double>(row2[i + 3]);
-        }
-        for (; i < kStateDim; ++i) a0 += static_cast<double>(n_a[i]) * static_cast<double>(row2[i]);
-        h_mid[r] = static_cast<float>((a0 + a1) + (a2 + a3));
+        const double acc = dot_f32_acc64(n_s.data(), row, kStateDim, true) +
+                           dot_f32_acc64(n_a.data(), row + kStateDim, kStateDim, true);
+        h_mid[r] = static_cast<float>(acc);
     }
 
     alignas(64) std::array<float, kStateDim> delta;
     for (int i = 0; i < kStateDim; ++i) {
         const float* row = entry_.entry_b.data() + static_cast<size_t>(i) * kRank;
         if (i + 4 < kStateDim) prefetch_l1(row + static_cast<size_t>(4) * kRank);
-        double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-        int r = 0;
-        for (; r + 3 < kRank; r += 4) {
-            a0 += static_cast<double>(h_mid[r])     * static_cast<double>(row[r]);
-            a1 += static_cast<double>(h_mid[r + 1]) * static_cast<double>(row[r + 1]);
-            a2 += static_cast<double>(h_mid[r + 2]) * static_cast<double>(row[r + 2]);
-            a3 += static_cast<double>(h_mid[r + 3]) * static_cast<double>(row[r + 3]);
-        }
-        for (; r < kRank; ++r) a0 += static_cast<double>(h_mid[r]) * static_cast<double>(row[r]);
-        delta[i] = static_cast<float>((a0 + a1) + (a2 + a3));
+        delta[i] = static_cast<float>(dot_f32_acc64(h_mid.data(), row, kRank));
     }
 
     const float* gs_base = entry_.g_state_base.data();
@@ -670,33 +653,14 @@ void AleshaV3Adapter::apply_cross_pass_mixer(int mixer_idx, const float* x, cons
     for (int r = 0; r < kRank; ++r) {
         const float* row = mw.mix_a.data() + static_cast<size_t>(r) * kStateDim;
         if (r + 1 < kRank) prefetch_l1(row + kStateDim);
-        double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-        int i = 0;
-        for (; i + 3 < kStateDim; i += 4) {
-            if ((i & 15) == 0 && i + 64 < kStateDim) prefetch_l1(row + i + 64);
-            a0 += static_cast<double>(u[i])     * static_cast<double>(row[i]);
-            a1 += static_cast<double>(u[i + 1]) * static_cast<double>(row[i + 1]);
-            a2 += static_cast<double>(u[i + 2]) * static_cast<double>(row[i + 2]);
-            a3 += static_cast<double>(u[i + 3]) * static_cast<double>(row[i + 3]);
-        }
-        for (; i < kStateDim; ++i) a0 += static_cast<double>(u[i]) * static_cast<double>(row[i]);
-        h_mid[r] = static_cast<float>((a0 + a1) + (a2 + a3));
+        h_mid[r] = static_cast<float>(dot_f32_acc64(u.data(), row, kStateDim, true));
     }
 
     alignas(64) std::array<float, kStateDim> delta;
     for (int i = 0; i < kStateDim; ++i) {
         const float* row = mw.mix_b.data() + static_cast<size_t>(i) * kRank;
         if (i + 4 < kStateDim) prefetch_l1(row + static_cast<size_t>(4) * kRank);
-        double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-        int r = 0;
-        for (; r + 3 < kRank; r += 4) {
-            a0 += static_cast<double>(h_mid[r])     * static_cast<double>(row[r]);
-            a1 += static_cast<double>(h_mid[r + 1]) * static_cast<double>(row[r + 1]);
-            a2 += static_cast<double>(h_mid[r + 2]) * static_cast<double>(row[r + 2]);
-            a3 += static_cast<double>(h_mid[r + 3]) * static_cast<double>(row[r + 3]);
-        }
-        for (; r < kRank; ++r) a0 += static_cast<double>(h_mid[r]) * static_cast<double>(row[r]);
-        delta[i] = static_cast<float>((a0 + a1) + (a2 + a3));
+        delta[i] = static_cast<float>(dot_f32_acc64(h_mid.data(), row, kRank));
     }
 
     const float* dk_base = mw.delta_kappa.data();
@@ -786,12 +750,10 @@ bool AleshaV3LoopRuntime::execute_40_layers(float* R_8192, const LayerStepFn& st
     alignas(64) std::array<float, kStateDim> a_prelude;
     std::memcpy(a_prelude.data(), R_8192, kStateDim * sizeof(float));
     alignas(64) std::array<float, kStateDim> s_prev;
-    alignas(64) std::array<float, kStateDim> tmp_buf;
 
     for (int pass = 0; pass < T; ++pass) {
         if (pass >= 1) {
-            adapter_.apply_workspace_entry(s_prev.data(), a_prelude.data(), pass, T, tmp_buf.data());
-            std::memcpy(R_8192, tmp_buf.data(), kStateDim * sizeof(float));
+            adapter_.apply_workspace_entry(s_prev.data(), a_prelude.data(), pass, T, R_8192);
         }
         for (int l = kCoreStartLayer; l < kCoreEndLayer; ++l) {
             const int slot = state_slot_for(l, pass);
@@ -799,8 +761,7 @@ bool AleshaV3LoopRuntime::execute_40_layers(float* R_8192, const LayerStepFn& st
             if (pass >= 1) {
                 const int m_idx = mixer_index_for_layer(l);
                 if (m_idx >= 0) {
-                    adapter_.apply_cross_pass_mixer(m_idx, R_8192, s_prev.data(), pass, T, tmp_buf.data());
-                    std::memcpy(R_8192, tmp_buf.data(), kStateDim * sizeof(float));
+                    adapter_.apply_cross_pass_mixer(m_idx, R_8192, s_prev.data(), pass, T, R_8192);
                 }
             }
         }
@@ -915,14 +876,12 @@ bool AleshaV3LoopRuntime::execute_40_layers_batched(int n_tokens, float* R_batch
     a_prelude.resize(total_floats);
     s_prev.resize(total_floats);
     std::memcpy(a_prelude.data(), R_batch_Tx8192, total_floats * sizeof(float));
-    alignas(64) std::array<float, kStateDim> tmp_tok;
 
     for (int pass = 0; pass < T; ++pass) {
         if (pass >= 1) {
             for (int tok = 0; tok < n_tokens; ++tok) {
                 const size_t off = static_cast<size_t>(tok) * kStateDim;
-                adapter_.apply_workspace_entry(s_prev.data() + off, a_prelude.data() + off, pass, T, tmp_tok.data());
-                std::memcpy(R_batch_Tx8192 + off, tmp_tok.data(), kStateDim * sizeof(float));
+                adapter_.apply_workspace_entry(s_prev.data() + off, a_prelude.data() + off, pass, T, R_batch_Tx8192 + off);
             }
         }
         for (int l = kCoreStartLayer; l < kCoreEndLayer; ++l) {
@@ -933,8 +892,7 @@ bool AleshaV3LoopRuntime::execute_40_layers_batched(int n_tokens, float* R_batch
                 if (m_idx >= 0) {
                     for (int tok = 0; tok < n_tokens; ++tok) {
                         const size_t off = static_cast<size_t>(tok) * kStateDim;
-                        adapter_.apply_cross_pass_mixer(m_idx, R_batch_Tx8192 + off, s_prev.data() + off, pass, T, tmp_tok.data());
-                        std::memcpy(R_batch_Tx8192 + off, tmp_tok.data(), kStateDim * sizeof(float));
+                        adapter_.apply_cross_pass_mixer(m_idx, R_batch_Tx8192 + off, s_prev.data() + off, pass, T, R_batch_Tx8192 + off);
                     }
                 }
             }

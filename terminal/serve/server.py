@@ -95,10 +95,6 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     LOOPBACK_NAMES,
     LOOP_CHECK_EVERY,
     LOOP_COVERAGE,
-    LOOP_HISTORY_WORDS,
-    LOOP_TAIL_CHARS,
-    LOOP_TAIL_PERIOD,
-    LOW_EFFORT,
     PAR_COUNTERS,
     PICTURE_FORMATS,
     PP_CHUNK_MAX,
@@ -110,8 +106,6 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     REASONING_WRAP_UP,
     REPEAT_STOP_TOKENS,
     SESSION_WAIT_MAX_S,
-    STALL_CPU_EPS_S,
-    STALL_IO_EPS_B,
     V1_V1_ALIASES,
     VISION_START,
     _timeout_env,
@@ -126,14 +120,9 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
 from serve.server_parts.core import (  # noqa: F401  (moved unchanged, file split)
     Detokenizer,
     NO_LINE,
-    OPENAI_MAX_STOP,
-    SPLIT_REFUSED_FEATURES,
     StopMatcher,
     TOOL_RETRY_MIN_ROOM,
     ToolMarkupHold,
-    _MARKUP_OPENER,
-    _WIN_DEVICES,
-    _line_start,
     add_carry,
     allowed_ids,
     answer_speed,
@@ -162,9 +151,6 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     validate_resume_prefix_extension,
     ByteTokenizer,
     ClientGone,
-    DRAFT_COSTS_DEFAULT_PLATFORMS,
-    DRAFT_HEAD_FAIL,
-    DRAFT_HEAD_HINT,
     ENGINE_REQUEST,
     Engine,
     EngineClosing,
@@ -176,32 +162,23 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     FATAL_PREFIXES,
     GpuBusy,
     HIP_IGPU_ARCHS,
-    HOOK_REASON_MAX,
     ModelBusy,
     PAGE_CSP,
     PARALLEL_MAX,
     QueueCancelled,
     QueueWaitExpired,
-    SPLIT_MAX_LANES,
     ServerStopping,
     SessionRefused,
     TRANSIENT_START_MARKS,
     VisionNoRoom,
-    _BTRACE,
-    _POOL_CORES_OK,
     _RequestOwned,
-    _VISION_ARCH_SIGNS,
-    _WIN_CRASH,
     _dir_writable,
     _echoing,
-    _engine_texts,
-    _gpu_numbers,
     btrace,
     card_note,
     card_roles_lines,
     conversation_cache_view,
     conversation_slots,
-    cpu_isa_words,
     died_note,
     draft_costs_default,
     draft_costs_dir,
@@ -216,7 +193,6 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     gpu_list,
     gpu_roles_active,
     gpu_speed_scores,
-    hip_no_card_message,
     hip_speed_scores,
     hook_echo,
     hook_reason,
@@ -237,7 +213,6 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     parse_stage_in_flight_sample,
     pick_hip_devices,
     pool_cores_args,
-    profile_shape,
     read_engine_stage_log,
     sh_stream_warning,
     start_exit_note,
@@ -255,24 +230,18 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
 from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file split)
     apply_rx7800xt_autotune_request_overrides,
     BadBody,
-    CARD_PENALTIES,
-    DESKTOP_FREE_MIB,
     DESKTOP_RESERVE_MIB,
     FAMILY_MODEL_NAMES,
     FAULTHANDLER_OFF,
     MODEL_CARD_SAMPLING,
     READER_NEEDS_MIB,
     SAMPLING_ALIASES,
-    SHARED_KEYS,
     SPLIT_KEYS,
     Server,
     VISION_ON_DEMAND_BY_DEFAULT,
     VISION_RESERVE_MIB,
     _ON_DEMAND_NOT_WITH,
     _component_exe,
-    _history_call_names,
-    _is_ip,
-    _name_in,
     allowed_hosts_of,
     anthropic_error_type,
     api_key_of,
@@ -314,10 +283,7 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
     LPLines,
     LogprobEntries,
     PP_DONE_TAIL,
-    _is_json,
-    _same_json,
     _structured_logprobs,
-    _with_reasoning,
     logprob_span,
     openai_collect,
 )
@@ -358,10 +324,20 @@ from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import lifeline  # noqa: E402
-from serve.structured import StructuredOutputError, prepare_format, validated_json, extract_json  # noqa: E402
+from serve.structured import StructuredOutputError, prepare_format, validated_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
+
+_OOM_RE = re.compile(r"out of memory", re.I)
+_GPU_OOM_RE = re.compile(r"cuda|hip|vram|gpu|graphics", re.I)
+_RAM_OOM_RE = re.compile(r"bad_alloc|cannot allocate memory|not enough memory|out of memory", re.I)
+_PATH_SEP_RE = re.compile(r"[/\\]")
+_LOCAL_HOST_RE = re.compile(r"[A-Za-z]:|localhost", re.I)
+_SAFE_MODEL_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_TOOL_MEDIA_NAME_RE = re.compile(r"[0-9a-f]{64}\.(png|jpg|webp)")
+_EXE_SEP_RE = re.compile(r"[\\/:]")
+_HEX64_RE = re.compile(r"[0-9a-f]{64}")
 
 
 def popen(what: str, args: list, role: str = "engine", **kw):
@@ -1303,7 +1279,7 @@ class StrataEngine:
             return (f"The engine exited (code {rc}). Its last log line: {last} - if that does not explain it, please "
                     "report it at github.com/Niko1221/Strata/issues with the log.")
         card = next((x.strip() for x in reversed(tail.splitlines())
-                     if re.search(r"out of memory", x, re.I) and re.search(r"cuda|hip|vram|gpu|graphics", x, re.I)), "")
+                     if _OOM_RE.search(x) and _GPU_OOM_RE.search(x)), "")
         if card and rc != -9:                             # #5078: the engine aborted on a card that was full: not a RAM story, and no dmesg to read
             return ("The engine stopped because the graphics card ran out of memory (its log says: " + card[:200] + "). Close other programs "
                     "that use the graphics card and try again. If it keeps happening, keep more graphics memory free: "
@@ -1317,7 +1293,7 @@ class StrataEngine:
         # macOS, an exit nobody can read. A crash the system itself reports (an access violation, a stack overrun, an illegal instruction, a SIGSEGV) is
         # a fault in the engine, and on Windows memory never ends a process by itself (it slows down): the 0.1.69 host-copy overrun died with
         # 0xC0000005 and this text told the reporter to close programs.
-        ram_in_log = re.search(r"bad_alloc|cannot allocate memory|not enough memory|out of memory", tail, re.I)
+        ram_in_log = _RAM_OOM_RE.search(tail)
         windows = sys.platform == "win32"
         if rc != -9 and not ram_in_log and engine_crashed(rc):
             return ("The engine crashed (" + engine_exit_words(rc) + "). That is a fault in the engine itself, not a lack of memory: closing other "
@@ -1620,11 +1596,11 @@ class StrataEngine:
         if isinstance(tune, dict):
             for k in ("pcie_frac", "spec_min_p"):
                 v = tune.get(k)
-                if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 1.0:
+                if _finite_float(v) and 0.0 <= float(v) <= 1.0:
                     keys += f" {k}={float(v)!r}"
             # a layer split's prompt chunks (--prefill-pipe): 0 off, 1 evened out, > 1 the rig's b/a in tokens
             v = tune.get("prefill_pipe")
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 262144.0:
+            if _finite_float(v) and 0.0 <= float(v) <= 262144.0:
                 keys += f" pipe={float(v)!r}"
             # --aux-cpus for this request: 1 puts the engine's threads that are neither pool workers nor the host on the
             # spare CPUs, 0 leaves them where they were created (true/false or 1/0; the engine started without a spare CPU
@@ -3777,8 +3753,8 @@ class Vision:
         path = source[7:] if is_file_uri else source
         # refused before anything looks at the path: file://host/share/x.png is \\host\share\x.png ("file://C:/x.png",
         # a drive, is a client's spelling of file:///C:/x.png)
-        host = re.split(r"[/\\]", path, maxsplit=1)[0] if is_file_uri else ""
-        if network_path(path) or host and not re.fullmatch(r"[A-Za-z]:|localhost", host, re.IGNORECASE):
+        host = _PATH_SEP_RE.split(path, maxsplit=1)[0] if is_file_uri else ""
+        if network_path(path) or host and not _LOCAL_HOST_RE.fullmatch(host):
             raise ValueError("an image file must be on this computer: network paths (\\\\host\\share, //host/share, "
                              "file://host/...) are not read")
         if path and os.path.isfile(path):
@@ -4096,7 +4072,7 @@ def apply_ready_timeout(cfg: dict) -> None:
     v = cfg.get("engine_ready_s")
     if v is None:
         return
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or not v > 0:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or not v > 0:
         raise ValueError(f'"engine_ready_s" must be a number of seconds above 0, not {v!r}')
     ENGINE_READY_S = float(v)
 
@@ -4324,7 +4300,7 @@ def draft_costs_args(cfg: dict, args: list[str], exe: str | None = None) -> list
     # by default only an engine that is seen to have the option gets it; a config that asks for it by name gets it unless the engine is seen without it
     if knows is False or (not explicit and knows is not True):
         return args
-    name = re.sub(r"[^A-Za-z0-9._-]+", "-", str(cfg.get("model_name") or "model"))[:64]
+    name = _SAFE_MODEL_NAME_RE.sub("-", str(cfg.get("model_name") or "model"))[:64]
     digest = hashlib.sha256("\0".join(map(str, args)).encode("utf-8", "replace")).hexdigest()[:12]
     out = args + ["--draft-costs", str(draft_costs_dir() / f"{name}-{digest}.costs")]
     try:
@@ -6191,7 +6167,7 @@ class Service:
                 source = part.get("source", "") if isinstance(part, dict) else ""
                 if isinstance(part, dict) and part.get("type") == "image" and isinstance(source, str) and source.startswith("strata-tool-media:"):
                     name = source[len("strata-tool-media:"):]
-                    if not re.fullmatch(r"[0-9a-f]{64}\.(png|jpg|webp)", name):
+                    if not _TOOL_MEDIA_NAME_RE.fullmatch(name):
                         raise ValueError("invalid tool image reference")
                     # Clients resend old tool results. A removed cache or disabled feature must not poison
                     # every later turn; keep the other text and replace only the unavailable picture.
@@ -8063,7 +8039,7 @@ def make_handler(svc: Service):
                     return
                 name = path[len("/tool-media/"):]
                 hub = svc.mcp
-                if not re.fullmatch(r"[0-9a-f]{64}\.(png|jpg|webp)", name) or not hub or not hub.media_dir:
+                if not _TOOL_MEDIA_NAME_RE.fullmatch(name) or not hub or not hub.media_dir:
                     self._json(404, {"error": {"message": "not found"}})
                     return
                 file = Path(hub.media_dir) / name
@@ -8904,6 +8880,12 @@ def make_handler(svc: Service):
                 except OSError:
                     pass
 
+        def _sse_data(self, payload):
+            self.wfile.write(f"data: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n".encode())
+
+        def _sse_event(self, event_name: str, payload):
+            self.wfile.write(f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n".encode())
+
         def _capture(self, items, api):
             """Retain bounded input/output for the monitor without changing the API response (the items as they
             are when the monitor is off)."""
@@ -8995,7 +8977,8 @@ def make_handler(svc: Service):
 
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
-            bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
+            n_vocab = len(getattr(svc.tok, "tokens", ())) or None
+            bias_api.normalize(req.get("logit_bias"), n_vocab)
             messages, tools, kw = openai_to_messages(req)
             require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
             self._no_local_images(messages)
@@ -9021,7 +9004,6 @@ def make_handler(svc: Service):
                 # only, which a client cannot tell from the model's own answer, so the longer one is refused.
                 raise ValueError('logprobs is available with "parallel" (batch slots) only for max_tokens 1; '
                                  'run the server without "--parallel" for longer replies')
-            n_vocab = len(getattr(svc.tok, "tokens", ())) or None
             if top_logprobs(req) is not None and n_vocab:
                 # emit_lp_line indexes the logits row with each named id as given, so an id past the vocabulary
                 # would read out of bounds: refused here, before anything is sent
@@ -9029,7 +9011,7 @@ def make_handler(svc: Service):
                 if bad:
                     raise ValueError(f"allowed_token_ids: {bad[0]} is outside the vocabulary "
                                      f"(0..{n_vocab - 1})")
-            bias_api.validate_request(req, svc.engine, len(getattr(svc.tok, "tokens", ())) or None)
+            bias_api.validate_request(req, svc.engine, n_vocab)
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or [] if isinstance(t, dict)}   # #592: a second line of defence
             if use_mcp:
@@ -9075,9 +9057,9 @@ def make_handler(svc: Service):
                         tail = {"id": c["id"], "object": c["object"], "created": c["created"], "model": c["model"],
                                 "choices": [], "usage": c["usage"]}
                         for part in (head, tail):
-                            self.wfile.write(b"data: " + json.dumps(part, ensure_ascii=False, separators=(",", ":")).encode() + b"\n\n")
+                            self._sse_data(part)
                     else:
-                        self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False, separators=(",", ":")).encode() + b"\n\n")
+                        self._sse_data(c)
                     self.wfile.flush()
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
@@ -9125,8 +9107,7 @@ def make_handler(svc: Service):
             self._sse()
             try:
                 for e in events:
-                    self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
-                                     json.dumps(e, ensure_ascii=False, separators=(",", ":")).encode() + b"\n\n")
+                    self._sse_event(e["type"], e)
                     self.wfile.flush()
             except OSError:
                 self._note(outcome="disconnected")
@@ -9211,8 +9192,7 @@ def make_handler(svc: Service):
             last = time.monotonic()
 
             def send(e):
-                self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
-                                 json.dumps(e, ensure_ascii=False, separators=(",", ":")).encode() + b"\n\n")
+                self._sse_event(e["type"], e)
 
             try:
                 for e in items:
@@ -9345,7 +9325,7 @@ def make_handler(svc: Service):
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
                 tools = callable_tools = None
             force = svc.force_text(forced_call(req.get("tool_choice"), tools, callable_tools))   # "any" / {"type": "tool", "name": N}
-            max_new = token_limit(req.get("max_tokens"), "max_tokens") or 0   # 0/-1: the rest of the context
+            req_max = max_new = token_limit(req.get("max_tokens"), "max_tokens") or 0   # 0/-1: the rest of the context
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
@@ -9365,7 +9345,6 @@ def make_handler(svc: Service):
             asked_thinking = (req.get("thinking") is not None or bool(req_effort)
                               or req.get("reasoning_budget_tokens") is not None)
             ctx_limit = int(getattr(svc.engine, "max_context", 0) or 0)
-            req_max = token_limit(req.get("max_tokens"), "max_tokens") or 0
             near_limit = bool(ctx_limit >= 32768 and len(ids) >= int(ctx_limit * 0.85))
             if thinking and not asked_thinking and near_limit and kw.get("enable_thinking") is not False:
                 kw_no_think = {**kw, "enable_thinking": False}
@@ -9386,8 +9365,7 @@ def make_handler(svc: Service):
                         self.wfile.write(b": keep-alive\n\n")
                     else:
                         name, e = item
-                        self.wfile.write(f"event: {name}\n".encode() + b"data: " +
-                                         json.dumps(e, ensure_ascii=False, separators=(",", ":")).encode() + b"\n\n")
+                        self._sse_event(name, e)
                     self.wfile.flush()
             except OSError:
                 self._note(outcome="disconnected")
@@ -9396,14 +9374,7 @@ def make_handler(svc: Service):
             except EngineDied as e:                          # mid-stream: Anthropic's error event
                 self._anthropic_failed(died_note(e), "api_error")
             except QueueWaitExpired as e:
-                err = {"type": "error", "error": {"type": "rate_limit_error", "code": "queue_wait_timeout",
-                                                   "message": str(e)}}
-                self._note(error=err["error"])
-                try:
-                    self.wfile.write(b"event: error\ndata: " + json.dumps(err, separators=(",", ":")).encode() + b"\n\n")
-                    self.wfile.flush()
-                except OSError:
-                    self._note(outcome="disconnected")
+                self._anthropic_failed(str(e), "rate_limit_error", code="queue_wait_timeout")
             except ValueError as e:                          # the engine's ERR after the stream started
                 self._anthropic_failed(str(e), "api_error")
             except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:   # _post would write HTTP into the stream's body
@@ -9413,8 +9384,8 @@ def make_handler(svc: Service):
             except Exception:                                # no silent end: the client would take it for a whole answer
                 self._anthropic_failed(self._stream_crashed(), "api_error")
 
-        def _anthropic_failed(self, message, kind):
-            err = {"type": "error", "error": {"type": kind, "message": message}}
+        def _anthropic_failed(self, message, kind, code=None):
+            err = {"type": "error", "error": {"type": kind, **({"code": code} if code else {}), "message": message}}
             self._note(error=err["error"])
             try:
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err, separators=(",", ":")).encode() + b"\n\n")
@@ -9789,7 +9760,7 @@ def vision_on_demand_by_default(cfg: dict) -> bool:
     args = [str(a) for a in (cfg.get("args") or [])]
     if len(gpu_list(cfg)) > 1 or parallel_slots(cfg) or any(a in args for a in _ON_DEMAND_NOT_WITH):
         return False
-    name = re.split(r"[\\/:]", str(vis.get("exe") or ""))[-1].lower()      # a path or a "component:..." reference
+    name = _EXE_SEP_RE.split(str(vis.get("exe") or ""))[-1].lower()      # a path or a "component:..." reference
     if backend == "hip":       # AMD: the HIP reader, with the CPU reader setup wrote beside it to read when the card has no room
         return VISION_ON_DEMAND_AMD_BY_DEFAULT and name in (vision_reader.GPU_READER, vision_reader.GPU_READER + ".exe") and bool(vis.get("cpu_exe"))
     if vision_reader.shared_memory_nvidia_host():      # a DGX Spark: the reader stays loaded (owner 2026-11-11; vision_reader.shared_memory_nvidia_host)
@@ -10131,7 +10102,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     attestation_key = os.environ.pop("STRATA_OWNER_ATTEST_KEY", None)
     launch_attestation = None
     if a.owner_fd is not None:
-        if attestation_key is None or not re.fullmatch(r"[0-9a-f]{64}", attestation_key):
+        if attestation_key is None or not _HEX64_RE.fullmatch(attestation_key):
             ap.error("owned server needs a private launch attestation key")
         launch_attestation = launch_identity.attestation(bytes.fromhex(attestation_key),
                                                           config_bytes, launch_args)

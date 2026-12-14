@@ -22,7 +22,7 @@ const auto normalize_rotate = [&](float* data, const WeightRef* norm, int rows, 
 };
 // ---- resolve every tensor by name, and REFUSE rather than reading a null.  `check_layer` has already
 // asserted the shapes at load time; a missing name here is a wiring mistake.
-struct Req { const char* suf; };    const WeightRef* w_idxk = v.get("indexer.k_proj.weight");    const WeightRef* w_attnq = v.get("attn_q.weight");    const WeightRef* w_attnk = v.get("attn_k.weight");    const WeightRef* w_attnv = v.get("attn_v.weight");    const WeightRef* w_attno = v.get("attn_output.weight");    const WeightRef* w_idxq = v.get("indexer.q_proj.weight");    const WeightRef* w_qn = v.get("attn_q_norm.weight");    const WeightRef* w_kn = v.get("attn_k_norm.weight");    const WeightRef* w_iqn = v.get("indexer.q_norm.weight");    const WeightRef* w_ikn = v.get("indexer.k_norm.weight");    const char* missing = !w_idxk ? "indexer.k_proj.weight" : !w_attnq ? "attn_q.weight"                          : !w_attnk ? "attn_k.weight" : !w_attnv ? "attn_v.weight"                          : !w_attno ? "attn_output.weight" : !w_idxq ? "indexer.q_proj.weight"                          : !w_qn ? "attn_q_norm.weight" : !w_kn ? "attn_k_norm.weight"                          : !w_iqn ? "indexer.q_norm.weight" : !w_ikn ? "indexer.k_norm.weight" : nullptr;    if (missing) { err = v.name(missing) + " is missing"; return false; }    if (!w_idxk->data || !w_idxq->data || !w_qn->data || !w_kn->data || !w_iqn->data || !w_ikn->data) {        err = v.name("qsa_layer") + ": null weight data pointer";        return false;    }    if (!st.host_step || !st.host_pos || !st.step || !st.pos_dev) {        err = v.name("qsa_layer") + ": null step/pos state buffer";        return false;    }
+const WeightRef* w_idxk = v.get("indexer.k_proj.weight");    const WeightRef* w_attnq = v.get("attn_q.weight");    const WeightRef* w_attnk = v.get("attn_k.weight");    const WeightRef* w_attnv = v.get("attn_v.weight");    const WeightRef* w_attno = v.get("attn_output.weight");    const WeightRef* w_idxq = v.get("indexer.q_proj.weight");    const WeightRef* w_qn = v.get("attn_q_norm.weight");    const WeightRef* w_kn = v.get("attn_k_norm.weight");    const WeightRef* w_iqn = v.get("indexer.q_norm.weight");    const WeightRef* w_ikn = v.get("indexer.k_norm.weight");    const char* missing = !w_idxk ? "indexer.k_proj.weight" : !w_attnq ? "attn_q.weight"                          : !w_attnk ? "attn_k.weight" : !w_attnv ? "attn_v.weight"                          : !w_attno ? "attn_output.weight" : !w_idxq ? "indexer.q_proj.weight"                          : !w_qn ? "attn_q_norm.weight" : !w_kn ? "attn_k_norm.weight"                          : !w_iqn ? "indexer.q_norm.weight" : !w_ikn ? "indexer.k_norm.weight" : nullptr;    if (missing) { err = v.name(missing) + " is missing"; return false; }    if (!w_idxk->data || !w_idxq->data || !w_qn->data || !w_kn->data || !w_iqn->data || !w_ikn->data) {        err = v.name("qsa_layer") + ": null weight data pointer";        return false;    }    if (!st.host_step || !st.host_pos || !st.step || !st.pos_dev) {        err = v.name("qsa_layer") + ": null step/pos state buffer";        return false;    }
 // THE TWO BF16 PROJECTIONS: the arena holds them re-rounded to 2 B/elem, which is what `bf16_gemv` wants.
 // Reading one as f32 would walk 2x its length inside the arena without faulting.
 if (w_idxk->kind != WeightKind::Bf16InF32 || w_idxq->kind != WeightKind::Bf16InF32) {        err = v.name("indexer.*_proj.weight") + " must be engine form 1 (bf16); they are " +              std::to_string((int) w_idxk->kind) + " and " + std::to_string((int) w_idxq->kind);        return false;    }
@@ -390,7 +390,6 @@ bool block_layer_pre(const WeightTable& tables, const ModelGeometry& g, int64_t 
             gr_write(bb.R, bb.block_out, bb.inject2, gs0, bb.R, stream);
             pending_ffn = false;
         }
-        const int64_t hcd = strata::kernels::NG_HC_DIM;
         strata::kernels::PleOut po;
         // Exports must not alias the block's internal workspace. The previous diagnostic views used a
         // different layout inside that workspace: exporting gated values overwrote normalized values
@@ -560,36 +559,70 @@ public:
     static constexpr size_t kElems = static_cast<size_t>(strata::kernels::NG_N_EMBD);
     static constexpr size_t kEntryBytes = kElems * sizeof(float);
 
-    bool lookup_into(const PleLayerTokenKey& key, uint64_t budget_mib, float* out_emb) {
+    // Single-lock batch residency filter for MTP draft prefetching (avoids N lock acquisitions per token).
+    void filter_missing_batch(const PleLayerTokenKey* keys, size_t n, uint64_t budget_mib, uint8_t* is_missing) {
         std::lock_guard<std::mutex> lk(mu_);
         ensure_budget_locked_(budget_mib);
-        if (num_sets_ == 0u) return false;
-        const size_t base = static_cast<size_t>(key.hash() & (num_sets_ - 1u)) * kWays;
-        const uint64_t now = ++tick_;
-        for (size_t w = 0u; w < kWays; ++w) {
-            Slot& s = meta_[base + w];
-            if (s.valid && s.key == key) {
-                s.prev_tick = s.last_tick;
-                s.last_tick = now;
-                if (s.freq < UINT32_MAX) ++s.freq;
-                if (out_emb != nullptr) {
-                    std::memcpy(out_emb, slab_.data() + (base + w) * kElems, kEntryBytes);
-                }
-                return true;
-            }
+        if (num_sets_ == 0u) {
+            std::memset(is_missing, 1, n);
+            return;
         }
-        return false;
+        for (size_t i = 0u; i < n; ++i) {
+            const size_t base = static_cast<size_t>(keys[i].hash() & (num_sets_ - 1u)) * kWays;
+            bool found = false;
+            for (size_t w = 0u; w < kWays; ++w) {
+                if (meta_[base + w].valid && meta_[base + w].key == keys[i]) {
+                    found = true;
+                    break;
+                }
+            }
+            is_missing[i] = found ? 0u : 1u;
+        }
     }
 
-    bool contains(const PleLayerTokenKey& key, uint64_t budget_mib) {
+    // Single-lock hot-path lookup + pending staging (eliminates double lock & intermediate hit_buf copy).
+    bool lookup_and_set_pending(const strata::kernels::PleTable* table, const PleLayerTokenKey& key,
+                                uint64_t budget_mib) {
         std::lock_guard<std::mutex> lk(mu_);
         ensure_budget_locked_(budget_mib);
-        if (num_sets_ == 0u) return false;
-        const size_t base = static_cast<size_t>(key.hash() & (num_sets_ - 1u)) * kWays;
-        for (size_t w = 0u; w < kWays; ++w) {
-            if (meta_[base + w].valid && meta_[base + w].key == key) return true;
+        const float* hit_src = nullptr;
+        if (num_sets_ > 0u) {
+            const size_t base = static_cast<size_t>(key.hash() & (num_sets_ - 1u)) * kWays;
+            const uint64_t now = ++tick_;
+            for (size_t w = 0u; w < kWays; ++w) {
+                Slot& s = meta_[base + w];
+                if (s.valid && s.key == key) {
+                    s.prev_tick = s.last_tick;
+                    s.last_tick = now;
+                    if (s.freq < UINT32_MAX) ++s.freq;
+                    hit_src = slab_.data() + (base + w) * kElems;
+                    break;
+                }
+            }
         }
-        return false;
+        const bool hit = (hit_src != nullptr);
+        for (Pending& p : pending_) {
+            if (p.table == table) {
+                p.key = key;
+                p.cache_hit = hit;
+                if (hit) {
+                    if (p.emb.size() != kElems) p.emb.resize(kElems);
+                    std::memcpy(p.emb.data(), hit_src, kEntryBytes);
+                }
+                return hit;
+            }
+        }
+        Pending np;
+        np.table = table;
+        np.key = key;
+        np.cache_hit = hit;
+        if (hit) {
+            np.emb.resize(kElems);
+            std::memcpy(np.emb.data(), hit_src, kEntryBytes);
+        }
+        pending_.push_back(std::move(np));
+        pending_count_.store(static_cast<uint32_t>(pending_.size()), std::memory_order_release);
+        return hit;
     }
 
     void admit(const PleLayerTokenKey& key, uint64_t budget_mib, const float* emb) {
@@ -635,31 +668,9 @@ public:
         std::memcpy(slab_.data() + (base + victim) * kElems, emb, kEntryBytes);
     }
 
-    void set_pending(const strata::kernels::PleTable* table, const PleLayerTokenKey& key, bool cache_hit,
-                     const float* hit_emb) {
-        std::lock_guard<std::mutex> lk(mu_);
-        for (Pending& p : pending_) {
-            if (p.table == table) {
-                p.key = key;
-                p.cache_hit = cache_hit;
-                if (cache_hit && hit_emb != nullptr) {
-                    p.emb.assign(hit_emb, hit_emb + kElems);
-                } else {
-                    p.emb.clear();
-                }
-                return;
-            }
-        }
-        Pending np;
-        np.table = table;
-        np.key = key;
-        np.cache_hit = cache_hit;
-        if (cache_hit && hit_emb != nullptr) np.emb.assign(hit_emb, hit_emb + kElems);
-        pending_.push_back(std::move(np));
-    }
-
     bool take_pending(const strata::kernels::PleTable* table, PleLayerTokenKey& out_key, bool& out_hit,
                       float* out_emb) {
+        if (pending_count_.load(std::memory_order_acquire) == 0u) return false;
         std::lock_guard<std::mutex> lk(mu_);
         for (size_t i = 0u; i < pending_.size(); ++i) {
             if (pending_[i].table == table) {
@@ -670,6 +681,7 @@ public:
                 }
                 pending_[i] = std::move(pending_.back());
                 pending_.pop_back();
+                pending_count_.store(static_cast<uint32_t>(pending_.size()), std::memory_order_release);
                 return true;
             }
         }
@@ -700,7 +712,8 @@ private:
         num_sets_ = 0u;
         if (budget_mib == 0ull) return;
         const uint64_t budget_bytes = budget_mib * 1048576ull;
-        const uint64_t max_entries = budget_bytes / static_cast<uint64_t>(kEntryBytes);
+        constexpr uint64_t kSlotTotalBytes = static_cast<uint64_t>(kEntryBytes + sizeof(Slot));
+        const uint64_t max_entries = budget_bytes / kSlotTotalBytes;
         const uint64_t raw_sets = max_entries / kWays;
         if (raw_sets == 0ull) return;
         size_t sets = 1u;
@@ -717,6 +730,7 @@ private:
     std::vector<Slot> meta_;
     std::vector<float> slab_;
     std::vector<Pending> pending_;
+    std::atomic<uint32_t> pending_count_{0u};
 };
 
 PleLayerRamCache& ple_layer_ram_cache() {
@@ -740,20 +754,33 @@ size_t ple_prefetch_mtp_draft_tokens(const PleRun& p, const int32_t* draft_token
     const uint32_t max_q = ple_layer_queue_depth();
     const uint64_t cache_mib = ple_layer_ram_cache_mib();
     const size_t limit = std::min<size_t>(n_draft, static_cast<size_t>(max_q));
+    PleLayerTokenKey keys[256];
+    int32_t hists[256][2];
+    uint8_t missing[256];
     int32_t hist[2] = {prev2 != nullptr ? prev2[0] : strata::kernels::TOKEN_NULL,
                        prev2 != nullptr ? prev2[1] : strata::kernels::TOKEN_NULL};
-    size_t prefetched = 0u;
     for (size_t i = 0u; i < limit; ++i) {
         const int32_t tok = draft_tokens[i];
-        const PleLayerTokenKey key = make_ple_layer_key(p, tok, hist[0], hist[1]);
-        if (cache_mib == 0ull || !ple_layer_ram_cache().contains(key, cache_mib)) {
+        hists[i][0] = hist[0];
+        hists[i][1] = hist[1];
+        keys[i] = make_ple_layer_key(p, tok, hist[0], hist[1]);
+        hist[0] = hist[1];
+        hist[1] = tok;
+    }
+    if (cache_mib == 0ull) {
+        std::memset(missing, 1, limit);
+    } else {
+        ple_layer_ram_cache().filter_missing_batch(keys, limit, cache_mib, missing);
+    }
+    size_t prefetched = 0u;
+    for (size_t i = 0u; i < limit; ++i) {
+        if (missing[i] != 0u) {
+            const int32_t tok = draft_tokens[i];
             uint32_t rows[strata::kernels::PLE_N_HEADS];
-            strata::kernels::ngram_rows(&tok, hist, 1, p.consts, rows);
+            strata::kernels::ngram_rows(&tok, hists[i], 1, p.consts, rows);
             p.table->prefetch_rows(rows);
             ++prefetched;
         }
-        hist[0] = hist[1];
-        hist[1] = tok;
     }
     return prefetched;
 }
@@ -765,15 +792,9 @@ bool ple_issue_token(const PleRun& p, std::string& err) {
         const uint64_t cache_mib = ple_layer_ram_cache_mib();
         if (cache_mib > 0ull) {
             const PleLayerTokenKey key = make_ple_layer_key(p, p.token[0], p.prev[0], p.prev[1]);
-            thread_local std::vector<float> hit_buf;
-            if (hit_buf.size() != static_cast<size_t>(strata::kernels::NG_N_EMBD)) {
-                hit_buf.resize(static_cast<size_t>(strata::kernels::NG_N_EMBD));
-            }
-            if (ple_layer_ram_cache().lookup_into(key, cache_mib, hit_buf.data())) {
-                ple_layer_ram_cache().set_pending(p.table, key, true, hit_buf.data());
+            if (ple_layer_ram_cache().lookup_and_set_pending(p.table, key, cache_mib)) {
                 return true;
             }
-            ple_layer_ram_cache().set_pending(p.table, key, false, nullptr);
             recorded_pending = true;
         }
     }

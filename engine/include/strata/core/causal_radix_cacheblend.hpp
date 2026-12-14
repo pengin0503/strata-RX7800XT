@@ -12,7 +12,6 @@
 #include <cstdint>
 #include <limits>
 #include <list>
-#include <map>
 #include <memory>
 #include <span>
 #include <unordered_map>
@@ -41,8 +40,7 @@ inline constexpr std::size_t causal_radix_cacheblend_sat_add(
 
 inline double causal_radix_cacheblend_sanitize_ratio(
     double ratio, double fallback = kCausalRadixCacheBlendDefaultHkvdRatio) noexcept {
-    const double finite = sota_common::sanitize_finite_f64(ratio, fallback);
-    return std::isfinite(ratio) ? std::clamp(finite, 0.0, 1.0) : fallback;
+    return std::clamp(sota_common::sanitize_finite_f64(ratio, fallback), 0.0, 1.0);
 }
 
 inline std::int64_t causal_radix_cacheblend_safe_pos_delta(
@@ -66,27 +64,44 @@ inline constexpr std::uint64_t causal_radix_cacheblend_splitmix64(std::uint64_t 
     return x ^ (x >> 31);
 }
 
+namespace detail {
+
+inline constexpr std::uint64_t kCacheBlendFnvOffsetBasis = 14695981039346656037ULL;
+inline constexpr std::uint64_t kCacheBlendFnvPrime = 1099511628211ULL;
+
+inline std::uint64_t cacheblend_fnv_init_len(std::uint64_t len) noexcept {
+    std::uint64_t h = kCacheBlendFnvOffsetBasis;
+    for (int shift = 0; shift < 64; shift += 8) {
+        h ^= (len >> shift) & 0xffULL;
+        h *= kCacheBlendFnvPrime;
+    }
+    return h;
+}
+
+inline std::uint64_t cacheblend_fnv_feed(std::uint64_t h,
+                                         std::span<const std::int32_t> tokens) noexcept {
+    for (const std::int32_t tok : tokens) {
+        const std::uint32_t u = static_cast<std::uint32_t>(tok);
+        h ^= (u & 0xffU);         h *= kCacheBlendFnvPrime;
+        h ^= ((u >> 8) & 0xffU);  h *= kCacheBlendFnvPrime;
+        h ^= ((u >> 16) & 0xffU); h *= kCacheBlendFnvPrime;
+        h ^= ((u >> 24) & 0xffU); h *= kCacheBlendFnvPrime;
+    }
+    return h;
+}
+
+inline std::uint64_t cacheblend_fnv_finish(std::uint64_t h) noexcept {
+    const std::uint64_t mixed = causal_radix_cacheblend_splitmix64(h);
+    return (mixed == 0ULL) ? 1ULL : mixed;
+}
+
+}  // namespace detail
+
 inline std::uint64_t causal_radix_cacheblend_hash_tokens(
     std::span<const std::int32_t> tokens) noexcept {
     if (tokens.empty()) return 0ULL;
-    constexpr std::uint64_t kFnvOffsetBasis = 14695981039346656037ULL;
-    constexpr std::uint64_t kFnvPrime = 1099511628211ULL;
-
-    std::uint64_t h = kFnvOffsetBasis;
-    const std::uint64_t len = static_cast<std::uint64_t>(tokens.size());
-    for (int shift = 0; shift < 64; shift += 8) {
-        h ^= (len >> shift) & 0xffULL;
-        h *= kFnvPrime;
-    }
-    for (const std::int32_t tok : tokens) {
-        const std::uint32_t u = static_cast<std::uint32_t>(tok);
-        h ^= (u & 0xffU);         h *= kFnvPrime;
-        h ^= ((u >> 8) & 0xffU);  h *= kFnvPrime;
-        h ^= ((u >> 16) & 0xffU); h *= kFnvPrime;
-        h ^= ((u >> 24) & 0xffU); h *= kFnvPrime;
-    }
-    const std::uint64_t mixed = causal_radix_cacheblend_splitmix64(h);
-    return (mixed == 0ULL) ? 1ULL : mixed;
+    const std::uint64_t h = detail::cacheblend_fnv_init_len(static_cast<std::uint64_t>(tokens.size()));
+    return detail::cacheblend_fnv_finish(detail::cacheblend_fnv_feed(h, tokens));
 }
 
 struct CausalRadixCacheBlendConfig {
@@ -177,45 +192,41 @@ inline std::vector<std::size_t> causal_radix_cacheblend_select_hkvd_indices(
     const std::size_t hkvd_budget =
         std::min(n, static_cast<std::size_t>(std::ceil(static_cast<double>(n) * ratio)));
 
-    std::vector<std::uint8_t> selected(n, 0U);
+    const std::size_t front = (clamped_boundary / 2U) + (clamped_boundary & 1U);
+    const std::size_t back = clamped_boundary - front;
+    const std::size_t interior_end = n - back;
+
     std::vector<std::size_t> out;
     out.reserve(std::min(n, causal_radix_cacheblend_sat_add(clamped_boundary, hkvd_budget)));
 
-    const std::size_t front = (clamped_boundary / 2U) + (clamped_boundary & 1U);
-    const std::size_t back = clamped_boundary - front;
-    for (std::size_t i = 0U; i < front; ++i) {
-        if (!selected[i]) { selected[i] = 1U; out.push_back(i); }
-    }
-    for (std::size_t j = 0U; j < back; ++j) {
-        const std::size_t idx = n - 1U - j;
-        if (!selected[idx]) { selected[idx] = 1U; out.push_back(idx); }
-    }
+    for (std::size_t i = 0U; i < front; ++i) out.push_back(i);
 
-    if (hkvd_budget > 0U && out.size() < n) {
-        struct ScoredIdx { std::size_t idx; float score; };
-        std::vector<ScoredIdx> candidates;
-        candidates.reserve(n - out.size());
-        for (std::size_t i = 0U; i < n; ++i) {
-            if (!selected[i]) {
+    if (hkvd_budget > 0U && front < interior_end) {
+        const std::size_t interior_len = interior_end - front;
+        const std::size_t take = std::min(hkvd_budget, interior_len);
+        if (take == interior_len) {
+            for (std::size_t i = front; i < interior_end; ++i) out.push_back(i);
+        } else {
+            struct ScoredIdx { std::size_t idx; float score; };
+            std::vector<ScoredIdx> candidates;
+            candidates.reserve(interior_len);
+            for (std::size_t i = front; i < interior_end; ++i) {
                 const float clean = sota_common::sanitize_finite_f32(kv_l2_deviations[i], 0.0f);
                 candidates.push_back(ScoredIdx{i, clean > 0.0f ? clean : 0.0f});
             }
-        }
-        const std::size_t take = std::min(hkvd_budget, candidates.size());
-        if (take > 0U) {
             auto cmp = [](const ScoredIdx& a, const ScoredIdx& b) noexcept {
                 return (a.score != b.score) ? (a.score > b.score) : (a.idx < b.idx);
             };
-            if (take < candidates.size()) {
-                std::nth_element(candidates.begin(),
-                                 candidates.begin() + static_cast<std::ptrdiff_t>(take),
-                                 candidates.end(), cmp);
-            }
+            std::nth_element(candidates.begin(),
+                             candidates.begin() + static_cast<std::ptrdiff_t>(take),
+                             candidates.end(), cmp);
+            const std::size_t mid_start = out.size();
             for (std::size_t k = 0U; k < take; ++k) out.push_back(candidates[k].idx);
+            std::sort(out.begin() + static_cast<std::ptrdiff_t>(mid_start), out.end());
         }
     }
 
-    std::sort(out.begin(), out.end());
+    for (std::size_t i = interior_end; i < n; ++i) out.push_back(i);
     return out;
 }
 
@@ -246,14 +257,14 @@ public:
 
         while (pos < tokens.size()) {
             const std::int32_t first_tok = tokens[pos];
-            auto it = curr->children.find(first_tok);
-            if (it == curr->children.end()) {
+            auto it = curr->find_child(first_tok);
+            if (it == curr->children.end() || it->first != first_tok) {
                 auto leaf = std::make_unique<RadixNode>();
                 leaf->edge_tokens.assign(tokens.begin() + static_cast<std::ptrdiff_t>(pos), tokens.end());
                 leaf->kv_handle = kv_handle;
                 leaf->last_access_tick = tick;
                 leaf->is_registered_end = true;
-                curr->children.emplace(first_tok, std::move(leaf));
+                curr->children.emplace(it, first_tok, std::move(leaf));
                 ++prefix_node_count_;
                 ++prefix_entry_count_;
                 return true;
@@ -278,7 +289,7 @@ public:
                     old_child->edge_tokens.begin(),
                     old_child->edge_tokens.begin() + static_cast<std::ptrdiff_t>(common));
                 const std::int32_t old_next_tok = old_child->edge_tokens[0];
-                split_node->children.emplace(old_next_tok, std::move(old_child));
+                split_node->insert_child(old_next_tok, std::move(old_child));
 
                 RadixNode* split_raw = split_node.get();
                 it->second = std::move(split_node);
@@ -302,7 +313,7 @@ public:
                 new_leaf->last_access_tick = tick;
                 new_leaf->is_registered_end = true;
                 const std::int32_t new_next_tok = new_leaf->edge_tokens[0];
-                split_raw->children.emplace(new_next_tok, std::move(new_leaf));
+                split_raw->insert_child(new_next_tok, std::move(new_leaf));
                 ++prefix_node_count_;
                 ++prefix_entry_count_;
                 return true;
@@ -359,8 +370,8 @@ public:
         std::size_t pos = 0U;
 
         while (pos < prompt_tokens.size()) {
-            auto it = curr->children.find(prompt_tokens[pos]);
-            if (it == curr->children.end()) break;
+            auto it = curr->find_child(prompt_tokens[pos]);
+            if (it == curr->children.end() || it->first != prompt_tokens[pos]) break;
             RadixNode* child = it->second.get();
             const std::size_t edge_len = child->edge_tokens.size();
             const std::size_t limit = std::min(edge_len, prompt_tokens.size() - pos);
@@ -392,17 +403,14 @@ public:
             return {};
         }
 
-        std::vector<std::int32_t> flat;
-        flat.reserve(total_len);
-        for (const auto& seg : segments) {
-            flat.insert(flat.end(), seg.tokens.begin(), seg.tokens.end());
-        }
-
-        const PrefixMatchResult prefix = match_stage1_prefix(std::span<const std::int32_t>(flat));
+        const PrefixMatchResult prefix = match_stage1_prefix_segments(segments);
         CausalRadixCacheBlendPlan plan;
-        plan.total_tokens = flat.size();
+        plan.total_tokens = total_len;
         plan.stage1_prefix_tokens = prefix.matched_tokens;
-        append_stage1_prefix_span(plan, std::span<const std::int32_t>(flat), prefix);
+        if (prefix.matched_tokens > 0U) {
+            append_stage1_prefix_span_hashed(
+                plan, hash_segments_prefix(segments, prefix.matched_tokens), prefix);
+        }
 
         const bool run_stage2 =
             (prefix.matched_tokens > 0U) || config_.allow_stage2_without_prefix;
@@ -410,7 +418,7 @@ public:
         for (const auto& seg : segments) {
             const std::size_t seg_len = seg.tokens.size();
             if (seg_len == 0U) continue;
-            const std::size_t seg_end = cursor + seg_len;
+            const std::size_t seg_end = causal_radix_cacheblend_sat_add(cursor, seg_len);
             if (seg_end <= prefix.matched_tokens) {
                 cursor = seg_end;
                 continue;
@@ -441,7 +449,12 @@ public:
         CausalRadixCacheBlendPlan plan;
         plan.total_tokens = prompt_tokens.size();
         plan.stage1_prefix_tokens = prefix.matched_tokens;
-        append_stage1_prefix_span(plan, prompt_tokens, prefix);
+        if (prefix.matched_tokens > 0U) {
+            append_stage1_prefix_span_hashed(
+                plan,
+                causal_radix_cacheblend_hash_tokens(prompt_tokens.subspan(0U, prefix.matched_tokens)),
+                prefix);
+        }
 
         const bool run_stage2 =
             (prefix.matched_tokens > 0U) || config_.allow_stage2_without_prefix;
@@ -477,11 +490,26 @@ public:
 
 private:
     struct RadixNode {
+        using ChildEntry = std::pair<std::int32_t, std::unique_ptr<RadixNode>>;
         std::vector<std::int32_t> edge_tokens;
-        std::map<std::int32_t, std::unique_ptr<RadixNode>> children;
+        std::vector<ChildEntry> children;  // Sorted by first token for cache locality & determinism
         std::uint64_t kv_handle = 0ULL;
         std::uint64_t last_access_tick = 0ULL;
         bool is_registered_end = false;
+
+        std::vector<ChildEntry>::iterator find_child(std::int32_t key) noexcept {
+            return std::lower_bound(children.begin(), children.end(), key,
+                                    [](const ChildEntry& e, std::int32_t k) noexcept { return e.first < k; });
+        }
+        std::vector<ChildEntry>::const_iterator find_child(std::int32_t key) const noexcept {
+            return std::lower_bound(children.begin(), children.end(), key,
+                                    [](const ChildEntry& e, std::int32_t k) noexcept { return e.first < k; });
+        }
+        void insert_child(std::int32_t key, std::unique_ptr<RadixNode> node) {
+            auto it = find_child(key);
+            if (it != children.end() && it->first == key) it->second = std::move(node);
+            else children.emplace(it, key, std::move(node));
+        }
     };
 
     struct RagChunkEntry {
@@ -492,16 +520,93 @@ private:
         std::uint64_t chunk_id = 0ULL;
     };
 
-    void append_stage1_prefix_span(CausalRadixCacheBlendPlan& plan,
-                                   std::span<const std::int32_t> tokens,
-                                   const PrefixMatchResult& prefix) {
-        if (prefix.matched_tokens == 0U) return;
+    [[nodiscard]] PrefixMatchResult match_stage1_prefix_segments(
+        std::span<const CausalRadixCacheBlendSegmentInput> segments) {
+        PrefixMatchResult result;
+        if (prefix_root_ == nullptr) return result;
+
+        std::size_t seg_idx = 0U;
+        std::size_t seg_pos = 0U;
+        auto advance_nonempty = [&]() noexcept -> bool {
+            while (seg_idx < segments.size() && seg_pos >= segments[seg_idx].tokens.size()) {
+                ++seg_idx;
+                seg_pos = 0U;
+            }
+            return seg_idx < segments.size();
+        };
+        if (!advance_nonempty()) return result;
+
+        const std::uint64_t tick = ++clock_;
+        RadixNode* curr = prefix_root_.get();
+        std::size_t matched = 0U;
+
+        while (advance_nonempty()) {
+            const std::int32_t first_tok = segments[seg_idx].tokens[seg_pos];
+            auto it = curr->find_child(first_tok);
+            if (it == curr->children.end() || it->first != first_tok) break;
+
+            RadixNode* child = it->second.get();
+            const std::size_t edge_len = child->edge_tokens.size();
+            std::size_t common = 0U;
+
+            while (common < edge_len && advance_nonempty()) {
+                const auto cur_span = segments[seg_idx].tokens;
+                const std::size_t step = std::min(edge_len - common, cur_span.size() - seg_pos);
+                std::size_t k = 0U;
+                while (k < step && child->edge_tokens[common + k] == cur_span[seg_pos + k]) ++k;
+                common += k;
+                seg_pos += k;
+                if (k < step) break;
+            }
+
+            if (common > 0U) {
+                child->last_access_tick = tick;
+                result.kv_handle = child->kv_handle;
+                matched += common;
+            }
+            if (common < edge_len) break;
+            curr = child;
+        }
+
+        result.matched_tokens = matched;
+        return result;
+    }
+
+    [[nodiscard]] static std::uint64_t hash_segments_prefix(
+        std::span<const CausalRadixCacheBlendSegmentInput> segments,
+        std::size_t count) noexcept {
+        if (count == 0U) return 0ULL;
+        std::uint64_t h = detail::cacheblend_fnv_init_len(static_cast<std::uint64_t>(count));
+        std::size_t rem = count;
+        for (const auto& seg : segments) {
+            if (rem == 0U) break;
+            if (seg.tokens.empty()) continue;
+            const std::size_t take = std::min(rem, seg.tokens.size());
+            h = detail::cacheblend_fnv_feed(h, seg.tokens.subspan(0U, take));
+            rem -= take;
+        }
+        return detail::cacheblend_fnv_finish(h);
+    }
+
+    void compute_recompute_budget(std::size_t len,
+                                  std::size_t& boundary,
+                                  std::size_t& effective_hkvd,
+                                  std::size_t& total_recompute) const noexcept {
+        boundary = std::min(len, config_.boundary_tokens_per_chunk);
+        const std::size_t raw_hkvd = static_cast<std::size_t>(
+            std::ceil(static_cast<double>(len) * config_.hkvd_recompute_ratio));
+        total_recompute = std::min(len, causal_radix_cacheblend_sat_add(raw_hkvd, boundary));
+        effective_hkvd = (total_recompute >= boundary) ? (total_recompute - boundary) : 0U;
+    }
+
+    void append_stage1_prefix_span_hashed(CausalRadixCacheBlendPlan& plan,
+                                          std::uint64_t prefix_hash,
+                                          const PrefixMatchResult& prefix) {
         ++stats_.stage1_prefix_hits;
         CausalRadixCacheBlendSpan pspan;
         pspan.kind = CausalRadixCacheBlendSpanKind::Stage1RadixPrefix;
         pspan.token_count = prefix.matched_tokens;
-        pspan.content_hash =
-            causal_radix_cacheblend_hash_tokens(tokens.subspan(0U, prefix.matched_tokens));
+        pspan.content_hash = prefix_hash;
         pspan.kv_handle = prefix.kv_handle;
         plan.spans.push_back(pspan);
     }
@@ -521,13 +626,8 @@ private:
                 rag_lru_.splice(rag_lru_.begin(), rag_lru_, it->second);
                 const RagChunkEntry& entry = *(it->second);
 
-                const std::size_t boundary = std::min(len, config_.boundary_tokens_per_chunk);
-                const std::size_t raw_hkvd = static_cast<std::size_t>(
-                    std::ceil(static_cast<double>(len) * config_.hkvd_recompute_ratio));
-                const std::size_t total_recompute =
-                    std::min(len, causal_radix_cacheblend_sat_add(raw_hkvd, boundary));
-                const std::size_t effective_hkvd =
-                    (total_recompute >= boundary) ? (total_recompute - boundary) : 0U;
+                std::size_t boundary = 0U, effective_hkvd = 0U, total_recompute = 0U;
+                compute_recompute_budget(len, boundary, effective_hkvd, total_recompute);
 
                 CausalRadixCacheBlendSpan span;
                 span.kind = CausalRadixCacheBlendSpanKind::Stage2RagCached;
@@ -589,11 +689,8 @@ private:
 
         std::size_t prefix_as_cb = 0U;
         if (plan.stage1_prefix_tokens > 0U) {
-            const std::size_t p_len = plan.stage1_prefix_tokens;
-            const std::size_t p_bound = std::min(p_len, config_.boundary_tokens_per_chunk);
-            const std::size_t p_hkvd = static_cast<std::size_t>(
-                std::ceil(static_cast<double>(p_len) * config_.hkvd_recompute_ratio));
-            prefix_as_cb = std::min(p_len, causal_radix_cacheblend_sat_add(p_hkvd, p_bound));
+            std::size_t p_bound = 0U, p_hkvd = 0U;
+            compute_recompute_budget(plan.stage1_prefix_tokens, p_bound, p_hkvd, prefix_as_cb);
         }
         plan.cacheblend_only_compute_tokens =
             causal_radix_cacheblend_sat_add(prefix_as_cb, plan.effective_compute_tokens);
@@ -636,8 +733,8 @@ private:
         const RadixNode* curr = prefix_root_.get();
         std::size_t pos = 0U;
         while (pos < tokens.size()) {
-            auto it = curr->children.find(tokens[pos]);
-            if (it == curr->children.end()) return false;
+            auto it = curr->find_child(tokens[pos]);
+            if (it == curr->children.end() || it->first != tokens[pos]) return false;
             const RadixNode* child = it->second.get();
             const std::size_t edge_len = child->edge_tokens.size();
             if (tokens.size() - pos < edge_len) return false;
@@ -651,16 +748,17 @@ private:
     }
 
     void find_oldest_leaf_dfs(RadixNode* node, RadixNode*& best_parent,
-                              std::int32_t& best_key, std::uint64_t& oldest_tick) noexcept {
-        for (auto& [key, child_ptr] : node->children) {
-            if (child_ptr->children.empty()) {
-                if (best_parent == nullptr || child_ptr->last_access_tick < oldest_tick) {
-                    oldest_tick = child_ptr->last_access_tick;
+                              std::size_t& best_idx, std::uint64_t& oldest_tick) noexcept {
+        for (std::size_t i = 0U; i < node->children.size(); ++i) {
+            RadixNode* child = node->children[i].second.get();
+            if (child->children.empty()) {
+                if (best_parent == nullptr || child->last_access_tick < oldest_tick) {
+                    oldest_tick = child->last_access_tick;
                     best_parent = node;
-                    best_key = key;
+                    best_idx = i;
                 }
             } else {
-                find_oldest_leaf_dfs(child_ptr.get(), best_parent, best_key, oldest_tick);
+                find_oldest_leaf_dfs(child, best_parent, best_idx, oldest_tick);
             }
         }
     }
@@ -675,7 +773,7 @@ private:
                 continue;
             }
             if (!child->is_registered_end && child->children.size() == 1U) {
-                std::unique_ptr<RadixNode> grand = std::move(child->children.begin()->second);
+                std::unique_ptr<RadixNode> grand = std::move(child->children.front().second);
                 grand->edge_tokens.insert(grand->edge_tokens.begin(),
                                           child->edge_tokens.begin(), child->edge_tokens.end());
                 it->second = std::move(grand);
@@ -688,12 +786,11 @@ private:
     bool evict_oldest_prefix_leaf() {
         if (prefix_root_ == nullptr || prefix_root_->children.empty()) return false;
         RadixNode* best_parent = nullptr;
-        std::int32_t best_key = 0;
+        std::size_t best_idx = 0U;
         std::uint64_t oldest_tick = std::numeric_limits<std::uint64_t>::max();
-        find_oldest_leaf_dfs(prefix_root_.get(), best_parent, best_key, oldest_tick);
-        if (best_parent == nullptr) return false;
-        auto it = best_parent->children.find(best_key);
-        if (it == best_parent->children.end()) return false;
+        find_oldest_leaf_dfs(prefix_root_.get(), best_parent, best_idx, oldest_tick);
+        if (best_parent == nullptr || best_idx >= best_parent->children.size()) return false;
+        auto it = best_parent->children.begin() + static_cast<std::ptrdiff_t>(best_idx);
         if (it->second->is_registered_end && prefix_entry_count_ > 0U) --prefix_entry_count_;
         best_parent->children.erase(it);
         if (prefix_node_count_ > 0U) --prefix_node_count_;

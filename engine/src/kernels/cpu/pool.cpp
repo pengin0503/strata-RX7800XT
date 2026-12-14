@@ -70,7 +70,7 @@ std::chrono::microseconds dynamic_pool_spin_us(std::chrono::microseconds fallbac
     return fallback;
 }
 
-uint64_t umwait_cycles() {
+[[maybe_unused]] uint64_t umwait_cycles() {
     long long v = 0;
     if (!parse_nonneg_ll(std::getenv("STRATA_POOL_UMWAIT"), v) || v <= 0) return (uint64_t) 0;
 #if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)   // MSVC proper: clang-cl (the Windows HIP build) has no WAITPKG intrinsics by default
@@ -176,7 +176,8 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
         spin_before_sleep_ = std::chrono::microseconds(1500);
     }
 #endif
-    spin_before_sleep_ = dynamic_pool_spin_us(spin_before_sleep_);
+    // Note: keep spin_before_sleep_ as the default fallback; worker() re-reads STRATA_CPU_POOL_SPIN_US /
+    // STRATA_POOL_SPIN_US dynamically per park cycle via dynamic_pool_spin_us(spin_before_sleep_).
     // STRATA_NUMA_SPLIT, read here for the worker count (the split itself is decided below, once the count is known).
     // 0.2.2: with 2 or more NUMA nodes and neither variable set the split is tried by itself, and STRATA_NUMA_POOL=0 turns that
     // off (numa_pool.hpp).  One node: pick_numa_pool says Unchanged and nothing below differs from the pool before the split.
@@ -458,9 +459,12 @@ void ExpertPool::publish() {
         }
 #elif defined(__linux__)
         if (fast_wake_) {
-            const int wake_n = stop_.load(std::memory_order_acquire)
+            // Under NUMA split (numa_n_ > 0), workers only drain their own slice; a partial futex wake
+            // could wake threads exclusively from one slice and starve the other. Always wake all on
+            // stop, per-worker batches, or NUMA-split pools.
+            const int wake_n = (stop_.load(std::memory_order_acquire) || per_worker_ || numa_n_ > 0)
                                    ? INT_MAX
-                                   : (per_worker_ ? n_ : (std::max)(1, (std::min)(njobs_, n_)));
+                                   : (std::max)(1, (std::min)(njobs_, n_));
             linux_futex_wake(&epoch_, wake_n);
             return;
         }
@@ -472,8 +476,6 @@ void ExpertPool::publish() {
 
 void ExpertPool::worker(int id) {
     uint32_t seen = 0;
-    [[maybe_unused]] const uint64_t um = umwait_cycles();
-    const bool adaptive_spin = zen5_adaptive_spin_on();
     const bool dg = diag_pool_on();
 #if defined(_WIN32)
     constexpr bool kIsWin = true;
@@ -506,7 +508,7 @@ void ExpertPool::worker(int id) {
         uint32_t spins = 0;
         // Re-read STRATA_CPU_POOL_SPIN_US / STRATA_POOL_SPIN_US dynamically per park cycle (never static-cached).
         const auto spin_budget = dynamic_pool_spin_us(spin_before_sleep_);
-        const bool park_adaptive = adaptive_spin || zen5_adaptive_spin_on();
+        const bool park_adaptive = zen5_adaptive_spin_on();
         const uint32_t poll_mask = spin_budget.count() < 500 ? 127u : 1023u;
 #if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)   // MSVC proper: clang-cl (the Windows HIP build) has no WAITPKG intrinsics by default
         const uint64_t um_cur = umwait_cycles();
@@ -716,7 +718,9 @@ void ExpertPool::wait_parked(const char* what) {
                 // Spin on this straggler's cache line without touching already-parked workers' lines.
             } else {
                 int next_busy = -1;
-                for (int i = 0; i < n_; ++i) {
+                // Workers monotonically transition parked 0 -> 1 during wait_parked (only the host bumps epoch_),
+                // so 0..first_busy are already parked; resume scanning from first_busy + 1.
+                for (int i = first_busy + 1; i < n_; ++i) {
                     if (wstate_[(size_t) i].parked.load(std::memory_order_acquire) == 0) {
                         next_busy = i;
                         break;

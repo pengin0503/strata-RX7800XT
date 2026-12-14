@@ -259,7 +259,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     return false;
                 // T4-4: m.ple_emb is read only by run_ple_block at layer 1; release it immediately on m.cs so the
                 // next chunk's async H2D upload on m.ple_copy overlaps with layers 1..LE-1 and next chunk's layer 0.
-                if (ple_used_side_generic && m.ple_copy != nullptr && m.ple_raw_free != nullptr) {
+                // Record whenever m.ple_copy/m.ple_raw_free exist (even if this chunk used compact/cs) to close cross-mode races.
+                if (m.ple_copy != nullptr && m.ple_raw_free != nullptr) {
                     if (cudaEventRecord(m.ple_raw_free, m.cs) != cudaSuccess) {
                         err = std::string("prefill: the PLE rows' release event failed: ") + cudaGetErrorString(cudaGetLastError());
                         return false;

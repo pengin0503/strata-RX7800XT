@@ -13,15 +13,16 @@
 #define STRATA_COMMON_RX7800XT_KV_TIERED_PAGER_HPP
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <string>
-#include <unordered_map>
+#include <limits>
+#include <string_view>
 #include <utility>
 #include <vector>
+
+#include "strata/common/rx7800xt_env_guard.hpp"
 
 namespace strata {
 namespace common {
@@ -37,33 +38,37 @@ inline constexpr const char* kEnvAliasQsaHostOffload = "STRATA_QSA_HOST_KV_OFFLO
 
 namespace kv_pager_detail {
 
-inline bool ascii_iequals_truthy(const char* raw) noexcept {
-    if (raw == nullptr || raw[0] == '\0') {
-        return false;
+inline bool iequals_sv(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        char ca = a[i];
+        char cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
+        if (ca != cb) return false;
     }
-    std::string s(raw);
-    for (char& ch : s) {
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    }
-    return s == "1" || s == "on" || s == "true" || s == "yes";
+    return true;
 }
 
-inline bool ascii_iequals_falsy(const char* raw) noexcept {
-    if (raw == nullptr || raw[0] == '\0') {
-        return false;
+// Returns +1 for truthy ("1","on","true","yes"), -1 for falsy ("0","off","false","no"), 0 otherwise.
+inline int parse_env_tribool(const char* raw) noexcept {
+    if (raw == nullptr || raw[0] == '\0') return 0;
+    const std::string_view sv(raw);
+    if (sv == "1" || iequals_sv(sv, "on") || iequals_sv(sv, "true") || iequals_sv(sv, "yes")) {
+        return 1;
     }
-    std::string s(raw);
-    for (char& ch : s) {
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (sv == "0" || iequals_sv(sv, "off") || iequals_sv(sv, "false") || iequals_sv(sv, "no")) {
+        return -1;
     }
-    return s == "0" || s == "off" || s == "false" || s == "no";
+    return 0;
 }
 
-inline const char* read_env_cstr(const char* name) noexcept {
-    if (name == nullptr || name[0] == '\0') {
-        return nullptr;
-    }
-    return std::getenv(name);
+inline constexpr uint64_t sat_add_u64(uint64_t a, uint64_t b) noexcept {
+    return (a > UINT64_MAX - b) ? UINT64_MAX : (a + b);
+}
+
+inline float sanitize_salience(float s) noexcept {
+    return std::isfinite(s) ? s : 0.0f;
 }
 
 }  // namespace kv_pager_detail
@@ -78,18 +83,18 @@ struct KvPagerEnvState {
 
 inline KvPagerEnvState query_rx7800xt_kv_pager_env() noexcept {
     KvPagerEnvState state{};
-    const char* primary = kv_pager_detail::read_env_cstr(kEnvPrimaryKvPager);
-    if (kv_pager_detail::ascii_iequals_falsy(primary)) {
+    const int primary_tb = kv_pager_detail::parse_env_tribool(default_env_lookup(kEnvPrimaryKvPager));
+    if (primary_tb < 0) {
         // Explicit primary override to OFF keeps the pager disabled.
         return state;
     }
-    state.primary_set = kv_pager_detail::ascii_iequals_truthy(primary);
+    state.primary_set = (primary_tb > 0);
     state.minicpm5_octave_kv =
-        kv_pager_detail::ascii_iequals_truthy(kv_pager_detail::read_env_cstr(kEnvAliasMiniCpm5Octave));
+        kv_pager_detail::parse_env_tribool(default_env_lookup(kEnvAliasMiniCpm5Octave)) > 0;
     state.gemma4_kv_ring =
-        kv_pager_detail::ascii_iequals_truthy(kv_pager_detail::read_env_cstr(kEnvAliasGemma4Ring));
+        kv_pager_detail::parse_env_tribool(default_env_lookup(kEnvAliasGemma4Ring)) > 0;
     state.qsa_host_kv_offload =
-        kv_pager_detail::ascii_iequals_truthy(kv_pager_detail::read_env_cstr(kEnvAliasQsaHostOffload));
+        kv_pager_detail::parse_env_tribool(default_env_lookup(kEnvAliasQsaHostOffload)) > 0;
     state.enabled = state.primary_set || state.minicpm5_octave_kv ||
                     state.gemma4_kv_ring || state.qsa_host_kv_offload;
     return state;
@@ -146,57 +151,33 @@ struct ModelKvConstraintPolicy {
 
     constexpr bool is_precision_allowed(KvPrecision p) const noexcept {
         switch (p) {
-            case KvPrecision::F16:
-                return allow_f16_kv;
-            case KvPrecision::Q8_0:
-                return allow_q8_kv;
+            case KvPrecision::F16:                   return allow_f16_kv;
+            case KvPrecision::Q8_0:                  return allow_q8_kv;
             case KvPrecision::K8V4:
-                // Disallow K8V4 on Gemma4 global D=512 where Q4_0/K8V4 degrades KL.
-                if (family == ModelFamilyKind::Gemma4_Global_D512) {
-                    return false;
-                }
-                return allow_k8v4_kv;
-            case KvPrecision::Q4_0:
-                return allow_q4_kv;
-            case KvPrecision::OctavePolar3_0:
-                return allow_octave_polar_3_0;
-            case KvPrecision::OctavePolar3_5:
-                return allow_octave_polar_3_5;
-            case KvPrecision::HierarchicalSemigroup:
-                return allow_hierarchical_semigroup;
+                return (family != ModelFamilyKind::Gemma4_Global_D512) && allow_k8v4_kv;
+            case KvPrecision::Q4_0:                  return allow_q4_kv;
+            case KvPrecision::OctavePolar3_0:        return allow_octave_polar_3_0;
+            case KvPrecision::OctavePolar3_5:        return allow_octave_polar_3_5;
+            case KvPrecision::HierarchicalSemigroup: return allow_hierarchical_semigroup;
         }
         return false;
     }
 
     constexpr KvPrecision sanitize_precision(KvPrecision requested) const noexcept {
-        if (is_precision_allowed(requested)) {
-            return requested;
-        }
-        if (is_precision_allowed(default_tier1_precision)) {
-            return default_tier1_precision;
-        }
-        if (allow_q8_kv) {
-            return KvPrecision::Q8_0;
-        }
-        return KvPrecision::F16;
+        if (is_precision_allowed(requested)) return requested;
+        if (is_precision_allowed(default_tier1_precision)) return default_tier1_precision;
+        return allow_q8_kv ? KvPrecision::Q8_0 : KvPrecision::F16;
     }
 
     static constexpr double bits_per_value(KvPrecision p) noexcept {
         switch (p) {
-            case KvPrecision::F16:
-                return 16.0;
-            case KvPrecision::Q8_0:
-                return 8.5;  // 8-bit payload + block scale overhead
-            case KvPrecision::K8V4:
-                return 6.5;  // 8-bit K + 4-bit V + block metadata
-            case KvPrecision::Q4_0:
-                return 4.5;  // 4-bit payload + block scale overhead
-            case KvPrecision::OctavePolar3_0:
-                return 3.25;
-            case KvPrecision::OctavePolar3_5:
-                return 3.75;
-            case KvPrecision::HierarchicalSemigroup:
-                return 4.0;
+            case KvPrecision::F16:                   return 16.0;
+            case KvPrecision::Q8_0:                  return 8.5;
+            case KvPrecision::K8V4:                  return 6.5;
+            case KvPrecision::Q4_0:                  return 4.5;
+            case KvPrecision::OctavePolar3_0:        return 3.25;
+            case KvPrecision::OctavePolar3_5:        return 3.75;
+            case KvPrecision::HierarchicalSemigroup: return 4.0;
         }
         return 16.0;
     }
@@ -204,79 +185,49 @@ struct ModelKvConstraintPolicy {
     constexpr uint64_t page_bytes_per_layer(uint32_t page_tokens,
                                             KvPrecision p) const noexcept {
         const KvPrecision eff = sanitize_precision(p);
-        const uint64_t values =
-            static_cast<uint64_t>(page_tokens) *
-            static_cast<uint64_t>(n_kv_heads) *
-            static_cast<uint64_t>(effective_kv_values_per_head_token());
-        const double total_bits = static_cast<double>(values) * bits_per_value(eff);
-        return static_cast<uint64_t>((total_bits + 7.0) / 8.0);
+        const uint64_t vals_per_head = (compact_kv_stride > 0u)
+                                           ? static_cast<uint64_t>(compact_kv_stride)
+                                           : (2ULL * static_cast<uint64_t>(head_dim));
+        const double total_bits =
+            static_cast<double>(page_tokens) *
+            static_cast<double>(n_kv_heads) *
+            static_cast<double>(vals_per_head) *
+            bits_per_value(eff);
+        const double bytes_d = (total_bits + 7.0) / 8.0;
+        if (bytes_d <= 0.0) return 0ULL;
+        if (bytes_d >= static_cast<double>(UINT64_MAX)) return UINT64_MAX;
+        return static_cast<uint64_t>(bytes_d);
     }
 
     static constexpr ModelKvConstraintPolicy for_minicpm5_33l(
         uint32_t n_kv_heads_in = 2u,
         uint32_t head_dim_in = 128u) noexcept {
-        ModelKvConstraintPolicy p{};
-        p.family = ModelFamilyKind::MiniCPM5_33L;
-        p.n_kv_layers = 33u;
-        p.n_kv_heads = n_kv_heads_in;
-        p.head_dim = head_dim_in;
-        p.compact_kv_stride = 0u;
-        p.swa_window_tokens = 0u;
-        p.allow_f16_kv = true;
-        p.allow_q8_kv = true;
-        p.allow_q4_kv = false;
-        p.allow_k8v4_kv = true;
-        p.allow_octave_polar_3_0 = true;
-        p.allow_octave_polar_3_5 = true;
-        p.allow_hierarchical_semigroup = true;
-        p.default_tier0_precision = KvPrecision::F16;
-        p.default_tier1_precision = KvPrecision::OctavePolar3_5;
-        return p;
+        return ModelKvConstraintPolicy{
+            ModelFamilyKind::MiniCPM5_33L, 33u, n_kv_heads_in, head_dim_in, 0u, 0u,
+            true, true, false, true, true, true, true,
+            KvPrecision::F16, KvPrecision::OctavePolar3_5
+        };
     }
 
     static constexpr ModelKvConstraintPolicy for_qwen4_10l_qsa(
         uint32_t n_kv_heads_in = 4u,
         uint32_t head_dim_in = 256u) noexcept {
-        ModelKvConstraintPolicy p{};
-        p.family = ModelFamilyKind::Qwen4_10L_QSA;
-        p.n_kv_layers = 10u;
-        p.n_kv_heads = n_kv_heads_in;
-        p.head_dim = head_dim_in;
-        p.compact_kv_stride = 0u;
-        p.swa_window_tokens = 0u;
-        p.allow_f16_kv = true;
-        p.allow_q8_kv = true;
-        p.allow_q4_kv = false;
-        p.allow_k8v4_kv = true;
-        p.allow_octave_polar_3_0 = false;
-        p.allow_octave_polar_3_5 = false;
-        p.allow_hierarchical_semigroup = true;
-        p.default_tier0_precision = KvPrecision::Q8_0;
-        p.default_tier1_precision = KvPrecision::K8V4;
-        return p;
+        return ModelKvConstraintPolicy{
+            ModelFamilyKind::Qwen4_10L_QSA, 10u, n_kv_heads_in, head_dim_in, 0u, 0u,
+            true, true, false, true, false, false, true,
+            KvPrecision::Q8_0, KvPrecision::K8V4
+        };
     }
 
     static constexpr ModelKvConstraintPolicy for_gemma4_global_d512(
         uint32_t n_global_layers = 5u,
         uint32_t n_kv_heads_in = 2u,
         uint32_t compact_stride = 640u) noexcept {
-        ModelKvConstraintPolicy p{};
-        p.family = ModelFamilyKind::Gemma4_Global_D512;
-        p.n_kv_layers = n_global_layers;
-        p.n_kv_heads = n_kv_heads_in;
-        p.head_dim = 512u;
-        p.compact_kv_stride = compact_stride;
-        p.swa_window_tokens = 0u;
-        p.allow_f16_kv = true;
-        p.allow_q8_kv = true;
-        p.allow_q4_kv = false;   // Enforced: Q4_0/K8V4 degrades KL on D=512 global
-        p.allow_k8v4_kv = false;
-        p.allow_octave_polar_3_0 = false;
-        p.allow_octave_polar_3_5 = false;
-        p.allow_hierarchical_semigroup = false;
-        p.default_tier0_precision = KvPrecision::F16;
-        p.default_tier1_precision = KvPrecision::Q8_0;
-        return p;
+        return ModelKvConstraintPolicy{
+            ModelFamilyKind::Gemma4_Global_D512, n_global_layers, n_kv_heads_in, 512u, compact_stride, 0u,
+            true, true, false, false, false, false, false,
+            KvPrecision::F16, KvPrecision::Q8_0
+        };
     }
 
     static constexpr ModelKvConstraintPolicy for_gemma4_swa(
@@ -284,23 +235,11 @@ struct ModelKvConstraintPolicy {
         uint32_t n_kv_heads_in = 8u,
         uint32_t head_dim_in = 256u,
         uint32_t swa_window = 1024u) noexcept {
-        ModelKvConstraintPolicy p{};
-        p.family = ModelFamilyKind::Gemma4_Swa;
-        p.n_kv_layers = n_swa_layers;
-        p.n_kv_heads = n_kv_heads_in;
-        p.head_dim = head_dim_in;
-        p.compact_kv_stride = 0u;
-        p.swa_window_tokens = swa_window;
-        p.allow_f16_kv = true;
-        p.allow_q8_kv = true;
-        p.allow_q4_kv = false;
-        p.allow_k8v4_kv = true;
-        p.allow_octave_polar_3_0 = false;
-        p.allow_octave_polar_3_5 = false;
-        p.allow_hierarchical_semigroup = false;
-        p.default_tier0_precision = KvPrecision::F16;
-        p.default_tier1_precision = KvPrecision::Q8_0;
-        return p;
+        return ModelKvConstraintPolicy{
+            ModelFamilyKind::Gemma4_Swa, n_swa_layers, n_kv_heads_in, head_dim_in, 0u, swa_window,
+            true, true, false, true, false, false, false,
+            KvPrecision::F16, KvPrecision::Q8_0
+        };
     }
 };
 
@@ -313,8 +252,8 @@ inline constexpr uint32_t kTier0SinkTokens = 128u;
 inline constexpr uint32_t kTier0RecentTokens = 2048u;
 
 inline constexpr uint64_t kKvPagerMiB = 1024ULL * 1024ULL;
-inline constexpr uint64_t kTier2CapLinuxBytes = 28160ULL * kKvPagerMiB;  // 27.50 GiB
-inline constexpr uint64_t kTier2CapWin11Bytes = 26112ULL * kKvPagerMiB;  // 25.50 GiB
+inline constexpr uint64_t kTier2CapLinuxBytes = kLinuxRocmRamCapMiB * kKvPagerMiB;  // 27.50 GiB
+inline constexpr uint64_t kTier2CapWin11Bytes = kWin11WddmRamCapMiB * kKvPagerMiB; // 25.50 GiB
 
 enum class KvTier : uint8_t {
     Tier0_VramProtected = 0,
@@ -380,14 +319,11 @@ constexpr bool is_tier0_protected(
     uint32_t seq_len,
     uint32_t sink_tokens = kTier0SinkTokens,
     uint32_t recent_tokens = kTier0RecentTokens) noexcept {
-    if (token_start < sink_tokens) {
+    if (token_start < sink_tokens || seq_len <= recent_tokens) {
         return true;
     }
-    if (seq_len <= recent_tokens) {
-        return true;
-    }
-    const uint32_t recent_floor = seq_len - recent_tokens;
-    const uint32_t token_end = token_start + token_count;
+    const uint64_t recent_floor = static_cast<uint64_t>(seq_len - recent_tokens);
+    const uint64_t token_end = static_cast<uint64_t>(token_start) + static_cast<uint64_t>(token_count);
     return token_end > recent_floor;
 }
 
@@ -414,15 +350,18 @@ public:
         if (budget_.require_zero_swap && swap_used_bytes != 0ULL) {
             return false;
         }
-        return (tier2_host_bytes_ + additional_bytes) <= budget_.tier2_host_pinned_cap_bytes;
+        if (tier2_host_bytes_ > budget_.tier2_host_pinned_cap_bytes) {
+            return false;
+        }
+        return additional_bytes <= (budget_.tier2_host_pinned_cap_bytes - tier2_host_bytes_);
     }
 
     bool register_page(KvPageDescriptor page, uint64_t swap_used_bytes = 0ULL) {
         page.precision = assign_precision(page.tier, page.precision);
         if (page.byte_size == 0u) {
-            const uint64_t calc =
-                policy_.page_bytes_per_layer(page.token_count, page.precision);
-            page.byte_size = static_cast<uint32_t>(calc);
+            const uint64_t calc = policy_.page_bytes_per_layer(page.token_count, page.precision);
+            page.byte_size = static_cast<uint32_t>(
+                std::min<uint64_t>(calc, std::numeric_limits<uint32_t>::max()));
         }
         if (page.tier == KvTier::Tier2_HostPinned &&
             !can_admit_tier2(page.byte_size, swap_used_bytes)) {
@@ -446,8 +385,9 @@ public:
                 accumulate_bytes(p.tier, p.byte_size, /*add=*/false);
                 p.tier = KvTier::Tier0_VramProtected;
                 p.precision = assign_precision(p.tier, policy_.default_tier0_precision);
+                const uint64_t calc = policy_.page_bytes_per_layer(p.token_count, p.precision);
                 p.byte_size = static_cast<uint32_t>(
-                    policy_.page_bytes_per_layer(p.token_count, p.precision));
+                    std::min<uint64_t>(calc, std::numeric_limits<uint32_t>::max()));
                 accumulate_bytes(p.tier, p.byte_size, /*add=*/true);
             }
         }
@@ -462,20 +402,12 @@ public:
 private:
     void accumulate_bytes(KvTier tier, uint32_t bytes, bool add) noexcept {
         const uint64_t b = static_cast<uint64_t>(bytes);
-        switch (tier) {
-            case KvTier::Tier0_VramProtected:
-                tier0_vram_bytes_ = add ? (tier0_vram_bytes_ + b)
-                                        : (tier0_vram_bytes_ >= b ? tier0_vram_bytes_ - b : 0ULL);
-                break;
-            case KvTier::Tier1_VramCompressed:
-                tier1_vram_bytes_ = add ? (tier1_vram_bytes_ + b)
-                                        : (tier1_vram_bytes_ >= b ? tier1_vram_bytes_ - b : 0ULL);
-                break;
-            case KvTier::Tier2_HostPinned:
-                tier2_host_bytes_ = add ? (tier2_host_bytes_ + b)
-                                        : (tier2_host_bytes_ >= b ? tier2_host_bytes_ - b : 0ULL);
-                break;
-        }
+        uint64_t& bucket = (tier == KvTier::Tier0_VramProtected)
+                               ? tier0_vram_bytes_
+                               : (tier == KvTier::Tier1_VramCompressed ? tier1_vram_bytes_
+                                                                       : tier2_host_bytes_);
+        bucket = add ? kv_pager_detail::sat_add_u64(bucket, b)
+                     : (bucket >= b ? bucket - b : 0ULL);
     }
 
     ModelKvConstraintPolicy policy_{};
@@ -534,95 +466,96 @@ public:
         }
 
         // Partition Tier 2 promotion candidates by layer and collect Tier 1 evictables.
-        std::unordered_map<uint32_t, std::vector<const KvPageDescriptor*>> tier2_by_layer;
+        std::vector<const KvPageDescriptor*> tier2_all;
         std::vector<const KvPageDescriptor*> tier1_evictable;
-        std::vector<uint32_t> layers;
+        tier2_all.reserve(all_pages.size());
 
         for (const auto& p : all_pages) {
-            if (p.tier == KvTier::Tier2_HostPinned && p.byte_size > 0u) {
-                auto it = tier2_by_layer.find(p.layer_id);
-                if (it == tier2_by_layer.end()) {
-                    layers.push_back(p.layer_id);
-                    tier2_by_layer.emplace(p.layer_id, std::vector<const KvPageDescriptor*>{&p});
-                } else {
-                    it->second.push_back(&p);
-                }
-            } else if (p.tier == KvTier::Tier1_VramCompressed && !p.pinned_tier0 &&
-                       p.byte_size > 0u) {
+            if (p.byte_size == 0u) continue;
+            if (p.tier == KvTier::Tier2_HostPinned) {
+                tier2_all.push_back(&p);
+            } else if (p.tier == KvTier::Tier1_VramCompressed && !p.pinned_tier0) {
                 tier1_evictable.push_back(&p);
             }
         }
-
-        if (layers.empty()) {
+        if (tier2_all.empty()) {
             return result;
         }
-        std::sort(layers.begin(), layers.end());
 
-        // Step 1: Distributed water-filling quota allocation across layers.
-        std::unordered_map<uint32_t, uint64_t> layer_demand_bytes;
-        std::unordered_map<uint32_t, double> layer_salience_sum;
+        // Group Tier 2 candidates into contiguous per-layer buckets sorted by layer_id.
+        std::stable_sort(tier2_all.begin(), tier2_all.end(),
+                         [](const KvPageDescriptor* a, const KvPageDescriptor* b) {
+                             return a->layer_id < b->layer_id;
+                         });
+
+        struct LayerBucket {
+            uint32_t layer_id = 0;
+            size_t begin_idx = 0;
+            size_t end_idx = 0;
+            uint64_t demand_bytes = 0ULL;
+            double salience_sum = 0.0;
+            uint64_t quota_bytes = 0ULL;
+        };
+
+        std::vector<LayerBucket> buckets;
         double total_salience = 0.0;
-
-        for (uint32_t lid : layers) {
-            uint64_t demand = 0ULL;
-            double s_sum = 0.0;
-            for (const KvPageDescriptor* p : tier2_by_layer[lid]) {
-                demand += static_cast<uint64_t>(p->byte_size);
-                s_sum += static_cast<double>(std::max(0.0f, p->attention_salience));
+        for (size_t i = 0; i < tier2_all.size(); ) {
+            const uint32_t lid = tier2_all[i]->layer_id;
+            LayerBucket b{};
+            b.layer_id = lid;
+            b.begin_idx = i;
+            while (i < tier2_all.size() && tier2_all[i]->layer_id == lid) {
+                const KvPageDescriptor* p = tier2_all[i];
+                b.demand_bytes = kv_pager_detail::sat_add_u64(b.demand_bytes, p->byte_size);
+                const float s = kv_pager_detail::sanitize_salience(p->attention_salience);
+                if (s > 0.0f) b.salience_sum += static_cast<double>(s);
+                ++i;
             }
-            layer_demand_bytes[lid] = demand;
-            layer_salience_sum[lid] = s_sum;
-            total_salience += s_sum;
+            b.end_idx = i;
+            total_salience += b.salience_sum;
+            buckets.push_back(b);
         }
 
-        std::unordered_map<uint32_t, uint64_t> layer_quota_bytes;
+        // Step 1a: Guaranteed minimum floor per layer (clamped to demand and budget).
         uint64_t allocated_bytes = 0ULL;
-
-        // Pass 1a: Guaranteed minimum floor per layer (clamped to demand and budget).
-        for (uint32_t lid : layers) {
-            const uint64_t floor_req = std::min(cfg_.min_layer_quota_bytes, layer_demand_bytes[lid]);
+        for (auto& b : buckets) {
+            const uint64_t floor_req = std::min(cfg_.min_layer_quota_bytes, b.demand_bytes);
             const uint64_t grant = std::min(floor_req, vram_promotion_budget_bytes - allocated_bytes);
-            layer_quota_bytes[lid] = grant;
+            b.quota_bytes = grant;
             allocated_bytes += grant;
         }
 
-        // Pass 1b: Water-fill remaining budget proportional to layer salience.
+        // Step 1b: Water-fill remaining budget proportional to layer salience.
         for (int iter = 0; iter < 4 && allocated_bytes < vram_promotion_budget_bytes; ++iter) {
             const uint64_t remaining = vram_promotion_budget_bytes - allocated_bytes;
             double active_weight = 0.0;
-            for (uint32_t lid : layers) {
-                if (layer_quota_bytes[lid] < layer_demand_bytes[lid]) {
-                    const double w = (total_salience > 0.0) ? layer_salience_sum[lid] : 1.0;
+            for (const auto& b : buckets) {
+                if (b.quota_bytes < b.demand_bytes) {
+                    const double w = (total_salience > 0.0) ? b.salience_sum : 1.0;
                     active_weight += (w > 0.0) ? w : 1e-6;
                 }
             }
-            if (active_weight <= 0.0) {
-                break;
-            }
+            if (active_weight <= 0.0) break;
+
             uint64_t newly_added = 0ULL;
-            for (uint32_t lid : layers) {
-                const uint64_t headroom = layer_demand_bytes[lid] - layer_quota_bytes[lid];
-                if (headroom == 0ULL) {
-                    continue;
-                }
-                const double w = (total_salience > 0.0)
-                                     ? std::max(layer_salience_sum[lid], 1e-6)
-                                     : 1.0;
+            for (auto& b : buckets) {
+                const uint64_t headroom = b.demand_bytes - b.quota_bytes;
+                if (headroom == 0ULL) continue;
+                const double w = (total_salience > 0.0) ? std::max(b.salience_sum, 1e-6) : 1.0;
                 const uint64_t share = static_cast<uint64_t>(
                     static_cast<double>(remaining) * (w / active_weight));
                 const uint64_t grant = std::min(headroom, std::min(share, remaining - newly_added));
-                layer_quota_bytes[lid] += grant;
+                b.quota_bytes += grant;
                 newly_added += grant;
             }
             allocated_bytes += newly_added;
             if (newly_added == 0ULL) {
-                // Distribute remainder 1 page-worth / byte-wise to first layer with headroom.
-                for (uint32_t lid : layers) {
-                    const uint64_t headroom = layer_demand_bytes[lid] - layer_quota_bytes[lid];
+                for (auto& b : buckets) {
+                    const uint64_t headroom = b.demand_bytes - b.quota_bytes;
                     if (headroom > 0ULL && allocated_bytes < vram_promotion_budget_bytes) {
                         const uint64_t extra = std::min(
                             headroom, vram_promotion_budget_bytes - allocated_bytes);
-                        layer_quota_bytes[lid] += extra;
+                        b.quota_bytes += extra;
                         allocated_bytes += extra;
                     }
                 }
@@ -631,62 +564,63 @@ public:
         }
 
         // Step 2: Greedy NMS selection per layer within its water-filled quota.
+        const float sigma = std::isfinite(cfg_.nms_distance_sigma_pages)
+                                ? std::max(0.5f, cfg_.nms_distance_sigma_pages)
+                                : 4.0f;
+        const float inv_2sigma2 = 1.0f / (2.0f * sigma * sigma);
+        const float nms_max_pen = std::isfinite(cfg_.nms_max_penalty)
+                                      ? std::clamp(cfg_.nms_max_penalty, 0.0f, 1.0f)
+                                      : 0.90f;
+        const float nms_weight = std::isfinite(cfg_.nms_penalty_weight)
+                                     ? std::max(0.0f, cfg_.nms_penalty_weight)
+                                     : 0.50f;
+
         std::vector<const KvPageDescriptor*> promoted_ptrs;
         uint64_t total_promoted_bytes = 0ULL;
+        std::vector<uint8_t> selected;
+        std::vector<float> penalty;
+        std::vector<int64_t> page_pos;
 
-        for (uint32_t lid : layers) {
-            const uint64_t quota = layer_quota_bytes[lid];
-            if (quota == 0ULL) {
-                continue;
+        for (const auto& b : buckets) {
+            if (b.quota_bytes == 0ULL) continue;
+            const size_t n = b.end_idx - b.begin_idx;
+            selected.assign(n, 0u);
+            penalty.assign(n, 0.0f);
+            page_pos.resize(n);
+            for (size_t i = 0; i < n; ++i) {
+                page_pos[i] = static_cast<int64_t>(tier2_all[b.begin_idx + i]->token_start / kPageTokens);
             }
-            const auto& candidates = tier2_by_layer[lid];
-            const size_t n = candidates.size();
-            std::vector<bool> selected(n, false);
-            std::vector<float> penalty(n, 0.0f);
-            uint64_t layer_used = 0ULL;
 
-            while (layer_used < quota) {
+            uint64_t layer_used = 0ULL;
+            while (layer_used < b.quota_bytes) {
+                const uint64_t rem_quota = b.quota_bytes - layer_used;
                 size_t best_idx = n;
                 float best_score = -1.0f;
                 for (size_t i = 0; i < n; ++i) {
-                    if (selected[i]) {
-                        continue;
-                    }
-                    const uint64_t sz = static_cast<uint64_t>(candidates[i]->byte_size);
-                    if (layer_used + sz > quota) {
-                        continue;
-                    }
-                    const float eff = candidates[i]->attention_salience *
-                                      (1.0f - std::min(cfg_.nms_max_penalty, penalty[i]));
+                    if (selected[i]) continue;
+                    const KvPageDescriptor* cand = tier2_all[b.begin_idx + i];
+                    if (static_cast<uint64_t>(cand->byte_size) > rem_quota) continue;
+                    const float eff = kv_pager_detail::sanitize_salience(cand->attention_salience) *
+                                      (1.0f - std::min(nms_max_pen, penalty[i]));
                     if (eff > best_score) {
                         best_score = eff;
                         best_idx = i;
                     }
                 }
-                if (best_idx == n) {
-                    break;
-                }
-                selected[best_idx] = true;
-                promoted_ptrs.push_back(candidates[best_idx]);
-                layer_used += static_cast<uint64_t>(candidates[best_idx]->byte_size);
-                total_promoted_bytes += static_cast<uint64_t>(candidates[best_idx]->byte_size);
+                if (best_idx == n) break;
 
-                // Apply Greedy NMS distance penalty to nearby pages in the same layer.
-                const float sigma = std::max(0.5f, cfg_.nms_distance_sigma_pages);
-                const float inv_2sigma2 = 1.0f / (2.0f * sigma * sigma);
-                const int64_t chosen_page_pos =
-                    static_cast<int64_t>(candidates[best_idx]->token_start / kPageTokens);
+                selected[best_idx] = 1u;
+                const KvPageDescriptor* chosen = tier2_all[b.begin_idx + best_idx];
+                promoted_ptrs.push_back(chosen);
+                layer_used += static_cast<uint64_t>(chosen->byte_size);
+                total_promoted_bytes = kv_pager_detail::sat_add_u64(total_promoted_bytes, chosen->byte_size);
 
+                const int64_t chosen_pos = page_pos[best_idx];
                 for (size_t j = 0; j < n; ++j) {
-                    if (selected[j]) {
-                        continue;
-                    }
-                    const int64_t j_pos =
-                        static_cast<int64_t>(candidates[j]->token_start / kPageTokens);
-                    const float dist = static_cast<float>(std::abs(j_pos - chosen_page_pos));
+                    if (selected[j]) continue;
+                    const float dist = static_cast<float>(std::abs(page_pos[j] - chosen_pos));
                     const float decay = std::exp(-dist * dist * inv_2sigma2);
-                    penalty[j] = std::min(cfg_.nms_max_penalty,
-                                          penalty[j] + cfg_.nms_penalty_weight * decay);
+                    penalty[j] = std::min(nms_max_pen, penalty[j] + nms_weight * decay);
                 }
             }
         }
@@ -700,60 +634,42 @@ public:
                   });
 
         result.promoted_page_ids.reserve(promoted_ptrs.size());
-        for (const KvPageDescriptor* p : promoted_ptrs) {
-            result.promoted_page_ids.push_back(p->page_id);
-        }
         result.promoted_bytes = total_promoted_bytes;
 
-        if (cfg_.coalesce_h2d_dma_runs) {
-            for (const KvPageDescriptor* p : promoted_ptrs) {
-                if (!result.coalesced_h2d_runs.empty()) {
-                    DmaPromotionRun& back = result.coalesced_h2d_runs.back();
-                    const bool same_layer = (back.layer_id == p->layer_id);
-                    const bool contiguous_id =
-                        (back.start_page_id + back.page_count == p->page_id);
-                    const bool contiguous_host =
-                        (back.host_src_offset_bytes + back.total_bytes == p->host_offset_bytes);
-                    if (same_layer && contiguous_id && contiguous_host) {
-                        back.page_count += 1u;
-                        back.total_bytes += static_cast<uint64_t>(p->byte_size);
-                        back.page_ids.push_back(p->page_id);
-                        continue;
-                    }
+        for (const KvPageDescriptor* p : promoted_ptrs) {
+            result.promoted_page_ids.push_back(p->page_id);
+            if (cfg_.coalesce_h2d_dma_runs && !result.coalesced_h2d_runs.empty()) {
+                DmaPromotionRun& back = result.coalesced_h2d_runs.back();
+                if (back.layer_id == p->layer_id &&
+                    back.start_page_id + back.page_count == p->page_id &&
+                    back.host_src_offset_bytes + back.total_bytes == p->host_offset_bytes) {
+                    back.page_count += 1u;
+                    back.total_bytes = kv_pager_detail::sat_add_u64(back.total_bytes, p->byte_size);
+                    back.page_ids.push_back(p->page_id);
+                    continue;
                 }
-                DmaPromotionRun run{};
-                run.layer_id = p->layer_id;
-                run.start_page_id = p->page_id;
-                run.page_count = 1u;
-                run.host_src_offset_bytes = p->host_offset_bytes;
-                run.vram_dst_offset_bytes = p->vram_offset_bytes;
-                run.total_bytes = static_cast<uint64_t>(p->byte_size);
-                run.page_ids.push_back(p->page_id);
-                result.coalesced_h2d_runs.push_back(std::move(run));
             }
-        } else {
-            for (const KvPageDescriptor* p : promoted_ptrs) {
-                DmaPromotionRun run{};
-                run.layer_id = p->layer_id;
-                run.start_page_id = p->page_id;
-                run.page_count = 1u;
-                run.host_src_offset_bytes = p->host_offset_bytes;
-                run.vram_dst_offset_bytes = p->vram_offset_bytes;
-                run.total_bytes = static_cast<uint64_t>(p->byte_size);
-                run.page_ids.push_back(p->page_id);
-                result.coalesced_h2d_runs.push_back(std::move(run));
-            }
+            DmaPromotionRun run{};
+            run.layer_id = p->layer_id;
+            run.start_page_id = p->page_id;
+            run.page_count = 1u;
+            run.host_src_offset_bytes = p->host_offset_bytes;
+            run.vram_dst_offset_bytes = p->vram_offset_bytes;
+            run.total_bytes = static_cast<uint64_t>(p->byte_size);
+            run.page_ids.push_back(p->page_id);
+            result.coalesced_h2d_runs.push_back(std::move(run));
         }
 
         // Step 4: Select lowest-salience Tier 1 pages for eviction if VRAM exceeds capacity.
-        const uint64_t projected_tier1 = current_tier1_used_bytes + total_promoted_bytes;
+        const uint64_t projected_tier1 =
+            kv_pager_detail::sat_add_u64(current_tier1_used_bytes, total_promoted_bytes);
         if (projected_tier1 > tier1_capacity_bytes) {
             const uint64_t deficit = projected_tier1 - tier1_capacity_bytes;
             std::sort(tier1_evictable.begin(), tier1_evictable.end(),
                       [](const KvPageDescriptor* a, const KvPageDescriptor* b) {
-                          if (a->attention_salience != b->attention_salience) {
-                              return a->attention_salience < b->attention_salience;
-                          }
+                          const float sa = kv_pager_detail::sanitize_salience(a->attention_salience);
+                          const float sb = kv_pager_detail::sanitize_salience(b->attention_salience);
+                          if (sa != sb) return sa < sb;
                           if (a->last_access_step != b->last_access_step) {
                               return a->last_access_step < b->last_access_step;
                           }
@@ -761,11 +677,9 @@ public:
                       });
             uint64_t freed = 0ULL;
             for (const KvPageDescriptor* p : tier1_evictable) {
-                if (freed >= deficit) {
-                    break;
-                }
+                if (freed >= deficit) break;
                 result.evicted_tier1_page_ids.push_back(p->page_id);
-                freed += static_cast<uint64_t>(p->byte_size);
+                freed = kv_pager_detail::sat_add_u64(freed, p->byte_size);
             }
             result.evicted_bytes = freed;
         }

@@ -106,6 +106,20 @@ class CoSchedulerConfig:
     eat_closing_tag: str = "</think>"
 
     def __post_init__(self) -> None:
+        for _iname, _ival in (
+            ("min_think_max_tokens", self.min_think_max_tokens),
+            ("explore_k_min", self.explore_k_min),
+            ("explore_k_max", self.explore_k_max),
+            ("tool_call_k_min", self.tool_call_k_min),
+            ("tool_call_k_max", self.tool_call_k_max),
+            ("answer_k_min", self.answer_k_min),
+            ("answer_k_max", self.answer_k_max),
+            ("converge_k_cap", self.converge_k_cap),
+            ("default_fixed_k", self.default_fixed_k),
+            ("batch_size", self.batch_size),
+        ):
+            if isinstance(_ival, bool) or not isinstance(_ival, int):
+                raise ValueError(f"{_iname} must be an integer (not bool).")
         if self.min_think_max_tokens < MIN_THINK_MAX_TOKENS:
             raise ValueError(
                 f"min_think_max_tokens must be >= {MIN_THINK_MAX_TOKENS} "
@@ -150,6 +164,9 @@ DECS_NRP_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"\bactually,? let me\b", re.IGNORECASE),
 )
 
+_DECS_NRP_COMBINED_RE = re.compile(
+    "|".join(f"(?:{p.pattern})" for p in DECS_NRP_PATTERNS), re.IGNORECASE
+)
 _TOKEN_SPLIT_RE = re.compile(r"\w+|[^\w\s]", re.UNICODE)
 _TOOL_CALL_TAG_RE = re.compile(r"<\s*(/?)\s*tool_call\b[^>]*>", re.IGNORECASE)
 
@@ -165,7 +182,7 @@ class AutoSAMTracker:
     def __init__(self, window_size: int = 256, max_ngram: int = 8) -> None:
         self.window_size = max(16, window_size)
         self.max_ngram = max(3, max_ngram)
-        self._history: Deque[str] = deque(maxlen=self.window_size)
+        self._history: List[str] = []
         self._recent_matches: Deque[int] = deque(maxlen=16)
 
     def reset(self) -> None:
@@ -186,12 +203,14 @@ class AutoSAMTracker:
         for tok in new_tokens:
             match_len = self._longest_suffix_match_for(tok)
             self._history.append(tok)
+            if len(self._history) > self.window_size:
+                del self._history[:-self.window_size]
             self._recent_matches.append(match_len)
 
         return (self._recent_matches[-1], self.repetition_ratio())
 
     def _longest_suffix_match_for(self, next_tok: str) -> int:
-        hist = list(self._history)
+        hist = self._history
         n = len(hist)
         if n < 2:
             return 0
@@ -388,8 +407,24 @@ class EntropySpecCoScheduler:
     def _detect_decs_nrp(self, token_text: str) -> bool:
         if token_text:
             self._text_window.append(token_text)
-        joined = " ".join(self._text_window)
-        return any(pat.search(joined) for pat in DECS_NRP_PATTERNS)
+        if not self._text_window:
+            return False
+        return _DECS_NRP_COMBINED_RE.search(" ".join(self._text_window)) is not None
+
+    def _base_diag(self, enabled: bool, entropy_nats: float, eff_sam_len: int, eff_decs: bool,
+                   tool_locked: bool, reason: str, **extra: Any) -> Dict[str, Any]:
+        return {
+            "enabled": enabled,
+            "passthrough": not enabled,
+            "entropy_nats": round(entropy_nats, 4),
+            "sam_match_len": eff_sam_len,
+            "decs_nrp_detected": eff_decs,
+            "tool_call_locked": tool_locked,
+            "min_think_max_tokens": self.config.min_think_max_tokens,
+            "regime": self.config.regime.value,
+            "reason": reason,
+            **extra,
+        }
 
     def step(
         self,
@@ -416,13 +451,13 @@ class EntropySpecCoScheduler:
             else:
                 acceptance_rate = max(0.0, min(1.0, float(acceptance_rate)))
 
-        # Update token counters
-        if think_tokens_used is not None:
+        # Update token counters (guard bool / non-finite floats)
+        if think_tokens_used is not None and not isinstance(think_tokens_used, bool) and isinstance(think_tokens_used, (int, float)) and math.isfinite(think_tokens_used):
             self._think_tokens_seen = max(0, int(think_tokens_used))
         elif in_think:
             self._think_tokens_seen += 1
 
-        if answer_tokens_used is not None:
+        if answer_tokens_used is not None and not isinstance(answer_tokens_used, bool) and isinstance(answer_tokens_used, (int, float)) and math.isfinite(answer_tokens_used):
             self._answer_tokens_seen = max(0, int(answer_tokens_used))
         elif not in_think:
             self._answer_tokens_seen += 1
@@ -432,7 +467,11 @@ class EntropySpecCoScheduler:
 
         # Observe Auto-SAM suffix tracker
         observed_sam_len, sam_rep_ratio = self._sam.observe(token_text)
-        eff_sam_len = observed_sam_len if sam_match_len is None else max(0, int(sam_match_len))
+        eff_sam_len = (
+            max(0, int(sam_match_len))
+            if (sam_match_len is not None and not isinstance(sam_match_len, bool) and isinstance(sam_match_len, (int, float)) and math.isfinite(sam_match_len))
+            else observed_sam_len
+        )
 
         # Observe DECS/NRP verification markers
         observed_decs = self._detect_decs_nrp(token_text)
@@ -459,21 +498,11 @@ class EntropySpecCoScheduler:
             raw_tps = raw_spec_tok_s(self.config.default_fixed_k, alpha_base, self.config, sam_tree_boost=False)
             # Outside <think> counts as answer tokens; inside <think> contributes 0 immediate answer tokens
             effective_answer_tps = raw_tps if not in_think else 0.0
-            diagnostics = {
-                "enabled": False,
-                "passthrough": True,
-                "entropy_nats": round(entropy_nats, 4),
-                "alpha_est": round(alpha_base, 4),
-                "raw_tok_s": round(raw_tps, 2),
-                "sam_match_len": eff_sam_len,
-                "sam_repeat_ratio": round(sam_rep_ratio, 4),
-                "decs_nrp_detected": eff_decs,
-                "tool_call_locked": tool_locked,
-                "min_think_max_tokens": self.config.min_think_max_tokens,
-                "regime": self.config.regime.value,
-                "regime_soft_budget": regime_soft_budget,
-                "reason": "coscheduler_disabled_passthrough",
-            }
+            diagnostics = self._base_diag(
+                False, entropy_nats, eff_sam_len, eff_decs, tool_locked, "coscheduler_disabled_passthrough",
+                alpha_est=round(alpha_base, 4), raw_tok_s=round(raw_tps, 2),
+                sam_repeat_ratio=round(sam_rep_ratio, 4), regime_soft_budget=regime_soft_budget,
+            )
             return CoScheduleStepResult(
                 k_draft=self.config.default_fixed_k,
                 should_trigger_eat=False,
@@ -508,22 +537,11 @@ class EntropySpecCoScheduler:
             if in_think and entropy_nats < self.config.converge_entropy_threshold:
                 self._tool_guard_blocks += 1
 
-            diagnostics = {
-                "enabled": True,
-                "passthrough": False,
-                "entropy_nats": round(entropy_nats, 4),
-                "alpha_est": round(alpha, 4),
-                "raw_tok_s": round(raw_tps, 2),
-                "sam_match_len": eff_sam_len,
-                "sam_tree_boost": sam_boost,
-                "decs_nrp_detected": eff_decs,
-                "tool_call_locked": True,
-                "vllm_44676_guard_active": True,
-                "tool_guard_blocks": self._tool_guard_blocks,
-                "min_think_max_tokens": self.config.min_think_max_tokens,
-                "regime": self.config.regime.value,
-                "reason": "tool_call_locked_never_fire_eat",
-            }
+            diagnostics = self._base_diag(
+                True, entropy_nats, eff_sam_len, eff_decs, True, "tool_call_locked_never_fire_eat",
+                alpha_est=round(alpha, 4), raw_tok_s=round(raw_tps, 2), sam_tree_boost=sam_boost,
+                vllm_44676_guard_active=True, tool_guard_blocks=self._tool_guard_blocks,
+            )
             return CoScheduleStepResult(
                 k_draft=k_opt,
                 should_trigger_eat=False,
@@ -563,21 +581,11 @@ class EntropySpecCoScheduler:
                     self.config,
                     sam_tree_boost=True,
                 )
-                diagnostics = {
-                    "enabled": True,
-                    "passthrough": False,
-                    "entropy_nats": round(entropy_nats, 4),
-                    "converge_streak": self._converge_streak,
-                    "sam_match_len": eff_sam_len,
-                    "sam_repeat_ratio": round(sam_rep_ratio, 4),
-                    "decs_nrp_detected": eff_decs,
-                    "eat_closing_tag": self.config.eat_closing_tag,
-                    "projected_answer_k": k_proj,
-                    "tool_call_locked": False,
-                    "min_think_max_tokens": self.config.min_think_max_tokens,
-                    "regime": self.config.regime.value,
-                    "reason": "convergent_think_overthink_trigger_eat",
-                }
+                diagnostics = self._base_diag(
+                    True, entropy_nats, eff_sam_len, eff_decs, False, "convergent_think_overthink_trigger_eat",
+                    converge_streak=self._converge_streak, sam_repeat_ratio=round(sam_rep_ratio, 4),
+                    eat_closing_tag=self.config.eat_closing_tag, projected_answer_k=k_proj,
+                )
                 return CoScheduleStepResult(
                     k_draft=self.config.converge_k_cap,
                     should_trigger_eat=True,
@@ -604,23 +612,14 @@ class EntropySpecCoScheduler:
                 k_clamped = max(self.config.explore_k_min, min(self.config.explore_k_max, k_opt))
                 unclamped_tps = raw_spec_tok_s(self.config.default_fixed_k, alpha, self.config, sam_tree_boost=False)
                 clamped_tps = raw_spec_tok_s(k_clamped, alpha, self.config, sam_tree_boost=False)
-                diagnostics = {
-                    "enabled": True,
-                    "passthrough": False,
-                    "entropy_nats": round(entropy_nats, 4),
-                    "alpha_est": round(alpha, 4),
-                    "raw_tok_s": round(clamped_tps, 2),
-                    "unclamped_fixed_k_tok_s": round(unclamped_tps, 2),
-                    "verify_cost_regression_avoided_pct": round(
+                diagnostics = self._base_diag(
+                    True, entropy_nats, eff_sam_len, eff_decs, False, "high_entropy_explore_think_clamp_k",
+                    alpha_est=round(alpha, 4), raw_tok_s=round(clamped_tps, 2),
+                    unclamped_fixed_k_tok_s=round(unclamped_tps, 2),
+                    verify_cost_regression_avoided_pct=round(
                         ((clamped_tps - unclamped_tps) / max(1e-6, unclamped_tps)) * 100.0, 2
                     ),
-                    "sam_match_len": eff_sam_len,
-                    "decs_nrp_detected": eff_decs,
-                    "tool_call_locked": False,
-                    "min_think_max_tokens": self.config.min_think_max_tokens,
-                    "regime": self.config.regime.value,
-                    "reason": "high_entropy_explore_think_clamp_k",
-                }
+                )
                 return CoScheduleStepResult(
                     k_draft=k_clamped,
                     should_trigger_eat=False,
@@ -644,21 +643,11 @@ class EntropySpecCoScheduler:
             k_opt, raw_tps = compute_verify_cost_optimal_k(
                 alpha, 1, k_cap, self.config, sam_tree_boost=False
             )
-            diagnostics = {
-                "enabled": True,
-                "passthrough": False,
-                "entropy_nats": round(entropy_nats, 4),
-                "alpha_est": round(alpha, 4),
-                "raw_tok_s": round(raw_tps, 2),
-                "converge_streak": self._converge_streak,
-                "sam_match_len": eff_sam_len,
-                "sam_repeat_ratio": round(sam_rep_ratio, 4),
-                "decs_nrp_detected": eff_decs,
-                "tool_call_locked": False,
-                "min_think_max_tokens": self.config.min_think_max_tokens,
-                "regime": self.config.regime.value,
-                "reason": "think_transition_tracking",
-            }
+            diagnostics = self._base_diag(
+                True, entropy_nats, eff_sam_len, eff_decs, False, "think_transition_tracking",
+                alpha_est=round(alpha, 4), raw_tok_s=round(raw_tps, 2),
+                converge_streak=self._converge_streak, sam_repeat_ratio=round(sam_rep_ratio, 4),
+            )
             return CoScheduleStepResult(
                 k_draft=k_opt,
                 should_trigger_eat=False,
@@ -687,20 +676,10 @@ class EntropySpecCoScheduler:
             self.config,
             sam_tree_boost=sam_tree_boost,
         )
-        diagnostics = {
-            "enabled": True,
-            "passthrough": False,
-            "entropy_nats": round(entropy_nats, 4),
-            "alpha_est": round(alpha, 4),
-            "raw_tok_s": round(answer_tps, 2),
-            "sam_match_len": eff_sam_len,
-            "sam_tree_boost": sam_tree_boost,
-            "decs_nrp_detected": eff_decs,
-            "tool_call_locked": False,
-            "min_think_max_tokens": self.config.min_think_max_tokens,
-            "regime": self.config.regime.value,
-            "reason": "answer_burst_unlock_k_opt_sam",
-        }
+        diagnostics = self._base_diag(
+            True, entropy_nats, eff_sam_len, eff_decs, False, "answer_burst_unlock_k_opt_sam",
+            alpha_est=round(alpha, 4), raw_tok_s=round(answer_tps, 2), sam_tree_boost=sam_tree_boost,
+        )
         return CoScheduleStepResult(
             k_draft=k_opt,
             should_trigger_eat=False,

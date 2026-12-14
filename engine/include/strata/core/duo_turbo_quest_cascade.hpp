@@ -47,8 +47,7 @@ inline bool is_finite_span(std::span<const float> v) noexcept {
 }
 
 inline double clamp_unit_finite(double v, double fallback) noexcept {
-    if (!std::isfinite(v)) return fallback;
-    return std::clamp(v, 0.0, 1.0);
+    return std::clamp(sota_common::sanitize_finite_f64(v, fallback), 0.0, 1.0);
 }
 
 inline uint64_t scale_u64(uint64_t val, double ratio, bool round_up) noexcept {
@@ -93,19 +92,23 @@ enum class CascadeKvPrecision : uint8_t {
     Fp8E5M2_Forbidden     = 255,
 };
 
-// Returns true iff STRATA_KV_FP8 is unset/blank or explicitly 0/false/off/no (fail-closed).
+// Returns true iff STRATA_KV_FP8 is unset/blank or explicitly 0/false/off/no (fail-closed, single getenv).
 inline bool duo_turbo_quest_fp8_env_clean() noexcept {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return true;
 #else
     const char* raw = std::getenv(kDuoTurboQuestFp8EnvVar);
-    if (raw == nullptr) return true;
+    if (raw == nullptr || raw[0] == '\0') return true;
     std::string_view sv(raw);
     while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
         sv.remove_prefix(1);
     }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+        sv.remove_suffix(1);
+    }
     if (sv.empty()) return true;
-    return sota_common::env_flag_explicitly_disabled(kDuoTurboQuestFp8EnvVar);
+    return sv == "0" || sota_common::ascii_iequals(sv, "false") ||
+           sota_common::ascii_iequals(sv, "off") || sota_common::ascii_iequals(sv, "no");
 #endif
 }
 
@@ -326,25 +329,22 @@ inline CascadeBudgetPlan solve_cascade_budget(const CascadeBudgetRequest& req) n
         const double warm_fill = clamp_unit_finite(req.warm_gpu_fill_ratio, 0.90);
         const uint64_t warm_step = saturating_mul_u64(ret_heads, page_warm);
 
-        if (rem_ret > 0ULL && warm_step > 0ULL) {
-            const uint64_t placed = std::min(rem_ret, scale_u64(rem_primary, warm_fill, false) / warm_step);
-            plan.tier2_warm_primary_pages_per_head = placed;
-            plan.tier2_primary_total_pages = saturating_mul_u64(ret_heads, placed);
+        auto place_warm = [&](uint64_t& rem_vram, uint64_t& out_per_head,
+                              uint64_t& out_total, uint64_t& out_vram_kv) noexcept {
+            if (rem_ret == 0ULL || rem_vram == 0ULL || warm_step == 0ULL) return;
+            const uint64_t placed = std::min(rem_ret, scale_u64(rem_vram, warm_fill, false) / warm_step);
+            out_per_head = placed;
+            out_total = saturating_mul_u64(ret_heads, placed);
             const uint64_t bytes = saturating_mul_u64(placed, warm_step);
-            rem_primary -= bytes;
-            plan.primary_vram_kv_bytes = saturating_add_u64(plan.primary_vram_kv_bytes, bytes);
+            rem_vram -= bytes;
+            out_vram_kv = saturating_add_u64(out_vram_kv, bytes);
             rem_ret -= placed;
-        }
+        };
 
-        if (rem_ret > 0ULL && rem_secondary > 0ULL && warm_step > 0ULL) {
-            const uint64_t placed = std::min(rem_ret, scale_u64(rem_secondary, warm_fill, false) / warm_step);
-            plan.tier2_warm_secondary_pages_per_head = placed;
-            plan.tier2_secondary_total_pages = saturating_mul_u64(ret_heads, placed);
-            const uint64_t bytes = saturating_mul_u64(placed, warm_step);
-            rem_secondary -= bytes;
-            plan.secondary_vram_kv_bytes = saturating_add_u64(plan.secondary_vram_kv_bytes, bytes);
-            rem_ret -= placed;
-        }
+        place_warm(rem_primary, plan.tier2_warm_primary_pages_per_head,
+                   plan.tier2_primary_total_pages, plan.primary_vram_kv_bytes);
+        place_warm(rem_secondary, plan.tier2_warm_secondary_pages_per_head,
+                   plan.tier2_secondary_total_pages, plan.secondary_vram_kv_bytes);
 
         plan.tier2_warm_total_pages_per_head = saturating_add_u64(
             plan.tier2_warm_primary_pages_per_head, plan.tier2_warm_secondary_pages_per_head);
@@ -450,10 +450,6 @@ class DuoTurboQuestCascade {
         fp8_rejected_ = false;
         heads_.clear();
 
-        if (!duo_turbo_quest_validate_no_fp8(req.requested_precision)) {
-            fp8_rejected_ = true;
-            return false;
-        }
         const CascadeBudgetPlan plan = solve_cascade_budget(req);
         if (!plan.valid) {
             fp8_rejected_ = plan.fp8_rejected;
@@ -561,8 +557,10 @@ class DuoTurboQuestCascade {
             return true;
         }
 
-        std::vector<std::size_t> middle_indices;
-        middle_indices.reserve(hs.pages.size());
+        middle_scratch_.clear();
+        if (middle_scratch_.capacity() < hs.pages.size()) {
+            middle_scratch_.reserve(hs.pages.size());
+        }
         uint64_t pinned_count = 0ULL;
 
         for (std::size_t idx = 0U; idx < hs.pages.size(); ++idx) {
@@ -574,11 +572,11 @@ class DuoTurboQuestCascade {
                 pg.desc.device = CascadeDeviceTarget::PrimaryVramRx7800Xt;
                 pg.desc.precision = CascadeKvPrecision::RopeFp16Q8_0;
             } else {
-                middle_indices.push_back(idx);
+                middle_scratch_.push_back(idx);
             }
         }
 
-        std::sort(middle_indices.begin(), middle_indices.end(),
+        std::sort(middle_scratch_.begin(), middle_scratch_.end(),
                   [&](std::size_t a, std::size_t b) {
                       const double sa = hs.pages[a].desc.importance_score;
                       const double sb = hs.pages[b].desc.importance_score;
@@ -594,8 +592,8 @@ class DuoTurboQuestCascade {
         const uint64_t warm_sec_end =
             sota_common::saturating_add_u64(warm_pri_end, plan_.tier2_warm_secondary_pages_per_head);
 
-        for (std::size_t rank = 0U; rank < middle_indices.size(); ++rank) {
-            auto& pg = hs.pages[middle_indices[rank]];
+        for (std::size_t rank = 0U; rank < middle_scratch_.size(); ++rank) {
+            auto& pg = hs.pages[middle_scratch_[rank]];
             const uint64_t r = static_cast<uint64_t>(rank);
             if (r < hot_mid_cap) {
                 pg.desc.tier = CascadeTier::HotQ8Vram;
@@ -669,7 +667,7 @@ class DuoTurboQuestCascade {
         if (hs.role == CascadeHeadRole::Streaming || max_promote_pages == 0U) return res;
 
         const uint64_t bpt_warm = dtq_bytes_per_token_warm_turbo3(req_.geometry.head_dim);
-        std::vector<QuestPromotedPage> candidates;
+        res.promoted_pages.reserve(std::min<std::size_t>(hs.pages.size(), static_cast<std::size_t>(max_promote_pages)));
         for (const auto& pg : hs.pages) {
             if (pg.desc.tier != CascadeTier::ColdQuestPinnedRam || !pg.desc.has_quest_bounds) continue;
             ++res.cold_pages_scanned;
@@ -677,22 +675,25 @@ class DuoTurboQuestCascade {
             if (std::isfinite(score) && score >= adaptive_threshold) {
                 const uint64_t xfer = sota_common::saturating_mul_u64(
                     static_cast<uint64_t>(pg.desc.token_count), bpt_warm);
-                candidates.push_back(QuestPromotedPage{pg.desc.page_id, score, xfer});
+                res.promoted_pages.push_back(QuestPromotedPage{pg.desc.page_id, score, xfer});
             }
         }
 
-        std::sort(candidates.begin(), candidates.end(),
-                  [](const QuestPromotedPage& a, const QuestPromotedPage& b) {
-                      return (a.quest_score != b.quest_score) ? (a.quest_score > b.quest_score)
-                                                              : (a.page_id < b.page_id);
-                  });
-        if (candidates.size() > static_cast<std::size_t>(max_promote_pages)) {
-            candidates.resize(static_cast<std::size_t>(max_promote_pages));
+        auto cmp = [](const QuestPromotedPage& a, const QuestPromotedPage& b) noexcept {
+            return (a.quest_score != b.quest_score) ? (a.quest_score > b.quest_score)
+                                                    : (a.page_id < b.page_id);
+        };
+        const std::size_t k = static_cast<std::size_t>(max_promote_pages);
+        if (res.promoted_pages.size() > k) {
+            std::partial_sort(res.promoted_pages.begin(), res.promoted_pages.begin() + static_cast<std::ptrdiff_t>(k),
+                              res.promoted_pages.end(), cmp);
+            res.promoted_pages.resize(k);
+        } else {
+            std::sort(res.promoted_pages.begin(), res.promoted_pages.end(), cmp);
         }
-        for (const auto& c : candidates) {
+        for (const auto& c : res.promoted_pages) {
             res.total_gather_bytes = sota_common::saturating_add_u64(res.total_gather_bytes, c.transfer_bytes);
         }
-        res.promoted_pages = std::move(candidates);
         return res;
     }
 
@@ -731,6 +732,7 @@ class DuoTurboQuestCascade {
     CascadeBudgetRequest req_{};
     CascadeBudgetPlan plan_{};
     std::vector<HeadState> heads_;
+    std::vector<std::size_t> middle_scratch_;
     bool valid_        = false;
     bool fp8_rejected_ = false;
 };

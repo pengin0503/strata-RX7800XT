@@ -66,7 +66,7 @@ struct Cur {
     const uint8_t* p;
     const uint8_t* end;
     template <typename T> T get() {
-        if (p + sizeof(T) > end) throw std::runtime_error("gguf: truncated header");
+        if ((size_t) (end - p) < sizeof(T)) throw std::runtime_error("gguf: truncated header");
         T v;
         std::memcpy(&v, p, sizeof(T));
         p += sizeof(T);
@@ -74,7 +74,7 @@ struct Cur {
     }
     std::string str() {
         const uint64_t n = get<uint64_t>();
-        if (p + n > end) throw std::runtime_error("gguf: truncated string");
+        if (n > (uint64_t) (end - p)) throw std::runtime_error("gguf: truncated string");
         std::string s((const char*) p, n);
         p += n;
         return s;
@@ -121,6 +121,7 @@ Gguf::Gguf(const std::string& first) {
     static const std::regex split(R"((.*-)(\d{5})(-of-)(\d{5})(\.gguf)$)");
     if (std::regex_match(first, m, split)) {
         const int n = std::stoi(m[4]);
+        if (n < 1) throw std::runtime_error("gguf: invalid shard count in " + first);
         for (int i = 1; i <= n; ++i) {
             char num[8];
             std::snprintf(num, sizeof num, "%05d", i);
@@ -164,6 +165,7 @@ void Gguf::convert_small_tensors() {
         owned_.emplace_back();
         jobs.push_back({&t, want, false, &owned_.back()});
     }
+    if (jobs.empty()) return;
     const int n_threads = convert_threads((int) jobs.size());
     std::atomic<size_t> next{0};
     std::exception_ptr failed;
@@ -239,10 +241,16 @@ void Gguf::load_shard(const std::string& path, bool meta) {
     mp.fd = open(path.c_str(), O_RDONLY);
     if (mp.fd < 0) throw std::runtime_error("gguf: cannot open " + path);
     struct stat st;
-    fstat(mp.fd, &st);
+    if (fstat(mp.fd, &st) != 0 || st.st_size <= 0) {
+        close(mp.fd);
+        throw std::runtime_error("gguf: cannot stat " + path);
+    }
     mp.size = (size_t) st.st_size;
     mp.base = mmap(nullptr, mp.size, PROT_READ, MAP_SHARED, mp.fd, 0);
-    if (mp.base == MAP_FAILED) throw std::runtime_error("gguf: mmap failed for " + path);
+    if (mp.base == MAP_FAILED) {
+        close(mp.fd);
+        throw std::runtime_error("gguf: mmap failed for " + path);
+    }
 #endif
     maps_.push_back(mp);
     Cur c{(const uint8_t*) mp.base, (const uint8_t*) mp.base + mp.size};
@@ -261,6 +269,7 @@ void Gguf::load_shard(const std::string& path, bool meta) {
             const uint32_t et = c.get<uint32_t>();
             const uint64_t n = c.get<uint64_t>();
             if (et == 8) {
+                if (n > (uint64_t) (c.end - c.p) / 8) throw std::runtime_error("gguf: truncated array in " + key);
 #if FNX_27B   // the tokenizer's tokens: the 27B finds its image-pad token there (Flash-Next's GGUF names it)
                 if (meta && key == "tokenizer.ggml.tokens") {
                     std::vector<std::string> v(n);
@@ -272,12 +281,15 @@ void Gguf::load_shard(const std::string& path, bool meta) {
             } else {
                 const int sz = scalar_size(et);
                 if (sz < 0) throw std::runtime_error("gguf: nested array in " + key);
+                uint64_t arr_bytes = 0;
+                if (__builtin_mul_overflow(n, (uint64_t) sz, &arr_bytes) || arr_bytes > (uint64_t) (c.end - c.p))
+                    throw std::runtime_error("gguf: truncated array in " + key);
                 if (meta && et != 6 && et != 12) {
                     std::vector<int64_t> v(n);
                     for (uint64_t k = 0; k < n; ++k) v[k] = read_int(c, et);
                     int_arrays_[key] = std::move(v);
                 } else {
-                    c.p += n * (uint64_t) sz;
+                    c.p += arr_bytes;
                 }
             }
         } else if (vt == 6) {
@@ -316,7 +328,11 @@ void Gguf::load_shard(const std::string& path, bool meta) {
         offs.push_back(c.get<uint64_t>());
         ts.push_back(t);
     }
-    const uint64_t data0 = ((uint64_t) (c.p - (const uint8_t*) mp.base) + align - 1) / align * align;
+    const uint64_t hdr_bytes = (uint64_t) (c.p - (const uint8_t*) mp.base);
+    const uint64_t rem = hdr_bytes % align;
+    uint64_t data0 = hdr_bytes;
+    if (rem != 0 && __builtin_add_overflow(hdr_bytes, align - rem, &data0))
+        throw std::runtime_error("gguf: aligned data offset overflows in " + path);
     for (size_t i = 0; i < ts.size(); ++i) {
         Tensor& t = ts[i];
         const TypeInfo ti = type_info(t.type);
@@ -385,6 +401,22 @@ constexpr uint64_t MERGE_GAP = 1ull << 20;   // tensors closer than this in a fi
 
 Stager::Stager(const Gguf& g, std::vector<Group> groups, int consumers, int ahead) : g_(g), consumers_(consumers), ahead_(ahead) {
     if (consumers < 1 || ahead < 1) throw std::runtime_error("stager: needs a consumer and a group ahead");
+    struct FdGuard {
+        Stager* s;
+        bool armed = true;
+        ~FdGuard() {
+            if (!armed) return;
+#ifdef _WIN32
+            for (void* h : s->plain_handle_) CloseHandle((HANDLE) h);
+            s->plain_handle_.clear();
+#else
+            for (int fd : s->plain_fd_) ::close(fd);
+            for (int fd : s->direct_fd_) if (fd >= 0) ::close(fd);
+            s->plain_fd_.clear();
+            s->direct_fd_.clear();
+#endif
+        }
+    } guard{this};
 #ifdef _WIN32
     for (int s = 0; s < g.shards(); ++s) {
         HANDLE hf = CreateFileA(g.shard_path(s).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -451,6 +483,7 @@ Stager::Stager(const Gguf& g, std::vector<Group> groups, int consumers, int ahea
         buf_bytes_ = std::max(buf_bytes_, gr.bytes);
     }
     reader_ = std::thread([this] { run(); });
+    guard.armed = false;
 }
 
 Stager::~Stager() {
@@ -459,7 +492,7 @@ Stager::~Stager() {
         if (error_.empty()) error_ = "stager: closed";
     }
     cv_.notify_all();
-    reader_.join();
+    if (reader_.joinable()) reader_.join();
 #ifdef _WIN32
     for (G& gr : groups_) if (gr.buf) _aligned_free(gr.buf);
     for (uint8_t* b : free_) if (b) _aligned_free(b);
@@ -519,10 +552,13 @@ void Stager::read_group(G& gr) {
     std::vector<Piece> pieces;
     for (const Span& s : gr.spans)
         for (uint64_t k = 0; k < s.len; k += PIECE) pieces.push_back(Piece{&s, k});
+    if (pieces.empty()) return;
+    const int n_readers = std::min<int>(READERS, (int) pieces.size());
     std::atomic<size_t> next{0};
-    std::vector<std::string> errs(READERS);
+    std::vector<std::string> errs((size_t) n_readers);
     std::vector<std::thread> th;
-    for (int r = 0; r < READERS; ++r)
+    th.reserve((size_t) n_readers);
+    for (int r = 0; r < n_readers; ++r)
         th.emplace_back([&, r] {
 #ifndef _WIN32
             std::vector<unsigned char> inc(PIECE / PAGE);
@@ -531,7 +567,7 @@ void Stager::read_group(G& gr) {
                 for (size_t i; (i = next.fetch_add(1)) < pieces.size();) {
                     const Span& s = *pieces[i].s;
                     const uint64_t fo = s.off + pieces[i].k, n = std::min(PIECE, s.len - pieces[i].k);
-                    const uint64_t file = g_.shard_size(s.shard), valid = std::min(n, file - fo);   // the span's last page may pass the end
+                    const uint64_t file = g_.shard_size(s.shard), valid = fo < file ? std::min(n, file - fo) : 0;   // the span's last page may pass the end
                     uint8_t* dst = gr.buf + s.at + pieces[i].k;
 #ifdef _WIN32
                     HANDLE hf = (HANDLE) plain_handle_[(size_t) s.shard];

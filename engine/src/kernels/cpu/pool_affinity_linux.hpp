@@ -89,7 +89,7 @@ inline int set_thread_affinity(const std::vector<unsigned long>& mask) {
     }
     LinuxCpuSet target(static_cast<int>(mask.size() * word_bits));
     if (!target.set) return ENOMEM;
-    std::memcpy(target.set, mask.data(), target.bytes);
+    std::memcpy(target.set, mask.data(), (std::min)(target.bytes, mask_bytes));
     return pthread_setaffinity_np(pthread_self(), target.bytes, target.set);
 }
 
@@ -140,6 +140,14 @@ inline bool is_zen5_single_ccd_8c16t() noexcept {
             buf[n] = '\0';
             if (std::strchr(buf, '-') != nullptr || std::strchr(buf, ',') != nullptr) return false;
         }
+        // Verify SMT is active on cpu0 so 16C/16T (SMT-off) systems are not misclassified as 8C/16T.
+        if (std::FILE* f = std::fopen("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list", "r")) {
+            char buf[64]{};
+            const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+            std::fclose(f);
+            buf[n] = '\0';
+            if (std::strchr(buf, ',') == nullptr && std::strchr(buf, '-') == nullptr) return false;
+        }
         return true;
     }();
     return detected;
@@ -150,8 +158,10 @@ inline bool is_zen5_single_ccd_8c16t() noexcept {
 inline std::vector<int> zen5_physical_core_order(const std::vector<int>& allowed) {
     std::vector<int> primaries;
     std::vector<int> siblings;
+    std::vector<int> seen_cores;
     primaries.reserve(allowed.size());
     siblings.reserve(allowed.size());
+    seen_cores.reserve(allowed.size());
     for (int cpu : allowed) {
         if (cpu < 0) continue;
         int first_sibling = cpu;
@@ -164,8 +174,14 @@ inline std::vector<int> zen5_physical_core_order(const std::vector<int>& allowed
         } else if (is_zen5_single_ccd_8c16t() && cpu >= kZen5SingleCcdPhysicalCores && cpu < kZen5SingleCcdLogicalThreads) {
             first_sibling = cpu - kZen5SingleCcdPhysicalCores;
         }
-        if (first_sibling == cpu) primaries.push_back(cpu);
-        else siblings.push_back(cpu);
+        // Promote the first allowed CPU per physical core (sibling group) into primaries even if its
+        // lower-numbered sibling is absent from the caller's allowed affinity mask.
+        if (std::find(seen_cores.begin(), seen_cores.end(), first_sibling) == seen_cores.end()) {
+            seen_cores.push_back(first_sibling);
+            primaries.push_back(cpu);
+        } else {
+            siblings.push_back(cpu);
+        }
     }
     primaries.insert(primaries.end(), siblings.begin(), siblings.end());
     return primaries;

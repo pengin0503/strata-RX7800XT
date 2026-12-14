@@ -84,6 +84,24 @@ class McpSessionGone(McpError):
 
 _SESSION_WORD = re.compile(r"\bsession", re.I)
 _GONE_WORD = re.compile(r"unknown|invalid|expired|not found|no valid|missing|terminated|reinitiali[sz]e", re.I)
+_CLEAN_NAME_RE = re.compile(r"[^A-Za-z0-9_-]")
+
+
+class _HttpOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        scheme = urllib.parse.urlsplit(newurl).scheme.lower()
+        if scheme not in ("http", "https"):
+            raise urllib.error.URLError(f"blocked redirect to unsupported scheme: {scheme!r}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_HTTP_OPENER = urllib.request.build_opener(_HttpOnlyRedirectHandler)
+
+
+def _valid_timeout(timeout) -> float:
+    if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and math.isfinite(timeout) and timeout > 0:
+        return float(timeout)
+    return float(DEFAULTS["timeout_s"])
 
 
 def _session_gone_error(err: dict) -> bool:
@@ -107,8 +125,7 @@ def _session_gone_text(body: str) -> bool:
 
 def _wait(slot: _Slot, timeout: float, cancel: threading.Event | None, what: str):
     """Wait for a response, checking the chat's stop button and the deadline a few times a second."""
-    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
-        timeout = DEFAULTS["timeout_s"]
+    timeout = _valid_timeout(timeout)
     deadline = time.monotonic() + timeout
     while not slot.done.wait(0.05):
         if cancel is not None and cancel.is_set():
@@ -381,13 +398,7 @@ class HttpTransport:
 
     @staticmethod
     def _http_opener():
-        class _HttpOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, req, fp, code, msg, headers, newurl):
-                scheme = urllib.parse.urlsplit(newurl).scheme.lower()
-                if scheme not in ("http", "https"):
-                    raise urllib.error.URLError(f"blocked redirect to unsupported scheme: {scheme!r}")
-                return super().redirect_request(req, fp, code, msg, headers, newurl)
-        return urllib.request.build_opener(_HttpOnlyRedirectHandler)
+        return _HTTP_OPENER
 
     def _post(self, msg: dict, rid, timeout: float, slot: _Slot | None):
         try:
@@ -465,22 +476,21 @@ class HttpTransport:
             if line.startswith("data:"):
                 data.append(line[5:].lstrip(" "))
             elif not line and data:
-                try:
-                    m = json.loads("\n".join(data))
-                except ValueError:
-                    m = None
+                found = cls._match_event_data(data, rid)
                 data = []
-                for x in m if isinstance(m, list) else [m]:
-                    if isinstance(x, dict) and x.get("id") == rid and "method" not in x:
-                        return x
-        if data:
-            try:
-                m = json.loads("\n".join(data))
-            except ValueError:
-                m = None
-            for x in m if isinstance(m, list) else [m]:
-                if isinstance(x, dict) and x.get("id") == rid and "method" not in x:
-                    return x
+                if found is not None:
+                    return found
+        return cls._match_event_data(data, rid) if data else None
+
+    @staticmethod
+    def _match_event_data(data: list[str], rid):
+        try:
+            m = json.loads("\n".join(data))
+        except ValueError:
+            return None
+        for x in m if isinstance(m, list) else [m]:
+            if isinstance(x, dict) and x.get("id") == rid and "method" not in x:
+                return x
         return None
 
     def request(self, method: str, params: dict, timeout: float, cancel=None):
@@ -490,6 +500,7 @@ class HttpTransport:
             self.next_id += 1
             rid = self.next_id
         slot = _Slot()
+        timeout = _valid_timeout(timeout)
         # the POST runs on its own thread so the stop button and the deadline are noticed while it waits
         threading.Thread(target=self._post, args=({"jsonrpc": "2.0", "id": rid, "method": method, "params": params},
                                                   rid, timeout + 5, slot), daemon=True).start()
@@ -611,7 +622,9 @@ class McpServer:
                     raise
             except McpError as e:
                 if not t.alive():
-                    self.status, self.error = "stopped", str(e)
+                    with self.lock:
+                        if self.transport is t:
+                            self.status, self.error = "stopped", str(e)
                 raise
 
     def close(self):
@@ -690,7 +703,7 @@ def cache_images(result, directory):
 
 
 def _clean(name: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_-]", "_", str(name)) or "x"
+    return _CLEAN_NAME_RE.sub("_", str(name)) or "x"
 
 
 class McpHub:
@@ -739,10 +752,15 @@ class McpHub:
         """The tools in the chat template's form ({name, description, parameters}); `exclude`: names the request
         brought itself (those win)."""
         out = []
+        by_server: dict[int, dict[str, dict]] = {}
         for name, (s, tool) in self.routes().items():
             if name in exclude:
                 continue
-            t = next((x for x in list(s.tools) if isinstance(x, dict) and x.get("name") == tool), None)
+            tmap = by_server.get(id(s))
+            if tmap is None:
+                tmap = {x["name"]: x for x in list(s.tools) if isinstance(x, dict) and x.get("name")}
+                by_server[id(s)] = tmap
+            t = tmap.get(tool)
             if t is None:
                 continue
             schema = t.get("inputSchema") if isinstance(t.get("inputSchema"), dict) else {}

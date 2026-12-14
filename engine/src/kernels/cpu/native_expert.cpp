@@ -64,6 +64,9 @@ void fill_synth_weights(std::vector<uint8_t>& w, int rows, size_t rb, size_t nb,
                 sc[2] = (uint16_t) ((sc[2] & 0x0fffu) | ((sv & 0x0f00u) << 4));
                 sc[3] = (uint16_t) ((sc[3] & 0x0fffu) | (sv & 0xf000u));
                 std::memcpy(d + 48, sc, 8);
+            } else if (type == 14 && bb >= 210) {
+                d[208] = 0x66;
+                d[209] = 0x2e;   // Q6_K stores fp16 d at offset 208
             } else {
                 d[0] = 0x66;
                 d[1] = 0x2e;   // d ~ 0.1 (f16)
@@ -122,25 +125,28 @@ bool iq4nl_reference_ok() {
     return ok;
 }
 
-bool iq512_reference_ok(int type) {
+template <typename Tag, typename Fn>
+bool cached_type_check(int type, Fn&& fn) {
+    if (type <= 0 || type >= 32) return false;
     alignas(64) static std::atomic<int> fast[32]{};
-    if (type >= 0 && type < 32) {
-        const int cached = fast[type].load(std::memory_order_acquire);
-        if (cached != 0) return cached == 2;
-    }
+    const int cached = fast[type].load(std::memory_order_acquire);
+    if (cached != 0) return cached > 0;
     static std::mutex mu;
-    static std::map<int, bool> memo;
     std::lock_guard<std::mutex> lk(mu);
-    if (type >= 0 && type < 32) {
-        const int again = fast[type].load(std::memory_order_relaxed);
-        if (again != 0) return again == 2;
-    }
-    if (const auto it = memo.find(type); it != memo.end()) return it->second;
-    bool ok = false;
-    const Tr tr = traits(type), t8 = traits(kTQ8_K);
-    if (tr.has_dot() && t8.has_from_float()) {
+    const int again = fast[type].load(std::memory_order_relaxed);
+    if (again != 0) return again > 0;
+    const bool ok = fn(type);
+    fast[type].store(ok ? 1 : -1, std::memory_order_release);
+    return ok;
+}
+
+bool iq512_reference_ok(int type) {
+    struct Tag {};
+    return cached_type_check<Tag>(type, [](int t) {
+        const Tr tr = traits(t), t8 = traits(kTQ8_K);
+        if (!tr.has_dot() || !t8.has_from_float()) return false;
         constexpr int n = 2560, rows = 24;
-        const size_t rb = row_size_of(type, n), nb = (size_t) n / 256, bb = rb / nb;
+        const size_t rb = row_size_of(t, n), nb = (size_t) n / 256, bb = rb / nb;
         SynthRng rng{777u};
         std::vector<uint8_t> w, act;
         fill_synth_weights(w, 2 * rows, rb, nb, bb, rng);
@@ -148,99 +154,82 @@ bool iq512_reference_ok(int type) {
         fill_synth_acts(t8, n, 1, row_size_of(kTQ8_K, n), act, ap, rng);
         std::vector<float> got((size_t) rows), want((size_t) rows);
         float* fp[1] = {got.data()};
-        iq512_reference_gu_rows(type, w.data(), rb, (size_t) rows * rb, n, ap, 1, fp, 0, rows);
+        iq512_reference_gu_rows(t, w.data(), rb, (size_t) rows * rb, n, ap, 1, fp, 0, rows);
         for (int r = 0; r < rows; ++r) {
             float g = 0.f, u = 0.f;
             tr.dot(n, &g, w.data() + (size_t) r * rb, ap[0]);
             tr.dot(n, &u, w.data() + (size_t) rows * rb + (size_t) r * rb, ap[0]);
             want[(size_t) r] = swiglu_f32(g, u);
         }
-        ok = std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) == 0;
-        if (!ok) std::fprintf(stderr, "strata: the window-invariant 512-bit rows of type %d differ from this ggml-cpu's dot: its dot runs per token instead\n", type);
-    }
-    if (type >= 0 && type < 32) fast[type].store(ok ? 2 : 1, std::memory_order_release);
-    return memo[type] = ok;
+        const bool ok = std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) == 0;
+        if (!ok) std::fprintf(stderr, "strata: the window-invariant 512-bit rows of type %d differ from this ggml-cpu's dot: its dot runs per token instead\n", t);
+        return ok;
+    });
 }
 
 bool x512_one_ok(int type) {
-    if (type <= 0 || type >= 32) return false;
-    alignas(64) static std::atomic<int> fast[32]{};
-    const int cached = fast[type].load(std::memory_order_acquire);
-    if (cached != 0) return cached > 0;
-    static std::mutex mu;
-    std::lock_guard<std::mutex> lk(mu);
-    const int again = fast[type].load(std::memory_order_relaxed);
-    if (again != 0) return again > 0;
-    bool ok = false;
-    const Tr tr = traits(type), t8 = traits(kTQ8_K);
-    if (tr.has_dot() && t8.has_from_float() && iq512x_supported(type)) {
+    struct Tag {};
+    return cached_type_check<Tag>(type, [](int t) {
+        const Tr tr = traits(t), t8 = traits(kTQ8_K);
+        if (!tr.has_dot() || !t8.has_from_float() || !iq512x_supported(t)) return false;
         constexpr int n = 2560, rows = 24, nt = 3;
-        const size_t rb = row_size_of(type, n), nb = (size_t) n / 256, bb = rb / nb;
-        SynthRng rng{12345u + (uint32_t) type};
+        const size_t rb = row_size_of(t, n), nb = (size_t) n / 256, bb = rb / nb;
+        SynthRng rng{12345u + (uint32_t) t};
         std::vector<uint8_t> w, act;
-        fill_synth_weights(w, rows, rb, nb, bb, rng, false, type);
+        fill_synth_weights(w, rows, rb, nb, bb, rng, false, t);
         const void* ap[nt];
         fill_synth_acts(t8, n, nt, row_size_of(kTQ8_K, n), act, ap, rng);
         std::vector<float> got((size_t) nt * rows), want((size_t) nt * rows);
         float* op[nt];
-        for (int t = 0; t < nt; ++t) op[t] = &got[(size_t) t * rows];
-        iq512x_rows(type, w.data(), rb, n, ap, nt, op, 0, rows);
-        for (int t = 0; t < nt; ++t)
-            for (int r = 0; r < rows; ++r) tr.dot(n, &want[(size_t) t * rows + r], w.data() + (size_t) r * rb, ap[t]);
-        ok = std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) == 0;
+        for (int k = 0; k < nt; ++k) op[k] = &got[(size_t) k * rows];
+        iq512x_rows(t, w.data(), rb, n, ap, nt, op, 0, rows);
+        for (int k = 0; k < nt; ++k)
+            for (int r = 0; r < rows; ++r) tr.dot(n, &want[(size_t) k * rows + r], w.data() + (size_t) r * rb, ap[k]);
+        bool ok = std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) == 0;
         if (ok) {
             std::vector<float> got1((size_t) rows);
             float* op1[1] = {got1.data()};
-            iq512x_rows(type, w.data(), rb, n, ap, 1, op1, 0, rows);
+            iq512x_rows(t, w.data(), rb, n, ap, 1, op1, 0, rows);
             ok = std::memcmp(got1.data(), want.data(), (size_t) rows * sizeof(float)) == 0;
         }
-        if (!ok) std::fprintf(stderr, "strata: the 512-bit exact one-token rows of type %d differ from this ggml-cpu's dot: not used\n", type);
-    }
-    fast[type].store(ok ? 1 : -1, std::memory_order_release);
-    return ok;
+        if (!ok) std::fprintf(stderr, "strata: the 512-bit exact one-token rows of type %d differ from this ggml-cpu's dot: not used\n", t);
+        return ok;
+    });
 }
 
 bool iq512f_ok(int type) {
-    if (type <= 0 || type >= 32) return false;
-    alignas(64) static std::atomic<int> fast[32]{};
-    const int cached = fast[type].load(std::memory_order_acquire);
-    if (cached != 0) return cached > 0;
-    static std::mutex mu;
-    std::lock_guard<std::mutex> lk(mu);
-    const int again = fast[type].load(std::memory_order_relaxed);
-    if (again != 0) return again > 0;
-    bool ok = false;
-    const Tr tr = traits(type), t8 = traits(kTQ8_K);
-    if (tr.has_dot() && t8.has_from_float() && iq512f_supported(type)) {
+    struct Tag {};
+    return cached_type_check<Tag>(type, [](int t) {
+        const Tr tr = traits(t), t8 = traits(kTQ8_K);
+        if (!tr.has_dot() || !t8.has_from_float() || !iq512f_supported(t)) return false;
         constexpr int n = 2560, rows = 24, nt = 3;
-        const size_t rb = row_size_of(type, n), nb = (size_t) n / 256, bb = rb / nb;
-        SynthRng rng{4711u + (uint32_t) type};
+        const size_t rb = row_size_of(t, n), nb = (size_t) n / 256, bb = rb / nb;
+        SynthRng rng{4711u + (uint32_t) t};
         std::vector<uint8_t> w, act;
-        fill_synth_weights(w, 2 * rows, rb, nb, bb, rng, false, type);
+        fill_synth_weights(w, 2 * rows, rb, nb, bb, rng, false, t);
         const void* ap[nt];
         fill_synth_acts(t8, n, nt, row_size_of(kTQ8_K, n), act, ap, rng);
         std::vector<float> got((size_t) nt * rows), want((size_t) nt * rows);
         float* fp[nt];
-        for (int t = 0; t < nt; ++t) fp[t] = &got[(size_t) t * rows];
-        iq512_fused_gu_rows(type, w.data(), rb, (size_t) rows * rb, n, ap, nt, fp, 0, rows);
-        for (int t = 0; t < nt; ++t)
+        for (int k = 0; k < nt; ++k) fp[k] = &got[(size_t) k * rows];
+        iq512_fused_gu_rows(t, w.data(), rb, (size_t) rows * rb, n, ap, nt, fp, 0, rows);
+        for (int k = 0; k < nt; ++k)
             for (int r = 0; r < rows; ++r) {
                 float g = 0.f, u = 0.f;
-                tr.dot(n, &g, w.data() + (size_t) r * rb, ap[t]);
-                tr.dot(n, &u, w.data() + (size_t) rows * rb + (size_t) r * rb, ap[t]);
-                want[(size_t) t * rows + r] = swiglu_f32(g, u);
+                tr.dot(n, &g, w.data() + (size_t) r * rb, ap[k]);
+                tr.dot(n, &u, w.data() + (size_t) rows * rb + (size_t) r * rb, ap[k]);
+                want[(size_t) k * rows + r] = swiglu_f32(g, u);
             }
-        ok = std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) == 0;
+        bool ok = std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) == 0;
         if (ok) {
             std::vector<float> got1((size_t) rows);
             float* fp1[1] = {got1.data()};
-            iq512_fused_gu_rows(type, w.data(), rb, (size_t) rows * rb, n, ap, 1, fp1, 0, rows);
+            iq512_fused_gu_rows(t, w.data(), rb, (size_t) rows * rb, n, ap, 1, fp1, 0, rows);
             ok = std::memcmp(got1.data(), want.data(), (size_t) rows * sizeof(float)) == 0;
         }
-        if (!ok) std::fprintf(stderr, "strata: the fused 512-bit gate/up rows of type %d differ from this ggml-cpu's dot: not used\n", type);
-    }
-    fast[type].store(ok ? 1 : -1, std::memory_order_release);
-    return ok;
+        if (!ok) std::fprintf(stderr, "strata: the fused 512-bit gate/up rows of type %d differ from this ggml-cpu's dot: not used\n", t);
+        return ok;
+    });
 }
 
 bool q50_512_ok() {
@@ -276,14 +265,36 @@ void init_once() {
     std::call_once(once, [] { layer_init(); });
 }
 
-// Consolidated immutable env + CPU ISA configuration (single guard check on all hot paths).
+inline bool env_disabled_fast(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return false;
+    if (v[0] == '0' && v[1] == '\0') return false;
+    return std::atoi(v) != 0;
+}
+
+inline int dyn_row_pf_bytes() noexcept {
+    if (const char* e = std::getenv("STRATA_ROW_PF"); e != nullptr && e[0] != '\0') return std::atoi(e);
+    return env_int("STRATA_IQ3XXS_TIER1_FAST", 0) != 0 ? 4096 : 0;
+}
+
+inline int dyn_row_pf_hint() noexcept { return env_int("STRATA_ROW_PF_HINT", 1); }
+
+inline int dyn_iq_mt_min(int gu_type) noexcept {
+    const char* mt_env = std::getenv("STRATA_IQ_MT_MIN");
+    if (mt_env != nullptr && mt_env[0] != '\0') return std::atoi(mt_env);
+    if (gu_type == 21 && env_int("STRATA_IQ3S_MT1", 0) != 0 && cpu_avx2_ok() && !env_disabled_fast("STRATA_NO_IQ256") &&
+        !cpu_avx512_ok() && iq256_gather_setting() != 0 && cpu_gather_fast()) {
+        return 1;
+    }
+    return 2;
+}
+
+// Dynamic evaluation of active STRATA_* env knobs + cached CPUID ISA predicates.
 struct alignas(64) NativeExpertCfg {
     bool cpu_vnni = false;
     bool cpu_avx512 = false;
     bool cpu_avx2 = false;
-    bool cpu_avx1 = false;
     bool flav_avx2 = false;
-    bool flav_avx512 = false;
     bool avx512 = false;
     bool avx2 = false;
     bool avx1 = false;
@@ -294,16 +305,11 @@ struct alignas(64) NativeExpertCfg {
     int iq4xs512_min = 1;
     int fused_max = 0;
     unsigned fused_types = 0;
-    bool kq256 = false;
-    bool kq512 = false;
-    int kq512_min = 8;
     bool q50_512 = false;
     int q50_min = 2;
     bool iq4nl_mt = true;
     bool nvfp4_512 = false;
     bool nvfp4_256 = false;
-    bool q8k_avx2 = false;
-    bool q8k_avx1 = false;
     int iq_mt_min = 2;
     bool iq3s_mt1 = false;
     int row_pf_bytes = 0;
@@ -313,53 +319,20 @@ struct alignas(64) NativeExpertCfg {
     int x4_mode = 0;
 #endif
 
-    static bool env_disabled(const char* name) noexcept {
-        const char* v = std::getenv(name);
-        if (v == nullptr || v[0] == '\0') return false;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        return std::atoi(v) != 0;
-    }
-
-    struct CpuIsaFacts {
-        bool cpu_vnni;
-        bool cpu_avx512;
-        bool cpu_avx2;
-        bool cpu_avx1;
-        bool flav_avx2;
-        bool flav_avx512;
-        bool gather_fast;
-        CpuIsaFacts()
-            : cpu_vnni(cpu_vnni_ok()),
-              cpu_avx512(cpu_avx512_ok()),
-              cpu_avx2(cpu_avx2_ok()),
-              cpu_avx1(!cpu_avx2 && cpu_avx1_ok()),
-              flav_avx2(flavour_avx2()),
-              flav_avx512(flavour_avx512()),
-              gather_fast(cpu_gather_fast()) {}
-    };
-
-    static const CpuIsaFacts& cpu_isa() {
-        static const CpuIsaFacts isa;
-        return isa;
-    }
-
     NativeExpertCfg() {
-        const CpuIsaFacts& isa = cpu_isa();
-        cpu_vnni = isa.cpu_vnni;
-        cpu_avx512 = isa.cpu_avx512;
-        cpu_avx2 = isa.cpu_avx2;
-        cpu_avx1 = isa.cpu_avx1;
-        flav_avx2 = isa.flav_avx2;
-        flav_avx512 = isa.flav_avx512;
-        avx512 = cpu_vnni && !env_disabled("STRATA_NO_IQ512");
-        avx2 = cpu_avx2 && !env_disabled("STRATA_NO_IQ256");
-        avx1 = cpu_avx1 && !env_disabled("STRATA_NO_IQ128");
+        cpu_vnni = cpu_vnni_ok();
+        cpu_avx512 = cpu_avx512_ok();
+        cpu_avx2 = cpu_avx2_ok();
+        flav_avx2 = flavour_avx2();
+        avx512 = cpu_vnni && !env_disabled_fast("STRATA_NO_IQ512");
+        avx2 = cpu_avx2 && !env_disabled_fast("STRATA_NO_IQ256");
+        avx1 = !cpu_avx2 && cpu_avx1_ok() && !env_disabled_fast("STRATA_NO_IQ128");
         if (const char* v = std::getenv("STRATA_CPU_IQ_ALL_EXACT1")) {
-            exact_one = v[0] == '1' && v[1] == '\0' && flav_avx2 && !flav_avx512;
+            exact_one = v[0] == '1' && v[1] == '\0' && flav_avx2 && !flavour_avx512();
         }
         iq3xxs_tier1_fast = env_int("STRATA_IQ3XXS_TIER1_FAST", 0) != 0;
-        x512_one = avx512 && !env_disabled("STRATA_NO_IQ512X1");
-        iq4xs512 = avx512 && !env_disabled("STRATA_NO_IQ4XS512");
+        x512_one = avx512 && !env_disabled_fast("STRATA_NO_IQ512X1");
+        iq4xs512 = avx512 && !env_disabled_fast("STRATA_NO_IQ4XS512");
         iq4xs512_min = env_int("STRATA_IQ4XS512_MIN", 1);
         fused_max = env_int("STRATA_IQ512_FUSED_MAX", 0);
         if (fused_max >= 2) {
@@ -374,114 +347,85 @@ struct alignas(64) NativeExpertCfg {
                 at = c + 1;
             }
         }
-        kq256 = cpu_avx2 && env_int("STRATA_KQ256", 0) != 0;
-        kq512 = cpu_avx512 && !env_disabled("STRATA_NO_KQ512");
-        kq512_min = env_int("STRATA_KQ512_MIN", 8);
-        q50_512 = cpu_vnni && !env_disabled("STRATA_NO_Q50_512");
+        q50_512 = cpu_vnni && !env_disabled_fast("STRATA_NO_Q50_512");
         q50_min = env_int("STRATA_Q50_512_MIN", 2);
-        iq4nl_mt = !env_disabled("STRATA_NO_IQ4NL");
-        nvfp4_512 = cpu_avx512 && !env_disabled("STRATA_NO_NVFP4_512");
-        nvfp4_256 = cpu_avx2 && !env_disabled("STRATA_NO_NVFP4_256");
-        q8k_avx2 = cpu_avx2 && !env_disabled("STRATA_NO_Q8K_AVX2");
-        q8k_avx1 = cpu_avx1 && !env_disabled("STRATA_NO_Q8K_AVX1");
+        iq4nl_mt = !env_disabled_fast("STRATA_NO_IQ4NL");
+        nvfp4_512 = cpu_avx512 && !env_disabled_fast("STRATA_NO_NVFP4_512");
+        nvfp4_256 = cpu_avx2 && !env_disabled_fast("STRATA_NO_NVFP4_256");
         const char* mt_env = std::getenv("STRATA_IQ_MT_MIN");
         iq_mt_min = (mt_env != nullptr && mt_env[0] != '\0') ? std::atoi(mt_env) : 2;
         iq3s_mt1 = (mt_env == nullptr || mt_env[0] == '\0') && env_int("STRATA_IQ3S_MT1", 0) != 0 &&
-                   avx2 && !cpu_avx512 && iq256_gather_setting() != 0 && isa.gather_fast;
-        if (const char* e = std::getenv("STRATA_ROW_PF"); e != nullptr && e[0] != '\0') {
-            row_pf_bytes = std::atoi(e);
-        } else {
-            row_pf_bytes = iq3xxs_tier1_fast ? 4096 : 0;
-        }
+                   avx2 && !cpu_avx512 && iq256_gather_setting() != 0 && cpu_gather_fast();
+        row_pf_bytes = dyn_row_pf_bytes();
         row_pf_prologue = env_int("STRATA_ROW_PF_PRO", 1);
-        row_pf_hint = env_int("STRATA_ROW_PF_HINT", 1);
+        row_pf_hint = dyn_row_pf_hint();
 #if defined(STRATA_OWN_CPU_QUANT)
         x4_mode = strata::quant::dot_x4_mode(std::getenv("STRATA_DOT_X4"), std::getenv("STRATA_NO_DOT_X4"));
 #endif
     }
 };
 
-// Dynamic evaluation of STRATA_* env knobs (hardware CPUID facts remain cached in CpuIsaFacts).
-NativeExpertCfg native_cfg() {
-    return NativeExpertCfg{};
-}
+NativeExpertCfg native_cfg() { return NativeExpertCfg{}; }
 
 }  // namespace
 
-int row_pf_bytes() noexcept { return native_cfg().row_pf_bytes; }
-int row_pf_hint() noexcept { return native_cfg().row_pf_hint; }
+int row_pf_bytes() noexcept { return dyn_row_pf_bytes(); }
+int row_pf_hint() noexcept { return dyn_row_pf_hint(); }
 bool native_experts_available() noexcept { return true; }
 
 // Kept out of wide-ISA translation units (#795).
 bool iq512_supported(int type) noexcept { return type == 16 || type == 17 || type == 18 || type == 21 || type == 22; }
 bool iq256_supported(int type) noexcept { return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23; }
-bool kq256_supported(int type) noexcept { return type == 12 || type == 7 || type == 8; }
-bool kq512_supported(int type) noexcept { return type == 12 || type == 7 || type == 8; }
+bool kq256_supported(int type) noexcept { return type == 12 || type == 14 || type == 7 || type == 8; }
+bool kq512_supported(int type) noexcept { return type == 12 || type == 14 || type == 7 || type == 8; }
 
 namespace {
 
 bool kq512_ok(int type) {
-    alignas(64) static std::atomic<int> fast[32]{};
-    if (type >= 0 && type < 32) {
-        const int cached = fast[type].load(std::memory_order_acquire);
-        if (cached != 0) return cached == 2;
-    }
-    static std::mutex mu;
-    static std::map<int, bool> memo;
-    std::lock_guard<std::mutex> lk(mu);
-    if (type >= 0 && type < 32) {
-        const int again = fast[type].load(std::memory_order_relaxed);
-        if (again != 0) return again == 2;
-    }
-    if (const auto it = memo.find(type); it != memo.end()) return it->second;
-    bool ok = false;
-    const Tr tr = traits(type);
-    if (cpu_avx512_ok() && kq512_supported(type) && tr.has_dot()) {
+    struct Tag {};
+    return cached_type_check<Tag>(type, [](int t) {
+        const Tr tr = traits(t);
+        if (!cpu_avx512_ok() || !kq512_supported(t) || !tr.has_dot()) return false;
         const Tr ta = traits(tr.vec_dot_type);
-        if (ta.has_from_float()) {
-            ok = true;
-            const size_t bb = type_size_of(type);
-            SynthRng rng{90210u + (uint32_t) type};
-            static constexpr int ns_q4k[3] = {256, 512, 2560};
-            static constexpr int ns_other[3] = {32, 96, 640};
-            const int (&ns)[3] = (type == 12) ? ns_q4k : ns_other;
-            for (const int n : ns) {
-                if (!ok) break;
-                constexpr int rows = 16, kT = 13;
-                const size_t rb = row_size_of(type, (int64_t) n), nb = rb / bb;
-                std::vector<uint8_t> w, act;
-                fill_synth_weights(w, 2 * rows, rb, nb, bb, rng, type == 12 || type == 7);
-                const void* ap[kT];
-                fill_synth_acts(ta, n, kT, row_size_of(tr.vec_dot_type, (int64_t) n), act, ap, rng, true);
-                for (const int nt : {1, 2, 5, 7, 13}) {
-                    std::vector<float> got((size_t) nt * rows), want((size_t) nt * rows);
-                    float* gp[kT];
-                    for (int t = 0; t < nt; ++t) gp[t] = &got[(size_t) t * rows];
-                    if (type == 12) {
-                        kq512_gu_rows(type, w.data(), rb, (size_t) rows * rb, n, ap, nt, gp, 0, rows);
-                        for (int t = 0; t < nt; ++t)
-                            for (int r = 0; r < rows; ++r) {
-                                float g = 0.f, u = 0.f;
-                                tr.dot(n, &g, w.data() + (size_t) r * rb, ap[t]);
-                                tr.dot(n, &u, w.data() + (size_t) rows * rb + (size_t) r * rb, ap[t]);
-                                want[(size_t) t * rows + r] = swiglu_f32(g, u);
-                            }
-                    } else {
-                        kq512_rows(type, w.data(), rb, n, ap, nt, gp, 0, rows);
-                        for (int t = 0; t < nt; ++t)
-                            for (int r = 0; r < rows; ++r) tr.dot(n, &want[(size_t) t * rows + r], w.data() + (size_t) r * rb, ap[t]);
-                    }
-                    if (std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) != 0) {
-                        std::fprintf(stderr, "strata: the AVX-512 rows of type %d differ from this build's dot (n=%d, %d tokens): its dot runs per token instead\n", type, n, nt);
-                        ok = false;
-                        break;
-                    }
+        if (!ta.has_from_float()) return false;
+        const size_t bb = type_size_of(t);
+        SynthRng rng{90210u + (uint32_t) t};
+        static constexpr int ns_q4k[3] = {256, 512, 2560};
+        static constexpr int ns_other[3] = {32, 96, 640};
+        const int (&ns)[3] = (t == 12 || t == 14) ? ns_q4k : ns_other;
+        for (const int n : ns) {
+            constexpr int rows = 16, kT = 13;
+            const size_t rb = row_size_of(t, (int64_t) n), nb = rb / bb;
+            std::vector<uint8_t> w, act;
+            fill_synth_weights(w, 2 * rows, rb, nb, bb, rng, t == 12 || t == 7, t);
+            const void* ap[kT];
+            fill_synth_acts(ta, n, kT, row_size_of(tr.vec_dot_type, (int64_t) n), act, ap, rng, true);
+            for (const int nt : {1, 2, 5, 7, 13}) {
+                std::vector<float> got((size_t) nt * rows), want((size_t) nt * rows);
+                float* gp[kT];
+                for (int k = 0; k < nt; ++k) gp[k] = &got[(size_t) k * rows];
+                if (t == 12 || t == 14) {
+                    kq512_gu_rows(t, w.data(), rb, (size_t) rows * rb, n, ap, nt, gp, 0, rows);
+                    for (int k = 0; k < nt; ++k)
+                        for (int r = 0; r < rows; ++r) {
+                            float g = 0.f, u = 0.f;
+                            tr.dot(n, &g, w.data() + (size_t) r * rb, ap[k]);
+                            tr.dot(n, &u, w.data() + (size_t) rows * rb + (size_t) r * rb, ap[k]);
+                            want[(size_t) k * rows + r] = swiglu_f32(g, u);
+                        }
+                } else {
+                    kq512_rows(t, w.data(), rb, n, ap, nt, gp, 0, rows);
+                    for (int k = 0; k < nt; ++k)
+                        for (int r = 0; r < rows; ++r) tr.dot(n, &want[(size_t) k * rows + r], w.data() + (size_t) r * rb, ap[k]);
+                }
+                if (std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) != 0) {
+                    std::fprintf(stderr, "strata: the AVX-512 rows of type %d differ from this build's dot (n=%d, %d tokens): its dot runs per token instead\n", t, n, nt);
+                    return false;
                 }
             }
         }
-    }
-    if (type >= 0 && type < 32) fast[type].store(ok ? 2 : 1, std::memory_order_release);
-    return memo[type] = ok;
+        return true;
+    });
 }
 
 // STRATA_ACT_DUMP=<prefix> (research, off by default).
@@ -595,9 +539,12 @@ void native_quant_vec(int layer, int kind, bool do_had, int had_block, const flo
         row_prefetch_line(x + 48, 0);
     }
     if (act_type == (int) kTQ8_K) {
-        const NativeExpertCfg& cfg = native_cfg();
-        if (cfg.q8k_avx2) { q8k_quant_avx2(x, dst, n); return; }
-        if (cfg.q8k_avx1) { q8k_quant_avx1(x, dst, n); return; }
+        if (cpu_avx2_ok()) {
+            if (!env_disabled_fast("STRATA_NO_Q8K_AVX2")) { q8k_quant_avx2(x, dst, n); return; }
+        } else if (cpu_avx1_ok() && !env_disabled_fast("STRATA_NO_Q8K_AVX1")) {
+            q8k_quant_avx1(x, dst, n);
+            return;
+        }
     }
     traits(act_type).from_float(x, dst, n);
 }
@@ -668,8 +615,7 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 }
 
 int native_gu_mt_min(int gu_type) {
-    const NativeExpertCfg& cfg = native_cfg();
-    return cfg.iq3s_mt1 && gu_type == 21 ? 1 : cfg.iq_mt_min;
+    return dyn_iq_mt_min(gu_type);
 }
 
 namespace {
@@ -680,6 +626,19 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     if (!blob || !act || !ff || nt <= 0 || f.n_embd <= 0) return;
     if (r0 < 0) r0 = 0;
     if (r0 >= r1) return;
+    // Fast-path K-quant (Q4_K=12, Q6_K=14) without parsing 20+ unrelated IQ/NVFP4 env vars per slice.
+    if (f.gu_type == 12 || f.gu_type == 14) {
+        const bool allow_arith = (Arithmetic == NativeArithmetic::Default || flavour_avx2());
+        if (allow_arith && cpu_avx512_ok() && !env_disabled_fast("STRATA_NO_KQ512") &&
+            nt >= env_int("STRATA_KQ512_MIN", 8) && kq512_ok(f.gu_type)) {
+            kq512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+            return;
+        }
+        if (allow_arith && cpu_avx2_ok() && nt >= 2 && env_int("STRATA_KQ256", 0) != 0) {
+            kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+            return;
+        }
+    }
     const NativeExpertCfg& cfg = native_cfg();
     const int mt_min = cfg.iq3s_mt1 && f.gu_type == 21 ? 1 : cfg.iq_mt_min;
     if (cfg.exact_one && nt == 1 && nt < mt_min && cfg.avx2 && !cfg.cpu_avx512 &&
@@ -738,15 +697,7 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         return;
     }
     const bool singleton_iq = Arithmetic == NativeArithmetic::WindowInvariant && mt_min > 1;
-    if (cfg.kq512 && f.gu_type == 12 && nt >= cfg.kq512_min &&
-        (Arithmetic == NativeArithmetic::Default || cfg.flav_avx2) && kq512_ok(12)) {
-        kq512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
-        return;
-    }
-    if (cfg.kq256 && f.gu_type == 12 && nt >= 2 && (Arithmetic == NativeArithmetic::Default || cfg.flav_avx2)) {
-        kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
-        return;
-    }
+
     if (tq_rows_own(f.gu_type)) {
         tq_gu_rows(tq_isa(), f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
@@ -855,21 +806,24 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     if (!blob || !hq || !out || nt <= 0 || f.n_ff <= 0) return;
     if (r0 < 0) r0 = 0;
     if (r0 >= r1) return;
-    const NativeExpertCfg& cfg = native_cfg();
     if (tq_rows_own(f.d_type)) {
         tq_rows(tq_isa(), f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
-    if (cfg.kq512 && (f.d_type == 7 || f.d_type == 8) && nt >= cfg.kq512_min &&
-        (Arithmetic == NativeArithmetic::Default || cfg.flav_avx2) && kq512_ok(f.d_type)) {
-        kq512_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
-        return;
+    // Fast-path KQ down types (Q6_K=14, Q5_1=7, Q8_0=8) without parsing unrelated IQ/NVFP4 env vars per slice.
+    if (f.d_type == 14 || f.d_type == 7 || f.d_type == 8) {
+        const bool allow_arith = (Arithmetic == NativeArithmetic::Default || flavour_avx2());
+        if (allow_arith && cpu_avx512_ok() && !env_disabled_fast("STRATA_NO_KQ512") &&
+            nt >= env_int("STRATA_KQ512_MIN", 8) && kq512_ok(f.d_type)) {
+            kq512_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+            return;
+        }
+        if (allow_arith && cpu_avx2_ok() && nt >= 2 && env_int("STRATA_KQ256", 0) != 0) {
+            kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+            return;
+        }
     }
-    if (cfg.kq256 && nt >= 2 && (f.d_type == 7 || f.d_type == 8) &&
-        (Arithmetic == NativeArithmetic::Default || cfg.flav_avx2)) {
-        kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
-        return;
-    }
+    const NativeExpertCfg& cfg = native_cfg();
     if (cfg.avx512 && f.tail_off == 0 &&
         (f.d_type == 16 || f.d_type == 17 || f.d_type == 18 || f.d_type == 19 || f.d_type == 21 || f.d_type == 22 || f.d_type == 29) &&
         x512_one_ok(f.d_type)) {

@@ -146,6 +146,8 @@ class Decision:
 
 
 GIB = 1 << 30
+_SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$")
+_BLK_RE = re.compile(r"blk\.(\d+)\.")
 
 
 def scan_model(first_shard: str | pathlib.Path) -> ModelFacts:
@@ -154,7 +156,7 @@ def scan_model(first_shard: str | pathlib.Path) -> ModelFacts:
 
     first = pathlib.Path(first_shard)
     shards = [first]
-    m = re.match(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", first.name)
+    m = _SHARD_RE.match(first.name)
     if m:
         total = int(m.group(3))
         shards = [first.with_name(f"{m.group(1)}-{i:05d}-of-{m.group(3)}.gguf") for i in range(1, total + 1)]
@@ -177,7 +179,7 @@ def scan_model(first_shard: str | pathlib.Path) -> ModelFacts:
                 routed_bytes += b * 2 if t.type_name == "Q2_0" else b     # the loader repacks Q2_0 to Q4_0: twice the bytes in the cards
                 if len(t.shape) >= 3:
                     experts = max(experts, t.shape[-1])
-                mm = re.search(r"blk\.(\d+)\.", n)
+                mm = _BLK_RE.search(n)
                 if mm:
                     layers = max(layers, int(mm.group(1)) + 1)
             elif "shexp" in n and n.endswith(".weight"):
@@ -383,14 +385,18 @@ def probe_amd_cards(indexes: list[int] | None = None, root: str = "/sys") -> lis
         dirs = sorted((d for d in nodes.iterdir() if d.name.isdigit()), key=lambda d: int(d.name))
     except OSError:
         return []
+    def _read_kv(path: pathlib.Path) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split(None, 1)
+            if len(parts) == 2:
+                out[parts[0]] = parts[1]
+        return out
+
     idx = 0
     for d in dirs:
         try:
-            props = {}
-            for line in (d / "properties").read_text(encoding="utf-8", errors="replace").splitlines():
-                parts = line.split(None, 1)
-                if len(parts) == 2:
-                    props[parts[0]] = parts[1]
+            props = _read_kv(d / "properties")
             if int(props.get("simd_count", "0")) <= 0:
                 continue                                     # the CPU node
             gv = int(props.get("gfx_target_version", "0"))
@@ -399,12 +405,7 @@ def probe_amd_cards(indexes: list[int] | None = None, root: str = "/sys") -> lis
             mem = 0
             bank = d / "mem_banks/0/properties"
             if bank.is_file():
-                bp = {}
-                for line in bank.read_text(encoding="utf-8", errors="replace").splitlines():
-                    parts = line.split(None, 1)
-                    if len(parts) == 2:
-                        bp[parts[0]] = parts[1]
-                mem = int(bp.get("size_in_bytes", "0")) >> 20
+                mem = int(_read_kv(bank).get("size_in_bytes", "0")) >> 20
         except (OSError, ValueError):
             continue
         free = None
@@ -436,40 +437,35 @@ def probe_nvidia_cards(indexes: list[int] | None = None) -> list[Card]:
     if os.name != "nt":
         popen_kwargs["start_new_session"] = True
     try:
-        proc = subprocess.Popen(cmd, **popen_kwargs)
-        try:
-            out, _ = proc.communicate(timeout=20)
-        except subprocess.TimeoutExpired:
+        with subprocess.Popen(cmd, **popen_kwargs) as proc:
             try:
-                if os.name != "nt":
-                    os.killpg(proc.pid, signal.SIGTERM)
-                else:
-                    proc.terminate()
-            except OSError:
-                pass
-            try:
-                proc.wait(timeout=3)
+                out, _ = proc.communicate(timeout=20)
             except subprocess.TimeoutExpired:
                 try:
                     if os.name != "nt":
-                        os.killpg(proc.pid, signal.SIGKILL)
+                        os.killpg(proc.pid, signal.SIGTERM)
                     else:
-                        proc.kill()
+                        proc.terminate()
                 except OSError:
                     pass
                 try:
                     proc.wait(timeout=3)
                 except subprocess.TimeoutExpired:
-                    pass
-            if proc.stdout is not None:
-                try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
-            return []
+                    try:
+                        if os.name != "nt":
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        else:
+                            proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        pass
+                return []
+            if proc.returncode != 0:
+                return []
     except (OSError, subprocess.SubprocessError):
-        return []
-    if proc.returncode != 0:
         return []
     cards = []
     for line in out.splitlines():
@@ -578,6 +574,10 @@ def _auto_gates(d: Decision, cards: list[Card], model: ModelFacts, chosen: str, 
 ASSUMED_MODEL = ModelFacts(routed_types={"Q4_K": 1}, routed_bytes=0, embd_type="Q8_0", shexp_types={"Q8_0": 1}, embd_ram_bytes=0, layers=LAYERS, experts=EXPERTS)
 
 
+def _host_system(system: str | None) -> str:
+    return system or ("linux" if sys.platform.startswith("linux") else "windows" if sys.platform == "win32" else sys.platform)
+
+
 def expected(cfg: dict, *, indexes: list[int] | None = None, native: str | None = None, context: int = TESTED_CONTEXT, system: str | None = None,
              allow_untested: bool = False, probe=None, ram=None, scan=None, exe_for_cards=None, kv: str | None = None) -> bool:
     """Would the launch start the all-cards split engine? The answer of the rule apply_to_config uses, asked BEFORE the model's files, the engine package or the
@@ -594,7 +594,7 @@ def expected(cfg: dict, *, indexes: list[int] | None = None, native: str | None 
             return False
         if kv not in (None, "int8"):                         # the split keeps int8 (apply_to_config says the same)
             return False
-        system = system or ("linux" if sys.platform.startswith("linux") else "windows" if sys.platform == "win32" else sys.platform)
+        system = _host_system(system)
         cards = (probe or probe_cards)(indexes) if system in ("linux", "windows", "win32") else []
         total, avail = (ram or ram_gib)()
         model = ASSUMED_MODEL
@@ -661,7 +661,8 @@ def record_launch_manifest(d: Decision, mode_: str, environ: dict | None = None)
             f.write("\n")
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        from strata_control import atomic
+        atomic.replace(tmp, path)
         return True
     except Exception:                                        # noqa: BLE001 - a diagnostic never stops a start
         if tmp:
@@ -673,7 +674,7 @@ def record_launch_manifest(d: Decision, mode_: str, environ: dict | None = None)
 
 
 def _apply(cfg: dict, *, exe_for_cards, system, allow_untested, probe, ram, scan, data_dir, mode_: str = "auto") -> Decision:
-    system = system or ("linux" if sys.platform.startswith("linux") else "windows" if sys.platform == "win32" else sys.platform)
+    system = _host_system(system)
     args = [str(a) for a in cfg.get("args") or []]
     native = _flag(args, "--native")
     if not native:
@@ -815,7 +816,8 @@ def split_plan_line(gb: float | None = None) -> str:
 def draft_layer_present(folder: str) -> bool:
     """The draft layer's folder (mtp/rt) exists and holds files."""
     try:
-        return pathlib.Path(folder).is_dir() and any(pathlib.Path(folder).iterdir())
+        p = pathlib.Path(folder)
+        return p.is_dir() and any(p.iterdir())
     except OSError:
         return False
 

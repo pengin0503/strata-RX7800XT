@@ -378,6 +378,15 @@ int main() {
         set_env_var(kEnvSwiftDynSpecDepth, nullptr);
     }
 
+    // Red-team R7: finite logit overflow when scaled by tiny temperature must put mass on overflowed max.
+    {
+        const std::vector<float> extreme = {1e30f, 0.0f, -1e30f};
+        const auto probs = strata::common::logits_to_probs(extreme, 1e-300);
+        CHECK(probs.size() == 3);
+        CHECK(std::abs(probs[0] - 1.0) < 1e-9);
+        CHECK(probs[1] == 0.0 && probs[2] == 0.0);
+    }
+
     if (g_fails == 0) std::printf("adaptive_spec_test: OK\n");
     return g_fails == 0 ? 0 : 1;
 }

@@ -69,18 +69,7 @@ PLE_ROW_BYTES = 90          # 80 B of E2M1 codes + 10 E4M3 block scales, per 160
 
 
 def _atomic_write_text(path: pathlib.Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(content)
-        os.replace(tmp_name, path)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    _atomic_write_bytes(path, content.encode("utf-8"))
 
 
 def _atomic_write_bytes(path: pathlib.Path, data: bytes) -> None:
@@ -126,16 +115,27 @@ class Checkpoint:
             raise FileNotFoundError("no .safetensors files in " + str(self.dir))
         self.meta: dict[str, tuple[str, str, list[int], int, int]] = {}
         self._fh: dict[str, "object"] = {}
+        root_resolved = self.dir.resolve()
         for fn in files:
             path = self.dir / fn
+            if not path.resolve().is_relative_to(root_resolved):
+                raise ValueError("safetensors shard path escapes checkpoint directory: %r" % (fn,))
             if not path.exists() and partial_ok:
                 continue                                  # a subset of the shards (the MTP head is in two)
             with open(path, "rb") as f:
-                n = struct.unpack("<Q", f.read(8))[0]
-                hdr = json.loads(f.read(n).decode("utf-8"))
+                len_buf = f.read(8)
+                if len(len_buf) != 8:
+                    raise EOFError("truncated safetensors header length in %s" % fn)
+                n = struct.unpack("<Q", len_buf)[0]
+                hdr_buf = f.read(n)
+                if len(hdr_buf) != n:
+                    raise EOFError("truncated safetensors header in %s (expected %d bytes, got %d)" % (fn, n, len(hdr_buf)))
+                hdr = json.loads(hdr_buf.decode("utf-8"))
             for k, v in hdr.items():
                 if k != "__metadata__":
                     a, b = v["data_offsets"]
+                    if a < 0 or b < a:
+                        raise ValueError("invalid data_offsets %r for %s in %s" % ((a, b), k, fn))
                     self.meta[k] = (fn, v["dtype"], v["shape"], 8 + n + a, 8 + n + b)
 
     def __contains__(self, name):
@@ -219,7 +219,7 @@ def csf_encode(scales: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     for r in range(rows):
         v = scales[r].astype(np.int16)
         best = (-1, 0)
-        for b in range(max(0, int(v.min()) - 0), int(v.max()) + 1):
+        for b in range(max(0, int(v.min())), min(int(v.max()), 240) + 1):
             c = int(((v >= b) & (v <= b + 15)).sum())
             if c > best[0]:
                 best = (c, b)
@@ -351,9 +351,13 @@ def cmd_convert(a) -> int:
         out = pathlib.Path(a.outfile)
         out.parent.mkdir(parents=True, exist_ok=True)
         argv = [str(model), "--outtype", "q8_0", "--outfile", str(out)] + (["--dry-run"] if a.dry_run else [])
+        orig_argv = sys.argv
         sys.argv = ["convert_hf_to_gguf.py"] + argv
         t0 = time.time()
-        rc = C.main()
+        try:
+            rc = C.main()
+        finally:
+            sys.argv = orig_argv
         took = time.time() - t0
         print("nvfp4_local_pack: done in %.0f s; CSF scale tensors decoded %d, MXFP8 weights dequantized %d, PLE shards dropped %d"
               % (took, stats.get("csf", 0), stats.get("mxfp8", 0), len(base.dropped_ple)))
@@ -468,8 +472,9 @@ def nvfp4_dequant(codes: np.ndarray, scales_u8: np.ndarray, scale2: float) -> np
 
 def f32_to_bf16_bits(x: np.ndarray) -> np.ndarray:
     u = np.ascontiguousarray(x, np.float32).view(np.uint32)
-    r = u + 0x7FFF + ((u >> 16) & 1)               # round to nearest even
-    return (r >> 16).astype(np.uint16)
+    is_nan = (u & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
+    r = (u + np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)
+    return np.where(is_nan, (u >> np.uint32(16)) | np.uint32(0x0040), r).astype(np.uint16)
 
 
 def cmd_mtp(a) -> int:
@@ -508,9 +513,11 @@ def cmd_mtp(a) -> int:
                         mats = []
                         for p in parts:
                             b = "mtp.layers.0.mlp.experts.%d.%s." % (e, p)
-                            mats.append(nvfp4_dequant(np.asarray(ck.array(b + "weight", np.uint8)),
-                                                      np.asarray(ck.array(b + "weight_scale", np.uint8)),
-                                                      float(ck.array(b + "weight_scale_2", np.float32).reshape(-1)[0])))
+                            s2 = float(ck.array(b + "weight_scale_2", np.float32).reshape(-1)[0])
+                            if not math.isfinite(s2):
+                                sys.exit("non-finite weight_scale_2 for %s: %r" % (b, s2))
+                            mats.append(nvfp4_dequant(ck.array(b + "weight", np.uint8),
+                                                      ck.array(b + "weight_scale", np.uint8), s2))
                         blob = f32_to_bf16_bits(np.concatenate(mats, axis=0)).tobytes()
                         f.write(blob)
                         h.update(blob)
@@ -573,6 +580,8 @@ def nvfp4_blocks(weight_u8: np.ndarray, scale_u8: np.ndarray) -> np.ndarray:
     E4M3 bytes -> [R, K/64 * 36] bytes of super-blocks `[4 UE4M3 scales | 32 code bytes]`. The same bits as llama.cpp's
     ModelBase._nvfp4_pack (the scale's sign bit is dropped; it is 0 in every scale of this checkpoint)."""
     R, nb = scale_u8.shape
+    if nb % 4 != 0 or weight_u8.shape != (R, nb * 8):
+        raise ValueError("invalid NVFP4 block shapes %s / %s" % (weight_u8.shape, scale_u8.shape))
     w = weight_u8.reshape(R, nb, 8)
     vals = np.stack([w & 0x0F, w >> 4], axis=-1).reshape(R, nb, 16)
     qs = (vals[:, :, :8] | (vals[:, :, 8:] << 4)).astype(np.uint8)
@@ -611,9 +620,9 @@ def experts_from_checkpoint(model, ck: Checkpoint, n_layers: int = 48, n_exp: in
             rows = []
             for e in range(n_exp):
                 b = base % (l, e, role)
-                dec = csf_decode(np.asarray(ck.array(b + "weight_scale" + CSF_FIXED, np.uint8)),
-                                 np.asarray(ck.array(b + "weight_scale" + CSF_EXC, np.uint32)))
-                rows.append(nvfp4_blocks(np.asarray(ck.array(b + "weight", np.uint8)), dec).reshape(-1))
+                dec = csf_decode(ck.array(b + "weight_scale" + CSF_FIXED, np.uint8),
+                                 ck.array(b + "weight_scale" + CSF_EXC, np.uint32))
+                rows.append(nvfp4_blocks(ck.array(b + "weight", np.uint8), dec).reshape(-1))
             cache[key] = (np.stack(rows),)
         return cache[key]
 
@@ -655,12 +664,17 @@ def cmd_pack(a) -> int:
         orig_model = iq_pack.Model
 
         class M(orig_model):
-            def __init__(self, first):
-                super().__init__(first)
+            def __init__(self, first, *args, **kwargs):
+                super().__init__(first, *args, **kwargs)
                 experts_from_checkpoint(self, ck)
+        orig_argv = sys.argv
         iq_pack.Model = M
         sys.argv = ["iq_pack.py", "--gguf", a.dense_gguf, "--out", a.out, "--experts-bin"]
-        return iq_pack.main()
+        try:
+            return iq_pack.main()
+        finally:
+            iq_pack.Model = orig_model
+            sys.argv = orig_argv
 
 
 # ------------------------------------------------------------------------------------------------------- prepare (setup)
@@ -678,7 +692,7 @@ def cmd_prepare(a) -> int:
     me = [sys.executable, str(pathlib.Path(__file__).resolve())]
     tools = pathlib.Path(__file__).resolve().parent
 
-    step_timeout = int(os.environ.get("STRATA_PREPARE_TIMEOUT", "14400"))
+    step_timeout = max(1, int(os.environ.get("STRATA_PREPARE_TIMEOUT", "14400")))
 
     def run(cmd):
         try:

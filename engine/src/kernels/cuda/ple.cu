@@ -1,10 +1,7 @@
 // src/kernels/cuda/ple.cu - P2.S4: the PLE block's GPU half.
-//
-// RX 7800 XT (gfx1101, 60 CUs, Wave32, ROCm 10.2 HIP) exclusive:
-//   - Dead CUDA warp-sync fallbacks stripped; pure Wave32 DPP FP64 reductions.
-//   - STRATA_HIP_LDS_BARRIER() for intra-block LDS sync, STRATA_PLE_LAUNCH_BOUNDS(256, 4).
-//   - 128-bit float4 / uint4 __ldg vectorization with exact ggml f32-product-widened-to-f64 rounding (Delta-KLD = 0).
+// RX 7800 XT (gfx1101, Wave32, ROCm 10.2 HIP) + sm_86 CUDA parity; Delta-KLD = 0.
 #include "strata/kernels/ple.hpp"
+#include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/ngram.hpp"
@@ -24,7 +21,20 @@
 #include <string>
 
 #ifndef STRATA_HIP_LDS_BARRIER
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_HIP_LDS_BARRIER() \
+    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory")
+#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+#define STRATA_HIP_LDS_BARRIER()                                        \
+    do {                                                                \
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); \
+        __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));                 \
+        __builtin_amdgcn_s_barrier();                                   \
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); \
+    } while (0)
+#else
 #define STRATA_HIP_LDS_BARRIER() __syncthreads()
+#endif
 #endif
 
 namespace strata::kernels {
@@ -54,18 +64,15 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "ple.cu gfx1101 path requires Wave3
 #define STRATA_PLE_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T))
 #endif
 
-inline bool is_aligned16(const void* p) {
-    return ((uintptr_t) p & 15u) == 0;
-}
+inline bool is_aligned16(const void* p) { return ((uintptr_t) p & 15u) == 0; }
 
 template <int O>
 __device__ __forceinline__ int ple_shfl_xor_i32(int v) {
 #if STRATA_PLE_DPP_W32
-    if constexpr (O == 16) {
+    if constexpr (O == 16)
         return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
-    } else {
+    else
         return __builtin_amdgcn_update_dpp(0, v, 0x160 | O, 0xf, 0xf, false);
-    }
 #else
     return __shfl_xor_sync(kPleWarpFullMask, v, O);
 #endif
@@ -116,34 +123,15 @@ __global__ void history_advance_kernel(float* __restrict__ history, const float*
     column[NG_HIST - 1] = __ldg(normalized + channel);
 }
 
-__device__ __forceinline__ uint16_t bf16_bits(float f) {
-    uint32_t i;
-    memcpy(&i, &f, 4);
-    if ((i & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t) ((i >> 16) | 64u);
-    i = (i + ((i >> 16) & 1u) + 0x7FFFu) & 0xFFFF0000u;
-    return (uint16_t) (i >> 16);
-}
-
-__device__ __forceinline__ float bf16_float(uint16_t h) {
-    const uint32_t i = (uint32_t) h << 16;
-    float f;
-    memcpy(&f, &i, 4);
-    return f;
-}
-
 __device__ __forceinline__ double bf16_pair_dot(uint32_t xb, uint32_t wb) {
-    const double d0 = (double) bf16_float((uint16_t) (xb & 0xFFFFu)) *
-                      (double) bf16_float((uint16_t) (wb & 0xFFFFu));
-    const double d1 = (double) bf16_float((uint16_t) (xb >> 16)) *
-                      (double) bf16_float((uint16_t) (wb >> 16));
-    return d0 + d1;
+    return (double) f32_from_bf16((uint16_t) (xb & 0xFFFFu)) * (double) f32_from_bf16((uint16_t) (wb & 0xFFFFu)) +
+           (double) f32_from_bf16((uint16_t) (xb >> 16)) * (double) f32_from_bf16((uint16_t) (wb >> 16));
 }
 
 __device__ __forceinline__ float silu_f(float x) { return x / (1.0f + expf(-x)); }
 
-/// Block-wide sum in double, broadcast to all threads.
+/// Block-wide sum in double, broadcast to all threads (called once per block; no leading barrier needed).
 __device__ double block_sum(double v, double* scratch) {
-    STRATA_HIP_LDS_BARRIER();
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     v = ple_warp_sum_f64(v);
     if (lane == 0) scratch[warp] = v;
@@ -191,8 +179,7 @@ __global__ void gnorm_kernel(const float* __restrict__ x, const float* __restric
     } else {
         for (int d = threadIdx.x; d < n_embd; d += blockDim.x) {
             const float xv = __ldg(xc + d);
-            const float sq = xv * xv;
-            acc += (double) sq;
+            acc += (double) (xv * xv);
         }
         const float mean = (float) (block_sum(acc, scratch) / (double) n_embd);
         const float scale = 1.0f / sqrtf(mean + eps);
@@ -226,10 +213,13 @@ __global__ void gate_kernel(const float* __restrict__ key, const float* __restri
             acc += (double) (__ldg(kc + d) * __ldg(qc + d));
         }
     }
-    const float s = (float) (block_sum(acc, scratch) / (double) 1.0) * inv_sqrt_n;
-    const float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
-    const float sgn = (s > 0.0f) ? 1.0f : ((s < 0.0f) ? -1.0f : 0.0f);
-    if (threadIdx.x == 0) gate[c] = 1.0f / (1.0f + expf(-(sgn * mag)));
+    const double tot = block_sum(acc, scratch);
+    if (threadIdx.x == 0) {
+        const float s = (float) tot * inv_sqrt_n;
+        const float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
+        const float sgn = (s > 0.0f) ? 1.0f : ((s < 0.0f) ? -1.0f : 0.0f);
+        gate[c] = 1.0f / (1.0f + expf(-(sgn * mag)));
+    }
 }
 
 /// `gated[c][d] = value[d] * gate[c]` - the value broadcast across the hc streams.
@@ -238,7 +228,8 @@ __global__ void bcast_kernel(const float* __restrict__ value, const float* __res
                              float* __restrict__ gated, int n_embd, int hc) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_embd * hc) return;
-    gated[i] = __ldg(value + (i % n_embd)) * __ldg(gate + (i / n_embd));
+    const int c = i / n_embd;
+    gated[i] = __ldg(value + (i - c * n_embd)) * __ldg(gate + c);
 }
 
 STRATA_PLE_LAUNCH_BOUNDS(THREADS, 4)
@@ -247,8 +238,7 @@ __global__ void bcast_vec4_kernel(const float4* __restrict__ value4, const float
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n4 * hc) return;
     const int c = i / n4;
-    const int d = i - c * n4;
-    const float4 v = __ldg(value4 + d);
+    const float4 v = __ldg(value4 + (i - c * n4));
     const float g = __ldg(gate + c);
     gated4[i] = make_float4(v.x * g, v.y * g, v.z * g, v.w * g);
 }
@@ -282,9 +272,7 @@ __global__ void add3_vec4_kernel(const float4* __restrict__ hidden4, const float
                                  const float4* __restrict__ conv4, float4* __restrict__ result4, int n4) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n4) return;
-    const float4 h = __ldg(hidden4 + i);
-    const float4 g = __ldg(gated4 + i);
-    const float4 c = __ldg(conv4 + i);
+    const float4 h = __ldg(hidden4 + i), g = __ldg(gated4 + i), c = __ldg(conv4 + i);
     result4[i] = make_float4(h.x + g.x + c.x, h.y + g.y + c.y, h.z + g.z + c.z, h.w + g.w + c.w);
 }
 
@@ -301,14 +289,13 @@ __global__ void bf16_gemv_kernel(const uint16_t* __restrict__ x, const uint16_t*
         const uint4* __restrict__ x4 = reinterpret_cast<const uint4*>(x);
         const uint4* __restrict__ r4 = reinterpret_cast<const uint4*>(row);
         for (int i = 0; i < n8; ++i) {
-            const uint4 xv = __ldg(x4 + i);
-            const uint4 rv = __ldg(r4 + i);
+            const uint4 xv = __ldg(x4 + i), rv = __ldg(r4 + i);
             acc += bf16_pair_dot(xv.x, rv.x) + bf16_pair_dot(xv.y, rv.y) +
                    bf16_pair_dot(xv.z, rv.z) + bf16_pair_dot(xv.w, rv.w);
         }
     } else {
         for (int i = 0; i < n_in; ++i) {
-            acc += (double) bf16_float(__ldg(x + i)) * (double) bf16_float(__ldg(row + i));
+            acc += (double) f32_from_bf16(__ldg(x + i)) * (double) f32_from_bf16(__ldg(row + i));
         }
     }
     y[o] = (float) acc;
@@ -317,7 +304,7 @@ __global__ void bf16_gemv_kernel(const uint16_t* __restrict__ x, const uint16_t*
 STRATA_PLE_LAUNCH_BOUNDS(THREADS, 4)
 __global__ void to_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = bf16_bits(__ldg(x + i));
+    if (i < n) y[i] = bf16_from_f32(__ldg(x + i));
 }
 
 STRATA_PLE_LAUNCH_BOUNDS(THREADS, 4)
@@ -325,9 +312,24 @@ __global__ void to_bf16_vec4_kernel(const float4* __restrict__ x4, uint2* __rest
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n4) return;
     const float4 v = __ldg(x4 + i);
-    const uint32_t lo = (uint32_t) bf16_bits(v.x) | ((uint32_t) bf16_bits(v.y) << 16);
-    const uint32_t hi = (uint32_t) bf16_bits(v.z) | ((uint32_t) bf16_bits(v.w) << 16);
-    y2[i] = make_uint2(lo, hi);
+    y2[i] = make_uint2((uint32_t) bf16_from_f32(v.x) | ((uint32_t) bf16_from_f32(v.y) << 16),
+                       (uint32_t) bf16_from_f32(v.z) | ((uint32_t) bf16_from_f32(v.w) << 16));
+}
+
+__constant__ int8_t kPleIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+STRATA_PLE_LAUNCH_BOUNDS(256, 4)
+__global__ void ple_iq4nl_dequant_kernel(const uint8_t* __restrict__ raw, int64_t n, float* __restrict__ out) {
+    __shared__ int8_t s_iq4nl[16];
+    if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kPleIq4Nl[threadIdx.x];
+    STRATA_HIP_LDS_BARRIER();
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int64_t r = i / PLE_HEAD_DIM;
+    const int e = (int) (i - r * PLE_HEAD_DIM), b = e >> 5, j = e & 31;
+    const uint8_t* blk = raw + r * PLE_ROW_BYTES + b * 18;
+    const float d = __half2float(__ushort_as_half((unsigned short) (__ldg(blk) | (__ldg(blk + 1) << 8))));
+    const uint8_t q = __ldg(blk + 2 + (j & 15));
+    out[i] = d * (float) s_iq4nl[j < 16 ? (q & 15) : (q >> 4)];
 }
 
 void ck(cudaError_t e, const char* what) {
@@ -378,13 +380,14 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
     const int n_embd = NG_N_EMBD, hc = NG_HC, hc_dim = NG_HC_DIM;
     static_assert(NG_N_EMBD % 32 == 0 && NG_HC_DIM == NG_HC * NG_N_EMBD, "native PLE key geometry changed");
     const size_t float_bytes = (size_t) (5 * hc_dim + n_embd + hc) * sizeof(float);
+    const size_t q8_bytes = (size_t) (n_embd / 32) * 34;
     cudaStream_t st = (cudaStream_t) stream;
 
-    const size_t q8_bytes = (size_t) (n_embd / 32) * 34;
     if (scratch == nullptr) {
         std::fprintf(stderr, "ple_block: scratch is null; the caller owns it (see ple_block_scratch_bytes)\n");
         std::exit(1);
     }
+    const size_t scratch_bytes = (size_t) ple_block_scratch_bytes();
     const struct Export { const float* pointer; size_t count; const char* name; } exports[] = {
         {out.key, (size_t) hc_dim, "key"}, {out.value, (size_t) n_embd, "value"},
         {out.gate, (size_t) hc, "gate"}, {out.gated, (size_t) hc_dim, "gated"},
@@ -392,7 +395,7 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
         {out.result, (size_t) hc_dim, "result"}
     };
     for (const auto& item : exports) {
-        if (overlap(item.pointer, item.count * sizeof(float), scratch, (size_t) ple_block_scratch_bytes()))
+        if (overlap(item.pointer, item.count * sizeof(float), scratch, scratch_bytes))
             throw std::invalid_argument(std::string("ple_block: output ") + item.name + " overlaps scratch");
     }
     if (native_key) {
@@ -402,7 +405,7 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
             (reinterpret_cast<uintptr_t>(w.key_native_q8_1) & 3u))
             throw std::invalid_argument("ple_block: native key buffers require four-byte alignment");
         const struct Region { const void* pointer; size_t bytes; } regions[] = {
-            {scratch, (size_t) ple_block_scratch_bytes()}, {emb, (size_t) n_embd * 4},
+            {scratch, scratch_bytes}, {emb, (size_t) n_embd * 4},
             {hidden, (size_t) hc_dim * 4}, {hist_rows, (size_t) NG_HIST * hc_dim * 4},
             {w.key_native_data, weight_bytes}, {w.value_bf16, (size_t) n_embd * n_embd * 2},
             {w.norm_key, (size_t) hc_dim * 4}, {w.norm_query, (size_t) hc_dim * 4},
@@ -416,16 +419,15 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
                 throw std::invalid_argument(std::string("ple_block: native key scratch overlaps output ") + item.name);
     }
     uint8_t* base = (uint8_t*) scratch;
-    float* d_scratch = (float*) base;
-    uint8_t* d_act = base + ((float_bytes + 15) & ~(size_t) 15);
-    uint16_t* d_emb16 = (uint16_t*) (d_act + ((q8_bytes + 15) & ~(size_t) 15));
-    float* d_key = d_scratch;
+    float* d_key = (float*) base;
     float* d_query = d_key + hc_dim;
     float* d_norm = d_query + hc_dim;
     float* d_gated = d_norm + hc_dim;
     float* d_conv = d_gated + hc_dim;
     float* d_value = d_conv + hc_dim;
     float* d_gate = d_value + n_embd;
+    uint8_t* d_act = base + ((float_bytes + 15) & ~(size_t) 15);
+    uint16_t* d_emb16 = (uint16_t*) (d_act + ((q8_bytes + 15) & ~(size_t) 15));
 
     if (w.pre_key != nullptr) {
         cudaMemcpyAsync(d_key, w.pre_key, (size_t) hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, st);
@@ -433,8 +435,7 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
         bf16_gemv_fp32_mmvf(emb, w.key_bf16, d_key, n_embd, hc_dim, stream);
     } else if (native_key) {
         native_quantize_q8_1(emb, w.key_native_q8_1, n_embd, 1, stream);
-        native_mmvq(w.key_native_type, w.key_native_data, w.key_native_q8_1,
-                    d_key, n_embd, hc_dim, 1, stream);
+        native_mmvq(w.key_native_type, w.key_native_data, w.key_native_q8_1, d_key, n_embd, hc_dim, 1, stream);
     } else {
         quantize_q8_0(emb, d_act, n_embd, st);
         s2_gemv_q8(d_act, w.key_codes, w.key_scales, d_key, n_embd, hc_dim, 8, st);
@@ -456,8 +457,7 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
         } else {
             to_bf16_kernel<<<(n_embd + THREADS - 1) / THREADS, THREADS, 0, st>>>(emb, d_emb16, n_embd);
         }
-        bf16_gemv_kernel<<<(n_embd + THREADS - 1) / THREADS, THREADS, 0, st>>>(d_emb16, w.value_bf16, d_value,
-                                                                              n_embd, n_embd);
+        bf16_gemv_kernel<<<(n_embd + THREADS - 1) / THREADS, THREADS, 0, st>>>(d_emb16, w.value_bf16, d_value, n_embd, n_embd);
     }
 
     const float* normalized_key = d_key;
@@ -468,17 +468,15 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
     } else {
         gate_kernel<<<hc, THREADS, 0, st>>>(d_key, d_query, d_gate, n_embd, 1.0f / sqrtf((float) n_embd));
         if ((n_embd & 3) == 0 && is_aligned16(d_value) && is_aligned16(d_gated)) {
-            const int n4 = n_embd >> 2;
-            const int tot4 = n4 * hc;
+            const int n4 = n_embd >> 2, tot4 = n4 * hc;
             bcast_vec4_kernel<<<(tot4 + THREADS - 1) / THREADS, THREADS, 0, st>>>(
                 reinterpret_cast<const float4*>(d_value), d_gate, reinterpret_cast<float4*>(d_gated), n4, hc);
         } else {
             bcast_kernel<<<(hc_dim + THREADS - 1) / THREADS, THREADS, 0, st>>>(d_value, d_gate, d_gated, n_embd, hc);
         }
         gnorm_kernel<<<hc, THREADS, 0, st>>>(d_gated, w.norm_conv, d_norm, n_embd, NG_RMS_EPS);
-        conv_kernel<<<(hc_dim + THREADS - 1) / THREADS, THREADS, 0, st>>>(hist_rows, d_norm, w.conv1d_f16, d_conv,
-                                                                         hc_dim, PLE_CONV_KERNEL, NGRAM_SIZE,
-                                                                         NG_HIST);
+        conv_kernel<<<(hc_dim + THREADS - 1) / THREADS, THREADS, 0, st>>>(
+            hist_rows, d_norm, w.conv1d_f16, d_conv, hc_dim, PLE_CONV_KERNEL, NGRAM_SIZE, NG_HIST);
         if ((hc_dim & 3) == 0 && is_aligned16(hidden) && is_aligned16(d_gated) &&
             is_aligned16(d_conv) && is_aligned16(out.result)) {
             const int n4 = hc_dim >> 2;
@@ -486,31 +484,24 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
                 reinterpret_cast<const float4*>(hidden), reinterpret_cast<const float4*>(d_gated),
                 reinterpret_cast<const float4*>(d_conv), reinterpret_cast<float4*>(out.result), n4);
         } else {
-            add3_kernel<<<(hc_dim + THREADS - 1) / THREADS, THREADS, 0, st>>>(hidden, d_gated, d_conv, out.result,
-                                                                             hc_dim);
+            add3_kernel<<<(hc_dim + THREADS - 1) / THREADS, THREADS, 0, st>>>(hidden, d_gated, d_conv, out.result, hc_dim);
         }
     }
 
     if (out.key) ck(cudaMemcpyAsync(out.key, normalized_key, hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, st), "key");
-    if (out.value)
-        ck(cudaMemcpyAsync(out.value, d_value, n_embd * sizeof(float), cudaMemcpyDeviceToDevice, st), "value");
+    if (out.value) ck(cudaMemcpyAsync(out.value, d_value, n_embd * sizeof(float), cudaMemcpyDeviceToDevice, st), "value");
     if (out.gate) ck(cudaMemcpyAsync(out.gate, d_gate, hc * sizeof(float), cudaMemcpyDeviceToDevice, st), "gate");
-    if (out.gated)
-        ck(cudaMemcpyAsync(out.gated, d_gated, hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, st), "gated");
-    if (out.normalized)
-        ck(cudaMemcpyAsync(out.normalized, d_norm, hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, st), "norm");
-    if (out.conv)
-        ck(cudaMemcpyAsync(out.conv, d_conv, hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, st), "conv");
-
+    if (out.gated) ck(cudaMemcpyAsync(out.gated, d_gated, hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, st), "gated");
+    if (out.normalized) ck(cudaMemcpyAsync(out.normalized, d_norm, hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, st), "norm");
+    if (out.conv) ck(cudaMemcpyAsync(out.conv, d_conv, hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, st), "conv");
     ck(cudaGetLastError(), "launch");
 }
 
 void ple_block_projected(const float* projected_key, const float* projected_value, const float* hidden,
                          const float* hist_rows, const PleWeights& w, PleOut& out, void* scratch, void* stream) {
     if (!projected_key || !projected_value || !hidden || !hist_rows || !out.result || !scratch) return;
-    const int n_embd = NG_N_EMBD, hc = NG_HC, hc_dim = NG_HC_DIM;
-    float* d_scratch = (float*) scratch;
-    float* d_key = d_scratch;
+    const int n_embd = NG_N_EMBD, hc_dim = NG_HC_DIM;
+    float* d_key = (float*) scratch;
     float* d_query = d_key + hc_dim;
     float* d_norm = d_query + hc_dim;
     float* d_gated = d_norm + hc_dim;
@@ -521,21 +512,6 @@ void ple_block_projected(const float* projected_key, const float* projected_valu
     NativePlePostopsBuffers buffers{d_query, norm_dst, d_gate, d_gated, norm_dst, d_conv, out.result};
     native_ple_postops(projected_key, hidden, projected_value, hist_rows, w, buffers, stream);
 }
-
-namespace {
-__constant__ int8_t kPleIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-STRATA_PLE_LAUNCH_BOUNDS(256, 4)
-__global__ void ple_iq4nl_dequant_kernel(const uint8_t* __restrict__ raw, int64_t n, float* __restrict__ out) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const int64_t r = i / PLE_HEAD_DIM;
-    const int e = (int) (i - r * PLE_HEAD_DIM), b = e >> 5, j = e & 31;
-    const uint8_t* blk = raw + r * PLE_ROW_BYTES + b * 18;
-    const float d = __half2float(__ushort_as_half((unsigned short) (__ldg(blk) | (__ldg(blk + 1) << 8))));
-    const uint8_t q = __ldg(blk + 2 + (j & 15));
-    out[i] = d * (float) kPleIq4Nl[j < 16 ? (q & 15) : (q >> 4)];
-}
-}  // namespace
 
 void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream) {
     const int64_t n = rows * PLE_HEAD_DIM;

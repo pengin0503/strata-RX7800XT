@@ -269,23 +269,18 @@ struct KvSaveTrace { double attrs = 0, resize = 0, copy = 0; long resize_faults 
 KvSaveTrace& kv_save_trace() { static KvSaveTrace t; return t; }
 bool park_trace_on() { return park_trace(); }
 
-bool transfer(void* dst, const void* src, size_t n, std::string& error) {
+bool transfer(void* dst, const void* src, size_t n, std::string& error, bool queued = false) {
     if (!n) return true;
     if (!src || !dst) { error = "conversation snapshot: missing state buffer"; return false; }
     // Default handles both device allocations and device-mapped host pool aliases.
-    const cudaError_t e = conversation_detail::copy_nonblocking(dst, src, n);
+    const cudaError_t e = conversation_detail::copy_nonblocking(dst, src, n, queued);
     if (e == cudaSuccess) return true;
     error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
     return false;
 }
 
 bool transfer_queued(void* dst, const void* src, size_t n, std::string& error) {
-    if (!n) return true;
-    if (!src || !dst) { error = "conversation snapshot: missing state buffer"; return false; }
-    const cudaError_t e = conversation_detail::copy_nonblocking(dst, src, n, /*queued=*/true);
-    if (e == cudaSuccess) return true;
-    error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
-    return false;
+    return transfer(dst, src, n, error, true);
 }
 
 bool sync_queued(std::string& error) {
@@ -510,8 +505,14 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     image.pooled_rows = l.pooled_rows;
     image.idx_dim = g.idx_key_dim;
     // STRATA_PARK_VRAM_MIB: this layer's parts go into the park's slot under a fresh tag (0: no slot this park)
-    image.dev_tag = park_async().slot != nullptr ? vram_kv().next_tag++ : 0;
+    ParkAsync& a = park_async();
+    image.dev_tag = a.slot != nullptr ? vram_kv().next_tag++ : 0;
     const bool fast_host = park_host_memcpy_on() && st.kv_mode != 0;
+    const bool trace = park_trace_on();
+    auto tick = [trace] { return trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}; };
+    auto elapsed_ms = [](std::chrono::steady_clock::time_point x, std::chrono::steady_clock::time_point y) {
+        return std::chrono::duration<double, std::milli>(y - x).count();
+    };
     thread_local std::vector<HostCopySpan> host_spans;
     host_spans.clear();
     bool any_queued_d2h = false;
@@ -520,12 +521,11 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         // pages/rows strictly before the first rewritten token remain identical.
         const size_t keep = keeps[i];
         if (fast_host && i < 4) {
-            const bool trace = park_trace_on();
-            const auto t1 = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const auto t1 = tick();
             const long rf0 = trace ? conversation_trace::thread_minflt() : 0;
             dst[i]->resize_for_overwrite(sizes[i]);
             if (trace) {
-                kv_save_trace().resize += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+                kv_save_trace().resize += elapsed_ms(t1, tick());
                 kv_save_trace().resize_faults += conversation_trace::thread_minflt() - rf0;
             }
             const uint8_t* hsrc = host_cpu_ptr(st, src[i], sizes[i]);
@@ -539,53 +539,44 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
             if (reused_bytes) *reused_bytes += keep;
             continue;
         }
-        {   // STRATA_PARK_VRAM_MIB: with a slot, the whole part goes device to device into it (a restore of this image
-            // reads it from there) and the host buffer gets only the bytes past the kept prefix, read from the slot on
-            // the background thread; a part the slot cannot take is queued on the async copy stream and synced before return
-            ParkAsync& a = park_async();
-            if (a.slot != nullptr) {
-                VramKvSlot& s = *a.slot;
-                const bool fits = src[i] != nullptr && sizes[i] > 0 && sizes[i] <= s.cap && s.used <= s.cap - sizes[i] &&
-                                  (st.kv_mode == 0 || on_device(src[i]));   // (kv_mode 0: the pools are device memory)
-                if (fits) {
-                    const size_t at0 = s.used;
-                    const cudaError_t e = conversation_detail::copy_nonblocking(static_cast<uint8_t*>(s.p) + at0, src[i], sizes[i], true);
-                    if (e != cudaSuccess) {
-                        if (any_queued_d2h) drain_queued_on_error();
-                        image.dev_tag = 0;
-                        error = std::string("conversation snapshot slot copy: ") + cudaGetErrorString(e);
-                        return false;
-                    }
-                    s.parts.push_back({image.dev_tag, i, at0, sizes[i]});
-                    s.used += sizes[i];
-                    dst[i]->resize_for_overwrite(sizes[i]);
-                    if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
-                            a.items.push_back({p, n, at0 + at});
-                            return true;
-                        })) {
-                        if (any_queued_d2h) drain_queued_on_error();
-                        return false;
-                    }
-                } else {
-                    dst[i]->resize_for_overwrite(sizes[i]);
-                    if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
-                            if (n > 0) any_queued_d2h = true;
-                            return transfer_queued(p, src[i] ? static_cast<const uint8_t*>(src[i]) + at : nullptr, n, error);
-                        })) {
-                        if (any_queued_d2h) drain_queued_on_error();
-                        return false;
-                    }
+        if (a.slot != nullptr) {
+            VramKvSlot& s = *a.slot;
+            const bool fits = src[i] != nullptr && sizes[i] > 0 && sizes[i] <= s.cap && s.used <= s.cap - sizes[i] &&
+                              (st.kv_mode == 0 || on_device(src[i]));
+            if (fits) {
+                const size_t at0 = s.used;
+                const cudaError_t e = conversation_detail::copy_nonblocking(static_cast<uint8_t*>(s.p) + at0, src[i], sizes[i], true);
+                if (e != cudaSuccess) {
+                    if (any_queued_d2h) drain_queued_on_error();
+                    image.dev_tag = 0;
+                    error = std::string("conversation snapshot slot copy: ") + cudaGetErrorString(e);
+                    return false;
                 }
-                if (reused_bytes) *reused_bytes += keep;
-                continue;
+                s.parts.push_back({image.dev_tag, i, at0, sizes[i]});
+                s.used += sizes[i];
+                dst[i]->resize_for_overwrite(sizes[i]);
+                if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
+                        a.items.push_back({p, n, at0 + at});
+                        return true;
+                    })) {
+                    if (any_queued_d2h) drain_queued_on_error();
+                    return false;
+                }
+            } else {
+                dst[i]->resize_for_overwrite(sizes[i]);
+                if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
+                        if (n > 0) any_queued_d2h = true;
+                        return transfer_queued(p, src[i] ? static_cast<const uint8_t*>(src[i]) + at : nullptr, n, error);
+                    })) {
+                    if (any_queued_d2h) drain_queued_on_error();
+                    return false;
+                }
             }
+            if (reused_bytes) *reused_bytes += keep;
+            continue;
         }
         // STRATA_PARK_ASYNC: device bytes go to the VRAM stage now and into the buffer on the background thread
-        ParkAsync& a = park_async();
-        const bool trace = park_trace_on();
-        auto tick = [trace] { return trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}; };
         const auto t0 = tick();
-        // (kv_mode 0: the pools are device memory by construction, so no pointer-attribute query)
         const size_t delta = sizes[i] - keep;
         const bool staged = a.active && src[i] != nullptr && delta > 0 && delta <= a.cap && a.used <= a.cap - delta &&
                             (st.kv_mode == 0 || on_device(src[i]));
@@ -607,10 +598,8 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                 return true;
             });
         if (trace) {
-            auto ms = [](std::chrono::steady_clock::time_point x, std::chrono::steady_clock::time_point y) {
-                return std::chrono::duration<double, std::milli>(y - x).count(); };
             KvSaveTrace& t = kv_save_trace();
-            t.attrs += ms(t0, t1); t.resize += ms(t1, t2); t.copy += ms(t2, tick());
+            t.attrs += elapsed_ms(t0, t1); t.resize += elapsed_ms(t1, t2); t.copy += elapsed_ms(t2, tick());
         }
         if (!copied) {
             if (any_queued_d2h) drain_queued_on_error();
@@ -619,18 +608,14 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         if (reused_bytes) *reused_bytes += keep;
     }
     if (!host_spans.empty()) {
-        const bool trace = park_trace_on();
-        const auto tc0 = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const auto tc0 = tick();
         parallel_host_memcpy(host_spans);
-        if (trace)
-            kv_save_trace().copy += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+        if (trace) kv_save_trace().copy += elapsed_ms(tc0, tick());
     }
     if (any_queued_d2h) {
-        const bool trace = park_trace_on();
-        const auto ts0 = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const auto ts0 = tick();
         const bool ok = sync_queued(error);
-        if (trace)
-            kv_save_trace().copy += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+        if (trace) kv_save_trace().copy += elapsed_ms(ts0, tick());
         if (!ok) return false;
     }
     return true;
@@ -694,7 +679,7 @@ bool copy_residency(const QsaState& from, const QsaState& to, const ModelGeometr
     const auto& mf = from.map;
     const auto& mt = to.map;
     if (!on || from.kv_mode != 1 || to.kv_mode != 1 || from.n_slots != to.n_slots || mf.n_slots != mt.n_slots ||
-        mf.n_blocks != mt.n_blocks || mf.n_slots <= 0 || !mf.page_table || !mt.page_table || !mf.slot_block ||
+        mf.n_blocks != mt.n_blocks || mf.n_slots <= 0 || mf.n_blocks < 0 || !mf.page_table || !mt.page_table || !mf.slot_block ||
         !mt.slot_block || !mf.slot_stamp || !mt.slot_stamp || !mf.slot_ref || !mt.slot_ref || !mf.ctl || !mt.ctl)
         return true;
     const auto s = strata::kernels::qsa_real_shapes();
@@ -743,18 +728,35 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     const auto src = pools(from);
     const auto dst = pools(to);
     const std::array<size_t,5> sizes = {lf.data, lf.value_data, lf.scales, lf.value_scales, lf.pooled};
+    bool any_enqueued = false;
     for (size_t i = 0; i < sizes.size(); ++i) {
         if (!sizes[i]) continue;
-        if (!src[i] || !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
+        if (!src[i] || !dst[i]) {
+            if (any_enqueued) drain_queued_on_error();
+            error = "conversation snapshot: missing state buffer";
+            return false;
+        }
         const cudaError_t e = conversation_detail::copy_nonblocking(dst[i], src[i], sizes[i], queued);
-        if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
+        if (e != cudaSuccess) {
+            if (any_enqueued) drain_queued_on_error();
+            error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e);
+            return false;
+        }
+        if (queued) any_enqueued = true;
     }
     if (queued && to.kv_mode != 0) {
         const cudaError_t e = conversation_detail::order_after_queued();
-        if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
+        if (e != cudaSuccess) {
+            if (any_enqueued) drain_queued_on_error();
+            error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e);
+            return false;
+        }
     }
     bool resident = false;
-    if (!copy_residency(from, to, g, queued, resident, error)) return false;
+    if (!copy_residency(from, to, g, queued, resident, error)) {
+        if (any_enqueued) drain_queued_on_error();
+        return false;
+    }
     if (resident) {
         const auto status = cudaGetLastError();
         if (status == cudaSuccess) return true;
@@ -764,84 +766,17 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     return refresh_residency(to, g, upto, error);
 }
 
-bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
-                             int64_t upto, bool index, std::string& error) {
-    // STRATA_PARK_VRAM_MIB: from the image's VRAM slot when it holds every part (no host buffer is read: no join)
-    const VramKvSlot* slot = vram_kv_find(image.dev_tag);
-    if (slot == nullptr) conversation_park_join();
-    if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
-    const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+namespace {
+bool restore_kv_parts(const ConversationKv& image, const QsaState& st, const ModelGeometry& g, int64_t upto,
+                      const std::array<size_t, 5>& sizes, const VramKvSlot* slot, std::string& error) {
+    const std::array<const ConversationBuffer*, 5> src = {
+        &image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
-    std::array<size_t,5> sizes{}, off{};
-    for (size_t i = 0; i < src.size(); ++i) sizes[i] = src[i]->size();
-    if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
-    if (slot != nullptr) {
-        bool queued = false;
-        for (size_t i = 0; i < src.size(); ++i) {
-            if (sizes[i] > 0) queued = true;
-            if (!transfer_queued(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) {
-                if (queued) drain_queued_on_error();
-                return false;
-            }
-        }
-        if (queued && !sync_queued(error)) return false;
-        return refresh_residency(st, g, upto, error);
+    std::array<size_t, 5> off{};
+    if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) {
+        slot = nullptr;
+        conversation_park_join();
     }
-    if (park_host_memcpy_on() && st.kv_mode != 0) {
-        thread_local std::vector<HostCopySpan> host_spans;
-        host_spans.clear();
-        for (size_t i = 0; i < 4; ++i) {
-            if (src[i]->size() > 0 && !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
-            uint8_t* hdst = host_cpu_ptr(st, dst[i], src[i]->size());
-            if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                    host_spans.push_back({hdst + at, p, n});
-                    return true;
-                })) return false;
-        }
-        parallel_host_memcpy(host_spans);
-        bool queued = false;
-        if (!src[4]->visit(0, src[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                if (n > 0) queued = true;
-                return transfer_queued(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
-            })) {
-            if (queued) drain_queued_on_error();
-            return false;
-        }
-        if (queued && !sync_queued(error)) return false;
-        return refresh_residency(st, g, upto, error);
-    }
-    bool queued = false;
-    for (size_t i = 0; i < src.size(); ++i)
-        if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                if (n > 0) queued = true;
-                return transfer_queued(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
-            })) {
-            if (queued) drain_queued_on_error();
-            return false;
-        }
-    if (queued && !sync_queued(error)) return false;
-    return refresh_residency(st, g, upto, error);
-}
-
-bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
-                                    int64_t captured, int64_t upto, bool index, std::string& error) {
-    const VramKvSlot* slot = vram_kv_find(image.dev_tag);   // (STRATA_PARK_VRAM_MIB, as in conversation_kv_restore)
-    if (slot == nullptr) conversation_park_join();
-    if (upto < 0 || upto > captured) {
-        error = "conversation snapshot: prefix beyond the captured K/V";
-        return false;
-    }
-    if (!conversation_kv_validate(image, st, g, captured, index, error)) return false;
-    Layout l{};   // the prefix's extent; validation above checked the image against the captured one
-    if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
-    const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
-    const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
-    for (size_t i = 0; i < src.size(); ++i)
-        if (sizes[i] > src[i]->size()) { error = "conversation snapshot: prefix beyond the K/V payload"; return false; }
-    const auto dst = pools(st);
-    // STRATA_PARK_VRAM_MIB: the prefix is the leading bytes of each part in the slot too
-    std::array<size_t,5> off{};
-    if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
     if (slot != nullptr) {
         bool queued = false;
         for (size_t i = 0; i < src.size(); ++i) {
@@ -888,6 +823,36 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         }
     if (queued && !sync_queued(error)) return false;
     return refresh_residency(st, g, upto, error);
+}
+} // namespace
+
+bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
+                             int64_t upto, bool index, std::string& error) {
+    const VramKvSlot* slot = vram_kv_find(image.dev_tag);
+    if (slot == nullptr) conversation_park_join();
+    if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
+    const std::array<size_t, 5> sizes = {
+        image.k.size(), image.v.size(), image.k_scale.size(), image.v_scale.size(), image.pooled.size()};
+    return restore_kv_parts(image, st, g, upto, sizes, slot, error);
+}
+
+bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
+                                    int64_t captured, int64_t upto, bool index, std::string& error) {
+    const VramKvSlot* slot = vram_kv_find(image.dev_tag);
+    if (slot == nullptr) conversation_park_join();
+    if (upto < 0 || upto > captured) {
+        error = "conversation snapshot: prefix beyond the captured K/V";
+        return false;
+    }
+    if (!conversation_kv_validate(image, st, g, captured, index, error)) return false;
+    Layout l{};
+    if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
+    const std::array<size_t, 5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    const std::array<const ConversationBuffer*, 5> src = {
+        &image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    for (size_t i = 0; i < src.size(); ++i)
+        if (sizes[i] > src[i]->size()) { error = "conversation snapshot: prefix beyond the K/V payload"; return false; }
+    return restore_kv_parts(image, st, g, upto, sizes, slot, error);
 }
 
 bool conversation_kv_part_sizes(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index,

@@ -25,7 +25,6 @@ from pathlib import Path
 import random
 import re
 import statistics
-import sys
 import tempfile
 import time
 from typing import Any, Mapping, Sequence
@@ -101,23 +100,19 @@ _RE_PLAIN_END = re.compile(r"(?:である|だった|であった|ではない|�
 _RE_OVERTHINK = re.compile(r"\b(?:Wait|But|Alternatively)\b|待って|しかし")
 _RE_SENTENCE_SPLIT = re.compile(r"[。！？!?.\n]+")
 
-_JIS_HANZI_CACHE: frozenset[str] | None = None
+_CP932_OK_CACHE: dict[str, bool] = {}
 
 
-def _get_jis_hanzi_set() -> frozenset[str]:
-    global _JIS_HANZI_CACHE
-    if _JIS_HANZI_CACHE is None:
-        jis: list[str] = []
-        for start, end in ((0x3400, 0x4DC0), (0x4E00, 0xA000)):
-            for cp in range(start, end):
-                ch = chr(cp)
-                try:
-                    ch.encode("cp932")
-                    jis.append(ch)
-                except UnicodeEncodeError:
-                    pass
-        _JIS_HANZI_CACHE = frozenset(jis)
-    return _JIS_HANZI_CACHE
+def _is_cp932_encodable(ch: str) -> bool:
+    ok = _CP932_OK_CACHE.get(ch)
+    if ok is None:
+        try:
+            ch.encode("cp932")
+            ok = True
+        except UnicodeEncodeError:
+            ok = False
+        _CP932_OK_CACHE[ch] = ok
+    return ok
 
 
 def resolve_power_preset(name: str) -> dict[str, float]:
@@ -299,8 +294,8 @@ def validate_wddm_invariants(
     violations: list[str] = []
     if gfx.strip().lower() != TARGET_GFX:
         violations.append(f"gfx={gfx!r} != {TARGET_GFX!r}")
-    if not all(
-        math.isfinite(float(x))
+    if any(
+        isinstance(x, bool) or not math.isfinite(float(x))
         for x in (vram_mib, ram_mib, shared_vram_mib, pagefile_mib, io_read_mbps)
     ):
         violations.append("memory/io metrics must be finite (no NaN/Inf)")
@@ -326,7 +321,7 @@ def validate_wddm_invariants(
             violations.append(f"0-SSD breach: io_read_bytes={io_read_bytes}, io_read_mbps={io_read_mbps}")
 
     if env is not None:
-        for key in ("STRATA_HC_Q8", "STRATA_HIP_GRAPH", "STRATA_HIP_VMM", "STRATA_VERIFY_ASYNC_LAUNCH"):
+        for key in ("STRATA_HC_Q8", "STRATA_KV_FP8", "STRATA_HIP_GRAPH", "STRATA_HIP_VMM", "STRATA_VERIFY_ASYNC_LAUNCH"):
             if key in env and str(env[key]) != "0":
                 violations.append(f"{key}={env[key]!r} must be '0'")
         if "PAL_DISABLE_SDMA" in env and str(env["PAL_DISABLE_SDMA"]) != "1":
@@ -413,7 +408,13 @@ def evaluate_interleaved_ababab(
     tm = trimmed_median(ratios)
     rng = random.Random(seed)
     n = len(ratios)
-    boots = sorted(trimmed_median([ratios[rng.randrange(n)] for _ in range(n)]) for _ in range(n_boot))
+    k_trim = int(math.floor(n * DEFAULT_TRIM_FRACTION))
+    use_trim = k_trim > 0 and n - 2 * k_trim >= 1
+    lo_idx, hi_idx = (k_trim, n - k_trim) if use_trim else (0, n)
+    boots = sorted(
+        float(statistics.median(sorted(ratios[rng.randrange(n)] for _ in range(n))[lo_idx:hi_idx]))
+        for _ in range(n_boot)
+    )
     ci_low, ci_high = _percentile(boots, 0.025), _percentile(boots, 0.975)
 
     log_r = [math.log(r) for r in ratios]
@@ -527,17 +528,14 @@ def evaluate_kld_pairs(
         if rt == ct:
             hits += 1
     sk = sorted(klds)
-    mean_kl = statistics.fmean(klds)
-    p999 = _percentile(sk, 0.999)
-    top1 = hits / len(klds)
-    tail_ok = p999 <= KLD_P999_MAX and top1 >= KLD_TOP1_MATCH_MIN
-    if mean_kl <= KLD_GOLD_MEAN_MAX and tail_ok:
-        tier, passed = "GOLD", True
-    elif mean_kl <= KLD_SILVER_MEAN_MAX and tail_ok:
-        tier, passed = "SILVER", False
-    else:
-        tier, passed = "FAIL", False
-    return KldGateResult(len(klds), mean_kl, p999, sk[-1], top1, tier, passed, norm_base)
+    return evaluate_kld_summary(
+        statistics.fmean(klds),
+        p99_9_kld=_percentile(sk, 0.999),
+        max_kld=sk[-1],
+        top1_match=hits / len(klds),
+        num_positions=len(klds),
+        baseline=norm_base,
+    )
 
 
 def kld_deterministic_bundle() -> dict[str, Any]:
@@ -587,10 +585,9 @@ def evaluate_ja_watchdog(text: str, *, record_id: str = "0") -> FastGateRecordRe
     try:
         text.encode("cp932")
     except UnicodeEncodeError:
-        jis_set = _get_jis_hanzi_set()
         seen: set[str] = set()
         for ch in _RE_CJK_IDEOGRAPH.findall(text):
-            if ch not in jis_set and ch not in seen:
+            if ch not in seen and not _is_cp932_encodable(ch):
                 seen.add(ch)
                 non_jis.append(ch)
 
@@ -666,6 +663,20 @@ def _emit_json(payload: Any, out_path: Path | None) -> None:
             raise
     else:
         print(text)
+
+
+def _eval_kld_mapping(cfg: Mapping[str, Any], default_baseline: str) -> KldGateResult:
+    baseline = str(cfg.get("baseline", default_baseline))
+    if "ref_logits" in cfg and "cand_logits" in cfg:
+        return evaluate_kld_pairs(cfg["ref_logits"], cfg["cand_logits"], baseline=baseline)
+    return evaluate_kld_summary(
+        float(cfg["mean_kld"]),
+        p99_9_kld=float(cfg.get("p99_9_kld", 0.0)),
+        max_kld=cfg.get("max_kld"),
+        top1_match=float(cfg.get("top1_match", 1.0)),
+        num_positions=int(cfg.get("num_positions", 1)),
+        baseline=baseline,
+    )
 
 
 def _populate_energy_fields(
@@ -749,9 +760,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.mode == "bench":
         out: dict[str, Any] = {}
         ok = True
-        if args.ja and args.code and args.p16k:
+        if args.ja is not None and args.code is not None and args.p16k is not None:
             out["s_40_40_20"] = round(compute_composite_score(args.ja, args.code, args.p16k), 5)
-        if args.ja:
+        if args.ja is not None:
             _populate_energy_fields(
                 out,
                 ja_tok_s=args.ja,
@@ -780,21 +791,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.mode == "kld":
         if args.input:
             data = json.loads(args.input.read_text(encoding="utf-8"))
-            if "ref_logits" in data and "cand_logits" in data:
-                kld_res = evaluate_kld_pairs(
-                    data["ref_logits"],
-                    data["cand_logits"],
-                    baseline=data.get("baseline", args.kld_baseline),
-                )
-            else:
-                kld_res = evaluate_kld_summary(
-                    float(data["mean_kld"]),
-                    p99_9_kld=float(data.get("p99_9_kld", 0.0)),
-                    max_kld=data.get("max_kld"),
-                    top1_match=float(data.get("top1_match", 1.0)),
-                    num_positions=int(data.get("num_positions", 1)),
-                    baseline=str(data.get("baseline", args.kld_baseline)),
-                )
+            kld_res = _eval_kld_mapping(data, args.kld_baseline)
         elif args.kld_mean is not None:
             kld_res = evaluate_kld_summary(
                 args.kld_mean,
@@ -838,19 +835,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         kld_cfg = data.get("kld")
         if isinstance(kld_cfg, Mapping):
-            if "ref_logits" in kld_cfg and "cand_logits" in kld_cfg:
-                kld_res = evaluate_kld_pairs(
-                    kld_cfg["ref_logits"],
-                    kld_cfg["cand_logits"],
-                    baseline=str(kld_cfg.get("baseline", args.kld_baseline)),
-                )
-            else:
-                kld_res = evaluate_kld_summary(
-                    float(kld_cfg["mean_kld"]),
-                    p99_9_kld=float(kld_cfg.get("p99_9_kld", 0.0)),
-                    top1_match=float(kld_cfg.get("top1_match", 1.0)),
-                    baseline=str(kld_cfg.get("baseline", args.kld_baseline)),
-                )
+            kld_res = _eval_kld_mapping(kld_cfg, args.kld_baseline)
             full_out["kld"] = asdict(kld_res)
             checks_ok = checks_ok and kld_res.passed
         elif args.kld_mean is not None:

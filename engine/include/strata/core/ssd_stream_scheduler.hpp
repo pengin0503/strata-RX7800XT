@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -67,11 +68,16 @@ struct StreamExpertReq {
         r.slot = slot_;
         r.dst = dst_;
         r.total_bytes = total_bytes_;
-        // Only split when both halves are meaningful and alignment permits zero overlap corruption.
-        const size_t split = (dn_off > 0 && dn_off < total_bytes_)
-            ? ((dn_off + align - 1u) & ~(align - 1u))
-            : total_bytes_;
-        if (split >= align && split < total_bytes_) {
+        const size_t eff_align = (align == 0u) ? 1u : align;
+        size_t split = total_bytes_;
+        if (dn_off > 0u && dn_off < total_bytes_) {
+            const size_t rem = dn_off % eff_align;
+            const size_t pad = (rem == 0u) ? 0u : (eff_align - rem);
+            if (dn_off <= std::numeric_limits<size_t>::max() - pad) {
+                split = dn_off + pad;
+            }
+        }
+        if (split >= eff_align && split < total_bytes_) {
             r.spans[0] = {file_idx, file_off, 0, split};
             r.spans[1] = {file_idx, file_off, 0, 0};  // ready immediately when span[0] completes
             r.spans[2] = {file_idx, file_off + split, split, total_bytes_ - split};
@@ -106,30 +112,19 @@ struct alignas(64) SlotProjState {
     std::atomic<bool>    cancelled{false};
     std::atomic<int64_t> active_key{-1};
 
-    void reset_for_load(int64_t key) noexcept {
-        cancelled.store(false, std::memory_order_relaxed);
-        active_key.store(key, std::memory_order_relaxed);
-        proj_ready[0].store(kProjPending, std::memory_order_relaxed);
-        proj_ready[1].store(kProjPending, std::memory_order_relaxed);
-        proj_ready[2].store(kProjPending, std::memory_order_release);
-    }
-
-    void mark_all_ready(int64_t key) noexcept {
-        cancelled.store(false, std::memory_order_relaxed);
-        active_key.store(key, std::memory_order_relaxed);
-        proj_ready[0].store(kProjReady, std::memory_order_relaxed);
-        proj_ready[1].store(kProjReady, std::memory_order_relaxed);
-        proj_ready[2].store(kProjReady, std::memory_order_release);
-    }
+    void reset_for_load(int64_t key) noexcept { set_all(key, kProjPending); }
+    void mark_all_ready(int64_t key) noexcept { set_all(key, kProjReady); }
 
     bool wait_proj(int p) const noexcept {
+        if (p < 0 || p >= 3) return false;
         uint32_t spins = 0;
         for (;;) {
             const uint8_t st = proj_ready[p].load(std::memory_order_acquire);
             if (st != kProjPending) return st == kProjReady;
-            if (++spins < 256u) {
-                // brief spin before yielding
+            if (spins < 256u) {
+                ++spins;
             } else if (spins < 4096u) {
+                ++spins;
                 std::this_thread::yield();
             } else {
                 std::this_thread::sleep_for(std::chrono::microseconds(15));
@@ -137,19 +132,23 @@ struct alignas(64) SlotProjState {
         }
     }
 
-    bool wait_gate_up() const noexcept {
-        return wait_proj(0) && wait_proj(1);
-    }
-
-    bool wait_down() const noexcept {
-        return wait_proj(2);
-    }
+    bool wait_gate_up() const noexcept { return wait_proj(0) && wait_proj(1); }
+    bool wait_down() const noexcept { return wait_proj(2); }
 
     bool wait_all() const noexcept {
         const bool ok0 = wait_proj(0);
         const bool ok1 = wait_proj(1);
         const bool ok2 = wait_proj(2);
         return ok0 && ok1 && ok2;
+    }
+
+private:
+    void set_all(int64_t key, uint8_t st) noexcept {
+        cancelled.store(false, std::memory_order_relaxed);
+        active_key.store(key, std::memory_order_relaxed);
+        proj_ready[0].store(st, std::memory_order_relaxed);
+        proj_ready[1].store(st, std::memory_order_relaxed);
+        proj_ready[2].store(st, std::memory_order_release);
     }
 };
 
@@ -243,32 +242,26 @@ public:
     /// Submit a high-priority whole-expert demand read.
     /// Resets `proj_ready[0..2] = 0` BEFORE enqueueing so compute never sees stale readiness.
     /// If `key` was queued in `q_prefetch`, promotes it to demand without duplicating I/O.
-    /// Returns true if newly enqueued or promoted; false if already in-flight as demand/promoted.
     bool enqueue_demand(StreamExpertReq req) {
         if (req.slot >= 0 && req.slot < n_slots_) {
             slots_[req.slot].reset_for_load(req.key);
         }
-        bool notify = false;
+        std::vector<StreamExpertReq> dropped_bound;
         {
             std::unique_lock<std::mutex> lk(mu_);
             // 1. Check if already in-flight (e.g., as a prefetch): promote priority so it stops yielding!
             auto it_inf = inflight_.find(req.key);
-            if (it_inf != inflight_.end()) {
-                if (it_inf->second.is_prefetch) {
-                    it_inf->second.promoted_to_demand = true;
-                    if (it_inf->second.slot == req.slot && req.slot >= 0 && req.slot < n_slots_) {
-                        // Already reading into the exact same slot! Do not duplicate I/O.
-                        stats_.prefetch_promoted++;
-                        return false;
-                    }
-                    // Different slot requested: cancel the prefetch so demand reads cleanly into req.slot.
-                    if (it_inf->second.slot >= 0 && it_inf->second.slot < n_slots_) {
-                        slots_[it_inf->second.slot].cancelled.store(true, std::memory_order_release);
-                    }
+            if (it_inf != inflight_.end() && it_inf->second.is_prefetch) {
+                it_inf->second.promoted_to_demand = true;
+                if (it_inf->second.slot == req.slot && req.slot >= 0 && req.slot < n_slots_) {
+                    stats_.prefetch_promoted++;
+                    return false;
+                }
+                if (it_inf->second.slot >= 0 && it_inf->second.slot < n_slots_) {
+                    slots_[it_inf->second.slot].cancelled.store(true, std::memory_order_release);
                 }
             }
             // 2. Remove any unstarted duplicate from q_prefetch (promotion!)
-            std::vector<StreamExpertReq> dropped_bound;
             for (auto it = q_prefetch_.begin(); it != q_prefetch_.end(); ) {
                 if (it->req.key == req.key) {
                     if (it->req.slot >= 0 && it->req.slot != req.slot) {
@@ -285,29 +278,25 @@ public:
             demand_waiting_.fetch_add(1, std::memory_order_release);
             pending_demand_.fetch_add(1, std::memory_order_release);
             stats_.demand_submitted++;
-            notify = true;
-            lk.unlock();
-            for (const auto& dr : dropped_bound) {
-                publish_span_ready(dr.slot, 0, 1, false);
-                if (complete_fn_) complete_fn_(dr, false, true);
-            }
         }
-        if (notify) cv_.notify_one();
+        notify_dropped_bound(dropped_bound);
+        cv_.notify_one();
         return true;
     }
 
     /// Submit a speculative prefetch read (late-bound if `req.slot < 0`).
     /// Deduplicated against queued and in-flight keys.
     bool enqueue_prefetch(StreamExpertReq req) {
-        bool notify = false;
         {
             std::unique_lock<std::mutex> lk(mu_);
             if (inflight_.find(req.key) != inflight_.end()) return false;
-            for (const auto& d : q_demand_) {
-                if (d.key == req.key) return false;
+            if (std::any_of(q_demand_.begin(), q_demand_.end(),
+                            [&](const StreamExpertReq& d) { return d.key == req.key; })) {
+                return false;
             }
-            for (const auto& p : q_prefetch_) {
-                if (p.req.key == req.key) return false;
+            if (std::any_of(q_prefetch_.begin(), q_prefetch_.end(),
+                            [&](const PrefetchItem& p) { return p.req.key == req.key; })) {
+                return false;
             }
             if (req.slot >= 0 && req.slot < n_slots_) {
                 slots_[req.slot].reset_for_load(req.key);
@@ -317,14 +306,12 @@ public:
             q_prefetch_.push_back(std::move(item));
             pending_prefetch_.fetch_add(1, std::memory_order_release);
             stats_.prefetch_submitted++;
-            notify = true;
         }
-        if (notify) cv_.notify_one();
+        cv_.notify_one();
         return true;
     }
 
     /// Promote a queued or in-flight prefetch for `key` into `q_demand`.
-    /// Returns true if `key` was found in `q_prefetch` or `inflight_`.
     bool promote_to_demand(int64_t key, int bound_slot = -1, uint8_t* bound_dst = nullptr) {
         std::lock_guard<std::mutex> lk(mu_);
         auto it_inf = inflight_.find(key);
@@ -366,7 +353,7 @@ public:
         std::vector<StreamExpertReq> dropped_bound;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            auto is_stale = [&](int64_t layer, uint64_t gen) {
+            auto is_stale = [&](int64_t layer, uint64_t gen) noexcept {
                 return (gen < current_gen) || (gen == current_gen && layer < current_layer);
             };
             for (auto it = q_prefetch_.begin(); it != q_prefetch_.end(); ) {
@@ -381,21 +368,17 @@ public:
                 }
             }
             for (auto& kv : inflight_) {
-                if (is_stale(kv.second.layer, kv.second.gen)) {
-                    if (kv.second.is_prefetch && !kv.second.promoted_to_demand) {
-                        kv.second.cancelled = true;
-                        cancel_epoch_.fetch_add(1, std::memory_order_release);
-                        if (kv.second.slot >= 0 && kv.second.slot < n_slots_) {
-                            slots_[kv.second.slot].cancelled.store(true, std::memory_order_release);
-                        }
+                if (is_stale(kv.second.layer, kv.second.gen) &&
+                    kv.second.is_prefetch && !kv.second.promoted_to_demand) {
+                    kv.second.cancelled = true;
+                    cancel_epoch_.fetch_add(1, std::memory_order_release);
+                    if (kv.second.slot >= 0 && kv.second.slot < n_slots_) {
+                        slots_[kv.second.slot].cancelled.store(true, std::memory_order_release);
                     }
                 }
             }
         }
-        for (const auto& dr : dropped_bound) {
-            publish_span_ready(dr.slot, 0, 1, false);
-            if (complete_fn_) complete_fn_(dr, false, true);
-        }
+        notify_dropped_bound(dropped_bound);
         return dropped;
     }
 
@@ -417,10 +400,8 @@ public:
             if (kv.second.slot == slot) kv.second.cancelled = true;
         }
         done_cv_.wait(lk, [&]() {
-            for (const auto& kv : inflight_) {
-                if (kv.second.slot == slot) return false;
-            }
-            return true;
+            return std::none_of(inflight_.begin(), inflight_.end(),
+                                [slot](const auto& kv) { return kv.second.slot == slot; });
         });
     }
 
@@ -462,6 +443,13 @@ private:
         bool     cancelled          = false;
     };
 
+    void notify_dropped_bound(const std::vector<StreamExpertReq>& dropped_bound) {
+        for (const auto& dr : dropped_bound) {
+            publish_span_ready(dr.slot, 0, 1, false);
+            if (complete_fn_) complete_fn_(dr, false, true);
+        }
+    }
+
     void publish_span_ready(int slot, int span_idx, int n_spans, bool ok) noexcept {
         if (!slots_ || slot < 0 || slot >= n_slots_) return;
         const uint8_t st = ok ? kProjReady : kProjError;
@@ -469,10 +457,8 @@ private:
             slots_[slot].proj_ready[0].store(st, std::memory_order_relaxed);
             slots_[slot].proj_ready[1].store(st, std::memory_order_relaxed);
             slots_[slot].proj_ready[2].store(st, std::memory_order_release);
-        } else {
-            if (span_idx >= 0 && span_idx < 3) {
-                slots_[slot].proj_ready[span_idx].store(st, std::memory_order_release);
-            }
+        } else if (span_idx >= 0 && span_idx < 3) {
+            slots_[slot].proj_ready[span_idx].store(st, std::memory_order_release);
         }
     }
 
@@ -515,12 +501,14 @@ private:
     void run_demand(const StreamExpertReq& req) {
         bool all_ok = true;
         uint64_t bytes = 0;
-        const int ns = std::max(1, req.n_spans);
+        const int ns = std::clamp(req.n_spans, 1, 3);
         for (int s = 0; s < ns; ++s) {
             const auto& sp = req.spans[s];
             bool sp_ok = true;
             if (sp.bytes > 0) {
-                sp_ok = read_fn_(sp.file_idx, sp.file_off, req.dst + sp.dst_off, sp.bytes);
+                sp_ok = (read_fn_ && req.dst != nullptr)
+                            ? read_fn_(sp.file_idx, sp.file_off, req.dst + sp.dst_off, sp.bytes)
+                            : false;
                 if (sp_ok) bytes += sp.bytes;
                 else all_ok = false;
             }
@@ -542,13 +530,10 @@ private:
     void run_prefetch(PrefetchItem item) {
         // Late slot binding: acquire physical slot ONLY when actually starting I/O!
         if (!item.bound && item.req.slot < 0) {
-            if (!bind_fn_) {
-                finish_prefetch(item.req, false, 0, true);
-                return;
-            }
             int bound_slot = -1;
             uint8_t* bound_dst = nullptr;
-            if (!bind_fn_(item.req, bound_slot, bound_dst) || bound_slot < 0 || !bound_dst) {
+            if (!bind_fn_ || !bind_fn_(item.req, bound_slot, bound_dst) ||
+                bound_slot < 0 || !bound_dst) {
                 finish_prefetch(item.req, false, 0, true);
                 return;
             }
@@ -571,7 +556,7 @@ private:
         bool all_ok = true;
         uint64_t bytes = 0;
         uint64_t chunks = 0;
-        const int ns = std::max(1, item.req.n_spans);
+        const int ns = std::clamp(item.req.n_spans, 1, 3);
 
         for (int s = item.span_idx; s < ns; ++s) {
             const auto& sp = item.req.spans[s];
@@ -581,12 +566,9 @@ private:
 
             while (off < sp.bytes) {
                 // Check cancellation / demand preemption at EVERY 512 KiB chunk boundary!
-                bool cancelled = false;
-                bool preempt   = false;
-                if (item.req.slot >= 0 && item.req.slot < n_slots_ &&
-                    slots_[item.req.slot].cancelled.load(std::memory_order_acquire)) {
-                    cancelled = true;
-                }
+                bool cancelled = (item.req.slot >= 0 && item.req.slot < n_slots_ &&
+                                  slots_[item.req.slot].cancelled.load(std::memory_order_acquire));
+                bool preempt = false;
                 const uint64_t cur_cancel = cancel_epoch_.load(std::memory_order_acquire);
                 if (!cancelled && (cur_cancel != seen_cancel || demand_waiting_.load(std::memory_order_acquire) > 0)) {
                     seen_cancel = cur_cancel;
@@ -598,14 +580,13 @@ private:
                     }
                 }
                 if (cancelled) {
-                    publish_span_ready(item.req.slot, s, ns, false);
-                    for (int rem = s + 1; rem < ns; ++rem) publish_span_ready(item.req.slot, rem, ns, false);
+                    for (int rem = s; rem < ns; ++rem) publish_span_ready(item.req.slot, rem, ns, false);
                     finish_prefetch(item.req, false, bytes, true, chunks);
                     return;
                 }
                 if (preempt) {
-                    // Yield immediately: re-queue remaining chunks at the FRONT of q_prefetch so already-bound
-                    // slots always finish before binding new slots (bounds in-flight bound prefetches <= n_readers)!
+                    // Re-queue remaining chunks at the FRONT of q_prefetch so already-bound
+                    // slots always finish before binding new slots.
                     item.span_idx = s;
                     item.span_off = off;
                     {
@@ -621,7 +602,8 @@ private:
                 }
 
                 const size_t step = std::min(chunk_bytes_, sp.bytes - off);
-                if (!read_fn_(sp.file_idx, sp.file_off + off, item.req.dst + sp.dst_off + off, step)) {
+                if (!read_fn_ || item.req.dst == nullptr ||
+                    !read_fn_(sp.file_idx, sp.file_off + off, item.req.dst + sp.dst_off + off, step)) {
                     sp_ok = false;
                     all_ok = false;
                     break;

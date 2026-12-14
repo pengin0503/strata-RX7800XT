@@ -48,7 +48,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <queue>
 #include <utility>
 #include <vector>
 
@@ -683,26 +682,20 @@ inline ParallelTreeVerifyResult solve_greedy_longest_path(
         res.accepted_node_indices.push_back(curr);
         acc_mask |= (1ULL << static_cast<std::size_t>(curr));
         const std::int32_t nxt = best_next[static_cast<std::size_t>(curr)];
-        if (nxt >= 0) {
-            res.accepted_draft_tokens.push_back(mask.token_id[static_cast<std::size_t>(nxt)]);
-        }
+        if (nxt >= 0) res.accepted_draft_tokens.push_back(mask.token_id[static_cast<std::size_t>(nxt)]);
         curr = nxt;
     }
-
     const std::int32_t deepest_node = res.accepted_node_indices.back();
     res.bonus_token = target_argmax_tokens[static_cast<std::size_t>(deepest_node)];
     res.committed_tokens = res.accepted_draft_tokens;
     res.committed_tokens.push_back(res.bonus_token);
-
-    const std::uint64_t all_mask = parallel_tree_detail::bitmask_for_n_nodes(n);
     res.accepted_node_mask = acc_mask;
-    res.rejected_node_mask = all_mask & ~acc_mask;
+    res.rejected_node_mask = parallel_tree_detail::bitmask_for_n_nodes(n) & ~acc_mask;
     res.accepted_draft_count = res.accepted_draft_tokens.size();
     res.total_emitted_tokens = res.committed_tokens.size();
     res.cumulative_path_score = best_score[static_cast<std::size_t>(mask.root_idx)];
     res.acceptance_rate = (mask.max_depth > 0u)
-                              ? (static_cast<double>(res.accepted_draft_count) /
-                                 static_cast<double>(mask.max_depth))
+                              ? (static_cast<double>(res.accepted_draft_count) / static_cast<double>(mask.max_depth))
                               : 0.0;
     res.status = ParallelTreeStatus::Ok;
     return res;
@@ -965,7 +958,6 @@ inline ParallelTreeVerifyResult solve_specinfer_tree_rejection(
                   });
 
         std::int32_t accepted_child = -1;
-        double residual_mass = 1.0;
         const bool has_full_q =
             (input.draft_probs.size() == n && input.draft_probs[u].size() == p_res.size());
         bool full_q_validated = false;
@@ -1005,17 +997,13 @@ inline ParallelTreeVerifyResult solve_specinfer_tree_rejection(
                     inv_q_sum = 1.0 / q_sum;
                     full_q_validated = true;
                 }
-                residual_mass = 0.0;
                 const auto& q_u = input.draft_probs[u];
                 for (std::size_t v = 0; v < p_res.size(); ++v) {
                     const double q_norm = static_cast<double>(q_u[v]) * inv_q_sum;
                     p_res[v] = std::max(0.0, p_res[v] - q_norm);
-                    residual_mass += p_res[v];
                 }
             } else {
-                const double new_p = std::max(0.0, p_res[tok_u] - q_c);
-                residual_mass -= (p_res[tok_u] - new_p);
-                p_res[tok_u] = new_p;
+                p_res[tok_u] = std::max(0.0, p_res[tok_u] - q_c);
             }
         }
 

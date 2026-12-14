@@ -52,6 +52,15 @@ SUITES = {"serving-smoke": ("warmup", "serial", "mixed"),
           "parallel-overload-v1": ("warmup", "overload", "recovery"),
           "parallel-cancel-v1": ("warmup", "cancel_active", "cancel_queued", "recovery"),
           "parallel-prefill-cancel-v1": ("warmup", "cancel_prefill", "recovery")}
+_RE_PROFILE_NAME = re.compile(r"[a-z][a-z0-9_-]{0,63}")
+_RE_REV_HEX16 = re.compile(r"[0-9a-f]{16}")
+_RE_HEX32 = re.compile(r"[0-9a-f]{32}")
+_RE_HEX64 = re.compile(r"[0-9a-f]{64}")
+_RE_UTC_ISO = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\+00:00")
+_RE_CONDITION = re.compile(r"[a-z][a-z0-9_-]{0,39}")
+_RE_LABEL = re.compile(r"[a-z_]{1,40}")
+_RE_MD_TIME = re.compile(r"[0-9TZ:+.\-]+")
+_MD_ESCAPE = str.maketrans({c: "\\" + c for c in ("\\", "|", "*", "_", "[", "]", "<", ">", "`")})
 
 
 class OperatorCancellation:
@@ -129,7 +138,7 @@ def _percentile(values: list[float], fraction: float) -> float | None:
     if not finite:
         return None
     ordered = sorted(finite)
-    return round(ordered[max(0, math.ceil(len(ordered) * fraction) - 1)], 4)
+    return round(ordered[max(0, min(len(ordered) - 1, math.ceil(len(ordered) * fraction) - 1))], 4)
 
 
 def _sample(snapshot: dict) -> dict:
@@ -176,8 +185,8 @@ def _managed_match(profile_identity: dict, endpoint_root: str, snapshot: dict) -
     from strata_control import runtime
 
     name, revision = profile_identity.get("profile"), profile_identity.get("revision")
-    if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", name) or \
-            not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{16}", revision):
+    if not isinstance(name, str) or not _RE_PROFILE_NAME.fullmatch(name) or \
+            not isinstance(revision, str) or not _RE_REV_HEX16.fullmatch(revision):
         return {"matched": False, "reason": "saved_profile_required"}
     try:
         owner = runtime.status(name)
@@ -221,18 +230,22 @@ def _event_result(event: dict, first_ns: int | None,
     return first_ns, completion_tokens, None
 
 
-def _request(root: str, credential: str | None, prompt: str, max_tokens: int,
-             timeout: float, label: str, start_gate: threading.Event | None = None,
-             operator: OperatorCancellation | None = None) -> dict:
-    """Send one streamed request. Save measurements, never prompt or answer text."""
+def _chat_request(root: str, credential: str | None, prompt: str, max_tokens: int) -> urllib.request.Request:
     payload = {"messages": [{"role": "user", "content": prompt}],
                "stream": True, "max_tokens": max_tokens, "temperature": 0}
     headers = {"Content-Type": "application/json", "Accept": "text/event-stream",
                "User-Agent": "Strata-Bench/0.1"}
     if credential:
         headers["Authorization"] = "Bearer " + credential
-    request = urllib.request.Request(root + "/v1/chat/completions",
-                                     data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+    return urllib.request.Request(root + "/v1/chat/completions",
+                                  data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+
+
+def _request(root: str, credential: str | None, prompt: str, max_tokens: int,
+             timeout: float, label: str, start_gate: threading.Event | None = None,
+             operator: OperatorCancellation | None = None) -> dict:
+    """Send one streamed request. Save measurements, never prompt or answer text."""
+    request = _chat_request(root, credential, prompt, max_tokens)
     if start_gate is not None:
         start_gate.wait()
     start_ns = time.monotonic_ns()
@@ -309,14 +322,7 @@ def _cancellable_request(root: str, credential: str | None, prompt: str, timeout
                          ready_to_close: threading.Event, close_now: threading.Event,
                          result: dict, operator: OperatorCancellation | None = None) -> None:
     """Hold one streamed client socket until the benchmark deliberately closes it."""
-    payload = {"messages": [{"role": "user", "content": prompt}],
-               "stream": True, "max_tokens": 512, "temperature": 0}
-    headers = {"Content-Type": "application/json", "Accept": "text/event-stream",
-               "User-Agent": "Strata-Bench/0.1"}
-    if credential:
-        headers["Authorization"] = "Bearer " + credential
-    request = urllib.request.Request(root + "/v1/chat/completions",
-                                     data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+    request = _chat_request(root, credential, prompt, 512)
     started = time.monotonic_ns()
     result.update({"label": "cancel_target", "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
                    "prompt_characters": len(prompt), "max_tokens": 512, "status": None,
@@ -724,11 +730,9 @@ def progress(path: Path) -> dict:
                                                 "successful"} or
             type(record.get("schema_version")) is not int or record["schema_version"] != 1 or
             record.get("kind") != "strata.serving.benchmark.progress" or
-            record.get("suite") not in SUITES or not re.fullmatch(r"[0-9a-f]{32}", str(record.get("instance_id"))) or
-            not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\+00:00",
-                             str(record.get("started_at"))) or
-            not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\+00:00",
-                             str(record.get("updated_at"))) or
+            record.get("suite") not in SUITES or not _RE_HEX32.fullmatch(str(record.get("instance_id"))) or
+            not _RE_UTC_ISO.fullmatch(str(record.get("started_at"))) or
+            not _RE_UTC_ISO.fullmatch(str(record.get("updated_at"))) or
             record.get("state") not in ("running", "report_saved", "cancelled") or
             not isinstance(phases, list) or not 1 <= len(phases) <= 21 or
             any(phase not in ("warmup", "serial", "mixed", "overload", "recovery",
@@ -761,7 +765,7 @@ def run(endpoint: Endpoint, telemetry: Endpoint, out: Path, *, suite: str = "ser
     maximum = 64 if suite == "parallel-overload-v1" else 16
     if not 1 <= concurrency <= maximum or not 1 <= repeat <= 5 or not 1 <= request_timeout <= 600:
         raise ProfileError(f"concurrency must be 1..{maximum}, repeat 1..5 and request timeout 1..600 seconds")
-    if condition is not None and not re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", condition):
+    if condition is not None and not _RE_CONDITION.fullmatch(condition):
         raise ProfileError("benchmark condition must be a lowercase name up to 40 characters")
     if out.exists() or out.is_symlink():
         raise ProfileError("benchmark output directory already exists", 2)
@@ -902,7 +906,8 @@ def run(endpoint: Endpoint, telemetry: Endpoint, out: Path, *, suite: str = "ser
 def load(path: Path) -> dict:
     target = path / "results.json" if path.is_dir() else path
     try:
-        if not stat.S_ISREG(target.lstat().st_mode) or target.stat().st_size > MAX_REPORT_BYTES:
+        details = target.lstat()
+        if not stat.S_ISREG(details.st_mode) or details.st_size > MAX_REPORT_BYTES:
             raise ProfileError("benchmark report must be a regular file under 4 MiB", 5)
         result = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError) as exc:
@@ -913,12 +918,12 @@ def load(path: Path) -> dict:
     if not isinstance(result, dict) or type(result.get("schema_version")) is not int or \
             result.get("schema_version") != SCHEMA or result.get("kind") != "strata.serving.benchmark" or \
             not isinstance(result.get("phases"), list) or len(result["phases"]) > 21 or \
-            not re.fullmatch(r"[0-9a-f]{32}", str(result.get("run_id", ""))) or \
+            not _RE_HEX32.fullmatch(str(result.get("run_id", ""))) or \
             not isinstance(result.get("suite"), str) or result["suite"] not in SUITES or \
             (result.get("condition") is not None and
              (not isinstance(result["condition"], str) or
-              not re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", result["condition"]))) or \
-            not re.fullmatch(r"[0-9a-f]{32}", str(result.get("instance_id", ""))) or \
+              not _RE_CONDITION.fullmatch(result["condition"]))) or \
+            not _RE_HEX32.fullmatch(str(result.get("instance_id", ""))) or \
             type(result.get("successful")) is not bool or \
             ("cancelled" in result and type(result["cancelled"]) is not bool) or \
             (result.get("cancelled") is True and result["successful"] is not False) or \
@@ -992,9 +997,9 @@ def _workload_signature(phase: dict) -> tuple:
         raise ProfileError("benchmark comparison needs bounded request evidence", 5)
     signatures = []
     for row in rows:
-        if not isinstance(row, dict) or not re.fullmatch(r"[0-9a-f]{64}", str(row.get("prompt_sha256", ""))) or \
+        if not isinstance(row, dict) or not _RE_HEX64.fullmatch(str(row.get("prompt_sha256", ""))) or \
                 type(row.get("max_tokens")) is not int or not 1 <= row["max_tokens"] <= 65536 or \
-                not isinstance(row.get("label"), str) or not re.fullmatch(r"[a-z_]{1,40}", row["label"]):
+                not isinstance(row.get("label"), str) or not _RE_LABEL.fullmatch(row["label"]):
             raise ProfileError("benchmark comparison needs valid request fingerprints", 5)
         signatures.append((row["prompt_sha256"], row["max_tokens"], row["label"]))
     return (phase["kind"], phase["requested"], phase["client_workers"], tuple(sorted(signatures)))
@@ -1175,9 +1180,7 @@ def _md_cell(value: object, *, limit: int = 120) -> str:
     raw = str(value)
     raw = " ".join(part for part in raw.split() if part)
     raw = "".join(char for char in raw[:limit] if char.isprintable())
-    for char in ("\\", "|", "*", "_", "[", "]", "<", ">", "`"):
-        raw = raw.replace(char, "\\" + char)
-    return raw or "unavailable"
+    return raw.translate(_MD_ESCAPE) or "unavailable"
 
 
 def _md_number(value: object, *, digits: int = 3) -> str:
@@ -1188,8 +1191,7 @@ def _md_number(value: object, *, digits: int = 3) -> str:
 
 
 def _md_time(value: object) -> str:
-    return value if isinstance(value, str) and len(value) <= 40 and re.fullmatch(
-        r"[0-9TZ:+.\-]+", value) else "unavailable"
+    return value if isinstance(value, str) and len(value) <= 40 and _RE_MD_TIME.fullmatch(value) else "unavailable"
 
 
 def markdown_report(report: dict) -> str:

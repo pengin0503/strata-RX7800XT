@@ -44,6 +44,14 @@ namespace strata::kernels {
 #include "fused_gr_q8_part1.cuh"
 #include "fused_gr_q8_part2.cuh"
 
+static void check_fgr_launch(const char* tag) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "%s: %s\n", tag, cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
 #if STRATA_GR_FAST_BUILD
 int g_gr_fast = -1;   // fused_gr_set_fast (the bench); -1 = STRATA_GR_FAST, else the card's default
 static bool gr_fast() {
@@ -53,7 +61,7 @@ static bool gr_fast() {
 #if defined(__HIPCC__)
     return true;
 #else
-    { const bool sm70 = fgr_env_bool_tri("STRATA_SM70_TABLE") == 1; return sm70 && cur_dev_volta(); }   // PR 1401: opt-in   // CUDA: on Volta (V100-SXM2: 50.9 -> 46.7 us a read at T 1, bitwise); elsewhere opt-in
+    return fgr_env_bool_tri("STRATA_SM70_TABLE") == 1 && cur_dev_volta();   // PR 1401: opt-in on Volta
 #endif
 }
 #else
@@ -61,15 +69,8 @@ int g_gr_fast = -1;
 #endif
 void fused_gr_set_fast(int on) { g_gr_fast = on; }
 
-// STRATA_GR_V3: the stream-split hyper-connection read (gr_down_v3_kernel / gr_up_v3_kernel).  Another summation order than the default
-// read (~1e-7; a greedy tie can flip, so the answers are not byte-identical to 0.2.6's).  0.2.7: ON by default on a compute capability 12.0
-// card (RTX 50 / RTX PRO Blackwell: sm120_series.hpp, STRATA_SM120_PERF=0 turns the set off) with more than 13 GiB of memory, discrete;
-// measured on the RTX PRO 5000 72 GB with every expert resident: code decode 245.1 -> 248.1 tok/s (+1.2%, identical tokens), a story prompt
-// +6.4% (tokens changed, not a claim), held-out document prompt +4.3%, with STRATA_PROMPT_ATTN_IMMA=1 +1.5% decode / +1.6-1.8% prompt together,
-// 5 pairs.  NOT a default elsewhere: it measured -3.0% / -5.9% on 2x RTX A4000 (sm_86) and +1.0% / -3.4% on an RTX 3060 (sm_86), and a 12 GB
-// sm_120 card (RTX 5070: streams most experts, the read is a small share of its window) is unmeasured.  STRATA_GR_V3=0 / 1 forces it off / on
-// on any card; never in a HIP build (gfx12 reports compute capability 12.0 too).  Decided per card, first asked in fused_gr_check (before any
-// graph capture).
+// STRATA_GR_V3: stream-split hyper-connection read (gr_down_v3_kernel / gr_up_v3_kernel).
+// Default ON on discrete sm_120 (>13 GiB) unless STRATA_SM120_PERF=0; never on HIP.
 static bool gr_v3_default_on(int dev) {
 #if defined(__HIPCC__)
     (void) dev;
@@ -89,13 +90,7 @@ static bool gr_v3_default_on(int dev) {
 #endif
 }
 
-
-// BW-DENSE STRATA_GR_V3_PF: the v3 read's load-ordering variants, bitwise the kernels without them (gr_v3_screen: 0 differing, T 1-8).
-// Bits 0-1 gr_down (1 = the staging's loads of every token in flight together, 2 = weight prefetch), bits 2-3 gr_up (1 = partial sums and
-// per-row inputs loaded before use, 2 = weight prefetch), bits 4-5 gr_down rows a warp 2 / 4 (T <= 4).  Measured on the RTX PRO 5000 (cold
-// weights, 16 sets, read = down + up): 5 (= down 1, up 1) is 4-8% faster at T 1-8 (T4 26.45 -> 24.90 us); weight prefetch and 2 / 4 rows a
-// warp are slower (2 = +17% at T4) and stay off.  Default: 5 on a compute capability 12.0 card, 0 elsewhere (unmeasured there);
-// STRATA_GR_V3_PF=0 restores the plain kernels, any value forces that mask.
+// BW-DENSE STRATA_GR_V3_PF: v3 load-ordering mask (default 5 on sm_120, 0 elsewhere).
 static int v3_pf_mask() {
     const int env = fgr_env_int("STRATA_GR_V3_PF", -1);
     if (env >= 0) return env;
@@ -118,10 +113,8 @@ static int v3_pf_mask() {
 #endif
 }
 static int g_v3_pf_force = -1;   // fused_gr_v3_pf (tests, benchmarks): the mask for every read; -1 = STRATA_GR_V3_PF
-// A kernel's dynamic shared memory opt-in (and its carveout) belongs to the DEVICE it is set on, not to the process: a layer split or a tensor-parallel run launches the
-// same kernel on several cards, and a process-wide `static const bool once` set it on the first card that got there only.  The second card then launched past the
-// 48 KB default and failed ("invalid argument", reported inside a graph capture as "operation failed due to a previous error during capture", 0 tokens).
-// `done` is one flag per device; the first launch on each device sets the attributes (under a mutex: two cards' threads may arrive together).
+
+// Dynamic shared memory opt-in and carveout belong to each device, not the process.
 template <class F>
 static void set_attr_once_per_device(std::atomic<bool> (&done)[64], F&& set) {
     int dev = 0;
@@ -134,72 +127,62 @@ static void set_attr_once_per_device(std::atomic<bool> (&done)[64], F&& set) {
         done[dev].store(true, std::memory_order_release);
     }
 }
-template <int K, int PF>
-static void gr_down_pf_launch(const GrMulti& m, float* part, float* ssg, cudaStream_t st) {
+
+template <class Fn>
+static bool dispatch_tok_1_8(int n_tok, Fn&& fn) {
+    switch (n_tok) {
+    case 1: fn(std::integral_constant<int, 1>{}); return true;
+    case 2: fn(std::integral_constant<int, 2>{}); return true;
+    case 3: fn(std::integral_constant<int, 3>{}); return true;
+    case 4: fn(std::integral_constant<int, 4>{}); return true;
+    case 5: fn(std::integral_constant<int, 5>{}); return true;
+    case 6: fn(std::integral_constant<int, 6>{}); return true;
+    case 7: if (kFusedGrMaxT >= 7) { fn(std::integral_constant<int, 7>{}); return true; } return false;
+    case 8: if (kFusedGrMaxT >= 8) { fn(std::integral_constant<int, 8>{}); return true; } return false;
+    default: return false;
+    }
+}
+
+template <int K, int R2V, int PF, bool RB>
+static void gr_down_v3_optin_launch(const GrMulti& m, float* part, float* ssg, cudaStream_t st) {
     constexpr size_t sm = (size_t) K * N * sizeof(float);
     static std::atomic<bool> done[64] = {};
     set_attr_once_per_device(done, [] {
-        cudaFuncSetAttribute(gr_down_v3_kernel<1, K, true, 1, PF>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
-        cudaFuncSetAttribute(gr_down_v3_kernel<1, K, true, 1, PF>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(gr_down_v3_kernel<1, K, true, R2V, PF, RB>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
+        cudaFuncSetAttribute(gr_down_v3_kernel<1, K, true, R2V, PF, RB>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     });
-    gr_down_v3_kernel<1, K, true, 1, PF><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
+    gr_down_v3_kernel<1, K, true, R2V, PF, RB><<<dim3(LR / (WARPS * R2V) + 1, HC), THREADS, sm, st>>>(m, part, ssg);
 }
+
 template <int PF>
 static bool gr_down_pf_dispatch_k(int n_tok, const GrMulti& m, float* part, float* ssg, cudaStream_t st) {
-    switch (n_tok) {
-    case 1: gr_down_pf_launch<1, PF>(m, part, ssg, st); return true;
-    case 2: gr_down_pf_launch<2, PF>(m, part, ssg, st); return true;
-    case 3: gr_down_pf_launch<3, PF>(m, part, ssg, st); return true;
-    case 4: gr_down_pf_launch<4, PF>(m, part, ssg, st); return true;
-    case 5: gr_down_pf_launch<5, PF>(m, part, ssg, st); return true;
-    case 6: gr_down_pf_launch<6, PF>(m, part, ssg, st); return true;
-    case 7: if (kFusedGrMaxT >= 7) { gr_down_pf_launch<7, PF>(m, part, ssg, st); return true; } return false;
-    case 8: if (kFusedGrMaxT >= 8) { gr_down_pf_launch<8, PF>(m, part, ssg, st); return true; } return false;
-    default: return false;
-    }
-}
-// the exact-T down kernels of 1..4 tokens with R2V rows a warp (2 or 4: half / a quarter of the blocks, each staging the stream's
-// activations once for R2V times the rows; the same dots)
-template <int K, int R2V>
-static void gr_down_r2_launch(const GrMulti& m, float* part, float* ssg, cudaStream_t st) {
-    constexpr size_t sm = (size_t) K * N * sizeof(float);
-    gr_down_v3_kernel<1, K, true, R2V><<<dim3(LR / (WARPS * R2V) + 1, HC), THREADS, sm, st>>>(m, part, ssg);
-}
-// the same with the register-blocked dot phase (RB, STRATA_GR_V3_PF bit 7): its shared memory opt-in is set on first use
-template <int K, int R2V>
-static void gr_down_rb_launch(const GrMulti& m, float* part, float* ssg, cudaStream_t st) {
-    constexpr size_t sm = (size_t) K * N * sizeof(float);
-    static std::atomic<bool> done[64] = {};
-    set_attr_once_per_device(done, [] {
-        cudaFuncSetAttribute(gr_down_v3_kernel<1, K, true, R2V, 0, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
-        cudaFuncSetAttribute(gr_down_v3_kernel<1, K, true, R2V, 0, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    return dispatch_tok_1_8(n_tok, [&](auto k_tag) {
+        gr_down_v3_optin_launch<decltype(k_tag)::value, 1, PF, false>(m, part, ssg, st);
     });
-    gr_down_v3_kernel<1, K, true, R2V, 0, true><<<dim3(LR / (WARPS * R2V) + 1, HC), THREADS, sm, st>>>(m, part, ssg);
 }
+
 template <int R2V>
 static bool gr_down_rb_dispatch_k(int n_tok, const GrMulti& m, float* part, float* ssg, cudaStream_t st) {
-    switch (n_tok) {
-    case 1: gr_down_rb_launch<1, R2V>(m, part, ssg, st); return true;
-    case 2: gr_down_rb_launch<2, R2V>(m, part, ssg, st); return true;
-    case 3: gr_down_rb_launch<3, R2V>(m, part, ssg, st); return true;
-    case 4: gr_down_rb_launch<4, R2V>(m, part, ssg, st); return true;
-    case 5: gr_down_rb_launch<5, R2V>(m, part, ssg, st); return true;
-    case 6: gr_down_rb_launch<6, R2V>(m, part, ssg, st); return true;
-    case 7: if (kFusedGrMaxT >= 7) { gr_down_rb_launch<7, R2V>(m, part, ssg, st); return true; } return false;
-    case 8: if (kFusedGrMaxT >= 8) { gr_down_rb_launch<8, R2V>(m, part, ssg, st); return true; } return false;
-    default: return false;
-    }
+    return dispatch_tok_1_8(n_tok, [&](auto k_tag) {
+        gr_down_v3_optin_launch<decltype(k_tag)::value, R2V, 0, true>(m, part, ssg, st);
+    });
 }
+
 template <int R2V>
 static bool gr_down_r2_dispatch_k(int n_tok, const GrMulti& m, float* part, float* ssg, cudaStream_t st) {
+    auto launch = [&](auto k_tag) {
+        constexpr int K = decltype(k_tag)::value;
+        gr_down_v3_kernel<1, K, true, R2V><<<dim3(LR / (WARPS * R2V) + 1, HC), THREADS, (size_t) K * N * sizeof(float), st>>>(m, part, ssg);
+    };
     switch (n_tok) {
-    case 1: gr_down_r2_launch<1, R2V>(m, part, ssg, st); return true;
-    case 2: gr_down_r2_launch<2, R2V>(m, part, ssg, st); return true;
-    case 3: gr_down_r2_launch<3, R2V>(m, part, ssg, st); return true;
-    case 4: gr_down_r2_launch<4, R2V>(m, part, ssg, st); return true;
+    case 1: launch(std::integral_constant<int, 1>{}); return true;
+    case 2: launch(std::integral_constant<int, 2>{}); return true;
+    case 3: launch(std::integral_constant<int, 3>{}); return true;
+    case 4: launch(std::integral_constant<int, 4>{}); return true;
     default: return false;
     }
 }
+
 static bool gr_down_pf_dispatch(int pf, int n_tok, const GrMulti& m, float* part, float* ssg, cudaStream_t st) {
     switch (pf & 3) {
     case 1: return gr_down_pf_dispatch_k<1>(n_tok, m, part, ssg, st);
@@ -208,17 +191,14 @@ static bool gr_down_pf_dispatch(int pf, int n_tok, const GrMulti& m, float* part
     default: return false;
     }
 }
+
 template <int PF>
 static bool gr_up_pf_dispatch_k(int n_tok, const GrMulti& m, const float* part, const float* ssg, cudaStream_t st) {
-#define GR_UP_PF(K) case K: gr_up_v3_kernel<1, K, true, PF><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg); return true;
-    switch (n_tok) {
-    GR_UP_PF(1) GR_UP_PF(2) GR_UP_PF(3) GR_UP_PF(4) GR_UP_PF(5) GR_UP_PF(6)
-    case 7: if (kFusedGrMaxT >= 7) { gr_up_v3_kernel<1, 7, true, PF><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg); return true; } return false;
-    case 8: if (kFusedGrMaxT >= 8) { gr_up_v3_kernel<1, 8, true, PF><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg); return true; } return false;
-    default: return false;
-    }
-#undef GR_UP_PF
+    return dispatch_tok_1_8(n_tok, [&](auto k_tag) {
+        gr_up_v3_kernel<1, decltype(k_tag)::value, true, PF><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
+    });
 }
+
 static bool gr_up_pf_dispatch(int pf, int n_tok, const GrMulti& m, const float* part, const float* ssg, cudaStream_t st) {
     switch (pf & 3) {
     case 1: return gr_up_pf_dispatch_k<1>(n_tok, m, part, ssg, st);
@@ -274,20 +254,12 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     cudaStream_t st = (cudaStream_t) stream;
     if (a[0].q8_down != nullptr && a[0].q8_up != nullptr) {   // inject: Q8_0 copy, or the BF16 rows
         launch_q8(m, xn_scratch, st, stamp_buf, stamp_i0);   // S23 experiment: STRATA_HC_Q8=1
-        const cudaError_t eq = cudaGetLastError();
-        if (eq != cudaSuccess) {
-            std::fprintf(stderr, "fused_gr_read_multi q8: %s\n", cudaGetErrorString(eq));
-            std::exit(1);
-        }
+        check_fgr_launch("fused_gr_read_multi q8");
         return q8;
     }
     if (rdna_gr_enabled()) {
         rdna_gr_read_multi(m.a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
-        const cudaError_t er = cudaGetLastError();
-        if (er != cudaSuccess) {
-            std::fprintf(stderr, "fused_gr_read_multi rdna: %s\n", cudaGetErrorString(er));
-            std::exit(1);
-        }
+        check_fgr_launch("fused_gr_read_multi rdna");
         return q8;
     }
     // the two-kernel read above (another summation order): STRATA_GR_V3=0 / 1, unset = gr_v3_default_on (a 12.0 card with > 13 GiB)
@@ -324,14 +296,15 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
                     cudaFuncSetAttribute(gr_down_v3_kernel<1, 8, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, need8);
                     cudaFuncSetAttribute(gr_down_v3_kernel<1, 8, true, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, need8);
                 }
-                cudaFuncSetAttribute(gr_down_v3_kernel<1, 1, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                cudaFuncSetAttribute(gr_down_v3_kernel<1, 2, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                cudaFuncSetAttribute(gr_down_v3_kernel<1, 3, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                cudaFuncSetAttribute(gr_down_v3_kernel<1, 4, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                cudaFuncSetAttribute(gr_down_v3_kernel<1, 5, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                cudaFuncSetAttribute(gr_down_v3_kernel<1, 6, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                cudaFuncSetAttribute(gr_down_v3_kernel<1, 4, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                cudaFuncSetAttribute(gr_down_v3_kernel<1, kFusedGrMaxT, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                const void* carve_fns[] = {
+                    (const void*) gr_down_v3_kernel<1, 1, true>, (const void*) gr_down_v3_kernel<1, 2, true>,
+                    (const void*) gr_down_v3_kernel<1, 3, true>, (const void*) gr_down_v3_kernel<1, 4, true>,
+                    (const void*) gr_down_v3_kernel<1, 5, true>, (const void*) gr_down_v3_kernel<1, 6, true>,
+                    (const void*) gr_down_v3_kernel<1, 4, false>, (const void*) gr_down_v3_kernel<1, kFusedGrMaxT, false>,
+                };
+                for (const void* fn : carve_fns) {
+                    cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                }
                 split = 1;
             } else if (need2 <= limit)
                 // #375 (kenh0u): the S = 2 split (a 64 KB opt-in card: Turing) disagrees with itself in gr_parity
@@ -350,42 +323,57 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         const size_t sm = (size_t) n_tok * (N / split) * sizeof(float);
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
         const int pfm = g_v3_pf_force >= 0 ? g_v3_pf_force : v3_pf_mask();
+        const int r2 = (n_tok >= 5) ? gr_r2() : 0;
         if ((pfm & 128) != 0 && n_tok >= 5 && gr_down_rb_dispatch_k<2>(n_tok, m, part, ssg, st)) {}
         else if ((pfm & 256) != 0 && gr_down_rb_dispatch_k<4>(n_tok, m, part, ssg, st)) {}
         else if (((pfm >> 4) & 3) == 1 && gr_down_r2_dispatch_k<2>(n_tok, m, part, ssg, st)) {}
         else if (((pfm >> 4) & 3) == 2 && gr_down_r2_dispatch_k<4>(n_tok, m, part, ssg, st)) {}
         else if ((pfm & 3) != 0 && gr_down_pf_dispatch(pfm & 3, n_tok, m, part, ssg, st)) {}
-        else if (n_tok == 1) gr_down_v3_kernel<1, 1, true><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
-        else if (n_tok == 2) gr_down_v3_kernel<1, 2, true><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
-        else if (n_tok == 3) gr_down_v3_kernel<1, 3, true><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
-        else if (n_tok == 4) gr_down_v3_kernel<1, 4, true><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
-        else if (n_tok == 5 && gr_r2() == 2) gr_down_v3_kernel<1, 5, true, 2><<<dim3(LR / (WARPS * 2) + 1, HC), THREADS, sm, st>>>(m, part, ssg);
-        else if (n_tok == 5) gr_down_v3_kernel<1, 5, true><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
-        else if (n_tok == 6 && gr_r2() == 2) gr_down_v3_kernel<1, 6, true, 2><<<dim3(LR / (WARPS * 2) + 1, HC), THREADS, sm, st>>>(m, part, ssg);
-        else if (n_tok == 6) gr_down_v3_kernel<1, 6, true><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
-        else if (n_tok == 7 && kFusedGrMaxT >= 7 && gr_r2() == 2) gr_down_v3_kernel<1, 7, true, 2><<<dim3(LR / (WARPS * 2) + 1, HC), THREADS, sm, st>>>(m, part, ssg);
-        else if (n_tok == 7 && kFusedGrMaxT >= 7 && gr_r2() == 4) gr_down_v3_kernel<1, 7, true, 4><<<dim3(LR / (WARPS * 4) + 1, HC), THREADS, sm, st>>>(m, part, ssg);
-        else if (n_tok == 7 && kFusedGrMaxT >= 7 && gr_r2() == 1) gr_down_v3_kernel<1, 7, true, 1><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
-        else if (n_tok == 8 && kFusedGrMaxT >= 8 && gr_r2() == 2) gr_down_v3_kernel<1, 8, true, 2><<<dim3(LR / (WARPS * 2) + 1, HC), THREADS, sm, st>>>(m, part, ssg);
-        else if (n_tok == 8 && kFusedGrMaxT >= 8 && gr_r2() == 4) gr_down_v3_kernel<1, 8, true, 4><<<dim3(LR / (WARPS * 4) + 1, HC), THREADS, sm, st>>>(m, part, ssg);
-        else if (n_tok == 8 && kFusedGrMaxT >= 8 && gr_r2() == 1) gr_down_v3_kernel<1, 8, true, 1><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
-        else gr_down_v3_kernel<1, kFusedGrMaxT, false><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
+        else {
+            auto down_r2_78 = [&](auto k_tag) {
+                constexpr int K = decltype(k_tag)::value;
+                if (r2 == 2) gr_down_v3_kernel<1, K, true, 2><<<dim3(LR / (WARPS * 2) + 1, HC), THREADS, sm, st>>>(m, part, ssg);
+                else if (r2 == 4) gr_down_v3_kernel<1, K, true, 4><<<dim3(LR / (WARPS * 4) + 1, HC), THREADS, sm, st>>>(m, part, ssg);
+                else if (r2 == 1) gr_down_v3_kernel<1, K, true, 1><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
+                else gr_down_v3_kernel<1, kFusedGrMaxT, false><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
+            };
+            switch (n_tok) {
+            case 1: gr_down_v3_kernel<1, 1, true><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg); break;
+            case 2: gr_down_v3_kernel<1, 2, true><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg); break;
+            case 3: gr_down_v3_kernel<1, 3, true><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg); break;
+            case 4: gr_down_v3_kernel<1, 4, true><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg); break;
+            case 5:
+                if (r2 == 2) gr_down_v3_kernel<1, 5, true, 2><<<dim3(LR / (WARPS * 2) + 1, HC), THREADS, sm, st>>>(m, part, ssg);
+                else gr_down_v3_kernel<1, 5, true><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
+                break;
+            case 6:
+                if (r2 == 2) gr_down_v3_kernel<1, 6, true, 2><<<dim3(LR / (WARPS * 2) + 1, HC), THREADS, sm, st>>>(m, part, ssg);
+                else gr_down_v3_kernel<1, 6, true><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
+                break;
+            case 7:
+                if (kFusedGrMaxT >= 7) down_r2_78(std::integral_constant<int, 7>{});
+                else gr_down_v3_kernel<1, kFusedGrMaxT, false><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
+                break;
+            case 8:
+                if (kFusedGrMaxT >= 8) down_r2_78(std::integral_constant<int, 8>{});
+                else gr_down_v3_kernel<1, kFusedGrMaxT, false><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
+                break;
+            default:
+                gr_down_v3_kernel<1, kFusedGrMaxT, false><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
+                break;
+            }
+        }
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
         if (((pfm >> 2) & 3) != 0 && gr_up_pf_dispatch((pfm >> 2) & 3, n_tok, m, part, ssg, st)) {}
-        else if (n_tok == 1) gr_up_v3_kernel<1, 1, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
-        else if (n_tok == 2) gr_up_v3_kernel<1, 2, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
-        else if (n_tok == 3) gr_up_v3_kernel<1, 3, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
-        else if (n_tok == 4) gr_up_v3_kernel<1, 4, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
-        else if (n_tok == 5) gr_up_v3_kernel<1, 5, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
-        else if (n_tok == 6) gr_up_v3_kernel<1, 6, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
-        else if (n_tok == 7 && kFusedGrMaxT >= 7 && gr_r2() > 0) gr_up_v3_kernel<1, 7, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
-        else if (n_tok == 8 && kFusedGrMaxT >= 8 && gr_r2() > 0) gr_up_v3_kernel<1, 8, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
-        else gr_up_v3_kernel<1, kFusedGrMaxT, false><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
-        const cudaError_t e3 = cudaGetLastError();
-        if (e3 != cudaSuccess) {
-            std::fprintf(stderr, "fused_gr_read_multi v3: %s\n", cudaGetErrorString(e3));
-            std::exit(1);
+        else {
+            const bool exact_ok = (n_tok >= 1 && n_tok <= 6) || (n_tok <= kFusedGrMaxT && r2 > 0);
+            if (!exact_ok || !dispatch_tok_1_8(n_tok, [&](auto k_tag) {
+                    gr_up_v3_kernel<1, decltype(k_tag)::value, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
+                })) {
+                gr_up_v3_kernel<1, kFusedGrMaxT, false><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
+            }
         }
+        check_fgr_launch("fused_gr_read_multi v3");
         return false;   // the v3 read: no q8_1 (the caller quantizes)
     }
 #if defined(STRATA_HIP_GFX906)
@@ -405,30 +393,19 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
         if (fast) gr_up_fast_kernel<<<UPM_BLOCKS, THREADS, 0, st>>>(m);
         else gr_up_multi_kernel<<<UPM_BLOCKS, THREADS, 0, st>>>(m);
-        const cudaError_t e = cudaGetLastError();
-        if (e != cudaSuccess) {
-            std::fprintf(stderr, "fused_gr_read_multi: %s\n", cudaGetErrorString(e));
-            std::exit(1);
-        }
+        check_fgr_launch("fused_gr_read_multi");
         return false;   // the gfx906 STRATA_GR_SPLIT read: no q8_1 (the caller quantizes), like the v3 path above
     }
 #endif
     // the default read (STRATA_GR_V3 unset): v1, or the bitwise-equal v2 / v3 this card's check accepted
     launch_multi(m, gr_variant_for(device), st, stamp_buf, stamp_i0, true, device);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "fused_gr_read_multi: %s\n", cudaGetErrorString(e));
-        std::exit(1);
-    }
+    check_fgr_launch("fused_gr_read_multi");
     return q8;
 }
 
 // The multi read for a window of up to kFusedGrWideT tokens.  Up to kFusedGrMaxT tokens it is the read above untouched
 // (the same kernels, the same bits).  A wider window (9..16 rows: the batch groups of a four-card split) is read in
-// slices of at most kFusedGrMaxT tokens, in order on the stream.  Every token's outputs are strictly its own (no value
-// crosses tokens), so the slices are bitwise the one wide read; the cost is the hyper-connection weights read once per
-// slice.  The STRATA_QFUSE counters belong to token 0: each slice's first token carries them (the kernels zero them
-// again for the next launch); the profile stamps are the first slice's.
+// slices of at most kFusedGrMaxT tokens, in order on the stream.
 void fused_gr_v3_pf(int mask) { g_v3_pf_force = mask; }
 // The bench only: registers, spills, shared memory and resident blocks a multiprocessor of the v3 kernels (T = 4) on the current card, one line each.
 void fused_gr_v3_print_resources() {
@@ -543,22 +520,14 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
         gr_down_kernel<<<DOWN_BLOCKS + 1, THREADS, down_smem, st>>>(a);
         gr_up_kernel<<<UP_BLOCKS, THREADS, 0, st>>>(a);
     }
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "fused_gr_read: %s\n", cudaGetErrorString(e));
-        std::exit(1);
-    }
+    check_fgr_launch("fused_gr_read");
 }
-
 
 namespace {
 
 /// The plain read, split, staged and (for one token) the single-token read on random bf16 weights and random inputs,
 /// 1..8 tokens, with and without the pending write; every output of split and staged compared with the plain read's
-/// bit for bit (and the plain read's with the single-token read's).  `why[v]` gets the first difference of variant
-/// v; false if the check itself could not run.  With `v70` (CUDA, STRATA_GR_V70=1 on a Volta card) the token-split
-/// read also runs under each of the three variants and is compared bit for bit with that variant's default read at
-/// every token count: *v70 = 2 when all agree, 1 when one differs or the check failed (`v70_why`), 0 when not run.
+/// bit for bit (and the plain read's with the single-token read's).
 bool fused_gr_selftest(bool ok_variant[4], std::string why[4], int* v70 = nullptr, std::string* v70_why = nullptr) {
     constexpr int TM = kFusedGrMaxT;
     constexpr int NV = 7;   // sets: 0 = plain, 1 = split, 2 = staged, 3 = single-token, 4..6 = STRATA_GR_V70 under 0..2
@@ -622,7 +591,6 @@ bool fused_gr_selftest(bool ok_variant[4], std::string why[4], int* v70 = nullpt
               cudaMemcpyAsync(d_ip, h_ip.data(), h_ip.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess;
     if (!ok) why[0] = "setting up the check failed";
     std::vector<float> h1, h2;
-    // true when equal; false with the first difference in `w` (or a read-back failure in `ok`)
     auto same = [&](const float* d1, const float* d2, size_t n, const char* what, int T, int apply, std::string& w) {
         h1.resize(n);
         h2.resize(n);
@@ -798,13 +766,12 @@ void fused_gr_check() {
     v70_verdict();
 }
 
-
 namespace {
 __global__ void __launch_bounds__(256, 4) hc_q8_bf16_kernel(const int8_t* __restrict__ q, const float* __restrict__ sc, uint16_t* __restrict__ out,
                                   long long n) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const float v = sc[i / 32] * (float) q[i];
+    const float v = sc[i >> 5] * (float) q[i];
     uint32_t b = __float_as_uint(v);
     b += 0x7fffu + ((b >> 16) & 1u);                  // round to nearest even (the values are finite)
     out[i] = (uint16_t) (b >> 16);
@@ -818,7 +785,3 @@ void hc_q8_to_bf16(const void* codes, const float* scales, uint16_t* out, long l
 
 #include "fused_gr_persist.cuh"
 }  // namespace strata::kernels
-
-
-
-

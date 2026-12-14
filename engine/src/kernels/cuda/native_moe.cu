@@ -1,8 +1,8 @@
 // Arithmetic adapted from the MIT-licensed pinned ggml CUDA
 // moe-weighted-reduction.cu at 3cf03257f219afbe7334045ff7c6a06ac68c627d.
 //
-// PR #19 Wave 3 (W3-02): ROCm 10.2 64-bit kWarpFullMask, gfx1101 Wave32 __launch_bounds__,
-// <= 65536 B/CU LDS static checks, and deduplicated single/multi-token combine dispatch
+// PR #19 Wave 3 (W3-02): gfx1101 Wave32 __launch_bounds__, <= 65536 B/CU LDS
+// static checks, and unified single/multi-token combine dispatch
 // (Delta-KLD = 0, STRATA_HIP_GRAPH=0 safe).
 //
 // MIT License
@@ -41,13 +41,6 @@ namespace {
 constexpr int KU = strata::core::kCompiledGeometry.n_expert_used;   // 10 for Flash-Next: the combine kernels below are written for exactly this many ranks (<= 16: the hit mask is an int)
 static_assert(KU >= 1 && KU <= 16, "native_moe: top-k must be 1..16");
 std::atomic<bool> enabled{false};
-
-// ROCm 6.3+ / 10.2 HIP warp-sync builtins require 64-bit lane masks even on Wave32 (gfx1101).
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
-constexpr unsigned long long kWarpFullMask = 0xffffffffull;
-#else
-constexpr unsigned int kWarpFullMask = 0xffffffffu;
-#endif
 
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_moe RDNA3/RDNA4 path requires Wave32");
@@ -107,15 +100,9 @@ combine(const float* __restrict__ parts, const float* __restrict__ weights,
     // ZADD: a part is 0.0f + hit (the zeroed row plus moe_hit_add of the verify window), rounded as that add
     const float w0 = weights[0];
     float sum = 0.0f;
-    if constexpr (SKIP_ZERO) {
-        if (w0 != 0.0f) {
-            float p0 = parts[col];
-            if (ZADD) p0 = 0.0f + p0;
-            sum = p0 * w0;
-        }
-    } else {
+    if (!SKIP_ZERO || w0 != 0.0f) {
         float p0 = parts[col];
-        if (ZADD) p0 = 0.0f + p0;
+        if constexpr (ZADD) p0 = 0.0f + p0;
         sum = p0 * w0;
     }
     for (int expert = 1; expert < k; ++expert) {
@@ -124,7 +111,7 @@ combine(const float* __restrict__ parts, const float* __restrict__ weights,
             if (w == 0.0f) continue;
         }
         float p = parts[int64_t(expert) * n_embd + col];
-        if (ZADD) p = 0.0f + p;
+        if constexpr (ZADD) p = 0.0f + p;
         sum += p * w;
     }
     if constexpr (GATED) {
@@ -145,11 +132,11 @@ combine(const float* __restrict__ parts, const float* __restrict__ weights,
     output[col] = sum;
 }
 
-template<bool SKIP_ZERO = false>
+template<bool ZADD = false, bool GATED = false, bool SKIP_ZERO = false>
 __global__ void __launch_bounds__(kMoeVec4Threads, kMoeVec4MinBlocks)
 combine_k10_vec4(const float4* __restrict__ parts4, const float* __restrict__ weights,
                  const float4* __restrict__ shared4, float4* __restrict__ output4,
-                 int64_t n4) {
+                 int64_t n4, const float* __restrict__ sg = nullptr) {
     const int64_t tk = blockIdx.y;
     parts4 += tk * KU * n4;
     weights += tk * KU;
@@ -161,7 +148,11 @@ combine_k10_vec4(const float4* __restrict__ parts4, const float* __restrict__ we
     float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (!SKIP_ZERO || w0 != 0.0f) {
         const float4 p0 = parts4[c4];
-        sum = make_float4(p0.x * w0, p0.y * w0, p0.z * w0, p0.w * w0);
+        if constexpr (ZADD) {
+            sum = make_float4((0.0f + p0.x) * w0, (0.0f + p0.y) * w0, (0.0f + p0.z) * w0, (0.0f + p0.w) * w0);
+        } else {
+            sum = make_float4(p0.x * w0, p0.y * w0, p0.z * w0, p0.w * w0);
+        }
     }
 #pragma unroll
     for (int expert = 1; expert < KU; ++expert) {
@@ -173,16 +164,41 @@ combine_k10_vec4(const float4* __restrict__ parts4, const float* __restrict__ we
         // the documented contract spelled out: the first product rounded, then one FMA per expert in order. Left to the
         // compiler's contraction, a build may fuse a different product (gfx1151: the float4 kernel then differed from the
         // scalar one, native_multi_parity)
-        sum.x = fmaf(p.x, w, sum.x);
-        sum.y = fmaf(p.y, w, sum.y);
-        sum.z = fmaf(p.z, w, sum.z);
-        sum.w = fmaf(p.w, w, sum.w);
+        if constexpr (ZADD) {
+            sum.x = fmaf(0.0f + p.x, w, sum.x);
+            sum.y = fmaf(0.0f + p.y, w, sum.y);
+            sum.z = fmaf(0.0f + p.z, w, sum.z);
+            sum.w = fmaf(0.0f + p.w, w, sum.w);
+        } else {
+            sum.x = fmaf(p.x, w, sum.x);
+            sum.y = fmaf(p.y, w, sum.y);
+            sum.z = fmaf(p.z, w, sum.z);
+            sum.w = fmaf(p.w, w, sum.w);
+        }
     }
     const float4 sh = shared4[c4];
-    sum.x += sh.x;
-    sum.y += sh.y;
-    sum.z += sh.z;
-    sum.w += sh.w;
+    if constexpr (GATED) {
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)
+#endif
+        const float g = __fdividef(1.0f, 1.0f + __expf(-sg[tk]));
+#if defined(__HIPCC__)
+        sum.x += sh.x * g;
+        sum.y += sh.y * g;
+        sum.z += sh.z * g;
+        sum.w += sh.w * g;
+#else
+        sum.x += __fmul_rn(sh.x, g);
+        sum.y += __fmul_rn(sh.y, g);
+        sum.z += __fmul_rn(sh.z, g);
+        sum.w += __fmul_rn(sh.w, g);
+#endif
+    } else {
+        sum.x += sh.x;
+        sum.y += sh.y;
+        sum.z += sh.z;
+        sum.w += sh.w;
+    }
     output4[c4] = sum;
 }
 
@@ -200,25 +216,26 @@ combine_k10_vec4_hits(const float4* __restrict__ parts4, const float4* __restric
     if (nh > 0) {
         if (threadIdx.x == 0) hit_mask = 0;
         moe_sync_lds();
-#if defined(__HIP_PLATFORM_AMD__)
-        int local_mask = 0;
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+        unsigned local_mask = 0u;
         for (int h = threadIdx.x; h < nh; h += blockDim.x) {
             const int r = dst[h];
             if (r >= 0 && (static_cast<unsigned>(r) / static_cast<unsigned>(KU)) == static_cast<unsigned>(tk)) {
-                local_mask |= (1 << (static_cast<unsigned>(r) % static_cast<unsigned>(KU)));
+                local_mask |= (1u << (static_cast<unsigned>(r) % static_cast<unsigned>(KU)));
             }
         }
-        local_mask |= __builtin_amdgcn_permlanex16(local_mask, local_mask, 0x76543210u, 0xfedcba98u, false, false);
-        local_mask |= __builtin_amdgcn_mov_dpp(local_mask, 0x168, 0xF, 0xF, false);
-        local_mask |= __builtin_amdgcn_mov_dpp(local_mask, 0x164, 0xF, 0xF, false);
-        local_mask |= __builtin_amdgcn_mov_dpp(local_mask, 0x162, 0xF, 0xF, false);
-        local_mask |= __builtin_amdgcn_mov_dpp(local_mask, 0x161, 0xF, 0xF, false);
-        if ((threadIdx.x & 31) == 0 && local_mask != 0) atomicOr(&hit_mask, local_mask);
+        int lm = static_cast<int>(local_mask);
+        lm |= __builtin_amdgcn_permlanex16(lm, lm, 0x76543210u, 0xfedcba98u, false, false);
+        lm |= __builtin_amdgcn_mov_dpp(lm, 0x168, 0xF, 0xF, false);
+        lm |= __builtin_amdgcn_mov_dpp(lm, 0x164, 0xF, 0xF, false);
+        lm |= __builtin_amdgcn_mov_dpp(lm, 0x162, 0xF, 0xF, false);
+        lm |= __builtin_amdgcn_mov_dpp(lm, 0x161, 0xF, 0xF, false);
+        if ((threadIdx.x & 31) == 0 && lm != 0) atomicOr(&hit_mask, lm);
 #else
         for (int h = threadIdx.x; h < nh; h += blockDim.x) {
             const int r = dst[h];
             if (r >= 0 && (static_cast<unsigned>(r) / static_cast<unsigned>(KU)) == static_cast<unsigned>(tk)) {
-                atomicOr(&hit_mask, 1 << (static_cast<unsigned>(r) % static_cast<unsigned>(KU)));
+                atomicOr(&hit_mask, static_cast<int>(1u << (static_cast<unsigned>(r) % static_cast<unsigned>(KU))));
             }
         }
 #endif
@@ -254,55 +271,6 @@ combine_k10_vec4_hits(const float4* __restrict__ parts4, const float4* __restric
     output4[c4] = sum;
 }
 
-#if defined(__HIP_PLATFORM_AMD__)
-template<bool GATED = false, bool SKIP_ZERO = false>
-__global__ void __launch_bounds__(kMoeVec4Threads, kMoeVec4MinBlocks)
-combine_k10_vec4_zadd(const float4* __restrict__ parts4, const float* __restrict__ weights,
-                      const float4* __restrict__ shared4, float4* __restrict__ output4,
-                      int64_t n4, const float* __restrict__ sg = nullptr) {
-    const int64_t tk = blockIdx.y;
-    parts4 += tk * KU * n4;
-    weights += tk * KU;
-    shared4 += tk * n4;
-    output4 += tk * n4;
-    const int64_t c4 = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (c4 >= n4) return;
-    const float w0 = __ldg(weights + 0);
-    float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if (!SKIP_ZERO || w0 != 0.0f) {
-        const float4 p0 = parts4[c4];
-        sum = make_float4((0.0f + p0.x) * w0, (0.0f + p0.y) * w0, (0.0f + p0.z) * w0, (0.0f + p0.w) * w0);
-    }
-#pragma unroll
-    for (int expert = 1; expert < KU; ++expert) {
-        const float w = __ldg(weights + expert);
-        if constexpr (SKIP_ZERO) {
-            if (w == 0.0f) continue;
-        }
-        const float4 p = parts4[int64_t(expert) * n4 + c4];
-        sum.x = fmaf(0.0f + p.x, w, sum.x);
-        sum.y = fmaf(0.0f + p.y, w, sum.y);
-        sum.z = fmaf(0.0f + p.z, w, sum.z);
-        sum.w = fmaf(0.0f + p.w, w, sum.w);
-    }
-    const float4 sh = shared4[c4];
-    if constexpr (GATED) {
-#pragma clang fp contract(off)
-        const float g = __fdividef(1.0f, 1.0f + __expf(-sg[tk]));
-        sum.x += sh.x * g;
-        sum.y += sh.y * g;
-        sum.z += sh.z * g;
-        sum.w += sh.w * g;
-    } else {
-        sum.x += sh.x;
-        sum.y += sh.y;
-        sum.z += sh.z;
-        sum.w += sh.w;
-    }
-    output4[c4] = sum;
-}
-#endif
-
 bool valid_span(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
     return p && address % alignof(float) == 0 && bytes <= UINTPTR_MAX - address;
@@ -312,30 +280,37 @@ bool overlap(const void* a, size_t an, const void* b, size_t bn) {
     return ap < bp + bn && bp < ap + an;
 }
 
-void launch_moe_combine_dispatch(const float* parts, const float* weights, const float* shared,
-                                 float* output, int64_t n_embd, int64_t k, int n_tok, void* stream) {
+template<bool ZADD, bool GATED>
+void launch_moe_combine_impl(const float* parts, const float* weights, const float* shared,
+                             float* output, int64_t n_embd, int64_t k, int n_tok, void* stream,
+                             const float* shared_gate = nullptr) {
     const bool skip_zero = decoupled_skip_zero_enabled();
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
-    if (is_vec4_combine_eligible(parts, shared, output, n_embd, k)) {
+#if defined(__HIP_PLATFORM_AMD__)
+    constexpr bool kAllowVec4 = true;
+#else
+    constexpr bool kAllowVec4 = !ZADD;
+#endif
+    if (kAllowVec4 && is_vec4_combine_eligible(parts, shared, output, n_embd, k)) {
         const int64_t n4 = n_embd >> 2;
         const dim3 grid(unsigned((n4 + kMoeVec4Threads - 1) / kMoeVec4Threads), unsigned(n_tok));
         if (skip_zero) {
-            combine_k10_vec4<true><<<grid, kMoeVec4Threads, 0, cs>>>(
+            combine_k10_vec4<ZADD, GATED, true><<<grid, kMoeVec4Threads, 0, cs>>>(
                 reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
-                reinterpret_cast<float4*>(output), n4);
+                reinterpret_cast<float4*>(output), n4, shared_gate);
         } else {
-            combine_k10_vec4<false><<<grid, kMoeVec4Threads, 0, cs>>>(
+            combine_k10_vec4<ZADD, GATED, false><<<grid, kMoeVec4Threads, 0, cs>>>(
                 reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
-                reinterpret_cast<float4*>(output), n4);
+                reinterpret_cast<float4*>(output), n4, shared_gate);
         }
     } else {
         const dim3 grid(unsigned((n_embd + kMoeScalarThreads - 1) / kMoeScalarThreads), unsigned(n_tok));
         if (skip_zero) {
-            combine<false, false, true><<<grid, kMoeScalarThreads, 0, cs>>>(
-                parts, weights, shared, output, n_embd, int(k));
+            combine<ZADD, GATED, true><<<grid, kMoeScalarThreads, 0, cs>>>(
+                parts, weights, shared, output, n_embd, int(k), shared_gate);
         } else {
-            combine<false, false, false><<<grid, kMoeScalarThreads, 0, cs>>>(
-                parts, weights, shared, output, n_embd, int(k));
+            combine<ZADD, GATED, false><<<grid, kMoeScalarThreads, 0, cs>>>(
+                parts, weights, shared, output, n_embd, int(k), shared_gate);
         }
     }
     check_moe_launch();
@@ -357,7 +332,7 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
             || overlap(output, row_bytes, weights, weight_bytes)
             || (shared && overlap(output, row_bytes, shared, row_bytes)))
         throw std::invalid_argument("native MoE combine requires aligned spans and disjoint output");
-    launch_moe_combine_dispatch(parts, weights, shared, output, n_embd, k, 1, stream);
+    launch_moe_combine_impl<false, false>(parts, weights, shared, output, n_embd, k, 1, stream);
 }
 
 bool native_moe_combine_hits_supported(const float* parts, const float* shared, const float* output, int64_t n_embd, int64_t k, int n_tok) {
@@ -381,7 +356,7 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
                               int64_t n_embd, int64_t k, int n_tok, void* stream) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
         throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..15 experts, tokens");
-    launch_moe_combine_dispatch(parts, weights, shared, output, n_embd, k, n_tok, stream);
+    launch_moe_combine_impl<false, false>(parts, weights, shared, output, n_embd, k, n_tok, stream);
 }
 
 void native_moe_combine_multi_hits_gated(const float* hits, const float* weights, const float* shared,
@@ -389,67 +364,13 @@ void native_moe_combine_multi_hits_gated(const float* hits, const float* weights
                                          void* stream) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 || !shared || !shared_gate)
         throw std::invalid_argument("native MoE combine (hits, gated) requires a stream, width, 1..15 experts, tokens");
-    cudaStream_t cs = static_cast<cudaStream_t>(stream);
-    const bool skip_zero = decoupled_skip_zero_enabled();
-#if defined(__HIP_PLATFORM_AMD__)
-    if (is_vec4_combine_eligible(hits, shared, output, n_embd, k)) {
-        const int64_t n4 = n_embd >> 2;
-        const dim3 grid(unsigned((n4 + kMoeVec4Threads - 1) / kMoeVec4Threads), unsigned(n_tok));
-        if (skip_zero) {
-            combine_k10_vec4_zadd<true, true><<<grid, kMoeVec4Threads, 0, cs>>>(
-                reinterpret_cast<const float4*>(hits), weights, reinterpret_cast<const float4*>(shared),
-                reinterpret_cast<float4*>(output), n4, shared_gate);
-        } else {
-            combine_k10_vec4_zadd<true, false><<<grid, kMoeVec4Threads, 0, cs>>>(
-                reinterpret_cast<const float4*>(hits), weights, reinterpret_cast<const float4*>(shared),
-                reinterpret_cast<float4*>(output), n4, shared_gate);
-        }
-        check_moe_launch();
-        return;
-    }
-#endif
-    const dim3 grid(unsigned((n_embd + kMoeScalarThreads - 1) / kMoeScalarThreads), unsigned(n_tok));
-    if (skip_zero) {
-        combine<true, true, true><<<grid, kMoeScalarThreads, 0, cs>>>(
-            hits, weights, shared, output, n_embd, int(k), shared_gate);
-    } else {
-        combine<true, true, false><<<grid, kMoeScalarThreads, 0, cs>>>(
-            hits, weights, shared, output, n_embd, int(k), shared_gate);
-    }
-    check_moe_launch();
+    launch_moe_combine_impl<true, true>(hits, weights, shared, output, n_embd, k, n_tok, stream, shared_gate);
 }
 
 void native_moe_combine_multi_hits(const float* hits, const float* weights, const float* shared, float* output,
                                    int64_t n_embd, int64_t k, int n_tok, void* stream) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
         throw std::invalid_argument("native MoE combine (hits) requires a stream, width, 1..15 experts, tokens");
-    cudaStream_t cs = static_cast<cudaStream_t>(stream);
-    const bool skip_zero = decoupled_skip_zero_enabled();
-#if defined(__HIP_PLATFORM_AMD__)
-    if (is_vec4_combine_eligible(hits, shared, output, n_embd, k)) {
-        const int64_t n4 = n_embd >> 2;
-        const dim3 grid(unsigned((n4 + kMoeVec4Threads - 1) / kMoeVec4Threads), unsigned(n_tok));
-        if (skip_zero) {
-            combine_k10_vec4_zadd<false, true><<<grid, kMoeVec4Threads, 0, cs>>>(
-                reinterpret_cast<const float4*>(hits), weights, reinterpret_cast<const float4*>(shared),
-                reinterpret_cast<float4*>(output), n4);
-        } else {
-            combine_k10_vec4_zadd<false, false><<<grid, kMoeVec4Threads, 0, cs>>>(
-                reinterpret_cast<const float4*>(hits), weights, reinterpret_cast<const float4*>(shared),
-                reinterpret_cast<float4*>(output), n4);
-        }
-        check_moe_launch();
-        return;
-    }
-#endif
-    const dim3 grid(unsigned((n_embd + kMoeScalarThreads - 1) / kMoeScalarThreads), unsigned(n_tok));
-    if (skip_zero) {
-        combine<true, false, true><<<grid, kMoeScalarThreads, 0, cs>>>(
-            hits, weights, shared, output, n_embd, int(k));
-    } else {
-        combine<true, false, false><<<grid, kMoeScalarThreads, 0, cs>>>(
-            hits, weights, shared, output, n_embd, int(k));
-    }
-    check_moe_launch();
+    launch_moe_combine_impl<true, false>(hits, weights, shared, output, n_embd, k, n_tok, stream);
 }
 }  // namespace strata::kernels

@@ -63,6 +63,18 @@ PLATFORM_WIN11 = "win11"
 PLATFORM_LINUX_ROCM = "linux_rocm"
 PLATFORM_UNKNOWN = "unknown"
 
+_PLATFORM_LABELS: Dict[str, str] = {
+    PLATFORM_WIN11: "Win11 (WDDM)",
+    PLATFORM_LINUX_ROCM: "Linux (Native ROCm)",
+}
+
+_HTML_KLD_CLS: Dict[str, str] = {
+    GRADE_GOLD: "badge-gold",
+    GRADE_SILVER: "badge-silver",
+    GRADE_REJECT: "badge-reject",
+    GRADE_SKIPPED: "badge-muted",
+}
+
 
 # ---------------------------------------------------------------------------
 # Normalized Run Model
@@ -154,6 +166,17 @@ class OsComparisonDelta:
 # ---------------------------------------------------------------------------
 
 
+def _mapping(obj: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+    val = obj.get(key)
+    return val if isinstance(val, Mapping) else {}
+
+
+def _as_str_tuple(val: Any) -> Tuple[str, ...]:
+    if isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
+        return tuple(str(x) for x in val)
+    return ()
+
+
 def _as_float(val: Any, default: Optional[float] = None) -> Optional[float]:
     if val is None or val == "" or isinstance(val, bool):
         return default
@@ -171,6 +194,12 @@ def _as_int(val: Any, default: int = 0) -> int:
         return int(val)
     except (TypeError, ValueError, OverflowError):
         return default
+
+
+def _finite_diff(a: Optional[float], b: Optional[float], digits: int) -> Optional[float]:
+    if a is None or b is None or not (math.isfinite(a) and math.isfinite(b)):
+        return None
+    return round(a - b, digits)
 
 
 def classify_kld_grade(
@@ -202,16 +231,15 @@ def normalize_platform(raw_hint: Optional[str], data: Mapping[str, Any], source_
     for key in ("platform", "os", "runtime_os", "target_os"):
         if data.get(key):
             candidates.append(str(data[key]))
-    env = data.get("environment")
-    if isinstance(env, Mapping):
-        for key in ("os", "platform", "runtime"):
-            if env.get(key):
-                candidates.append(str(env[key]))
-    wddm = data.get("wddm_compliance")
-    if isinstance(wddm, Mapping) and wddm.get("probe_source"):
+    env = _mapping(data, "environment")
+    for key in ("os", "platform", "runtime"):
+        if env.get(key):
+            candidates.append(str(env[key]))
+    wddm = _mapping(data, "wddm_compliance")
+    if wddm.get("probe_source"):
         candidates.append(str(wddm["probe_source"]))
-    power = data.get("power_telemetry")
-    if isinstance(power, Mapping) and power.get("source"):
+    power = _mapping(data, "power_telemetry")
+    if power.get("source"):
         candidates.append(str(power["source"]))
     candidates.append(source_path)
 
@@ -225,12 +253,11 @@ def normalize_platform(raw_hint: Optional[str], data: Mapping[str, Any], source_
 
 
 def _extract_kld_max(kld_gate: Mapping[str, Any]) -> Optional[float]:
-    summary = kld_gate.get("summary")
-    if isinstance(summary, Mapping):
-        for key in ("kl_max", "worst_kl_max", "max_kl"):
-            v = _as_float(summary.get(key))
-            if v is not None:
-                return v
+    summary = _mapping(kld_gate, "summary")
+    for key in ("kl_max", "worst_kl_max", "max_kl"):
+        v = _as_float(summary.get(key))
+        if v is not None:
+            return v
     arms = kld_gate.get("arms")
     if isinstance(arms, Sequence) and not isinstance(arms, (str, bytes)):
         arm_vals: List[float] = []
@@ -248,25 +275,23 @@ def _extract_kld_max(kld_gate: Mapping[str, Any]) -> Optional[float]:
 
 
 def _extract_ddr5_bw_gb_s(data: Mapping[str, Any]) -> Optional[float]:
-    roofline = data.get("roofline")
-    if isinstance(roofline, Mapping):
-        for section_key in ("ddr5", "ram", "offload", "decode"):
-            sec = roofline.get(section_key)
-            if isinstance(sec, Mapping):
-                for k in ("ddr5_achieved_bw_gb_s", "ddr5_bw_gb_s", "ram_bw_gb_s", "offload_bw_gb_s"):
-                    v = _as_float(sec.get(k))
-                    if v is not None:
-                        return v
-                if section_key in ("ddr5", "ram", "offload"):
-                    v = _as_float(sec.get("achieved_bw_gb_s"))
-                    if v is not None:
-                        return v
-    meas = data.get("measurement")
-    if isinstance(meas, Mapping):
-        for k in ("ddr5_bw_gb_s", "ram_bw_gb_s", "offload_bw_gb_s"):
-            v = _as_float(meas.get(k))
+    roofline = _mapping(data, "roofline")
+    for section_key in ("ddr5", "ram", "offload", "decode"):
+        sec = _mapping(roofline, section_key)
+        if not sec:
+            continue
+        keys = ("ddr5_achieved_bw_gb_s", "ddr5_bw_gb_s", "ram_bw_gb_s", "offload_bw_gb_s")
+        if section_key != "decode":
+            keys = (*keys, "achieved_bw_gb_s")
+        for k in keys:
+            v = _as_float(sec.get(k))
             if v is not None:
                 return v
+    meas = _mapping(data, "measurement")
+    for k in ("ddr5_bw_gb_s", "ram_bw_gb_s", "offload_bw_gb_s"):
+        v = _as_float(meas.get(k))
+        if v is not None:
+            return v
     return None
 
 
@@ -278,22 +303,22 @@ def parse_day0_report(
     baseline_name: str = DEFAULT_BASELINE_NAME,
 ) -> NormalizedRun:
     """Parse a Day-0 harness JSON dictionary into a NormalizedRun."""
-    verdict = data.get("verdict") if isinstance(data.get("verdict"), Mapping) else {}
-    model = data.get("model") if isinstance(data.get("model"), Mapping) else {}
-    meas = data.get("measurement") if isinstance(data.get("measurement"), Mapping) else {}
-    kld = data.get("kld_gate") if isinstance(data.get("kld_gate"), Mapping) else {}
-    roof = data.get("roofline") if isinstance(data.get("roofline"), Mapping) else {}
-    roof_dec = roof.get("decode") if isinstance(roof.get("decode"), Mapping) else {}
-    roof_pf = roof.get("prefill") if isinstance(roof.get("prefill"), Mapping) else {}
-    roof_wk = roof.get("model_workload") if isinstance(roof.get("model_workload"), Mapping) else {}
-    power = data.get("power_telemetry") if isinstance(data.get("power_telemetry"), Mapping) else {}
-    peff = power.get("efficiency") if isinstance(power.get("efficiency"), Mapping) else {}
-    wddm = data.get("wddm_compliance") if isinstance(data.get("wddm_compliance"), Mapping) else {}
-    wobs = wddm.get("observed") if isinstance(wddm.get("observed"), Mapping) else {}
-    wlim = wddm.get("limits") if isinstance(wddm.get("limits"), Mapping) else {}
-    wchk = wddm.get("checks") if isinstance(wddm.get("checks"), Mapping) else {}
+    verdict = _mapping(data, "verdict")
+    model = _mapping(data, "model")
+    meas = _mapping(data, "measurement")
+    kld = _mapping(data, "kld_gate")
+    roof = _mapping(data, "roofline")
+    roof_dec = _mapping(roof, "decode")
+    roof_pf = _mapping(roof, "prefill")
+    roof_wk = _mapping(roof, "model_workload")
+    power = _mapping(data, "power_telemetry")
+    peff = _mapping(power, "efficiency")
+    wddm = _mapping(data, "wddm_compliance")
+    wobs = _mapping(wddm, "observed")
+    wlim = _mapping(wddm, "limits")
+    wchk = _mapping(wddm, "checks")
 
-    thresholds = kld.get("thresholds") if isinstance(kld.get("thresholds"), Mapping) else {}
+    thresholds = _mapping(kld, "thresholds")
     raw_gold = _as_float(thresholds.get("gold_max_kl"))
     gold_max = raw_gold if (raw_gold is not None and raw_gold >= 0.0) else KLD_GOLD_MAX
     raw_silver = _as_float(thresholds.get("silver_max_kl"))
@@ -301,10 +326,7 @@ def parse_day0_report(
     kl_max = _extract_kld_max(kld)
     raw_kld_grade = str(kld.get("grade") or verdict.get("kld_grade") or GRADE_SKIPPED)
     kld_grade = classify_kld_grade(
-        kl_max,
-        gold_max=gold_max,
-        silver_max=silver_max,
-        fallback_grade=raw_kld_grade,
+        kl_max, gold_max=gold_max, silver_max=silver_max, fallback_grade=raw_kld_grade
     )
     kld_gate_passed = bool(kld.get("gate_passed", kld_grade != GRADE_REJECT))
     kld_status = str(kld.get("status") or ("SKIPPED" if kld_grade == GRADE_SKIPPED else "EVALUATED"))
@@ -314,29 +336,24 @@ def parse_day0_report(
     prefill_tok_s = _as_float(roof_pf.get("measured_tok_s"), _as_float(meas.get("prefill_tok_s"), 0.0)) or 0.0
 
     vram_bw = _as_float(roof_dec.get("achieved_bw_gb_s"), 0.0) or 0.0
-    vram_peak_pct = (vram_bw / RX7800XT_VRAM_PEAK_GB_S) * 100.0
-    vram_sust_pct = (vram_bw / RX7800XT_VRAM_SUSTAINED_GB_S) * 100.0
-
     ddr5_bw = _extract_ddr5_bw_gb_s(data)
     ddr5_pct = ((ddr5_bw / DDR5_5600_PEAK_GB_S) * 100.0) if ddr5_bw is not None else None
-
     wmma_tflops = _as_float(roof_pf.get("achieved_tflops"), 0.0) or 0.0
-    wmma_peak_pct = (wmma_tflops / RX7800XT_FP16_WMMA_PEAK_TFLOPS) * 100.0
-    wmma_212w_pct = (wmma_tflops / RX7800XT_FP16_WMMA_212W_TFLOPS) * 100.0
 
     # WDDM & 0-SSD compliance
-    max_vram_gib = _as_float(wlim.get("max_vram_gib"), WIN11_MAX_VRAM_GIB) or WIN11_MAX_VRAM_GIB
-    max_ram_gib = _as_float(wlim.get("max_ram_gib"), WIN11_MAX_RAM_GIB) or WIN11_MAX_RAM_GIB
+    raw_max_vram = _as_float(wlim.get("max_vram_gib"))
+    max_vram_gib = raw_max_vram if (raw_max_vram is not None and raw_max_vram > 0.0) else WIN11_MAX_VRAM_GIB
+    raw_max_ram = _as_float(wlim.get("max_ram_gib"))
+    max_ram_gib = raw_max_ram if (raw_max_ram is not None and raw_max_ram > 0.0) else WIN11_MAX_RAM_GIB
+
     peak_vram_gib = _as_float(wobs.get("peak_vram_gib"))
     if peak_vram_gib is None:
         v_mib = _as_float(wobs.get("peak_vram_mib"), _as_float(meas.get("peak_vram_mib")))
-        if v_mib is not None:
-            peak_vram_gib = v_mib / 1024.0
+        peak_vram_gib = v_mib / 1024.0 if v_mib is not None else None
     peak_ram_gib = _as_float(wobs.get("peak_ram_gib"))
     if peak_ram_gib is None:
         r_mib = _as_float(wobs.get("peak_ram_mib"), _as_float(meas.get("peak_ram_mib")))
-        if r_mib is not None:
-            peak_ram_gib = r_mib / 1024.0
+        peak_ram_gib = r_mib / 1024.0 if r_mib is not None else None
 
     shared_spill = _as_float(wobs.get("shared_vram_spill_mib"), 0.0) or 0.0
     ssd_read = _as_float(wobs.get("ssd_read_mb_decode"), 0.0) or 0.0
@@ -357,26 +374,20 @@ def parse_day0_report(
     ram_ok = peak_ram_gib is None or peak_ram_gib <= max_ram_gib + 1e-6
     wddm_passed = bool(wddm.get("passed", zero_ssd_ok and vram_ok and ram_ok))
 
-    violations = tuple(str(x) for x in (wddm.get("violations") or ()))
-    failure_reasons = tuple(str(x) for x in (verdict.get("failure_reasons") or ()))
-
-    platform = normalize_platform(platform_override, data, source_path)
-    model_name = str(model.get("name") or roof_wk.get("name") or Path(source_path).stem)
-    ctx_len = _as_int(model.get("ctx_len", roof_wk.get("ctx_len")), 0)
-    run_id = str(data.get("run_id") or f"{Path(source_path).stem}")
-    resolved_baseline = str(data.get("kld_baseline") or kld.get("baseline_name") or baseline_name)
+    stem = Path(source_path).stem
+    raw_yen = _as_float(power.get("yen_per_kwh"))
 
     return NormalizedRun(
-        run_id=run_id,
+        run_id=str(data.get("run_id") or stem),
         source_path=source_path,
-        platform=platform,
+        platform=normalize_platform(platform_override, data, source_path),
         generated_at=str(data.get("generated_at") or ""),
-        model_name=model_name,
+        model_name=str(model.get("name") or roof_wk.get("name") or stem),
         model_arch=str(model.get("arch") or roof_wk.get("arch") or "generic"),
-        ctx_len=ctx_len,
+        ctx_len=_as_int(model.get("ctx_len", roof_wk.get("ctx_len")), 0),
         weight_bpw=_as_float(model.get("weight_bpw"), 0.0) or 0.0,
         active_params_b=_as_float(model.get("active_params_b"), 0.0) or 0.0,
-        baseline_name=resolved_baseline,
+        baseline_name=str(data.get("kld_baseline") or kld.get("baseline_name") or baseline_name),
         verdict_status=str(verdict.get("status") or ("PASS_GOLD" if kld_gate_passed and wddm_passed else "FAIL")),
         gate_passed=bool(verdict.get("gate_passed", kld_gate_passed and wddm_passed)),
         kld_status=kld_status,
@@ -388,15 +399,15 @@ def parse_day0_report(
         decode_tok_s=decode_tok_s,
         prefill_tok_s=prefill_tok_s,
         vram_achieved_bw_gb_s=round(vram_bw, 2),
-        vram_peak_util_pct=round(vram_peak_pct, 2),
-        vram_sustained_util_pct=round(vram_sust_pct, 2),
+        vram_peak_util_pct=round((vram_bw / RX7800XT_VRAM_PEAK_GB_S) * 100.0, 2),
+        vram_sustained_util_pct=round((vram_bw / RX7800XT_VRAM_SUSTAINED_GB_S) * 100.0, 2),
         ddr5_achieved_bw_gb_s=round(ddr5_bw, 2) if ddr5_bw is not None else None,
         ddr5_peak_util_pct=round(ddr5_pct, 2) if ddr5_pct is not None else None,
         wmma_achieved_tflops=round(wmma_tflops, 2),
-        wmma_peak_util_pct=round(wmma_peak_pct, 2),
-        wmma_212w_util_pct=round(wmma_212w_pct, 2),
+        wmma_peak_util_pct=round((wmma_tflops / RX7800XT_FP16_WMMA_PEAK_TFLOPS) * 100.0, 2),
+        wmma_212w_util_pct=round((wmma_tflops / RX7800XT_FP16_WMMA_212W_TFLOPS) * 100.0, 2),
         decode_regime=str(roof_wk.get("decode_regime") or "memory_bandwidth_bound"),
-        yen_per_kwh=raw_yen if (raw_yen := _as_float(power.get("yen_per_kwh"))) is not None and raw_yen >= 0.0 else 31.0,
+        yen_per_kwh=raw_yen if (raw_yen is not None and raw_yen >= 0.0) else 31.0,
         gpu_tok_per_j=_as_float(peff.get("gpu_tok_per_j"), 0.0) or 0.0,
         sys_ac_tok_per_j=_as_float(peff.get("sys_ac_tok_per_j"), 0.0) or 0.0,
         gpu_yen_per_1m_out=_as_float(peff.get("gpu_yen_per_1m_out_tok"), 0.0) or 0.0,
@@ -411,8 +422,8 @@ def parse_day0_report(
         ssd_read_mb_decode=round(ssd_read, 3),
         hard_page_faults=hard_faults,
         pagefile_delta_pct=round(pf_delta, 3) if pf_delta is not None else None,
-        violations=violations,
-        failure_reasons=failure_reasons,
+        violations=_as_str_tuple(wddm.get("violations")),
+        failure_reasons=_as_str_tuple(verdict.get("failure_reasons")),
     )
 
 
@@ -424,38 +435,34 @@ def load_day0_json_file(
 ) -> List[NormalizedRun]:
     """Load one Day-0 harness JSON file (single dict or list/bundle of runs)."""
     raw = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
+    items: Optional[List[Any]] = None
     if isinstance(raw, Mapping):
         if isinstance(raw.get("runs"), list):
+            items = raw["runs"]
+        else:
             return [
                 parse_day0_report(
-                    item,
-                    source_path=f"{path.name}#{idx}",
+                    raw,
+                    source_path=path.name,
                     platform_override=platform_override,
                     baseline_name=baseline_name,
                 )
-                for idx, item in enumerate(raw["runs"])
-                if isinstance(item, Mapping)
             ]
-        return [
-            parse_day0_report(
-                raw,
-                source_path=path.name,
-                platform_override=platform_override,
-                baseline_name=baseline_name,
-            )
-        ]
-    if isinstance(raw, list):
-        return [
-            parse_day0_report(
-                item,
-                source_path=f"{path.name}#{idx}",
-                platform_override=platform_override,
-                baseline_name=baseline_name,
-            )
-            for idx, item in enumerate(raw)
-            if isinstance(item, Mapping)
-        ]
-    raise ValueError(f"Unsupported JSON root in {path}: expected object or array")
+    elif isinstance(raw, list):
+        items = raw
+
+    if items is None:
+        raise ValueError(f"Unsupported JSON root in {path}: expected object or array")
+    return [
+        parse_day0_report(
+            item,
+            source_path=f"{path.name}#{idx}",
+            platform_override=platform_override,
+            baseline_name=baseline_name,
+        )
+        for idx, item in enumerate(items)
+        if isinstance(item, Mapping)
+    ]
 
 
 def compute_os_deltas(runs: Sequence[NormalizedRun]) -> List[OsComparisonDelta]:
@@ -464,41 +471,21 @@ def compute_os_deltas(runs: Sequence[NormalizedRun]) -> List[OsComparisonDelta]:
     lin_map: Dict[Tuple[str, int], NormalizedRun] = {}
     for run in runs:
         key = (run.model_name, run.ctx_len)
-        if run.platform == PLATFORM_WIN11 and key not in win_map:
-            win_map[key] = run
-        elif run.platform == PLATFORM_LINUX_ROCM and key not in lin_map:
-            lin_map[key] = run
+        if run.platform == PLATFORM_WIN11:
+            win_map.setdefault(key, run)
+        elif run.platform == PLATFORM_LINUX_ROCM:
+            lin_map.setdefault(key, run)
 
     deltas: List[OsComparisonDelta] = []
-    for key in sorted(set(win_map.keys()) & set(lin_map.keys())):
+    for key in sorted(win_map.keys() & lin_map.keys()):
         w = win_map[key]
         l = lin_map[key]
         dec_ok = math.isfinite(l.decode_tok_s) and math.isfinite(w.decode_tok_s)
         dec_delta = (l.decode_tok_s - w.decode_tok_s) if dec_ok else 0.0
-        dec_pct = ((dec_delta / w.decode_tok_s) * 100.0) if (dec_ok and w.decode_tok_s > 0) else None
+        dec_pct = ((dec_delta / w.decode_tok_s) * 100.0) if (dec_ok and w.decode_tok_s > 0.0) else None
         pf_ok = math.isfinite(l.prefill_tok_s) and math.isfinite(w.prefill_tok_s)
         pf_delta = (l.prefill_tok_s - w.prefill_tok_s) if pf_ok else 0.0
-        pf_pct = ((pf_delta / w.prefill_tok_s) * 100.0) if (pf_ok and w.prefill_tok_s > 0) else None
-        vram_delta = (
-            round(l.peak_vram_gib - w.peak_vram_gib, 3)
-            if (
-                l.peak_vram_gib is not None
-                and w.peak_vram_gib is not None
-                and math.isfinite(l.peak_vram_gib)
-                and math.isfinite(w.peak_vram_gib)
-            )
-            else None
-        )
-        kld_delta = (
-            round(l.kld_max - w.kld_max, 6)
-            if (
-                l.kld_max is not None
-                and w.kld_max is not None
-                and math.isfinite(l.kld_max)
-                and math.isfinite(w.kld_max)
-            )
-            else None
-        )
+        pf_pct = ((pf_delta / w.prefill_tok_s) * 100.0) if (pf_ok and w.prefill_tok_s > 0.0) else None
         deltas.append(
             OsComparisonDelta(
                 model_name=key[0],
@@ -509,12 +496,12 @@ def compute_os_deltas(runs: Sequence[NormalizedRun]) -> List[OsComparisonDelta]:
                 decode_delta_pct=round(dec_pct, 2) if dec_pct is not None else None,
                 prefill_delta_tok_s=round(pf_delta, 2),
                 prefill_delta_pct=round(pf_pct, 2) if pf_pct is not None else None,
-                vram_bw_delta_gb_s=round(l.vram_achieved_bw_gb_s - w.vram_achieved_bw_gb_s, 2) if (math.isfinite(l.vram_achieved_bw_gb_s) and math.isfinite(w.vram_achieved_bw_gb_s)) else 0.0,
-                vram_bw_util_delta_pct=round(l.vram_peak_util_pct - w.vram_peak_util_pct, 2) if (math.isfinite(l.vram_peak_util_pct) and math.isfinite(w.vram_peak_util_pct)) else 0.0,
-                peak_vram_delta_gib=vram_delta,
-                sys_tok_per_j_delta=round(l.sys_ac_tok_per_j - w.sys_ac_tok_per_j, 4) if (math.isfinite(l.sys_ac_tok_per_j) and math.isfinite(w.sys_ac_tok_per_j)) else 0.0,
-                sys_yen_per_1m_delta=round(l.sys_ac_yen_per_1m_out - w.sys_ac_yen_per_1m_out, 2) if (math.isfinite(l.sys_ac_yen_per_1m_out) and math.isfinite(w.sys_ac_yen_per_1m_out)) else 0.0,
-                kld_max_delta=kld_delta,
+                vram_bw_delta_gb_s=_finite_diff(l.vram_achieved_bw_gb_s, w.vram_achieved_bw_gb_s, 2) or 0.0,
+                vram_bw_util_delta_pct=_finite_diff(l.vram_peak_util_pct, w.vram_peak_util_pct, 2) or 0.0,
+                peak_vram_delta_gib=_finite_diff(l.peak_vram_gib, w.peak_vram_gib, 3),
+                sys_tok_per_j_delta=_finite_diff(l.sys_ac_tok_per_j, w.sys_ac_tok_per_j, 4) or 0.0,
+                sys_yen_per_1m_delta=_finite_diff(l.sys_ac_yen_per_1m_out, w.sys_ac_yen_per_1m_out, 2) or 0.0,
+                kld_max_delta=_finite_diff(l.kld_max, w.kld_max, 6),
             )
         )
     return deltas
@@ -547,11 +534,28 @@ def _kld_md_badge(run: NormalizedRun) -> str:
 
 
 def _platform_label(platform: str) -> str:
-    if platform == PLATFORM_WIN11:
-        return "Win11 (WDDM)"
-    if platform == PLATFORM_LINUX_ROCM:
-        return "Linux (Native ROCm)"
-    return "Unspecified"
+    return _PLATFORM_LABELS.get(platform, "Unspecified")
+
+
+def _summarize_runs(
+    runs: Sequence[NormalizedRun],
+) -> Tuple[int, int, int, int, int, List[Tuple[str, str]]]:
+    n_pass = n_gold = n_silver = n_reject = n_zero_ssd = 0
+    all_failures: List[Tuple[str, str]] = []
+    for r in runs:
+        if r.gate_passed:
+            n_pass += 1
+        if r.kld_grade == GRADE_GOLD:
+            n_gold += 1
+        elif r.kld_grade == GRADE_SILVER:
+            n_silver += 1
+        elif r.kld_grade == GRADE_REJECT:
+            n_reject += 1
+        if r.zero_ssd_passed and r.wddm_passed:
+            n_zero_ssd += 1
+        for reason in (r.failure_reasons or r.violations):
+            all_failures.append((r.run_id, reason))
+    return n_pass, n_gold, n_silver, n_reject, n_zero_ssd, all_failures
 
 
 # ---------------------------------------------------------------------------
@@ -570,11 +574,7 @@ def render_markdown_report(
         raise ValueError("Cannot render report with zero runs")
 
     os_deltas = list(deltas) if deltas is not None else compute_os_deltas(runs)
-    n_pass = sum(1 for r in runs if r.gate_passed)
-    n_gold = sum(1 for r in runs if r.kld_grade == GRADE_GOLD)
-    n_silver = sum(1 for r in runs if r.kld_grade == GRADE_SILVER)
-    n_reject = sum(1 for r in runs if r.kld_grade == GRADE_REJECT)
-    n_zero_ssd = sum(1 for r in runs if r.zero_ssd_passed and r.wddm_passed)
+    n_pass, n_gold, n_silver, n_reject, n_zero_ssd, all_failures = _summarize_runs(runs)
 
     lines: List[str] = [
         f"# {title}",
@@ -658,7 +658,6 @@ def render_markdown_report(
                 f"`{_fmt_signed(d.sys_tok_per_j_delta, '', 4)}` | `{_fmt_signed(d.sys_yen_per_1m_delta, ' JPY', 2)}` | {kld_s} |"
             )
 
-    all_failures = [(r.run_id, reason) for r in runs for reason in (r.failure_reasons or r.violations)]
     if all_failures:
         lines.extend(["", "## Violations & Failure Reasons", ""])
         for run_id, reason in all_failures:
@@ -688,13 +687,7 @@ def _svg_bar(pct: Optional[float], color: str) -> str:
 
 
 def _html_kld_badge(run: NormalizedRun) -> str:
-    cls_map = {
-        GRADE_GOLD: "badge-gold",
-        GRADE_SILVER: "badge-silver",
-        GRADE_REJECT: "badge-reject",
-        GRADE_SKIPPED: "badge-muted",
-    }
-    cls = cls_map.get(run.kld_grade, "badge-muted")
+    cls = _HTML_KLD_CLS.get(run.kld_grade, "badge-muted")
     base = html.escape(run.baseline_name)
     if run.kld_grade == GRADE_GOLD:
         detail = f"&le; {run.kld_gold_max:g}"
@@ -724,11 +717,7 @@ def render_html_report(
         raise ValueError("Cannot render HTML report with zero runs")
 
     os_deltas = list(deltas) if deltas is not None else compute_os_deltas(runs)
-    n_pass = sum(1 for r in runs if r.gate_passed)
-    n_gold = sum(1 for r in runs if r.kld_grade == GRADE_GOLD)
-    n_silver = sum(1 for r in runs if r.kld_grade == GRADE_SILVER)
-    n_reject = sum(1 for r in runs if r.kld_grade == GRADE_REJECT)
-    n_zero_ssd = sum(1 for r in runs if r.zero_ssd_passed and r.wddm_passed)
+    n_pass, n_gold, n_silver, n_reject, n_zero_ssd, all_failures = _summarize_runs(runs)
     gen_ts = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
 
     summary_rows: List[str] = []
@@ -737,52 +726,36 @@ def render_html_report(
 
     for r in runs:
         ssd_ok = r.zero_ssd_passed and r.wddm_passed
+        esc_id = html.escape(r.run_id)
+        esc_plat = html.escape(_platform_label(r.platform))
         summary_rows.append(
-            "<tr>"
-            f"<td><code>{html.escape(r.run_id)}</code></td>"
-            f"<td>{html.escape(_platform_label(r.platform))}</td>"
-            f"<td>{html.escape(r.model_name)}</td>"
-            f"<td class=\"num\">{r.ctx_len:,}</td>"
+            f"<tr><td><code>{esc_id}</code></td><td>{esc_plat}</td>"
+            f"<td>{html.escape(r.model_name)}</td><td class=\"num\">{r.ctx_len:,}</td>"
             f"<td>{_html_kld_badge(r)}</td>"
             f"<td class=\"num\"><code>{html.escape(_fmt_kld(r.kld_max))}</code></td>"
-            f"<td class=\"num\">{r.decode_tok_s:.2f}</td>"
-            f"<td class=\"num\">{r.prefill_tok_s:.1f}</td>"
+            f"<td class=\"num\">{r.decode_tok_s:.2f}</td><td class=\"num\">{r.prefill_tok_s:.1f}</td>"
             f"<td>{_html_pass_badge(ssd_ok, '0-SSD PASS', '0-SSD FAIL')}</td>"
-            f"<td>{_html_pass_badge(r.gate_passed, r.verdict_status, r.verdict_status)}</td>"
-            "</tr>"
+            f"<td>{_html_pass_badge(r.gate_passed, r.verdict_status, r.verdict_status)}</td></tr>"
         )
 
         ddr5_cell = f"{r.ddr5_achieved_bw_gb_s:.2f}" if r.ddr5_achieved_bw_gb_s is not None else "N/A"
         roofline_rows.append(
-            "<tr>"
-            f"<td><code>{html.escape(r.run_id)}</code></td>"
-            f"<td>{html.escape(_platform_label(r.platform))}</td>"
-            f"<td class=\"num\">{r.vram_achieved_bw_gb_s:.2f}</td>"
-            f"<td>{_svg_bar(r.vram_peak_util_pct, '#38bdf8')}</td>"
-            f"<td class=\"num\">{ddr5_cell}</td>"
-            f"<td>{_svg_bar(r.ddr5_peak_util_pct, '#a78bfa')}</td>"
-            f"<td class=\"num\">{r.wmma_achieved_tflops:.2f}</td>"
-            f"<td>{_svg_bar(r.wmma_peak_util_pct, '#34d399')}</td>"
-            f"<td class=\"num\">{r.sys_ac_tok_per_j:.3f}</td>"
-            f"<td class=\"num\">{r.sys_ac_yen_per_1m_out:.2f}</td>"
-            "</tr>"
+            f"<tr><td><code>{esc_id}</code></td><td>{esc_plat}</td>"
+            f"<td class=\"num\">{r.vram_achieved_bw_gb_s:.2f}</td><td>{_svg_bar(r.vram_peak_util_pct, '#38bdf8')}</td>"
+            f"<td class=\"num\">{ddr5_cell}</td><td>{_svg_bar(r.ddr5_peak_util_pct, '#a78bfa')}</td>"
+            f"<td class=\"num\">{r.wmma_achieved_tflops:.2f}</td><td>{_svg_bar(r.wmma_peak_util_pct, '#34d399')}</td>"
+            f"<td class=\"num\">{r.sys_ac_tok_per_j:.3f}</td><td class=\"num\">{r.sys_ac_yen_per_1m_out:.2f}</td></tr>"
         )
 
         vram_s = f"{r.peak_vram_gib:.3f} / {r.max_vram_gib:.2f}" if r.peak_vram_gib is not None else "N/A"
         ram_s = f"{r.peak_ram_gib:.3f} / {r.max_ram_gib:.2f}" if r.peak_ram_gib is not None else "N/A"
         pf_s = f"{r.pagefile_delta_pct:.3f}%" if r.pagefile_delta_pct is not None else "N/A"
         ssd_rows.append(
-            "<tr>"
-            f"<td><code>{html.escape(r.run_id)}</code></td>"
-            f"<td>{html.escape(_platform_label(r.platform))}</td>"
-            f"<td class=\"num\">{vram_s}</td>"
-            f"<td class=\"num\">{ram_s}</td>"
-            f"<td class=\"num\">{r.shared_vram_spill_mib:.2f}</td>"
-            f"<td class=\"num\">{r.ssd_read_mb_decode:.2f}</td>"
-            f"<td class=\"num\">{r.hard_page_faults}</td>"
-            f"<td class=\"num\">{pf_s}</td>"
-            f"<td>{_html_pass_badge(ssd_ok, '0-SSD PASS', '0-SSD FAIL')}</td>"
-            "</tr>"
+            f"<tr><td><code>{esc_id}</code></td><td>{esc_plat}</td>"
+            f"<td class=\"num\">{vram_s}</td><td class=\"num\">{ram_s}</td>"
+            f"<td class=\"num\">{r.shared_vram_spill_mib:.2f}</td><td class=\"num\">{r.ssd_read_mb_decode:.2f}</td>"
+            f"<td class=\"num\">{r.hard_page_faults}</td><td class=\"num\">{pf_s}</td>"
+            f"<td>{_html_pass_badge(ssd_ok, '0-SSD PASS', '0-SSD FAIL')}</td></tr>"
         )
 
     delta_section = ""
@@ -795,17 +768,14 @@ def render_html_report(
             vram_s = html.escape(_fmt_signed(d.peak_vram_delta_gib, " GiB", 3)) if d.peak_vram_delta_gib is not None else "N/A"
             kld_s = html.escape(_fmt_signed(d.kld_max_delta, "", 6)) if d.kld_max_delta is not None else "N/A"
             delta_rows.append(
-                "<tr>"
-                f"<td>{html.escape(d.model_name)}</td>"
-                f"<td class=\"num\">{d.ctx_len:,}</td>"
+                f"<tr><td>{html.escape(d.model_name)}</td><td class=\"num\">{d.ctx_len:,}</td>"
                 f"<td class=\"num {dec_cls}\">{html.escape(_fmt_signed(d.decode_delta_tok_s))} ({html.escape(_fmt_signed(d.decode_delta_pct, '%', 1))})</td>"
                 f"<td class=\"num {pf_cls}\">{html.escape(_fmt_signed(d.prefill_delta_tok_s, '', 1))} ({html.escape(_fmt_signed(d.prefill_delta_pct, '%', 1))})</td>"
                 f"<td class=\"num\">{html.escape(_fmt_signed(d.vram_bw_delta_gb_s))} ({html.escape(_fmt_signed(d.vram_bw_util_delta_pct, 'pp', 1))})</td>"
                 f"<td class=\"num\">{vram_s}</td>"
                 f"<td class=\"num\">{html.escape(_fmt_signed(d.sys_tok_per_j_delta, '', 4))}</td>"
                 f"<td class=\"num {yen_cls}\">{html.escape(_fmt_signed(d.sys_yen_per_1m_delta, ' JPY', 2))}</td>"
-                f"<td class=\"num\"><code>{kld_s}</code></td>"
-                "</tr>"
+                f"<td class=\"num\"><code>{kld_s}</code></td></tr>"
             )
         delta_section = (
             "<section class=\"card\">"
@@ -820,7 +790,6 @@ def render_html_report(
             + "</tbody></table></div></section>"
         )
 
-    all_failures = [(r.run_id, reason) for r in runs for reason in (r.failure_reasons or r.violations)]
     failure_section = ""
     if all_failures:
         items = "".join(
@@ -1079,12 +1048,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     runs: List[NormalizedRun] = []
     try:
-        for p in _expand_inputs(args.input):
-            runs.extend(load_day0_json_file(p, baseline_name=args.baseline))
-        for p in _expand_inputs(args.win11):
-            runs.extend(load_day0_json_file(p, platform_override=PLATFORM_WIN11, baseline_name=args.baseline))
-        for p in _expand_inputs(args.linux):
-            runs.extend(load_day0_json_file(p, platform_override=PLATFORM_LINUX_ROCM, baseline_name=args.baseline))
+        for paths, plat in (
+            (args.input, None),
+            (args.win11, PLATFORM_WIN11),
+            (args.linux, PLATFORM_LINUX_ROCM),
+        ):
+            for p in _expand_inputs(paths):
+                runs.extend(load_day0_json_file(p, platform_override=plat, baseline_name=args.baseline))
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -1093,16 +1063,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("Provide at least one Day-0 JSON via --input, --win11, or --linux.")
 
     deltas = compute_os_deltas(runs)
-    md_text = render_markdown_report(runs, title=args.title, deltas=deltas)
-    html_text = render_html_report(runs, title=args.title, deltas=deltas)
+    need_md = args.out_md is not None or not args.quiet
+    if need_md:
+        md_text = render_markdown_report(runs, title=args.title, deltas=deltas)
+        if args.out_md is not None:
+            _atomic_write_text(args.out_md, md_text)
+        if not args.quiet:
+            sys.stdout.write(md_text)
 
-    if args.out_md is not None:
-        _atomic_write_text(args.out_md, md_text)
     if args.out_html is not None:
+        html_text = render_html_report(runs, title=args.title, deltas=deltas)
         _atomic_write_text(args.out_html, html_text)
-
-    if not args.quiet:
-        sys.stdout.write(md_text)
 
     if args.fail_on_reject and any(not (r.gate_passed and r.zero_ssd_passed and r.wddm_passed) for r in runs):
         return 1

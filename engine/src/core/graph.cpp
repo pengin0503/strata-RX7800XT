@@ -5,8 +5,6 @@
 
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
-#include <iterator>
 
 namespace strata::core {
 namespace {
@@ -62,6 +60,10 @@ void CapturedGraph::reset() {
 
 bool CapturedGraph::begin(void* stream, std::string& err) {
     if (hip_graph_blocked(err)) return false;
+    return begin_unchecked(stream, err);
+}
+
+bool CapturedGraph::begin_unchecked(void* stream, std::string& err) {
     if (graph_ != nullptr || exec_ != nullptr || done_ != nullptr) {
         err = "begin: this CapturedGraph is already recorded";
         return false;
@@ -72,7 +74,10 @@ bool CapturedGraph::begin(void* stream, std::string& err) {
 
 bool CapturedGraph::end(void* stream, std::string& err) {
     if (hip_graph_blocked(err)) { reset(); return false; }
+    return end_unchecked(stream, err);
+}
 
+bool CapturedGraph::end_unchecked(void* stream, std::string& err) {
     cudaError_t e = cudaStreamEndCapture((cudaStream_t) stream, &graph_);
     if (e != cudaSuccess || graph_ == nullptr) {
         reset();
@@ -90,6 +95,9 @@ bool CapturedGraph::end(void* stream, std::string& err) {
     }
 
     e = cudaGraphInstantiate(&exec_, graph_, nullptr, nullptr, 0);
+    // Template graph_ is no longer needed once instantiated; release its host/driver memory immediately.
+    cudaGraphDestroy(graph_);
+    graph_ = nullptr;
     if (e != cudaSuccess || exec_ == nullptr) {
         reset();
         return e != cudaSuccess ? fail(err, "cudaGraphInstantiate", e)
@@ -107,6 +115,10 @@ bool CapturedGraph::end(void* stream, std::string& err) {
 
 bool CapturedGraph::launch(void* stream, std::string& err) const {
     if (hip_graph_blocked(err)) return false;
+    return launch_unchecked(stream, err);
+}
+
+bool CapturedGraph::launch_unchecked(void* stream, std::string& err) const {
     if (exec_ == nullptr || done_ == nullptr) { err = "launch: not recorded"; return false; }
     cudaError_t e = cudaGraphLaunch(exec_, (cudaStream_t) stream);
     if (e != cudaSuccess) return fail(err, "cudaGraphLaunch", e);
@@ -128,9 +140,6 @@ bool CapturedGraph::wait_ms(int timeout_ms) const {
 }
 
 bool GraphRegistry::record(LayerType type, int n_tokens, const std::function<void()>& body, std::string& err) {
-    if (hip_graph_blocked(err)) return false;
-    if (!body) { err = "record: null capture body"; return false; }
-    if (n_tokens <= 0) { err = "record: n_tokens must be positive"; return false; }
     return record_shape(make_legacy_key(type, n_tokens), body, err);
 }
 
@@ -143,14 +152,7 @@ bool GraphRegistry::record_shape(const ShapeGraphKey& key,
     if (!body) { err = "record: null capture body"; return false; }
     if (key.n_tok <= 0) { err = "record: n_tokens must be positive"; return false; }
 
-    // Cache hit: promote to MRU without recapturing.
-    const auto hit = graphs_.find(key);
-    if (hit != graphs_.end()) {
-        lru_order_.splice(lru_order_.begin(), lru_order_, hit->second.lru_it);
-        return true;
-    }
-
-    // Dynamic STRATA_HIP_GRAPH_MAX_SHAPES cap & bounded 15360 MiB VRAM safety.
+    // Dynamic STRATA_HIP_GRAPH_MAX_SHAPES cap & bounded 15360 MiB VRAM safety (checked before cache hit).
     const size_t env_max = shape_graph_max_shapes(max_shapes_);
     const size_t effective_max = (max_shapes_ == 0u || env_max == 0u)
         ? 0u
@@ -159,16 +161,40 @@ bool GraphRegistry::record_shape(const ShapeGraphKey& key,
         err = "record_shape: shape graph cache disabled (STRATA_HIP_GRAPH_MAX_SHAPES=0); use eager fallback";
         return false;
     }
-    if (est_vram_bytes > vram_budget_bytes_ ||
+
+    // Cache hit: promote to MRU without recapturing.
+    const auto hit = graphs_.find(key);
+    if (hit != graphs_.end()) {
+        lru_order_.splice(lru_order_.begin(), lru_order_, hit->second.lru_it);
+        evict_to_fit(effective_max, vram_budget_bytes_);
+        return true;
+    }
+
+    const uint64_t non_graph_vram = (live_vram_used_bytes > current_vram_bytes_)
+        ? (live_vram_used_bytes - current_vram_bytes_)
+        : 0u;
+    if (est_vram_bytes > vram_budget_bytes_ || est_vram_bytes > vram_cap_bytes_ ||
         (live_vram_used_bytes > 0u &&
-         (live_vram_used_bytes > vram_cap_bytes_ ||
-          est_vram_bytes > vram_cap_bytes_ - live_vram_used_bytes))) {
+         (non_graph_vram > vram_cap_bytes_ ||
+          est_vram_bytes > vram_cap_bytes_ - non_graph_vram))) {
         err = "record_shape: graph exceeds bounded VRAM cap; use eager fallback";
         return false;
     }
 
+    // Compute target VRAM budget for existing entries so instantiating the new graph stays within
+    // both vram_budget_bytes_ and the 15360 MiB display cap without a peak-VRAM spike.
+    uint64_t target_existing_vram = vram_budget_bytes_ - est_vram_bytes;
+    if (live_vram_used_bytes > 0u) {
+        const uint64_t cap_headroom = vram_cap_bytes_ - non_graph_vram - est_vram_bytes;
+        if (cap_headroom < target_existing_vram) target_existing_vram = cap_headroom;
+    }
+
+    // Evict LRU entries BEFORE stream capture & cudaGraphInstantiate so we never spike past 15360 MiB
+    // and never call cudaStreamSynchronize while stream capture is active.
+    evict_to_fit(effective_max - 1u, target_existing_vram);
+
     CapturedGraph g;
-    if (!g.begin(stream_, err)) return false;
+    if (!g.begin_unchecked(stream_, err)) return false;
     struct CaptureAbortGuard {
         cudaStream_t s;
         bool active = true;
@@ -186,25 +212,7 @@ bool GraphRegistry::record_shape(const ShapeGraphKey& key,
         return fail(err, "the capture body left a CUDA error", body_err);
     }
     abort_guard.active = false;
-    if (!g.end(stream_, err)) return false;
-
-    // Evict LRU entries only after new capture succeeds to avoid thrashing on capture error.
-    while (!lru_order_.empty() &&
-           (graphs_.size() >= effective_max ||
-            current_vram_bytes_ > vram_budget_bytes_ - est_vram_bytes)) {
-        const ShapeGraphKey victim_key = lru_order_.back();
-        lru_order_.pop_back();
-        const auto vit = graphs_.find(victim_key);
-        if (vit != graphs_.end()) {
-            if (current_vram_bytes_ >= vit->second.est_vram_bytes) {
-                current_vram_bytes_ -= vit->second.est_vram_bytes;
-            } else {
-                current_vram_bytes_ = 0u;
-            }
-            graphs_.erase(vit);
-            ++evictions_;
-        }
-    }
+    if (!g.end_unchecked(stream_, err)) return false;
 
     lru_order_.push_front(key);
     graphs_.emplace(key, Entry{std::move(g), lru_order_.begin(), est_vram_bytes});
@@ -217,30 +225,45 @@ const CapturedGraph* GraphRegistry::find(LayerType type, int n_tokens) const {
     return find_shape(make_legacy_key(type, n_tokens));
 }
 
-const CapturedGraph* GraphRegistry::find_shape(const ShapeGraphKey& key) const {
+const CapturedGraph* GraphRegistry::find_shape_unchecked(const ShapeGraphKey& key) const {
     const auto it = graphs_.find(key);
     if (it == graphs_.end()) return nullptr;
     lru_order_.splice(lru_order_.begin(), lru_order_, it->second.lru_it);
     return &it->second.graph;
 }
 
+const CapturedGraph* GraphRegistry::find_shape(const ShapeGraphKey& key) const {
+    if (hip_graph_explicitly_disabled() || max_shapes_ == 0u || shape_graph_max_shapes(max_shapes_) == 0u) {
+        return nullptr;
+    }
+    return find_shape_unchecked(key);
+}
+
+bool GraphRegistry::launch_and_wait(const CapturedGraph* g, int timeout_ms, std::string& err) const {
+    if (!g->launch_unchecked(stream_, err)) return false;
+    if (!g->wait_ms(timeout_ms)) { err = "launch: timed out waiting for the graph to complete"; return false; }
+    return true;
+}
+
 bool GraphRegistry::launch(LayerType type, int n_tokens, int timeout_ms, std::string& err) const {
     if (hip_graph_blocked(err)) return false;
-    const CapturedGraph* g = find(type, n_tokens);
+    const CapturedGraph* g = (max_shapes_ == 0u || shape_graph_max_shapes(max_shapes_) == 0u)
+        ? nullptr
+        : find_shape_unchecked(make_legacy_key(type, n_tokens));
     if (g == nullptr) {
         char buf[128];
         std::snprintf(buf, sizeof buf, "launch: no graph recorded for %s n=%d", to_string(type), n_tokens);
         err = buf;
         return false;
     }
-    if (!g->launch(stream_, err)) return false;
-    if (!g->wait_ms(timeout_ms)) { err = "launch: timed out waiting for the graph to complete"; return false; }
-    return true;
+    return launch_and_wait(g, timeout_ms, err);
 }
 
 bool GraphRegistry::launch_shape(const ShapeGraphKey& key, int timeout_ms, std::string& err) const {
     if (hip_graph_blocked(err)) return false;
-    const CapturedGraph* g = find_shape(key);
+    const CapturedGraph* g = (max_shapes_ == 0u || shape_graph_max_shapes(max_shapes_) == 0u)
+        ? nullptr
+        : find_shape_unchecked(key);
     if (g == nullptr) {
         char buf[160];
         std::snprintf(buf, sizeof buf,
@@ -252,12 +275,47 @@ bool GraphRegistry::launch_shape(const ShapeGraphKey& key, int timeout_ms, std::
         err = buf;
         return false;
     }
-    if (!g->launch(stream_, err)) return false;
-    if (!g->wait_ms(timeout_ms)) { err = "launch: timed out waiting for the graph to complete"; return false; }
-    return true;
+    return launch_and_wait(g, timeout_ms, err);
+}
+
+void GraphRegistry::sync_before_destroy() const {
+    if (stream_ != nullptr && !graphs_.empty()) {
+        (void) cudaStreamSynchronize((cudaStream_t) stream_);
+    }
+}
+
+void GraphRegistry::evict_to_fit(size_t max_entries, uint64_t max_vram_bytes) {
+    if (lru_order_.empty()) return;
+    if (graphs_.size() <= max_entries && current_vram_bytes_ <= max_vram_bytes) return;
+    sync_before_destroy();
+    while (!lru_order_.empty() &&
+           (graphs_.size() > max_entries || current_vram_bytes_ > max_vram_bytes)) {
+        const ShapeGraphKey victim_key = lru_order_.back();
+        lru_order_.pop_back();
+        const auto vit = graphs_.find(victim_key);
+        if (vit != graphs_.end()) {
+            current_vram_bytes_ = (current_vram_bytes_ >= vit->second.est_vram_bytes)
+                ? (current_vram_bytes_ - vit->second.est_vram_bytes)
+                : 0u;
+            graphs_.erase(vit);
+            ++evictions_;
+        }
+    }
+}
+
+void GraphRegistry::set_max_shapes(size_t max_shapes) {
+    max_shapes_ = max_shapes;
+    evict_to_fit(max_shapes_, vram_budget_bytes_);
+}
+
+void GraphRegistry::set_vram_budget_bytes(uint64_t bytes) {
+    vram_budget_bytes_ = bytes;
+    evict_to_fit(max_shapes_, vram_budget_bytes_);
 }
 
 void GraphRegistry::invalidate_all() {
+    if (graphs_.empty()) return;
+    sync_before_destroy();
     invalidations_ += graphs_.size();
     graphs_.clear();
     lru_order_.clear();
@@ -267,13 +325,16 @@ void GraphRegistry::invalidate_all() {
 template <typename Pred>
 size_t GraphRegistry::invalidate_matching(Pred&& pred) {
     size_t removed = 0u;
+    bool synced = false;
     for (auto it = graphs_.begin(); it != graphs_.end();) {
         if (pred(it->first)) {
-            if (current_vram_bytes_ >= it->second.est_vram_bytes) {
-                current_vram_bytes_ -= it->second.est_vram_bytes;
-            } else {
-                current_vram_bytes_ = 0u;
+            if (!synced) {
+                sync_before_destroy();
+                synced = true;
             }
+            current_vram_bytes_ = (current_vram_bytes_ >= it->second.est_vram_bytes)
+                ? (current_vram_bytes_ - it->second.est_vram_bytes)
+                : 0u;
             lru_order_.erase(it->second.lru_it);
             it = graphs_.erase(it);
             ++removed;
@@ -294,6 +355,12 @@ size_t GraphRegistry::invalidate_residency_gen(uint64_t current_residency_gen) {
 size_t GraphRegistry::invalidate_kv_grow(uint32_t min_valid_kv_bucket) {
     return invalidate_matching([min_valid_kv_bucket](const ShapeGraphKey& k) noexcept {
         return k.kv_bucket < min_valid_kv_bucket;
+    });
+}
+
+size_t GraphRegistry::invalidate_kv_grow_or_ptr(uint32_t min_valid_kv_bucket, uint64_t current_ptr_signature) {
+    return invalidate_matching([min_valid_kv_bucket, current_ptr_signature](const ShapeGraphKey& k) noexcept {
+        return k.kv_bucket < min_valid_kv_bucket || k.ptr_signature != current_ptr_signature;
     });
 }
 

@@ -428,6 +428,23 @@ void test_adversarial_cap_saturation_and_transfer_overflow() {
         CHECK(approx_eq(planner.config().pcie_effective_gbps, kPleMallRx7800XtDefaultPcieGbps));
     }
 
+    // Regression 4: Zero-byte duplicate expert must not poison a subsequent valid entry with the same expert_id.
+    {
+        PleMallJointPrefetchPlanner planner(PleMallPlannerConfig::for_rx7800xt());
+        PleMallLayerRequest req;
+        req.ple_row_bytes = 1536ULL;
+        req.layer_l_tokens = {1u, 2u, 1u};
+        req.layer_l1_experts = {
+            {77u, 0ULL, 0.99, false},        // invalid zero-byte duplicate
+            {77u, 4ULL << 20, 0.95, false},  // valid expert_id=77 must still be admitted
+        };
+        req.layer_l_compute_us = 100.0;
+        const auto plan = planner.plan(req);
+        CHECK(plan.pinned_expert_ids.size() == 1u && plan.pinned_expert_ids[0] == 77u);
+        CHECK(plan.pinned_layer_l1_moe_bytes == (4ULL << 20));
+        CHECK(plan.total_pinned_bytes <= kPleMallRx7800XtSafePinBytes);
+    }
+
     ++g_tests_passed;
 }
 

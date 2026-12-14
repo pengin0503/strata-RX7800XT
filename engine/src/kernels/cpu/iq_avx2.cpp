@@ -615,6 +615,15 @@ inline float hsum(__m256 x) {
     return _mm_cvtss_f32(s);
 }
 
+inline float tail_block(const block_iq4_nl& x, const block_q8_0& y) {
+    int a = 0, b = 0;
+    for (int j = 0; j < QK4_NL / 2; ++j) {
+        a += kvalues_iq4nl[x.qs[j] & 15] * y.qs[j];
+        b += kvalues_iq4nl[x.qs[j] >> 4] * y.qs[j + QK4_NL / 2];
+    }
+    return (h2f(y.d) * h2f(x.d)) * (float) (a + b);
+}
+
 #if defined(__GNUC__) || defined(__clang__)
 // Zen 5 AVX-512VNNI fast path: single-uop EVEX vpdpbusd per block, exact even/odd FP32 accumulation order.
 template <int NT> STRATA_ZEN5_512_FN
@@ -650,15 +659,7 @@ void rows_avx512(const uint8_t* w, size_t row_bytes, int n, const void* const* h
         }
         for (int t = 0; t < NT; ++t) {
             float s = hsum(_mm256_add_ps(even[t], odd[t]));
-            if (ib < nb) {
-                auto* y = (const block_q8_0*) hq[t];
-                int a = 0, b = 0;
-                for (int j = 0; j < QK4_NL / 2; ++j) {
-                    a += kvalues_iq4nl[x[ib].qs[j] & 15] * y[ib].qs[j];
-                    b += kvalues_iq4nl[x[ib].qs[j] >> 4] * y[ib].qs[j + QK4_NL / 2];
-                }
-                s += (h2f(y[ib].d) * h2f(x[ib].d)) * (float) (a + b);
-            }
+            if (ib < nb) s += tail_block(x[ib], ((const block_q8_0*) hq[t])[ib]);
             out[t][r] = s;
         }
     }
@@ -699,15 +700,7 @@ void rows(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, floa
         }
         for (int t = 0; t < NT; ++t) {
             float s = hsum(_mm256_add_ps(even[t], odd[t]));
-            if (ib < nb) {
-                auto* y = (const block_q8_0*) hq[t];
-                int a = 0, b = 0;
-                for (int j = 0; j < QK4_NL / 2; ++j) {
-                    a += kvalues_iq4nl[x[ib].qs[j] & 15] * y[ib].qs[j];
-                    b += kvalues_iq4nl[x[ib].qs[j] >> 4] * y[ib].qs[j + QK4_NL / 2];
-                }
-                s += (h2f(y[ib].d) * h2f(x[ib].d)) * (float) (a + b);
-            }
+            if (ib < nb) s += tail_block(x[ib], ((const block_q8_0*) hq[t])[ib]);
             out[t][r] = s;
         }
     }

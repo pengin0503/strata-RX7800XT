@@ -92,12 +92,13 @@ inline void row_dot_ggml_pair(const uint8_t* row0, const uint8_t* row1, int nblo
         __m256i s1[2] = {_mm256_setzero_si256(), _mm256_setzero_si256()};
         for (int j = 0; j < 4; ++j)
             for (int half = 0; half < 2; ++half) {
-                __m256i g0, sign0, scale0, g1, sign1, scale1;
-                Fmt32<TY>::decode(blk0, j, half, g0, sign0, scale0);
-                Fmt32<TY>::decode(blk1, j, half, g1, sign1, scale1);
+                // Load act once and decode one row at a time to reduce YMM register pressure on 16-register AVX2.
                 const __m256i act = _mm256_loadu_si256((const __m256i*) (y[i].qs + 64 * j + 32 * half));
-                s0[half] = madd_add(s0[half], _mm256_maddubs_epi16(g0, _mm256_sign_epi8(act, sign0)), scale0);
-                s1[half] = madd_add(s1[half], _mm256_maddubs_epi16(g1, _mm256_sign_epi8(act, sign1)), scale1);
+                __m256i g, sign, scale;
+                Fmt32<TY>::decode(blk0, j, half, g, sign, scale);
+                s0[half] = madd_add(s0[half], _mm256_maddubs_epi16(g, _mm256_sign_epi8(act, sign)), scale);
+                Fmt32<TY>::decode(blk1, j, half, g, sign, scale);
+                s1[half] = madd_add(s1[half], _mm256_maddubs_epi16(g, _mm256_sign_epi8(act, sign)), scale);
             }
         const float dy = y[i].d;
         accum0 = _mm256_fmadd_ps(_mm256_set1_ps(h2f(u16(blk0)) * dy), _mm256_cvtepi32_ps(_mm256_add_epi32(s0[0], s0[1])), accum0);

@@ -200,17 +200,25 @@ int64_t FileExpertSource::commit_exchanges() {
     return n;
 }
 
-bool FileExpertSource::replace_resident(int64_t layer, int64_t in, int64_t out) {
+bool FileExpertSource::validate_resident_swap(int64_t layer, int64_t in, int64_t out,
+                                              size_t& i_in, size_t& i_out, uint64_t& at, uint64_t& bytes) const {
     if (!complement_ready_ || complement_host_ == nullptr || exchange_storage_.active() || !staged_.empty() ||
         layer < 0 || layer >= n_layers_ || in < 0 || out < 0 || in >= n_expert_ || out >= n_expert_ || in == out)
         return false;
-    const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
-    const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
+    i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
+    i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
     if (i_in >= complement_offsets_.size() || i_out >= complement_offsets_.size()) return false;
     if (!override_.empty() && (override_[i_in] != nullptr || override_[i_out] != nullptr)) return false;
-    const uint64_t at = complement_offsets_[i_out], bytes = layer_blob_bytes_[(size_t) layer];
-    if (at == kNoComplement || complement_offsets_[i_in] != kNoComplement || at > complement_bytes_ ||
-        bytes > complement_bytes_ - at) return false;
+    at = complement_offsets_[i_out];
+    bytes = layer_blob_bytes_[(size_t) layer];
+    return at != kNoComplement && complement_offsets_[i_in] == kNoComplement &&
+           at <= complement_bytes_ && bytes <= complement_bytes_ - at;
+}
+
+bool FileExpertSource::replace_resident(int64_t layer, int64_t in, int64_t out) {
+    size_t i_in = 0, i_out = 0;
+    uint64_t at = 0, bytes = 0;
+    if (!validate_resident_swap(layer, in, out, i_in, i_out, at, bytes)) return false;
     // read beside the copy first: a failed read leaves `out` where it was
     if (ram_adapt_buf_.size() < (size_t) bytes) ram_adapt_buf_.resize((size_t) bytes);
     const auto t0 = std::chrono::steady_clock::now();
@@ -222,16 +230,9 @@ bool FileExpertSource::replace_resident(int64_t layer, int64_t in, int64_t out) 
 }
 
 bool FileExpertSource::replace_resident_staged(int64_t layer, int64_t in, int64_t out) {
-    if (!complement_ready_ || complement_host_ == nullptr || exchange_storage_.active() || !staged_.empty() ||
-        layer < 0 || layer >= n_layers_ || in < 0 || out < 0 || in >= n_expert_ || out >= n_expert_ || in == out)
-        return false;
-    const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
-    const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
-    if (i_in >= complement_offsets_.size() || i_out >= complement_offsets_.size()) return false;
-    if (!override_.empty() && (override_[i_in] != nullptr || override_[i_out] != nullptr)) return false;
-    const uint64_t at = complement_offsets_[i_out], bytes = layer_blob_bytes_[(size_t) layer];
-    if (at == kNoComplement || complement_offsets_[i_in] != kNoComplement || at > complement_bytes_ ||
-        bytes > complement_bytes_ - at || bytes > stage_blob_) return false;
+    size_t i_in = 0, i_out = 0;
+    uint64_t at = 0, bytes = 0;
+    if (!validate_resident_swap(layer, in, out, i_in, i_out, at, bytes) || bytes > stage_blob_) return false;
     ForesightSwap* fs = fs_swap_.load(std::memory_order_acquire);
     bool moved = false;
     {
@@ -251,16 +252,9 @@ bool FileExpertSource::replace_resident_staged(int64_t layer, int64_t in, int64_
 // `in`'s bytes (src) into `out`'s place of the compact copy, and the two offsets swapped - the checks again, as the caller
 // may have read `src` a while ago (149-prefetch: ram_install)
 bool FileExpertSource::install_resident(int64_t layer, int64_t in, int64_t out, const uint8_t* src) {
-    if (!complement_ready_ || complement_host_ == nullptr || exchange_storage_.active() || !staged_.empty() ||
-        layer < 0 || layer >= n_layers_ || in < 0 || out < 0 || in >= n_expert_ || out >= n_expert_ || in == out || src == nullptr)
-        return false;
-    const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
-    const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
-    if (i_in >= complement_offsets_.size() || i_out >= complement_offsets_.size()) return false;
-    if (!override_.empty() && (override_[i_in] != nullptr || override_[i_out] != nullptr)) return false;
-    const uint64_t at = complement_offsets_[i_out], bytes = layer_blob_bytes_[(size_t) layer];
-    if (at == kNoComplement || complement_offsets_[i_in] != kNoComplement || at > complement_bytes_ ||
-        bytes > complement_bytes_ - at) return false;
+    size_t i_in = 0, i_out = 0;
+    uint64_t at = 0, bytes = 0;
+    if (src == nullptr || !validate_resident_swap(layer, in, out, i_in, i_out, at, bytes)) return false;
     // #2134: a Foresight slot may be copying out of `out`'s place right now; it is dropped (never served) before the place is rewritten
     ForesightSwap* fs = fs_swap_.load(std::memory_order_acquire);
     if (fs != nullptr) fs->hold(layer, (int32_t) out);

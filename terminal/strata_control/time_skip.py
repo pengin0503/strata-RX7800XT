@@ -34,6 +34,7 @@ import math
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import time
 import uuid
@@ -162,19 +163,32 @@ def _shell_could_not_run(command: str, returncode: int, env: dict[str, str]) -> 
     return shutil.which(program, path=env.get("PATH") or env.get("Path")) is None
 
 
+def _close_pipes(process: subprocess.Popen[str]) -> None:
+    for stream in (process.stdout, process.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
 def _run_shell(command: str, cwd: str, timeout: float, env: dict[str, str]) -> "subprocess.CompletedProcess[str]":
     """``subprocess.run(shell=True)`` that also stops what the shell started when the check times out.
 
     ``cmd.exe /c`` is a parent process: killing it leaves the real program holding the output pipes,
     so a hung check would block here until it ended on its own. On Windows the whole tree is killed.
     """
+    popen_kwargs: dict[str, Any] = dict(
+        shell=True, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace", env=env,
+    )
     if os.name != "nt":
-        with subprocess.Popen(command, shell=True, cwd=cwd, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              text=True, encoding="utf-8", errors="replace", env=env, start_new_session=True) as process:
-            try:
-                out, err = process.communicate(timeout=timeout)
-            except subprocess.TimeoutExpired:
+        popen_kwargs["start_new_session"] = True
+    with subprocess.Popen(command, **popen_kwargs) as process:
+        try:
+            out, err = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if os.name != "nt":
                 try:
                     os.killpg(process.pid, signal.SIGTERM)
                 except OSError:
@@ -190,34 +204,17 @@ def _run_shell(command: str, cwd: str, timeout: float, env: dict[str, str]) -> "
                         process.wait(timeout=2)
                     except (OSError, subprocess.TimeoutExpired):
                         pass
-                for stream in (process.stdout, process.stderr):
-                    if stream is not None:
-                        try:
-                            stream.close()
-                        except OSError:
-                            pass
-                raise
-            return subprocess.CompletedProcess(command, process.returncode, out, err)
-    with subprocess.Popen(command, shell=True, cwd=cwd, stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=True, encoding="utf-8", errors="replace", env=env) as process:
-        try:
-            out, err = process.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            try:
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)],
-                               capture_output=True, timeout=10)
-            except (OSError, subprocess.SubprocessError):
-                pass
-            try:
-                process.communicate(timeout=5)
-            except (OSError, subprocess.TimeoutExpired):
-                for stream in (process.stdout, process.stderr):
-                    if stream is not None:
-                        try:
-                            stream.close()
-                        except OSError:
-                            pass
+                _close_pipes(process)
+            else:
+                try:
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                                   capture_output=True, timeout=10)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                try:
+                    process.communicate(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    _close_pipes(process)
             raise
         return subprocess.CompletedProcess(command, process.returncode, out, err)
 
@@ -256,9 +253,14 @@ def run_check(spec: CheckSpec, workdir: Path, env: dict[str, str] | None = None)
 
     # file assertion
     target = workdir / spec.file  # type: ignore[operator]
-    if not target.exists():
+    try:
+        st = target.stat()
+    except FileNotFoundError:
         return CheckResult(spec.id, spec.kind, "failed", detail=f"{spec.file} is missing")
-    if not target.is_file():
+    except OSError as e:
+        return CheckResult(spec.id, spec.kind, "error", detail=f"could not read {spec.file}: {e}",
+                           duration_ms=int((time.monotonic() - started) * 1000))
+    if not stat.S_ISREG(st.st_mode):
         return CheckResult(spec.id, spec.kind, "failed", detail=f"{spec.file} is not a regular file")
     try:
         digest = sha256_file(target)
@@ -306,10 +308,10 @@ def inventory(root: Path, ignore: Iterable[str] = (".git", "__pycache__", ".stra
         dirnames[:] = sorted(d for d in dirnames if d not in skip)
         for name in sorted(filenames):
             p = Path(dirpath) / name
-            if p.is_symlink():
-                continue
             try:
-                st = p.stat()
+                st = p.lstat()
+                if stat.S_ISLNK(st.st_mode):
+                    continue
                 digest = sha256_file(p)
             except OSError:
                 continue
@@ -438,10 +440,10 @@ class TimeSkipRun:
     @staticmethod
     def load(root: Path, run_id: str) -> dict[str, Any]:
         p = Path(root) / run_id / "run.json"
-        if not p.exists():
-            raise TimeSkipError(f"no Time-skip run {run_id}")
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            raise TimeSkipError(f"no Time-skip run {run_id}") from None
         except (OSError, ValueError) as e:
             raise TimeSkipError(f"could not read Time-skip run {run_id}: {e}") from None
         if not isinstance(data, dict):
@@ -697,8 +699,10 @@ class TimeSkipRun:
                     "changed_path": changed}
 
         kept_inv = inventory(kept)
-        applied = [it["path"] for it in kept_inv if not _same_in(baseline.inventory, it)]
-        removed = [it["path"] for it in baseline.inventory if not _exists_in(kept_inv, it["path"])]
+        base_map = {it["path"]: (it["sha256"], it["bytes"]) for it in baseline.inventory}
+        kept_paths = {it["path"] for it in kept_inv}
+        applied = [it["path"] for it in kept_inv if base_map.get(it["path"]) != (it["sha256"], it["bytes"])]
+        removed = [it["path"] for it in baseline.inventory if it["path"] not in kept_paths]
         if dry_run:
             return {"applied": False, "dry_run": True, "would_write": applied, "would_remove": removed}
 
@@ -745,17 +749,6 @@ class _Cancelled(Exception):
 
 # --------------------------------------------------------------------------- helpers
 
-def _exists_in(items: Sequence[dict[str, Any]], path: str) -> bool:
-    return any(i["path"] == path for i in items)
-
-
-def _same_in(items: Sequence[dict[str, Any]], other: dict[str, Any]) -> bool:
-    for i in items:
-        if i["path"] == other["path"]:
-            return i["sha256"] == other["sha256"] and i["bytes"] == other["bytes"]
-    return False
-
-
 def _first_difference(before: Sequence[dict[str, Any]], after: Sequence[dict[str, Any]]) -> str | None:
     b = {i["path"]: i["sha256"] for i in before}
     a = {i["path"]: i["sha256"] for i in after}
@@ -799,10 +792,10 @@ class TimeSkipStore:
         every run inconclusive by construction rather than accidentally successful.
         """
         path = Path(workspace) / ".strata" / "checks.json"
-        if not path.exists():
-            return []
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return []
         except (OSError, ValueError) as e:
             raise TimeSkipError(f"{path}: could not read checks: {e}") from None
         items = raw.get("checks") if isinstance(raw, dict) else raw

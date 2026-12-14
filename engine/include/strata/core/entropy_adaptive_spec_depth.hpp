@@ -309,12 +309,7 @@ struct EntropyAdaptiveSpecTelemetry {
 class EntropyAdaptiveSpecController {
 public:
     EntropyAdaptiveSpecController() noexcept
-        : config_(sanitize_config(EntropyAdaptiveSpecConfig{})),
-          ema_acceptance_rate_(config_.initial_ema_acceptance),
-          last_step_acceptance_rate_(config_.initial_ema_acceptance),
-          measured_verify_base_us_(config_.verify_base_latency_us),
-          measured_miss_base_us_(config_.residency_miss_base_us),
-          last_hysteresis_depth_(config_.fixed_fallback_depth) {}
+        : EntropyAdaptiveSpecController(EntropyAdaptiveSpecConfig{}) {}
 
     explicit EntropyAdaptiveSpecController(const EntropyAdaptiveSpecConfig& cfg) noexcept
         : config_(sanitize_config(cfg)),
@@ -531,18 +526,23 @@ public:
         const double safe_top2_prob = clamp_unit_range(metrics.top2_prob, 0.0, 1.0);
         const double per_extra_beam_gain = std::min(safe_top2_prob * 0.70, p_base * 0.35);
 
-        for (std::uint32_t depth = config_.min_depth; depth <= config_.max_depth; ++depth) {
-            for (std::uint32_t beam = config_.min_beam_width; beam <= config_.max_beam_width; ++beam) {
+        // Precompute p_eff per beam once (eliminates repeated std::log1p and std::pow in inner loop).
+        for (std::uint32_t beam = config_.min_beam_width; beam <= config_.max_beam_width; ++beam) {
+            const double beam_boost =
+                (beam > 1u && per_extra_beam_gain > 0.0)
+                    ? (per_extra_beam_gain * std::log1p(static_cast<double>(beam - 1u)))
+                    : 0.0;
+            const double p_eff = clamp_unit_range(p_base + beam_boost, 0.02, 0.995);
+            double exp_acc = 1.0;
+            double p_pow = 1.0;
+            for (std::uint32_t depth = 1u; depth <= config_.max_depth; ++depth) {
+                p_pow *= p_eff;
+                exp_acc += p_pow;
+                if (depth < config_.min_depth) continue;
                 const std::uint64_t raw_nodes =
                     1ull + static_cast<std::uint64_t>(depth) * static_cast<std::uint64_t>(beam);
-                if (raw_nodes > static_cast<std::uint64_t>(config_.max_verify_node_budget)) continue;
+                if (raw_nodes > static_cast<std::uint64_t>(config_.max_verify_node_budget)) break;
                 const std::uint32_t nodes = static_cast<std::uint32_t>(raw_nodes);
-                const double beam_boost =
-                    (beam > 1u && per_extra_beam_gain > 0.0)
-                        ? (per_extra_beam_gain * std::log1p(static_cast<double>(beam - 1u)))
-                        : 0.0;
-                const double p_eff = clamp_unit_range(p_base + beam_boost, 0.02, 0.995);
-                const double exp_acc = expected_accepted_geometric(p_eff, depth);
                 const double lat_us = estimate_step_latency_us(depth, nodes);
                 const double score = exp_acc / lat_us;
                 if (score > best_score) {
@@ -589,11 +589,16 @@ public:
         const std::uint32_t prev_d =
             std::clamp(last_hysteresis_depth_, config_.min_depth, config_.max_depth);
         if (plan.target_depth == prev_d) {
-            ++steps_since_depth_switch_;
+            if (steps_since_depth_switch_ < config_.switch_cooldown_steps) ++steps_since_depth_switch_;
             return plan;
         }
 
-        const std::uint32_t prev_nodes = compute_node_budget(prev_d, plan.target_beam_width);
+        auto fit_beam = [&](std::uint32_t d, std::uint32_t beam) noexcept {
+            const std::uint32_t max_b = (config_.max_verify_node_budget - 1u) / std::max<std::uint32_t>(1u, d);
+            return std::clamp(beam, config_.min_beam_width, std::max(config_.min_beam_width, max_b));
+        };
+        const std::uint32_t prev_beam = fit_beam(prev_d, plan.target_beam_width);
+        const std::uint32_t prev_nodes = compute_node_budget(prev_d, prev_beam);
         const double prev_acc = expected_accepted_geometric(plan.estimated_step_accept_prob, prev_d);
         const double prev_lat = estimate_step_latency_us(prev_d, prev_nodes);
         const double prev_score = prev_acc / prev_lat;
@@ -603,8 +608,9 @@ public:
 
         if (steps_since_depth_switch_ < config_.switch_cooldown_steps ||
             rel_gain < config_.hysteresis_margin) {
-            ++steps_since_depth_switch_;
+            if (steps_since_depth_switch_ < config_.switch_cooldown_steps) ++steps_since_depth_switch_;
             plan.target_depth = prev_d;
+            plan.target_beam_width = prev_beam;
             plan.verify_node_budget = prev_nodes;
             plan.expected_accepted_tokens = prev_acc;
             plan.expected_step_latency_us = prev_lat;
@@ -618,6 +624,7 @@ public:
             ++hysteresis_switches_;
             if (last_hysteresis_depth_ != plan.target_depth) {
                 plan.target_depth = last_hysteresis_depth_;
+                plan.target_beam_width = fit_beam(plan.target_depth, plan.target_beam_width);
                 plan.verify_node_budget =
                     compute_node_budget(plan.target_depth, plan.target_beam_width);
                 plan.expected_accepted_tokens =
@@ -791,8 +798,13 @@ private:
 
     static double expected_accepted_geometric(double p, std::uint32_t depth) noexcept {
         const double pc = clamp_unit_range(p, 0.0, 1.0);
-        if (1.0 - pc < 1e-9) return static_cast<double>(depth + 1u);
-        return (1.0 - std::pow(pc, static_cast<double>(depth + 1u))) / (1.0 - pc);
+        double acc = 1.0;
+        double term = 1.0;
+        for (std::uint32_t i = 0u; i < depth; ++i) {
+            term *= pc;
+            acc += term;
+        }
+        return acc;
     }
 
     double estimate_step_latency_us(std::uint32_t depth, std::uint32_t nodes) const noexcept {

@@ -5,7 +5,48 @@ constexpr float EPS = 1e-6f;
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 const bool g_dbg = std::getenv("STRATA_VERIFY_DEBUG") != nullptr;
-inline bool g_lfuse() { const bool on = [] { const char* v = std::getenv("STRATA_LFUSE"); return v != nullptr && v[0] == '1'; }(); return on; }
+inline bool env_is_one(const char* name) { const char* v = std::getenv(name); return v != nullptr && v[0] == '1'; }
+inline bool env_default_on(const char* name) { const char* v = std::getenv(name); return v == nullptr || v[0] != '0'; }
+inline int env_opt_bool(const char* name) { const char* v = std::getenv(name); return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1; }
+inline std::chrono::seconds verify_timeout_s() {
+    constexpr int kDefSec = 30;   // #5718: ROCm/Linux memory-pressure reclaim can delay a layer past 20 s
+    const char* e = std::getenv("STRATA_VERIFY_TIMEOUT_S");
+    const int s = (e != nullptr && e[0] != '\0') ? std::atoi(e) : kDefSec;
+    return std::chrono::seconds(s > 0 ? s : kDefSec);
+}
+inline bool verify_strict_fence() {
+    const char* e = std::getenv("STRATA_VERIFY_STRICT_FENCE");
+    return e != nullptr && e[0] != '\0' && e[0] != '0';
+}
+inline void verify_publish_store_fence(bool strict_fence) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (strict_fence) std::atomic_thread_fence(std::memory_order_seq_cst);
+    else std::atomic_thread_fence(std::memory_order_release);
+    strata_store_fence();
+#else
+    (void) strict_fence;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    strata_store_fence();
+#endif
+}
+inline void verify_write_doorbell(volatile uint32_t* flag, uint32_t val) {
+    *flag = val;
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+    strata_store_fence();
+#endif
+}
+#if defined(STRATA_USE_HIP)
+inline bool device_is_gfx12() {
+    static strata::core::PerDeviceFlag<> gfx12_dev;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return gfx12_dev.get(dev, [](int d) {
+        cudaDeviceProp p;
+        return cudaGetDeviceProperties(&p, d) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName);
+    });
+}
+#endif
+inline bool g_lfuse() { return env_is_one("STRATA_LFUSE"); }
 // STRATA_ROUTE_RESIDENT=<margin logits> (+ STRATA_ROUTE_RESIDENT_RANKS=lo-hi, default 6-9): residency-biased routing.
 struct RouteResidentCfg;
 RouteResidentCfg& route_resident_cfg();
@@ -98,13 +139,13 @@ bool owns_qsa(const SessionState& s, int64_t qi, int64_t count) {
            qi - s.qsa_ord0 < s.qsa_alloc;
 }
 
-inline bool g_lfuse_gate() { const bool on = [] { const char* v = std::getenv("STRATA_LFUSE_GATE"); return v == nullptr || v[0] != '0'; }(); return on; }
-inline bool g_lfuse_pair() { const bool on = [] { const char* v = std::getenv("STRATA_LFUSE_PAIR"); return v == nullptr || v[0] != '0'; }(); return on; }
-inline bool g_qdedup() { const bool on = strata::core::resolve_fusion_flag("STRATA_VERIFY_QDEDUP", /*fallback_mega_fuse=*/true); return on; }
+inline bool g_lfuse_gate() { return env_default_on("STRATA_LFUSE_GATE"); }
+inline bool g_lfuse_pair() { return env_default_on("STRATA_LFUSE_PAIR"); }
+inline bool g_qdedup() { return strata::core::resolve_fusion_flag("STRATA_VERIFY_QDEDUP", /*fallback_mega_fuse=*/true); }
 // S26 STRATA_QFUSE=1: activation q8_1 images written by their producers (the GDN output norm) - the same bytes
 // fork F4 (Eddoursul): 2-4 token dense projections read an interleaved copy of the q8_1 activations (bitwise the same
 // outputs); STRATA_MMVQ_IL=0 keeps native_mmvq's multi-column kernels
-inline bool g_mmvq_il() { const bool on = [] { const char* v = std::getenv("STRATA_MMVQ_IL"); return v == nullptr || v[0] != '0'; }(); return on; }
+inline bool g_mmvq_il() { return env_default_on("STRATA_MMVQ_IL"); }
 // STRATA_SELECT_LONG=1 (opt-in): a window graph past select_long_at() cells takes the long-context QSA select
 // (qsa_block_topk_long's multi-CTA top-k through topk_scratch_, qsa_block_scores_long's shuffle-free decode scorer;
 // both compute capability 6.x by default, the same ids and score bits).  Each costs ~6 more kernels a call, which only
@@ -142,19 +183,9 @@ inline int64_t select_long_at() {
 // STRATA_QFUSE_HC: hyper-connection read writes consumer q8_1 image (opt-in or via STRATA_DECODE_MEGA_FUSE on gfx1101; gfx12 default).
 inline bool g_qfuse_hc() {
 #if defined(STRATA_USE_HIP)
-    const int forced = [] {
-        const char* v = std::getenv("STRATA_QFUSE_HC");
-        return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
-    }();
+    const int forced = env_opt_bool("STRATA_QFUSE_HC");
     if (forced >= 0) return forced == 1;
-    if (strata::core::decode_mega_fuse_enabled()) return true;
-    static strata::core::PerDeviceFlag<> gfx12_dev;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
-    return gfx12_dev.get(dev, [](int d) {
-        cudaDeviceProp p;
-        return cudaGetDeviceProperties(&p, d) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName);
-    });
+    return strata::core::decode_mega_fuse_enabled() || device_is_gfx12();
 #else
     return false;
 #endif
@@ -217,15 +248,11 @@ inline float g_route_prior() {
 }
 // STRATA_ROUTE_WIN=1: non-native router in one launch pair per layer (opt-in on gfx1101).
 inline bool route_window_on() {
-    const bool on = [] {
-        const char* v = std::getenv("STRATA_ROUTE_WIN");
 #if defined(STRATA_HIP_GFX906)
-        return v == nullptr || v[0] != '0';
+    return env_default_on("STRATA_ROUTE_WIN");
 #else
-        return v != nullptr && v[0] == '1';
+    return env_is_one("STRATA_ROUTE_WIN");
 #endif
-    }();
-    return on;
 }
 // Route 256-expert top-8 MoE models through the batched native router
 // (bf16_gemv_fp32_mmvf_multi + native_router_topk) in verify.cpp.
@@ -417,11 +444,7 @@ bool env_nonzero(const char* name) {
 std::atomic<bool> g_mk_off{false};
 bool g_megakernel() {
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    const bool on = [] {
-        const char* v = std::getenv("STRATA_MEGAKERNEL");
-        return v != nullptr && std::atoi(v) != 0;
-    }();
-    return on && !g_mk_off.load(std::memory_order_relaxed);
+    return env_nonzero("STRATA_MEGAKERNEL") && !g_mk_off.load(std::memory_order_relaxed);
 #else
     return false;
 #endif
@@ -445,15 +468,12 @@ bool batch_self_commits(const int* rows, int S) { return g_batch_self_commit && 
 // Qwen IQ3_S: decode -6.4% with it, ids identical), so there the table leaves it out and this default (off on HIP) applies.
 // Read on first use, after that table ran.
 bool sh_stream_on() {
-    const bool on = [] {
-        if (const char* v = std::getenv("STRATA_SH_STREAM")) return v[0] != '0';
+    if (const char* v = std::getenv("STRATA_SH_STREAM")) return v[0] != '0';
 #if defined(STRATA_USE_HIP)
-        return false;
+    return false;
 #else
-        return true;
+    return true;
 #endif
-    }();
-    return on;
 }
 
 // 0.2.2: the zero-doorbell window graph has one host wait, the PLE flag (layer 1's wait kernel spins until the host has read
@@ -465,31 +485,24 @@ bool sh_stream_on() {
 // first costs about 1.4% decode on gfx1151).  Mode 0: never, 1: every launch, 2: the first launch of each graph.  Default:
 // 2 on HIP, 0 elsewhere (the CUDA path is unchanged).  STRATA_VERIFY_EARLY_PLE_FLAG=0 / 1 / 2 forces a mode.
 int early_ple_flag_mode() {
-    const int mode = [] {
-        if (const char* v = std::getenv("STRATA_VERIFY_EARLY_PLE_FLAG")) return std::atoi(v) < 0 ? 0 : std::min(2, std::atoi(v));
+    if (const char* v = std::getenv("STRATA_VERIFY_EARLY_PLE_FLAG")) {
+        const int x = std::atoi(v);
+        return x < 0 ? 0 : std::min(2, x);
+    }
 #if defined(STRATA_USE_HIP)
-        return 2;
+    return 2;
 #else
-        return 0;
+    return 0;
 #endif
-    }();
-    return mode;
 }
 
 // Head hyper-connection read for the window's tokens in one launch set (CUDA default on; HIP opt-in STRATA_HEAD_MIX_MULTI=1).
 bool head_mix_multi_enabled() {
 #if defined(STRATA_USE_HIP)
-    const bool on = [] {
-        const char* v = std::getenv("STRATA_HEAD_MIX_MULTI");
-        return v != nullptr && std::atoi(v) != 0;
-    }();
-    return on;
+    return env_nonzero("STRATA_HEAD_MIX_MULTI");
 #else
-    const bool on = [] {
-        const char* v = std::getenv("STRATA_HEAD_MIX_MULTI");
-        return v == nullptr || std::atoi(v) != 0;
-    }();
-    return on;
+    const int e = env_opt_bool("STRATA_HEAD_MIX_MULTI");
+    return e < 0 || e != 0;
 #endif
 }
 
@@ -517,25 +530,14 @@ bool device_is_sm75() {
 // Folded host-flag wait (wait_copy_i32_from_mapped, copy_rows_from_mapped_after).
 bool fuse_wait_on() {
 #if defined(STRATA_USE_HIP)
-    const int env = [] {
-        const char* v = std::getenv("STRATA_FUSE_WAIT");
-        return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
-    }();
+    const int env = env_opt_bool("STRATA_FUSE_WAIT");
     if (env >= 0) return env != 0;
-    if (strata::core::decode_mega_fuse_enabled() || strata::core::is_zero_copy_moe_mailbox_enabled()) return true;
-    static std::atomic<int> per_dev[64];
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    int v = per_dev[dev].load(std::memory_order_relaxed);
-    if (!v) {
-        cudaDeviceProp p;
-        v = cudaGetDeviceProperties(&p, dev) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) ? 2 : 1;
-        per_dev[dev].store(v, std::memory_order_relaxed);
-    }
-    return v == 2;
+    return strata::core::decode_mega_fuse_enabled() || strata::core::is_zero_copy_moe_mailbox_enabled() || device_is_gfx12();
 #else
-    const int env = [] { const char* v = std::getenv("STRATA_FUSE_WAIT"); return v != nullptr ? std::atoi(v) : -1; }();
-    if (env >= 0) return env == 1 || env == 2;
+    if (const char* v = std::getenv("STRATA_FUSE_WAIT")) {
+        const int env = std::atoi(v);
+        return env == 1 || env == 2;
+    }
     return device_is_sm75();
 #endif
 }
@@ -544,16 +546,15 @@ bool fuse_rows_on() {
 #if defined(STRATA_USE_HIP)
     return fuse_wait_on();
 #else
-    const bool on = [] { const char* v = std::getenv("STRATA_FUSE_WAIT"); return v != nullptr && std::atoi(v) == 1; }();
-    return on;
+    const char* v = std::getenv("STRATA_FUSE_WAIT");
+    return v != nullptr && std::atoi(v) == 1;
 #endif
 }
 
 // STRATA_FUSE_CONVAB=1: GDN conv + a/b projections in one launch (HIP; CUDA always false).
 bool fuse_convab_on() {
 #if defined(STRATA_USE_HIP)
-    const bool on = strata::core::resolve_fusion_flag("STRATA_FUSE_CONVAB", /*fallback_mega_fuse=*/true);
-    return on;
+    return strata::core::resolve_fusion_flag("STRATA_FUSE_CONVAB", /*fallback_mega_fuse=*/true);
 #else
     return false;
 #endif
@@ -562,19 +563,9 @@ bool fuse_convab_on() {
 // STRATA_FUSE_HITS: moe_hit_add folded into the combine (HIP; CUDA always false).
 bool fuse_hits_on() {
 #if defined(STRATA_USE_HIP)
-    const int env = [] { const char* v = std::getenv("STRATA_FUSE_HITS"); return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
+    const int env = env_opt_bool("STRATA_FUSE_HITS");
     if (env >= 0) return env != 0;
-    if (strata::core::decode_mega_fuse_enabled() || strata::core::is_zero_copy_moe_mailbox_enabled()) return true;
-    static std::atomic<int> per_dev[64];
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    int v = per_dev[dev].load(std::memory_order_relaxed);
-    if (!v) {
-        cudaDeviceProp p;
-        v = cudaGetDeviceProperties(&p, dev) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) ? 2 : 1;
-        per_dev[dev].store(v, std::memory_order_relaxed);
-    }
-    return v == 2;
+    return strata::core::decode_mega_fuse_enabled() || strata::core::is_zero_copy_moe_mailbox_enabled() || device_is_gfx12();
 #else
     return false;
 #endif
@@ -582,17 +573,10 @@ bool fuse_hits_on() {
 
 bool one_token_self_commit() {
 #if defined(STRATA_USE_HIP)
-    const bool on = [] {
-        const char* v = std::getenv("STRATA_ONE_TOKEN_COMMIT");   // HIP: opt-in (=1)
-        return v != nullptr && std::atoi(v) != 0;
-    }();
-    return on;
+    return env_nonzero("STRATA_ONE_TOKEN_COMMIT");   // HIP: opt-in (=1)
 #else
-    const bool on = [] {
-        const char* v = std::getenv("STRATA_ONE_TOKEN_COMMIT");
-        return v == nullptr || std::atoi(v) != 0;
-    }();
-    return on;
+    const int e = env_opt_bool("STRATA_ONE_TOKEN_COMMIT");
+    return e < 0 || e != 0;
 #endif
 }
 

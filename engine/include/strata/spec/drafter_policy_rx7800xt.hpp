@@ -88,15 +88,29 @@ inline bool is_online_policy_env_enabled(EnvLookupFn lookup = default_env_lookup
     return v != nullptr && std::strcmp(v, "1") == 0;
 }
 
+namespace detail {
+inline bool ascii_ieq(const char* s, const char* lower_target) noexcept {
+    if (s == nullptr || lower_target == nullptr) return false;
+    while (*s != '\0' && *lower_target != '\0') {
+        unsigned char c = static_cast<unsigned char>(*s);
+        if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+        if (static_cast<char>(c) != *lower_target) return false;
+        ++s;
+        ++lower_target;
+    }
+    return *s == '\0' && *lower_target == '\0';
+}
+}  // namespace detail
+
 /// Dynamic opt-in parser for `STRATA_SWIFT_TASK_DRAFT_VOCAB` (never static-const cached, never presence-only).
 inline bool is_swift_task_draft_vocab_env_enabled(EnvLookupFn lookup = default_env_lookup) noexcept {
     if (lookup == nullptr) return false;
     const char* v = lookup(kSwiftTaskDraftVocabEnvVar);
     if (v == nullptr || v[0] == '\0') return false;
-    return std::strcmp(v, "1") == 0 || std::strcmp(v, "auto") == 0 || std::strcmp(v, "on") == 0 ||
-           std::strcmp(v, "true") == 0 || std::strcmp(v, "ja") == 0 || std::strcmp(v, "code") == 0 ||
-           std::strcmp(v, "ja_code") == 0 || std::strcmp(v, "ja-code") == 0 ||
-           std::strcmp(v, "general") == 0;
+    return detail::ascii_ieq(v, "1") || detail::ascii_ieq(v, "auto") || detail::ascii_ieq(v, "on") ||
+           detail::ascii_ieq(v, "true") || detail::ascii_ieq(v, "ja") || detail::ascii_ieq(v, "japanese") ||
+           detail::ascii_ieq(v, "code") || detail::ascii_ieq(v, "ja_code") || detail::ascii_ieq(v, "ja-code") ||
+           detail::ascii_ieq(v, "jacode") || detail::ascii_ieq(v, "general") || detail::ascii_ieq(v, "en");
 }
 
 /// Dynamic opt-in parser for `STRATA_SWIFT_SAM_HYBRID` (never static-const cached, never presence-only).
@@ -104,7 +118,7 @@ inline bool is_swift_sam_hybrid_env_enabled(EnvLookupFn lookup = default_env_loo
     if (lookup == nullptr) return false;
     const char* v = lookup(kSwiftSamHybridEnvVar);
     if (v == nullptr || v[0] == '\0') return false;
-    return std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 || std::strcmp(v, "true") == 0;
+    return detail::ascii_ieq(v, "1") || detail::ascii_ieq(v, "on") || detail::ascii_ieq(v, "true");
 }
 
 /// Hard Linear-Only invariant for 30-layer GDN: unconditionally rejects Tree-Verify.
@@ -238,7 +252,6 @@ public:
     static constexpr double kDepthPriorN = 3.0;
     static constexpr double kMonoHuberFloorMs = 0.25;
     static constexpr double kMonoHuberRel = 0.35;
-    static constexpr double kStaleRounds = 300.0;
 
     struct MonoCycleModel {
         double t_base = 0.0;
@@ -302,7 +315,27 @@ public:
 
     /// Monotone sub-linear verify scaling feature phi(B): phi(1) = 0, phi(2) = 1.
     static double verify_phi(int verify_rows) noexcept {
+        static constexpr double kPhiLut[kMaxT + 1] = {
+            0.0,
+            0.0,
+            1.0,
+            1.8025009252216604,
+            2.5442106516410505,
+            3.2490095854249419,
+            3.9275751511588215,
+            4.585942053541797,
+            5.2279729761982372,
+            5.8563427837825017,
+            6.4730078399237794,
+            7.0794578438413787,
+            7.6768628595491561,
+            8.2661647945220107,
+            8.8481372252475854,
+            9.4234261266311599,
+            9.9925785346989837,
+        };
         if (verify_rows <= 1) return 0.0;
+        if (verify_rows <= kMaxT) return kPhiLut[static_cast<std::size_t>(verify_rows)];
         return std::pow(static_cast<double>(verify_rows - 1), 0.85);
     }
 
@@ -351,95 +384,38 @@ public:
 
     /// MTP global calibrated acceptance probability.
     double mtp_draft_q(float p) const noexcept {
-        const double pd = std::isfinite(p) ? std::clamp(static_cast<double>(p), 0.0, 1.0) : 0.0;
-        const double calib =
-            (dq_ok_ + kPriorN * kDraftPrior) / (dq_p_ + kPriorN * kDraftPrior);
-        return std::clamp(pd * calib, 0.0, 1.0);
+        return mtp_calib_.global_q(p, kDraftPrior, kDraftPrior);
     }
 
     /// MTP per-depth calibrated acceptance probability (empirical-Bayes shrinkage to MTP global).
     double mtp_draft_q_at(float p, int depth) const noexcept {
-        const double pd = std::isfinite(p) ? std::clamp(static_cast<double>(p), 0.0, 1.0) : 0.0;
-        const double global_calib =
-            (dq_ok_ + kPriorN * kDraftPrior) / (dq_p_ + kPriorN * kDraftPrior);
-        double calib = global_calib;
-        if (depth >= 0 && depth < kMaxT && dq_n_d_[static_cast<std::size_t>(depth)] > 0.0) {
-            const double prior_p = kDepthPriorN * kDraftPrior;
-            calib = (dq_ok_d_[static_cast<std::size_t>(depth)] + prior_p * global_calib) /
-                    (dq_p_d_[static_cast<std::size_t>(depth)] + prior_p);
-        }
-        return std::clamp(pd * calib, 0.0, 1.0);
+        return mtp_calib_.q_at(p, depth, kDraftPrior, kDraftPrior);
     }
 
     /// Parallel block drafter (`DFlash2`/`BDraft2`/`DSpark`/`DFly2`) per-depth calibrated
-    /// conditional acceptance probability (strictly separated from MTP's `dq_*`).
+    /// conditional acceptance probability (strictly separated from MTP's calibration).
     double df2_draft_q_at(float p, int depth) const noexcept {
-        const double pd = std::isfinite(p) ? std::clamp(static_cast<double>(p), 0.0, 1.0) : 0.0;
-        const double global_calib =
-            (df2_dq_ok_ + kPriorN * kDf2DraftPrior) / (df2_dq_p_ + kPriorN * kDf2PriorMeanP);
-        double calib = global_calib;
-        if (depth >= 0 && depth < kMaxT && df2_dq_n_d_[static_cast<std::size_t>(depth)] > 0.0) {
-            const double prior_p = kDepthPriorN * kDf2PriorMeanP;
-            calib = (df2_dq_ok_d_[static_cast<std::size_t>(depth)] + prior_p * global_calib) /
-                    (df2_dq_p_d_[static_cast<std::size_t>(depth)] + prior_p);
-        }
-        return std::clamp(pd * calib, 0.0, 1.0);
+        return df2_calib_.q_at(p, depth, kDf2DraftPrior, kDf2PriorMeanP);
     }
 
-    /// Observe MTP draft verification outcomes (updates ONLY `dq_*` and `dq_*_d_`).
+    /// Observe MTP draft verification outcomes (updates ONLY MTP calibration).
     PolicyStatus observe_mtp_drafts(const float* probs, int t, int accepted,
                                     VerifyTopology req_topology = VerifyTopology::LinearChain) noexcept {
         const PolicyStatus st = check_ready(req_topology);
         if (st != PolicyStatus::Ok) return st;
         if (probs == nullptr || t <= 1) return PolicyStatus::RejectedInvalidInput;
-        const int acc = (std::max)(0, accepted);
-        dq_ok_ *= kDecay;
-        dq_p_ *= kDecay;
-        dq_n_ *= kDecay;
-        const int max_d = (std::min)(t - 1, kMaxT);
-        for (int d = 0; d < max_d && d <= acc; ++d) {
-            const double raw_p = static_cast<double>(probs[d]);
-            const double pd = std::isfinite(raw_p) ? std::clamp(raw_p, 0.0, 1.0) : 0.0;
-            const double ok = d < acc ? 1.0 : 0.0;
-            dq_n_ += 1.0;
-            dq_p_ += pd;
-            dq_ok_ += ok;
-            dq_ok_d_[static_cast<std::size_t>(d)] =
-                dq_ok_d_[static_cast<std::size_t>(d)] * kDecay + ok;
-            dq_p_d_[static_cast<std::size_t>(d)] =
-                dq_p_d_[static_cast<std::size_t>(d)] * kDecay + pd;
-            dq_n_d_[static_cast<std::size_t>(d)] =
-                dq_n_d_[static_cast<std::size_t>(d)] * kDecay + 1.0;
-        }
+        mtp_calib_.observe(probs, t, accepted);
         return PolicyStatus::Ok;
     }
 
-    /// Observe parallel block drafter verification outcomes (updates ONLY `df2_dq_*` & `df2_dq_*_d_`).
+    /// Observe parallel block drafter verification outcomes (updates ONLY DF2 calibration).
     PolicyStatus observe_df2_drafts(const float* probs, int t, int accepted,
                                     VerifyTopology req_topology = VerifyTopology::LinearChain) noexcept {
         const PolicyStatus st = check_ready(req_topology);
         if (st != PolicyStatus::Ok) return st;
         if (probs == nullptr || t <= 1) return PolicyStatus::RejectedInvalidInput;
-        const int acc = (std::max)(0, accepted);
         df2_rounds_ += 1.0;
-        df2_dq_ok_ *= kDecay;
-        df2_dq_p_ *= kDecay;
-        df2_dq_n_ *= kDecay;
-        const int max_d = (std::min)(t - 1, kMaxT);
-        for (int d = 0; d < max_d && d <= acc; ++d) {
-            const double raw_p = static_cast<double>(probs[d]);
-            const double pd = std::isfinite(raw_p) ? std::clamp(raw_p, 0.0, 1.0) : 0.0;
-            const double ok = d < acc ? 1.0 : 0.0;
-            df2_dq_n_ += 1.0;
-            df2_dq_p_ += pd;
-            df2_dq_ok_ += ok;
-            df2_dq_ok_d_[static_cast<std::size_t>(d)] =
-                df2_dq_ok_d_[static_cast<std::size_t>(d)] * kDecay + ok;
-            df2_dq_p_d_[static_cast<std::size_t>(d)] =
-                df2_dq_p_d_[static_cast<std::size_t>(d)] * kDecay + pd;
-            df2_dq_n_d_[static_cast<std::size_t>(d)] =
-                df2_dq_n_d_[static_cast<std::size_t>(d)] * kDecay + 1.0;
-        }
+        df2_calib_.observe(probs, t, accepted);
         return PolicyStatus::Ok;
     }
 
@@ -562,22 +538,10 @@ public:
         res.fallback_window = fb_t;
         res.window = fb_t;
 
-        const PolicyStatus topo_status =
-            validate_linear_only_topology(req_topology, cfg_.gdn_recurrent_layers);
-        if (topo_status != PolicyStatus::Ok) {
-            res.status = topo_status;
-            res.window = 1;
-            return res;
-        }
-        const PolicyStatus cfg_topo_status =
-            validate_linear_only_topology(cfg_.topology, cfg_.gdn_recurrent_layers);
-        if (cfg_topo_status != PolicyStatus::Ok) {
-            res.status = cfg_topo_status;
-            res.window = 1;
-            return res;
-        }
-        if (!cfg_.enabled) {
-            res.status = PolicyStatus::RejectedDisabledByDefault;
+        const PolicyStatus st = check_ready(req_topology);
+        if (st != PolicyStatus::Ok) {
+            res.status = st;
+            if (st != PolicyStatus::RejectedDisabledByDefault) res.window = 1;
             return res;
         }
         if (clamped_max_t <= 1 || probs == nullptr) {
@@ -708,7 +672,8 @@ public:
 
     SeparatedStatsSnapshot stats_snapshot() const noexcept {
         return SeparatedStatsSnapshot{
-            dq_ok_, dq_p_, dq_n_, df2_dq_ok_, df2_dq_p_, df2_dq_n_, df2_rounds_, rounds_,
+            mtp_calib_.ok, mtp_calib_.p, mtp_calib_.n,
+            df2_calib_.ok, df2_calib_.p, df2_calib_.n, df2_rounds_, rounds_,
         };
     }
 
@@ -747,7 +712,6 @@ private:
                     cost_[bi][ti] = cost_[oi][ti];
                     cost_steps_[bi][ti] = cost_steps_[oi][ti];
                     cost_n_[bi][ti] = fixed_ ? cost_n_[oi][ti] : (std::min)(cost_n_[oi][ti], 1.0);
-                    last_[bi][ti] = last_[oi][ti];
                     mono_cost_[bi][ti] = mono_cost_[oi][ti];
                 }
                 mono_[bi] = mono_[oi];
@@ -787,7 +751,6 @@ private:
         cost_[b][ti] = has ? (1.0 - alpha) * cost_[b][ti] + alpha * sample_ms : sample_ms;
         cost_steps_[b][ti] = has ? (1.0 - alpha) * cost_steps_[b][ti] + alpha * ds : ds;
         cost_n_[b][ti] += w;
-        last_[b][ti] = rounds_;
     }
 
     void update_mono_model(int b, int verify_rows, int draft_steps, double round_ms) noexcept {
@@ -928,8 +891,52 @@ private:
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> cost_{};
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> cost_n_{};
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> cost_steps_{};
+    struct DraftCalib {
+        double ok = 0.0;
+        double p = 0.0;
+        double n = 0.0;
+        std::array<double, kMaxT> ok_d{};
+        std::array<double, kMaxT> p_d{};
+        std::array<double, kMaxT> n_d{};
+
+        double global_q(float raw_p, double prior_ok_rate, double prior_mean_p) const noexcept {
+            const double pd = std::isfinite(raw_p) ? std::clamp(static_cast<double>(raw_p), 0.0, 1.0) : 0.0;
+            const double calib = (ok + kPriorN * prior_ok_rate) / (p + kPriorN * prior_mean_p);
+            return std::clamp(pd * calib, 0.0, 1.0);
+        }
+        double q_at(float raw_p, int depth, double prior_ok_rate, double prior_mean_p) const noexcept {
+            const double pd = std::isfinite(raw_p) ? std::clamp(static_cast<double>(raw_p), 0.0, 1.0) : 0.0;
+            const double global_calib = (ok + kPriorN * prior_ok_rate) / (p + kPriorN * prior_mean_p);
+            double calib = global_calib;
+            if (depth >= 0 && depth < kMaxT && n_d[static_cast<std::size_t>(depth)] > 0.0) {
+                const double prior_p = kDepthPriorN * prior_mean_p;
+                const auto di = static_cast<std::size_t>(depth);
+                calib = (ok_d[di] + prior_p * global_calib) / (p_d[di] + prior_p);
+            }
+            return std::clamp(pd * calib, 0.0, 1.0);
+        }
+        void observe(const float* probs, int t, int accepted) noexcept {
+            const int acc = (std::max)(0, accepted);
+            ok *= kDecay;
+            p *= kDecay;
+            n *= kDecay;
+            const int max_d = (std::min)(t - 1, kMaxT);
+            for (int d = 0; d < max_d && d <= acc; ++d) {
+                const double raw_p = static_cast<double>(probs[d]);
+                const double pd = std::isfinite(raw_p) ? std::clamp(raw_p, 0.0, 1.0) : 0.0;
+                const double hit = d < acc ? 1.0 : 0.0;
+                const auto di = static_cast<std::size_t>(d);
+                n += 1.0;
+                p += pd;
+                ok += hit;
+                ok_d[di] = ok_d[di] * kDecay + hit;
+                p_d[di] = p_d[di] * kDecay + pd;
+                n_d[di] = n_d[di] * kDecay + 1.0;
+            }
+        }
+    };
+
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> mono_cost_{};
-    std::array<std::array<double, kMaxT + 1>, kCtxBuckets> last_{};
     std::array<MonoCycleModel, kCtxBuckets> mono_{};
 
     std::array<double, kMaxT + 1> mtp_tok_{};
@@ -939,22 +946,9 @@ private:
     std::array<double, kBuckets> ok_{};
     std::array<double, kBuckets> bad_{};
 
-    // MTP calibration tables (strictly separated from df2_dq_*)
-    double dq_ok_ = 0.0;
-    double dq_p_ = 0.0;
-    double dq_n_ = 0.0;
-    std::array<double, kMaxT> dq_ok_d_{};
-    std::array<double, kMaxT> dq_p_d_{};
-    std::array<double, kMaxT> dq_n_d_{};
-
-    // Parallel block drafter calibration tables (strictly separated from dq_*)
-    double df2_dq_ok_ = 0.0;
-    double df2_dq_p_ = 0.0;
-    double df2_dq_n_ = 0.0;
+    DraftCalib mtp_calib_{};
+    DraftCalib df2_calib_{};
     double df2_rounds_ = 0.0;
-    std::array<double, kMaxT> df2_dq_ok_d_{};
-    std::array<double, kMaxT> df2_dq_p_d_{};
-    std::array<double, kMaxT> df2_dq_n_d_{};
 };
 
 // ============================================================================

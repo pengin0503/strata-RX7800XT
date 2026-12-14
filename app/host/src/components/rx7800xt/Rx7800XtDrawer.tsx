@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useRef, useState, type CSSProperties } from 'react';
 import { Btn, Dialog, Panel, PanelHead, Pill, Seg } from '../ui';
 import { api } from '../../lib/client';
 import { tr } from '../../lib/i18n';
@@ -11,6 +11,7 @@ type DrawerTab = 'health' | 'tune' | 'tools';
 type UltraKpiLevel = 'GREEN' | 'YELLOW' | 'RED' | 'UNKNOWN';
 type GovernorState = 'normal' | 'guarded' | 'degraded' | 'critical';
 type Rx7800XtLocaleKey = keyof typeof en;
+type PillTone = 'accent' | 'warn' | 'danger' | 'plain';
 
 interface ProfileItem { id: string; name: string; labelKey?: Rx7800XtLocaleKey; active?: boolean; }
 interface ProfilesResponse { activeId?: string; mtpEnabled?: boolean; mtpRefreshDate?: string; profiles: ProfileItem[]; }
@@ -131,15 +132,46 @@ interface GovernorStatusResponse {
   };
 }
 
-const PROFILE_FALLBACK_KEYS: Record<string, Rx7800XtLocaleKey> = {
+const TEMPLATE_VAR_RE = /\{(\d+)\}/g;
+
+const PROFILE_FALLBACK_KEYS: Readonly<Record<string, Rx7800XtLocaleKey>> = {
   balanced_40_40_20: 'presetBalanced404020',
   vram_fast_256k: 'presetVramFast256k',
   max_ctx_1m: 'presetMaxCtx1m',
 };
 
+const GOVERNOR_STATE_KEYS: Readonly<Record<GovernorState, Rx7800XtLocaleKey>> = {
+  normal: 'ultraGovernorNormal',
+  guarded: 'ultraGovernorGuarded',
+  degraded: 'ultraGovernorDegraded',
+  critical: 'ultraGovernorCritical',
+};
+
+const LEVEL_TEXT_KEYS: Readonly<Record<string, Rx7800XtLocaleKey>> = {
+  GREEN: 'levelGreen',
+  YELLOW: 'levelYellow',
+  ORANGE: 'levelOrange',
+  RED: 'levelRed',
+};
+
+const METRIC_ROW_STYLE: CSSProperties = { paddingBlock: 6 };
+const M0_STYLE: CSSProperties = { margin: 0 };
+const STACK_GAP_14: CSSProperties = { gap: 14 };
+const STACK_GAP_12: CSSProperties = { gap: 12 };
+const STACK_GAP_8: CSSProperties = { gap: 8 };
+const STACK_GAP_2: CSSProperties = { gap: 2 };
+const DL_STYLE: CSSProperties = { gap: 2, marginTop: 8, marginBottom: 0 };
+const ROW_WRAP_8: CSSProperties = { gap: 8, flexWrap: 'wrap' };
+const ROW_WRAP_6: CSSProperties = { gap: 6, flexWrap: 'wrap' };
+const ALERT_HEADER_STYLE: CSSProperties = { gap: 6, alignItems: 'center', flexWrap: 'wrap' };
+const ACTION_ROW_STYLE: CSSProperties = { gap: 8, marginTop: 10 };
+const MT10_STYLE: CSSProperties = { marginTop: 10 };
+const MT12_STYLE: CSSProperties = { marginTop: 12 };
+const PROFILES_LIST_STYLE: CSSProperties = { gap: 8, marginTop: 8 };
+
 function formatTemplate(template: string, values?: readonly unknown[]): string {
   if (!values) return template;
-  return template.replace(/\{(\d+)\}/g, (_, index) => String(values[Number(index)] ?? ''));
+  return template.replace(TEMPLATE_VAR_RE, (_, index) => String(values[Number(index)] ?? ''));
 }
 
 function rxText(language: string | undefined, key: Rx7800XtLocaleKey, values?: readonly unknown[]): string {
@@ -173,50 +205,27 @@ function profileLabel(language: string | undefined, profile: ProfileItem): strin
   return profile.name;
 }
 
-function pillTone(level?: Rx7800XtHealthLevel): 'accent' | 'warn' | 'danger' | 'plain' {
+function levelTone(level?: Rx7800XtHealthLevel | UltraKpiLevel): PillTone {
   if (level === 'GREEN') return 'accent';
   if (level === 'YELLOW' || level === 'ORANGE') return 'warn';
   if (level === 'RED') return 'danger';
   return 'plain';
 }
 
-function ultraLevelTone(level?: UltraKpiLevel): 'accent' | 'warn' | 'danger' | 'plain' {
-  if (level === 'GREEN') return 'accent';
-  if (level === 'YELLOW') return 'warn';
-  if (level === 'RED') return 'danger';
-  return 'plain';
-}
-
-function governorStateLabel(language: string | undefined, state?: GovernorState): string {
-  if (state === 'normal') return rxText(language, 'ultraGovernorNormal');
-  if (state === 'guarded') return rxText(language, 'ultraGovernorGuarded');
-  if (state === 'degraded') return rxText(language, 'ultraGovernorDegraded');
-  if (state === 'critical') return rxText(language, 'ultraGovernorCritical');
-  return '—';
-}
-
 function formatTokensCompact(tokens?: number | null): string {
-  if (!isFin(tokens)) return '—';
+  if (!isFin(tokens) || tokens < 0) return '—';
   if (tokens >= 1000 && tokens % 1000 === 0) return `${Math.round(tokens / 1000)}K`;
   return Math.round(tokens).toLocaleString('en-US');
 }
 
-function levelText(language: string | undefined, level?: Rx7800XtHealthLevel): string {
-  if (level === 'GREEN') return rxText(language, 'levelGreen');
-  if (level === 'YELLOW') return rxText(language, 'levelYellow');
-  if (level === 'ORANGE') return rxText(language, 'levelOrange');
-  if (level === 'RED') return rxText(language, 'levelRed');
-  return rxText(language, 'levelOffline');
-}
-
-function MetricRow({ label, value }: { label: string; value: string }) {
+const MetricRow = memo(function MetricRow({ label, value }: { label: string; value: string }) {
   return (
-    <div className="row row--between" style={{ paddingBlock: 6 }}>
+    <div className="row row--between" style={METRIC_ROW_STYLE}>
       <dt className="small muted">{label}</dt>
-      <dd className="strong num" style={{ margin: 0 }}>{value}</dd>
+      <dd className="strong num" style={M0_STYLE}>{value}</dd>
     </div>
   );
-}
+});
 
 export function Rx7800XtDrawer({
   open,
@@ -230,9 +239,13 @@ export function Rx7800XtDrawer({
   onRefreshHealth: () => void;
 }) {
   const language = useStore((s) => s.language);
-  const t = (key: Rx7800XtLocaleKey, values?: readonly unknown[]) => rxText(language, key, values);
+  const t = useCallback(
+    (key: Rx7800XtLocaleKey, values?: readonly unknown[]) => rxText(language, key, values),
+    [language],
+  );
   const panelId = useId();
   const mountedRef = useRef(true);
+  const busyRef = useRef(false);
   const refreshAbortRef = useRef<AbortController | null>(null);
   const [tab, setTab] = useState<DrawerTab>('health');
   const [notice, setNotice] = useState('');
@@ -253,55 +266,49 @@ export function Rx7800XtDrawer({
     };
   }, []);
 
-  const loadProfiles = useCallback(async (signal?: AbortSignal) => {
+  const loadInto = useCallback(async <T,>(
+    fetcher: (sig?: AbortSignal) => Promise<T>,
+    setter: (v: T | null) => void,
+    signal?: AbortSignal,
+  ) => {
     const sig = signal ?? refreshAbortRef.current?.signal;
     try {
-      const data = await (sig ? api.get<ProfilesResponse>('/api/rx7800xt/profiles', sig) : api.get<ProfilesResponse>('/api/rx7800xt/profiles'));
-      if (mountedRef.current && !sig?.aborted) setProfiles(data && typeof data === 'object' ? data : null);
+      const data = await fetcher(sig);
+      if (mountedRef.current && !sig?.aborted) setter(data && typeof data === 'object' ? data : null);
     } catch {
-      if (mountedRef.current && !sig?.aborted) setProfiles(null);
+      if (mountedRef.current && !sig?.aborted) setter(null);
     }
   }, []);
 
-  const loadTelemetry = useCallback(async (signal?: AbortSignal) => {
-    const sig = signal ?? refreshAbortRef.current?.signal;
-    try {
-      const data = await (sig ? api.get<TelemetryResponse>('/api/rx7800xt/telemetry', sig) : api.get<TelemetryResponse>('/api/rx7800xt/telemetry'));
-      if (mountedRef.current && !sig?.aborted) setTelemetry(data && typeof data === 'object' ? data : null);
-    } catch {
-      if (mountedRef.current && !sig?.aborted) setTelemetry(null);
-    }
-  }, []);
+  const loadProfiles = useCallback(
+    (signal?: AbortSignal) =>
+      loadInto((sig) => (sig ? api.get<ProfilesResponse>('/api/rx7800xt/profiles', sig) : api.get<ProfilesResponse>('/api/rx7800xt/profiles')), setProfiles, signal),
+    [loadInto],
+  );
 
-  const loadBootCheck = useCallback(async (signal?: AbortSignal) => {
-    const sig = signal ?? refreshAbortRef.current?.signal;
-    try {
-      const data = await (sig ? api.get<BootCheckResponse>('/api/rx7800xt/boot-check', sig) : api.get<BootCheckResponse>('/api/rx7800xt/boot-check'));
-      if (mountedRef.current && !sig?.aborted) setBootCheck(data && typeof data === 'object' ? data : null);
-    } catch {
-      if (mountedRef.current && !sig?.aborted) setBootCheck(null);
-    }
-  }, []);
+  const loadTelemetry = useCallback(
+    (signal?: AbortSignal) =>
+      loadInto((sig) => (sig ? api.get<TelemetryResponse>('/api/rx7800xt/telemetry', sig) : api.get<TelemetryResponse>('/api/rx7800xt/telemetry')), setTelemetry, signal),
+    [loadInto],
+  );
 
-  const loadUltraTelemetry = useCallback(async (signal?: AbortSignal) => {
-    const sig = signal ?? refreshAbortRef.current?.signal;
-    try {
-      const data = await api.get<UltraTelemetryResponse>('/api/rx7800xt/ultra/telemetry', sig);
-      if (mountedRef.current && !sig?.aborted) setUltraTelemetry(data && typeof data === 'object' ? data : null);
-    } catch {
-      if (mountedRef.current && !sig?.aborted) setUltraTelemetry(null);
-    }
-  }, []);
+  const loadBootCheck = useCallback(
+    (signal?: AbortSignal) =>
+      loadInto((sig) => (sig ? api.get<BootCheckResponse>('/api/rx7800xt/boot-check', sig) : api.get<BootCheckResponse>('/api/rx7800xt/boot-check')), setBootCheck, signal),
+    [loadInto],
+  );
 
-  const loadGovernorStatus = useCallback(async (signal?: AbortSignal) => {
-    const sig = signal ?? refreshAbortRef.current?.signal;
-    try {
-      const data = await api.get<GovernorStatusResponse>('/api/rx7800xt/governor/status', sig);
-      if (mountedRef.current && !sig?.aborted) setGovernorStatus(data && typeof data === 'object' ? data : null);
-    } catch {
-      if (mountedRef.current && !sig?.aborted) setGovernorStatus(null);
-    }
-  }, []);
+  const loadUltraTelemetry = useCallback(
+    (signal?: AbortSignal) =>
+      loadInto((sig) => api.get<UltraTelemetryResponse>('/api/rx7800xt/ultra/telemetry', sig), setUltraTelemetry, signal),
+    [loadInto],
+  );
+
+  const loadGovernorStatus = useCallback(
+    (signal?: AbortSignal) =>
+      loadInto((sig) => api.get<GovernorStatusResponse>('/api/rx7800xt/governor/status', sig), setGovernorStatus, signal),
+    [loadInto],
+  );
 
   useEffect(() => {
     if (!open) {
@@ -322,8 +329,9 @@ export function Rx7800XtDrawer({
     return () => ac.abort();
   }, [open, tab, loadBootCheck, loadGovernorStatus, loadProfiles, loadTelemetry, loadUltraTelemetry]);
 
-  async function runAction(fn: () => Promise<void>, okMessage: string) {
-    if (busy) return;
+  const runAction = useCallback(async (fn: () => Promise<void>, okMessage: string) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setNotice('');
     setError('');
@@ -333,9 +341,10 @@ export function Rx7800XtDrawer({
     } catch (e) {
       if (mountedRef.current) setError(e instanceof Error ? e.message : String(e));
     } finally {
+      busyRef.current = false;
       if (mountedRef.current) setBusy(false);
     }
-  }
+  }, []);
 
   const bootCheckItems = Array.isArray(bootCheck?.items) ? bootCheck.items : [];
   const driveTempCheck = bootCheckItems.find((i) => i && i.id === 'strata_drive_temp');
@@ -343,6 +352,21 @@ export function Rx7800XtDrawer({
     ? (driveTempCheck.ok ? t('metricDriveTempUnset') : t('metricDriveTempSet', [driveTempCheck.detail]))
     : '—';
   const activeTabLabel = tab === 'health' ? t('tabHealth') : tab === 'tune' ? t('tabTune') : t('tabTools');
+
+  const telemetryVramUsedGib = isFin(telemetry?.vram_global_used_mib) && telemetry.vram_global_used_mib >= 0
+    ? telemetry.vram_global_used_mib / 1024
+    : null;
+  const telemetryBudgetGib = isFin(telemetry?.dxgi_budget_mib) && telemetry.dxgi_budget_mib > 0
+    ? telemetry.dxgi_budget_mib / 1024
+    : null;
+  const healthVramUsed = firstFin(health?.vramUsedGib, telemetryVramUsedGib);
+  const healthVramBudget = isFin(health?.vramBudgetGib) && health.vramBudgetGib > 0
+    ? health.vramBudgetGib
+    : telemetryBudgetGib ?? 14.5;
+  const healthVramValue = isFin(healthVramUsed) && healthVramUsed >= 0
+    ? `${healthVramUsed.toFixed(2)} / ${healthVramBudget.toFixed(2)} GiB`
+    : '—';
+  const healthTmemValue = firstFin(health?.tMemC, telemetry?.t_mem_c);
 
   const ultraCtx = ultraTelemetry?.kpis?.context;
   const ultraCache = ultraTelemetry?.kpis?.cacheHit;
@@ -362,7 +386,7 @@ export function Rx7800XtDrawer({
   const effectiveCtxTokens = firstFin(ultraCtx?.effectiveCtxTokens, ultraTelemetry?.drawer?.ctx_tokens);
   const targetCtxTokens = isFin(ultraCtx?.targetCtxTokens) && ultraCtx.targetCtxTokens > 0 ? ultraCtx.targetCtxTokens : 512_000;
   const ultraContextValue =
-    isFin(effectiveCtxTokens)
+    isFin(effectiveCtxTokens) && effectiveCtxTokens >= 0
       ? t('ultraMetricContextValue', [
           formatTokensCompact(effectiveCtxTokens),
           formatTokensCompact(targetCtxTokens),
@@ -373,21 +397,19 @@ export function Rx7800XtDrawer({
   const ultraVramUsedGib = firstFin(
     ultraVram?.vramUsedGib,
     governorStatus?.telemetry?.vramUsedGiB,
-    isFin(telemetry?.vram_global_used_mib) && telemetry.vram_global_used_mib >= 0 ? telemetry.vram_global_used_mib / 1024 : null,
+    telemetryVramUsedGib,
   );
   const ultraVramCapGib = isFin(ultraVram?.vramCapGib) && ultraVram.vramCapGib > 0
     ? ultraVram.vramCapGib
-    : isFin(telemetry?.dxgi_budget_mib) && telemetry.dxgi_budget_mib > 0
-      ? telemetry.dxgi_budget_mib / 1024
-      : 14.5;
+    : telemetryBudgetGib ?? 14.5;
   const ultraVramPackingPct = firstFin(ultraVram?.packingPct, ultraTelemetry?.drawer?.vram_packing_pct);
   const computedPackingPct = isFin(ultraVramPackingPct)
     ? ultraVramPackingPct
-    : isFin(ultraVramUsedGib) && ultraVramCapGib > 0
+    : isFin(ultraVramUsedGib) && ultraVramUsedGib >= 0 && ultraVramCapGib > 0
       ? (ultraVramUsedGib / ultraVramCapGib) * 100
       : null;
   const ultraVramValue =
-    isFin(ultraVramUsedGib) && isFin(computedPackingPct)
+    isFin(ultraVramUsedGib) && ultraVramUsedGib >= 0 && isFin(computedPackingPct)
       ? t('ultraMetricVramValue', [
           ultraVramUsedGib.toFixed(2),
           ultraVramCapGib.toFixed(2),
@@ -397,9 +419,7 @@ export function Rx7800XtDrawer({
 
   const cacheHitPct = firstFin(ultraCache?.hitRatePct, ultraTelemetry?.drawer?.cache_hit_pct);
   const ultraCacheValue =
-    isFin(cacheHitPct)
-      ? t('ultraMetricCacheHitValue', [cacheHitPct.toFixed(3)])
-      : '—';
+    isFin(cacheHitPct) ? t('ultraMetricCacheHitValue', [cacheHitPct.toFixed(3)]) : '—';
 
   const thinkingReductionPct = firstFin(
     ultraThinking?.reductionPct,
@@ -408,10 +428,7 @@ export function Rx7800XtDrawer({
   const thinkingQualityAlerts = isFin(ultraThinking?.qualityAlerts) ? ultraThinking.qualityAlerts : 0;
   const ultraThinkingValue =
     isFin(thinkingReductionPct)
-      ? t('ultraMetricThinkingValue', [
-          thinkingReductionPct.toFixed(1),
-          String(thinkingQualityAlerts),
-        ])
+      ? t('ultraMetricThinkingValue', [thinkingReductionPct.toFixed(1), String(thinkingQualityAlerts)])
       : '—';
 
   const govReserveMode = governorStatus?.reserveMode === 'heavy_dev' ? 'heavy_dev' : 'default';
@@ -419,9 +436,10 @@ export function Rx7800XtDrawer({
     isFin(governorStatus?.reservedFreeRamGiB) ? governorStatus.reservedFreeRamGiB : (govReserveMode === 'heavy_dev' ? 8.5 : 6.5);
   const govModeLabel =
     govReserveMode === 'heavy_dev' ? t('ultraGovernorModeHeavyDev') : t('ultraGovernorModeDefault');
+  const govStateKey = governorStatus?.state ? GOVERNOR_STATE_KEYS[governorStatus.state] : undefined;
   const ultraGovernorValue = governorStatus?.state
     ? t('ultraMetricGovernorValue', [
-        governorStateLabel(language, governorStatus.state),
+        govStateKey ? t(govStateKey) : '—',
         govReservedFreeGib.toFixed(2),
         govModeLabel,
       ])
@@ -439,7 +457,7 @@ export function Rx7800XtDrawer({
         ? ultraRam.totalRamGib
         : 32.0;
   const ultraRamHeadroomValue =
-    isFin(freeRamGib)
+    isFin(freeRamGib) && freeRamGib >= 0
       ? t('ultraMetricRamHeadroomValue', [
           freeRamGib.toFixed(2),
           totalRamGib.toFixed(2),
@@ -461,7 +479,7 @@ export function Rx7800XtDrawer({
     ultraTelemetry?.pareto?.dominant ?? Boolean(ultraTelemetry?.overall?.allGreen);
 
   const profileItems = Array.isArray(profiles?.profiles) ? profiles.profiles : [];
-  const currentLevelLabel = levelText(language, health?.level);
+  const currentLevelLabel = t(LEVEL_TEXT_KEYS[health?.level ?? ''] ?? 'levelOffline');
   const sessionCurrencyUnit = !language || language === 'ja' ? '円' : 'JPY';
 
   return (
@@ -477,7 +495,7 @@ export function Rx7800XtDrawer({
           aria-live="polite"
           aria-label={t('pillTooltip', [currentLevelLabel])}
         >
-          <Pill tone={pillTone(health?.level)} dot>{currentLevelLabel}</Pill>
+          <Pill tone={levelTone(health?.level)} dot>{currentLevelLabel}</Pill>
         </span>
       }
       actions={
@@ -508,7 +526,7 @@ export function Rx7800XtDrawer({
         </>
       }
     >
-      <div className="stack" style={{ gap: 14 }}>
+      <div className="stack" style={STACK_GAP_14}>
         <Seg<DrawerTab>
           value={tab}
           onChange={setTab}
@@ -520,8 +538,8 @@ export function Rx7800XtDrawer({
             { value: 'tools', label: t('tabTools'), icon: 'sliders' },
           ]}
         />
-        {notice ? <p className="small" role="status" aria-live="polite" style={{ margin: 0 }}>{notice}</p> : null}
-        {error ? <p className="small inline-error" role="alert" aria-live="assertive" style={{ margin: 0 }}>{error}</p> : null}
+        {notice ? <p className="small" role="status" aria-live="polite" style={M0_STYLE}>{notice}</p> : null}
+        {error ? <p className="small inline-error" role="alert" aria-live="assertive" style={M0_STYLE}>{error}</p> : null}
         <div
           id={panelId}
           role="tabpanel"
@@ -529,18 +547,18 @@ export function Rx7800XtDrawer({
           aria-busy={busy}
           tabIndex={0}
           className="stack"
-          style={{ gap: 12 }}
+          style={STACK_GAP_12}
         >
           {tab === 'health' ? (
             <>
               <section aria-label={t('healthCardTitle')}>
                 <Panel pad>
                   <PanelHead title={t('healthCardTitle')} sub={t('healthCardSub')} icon="activity" />
-                  <dl className="stack" style={{ gap: 2, marginTop: 8, marginBottom: 0 }}>
-                    <MetricRow label={t('metricVram')} value={(() => { const used = firstFin(health?.vramUsedGib, isFin(telemetry?.vram_global_used_mib) && telemetry.vram_global_used_mib >= 0 ? telemetry.vram_global_used_mib / 1024 : null); const budget = isFin(health?.vramBudgetGib) && health.vramBudgetGib > 0 ? health.vramBudgetGib : isFin(telemetry?.dxgi_budget_mib) && telemetry.dxgi_budget_mib > 0 ? telemetry.dxgi_budget_mib / 1024 : 14.5; return isFin(used) && used >= 0 ? `${used.toFixed(2)} / ${budget.toFixed(2)} GiB` : '—'; })()} />
+                  <dl className="stack" style={DL_STYLE}>
+                    <MetricRow label={t('metricVram')} value={healthVramValue} />
                     <MetricRow label={t('metricZeroSsd')} value={health?.zeroSsdOk === false ? t('metricZeroSsdWarn') : t('metricZeroSsdOk')} />
                     <MetricRow label={t('metricSdma')} value={isFin(health?.sdmaInflight) && health.sdmaInflight > 0 ? t('metricSdmaBusy', [String(health.sdmaInflight)]) : t('metricSdmaSafe')} />
-                    <MetricRow label={t('metricTmem')} value={isFin(health?.tMemC) ? `${health.tMemC.toFixed(1)} °C` : isFin(telemetry?.t_mem_c) ? `${telemetry.t_mem_c.toFixed(1)} °C` : '—'} />
+                    <MetricRow label={t('metricTmem')} value={isFin(healthTmemValue) ? `${healthTmemValue.toFixed(1)} °C` : '—'} />
                     <MetricRow label={t('metricTbp')} value={isFin(telemetry?.tbp_watts) ? `${telemetry.tbp_watts.toFixed(0)} W` : '—'} />
                     <MetricRow label={t('metricCost')} value={isFin(health?.jpyPer1MOut) ? t('metricCostUnit', [health.jpyPer1MOut.toFixed(1)]) : '—'} />
                     <MetricRow label={t('metricSessionJpy')} value={isFin(telemetry?.session_jpy) ? `${telemetry.session_jpy.toFixed(2)} ${sessionCurrencyUnit}` : '—'} />
@@ -551,10 +569,10 @@ export function Rx7800XtDrawer({
               </section>
               <section aria-label={t('ultraSectionTitle')}>
                 <Panel pad>
-                  <div className="row row--between" style={{ gap: 8, flexWrap: 'wrap' }}>
+                  <div className="row row--between" style={ROW_WRAP_8}>
                     <PanelHead title={t('ultraSectionTitle')} sub={t('ultraSectionSub')} icon="bolt" />
-                    <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-                      <Pill tone={ultraLevelTone(ultraOverallLevel)} dot>{ultraScoreBadgeText}</Pill>
+                    <div className="row" style={ROW_WRAP_6}>
+                      <Pill tone={levelTone(ultraOverallLevel)} dot>{ultraScoreBadgeText}</Pill>
                       <Pill tone={ultraZeroSsdOk ? 'accent' : 'danger'}>
                         {ultraZeroSsdOk ? t('ultraZeroSsdBadgeOk') : t('ultraZeroSsdBadgeWarn')}
                       </Pill>
@@ -563,7 +581,7 @@ export function Rx7800XtDrawer({
                       </Pill>
                     </div>
                   </div>
-                  <dl className="stack" style={{ gap: 2, marginTop: 8, marginBottom: 0 }}>
+                  <dl className="stack" style={DL_STYLE}>
                     <MetricRow label={t('ultraMetricContext512k')} value={ultraContextValue} />
                     <MetricRow label={t('ultraMetricVramCap')} value={ultraVramValue} />
                     <MetricRow label={t('ultraMetricCacheHit')} value={ultraCacheValue} />
@@ -571,25 +589,25 @@ export function Rx7800XtDrawer({
                     <MetricRow label={t('ultraMetricGovernorState')} value={ultraGovernorValue} />
                     <MetricRow label={t('ultraMetricRamHeadroom')} value={ultraRamHeadroomValue} />
                   </dl>
-                  <div style={{ marginTop: 10 }}>
+                  <div style={MT10_STYLE}>
                     <p className="small strong" style={{ margin: '0 0 6px' }}>{t('ultraAlertsTitle')}</p>
                     {ultraAlerts.length > 0 ? (
-                      <div className="stack" style={{ gap: 8 }} role="status" aria-live="polite">
+                      <div className="stack" style={STACK_GAP_8} role="status" aria-live="polite">
                         {ultraAlerts.map((alert) => (
-                          <div key={alert.id} className="stack" style={{ gap: 2 }}>
-                            <div className="row" style={{ gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-                              <Pill tone={ultraLevelTone(alert.severity)}>{alert.severity}</Pill>
+                          <div key={alert.id} className="stack" style={STACK_GAP_2}>
+                            <div className="row" style={ALERT_HEADER_STYLE}>
+                              <Pill tone={levelTone(alert.severity)}>{alert.severity}</Pill>
                               <span className="small strong">{alert.title.ja}</span>
                               <span className="small muted">/ {alert.title.en}</span>
                             </div>
-                            <p className="small" style={{ margin: 0 }}>{alert.message.ja}</p>
-                            <p className="small muted" style={{ margin: 0 }}>{alert.message.en}</p>
-                            <p className="small muted" style={{ margin: 0 }}>{alert.action.ja} / {alert.action.en}</p>
+                            <p className="small" style={M0_STYLE}>{alert.message.ja}</p>
+                            <p className="small muted" style={M0_STYLE}>{alert.message.en}</p>
+                            <p className="small muted" style={M0_STYLE}>{alert.action.ja} / {alert.action.en}</p>
                           </div>
                         ))}
                       </div>
                     ) : (
-                      <p className="small muted" style={{ margin: 0 }}>{t('ultraAlertsNone')}</p>
+                      <p className="small muted" style={M0_STYLE}>{t('ultraAlertsNone')}</p>
                     )}
                   </div>
                 </Panel>
@@ -600,7 +618,7 @@ export function Rx7800XtDrawer({
                     <PanelHead title={t('v0229StatusTitle')} sub={t('v0229StatusSub')} icon="shield" />
                     <Pill tone="accent">{t('v0229StatusBadge')}</Pill>
                   </div>
-                  <dl className="stack" style={{ gap: 2, marginTop: 8, marginBottom: 0 }}>
+                  <dl className="stack" style={DL_STYLE}>
                     <MetricRow label={t('metricDriveTempEnv')} value={driveTempValue} />
                     <MetricRow label={t('v0229Pr8737Label')} value={t('v0229Pr8737Value')} />
                     <MetricRow label={t('v0229BaseW9KldLabel')} value={t('v0229BaseW9KldValue')} />
@@ -611,7 +629,7 @@ export function Rx7800XtDrawer({
               <section aria-label={t('rollbackTitle')}>
                 <Panel pad>
                   <PanelHead title={t('rollbackTitle')} sub={t('rollbackSub')} icon="refresh" />
-                  <div style={{ marginTop: 10 }}>
+                  <div style={MT10_STYLE}>
                     <Btn
                       disabled={busy}
                       aria-busy={busy}
@@ -630,7 +648,7 @@ export function Rx7800XtDrawer({
             <section aria-label={t('tuneTitle')}>
               <Panel pad>
                 <PanelHead title={t('tuneTitle')} sub={t('tuneSub')} icon="gauge" />
-                <div className="row" style={{ gap: 8, marginTop: 10 }}>
+                <div className="row" style={ACTION_ROW_STYLE}>
                   <Btn
                     variant="primary"
                     disabled={busy}
@@ -661,7 +679,7 @@ export function Rx7800XtDrawer({
                     <PanelHead title={t('profilesTitle')} icon="sliders" />
                     {profiles?.mtpRefreshDate ? <Pill tone="accent">{t('mtpRefreshBadge')}</Pill> : null}
                   </div>
-                  <div className="stack" style={{ gap: 8, marginTop: 8 }}>
+                  <div className="stack" style={PROFILES_LIST_STYLE}>
                     {profileItems.map((p) => {
                       const label = profileLabel(language, p);
                       return (
@@ -689,14 +707,14 @@ export function Rx7800XtDrawer({
               <section aria-label={t('addonsTitle')}>
                 <Panel pad>
                   <PanelHead title={t('addonsTitle')} sub={t('addonsSub')} icon="bolt" />
-                  <div className="row" style={{ gap: 8, marginTop: 10 }}>
+                  <div className="row" style={ACTION_ROW_STYLE}>
                     <Btn size="sm" variant="primary" disabled={busy} aria-busy={busy} aria-label={t('voiceStart')} onClick={() => void runAction(async () => { await api.post('/api/rx7800xt/voice/start', {}); }, t('voiceStart'))}>{t('voiceStart')}</Btn>
                     <Btn size="sm" disabled={busy} aria-busy={busy} aria-label={t('voiceBargeIn')} onClick={() => void runAction(async () => { await api.post('/api/rx7800xt/voice/barge-in', {}); }, t('voiceBargeIn'))}>{t('voiceBargeIn')}</Btn>
                     <Btn size="sm" disabled={busy} aria-busy={busy} aria-label={t('voiceStop')} onClick={() => void runAction(async () => { await api.post('/api/rx7800xt/voice/stop', {}); }, t('voiceStop'))}>{t('voiceStop')}</Btn>
                   </div>
-                  <div style={{ marginTop: 12 }}>
+                  <div style={MT12_STYLE}>
                     <p className="small strong" style={{ margin: '0 0 4px' }}>{t('amdStrataVisionOffTitle')}</p>
-                    <p className="small muted" style={{ margin: 0 }}>{t('amdStrataVisionOffNote')}</p>
+                    <p className="small muted" style={M0_STYLE}>{t('amdStrataVisionOffNote')}</p>
                   </div>
                 </Panel>
               </section>

@@ -335,21 +335,11 @@ def collect_git_state(repo_root: Path) -> dict[str, Any]:
     )
     branch = branch_out if (rc_branch == 0 and branch_out) else "unknown"
 
-    rc_sha, sha_out, _ = _run_cmd(
-        ["git", "rev-parse", "--short", "HEAD"],
-        cwd=repo_root,
-    )
-    head_sha = sha_out if (rc_sha == 0 and sha_out) else "unborn"
-
     rc_status, status_out, _ = _run_cmd(
         ["git", "status", "--porcelain"],
         cwd=repo_root,
     )
-    dirty_count = (
-        len([line for line in status_out.splitlines() if line.strip()])
-        if rc_status == 0
-        else 0
-    )
+    dirty_count = sum(1 for line in status_out.splitlines() if line.strip()) if rc_status == 0 else 0
 
     rc_log, log_out, _ = _run_cmd(
         ["git", "log", "-n", "5", "--pretty=format:%h %s"],
@@ -360,6 +350,7 @@ def collect_git_state(repo_root: Path) -> dict[str, Any]:
         if rc_log == 0 and log_out
         else []
     )
+    head_sha = recent_commits[0].split(None, 1)[0] if recent_commits else "unborn" 
 
     return {
         "available": True,
@@ -372,6 +363,17 @@ def collect_git_state(repo_root: Path) -> dict[str, Any]:
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 _BULLET_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.*)$")
+_BULLET_PREFIX_RE = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
+_FM_KEY_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$")
+
+
+def _read_doc_text(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
 
 
 def _extract_section_bullets(
@@ -411,18 +413,8 @@ def _extract_section_bullets(
 
 def parse_next_action(repo_root: Path) -> dict[str, Any]:
     """Parse Current Records and Next Action Queue bullets from docs/NEXT_ACTION.md."""
-    doc_path = repo_root / "docs" / "NEXT_ACTION.md"
-    if not doc_path.is_file():
-        return {
-            "found": False,
-            "path": "docs/NEXT_ACTION.md",
-            "current_records": [],
-            "next_action_queue": [],
-        }
-
-    try:
-        text = doc_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    text = _read_doc_text(repo_root / "docs" / "NEXT_ACTION.md")
+    if text is None:
         return {
             "found": False,
             "path": "docs/NEXT_ACTION.md",
@@ -457,17 +449,8 @@ _DEAD_END_MARKER_RE = re.compile(
 
 def parse_dead_ends(repo_root: Path) -> dict[str, Any]:
     """Extract confirmed dead-ends / do-not-retry highlights from ledger doc."""
-    doc_path = repo_root / "docs" / "RX7800XT_MEASURED_LEDGER.md"
-    if not doc_path.is_file():
-        return {
-            "found": False,
-            "path": "docs/RX7800XT_MEASURED_LEDGER.md",
-            "items": [],
-        }
-
-    try:
-        text = doc_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    text = _read_doc_text(repo_root / "docs" / "RX7800XT_MEASURED_LEDGER.md")
+    if text is None:
         return {
             "found": False,
             "path": "docs/RX7800XT_MEASURED_LEDGER.md",
@@ -494,7 +477,7 @@ def parse_dead_ends(repo_root: Path) -> dict[str, Any]:
             if not stripped or stripped.startswith("#"):
                 continue
             if _DEAD_END_MARKER_RE.search(stripped):
-                cleaned = re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", stripped).strip("| ")
+                cleaned = _BULLET_PREFIX_RE.sub("", stripped).strip("| ")
                 if cleaned and cleaned not in items:
                     items.append(cleaned)
                     if len(items) >= 10:
@@ -527,7 +510,7 @@ def _parse_skill_frontmatter(text: str) -> tuple[str | None, str | None]:
     i = 0
     while i < len(fm_lines):
         line = fm_lines[i]
-        match = re.match(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$", line)
+        match = _FM_KEY_RE.match(line)
         if not match:
             i += 1
             continue
@@ -644,6 +627,26 @@ def _truncate(text: str, max_len: int = 120) -> str:
     return clean[: max_len - 1].rstrip() + "…"
 
 
+def _append_bullet_section(
+    lines: list[str],
+    heading: str,
+    items: list[str],
+    empty_placeholder: str,
+    *,
+    limit: int | None = None,
+    max_len: int | None = None,
+    as_code: bool = False,
+) -> None:
+    lines.extend(["", f"## {heading}"])
+    subset = items[:limit] if limit is not None else items
+    if not subset:
+        lines.append(f"- {empty_placeholder}")
+        return
+    for item in subset:
+        val = _truncate(item, max_len) if max_len is not None else item
+        lines.append(f"- `{val}`" if as_code else f"- {val}")
+
+
 def render_compact_markdown(pack: dict[str, Any]) -> str:
     """Render a crisp ~60-line Markdown context pack for fresh agy sessions."""
     os_prof = pack["os_profile"]
@@ -688,44 +691,27 @@ def render_compact_markdown(pack: dict[str, Any]) -> str:
     for inv in pack["invariants"]:
         lines.append(f"- **{inv['key']}**: {_truncate(inv['rule'], 100)}")
 
-    lines.extend(["", "## Current Records"])
-    records = next_actions.get("current_records", [])[:MAX_COMPACT_BULLETS]
-    if records:
-        for item in records:
-            lines.append(f"- {_truncate(item, 115)}")
-    else:
-        lines.append("- _(none found in docs/NEXT_ACTION.md)_")
-
-    lines.extend(["", "## Next Action Queue"])
-    queue = next_actions.get("next_action_queue", [])[:MAX_COMPACT_BULLETS]
-    if queue:
-        for item in queue:
-            lines.append(f"- {_truncate(item, 115)}")
-    else:
-        lines.append("- _(none found in docs/NEXT_ACTION.md)_")
-
-    lines.extend(["", "## Historical Failures (Avoid Unchanged Retries)"])
-    dead_items = dead_ends.get("items", [])[:MAX_COMPACT_BULLETS]
-    if dead_items:
-        for item in dead_items:
-            lines.append(f"- {_truncate(item, 115)}")
-    else:
-        lines.append("- _(none found in docs/RX7800XT_MEASURED_LEDGER.md)_")
-
-    lines.extend(["", "## Available Skills"])
-    if skills:
-        for skill in skills[:MAX_COMPACT_SKILLS]:
-            lines.append(f"- `{skill['name']}`: {_truncate(skill['description'], 95)}")
-    else:
-        lines.append("- _(no .agents/skills/* found)_")
-
-    lines.extend(["", "## Recent Commits"])
-    commits = git.get("recent_commits", [])[:5]
-    if commits:
-        for commit in commits:
-            lines.append(f"- `{_truncate(commit, 100)}`")
-    else:
-        lines.append("- _(git history unavailable)_")
+    _append_bullet_section(
+        lines, "Current Records", next_actions.get("current_records", []),
+        "_(none found in docs/NEXT_ACTION.md)_", limit=MAX_COMPACT_BULLETS, max_len=115,
+    )
+    _append_bullet_section(
+        lines, "Next Action Queue", next_actions.get("next_action_queue", []),
+        "_(none found in docs/NEXT_ACTION.md)_", limit=MAX_COMPACT_BULLETS, max_len=115,
+    )
+    _append_bullet_section(
+        lines, "Historical Failures (Avoid Unchanged Retries)", dead_ends.get("items", []),
+        "_(none found in docs/RX7800XT_MEASURED_LEDGER.md)_", limit=MAX_COMPACT_BULLETS, max_len=115,
+    )
+    _append_bullet_section(
+        lines, "Available Skills",
+        [f"`{s['name']}`: {_truncate(s['description'], 95)}" for s in skills[:MAX_COMPACT_SKILLS]],
+        "_(no .agents/skills/* found)_",
+    )
+    _append_bullet_section(
+        lines, "Recent Commits", git.get("recent_commits", []),
+        "_(git history unavailable)_", limit=5, max_len=100, as_code=True,
+    )
 
     return "\n".join(lines) + "\n"
 
@@ -787,33 +773,14 @@ def render_handoff_markdown(pack: dict[str, Any]) -> str:
     for inv in pack["invariants"]:
         lines.append(f"- **{inv['key']}**: {inv['rule']}")
 
-    lines.extend(["", "## Current Records"])
-    if next_actions["current_records"]:
-        for item in next_actions["current_records"]:
-            lines.append(f"- {item}")
-    else:
-        lines.append("- _(none recorded)_")
-
-    lines.extend(["", "## Next Action Queue"])
-    if next_actions["next_action_queue"]:
-        for item in next_actions["next_action_queue"]:
-            lines.append(f"- {item}")
-    else:
-        lines.append("- _(none recorded)_")
-
-    lines.extend(["", "## Historical Failures (Reassess Changed Mechanisms)"])
-    if dead_ends["items"]:
-        for item in dead_ends["items"]:
-            lines.append(f"- {item}")
-    else:
-        lines.append("- _(none recorded)_")
-
-    lines.extend(["", "## Available Skills"])
-    if skills:
-        for skill in skills:
-            lines.append(f"- `{skill['name']}` (`{skill['path']}`): {skill['description']}")
-    else:
-        lines.append("- _(none found)_")
+    _append_bullet_section(lines, "Current Records", next_actions["current_records"], "_(none recorded)_")
+    _append_bullet_section(lines, "Next Action Queue", next_actions["next_action_queue"], "_(none recorded)_")
+    _append_bullet_section(lines, "Historical Failures (Reassess Changed Mechanisms)", dead_ends["items"], "_(none recorded)_")
+    _append_bullet_section(
+        lines, "Available Skills",
+        [f"`{s['name']}` (`{s['path']}`): {s['description']}" for s in skills],
+        "_(none found)_",
+    )
 
     return "\n".join(lines) + "\n"
 

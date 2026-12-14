@@ -23,6 +23,7 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_gr_norm.hpp"
+#include "strata/common/rdna3_wave32_primitives.hpp"
 
 #include <cuda_runtime.h>
 #include <cmath>
@@ -77,6 +78,22 @@ __device__ __forceinline__ void norm_lds_barrier() {
 #endif
 }
 
+// Pinned block_reduce<SUM, BlockSize>: every warp repeats the final XOR
+// reduction. There is no warp-0-only broadcast or downward-shuffle tree.
+template<int BlockSize>
+__device__ __forceinline__ float norm_block_scale(float partial, int n_cols, float epsilon) {
+    __shared__ float sums[32];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    partial = norm_warp_sum(partial);
+    if (lane == 0) sums[tid >> 5] = partial;
+    norm_lds_barrier();
+    partial = (lane < BlockSize / 32) ? sums[lane] : 0.0f;
+    partial = norm_warp_sum(partial);
+    const float denom = partial / float(n_cols) + epsilon;
+    return (denom > 0.0f && isfinite(denom)) ? rsqrtf(denom) : 0.0f;
+}
+
 template<int BlockSize>
 __global__ void STRATA_GR_NORM_LAUNCH_BOUNDS(BlockSize) weighted_rms_norm(const float* input,
                                    const float* __restrict__ gamma,
@@ -109,19 +126,7 @@ __global__ void STRATA_GR_NORM_LAUNCH_BOUNDS(BlockSize) weighted_rms_norm(const 
         }
     }
 
-    // Pinned block_reduce<SUM,BlockSize>: every warp repeats the final XOR
-    // reduction. There is no warp-0-only broadcast or downward-shuffle tree.
-    __shared__ float sums[32];
-    partial = norm_warp_sum(partial);
-    const int lane = tid & 31;
-    if (lane == 0) sums[tid >> 5] = partial;
-    norm_lds_barrier();
-    partial = (lane < BlockSize / 32) ? sums[lane] : 0.0f;
-    partial = norm_warp_sum(partial);
-
-    const float mean = partial / n_cols;
-    const float denom = mean + epsilon;
-    const float scale = (denom > 0.0f && isfinite(denom)) ? rsqrtf(denom) : 0.0f;
+    const float scale = norm_block_scale<BlockSize>(partial, n_cols, epsilon);
     if (cached) {
 #pragma unroll
         for (int r = 0; r < kRegCap; ++r) {
@@ -137,20 +142,10 @@ __global__ void STRATA_GR_NORM_LAUNCH_BOUNDS(BlockSize) weighted_rms_norm(const 
 }
 
 inline bool norm_vec4_enabled() {
+    const int state = strata::common::detail::env_flag_tristate("STRATA_GR_NORM_VEC4");
+    if (state >= 0) return state == 1;
     const char* v = std::getenv("STRATA_GR_NORM_VEC4");
-    if (v == nullptr || v[0] == '\0') return false;
-    auto eq_ci = [](const char* a, const char* b) {
-        while (*a != '\0' && *b != '\0') {
-            char ca = *a++;
-            char cb = *b++;
-            if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
-            if (ca != cb) return false;
-        }
-        return *a == '\0' && *b == '\0';
-    };
-    if (eq_ci(v, "0") || eq_ci(v, "false") || eq_ci(v, "off") || eq_ci(v, "no")) return false;
-    if (eq_ci(v, "1") || eq_ci(v, "true") || eq_ci(v, "on") || eq_ci(v, "yes")) return true;
-    return std::atoi(v) != 0;
+    return (v != nullptr && v[0] != '\0') ? (std::atoi(v) != 0) : false;
 }
 
 inline bool norm_aligned16(const void* p) {
@@ -186,17 +181,8 @@ __global__ void STRATA_GR_NORM_LAUNCH_BOUNDS(BlockSize) weighted_rms_norm_vec4(c
             partial = fmaf(v.w, v.w, fmaf(v.z, v.z, fmaf(v.y, v.y, fmaf(v.x, v.x, partial))));
         }
     }
-    __shared__ float sums[32];
-    partial = norm_warp_sum(partial);
-    const int lane = tid & 31;
-    if (lane == 0) sums[tid >> 5] = partial;
-    norm_lds_barrier();
-    partial = (lane < BlockSize / 32) ? sums[lane] : 0.0f;
-    partial = norm_warp_sum(partial);
 
-    const float mean = partial / float(n_cols4 * 4);
-    const float denom = mean + epsilon;
-    const float scale = (denom > 0.0f && isfinite(denom)) ? rsqrtf(denom) : 0.0f;
+    const float scale = norm_block_scale<BlockSize>(partial, n_cols4 * 4, epsilon);
     if (cached) {
 #pragma unroll
         for (int r = 0; r < kVecCap; ++r) {
@@ -241,14 +227,13 @@ void native_gr_rms_norm_weighted_multi(const float* input, const float* gamma, f
     const auto cuda_stream = static_cast<cudaStream_t>(stream);
     constexpr int kMaxGridY = 65535;
     const std::size_t tok_stride = std::size_t(n_rows) * std::size_t(n_cols);
+    const bool vec4_req = norm_vec4_enabled() && (n_cols & 3) == 0 && norm_aligned16(gamma);
     for (int t0 = 0; t0 < n_tok; t0 += kMaxGridY) {
         const int chunk = (n_tok - t0 < kMaxGridY) ? (n_tok - t0) : kMaxGridY;
         const dim3 grid{unsigned(n_rows), unsigned(chunk), 1u};
         const float* in_ptr = input + std::size_t(t0) * tok_stride;
         float* out_ptr = output + std::size_t(t0) * tok_stride;
-        const bool use_vec4 = norm_vec4_enabled() && (n_cols & 3) == 0 &&
-                              norm_aligned16(in_ptr) && norm_aligned16(gamma) && norm_aligned16(out_ptr);
-        if (use_vec4)
+        if (vec4_req && norm_aligned16(in_ptr) && norm_aligned16(out_ptr))
             weighted_rms_norm_vec4<256><<<grid, 256, 0, cuda_stream>>>(
                 reinterpret_cast<const float4*>(in_ptr), reinterpret_cast<const float4*>(gamma),
                 reinterpret_cast<float4*>(out_ptr), n_cols >> 2, epsilon);

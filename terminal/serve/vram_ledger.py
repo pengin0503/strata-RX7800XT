@@ -120,6 +120,15 @@ FORBIDDEN_ENV_DEFAULTS: dict[str, str] = {
 FORBIDDEN_UNSET_ENV: tuple[str, ...] = ("STRATA_DRIVE_TEMP",)
 
 _WIN = os.name == "nt"
+_NON_WORD_RE = re.compile(r"\W")
+_SAFE_KEY_RE = re.compile(r"[^A-Za-z0-9_.-]")
+_DRM_UNIT_MULT: dict[str, int] = {"B": 1, "KiB": 1024, "MiB": 1048576, "GiB": 1073741824}
+
+
+def _finite_float(val, default: float | None = None) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+        return float(val)
+    return default
 
 
 def normalize_rx7800xt_profile(os_profile: str) -> str:
@@ -207,7 +216,7 @@ def _lock_release(f) -> None:
 # ------------------------------------------------------------------ private per-user folder
 def private_user() -> str:
     """User identifier embedded in the private ledger directory name."""
-    return str(os.getuid()) if hasattr(os, "getuid") else re.sub(r"\W", "", os.environ.get("USERNAME", "user"))
+    return str(os.getuid()) if hasattr(os, "getuid") else _NON_WORD_RE.sub("", os.environ.get("USERNAME", "user"))
 
 
 def _win_account() -> str:
@@ -367,6 +376,7 @@ def drm_process_memory_mib(pid: int, pci: str, proc: Path = Path("/proc")) -> in
         files = list((proc / str(pid) / "fdinfo").iterdir())
     except OSError:
         return None
+    pci_lower = pci.lower()
     clients: dict[str, int] = {}
     for f in files:
         try:
@@ -388,10 +398,10 @@ def drm_process_memory_mib(pid: int, pci: str, proc: Path = Path("/proc")) -> in
             elif key == "drm-client-id" and fields:
                 client = fields[0]
             elif key.startswith("drm-total-vram") or key == "drm-memory-vram":
-                if not fields or len(fields) > 2 or (len(fields) == 2 and fields[1] not in ("B", "KiB", "MiB", "GiB")):
+                if not fields or len(fields) > 2 or (len(fields) == 2 and fields[1] not in _DRM_UNIT_MULT):
                     continue
                 try:
-                    mult = {"B": 1, "KiB": 1024, "MiB": 1048576, "GiB": 1073741824}.get(fields[1], 1) if len(fields) == 2 else 1
+                    mult = _DRM_UNIT_MULT[fields[1]] if len(fields) == 2 else 1
                     value_bytes = int(fields[0]) * mult
                 except ValueError:
                     continue
@@ -404,7 +414,7 @@ def drm_process_memory_mib(pid: int, pci: str, proc: Path = Path("/proc")) -> in
                     amd += value_bytes
                     found_amd = True
         if (
-            device.lower() != pci.lower()
+            device.lower() != pci_lower
             or (driver == "xe" and not found_xe)
             or (driver == "amdgpu" and not found_amd)
             or driver not in ("xe", "amdgpu")
@@ -453,17 +463,18 @@ class Ledger:
         cap_mib: int | None = None,
     ):
         root = private_folder("vram", folder)
-        base = root / re.sub(r"[^A-Za-z0-9_.-]", "_", key)
+        base = root / _SAFE_KEY_RE.sub("_", key)
         self.path, self.lock_path = Path(str(base) + ".json"), Path(str(base) + ".lock")
-        self.margin_mib = margin_mib
-        self.total_mib = int(total_mib)
+        self.margin_mib = max(0, int(margin_mib)) if (margin_mib is not None and not isinstance(margin_mib, bool)) else None
+        self.total_mib = max(0, int(total_mib)) if (isinstance(total_mib, (int, float)) and not isinstance(total_mib, bool) and math.isfinite(total_mib)) else 0
         self.engine_total = engine_total
-        self.settle_s = (
-            max(0.0, float(settle_s))
-            if isinstance(settle_s, (int, float)) and not isinstance(settle_s, bool) and math.isfinite(settle_s)
-            else SETTLE_S
+        clean_settle = _finite_float(settle_s)
+        self.settle_s = max(0.0, clean_settle) if clean_settle is not None else SETTLE_S
+        self.cap_mib = (
+            max(0, int(cap_mib))
+            if (cap_mib is not None and isinstance(cap_mib, (int, float)) and not isinstance(cap_mib, bool) and math.isfinite(cap_mib))
+            else None
         )
-        self.cap_mib = int(cap_mib) if cap_mib is not None else None
 
     @classmethod
     def for_rx7800xt(
@@ -603,9 +614,10 @@ class Ledger:
         state["entries"] = kept
 
     def _effective_free(self, device_free_mib: int | None) -> int | None:
-        if device_free_mib is None:
+        clean = _finite_float(device_free_mib)
+        if clean is None:
             return None
-        val = int(device_free_mib)
+        val = max(0, int(clean))
         if self.cap_mib is not None:
             val = min(val, self.cap_mib)
         return val
@@ -639,7 +651,10 @@ class Ledger:
         if eff_free is not None:
             terms.append(eff_free - reserved - margin)
         if base is not None:
-            terms.append(int(base) - held - margin)
+            base_val = int(base)
+            if self.cap_mib is not None:
+                base_val = min(base_val, self.cap_mib)
+            terms.append(base_val - held - margin)
         return max(0, min(terms)) if terms else None
 
     # ---------------------------------------------------------------- the calls
@@ -664,8 +679,11 @@ class Ledger:
         start = process_start(pid)
         if start is None:
             return None
-        mib_i = max(0, int(mib))
-        clean_until = float(until) if (isinstance(until, (int, float)) and not isinstance(until, bool) and math.isfinite(until)) else None
+        mib_f = _finite_float(mib)
+        if mib_f is None:
+            return None
+        mib_i = max(0, int(mib_f))
+        clean_until = _finite_float(until)
         with self._locked() as state:
             self._purge(state, now)
             room = self._room(state, device_free_mib, now)
@@ -703,8 +721,11 @@ class Ledger:
         start = process_start(pid)
         if start is None:
             return None
-        mib_i = max(0, int(mib))
-        clean_until = float(until) if (isinstance(until, (int, float)) and not isinstance(until, bool) and math.isfinite(until)) else None
+        mib_f = _finite_float(mib)
+        if mib_f is None:
+            return None
+        mib_i = max(0, int(mib_f))
+        clean_until = _finite_float(until)
         with self._locked() as state:
             self._purge(state, now)
             for e in state["entries"]:
@@ -775,8 +796,11 @@ class Ledger:
         """Remove entry ``eid`` and record release timestamp for base settling."""
         now = time.time()
         with self._locked() as state:
-            self._drop(state, [e for e in state["entries"] if e["id"] == eid], now)
-            state["entries"] = [e for e in state["entries"] if e["id"] != eid]
+            gone, kept = [], []
+            for e in state["entries"]:
+                (gone if e["id"] == eid else kept).append(e)
+            self._drop(state, gone, now)
+            state["entries"] = kept
 
     def entries(self) -> list[dict]:
         """Return all live ledger entries after purging dead owners."""
@@ -822,8 +846,8 @@ class MultiGpuLedgerPool:
         folder: str | None = None,
     ) -> MultiGpuLedgerPool:
         """Create an isolated 2-GPU pool for AMD RX 7800 XT (16 GiB ROCm) + NVIDIA RTX 3060 (12 GiB CUDA)."""
-        rx_norm = re.sub(r"[^A-Za-z0-9_.-]", "_", rx7800xt_key)
-        rtx_norm = re.sub(r"[^A-Za-z0-9_.-]", "_", rtx3060_key)
+        rx_norm = _SAFE_KEY_RE.sub("_", rx7800xt_key)
+        rtx_norm = _SAFE_KEY_RE.sub("_", rtx3060_key)
         if rx7800xt_key == rtx3060_key or rx_norm == rtx_norm:
             raise ValueError(
                 f"MultiGpuLedgerPool requires distinct ledger keys for ROCm and CUDA GPUs (got {rx7800xt_key!r} and {rtx3060_key!r})"

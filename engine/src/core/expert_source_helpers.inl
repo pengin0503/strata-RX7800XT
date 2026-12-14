@@ -1,6 +1,12 @@
 
 namespace detail {
 
+inline constexpr uint64_t kb_to_bytes(uint64_t kb) noexcept {
+    return kb > std::numeric_limits<uint64_t>::max() / 1024ull
+               ? std::numeric_limits<uint64_t>::max()
+               : kb * 1024ull;
+}
+
 bool cgroup_available_bytes(uint64_t limit, const CgroupMemoryStat& stat, uint64_t& bytes) {
     bytes = 0;
     if (!stat.valid) return false;
@@ -24,23 +30,6 @@ uint64_t clamp_resident_budget(uint64_t requested, uint64_t physical, uint64_t c
     if (requested <= room) return requested;
     const uint64_t margin = 256ull << 20;
     return room > margin ? room - margin : 0;
-}
-
-/// Bounds the RAM-first PLE Q8_0 cache below remaining DDR5 headroom after expert arena reservation
-/// so the PLE cache never induces host swap/spill (preserving 0-SSD PASS).
-[[maybe_unused]] uint64_t clamp_ple_ram_cache_budget(uint64_t requested_bytes, uint64_t available_ram,
-                                                     uint64_t expert_arena_bytes, uint64_t headroom_bytes) {
-    if (requested_bytes == 0) return 0;
-    const uint64_t reserved = arena_need_with_keep(expert_arena_bytes, headroom_bytes);
-    if (available_ram <= reserved) return 0;
-    return std::min(requested_bytes, available_ram - reserved);
-}
-
-/// Returns true only when a direct-IO read requires a page-alignment bounce buffer.
-[[maybe_unused]] bool direct_io_bounce_needed(uint64_t file_off, uint64_t length, uintptr_t dst_addr,
-                                              uint64_t align = 4096ull) {
-    const DirectIoSpanPlan plan = plan_direct_io_span(file_off, length, dst_addr, align);
-    return !plan.valid || !plan.zero_bounce_eligible;
 }
 
 uint64_t clamp_budget_to_shared_segment(uint64_t budget, uint64_t segment_left, uint64_t reserve) {
@@ -96,11 +85,7 @@ uint64_t meminfo_bytes(const std::string& meminfo_text, const std::string& key) 
                         while (u < line_end && (*u == ' ' || *u == '\t')) ++u;
                         const bool is_kb = (line_end - u) >= 2 && u[0] == 'k' && u[1] == 'B' &&
                                            ((line_end - u) == 2 || u[2] == ' ' || u[2] == '\t' || u[2] == '\r');
-                        if (is_kb) {
-                            return (uint64_t) value > std::numeric_limits<uint64_t>::max() / 1024ull
-                                       ? std::numeric_limits<uint64_t>::max()
-                                       : (uint64_t) value * 1024ull;
-                        }
+                        if (is_kb) return kb_to_bytes((uint64_t) value);
                         return (uint64_t) value;
                     }
                 }
@@ -440,9 +425,17 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo, const std:
             // v1: "N:controller[,controller]:/path"
             const size_t c1 = line.find(':'), c2 = c1 == std::string::npos ? c1 : line.find(':', c1 + 1);
             if (c2 == std::string::npos) continue;
-            std::istringstream ctl(line.substr(c1 + 1, c2 - c1 - 1));
-            for (std::string c; std::getline(ctl, c, ',');)
-                if (c == "memory") v1_path = line.substr(c2 + 1);
+            size_t pos = c1 + 1;
+            while (pos <= c2) {
+                const size_t comma = line.find(',', pos);
+                const size_t tok_end = (comma == std::string::npos || comma > c2) ? c2 : comma;
+                if (tok_end - pos == 6 && line.compare(pos, 6, "memory") == 0) {
+                    v1_path = line.substr(c2 + 1);
+                    break;
+                }
+                if (tok_end == c2) break;
+                pos = tok_end + 1;
+            }
             continue;
         }
         // A hybrid host (cgroup v1 controllers plus a "0::/..." line for the unified hierarchy; Docker on a v1 host, e.g.
@@ -553,6 +546,43 @@ bool available_memory_bytes(uint64_t& bytes, uint64_t* commit = nullptr, std::st
     return bytes > 0;
 }
 
+uint64_t os_page_size() noexcept {
+    static const uint64_t pg = []() -> uint64_t {
+#if defined(_WIN32)
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        return info.dwPageSize > 0 ? (uint64_t) info.dwPageSize : 4096ull;
+#else
+        const long s = sysconf(_SC_PAGESIZE);
+        return s > 0 ? (uint64_t) s : 4096ull;
+#endif
+    }();
+    return pg;
+}
+
+#if defined(__linux__)
+std::vector<uint64_t> read_numa_node_memfree() {
+    std::vector<uint64_t> out;
+    out.reserve(4);
+    for (int n = 0; n < 64; ++n) {
+        char path[96];
+        std::snprintf(path, sizeof path, "/sys/devices/system/node/node%d/meminfo", n);
+        std::FILE* node = std::fopen(path, "r");
+        if (node == nullptr) break;
+        char buf[256];
+        uint64_t kb = 0;
+        while (std::fgets(buf, sizeof buf, node) != nullptr) {
+            int nid = 0;
+            unsigned long long v = 0;
+            if (std::sscanf(buf, "Node %d MemFree: %llu kB", &nid, &v) == 2) { kb = (uint64_t) v; break; }
+        }
+        std::fclose(node);
+        out.push_back(detail::kb_to_bytes(kb));
+    }
+    return out;
+}
+#endif
+
 /// #1250: the pages that are really free (MemFree), not the reclaimable cache MemAvailable counts; false when unknown.
 bool free_memory_bytes(uint64_t& bytes) {
 #if defined(__linux__)
@@ -562,9 +592,7 @@ bool free_memory_bytes(uint64_t& bytes) {
         while (std::fgets(buf, sizeof buf, info) != nullptr) {
             unsigned long long kb = 0;
             if (std::sscanf(buf, "MemFree: %llu kB", &kb) == 1) {
-                bytes = (uint64_t) kb > std::numeric_limits<uint64_t>::max() / 1024ull
-                            ? std::numeric_limits<uint64_t>::max()
-                            : (uint64_t) kb * 1024ull;
+                bytes = detail::kb_to_bytes((uint64_t) kb);
                 break;
             }
         }
@@ -574,28 +602,7 @@ bool free_memory_bytes(uint64_t& bytes) {
     // Single-NUMA fast path (e.g., Ryzen 7 9700X): numa_pin_free is a no-op with < 2 nodes.
     static const bool multi_numa = (::access("/sys/devices/system/node/node1/meminfo", R_OK) == 0);
     if (!multi_numa) return true;
-    // 0.1.42: a multi-socket host's nodes each have their own free pages; judge by the emptiest one too
-    std::vector<uint64_t> nodes;
-    nodes.reserve(4);
-    for (int n = 0; n < 64; ++n) {
-        char path[96];
-        std::snprintf(path, sizeof path, "/sys/devices/system/node/node%d/meminfo", n);
-        std::FILE* node = std::fopen(path, "r");
-        if (node == nullptr) break;
-        char buf[256];
-        while (std::fgets(buf, sizeof buf, node) != nullptr) {
-            int nid = 0;
-            unsigned long long kb = 0;
-            if (std::sscanf(buf, "Node %d MemFree: %llu kB", &nid, &kb) == 2) {
-                nodes.push_back((uint64_t) kb > std::numeric_limits<uint64_t>::max() / 1024ull
-                                    ? std::numeric_limits<uint64_t>::max()
-                                    : (uint64_t) kb * 1024ull);
-                break;
-            }
-        }
-        std::fclose(node);
-    }
-    bytes = detail::numa_pin_free(bytes, nodes);
+    bytes = detail::numa_pin_free(bytes, read_numa_node_memfree());
     return bytes > 0;
 #else
     bytes = 0;
@@ -639,28 +646,7 @@ struct NumaComplementPlacement {
     std::atomic<bool> pin_failed{false};
     std::chrono::steady_clock::time_point t0;
 
-    static std::vector<uint64_t> node_free() {
-        // CBA: stops at the first missing node directory (as free_memory_bytes does), sparse node ids give a false
-        // "at risk 0.00" line only; list the node directory if a sparse-id host ever shows it
-        std::vector<uint64_t> out;
-        out.reserve(4);
-        for (int n = 0; n < 64; ++n) {
-            char path[96];
-            std::snprintf(path, sizeof path, "/sys/devices/system/node/node%d/meminfo", n);
-            std::FILE* node = std::fopen(path, "r");
-            if (node == nullptr) break;
-            char buf[256];
-            uint64_t kb = 0;
-            while (std::fgets(buf, sizeof buf, node) != nullptr) {
-                int nid = 0;
-                unsigned long long v = 0;
-                if (std::sscanf(buf, "Node %d MemFree: %llu kB", &nid, &v) == 2) { kb = (uint64_t) v; break; }
-            }
-            std::fclose(node);
-            out.push_back(kb * 1024ull);
-        }
-        return out;
-    }
+    static std::vector<uint64_t> node_free() { return read_numa_node_memfree(); }
     static std::string free_text(const std::vector<uint64_t>& free) {
         std::string s;
         char buf[64];

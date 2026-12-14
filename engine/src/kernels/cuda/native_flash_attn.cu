@@ -51,7 +51,7 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_flash_attn RDNA3/RDNA4 path
 #endif
 
 __device__ __forceinline__ void fa_lds_barrier() {
-#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) ||     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__))
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));
     __builtin_amdgcn_s_barrier();
@@ -71,7 +71,7 @@ __device__ __forceinline__ float fa_shfl_xor(float x) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) ||     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) ||     defined(__gfx1200__) || defined(__gfx1201__)
         return __int_as_float(__builtin_amdgcn_mov_dpp(xi, 0x160 | M, 0xF, 0xF, false));
 #else
-        return __int_as_float(__builtin_amdgcn_ds_swizzle(xi, (M << 10) | 0x1F));
+        return __int_as_float(__builtin_amdgcn_ds_swizzle(xi, 0x8000 | (M << 10) | 0x1F));
 #endif
     }
 #else
@@ -171,7 +171,7 @@ __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
                     const int d = 2 * (i + j);
                     float a = 0.0f, b = 0.0f;
                     if (cell < width) {
-                        const half* kp = k + (cell * 2 + kv) * 256 + d;
+                        const half* kp = k + (static_cast<int64_t>(cell) * 2 + kv) * 256 + d;
                         if (k_aligned4) {
                             const float2 kf = __half22float2(__ldg(reinterpret_cast<const half2*>(kp)));
                             a = kf.x; b = kf.y;
@@ -212,7 +212,7 @@ __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
                     const int d = 2 * (i + j);
                     float a = 0.0f, b = 0.0f;
                     if (cell < width) {
-                        const half* vp = v + (cell * 2 + kv) * 256 + d;
+                        const half* vp = v + (static_cast<int64_t>(cell) * 2 + kv) * 256 + d;
                         if (v_aligned4) {
                             const float2 vf = __half22float2(__ldg(reinterpret_cast<const half2*>(vp)));
                             a = vf.x; b = vf.y;

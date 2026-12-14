@@ -54,6 +54,34 @@ BLOCK_BYTES = 18  # 2-byte fp16 scale + 16 bytes of 2-bit codes
 # Each mapping is (encode, decode, block_bytes, block_elems).  The DECODE is transcribed from
 # `ggml-quants.c` expression by expression - the plan's rule, and the thing that decides P1.T3.
 
+_Q5_0_SHIFTS = np.arange(16, dtype=np.uint32)
+
+
+def _blocks(raw: bytes, block_bytes: int) -> tuple[int, np.ndarray]:
+    if len(raw) % block_bytes != 0:
+        raise ValueError("buffer length %d is not a multiple of block size %d" % (len(raw), block_bytes))
+    n = len(raw) // block_bytes
+    return n, np.frombuffer(raw, dtype=np.uint8).reshape(n, block_bytes)
+
+
+def _unpack_k4_scales_mins(d: np.ndarray, dmin: np.ndarray, scb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized `get_scale_min_k4` (ggml-quants.c L880) over `(n, 12)` packed 6-bit scale/min bytes."""
+    n = scb.shape[0]
+    scales = np.empty((n, 8), dtype=np.float32)
+    offsets = np.empty((n, 8), dtype=np.float32)
+    scb_i = scb.astype(np.int32)
+    for g in range(8):
+        if g < 4:
+            sc = (scb_i[:, g] & 63).astype(np.float32)
+            m = (scb_i[:, g + 4] & 63).astype(np.float32)
+        else:
+            sc = ((scb_i[:, g + 4] & 0xF) | ((scb_i[:, g - 4] >> 6) << 4)).astype(np.float32)
+            m = ((scb_i[:, g + 4] >> 4) | ((scb_i[:, g] >> 6) << 4)).astype(np.float32)
+        scales[:, g] = d * sc                          # f32 product of the same two factors ggml uses
+        offsets[:, g] = -(dmin * m)                    # negation is exact, so adding it is bit-identical
+    return scales, offsets
+
+
 def to_s8_q8_0(raw: bytes):
     """`Q8_0` -> S8: codes + an fp16 scale per 32 elements, `codebook` the affine `code - 128`.
 
@@ -66,14 +94,13 @@ def to_s8_q8_0(raw: bytes):
     because the two Q8_0 tensors then decoded 128 codes away from where they belonged while all 12 other
     types were fine.  ONE code-plane contract, not two.
     """
-    n = len(raw) // 34
-    a = np.frombuffer(raw, dtype=np.uint8).reshape(n, 34)
+    n, a = _blocks(raw, 34)
     # `.reshape(-1)` matters: the fp16 view of an (n,2) byte column is (n,1), and a decode doing
     # `scales[:, None]` then broadcasts it to (n,1,1) - silently producing n TIMES too many elements instead
     # of raising.  All the encoders return 1-D scales for that reason.
     scales = np.ascontiguousarray(a[:, 0:2]).view(np.float16).astype(np.float32).reshape(-1)
-    codes = np.ascontiguousarray(a[:, 2:34]).view(np.int8).astype(np.int16) + 128
-    return codes.astype(np.uint8), scales
+    codes = a[:, 2:34] ^ np.uint8(0x80)                        # signed int8 + 128 == unsigned byte XOR 0x80
+    return codes, scales
 
 
 def from_s8_q8_0(parts):
@@ -93,10 +120,9 @@ def to_s4_q4_0(raw: bytes):
     fill the FIRST HALF of the block and the high nibbles the SECOND (they are NOT interleaved), and the
     `- 8` is applied to the integer BEFORE the multiply, i.e. the codebook is -8..7 rather than 0..15.
     """
-    n = len(raw) // 18
-    a = np.frombuffer(raw, dtype=np.uint8).reshape(n, 18)
+    n, a = _blocks(raw, 18)
     scales = np.ascontiguousarray(a[:, 0:2]).view(np.float16).astype(np.float32).reshape(-1)
-    qs = np.ascontiguousarray(a[:, 2:18])                      # (n, 16)
+    qs = a[:, 2:18]                                            # (n, 16)
     codes = np.empty((n, 32), dtype=np.uint8)
     codes[:, 0:16] = qs & 0x0F                                 # low nibbles -> first half
     codes[:, 16:32] = qs >> 4                                  # high nibbles -> second half
@@ -107,20 +133,6 @@ def from_s4_q4_0(parts):
     codes, scales = parts
     v = (codes.astype(np.int32) - 8).astype(np.float32)        # the -8 is inside the integer
     return (v * scales[:, None]).reshape(-1)
-
-
-def get_scale_min_k4(scales, j):
-    """`get_scale_min_k4`, ggml-quants.c L880, transcribed.
-
-    The 6-bit scale and min of group `j` (0..7) live packed in the block's 12 scale bytes: the low four
-    groups keep their 6 bits in a byte, and the high four borrow the top two bits of the LOW groups' bytes.
-    Reading only `q[j]` gives the right answer for the first half of the groups and silently wrong ones for
-    the second - which is why this is transcribed rather than inferred from the layout.
-    """
-    if j < 4:
-        return int(scales[j]) & 63, int(scales[j + 4]) & 63
-    return ((int(scales[j + 4]) & 0xF) | ((int(scales[j - 4]) >> 6) << 4),
-            (int(scales[j + 4]) >> 4) | ((int(scales[j]) >> 6) << 4))
 
 
 def to_s4_q4_k(raw: bytes):
@@ -137,25 +149,11 @@ def to_s4_q4_k(raw: bytes):
     TWO groups per 64-element step, taking the low and high nibbles of the SAME 32 scale bytes - so the
     canonical group size is 32, not 64, and there are 8 groups per block.
     """
-    n = len(raw) // 144
-    a = np.frombuffer(raw, dtype=np.uint8).reshape(n, 144)
+    n, a = _blocks(raw, 144)
     d = np.ascontiguousarray(a[:, 0:2]).view(np.float16).astype(np.float32).reshape(-1)
     dmin = np.ascontiguousarray(a[:, 2:4]).view(np.float16).astype(np.float32).reshape(-1)
-    scb = a[:, 4:16]                                   # (n, 12) the packed 6-bit scales and mins
     qs = a[:, 16:144]                                  # (n, 128)
-
-    scales = np.empty((n, 8), dtype=np.float32)
-    offsets = np.empty((n, 8), dtype=np.float32)
-    scb_i = scb.astype(np.int32)
-    for g in range(8):
-        if g < 4:
-            sc = (scb_i[:, g] & 63).astype(np.float32)
-            m = (scb_i[:, g + 4] & 63).astype(np.float32)
-        else:
-            sc = ((scb_i[:, g + 4] & 0xF) | ((scb_i[:, g - 4] >> 6) << 4)).astype(np.float32)
-            m = ((scb_i[:, g + 4] >> 4) | ((scb_i[:, g] >> 6) << 4)).astype(np.float32)
-        scales[:, g] = d * sc                          # f32 product of the same two factors ggml uses
-        offsets[:, g] = -(dmin * m)                    # negation is exact, so adding it is bit-identical
+    scales, offsets = _unpack_k4_scales_mins(d, dmin, a[:, 4:16])
 
     codes = np.empty((n, 256), dtype=np.uint8)
     for j in range(4):
@@ -227,8 +225,7 @@ def to_s4_q3_k(raw: bytes):
 
     The element order is `128*half + 32*j + 16*sub + l`, matching the sequential `*y++`.
     """
-    n = len(raw) // 110
-    a = np.frombuffer(raw, dtype=np.uint8).reshape(n, 110)
+    n, a = _blocks(raw, 110)
     hmask = a[:, 0:32]                                     # hmask[QK_K/8]
     qs = a[:, 32:96]                                       # qs[QK_K/4]
     sb = a[:, 96:108]                                      # scales[12]
@@ -277,14 +274,7 @@ def to_s4_iq4_nl(raw: bytes):
     Same nibble split as `Q4_0` - low nibbles fill the first half, high the second - but the code is an index
     into the table rather than a value, so the whole `- 8` business has no analogue here.
     """
-    n = len(raw) // 18
-    a = np.frombuffer(raw, dtype=np.uint8).reshape(n, 18)
-    scales = np.ascontiguousarray(a[:, 0:2]).view(np.float16).astype(np.float32).reshape(-1)
-    qs = np.ascontiguousarray(a[:, 2:18])                  # (n, 16) = QK4_NL/2
-    codes = np.empty((n, 32), dtype=np.uint8)
-    codes[:, 0:16] = qs & 0x0F
-    codes[:, 16:32] = qs >> 4
-    return codes, scales
+    return to_s4_q4_0(raw)
 
 
 def from_s4_iq4_nl(parts):
@@ -310,8 +300,7 @@ def to_s4_iq4_xs(raw: bytes):
     two bits of each group's scale at bit offset `2*ib`.  Reading a group's scale out of `scales_l` alone is
     right for values under 16 and silently wrong above it.
     """
-    n = len(raw) // 136
-    a = np.frombuffer(raw, dtype=np.uint8).reshape(n, 136)
+    n, a = _blocks(raw, 136)
     d = np.ascontiguousarray(a[:, 0:2]).view(np.float16).astype(np.float32).reshape(-1)
     sh = np.ascontiguousarray(a[:, 2:4]).view(np.uint16).astype(np.int32).reshape(-1)   # uint16 scales_h
     sl = a[:, 4:8].astype(np.int32)                          # scales_l[QK_K/64] = 4 bytes
@@ -351,14 +340,12 @@ def to_s8_q5_0(raw: bytes):
     `j + 12` plus the `& 0x10` is how the source reaches bit `j+16`; writing `j + 16` directly gives the same
     answer, which is worth knowing before "fixing" it.
     """
-    n = len(raw) // 22
-    a = np.frombuffer(raw, dtype=np.uint8).reshape(n, 22)
+    n, a = _blocks(raw, 22)
     scales = np.ascontiguousarray(a[:, 0:2]).view(np.float16).astype(np.float32).reshape(-1)
     qh = np.ascontiguousarray(a[:, 2:6]).view("<u4").reshape(-1)       # little-endian native read
     qs = a[:, 6:22]                                                    # (n, 16)
-    j = np.arange(16)
-    xh0 = (((qh[:, None] >> j[None, :]) & 1) << 4).astype(np.uint8)
-    xh1 = (((qh[:, None] >> (j[None, :] + 16)) & 1) << 4).astype(np.uint8)
+    xh0 = (((qh[:, None] >> _Q5_0_SHIFTS[None, :]) & 1) << 4).astype(np.uint8)
+    xh1 = (((qh[:, None] >> (_Q5_0_SHIFTS[None, :] + 16)) & 1) << 4).astype(np.uint8)
     codes = np.empty((n, 32), dtype=np.uint8)
     codes[:, 0:16] = (qs & 0x0F) | xh0                                 # low nibbles -> first half
     codes[:, 16:32] = (qs >> 4) | xh1                                  # high nibbles -> second half
@@ -390,33 +377,19 @@ def to_s8_q5_k(raw: bytes):
     2,8,32,128.  This is the Q3_K hmask trap again, and it is why the masks are written out rather than the
     high bit being folded into `ql` once.
     """
-    n = len(raw) // 176
-    a = np.frombuffer(raw, dtype=np.uint8).reshape(n, 176)
+    n, a = _blocks(raw, 176)
     d = np.ascontiguousarray(a[:, 0:2]).view(np.float16).astype(np.float32).reshape(-1)
     dmin = np.ascontiguousarray(a[:, 2:4]).view(np.float16).astype(np.float32).reshape(-1)
-    scb = a[:, 4:16]                                   # scales[K_SCALE_SIZE] - the same packed 6-bit pairs
     qh = a[:, 16:48]                                   # qh[QK_K/8]
     qs = a[:, 48:176]                                  # qs[QK_K/2]
-
-    scales = np.empty((n, 8), dtype=np.float32)
-    offsets = np.empty((n, 8), dtype=np.float32)
-    scb_i = scb.astype(np.int32)
-    for g in range(8):
-        if g < 4:
-            sc = (scb_i[:, g] & 63).astype(np.float32)
-            m = (scb_i[:, g + 4] & 63).astype(np.float32)
-        else:
-            sc = ((scb_i[:, g + 4] & 0xF) | ((scb_i[:, g - 4] >> 6) << 4)).astype(np.float32)
-            m = ((scb_i[:, g + 4] >> 4) | ((scb_i[:, g] >> 6) << 4)).astype(np.float32)
-        scales[:, g] = d * sc
-        offsets[:, g] = -(dmin * m)
+    scales, offsets = _unpack_k4_scales_mins(d, dmin, a[:, 4:16])
 
     codes = np.empty((n, 256), dtype=np.uint8)
     for j in range(4):
         blk = qs[:, j * 32:(j + 1) * 32]
-        u1, u2 = 1 << (2 * j), 2 << (2 * j)
-        lo = (blk & 0x0F) + np.where(qh & u1, 16, 0).astype(np.uint8)
-        hi = (blk >> 4) + np.where(qh & u2, 16, 0).astype(np.uint8)
+        u1, u2 = np.uint8(1 << (2 * j)), np.uint8(2 << (2 * j))
+        lo = (blk & 0x0F) | np.where(qh & u1, np.uint8(16), np.uint8(0))
+        hi = (blk >> 4) | np.where(qh & u2, np.uint8(16), np.uint8(0))
         codes[:, j * 64:j * 64 + 32] = lo              # group is+0: LOW nibbles
         codes[:, j * 64 + 32:j * 64 + 64] = hi         # group is+1: HIGH nibbles
     return codes, scales, offsets
@@ -454,8 +427,7 @@ def to_s8_q6_K(raw: bytes):
     `fl(d * float(sc))` and the value is one further multiply - not `fl(d * fl(sc*q))`.  And `sc` is `int8_t`,
     so a negative scale is a sign flip and must be preserved, which is why the scale plane is read signed.
     """
-    n = len(raw) // 210
-    a = np.frombuffer(raw, dtype=np.uint8).reshape(n, 210)
+    n, a = _blocks(raw, 210)
     ql = a[:, 0:128]                                   # ql[QK_K/2]
     qh = a[:, 128:192]                                 # qh[QK_K/4]
     sc = a[:, 192:208].view(np.int8)                   # scales[QK_K/16], SIGNED
@@ -480,9 +452,6 @@ def from_s8_q6_K(parts):
     codes, scales = parts
     v = (codes.astype(np.int32) - 32).astype(np.float32)
     return (v.reshape(-1, 16, 16) * scales[:, :, None]).reshape(-1)
-
-
-MAPPINGS_HEADER = None   # the registry is built after the functions, at the end of the mappings section
 
 
 # ---------------------------------------------------------------- the float types (P-forms)
@@ -546,14 +515,13 @@ def to_s2(raw: bytes):
     when read back by its own decoder is not a canonical form - a pack has to be able to state the element
     count on its own.
     """
-    n = len(raw) // BLOCK_BYTES
-    a = np.frombuffer(raw, dtype=np.uint8).reshape(n, BLOCK_BYTES)
+    n, a = _blocks(raw, BLOCK_BYTES)
     scales = np.ascontiguousarray(a[:, 0:2]).view(np.float16).astype(np.float32).reshape(-1)
     qb = a[:, 2:BLOCK_BYTES]                                  # (n, 16) packed 2-bit codes
     codes = np.empty((n, QK), dtype=np.uint8)
     for t in range(4):
         codes[:, t::4] = (qb >> (2 * t)) & 0x03
-    return np.ascontiguousarray(codes), scales
+    return codes, scales
 
 
 def from_s2(parts):

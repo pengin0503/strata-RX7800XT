@@ -88,8 +88,7 @@ struct SwiftNibbleMirror {
         strata::core::nibble::LayerVram v_bound = v_plans[0];
         v_bound.raw_bytes = max_raw_bytes;
         v_bound.slot_bytes = max_slot_bytes;
-        const size_t required_room_bytes = bp.subset_mode ? bp.total_bytes : m::kMirrorBytes;
-        if (!m::has_room_for(strata::core::device_free_bytes(), reserve_mib, required_room_bytes, v_bound))
+        if (!m::has_room_for(strata::core::device_free_bytes(), reserve_mib, bp.total_bytes, v_bound))
             return fail("not enough VRAM for requested mirror budget + 16 MiB startup workspace + configured reserve");
 
         SWIFT_TRY(nib::prepare(nullptr));
@@ -139,6 +138,35 @@ struct SwiftNibbleMirror {
         SWIFT_TRY(cudaMemcpy(x.p, activation.data(), x_bytes, cudaMemcpyHostToDevice));
         std::vector<uint8_t> result[2] = {std::vector<uint8_t>(out_bytes + hq_bytes),
                                           std::vector<uint8_t>(out_bytes + hq_bytes)};
+
+        auto verify_pair = [&](const k::NativeExpertLayout& raw, uint8_t* mirror_base,
+                               const int32_t routing[4], const std::string& nonfinite_msg,
+                               const std::string& mismatch_msg) -> bool {
+            SWIFT_TRY(cudaMemcpy(ids, routing, 4 * sizeof(int32_t), cudaMemcpyHostToDevice));
+            for (int arm = 0; arm < 2; ++arm) {
+                auto L = raw;
+                if (arm) {
+                    L.gu_nib = true;
+                    L.gu_mirror = mirror_base;
+                    L.gu_ids = ids;
+                    L.gu_dst = dst;
+                }
+                SWIFT_TRY(cudaMemset(scratch.p, arm ? 0x00 : 0xff, k::native_expert_scratch_bytes(cap, 512)));
+                SWIFT_TRY(cudaMemset(output.p, arm ? 0x00 : 0xff, out_bytes));
+                k::native_expert_grouped(L, rp, start, count, dst, tok, cap, cap, x.p, scratch.p,
+                                         reinterpret_cast<float*>(output.p), nullptr);
+                SWIFT_TRY(cudaMemcpy(result[arm].data(), output.p, out_bytes, cudaMemcpyDeviceToHost));
+                SWIFT_TRY(cudaMemcpy(result[arm].data() + out_bytes, scratch.p + hq_off, hq_bytes, cudaMemcpyDeviceToHost));
+            }
+            // Matching NaNs are not evidence of a valid computation.
+            for (size_t i = 0; i < out_bytes; i += sizeof(float)) {
+                float val;
+                std::memcpy(&val, result[0].data() + i, sizeof val);
+                if (!std::isfinite(val)) return fail(nonfinite_msg);
+            }
+            if (result[0] != result[1]) return fail(mismatch_msg);
+            return true;
+        };
 
         m::MirrorHeader hdr{};
         m::init_header(hdr, bp.experts_per_layer);
@@ -190,32 +218,11 @@ struct SwiftNibbleMirror {
                 SWIFT_TRY(cudaMemcpy(&errors, bad, sizeof errors, cudaMemcpyDeviceToHost));
                 if (errors) return fail("GGUF round-trip mismatch at layer " + std::to_string(l) +
                                         " expert " + std::to_string(e0));
-                const int32_t routing[] = {e1, e0, e1, e0};
-                SWIFT_TRY(cudaMemcpy(ids, routing, sizeof routing, cudaMemcpyHostToDevice));
-                for (int arm = 0; arm < 2; ++arm) {
-                    auto L = raw;
-                    if (arm) {
-                        L.gu_nib = true;
-                        L.gu_mirror = mirror_base;
-                        L.gu_ids = ids;
-                        L.gu_dst = dst;
-                    }
-                    SWIFT_TRY(cudaMemset(scratch.p, arm ? 0x00 : 0xff, k::native_expert_scratch_bytes(cap, 512)));
-                    SWIFT_TRY(cudaMemset(output.p, arm ? 0x00 : 0xff, out_bytes));
-                    k::native_expert_grouped(L, rp, start, count, dst, tok, cap, cap, x.p, scratch.p,
-                                             reinterpret_cast<float*>(output.p), nullptr);
-                    SWIFT_TRY(cudaMemcpy(result[arm].data(), output.p, out_bytes, cudaMemcpyDeviceToHost));
-                    SWIFT_TRY(cudaMemcpy(result[arm].data() + out_bytes, scratch.p + hq_off, hq_bytes, cudaMemcpyDeviceToHost));
-                }
-                // Matching NaNs are not evidence of a valid computation.
-                for (size_t i = 0; i < out_bytes; i += sizeof(float)) {
-                    float val;
-                    std::memcpy(&val, result[0].data() + i, sizeof val);
-                    if (!std::isfinite(val)) return fail("non-finite raw reference at layer " + std::to_string(l) +
-                                                         " expert " + std::to_string(e0));
-                }
-                if (result[0] != result[1]) return fail("grouped hq/output mismatch at layer " + std::to_string(l) +
-                                                        " expert " + std::to_string(e0));
+                const int32_t routing[4] = {e1, e0, e1, e0};
+                if (!verify_pair(raw, mirror_base, routing,
+                                 "non-finite raw reference at layer " + std::to_string(l) + " expert " + std::to_string(e0),
+                                 "grouped hq/output mismatch at layer " + std::to_string(l) + " expert " + std::to_string(e0)))
+                    return false;
             }
 
             // Subset mode: verify a mixed mirrored + unmirrored group executes raw fallback bit-for-bit.
@@ -228,24 +235,11 @@ struct SwiftNibbleMirror {
                     if (!b) return fail("unavailable raw fallback expert " + std::to_string(pair_e[j]));
                     SWIFT_TRY(cudaMemcpy(stage.p + j * v.raw_bytes, b, v.raw_bytes, cudaMemcpyHostToDevice));
                 }
-                const int32_t routing[] = {e_raw, e_mir, e_raw, e_mir};
-                SWIFT_TRY(cudaMemcpy(ids, routing, sizeof routing, cudaMemcpyHostToDevice));
-                for (int arm = 0; arm < 2; ++arm) {
-                    auto L = raw;
-                    if (arm) {
-                        L.gu_nib = true;
-                        L.gu_mirror = mirror_base;
-                        L.gu_ids = ids;
-                        L.gu_dst = dst;
-                    }
-                    SWIFT_TRY(cudaMemset(scratch.p, arm ? 0x00 : 0xff, k::native_expert_scratch_bytes(cap, 512)));
-                    SWIFT_TRY(cudaMemset(output.p, arm ? 0x00 : 0xff, out_bytes));
-                    k::native_expert_grouped(L, rp, start, count, dst, tok, cap, cap, x.p, scratch.p,
-                                             reinterpret_cast<float*>(output.p), nullptr);
-                    SWIFT_TRY(cudaMemcpy(result[arm].data(), output.p, out_bytes, cudaMemcpyDeviceToHost));
-                    SWIFT_TRY(cudaMemcpy(result[arm].data() + out_bytes, scratch.p + hq_off, hq_bytes, cudaMemcpyDeviceToHost));
-                }
-                if (result[0] != result[1]) return fail("mixed mirrored/raw fallback mismatch at layer " + std::to_string(l));
+                const int32_t routing[4] = {e_raw, e_mir, e_raw, e_mir};
+                if (!verify_pair(raw, mirror_base, routing,
+                                 "non-finite raw fallback reference at layer " + std::to_string(l) + " expert " + std::to_string(e_raw),
+                                 "mixed mirrored/raw fallback mismatch at layer " + std::to_string(l)))
+                    return false;
             }
         }
 #undef SWIFT_TRY

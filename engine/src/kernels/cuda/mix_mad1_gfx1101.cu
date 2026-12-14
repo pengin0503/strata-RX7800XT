@@ -59,7 +59,6 @@ __device__ __forceinline__ float wave32_dpp_xor_f32(float v) {
 }
 
 // Pure RDNA 3 (gfx1101) Wave32 DPP butterfly sum reduction: zero LDS / zero ds_bpermute.
-// Exact sum available in all 32 lanes (including lane 0).
 __device__ __forceinline__ float wave32_sum_dpp(float v) {
     v += wave32_dpp_xor_f32<1>(v);
     v += wave32_dpp_xor_f32<2>(v);
@@ -69,29 +68,43 @@ __device__ __forceinline__ float wave32_sum_dpp(float v) {
     return v;
 }
 
-inline bool env_mix_dpp_reduce() {
-    const char* v = std::getenv("STRATA_MIX_DPP_REDUCE");
-    return !(v && std::atoi(v) == 0);
+template <bool USE_DPP>
+__device__ __forceinline__ float wave32_sum_opt(float sum) {
+    if constexpr (USE_DPP) {
+        return wave32_sum_dpp(sum);
+    } else {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            sum += __shfl_xor(sum, off, 32);
+        }
+        return sum;
+    }
 }
 
-inline bool env_mix_moe_down_w2() {
-    const char* v = std::getenv("STRATA_MIX_MOE_DOWN_W2");
-    return !(v && std::atoi(v) == 0);
+__device__ __forceinline__ float bf16x8_dot_f32(uint4 w, float4 xa, float4 xb, float sum) {
+    sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.x & 0xFFFFu)), xa.x, sum);
+    sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.x >> 16)), xa.y, sum);
+    sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.y & 0xFFFFu)), xa.z, sum);
+    sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.y >> 16)), xa.w, sum);
+    sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.z & 0xFFFFu)), xb.x, sum);
+    sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.z >> 16)), xb.y, sum);
+    sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.w & 0xFFFFu)), xb.z, sum);
+    sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.w >> 16)), xb.w, sum);
+    return sum;
 }
 
-inline bool env_mix_pf_wmma_v2() {
-    const char* v = std::getenv("STRATA_MIX_PF_WMMA_V2");
-    return !(v && std::atoi(v) == 0);
+inline bool env_mix_flag(const char* name, bool default_on) {
+    const char* v = std::getenv(name);
+    return default_on ? !(v && std::atoi(v) == 0) : (v && std::atoi(v) != 0);
 }
 
-inline bool env_mix_wmma_64x32() {
-    const char* v = std::getenv("STRATA_MIX_WMMA_64X32");
-    return v && std::atoi(v) != 0;
-}
+inline bool env_mix_dpp_reduce() { return env_mix_flag("STRATA_MIX_DPP_REDUCE", true); }
+inline bool env_mix_moe_down_w2() { return env_mix_flag("STRATA_MIX_MOE_DOWN_W2", true); }
+inline bool env_mix_pf_wmma_v2() { return env_mix_flag("STRATA_MIX_PF_WMMA_V2", true); }
+inline bool env_mix_wmma_64x32() { return env_mix_flag("STRATA_MIX_WMMA_64X32", false); }
 
 __device__ __forceinline__ float mad1_decode_q(uint32_t state, uint32_t mad_a, uint32_t mad_b) {
-    // RDNA 3 full-rate decode (zero quarter-rate 32-bit integer multiplies!):
-    // v_mad_u32_u24 + v_and_b32 + v_sad_u8(m, 0, -126) fuses the -126 bias into v_sad_u8!
+    // RDNA 3 full-rate decode: v_mad_u32_u24 + v_and_b32 + v_sad_u8(m, 0, -126).
     const uint32_t p = __umul24(state, mad_a) + mad_b;
     const uint32_t m = p & 0x3F3F3F3Fu;
     const int q = static_cast<int>(__builtin_amdgcn_sad_u8(m, 0u, static_cast<uint32_t>(-126)));
@@ -105,15 +118,13 @@ __device__ __forceinline__ uint32_t load_raw_word(const uint8_t* __restrict__ bl
     } else if constexpr (B == 4) {
         return static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(blk_row_ptr)[lane]);
     } else if constexpr (B == 3) {
-        // Direct unaligned 16-bit load: 12 bits always fit inside 2 bytes [byte_off..byte_off+1] (max 47 < 48).
-        // Eliminates 2x ds_bpermute (__shfl) per row on gfx1101!
+        // Direct unaligned 16-bit load: 12 bits fit inside 2 bytes [byte_off..byte_off+1] (max 47 < 48).
         const uint32_t byte_off = (static_cast<uint32_t>(lane) * 3u) >> 1;
         uint16_t v;
         __builtin_memcpy(&v, blk_row_ptr + byte_off, sizeof(uint16_t));
         return static_cast<uint32_t>(v) >> ((lane & 1) << 2);
     } else if constexpr (B == 5) {
         // Direct 32-bit load: 20 bits fit in 4 bytes [byte_off..byte_off+3] (lane 31 loads at 76, >>12).
-        // Eliminates 2x ds_bpermute (__shfl) per row on gfx1101!
         const uint32_t byte_off = (lane < 31) ? ((static_cast<uint32_t>(lane) * 5u) >> 1) : 76u;
         const uint32_t sh = (lane < 31) ? static_cast<uint32_t>((lane & 1) << 2) : 12u;
         uint32_t v;
@@ -135,8 +146,7 @@ __device__ __forceinline__ uint32_t unpack_4codes(uint32_t w_raw, int lane) {
     return w_raw;
 }
 
-// Prefill LDS-dequant variant: coalesced 32-bit loads + ds_bpermute avoids unaligned L0 pressure
-// alongside heavy LDS stores in mix_mad1_moe_prefill_wmma_bm64_split_kernel.
+// Prefill LDS-dequant variant: coalesced 32-bit loads + ds_bpermute avoids unaligned L0 pressure.
 template <int B>
 __device__ __forceinline__ uint32_t load_raw_word_prefill(const uint8_t* __restrict__ blk_row_ptr, int lane) {
     if constexpr (B == 3) {
@@ -150,15 +160,8 @@ __device__ __forceinline__ uint32_t load_raw_word_prefill(const uint8_t* __restr
 
 template <int B>
 __device__ __forceinline__ uint32_t unpack_4codes_prefill(uint32_t w_raw, int lane) {
-    if constexpr (B == 3) {
-        const uint32_t bit_pos = static_cast<uint32_t>(lane) * 12u;
-        const int wi = static_cast<int>(bit_pos >> 5);
-        const uint32_t sh = bit_pos & 31u;
-        const uint32_t w0 = __shfl(w_raw, wi, 32);
-        const uint32_t w1 = __shfl(w_raw, wi + 1, 32);
-        return __builtin_amdgcn_alignbit(w1, w0, sh);
-    } else if constexpr (B == 5) {
-        const uint32_t bit_pos = static_cast<uint32_t>(lane) * 20u;
+    if constexpr (B == 3 || B == 5) {
+        const uint32_t bit_pos = static_cast<uint32_t>(lane) * static_cast<uint32_t>(4 * B);
         const int wi = static_cast<int>(bit_pos >> 5);
         const uint32_t sh = bit_pos & 31u;
         const uint32_t w0 = __shfl(w_raw, wi, 32);
@@ -212,56 +215,38 @@ fwht128_vec_kernel(const float* __restrict__ x, float* __restrict__ x_rot) {
     const float4 v4 = reinterpret_cast<const float4*>(x + blk * kBlockK)[lane];
     float a0 = v4.x, a1 = v4.y, a2 = v4.z, a3 = v4.w;
     fwht128_wave32_inplace(a0, a1, a2, a3, lane);
-    float4 out4 = {a0, a1, a2, a3};
-    reinterpret_cast<float4*>(x_rot + blk * kBlockK)[lane] = out4;
+    reinterpret_cast<float4*>(x_rot + blk * kBlockK)[lane] = {a0, a1, a2, a3};
 }
 
-// Fused SwiGLU + FWHT128 for batched top-K MoE intermediate activations:
+__device__ __forceinline__ void moe_swiglu_fwht128_core(
+    const float* __restrict__ d_gu, int n_ff, int blk, int slot, int lane,
+    float& a0, float& a1, float& a2, float& a3) {
+    const float* gate_base = d_gu + static_cast<size_t>(slot) * (2 * n_ff) + blk * kBlockK;
+    const float4 gv = reinterpret_cast<const float4*>(gate_base)[lane];
+    const float4 uv = reinterpret_cast<const float4*>(gate_base + n_ff)[lane];
+    auto silu = [](float v) { return v / (1.0f + __expf(-v)); };
+    a0 = silu(gv.x) * uv.x;
+    a1 = silu(gv.y) * uv.y;
+    a2 = silu(gv.z) * uv.z;
+    a3 = silu(gv.w) * uv.w;
+    fwht128_wave32_inplace(a0, a1, a2, a3, lane);
+}
+
+// Fused SwiGLU + FWHT128 for batched top-K MoE intermediate activations.
 // Grid: (n_ff / 128, top_k), Block: 32 threads (1 Wave32).
-// Input:  d_gu[slot, 0..n_ff-1] = gate, d_gu[slot, n_ff..2*n_ff-1] = up
-// Output: d_h_rot[slot, 0..n_ff-1] = fwht128(silu(gate) * up)
 __global__ void __launch_bounds__(32, 8)
 moe_swiglu_fwht128_kernel(const float* __restrict__ d_gu, float* __restrict__ d_h_rot, int n_ff) {
-    const int blk = blockIdx.x;
-    const int slot = blockIdx.y;
-    const int lane = threadIdx.x;
-
-    const float* gate_base = d_gu + static_cast<size_t>(slot) * (2 * n_ff) + blk * kBlockK;
-    const float* up_base = gate_base + n_ff;
-    const float4 gv = reinterpret_cast<const float4*>(gate_base)[lane];
-    const float4 uv = reinterpret_cast<const float4*>(up_base)[lane];
-
-    auto silu = [](float v) { return v / (1.0f + __expf(-v)); };
-    float a0 = silu(gv.x) * uv.x;
-    float a1 = silu(gv.y) * uv.y;
-    float a2 = silu(gv.z) * uv.z;
-    float a3 = silu(gv.w) * uv.w;
-
-    fwht128_wave32_inplace(a0, a1, a2, a3, lane);
-
-    float4 out4 = {a0, a1, a2, a3};
-    reinterpret_cast<float4*>(d_h_rot + static_cast<size_t>(slot) * n_ff + blk * kBlockK)[lane] = out4;
+    const int blk = blockIdx.x, slot = blockIdx.y, lane = threadIdx.x;
+    float a0, a1, a2, a3;
+    moe_swiglu_fwht128_core(d_gu, n_ff, blk, slot, lane, a0, a1, a2, a3);
+    reinterpret_cast<float4*>(d_h_rot + static_cast<size_t>(slot) * n_ff + blk * kBlockK)[lane] = {a0, a1, a2, a3};
 }
 
 __global__ void __launch_bounds__(32, 8)
 moe_swiglu_fwht128_f16_kernel(const float* __restrict__ d_gu, uint16_t* __restrict__ d_h_rot_f16, int n_ff) {
-    const int blk = blockIdx.x;
-    const int slot = blockIdx.y;
-    const int lane = threadIdx.x;
-
-    const float* gate_base = d_gu + static_cast<size_t>(slot) * (2 * n_ff) + blk * kBlockK;
-    const float* up_base = gate_base + n_ff;
-    const float4 gv = reinterpret_cast<const float4*>(gate_base)[lane];
-    const float4 uv = reinterpret_cast<const float4*>(up_base)[lane];
-
-    auto silu = [](float v) { return v / (1.0f + __expf(-v)); };
-    float a0 = silu(gv.x) * uv.x;
-    float a1 = silu(gv.y) * uv.y;
-    float a2 = silu(gv.z) * uv.z;
-    float a3 = silu(gv.w) * uv.w;
-
-    fwht128_wave32_inplace(a0, a1, a2, a3, lane);
-
+    const int blk = blockIdx.x, slot = blockIdx.y, lane = threadIdx.x;
+    float a0, a1, a2, a3;
+    moe_swiglu_fwht128_core(d_gu, n_ff, blk, slot, lane, a0, a1, a2, a3);
     auto f2h2 = [](float x, float y) -> uint32_t {
         const __half2 h = __floats2half2_rn(x, y);
         uint32_t u;
@@ -285,13 +270,13 @@ __device__ __forceinline__ void mix_mad1_chunk_device(
     float (&smem)[NUM_WAVES][SMEM_STRIDE],
     float& out_val,
     int tid) {
-    const int run_base = (chunk_base / kRunRows) * kRunRows;
-    const int chunk_in_run = chunk_base - run_base;
+    const int run_base = chunk_base & ~(kRunRows - 1);
+    const int chunk_in_run = chunk_base & (kRunRows - 1);
     const int wave_id = tid >> 5;
     const int lane = tid & 31;
 
-    const int nkb = K / kBlockK;
-    const size_t row_bytes = (static_cast<size_t>(K) * B + 7u) / 8u;
+    const int nkb = K >> 7;
+    const size_t row_bytes = (static_cast<size_t>(K) * B + 7u) >> 3;
     constexpr size_t kBlkBytes = (kBlockK * B) / 8;
     constexpr uint32_t kCodeMask = (1u << B) - 1u;
     constexpr int kSpan = (12 + B - 1) / B;
@@ -336,8 +321,6 @@ __device__ __forceinline__ void mix_mad1_chunk_device(
             acc = fmaf(mad1_decode_q(s2, mad_a, mad_b), x2, acc);
             acc = fmaf(mad1_decode_q(s3, mad_a, mad_b), x3, acc);
 
-            // Deferred Wave32 reduction: multiply by group scale per-lane (uniform scalar load!)
-            // and defer __shfl_xor until after the entire K-block loop (2x-4x fewer shuffles!).
             if constexpr (GROUP_BF16_SCALE) {
                 const float gs = bf16_to_f32(bf16_scale[static_cast<size_t>(row) * nkb + blk_k]);
                 row_acc[r] = fmaf(acc, gs, row_acc[r]);
@@ -347,7 +330,7 @@ __device__ __forceinline__ void mix_mad1_chunk_device(
         }
     }
 
-    // Reduce across Wave32 ONCE per output row after all K-blocks are accumulated.
+    // Reduce across Wave32 once per output row after all K-blocks are accumulated.
 #pragma unroll
     for (int r = 0; r < CHUNK_ROWS; ++r) {
         const float acc = wave32_sum_dpp(row_acc[r]);
@@ -402,8 +385,34 @@ mix_mad1_gemv_v2_kernel(
     if (tid < CHUNK_ROWS) y[chunk_base + tid] = val;
 }
 
-// Batched top-K heterogeneous-bitwidth gate_up kernel:
-// Grid: (2*n_ff / 16, top_k), Block: 256 threads (8 Wave32s for max K-block latency hiding).
+template <int NUM_WAVES>
+__device__ __forceinline__ void moe_dispatch_bits_chunk16(
+    const Mix1ExpertDesc& desc,
+    const float* __restrict__ x_ptr,
+    int chunk_base,
+    int K,
+    uint32_t mad_a,
+    uint32_t mad_b,
+    float (&smem)[NUM_WAVES][kChunkRows + 1],
+    float& val,
+    int tid) {
+    switch (desc.bits) {
+        case 2:
+            mix_mad1_chunk16_device<2, false, NUM_WAVES>(desc.codes, desc.scale, x_ptr, chunk_base, K, mad_a, mad_b, smem, val, tid);
+            break;
+        case 3:
+            mix_mad1_chunk16_device<3, false, NUM_WAVES>(desc.codes, desc.scale, x_ptr, chunk_base, K, mad_a, mad_b, smem, val, tid);
+            break;
+        case 4:
+            mix_mad1_chunk16_device<4, false, NUM_WAVES>(desc.codes, desc.scale, x_ptr, chunk_base, K, mad_a, mad_b, smem, val, tid);
+            break;
+        default:
+            break;
+    }
+}
+
+// Batched top-K heterogeneous-bitwidth gate_up kernel.
+// Grid: (2*n_ff / 16, top_k), Block: 256 threads (8 Wave32s).
 __global__ void __launch_bounds__(256, 2)
 moe_batched_gate_up_kernel(
     const Mix1ExpertDesc* __restrict__ table,
@@ -414,7 +423,7 @@ moe_batched_gate_up_kernel(
     int n_embd,
     uint32_t mad_a,
     uint32_t mad_b) {
-    __shared__ float smem[8][kChunkRows + 1];  // +1 pad eliminates 2-way LDS bank conflicts
+    __shared__ float smem[8][kChunkRows + 1];
     const int chunk_base = blockIdx.x * kChunkRows;
     const int slot = blockIdx.y;
     const int tid = threadIdx.x;
@@ -423,27 +432,14 @@ moe_batched_gate_up_kernel(
     if (eid < 0) return;
     const Mix1ExpertDesc desc = table[eid];
     float val = 0.0f;
-    switch (desc.bits) {
-        case 2:
-            mix_mad1_chunk16_device<2, false, 8>(desc.codes, desc.scale, x_rot, chunk_base, n_embd, mad_a, mad_b, smem, val, tid);
-            break;
-        case 3:
-            mix_mad1_chunk16_device<3, false, 8>(desc.codes, desc.scale, x_rot, chunk_base, n_embd, mad_a, mad_b, smem, val, tid);
-            break;
-        case 4:
-            mix_mad1_chunk16_device<4, false, 8>(desc.codes, desc.scale, x_rot, chunk_base, n_embd, mad_a, mad_b, smem, val, tid);
-            break;
-        default:
-            break;
-    }
+    moe_dispatch_bits_chunk16<8>(desc, x_rot, chunk_base, n_embd, mad_a, mad_b, smem, val, tid);
     if (tid < kChunkRows) {
         d_gu[static_cast<size_t>(slot) * n_out + chunk_base + tid] = val;
     }
 }
 
-// Batched top-K heterogeneous-bitwidth down + weighted combine kernel:
+// Batched top-K heterogeneous-bitwidth down + weighted combine kernel.
 // Grid: (n_embd / 16), Block: 128 threads (4 Wave32s for n_ff=512).
-// Loops over all top_k active experts inside the workgroup -> ZERO atomicAdd, ZERO hipMemset!
 __global__ void __launch_bounds__(128, 4)
 moe_batched_down_combine_kernel(
     const Mix1ExpertDesc* __restrict__ table,
@@ -455,7 +451,7 @@ moe_batched_down_combine_kernel(
     int n_ff,
     uint32_t mad_a,
     uint32_t mad_b) {
-    __shared__ float smem[4][kChunkRows + 1];  // +1 pad eliminates 2-way LDS bank conflicts
+    __shared__ float smem[4][kChunkRows + 1];
     const int chunk_base = blockIdx.x * kChunkRows;
     const int tid = threadIdx.x;
 
@@ -466,19 +462,7 @@ moe_batched_down_combine_kernel(
         const Mix1ExpertDesc desc = table[eid];
         const float* h_ptr = d_h_rot + static_cast<size_t>(slot) * n_ff;
         float val = 0.0f;
-        switch (desc.bits) {
-            case 2:
-                mix_mad1_chunk16_device<2, false, 4>(desc.codes, desc.scale, h_ptr, chunk_base, n_ff, mad_a, mad_b, smem, val, tid);
-                break;
-            case 3:
-                mix_mad1_chunk16_device<3, false, 4>(desc.codes, desc.scale, h_ptr, chunk_base, n_ff, mad_a, mad_b, smem, val, tid);
-                break;
-            case 4:
-                mix_mad1_chunk16_device<4, false, 4>(desc.codes, desc.scale, h_ptr, chunk_base, n_ff, mad_a, mad_b, smem, val, tid);
-                break;
-            default:
-                break;
-        }
+        moe_dispatch_bits_chunk16<4>(desc, h_ptr, chunk_base, n_ff, mad_a, mad_b, smem, val, tid);
         if (tid < kChunkRows) {
             total = fmaf(top_weights[slot], val, total);
         }
@@ -490,8 +474,7 @@ moe_batched_down_combine_kernel(
     }
 }
 
-// Wave32 HIP GEMV for MIX1 v1 i8 + BF16 Group128 scale (lm_head.weight: 248320 x 2048).
-// Vectorized 4-byte int32 load per lane (128 bytes/wave = 1 full 128-col group per iteration).
+// Wave32 HIP GEMV for MIX1 v1 i8 + BF16 Group128 scale (lm_head.weight).
 template <bool USE_DPP = false>
 __global__ void __launch_bounds__(128, 4)
 mix_i8_bf16g_gemv_kernel(
@@ -502,12 +485,12 @@ mix_i8_bf16g_gemv_kernel(
     int N,
     int K) {
     const int tid = threadIdx.x;
-    const int wave_id = tid >> 5;  // 0..3
-    const int lane = tid & 31;     // 0..31
+    const int wave_id = tid >> 5;
+    const int lane = tid & 31;
     const int row = blockIdx.x * 4 + wave_id;
     if (row >= N) return;
 
-    const int nkb = K / kBlockK;
+    const int nkb = K >> 7;
     const uint32_t* row_c4 = reinterpret_cast<const uint32_t*>(codes + static_cast<size_t>(row) * K);
     const uint16_t* row_s = scale_bf16 + static_cast<size_t>(row) * nkb;
 
@@ -525,24 +508,14 @@ mix_i8_bf16g_gemv_kernel(
         acc = fmaf(static_cast<float>(c2), xv.z, acc);
         acc = fmaf(static_cast<float>(c3), xv.w, acc);
 
-        // Deferred Wave32 reduction: multiply by uniform block scale per-lane (16x fewer shuffles!)
         sum = fmaf(acc, bf16_to_f32(row_s[blk]), sum);
     }
 
-    if constexpr (USE_DPP) {
-        sum = wave32_sum_dpp(sum);
-    } else {
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            sum += __shfl_xor(sum, off, 32);
-        }
-    }
-    if (lane == 0) {
-        y[row] = sum;
-    }
+    sum = wave32_sum_opt<USE_DPP>(sum);
+    if (lane == 0) y[row] = sum;
 }
 
-// Vectorized Wave32 BF16 GEMV: 4 rows per 128-thread block (1 Wave32 per row), 8 bf16/lane/iter (uint4).
+// Vectorized Wave32 BF16 GEMV: 4 rows per 128-thread block (1 Wave32 per row), 8 bf16/lane/iter.
 template <bool USE_DPP = false>
 __global__ void __launch_bounds__(128, 4)
 mix_bf16_gemv_kernel(
@@ -564,17 +537,7 @@ mix_bf16_gemv_kernel(
         const int k8 = K >> 3;
         for (int i = lane; i < k8; i += 32) {
             const u32x4 wv = __builtin_nontemporal_load(&row_w8[i]);
-            const uint4 w = make_uint4(wv[0], wv[1], wv[2], wv[3]);
-            const float4 xa = x4[i * 2];
-            const float4 xb = x4[i * 2 + 1];
-            sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.x & 0xFFFFu)), xa.x, sum);
-            sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.x >> 16)), xa.y, sum);
-            sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.y & 0xFFFFu)), xa.z, sum);
-            sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.y >> 16)), xa.w, sum);
-            sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.z & 0xFFFFu)), xb.x, sum);
-            sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.z >> 16)), xb.y, sum);
-            sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.w & 0xFFFFu)), xb.z, sum);
-            sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.w >> 16)), xb.w, sum);
+            sum = bf16x8_dot_f32(make_uint4(wv[0], wv[1], wv[2], wv[3]), x4[i * 2], x4[i * 2 + 1], sum);
         }
     } else if ((K & 3) == 0) {
         const uint2* row_w4 = reinterpret_cast<const uint2*>(w_bf16 + static_cast<size_t>(row) * K);
@@ -594,21 +557,11 @@ mix_bf16_gemv_kernel(
             sum = fmaf(bf16_to_f32(row_w1[i]), x[i], sum);
         }
     }
-    if constexpr (USE_DPP) {
-        sum = wave32_sum_dpp(sum);
-    } else {
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            sum += __shfl_xor(sum, off, 32);
-        }
-    }
-    if (lane == 0) {
-        y[row] = sum;
-    }
+    sum = wave32_sum_opt<USE_DPP>(sum);
+    if (lane == 0) y[row] = sum;
 }
 
 // Fused HC down (256 x 8192 BF16) + silu(t / hc) + optional inject (4 x 8192 BF16).
-// Grid: (hc_rank / 4 + (w_inject ? 1 : 0)), Block: 128 (4 Wave32s, 1 Wave32 per row).
 template <bool USE_DPP = false>
 __global__ void __launch_bounds__(128, 4)
 mix_hc_down_inject_bf16_kernel(
@@ -637,26 +590,9 @@ mix_hc_down_inject_bf16_kernel(
     const int k8 = HD >> 3;
     float sum = 0.0f;
     for (int i = lane; i < k8; i += 32) {
-        const uint4 w = row_w8[i];
-        const float4 xa = x4[i * 2];
-        const float4 xb = x4[i * 2 + 1];
-        sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.x & 0xFFFFu)), xa.x, sum);
-        sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.x >> 16)), xa.y, sum);
-        sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.y & 0xFFFFu)), xa.z, sum);
-        sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.y >> 16)), xa.w, sum);
-        sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.z & 0xFFFFu)), xb.x, sum);
-        sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.z >> 16)), xb.y, sum);
-        sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.w & 0xFFFFu)), xb.z, sum);
-        sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.w >> 16)), xb.w, sum);
+        sum = bf16x8_dot_f32(row_w8[i], x4[i * 2], x4[i * 2 + 1], sum);
     }
-    if constexpr (USE_DPP) {
-        sum = wave32_sum_dpp(sum);
-    } else {
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            sum += __shfl_xor(sum, off, 32);
-        }
-    }
+    sum = wave32_sum_opt<USE_DPP>(sum);
     if (lane == 0) {
         if (is_inject) {
             raw_out[row] = sum;
@@ -668,8 +604,6 @@ mix_hc_down_inject_bf16_kernel(
 }
 
 // Fused HC up (hc*D x 256 BF16) + hc_mix (mean_c sigmoid(u[c,d]) * hn[c,d]).
-// Grid: (D), Block: 128 (4 Wave32s, warp c = 0..3 handles branch c for column d).
-// Each lane reads 1 single uint4 (8 bf16 = 16 B) -> 32 lanes * 8 = 256 = hc_rank!
 template <bool USE_DPP = false>
 __global__ void __launch_bounds__(128, 4)
 mix_hc_up_mix_bf16_kernel(
@@ -690,33 +624,16 @@ mix_hc_up_mix_bf16_kernel(
         const size_t row = static_cast<size_t>(warp) * D + d;
         float sum = 0.0f;
         if (hc_rank == 256) {
-            // Read t[0..255] (1 KiB, L0/L1-resident) directly to avoid 4-way LDS bank conflicts & extra barrier
             const float4* t4 = reinterpret_cast<const float4*>(t_in);
             const uint4 w = reinterpret_cast<const uint4*>(w_up + row * 256u)[lane];
-            const float4 xa = t4[lane * 2];
-            const float4 xb = t4[lane * 2 + 1];
-            sum = bf16_to_f32(static_cast<uint16_t>(w.x & 0xFFFFu)) * xa.x;
-            sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.x >> 16)), xa.y, sum);
-            sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.y & 0xFFFFu)), xa.z, sum);
-            sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.y >> 16)), xa.w, sum);
-            sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.z & 0xFFFFu)), xb.x, sum);
-            sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.z >> 16)), xb.y, sum);
-            sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.w & 0xFFFFu)), xb.z, sum);
-            sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.w >> 16)), xb.w, sum);
+            sum = bf16x8_dot_f32(w, t4[lane * 2], t4[lane * 2 + 1], 0.0f);
         } else {
             const uint16_t* row_w = w_up + row * static_cast<size_t>(hc_rank);
             for (int i = lane; i < hc_rank; i += 32) {
                 sum = fmaf(bf16_to_f32(row_w[i]), t_in[i], sum);
             }
         }
-        if constexpr (USE_DPP) {
-            sum = wave32_sum_dpp(sum);
-        } else {
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                sum += __shfl_xor(sum, off, 32);
-            }
-        }
+        sum = wave32_sum_opt<USE_DPP>(sum);
         if (lane == 0) {
             s_acc[warp] = (1.0f / (1.0f + __expf(-sum))) * hn[row];
         }
@@ -773,253 +690,8 @@ mix_moe_add_shared_hc_inject_kernel(
     }
 }
 
-template <int B, bool GROUP_BF16_SCALE>
-void launch_v2(
-    const uint8_t* d_codes, const void* d_scale, const float* d_x_rot, float* d_y,
-    int N, int K, uint32_t mad_a, uint32_t mad_b, hipStream_t s) {
-    const int nkb = K / kBlockK;
-    if (N <= 1024 && (N & 7) == 0) {
-        const dim3 grid(static_cast<unsigned>(N / 8));
-        if (nkb <= 4) {
-            hipLaunchKernelGGL((mix_mad1_gemv_v2_kernel<B, GROUP_BF16_SCALE, 4, 8>), grid, dim3(4 * 32), 0, s,
-                               d_codes, d_scale, d_x_rot, d_y, K, mad_a, mad_b);
-        } else {
-            hipLaunchKernelGGL((mix_mad1_gemv_v2_kernel<B, GROUP_BF16_SCALE, 8, 8>), grid, dim3(8 * 32), 0, s,
-                               d_codes, d_scale, d_x_rot, d_y, K, mad_a, mad_b);
-        }
-        return;
-    }
-    const dim3 grid(static_cast<unsigned>(N / kChunkRows));
-    if (nkb <= 4) {
-        hipLaunchKernelGGL((mix_mad1_gemv_v2_kernel<B, GROUP_BF16_SCALE, 4, kChunkRows>), grid, dim3(4 * 32), 0, s,
-                           d_codes, d_scale, d_x_rot, d_y, K, mad_a, mad_b);
-    } else {
-        hipLaunchKernelGGL((mix_mad1_gemv_v2_kernel<B, GROUP_BF16_SCALE, 8, kChunkRows>), grid, dim3(8 * 32), 0, s,
-                           d_codes, d_scale, d_x_rot, d_y, K, mad_a, mad_b);
-    }
-}
-
-}  // namespace
-
-void mix_fwht128_f32(const float* d_x, float* d_x_rot, int K, void* stream) {
-    const int n_blocks = K / kBlockK;
-    if (n_blocks <= 0 || !d_x || !d_x_rot) return;
-    hipLaunchKernelGGL(
-        fwht128_vec_kernel,
-        dim3(static_cast<unsigned>(n_blocks)),
-        dim3(32),
-        0,
-        static_cast<hipStream_t>(stream),
-        d_x, d_x_rot);
-}
-
-void mix_mad1_gemv_f32(
-    const uint8_t* d_codes,
-    const void* d_scale,
-    const float* d_x_rot,
-    float* d_y,
-    int N,
-    int K,
-    int bits,
-    bool group_bf16_scale,
-    uint32_t mad_a,
-    uint32_t mad_b,
-    void* stream) {
-    if (N <= 0 || K <= 0 || (K % kBlockK) != 0 || (N <= 1024 ? (N & 7) != 0 : (N % kChunkRows) != 0) ||
-        !d_codes || !d_scale || !d_x_rot || !d_y) return;
-    hipStream_t s = static_cast<hipStream_t>(stream);
-    if (group_bf16_scale) {
-        switch (bits) {
-            case 2: launch_v2<2, true>(d_codes, d_scale, d_x_rot, d_y, N, K, mad_a, mad_b, s); break;
-            case 3: launch_v2<3, true>(d_codes, d_scale, d_x_rot, d_y, N, K, mad_a, mad_b, s); break;
-            case 4: launch_v2<4, true>(d_codes, d_scale, d_x_rot, d_y, N, K, mad_a, mad_b, s); break;
-            case 5: launch_v2<5, true>(d_codes, d_scale, d_x_rot, d_y, N, K, mad_a, mad_b, s); break;
-            default: break;
-        }
-    } else {
-        switch (bits) {
-            case 2: launch_v2<2, false>(d_codes, d_scale, d_x_rot, d_y, N, K, mad_a, mad_b, s); break;
-            case 3: launch_v2<3, false>(d_codes, d_scale, d_x_rot, d_y, N, K, mad_a, mad_b, s); break;
-            case 4: launch_v2<4, false>(d_codes, d_scale, d_x_rot, d_y, N, K, mad_a, mad_b, s); break;
-            case 5: launch_v2<5, false>(d_codes, d_scale, d_x_rot, d_y, N, K, mad_a, mad_b, s); break;
-            default: break;
-        }
-    }
-}
-
-void mix_mad1_moe_topk_f32(
-    const Mix1ExpertDesc* d_gate_up_table,
-    const Mix1ExpertDesc* d_down_table,
-    const int32_t* d_top_ids,
-    const float* d_top_weights,
-    const float* d_x,
-    float* d_x_rot,
-    float* d_gu,
-    float* d_h_rot,
-    float* d_out,
-    int top_k,
-    int n_embd,
-    int n_ff,
-    uint32_t mad_a,
-    uint32_t mad_b,
-    void* stream) {
-    if (top_k <= 0 || n_embd <= 0 || n_ff <= 0 || (n_embd % kBlockK) != 0 || (n_ff % kBlockK) != 0 ||
-        !d_gate_up_table || !d_down_table || !d_top_ids || !d_top_weights ||
-        !d_x_rot || !d_gu || !d_h_rot || !d_out) return;
-    hipStream_t s = static_cast<hipStream_t>(stream);
-    const int n_gu = 2 * n_ff;
-
-    // 1. FWHT128(x) once for all top_k experts (skipped when d_x == nullptr, meaning d_x_rot is pre-rotated)
-    if (d_x != nullptr) {
-        hipLaunchKernelGGL(
-            fwht128_vec_kernel,
-            dim3(static_cast<unsigned>(n_embd / kBlockK)),
-            dim3(32),
-            0, s,
-            d_x, d_x_rot);
-    }
-
-    // 2. Batched top-K gate_up (heterogeneous u2/u3/u4 in one launch, 8 Wave32s/block)
-    hipLaunchKernelGGL(
-        moe_batched_gate_up_kernel,
-        dim3(static_cast<unsigned>(n_gu / kChunkRows), static_cast<unsigned>(top_k)),
-        dim3(256),
-        0, s,
-        d_gate_up_table, d_top_ids, d_x_rot, d_gu, n_gu, n_embd, mad_a, mad_b);
-
-    // 3. Fused SwiGLU + FWHT128 across all top_k experts
-    hipLaunchKernelGGL(
-        moe_swiglu_fwht128_kernel,
-        dim3(static_cast<unsigned>(n_ff / kBlockK), static_cast<unsigned>(top_k)),
-        dim3(32),
-        0, s,
-        d_gu, d_h_rot, n_ff);
-
-    // 4. Batched top-K down + weighted combine (zero atomicAdd, zero hipMemset)
-    hipLaunchKernelGGL(
-        moe_batched_down_combine_kernel,
-        dim3(static_cast<unsigned>(n_embd / kChunkRows)),
-        dim3(128),
-        0, s,
-        d_down_table, d_top_ids, d_top_weights, d_h_rot, d_out, top_k, n_ff, mad_a, mad_b);
-}
-
-void mix_i8_bf16g_gemv_f32(
-    const int8_t* d_codes,
-    const uint16_t* d_scale_bf16,
-    const float* d_x,
-    float* d_y,
-    int N,
-    int K,
-    void* stream) {
-    if (N <= 0 || K <= 0 || !d_codes || !d_scale_bf16 || !d_x || !d_y) return;
-    hipStream_t s = static_cast<hipStream_t>(stream);
-    const dim3 grid(static_cast<unsigned>((N + 3) / 4));
-    if (env_mix_dpp_reduce()) {
-        hipLaunchKernelGGL((mix_i8_bf16g_gemv_kernel<true>), grid, dim3(128), 0, s,
-                           d_codes, d_scale_bf16, d_x, d_y, N, K);
-    } else {
-        hipLaunchKernelGGL((mix_i8_bf16g_gemv_kernel<false>), grid, dim3(128), 0, s,
-                           d_codes, d_scale_bf16, d_x, d_y, N, K);
-    }
-}
-
-void mix_bf16_gemv_f32(
-    const uint16_t* d_w_bf16,
-    const float* d_x,
-    float* d_y,
-    int N,
-    int K,
-    void* stream) {
-    if (N <= 0 || K <= 0 || !d_w_bf16 || !d_x || !d_y) return;
-    hipStream_t s = static_cast<hipStream_t>(stream);
-    const dim3 grid(static_cast<unsigned>((N + 3) / 4));
-    if (env_mix_dpp_reduce()) {
-        hipLaunchKernelGGL((mix_bf16_gemv_kernel<true>), grid, dim3(128), 0, s,
-                           d_w_bf16, d_x, d_y, N, K);
-    } else {
-        hipLaunchKernelGGL((mix_bf16_gemv_kernel<false>), grid, dim3(128), 0, s,
-                           d_w_bf16, d_x, d_y, N, K);
-    }
-}
-
-void mix_swiglu_mul_f32(
-    const float* d_gate,
-    const float* d_up,
-    float* d_out,
-    int n,
-    void* stream) {
-    if (n <= 0 || !d_gate || !d_up || !d_out) return;
-    hipStream_t s = static_cast<hipStream_t>(stream);
-    const dim3 grid(static_cast<unsigned>((n + 255) / 256));
-    hipLaunchKernelGGL(mix_swiglu_mul_kernel, grid, dim3(256), 0, s, d_gate, d_up, d_out, n);
-}
-
-void mix_moe_add_shared_hc_inject_f32(
-    float* d_h,
-    const float* d_routed,
-    const float* d_shared,
-    const float* d_sg,
-    const float* d_raw,
-    int hc,
-    int D,
-    void* stream) {
-    const int D4 = D >> 2;
-    if (hc <= 0 || D4 <= 0 || !d_h || !d_routed || !d_shared || !d_sg || !d_raw) return;
-    hipStream_t s = static_cast<hipStream_t>(stream);
-    const dim3 grid(static_cast<unsigned>((D4 + 255) / 256));
-    hipLaunchKernelGGL(mix_moe_add_shared_hc_inject_kernel, grid, dim3(256), 0, s,
-                       d_h, d_routed, d_shared, d_sg, d_raw, hc, D);
-}
-
-void mix_hc_down_inject_bf16_f32(
-    const uint16_t* d_w_down,
-    const uint16_t* d_w_inject,
-    const float* d_hn,
-    float* d_t,
-    float* d_raw,
-    int hc_rank,
-    int hc,
-    int D,
-    void* stream) {
-    if (hc_rank <= 0 || hc <= 0 || hc > 4 || D <= 0 || !d_w_down || !d_hn || !d_t || (d_w_inject && !d_raw)) return;
-    hipStream_t s = static_cast<hipStream_t>(stream);
-    const int down_blocks = (hc_rank + 3) >> 2;
-    const int total_blocks = down_blocks + (d_w_inject ? 1 : 0);
-    if (env_mix_dpp_reduce()) {
-        hipLaunchKernelGGL((mix_hc_down_inject_bf16_kernel<true>),
-                           dim3(static_cast<unsigned>(total_blocks)), dim3(128), 0, s,
-                           d_w_down, d_w_inject, d_hn, d_t, d_raw, hc_rank, hc, hc * D);
-    } else {
-        hipLaunchKernelGGL((mix_hc_down_inject_bf16_kernel<false>),
-                           dim3(static_cast<unsigned>(total_blocks)), dim3(128), 0, s,
-                           d_w_down, d_w_inject, d_hn, d_t, d_raw, hc_rank, hc, hc * D);
-    }
-}
-
-void mix_hc_up_mix_bf16_f32(
-    const uint16_t* d_w_up,
-    const float* d_t,
-    const float* d_hn,
-    float* d_x,
-    int hc,
-    int D,
-    int hc_rank,
-    void* stream) {
-    if (hc <= 0 || hc > 4 || D <= 0 || hc_rank <= 0 || !d_w_up || !d_t || !d_hn || !d_x) return;
-    hipStream_t s = static_cast<hipStream_t>(stream);
-    if (env_mix_dpp_reduce()) {
-        hipLaunchKernelGGL((mix_hc_up_mix_bf16_kernel<true>),
-                           dim3(static_cast<unsigned>(D)), dim3(128), 0, s,
-                           d_w_up, d_t, d_hn, d_x, hc, D, hc_rank);
-    } else {
-        hipLaunchKernelGGL((mix_hc_up_mix_bf16_kernel<false>),
-                           dim3(static_cast<unsigned>(D)), dim3(128), 0, s,
-                           d_w_up, d_t, d_hn, d_x, hc, D, hc_rank);
-    }
-}
-
-__global__ void mix_router_prune_mass_kernel(
+__global__ void __launch_bounds__(32, 8)
+mix_router_prune_mass_kernel(
     int32_t* __restrict__ d_ridx,
     float* __restrict__ d_rw,
     int N,
@@ -1066,26 +738,177 @@ __global__ void mix_router_prune_mass_kernel(
     }
 }
 
+template <int B, bool GROUP_BF16_SCALE, int CHUNK_ROWS>
+void launch_v2_chunk(
+    const uint8_t* d_codes, const void* d_scale, const float* d_x_rot, float* d_y,
+    int N, int K, uint32_t mad_a, uint32_t mad_b, hipStream_t s) {
+    const dim3 grid(static_cast<unsigned>(N / CHUNK_ROWS));
+    if ((K >> 7) <= 4) {
+        hipLaunchKernelGGL((mix_mad1_gemv_v2_kernel<B, GROUP_BF16_SCALE, 4, CHUNK_ROWS>), grid, dim3(4 * 32), 0, s,
+                           d_codes, d_scale, d_x_rot, d_y, K, mad_a, mad_b);
+    } else {
+        hipLaunchKernelGGL((mix_mad1_gemv_v2_kernel<B, GROUP_BF16_SCALE, 8, CHUNK_ROWS>), grid, dim3(8 * 32), 0, s,
+                           d_codes, d_scale, d_x_rot, d_y, K, mad_a, mad_b);
+    }
+}
+
+template <int B, bool GROUP_BF16_SCALE>
+void launch_v2(
+    const uint8_t* d_codes, const void* d_scale, const float* d_x_rot, float* d_y,
+    int N, int K, uint32_t mad_a, uint32_t mad_b, hipStream_t s) {
+    if (N <= 1024 && (N & 7) == 0) {
+        launch_v2_chunk<B, GROUP_BF16_SCALE, 8>(d_codes, d_scale, d_x_rot, d_y, N, K, mad_a, mad_b, s);
+    } else {
+        launch_v2_chunk<B, GROUP_BF16_SCALE, kChunkRows>(d_codes, d_scale, d_x_rot, d_y, N, K, mad_a, mad_b, s);
+    }
+}
+
+template <bool GROUP_BF16_SCALE>
+void dispatch_gemv_bits(
+    const uint8_t* d_codes, const void* d_scale, const float* d_x_rot, float* d_y,
+    int N, int K, int bits, uint32_t mad_a, uint32_t mad_b, hipStream_t s) {
+    switch (bits) {
+        case 2: launch_v2<2, GROUP_BF16_SCALE>(d_codes, d_scale, d_x_rot, d_y, N, K, mad_a, mad_b, s); break;
+        case 3: launch_v2<3, GROUP_BF16_SCALE>(d_codes, d_scale, d_x_rot, d_y, N, K, mad_a, mad_b, s); break;
+        case 4: launch_v2<4, GROUP_BF16_SCALE>(d_codes, d_scale, d_x_rot, d_y, N, K, mad_a, mad_b, s); break;
+        case 5: launch_v2<5, GROUP_BF16_SCALE>(d_codes, d_scale, d_x_rot, d_y, N, K, mad_a, mad_b, s); break;
+        default: break;
+    }
+}
+
+}  // namespace
+
+void mix_fwht128_f32(const float* d_x, float* d_x_rot, int K, void* stream) {
+    const int n_blocks = K / kBlockK;
+    if (n_blocks <= 0 || !d_x || !d_x_rot) return;
+    hipLaunchKernelGGL(fwht128_vec_kernel, dim3(static_cast<unsigned>(n_blocks)), dim3(32), 0,
+                       static_cast<hipStream_t>(stream), d_x, d_x_rot);
+}
+
+void mix_mad1_gemv_f32(
+    const uint8_t* d_codes, const void* d_scale, const float* d_x_rot, float* d_y,
+    int N, int K, int bits, bool group_bf16_scale, uint32_t mad_a, uint32_t mad_b, void* stream) {
+    if (N <= 0 || K <= 0 || (K % kBlockK) != 0 || (N <= 1024 ? (N & 7) != 0 : (N % kChunkRows) != 0) ||
+        !d_codes || !d_scale || !d_x_rot || !d_y) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    if (group_bf16_scale) {
+        dispatch_gemv_bits<true>(d_codes, d_scale, d_x_rot, d_y, N, K, bits, mad_a, mad_b, s);
+    } else {
+        dispatch_gemv_bits<false>(d_codes, d_scale, d_x_rot, d_y, N, K, bits, mad_a, mad_b, s);
+    }
+}
+
+void mix_mad1_moe_topk_f32(
+    const Mix1ExpertDesc* d_gate_up_table, const Mix1ExpertDesc* d_down_table,
+    const int32_t* d_top_ids, const float* d_top_weights,
+    const float* d_x, float* d_x_rot, float* d_gu, float* d_h_rot, float* d_out,
+    int top_k, int n_embd, int n_ff, uint32_t mad_a, uint32_t mad_b, void* stream) {
+    if (top_k <= 0 || n_embd <= 0 || n_ff <= 0 || (n_embd % kBlockK) != 0 || (n_ff % kBlockK) != 0 ||
+        !d_gate_up_table || !d_down_table || !d_top_ids || !d_top_weights ||
+        !d_x_rot || !d_gu || !d_h_rot || !d_out) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const int n_gu = 2 * n_ff;
+
+    if (d_x != nullptr) {
+        hipLaunchKernelGGL(fwht128_vec_kernel, dim3(static_cast<unsigned>(n_embd / kBlockK)), dim3(32), 0, s,
+                           d_x, d_x_rot);
+    }
+    hipLaunchKernelGGL(moe_batched_gate_up_kernel,
+                       dim3(static_cast<unsigned>(n_gu / kChunkRows), static_cast<unsigned>(top_k)),
+                       dim3(256), 0, s,
+                       d_gate_up_table, d_top_ids, d_x_rot, d_gu, n_gu, n_embd, mad_a, mad_b);
+    hipLaunchKernelGGL(moe_swiglu_fwht128_kernel,
+                       dim3(static_cast<unsigned>(n_ff / kBlockK), static_cast<unsigned>(top_k)),
+                       dim3(32), 0, s,
+                       d_gu, d_h_rot, n_ff);
+    hipLaunchKernelGGL(moe_batched_down_combine_kernel,
+                       dim3(static_cast<unsigned>(n_embd / kChunkRows)), dim3(128), 0, s,
+                       d_down_table, d_top_ids, d_top_weights, d_h_rot, d_out, top_k, n_ff, mad_a, mad_b);
+}
+
+void mix_i8_bf16g_gemv_f32(
+    const int8_t* d_codes, const uint16_t* d_scale_bf16, const float* d_x, float* d_y,
+    int N, int K, void* stream) {
+    if (N <= 0 || K <= 0 || !d_codes || !d_scale_bf16 || !d_x || !d_y) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const dim3 grid(static_cast<unsigned>((N + 3) / 4));
+    if (env_mix_dpp_reduce()) {
+        hipLaunchKernelGGL((mix_i8_bf16g_gemv_kernel<true>), grid, dim3(128), 0, s,
+                           d_codes, d_scale_bf16, d_x, d_y, N, K);
+    } else {
+        hipLaunchKernelGGL((mix_i8_bf16g_gemv_kernel<false>), grid, dim3(128), 0, s,
+                           d_codes, d_scale_bf16, d_x, d_y, N, K);
+    }
+}
+
+void mix_bf16_gemv_f32(
+    const uint16_t* d_w_bf16, const float* d_x, float* d_y, int N, int K, void* stream) {
+    if (N <= 0 || K <= 0 || !d_w_bf16 || !d_x || !d_y) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const dim3 grid(static_cast<unsigned>((N + 3) / 4));
+    if (env_mix_dpp_reduce()) {
+        hipLaunchKernelGGL((mix_bf16_gemv_kernel<true>), grid, dim3(128), 0, s, d_w_bf16, d_x, d_y, N, K);
+    } else {
+        hipLaunchKernelGGL((mix_bf16_gemv_kernel<false>), grid, dim3(128), 0, s, d_w_bf16, d_x, d_y, N, K);
+    }
+}
+
+void mix_swiglu_mul_f32(
+    const float* d_gate, const float* d_up, float* d_out, int n, void* stream) {
+    if (n <= 0 || !d_gate || !d_up || !d_out) return;
+    hipLaunchKernelGGL(mix_swiglu_mul_kernel, dim3(static_cast<unsigned>((n + 255) / 256)), dim3(256), 0,
+                       static_cast<hipStream_t>(stream), d_gate, d_up, d_out, n);
+}
+
+void mix_moe_add_shared_hc_inject_f32(
+    float* d_h, const float* d_routed, const float* d_shared, const float* d_sg, const float* d_raw,
+    int hc, int D, void* stream) {
+    const int D4 = D >> 2;
+    if (hc <= 0 || D4 <= 0 || !d_h || !d_routed || !d_shared || !d_sg || !d_raw) return;
+    hipLaunchKernelGGL(mix_moe_add_shared_hc_inject_kernel, dim3(static_cast<unsigned>((D4 + 255) / 256)),
+                       dim3(256), 0, static_cast<hipStream_t>(stream),
+                       d_h, d_routed, d_shared, d_sg, d_raw, hc, D);
+}
+
+void mix_hc_down_inject_bf16_f32(
+    const uint16_t* d_w_down, const uint16_t* d_w_inject, const float* d_hn,
+    float* d_t, float* d_raw, int hc_rank, int hc, int D, void* stream) {
+    if (hc_rank <= 0 || hc <= 0 || hc > 4 || D <= 0 || !d_w_down || !d_hn || !d_t || (d_w_inject && !d_raw)) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const dim3 grid(static_cast<unsigned>(((hc_rank + 3) >> 2) + (d_w_inject ? 1 : 0)));
+    if (env_mix_dpp_reduce()) {
+        hipLaunchKernelGGL((mix_hc_down_inject_bf16_kernel<true>), grid, dim3(128), 0, s,
+                           d_w_down, d_w_inject, d_hn, d_t, d_raw, hc_rank, hc, hc * D);
+    } else {
+        hipLaunchKernelGGL((mix_hc_down_inject_bf16_kernel<false>), grid, dim3(128), 0, s,
+                           d_w_down, d_w_inject, d_hn, d_t, d_raw, hc_rank, hc, hc * D);
+    }
+}
+
+void mix_hc_up_mix_bf16_f32(
+    const uint16_t* d_w_up, const float* d_t, const float* d_hn, float* d_x,
+    int hc, int D, int hc_rank, void* stream) {
+    if (hc <= 0 || hc > 4 || D <= 0 || hc_rank <= 0 || !d_w_up || !d_t || !d_hn || !d_x) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const dim3 grid(static_cast<unsigned>(D));
+    if (env_mix_dpp_reduce()) {
+        hipLaunchKernelGGL((mix_hc_up_mix_bf16_kernel<true>), grid, dim3(128), 0, s,
+                           d_w_up, d_t, d_hn, d_x, hc, D, hc_rank);
+    } else {
+        hipLaunchKernelGGL((mix_hc_up_mix_bf16_kernel<false>), grid, dim3(128), 0, s,
+                           d_w_up, d_t, d_hn, d_x, hc, D, hc_rank);
+    }
+}
+
 void mix_router_prune_mass_f32(
-    int32_t* d_ridx,
-    float* d_rw,
-    int N,
-    int top_k,
-    int min_k,
-    float mass_thresh,
-    void* stream) {
+    int32_t* d_ridx, float* d_rw, int N, int top_k, int min_k, float mass_thresh, void* stream) {
     if (!d_ridx || !d_rw || N <= 0 || top_k <= 1 || mass_thresh <= 0.0f || mass_thresh >= 0.9999f) return;
     if (min_k < 1) min_k = 1;
     if (min_k >= top_k) return;
-    hipStream_t s = static_cast<hipStream_t>(stream);
-    const int threads = 32;
-    const int blocks = (N + threads - 1) / threads;
-    hipLaunchKernelGGL(
-        mix_router_prune_mass_kernel,
-        dim3(static_cast<unsigned>(blocks)),
-        dim3(static_cast<unsigned>(threads)),
-        0, s,
-        d_ridx, d_rw, N, top_k, min_k, mass_thresh);
+    constexpr int threads = 32;
+    hipLaunchKernelGGL(mix_router_prune_mass_kernel, dim3(static_cast<unsigned>((N + threads - 1) / threads)),
+                       dim3(threads), 0, static_cast<hipStream_t>(stream),
+                       d_ridx, d_rw, N, top_k, min_k, mass_thresh);
 }
 
 }  // namespace strata::kernels

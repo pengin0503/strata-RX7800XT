@@ -476,13 +476,18 @@ draft_head2_pass2_kernel(const DraftHead2Row* __restrict__ rows, int n_blocks, i
 
 uint64_t argmax_rows_scratch_bytes(int n_rows) { return (uint64_t) n_rows * sizeof(ArgRow); }
 
-void argmax_rows(const float* logits, int n_rows, int n, void* scratch, int32_t* out, void* stream) {
+void argmax_rows_val_idx(const float* logits, int n_rows, int n, int idx_offset, void* scratch, float* out_val,
+                         int32_t* out_idx, void* stream) {
     if (n_rows <= 0 || n <= 0) return;
     const int nb = std::min(kArgMaxBlocks, std::max(1, (n + 4095) / 4096));
     const int per_block = (n + nb - 1) / nb;
     argmax_rows_kernel<<<dim3((unsigned) nb, (unsigned) n_rows), kArgThreads, 0, (cudaStream_t) stream>>>(
-        logits, n, per_block, 0, (ArgRow*) scratch, nullptr, out);
-    check("argmax_rows");
+        logits, n, per_block, idx_offset, (ArgRow*) scratch, out_val, out_idx);
+    check("argmax_rows_val_idx");
+}
+
+void argmax_rows(const float* logits, int n_rows, int n, void* scratch, int32_t* out, void* stream) {
+    argmax_rows_val_idx(logits, n_rows, n, 0, scratch, nullptr, out, stream);
 }
 
 #if defined(STRATA_USE_HIP)
@@ -501,16 +506,6 @@ bool try_guarded_argmax_rows(const float* logits, int n_rows, int n, void* scrat
     return true;
 }
 #endif
-
-void argmax_rows_val_idx(const float* logits, int n_rows, int n, int idx_offset, void* scratch, float* out_val,
-                         int32_t* out_idx, void* stream) {
-    if (n_rows <= 0 || n <= 0) return;
-    const int nb = std::min(kArgMaxBlocks, std::max(1, (n + 4095) / 4096));
-    const int per_block = (n + nb - 1) / nb;
-    argmax_rows_kernel<<<dim3((unsigned) nb, (unsigned) n_rows), kArgThreads, 0, (cudaStream_t) stream>>>(
-        logits, n, per_block, idx_offset, (ArgRow*) scratch, out_val, out_idx);
-    check("argmax_rows_val_idx");
-}
 
 void argmax_merge_halves(const float* v0, const int32_t* i0, const float* v1, const int32_t* i1, int n_rows,
                          int32_t* out, void* stream) {

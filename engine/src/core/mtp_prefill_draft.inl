@@ -37,6 +37,43 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
     if (cudaGraphUpload(exec, cs) != cudaSuccess || cudaStreamSynchronize(cs) != cudaSuccess) (void) cudaGetLastError();
     return true;
 }
+
+bool ensure_pf_dev_buf(int32_t*& pf_dev, int64_t& pf_cap, int64_t rows, int64_t per_row, std::string& err) {
+    if (per_row <= 0 ||
+        (uint64_t) rows > (uint64_t) (std::numeric_limits<size_t>::max() / sizeof(int32_t)) / (uint64_t) per_row ||
+        rows > std::numeric_limits<int64_t>::max() / per_row) {
+        err = "mtp prefill: input records size overflow";
+        return false;
+    }
+    const int64_t need = rows * per_row;
+    if (pf_cap >= need) return true;
+    if (pf_dev) cudaFree(pf_dev);
+    pf_dev = nullptr;
+    pf_cap = 0;
+    if (cudaMalloc((void**) &pf_dev, (size_t) need * sizeof(int32_t)) != cudaSuccess) {
+        err = "mtp prefill: the input records do not fit";
+        return false;
+    }
+    pf_cap = need;
+    return true;
+}
+
+inline void stage_step_pos(int32_t* step, int32_t* pos, int64_t nh, int64_t row, int64_t cell) {
+    step[row * 4 + 0] = (int32_t) cell;
+    step[row * 4 + 1] = (int32_t) (cell + 1);
+    step[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
+    step[row * 4 + 3] = (int32_t) (cell + 1);
+    for (int64_t h = 0; h < nh; ++h) pos[row * nh + h] = (int32_t) cell;
+}
+
+inline void wait_draft_slot(const volatile int32_t* h_out, int j, uint32_t poll_mask, cudaStream_t cs) {
+    uint32_t spins = 0;
+    while (h_out[j] < 0) {
+        strata_cpu_pause();
+        if ((++spins & poll_mask) == 0 && cudaStreamQuery(cs) != cudaErrorNotReady) break;
+    }
+    strata_load_fence();
+}
 }  // namespace
 
 bool MtpDrafter::capture_prefill(int T, std::string& err) {
@@ -151,22 +188,7 @@ void MtpDrafter::kv_restore(int64_t upto) {
 bool MtpDrafter::prepare_prefill(std::string& err) {
     if (g_ == nullptr || max_t_ < 1) { err = "mtp prefill: uninitialized drafter"; return false; }
     const OnDevice on_device(device_);
-    const int64_t per_row = 1 + 4 + g_->n_head;
-    if (per_row <= 0 || (uint64_t) max_t_ > (uint64_t) (std::numeric_limits<size_t>::max() / sizeof(int32_t)) / (uint64_t) per_row) {
-        err = "mtp prefill: input records size overflow";
-        return false;
-    }
-    const int64_t need = (int64_t) max_t_ * per_row;
-    if (pf_cap_ < need) {
-        if (pf_dev_) cudaFree(pf_dev_);
-        pf_dev_ = nullptr;
-        pf_cap_ = 0;
-        if (cudaMalloc((void**) &pf_dev_, (size_t) need * sizeof(int32_t)) != cudaSuccess) {
-            err = "mtp prefill: the input records do not fit";
-            return false;
-        }
-        pf_cap_ = need;
-    }
+    if (!ensure_pf_dev_buf(pf_dev_, pf_cap_, max_t_, 1 + 4 + g_->n_head, err)) return false;
     for (int T = 1; T <= max_t_; ++T)
         if (!capture_prefill_dev(T, err)) return false;   // (STRATA_MTP_PREFILL_SYNC's loop syncs anyway)
     return true;
@@ -191,28 +213,12 @@ bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
         return true;
     }
     if (!prepare_prefill(err)) return false;
-    const int64_t per_row = 1 + 4 + g_->n_head;
     if (n <= 0) return true;
-    if (per_row <= 0 || (uint64_t) n > (uint64_t) (std::numeric_limits<size_t>::max() / sizeof(int32_t)) / (uint64_t) per_row ||
-        n > std::numeric_limits<int64_t>::max() / per_row) {
-        err = "mtp prefill: input records size overflow";
-        return false;
-    }
-    const int64_t total_i32 = n * per_row;
-    // the records' pinned upload slots too (#1996's ring grows a slot at its first larger upload: a pinned free and
-    // allocation, which take the driver's lock)
-    if (!pf_ring_.reserve((size_t) total_i32 * sizeof(int32_t)))
+    const int64_t per_row = 1 + 4 + g_->n_head;
+    if (!ensure_pf_dev_buf(pf_dev_, pf_cap_, n, per_row, err)) return false;
+    if (!pf_ring_.reserve((size_t) (n * per_row) * sizeof(int32_t)))
         std::fprintf(stderr, "strata mtp: the prompt records' pinned upload slots could not be reserved (they grow at "
                              "first use)\n");
-    if (pf_cap_ >= total_i32) return true;
-    if (pf_dev_) cudaFree(pf_dev_);
-    pf_dev_ = nullptr;
-    pf_cap_ = 0;
-    if (cudaMalloc((void**) &pf_dev_, (size_t) total_i32 * sizeof(int32_t)) != cudaSuccess) {
-        err = "mtp prefill: the input records do not fit";
-        return false;
-    }
-    pf_cap_ = total_i32;
     return true;
 }
 
@@ -234,22 +240,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     const bool per_group_sync = prefill_per_group_sync();
     const int64_t NHp = g_->n_head, per_row = 1 + 4 + NHp;
     if (!per_group_sync && n > 0) {
-        if (per_row <= 0 || (uint64_t) n > (uint64_t) (std::numeric_limits<size_t>::max() / sizeof(int32_t)) / (uint64_t) per_row ||
-            n > std::numeric_limits<int64_t>::max() / per_row) {
-            err = "mtp prefill: input records size overflow";
-            return false;
-        }
-        const int64_t total_i32 = n * per_row;
-        if (pf_cap_ < total_i32) {
-            if (pf_dev_) cudaFree(pf_dev_);
-            pf_dev_ = nullptr;
-            pf_cap_ = 0;
-            if (cudaMalloc((void**) &pf_dev_, (size_t) total_i32 * sizeof(int32_t)) != cudaSuccess) {
-                err = "mtp prefill: the input records do not fit";
-                return false;
-            }
-            pf_cap_ = total_i32;
-        }
+        if (!ensure_pf_dev_buf(pf_dev_, pf_cap_, n, per_row, err)) return false;
         // Reusable thread-local staging vector avoids per-prefill heap allocation.
         thread_local std::vector<int32_t> rec;
         rec.resize((size_t) (n * per_row));
@@ -257,13 +248,8 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         int32_t* stp = tk + n;
         int32_t* ps = stp + 4 * n;
         for (int64_t i = 0; i < n; ++i) {
-            const int64_t cell = cell0 + i;
             tk[i] = next_tokens[i];
-            stp[i * 4 + 0] = (int32_t) cell;
-            stp[i * 4 + 1] = (int32_t) (cell + 1);
-            stp[i * 4 + 2] = (int32_t) ((cell + 1) / 4);
-            stp[i * 4 + 3] = (int32_t) (cell + 1);
-            for (int64_t h = 0; h < NHp; ++h) ps[i * NHp + h] = (int32_t) cell;
+            stage_step_pos(stp, ps, NHp, i, cell0 + i);
         }
         if (pf_ring_.h2d(pf_dev_, rec.data(), rec.size() * sizeof(int32_t), cs_) != cudaSuccess) {
             err = "mtp prefill: the input records upload failed";
@@ -309,13 +295,8 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         if (cell0 + c + T <= first_needed) continue;
         if (!capture_prefill(T, err)) return false;
         for (int t = 0; t < T; ++t) {
-            const int64_t cell = cell0 + c + t;
             h_tok_[t] = next_tokens[c + t];
-            h_step_[t * 4 + 0] = (int32_t) cell;
-            h_step_[t * 4 + 1] = (int32_t) (cell + 1);
-            h_step_[t * 4 + 2] = (int32_t) ((cell + 1) / 4);
-            h_step_[t * 4 + 3] = (int32_t) (cell + 1);
-            for (int64_t h = 0; h < g_->n_head; ++h) h_pos_[t * g_->n_head + h] = (int32_t) cell;
+            stage_step_pos(h_step_, h_pos_, NHp, t, cell0 + c + t);
         }
         if (cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cudaMemcpyDeviceToDevice,
                             cs_) != cudaSuccess) {
@@ -403,20 +384,13 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     if (!mtp_tail_wait(this, &err)) return false;
     const Clock::time_point t0 = Clock::now();
     const int64_t NH = g_->n_head;
-    auto put = [&](int row, int64_t cell) {
-        h_step_[row * 4 + 0] = (int32_t) cell;
-        h_step_[row * 4 + 1] = (int32_t) (cell + 1);
-        h_step_[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
-        h_step_[row * 4 + 3] = (int32_t) (cell + 1);
-        for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;
-    };
     for (int t = 0; t < T; ++t) {
         h_tok_[t] = tokens[t];
-        put(t, p + t);
+        stage_step_pos(h_step_, h_pos_, NH, t, p + t);
     }
-    put(2 * max_t_ - 1, coupled_draft_cell(p, a, 0));   // p + a: draft 0's cell
+    stage_step_pos(h_step_, h_pos_, NH, 2 * max_t_ - 1, coupled_draft_cell(p, a, 0));   // p + a: draft 0's cell
     for (int j = 1; j < max_steps; ++j)
-        put(max_t_ + j - 1, coupled_draft_cell(p, a, j));
+        stage_step_pos(h_step_, h_pos_, NH, max_t_ + j - 1, coupled_draft_cell(p, a, j));
     for (int j = 0; j < max_steps; ++j) ((volatile int32_t*) h_out_)[j] = -1;
     h_row_[0] = a;
     h_row_[1] = 0;
@@ -487,19 +461,15 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         (void) cudaStreamQuery(cs_);
         prefetch_ple(tokens[a]);
         progress_at("mtp draft: waiting for the GPU");   // #2065
+        bool all_ready = true;
         for (int j = 0; j < max_steps; ++j) {
-            uint32_t spins = 0;
-            while (((volatile int32_t*) h_out_)[j] < 0) {
-                strata_cpu_pause();
-                if ((++spins & poll_mask) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
-            }
-            strata_load_fence();   // the token was seen: its probability is read after it (a no-op on x86)
+            wait_draft_slot((const volatile int32_t*) h_out_, j, poll_mask, cs_);
             drafts[j] = ((volatile int32_t*) h_out_)[j];
             if (probs) probs[j] = ((volatile float*) h_prob_)[j];
-            prefetch_ple(drafts[j]);
+            if (drafts[j] < 0) all_ready = false;
+            else prefetch_ple(drafts[j]);
         }
-        const int last = max_steps - 1;
-        const bool skip_fast_tail = zero_sync && !force_on_ && !distill_cap && drafts[last] >= 0;
+        const bool skip_fast_tail = zero_sync && !force_on_ && !distill_cap && all_ready;
         if (skip_fast_tail) {
             if (!mtp_tail_record(this, cs_) && cudaStreamSynchronize(cs_) != cudaSuccess) {
                 err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
@@ -511,8 +481,10 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
                 return false;
             }
             strata_load_fence();
-            drafts[last] = ((volatile int32_t*) h_out_)[last];
-            if (probs) probs[last] = ((volatile float*) h_prob_)[last];
+            for (int j = 0; j < max_steps; ++j) {
+                drafts[j] = ((volatile int32_t*) h_out_)[j];
+                if (probs) probs[j] = ((volatile float*) h_prob_)[j];
+            }
         }
         n = max_steps;
     } else if (max_steps > 0) {
@@ -527,14 +499,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         (void) cudaStreamQuery(cs_);
         prefetch_ple(tokens[a]);
         progress_at("mtp draft: waiting for the GPU");   // #2065: a stall here read as "decode", the verify window before it
-        auto wait_step = [&](int j) {
-            uint32_t spins = 0;
-            while (((volatile int32_t*) h_out_)[j] < 0) {
-                strata_cpu_pause();
-                if ((++spins & poll_mask) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
-            }
-            strata_load_fence();
-        };
+        auto wait_step = [&](int j) { wait_draft_slot((const volatile int32_t*) h_out_, j, poll_mask, cs_); };
         tl = Clock::now();
         wait_step(0);
         if (dt) g_dt.wait0_ms += hms(tl);
@@ -693,20 +658,12 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     }
     const Clock::time_point t0 = Clock::now();
     const int64_t NH = g_->n_head;
-    auto put = [&](int row, int64_t cell) {
-        h_step_[row * 4 + 0] = (int32_t) cell;
-        h_step_[row * 4 + 1] = (int32_t) (cell + 1);
-        h_step_[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
-        h_step_[row * 4 + 3] = (int32_t) (cell + 1);
-        for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;
-    };
     for (int t = 0; t < T; ++t) {
         h_tok_[t] = tokens[t];
-        put(t, p + t);
+        stage_step_pos(h_step_, h_pos_, NH, t, p + t);
     }
-    put(2 * max_t_ - 1, p + a);                                      // output 0's cell
-    // every step's cell, staged at once: the ones launched now and the ones chain_extend may add
-    for (int j = 1; j < max_t_ - 1; ++j) put(max_t_ + j - 1, p + a + j);
+    stage_step_pos(h_step_, h_pos_, NH, 2 * max_t_ - 1, p + a);   // output 0's cell
+    for (int j = 1; j < max_t_ - 1; ++j) stage_step_pos(h_step_, h_pos_, NH, max_t_ + j - 1, p + a + j);
     for (int j = 0; j < 16; ++j) h_force_[j] = j < n_force ? force[j] : -1;
     h_row_[0] = a;
     h_row_[1] = 0;

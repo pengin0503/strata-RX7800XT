@@ -168,7 +168,13 @@ pub fn query_value(path: &str, key: &str) -> Option<String> {
 
 /// A short single-line text for a notification: no control characters, bounded.
 pub fn clean_text(text: &str, max: usize) -> String {
-    text.chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().to_string()
+    let mut out: String = text.chars().filter(|c| !c.is_control()).take(max).collect();
+    out.truncate(out.trim_end().len());
+    let leading = out.len() - out.trim_start().len();
+    if leading > 0 {
+        out.drain(..leading);
+    }
+    out
 }
 
 /// The tray menu: (open, quit, tooltip), in the app's language.

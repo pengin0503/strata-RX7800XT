@@ -25,7 +25,7 @@ inline constexpr const char* kEnvLearnedExpertPlacement = "STRATA_LEARNED_EXPERT
 inline constexpr uint64_t align_up_cacheline_64(uint64_t bytes) noexcept {
     constexpr uint64_t kMask = static_cast<uint64_t>(kZen5CacheLineBytes - 1u);
     if (bytes > std::numeric_limits<uint64_t>::max() - kMask) {
-        return bytes & ~kMask;
+        return 0u;  // overflow sentinel (< bytes for any overflowing input)
     }
     return (bytes + kMask) & ~kMask;
 }
@@ -107,9 +107,12 @@ inline std::vector<std::pair<int32_t, int32_t>> plan_learned_expert_placement(
     std::vector<ScoredItem> items;
     items.reserve(candidates.size());
     for (const auto& c : candidates) {
-        if (c.layer < 0 || c.layer >= n_layers || c.expert < 0 || c.expert_bytes == 0u) continue;
+        if (c.layer < 0 || c.layer >= n_layers || c.expert < 0 || c.expert_bytes == 0u ||
+            c.expert_bytes > budget_bytes) {
+            continue;
+        }
         const uint64_t aligned = align_up_cacheline_64(c.expert_bytes);
-        if (aligned == 0u || aligned > budget_bytes) continue;
+        if (aligned < c.expert_bytes || aligned > budget_bytes) continue;
         const double p = std::isfinite(c.hit_prob) ? std::clamp(c.hit_prob, 0.0, 1.0) : 0.0;
         const double u = latency_weighted_placement_utility(p, c.miss_latency_us, c.expert_bytes);
         items.push_back(ScoredItem{c.layer, c.expert, u, p, aligned});
@@ -142,18 +145,25 @@ inline std::vector<std::pair<int32_t, int32_t>> plan_learned_expert_placement(
     std::vector<uint8_t> taken(items.size(), 0u);
     uint64_t used_bytes = 0u;
 
-    // Pass 1: per-layer residency floor (ordered by each layer's highest-utility candidates).
+    // Pass 1: round-robin per-layer residency floor (level 0..per_layer_floor-1) so every layer
+    // gets its 1st resident expert before any layer claims a 2nd floor slot under tight budgets.
     if (per_layer_floor > 0) {
         std::vector<int64_t> layer_kept(static_cast<std::size_t>(n_layers), 0);
-        for (std::size_t i = 0; i < items.size(); ++i) {
-            const auto& it = items[i];
-            auto& kept = layer_kept[static_cast<std::size_t>(it.layer)];
-            if (kept >= per_layer_floor) continue;
-            if (it.aligned_bytes > budget_bytes - used_bytes) continue;
-            taken[i] = 1u;
-            used_bytes += it.aligned_bytes;
-            ++kept;
-            selected.emplace_back(it.layer, it.expert);
+        for (int64_t level = 0; level < per_layer_floor; ++level) {
+            bool placed_in_level = false;
+            for (std::size_t i = 0; i < items.size(); ++i) {
+                if (taken[i] != 0u) continue;
+                const auto& it = items[i];
+                auto& kept = layer_kept[static_cast<std::size_t>(it.layer)];
+                if (kept > level) continue;
+                if (it.aligned_bytes > budget_bytes - used_bytes) continue;
+                taken[i] = 1u;
+                used_bytes += it.aligned_bytes;
+                ++kept;
+                selected.emplace_back(it.layer, it.expert);
+                placed_in_level = true;
+            }
+            if (!placed_in_level) break;
         }
     }
 
@@ -188,7 +198,7 @@ struct alignas(kZen5CacheLineBytes) PinnedRamComplementView {
     bool valid() const noexcept {
         return host_base != nullptr && offsets != nullptr && layer_blob_bytes != nullptr &&
                n_layers > 0 && n_expert > 0 &&
-               offset_count >= static_cast<std::size_t>(n_layers) * static_cast<std::size_t>(n_expert);
+               static_cast<std::size_t>(n_layers) <= offset_count / static_cast<std::size_t>(n_expert);
     }
 
     const uint8_t* lookup_host(int64_t layer, int64_t expert) const noexcept {
@@ -198,9 +208,10 @@ struct alignas(kZen5CacheLineBytes) PinnedRamComplementView {
         const std::size_t idx =
             static_cast<std::size_t>(layer) * static_cast<std::size_t>(n_expert) + static_cast<std::size_t>(expert);
         const uint64_t off = offsets[idx];
-        if (off == kNoOffset || off > complement_bytes) return nullptr;
         const uint64_t bytes = layer_blob_bytes[static_cast<std::size_t>(layer)];
-        if (bytes > complement_bytes - off) return nullptr;
+        if (off == kNoOffset || bytes == 0u || off > complement_bytes || bytes > complement_bytes - off) {
+            return nullptr;
+        }
         return host_base + static_cast<std::size_t>(off);
     }
 
@@ -212,9 +223,10 @@ struct alignas(kZen5CacheLineBytes) PinnedRamComplementView {
         const std::size_t idx =
             static_cast<std::size_t>(layer) * static_cast<std::size_t>(n_expert) + static_cast<std::size_t>(expert);
         const uint64_t off = offsets[idx];
-        if (off == kNoOffset || off > complement_bytes) return nullptr;
         const uint64_t bytes = layer_blob_bytes[static_cast<std::size_t>(layer)];
-        if (bytes > complement_bytes - off) return nullptr;
+        if (off == kNoOffset || bytes == 0u || off > complement_bytes || bytes > complement_bytes - off) {
+            return nullptr;
+        }
         if (partial_pin && (off > pin_limit || bytes > pin_limit - off)) return nullptr;
         return device_base + static_cast<std::size_t>(off);
     }
@@ -228,9 +240,14 @@ struct alignas(kZen5CacheLineBytes) PinnedRamComplementView {
             for (int64_t i = 0; i < k; ++i) out_ptrs[i] = nullptr;
             return 0;
         }
-        const std::size_t row_base =
-            static_cast<std::size_t>(layer) * static_cast<std::size_t>(n_expert);
         const uint64_t bytes = layer_blob_bytes[static_cast<std::size_t>(layer)];
+        if (bytes == 0u || bytes > complement_bytes) {
+            for (int64_t i = 0; i < k; ++i) out_ptrs[i] = nullptr;
+            return 0;
+        }
+        const uint64_t max_off = complement_bytes - bytes;
+        const uint64_t* row_offsets =
+            offsets + static_cast<std::size_t>(layer) * static_cast<std::size_t>(n_expert);
         int64_t hits = 0;
         for (int64_t i = 0; i < k; ++i) {
             const int32_t e = experts[i];
@@ -238,8 +255,8 @@ struct alignas(kZen5CacheLineBytes) PinnedRamComplementView {
                 out_ptrs[i] = nullptr;
                 continue;
             }
-            const uint64_t off = offsets[row_base + static_cast<std::size_t>(e)];
-            if (off != kNoOffset && off <= complement_bytes && bytes <= complement_bytes - off) {
+            const uint64_t off = row_offsets[static_cast<std::size_t>(e)];
+            if (off != kNoOffset && off <= max_off) {
                 const uint8_t* ptr = host_base + static_cast<std::size_t>(off);
                 out_ptrs[i] = ptr;
                 ++hits;

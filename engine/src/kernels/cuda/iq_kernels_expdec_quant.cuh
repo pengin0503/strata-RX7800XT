@@ -24,17 +24,6 @@ constexpr int ED_NC = GRP_NC;   // entries staged at once
 constexpr int ED_XB = 80;       // q8_1 blocks of a gate/up row (n_embd 2560)
 constexpr int ED_HB = 20;       // q8_1 blocks of a down row (n_ff 640)
 
-// WGP-safe LDS-only barrier for gfx1101 (lgkmcnt(0) + s_barrier).
-__device__ __forceinline__ void expdec_sync_lds() {
-#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    iq_sync_lds();
-#endif
-}
 
 // the codebook of a gate/up format in shared memory: 128-bit vectorized staging on gfx1101 (every thread of the block; sync after)
 template<int TG> struct EdGrid;
@@ -178,9 +167,9 @@ __global__ void __launch_bounds__(256, MINB) expdec_gu_kernel(
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
         for (int e = e0; e < e1; e += ED_NC) {
             const int n = min(ED_NC, e1 - e);
-            if (g > (int) blockIdx.y || e > e0) expdec_sync_lds();
+            if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
             for (int c = 0; c < n; ++c) ed_stage_entry<ED_XB, true>(s_u, s_ds, c, xq + (size_t) ent_tok[e + c] * ED_XB, tid);
-            expdec_sync_lds();
+            iq_sync_lds();
             for (int p = 0; p * 16 * R < rb; ++p) {
                 const int row0 = row_base + p * 16 * R + sw * R;
                 if (row0 >= nrow) break;   // uniform over the block
@@ -366,9 +355,9 @@ const unsigned long long* __restrict__ grp_ptr,
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
         for (int e = e0; e < e1; e += ED_NC) {
             const int n = min(ED_NC, e1 - e);
-            if (g > (int) blockIdx.y || e > e0) expdec_sync_lds();
+            if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
             for (int c = 0; c < n; ++c) ed_stage_entry<ED_HB, TD == 42>(s_u, s_ds, c, hq + (size_t) (e + c) * ED_HB, tid);
-            expdec_sync_lds();
+            iq_sync_lds();
             for (int p = 0; p * RPP < rb; ++p) {
                 const int row0 = row_base + p * RPP + sw * R;
                 if (row0 >= nrow) break;   // uniform over the block
@@ -426,10 +415,10 @@ __global__ void __launch_bounds__(256, 4) sm86_down_iq4nl_clean_kernel(const uns
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
         for (int e = e0; e < e1; e += ED_NC) {
             const int n = min(ED_NC, e1 - e);
-            if (g > (int) blockIdx.y || e > e0) expdec_sync_lds();
+            if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
             for (int c = 0; c < n; ++c)
                 ed_stage_entry<ED_HB, false>(s_u, s_ds, c, hq + (size_t) (e + c) * ED_HB, tid);
-            expdec_sync_lds();
+            iq_sync_lds();
             if (valid_r) {
                 const uint8_t* wr1[1] = { wr };
                 auto exec = [&](auto nc) {
@@ -586,9 +575,9 @@ __global__ void __launch_bounds__(512) native_gu_swiglu_kernel(
 #endif
                 }
             }
-            expdec_sync_lds();
+            iq_sync_lds();
             if (warp < n) q8_1_store(sh[warp][lane], hq, (long long) (e + warp) * L.n_ff + (long long) blockIdx.x * 32 + lane);
-            expdec_sync_lds();
+            iq_sync_lds();
         }
     }
 }

@@ -37,8 +37,8 @@ void HostDrafter::sync(const std::vector<int>& seq) {
 }
 
 int HostDrafter::propose(int max_k, int* out, int* src, int* match) {
-    *src = kSrcMtp;
-    *match = 0;
+    if (src != nullptr) *src = kSrcMtp;
+    if (match != nullptr) *match = 0;
     if (max_k <= 0 || out == nullptr) return 0;
     const bool sam_on = sam_hybrid_active();
     if (sfx_->shadow_sam_enabled() != sam_on) sfx_->set_shadow_sam(sam_on);
@@ -49,10 +49,12 @@ int HostDrafter::propose(int max_k, int* out, int* src, int* match) {
     const int last_src = sfx_->last_source();
     // the lookup is off (min_match 0): only a numeric or active SAM-hybrid proposal counts
     if (last_src == 1 && cfg_.min_match <= 0 && !sam_on) return 0;
-    if (last_src == 2) *src = kSrcNumeric;
-    else if (last_src == 3) *src = kSrcSam;
-    else *src = kSrcLookup;
-    *match = sfx_->last_match();
+    if (src != nullptr) {
+        if (last_src == 2) *src = kSrcNumeric;
+        else if (last_src == 3) *src = kSrcSam;
+        else *src = kSrcLookup;
+    }
+    if (match != nullptr) *match = sfx_->last_match();
     return n;
 }
 

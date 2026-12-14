@@ -286,14 +286,16 @@ __global__ void native_quantize_q8_1_vec4_kernel(const float* x_, Q81Block* y_, 
     pdl_trigger();
     pdl_wait();
     const int tid = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
+    if (((tid & ~31) >> 3) >= n_blocks) return;  // warp-uniform exit for safe shuffle/DPP
     const int blk = tid >> 3;
     const int sub = tid & 7;
-    if (blk >= n_blocks) return;
-    const float4 v = reinterpret_cast<const float4*>(x + std::size_t(blk) * Q8K)[sub];
-    const float local_max = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    const bool active = blk < n_blocks;
+    const float4 v = active ? reinterpret_cast<const float4*>(x + std::size_t(blk) * Q8K)[sub] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float local_max = fmaxf(fmaxf(0.0f, fabsf(v.x)), fmaxf(fabsf(v.y), fmaxf(fabsf(v.z), fabsf(v.w))));
     const float local_sum = (v.x + v.y) + (v.z + v.w);
     const float amax = warp_max_sub8(local_max);
     const float sum = warp_sum_sub8(local_sum);
+    if (!active) return;
     const float d = q8_1_finite(amax / 127.0f);
     const uint32_t q0 = static_cast<uint8_t>(q8_1_quant(v.x, d, amax));
     const uint32_t q1 = static_cast<uint8_t>(q8_1_quant(v.y, d, amax));
@@ -308,19 +310,21 @@ __global__ void native_swiglu_quantize_q8_1_vec4_kernel(const float* __restrict_
                                                         const float* __restrict__ up,
                                                         Q81Block* __restrict__ y, int n_blocks) {
     const int tid = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
+    if (((tid & ~31) >> 3) >= n_blocks) return;  // warp-uniform exit for safe shuffle/DPP
     const int blk = tid >> 3;
     const int sub = tid & 7;
-    if (blk >= n_blocks) return;
-    const float4 g = reinterpret_cast<const float4*>(gate + std::size_t(blk) * Q8K)[sub];
-    const float4 u = reinterpret_cast<const float4*>(up + std::size_t(blk) * Q8K)[sub];
+    const bool active = blk < n_blocks;
+    const float4 g = active ? reinterpret_cast<const float4*>(gate + std::size_t(blk) * Q8K)[sub] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float4 u = active ? reinterpret_cast<const float4*>(up + std::size_t(blk) * Q8K)[sub] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     const float x0 = __fmul_rn(__fdividef(g.x, __fadd_rn(1.0f, __expf(-g.x))), u.x);
     const float x1 = __fmul_rn(__fdividef(g.y, __fadd_rn(1.0f, __expf(-g.y))), u.y);
     const float x2 = __fmul_rn(__fdividef(g.z, __fadd_rn(1.0f, __expf(-g.z))), u.z);
     const float x3 = __fmul_rn(__fdividef(g.w, __fadd_rn(1.0f, __expf(-g.w))), u.w);
-    const float local_max = fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3)));
+    const float local_max = fmaxf(fmaxf(0.0f, fabsf(x0)), fmaxf(fabsf(x1), fmaxf(fabsf(x2), fabsf(x3))));
     const float local_sum = (x0 + x1) + (x2 + x3);
     const float amax = warp_max_sub8(local_max);
     const float sum = warp_sum_sub8(local_sum);
+    if (!active) return;
     const float d = q8_1_finite(amax / 127.0f);
     const uint32_t q0 = static_cast<uint8_t>(q8_1_quant(x0, d, amax));
     const uint32_t q1 = static_cast<uint8_t>(q8_1_quant(x1, d, amax));

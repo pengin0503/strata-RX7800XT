@@ -72,3 +72,21 @@ class SwiftComputeProfile(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("GPU profile 0 -> 5 -> 0", result.stdout)
             self.assertIn("DPM auto -> manual -> auto", result.stdout)
+
+    def test_matches_kernel_compute_asterisk_colon_format_and_signal_traps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            # Linux amdgpu smu_v13_0_0_ppt.c formats active COMPUTE row as " 5        COMPUTE*:"
+            table = " 0 BOOTUP_DEFAULT:\n 5        COMPUTE*:\n"
+            self.device(root, table, "manual")
+            result = self.execute(root, "--card", "card2", "--", "strata", "--help")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("GPU profile 5 -> 5 -> 5", result.stdout)
+            self.assertIn("DPM manual -> manual -> manual", result.stdout)
+
+        script_text = SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("trap restore_state EXIT", script_text)
+        self.assertIn("trap 'exit 130' INT", script_text)
+        self.assertIn("trap 'exit 143' TERM", script_text)
+        self.assertIn("STATE_MODIFIED_DPM", script_text)
+        self.assertIn("STATE_MODIFIED_PROFILE", script_text)

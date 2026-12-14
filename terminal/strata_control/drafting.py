@@ -29,13 +29,16 @@ import mmap
 import os
 import re
 import shutil
+import stat
 import struct
-import tempfile
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from strata_control import atomic
 
 MODES = ("auto", "mtp", "dflash2", "off")
 DEFAULT_MODE = "auto"
@@ -43,6 +46,9 @@ LABELS = {"auto": "Auto (recommended)", "mtp": "MTP", "dflash2": "DFlash2", "off
 DRAFTERS = ("mtp", "dflash2", "off")
 _MAX_CACHE_ENTRIES = 64
 _MAX_VOCAB_BYTES = 64 * 1024 * 1024
+_SLOT_DRAFT_BLOCKERS = frozenset(("--layer-split", "--batch-mtp", "--pipeline-windows"))
+_DEFAULT_BLOCKERS = frozenset(("--batch", "--slots", "--pipeline-windows", "--parallel"))
+_SYCL_BLOCKERS = _DEFAULT_BLOCKERS | frozenset(("--layer-split", "--split-device"))
 
 
 def _reject_json_constant(val: str):
@@ -60,7 +66,7 @@ def _atomic_copy(src: Path, dst: Path) -> None:
     try:
         with src.open("rb") as fin, os.fdopen(fd, "wb") as fout:
             shutil.copyfileobj(fin, fout, 1 << 20)
-        os.replace(tmp, dst)
+        atomic.replace(tmp, dst)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -698,15 +704,16 @@ def file_fit(args: list[Any], data_dir: str | Path | None = None) -> str:
 
 def _here(path: Path) -> bool:
     try:
-        return path.is_file() and path.stat().st_size > (1 << 20)
+        st = path.stat()
+        return stat.S_ISREG(st.st_mode) and st.st_size > (1 << 20)
     except OSError:
         return False
 
 
 def pack_complete(path: str | Path, expected_bytes: int) -> bool:
     try:
-        p = Path(path)
-        return not p.is_symlink() and p.is_file() and p.stat().st_size == expected_bytes
+        st = Path(path).lstat()
+        return stat.S_ISREG(st.st_mode) and st.st_size == expected_bytes
     except OSError:
         return False
 
@@ -744,25 +751,25 @@ def converted_ok(data_dir: str | Path | None, *, size: int | None = None, sha256
     want_sha = CONVERTED_SHA256 if sha256 is None else sha256
     path = Path(data_dir) / FOLDER / (name or CONVERTED_NAME)
     try:
-        stat = path.stat()
-        if not path.is_file() or stat.st_size != want_size:
+        st = path.stat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size != want_size:
             return False
         marker = path.with_name(path.name + ".ok")
         try:
             known = _json_loads(marker.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(known, dict) and known.get("size") == stat.st_size and known.get("mtime_ns") == stat.st_mtime_ns and known.get("sha256") == want_sha:
+            if isinstance(known, dict) and known.get("size") == st.st_size and known.get("mtime_ns") == st.st_mtime_ns and known.get("sha256") == want_sha:
                 return True
         except (OSError, ValueError):
             pass
         if sha256_of(path) != want_sha:
             return False
         try:
-            payload = json.dumps({"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "sha256": want_sha})
+            payload = json.dumps({"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": want_sha})
             fd, tmp_name = tempfile.mkstemp(prefix=f".{marker.name}.", suffix=".tmp", dir=str(marker.parent))
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as stream:
                     stream.write(payload)
-                os.replace(tmp_name, marker)
+                atomic.replace(tmp_name, marker)
             except BaseException:
                 try:
                     os.unlink(tmp_name)
@@ -798,10 +805,12 @@ def engine_reads_selector_q4(exe: str | os.PathLike[str] | None) -> bool:
         return False
     try:
         path = Path(exe)
-        stat = path.stat()
+        st = path.stat()
     except (OSError, ValueError):
         return False
-    key = (str(path), stat.st_size, stat.st_mtime_ns)
+    if st.st_size == 0:
+        return False
+    key = (str(path), st.st_size, st.st_mtime_ns)
     if key not in _selq4:
         if len(_selq4) >= _MAX_CACHE_ENTRIES:
             _selq4.pop(next(iter(_selq4)))
@@ -1059,6 +1068,8 @@ def engine_form(exe: str | os.PathLike[str] | None) -> str | None:
 
 def _read_form(path: Path) -> str | None:
     try:
+        if path.stat().st_size == 0:
+            return None
         with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
             if data.find(_MARK_FILE) >= 0:
                 return FORM_FILE
@@ -1219,7 +1230,7 @@ def slot_drafts_by_default(mode: Any, *, backend: str | None, archs: Any = None,
     if normalize(mode) != "auto" or split or not drafter_here:
         return False
     items = [str(a) for a in args or []]
-    if any(a in items for a in ("--layer-split", "--batch-mtp", "--pipeline-windows")):
+    if _SLOT_DRAFT_BLOCKERS.intersection(items):
         return False
     if os.environ.get("STRATA_BATCH_MTP", "0") not in ("", "0") or os.environ.get("STRATA_BATCH_DF2", "") == "0":
         return False
@@ -1242,16 +1253,15 @@ def blocked_by(args: list[Any], *, split: bool = False, slots: int = 0, named: b
     Metal (``backend``) the old rule stays and a DFlash2 chosen with several requests is the MTP with the usual reason.
 
     ``slot_drafts``: Auto on the class whose slot drafts are the default (slot_drafts_by_default says so; the caller asks it): the same as ``named`` for the request slots."""
-    items = [str(a) for a in args or []]
+    items = {str(a) for a in args or []}
     if str(backend or "").lower().split(":")[0] == "sycl":
         # #5747: the Intel engine runs DFlash2 for one card and one request at a time only (sycl/src/program/generate.cpp refuses a
         # layer split, --batch slots and --pipeline-windows at start, "--draft dflash2 is for one card and one request at a time"), so
         # nothing it refuses is planned there, also not by name: a planned start the engine refuses cost a failed boot per restart
-        return bool(split or slots > 1 or any(a in items for a in ("--batch", "--slots", "--parallel", "--pipeline-windows",
-                                                                     "--layer-split", "--split-device")))
+        return bool(split or slots > 1 or (_SYCL_BLOCKERS & items))
     if (named or slot_drafts) and str(backend or "").lower() != "metal":
         return "--pipeline-windows" in items
-    return bool(slots > 1 or any(a in items for a in ("--batch", "--slots", "--pipeline-windows", "--parallel")))
+    return bool(slots > 1 or (_DEFAULT_BLOCKERS & items))
 
 
 def _sycl_host_path(value: str) -> Path:
@@ -1487,12 +1497,12 @@ def auto_vocab(cfg: dict, args: list[str], current: Path | None, form: str | Non
     """(file, line) for a DFlash2 start: the draft vocabulary file and one log line saying which and why. The person's own choice always wins and is kept as it was: ``draft_vocab`` saved in the run config (setup
     ``--draft-vocab``, also when it is the default one) or ``--mtp-draft-vocab`` in the arguments. Otherwise the file follows the computer's languages (vocab_for_languages) when the engine takes the file by name
     (FORM_FILE, or an engine nobody can tell: the usual form), the shipped file is here and fits this model's vocabulary; anything else is today's default, said nothing about. Nothing is written to the config: it is worked out at every start."""
-    name = lambda p: Path(p).name if p else "none"       # noqa: E731
+    current_name = Path(current).name if current else "none"
     saved = cfg.get("draft_vocab")
     if saved or _flag_value(args, "--mtp-draft-vocab") or _flag_value(cfg.get("user_args") or [], "--mtp-draft-vocab"):
-        return current, f"draft vocabulary: {name(current)} (set by you)"
+        return current, f"draft vocabulary: {current_name} (set by you)"
     if form not in (None, FORM_FILE) or current is None:           # (None: the engine program is not known: the usual form, the file by name)
-        return current, f"draft vocabulary: {name(current)} (the default)"
+        return current, f"draft vocabulary: {current_name} (the default)"
     try:
         sig = signals if signals is not None else computer_language_signals()
         choice, language = vocab_for_languages(sig.get("ui"), sig.get("region"), sig.get("keyboards"))
@@ -1502,16 +1512,20 @@ def auto_vocab(cfg: dict, args: list[str], current: Path | None, form: str | Non
         picked = shipped_vocab(choice)
         if picked.is_file() and vocab_ids_fit(picked, pack_target(data_dir)["vocab"]):
             return picked, f"draft vocabulary: {picked.name} (by this computer's language: {language})"
-    return current, f"draft vocabulary: {name(current)} (the default)"
-
-
-def _sha256(path: Path) -> str:
-    return sha256_of(path)
+    return current, f"draft vocabulary: {current_name} (the default)"
 
 
 def vocab_target(data_dir: str | Path) -> Path:
     """Where the DFlash2 install keeps its copy of the draft vocabulary: next to the pack, so an install that never downloaded the MTP layer has one."""
     return Path(data_dir) / FOLDER / VOCAB_NAME
+
+
+def _nonempty_file(path: Path) -> bool:
+    try:
+        st = path.stat()
+        return stat.S_ISREG(st.st_mode) and st.st_size > 0
+    except OSError:
+        return False
 
 
 def refresh_vocab(data_dir: str | Path | None, choice: str = "cjk") -> Path | None:
@@ -1525,10 +1539,16 @@ def refresh_vocab(data_dir: str | Path | None, choice: str = "cjk") -> Path | No
         new = shipped_vocab(choice)
         if not new.is_file():
             return provide_vocab(data_dir)
-        if target.is_file() and target.stat().st_size > 0:
-            old = _sha256(target)
-            shipped_hashes = OLD_VOCAB_SHA256 | {_sha256(shipped_vocab(c)) for c in VOCAB_FILES if shipped_vocab(c).is_file()}
-            if old == _sha256(new) or old not in shipped_hashes:
+        if _nonempty_file(target):
+            old = sha256_of(target)
+            if old == sha256_of(new):
+                return target
+            shipped_hashes = set(OLD_VOCAB_SHA256)
+            for c in VOCAB_FILES:
+                cand = shipped_vocab(c)
+                if cand.is_file():
+                    shipped_hashes.add(sha256_of(cand))
+            if old not in shipped_hashes:
                 return target
         _atomic_copy(new, target)
         return target
@@ -1546,7 +1566,7 @@ def provide_vocab(data_dir: str | Path | None, choice: str | None = None) -> Pat
         return refresh_vocab(data_dir, choice)
     target = vocab_target(data_dir)
     try:
-        if target.is_file() and target.stat().st_size > 0:
+        if _nonempty_file(target):
             return target
         source = shipped_vocab()
         if not source.is_file():
@@ -1736,8 +1756,12 @@ def data_dir_of(args: list[Any]) -> Path | None:
     """The model data folder an argument list belongs to: `--pack <data>/packs/<tag>`, else `--mtp <data>/mtp/rt`."""
     items = [str(a) for a in args]
     for flag, up in (("--pack", 2), ("--mtp", 2)):
-        if flag in items and items.index(flag) + 1 < len(items):
-            path = Path(items[items.index(flag) + 1])
+        try:
+            idx = items.index(flag)
+        except ValueError:
+            continue
+        if idx + 1 < len(items):
+            path = Path(items[idx + 1])
             if flag == "--mtp" and path.name.isdigit():
                 continue
             return path.parents[up - 1] if len(path.parents) >= up else None
@@ -1746,7 +1770,11 @@ def data_dir_of(args: list[Any]) -> Path | None:
 
 def _flag_value(args: list[Any], flag: str) -> str | None:
     items = [str(a) for a in args or []]
-    return items[items.index(flag) + 1] if flag in items and items.index(flag) + 1 < len(items) else None
+    try:
+        idx = items.index(flag)
+    except ValueError:
+        return None
+    return items[idx + 1] if idx + 1 < len(items) else None
 
 
 def _without_flag(args: list[str], flag: str) -> list[str]:
@@ -1809,40 +1837,43 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
     pinned_pack = _flag_value(mine, "--draft-model")
     slot_drafts = slot_drafts_by_default(mode, backend=backend, archs=archs, vram_mib=vram_mib, args=args, slots=slots, split=split,
                                          drafter_here=vocab is not None and form != FORM_NONE and (_here(Path(pinned_pack)) if pinned_pack is not None else drafter_ready(data_dir, name, backend)))
+    no_draft = strip_draft_flags(args)
+    no_drafter = strip_mtp_flags(no_draft)
     decision = decide(mode, model_name=name, family=family, data_dir=data_dir, backend=backend, archs=archs,
-                      mtp_here=mtp_here, blocked=blocked_by(strip_draft_flags(args), split=split, slots=slots, named=normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts) or form == FORM_NONE,
-                      vocab_here=vocab is not None, args=strip_mtp_flags(strip_draft_flags(args)), vram_mib=vram_mib,
+                      mtp_here=mtp_here, blocked=blocked_by(no_draft, split=split, slots=slots, named=normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts) or form == FORM_NONE,
+                      vocab_here=vocab is not None, args=no_drafter, vram_mib=vram_mib,
                       slots_none=slots_draft_nothing(args, slots), pack=pinned_pack,     # request slots with no --batch-mtp draft nothing: say that, not "DFlash2 isn't available in this mode" (MTP slot drafts keep that line)
                       mtp_dropped=batch_mtp_dropped(args, slots, stages))                # --batch-mtp on a layer split with pipelined groups: the engine drops it, same line
     pack = None
     fallback_tuned = False                                    # the tuned pack stands in for a missing stock pack (#5810): the stock pack's conf, not the tuned pack's measured one
+    tuned_target = tuned_path(data_dir, tuned_variant(backend, name)) if data_dir is not None else None
     if decision.drafter == "dflash2":
-        qualifies = tuned_applies(backend, name, archs, args=strip_mtp_flags(strip_draft_flags(args)), vram_mib=vram_mib)
+        qualifies = tuned_applies(backend, name, archs, args=no_drafter, vram_mib=vram_mib)
         pack = pinned_pack if pinned_pack is not None else pack_path(data_dir, engine, model_name=name, backend=backend, tuned=qualifies)
-        if pinned_pack is None and not qualifies and Path(pack) != tuned_path(data_dir, tuned_variant(backend, name)) and not pack_ready(data_dir):
+        if pinned_pack is None and not qualifies and Path(pack) != tuned_target and not pack_ready(data_dir):
             # #5810: the stock pack is the one for this start and it is not here, but the set's tuned pack is (setup fetched it for a start that held more
             # experts): the other DFlash2 pack of the set, before the MTP or no drafter (owner: the drafter stays on)
             other = pack_path(data_dir, engine, model_name=name, backend=backend, tuned=True)
-            if Path(other) == tuned_path(data_dir, tuned_variant(backend, name)):
+            if Path(other) == tuned_target:
                 pack, fallback_tuned = other, True
-        if pinned_pack is None and Path(pack) != tuned_path(data_dir, tuned_variant(backend, name)) and not pack_ready(data_dir):         # (only the tuned pack is here and this engine cannot read it: no drafter file for it)
+        if pinned_pack is None and Path(pack) != tuned_target and not pack_ready(data_dir):         # (only the tuned pack is here and this engine cannot read it: no drafter file for it)
             decision = Decision(decision.asked, "mtp", NOT_DOWNLOADED) if mtp_here is not False else Decision(decision.asked, "off", NONE_HERE)
     if decision.drafter == "off":
-        cfg["args"] = strip_mtp_flags(strip_draft_flags(args))
+        cfg["args"] = list(no_drafter)
         cfg["mtp"] = False
     elif decision.drafter == "mtp":
-        cfg["args"] = strip_draft_flags(args)
+        cfg["args"] = list(no_draft)
         if cfg.get("drafting") is not None and normalize(cfg.get("drafting")) != "off" and cfg.get("mtp") is False:
             cfg["mtp"] = True                                 # an explicit drafter choice overrides an older "mtp": false
     else:
-        base = strip_mtp_flags(strip_draft_flags(args))
+        base = list(no_drafter)
         vocab, vocab_line = auto_vocab(cfg, args, vocab, form, data_dir)         # the person's own choice, else the computer's language, else the default
         decision.vocab = vocab_line
         flags = list(engine_flags(pack, vocab, form))
         kept_conf = _flag_value(mine, "--draft-conf")
-        tuned_conf = tuned_conf_for(backend, name) if Path(pack) == tuned_path(data_dir, tuned_variant(backend, name)) and not fallback_tuned else None     # Metal: the conf the tuned pack was measured with; CUDA / HIP: None, the backend's own conf stays
+        tuned_here = tuned_target is not None and Path(pack) == tuned_target and not fallback_tuned
+        tuned_conf = tuned_conf_for(backend, name) if tuned_here else None     # Metal: the conf the tuned pack was measured with; CUDA / HIP: None, the backend's own conf stays
         held = slots_of(base, vram_mib)
-        tuned_here = Path(pack) == tuned_path(data_dir, tuned_variant(backend, name)) and not fallback_tuned
         card_conf = big_blackwell_conf_for(backend, name, archs, vram_mib, held) if tuned_here else None      # large-VRAM Blackwell, IQ3_S, tuned pack: the measured 0.55; Strix keeps 0.35 and only widens the window
         flags[flags.index("--draft-conf") + 1] = kept_conf if kept_conf is not None else f"{tuned_conf if tuned_conf is not None else card_conf if card_conf is not None else conf_for(backend, held):g}"
         flags[flags.index("--spec") + 1] = str(window_for(backend, archs, vram_mib, held))
@@ -1906,7 +1937,7 @@ def summary_line(decision: Decision, engine_note: str = "") -> str:
         return engine_note
     if decision.note:
         return line(decision.drafter, decision.note)
-    return f"Drafting: {LABELS.get(decision.drafter, decision.drafter) if decision.drafter != 'mtp' else 'MTP'}"
+    return f"Drafting: {LABELS.get(decision.drafter, decision.drafter)}"
 
 
 # --------------------------------------------------------------------------------------------------- what a start did
@@ -1930,11 +1961,11 @@ def engine_info(args: list[Any], log_text: str = "", note: str = "") -> dict[str
     """The facts of one engine start for /metrics and the apps: ``drafting`` (mtp | dflash2 | dspark | off) and ``drafting_note`` (plain words, or ""): the one drafter this
     start loads (``--draft dflash2`` without ``--mtp``, ``--draft dspark``, ``--mtp`` without ``--draft``), and why it is not the one asked for. The engine's own log wins over the choice."""
     items = [str(a) for a in args]
-    if ("--draft", "dfly") in zip(items, items[1:]):
-        disabled = ("--draft-max", "0") in zip(items, items[1:])
-        return {"drafting": "off" if disabled else "dfly", "drafting_note": ""}
-    asked_dflash2 = any(items[i] == "--draft" and i + 1 < len(items) and items[i + 1] == "dflash2" for i in range(len(items)))
-    asked_dspark = any(items[i] == "--draft" and i + 1 < len(items) and items[i + 1] == "dspark" for i in range(len(items)))
+    pairs = list(zip(items, items[1:]))
+    if ("--draft", "dfly") in pairs:
+        return {"drafting": "off" if ("--draft-max", "0") in pairs else "dfly", "drafting_note": ""}
+    asked_dflash2 = ("--draft", "dflash2") in pairs
+    asked_dspark = ("--draft", "dspark") in pairs
     fell_back = fallback_note(log_text) if asked_dflash2 else ""
     drafter = "mtp" if "--mtp" in items else "off"
     if asked_dflash2 and not fell_back:

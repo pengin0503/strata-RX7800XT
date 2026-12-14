@@ -57,17 +57,45 @@ using namespace strata::q4lite;
 
 #include "q4_main_cli.inl"
 
+namespace {
+void set_env_default(const char* name, const char* value) {
+#ifdef _WIN32
+    if (!std::getenv(name)) _putenv_s(name, value);
+#else
+    setenv(name, value, 0);
+#endif
+}
+
+std::string to_lower_ascii(std::string s) {
+    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return s;
+}
+
+std::string path_basename(const std::string& p) {
+    const size_t sl = p.find_last_of("/\\");
+    return sl != std::string::npos ? p.substr(sl + 1) : p;
+}
+
+void write_tf_job_outputs(const std::string& base, int32_t rows, int32_t K,
+                          const std::vector<int32_t>& tid, const std::vector<float>& tlg,
+                          const std::vector<float>& tlse, bool nan, const std::vector<float>* r39 = nullptr) {
+    std::ofstream b(base + ".tf.bin", std::ios::binary);
+    const int32_t hdr[2] = {rows, K};
+    b.write(reinterpret_cast<const char*>(hdr), sizeof hdr);
+    b.write(reinterpret_cast<const char*>(tid.data()), static_cast<std::streamsize>(tid.size() * sizeof(int32_t)));
+    b.write(reinterpret_cast<const char*>(tlg.data()), static_cast<std::streamsize>(tlg.size() * sizeof(float)));
+    b.write(reinterpret_cast<const char*>(tlse.data()), static_cast<std::streamsize>(tlse.size() * sizeof(float)));
+    if (r39) write_f32(base + ".R39.f32", *r39);
+    std::ofstream g(base + ".gen.json");
+    g << "{\"nan\": " << (nan ? "true" : "false") << "}\n";
+}
+}  // namespace
+
 int main(int argc, char** argv) {
 #if !defined(STRATA_USE_HIP)
     // CUDA 12 loads a kernel's module on its first launch (lazy loading): the first prompt batches pay ~80 ms for it (4K prompt on a 4090: 0.69 s lazy, 0.61 s eager).  Eager loading moves that to the start.
     // The user's CUDA_MODULE_LOADING wins; STRATA_Q4_LAZY_MODULES=1 keeps CUDA's default.
-    if (!std::getenv("CUDA_MODULE_LOADING") && !std::getenv("STRATA_Q4_LAZY_MODULES")) {
-#ifdef _WIN32
-        _putenv_s("CUDA_MODULE_LOADING", "EAGER");
-#else
-        setenv("CUDA_MODULE_LOADING", "EAGER", 0);
-#endif
-    }
+    if (!std::getenv("STRATA_Q4_LAZY_MODULES")) set_env_default("CUDA_MODULE_LOADING", "EAGER");
 #endif
     Opts o;
     if (!parse_args(argc, argv, o)) return 2;
@@ -78,13 +106,8 @@ int main(int argc, char** argv) {
     // ROCm / HIP (RX 7800 XT gfx1101): the serve loop's speculative rounds (SpecDecoder) run on the verify-window hipGraphs, which are off by default on HIP (plain decode is faster without them while
     // the shared expert forks a second stream).  With the drafter on, run the graphs on one stream (two-stream fork/join breaks hipGraph).  An explicit env setting wins.
     if (o.serve && !o.mtp.empty() && o.spec > 0) {
-#ifdef _WIN32
-        if (!std::getenv("STRATA_Q4_GRAPH")) _putenv_s("STRATA_Q4_GRAPH", "1");
-        if (!std::getenv("STRATA_Q4_ONE_STREAM")) _putenv_s("STRATA_Q4_ONE_STREAM", "1");
-#else
-        setenv("STRATA_Q4_GRAPH", "1", 0);
-        setenv("STRATA_Q4_ONE_STREAM", "1", 0);
-#endif
+        set_env_default("STRATA_Q4_GRAPH", "1");
+        set_env_default("STRATA_Q4_ONE_STREAM", "1");
     }
 #endif
     if (o.version) { std::printf("strata-q4-lite %s\n", Q4LITE_VERSION); return 0; }
@@ -94,10 +117,18 @@ int main(int argc, char** argv) {
     if (o.serve) {   // only protocol lines on stdout: keep a dup of it for them, point the process's own stdout (reports) at stderr
         std::fflush(stdout);
 #ifdef _WIN32
-        serve_detail::g_out = _fdopen(_dup(1), "w");
+        const int out_fd = _dup(1);
+        if (out_fd >= 0) {
+            serve_detail::g_out = _fdopen(out_fd, "w");
+            if (!serve_detail::g_out) _close(out_fd);
+        }
         _dup2(2, 1);
 #else
-        serve_detail::g_out = fdopen(dup(1), "w");
+        const int out_fd = dup(1);
+        if (out_fd >= 0) {
+            serve_detail::g_out = fdopen(out_fd, "w");
+            if (!serve_detail::g_out) close(out_fd);
+        }
         dup2(2, 1);
 #endif
     }
@@ -130,6 +161,7 @@ int main(int argc, char** argv) {
     Q4File f;
     if (!f.open(o.model, err)) { std::fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
     const Manifest& man = f.man();
+    const std::string tier_lc = to_lower_ascii(man.tier);
     std::printf("model %s tier %s format %s geometry %s, %zu trunk tensors\n", man.model_name.c_str(), man.tier.c_str(), man.format.c_str(), man.geometry.c_str(), man.trunk.size());
     if (!o.mtp.empty()) {   // CUDA and HIP
         // The drafter's scratch + KV, its weights and experts, the verify-window graphs and the engine's prefill workspace are allocated AFTER the experts took the card, so they come out of the VRAM reserve,
@@ -140,8 +172,6 @@ int main(int argc, char** argv) {
         const uint64_t free_b = q4_free_device_bytes(o.device, &tot_b);
         std::error_code fec;
         const std::uintmax_t file_b = o.model.empty() ? 0 : std::filesystem::file_size(o.model, fec);
-        std::string tier_lc = man.tier;
-        for (char& ch : tier_lc) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         const Q4MtpPlan plan_m = q4_mtp_plan(free_b >> 20, fec ? 0 : static_cast<uint64_t>(file_b >> 20), o.max_tokens, o.chunk_set, o.max_ctx, std::max(1, o.parallel), o.vram_reserve_mb,
                                              tier_lc.find("ultra") != std::string::npos);
         for (const std::string& n : plan_m.notes) std::fprintf(stderr, "strata-q4-lite: note: %s\n", n.c_str());
@@ -203,8 +233,8 @@ int main(int argc, char** argv) {
         strata::kernels::PleIoOptions io;
         if (ple_row_cache >= 0) io.cache_rows = static_cast<uint64_t>(ple_row_cache);
         if (const char* pm = std::getenv("STRATA_Q4_PLE_IO")) {   // test hook: ram = memory-mapped and locked in RAM, mmap = memory-mapped; default = direct SSD reads
-            if (std::string(pm) == "ram") { io.mode = strata::kernels::PleIo::Mmap; io.lock = true; }
-            else if (std::string(pm) == "mmap") io.mode = strata::kernels::PleIo::Mmap;
+            if (std::strcmp(pm, "ram") == 0) { io.mode = strata::kernels::PleIo::Mmap; io.lock = true; }
+            else if (std::strcmp(pm, "mmap") == 0) io.mode = strata::kernels::PleIo::Mmap;
         }
         if (!ple.open(o.ple, err, io)) { std::fprintf(stderr, "PLE open: %s\n", err.c_str()); return 1; }
         std::printf("PLE table %s: %llu rows (row cache %llu rows)\n", ple.format(),
@@ -230,22 +260,21 @@ int main(int argc, char** argv) {
     if (!o.loop_file.empty() && o.loop_passes == 0) o.loop_passes = 2;   // --loop-adapter FILE alone: the default 2 steps
     if (o.loop_passes >= 2) {   // the owner's Loop; CUDA graphs and MTP are off while it runs
         if (o.loop_file.empty()) { std::fprintf(stderr, "--loop %d needs --loop-file Qwen4-35B-A3B-Loop.safetensors\n", o.loop_passes); return 2; }
-        std::string tier = man.tier;
-        for (char& ch : tier) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         if (!o.mtp.empty()) { std::fprintf(stderr, "q4lite: --loop: the MTP drafter is off while the Loop runs\n"); o.mtp.clear(); }
         eo.loop_passes = o.loop_passes;
         eo.loop_file = o.loop_file;
-        eo.loop_coda = o.loop_coda == "auto" ? (tier.find("compact") != std::string::npos ? "compact" : "universal") : o.loop_coda;
+        eo.loop_coda = o.loop_coda == "auto" ? (tier_lc.find("compact") != std::string::npos ? "compact" : "universal") : o.loop_coda;
     }
     Q4Engine eng;
     if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err)) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
     if (vision_on && !eng.enable_mm(err)) { std::fprintf(stderr, "[vision] pictures are off: %s\n", err.c_str()); vision_on = false; }   // before the first forward: the decode graphs capture the M-RoPE table's address
     std::printf("q4lite: mixers state arena %.1f MiB for %d slot(s)\n", eng.state_bytes() / 1048576.0, eng.slots());
     ElasticExperts el_experts;
+    const uint64_t reserve_bytes = o.vram_reserve_mb * (1ull << 20);   // CUDA graphs, driver workspace, fragmentation (and the desktop on a display card)
+    const uint64_t freeb = q4_free_device_bytes(o.device);
     if (el_mode == 1) {
-        const uint64_t freeb = q4_free_device_bytes(o.device);
         ElasticOptions eopt;
-        eopt.floor_bytes = o.vram_reserve_mb * (1ull << 20);
+        eopt.floor_bytes = reserve_bytes;
         eopt.path = o.model;
         eopt.swaps_per_round = std::max(0, o.usage_swaps);
         eopt.test_pin_limit_bytes = o.test_pin_limit_mib > 0 ? static_cast<uint64_t>(o.test_pin_limit_mib) << 20 : 0;
@@ -254,10 +283,7 @@ int main(int argc, char** argv) {
             const char* hm = std::getenv("HOME");
             if (!hm) hm = std::getenv("USERPROFILE");
             std::string dir = sh && *sh ? std::string(sh) : (hm && *hm ? std::string(hm) + "/.strata" : std::string());
-            std::string base = o.model;
-            const size_t sl = base.find_last_of("/\\");
-            if (sl != std::string::npos) base = base.substr(sl + 1);
-            if (!dir.empty()) eopt.usage_path = dir + "/q4lite-usage/" + base + ".bin";
+            if (!dir.empty()) eopt.usage_path = dir + "/q4lite-usage/" + path_basename(o.model) + ".bin";
         } else if (o.usage_profile != "off") {
             eopt.usage_path = o.usage_profile;
         }
@@ -278,13 +304,9 @@ int main(int argc, char** argv) {
         std::printf("experts: %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB), ranked by %s; card free before %.2f GiB (elastic)\n", model.experts_vram, model.expert_vram_bytes / 1073741824.0,
                     model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
         std::printf("%s\n%s\n", kv_el.report().c_str(), el_experts.report().c_str());
-        if (!std::getenv("STRATA_Q4_NO_PACK") && model.experts_host == 0 && !model.build_packed_s8(eopt.floor_bytes, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
-        std::printf("%s, packed S8 copies %.2f GiB%s\n", model.report().c_str(), model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
     } else {
-        const uint64_t freeb = q4_free_device_bytes(o.device);
-        const uint64_t reserve = o.vram_reserve_mb * (1ull << 20);   // CUDA graphs, driver workspace, fragmentation (and the desktop on a display card)
         ExpertPlan plan;
-        plan.vram_budget = freeb > reserve ? freeb - reserve : 0;
+        plan.vram_budget = freeb > reserve_bytes ? freeb - reserve_bytes : 0;
         if (o.vram_budget_gb >= 0.0) plan.vram_budget = static_cast<uint64_t>(o.vram_budget_gb * 1073741824.0);
         plan.vram_frac = o.expert_frac;
         std::string how = "expert id order";
@@ -292,9 +314,9 @@ int main(int argc, char** argv) {
         if (!model.load_experts(f, plan, err)) { std::fprintf(stderr, "load experts: %s\n", err.c_str()); return 1; }
         std::printf("experts: %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB), ranked by %s; card free before %.2f GiB\n", model.experts_vram, model.expert_vram_bytes / 1073741824.0,
                     model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
-        if (!std::getenv("STRATA_Q4_NO_PACK") && model.experts_host == 0 && !model.build_packed_s8(reserve, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
-        std::printf("%s, packed S8 copies %.2f GiB%s\n", model.report().c_str(), model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
     }
+    if (!std::getenv("STRATA_Q4_NO_PACK") && model.experts_host == 0 && !model.build_packed_s8(reserve_bytes, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
+    std::printf("%s, packed S8 copies %.2f GiB%s\n", model.report().c_str(), model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
 
     // ---- the PLE (engram) table: RAM before the drive.  The experts took their share of the RAM budget first (they are read hundreds of times a token, the table 16 rows); when the table fits what is
     // left it is locked in RAM, otherwise its rows are read from the drive (4 KiB direct reads with a row cache).
@@ -304,7 +326,7 @@ int main(int argc, char** argv) {
         const uint64_t pinned = el_mode == 1 ? el_experts.pinned_bytes() : model.expert_host_bytes;
         const uint64_t room = cap > pinned ? cap - pinned : 0;
         const uint64_t need = ple.table_bytes();
-        if (o.ple_io == "ram" || o.ple_io == "mmap" || (cap > 0 && need + (1ull << 30) <= room)) {
+        if (o.ple_io == "ram" || o.ple_io == "mmap" || (cap > 0 && room >= (1ull << 30) && need <= room - (1ull << 30))) {
             strata::kernels::PleIoOptions rio;
             rio.mode = strata::kernels::PleIo::Mmap;
             rio.lock = o.ple_io != "mmap";   // mmap: mapped, not locked (the OS file cache holds the pages as far as the RAM allows)
@@ -419,9 +441,7 @@ int main(int argc, char** argv) {
             sc.extra_info = xb;
         }
         if (!o.eos_csv.empty()) sc.eos = parse_ids(o.eos_csv);
-        sc.model_base = o.model;
-        const size_t sl = sc.model_base.find_last_of("/\\");
-        if (sl != std::string::npos) sc.model_base = sc.model_base.substr(sl + 1);
+        sc.model_base = path_basename(o.model);
         for (char& ch : sc.model_base) if (ch == ' ') ch = '_';
         if (use_mtp) {
             const float eff_mtp_tau = o.mtp_conf > 0.0f ? o.mtp_conf : static_cast<float>(strata::core::FormatAgnosticOptConfig::from_env().mtp_cum_p);
@@ -444,6 +464,7 @@ int main(int argc, char** argv) {
     if (o.par_test && !o.prompts.empty()) {   // --parallel P --par-test --prompts FILE --gen N: lone runs against the batch slots
         std::vector<std::vector<int>> pl;
         std::ifstream pf(o.prompts);
+        if (!pf) { std::fprintf(stderr, "cannot read %s\n", o.prompts.c_str()); return 1; }
         std::string ln;
         while (std::getline(pf, ln)) { std::vector<int> v = parse_ids(ln); if (!v.empty()) pl.push_back(std::move(v)); }
         return par_selftest(eng, pl, o.gen, o.max_tokens);
@@ -492,7 +513,8 @@ int main(int argc, char** argv) {
                 cur = nxt;
             }
             const double dg = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
-            std::printf("prompt %zu (%zu tokens): prefill %.2f s; plain decode %d tokens %.2f s (%.2f tok/s)\n", pi, ids.size(), pf, o.gen, dg, (o.gen - 1) / std::max(1e-9, dg));
+            const int plain_steps = std::max(0, o.gen - 1);
+            std::printf("prompt %zu (%zu tokens): prefill %.2f s; plain decode %d tokens %.2f s (%.2f tok/s)\n", pi, ids.size(), pf, o.gen, dg, plain_steps / std::max(1e-9, dg));
             if (plist.size() == 1 && !use_mtp) {
                 std::printf("ids:");
                 for (int t : out) std::printf(" %d", t);
@@ -515,8 +537,9 @@ int main(int argc, char** argv) {
             if (eo.profile) std::printf("MTP profile:\n%s", mtp.profile_report(true).c_str());
             if (eo.profile) std::printf("spec profile (prefill chunks + verify windows):\n%s", eng.profile_report(true).c_str());
             const bool same = out == sout;
+            const long spec_steps = std::max<long>(0, st.emitted - 1);
             std::printf("  spec K=%d: %ld tokens, %ld rounds (%.2f tok/round), decode %.2f s (%.2f tok/s; verify %.1f ms/round, mtp %.1f ms/round, launch %.1f ms/round), prefill+mtp %.2f s -> %s",
-                        o.spec, st.emitted, st.rounds, st.rounds ? (st.emitted - 1.0) / st.rounds : 0.0, st.total_ms / 1000.0, (st.emitted - 1) / std::max(1e-9, st.total_ms / 1000.0),
+                        o.spec, st.emitted, st.rounds, st.rounds ? static_cast<double>(spec_steps) / st.rounds : 0.0, st.total_ms / 1000.0, spec_steps / std::max(1e-9, st.total_ms / 1000.0),
                         st.rounds ? st.verify_ms / st.rounds : 0.0, st.rounds ? st.mtp_ms / st.rounds : 0.0, st.rounds ? st.launch_ms / st.rounds : 0.0, sp, same ? "IDENTICAL" : "DIFFERENT");
             if (!same) std::printf(" (first difference at token %zu: plain %d, spec %d)", first_diff, first_diff < out.size() ? out[first_diff] : -1, first_diff < sout.size() ? sout[first_diff] : -1);
             std::printf("\n  acceptance per step:");
@@ -530,12 +553,12 @@ int main(int argc, char** argv) {
             ++n_run;
             n_same += same;
             sum_plain_ms += dg * 1000.0;
-            plain_toks += o.gen - 1;
+            plain_toks += plain_steps;
             sum_spec_ms += st.total_ms;
-            spec_toks += st.emitted - 1;
+            spec_toks += spec_steps;
             for (int j = 0; j < 4; ++j) { tot.accepted[j] += st.accepted[j]; tot.tried[j] += st.tried[j]; }
             tot.rounds += st.rounds;
-            tot.emitted += st.emitted - 1;
+            tot.emitted += spec_steps;
             std::fflush(stdout);
         }
         if (use_mtp) {
@@ -563,7 +586,7 @@ int main(int argc, char** argv) {
                 for (const auto& v : j.at("full_ids").a) jb.ids.push_back(static_cast<int>(v.i()));
                 jb.co = static_cast<int>(j.at("cont_offset").i());
                 jb.rows = j.get("rows") ? static_cast<int>(j.at("rows").i()) : 160;
-                if (jb.co + jb.rows > static_cast<int>(jb.ids.size()) - 1) { std::fprintf(stderr, "job %s: bad cont_offset / rows\n", jb.id.c_str()); return 1; }
+                if (jb.co < 0 || jb.rows <= 0 || jb.co + jb.rows > static_cast<int>(jb.ids.size()) - 1) { std::fprintf(stderr, "job %s: bad cont_offset / rows\n", jb.id.c_str()); return 1; }
                 all.push_back(std::move(jb));
             }
             const int K = std::min(o.top, V), S = eng.slots();
@@ -608,17 +631,7 @@ int main(int argc, char** argv) {
                 }
                 for (int i = 0; i < G; ++i) {
                     const JobB& jb = all[g0 + i];
-                    if (!o.out.empty()) {
-                        const std::string base = o.out + "/" + jb.id;
-                        std::ofstream b(base + ".tf.bin", std::ios::binary);
-                        const int32_t hdr[2] = {jb.rows, K};
-                        b.write(reinterpret_cast<const char*>(hdr), sizeof hdr);
-                        b.write(reinterpret_cast<const char*>(tid[i].data()), tid[i].size() * 4);
-                        b.write(reinterpret_cast<const char*>(tlg[i].data()), tlg[i].size() * 4);
-                        b.write(reinterpret_cast<const char*>(tlse[i].data()), tlse[i].size() * 4);
-                        std::ofstream gj(base + ".gen.json");
-                        gj << "{\"nan\": " << (nan[i] ? "true" : "false") << "}\n";
-                    }
+                    if (!o.out.empty()) write_tf_job_outputs(o.out + "/" + jb.id, jb.rows, K, tid[i], tlg[i], tlse[i], nan[i] != 0);
                     ++n_jobs;
                 }
                 std::printf("jobs %zu..%zu done through %d batch slots\n", g0, g1 - 1, S);
@@ -638,7 +651,7 @@ int main(int argc, char** argv) {
             const int co = static_cast<int>(j.at("cont_offset").i());
             const int rows = j.get("rows") ? static_cast<int>(j.at("rows").i()) : 160;
             const int P = static_cast<int>(ids.size());
-            if (co + rows > P - 1 || rows > eo.max_tokens) { std::fprintf(stderr, "job %s: bad cont_offset / rows\n", id.c_str()); return 1; }
+            if (co < 0 || rows <= 0 || co + rows > P - 1 || rows > eo.max_tokens) { std::fprintf(stderr, "job %s: bad cont_offset / rows\n", id.c_str()); return 1; }
             const auto t0 = std::chrono::steady_clock::now();
             double fwd_ms = 0;   // engine time of the prefill chunks (without the host top-k of the logits)
             eng.reset();
@@ -670,18 +683,7 @@ int main(int argc, char** argv) {
             if (!eng.forward(ids.data() + (P - 1), 1, 0, nullptr, err)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
             std::vector<float> r39;
             eng.last_streams(r39, 1, err);
-            if (!o.out.empty()) {
-                const std::string base = o.out + "/" + id;
-                std::ofstream b(base + ".tf.bin", std::ios::binary);
-                const int32_t hdr[2] = {rows, K};
-                b.write(reinterpret_cast<const char*>(hdr), sizeof hdr);
-                b.write(reinterpret_cast<const char*>(top_ids.data()), top_ids.size() * 4);
-                b.write(reinterpret_cast<const char*>(top_lg.data()), top_lg.size() * 4);
-                b.write(reinterpret_cast<const char*>(lse.data()), lse.size() * 4);
-                write_f32(base + ".R39.f32", r39);
-                std::ofstream g(base + ".gen.json");
-                g << "{\"nan\": " << (nan ? "true" : "false") << "}\n";
-            }
+            if (!o.out.empty()) write_tf_job_outputs(o.out + "/" + id, rows, K, top_ids, top_lg, lse, nan, &r39);
             const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             std::printf("job %s: %d tokens, %.1f s (%.0f tok/s), engine %.2f s (%.0f tok/s)%s\n", id.c_str(), P, s, P / std::max(1e-9, s), fwd_ms * 1e-3, P / std::max(1e-9, fwd_ms * 1e-3), nan ? " NAN" : "");
             if (eo.profile) std::printf("profile (ms per forward call, %d-token chunks):\n%s", eo.max_tokens, eng.profile_report(true).c_str());

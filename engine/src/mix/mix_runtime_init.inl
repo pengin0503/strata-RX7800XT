@@ -3,11 +3,17 @@
     void init(const std::string& mix_path, const std::string& ple_path, int ctx_len, uint64_t cap_mib,
               bool enable_spec = false,
               const strata::kernels::PleIoOptions& ple_io = strata::kernels::PleIoOptions{}) {
+        spec_enabled = enable_spec;
         const int clamped_ctx = std::max(ctx_len, 4);
         max_ctx = ((clamped_ctx + 3) / 4) * 4;
         const int alloc_n = enable_spec ? kMaxN : 1;
         check_hip(hipStreamCreate(&stream), "hipStreamCreate");
         check_hip(hipStreamCreateWithFlags(&stream2, hipStreamNonBlocking), "hipStreamCreate2");
+        if (hipblasCreate(&pf_blas) != HIPBLAS_STATUS_SUCCESS) {
+            std::fprintf(stderr, "ERROR: hipblasCreate failed\n");
+            std::exit(1);
+        }
+        (void)hipblasSetStream(pf_blas, stream);
         check_hip(hipEventCreateWithFlags(&ev_fork, hipEventDisableTiming), "ev_fork");
         check_hip(hipEventCreateWithFlags(&ev_join, hipEventDisableTiming), "ev_join");
         check_hip(hipEventCreateWithFlags(&ev_step_h2d, hipEventDisableTiming), "ev_step_h2d");
@@ -15,10 +21,7 @@
         // Reserve enough VRAM for GDN/QSA states + KV cache + prefill scratch (+ MTP if enabled).
         // Scales dynamically with both max_ctx and KV format (fp16=20, int8=11, k8v4=8 MiB/1K)
         // so 96K (int8) and 192K (k8v4) keep 100% of all 10,240 mix-s experts resident in VRAM.
-        const bool use_kv_hybrid_res = kv_hybrid_enabled || []() {
-            const char* v = std::getenv("STRATA_MIX_KV_HYBRID");
-            return v && std::atoi(v) != 0;
-        }();
+        const bool use_kv_hybrid_res = kv_hybrid_enabled || env_flag_enabled("STRATA_MIX_KV_HYBRID");
         const int cur_kv_fmt = strata::q4lite::attn_kv_format();
         const uint64_t kv_mib_per_1k =
             use_kv_hybrid_res ? 2ULL :
@@ -91,10 +94,7 @@
 
         // Allocate QSA attention states (10 layers) and scratch
         const bool use_kv_hybrid = use_kv_hybrid_res;
-        const bool use_kv_cold_q4 = kv_cold_q4_enabled || []() {
-            const char* v = std::getenv("STRATA_MIX_KV_COLD_Q4");
-            return v && std::atoi(v) != 0;
-        }();
+        const bool use_kv_cold_q4 = kv_cold_q4_enabled || env_flag_enabled("STRATA_MIX_KV_COLD_Q4");
         if (use_kv_hybrid) {
             const int hot_fmt = strata::q4lite::attn_kv_format();
             const int cold_fmt = (use_kv_cold_q4 && hot_fmt == strata::q4lite::kKvK8V4)
@@ -117,7 +117,6 @@
                 cold_layer_bytes += ((static_cast<size_t>(cold_specs[p].full) + 255) / 256) * 256;
             }
             strata::q4lite::attn_set_kv_format(hot_fmt);
-            // Determine how many QSA layers' KV pools fit in VRAM below OS safe cap (leaving reserve for scratch + prefill)
             int max_vram_layers = 0;
             if (kv_hybrid_vram_layers >= 0) {
                 max_vram_layers = std::min(10, kv_hybrid_vram_layers);
@@ -125,13 +124,9 @@
                 size_t free_b = 0, total_b = 0;
                 if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0) {
                     const size_t used_b = (total_b > free_b) ? (total_b - free_b) : 0;
-                    size_t safe_cap_mib = (cap_mib >= 4096 && cap_mib < 15360) ? static_cast<size_t>(cap_mib) : 15360;
-                    if (const char* cap_env = std::getenv("STRATA_HIP_SAFE_CAP_MIB")) {
-                        const long long v = std::atoll(cap_env);
-                        if (v >= 4096) safe_cap_mib = static_cast<size_t>(v);
-                    }
+                    const size_t default_cap = (cap_mib >= 4096 && cap_mib < 15360) ? static_cast<size_t>(cap_mib) : 15360;
+                    const size_t safe_cap_mib = env_safe_cap_mib(default_cap);
                     const size_t a_scb_est = strata::q4lite::attn_scratch_bytes(attn_shape, alloc_n, max_ctx);
-                    // Reserve decode scratch + prefill workspace + 640 MiB safety margin
                     const size_t reserve_b = a_scb_est + 640ULL * 1024ULL * 1024ULL;
                     const size_t cap_b = (safe_cap_mib >= (total_b >> 20)) ? total_b : (safe_cap_mib * 1024ULL * 1024ULL);
                     const size_t avail_b = (cap_b > used_b && (cap_b - used_b) > reserve_b) ? (cap_b - used_b - reserve_b) : 0;
@@ -140,8 +135,7 @@
                     }
                 }
             }
-            int a_idx = 0;
-            int n_vram = 0, n_ram = 0;
+            int a_idx = 0, n_vram = 0, n_ram = 0;
             for (int l = 0; l < kLayers; ++l) {
                 if (model.layers()[l].is_qsa) {
                     if (a_idx >= 10) { std::fprintf(stderr, "ERROR: QSA layer count exceeds 10\n"); std::exit(1); }
@@ -266,23 +260,17 @@
         alloc_f(&d_gu, N * kTopK * 2 * kIMoe, "d_gu");
         alloc_f(&d_hrot, N * kTopK * kIMoe, "d_hrot");
         alloc_f(&d_moe_out, N * kD, "d_moe_out");
+        alloc_f(&d_down_tmp, N * kTopK * kD, "d_down_tmp");
+        check_hip(hipMalloc(&d_dedup_plan, sizeof(strata::kernels::Mix1DedupPlan)), "d_dedup_plan");
         if (enable_spec) {
-            alloc_f(&d_down_tmp, N * kTopK * kD, "d_down_tmp");
-            check_hip(hipMalloc(&d_dedup_plan, sizeof(strata::kernels::Mix1DedupPlan)), "d_dedup_plan");
-            const char* env_dedup = std::getenv("STRATA_MIX_DEDUP_MOE");
-            use_dedup_moe = !(env_dedup && std::atoi(env_dedup) == 0);
+            use_dedup_moe = env_flag_default_on("STRATA_MIX_DEDUP_MOE");
         }
         // Wave 13a: parse fusion flags unconditionally so prefill_chunks() and N=1 decode
         // honor STRATA_MIX_PF_FUSE / STRATA_MIX_FUSE_DENSE_PROJ / STRATA_MIX_MICRO_FUSE
         // even when speculative decoding is disabled.
-        {
-            const char* env_fuse_dense = std::getenv("STRATA_MIX_FUSE_DENSE_PROJ");
-            use_fuse_dense_proj = !(env_fuse_dense && std::atoi(env_fuse_dense) == 0);
-            const char* env_micro = std::getenv("STRATA_MIX_MICRO_FUSE");
-            use_micro_fuse = !(env_micro && std::atoi(env_micro) == 0);
-            const char* env_pf = std::getenv("STRATA_MIX_PF_FUSE");
-            use_pf_fuse = !(env_pf && std::atoi(env_pf) == 0);
-        }
+        use_fuse_dense_proj = env_flag_default_on("STRATA_MIX_FUSE_DENSE_PROJ");
+        use_micro_fuse = env_flag_default_on("STRATA_MIX_MICRO_FUSE");
+        use_pf_fuse = env_flag_default_on("STRATA_MIX_PF_FUSE");
         alloc_f(&d_sh_g, N * kIShared, "d_sh_g");
         alloc_f(&d_sh_u, N * kIShared, "d_sh_u");
         alloc_f(&d_sh_a, N * kIShared, "d_sh_a");
@@ -338,159 +326,368 @@
         }
     }
 
-    bool load_lora(const std::string& lhl_path, float user_scale, std::string& err) {
-        auto free_lora_state = [&]() {
-            if (d_lora_A) { (void) hipFree(d_lora_A); d_lora_A = nullptr; }
-            if (d_lora_B) { (void) hipFree(d_lora_B); d_lora_B = nullptr; }
-            if (d_lora_z) { (void) hipFree(d_lora_z); d_lora_z = nullptr; }
-            if (d_layer_lora_z) { (void) hipFree(d_layer_lora_z); d_layer_lora_z = nullptr; }
-            if (d_layer_lora_z2) { (void) hipFree(d_layer_lora_z2); d_layer_lora_z2 = nullptr; }
-            for (auto& ll : layer_loras) {
-                if (ll.attn_A) { (void) hipFree(ll.attn_A); ll.attn_A = nullptr; }
-                if (ll.attn_B) { (void) hipFree(ll.attn_B); ll.attn_B = nullptr; }
-                if (ll.sh_A) { (void) hipFree(ll.sh_A); ll.sh_A = nullptr; }
-                if (ll.sh_B) { (void) hipFree(ll.sh_B); ll.sh_B = nullptr; }
-                if (ll.moe_A) { (void) hipFree(ll.moe_A); ll.moe_A = nullptr; }
-                if (ll.moe_B) { (void) hipFree(ll.moe_B); ll.moe_B = nullptr; }
-                ll.attn_r = ll.sh_r = ll.moe_r = 0;
+    static bool has_active_lora(const std::vector<DenseLoraGpu>& list) {
+        for (const auto& p : list) {
+            if (p.scale == 0.0f || p.rank <= 0) continue;
+            if (p.is_q8_0 ? (p.A_q8 && p.B_q8) : (p.A && p.B)) return true;
+        }
+        return false;
+    }
+
+    void apply_dense_lora_list(const std::vector<DenseLoraGpu>& list, const float* d_in,
+                               float* d_z_buf, float* d_out, int T, int N_out, int K_in, hipStream_t st) const {
+        if (list.empty()) return;
+        strata::kernels::StrataMixLoraSlotArg f16_slots[strata::kernels::kMixLoraBatchMaxSlots];
+        int n_f16 = 0;
+        auto flush_f16 = [&]() {
+            if (n_f16 >= 2) {
+                strata::kernels::launch_mix_lora_batch_2d_f16(
+                    f16_slots, n_f16, d_in, d_out, T, N_out, K_in, st);
+            } else if (n_f16 == 1) {
+                const auto& s0 = f16_slots[0];
+                strata::kernels::mix_dense_lora_add_f16_f32(
+                    s0.A_f16, s0.B_f16, d_in, d_z_buf, d_out, T, N_out, s0.rank, K_in, s0.eff_scale, st);
             }
-            layer_loras.clear();
-            lora_rank = 0;
-            lora_eff_scale = 0.0f;
-            layer_lora_scale = 0.0f;
-            has_layer_lora = false;
-            lora_mib = 0.0;
+            n_f16 = 0;
         };
+        strata::kernels::StrataMixLoraQ8SlotArg q8_slots[strata::kernels::kMixLoraBatchMaxSlots];
+        int n_q8 = 0;
+        auto flush_q8 = [&]() {
+            if (n_q8 >= 2) {
+                strata::kernels::launch_mix_lora_batch_2d_q8_0(
+                    q8_slots, n_q8, d_in, d_out, T, N_out, K_in, st);
+            } else if (n_q8 == 1) {
+                const auto& s0 = q8_slots[0];
+                strata::kernels::mix_dense_lora_add_q8_0_f32(
+                    static_cast<const uint8_t*>(s0.A_q8), static_cast<const uint8_t*>(s0.B_q8),
+                    d_in, d_z_buf, d_out, T, N_out, s0.rank, K_in, s0.eff_scale, st);
+            }
+            n_q8 = 0;
+        };
+        for (const auto& p : list) {
+            if (p.scale == 0.0f || p.rank <= 0) continue;
+            if (p.is_q8_0) {
+                if (!p.A_q8 || !p.B_q8) continue;
+                if (n_q8 == strata::kernels::kMixLoraBatchMaxSlots) flush_q8();
+                q8_slots[n_q8++] = strata::kernels::StrataMixLoraQ8SlotArg{p.A_q8, p.B_q8, p.rank, p.scale, 0};
+            } else {
+                if (!p.A || !p.B) continue;
+                if (n_f16 == strata::kernels::kMixLoraBatchMaxSlots) flush_f16();
+                f16_slots[n_f16++] = strata::kernels::StrataMixLoraSlotArg{p.A, p.B, p.rank, p.scale, 0};
+            }
+        }
+        flush_q8();
+        flush_f16();
+    }
+
+    void apply_gdn_qkv_z_lora(const LayerLoraGpu& layer, const float* d_in,
+                              float* d_z_buf, float* d_out_qkv, float* d_out_z,
+                              int T, int N_qkv, int N_z, int K_in, hipStream_t st) const {
+        if (layer.shared_a_pair) {
+            for (size_t i = 0; i < layer.gdn_qkv.size(); ++i) {
+                const auto& q = layer.gdn_qkv[i];
+                const auto& z = layer.gdn_z[i];
+                if ((q.scale == 0.0f && z.scale == 0.0f) || q.rank <= 0) continue;
+                if (q.is_q8_0) {
+                    if (!q.A_q8 || !q.B_q8 || !z.B_q8) continue;
+                    if (q.scale != 0.0f && z.scale != 0.0f) {
+                        strata::kernels::mix_dense_lora_pair_shared_a_add_q8_0_f32(
+                            q.A_q8, q.B_q8, z.B_q8, d_in, d_z_buf, d_out_qkv, d_out_z,
+                            T, N_qkv, N_z, q.rank, K_in, q.scale, z.scale, st);
+                    } else if (q.scale != 0.0f) {
+                        strata::kernels::mix_dense_lora_add_q8_0_f32(
+                            q.A_q8, q.B_q8, d_in, d_z_buf, d_out_qkv, T, N_qkv, q.rank, K_in, q.scale, st);
+                    } else {
+                        strata::kernels::mix_dense_lora_add_q8_0_f32(
+                            z.A_q8, z.B_q8, d_in, d_z_buf, d_out_z, T, N_z, z.rank, K_in, z.scale, st);
+                    }
+                } else {
+                    if (!q.A || !q.B || !z.B) continue;
+                    if (q.scale != 0.0f && z.scale != 0.0f) {
+                        strata::kernels::mix_dense_lora_pair_shared_a_add_f16_f32(
+                            q.A, q.B, z.B, d_in, d_z_buf, d_out_qkv, d_out_z,
+                            T, N_qkv, N_z, q.rank, K_in, q.scale, z.scale, st);
+                    } else if (q.scale != 0.0f) {
+                        strata::kernels::mix_dense_lora_add_f16_f32(
+                            q.A, q.B, d_in, d_z_buf, d_out_qkv, T, N_qkv, q.rank, K_in, q.scale, st);
+                    } else {
+                        strata::kernels::mix_dense_lora_add_f16_f32(
+                            z.A, z.B, d_in, d_z_buf, d_out_z, T, N_z, z.rank, K_in, z.scale, st);
+                    }
+                }
+            }
+            return;
+        }
+        apply_dense_lora_list(layer.gdn_qkv, d_in, d_z_buf, d_out_qkv, T, N_qkv, K_in, st);
+        apply_dense_lora_list(layer.gdn_z, d_in, d_z_buf, d_out_z, T, N_z, K_in, st);
+    }
+
+    void apply_moe_gate_up_lora(const LayerLoraGpu& layer, const float* d_in_x,
+                                const int32_t* d_ids, float* d_gu_buf,
+                                int T, int top_k, hipStream_t st) const {
+        auto run_gu_list = [&](const std::vector<DenseLoraGpu>& list, bool is_up) {
+            strata::kernels::StrataMixLoraQ8SlotArg q8_slots[strata::kernels::kMixLoraBatchMaxSlots];
+            int n_q8 = 0;
+            auto flush_q8 = [&]() {
+                if (n_q8 >= 2) {
+                    strata::kernels::launch_mix_lora_batch_3d_moe_q8_0(
+                        q8_slots, n_q8, d_in_x, d_ids, d_gu_buf,
+                        T, top_k, kIMoe, kD, st,
+                        /*broadcast_x=*/true, /*y_stride=*/2 * kIMoe,
+                        /*y_col_offset=*/is_up ? kIMoe : 0);
+                } else if (n_q8 == 1) {
+                    const auto& s0 = q8_slots[0];
+                    strata::kernels::mix_moe_lora_gate_up_add_q8_0_f32(
+                        static_cast<const uint8_t*>(s0.A_q8), static_cast<const uint8_t*>(s0.B_q8),
+                        d_in_x, d_ids, d_gu_buf,
+                        T, top_k, kIMoe, kD, s0.rank, s0.eff_scale, is_up, st);
+                }
+                n_q8 = 0;
+            };
+            for (const auto& mp : list) {
+                if (mp.scale == 0.0f || mp.rank < 1 || mp.rank > 64) continue;
+                if (mp.is_q8_0) {
+                    if (!mp.A_q8 || !mp.B_q8) continue;
+                    if (n_q8 == strata::kernels::kMixLoraBatchMaxSlots) flush_q8();
+                    q8_slots[n_q8++] = strata::kernels::StrataMixLoraQ8SlotArg{
+                        mp.A_q8, mp.B_q8, mp.rank, mp.scale, mp.n_exp};
+                } else {
+                    if (!mp.A || !mp.B) continue;
+                    strata::kernels::mix_moe_lora_gate_up_add_f16_f32(
+                        mp.A, mp.B, d_in_x, d_ids, d_gu_buf,
+                        T, top_k, kIMoe, kD, mp.rank, mp.scale, is_up, st);
+                }
+            }
+            flush_q8();
+        };
+        run_gu_list(layer.moe_gate, /*is_up=*/false);
+        run_gu_list(layer.moe_up, /*is_up=*/true);
+    }
+
+    void apply_moe_down_lora(const LayerLoraGpu& layer, const float* d_gu_buf,
+                             const int32_t* d_ids, float* d_dn_buf,
+                             int T, int top_k, hipStream_t st) const {
+        for (const auto& mp : layer.moe_down) {
+            if (mp.scale == 0.0f || mp.rank < 1 || mp.rank > 64) continue;
+            if (mp.is_q8_0) {
+                if (!mp.A_q8 || !mp.B_q8) continue;
+                strata::kernels::mix_moe_lora_down_general_add_q8_0_f32(
+                    static_cast<const uint8_t*>(mp.A_q8), static_cast<const uint8_t*>(mp.B_q8),
+                    d_gu_buf, d_ids, d_dn_buf,
+                    T, top_k, kIMoe, kD, mp.rank, mp.scale, st);
+            } else {
+                if (!mp.A || !mp.B) continue;
+                strata::kernels::mix_moe_lora_down_general_add_f16_f32(
+                    mp.A, mp.B, d_gu_buf, d_ids, d_dn_buf,
+                    T, top_k, kIMoe, kD, mp.rank, mp.scale, st);
+            }
+        }
+    }
+
+    bool load_lora(const std::string& lhl_path, float user_scale, std::string& err) {
+        const int adapter_id = loaded_lora_count;
+        size_t added_bytes = 0;
+        auto upload_u16 = [&](const std::vector<uint16_t>& v, const char* tag) -> uint16_t* {
+            if (v.empty()) return nullptr;
+            uint16_t* dst = nullptr;
+            const size_t nb = v.size() * sizeof(uint16_t);
+            check_hip(hipMalloc(&dst, nb), tag);
+            check_hip(hipMemcpy(dst, v.data(), nb, hipMemcpyHostToDevice), tag);
+            lora_gpu_allocs.push_back(dst);
+            added_bytes += nb;
+            return dst;
+        };
+        auto upload_u8 = [&](const std::vector<uint8_t>& v, const char* tag) -> uint8_t* {
+            if (v.empty()) return nullptr;
+            uint8_t* dst = nullptr;
+            const size_t nb = v.size();
+            check_hip(hipMalloc(&dst, nb), tag);
+            check_hip(hipMemcpy(dst, v.data(), nb, hipMemcpyHostToDevice), tag);
+            lora_gpu_raw_allocs.push_back(dst);
+            added_bytes += nb;
+            return dst;
+        };
+        auto ensure_lm_head_z = [&](int rank) {
+            if (rank <= lora_z_cap) return;
+            if (d_lora_z) { (void)hipFree(d_lora_z); d_lora_z = nullptr; }
+            const int cap = std::max(64, rank);
+            const size_t z_bytes = static_cast<size_t>(kMaxN) * static_cast<size_t>(cap) * sizeof(float);
+            check_hip(hipMalloc(&d_lora_z, z_bytes), "d_lora_z");
+            lora_z_cap = cap;
+            added_bytes += z_bytes;
+        };
+        auto ensure_layer_z = [&](int rank) {
+            if (rank <= layer_lora_z_cap) return;
+            if (d_layer_lora_z) { (void)hipFree(d_layer_lora_z); d_layer_lora_z = nullptr; }
+            if (d_layer_lora_z2) { (void)hipFree(d_layer_lora_z2); d_layer_lora_z2 = nullptr; }
+            const int cap = std::max(512, rank);
+            const size_t lz_bytes = static_cast<size_t>(kMaxN) * static_cast<size_t>(cap) * sizeof(float);
+            check_hip(hipMalloc(&d_layer_lora_z, lz_bytes), "d_layer_lora_z");
+            check_hip(hipMalloc(&d_layer_lora_z2, lz_bytes), "d_layer_lora_z2");
+            layer_lora_z_cap = cap;
+            added_bytes += 2 * lz_bytes;
+        };
+
         if (strata::mix::GgufLoraHost::is_gguf_file(lhl_path)) {
             strata::mix::GgufLoraHost g;
-            if (!g.load_from_file(lhl_path, kLayers, err)) return false;
-            free_lora_state();
-            size_t total_bytes = 0;
-            auto upload_u16 = [&](const std::vector<uint16_t>& v, uint16_t*& dst, const char* tag) {
-                if (v.empty()) return;
-                const size_t nb = v.size() * sizeof(uint16_t);
-                check_hip(hipMalloc(&dst, nb), tag);
-                check_hip(hipMemcpyAsync(dst, v.data(), nb, hipMemcpyHostToDevice, stream), tag);
-                total_bytes += nb;
-            };
-            auto validate_and_resolve_pair = [&](const strata::mix::GgufLoraPairHost& pair,
-                                                 int exp_k_in, int exp_n_out, int exp_n_exp,
-                                                 std::vector<uint16_t>& a_tmp, std::vector<uint16_t>& b_tmp,
-                                                 const std::vector<uint16_t>*& a_ptr_out,
-                                                 const std::vector<uint16_t>*& b_ptr_out,
-                                                 const char* label) -> bool {
-                a_ptr_out = nullptr;
-                b_ptr_out = nullptr;
-                if (!pair.valid()) return true;
-                if (pair.k_in != exp_k_in || pair.n_out != exp_n_out || pair.n_exp != exp_n_exp) {
-                    err = std::string("gguf lora shape mismatch for ") + label +
-                          ": expected (k_in=" + std::to_string(exp_k_in) +
-                          ", n_out=" + std::to_string(exp_n_out) +
-                          ", n_exp=" + std::to_string(exp_n_exp) + "), got (" +
-                          std::to_string(pair.k_in) + ", " + std::to_string(pair.n_out) +
-                          ", " + std::to_string(pair.n_exp) + ")";
-                    return false;
-                }
-                const size_t slices = static_cast<size_t>(exp_n_exp > 0 ? exp_n_exp : 1);
-                const size_t a_elems = slices * static_cast<size_t>(pair.rank) * static_cast<size_t>(pair.k_in);
-                const size_t b_elems = slices * static_cast<size_t>(pair.n_out) * static_cast<size_t>(pair.rank);
-                if (!pair.a_f16.empty() && !pair.b_f16.empty()) {
-                    if (pair.a_f16.size() != a_elems || pair.b_f16.size() != b_elems) {
-                        err = std::string("gguf lora FP16 tensor size mismatch for ") + label;
-                        return false;
-                    }
-                    a_ptr_out = &pair.a_f16;
-                    b_ptr_out = &pair.b_f16;
-                    return true;
-                }
-                if (pair.is_q8_0 && !pair.a_q8.empty() && !pair.b_q8.empty()) {
-                    if ((a_elems % 32u) != 0u || (b_elems % 32u) != 0u ||
-                        pair.a_q8.size() != (a_elems / 32u) * 34u ||
-                        pair.b_q8.size() != (b_elems / 32u) * 34u) {
-                        err = std::string("gguf lora Q8_0 tensor byte size mismatch for ") + label;
-                        return false;
-                    }
-                    strata::mix::GgufLoraPairHost::dequant_q8_0_to_f16(pair.a_q8, a_elems, a_tmp);
-                    strata::mix::GgufLoraPairHost::dequant_q8_0_to_f16(pair.b_q8, b_elems, b_tmp);
-                    a_ptr_out = &a_tmp;
-                    b_ptr_out = &b_tmp;
-                    return true;
-                }
-                err = std::string("gguf lora missing payload for ") + label;
-                return false;
-            };
-            std::vector<uint16_t> tmp_a, tmp_b;
-            const std::vector<uint16_t>* a_vec = nullptr;
-            const std::vector<uint16_t>* b_vec = nullptr;
-            if (!validate_and_resolve_pair(g.lm_head, kD, kV, 0, tmp_a, tmp_b, a_vec, b_vec, "lm_head")) {
-                free_lora_state();
-                return false;
+            if (!g.load_from_file(lhl_path, kLayers, err, user_scale, /*preserve_q8_0=*/true)) return false;
+            if (const char* env_layer_scales = std::getenv("STRATA_MIX_LORA_LAYER_SCALES");
+                env_layer_scales && env_layer_scales[0] != '\0') {
+                g.apply_layer_scale_spec(env_layer_scales);
             }
-            if (a_vec != nullptr && b_vec != nullptr) {
-                upload_u16(*a_vec, d_lora_A, "gguf lm_head A");
-                upload_u16(*b_vec, d_lora_B, "gguf lm_head B");
-                const size_t z_bytes = static_cast<size_t>(kMaxN) * g.lm_head.rank * sizeof(float);
-                check_hip(hipMalloc(&d_lora_z, z_bytes), "gguf lm_head z");
-                total_bytes += z_bytes;
-                lora_rank = g.lm_head.rank;
-                lora_eff_scale = (g.alpha_default > 0.0f) ? (user_scale * g.alpha_default / static_cast<float>(g.lm_head.rank)) : user_scale;
+            int adapter_max_rank = g.lm_head.valid() ? g.lm_head.rank : 0;
+            for (const auto& gl : g.layers) {
+                for (const auto* p : {&gl.attn_q, &gl.attn_k, &gl.attn_v, &gl.gdn_qkv, &gl.gdn_z, &gl.attn_out,
+                                      &gl.sh_gate, &gl.sh_up, &gl.sh_down, &gl.moe_gate, &gl.moe_up, &gl.moe_down}) {
+                    if (p->valid()) adapter_max_rank = std::max(adapter_max_rank, p->rank);
+                }
             }
-            layer_loras.assign(static_cast<size_t>(kLayers), LayerLoraGpu{});
+            const int adapter_tensors = g.loaded_pair_count * 2;
+            if (layer_loras.empty()) layer_loras.resize(static_cast<size_t>(kLayers));
+            int lm_r = 0;
+            if (g.lm_head.valid()) {
+                DenseLoraGpu entry;
+                if (g.lm_head.is_q8_0 && (g.lm_head.a_f16.empty() || g.lm_head.b_f16.empty())) {
+                    std::vector<uint16_t> a_f16, b_f16;
+                    strata::mix::GgufLoraPairHost::dequant_q8_0_to_f16(
+                        g.lm_head.a_q8, static_cast<size_t>(g.lm_head.rank) * static_cast<size_t>(g.lm_head.k_in), a_f16);
+                    strata::mix::GgufLoraPairHost::dequant_q8_0_to_f16(
+                        g.lm_head.b_q8, static_cast<size_t>(g.lm_head.n_out) * static_cast<size_t>(g.lm_head.rank), b_f16);
+                    entry.A = upload_u16(a_f16, "gguf lm_head A");
+                    entry.B = upload_u16(b_f16, "gguf lm_head B");
+                } else {
+                    entry.A = upload_u16(g.lm_head.a_f16, "gguf lm_head A");
+                    entry.B = upload_u16(g.lm_head.b_f16, "gguf lm_head B");
+                }
+                entry.rank = g.lm_head.rank;
+                entry.scale = g.lm_head.eff_scale;
+                entry.base_ratio = strata::mix::GgufLoraHost::compute_effective_scale(g.lm_head.alpha, entry.rank, 1.0f);
+                entry.adapter_id = adapter_id;
+                ensure_lm_head_z(entry.rank);
+                lm_head_loras.push_back(entry);
+                if (!d_lora_A) {
+                    d_lora_A = entry.A;
+                    d_lora_B = entry.B;
+                    lora_rank = entry.rank;
+                    lora_eff_scale = entry.scale;
+                }
+                lm_r = entry.rank;
+                max_lora_rank = std::max(max_lora_rank, entry.rank);
+            }
+
+            int n_q8_pairs = 0, n_f16_pairs = 0;
+            auto append_pair = [&](int il, const strata::mix::GgufLoraPairHost& src,
+                                   std::vector<DenseLoraGpu>& dst, const char* tag) -> bool {
+                if (!src.valid()) return false;
+                const float eff_scale = src.eff_scale * g.get_layer_scale(il);
+                if (eff_scale == 0.0f) return false;
+                DenseLoraGpu entry;
+                entry.is_q8_0 = src.is_q8_0;
+                entry.n_exp = src.n_exp;
+                if (src.is_q8_0) {
+                    entry.A_q8 = upload_u8(src.a_q8, tag);
+                    entry.B_q8 = upload_u8(src.b_q8, tag);
+                    ++n_q8_pairs;
+                } else {
+                    entry.A = upload_u16(src.a_f16, tag);
+                    entry.B = upload_u16(src.b_f16, tag);
+                    ++n_f16_pairs;
+                }
+                entry.rank = src.rank;
+                entry.scale = eff_scale;
+                entry.base_ratio = strata::mix::GgufLoraHost::compute_effective_scale(src.alpha, entry.rank, 1.0f);
+                entry.adapter_id = adapter_id;
+                dst.push_back(entry);
+                max_lora_rank = std::max(max_lora_rank, entry.rank);
+                return true;
+            };
+
             int n_active_layers = 0;
-            int max_layer_rank = 512;
             for (int il = 0; il < kLayers; ++il) {
+                const float layer_scale = g.get_layer_scale(il);
+                if (layer_scale == 0.0f) continue;
                 const auto& src = g.layers[il];
                 auto& dst = layer_loras[il];
                 bool any = false;
-                if (!validate_and_resolve_pair(src.attn_out, 4096, kD, 0, tmp_a, tmp_b, a_vec, b_vec, "attn_out")) {
-                    free_lora_state();
-                    return false;
-                }
-                if (a_vec != nullptr && b_vec != nullptr) {
-                    upload_u16(*a_vec, dst.attn_A, "gguf attn A");
-                    upload_u16(*b_vec, dst.attn_B, "gguf attn B");
-                    dst.attn_r = src.attn_out.rank;
-                    max_layer_rank = std::max(max_layer_rank, dst.attn_r);
+                any |= append_pair(il, src.attn_q, dst.attn_q, "gguf attn_q");
+                any |= append_pair(il, src.attn_k, dst.attn_k, "gguf attn_k");
+                any |= append_pair(il, src.attn_v, dst.attn_v, "gguf attn_v");
+                const float qkv_eff = src.gdn_qkv.eff_scale * layer_scale;
+                const float z_eff = src.gdn_z.eff_scale * layer_scale;
+                const bool both_valid = src.gdn_qkv.valid() && src.gdn_z.valid() && qkv_eff != 0.0f && z_eff != 0.0f &&
+                                        (src.gdn_qkv.is_q8_0 == src.gdn_z.is_q8_0);
+                if (both_valid && ((src.gdn_qkv.is_q8_0 && src.gdn_qkv.a_q8 == src.gdn_z.a_q8) ||
+                                   (!src.gdn_qkv.is_q8_0 && src.gdn_qkv.a_f16 == src.gdn_z.a_f16))) {
+                    DenseLoraGpu qkv_e, z_e;
+                    qkv_e.is_q8_0 = z_e.is_q8_0 = src.gdn_qkv.is_q8_0;
+                    if (src.gdn_qkv.is_q8_0) {
+                        uint8_t* shared_A_q8 = upload_u8(src.gdn_qkv.a_q8, "gguf gdn_qkv_gate A_q8");
+                        qkv_e.A_q8 = z_e.A_q8 = shared_A_q8;
+                        qkv_e.B_q8 = upload_u8(src.gdn_qkv.b_q8, "gguf gdn_qkv B_q8");
+                        z_e.B_q8 = upload_u8(src.gdn_z.b_q8, "gguf gdn_z B_q8");
+                        n_q8_pairs += 2;
+                    } else {
+                        uint16_t* shared_A = upload_u16(src.gdn_qkv.a_f16, "gguf gdn_qkv_gate A");
+                        qkv_e.A = z_e.A = shared_A;
+                        qkv_e.B = upload_u16(src.gdn_qkv.b_f16, "gguf gdn_qkv B");
+                        z_e.B = upload_u16(src.gdn_z.b_f16, "gguf gdn_z B");
+                        n_f16_pairs += 2;
+                    }
+                    qkv_e.rank = src.gdn_qkv.rank;
+                    qkv_e.scale = qkv_eff;
+                    qkv_e.base_ratio = strata::mix::GgufLoraHost::compute_effective_scale(src.gdn_qkv.alpha, src.gdn_qkv.rank, 1.0f);
+                    qkv_e.adapter_id = adapter_id;
+                    z_e.rank = src.gdn_z.rank;
+                    z_e.scale = z_eff;
+                    z_e.base_ratio = strata::mix::GgufLoraHost::compute_effective_scale(src.gdn_z.alpha, src.gdn_z.rank, 1.0f);
+                    z_e.adapter_id = adapter_id;
+                    dst.gdn_qkv.push_back(qkv_e);
+                    dst.gdn_z.push_back(z_e);
+                    max_lora_rank = std::max(max_lora_rank, std::max(qkv_e.rank, z_e.rank));
                     any = true;
+                } else {
+                    any |= append_pair(il, src.gdn_qkv, dst.gdn_qkv, "gguf gdn_qkv");
+                    any |= append_pair(il, src.gdn_z, dst.gdn_z, "gguf gdn_z");
                 }
-                if (!validate_and_resolve_pair(src.sh_down, kIShared, kD, 0, tmp_a, tmp_b, a_vec, b_vec, "sh_down")) {
-                    free_lora_state();
-                    return false;
+                dst.shared_a_pair = (!dst.gdn_qkv.empty() && dst.gdn_qkv.size() == dst.gdn_z.size());
+                if (dst.shared_a_pair) {
+                    for (size_t i = 0; i < dst.gdn_qkv.size(); ++i) {
+                        const auto& q = dst.gdn_qkv[i];
+                        const auto& z = dst.gdn_z[i];
+                        const bool same_a = (q.is_q8_0 == z.is_q8_0) &&
+                                            (q.is_q8_0 ? (q.A_q8 != nullptr && q.A_q8 == z.A_q8)
+                                                       : (q.A != nullptr && q.A == z.A));
+                        if (!same_a || q.rank != z.rank) { dst.shared_a_pair = false; break; }
+                    }
                 }
-                if (a_vec != nullptr && b_vec != nullptr) {
-                    upload_u16(*a_vec, dst.sh_A, "gguf sh A");
-                    upload_u16(*b_vec, dst.sh_B, "gguf sh B");
-                    dst.sh_r = src.sh_down.rank;
-                    max_layer_rank = std::max(max_layer_rank, dst.sh_r);
-                    any = true;
-                }
-                if (!validate_and_resolve_pair(src.moe_down, kIMoe, kD, kNExp, tmp_a, tmp_b, a_vec, b_vec, "moe_down")) {
-                    free_lora_state();
-                    return false;
-                }
-                if (a_vec != nullptr && b_vec != nullptr) {
-                    upload_u16(*a_vec, dst.moe_A, "gguf moe A");
-                    upload_u16(*b_vec, dst.moe_B, "gguf moe B");
-                    dst.moe_r = src.moe_down.rank;
-                    max_layer_rank = std::max(max_layer_rank, dst.moe_r);
-                    any = true;
-                }
+                any |= append_pair(il, src.attn_out, dst.attn_out, "gguf attn_out");
+                any |= append_pair(il, src.sh_gate, dst.sh_gate, "gguf sh_gate");
+                any |= append_pair(il, src.sh_up, dst.sh_up, "gguf sh_up");
+                any |= append_pair(il, src.sh_down, dst.sh_down, "gguf sh_down");
+                any |= append_pair(il, src.moe_gate, dst.moe_gate, "gguf moe_gate");
+                any |= append_pair(il, src.moe_up, dst.moe_up, "gguf moe_up");
+                any |= append_pair(il, src.moe_down, dst.moe_down, "gguf moe_down");
                 if (any) ++n_active_layers;
             }
             if (n_active_layers > 0) {
-                const size_t lz_bytes = static_cast<size_t>(kMaxN) * static_cast<size_t>(max_layer_rank) * sizeof(float);
-                check_hip(hipMalloc(&d_layer_lora_z, lz_bytes), "d_layer_lora_z");
-                check_hip(hipMalloc(&d_layer_lora_z2, lz_bytes), "d_layer_lora_z2");
-                total_bytes += 2 * lz_bytes;
-                layer_lora_scale = user_scale;
+                ensure_layer_z(max_lora_rank);
                 has_layer_lora = true;
             }
-            check_hip(hipStreamSynchronize(stream), "gguf lora h2d sync");
+            loaded_loras.push_back({lhl_path, user_scale, adapter_max_rank, adapter_tensors});
+            ++loaded_lora_count;
+            const double this_mib = static_cast<double>(added_bytes) / 1048576.0;
+            lora_mib += this_mib;
+            const char* dtype_label = (n_q8_pairs > 0 && n_f16_pairs == 0) ? "Q8_0"
+                                      : (n_q8_pairs > 0 ? "Q8_0+FP16" : "FP16");
+            std::fprintf(stderr,
+                         "GGUF LORA LOADED [%d]: %s (pairs=%d, split_qkv_gate=%d, layers=%d, lm_head_r=%d, alpha=%.2f, scale=%.3f, +%.2f MiB %s VRAM)\n",
+                         loaded_lora_count, lhl_path.c_str(), g.loaded_pair_count, g.split_fused_count,
+                         n_active_layers, lm_r, g.alpha_default, user_scale, this_mib, dtype_label);
+            if (!g.skipped_tensors.empty()) {
+                std::fprintf(stderr, "  [warn] skipped %zu unsupported tensors (first: %s)\n",
+                             g.skipped_tensors.size(), g.skipped_tensors.front().c_str());
+            }
             invalidate_graphs();
-            universal_graph_buckets.invalidate(stream);
-            lora_mib = static_cast<double>(total_bytes) / 1048576.0;
-            std::fprintf(stderr, "GGUF LORA LOADED: %s (layers=%d, lm_head_r=%d, %.2f MiB FP16 VRAM, scale=%.3f)\n",
-                         lhl_path.c_str(), n_active_layers, lora_rank, lora_mib, user_scale);
             return true;
         }
         strata::kernels::lm_head_lora::LmHeadLora lora;
@@ -504,35 +701,98 @@
             err = "lhl rank out of supported GPU range (1..64): " + std::to_string(lora.rank);
             return false;
         }
+        if (user_scale == 0.0f) {
+            loaded_loras.push_back({lhl_path, user_scale, static_cast<int>(lora.rank), 2});
+            ++loaded_lora_count;
+            return true;
+        }
         std::vector<uint16_t> a_f16, b_f16;
-        const uint16_t* a_ptr = nullptr;
-        const uint16_t* b_ptr = nullptr;
         if (lora.dtype == strata::kernels::lm_head_lora::LhlDtype::F16) {
-            a_ptr = lora.a_f16.data();
-            b_ptr = lora.b_f16.data();
+            a_f16 = std::move(lora.a_f16);
+            b_f16 = std::move(lora.b_f16);
         } else {
             a_f16.resize(lora.a_f32.size());
             b_f16.resize(lora.b_f32.size());
             for (size_t i = 0; i < lora.a_f32.size(); ++i) a_f16[i] = strata::kernels::lm_head_lora::f16_bits_from_f32(lora.a_f32[i]);
             for (size_t i = 0; i < lora.b_f32.size(); ++i) b_f16[i] = strata::kernels::lm_head_lora::f16_bits_from_f32(lora.b_f32[i]);
-            a_ptr = a_f16.data();
-            b_ptr = b_f16.data();
         }
-        free_lora_state();
-        const size_t a_bytes = static_cast<size_t>(lora.rank) * kD * sizeof(uint16_t);
-        const size_t b_bytes = static_cast<size_t>(kV) * lora.rank * sizeof(uint16_t);
-        const size_t z_bytes = static_cast<size_t>(kMaxN) * lora.rank * sizeof(float);
-        check_hip(hipMalloc(&d_lora_A, a_bytes), "d_lora_A");
-        check_hip(hipMalloc(&d_lora_B, b_bytes), "d_lora_B");
-        check_hip(hipMalloc(&d_lora_z, z_bytes), "d_lora_z");
-        check_hip(hipMemcpyAsync(d_lora_A, a_ptr, a_bytes, hipMemcpyHostToDevice, stream), "lora A h2d");
-        check_hip(hipMemcpyAsync(d_lora_B, b_ptr, b_bytes, hipMemcpyHostToDevice, stream), "lora B h2d");
-        check_hip(hipStreamSynchronize(stream), "lora h2d sync");
+        DenseLoraGpu entry;
+        entry.A = upload_u16(a_f16, "lhl d_lora_A");
+        entry.B = upload_u16(b_f16, "lhl d_lora_B");
+        entry.rank = static_cast<int>(lora.rank);
+        entry.base_ratio = lora.effective_scale(1.0f);
+        entry.scale = entry.base_ratio * user_scale;
+        entry.adapter_id = adapter_id;
+        ensure_lm_head_z(entry.rank);
+        lm_head_loras.push_back(entry);
+        if (!d_lora_A) {
+            d_lora_A = entry.A;
+            d_lora_B = entry.B;
+            lora_rank = entry.rank;
+            lora_eff_scale = entry.scale;
+        }
+        max_lora_rank = std::max(max_lora_rank, entry.rank);
+        loaded_loras.push_back({lhl_path, user_scale, entry.rank, 2});
+        ++loaded_lora_count;
+        lora_mib += static_cast<double>(added_bytes) / 1048576.0;
         invalidate_graphs();
-        universal_graph_buckets.invalidate(stream);
-        lora_rank = static_cast<int>(lora.rank);
-        lora_eff_scale = lora.effective_scale(user_scale);
-        lora_mib = static_cast<double>(a_bytes + b_bytes + z_bytes) / 1048576.0;
         return true;
     }
 
+    bool set_lora_scale(int adapter_id, float new_user_scale) {
+        if (adapter_id < 0 || adapter_id >= loaded_lora_count || !std::isfinite(new_user_scale)) return false;
+        if (static_cast<size_t>(adapter_id) < loaded_loras.size()) {
+            loaded_loras[static_cast<size_t>(adapter_id)].scale = new_user_scale;
+        }
+        auto update_vec = [&](std::vector<DenseLoraGpu>& v) {
+            for (auto& e : v) {
+                if (e.adapter_id == adapter_id) e.scale = e.base_ratio * new_user_scale;
+            }
+        };
+        update_vec(lm_head_loras);
+        for (const auto& lp : lm_head_loras) {
+            if (lp.A == d_lora_A) { lora_eff_scale = lp.scale; break; }
+        }
+        for (auto& L : layer_loras) L.for_each_vec(update_vec);
+        invalidate_graphs();
+        return true;
+    }
+
+    bool set_lora_layer_mask(int adapter_id, int start_layer, int end_layer, float new_user_scale) {
+        if (adapter_id < 0 || adapter_id >= loaded_lora_count || !std::isfinite(new_user_scale)) return false;
+        if (start_layer < 0 || end_layer < start_layer || end_layer >= kLayers) return false;
+        auto update_vec = [&](std::vector<DenseLoraGpu>& v) {
+            for (auto& e : v) {
+                if (e.adapter_id == adapter_id) e.scale = e.base_ratio * new_user_scale;
+            }
+        };
+        if (!layer_loras.empty()) {
+            const int hi = std::min(end_layer, static_cast<int>(layer_loras.size()) - 1);
+            for (int il = start_layer; il <= hi; ++il) {
+                layer_loras[static_cast<size_t>(il)].for_each_vec(update_vec);
+            }
+        }
+        invalidate_graphs();
+        return true;
+    }
+
+    int active_lora_count() const {
+        if (loaded_lora_count <= 0) return 0;
+        std::vector<uint8_t> active(static_cast<size_t>(loaded_lora_count), 0);
+        auto scan_vec = [&](const std::vector<DenseLoraGpu>& v) {
+            for (const auto& e : v) {
+                if (e.scale == 0.0f || e.rank <= 0) continue;
+                if (!(e.is_q8_0 ? (e.A_q8 && e.B_q8) : (e.A && e.B))) continue;
+                if (e.adapter_id >= 0 && e.adapter_id < loaded_lora_count) {
+                    active[static_cast<size_t>(e.adapter_id)] = 1;
+                }
+            }
+        };
+        scan_vec(lm_head_loras);
+        for (const auto& L : layer_loras) L.for_each_vec(scan_vec);
+        int n_active = 0;
+        for (uint8_t flag : active) {
+            if (flag) ++n_active;
+        }
+        return n_active;
+    }

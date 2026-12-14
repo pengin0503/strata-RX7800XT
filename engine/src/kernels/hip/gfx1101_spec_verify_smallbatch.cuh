@@ -583,9 +583,9 @@ verify_mmvq_q80_w32_kernel(const uint8_t* __restrict__ W, std::size_t row_bytes,
                 const int w0 = ld_u16_pair_as_i32(blk->qs, iqs + 0);
                 const int w1 = ld_u16_pair_as_i32(blk->qs, iqs + 1);
                 const float dw = __half2float(blk->d);
-#pragma unroll
                 const int c0 = (iqs + 0) ^ (b_local >> 2);
                 const int c1 = (iqs + 1) ^ (b_local >> 2);
+#pragma unroll
                 for (int t = 0; t < N_TOK; ++t) {
                     int sumi = w32_dp4a(w0, sx_qs[t][b_local][c0], 0);
                     sumi     = w32_dp4a(w1, sx_qs[t][b_local][c1], sumi);
@@ -654,9 +654,9 @@ verify_mmvq_s8k_packed_w32_kernel(const int8_t* __restrict__ q, const float* __r
             const int* wp   = reinterpret_cast<const int*>(
                 q + static_cast<std::size_t>(r) * n_in + sb * 256 + q8_b * 32) + sub;
             const int w0 = wp[0], w1 = wp[1];
-#pragma unroll
             const int c0 = (sub + 0) ^ (q8_b >> 2);
             const int c1 = (sub + 1) ^ (q8_b >> 2);
+#pragma unroll
             for (int t = 0; t < N_TOK; ++t) {
                 int sumi = w32_dp4a(w0, sx_qs[t][q8_b][c0], 0);
                 sumi     = w32_dp4a(w1, sx_qs[t][q8_b][c1], sumi);
@@ -739,9 +739,9 @@ verify_mmvq_s4k_strata_w32_kernel(const uint8_t* __restrict__ W,
             int w0, w1;
             __builtin_memcpy(&w0, wq + 0, 4);
             __builtin_memcpy(&w1, wq + 4, 4);
-#pragma unroll
             const int c0 = (sub + 0) ^ (q8_b >> 2);
             const int c1 = (sub + 1) ^ (q8_b >> 2);
+#pragma unroll
             for (int t = 0; t < N_TOK; ++t) {
                 int sumi = w32_dp4a(w0, sx_qs[t][q8_b][c0], 0);
                 sumi     = w32_dp4a(w1, sx_qs[t][q8_b][c1], sumi);

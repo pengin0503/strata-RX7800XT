@@ -3,6 +3,7 @@
 // Unified runtime switchboard and minimal engine hook for PR #18 / PR #19.
 // Default STRATA_PR18_PACK is off (Delta-KLD = 0.0); individual env vars override pack presets.
 
+#include "strata/core/sota_common_primitives.hpp"
 #include "strata/core/cold_dynamic_topk.hpp"
 #include "strata/core/mixed_cold_quant_planner.hpp"
 #include "strata/core/elastic_vram_rebalancer.hpp"
@@ -17,8 +18,10 @@
 #include "strata/common/rx7800xt_os_mem_guard.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cinttypes>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstdint>
@@ -26,6 +29,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace strata::core {
@@ -48,14 +52,10 @@ enum class Pr18PackMode : std::uint8_t {
 
 inline const char* pr18_pack_mode_name(Pr18PackMode mode) noexcept {
     switch (mode) {
-        case Pr18PackMode::Off:
-            return "off";
-        case Pr18PackMode::ZeroKld:
-            return "zero_kld";
-        case Pr18PackMode::Gold:
-            return "gold";
-        case Pr18PackMode::Silver:
-            return "silver";
+        case Pr18PackMode::Off:     return "off";
+        case Pr18PackMode::ZeroKld: return "zero_kld";
+        case Pr18PackMode::Gold:    return "gold";
+        case Pr18PackMode::Silver:  return "silver";
     }
     return "off";
 }
@@ -66,9 +66,7 @@ inline bool apply_env_flag_override(const char* env_name,
                                     bool base_value,
                                     bool& override_applied) noexcept {
     const char* raw = strata::common::default_env_lookup(env_name);
-    if (raw == nullptr || raw[0] == '\0') {
-        return base_value;
-    }
+    if (raw == nullptr || raw[0] == '\0') return base_value;
     if (strata::common::is_exact_one(raw)) {
         override_applied = true;
         return true;
@@ -83,19 +81,12 @@ inline bool apply_env_flag_override(const char* env_name,
 }  // namespace detail
 
 inline Pr18PackMode parse_pr18_pack_mode(const char* raw) noexcept {
-    if (raw == nullptr || raw[0] == '\0' ||
-        strata::common::detail::ascii_iequals(raw, "off")) {
+    if (raw == nullptr || raw[0] == '\0' || sota_common::ascii_iequals(raw, "off")) {
         return Pr18PackMode::Off;
     }
-    if (strata::common::detail::ascii_iequals(raw, "zero_kld")) {
-        return Pr18PackMode::ZeroKld;
-    }
-    if (strata::common::detail::ascii_iequals(raw, "gold")) {
-        return Pr18PackMode::Gold;
-    }
-    if (strata::common::detail::ascii_iequals(raw, "silver")) {
-        return Pr18PackMode::Silver;
-    }
+    if (sota_common::ascii_iequals(raw, "zero_kld")) return Pr18PackMode::ZeroKld;
+    if (sota_common::ascii_iequals(raw, "gold"))     return Pr18PackMode::Gold;
+    if (sota_common::ascii_iequals(raw, "silver"))   return Pr18PackMode::Silver;
     return Pr18PackMode::Off;
 }
 
@@ -135,81 +126,45 @@ struct Pr18SwitchboardFlags {
         Pr18SwitchboardFlags f{};
         f.pack_mode = parse_pr18_pack_mode(strata::common::default_env_lookup(kEnvPr18Pack));
 
-        switch (f.pack_mode) {
-            case Pr18PackMode::Off:
-                break;
+        if (f.pack_mode != Pr18PackMode::Off) {
+            f.rdna3_mall_pin = true;
+            f.online_hotset_tracker = true;
+            f.elastic_vram_rebalance = true;
+            f.dflash2_block_draft = true;
+            f.fused_gdn_gfx1101 = true;
 
-            case Pr18PackMode::ZeroKld:
-                f.rdna3_mall_pin = true;
-                f.online_hotset_tracker = true;
-                f.elastic_vram_rebalance = true;
-                f.cold_dynamic_topk = false;
-                f.mixed_cold_quant = false;
-                f.qwen4_27b_dense_planner = false;
-                f.dflash2_block_draft = true;
-                f.fused_gdn_gfx1101 = true;
-                f.remoe_trustkl_router = false;
-                f.remoe_tier = TrustKlTier::Disabled;
-                f.cold_quant_format = ExpertQuantFormat::Q4_K_Full;
-                f.dense_mode = Qwen427BDenseMode::ZeroKldAsyncPcieStream;
-                f.kld_budget = 0.0;
-                break;
-
-            case Pr18PackMode::Gold:
-                f.rdna3_mall_pin = true;
-                f.online_hotset_tracker = true;
-                f.elastic_vram_rebalance = true;
+            if (f.pack_mode == Pr18PackMode::Gold || f.pack_mode == Pr18PackMode::Silver) {
+                const bool is_silver = (f.pack_mode == Pr18PackMode::Silver);
                 f.cold_dynamic_topk = true;
                 f.mixed_cold_quant = true;
                 f.qwen4_27b_dense_planner = true;
-                f.dflash2_block_draft = true;
-                f.fused_gdn_gfx1101 = true;
                 f.remoe_trustkl_router = true;
-                f.remoe_tier = TrustKlTier::GoldAutoAccept;
-                f.cold_quant_format = ExpertQuantFormat::IQ3_M;
-                f.dense_mode = Qwen427BDenseMode::GoldDynamicMixedVram;
-                f.kld_budget = kFixedBaselineKldGoldCap;
-                break;
-
-            case Pr18PackMode::Silver:
-                f.rdna3_mall_pin = true;
-                f.online_hotset_tracker = true;
-                f.elastic_vram_rebalance = true;
-                f.cold_dynamic_topk = true;
-                f.mixed_cold_quant = true;
-                f.qwen4_27b_dense_planner = true;
-                f.dflash2_block_draft = true;
-                f.fused_gdn_gfx1101 = true;
-                f.remoe_trustkl_router = true;
-                f.remoe_tier = TrustKlTier::SilverAcceptable;
-                f.cold_quant_format = ExpertQuantFormat::IQ3_S;
-                f.dense_mode = Qwen427BDenseMode::SilverDynamicMixedVram;
-                f.kld_budget = kFixedBaselineKldSilverCap;
-                break;
+                f.remoe_tier = is_silver ? TrustKlTier::SilverAcceptable : TrustKlTier::GoldAutoAccept;
+                f.cold_quant_format = is_silver ? ExpertQuantFormat::IQ3_S : ExpertQuantFormat::IQ3_M;
+                f.dense_mode = is_silver ? Qwen427BDenseMode::SilverDynamicMixedVram
+                                         : Qwen427BDenseMode::GoldDynamicMixedVram;
+                f.kld_budget = is_silver ? kFixedBaselineKldSilverCap : kFixedBaselineKldGoldCap;
+            }
         }
 
         // Individual env vars ALWAYS override the pack preset (all 9 flags).
-        f.rdna3_mall_pin = detail::apply_env_flag_override(
-            kEnvRdna3MallPin, f.rdna3_mall_pin, f.any_env_override_applied);
-        f.online_hotset_tracker = detail::apply_env_flag_override(
-            kEnvOnlineHotsetTracker, f.online_hotset_tracker, f.any_env_override_applied);
-        f.elastic_vram_rebalance = detail::apply_env_flag_override(
-            kEnvElasticVramRebalance, f.elastic_vram_rebalance, f.any_env_override_applied);
-        f.cold_dynamic_topk = detail::apply_env_flag_override(
-            kEnvColdDynamicTopK, f.cold_dynamic_topk, f.any_env_override_applied);
-        f.mixed_cold_quant = detail::apply_env_flag_override(
-            kEnvMixedColdQuant, f.mixed_cold_quant, f.any_env_override_applied);
-        f.qwen4_27b_dense_planner = detail::apply_env_flag_override(
-            kEnvQwen427BDensePlanner, f.qwen4_27b_dense_planner, f.any_env_override_applied);
-        f.dflash2_block_draft = detail::apply_env_flag_override(
-            kEnvDFlash2BlockDraft, f.dflash2_block_draft, f.any_env_override_applied);
-        f.fused_gdn_gfx1101 = detail::apply_env_flag_override(
-            kEnvFusedGdnGfx1101, f.fused_gdn_gfx1101, f.any_env_override_applied);
-        f.remoe_trustkl_router = detail::apply_env_flag_override(
-            kEnvRemoeTrustKlRouter, f.remoe_trustkl_router, f.any_env_override_applied);
+        const std::array<std::pair<const char*, bool*>, 9u> overrides = {{
+            {kEnvRdna3MallPin,          &f.rdna3_mall_pin},
+            {kEnvOnlineHotsetTracker,   &f.online_hotset_tracker},
+            {kEnvElasticVramRebalance,  &f.elastic_vram_rebalance},
+            {kEnvColdDynamicTopK,       &f.cold_dynamic_topk},
+            {kEnvMixedColdQuant,        &f.mixed_cold_quant},
+            {kEnvQwen427BDensePlanner,  &f.qwen4_27b_dense_planner},
+            {kEnvDFlash2BlockDraft,     &f.dflash2_block_draft},
+            {kEnvFusedGdnGfx1101,       &f.fused_gdn_gfx1101},
+            {kEnvRemoeTrustKlRouter,    &f.remoe_trustkl_router},
+        }};
+        for (const auto& [env_name, flag_ptr] : overrides) {
+            *flag_ptr = detail::apply_env_flag_override(
+                env_name, *flag_ptr, f.any_env_override_applied);
+        }
 
-        // If mixed cold quant, dense planner, or ReMoE router was manually enabled while
-        // pack_mode was Off/ZeroKld, default safely to Gold-tier (never IQ2).
+        // Manually enabled lossy features default safely to Gold-tier (never IQ2).
         if (f.mixed_cold_quant && f.cold_quant_format == ExpertQuantFormat::Q4_K_Full) {
             f.cold_quant_format = ExpertQuantFormat::IQ3_M;
             f.kld_budget = std::max(f.kld_budget, kFixedBaselineKldGoldCap);
@@ -306,35 +261,18 @@ public:
     const OnlineRouterHotsetTracker& hotset_tracker() const noexcept { return hotset_tracker_; }
     const RemoeTrustKlRouter& remoe_router() const noexcept { return remoe_router_; }
 
-    // Thread-safe atomic telemetry accessors (relaxed ordering; zero-cost on Off fast path).
-    std::uint64_t route_hook_calls() const noexcept {
-        return route_hook_calls_.load(std::memory_order_relaxed);
-    }
-    std::uint64_t route_logits_calls() const noexcept {
-        return route_logits_calls_.load(std::memory_order_relaxed);
-    }
-    std::uint64_t mall_pin_hits() const noexcept {
-        return mall_pin_hits_.load(std::memory_order_relaxed);
-    }
-    std::uint64_t fallback_triggers() const noexcept {
-        return fallback_triggers_.load(std::memory_order_relaxed);
-    }
-    std::uint64_t context_resize_calls() const noexcept {
-        return context_resize_calls_.load(std::memory_order_relaxed);
-    }
-    std::uint64_t model_load_calls() const noexcept {
-        return model_load_calls_.load(std::memory_order_relaxed);
-    }
+    std::uint64_t route_hook_calls() const noexcept     { return route_hook_calls_.load(std::memory_order_relaxed); }
+    std::uint64_t route_logits_calls() const noexcept   { return route_logits_calls_.load(std::memory_order_relaxed); }
+    std::uint64_t mall_pin_hits() const noexcept        { return mall_pin_hits_.load(std::memory_order_relaxed); }
+    std::uint64_t fallback_triggers() const noexcept    { return fallback_triggers_.load(std::memory_order_relaxed); }
+    std::uint64_t context_resize_calls() const noexcept { return context_resize_calls_.load(std::memory_order_relaxed); }
+    std::uint64_t model_load_calls() const noexcept     { return model_load_calls_.load(std::memory_order_relaxed); }
 
     Pr18TelemetrySnapshot telemetry_snapshot() const noexcept {
-        Pr18TelemetrySnapshot snap{};
-        snap.route_hook_calls = route_hook_calls_.load(std::memory_order_relaxed);
-        snap.route_logits_calls = route_logits_calls_.load(std::memory_order_relaxed);
-        snap.mall_pin_hits = mall_pin_hits_.load(std::memory_order_relaxed);
-        snap.fallback_triggers = fallback_triggers_.load(std::memory_order_relaxed);
-        snap.context_resize_calls = context_resize_calls_.load(std::memory_order_relaxed);
-        snap.model_load_calls = model_load_calls_.load(std::memory_order_relaxed);
-        return snap;
+        return Pr18TelemetrySnapshot{
+            route_hook_calls(), route_logits_calls(), mall_pin_hits(),
+            fallback_triggers(), context_resize_calls(), model_load_calls(),
+        };
     }
 
     void reset_telemetry() noexcept {
@@ -347,9 +285,7 @@ public:
     }
 
     void record_fallback_trigger(std::uint64_t count = 1) noexcept {
-        if (count > 0) {
-            fallback_triggers_.fetch_add(count, std::memory_order_relaxed);
-        }
+        if (count > 0) fallback_triggers_.fetch_add(count, std::memory_order_relaxed);
     }
 
     ModelLoadSummary on_model_load(double safe_vram_cap_mib,
@@ -357,7 +293,9 @@ public:
                                    std::uint32_t initial_ctx_tokens) {
         std::lock_guard<std::mutex> lock(state_mutex_);
 
-        safe_vram_cap_mib_ = (safe_vram_cap_mib > 0.0) ? safe_vram_cap_mib : kRx7800XtSafeHipCapMiB;
+        safe_vram_cap_mib_ = (std::isfinite(safe_vram_cap_mib) && safe_vram_cap_mib > 0.0)
+                                 ? safe_vram_cap_mib
+                                 : kRx7800XtSafeHipCapMiB;
         is_qwen4_27b_dense_ = is_qwen4_27b_dense;
         current_ctx_tokens_ = initial_ctx_tokens;
 
@@ -377,7 +315,6 @@ public:
         summary.is_qwen4_27b_dense = is_qwen4_27b_dense_;
         summary.initial_ctx_tokens = initial_ctx_tokens;
 
-        // Zero-overhead fast path when pack == Off and no individual override is enabled.
         if (fast_path_off_) {
             summary.mall_plan = mall_planner_.plan_with_gate(
                 build_default_mall_descriptors(is_qwen4_27b_dense_), false);
@@ -397,7 +334,7 @@ public:
 
         model_load_calls_.fetch_add(1, std::memory_order_relaxed);
 
-        // M1: Plan RDNA3 64 MiB Infinity Cache (MALL) pinning (lossless, Delta-KLD = 0.0).
+        // M1: RDNA3 64 MiB Infinity Cache (MALL) pinning (<= 52 MiB safe cap, Delta-KLD = 0.0).
         summary.mall_plan = mall_planner_.plan_with_gate(
             build_default_mall_descriptors(is_qwen4_27b_dense_), flags_.rdna3_mall_pin);
         if (summary.mall_plan.enabled && summary.mall_plan.pinned_tensor_count > 0) {
@@ -406,29 +343,25 @@ public:
                 std::memory_order_relaxed);
         }
 
-        // L1: Elastic VRAM Rebalancer initial context plan (lossless, Delta-KLD = 0.0).
+        // L1: Elastic VRAM Rebalancer initial context plan.
         summary.elastic_plan = rebalancer_.plan_for_context(initial_ctx_tokens);
 
-        // O1: DFlash-2 Parallel Block-Diffusion Speculative Decoding plan (exact rejection => Delta-KLD = 0.0).
+        // O1: DFlash-2 Parallel Block-Diffusion Speculative Decoding plan (Delta-KLD = 0.0).
         {
+            const bool is_silver = (flags_.pack_mode == Pr18PackMode::Silver);
+            const auto family = is_qwen4_27b_dense_
+                ? (is_silver ? strata::spec::TargetModelFamily::Qwen4_27B_Dense_Silver_IQ3S
+                             : strata::spec::TargetModelFamily::Qwen4_27B_Dense_Gold_IQ3M)
+                : (is_silver ? strata::spec::TargetModelFamily::Qwen4_35B_A3B_MoE_Silver_PR18
+                             : strata::spec::TargetModelFamily::Qwen4_35B_A3B_MoE_Gold_PR18);
             strata::spec::DFlash2PlannerRequest dreq{};
-            strata::spec::TargetModelFamily family = strata::spec::TargetModelFamily::Qwen4_35B_A3B_MoE_Gold_PR18;
-            if (is_qwen4_27b_dense_) {
-                family = (flags_.pack_mode == Pr18PackMode::Silver)
-                             ? strata::spec::TargetModelFamily::Qwen4_27B_Dense_Silver_IQ3S
-                             : strata::spec::TargetModelFamily::Qwen4_27B_Dense_Gold_IQ3M;
-            } else {
-                family = (flags_.pack_mode == Pr18PackMode::Silver)
-                             ? strata::spec::TargetModelFamily::Qwen4_35B_A3B_MoE_Silver_PR18
-                             : strata::spec::TargetModelFamily::Qwen4_35B_A3B_MoE_Gold_PR18;
-            }
             dreq.target = strata::spec::make_target_profile(family);
             dreq.safe_hip_cap_mib = safe_vram_cap_mib_;
             summary.dflash2_plan = strata::spec::plan_dflash2_spec_decode(
                 dreq, flags_.dflash2_block_draft ? "1" : "0");
         }
 
-        // O3: Fused Gated DeltaNet (GDN) gfx1101 kernel schedule plan (algebraically exact => Delta-KLD = 0.0).
+        // O3: Fused Gated DeltaNet (GDN) gfx1101 kernel schedule plan (Delta-KLD = 0.0).
         {
             strata::kernels::GdnKernelConfig gdn_cfg{};
             summary.fused_gdn_plan = strata::kernels::plan_fused_gdn_gfx1101(
@@ -436,7 +369,6 @@ public:
         }
 
         if (is_qwen4_27b_dense_) {
-            // L2: Qwen4-27B Dense Day-0 Planner
             Qwen427BDenseConfig dense_cfg{};
             dense_cfg.enabled = flags_.qwen4_27b_dense_planner;
             dense_cfg.safe_hip_cap_mib = safe_vram_cap_mib_;
@@ -449,7 +381,6 @@ public:
                                         : std::min(safe_vram_cap_mib_, summary.elastic_plan.peak_vram_mib);
             summary.estimated_delta_kld = summary.dense_plan.delta_kld;
         } else {
-            // MoE path (e.g. Qwen4-35B-A3B): K2 Mixed Cold Quant + K1 Cold Dynamic Top-K
             MixedColdQuantConfig k2_cfg{};
             k2_cfg.enabled = flags_.mixed_cold_quant;
             k2_cfg.safe_hip_cap_mib = safe_vram_cap_mib_;
@@ -534,32 +465,19 @@ public:
         return plan;
     }
 
-    // O2: ReMoE Trust-KL in-place router logit temporal locality booster (zero-overhead no-op when disabled).
     RouterStepResult on_layer_route_logits(float* logits,
                                            std::size_t num_experts,
                                            const uint8_t* is_recent_or_vram_hot,
                                            std::size_t top_k = 8) {
-        // Zero-overhead fast path when pack == Off or O2 router is disabled (no lock, no atomic RMW).
         if (fast_path_off_ || !flags_.remoe_trustkl_router) {
-            RouterStepResult res{};
-            res.delta_kld_vs_fixed_baseline = 0.0;
-            res.applied_alpha = 0.0f;
-            res.current_lambda_kl = remoe_router_.current_lambda_kl();
-            res.observed_tier = TrustKlTier::Disabled;
-            return res;
+            return make_disabled_router_result();
         }
 
         route_logits_calls_.fetch_add(1, std::memory_order_relaxed);
 
-        // Defensive fallback on invalid input buffers.
         if (logits == nullptr || num_experts == 0 || is_recent_or_vram_hot == nullptr) {
             fallback_triggers_.fetch_add(1, std::memory_order_relaxed);
-            RouterStepResult res{};
-            res.delta_kld_vs_fixed_baseline = 0.0;
-            res.applied_alpha = 0.0f;
-            res.current_lambda_kl = remoe_router_.current_lambda_kl();
-            res.observed_tier = TrustKlTier::Disabled;
-            return res;
+            return make_disabled_router_result();
         }
 
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -593,7 +511,6 @@ public:
             return outcome;
         }
 
-        // M2: Lossless O(1) EWMA hotset tracking (Delta-KLD = 0.0), synchronized for thread safety.
         if (flags_.online_hotset_tracker) {
             std::lock_guard<std::mutex> lock(state_mutex_);
             const auto& tcfg = hotset_tracker_.config();
@@ -612,11 +529,10 @@ public:
             }
         }
 
-        // K1: Cold-Miss-Only Dynamic Top-K Pruning (100% preserves VRAM-resident hot experts).
         if (flags_.cold_dynamic_topk) {
-            const ColdDynamicTopKResult res = prune_cold_tail_experts(topk_candidates, cold_topk_cfg_);
-            outcome.kept_experts = res.kept_experts;
-            outcome.dropped_cold_expert_ids = res.dropped_cold_expert_ids;
+            ColdDynamicTopKResult res = prune_cold_tail_experts(topk_candidates, cold_topk_cfg_);
+            outcome.kept_experts = std::move(res.kept_experts);
+            outcome.dropped_cold_expert_ids = std::move(res.dropped_cold_expert_ids);
             outcome.input_hot_count = res.input_hot_count;
             outcome.kept_hot_count = res.kept_hot_count;
             outcome.input_cold_count = res.input_cold_count;
@@ -641,23 +557,7 @@ public:
     }
 
     std::string format_startup_banner() const {
-        double est_kld = 0.0;
-        FixedBaselineKldTier tier = FixedBaselineKldTier::GoldAutoAccept;
-        double cap_mib = kRx7800XtSafeHipCapMiB;
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            const bool loaded = model_loaded_.load(std::memory_order_acquire);
-            est_kld = loaded ? last_load_summary_.estimated_delta_kld : 0.0;
-            tier = loaded ? last_load_summary_.kld_tier : classify_fixed_baseline_kld(est_kld);
-            cap_mib = safe_vram_cap_mib_;
-        }
-
-        const char* quant_label = flags_.mixed_cold_quant
-                                      ? expert_quant_format_name(flags_.cold_quant_format)
-                                      : "off";
-        const char* remoe_label = flags_.remoe_trustkl_router
-                                      ? trust_kl_tier_name(flags_.remoe_tier)
-                                      : "off";
+        const LockedSnapshot st = snapshot_locked_state();
         char buf[512];
         std::snprintf(
             buf, sizeof(buf),
@@ -669,45 +569,20 @@ public:
             flags_.online_hotset_tracker ? 1 : 0,
             flags_.elastic_vram_rebalance ? 1 : 0,
             flags_.cold_dynamic_topk ? 1 : 0,
-            quant_label,
+            quant_label(),
             flags_.qwen4_27b_dense_planner ? 1 : 0,
             flags_.dflash2_block_draft ? 1 : 0,
-            remoe_label,
+            remoe_label(),
             flags_.fused_gdn_gfx1101 ? 1 : 0,
-            fixed_baseline_kld_tier_name(tier),
-            est_kld,
-            cap_mib);
+            fixed_baseline_kld_tier_name(st.tier),
+            st.est_kld,
+            st.cap_mib);
         return std::string(buf);
     }
 
-    // Single-line JSON telemetry serializer for AGY (Neon) consumption.
     std::string format_json_telemetry() const {
-        bool loaded = false;
-        bool is_dense = false;
-        double cap_mib = kRx7800XtSafeHipCapMiB;
-        double peak_mib = 0.0;
-        std::uint32_t ctx_tokens = 0;
-        double est_kld = 0.0;
-        FixedBaselineKldTier tier = FixedBaselineKldTier::GoldAutoAccept;
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            loaded = model_loaded_.load(std::memory_order_acquire);
-            is_dense = is_qwen4_27b_dense_;
-            cap_mib = safe_vram_cap_mib_;
-            peak_mib = loaded ? last_load_summary_.peak_vram_mib : 0.0;
-            ctx_tokens = current_ctx_tokens_;
-            est_kld = loaded ? last_load_summary_.estimated_delta_kld : 0.0;
-            tier = loaded ? last_load_summary_.kld_tier : classify_fixed_baseline_kld(est_kld);
-        }
-
+        const LockedSnapshot st = snapshot_locked_state();
         const Pr18TelemetrySnapshot snap = telemetry_snapshot();
-        const char* quant_label = flags_.mixed_cold_quant
-                                      ? expert_quant_format_name(flags_.cold_quant_format)
-                                      : "off";
-        const char* remoe_label = flags_.remoe_trustkl_router
-                                      ? trust_kl_tier_name(flags_.remoe_tier)
-                                      : "off";
-
         char buf[1024];
         std::snprintf(
             buf, sizeof(buf),
@@ -722,21 +597,21 @@ public:
             "\"mall_pin_hits\":%" PRIu64 ",\"fallback_triggers\":%" PRIu64 "}}",
             pr18_pack_mode_name(flags_.pack_mode),
             fast_path_off_ ? "true" : "false",
-            loaded ? "true" : "false",
-            is_dense ? "true" : "false",
-            cap_mib,
-            peak_mib,
-            ctx_tokens,
-            est_kld,
-            fixed_baseline_kld_tier_name(tier),
+            st.loaded ? "true" : "false",
+            st.is_dense ? "true" : "false",
+            st.cap_mib,
+            st.peak_mib,
+            st.ctx_tokens,
+            st.est_kld,
+            fixed_baseline_kld_tier_name(st.tier),
             flags_.rdna3_mall_pin ? 1 : 0,
             flags_.online_hotset_tracker ? 1 : 0,
             flags_.elastic_vram_rebalance ? 1 : 0,
             flags_.cold_dynamic_topk ? 1 : 0,
-            quant_label,
+            quant_label(),
             flags_.qwen4_27b_dense_planner ? 1 : 0,
             flags_.dflash2_block_draft ? 1 : 0,
-            remoe_label,
+            remoe_label(),
             flags_.fused_gdn_gfx1101 ? 1 : 0,
             snap.model_load_calls,
             snap.context_resize_calls,
@@ -748,6 +623,46 @@ public:
     }
 
 private:
+    struct LockedSnapshot {
+        bool loaded = false;
+        bool is_dense = false;
+        double cap_mib = kRx7800XtSafeHipCapMiB;
+        double peak_mib = 0.0;
+        std::uint32_t ctx_tokens = 0;
+        double est_kld = 0.0;
+        FixedBaselineKldTier tier = FixedBaselineKldTier::GoldAutoAccept;
+    };
+
+    LockedSnapshot snapshot_locked_state() const {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        LockedSnapshot s{};
+        s.loaded = model_loaded_.load(std::memory_order_acquire);
+        s.is_dense = is_qwen4_27b_dense_;
+        s.cap_mib = safe_vram_cap_mib_;
+        s.peak_mib = s.loaded ? last_load_summary_.peak_vram_mib : 0.0;
+        s.ctx_tokens = current_ctx_tokens_;
+        s.est_kld = s.loaded ? last_load_summary_.estimated_delta_kld : 0.0;
+        s.tier = s.loaded ? last_load_summary_.kld_tier : classify_fixed_baseline_kld(s.est_kld);
+        return s;
+    }
+
+    const char* quant_label() const noexcept {
+        return flags_.mixed_cold_quant ? expert_quant_format_name(flags_.cold_quant_format) : "off";
+    }
+
+    const char* remoe_label() const noexcept {
+        return flags_.remoe_trustkl_router ? trust_kl_tier_name(flags_.remoe_tier) : "off";
+    }
+
+    RouterStepResult make_disabled_router_result() const noexcept {
+        RouterStepResult res{};
+        res.delta_kld_vs_fixed_baseline = 0.0;
+        res.applied_alpha = 0.0f;
+        res.current_lambda_kl = remoe_router_.current_lambda_kl();
+        res.observed_tier = TrustKlTier::Disabled;
+        return res;
+    }
+
     static void populate_unpruned_outcome(
         LayerRouteOutcome& outcome,
         const std::vector<RoutedExpertCandidate>& topk_candidates) {
@@ -775,7 +690,9 @@ private:
 
     static Rdna3MallConfig make_mall_config(double safe_vram_cap_mib) noexcept {
         Rdna3MallConfig cfg{};
-        cfg.safe_hip_vram_cap_mib = static_cast<std::uint64_t>(std::max(0.0, safe_vram_cap_mib));
+        const double clamped =
+            (std::isfinite(safe_vram_cap_mib) && safe_vram_cap_mib > 0.0) ? safe_vram_cap_mib : 0.0;
+        cfg.safe_hip_vram_cap_mib = static_cast<std::uint64_t>(clamped);
         return cfg;
     }
 
@@ -797,6 +714,7 @@ private:
 
     static std::vector<MallTensorDescriptor> build_default_mall_descriptors(bool is_dense) {
         std::vector<MallTensorDescriptor> desc;
+        desc.reserve(is_dense ? 3u : 5u);
         if (is_dense) {
             desc.push_back(MallTensorDescriptor{1u, 0u, TensorRole::AttentionQkvO, 24ULL * kMiB, 1.0});
             desc.push_back(MallTensorDescriptor{2u, 1u, TensorRole::AttentionQkvO, 24ULL * kMiB, 1.0});
@@ -826,7 +744,6 @@ private:
     RemoeTrustKlRouter remoe_router_;
     ModelLoadSummary last_load_summary_{};
 
-    // Thread-safe atomic telemetry counters (PR #19 Lane 10)
     std::atomic<std::uint64_t> route_hook_calls_{0};
     std::atomic<std::uint64_t> route_logits_calls_{0};
     std::atomic<std::uint64_t> mall_pin_hits_{0};

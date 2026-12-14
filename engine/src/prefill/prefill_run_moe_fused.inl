@@ -22,11 +22,21 @@
                                                  "#136)\n");
                         }
                         pt.mark(kPfGather, cs);
+                        // STRATA_PF_BATCH=N (opt-in): experts per launch (the same rows, so the same bits; a launch is one
+                        // persistent grid, so fewer launches leave fewer grid tails) - at most kMaxBatch, or up to
+                        // kBatchRoom in a WideBatch on the native NT = 256 kernels (STRATA_PF_FUSED_NT=256 or _F16=1) or
+                        // the warp-specialized kernel (STRATA_PF_FUSED_WS=1)
+                        const int pf_batch_ov = env_cfg::pf_batch_override();
+                        const int pf_batch = pf_batch_ov > 0 ? std::min(pf_batch_ov, fused::kBatchRoom) : fused::kMaxBatch;
+                        const bool wide = fused_nat && !fp4_nat && !fp8_nat && pf_batch > fused::kMaxBatch && fused::native_wide();
+                        const int per_launch = wide ? pf_batch : std::min(pf_batch, fused::kMaxBatch);
+                        const bool h11p_wanted_now = fused::h11p_wanted();
                         // gfx11 native_h11p_kernel reads FP16 layer input (m.mixed_h) directly and never reads m.Xq;
-                        // skip the unused per-layer FP32->int8 activation quantization launch when h11p takes the layer.
-                        const bool h11p_layer = fused_nat && !fp4_nat && !fp8_nat && !had_gu && !had_d &&
+                        // skip the unused per-layer FP32->int8 activation quantization launch ONLY when h11p takes the layer
+                        // (WideBatch does not dispatch h11p and always reads m.Xq).
+                        const bool h11p_layer = fused_nat && !wide && !fp4_nat && !fp8_nat && !had_gu && !had_d &&
                                                 m.mixed_h != nullptr && (size_t) (T * K) * (size_t) kFF * 2 <= m.H_bytes &&
-                                                fused::h11p_wanted() && fused::h11p_takes_pair(mmq_gt, mmq_dt);
+                                                h11p_wanted_now && fused::h11p_takes_pair(mmq_gt, mmq_dt);
                         // the layer's input to NVFP4 (Blackwell w4a4), MXFP8 (Blackwell mxf8f6f4), or int8 once per token
                         if (fp4_nat) fp4_tc::quantize_act(m.mixed, T, N, m.Xq, m.cs);
                         else if (fp8_nat) fp8_mxf_tc::quantize_act(m.mixed, T, N, m.Xq, m.cs);
@@ -47,14 +57,7 @@
                         const size_t per = (size_t) std::max(1, m.ring / 3);
                         size_t k = seq_start[(size_t) l];
                         const size_t kend = seq_start[(size_t) l + 1];
-                        // STRATA_PF_BATCH=N (opt-in): experts per launch (the same rows, so the same bits; a launch is one
-                        // persistent grid, so fewer launches leave fewer grid tails) - at most kMaxBatch, or up to
-                        // kBatchRoom in a WideBatch on the native NT = 256 kernels (STRATA_PF_FUSED_NT=256 or _F16=1) or
-                        // the warp-specialized kernel (STRATA_PF_FUSED_WS=1)
-                        const int pf_batch_ov = env_cfg::pf_batch_override();
-                        const int pf_batch = pf_batch_ov > 0 ? std::min(pf_batch_ov, fused::kBatchRoom) : fused::kMaxBatch;
-                        const bool wide = fused_nat && !fp4_nat && !fp8_nat && pf_batch > fused::kMaxBatch && fused::native_wide();
-                        const int per_launch = wide ? pf_batch : std::min(pf_batch, fused::kMaxBatch);
+                        const bool pf_batch_rel = env_cfg::pf_fused_batch_rel();
                         for (int32_t e = 0; e < m.g->n_expert;) {
                             fused::Batch b;
                             std::optional<fused::WideBatch> wb;   // wide: the launch's pointers (b keeps e0 / e1)
@@ -108,7 +111,6 @@
                             } else {
                                 fused::experts(b, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                             }
-                            const bool pf_batch_rel = env_cfg::pf_fused_batch_rel();
                             if (pf_batch_rel && k > k0) {
                                 const int rel = (int) ((k - 1) % (size_t) m.ring);
                                 cudaEventRecord(m.used[rel], m.cs);
@@ -125,7 +127,7 @@
                             }
                         }
                         if (fused_nat && had_d) fused::set_down_rotation(false, nullptr);
-                        if (fused_nat && fused::p1a_wanted()) {
+                        if (fused_nat && (fused::p1a_wanted() || h11p_wanted_now)) {
                             fused::p1a_input(nullptr, 0);
-                            p1a_report(lay.fmt, (size_t) l, p1a_layer);
+                            if (fused::p1a_wanted()) p1a_report(lay.fmt, (size_t) l, p1a_layer);
                         }

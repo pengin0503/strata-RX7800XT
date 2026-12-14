@@ -53,37 +53,18 @@ namespace detail {
 
 inline bool parse_truthy_cstr(const char* v) noexcept {
     if (v == nullptr || v[0] == '\0') return false;
-    // Fast-path single-character values.
     if (v[1] == '\0') {
         return v[0] == '1' || v[0] == 'y' || v[0] == 'Y' || v[0] == 't' || v[0] == 'T';
     }
     auto lower_eq = [](const char* s, const char* target) noexcept -> bool {
         while (*s != '\0' && *target != '\0') {
-            const unsigned char ch = static_cast<unsigned char>(*s);
-            if (static_cast<char>(std::tolower(ch)) != *target) return false;
+            if (static_cast<char>(std::tolower(static_cast<unsigned char>(*s))) != *target) return false;
             ++s;
             ++target;
         }
         return *s == '\0' && *target == '\0';
     };
     return lower_eq(v, "on") || lower_eq(v, "true") || lower_eq(v, "yes");
-}
-
-inline bool parse_falsy_cstr(const char* v) noexcept {
-    if (v == nullptr || v[0] == '\0') return false;
-    if (v[1] == '\0') {
-        return v[0] == '0' || v[0] == 'n' || v[0] == 'N' || v[0] == 'f' || v[0] == 'F';
-    }
-    auto lower_eq = [](const char* s, const char* target) noexcept -> bool {
-        while (*s != '\0' && *target != '\0') {
-            const unsigned char ch = static_cast<unsigned char>(*s);
-            if (static_cast<char>(std::tolower(ch)) != *target) return false;
-            ++s;
-            ++target;
-        }
-        return *s == '\0' && *target == '\0';
-    };
-    return lower_eq(v, "off") || lower_eq(v, "false") || lower_eq(v, "no");
 }
 
 inline bool env_is_set(const char* name) noexcept {
@@ -93,10 +74,6 @@ inline bool env_is_set(const char* name) noexcept {
 
 inline bool env_is_truthy(const char* name) noexcept {
     return parse_truthy_cstr(std::getenv(name));
-}
-
-inline bool env_is_explicitly_disabled(const char* name) noexcept {
-    return parse_falsy_cstr(std::getenv(name));
 }
 
 inline int env_int_clamped(const char* name, int fallback, int lo, int hi) noexcept {
@@ -186,11 +163,7 @@ inline AdaptiveSpecEnvConfig read_adaptive_spec_env() noexcept {
         cfg.phase_aware_sampling = master;
     }
 
-    if (detail::env_is_set(kEnvSwiftDynSpecDepth)) {
-        cfg.swift_dyn_spec_depth = detail::env_is_truthy(kEnvSwiftDynSpecDepth);
-    } else {
-        cfg.swift_dyn_spec_depth = false;
-    }
+    cfg.swift_dyn_spec_depth = detail::env_is_truthy(kEnvSwiftDynSpecDepth);
 
     return cfg;
 }
@@ -479,52 +452,7 @@ public:
     /// Advances the state machine by a streamed text piece (handles tags split across tokens).
     /// Returns true if one or more phase transitions occurred within `piece`.
     bool on_text(std::string_view piece) {
-        if (piece.empty()) return false;
-        const DecodePhase start_phase = phase_;
-        tail_buf_.append(piece.data(), piece.size());
-
-        bool changed = false;
-        std::size_t cursor = 0;
-        while (cursor < tail_buf_.size()) {
-            const std::string_view rem(tail_buf_.data() + cursor, tail_buf_.size() - cursor);
-            if (phase_ == DecodePhase::Answer) {
-                const std::size_t p1 = rem.find(kThinkOpenTag);
-                const std::size_t p2 = rem.find(kChannelOpenTag);
-                if (p1 == std::string_view::npos && p2 == std::string_view::npos) break;
-                if (p2 == std::string_view::npos || (p1 != std::string_view::npos && p1 <= p2)) {
-                    cursor += p1 + kThinkOpenTag.size();
-                } else {
-                    cursor += p2 + kChannelOpenTag.size();
-                }
-                phase_ = DecodePhase::Think;
-                ++transition_count_;
-                changed = true;
-            } else {
-                const std::size_t p1 = rem.find(kThinkCloseTag);
-                const std::size_t p2 = rem.find(kChannelCloseTag);
-                if (p1 == std::string_view::npos && p2 == std::string_view::npos) break;
-                if (p2 == std::string_view::npos || (p1 != std::string_view::npos && p1 <= p2)) {
-                    cursor += p1 + kThinkCloseTag.size();
-                } else {
-                    cursor += p2 + kChannelCloseTag.size();
-                }
-                phase_ = DecodePhase::Answer;
-                ++transition_count_;
-                changed = true;
-            }
-        }
-
-        if (cursor > 0) {
-            tail_buf_.erase(0, cursor);
-        }
-
-        // Keep only the longest possible partial tag prefix at the tail.
-        constexpr std::size_t kMaxTagPrefix = kChannelOpenTag.size() - 1;
-        if (tail_buf_.size() > kMaxTagPrefix) {
-            tail_buf_.erase(0, tail_buf_.size() - kMaxTagPrefix);
-        }
-
-        return changed || (phase_ != start_phase);
+        return advance_text(piece, phase_, tail_buf_, &transition_count_);
     }
 
     /// Clamps speculative verify acceptance when a phase transition occurs inside the draft window.
@@ -561,9 +489,10 @@ public:
                        const std::vector<std::string_view>& draft_pieces) const {
         const int limit = std::min(std::max(0, proposed_accepted),
                                    static_cast<int>(draft_pieces.size()));
-        PhaseAwareTempController sim = *this;
+        DecodePhase sim_phase = phase_;
+        std::string sim_tail = tail_buf_;
         for (int i = 0; i < limit; ++i) {
-            if (sim.on_text(draft_pieces[static_cast<std::size_t>(i)])) {
+            if (advance_text(draft_pieces[static_cast<std::size_t>(i)], sim_phase, sim_tail, nullptr)) {
                 return i + 1;
             }
         }
@@ -571,6 +500,39 @@ public:
     }
 
 private:
+    static bool advance_text(std::string_view piece, DecodePhase& phase,
+                             std::string& tail_buf, uint64_t* transitions) {
+        if (piece.empty()) return false;
+        const DecodePhase start_phase = phase;
+        tail_buf.append(piece.data(), piece.size());
+
+        bool changed = false;
+        std::size_t cursor = 0;
+        while (cursor < tail_buf.size()) {
+            const std::string_view rem(tail_buf.data() + cursor, tail_buf.size() - cursor);
+            const bool in_answer = (phase == DecodePhase::Answer);
+            const std::string_view t1 = in_answer ? kThinkOpenTag : kThinkCloseTag;
+            const std::string_view t2 = in_answer ? kChannelOpenTag : kChannelCloseTag;
+            const std::size_t p1 = rem.find(t1);
+            const std::size_t p2 = rem.find(t2);
+            if (p1 == std::string_view::npos && p2 == std::string_view::npos) break;
+            if (p2 == std::string_view::npos || (p1 != std::string_view::npos && p1 <= p2)) {
+                cursor += p1 + t1.size();
+            } else {
+                cursor += p2 + t2.size();
+            }
+            phase = in_answer ? DecodePhase::Think : DecodePhase::Answer;
+            if (transitions != nullptr) ++(*transitions);
+            changed = true;
+        }
+
+        if (cursor > 0) tail_buf.erase(0, cursor);
+        constexpr std::size_t kMaxTagPrefix = kChannelOpenTag.size() - 1;
+        if (tail_buf.size() > kMaxTagPrefix) {
+            tail_buf.erase(0, tail_buf.size() - kMaxTagPrefix);
+        }
+        return changed || (phase != start_phase);
+    }
     static PhaseTempConfig sanitize_temp_cfg(PhaseTempConfig cfg) noexcept {
         if (!std::isfinite(cfg.think_temp) || cfg.think_temp < 0.0) cfg.think_temp = 0.9;
         if (!std::isfinite(cfg.answer_temp) || cfg.answer_temp < 0.0) cfg.answer_temp = 0.6;
@@ -699,12 +661,20 @@ inline std::vector<double> logits_to_probs(const std::vector<float>& logits, dou
     std::size_t pos_inf_count = 0;
     double max_val = -std::numeric_limits<double>::infinity();
     bool has_finite = false;
+    auto is_pos_overflow = [inv_t](float x) noexcept -> bool {
+        if (std::isnan(x)) return false;
+        if (std::isinf(x)) return x > 0.0f;
+        const double v = static_cast<double>(x) * inv_t;
+        return !std::isfinite(v) && v > 0.0;
+    };
+
     for (float x : logits) {
         if (std::isnan(x)) continue;
-        if (std::isinf(x)) {
-            if (x > 0.0f) ++pos_inf_count;
+        if (is_pos_overflow(x)) {
+            ++pos_inf_count;
             continue;
         }
+        if (std::isinf(x)) continue;
         const double v = static_cast<double>(x) * inv_t;
         if (std::isfinite(v)) {
             if (!has_finite || v > max_val) {
@@ -717,7 +687,7 @@ inline std::vector<double> logits_to_probs(const std::vector<float>& logits, dou
     if (pos_inf_count > 0) {
         const double w = 1.0 / static_cast<double>(pos_inf_count);
         for (std::size_t i = 0; i < logits.size(); ++i) {
-            if (std::isinf(logits[i]) && logits[i] > 0.0f) probs[i] = w;
+            if (is_pos_overflow(logits[i])) probs[i] = w;
         }
         return probs;
     }
@@ -940,10 +910,13 @@ public:
     static double expected_tokens_for_k(int k, double p_eff) noexcept {
         const int kc = std::clamp(k, 0, kSwiftDynSpecMaxK);
         const double p = std::isfinite(p_eff) ? std::clamp(p_eff, 0.0, 1.0) : 0.0;
-        if (1.0 - p < 1e-9) {
-            return static_cast<double>(kc + 1);
+        double acc = 1.0;
+        double term = 1.0;
+        for (int i = 0; i < kc; ++i) {
+            term *= p;
+            acc += term;
         }
-        return (1.0 - std::pow(p, static_cast<double>(kc + 1))) / (1.0 - p);
+        return acc;
     }
 
     /// Predicts total round latency (us) for candidate depth `k`, including
@@ -1041,28 +1014,35 @@ public:
         }
 
         ++rounds_;
-        ++rounds_since_switch_;
+        if (rounds_since_switch_ < 1000000) ++rounds_since_switch_;
 
-        // Find unconstrained optimal depth K* in [min_k, max_k].
+        // Find unconstrained optimal depth K* in [min_k, max_k] incrementally (zero std::pow).
         int best_k = cfg_.min_k;
         double best_score = -1.0;
-        for (int k = cfg_.min_k; k <= cfg_.max_k; ++k) {
-            const double score = expected_tokens_for_k(k, p_eff) / predict_round_cost_us(k);
+        double cur_score = -1.0;
+        double e_k = 1.0;
+        double p_pow = 1.0;
+        for (int k = 1; k <= cfg_.max_k; ++k) {
+            p_pow *= p_eff;
+            e_k += p_pow;
+            if (k < cfg_.min_k) continue;
+            const double score = e_k / predict_round_cost_us(k);
+            if (k == current_k_) cur_score = score;
             if (std::isfinite(score) && score > best_score) {
                 best_score = score;
                 best_k = k;
             }
         }
-
-        const double cur_score =
-            expected_tokens_for_k(current_k_, p_eff) / predict_round_cost_us(current_k_);
+        if (cur_score < 0.0) {
+            cur_score = expected_tokens_for_k(current_k_, p_eff) / predict_round_cost_us(current_k_);
+        }
         const double rel_gain = (cur_score > 0.0 && std::isfinite(cur_score))
                                     ? ((best_score - cur_score) / cur_score)
                                     : 0.0;
 
         bool switched = false;
         if (best_k > current_k_ && rel_gain >= cfg_.hysteresis_margin) {
-            ++up_streak_;
+            if (up_streak_ < 1000000) ++up_streak_;
             down_streak_ = 0;
             if (rounds_since_switch_ >= cfg_.step_up_cooldown &&
                 up_streak_ >= cfg_.step_up_patience) {
@@ -1073,7 +1053,7 @@ public:
                 switched = true;
             }
         } else if (best_k < current_k_ && rel_gain >= cfg_.hysteresis_margin) {
-            ++down_streak_;
+            if (down_streak_ < 1000000) ++down_streak_;
             up_streak_ = 0;
             const bool emergency = (p_eff < cfg_.emergency_drop_p) &&
                                    (rel_gain >= cfg_.emergency_gain_ratio) &&

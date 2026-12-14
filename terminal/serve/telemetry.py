@@ -19,7 +19,6 @@ import math
 import os
 from strata_control import sysinfo
 import re
-import struct
 import subprocess
 import sys
 import threading
@@ -72,6 +71,14 @@ class _Nvml:
 
     def ok(self):
         return self.lib is not None and self.dev is not None
+
+    def close(self):
+        lib, self.lib, self.dev = self.lib, None, None
+        if lib is not None:
+            try:
+                lib.nvmlShutdown()
+            except (AttributeError, OSError):
+                pass
 
     def _uint(self, fn, *args):
         v = ctypes.c_uint()
@@ -127,6 +134,8 @@ class _Nvml:
 
 # ------------------------------------------------------------------------------------------------ AMD (Linux sysfs)
 SYSFS = "/sys"
+_PCIE_SPEED_TO_GEN = {2.5: 1, 5.0: 2, 8.0: 3, 16.0: 4, 32.0: 5, 64.0: 6}
+_NORM_CARD_RE = re.compile(r"[^a-z0-9]")
 
 
 def amd_device_dir(index, sysfs=None):
@@ -184,6 +193,8 @@ class _Amd:
     def __init__(self, index=0, sysfs=None):
         self.dev = amd_device_dir(index, sysfs)
         self.hwmon = None
+        self._cached_hops_dev = None
+        self._cached_hops = None
         if self.dev:
             try:
                 hw = sorted(os.listdir(os.path.join(self.dev, "hwmon")))
@@ -213,7 +224,7 @@ class _Amd:
     def _gen(text):
         """The PCIe generation of a link-speed file's contents ("16.0 GT/s PCIe" -> 4), or None."""
         try:
-            return {2.5: 1, 5.0: 2, 8.0: 3, 16.0: 4, 32.0: 5, 64.0: 6}[float(str(text).split()[0])]
+            return _PCIE_SPEED_TO_GEN[float(str(text).split()[0])]
         except (ValueError, TypeError, IndexError, KeyError):
             return None
 
@@ -234,11 +245,15 @@ class _Amd:
     def _hops(self):
         """The PCIe devices between the root port and this card, the card last: the sysfs path names every
         hop (a card behind a bridge chain has more than one; a directly attached card has one)."""
+        if self._cached_hops is not None and self._cached_hops_dev == self.dev:
+            return self._cached_hops
         out, prefix = [], []
         for part in os.path.realpath(self.dev or "").split("/"):
             prefix.append(part)
             if self._bdf(part):
                 out.append("/".join(prefix))
+        self._cached_hops_dev = self.dev
+        self._cached_hops = out
         return out
 
     def link(self):
@@ -478,7 +493,7 @@ _DX_ADAPTERS = r"SOFTWARE\Microsoft\DirectX"   # the adapter list Windows and Ta
 
 
 def _norm_card(name) -> str:
-    return re.sub(r"[^a-z0-9]", "", str(name).lower())
+    return _NORM_CARD_RE.sub("", str(name).lower())
 
 
 def _dx_amd_absent() -> set:
@@ -534,15 +549,19 @@ def free_vram_mib(index=0, amd=False):
     """Free VRAM of a card in MiB, or None when it cannot be read.  An integrated Intel GPU (#6448) has no VRAM of its own: its
     free memory is what the system can still give it (_Intel.shared_free), not the size less what the engine's own clients hold."""
     g = gpu_reader(index, amd)
-    if not g.ok():
-        return None
-    if isinstance(g, _Intel) and g.integrated:
-        free = g.shared_free()
-        return int(free >> 20) if free is not None else None
-    r = g.read()
-    if r.get("mem_total") is None or r.get("mem_used") is None:
-        return None
-    return max(0, int(r["mem_total"] - r["mem_used"])) >> 20
+    try:
+        if not g.ok():
+            return None
+        if isinstance(g, _Intel) and g.integrated:
+            free = g.shared_free()
+            return int(free >> 20) if free is not None else None
+        r = g.read()
+        if r.get("mem_total") is None or r.get("mem_used") is None:
+            return None
+        return max(0, int(r["mem_total"] - r["mem_used"])) >> 20
+    finally:
+        if hasattr(g, "close"):
+            g.close()
 
 
 def detect_all_gpus(sysfs=None) -> list[dict]:
@@ -571,11 +590,7 @@ def detect_all_gpus(sysfs=None) -> list[dict]:
                 "mem_used": r.get("mem_used"), "mem_total": r.get("mem_total"),
             })
         finally:
-            try:
-                if g.lib is not None:
-                    g.lib.nvmlShutdown()
-            except (AttributeError, OSError):
-                pass
+            g.close()
     if not nv_found:
         try:
             proc = subprocess.run(
@@ -634,7 +649,6 @@ def _cpu_topology(root: str = "/sys/devices/system"):
     sold so far: one package, no NUMA)."""
     try:
         if os.name == "nt":
-            import ctypes
             kernel32 = ctypes.windll.kernel32
             needed = ctypes.c_ulong(0)
             kernel32.GetLogicalProcessorInformationEx(3, None, ctypes.byref(needed))          # RelationProcessorPackage
@@ -653,7 +667,6 @@ def _cpu_topology(root: str = "/sys/devices/system"):
             numa = high.value + 1 if kernel32.GetNumaHighestNodeNumber(ctypes.byref(high)) else None
             return (sockets or None), numa
         if sys.platform == "darwin":
-            import subprocess
             out = subprocess.run(["sysctl", "-n", "hw.packages"], capture_output=True, stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", timeout=5).stdout.strip()
             return (int(out) if out.isdigit() else 1), None
         import glob
@@ -755,7 +768,7 @@ def pcie_bottleneck(reads) -> dict | None:
     for index, r in reads:
         gen = r.get("pcie_gen_max") if r.get("pcie_gen_max") is not None else r.get("pcie_gen")
         width = r.get("pcie_width")
-        if gen not in PCIE_LANE_GBS or not isinstance(width, (int, float)) or width <= 0:
+        if gen not in PCIE_LANE_GBS or isinstance(width, bool) or not isinstance(width, (int, float)) or not math.isfinite(width) or width <= 0:
             continue
         rate = PCIE_LANE_GBS[gen] * width
         if best is None or rate < best[0]:
@@ -796,13 +809,14 @@ class Telemetry:
         self.gpus = readers
         self.gpus = [(i, g) for i, g in self.gpus if g.ok()] or self.gpus[:1]
         self.gpu = self.gpus[0][1]
+        self._gpu_names = [g.name() if g.ok() else None for _, g in self.gpus]
         try:
             import psutil  # noqa: F401
             self.ps = sys.modules["psutil"]
         except ImportError:
             self.ps = None
         self.fallback = _CpuRamFallback()
-        gpu_name = " + ".join(g.name() or "?" for _, g in self.gpus) if self.gpu.ok() else None
+        gpu_name = " + ".join(n or "?" for n in self._gpu_names) if self.gpu.ok() else None
         win_amd = None
         if gpu_name is None and amd and os.name == "nt":
             # #1587: no readings for an AMD card on Windows yet, but its name (and VRAM size) are in the registry, so the
@@ -875,7 +889,11 @@ class Telemetry:
                 g["temp"] = max(t) if t else None
                 # A link is not additive.  The top-level gpu_pcie_* fields stay card 0's reading (their meaning since #112); the card whose
                 # link is the slowest is named apart in gpu_pcie_bottleneck below, and each card's own link is in "gpus".
-                s["gpus"] = [{"index": i, "name": reader.name(),
+                names = getattr(self, "_gpu_names", None)
+                if names is None or len(names) != len(self.gpus):
+                    names = [reader.name() for _, reader in self.gpus]
+                    self._gpu_names = names
+                s["gpus"] = [{"index": i, "name": gname,
                               "vendor": ("amd" if isinstance(reader, _Amd) else "nvidia" if isinstance(reader, _Nvml) else "apple" if isinstance(reader, _Metal) else None),
                               "backend": ("hip" if isinstance(reader, _Amd) else "cuda" if isinstance(reader, _Nvml) else "metal" if isinstance(reader, _Metal) else None),
                               "util": r.get("util"), "mem_used": r.get("mem_used"),
@@ -885,7 +903,7 @@ class Telemetry:
                               "pcie_width": r.get("pcie_width"), "pcie_width_max": r.get("pcie_width_max"),
                               "pcie_rx_mb": r.get("pcie_rx_mb"), "pcie_tx_mb": r.get("pcie_tx_mb"),
                               "pcie_own_gen": r.get("pcie_own_gen"), "pcie_path": r.get("pcie_path")}
-                             for (i, r), (_, reader) in zip(reads, self.gpus)]
+                             for (i, r), (_, reader), gname in zip(reads, self.gpus, names)]
             s.update({f"gpu_{k}": v for k, v in g.items()})
             s["gpu_pcie_bottleneck"] = pcie_bottleneck(reads)
         if self.ps:
@@ -913,6 +931,9 @@ class Telemetry:
             self._wake.notify_all()
         if self._thread.is_alive() and threading.current_thread() is not self._thread:
             self._thread.join(timeout=2.0)
+        for _, g in self.gpus:
+            if hasattr(g, "close"):
+                g.close()
 
     def _wait_next(self) -> None:
         with self._wake:

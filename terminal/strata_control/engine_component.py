@@ -45,13 +45,15 @@ import os
 import time
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from strata_control import acquisition, longpath
+from strata_control import acquisition, atomic, longpath
 from strata_control.targets import BACKEND_MATRIX, backend_supported, host_platform
 
 SCHEMA_VERSION = 2
@@ -67,6 +69,24 @@ UPDATE_STATE = Path(".updates") / "state.json"
 
 #: the version of the control/runtime that is asking; the app reads it from VERSION when it has one.
 RUNTIME_VERSION_FILE = Path(__file__).resolve().parents[1] / "VERSION"
+
+_VERSION_SPLIT_RE = re.compile(r"[.\-+]")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_GFX_TOKEN_RE = re.compile(r"\bgfx[0-9a-f]{3,4}\b", re.I)
+_WS_RE = re.compile(r"\s+")
+_GFX_8060_RE = re.compile(r"\b(?:8060S|8050S)\b")
+_GFX_R97_RE = re.compile(r"\bR9700\b|\bR97\d\d\b|\bAI PRO R97|\bRX 9070\b")
+_GFX_R96_RE = re.compile(r"\bRX 906\d\b|\bR96\d\d\b|\bAI PRO R96")
+_GFX_RX7_RE = re.compile(r"\b(?:RX |W)(7[5-9]\d\d)\b")
+_GFX_780M_RE = re.compile(r"\b(?:780M|760M|740M)\b")
+_GFX_880M_RE = re.compile(r"\b(?:880M|890M)\b")
+_GFX_860M_RE = re.compile(r"\b860M\b")
+_GFX_RX6_RE = re.compile(r"\bRX (6\d{3})\b")
+_VEN_DEV_RE = re.compile(r"VEN_([0-9A-F]{4})&DEV_([0-9A-F]{4})", re.I)
+_COMPUTE_CAP_RE = re.compile(r"(\d+)\.(\d+)")
+_LSPCI_GPU_RE = re.compile(r"VGA|Display|3D")
+_LSPCI_AMD_RE = re.compile(r"\[1002:([0-9a-f]{4})\]", re.I)
+_NVIDIA_MOD_RE = re.compile(r"Kernel Module\s+(\d+(?:\.\d+)+)")
 
 
 class EngineMissing(acquisition.AcquisitionRefused):
@@ -167,11 +187,16 @@ def package_lib_dirs(folder) -> list[str]:
         names = json.loads((folder / "BUILD.json").read_text(encoding="utf-8-sig")).get("lib_dirs") or []
     except (OSError, ValueError, AttributeError):
         names = []
+    if not isinstance(names, list):
+        return dirs
+    root_resolved = folder.resolve()
     for name in names:
-        if not isinstance(name, str) or not name or Path(name).is_absolute() or ".." in Path(name).parts:
+        try:
+            rel = _plain_relative(name)
+        except ComponentProblem:
             continue
-        path = folder / name
-        if path.is_dir() and str(path) not in dirs:
+        path = folder / rel
+        if path.is_dir() and longpath.same_tree(path.resolve(), root_resolved) and str(path) not in dirs:
             dirs.append(str(path))
     return dirs
 
@@ -204,34 +229,34 @@ def newest_installed_version(root: Path | None = None) -> str | None:
     return max((item.version for item in found), key=_version_key, default=None)
 
 
-def cached_notice(root: Path | None = None) -> str | None:
-    """"update available (x.y.z): run `strata update`" from the last explicit check, or None. Reads one small local file; it never
-    touches the network, so showing it at a start does not break the rule that only an update step downloads.
+def _read_update_state(base: Path) -> dict:
+    try:
+        data = json.loads((base / UPDATE_STATE).read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
-    The notice belongs to the versions the check was made for: it is dropped when Control or the installed engine is not the one
-    recorded then (an app install, an update, a rollback), and an engine that is not newer than the installed one is never offered."""
-    offers = cached_offers(root)
+
+def _safe_folder_name(value) -> str | None:
+    return value if isinstance(value, str) and value and "/" not in value and "\\" not in value else None
+
+
+def _notice_from_offers(offers: dict) -> str | None:
     parts = ([f"engine {offers['engine']}"] if offers.get("engine") else []) + ([f"app {offers['app']}"] if offers.get("app") else [])
     return f"update available ({', '.join(parts)}): run `strata update`" if parts else None
 
 
-def cached_offers(root: Path | None = None) -> dict:
-    """What the last explicit check found newer, as {"engine": version|None, "app": version|None}; local reads only (the cached
-    check, the installed packages), never the network.  The same rules as `cached_notice`: it belongs to the Control and the packages it was made for,
-    and a package that is not newer than the installed one is never offered."""
-    base = root or components_dir()
+def _offers_from_state(state: dict, base: Path, installed: str | None = None, *, has_installed: bool = False) -> dict:
     none = {"engine": None, "app": None}
-    try:
-        last = (json.loads((base / UPDATE_STATE).read_text(encoding="utf-8-sig")).get("last_check") or {})
-    except (OSError, ValueError, AttributeError):
-        return none
+    last = state.get("last_check")
     if not isinstance(last, dict):
         return none
     control = runtime_version()
     if "control" in last and last["control"] != control:
         return none
     engine, app = last.get("engine"), last.get("app")
-    installed = newest_installed_version(base)
+    if not has_installed:
+        installed = newest_installed_version(base)
     if "engine_installed" in last and last["engine_installed"] != installed:
         engine = None
     if engine and installed and _version_key(str(engine)) <= _version_key(installed):
@@ -239,32 +264,43 @@ def cached_offers(root: Path | None = None) -> dict:
     return {"engine": engine or None, "app": app or None}
 
 
+def cached_notice(root: Path | None = None) -> str | None:
+    """"update available (x.y.z): run `strata update`" from the last explicit check, or None. Reads one small local file; it never
+    touches the network, so showing it at a start does not break the rule that only an update step downloads.
+
+    The notice belongs to the versions the check was made for: it is dropped when Control or the installed engine is not the one
+    recorded then (an app install, an update, a rollback), and an engine that is not newer than the installed one is never offered."""
+    return _notice_from_offers(cached_offers(root))
+
+
+def cached_offers(root: Path | None = None) -> dict:
+    """What the last explicit check found newer, as {"engine": version|None, "app": version|None}; local reads only (the cached
+    check, the installed packages), never the network.  The same rules as `cached_notice`: it belongs to the Control and the packages it was made for,
+    and a package that is not newer than the installed one is never offered."""
+    base = root or components_dir()
+    return _offers_from_state(_read_update_state(base), base)
+
+
 def previous_folder(root: Path | None = None) -> str | None:
     """The package folder the last update kept as the version to roll back to, if it is still installed."""
     base = root or components_dir()
-    try:
-        value = json.loads((base / UPDATE_STATE).read_text(encoding="utf-8-sig"))["engine"]["previous"]
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
-    if isinstance(value, str) and value and "/" not in value and "\\" not in value and (engine_dir(base) / value / MANIFEST).is_file():
+    eng = _read_update_state(base).get("engine")
+    value = _safe_folder_name(eng.get("previous") if isinstance(eng, dict) else None)
+    if value and (engine_dir(base) / value / MANIFEST).is_file():
         return value
     return None
 
 
 def pinned_folder(root: Path | None = None) -> str | None:
     """The package folder a manual rollback pinned, or None. Read-only; a missing or damaged state file means no pin."""
-    try:
-        data = json.loads(((root or components_dir()) / UPDATE_STATE).read_text(encoding="utf-8-sig"))
-        value = data["engine"]["pinned"]
-        return value if isinstance(value, str) and value and "/" not in value and "\\" not in value else None
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
+    eng = _read_update_state(root or components_dir()).get("engine")
+    return _safe_folder_name(eng.get("pinned") if isinstance(eng, dict) else None)
 
 
 # ----------------------------------------------------------------------------------------------- manifest
 
 def _version_key(value: str) -> tuple:
-    return tuple(int(part) if part.isdigit() else 0 for part in re.split(r"[.\-+]", value))
+    return tuple(int(part) if part.isdigit() else 0 for part in _VERSION_SPLIT_RE.split(value))
 
 
 def _plain_relative(path: str) -> str:
@@ -278,17 +314,23 @@ def _plain_relative(path: str) -> str:
     return path.replace("\\", "/")
 
 
-def read_manifest(folder: Path, component_id: str = COMPONENT_ID) -> EngineComponent:
-    """The manifest of the package in `folder`. `component_id` is the component the caller expects: the Strata engine (``strata-engine``) or the engine of
-    one model shape (``strata-q4-lite``, strata_control/shape_engine.py). A package of one kind is never read as the other: the id and the ``shape`` member
-    must agree with it, so an older Control (which only knows ``strata-engine``) refuses a shape engine that was put into its engine folder by hand."""
-    path = folder / MANIFEST
+def _load_manifest_json(folder: Path):
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return json.loads((folder / MANIFEST).read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
         raise ComponentProblem(f"{MANIFEST} is missing") from None
     except (OSError, ValueError) as exc:
         raise ComponentProblem(f"{MANIFEST} is not valid JSON ({type(exc).__name__})") from None
+
+
+def read_manifest(folder: Path, component_id: str = COMPONENT_ID) -> EngineComponent:
+    """The manifest of the package in `folder`. `component_id` is the component the caller expects: the Strata engine (``strata-engine``) or the engine of
+    one model shape (``strata-q4-lite``, strata_control/shape_engine.py). A package of one kind is never read as the other: the id and the ``shape`` member
+    must agree with it, so an older Control (which only knows ``strata-engine``) refuses a shape engine that was put into its engine folder by hand."""
+    return _parse_manifest(folder, _load_manifest_json(folder), component_id)
+
+
+def _parse_manifest(folder: Path, data, component_id: str) -> EngineComponent:
     if not isinstance(data, dict) or data.get("schema_version") not in READABLE_SCHEMAS:
         raise ComponentProblem(f"{MANIFEST} has an unsupported schema_version")
     schema = data["schema_version"]
@@ -319,16 +361,17 @@ def read_manifest(folder: Path, component_id: str = COMPONENT_ID) -> EngineCompo
             raise ComponentProblem("a file entry is not an object")
         rel = _plain_relative(item.get("path"))
         digest = str(item.get("sha256", "")).lower()
-        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        if not _SHA256_RE.fullmatch(digest):
             raise ComponentProblem(f"{rel} has no valid sha256")
         size = item.get("bytes")
         if type(size) is not int or size < 0:
             raise ComponentProblem(f"{rel} has no valid size")
         parsed.append((rel, digest, size))
     entry = _plain_relative(data["entrypoint"])
-    if entry not in {item[0] for item in parsed}:
+    rel_paths = {item[0] for item in parsed}
+    if entry not in rel_paths:
         raise ComponentProblem(f"the entrypoint {entry} is not in the file list")
-    if len({item[0] for item in parsed}) != len(parsed):
+    if len(rel_paths) != len(parsed):
         raise ComponentProblem(f"{MANIFEST} lists a file twice")
     archs = data.get("archs", data.get("cuda_archs")) or []        # schema 1 called the list cuda_archs
     if not isinstance(archs, list) or not all(isinstance(a, str) and a for a in archs):
@@ -353,15 +396,13 @@ def read_manifest(folder: Path, component_id: str = COMPONENT_ID) -> EngineCompo
 def read_manifest_any(folder: Path) -> EngineComponent:
     """The manifest of a package of either kind: the Strata engine, or the engine of a model shape (its id names the shape's component). For the release tools, which
     handle both; the start path asks for the one it wants (read_manifest with the component's id)."""
-    try:
-        raw_id = json.loads((folder / MANIFEST).read_text(encoding="utf-8-sig")).get("id")
-    except (OSError, ValueError, AttributeError):
-        raw_id = None
+    data = _load_manifest_json(folder)
+    raw_id = data.get("id") if isinstance(data, dict) else None
     if isinstance(raw_id, str) and raw_id != COMPONENT_ID:
         from strata_control import shape_engine
         if shape_engine.shape_of_component(raw_id):
-            return read_manifest(folder, raw_id)
-    return read_manifest(folder)
+            return _parse_manifest(folder, data, raw_id)
+    return _parse_manifest(folder, data, COMPONENT_ID)
 
 
 # ----------------------------------------------------------------------------------------------- signature (S6)
@@ -459,7 +500,7 @@ def verify(component: EngineComponent, *, full: bool = False) -> None:
             info = target.lstat()
         except OSError:
             raise IntegrityProblem(f"{rel} is missing") from None
-        if target.is_symlink() or not target.is_file():
+        if not stat.S_ISREG(info.st_mode):
             raise IntegrityProblem(f"{rel} is not a regular file")
         if not longpath.same_tree(target.resolve(), root):
             raise IntegrityProblem(f"{rel} resolves outside the component folder")
@@ -542,7 +583,7 @@ def save_backend(value, environ=None) -> Path | None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(payload)
-        os.replace(tmp_name, path)
+        atomic.replace(tmp_name, path)
     except BaseException:
         try:
             os.unlink(tmp_name)
@@ -595,7 +636,7 @@ def detect_backend(environ=None) -> tuple[str | None, str]:
         rc, stdout_text = _run_probe([tool, *command[1:]], timeout=8)
         if rc == 0 and stdout_text.strip():
             if backend == "hip":
-                gfx_tokens = sorted(set(re.findall(r"\bgfx[0-9a-f]{3,4}\b", stdout_text, re.I)))
+                gfx_tokens = sorted(set(_GFX_TOKEN_RE.findall(stdout_text)))
                 if not gfx_tokens:
                     continue
                 if os.name != "nt":
@@ -641,28 +682,32 @@ def gpu_makes_present() -> set[str]:
     return _drm_vendor_makes()
 
 
-def _drm_vendor_makes(root: str = "/sys/class/drm") -> set[str]:
-    vendors = set()
-    amd_discrete = False
-    amd_any = False
+_DRM_VENDOR_ORDER = (("0x10de", "cuda"), ("0x1002", "hip"), ("0x8086", "sycl"))
+
+
+def _drm_vendor_cards(root: str = "/sys/class/drm") -> dict[str, list[bool | None]]:
+    cards: dict[str, list[bool | None]] = {}
     try:
         for card in sorted(Path(root).glob("card[0-9]*")):
-            if "-" not in card.name:
-                try:
-                    vendor = (card / "device" / "vendor").read_text(encoding="utf-8", errors="replace").strip().lower()
-                except OSError:
-                    continue
-                if vendor == "0x1002":
-                    amd_any = True
-                    if _own_vram(card) is not False:
-                        amd_discrete = True
-                else:
-                    vendors.add(vendor)
+            if "-" in card.name:
+                continue
+            try:
+                vendor = (card / "device" / "vendor").read_text(encoding="utf-8", errors="replace").strip().lower()
+            except OSError:
+                continue
+            cards.setdefault(vendor, []).append(_own_vram(card))
     except OSError:
-        return set()
-    if amd_discrete or (amd_any and not (vendors & {"0x10de", "0x8086"})):
+        return {}
+    return cards
+
+
+def _drm_vendor_makes(root: str = "/sys/class/drm") -> set[str]:
+    cards = _drm_vendor_cards(root)
+    amd_flags = cards.get("0x1002")
+    vendors = {v for v in cards if v != "0x1002"}
+    if amd_flags and (any(flag is not False for flag in amd_flags) or not (vendors & {"0x10de", "0x8086"})):
         vendors.add("0x1002")
-    return {backend for vendor, backend in (("0x10de", "cuda"), ("0x1002", "hip"), ("0x8086", "sycl")) if vendor in vendors}
+    return {backend for vendor, backend in _DRM_VENDOR_ORDER if vendor in vendors}
 
 
 def wsl_amd_note(backend: str | None, dev_root: str = "/dev", wsl: bool | None = None) -> str | None:
@@ -704,25 +749,13 @@ def _drm_vendor_backend(root: str = "/sys/class/drm") -> str | None:
     order stands. Read-only sysfs, nothing is run."""
     if not os.path.isdir(root):
         return None
-    cards: dict[str, list[bool | None]] = {}
-    try:
-        for card in sorted(Path(root).glob("card[0-9]*")):
-            if "-" in card.name:
-                continue
-            try:
-                vendor = (card / "device" / "vendor").read_text(encoding="utf-8", errors="replace").strip().lower()
-            except OSError:
-                continue
-            cards.setdefault(vendor, []).append(_own_vram(card))
-    except OSError:
-        return None
-    order = (("0x10de", "cuda"), ("0x1002", "hip"), ("0x8086", "sycl"))
-    if not any(v in cards for v, _ in order):
+    cards = _drm_vendor_cards(root)
+    if not any(v in cards for v, _ in _DRM_VENDOR_ORDER):
         return None
     # a make whose every card is positively integrated (a small own-memory reading) is skipped while another make has a card that is not
-    decisive = [v for v, _ in order if any(flag is not False for flag in cards.get(v, []))]
-    chosen = decisive[0] if decisive else next(v for v, _ in order if v in cards)
-    return dict(order)[chosen]
+    decisive = [v for v, _ in _DRM_VENDOR_ORDER if any(flag is not False for flag in cards.get(v, []))]
+    chosen = decisive[0] if decisive else next(v for v, _ in _DRM_VENDOR_ORDER if v in cards)
+    return dict(_DRM_VENDOR_ORDER)[chosen]
 
 
 #: Windows AMD cards by PCI device id (VEN_1002), the same table as setup.py's _WIN_AMD_DID (tests/terminal/test_engine_component.py
@@ -744,26 +777,26 @@ def gfx_from_name(name: str) -> str:
     """The AMD architecture a card's marketing name implies ("" when the name says nothing): the fallback when the PCI device id is
     not in the table. Only names Strata knows a gfx for; an integrated Radeon with no supported build still maps (it then simply
     fits no package)."""
-    text = re.sub(r"\s+", " ", str(name or "")).upper()
+    text = _WS_RE.sub(" ", str(name or "")).upper()
     if "AMD" not in text and "RADEON" not in text and "RYZEN" not in text:
         return ""
-    if re.search(r"\b(?:8060S|8050S)\b", text) or "RYZEN AI MAX" in text:
+    if _GFX_8060_RE.search(text) or "RYZEN AI MAX" in text:
         return "gfx1151"
-    if re.search(r"\bR9700\b|\bR97\d\d\b|\bAI PRO R97", text) or re.search(r"\bRX 9070\b", text):
+    if _GFX_R97_RE.search(text):
         return "gfx1201"
-    if re.search(r"\bRX 906\d\b|\bR96\d\d\b|\bAI PRO R96", text):
+    if _GFX_R96_RE.search(text):
         return "gfx1200"
-    found = re.search(r"\b(?:RX |W)(7[5-9]\d\d)\b", text)
+    found = _GFX_RX7_RE.search(text)
     if found:
         series = int(found.group(1)) // 100
         return {79: "gfx1100", 78: "gfx1101", 77: "gfx1101", 76: "gfx1102", 75: "gfx1102"}[series]
-    if re.search(r"\b(?:780M|760M|740M)\b", text):
+    if _GFX_780M_RE.search(text):
         return "gfx1103"
-    if re.search(r"\b(?:880M|890M)\b", text):
+    if _GFX_880M_RE.search(text):
         return "gfx1150"
-    if re.search(r"\b860M\b", text):
+    if _GFX_860M_RE.search(text):
         return "gfx1152"
-    found = re.search(r"\bRX (6\d{3})\b", text)
+    found = _GFX_RX6_RE.search(text)
     if found:
         number = int(found.group(1))
         if number >= 6800:
@@ -812,7 +845,7 @@ def _windows_adapters_cim_query() -> list[dict]:
         return []
     found = []
     for line in (done.stdout or "").splitlines():
-        match = re.search(r"VEN_([0-9A-F]{4})&DEV_([0-9A-F]{4})", line, re.I)
+        match = _VEN_DEV_RE.search(line)
         if not match:
             continue
         parts = line.split("|")
@@ -866,7 +899,7 @@ def _windows_display_adapters_registry() -> list[dict]:
                         values[name] = winreg.QueryValueEx(key, name)[0]
                     except OSError:
                         pass
-            match = re.search(r"VEN_([0-9A-F]{4})&DEV_([0-9A-F]{4})", str(values.get("MatchingDeviceId") or ""), re.I)
+            match = _VEN_DEV_RE.search(str(values.get("MatchingDeviceId") or ""))
             if not match:
                 continue
             memory = values.get("HardwareInformation.qwMemorySize")
@@ -923,7 +956,7 @@ def cuda_archs_present(environ=None) -> list[str]:
     """``sm_XX`` for each NVIDIA card nvidia-smi reports; empty when it cannot say."""
     found = []
     for line in _smi_query("compute_cap"):
-        match = re.fullmatch(r"(\d+)\.(\d+)", line.strip())
+        match = _COMPUTE_CAP_RE.fullmatch(line.strip())
         if match:
             found.append(f"sm_{match.group(1)}{match.group(2)}")
     return found
@@ -982,8 +1015,8 @@ def hip_archs_from_pci(drm_root: str = "/sys/class/drm", lspci: bool = True) -> 
             rc, out = _run_probe([tool, "-nn"], timeout=10)
             if rc == 0 and out:
                 for line in out.splitlines():
-                    if re.search(r"VGA|Display|3D", line):
-                        found = re.search(r"\[1002:([0-9a-f]{4})\]", line, re.I)
+                    if _LSPCI_GPU_RE.search(line):
+                        found = _LSPCI_AMD_RE.search(line)
                         if found:
                             ids.append(int(found.group(1), 16))
     discrete = sorted({WIN_AMD_DEVICE_ARCH[i] for i in ids if i in WIN_AMD_DEVICE_ARCH})
@@ -1045,46 +1078,34 @@ def rocm_path(environ=None) -> str | None:
     return None
 
 
-def rocminfo_path(environ=None) -> str | None:
-    """rocminfo on PATH, else under $ROCM_PATH/bin or /opt/rocm/bin (Ubuntu 24.04 + ROCm 10.2)."""
+def _rocm_tool_path(name: str, environ=None) -> str | None:
     if os.name == "nt":
         return None
     env = os.environ if environ is None else environ
     base = (env.get("ROCM_PATH") or "").strip()
     if base:
-        cand = Path(base) / "bin" / "rocminfo"
+        cand = Path(base) / "bin" / name
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand)
-    tool = shutil.which("rocminfo")
+    tool = shutil.which(name)
     if tool:
         return tool
     root = rocm_path(env)
     if root:
-        cand = Path(root) / "bin" / "rocminfo"
+        cand = Path(root) / "bin" / name
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand)
     return None
+
+
+def rocminfo_path(environ=None) -> str | None:
+    """rocminfo on PATH, else under $ROCM_PATH/bin or /opt/rocm/bin (Ubuntu 24.04 + ROCm 10.2)."""
+    return _rocm_tool_path("rocminfo", environ)
 
 
 def rocm_smi_path(environ=None) -> str | None:
     """rocm-smi on PATH, else under $ROCM_PATH/bin or /opt/rocm*/bin (Ubuntu 24.04 + ROCm 10.2)."""
-    if os.name == "nt":
-        return None
-    env = os.environ if environ is None else environ
-    base = (env.get("ROCM_PATH") or "").strip()
-    if base:
-        cand = Path(base) / "bin" / "rocm-smi"
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return str(cand)
-    tool = shutil.which("rocm-smi")
-    if tool:
-        return tool
-    root = rocm_path(env)
-    if root:
-        cand = Path(root) / "bin" / "rocm-smi"
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return str(cand)
-    return None
+    return _rocm_tool_path("rocm-smi", environ)
 
 
 def _run_probe(cmd: list[str], timeout: float = 8.0, max_bytes: int = 4 << 20) -> tuple[int, str]:
@@ -1106,7 +1127,6 @@ def _run_probe(cmd: list[str], timeout: float = 8.0, max_bytes: int = 4 << 20) -
         out_bytes, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         if os.name != "nt":
-            import signal
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
@@ -1168,7 +1188,7 @@ def nvidia_driver_version() -> str | None:
     versions = _smi_query("driver_version")
     if not versions:                      # Linux without nvidia-smi (Fedora: it is in xorg-x11-drv-nvidia-cuda): the kernel module says
         try:
-            found = re.search(r"Kernel Module\s+(\d+(?:\.\d+)+)", Path("/proc/driver/nvidia/version").read_text(encoding="utf-8", errors="replace"))
+            found = _NVIDIA_MOD_RE.search(Path("/proc/driver/nvidia/version").read_text(encoding="utf-8", errors="replace"))
             versions = [found.group(1)] if found else []
         except OSError:
             versions = []
@@ -1301,9 +1321,17 @@ def hip_cards_present(kfd_root: str | None = None) -> list[dict]:
     except OSError:
         return []
     cards: list[dict] = []
+    def _read_props(path: Path) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split(None, 1)
+            if len(parts) == 2:
+                out[parts[0]] = parts[1]
+        return out
+
     for node in nodes:
         try:
-            props = dict(line.split(None, 1) for line in (node / "properties").read_text(encoding="utf-8", errors="replace").splitlines() if len(line.split(None, 1)) == 2)
+            props = _read_props(node / "properties")
             version, simd = int(props.get("gfx_target_version", "0")), int(props.get("simd_count", "0"))
         except (OSError, ValueError):
             continue
@@ -1312,9 +1340,9 @@ def hip_cards_present(kfd_root: str | None = None) -> list[dict]:
         vram = 0
         try:
             for bank in sorted((node / "mem_banks").iterdir()):
-                text = dict(line.split(None, 1) for line in (bank / "properties").read_text(encoding="utf-8", errors="replace").splitlines() if len(line.split(None, 1)) == 2)
-                if str(text.get("heap_type", "")).strip() in ("1", "2"):
-                    vram += int(str(text.get("size_in_bytes", "0")).strip() or 0)
+                text = _read_props(bank / "properties")
+                if text.get("heap_type", "").strip() in ("1", "2"):
+                    vram += int(text.get("size_in_bytes", "0").strip() or 0)
         except (OSError, ValueError):
             pass
         cards.append({"index": len(cards), "arch": f"gfx{version // 10000}{version // 100 % 100:x}{version % 100:x}", "vram_gb": vram / 2 ** 30})
@@ -1356,11 +1384,10 @@ def arch_notice(built: tuple[str, ...], here: list[str]) -> str:
     if here and all(a in NO_PACKAGE_HIP for a in here):      # asking for "the RX 6000 build" would send the person to one that does not exist
         have = sorted({hip_family(a) for a in here})
         return (f"This computer has an AMD {' and '.join(have)} card ({', '.join(sorted(set(here)))}). {no_package_note(here)}")
-    built_for = sorted({hip_family(a) for a in built})
-    have = sorted({hip_family(a) for a in here})
-    make = lambda names: " and ".join(names)  # noqa: E731
-    return (f"This build of Strata is for AMD {make(built_for)} cards. This computer has an AMD {make(have)} card ({', '.join(sorted(set(here)))}). "
-            f"Ask for the {make(have)} build.")
+    built_for = " and ".join(sorted({hip_family(a) for a in built}))
+    have = " and ".join(sorted({hip_family(a) for a in here}))
+    return (f"This build of Strata is for AMD {built_for} cards. This computer has an AMD {have} card ({', '.join(sorted(set(here)))}). "
+            f"Ask for the {have} build.")
 
 
 RELEASES_URL = "https://github.com/Niko1221/Strata/releases"
@@ -1516,12 +1543,19 @@ def status(root: Path | None = None, *, backend: str | None = None, full: bool =
         detected, how = detect_backend()
     except ComponentProblem as exc:
         detected, how = None, str(exc)
+    state = _read_update_state(base)
+    eng_state = state.get("engine") if isinstance(state.get("engine"), dict) else {}
+    pinned = _safe_folder_name(eng_state.get("pinned"))
+    prev_cand = _safe_folder_name(eng_state.get("previous"))
+    previous = prev_cand if prev_cand and (engine_dir(base) / prev_cand / MANIFEST).is_file() else None
+    installed_ver = max((item.version for item in found), key=_version_key, default=None)
+    offers = _offers_from_state(state, base, installed_ver, has_installed=True)
     report = {"schema_version": 1, "components_dir": str(base), "platform": host_platform(),
               "backend": backend or detected, "backend_source": "requested" if backend else how,
               "installed": [item.to_dict() for item in found], "problems": problems,
               "engine": None, "usable": False, "notice": None, "acquires": False,
-              "pinned": pinned_folder(base), "previous": previous_folder(base), "update_notice": cached_notice(base),
-              "update_available": cached_offers(base)}
+              "pinned": pinned, "previous": previous, "update_notice": _notice_from_offers(offers),
+              "update_available": offers}
     try:
         chosen = resolve(base, backend=backend, full=full)
         report["engine"] = chosen.to_dict()

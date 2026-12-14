@@ -35,10 +35,10 @@ import os
 import platform
 import re
 import shutil
-import stat
 import signal
+import socket
+import stat
 import subprocess
-import sys
 import threading
 import time
 import traceback
@@ -248,10 +248,10 @@ def proc_identity(pid) -> str | None:
             return f"win:{(c.dwHighDateTime << 32) | c.dwLowDateTime}"
         finally:
             _k32.CloseHandle(h)
-    stat = Path(f"/proc/{pid}/stat")
+    stat_path = Path(f"/proc/{pid}/stat")
     if _has_proc():
         try:
-            fields = stat.read_text(encoding="utf-8", errors="replace").rsplit(")", 1)[1].split()
+            fields = stat_path.read_text(encoding="utf-8", errors="replace").rsplit(")", 1)[1].split()
         except (OSError, IndexError):
             return None
         if fields[0] in ("Z", "X"):                     # a zombie has ended
@@ -502,6 +502,8 @@ _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # local
 
 def http_json(url: str, method="GET", body=None, api_key=None, timeout=3.0):
     """(status, JSON or None); status 0 when nothing answers."""
+    if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+        return 0, None
     data = json.dumps(body).encode() if body is not None else (b"" if method == "POST" else None)
     req = urllib.request.Request(url, data=data, method=method, headers={"Content-Type": "application/json"})
     if api_key:
@@ -527,7 +529,6 @@ def port_accepts(port: int, host="127.0.0.1", timeout=0.4) -> bool:
     """True when something is listening on the port. A connect to a listening loopback port completes at once, whatever the program behind it
     is doing; a port nobody listens on takes about two seconds on Windows to say no (the whole HTTP timeout), so the status check asks this
     first and only then spends its longer timeouts (A9, 0.2.16 retest: 2.0 s of the app's first read was one closed port)."""
-    import socket
     try:
         socket.create_connection((host, port), timeout=timeout).close()
         return True
@@ -536,7 +537,6 @@ def port_accepts(port: int, host="127.0.0.1", timeout=0.4) -> bool:
 
 
 def port_free(port: int, host="127.0.0.1") -> bool:
-    import socket
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.bind((host, port))
@@ -548,6 +548,9 @@ def port_free(port: int, host="127.0.0.1") -> bool:
 # ------------------------------------------------------------------------------------------------ validation
 class ToolError(Exception):
     """A clear message for the AI (and its user): the tool result is an error, the server goes on."""
+
+
+_INT_STR_RE = re.compile(r"\d{1,7}")
 
 
 def check_schema(schema: dict, args) -> dict:
@@ -569,7 +572,7 @@ def check_schema(schema: dict, args) -> dict:
         if t == "integer" and (isinstance(v, bool) or not isinstance(v, int)):
             if isinstance(v, float) and v.is_integer():
                 v = args[k] = int(v)
-            elif isinstance(v, str) and re.fullmatch(r"\d{1,7}", v.strip()):
+            elif isinstance(v, str) and _INT_STR_RE.fullmatch(v.strip()):
                 v = args[k] = int(v.strip())              # some clients send numbers as strings
             else:
                 raise ToolError(f"{k} must be a whole number")
@@ -2142,7 +2145,7 @@ def files_progress(prog: dict, job: dict, files: list) -> dict:
                         "done_gb": round(done_gb, 3), "total_gb": round(total_gb, 3),
                         "remaining_gb": round(max(0.0, total_gb - done_gb), 3),
                         # 100 only when every file is whole (DL99: the bar stopped at 99% with everything in)
-                        "percent": (100 if all(x["state"] == "done" for x in parts) else min(99, int(100 * done_gb / total_gb))) if total_gb else 0}
+                        "percent": (100 if all(x["state"] == "done" for x in parts) else min(99, int(100 * done_gb / total_gb))) if total_gb > 0 else 0}
     prog["parts"] = parts
     return prog
 
@@ -2162,7 +2165,7 @@ def draft_progress(prog: dict, job: dict, dl: dict) -> dict:
     prog["parts"] = parts
     prog["download"] = {"file": "Draft layer", "done_gb": round(done, 3), "total_gb": round(total, 3),
                         "remaining_gb": round(max(0.0, total - done), 3),
-                        "percent": min(99, int(100 * done / total)) if total else 0}
+                        "percent": min(99, int(100 * done / total)) if total > 0 else 0}
     return prog
 
 
@@ -2202,28 +2205,36 @@ def combined_progress(prog: dict, job: dict) -> dict:
         pass
     if not done:                                        # nothing on disk yet: the log's own line is all there is
         return prog
-    done_gb = min(done / 1e9, float(total))
-    prog["download"] = {"file": "model files", "done_gb": round(done_gb, 3), "total_gb": float(total),
-                        "remaining_gb": round(max(0.0, float(total) - done_gb), 3),
-                        "percent": min(99, int(100 * done_gb / float(total))) if total else 0}
+    total_f = float(total)
+    if not (math.isfinite(total_f) and total_f > 0):
+        return prog
+    done_gb = min(done / 1e9, total_f)
+    prog["download"] = {"file": "model files", "done_gb": round(done_gb, 3), "total_gb": total_f,
+                        "remaining_gb": round(max(0.0, total_f - done_gb), 3),
+                        "percent": min(99, int(100 * done_gb / total_f))}
     # The parts of the whole job, for a progress bar that sums them (the job that fetches the engine adds its own part):
     # {kind, name, done_gb, total_gb, state}
     prog["parts"] = [{"kind": "model", "name": "Model files", "done_gb": prog["download"]["done_gb"],
-                      "total_gb": float(total), "state": "downloading"}]
+                      "total_gb": total_f, "state": "downloading"}]
     return prog
+
+
+_STEP_RE = re.compile(r"=== Step (\d+): (.+?) ===")
+_DL_LINE_RE = re.compile(r"\s*(\S.*?): +([\d.]+) / ([\d.]+) GB \((\d+)%\)")
 
 
 def install_progress(lines: list[str]) -> dict:
     """setup's progress from its output: the step, a download's percentage, a failure."""
     step, title, dl, err = None, None, None, None
     for i, line in enumerate(lines):
-        m = re.search(r"=== Step (\d+): (.+?) ===", line)
+        m = _STEP_RE.search(line)
         if m:
             step, title, err, dl = int(m.group(1)), m.group(2), None, None      # a download figure belongs to its own step
-        m = re.match(r"\s*(\S.*?): +([\d.]+) / ([\d.]+) GB \((\d+)%\)", line)
-        if m:
-            dl = {"file": m.group(1), "done_gb": float(m.group(2)), "total_gb": float(m.group(3)),
-                  "percent": int(m.group(4))}
+        else:
+            m = _DL_LINE_RE.match(line)
+            if m:
+                dl = {"file": m.group(1), "done_gb": float(m.group(2)), "total_gb": float(m.group(3)),
+                      "percent": int(m.group(4))}
         if line.strip().startswith("[X]"):
             err = line.strip()[3:].strip()
             if i + 1 < len(lines) and lines[i + 1].startswith("       "):
@@ -2291,6 +2302,8 @@ def own_nvidia_gpus() -> list:
             idx, name, mem, cc, drv = [x.strip() for x in line.split(",")]
             try:
                 mem_gb = float(mem) / 1024.0
+                if not math.isfinite(mem_gb) or mem_gb < 0:
+                    raise ValueError
             except ValueError:
                 if platform.machine().lower() not in ("aarch64", "arm64"):
                     raise            # as before on x86: a card whose memory nvidia-smi does not report is not listed
@@ -2711,7 +2724,6 @@ class Tools:
                 except OSError as e:
                     if p.exists() or p.is_symlink():
                         failed.append(f"{p.name}: {e}")
-            files, dirs = s.model_paths(s.read_config(config)) if config.exists() else ([], [])
             for p in {x.parent for x in [Path(i["path"]) for i in plan["remove"]] if x.suffix == ".gguf"}:
                 try:
                     p.rmdir()                           # the model's own folder, when nothing else is in it
@@ -2815,7 +2827,7 @@ class Tools:
 
     def install_plan(self, family, model, context, vision, kv, gpu, gpus, backend, low_ram, port, data_dir, gguf_dir=None, drafter=None, mtp=None, custom_label=None):
         s = self.s
-        models, families, contexts, _src = s.tables()
+        models, families, _contexts, _src = s.tables()
         if gpu is not None and gpus is not None:
             raise ToolError("give gpu (one card) or gpus (several), not both")
         if sys.version_info < (3, 10) or (WIN and sys.maxsize <= 2**32):
@@ -3090,7 +3102,7 @@ class Tools:
 
     def wait_ready(self, p, ident, port, desc, wait_seconds, log_path) -> dict:
         s = self.s
-        end = time.time() + wait_seconds
+        end = time.monotonic() + wait_seconds
         while True:
             if p.poll() is not None or not proc_alive(p.pid, ident):
                 tail = read_tail(log_path, 15)
@@ -3108,7 +3120,7 @@ class Tools:
                 return {"summary": f"Strata is running: {info.get('model')} on http://127.0.0.1:{port}/v1 "
                                    "(OpenAI and Anthropic APIs; chat page at http://127.0.0.1:" + str(port) + "/)",
                         "server": {**info, "pid": p.pid}}
-            if time.time() >= end:
+            if time.monotonic() >= end:
                 return {"summary": f"Strata is loading {desc['model']} (this takes 1-3 minutes; the PC may be slow "
                                    "meanwhile). Check with strata_status in a minute.",
                         "loading": {"pid": p.pid, "port": port,
@@ -3209,9 +3221,9 @@ class Tools:
         body = {"model": target.get("model") or "strata", "max_tokens": max_tokens, "temperature": 0,
                 "reasoning_effort": "none", "stream": False,
                 "messages": [{"role": "user", "content": BENCH_PROMPT}]}
-        t0 = time.time()
+        t0 = time.monotonic()
         st, r = http_json(f"http://127.0.0.1:{p}/v1/chat/completions", "POST", body, api_key=key, timeout=600)
-        wall = time.time() - t0
+        wall = time.monotonic() - t0
         if st != 200 or not isinstance(r, dict):
             msg = (r or {}).get("error", {}).get("message") if isinstance(r, dict) else None
             raise ToolError(f"the request failed (HTTP {st}): {msg or 'no answer'}")
@@ -3300,7 +3312,7 @@ class McpServer:
         self.write_lock = threading.Lock()
         self.protocol = PROTOCOL
 
-    def send(self, msg: dict) -> None:
+    def send(self, msg: dict | list) -> None:
         data = (json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8")
         with self.write_lock:
             self.out.write(data)
@@ -3390,10 +3402,7 @@ class McpServer:
         if isinstance(msg, list):
             out = [r for r in (self.handle(m) for m in msg) if r is not None]
             if out:
-                data = (json.dumps(out, ensure_ascii=False) + "\n").encode("utf-8")
-                with self.write_lock:
-                    self.out.write(data)
-                    self.out.flush()
+                self.send(out)
             return
         r = self.handle(msg)
         if r is not None:
@@ -3417,8 +3426,11 @@ def install_job(spec_path: str) -> int:
         except (OSError, ValueError):
             old = {}
         tmp = result.with_suffix(".tmp")
-        tmp.write_text(json.dumps({**old, "job": spec["job"], **kw}, indent=1), encoding="utf-8")
-        os.replace(tmp, result)
+        try:
+            tmp.write_text(json.dumps({**old, "job": spec["job"], **kw}, indent=1), encoding="utf-8")
+            os.replace(tmp, result)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     py = Path(spec["python"])
     src = Path(spec.get("src") or root)

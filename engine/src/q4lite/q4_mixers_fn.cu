@@ -46,17 +46,13 @@ inline bool mixers_dev_is_warp32(int dev) {
 //     across gfx1101's 60 CUs instead of 8 blocks (4 warps/block) in stock fwht128, with bit-identical math.
 //  2) Extended gemv_f32_pair fusion up to N/B <= 16 in gdn / gdn_batch / gdn_seg.
 inline bool mixers_wave32_enabled() {
-    static const bool env_on = env_is_one("STRATA_Q4_MIXERS_WAVE32");
-    if (!env_on) return false;
+    if (!env_is_one("STRATA_Q4_MIXERS_WAVE32")) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
     return mixers_dev_is_warp32(dev);
 }
 
-inline bool gdn_qkv_legacy_copy_enabled() {
-    static const bool on = env_starts_one("STRATA_Q4_GDN_QKV_LEGACY_COPY");
-    return on;
-}
+inline bool gdn_qkv_legacy_copy_enabled() { return env_starts_one("STRATA_Q4_GDN_QKV_LEGACY_COPY"); }
 
 inline bool is_aligned16(const void* p) {
     return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
@@ -221,6 +217,17 @@ public:
                 if (!kes_[k]->init(pk, std::min(opt.kv_init_cells, max_ctx_), err)) return false;
             }
         }
+        auto assign_attn_st = [&](KvElastic* ke, int& seen, AttnState& st, const char* tag) -> bool {
+            if (ke) {
+                uint8_t* pl[4];
+                for (int j = 0; j < np; ++j) pl[j] = ke->pool(seen * np + j);
+                if (!attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, np, st)) { err = tag; return false; }
+                ++seen;
+                return true;
+            }
+            if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), st)) { err = tag; return false; }
+            return true;
+        };
         for (int il = 0; il < nl; ++il) {
             if (!c.is_full[il]) {
                 G& g = gdn_[il];
@@ -233,12 +240,7 @@ public:
                 if (!gdn_verify_assign(gs_, take(gdn_verify_bytes(gs_)), g.vb)) { err = "gdn verify"; return false; }
             } else {
                 A& a = attn_[il];
-                if (ke_) {
-                    uint8_t* pl[4];
-                    for (int j = 0; j < np; ++j) pl[j] = ke_->pool(n_attn_seen * np + j);
-                    if (!attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, np, a.st)) { err = "attn state"; return false; }
-                    ++n_attn_seen;
-                } else if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state"; return false; }
+                if (!assign_attn_st(ke_, n_attn_seen, a.st, "attn state")) return false;
                 float* gam = (float*) take((size_t) (2 * as_.hd + 2 * as_.ixd) * 4);
                 const AttnLayer& L = m.layers[il].attn;
                 attn_gamma_1pw(L.q_norm, gam, as_.hd, own_);
@@ -260,12 +262,7 @@ public:
                     if (!gdn_verify_assign(gs_, take(gdn_verify_bytes(gs_)), g.vb)) { err = "gdn verify"; return false; }
                 } else {
                     A& a = attn_[sl];
-                    if (ke_) {
-                        uint8_t* pl[4];
-                        for (int j = 0; j < np; ++j) pl[j] = ke_->pool(n_attn_seen * np + j);
-                        if (!attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, np, a.st)) { err = "attn state"; return false; }
-                        ++n_attn_seen;
-                    } else if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state"; return false; }
+                    if (!assign_attn_st(ke_, n_attn_seen, a.st, "attn state")) return false;
                     a.w = attn_[il].w;
                     if (!attn_verify_assign(as_, take(attn_verify_bytes(as_)), a.vb)) { err = "attn verify"; return false; }
                 }
@@ -281,12 +278,7 @@ public:
                     g.w = gdn_[il].w;
                 } else {
                     A& a = attn_[sl];
-                    if (ke_) {
-                        uint8_t* pl[4];
-                        for (int j = 0; j < np; ++j) pl[j] = kes_[k]->pool(n_seen * np + j);
-                        if (!attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, np, a.st)) { err = "attn state (slot)"; return false; }
-                        ++n_seen;
-                    } else if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state (slot)"; return false; }
+                    if (!assign_attn_st(ke_ ? kes_[k] : nullptr, n_seen, a.st, "attn state (slot)")) return false;
                     a.w = attn_[il].w;
                 }
             }
@@ -507,8 +499,7 @@ public:
         float* qkv_dst = (do_verify && !gdn_qkv_legacy_copy_enabled() && g.vb.qkv) ? g.vb.qkv : pj_qkv_;
         gemv_dense(W.qkv, xr, N, qkv_dst, c.conv_dim(), s);
         gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
-        const bool eager_verify_opt = env_default_on("STRATA_Q4_EAGER_VERIFY_OPT");
-        if (N <= 4 || ((eager_verify_opt || mixers_wave32_enabled()) && N <= 16)) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
+        if (N <= 4 || (N <= 16 && (env_default_on("STRATA_Q4_EAGER_VERIFY_OPT") || mixers_wave32_enabled()))) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
         else {
             L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);
             L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s);
@@ -645,27 +636,8 @@ public:
 
     bool rollback(int pos0, int n_keep, std::string& err) override {
         cudaDeviceSynchronize();   // the engine's stream is not ours: order the commit after its work (rollback has no stream argument)
-        bool gdn_keep_written = false;
-        for (int il = 0; il < nl_ * T_; ++il) {   // slot 0 only (MTP)
-            G& g = gdn_[il];
-            if (g.pending) {
-                if (n_keep > g.vb.n) { err = "rollback: n_keep exceeds the window"; return false; }
-                // Wave 13b: write shared gsc_.keep once for the first pending GDN layer (-29 launches/rollback).
-                if (!gdn_commit(gs_, g.w, g.st, gsc_, g.vb, n_keep, own_, err, /*write_keep=*/!gdn_keep_written)) return false;
-                if (n_keep > 0) gdn_keep_written = true;
-                g.pending = false;
-                pos_[il] = pos0 + n_keep;
-            }
-            A& a = attn_[il];
-            if (a.pending) {
-                if (n_keep > a.vb.n) { err = "rollback: n_keep exceeds the window"; return false; }
-                if (!attn_rollback(as_, a.w, a.st, asc_, a.vb, n_keep, own_, err, opt_)) return false;
-                a.pending = false;
-                pos_[il] = pos0 + n_keep;
-            }
-        }
+        if (!rollback_async(pos0, n_keep, own_, err)) return false;
         cudaStreamSynchronize(own_);
-        verify_mode_ = false;
         return true;
     }
 

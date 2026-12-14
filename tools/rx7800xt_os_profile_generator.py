@@ -112,7 +112,6 @@ LINUX_UNSET_GUARDRAILS: Tuple[str, ...] = tuple(
 
 _RE_WSL2 = re.compile(r"(microsoft|wsl)", re.IGNORECASE)
 _RE_THP_ACTIVE = re.compile(r"\[([^\]]+)\]")
-_RE_NTFS_MNT = re.compile(r"^/mnt/[a-zA-Z](?:/|$)")
 
 
 # ---------------------------------------------------------------------------
@@ -189,19 +188,13 @@ class LinuxHostProbe:
         os_id = self._parse_os_release_field(os_rel, "ID")
         os_ver = self._parse_os_release_field(os_rel, "VERSION_ID")
 
-        rocm_ver = (
-            self._read_text(self.rocm_path / ".info" / "version").strip()
-            or self._read_text(self.rocm_path / ".info" / "version-rocm").strip()
-        )
+        rocm_ver = self._read_rocm_version(self.rocm_path)
         if not rocm_ver and self.rocm_path == Path("/opt/rocm"):
             try:
                 opt_dir = Path("/opt")
                 if opt_dir.is_dir():
                     for cand in sorted(opt_dir.glob("rocm-*"), reverse=True):
-                        ver = (
-                            self._read_text(cand / ".info" / "version").strip()
-                            or self._read_text(cand / ".info" / "version-rocm").strip()
-                        )
+                        ver = self._read_rocm_version(cand)
                         if ver:
                             rocm_ver = ver
                             break
@@ -239,6 +232,13 @@ class LinuxHostProbe:
             has_dev_kfd=has_kfd,
         )
 
+    @classmethod
+    def _read_rocm_version(cls, base: Path) -> str:
+        return (
+            cls._read_text(base / ".info" / "version").strip()
+            or cls._read_text(base / ".info" / "version-rocm").strip()
+        )
+
     @staticmethod
     def _read_text(path: Path) -> str:
         try:
@@ -271,7 +271,7 @@ def find_ntfs_mnt_paths(paths: Sequence[str]) -> List[str]:
         if not raw:
             continue
         p = raw.strip()
-        if _RE_NTFS_MNT.match(p) or p.startswith("/mnt/"):
+        if p.startswith("/mnt/"):
             hits.append(p)
     return hits
 

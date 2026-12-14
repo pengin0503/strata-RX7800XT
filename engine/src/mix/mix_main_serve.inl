@@ -17,6 +17,24 @@
         auto now_s = []() {
             return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
         };
+        auto parse_strict_long = [](const std::string& s, long& out) -> bool {
+            if (s.empty()) return false;
+            errno = 0;
+            char* end = nullptr;
+            const long v = std::strtol(s.c_str(), &end, 10);
+            if (end == s.c_str() || *end != '\0' || errno == ERANGE) return false;
+            out = v;
+            return true;
+        };
+        auto parse_strict_float = [](const std::string& s, float& out) -> bool {
+            if (s.empty()) return false;
+            errno = 0;
+            char* end = nullptr;
+            const float v = std::strtof(s.c_str(), &end);
+            if (end == s.c_str() || *end != '\0' || errno == ERANGE || !std::isfinite(v)) return false;
+            out = v;
+            return true;
+        };
 
         struct ServeInputState {
             std::atomic<bool> stop_flag{false};
@@ -55,8 +73,9 @@
         std::string model_base = mix_path;
         auto slash = model_base.find_last_of("/\\");
         if (slash != std::string::npos) model_base = model_base.substr(slash + 1);
-        proto("INFO engine=strata-mix-serve-0 arch=qwen4exp_mix1 backend=hip model=%s layers=40 vocab=%zu chunk=%d session_reuse=1 kv=%s spec=%s images=0",
-              model_base.c_str(), vocab.size(), prefill_chunk, kv_name.c_str(), enable_spec ? "mtp" : "off");
+        proto("INFO engine=strata-mix-serve-0 arch=qwen4exp_mix1 backend=hip model=%s layers=40 vocab=%zu chunk=%d session_reuse=1 kv=%s spec=%s images=0 loras=%d lora_active=%d",
+              model_base.c_str(), vocab.size(), prefill_chunk, kv_name.c_str(), enable_spec ? "mtp" : "off",
+              rt.loaded_lora_count, rt.active_lora_count());
         proto("READY %d stop", rt.max_ctx);
 
         struct AdaptiveSpecLenController {
@@ -105,11 +124,7 @@
                 const int a = std::clamp(accepted, 0, d);
                 const float obs = static_cast<float>(a) / static_cast<float>(d);
                 p_ewma = 0.75f * p_ewma + 0.25f * obs;
-                if (a == 0) {
-                    ++zero_streak;
-                } else {
-                    zero_streak = 0;
-                }
+                zero_streak = (a == 0) ? (zero_streak + 1) : 0;
                 if (cooldown > 0) --cooldown;
 
                 cur_k = std::clamp(cur_k, 1, hi);
@@ -138,6 +153,81 @@
             }
             if (line.empty()) continue;
             if (line == "QUIT") break;
+            if (line == "LORA_LIST") {
+                for (size_t i = 0; i < rt.loaded_loras.size(); ++i) {
+                    const auto& lm = rt.loaded_loras[i];
+                    proto("LORA %zu scale=%.6f rank=%d tensors=%d path=%s",
+                          i, lm.scale, lm.max_rank, lm.tensor_count, lm.path.c_str());
+                }
+                proto("OK LORA_LIST count=%zu lora_active=%d", rt.loaded_loras.size(), rt.active_lora_count());
+                continue;
+            }
+            if (line == "LORA_SCALE" || line.rfind("LORA_SCALE ", 0) == 0) {
+                std::istringstream lss(line);
+                std::string lcmd, idx_str, scale_str, extra;
+                long idx_val = -1;
+                float new_scale = 0.0f;
+                if (!(lss >> lcmd >> idx_str) || !parse_strict_long(idx_str, idx_val) ||
+                    idx_val < 0 || idx_val >= static_cast<long>(rt.loaded_lora_count)) {
+                    proto("ERR invalid_lora_index");
+                    continue;
+                }
+                if (!(lss >> scale_str) || (lss >> extra) || !parse_strict_float(scale_str, new_scale)) {
+                    proto("ERR invalid_lora_scale");
+                    continue;
+                }
+                const int idx = static_cast<int>(idx_val);
+                if (!rt.set_lora_scale(idx, new_scale)) {
+                    proto("ERR invalid_lora_index");
+                    continue;
+                }
+                if (enable_spec && !rt.lm_head_loras.empty()) {
+                    size_t f16_li = 0, q8_li = 0;
+                    for (const auto& lp : rt.lm_head_loras) {
+                        if (lp.is_q8_0) {
+                            if (q8_li < mtp.lm_head_loras_q8.size()) mtp.lm_head_loras_q8[q8_li].eff_scale = lp.scale;
+                            ++q8_li;
+                        } else {
+                            if (f16_li < mtp.lm_head_loras.size()) mtp.update_lora_scale(f16_li, lp.scale);
+                            ++f16_li;
+                        }
+                    }
+                    mtp.invalidate_graphs();
+                }
+                resident.clear();
+                proto("OK LORA_SCALE idx=%d scale=%.6f", idx, new_scale);
+                continue;
+            }
+            if (line == "LORA_LAYER_MASK" || line.rfind("LORA_LAYER_MASK ", 0) == 0) {
+                std::istringstream lss(line);
+                std::string lcmd, idx_str, start_str, end_str, scale_str, extra;
+                long idx_val = -1, start_val = -1, end_val = -1;
+                float new_scale = 0.0f;
+                if (!(lss >> lcmd >> idx_str) || !parse_strict_long(idx_str, idx_val) ||
+                    idx_val < 0 || idx_val >= static_cast<long>(rt.loaded_lora_count)) {
+                    proto("ERR invalid_lora_index");
+                    continue;
+                }
+                if (!(lss >> start_str >> end_str) || !parse_strict_long(start_str, start_val) ||
+                    !parse_strict_long(end_str, end_val)) {
+                    proto("ERR invalid_layer_range");
+                    continue;
+                }
+                if (!(lss >> scale_str) || (lss >> extra) || !parse_strict_float(scale_str, new_scale)) {
+                    proto("ERR invalid_lora_scale");
+                    continue;
+                }
+                const int idx = static_cast<int>(idx_val);
+                const int start_layer = static_cast<int>(start_val);
+                const int end_layer = static_cast<int>(end_val);
+                if (!rt.set_lora_layer_mask(idx, start_layer, end_layer, new_scale)) {
+                    proto("ERR invalid_layer_range");
+                    continue;
+                }
+                resident.clear();
+                proto("OK LORA_LAYER_MASK idx=%d start=%d end=%d scale=%.6f", idx, start_layer, end_layer, new_scale);
+                continue;
+            }
             if (line.rfind("GEN ", 0) != 0) {
                 proto("ERR unknown command");
                 continue;
@@ -209,11 +299,28 @@
             const size_t new_n = req_ids.size() - reused;
             int next_tok = -1;
             int32_t srv_draft[5] = {};
-            int srv_k = adaptive_spec_on ? adaptive_spec.start_turn(std::clamp(spec_k, 1, max_spec_k), max_spec_k) : std::clamp(spec_k, 1, 4);
-            bool prefill_cancelled = false;
+            int srv_k = adaptive_spec_on
+                            ? adaptive_spec.start_turn(std::clamp(spec_k, 1, max_spec_k), max_spec_k)
+                            : std::clamp(spec_k, 1, 4);
             if (new_n > 1 && prefill_chunk != 0) {
                 const int batch_n = static_cast<int>(new_n) - 1;
-                rt.prefill_chunks(req_ids.data() + reused, batch_n, prefill_chunk);
+                const bool feed_mtp_kv = enable_spec && (req_ids.size() <= 64);
+                rt.prefill_chunks(
+                    req_ids.data() + reused,
+                    batch_n,
+                    prefill_chunk,
+                    feed_mtp_kv
+                        ? std::function<void(const float*, int, int)>([&](const float* d_h_chunk, int off0, int n_c) {
+                              for (int i = 0; i < n_c; ) {
+                                  const int step_n = std::min(4, n_c - i);
+                                  const int abs_pos = static_cast<int>(reused) + off0 + i;
+                                  mtp.step(d_h_chunk + static_cast<size_t>(i) * rt.kHD,
+                                           req_ids.data() + abs_pos + 1,
+                                           step_n, abs_pos, /*commit_kv=*/true, /*want_next=*/false);
+                                  i += step_n;
+                              }
+                          })
+                        : std::function<void(const float*, int, int)>{});
                 next_tok = rt.step(req_ids.back(), /*want_next=*/true, false);
                 if (enable_spec) {
                     const int32_t mtp_tok = next_tok;
@@ -227,7 +334,7 @@
                 }
             } else {
                 for (size_t i = reused; i < req_ids.size(); ++i) {
-                    if (input_state->stop_flag.load(std::memory_order_relaxed)) { prefill_cancelled = true; break; }
+                    if (input_state->stop_flag.load(std::memory_order_acquire)) break;
                     const bool is_last = (i + 1 == req_ids.size());
                     next_tok = rt.step(req_ids[i], is_last, false);
                     if (enable_spec) {
@@ -249,6 +356,7 @@
             const double prefill_tps = (prompt_ms > 0.0) ? (new_n / (prompt_ms / 1000.0)) : 0.0;
             proto("PP %zu %zu %.1f %.1f", new_n, new_n, prompt_ms, prefill_tps);
 
+            const bool prefill_cancelled = input_state->stop_flag.load(std::memory_order_acquire);
             if (prefill_cancelled) {
                 rt.reset();
                 if (enable_spec) mtp.reset();
@@ -264,19 +372,19 @@
                 if (tok == eos_id || tok == eot_id || tok == pad_id) return true;
                 return vocab.size() > 248046 && (tok == 248046 || tok == 248044);
             };
-            if (prefill_cancelled || input_state->stop_flag.load(std::memory_order_relaxed)) {
+            if (prefill_cancelled || input_state->stop_flag.load(std::memory_order_acquire)) {
                 reason = "cancel";
             } else if (req_max_new == 0) {
                 reason = "length";
             } else if (!enable_spec) {
                 for (int step_i = 0; step_i < req_max_new; ++step_i) {
-                    if (input_state->stop_flag.load(std::memory_order_relaxed)) { reason = "cancel"; break; }
+                    if (input_state->stop_flag.load(std::memory_order_acquire)) { reason = "cancel"; break; }
                     if (rt.pos + 1 >= rt.max_ctx) { reason = "length"; break; }
                     const int tok = next_tok;
                     if (is_stop_tok(tok)) { reason = "stop"; break; }
                     proto("T %d", tok);
                     ++made;
-                    if (step_i + 1 < req_max_new && !input_state->stop_flag.load(std::memory_order_relaxed)) {
+                    if (step_i + 1 < req_max_new && !input_state->stop_flag.load(std::memory_order_acquire)) {
                         resident.push_back(tok);
                         next_tok = rt.step(tok, /*want_next=*/true, false);
                     }
@@ -290,7 +398,7 @@
                     ++made;
                     float ema_acc = 0.70f;
                     bool done_gen = (made >= req_max_new);
-                    while (!done_gen && !input_state->stop_flag.load(std::memory_order_relaxed)) {
+                    while (!done_gen && !input_state->stop_flag.load(std::memory_order_acquire)) {
                         if (rt.pos + srv_k + 2 >= rt.max_ctx) { reason = "length"; break; }
                         const int N = srv_k + 1;
                         int32_t win[5] = {next_tok, srv_draft[0], srv_draft[1], srv_draft[2], srv_draft[3]};
@@ -314,8 +422,8 @@
                                 break;
                             }
                         }
-                        if (done_gen || input_state->stop_flag.load(std::memory_order_relaxed)) {
-                            if (input_state->stop_flag.load(std::memory_order_relaxed)) reason = "cancel";
+                        if (done_gen || input_state->stop_flag.load(std::memory_order_acquire)) {
+                            if (input_state->stop_flag.load(std::memory_order_acquire)) reason = "cancel";
                             if (pos_before + keep <= rt.max_ctx) {
                                 (void)mtp.step(rt.d_h, am, keep, pos_before, /*commit_kv=*/true, /*want_next=*/false);
                             } else {
@@ -355,4 +463,5 @@
             proto("STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.2f", decode_tps, prefill_tps);
             proto("DONE %d %zu %.1f %.1f %s 0 0 %zu 0 0", made, req_ids.size(), prompt_ms, decode_ms, reason, reused);
         }
+        if (proto_out != stdout) std::fclose(proto_out);
         return 0;

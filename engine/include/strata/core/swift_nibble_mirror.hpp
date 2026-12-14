@@ -18,6 +18,7 @@ constexpr int kExperts = 256;
 constexpr size_t kMirrorBytes = nibble::kGuBytes * kExperts;
 constexpr size_t kMirrorHeaderBytes = 1024u;  // 256-byte aligned header preceding mirrored slots
 constexpr uint32_t kMirrorHeaderMagic = 0x534E4D32u;  // 'SNM2'
+constexpr int kMaxBudgetMib = 15360;  // RX 7800 XT display-active VRAM cap (15360 MiB)
 
 static_assert(kMirrorHeaderBytes % nibble::kSlotAlign == 0,
               "swift_nibble: MirrorHeaderBytes must preserve 256-byte slot alignment");
@@ -36,10 +37,11 @@ static_assert(sizeof(MirrorHeader) == kMirrorHeaderBytes,
 inline void init_header(MirrorHeader& h, const std::vector<int>& experts) {
     h = MirrorHeader{};
     h.magic = kMirrorHeaderMagic;
-    h.capacity = static_cast<uint32_t>(experts.size());
+    const size_t cap = std::min(experts.size(), static_cast<size_t>(kExperts));
+    h.capacity = static_cast<uint32_t>(cap);
     std::memset(h.pad, 0, sizeof(h.pad));
     for (int i = 0; i < kExperts; ++i) h.slot_of[i] = -1;
-    for (size_t s = 0; s < experts.size(); ++s) {
+    for (size_t s = 0; s < cap; ++s) {
         const int e = experts[s];
         if (e >= 0 && e < kExperts) h.slot_of[e] = static_cast<int16_t>(s);
     }
@@ -55,6 +57,10 @@ STRATA_NIB_HD inline constexpr size_t mirror_alloc_bytes(int n_experts) {
 STRATA_NIB_HD inline const uint8_t* resolve_slot(const uint8_t* mirror, int expert_id, bool& invalid_magic) {
     invalid_magic = false;
     if (mirror == nullptr || static_cast<unsigned>(expert_id) >= static_cast<unsigned>(kExperts)) return nullptr;
+    if ((reinterpret_cast<uintptr_t>(mirror) & (nibble::kSlotAlign - 1u)) != 0u) {
+        invalid_magic = true;
+        return nullptr;
+    }
     const auto* hdr = reinterpret_cast<const MirrorHeader*>(mirror);
     if (hdr->magic != kMirrorHeaderMagic) {
         invalid_magic = true;
@@ -174,7 +180,7 @@ inline BudgetPlan plan_budget(int primary_layer, const char* layers_env, const c
         bp.layers.push_back(primary_layer);
     }
 
-    const int budget_mib = parse_positive_int(budget_mib_env, 16384);
+    const int budget_mib = parse_positive_int(budget_mib_env, kMaxBudgetMib);
     if (has_budget && budget_mib < 0) return bp;
 
     const int max_exp = parse_positive_int(max_experts_env, kExperts);

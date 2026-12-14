@@ -622,7 +622,7 @@ public:
         const float alpha = (cfg_.ema_alpha > 0.0f && cfg_.ema_alpha <= 1.0f) ? cfg_.ema_alpha : 0.25f;
         for (size_t i = 0; i < n; ++i) {
             auto& st = pages_[i];
-            const float s = (scores[i] == scores[i]) ? scores[i] : 0.0f;  // NaN guard
+            const float s = std::isfinite(scores[i]) ? scores[i] : 0.0f;  // NaN/Inf guard
             st.ema_attention_score = (st.last_access_step == 0)
                                          ? s
                                          : (alpha * s + (1.0f - alpha) * st.ema_attention_score);
@@ -664,7 +664,7 @@ public:
             }
         }
 
-        std::sort(promo_cands.begin(), promo_cands.end(), [&](uint32_t a, uint32_t b) noexcept {
+        const auto promo_cmp = [&](uint32_t a, uint32_t b) noexcept {
             const bool pa = pages_[a].pin_kind != DynamicKvPagePinKind::None;
             const bool pb = pages_[b].pin_kind != DynamicKvPagePinKind::None;
             if (pa != pb) return pa > pb;
@@ -672,13 +672,30 @@ public:
                 return pages_[a].ema_attention_score > pages_[b].ema_attention_score;
             }
             return a < b;
-        });
-        std::sort(demo_cands.begin(), demo_cands.end(), [&](uint32_t a, uint32_t b) noexcept {
+        };
+        const auto demo_cmp = [&](uint32_t a, uint32_t b) noexcept {
             if (pages_[a].ema_attention_score != pages_[b].ema_attention_score) {
                 return pages_[a].ema_attention_score < pages_[b].ema_attention_score;
             }
-            return pages_[a].last_access_step < pages_[b].last_access_step;
-        });
+            if (pages_[a].last_access_step != pages_[b].last_access_step) {
+                return pages_[a].last_access_step < pages_[b].last_access_step;
+            }
+            return a < b;
+        };
+        const size_t promo_k = (std::min<size_t>)(promo_cands.size(), cfg_.max_promotions_per_step);
+        if (promo_k < promo_cands.size()) {
+            std::partial_sort(promo_cands.begin(), promo_cands.begin() + promo_k, promo_cands.end(), promo_cmp);
+            promo_cands.resize(promo_k);
+        } else {
+            std::sort(promo_cands.begin(), promo_cands.end(), promo_cmp);
+        }
+        const size_t demo_k = (std::min<size_t>)(demo_cands.size(), cfg_.max_demotions_per_step);
+        if (demo_k < demo_cands.size()) {
+            std::partial_sort(demo_cands.begin(), demo_cands.begin() + demo_k, demo_cands.end(), demo_cmp);
+            demo_cands.resize(demo_k);
+        } else {
+            std::sort(demo_cands.begin(), demo_cands.end(), demo_cmp);
+        }
 
         // 1. Demote unpinned hot pages if over VRAM budget or below demote_threshold.
         uint32_t demoted = 0;
@@ -698,9 +715,10 @@ public:
         uint32_t promoted = 0;
         size_t extra_demo_cursor = demoted;
         for (uint32_t pid : promo_cands) {
-            if (promoted >= cfg_.max_promotions_per_step) break;
-            if (cur_hot >= max_hot) {
-                // Evict one unpinned hot page with strictly lower score (or any unpinned if promoting a pinned page).
+            if (promoted >= cfg_.max_promotions_per_step || max_hot == 0u) break;
+            while (cur_hot >= max_hot) {
+                // Evict unpinned hot pages with strictly lower score (or any unpinned if promoting a pinned page)
+                // until strictly below max_hot so promotion never violates the 15360 MiB cap.
                 bool made_room = false;
                 while (extra_demo_cursor < demo_cands.size() && demoted < cfg_.max_demotions_per_step) {
                     const uint32_t victim = demo_cands[extra_demo_cursor++];
@@ -718,6 +736,7 @@ public:
                 }
                 if (!made_room) break;
             }
+            if (cur_hot >= max_hot) break;
             pages_[pid].is_hot = true;
             pages_[pid].residence_steps = 0;
             plan.promote_page_ids.push_back(pid);
@@ -761,8 +780,13 @@ private:
         plan.hot_pages_after = hot;
         plan.cold_pages_after = cold;
         plan.pinned_pages = pinned;
-        plan.hot_vram_bytes_after = static_cast<uint64_t>(hot) * cfg_.bytes_per_page;
-        plan.cold_ram_bytes_after = static_cast<uint64_t>(cold) * cfg_.bytes_per_page;
+        const auto sat_mul = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
+            if (a == 0ULL || b == 0ULL) return 0ULL;
+            if (a > std::numeric_limits<uint64_t>::max() / b) return std::numeric_limits<uint64_t>::max();
+            return a * b;
+        };
+        plan.hot_vram_bytes_after = sat_mul(static_cast<uint64_t>(hot), cfg_.bytes_per_page);
+        plan.cold_ram_bytes_after = sat_mul(static_cast<uint64_t>(cold), cfg_.bytes_per_page);
         plan.within_display_cap =
             add_sat_u64(cfg_.base_resident_bytes, plan.hot_vram_bytes_after) <= plan.display_cap_bytes;
         plan.zero_leak_verified = (hot + cold == static_cast<uint32_t>(pages_.size()));

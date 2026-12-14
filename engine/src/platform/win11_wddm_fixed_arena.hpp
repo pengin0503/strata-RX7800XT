@@ -20,7 +20,6 @@
 #include <cstring>
 #include <limits>
 #include <string>
-#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -107,11 +106,6 @@ inline bool env_equals(const char* name, const char* expected) noexcept {
     return v != nullptr && std::strcmp(v, expected) == 0;
 }
 
-inline bool env_is_one(const char* name) noexcept {
-    const char* v = std::getenv(name);
-    return v != nullptr && v[0] == '1' && v[1] == '\0';
-}
-
 inline uint64_t query_total_physical_ram() noexcept {
 #if defined(_WIN32)
     MEMORYSTATUSEX ms{};
@@ -125,6 +119,10 @@ inline uint64_t query_total_physical_ram() noexcept {
 inline bool gpu_malloc(void** ptr, uint64_t bytes, std::string& err) {
     *ptr = nullptr;
     if (bytes == 0) return true;
+    if (bytes > static_cast<uint64_t>((std::numeric_limits<std::size_t>::max)())) {
+        err = "VRAM allocation size overflows size_t";
+        return false;
+    }
 #if defined(STRATA_WDDM_HAS_HIP)
     const hipError_t e = hipMalloc(ptr, static_cast<std::size_t>(bytes));
     if (e != hipSuccess) { err = std::string("hipMalloc failed: ") + hipGetErrorString(e); return false; }
@@ -355,7 +353,7 @@ inline bool verify_wddm_env_invariants(std::string& err) {
         err = "WDDM invariant violation: PAL_DISABLE_SDMA must be 1";
         return false;
     }
-    if (detail::env_is_one("STRATA_Q4_GRAPH")) {
+    if (detail::env_equals("STRATA_Q4_GRAPH", "1")) {
         err = "WDDM invariant violation: STRATA_Q4_GRAPH=1 conflicts with STRATA_HIP_GRAPH=0";
         return false;
     }
@@ -382,7 +380,7 @@ public:
             return false;
         }
         if (cfg.disable_eco_qos) {
-            eco_qos_disabled_ = disable_win11_eco_qos(&eco_qos_note_);
+            eco_qos_disabled_ = disable_win11_eco_qos(nullptr);
         }
 
         // 1. Enforce dedicated VRAM <= 14.50 GiB and live DXGI LOCAL budget.
@@ -416,7 +414,7 @@ public:
 
         // 4. Allocate single static Host RAM slab with Large Pages guard + optional GPU registration.
         if (cfg.host_bytes > 0) {
-            if (!alloc_host_slab(cfg.host_bytes, cfg.allow_large_pages, err)) {
+            if (!alloc_host_slab(cfg.host_bytes, host_cap, cfg.allow_large_pages, err)) {
                 shutdown_gracefully();
                 return false;
             }
@@ -431,7 +429,6 @@ public:
         cfg_ = cfg;
         initialized_ = true;
         frozen_ = false;
-        realloc_count_ = 0;
         return true;
     }
 
@@ -458,26 +455,18 @@ public:
     /// Permanent VRAM sub-allocation (weights, static KV cache, fixed logits/speculative buffers).
     /// Must be called before freeze().
     ArenaSlice alloc_vram_permanent(uint64_t bytes, std::size_t align = kWddmDefaultAlign) noexcept {
-        if (!initialized_ || frozen_ || bytes == 0 || vram_base_ == nullptr) return {};
-        const uint64_t off = detail::align_up_u64(vram_perm_used_, align);
-        if (off == 0 && vram_perm_used_ > 0) return {};
-        if (bytes > vram_capacity_ || off > vram_capacity_ - bytes) return {};
-        vram_perm_used_ = off + bytes;
-        vram_scratch_cursor_ = vram_perm_used_;
-        if (vram_perm_used_ > vram_peak_used_) vram_peak_used_ = vram_perm_used_;
-        return ArenaSlice{static_cast<uint8_t*>(vram_base_) + off, bytes, off};
+        if (!initialized_ || frozen_) return {};
+        const ArenaSlice s = bump_alloc(vram_base_, vram_capacity_, vram_perm_used_, vram_peak_used_, bytes, align);
+        if (s.ok()) vram_scratch_cursor_ = vram_perm_used_;
+        return s;
     }
 
     /// Permanent Host pinned sub-allocation (cold MoE experts, fixed H2D/D2H staging buffers).
     ArenaSlice alloc_host_permanent(uint64_t bytes, std::size_t align = kWddmDefaultAlign) noexcept {
-        if (!initialized_ || frozen_ || bytes == 0 || host_base_ == nullptr) return {};
-        const uint64_t off = detail::align_up_u64(host_perm_used_, align);
-        if (off == 0 && host_perm_used_ > 0) return {};
-        if (bytes > host_capacity_ || off > host_capacity_ - bytes) return {};
-        host_perm_used_ = off + bytes;
-        host_scratch_cursor_ = host_perm_used_;
-        if (host_perm_used_ > host_peak_used_) host_peak_used_ = host_perm_used_;
-        return ArenaSlice{static_cast<uint8_t*>(host_base_) + off, bytes, off};
+        if (!initialized_ || frozen_) return {};
+        const ArenaSlice s = bump_alloc(host_base_, host_capacity_, host_perm_used_, host_peak_used_, bytes, align);
+        if (s.ok()) host_scratch_cursor_ = host_perm_used_;
+        return s;
     }
 
     /// Freeze permanent layout. After freeze(), no VRAM/Host allocations or resizes may occur;
@@ -496,23 +485,13 @@ public:
 
     /// Allocate transient phase scratch (e.g., Prefill GEMM workspace or Decode activations) from frozen tail.
     ArenaSlice alloc_vram_scratch(uint64_t bytes, std::size_t align = kWddmDefaultAlign) noexcept {
-        if (!initialized_ || bytes == 0 || vram_base_ == nullptr || draining_.load(std::memory_order_acquire)) return {};
-        const uint64_t off = detail::align_up_u64(vram_scratch_cursor_, align);
-        if (off == 0 && vram_scratch_cursor_ > 0) return {};
-        if (bytes > vram_capacity_ || off > vram_capacity_ - bytes) return {};
-        vram_scratch_cursor_ = off + bytes;
-        if (vram_scratch_cursor_ > vram_peak_used_) vram_peak_used_ = vram_scratch_cursor_;
-        return ArenaSlice{static_cast<uint8_t*>(vram_base_) + off, bytes, off};
+        if (!initialized_ || draining_.load(std::memory_order_acquire)) return {};
+        return bump_alloc(vram_base_, vram_capacity_, vram_scratch_cursor_, vram_peak_used_, bytes, align);
     }
 
     ArenaSlice alloc_host_scratch(uint64_t bytes, std::size_t align = kWddmDefaultAlign) noexcept {
-        if (!initialized_ || bytes == 0 || host_base_ == nullptr || draining_.load(std::memory_order_acquire)) return {};
-        const uint64_t off = detail::align_up_u64(host_scratch_cursor_, align);
-        if (off == 0 && host_scratch_cursor_ > 0) return {};
-        if (bytes > host_capacity_ || off > host_capacity_ - bytes) return {};
-        host_scratch_cursor_ = off + bytes;
-        if (host_scratch_cursor_ > host_peak_used_) host_peak_used_ = host_scratch_cursor_;
-        return ArenaSlice{static_cast<uint8_t*>(host_base_) + off, bytes, off};
+        if (!initialized_ || draining_.load(std::memory_order_acquire)) return {};
+        return bump_alloc(host_base_, host_capacity_, host_scratch_cursor_, host_peak_used_, bytes, align);
     }
 
     /// Runtime DXGI guard: verify dedicated VRAM <= 14.50 GiB and no shared-memory spillover occurred.
@@ -565,8 +544,6 @@ public:
         initialized_ = false;
         frozen_ = false;
         eco_qos_disabled_ = false;
-        eco_qos_note_.clear();
-        large_page_note_.clear();
     }
 
     // ---- Introspection / Telemetry ------------------------------------------------------------------------
@@ -580,27 +557,41 @@ public:
     uint64_t host_capacity_bytes() const noexcept { return host_capacity_; }
     uint64_t host_permanent_bytes() const noexcept { return host_perm_used_; }
     uint64_t host_peak_bytes() const noexcept { return host_peak_used_; }
-    uint64_t realloc_count() const noexcept { return realloc_count_; }
+    uint64_t realloc_count() const noexcept { return 0; }
     std::size_t registered_range_count() const noexcept { return registered_ranges_.size(); }
     const DxgiMemorySnapshot& initial_dxgi_snapshot() const noexcept { return dxgi_init_; }
 
 private:
-    bool alloc_host_slab(uint64_t bytes, bool allow_large_pages, std::string& err) {
+    static ArenaSlice bump_alloc(void* base, uint64_t capacity, uint64_t& cursor, uint64_t& peak,
+                                 uint64_t bytes, std::size_t align) noexcept {
+        if (base == nullptr || bytes == 0) return {};
+        const uint64_t off = detail::align_up_u64(cursor, align);
+        if (off == 0 && cursor > 0) return {};
+        if (bytes > capacity || off > capacity - bytes) return {};
+        cursor = off + bytes;
+        if (cursor > peak) peak = cursor;
+        return ArenaSlice{static_cast<uint8_t*>(base) + off, bytes, off};
+    }
+
+    bool alloc_host_slab(uint64_t bytes, uint64_t host_cap, bool allow_large_pages, std::string& err) {
+        if (bytes > static_cast<uint64_t>((std::numeric_limits<std::size_t>::max)())) {
+            err = "host arena size overflows size_t";
+            return false;
+        }
 #if defined(_WIN32)
         if (allow_large_pages) {
-            const bool priv_ok = enable_win11_lock_memory_privilege(&large_page_note_);
+            const bool priv_ok = enable_win11_lock_memory_privilege(nullptr);
             const SIZE_T lp_min = GetLargePageMinimum();
             if (priv_ok && lp_min > 0) {
                 const uint64_t aligned = detail::align_up_u64(bytes, static_cast<uint64_t>(lp_min));
-                const uint64_t host_cap = compute_wddm_host_ram_cap_bytes(detail::query_total_physical_ram());
-                if (aligned > 0 && aligned <= host_cap) {
+                if (aligned > 0 && aligned <= host_cap &&
+                    aligned <= static_cast<uint64_t>((std::numeric_limits<SIZE_T>::max)())) {
                     void* p = VirtualAlloc(nullptr, static_cast<SIZE_T>(aligned),
                                            MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE);
                     if (p != nullptr) {
                         host_base_ = p;
                         host_capacity_ = aligned;
                         host_used_large_pages_ = true;
-                        host_virtual_locked_ = false;  // Large pages are inherently non-pageable
                         return true;
                     }
                 }
@@ -629,22 +620,21 @@ private:
                 const SIZE_T new_max = max_ws > req_max ? max_ws : req_max;
                 if (SetProcessWorkingSetSizeEx(self, new_min, new_max,
                                                QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE)) {
-                    const uint64_t chunk = kWddmGiB;
                     uint64_t locked = 0;
-                    for (uint64_t off = 0; off < bytes; off += chunk) {
-                        const uint64_t n = (bytes - off) < chunk ? (bytes - off) : chunk;
+                    for (uint64_t off = 0; off < bytes; off += kWddmGiB) {
+                        const uint64_t n = (bytes - off) < kWddmGiB ? (bytes - off) : kWddmGiB;
                         if (!VirtualLock(static_cast<uint8_t*>(p) + off, static_cast<SIZE_T>(n))) {
                             break;
                         }
                         locked += n;
                     }
                     host_locked_bytes_ = locked;
-                    host_virtual_locked_ = (locked == bytes);
                 }
             }
         }
         return true;
 #else
+        (void)host_cap;
         (void)allow_large_pages;
         void* p = std::malloc(static_cast<std::size_t>(bytes));
         if (p == nullptr) { err = "host arena malloc failed"; return false; }
@@ -658,9 +648,8 @@ private:
         if (host_base_ == nullptr) return;
 #if defined(_WIN32)
         if (host_locked_bytes_ > 0 && !host_used_large_pages_) {
-            const uint64_t chunk = kWddmGiB;
-            for (uint64_t off = 0; off < host_locked_bytes_; off += chunk) {
-                const uint64_t n = (host_locked_bytes_ - off) < chunk ? (host_locked_bytes_ - off) : chunk;
+            for (uint64_t off = 0; off < host_locked_bytes_; off += kWddmGiB) {
+                const uint64_t n = (host_locked_bytes_ - off) < kWddmGiB ? (host_locked_bytes_ - off) : kWddmGiB;
                 (void)VirtualUnlock(static_cast<uint8_t*>(host_base_) + off, static_cast<SIZE_T>(n));
             }
         }
@@ -670,7 +659,6 @@ private:
 #endif
         host_base_ = nullptr;
         host_used_large_pages_ = false;
-        host_virtual_locked_ = false;
         host_locked_bytes_ = 0;
     }
 
@@ -680,16 +668,12 @@ private:
     void* host_base_ = nullptr;
     uint64_t vram_capacity_ = 0, vram_perm_used_ = 0, vram_scratch_cursor_ = 0, vram_peak_used_ = 0;
     uint64_t host_capacity_ = 0, host_perm_used_ = 0, host_scratch_cursor_ = 0, host_peak_used_ = 0;
-    uint64_t realloc_count_ = 0;
     bool initialized_ = false;
     bool frozen_ = false;
     bool host_used_large_pages_ = false;
-    bool host_virtual_locked_ = false;
     uint64_t host_locked_bytes_ = 0;
     bool eco_qos_disabled_ = false;
     std::atomic<bool> draining_{false};
-    std::string eco_qos_note_;
-    std::string large_page_note_;
     std::vector<void*> tracked_streams_;
     std::vector<RegisteredRange> registered_ranges_;
 };

@@ -40,6 +40,8 @@ struct SwiftWarm {
     int lengths[2]{};
 
     void configure(const std::string& arch, int version, const TuningTable& table, const char* warm, const char* report) {
+        enabled = false;
+        probe = false;
         const bool version_ok =
             (table.version() == version) ||
             (table.format_version() == 2 && v2_version_compatible(table.version(), version));

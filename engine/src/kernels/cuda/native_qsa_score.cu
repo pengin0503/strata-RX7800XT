@@ -167,9 +167,11 @@ __global__ STRATA_SCORE_LAUNCH_BOUNDS(kHipScoreThreads, 4) void scalar_score_ker
     }
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
-    defined(__gfx1153__) || defined(__gfx1200__) || defined(__gfx1201__))
-    __builtin_amdgcn_s_waitcnt(0xc07f);   // lgkmcnt(0): s_query LDS write only
+    defined(__gfx1153__))
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));   // GFX11 lgkmcnt(0): s_query LDS write only
     __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 #else
     __syncthreads();
 #endif

@@ -20,15 +20,6 @@ int g_w2_nt = [] { const char* e = std::getenv("STRATA_L32_W2_NT"); return e ? s
 int g_w2_pack = [] { const char* e = std::getenv("STRATA_L32_W2_PACK"); return e ? std::atoi(e) : -1; }();   // AMD trunk GEMM from a coalesced repack of the S8 weights: 1 on, 0 off, -1 = by the device (on for gfx12)
 int g_w2_etn = [] { const char* e = std::getenv("STRATA_L32_W2_ETN"); return e ? std::atoi(e) : 0; }();
 
-#define L32_CHECK(call)                                                                                    \
-    do {                                                                                                   \
-        cudaError_t e_ = (call);                                                                           \
-        if (e_ != cudaSuccess) {                                                                           \
-            std::fprintf(stderr, "ling32 CUDA error %s at %s:%d: %s\n", #call, __FILE__, __LINE__, cudaGetErrorString(e_)); \
-            std::abort();                                                                                  \
-        }                                                                                                  \
-    } while (0)
-
 namespace {
 
 using namespace dev;
@@ -65,19 +56,13 @@ __device__ __forceinline__ float warp_sum32(float v) {
 #endif
 }
 
+#if !defined(STRATA_USE_HIP)
 __device__ __forceinline__ float warp_max16(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false)));
-    return v;
-#else
 #pragma unroll
     for (int m = 8; m >= 1; m >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, m, 16));
     return v;
-#endif
 }
+#endif
 
 template <bool FWHT>
 __global__ void __launch_bounds__(128, 4) quant_q8_kernel(const float* __restrict__ x, Q8Blk* __restrict__ out, int n128) {
@@ -390,7 +375,7 @@ __global__ void __launch_bounds__(128) gemm_sk_tc_kernel(const uint8_t* __restri
     }
     __syncthreads();
     for (int i = tid; i < kTcN * kTcM; i += 128) {
-        const int t = i / kTcM, r = i % kTcM;
+        const int t = i >> 6, r = i & (kTcM - 1);
         if (tok0 + t < N && row0 + r < rows) {
             float* o = out + static_cast<size_t>(tok0 + t) * out_stride + row0 + r;
             const float v = Cb[t * (kTcM + 4) + r];
@@ -412,7 +397,7 @@ __global__ void __launch_bounds__(256, 4) repack_s8_kernel(const uint8_t* __rest
         const size_t g = i & 3, sbi = i >> 2;               // group within the superblock, superblock index (row * nsb + sb)
         const uint8_t* blk = W + sbi * 262;
         const float Dh = __half2float(__ushort_as_half(static_cast<unsigned short>(blk[0] | (blk[1] << 8))));
-        const size_t row = sbi / nsb, sb = sbi % nsb;
+        const size_t row = sbi / nsb, sb = sbi - row * nsb;
         sc[row * (K >> 6) + sb * 4 + g] = Dh * (static_cast<float>(blk[2 + g]) / 255.0f);
         int8_t* dst = q + row * K + sb * 256 + g * 64;
         for (int j = 0; j < 64; ++j) dst[j] = static_cast<int8_t>(blk[6 + g * 64 + j]);
@@ -526,18 +511,16 @@ void w2_reserve(cudaStream_t s) {
 
 // ------------------------------------------------------------------------------------------------ host launchers
 void quant_q8(const float* x, Q8Blk* out, int M, int K, bool fwht, cudaStream_t s) {
-    const int n128 = M * (K / 128);
-    const int blocks = (n128 + 3) / 4;
+    const int n128 = M * (K >> 7);
+    const int blocks = (n128 + 3) >> 2;
     if (fwht) quant_q8_kernel<true><<<blocks, 128, 0, s>>>(x, out, n128);
     else quant_q8_kernel<false><<<blocks, 128, 0, s>>>(x, out, n128);
 }
 
 void fwht128(const float* x, float* y, int M, int K, cudaStream_t s) {
-    const int n128 = M * (K / 128);
-    fwht128_kernel<<<(n128 + 3) / 4, 128, 0, s>>>(x, y, n128);
+    const int n128 = M * (K >> 7);
+    fwht128_kernel<<<(n128 + 3) >> 2, 128, 0, s>>>(x, y, n128);
 }
-
-
 
 void repack_s8(const uint8_t* W, int rows, int K, int8_t* q, float* sc, cudaStream_t s) {
     const size_t total = static_cast<size_t>(rows) * (K >> 6);
@@ -623,14 +606,14 @@ void gemv_sk(const uint8_t* W, int code, int rows, int K, const void* act, bool 
 }
 
 static bool gemv_f32_rows_on() {   // STRATA_L32_GATE_ROWS=0 turns the row-blocked batch kernel off (A/B); on by default, bit-identical to gemv_f32_kernel
-    static const bool on = [] { const char* e = std::getenv("STRATA_L32_GATE_ROWS"); return !(e && e[0] == '0'); }();
-    return on;
+    const char* e = std::getenv("STRATA_L32_GATE_ROWS");
+    return !(e && e[0] == '0');
 }
 void gemv_f32(const float* W, int rows, int K, const float* x, int N, float* out, cudaStream_t s) {
-    if (N <= 1) gemv_f32_kernel<1><<<dim3((rows + 3) / 4, N), 128, 0, s>>>(W, rows, K, x, N, out);
-    else if (N <= 4) gemv_f32_kernel<4><<<dim3((rows + 3) / 4, (N + 3) / 4), 128, 0, s>>>(W, rows, K, x, N, out);
-    else if (N >= 64 && rows % 4 == 0 && (K & 3) == 0 && gemv_f32_rows_on()) gemv_f32_rows_kernel<8, 4><<<dim3((rows + 15) / 16, (N + 7) / 8), 128, 0, s>>>(W, rows, K, x, N, out);
-    else gemv_f32_kernel<8><<<dim3((rows + 3) / 4, (N + 7) / 8), 128, 0, s>>>(W, rows, K, x, N, out);
+    if (N <= 1) gemv_f32_kernel<1><<<dim3((rows + 3) >> 2, N), 128, 0, s>>>(W, rows, K, x, N, out);
+    else if (N <= 4) gemv_f32_kernel<4><<<dim3((rows + 3) >> 2, (N + 3) >> 2), 128, 0, s>>>(W, rows, K, x, N, out);
+    else if (N >= 64 && (rows & 3) == 0 && (K & 3) == 0 && gemv_f32_rows_on()) gemv_f32_rows_kernel<8, 4><<<dim3((rows + 15) >> 4, (N + 7) >> 3), 128, 0, s>>>(W, rows, K, x, N, out);
+    else gemv_f32_kernel<8><<<dim3((rows + 3) >> 2, (N + 7) >> 3), 128, 0, s>>>(W, rows, K, x, N, out);
 }
 
 void rmsnorm(const float* x, const float* gamma, float eps, float* y, int N, int D, cudaStream_t s) { rmsnorm_kernel<<<N, 256, 0, s>>>(x, gamma, eps, y, D); }

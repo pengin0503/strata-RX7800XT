@@ -44,6 +44,14 @@ __device__ __forceinline__ float wmax(float v) {
     for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
     return v;
 }
+__device__ __forceinline__ void wargmax(float& v, int& idx) {
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, v, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, idx, o);
+        if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+    }
+}
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
 __device__ __forceinline__ float silu_(float x) { return x / (1.0f + __expf(-x)); }
 __device__ __forceinline__ float bf(uint16_t h) { return __uint_as_float((unsigned) h << 16); }
@@ -311,12 +319,7 @@ __global__ void k_topk(const float* logits, int* topi, float* topw) {
         // argmax of p over the block (ties: the lower index)
         float v = p[e];
         int idx = e;
-#pragma unroll
-        for (int o = 16; o; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, v, o);
-            const int oi = __shfl_xor_sync(0xffffffffu, idx, o);
-            if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
-        }
+        wargmax(v, idx);
         __syncthreads();
         if ((e & 31) == 0) { sh[e >> 5] = v; si[e >> 5] = idx; }
         __syncthreads();
@@ -744,25 +747,6 @@ __global__ void __launch_bounds__(HD) k_att_merge_a2a(AttRing r, const float* qg
     out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
 }
 
-__global__ void __launch_bounds__(HD) k_attn_combine(const float* qg, const float* acc_in, const AttPart* mz_in, float* out,
-                                                     int nq) {
-    const int h = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
-    const size_t base = ((size_t) t * nq + h) * ATT_SPLITS;
-    float mx = -INFINITY;
-#pragma unroll
-    for (int s = 0; s < ATT_SPLITS; ++s) mx = fmaxf(mx, mz_in[base + s].m);
-    float z = 0.f, acc = 0.f;
-#pragma unroll
-    for (int s = 0; s < ATT_SPLITS; ++s) {
-        const AttPart p = mz_in[base + s];
-        if (p.m == -INFINITY) continue;
-        const float w = __expf(p.m - mx);
-        z = fmaf(w, p.z, z);
-        acc = fmaf(w, acc_in[(base + s) * HD + i], acc);
-    }
-    out[((size_t) t * nq + h) * HD + i] = acc / z * sigm(qg[((size_t) t * nq + h) * 2 * HD + HD + i]);
-}
-
 #include "attn_prompt.cuh"
 #include "attn_prompt_i8.cuh"
 #include "topk.cuh"
@@ -1142,12 +1126,9 @@ size_t hc_scratch_floats(int T) { return (size_t) H_NS * T * H_ROWS + (size_t) T
 // FNX_HC1=R: windows of up to R rows (at most 8) take k_hc's one-barrier form (default 3: kbench 1-2 us faster a read at
 // 1-3 rows, the same at 4-5, slower at 8). Read once; the engine reads it when made, so a bad value fails at start
 int hc1_rows() {
-    static const int rows = [] {
-        const long long r = env_int("FNX_HC1", 3);
-        if (r < 0 || r > 8) throw std::runtime_error("FNX_HC1: 0 (off) .. 8 rows, got " + std::to_string(r));
-        return (int) r;
-    }();
-    return rows;
+    const long long r = env_int("FNX_HC1", 3);
+    if (r < 0 || r > 8) throw std::runtime_error("FNX_HC1: 0 (off) .. 8 rows, got " + std::to_string(r));
+    return (int) r;
 }
 
 int hc_blocks() { return H_BLOCKS; }
@@ -1316,8 +1297,7 @@ void qsa_select_lanes(const float* q, const uint16_t* pooled, const KvPages& g, 
                       const LaneRows& lr, int T, int card, void* st) {
     cudaStream_t s = (cudaStream_t) st;
     if (!lr.pos || !lr.pt) throw std::runtime_error("qsa_select_lanes: no lane rows");
-    static const bool dense_only = env_flag("FNX_QSA_DENSE");
-    if (dense_only) {
+    if (env_flag("FNX_QSA_DENSE")) {
         cudaMemsetAsync(n_cells, 0xff, (size_t) T * sizeof(int), s);   // checked by ck_launch below
         ck_launch("qsa_select_lanes");
         return;
@@ -1366,8 +1346,7 @@ void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const
     if (T + QSA_POOL > qsa_ring) throw std::runtime_error("qsa: the ring is shorter than a window and a block");
     k_idx_prep_pool<<<dim3(T, QSA_HEADS + 2), QSA_DIM, 0, s>>>(y, qn, kn, r, qsa_ring, q, pl, g, pos0, eps, base);
     // FNX_QSA_DENSE=1 (for comparisons): no selection, every row attends every position
-    static const bool dense_only = env_flag("FNX_QSA_DENSE");
-    if (dense_only) {
+    if (env_flag("FNX_QSA_DENSE")) {
         cudaMemsetAsync(n_cells, 0xff, (size_t) T * sizeof(int), s);   // checked by ck_launch below
         ck_launch("qsa");
         return;
@@ -1428,7 +1407,7 @@ void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const 
     if (T == 0) return;   // an empty half of a one-row chunk
 #if !FNX_HIP && FNX_ARCH >= 80
     // FNX_PFX_ATTN_I8: the INT8 tensor-core kernel (attn_prompt_i8.cuh) on int8 K/V pages, on by default on NVIDIA sm_80+ for the IQ3_S-type files and off for the others (UD-Q4_K_XL lost agent-A8 and A10 with it); FNX_PFX_ATTN_I8=0/1 overrides; HIP keeps the f16 kernel
-    static const int i8_env = (int) env_int("FNX_PFX_ATTN_I8", -1);
+    const int i8_env = (int) env_int("FNX_PFX_ATTN_I8", -1);
     const bool i8 = i8_env >= 0 ? i8_env != 0 : attn_i8_default();
     if (i8 && g.q8) {
         static bool attr[64] = {};
@@ -1595,7 +1574,7 @@ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, voi
     // FNX_RING_GRID=n (screen): the one-hop window sum on n blocks of 256 threads instead of at most 40; at 16 rows the 17 blocks left each thread 3-4 elements to push and then wait for
     // one after the other, a remote round trip each
     if (T <= MAXT) {
-        static const int g = (int) env_int("FNX_RING_GRID", 0);
+        const int g = (int) env_int("FNX_RING_GRID", 0);
         if (g > 0) grid = std::min(g, (T * NP + 255) / 256);
     }
 #endif
@@ -1759,11 +1738,7 @@ __global__ void k_probe_guess(const float* logits, int T, int* guess) {
         int bi = NEXP;
         for (int i = 0; i < NEXP / 32; ++i)
             if (!(taken >> i & 1u) && v[i] > bv) bv = v[i], bi = lane + 32 * i;
-        for (int o = 16; o; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-            if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
-        }
+        wargmax(bv, bi);
         if ((bi & 31) == lane) taken |= 1u << (bi >> 5);
         if (lane == 0) guess[t * TOPK + k] = bi;
     }
@@ -1872,10 +1847,12 @@ void arena_slots(const ExpertCache& ec, int from, int to, void* st) {
     ck_launch("arena_slots");
 }
 void route_trace(const int* topi, int n, int layer, unsigned* trace, unsigned long long* len, unsigned long long cap, void* st) {
+    if (n <= 0) return;
     k_route_trace<<<(n + 255) / 256, 256, 0, (cudaStream_t) st>>>(topi, n, layer, trace, len, cap);
     ck_launch("route_trace");
 }
 void route_count(const int* topi, int n, unsigned* cnt, void* st) {
+    if (n <= 0) return;
     k_route_count<<<(n + 255) / 256, 256, 0, (cudaStream_t) st>>>(topi, n, cnt);
     ck_launch("route_count");
 }
@@ -1889,12 +1866,9 @@ void probe_score(const int* topi, const int* guess, int T, const int* slot_of, u
 }
 // int8 K/V is prod's and the default; FNX_KV8=0: f16
 bool kv_q8() {
-    static const bool q8 = [] {
-        const char* s = std::getenv("FNX_KV8");
-        if (s && std::strcmp(s, "0") && std::strcmp(s, "1")) throw std::runtime_error(std::string("FNX_KV8: 0 or 1, not '") + s + "'");
-        return !s || !std::strcmp(s, "1");
-    }();
-    return q8;
+    const char* s = std::getenv("FNX_KV8");
+    if (s && std::strcmp(s, "0") && std::strcmp(s, "1")) throw std::runtime_error(std::string("FNX_KV8: 0 or 1, not '") + s + "'");
+    return !s || !std::strcmp(s, "1");
 }
 void kv_append(const float* k, const float* v, uint16_t* kc, uint16_t* vc, const KvPages& g, int card, int T, const int* pos0, void* st) {
     k_kv_append<<<dim3(1, T), 256, 0, (cudaStream_t) st>>>(k, v, reinterpret_cast<__half*>(kc), reinterpret_cast<__half*>(vc), g, card,
@@ -2007,7 +1981,7 @@ static void gdn_prompt_impl(const float* qkvz, const float* ab, float* hist, con
     k_gdn_pf_hist<<<(ch + 255) / 256, 256, 0, s>>>(qkvz, hist, ctl, ng, C, nk, nv);
 #if FNX_GDN_TC_ON
     // FNX_PFX_GDN_TC: on by default on NVIDIA sm_80+ except for the IQ3_S-type sets (FNX_PFX_GDN_TC=0/1 overrides): Strata's tensor-core chunk scan (gdn_tc_prompt.cuh); false -> this card cannot run it, the sub-chunk kernels below do
-    static const int gdn_tc_env = (int) fnx::env_int("FNX_PFX_GDN_TC", -1);   // -1: the file decides (gdn_tc_set_default)
+    const int gdn_tc_env = (int) fnx::env_int("FNX_PFX_GDN_TC", -1);   // -1: the file decides (gdn_tc_set_default)
     const bool gdn_tc = gdn_tc_env >= 0 ? gdn_tc_env != 0 : g_gdn_tc_default.load();
     if (gdn_tc && gdn_tc_run(xc, ab, dt, a, S, y32, nk, nv, vmap, C, s)) {
         k_gdn_pf_norm_own<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, y32, nk, nv, eps);
@@ -2015,28 +1989,31 @@ static void gdn_prompt_impl(const float* qkvz, const float* ab, float* hist, con
         return;
     }
 #endif
-    static const bool chunked = [] {
-        const char* e = std::getenv("FNX_PF_GDN_CHUNK");
-        if (e && std::strcmp(e, "0") && std::strcmp(e, "1")) throw std::runtime_error(std::string("FNX_PF_GDN_CHUNK: 0 or 1, not '") + e + "'");
-        return !e || !std::strcmp(e, "1");
-    }();
+    const char* chunk_e = std::getenv("FNX_PF_GDN_CHUNK");
+    if (chunk_e && std::strcmp(chunk_e, "0") && std::strcmp(chunk_e, "1"))
+        throw std::runtime_error(std::string("FNX_PF_GDN_CHUNK: 0 or 1, not '") + chunk_e + "'");
+    const bool chunked = !chunk_e || !std::strcmp(chunk_e, "1");
     if (chunked) {
-        static thread_local bool smem_set[16] = {};
+        static thread_local bool smem_set[64] = {};
         int dev = 0;
         cudaGetDevice(&dev);
-        if (!smem_set[dev]) {
+        if (dev >= 0 && dev < 64 && !smem_set[dev]) {
             if (cudaFuncSetAttribute(k_gdn_ch_rec, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) GCH_REC_SMEM) != cudaSuccess)
                 ck_launch("gdn_prompt: shared memory");
             smem_set[dev] = true;
         }
         // FNX_PF_GDN_CHECK=1 (debugging): the row-by-row kernel on the same inputs first, then how far the sub-chunk
         // path's outputs and end state are from its (largest difference over the largest value)
-        static const bool check = std::getenv("FNX_PF_GDN_CHECK") != nullptr;
+        const bool check = std::getenv("FNX_PF_GDN_CHECK") != nullptr;
         std::vector<float> y_ref, s_ref;
         const size_t ns = (size_t) nv * HS * HS, ny = (size_t) C * nv * HS;
         if (check) {
-            float *s0, *yr;
-            if (cudaMalloc(&s0, ns * 4) != cudaSuccess || cudaMalloc(&yr, ny * 4) != cudaSuccess) ck_launch("gdn check: alloc");
+            float *s0 = nullptr, *yr = nullptr;
+            if (cudaMalloc(&s0, ns * 4) != cudaSuccess || cudaMalloc(&yr, ny * 4) != cudaSuccess) {
+                if (s0) cudaFree(s0);
+                if (yr) cudaFree(yr);
+                ck_launch("gdn check: alloc");
+            }
             cudaMemcpyAsync(s0, S, ns * 4, cudaMemcpyDeviceToDevice, s);
             k_gdn_pf_rec<<<nv * GDN_Q, GDN_PF_THREADS, 0, s>>>(xc, ab, dt, a, S, yr, sq, nk, nv, vmap, C);
             y_ref.resize(ny), s_ref.resize(ns);
@@ -2073,16 +2050,19 @@ static void gdn_prompt_impl(const float* qkvz, const float* ab, float* hist, con
 void gdn_prompt(const float* qkvz, const float* ab, float* hist, const float* convw, const float* dt, const float* a, const float* nw,
                 float* S, const int* ctl, int ng, int nk, int nv, const int* vmap, int C, float eps, float* xc, float* sq, float* y32,
                 float* chw, void* st) {
-    static const bool timed = fnx::env_int("FNX_GDN_TIME", 0) != 0;
-    if (!timed) {
+    if (fnx::env_int("FNX_GDN_TIME", 0) == 0) {
         gdn_prompt_impl(qkvz, ab, hist, convw, dt, a, nw, S, ctl, ng, nk, nv, vmap, C, eps, xc, sq, y32, chw, st);
         return;
     }
     struct Rec { cudaEvent_t e0, e1; int rows; };
     struct Dev { std::vector<Rec> pend; double ms = 0; long rows = 0, calls = 0, since = 0; };
-    static thread_local Dev devs[16];
+    static thread_local Dev devs[64];
     int dev = 0;
     cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) {
+        gdn_prompt_impl(qkvz, ab, hist, convw, dt, a, nw, S, ctl, ng, nk, nv, vmap, C, eps, xc, sq, y32, chw, st);
+        return;
+    }
     Dev& d = devs[dev & 15];
     cudaStream_t s = (cudaStream_t) st;
     Rec r{nullptr, nullptr, C};
@@ -2444,10 +2424,14 @@ __global__ void k_l2_prefetch(const char* p, size_t sectors, unsigned* sink) {
 }
 }  // namespace
 void l2_prefetch(const void* p, size_t bytes, void* st) {
+    if (bytes == 0) return;
     const size_t sectors = (bytes + 31) / 32;
-    static unsigned* sink = nullptr;
-    if (!sink && cudaMalloc(&sink, 4) != cudaSuccess) throw std::runtime_error("l2_prefetch: sink");
-    k_l2_prefetch<<<(unsigned) std::min<size_t>(160, (sectors + 255) / 256), 256, 0, (cudaStream_t) st>>>((const char*) p, sectors, sink);
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) return;
+    static unsigned* sinks[64] = {};
+    if (!sinks[dev] && cudaMalloc(&sinks[dev], 4) != cudaSuccess) throw std::runtime_error("l2_prefetch: sink");
+    k_l2_prefetch<<<(unsigned) std::min<size_t>(160, (sectors + 255) / 256), 256, 0, (cudaStream_t) st>>>((const char*) p, sectors, sinks[dev]);
     ck_launch("l2_prefetch");
 }
 }  // namespace fnx

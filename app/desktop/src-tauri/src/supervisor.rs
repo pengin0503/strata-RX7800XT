@@ -107,7 +107,7 @@ pub fn write_session(s: &Session) {
         let _ = std::fs::create_dir_all(dir);
     }
     let text = serde_json::json!({ "pid": s.pid, "port": s.port, "token": s.token, "mode": s.mode }).to_string();
-    let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "app-session.json".to_string());
+    let file_name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or(std::borrow::Cow::Borrowed("app-session.json"));
     let tmp = path.with_file_name(format!("{file_name}.{}.tmp", std::process::id()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -282,7 +282,10 @@ fn b64_value(c: u8) -> Option<u32> {
 pub fn b64_decode(text: &str) -> Option<Vec<u8>> {
     let bytes: Vec<u8> = text.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
     let body = bytes.strip_suffix(b"==").or_else(|| bytes.strip_suffix(b"=")).unwrap_or(&bytes);
-    let mut out = Vec::with_capacity(body.len() * 3 / 4);
+    if body.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(body.len().saturating_mul(3) / 4);
     let (mut acc, mut bits) = (0u32, 0u32);
     for &c in body {
         acc = (acc << 6) | b64_value(c)?;
@@ -412,14 +415,19 @@ pub fn restart_after_update() -> i32 {
 
 // ------------------------------------------------------------------------------------------------ the shell
 
-fn spawn_window(port: u16, token: &str) -> std::io::Result<Child> {
+fn window_child_command(port: u16, token: &str) -> std::io::Result<Command> {
     let exe = std::env::current_exe()?;
-    Command::new(exe)
-        .arg("--window-child")
+    let mut cmd = Command::new(exe);
+    cmd.arg("--window-child")
         .env("STRATA_WINDOW_PORT", port.to_string())
         .env("STRATA_SHUTDOWN_TOKEN", token)
         .env(SHELL_PID_ENV, std::process::id().to_string())
-        .stdin(Stdio::null())
+        .stdin(Stdio::null());
+    Ok(cmd)
+}
+
+fn spawn_window(port: u16, token: &str) -> std::io::Result<Child> {
+    window_child_command(port, token)?
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .spawn()
@@ -573,9 +581,7 @@ pub fn run(opts: &Options) -> i32 {
         say(&log, &browser_chosen_line(port));
         switch_host_to_browser(port, &token, "chosen", "");
     } else {
-        let started = std::env::current_exe().and_then(|exe| {
-            let mut c = Command::new(exe);
-            c.arg("--window-child").env("STRATA_WINDOW_PORT", port.to_string()).env("STRATA_SHUTDOWN_TOKEN", &token).env(SHELL_PID_ENV, me.to_string()).stdin(Stdio::null());
+        let started = window_child_command(port, &token).and_then(|mut c| {
             #[cfg(unix)]
             {
                 use std::os::unix::process::CommandExt;

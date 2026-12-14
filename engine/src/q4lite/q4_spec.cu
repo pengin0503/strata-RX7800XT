@@ -62,7 +62,7 @@ __device__ __forceinline__ unsigned w32_ballot(int pred) {
     const unsigned long long mask64 = __ballot(pred);
     return static_cast<unsigned>((threadIdx.x & 63) < 32 ? (mask64 & 0xFFFFFFFFull) : (mask64 >> 32));
 #else
-    return __ballot_sync(0xFFFFFFFFu, pred);
+    return static_cast<unsigned>(__ballot_sync(0xFFFFFFFFu, pred));
 #endif
 }
 
@@ -175,16 +175,12 @@ __global__ void __launch_bounds__(32) refresh_ids_kernel(const int* __restrict__
     const int k = *keep;
     out[i] = i < k - 1 ? win[i + 1] : (i == k - 1 ? am[k - 1] : 0);
 }
-__global__ void __launch_bounds__(256) select_row_kernel(const float* __restrict__ R, const int* __restrict__ keep, int n, int HD, float* __restrict__ out) {
+template <typename T>
+__global__ void __launch_bounds__(256) select_row_t_kernel(const float* __restrict__ R, const int* __restrict__ keep, int n, int elems, float* __restrict__ out) {
     const int row = keep ? *keep - 1 : n - 1;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < HD; i += gridDim.x * blockDim.x) out[i] = R[static_cast<size_t>(row) * HD + i];
-}
-__global__ void __launch_bounds__(256) select_row_w32_kernel(const float* __restrict__ R, const int* __restrict__ keep, int n, int HD, float* __restrict__ out) {
-    const int row = keep ? *keep - 1 : n - 1;
-    const int hd4 = HD >> 2;
-    const float4* src4 = reinterpret_cast<const float4*>(R) + static_cast<size_t>(row) * hd4;
-    float4* dst4 = reinterpret_cast<float4*>(out);
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < hd4; i += gridDim.x * blockDim.x) dst4[i] = src4[i];
+    const T* src = reinterpret_cast<const T*>(R) + static_cast<size_t>(row) * elems;
+    T* dst = reinterpret_cast<T*>(out);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < elems; i += gridDim.x * blockDim.x) dst[i] = src[i];
 }
 __global__ void __launch_bounds__(32) scalar_sum_kernel(int* dst, const int* a, const int* b, int add) {
     if (threadIdx.x == 0) *dst = *a + (b ? *b : 0) + add;
@@ -199,7 +195,7 @@ __global__ void __launch_bounds__(32) pack_report_kernel(const int* keep, const 
 // out = the largest softmax probability of one logits row of n values (the draft head's confidence in its argmax); one block of 1024 threads
 __global__ void __launch_bounds__(1024) top1_prob_kernel(const float* __restrict__ lg, int n, float* __restrict__ out) {
     __shared__ float sh[32];
-    float mx = -3.0e38f;
+    float mx = __int_as_float(0xff800000);
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         const float x = lg[i];
         if (isfinite(x)) mx = fmaxf(mx, x);
@@ -208,7 +204,7 @@ __global__ void __launch_bounds__(1024) top1_prob_kernel(const float* __restrict
     if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = mx;
     __syncthreads();
     if (threadIdx.x < 32) {
-        float v = threadIdx.x < (blockDim.x >> 5) ? sh[threadIdx.x] : -3.0e38f;
+        float v = threadIdx.x < (blockDim.x >> 5) ? sh[threadIdx.x] : __int_as_float(0xff800000);
         v = w32_reduce_max(v);
         if (threadIdx.x == 0) sh[0] = v;
     }
@@ -241,7 +237,7 @@ __global__ void __launch_bounds__(512) top1_prob_w32_kernel(const float* __restr
     const int n4 = n >> 2;
     const float4* lg4 = reinterpret_cast<const float4*>(lg);
 
-    float mx = -3.0e38f;
+    float mx = __int_as_float(0xff800000);
     for (int i = tid; i < n4; i += 512) {
         const float4 v = lg4[i];
         if (isfinite(v.x)) mx = fmaxf(mx, v.x);
@@ -257,7 +253,7 @@ __global__ void __launch_bounds__(512) top1_prob_w32_kernel(const float* __restr
     if (lane == 0) sh[warp] = mx;
     __syncthreads();
     if (tid < 32) {
-        float v = tid < 16 ? sh[tid] : -3.0e38f;
+        float v = tid < 16 ? sh[tid] : __int_as_float(0xff800000);
         v = w32_reduce_max(v);
         if (tid == 0) sh[0] = v;
     }
@@ -291,30 +287,16 @@ __global__ void __launch_bounds__(512) top1_prob_w32_kernel(const float* __restr
 
 // the drafter's tail refresh: of the `*keep` kept rows of an N-row window only the last T are fed to the drafter (--mtp-tail).  grid (ceil(HD / 256), T).
 // s = max(0, keep - T); row i of the tail is window row s + i (clamped for the padding rows past keep); ids as build_refresh_ids; aux[0] = p0 + s, aux[1] = keep - s
-__global__ void __launch_bounds__(256) tail_prep_kernel(const int* __restrict__ win, const int* __restrict__ am, const int* __restrict__ keep, const float* __restrict__ R, int N, int T, int HD,
-                                 const int* __restrict__ p0, int* __restrict__ ids_out, float* __restrict__ R_out, int* __restrict__ aux) {
+template <typename T>
+__global__ void __launch_bounds__(256) tail_prep_t_kernel(const int* __restrict__ win, const int* __restrict__ am, const int* __restrict__ keep, const float* __restrict__ R, int N, int T, int elems,
+                                   const int* __restrict__ p0, int* __restrict__ ids_out, float* __restrict__ R_out, int* __restrict__ aux) {
     const int k = *keep;
     const int s = k > T ? k - T : 0;
     const int i = blockIdx.y;
     const int r = s + i < N - 1 ? s + i : N - 1;
-    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < HD; c += gridDim.x * blockDim.x) R_out[static_cast<size_t>(i) * HD + c] = R[static_cast<size_t>(r) * HD + c];
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        const int rr = s + i;
-        ids_out[i] = rr < k - 1 ? win[rr + 1] : (rr == k - 1 ? am[k - 1] : 0);
-        if (i == 0) { aux[0] = *p0 + s; aux[1] = k - s; }
-    }
-}
-
-__global__ void __launch_bounds__(256) tail_prep_w32_kernel(const int* __restrict__ win, const int* __restrict__ am, const int* __restrict__ keep, const float* __restrict__ R, int N, int T, int HD,
-                                                            const int* __restrict__ p0, int* __restrict__ ids_out, float* __restrict__ R_out, int* __restrict__ aux) {
-    const int k = *keep;
-    const int s = k > T ? k - T : 0;
-    const int i = blockIdx.y;
-    const int r = s + i < N - 1 ? s + i : N - 1;
-    const int hd4 = HD >> 2;
-    const float4* src4 = reinterpret_cast<const float4*>(R) + static_cast<size_t>(r) * hd4;
-    float4* dst4 = reinterpret_cast<float4*>(R_out) + static_cast<size_t>(i) * hd4;
-    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < hd4; c += gridDim.x * blockDim.x) dst4[c] = src4[c];
+    const T* src = reinterpret_cast<const T*>(R) + static_cast<size_t>(r) * elems;
+    T* dst = reinterpret_cast<T*>(R_out) + static_cast<size_t>(i) * elems;
+    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < elems; c += gridDim.x * blockDim.x) dst[c] = src[c];
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         const int rr = s + i;
         ids_out[i] = rr < k - 1 ? win[rr + 1] : (rr == k - 1 ? am[k - 1] : 0);
@@ -325,10 +307,11 @@ __global__ void __launch_bounds__(256) tail_prep_w32_kernel(const int* __restric
 
 void tail_prep(const int* win, const int* am, const int* keep, const float* R, int N, int T, int HD, const int* p0, int* ids_out, float* R_out, int* aux, cudaStream_t s) {
     if (spec_wave32_enabled() && (HD & 3) == 0 && is_aligned16(R) && is_aligned16(R_out)) {
-        tail_prep_w32_kernel<<<dim3(((HD >> 2) + 255) / 256, T), 256, 0, s>>>(win, am, keep, R, N, T, HD, p0, ids_out, R_out, aux);
+        const int hd4 = HD >> 2;
+        tail_prep_t_kernel<float4><<<dim3((hd4 + 255) / 256, T), 256, 0, s>>>(win, am, keep, R, N, T, hd4, p0, ids_out, R_out, aux);
         return;
     }
-    tail_prep_kernel<<<dim3((HD + 255) / 256, T), 256, 0, s>>>(win, am, keep, R, N, T, HD, p0, ids_out, R_out, aux);
+    tail_prep_t_kernel<float><<<dim3((HD + 255) / 256, T), 256, 0, s>>>(win, am, keep, R, N, T, HD, p0, ids_out, R_out, aux);
 }
 
 void spec_accept(const int* am, const int* ids, int N, int* keep, cudaStream_t s) { accept_kernel<<<1, 32, 0, s>>>(am, ids, N, keep); }
@@ -352,10 +335,11 @@ void ple_hist_commit(const float* gvn, float* hist, float* scratch, const int* k
 void build_refresh_ids(const int* win, const int* am, const int* keep, int n, int* out, cudaStream_t s) { refresh_ids_kernel<<<1, 32, 0, s>>>(win, am, keep, n, out); }
 void select_row(const float* R, const int* keep, int n, int HD, float* out, cudaStream_t s) {
     if (spec_wave32_enabled() && (HD & 3) == 0 && is_aligned16(R) && is_aligned16(out)) {
-        select_row_w32_kernel<<<((HD >> 2) + 255) / 256, 256, 0, s>>>(R, keep, n, HD, out);
+        const int hd4 = HD >> 2;
+        select_row_t_kernel<float4><<<(hd4 + 255) / 256, 256, 0, s>>>(R, keep, n, hd4, out);
         return;
     }
-    select_row_kernel<<<(HD + 255) / 256, 256, 0, s>>>(R, keep, n, HD, out);
+    select_row_t_kernel<float><<<(HD + 255) / 256, 256, 0, s>>>(R, keep, n, HD, out);
 }
 void scalar_sum(int* dst, const int* a, const int* b, int add, cudaStream_t s) { scalar_sum_kernel<<<1, 32, 0, s>>>(dst, a, b, add); }
 void pack_report(const int* keep, const int* am, const int* dr, const float* conf, int* report, cudaStream_t s) { pack_report_kernel<<<1, 32, 0, s>>>(keep, am, dr, conf, report); }
@@ -547,28 +531,15 @@ struct GatherRowIdx32 {
     int idx[32];
 };
 
-__global__ void __launch_bounds__(256) gather_rows_f32_vec4_kernel(
+template <typename T>
+__global__ void __launch_bounds__(256) gather_rows_f32_t_kernel(
     const float* __restrict__ src, float* __restrict__ dst,
-    GatherRowIdx32 rows, int n_rows, int D4) {
+    GatherRowIdx32 rows, int n_rows, int elems) {
     const int r = blockIdx.y;
     if (r >= n_rows) return;
-    const int src_row = rows.idx[r];
-    const float4* s4 = reinterpret_cast<const float4*>(src) + static_cast<size_t>(src_row) * D4;
-    float4* d4 = reinterpret_cast<float4*>(dst) + static_cast<size_t>(r) * D4;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < D4; i += gridDim.x * blockDim.x) {
-        d4[i] = s4[i];
-    }
-}
-
-__global__ void __launch_bounds__(256) gather_rows_f32_scalar_kernel(
-    const float* __restrict__ src, float* __restrict__ dst,
-    GatherRowIdx32 rows, int n_rows, int D) {
-    const int r = blockIdx.y;
-    if (r >= n_rows) return;
-    const int src_row = rows.idx[r];
-    const float* sr = src + static_cast<size_t>(src_row) * D;
-    float* dr = dst + static_cast<size_t>(r) * D;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < D; i += gridDim.x * blockDim.x) {
+    const T* sr = reinterpret_cast<const T*>(src) + static_cast<size_t>(rows.idx[r]) * elems;
+    T* dr = reinterpret_cast<T*>(dst) + static_cast<size_t>(r) * elems;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < elems; i += gridDim.x * blockDim.x) {
         dr[i] = sr[i];
     }
 }
@@ -595,11 +566,9 @@ void gather_rows_f32(const float* src, float* dst, const int* h_row_idx, int n_r
         for (int j = 0; j < chunk; ++j) rows.idx[j] = h_row_idx[base + j];
         float* dst_chunk = dst + static_cast<size_t>(base) * D;
         if (vec4) {
-            const int gx = (D4 + 255) / 256;
-            gather_rows_f32_vec4_kernel<<<dim3(gx, chunk), 256, 0, s>>>(src, dst_chunk, rows, chunk, D4);
+            gather_rows_f32_t_kernel<float4><<<dim3((D4 + 255) / 256, chunk), 256, 0, s>>>(src, dst_chunk, rows, chunk, D4);
         } else {
-            const int gx = (D + 255) / 256;
-            gather_rows_f32_scalar_kernel<<<dim3(gx, chunk), 256, 0, s>>>(src, dst_chunk, rows, chunk, D);
+            gather_rows_f32_t_kernel<float><<<dim3((D + 255) / 256, chunk), 256, 0, s>>>(src, dst_chunk, rows, chunk, D);
         }
     }
 }
@@ -631,9 +600,10 @@ __global__ void __launch_bounds__(32) spec_tree_accept_kernel(
     std::uint64_t acc_mask = 1ULL;
     if (lane == 0 && accepted_nodes) accepted_nodes[0] = 0;
 
-    for (int step = 0; step < n_clamped; ++step) {
+    for (int step = 0; step < n_clamped - 1; ++step) {
+        const std::uint64_t cmask = children_mask[curr] & ~acc_mask;
+        if (cmask == 0ULL) break;
         const int target = target_argmax[curr];
-        const std::uint64_t cmask = children_mask[curr];
         const unsigned lo_match = w32_ballot((lane < n_clamped) && ((cmask >> lane) & 1ULL) && (tok_lo == target));
         const unsigned hi_match = w32_ballot((lane + 32 < n_clamped) && ((cmask >> (lane + 32)) & 1ULL) && (tok_hi == target));
 
@@ -672,7 +642,7 @@ int swift_tree_max_nodes(int fallback) noexcept {
 void spec_tree_accept(const int* target_argmax, const int* token_ids, const std::uint64_t* children_mask,
                       int N, int* keep, int* accepted_nodes, std::uint64_t* accepted_mask, int* next_tok,
                       cudaStream_t s) {
-    if (N <= 0) return;
+    if (N <= 0 || !target_argmax || !token_ids || !children_mask) return;
     int eff_n = (N > 64) ? 64 : N;
     if (swift_tree_spec_enabled()) {
         const int cap = swift_tree_max_nodes(eff_n);

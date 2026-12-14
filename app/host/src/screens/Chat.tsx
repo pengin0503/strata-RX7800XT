@@ -69,6 +69,9 @@ import {
 } from './ChatParts';
 
 const TimeSkipPanel = lazyScreen(() => import('../components/TimeSkipPanel'), m => m.TimeSkipPanel);
+const SLASH_ONLY_RE = /^\/\S*$/;
+const ANY_WHITESPACE_RE = /\s/;
+const NO_SLASH_MATCHES: SlashCommand[] = [];
 
 export function ChatScreen() {
   const location = useLocation();
@@ -127,7 +130,14 @@ export function ChatScreen() {
   const planTabId = session ? `plan:${session.id}` : '';
   const browserView = useBrowserView(session?.id);
   const liveBrowserId = session ? browserTabId(session.id) : '';
-  const { allTimeSkipRuns, timeSkipRuns, planTab, browserTab, extraTabs } = computeExtraPreviewTabs(session, plan, browserView, liveBrowserId, planTabId);
+  const { allTimeSkipRuns, timeSkipRuns, planTab, browserTab, extraTabs } = useMemo(
+    () => computeExtraPreviewTabs(session, plan, browserView, liveBrowserId, planTabId),
+    [session, plan, browserView, liveBrowserId, planTabId],
+  );
+  const timeSkipById = useMemo(
+    () => new Map(allTimeSkipRuns.map(r => [r.id, r])),
+    [allTimeSkipRuns],
+  );
   const planShown = planTab.length > 0 && selectedPreview === planTabId;
   const planRunId = plan?.state === 'running' ? plan.id : '';
   useEffect(() => {
@@ -179,7 +189,14 @@ export function ChatScreen() {
   }
 
   const replyWasStreaming = useRef<Map<string, boolean>>(new Map());
-  const lastReply = [...(session?.messages ?? [])].reverse().find(m => m.role === 'assistant');
+  const lastReply = useMemo(() => {
+    const msgs = session?.messages;
+    if (!msgs) return undefined;
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i].role === 'assistant') return msgs[i];
+    }
+    return undefined;
+  }, [session?.messages]);
   useEffect(() => {
     if (!session || !lastReply) return;
     const before = replyWasStreaming.current.get(lastReply.id);
@@ -470,7 +487,10 @@ export function ChatScreen() {
         >
           <div className="chat__inner">
             {tr(messageCount === 0 ? (session.statsAvailable === false ? <p className="small muted">{tr("Editing from an earlier message. Update the prompt below.")}</p> :
-              <UsageDashboard loaded={!!loaded} onPickPrompt={text => { composerRef.current?.setDraft(text); scheduleFocus(() => textarea.current?.focus()); }} />) : ((session.messages ?? []).map((m, i) => (<Message key={m.id} message={m} isLast={i === (session.messages?.length ?? 0) - 1} onEditPrompt={messageHandlers.onEditPrompt} onPreview={messageHandlers.onPreview} onClosePreview={messageHandlers.onClosePreview} onOpenTimeSkip={messageHandlers.onOpenTimeSkip} timeSkipDone={!!allTimeSkipRuns.find(r => r.id === m.timeSkipId)?.completedAt} timeSkipReal={!!allTimeSkipRuns.find(r => r.id === m.timeSkipId)?.job} timeSkipRun={allTimeSkipRuns.find(r => r.id === m.timeSkipId)} onOpenLink={messageHandlers.onOpenLink} onOpenFile={messageHandlers.onOpenFile} onOpenFolder={messageHandlers.onOpenFolder} onRequestBranch={messageHandlers.onRequestBranch} />))))}
+              <UsageDashboard loaded={!!loaded} onPickPrompt={text => { composerRef.current?.setDraft(text); scheduleFocus(() => textarea.current?.focus()); }} />) : ((session.messages ?? []).map((m, i) => {
+              const tsRun = m.timeSkipId ? timeSkipById.get(m.timeSkipId) : undefined;
+              return (<Message key={m.id} message={m} isLast={i === messageCount - 1} onEditPrompt={messageHandlers.onEditPrompt} onPreview={messageHandlers.onPreview} onClosePreview={messageHandlers.onClosePreview} onOpenTimeSkip={messageHandlers.onOpenTimeSkip} timeSkipDone={!!tsRun?.completedAt} timeSkipReal={!!tsRun?.job} timeSkipRun={tsRun} onOpenLink={messageHandlers.onOpenLink} onOpenFile={messageHandlers.onOpenFile} onOpenFolder={messageHandlers.onOpenFolder} onRequestBranch={messageHandlers.onRequestBranch} />);
+            })))}
             <QueuedMessages chatId={session.id} />
           </div>
         </div>
@@ -497,7 +517,7 @@ interface SlashCommand {
 
 function useSlashCommands(clear: () => void, setDraft: (value: string) => void): SlashCommand[] {
   const demo = useStore(s => s.library?.mode === 'simulated');
-  return [
+  return useMemo(() => [
     { id: 'time-skip', label: '/time-skip', hint: 'Try a change on a copy, check it, and keep it only if it is better', icon: 'branch', run: () => setDraft('/time-skip ') },
     { id: 'goal', label: '/goal', hint: 'Set a goal and let the assistant keep working until it is done', icon: 'bolt', run: () => setDraft('/goal ') },
     { id: 'plan', label: '/plan', hint: 'Have the assistant write a plan first; nothing runs until you approve it', icon: 'check', run: () => setDraft('/plan ') },
@@ -510,7 +530,7 @@ function useSlashCommands(clear: () => void, setDraft: (value: string) => void):
     { id: 'resume-agents', label: '/resume-agents', hint: 'Let the paused agents work again', icon: 'refresh', run: () => { clear(); void resumeAfterUpdate(); } },
     ...(demo ? [{ id: 'subagents', label: '/subagents', hint: 'Preview subagent statistics', icon: 'experts' as const, run: () => { clear(); createSubagentExample(); } }] : []),
     ...getSlashCommands().map(command => ({ ...command, run: () => { clear(); command.run(); } })),
-  ];
+  ], [clear, setDraft, demo]);
 }
 
 function SlashMenu(props: { query: string; commands: SlashCommand[]; cursor: number; onPick: (c: SlashCommand) => void; onHover: (i: number) => void }) {
@@ -530,8 +550,6 @@ function quotedMessage(quotes: readonly Quote[], text: string, numbered = false)
   return out.text;
 }
 
-const COMPOSER_CLEARANCE_VAR = '--st-composer-clearance';
-
 function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, onPreview, textareaRef }: ComposerProps) {
   const scheduleFocus = useFocusFrame();
   const { draft, draftRef, setDraft, setDraftState, attachedFiles, attachedRef, setAttachedFiles, persistDraft, scheduleResize, actionsRef, clearDraft, clearAttachments } = useComposerDraft(session?.id, textareaRef, composerRef, () => composerCap(window.innerHeight));
@@ -548,15 +566,19 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
   const parkedList = useStore(s => (session ? s.parked[session.id] : undefined)) ?? NO_PARKED;
   const quoteList = useStore(s => (session ? s.quotes[session.id] : undefined)) ?? NO_QUOTES;
   const awaitingQuestion = useStore(s => !!(session && s.agentAsks[session.id]?.length));
-  const commands = useSlashCommands(() => { if (/^\/\S*$/.test(draft)) clearDraft(); }, setDraft);
+  const clearSlashDraft = useCallback(() => { if (SLASH_ONLY_RE.test(draftRef.current)) clearDraft(); }, [draftRef, clearDraft]);
+  const commands = useSlashCommands(clearSlashDraft, setDraft);
   const [cursor, setCursor] = useState(0);
   const [fileError, setFileError] = useState('');
   const [slashOpen, setSlashOpen] = useState(false);
   const [slashDismissed, setSlashDismissed] = useState(false);
   const slashHostRef = useRef<HTMLDivElement>(null);
   const ime = useRef(createImeGuard());
-  const slashQuery = slashDismissed ? null : slashOpen ? '' : draft.startsWith('/') && !/\s/.test(draft) ? draft.slice(1) : null;
-  const matches = slashQuery === null ? [] : commands.filter(c => c.label.slice(1).startsWith(slashQuery.toLowerCase()));
+  const slashQuery = slashDismissed ? null : slashOpen ? '' : draft.startsWith('/') && !ANY_WHITESPACE_RE.test(draft) ? draft.slice(1) : null;
+  const matches = useMemo(
+    () => (slashQuery === null ? NO_SLASH_MATCHES : commands.filter(c => c.label.slice(1).startsWith(slashQuery.toLowerCase()))),
+    [slashQuery, commands],
+  );
 
   useEffect(() => { setSlashDismissed(false); }, [draft, session?.id]);
   const dismissSlash = useCallback(() => { setSlashOpen(false); setSlashDismissed(true); }, []);
@@ -565,7 +587,6 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
 
   const wrapRef = useRef<HTMLDivElement>(null);
   useComposerClearance(wrapRef);
-  void COMPOSER_CLEARANCE_VAR;
 
   return (
     <div className="composerwrap" ref={wrapRef}>
@@ -670,7 +691,12 @@ function MessageView({ message: m, isLast, onEditPrompt, onPreview, onClosePrevi
   const contentRef = useRef(safeContent);
   contentRef.current = safeContent;
   const handleOpenFile = useCallback((filePath: string, fileName: string) => onOpenFile(filePath, fileName, contentRef.current), [onOpenFile]);
-  const quoteSourcesHere = useStore(s => m.quotes?.length ? m.quotes.map(q => s.sessions.find(x => x.id === activeSession)?.messages?.some(y => y.id === q.messageId) ? '1' : '0').join('') : '');
+  const quoteSourcesHere = useStore(s => {
+    if (!m.quotes?.length) return '';
+    const msgs = s.sessions.find(x => x.id === activeSession)?.messages;
+    if (!msgs?.length) return '0'.repeat(m.quotes.length);
+    return m.quotes.map(q => (msgs.some(y => y.id === q.messageId) ? '1' : '0')).join('');
+  });
 
   if (m.role === 'user') {
     const followUp = isLiveFollowUp(m);
@@ -691,7 +717,8 @@ function MessageView({ message: m, isLast, onEditPrompt, onPreview, onClosePrevi
     );
   }
 
-  const startedAt = Number.isFinite(Date.parse(m.at)) ? Date.parse(m.at) : Date.now();
+  const parsedAt = Date.parse(m.at);
+  const startedAt = Number.isFinite(parsedAt) ? parsedAt : Date.now();
   return (
     <div className="st-msg st-msg--assistant" data-message-id={m.id} data-last={isLast || undefined} data-streaming={m.streaming || undefined} data-error={m.error ? 'true' : undefined}>
       {tr(m.reasoning ? <ReasoningBlock message={m} workSteps={workLog?.steps} totalDurationMs={workLog?.totalDurationMs} /> : null)}
@@ -740,11 +767,11 @@ function SentQuotes({ quotes, numbered, sources, exists }: SentQuotesProps) {
   return <div className="sent-quotes" data-open={open || undefined}>{quotes.map((q, i) => <button type="button" key={i} className="sent-quote" aria-expanded={open} title={tr("Show or hide the rest of the quote")} onClick={() => setOpen(v => !v)}><span className="xs muted">{tr("Quoted")}</span><span className="sent-quote__text">{q}</span></button>)}</div>;
 }
 
-function ToolCard({ tool: t }: { tool: ToolCall }) {
+const ToolCard = memo(function ToolCard({ tool: t }: { tool: ToolCall }) {
   const pending = t.state === 'proposed';
   if (pending) return <p className="approval-wait small muted" role="status"><Icon name="clock" size={14} />{tr("Waiting for your answer below")}</p>;
   const running = t.state === 'running';
   return <details className="disclosure tool-summary" data-running={running || undefined}><summary><Icon name="chevron" size={14} />{tr(t.verb ?? t.name)}{t.target ? <><span>·</span><span className="tool-summary__target" title={t.target}>{t.target}</span></> : null}<span>·</span>{running ? <span className="tool-summary__run" role="status">{tr("Running\u2026")}</span> : <><Icon name={t.state === 'denied' || t.state === 'error' ? 'x' : 'check'} size={14} />{tr(t.state === 'denied' ? 'Denied' : t.state === 'error' ? 'Failed' : t.live && t.state === 'done' && t.approved ? 'Approved' : 'Done')}</>}</summary><div><code>{t.preview}</code><p className="small muted">{tr(t.result ?? t.effect)}</p></div></details>;
-}
+});
 
 export { cx };

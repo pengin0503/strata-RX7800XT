@@ -6,6 +6,7 @@
 #include "strata/core/strata_opt_common.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -111,17 +112,32 @@ public:
           ema_alpha_(sanitize_alpha(cfg.ema_alpha, 0.25f)),
           locality_decay_(sanitize_alpha(cfg.locality_decay, 0.15f)),
           locality_weight_(sota_common::clamp_finite_f32(cfg.locality_weight, 0.0f, 1.0f, 0.0f)) {
-        const std::size_t transition_layers = (num_layers_ > 1u) ? (num_layers_ - 1u) : 0u;
-        const std::size_t total_rows = transition_layers * static_cast<std::size_t>(num_experts_);
-        edges_.assign(total_rows * static_cast<std::size_t>(max_fanout_), SparseEdge{});
-        row_counts_.assign(total_rows, 0u);
+        decay_pow_[0] = 1.0f;
+        const float factor = 1.0f - locality_decay_;
+        for (std::size_t d = 1u; d < decay_pow_.size(); ++d) {
+            decay_pow_[d] = decay_pow_[d - 1u] * factor;
+        }
 
-        const std::size_t total_le = static_cast<std::size_t>(num_layers_) * static_cast<std::size_t>(num_experts_);
-        locality_heat_.assign(total_le, 0.0f);
-        locality_last_step_.assign(total_le, 0u);
+        std::uint64_t total_le_u64 = 0u;
+        std::uint64_t total_rows_u64 = 0u;
+        std::uint64_t total_edges_u64 = 0u;
+        std::uint64_t ring_elems_u64 = 0u;
+        const std::uint64_t transition_layers = (num_layers_ > 1u) ? (num_layers_ - 1u) : 0u;
+        if (!sota_common::checked_mul_u64(num_layers_, num_experts_, total_le_u64) ||
+            !sota_common::checked_mul_u64(transition_layers, num_experts_, total_rows_u64) ||
+            !sota_common::checked_mul_u64(total_rows_u64, max_fanout_, total_edges_u64) ||
+            !sota_common::checked_mul_u64(num_layers_, max_fanout_, ring_elems_u64)) {
+            num_layers_ = 0u;
+            num_experts_ = 0u;
+            return;
+        }
+
+        edges_.assign(static_cast<std::size_t>(total_edges_u64), SparseEdge{});
+        row_counts_.assign(static_cast<std::size_t>(total_rows_u64), 0u);
+        locality_heat_.assign(static_cast<std::size_t>(total_le_u64), 0.0f);
+        locality_last_step_.assign(static_cast<std::size_t>(total_le_u64), 0u);
         layer_step_.assign(num_layers_, 0u);
-
-        hot_ring_.assign(static_cast<std::size_t>(num_layers_) * static_cast<std::size_t>(max_fanout_), SparseEdge{});
+        hot_ring_.assign(static_cast<std::size_t>(ring_elems_u64), SparseEdge{});
         hot_ring_counts_.assign(num_layers_, 0u);
     }
 
@@ -161,32 +177,30 @@ public:
             return;
         }
 
-        auto dedup_valid = [&](const std::vector<std::uint32_t>& src) {
-            std::vector<std::uint32_t> out;
-            out.reserve(src.size());
+        auto dedup_valid = [&](const std::vector<std::uint32_t>& src, std::vector<std::uint32_t>& dst) {
+            dst.clear();
             for (std::uint32_t id : src) {
-                if (id < num_experts_ && std::find(out.begin(), out.end(), id) == out.end()) out.push_back(id);
+                if (id < num_experts_ && std::find(dst.begin(), dst.end(), id) == dst.end()) dst.push_back(id);
             }
-            return out;
         };
-        const auto valid_cur = dedup_valid(current_experts);
-        const auto valid_next = dedup_valid(next_experts);
-        if (valid_cur.empty() || valid_next.empty()) return;
+        dedup_valid(current_experts, scratch_cur_);
+        dedup_valid(next_experts, scratch_next_);
+        if (scratch_cur_.empty() || scratch_next_.empty()) return;
 
         const std::uint32_t next_layer = layer + 1u;
         const std::uint64_t next_step = ++layer_step_[next_layer];
-        for (std::uint32_t nxt : valid_next) {
+        for (std::uint32_t nxt : scratch_next_) {
             update_hot_ring(next_layer, nxt, touch_locality_heat(next_layer, nxt, next_step), next_step);
         }
 
         const float keep = 1.0f - ema_alpha_;
-        for (std::uint32_t cur : valid_cur) {
+        for (std::uint32_t cur : scratch_cur_) {
             const std::size_t row_idx = flat_index(layer, cur);
             const std::size_t base = row_idx * static_cast<std::size_t>(max_fanout_);
             std::uint8_t count = row_counts_[row_idx];
             for (std::uint8_t i = 0u; i < count; ++i) edges_[base + i].score *= keep;
 
-            for (std::uint32_t nxt : valid_next) {
+            for (std::uint32_t nxt : scratch_next_) {
                 bool found = false;
                 for (std::uint8_t i = 0u; i < count; ++i) {
                     if (edges_[base + i].next_expert == nxt) {
@@ -280,7 +294,7 @@ public:
 
         const std::size_t k = std::min<std::size_t>(top_k, out.size());
         std::partial_sort(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(k), out.end(),
-                          [](const PrefetchCandidate& lhs, const PrefetchCandidate& rhs) {
+                          [](const PrefetchCandidate& lhs, const PrefetchCandidate& rhs) noexcept {
                               return (lhs.confidence != rhs.confidence) ? (lhs.confidence > rhs.confidence)
                                                                         : (lhs.expert_id < rhs.expert_id);
                           });
@@ -311,8 +325,7 @@ private:
         if (current_step <= last) return sota_common::clamp_finite_f32(raw, 0.0f, 1.0f, 0.0f);
         const std::uint64_t delta = current_step - last;
         if (delta > 64u) return 0.0f;
-        return sota_common::clamp_finite_f32(
-            raw * std::pow(1.0f - locality_decay_, static_cast<float>(delta)), 0.0f, 1.0f, 0.0f);
+        return sota_common::clamp_finite_f32(raw * decay_pow_[static_cast<std::size_t>(delta)], 0.0f, 1.0f, 0.0f);
     }
 
     float touch_locality_heat(std::uint32_t layer, std::uint32_t expert_id, std::uint64_t current_step) noexcept {
@@ -356,6 +369,7 @@ private:
     float ema_alpha_ = 0.25f;
     float locality_decay_ = 0.15f;
     float locality_weight_ = 0.15f;
+    std::array<float, 65> decay_pow_{};
 
     std::vector<SparseEdge> edges_;
     std::vector<std::uint8_t> row_counts_;
@@ -364,6 +378,8 @@ private:
     std::vector<std::uint64_t> layer_step_;
     std::vector<SparseEdge> hot_ring_;
     std::vector<std::uint8_t> hot_ring_counts_;
+    std::vector<std::uint32_t> scratch_cur_;
+    std::vector<std::uint32_t> scratch_next_;
 };
 
 struct HeteroHardwareProfile {
@@ -401,17 +417,11 @@ struct HeteroHardwareProfile {
                (has_secondary_gpu ? pregated_detail::sanitize_nonneg(secondary_gpu_safe_vram_mib) : 0.0);
     }
 
-    static HeteroHardwareProfile rx7800xt_single_gpu() noexcept {
-        HeteroHardwareProfile p{};
-        p.has_secondary_gpu = false;
-        p.nvme_write_allowed = false;
-        return p;
-    }
+    static HeteroHardwareProfile rx7800xt_single_gpu() noexcept { return HeteroHardwareProfile{}; }
 
     static HeteroHardwareProfile rx7800xt_plus_rtx3060_dual_gpu() noexcept {
         HeteroHardwareProfile p{};
         p.has_secondary_gpu = true;
-        p.nvme_write_allowed = false;
         return p;
     }
 };
@@ -466,7 +476,8 @@ public:
 
     const HeteroHardwareProfile& profile() const noexcept { return profile_; }
 
-    ExpertPlacementDecision plan_expert(const ExpertPlacementRequest& req) const noexcept {
+    ExpertPlacementDecision plan_expert(const ExpertPlacementRequest& req,
+                                        bool disable_prefetch = false) const noexcept {
         ExpertPlacementDecision d{};
         d.layer = req.layer;
         d.expert_id = req.expert_id;
@@ -488,7 +499,7 @@ public:
         }
 
         const double total_flops = compute_flops_per_token(req) * static_cast<double>(req.batch_tokens);
-        const double overlap = pregated_detail::clamp01(req.prefetch_overlap_ratio);
+        const double overlap = disable_prefetch ? 0.0 : pregated_detail::clamp01(req.prefetch_overlap_ratio);
 
         const double primary_gpu_us = estimate_device_us(
             req.expert_bytes, total_flops,
@@ -556,11 +567,12 @@ public:
         return d;
     }
 
-    LayerSchedulePlan plan_layer(const std::vector<ExpertPlacementRequest>& requests) const {
+    LayerSchedulePlan plan_layer(const std::vector<ExpertPlacementRequest>& requests,
+                                 bool disable_prefetch = false) const {
         LayerSchedulePlan plan{};
         plan.decisions.reserve(requests.size());
         for (const auto& req : requests) {
-            const ExpertPlacementDecision d = plan_expert(req);
+            const ExpertPlacementDecision d = plan_expert(req, disable_prefetch);
             switch (d.target) {
                 case ExecTarget::PrimaryGpu:         ++plan.primary_gpu_count; break;
                 case ExecTarget::SecondaryGpu:       ++plan.secondary_gpu_count; break;
@@ -634,15 +646,7 @@ public:
     }
 
     LayerSchedulePlan schedule_layer(const std::vector<ExpertPlacementRequest>& requests) const {
-        if (!is_enabled()) {
-            std::vector<ExpertPlacementRequest> baseline = requests;
-            for (auto& r : baseline) {
-                r.prefetch_overlap_ratio = 0.0;
-                r.lookahead_confidence = 0.0;
-            }
-            return planner_.plan_layer(baseline);
-        }
-        return planner_.plan_layer(requests);
+        return planner_.plan_layer(requests, /*disable_prefetch=*/!is_enabled());
     }
 
 private:

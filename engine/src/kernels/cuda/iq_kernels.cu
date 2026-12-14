@@ -371,101 +371,75 @@ bool native_expert_expdec_takes(const NativeExpertLayout& L, bool& gu, bool& dow
 
 #if STRATA_EXP_LAYOUTS
 namespace {
-bool iq3_swar_neg_runtime() {
-    static const bool v = [] {
-        const char* e = std::getenv("STRATA_IQ3_SWAR_NEG");
-        if (!e || e[0] == '\0') return (STRATA_IQ3_SWAR_NEG != 0);
-        return std::atoi(e) != 0;
-    }();
-    return v;
+bool iq3_parse_env_bool(const char* name, bool fallback) noexcept {
+    const char* e = std::getenv(name);
+    if (!e || e[0] == '\0') return fallback;
+    auto eq_ci = [](const char* a, const char* b) noexcept {
+        for (; *a && *b; ++a, ++b) {
+            const char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a - 'A' + 'a') : *a;
+            if (ca != *b) return false;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    if (eq_ci(e, "1") || eq_ci(e, "true") || eq_ci(e, "yes") || eq_ci(e, "on")) return true;
+    if (eq_ci(e, "0") || eq_ci(e, "false") || eq_ci(e, "no") || eq_ci(e, "off")) return false;
+    return fallback;
 }
-bool iq3_nt_load_runtime() {
-    static const bool v = [] {
-        const char* e = std::getenv("STRATA_RDNA3_NT_MOE_LOAD");
-        if (!e || e[0] == '\0') return (STRATA_RDNA3_NT_MOE_LOAD != 0);
-        return std::atoi(e) != 0;
-    }();
-    return v;
+bool iq3_swar_neg_runtime() noexcept {
+    return iq3_parse_env_bool("STRATA_IQ3_SWAR_NEG", STRATA_IQ3_SWAR_NEG != 0);
 }
-int iq3_lds_occ_runtime() {
-    static const int v = [] {
-        const char* e = std::getenv("STRATA_IQ3_LDS_OCC");
-        const int n = (e && e[0] != '\0') ? std::atoi(e) : 2;
-        return (n == 3 || n == 4) ? n : 2;
-    }();
-    return v;
+bool iq3_nt_load_runtime() noexcept {
+    return iq3_parse_env_bool("STRATA_RDNA3_NT_MOE_LOAD", STRATA_RDNA3_NT_MOE_LOAD != 0);
+}
+int iq3_lds_occ_runtime() noexcept {
+    const char* e = std::getenv("STRATA_IQ3_LDS_OCC");
+    if (!e || e[0] == '\0' || e[1] != '\0') return 2;
+    if (e[0] == '3') return 3;
+    if (e[0] == '4') return 4;
+    return 2;
 }
 
-template<bool SWAR, bool NT>
-void launch_gu_fused_iq3xxs_occ(dim3 gl, size_t sh, cudaStream_t s, int occ,
-                                const unsigned long long* grp_ptr, const int32_t* grp_start,
-                                const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X,
-                                const NativeExpertLayout& L, block_q8_1* hq, int lds_nt, bool qwen4_subwarp) {
+template<typename LaunchFn>
+void dispatch_iq3xxs_flags(LaunchFn&& fn) {
+    const bool swar = iq3_swar_neg_runtime();
+    const bool nt = iq3_nt_load_runtime();
+    const int occ = iq3_lds_occ_runtime();
+    auto run_occ = [&](auto swar_tag, auto nt_tag) {
 #if defined(__HIP_PLATFORM_AMD__)
-    if (occ == 4) {
-        native_gu_fused_kernel<18, SWAR, NT, 4><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, qwen4_subwarp);
-        return;
-    }
-    if (occ == 3) {
-        native_gu_fused_kernel<18, SWAR, NT, 3><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, qwen4_subwarp);
-        return;
-    }
+        if (occ == 4) { fn(swar_tag, nt_tag, std::integral_constant<int, 4>{}); return; }
+        if (occ == 3) { fn(swar_tag, nt_tag, std::integral_constant<int, 3>{}); return; }
 #else
-    (void) occ;
+        (void) occ;
 #endif
-    native_gu_fused_kernel<18, SWAR, NT, 2><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, qwen4_subwarp);
+        fn(swar_tag, nt_tag, std::integral_constant<int, 2>{});
+    };
+    if (swar) {
+        if (nt) run_occ(std::true_type{}, std::true_type{});
+        else    run_occ(std::true_type{}, std::false_type{});
+    } else {
+        if (nt) run_occ(std::false_type{}, std::true_type{});
+        else    run_occ(std::false_type{}, std::false_type{});
+    }
 }
 
 void launch_gu_fused_iq3xxs(dim3 gl, size_t sh, cudaStream_t s,
                             const unsigned long long* grp_ptr, const int32_t* grp_start,
                             const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X,
                             const NativeExpertLayout& L, block_q8_1* hq, int lds_nt, bool qwen4_subwarp) {
-    const bool swar = iq3_swar_neg_runtime();
-    const bool nt = iq3_nt_load_runtime();
-    const int occ = iq3_lds_occ_runtime();
-    if (swar) {
-        if (nt) launch_gu_fused_iq3xxs_occ<true, true>(gl, sh, s, occ, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, qwen4_subwarp);
-        else    launch_gu_fused_iq3xxs_occ<true, false>(gl, sh, s, occ, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, qwen4_subwarp);
-    } else {
-        if (nt) launch_gu_fused_iq3xxs_occ<false, true>(gl, sh, s, occ, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, qwen4_subwarp);
-        else    launch_gu_fused_iq3xxs_occ<false, false>(gl, sh, s, occ, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, qwen4_subwarp);
-    }
-}
-
-template<bool SWAR, bool NT>
-void launch_down_lds_iq3xxs_occ(dim3 gl, size_t sh, cudaStream_t s, int occ,
-                                const unsigned long long* grp_ptr, const int32_t* grp_start,
-                                const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq,
-                                const NativeExpertLayout& L, float* out, int lds_nt, bool qwen4_subwarp) {
-#if defined(__HIP_PLATFORM_AMD__)
-    if (occ == 4) {
-        native_down_lds_kernel<18, SWAR, NT, 4><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, qwen4_subwarp);
-        return;
-    }
-    if (occ == 3) {
-        native_down_lds_kernel<18, SWAR, NT, 3><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, qwen4_subwarp);
-        return;
-    }
-#else
-    (void) occ;
-#endif
-    native_down_lds_kernel<18, SWAR, NT, 2><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, qwen4_subwarp);
+    dispatch_iq3xxs_flags([&](auto swar_tag, auto nt_tag, auto occ_tag) {
+        native_gu_fused_kernel<18, decltype(swar_tag)::value, decltype(nt_tag)::value, decltype(occ_tag)::value>
+            <<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, lds_nt, qwen4_subwarp);
+    });
 }
 
 void launch_down_lds_iq3xxs(dim3 gl, size_t sh, cudaStream_t s,
                             const unsigned long long* grp_ptr, const int32_t* grp_start,
                             const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq,
                             const NativeExpertLayout& L, float* out, int lds_nt, bool qwen4_subwarp) {
-    const bool swar = iq3_swar_neg_runtime();
-    const bool nt = iq3_nt_load_runtime();
-    const int occ = iq3_lds_occ_runtime();
-    if (swar) {
-        if (nt) launch_down_lds_iq3xxs_occ<true, true>(gl, sh, s, occ, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, qwen4_subwarp);
-        else    launch_down_lds_iq3xxs_occ<true, false>(gl, sh, s, occ, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, qwen4_subwarp);
-    } else {
-        if (nt) launch_down_lds_iq3xxs_occ<false, true>(gl, sh, s, occ, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, qwen4_subwarp);
-        else    launch_down_lds_iq3xxs_occ<false, false>(gl, sh, s, occ, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, qwen4_subwarp);
-    }
+    dispatch_iq3xxs_flags([&](auto swar_tag, auto nt_tag, auto occ_tag) {
+        native_down_lds_kernel<18, decltype(swar_tag)::value, decltype(nt_tag)::value, decltype(occ_tag)::value>
+            <<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, qwen4_subwarp);
+    });
 }
 }  // namespace
 #endif

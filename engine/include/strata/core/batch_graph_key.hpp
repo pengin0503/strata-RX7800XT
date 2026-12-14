@@ -297,7 +297,24 @@ public:
         return shape_graph_max_shapes(default_max_shapes_);
     }
 
+    std::size_t trim_to_limits() noexcept {
+        const std::size_t max_shapes = hip_graph_explicitly_disabled() ? 0u : effective_max_shapes();
+        std::size_t evicted = 0u;
+        while (!lru_.empty() &&
+               (lru_.size() > max_shapes || current_vram_bytes_ > vram_budget_bytes_)) {
+            auto victim = std::prev(lru_.end());
+            erase_iter(victim, true);
+            ++evicted;
+        }
+        return evicted;
+    }
+
     Handle* find(const ShapeGraphKey& key) {
+        if (hip_graph_explicitly_disabled() || effective_max_shapes() == 0u) {
+            ++stats_.misses;
+            return nullptr;
+        }
+        trim_to_limits();
         const auto it = index_.find(key);
         if (it == index_.end()) {
             ++stats_.misses;
@@ -321,27 +338,45 @@ public:
         Handle handle,
         std::uint64_t est_vram_bytes = 256ULL * 1024ULL,
         std::uint64_t live_vram_used_bytes = 0u) {
-        const std::size_t max_shapes = effective_max_shapes();
-        if (max_shapes == 0u ||
-            est_vram_bytes > vram_budget_bytes_ ||
-            (live_vram_used_bytes > 0u &&
-             (live_vram_used_bytes > vram_cap_bytes_ ||
-              est_vram_bytes > vram_cap_bytes_ - live_vram_used_bytes))) {
+        const std::size_t max_shapes = hip_graph_explicitly_disabled() ? 0u : effective_max_shapes();
+        if (max_shapes == 0u || est_vram_bytes > vram_budget_bytes_ || est_vram_bytes > vram_cap_bytes_) {
+            destroy_(handle);
+            ++stats_.fallbacks;
+            return false;
+        }
+        // Check whether live VRAM can accommodate est_vram_bytes even after evicting cached graphs.
+        const std::uint64_t non_graph_vram = (live_vram_used_bytes > current_vram_bytes_)
+            ? (live_vram_used_bytes - current_vram_bytes_)
+            : 0u;
+        if (live_vram_used_bytes > 0u &&
+            (non_graph_vram > vram_cap_bytes_ ||
+             est_vram_bytes > vram_cap_bytes_ - non_graph_vram)) {
             destroy_(handle);
             ++stats_.fallbacks;
             return false;
         }
 
         // Replace existing entry for the same key if present.
+        std::uint64_t freed_bytes = 0u;
         const auto existing = index_.find(key);
         if (existing != index_.end()) {
+            freed_bytes += existing->second->vram_bytes;
             erase_iter(existing->second, false);
         }
 
+        auto live_after_evict = [&](std::uint64_t freed) noexcept -> std::uint64_t {
+            if (live_vram_used_bytes == 0u) return 0u;
+            return (live_vram_used_bytes > freed) ? (live_vram_used_bytes - freed) : 0u;
+        };
+
         while (!lru_.empty() &&
                (lru_.size() >= max_shapes ||
-                current_vram_bytes_ > vram_budget_bytes_ - est_vram_bytes)) {
+                current_vram_bytes_ > vram_budget_bytes_ - est_vram_bytes ||
+                (live_vram_used_bytes > 0u &&
+                 (live_after_evict(freed_bytes) > vram_cap_bytes_ ||
+                  est_vram_bytes > vram_cap_bytes_ - live_after_evict(freed_bytes))))) {
             auto victim = std::prev(lru_.end());
+            freed_bytes += victim->vram_bytes;
             erase_iter(victim, true);
         }
 
@@ -375,6 +410,13 @@ public:
     std::size_t invalidate_kv_grow(std::uint32_t min_valid_kv_bucket) noexcept {
         return invalidate_if([min_valid_kv_bucket](const ShapeGraphKey& k) noexcept {
             return k.kv_bucket < min_valid_kv_bucket;
+        });
+    }
+
+    std::size_t invalidate_kv_grow_or_ptr(std::uint32_t min_valid_kv_bucket,
+                                          std::uint64_t current_ptr_signature) noexcept {
+        return invalidate_if([min_valid_kv_bucket, current_ptr_signature](const ShapeGraphKey& k) noexcept {
+            return k.kv_bucket < min_valid_kv_bucket || k.ptr_signature != current_ptr_signature;
         });
     }
 

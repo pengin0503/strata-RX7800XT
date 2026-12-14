@@ -3,12 +3,12 @@
 // ROCm 10.2 (gfx1101) 64-bit warp-mask portability without HIP Graphs.
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/f16_bits.hpp"
-#include "strata/kernels/kv_fp8.hpp"
 #include "strata/kernels/kv_mall_hint.hpp"
 
 #include <cuda_runtime.h>
 #include "strata/kernels/kv_cold_store.cuh"
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -33,12 +33,6 @@ constexpr unsigned int kWarpFullMask = 0xffffffffu;
 // - kQ8Fp16MaxFinite = 515.5f so 127 * scale <= 65468.5 <= 65504.0f (max finite fp16 on dequantization)
 constexpr float kQ8Fp16MinSubnormal = 5.960464477539063e-8f;
 constexpr float kQ8Fp16MaxFinite    = 515.5f;    // 127 * 515.5 == 65468.5 <= 65504 (max finite fp16 on dequant)
-#if defined(STRATA_KV_FP8) && STRATA_KV_FP8
-// FP16 representable finite bounds for E4M3 group scale:
-// - kQ8Fp16MinSubnormal = 2^-24 (smallest positive fp16 subnormal)
-// - kFp8Fp16MaxFinite = 146.2f so 448 * scale <= 65497.6 <= 65504.0f (max finite fp16 on dequantization)
-constexpr float kFp8Fp16MaxFinite   = 146.2f;    // 448 * 146.2 == 65497.6 <= 65504 (max finite fp16 on dequant)
-#endif
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -65,12 +59,6 @@ __device__ __forceinline__ float clamp_q8_scale(float scale) {
     return scale > kQ8Fp16MaxFinite ? kQ8Fp16MaxFinite : scale;
 }
 
-#if defined(STRATA_KV_FP8) && STRATA_KV_FP8
-__device__ __forceinline__ float clamp_fp8_scale(float scale) {
-    if (!isfinite(scale) || scale < kQ8Fp16MinSubnormal) return 0.0f;
-    return scale > kFp8Fp16MaxFinite ? kFp8Fp16MaxFinite : scale;
-}
-#endif
 
 // One block = one 64-value group of one KV head of K (blockIdx.z = 0) or V (1); 64 threads (2 Wave32s), one value each.
 // MULTI (S26 STRATA_LFUSE): blockIdx.z = 2 * token + (K / V); token j reads step + j * step_stride and its rows at
@@ -82,7 +70,7 @@ kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
                     const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                     const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
                     int head_dim, int page_size, KvHostPools host, int step_stride = 0,
-                    int cur_stride = 0 STRATA_KVF8_PARAM(fp8)) {
+                    int cur_stride = 0) {
     if constexpr (MULTI) {
         const int j = blockIdx.z >> 1;
         step += (size_t) j * step_stride; kcur += (size_t) j * cur_stride; vcur += (size_t) j * cur_stride;
@@ -104,10 +92,10 @@ kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
     a = fmaxf(a, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(a), 0x162, 0xF, 0xF, false)));
     a = fmaxf(a, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(a), 0x161, 0xF, 0xF, false)));
 #else
-    a = fmaxf(a, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(a), (8 << 10) | 0x1F)));
-    a = fmaxf(a, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(a), (4 << 10) | 0x1F)));
-    a = fmaxf(a, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(a), (2 << 10) | 0x1F)));
-    a = fmaxf(a, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(a), (1 << 10) | 0x1F)));
+    a = fmaxf(a, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(a), 0x8000 | (8 << 10) | 0x1F)));
+    a = fmaxf(a, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(a), 0x8000 | (4 << 10) | 0x1F)));
+    a = fmaxf(a, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(a), 0x8000 | (2 << 10) | 0x1F)));
+    a = fmaxf(a, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(a), 0x8000 | (1 << 10) | 0x1F)));
 #endif
 #else
 #pragma unroll
@@ -117,36 +105,23 @@ kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
     if ((t & 31) == 0) warp_max[t >> 5] = a;
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
-    defined(__gfx1153__) || defined(__gfx1200__) || defined(__gfx1201__))
-    __builtin_amdgcn_s_waitcnt(0xc07f);   // lgkmcnt(0): warp_max LDS write only (no VMEM barrier needed)
+    defined(__gfx1153__))
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));   // GFX11 lgkmcnt(0) only (no VMEM barrier needed)
     __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 #else
     __syncthreads();
 #endif
     const float amax = fmaxf(warp_max[0], warp_max[1]);
-    uint16_t sbits;
-    int8_t code = 0;
-#if defined(STRATA_KV_FP8) && STRATA_KV_FP8
-    if (STRATA_KVF8_IS(fp8)) {
-        const float clamped_scale = clamp_fp8_scale(amax / kKvFp8Max);
-        sbits = f16_from_f32(clamped_scale);
-        const float sf = f32_from_f16(sbits);                      // quantize against the STORED scale
-        if (sf > 0.0f && isfinite(sf)) {
-            code = (int8_t) kv_fp8_from_f32(xf / sf);
-        }
-    } else
-#endif
-    {
-        const float clamped_scale = clamp_q8_scale(amax / 127.0f);
-        sbits = f16_from_f32(clamped_scale);
-        const float sf = f32_from_f16(sbits);                      // quantize against the STORED scale
-        int q = 0;
-        if (sf > 0.0f && isfinite(sf)) {
-            q = __float2int_rn(xf / sf);
-            q = q < -127 ? -127 : (q > 127 ? 127 : q);
-        }
-        code = (int8_t) q;
+    const uint16_t sbits = f16_from_f32(clamp_q8_scale(amax / 127.0f));
+    const float sf = f32_from_f16(sbits);                          // quantize against the STORED scale
+    int q = 0;
+    if (sf > 0.0f && isfinite(sf)) {
+        q = __float2int_rn(xf / sf);
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
     }
+    int8_t code = (int8_t) q;
     const bool ps4 = (page_size == 4);
     const long long pos_blk = ps4 ? (pos >> 2) : (pos / page_size);
     const long long pos_off = ps4 ? (pos & 3) : (pos % page_size);
@@ -178,8 +153,7 @@ kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict__ v
                     const uint16_t* __restrict__ k_scale, const uint16_t* __restrict__ v_scale,
                     const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                     const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
-                    uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch
-                    STRATA_KVF8_PARAM(fp8)) {
+                    uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
     const long long n_ids = (long long) __ldg(step + kStepWidth);
     const int per = head_dim / 4;
     const long long total = n_ids * kv_heads * per;
@@ -207,25 +181,10 @@ kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict__ v
     const uint32_t vraw = kv_load_u32<NT_STREAM>(reinterpret_cast<const uint32_t*>(v_q + row * head_dim) + q4);
     const char4 kc = *reinterpret_cast<const char4*>(&kraw);
     const char4 vc = *reinterpret_cast<const char4*>(&vraw);
-    ushort4 ko, vo;
-#if defined(STRATA_KV_FP8) && STRATA_KV_FP8
-    if (STRATA_KVF8_IS(fp8)) {
-        ko.x = f16_from_f32(kv_fp8_to_f32((uint8_t) kc.x) * ks);
-        ko.y = f16_from_f32(kv_fp8_to_f32((uint8_t) kc.y) * ks);
-        ko.z = f16_from_f32(kv_fp8_to_f32((uint8_t) kc.z) * ks);
-        ko.w = f16_from_f32(kv_fp8_to_f32((uint8_t) kc.w) * ks);
-        vo.x = f16_from_f32(kv_fp8_to_f32((uint8_t) vc.x) * vs);
-        vo.y = f16_from_f32(kv_fp8_to_f32((uint8_t) vc.y) * vs);
-        vo.z = f16_from_f32(kv_fp8_to_f32((uint8_t) vc.z) * vs);
-        vo.w = f16_from_f32(kv_fp8_to_f32((uint8_t) vc.w) * vs);
-    } else
-#endif
-    {
-        ko.x = f16_from_f32((float) kc.x * ks); ko.y = f16_from_f32((float) kc.y * ks);
-        ko.z = f16_from_f32((float) kc.z * ks); ko.w = f16_from_f32((float) kc.w * ks);
-        vo.x = f16_from_f32((float) vc.x * vs); vo.y = f16_from_f32((float) vc.y * vs);
-        vo.z = f16_from_f32((float) vc.z * vs); vo.w = f16_from_f32((float) vc.w * vs);
-    }
+    const ushort4 ko = {f16_from_f32((float) kc.x * ks), f16_from_f32((float) kc.y * ks),
+                        f16_from_f32((float) kc.z * ks), f16_from_f32((float) kc.w * ks)};
+    const ushort4 vo = {f16_from_f32((float) vc.x * vs), f16_from_f32((float) vc.y * vs),
+                        f16_from_f32((float) vc.z * vs), f16_from_f32((float) vc.w * vs)};
     reinterpret_cast<ushort4*>(k_scratch)[dst] = ko;
     reinterpret_cast<ushort4*>(v_scratch)[dst] = vo;
 }
@@ -241,12 +200,6 @@ __device__ __forceinline__ uint32_t q8_pair_to_f16x2(const int8_t* c, float s) {
     return (uint32_t) f16_from_f32((float) c[0] * s) | ((uint32_t) f16_from_f32((float) c[1] * s) << 16);
 }
 
-#if defined(STRATA_KV_FP8) && STRATA_KV_FP8
-__device__ __forceinline__ uint32_t fp8_pair_to_f16x2(const int8_t* c, float s) {
-    return (uint32_t) f16_from_f32(kv_fp8_to_f32((uint8_t) c[0]) * s) |
-           ((uint32_t) f16_from_f32(kv_fp8_to_f32((uint8_t) c[1]) * s) << 16);
-}
-#endif
 
 template <bool NT_STREAM = false>
 __global__ void __launch_bounds__(256, 2)
@@ -254,8 +207,7 @@ kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const int8_t* __restric
                          const uint16_t* __restrict__ k_scale, const uint16_t* __restrict__ v_scale,
                          const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                          const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
-                         uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch
-                         STRATA_KVF8_PARAM(fp8)) {
+                         uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
     const long long n_ids = (long long) __ldg(step + kStepWidth);
     const int per = head_dim / 8;
     const long long total = n_ids * kv_heads * per;
@@ -283,21 +235,10 @@ kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const int8_t* __restric
     const uint2 vraw = kv_load_u2<NT_STREAM>(reinterpret_cast<const uint2*>(v_q + row * head_dim + d));
     const int8_t* kc = reinterpret_cast<const int8_t*>(&kraw);
     const int8_t* vc = reinterpret_cast<const int8_t*>(&vraw);
-    uint4 ko, vo;
-#if defined(STRATA_KV_FP8) && STRATA_KV_FP8
-    if (STRATA_KVF8_IS(fp8)) {
-        ko.x = fp8_pair_to_f16x2(kc + 0, ks); ko.y = fp8_pair_to_f16x2(kc + 2, ks);
-        ko.z = fp8_pair_to_f16x2(kc + 4, ks); ko.w = fp8_pair_to_f16x2(kc + 6, ks);
-        vo.x = fp8_pair_to_f16x2(vc + 0, vs); vo.y = fp8_pair_to_f16x2(vc + 2, vs);
-        vo.z = fp8_pair_to_f16x2(vc + 4, vs); vo.w = fp8_pair_to_f16x2(vc + 6, vs);
-    } else
-#endif
-    {
-        ko.x = q8_pair_to_f16x2(kc + 0, ks); ko.y = q8_pair_to_f16x2(kc + 2, ks);
-        ko.z = q8_pair_to_f16x2(kc + 4, ks); ko.w = q8_pair_to_f16x2(kc + 6, ks);
-        vo.x = q8_pair_to_f16x2(vc + 0, vs); vo.y = q8_pair_to_f16x2(vc + 2, vs);
-        vo.z = q8_pair_to_f16x2(vc + 4, vs); vo.w = q8_pair_to_f16x2(vc + 6, vs);
-    }
+    const uint4 ko = {q8_pair_to_f16x2(kc + 0, ks), q8_pair_to_f16x2(kc + 2, ks),
+                      q8_pair_to_f16x2(kc + 4, ks), q8_pair_to_f16x2(kc + 6, ks)};
+    const uint4 vo = {q8_pair_to_f16x2(vc + 0, vs), q8_pair_to_f16x2(vc + 2, vs),
+                      q8_pair_to_f16x2(vc + 4, vs), q8_pair_to_f16x2(vc + 6, vs)};
     reinterpret_cast<uint4*>(k_scratch)[dst] = ko;
     reinterpret_cast<uint4*>(v_scratch)[dst] = vo;
 }
@@ -308,19 +249,21 @@ kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const int8_t* __restric
 bool pre75_q8_gather() {
     const char* e = std::getenv("STRATA_Q8_GATHER_WIDE");
     if (e != nullptr && e[0] == '0') return false;
-    static int cc[64] = {};
+    static std::atomic<int> cc[64]{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
-    if (cc[dev] == 0) {
+    int st = cc[dev].load(std::memory_order_acquire);
+    if (st == 0) {
         int major = 0, minor = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
             cudaGetLastError();
             return false;
         }
-        cc[dev] = 10 * major + minor;
+        st = 10 * major + minor;
+        cc[dev].store(st, std::memory_order_release);
     }
-    return cc[dev] < 75;
+    return st < 75;
 }
 #endif  // STRATA_EXPERIMENTAL_SM60
 
@@ -333,7 +276,7 @@ void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), 2);
     kv_append_q8_kernel<<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
         k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
-        (int) s.page_size, host ? *host : KvHostPools{} STRATA_KVF8_ARG3);
+        (int) s.page_size, host ? *host : KvHostPools{});
     check("kv_append_q8 launch");
 }
 
@@ -349,7 +292,7 @@ void kv_append_q8_steps(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), (unsigned) (2 * n_tok));
     kv_append_q8_kernel<true><<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
         k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
-        (int) s.page_size, host ? *host : KvHostPools{}, step_stride, cur_stride STRATA_KVF8_ARG);
+        (int) s.page_size, host ? *host : KvHostPools{}, step_stride, cur_stride);
     check("kv_append_q8 (steps) launch");
 }
 
@@ -362,46 +305,30 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
                                             static_cast<uint64_t>(s.head_dim / KV_Q8_GROUP) * 2ULL);
     const uint64_t kv_bytes = estimate_kv_working_set_bytes(1, max_ids, s.n_head_kv, bytes_per_cell);
     const bool nt_stream = (select_kv_mall_policy(kv_bytes) == KvMallPolicy::ColdStreamNT);
+    auto calc_blocks = [&](int vec_w, const char* tag) -> unsigned {
+        const long long blocks_ll = (max_ids * s.n_head_kv * (s.head_dim / vec_w) + 255) / 256;
+        if (blocks_ll <= 0 || blocks_ll > (long long) UINT32_MAX) {
+            std::fprintf(stderr, "kv_q8: %s: grid blocks %lld out of range\n", tag, blocks_ll);
+            std::exit(1);
+        }
+        return (unsigned) blocks_ll;
+    };
 #if defined(STRATA_EXPERIMENTAL_SM60)
     const bool wide_aligned = (((reinterpret_cast<uintptr_t>(k_q) | reinterpret_cast<uintptr_t>(v_q)) & 7u) == 0u) &&
                               (((reinterpret_cast<uintptr_t>(k_scratch) | reinterpret_cast<uintptr_t>(v_scratch)) & 15u) == 0u);
     if (pre75_q8_gather() && wide_aligned) {
-        const long long total = max_ids * s.n_head_kv * (s.head_dim / 8);
-        const long long blocks_ll = (total + 255) / 256;
-        if (blocks_ll <= 0 || blocks_ll > (long long) UINT32_MAX) {
-            std::fprintf(stderr, "kv_q8: kv_gather_q8 wide: grid blocks %lld out of range\n", blocks_ll);
-            std::exit(1);
-        }
-        const unsigned blocks = (unsigned) blocks_ll;
-        if (nt_stream) {
-            kv_gather_q8_wide_kernel<true><<<blocks, 256, 0, (cudaStream_t) stream>>>(
-                k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim,
-                (int) s.page_size, k_scratch, v_scratch STRATA_KVF8_ARG);
-        } else {
-            kv_gather_q8_wide_kernel<false><<<blocks, 256, 0, (cudaStream_t) stream>>>(
-                k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim,
-                (int) s.page_size, k_scratch, v_scratch STRATA_KVF8_ARG);
-        }
+        const unsigned blocks = calc_blocks(8, "kv_gather_q8 wide");
+        (nt_stream ? kv_gather_q8_wide_kernel<true> : kv_gather_q8_wide_kernel<false>)<<<blocks, 256, 0, (cudaStream_t) stream>>>(
+            k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+            k_scratch, v_scratch);
         check("kv_gather_q8 wide launch");
         return;
     }
 #endif
-    const long long total = max_ids * s.n_head_kv * (s.head_dim / 4);
-    const long long blocks_ll = (total + 255) / 256;
-    if (blocks_ll <= 0 || blocks_ll > (long long) UINT32_MAX) {
-        std::fprintf(stderr, "kv_q8: kv_gather_q8: grid blocks %lld out of range\n", blocks_ll);
-        std::exit(1);
-    }
-    const unsigned blocks = (unsigned) blocks_ll;
-    if (nt_stream) {
-        kv_gather_q8_kernel<true><<<blocks, 256, 0, (cudaStream_t) stream>>>(
-            k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
-            k_scratch, v_scratch STRATA_KVF8_ARG);
-    } else {
-        kv_gather_q8_kernel<false><<<blocks, 256, 0, (cudaStream_t) stream>>>(
-            k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
-            k_scratch, v_scratch STRATA_KVF8_ARG);
-    }
+    const unsigned blocks = calc_blocks(4, "kv_gather_q8");
+    (nt_stream ? kv_gather_q8_kernel<true> : kv_gather_q8_kernel<false>)<<<blocks, 256, 0, (cudaStream_t) stream>>>(
+        k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+        k_scratch, v_scratch);
     check("kv_gather_q8 launch");
 }
 

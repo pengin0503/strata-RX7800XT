@@ -271,45 +271,30 @@ void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int6
 
 
 namespace {
-__global__ void __launch_bounds__(256) window_ids_kernel(int32_t* steps, int window, int32_t* ids, long long stride) {
+// window_ids (and window_ids_floor with a runtime floor read from mapped memory).
+template <bool HasFloor>
+__global__ void __launch_bounds__(256) window_ids_kernel(int32_t* steps, int window, int32_t* ids, long long stride,
+                                                         const volatile int32_t* floor_cell) {
     const int q = blockIdx.y;
     int32_t* st = steps + q * 4;
     const int n_kv = st[1];
-    const int start = n_kv > window ? n_kv - window : 0;
+    const int start = HasFloor ? strata::kernels::window_start(n_kv, window, *floor_cell)
+                               : (n_kv > window ? n_kv - window : 0);
     const int width = n_kv - start;
     for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < width; j += gridDim.x * blockDim.x)
         ids[q * stride + j] = start + j;
-    __syncthreads();
     if (blockIdx.x == 0 && threadIdx.x == 0) st[3] = width;
 }
 }  // namespace
 
 void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, void* stream) {
-    window_ids_kernel<<<dim3(8, (unsigned) n), 256, 0, (cudaStream_t) stream>>>(steps, window, ids, (long long) ids_stride);
+    window_ids_kernel<false><<<dim3(8, (unsigned) n), 256, 0, (cudaStream_t) stream>>>(steps, window, ids, (long long) ids_stride, nullptr);
     check("window_ids");
 }
 
-namespace {
-// window_ids with a floor read from (mapped) memory when the kernel RUNS: the captured graph keeps the pointer, the
-// value changes between sessions.  A floor of 0 gives window_ids' selection exactly (strata::kernels::window_start).
-__global__ void __launch_bounds__(256) window_ids_floor_kernel(int32_t* steps, int window, int32_t* ids, long long stride,
-                                        const volatile int32_t* floor_cell) {
-    const int q = blockIdx.y;
-    int32_t* st = steps + q * 4;
-    const int n_kv = st[1];
-    const int start = strata::kernels::window_start(n_kv, window, *floor_cell);
-    const int width = n_kv - start;
-    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < width; j += gridDim.x * blockDim.x)
-        ids[q * stride + j] = start + j;
-    __syncthreads();
-    if (blockIdx.x == 0 && threadIdx.x == 0) st[3] = width;
-}
-}  // namespace
-
 void window_ids_floor(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, const int32_t* floor_cell,
                       void* stream) {
-    window_ids_floor_kernel<<<dim3(8, (unsigned) n), 256, 0, (cudaStream_t) stream>>>(steps, window, ids, (long long) ids_stride,
-                                                                                    floor_cell);
+    window_ids_kernel<true><<<dim3(8, (unsigned) n), 256, 0, (cudaStream_t) stream>>>(steps, window, ids, (long long) ids_stride, floor_cell);
     check("window_ids_floor");
 }
 
@@ -328,7 +313,7 @@ __device__ __forceinline__ unsigned long long strata_now_ns() {
     return t;
 }
 
-__global__ void __launch_bounds__(1) wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value) {
+__device__ __forceinline__ void wait_flag_ge_spin(const volatile uint32_t* flag, uint32_t value) {
 #if defined(__HIPCC__) && defined(_WIN32)
     // Windows WDDM enforces a strict 2,000 ms TdrDelay; cap a single spin to 1,200 ms so an extreme
     // host/NVMe stall never resets the display driver.
@@ -343,6 +328,10 @@ __global__ void __launch_bounds__(1) wait_flag_ge_kernel(const volatile uint32_t
     while (*flag < value) strata_spin_pause();
 #endif
     __threadfence_system();
+}
+
+__global__ void __launch_bounds__(1) wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value) {
+    wait_flag_ge_spin(flag, value);
 }
 
 // the overlapped split's hand-off wait, bounded: spin until *flag >= value, or give up after timeout_ns (0: never),
@@ -427,124 +416,23 @@ static_assert(kVerifyMaxT * 10 <= kResidentPlanMax, "resident_plan: one thread p
 // the parallel scan keeps one partial sum per warp in s_wsum[NT / 32] and packs (entries << 16 | groups) in an int
 static_assert(kResidentPlanMax <= 256 && kResidentPlanMax % 32 == 0, "resident_plan: at most 8 warps");
 static_assert(kResidentPlanMax < 32768, "resident_plan: the packed entry count must stay below 2^15");
-template <int NT>
-__global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
-                                     int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
-                                     long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
-                                     uint32_t ring, volatile uint32_t* plan_err) {
+template <int NT, bool AllResident, bool Swift>
+__device__ __forceinline__ void resident_plan_common(const int32_t* __restrict__ ids, int n, int k,
+                                                     const int32_t* __restrict__ res, int n_expert,
+                                                     const uint8_t* cache_base, const unsigned long long* slot_off,
+                                                     long long blob, int32_t* __restrict__ pl, long long capx,
+                                                     uint32_t* skip, uint32_t ring, volatile uint32_t* plan_err,
+                                                     const float* weights) {
     constexpr int NW = NT / 32;
     __shared__ int32_t s_ids[NT];
     __shared__ int32_t s_excl[NT];
     __shared__ int32_t s_wsum[NW];
     __shared__ int s_bad;
     const int tid = threadIdx.x;
-    if (tid == 0) s_bad = 0;
-    __syncthreads();
-
-    int32_t eid = -1;
-    int32_t slot = -1;
-    if (tid < n) {
-        eid = ids[tid];
-        s_ids[tid] = eid;
-        slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
-        if (slot < 0) atomicOr(&s_bad, 1);
+    if constexpr (AllResident) {
+        if (tid == 0) s_bad = 0;
+        __syncthreads();
     }
-    __syncthreads();
-    if (s_bad) {
-        if (tid == 0 && skip != nullptr) *skip = 0;
-        if (tid == 0 && skip == nullptr) {   // #871: the all-resident graph has no host plan to fall back on
-            pl[0] = 0; pl[1] = 0; pl[2] = 0;   // an empty plan: no expert runs on a stale pointer
-            if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
-        }
-        return;
-    }
-
-    int first_j = tid;
-    int rank_in_group = 0;
-    int count_same = 0;
-    if (tid < n) {
-        for (int j = 0; j < n; ++j) {
-            if (s_ids[j] == eid) {
-                if (j < first_j) first_j = j;
-                if (j < tid) ++rank_in_group;
-                ++count_same;
-            }
-        }
-    }
-    const bool is_first = (tid < n && first_j == tid && slot >= 0);
-    const int my_cnt = is_first ? count_same : 0;
-    const int my_pack = (my_cnt << 16) | (is_first ? 1 : 0);
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const int pref = vk_warp_scan_inclusive_i32(my_pack, lane);
-    s_excl[tid] = pref - my_pack;
-    if (lane == 31) {
-        s_wsum[warp] = pref;
-    }
-    __syncthreads();
-
-    int32_t* counts = pl;
-    int32_t* start = pl + 4;
-    int32_t* dst = start + capx + 1;
-    int32_t* tok = dst + capx;
-    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
-    unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
-    int32_t* start2 = pl + ptr_off + 4 * capx;
-
-    if (is_first) {
-        int tot = s_excl[tid];
-#pragma unroll
-        for (int w = 0; w < NW; ++w) {
-            if (w < warp) tot += s_wsum[w];
-        }
-        const int grp_idx = tot & 0xffff;
-        const int ent_start = tot >> 16;
-        ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
-        start[grp_idx] = ent_start;
-    }
-    if (tid < n) {
-        const int fj_warp = first_j >> 5;
-        int fj_tot = s_excl[first_j];
-#pragma unroll
-        for (int w = 0; w < NW; ++w) {
-            if (w < fj_warp) fj_tot += s_wsum[w];
-        }
-        const int out_idx = (fj_tot >> 16) + rank_in_group;
-        dst[out_idx] = tid;
-        tok[out_idx] = tid / k;
-    }
-    if (tid == 0) {
-        int groups;
-        if constexpr (NW == 4) groups = (s_wsum[0] + s_wsum[1] + s_wsum[2] + s_wsum[3]) & 0xffff;   // (the 128-thread kernel as it was)
-        else {
-            groups = 0;
-#pragma unroll
-            for (int w = 0; w < NW; ++w) groups += s_wsum[w];
-            groups &= 0xffff;
-        }
-        start[groups] = n;
-        start2[0] = n;
-        counts[0] = groups;
-        counts[1] = n;
-        counts[2] = 0;
-        if (skip != nullptr) {
-            __threadfence();
-            *skip = ring;
-        }
-    }
-}
-
-template <int NT, bool Swift>
-__device__ __forceinline__ void resident_hits_plan_impl(const int32_t* __restrict__ ids, int n, int k,
-                                                         const int32_t* __restrict__ res, int n_expert,
-                                                         const uint8_t* cache_base, const unsigned long long* slot_off,
-                                                         long long blob, int32_t* __restrict__ pl, long long capx,
-                                                         const float* weights) {
-    constexpr int NW = NT / 32;
-    __shared__ int32_t s_ids[NT];
-    __shared__ int32_t s_excl[NT];
-    __shared__ int32_t s_wsum[NW];
-    const int tid = threadIdx.x;
 
     int32_t eid = -1;
     int32_t slot = -1;
@@ -552,16 +440,31 @@ __device__ __forceinline__ void resident_hits_plan_impl(const int32_t* __restric
         eid = ids[tid];
         const bool dropped = Swift && strata::core::SwiftMidTopK::skip(weights, tid);
         slot = (!dropped && eid >= 0 && eid < n_expert) ? res[eid] : -1;
-        s_ids[tid] = slot >= 0 ? eid : -1;
-    } else {
+        if constexpr (AllResident) {
+            s_ids[tid] = eid;
+            if (slot < 0) atomicOr(&s_bad, 1);
+        } else {
+            s_ids[tid] = slot >= 0 ? eid : -1;
+        }
+    } else if constexpr (!AllResident) {
         s_ids[tid] = -1;
     }
     __syncthreads();
+    if constexpr (AllResident) {
+        if (s_bad) {
+            if (tid == 0 && skip != nullptr) *skip = 0;
+            if (tid == 0 && skip == nullptr) {   // #871: the all-resident graph has no host plan to fall back on
+                pl[0] = 0; pl[1] = 0; pl[2] = 0;   // an empty plan: no expert runs on a stale pointer
+                if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
+            }
+            return;
+        }
+    }
 
     int first_j = tid;
     int rank_in_group = 0;
     int count_same = 0;
-    const bool hit = (tid < n && slot >= 0);
+    const bool hit = (tid < n && (AllResident || slot >= 0));
     if (hit) {
         for (int j = 0; j < n; ++j) {
             if (s_ids[j] == eid) {
@@ -571,7 +474,7 @@ __device__ __forceinline__ void resident_hits_plan_impl(const int32_t* __restric
             }
         }
     }
-    const bool is_first = (hit && first_j == tid);
+    const bool is_first = (hit && first_j == tid && slot >= 0);
     const int my_cnt = is_first ? count_same : 0;
     const int my_pack = (my_cnt << 16) | (is_first ? 1 : 0);
     const int lane = tid & 31;
@@ -592,21 +495,16 @@ __device__ __forceinline__ void resident_hits_plan_impl(const int32_t* __restric
     if (is_first) {
         int tot = s_excl[tid];
 #pragma unroll
-        for (int w = 0; w < NW; ++w) {
-            if (w < warp) tot += s_wsum[w];
-        }
+        for (int w = 0; w < NW; ++w) if (w < warp) tot += s_wsum[w];
         const int grp_idx = tot & 0xffff;
-        const int ent_start = tot >> 16;
         ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
-        start[grp_idx] = ent_start;
+        start[grp_idx] = tot >> 16;
     }
     if (hit) {
         const int fj_warp = first_j >> 5;
         int fj_tot = s_excl[first_j];
 #pragma unroll
-        for (int w = 0; w < NW; ++w) {
-            if (w < fj_warp) fj_tot += s_wsum[w];
-        }
+        for (int w = 0; w < NW; ++w) if (w < fj_warp) fj_tot += s_wsum[w];
         const int out_idx = (fj_tot >> 16) + rank_in_group;
         dst[out_idx] = tid;
         tok[out_idx] = tid / k;
@@ -616,13 +514,36 @@ __device__ __forceinline__ void resident_hits_plan_impl(const int32_t* __restric
 #pragma unroll
         for (int w = 0; w < NW; ++w) tot += s_wsum[w];
         const int groups = tot & 0xffff;
-        const int entries = tot >> 16;
+        const int entries = AllResident ? n : (tot >> 16);
         start[groups] = entries;
         start2[0] = entries;
         counts[0] = groups;
         counts[1] = entries;
         counts[2] = 0;
+        if constexpr (AllResident) {
+            if (skip != nullptr) {
+                __threadfence();
+                *skip = ring;
+            }
+        }
     }
+}
+
+template <int NT>
+__global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
+                                     int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
+                                     long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
+                                     uint32_t ring, volatile uint32_t* plan_err) {
+    resident_plan_common<NT, true, false>(ids, n, k, res, n_expert, cache_base, slot_off, blob, pl, capx, skip, ring, plan_err, nullptr);
+}
+
+template <int NT, bool Swift>
+__device__ __forceinline__ void resident_hits_plan_impl(const int32_t* __restrict__ ids, int n, int k,
+                                                         const int32_t* __restrict__ res, int n_expert,
+                                                         const uint8_t* cache_base, const unsigned long long* slot_off,
+                                                         long long blob, int32_t* __restrict__ pl, long long capx,
+                                                         const float* weights) {
+    resident_plan_common<NT, false, Swift>(ids, n, k, res, n_expert, cache_base, slot_off, blob, pl, capx, nullptr, 0, nullptr, weights);
 }
 
 template <int NT>
@@ -764,8 +685,7 @@ __global__ void __launch_bounds__(32) route_cold_dynamic_topk_kernel(int32_t* __
 }
 __global__ void __launch_bounds__(1) wait_flag_ge_or_kernel(const volatile uint32_t* flag, uint32_t value, const volatile uint32_t* skip) {
     if (*skip == value) return;
-    while (*flag < value) strata_spin_pause();
-    __threadfence_system();
+    wait_flag_ge_spin(flag, value);
 }
 __global__ void __launch_bounds__(128) copy_i32_unless_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int n,
                                        const uint32_t* skip, uint32_t value) {
@@ -780,39 +700,41 @@ __global__ void __launch_bounds__(256) copy_or_zero_kernel(float4* __restrict__ 
 }
 }  // namespace
 
-void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
-                   const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
-                   long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err) {
+namespace {
+template <int NT>
+struct NtTag { static constexpr int value = NT; };
+
+template <typename LaunchFn>
+void dispatch_resident_plan_nt(const char* name, int n_entries, LaunchFn&& launch) {
     if (n_entries > kResidentPlanNarrow) {   // a 9..16-row window (kResidentPlanMax == 256 only in a wide build)
-        if (kResidentPlanMax > kResidentPlanNarrow && n_entries <= kResidentPlanMax)
-            resident_plan_kernel<kResidentPlanMax><<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
-                                                              blob, plan, capx, skip, ring, plan_err);
-        else {
-            std::fprintf(stderr, "resident_plan: %d entries, at most %d\n", n_entries, kResidentPlanMax);
+        if (kResidentPlanMax > kResidentPlanNarrow && n_entries <= kResidentPlanMax) {
+            launch(NtTag<kResidentPlanMax>{});
+        } else {
+            std::fprintf(stderr, "%s: %d entries, at most %d\n", name, n_entries, kResidentPlanMax);
             std::exit(1);
         }
     } else {
-        resident_plan_kernel<kResidentPlanNarrow><<<1, kResidentPlanNarrow, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
-                                                              blob, plan, capx, skip, ring, plan_err);
+        launch(NtTag<kResidentPlanNarrow>{});
     }
-    check("resident_plan");
+    check(name);
+}
+}  // namespace
+
+void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
+                   const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
+                   long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err) {
+    dispatch_resident_plan_nt("resident_plan", n_entries, [&](auto nt) { constexpr int NT = decltype(nt)::value;
+        resident_plan_kernel<NT><<<1, NT, 0, (cudaStream_t) stream>>>(
+            ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, skip, ring, plan_err);
+    });
 }
 void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                         long long capx, void* stream) {
-    if (n_entries > kResidentPlanNarrow) {
-        if (kResidentPlanMax > kResidentPlanNarrow && n_entries <= kResidentPlanMax)
-            resident_hits_plan_kernel<kResidentPlanMax><<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(
-                ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx);
-        else {
-            std::fprintf(stderr, "resident_hits_plan: %d entries, at most %d\n", n_entries, kResidentPlanMax);
-            std::exit(1);
-        }
-    } else {
-        resident_hits_plan_kernel<kResidentPlanNarrow><<<1, kResidentPlanNarrow, 0, (cudaStream_t) stream>>>(
+    dispatch_resident_plan_nt("resident_hits_plan", n_entries, [&](auto nt) { constexpr int NT = decltype(nt)::value;
+        resident_hits_plan_kernel<NT><<<1, NT, 0, (cudaStream_t) stream>>>(
             ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx);
-    }
-    check("resident_hits_plan");
+    });
 }
 #if defined(STRATA_USE_HIP)
 void swift_mid_hits_plan(const int32_t* ids, float* weights, float mass, int n_tok, const int32_t* res_layer,
@@ -834,19 +756,10 @@ void route_tail_renorm(const int32_t* ids, float* weights, const int32_t* res_la
                        int tail_rank, void* stream) {
     const int n_entries = n_tok * k;
     if (tail_rank <= 0 || n_entries <= 0) return;
-    if (n_entries > kResidentPlanNarrow) {
-        if (kResidentPlanMax > kResidentPlanNarrow && n_entries <= kResidentPlanMax)
-            route_tail_renorm_kernel<kResidentPlanMax><<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(
-                ids, weights, res_layer, n_tok, k, n_expert, tail_rank);
-        else {
-            std::fprintf(stderr, "route_tail_renorm: %d entries, at most %d\n", n_entries, kResidentPlanMax);
-            std::exit(1);
-        }
-    } else {
-        route_tail_renorm_kernel<kResidentPlanNarrow><<<1, kResidentPlanNarrow, 0, (cudaStream_t) stream>>>(
+    dispatch_resident_plan_nt("route_tail_renorm", n_entries, [&](auto nt) { constexpr int NT = decltype(nt)::value;
+        route_tail_renorm_kernel<NT><<<1, NT, 0, (cudaStream_t) stream>>>(
             ids, weights, res_layer, n_tok, k, n_expert, tail_rank);
-    }
-    check("route_tail_renorm");
+    });
 }
 
 void route_cold_dynamic_topk(int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, int k, int n_expert,
@@ -868,8 +781,8 @@ void copy_i32_from_mapped_unless(int32_t* dst, const int32_t* src, long long n, 
 }
 void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const uint32_t* skip, uint32_t value,
                               void* stream) {
-    if (n <= 0) return;
     const long long n4 = n / 4;
+    if (n4 <= 0) return;
     const int blocks = (int) ((n4 + 255) / 256 < 64 ? (n4 + 255) / 256 : 64);
     copy_or_zero_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src, n4, skip,
                                                                     value);
@@ -877,54 +790,21 @@ void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const u
 }
 
 namespace {
-__global__ void __launch_bounds__(128) wait_copy_i32_kernel(const volatile uint32_t* flag, uint32_t value, int32_t* __restrict__ dst,
-                                     const volatile int32_t* src, int n) {
-    if (threadIdx.x == 0) {
-#if defined(__HIPCC__) && defined(_WIN32)
-        constexpr unsigned long long kWddmTdrEscapeNs = 1200000000ull;
-        const unsigned long long t0 = strata_now_ns();
-        uint32_t tdr_iter = 0;
-        while (*flag < value) {
-            strata_spin_pause();
-            if ((++tdr_iter & 255u) == 0u && (strata_now_ns() - t0) > kWddmTdrEscapeNs) break;
-        }
-#else
-        while (*flag < value) strata_spin_pause();
-#endif
-        __threadfence_system();
-    }
+template <int NT>
+__global__ void __launch_bounds__(NT) wait_copy_i32_kernel(const volatile uint32_t* flag, uint32_t value,
+                                                           int32_t* __restrict__ dst,
+                                                           const volatile int32_t* src, int n) {
+    if (threadIdx.x == 0) wait_flag_ge_spin(flag, value);
     __syncthreads();
-    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
-}
-}  // namespace
-namespace {
-__global__ void __launch_bounds__(32) wait_copy_i32_w32_kernel(const volatile uint32_t* flag, uint32_t value,
-                                                               int32_t* __restrict__ dst,
-                                                               const volatile int32_t* src, int n) {
-    if (threadIdx.x == 0) {
-#if defined(__HIPCC__) && defined(_WIN32)
-        constexpr unsigned long long kWddmTdrEscapeNs = 1200000000ull;
-        const unsigned long long t0 = strata_now_ns();
-        uint32_t tdr_iter = 0;
-        while (*flag < value) {
-            strata_spin_pause();
-            if ((++tdr_iter & 255u) == 0u && (strata_now_ns() - t0) > kWddmTdrEscapeNs) break;
-        }
-#else
-        while (*flag < value) strata_spin_pause();
-#endif
-        __threadfence_system();
-    }
-    __syncwarp();
-    if ((int) threadIdx.x < n) dst[threadIdx.x] = src[threadIdx.x];
+    for (int i = threadIdx.x; i < n; i += NT) dst[i] = src[i];
 }
 }  // namespace
 void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n,
                                void* stream) {
     if (n <= 32) {
-        wait_copy_i32_w32_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(flag, value, dst, src, (int) n);
+        wait_copy_i32_kernel<32><<<1, 32, 0, (cudaStream_t) stream>>>(flag, value, dst, src, (int) n);
     } else {
-        wait_copy_i32_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(flag, value, dst, src, (int) n);
+        wait_copy_i32_kernel<128><<<1, 128, 0, (cudaStream_t) stream>>>(flag, value, dst, src, (int) n);
     }
     check("wait_copy_i32_from_mapped");
 }
@@ -1026,13 +906,18 @@ __global__ void __launch_bounds__(128, 4) swift_mall_cold_kernel(
 #endif
 }  // namespace
 
+namespace {
+inline int env_l2_pf_blocks() {
+    const char* s = std::getenv("STRATA_L2_PF_BLOCKS");
+    return s != nullptr ? std::max(1, std::min(std::atoi(s), 64)) : 8;
+}
+}  // namespace
+
 #if defined(__HIPCC__)
 void swift_mall_prefetch(const L2PrefetchSet& set, const int32_t* hit_entries, int capacity,
                          const volatile uint32_t* done, uint32_t ring, unsigned long long* stats, void* stream) {
     if (set.n <= 0 || set.n > L2PrefetchSet::kMax || !hit_entries || !done || !ring || capacity <= 0) return;
-    const char* pf_blocks_env = std::getenv("STRATA_L2_PF_BLOCKS");
-    const int blocks = pf_blocks_env ? std::max(1, std::min(std::atoi(pf_blocks_env), 64)) : 8;
-    swift_mall_cold_kernel<<<blocks, 128, 0, (cudaStream_t) stream>>>(set, hit_entries, capacity, done, ring, stats);
+    swift_mall_cold_kernel<<<env_l2_pf_blocks(), 128, 0, (cudaStream_t) stream>>>(set, hit_entries, capacity, done, ring, stats);
     check("swift_mall_prefetch");
 }
 #endif
@@ -1047,9 +932,7 @@ void l2_prefetch_ranges(const L2PrefetchSet& set, void* stream) {
     }
     s.first_chunk[s.n] = total;
     if (total == 0) return;
-    const char* blocks_str = std::getenv("STRATA_L2_PF_BLOCKS");
-    const int blocks_env = blocks_str != nullptr ? std::atoi(blocks_str) : 8;
-    const unsigned blocks = (unsigned) std::max(1, std::min(blocks_env, 64));
+    const unsigned blocks = (unsigned) env_l2_pf_blocks();
 #if defined(__HIPCC__)
     const char* l2_pf_str = std::getenv("STRATA_L2_PF");
     const int l2_pf_mode = l2_pf_str != nullptr ? std::atoi(l2_pf_str) : 0;
@@ -1085,6 +968,7 @@ void broadcast_streams(const float* x, float* R, int64_t n_embd, int hc, int n_t
 }
 
 void hc_mean_streams(const float* R, float* out, int64_t n_embd, int hc, void* stream) {
+    if (n_embd <= 0 || hc <= 0) return;
     hc_mean_streams_kernel<<<(unsigned) ((n_embd + 255) / 256), 256, 0, (cudaStream_t) stream>>>(R, out, n_embd, hc);
     check("hc_mean_streams");
 }
@@ -1109,15 +993,7 @@ __global__ void __launch_bounds__(1) gpu_stamp_kernel(unsigned long long* buf, i
         pdl_trigger();
         pdl_wait();
     }
-    unsigned long long t;
-#if defined(STRATA_HIP_GFX906)
-    t = wall_clock64() * 40ull;   // gfx906: the wall clock runs at 25 MHz (hipDeviceAttributeWallClockRate) -> ns
-#elif defined(__HIPCC__)
-    t = wall_clock64() * 10ull;   // gfx10.3 / gfx11 / gfx12: a constant 100 MHz counter, in ns
-#else
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-#endif
-    buf[i] = t;
+    buf[i] = strata_now_ns();
 }
 }  // namespace
 namespace {
@@ -1164,31 +1040,30 @@ bool pdl_supported() {
 #if defined(__HIPCC__) || !defined(CUDART_VERSION) || CUDART_VERSION < 12030
     return false;   // HIP; or a CUDA runtime without the capture-dependency query pdl_launch_ok needs
 #else
-    // per device (a layer split runs on several): 1 = runs, 2 = does not.  sm_90+ (the card's, or STRATA_EMULATE_CC's),
-    // and code built for it: on a build with only older code the driver JIT-compiles PTX without griddepcontrol.
-    static std::atomic<int> state[64];
+    // Cache hardware/PTX capability per device (0 = unknown, -1 = unsupported, >0 = encoded (major*16 + minor) with sm_90+ PTX),
+    // while evaluating STRATA_DF_PDL dynamically on every call (never cached).
+    static std::atomic<int> hw_cap[64];
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
-    int s = state[dev].load(std::memory_order_relaxed);
-    if (s == 0) {
-        // STRATA_DF_PDL: 1 / 2 = on for every window graph, 0 = off; unset = on for a compute capability 12.0 card (STRATA_SM120_PERF=0 turns
-        // that off), where the verifier asks for it for the all-resident graph only (BW-MEASURE, E21: +0.3..+0.5% decode there, bit-identical;
-        // -1.6% .. -4.5% in the doorbell graph of a partly resident cache)
-        const int env_mode = env_tristate("STRATA_DF_PDL");
+    int cap = hw_cap[dev].load(std::memory_order_relaxed);
+    if (cap == 0) {
         int major = 0, minor = 0;
         cudaFuncAttributes fa{};
         const bool on_attr = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                              cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
-        const bool env_on = env_mode == 1 || (env_mode < 0 && on_attr && strata::sm12x_default(major, minor, strata::kGb10DfPdl));
-        const bool on = env_on && on_attr &&
-                        strata::cc_major_of(major) >= 9 &&
-                        cudaFuncGetAttributes(&fa, gpu_stamp_kernel<true>) == cudaSuccess && fa.ptxVersion >= 90 &&
-                        fa.binaryVersion >= 90;
+        const bool hw_ok = on_attr &&
+                           strata::cc_major_of(major) >= 9 &&
+                           cudaFuncGetAttributes(&fa, gpu_stamp_kernel<true>) == cudaSuccess && fa.ptxVersion >= 90 &&
+                           fa.binaryVersion >= 90;
         cudaGetLastError();
-        s = on ? 1 : 2;
-        state[dev].store(s, std::memory_order_relaxed);
+        cap = hw_ok ? ((major << 4) | (minor & 0xf)) : -1;
+        hw_cap[dev].store(cap, std::memory_order_relaxed);
     }
-    return s == 1;
+    if (cap < 0) return false;
+    const int env_mode = env_tristate("STRATA_DF_PDL");
+    if (env_mode == 0) return false;
+    if (env_mode > 0) return true;
+    return strata::sm12x_default(cap >> 4, cap & 0xf, strata::kGb10DfPdl);
 #endif
 }
 

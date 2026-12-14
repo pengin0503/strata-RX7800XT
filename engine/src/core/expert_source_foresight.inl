@@ -227,8 +227,12 @@ void ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t exp
         }
         if (sl.expert == -1) { best = s; break; }      // never used (a dropped slot, kDropped, waits like a used one)
         if (sl.last_ref + (uint64_t) depth > now) continue;
-        const uint8_t sl_cnt = (fs_antithrash && sl.expert >= 0 && sl.expert < n_expert)
-            ? miss_cnt[(size_t) (layer * n_expert + sl.expert)]
+        const size_t sl_key = (sl.expert >= 0 && sl.expert < n_expert)
+            ? (size_t) (layer * n_expert + sl.expert) : 0u;
+        // Decay stale miss counts so a once-hot expert cannot pin a Foresight slot indefinitely.
+        const uint8_t sl_cnt = (fs_antithrash && sl.expert >= 0 && sl.expert < n_expert &&
+                                now <= miss_at[sl_key] + 16u)
+            ? miss_cnt[sl_key]
             : uint8_t(0);
         if (fs_antithrash) {
             if (sl_cnt < best_cnt || (sl_cnt == best_cnt && sl.last_ref < best_ref)) {
@@ -243,7 +247,11 @@ void ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t exp
     }
     if (best < 0) { ++busy; return; }
     Slot& sl = slot[(size_t) (layer * slots + best)];
-    if (sl.expert >= 0) where[(size_t) (layer * n_expert + sl.expert)] = -1;
+    if (sl.expert >= 0) {
+        const size_t ev_key = (size_t) (layer * n_expert + sl.expert);
+        where[ev_key] = -1;
+        if (ev_key < miss_cnt.size()) miss_cnt[ev_key] = 0;
+    }
     sl.expert = expert;
     sl.ready = false;
     sl.loading = true;

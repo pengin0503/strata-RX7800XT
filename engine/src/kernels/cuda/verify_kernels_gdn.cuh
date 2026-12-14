@@ -84,12 +84,8 @@ __global__ void __launch_bounds__(S, 4) gdn_conv_l2_multi_kernel(float* hist, co
     gdn_conv_l2_body(blockIdx.x, blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
 }
 
-__global__ void STRATA_GDN_COMMIT_LB gdn_conv_commit_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int C,
-                                       const int32_t* __restrict__ n_keep) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= C) return;
-    const int n = *n_keep;
-    if (n <= 0) return;
+__device__ __forceinline__ void gdn_conv_commit_channel(float* __restrict__ hist, const float* __restrict__ qkv,
+                                                        int C, int c, int n) {
     float seq[3];
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
@@ -99,6 +95,38 @@ __global__ void STRATA_GDN_COMMIT_LB gdn_conv_commit_kernel(float* __restrict__ 
     hist[c * 3] = seq[0];
     hist[c * 3 + 1] = seq[1];
     hist[c * 3 + 2] = seq[2];
+}
+
+__global__ void STRATA_GDN_COMMIT_LB gdn_conv_commit_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int C,
+                                       const int32_t* __restrict__ n_keep) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int n = *n_keep;
+    if (n <= 0) return;
+    gdn_conv_commit_channel(hist, qkv, C, c, n);
+}
+
+template <int MAX_T, bool EXACT_T>
+__device__ __forceinline__ void gdn_ab_accum_pass(const uint4* w4, const float* __restrict__ x,
+                                                  float (&acc)[MAX_T], int j, int n, int T) {
+    const uint4 wv = __ldg(w4 + j);
+    const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+    const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+    const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
+    const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+#pragma unroll
+    for (int t = 0; t < MAX_T; ++t) {
+        if (!EXACT_T && t >= T) break;
+        const float* xt = x + (size_t) t * n;
+        const float4 xa = __ldg(reinterpret_cast<const float4*>(xt + j * 8));
+        const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + j * 8 + 4));
+        float a = acc[t];
+        a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
+        a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
+        a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
+        a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
+        acc[t] = a;
+    }
 }
 
 template <int MAX_T = kVerifyNarrowT, bool EXACT_T = false, int ROWS_PER_BLOCK = 2>
@@ -116,75 +144,15 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
 #pragma unroll
     for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
     if (fast != 0 && n == 2560) {
-        // BW-DENSE (STRATA_SMALL_UNR bit 1): the same ten passes (j = lane + 32 jj, all < n / 8 = 320) with a constant trip count, so the
-        // compiler can issue the weight and activation loads of several passes before the first FMA chain; the same FMAs in the same
-        // order (pass ascending, token inside): bitwise the loop below.
+        // BW-DENSE (STRATA_SMALL_UNR bit 1): 10 constant passes, bitwise identical to general loop.
 #pragma unroll
-        for (int jj = 0; jj < 10; ++jj) {
-            const int j = lane + 32 * jj;
-            const uint4 wv = __ldg(w4 + j);
-            const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
-            const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
-            const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
-            const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
-#pragma unroll
-            for (int t = 0; t < MAX_T; ++t) {
-                if (!EXACT_T && t >= T) break;
-                const float* xt = x + (size_t) t * n;
-                const float4 xa = __ldg(reinterpret_cast<const float4*>(xt + j * 8));
-                const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + j * 8 + 4));
-                float a = acc[t];
-                a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
-                a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
-                a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
-                a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
-                acc[t] = a;
-            }
-        }
+        for (int jj = 0; jj < 10; ++jj) gdn_ab_accum_pass<MAX_T, EXACT_T>(w4, x, acc, lane + 32 * jj, n, T);
     } else if (fast != 0 && n == 2048) {
-        // q4_lite (n = 2048: 8 constant passes, j = lane + 32 * jj < 256, bitwise identical to the loop below)
+        // q4_lite (n = 2048: 8 constant passes, bitwise identical to general loop)
 #pragma unroll
-        for (int jj = 0; jj < 8; ++jj) {
-            const int j = lane + 32 * jj;
-            const uint4 wv = __ldg(w4 + j);
-            const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
-            const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
-            const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
-            const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
-#pragma unroll
-            for (int t = 0; t < MAX_T; ++t) {
-                if (!EXACT_T && t >= T) break;
-                const float* xt = x + (size_t) t * n;
-                const float4 xa = __ldg(reinterpret_cast<const float4*>(xt + j * 8));
-                const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + j * 8 + 4));
-                float a = acc[t];
-                a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
-                a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
-                a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
-                a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
-                acc[t] = a;
-            }
-        }
-    } else
-    for (int j = lane; j < n / 8; j += 32) {
-        const uint4 wv = __ldg(w4 + j);
-        const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
-        const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
-        const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
-        const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
-#pragma unroll
-        for (int t = 0; t < MAX_T; ++t) {
-            if (!EXACT_T && t >= T) break;
-            const float* xt = x + (size_t) t * n;
-            const float4 xa = __ldg(reinterpret_cast<const float4*>(xt + j * 8));
-            const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + j * 8 + 4));
-            float a = acc[t];
-            a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
-            a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
-            a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
-            a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
-            acc[t] = a;
-        }
+        for (int jj = 0; jj < 8; ++jj) gdn_ab_accum_pass<MAX_T, EXACT_T>(w4, x, acc, lane + 32 * jj, n, T);
+    } else {
+        for (int j = lane; j < n / 8; j += 32) gdn_ab_accum_pass<MAX_T, EXACT_T>(w4, x, acc, j, n, T);
     }
 #pragma unroll
     for (int t = 0; t < MAX_T; ++t) {
@@ -315,7 +283,7 @@ __device__ __forceinline__ void gdn_rolling_state(float* __restrict__ state, con
 #pragma unroll
         for (int r = 0; r < RPG; ++r)
             kv = fmaf(s[r], gdn_key_lane(key, r), kv);
-        gdn_lds_barrier();  // All groups finished reading the previous red[].
+        if (t > 0) gdn_lds_barrier();  // All groups finished reading the previous red[].
         red[rg][lane] = kv;
         gdn_lds_barrier();  // All four partials are visible.
         const float kv_col = red[0][lane] + red[1][lane] + red[2][lane] + red[3][lane];
@@ -386,17 +354,8 @@ __global__ void __launch_bounds__(256) gdn_conv_commit_layers_kernel(float* __re
     if (c >= C) return;
     const int n = *n_keep;
     if (n <= 0) return;
-    float* hist = hist0 + (long long) blockIdx.y * hist_stride;
-    const float* qkv = qkv0 + (long long) blockIdx.y * qkv_stride;
-    float seq[3];
-#pragma unroll
-    for (int j = 0; j < 3; ++j) {
-        const int src = n + j;          // the last three of [hist(3) | x_0..x_{n-1}]
-        seq[j] = src < 3 ? hist[c * 3 + src] : qkv[(size_t) (src - 3) * C + c];
-    }
-    hist[c * 3] = seq[0];
-    hist[c * 3 + 1] = seq[1];
-    hist[c * 3 + 2] = seq[2];
+    gdn_conv_commit_channel(hist0 + (long long) blockIdx.y * hist_stride,
+                            qkv0 + (long long) blockIdx.y * qkv_stride, C, c, n);
 }
 
 __device__ __forceinline__ void gdn_step_commit_body(float* __restrict__ state, const float* __restrict__ hbuf, int C,
@@ -573,7 +532,6 @@ __global__ void STRATA_GDN_STEP_LB gdn_step_norm_multi_kernel(float* __restrict_
 // norm kernel below has the old kernel's code shape (S x RG threads, rg 0 holding oc), which makes it bitwise equal -
 // the 128-thread version differed from the old kernel by 1 ulp in ~7% of the outputs.
 constexpr int GS_COLS = 32;
-template<bool OUT>
 __global__ void __launch_bounds__(GS_COLS * RG, 2) gdn_step_split_kernel(float* __restrict__ state,
                                                                       const float* __restrict__ hbuf, int C,
                                                                       const float* __restrict__ gate,
@@ -601,19 +559,20 @@ __global__ void __launch_bounds__(GS_COLS * RG, 2) gdn_step_split_kernel(float* 
     __shared__ float red_kv[RG][GS_COLS];
     __shared__ float red_o[RG][GS_COLS];
     float kn = hbuf[qk + qh * S + tid];
-    float qn = OUT ? hbuf[qh * S + tid] : 0.0f;
+    float qn = hbuf[qh * S + tid];
     float vn = hbuf[2 * qk + head * S + col];
     float gn = gate[head];
     float bn = beta[head];
 #pragma unroll
     for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+#pragma unroll 1
     for (int t = 0; t < n; ++t) {
         const float key = kn, qry = qn, val = vn, g = __expf(gn), b = bn;
         if (t + 1 < n) {
             const float* hn = hbuf + (size_t) (t + 1) * C;
             const size_t gb = (size_t) (t + 1) * h_v + head;
             kn = hn[qk + qh * S + tid];
-            if constexpr (OUT) qn = hn[qh * S + tid];
+            qn = hn[qh * S + tid];
             vn = hn[2 * qk + head * S + col];
             gn = gate[gb];
             bn = beta[gb];
@@ -621,9 +580,6 @@ __global__ void __launch_bounds__(GS_COLS * RG, 2) gdn_step_split_kernel(float* 
         float kv = 0.0f;
 #pragma unroll
         for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], gdn_key_lane(key, r), kv);
-        if constexpr (!OUT) {
-            if (t > 0) gdn_lds_barrier();
-        }
         red_kv[rg][lc] = kv;
         gdn_lds_barrier();
         const float kv_col = red_kv[0][lc] + red_kv[1][lc] + red_kv[2][lc] + red_kv[3][lc];
@@ -632,9 +588,8 @@ __global__ void __launch_bounds__(GS_COLS * RG, 2) gdn_step_split_kernel(float* 
 #pragma unroll
         for (int r = 0; r < RPG; ++r) {
             s[r] = fmaf(g, s[r], gdn_key_lane(key, r) * delta);
-            if constexpr (OUT) o = fmaf(s[r], gdn_key_lane(qry, r), o);
+            o = fmaf(s[r], gdn_key_lane(qry, r), o);
         }
-        if constexpr (!OUT) continue;
         red_o[rg][lc] = o;
         gdn_lds_barrier();
         if (rg == 0 && t >= t_out_begin)
@@ -674,7 +629,6 @@ __global__ void __launch_bounds__(GS_COLS * RG, 2) gdn_step_split_kernel(float* 
             s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
             o = fmaf(s[r], sq[rg * RPG + r], o);
         }
-        if (!OUT) continue;
         gdn_lds_barrier();
         red[rg][lc] = o;
         gdn_lds_barrier();
@@ -700,6 +654,15 @@ __global__ void __launch_bounds__(GS_COLS * RG, 2) gdn_state_replay_kernel(float
                                                                         const float* __restrict__ gate,
                                                                         const float* __restrict__ beta, int h_k,
                                                                         int h_v, int T, const int32_t* __restrict__ n_keep) {
+    const int n = n_keep ? *n_keep : T;
+    if (n <= 0 || n > MAXT) return;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    // Wave32 (gfx1101): broadcast K within each Wave32 via v_readlane_b32 (zero sk/sq LDS, zero dead Q/o work),
+    // prefetching one step ahead to keep VGPR footprint low across all MAXT replay steps; bit-exact state.
+    if (n_keep != nullptr) {
+        gdn_rolling_state(state, hbuf, C, gate, beta, h_k, h_v, n);
+    }
+#else
     const int head = blockIdx.x;
     const int c0 = blockIdx.y * GS_COLS;
     const int lc = threadIdx.x;
@@ -708,15 +671,6 @@ __global__ void __launch_bounds__(GS_COLS * RG, 2) gdn_state_replay_kernel(float
     const int tid = rg * GS_COLS + lc;
     const int qh = STRATA_GDN_QH(head, h_k, h_v);
     const int qk = S * h_k;
-    const int n = n_keep ? *n_keep : T;
-    if (n <= 0) return;
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    // Wave32 (gfx1101): broadcast K within each Wave32 via v_readlane_b32 (zero sk/sq LDS, zero dead Q/o work),
-    // prefetching one step ahead to keep VGPR footprint low across all MAXT replay steps; bit-exact state.
-    if (n_keep != nullptr) {
-        gdn_rolling_state(state, hbuf, C, gate, beta, h_k, h_v, n);
-    }
-#else
     __shared__ float sk[S], sq[S];
     __shared__ float red[RG][GS_COLS];
     float gv[MAXT], bv[MAXT], vv[MAXT];
@@ -846,6 +800,12 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
     check("gdn_conv_l2_multi");
 }
 
+// BW-DENSE STRATA_SMALL_UNR bit 1: see gdn_ab_body (bw_dense_defaults.hpp: on for a 12.0 card, else off; the variable wins)
+static int gdn_ab_fast() {
+    const char* e = std::getenv("STRATA_SMALL_UNR");
+    return e != nullptr ? ((std::atoi(e) >> 1) & 1) : 0;
+}
+
 void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
                        float eps, int n_tok, int t_begin, bool commit, const float* x, const uint16_t* w_alpha,
                        const uint16_t* w_beta, const float* dt, const float* ssm_a, float* gate, float* beta, int n_embd,
@@ -858,8 +818,7 @@ void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv
     }
     const int conv_blocks = channels / S, ab_blocks = (2 * h_v + 3) / 4;
     const unsigned grid = (unsigned) (ab_blocks + conv_blocks * n_tok);
-    const char* unr_env = std::getenv("STRATA_SMALL_UNR");
-    const int fast = unr_env != nullptr ? ((std::atoi(unr_env) >> 1) & 1) : 0;
+    const int fast = gdn_ab_fast();
     cudaStream_t st = (cudaStream_t) stream;
     float* hist = const_cast<float*>(history);
     switch (n_tok) {
@@ -928,11 +887,6 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
     return true;
 }
 
-// BW-DENSE STRATA_SMALL_UNR bit 1: see gdn_ab_body (bw_dense_defaults.hpp: on for a 12.0 card, else off; the variable wins)
-static int gdn_ab_fast() {
-    const char* e = std::getenv("STRATA_SMALL_UNR");
-    return e != nullptr ? ((std::atoi(e) >> 1) & 1) : 0;
-}
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
     if (!x || !w_alpha || !w_beta || !dt || !ssm_a || !gate || !beta ||
@@ -1014,7 +968,7 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                 gdn_state_replay_kernel<kVerifyNarrowT><<<grid, block, 0, (cudaStream_t) stream>>>(
                     state, h, conv_channels, gate, beta, h_k, h_v, n_tok, n_keep);
         } else {
-            gdn_step_split_kernel<true><<<grid, block, 0, (cudaStream_t) stream>>>(
+            gdn_step_split_kernel<<<grid, block, 0, (cudaStream_t) stream>>>(
                 state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin);
             const dim3 ng((unsigned) h_v, (unsigned) (n_tok - t_out_begin));
             const bool gdn_verify_rdna3 = env_eq1("STRATA_GDN_VERIFY_RDNA3");

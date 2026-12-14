@@ -90,9 +90,12 @@ bool VisionWeights::load(const std::string& path, std::string& err, bool header_
             TInfo ti;
             ti.fmt = (t.get("format") ? t.at("format") : t.at("dtype")).str();
             for (size_t d = 0; d < t.at("shape").size(); ++d) ti.shape.push_back(t.at("shape")[d].i());
-            ti.off = static_cast<uint64_t>(t.at("offset").i());
-            ti.bytes = static_cast<uint64_t>((t.get("bytes") ? t.at("bytes") : t.at("nbytes")).i());
-            T[t.at("name").str()] = ti;
+            const int64_t off_i = t.at("offset").i();
+            const int64_t bytes_i = (t.get("bytes") ? t.at("bytes") : t.at("nbytes")).i();
+            if (off_i < 0 || bytes_i < 0) { err = "vision manifest: negative tensor offset or size"; return false; }
+            ti.off = static_cast<uint64_t>(off_i);
+            ti.bytes = static_cast<uint64_t>(bytes_i);
+            T[t.at("name").str()] = std::move(ti);
         }
     } catch (const std::exception& e) { err = std::string("vision manifest: ") + e.what(); return false; }
     if (c.depth <= 0 || c.hidden <= 0 || c.heads <= 0 || c.ffn <= 0 || c.patch <= 0 || c.pos_side <= 0 ||
@@ -133,15 +136,16 @@ bool VisionWeights::load(const std::string& path, std::string& err, bool header_
         v.resize(static_cast<size_t>(numel));
         return rd.read_at(base + t->off, v.data(), v.size() * 2, err);
     };
+    std::vector<uint16_t> raw_bf16;
     auto rd_f32 = [&](const std::string& n, int64_t numel, std::vector<float>& v) {
         const TInfo* t = nullptr;
         if (qwen) {   // the Qwen4 file keeps biases and norms in BF16 too: widened here (exact)
             if (!need(n, "BF16", numel, t)) return false;
             if (header_only) return true;
-            std::vector<uint16_t> raw(static_cast<size_t>(numel));
-            if (!rd.read_at(base + t->off, raw.data(), raw.size() * 2, err)) return false;
+            raw_bf16.resize(static_cast<size_t>(numel));
+            if (!rd.read_at(base + t->off, raw_bf16.data(), raw_bf16.size() * 2, err)) return false;
             v.resize(static_cast<size_t>(numel));
-            for (size_t i = 0; i < raw.size(); ++i) { const uint32_t u = static_cast<uint32_t>(raw[i]) << 16; std::memcpy(&v[i], &u, 4); }
+            for (size_t i = 0; i < raw_bf16.size(); ++i) { const uint32_t u = static_cast<uint32_t>(raw_bf16[i]) << 16; std::memcpy(&v[i], &u, 4); }
             return true;
         }
         if (!need(n, "F32", numel, t)) return false;
@@ -308,11 +312,11 @@ bool vision_prepare_rgb(const VisionCfg& c, const uint8_t* rgb, int w, int h, Pr
         const double r = std::min(static_cast<double>(ow) / static_cast<double>(w), static_cast<double>(oh) / static_cast<double>(h));
         const int nw = std::clamp(static_cast<int>(std::ceil(static_cast<double>(w) * r)), 1, ow);
         const int nh = std::clamp(static_cast<int>(std::ceil(static_cast<double>(h) * r)), 1, oh);
-        std::vector<uint8_t> fit;
-        vision_pil_resize_rgb(rgb, w, h, fit, nw, nh);
         if (nw == ow && nh == oh) {
-            out.rgb = std::move(fit);
+            vision_pil_resize_rgb(rgb, w, h, out.rgb, nw, nh);
         } else {
+            thread_local std::vector<uint8_t> fit;
+            vision_pil_resize_rgb(rgb, w, h, fit, nw, nh);
             out.rgb.assign(static_cast<size_t>(ow) * oh * 3, 0);
             const int left = (ow - nw) / 2, top = (oh - nh) / 2;
             for (int y = 0; y < nh; ++y) std::memcpy(&out.rgb[(static_cast<size_t>(y + top) * ow + left) * 3], &fit[static_cast<size_t>(y) * nw * 3], static_cast<size_t>(nw) * 3);
@@ -336,11 +340,12 @@ bool vision_prepare_rgb(const VisionCfg& c, const uint8_t* rgb, int w, int h, Pr
             lut[ch][v] = (a - mean_c) / stdv_c;
         }
     }
-    for (int br = 0; br < gh / M; ++br)
-        for (int bc = 0; bc < gw / M; ++bc)
+    const int ghm = gh / M, gwm = gw / M;
+    for (int br = 0; br < ghm; ++br)
+        for (int bc = 0; bc < gwm; ++bc)
             for (int dy = 0; dy < M; ++dy)
                 for (int dx = 0; dx < M; ++dx) {
-                    const size_t patch = ((static_cast<size_t>(br) * (gw / M) + bc) * M + dy) * M + dx;
+                    const size_t patch = ((static_cast<size_t>(br) * gwm + bc) * M + dy) * M + dx;
                     float* dst = &out.pix[patch * PV];
                     for (int ch = 0; ch < 3; ++ch)
                         for (int py = 0; py < P; ++py)
@@ -583,8 +588,7 @@ void gemm(int M, int N, int K, const float* A, int64_t lda, const WSrc& W, const
                     for (int j = 0; j < kNR; ++j) {
                         float v = 0.0f;
                         if (j < nc) {
-                            if (k0 == 0) v = (add ? crow[j] : 0.0f) + (bias ? bias[n0 + j] : 0.0f);
-                            else v = crow[j];
+                            v = (k0 == 0) ? (bias ? bias[n0 + j] : 0.0f) : crow[j];
                         }
                         acc[r * kNR + j] = v;
                     }
@@ -630,9 +634,10 @@ bool vision_encode_cpu(const VisionWeights& W, const PreparedImage& img, std::ve
         c.hidden % c.heads != 0 || (c.hidden / c.heads) < 4 || ((c.hidden / c.heads) % 4) != 0 ||
         img.gh % c.merge || img.gw % c.merge) { err = "vision: empty or misaligned picture"; return false; }
     if (W.blk.size() < static_cast<size_t>(c.depth) || W.patch_w.empty() || W.patch_b.empty() ||
-        W.pos.empty() || W.merger_w.empty() || W.merger_b.empty() || W.lp0_w.empty() || W.lp2_w.empty()) {
+        W.pos.empty() || W.merger_w.empty() || W.merger_b.empty() || W.lp0_w.empty() || W.lp0_b.empty() || W.lp2_w.empty() || W.lp2_b.empty()) {
         err = "vision: weights not loaded"; return false;
     }
+    if (static_cast<int64_t>(img.gh) * img.gw > std::numeric_limits<int>::max()) { err = "vision: grid size overflow"; return false; }
     if (threads <= 0) threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
     const int S = img.gh * img.gw, D = c.hidden, H = c.heads, hd = c.head_dim(), F = c.ffn, PV = c.patch_vals();
     if (PV <= 0 || img.pix.size() < static_cast<size_t>(S) * static_cast<size_t>(PV)) { err = "vision: pixel buffer shorter than expected"; return false; }
@@ -673,20 +678,26 @@ bool vision_encode_cpu(const VisionWeights& W, const PreparedImage& img, std::ve
     }
     if (ck) ck->embed = x;
     // 2-D rope tables: row angles on head dims 0..17, column angles on 18..35; dim j pairs with j + 36 (rotate_half)
-    const int half = hd / 2, nf = half / 2;   // 36, 18
-    std::vector<float> cr(static_cast<size_t>(std::max(gh, gw)) * nf), sr(cr.size());
-    for (int p = 0; p < std::max(gh, gw); ++p)
-        for (int f = 0; f < nf; ++f) {
-            const double inv = 1.0 / std::pow(10000.0, static_cast<double>(2 * f) / half);
+    const int half = hd / 2, nf = half / 2, max_g = std::max(gh, gw);   // 36, 18
+    thread_local std::vector<float> cr, sr;
+    cr.resize(static_cast<size_t>(max_g) * nf);
+    sr.resize(cr.size());
+    for (int f = 0; f < nf; ++f) {
+        const double inv = 1.0 / std::pow(10000.0, static_cast<double>(2 * f) / half);
+        for (int p = 0; p < max_g; ++p) {
             cr[static_cast<size_t>(p) * nf + f] = static_cast<float>(std::cos(p * inv));
             sr[static_cast<size_t>(p) * nf + f] = static_cast<float>(std::sin(p * inv));
         }
-    std::vector<int> prow(static_cast<size_t>(S)), pcol(static_cast<size_t>(S));
-    for (int br = 0; br < gh / M2; ++br)
-        for (int bc = 0; bc < gw / M2; ++bc)
+    }
+    thread_local std::vector<int> prow, pcol;
+    prow.resize(static_cast<size_t>(S));
+    pcol.resize(static_cast<size_t>(S));
+    const int ghm2 = gh / M2, gwm2 = gw / M2;
+    for (int br = 0; br < ghm2; ++br)
+        for (int bc = 0; bc < gwm2; ++bc)
             for (int dy = 0; dy < M2; ++dy)
                 for (int dx = 0; dx < M2; ++dx) {
-                    const size_t i = ((static_cast<size_t>(br) * (gw / M2) + bc) * M2 + dy) * M2 + dx;
+                    const size_t i = ((static_cast<size_t>(br) * gwm2 + bc) * M2 + dy) * M2 + dx;
                     prow[i] = br * M2 + dy;
                     pcol[i] = bc * M2 + dx;
                 }
@@ -698,12 +709,12 @@ bool vision_encode_cpu(const VisionWeights& W, const PreparedImage& img, std::ve
         gemm(S, 3 * D, D, h.data(), D, WSrc{B.qkv_w.data(), true, false, D}, B.qkv_b.data(), qkv.data(), 3 * D, false, threads);
         parallel_for(S, threads, [&](int s, int) {
             float* row = &qkv[static_cast<size_t>(s) * 3 * D];
-            const float* cc = &cr[0];
+            const float* cc = cr.data();
+            const size_t r_off = static_cast<size_t>(prow[static_cast<size_t>(s)]) * nf;
+            const size_t c_off = static_cast<size_t>(pcol[static_cast<size_t>(s)]) * nf;
             for (int part = 0; part < 2; ++part)                       // q then k
                 for (int hh = 0; hh < H; ++hh) {
                     float* v = row + part * D + hh * hd;
-                    const size_t r_off = static_cast<size_t>(prow[static_cast<size_t>(s)]) * nf;
-                    const size_t c_off = static_cast<size_t>(pcol[static_cast<size_t>(s)]) * nf;
                     for (int j = 0; j < nf; ++j) {
                         const float co = cc[r_off + j], si = sr[r_off + j];
                         const float a = v[j], b = v[j + half];
@@ -803,8 +814,10 @@ bool vision_expand_pads(const VisionCfg& c, const std::vector<int>& ids, const s
     return true;
 }
 
-bool vision_mrope_positions(const VisionCfg& c, const std::vector<int>& ids, const std::vector<std::pair<int, int>>& grids, MmPositions& out, std::string& err) {
+namespace {
+bool vision_mrope_positions_impl(const VisionCfg& c, const std::vector<int>& ids, const std::vector<std::pair<int, int>>& grids, MmPositions& out, std::string& err, bool qwen_layout) {
     if (c.merge <= 0) { err = "vision: invalid spatial merge size"; return false; }
+    if (ids.size() > static_cast<size_t>(std::numeric_limits<int>::max())) { err = "vision: prompt exceeds position limit"; return false; }
     const int n = static_cast<int>(ids.size());
     for (int a = 0; a < 3; ++a) out.p[a].assign(static_cast<size_t>(n), 0);
     int next = 0;
@@ -825,14 +838,16 @@ bool vision_mrope_positions(const VisionCfg& c, const std::vector<int>& ids, con
         const int64_t expected_toks = static_cast<int64_t>(lh) * static_cast<int64_t>(lw);
         if (static_cast<int64_t>(j - i) != expected_toks) { err = "picture " + std::to_string(k + 1) + ": the prompt has " + std::to_string(j - i) + " image-pad tokens, the picture needs " + std::to_string(expected_toks); return false; }
         const int t = next;
+        const int rh_off = qwen_layout ? 0 : (lh - 1) / 2;
+        const int rw_off = qwen_layout ? 0 : (lw - 1) / 2;
         for (int r = 0; r < lh; ++r)
             for (int cc = 0; cc < lw; ++cc) {
                 const size_t idx = static_cast<size_t>(i + r * lw + cc);
                 out.p[0][idx] = t;
-                out.p[1][idx] = t + r - (lh - 1) / 2;       // "body diagonal": centred on the T position
-                out.p[2][idx] = t + cc - (lw - 1) / 2;
+                out.p[1][idx] = t + r - rh_off;
+                out.p[2][idx] = t + cc - rw_off;
             }
-        next = t + 1;
+        next = qwen_layout ? (t + std::max(lh, lw)) : (t + 1);
         i = j;
         ++k;
     }
@@ -840,44 +855,16 @@ bool vision_mrope_positions(const VisionCfg& c, const std::vector<int>& ids, con
     out.delta = next - n;
     return true;
 }
+}  // namespace
+
+bool vision_mrope_positions(const VisionCfg& c, const std::vector<int>& ids, const std::vector<std::pair<int, int>>& grids, MmPositions& out, std::string& err) {
+    return vision_mrope_positions_impl(c, ids, grids, out, err, false);
+}
 
 // Qwen's processor layout (what strata's GENI path does for the same model): a picture of lh x lw merged tokens at position p has t = p, h = p + row, w = p + col; the text after it starts at
 // p + max(lh, lw).  Text: the three axes equal the running position.
 bool vision_mrope_positions_qwen(const VisionCfg& c, const std::vector<int>& ids, const std::vector<std::pair<int, int>>& grids, MmPositions& out, std::string& err) {
-    if (c.merge <= 0) { err = "vision: invalid spatial merge size"; return false; }
-    const int n = static_cast<int>(ids.size());
-    for (int a = 0; a < 3; ++a) out.p[a].assign(static_cast<size_t>(n), 0);
-    int next = 0;
-    size_t k = 0;
-    out.active = !grids.empty();
-    for (int i = 0; i < n;) {
-        if (ids[static_cast<size_t>(i)] != c.image_token) {
-            for (int a = 0; a < 3; ++a) out.p[a][static_cast<size_t>(i)] = next;
-            ++next;
-            ++i;
-            continue;
-        }
-        int j = i;
-        while (j < n && ids[static_cast<size_t>(j)] == c.image_token) ++j;
-        if (k >= grids.size()) { err = "the prompt has more image runs than pictures"; return false; }
-        if (grids[k].first < 0 || grids[k].second < 0 || grids[k].first % c.merge != 0 || grids[k].second % c.merge != 0) { err = "picture " + std::to_string(k + 1) + ": invalid vision grid"; return false; }
-        const int lh = grids[k].first / c.merge, lw = grids[k].second / c.merge;
-        const int64_t expected_toks = static_cast<int64_t>(lh) * static_cast<int64_t>(lw);
-        if (static_cast<int64_t>(j - i) != expected_toks) { err = "picture " + std::to_string(k + 1) + ": the prompt has " + std::to_string(j - i) + " image-pad tokens, the picture needs " + std::to_string(expected_toks); return false; }
-        for (int r = 0; r < lh; ++r)
-            for (int cc = 0; cc < lw; ++cc) {
-                const size_t idx = static_cast<size_t>(i + r * lw + cc);
-                out.p[0][idx] = next;
-                out.p[1][idx] = next + r;
-                out.p[2][idx] = next + cc;
-            }
-        next += std::max(lh, lw);
-        i = j;
-        ++k;
-    }
-    if (k != grids.size()) { err = "the prompt has " + std::to_string(k) + " image runs but " + std::to_string(grids.size()) + " pictures"; return false; }
-    out.delta = next - n;
-    return true;
+    return vision_mrope_positions_impl(c, ids, grids, out, err, true);
 }
 
 }  // namespace strata::ling32

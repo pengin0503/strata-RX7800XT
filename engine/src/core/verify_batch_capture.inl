@@ -263,6 +263,8 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
     cudaGraphExec_t& sex = save_bm_[key];
     cudaGraphExec_t& cex = dcommit_bm_[key];
     if (sex != nullptr && cex != nullptr) return true;
+    if (sex != nullptr) { (void) cudaGraphExecDestroy(sex); sex = nullptr; }
+    if (cex != nullptr) { (void) cudaGraphExecDestroy(cex); cex = nullptr; }
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
     const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ZV = g.ssm_value_dim, ID = g.idx_key_dim, MT = max_t_;
@@ -480,6 +482,19 @@ bool Verifier::evict_batch_graph(const BatchGraphKey& keep, bool& evicted, std::
     if (commit_old != commit_bm_.end()) {
         if (commit_old->second) cudaGraphExecDestroy(commit_old->second);
         commit_bm_.erase(commit_old);
+    }
+    // Also reclaim save_bm_ (and dcommit_bm_ when idle) so evicted batch shapes never leak graph-exec VRAM.
+    auto save_old = save_bm_.find(old_key);
+    if (save_old != save_bm_.end()) {
+        if (save_old->second) cudaGraphExecDestroy(save_old->second);
+        save_bm_.erase(save_old);
+    }
+    if (!b_running_.load(std::memory_order_acquire)) {
+        auto dcommit_old = dcommit_bm_.find(old_key);
+        if (dcommit_old != dcommit_bm_.end()) {
+            if (dcommit_old->second) cudaGraphExecDestroy(dcommit_old->second);
+            dcommit_bm_.erase(dcommit_old);
+        }
     }
     evicted = true;
     return true;

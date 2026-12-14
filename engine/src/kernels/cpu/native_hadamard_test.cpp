@@ -532,6 +532,83 @@ int dynamic_kv_demotion_check() {
     return rc;
 }
 
+int redteam_regression_check() {
+    using namespace strata::core;
+    int rc = 0;
+
+    // 1. Rotated Q4 roundtrip & KLD fail-closed on NaN/Inf inputs
+    {
+        float ref[64] = {};
+        float approx[64] = {};
+        for (int i = 0; i < 64; ++i) { ref[i] = 0.5f; approx[i] = 0.5f; }
+        approx[7] = std::numeric_limits<float>::quiet_NaN();
+        const auto b = evaluate_rotated_q4_roundtrip(ref, approx, 64);
+        const double kld = compute_attention_kld(ref, ref, approx, 1, 64, 30.0f);
+        const bool ok = !b.within_kld_budget && b.cosine_similarity == 0.0 && !std::isfinite(kld);
+        std::printf("Red-team NaN/Inf fail-closed (Rotated Q4 + KLD): %s\n", ok ? "ok" : "FAILED");
+        if (!ok) rc = 1;
+    }
+
+    // 2. STRATA_KV_FP8=true / STRATA_ALLOW_SSD_KV_SPILL=1 fail-closed even with env_override="1"
+    {
+        set_env_var("STRATA_KV_FP8", "true");
+        const bool fp8_blocked = !qsa_host_kv_dynamic_demotion_enabled("1");
+        set_env_var("STRATA_KV_FP8", "0");
+        set_env_var("STRATA_ALLOW_SSD_KV_SPILL", "1");
+        const bool ssd_blocked = !qsa_host_kv_dynamic_demotion_enabled("1");
+        set_env_var("STRATA_ALLOW_SSD_KV_SPILL", nullptr);
+        const auto bad_split = plan_qsa_dynamic_hot_cold_split(64, 4, 2, 8, 0, 4ULL * kQsaHostKvMiB);
+        const bool ok = fp8_blocked && ssd_blocked && !bad_split.zero_leak_accounting;
+        std::printf("Red-team FP8/0-SSD & zero-bytes split guard: %s\n", ok ? "ok" : "FAILED");
+        if (!ok) rc = 1;
+    }
+
+    // 3. DynamicKvHotColdController +Inf/-Inf score sanitization & cap conservation
+    {
+        DynamicKvDemotionConfig cfg;
+        cfg.base_resident_bytes = 15350ULL * kRx7800XtMiB;
+        cfg.bytes_per_page = 1ULL * kRx7800XtMiB;
+        cfg.sink_pages = 2;
+        cfg.local_window_pages = 2;
+        cfg.hysteresis_steps = 1;
+        DynamicKvHotColdController ctrl(cfg);
+        ctrl.reset(32, true);
+        std::vector<float> scores(32, 0.1f);
+        scores[5] = std::numeric_limits<float>::infinity();
+        scores[6] = -std::numeric_limits<float>::infinity();
+        scores[7] = std::numeric_limits<float>::quiet_NaN();
+        ctrl.record_attention_scores(scores);
+        const auto plan = ctrl.plan_and_commit_step(false);
+        bool all_finite = true;
+        for (const auto& p : ctrl.pages()) {
+            if (!std::isfinite(p.ema_attention_score) || !std::isfinite(p.peak_attention_score)) all_finite = false;
+        }
+        const bool ok = all_finite && plan.zero_leak_verified && plan.within_display_cap;
+        std::printf("Red-team DynamicKvHotColdController Inf/NaN & cap guard: %s\n", ok ? "ok" : "FAILED");
+        if (!ok) rc = 1;
+    }
+
+    // 4. ShadowKV QUEST hot/cold transition O(N) nth_element + NaN safety
+    {
+        QuestPageIndex idx(64, 4);
+        std::vector<float> k(64, 0.25f);
+        for (int p = 0; p < 256; ++p) (void)idx.append_key(k.data(), 64);
+        ShadowKvSelectorConfig scfg;
+        scfg.sink_pages = 2;
+        scfg.recent_pages = 4;
+        ShadowKvSparseSelector sel(scfg);
+        std::vector<float> q(64, 1.0f);
+        q[0] = std::numeric_limits<float>::quiet_NaN();
+        std::vector<uint8_t> hot(64, 1);
+        const auto tr = plan_shadowkv_hot_cold_transitions(sel, idx, q.data(), 64, hot, 16, 4.0f);
+        const bool ok = tr.zero_leak_verified && (tr.hot_count_after <= 16u);
+        std::printf("Red-team ShadowKV QUEST NaN-safe transition: %s\n", ok ? "ok" : "FAILED");
+        if (!ok) rc = 1;
+    }
+
+    return rc;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -540,6 +617,7 @@ int main(int argc, char** argv) {
     int rc = fwht_check();
     rc |= rotated_q4_kv_check();
     rc |= dynamic_kv_demotion_check();
+    rc |= redteam_regression_check();
 #if defined(STRATA_NATIVE_HADAMARD_HAS_GGML)
     if (!native_experts_available()) { std::fprintf(stderr, "built without native experts\n"); return 1; }
     if (argc >= 5 && std::strcmp(argv[1], "--pack") == 0 && std::strcmp(argv[3], "--gguf") == 0) {

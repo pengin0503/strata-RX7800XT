@@ -21,6 +21,7 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import bisect
+import heapq
 from codecs import charmap_decode
 from itertools import zip_longest
 import json
@@ -123,6 +124,24 @@ QWEN2_PATTERN = (
 )
 
 
+_PRE_COMPILED: dict[str, object] = {}
+
+
+def _get_pre_compiled(kind: str):
+    pat = _PRE_COMPILED.get(kind)
+    if pat is None:
+        if kind == "deepseek3":
+            pat = tuple(regex.compile(x) for x in DEEPSEEK3_PATTERNS)
+        elif kind == "o200k":
+            pat = regex.compile(O200K_PATTERN)
+        elif kind == "qwen2":
+            pat = regex.compile(QWEN2_PATTERN)
+        else:
+            pat = regex.compile(QWEN35_PATTERN)
+        _PRE_COMPILED[kind] = pat
+    return pat
+
+
 def _sequence_findall(patterns, text: str) -> list[str]:
     """llama.cpp's unicode_regex_split: the pieces of `text` after each pattern in turn splits every piece into its
     matches and the unmatched spans between them."""
@@ -171,7 +190,8 @@ class Tokenizer:
         # Qwen4-35B-A3B's "qwen4" pre-tokenizer is qwen35's split rule with ignore_merges on, as llama.cpp reads it
         # (src/llama-vocab.cpp: pre_type = QWEN35; ignore_merges = true).
         self.ignore_merges = pre in O200K_PRES or pre == "qwen4"
-        if pre_tokenizer_kind(pre) is None:
+        kind = pre_tokenizer_kind(pre)
+        if kind is None:
             # Not a fallback: another model's pre-tokenizer splits text differently, so encoding with the qwen35 rule would
             # change every prompt without any error (llama.cpp has one rule per `tokenizer.ggml.pre` type for the same reason).
             raise UnknownPreTokenizer("This model splits text with a rule Strata doesn't have yet (%r), so it isn't loaded: "
@@ -204,24 +224,13 @@ class Tokenizer:
             i1 = ids_get(p1)
             if i0 is None or i1 is None:
                 raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
-            p0 = self.tokens[i0] if i0 is not None else sys.intern(p0)
-            p1 = self.tokens[i1] if i1 is not None else sys.intern(p1)
-            self.ranks[(p0, p1)] = i
-        if pre_tokenizer_kind(pre) == "deepseek3":
-            seq = [regex.compile(x) for x in DEEPSEEK3_PATTERNS]
-            self._split = lambda text: _sequence_findall(seq, text)
-        elif pre_tokenizer_kind(pre) == "o200k":
-            self._re = regex.compile(O200K_PATTERN)
-            self._split = self._re.findall
-        elif pre_tokenizer_kind(pre) == "qwen2":
-            self._re = regex.compile(QWEN2_PATTERN)
-            self._split = self._re.findall
-        elif pre_tokenizer_kind(pre) == "inkling2":
-            self._re = regex.compile(O200K_PATTERN)
-            self._split = self._re.findall
+            self.ranks[(tokens[i0], tokens[i1])] = i
+        compiled = _get_pre_compiled(kind)
+        if kind == "deepseek3":
+            self._split = lambda text, _seq=compiled: _sequence_findall(_seq, text)
         else:
-            self._re = regex.compile(QWEN35_PATTERN)
-            self._split = self._re.findall
+            self._re = compiled
+            self._split = compiled.findall
         # The literals matched directly instead of being run through BPE.  GGUF token types: 3 = CONTROL,
         # 4 = USER_DEFINED.  The two classes behave DIFFERENTLY and llama.cpp's own tokenizer settled which:
         #
@@ -260,12 +269,7 @@ class Tokenizer:
 
     # -------------------------------------------------------------- constructors
     @classmethod
-    def from_gguf(cls, path) -> "Tokenizer":
-        tools_dir = str(pathlib.Path(__file__).resolve().parent)
-        if tools_dir not in sys.path:
-            sys.path.insert(0, tools_dir)
-        from gguf_reader import GGUFFile
-        md = GGUFFile(pathlib.Path(path)).metadata
+    def _from_gguf_metadata(cls, md: dict) -> "Tokenizer":
         need = ["tokenizer.ggml.tokens", "tokenizer.ggml.merges"]
         missing = [k for k in need if k not in md]
         if missing:
@@ -278,6 +282,10 @@ class Tokenizer:
         return cls(list(md["tokenizer.ggml.tokens"]), list(md["tokenizer.ggml.merges"]),
                    list(md.get("tokenizer.ggml.token_type") or []) or None,
                    md.get("tokenizer.ggml.pre", "qwen35"), special)
+
+    @classmethod
+    def from_gguf(cls, path) -> "Tokenizer":
+        return cls._from_gguf_metadata(_load_gguf_metadata(path))
 
     @classmethod
     def from_hf(cls, tokenizer_json, pre: str = "gpt-4o", special_ids: dict[str, int] | None = None) -> "Tokenizer":
@@ -358,37 +366,41 @@ class Tokenizer:
         scan picks (its strict `<` keeps the leftmost of equal ranks), and a symbol's position is where it starts
         in the word, which only its left neighbour's merge can change - so a popped pair whose two symbols are
         no longer the ones it was pushed with is stale and skipped."""
-        import heapq
         parts = list(word)
         n = len(parts)
         nxt = list(range(1, n)) + [-1]
         prv = list(range(-1, n - 1))
-        ranks = self.ranks
+        ranks_get = self.ranks.get
+        heappop = heapq.heappop
+        heappush = heapq.heappush
         heap = []
         for i in range(n - 1):
-            r = ranks.get((parts[i], parts[i + 1]))
+            r = ranks_get((parts[i], parts[i + 1]))
             if r is not None:
                 heap.append((r, i, parts[i], parts[i + 1]))
         heapq.heapify(heap)
         while heap:
-            r, i, left, right = heapq.heappop(heap)
+            r, i, left, right = heappop(heap)
             j = nxt[i]
             if parts[i] != left or j < 0 or parts[j] != right:
                 continue                                # stale: one of its symbols has merged since
-            parts[i] = left + right
+            merged = left + right
+            parts[i] = merged
             parts[j] = None                             # j is gone: i takes its place in the list
             k = nxt[j]
             nxt[i] = k
             if k >= 0:
                 prv[k] = i
-                r2 = ranks.get((parts[i], parts[k]))
+                pk = parts[k]
+                r2 = ranks_get((merged, pk))
                 if r2 is not None:
-                    heapq.heappush(heap, (r2, i, parts[i], parts[k]))
+                    heappush(heap, (r2, i, merged, pk))
             p = prv[i]
             if p >= 0:
-                r2 = ranks.get((parts[p], parts[i]))
+                pp = parts[p]
+                r2 = ranks_get((pp, merged))
                 if r2 is not None:
-                    heapq.heappush(heap, (r2, p, parts[p], parts[i]))
+                    heappush(heap, (r2, p, pp, merged))
         return [s for s in parts if s is not None]
 
     PIECE_CACHE_MAX = 200_000    # pre-tokenizer pieces remembered (an agent resends its whole history every turn)
@@ -405,22 +417,30 @@ class Tokenizer:
         # A piece's ids depend on the piece alone, so repeated pieces (most of a resent conversation) are looked up
         # instead of merged again.  The ids are the ones _bpe gives: this only skips the work.
         cache = self._piece_ids
+        cache_get = cache.get
+        ids_get = self.ids.get
+        bpe = self._bpe
+        ignore_merges = self.ignore_merges
+        max_len = self.PIECE_CACHE_MAX_LEN
+        max_cache = self.PIECE_CACHE_MAX
+        out_extend = out.extend
         for piece in self._split(text):
-            got = cache.get(piece)
+            got = cache_get(piece)
             if got is None:
                 mapped = charmap_decode(piece.encode("utf-8"), "strict", _BYTE_ALPHABET)[0]
-                if self.ignore_merges and mapped in self.ids:
-                    got = [self.ids[mapped]]
+                direct = ids_get(mapped) if ignore_merges else None
+                if direct is not None:
+                    got = [direct]
                 else:
                     got = []
-                    for tok in self._bpe(mapped):
-                        i = self.ids.get(tok)
+                    for tok in bpe(mapped):
+                        i = ids_get(tok)
                         if i is None:
                             raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
                         got.append(i)
-                if len(piece) <= self.PIECE_CACHE_MAX_LEN and len(cache) < self.PIECE_CACHE_MAX:
+                if len(piece) <= max_len and len(cache) < max_cache:
                     cache[piece] = got
-            out.extend(got)
+            out_extend(got)
         return out
 
     def _encode_matching(self, text: str, pat, plain=(), marks: list | None = None) -> list[int]:
@@ -659,11 +679,17 @@ def _atomic_write_text(path: pathlib.Path, text: str, newline: str | None = None
         raise
 
 
-def extract(gguf_path, out_dir) -> dict:
-    """Write the tokenizer into `<out_dir>/tokenizer/` so the engine never opens the weight shards for it."""
+def _load_gguf_metadata(path) -> dict:
+    tools_dir = str(pathlib.Path(__file__).resolve().parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    from gguf_reader import GGUFFile
+    return GGUFFile(pathlib.Path(path)).metadata
+
+
+def _write_tokenizer_pack(out_dir, tk: Tokenizer, pre_pattern_source: str, chat_template: str | None = None) -> dict:
     out = pathlib.Path(out_dir) / "tokenizer"
     out.mkdir(parents=True, exist_ok=True)
-    tk = Tokenizer.from_gguf(gguf_path)
     is_o200k = pre_tokenizer_kind(tk.pre) == "o200k"
     cfg = {
         "model": "gpt2",
@@ -676,51 +702,36 @@ def extract(gguf_path, out_dir) -> dict:
         # The pattern is SHIPPED, not recomputed by the reader: it is transcribed from llama.cpp for the
         # declared `pre` type, and a C++ port that re-derived it would be free to get `\p{M}` wrong again.
         "pre_pattern": O200K_PATTERN if is_o200k else QWEN35_PATTERN,
-        "pre_pattern_source": "o200k / Inkling-2-Mini pre_tokenizer" if is_o200k else ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)",
+        "pre_pattern_source": pre_pattern_source,
     }
     _atomic_write_text(out / "vocab.json", json.dumps(tk.ids, ensure_ascii=False))
     _atomic_write_text(out / "merges.txt", "\n".join("%s %s" % k for k, _ in
                                                       sorted(tk.ranks.items(), key=lambda kv: kv[1])))
     _atomic_write_text(out / "token_type.json", json.dumps(tk.token_types))
     _atomic_write_text(out / "tokenizer.json", json.dumps(cfg, ensure_ascii=False, indent=1))
-    # the model's own chat template: fine-tunes change it (Swift 1.5 differs from Qwen3.8-Flash-Next's)
-    tools_dir = str(pathlib.Path(__file__).resolve().parent)
-    if tools_dir not in sys.path:
-        sys.path.insert(0, tools_dir)
-    from gguf_reader import GGUFFile
-    tpl = GGUFFile(pathlib.Path(gguf_path)).metadata.get("tokenizer.chat_template")
-    if tpl:
-        _atomic_write_text(out / "chat_template.jinja", tpl, newline="\n")
+    if chat_template:
+        _atomic_write_text(out / "chat_template.jinja", chat_template, newline="\n")
     return cfg
+
+
+def extract(gguf_path, out_dir) -> dict:
+    """Write the tokenizer into `<out_dir>/tokenizer/` so the engine never opens the weight shards for it."""
+    md = _load_gguf_metadata(gguf_path)
+    tk = Tokenizer._from_gguf_metadata(md)
+    is_o200k = pre_tokenizer_kind(tk.pre) == "o200k"
+    source = ("o200k / Inkling-2-Mini pre_tokenizer" if is_o200k
+              else ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)")
+    # the model's own chat template: fine-tunes change it (Swift 1.5 differs from Qwen3.8-Flash-Next's)
+    return _write_tokenizer_pack(out_dir, tk, source, md.get("tokenizer.chat_template"))
 
 
 def extract_hf(model_dir, out_dir, pre: str = "gpt-4o", special_ids: dict[str, int] | None = None) -> dict:
     """extract() for a model shipped as official HF files (tokenizer.json + chat_template.jinja), no GGUF."""
-    out = pathlib.Path(out_dir) / "tokenizer"
-    out.mkdir(parents=True, exist_ok=True)
     src = pathlib.Path(model_dir)
     tk = Tokenizer.from_hf(src / "tokenizer.json", pre, special_ids or {})
-    is_o200k = pre_tokenizer_kind(pre) == "o200k"
-    cfg = {
-        "model": "gpt2",
-        "pre": tk.pre,
-        "vocab_size": len(tk.tokens),
-        "n_merges": len(tk.ranks),
-        "special_ids": tk.special_ids,
-        "add_bos_token": False,
-        "ignore_merges": bool(getattr(tk, "ignore_merges", False)),
-        "pre_pattern": O200K_PATTERN if is_o200k else QWEN35_PATTERN,
-        "pre_pattern_source": "%s/tokenizer.json pre_tokenizer" % src.name,
-    }
-    _atomic_write_text(out / "vocab.json", json.dumps(tk.ids, ensure_ascii=False))
-    _atomic_write_text(out / "merges.txt", "\n".join("%s %s" % k for k, _ in
-                                                      sorted(tk.ranks.items(), key=lambda kv: kv[1])))
-    _atomic_write_text(out / "token_type.json", json.dumps(tk.token_types))
-    _atomic_write_text(out / "tokenizer.json", json.dumps(cfg, ensure_ascii=False, indent=1))
-    if (src / "chat_template.jinja").exists():
-        _atomic_write_text(out / "chat_template.jinja", (src / "chat_template.jinja").read_text(encoding="utf-8"),
-                           newline="\n")
-    return cfg
+    tpl_path = src / "chat_template.jinja"
+    tpl = tpl_path.read_text(encoding="utf-8") if tpl_path.exists() else None
+    return _write_tokenizer_pack(out_dir, tk, "%s/tokenizer.json pre_tokenizer" % src.name, tpl)
 
 
 def main() -> int:

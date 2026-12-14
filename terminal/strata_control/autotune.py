@@ -23,11 +23,13 @@ Progress and time left are reported through a callback; a cancel stops at the ne
 from __future__ import annotations
 
 import math
+import re
 import statistics
 import sys
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 from strata_control import engine_component, tune_knobs, tune_machine
@@ -44,6 +46,7 @@ GRAPHICS_MEMORY_HINT = ("The graphics card ran out of memory. Other programs, su
 
 STAGNANT_WAIT_S = 60.0         # free memory that has not grown by STAGNANT_MIB after this long is not going to
 STAGNANT_MIB = 512
+_GGUF_SHARD_RE = re.compile(r"(.*)-(\d{5})-of-(\d{5})\.gguf$")
 
 
 class Cancelled(Exception):
@@ -181,17 +184,17 @@ def _finite_list(values: list[float]) -> list[float]:
     return out
 
 
-def median_ratio(ratios: list[float]) -> float | None:
-    clean = _finite_list(ratios)
-    return statistics.median(clean) if clean else None
+def _finite_or(value: Any, default: float = 0.0) -> float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        fv = float(value)
+        if math.isfinite(fv):
+            return fv
+    return default
 
 
 def accept_threshold(margin: float, aa_gap: float, drift: float) -> float:
     """How far above 1.0 a median ratio has to be: the margin, or twice the noise the base runs showed (6.7 rule 3)."""
-    m = float(margin) if isinstance(margin, (int, float)) and not isinstance(margin, bool) and math.isfinite(float(margin)) else 0.0
-    aa = float(aa_gap) if isinstance(aa_gap, (int, float)) and not isinstance(aa_gap, bool) and math.isfinite(float(aa_gap)) else 0.0
-    dr = float(drift) if isinstance(drift, (int, float)) and not isinstance(drift, bool) and math.isfinite(float(drift)) else 0.0
-    return 1.0 + max(m, 2.0 * aa, 2.0 * dr)
+    return 1.0 + max(_finite_or(margin), 2.0 * _finite_or(aa_gap), 2.0 * _finite_or(drift))
 
 
 def is_win(ratios: list[float], pp_ratios: list[float], *, threshold: float, need: int | None = None) -> bool:
@@ -402,10 +405,8 @@ class Tuner:
             r.reason_code = r.reason_code or "noisy_but_nothing_better"
         base = (r.base or {}).get("decode_tok_s")
         tuned = (r.chosen or {}).get("decode_tok_s")
-        noise_spread = (r.noise or {}).get("spread")
-        noise_drift = (r.noise or {}).get("drift")
-        spread_val = float(noise_spread) if isinstance(noise_spread, (int, float)) and not isinstance(noise_spread, bool) and math.isfinite(float(noise_spread)) else 0.0
-        drift_val = float(noise_drift) if isinstance(noise_drift, (int, float)) and not isinstance(noise_drift, bool) and math.isfinite(float(noise_drift)) else 0.0
+        spread_val = _finite_or((r.noise or {}).get("spread"))
+        drift_val = _finite_or((r.noise or {}).get("drift"))
         r.values = {"gain_pct": r.gain_pct, "gain_decode_pct": r.gain_decode_pct, "base_tok_s": base, "tuned_tok_s": tuned,
                     "noise_pct": round(100 * spread_val, 1) if r.noise else None,
                     "drift_pct": round(100 * drift_val, 1) if r.noise else None,
@@ -444,10 +445,11 @@ class Tuner:
         self._say("base", "Measuring your current settings")
         base1 = self._run(self.base_args, {}, spec, "base", points=per_request_points)
         self.base_runs.append(base1)
-        if base1.status == "PASS" and metric(base1, o.use):
-            self.speeds.append({"label": "base", "tok_s": round(float(metric(base1, o.use)), 1)})
+        base1_metric = metric(base1, o.use) if base1.status == "PASS" else None
+        if base1_metric:
+            self.speeds.append({"label": "base", "tok_s": round(float(base1_metric), 1)})
             self._say("base", "Measured your current settings")
-        if base1.status != "PASS" or not metric(base1, o.use):
+        else:
             r.outcome = "base_failed"
             r.reason_code = "start_failed"
             r.message = "Your current settings could not be measured: " + (base1.reason or base1.status)
@@ -534,8 +536,9 @@ class Tuner:
                         r.notes.append("an engine ran out of memory; the search stopped (nothing was retried)")
                         break
                     continue
-                if metric(res, o.use):
-                    self.speeds.append({"label": p.arm.label, "tok_s": round(float(metric(res, o.use)), 1)})
+                res_metric = metric(res, o.use)
+                if res_metric:
+                    self.speeds.append({"label": p.arm.label, "tok_s": round(float(res_metric), 1)})
                 over = self._memory_overrun(res, base1)
                 if over:
                     rep.status, rep.reason = "failed", over
@@ -616,13 +619,12 @@ class Tuner:
         final_pairs: list[tuple[RunResult, RunResult]] = []
         if winners:
             winners.sort(key=lambda a: a.ratio_decode or 0.0, reverse=True)
-            incumbent = [winners[0]]            # gains did not stack in three stacking runs (spec 1.10): the best single knob
+            best = winners[0]                   # gains did not stack in three stacking runs (spec 1.10): the best single knob
             if len(winners) > 1:
                 r.notes.append("more than one setting helped; only the best one is kept because gains did not add up in the study")
-            for w in incumbent:
-                chosen_args.update(w.settings)
-                chosen_env.update(w.env)
-            fu = by_use[incumbent[0].id]
+            chosen_args = dict(best.settings)
+            chosen_env = dict(best.env)
+            fu = by_use[best.id]
             need_confirm = (o.confirm_pairs or 0) > 0
             if need_confirm and not self._over_budget(reserve_s=2 * self._avg_run()):
                 n = o.confirm_pairs or 2
@@ -633,20 +635,9 @@ class Tuner:
                     else [cp / bp for b, c in final_pairs if (cp := _pos_finite(c.pp_tok_s)) is not None and (bp := _pos_finite(b.pp_tok_s)) is not None]
                 need = max(2, int(math.ceil(0.8 * len(ratios)))) if len(ratios) >= 5 else len(ratios)
                 if not (ratios and is_win(ratios, pps, threshold=threshold, need=need)):
-                    # the stack did not hold; fall back to the best single winner, which already won its own pairs
-                    if len(incumbent) > 1:
-                        r.notes.append("the combination did not beat the best single change; keeping the best single change")
-                        best = incumbent[0]
-                        chosen_args, chosen_env = dict(best.settings), dict(best.env)
-                        final_pairs = [(b, c) for b, c in data[best.id]]
-                    else:
-                        winners, chosen_args, chosen_env, final_pairs = [], {}, {}, []
-                        r.notes.append("the gain did not hold up in the confirmation, so nothing was changed")
-                else:
-                    pass
+                    winners, chosen_args, chosen_env, final_pairs = [], {}, {}, []
+                    r.notes.append("the gain did not hold up in the confirmation, so nothing was changed")
             else:
-                best = incumbent[0]
-                chosen_args, chosen_env = dict(best.settings), dict(best.env)
                 final_pairs = list(data[best.id])
             if not final_pairs and winners:
                 final_pairs = list(data[winners[0].id])
@@ -702,7 +693,7 @@ class Tuner:
         r.settings = {"args": chosen_args, "env": chosen_env, "per_request": per_request_chosen}
         cls, fields = "exact", []
         for rep in arms:
-            if rep.won and any(k in chosen_args for k in rep.settings) or (rep.won and any(k in chosen_env for k in rep.env)):
+            if rep.won and (any(k in chosen_args for k in rep.settings) or any(k in chosen_env for k in rep.env)):
                 if tune_knobs.ANSWER_ORDER.index(rep.answer) > tune_knobs.ANSWER_ORDER.index(cls):
                     cls = rep.answer
                 if rep.answer != "exact":
@@ -921,27 +912,24 @@ def detect_family(args: list[str]) -> str:
     for i, a in enumerate(args):
         if a == "--mtp" and i + 1 < len(args):
             return "qwen36" if str(args[i + 1]).isdigit() else "flash-next"
-    if "--pack" in args or "--native" in args:
-        return "flash-next"
     return "flash-next"
 
 
 def model_gib_of(args: list[str]) -> float:
     """Total size of the model files a configuration names, shards included."""
-    from pathlib import Path
-    import re
     total = 0
     seen: set[str] = set()
     for i, a in enumerate(args):
         if a in ("--native", "--model", "--ple-gguf") and i + 1 < len(args):
             p = Path(str(args[i + 1]))
-            if not p.is_file() or str(p) in seen:
+            if str(p) in seen or not p.is_file():
                 continue
-            m = re.match(r"(.*)-(\d{5})-of-(\d{5})\.gguf$", p.name)
+            m = _GGUF_SHARD_RE.match(p.name)
             group = sorted(p.parent.glob(f"{m.group(1)}-*-of-{m.group(3)}.gguf")) if m else [p]
             for f in group:
-                if str(f) not in seen:
-                    seen.add(str(f))
+                key = str(f)
+                if key not in seen:
+                    seen.add(key)
                     try:
                         total += f.stat().st_size
                     except OSError:
@@ -951,7 +939,6 @@ def model_gib_of(args: list[str]) -> float:
 
 def _probe_all_gpus() -> list[dict[str, Any]]:
     """Discover both NVIDIA and AMD GPUs on heterogeneous Linux hosts (ROCm + CUDA coexistence)."""
-    from pathlib import Path
     cards = [dict(g) for g in (tune_machine.gpus() or []) if isinstance(g, dict)]
     if not sys.platform.startswith("linux") or any(g.get("vendor") == "amd" for g in cards):
         return cards
@@ -984,14 +971,12 @@ def _probe_all_gpus() -> list[dict[str, Any]]:
         except (OSError, ValueError):
             pass
         name = "AMD GPU"
-        for label in ("product_name", "uevent"):
-            try:
-                raw = (dev / label).read_text(encoding="utf-8", errors="replace").strip()
-                if label == "product_name" and raw:
-                    name = raw
-                    break
-            except OSError:
-                continue
+        try:
+            raw = (dev / "product_name").read_text(encoding="utf-8", errors="replace").strip()
+            if raw:
+                name = raw
+        except OSError:
+            pass
         total_mib = total_b // (1024 * 1024)
         used_mib = used_b // (1024 * 1024)
         amd_cards.append({

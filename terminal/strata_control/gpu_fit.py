@@ -264,10 +264,11 @@ def own_memory_gb(c: dict) -> float:
 
 
 def _option(key: str, cards: list[dict], memory_gb: float, ram_gb: float | None) -> dict[str, Any]:
+    mem = max(0.0, _finite_float(memory_gb, 0.0))
     n = len(cards)
     total = sum(own_memory_gb(c) for c in cards)
     eff = total - SPLIT_CARD_OVERHEAD_GB * (n - 1)
-    f = fit(memory_gb, ram_gb, eff)
+    f = fit(mem, ram_gb, eff)
     v = verdict(f)
     names = " + ".join(_name(c) for c in cards)
     label = f"{names} + RAM" if n == 1 else f"{names} + RAM (layer split)"
@@ -277,9 +278,9 @@ def _option(key: str, cards: list[dict], memory_gb: float, ram_gb: float | None)
     elif v == "spills":
         words = f"does not fit in memory: about {f['spill_gb']:.0f} GB is read from the SSD while answering (slower)"
     elif v == "tight":
-        words = f"fits, but tight: needs {memory_gb:.0f} GB of the {have:.0f} GB available"
+        words = f"fits, but tight: needs {mem:.0f} GB of the {have:.0f} GB available"
     else:
-        words = f"fits: needs {memory_gb:.0f} GB of the {have:.0f} GB available"
+        words = f"fits: needs {mem:.0f} GB of the {have:.0f} GB available"
     notes = []
     if n >= 2:
         notes.append(f"prompts are read {SPLIT_PROMPT_GAIN}; the cards share the layers (docs/MULTI_GPU.md)")
@@ -552,9 +553,9 @@ def adaptive_cache_defaults(live_slots: int, total_pairs: int = UNSLOTH_TOTAL_EX
     else:
         def_every, def_swaps, def_decay, mode = 4, 96, 0.7, "high_coverage_standard"
     return {
-        "adapt_every": def_every if adapt_every is None else int(adapt_every),
-        "adapt_swaps": def_swaps if adapt_swaps is None else int(adapt_swaps),
-        "adapt_decay": def_decay if adapt_decay is None else float(adapt_decay),
+        "adapt_every": def_every if adapt_every is None else _safe_int(adapt_every, def_every),
+        "adapt_swaps": def_swaps if adapt_swaps is None else _safe_int(adapt_swaps, def_swaps),
+        "adapt_decay": def_decay if adapt_decay is None else _finite_float(adapt_decay, def_decay),
         "coverage": round(cov, 4),
         "mode": mode,
     }
@@ -594,29 +595,35 @@ def unsloth_tier_plan(model: str, vram_gb: float, ram_gb: float, ctx: int = 3276
     notes: list[str] = []
     flags: list[str] = []
 
+    def _plan_result(tier: str, plan_backend: str, is_uma: bool, kv_val: str, kv_res_val: int | None,
+                     mtp_val: bool, cache_mode_val: str, est: int, uni: int | None,
+                     adapt_val: dict[str, Any], ram_tier_val: str, budget_val: int,
+                     plan_flags: list[str]) -> dict[str, Any]:
+        uni_val = min(UNSLOTH_TOTAL_EXPERT_PAIRS, int(est * avg_mib / max_mib)) if uni is None else uni
+        return {
+            "tier": tier, "model": model, "backend": plan_backend, "uma": is_uma, "runnable": True,
+            "kv": kv_val, "kv_resident": kv_res_val, "mtp": mtp_val,
+            "expert_cache_mode": cache_mode_val, "estimated_slots": est, "uniform_max_blob_slots": uni_val,
+            "coverage": adapt_val["coverage"], "adaptive": adapt_val,
+            "ram_tier": ram_tier_val, "resident_budget_gib": budget_val,
+            "flags": plan_flags, "notes": notes,
+        }
+
     # ---- Unified memory tiers: DGX Spark, Mac Metal, Strix Halo ----
     if is_dgx_spark_card(card):
         kv = unsloth_kv_default(vram or ram, c, uma=True, explicit_kv=kv_override)
         pool_gb = max(vram, ram, 128.0)
         fits_all = (arena_gb + dense_gb + 12.0) <= pool_gb
-        slots = UNSLOTH_TOTAL_EXPERT_PAIRS if fits_all else int(max(0.0, (pool_gb - dense_gb - 16.0) * 1024.0 / avg_mib))
-        slots = min(slots, UNSLOTH_TOTAL_EXPERT_PAIRS)
+        slots = UNSLOTH_TOTAL_EXPERT_PAIRS if fits_all else min(
+            UNSLOTH_TOTAL_EXPERT_PAIRS, int(max(0.0, (pool_gb - dense_gb - 16.0) * 1024.0 / avg_mib)))
         adapt = adaptive_cache_defaults(slots)
         flags = ["--mmap-experts", "--prefill", "auto:32768", "--mtp-q4", "all", "--mtp-hnorm", "stream", "--kv", kv]
+        budget = 0 if fits_all else max(16, int(pool_gb - 20.0))
         if not fits_all:
-            budget = max(16, int(pool_gb - 20.0))
             flags += ["--resident-budget-gib", str(budget)]
-        else:
-            budget = 0
-        return {
-            "tier": "dgx_spark", "model": model, "backend": "cuda", "uma": True, "runnable": True,
-            "kv": kv, "kv_resident": None, "mtp": True,
-            "expert_cache_mode": "spark_mmap_resident" if fits_all else "spark_mmap_budget",
-            "estimated_slots": slots, "uniform_max_blob_slots": min(UNSLOTH_TOTAL_EXPERT_PAIRS, int(slots * avg_mib / max_mib)),
-            "coverage": adapt["coverage"], "adaptive": adapt,
-            "ram_tier": "uma_unified" if fits_all else "uma_budget", "resident_budget_gib": budget,
-            "flags": flags, "notes": notes,
-        }
+        return _plan_result("dgx_spark", "cuda", True, kv, None, True,
+                            "spark_mmap_resident" if fits_all else "spark_mmap_budget", slots, None,
+                            adapt, "uma_unified" if fits_all else "uma_budget", budget, flags)
 
     if is_mac_metal_card(card, be):
         unified = max(ram, vram)
@@ -626,7 +633,6 @@ def unsloth_tier_plan(model: str, vram_gb: float, ram_gb: float, ctx: int = 3276
         kv_gb = c * 13 * UNSLOTH_KV_BYTES_PER_TOK.get(kv, 1056) / 1e9
         resident = (arena_gb + dense_gb + kv_gb + 2.0) <= usable_gb
         mtp = resident or unified >= 96.0
-        mode = "metal_resident" if resident else "metal_stream"
         slots = UNSLOTH_TOTAL_EXPERT_PAIRS if resident else min(1500, int(max(0.0, (usable_gb - dense_gb - kv_gb) * 1024.0 / avg_mib)))
         adapt = adaptive_cache_defaults(slots)
         flags = ["--kv", kv]
@@ -635,15 +641,9 @@ def unsloth_tier_plan(model: str, vram_gb: float, ram_gb: float, ctx: int = 3276
             notes.append("STRATA_METAL_STREAM=1 (streams cold experts from SSD through unified memory)")
         if not mtp:
             flags += ["--mtp", "off"]
-        return {
-            "tier": f"mac_metal_{int(round(unified))}gb", "model": model, "backend": "metal", "uma": True, "runnable": True,
-            "kv": kv, "kv_resident": None, "mtp": mtp,
-            "expert_cache_mode": mode, "estimated_slots": slots,
-            "uniform_max_blob_slots": min(UNSLOTH_TOTAL_EXPERT_PAIRS, int(slots * avg_mib / max_mib)),
-            "coverage": adapt["coverage"], "adaptive": adapt,
-            "ram_tier": "uma_unified" if resident else "metal_ssd_stream", "resident_budget_gib": 0,
-            "flags": flags, "notes": notes,
-        }
+        return _plan_result(f"mac_metal_{int(round(unified))}gb", "metal", True, kv, None, mtp,
+                            "metal_resident" if resident else "metal_stream", slots, None,
+                            adapt, "uma_unified" if resident else "metal_ssd_stream", 0, flags)
 
     if uma and is_strix_halo_card(card):
         total_ram = max(ram, vram)
@@ -661,15 +661,9 @@ def unsloth_tier_plan(model: str, vram_gb: float, ram_gb: float, ctx: int = 3276
             flags += ["--expert-cache", str(slots), "--resident-budget-gib", str(budget)]
         if model.lower() == STRIX_Q4_MODEL.lower():
             notes.append(STRIX_Q4_NOTE)
-        return {
-            "tier": f"strix_halo_{int(round(total_ram))}gb", "model": model, "backend": "hip", "uma": True, "runnable": True,
-            "kv": kv, "kv_resident": None, "mtp": True,
-            "expert_cache_mode": "full_uma" if fits_pool else "uma_bounded_cache",
-            "estimated_slots": slots, "uniform_max_blob_slots": min(UNSLOTH_TOTAL_EXPERT_PAIRS, int(slots * avg_mib / max_mib)),
-            "coverage": adapt["coverage"], "adaptive": adapt,
-            "ram_tier": "uma_unified" if fits_pool else "uma_budget_ssd", "resident_budget_gib": budget,
-            "flags": flags, "notes": notes,
-        }
+        return _plan_result(f"strix_halo_{int(round(total_ram))}gb", "hip", True, kv, None, True,
+                            "full_uma" if fits_pool else "uma_bounded_cache", slots, None,
+                            adapt, "uma_unified" if fits_pool else "uma_budget_ssd", budget, flags)
 
     # ---- Discrete GPUs: 4, 6, 8, 10, 12, 16, 24, 32+ GB (CUDA / HIP / Intel Arc SYCL) ----
     kv = unsloth_kv_default(vram, c, uma=False, explicit_kv=kv_override)
@@ -725,11 +719,5 @@ def unsloth_tier_plan(model: str, vram_gb: float, ram_gb: float, ctx: int = 3276
         budget_gib = 0
         flags += ["--ssd-experts", "--ram-experts-gb", "0"]
 
-    return {
-        "tier": _discrete_tier_name(vram), "model": model, "backend": be, "uma": False, "runnable": True,
-        "kv": kv, "kv_resident": kv_res, "mtp": mtp,
-        "expert_cache_mode": cache_mode, "estimated_slots": est_slots, "uniform_max_blob_slots": uni_slots,
-        "coverage": adapt["coverage"], "adaptive": adapt,
-        "ram_tier": ram_tier, "resident_budget_gib": budget_gib,
-        "flags": flags, "notes": notes,
-    }
+    return _plan_result(_discrete_tier_name(vram), be, False, kv, kv_res, mtp,
+                        cache_mode, est_slots, uni_slots, adapt, ram_tier, budget_gib, flags)

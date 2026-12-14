@@ -171,7 +171,7 @@ public:
         if (e != nullptr && e[0] != '\0') {
             char* end = nullptr;
             const long long v = std::strtoll(e, &end, 10);
-            if (end != e && v >= 1024 && v <= 524288) return static_cast<size_t>(v);
+            if (end != e && *end == '\0' && v >= 1024 && v <= 524288) return static_cast<size_t>(v);
         }
         return 65536;
     }

@@ -418,57 +418,6 @@ __global__ void __launch_bounds__(256) k_r9700_quant_f32_to_fp8_row(
 #endif
 }
 
-// Per-16 FP8 quantization for SF4 MoE: FP32 [M, K] -> FP8 [M, K] + float d16 [M, K/16]
-// Grid: ((n_blks16 + 63) / 64,), Block: 256 (64 blocks of 16 per WG, 4 threads x float4 per block)
-__global__ void __launch_bounds__(256) k_r9700_quant_f32_to_fp8_16(
-    const float* __restrict__ src,
-    uint8_t* __restrict__ dst_fp8,
-    float* __restrict__ dst_d16,
-    int n_blks16) {
-#if INK_R9700_DEV
-    const int blk = blockIdx.x * 64 + (threadIdx.x >> 2);
-    const int sub = threadIdx.x & 3;
-    if (blk >= n_blks16) return;
-    const float4 v = *reinterpret_cast<const float4*>(src + static_cast<size_t>(blk) * 16 + sub * 4);
-    float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-    am = fmaxf(am, __shfl_xor(am, 1, 32));
-    am = fmaxf(am, __shfl_xor(am, 2, 32));
-    const float inv = (am > 0.0f) ? (448.0f / am) : 0.0f;
-    *reinterpret_cast<uint32_t*>(dst_fp8 + static_cast<size_t>(blk) * 16 + sub * 4) = pack4_u8(
-        f32_to_e4m3fn(v.x * inv), f32_to_e4m3fn(v.y * inv),
-        f32_to_e4m3fn(v.z * inv), f32_to_e4m3fn(v.w * inv));
-    if (sub == 0) dst_d16[blk] = am * (1.0f / 448.0f);
-#else
-    (void)src; (void)dst_fp8; (void)dst_d16; (void)n_blks16;
-#endif
-}
-
-// Per-32 FP8 quantization for MX8 MoE (layers 20..23): FP32 [M, K] -> FP8 [M, K] + float d32 [M, K/32]
-// Grid: ((n_blks32 + 31) / 32,), Block: 256 (32 blocks of 32 per WG, 8 threads x float4 per block)
-__global__ void __launch_bounds__(256) k_r9700_quant_f32_to_fp8_32(
-    const float* __restrict__ src,
-    uint8_t* __restrict__ dst_fp8,
-    float* __restrict__ dst_d32,
-    int n_blks32) {
-#if INK_R9700_DEV
-    const int blk = blockIdx.x * 32 + (threadIdx.x >> 3);
-    const int sub = threadIdx.x & 7;
-    if (blk >= n_blks32) return;
-    const float4 v = *reinterpret_cast<const float4*>(src + static_cast<size_t>(blk) * 32 + sub * 4);
-    float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-    am = fmaxf(am, __shfl_xor(am, 1, 32));
-    am = fmaxf(am, __shfl_xor(am, 2, 32));
-    am = fmaxf(am, __shfl_xor(am, 4, 32));
-    const float inv = (am > 0.0f) ? (448.0f / am) : 0.0f;
-    *reinterpret_cast<uint32_t*>(dst_fp8 + static_cast<size_t>(blk) * 32 + sub * 4) = pack4_u8(
-        f32_to_e4m3fn(v.x * inv), f32_to_e4m3fn(v.y * inv),
-        f32_to_e4m3fn(v.z * inv), f32_to_e4m3fn(v.w * inv));
-    if (sub == 0) dst_d32[blk] = am * (1.0f / 448.0f);
-#else
-    (void)src; (void)dst_fp8; (void)dst_d32; (void)n_blks32;
-#endif
-}
-
 // =================================================================================================
 // 4. FAST-Mode Native FP8_E4M3FN Dense Trunk Linear (M=1..8 GEMV, M<=16 Skinny WMMA, M>16 128x128 WMMA)
 // =================================================================================================
@@ -710,10 +659,7 @@ __global__ void __launch_bounds__(256) k_r9700_quant_f32_to_fp8_64(
     if (blk >= n_blks64) return;
     const float4 v = *reinterpret_cast<const float4*>(src + static_cast<size_t>(blk) * 64 + sub * 4);
     float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-    am = fmaxf(am, __shfl_xor(am, 1, 32));
-    am = fmaxf(am, __shfl_xor(am, 2, 32));
-    am = fmaxf(am, __shfl_xor(am, 4, 32));
-    am = fmaxf(am, __shfl_xor(am, 8, 32));
+    am = wave16_max(am);
     const float inv = (am > 0.0f) ? (448.0f / am) : 0.0f;
     *reinterpret_cast<uint32_t*>(dst_fp8 + static_cast<size_t>(blk) * 64 + sub * 4) = pack4_u8(
         f32_to_e4m3fn(v.x * inv), f32_to_e4m3fn(v.y * inv),
@@ -1424,9 +1370,7 @@ __global__ void __launch_bounds__(256, (BM == 64) ? 2 : 1) k_r9700_moe_w13_situ_
                         v[ni] = is_even ? situ_f32(g_val, u_val, beta, lb) : 0.0f;
                     }
                     float am = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
-                    am = fmaxf(am, __shfl_xor(am, 2, 32));
-                    am = fmaxf(am, __shfl_xor(am, 4, 32));
-                    am = fmaxf(am, __shfl_xor(am, 8, 32));
+                    am = wave16_even_max(am);
                     const float inv = (am > 0.0f) ? (448.0f / am) : 0.0f;
                     if (is_even) {
                         for (int ni = 0; ni < 4; ++ni) {
@@ -1926,9 +1870,7 @@ __global__ void __launch_bounds__(128, 3) k_r9700_moe_w13_situ_fp8_bm16_persist(
                 const float v0 = is_even ? situ_f32(g0, u0, beta, lb) : 0.0f;
                 const float v1 = is_even ? situ_f32(g1, u1, beta, lb) : 0.0f;
                 float am = fmaxf(fabsf(v0), fabsf(v1));
-                am = fmaxf(am, __shfl_xor(am, 2, 32));
-                am = fmaxf(am, __shfl_xor(am, 4, 32));
-                am = fmaxf(am, __shfl_xor(am, 8, 32));
+                am = wave16_even_max(am);
                 const float inv = (am > 0.0f) ? (448.0f / am) : 0.0f;
                 const size_t row_out = static_cast<size_t>(beg + t0 + lm);
                 if (is_even) {
@@ -1942,7 +1884,7 @@ __global__ void __launch_bounds__(128, 3) k_r9700_moe_w13_situ_fp8_bm16_persist(
                 }
             }
         } else {
-            float v0r[8], v1r[8];
+            float v0r[8], v1r[8], am_r[8];
             const int pair = wave >> 1;
             const int half_w = wave & 1;
             if (tid < 32) s_am32[tid] = 0.0f;
@@ -1957,21 +1899,17 @@ __global__ void __launch_bounds__(128, 3) k_r9700_moe_w13_situ_fp8_bm16_persist(
                 const float u1 = __shfl_xor(g1, 1, 32);
                 v0r[r] = (is_even && lm < tm) ? situ_f32(g0, u0, beta, lb) : 0.0f;
                 v1r[r] = (is_even && lm < tm) ? situ_f32(g1, u1, beta, lb) : 0.0f;
-                float am = fmaxf(fabsf(v0r[r]), fabsf(v1r[r]));
-                am = fmaxf(am, __shfl_xor(am, 2, 32));
-                am = fmaxf(am, __shfl_xor(am, 4, 32));
-                am = fmaxf(am, __shfl_xor(am, 8, 32));
+                const float am = wave16_even_max(fmaxf(fabsf(v0r[r]), fabsf(v1r[r])));
+                am_r[r] = am;
                 if (l16 == 0 && lm < tm && half_w == 0) s_am32[lm * 2 + pair] = am;
             }
             sync_lds();
+            if (half_w == 1 && l16 == 0) {
 #pragma nounroll
-            for (int r = 0; r < 8; ++r) {
-                const int lm = 8 * hi + r;
-                float am = fmaxf(fabsf(v0r[r]), fabsf(v1r[r]));
-                am = fmaxf(am, __shfl_xor(am, 2, 32));
-                am = fmaxf(am, __shfl_xor(am, 4, 32));
-                am = fmaxf(am, __shfl_xor(am, 8, 32));
-                if (l16 == 0 && lm < tm && half_w == 1) s_am32[lm * 2 + pair] = fmaxf(s_am32[lm * 2 + pair], am);
+                for (int r = 0; r < 8; ++r) {
+                    const int lm = 8 * hi + r;
+                    if (lm < tm) s_am32[lm * 2 + pair] = fmaxf(s_am32[lm * 2 + pair], am_r[r]);
+                }
             }
             sync_lds();
             const int gj_p = (n_blk + pair * 64) >> 1;

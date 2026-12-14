@@ -534,7 +534,7 @@ __global__ void __launch_bounds__(256, 4) ple_conv_w32_kernel(float* __restrict_
 __global__ void __launch_bounds__(256, 4) ple_hist_kernel(const float* __restrict__ gvn, const float* __restrict__ hist, float* __restrict__ out, int N, int ch, int H) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= ch * H) return;
-    const int c = i / H, k = i % H;
+    const int c = i / H, k = i - c * H;
     const int p = N + k - H;   // position in the concatenated [hist(H), batch(N)] sequence minus H
     out[i] = p >= 0 ? gvn[static_cast<size_t>(p) * ch + c] : hist[static_cast<size_t>(c) * H + (H + p)];
 }
@@ -567,8 +567,7 @@ void ple_conv_add(float* h, const float* gv, const float* gvn, const float* w, f
     } else {
         ple_conv_kernel<<<dim3((ch + 255) / 256, N), 256, 0, s>>>(h, gv, gvn, w, hist, N, ch, K, dil);
     }
-    static const bool legacy_copy = env_is_one("STRATA_Q4_PLE_HIST_LEGACY_COPY");
-    if (!legacy_copy && H > 0 && H <= 16) {
+    if (!env_is_one("STRATA_Q4_PLE_HIST_LEGACY_COPY") && H > 0 && H <= 16) {
         ple_hist_inplace_kernel<<<(ch + 255) / 256, 256, 0, s>>>(gvn, hist, N, ch, H);
         return;
     }
@@ -710,30 +709,36 @@ __device__ __forceinline__ void arg_better(float& bv, int& bi, float ov, int oi)
     if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
 }
 
-// grid (nb, N), block 256: block b scans [b * per_block, +per_block) of its row (thread-strided: the first index of a thread's equal maxima wins), the last block to finish merges the nb partials
-__global__ void __launch_bounds__(kArgThr, 4) k_argmax_par(const float* __restrict__ logits, int V, int per_block, int* __restrict__ out, int slot) {
-    const int row = blockIdx.y, b = blockIdx.x, nb = gridDim.x;
-    const int sl = slot + row;
-    const float* r = logits + static_cast<size_t>(row) * V;
-    const int lo = b * per_block, hi = min(V, lo + per_block);
-    float bv = -3.402823466e38f;
-    int bi = 0;
-    for (int i = lo + threadIdx.x; i < hi; i += kArgThr)
-        if (r[i] > bv) { bv = r[i]; bi = i; }
+template <bool W32_MERGE>
+__device__ __forceinline__ void argmax_par_epilogue(float bv, int bi, int row, int b, int nb, int sl, int* __restrict__ out) {
     w32_reduce_argmax(bv, bi);
     __shared__ float sv[kArgThr / 32];
     __shared__ int si[kArgThr / 32];
     __shared__ bool last;
     if ((threadIdx.x & 31) == 0) { sv[threadIdx.x >> 5] = bv; si[threadIdx.x >> 5] = bi; }
     glue_lds_barrier();
-    if (threadIdx.x == 0) {
-        float v = sv[0];
-        int i = si[0];
-        for (int w = 1; w < kArgThr / 32; ++w) arg_better(v, i, sv[w], si[w]);
-        g_arg_v[sl * kArgNb + b] = v;
-        g_arg_i[sl * kArgNb + b] = i;
-        __threadfence();
-        last = atomicAdd(&g_arg_ctr[sl], 1u) == static_cast<unsigned>(nb - 1);
+    if constexpr (W32_MERGE) {
+        if (threadIdx.x < 32) {
+            float v = threadIdx.x < (kArgThr / 32) ? sv[threadIdx.x] : -3.402823466e38f;
+            int i = threadIdx.x < (kArgThr / 32) ? si[threadIdx.x] : 0;
+            w32_reduce_argmax8(v, i);
+            if (threadIdx.x == 0) {
+                g_arg_v[sl * kArgNb + b] = v;
+                g_arg_i[sl * kArgNb + b] = i;
+                __threadfence();
+                last = atomicAdd(&g_arg_ctr[sl], 1u) == static_cast<unsigned>(nb - 1);
+            }
+        }
+    } else {
+        if (threadIdx.x == 0) {
+            float v = sv[0];
+            int i = si[0];
+            for (int w = 1; w < kArgThr / 32; ++w) arg_better(v, i, sv[w], si[w]);
+            g_arg_v[sl * kArgNb + b] = v;
+            g_arg_i[sl * kArgNb + b] = i;
+            __threadfence();
+            last = atomicAdd(&g_arg_ctr[sl], 1u) == static_cast<unsigned>(nb - 1);
+        }
     }
     glue_lds_barrier();
     if (!last) return;
@@ -750,10 +755,21 @@ __global__ void __launch_bounds__(kArgThr, 4) k_argmax_par(const float* __restri
     }
 }
 
+// grid (nb, N), block 256: block b scans [b * per_block, +per_block) of its row (thread-strided: the first index of a thread's equal maxima wins), the last block to finish merges the nb partials
+__global__ void __launch_bounds__(kArgThr, 4) k_argmax_par(const float* __restrict__ logits, int V, int per_block, int* __restrict__ out, int slot) {
+    const int row = blockIdx.y, b = blockIdx.x, nb = gridDim.x;
+    const float* r = logits + static_cast<size_t>(row) * V;
+    const int lo = b * per_block, hi = min(V, lo + per_block);
+    float bv = -3.402823466e38f;
+    int bi = 0;
+    for (int i = lo + threadIdx.x; i < hi; i += kArgThr)
+        if (r[i] > bv) { bv = r[i]; bi = i; }
+    argmax_par_epilogue<false>(bv, bi, row, b, nb, slot + row, out);
+}
+
 // Opt-in Wave32 vectorized multi-block argmax (STRATA_Q4_SPEC_WAVE32=1): 128-bit float4 loads + Wave32 warp-0 shuffle merge
 __global__ void __launch_bounds__(kArgThr, 4) k_argmax_par_w32(const float* __restrict__ logits, int V4, int per_block4, int* __restrict__ out, int slot) {
     const int row = blockIdx.y, b = blockIdx.x, nb = gridDim.x;
-    const int sl = slot + row;
     const float4* r4 = reinterpret_cast<const float4*>(logits) + static_cast<size_t>(row) * V4;
     const int lo4 = b * per_block4, hi4 = min(V4, lo4 + per_block4);
     float bv = -3.402823466e38f;
@@ -766,36 +782,7 @@ __global__ void __launch_bounds__(kArgThr, 4) k_argmax_par_w32(const float* __re
         if (v.z > bv) { bv = v.z; bi = base + 2; }
         if (v.w > bv) { bv = v.w; bi = base + 3; }
     }
-    w32_reduce_argmax(bv, bi);
-    __shared__ float sv[kArgThr / 32];
-    __shared__ int si[kArgThr / 32];
-    __shared__ bool last;
-    if ((threadIdx.x & 31) == 0) { sv[threadIdx.x >> 5] = bv; si[threadIdx.x >> 5] = bi; }
-    glue_lds_barrier();
-    if (threadIdx.x < 32) {
-        float v = threadIdx.x < (kArgThr / 32) ? sv[threadIdx.x] : -3.402823466e38f;
-        int i = threadIdx.x < (kArgThr / 32) ? si[threadIdx.x] : 0;
-        w32_reduce_argmax8(v, i);
-        if (threadIdx.x == 0) {
-            g_arg_v[sl * kArgNb + b] = v;
-            g_arg_i[sl * kArgNb + b] = i;
-            __threadfence();
-            last = atomicAdd(&g_arg_ctr[sl], 1u) == static_cast<unsigned>(nb - 1);
-        }
-    }
-    glue_lds_barrier();
-    if (!last) return;
-    __threadfence();
-    if (threadIdx.x < 32) {
-        float v = -3.402823466e38f;
-        int i = 0;
-        for (int k = threadIdx.x; k < nb; k += 32) arg_better(v, i, ((volatile const float*)g_arg_v)[sl * kArgNb + k], ((volatile const int*)g_arg_i)[sl * kArgNb + k]);
-        w32_reduce_argmax(v, i);
-        if (threadIdx.x == 0) {
-            out[row] = i;
-            g_arg_ctr[sl] = 0;
-        }
-    }
+    argmax_par_epilogue<true>(bv, bi, row, b, nb, slot + row, out);
 }
 }  // namespace
 
@@ -817,8 +804,7 @@ void argmax_rows_par(const float* logits, int N, int V, int* out, int slot, cuda
 }
 
 void argmax_rows_q4(const float* logits, int N, int V, int* out, int slot, cudaStream_t s) {
-    static const bool par = env_default_on("STRATA_Q4_D_ARGMAX");
-    if (par) argmax_rows_par(logits, N, V, out, slot, s);
+    if (env_default_on("STRATA_Q4_D_ARGMAX")) argmax_rows_par(logits, N, V, out, slot, s);
     else strata::ling32::gpu::argmax_rows(logits, N, V, out, s);
 }
 

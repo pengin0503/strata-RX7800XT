@@ -35,7 +35,6 @@ import math
 import os
 import random
 import struct
-import sys
 import tempfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -317,18 +316,18 @@ def extract_pc1_pure(
         raise ValueError("Embedding dimension must be > 0.")
 
     diff: List[List[float]] = []
-    for i in range(m):
-        if len(pos_states[i]) != d or len(neg_states[i]) != d:
+    for i, (prow, nrow) in enumerate(zip(pos_states, neg_states)):
+        if len(prow) != d or len(nrow) != d:
             raise ValueError(f"Inconsistent embedding dimension at sample {i}: expected {d}.")
         row_diff: List[float] = []
-        for j in range(d):
-            pv = float(pos_states[i][j])
-            nv = float(neg_states[i][j])
+        for j, (pv_raw, nv_raw) in enumerate(zip(prow, nrow)):
+            pv, nv = float(pv_raw), float(nv_raw)
             if not (math.isfinite(pv) and math.isfinite(nv)):
                 raise ValueError(f"Non-finite hidden state at sample {i}, dim {j}.")
             row_diff.append(pv - nv)
         diff.append(row_diff)
-    mean_diff = [sum(diff[i][j] for i in range(m)) / m for j in range(d)]
+    inv_m = 1.0 / m
+    mean_diff = [sum(col) * inv_m for col in zip(*diff)]
 
     # Initialize deterministically from mean_diff (or deterministic unit vector if near-zero).
     if _l2_norm_py(mean_diff) > 1e-12:
@@ -343,8 +342,8 @@ def extract_pc1_pure(
         w = [0.0] * d
         for row in diff:
             proj = _dot_py(row, v)
-            for j in range(d):
-                w[j] += proj * row[j]
+            for j, rj in enumerate(row):
+                w[j] += proj * rj
         wnorm = _l2_norm_py(w)
         if not math.isfinite(wnorm) or wnorm <= 1e-15:
             break
@@ -372,21 +371,14 @@ def extract_pc1(
     neg_states: Sequence[Sequence[float]],
     backend: str = "auto",
 ) -> Tuple[List[float], float, float, str]:
-    if backend == "numpy":
-        if not HAS_NUMPY:
-            raise RuntimeError("NumPy requested (--backend numpy) but numpy is not installed.")
-        vec, evr, margin = extract_pc1_numpy(pos_states, neg_states)
-        return vec, evr, margin, "numpy"
-    if backend == "pure":
-        vec, evr, margin = extract_pc1_pure(pos_states, neg_states)
-        return vec, evr, margin, "pure"
-    if backend == "auto":
-        if HAS_NUMPY:
-            vec, evr, margin = extract_pc1_numpy(pos_states, neg_states)
-            return vec, evr, margin, "numpy"
-        vec, evr, margin = extract_pc1_pure(pos_states, neg_states)
-        return vec, evr, margin, "pure"
-    raise ValueError(f"Unknown backend: {backend}")
+    if backend not in ("auto", "numpy", "pure"):
+        raise ValueError(f"Unknown backend: {backend}")
+    if backend == "numpy" and not HAS_NUMPY:
+        raise RuntimeError("NumPy requested (--backend numpy) but numpy is not installed.")
+    use_numpy = backend == "numpy" or (backend == "auto" and HAS_NUMPY)
+    fn = extract_pc1_numpy if use_numpy else extract_pc1_pure
+    vec, evr, margin = fn(pos_states, neg_states)
+    return vec, evr, margin, ("numpy" if use_numpy else "pure")
 
 
 def layer_profile_weight(layer: int, first: int, last: int, profile: str) -> float:
@@ -419,25 +411,58 @@ def _pack_gguf_str(s: str) -> bytes:
     return struct.pack("<Q", len(b)) + b
 
 
+_GGUF_SCALAR_FMTS: Dict[int, Tuple[str, int]] = {
+    GGUF_TYPE_UINT8: ("<B", 1),
+    GGUF_TYPE_INT8: ("<b", 1),
+    GGUF_TYPE_UINT16: ("<H", 2),
+    GGUF_TYPE_INT16: ("<h", 2),
+    GGUF_TYPE_UINT32: ("<I", 4),
+    GGUF_TYPE_INT32: ("<i", 4),
+    GGUF_TYPE_FLOAT32: ("<f", 4),
+    GGUF_TYPE_BOOL: ("<?", 1),
+    GGUF_TYPE_UINT64: ("<Q", 8),
+    GGUF_TYPE_INT64: ("<q", 8),
+    GGUF_TYPE_FLOAT64: ("<d", 8),
+}
+
+
+def _atomic_write(path: str, data: bytes | str, *, prefix: str, suffix: str) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=parent or ".", prefix=prefix, suffix=suffix)
+    try:
+        if isinstance(data, bytes):
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+        else:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+                f.write(data)
+                f.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def _pack_kv(key: str, val_type: int, value: Any) -> bytes:
-    out = bytearray()
-    out += _pack_gguf_str(key)
-    out += struct.pack("<I", val_type)
+    header = _pack_gguf_str(key) + struct.pack("<I", val_type)
     if val_type == GGUF_TYPE_STRING:
-        out += _pack_gguf_str(str(value))
-    elif val_type == GGUF_TYPE_UINT32:
-        out += struct.pack("<I", int(value))
-    elif val_type == GGUF_TYPE_INT32:
-        out += struct.pack("<i", int(value))
-    elif val_type == GGUF_TYPE_FLOAT32:
-        out += struct.pack("<f", float(value))
-    elif val_type == GGUF_TYPE_BOOL:
-        out += struct.pack("<?", bool(value))
-    elif val_type == GGUF_TYPE_UINT64:
-        out += struct.pack("<Q", int(value))
-    else:
-        raise ValueError(f"Unsupported GGUF KV type {val_type} for key {key}")
-    return bytes(out)
+        return header + _pack_gguf_str(str(value))
+    if val_type in (GGUF_TYPE_UINT32, GGUF_TYPE_INT32, GGUF_TYPE_UINT64):
+        return header + struct.pack(_GGUF_SCALAR_FMTS[val_type][0], int(value))
+    if val_type == GGUF_TYPE_FLOAT32:
+        fval = float(value)
+        if not math.isfinite(fval):
+            raise ValueError(f"Non-finite FLOAT32 metadata for key {key}: {value!r}")
+        return header + struct.pack("<f", fval)
+    if val_type == GGUF_TYPE_BOOL:
+        return header + struct.pack("<?", bool(value))
+    raise ValueError(f"Unsupported GGUF KV type {val_type} for key {key}")
 
 
 def _align_up(offset: int, alignment: int) -> int:
@@ -458,6 +483,8 @@ def write_control_vector_gguf(
 ) -> Dict[str, Any]:
     if alignment < 1 or (alignment & (alignment - 1)) != 0:
         raise ValueError(f"Alignment must be a positive power of 2, got {alignment}")
+    if not math.isfinite(direction_scale):
+        raise ValueError(f"direction_scale must be finite, got {direction_scale!r}")
     if not layer_vectors:
         raise ValueError("No layer vectors provided.")
 
@@ -524,21 +551,7 @@ def write_control_vector_gguf(
         if pad_len > 0:
             buf += b"\x00" * pad_len
 
-    parent = os.path.dirname(os.path.abspath(out_path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(dir=parent or ".", prefix=".tmp_cvec_", suffix=".gguf")
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(buf)
-            f.flush()
-        os.replace(tmp_path, out_path)
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+    _atomic_write(out_path, bytes(buf), prefix=".tmp_cvec_", suffix=".gguf")
 
     return {
         "path": out_path,
@@ -571,30 +584,14 @@ def _read_str(data: bytes, pos: int) -> Tuple[str, int]:
 
 
 def _read_kv_value(data: bytes, pos: int, vtype: int) -> Tuple[Any, int]:
-    if vtype == GGUF_TYPE_UINT8:
-        return struct.unpack_from("<B", data, pos)[0], pos + 1
-    if vtype == GGUF_TYPE_INT8:
-        return struct.unpack_from("<b", data, pos)[0], pos + 1
-    if vtype == GGUF_TYPE_UINT16:
-        return struct.unpack_from("<H", data, pos)[0], pos + 2
-    if vtype == GGUF_TYPE_INT16:
-        return struct.unpack_from("<h", data, pos)[0], pos + 2
-    if vtype == GGUF_TYPE_UINT32:
-        return struct.unpack_from("<I", data, pos)[0], pos + 4
-    if vtype == GGUF_TYPE_INT32:
-        return struct.unpack_from("<i", data, pos)[0], pos + 4
-    if vtype == GGUF_TYPE_FLOAT32:
-        return struct.unpack_from("<f", data, pos)[0], pos + 4
-    if vtype == GGUF_TYPE_BOOL:
-        return struct.unpack_from("<?", data, pos)[0], pos + 1
     if vtype == GGUF_TYPE_STRING:
         return _read_str(data, pos)
-    if vtype == GGUF_TYPE_UINT64:
-        return struct.unpack_from("<Q", data, pos)[0], pos + 8
-    if vtype == GGUF_TYPE_INT64:
-        return struct.unpack_from("<q", data, pos)[0], pos + 8
-    if vtype == GGUF_TYPE_FLOAT64:
-        return struct.unpack_from("<d", data, pos)[0], pos + 8
+    spec = _GGUF_SCALAR_FMTS.get(vtype)
+    if spec is not None:
+        fmt, size = spec
+        if pos + size > len(data):
+            raise ValueError("Truncated GGUF scalar metadata value.")
+        return struct.unpack_from(fmt, data, pos)[0], pos + size
     if vtype == GGUF_TYPE_ARRAY:
         elem_type, pos = _read_u32(data, pos)
         count, pos = _read_u64(data, pos)
@@ -805,6 +802,10 @@ def simulate_strata_cvec_apply(
       project: h <- h - s * (h . v) * v,  where v = d / |d|, s = |d|
       add:     h <- h + d
     """
+    if not math.isfinite(file_scale):
+        raise ValueError(f"file_scale must be finite, got {file_scale!r}")
+    if len(h) != len(direction):
+        raise ValueError(f"Dimension mismatch: len(h)={len(h)} != len(direction)={len(direction)}")
     d = [file_scale * x for x in direction]
     if mode == "add":
         return [hi + di for hi, di in zip(h, d)]
@@ -963,21 +964,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             "pair_count": len(CONTRASTIVE_PROMPT_PAIRS),
             "pairs": CONTRASTIVE_PROMPT_PAIRS,
         }
-        dp_parent = os.path.dirname(os.path.abspath(args.dump_prompts))
-        if dp_parent:
-            os.makedirs(dp_parent, exist_ok=True)
-        fd, dp_tmp = tempfile.mkstemp(dir=dp_parent or ".", prefix=".tmp_prompts_", suffix=".json")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(out_obj, f, ensure_ascii=False, indent=2)
-                f.flush()
-            os.replace(dp_tmp, args.dump_prompts)
-        except Exception:
-            try:
-                os.unlink(dp_tmp)
-            except OSError:
-                pass
-            raise
+        _atomic_write(
+            args.dump_prompts,
+            json.dumps(out_obj, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+            prefix=".tmp_prompts_",
+            suffix=".json",
+        )
         print(f"Wrote {len(CONTRASTIVE_PROMPT_PAIRS)} bilingual contrastive prompt pairs to {args.dump_prompts}")
         return 0
 
@@ -1003,7 +995,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"--cvec-mode {parsed['metadata'].get('controlvector.recommended_mode', 'add')}"
             ),
         }
-        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        print(json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False))
         return 0
 
     if not args.out:
@@ -1056,7 +1048,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"--cvec-mode {args.recommended_mode}"
         ),
     }
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
     return 0
 
 

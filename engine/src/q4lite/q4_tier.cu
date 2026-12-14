@@ -135,7 +135,7 @@ public:
             release();
             return false;
         }
-        stride_ = static_cast<size_t>(((max_ssd_bytes + align_ - 1) / align_) * align_);
+        stride_ = static_cast<size_t>((max_ssd_bytes + align_ - 1) & ~static_cast<uint64_t>(align_ - 1));
         slots_ = std::max(req_slots, 32);
         if (stride_ == 0 || static_cast<size_t>(slots_) > (std::numeric_limits<size_t>::max() - static_cast<size_t>(align_)) / stride_) {
             err = "RO SSD tier: ring buffer size overflow";
@@ -234,11 +234,12 @@ public:
         for (uint32_t k : miss_) {
             int slot = -1;
             for (int t = 0; t < slots_; ++t) {
-                const int c = (hand_ + t) % slots_;
+                int c = hand_ + t;
+                if (c >= slots_) c -= slots_;
                 if (slot_stamp_[static_cast<size_t>(c)] != tick_) { slot = c; break; }
             }
             if (slot < 0) { err = "RO SSD tier: more cold experts selected in one layer than ring slots"; return false; }
-            hand_ = (slot + 1) % slots_;
+            hand_ = (slot + 1 == slots_) ? 0 : (slot + 1);
             const int32_t old = slot_owner_[static_cast<size_t>(slot)];
             if (old >= 0) {
                 const size_t oz = static_cast<size_t>(old);
@@ -253,7 +254,7 @@ public:
             const uint8_t* dst_dev = ring_dev_ + static_cast<size_t>(slot) * stride_;
             h_tab_[k] = dst_dev;
             changed_.push_back(k);
-            const uint64_t read_len = ((static_cast<uint64_t>(body_bytes_[k]) + align_ - 1) / align_) * align_;
+            const uint64_t read_len = (static_cast<uint64_t>(body_bytes_[k]) + align_ - 1) & ~static_cast<uint64_t>(align_ - 1);
             std::string serr;
             if (read_len > stride_ || read_len > std::numeric_limits<uint32_t>::max() ||
                 !df_.submit(file_base_ + file_off_[k], dst_host, static_cast<uint32_t>(read_len), static_cast<uint64_t>(slot), serr)) {
@@ -660,5 +661,3 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
 }
 
 }  // namespace strata::q4lite
-
-

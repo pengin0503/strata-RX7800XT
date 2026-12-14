@@ -15,7 +15,7 @@ from __future__ import annotations
 import argparse
 from array import array
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 import json
 import math
@@ -68,15 +68,10 @@ class DecodePhase(str, Enum):
 
 # Calibrated e45bb952 MTP conditional per-position acceptance priors (pos 1..5)
 DEFAULT_PHASE_ACCEPT_PRIORS: dict[DecodePhase, tuple[float, ...]] = {
-    # JA <think> (temp ~0.9): steeper drop -> optimal k*=2 (T=3)
     DecodePhase.JA_THINK: (0.76, 0.52, 0.22, 0.14, 0.10),
-    # JA Answer (temp ~0.6): e45bb952 baseline 0.85/0.68/0.54 -> optimal k*=3 (T=4)
     DecodePhase.JA_ANSWER: (0.85, 0.80, 0.79, 0.24, 0.16),
-    # Code <think>: similar to JA Answer -> optimal k*=3 (T=4)
     DecodePhase.CODE_THINK: (0.84, 0.79, 0.76, 0.26, 0.18),
-    # Code Answer: high syntactic predictability -> optimal k*=4 (T=5)
     DecodePhase.CODE_ANSWER: (0.91, 0.89, 0.86, 0.80, 0.22),
-    # JSON / Tool calls: rigid schema -> optimal k*=5 (T=6)
     DecodePhase.JSON_TOOL: (0.96, 0.95, 0.94, 0.93, 0.92),
 }
 
@@ -99,9 +94,7 @@ def context_length_to_bucket(context_len: int) -> int:
         return 0
     if context_len < CTX_BUCKET_THRESHOLDS[1]:
         return 1
-    if context_len < CTX_BUCKET_THRESHOLDS[2]:
-        return 2
-    return 3
+    return 2 if context_len < CTX_BUCKET_THRESHOLDS[2] else 3
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -131,19 +124,13 @@ def pav_isotonic_nondecreasing(values: Sequence[float]) -> list[float]:
         if not math.isfinite(fv):
             raise ValueError(f"pav_isotonic_nondecreasing requires finite values, got {v}")
         blocks.append([fv, 1.0])
-        while len(blocks) >= 2:
-            prev_avg = blocks[-2][0] / blocks[-2][1]
-            curr_avg = blocks[-1][0] / blocks[-1][1]
-            if prev_avg > curr_avg:
-                blocks[-2][0] += blocks[-1][0]
-                blocks[-2][1] += blocks[-1][1]
-                blocks.pop()
-            else:
-                break
+        while len(blocks) >= 2 and blocks[-2][0] / blocks[-2][1] > blocks[-1][0] / blocks[-1][1]:
+            blocks[-2][0] += blocks[-1][0]
+            blocks[-2][1] += blocks[-1][1]
+            blocks.pop()
     out: list[float] = []
     for total, count in blocks:
-        avg = total / count
-        out.extend([avg] * int(count))
+        out.extend([total / count] * int(count))
     return out
 
 
@@ -196,9 +183,13 @@ class CurveKEvictController:
                 f"verify_lut_ms must have shape [{CURVEK_CTX_BUCKETS}][{CURVEK_LUT_WIDTH}]"
             )
 
-        self.verify_lut_ms: list[list[float]] = [
-            [float(x) for x in row] for row in src
-        ]
+        lut: list[list[float]] = []
+        for row in src:
+            parsed_row = [float(x) for x in row]
+            if any(not math.isfinite(v) or v < 0.0 for v in parsed_row):
+                raise ValueError("initial_lut_ms entries must be finite and >= 0.0")
+            lut.append(parsed_row)
+        self.verify_lut_ms: list[list[float]] = lut
         self.lut_samples: list[list[float]] = [
             [0.0] * CURVEK_LUT_WIDTH for _ in range(CURVEK_CTX_BUCKETS)
         ]
@@ -224,23 +215,16 @@ class CurveKEvictController:
             raise ValueError(f"measured_ms must be positive finite, got {measured_ms}")
 
         cur = self.verify_lut_ms[ctx_bucket][verify_width]
-        lo = cur * (1.0 - self.clip_fraction)
-        hi = cur * (1.0 + self.clip_fraction)
-        clipped = min(max(float(measured_ms), lo), hi)
+        clipped = min(max(float(measured_ms), cur * (1.0 - self.clip_fraction)), cur * (1.0 + self.clip_fraction))
 
         residual = clipped - cur
         delta = max(1e-6, cur * self.huber_delta_fraction)
-        if abs(residual) <= delta:
-            huber_step = residual
-        else:
-            huber_step = math.copysign(delta, residual)
+        huber_step = residual if abs(residual) <= delta else math.copysign(delta, residual)
 
-        updated = cur + self.ema_alpha * huber_step
         row = list(self.verify_lut_ms[ctx_bucket])
-        row[verify_width] = updated
+        row[verify_width] = cur + self.ema_alpha * huber_step
         # Enforce monotonicity across T=1..6 via PAV while keeping T=0 sentinel at 0.0
-        monotonic_tail = pav_isotonic_nondecreasing(row[1:])
-        self.verify_lut_ms[ctx_bucket] = [0.0, *monotonic_tail]
+        self.verify_lut_ms[ctx_bucket] = [0.0, *pav_isotonic_nondecreasing(row[1:])]
         self.lut_samples[ctx_bucket][verify_width] += 1.0
         return self.verify_lut_ms[ctx_bucket][verify_width]
 
@@ -253,16 +237,13 @@ class CurveKEvictController:
         accepted = max(0, min(int(accepted_draft_tokens), int(drafted_k)))
         probs = self.phase_accept_probs[phase]
         alpha = self.accept_ema_alpha
+        one_minus_alpha = 1.0 - alpha
 
         # Every position i < accepted succeeded (1.0); first rejected position failed (0.0).
-        for pos in range(min(drafted_k, CURVEK_MAX_K)):
-            if pos < accepted:
-                obs = 1.0
-            elif pos == accepted:
-                obs = 0.0
-            else:
-                break
-            probs[pos] = min(max((1.0 - alpha) * probs[pos] + alpha * obs, 0.01), 0.995)
+        limit = min(drafted_k, CURVEK_MAX_K, accepted + 1)
+        for pos in range(limit):
+            obs = 1.0 if pos < accepted else 0.0
+            probs[pos] = min(max(one_minus_alpha * probs[pos] + alpha * obs, 0.01), 0.995)
 
     def expected_accepted_length(
         self,
@@ -279,8 +260,7 @@ class CurveKEvictController:
         surv = 1.0
         for idx in range(min(k, len(probs))):
             raw_p = float(probs[idx])
-            p = min(max(raw_p, 0.0), 1.0) if math.isfinite(raw_p) else 0.0
-            surv *= p
+            surv *= min(max(raw_p, 0.0), 1.0) if math.isfinite(raw_p) else 0.0
             exp_len += surv
         return exp_len
 
@@ -300,18 +280,24 @@ class CurveKEvictController:
         if not math.isfinite(d_ms) or d_ms < 0.0:
             raise ValueError(f"draft_step_ms must be finite >= 0, got {d_ms}")
 
+        probs = override_accept_probs if override_accept_probs is not None else self.phase_accept_probs[phase]
+        n_probs = len(probs)
+        lut_row = self.verify_lut_ms[ctx_bucket]
+
         best_k = 0
         best_ratio = -1.0
         best_exp = 1.0
-        best_ms = self.verify_lut_ms[ctx_bucket][1]
+        best_ms = lut_row[1]
         candidates: list[tuple[int, float, float, float]] = []
 
+        exp_len = 1.0
+        surv = 1.0
         for k in range(k_cap + 1):
-            verify_w = k + 1
-            exp_len = self.expected_accepted_length(
-                phase, k, override_accept_probs=override_accept_probs
-            )
-            step_ms = k * d_ms + self.verify_lut_ms[ctx_bucket][verify_w]
+            if k > 0 and k - 1 < n_probs:
+                raw_p = float(probs[k - 1])
+                surv *= min(max(raw_p, 0.0), 1.0) if math.isfinite(raw_p) else 0.0
+                exp_len += surv
+            step_ms = k * d_ms + lut_row[k + 1]
             ratio = exp_len / step_ms if step_ms > 0.0 else 0.0
             candidates.append((k, exp_len, step_ms, ratio))
             if ratio > best_ratio + 1e-12:
@@ -342,20 +328,16 @@ class CurveKEvictController:
     def load_warm_state_bytes(self, blob: bytes) -> None:
         """Restore verify_lut_ms[4][7] + lut_samples[4][7] from 448 B blob."""
         if len(blob) != WARM_STATE_LUT_BYTES:
-            raise ValueError(
-                f"Expected {WARM_STATE_LUT_BYTES} bytes, got {len(blob)}"
-            )
+            raise ValueError(f"Expected {WARM_STATE_LUT_BYTES} bytes, got {len(blob)}")
         vals = struct.unpack("<28d28d", blob)
         if any(not math.isfinite(v) or v < 0.0 for v in vals):
             raise ValueError("Warm state blob contains non-finite or negative values")
-        lut_flat = vals[:28]
-        cnt_flat = vals[28:]
         self.verify_lut_ms = [
-            list(lut_flat[i * CURVEK_LUT_WIDTH : (i + 1) * CURVEK_LUT_WIDTH])
+            list(vals[i * CURVEK_LUT_WIDTH : (i + 1) * CURVEK_LUT_WIDTH])
             for i in range(CURVEK_CTX_BUCKETS)
         ]
         self.lut_samples = [
-            list(cnt_flat[i * CURVEK_LUT_WIDTH : (i + 1) * CURVEK_LUT_WIDTH])
+            list(vals[28 + i * CURVEK_LUT_WIDTH : 28 + (i + 1) * CURVEK_LUT_WIDTH])
             for i in range(CURVEK_CTX_BUCKETS)
         ]
 
@@ -414,9 +396,7 @@ class DegenerateCircuitBreaker:
         return self._trip_count
 
     def pos1_accept_rate(self) -> float:
-        if not self._pos1_history:
-            return 1.0
-        return sum(self._pos1_history) / len(self._pos1_history)
+        return sum(self._pos1_history) / len(self._pos1_history) if self._pos1_history else 1.0
 
     def status(self) -> BreakerStatus:
         return BreakerStatus(
@@ -442,14 +422,12 @@ class DegenerateCircuitBreaker:
 
         self._pos1_history.append(1 if pos1_accepted else 0)
         if len(self._pos1_history) >= self.window_steps:
-            rate = self.pos1_accept_rate()
-            if rate < self.min_pos1_accept:
+            if self.pos1_accept_rate() < self.min_pos1_accept:
                 self._backoff_remaining = self._next_backoff_len
                 self._next_backoff_len = min(self.max_backoff, self._next_backoff_len * 2)
                 self._trip_count += 1
                 self._pos1_history.clear()
             else:
-                # Healthy window resets backoff ladder back to initial 16 tokens
                 self._next_backoff_len = self.initial_backoff
 
         return self.status()
@@ -518,15 +496,16 @@ class AutoSAM:
         self.ja_min_match = int(ja_min_match)
 
         # Dynamic SAM (4 MiB budget)
-        # Keep token buffer + states + edges strictly inside dynamic_budget_bytes
         self._dyn_tokens: array = array("I")
         self._states: list[_SAMState] = [_SAMState(0, -1, -1)]
         self._last_state: int = 0
         self._edge_count: int = 0
-        # Reserve enough room for compact rebuild window (~50% of max states)
         self._max_dyn_tokens: int = max(
             256,
-            (self.dynamic_budget_bytes // (4 + 2 * self._BYTES_PER_SAM_STATE + 3 * self._BYTES_PER_SAM_EDGE)),
+            self.dynamic_budget_bytes // (4 + 2 * self._BYTES_PER_SAM_STATE + 3 * self._BYTES_PER_SAM_EDGE),
+        )
+        self._dyn_compact_threshold: int = self.dynamic_budget_bytes - (
+            4 * self._BYTES_PER_SAM_STATE + 8 * self._BYTES_PER_SAM_EDGE
         )
 
         # Ring buffer (12 MiB budget, up to 200K uint32 tokens + bounded 3-gram index)
@@ -538,7 +517,6 @@ class AutoSAM:
         self._max_ring_index_entries: int = max(
             256, (self.ring_budget_bytes - ring_array_bytes) // self._BYTES_PER_RING_NGRAM_ENTRY
         )
-        # Ordered insertion dict used as bounded FIFO/LRU-like index
         self._ring_index: dict[tuple[int, int, int], int] = {}
 
     def dynamic_memory_bytes(self) -> int:
@@ -549,48 +527,45 @@ class AutoSAM:
         )
 
     def ring_memory_bytes(self) -> int:
-        return (
-            self.ring_capacity * 4
-            + len(self._ring_index) * self._BYTES_PER_RING_NGRAM_ENTRY
-        )
+        return self.ring_capacity * 4 + len(self._ring_index) * self._BYTES_PER_RING_NGRAM_ENTRY
 
     def total_memory_bytes(self) -> int:
         return self.dynamic_memory_bytes() + self.ring_memory_bytes()
 
     def min_match_for_phase(self, phase: DecodePhase) -> int:
-        if phase in (DecodePhase.JA_THINK, DecodePhase.JA_ANSWER):
-            return self.ja_min_match
-        return self.code_min_match
+        return self.ja_min_match if phase in (DecodePhase.JA_THINK, DecodePhase.JA_ANSWER) else self.code_min_match
 
     def _sam_extend(self, token: int, pos: int) -> None:
-        cur = len(self._states)
-        self._states.append(_SAMState(self._states[self._last_state].length + 1, 0, pos))
+        states = self._states
+        cur = len(states)
         p = self._last_state
-        while p != -1 and token not in self._states[p].next:
-            self._states[p].next[token] = cur
-            self._edge_count += 1
-            p = self._states[p].link
+        states.append(_SAMState(states[p].length + 1, 0, pos))
+        edges_added = 0
+
+        while p != -1 and token not in states[p].next:
+            states[p].next[token] = cur
+            edges_added += 1
+            p = states[p].link
 
         if p == -1:
-            self._states[cur].link = 0
+            states[cur].link = 0
         else:
-            q = self._states[p].next[token]
-            if self._states[p].length + 1 == self._states[q].length:
-                self._states[cur].link = q
+            q = states[p].next[token]
+            if states[p].length + 1 == states[q].length:
+                states[cur].link = q
             else:
-                clone = len(self._states)
-                q_state = self._states[q]
-                clone_state = _SAMState(
-                    self._states[p].length + 1, q_state.link, q_state.end_pos
-                )
+                clone = len(states)
+                q_state = states[q]
+                clone_state = _SAMState(states[p].length + 1, q_state.link, q_state.end_pos)
                 clone_state.next = dict(q_state.next)
-                self._edge_count += len(clone_state.next)
-                self._states.append(clone_state)
-                while p != -1 and self._states[p].next.get(token) == q:
-                    self._states[p].next[token] = clone
-                    p = self._states[p].link
+                edges_added += len(clone_state.next)
+                states.append(clone_state)
+                while p != -1 and states[p].next.get(token) == q:
+                    states[p].next[token] = clone
+                    p = states[p].link
                 q_state.link = clone
-                self._states[cur].link = clone
+                states[cur].link = clone
+        self._edge_count += edges_added
         self._last_state = cur
 
     def _compact_dynamic_sam(self) -> None:
@@ -601,38 +576,33 @@ class AutoSAM:
         self._states = [_SAMState(0, -1, -1)]
         self._last_state = 0
         self._edge_count = 0
-        for tok in tail:
-            pos = len(self._dyn_tokens)
+        for pos, tok in enumerate(tail):
             self._dyn_tokens.append(tok)
             self._sam_extend(tok, pos)
 
     def _ring_push(self, token: int) -> None:
+        cap = self.ring_capacity
+        ring = self._ring
         abs_pos = self._ring_total_written
-        slot = abs_pos % self.ring_capacity
-        self._ring[slot] = token
-        self._ring_total_written += 1
+        ring[abs_pos % cap] = token
+        self._ring_total_written = abs_pos + 1
 
         if self._ring_total_written >= self._RING_NGRAM_ORDER:
-            p2 = (abs_pos - 2) % self.ring_capacity
-            p1 = (abs_pos - 1) % self.ring_capacity
-            key = (self._ring[p2], self._ring[p1], token)
-            if key in self._ring_index:
-                del self._ring_index[key]
-            elif len(self._ring_index) >= self._max_ring_index_entries:
-                # Evict oldest key to keep ring memory strictly <= 12 MiB
-                oldest_key = next(iter(self._ring_index))
-                del self._ring_index[oldest_key]
-            self._ring_index[key] = abs_pos
+            key = (ring[(abs_pos - 2) % cap], ring[(abs_pos - 1) % cap], token)
+            idx = self._ring_index
+            if key in idx:
+                del idx[key]
+            elif len(idx) >= self._max_ring_index_entries:
+                del idx[next(iter(idx))]
+            idx[key] = abs_pos
 
     def feed(self, tokens: Iterable[int]) -> None:
         """Ingest prompt or newly accepted tokens into both dynamic SAM and ring buffer."""
+        max_dyn = self._max_dyn_tokens
+        compact_thresh = self._dyn_compact_threshold
         for raw_tok in tokens:
             tok = int(raw_tok) & 0xFFFFFFFF
-            if (
-                len(self._dyn_tokens) >= self._max_dyn_tokens
-                or self.dynamic_memory_bytes()
-                >= self.dynamic_budget_bytes - (4 * self._BYTES_PER_SAM_STATE + 8 * self._BYTES_PER_SAM_EDGE)
-            ):
+            if len(self._dyn_tokens) >= max_dyn or self.dynamic_memory_bytes() >= compact_thresh:
                 self._compact_dynamic_sam()
             pos = len(self._dyn_tokens)
             self._dyn_tokens.append(tok)
@@ -642,20 +612,21 @@ class AutoSAM:
     def _query_dynamic_sam(
         self, context_tail: Sequence[int], max_draft_len: int
     ) -> tuple[int, tuple[int, ...]]:
-        if not context_tail or len(self._dyn_tokens) < 2:
+        n_dyn = len(self._dyn_tokens)
+        if not context_tail or n_dyn < 2:
             return 0, ()
 
-        # Walk the SAM over a bounded recent tail (up to 64 tokens is plenty for suffix match)
-        tail = context_tail[-64:]
+        states = self._states
         state = 0
         match_len = 0
-        for raw_tok in tail:
+        for raw_tok in context_tail[-64:]:
             tok = int(raw_tok) & 0xFFFFFFFF
-            while state != 0 and tok not in self._states[state].next:
-                state = self._states[state].link
-                match_len = self._states[state].length
-            if tok in self._states[state].next:
-                state = self._states[state].next[tok]
+            while state != 0 and tok not in states[state].next:
+                state = states[state].link
+                match_len = states[state].length
+            nxt = states[state].next.get(tok)
+            if nxt is not None:
+                state = nxt
                 match_len += 1
             else:
                 state = 0
@@ -664,20 +635,19 @@ class AutoSAM:
         if match_len == 0:
             return 0, ()
 
-        # Follow suffix links if end_pos is at the very end of _dyn_tokens (no continuation)
         cand_state = state
         cand_len = match_len
-        n_dyn = len(self._dyn_tokens)
+        dyn_tokens = self._dyn_tokens
         while cand_state > 0:
-            end_pos = self._states[cand_state].end_pos
+            end_pos = states[cand_state].end_pos
             if 0 <= end_pos < n_dyn - 1:
                 start = end_pos + 1
                 end = min(n_dyn, start + max_draft_len)
-                draft = tuple(int(self._dyn_tokens[i]) for i in range(start, end))
+                draft = tuple(int(dyn_tokens[i]) for i in range(start, end))
                 if draft:
                     return cand_len, draft
-            cand_state = self._states[cand_state].link
-            cand_len = self._states[cand_state].length if cand_state > 0 else 0
+            cand_state = states[cand_state].link
+            cand_len = states[cand_state].length if cand_state > 0 else 0
 
         return 0, ()
 
@@ -696,18 +666,16 @@ class AutoSAM:
         if abs_end is None:
             return 0, ()
 
-        oldest_valid = max(0, self._ring_total_written - self.ring_capacity)
-        # Ensure matched position is still resident and has at least 1 continuation token
+        cap = self.ring_capacity
+        oldest_valid = max(0, self._ring_total_written - cap)
         if abs_end < oldest_valid + 2 or abs_end >= self._ring_total_written - 1:
             return 0, ()
 
-        # Extend backwards to measure exact suffix match length
+        ring = self._ring
         max_back = min(len(context_tail), abs_end - oldest_valid + 1, 64)
         match_len = 0
         for offset in range(max_back):
-            ring_tok = self._ring[(abs_end - offset) % self.ring_capacity]
-            ctx_tok = int(context_tail[-1 - offset]) & 0xFFFFFFFF
-            if ring_tok == ctx_tok:
+            if ring[(abs_end - offset) % cap] == (int(context_tail[-1 - offset]) & 0xFFFFFFFF):
                 match_len += 1
             else:
                 break
@@ -716,10 +684,7 @@ class AutoSAM:
         if match_len == 0 or avail <= 0:
             return 0, ()
 
-        draft = tuple(
-            int(self._ring[(abs_end + 1 + i) % self.ring_capacity])
-            for i in range(avail)
-        )
+        draft = tuple(int(ring[(abs_end + 1 + i) % cap]) for i in range(avail))
         return match_len, draft
 
     def propose_draft(
@@ -784,11 +749,9 @@ def estimate_q4k_draft_head_bytes(
 
 def default_qwen4_mandatory_ids(vocab_size: int = QWEN4_VOCAB_SIZE) -> list[int]:
     """Byte-fallback IDs (0..255) + Qwen4 special control tokens."""
-    ids: list[int] = list(range(min(256, vocab_size)))
-    for tid in range(151_640, min(151_680, vocab_size)):
-        ids.append(tid)
-    for tid in range(248_040, min(248_320, vocab_size)):
-        ids.append(tid)
+    ids = list(range(min(256, vocab_size)))
+    ids.extend(range(151_640, min(151_680, vocab_size)))
+    ids.extend(range(248_040, min(248_320, vocab_size)))
     return ids
 
 
@@ -814,8 +777,7 @@ class FRSpec48KBuilder:
         """Write assistant_tok_hist.bin (vocab_size * uint32 = ~0.947 MiB for Qwen4)."""
         if len(counts) != self.vocab_size:
             raise ValueError(f"Expected {self.vocab_size} histogram entries, got {len(counts)}")
-        arr = array("I", (max(0, int(c)) & 0xFFFFFFFF for c in counts))
-        blob = arr.tobytes()
+        blob = array("I", (max(0, int(c)) & 0xFFFFFFFF for c in counts)).tobytes()
         _atomic_write_bytes(path, blob)
         return len(blob)
 
@@ -847,9 +809,7 @@ class FRSpec48KBuilder:
                 raise ValueError(
                     f"Histogram length {len(histogram)} != vocab_size {self.vocab_size}"
                 )
-            freq_pairs = [
-                (tid, int(cnt)) for tid, cnt in enumerate(histogram) if int(cnt) > 0
-            ]
+            freq_pairs = [(tid, int(cnt)) for tid, cnt in enumerate(histogram) if int(cnt) > 0]
 
         mand = (
             default_qwen4_mandatory_ids(self.vocab_size)
@@ -863,14 +823,12 @@ class FRSpec48KBuilder:
                 break
             selected.add(tid)
 
-        # Frequency descending, deterministic tie-break by ascending token ID
         freq_pairs.sort(key=lambda pair: (-pair[1], pair[0]))
         for tid, _ in freq_pairs:
             if len(selected) >= self.target_size:
                 break
             selected.add(tid)
 
-        # Pad deterministically if corpus histogram had fewer unique tokens than target_size
         if len(selected) < self.target_size:
             for tid in range(self.vocab_size):
                 if tid not in selected:
@@ -882,7 +840,7 @@ class FRSpec48KBuilder:
 
     def write_draft_vocab_bin(self, path: Path, token_ids: Sequence[int]) -> int:
         """Write headerless little-endian uint32_t[] draft_vocab.bin (PR #8282 format)."""
-        ids = sorted(set(int(t) for t in token_ids))
+        ids = sorted({int(t) for t in token_ids})
         if not ids:
             raise ValueError("token_ids must not be empty")
         if ids[0] < 0 or ids[-1] >= self.vocab_size:
@@ -906,13 +864,9 @@ class FRSpec48KBuilder:
                 if int(tid) in draft_vocab_set:
                     covered += c
         else:
-            for tid in eval_counts:
-                total += 1
-                if int(tid) in draft_vocab_set:
-                    covered += 1
-        if total == 0:
-            return 0.0
-        return covered / total
+            total = len(eval_counts)
+            covered = sum(1 for tid in eval_counts if int(tid) in draft_vocab_set)
+        return covered / total if total > 0 else 0.0
 
     def verify_vocab(
         self,
@@ -926,24 +880,22 @@ class FRSpec48KBuilder:
         """Validate MALL residency (<64 MiB) and JA >= 97.5% / Code >= 99.0% coverage."""
         if not token_ids:
             raise ValueError("token_ids must not be empty")
-        for i, tid in enumerate(token_ids):
+        if not (math.isfinite(min_cov_ja) and math.isfinite(min_cov_code)):
+            raise ValueError("min_cov_ja and min_cov_code must be finite")
+        prev = -1
+        for tid in token_ids:
             if not (0 <= tid < self.vocab_size):
                 raise ValueError(f"Token ID out of range: {tid}")
-            if i > 0 and tid <= token_ids[i - 1]:
+            if tid <= prev:
                 raise ValueError("token_ids must be strictly ascending and unique")
+            prev = tid
 
         draft_set = set(token_ids)
-        draft_bytes = estimate_q4k_draft_head_bytes(
-            len(token_ids), bytes_per_row=self.bytes_per_row
-        )
-        upstream_bytes = estimate_q4k_draft_head_bytes(
-            UPSTREAM_DRAFT_VOCAB_SIZE, bytes_per_row=self.bytes_per_row
-        )
-        draft_mib = draft_bytes / (1024 * 1024)
-        mall_mib = self.mall_budget_bytes / (1024 * 1024)
+        draft_bytes = estimate_q4k_draft_head_bytes(len(token_ids), bytes_per_row=self.bytes_per_row)
+        upstream_bytes = estimate_q4k_draft_head_bytes(UPSTREAM_DRAFT_VOCAB_SIZE, bytes_per_row=self.bytes_per_row)
+        mib = 1024 * 1024
         mall_resident = draft_bytes < self.mall_budget_bytes
         dram_reduction_pct = (1.0 - (draft_bytes / upstream_bytes)) * 100.0 if upstream_bytes > 0 else 0.0
-        vram_saved_mib = (upstream_bytes - draft_bytes) / (1024 * 1024)
 
         cov_ja = self.compute_coverage(draft_set, ja_eval)
         cov_code = self.compute_coverage(draft_set, code_eval)
@@ -954,11 +906,11 @@ class FRSpec48KBuilder:
             vocab_size=self.vocab_size,
             draft_vocab_size=len(token_ids),
             draft_head_bytes=draft_bytes,
-            draft_head_mib=draft_mib,
-            mall_budget_mib=mall_mib,
+            draft_head_mib=draft_bytes / mib,
+            mall_budget_mib=self.mall_budget_bytes / mib,
             mall_resident=mall_resident,
             dram_traffic_reduction_pct=dram_reduction_pct,
-            vram_saved_mib=vram_saved_mib,
+            vram_saved_mib=(upstream_bytes - draft_bytes) / mib,
             cov_ja=cov_ja,
             cov_code=cov_code,
             cov_ja_pass=cov_ja_pass,
@@ -1026,16 +978,15 @@ class SpecCurveKSamEngine:
 
         sam = self.auto_sam.propose_draft(context_tail, phase, max_draft_len=CURVEK_MAX_K)
         if sam.override_mtp and sam.draft_tokens:
-            # Zero-cost SAM draft with high match confidence boosts k* to 4..5
-            sam_probs = tuple(0.95 for _ in range(len(sam.draft_tokens)))
+            n_sam = len(sam.draft_tokens)
             ck = self.curvek.select_optimal_k(
                 phase,
                 context_len,
-                max_k=len(sam.draft_tokens),
+                max_k=n_sam,
                 draft_step_ms_override=0.0,
-                override_accept_probs=sam_probs,
+                override_accept_probs=(0.95,) * n_sam,
             )
-            k_use = max(1, min(ck.k_opt, len(sam.draft_tokens)))
+            k_use = max(1, min(ck.k_opt, n_sam))
             trimmed_sam = SAMDraft(
                 override_mtp=True,
                 match_len=sam.match_len,
@@ -1074,8 +1025,7 @@ class SpecCurveKSamEngine:
         emitted_tokens: Sequence[int],
     ) -> BreakerStatus:
         """Update Huber-EMA verify LUT, phase acceptance, circuit breaker, and Auto-SAM."""
-        ctx_bucket = context_length_to_bucket(context_len)
-        self.curvek.update_verify_lut(ctx_bucket, plan.verify_width, verify_ms)
+        self.curvek.update_verify_lut(context_length_to_bucket(context_len), plan.verify_width, verify_ms)
 
         if plan.source == "mtp_frspec" and plan.k_draft > 0:
             self.curvek.update_acceptance(plan.phase, plan.k_draft, accepted_draft_tokens)

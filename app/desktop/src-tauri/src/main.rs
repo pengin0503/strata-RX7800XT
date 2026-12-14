@@ -103,15 +103,16 @@ struct ShutdownToken(Mutex<Option<String>>);
 /// 256 random bits as hex, from the standard library's per-process random hasher keys (no extra crate).
 fn random_token() -> String {
     use std::collections::hash_map::RandomState;
+    use std::fmt::Write as _;
     use std::hash::{BuildHasher, Hasher};
-    (0..4)
-        .map(|i| {
-            let mut h = RandomState::new().build_hasher();
-            h.write_u32(i);
-            h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
-            format!("{:016x}", h.finish())
-        })
-        .collect()
+    let mut out = String::with_capacity(64);
+    for i in 0..4u32 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u32(i);
+        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        let _ = write!(out, "{:016x}", h.finish());
+    }
+    out
 }
 
 /// The Control component that ships beside the host (`<resources>/control`): the bundled CPython, the locked
@@ -269,14 +270,15 @@ fn resource_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 /// unresponsive until the health wait gave up. Use the ordinary drive (or UNC) form.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 fn plain_path(p: PathBuf) -> PathBuf {
-    let text = p.to_string_lossy().into_owned();
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{rest}"));
-    }
-    match text.strip_prefix(r"\\?\") {
-        Some(rest) => PathBuf::from(rest),
-        None => p,
-    }
+    let stripped = {
+        let text = p.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            Some(PathBuf::from(format!(r"\\{rest}")))
+        } else {
+            text.strip_prefix(r"\\?\").map(PathBuf::from)
+        }
+    };
+    stripped.unwrap_or(p)
 }
 
 /// File name of the bundled Node runtime: `node.exe` on Windows, `node` elsewhere.
@@ -370,16 +372,17 @@ fn wait_for_health(
     timeout: Duration,
     mut exited: impl FnMut() -> Option<String>,
 ) -> Result<(), String> {
+    use std::borrow::Cow;
     let deadline = Instant::now() + timeout;
     let url = format!("http://127.0.0.1:{port}/api/health");
-    let mut last = String::from("no attempt made");
+    let mut last: Cow<'static, str> = Cow::Borrowed("no attempt made");
     while Instant::now() < deadline {
         // A host that already died will never answer: say so now instead of after the timeout.
         if let Some(why) = exited() {
             return Err(format!("the Strata App Host stopped before it became healthy: {why}"));
         }
         if !port_is_bound(port) {
-            last = "the host has not bound the port yet".into();
+            last = Cow::Borrowed("the host has not bound the port yet");
             std::thread::sleep(Duration::from_millis(15));
             continue;
         }
@@ -387,10 +390,10 @@ fn wait_for_health(
         match ureq_get(&url) {
             Ok((status, body)) => match identity::classify_health(&status, &body) {
                 identity::Answer::AppHost => return Ok(()),
-                identity::Answer::ModelServer => last = "a Strata model server (started from the Terminal) answers on this port, not the App Host".into(),
-                identity::Answer::Other => last = "the host answered with a non-2xx status".into(),
+                identity::Answer::ModelServer => last = Cow::Borrowed("a Strata model server (started from the Terminal) answers on this port, not the App Host"),
+                identity::Answer::Other => last = Cow::Borrowed("the host answered with a non-2xx status"),
             },
-            Err(e) => last = e,
+            Err(e) => last = Cow::Owned(e),
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -440,7 +443,7 @@ fn host_command(res: &Path, port: u16, shutdown_token: &str) -> Result<Command, 
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    if let Some(notice) = PORT_NOTICE.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+    if let Some(notice) = PORT_NOTICE.lock().unwrap_or_else(|e| e.into_inner()).as_deref() {
         cmd.env("STRATA_PORT_NOTICE", notice);
     }
     // A user with the Strata API worker on a different port sets this; unset means the worker's
@@ -467,7 +470,6 @@ fn start_host(app: &tauri::AppHandle) -> Result<u16, String> {
     updater::apply_env(&mut cmd, app, bridge.as_ref());
     *app.state::<ShutdownToken>().0.lock().unwrap_or_else(|e| e.into_inner()) = Some(token);
 
-    let node = node_binary(&res)?;
     // The host's lines go to the run log (a packaged Windows app has no console, so they were lost before).
     let log = desktoplog::run_log();
     if log.is_some() {
@@ -475,7 +477,7 @@ fn start_host(app: &tauri::AppHandle) -> Result<u16, String> {
     }
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("could not start the App Host on {}: {e}", node.display()))?;
+        .map_err(|e| format!("could not start the App Host on {}: {e}", Path::new(cmd.get_program()).display()))?;
     let ready_rx = if let Some(log) = log {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         if let Some(out) = child.stdout.take() {
@@ -535,11 +537,9 @@ pub(crate) fn stop_host(app: &tauri::AppHandle) {
 #[cfg(not(target_os = "linux"))]
 fn kill_host(app: &tauri::AppHandle) {
     if let Some(state) = app.try_state::<HostProcess>() {
-        if let Ok(mut guard) = state.0.lock() {
-            if let Some(mut child) = guard.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+        if let Some(mut child) = state.0.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
@@ -680,7 +680,7 @@ fn run_embedded() {
     // macOS: WKWebView ends the page's web content process under memory pressure and leaves a blank window; the page is loaded again (#5079).
     #[cfg(target_os = "macos")]
     let builder = builder.on_web_content_process_terminate(|webview| {
-        let port = webview.app_handle().state::<HostPort>().0.lock().ok().and_then(|p| *p);
+        let port = *webview.app_handle().state::<HostPort>().0.lock().unwrap_or_else(|e| e.into_inner());
         let Some(port) = port else { return };
         let failed = webview.url().ok().map(|u| u.to_string());
         let target = webview.clone();
@@ -714,7 +714,7 @@ fn run_embedded() {
                     desktoplog::startup_failed(&e)
                 }
             };
-            let shell_token = handle.state::<ShutdownToken>().0.lock().map(|t| t.clone().unwrap_or_default()).unwrap_or_default();
+            let shell_token = handle.state::<ShutdownToken>().0.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
             if let Err(e) = open_window(app, port, &shell_token) {
                 kill_host(&handle);
                 desktoplog::startup_failed(&format!("the Strata window could not be opened: {e}"))
@@ -729,8 +729,8 @@ fn run_embedded() {
                     let prefs = shell::read_prefs();
                     if prefs.tray {
                         api.prevent_close();
-                        shell::hide_to_tray(&window.app_handle().clone(), &prefs.language);
-                        if !shell::tray_exists(&window.app_handle().clone()) {
+                        shell::hide_to_tray(window.app_handle(), &prefs.language);
+                        if !shell::tray_exists(window.app_handle()) {
                             let _ = window.destroy();
                         }
                     }
@@ -739,7 +739,7 @@ fn run_embedded() {
             // Helper windows are independent reading surfaces. Closing one must
             // never end the app host or the conversation it is showing.
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
-                stop_host(&window.app_handle().clone());
+                stop_host(window.app_handle());
                 window.app_handle().exit(0);
             }
         })
@@ -811,7 +811,7 @@ fn open_window(app: &tauri::App, port: u16, shell_token: &str) -> Result<(), Box
 #[cfg(not(target_os = "linux"))]
 fn uptime_ms() -> u64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+    u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// The page's renderer is gone (#5079). Writes it to the run log, and, when the window needs the page again, loads it again through
@@ -822,10 +822,9 @@ fn on_renderer_failure(origin: String, failure: recovery::Failure, detail: Strin
     static GUARD: Mutex<recovery::Guard> = Mutex::new(recovery::Guard::new());
     let say = |text: &str| { if let Some(log) = desktoplog::run_log() { log.line("shell", text); } };
     say(&format!("the page's {} ({detail}); it was showing {}", failure.name(), failed.as_deref().unwrap_or("an unknown address")));
-    let plan = match GUARD.lock() {
-        Ok(mut guard) => recovery::plan(&mut guard, uptime_ms(), &origin, failure, failed.as_deref()),
-        Err(_) => recovery::Plan::Stop,
-    };
+    let mut guard = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let plan = recovery::plan(&mut guard, uptime_ms(), &origin, failure, failed.as_deref());
+    drop(guard);
     match plan {
         recovery::Plan::Ignore => {}
         recovery::Plan::Stop => say("the page's renderer failed again within two minutes of two recoveries; the window is left as it is (Reload in the page loads it again)"),

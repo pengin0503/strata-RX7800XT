@@ -2,6 +2,7 @@
 // ling32_dev.cuh row_dot, so the codes shared with Ling give the same bits), accumulates s = fma chain over its 8 products, acc = fma(eff, s, acc) over the superblocks, and the 32
 // lane sums are added by the xor butterfly 16, 8, 4, 2, 1.  RB rows are decoded and dotted together (more loads in flight) and NT tokens share one decode of the weights.
 #include "q4_moe.hpp"
+#include "q4_env.hpp"
 #include "q4_prefill.hpp"
 
 #include <cuda_fp16.h>
@@ -27,10 +28,6 @@ namespace {
 #include "q4_moe_i8_direct.inc"   // ROCm/HIP gfx1101: register-direct int8 WMMA kernels (trunk projections and routed experts)
 #endif
 // ---------------------------------------------------------------------------------------------------------------------------------------------- utilities
-inline int env_int_or(const char* name, int dflt) {
-    const char* v = std::getenv(name);
-    return v ? std::atoi(v) : dflt;
-}
 
 template <bool FWHT>
 __global__ void __launch_bounds__(128, 4) k_quant_q8(const float* __restrict__ x, Q8Blk* __restrict__ out, int n128) {
@@ -141,14 +138,10 @@ void fwht128(const float* x, float* y, int M, int K, cudaStream_t s) {
 }
 
 void quant_q8(const float* x, Q8Blk* out, int M, int K, bool fwht, cudaStream_t s) {
-    if (fwht) {
-        const int n128 = M * (K / 128);
-        k_quant_q8<true><<<(n128 + 3) / 4, 128, 0, s>>>(x, out, n128);
-    } else {
-        // plain Q8_1 without the rotation: treat as 128-blocks too (K % 128 == 0 for every matrix of this model)
-        const int n128 = M * (K / 128);
-        k_quant_q8<false><<<(n128 + 3) / 4, 128, 0, s>>>(x, out, n128);
-    }
+    // K % 128 == 0 for every matrix of this model
+    const int n128 = M * (K >> 7);
+    if (fwht) k_quant_q8<true><<<(n128 + 3) / 4, 128, 0, s>>>(x, out, n128);
+    else k_quant_q8<false><<<(n128 + 3) / 4, 128, 0, s>>>(x, out, n128);
 }
 
 void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* gu, cudaStream_t s,
@@ -173,7 +166,7 @@ void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const i
     else k_gemv<true, false><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, I, act, ye, slab_ptrs, e8p_dev());
 }
 
-bool moe_experts_fused_ok(int top_k, int D, int I) { return top_k == 8 && I >= 128 && I <= 1024 && (I % 128) == 0 && (D & 255) == 0 && (I & 255) == 0; }
+bool moe_experts_fused_ok(int top_k, int D, int I) { return top_k == 8 && I >= 128 && I <= 1024 && (D & 255) == 0 && (I & 255) == 0; }
 
 void moe_experts_fused(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int top_k, int D, int I, const float* act_in, float lim, bool post_silu, float* gu, float* ye, int* ctr,
                        const uint8_t* const* slab_ptrs, cudaStream_t s) {
@@ -187,7 +180,7 @@ void moe_experts_fused(const uint8_t* sec4, const ExpertDesc* desc, int layer_ba
     }
     const int nw = I / 128, per_unit = nw * kFRB;
     const int units = top_k * ((2 * I + per_unit - 1) / per_unit) + top_k * ((D + per_unit - 1) / per_unit);
-    static const int mult = env_int_or("Q4_FUSED_BLK", 4);
+    const int mult = env_int("Q4_FUSED_BLK", 4);
     const int blocks = std::min(units, mult * n);
     k_fused<<<blocks, nw * 32, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, act_in, lim, post_silu ? 1 : 0, gu, ye, ctr, slab_ptrs, e8p_dev());
 }
@@ -390,6 +383,35 @@ int g_dense_tc_mode = 0;
 int g_pf_i8_moe = 0;
 int g_pf_i8_dense = 0;
 
+namespace {
+// out[t][r] = sum_z part[z][t][r], fixed order
+__global__ void __launch_bounds__(256, 4) k_sum_z(const float* __restrict__ part, int nz, size_t zstride, int N, int rows, float* __restrict__ out, int out_stride) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<size_t>(N) * rows) return;
+    const size_t t = i / rows, r = i - t * rows;
+    float a = part[i];
+#pragma unroll 4
+    for (int z = 1; z < nz; ++z) a += part[z * zstride + i];
+    out[t * out_stride + r] = a;
+}
+
+bool ensure_split_k_part(float*& part, size_t& part_cap, int nz, int N, int rows, float*& dst, int& stride, size_t& zstride) {
+    if (nz <= 1) return true;
+    const size_t need = static_cast<size_t>(nz) * N * rows;
+    if (need > part_cap) {
+        cudaFree(part);
+        part = nullptr;
+        part_cap = 0;
+        if (cudaMalloc(reinterpret_cast<void**>(&part), need * 4) != cudaSuccess) { part = nullptr; return false; }
+        part_cap = need;
+    }
+    dst = part;
+    stride = rows;
+    zstride = static_cast<size_t>(N) * rows;
+    return true;
+}
+}  // namespace
+
 #if !defined(STRATA_USE_HIP)
 namespace {
 
@@ -427,15 +449,6 @@ void dense_mode(int mode, int tn, const uint8_t* W, int rows, int K, int N, cons
     }
 }
 
-// out[t][r] = sum_z part[z][t][r], fixed order
-__global__ void __launch_bounds__(256) k_sum_z(const float* __restrict__ part, int nz, size_t zstride, int N, int rows, float* __restrict__ out, int out_stride) {
-    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= static_cast<size_t>(N) * rows) return;
-    const size_t t = i / rows, r = i - t * rows;
-    float a = part[i];
-    for (int z = 1; z < nz; ++z) a += part[z * zstride + i];
-    out[t * out_stride + r] = a;
-}
 #include "q4_moe_i8_dense.inc"   // dense8_ns: the int8 tensor-core dense GEMM launchers
 
 // R <= 8 rows of a packed S8_K matrix, one warp per token, fp32 arithmetic on the float activations
@@ -473,11 +486,9 @@ __global__ void __launch_bounds__(128) k_s8_rows_tok(const int8_t* __restrict__ 
 
 bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
     if (!W || (K & 255) || N < 1 || rows < 1) return false;
-    {
-        int dv = 0;
-        cudaGetDevice(&dv);
-        if (!grouped_tc_available(dv)) return false;   // Pascal and older: no tensor cores, the scalar GEMV stays
-    }
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (!grouped_tc_available(dev)) return false;   // Pascal and older: no tensor cores, the scalar GEMV stays
     if (rows <= 8 && code == 8 && qp && ep) {
         const unsigned blocks = static_cast<unsigned>((N + 3) / 4);
         switch (rows) {
@@ -485,13 +496,14 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
         case 2: k_s8_rows_tok<2><<<blocks, 128, 0, s>>>(qp, ep, K, N, x, out, out_stride); break;
         case 3: k_s8_rows_tok<3><<<blocks, 128, 0, s>>>(qp, ep, K, N, x, out, out_stride); break;
         case 4: k_s8_rows_tok<4><<<blocks, 128, 0, s>>>(qp, ep, K, N, x, out, out_stride); break;
+        case 5: k_s8_rows_tok<5><<<blocks, 128, 0, s>>>(qp, ep, K, N, x, out, out_stride); break;
+        case 6: k_s8_rows_tok<6><<<blocks, 128, 0, s>>>(qp, ep, K, N, x, out, out_stride); break;
+        case 7: k_s8_rows_tok<7><<<blocks, 128, 0, s>>>(qp, ep, K, N, x, out, out_stride); break;
         default: k_s8_rows_tok<8><<<blocks, 128, 0, s>>>(qp, ep, K, N, x, out, out_stride); break;
         }
         return true;
     }
     if (code != 4 && code != 5 && code != 6 && code != 8) return false;
-    int dev = 0;
-    cudaGetDevice(&dev);
     int mode = g_dense_tc_mode;
     if (tc_is_volta(dev)) mode &= ~4;
     if (mode != 1 && mode != 4) mode = 0;
@@ -507,16 +519,16 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     for (int cand : {64, 32}) {
         if (rb * ((N + cand - 1) / cand) >= 160) { tn = cand; break; }
     }
-    static const int force_tn = env_int_or("STRATA_Q4_DENSE_TN", 0);
+    const int force_tn = env_int("STRATA_Q4_DENSE_TN", 0);
     if (force_tn == 16 || force_tn == 32 || force_tn == 64) tn = force_tn;
     int tt = (N + tn - 1) / tn;
     int nz = 1;
-    while (rb * tt * nz < 256 && nz < 8 && nsb % (nz * 2) == 0 && nsb / (nz * 2) >= 4) nz *= 2;
+    while (rb * tt * nz < 256 && nz < 8 && (nsb & (nz * 2 - 1)) == 0 && nsb / (nz * 2) >= 4) nz <<= 1;
     if (i8 && tn < 64 && !(force_tn == 16 || force_tn == 32)) {
         // int8 path, few rows and long K (the hyper-connection down projection: 256 rows, K = 8192): the 64-token tile with the K axis split beats 16-token tiles that each walk all of K
         const int tt64 = (N + 63) / 64;
-        for (int z = 1; z <= 8; z *= 2) {
-            if (nsb % z == 0 && nsb / z >= 4 && rb * tt64 * z >= 192) {
+        for (int z = 1; z <= 8; z <<= 1) {
+            if ((nsb & (z - 1)) == 0 && nsb / z >= 4 && rb * tt64 * z >= 192) {
                 tn = 64;
                 tt = tt64;
                 nz = z;
@@ -527,19 +539,7 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     float* dst = out;
     int stride = out_stride;
     size_t zstride = 0;
-    if (nz > 1) {
-        const size_t need = static_cast<size_t>(nz) * N * rows;
-        if (need > ws->part_cap) {
-            cudaFree(ws->part);
-            ws->part = nullptr;
-            ws->part_cap = 0;
-            if (cudaMalloc(reinterpret_cast<void**>(&ws->part), need * 4) != cudaSuccess) { ws->part = nullptr; return false; }
-            ws->part_cap = need;
-        }
-        dst = ws->part;
-        stride = rows;
-        zstride = static_cast<size_t>(N) * rows;
-    }
+    if (!ensure_split_k_part(ws->part, ws->part_cap, nz, N, rows, dst, stride, zstride)) return false;
     if (i8) {
         switch (code) {
         case 4: dense8_ns<4>(i8, tn, W, rows, K, N, ws->g, dst, stride, zstride, nz, s); break;
@@ -596,15 +596,6 @@ std::map<cudaStream_t, DenseWsH>& dense_map() {
     static std::map<cudaStream_t, DenseWsH> m;
     return m;
 }
-__global__ void __launch_bounds__(256, 4) k_sum_z(const float* __restrict__ part, int nz, size_t zstride, int N, int rows, float* __restrict__ out, int out_stride) {
-    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= static_cast<size_t>(N) * rows) return;
-    const size_t t = i / rows, r = i - t * rows;
-    float a = part[i];
-#pragma unroll 4
-    for (int z = 1; z < nz; ++z) a += part[z * zstride + i];
-    out[t * out_stride + r] = a;
-}
 #include "q4_moe_i8_dense.inc"   // dense8_ns: the int8 WMMA dense GEMM launchers
 }  // namespace
 
@@ -621,7 +612,7 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
         ws = &dense_map()[s];
     }
     if (!tc8_split(ws->g, x, static_cast<size_t>(N), K, i8, s)) return false;
-    static const int use_dir = env_int_or("STRATA_Q4_PF_I8_DIR", 1);   // 0: the LDS tile (q4_moe_i8_dev.inc) instead of the register-direct kernel
+    const int use_dir = env_int("STRATA_Q4_PF_I8_DIR", 1);   // 0: the LDS tile (q4_moe_i8_dev.inc) instead of the register-direct kernel
     if (use_dir && N >= 16) {
         const int nsb_d = K >> 8;
         const int8_t* q = qp;
@@ -654,23 +645,11 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
         const int nq = N >= 64 ? 4 : N >= 32 ? 2 : 1;
         const int blocks = ((rows + 127) / 128) * ((N + nq * 16 - 1) / (nq * 16));
         int z = 1;
-        while (blocks * z < 240 && z < 8 && nsb_d % (z * 2) == 0 && nsb_d / (z * 2) >= 2) z *= 2;
+        while (blocks * z < 240 && z < 8 && (nsb_d & (z * 2 - 1)) == 0 && nsb_d / (z * 2) >= 2) z <<= 1;
         float* dst_d = out;
         int stride_d = out_stride;
         size_t zstride_d = 0;
-        if (z > 1) {
-            const size_t need = static_cast<size_t>(z) * N * rows;
-            if (need > ws->part_cap) {
-                cudaFree(ws->part);
-                ws->part = nullptr;
-                ws->part_cap = 0;
-                if (cudaMalloc(reinterpret_cast<void**>(&ws->part), need * 4) != cudaSuccess) { ws->part = nullptr; return false; }
-                ws->part_cap = need;
-            }
-            dst_d = ws->part;
-            stride_d = rows;
-            zstride_d = static_cast<size_t>(N) * rows;
-        }
+        if (!ensure_split_k_part(ws->part, ws->part_cap, z, N, rows, dst_d, stride_d, zstride_d)) return false;
         if (i8 >= 2) dir_nq<2>(nq, q, e, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
         else dir_nq<1>(nq, q, e, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
         if (z > 1) k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(N) * rows + 255) / 256), 256, 0, s>>>(ws->part, z, zstride_d, N, rows, out, out_stride);
@@ -683,11 +662,11 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     }
     int tt = (N + tn - 1) / tn;
     int nz = 1;
-    while (rb * tt * nz < 240 && nz < 8 && nsb % (nz * 2) == 0 && nsb / (nz * 2) >= 4) nz *= 2;
+    while (rb * tt * nz < 240 && nz < 8 && (nsb & (nz * 2 - 1)) == 0 && nsb / (nz * 2) >= 4) nz <<= 1;
     if (tn < 64) {
         const int tt64 = (N + 63) / 64;
-        for (int z = 1; z <= 8; z *= 2) {
-            if (nsb % z == 0 && nsb / z >= 4 && rb * tt64 * z >= 192) {
+        for (int z = 1; z <= 8; z <<= 1) {
+            if ((nsb & (z - 1)) == 0 && nsb / z >= 4 && rb * tt64 * z >= 192) {
                 tn = 64;
                 tt = tt64;
                 nz = z;
@@ -698,19 +677,7 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     float* dst = out;
     int stride = out_stride;
     size_t zstride = 0;
-    if (nz > 1) {
-        const size_t need = static_cast<size_t>(nz) * N * rows;
-        if (need > ws->part_cap) {
-            cudaFree(ws->part);
-            ws->part = nullptr;
-            ws->part_cap = 0;
-            if (cudaMalloc(reinterpret_cast<void**>(&ws->part), need * 4) != cudaSuccess) { ws->part = nullptr; return false; }
-            ws->part_cap = need;
-        }
-        dst = ws->part;
-        stride = rows;
-        zstride = static_cast<size_t>(N) * rows;
-    }
+    if (!ensure_split_k_part(ws->part, ws->part_cap, nz, N, rows, dst, stride, zstride)) return false;
     switch (code) {
     case 4: dense8_ns<4>(i8, tn, W, rows, K, N, ws->g, dst, stride, zstride, nz, s); break;
     case 5: dense8_ns<5>(i8, tn, W, rows, K, N, ws->g, dst, stride, zstride, nz, s); break;
@@ -733,7 +700,7 @@ void dense_release() {
 #endif
 
 void grouped_tc_route(GroupWork& w, const int* idx, int P, cudaStream_t s) {
-    static const int force = env_int_or("STRATA_Q4_TC_TN", 0);
+    const int force = env_int("STRATA_Q4_TC_TN", 0);
     const int avg = P / std::max(1, w.n_exp);
     w.tn = (force == 16 || force == 32 || force == 64) ? force : avg >= 40 ? 64 : avg >= 12 ? 32 : 16;
     k_route<<<1, 1024, sizeof(int) * 2 * w.n_exp, s>>>(idx, P, w.n_exp, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, w.tn);

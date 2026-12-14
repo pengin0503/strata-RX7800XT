@@ -62,6 +62,11 @@ import sys
 import urllib.request
 from typing import Any, BinaryIO, Dict, List, Optional, Sequence, Tuple
 
+try:
+    import numpy as _NP  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    _NP = None
+
 # ---------------------------------------------------------------------------
 # Qwen4-35B-A3B-mix-s.mix Architecture & RX 7800 XT VRAM Budget Constants
 # ---------------------------------------------------------------------------
@@ -489,20 +494,25 @@ LHL_DTYPE_NAMES: Dict[int, str] = {
     1: "F16",
 }
 
-# GGUF metadata value type sizes (for fixed-width scalar types)
-_GGUF_SCALAR_SIZES: Dict[int, int] = {
-    0: 1,   # UINT8
-    1: 1,   # INT8
-    2: 2,   # UINT16
-    3: 2,   # INT16
-    4: 4,   # UINT32
-    5: 4,   # INT32
-    6: 4,   # FLOAT32
-    7: 1,   # BOOL
-    10: 8,  # UINT64
-    11: 8,  # INT64
-    12: 8,  # FLOAT64
+# GGUF metadata scalar structs (vtype -> precompiled struct.Struct)
+_GGUF_SCALAR_STRUCTS: Dict[int, struct.Struct] = {
+    0: struct.Struct("<B"),   # UINT8
+    1: struct.Struct("<b"),   # INT8
+    2: struct.Struct("<H"),   # UINT16
+    3: struct.Struct("<h"),   # INT16
+    4: struct.Struct("<I"),   # UINT32
+    5: struct.Struct("<i"),   # INT32
+    6: struct.Struct("<f"),   # FLOAT32
+    7: struct.Struct("<B"),   # BOOL
+    10: struct.Struct("<Q"),  # UINT64
+    11: struct.Struct("<q"),  # INT64
+    12: struct.Struct("<d"),  # FLOAT64
 }
+_MAX_GGUF_STR_LEN = 64 * 1024 * 1024
+_MAX_GGUF_KV_COUNT = 1_048_576
+_MAX_GGUF_TENSOR_COUNT = 1_048_576
+_MAX_GGUF_NDIM = 16
+_MAX_GGUF_ARRAY_LEN = 16_777_216
 
 # Supported layer-level LoRA target suffix specifications:
 # suffix -> (slot_name, allowed_layer_kind, expected_k_in, expected_n_out, expected_n_exp)
@@ -535,6 +545,8 @@ def layer_kind(layer_idx: int) -> str:
 # ---------------------------------------------------------------------------
 
 def _read_exact(fp: BinaryIO, n: int) -> bytes:
+    if n < 0:
+        raise ValueError(f"Negative byte count requested: {n}")
     data = fp.read(n)
     if len(data) != n:
         raise ValueError(f"Unexpected EOF while reading {n} bytes (got {len(data)})")
@@ -542,40 +554,38 @@ def _read_exact(fp: BinaryIO, n: int) -> bytes:
 
 
 def _read_u32(fp: BinaryIO) -> int:
-    return struct.unpack("<I", _read_exact(fp, 4))[0]
+    return _GGUF_SCALAR_STRUCTS[4].unpack(_read_exact(fp, 4))[0]
 
 
 def _read_u64(fp: BinaryIO) -> int:
-    return struct.unpack("<Q", _read_exact(fp, 8))[0]
-
-
-def _read_f32(fp: BinaryIO) -> float:
-    return struct.unpack("<f", _read_exact(fp, 4))[0]
-
-
-def _read_f64(fp: BinaryIO) -> float:
-    return struct.unpack("<d", _read_exact(fp, 8))[0]
+    return _GGUF_SCALAR_STRUCTS[10].unpack(_read_exact(fp, 8))[0]
 
 
 def _read_gguf_str(fp: BinaryIO) -> str:
     length = _read_u64(fp)
-    if length > 64 * 1024 * 1024:
+    if length > _MAX_GGUF_STR_LEN:
         raise ValueError(f"Unreasonable GGUF string length: {length}")
     raw = _read_exact(fp, length) if length > 0 else b""
     return raw.decode("utf-8", errors="replace")
 
 
 def _skip_gguf_val(fp: BinaryIO, vtype: int) -> None:
-    if vtype in _GGUF_SCALAR_SIZES:
-        fp.seek(_GGUF_SCALAR_SIZES[vtype], os.SEEK_CUR)
+    st = _GGUF_SCALAR_STRUCTS.get(vtype)
+    if st is not None:
+        fp.seek(st.size, os.SEEK_CUR)
     elif vtype == 8:  # STRING
         length = _read_u64(fp)
+        if length > _MAX_GGUF_STR_LEN:
+            raise ValueError(f"Unreasonable GGUF string length: {length}")
         fp.seek(length, os.SEEK_CUR)
     elif vtype == 9:  # ARRAY
         elem_type = _read_u32(fp)
         count = _read_u64(fp)
-        if elem_type in _GGUF_SCALAR_SIZES:
-            fp.seek(_GGUF_SCALAR_SIZES[elem_type] * count, os.SEEK_CUR)
+        if count > _MAX_GGUF_ARRAY_LEN:
+            raise ValueError(f"Unreasonable GGUF array length: {count}")
+        elem_st = _GGUF_SCALAR_STRUCTS.get(elem_type)
+        if elem_st is not None:
+            fp.seek(elem_st.size * count, os.SEEK_CUR)
         else:
             for _ in range(count):
                 _skip_gguf_val(fp, elem_type)
@@ -584,53 +594,44 @@ def _skip_gguf_val(fp: BinaryIO, vtype: int) -> None:
 
 
 def _read_gguf_scalar_or_str(fp: BinaryIO, vtype: int) -> Any:
-    if vtype == 0:
-        return struct.unpack("<B", _read_exact(fp, 1))[0]
-    if vtype == 1:
-        return struct.unpack("<b", _read_exact(fp, 1))[0]
-    if vtype == 2:
-        return struct.unpack("<H", _read_exact(fp, 2))[0]
-    if vtype == 3:
-        return struct.unpack("<h", _read_exact(fp, 2))[0]
-    if vtype == 4:
-        return _read_u32(fp)
-    if vtype == 5:
-        return struct.unpack("<i", _read_exact(fp, 4))[0]
-    if vtype == 6:
-        return _read_f32(fp)
-    if vtype == 7:
-        return bool(struct.unpack("<B", _read_exact(fp, 1))[0])
     if vtype == 8:
         return _read_gguf_str(fp)
-    if vtype == 10:
-        return _read_u64(fp)
-    if vtype == 11:
-        return struct.unpack("<q", _read_exact(fp, 8))[0]
-    if vtype == 12:
-        return _read_f64(fp)
+    st = _GGUF_SCALAR_STRUCTS.get(vtype)
+    if st is not None:
+        val = st.unpack(_read_exact(fp, st.size))[0]
+        return bool(val) if vtype == 7 else val
     _skip_gguf_val(fp, vtype)
     return None
+
+
+def _unsupported_tensor(
+    reason: str,
+    role: Optional[str],
+    base: str,
+    *,
+    layer: Optional[int] = None,
+    kind: Optional[str] = None,
+) -> Dict[str, Any]:
+    return {
+        "supported": False,
+        "reason": reason,
+        "role": role,
+        "base": base,
+        "slot": None,
+        "layer": layer,
+        "layer_kind": kind,
+        "expected_shape": None,
+    }
 
 
 def _classify_gguf_tensor_name(name: str) -> Dict[str, Any]:
     """Classify a single GGUF tensor name against Qwen4-35B-A3B-mix-s.mix."""
     if name.endswith(".lora_a"):
-        role = "lora_a"
-        base = name[:-7]
+        role, base = "lora_a", name[:-7]
     elif name.endswith(".lora_b"):
-        role = "lora_b"
-        base = name[:-7]
+        role, base = "lora_b", name[:-7]
     else:
-        return {
-            "supported": False,
-            "reason": "not a .lora_a/.lora_b tensor",
-            "role": None,
-            "base": name,
-            "slot": None,
-            "layer": None,
-            "layer_kind": None,
-            "expected_shape": None,
-        }
+        return _unsupported_tensor("not a .lora_a/.lora_b tensor", None, name)
 
     if base == "output.weight":
         return {
@@ -648,57 +649,27 @@ def _classify_gguf_tensor_name(name: str) -> Dict[str, Any]:
         rest = base[4:]
         dot_pos = rest.find(".")
         if dot_pos <= 0:
-            return {
-                "supported": False,
-                "reason": "malformed blk.<layer>.<suffix> tensor name",
-                "role": role,
-                "base": base,
-                "slot": None,
-                "layer": None,
-                "layer_kind": None,
-                "expected_shape": None,
-            }
+            return _unsupported_tensor("malformed blk.<layer>.<suffix> tensor name", role, base)
         layer_str = rest[:dot_pos]
         if not layer_str.isdigit():
-            return {
-                "supported": False,
-                "reason": f"non-numeric layer index '{layer_str}'",
-                "role": role,
-                "base": base,
-                "slot": None,
-                "layer": None,
-                "layer_kind": None,
-                "expected_shape": None,
-            }
+            return _unsupported_tensor(f"non-numeric layer index '{layer_str}'", role, base)
         layer_idx = int(layer_str)
         if layer_idx < 0 or layer_idx >= N_LAYERS:
-            return {
-                "supported": False,
-                "reason": f"layer index {layer_idx} out of range [0, {N_LAYERS - 1}]",
-                "role": role,
-                "base": base,
-                "slot": None,
-                "layer": layer_idx,
-                "layer_kind": None,
-                "expected_shape": None,
-            }
+            return _unsupported_tensor(
+                f"layer index {layer_idx} out of range [0, {N_LAYERS - 1}]",
+                role, base, layer=layer_idx,
+            )
 
         suffix = rest[dot_pos + 1:]
         spec = LAYER_TARGET_SPECS.get(suffix)
+        actual_kind = layer_kind(layer_idx)
         if spec is None:
-            return {
-                "supported": False,
-                "reason": f"unsupported target suffix '{suffix}'",
-                "role": role,
-                "base": base,
-                "slot": None,
-                "layer": layer_idx,
-                "layer_kind": layer_kind(layer_idx),
-                "expected_shape": None,
-            }
+            return _unsupported_tensor(
+                f"unsupported target suffix '{suffix}'",
+                role, base, layer=layer_idx, kind=actual_kind,
+            )
 
         slot, allowed_kind, exp_k, exp_n, exp_e = spec
-        actual_kind = layer_kind(layer_idx)
         return {
             "supported": True,
             "reason": None,
@@ -712,16 +683,7 @@ def _classify_gguf_tensor_name(name: str) -> Dict[str, Any]:
             "expected_shape": (exp_k, exp_n, exp_e),
         }
 
-    return {
-        "supported": False,
-        "reason": f"unsupported tensor target '{base}'",
-        "role": role,
-        "base": base,
-        "slot": None,
-        "layer": None,
-        "layer_kind": None,
-        "expected_shape": None,
-    }
+    return _unsupported_tensor(f"unsupported tensor target '{base}'", role, base)
 
 
 def _inspect_gguf(path: str, fp: BinaryIO) -> Dict[str, Any]:
@@ -734,6 +696,10 @@ def _inspect_gguf(path: str, fp: BinaryIO) -> Dict[str, Any]:
         raise ValueError(f"Unsupported GGUF version: {version} (expected 2 or 3)")
     n_tensors = _read_u64(fp)
     n_kv = _read_u64(fp)
+    if n_tensors > _MAX_GGUF_TENSOR_COUNT:
+        raise ValueError(f"Unreasonable GGUF tensor count: {n_tensors}")
+    if n_kv > _MAX_GGUF_KV_COUNT:
+        raise ValueError(f"Unreasonable GGUF metadata KV count: {n_kv}")
 
     wanted_keys = {
         "adapter.lora.alpha",
@@ -753,7 +719,7 @@ def _inspect_gguf(path: str, fp: BinaryIO) -> Dict[str, Any]:
 
     alpha_raw = metadata.get("adapter.lora.alpha")
     alpha: Optional[float] = None
-    if alpha_raw is not None:
+    if isinstance(alpha_raw, (int, float)) and not isinstance(alpha_raw, bool):
         alpha = float(alpha_raw)
         if not math.isfinite(alpha):
             raise ValueError(f"Non-finite adapter.lora.alpha: {alpha!r}")
@@ -765,7 +731,9 @@ def _inspect_gguf(path: str, fp: BinaryIO) -> Dict[str, Any]:
     for _ in range(n_tensors):
         name = _read_gguf_str(fp)
         ndim = _read_u32(fp)
-        dims = [_read_u64(fp) for _ in range(ndim)]
+        if ndim > _MAX_GGUF_NDIM:
+            raise ValueError(f"Unreasonable GGUF tensor ndim={ndim} for {name!r}")
+        dims = list(struct.unpack(f"<{ndim}Q", _read_exact(fp, ndim * 8))) if ndim > 0 else []
         ttype = _read_u32(fp)
         offset = _read_u64(fp)
 
@@ -2380,7 +2348,7 @@ def _download_file_streaming(url: str, dest_path: str) -> int:
                 fp.write(chunk)
                 total += len(chunk)
         os.replace(tmp_path, dest_path)
-    except Exception:
+    except BaseException:
         if os.path.exists(tmp_path):
             try:
                 os.remove(tmp_path)
@@ -2871,44 +2839,24 @@ def format_build_super_lora_text(result: Dict[str, Any]) -> str:
         )
     telemetry = result.get("telemetry") or {}
     telemetry_parts: List[str] = []
-    if telemetry.get("norm_clamped_tensors") is not None:
-        telemetry_parts.append(f"norm_clamped_tensors={telemetry['norm_clamped_tensors']}")
-    if telemetry.get("sparse_boosted_tensors") is not None:
-        telemetry_parts.append(f"sparse_boosted_tensors={telemetry['sparse_boosted_tensors']}")
-    if telemetry.get("spectral_energy_retained") is not None:
-        val = telemetry["spectral_energy_retained"]
-        telemetry_parts.append(
-            f"spectral_energy_retained={val:.4f}"
-            if isinstance(val, (int, float))
-            else f"spectral_energy_retained={val}"
-        )
-    if telemetry.get("achieved_vram_mib") is not None:
-        val = telemetry["achieved_vram_mib"]
-        telemetry_parts.append(
-            f"achieved_vram_mib={val:.4f} MiB"
-            if isinstance(val, (int, float))
-            else f"achieved_vram_mib={val}"
-        )
-    if telemetry.get("q8_snr_db") is not None:
-        val = telemetry["q8_snr_db"]
-        telemetry_parts.append(
-            f"q8_snr_db={val:.2f} dB"
-            if isinstance(val, (int, float))
-            else f"q8_snr_db={val}"
-        )
-    if telemetry.get("q8_rel_error") is not None:
-        val = telemetry["q8_rel_error"]
-        telemetry_parts.append(
-            f"q8_rel_error={val:.6f}"
-            if isinstance(val, (int, float))
-            else f"q8_rel_error={val}"
-        )
-    if telemetry.get("q8_refined_tensors") is not None:
-        telemetry_parts.append(f"q8_refined_tensors={telemetry['q8_refined_tensors']}")
-    if telemetry.get("pruned_ranks") is not None:
-        telemetry_parts.append(f"pruned_ranks={telemetry['pruned_ranks']}")
-    if telemetry.get("pruned_tensors") is not None:
-        telemetry_parts.append(f"pruned_tensors={telemetry['pruned_tensors']}")
+    for key, fmt, suffix in (
+        ("norm_clamped_tensors", None, ""),
+        ("sparse_boosted_tensors", None, ""),
+        ("spectral_energy_retained", ".4f", ""),
+        ("achieved_vram_mib", ".4f", " MiB"),
+        ("q8_snr_db", ".2f", " dB"),
+        ("q8_rel_error", ".6f", ""),
+        ("q8_refined_tensors", None, ""),
+        ("pruned_ranks", None, ""),
+        ("pruned_tensors", None, ""),
+    ):
+        val = telemetry.get(key)
+        if val is None:
+            continue
+        if fmt and isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            telemetry_parts.append(f"{key}={val:{fmt}}{suffix}")
+        else:
+            telemetry_parts.append(f"{key}={val}")
     if telemetry_parts:
         lines.append(f"  Merge Telemetry    : {', '.join(telemetry_parts)}")
     lines.append("")
@@ -2934,19 +2882,17 @@ VERIFY_OS_PROFILE_CAPS_MIB: Dict[str, int] = {
 
 def _scan_array_finiteness_and_norm_sq(vals: Sequence[float]) -> Tuple[int, int, float]:
     """Return ``(nan_count, inf_count, sum_of_squares)`` for a flat float sequence."""
-    try:
-        import numpy as np  # type: ignore
-
-        arr = np.asarray(vals, dtype=np.float64)
-        nan_count = int(np.isnan(arr).sum())
-        inf_count = int(np.isinf(arr).sum())
+    if _NP is not None:
+        arr = _NP.asarray(vals, dtype=_NP.float64)
+        nan_count = int(_NP.isnan(arr).sum())
+        inf_count = int(_NP.isinf(arr).sum())
         if nan_count == 0 and inf_count == 0:
-            norm_sq = float(np.dot(arr, arr))
+            norm_sq = float(_NP.dot(arr, arr))
         else:
-            finite = arr[np.isfinite(arr)]
-            norm_sq = float(np.dot(finite, finite)) if finite.size > 0 else 0.0
+            finite = arr[_NP.isfinite(arr)]
+            norm_sq = float(_NP.dot(finite, finite)) if finite.size > 0 else 0.0
         return nan_count, inf_count, norm_sq
-    except Exception:
+    else:
         nan_count = 0
         inf_count = 0
         norm_sq = 0.0
@@ -3028,9 +2974,9 @@ def verify_super_lora(
     if os_profile not in VERIFY_OS_PROFILE_CAPS_MIB:
         valid = ", ".join(VERIFY_OS_PROFILE_CAPS_MIB.keys())
         raise ValueError(f"Unsupported --os-profile {os_profile!r} (expected one of: {valid})")
-    if not math.isfinite(max_norm_spike) or max_norm_spike <= 0.0:
+    if isinstance(max_norm_spike, bool) or not math.isfinite(max_norm_spike) or max_norm_spike <= 0.0:
         raise ValueError(f"--max-norm-spike must be > 0 (got {max_norm_spike!r})")
-    if not math.isfinite(min_snr_db):
+    if isinstance(min_snr_db, bool) or not math.isfinite(min_snr_db):
         raise ValueError(f"--min-snr-db must be finite (got {min_snr_db!r})")
     if not os.path.isfile(merged_path):
         raise FileNotFoundError(f"Merged Super-LoRA GGUF not found: {merged_path}")
@@ -3115,7 +3061,7 @@ def verify_super_lora(
     recorded_q8_snr_db: Optional[float] = None
     for snr_key in ("strata.lora.q8_snr_db", "adapter.lora.q8_snr_db", "q8_snr_db"):
         raw_snr = metadata.get(snr_key)
-        if isinstance(raw_snr, (int, float)) and math.isfinite(float(raw_snr)):
+        if isinstance(raw_snr, (int, float)) and not isinstance(raw_snr, bool) and math.isfinite(float(raw_snr)):
             recorded_q8_snr_db = float(raw_snr)
             break
 

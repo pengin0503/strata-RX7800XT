@@ -266,6 +266,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
                 std::fprintf(stderr, "strata verify: commit graph %.3f ms GPU on average over %lld commits\n", ct.ms / (double) ct.n,
                              (long long) ct.n);
         }
+        if (commit_exec_ == nullptr) { err = "verify: commit graph not captured"; return false; }
         if (ct.on) cudaEventRecord(ct.b, cs_);
         const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
         if (ct.on) { cudaEventRecord(ct.e, cs_); ct.pending = true; }

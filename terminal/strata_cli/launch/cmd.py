@@ -32,6 +32,7 @@ examples:
 
 
 PICTURE_WORDS = S.PICTURE_WORDS
+_RE_POOL_CORES = re.compile(r"\d+(-\d+(:\d+)?)?(,\d+(-\d+(:\d+)?)?)*")
 
 
 def _choice(label: str, options: tuple[str, ...]):
@@ -298,22 +299,10 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         if found:
             raise ValueError(folders.words(found))                  # one plain line and a next step, before anything is written (B05)
         s.data_dir = a.data_dir
-    if a.context:
-        s.context = a.context
-    if a.kv:
-        s.kv = a.kv
-    if a.vision:
-        s.vision = a.vision
-    if a.parallel:
-        s.parallel = a.parallel
-    if a.mtp:
-        s.mtp = a.mtp
-    if a.drafting:
-        s.drafting = a.drafting
-    if a.draft_vocab:
-        s.draft_vocab = a.draft_vocab
-    if getattr(a, "split_engine", None):
-        s.split_engine = a.split_engine
+    for key in ("context", "kv", "vision", "parallel", "mtp", "drafting", "draft_vocab", "split_engine"):
+        val = getattr(a, key, None)
+        if val:
+            setattr(s, key, val)
     if a.gpu and getattr(a, "gpu_roles", None):
         raise ValueError("Use --gpu (which cards) or --gpu-roles (a role for each card), not both.")
     if a.gpu:
@@ -385,7 +374,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
                                     "Take the flag away for the default speed."))
     if a.pool_cores:
         text = a.pool_cores.replace(" ", "")
-        if not re.fullmatch(r"\d+(-\d+(:\d+)?)?(,\d+(-\d+(:\d+)?)?)*", text):
+        if not _RE_POOL_CORES.fullmatch(text):
             notices.append(S.Notice("warn", f"'{a.pool_cores}' is not a list of logical processor numbers, so --pool-cores is left out.",
                                     "Write it like 2,4,6,8 or 2-14:2. The CPU workers keep their default placement."))
         else:
@@ -514,12 +503,6 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
     vram = comp.main_vram_gb or None
     notices += S.check_parallel(s, vram_gb=vram, ram_gb=comp.ram_gb, vendor=comp.engine_vendor)
     return s, notices
-
-
-def _host_platform() -> tuple[str, str]:
-    """(sys.platform, sysinfo.machine()) of this computer, in one place the tests can replace."""
-    from strata_control import sysinfo
-    return sys.platform, sysinfo.machine()
 
 
 def roles_line(s: S.LaunchSettings, catalog) -> str | None:
@@ -733,13 +716,13 @@ def _move_data_choice(a: argparse.Namespace, s: S.LaunchSettings, catalog, machi
     if a.yes or machine or a.plan:
         return False
     from strata_cli.launch import library
+    new = Path(a.data_dir).expanduser()
     try:
-        gb = library.movable_library(catalog.data_dir(), Path(a.data_dir).expanduser())
+        gb = library.movable_library(catalog.data_dir(), new)
     except Exception:                                        # noqa: BLE001 - no answer to "where are my models": nothing to ask about
         return False
     if gb <= 0:
         return False
-    new = Path(a.data_dir).expanduser()
     if getattr(a, "no_tui", False) or not sys.stdin.isatty():
         # --no-tui and a run without a keyboard never ask (round 8, M): the default that loses nothing, said out loud
         size = f"{gb:.0f} GB" if gb >= 10 else f"{gb:.1f} GB"
@@ -974,8 +957,7 @@ def run_launch(a: argparse.Namespace) -> int:
         interactive = sys.stdin.isatty() and sys.stdout.isatty() and not a.no_tui and not machine and not a.plan
         plain_questions = False
         no_screens_package = None
-        if interactive and _screens_missing():
-            no_screens_package = _screens_missing()
+        if interactive and (no_screens_package := _screens_missing()):
             interactive = False
             _say(f"The screens need a Python package this install does not have yet ({no_screens_package}), so Strata goes on in plain lines. "
                  "Run setup again (START-HERE / ./setup.sh) to get the screens.")
@@ -1256,9 +1238,10 @@ def run_connect(a: argparse.Namespace) -> int:
     if out["env"]:
         _say("")
         _say("Environment:")
+        env_prefix = "  set " if os.name == "nt" else "  "
         for k, v in out["env"].items():
-            _say((f"  {k}={v}" if os.name != "nt" else f"  set {k}={v}") if shown_key or v == key and not key else
-                 (f"  {k}={harness.mask(v, key)}" if os.name != "nt" else f"  set {k}={harness.mask(v, key)}"))
+            val = v if (shown_key or not key) else harness.mask(v, key)
+            _say(f"{env_prefix}{k}={val}")
     if key and not shown_key and (any(key in f["text"] for f in out["files"]) or any(key in str(v) for v in out["env"].values())):
         _say("")
         _say("The key is hidden here; add --show-key to print it.")      # #5948: a masked key copied as it is fails with "invalid API key"

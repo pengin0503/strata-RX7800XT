@@ -50,17 +50,16 @@ inline std::uint32_t chunked_prefill_env_u32(const char* name, std::uint32_t fal
 }
 
 inline std::uint32_t double_ceil_to_u32_sat(double x) noexcept {
-    if (!std::isfinite(x)) return (std::isnan(x) || x <= 0.0) ? 0u : (std::numeric_limits<std::uint32_t>::max)();
+    constexpr std::uint32_t kMaxU32 = (std::numeric_limits<std::uint32_t>::max)();
+    if (!std::isfinite(x)) return (std::isnan(x) || x <= 0.0) ? 0u : kMaxU32;
     if (x <= 0.0) return 0u;
     const double c = std::ceil(x);
-    return (c >= static_cast<double>((std::numeric_limits<std::uint32_t>::max)()))
-               ? (std::numeric_limits<std::uint32_t>::max)()
-               : static_cast<std::uint32_t>(c);
+    return (c >= static_cast<double>(kMaxU32)) ? kMaxU32 : static_cast<std::uint32_t>(c);
 }
 
 inline std::uint32_t saturating_add_u32(std::uint32_t a, std::uint32_t b) noexcept {
-    const std::uint32_t max_v = (std::numeric_limits<std::uint32_t>::max)();
-    return (a > max_v - b) ? max_v : (a + b);
+    constexpr std::uint32_t kMaxU32 = (std::numeric_limits<std::uint32_t>::max)();
+    return (a > kMaxU32 - b) ? kMaxU32 : (a + b);
 }
 
 inline std::uint32_t saturating_sub_u32(std::uint32_t a, std::uint32_t b) noexcept {
@@ -76,8 +75,7 @@ inline bool chunked_prefill_sched_enabled() noexcept {
 inline constexpr std::uint32_t align_token_budget_to_tile(
     std::uint32_t budget,
     std::uint32_t tile = kChunkedPrefillWmmaTile) noexcept {
-    if (budget == 0u) return 0u;
-    if (tile <= 1u) return budget;
+    if (budget == 0u || tile <= 1u) return budget;
     const std::uint32_t aligned = (budget / tile) * tile;
     return (aligned > 0u) ? aligned : budget;
 }
@@ -110,21 +108,11 @@ struct ChunkedPrefillConfig {
     bool align_prefill_chunks_to_tile = false;
     std::uint32_t max_active_requests = 128u;
 
-    static ChunkedPrefillConfig rx7800xt_default() noexcept {
-        ChunkedPrefillConfig cfg;
-        cfg.token_budget = 512u;
-        cfg.tile_alignment = kChunkedPrefillWmmaTile;
-        cfg.min_prefill_chunk = 64u;
-        cfg.vram_cap_mib = kChunkedPrefillRx7800XtDisplayCapMiB;
-        cfg.vram_safety_floor_mib = 512u;
-        cfg.vram_throttle_headroom_mib = 1024u;
-        return cfg;
-    }
+    static ChunkedPrefillConfig rx7800xt_default() noexcept { return ChunkedPrefillConfig{}; }
 
     static ChunkedPrefillConfig dual_gpu_28gib_default() noexcept {
         ChunkedPrefillConfig cfg;
         cfg.token_budget = 2048u;
-        cfg.tile_alignment = kChunkedPrefillWmmaTile;
         cfg.min_prefill_chunk = 128u;
         cfg.vram_cap_mib = kChunkedPrefillDualGpuCapMiB;
         cfg.vram_safety_floor_mib = 1024u;
@@ -321,34 +309,32 @@ public:
             resume_preempted_requests(effective_vram_used, headroom);
         }
 
-        std::vector<RequestState*> decode_candidates;
-        std::vector<RequestState*> prefill_candidates;
-        decode_candidates.reserve(requests_.size());
-        prefill_candidates.reserve(requests_.size());
+        decode_candidates_.clear();
+        prefill_candidates_.clear();
 
         for (auto& kv : requests_) {
             RequestState& st = kv.second;
             if (st.phase == RequestPhase::RunningDecode && st.remaining_decode_tokens() > 0u) {
-                decode_candidates.push_back(&st);
+                decode_candidates_.push_back(&st);
             } else if ((st.phase == RequestPhase::RunningPrefill || st.phase == RequestPhase::WaitingPrefill) &&
                        st.remaining_prefill_tokens() > 0u) {
-                prefill_candidates.push_back(&st);
+                prefill_candidates_.push_back(&st);
             }
         }
 
-        auto by_prio_fcfs = [](const RequestState* a, const RequestState* b) {
+        auto by_prio_fcfs = [](const RequestState* a, const RequestState* b) noexcept {
             return (a->priority != b->priority) ? (a->priority > b->priority) : (a->arrival_seq < b->arrival_seq);
         };
-        std::sort(decode_candidates.begin(), decode_candidates.end(), by_prio_fcfs);
-        std::sort(prefill_candidates.begin(), prefill_candidates.end(),
-                  [&](const RequestState* a, const RequestState* b) {
+        std::sort(decode_candidates_.begin(), decode_candidates_.end(), by_prio_fcfs);
+        std::sort(prefill_candidates_.begin(), prefill_candidates_.end(),
+                  [&](const RequestState* a, const RequestState* b) noexcept {
                       const bool a_run = (a->phase == RequestPhase::RunningPrefill);
                       const bool b_run = (b->phase == RequestPhase::RunningPrefill);
                       return (a_run != b_run) ? a_run : by_prio_fcfs(a, b);
                   });
 
         if (cfg_.token_budget == 0u) {
-            plan.decode_stalled = !decode_candidates.empty();
+            plan.decode_stalled = !decode_candidates_.empty();
             plan.estimated_vram_after_mib = effective_vram_used;
             if (plan.vram_throttled) ++stats_.total_vram_throttled_steps;
             return plan;
@@ -375,22 +361,24 @@ public:
         }
 
         std::uint32_t prefill_reserve = 0u;
-        if (!prefill_candidates.empty() && prefill_vram_token_cap > 0u && cfg_.max_prefill_starvation_steps > 0u) {
+        if (!prefill_candidates_.empty() && prefill_vram_token_cap > 0u && cfg_.max_prefill_starvation_steps > 0u) {
             std::uint32_t max_starved = 0u;
             std::uint32_t starved_rem = 0u;
-            for (const RequestState* st : prefill_candidates) {
-                if (st->starved_steps >= cfg_.max_prefill_starvation_steps && st->starved_steps >= max_starved) {
+            for (const RequestState* st : prefill_candidates_) {
+                if (st->starved_steps >= cfg_.max_prefill_starvation_steps && st->starved_steps > max_starved) {
                     max_starved = st->starved_steps;
                     starved_rem = st->remaining_prefill_tokens();
                 }
             }
             if (max_starved >= cfg_.max_prefill_starvation_steps && starved_rem > 0u) {
                 std::uint64_t total_decode_demand = 0u;
-                for (const RequestState* st : decode_candidates) {
-                    total_decode_demand += static_cast<std::uint64_t>(st->decode_step_tokens());
+                for (const RequestState* st : decode_candidates_) {
+                    total_decode_demand = sota_common::saturating_add_u64(
+                        total_decode_demand, static_cast<std::uint64_t>(st->decode_step_tokens()));
                 }
                 const std::uint32_t target_quantum = std::min({cfg_.min_prefill_chunk, prefill_vram_token_cap, starved_rem});
-                if (total_decode_demand + static_cast<std::uint64_t>(target_quantum) > static_cast<std::uint64_t>(remaining_budget)) {
+                if (sota_common::saturating_add_u64(total_decode_demand, static_cast<std::uint64_t>(target_quantum)) >
+                    static_cast<std::uint64_t>(remaining_budget)) {
                     prefill_reserve = target_quantum;
                     plan.anti_starvation_triggered = (prefill_reserve > 0u);
                     if (plan.anti_starvation_triggered) ++stats_.total_anti_starvation_grants;
@@ -401,7 +389,7 @@ public:
         std::uint32_t decode_budget = detail::saturating_sub_u32(remaining_budget, prefill_reserve);
         double est_vram_added_mib = 0.0;
 
-        for (RequestState* st : decode_candidates) {
+        for (RequestState* st : decode_candidates_) {
             const std::uint32_t req_tokens = st->decode_step_tokens();
             const double req_kv_mib = estimate_kv_mib(req_tokens);
             const std::uint32_t projected_vram = detail::saturating_add_u32(
@@ -423,10 +411,10 @@ public:
             }
         }
 
-        if (plan.anti_starvation_triggered && prefill_candidates.size() > 1u) {
+        if (plan.anti_starvation_triggered && prefill_candidates_.size() > 1u) {
             const std::uint32_t thresh = cfg_.max_prefill_starvation_steps;
-            std::stable_sort(prefill_candidates.begin(), prefill_candidates.end(),
-                             [thresh](const RequestState* a, const RequestState* b) {
+            std::stable_sort(prefill_candidates_.begin(), prefill_candidates_.end(),
+                             [thresh](const RequestState* a, const RequestState* b) noexcept {
                                  const bool a_s = (a->starved_steps >= thresh);
                                  const bool b_s = (b->starved_steps >= thresh);
                                  if (a_s != b_s) return a_s;
@@ -435,7 +423,7 @@ public:
         }
         std::uint32_t prefill_budget = std::min(remaining_budget, prefill_vram_token_cap);
 
-        for (RequestState* st : prefill_candidates) {
+        for (RequestState* st : prefill_candidates_) {
             if (prefill_budget == 0u) break;
             const std::uint32_t rem_prompt = st->remaining_prefill_tokens();
             if (rem_prompt == 0u) continue;
@@ -495,15 +483,14 @@ public:
         stats_.total_decode_tokens += plan.decode_tokens_scheduled;
         stats_.total_prefill_tokens += plan.prefill_tokens_scheduled;
 
-        std::unordered_map<std::uint64_t, bool> scheduled_prefill_ids;
-        scheduled_prefill_ids.reserve(plan.prefill_slices.size());
+        scheduled_prefill_ids_.clear();
 
         for (const ScheduledSlice& slice : plan.prefill_slices) {
             auto it = requests_.find(slice.request_id);
             if (it == requests_.end()) continue;
             RequestState& st = it->second;
             if (st.phase == RequestPhase::Cancelled || st.phase == RequestPhase::Completed) continue;
-            scheduled_prefill_ids[st.request_id] = true;
+            scheduled_prefill_ids_.push_back(st.request_id);
             st.prefill_done = std::min(st.effective_prompt_tokens,
                                        detail::saturating_add_u32(st.prefill_done, slice.num_tokens));
             st.starved_steps = 0u;
@@ -538,12 +525,19 @@ public:
         }
 
         if (!plan.vram_throttled) {
+            if (scheduled_prefill_ids_.size() > 8u) {
+                std::sort(scheduled_prefill_ids_.begin(), scheduled_prefill_ids_.end());
+            }
             for (auto& kv : requests_) {
                 RequestState& st = kv.second;
                 if ((st.phase == RequestPhase::WaitingPrefill || st.phase == RequestPhase::RunningPrefill) &&
-                    st.remaining_prefill_tokens() > 0u &&
-                    scheduled_prefill_ids.find(st.request_id) == scheduled_prefill_ids.end()) {
-                    st.starved_steps = detail::saturating_add_u32(st.starved_steps, 1u);
+                    st.remaining_prefill_tokens() > 0u) {
+                    const bool was_scheduled = (scheduled_prefill_ids_.size() > 8u)
+                        ? std::binary_search(scheduled_prefill_ids_.begin(), scheduled_prefill_ids_.end(), st.request_id)
+                        : (std::find(scheduled_prefill_ids_.begin(), scheduled_prefill_ids_.end(), st.request_id) != scheduled_prefill_ids_.end());
+                    if (!was_scheduled) {
+                        st.starved_steps = detail::saturating_add_u32(st.starved_steps, 1u);
+                    }
                 }
             }
         }
@@ -561,17 +555,17 @@ public:
     }
 
     std::size_t active_decode_count() const noexcept {
-        return count_phases([](RequestPhase p) { return p == RequestPhase::RunningDecode; });
+        return count_phases([](RequestPhase p) noexcept { return p == RequestPhase::RunningDecode; });
     }
 
     std::size_t pending_prefill_count() const noexcept {
-        return count_phases([](RequestPhase p) {
+        return count_phases([](RequestPhase p) noexcept {
             return p == RequestPhase::WaitingPrefill || p == RequestPhase::RunningPrefill;
         });
     }
 
     std::size_t preempted_count() const noexcept {
-        return count_phases([](RequestPhase p) { return p == RequestPhase::Preempted; });
+        return count_phases([](RequestPhase p) noexcept { return p == RequestPhase::Preempted; });
     }
 
     std::uint32_t total_tracked_kv_vram_mib() const noexcept {
@@ -615,7 +609,7 @@ private:
     }
 
     std::size_t non_terminal_count() const noexcept {
-        return count_phases([](RequestPhase p) {
+        return count_phases([](RequestPhase p) noexcept {
             return p != RequestPhase::Completed && p != RequestPhase::Cancelled;
         });
     }
@@ -628,8 +622,9 @@ private:
         if (cfg_.kv_mib_per_token <= 0.0 || num_tokens == 0u) return;
         st.kv_vram_frac_mib += estimate_kv_mib(num_tokens);
         const double rounded = std::floor(st.kv_vram_frac_mib + 1e-9);
-        if (rounded >= static_cast<double>((std::numeric_limits<std::uint32_t>::max)())) {
-            st.kv_vram_mib = (std::numeric_limits<std::uint32_t>::max)();
+        constexpr std::uint32_t kMaxU32 = (std::numeric_limits<std::uint32_t>::max)();
+        if (rounded >= static_cast<double>(kMaxU32)) {
+            st.kv_vram_mib = kMaxU32;
         } else if (rounded > 0.0) {
             st.kv_vram_mib = static_cast<std::uint32_t>(rounded);
         }
@@ -646,24 +641,23 @@ private:
     void preempt_for_headroom(std::uint32_t& effective_vram_used,
                               std::uint32_t& headroom,
                               StepPlan& plan) {
-        std::vector<RequestState*> victims;
-        victims.reserve(requests_.size());
+        scratch_ptrs_.clear();
         for (auto& kv : requests_) {
             RequestState& st = kv.second;
             if ((st.phase == RequestPhase::RunningPrefill || st.phase == RequestPhase::RunningDecode) &&
                 st.kv_vram_mib > 0u) {
-                victims.push_back(&st);
+                scratch_ptrs_.push_back(&st);
             }
         }
-        std::sort(victims.begin(), victims.end(),
-                  [](const RequestState* a, const RequestState* b) {
+        std::sort(scratch_ptrs_.begin(), scratch_ptrs_.end(),
+                  [](const RequestState* a, const RequestState* b) noexcept {
                       if (a->priority != b->priority) return a->priority < b->priority;
                       const bool a_p = (a->phase == RequestPhase::RunningPrefill);
                       const bool b_p = (b->phase == RequestPhase::RunningPrefill);
                       return (a_p != b_p) ? a_p : (a->arrival_seq > b->arrival_seq);
                   });
 
-        for (RequestState* victim : victims) {
+        for (RequestState* victim : scratch_ptrs_) {
             if (headroom >= cfg_.vram_safety_floor_mib) break;
             const std::uint32_t reclaimed = victim->kv_vram_mib;
             const PreemptionMode mode = cfg_.default_preemption_mode;
@@ -689,18 +683,22 @@ private:
     }
 
     void resume_preempted_requests(std::uint32_t& effective_vram_used, std::uint32_t& headroom) {
-        std::vector<RequestState*> preempted;
+        scratch_ptrs_.clear();
         for (auto& kv : requests_) {
-            if (kv.second.phase == RequestPhase::Preempted) preempted.push_back(&kv.second);
+            if (kv.second.phase == RequestPhase::Preempted) scratch_ptrs_.push_back(&kv.second);
         }
-        if (preempted.empty()) return;
-        std::sort(preempted.begin(), preempted.end(),
-                  [](const RequestState* a, const RequestState* b) {
+        if (scratch_ptrs_.empty()) return;
+        std::sort(scratch_ptrs_.begin(), scratch_ptrs_.end(),
+                  [](const RequestState* a, const RequestState* b) noexcept {
                       return (a->priority != b->priority) ? (a->priority > b->priority)
                                                           : (a->arrival_seq < b->arrival_seq);
                   });
 
-        for (RequestState* st : preempted) {
+        for (RequestState* st : scratch_ptrs_) {
+            if (st->prefill_done >= st->effective_prompt_tokens && st->remaining_decode_tokens() == 0u) {
+                complete_request_internal(*st);
+                continue;
+            }
             const std::uint32_t restore_mib = st->host_ram_kv_mib;
             const std::uint32_t avail_above_floor = detail::saturating_sub_u32(headroom, cfg_.vram_safety_floor_mib);
             if (restore_mib > avail_above_floor) continue;
@@ -711,7 +709,7 @@ private:
             headroom = detail::saturating_sub_u32(cfg_.vram_cap_mib, effective_vram_used);
 
             if (st->prefill_done >= st->effective_prompt_tokens) {
-                st->phase = (st->remaining_decode_tokens() > 0u) ? RequestPhase::RunningDecode : RequestPhase::Completed;
+                st->phase = RequestPhase::RunningDecode;
             } else {
                 st->phase = (st->prefill_done > 0u) ? RequestPhase::RunningPrefill : RequestPhase::WaitingPrefill;
             }
@@ -724,6 +722,10 @@ private:
     std::uint64_t next_arrival_seq_ = 0u;
     std::uint64_t step_counter_ = 0u;
     std::unordered_map<std::uint64_t, RequestState> requests_;
+    std::vector<RequestState*> decode_candidates_;
+    std::vector<RequestState*> prefill_candidates_;
+    std::vector<RequestState*> scratch_ptrs_;
+    std::vector<std::uint64_t> scheduled_prefill_ids_;
 };
 
 }  // namespace strata::core

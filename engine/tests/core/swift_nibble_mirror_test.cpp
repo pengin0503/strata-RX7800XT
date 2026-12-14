@@ -91,6 +91,9 @@ int main() {
         CHECK(!m::plan_budget(0, nullptr, "0", nullptr, nullptr).ok);
         CHECK(!m::plan_budget(0, nullptr, "96", "300", nullptr).ok);
         CHECK(!m::plan_budget(0, nullptr, "96", nullptr, "999").ok);
+        // 15360 MiB display-active VRAM cap boundary
+        CHECK(m::plan_budget(0, nullptr, "15360", nullptr, nullptr).ok);
+        CHECK(!m::plan_budget(0, nullptr, "15361", nullptr, nullptr).ok);
     }
 
     // MirrorHeader & resolve_slot checks (including 256-byte slot alignment and magic guard)
@@ -111,8 +114,36 @@ int main() {
         CHECK(m::resolve_slot(base, 0, bad_magic) == nullptr && !bad_magic);
         CHECK(m::resolve_slot(base, 256, bad_magic) == nullptr && !bad_magic);
         CHECK(m::resolve_slot(base, -1, bad_magic) == nullptr && !bad_magic);
+        // Misaligned mirror pointer must be rejected via invalid_magic (prevents UBSan/device alignment fault)
+        CHECK(m::resolve_slot(base + 1, 7, bad_magic) == nullptr && bad_magic);
         hdr.magic ^= 1u;
         CHECK(m::resolve_slot(base, 7, bad_magic) == nullptr && bad_magic);
+    }
+
+    // Exhaustive SWAR negation bit-exactness check (matches iq3_swar_neg in iq_kernels_split.cuh)
+    {
+        auto swar_neg = [](uint32_t g, uint32_t nib) -> uint32_t {
+            const uint32_t b = ((nib & 0x0Fu) * 0x00204081u) & 0x01010101u;
+            const uint32_t m = (b << 8) - b;
+            return (g ^ m) + b;
+        };
+        const uint8_t mags[] = {1, 3, 4, 12, 15, 20, 52, 62};
+        for (uint32_t nib = 0; nib < 16u; ++nib) {
+            for (uint8_t b0 : mags) {
+                for (uint8_t b1 : mags) {
+                    const uint32_t g = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 8) |
+                                       (static_cast<uint32_t>(b0) << 16) | (static_cast<uint32_t>(b1) << 24);
+                    const uint32_t got = swar_neg(g, nib);
+                    uint32_t exp = 0;
+                    for (unsigned i = 0; i < 4; ++i) {
+                        const uint8_t byte = static_cast<uint8_t>((g >> (8 * i)) & 0xFFu);
+                        const uint8_t neg = ((nib >> i) & 1u) ? static_cast<uint8_t>(-static_cast<int>(byte)) : byte;
+                        exp |= static_cast<uint32_t>(neg) << (8 * i);
+                    }
+                    CHECK(got == exp);
+                }
+            }
+        }
     }
 
     for (uint32_t w = 0; w < 65536; ++w) {
@@ -148,6 +179,16 @@ int main() {
     CHECK(!m::selected(5, true) && !m::selected(2, false));
     m::clear_all();
     CHECK(!m::selected(2, true) && !m::selected(9, true));
+
+    // init_header must clamp oversized expert lists to kExperts without writing past slot_of capacity.
+    {
+        std::vector<int> oversize(static_cast<size_t>(m::kExperts) + 16, 0);
+        for (size_t i = 0; i < oversize.size(); ++i) oversize[i] = static_cast<int>(i % m::kExperts);
+        m::MirrorHeader oh{};
+        m::init_header(oh, oversize);
+        CHECK(oh.capacity == static_cast<uint32_t>(m::kExperts));
+        CHECK(oh.slot_of[0] == 0 && oh.slot_of[m::kExperts - 1] == m::kExperts - 1);
+    }
 
     std::printf("swift_nibble_mirror_test: %d failures\n", failures);
     return failures ? 1 : 0;

@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
+#include <type_traits>
 
 #if defined(__AVX512F__) || defined(__AVX2__) || \
     ((defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)))
@@ -73,37 +74,17 @@ inline void fwht_butterfly_block_scalar(float* v, int block, float scale, const 
         for (int i = 0; i < block; i += len << 1) {
             float* a = v + i;
             float* b = a + len;
-            if (last) {
+            auto stage = [&](auto scale_tag) {
+                constexpr bool kScale = decltype(scale_tag)::value;
                 for (int j = 0; j < len; j += 4) {
-                    const float a0 = a[j + 0], b0 = b[j + 0];
-                    const float a1 = a[j + 1], b1 = b[j + 1];
-                    const float a2 = a[j + 2], b2 = b[j + 2];
-                    const float a3 = a[j + 3], b3 = b[j + 3];
-                    a[j + 0] = (a0 + b0) * scale;
-                    b[j + 0] = (a0 - b0) * scale;
-                    a[j + 1] = (a1 + b1) * scale;
-                    b[j + 1] = (a1 - b1) * scale;
-                    a[j + 2] = (a2 + b2) * scale;
-                    b[j + 2] = (a2 - b2) * scale;
-                    a[j + 3] = (a3 + b3) * scale;
-                    b[j + 3] = (a3 - b3) * scale;
+                    for (int k = 0; k < 4; ++k) {
+                        const float x0 = a[j + k], x1 = b[j + k];
+                        a[j + k] = kScale ? (x0 + x1) * scale : (x0 + x1);
+                        b[j + k] = kScale ? (x0 - x1) * scale : (x0 - x1);
+                    }
                 }
-            } else {
-                for (int j = 0; j < len; j += 4) {
-                    const float a0 = a[j + 0], b0 = b[j + 0];
-                    const float a1 = a[j + 1], b1 = b[j + 1];
-                    const float a2 = a[j + 2], b2 = b[j + 2];
-                    const float a3 = a[j + 3], b3 = b[j + 3];
-                    a[j + 0] = a0 + b0;
-                    b[j + 0] = a0 - b0;
-                    a[j + 1] = a1 + b1;
-                    b[j + 1] = a1 - b1;
-                    a[j + 2] = a2 + b2;
-                    b[j + 2] = a2 - b2;
-                    a[j + 3] = a3 + b3;
-                    b[j + 3] = a3 - b3;
-                }
-            }
+            };
+            if (last) stage(std::true_type{}); else stage(std::false_type{});
         }
     }
 }
@@ -158,41 +139,10 @@ static void fwht_butterfly_block_avx512(float* v, int block, float scale, const 
         return;
     }
 
-    // Fully in-register fast path for head_dim = 128 (8 ZMM registers, zero intermediate spills).
-    if (block == 128) {
-        __m512 r0; STRATA_LOAD_FWHT16(r0, 0);
-        __m512 r1; STRATA_LOAD_FWHT16(r1, 16);
-        __m512 r2; STRATA_LOAD_FWHT16(r2, 32);
-        __m512 r3; STRATA_LOAD_FWHT16(r3, 48);
-        __m512 r4; STRATA_LOAD_FWHT16(r4, 64);
-        __m512 r5; STRATA_LOAD_FWHT16(r5, 80);
-        __m512 r6; STRATA_LOAD_FWHT16(r6, 96);
-        __m512 r7; STRATA_LOAD_FWHT16(r7, 112);
-        // Stage len = 16
-        __m512 a0 = _mm512_add_ps(r0, r1), a1 = _mm512_sub_ps(r0, r1);
-        __m512 a2 = _mm512_add_ps(r2, r3), a3 = _mm512_sub_ps(r2, r3);
-        __m512 a4 = _mm512_add_ps(r4, r5), a5 = _mm512_sub_ps(r4, r5);
-        __m512 a6 = _mm512_add_ps(r6, r7), a7 = _mm512_sub_ps(r6, r7);
-        // Stage len = 32
-        __m512 b0 = _mm512_add_ps(a0, a2), b2 = _mm512_sub_ps(a0, a2);
-        __m512 b1 = _mm512_add_ps(a1, a3), b3 = _mm512_sub_ps(a1, a3);
-        __m512 b4 = _mm512_add_ps(a4, a6), b6 = _mm512_sub_ps(a4, a6);
-        __m512 b5 = _mm512_add_ps(a5, a7), b7 = _mm512_sub_ps(a5, a7);
-        // Stage len = 64 + scale
-        _mm512_storeu_ps(v + 0,   _mm512_mul_ps(_mm512_add_ps(b0, b4), vscale));
-        _mm512_storeu_ps(v + 16,  _mm512_mul_ps(_mm512_add_ps(b1, b5), vscale));
-        _mm512_storeu_ps(v + 32,  _mm512_mul_ps(_mm512_add_ps(b2, b6), vscale));
-        _mm512_storeu_ps(v + 48,  _mm512_mul_ps(_mm512_add_ps(b3, b7), vscale));
-        _mm512_storeu_ps(v + 64,  _mm512_mul_ps(_mm512_sub_ps(b0, b4), vscale));
-        _mm512_storeu_ps(v + 80,  _mm512_mul_ps(_mm512_sub_ps(b1, b5), vscale));
-        _mm512_storeu_ps(v + 96,  _mm512_mul_ps(_mm512_sub_ps(b2, b6), vscale));
-        _mm512_storeu_ps(v + 112, _mm512_mul_ps(_mm512_sub_ps(b3, b7), vscale));
-        return;
-    }
-
-    // Specialized in-register 128-wide halves + fused stage 128 for head_dim = 256.
-    if (block == 256) {
-        for (int half = 0; half < 256; half += 128) {
+    // In-register 128-wide butterfly (8 ZMM registers, zero intermediate spills) for head_dim = 128 and 256.
+    if (block == 128 || block == 256) {
+        const bool scale128 = (block == 128);
+        for (int half = 0; half < block; half += 128) {
             __m512 r0; STRATA_LOAD_FWHT16(r0, half + 0);
             __m512 r1; STRATA_LOAD_FWHT16(r1, half + 16);
             __m512 r2; STRATA_LOAD_FWHT16(r2, half + 32);
@@ -209,20 +159,20 @@ static void fwht_butterfly_block_avx512(float* v, int block, float scale, const 
             __m512 b1 = _mm512_add_ps(a1, a3), b3 = _mm512_sub_ps(a1, a3);
             __m512 b4 = _mm512_add_ps(a4, a6), b6 = _mm512_sub_ps(a4, a6);
             __m512 b5 = _mm512_add_ps(a5, a7), b7 = _mm512_sub_ps(a5, a7);
-            _mm512_storeu_ps(v + half + 0,   _mm512_add_ps(b0, b4));
-            _mm512_storeu_ps(v + half + 16,  _mm512_add_ps(b1, b5));
-            _mm512_storeu_ps(v + half + 32,  _mm512_add_ps(b2, b6));
-            _mm512_storeu_ps(v + half + 48,  _mm512_add_ps(b3, b7));
-            _mm512_storeu_ps(v + half + 64,  _mm512_sub_ps(b0, b4));
-            _mm512_storeu_ps(v + half + 80,  _mm512_sub_ps(b1, b5));
-            _mm512_storeu_ps(v + half + 96,  _mm512_sub_ps(b2, b6));
-            _mm512_storeu_ps(v + half + 112, _mm512_sub_ps(b3, b7));
+#define STRATA_ST512(off, val) _mm512_storeu_ps(v + half + (off), scale128 ? _mm512_mul_ps((val), vscale) : (val))
+            STRATA_ST512(0,  _mm512_add_ps(b0, b4)); STRATA_ST512(16,  _mm512_add_ps(b1, b5));
+            STRATA_ST512(32, _mm512_add_ps(b2, b6)); STRATA_ST512(48,  _mm512_add_ps(b3, b7));
+            STRATA_ST512(64, _mm512_sub_ps(b0, b4)); STRATA_ST512(80,  _mm512_sub_ps(b1, b5));
+            STRATA_ST512(96, _mm512_sub_ps(b2, b6)); STRATA_ST512(112, _mm512_sub_ps(b3, b7));
+#undef STRATA_ST512
         }
-        for (int j = 0; j < 128; j += 16) {
-            const __m512 x0 = _mm512_loadu_ps(v + j);
-            const __m512 x1 = _mm512_loadu_ps(v + 128 + j);
-            _mm512_storeu_ps(v + j,       _mm512_mul_ps(_mm512_add_ps(x0, x1), vscale));
-            _mm512_storeu_ps(v + 128 + j, _mm512_mul_ps(_mm512_sub_ps(x0, x1), vscale));
+        if (block == 256) {
+            for (int j = 0; j < 128; j += 16) {
+                const __m512 x0 = _mm512_loadu_ps(v + j);
+                const __m512 x1 = _mm512_loadu_ps(v + 128 + j);
+                _mm512_storeu_ps(v + j,       _mm512_mul_ps(_mm512_add_ps(x0, x1), vscale));
+                _mm512_storeu_ps(v + 128 + j, _mm512_mul_ps(_mm512_sub_ps(x0, x1), vscale));
+            }
         }
         return;
     }
@@ -283,40 +233,9 @@ static void fwht_butterfly_block_avx2(float* v, int block, float scale, const fl
         (dst) = _mm256_blend_ps(_mm256_add_ps(_x, _sw), _mm256_sub_ps(_sw, _x), 0xF0); \
     } while (0)
 
-    // Fully in-register fast path for head_dim = 64 (8 YMM registers, zero intermediate spills).
-    if (block == 64) {
-        __m256 r0; STRATA_LOAD_FWHT8(r0, 0);
-        __m256 r1; STRATA_LOAD_FWHT8(r1, 8);
-        __m256 r2; STRATA_LOAD_FWHT8(r2, 16);
-        __m256 r3; STRATA_LOAD_FWHT8(r3, 24);
-        __m256 r4; STRATA_LOAD_FWHT8(r4, 32);
-        __m256 r5; STRATA_LOAD_FWHT8(r5, 40);
-        __m256 r6; STRATA_LOAD_FWHT8(r6, 48);
-        __m256 r7; STRATA_LOAD_FWHT8(r7, 56);
-        // Stage len = 8
-        __m256 a0 = _mm256_add_ps(r0, r1), a1 = _mm256_sub_ps(r0, r1);
-        __m256 a2 = _mm256_add_ps(r2, r3), a3 = _mm256_sub_ps(r2, r3);
-        __m256 a4 = _mm256_add_ps(r4, r5), a5 = _mm256_sub_ps(r4, r5);
-        __m256 a6 = _mm256_add_ps(r6, r7), a7 = _mm256_sub_ps(r6, r7);
-        // Stage len = 16
-        __m256 b0 = _mm256_add_ps(a0, a2), b2 = _mm256_sub_ps(a0, a2);
-        __m256 b1 = _mm256_add_ps(a1, a3), b3 = _mm256_sub_ps(a1, a3);
-        __m256 b4 = _mm256_add_ps(a4, a6), b6 = _mm256_sub_ps(a4, a6);
-        __m256 b5 = _mm256_add_ps(a5, a7), b7 = _mm256_sub_ps(a5, a7);
-        // Stage len = 32 + scale
-        _mm256_storeu_ps(v + 0,  _mm256_mul_ps(_mm256_add_ps(b0, b4), vscale));
-        _mm256_storeu_ps(v + 8,  _mm256_mul_ps(_mm256_add_ps(b1, b5), vscale));
-        _mm256_storeu_ps(v + 16, _mm256_mul_ps(_mm256_add_ps(b2, b6), vscale));
-        _mm256_storeu_ps(v + 24, _mm256_mul_ps(_mm256_add_ps(b3, b7), vscale));
-        _mm256_storeu_ps(v + 32, _mm256_mul_ps(_mm256_sub_ps(b0, b4), vscale));
-        _mm256_storeu_ps(v + 40, _mm256_mul_ps(_mm256_sub_ps(b1, b5), vscale));
-        _mm256_storeu_ps(v + 48, _mm256_mul_ps(_mm256_sub_ps(b2, b6), vscale));
-        _mm256_storeu_ps(v + 56, _mm256_mul_ps(_mm256_sub_ps(b3, b7), vscale));
-        return;
-    }
-
-    // Specialized 64-wide in-register sub-blocks for head_dim = 128 and 256.
-    if (block == 128 || block == 256) {
+    // Specialized 64-wide in-register sub-blocks (8 YMM registers) for head_dim = 64, 128, 256.
+    if (block == 64 || block == 128 || block == 256) {
+        const bool scale64 = (block == 64);
         for (int base = 0; base < block; base += 64) {
             __m256 r0; STRATA_LOAD_FWHT8(r0, base + 0);
             __m256 r1; STRATA_LOAD_FWHT8(r1, base + 8);
@@ -334,15 +253,14 @@ static void fwht_butterfly_block_avx2(float* v, int block, float scale, const fl
             __m256 b1 = _mm256_add_ps(a1, a3), b3 = _mm256_sub_ps(a1, a3);
             __m256 b4 = _mm256_add_ps(a4, a6), b6 = _mm256_sub_ps(a4, a6);
             __m256 b5 = _mm256_add_ps(a5, a7), b7 = _mm256_sub_ps(a5, a7);
-            _mm256_storeu_ps(v + base + 0,  _mm256_add_ps(b0, b4));
-            _mm256_storeu_ps(v + base + 8,  _mm256_add_ps(b1, b5));
-            _mm256_storeu_ps(v + base + 16, _mm256_add_ps(b2, b6));
-            _mm256_storeu_ps(v + base + 24, _mm256_add_ps(b3, b7));
-            _mm256_storeu_ps(v + base + 32, _mm256_sub_ps(b0, b4));
-            _mm256_storeu_ps(v + base + 40, _mm256_sub_ps(b1, b5));
-            _mm256_storeu_ps(v + base + 48, _mm256_sub_ps(b2, b6));
-            _mm256_storeu_ps(v + base + 56, _mm256_sub_ps(b3, b7));
+#define STRATA_ST256(off, val) _mm256_storeu_ps(v + base + (off), scale64 ? _mm256_mul_ps((val), vscale) : (val))
+            STRATA_ST256(0,  _mm256_add_ps(b0, b4)); STRATA_ST256(8,  _mm256_add_ps(b1, b5));
+            STRATA_ST256(16, _mm256_add_ps(b2, b6)); STRATA_ST256(24, _mm256_add_ps(b3, b7));
+            STRATA_ST256(32, _mm256_sub_ps(b0, b4)); STRATA_ST256(40, _mm256_sub_ps(b1, b5));
+            STRATA_ST256(48, _mm256_sub_ps(b2, b6)); STRATA_ST256(56, _mm256_sub_ps(b3, b7));
+#undef STRATA_ST256
         }
+        if (block == 64) return;
         if (block == 128) {
             for (int j = 0; j < 64; j += 8) {
                 const __m256 x0 = _mm256_loadu_ps(v + j);
@@ -351,21 +269,20 @@ static void fwht_butterfly_block_avx2(float* v, int block, float scale, const fl
                 _mm256_storeu_ps(v + 64 + j, _mm256_mul_ps(_mm256_sub_ps(x0, x1), vscale));
             }
         } else {
-            // Stage len = 64
-            for (int i = 0; i < 256; i += 128) {
-                for (int j = 0; j < 64; j += 8) {
-                    const __m256 x0 = _mm256_loadu_ps(v + i + j);
-                    const __m256 x1 = _mm256_loadu_ps(v + i + 64 + j);
-                    _mm256_storeu_ps(v + i + j,      _mm256_add_ps(x0, x1));
-                    _mm256_storeu_ps(v + i + 64 + j, _mm256_sub_ps(x0, x1));
-                }
-            }
-            // Stage len = 128 + scale
-            for (int j = 0; j < 128; j += 8) {
+            // Fused radix-4 stages len = 64 and len = 128 + scale (halves L1 traffic).
+            for (int j = 0; j < 64; j += 8) {
                 const __m256 x0 = _mm256_loadu_ps(v + j);
-                const __m256 x1 = _mm256_loadu_ps(v + 128 + j);
-                _mm256_storeu_ps(v + j,       _mm256_mul_ps(_mm256_add_ps(x0, x1), vscale));
-                _mm256_storeu_ps(v + 128 + j, _mm256_mul_ps(_mm256_sub_ps(x0, x1), vscale));
+                const __m256 x1 = _mm256_loadu_ps(v + 64 + j);
+                const __m256 x2 = _mm256_loadu_ps(v + 128 + j);
+                const __m256 x3 = _mm256_loadu_ps(v + 192 + j);
+                const __m256 a0 = _mm256_add_ps(x0, x1);
+                const __m256 a1 = _mm256_sub_ps(x0, x1);
+                const __m256 a2 = _mm256_add_ps(x2, x3);
+                const __m256 a3 = _mm256_sub_ps(x2, x3);
+                _mm256_storeu_ps(v + j,       _mm256_mul_ps(_mm256_add_ps(a0, a2), vscale));
+                _mm256_storeu_ps(v + 64 + j,  _mm256_mul_ps(_mm256_add_ps(a1, a3), vscale));
+                _mm256_storeu_ps(v + 128 + j, _mm256_mul_ps(_mm256_sub_ps(a0, a2), vscale));
+                _mm256_storeu_ps(v + 192 + j, _mm256_mul_ps(_mm256_sub_ps(a1, a3), vscale));
             }
         }
         return;

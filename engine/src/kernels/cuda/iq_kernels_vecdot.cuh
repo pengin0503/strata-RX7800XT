@@ -55,7 +55,7 @@ __device__ __forceinline__ int iq_dp4a(int a, int b, int c) {
 // Branchless 3-op bytewise two's complement for strictly positive IQ3_XXS / IQ3_S grid bytes
 __device__ __forceinline__ int iq_sign_negate_4(uint32_t grid, uint32_t s4) {
     const uint32_t t = ((s4 & 0xFu) * 0x00204081u) & 0x01010101u;
-    return static_cast<int>((grid ^ (t * 0xFFu)) + t);
+    return static_cast<int>((grid ^ ((t << 8) - t)) + t);
 }
 
 __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_t* table) {

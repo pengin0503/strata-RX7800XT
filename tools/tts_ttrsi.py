@@ -167,14 +167,13 @@ def estimate_tokens(text: str) -> int:
     if not text:
         return 0
     # Conservative heuristic that handles both ASCII and CJK reasonably well.
-    ascii_chars = sum(1 for ch in text if ord(ch) < 128)
+    ascii_chars = len(text.encode("ascii", "ignore"))
     non_ascii = len(text) - ascii_chars
     return max(1, (ascii_chars + 3) // 4 + non_ascii)
 
 
 def normalize_for_similarity(text: str) -> str:
-    collapsed = re.sub(r"\s+", " ", text.strip())
-    return collapsed
+    return " ".join(text.split())
 
 
 def text_similarity(a: str, b: str) -> float:
@@ -312,7 +311,7 @@ class OpenAICompatClient:
             headers["Authorization"] = f"Bearer {self.api_key}"
         req = urllib.request.Request(
             self.endpoint,
-            data=json.dumps(payload).encode("utf-8"),
+            data=json.dumps(payload, allow_nan=False).encode("utf-8"),
             headers=headers,
             method="POST",
         )
@@ -325,6 +324,8 @@ class OpenAICompatClient:
             raise RuntimeError(f"HTTP {exc.code} from {self.endpoint}: {body[:500]}") from exc
         except urllib.error.URLError as exc:
             raise RuntimeError(f"Failed to connect to {self.endpoint}: {exc.reason}") from exc
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Invalid JSON response from {self.endpoint}: {exc}") from exc
 
     def chat(
         self,
@@ -334,10 +335,11 @@ class OpenAICompatClient:
         seed: Optional[int] = None,
         stage: str = "generate",
     ) -> Tuple[str, int, int]:
+        safe_temp = float(temperature) if math.isfinite(temperature) else 0.6
         payload: Dict[str, Any] = {
             "model": self.model,
             "messages": messages,
-            "temperature": temperature,
+            "temperature": safe_temp,
             "max_tokens": max(1, int(max_tokens)),
             "stream": False,
         }
@@ -362,14 +364,20 @@ class OpenAICompatClient:
         msg = choices[0].get("message") or {}
         content = (msg.get("content") or "").strip()
 
-        usage = data.get("usage") or {}
-        prompt_tok = usage.get("prompt_tokens")
-        comp_tok = usage.get("completion_tokens")
-        if prompt_tok is None:
-            prompt_tok = sum(estimate_tokens(m.get("content", "")) for m in messages)
-        if comp_tok is None:
-            comp_tok = estimate_tokens(content)
-        return content, int(prompt_tok), int(comp_tok)
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        p_raw = usage.get("prompt_tokens")
+        c_raw = usage.get("completion_tokens")
+        prompt_tok = (
+            int(p_raw)
+            if isinstance(p_raw, (int, float)) and not isinstance(p_raw, bool) and math.isfinite(p_raw) and p_raw >= 0
+            else sum(estimate_tokens(m.get("content", "")) for m in messages)
+        )
+        comp_tok = (
+            int(c_raw)
+            if isinstance(c_raw, (int, float)) and not isinstance(c_raw, bool) and math.isfinite(c_raw) and c_raw >= 0
+            else estimate_tokens(content)
+        )
+        return content, prompt_tok, comp_tok
 
 
 # ---------------------------------------------------------------------------
@@ -384,6 +392,10 @@ DEFAULT_LENSES: Tuple[str, ...] = (
 )
 
 
+_CONTRADICTIONS_RE = re.compile(r"CONTRADICTIONS\s*:\s*(YES|NO)")
+_CONVERGED_RE = re.compile(r"CONVERGED\s*:\s*(YES|NO)")
+
+
 def parse_critique_signals(critique_text: str) -> Tuple[bool, bool]:
     """
     Parse structured signals from critique text:
@@ -392,8 +404,8 @@ def parse_critique_signals(critique_text: str) -> Tuple[bool, bool]:
     Falls back to keyword heuristics if tags are omitted.
     """
     upper = critique_text.upper()
-    m_contra = re.search(r"CONTRADICTIONS\s*:\s*(YES|NO)", upper)
-    m_conv = re.search(r"CONVERGED\s*:\s*(YES|NO)", upper)
+    m_contra = _CONTRADICTIONS_RE.search(upper)
+    m_conv = _CONVERGED_RE.search(upper)
 
     if m_contra:
         contradictions = m_contra.group(1) == "YES"
@@ -479,6 +491,26 @@ class TTRSIOrchestrator:
             )
         return cand, ptok, ctok
 
+    def _build_candidate_parts(
+        self,
+        prompt: str,
+        candidates: List[Candidate],
+        prev_synthesis: Optional[str],
+        prev_label: str,
+        *,
+        include_lens: bool,
+    ) -> List[str]:
+        parts = [f"Task:\n{prompt}\n"]
+        if prev_synthesis is not None:
+            parts.append(f"{prev_label}:\n{prev_synthesis}\n")
+        for c in candidates:
+            header = f"=== Candidate {c.candidate_id} ({c.lens}) ===" if include_lens else f"=== Candidate {c.candidate_id} ==="
+            parts.append(f"{header}\n{c.content}\n")
+            if self.verify_python and c.code_checks:
+                label = f"Python verification for {c.candidate_id}" if include_lens else "Python verification"
+                parts.append(f"{label}:\n{format_code_checks(c.code_checks)}\n")
+        return parts
+
     def _run_critique(
         self,
         round_idx: int,
@@ -490,14 +522,9 @@ class TTRSIOrchestrator:
         if alloc <= 0:
             return "", False, False
 
-        parts = [f"Task:\n{prompt}\n"]
-        if prev_synthesis is not None:
-            parts.append(f"Previous Synthesized Answer (Round {round_idx - 1}):\n{prev_synthesis}\n")
-        for c in candidates:
-            parts.append(f"=== Candidate {c.candidate_id} ({c.lens}) ===\n{c.content}\n")
-            if self.verify_python and c.code_checks:
-                parts.append(f"Python verification for {c.candidate_id}:\n{format_code_checks(c.code_checks)}\n")
-
+        parts = self._build_candidate_parts(
+            prompt, candidates, prev_synthesis, f"Previous Synthesized Answer (Round {round_idx - 1})", include_lens=True
+        )
         parts.append(
             "Critically compare all candidates above:\n"
             "1. List any factual, mathematical, logical, or code contradictions between candidates.\n"
@@ -533,13 +560,9 @@ class TTRSIOrchestrator:
         if alloc <= 0:
             return prev_synthesis or (candidates[0].content if candidates else "")
 
-        parts = [f"Task:\n{prompt}\n"]
-        if prev_synthesis is not None:
-            parts.append(f"Previous Synthesized Answer:\n{prev_synthesis}\n")
-        for c in candidates:
-            parts.append(f"=== Candidate {c.candidate_id} ===\n{c.content}\n")
-            if self.verify_python and c.code_checks:
-                parts.append(f"Python verification:\n{format_code_checks(c.code_checks)}\n")
+        parts = self._build_candidate_parts(
+            prompt, candidates, prev_synthesis, "Previous Synthesized Answer", include_lens=False
+        )
         parts.append(f"=== Cross-Critique (Round {round_idx}) ===\n{critique}\n")
         parts.append(
             "Synthesize a single, unified, corrected final answer that resolves every contradiction "
@@ -940,17 +963,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     result = orch.run(prompt)
 
+    json_text = (
+        json.dumps(result.to_dict(), ensure_ascii=False, indent=2, allow_nan=False)
+        if (args.out or args.json)
+        else ""
+    )
     if args.out:
         out_parent = os.path.dirname(os.path.abspath(args.out))
         if out_parent:
             os.makedirs(out_parent, exist_ok=True)
         fd, tmp_out = tempfile.mkstemp(dir=out_parent or ".", prefix=".tmp_ttrsi_", suffix=".json")
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(result.to_dict(), f, ensure_ascii=False, indent=2)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+                f.write(json_text + "\n")
                 f.flush()
             os.replace(tmp_out, args.out)
-        except Exception:
+        except BaseException:
             try:
                 os.unlink(tmp_out)
             except OSError:
@@ -958,7 +986,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             raise
 
     if args.json:
-        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+        print(json_text)
     else:
         print(result.final_answer)
         print(

@@ -13,6 +13,7 @@ import re
 import textwrap
 from pathlib import Path
 
+from rich.cells import cell_len as _rich_cell_len
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -39,24 +40,33 @@ STEPS = (("model", "Model"), ("cards", "Cards"), ("folder", "Folder"), ("context
 
 CUSTOM_BADGE = custom.BADGE
 STEP_LABELS = {**dict(STEPS), "drafting": "Drafting"}
+_RE_PORT_IN_USE = re.compile(r"Port (\d+) is already in use")
 
 
 def _cell_len(text: str) -> int:
-    from rich.cells import cell_len
-    return cell_len(text or "")
+    if not text:
+        return 0
+    if text.isascii() and text.isprintable():
+        return len(text)
+    return _rich_cell_len(text)
 
 
 def _cell_truncate(text: str, width: int, ellipsis: str = "…") -> str:
     if width <= 0:
         return ""
-    if _cell_len(text) <= width:
+    if text.isascii() and text.isprintable():
+        if len(text) <= width:
+            return text
+        ell_w = _cell_len(ellipsis)
+        return text[:max(0, width - ell_w)] + (ellipsis if ell_w <= width else "")
+    if _rich_cell_len(text) <= width:
         return text
     ell_w = _cell_len(ellipsis)
     budget = max(0, width - ell_w)
     out: list[str] = []
     used = 0
     for ch in text:
-        cw = _cell_len(ch)
+        cw = _rich_cell_len(ch)
         if used + cw > budget:
             break
         out.append(ch)
@@ -67,22 +77,31 @@ def _cell_truncate(text: str, width: int, ellipsis: str = "…") -> str:
 def middle_shorten(text: str, width: int, dots: str = "…") -> str:
     """`text` in at most `width` terminal cells: when longer, its start and its end with `dots` between them (the drive and the folder's own
     name stay readable). Unchanged when it fits; at least the dots and one character on each side."""
-    from rich.cells import cell_len
-    if cell_len(text) <= width:
+    if _cell_len(text) <= width:
         return text
-    room = max(2, width - cell_len(dots))
+    room = max(2, width - _cell_len(dots))
     head_n = max(1, room * 2 // 5)
     tail_n = max(1, room - head_n)
-    head, tail = "", ""
+    if text.isascii() and text.isprintable():
+        return text[:head_n] + dots + text[-tail_n:]
+    head_chars: list[str] = []
+    used = 0
     for ch in text:                                  # by cells, so wide characters count twice
-        if cell_len(head + ch) > head_n:
+        cw = _rich_cell_len(ch)
+        if used + cw > head_n:
             break
-        head += ch
+        head_chars.append(ch)
+        used += cw
+    tail_chars: list[str] = []
+    used = 0
     for ch in reversed(text):
-        if cell_len(ch + tail) > tail_n:
+        cw = _rich_cell_len(ch)
+        if used + cw > tail_n:
             break
-        tail = ch + tail
-    return head + dots + tail
+        tail_chars.append(ch)
+        used += cw
+    tail_chars.reverse()
+    return "".join(head_chars) + dots + "".join(tail_chars)
 
 
 MIN_STAGE_BAR = 8        # the shortest a stage's bar is drawn
@@ -2390,7 +2409,7 @@ class RunScreen(Base):
     def on_failure(self, text: str) -> None:
         self.failed = text
         self.free_port = None
-        busy = re.search(r"Port (\d+) is already in use", text)
+        busy = _RE_PORT_IN_USE.search(text)
         if busy:                                             # T11: the screen offers the next free port itself, no walk back through seven screens
             s = self.ctx.settings
             host = s.listen if s.access == "address" and s.listen else "127.0.0.1"

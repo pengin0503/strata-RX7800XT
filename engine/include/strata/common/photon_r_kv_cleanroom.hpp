@@ -24,6 +24,8 @@
 #include <utility>
 #include <vector>
 
+#include "strata/common/rx7800xt_env_guard.hpp"
+
 namespace strata {
 namespace common {
 
@@ -37,21 +39,6 @@ namespace common {
 inline constexpr const char* kPhotonKvEnvVar = "STRATA_RX7800XT_PHOTON_KV";
 
 namespace detail {
-
-inline const char* read_env_cstr(const char* name) noexcept {
-    if (name == nullptr || name[0] == '\0') {
-        return nullptr;
-    }
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4996)
-#endif
-    const char* val = std::getenv(name);
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-    return val;
-}
 
 inline double dot_product(const double* a, const double* b, std::size_t dim) noexcept {
     double acc = 0.0;
@@ -74,8 +61,7 @@ inline double l2_norm(const double* a, std::size_t dim) noexcept {
 /// Returns true ONLY when STRATA_RX7800XT_PHOTON_KV is explicitly set to "1".
 /// Unset, empty, "0", or any other value returns false (default OFF).
 inline bool photon_kv_enabled() noexcept {
-    const char* val = detail::read_env_cstr(kPhotonKvEnvVar);
-    return val != nullptr && val[0] == '1' && val[1] == '\0';
+    return is_exact_one(default_env_lookup(kPhotonKvEnvVar));
 }
 
 /// Configuration for the cleanroom PHOTON-R KV pipeline.
@@ -125,10 +111,6 @@ struct DualSlotSplitResult {
 // ---------------------------------------------------------------------------
 // 2. DualSlotMinEntropySplit
 // ---------------------------------------------------------------------------
-// Splits a chunk of C_b (default 32) KV tokens into 2 complementary
-// representative slots (k1, v1, m1) and (k2, v2, m2) with:
-//   - Exact mass conservation: m1 + m2 = sum_i m_i (= C_b for unit-mass tokens)
-//   - Min-entropy partition along the principal variance axis of keys
 
 class DualSlotMinEntropySplit {
 public:
@@ -145,18 +127,11 @@ public:
                                      const std::vector<std::vector<double>>& values,
                                      double start_position = 0.0) const {
         const std::size_t n = keys.size();
-        if (n == 0 || values.size() != n) {
-            return DualSlotSplitResult{};
-        }
+        if (n == 0 || values.size() != n) return DualSlotSplitResult{};
         std::vector<KvSlot> tokens;
         tokens.reserve(n);
         for (std::size_t i = 0; i < n; ++i) {
-            KvSlot s;
-            s.key = keys[i];
-            s.value = values[i];
-            s.mass = 1.0;
-            s.phase_center = start_position + static_cast<double>(i);
-            tokens.push_back(std::move(s));
+            tokens.push_back(KvSlot{keys[i], values[i], 1.0, start_position + static_cast<double>(i)});
         }
         return split_weighted(tokens);
     }
@@ -189,25 +164,20 @@ public:
     DualSlotSplitResult split_weighted(const std::vector<KvSlot>& items) const {
         DualSlotSplitResult out;
         const std::size_t n = items.size();
-        if (n == 0) {
-            return out;
-        }
+        if (n == 0) return out;
         const std::size_t kdim = items[0].key.size();
         const std::size_t vdim = items[0].value.size();
-        if (kdim == 0 || vdim == 0) {
-            return out;
-        }
+        if (kdim == 0 || vdim == 0) return out;
 
         double total_mass = 0.0;
         for (const auto& it : items) {
-            if (it.key.size() != kdim || it.value.size() != vdim || it.mass < 0.0) {
+            if (it.key.size() != kdim || it.value.size() != vdim ||
+                !std::isfinite(it.mass) || it.mass < 0.0) {
                 return out;
             }
             total_mass += it.mass;
         }
-        if (total_mass <= 0.0) {
-            return out;
-        }
+        if (!std::isfinite(total_mass) || total_mass <= 0.0) return out;
 
         if (n == 1) {
             out.slot1 = items[0];
@@ -220,19 +190,20 @@ public:
             return out;
         }
 
-        // 1. Compute mass-weighted mean key.
-        std::vector<double> mean_k(kdim, 0.0);
+        // 1. Compute mass-weighted key sum (reused in Step 5) and mean key.
+        std::vector<double> total_sum_k(kdim, 0.0);
         for (const auto& it : items) {
             for (std::size_t d = 0; d < kdim; ++d) {
-                mean_k[d] += it.mass * it.key[d];
+                total_sum_k[d] += it.mass * it.key[d];
             }
         }
+        std::vector<double> mean_k(kdim, 0.0);
+        const double inv_total_mass = 1.0 / total_mass;
         for (std::size_t d = 0; d < kdim; ++d) {
-            mean_k[d] /= total_mass;
+            mean_k[d] = total_sum_k[d] * inv_total_mass;
         }
 
-        // 2. Compute centered keys and marginal variances to seed power iteration
-        //    deterministically along the highest-variance coordinate.
+        // 2. Compute marginal variances to seed power iteration along max-variance coordinate.
         std::vector<double> marg_var(kdim, 0.0);
         double total_sse = 0.0;
         for (const auto& it : items) {
@@ -247,15 +218,13 @@ public:
         std::vector<double> axis(kdim, 0.0);
         std::size_t max_d = 0;
         for (std::size_t d = 1; d < kdim; ++d) {
-            if (marg_var[d] > marg_var[max_d]) {
-                max_d = d;
-            }
+            if (marg_var[d] > marg_var[max_d]) max_d = d;
         }
         axis[max_d] = 1.0;
 
         // 3. Deterministic power iteration on weighted covariance:
         //    v_next = sum_i m_i * ((k_i - mu) . v) * (k_i - mu)
-        if (total_sse > 1e-18) {
+        if (std::isfinite(total_sse) && total_sse > 1e-18) {
             std::vector<double> next_axis(kdim, 0.0);
             for (std::size_t iter = 0; iter < power_iters_; ++iter) {
                 std::fill(next_axis.begin(), next_axis.end(), 0.0);
@@ -270,16 +239,15 @@ public:
                     }
                 }
                 const double norm = detail::l2_norm(next_axis.data(), kdim);
-                if (norm <= 1e-18) {
-                    break;
-                }
+                if (!std::isfinite(norm) || norm <= 1e-18) break;
+                const double inv_norm = 1.0 / norm;
                 for (std::size_t d = 0; d < kdim; ++d) {
-                    axis[d] = next_axis[d] / norm;
+                    axis[d] = next_axis[d] * inv_norm;
                 }
             }
         }
 
-        // 4. Project onto principal axis and sort deterministically.
+        // 4. Project onto principal axis and sort deterministically (NaN-safe).
         struct ProjIdx {
             double proj;
             std::size_t idx;
@@ -291,25 +259,14 @@ public:
             for (std::size_t d = 0; d < kdim; ++d) {
                 proj += (items[i].key[d] - mean_k[d]) * axis[d];
             }
-            order.push_back(ProjIdx{proj, i});
+            order.push_back(ProjIdx{std::isfinite(proj) ? proj : 0.0, i});
         }
         std::sort(order.begin(), order.end(), [](const ProjIdx& a, const ProjIdx& b) {
-            if (a.proj != b.proj) {
-                return a.proj < b.proj;
-            }
+            if (a.proj != b.proj) return a.proj < b.proj;
             return a.idx < b.idx;
         });
 
         // 5. Exact O(N * D) min-entropy / min-SSE binary partition along the axis.
-        //    Minimizing within-cluster SSE = total_sse - between_cluster_variance
-        //    is equivalent to maximizing (m1 * m2 / M) * ||mu1 - mu2||^2.
-        std::vector<double> total_sum_k(kdim, 0.0);
-        for (const auto& it : items) {
-            for (std::size_t d = 0; d < kdim; ++d) {
-                total_sum_k[d] += it.mass * it.key[d];
-            }
-        }
-
         std::vector<double> pref_sum_k(kdim, 0.0);
         double pref_mass = 0.0;
         std::size_t best_split = 1;
@@ -322,25 +279,24 @@ public:
                 pref_sum_k[d] += it.mass * it.key[d];
             }
             const double rem_mass = total_mass - pref_mass;
-            if (pref_mass <= 0.0 || rem_mass <= 0.0) {
-                continue;
-            }
+            if (pref_mass <= 0.0 || rem_mass <= 0.0) continue;
+            const double inv_pref = 1.0 / pref_mass;
+            const double inv_rem = 1.0 / rem_mass;
             double diff_sq = 0.0;
             for (std::size_t d = 0; d < kdim; ++d) {
-                const double mu1 = pref_sum_k[d] / pref_mass;
-                const double mu2 = (total_sum_k[d] - pref_sum_k[d]) / rem_mass;
+                const double mu1 = pref_sum_k[d] * inv_pref;
+                const double mu2 = (total_sum_k[d] - pref_sum_k[d]) * inv_rem;
                 const double diff = mu1 - mu2;
                 diff_sq += diff * diff;
             }
-            const double between = (pref_mass * rem_mass / total_mass) * diff_sq;
+            const double between = (pref_mass * rem_mass * inv_total_mass) * diff_sq;
             if (between > best_between) {
                 best_between = between;
                 best_split = s + 1;
             }
         }
 
-        // 6. Materialize complementary slots (k1, v1, m1) and (k2, v2, m2)
-        //    with exact mass conservation and phase-center preservation.
+        // 6. Materialize complementary slots with exact mass & phase-center conservation.
         auto accumulate_slot = [&](std::size_t begin, std::size_t end) -> KvSlot {
             KvSlot slot;
             slot.key.assign(kdim, 0.0);
@@ -360,13 +316,10 @@ public:
             }
             slot.mass = m_sum;
             if (m_sum > 0.0) {
-                for (std::size_t d = 0; d < kdim; ++d) {
-                    slot.key[d] /= m_sum;
-                }
-                for (std::size_t d = 0; d < vdim; ++d) {
-                    slot.value[d] /= m_sum;
-                }
-                slot.phase_center = p_moment / m_sum;
+                const double inv_m = 1.0 / m_sum;
+                for (std::size_t d = 0; d < kdim; ++d) slot.key[d] *= inv_m;
+                for (std::size_t d = 0; d < vdim; ++d) slot.value[d] *= inv_m;
+                slot.phase_center = p_moment * inv_m;
             }
             return slot;
         };
@@ -391,17 +344,6 @@ private:
 // ---------------------------------------------------------------------------
 // 3. SemigroupParentCompactor
 // ---------------------------------------------------------------------------
-// Hierarchical parent compaction with grouping factor G in {16, 32}.
-// Compresses G * C_b tokens (G child slot-pairs = 2*G child slots) into 2
-// parent slots (~256x compression for G=16, C_b=32; ~512x for G=32, C_b=32).
-//
-// Also implements recompose_with_residual() handling all 4 exact residual
-// edge cases:
-//   - k_p == 0            (EmptyZero)
-//   - 1 <= k_p <= G - 2   (PartialInterior)
-//   - k_p == G - 1        (BoundaryMinusOne)
-//   - k_p == G            (FullGroupCompact)
-// with exact phase-center preservation and total token mass conservation.
 
 enum class ResidualEdgeCase : std::uint8_t {
     EmptyZero = 0,         // k_p == 0
@@ -436,44 +378,33 @@ public:
 
     /// Associative commutative semigroup combine of two KvSlots.
     static KvSlot semigroup_combine(const KvSlot& a, const KvSlot& b) {
-        if (a.mass <= 0.0) {
-            return b;
-        }
-        if (b.mass <= 0.0) {
-            return a;
-        }
-        const std::size_t kdim = a.key.size();
-        const std::size_t vdim = a.value.size();
+        if (!std::isfinite(a.mass) || a.mass <= 0.0) return b;
+        if (!std::isfinite(b.mass) || b.mass <= 0.0) return a;
+        const std::size_t kdim = std::min(a.key.size(), b.key.size());
+        const std::size_t vdim = std::min(a.value.size(), b.value.size());
         KvSlot out;
         out.key.resize(kdim, 0.0);
         out.value.resize(vdim, 0.0);
         const double m = a.mass + b.mass;
+        const double inv_m = 1.0 / m;
         out.mass = m;
-        out.phase_center = (a.mass * a.phase_center + b.mass * b.phase_center) / m;
+        out.phase_center = (a.mass * a.phase_center + b.mass * b.phase_center) * inv_m;
         for (std::size_t d = 0; d < kdim; ++d) {
-            out.key[d] = (a.mass * a.key[d] + b.mass * b.key[d]) / m;
+            out.key[d] = (a.mass * a.key[d] + b.mass * b.key[d]) * inv_m;
         }
         for (std::size_t d = 0; d < vdim; ++d) {
-            out.value[d] = (a.mass * a.value[d] + b.mass * b.value[d]) / m;
+            out.value[d] = (a.mass * a.value[d] + b.mass * b.value[d]) * inv_m;
         }
         return out;
     }
 
-    /// Compact a group of child slots (typically G * 2 slots representing G * C_b tokens)
-    /// into 2 parent slots.
+    /// Compact a group of child slots into 2 parent slots.
     DualSlotSplitResult compact_group(const std::vector<KvSlot>& child_slots) const {
         return splitter_.split_weighted(child_slots);
     }
 
-    /// Recompose existing parent slots with `k_p` residual child chunks (each chunk
-    /// represented as a pair of KvSlots, or flat 2 * k_p slots; also accepts
-    /// arbitrary residual slot count when `k_p` is explicitly provided).
-    /// Handles all 4 exact residual edge cases:
-    ///   1) k_p == 0
-    ///   2) 1 <= k_p <= G - 2
-    ///   3) k_p == G - 1
-    ///   4) k_p == G
-    /// Preserves exact total token mass and exact mass-weighted phase center.
+    /// Recompose existing parent slots with `k_p` residual child chunks,
+    /// handling all 4 exact residual edge cases with exact mass and phase-center preservation.
     RecomposeResult recompose_with_residual(const std::vector<KvSlot>& parent_slots,
                                             const std::vector<KvSlot>& residual_slots,
                                             std::size_t k_p,
@@ -482,46 +413,26 @@ public:
         res.grouping_factor = grouping_factor_;
         res.k_p = k_p;
 
-        if (k_p > grouping_factor_) {
-            return res;
-        }
-
-        // Compute exact input mass and phase-center moment across parent + residual.
-        double total_mass = 0.0;
-        double total_moment = 0.0;
-        for (const auto& s : parent_slots) {
-            total_mass += s.mass;
-            total_moment += s.mass * s.phase_center;
-        }
-        for (const auto& s : residual_slots) {
-            total_mass += s.mass;
-            total_moment += s.mass * s.phase_center;
-        }
+        if (k_p > grouping_factor_) return res;
 
         if (k_p == 0) {
             res.edge_case = ResidualEdgeCase::EmptyZero;
             res.slots = parent_slots;
             res.promoted_to_parent = false;
-        } else if (k_p <= grouping_factor_ - 2) {
-            res.edge_case = ResidualEdgeCase::PartialInterior;
-            res.slots.reserve(parent_slots.size() + residual_slots.size());
-            res.slots.insert(res.slots.end(), parent_slots.begin(), parent_slots.end());
-            res.slots.insert(res.slots.end(), residual_slots.begin(), residual_slots.end());
-            res.promoted_to_parent = false;
-        } else if (k_p == grouping_factor_ - 1) {
-            res.edge_case = ResidualEdgeCase::BoundaryMinusOne;
+        } else if (k_p < grouping_factor_) {
+            res.edge_case = (k_p == grouping_factor_ - 1)
+                                ? ResidualEdgeCase::BoundaryMinusOne
+                                : ResidualEdgeCase::PartialInterior;
             res.slots.reserve(parent_slots.size() + residual_slots.size());
             res.slots.insert(res.slots.end(), parent_slots.begin(), parent_slots.end());
             res.slots.insert(res.slots.end(), residual_slots.begin(), residual_slots.end());
             res.promoted_to_parent = false;
         } else {
-            // k_p == G: full group ready for parent compaction!
+            // k_p == G: full group ready for parent compaction.
             res.edge_case = ResidualEdgeCase::FullGroupCompact;
             res.promoted_to_parent = true;
             const DualSlotSplitResult promoted = compact_group(residual_slots);
-            if (!promoted.valid) {
-                return res;
-            }
+            if (!promoted.valid) return res;
             if (merge_promoted_into_parent && !parent_slots.empty()) {
                 std::vector<KvSlot> combined;
                 combined.reserve(parent_slots.size() + 2);
@@ -529,9 +440,7 @@ public:
                 combined.push_back(promoted.slot1);
                 combined.push_back(promoted.slot2);
                 const DualSlotSplitResult merged = compact_group(combined);
-                if (!merged.valid) {
-                    return res;
-                }
+                if (!merged.valid) return res;
                 res.slots.push_back(merged.slot1);
                 res.slots.push_back(merged.slot2);
             } else {
@@ -542,8 +451,6 @@ public:
             }
         }
 
-        // Recompute output mass and phase center directly from output slots to
-        // guarantee exact invariant satisfaction.
         double out_mass = 0.0;
         double out_moment = 0.0;
         for (const auto& s : res.slots) {
@@ -564,12 +471,6 @@ private:
 // ---------------------------------------------------------------------------
 // 4. PostRoPeConvexZeroBreaker
 // ---------------------------------------------------------------------------
-// Enforces the Post-RoPE convex-hull bound on compressed key centroids:
-//   - ||k_slot||_2 <= max_i ||k_raw_i||_2
-//   - Coordinate-wise convex bounding box: min_i k_raw_i[d] <= k_slot[d] <= max_i k_raw_i[d]
-//   - Optional convex-combination weight verification (w_i >= 0, sum w_i == 1)
-// so compressed parent/slot keys never produce an anomalous attention breaker spike
-// (violations == 0).
 
 struct ConvexHullCheckResult {
     std::size_t violations_before = 0;
@@ -583,16 +484,14 @@ struct ConvexHullCheckResult {
 class PostRoPeConvexZeroBreaker {
 public:
     explicit PostRoPeConvexZeroBreaker(double tolerance = 1e-9) noexcept
-        : tol_(tolerance >= 0.0 ? tolerance : 1e-9) {}
+        : tol_((std::isfinite(tolerance) && tolerance >= 0.0) ? tolerance : 1e-9) {}
 
     /// Verify and, if necessary, project `slot_key` into the convex-hull
     /// bounding box and L2 norm ball of `raw_keys`. Guarantees violations_after == 0.
     ConvexHullCheckResult verify_and_enforce(std::vector<double>& slot_key,
                                              const std::vector<std::vector<double>>& raw_keys) const {
         ConvexHullCheckResult res;
-        if (slot_key.empty() || raw_keys.empty()) {
-            return res;
-        }
+        if (slot_key.empty() || raw_keys.empty()) return res;
         const std::size_t dim = slot_key.size();
 
         std::vector<double> min_coord(dim, std::numeric_limits<double>::infinity());
@@ -600,49 +499,41 @@ public:
         double max_norm = 0.0;
 
         for (const auto& rk : raw_keys) {
-            if (rk.size() != dim) {
-                return res;
-            }
+            if (rk.size() != dim) return res;
             const double rn = detail::l2_norm(rk.data(), dim);
-            if (rn > max_norm) {
-                max_norm = rn;
-            }
+            if (rn > max_norm) max_norm = rn;
             for (std::size_t d = 0; d < dim; ++d) {
-                if (rk[d] < min_coord[d]) {
-                    min_coord[d] = rk[d];
-                }
-                if (rk[d] > max_coord[d]) {
-                    max_coord[d] = rk[d];
-                }
+                if (rk[d] < min_coord[d]) min_coord[d] = rk[d];
+                if (rk[d] > max_coord[d]) max_coord[d] = rk[d];
             }
         }
+
+        auto count_violations = [&](double norm) noexcept -> std::size_t {
+            std::size_t v = 0;
+            for (std::size_t d = 0; d < dim; ++d) {
+                if (!std::isfinite(slot_key[d]) ||
+                    slot_key[d] < min_coord[d] - tol_ ||
+                    slot_key[d] > max_coord[d] + tol_) {
+                    ++v;
+                }
+            }
+            if (!std::isfinite(norm) || norm > max_norm + tol_) ++v;
+            return v;
+        };
 
         res.max_raw_norm = max_norm;
         res.slot_norm_before = detail::l2_norm(slot_key.data(), dim);
+        res.violations_before = count_violations(res.slot_norm_before);
 
-        // Count initial violations (coordinate-wise box + L2 norm bound).
-        std::size_t v_before = 0;
-        for (std::size_t d = 0; d < dim; ++d) {
-            if (slot_key[d] < min_coord[d] - tol_ || slot_key[d] > max_coord[d] + tol_) {
-                ++v_before;
-            }
-        }
-        if (res.slot_norm_before > max_norm + tol_) {
-            ++v_before;
-        }
-        res.violations_before = v_before;
-
-        if (v_before > 0) {
+        if (res.violations_before > 0) {
             res.repaired = true;
-            // Clamp coordinates to [min_coord[d], max_coord[d]].
             for (std::size_t d = 0; d < dim; ++d) {
-                if (slot_key[d] < min_coord[d]) {
-                    slot_key[d] = min_coord[d];
-                } else if (slot_key[d] > max_coord[d]) {
-                    slot_key[d] = max_coord[d];
+                if (!std::isfinite(slot_key[d])) {
+                    slot_key[d] = 0.5 * (min_coord[d] + max_coord[d]);
+                } else {
+                    slot_key[d] = std::clamp(slot_key[d], min_coord[d], max_coord[d]);
                 }
             }
-            // Enforce radial L2 norm bound ||k_slot|| <= max_norm.
             const double clamped_norm = detail::l2_norm(slot_key.data(), dim);
             if (clamped_norm > max_norm && clamped_norm > 0.0) {
                 const double scale = max_norm / clamped_norm;
@@ -653,34 +544,19 @@ public:
         }
 
         res.slot_norm_after = detail::l2_norm(slot_key.data(), dim);
-
-        // Verify post-repair violations == 0.
-        std::size_t v_after = 0;
-        for (std::size_t d = 0; d < dim; ++d) {
-            if (slot_key[d] < min_coord[d] - tol_ || slot_key[d] > max_coord[d] + tol_) {
-                ++v_after;
-            }
-        }
-        if (res.slot_norm_after > max_norm + tol_) {
-            ++v_after;
-        }
-        res.violations_after = v_after;
+        res.violations_after = count_violations(res.slot_norm_after);
         return res;
     }
 
     /// Verify that convex combination weights satisfy w_i >= -tol and sum(w_i) == 1 +/- tol.
     bool verify_convex_weights(const std::vector<double>& weights) const noexcept {
-        if (weights.empty()) {
-            return false;
-        }
+        if (weights.empty()) return false;
         double sum = 0.0;
         for (double w : weights) {
-            if (w < -tol_) {
-                return false;
-            }
+            if (!std::isfinite(w) || w < -tol_) return false;
             sum += w;
         }
-        return std::abs(sum - 1.0) <= tol_;
+        return std::isfinite(sum) && std::abs(sum - 1.0) <= tol_;
     }
 
 private:
@@ -690,16 +566,11 @@ private:
 // ---------------------------------------------------------------------------
 // 5. OnlineDcTracker & SeparableRopeDcCorrector
 // ---------------------------------------------------------------------------
-// OnlineDcTracker: Causal Welford running mean (and variance) tracker.
-// SeparableRopeDcCorrector: Separable DC correction achieving Delta_DC == 0
-// under Partial-RoPE (rope_dim < head_dim), YaRN, and standard RoPE.
 
 class OnlineDcTracker {
 public:
     explicit OnlineDcTracker(std::size_t dim = 0) {
-        if (dim > 0) {
-            reset(dim);
-        }
+        if (dim > 0) reset(dim);
     }
 
     void reset(std::size_t dim) {
@@ -712,14 +583,11 @@ public:
 
     /// Causal Welford update with a single key vector `x` and positive `weight`.
     void update(const double* x, std::size_t dim, double weight = 1.0) {
-        if (x == nullptr || dim == 0 || weight <= 0.0) {
+        if (x == nullptr || dim == 0 || !std::isfinite(weight) || weight <= 0.0) {
             return;
         }
-        if (dim_ != dim) {
-            reset(dim);
-        }
+        if (dim_ != dim) reset(dim);
         ++count_;
-        const double prev_w = total_weight_;
         total_weight_ += weight;
         const double inv_w = weight / total_weight_;
         for (std::size_t d = 0; d < dim_; ++d) {
@@ -728,7 +596,6 @@ public:
             const double delta2 = x[d] - mean_[d];
             m2_[d] += weight * delta * delta2;
         }
-        (void)prev_w;
     }
 
     void update(const std::vector<double>& x, double weight = 1.0) {
@@ -741,9 +608,7 @@ public:
     const std::vector<double>& mean() const noexcept { return mean_; }
 
     double variance(std::size_t d) const noexcept {
-        if (d >= dim_ || total_weight_ <= 0.0) {
-            return 0.0;
-        }
+        if (d >= dim_ || total_weight_ <= 0.0) return 0.0;
         return m2_[d] / total_weight_;
     }
 
@@ -785,13 +650,10 @@ public:
     const RopeDcParams& params() const noexcept { return params_; }
 
     /// Apply forward or inverse RoPE rotation to a single key vector in-place.
-    /// Supports Standard RoPE, YaRN (scaled frequencies + mscale), and Partial-RoPE
-    /// (rotates [0, rope_dim) and leaves [rope_dim, head_dim) untouched).
     void apply_rope(std::vector<double>& k, double position, bool inverse = false) const noexcept {
-        if (k.size() < params_.head_dim) {
-            return;
-        }
+        if (k.size() < params_.head_dim || !std::isfinite(position)) return;
         const std::size_t pairs = params_.rope_dim / 2;
+        if (pairs == 0) return;
         const double sign = inverse ? -1.0 : 1.0;
         const double mscale = (params_.mode == RopeMode::YaRN && params_.yarn_mscale > 0.0)
                                   ? (inverse ? (1.0 / params_.yarn_mscale) : params_.yarn_mscale)
@@ -817,63 +679,50 @@ public:
         }
     }
 
-    /// Separable DC correction:
-    /// Given original keys `reference_keys` (mean mu_ref) and compressed/reconstructed
-    /// keys `approx_keys` (with weights `weights`, or uniform if empty), corrects the
-    /// rotary subspace [0, rope_dim) and non-rotary subspace [rope_dim, head_dim)
-    /// independently so that the mass-weighted DC mean matches `reference_keys`
-    /// identically (Delta_DC == 0.0).
+    /// Separable DC correction across rotary [0, rope_dim) and NoPE [rope_dim, dim) subspaces.
     DcCorrectionReport correct_separable(const std::vector<std::vector<double>>& reference_keys,
                                          std::vector<std::vector<double>>& approx_keys,
                                          const std::vector<double>& weights = {}) const {
         DcCorrectionReport rep;
         const std::size_t n_ref = reference_keys.size();
         const std::size_t n_app = approx_keys.size();
-        if (n_ref == 0 || n_app == 0) {
-            return rep;
-        }
+        if (n_ref == 0 || n_app == 0) return rep;
         const std::size_t dim = reference_keys[0].size();
-        if (dim < params_.rope_dim) {
-            return rep;
-        }
+        if (dim < params_.rope_dim) return rep;
 
-        // Compute causal Welford DC mean of reference keys.
+        auto weight_for = [&](std::size_t i) noexcept -> double {
+            return (weights.size() == n_app && std::isfinite(weights[i]) && weights[i] > 0.0)
+                       ? weights[i]
+                       : 1.0;
+        };
+
         OnlineDcTracker ref_tracker(dim);
         for (std::size_t i = 0; i < n_ref; ++i) {
-            if (reference_keys[i].size() != dim) {
-                return rep;
-            }
+            if (reference_keys[i].size() != dim) return rep;
             ref_tracker.update(reference_keys[i], 1.0);
         }
 
-        // Compute weighted Welford DC mean of approximate/compressed keys.
         OnlineDcTracker app_tracker(dim);
         for (std::size_t i = 0; i < n_app; ++i) {
-            if (approx_keys[i].size() != dim) {
-                return rep;
-            }
-            const double w = (weights.size() == n_app && weights[i] > 0.0) ? weights[i] : 1.0;
-            app_tracker.update(approx_keys[i], w);
+            if (approx_keys[i].size() != dim) return rep;
+            app_tracker.update(approx_keys[i], weight_for(i));
         }
 
         const auto& mu_ref = ref_tracker.mean();
         const auto& mu_app = app_tracker.mean();
 
-        // Apply separable DC shift: rotary [0, rope_dim) and NoPE [rope_dim, dim).
-        for (std::size_t i = 0; i < n_app; ++i) {
-            for (std::size_t d = 0; d < params_.rope_dim; ++d) {
-                approx_keys[i][d] += (mu_ref[d] - mu_app[d]);
-            }
-            for (std::size_t d = params_.rope_dim; d < dim; ++d) {
-                approx_keys[i][d] += (mu_ref[d] - mu_app[d]);
-            }
+        std::vector<double> delta(dim, 0.0);
+        for (std::size_t d = 0; d < dim; ++d) {
+            delta[d] = mu_ref[d] - mu_app[d];
         }
 
-        // Verify post-correction DC error across both subspaces.
+        // Apply DC shift across rotary [0, rope_dim) and NoPE [rope_dim, dim) and verify in one pass.
         OnlineDcTracker post_tracker(dim);
         for (std::size_t i = 0; i < n_app; ++i) {
-            const double w = (weights.size() == n_app && weights[i] > 0.0) ? weights[i] : 1.0;
-            post_tracker.update(approx_keys[i], w);
+            for (std::size_t d = 0; d < dim; ++d) {
+                approx_keys[i][d] += delta[d];
+            }
+            post_tracker.update(approx_keys[i], weight_for(i));
         }
         const auto& mu_post = post_tracker.mean();
 
@@ -896,15 +745,13 @@ public:
     }
 
 private:
-    static constexpr RopeDcParams sanitize(RopeDcParams p) noexcept {
-        if (p.head_dim == 0) {
-            p.head_dim = 128;
-        }
-        if (p.rope_dim > p.head_dim) {
-            p.rope_dim = p.head_dim;
-        }
-        // RoPE operates on pairs; round down to even.
+    static RopeDcParams sanitize(RopeDcParams p) noexcept {
+        if (p.head_dim == 0) p.head_dim = 128;
+        if (p.rope_dim > p.head_dim) p.rope_dim = p.head_dim;
         p.rope_dim -= (p.rope_dim % 2);
+        if (!std::isfinite(p.theta_base) || p.theta_base <= 0.0) p.theta_base = 10000.0;
+        if (!std::isfinite(p.yarn_scale) || p.yarn_scale <= 0.0) p.yarn_scale = 1.0;
+        if (!std::isfinite(p.yarn_mscale) || p.yarn_mscale <= 0.0) p.yarn_mscale = 1.0;
         return p;
     }
 

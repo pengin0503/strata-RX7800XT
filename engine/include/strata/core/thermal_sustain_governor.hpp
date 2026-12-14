@@ -186,51 +186,61 @@ inline constexpr uint32_t sat_add_u32(uint32_t a, uint32_t b) noexcept {
 }
 
 inline void sanitize_triple(double& warm, double& hot, double& emerg,
-                            double def_warm, double def_hot, double def_emerg) noexcept {
-    if (!std::isfinite(warm)  || warm  < -40.0 || warm  > 200.0) warm  = def_warm;
-    if (!std::isfinite(hot)   || hot   < -40.0 || hot   > 200.0) hot   = def_hot;
-    if (!std::isfinite(emerg) || emerg < -40.0 || emerg > 200.0) emerg = def_emerg;
+                            double def_warm, double def_hot, double def_emerg,
+                            double min_v = -40.0, double max_v = 200.0) noexcept {
+    if (!std::isfinite(warm)  || warm  < min_v || warm  > max_v) warm  = def_warm;
+    if (!std::isfinite(hot)   || hot   < min_v || hot   > max_v) hot   = def_hot;
+    if (!std::isfinite(emerg) || emerg < min_v || emerg > max_v) emerg = def_emerg;
     if (hot <= warm + 1.0)  hot   = warm + 6.0;
     if (emerg <= hot + 1.0) emerg = hot + 6.0;
 }
 
-inline void sanitize_recovery(double trigger, double& recover, double default_gap) noexcept {
-    if (!std::isfinite(recover) || recover >= trigger - 0.5) recover = trigger - default_gap;
+inline void sanitize_recovery(double trigger, double& recover, double default_gap,
+                              double min_v = -40.0) noexcept {
+    if (!std::isfinite(recover) || recover < min_v || recover >= trigger - 0.5) {
+        recover = std::max(min_v, trigger - default_gap);
+    }
+}
+
+inline void sanitize_band_group(double& warm, double& hot, double& emerg,
+                                double& rec_w, double& rec_h, double& rec_e,
+                                double def_w, double def_h, double def_e,
+                                double rec_gap, double min_v = -40.0, double max_v = 200.0) noexcept {
+    sanitize_triple(warm, hot, emerg, def_w, def_h, def_e, min_v, max_v);
+    sanitize_recovery(warm,  rec_w, rec_gap, min_v);
+    sanitize_recovery(hot,   rec_h, rec_gap, min_v);
+    sanitize_recovery(emerg, rec_e, rec_gap, min_v);
 }
 
 inline ThermalDeviceLimits sanitize_device_limits(ThermalDeviceLimits lim,
                                                   double default_tdp) noexcept {
     if (!std::isfinite(lim.tdp_w) || lim.tdp_w <= 1.0) lim.tdp_w = default_tdp;
 
-    sanitize_triple(lim.warm_hotspot_c, lim.hot_hotspot_c, lim.emergency_hotspot_c, 78.0, 86.0, 93.0);
+    sanitize_band_group(lim.warm_hotspot_c, lim.hot_hotspot_c, lim.emergency_hotspot_c,
+                        lim.recover_warm_hotspot_c, lim.recover_hot_hotspot_c, lim.recover_emergency_hotspot_c,
+                        78.0, 86.0, 93.0, 6.0);
     if (!std::isfinite(lim.cliff_hotspot_c) || lim.cliff_hotspot_c <= lim.emergency_hotspot_c + 1.0)
         lim.cliff_hotspot_c = lim.emergency_hotspot_c + 7.0;
-    sanitize_recovery(lim.warm_hotspot_c, lim.recover_warm_hotspot_c, 6.0);
-    sanitize_recovery(lim.hot_hotspot_c, lim.recover_hot_hotspot_c, 6.0);
-    sanitize_recovery(lim.emergency_hotspot_c, lim.recover_emergency_hotspot_c, 6.0);
 
-    sanitize_triple(lim.warm_edge_c, lim.hot_edge_c, lim.emergency_edge_c, 68.0, 76.0, 84.0);
-    sanitize_recovery(lim.warm_edge_c, lim.recover_warm_edge_c, 6.0);
-    sanitize_recovery(lim.hot_edge_c, lim.recover_hot_edge_c, 6.0);
-    sanitize_recovery(lim.emergency_edge_c, lim.recover_emergency_edge_c, 6.0);
-
-    sanitize_triple(lim.warm_vram_c, lim.hot_vram_c, lim.emergency_vram_c, 82.0, 88.0, 94.0);
-    sanitize_recovery(lim.warm_vram_c, lim.recover_warm_vram_c, 6.0);
-    sanitize_recovery(lim.hot_vram_c, lim.recover_hot_vram_c, 6.0);
-    sanitize_recovery(lim.emergency_vram_c, lim.recover_emergency_vram_c, 6.0);
-
-    sanitize_triple(lim.warm_fan_pct, lim.hot_fan_pct, lim.emergency_fan_pct, 68.0, 82.0, 93.0);
-    sanitize_recovery(lim.warm_fan_pct, lim.recover_warm_fan_pct, 8.0);
-    sanitize_recovery(lim.hot_fan_pct, lim.recover_hot_fan_pct, 8.0);
-    sanitize_recovery(lim.emergency_fan_pct, lim.recover_emergency_fan_pct, 8.0);
+    sanitize_band_group(lim.warm_edge_c, lim.hot_edge_c, lim.emergency_edge_c,
+                        lim.recover_warm_edge_c, lim.recover_hot_edge_c, lim.recover_emergency_edge_c,
+                        68.0, 76.0, 84.0, 6.0);
+    sanitize_band_group(lim.warm_vram_c, lim.hot_vram_c, lim.emergency_vram_c,
+                        lim.recover_warm_vram_c, lim.recover_hot_vram_c, lim.recover_emergency_vram_c,
+                        82.0, 88.0, 94.0, 6.0);
+    sanitize_band_group(lim.warm_fan_pct, lim.hot_fan_pct, lim.emergency_fan_pct,
+                        lim.recover_warm_fan_pct, lim.recover_hot_fan_pct, lim.recover_emergency_fan_pct,
+                        68.0, 82.0, 93.0, 8.0, 0.0, 100.0);
 
     if (!std::isfinite(lim.warm_power_ratio) || lim.warm_power_ratio <= 0.1 || lim.warm_power_ratio > 10.0)
         lim.warm_power_ratio = 0.96;
     if (!std::isfinite(lim.hot_power_ratio) || lim.hot_power_ratio <= lim.warm_power_ratio + 0.02 || lim.hot_power_ratio > 20.0)
         lim.hot_power_ratio = lim.warm_power_ratio + 0.07;
-    if (!std::isfinite(lim.recover_warm_power_ratio) || lim.recover_warm_power_ratio >= lim.warm_power_ratio - 0.02)
+    if (!std::isfinite(lim.recover_warm_power_ratio) || lim.recover_warm_power_ratio < 0.0 ||
+        lim.recover_warm_power_ratio >= lim.warm_power_ratio - 0.02)
         lim.recover_warm_power_ratio = std::clamp(lim.warm_power_ratio - 0.08, 0.02, lim.warm_power_ratio - 0.02);
-    if (!std::isfinite(lim.recover_hot_power_ratio) || lim.recover_hot_power_ratio >= lim.hot_power_ratio - 0.02)
+    if (!std::isfinite(lim.recover_hot_power_ratio) || lim.recover_hot_power_ratio < 0.0 ||
+        lim.recover_hot_power_ratio >= lim.hot_power_ratio - 0.02)
         lim.recover_hot_power_ratio = std::clamp(lim.hot_power_ratio - 0.08, 0.02, lim.hot_power_ratio - 0.02);
     if (!std::isfinite(lim.edge_to_hotspot_offset_c) || lim.edge_to_hotspot_offset_c < 0.0 || lim.edge_to_hotspot_offset_c > 30.0)
         lim.edge_to_hotspot_offset_c = 10.0;
@@ -265,45 +275,37 @@ inline uint32_t quantize_tokens(double raw, uint32_t min_tok, uint32_t max_tok,
     return static_cast<uint32_t>(std::clamp<uint64_t>(snapped, min_tok, max_tok));
 }
 
+inline void apply_device_temp_profile(ThermalDeviceLimits& d, bool present, double tdp_w,
+                                      double w_hot, double h_hot, double e_hot, double cliff,
+                                      double w_edge, double h_edge, double e_edge,
+                                      double edge_offset) noexcept {
+    d.present                     = present;
+    d.tdp_w                       = tdp_w;
+    d.warm_hotspot_c              = w_hot;
+    d.hot_hotspot_c               = h_hot;
+    d.emergency_hotspot_c         = e_hot;
+    d.cliff_hotspot_c             = cliff;
+    d.recover_warm_hotspot_c      = w_hot - 6.0;
+    d.recover_hot_hotspot_c       = h_hot - 6.0;
+    d.recover_emergency_hotspot_c = e_hot - 6.0;
+    d.warm_edge_c                 = w_edge;
+    d.hot_edge_c                  = h_edge;
+    d.emergency_edge_c            = e_edge;
+    d.recover_warm_edge_c         = w_edge - 6.0;
+    d.recover_hot_edge_c          = h_edge - 6.0;
+    d.recover_emergency_edge_c    = e_edge - 6.0;
+    d.edge_to_hotspot_offset_c    = edge_offset;
+}
+
 }  // namespace detail_thermal_sustain
 
 inline ThermalSustainConfig make_rx7800xt_single_gpu_config() noexcept {
     ThermalSustainConfig cfg{};
     cfg.amd_gpu.edge_to_hotspot_offset_c = 12.0;
-
-    cfg.nvidia_gpu.present                     = false;
-    cfg.nvidia_gpu.tdp_w                       = 170.0;
-    cfg.nvidia_gpu.warm_hotspot_c              = 74.0;
-    cfg.nvidia_gpu.hot_hotspot_c               = 82.0;
-    cfg.nvidia_gpu.emergency_hotspot_c         = 89.0;
-    cfg.nvidia_gpu.cliff_hotspot_c             = 95.0;
-    cfg.nvidia_gpu.recover_warm_hotspot_c      = 68.0;
-    cfg.nvidia_gpu.recover_hot_hotspot_c       = 76.0;
-    cfg.nvidia_gpu.recover_emergency_hotspot_c = 83.0;
-    cfg.nvidia_gpu.warm_edge_c                 = 66.0;
-    cfg.nvidia_gpu.hot_edge_c                  = 74.0;
-    cfg.nvidia_gpu.emergency_edge_c            = 81.0;
-    cfg.nvidia_gpu.recover_warm_edge_c         = 60.0;
-    cfg.nvidia_gpu.recover_hot_edge_c          = 68.0;
-    cfg.nvidia_gpu.recover_emergency_edge_c    = 75.0;
-    cfg.nvidia_gpu.edge_to_hotspot_offset_c    = 10.0;
-
-    cfg.zen5_cpu.present                     = true;
-    cfg.zen5_cpu.tdp_w                       = 88.0;
-    cfg.zen5_cpu.warm_hotspot_c              = 76.0;
-    cfg.zen5_cpu.hot_hotspot_c               = 84.0;
-    cfg.zen5_cpu.emergency_hotspot_c         = 91.0;
-    cfg.zen5_cpu.cliff_hotspot_c             = 95.0;
-    cfg.zen5_cpu.recover_warm_hotspot_c      = 70.0;
-    cfg.zen5_cpu.recover_hot_hotspot_c       = 78.0;
-    cfg.zen5_cpu.recover_emergency_hotspot_c = 85.0;
-    cfg.zen5_cpu.warm_edge_c                 = 74.0;
-    cfg.zen5_cpu.hot_edge_c                  = 82.0;
-    cfg.zen5_cpu.emergency_edge_c            = 89.0;
-    cfg.zen5_cpu.recover_warm_edge_c         = 68.0;
-    cfg.zen5_cpu.recover_hot_edge_c          = 76.0;
-    cfg.zen5_cpu.recover_emergency_edge_c    = 83.0;
-    cfg.zen5_cpu.edge_to_hotspot_offset_c    = 0.0;
+    detail_thermal_sustain::apply_device_temp_profile(
+        cfg.nvidia_gpu, false, 170.0, 74.0, 82.0, 89.0, 95.0, 66.0, 74.0, 81.0, 10.0);
+    detail_thermal_sustain::apply_device_temp_profile(
+        cfg.zen5_cpu, true, 88.0, 76.0, 84.0, 91.0, 95.0, 74.0, 82.0, 89.0, 0.0);
     return cfg;
 }
 
@@ -465,24 +467,24 @@ private:
         const bool has_pwr  = is_valid_power_w(tel.power_w);
         const bool has_fan  = is_valid_fan_pct(tel.fan_rpm_pct);
 
+        auto below_all = [&](double rh, double re, double rv, double rf, bool check_pwr, double rp) noexcept {
+            return (!has_hot  || tel.hotspot_temp_c <= rh) &&
+                   (!has_edge || tel.edge_temp_c    <= re) &&
+                   (!has_vram || tel.vram_temp_c    <= rv) &&
+                   (!has_fan  || tel.fan_rpm_pct    <= rf) &&
+                   (!check_pwr || !has_pwr || power_ratio <= rp);
+        };
+
         switch (current_band) {
             case ThermalBand::EmergencyProtect:
-                return (!has_hot  || tel.hotspot_temp_c <= lim.recover_emergency_hotspot_c) &&
-                       (!has_edge || tel.edge_temp_c    <= lim.recover_emergency_edge_c) &&
-                       (!has_vram || tel.vram_temp_c    <= lim.recover_emergency_vram_c) &&
-                       (!has_fan  || tel.fan_rpm_pct    <= lim.recover_emergency_fan_pct);
+                return below_all(lim.recover_emergency_hotspot_c, lim.recover_emergency_edge_c,
+                                 lim.recover_emergency_vram_c, lim.recover_emergency_fan_pct, false, 0.0);
             case ThermalBand::HotSustainedCap:
-                return (!has_hot  || tel.hotspot_temp_c <= lim.recover_hot_hotspot_c) &&
-                       (!has_edge || tel.edge_temp_c    <= lim.recover_hot_edge_c) &&
-                       (!has_vram || tel.vram_temp_c    <= lim.recover_hot_vram_c) &&
-                       (!has_fan  || tel.fan_rpm_pct    <= lim.recover_hot_fan_pct) &&
-                       (!has_pwr  || power_ratio        <= lim.recover_hot_power_ratio);
+                return below_all(lim.recover_hot_hotspot_c, lim.recover_hot_edge_c,
+                                 lim.recover_hot_vram_c, lim.recover_hot_fan_pct, true, lim.recover_hot_power_ratio);
             case ThermalBand::WarmPreThrottle:
-                return (!has_hot  || tel.hotspot_temp_c <= lim.recover_warm_hotspot_c) &&
-                       (!has_edge || tel.edge_temp_c    <= lim.recover_warm_edge_c) &&
-                       (!has_vram || tel.vram_temp_c    <= lim.recover_warm_vram_c) &&
-                       (!has_fan  || tel.fan_rpm_pct    <= lim.recover_warm_fan_pct) &&
-                       (!has_pwr  || power_ratio        <= lim.recover_warm_power_ratio);
+                return below_all(lim.recover_warm_hotspot_c, lim.recover_warm_edge_c,
+                                 lim.recover_warm_vram_c, lim.recover_warm_fan_pct, true, lim.recover_warm_power_ratio);
             case ThermalBand::Nominal:
                 return false;
         }
@@ -620,17 +622,19 @@ private:
                 break;
         }
 
+        const double safe_draft = sota_common::sanitize_finite_f64(raw_draft, base_draft);
+        const double safe_pace  = sota_common::sanitize_finite_f64(raw_pace, base_pace);
         action.prefill_chunk_tokens =
             quantize_tokens(raw_tok, b.min_prefill_chunk_tokens, b.prefill_chunk_tokens, b.prefill_chunk_align);
         action.spec_draft_depth = static_cast<uint32_t>(std::clamp(
-            static_cast<int64_t>(std::llround(raw_draft)),
+            static_cast<int64_t>(std::llround(safe_draft)),
             static_cast<int64_t>(b.min_spec_draft_depth),
             static_cast<int64_t>(b.spec_draft_depth)));
         action.inter_step_pace_us = static_cast<uint32_t>(std::clamp(
-            static_cast<int64_t>(std::llround(raw_pace)),
+            static_cast<int64_t>(std::llround(safe_pace)),
             static_cast<int64_t>(b.base_inter_step_pace_us),
             static_cast<int64_t>(b.emergency_step_pace_us)));
-        action.throughput_scale = std::clamp(scale, 0.40, 1.0);
+        action.throughput_scale = std::clamp(sota_common::sanitize_finite_f64(scale, 1.0), 0.40, 1.0);
     }
 
     ThermalOffloadBias compute_nominal_shares() const noexcept {
@@ -713,6 +717,10 @@ private:
         if (!has_nv)  { out.nvidia_share = 0.0; out.offload_to_nvidia_bias = 0.0; }
         if (!has_amd) { out.amd_share    = 0.0; out.offload_to_amd_bias    = 0.0; }
         if (!has_cpu) { out.cpu_share    = 0.0; out.offload_to_cpu_bias    = 0.0; }
+
+        out.amd_share    = std::max(0.0, sota_common::sanitize_finite_f64(out.amd_share, 0.0));
+        out.nvidia_share = std::max(0.0, sota_common::sanitize_finite_f64(out.nvidia_share, 0.0));
+        out.cpu_share    = std::max(0.0, sota_common::sanitize_finite_f64(out.cpu_share, 0.0));
 
         const double total = out.amd_share + out.nvidia_share + out.cpu_share;
         if (total > 1e-9) {

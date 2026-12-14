@@ -598,8 +598,7 @@ static inline bool strata_wmma_gemm_dispatch(const uint16_t* X, const uint16_t* 
     }
 
     // Opt-in small-M tile hint: for 16 <= T < 32 with wide N >= 64, 64x64_4w gives 4x better W reuse in LDS.
-    const bool small_m_prefer_64x64 = wmma_splitk_hints_enabled() && T >= 16 && N >= 64 && K >= 1024;
-    if (aligned16 && ((T >= 32 && N >= 32) || small_m_prefer_64x64)) {
+    if (aligned16 && ((T >= 32 && N >= 32) || (T >= 16 && N >= 64 && K >= 1024 && wmma_splitk_hints_enabled()))) {
         dim3 block(128);
         dim3 grid((uint32_t) ((N + 63) / 64), (uint32_t) ((T + 63) / 64), 1);
         if (swizzle) {
@@ -642,16 +641,24 @@ bool strata_wmma_gemm_bf16(const uint16_t* X, const uint16_t* W, float* Y,
 // ===========================================================================
 #include "wmma_gemm_pfg.cuh"
 
-bool strata_pf_hcdown_bf16(const uint16_t* X, int64_t ldx, const uint16_t* Wd, const uint16_t* Wi, int64_t nd,
-                           int64_t ni, float* lo, float* inj, int64_t T, int64_t K, void* stream) {
-    if (!X || !Wd || !Wi || !lo || !inj || T < 64 || nd < 1 || ni < 0 || K < 64 || K % 64 != 0 || ldx < K || ldx % 8 != 0) return false;
+static inline bool hcdown_validate_grid(const uint16_t* X, int64_t ldx, const uint16_t* Wd, const uint16_t* Wi,
+                                        int64_t nd, int64_t ni, const void* lo, const void* inj, int64_t T, int64_t K,
+                                        unsigned& grid_out) {
+    if (!X || !Wd || !Wi || !lo || !inj || T < 64 || nd < 1 || ni < 0 || K < 64 || K % 64 != 0 || ldx < K || ldx % 8 != 0)
+        return false;
     if ((((uintptr_t) X | (uintptr_t) Wd | (uintptr_t) Wi) & 15u) != 0) return false;
     if (T > (1LL << 30) || K > (1LL << 30) || ldx > (1LL << 30) || nd > (1LL << 30) || ni > (1LL << 30)) return false;
     if (!strata_wmma_gfx11_device()) return false;
-    const int64_t mt = (T + pfg::BM - 1) / pfg::BM;
-    const int64_t grid64 = mt * ((nd + ni + 127) / 128);
+    const int64_t grid64 = ((T + pfg::BM - 1) / pfg::BM) * ((nd + ni + 127) / 128);
     if (grid64 <= 0 || grid64 > 0xFFFFFFFFLL) return false;
-    const unsigned grid = (unsigned) grid64;
+    grid_out = (unsigned) grid64;
+    return true;
+}
+
+bool strata_pf_hcdown_bf16(const uint16_t* X, int64_t ldx, const uint16_t* Wd, const uint16_t* Wi, int64_t nd,
+                           int64_t ni, float* lo, float* inj, int64_t T, int64_t K, void* stream) {
+    unsigned grid = 0;
+    if (!hcdown_validate_grid(X, ldx, Wd, Wi, nd, ni, lo, inj, T, K, grid)) return false;
     pfg::kernel_hcdown<<<grid, 256, 0, static_cast<hipStream_t>(stream)>>>(X, (int) ldx, Wd, Wi, (int) nd, (int) ni,
                                                                             lo, inj, (int) T, (int) K);
     return hipGetLastError() == hipSuccess;
@@ -660,15 +667,8 @@ bool strata_pf_hcdown_bf16(const uint16_t* X, int64_t ldx, const uint16_t* Wd, c
 bool strata_pf_hcdown_silu_bf16(const uint16_t* X, int64_t ldx, const uint16_t* Wd, const uint16_t* Wi, int64_t nd,
                                 int64_t ni, uint16_t* lo16, float* inj, int64_t T, int64_t K, float inv_hc,
                                 bool out_f16, void* stream) {
-    if (!X || !Wd || !Wi || !lo16 || !inj || T < 64 || nd < 1 || ni < 0 || K < 64 || K % 64 != 0 || ldx < K || ldx % 8 != 0)
-        return false;
-    if ((((uintptr_t) X | (uintptr_t) Wd | (uintptr_t) Wi) & 15u) != 0) return false;
-    if (T > (1LL << 30) || K > (1LL << 30) || ldx > (1LL << 30) || nd > (1LL << 30) || ni > (1LL << 30)) return false;
-    if (!strata_wmma_gfx11_device()) return false;
-    const int64_t mt = (T + pfg::BM - 1) / pfg::BM;
-    const int64_t grid64 = mt * ((nd + ni + 127) / 128);
-    if (grid64 <= 0 || grid64 > 0xFFFFFFFFLL) return false;
-    const unsigned grid = (unsigned) grid64;
+    unsigned grid = 0;
+    if (!hcdown_validate_grid(X, ldx, Wd, Wi, nd, ni, lo16, inj, T, K, grid)) return false;
     hipStream_t s = static_cast<hipStream_t>(stream);
     if (out_f16) {
         pfg::kernel_hcdown_silu<true><<<grid, 256, 0, s>>>(X, (int) ldx, Wd, Wi, (int) nd, (int) ni, lo16, inj, (int) T, (int) K, inv_hc);

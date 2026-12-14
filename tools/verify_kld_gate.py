@@ -59,6 +59,7 @@ GRADE_RANK = {
 }
 
 LOGIT_EXTENSIONS = (".logits", ".bin", ".f32")
+_RUN_SUFFIX_RE = re.compile(r"_r\d+$")
 
 
 # ---------------------------------------------------------------------------
@@ -119,6 +120,8 @@ def load_logit_dump(
     vocab_size: Optional[int] = None,
 ) -> LogitDump:
     """Load a Strata --dump-logits (headered) or raw float32 logit dump."""
+    if fmt not in ("auto", "headered", "raw"):
+        raise ValueError(f"Unsupported format: {fmt}")
     if not path.is_file():
         raise FileNotFoundError(f"Logit dump not found: {path}")
 
@@ -126,11 +129,6 @@ def load_logit_dump(
     nbytes = len(raw)
     if nbytes == 0:
         raise ValueError(f"Logit dump is empty: {path}")
-
-    detected_fmt: str
-    n_vocab: int
-    n_rows: int
-    payload: memoryview
 
     def _try_headered() -> Optional[Tuple[int, int]]:
         if nbytes < 8:
@@ -140,59 +138,34 @@ def load_logit_dump(
             return h_vocab, h_rows
         return None
 
-    if fmt == "headered":
-        hdr = _try_headered()
-        if hdr is None:
-            raise ValueError(
-                f"{path}: invalid headered --dump-logits file (size={nbytes} bytes)"
-            )
-        n_vocab, n_rows = hdr
-        detected_fmt = "headered"
-        payload = memoryview(raw)[8:]
-    elif fmt == "raw":
+    def _parse_raw(size_err: str) -> Tuple[int, int]:
         if nbytes % 4 != 0:
-            raise ValueError(
-                f"{path}: raw float32 file size {nbytes} is not a multiple of 4"
-            )
+            raise ValueError(size_err)
         total_floats = nbytes // 4
         if vocab_size is not None:
             if vocab_size <= 0 or total_floats % vocab_size != 0:
                 raise ValueError(
                     f"{path}: {total_floats} floats not divisible by --vocab-size {vocab_size}"
                 )
-            n_vocab = vocab_size
-            n_rows = total_floats // vocab_size
-        else:
-            n_vocab = total_floats
-            n_rows = 1
+            return vocab_size, total_floats // vocab_size
+        return total_floats, 1
+
+    hdr = _try_headered() if fmt in ("headered", "auto") else None
+    if hdr is not None:
+        n_vocab, n_rows = hdr
+        detected_fmt = "headered"
+        payload = memoryview(raw)[8:]
+    elif fmt == "headered":
+        raise ValueError(f"{path}: invalid headered --dump-logits file (size={nbytes} bytes)")
+    else:
+        err = (
+            f"{path}: raw float32 file size {nbytes} is not a multiple of 4"
+            if fmt == "raw"
+            else f"{path}: file size {nbytes} is neither headered --dump-logits nor raw float32"
+        )
+        n_vocab, n_rows = _parse_raw(err)
         detected_fmt = "raw"
         payload = memoryview(raw)
-    elif fmt == "auto":
-        hdr = _try_headered()
-        if hdr is not None:
-            n_vocab, n_rows = hdr
-            detected_fmt = "headered"
-            payload = memoryview(raw)[8:]
-        else:
-            if nbytes % 4 != 0:
-                raise ValueError(
-                    f"{path}: file size {nbytes} is neither headered --dump-logits nor raw float32"
-                )
-            total_floats = nbytes // 4
-            if vocab_size is not None:
-                if vocab_size <= 0 or total_floats % vocab_size != 0:
-                    raise ValueError(
-                        f"{path}: {total_floats} floats not divisible by --vocab-size {vocab_size}"
-                    )
-                n_vocab = vocab_size
-                n_rows = total_floats // vocab_size
-            else:
-                n_vocab = total_floats
-                n_rows = 1
-            detected_fmt = "raw"
-            payload = memoryview(raw)
-    else:
-        raise ValueError(f"Unsupported format: {fmt}")
 
     vals = array.array("f")
     vals.frombytes(payload)
@@ -222,31 +195,29 @@ def _log_sum_exp(row: Sequence[float]) -> Tuple[float, int]:
     if not row:
         raise ValueError("Empty logit row")
 
-    max_val = row[0]
-    if not math.isfinite(max_val):
-        raise ValueError("Non-finite logit encountered")
+    _isfinite = math.isfinite
+    _exp = math.exp
+    max_val = -math.inf
     max_idx = 0
 
-    for idx in range(1, len(row)):
-        v = row[idx]
-        if not math.isfinite(v):
+    for idx, v in enumerate(row):
+        if not _isfinite(v):
             raise ValueError(f"Non-finite logit at index {idx}")
         if v > max_val:
             max_val = v
             max_idx = idx
 
-    exp_sum = math.fsum(math.exp(v - max_val) for v in row)
+    exp_sum = math.fsum(_exp(v - max_val) for v in row)
     return max_val + math.log(exp_sum), max_idx
 
 
 def _topk_indices(row: Sequence[float], k: int) -> List[int]:
     """Return top-k indices sorted by descending logit (ties broken by smaller index)."""
-    n = len(row)
-    k = min(k, n)
+    k = min(k, len(row))
     if k <= 0:
         return []
     # Negate index so smaller index wins ties when values are equal
-    return heapq.nlargest(k, range(n), key=lambda i: (row[i], -i))
+    return [-neg_i for _, neg_i in heapq.nlargest(k, ((v, -i) for i, v in enumerate(row)))]
 
 
 def compute_row_metrics(
@@ -267,21 +238,20 @@ def compute_row_metrics(
     lse_base, top1_base = _log_sum_exp(base_row)
     lse_cand, top1_cand = _log_sum_exp(cand_row)
 
+    _exp = math.exp
     kl_terms: List[float] = []
+    append_term = kl_terms.append
     max_abs_diff = 0.0
 
-    for i in range(n):
-        a = base_row[i]
-        b = cand_row[i]
+    for a, b in zip(base_row, cand_row):
         diff = abs(a - b)
         if diff > max_abs_diff:
             max_abs_diff = diff
 
         log_pa = a - lse_base
-        log_pb = b - lse_cand
-        pa = math.exp(log_pa)
+        pa = _exp(log_pa)
         if pa > 0.0:
-            kl_terms.append(pa * (log_pa - log_pb))
+            append_term(pa * (log_pa - (b - lse_cand)))
 
     kl = max(0.0, math.fsum(kl_terms))
     top1_match = top1_base == top1_cand
@@ -325,9 +295,19 @@ def grade_kld(
     silver_max: float = DEFAULT_SILVER_MAX_KL,
 ) -> str:
     """Grade a KL divergence value against Fixed-Baseline thresholds."""
-    if not math.isfinite(gold_max) or not math.isfinite(silver_max):
-        raise ValueError(f"Thresholds must be finite: gold_max={gold_max}, silver_max={silver_max}")
-    if not math.isfinite(kl):
+    if (
+        isinstance(gold_max, bool)
+        or isinstance(silver_max, bool)
+        or not math.isfinite(gold_max)
+        or not math.isfinite(silver_max)
+        or gold_max < 0.0
+        or silver_max < gold_max
+    ):
+        raise ValueError(
+            f"Thresholds must be finite with 0 <= gold_max <= silver_max: "
+            f"gold_max={gold_max}, silver_max={silver_max}"
+        )
+    if isinstance(kl, bool) or not math.isfinite(kl):
         return GRADE_REJECT
     if kl <= gold_max:
         return GRADE_GOLD
@@ -362,14 +342,12 @@ def compare_dumps(
     vocab = base_dump.vocab_size
     if rows <= 0 or vocab <= 0:
         raise ValueError(f"Invalid dump shape for {arm_name}/{case_name}: ({rows}, {vocab})")
-    byte_exact = base_dump.raw_bytes == cand_dump.raw_bytes
 
-    if byte_exact:
-        # Validate finiteness even for byte-exact dumps
-        for r in range(rows):
-            start = r * vocab
-            row_slice = base_dump.values[start : start + vocab]
-            _log_sum_exp(row_slice)
+    if base_dump.raw_bytes == cand_dump.raw_bytes:
+        # Validate finiteness even for byte-exact dumps without running exp() per logit
+        if not all(map(math.isfinite, base_dump.values)):
+            raise ValueError("Non-finite logit encountered")
+        grade = grade_kld(0.0, gold_max=gold_max, silver_max=silver_max)
         return CaseResult(
             arm=arm_name,
             case=case_name,
@@ -385,9 +363,11 @@ def compare_dumps(
             top5_agreement=1.0,
             max_abs_logit_diff=0.0,
             byte_exact=True,
-            grade=GRADE_GOLD,
+            grade=grade,
         )
 
+    base_mv = memoryview(base_dump.values)
+    cand_mv = memoryview(cand_dump.values)
     kls: List[float] = []
     top1_hits = 0
     top5_sum = 0.0
@@ -397,8 +377,8 @@ def compare_dumps(
         start = r * vocab
         end = start + vocab
         kl, top1_ok, top5_ov, row_max_abs = compute_row_metrics(
-            base_dump.values[start:end],
-            cand_dump.values[start:end],
+            base_mv[start:end],
+            cand_mv[start:end],
         )
         kls.append(kl)
         if top1_ok:
@@ -409,8 +389,6 @@ def compare_dumps(
 
     kl_mean = math.fsum(kls) / float(rows)
     kl_max = max(kls)
-    top1_agree = top1_hits / float(rows)
-    top5_agree = top5_sum / float(rows)
     # Fixed-baseline gate grades on worst-row KL (kl_max) so a single-token blowup
     # cannot hide behind kl_mean; for 1-row dumps kl_mean == kl_max.
     grade = grade_kld(kl_max, gold_max=gold_max, silver_max=silver_max)
@@ -428,8 +406,8 @@ def compare_dumps(
         kl_mean=kl_mean,
         kl_max=kl_max,
         top1_matches=top1_hits,
-        top1_agreement=top1_agree,
-        top5_agreement=top5_agree,
+        top1_agreement=top1_hits / float(rows),
+        top5_agreement=top5_sum / float(rows),
         max_abs_logit_diff=max_abs,
         byte_exact=False,
         grade=grade,
@@ -442,17 +420,16 @@ def compare_dumps(
 
 
 def _list_logit_files(directory: Path) -> List[Path]:
-    files = [
+    return [
         p
         for p in sorted(directory.iterdir())
         if p.is_file() and p.suffix.lower() in LOGIT_EXTENSIONS
     ]
-    return files
 
 
 def _case_stem_without_run(stem: str) -> str:
     """Normalize `ja_r2` -> `ja` for run-indexed fallback matching against `base_w9`."""
-    return re.sub(r"_r\d+$", "", stem)
+    return _RUN_SUFFIX_RE.sub("", stem)
 
 
 def _match_candidate_to_baseline(
@@ -461,14 +438,11 @@ def _match_candidate_to_baseline(
     base_by_stem: Dict[str, Path],
     base_by_prefix: Dict[str, Path],
 ) -> Optional[Path]:
-    if cand_file.name in base_by_name:
-        return base_by_name[cand_file.name]
-    if cand_file.stem in base_by_stem:
-        return base_by_stem[cand_file.stem]
-    prefix = _case_stem_without_run(cand_file.stem)
-    if prefix in base_by_prefix:
-        return base_by_prefix[prefix]
-    return None
+    return (
+        base_by_name.get(cand_file.name)
+        or base_by_stem.get(cand_file.stem)
+        or base_by_prefix.get(_case_stem_without_run(cand_file.stem))
+    )
 
 
 def parse_candidate_spec(spec: str) -> Tuple[str, Path]:
@@ -478,8 +452,7 @@ def parse_candidate_spec(spec: str) -> Tuple[str, Path]:
         p = Path(raw_path)
         return name.strip() or p.stem, p
     p = Path(spec)
-    arm_name = p.name if p.is_dir() else p.stem
-    return arm_name, p
+    return (p.name if p.is_dir() else p.stem), p
 
 
 def evaluate_arms(
@@ -498,80 +471,56 @@ def evaluate_arms(
     base_cache: Dict[Path, LogitDump] = {}
 
     def _get_base(p: Path) -> LogitDump:
-        if p not in base_cache:
-            base_cache[p] = load_logit_dump(p, fmt=fmt, vocab_size=vocab_size)
-        return base_cache[p]
+        dump = base_cache.get(p)
+        if dump is None:
+            dump = load_logit_dump(p, fmt=fmt, vocab_size=vocab_size)
+            base_cache[p] = dump
+        return dump
+
+    single_base: Optional[LogitDump] = None
+    base_by_name: Dict[str, Path] = {}
+    base_by_stem: Dict[str, Path] = {}
+    base_by_prefix: Dict[str, Path] = {}
 
     if baseline.is_file():
-        base_dump = _get_base(baseline)
-        for arm_name, cand_path in candidate_specs:
-            if cand_path.is_dir():
-                cand_files = _list_logit_files(cand_path)
-                if not cand_files:
-                    raise ValueError(f"No logit dump files found in {cand_path}")
-                cases = [
-                    compare_dumps(
-                        arm_name=arm_name,
-                        case_name=cf.stem,
-                        base_dump=base_dump,
-                        cand_dump=load_logit_dump(cf, fmt=fmt, vocab_size=vocab_size),
-                        gold_max=gold_max,
-                        silver_max=silver_max,
-                    )
-                    for cf in cand_files
-                ]
-            else:
-                cases = [
-                    compare_dumps(
-                        arm_name=arm_name,
-                        case_name=cand_path.stem,
-                        base_dump=base_dump,
-                        cand_dump=load_logit_dump(
-                            cand_path, fmt=fmt, vocab_size=vocab_size
-                        ),
-                        gold_max=gold_max,
-                        silver_max=silver_max,
-                    )
-                ]
-            arm_results.append(_aggregate_arm(arm_name, cases))
+        single_base = _get_base(baseline)
     else:
         base_files = _list_logit_files(baseline)
         if not base_files:
             raise ValueError(f"No logit dump files found in baseline directory: {baseline}")
-        base_by_name = {p.name: p for p in base_files}
-        base_by_stem = {p.stem: p for p in base_files}
-        base_by_prefix: Dict[str, Path] = {}
         for p in base_files:
-            pref = _case_stem_without_run(p.stem)
-            base_by_prefix.setdefault(pref, p)
+            base_by_name[p.name] = p
+            base_by_stem[p.stem] = p
+            base_by_prefix.setdefault(_case_stem_without_run(p.stem), p)
 
-        for arm_name, cand_path in candidate_specs:
-            cand_files = (
-                _list_logit_files(cand_path) if cand_path.is_dir() else [cand_path]
-            )
-            if not cand_files:
-                raise ValueError(f"No logit dump files found for arm '{arm_name}': {cand_path}")
+    for arm_name, cand_path in candidate_specs:
+        cand_files = _list_logit_files(cand_path) if cand_path.is_dir() else [cand_path]
+        if not cand_files:
+            raise ValueError(f"No logit dump files found for arm '{arm_name}': {cand_path}")
 
-            cases: List[CaseResult] = []
-            for cf in cand_files:
-                bf = _match_candidate_to_baseline(
-                    cf, base_by_name, base_by_stem, base_by_prefix
-                )
+        cases: List[CaseResult] = []
+        for cf in cand_files:
+            if single_base is not None:
+                base_dump = single_base
+            else:
+                bf = _match_candidate_to_baseline(cf, base_by_name, base_by_stem, base_by_prefix)
                 if bf is None:
                     raise FileNotFoundError(
                         f"No matching baseline file in {baseline} for candidate {cf.name}"
                     )
-                cases.append(
-                    compare_dumps(
-                        arm_name=arm_name,
-                        case_name=cf.stem,
-                        base_dump=_get_base(bf),
-                        cand_dump=load_logit_dump(cf, fmt=fmt, vocab_size=vocab_size),
-                        gold_max=gold_max,
-                        silver_max=silver_max,
-                    )
+                base_dump = _get_base(bf)
+
+            cases.append(
+                compare_dumps(
+                    arm_name=arm_name,
+                    case_name=cf.stem,
+                    base_dump=base_dump,
+                    cand_dump=load_logit_dump(cf, fmt=fmt, vocab_size=vocab_size),
+                    gold_max=gold_max,
+                    silver_max=silver_max,
                 )
-            arm_results.append(_aggregate_arm(arm_name, cases))
+            )
+        arm_results.append(_aggregate_arm(arm_name, cases))
 
     return arm_results
 
@@ -580,23 +529,17 @@ def _aggregate_arm(arm_name: str, cases: List[CaseResult]) -> ArmResult:
     n = len(cases)
     if n == 0:
         raise ValueError(f"Cannot aggregate arm '{arm_name}' with zero cases")
-    kl_mean = math.fsum(c.kl_mean for c in cases) / float(n)
-    kl_max = max(c.kl_max for c in cases)
-    top1_agree = math.fsum(c.top1_agreement for c in cases) / float(n)
-    top5_agree = math.fsum(c.top5_agreement for c in cases) / float(n)
-    max_abs = max(c.max_abs_logit_diff for c in cases)
-    all_exact = all(c.byte_exact for c in cases)
-    arm_grade = worst_grade([c.grade for c in cases])
+    inv_n = 1.0 / float(n)
     return ArmResult(
         arm=arm_name,
         cases=cases,
-        kl_mean=kl_mean,
-        kl_max=kl_max,
-        top1_agreement=top1_agree,
-        top5_agreement=top5_agree,
-        max_abs_logit_diff=max_abs,
-        all_byte_exact=all_exact,
-        grade=arm_grade,
+        kl_mean=math.fsum(c.kl_mean for c in cases) * inv_n,
+        kl_max=max(c.kl_max for c in cases),
+        top1_agreement=math.fsum(c.top1_agreement for c in cases) * inv_n,
+        top5_agreement=math.fsum(c.top5_agreement for c in cases) * inv_n,
+        max_abs_logit_diff=max(c.max_abs_logit_diff for c in cases),
+        all_byte_exact=all(c.byte_exact for c in cases),
+        grade=worst_grade([c.grade for c in cases]),
     )
 
 
@@ -611,10 +554,11 @@ def build_report(
     gold_max: float = DEFAULT_GOLD_MAX_KL,
     silver_max: float = DEFAULT_SILVER_MAX_KL,
 ) -> Dict[str, object]:
-    all_cases = [c for a in arms for c in a.cases]
     counts = {GRADE_GOLD: 0, GRADE_SILVER: 0, GRADE_REJECT: 0}
+    total_cases = 0
     for a in arms:
         counts[a.grade] = counts.get(a.grade, 0) + 1
+        total_cases += len(a.cases)
 
     overall = worst_grade([a.grade for a in arms]) if arms else GRADE_GOLD
     return {
@@ -627,7 +571,7 @@ def build_report(
         },
         "summary": {
             "total_arms": len(arms),
-            "total_cases": len(all_cases),
+            "total_cases": total_cases,
             "gold_arms": counts[GRADE_GOLD],
             "silver_arms": counts[GRADE_SILVER],
             "reject_arms": counts[GRADE_REJECT],
@@ -1039,8 +983,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         gold_max=args.gold_threshold,
         silver_max=args.silver_threshold,
     )
-    md_text = render_markdown(report)
-    json_text = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
+
+    need_json = args.out_json is not None or (not args.quiet and args.json)
+    need_md = args.out_md is not None or (not args.quiet and not args.json)
+    json_text = (json.dumps(report, indent=2, ensure_ascii=False) + "\n") if need_json else ""
+    md_text = render_markdown(report) if need_md else ""
 
     if args.out_json is not None:
         _atomic_write_text(args.out_json, json_text)

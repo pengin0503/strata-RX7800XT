@@ -1,6 +1,6 @@
 // src/quant/selfcheck.cpp - the layer's start-up self-checks (see selfcheck.hpp for what they do and do not prove).
-// Zen 5 optimized: zero per-iteration scratch heap allocations, AVX-512F/AVX2 Q8_K bsum acceleration,
-// L1D prefetching, expanded edge-case numerical coverage, non-finite rejection, and opt-in Fixed-Baseline KLD / IQ2 gate.
+// Zen 5 optimized: zero per-iteration scratch heap allocations, AVX-512F Q8_K bsum acceleration,
+// expanded edge-case numerical coverage, non-finite rejection, and opt-in Fixed-Baseline KLD / IQ2 gate.
 #include "strata/quant/selfcheck.hpp"
 
 #include <algorithm>
@@ -11,7 +11,7 @@
 #include <mutex>
 #include <vector>
 
-#if defined(__AVX512F__) || defined(__AVX2__)
+#if defined(__AVX512F__)
 #include <immintrin.h>
 #endif
 
@@ -22,7 +22,6 @@ namespace strata::quant {
 namespace {
 
 constexpr double kSelfcheckKldGoldCap = 0.001;
-constexpr double kSelfcheckKldSilverCap = 0.005;
 
 bool strict_kld_gate_enabled() noexcept {
     const char* raw = std::getenv("STRATA_QUANT_STRICT_KLD_GATE");
@@ -138,6 +137,21 @@ inline bool same_finite_float(float a, float b) noexcept {
     return std::memcmp(&a, &b, sizeof a) == 0 || (a == b);
 }
 
+bool verify_dot_once(const DotKernel& k, int n, const std::vector<uint8_t>& w, const std::vector<uint8_t>& a,
+                     const char* tag, int tag_val, std::string* why) {
+    float ref = 0.f, got = 0.f;
+    dot_ref(k.weight, n, &ref, w.data(), a.data());
+    k.fn(n, &got, w.data(), a.data());
+    if (same_finite_float(ref, got)) return true;
+    if (why) {
+        char buf[180];
+        std::snprintf(buf, sizeof buf, "%s: %s=%d reference %.9g (%08x) kernel %.9g (%08x)",
+                      k.name, tag, tag_val, ref, f32_to_bits(ref), got, f32_to_bits(got));
+        *why = buf;
+    }
+    return false;
+}
+
 // Computes KL(P_ref || P_got) on softmax-normalized logit vectors for KLD gate verification.
 // Zero heap allocation for standard n <= 64 channel vectors.
 double compute_softmax_kld(const double* ref_logits, const double* got_logits, size_t n) noexcept {
@@ -179,13 +193,13 @@ double compute_softmax_kld(const double* ref_logits, const double* got_logits, s
 
 bool check_dot_kld_and_tolerance(const DotKernel& k, int unit, std::vector<uint8_t>& w,
                                  std::vector<uint8_t>& a, std::string* why) {
-    // 16 synthetic logit channels over 2*unit elements with non-dyadic scales to verify
-    // numerical tolerance and Fixed-Baseline KLD <= 0.001 (Gold) / <= 0.005 (Silver).
+    // 16 synthetic logit channels over 2*unit elements to verify numerical tolerance and Fixed-Baseline KLD <= 0.001.
     const int n = unit * 2;
     constexpr int kChannels = 16;
     Rng r(0x51D000ull + (uint64_t) k.weight * 131ull);
     double ref_logits[kChannels] = {};
     double got_logits[kChannels] = {};
+    const double norm = 1.0 / std::max(1.0, (double) n * 0.5);
 
     for (int ch = 0; ch < kChannels; ++ch) {
         make_weights_into(k.weight, n, r, w);
@@ -202,8 +216,7 @@ bool check_dot_kld_and_tolerance(const DotKernel& k, int unit, std::vector<uint8
             return false;
         }
         const float abs_err = std::fabs(ref - got);
-        const float denom = std::max(1.0f, std::fabs(ref));
-        const float rel_err = abs_err / denom;
+        const float rel_err = abs_err / std::max(1.0f, std::fabs(ref));
         if (abs_err > 1e-4f && rel_err > 1e-3f) {
             if (why) {
                 char buf[180];
@@ -212,14 +225,12 @@ bool check_dot_kld_and_tolerance(const DotKernel& k, int unit, std::vector<uint8
             }
             return false;
         }
-        // Normalize into typical logit dynamic range [-4, +4] for KLD evaluation.
-        const double norm = 1.0 / std::max(1.0, (double) n * 0.5);
         ref_logits[ch] = (double) ref * norm;
         got_logits[ch] = (double) got * norm;
     }
 
     const double kld = compute_softmax_kld(ref_logits, got_logits, kChannels);
-    if (!std::isfinite(kld) || kld > kSelfcheckKldGoldCap || kld > kSelfcheckKldSilverCap) {
+    if (!std::isfinite(kld) || kld > kSelfcheckKldGoldCap) {
         if (why) {
             char buf[180];
             std::snprintf(buf, sizeof buf, "%s: fixed-baseline KLD gate rejected (delta_kld=%.6g > %.3g)", k.name, kld, kSelfcheckKldGoldCap);
@@ -245,9 +256,8 @@ bool check_dot(const DotKernel& k, std::string* why) {
 
     const TypeInfo* ti = type_info(k.weight);
     const TypeInfo* ai = type_info(k.act);
-    if (ti == nullptr || ai == nullptr) return false;
+    if (ti == nullptr || ai == nullptr || ti->blck <= 0 || ai->blck <= 0) return false;
     const int unit = ti->blck > ai->blck ? ti->blck : ai->blck;
-    const int counts[] = {1, 2, 3, 5};
     // Pre-allocate reusable weight/activation buffers once for the entire self-check.
     std::vector<uint8_t> w;
     std::vector<uint8_t> a;
@@ -255,23 +265,12 @@ bool check_dot(const DotKernel& k, std::string* why) {
     a.reserve((size_t) (unit * 5 / ai->blck) * ai->bytes);
 
     Rng r((uint64_t) k.weight * 1000 + 7);
-    for (int c : counts) {
+    for (int c : {1, 2, 3, 5}) {
         const int n = unit * c;
         for (int rep = 0; rep < 3; ++rep) {
             make_weights_into(k.weight, n, r, w);
             make_act_into(k.act, n, r, 0, a);
-            float ref = 0.f, got = 0.f;
-            dot_ref(k.weight, n, &ref, w.data(), a.data());
-            k.fn(n, &got, w.data(), a.data());
-            if (!same_finite_float(ref, got)) {
-                if (why) {
-                    char buf[180];
-                    std::snprintf(buf, sizeof buf, "%s: n=%d reference %.9g (%08x) kernel %.9g (%08x)", k.name, n, ref, f32_to_bits(ref), got,
-                                  f32_to_bits(got));
-                    *why = buf;
-                }
-                return false;
-            }
+            if (!verify_dot_once(k, n, w, a, "n", n, why)) return false;
         }
     }
 
@@ -280,18 +279,7 @@ bool check_dot(const DotKernel& k, std::string* why) {
         const int n = unit * 2;
         make_weights_into(k.weight, n, r, w);
         make_act_into(k.act, n, r, mode, a);
-        float ref = 0.f, got = 0.f;
-        dot_ref(k.weight, n, &ref, w.data(), a.data());
-        k.fn(n, &got, w.data(), a.data());
-        if (!same_finite_float(ref, got)) {
-            if (why) {
-                char buf[180];
-                std::snprintf(buf, sizeof buf, "%s: edge mode=%d reference %.9g (%08x) kernel %.9g (%08x)", k.name, mode, ref, f32_to_bits(ref),
-                              got, f32_to_bits(got));
-                *why = buf;
-            }
-            return false;
-        }
+        if (!verify_dot_once(k, n, w, a, "edge mode", mode, why)) return false;
     }
 
     if (strict_kld_gate_enabled()) {
@@ -306,7 +294,7 @@ bool check_act(const ActKernel& k, std::string* why) {
         return false;
     }
     const TypeInfo* ti = type_info(k.act);
-    if (ti == nullptr) return false;
+    if (ti == nullptr || ti->blck <= 0) return false;
     const ActKernel* ref = nullptr;
     const ActTable g = generic_act_table();
     for (int i = 0; i < g.n; ++i)
@@ -319,18 +307,22 @@ bool check_act(const ActKernel& k, std::string* why) {
     x.reserve((size_t) ti->blck * 5);
     a.reserve((size_t) 5 * ti->bytes);
     b.reserve((size_t) 5 * ti->bytes);
+    auto verify_act = [&](int n, const char* msg) -> bool {
+        ref->fn(x.data(), a.data(), n);
+        k.fn(x.data(), b.data(), n);
+        if (std::memcmp(a.data(), b.data(), a.size()) != 0) {
+            if (why) *why = std::string(k.name) + msg;
+            return false;
+        }
+        return true;
+    };
     for (int c : {1, 2, 3, 5}) {
         const int n = ti->blck * c;
         x.resize((size_t) n);
         for (float& v : x) v = (float) ((int) (r.next() % 20001) - 10000) * (1.0f / 977.0f);   // arbitrary values, ties are improbable
         a.resize((size_t) c * ti->bytes);
         b.resize((size_t) c * ti->bytes);
-        ref->fn(x.data(), a.data(), n);
-        k.fn(x.data(), b.data(), n);
-        if (std::memcmp(a.data(), b.data(), a.size()) != 0) {
-            if (why) *why = std::string(k.name) + ": the blocks differ from the reference quantizer";
-            return false;
-        }
+        if (!verify_act(n, ": the blocks differ from the reference quantizer")) return false;
     }
     // Zero-vector edge case: ensures zero scale handling matches reference without NaN/Inf.
     {
@@ -338,12 +330,7 @@ bool check_act(const ActKernel& k, std::string* why) {
         x.assign((size_t) n, 0.0f);
         a.assign((size_t) 2 * ti->bytes, 0);
         b.assign((size_t) 2 * ti->bytes, 0);
-        ref->fn(x.data(), a.data(), n);
-        k.fn(x.data(), b.data(), n);
-        if (std::memcmp(a.data(), b.data(), a.size()) != 0) {
-            if (why) *why = std::string(k.name) + ": zero-vector quantization differs from reference";
-            return false;
-        }
+        if (!verify_act(n, ": zero-vector quantization differs from reference")) return false;
     }
     return true;
 }
@@ -358,8 +345,31 @@ Verdicts& verdicts() {
     return *x;
 }
 uint64_t key(int kind, Type t, Arith a, Isa i, bool strict_gate) noexcept {
-    return ((uint64_t) (strict_gate ? 1 : 0) << 40) | ((uint64_t) kind << 32) | ((uint64_t) (int) t << 12) |
-           ((uint64_t) (int) a << 4) | (uint64_t) (int) i;
+    return ((uint64_t) (strict_gate ? 1 : 0) << 40) |
+           ((uint64_t) (kind & 0xFF) << 32) |
+           ((uint64_t) static_cast<uint16_t>(t) << 12) |
+           ((uint64_t) (static_cast<uint32_t>(a) & 0xFFu) << 4) |
+           ((uint64_t) (static_cast<uint32_t>(i) & 0xFu));
+}
+
+template <typename CheckFn>
+bool cached_verdict(uint64_t kk, CheckFn&& run_check) {
+    Verdicts& vd = verdicts();
+    {
+        std::lock_guard<std::mutex> lk(vd.mu);
+        for (const auto& e : vd.v) {
+            if (e.first == kk) return e.second;
+        }
+    }
+    std::string why;
+    const bool ok = run_check(&why);
+    if (!ok) std::fprintf(stderr, "strata: quant self-check failed, kernel dropped: %s\n", why.c_str());
+    std::lock_guard<std::mutex> lk(vd.mu);
+    for (const auto& e : vd.v) {
+        if (e.first == kk) return e.second;
+    }
+    vd.v.emplace_back(kk, ok);
+    return ok;
 }
 
 }  // namespace
@@ -378,34 +388,8 @@ const DotKernel* checked_dot_kernel(Type w, Arith a) noexcept {
     for (int i = 0; i < n; ++i) {
         const DotKernel* k = v[i];
         if (k == nullptr || k->fn == nullptr || !isa_ok(k->isa)) continue;
-        Verdicts& vd = verdicts();
         const uint64_t kk = key(0, w, a, k->isa, strict_gate);
-        bool known = false, ok = false;
-        {
-            std::lock_guard<std::mutex> lk(vd.mu);
-            for (const auto& e : vd.v) {
-                if (e.first == kk) {
-                    known = true;
-                    ok = e.second;
-                    break;
-                }
-            }
-        }
-        if (!known) {
-            std::string why;
-            ok = check_dot(*k, &why);
-            if (!ok) std::fprintf(stderr, "strata: quant self-check failed, kernel dropped: %s\n", why.c_str());
-            std::lock_guard<std::mutex> lk(vd.mu);
-            bool already = false;
-            for (const auto& e : vd.v) {
-                if (e.first == kk) {
-                    already = true;
-                    break;
-                }
-            }
-            if (!already) vd.v.emplace_back(kk, ok);
-        }
-        if (ok) return k;
+        if (cached_verdict(kk, [k](std::string* why) { return check_dot(*k, why); })) return k;
     }
     return nullptr;
 }
@@ -416,34 +400,8 @@ const ActKernel* checked_act_kernel(Type act, Arith a) noexcept {
     for (int ii = (int) top; ii >= 0; --ii) {
         const ActKernel* k = act_kernel(act, a, (Isa) ii);
         if (k == nullptr || k->fn == nullptr) return nullptr;
-        Verdicts& vd = verdicts();
         const uint64_t kk = key(1, act, a, k->isa, strict_gate);
-        bool known = false, ok = false;
-        {
-            std::lock_guard<std::mutex> lk(vd.mu);
-            for (const auto& e : vd.v) {
-                if (e.first == kk) {
-                    known = true;
-                    ok = e.second;
-                    break;
-                }
-            }
-        }
-        if (!known) {
-            std::string why;
-            ok = check_act(*k, &why);
-            if (!ok) std::fprintf(stderr, "strata: quant self-check failed, kernel dropped: %s\n", why.c_str());
-            std::lock_guard<std::mutex> lk(vd.mu);
-            bool already = false;
-            for (const auto& e : vd.v) {
-                if (e.first == kk) {
-                    already = true;
-                    break;
-                }
-            }
-            if (!already) vd.v.emplace_back(kk, ok);
-        }
-        if (ok) return k;
+        if (cached_verdict(kk, [k](std::string* why) { return check_act(*k, why); })) return k;
         ii = (int) k->isa;   // continue below the failed kernel's level
     }
     return nullptr;

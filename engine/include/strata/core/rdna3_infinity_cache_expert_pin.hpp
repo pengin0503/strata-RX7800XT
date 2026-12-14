@@ -140,11 +140,13 @@ class Rdna3InfinityCacheExpertPinPlanner {
 public:
     explicit Rdna3InfinityCacheExpertPinPlanner(Rdna3MallConfig config = Rdna3MallConfig{}) noexcept
         : config_(config) {
-        const uint64_t hard_cap = (config_.total_mall_bytes == kRx7800XtMallTotalBytes)
-                                      ? std::min(config_.total_mall_bytes, kRx7800XtSafeMallPinCapBytes)
-                                      : config_.total_mall_bytes;
+        const uint64_t hard_cap = std::min(config_.total_mall_bytes, kRx7800XtSafeMallPinCapBytes);
         if (config_.safe_pin_budget_bytes > hard_cap) {
             config_.safe_pin_budget_bytes = hard_cap;
+        }
+        constexpr uint64_t kDisplayVramCapMiB = 15360ULL;
+        if (config_.safe_hip_vram_cap_mib == 0u || config_.safe_hip_vram_cap_mib > kDisplayVramCapMiB) {
+            config_.safe_hip_vram_cap_mib = std::min(kRx7800XtSafeHipVramCapMiB, kDisplayVramCapMiB);
         }
     }
 
@@ -188,26 +190,34 @@ public:
         const bool learned_placement =
             config_.use_learned_placement || is_rdna3_mall_learned_placement_enabled();
 
-        std::vector<std::size_t> order(tensors.size());
-        std::iota(order.begin(), order.end(), 0);
-        std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-            const auto& ta = tensors[a];
-            const auto& tb = tensors[b];
-            const uint8_t pa = role_priority(ta.role);
-            const uint8_t pb = role_priority(tb.role);
-            if (pa != pb) return pa < pb;
-            if (learned_placement) {
-                const double ua = mall_latency_weighted_utility(
-                    ta.access_probability, ta.miss_latency_us, ta.size_bytes);
-                const double ub = mall_latency_weighted_utility(
-                    tb.access_probability, tb.miss_latency_us, tb.size_bytes);
-                if (ua != ub) return ua > ub;
-            }
-            const double proba = sanitize_prob(ta.access_probability);
-            const double probb = sanitize_prob(tb.access_probability);
-            if (proba != probb) return proba > probb;
-            if (ta.size_bytes != tb.size_bytes) return ta.size_bytes < tb.size_bytes;
-            return ta.tensor_id < tb.tensor_id;
+        // Precompute sort keys in O(N) to avoid redundant utility/isfinite/clamp work in O(N log N) comparisons.
+        struct ScoredTensor {
+            std::size_t idx;
+            uint32_t tensor_id;
+            uint32_t layer_id;
+            uint64_t size_bytes;
+            double utility;
+            double prob;
+            uint8_t prio;
+        };
+        std::vector<ScoredTensor> scored;
+        scored.reserve(tensors.size());
+        uint32_t max_layer_id = 0u;
+        for (std::size_t i = 0; i < tensors.size(); ++i) {
+            const auto& t = tensors[i];
+            const double p = sanitize_prob(t.access_probability);
+            const double u = learned_placement
+                                 ? mall_latency_weighted_utility(p, t.miss_latency_us, t.size_bytes)
+                                 : 0.0;
+            if (t.layer_id > max_layer_id) max_layer_id = t.layer_id;
+            scored.push_back(ScoredTensor{i, t.tensor_id, t.layer_id, t.size_bytes, u, p, role_priority(t.role)});
+        }
+        std::sort(scored.begin(), scored.end(), [&](const ScoredTensor& a, const ScoredTensor& b) noexcept {
+            if (a.prio != b.prio) return a.prio < b.prio;
+            if (learned_placement && a.utility != b.utility) return a.utility > b.utility;
+            if (a.prob != b.prob) return a.prob > b.prob;
+            if (a.size_bytes != b.size_bytes) return a.size_bytes < b.size_bytes;
+            return a.tensor_id < b.tensor_id;
         });
 
         uint64_t used_mall_bytes = 0;
@@ -215,47 +225,54 @@ public:
         double mall_hit_bytes = 0.0;
         std::vector<uint8_t> decided(tensors.size(), 0u);
 
-        auto try_pin = [&](std::size_t idx) -> bool {
-            const auto& t = tensors[idx];
+        auto try_pin = [&](const ScoredTensor& st) -> bool {
+            const auto& t = tensors[st.idx];
             const bool eligible_for_pin =
                 (t.role != TensorRole::ColdInfrequentWeight) &&
-                (t.size_bytes > 0) &&
-                (t.size_bytes <= config_.safe_pin_budget_bytes - used_mall_bytes);
+                (st.size_bytes > 0) &&
+                (st.size_bytes <= config_.safe_pin_budget_bytes - used_mall_bytes);
             if (!eligible_for_pin) return false;
-            const double expected_read =
-                static_cast<double>(t.size_bytes) * sanitize_prob(t.access_probability);
-            used_mall_bytes += t.size_bytes;
+            const double expected_read = static_cast<double>(st.size_bytes) * st.prob;
+            used_mall_bytes += st.size_bytes;
             mall_hit_bytes += expected_read;
             total_read_bytes += expected_read;
             summary.pinned_tensor_count += 1;
-            summary.assignments[idx] = make_assignment(t, MallCachePolicy::TemporalMallPin, true);
-            decided[idx] = 1u;
+            summary.assignments[st.idx] = make_assignment(t, MallCachePolicy::TemporalMallPin, true);
+            decided[st.idx] = 1u;
             return true;
         };
 
-        // Pass 1 (learned placement with per-layer floor): protect high-miss-cost layers from starvation
-        // while strictly honoring the <= 52 MiB MALL pin cap.
+        // Pass 1 (learned placement with round-robin per-layer floor): every layer gets its 1st
+        // pinned tensor before any layer claims a 2nd floor slot, strictly honoring <= 52 MiB MALL.
         if (learned_placement && config_.per_layer_residency_floor > 0u) {
-            std::unordered_map<uint32_t, uint32_t> layer_pinned;
-            for (std::size_t idx : order) {
-                const auto& t = tensors[idx];
-                if (t.role == TensorRole::ColdInfrequentWeight || t.size_bytes == 0u) continue;
-                uint32_t& count = layer_pinned[t.layer_id];
-                if (count >= config_.per_layer_residency_floor) continue;
-                if (try_pin(idx)) {
-                    ++count;
+            const bool use_flat = (max_layer_id < 4096u);
+            std::vector<uint32_t> flat_layer_pinned(use_flat ? static_cast<std::size_t>(max_layer_id) + 1u : 0u, 0u);
+            std::unordered_map<uint32_t, uint32_t> map_layer_pinned;
+            for (uint32_t level = 0u; level < config_.per_layer_residency_floor; ++level) {
+                bool placed_in_level = false;
+                for (const auto& st : scored) {
+                    if (decided[st.idx] != 0u) continue;
+                    const auto& t = tensors[st.idx];
+                    if (t.role == TensorRole::ColdInfrequentWeight || st.size_bytes == 0u) continue;
+                    uint32_t& count = use_flat ? flat_layer_pinned[st.layer_id] : map_layer_pinned[st.layer_id];
+                    if (count > level) continue;
+                    if (try_pin(st)) {
+                        ++count;
+                        placed_in_level = true;
+                    }
                 }
+                if (!placed_in_level) break;
             }
         }
 
         // Pass 2: fill remaining <= 52 MiB MALL budget in utility/priority order; bypass the rest.
-        for (std::size_t idx : order) {
+        for (const auto& st : scored) {
+            const std::size_t idx = st.idx;
             if (decided[idx] != 0u) continue;
-            if (try_pin(idx)) continue;
+            if (try_pin(st)) continue;
 
             const auto& t = tensors[idx];
-            const double expected_read =
-                static_cast<double>(t.size_bytes) * sanitize_prob(t.access_probability);
+            const double expected_read = static_cast<double>(st.size_bytes) * st.prob;
             total_read_bytes += expected_read;
             const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
             summary.bypassed_bytes = (t.size_bytes > max_u64 - summary.bypassed_bytes)

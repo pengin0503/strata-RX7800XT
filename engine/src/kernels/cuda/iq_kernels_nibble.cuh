@@ -21,19 +21,6 @@ namespace {
 #if STRATA_NIBBLE_KERNELS_BUILT
 namespace nibk = strata::core::nibble;
 
-// WGP-safe LDS-only barrier for gfx1101 (lgkmcnt(0) + s_barrier).
-__device__ __forceinline__ void nib_sync_lds() {
-#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
-    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
-#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
-}
 
 #if defined(__HIP_PLATFORM_AMD__)
 #define STRATA_NIB_LB(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
@@ -155,7 +142,7 @@ __device__ __forceinline__ void nib_pass_s(block_q8_1* s_x, const uint4* crow, c
     const int tok1 = ent_tok[e + min(1, n - 1)];
     const int tok2 = ent_tok[e + min(2, n - 1)];
     const int tok3 = ent_tok[e + min(3, n - 1)];
-    nib_sync_lds();
+    iq_sync_lds();
     constexpr int blocks = (int) nibk::kItems;
     constexpr int words = blocks * (int) sizeof(block_q8_1) / 4;
     constexpr int vectors = words / 4;
@@ -174,7 +161,7 @@ __device__ __forceinline__ void nib_pass_s(block_q8_1* s_x, const uint4* crow, c
             ((int*) s_x)[i] = ((const int*) (xq + (size_t) tk * blocks))[rem];
         }
     }
-    nib_sync_lds();
+    iq_sync_lds();
     if (n == 1) {
         const int o[1] = { 0 }; float s[1];
         nib_row_dot_s<TG, 1>(crow, srow, drow, s_x, o, t, s);
@@ -214,7 +201,7 @@ __device__ __forceinline__ void nib_pass_raw_fallback(block_q8_1* s_x, const uin
     const int tok1 = ent_tok[e + min(1, n - 1)];
     const int tok2 = ent_tok[e + min(2, n - 1)];
     const int tok3 = ent_tok[e + min(3, n - 1)];
-    nib_sync_lds();
+    iq_sync_lds();
     constexpr int blocks = (int) nibk::kItems;
     constexpr int words = blocks * (int) sizeof(block_q8_1) / 4;
     constexpr int vectors = words / 4;
@@ -232,22 +219,28 @@ __device__ __forceinline__ void nib_pass_raw_fallback(block_q8_1* s_x, const uin
             ((int*) s_x)[i] = ((const int*) (xq + (size_t) tk * blocks))[rem];
         }
     }
-    nib_sync_lds();
+    iq_sync_lds();
+#if defined(__HIP_PLATFORM_AMD__)
+    // On HIP, SWAR sign negation avoids __vcmpne4/__vsub4 emulation for IQ3_XXS/IQ3_S while staying bit-exact.
+    constexpr bool kRawSwar = (TG == 18 || TG == 21);
+#else
+    constexpr bool kRawSwar = (STRATA_IQ3_SWAR_NEG != 0);
+#endif
     if (n == 1) {
         const int o[1] = { 0 }; float s[1];
-        row_dot_64_sub16<TG, 1, true, false>(wrow, s_x, o, 1, t, s, nullptr);
+        row_dot_64_sub16<TG, 1, true, false, kRawSwar>(wrow, s_x, o, 1, t, s, nullptr);
         if (t == 0) dst[(size_t) e * nibk::kNFf + r] = s[0];
     } else if (n == 2) {
         const int o[2] = { 0, blocks }; float s[2];
-        row_dot_64_sub16<TG, 2, true, false>(wrow, s_x, o, 2, t, s, nullptr);
+        row_dot_64_sub16<TG, 2, true, false, kRawSwar>(wrow, s_x, o, 2, t, s, nullptr);
         if (t < 2) dst[(size_t) (e + t) * nibk::kNFf + r] = (t == 0) ? s[0] : s[1];
     } else if (n == 3) {
         const int o[3] = { 0, blocks, 2 * blocks }; float s[3];
-        row_dot_64_sub16<TG, 3, true, false>(wrow, s_x, o, 3, t, s, nullptr);
+        row_dot_64_sub16<TG, 3, true, false, kRawSwar>(wrow, s_x, o, 3, t, s, nullptr);
         if (t < 3) dst[(size_t) (e + t) * nibk::kNFf + r] = (t == 0) ? s[0] : (t == 1 ? s[1] : s[2]);
     } else {
         const int o[4] = { 0, blocks, 2 * blocks, 3 * blocks }; float s[4];
-        row_dot_64_sub16<TG, 4, true, false>(wrow, s_x, o, 4, t, s, nullptr);
+        row_dot_64_sub16<TG, 4, true, false, kRawSwar>(wrow, s_x, o, 4, t, s, nullptr);
         if (t < 4) dst[(size_t) (e + t) * nibk::kNFf + r] = (t == 0) ? s[0] : (t == 1 ? s[1] : (t == 2 ? s[2] : s[3]));
     }
 }
@@ -342,7 +335,7 @@ __device__ __forceinline__ void nib_group_p(NibXQ* s_x, float* s_d, int* s_xs, c
     dh[0] = drow[kb]; dh[1] = drow[kb + 4]; dh[2] = drow[kb + 8]; dh[3] = drow[kb + 2]; dh[4] = drow[kb + 6];
     for (int e = e0; e < e1; e += GRP_NC) {
         const int n = min(GRP_NC, e1 - e);
-        nib_sync_lds();
+        iq_sync_lds();
         for (int i = threadIdx.x; i < n * 80; i += 256) {
             const int c = i >= 240 ? 3 : i >= 160 ? 2 : i >= 80 ? 1 : 0, kk = i - 80 * c;
             const int tok = ent_tok[e + c];
@@ -361,7 +354,7 @@ __device__ __forceinline__ void nib_group_p(NibXQ* s_x, float* s_d, int* s_xs, c
                 s_xs[i] = xs;
             }
         }
-        nib_sync_lds();
+        iq_sync_lds();
         if (n == 1) {
             float s[1]; nib_row_dot_p<TG, 1>(q, sc, dh, s_x, s_d, s_xs, t, s);
             if (t == 0) dst[(size_t) e * nibk::kNFf + r] = s[0];
@@ -785,7 +778,7 @@ __global__ void STRATA_NIB_LB(kNibGgufThreads, 4) nib_gguf_kernel(NibGgufArgs a)
             const int rr = u / (int) nibk::kItems, k = u % (int) nibk::kItems;
             nib_gguf_item<TG>(sb + (size_t) rr * a.gu_row + (size_t) (k >> 3) * BB, k & 7, slot, r0 + rr, k);
         }
-        nib_sync_lds();
+        iq_sync_lds();
         const int nw = (int) (kNibGgufRows * a.gu_row / 4);
         uint32_t* dst = (uint32_t*) (a.gu + (size_t) q * a.gu_stride + (size_t) r0 * a.gu_row);
         for (int i = threadIdx.x; i < nw; i += kNibGgufThreads) {
@@ -840,7 +833,7 @@ __global__ void STRATA_NIB_LB(256, 4) nib_hash_kernel(const unsigned long long* 
     h = iq_dpp_sum_u64(h);
     __shared__ uint64_t s_h[8];
     if ((threadIdx.x & 31) == 0) s_h[threadIdx.x >> 5] = h;
-    nib_sync_lds();
+    iq_sync_lds();
     if (threadIdx.x < 32) {
         uint64_t t = (threadIdx.x < (blockDim.x >> 5)) ? s_h[threadIdx.x] : 0ull;
         t = iq_dpp_sum_u64(t);

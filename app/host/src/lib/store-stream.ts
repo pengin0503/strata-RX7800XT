@@ -51,6 +51,13 @@ import type {
   WorkspaceFile,
 } from './types';
 
+const CTRL_CHARS_RE = /[\x00-\x1f]/g;
+const CURRENCY_CODE_RE = /^[A-Za-z]{3}$/;
+const INKLING_MINI_RE = /^inkling-2-mini/i;
+
+const errMsg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+const finNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+
 /* ------------------------------------------- rAF leading-edge text coalescer */
 
 export interface StreamCoalescerOptions {
@@ -76,7 +83,7 @@ export interface StreamCoalescer {
 }
 
 export function createStreamCoalescer(opts: StreamCoalescerOptions): StreamCoalescer {
-  const waiting: ['reasoning' | 'delta', string][] = [];
+  const waiting: { kind: 'reasoning' | 'delta'; chunks: string[] }[] = [];
   let cancelScheduled: (() => void) | null = null;
   let hasFlushedFirst = false;
   let lastKind: 'reasoning' | 'delta' | null = null;
@@ -94,11 +101,12 @@ export function createStreamCoalescer(opts: StreamCoalescerOptions): StreamCoale
 
   const flushWaiting = () => {
     clearScheduled();
+    if (!waiting.length) return;
     const pending = waiting.splice(0);
-    if (!pending.length) return;
     if (opts.canWrite && !opts.canWrite()) return;
-    for (const [kind, text] of pending) {
-      if (kind === 'delta') opts.onDelta(text);
+    for (const item of pending) {
+      const text = item.chunks.length === 1 ? item.chunks[0] : item.chunks.join('');
+      if (item.kind === 'delta') opts.onDelta(text);
       else opts.onReasoning(text);
     }
   };
@@ -123,8 +131,8 @@ export function createStreamCoalescer(opts: StreamCoalescerOptions): StreamCoale
   const queueText = (kind: 'reasoning' | 'delta', text: string): boolean => {
     if (!text) return true;
     const last = waiting[waiting.length - 1];
-    if (last && last[0] === kind) last[1] += text;
-    else waiting.push([kind, text]);
+    if (last && last.kind === kind) last.chunks.push(text);
+    else waiting.push({ kind, chunks: [text] });
     const leading = !hasFlushedFirst || (lastKind === 'reasoning' && kind === 'delta');
     hasFlushedFirst = true;
     lastKind = kind;
@@ -173,20 +181,21 @@ export function buildAutoTunePayload(state: AppState, sessionId: string, body: s
 }
 
 export function applyActivityUpdate(m: ChatMessage, text: string): ChatMessage {
+  const existing = m.activity;
+  const prev = existing?.at(-1);
+  if (prev && prev.text === text) return m;
   const now = Date.now();
-  const activity = [...(m.activity ?? [])];
-  const prev = activity.at(-1);
-  if (!prev) {
-    activity.push({ text, at: now });
-  } else if (prev.text !== text) {
-    const prev2 = activity.at(-2);
-    if (prev2 && isProgressiveActivityUpdate(prev2.text, text) && isProgressiveActivityUpdate(prev.text, text)) {
-      activity[activity.length - 1] = { text, at: now };
-    } else {
-      activity.push({ text, at: now });
-    }
+  if (!existing || !existing.length) {
+    return { ...m, activity: [{ text, at: now }] };
   }
-  return { ...m, activity: activity.slice(-80) };
+  const prev2 = existing.at(-2);
+  if (prev2 && isProgressiveActivityUpdate(prev2.text, text) && isProgressiveActivityUpdate(prev!.text, text)) {
+    const activity = existing.slice(-80);
+    activity[activity.length - 1] = { text, at: now };
+    return { ...m, activity };
+  }
+  const base = existing.length >= 80 ? existing.slice(-79) : existing;
+  return { ...m, activity: [...base, { text, at: now }] };
 }
 
 export function applyResyncFrame(m: ChatMessage, frame: Record<string, unknown>): ChatMessage {
@@ -208,6 +217,7 @@ export function applyAgentToolDraftFrame(m: ChatMessage, frame: Record<string, u
   const d = frame.draft as (ToolDraft & { done?: boolean }) | undefined;
   if (!d || typeof d.id !== 'string') return m;
   const { done, ...view } = d;
+  if (done && !m.drafts?.some(x => x.id === d.id)) return m;
   const rest = (m.drafts ?? []).filter(x => x.id !== d.id);
   return { ...m, drafts: done ? (rest.length ? rest : undefined) : [...rest, view] };
 }
@@ -222,7 +232,8 @@ export function applyNativeToolFrame(m: ChatMessage, frame: Record<string, unkno
   const event = frame.event as { event: string; id: string; name?: string; arguments?: Record<string, unknown>; text?: string; ok?: boolean; ms?: number };
   if (!event?.id) return m;
   const existing = m.tools?.find(t => t.id === event.id);
-  const tool = {
+  const nextTool = {
+    ...existing,
     id: event.id,
     name: event.name ?? existing?.name ?? 'Connected tool',
     args: event.arguments ?? existing?.args ?? {},
@@ -233,15 +244,20 @@ export function applyNativeToolFrame(m: ChatMessage, frame: Record<string, unkno
     result: event.text,
     durationMs: event.ms,
   };
-  return { ...m, tools: [...(m.tools ?? []).filter(t => t.id !== tool.id), { ...existing, ...tool }] };
+  return {
+    ...m,
+    tools: existing
+      ? m.tools!.map(t => (t.id === nextTool.id ? nextTool : t))
+      : [...(m.tools ?? []), nextTool],
+  };
 }
 
 export function applyStatsFrame(m: ChatMessage, frame: Record<string, unknown>): ChatMessage {
   return {
     ...m,
-    tokens: typeof frame.tokensOut === 'number' && Number.isFinite(frame.tokensOut) ? frame.tokensOut : m.tokens,
-    tps: typeof frame.tps === 'number' && Number.isFinite(frame.tps) ? frame.tps : m.tps,
-    promptTps: typeof frame.promptTps === 'number' && Number.isFinite(frame.promptTps) ? frame.promptTps : m.promptTps,
+    tokens: finNum(frame.tokensOut) ?? m.tokens,
+    tps: finNum(frame.tps) ?? m.tps,
+    promptTps: finNum(frame.promptTps) ?? m.promptTps,
   };
 }
 
@@ -257,10 +273,11 @@ export function scheduleAutoChatTitle(
   const sessNow = state.sessions.find(s => s.id === sessionId);
   const reply = sessNow?.messages.find(m => m.id === assistantId);
   if (sessNow && sessNow.title === provisionalTitle && reply && !reply.error && reply.content.trim()) {
+    const n = nativeState();
     void api.post<{ title: string | null }>('/api/chat/title', {
       prompt: body,
       answer: reply.content.slice(0, 800),
-      nativeModelId: nativeState()?.instances.length ? nativeState()?.defaultId : undefined,
+      nativeModelId: n?.instances.length ? n.defaultId : undefined,
       remoteModel: state.remoteModel,
     }).then(res => {
       const nextTitle = typeof res?.title === 'string' ? res.title.trim() : '';
@@ -317,6 +334,10 @@ export interface EngineDeps {
 }
 
 export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
+  const setPref = (patch: Partial<AppState>) => { core.set(patch); core.savePrefs(); };
+  const setBusy = (key: string, value: boolean) => core.set(s => ({ busy: { ...s.busy, [key]: value } }));
+  const applyServing = (result: ServingState) => core.set({ serving: newestServingState(core.getState().serving, result) });
+
   /* ---------------------------------------------------------------- toasts */
   const toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const TOAST_MS = 5200;
@@ -327,7 +348,11 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
     toastTimers.delete(id);
     if (!core.getState().toasts.some((x) => x.id === id && !x.leaving)) return;
     core.set((s) => ({ toasts: s.toasts.map((x) => (x.id === id ? { ...x, leaving: true } : x)) }));
-    setTimeout(() => core.set((s) => ({ toasts: s.toasts.filter((x) => x.id !== id) })), 340);
+    setTimeout(() => {
+      if (core.getState().toasts.some((x) => x.id === id)) {
+        core.set((s) => ({ toasts: s.toasts.filter((x) => x.id !== id) }));
+      }
+    }, 340);
   }
 
   function pushToast(tone: Toast['tone'], title: string, body?: string, action?: Toast['action']): string {
@@ -349,8 +374,7 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
       if (t) clearTimeout(t);
       toastTimers.delete(gone.id);
     }
-    const kept = overflow.length ? next.slice(-3) : next;
-    core.set({ toasts: kept });
+    core.set({ toasts: overflow.length ? next.slice(-3) : next });
     if (!action) toastTimers.set(id, setTimeout(() => dismissToast(id), TOAST_MS));
     return id;
   }
@@ -381,8 +405,8 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
   function setPalette(open: boolean) { core.set({ paletteOpen: open }); }
   function setShortcuts(open: boolean) { core.set({ shortcutsOpen: open }); }
 
-  function setTheme(theme: 'dark' | 'light' | 'system') { core.set({ theme }); core.savePrefs(); }
-  function toggleRail() { core.set({ rail: !core.getState().rail }); core.savePrefs(); }
+  function setTheme(theme: 'dark' | 'light' | 'system') { setPref({ theme }); }
+  function toggleRail() { setPref({ rail: !core.getState().rail }); }
 
   let languageRequest = 0;
   let shellAnnounced = false;
@@ -395,8 +419,7 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
     const apply = () => {
       if (request !== languageRequest) return;
       setTranslationLanguage(language);
-      core.set({ language });
-      core.savePrefs();
+      setPref({ language });
       rememberShellLanguage(language);
     };
     if (catalogLoaded(language)) apply();
@@ -404,45 +427,38 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
   }
 
   function setFontFamily(fontFamily: string) {
-    core.set({ fontFamily: fontFamily.trim().slice(0, 128).replace(/[\x00-\x1f]/g, '') });
-    core.savePrefs();
+    setPref({ fontFamily: fontFamily.trim().slice(0, 128).replace(CTRL_CHARS_RE, '') });
   }
-  function setFocus(focus: boolean) { core.set({ focus }); core.savePrefs(); }
+  function setFocus(focus: boolean) { setPref({ focus }); }
   function toggleFocus() { setFocus(!core.getState().focus); }
-  function setShareTelemetry(on: boolean) { core.set({ shareTelemetry: on }); core.savePrefs(); }
+  function setShareTelemetry(on: boolean) { setPref({ shareTelemetry: on }); }
   function setContentFontSize(px: number) {
     if (!Number.isFinite(px)) return;
-    const clamped = Math.min(CONTENT_FS_MAX, Math.max(CONTENT_FS_MIN, Math.round(px)));
-    core.set({ contentFontSize: clamped });
-    core.savePrefs();
+    setPref({ contentFontSize: Math.min(CONTENT_FS_MAX, Math.max(CONTENT_FS_MIN, Math.round(px))) });
   }
-  function setDensity(density: 'comfortable' | 'compact') { core.set({ density }); core.savePrefs(); }
-  function setMotion(motion: 'system' | 'full' | 'reduced') { core.set({ motion }); core.savePrefs(); }
-  function setTransparency(transparency: 'translucent' | 'opaque') { core.set({ transparency }); core.savePrefs(); }
+  function setDensity(density: 'comfortable' | 'compact') { setPref({ density }); }
+  function setMotion(motion: 'system' | 'full' | 'reduced') { setPref({ motion }); }
+  function setTransparency(transparency: 'translucent' | 'opaque') { setPref({ transparency }); }
   function setElectricity(price: number, currency: string) {
     const ok = Number.isFinite(price) && price > 0 && price < 1000;
-    core.set({
+    setPref({
       electricityPrice: ok ? Math.round(price * 10000) / 10000 : 0,
-      electricityCurrency: /^[A-Za-z]{3}$/.test(currency) ? currency.toUpperCase() : '',
+      electricityCurrency: CURRENCY_CODE_RE.test(currency) ? currency.toUpperCase() : '',
     });
-    core.savePrefs();
   }
   function setWhileBusy(whileBusy: WhileBusy) {
-    if (!validWhileBusy(whileBusy)) return;
-    core.set({ whileBusy });
-    core.savePrefs();
+    if (validWhileBusy(whileBusy)) setPref({ whileBusy });
   }
-  function setDoneSound(doneSound: boolean) { core.set({ doneSound }); core.savePrefs(); }
-  function setApprovalNotify(approvalNotify: boolean) { core.set({ approvalNotify }); core.savePrefs(); }
-  function setAutoUpdateCheck(autoUpdateCheck: boolean) { core.set({ autoUpdateCheck: autoUpdateCheck === true }); core.savePrefs(); }
-  function markAutoUpdateChecked(at = Date.now()) { core.set({ lastAutoUpdateCheckAt: Number.isFinite(at) ? at : Date.now() }); core.savePrefs(); }
-  function setAutoChatTitle(autoChatTitle: boolean) { core.set({ autoChatTitle: autoChatTitle === true }); core.savePrefs(); }
+  function setDoneSound(doneSound: boolean) { setPref({ doneSound }); }
+  function setApprovalNotify(approvalNotify: boolean) { setPref({ approvalNotify }); }
+  function setAutoUpdateCheck(autoUpdateCheck: boolean) { setPref({ autoUpdateCheck: autoUpdateCheck === true }); }
+  function markAutoUpdateChecked(at = Date.now()) { setPref({ lastAutoUpdateCheckAt: Number.isFinite(at) ? at : Date.now() }); }
+  function setAutoChatTitle(autoChatTitle: boolean) { setPref({ autoChatTitle: autoChatTitle === true }); }
   function setChatDefaults(patch: Partial<ChatDefaults>) {
-    core.set({ chatDefaults: validChatDefaults({ ...core.getState().chatDefaults, ...patch }) });
-    core.savePrefs();
+    setPref({ chatDefaults: validChatDefaults({ ...core.getState().chatDefaults, ...patch }) });
   }
-  function setUiScale(uiScale: number) { if (!Number.isFinite(uiScale) || uiScale <= 0) return; core.set({ uiScale }); core.savePrefs(); }
-  function setContrast(contrast: 'standard' | 'increased') { core.set({ contrast }); core.savePrefs(); }
+  function setUiScale(uiScale: number) { if (Number.isFinite(uiScale) && uiScale > 0) setPref({ uiScale }); }
+  function setContrast(contrast: 'standard' | 'increased') { setPref({ contrast }); }
 
   function go(route: Route, param?: string) {
     navigate(route, param);
@@ -516,7 +532,7 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
         core.set({ engine: data as unknown as EngineConfig });
         break;
       case 'serving':
-        core.set({ serving: newestServingState(state.serving, data as unknown as ServingState) });
+        applyServing(data as unknown as ServingState);
         break;
       case 'setup':
         core.set({ setup: data as unknown as SetupState });
@@ -652,12 +668,9 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
   let workspaceFilesAbort: AbortController | null = null;
 
   async function refreshHardware() {
-    core.set((s) => ({ busy: { ...s.busy, hardware: true } }));
-    try {
-      core.set({ hardware: await api.get<Hardware>('/api/hardware?reprobe=1') });
-    } finally {
-      core.set((s) => ({ busy: { ...s.busy, hardware: false } }));
-    }
+    setBusy('hardware', true);
+    try { core.set({ hardware: await api.get<Hardware>('/api/hardware?reprobe=1') }); }
+    finally { setBusy('hardware', false); }
   }
 
   function modelFits(id: string) {
@@ -671,9 +684,9 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
   }
 
   async function selectImageModel(selected: ImageModelChoice) {
-    core.set(s => ({ busy: { ...s.busy, 'image:select': true } }));
+    setBusy('image:select', true);
     try { core.set({ imageModels: await api.patch<ImageModelLibrary>('/api/image-models', { selected }) }); }
-    finally { core.set(s => ({ busy: { ...s.busy, 'image:select': false } })); }
+    finally { setBusy('image:select', false); }
   }
   async function installImageModel(id: Exclude<ImageModelChoice, 'off'>) {
     core.set({ imageModels: await api.post<ImageModelLibrary>(`/api/image-models/${id}/install`) });
@@ -686,8 +699,9 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
   }
 
   async function installVariant(id: string) {
-    if (core.getState().busy[`install:${id}`]) return false;
-    core.set((s) => ({ busy: { ...s.busy, [`install:${id}`]: true } }));
+    const busyKey = `install:${id}`;
+    if (core.getState().busy[busyKey]) return false;
+    setBusy(busyKey, true);
     try {
       const library = libraryResponse(await api.post<ModelLibrary>(`/api/models/${id}/install`));
       core.set({ library });
@@ -698,22 +712,23 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
       pushToast('error', 'Download failed', err instanceof Error ? err.message : undefined);
       return false;
     } finally {
-      core.set((s) => ({ busy: { ...s.busy, [`install:${id}`]: false } }));
+      setBusy(busyKey, false);
     }
   }
 
   async function cancelInstall(id: string) {
     try { core.set({ library: libraryResponse(await api.post<ModelLibrary>(`/api/models/${id}/cancel`)) }); }
-    catch (e) { pushToast('error', 'Cancel failed', e instanceof Error ? e.message : String(e)); }
+    catch (e) { pushToast('error', 'Cancel failed', errMsg(e)); }
   }
 
   async function loadVariant(id: string) {
     if (!modelFits(id)) return false;
     if (!deps.lifecycleAvailable()) return false;
-    if (modelOpInFlight || core.getState().busy[`load:${id}`]) return false;
+    const busyKey = `load:${id}`;
+    if (modelOpInFlight || core.getState().busy[busyKey]) return false;
     const opSeq = ++modelOpSeq;
     modelOpInFlight = true;
-    core.set((s) => ({ busy: { ...s.busy, [`load:${id}`]: true }, actionError: null }));
+    core.set((s) => ({ busy: { ...s.busy, [busyKey]: true }, actionError: null }));
     try {
       const library = libraryResponse(await api.post<ModelLibrary>(`/api/models/${id}/load`));
       if (opSeq !== modelOpSeq) return false;
@@ -743,17 +758,17 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
       pushToast('error', 'Could not load model', message);
       return false;
     } finally {
-      modelOpInFlight = false;
-      core.set((s) => ({ busy: { ...s.busy, [`load:${id}`]: false } }));
+      if (opSeq === modelOpSeq) modelOpInFlight = false;
+      setBusy(busyKey, false);
     }
   }
 
   async function unloadModel() {
     if (!deps.lifecycleAvailable()) return false;
     if (modelOpInFlight || core.getState().busy.unload) return false;
-    modelOpSeq++;
+    const opSeq = ++modelOpSeq;
     modelOpInFlight = true;
-    core.set(s => ({ busy: { ...s.busy, unload: true } }));
+    setBusy('unload', true);
     try {
       const previousInstance = core.getState().runtime?.defaultId;
       const library = libraryResponse(await api.post<ModelLibrary>('/api/models/unload'));
@@ -765,11 +780,11 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
       pushToast('info', 'Model unloaded', library.mode === 'simulated' ? 'Example load state cleared.' : 'Model memory released.');
       return true;
     } catch (err) {
-      pushToast('error', 'Unload failed', err instanceof Error ? err.message : String(err));
+      pushToast('error', 'Unload failed', errMsg(err));
       return false;
     } finally {
-      modelOpInFlight = false;
-      core.set(s => ({ busy: { ...s.busy, unload: false } }));
+      if (opSeq === modelOpSeq) modelOpInFlight = false;
+      setBusy('unload', false);
     }
   }
 
@@ -784,7 +799,7 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
       pushToast('success', local ? 'Local model removed' : 'Files removed', local ? 'The original GGUF files are kept.' : library.mode === 'simulated' ? 'Example install state cleared.' : 'Model files removed from disk.');
       return true;
     } catch (e) {
-      pushToast('error', 'Remove failed', e instanceof Error ? e.message : String(e));
+      pushToast('error', 'Remove failed', errMsg(e));
       return false;
     }
   }
@@ -793,8 +808,8 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
     const deadline = Date.now() + 60 * 60 * 1000;
     while (Date.now() < deadline) {
       const v = core.getState().library?.variants.find(x => x.id === id);
-      if (v && ['installed', 'loaded'].includes(v.state)) return;
-      if (!v || ['available', 'error'].includes(v.state)) throw new Error(v?.error ?? 'Download cancelled.');
+      if (v && (v.state === 'installed' || v.state === 'loaded')) return;
+      if (!v || v.state === 'available' || v.state === 'error') throw new Error(v?.error ?? 'Download cancelled.');
       await new Promise(resolve => setTimeout(resolve, 500));
     }
     throw new Error('Download timed out. Try again from Models.');
@@ -818,7 +833,7 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
     }
     if (!deps.lifecycleAvailable()) return false;
     if (modelOpInFlight || core.getState().busy.restart) return false;
-    modelOpSeq++;
+    const opSeq = ++modelOpSeq;
     modelOpInFlight = true;
     core.set((s) => ({ busy: { ...s.busy, restart: true }, actionError: null }));
     try {
@@ -838,8 +853,8 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
       pushToast('error', 'Restart failed', err instanceof Error ? err.message : undefined);
       return false;
     } finally {
-      modelOpInFlight = false;
-      core.set((s) => ({ busy: { ...s.busy, restart: false } }));
+      if (opSeq === modelOpSeq) modelOpInFlight = false;
+      setBusy('restart', false);
     }
   }
 
@@ -856,32 +871,26 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
   }
 
   async function setCloudflare(body: { action: 'start' | 'stop' | 'prepare'; mode?: 'quick' | 'domain'; hostname?: string; token?: string }) {
-    const result = await api.post<ServingState>('/api/serving/tunnel', body);
-    core.set({ serving: newestServingState(core.getState().serving, result) });
+    applyServing(await api.post<ServingState>('/api/serving/tunnel', body));
   }
   async function setLocalSharing(enabled: boolean) {
-    const result = await api.post<ServingState>('/api/serving/share', { enabled });
-    core.set({ serving: newestServingState(core.getState().serving, result) });
+    applyServing(await api.post<ServingState>('/api/serving/share', { enabled }));
   }
   async function setServingAccess(patch: { otherDevices?: boolean; apiKey?: string | null }) {
-    const result = await api.patch<ServingState>('/api/serving', patch);
-    core.set({ serving: newestServingState(core.getState().serving, result) });
+    applyServing(await api.patch<ServingState>('/api/serving', patch));
   }
   async function pauseServing(paused: boolean) {
-    const result = await api.patch<ServingState>('/api/serving', { pauseServing: paused });
-    core.set({ serving: newestServingState(core.getState().serving, result) });
+    applyServing(await api.patch<ServingState>('/api/serving', { pauseServing: paused }));
   }
   async function cancelRequest(id: string) {
-    const result = await api.post<ServingState>(`/api/serving/requests/${id}/cancel`);
-    core.set({ serving: newestServingState(core.getState().serving, result) });
+    applyServing(await api.post<ServingState>(`/api/serving/requests/${id}/cancel`));
   }
 
   async function completeSetupStep(step: number, choices?: SetupState['choices'], dismissed = false) {
     core.set({ setup: await api.post<SetupState>('/api/setup/step', { step, choices, dismissed, flowVersion: 2 }) });
   }
   async function completeSetup() {
-    const setup = await api.post<SetupState>('/api/setup/complete');
-    core.set({ setup });
+    core.set({ setup: await api.post<SetupState>('/api/setup/complete') });
   }
 
   async function setSkills(skills: Skill[]) { core.set({ skills }); }
@@ -925,7 +934,7 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
       core.set(s => ({ workspaces: [...s.workspaces, ws] }));
       pushToast('success', 'Workspace added', `Strata can now read files in ${ws.name}.`);
     } catch (err) {
-      pushToast('error', "Couldn't add that folder", err instanceof Error ? err.message : String(err));
+      pushToast('error', "Couldn't add that folder", errMsg(err));
     }
   }
   async function renameWorkspace(id: string, name: string) {
@@ -933,7 +942,7 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
       const ws = await api.patch<Workspace>(`/api/workspaces/${id}`, { name });
       core.set(s => ({ workspaces: s.workspaces.map(w => (w.id === id ? { ...w, name: ws.name } : w)) }));
     } catch (err) {
-      pushToast('error', "Couldn't rename that workspace", err instanceof Error ? err.message : String(err));
+      pushToast('error', "Couldn't rename that workspace", errMsg(err));
     }
   }
   async function removeWorkspace(id: string) {
@@ -944,7 +953,7 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
         return { workspaces, ...(s.activeWorkspace === id ? { activeWorkspace: workspaces[0]?.id ?? null } : {}) };
       });
     } catch (err) {
-      pushToast('error', "Couldn't remove that workspace", err instanceof Error ? err.message : String(err));
+      pushToast('error', "Couldn't remove that workspace", errMsg(err));
     }
   }
 
@@ -957,13 +966,13 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
     core.set({ runtime: await api.post<RuntimeModels>(`/api/runtime/${id}/${action}`) });
   }
   async function changeModelDirectory(directory: string, unload: boolean) {
-    core.set(s => ({ busy: { ...s.busy, modelDirectory: true } }));
+    setBusy('modelDirectory', true);
     try {
       const result = await api.post<{ library: ModelLibrary; imageModels: ImageModelLibrary; runtime: RuntimeModels; hardware: Hardware; setup: SetupState }>('/api/storage/models-directory', { directory, unload });
       core.set(result);
       return result;
     } finally {
-      core.set(s => ({ busy: { ...s.busy, modelDirectory: false } }));
+      setBusy('modelDirectory', false);
     }
   }
   async function addLocalModel(path: string, name?: string) {
@@ -996,12 +1005,10 @@ export function resolveDefaultThinking(state: AppState, sessionId: string): stri
   if (pref) return pref;
   const n = nativeState();
   const i: any = n?.instances.find((x: any) => x.id === n.defaultId) ?? n?.instances[0];
-  return !state.remoteModel && !!i && (i.arch === 'inkling2_loop' || /^inkling-2-mini/i.test(String(i.model ?? i.apiModelId ?? '')))
+  return !state.remoteModel && !!i && (i.arch === 'inkling2_loop' || INKLING_MINI_RE.test(String(i.model ?? i.apiModelId ?? '')))
     ? 'Low'
     : 'Medium';
 }
-
-const finNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
 
 export function applyStartFrame(m: ChatMessage, frame: Record<string, unknown>): ChatMessage {
   const ctxMax = Number(frame.contextMax);

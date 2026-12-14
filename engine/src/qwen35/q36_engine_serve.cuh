@@ -52,6 +52,23 @@ struct Serve {
         if (E.m) lg.reserve((size_t) E.m->g.n_vocab);
     }
 
+    void abort_slot_nonfinite(int b) {
+        Slot& sl = slots[(size_t) b];
+        Engine::Sess& ss = E.sess[(size_t) b];
+        std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms_since(sl.t0));
+        sl.active = false;
+        ss.active = false;
+        ss.live.clear();
+        ss.imgs.clear();
+        --n_active;
+    }
+
+    void reset_session_state(Engine::Sess& ss) {
+        ss.live.clear();
+        ss.imgs.clear();
+        E.reset();
+    }
+
     /// BSTOP / BYIELD lines among the queued ones: applied now (a window is a moment away at most).
     void poll_control() {
         std::lock_guard<std::mutex> lk(mu);
@@ -146,12 +163,7 @@ struct Serve {
             }
             if (nonfinite) {
                 keep[i] = 1;
-                std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms_since(sl.t0));
-                sl.active = false;
-                ss.active = false;
-                ss.live.clear();
-                ss.imgs.clear();
-                --n_active;
+                abort_slot_nonfinite(b);
                 alive[i] = 0;
                 continue;
             }
@@ -166,12 +178,7 @@ struct Serve {
             for (int j = 0; j < rows_kept; ++j) {
                 if (j == 1) y = E.rows_pick[r0 + 1];
                 if (y < 0 || y >= V) {
-                    std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms_since(sl.t0));
-                    sl.active = false;
-                    ss.active = false;
-                    ss.live.clear();
-                    ss.imgs.clear();
-                    --n_active;
+                    abort_slot_nonfinite(b);
                     done = true;
                     break;
                 }
@@ -282,12 +289,7 @@ struct Serve {
                 if (y < 0 || y >= V) nonfinite = true;
             }
             if (nonfinite) {
-                std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms_since(sl.t0));
-                sl.active = false;
-                ss.active = false;
-                ss.live.clear();
-                ss.imgs.clear();
-                --n_active;
+                abort_slot_nonfinite(b);
                 continue;
             }
             std::printf("BT %d %d\n", b, y);
@@ -319,12 +321,15 @@ struct Serve {
             if (k.cell + k.n > (int64_t) L) L = k.cell > 0 ? (size_t) k.cell : 0;
         }
         if (L == 0) return 0;
-        std::vector<ImgKey> arriving, held;
-        for (const ImgKey& k : imgs)
-            if (k.cell + k.n <= (int64_t) L) arriving.push_back(k);
-        for (const ImgKey& k : ss.imgs)
-            if (k.cell + k.n <= (int64_t) L) held.push_back(k);
-        return arriving == held ? L : 0;
+        size_t ia = 0, ih = 0;
+        for (;;) {
+            while (ia < imgs.size() && imgs[ia].cell + imgs[ia].n > (int64_t) L) ++ia;
+            while (ih < ss.imgs.size() && ss.imgs[ih].cell + ss.imgs[ih].n > (int64_t) L) ++ih;
+            if (ia == imgs.size() && ih == ss.imgs.size()) return L;
+            if (ia == imgs.size() || ih == ss.imgs.size() || !(imgs[ia] == ss.imgs[ih])) return 0;
+            ++ia;
+            ++ih;
+        }
     }
 
     /// The length a request can resume session ss at.  With GDN checkpoints on: the whole held run when it starts the
@@ -388,30 +393,34 @@ struct Serve {
             while (*p == ' ') ++p;
             const char* st0 = p;
             while (*p && *p != ' ') ++p;
-            const std::string tk(st0, (size_t) (p - st0));
-            const size_t eq = tk.find('=');
-            if (tk.empty() || eq == std::string::npos) { p = const_cast<char*>(st0); break; }
-            const std::string key = tk.substr(0, eq);
-            const char* v = tk.c_str() + eq + 1;
-            if (key == "temperature") smp.temperature = std::strtof(v, nullptr);
-            else if (key == "top_p") smp.top_p = std::strtof(v, nullptr);
-            else if (key == "top_k") smp.top_k = std::atoi(v);
-            else if (key == "min_p") smp.min_p = std::strtof(v, nullptr);
-            else if (key == "penalty_last_n") smp.last_n = std::atoi(v);
-            else if (key == "penalty_repeat") smp.repeat = std::strtof(v, nullptr);
-            else if (key == "penalty_freq") smp.freq = std::strtof(v, nullptr);
-            else if (key == "penalty_present") smp.present = std::strtof(v, nullptr);
-            else if (key == "seed") smp.seed = std::strtoull(v, nullptr, 10);
-            else if (key == "img_keys") {
+            const size_t tk_len = (size_t) (p - st0);
+            const char* eqp = tk_len > 0 ? (const char*) std::memchr(st0, '=', tk_len) : nullptr;
+            if (!eqp) { p = const_cast<char*>(st0); break; }
+            const size_t klen = (size_t) (eqp - st0);
+            const char* v = eqp + 1;
+            auto key_eq = [&](const char* lit) {
+                const size_t n = std::strlen(lit);
+                return klen == n && std::memcmp(st0, lit, n) == 0;
+            };
+            if (key_eq("temperature")) smp.temperature = std::strtof(v, nullptr);
+            else if (key_eq("top_p")) smp.top_p = std::strtof(v, nullptr);
+            else if (key_eq("top_k")) smp.top_k = std::atoi(v);
+            else if (key_eq("min_p")) smp.min_p = std::strtof(v, nullptr);
+            else if (key_eq("penalty_last_n")) smp.last_n = std::atoi(v);
+            else if (key_eq("penalty_repeat")) smp.repeat = std::strtof(v, nullptr);
+            else if (key_eq("penalty_freq")) smp.freq = std::strtof(v, nullptr);
+            else if (key_eq("penalty_present")) smp.present = std::strtof(v, nullptr);
+            else if (key_eq("seed")) smp.seed = std::strtoull(v, nullptr, 10);
+            else if (key_eq("img_keys")) {
                 const char* q = v;
                 img_keys.clear();
-                while (*q) {
+                while (q < p) {
                     char* qe = nullptr;
                     const unsigned long long x = std::strtoull(q, &qe, 16);
-                    if (qe == q) { img_keys.clear(); break; }
+                    if (qe == q || qe > p) { img_keys.clear(); break; }
                     img_keys.push_back((uint64_t) x);
-                    q = *qe == ',' ? qe + 1 : qe;
-                    if (*qe != ',' && *qe != '\0') { img_keys.clear(); break; }
+                    q = (qe < p && *qe == ',') ? qe + 1 : qe;
+                    if (qe < p && *qe != ',') { img_keys.clear(); break; }
                 }
             }
         }
@@ -492,10 +501,9 @@ struct Serve {
             }
             (void) rd;   // (ckpt_resume sets the engine's rotary offset itself)
             ss.live.resize(reuse);
-            std::vector<ImgKey> hold;
-            for (const ImgKey& k : ss.imgs)
-                if (k.cell + k.n <= (int64_t) reuse) hold.push_back(k);
-            ss.imgs.swap(hold);
+            ss.imgs.erase(std::remove_if(ss.imgs.begin(), ss.imgs.end(),
+                                         [&](const ImgKey& k) { return k.cell + k.n > (int64_t) reuse; }),
+                          ss.imgs.end());
         }
         if (geni) E.set_images(ir.rows, ir.cell_row, ir.mrope, (int64_t) ids.size(), ir.delta);
         else E.clear_images();
@@ -565,9 +573,7 @@ struct Serve {
                 adm_nonfinite = true;
             }
             if (adm_nonfinite) {
-                ss.live.clear();
-                ss.imgs.clear();
-                E.reset();
+                reset_session_state(ss);
                 std::printf("DONE 0 %zu %.1f %.1f nonfinite 0 0 %zu 0 0 0 0 0.0 %lld 0\n", ids.size(), prompt_ms,
                             ms_since(d0), reuse, (long long) fresh);
                 std::printf("BADM %d 0\n", slot);
@@ -591,7 +597,7 @@ struct Serve {
                 sl.max_new = max_new;
                 sl.smp = smp;
                 sl.rng = rng;
-                sl.hist = hist;
+                sl.hist = std::move(hist);
                 sl.t0 = Clock::now();
                 ss.active = true;
                 ++n_active;
@@ -609,17 +615,13 @@ struct Serve {
                 E.host_logits(lg);
                 if (!finite_logits(lg.data(), lg.size())) {
                     finish = "nonfinite";
-                    ss.live.clear();
-                    ss.imgs.clear();
-                    E.reset();
+                    reset_session_state(ss);
                     break;
                 }
                 nx = sample(lg, smp, hist, rng);
             } else if (nx < 0 || nx >= V) {
                 finish = "nonfinite";
-                ss.live.clear();
-                ss.imgs.clear();
-                E.reset();
+                reset_session_state(ss);
                 break;
             }
             need_sample = smp.needs_logits();
@@ -690,7 +692,7 @@ struct Serve {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
                 if (l == "STOP") { stop.store(true); continue; }
                 std::lock_guard<std::mutex> lk(mu);
-                lines.push_back(l);
+                lines.push_back(std::move(l));
                 cv.notify_one();
             }
             std::lock_guard<std::mutex> lk(mu);
@@ -705,7 +707,7 @@ struct Serve {
                 std::unique_lock<std::mutex> lk(mu);
                 if (n_active == 0) cv.wait(lk, [&] { return eof || !lines.empty(); });
                 if (!lines.empty()) {
-                    line = lines.front();
+                    line = std::move(lines.front());
                     lines.pop_front();
                     have = true;
                 } else if (n_active == 0) {

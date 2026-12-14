@@ -1,17 +1,19 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <list>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include "strata/core/conversation_memory.hpp"
@@ -137,7 +139,9 @@ inline bool meminfo_free_and_droppable(const std::string& meminfo_text, uint64_t
     if (!have_free || !have_cached) return false;
     const uint64_t held_a = shmem > UINT64_MAX - dirty ? UINT64_MAX : shmem + dirty;
     const uint64_t held = held_a > UINT64_MAX - mlocked ? UINT64_MAX : held_a + mlocked;
-    droppable_file_bytes = cached + buffers + sreclaimable > held ? cached + buffers + sreclaimable - held : 0;
+    const uint64_t file_a = cached > UINT64_MAX - buffers ? UINT64_MAX : cached + buffers;
+    const uint64_t file_total = file_a > UINT64_MAX - sreclaimable ? UINT64_MAX : file_a + sreclaimable;
+    droppable_file_bytes = file_total > held ? file_total - held : 0;
     if (huge_free_bytes && huge_size == (2ull << 20)) {   // the arena maps MAP_HUGE_2MB: another pool size is not its pool
         const uint64_t pages = huge_pages > huge_rsvd ? huge_pages - huge_rsvd : 0;
         *huge_free_bytes = pages > UINT64_MAX / huge_size ? UINT64_MAX : pages * huge_size;
@@ -231,10 +235,13 @@ inline uint32_t ple_predictive_queue_depth(uint32_t default_depth = kPleDefaultQ
     const uint32_t cap = max_depth == 0u ? 1u : max_depth;
     const uint32_t fallback = std::clamp(default_depth == 0u ? 1u : default_depth, 1u, cap);
     const char* v = std::getenv(kEnvPleQueueDepth);
-    if (v == nullptr || v[0] == '\0') return fallback;
+    if (v == nullptr || v[0] == '\0' || std::isspace(static_cast<unsigned char>(v[0]))) return fallback;
+    errno = 0;
     char* end = nullptr;
     const long long parsed = std::strtoll(v, &end, 10);
-    if (end == v || *end != '\0' || parsed <= 0) return fallback;
+    if (end == v || *end != '\0') return fallback;
+    if (errno == ERANGE) return parsed > 0 ? cap : fallback;
+    if (parsed <= 0) return fallback;
     if (parsed > static_cast<long long>(cap)) return cap;
     return static_cast<uint32_t>(parsed);
 }
@@ -246,10 +253,13 @@ inline uint64_t ple_ram_cache_mib(uint64_t default_mib = kPleDefaultRamCacheMib,
     const uint64_t cap = max_mib;
     const uint64_t fallback = std::min(default_mib, cap);
     const char* v = std::getenv(kEnvPleRamCacheMib);
-    if (v == nullptr || v[0] == '\0') return fallback;
+    if (v == nullptr || v[0] == '\0' || std::isspace(static_cast<unsigned char>(v[0]))) return fallback;
+    errno = 0;
     char* end = nullptr;
     const long long parsed = std::strtoll(v, &end, 10);
-    if (end == v || *end != '\0' || parsed < 0) return fallback;
+    if (end == v || *end != '\0') return fallback;
+    if (errno == ERANGE) return parsed > 0 ? cap : fallback;
+    if (parsed < 0) return fallback;
     if (parsed == 0) return 0ull;
     const uint64_t u = static_cast<uint64_t>(parsed);
     return std::min(u, cap);
@@ -295,7 +305,7 @@ inline DirectIoSpanPlan plan_direct_io_span(uint64_t file_off, uint64_t length, 
     p.head_pad = file_off - p.aligned_off;
     p.tail_pad = aligned_end - raw_end;
     p.zero_bounce_eligible = (p.head_pad == 0ull) && (p.tail_pad == 0ull) &&
-                             ((static_cast<uint64_t>(dst_addr) & mask) == 0ull);
+                             (dst_addr != 0u) && ((static_cast<uint64_t>(dst_addr) & mask) == 0ull);
     p.valid = true;
     return p;
 }
@@ -336,44 +346,34 @@ public:
                 entries_.reserve(max_entries_);
             }
         }
-        history_cap_ = std::max<size_t>(64u, std::min<size_t>(max_entries_ * 2u, 1u << 20));
+        history_cap_ = std::max<size_t>(64u, std::min<size_t>(max_entries_, 1u << 19) * 2u);
     }
 
+    /// Thread-safe lookup copying exact raw Q8_0 bytes into `out_bytes` under lock (KLD = 0).
     bool lookup(uint64_t key, uint8_t* out_bytes) {
+        std::lock_guard<std::mutex> lk(mu_);
         if (out_bytes == nullptr || entry_bytes_ == 0u) {
             ++misses_;
             return false;
         }
         const uint8_t* view = nullptr;
-        if (!lookup_view(key, view)) return false;
+        if (!lookup_view_locked_(key, view)) return false;
         std::memcpy(out_bytes, view, entry_bytes_);
         return true;
     }
 
+    /// Zero-copy view into internal slab (single-threaded fast path; pointer valid until next admit/clear).
     bool lookup_view(uint64_t key, const uint8_t*& out_ptr) {
-        out_ptr = nullptr;
-        if (max_entries_ == 0u || entry_bytes_ == 0u) {
-            ++misses_;
-            return false;
-        }
-        const uint64_t now = ++tick_;
-        record_history_(key, now, 1u);
-        auto it = entries_.find(key);
-        if (it == entries_.end()) {
-            ++misses_;
-            return false;
-        }
-        lru_.splice(lru_.begin(), lru_, it->second.lru_it);
-        out_ptr = slab_.data() + it->second.slot * entry_bytes_;
-        ++hits_;
-        return true;
+        std::lock_guard<std::mutex> lk(mu_);
+        return lookup_view_locked_(key, out_ptr);
     }
 
     bool admit(uint64_t key, const uint8_t* data, PleTokenClass token_class = PleTokenClass::Normal) {
+        std::lock_guard<std::mutex> lk(mu_);
         if (max_entries_ == 0u || entry_bytes_ == 0u || data == nullptr) return false;
         const uint8_t weight = std::clamp<uint8_t>(static_cast<uint8_t>(token_class), 1u, 8u);
         const uint64_t now = ++tick_;
-        const HistoryEntry& hist = record_history_(key, now, weight);
+        const HistoryEntry& hist = record_history_locked_(key, now, weight);
 
         auto existing = entries_.find(key);
         if (existing != entries_.end()) {
@@ -392,6 +392,8 @@ public:
             return true;
         }
 
+        if (lru_.empty()) return false;
+
         // Cache full: inspect up to kEvictWindow oldest LRU entries and pick the weakest LRU-2 / frequency victim.
         constexpr size_t kEvictWindow = 8u;
         auto victim_lru_it = lru_.end();
@@ -404,11 +406,12 @@ public:
             const uint64_t k = *rit;
             const auto hit = history_.find(k);
             const uint64_t score = (hit != history_.end())
-                                       ? static_cast<uint64_t>(hit->second.weight) * hit->second.access_count
+                                       ? sat_weighted_score_(hit->second.weight, hit->second.access_count)
                                        : 1ull;
             const uint64_t lru2 = (hit != history_.end()) ? hit->second.prev_tick : 0ull;
             const uint64_t last = (hit != history_.end()) ? hit->second.last_tick : 0ull;
-            const bool weaker = (score < victim_score) ||
+            const bool weaker = (victim_lru_it == lru_.end()) ||
+                                (score < victim_score) ||
                                 (score == victim_score && lru2 < victim_lru2) ||
                                 (score == victim_score && lru2 == victim_lru2 && last < victim_last);
             if (weaker) {
@@ -418,8 +421,9 @@ public:
                 victim_lru_it = std::next(rit).base();
             }
         }
+        if (victim_lru_it == lru_.end()) return false;
 
-        const uint64_t cand_score = static_cast<uint64_t>(hist.weight) * hist.access_count;
+        const uint64_t cand_score = sat_weighted_score_(hist.weight, hist.access_count);
         const uint64_t cand_lru2 = hist.prev_tick;
         // Cold one-hit-wonder guard: reject if strictly lower weighted frequency than the weakest victim
         // and not seen twice yet (prevents cold tokens from evicting hot JA/code/punct tokens).
@@ -430,6 +434,7 @@ public:
 
         const uint64_t victim_key = *victim_lru_it;
         auto victim_entry_it = entries_.find(victim_key);
+        if (victim_entry_it == entries_.end()) return false;
         const size_t reused_slot = victim_entry_it->second.slot;
         lru_.erase(victim_lru_it);
         entries_.erase(victim_entry_it);
@@ -443,10 +448,12 @@ public:
     }
 
     bool contains(uint64_t key) const {
+        std::lock_guard<std::mutex> lk(mu_);
         return entries_.find(key) != entries_.end();
     }
 
     void clear() {
+        std::lock_guard<std::mutex> lk(mu_);
         lru_.clear();
         entries_.clear();
         history_.clear();
@@ -457,7 +464,8 @@ public:
         hits_ = misses_ = admissions_ = evictions_ = rejected_cold_ = tick_ = 0ull;
     }
 
-    PleHotCacheStats stats() const noexcept {
+    PleHotCacheStats stats() const {
+        std::lock_guard<std::mutex> lk(mu_);
         PleHotCacheStats s;
         s.hits = hits_;
         s.misses = misses_;
@@ -485,7 +493,32 @@ private:
         std::list<uint64_t>::iterator order_it;
     };
 
-    const HistoryEntry& record_history_(uint64_t key, uint64_t now, uint8_t weight) {
+    static uint64_t sat_weighted_score_(uint8_t weight, uint64_t count) noexcept {
+        const uint64_t w = static_cast<uint64_t>(weight);
+        if (w == 0ull || count == 0ull) return 0ull;
+        return (count > UINT64_MAX / w) ? UINT64_MAX : (w * count);
+    }
+
+    bool lookup_view_locked_(uint64_t key, const uint8_t*& out_ptr) {
+        out_ptr = nullptr;
+        if (max_entries_ == 0u || entry_bytes_ == 0u) {
+            ++misses_;
+            return false;
+        }
+        const uint64_t now = ++tick_;
+        record_history_locked_(key, now, 1u);
+        auto it = entries_.find(key);
+        if (it == entries_.end()) {
+            ++misses_;
+            return false;
+        }
+        lru_.splice(lru_.begin(), lru_, it->second.lru_it);
+        out_ptr = slab_.data() + it->second.slot * entry_bytes_;
+        ++hits_;
+        return true;
+    }
+
+    const HistoryEntry& record_history_locked_(uint64_t key, uint64_t now, uint8_t weight) {
         auto it = history_.find(key);
         if (it != history_.end()) {
             it->second.prev_tick = it->second.last_tick;
@@ -506,6 +539,7 @@ private:
         return ins_it->second;
     }
 
+    mutable std::mutex mu_;
     size_t entry_bytes_ = 0u;
     uint64_t budget_bytes_ = 0ull;
     size_t max_entries_ = 0u;
@@ -541,10 +575,17 @@ struct PlePrefetchQueueStats {
 class PlePredictivePrefetchQueue {
 public:
     explicit PlePredictivePrefetchQueue(uint32_t max_depth = ple_predictive_queue_depth())
-        : max_depth_(std::clamp(max_depth == 0u ? 1u : max_depth, 1u, kPleMaxQueueDepth)) {}
+        : max_depth_(std::clamp(max_depth == 0u ? 1u : max_depth, 1u, kPleMaxQueueDepth)),
+          ring_(max_depth_, 0u) {
+        size_t cap = 16u;
+        while (cap < static_cast<size_t>(max_depth_) * 2u) cap <<= 1u;
+        table_.resize(cap);
+        table_mask_ = cap - 1u;
+    }
 
     size_t enqueue_draft_rows(const uint32_t* rows, size_t count, const PleHotTokenCache* ram_cache = nullptr) {
         if (rows == nullptr || count == 0u) return 0u;
+        std::lock_guard<std::mutex> lk(mu_);
         size_t added = 0u;
         for (size_t i = 0u; i < count; ++i) {
             const uint32_t row = rows[i];
@@ -552,16 +593,17 @@ public:
                 ++cache_hit_skipped_;
                 continue;
             }
-            if (queued_set_.find(row) != queued_set_.end() || inflight_.find(row) != inflight_.end()) {
+            if (find_slot_locked_(row) != kNoSlot) {
                 ++dedup_skipped_;
                 continue;
             }
-            if (queue_.size() + inflight_.size() >= max_depth_) {
+            if (ring_count_ + inflight_count_ >= max_depth_) {
                 ++dropped_queue_full_;
                 continue;
             }
-            queue_.push_back(row);
-            queued_set_.insert(row);
+            ring_[(ring_head_ + ring_count_) % max_depth_] = row;
+            ++ring_count_;
+            insert_slot_locked_(row, kQueued);
             ++enqueued_;
             ++added;
         }
@@ -570,14 +612,18 @@ public:
 
     size_t pop_dispatch_batch(std::vector<uint32_t>& out, size_t max_batch) {
         out.clear();
-        if (max_batch == 0u || queue_.empty()) return 0u;
-        const size_t take = std::min(max_batch, queue_.size());
+        if (max_batch == 0u) return 0u;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (ring_count_ == 0u) return 0u;
+        const size_t take = std::min(max_batch, ring_count_);
         out.reserve(take);
         for (size_t i = 0u; i < take; ++i) {
-            const uint32_t row = queue_.front();
-            queue_.pop_front();
-            queued_set_.erase(row);
-            inflight_.insert(row);
+            const uint32_t row = ring_[ring_head_];
+            ring_head_ = (ring_head_ + 1u) % max_depth_;
+            --ring_count_;
+            const size_t idx = find_slot_locked_(row);
+            if (idx != kNoSlot) table_[idx].state = kInflight;
+            ++inflight_count_;
             out.push_back(row);
             ++dispatched_;
         }
@@ -585,20 +631,32 @@ public:
     }
 
     bool mark_completed(uint32_t row) {
-        const size_t erased = inflight_.erase(row);
-        if (erased == 0u) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        const size_t idx = find_slot_locked_(row);
+        if (idx == kNoSlot || table_[idx].state != kInflight) return false;
+        table_[idx].state = kTombstone;
+        ++tombstones_;
+        --inflight_count_;
         ++completed_;
+        if (ring_count_ == 0u && inflight_count_ == 0u) {
+            clear_table_locked_();
+        } else if (tombstones_ * 2u >= table_.size()) {
+            compact_table_locked_();
+        }
         return true;
     }
 
     void reset() {
-        queue_.clear();
-        queued_set_.clear();
-        inflight_.clear();
+        std::lock_guard<std::mutex> lk(mu_);
+        ring_head_ = 0u;
+        ring_count_ = 0u;
+        inflight_count_ = 0u;
+        clear_table_locked_();
         enqueued_ = dedup_skipped_ = cache_hit_skipped_ = dropped_queue_full_ = dispatched_ = completed_ = 0ull;
     }
 
-    PlePrefetchQueueStats stats() const noexcept {
+    PlePrefetchQueueStats stats() const {
+        std::lock_guard<std::mutex> lk(mu_);
         PlePrefetchQueueStats s;
         s.enqueued = enqueued_;
         s.dedup_skipped = dedup_skipped_;
@@ -606,17 +664,86 @@ public:
         s.dropped_queue_full = dropped_queue_full_;
         s.dispatched = dispatched_;
         s.completed = completed_;
-        s.current_depth = queue_.size();
-        s.inflight_count = inflight_.size();
+        s.current_depth = ring_count_;
+        s.inflight_count = inflight_count_;
         s.max_depth = max_depth_;
         return s;
     }
 
 private:
+    static constexpr uint8_t kEmpty = 0u;
+    static constexpr uint8_t kQueued = 1u;
+    static constexpr uint8_t kInflight = 2u;
+    static constexpr uint8_t kTombstone = 3u;
+    static constexpr size_t kNoSlot = ~size_t{0};
+
+    struct Slot {
+        uint32_t row = 0u;
+        uint8_t state = kEmpty;
+    };
+
+    static size_t hash_row_(uint32_t x) noexcept {
+        x = ((x >> 16) ^ x) * 0x45d9f3bu;
+        x = ((x >> 16) ^ x) * 0x45d9f3bu;
+        return static_cast<size_t>((x >> 16) ^ x);
+    }
+
+    size_t find_slot_locked_(uint32_t row) const noexcept {
+        size_t idx = hash_row_(row) & table_mask_;
+        for (size_t step = 0u; step < table_.size(); ++step) {
+            const Slot& s = table_[idx];
+            if (s.state == kEmpty) return kNoSlot;
+            if ((s.state == kQueued || s.state == kInflight) && s.row == row) return idx;
+            idx = (idx + 1u) & table_mask_;
+        }
+        return kNoSlot;
+    }
+
+    void insert_slot_locked_(uint32_t row, uint8_t state) noexcept {
+        if ((ring_count_ + inflight_count_ + tombstones_) * 4u >= table_.size() * 3u) {
+            compact_table_locked_();
+        }
+        size_t idx = hash_row_(row) & table_mask_;
+        for (size_t step = 0u; step < table_.size(); ++step) {
+            Slot& s = table_[idx];
+            if (s.state == kEmpty || s.state == kTombstone) {
+                if (s.state == kTombstone && tombstones_ > 0u) --tombstones_;
+                s.row = row;
+                s.state = state;
+                return;
+            }
+            idx = (idx + 1u) & table_mask_;
+        }
+    }
+
+    void clear_table_locked_() noexcept {
+        for (Slot& s : table_) s.state = kEmpty;
+        tombstones_ = 0u;
+    }
+
+    void compact_table_locked_() noexcept {
+        Slot tmp[kPleMaxQueueDepth * 2u];
+        const size_t n = table_.size();
+        for (size_t i = 0u; i < n; ++i) tmp[i] = table_[i];
+        clear_table_locked_();
+        for (size_t i = 0u; i < n; ++i) {
+            if (tmp[i].state == kQueued || tmp[i].state == kInflight) {
+                size_t idx = hash_row_(tmp[i].row) & table_mask_;
+                while (table_[idx].state != kEmpty) idx = (idx + 1u) & table_mask_;
+                table_[idx] = tmp[i];
+            }
+        }
+    }
+
+    mutable std::mutex mu_;
     uint32_t max_depth_ = kPleDefaultQueueDepth;
-    std::list<uint32_t> queue_;
-    std::unordered_set<uint32_t> queued_set_;
-    std::unordered_set<uint32_t> inflight_;
+    std::vector<uint32_t> ring_;
+    size_t ring_head_ = 0u;
+    size_t ring_count_ = 0u;
+    size_t inflight_count_ = 0u;
+    std::vector<Slot> table_;
+    size_t table_mask_ = 0u;
+    size_t tombstones_ = 0u;
     uint64_t enqueued_ = 0ull;
     uint64_t dedup_skipped_ = 0ull;
     uint64_t cache_hit_skipped_ = 0ull;

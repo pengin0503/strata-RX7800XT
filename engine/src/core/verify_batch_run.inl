@@ -130,11 +130,11 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         if (ss_->ple.ready() && ple_stage()) {
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
-            *flag = 1;
+            verify_write_doorbell(flag, 1);
         }
         const cudaError_t se = cudaStreamSynchronize(cs_);
         if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
-        cudaStreamSynchronize(copy_);
+        if (copy_used_) { cudaStreamSynchronize(copy_); copy_used_ = false; }
         if (prof_on_) collect_profile();
         ++windows;
         if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err, tails);
@@ -145,12 +145,8 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         progress_beat();
         return true;
     }
-    const auto batch_timeout = [] {
-        constexpr int kDefSec = 30;
-        const char* e = std::getenv("STRATA_VERIFY_TIMEOUT_S");
-        const int s = (e != nullptr && e[0] != '\0') ? std::atoi(e) : kDefSec;
-        return std::chrono::seconds(s > 0 ? s : kDefSec);
-    }();
+    const auto batch_timeout = verify_timeout_s();
+    const bool strict_fence = verify_strict_fence();
     for (int64_t k = 0; k < steps; ++k) {
         const int64_t l = lb_ + k;
         const uint32_t want = (uint32_t) (k + 1);
@@ -187,8 +183,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, l);
         if (remote_opt_) remote_opt_->end();
         progress_tick();
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        strata_store_fence();
+        verify_publish_store_fence(strict_fence);
         if (!sink_.device_hits_only && h_flagA_ != nullptr && *(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
             sink_.counts[0] = 0;
             sink_.counts[1] = 0;
@@ -199,13 +194,13 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
             *(volatile uint32_t*) h_flagA_ = want;
             raise_flag_b_ordered(want);   // behind any copy still queued from an earlier layer
         }
-        *flag = want;
+        verify_write_doorbell(flag, want);
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
     }
     const cudaError_t se = cudaStreamSynchronize(cs_);
     if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
-    cudaStreamSynchronize(copy_);
+    if (copy_used_) { cudaStreamSynchronize(copy_); copy_used_ = false; }
     if (prof_on_) collect_profile();
     ++windows;
     if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err, tails);
@@ -437,8 +432,9 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
     if (ar_on() && ss_->ple.ready() && ple_stage()) {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
-        *h_flag_ = 1;
+        verify_write_doorbell((volatile uint32_t*) h_flag_, 1);
     }
+    const bool strict_fence = verify_strict_fence();
     for (;;) {
         // the window's row count is read after the served-layer count: with external serving the window this call
         // began on can have finished and the next one been launched meanwhile, and batch_launch writes its rows
@@ -456,8 +452,7 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
         if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, lb_ + k);
         if (remote_opt_) remote_opt_->end();
         progress_tick();
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        strata_store_fence();
+        verify_publish_store_fence(strict_fence);
         if (!sink_.device_hits_only && h_flagA_ != nullptr && *(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
             sink_.counts[0] = 0;
             sink_.counts[1] = 0;
@@ -468,7 +463,7 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
             *(volatile uint32_t*) h_flagA_ = want;
             raise_flag_b_ordered(want);   // behind any copy still queued from an earlier layer
         }
-        *(volatile uint32_t*) h_flag_ = want;
+        verify_write_doorbell((volatile uint32_t*) h_flag_, want);
         ms_pool += ms_since(b);
         ring_now();
         b_k_.fetch_add(1, std::memory_order_release);
@@ -478,12 +473,6 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
 
 int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
     if (!b_running_) return 1;
-    const auto batch_poll_timeout = [] {
-        constexpr int kDefSec = 30;
-        const char* e = std::getenv("STRATA_VERIFY_TIMEOUT_S");
-        const int s = (e != nullptr && e[0] != '\0') ? std::atoi(e) : kDefSec;
-        return std::chrono::seconds(s > 0 ? s : kDefSec);
-    }();
     // set_external_serve: another thread serves the doorbells (batch_serve) and this one only checks for a window that
     // will not finish, as below: its graph ended (or failed) with a layer still to ring, or no layer rang for 20 s.
     // The stream query can wait for the driver's lock while a read's call holds it; the doorbells go on meanwhile.
@@ -503,7 +492,7 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
                 b_running_ = false;
                 return -1;
             }
-            if (now - last_ring() > batch_poll_timeout) {
+            if (now - last_ring() > verify_timeout_s()) {
                 err = "verify batch: timed out at layer " + std::to_string(lb_ + k) +
                       released_note(release_gpu_waits(5000));
                 b_running_ = false;
@@ -526,7 +515,7 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
                 b_running_ = false;
                 return -1;
             }
-            if (now - last_ring() > batch_poll_timeout) {
+            if (now - last_ring() > verify_timeout_s()) {
                 err = "verify batch: timed out at layer " + std::to_string(lb_ + b_k_) +
                       released_note(release_gpu_waits(5000));
                 b_running_ = false;
@@ -538,9 +527,12 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
     const cudaError_t q = cudaStreamQuery(cs_);
     if (q == cudaErrorNotReady) return 0;
     if (q != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(q); b_running_ = false; return -1; }
-    const cudaError_t qc = cudaStreamQuery(copy_);   // no host function of this window may raise flag B in the next
-    if (qc == cudaErrorNotReady) return 0;
-    if (qc != cudaSuccess) { err = std::string("verify batch copy: ") + cudaGetErrorString(qc); b_running_ = false; return -1; }
+    if (copy_used_) {
+        const cudaError_t qc = cudaStreamQuery(copy_);   // no host function of this window may raise flag B in the next
+        if (qc == cudaErrorNotReady) return 0;
+        if (qc != cudaSuccess) { err = std::string("verify batch copy: ") + cudaGetErrorString(qc); b_running_ = false; return -1; }
+        copy_used_ = false;
+    }
     if (prof_on_) collect_profile();
     if (last_stage()) {
         if (!sample_rows(S, err)) { b_running_ = false; return -1; }
@@ -585,12 +577,10 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
     nf_pos_ = -1;
     nf_mask_ = 0;
     if (!nan_guard_on() || h_nf_ == nullptr || !last_stage()) return;   // (a stage without the head checks nothing)
-    if (h_nf_ != nullptr) {
-        const volatile uint32_t* f = h_nf_;
-        for (int t = 0; t < T && t < strata::kernels::kVerifyMaxT; ++t)
-            for (int b = 0; b < strata::kernels::kNonfiniteBlocks; ++b)
-                if (f[t * strata::kernels::kNonfiniteBlocks + b] != 0) { nf_mask_ |= 1u << t; break; }
-    }
+    const volatile uint32_t* f = h_nf_;
+    for (int t = 0; t < T && t < strata::kernels::kVerifyMaxT; ++t)
+        for (int b = 0; b < strata::kernels::kNonfiniteBlocks; ++b)
+            if (f[t * strata::kernels::kNonfiniteBlocks + b] != 0) { nf_mask_ |= 1u << t; break; }
     const std::vector<long long>& inject = nan_inject_list();
     if (!inject.empty()) {
         const long long k = g_nf_windows.fetch_add(1) + 1;

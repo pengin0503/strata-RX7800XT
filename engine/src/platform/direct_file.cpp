@@ -15,7 +15,7 @@
 #include <thread>
 #include <vector>
 
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__linux__) && defined(__x86_64__)
 #include <xmmintrin.h>
 #endif
 
@@ -40,7 +40,7 @@ namespace strata::platform {
 
 double now_us() {
     using namespace std::chrono;
-    return (double) duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count() / 1000.0;
+    return static_cast<double>(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count()) / 1000.0;
 }
 
 void* DirectFile::alloc_aligned(size_t bytes) {
@@ -50,7 +50,7 @@ void* DirectFile::alloc_aligned(size_t bytes) {
 #elif defined(__linux__)
     // Align large I/O slabs (>= 2 MiB) to 2 MiB and hint MADV_HUGEPAGE for Zen 5 dTLB & O_DIRECT DMA.
     constexpr size_t kHuge = 2ull << 20;
-    const size_t req_align = bytes >= kHuge ? kHuge : std::max<size_t>(alignment(), 4096u);
+    const size_t req_align = bytes >= kHuge ? kHuge : static_cast<size_t>(alignment());
     void* p = nullptr;
     if (posix_memalign(&p, req_align, bytes) != 0) {
         if (req_align > alignment() && posix_memalign(&p, alignment(), bytes) == 0) return p;
@@ -75,6 +75,11 @@ void DirectFile::free_aligned(void* p) {
 #endif
 }
 
+bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
+    const ReadReq req{offset, buffer, length, tag};
+    return submit_batch(&req, 1, err) == 1;
+}
+
 namespace {
 /// A queued read: `submit` only queues it; the pool's threads issue it (perf-review C-4 / F-2).  One thread
 /// issuing every read was the limit of the n-gram table's prompt reads: ~12 us of kernel time per read, ~80K
@@ -90,26 +95,29 @@ struct Pending {
 /// each thread does one blocking pread, so the thread count is the queue depth).
 int io_threads(int dflt) {
     const char* v = std::getenv("STRATA_IO_THREADS");
-    const int n = v ? std::atoi(v) : dflt;
+    const int n = (v && *v) ? std::atoi(v) : dflt;
     return std::clamp(n, 1, 64);
 }
 
 // Branchless power-of-2 O_DIRECT alignment check (avoids integer division on every read req).
 inline bool valid_read_req(uint64_t offset, const void* buffer, uint32_t length, uint32_t align) noexcept {
     if (buffer == nullptr || length == 0 || align == 0) return false;
-    if (offset > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) - static_cast<uint64_t>(length)) return false;
+    if (offset > static_cast<uint64_t>((std::numeric_limits<int64_t>::max)()) - static_cast<uint64_t>(length)) return false;
     if ((align & (align - 1u)) == 0u) {
         const uint64_t mask = static_cast<uint64_t>(align - 1u);
         return ((offset | static_cast<uint64_t>(length) | static_cast<uint64_t>(reinterpret_cast<uintptr_t>(buffer))) & mask) == 0u;
     }
     return (offset % align) == 0 && (length % align) == 0 &&
-           (((uintptr_t) buffer) % align) == 0;
+           (reinterpret_cast<uintptr_t>(buffer) % align) == 0;
 }
 }  // namespace
 
 #if defined(_WIN32)
 // ------------------------------------------------------------------------------------------------ Windows
 namespace {
+constexpr ULONG_PTR kWakeKey = 0;
+constexpr ULONG_PTR kImmediateNudgeKey = 1;
+
 /// One in-flight request. The OVERLAPPED must be the first member so a completion packet's OVERLAPPED*
 /// converts back to the request.
 struct Req {
@@ -151,8 +159,8 @@ struct DirectFile::Impl {
             r = take();
         }
         std::memset(&r->ov, 0, sizeof r->ov);
-        r->ov.Offset = (DWORD) (p.offset & 0xFFFFFFFFull);
-        r->ov.OffsetHigh = (DWORD) (p.offset >> 32);
+        r->ov.Offset = static_cast<DWORD>(p.offset & 0xFFFFFFFFull);
+        r->ov.OffsetHigh = static_cast<DWORD>(p.offset >> 32);
         r->tag = p.tag;
         in_flight.fetch_add(1, std::memory_order_acq_rel);
         if (!ReadFile(file, p.buffer, p.length, nullptr, &r->ov)) {
@@ -163,7 +171,7 @@ struct DirectFile::Impl {
                 free_reqs.push_back(r);
                 // at or past end of file: a zero-byte completion; anything else: a failed one
                 immediate.push_back(Completion{p.tag, 0, e == ERROR_HANDLE_EOF});
-                PostQueuedCompletionStatus(port, 0, 0, nullptr);   // wake a waiter to collect it
+                PostQueuedCompletionStatus(port, 0, kImmediateNudgeKey, nullptr);   // wake a waiter without emitting WAKE_TAG
             }
         }
     }
@@ -203,7 +211,11 @@ DirectFile::~DirectFile() {
 bool DirectFile::open(const std::string& path, std::string& err) {
     close();
     const int wlen = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
-    std::wstring wpath((size_t) (wlen > 0 ? wlen : 1), L'\0');
+    if (wlen <= 0) {
+        err = "DirectFile: invalid UTF-8 path " + path;
+        return false;
+    }
+    std::wstring wpath(static_cast<size_t>(wlen), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), wlen);
     // NO_BUFFERING: the cache manager never holds these pages, so the table cannot grow into RAM.
     // RANDOM_ACCESS: no read-ahead. OVERLAPPED: many reads in flight, completed through the port below.
@@ -219,7 +231,7 @@ bool DirectFile::open(const std::string& path, std::string& err) {
         close();
         return false;
     }
-    impl_->size = (uint64_t) sz.QuadPart;
+    impl_->size = static_cast<uint64_t>(sz.QuadPart);
     FILE_STORAGE_INFO fsi{};
     if (GetFileInformationByHandleEx(impl_->file, FileStorageInfo, &fsi, sizeof(fsi))) {
         impl_->sector_align = round_up_sector_alignment(fsi.LogicalBytesPerSector,
@@ -264,11 +276,16 @@ void DirectFile::close() {
                     break;
                 }
             }
-            while (GetQueuedCompletionStatus(impl_->port, &bytes, &key, &ov, 0)) {
-                if (ov == nullptr) break;
-                impl_->in_flight.fetch_sub(1, std::memory_order_acq_rel);
-                std::lock_guard<std::mutex> lk(impl_->mu);
-                impl_->free_reqs.push_back(reinterpret_cast<Req*>(ov));
+            for (;;) {
+                ov = nullptr;
+                const BOOL ok = GetQueuedCompletionStatus(impl_->port, &bytes, &key, &ov, 0);
+                if (ov != nullptr) {
+                    impl_->in_flight.fetch_sub(1, std::memory_order_acq_rel);
+                    std::lock_guard<std::mutex> lk(impl_->mu);
+                    impl_->free_reqs.push_back(reinterpret_cast<Req*>(ov));
+                } else if (!ok) {
+                    break;
+                }
             }
         }
     }
@@ -286,20 +303,6 @@ void DirectFile::close() {
 bool DirectFile::is_open() const { return impl_->file != INVALID_HANDLE_VALUE; }
 uint64_t DirectFile::size() const { return impl_->size; }
 uint32_t DirectFile::sector_alignment() const { return impl_->sector_align; }
-
-bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
-    if (!is_open()) { err = "DirectFile: not open"; return false; }
-    if (!valid_read_req(offset, buffer, length, impl_->sector_align)) {
-        err = "DirectFile: unaligned request";
-        return false;
-    }
-    {
-        std::lock_guard<std::mutex> lk(impl_->mu);
-        impl_->queue.push_back(Pending{offset, buffer, length, tag});
-    }
-    impl_->cv.notify_one();
-    return true;
-}
 
 int DirectFile::submit_batch(const ReadReq* reqs, int count, std::string& err) {
     if (count <= 0) return 0;
@@ -324,7 +327,7 @@ int DirectFile::submit_batch(const ReadReq* reqs, int count, std::string& err) {
 }
 
 int DirectFile::wait(Completion* out, int max, int timeout_ms) {
-    if (max <= 0) return 0;
+    if (out == nullptr || max <= 0) return 0;
     int n = 0;
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
@@ -335,23 +338,23 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
     }
     if (n == max || !is_open()) return n;
     OVERLAPPED_ENTRY entries[64];
-    const ULONG want = (ULONG) (max - n < 64 ? max - n : 64);
+    const ULONG want = static_cast<ULONG>(max - n < 64 ? max - n : 64);
     ULONG got = 0;
-    const DWORD t = timeout_ms < 0 ? INFINITE : (DWORD) timeout_ms;
+    const DWORD t = timeout_ms < 0 ? INFINITE : static_cast<DWORD>(timeout_ms);
     if (!GetQueuedCompletionStatusEx(impl_->port, entries, want, &got, n > 0 ? 0 : t, FALSE)) return n;
     std::lock_guard<std::mutex> lk(impl_->mu);
     for (ULONG i = 0; i < got; ++i) {
-        if (entries[i].lpOverlapped == nullptr) {          // a wake() packet (or an immediate completion's nudge)
+        if (entries[i].lpOverlapped == nullptr) {          // a wake() packet or an immediate completion's nudge
             while (n < max && !impl_->immediate.empty()) {
                 out[n++] = impl_->immediate.front();
                 impl_->immediate.pop_front();
             }
-            if (n < max) out[n++] = Completion{WAKE_TAG, 0, true};
+            if (entries[i].lpCompletionKey == kWakeKey && n < max) out[n++] = Completion{WAKE_TAG, 0, true};
             continue;
         }
-        Req* r = (Req*) entries[i].lpOverlapped;
+        Req* r = reinterpret_cast<Req*>(entries[i].lpOverlapped);
         impl_->in_flight.fetch_sub(1, std::memory_order_acq_rel);
-        const uint32_t status = (uint32_t) r->ov.Internal;   // an NTSTATUS
+        const uint32_t status = static_cast<uint32_t>(r->ov.Internal);   // an NTSTATUS
         Completion c;
         c.tag = r->tag;
         c.bytes = entries[i].dwNumberOfBytesTransferred;
@@ -365,7 +368,7 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
 }
 
 void DirectFile::wake() {
-    if (impl_->port != nullptr) PostQueuedCompletionStatus(impl_->port, 0, 0, nullptr);
+    if (impl_->port != nullptr) PostQueuedCompletionStatus(impl_->port, 0, kWakeKey, nullptr);
 }
 
 #else
@@ -408,19 +411,27 @@ struct DirectFile::Impl {
     int wake_efd = -1;
     std::mutex wake_mu;         // only touched on wake() / WAKE_TAG reap / close(), never on read submit/reap
     bool wake_pending = false;
+    std::atomic<bool> wake_armed{false};
 
     bool arm_wake_locked() noexcept {
-        if (wake_efd < 0 || aio_ctx == 0) return false;
+        if (wake_efd < 0 || aio_ctx == 0) {
+            wake_armed.store(false, std::memory_order_relaxed);
+            return false;
+        }
         struct iocb cb{};
         cb.aio_lio_opcode = IOCB_CMD_POLL;
-        cb.aio_fildes = (uint32_t) wake_efd;
-        cb.aio_buf = (uint64_t) POLLIN;
+        cb.aio_fildes = static_cast<uint32_t>(wake_efd);
+        cb.aio_buf = static_cast<uint64_t>(POLLIN);
         cb.aio_data = DirectFile::WAKE_TAG;
         struct iocb* ptrs[1] = {&cb};
         for (;;) {
             const long r = sys_io_submit(aio_ctx, 1, ptrs);
-            if (r == 1) return true;
+            if (r == 1) {
+                wake_armed.store(true, std::memory_order_relaxed);
+                return true;
+            }
             if (r < 0 && errno == EINTR) continue;
+            wake_armed.store(false, std::memory_order_relaxed);
             return false;
         }
     }
@@ -455,6 +466,7 @@ struct DirectFile::Impl {
 
     void destroy_aio() noexcept {
         use_aio = false;
+        wake_armed.store(false, std::memory_order_relaxed);
         if (aio_ctx != 0) {
             sys_io_destroy(aio_ctx);
             aio_ctx = 0;
@@ -501,7 +513,12 @@ struct DirectFile::Impl {
                 if (got == 0) break;  // EOF
                 total += static_cast<uint32_t>(got);
                 // Stop at EOF or an unaligned tail so we never issue an unaligned O_DIRECT pread.
-                if (p.offset + total >= size || (sector_align > 0 && (total % sector_align) != 0)) break;
+                if (p.offset + total >= size ||
+                    (sector_align > 0 && ((sector_align & (sector_align - 1u)) == 0u
+                                              ? (total & (sector_align - 1u)) != 0u
+                                              : (total % sector_align) != 0u))) {
+                    break;
+                }
             }
             {
                 std::lock_guard<std::mutex> dlk(mu);
@@ -532,7 +549,12 @@ bool DirectFile::open(const std::string& path, std::string& err) {
     close();
 #if defined(__APPLE__)   // macOS has no O_DIRECT: F_NOCACHE keeps the reads out of the unified buffer cache
     impl_->fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (impl_->fd >= 0 && fcntl(impl_->fd, F_NOCACHE, 1) != 0) { ::close(impl_->fd); impl_->fd = -1; }
+    if (impl_->fd >= 0 && fcntl(impl_->fd, F_NOCACHE, 1) != 0) {
+        const int saved_err = errno;
+        ::close(impl_->fd);
+        impl_->fd = -1;
+        errno = saved_err;
+    }
 #else
     // Strict read-only NVMe direct I/O (0 B SSD writes, O_DIRECT bypasses page cache, O_CLOEXEC prevents fd leak).
     impl_->fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
@@ -543,7 +565,7 @@ bool DirectFile::open(const std::string& path, std::string& err) {
 #endif
     struct stat st;
     if (fstat(impl_->fd, &st) != 0 || st.st_size < 0) { err = "DirectFile: cannot size " + path; close(); return false; }
-    impl_->size = (uint64_t) st.st_size;
+    impl_->size = static_cast<uint64_t>(st.st_size);
 #if defined(__linux__) && defined(STATX_DIOALIGN)
     struct statx stx{};
     if (statx(impl_->fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &stx) == 0 &&
@@ -582,11 +604,6 @@ bool DirectFile::is_open() const { return impl_->fd >= 0; }
 uint64_t DirectFile::size() const { return impl_->size; }
 uint32_t DirectFile::sector_alignment() const { return impl_->sector_align; }
 
-bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
-    const ReadReq req{offset, buffer, length, tag};
-    return submit_batch(&req, 1, err) == 1;
-}
-
 int DirectFile::submit_batch(const ReadReq* reqs, int count, std::string& err) {
     if (count <= 0) return 0;
     if (!is_open()) { err = "DirectFile: not open"; return 0; }
@@ -604,12 +621,12 @@ int DirectFile::submit_batch(const ReadReq* reqs, int count, std::string& err) {
         constexpr int kMaxChunk = 64;
         alignas(64) struct iocb cbs[kMaxChunk]{};
         struct iocb* ptrs[kMaxChunk];
-        const uint32_t fildes = (uint32_t) impl_->fd;
+        const uint32_t fildes = static_cast<uint32_t>(impl_->fd);
         int submitted = 0;
         while (submitted < count) {
             const int chunk = std::min(count - submitted, kMaxChunk);
             for (int i = 0; i < chunk; ++i) {
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__x86_64__)
                 if (i + 4 < chunk) _mm_prefetch(reinterpret_cast<const char*>(&reqs[submitted + i + 4]), _MM_HINT_T0);
 #endif
                 const ReadReq& r = reqs[submitted + i];
@@ -617,17 +634,17 @@ int DirectFile::submit_batch(const ReadReq* reqs, int count, std::string& err) {
                 cb.aio_data = r.tag;
                 cb.aio_lio_opcode = IOCB_CMD_PREAD;
                 cb.aio_fildes = fildes;
-                cb.aio_buf = (uint64_t) (uintptr_t) r.buffer;
+                cb.aio_buf = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(r.buffer));
                 cb.aio_nbytes = r.length;
-                cb.aio_offset = (int64_t) r.offset;
+                cb.aio_offset = static_cast<int64_t>(r.offset);
                 ptrs[i] = &cb;
             }
             int off = 0;
             while (off < chunk) {
                 const long n = sys_io_submit(impl_->aio_ctx, chunk - off, ptrs + off);
                 if (n > 0) {
-                    off += (int) n;
-                    submitted += (int) n;
+                    off += static_cast<int>(n);
+                    submitted += static_cast<int>(n);
                 } else if (n < 0 && errno == EINTR) {
                     continue;
                 } else {
@@ -675,13 +692,17 @@ void DirectFile::wake() {
 }
 
 int DirectFile::wait(Completion* out, int max, int timeout_ms) {
-    if (max <= 0 || !is_open()) return 0;
+    if (out == nullptr || max <= 0 || !is_open()) return 0;
 
 #if defined(__linux__)
     if (impl_->use_aio) {
+        if (!impl_->wake_armed.load(std::memory_order_relaxed)) {
+            std::lock_guard<std::mutex> lk(impl_->wake_mu);
+            if (!impl_->wake_armed.load(std::memory_order_relaxed)) (void) impl_->arm_wake_locked();
+        }
         constexpr int kMaxEvents = 128;
         struct io_event evs[kMaxEvents];
-        const long want = (long) std::min(max, kMaxEvents);
+        const long want = static_cast<long>(std::min(max, kMaxEvents));
         const long min_nr = (timeout_ms == 0) ? 0L : 1L;
 
         struct timespec ts{};
@@ -694,7 +715,7 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
         } else if (timeout_ms > 0) {
             deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
             ts.tv_sec = timeout_ms / 1000;
-            ts.tv_nsec = (long) (timeout_ms % 1000) * 1000000L;
+            ts.tv_nsec = static_cast<long>(timeout_ms % 1000) * 1000000L;
             ts_ptr = &ts;
         }
 
@@ -708,14 +729,14 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
                 const auto rem = std::chrono::duration_cast<std::chrono::nanoseconds>(
                     deadline - std::chrono::steady_clock::now());
                 if (rem.count() <= 0) return 0;
-                ts.tv_sec = (time_t) (rem.count() / 1000000000LL);
-                ts.tv_nsec = (long) (rem.count() % 1000000000LL);
+                ts.tv_sec = static_cast<time_t>(rem.count() / 1000000000LL);
+                ts.tv_nsec = static_cast<long>(rem.count() % 1000000000LL);
             }
         }
 
         int n = 0;
         for (long i = 0; i < got; ++i) {
-            const uint64_t tag = (uint64_t) evs[i].data;
+            const uint64_t tag = static_cast<uint64_t>(evs[i].data);
             if (tag == WAKE_TAG) {
                 {
                     std::lock_guard<std::mutex> lk(impl_->wake_mu);
@@ -732,8 +753,8 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
                 out[n++] = Completion{WAKE_TAG, 0, true};
                 continue;
             }
-            const int64_t res = (int64_t) evs[i].res;
-            out[n++] = Completion{tag, res >= 0 ? (uint32_t) res : 0u, res >= 0};
+            const int64_t res = static_cast<int64_t>(evs[i].res);
+            out[n++] = Completion{tag, res >= 0 ? static_cast<uint32_t>(res) : 0u, res >= 0};
         }
         return n;
     }

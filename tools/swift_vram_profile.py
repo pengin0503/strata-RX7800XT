@@ -15,6 +15,9 @@ STRIPPED_ENV_KEYS = frozenset({
     "AMD_SERIALIZE_COPY",
     "HIP_LAUNCH_BLOCKING",
 })
+_RX7800XT_NAME_RE = re.compile(rb"(?:AMD )?Radeon RX 7800 XT", re.I)
+_CARD_RE = re.compile(r"card[0-9]+")
+_PCI_BDF_RE = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
 
 
 def _query_hip_zero():
@@ -27,7 +30,7 @@ def _query_hip_zero():
     hip.hipDeviceGetPCIBusId.restype = ctypes.c_int
     name, pci = ctypes.create_string_buffer(256), ctypes.create_string_buffer(32)
     if (hip.hipDeviceGetName(name, len(name), 0) == 0
-            and re.fullmatch(rb"(?:AMD )?Radeon RX 7800 XT", name.value.strip(), re.I)
+            and _RX7800XT_NAME_RE.fullmatch(name.value.strip())
             and hip.hipDeviceGetPCIBusId(pci, len(pci), 0) == 0):
         return pci.value.decode("ascii").strip().lower()
     return ""
@@ -60,7 +63,7 @@ def detect(drm=Path("/sys/class/drm")):
         return {"cap_mib": DISPLAY_CAP_MIB, "reason": reason}
 
     try:
-        cards = [p for p in drm.iterdir() if re.fullmatch(r"card[0-9]+", p.name)
+        cards = [p for p in drm.iterdir() if _CARD_RE.fullmatch(p.name)
                  and _read(p / "device/vendor") == "0x1002"]
         rx = [p for p in cards if _read(p / "device/device") == "0x747e"]
         igpu = [p for p in cards if _read(p / "device/device") == "0x164e"]
@@ -75,7 +78,7 @@ def detect(drm=Path("/sys/class/drm")):
         if ("connected", "enabled") not in _ports(igpu[0]):
             return fallback("no active iGPU display")
         pci = dev.resolve(strict=True).name.lower()
-        if not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", pci) or hip_zero() != pci:
+        if not _PCI_BDF_RE.fullmatch(pci) or hip_zero() != pci:
             return fallback("visible HIP device 0 not confirmed as this RX 7800 XT")
         return {"cap_mib": HEADLESS_CAP_MIB, "reason": "iGPU display active; RX 7800 XT headless", "pci": pci}
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):

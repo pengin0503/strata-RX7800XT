@@ -1,15 +1,16 @@
 #pragma once
 
 #include <algorithm>
-#include <limits>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <climits>
 #include <fstream>
+#include <limits>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
@@ -17,6 +18,45 @@
 #include "strata/kernels/lm_head_lora.hpp"
 
 namespace strata::mix {
+
+namespace lora_detail {
+
+inline std::string_view trim_sv(std::string_view s) noexcept {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) {
+        s.remove_prefix(1);
+    }
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) {
+        s.remove_suffix(1);
+    }
+    return s;
+}
+
+inline bool parse_nonneg_int(std::string_view raw, int& out_val) noexcept {
+    const std::string_view s = trim_sv(raw);
+    if (s.empty()) return false;
+    long long acc = 0;
+    for (char ch : s) {
+        if (ch < '0' || ch > '9') return false;
+        acc = acc * 10LL + static_cast<long long>(ch - '0');
+        if (acc > static_cast<long long>(INT_MAX)) return false;
+    }
+    out_val = static_cast<int>(acc);
+    return true;
+}
+
+inline bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) return false;
+    out = a * b;
+    return true;
+}
+
+inline bool checked_mul_sz(size_t a, size_t b, size_t& out) noexcept {
+    if (a != 0 && b > std::numeric_limits<size_t>::max() / a) return false;
+    out = a * b;
+    return true;
+}
+
+}  // namespace lora_detail
 
 struct GgufLoraSpec {
     std::string path;
@@ -27,100 +67,74 @@ struct GgufLoraSpec {
 inline std::vector<GgufLoraSpec> parse_lora_env_specs(const char* env_val) {
     std::vector<GgufLoraSpec> specs;
     if (!env_val || !*env_val) return specs;
-    std::string s(env_val);
+    const std::string_view s(env_val);
     size_t start = 0;
     while (start <= s.size()) {
-        size_t sep = s.find(';', start);
-        std::string item = (sep == std::string::npos) ? s.substr(start) : s.substr(start, sep - start);
-        while (!item.empty() && (item.front() == ' ' || item.front() == '\t')) item.erase(item.begin());
-        while (!item.empty() && (item.back() == ' ' || item.back() == '\t')) item.pop_back();
+        const size_t sep = s.find(';', start);
+        const std::string_view item = lora_detail::trim_sv(
+            (sep == std::string_view::npos) ? s.substr(start) : s.substr(start, sep - start));
         if (!item.empty()) {
             GgufLoraSpec spec;
-            size_t at = item.rfind('@');
-            if (at != std::string::npos && at > 0 && at + 1 < item.size()) {
+            const size_t at = item.rfind('@');
+            if (at != std::string_view::npos && at > 0 && at + 1 < item.size()) {
+                const std::string scale_str(item.substr(at + 1));
                 char* endp = nullptr;
-                float parsed = std::strtof(item.c_str() + at + 1, &endp);
+                const float parsed = std::strtof(scale_str.c_str(), &endp);
                 if (endp && *endp == '\0' && std::isfinite(parsed)) {
-                    spec.path = item.substr(0, at);
+                    spec.path.assign(item.substr(0, at));
                     spec.scale = parsed;
                 } else {
-                    spec.path = item;
-                    spec.scale = 1.0f;
+                    spec.path.assign(item);
                 }
             } else {
-                spec.path = item;
-                spec.scale = 1.0f;
+                spec.path.assign(item);
             }
             if (!spec.path.empty()) specs.push_back(std::move(spec));
         }
-        if (sep == std::string::npos) break;
+        if (sep == std::string_view::npos) break;
         start = sep + 1;
     }
     return specs;
 }
 
-// Parse STRATA_MIX_LORA_LAYER_SCALES syntax: semicolon-separated "L:scale" or "start-end:scale"
-// (e.g. "18-39:1.0;0-17:0.0" or "8:0.5;27-39:1.2"). Whitespace-trimmed; invalid/non-finite entries ignored.
+// Parse STRATA_MIX_LORA_LAYER_SCALES syntax: semicolon-separated "L:scale" or "start-end:scale".
 inline void parse_mix_lora_layer_scales(const std::string& spec,
                                         std::vector<std::tuple<int, int, float>>& out_ranges) {
     out_ranges.clear();
     if (spec.empty()) return;
-
-    auto trim = [](const std::string& s) -> std::string {
-        size_t b = 0;
-        while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
-        size_t e = s.size();
-        while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) --e;
-        return s.substr(b, e - b);
-    };
-
-    auto parse_nonneg_int = [&](const std::string& raw, int& out_val) -> bool {
-        const std::string s = trim(raw);
-        if (s.empty()) return false;
-        long long acc = 0;
-        for (char ch : s) {
-            if (ch < '0' || ch > '9') return false;
-            acc = acc * 10LL + static_cast<long long>(ch - '0');
-            if (acc > static_cast<long long>(INT_MAX)) return false;
-        }
-        out_val = static_cast<int>(acc);
-        return true;
-    };
-
+    const std::string_view sv(spec);
     size_t start = 0;
-    while (start <= spec.size()) {
-        const size_t sep = spec.find(';', start);
-        const std::string item = trim(
-            (sep == std::string::npos) ? spec.substr(start) : spec.substr(start, sep - start));
+    while (start <= sv.size()) {
+        const size_t sep = sv.find(';', start);
+        const std::string_view item = lora_detail::trim_sv(
+            (sep == std::string_view::npos) ? sv.substr(start) : sv.substr(start, sep - start));
         if (!item.empty()) {
             const size_t colon = item.find(':');
-            if (colon != std::string::npos && colon > 0 && colon + 1 < item.size()) {
-                const std::string lhs = trim(item.substr(0, colon));
-                const std::string rhs = trim(item.substr(colon + 1));
+            if (colon != std::string_view::npos && colon > 0 && colon + 1 < item.size()) {
+                const std::string_view lhs = lora_detail::trim_sv(item.substr(0, colon));
+                const std::string_view rhs = lora_detail::trim_sv(item.substr(colon + 1));
                 if (!lhs.empty() && !rhs.empty()) {
+                    const std::string rhs_s(rhs);
                     char* endp = nullptr;
-                    const float scale = std::strtof(rhs.c_str(), &endp);
-                    if (endp && endp != rhs.c_str() && *endp == '\0' && std::isfinite(scale)) {
+                    const float scale = std::strtof(rhs_s.c_str(), &endp);
+                    if (endp && endp != rhs_s.c_str() && *endp == '\0' && std::isfinite(scale)) {
                         const size_t dash = lhs.find('-');
-                        int lo = 0;
-                        int hi = 0;
+                        int lo = 0, hi = 0;
                         bool ok = false;
-                        if (dash == std::string::npos) {
-                            ok = parse_nonneg_int(lhs, lo);
+                        if (dash == std::string_view::npos) {
+                            ok = lora_detail::parse_nonneg_int(lhs, lo);
                             hi = lo;
                         } else {
-                            ok = parse_nonneg_int(lhs.substr(0, dash), lo) &&
-                                 parse_nonneg_int(lhs.substr(dash + 1), hi) &&
+                            ok = lora_detail::parse_nonneg_int(lhs.substr(0, dash), lo) &&
+                                 lora_detail::parse_nonneg_int(lhs.substr(dash + 1), hi) &&
                                  (lo <= hi);
                         }
-                        if (ok) {
-                            out_ranges.emplace_back(lo, hi, scale);
-                        }
+                        if (ok) out_ranges.emplace_back(lo, hi, scale);
                     }
                 }
             }
         }
-        if (sep == std::string::npos) break;
+        if (sep == std::string_view::npos) break;
         start = sep + 1;
     }
 }
@@ -156,29 +170,19 @@ struct GgufLoraInspectReport {
                    : 0.0;
     }
 
-    // Per-target matched pair counts
-    int lm_head = 0;
-    int attn_q = 0;
-    int attn_k = 0;
-    int attn_v = 0;
-    int gdn_qkv = 0;
-    int gdn_z = 0;
-    int attn_out = 0;
-    int sh_gate = 0;
-    int sh_up = 0;
-    int sh_down = 0;
-    int moe_gate = 0;
-    int moe_up = 0;
-    int moe_down = 0;
+    int lm_head = 0, attn_q = 0, attn_k = 0, attn_v = 0;
+    int gdn_qkv = 0, gdn_z = 0, attn_out = 0;
+    int sh_gate = 0, sh_up = 0, sh_down = 0;
+    int moe_gate = 0, moe_up = 0, moe_down = 0;
 };
 
 struct GgufLoraPairHost {
     int rank = 0;
     int k_in = 0;
     int n_out = 0;
-    int n_exp = 0;          // 0 for dense 2D, >0 for 3D MoE experts
-    float alpha = 0.0f;     // resolved alpha (per-tensor override or adapter.lora.alpha)
-    float eff_scale = 1.0f; // effective multiplier applied to B(A x)
+    int n_exp = 0;
+    float alpha = 0.0f;
+    float eff_scale = 1.0f;
     bool is_q8_0 = false;
     std::vector<uint16_t> a_f16;
     std::vector<uint16_t> b_f16;
@@ -190,18 +194,14 @@ struct GgufLoraPairHost {
                ((!a_f16.empty() && !b_f16.empty()) || (is_q8_0 && !a_q8.empty() && !b_q8.empty()));
     }
 
-    bool is_active() const {
-        return valid() && eff_scale != 0.0f;
-    }
+    bool is_active() const { return valid() && eff_scale != 0.0f; }
 
     static void dequant_q8_0_to_f16(const std::vector<uint8_t>& q8,
                                     size_t n_elems,
                                     std::vector<uint16_t>& out_f16) {
         out_f16.resize(n_elems);
         if (n_elems == 0) return;
-        const size_t n_blocks = n_elems / size_t{32};
-        const size_t avail_blocks = q8.size() / size_t{34};
-        const size_t blocks = std::min(n_blocks, avail_blocks);
+        const size_t blocks = std::min(n_elems / size_t{32}, q8.size() / size_t{34});
         for (size_t b = 0; b < blocks; ++b) {
             const uint8_t* blk = q8.data() + b * size_t{34};
             uint16_t d_f16 = 0;
@@ -221,30 +221,23 @@ struct GgufLoraPairHost {
 };
 
 struct GgufLoraLayerHost {
-    GgufLoraPairHost attn_q;     // blk.L.attn_q.weight       (QSA: 2048 -> 8192)
-    GgufLoraPairHost attn_k;     // blk.L.attn_k.weight       (QSA: 2048 -> 512)
-    GgufLoraPairHost attn_v;     // blk.L.attn_v.weight       (QSA: 2048 -> 512)
-    GgufLoraPairHost gdn_qkv;    // blk.L.attn_qkv.weight     (GDN: 2048 -> 8192, or split from attn_qkv_gate)
-    GgufLoraPairHost gdn_z;      // blk.L.attn_gate.weight    (GDN: 2048 -> 4096, or split from attn_qkv_gate)
-    GgufLoraPairHost attn_out;   // blk.L.attn_output / ssm_out (4096 -> 2048)
-    GgufLoraPairHost sh_gate;    // blk.L.ffn_gate_shexp.weight (2048 -> 512)
-    GgufLoraPairHost sh_up;      // blk.L.ffn_up_shexp.weight   (2048 -> 512)
-    GgufLoraPairHost sh_down;    // blk.L.ffn_down_shexp.weight (512 -> 2048)
-    GgufLoraPairHost moe_gate;   // blk.L.ffn_gate_exps.weight  (2048 -> 512, n_exp=256)
-    GgufLoraPairHost moe_up;     // blk.L.ffn_up_exps.weight    (2048 -> 512, n_exp=256)
-    GgufLoraPairHost moe_down;   // blk.L.ffn_down_exps.weight  (512 -> 2048, n_exp=256)
+    GgufLoraPairHost attn_q, attn_k, attn_v;
+    GgufLoraPairHost gdn_qkv, gdn_z, attn_out;
+    GgufLoraPairHost sh_gate, sh_up, sh_down;
+    GgufLoraPairHost moe_gate, moe_up, moe_down;
 };
 
 struct GgufLoraHost {
     static constexpr int kQwen4GdnQkvRows = 8192;
     static constexpr int kQwen4GdnZRows = 4096;
-    static constexpr int kQwen4GdnQkvGateRows = kQwen4GdnQkvRows + kQwen4GdnZRows;  // 12288
+    static constexpr int kQwen4GdnQkvGateRows = kQwen4GdnQkvRows + kQwen4GdnZRows;
+    static constexpr int kMaxLayerScaleIndex = 4096;
 
-    float alpha_default = 0.0f;  // 0 means pre-baked into lora_b (eff_scale = user_scale)
+    float alpha_default = 0.0f;
     float user_scale = 1.0f;
-    GgufLoraPairHost lm_head;    // output.weight
-    std::vector<GgufLoraLayerHost> layers;  // sized to max_layers (40)
-    std::vector<float> layer_scales;        // per-layer dynamic scale multipliers (default 1.0f)
+    GgufLoraPairHost lm_head;
+    std::vector<GgufLoraLayerHost> layers;
+    std::vector<float> layer_scales;
     int loaded_pair_count = 0;
     int split_fused_count = 0;
     std::vector<std::string> skipped_tensors;
@@ -268,14 +261,11 @@ struct GgufLoraHost {
         return (alpha > 0.0f) ? (u_scale * alpha / static_cast<float>(rank)) : u_scale;
     }
 
-    static constexpr int kMaxLayerScaleIndex = 4096;
-
     void set_layer_scale(int il, float s) {
         if (il < 0 || il >= kMaxLayerScaleIndex || !std::isfinite(s)) return;
         const size_t idx = static_cast<size_t>(il);
         if (idx >= layer_scales.size()) {
-            const size_t new_size = std::max(idx + 1, layers.size());
-            layer_scales.resize(new_size, 1.0f);
+            layer_scales.resize(std::max(idx + 1, layers.size()), 1.0f);
         }
         layer_scales[idx] = s;
     }
@@ -287,17 +277,13 @@ struct GgufLoraHost {
                                ? (kMaxLayerScaleIndex - 1)
                                : std::min(kMaxLayerScaleIndex - 1, static_cast<int>(layers.size()) - 1);
         const int hi = std::min(end_layer, max_hi);
-        for (int il = lo; il <= hi; ++il) {
-            set_layer_scale(il, s);
-        }
+        for (int il = lo; il <= hi; ++il) set_layer_scale(il, s);
     }
 
     void apply_layer_scale_spec(const std::string& spec) {
         std::vector<std::tuple<int, int, float>> ranges;
         parse_mix_lora_layer_scales(spec, ranges);
-        for (const auto& r : ranges) {
-            set_layer_range_scale(std::get<0>(r), std::get<1>(r), std::get<2>(r));
-        }
+        for (const auto& [lo, hi, s] : ranges) set_layer_range_scale(lo, hi, s);
     }
 
     float get_layer_scale(int il) const {
@@ -306,27 +292,14 @@ struct GgufLoraHost {
     }
 
     float effective_pair_scale(int il, const GgufLoraPairHost& p) const {
-        if (!p.is_active()) return 0.0f;
-        return p.eff_scale * get_layer_scale(il);
+        return p.is_active() ? (p.eff_scale * get_layer_scale(il)) : 0.0f;
     }
 
 private:
     enum class TargetKind {
-        None,
-        LmHead,
-        AttnQ,
-        AttnK,
-        AttnV,
-        GdnQkv,
-        GdnZ,
-        AttnQkvGate,
-        AttnOut,
-        ShGate,
-        ShUp,
-        ShDown,
-        MoeGate,
-        MoeUp,
-        MoeDown,
+        None, LmHead,
+        AttnQ, AttnK, AttnV, GdnQkv, GdnZ, AttnQkvGate, AttnOut,
+        ShGate, ShUp, ShDown, MoeGate, MoeUp, MoeDown,
     };
 
     struct TensorInfo {
@@ -357,11 +330,80 @@ private:
         const char* canonical_target = "";
     };
 
-    static std::string strip_weight_suffix(const std::string& s) {
-        if (s.size() > 7 && s.compare(s.size() - 7, 7, ".weight") == 0) {
-            return s.substr(0, s.size() - 7);
+    template <typename LayerT, typename PairT>
+    static PairT* select_slot(TargetKind kind,
+                              int layer_idx,
+                              PairT& lm_head_slot,
+                              std::vector<LayerT>& layer_slots,
+                              std::unordered_map<int, PairT>& pending_qkv_gate) {
+        switch (kind) {
+            case TargetKind::LmHead:      return &lm_head_slot;
+            case TargetKind::AttnQkvGate: return &pending_qkv_gate[layer_idx];
+            case TargetKind::AttnQ:       return &layer_slots[layer_idx].attn_q;
+            case TargetKind::AttnK:       return &layer_slots[layer_idx].attn_k;
+            case TargetKind::AttnV:       return &layer_slots[layer_idx].attn_v;
+            case TargetKind::GdnQkv:      return &layer_slots[layer_idx].gdn_qkv;
+            case TargetKind::GdnZ:        return &layer_slots[layer_idx].gdn_z;
+            case TargetKind::AttnOut:     return &layer_slots[layer_idx].attn_out;
+            case TargetKind::ShGate:      return &layer_slots[layer_idx].sh_gate;
+            case TargetKind::ShUp:        return &layer_slots[layer_idx].sh_up;
+            case TargetKind::ShDown:      return &layer_slots[layer_idx].sh_down;
+            case TargetKind::MoeGate:     return &layer_slots[layer_idx].moe_gate;
+            case TargetKind::MoeUp:       return &layer_slots[layer_idx].moe_up;
+            case TargetKind::MoeDown:     return &layer_slots[layer_idx].moe_down;
+            case TargetKind::None:        return nullptr;
         }
-        return s;
+        return nullptr;
+    }
+
+    template <typename LayerT, typename Fn>
+    static void for_each_layer_pair(LayerT& L, Fn&& fn) {
+        fn(L.attn_q); fn(L.attn_k); fn(L.attn_v);
+        fn(L.gdn_qkv); fn(L.gdn_z); fn(L.attn_out);
+        fn(L.sh_gate); fn(L.sh_up); fn(L.sh_down);
+        fn(L.moe_gate); fn(L.moe_up); fn(L.moe_down);
+    }
+
+    template <typename LayerT, typename Fn>
+    static void for_each_layer_pair2(const LayerT& a, const LayerT& b, Fn&& fn) {
+        fn(a.attn_q, b.attn_q); fn(a.attn_k, b.attn_k); fn(a.attn_v, b.attn_v);
+        fn(a.gdn_qkv, b.gdn_qkv); fn(a.gdn_z, b.gdn_z); fn(a.attn_out, b.attn_out);
+        fn(a.sh_gate, b.sh_gate); fn(a.sh_up, b.sh_up); fn(a.sh_down, b.sh_down);
+        fn(a.moe_gate, b.moe_gate); fn(a.moe_up, b.moe_up); fn(a.moe_down, b.moe_down);
+    }
+
+    template <typename SlotT>
+    static bool apply_pair_dims(const TensorInfo& ti, const ClassifiedTensor& c, SlotT& slot, std::string& err) {
+        const uint64_t kMaxIntDim = static_cast<uint64_t>(std::numeric_limits<int>::max());
+        if (ti.ndim < (c.is_3d ? 3u : 2u) || ti.ndim > 4u ||
+            ti.dims[0] == 0 || ti.dims[1] == 0 || ti.dims[0] > kMaxIntDim || ti.dims[1] > kMaxIntDim ||
+            (c.is_3d && (ti.dims[2] == 0 || ti.dims[2] > kMaxIntDim))) {
+            err = "invalid GGUF LoRA tensor dimensions for " + ti.name;
+            return false;
+        }
+        const int r = static_cast<int>(c.is_a ? ti.dims[1] : ti.dims[0]);
+        if (slot.rank > 0 && slot.rank != r) {
+            err = "LoRA rank mismatch for " + c.base + ": " + std::to_string(slot.rank) + " vs " + std::to_string(r);
+            return false;
+        }
+        slot.rank = r;
+        if (c.is_a) slot.k_in = static_cast<int>(ti.dims[0]);
+        else slot.n_out = static_cast<int>(ti.dims[1]);
+        if (c.is_3d) {
+            const int exp = static_cast<int>(ti.dims[2]);
+            if (slot.n_exp > 0 && slot.n_exp != exp) {
+                err = "LoRA expert count mismatch for " + c.base + ": " +
+                      std::to_string(slot.n_exp) + " vs " + std::to_string(exp);
+                return false;
+            }
+            slot.n_exp = exp;
+        }
+        return true;
+    }
+
+    static std::string strip_weight_suffix(const std::string& s) {
+        return (s.size() > 7 && s.compare(s.size() - 7, 7, ".weight") == 0)
+                   ? s.substr(0, s.size() - 7) : s;
     }
 
     static bool lookup_alpha_override(const std::unordered_map<std::string, float>& overrides,
@@ -373,32 +415,25 @@ private:
         if (overrides.empty()) return false;
         auto try_key = [&](const std::string& key) -> bool {
             auto it = overrides.find(key);
-            if (it != overrides.end()) {
-                out_alpha = it->second;
-                return true;
-            }
+            if (it != overrides.end()) { out_alpha = it->second; return true; }
             return false;
         };
-
         const std::string base_nw = strip_weight_suffix(base);
         if (try_key(base + ".alpha")) return true;
         if (base_nw != base && try_key(base_nw + ".alpha")) return true;
         if (try_key("adapter.lora.alpha." + base)) return true;
         if (base_nw != base && try_key("adapter.lora.alpha." + base_nw)) return true;
-
-        if (layer_idx >= 0 && canonical_target && *canonical_target) {
-            if (try_key("blk." + std::to_string(layer_idx) + "." + canonical_target + ".alpha")) return true;
+        if (layer_idx >= 0 && canonical_target && *canonical_target &&
+            try_key("blk." + std::to_string(layer_idx) + "." + canonical_target + ".alpha")) {
+            return true;
         }
-
         if (!suffix.empty()) {
             const std::string suffix_nw = strip_weight_suffix(suffix);
             if (try_key("adapter.lora.alpha." + suffix)) return true;
             if (suffix_nw != suffix && try_key("adapter.lora.alpha." + suffix_nw)) return true;
         }
-        if (canonical_target && *canonical_target) {
-            if (try_key(std::string("adapter.lora.alpha.") + canonical_target)) return true;
-        }
-        return false;
+        return canonical_target && *canonical_target &&
+               try_key(std::string("adapter.lora.alpha.") + canonical_target);
     }
 
     static ClassifiedTensor classify_tensor_name(const std::string& name, int max_layers) {
@@ -413,81 +448,91 @@ private:
             c.canonical_target = "lm_head";
             return c;
         }
-        if (c.base.rfind("blk.", 0) == 0) {
-            size_t dot2 = c.base.find('.', 4);
-            if (dot2 == std::string::npos || dot2 == 4) return c;
-            const std::string idx_str = c.base.substr(4, dot2 - 4);
-            for (char ch : idx_str) {
-                if (ch < '0' || ch > '9') return c;
-            }
-            int il = std::atoi(idx_str.c_str());
-            if (il < 0 || il >= max_layers) return c;
-            c.layer_idx = il;
-            c.suffix = c.base.substr(dot2 + 1);
-            if (c.suffix == "attn_q.weight") {
-                c.kind = TargetKind::AttnQ;
-                c.canonical_target = "attn_q";
-            } else if (c.suffix == "attn_k.weight") {
-                c.kind = TargetKind::AttnK;
-                c.canonical_target = "attn_k";
-            } else if (c.suffix == "attn_v.weight") {
-                c.kind = TargetKind::AttnV;
-                c.canonical_target = "attn_v";
-            } else if (c.suffix == "attn_qkv.weight") {
-                c.kind = TargetKind::GdnQkv;
-                c.canonical_target = "gdn_qkv";
-            } else if (c.suffix == "attn_gate.weight") {
-                c.kind = TargetKind::GdnZ;
-                c.canonical_target = "gdn_z";
-            } else if (c.suffix == "attn_qkv_gate.weight") {
-                c.kind = TargetKind::AttnQkvGate;
-                c.canonical_target = "attn_qkv_gate";
-            } else if (c.suffix == "attn_output.weight" || c.suffix == "ssm_out.weight") {
-                c.kind = TargetKind::AttnOut;
-                c.canonical_target = "attn_out";
-            } else if (c.suffix == "ffn_gate_shexp.weight") {
-                c.kind = TargetKind::ShGate;
-                c.canonical_target = "sh_gate";
-            } else if (c.suffix == "ffn_up_shexp.weight") {
-                c.kind = TargetKind::ShUp;
-                c.canonical_target = "sh_up";
-            } else if (c.suffix == "ffn_down_shexp.weight") {
-                c.kind = TargetKind::ShDown;
-                c.canonical_target = "sh_down";
-            } else if (c.suffix == "ffn_gate_exps.weight") {
-                c.kind = TargetKind::MoeGate;
-                c.canonical_target = "moe_gate";
-                c.is_3d = true;
-            } else if (c.suffix == "ffn_up_exps.weight") {
-                c.kind = TargetKind::MoeUp;
-                c.canonical_target = "moe_up";
-                c.is_3d = true;
-            } else if (c.suffix == "ffn_down_exps.weight") {
-                c.kind = TargetKind::MoeDown;
-                c.canonical_target = "moe_down";
-                c.is_3d = true;
+        if (c.base.rfind("blk.", 0) != 0) return c;
+        const size_t dot2 = c.base.find('.', 4);
+        if (dot2 == std::string::npos || dot2 == 4) return c;
+        int il = -1;
+        if (!lora_detail::parse_nonneg_int(std::string_view(c.base).substr(4, dot2 - 4), il) ||
+            il < 0 || il >= max_layers) {
+            return c;
+        }
+        c.layer_idx = il;
+        c.suffix = c.base.substr(dot2 + 1);
+
+        struct Rule { const char* suffix; TargetKind kind; const char* canon; bool is_3d; };
+        static constexpr Rule kRules[] = {
+            {"attn_q.weight",        TargetKind::AttnQ,       "attn_q",        false},
+            {"attn_k.weight",        TargetKind::AttnK,       "attn_k",        false},
+            {"attn_v.weight",        TargetKind::AttnV,       "attn_v",        false},
+            {"attn_qkv.weight",      TargetKind::GdnQkv,      "gdn_qkv",       false},
+            {"attn_gate.weight",     TargetKind::GdnZ,        "gdn_z",         false},
+            {"attn_qkv_gate.weight", TargetKind::AttnQkvGate, "attn_qkv_gate", false},
+            {"attn_output.weight",   TargetKind::AttnOut,     "attn_out",      false},
+            {"ssm_out.weight",       TargetKind::AttnOut,     "attn_out",      false},
+            {"ffn_gate_shexp.weight",TargetKind::ShGate,      "sh_gate",       false},
+            {"ffn_up_shexp.weight",  TargetKind::ShUp,        "sh_up",         false},
+            {"ffn_down_shexp.weight",TargetKind::ShDown,      "sh_down",       false},
+            {"ffn_gate_exps.weight", TargetKind::MoeGate,     "moe_gate",      true},
+            {"ffn_up_exps.weight",   TargetKind::MoeUp,       "moe_up",        true},
+            {"ffn_down_exps.weight", TargetKind::MoeDown,     "moe_down",      true},
+        };
+        for (const auto& r : kRules) {
+            if (c.suffix == r.suffix) {
+                c.kind = r.kind;
+                c.canonical_target = r.canon;
+                c.is_3d = r.is_3d;
+                break;
             }
         }
         return c;
     }
 
-    static bool is_supported_tensor_type(uint32_t ttype) {
+    static bool is_supported_tensor_type(uint32_t ttype) noexcept {
         return ttype == 0 || ttype == 1 || ttype == 8 || ttype == 30;
     }
 
+    static uint64_t gguf_fixed_type_size(uint32_t t) noexcept {
+        if (t == 0 || t == 1 || t == 7) return 1;
+        if (t == 2 || t == 3) return 2;
+        if (t == 4 || t == 5 || t == 6) return 4;
+        if (t == 10 || t == 11 || t == 12) return 8;
+        return 0;
+    }
+
     static bool parse_gguf_header(std::ifstream& f, const std::string& path, ParsedHeader& hdr, std::string& err) {
-        auto read_u32 = [&]() -> uint32_t { uint32_t v = 0; f.read(reinterpret_cast<char*>(&v), 4); return v; };
-        auto read_i32 = [&]() -> int32_t  { int32_t v = 0;  f.read(reinterpret_cast<char*>(&v), 4); return v; };
-        auto read_u64 = [&]() -> uint64_t { uint64_t v = 0; f.read(reinterpret_cast<char*>(&v), 8); return v; };
-        auto read_f32 = [&]() -> float    { float v = 0.f;  f.read(reinterpret_cast<char*>(&v), 4); return v; };
-        auto read_f64 = [&]() -> double   { double v = 0.0; f.read(reinterpret_cast<char*>(&v), 8); return v; };
+        f.seekg(0, std::ios::end);
+        const std::streampos end_pos = f.tellg();
+        if (end_pos < 0) { err = "cannot determine GGUF file size in " + path; return false; }
+        hdr.file_size = static_cast<uint64_t>(end_pos);
+        f.seekg(0, std::ios::beg);
+
+        auto read_pod = [&](auto& v) { f.read(reinterpret_cast<char*>(&v), sizeof(v)); };
+        auto read_u32 = [&]() -> uint32_t { uint32_t v = 0; read_pod(v); return v; };
+        auto read_i32 = [&]() -> int32_t  { int32_t v = 0;  read_pod(v); return v; };
+        auto read_u64 = [&]() -> uint64_t { uint64_t v = 0; read_pod(v); return v; };
+        auto read_f32 = [&]() -> float    { float v = 0.f;  read_pod(v); return v; };
+        auto read_f64 = [&]() -> double   { double v = 0.0; read_pod(v); return v; };
         constexpr uint64_t kMaxStrBytes = 64ULL << 20;
         constexpr uint64_t kMaxArrayElems = 64ULL << 20;
         constexpr uint64_t kMaxKvCount = 1ULL << 20;
         constexpr uint64_t kMaxTensorCount = 1ULL << 20;
+        auto cur_off = [&]() -> uint64_t {
+            const std::streampos p = f.tellg();
+            return (p < 0) ? hdr.file_size : static_cast<uint64_t>(p);
+        };
+        auto skip_bytes = [&](uint64_t n) {
+            const uint64_t pos = cur_off();
+            if (!f.good() || n > hdr.file_size - pos ||
+                n > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+                f.setstate(std::ios::failbit);
+                return;
+            }
+            f.seekg(static_cast<std::streamoff>(n), std::ios::cur);
+        };
         auto read_str = [&]() -> std::string {
-            uint64_t n = read_u64();
-            if (!f.good() || n > kMaxStrBytes) {
+            const uint64_t n = read_u64();
+            const uint64_t pos = cur_off();
+            if (!f.good() || n > kMaxStrBytes || n > hdr.file_size - pos) {
                 f.setstate(std::ios::failbit);
                 return {};
             }
@@ -505,23 +550,27 @@ private:
         constexpr int kMaxSkipDepth = 16;
         auto skip_val = [&](uint32_t t, auto& self, int depth = 0) -> void {
             if (!f.good()) return;
-            if (depth > kMaxSkipDepth) {
-                f.setstate(std::ios::failbit);
-                return;
-            }
-            if (t == 0 || t == 1 || t == 7) f.seekg(1, std::ios::cur);
-            else if (t == 2 || t == 3) f.seekg(2, std::ios::cur);
-            else if (t == 4 || t == 5 || t == 6) f.seekg(4, std::ios::cur);
-            else if (t == 8) { (void)read_str(); }
-            else if (t == 10 || t == 11 || t == 12) f.seekg(8, std::ios::cur);
-            else if (t == 9) {
-                uint32_t et = read_u32();
-                uint64_t cnt = read_u64();
-                if (!f.good() || cnt > kMaxArrayElems) {
-                    f.setstate(std::ios::failbit);
-                    return;
+            if (depth > kMaxSkipDepth) { f.setstate(std::ios::failbit); return; }
+            if (const uint64_t fsz = gguf_fixed_type_size(t); fsz > 0) {
+                skip_bytes(fsz);
+            } else if (t == 8) {
+                const uint64_t n = read_u64();
+                if (!f.good() || n > kMaxStrBytes) { f.setstate(std::ios::failbit); return; }
+                skip_bytes(n);
+            } else if (t == 9) {
+                const uint32_t et = read_u32();
+                const uint64_t cnt = read_u64();
+                if (!f.good() || cnt > kMaxArrayElems) { f.setstate(std::ios::failbit); return; }
+                if (const uint64_t esz = gguf_fixed_type_size(et); esz > 0) {
+                    uint64_t total = 0;
+                    if (!lora_detail::checked_mul_u64(cnt, esz, total)) {
+                        f.setstate(std::ios::failbit);
+                        return;
+                    }
+                    skip_bytes(total);
+                } else {
+                    for (uint64_t i = 0; i < cnt && f.good(); ++i) self(et, self, depth + 1);
                 }
-                for (uint64_t i = 0; i < cnt && f.good(); ++i) self(et, self, depth + 1);
             } else {
                 f.setstate(std::ios::failbit);
             }
@@ -530,10 +579,10 @@ private:
         char magic[4] = {};
         f.read(magic, 4);
         if (!f.good() || std::memcmp(magic, "GGUF", 4) != 0) { err = "not a GGUF file: " + path; return false; }
-        uint32_t ver = read_u32();
+        const uint32_t ver = read_u32();
         if (!f.good() || ver < 2 || ver > 3) { err = "unsupported GGUF version " + std::to_string(ver); return false; }
-        uint64_t n_tensors = read_u64();
-        uint64_t n_kv = read_u64();
+        const uint64_t n_tensors = read_u64();
+        const uint64_t n_kv = read_u64();
         if (!f.good() || n_tensors > kMaxTensorCount || n_kv > kMaxKvCount) {
             err = "invalid GGUF header counts in " + path;
             return false;
@@ -543,18 +592,15 @@ private:
         hdr.alpha_overrides.clear();
 
         for (uint64_t i = 0; i < n_kv; ++i) {
-            std::string k = read_str();
-            uint32_t vt = read_u32();
+            const std::string k = read_str();
+            const uint32_t vt = read_u32();
             if (k == "general.alignment" && vt == 4) {
-                uint32_t a = read_u32();
+                const uint32_t a = read_u32();
                 hdr.alignment = (a > 0) ? static_cast<uint64_t>(a) : 32ULL;
             } else if (k == "adapter.lora.alpha") {
                 float val = 0.0f;
-                if (read_scalar_as_float(vt, val)) {
-                    hdr.alpha_default = val;
-                } else {
-                    skip_val(vt, skip_val);
-                }
+                if (read_scalar_as_float(vt, val)) hdr.alpha_default = val;
+                else skip_val(vt, skip_val);
             } else if ((k.size() > 6 && k.compare(k.size() - 6, 6, ".alpha") == 0) ||
                        k.rfind("adapter.lora.alpha.", 0) == 0) {
                 float val = 0.0f;
@@ -570,10 +616,7 @@ private:
             } else {
                 skip_val(vt, skip_val);
             }
-            if (!f.good()) {
-                err = "truncated or invalid GGUF metadata in " + path;
-                return false;
-            }
+            if (!f.good()) { err = "truncated or invalid GGUF metadata in " + path; return false; }
         }
         if (!std::isfinite(hdr.alpha_default)) {
             err = "non-finite adapter.lora.alpha in " + path;
@@ -585,47 +628,39 @@ private:
             auto& ti = hdr.infos[static_cast<size_t>(i)];
             ti.name = read_str();
             ti.ndim = read_u32();
-            if (!f.good() || ti.ndim > 16) {
-                err = "invalid GGUF tensor ndim in " + path;
-                return false;
-            }
+            if (!f.good() || ti.ndim > 16) { err = "invalid GGUF tensor ndim in " + path; return false; }
             for (uint32_t d = 0; d < 4; ++d) ti.dims[d] = 1;
             for (uint32_t d = 0; d < ti.ndim; ++d) {
-                uint64_t dim = read_u64();
+                const uint64_t dim = read_u64();
                 if (d < 4) ti.dims[d] = dim;
             }
             ti.ttype = read_u32();
             ti.offset = read_u64();
-            if (!f.good()) {
-                err = "truncated GGUF tensor table in " + path;
-                return false;
-            }
-        }
-        if (!f.good()) {
-            err = "truncated GGUF header in " + path;
-            return false;
+            if (!f.good()) { err = "truncated GGUF tensor table in " + path; return false; }
         }
         const std::streampos cur_pos = f.tellg();
-        if (cur_pos < 0) {
+        if (!f.good() || cur_pos < 0) {
             err = "cannot determine GGUF header end position in " + path;
             return false;
         }
         const uint64_t cur = static_cast<uint64_t>(cur_pos);
-        f.seekg(0, std::ios::end);
-        const std::streampos end_pos = f.tellg();
-        if (end_pos < 0) {
-            err = "cannot determine GGUF file size in " + path;
-            return false;
-        }
-        hdr.file_size = static_cast<uint64_t>(end_pos);
-        f.seekg(cur_pos, std::ios::beg);
-        if (cur > std::numeric_limits<uint64_t>::max() - (hdr.alignment - 1)) {
-            err = "GGUF header alignment overflow in " + path;
-            return false;
-        }
-        hdr.data_base = ((cur + hdr.alignment - 1) / hdr.alignment) * hdr.alignment;
-        if (hdr.data_base > hdr.file_size) {
+        const uint64_t rem = cur % hdr.alignment;
+        const uint64_t pad = rem ? (hdr.alignment - rem) : 0ULL;
+        if (cur > hdr.file_size || pad > hdr.file_size - cur) {
             err = "GGUF data base exceeds file size in " + path;
+            return false;
+        }
+        hdr.data_base = cur + pad;
+        return true;
+    }
+
+    static bool checked_q8_bytes(uint64_t elems, const std::string& name, uint64_t& out_bytes, std::string& err) {
+        if ((elems % 32ULL) != 0ULL) {
+            err = "Q8_0 tensor element count not divisible by 32 for " + name;
+            return false;
+        }
+        if (!lora_detail::checked_mul_u64(elems / 32ULL, 34ULL, out_bytes)) {
+            err = "Q8_0 tensor byte size overflow for " + name;
             return false;
         }
         return true;
@@ -646,27 +681,13 @@ public:
         out.total_tensors = static_cast<int>(hdr.infos.size());
 
         struct PairMeta {
-            bool has_a = false;
-            bool has_b = false;
-            int rank = 0;
-            int k_in = 0;
-            int n_out = 0;
-            int n_exp = 0;
+            bool has_a = false, has_b = false;
+            int rank = 0, k_in = 0, n_out = 0, n_exp = 0;
             bool valid() const { return has_a && has_b && rank > 0 && k_in > 0 && n_out > 0; }
         };
         struct LayerMeta {
-            PairMeta attn_q;
-            PairMeta attn_k;
-            PairMeta attn_v;
-            PairMeta gdn_qkv;
-            PairMeta gdn_z;
-            PairMeta attn_out;
-            PairMeta sh_gate;
-            PairMeta sh_up;
-            PairMeta sh_down;
-            PairMeta moe_gate;
-            PairMeta moe_up;
-            PairMeta moe_down;
+            PairMeta attn_q, attn_k, attn_v, gdn_qkv, gdn_z, attn_out;
+            PairMeta sh_gate, sh_up, sh_down, moe_gate, moe_up, moe_down;
         };
 
         PairMeta lm_head_meta;
@@ -674,97 +695,42 @@ public:
         std::unordered_map<int, PairMeta> pending_qkv_gate;
 
         for (const auto& ti : hdr.infos) {
-            ClassifiedTensor c = classify_tensor_name(ti.name, clamped_layers);
-            if (c.kind == TargetKind::None) {
-                ++out.skipped_tensors;
-                continue;
-            }
+            const ClassifiedTensor c = classify_tensor_name(ti.name, clamped_layers);
+            if (c.kind == TargetKind::None) { ++out.skipped_tensors; continue; }
             if (!is_supported_tensor_type(ti.ttype)) {
                 err = "unsupported GGUF LoRA tensor type " + std::to_string(ti.ttype) +
                       " for " + ti.name + " (expected F32, F16, BF16, or Q8_0)";
                 return false;
             }
-
-            PairMeta* slot = nullptr;
-            switch (c.kind) {
-                case TargetKind::LmHead:      slot = &lm_head_meta; break;
-                case TargetKind::AttnQ:       slot = &layer_meta[c.layer_idx].attn_q; break;
-                case TargetKind::AttnK:       slot = &layer_meta[c.layer_idx].attn_k; break;
-                case TargetKind::AttnV:       slot = &layer_meta[c.layer_idx].attn_v; break;
-                case TargetKind::GdnQkv:      slot = &layer_meta[c.layer_idx].gdn_qkv; break;
-                case TargetKind::GdnZ:        slot = &layer_meta[c.layer_idx].gdn_z; break;
-                case TargetKind::AttnQkvGate: slot = &pending_qkv_gate[c.layer_idx]; break;
-                case TargetKind::AttnOut:     slot = &layer_meta[c.layer_idx].attn_out; break;
-                case TargetKind::ShGate:      slot = &layer_meta[c.layer_idx].sh_gate; break;
-                case TargetKind::ShUp:        slot = &layer_meta[c.layer_idx].sh_up; break;
-                case TargetKind::ShDown:      slot = &layer_meta[c.layer_idx].sh_down; break;
-                case TargetKind::MoeGate:     slot = &layer_meta[c.layer_idx].moe_gate; break;
-                case TargetKind::MoeUp:       slot = &layer_meta[c.layer_idx].moe_up; break;
-                case TargetKind::MoeDown:     slot = &layer_meta[c.layer_idx].moe_down; break;
-                case TargetKind::None:        break;
-            }
-            if (!slot) {
-                ++out.skipped_tensors;
-                continue;
-            }
-
-            const uint64_t kMaxIntDim = static_cast<uint64_t>(std::numeric_limits<int>::max());
-            if (ti.dims[0] == 0 || ti.dims[1] == 0 || ti.dims[0] > kMaxIntDim || ti.dims[1] > kMaxIntDim ||
-                (c.is_3d && (ti.dims[2] == 0 || ti.dims[2] > kMaxIntDim))) {
-                err = "invalid GGUF LoRA tensor dimensions for " + ti.name;
-                return false;
-            }
-            if (c.is_a) {
-                slot->k_in = static_cast<int>(ti.dims[0]);
-                int r_a = static_cast<int>(ti.dims[1]);
-                if (slot->rank > 0 && slot->rank != r_a) {
-                    err = "LoRA rank mismatch for " + c.base + ": " + std::to_string(slot->rank) + " vs " + std::to_string(r_a);
-                    return false;
-                }
-                slot->rank = r_a;
-                slot->has_a = true;
-                if (c.is_3d) {
-                    int exp_a = static_cast<int>(ti.dims[2]);
-                    if (slot->n_exp > 0 && slot->n_exp != exp_a) {
-                        err = "LoRA expert count mismatch for " + c.base + ": " +
-                              std::to_string(slot->n_exp) + " vs " + std::to_string(exp_a);
-                        return false;
-                    }
-                    slot->n_exp = exp_a;
-                }
-            } else {
-                int r_b = static_cast<int>(ti.dims[0]);
-                if (slot->rank > 0 && slot->rank != r_b) {
-                    err = "LoRA rank mismatch for " + c.base + ": " + std::to_string(slot->rank) + " vs " + std::to_string(r_b);
-                    return false;
-                }
-                slot->rank = r_b;
-                slot->n_out = static_cast<int>(ti.dims[1]);
-                slot->has_b = true;
-                if (c.is_3d) {
-                    int exp_b = static_cast<int>(ti.dims[2]);
-                    if (slot->n_exp > 0 && slot->n_exp != exp_b) {
-                        err = "LoRA expert count mismatch for " + c.base + ": " +
-                              std::to_string(slot->n_exp) + " vs " + std::to_string(exp_b);
-                        return false;
-                    }
-                    slot->n_exp = exp_b;
-                }
-            }
+            PairMeta* slot = select_slot(c.kind, c.layer_idx, lm_head_meta, layer_meta, pending_qkv_gate);
+            if (!slot) { ++out.skipped_tensors; continue; }
+            if (!apply_pair_dims(ti, c, *slot, err)) return false;
+            if (c.is_a) slot->has_a = true; else slot->has_b = true;
         }
 
         auto q8_bytes_for_elems = [](uint64_t elems) -> uint64_t {
-            return ((elems + 31ULL) / 32ULL) * 34ULL;
+            const uint64_t blocks = (elems / 32ULL) + ((elems % 32ULL) != 0ULL ? 1ULL : 0ULL);
+            uint64_t bytes = 0;
+            return lora_detail::checked_mul_u64(blocks, 34ULL, bytes)
+                       ? bytes : std::numeric_limits<uint64_t>::max();
+        };
+        auto add_sat = [](uint64_t& dst, uint64_t v) {
+            dst = (v > std::numeric_limits<uint64_t>::max() - dst)
+                      ? std::numeric_limits<uint64_t>::max() : (dst + v);
+        };
+        auto add_vram = [&](uint64_t a_elems, uint64_t b_elems) {
+            uint64_t sum = 0, fp16_b = 0;
+            if (a_elems <= std::numeric_limits<uint64_t>::max() - b_elems) sum = a_elems + b_elems;
+            else sum = std::numeric_limits<uint64_t>::max();
+            if (!lora_detail::checked_mul_u64(sum, 2ULL, fp16_b)) fp16_b = std::numeric_limits<uint64_t>::max();
+            add_sat(out.estimated_vram_bytes, fp16_b);
+            add_sat(out.estimated_q8_vram_bytes, q8_bytes_for_elems(a_elems));
+            add_sat(out.estimated_q8_vram_bytes, q8_bytes_for_elems(b_elems));
         };
 
         std::vector<bool> layer_has_split(static_cast<size_t>(clamped_layers), false);
-        for (const auto& kv : pending_qkv_gate) {
-            const int il = kv.first;
-            const auto& fused = kv.second;
-            if (!fused.valid()) {
-                err = "incomplete attn_qkv_gate pair at layer " + std::to_string(il);
-                return false;
-            }
+        for (const auto& [il, fused] : pending_qkv_gate) {
+            if (!fused.valid()) { err = "incomplete attn_qkv_gate pair at layer " + std::to_string(il); return false; }
             if (fused.n_out != kQwen4GdnQkvGateRows) {
                 err = "blk." + std::to_string(il) + ".attn_qkv_gate.weight has n_out=" +
                       std::to_string(fused.n_out) + ", expected " + std::to_string(kQwen4GdnQkvGateRows);
@@ -776,11 +742,8 @@ public:
             ++out.gdn_z;
             out.matched_pairs += 2;
             out.max_rank = std::max(out.max_rank, fused.rank);
-            // Shared A once + B_qkv (8192 * r) + B_z (4096 * r), all FP16 (2 bytes/elem)
-            const uint64_t shared_a_elems = static_cast<uint64_t>(fused.k_in) * static_cast<uint64_t>(fused.rank);
-            const uint64_t b_elems = static_cast<uint64_t>(kQwen4GdnQkvGateRows) * static_cast<uint64_t>(fused.rank);
-            out.estimated_vram_bytes += (shared_a_elems + b_elems) * 2ULL;
-            out.estimated_q8_vram_bytes += q8_bytes_for_elems(shared_a_elems) + q8_bytes_for_elems(b_elems);
+            add_vram(static_cast<uint64_t>(fused.k_in) * static_cast<uint64_t>(fused.rank),
+                     static_cast<uint64_t>(kQwen4GdnQkvGateRows) * static_cast<uint64_t>(fused.rank));
         }
 
         auto tally_pair = [&](const PairMeta& p, int& target_counter) {
@@ -789,10 +752,15 @@ public:
             ++target_counter;
             out.max_rank = std::max(out.max_rank, p.rank);
             const uint64_t exp_mult = (p.n_exp > 0) ? static_cast<uint64_t>(p.n_exp) : 1ULL;
-            const uint64_t a_elems = static_cast<uint64_t>(p.k_in) * static_cast<uint64_t>(p.rank) * exp_mult;
-            const uint64_t b_elems = static_cast<uint64_t>(p.n_out) * static_cast<uint64_t>(p.rank) * exp_mult;
-            out.estimated_vram_bytes += (a_elems + b_elems) * 2ULL;
-            out.estimated_q8_vram_bytes += q8_bytes_for_elems(a_elems) + q8_bytes_for_elems(b_elems);
+            uint64_t a_elems = 0, b_elems = 0;
+            const uint64_t r = static_cast<uint64_t>(p.rank);
+            if (!lora_detail::checked_mul_u64(static_cast<uint64_t>(p.k_in) * r, exp_mult, a_elems)) {
+                a_elems = std::numeric_limits<uint64_t>::max();
+            }
+            if (!lora_detail::checked_mul_u64(static_cast<uint64_t>(p.n_out) * r, exp_mult, b_elems)) {
+                b_elems = std::numeric_limits<uint64_t>::max();
+            }
+            add_vram(a_elems, b_elems);
         };
 
         tally_pair(lm_head_meta, out.lm_head);
@@ -815,12 +783,9 @@ public:
             tally_pair(L.moe_down, out.moe_down);
             if (layer_has_split[static_cast<size_t>(il)] || out.matched_pairs > pairs_before) {
                 ++out.active_layers;
-                if (il >= 0 && il < 64) {
-                    out.active_layer_mask |= (uint64_t{1} << static_cast<unsigned>(il));
-                }
+                if (il >= 0 && il < 64) out.active_layer_mask |= (uint64_t{1} << static_cast<unsigned>(il));
             }
         }
-
         return true;
     }
 
@@ -834,10 +799,7 @@ public:
         split_fused_count = 0;
         skipped_tensors.clear();
 
-        if (!std::isfinite(scale)) {
-            err = "LoRA scale must be finite for " + path;
-            return false;
-        }
+        if (!std::isfinite(scale)) { err = "LoRA scale must be finite for " + path; return false; }
 
         std::ifstream f(path, std::ios::binary);
         if (!f) { err = "cannot open GGUF LoRA: " + path; return false; }
@@ -853,8 +815,6 @@ public:
         std::vector<float> tmp_f32;
         std::vector<uint16_t> tmp_bf16;
         std::vector<uint8_t> tmp_q8;
-
-        // Pending fused blk.L.attn_qkv_gate.weight pairs (split into gdn_qkv [0..8192) + gdn_z [8192..12288))
         std::unordered_map<int, GgufLoraPairHost> pending_qkv_gate;
 
         auto checked_span = [&](const TensorInfo& ti, uint64_t byte_size, uint64_t& abs_off) -> bool {
@@ -873,39 +833,21 @@ public:
         };
         auto checked_elems = [&](const TensorInfo& ti, uint64_t& elems) -> bool {
             elems = 1;
-            if (ti.ndim == 0 || ti.ndim > 4) {
-                err = "invalid GGUF tensor ndim for " + ti.name;
-                return false;
-            }
+            if (ti.ndim == 0 || ti.ndim > 4) { err = "invalid GGUF tensor ndim for " + ti.name; return false; }
             for (uint32_t d = 0; d < ti.ndim; ++d) {
-                if (ti.dims[d] == 0) {
-                    err = "zero GGUF tensor dim for " + ti.name;
-                    return false;
-                }
-                if (elems > std::numeric_limits<uint64_t>::max() / ti.dims[d]) {
+                if (ti.dims[d] == 0) { err = "zero GGUF tensor dim for " + ti.name; return false; }
+                if (!lora_detail::checked_mul_u64(elems, ti.dims[d], elems)) {
                     err = "GGUF tensor element count overflow for " + ti.name;
                     return false;
                 }
-                elems *= ti.dims[d];
             }
             return true;
         };
 
         auto load_tensor_q8 = [&](const TensorInfo& ti, std::vector<uint8_t>& dst) -> bool {
-            uint64_t elems = 0;
-            if (!checked_elems(ti, elems)) return false;
-            if ((elems % 32ULL) != 0ULL) {
-                err = "Q8_0 tensor element count not divisible by 32 for " + ti.name;
-                return false;
-            }
-            const uint64_t blocks = elems / 32ULL;
-            if (blocks > std::numeric_limits<uint64_t>::max() / 34ULL) {
-                err = "Q8_0 tensor byte size overflow for " + ti.name;
-                return false;
-            }
-            const uint64_t byte_size = blocks * 34ULL;
-            uint64_t abs_off = 0;
-            if (!checked_span(ti, byte_size, abs_off)) return false;
+            uint64_t elems = 0, byte_size = 0, abs_off = 0;
+            if (!checked_elems(ti, elems) || !checked_q8_bytes(elems, ti.name, byte_size, err) ||
+                !checked_span(ti, byte_size, abs_off)) return false;
             f.seekg(static_cast<std::streamoff>(abs_off), std::ios::beg);
             dst.resize(static_cast<size_t>(byte_size));
             f.read(reinterpret_cast<char*>(dst.data()), static_cast<std::streamsize>(byte_size));
@@ -914,198 +856,112 @@ public:
         };
 
         auto load_tensor_f16 = [&](const TensorInfo& ti, std::vector<uint16_t>& dst) -> bool {
-            uint64_t elems = 0;
+            uint64_t elems = 0, byte_size = 0, abs_off = 0;
             if (!checked_elems(ti, elems)) return false;
-            uint64_t byte_size = 0;
             if (ti.ttype == 0) {
-                if (elems > std::numeric_limits<uint64_t>::max() / 4ULL) { err = "F32 tensor size overflow for " + ti.name; return false; }
-                byte_size = elems * 4ULL;
-            } else if (ti.ttype == 1 || ti.ttype == 30) {
-                if (elems > std::numeric_limits<uint64_t>::max() / 2ULL) { err = "F16/BF16 tensor size overflow for " + ti.name; return false; }
-                byte_size = elems * 2ULL;
-            } else if (ti.ttype == 8) {
-                if ((elems % 32ULL) != 0ULL) {
-                    err = "Q8_0 tensor element count not divisible by 32 for " + ti.name;
-                    return false;
+                if (!lora_detail::checked_mul_u64(elems, 4ULL, byte_size)) {
+                    err = "F32 tensor size overflow for " + ti.name; return false;
                 }
-                const uint64_t blocks = elems / 32ULL;
-                if (blocks > std::numeric_limits<uint64_t>::max() / 34ULL) { err = "Q8_0 tensor size overflow for " + ti.name; return false; }
-                byte_size = blocks * 34ULL;
+            } else if (ti.ttype == 1 || ti.ttype == 30) {
+                if (!lora_detail::checked_mul_u64(elems, 2ULL, byte_size)) {
+                    err = "F16/BF16 tensor size overflow for " + ti.name; return false;
+                }
+            } else if (ti.ttype == 8) {
+                if (!checked_q8_bytes(elems, ti.name, byte_size, err)) return false;
             } else {
                 err = "unsupported GGUF LoRA tensor type " + std::to_string(ti.ttype) +
                       " for " + ti.name + " (expected F32, F16, BF16, or Q8_0)";
                 return false;
             }
-            uint64_t abs_off = 0;
             if (!checked_span(ti, byte_size, abs_off)) return false;
             f.seekg(static_cast<std::streamoff>(abs_off), std::ios::beg);
             dst.resize(static_cast<size_t>(elems));
-            if (ti.ttype == 0) {  // F32 -> F16
+            if (ti.ttype == 0) {
                 tmp_f32.resize(static_cast<size_t>(elems));
                 f.read(reinterpret_cast<char*>(tmp_f32.data()), static_cast<std::streamsize>(byte_size));
                 if (!f.good()) { err = "truncated F32 tensor " + ti.name; return false; }
                 for (size_t j = 0; j < tmp_f32.size(); ++j) {
                     dst[j] = strata::kernels::lm_head_lora::f16_bits_from_f32(tmp_f32[j]);
                 }
-                return true;
-            } else if (ti.ttype == 1) {  // F16
+            } else if (ti.ttype == 1) {
                 f.read(reinterpret_cast<char*>(dst.data()), static_cast<std::streamsize>(byte_size));
                 if (!f.good()) { err = "truncated F16 tensor " + ti.name; return false; }
-                return true;
-            } else if (ti.ttype == 8) {  // Q8_0 -> F16 (block size 32: uint16_t d_f16 + int8_t qs[32], 34 bytes/block)
+            } else if (ti.ttype == 8) {
                 tmp_q8.resize(static_cast<size_t>(byte_size));
                 f.read(reinterpret_cast<char*>(tmp_q8.data()), static_cast<std::streamsize>(byte_size));
                 if (!f.good()) { err = "truncated Q8_0 tensor " + ti.name; return false; }
                 GgufLoraPairHost::dequant_q8_0_to_f16(tmp_q8, static_cast<size_t>(elems), dst);
-                return true;
-            } else {  // BF16 -> F16 (ttype == 30)
+            } else {
                 tmp_bf16.resize(static_cast<size_t>(elems));
                 f.read(reinterpret_cast<char*>(tmp_bf16.data()), static_cast<std::streamsize>(byte_size));
                 if (!f.good()) { err = "truncated BF16 tensor " + ti.name; return false; }
                 for (size_t j = 0; j < tmp_bf16.size(); ++j) {
                     dst[j] = f16_bits_from_bf16_bits(tmp_bf16[j]);
                 }
-                return true;
             }
+            return true;
         };
 
         for (const auto& ti : hdr.infos) {
-            ClassifiedTensor c = classify_tensor_name(ti.name, clamped_layers);
-            if (c.kind == TargetKind::None) {
-                skipped_tensors.push_back(ti.name);
-                continue;
-            }
-
-            GgufLoraPairHost* slot = nullptr;
-            switch (c.kind) {
-                case TargetKind::LmHead:      slot = &lm_head; break;
-                case TargetKind::AttnQ:       slot = &layers[c.layer_idx].attn_q; break;
-                case TargetKind::AttnK:       slot = &layers[c.layer_idx].attn_k; break;
-                case TargetKind::AttnV:       slot = &layers[c.layer_idx].attn_v; break;
-                case TargetKind::GdnQkv:      slot = &layers[c.layer_idx].gdn_qkv; break;
-                case TargetKind::GdnZ:        slot = &layers[c.layer_idx].gdn_z; break;
-                case TargetKind::AttnQkvGate: slot = &pending_qkv_gate[c.layer_idx]; break;
-                case TargetKind::AttnOut:     slot = &layers[c.layer_idx].attn_out; break;
-                case TargetKind::ShGate:      slot = &layers[c.layer_idx].sh_gate; break;
-                case TargetKind::ShUp:        slot = &layers[c.layer_idx].sh_up; break;
-                case TargetKind::ShDown:      slot = &layers[c.layer_idx].sh_down; break;
-                case TargetKind::MoeGate:     slot = &layers[c.layer_idx].moe_gate; break;
-                case TargetKind::MoeUp:       slot = &layers[c.layer_idx].moe_up; break;
-                case TargetKind::MoeDown:     slot = &layers[c.layer_idx].moe_down; break;
-                case TargetKind::None:        break;
-            }
-            if (!slot) {
-                skipped_tensors.push_back(ti.name);
-                continue;
-            }
+            const ClassifiedTensor c = classify_tensor_name(ti.name, clamped_layers);
+            GgufLoraPairHost* slot = select_slot(c.kind, c.layer_idx, lm_head, layers, pending_qkv_gate);
+            if (!slot) { skipped_tensors.push_back(ti.name); continue; }
 
             float resolved_alpha = alpha_default;
             (void)lookup_alpha_override(hdr.alpha_overrides, c.base, c.layer_idx, c.suffix,
                                         c.canonical_target, resolved_alpha);
             slot->alpha = resolved_alpha;
+            if (!apply_pair_dims(ti, c, *slot, err)) return false;
 
-            const uint64_t kMaxIntDim = static_cast<uint64_t>(std::numeric_limits<int>::max());
-            if (ti.dims[0] == 0 || ti.dims[1] == 0 || ti.dims[0] > kMaxIntDim || ti.dims[1] > kMaxIntDim ||
-                (c.is_3d && (ti.dims[2] == 0 || ti.dims[2] > kMaxIntDim))) {
-                err = "invalid GGUF LoRA tensor dimensions for " + ti.name;
-                return false;
-            }
-            if (c.is_a) {
-                if (preserve_q8_0 && ti.ttype == 8) {
-                    if (!load_tensor_q8(ti, slot->a_q8)) return false;
-                    slot->a_f16.clear();
-                } else {
-                    if (!load_tensor_f16(ti, slot->a_f16)) return false;
-                    slot->a_q8.clear();
-                }
-                slot->k_in = static_cast<int>(ti.dims[0]);
-                int r_a = static_cast<int>(ti.dims[1]);
-                if (slot->rank > 0 && slot->rank != r_a) {
-                    err = "LoRA rank mismatch for " + c.base + ": " + std::to_string(slot->rank) + " vs " + std::to_string(r_a);
-                    return false;
-                }
-                slot->rank = r_a;
-                if (c.is_3d) {
-                    int exp_a = static_cast<int>(ti.dims[2]);
-                    if (slot->n_exp > 0 && slot->n_exp != exp_a) {
-                        err = "LoRA expert count mismatch for " + c.base + ": " +
-                              std::to_string(slot->n_exp) + " vs " + std::to_string(exp_a);
-                        return false;
-                    }
-                    slot->n_exp = exp_a;
-                }
+            auto& dst_q8 = c.is_a ? slot->a_q8 : slot->b_q8;
+            auto& dst_f16 = c.is_a ? slot->a_f16 : slot->b_f16;
+            if (preserve_q8_0 && ti.ttype == 8) {
+                if (!load_tensor_q8(ti, dst_q8)) return false;
+                dst_f16.clear();
             } else {
-                if (preserve_q8_0 && ti.ttype == 8) {
-                    if (!load_tensor_q8(ti, slot->b_q8)) return false;
-                    slot->b_f16.clear();
-                } else {
-                    if (!load_tensor_f16(ti, slot->b_f16)) return false;
-                    slot->b_q8.clear();
-                }
-                int r_b = static_cast<int>(ti.dims[0]);
-                if (slot->rank > 0 && slot->rank != r_b) {
-                    err = "LoRA rank mismatch for " + c.base + ": " + std::to_string(slot->rank) + " vs " + std::to_string(r_b);
-                    return false;
-                }
-                slot->rank = r_b;
-                slot->n_out = static_cast<int>(ti.dims[1]);
-                if (c.is_3d) {
-                    int exp_b = static_cast<int>(ti.dims[2]);
-                    if (slot->n_exp > 0 && slot->n_exp != exp_b) {
-                        err = "LoRA expert count mismatch for " + c.base + ": " +
-                              std::to_string(slot->n_exp) + " vs " + std::to_string(exp_b);
-                        return false;
-                    }
-                    slot->n_exp = exp_b;
-                }
+                if (!load_tensor_f16(ti, dst_f16)) return false;
+                dst_q8.clear();
             }
         }
 
         auto normalize_pair_storage = [](GgufLoraPairHost& p) {
-            const bool has_a_q8 = !p.a_q8.empty();
-            const bool has_b_q8 = !p.b_q8.empty();
-            const bool has_a_f16 = !p.a_f16.empty();
-            const bool has_b_f16 = !p.b_f16.empty();
+            const bool has_a_q8 = !p.a_q8.empty(), has_b_q8 = !p.b_q8.empty();
+            const bool has_a_f16 = !p.a_f16.empty(), has_b_f16 = !p.b_f16.empty();
             if (has_a_q8 && has_b_q8) {
                 p.is_q8_0 = true;
-                p.a_f16.clear();
-                p.b_f16.clear();
-            } else if (has_a_q8 && has_b_f16 && p.rank > 0 && p.k_in > 0) {
-                const size_t exp_mult = (p.n_exp > 0) ? static_cast<size_t>(p.n_exp) : size_t{1};
-                const size_t a_elems = static_cast<size_t>(p.k_in) * static_cast<size_t>(p.rank) * exp_mult;
-                GgufLoraPairHost::dequant_q8_0_to_f16(p.a_q8, a_elems, p.a_f16);
-                p.a_q8.clear();
-                p.a_q8.shrink_to_fit();
-                p.is_q8_0 = false;
-            } else if (has_a_f16 && has_b_q8 && p.rank > 0 && p.n_out > 0) {
-                const size_t exp_mult = (p.n_exp > 0) ? static_cast<size_t>(p.n_exp) : size_t{1};
-                const size_t b_elems = static_cast<size_t>(p.n_out) * static_cast<size_t>(p.rank) * exp_mult;
-                GgufLoraPairHost::dequant_q8_0_to_f16(p.b_q8, b_elems, p.b_f16);
-                p.b_q8.clear();
-                p.b_q8.shrink_to_fit();
-                p.is_q8_0 = false;
-            } else {
-                p.is_q8_0 = false;
+                p.a_f16.clear(); p.b_f16.clear();
+                return;
             }
+            const size_t exp_mult = (p.n_exp > 0) ? static_cast<size_t>(p.n_exp) : size_t{1};
+            size_t elems = 0;
+            if (has_a_q8 && has_b_f16 && p.rank > 0 && p.k_in > 0 &&
+                lora_detail::checked_mul_sz(static_cast<size_t>(p.k_in), static_cast<size_t>(p.rank), elems) &&
+                lora_detail::checked_mul_sz(elems, exp_mult, elems)) {
+                GgufLoraPairHost::dequant_q8_0_to_f16(p.a_q8, elems, p.a_f16);
+                p.a_q8.clear(); p.a_q8.shrink_to_fit();
+            } else if (has_a_f16 && has_b_q8 && p.rank > 0 && p.n_out > 0 &&
+                       lora_detail::checked_mul_sz(static_cast<size_t>(p.n_out), static_cast<size_t>(p.rank), elems) &&
+                       lora_detail::checked_mul_sz(elems, exp_mult, elems)) {
+                GgufLoraPairHost::dequant_q8_0_to_f16(p.b_q8, elems, p.b_f16);
+                p.b_q8.clear(); p.b_q8.shrink_to_fit();
+            }
+            p.is_q8_0 = false;
         };
 
-        // Split fused blk.L.attn_qkv_gate.weight (2048 -> 12288) into gdn_qkv (8192) + gdn_z (4096),
-        // preserving the fused rank so alpha / rank matches omp-lora / llama.cpp scaling exactly.
-        for (auto& kv : pending_qkv_gate) {
-            const int il = kv.first;
-            auto& fused = kv.second;
+        for (auto& [il, fused] : pending_qkv_gate) {
             normalize_pair_storage(fused);
-            if (!fused.valid()) {
-                err = "incomplete attn_qkv_gate pair at layer " + std::to_string(il);
-                return false;
-            }
+            if (!fused.valid()) { err = "incomplete attn_qkv_gate pair at layer " + std::to_string(il); return false; }
             if (fused.n_out != kQwen4GdnQkvGateRows) {
                 err = "blk." + std::to_string(il) + ".attn_qkv_gate.weight has n_out=" +
                       std::to_string(fused.n_out) + ", expected " + std::to_string(kQwen4GdnQkvGateRows);
                 return false;
             }
-            const size_t qkv_elems = static_cast<size_t>(kQwen4GdnQkvRows) * static_cast<size_t>(fused.rank);
-            const size_t z_elems = static_cast<size_t>(kQwen4GdnZRows) * static_cast<size_t>(fused.rank);
+            size_t qkv_elems = 0, z_elems = 0;
+            if (!lora_detail::checked_mul_sz(static_cast<size_t>(kQwen4GdnQkvRows), static_cast<size_t>(fused.rank), qkv_elems) ||
+                !lora_detail::checked_mul_sz(static_cast<size_t>(kQwen4GdnZRows), static_cast<size_t>(fused.rank), z_elems)) {
+                err = "blk." + std::to_string(il) + ".attn_qkv_gate.weight element count overflow";
+                return false;
+            }
             const size_t qkv_q8_bytes = (qkv_elems / size_t{32}) * size_t{34};
             const size_t z_q8_bytes = (z_elems / size_t{32}) * size_t{34};
             if (fused.is_q8_0) {
@@ -1113,61 +969,41 @@ public:
                     err = "blk." + std::to_string(il) + ".attn_qkv_gate.weight Q8_0 lora_b size too small";
                     return false;
                 }
-            } else {
-                if (fused.b_f16.size() < qkv_elems + z_elems) {
-                    err = "blk." + std::to_string(il) + ".attn_qkv_gate.weight lora_b size too small";
-                    return false;
-                }
+            } else if (fused.b_f16.size() < qkv_elems + z_elems) {
+                err = "blk." + std::to_string(il) + ".attn_qkv_gate.weight lora_b size too small";
+                return false;
             }
 
-            float qkv_alpha = fused.alpha;
-            (void)lookup_alpha_override(hdr.alpha_overrides,
-                                        "blk." + std::to_string(il) + ".attn_qkv.weight",
+            float qkv_alpha = fused.alpha, z_alpha = fused.alpha;
+            (void)lookup_alpha_override(hdr.alpha_overrides, "blk." + std::to_string(il) + ".attn_qkv.weight",
                                         il, "attn_qkv.weight", "gdn_qkv", qkv_alpha);
-            float z_alpha = fused.alpha;
-            (void)lookup_alpha_override(hdr.alpha_overrides,
-                                        "blk." + std::to_string(il) + ".attn_gate.weight",
+            (void)lookup_alpha_override(hdr.alpha_overrides, "blk." + std::to_string(il) + ".attn_gate.weight",
                                         il, "attn_gate.weight", "gdn_z", z_alpha);
 
+            auto init_split = [&](GgufLoraPairHost& dst, int n_out_rows, float alpha_v) {
+                dst.rank = fused.rank; dst.k_in = fused.k_in; dst.n_out = n_out_rows; dst.n_exp = 0;
+                dst.alpha = alpha_v;
+                dst.eff_scale = compute_effective_scale(alpha_v, fused.rank, scale);
+                dst.is_q8_0 = fused.is_q8_0;
+            };
             auto& qkv = layers[static_cast<size_t>(il)].gdn_qkv;
-            qkv.rank = fused.rank;
-            qkv.k_in = fused.k_in;
-            qkv.n_out = kQwen4GdnQkvRows;
-            qkv.n_exp = 0;
-            qkv.alpha = qkv_alpha;
-            qkv.eff_scale = compute_effective_scale(qkv_alpha, fused.rank, scale);
-            qkv.is_q8_0 = fused.is_q8_0;
-
             auto& z = layers[static_cast<size_t>(il)].gdn_z;
-            z.rank = fused.rank;
-            z.k_in = fused.k_in;
-            z.n_out = kQwen4GdnZRows;
-            z.n_exp = 0;
-            z.alpha = z_alpha;
-            z.eff_scale = compute_effective_scale(z_alpha, fused.rank, scale);
-            z.is_q8_0 = fused.is_q8_0;
+            init_split(qkv, kQwen4GdnQkvRows, qkv_alpha);
+            init_split(z, kQwen4GdnZRows, z_alpha);
 
             if (fused.is_q8_0) {
-                qkv.a_f16.clear();
-                qkv.b_f16.clear();
+                qkv.a_f16.clear(); qkv.b_f16.clear();
                 qkv.a_q8 = fused.a_q8;
-                qkv.b_q8.assign(fused.b_q8.begin(),
-                                fused.b_q8.begin() + static_cast<std::ptrdiff_t>(qkv_q8_bytes));
-
-                z.a_f16.clear();
-                z.b_f16.clear();
+                qkv.b_q8.assign(fused.b_q8.begin(), fused.b_q8.begin() + static_cast<std::ptrdiff_t>(qkv_q8_bytes));
+                z.a_f16.clear(); z.b_f16.clear();
                 z.a_q8 = std::move(fused.a_q8);
                 z.b_q8.assign(fused.b_q8.begin() + static_cast<std::ptrdiff_t>(qkv_q8_bytes),
                               fused.b_q8.begin() + static_cast<std::ptrdiff_t>(qkv_q8_bytes + z_q8_bytes));
             } else {
-                qkv.a_q8.clear();
-                qkv.b_q8.clear();
+                qkv.a_q8.clear(); qkv.b_q8.clear();
                 qkv.a_f16 = fused.a_f16;
-                qkv.b_f16.assign(fused.b_f16.begin(),
-                                 fused.b_f16.begin() + static_cast<std::ptrdiff_t>(qkv_elems));
-
-                z.a_q8.clear();
-                z.b_q8.clear();
+                qkv.b_f16.assign(fused.b_f16.begin(), fused.b_f16.begin() + static_cast<std::ptrdiff_t>(qkv_elems));
+                z.a_q8.clear(); z.b_q8.clear();
                 z.a_f16 = std::move(fused.a_f16);
                 z.b_f16.assign(fused.b_f16.begin() + static_cast<std::ptrdiff_t>(qkv_elems),
                                fused.b_f16.begin() + static_cast<std::ptrdiff_t>(qkv_elems + z_elems));
@@ -1175,7 +1011,6 @@ public:
             ++split_fused_count;
         }
 
-        // Normalize Q8_0/FP16 pair storage, finalize eff_scale for all loaded pairs, and count them.
         auto finalize_pair = [&](GgufLoraPairHost& p) {
             normalize_pair_storage(p);
             if (!p.valid()) return;
@@ -1183,20 +1018,7 @@ public:
             ++loaded_pair_count;
         };
         finalize_pair(lm_head);
-        for (auto& L : layers) {
-            finalize_pair(L.attn_q);
-            finalize_pair(L.attn_k);
-            finalize_pair(L.attn_v);
-            finalize_pair(L.gdn_qkv);
-            finalize_pair(L.gdn_z);
-            finalize_pair(L.attn_out);
-            finalize_pair(L.sh_gate);
-            finalize_pair(L.sh_up);
-            finalize_pair(L.sh_down);
-            finalize_pair(L.moe_gate);
-            finalize_pair(L.moe_up);
-            finalize_pair(L.moe_down);
-        }
+        for (auto& L : layers) for_each_layer_pair(L, finalize_pair);
 
         if (loaded_pair_count == 0) {
             err = "no supported Qwen4 mix-s LoRA tensor pairs found in " + path;
@@ -1206,20 +1028,15 @@ public:
     }
 
     static double compute_cosine_overlap(const GgufLoraHost& a, const GgufLoraHost& b) {
-        double dot = 0.0;
-        double norm_a_sq = 0.0;
-        double norm_b_sq = 0.0;
-
+        double dot = 0.0, norm_a_sq = 0.0, norm_b_sq = 0.0;
         auto accum_pair = [&](int il, const GgufLoraPairHost& pa, const GgufLoraPairHost& pb) {
             const double sa = static_cast<double>(a.effective_pair_scale(il, pa));
             const double sb = static_cast<double>(b.effective_pair_scale(il, pb));
             if (sa == 0.0 || sb == 0.0) return;
             if (pa.k_in != pb.k_in || pa.n_out != pb.n_out || pa.n_exp != pb.n_exp) return;
-
             const double na = pair_frobenius_dot(pa, pa, sa, sa);
             const double nb = pair_frobenius_dot(pb, pb, sb, sb);
             if (na <= 0.0 || nb <= 0.0) return;
-
             dot += pair_frobenius_dot(pa, pb, sa, sb);
             norm_a_sq += na;
             norm_b_sq += nb;
@@ -1229,29 +1046,13 @@ public:
         const size_t n_common = std::min(a.layers.size(), b.layers.size());
         for (size_t il = 0; il < n_common; ++il) {
             const int layer_idx = static_cast<int>(il);
-            const auto& la = a.layers[il];
-            const auto& lb = b.layers[il];
-            accum_pair(layer_idx, la.attn_q, lb.attn_q);
-            accum_pair(layer_idx, la.attn_k, lb.attn_k);
-            accum_pair(layer_idx, la.attn_v, lb.attn_v);
-            accum_pair(layer_idx, la.gdn_qkv, lb.gdn_qkv);
-            accum_pair(layer_idx, la.gdn_z, lb.gdn_z);
-            accum_pair(layer_idx, la.attn_out, lb.attn_out);
-            accum_pair(layer_idx, la.sh_gate, lb.sh_gate);
-            accum_pair(layer_idx, la.sh_up, lb.sh_up);
-            accum_pair(layer_idx, la.sh_down, lb.sh_down);
-            accum_pair(layer_idx, la.moe_gate, lb.moe_gate);
-            accum_pair(layer_idx, la.moe_up, lb.moe_up);
-            accum_pair(layer_idx, la.moe_down, lb.moe_down);
+            for_each_layer_pair2(a.layers[il], b.layers[il],
+                                 [&](const auto& pa, const auto& pb) { accum_pair(layer_idx, pa, pb); });
         }
-
         if (norm_a_sq <= 0.0 || norm_b_sq <= 0.0) return 0.0;
         const double denom = std::sqrt(norm_a_sq) * std::sqrt(norm_b_sq);
         if (denom <= 0.0 || !std::isfinite(denom)) return 0.0;
-        const double cos_sim = dot / denom;
-        if (cos_sim > 1.0) return 1.0;
-        if (cos_sim < -1.0) return -1.0;
-        return cos_sim;
+        return std::clamp(dot / denom, -1.0, 1.0);
     }
 
 private:
@@ -1260,33 +1061,37 @@ private:
                                      double sa,
                                      double sb) {
         using strata::kernels::lm_head_lora::f32_from_f16_bits;
-        if (sa == 0.0 || sb == 0.0) return 0.0;
-        if (!pa.valid() || !pb.valid()) return 0.0;
+        if (sa == 0.0 || sb == 0.0 || !pa.valid() || !pb.valid()) return 0.0;
         if (pa.k_in != pb.k_in || pa.n_out != pb.n_out || pa.n_exp != pb.n_exp) return 0.0;
 
-        const int n_exp_eff = (pa.n_exp > 0) ? pa.n_exp : 1;
+        const size_t n_exp_eff = static_cast<size_t>((pa.n_exp > 0) ? pa.n_exp : 1);
         const size_t k_in = static_cast<size_t>(pa.k_in);
         const size_t n_out = static_cast<size_t>(pa.n_out);
         const size_t ra = static_cast<size_t>(pa.rank);
         const size_t rb = static_cast<size_t>(pb.rank);
 
-        const size_t need_a_a = static_cast<size_t>(n_exp_eff) * ra * k_in;
-        const size_t need_b_a = static_cast<size_t>(n_exp_eff) * n_out * ra;
-        const size_t need_a_b = static_cast<size_t>(n_exp_eff) * rb * k_in;
-        const size_t need_b_b = static_cast<size_t>(n_exp_eff) * n_out * rb;
+        size_t need_a_a = 0, need_b_a = 0, need_a_b = 0, need_b_b = 0, r_prod = 0;
+        if (!lora_detail::checked_mul_sz(n_exp_eff, ra, need_a_a) ||
+            !lora_detail::checked_mul_sz(need_a_a, k_in, need_a_a) ||
+            !lora_detail::checked_mul_sz(n_exp_eff, n_out, need_b_a) ||
+            !lora_detail::checked_mul_sz(need_b_a, ra, need_b_a) ||
+            !lora_detail::checked_mul_sz(n_exp_eff, rb, need_a_b) ||
+            !lora_detail::checked_mul_sz(need_a_b, k_in, need_a_b) ||
+            !lora_detail::checked_mul_sz(n_exp_eff, n_out, need_b_b) ||
+            !lora_detail::checked_mul_sz(need_b_b, rb, need_b_b) ||
+            !lora_detail::checked_mul_sz(ra, rb, r_prod)) {
+            return 0.0;
+        }
 
-        auto resolve_f16 = [](const GgufLoraPairHost& p,
-                              size_t need_a,
-                              size_t need_b,
-                              std::vector<uint16_t>& tmp_a,
-                              std::vector<uint16_t>& tmp_b,
-                              const uint16_t*& out_a,
-                              const uint16_t*& out_b) -> bool {
+        auto resolve_f16 = [](const GgufLoraPairHost& p, size_t need_a, size_t need_b,
+                              std::vector<uint16_t>& tmp_a, std::vector<uint16_t>& tmp_b,
+                              const uint16_t*& out_a, const uint16_t*& out_b) -> bool {
             if (p.is_q8_0) {
                 if ((need_a % size_t{32}) != 0U || (need_b % size_t{32}) != 0U) return false;
-                const size_t need_a_bytes = (need_a / size_t{32}) * size_t{34};
-                const size_t need_b_bytes = (need_b / size_t{32}) * size_t{34};
-                if (p.a_q8.size() < need_a_bytes || p.b_q8.size() < need_b_bytes) return false;
+                size_t need_a_bytes = 0, need_b_bytes = 0;
+                if (!lora_detail::checked_mul_sz(need_a / size_t{32}, size_t{34}, need_a_bytes) ||
+                    !lora_detail::checked_mul_sz(need_b / size_t{32}, size_t{34}, need_b_bytes) ||
+                    p.a_q8.size() < need_a_bytes || p.b_q8.size() < need_b_bytes) return false;
                 GgufLoraPairHost::dequant_q8_0_to_f16(p.a_q8, need_a, tmp_a);
                 GgufLoraPairHost::dequant_q8_0_to_f16(p.b_q8, need_b, tmp_b);
                 out_a = tmp_a.data();
@@ -1300,27 +1105,21 @@ private:
         };
 
         std::vector<uint16_t> tmp_pa_a, tmp_pa_b, tmp_pb_a, tmp_pb_b;
-        const uint16_t* pa_a = nullptr;
-        const uint16_t* pa_b = nullptr;
-        const uint16_t* pb_a = nullptr;
-        const uint16_t* pb_b = nullptr;
+        const uint16_t *pa_a = nullptr, *pa_b = nullptr, *pb_a = nullptr, *pb_b = nullptr;
         if (!resolve_f16(pa, need_a_a, need_b_a, tmp_pa_a, tmp_pa_b, pa_a, pa_b)) return 0.0;
         if (&pa == &pb) {
-            pb_a = pa_a;
-            pb_b = pa_b;
-        } else {
-            if (!resolve_f16(pb, need_a_b, need_b_b, tmp_pb_a, tmp_pb_b, pb_a, pb_b)) return 0.0;
+            pb_a = pa_a; pb_b = pa_b;
+        } else if (!resolve_f16(pb, need_a_b, need_b_b, tmp_pb_a, tmp_pb_b, pb_a, pb_b)) {
+            return 0.0;
         }
 
-        std::vector<double> gram_a(ra * rb, 0.0);
-        std::vector<double> gram_b(ra * rb, 0.0);
+        std::vector<double> gram_a(r_prod, 0.0);
+        std::vector<double> gram_b(r_prod, 0.0);
         double total_tr = 0.0;
 
-        for (int e = 0; e < n_exp_eff; ++e) {
-            const size_t a_base_a = static_cast<size_t>(e) * ra * k_in;
-            const size_t b_base_a = static_cast<size_t>(e) * n_out * ra;
-            const size_t a_base_b = static_cast<size_t>(e) * rb * k_in;
-            const size_t b_base_b = static_cast<size_t>(e) * n_out * rb;
+        for (size_t e = 0; e < n_exp_eff; ++e) {
+            const size_t a_base_a = e * ra * k_in, b_base_a = e * n_out * ra;
+            const size_t a_base_b = e * rb * k_in, b_base_b = e * n_out * rb;
 
             for (size_t i = 0; i < ra; ++i) {
                 const uint16_t* row_a = pa_a + a_base_a + i * k_in;
@@ -1347,11 +1146,8 @@ private:
                 }
             }
 
-            for (size_t idx = 0; idx < ra * rb; ++idx) {
-                total_tr += gram_a[idx] * gram_b[idx];
-            }
+            for (size_t idx = 0; idx < r_prod; ++idx) total_tr += gram_a[idx] * gram_b[idx];
         }
-
         return sa * sb * total_tr;
     }
 };

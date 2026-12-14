@@ -113,12 +113,11 @@ pub fn build_tuner_command_args(config: &TunerLaunchConfig) -> Result<Vec<String
     let script_path = Path::new(&root_text).join(TUNER_SCRIPT_REL_PATH);
     let script_text = validate_path_text(&script_path, "script_path")?;
     let clamped_minutes = config.minutes.clamp(MIN_TUNE_MINUTES, MAX_TUNE_MINUTES);
-    let mut args = vec![
-        script_text,
-        "run".to_string(),
-        "--minutes".to_string(),
-        clamped_minutes.to_string(),
-    ];
+    let mut args = Vec::with_capacity(12);
+    args.push(script_text);
+    args.push("run".to_string());
+    args.push("--minutes".to_string());
+    args.push(clamped_minutes.to_string());
 
     if let Some(profile) = &config.profile_path {
         args.push("--profile".to_string());
@@ -185,10 +184,11 @@ pub fn build_tuner_command(
     config: &TunerLaunchConfig,
 ) -> Result<std::process::Command, TunerBridgeError> {
     let py_text = validate_path_text(python_bin, "python_bin")?;
+    let root_text = validate_path_text(&config.repo_root, "repo_root")?;
     let args = build_tuner_command_args(config)?;
     let mut cmd = std::process::Command::new(py_text);
     cmd.args(args)
-        .current_dir(&config.repo_root)
+        .current_dir(root_text)
         .stdin(std::process::Stdio::null());
     #[cfg(target_os = "linux")]
     {
@@ -199,6 +199,12 @@ pub fn build_tuner_command(
             cmd.env("LD_LIBRARY_PATH", ld);
         }
         cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
     Ok(cmd)
 }

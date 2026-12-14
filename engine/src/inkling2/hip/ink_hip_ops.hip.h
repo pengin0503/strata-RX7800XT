@@ -1251,110 +1251,6 @@ __global__ void __launch_bounds__(128) k1_loop_ctrl_up_wmma_fused(
 #endif
 }
 
-// Legacy single-block k1_loop_control kept for standalone tests
-template <bool BF16_W>
-__global__ void __launch_bounds__(256) k1_loop_control(
-    const float* __restrict__ cur,      // [M, D]
-    const float* __restrict__ msg_base, // [M, msg_stride_ch, D]
-    int msg_stride_ch,                  // 4 when reading from msgs[M, 4, D], or 1
-    int msg_ch,                         // 0=attn, 1=k, 2=v, 3=mlp
-    const void* __restrict__ w_down,    // [rank, 2*D]
-    const void* __restrict__ w_gain,    // [D, rank]
-    const void* __restrict__ w_forget,  // [D, rank]
-    float* __restrict__ out,            // [M, D]
-    int M, int D, int rank) {
-    const int m = blockIdx.x;
-    if (m >= M) return;
-    const int tid = threadIdx.x;
-    const int wave = tid >> 5;
-    const int lane = tid & 31;
-
-    const float* c_row = cur + static_cast<size_t>(m) * D;
-    const float* m_row = msg_base + (static_cast<size_t>(m) * msg_stride_ch + msg_ch) * D;
-    float* o_row = out + static_cast<size_t>(m) * D;
-
-    __shared__ float s_wave[8];
-    __shared__ float s_inv_c, s_inv_m;
-    __shared__ float s_gate[64];
-
-    // 1. RMSNorm scales for cur and msg
-    float ssc = 0.0f, ssm = 0.0f;
-    for (int d = tid; d < D; d += 256) {
-        ssc = fmaf(c_row[d], c_row[d], ssc);
-        ssm = fmaf(m_row[d], m_row[d], ssm);
-    }
-    ssc = wave32_sum(ssc);
-    ssm = wave32_sum(ssm);
-    if (lane == 0) s_wave[wave] = ssc;
-    __syncthreads();
-    if (tid == 0) {
-        float t = 0.0f;
-        for (int w = 0; w < 8; ++w) t += s_wave[w];
-        s_inv_c = rsqrtf(t / static_cast<float>(D) + kRmsEps);
-    }
-    __syncthreads();
-    if (lane == 0) s_wave[wave] = ssm;
-    __syncthreads();
-    if (tid == 0) {
-        float t = 0.0f;
-        for (int w = 0; w < 8; ++w) t += s_wave[w];
-        s_inv_m = rsqrtf(t / static_cast<float>(D) + kRmsEps);
-    }
-    __syncthreads();
-
-    const float inv_c = s_inv_c;
-    const float inv_m = s_inv_m;
-
-    // 2. gate[r] = w_down[r] @ [rms(cur); rms(msg)] (8 waves process 8 rows of rank=64 at a time -> 8 iters!)
-    for (int r0 = 0; r0 < rank; r0 += 8) {
-        const int r = r0 + wave;
-        if (r < rank) {
-            float dot = 0.0f;
-            if constexpr (BF16_W) {
-                const uint16_t* wr = static_cast<const uint16_t*>(w_down) + static_cast<size_t>(r) * (2 * D);
-                for (int d = lane; d < D; d += 32) {
-                    dot = fmaf(bf16_to_f32(wr[d]), c_row[d] * inv_c, dot);
-                    dot = fmaf(bf16_to_f32(wr[D + d]), m_row[d] * inv_m, dot);
-                }
-            } else {
-                const float* wr = static_cast<const float*>(w_down) + static_cast<size_t>(r) * (2 * D);
-                for (int d = lane; d < D; d += 32) {
-                    dot = fmaf(wr[d], c_row[d] * inv_c, dot);
-                    dot = fmaf(wr[D + d], m_row[d] * inv_m, dot);
-                }
-            }
-            dot = wave32_sum(dot);
-            if (lane == 0) s_gate[r] = dot;
-        }
-    }
-    __syncthreads();
-
-    // 3. gain/forget + gated mix out[d] = (1 - tanh(W_forget @ gate)) * cur[d] + tanh(W_gain @ gate) * msg[d]
-    for (int d = tid; d < D; d += 256) {
-        float g_acc = 0.0f, f_acc = 0.0f;
-        if constexpr (BF16_W) {
-            const uint16_t* wg = static_cast<const uint16_t*>(w_gain) + static_cast<size_t>(d) * rank;
-            const uint16_t* wf = static_cast<const uint16_t*>(w_forget) + static_cast<size_t>(d) * rank;
-            for (int r = 0; r < rank; ++r) {
-                const float gr = s_gate[r];
-                g_acc = fmaf(bf16_to_f32(wg[r]), gr, g_acc);
-                f_acc = fmaf(bf16_to_f32(wf[r]), gr, f_acc);
-            }
-        } else {
-            const float* wg = static_cast<const float*>(w_gain) + static_cast<size_t>(d) * rank;
-            const float* wf = static_cast<const float*>(w_forget) + static_cast<size_t>(d) * rank;
-            for (int r = 0; r < rank; ++r) {
-                const float gr = s_gate[r];
-                g_acc = fmaf(wg[r], gr, g_acc);
-                f_acc = fmaf(wf[r], gr, f_acc);
-            }
-        }
-        const float gain = tanhf(g_acc);
-        const float forget = tanhf(f_acc);
-        o_row[d] = fmaf(1.0f - forget, c_row[d], gain * m_row[d]);
-    }
-}
-
 // =================================================================================================
 // k2: Fused 4-Tap Causal ShortConv (Static + Optional Global Dynamic Per-Head Taps) + L2 Clip + V Norm + Tau
 // =================================================================================================
@@ -2559,7 +2455,7 @@ __global__ void __launch_bounds__(256) k3_flash_splitkv_part_gqa_rows(
     for (int r = 0; r < R; ++r) {
         const int m = m0 + min(r, mc - 1);
         // this wave keeps row r's state a = (ub + wave - beg) mod 8; the sink starts state 0 of split 0
-        const int a = (((ub + wave - beg[r]) % 8) + 8) % 8;
+        const int a = (ub + wave - beg[r]) & 7;
 #pragma unroll
         for (int g = 0; g < G; ++g) {
             const int qh = kvh * G + g;
@@ -2647,7 +2543,7 @@ __global__ void __launch_bounds__(256) k3_flash_splitkv_part_gqa_rows(
         if (wave < G) {
             const int g = wave;
             const int qh = kvh * G + g;
-            const int rot = (((beg[r] - ub) % 8) + 8) % 8;   // row r's state a is in wave (a + rot) mod 8
+            const int rot = (beg[r] - ub) & 7;   // row r's state a is in wave (a + rot) mod 8
             float gmax = -1e30f;
 #pragma unroll
             for (int a = 0; a < 8; ++a) gmax = fmaxf(gmax, s_max[g][(a + rot) & 7]);
@@ -3044,10 +2940,7 @@ __global__ void __launch_bounds__(128 * G) k3_flash_swa_gqa_prefill_wmma(
                 }
             }
             // Half-wave 16-lane max reduction (exact per-row max on BOTH RDNA3/3.5 and RDNA4!)
-            lmax = fmaxf(lmax, __shfl_xor(lmax, 8, 32));
-            lmax = fmaxf(lmax, __shfl_xor(lmax, 4, 32));
-            lmax = fmaxf(lmax, __shfl_xor(lmax, 2, 32));
-            lmax = fmaxf(lmax, __shfl_xor(lmax, 1, 32));
+            lmax = wave16_max_desc(lmax);
 
             const float nm = fmaxf(row_max[r], lmax);
             const float alpha = (row_sum[r] > 0.0f) ? __expf(row_max[r] - nm) : 0.0f;
@@ -3064,10 +2957,7 @@ __global__ void __launch_bounds__(128 * G) k3_flash_swa_gqa_prefill_wmma(
                 lsum += pv;
                 sP[local_row * LDP + kt * 16 + col16] = static_cast<half_t>(pv);
             }
-            lsum += __shfl_xor(lsum, 8, 32);
-            lsum += __shfl_xor(lsum, 4, 32);
-            lsum += __shfl_xor(lsum, 2, 32);
-            lsum += __shfl_xor(lsum, 1, 32);
+            lsum = wave16_sum_desc(lsum);
             row_sum[r] += lsum;
         }
 
@@ -3265,12 +3155,7 @@ __global__ void __launch_bounds__(128) k4_moe_router_topk(
     for (int k = 0; k < K_top; ++k) {
         float bv = my_sc;
         int32_t bi = e;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_xor(bv, off, 32);
-            const int32_t oi = __shfl_xor(bi, off, 32);
-            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-        }
+        wave32_argmax(bv, bi);
         if (lane == 0) { s_wmax[wave] = bv; s_wid[wave] = bi; }
         __syncthreads();
         if (e == 0) {
@@ -3341,12 +3226,7 @@ __global__ void __launch_bounds__(128) k4_moe_router_topk_f16(
     for (int k = 0; k < K_top; ++k) {
         float bv = my_sc;
         int32_t bi = e;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_xor(bv, off, 32);
-            const int32_t oi = __shfl_xor(bi, off, 32);
-            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-        }
+        wave32_argmax(bv, bi);
         if (lane == 0) { s_wmax[wave] = bv; s_wid[wave] = bi; }
         __syncthreads();
         if (e == 0) {
@@ -3389,167 +3269,7 @@ __global__ void __launch_bounds__(128) k4_moe_router_topk_f16(
 //   next_token = argmax_v(logits[v])  (strictly greater -> deterministic first-max tie-break!)
 
 // Step A: Update RNN state & compute correction vector `corr[D]` on GPU (1 block of 256 threads!)
-__global__ void __launch_bounds__(256) k5_dspark_markov_rnn_update(
-    const int32_t* __restrict__ prev_tok_ptr,  // [1] device pointer (eliminates host round-trip!)
-    float* __restrict__ state,                 // [rank] updated in-place
-    const float* __restrict__ hidden,          // [D]
-    const float* __restrict__ context,         // [D]
-    const float* __restrict__ markov_w1,       // [V, rank]
-    const float* __restrict__ rnn_proj_w,      // [3*rank, 2*rank + 2*D]
-    const float* __restrict__ rnn_proj_b,      // [3*rank]
-    const float* __restrict__ hidden_out_w,    // [D, rank]
-    const float* __restrict__ hidden_out_b,    // [D]
-    float* __restrict__ corr_out,              // [D]
-    int D, int rank) {
-    const int tid = threadIdx.x;
-    const int wave = tid >> 5;
-    const int lane = tid & 31;
-    const int prev_tok = *prev_tok_ptr;
-    const int in_dim = 2 * rank + 2 * D;
-    const float* mw_row = markov_w1 + static_cast<size_t>(prev_tok) * rank;
-
-    __shared__ float s_state[256];
-    __shared__ float s_latent[256];
-    if (tid < rank) s_state[tid] = state[tid];
-    __syncthreads();
-
-    // 1. Compute 3*rank projections using 8 waves (each wave handles 1 row per iteration)
-    for (int r0 = 0; r0 < rank; r0 += 8) {
-        const int r = r0 + wave;
-        if (r < rank) {
-            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f;
-            const float* w0 = rnn_proj_w + static_cast<size_t>(r) * in_dim;
-            const float* w1 = rnn_proj_w + static_cast<size_t>(rank + r) * in_dim;
-            const float* w2 = rnn_proj_w + static_cast<size_t>(2 * rank + r) * in_dim;
-            for (int i = lane; i < rank; i += 32) {
-                const float sv = s_state[i];
-                const float mv = mw_row[i];
-                d0 = fmaf(w0[i], sv, fmaf(w0[rank + i], mv, d0));
-                d1 = fmaf(w1[i], sv, fmaf(w1[rank + i], mv, d1));
-                d2 = fmaf(w2[i], sv, fmaf(w2[rank + i], mv, d2));
-            }
-            for (int i = lane; i < D; i += 32) {
-                const float hv = hidden[i];
-                const float cv = context[i];
-                d0 = fmaf(w0[2 * rank + i], hv, fmaf(w0[2 * rank + D + i], cv, d0));
-                d1 = fmaf(w1[2 * rank + i], hv, fmaf(w1[2 * rank + D + i], cv, d1));
-                d2 = fmaf(w2[2 * rank + i], hv, fmaf(w2[2 * rank + D + i], cv, d2));
-            }
-            d0 = wave32_sum(d0) + rnn_proj_b[r];
-            d1 = wave32_sum(d1) + rnn_proj_b[rank + r];
-            d2 = wave32_sum(d2) + rnn_proj_b[2 * rank + r];
-            if (lane == 0) {
-                const float gate = 1.0f / (1.0f + __expf(-d0));
-                const float cand = tanhf(d1);
-                state[r] = fmaf(gate, s_state[r] - cand, cand);
-                s_latent[r] = tanhf(d2);
-            }
-        }
-    }
-    __syncthreads();
-
-    // 2. corr_out[d] = hidden_out_w[d] @ latent + hidden_out_b[d]
-    for (int d = tid; d < D; d += 256) {
-        const float* wh = hidden_out_w + static_cast<size_t>(d) * rank;
-        float acc = hidden_out_b[d];
-        for (int r = 0; r < rank; ++r) acc = fmaf(wh[r], s_latent[r], acc);
-        corr_out[d] = acc;
-    }
-}
-
-// Multi-CU Parallel Markov RNN Step A1: 32 blocks x 8 waves = 256 waves (1 wave per r=0..255!)
-// Eliminates single-CU bottleneck on [768, 5120] F32 rnn_proj_w (25x faster than 1-block version!).
-__global__ void __launch_bounds__(256) k5_dspark_markov_proj(
-    const int32_t* __restrict__ prev_tok_ptr,
-    const float* __restrict__ state_in,        // [rank]
-    float* __restrict__ state_out,             // [rank] (double-buffered -> zero race!)
-    float* __restrict__ latent_out,            // [rank]
-    const float* __restrict__ hidden,          // [D]
-    const float* __restrict__ context,         // [D]
-    const float* __restrict__ markov_w1,       // [V, rank]
-    const float* __restrict__ rnn_proj_w,      // [3*rank, 2*rank + 2*D]
-    const float* __restrict__ rnn_proj_b,      // [3*rank]
-    int D, int rank) {
-    const int wave = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int r = blockIdx.x * 8 + wave;
-    if (r >= rank) return;
-
-    const int prev_tok = *prev_tok_ptr;
-    const int in_dim = 2 * rank + 2 * D;
-    const float* mw_row = markov_w1 + static_cast<size_t>(prev_tok) * rank;
-    const float* w0 = rnn_proj_w + static_cast<size_t>(r) * in_dim;
-    const float* w1 = rnn_proj_w + static_cast<size_t>(rank + r) * in_dim;
-    const float* w2 = rnn_proj_w + static_cast<size_t>(2 * rank + r) * in_dim;
-
-    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f;
-    for (int i = lane * 4; i < rank; i += 128) {
-        const float4 sv = *reinterpret_cast<const float4*>(state_in + i);
-        const float4 mv = *reinterpret_cast<const float4*>(mw_row + i);
-        const float4 a0 = *reinterpret_cast<const float4*>(w0 + i);
-        const float4 b0 = *reinterpret_cast<const float4*>(w0 + rank + i);
-        const float4 a1 = *reinterpret_cast<const float4*>(w1 + i);
-        const float4 b1 = *reinterpret_cast<const float4*>(w1 + rank + i);
-        const float4 a2 = *reinterpret_cast<const float4*>(w2 + i);
-        const float4 b2 = *reinterpret_cast<const float4*>(w2 + rank + i);
-        d0 = fmaf(a0.x, sv.x, fmaf(a0.y, sv.y, fmaf(a0.z, sv.z, fmaf(a0.w, sv.w, d0))));
-        d0 = fmaf(b0.x, mv.x, fmaf(b0.y, mv.y, fmaf(b0.z, mv.z, fmaf(b0.w, mv.w, d0))));
-        d1 = fmaf(a1.x, sv.x, fmaf(a1.y, sv.y, fmaf(a1.z, sv.z, fmaf(a1.w, sv.w, d1))));
-        d1 = fmaf(b1.x, mv.x, fmaf(b1.y, mv.y, fmaf(b1.z, mv.z, fmaf(b1.w, mv.w, d1))));
-        d2 = fmaf(a2.x, sv.x, fmaf(a2.y, sv.y, fmaf(a2.z, sv.z, fmaf(a2.w, sv.w, d2))));
-        d2 = fmaf(b2.x, mv.x, fmaf(b2.y, mv.y, fmaf(b2.z, mv.z, fmaf(b2.w, mv.w, d2))));
-    }
-    const int off_h = 2 * rank;
-    const int off_c = 2 * rank + D;
-    for (int i = lane * 4; i < D; i += 128) {
-        const float4 hv = *reinterpret_cast<const float4*>(hidden + i);
-        const float4 cv = *reinterpret_cast<const float4*>(context + i);
-        const float4 a0 = *reinterpret_cast<const float4*>(w0 + off_h + i);
-        const float4 b0 = *reinterpret_cast<const float4*>(w0 + off_c + i);
-        const float4 a1 = *reinterpret_cast<const float4*>(w1 + off_h + i);
-        const float4 b1 = *reinterpret_cast<const float4*>(w1 + off_c + i);
-        const float4 a2 = *reinterpret_cast<const float4*>(w2 + off_h + i);
-        const float4 b2 = *reinterpret_cast<const float4*>(w2 + off_c + i);
-        d0 = fmaf(a0.x, hv.x, fmaf(a0.y, hv.y, fmaf(a0.z, hv.z, fmaf(a0.w, hv.w, d0))));
-        d0 = fmaf(b0.x, cv.x, fmaf(b0.y, cv.y, fmaf(b0.z, cv.z, fmaf(b0.w, cv.w, d0))));
-        d1 = fmaf(a1.x, hv.x, fmaf(a1.y, hv.y, fmaf(a1.z, hv.z, fmaf(a1.w, hv.w, d1))));
-        d1 = fmaf(b1.x, cv.x, fmaf(b1.y, cv.y, fmaf(b1.z, cv.z, fmaf(b1.w, cv.w, d1))));
-        d2 = fmaf(a2.x, hv.x, fmaf(a2.y, hv.y, fmaf(a2.z, hv.z, fmaf(a2.w, hv.w, d2))));
-        d2 = fmaf(b2.x, cv.x, fmaf(b2.y, cv.y, fmaf(b2.z, cv.z, fmaf(b2.w, cv.w, d2))));
-    }
-    d0 = wave32_sum(d0) + rnn_proj_b[r];
-    d1 = wave32_sum(d1) + rnn_proj_b[rank + r];
-    d2 = wave32_sum(d2) + rnn_proj_b[2 * rank + r];
-    if (lane == 0) {
-        const float gate = 1.0f / (1.0f + __expf(-d0));
-        const float cand = tanhf(d1);
-        state_out[r] = fmaf(gate, state_in[r] - cand, cand);
-        latent_out[r] = tanhf(d2);
-    }
-}
-
 // Multi-CU Parallel Markov RNN Step A2: (D+7)/8 blocks x 8 waves -> 1 wave per output dim d! (< 10 us!)
-__global__ void __launch_bounds__(256) k5_dspark_markov_corr(
-    const float* __restrict__ latent,          // [rank]
-    const float* __restrict__ hidden_out_w,    // [D, rank]
-    const float* __restrict__ hidden_out_b,    // [D]
-    float* __restrict__ corr_out,              // [D]
-    int D, int rank) {
-    const int wave = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int d = blockIdx.x * 8 + wave;
-    if (d >= D) return;
-    const float* wh = hidden_out_w + static_cast<size_t>(d) * rank;
-    float acc = 0.0f;
-    for (int r = lane * 4; r < rank; r += 128) {
-        const float4 wv = *reinterpret_cast<const float4*>(wh + r);
-        const float4 lv = *reinterpret_cast<const float4*>(latent + r);
-        acc = fmaf(wv.x, lv.x, fmaf(wv.y, lv.y, fmaf(wv.z, lv.z, fmaf(wv.w, lv.w, acc))));
-    }
-    acc = wave32_sum(acc) + hidden_out_b[d];
-    if (lane == 0) corr_out[d] = acc;
-}
-
 // BF16-weight Multi-CU Parallel Markov RNN Step A1 & A2 (2x less memory bandwidth -> 2x faster markov7x!)
 __global__ void __launch_bounds__(256) k5_dspark_markov_proj_bf16(
     const int32_t* __restrict__ prev_tok_ptr,
@@ -3636,66 +3356,6 @@ __global__ void __launch_bounds__(256) k5_dspark_markov_corr_bf16(
 }
 
 // Step B: Fused unembed bias + softcap + two-stage deterministic first-max argmax across V=200058!
-// Stage 1: Grid = (n_blocks,), Block = 256 (8 waves, 1 vocab row per wave -> block reduces to best (val, id))
-template <bool BF16_UNEMBED>
-__global__ void __launch_bounds__(256) k5_dspark_logits_argmax_stage1(
-    const float* __restrict__ base_logits,   // [V]
-    const void* __restrict__ unembed_w,      // [V, D]
-    const float* __restrict__ corr,          // [D]
-    float* __restrict__ out_logits,          // optional [V] (may be nullptr)
-    float* __restrict__ blk_max_val,         // [gridDim.x]
-    int32_t* __restrict__ blk_max_id,        // [gridDim.x]
-    int D, int V, float softcap) {
-    const int tid = threadIdx.x;
-    const int wave = tid >> 5;
-    const int lane = tid & 31;
-    const float inv_cap = 1.0f / softcap;
-
-    float best_v = -1e30f;
-    int32_t best_i = V;
-
-    const int stride = gridDim.x * 8;
-    for (int v = blockIdx.x * 8 + wave; v < V; v += stride) {
-        float dot = 0.0f;
-        if constexpr (BF16_UNEMBED) {
-            const uint16_t* wu = static_cast<const uint16_t*>(unembed_w) + static_cast<size_t>(v) * D;
-            for (int d = lane; d < D; d += 32) dot = fmaf(bf16_to_f32(wu[d]), corr[d], dot);
-        } else {
-            const float* wu = static_cast<const float*>(unembed_w) + static_cast<size_t>(v) * D;
-            for (int d = lane; d < D; d += 32) dot = fmaf(wu[d], corr[d], dot);
-        }
-        dot = wave32_sum(dot);
-        if (lane == 0) {
-            const float val = softcap * tanhf((base_logits[v] + dot) * inv_cap);
-            if (out_logits) out_logits[v] = val;
-            if (val > best_v || (val == best_v && v < best_i)) {
-                best_v = val;
-                best_i = v;
-            }
-        }
-    }
-
-    __shared__ float s_val[8];
-    __shared__ int32_t s_id[8];
-    if (lane == 0) {
-        s_val[wave] = best_v;
-        s_id[wave] = best_i;
-    }
-    __syncthreads();
-    if (tid == 0) {
-        float bv = -1e30f;
-        int32_t bi = V;
-        for (int w = 0; w < 8; ++w) {
-            if (s_val[w] > bv || (s_val[w] == bv && s_id[w] < bi)) {
-                bv = s_val[w];
-                bi = s_id[w];
-            }
-        }
-        blk_max_val[blockIdx.x] = bv;
-        blk_max_id[blockIdx.x] = bi;
-    }
-}
-
 __global__ void __launch_bounds__(256) k5_dspark_argmax_stage2(
     const float* __restrict__ blk_max_val,
     const int32_t* __restrict__ blk_max_id,
@@ -4441,105 +4101,6 @@ __global__ void __launch_bounds__(256) k_unembed_softcap_rows_sk(
     }
 }
 
-// Multi-format DSpark combined unembed argmax stage 1: computes dot(unemb[v], combined) for all V, deterministic first-max!
-// Uses LDS-cached FP16 combined vector + fast 32-bit S_K unpack + fdot2_f32 for 3x faster Markov drafting!
-__global__ void __launch_bounds__(256) k5_dspark_packed_argmax_stage1(
-    const uint8_t* __restrict__ unemb_raw,
-    int fmt, int vocab_rows,
-    const float* __restrict__ cur_step,    // [D]
-    const float* __restrict__ corr,        // [D]
-    float* __restrict__ blk_max_val,
-    int32_t* __restrict__ blk_max_id,
-    int D, int V) {
-    const int tid = threadIdx.x;
-    const int wave = tid >> 5;
-    const int lane = tid & 31;
-
-    __shared__ alignas(16) float s_comb[2304];
-    __shared__ alignas(16) half_t s_comb_h[2304];
-    for (int d = tid; d < D; d += 256) {
-        const float c = cur_step[d] + corr[d];
-        s_comb[d] = c;
-        s_comb_h[d] = static_cast<half_t>(c);
-    }
-    __syncthreads();
-
-    float best_v = -1e30f;
-    int32_t best_i = V;
-    const int stride = gridDim.x * 8;
-
-    for (int v = blockIdx.x * 8 + wave; v < V; v += stride) {
-        float acc = 0.0f;
-        if (fmt == 102) {
-            const uint16_t* wr = reinterpret_cast<const uint16_t*>(unemb_raw) + static_cast<size_t>(v) * D;
-            for (int k = lane * 4; k < D; k += 128) {
-                const uint2 w4 = *reinterpret_cast<const uint2*>(wr + k);
-                const float4 cv = *reinterpret_cast<const float4*>(s_comb + k);
-                acc = fmaf(bf16_to_f32(w4.x & 0xFFFFu), cv.x, acc);
-                acc = fmaf(bf16_to_f32(w4.x >> 16), cv.y, acc);
-                acc = fmaf(bf16_to_f32(w4.y & 0xFFFFu), cv.z, acc);
-                acc = fmaf(bf16_to_f32(w4.y >> 16), cv.w, acc);
-            }
-        } else if (fmt == 101) {
-            const float* wr = reinterpret_cast<const float*>(unemb_raw) + static_cast<size_t>(v) * D;
-            for (int k = lane * 4; k < D; k += 128) {
-                const float4 wv = *reinterpret_cast<const float4*>(wr + k);
-                const float4 cv = *reinterpret_cast<const float4*>(s_comb + k);
-                acc = fmaf(wv.x, cv.x, fmaf(wv.y, cv.y, fmaf(wv.z, cv.z, fmaf(wv.w, cv.w, acc))));
-            }
-        } else if (fmt == 100) {
-            const float sc = reinterpret_cast<const float*>(unemb_raw)[v];
-            const int8_t* wr = reinterpret_cast<const int8_t*>(unemb_raw + static_cast<size_t>(vocab_rows) * 4) + static_cast<size_t>(v) * D;
-            for (int k = lane * 4; k < D; k += 128) {
-                const uint32_t w4 = *reinterpret_cast<const uint32_t*>(wr + k);
-                const float4 cv = *reinterpret_cast<const float4*>(s_comb + k);
-                acc = fmaf(static_cast<float>(static_cast<int8_t>(w4 & 0xFFu)), cv.x, acc);
-                acc = fmaf(static_cast<float>(static_cast<int8_t>((w4 >> 8) & 0xFFu)), cv.y, acc);
-                acc = fmaf(static_cast<float>(static_cast<int8_t>((w4 >> 16) & 0xFFu)), cv.z, acc);
-                acc = fmaf(static_cast<float>(static_cast<int8_t>((w4 >> 24) & 0xFFu)), cv.w, acc);
-            }
-            acc *= sc;
-        } else {
-            const int sb_b = sk_sb_bytes(fmt);
-            const int nsb = D >> 8;
-            const uint8_t* wr = unemb_raw + static_cast<size_t>(v) * nsb * sb_b;
-            for (int s = 0; s < nsb; ++s) {
-                const uint8_t* blk = wr + static_cast<size_t>(s) * sb_b;
-                const int j0 = lane * 8;
-                const float eff = decode_sk_sub_eff_i8(blk, fmt, j0 >> 6);
-                const uint4 wv = decode_sk_8_unscaled_f16(blk + 6, fmt, j0);
-                const uint4 xv = *reinterpret_cast<const uint4*>(s_comb_h + (s << 8) + j0);
-                float d = fdot2_f32(wv.x, xv.x, 0.0f);
-                d = fdot2_f32(wv.y, xv.y, d);
-                d = fdot2_f32(wv.z, xv.z, d);
-                d = fdot2_f32(wv.w, xv.w, d);
-                acc = fmaf(d, eff, acc);
-            }
-        }
-        const float z = wave32_sum(acc);
-        if (lane == 0) {
-            if (z > best_v || (z == best_v && v < best_i)) {
-                best_v = z;
-                best_i = v;
-            }
-        }
-    }
-
-    __shared__ float s_val[8];
-    __shared__ int32_t s_id[8];
-    if (lane == 0) { s_val[wave] = best_v; s_id[wave] = best_i; }
-    __syncthreads();
-    if (tid == 0) {
-        float bv = -1e30f;
-        int32_t bi = V;
-        for (int w = 0; w < 8; ++w) {
-            if (s_val[w] > bv || (s_val[w] == bv && s_id[w] < bi)) { bv = s_val[w]; bi = s_id[w]; }
-        }
-        blk_max_val[blockIdx.x] = bv;
-        blk_max_id[blockIdx.x] = bi;
-    }
-}
-
 // Single-Pass Multi-Step DSpark Base Unembed Top-2 Candidate Screen (7x LESS UNEMBED BANDWIDTH!!):
 // Reads unembed[V, D] ONCE across ALL n_draft (<= 7) cur[1..n_draft] rows simultaneously!
 // Grid: (512,), Block: 256 (8 waves/block) -> writes top-2 (val, id) per block = 1,024 top candidates per step!
@@ -5241,8 +4802,7 @@ __global__ void __launch_bounds__(256) k_vit_full_attn_tiled(
             float mx = -1e30f;
 #pragma unroll
             for (int c = 0; c < 8; ++c) mx = fmaxf(mx, sP[row][c0 + c]);
-            mx = fmaxf(mx, __shfl_xor(mx, 1, 32));
-            mx = fmaxf(mx, __shfl_xor(mx, 2, 32));
+            mx = wave4_max(mx);
             const float mo = sM[row];
             const float nm = fmaxf(mo, mx);
             float sum = 0.0f;
@@ -5252,8 +4812,7 @@ __global__ void __launch_bounds__(256) k_vit_full_attn_tiled(
                 sP[row][c0 + c] = p;
                 sum += p;
             }
-            sum += __shfl_xor(sum, 1, 32);
-            sum += __shfl_xor(sum, 2, 32);
+            sum = wave4_sum(sum);
             if ((t & 3) == 0) {
                 const float a = __expf(mo - nm);
                 sA[row] = a;

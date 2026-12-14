@@ -192,6 +192,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     const auto t0 = Clock::now();
     const auto& g = m.g;
     const int64_t ne = g.n_expert;
+    if (ne <= 0) { err = "model has no routed experts to place"; return false; }
     std::vector<Layer*> all;
     for (Layer& L : m.layers) all.push_back(&L);
     if (m.has_mtp) all.push_back(&m.mtp);
@@ -204,8 +205,9 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     size_t fr = 0, tot = 0;
     CK(cudaMemGetInfo(&fr, &tot));
     const size_t reserve = (size_t) 768 << 20;
-    const size_t budget = vram_gib >= 0 ? (size_t) (vram_gib * (double) (1ull << 30))
-                                        : (fr > reserve ? fr - reserve : 0);
+    const bool has_vram_budget = std::isfinite(vram_gib) && vram_gib >= 0.0;
+    const size_t budget = has_vram_budget ? (size_t) (vram_gib * (double) (1ull << 30))
+                                          : (fr > reserve ? fr - reserve : 0);
     // every expert fits once the packed Q8_0 decode copies are given back (a file a few GiB larger than the card's
     // room, UD-Q6_K_XL on 32 GB): drop them - the decode reads the GGUF layout then, bitwise the same outputs, a little
     // slower - rather than run the hybrid mode with its CPU share and streamed prompt layers.  STRATA_Q36_KEEP_PACKED=1
@@ -216,11 +218,11 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     for (Layer& L : m.layers) main_need += L.stride * (size_t) ne + kMmqTail;
     const size_t att_extra = E.kAttScoreFloats > ((size_t) 16 << 20) ? (E.kAttScoreFloats - ((size_t) 16 << 20)) * 6 : 0;
     const size_t slack = ((size_t) 512 << 20) + att_extra;   // reserve + scores
-    static const bool no_mtp_cpu = std::getenv("STRATA_Q36_NO_MTP_CPU") != nullptr;
+    const bool no_mtp_cpu = std::getenv("STRATA_Q36_NO_MTP_CPU") != nullptr;
     const bool mtp_cpu_ok = m.has_mtp && !no_mtp_cpu;
-    if (slots <= 0 && vram_gib < 0 && total > budget && packed_bytes > 0 &&
+    if (slots <= 0 && !has_vram_budget && total > budget && packed_bytes > 0 &&
         (total <= budget + packed_bytes || (mtp_cpu_ok && main_need <= budget + packed_bytes + slack)) &&
-        ([] { static const bool v = std::getenv("STRATA_Q36_KEEP_PACKED") != nullptr; return !v; }())) {
+        std::getenv("STRATA_Q36_KEEP_PACKED") == nullptr) {
         CK(cudaDeviceSynchronize());
         for (const auto& pk : m.packed) {
             K::native_q8_0_packed_unregister(std::get<0>(pk));
@@ -233,7 +235,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
                      "expert fits in VRAM (STRATA_Q36_KEEP_PACKED=1 keeps them and runs the hybrid mode)\n",
                      (double) packed_bytes / (1 << 30));
     }
-    size_t budget2 = vram_gib >= 0 ? budget : (fr > reserve ? fr - reserve : 0);
+    size_t budget2 = has_vram_budget ? budget : (fr > reserve ? fr - reserve : 0);
     // the MAIN layers' experts fit, the MTP block's not all (UD-Q6_K_XL on 32 GB): the main layers all in VRAM - the
     // text is the all-in-VRAM text, the decode graph stays - and the MTP block's experts on slots + the CPU pool (its
     // drafts only).  When that needs it: the attention scores buffer at 64 MB instead of 256 MB (more, smaller
@@ -241,7 +243,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     // budget instead).  STRATA_Q36_NO_MTP_CPU=1: the plain hybrid mode for every layer.
     const size_t total_main = main_need;
     bool mtp_only = false;
-    if (slots <= 0 && vram_gib < 0 && mtp_cpu_ok && total > budget2) {
+    if (slots <= 0 && !has_vram_budget && mtp_cpu_ok && total > budget2) {
         const size_t att_save = att_extra;   // att_s (4 B) + att_p16 (2 B)
         const size_t small_reserve = (size_t) 256 << 20;
         const size_t room = fr + att_save > small_reserve ? fr + att_save - small_reserve : 0;
@@ -301,7 +303,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     hin.outputs = (size_t) E.tmax * (size_t) m.top_k * (size_t) g.n_embd * 4 + (size_t) E.tmax * (size_t) m.top_k * 4;
     hin.staging_full = 2 * (max_layer + kMmqTail);
     hin.streamed = E.use_pf && E.main_hybrid;
-    static const bool keep_staging = std::getenv("STRATA_Q36_KEEP_STAGING") != nullptr;
+    const bool keep_staging = std::getenv("STRATA_Q36_KEEP_STAGING") != nullptr;
     hin.allow_drop = !keep_staging;   // =1: the old plan, no fallback
     hin.ne = ne;
     hin.slots_forced = slots;
@@ -343,8 +345,8 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     for (Layer* L : all)
         if (!mtp_only || L == &m.mtp) host += L->stride * (size_t) ne + kMmqTail;
     uint8_t* arena = nullptr;
-    bool pinned = cudaHostAlloc((void**) &arena, host, cudaHostAllocDefault) == cudaSuccess;
-    if (!pinned) {
+    bool pinned = host > 0 && cudaHostAlloc((void**) &arena, host, cudaHostAllocDefault) == cudaSuccess;
+    if (host > 0 && !pinned) {
         (void) cudaGetLastError();
         arena = (uint8_t*) std::malloc(host);
         if (!arena) {
@@ -354,9 +356,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     }
     size_t off = 0;
     const size_t T = (size_t) E.tmax, N = (size_t) g.n_embd, Kp = (size_t) m.top_k;
-    auto alloc_vram = [&](void** p, size_t bytes, const char* what) -> bool {
-        const cudaError_t e = cudaMalloc(p, bytes);
-        if (e == cudaSuccess) return true;
+    auto report_vram_oom = [&](const char* what, size_t bytes, cudaError_t e) {
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
         std::fprintf(stderr, "strata-q36: %s allocation failed: need %.1f MiB, free %.1f MiB "
@@ -364,8 +364,13 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
                      "a smaller --max-context, --mtp 0, fewer --parallel slots or more free VRAM\n",
                      what, (double) bytes / 1048576.0, (double) free_b / 1048576.0, E.ctx, T,
                      (long long) m.top_k, (long long) g.n_embd, cudaGetErrorString(e));
-        err = std::string("out of memory: ") + what + " needs " + std::to_string(bytes / 1048576) +
-              " MiB, " + std::to_string(free_b / 1048576) + " MiB free";
+        err = std::string("out of memory: ") + what + " needs " + std::to_string(bytes >> 20) +
+              " MiB, " + std::to_string(free_b >> 20) + " MiB free";
+    };
+    auto alloc_vram = [&](void** p, size_t bytes, const char* what) -> bool {
+        const cudaError_t e = cudaMalloc(p, bytes);
+        if (e == cudaSuccess) return true;
+        report_vram_oom(what, bytes, e);
         return false;
     };
     E.hy.resize(all.size());
@@ -451,17 +456,8 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
                     stage_ok = false;
                     break;
                 }
-                size_t free_b = 0, total_b = 0;
-                cudaMemGetInfo(&free_b, &total_b);
-                const char* what = b == 0 ? "prompt staging (E.stage[0])" : "prompt staging (E.stage[1])";
-                std::fprintf(stderr, "strata-q36: %s allocation failed: need %.1f MiB, free %.1f MiB "
-                             "(ctx %d, chunk %zu, top_k %lld, n_embd %lld): %s; try a smaller --prefill chunk, "
-                             "a smaller --max-context, --mtp 0, fewer --parallel slots or more free VRAM\n",
-                             what, (double) (max_layer + kMmqTail) / 1048576.0, (double) free_b / 1048576.0, E.ctx, T,
-                             (long long) m.top_k, (long long) g.n_embd, cudaGetErrorString(se));
-                err = std::string("out of memory: ") + what + " needs " +
-                      std::to_string((max_layer + kMmqTail) / 1048576) + " MiB, " +
-                      std::to_string(free_b / 1048576) + " MiB free";
+                report_vram_oom(b == 0 ? "prompt staging (E.stage[0])" : "prompt staging (E.stage[1])",
+                                max_layer + kMmqTail, se);
                 return false;
             }
         }
@@ -696,7 +692,7 @@ std::string build_images(const std::string& path, const std::vector<int32_t>& id
                 return "image " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
                        " rows but fewer <|image_pad|> tokens";
         for (int64_t j = 0; j < im.n; ++j) {
-            const int64_t y = j / im.nx, x = j % im.nx;
+            const int64_t y = j / im.nx, x = j - y * im.nx;
             put(i + j, p, p + y, p + x);
             r.cell_row[(size_t) (i + j)] = (int32_t) ((im.off / (size_t) n_embd) + (size_t) j);
         }

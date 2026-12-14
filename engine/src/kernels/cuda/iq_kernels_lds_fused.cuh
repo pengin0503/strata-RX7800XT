@@ -48,20 +48,9 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_down_lds_kernel(
     const bool use_sub16 = kCanSub16 && !use_sub8 && (n_items == 80 || n_items == 16 || n_items == 48);
     for (int c0 = e0; c0 < e1; c0 += lds_nt) {
         const int cn = min(lds_nt, e1 - c0);
-        if (c0 > e0) rowdot_sync_lds();
-        {
-            const int* src = (const int*) (hq + (size_t) c0 * hb);   // the chunk's entries are contiguous
-            const int words = cn * hb * 9;
-            if (((words & 3) == 0) && (((uintptr_t) src & 15u) == 0u)) {
-                const int4* src4 = (const int4*) src;
-                int4* dst4 = (int4*) sh_raw;
-                const int n4 = words >> 2;
-                for (int i = tid; i < n4; i += 256) dst4[i] = src4[i];
-            } else {
-                for (int i = tid; i < words; i += 256) sh_raw[i] = src[i];
-            }
-        }
-        rowdot_sync_lds();
+        if (c0 > e0) iq_sync_lds();
+        stage_u32_vec128(reinterpret_cast<uint32_t*>(sh_raw), hq + (size_t) c0 * hb, cn * hb * 9, tid, 256);
+        iq_sync_lds();
         if constexpr (kCanSub8) if (use_sub8) {
             // 8-lane sub-warp (4 rows/warp = 32 rows/block in 2 passes of 32 = 64 rows), 100% active lanes + hoisted load!
             const int sub_row = (tid >> 3);   // 0..31 within block
@@ -151,12 +140,7 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_down_lds_kernel(
                         }
                     }
                 };
-                switch (cn) {
-                    case 1: pass8(std::integral_constant<int, 1>{}); break;
-                    case 2: pass8(std::integral_constant<int, 2>{}); break;
-                    case 3: pass8(std::integral_constant<int, 3>{}); break;
-                    default: pass8(std::integral_constant<int, 4>{}); break;
-                }
+                dispatch_ntc4(cn, pass8);
             }
             continue;
         }
@@ -177,7 +161,7 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_down_lds_kernel(
                                 int off[NTC];
 #pragma unroll
                                 for (int j = 0; j < NTC; ++j) off[j] = j * hb;
-                                row_dot_80_sub16<TD, NTC, true, kStageSplit>(w, sh, off, NTC, t16, s, sgrid);
+                                row_dot_80_sub16<TD, NTC, true, kStageSplit, SWAR_NEG, NT_LOAD>(w, sh, off, NTC, t16, s, sgrid);
                                 if (t16 == 0) {
 #pragma unroll
                                     for (int j = 0; j < NTC; ++j)
@@ -208,12 +192,7 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_down_lds_kernel(
                         }
                     }
                 };
-                switch (cn) {
-                    case 1: pass16(std::integral_constant<int, 1>{}); break;
-                    case 2: pass16(std::integral_constant<int, 2>{}); break;
-                    case 3: pass16(std::integral_constant<int, 3>{}); break;
-                    default: pass16(std::integral_constant<int, 4>{}); break;
-                }
+                dispatch_ntc4(cn, pass16);
             }
             continue;
         }
@@ -269,12 +248,7 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_down_lds_kernel(
                     }
                 }
             };
-            switch (cn) {
-                case 1: pass(std::integral_constant<int, 1>{}); break;
-                case 2: pass(std::integral_constant<int, 2>{}); break;
-                case 3: pass(std::integral_constant<int, 3>{}); break;
-                default: pass(std::integral_constant<int, 4>{}); break;
-            }
+            dispatch_ntc4(cn, pass);
         }
     }
 }
@@ -337,7 +311,7 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_gu_fused_kernel(
     for (int c0 = e0; c0 < e1; c0 += lds_nt) {
         const int cn = min(lds_nt, e1 - c0);
         const int row_words = xb * 9;
-        if (cn > 1 && ((row_words & 3) == 0) && (((uintptr_t) xq & 15u) == 0u) && (((uintptr_t) sx_raw & 15u) == 0u)) {
+        if (cn > 1 && cn <= 4 && ((row_words & 3) == 0) && (((uintptr_t) xq & 15u) == 0u) && (((uintptr_t) sx_raw & 15u) == 0u)) {
             static_assert(LDS_NT == 4, "flattened staging expects LDS_NT == 4");
             const int tok0 = ent_tok[c0];
             const int tok1 = ent_tok[c0 + min(1, cn - 1)];
@@ -355,19 +329,11 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_gu_fused_kernel(
             }
         } else {
             for (int j = 0; j < cn; ++j) {
-                const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
-                int* dst = sx_raw + j * row_words;
-                if (((row_words & 3) == 0) && (((uintptr_t) src & 15u) == 0u) && (((uintptr_t) dst & 15u) == 0u)) {
-                    const int4* src4 = (const int4*) src;
-                    int4* dst4 = (int4*) dst;
-                    const int n4 = row_words >> 2;
-                    for (int i = tid; i < n4; i += 256) dst4[i] = src4[i];
-                } else {
-                    for (int i = tid; i < row_words; i += 256) dst[i] = src[i];
-                }
+                stage_u32_vec128(reinterpret_cast<uint32_t*>(sx_raw + j * row_words),
+                                 xq + (size_t) ent_tok[c0 + j] * xb, row_words, tid, 256);
             }
         }
-        rowdot_sync_lds();
+        iq_sync_lds();
         if (kSplit<TG> && (nb * F::ipb == 80 || (qwen4_subwarp && nb * F::ipb == 64))) {
             // 16-lane sub-warp dual-row (gate+up pair): 16 pairs/pass x 2 passes = 64 rows, 100% active lanes,
             // halves shared activation reads, bitwise identical addition tree to warp_sum!
@@ -387,8 +353,8 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_gu_fused_kernel(
                         for (int j = 0; j < NTC; ++j) off[j] = j * xb;
                         float s0[NTC], s1[NTC];
                         if (is80)
-                            row_dot2_80_sub16<TG, NTC, true, kStageSplit>(w0, w1, sx, off, NTC, t16, s0, s1,
-                                                                          (const uint32_t*) sgrid);
+                            row_dot2_80_sub16<TG, NTC, true, kStageSplit, SWAR_NEG, NT_LOAD>(
+                                w0, w1, sx, off, NTC, t16, s0, s1, (const uint32_t*) sgrid);
                         else
                             row_dot2_64_sub16<TG, NTC, true, kStageSplit, SWAR_NEG, NT_LOAD>(
                                 w0, w1, sx, off, NTC, t16, s0, s1, (const uint32_t*) sgrid);
@@ -398,12 +364,7 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_gu_fused_kernel(
                         }
                     }
                 };
-                switch (cn) {
-                    case 1: pass16(std::integral_constant<int, 1>{}); break;
-                    case 2: pass16(std::integral_constant<int, 2>{}); break;
-                    case 3: pass16(std::integral_constant<int, 3>{}); break;
-                    default: pass16(std::integral_constant<int, 4>{}); break;
-                }
+                dispatch_ntc4(cn, pass16);
             }
         } else {
             for (int p = 0; p < 4; ++p) {
@@ -453,15 +414,10 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_gu_fused_kernel(
                         if (lane == 0) { res[j][i0] = a; res[j][i1] = b; }
                     }
                 };
-                switch (cn) {
-                    case 1: pass(std::integral_constant<int, 1>{}); break;
-                    case 2: pass(std::integral_constant<int, 2>{}); break;
-                    case 3: pass(std::integral_constant<int, 3>{}); break;
-                    default: pass(std::integral_constant<int, 4>{}); break;
-                }
+                dispatch_ntc4(cn, pass);
             }
         }
-        rowdot_sync_lds();
+        iq_sync_lds();
         if (warp < cn) {   // swiglu_entries_kernel + quantize_q8_1_kernel, one block of 32 h values per entry
             const float gg = res[warp][lane] * s_gate, uu = res[warp][32 + lane] * s_up;
 #if defined(__HIPCC__)

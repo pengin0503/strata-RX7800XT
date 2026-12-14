@@ -10,33 +10,6 @@ namespace {
 #define STRATA_IQ_GRP_LB(MAX_T, MIN_B) __launch_bounds__((MAX_T))
 #endif
 
-// RDNA3 (gfx1101) WGP-safe lgkmcnt(0)-only LDS barrier: avoids draining in-flight VMEM loads.
-__device__ __forceinline__ void iq_grp_lds_barrier() {
-#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
-    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
-#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
-}
-
-// 128-bit int4 vectorized LDS staging when both pointers are 16-byte aligned and word count is a multiple of 4.
-__device__ __forceinline__ void iq_grp_stage_words_256(uint32_t* __restrict__ dst,
-                                                       const uint32_t* __restrict__ src,
-                                                       int words) {
-    if ((((uintptr_t) dst & 15u) == 0u) && (((uintptr_t) src & 15u) == 0u) && ((words & 3) == 0)) {
-        const int4* src4 = reinterpret_cast<const int4*>(src);
-        int4* dst4 = reinterpret_cast<int4*>(dst);
-        const int n4 = words >> 2;
-        for (int i = threadIdx.x; i < n4; i += 256) dst4[i] = src4[i];
-    } else {
-        for (int i = threadIdx.x; i < words; i += 256) dst[i] = src[i];
-    }
-}
 
 // ---------------------------------------------------------------- grouped native experts
 constexpr int GU_ROWS = 8;     // rows per block (one warp each)
@@ -238,12 +211,12 @@ __global__ void STRATA_IQ_GRP_LB(256, 2) native_gu_multi_kernel(const unsigned l
                 const int e0 = grp_start[g], e1 = grp_start[g + 1];
                 for (int e = e0; e < e1; e += GRP_NC) {
                     const int n = min(GRP_NC, e1 - e);
-                    iq_grp_lds_barrier();
+                    iq_sync_lds();
                     for (int i = 0; i < n; ++i) {
                         const uint32_t* src = reinterpret_cast<const uint32_t*>(xq + (size_t) ent_tok[e + i] * xb);
-                        iq_grp_stage_words_256(s_x + i * xb * 9, src, xb * 9);
+                        stage_u32_vec128(s_x + i * xb * 9, src, xb * 9, threadIdx.x, 256);
                     }
-                    iq_grp_lds_barrier();
+                    iq_sync_lds();
                     for (int rc = blockIdx.x; rc * GU_ROWS < 2 * L.n_ff; rc += gridDim.x) {
                         const int row = rc * GU_ROWS + warp;
                         if (row >= 2 * L.n_ff) continue;
@@ -340,26 +313,11 @@ __global__ void __launch_bounds__(1024, 1) hadamard_rows_kernel(const T* __restr
     if (signs) v *= signs[col];
 
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32) && !defined(STRATA_HIP_GFX906)
-    if (n > 1) {
-        const float p = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xf, 0xf, false));
-        v = (i & 1) == 0 ? (v + p) : (p - v);
-    }
-    if (n > 2) {
-        const float p = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xf, 0xf, false));
-        v = (i & 2) == 0 ? (v + p) : (p - v);
-    }
-    if (n > 4) {
-        const float p = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xf, 0xf, false));
-        v = (i & 4) == 0 ? (v + p) : (p - v);
-    }
-    if (n > 8) {
-        const float p = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xf, 0xf, false));
-        v = (i & 8) == 0 ? (v + p) : (p - v);
-    }
-    if (n > 16) {
-        const float p = __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-        v = (i & 16) == 0 ? (v + p) : (p - v);
-    }
+    if (n > 1)  { const float p = iq_shfl_xor_f32<1>(v);  v = (i & 1)  == 0 ? (v + p) : (p - v); }
+    if (n > 2)  { const float p = iq_shfl_xor_f32<2>(v);  v = (i & 2)  == 0 ? (v + p) : (p - v); }
+    if (n > 4)  { const float p = iq_shfl_xor_f32<4>(v);  v = (i & 4)  == 0 ? (v + p) : (p - v); }
+    if (n > 8)  { const float p = iq_shfl_xor_f32<8>(v);  v = (i & 8)  == 0 ? (v + p) : (p - v); }
+    if (n > 16) { const float p = iq_shfl_xor_f32<16>(v); v = (i & 16) == 0 ? (v + p) : (p - v); }
     if (n <= 32) {
         st_f<T>(y + at, v * scale);
         return;
@@ -367,14 +325,14 @@ __global__ void __launch_bounds__(1024, 1) hadamard_rows_kernel(const T* __restr
 
     hbuf[i] = v;
     for (int len = 32; len < n; len <<= 1) {
-        iq_grp_lds_barrier();
+        iq_sync_lds();
         if ((i & len) == 0) {
             const float a = hbuf[i], c = hbuf[i + len];
             hbuf[i] = a + c;
             hbuf[i + len] = a - c;
         }
     }
-    iq_grp_lds_barrier();
+    iq_sync_lds();
     st_f<T>(y + at, hbuf[i] * scale);
 #else
     hbuf[i] = v;
@@ -461,9 +419,9 @@ __global__ void STRATA_IQ_GRP_LB(256, 2) native_down_multi_kernel(const unsigned
                     const int n = min(GRP_NC, e1 - e);
                     const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 20);
                     const int words = n * (20 * 9);
-                    iq_grp_lds_barrier();
-                    iq_grp_stage_words_256(s_hq_buf, src, words);
-                    iq_grp_lds_barrier();
+                    iq_sync_lds();
+                    stage_u32_vec128(s_hq_buf, src, words, threadIdx.x, 256);
+                    iq_sync_lds();
                     for (int rc = blockIdx.x; rc * 32 < L.n_embd; rc += gridDim.x) {
                         const int r = rc * 32 + (threadIdx.x >> 3);
                         if (r >= L.n_embd) continue;
@@ -512,9 +470,9 @@ __global__ void STRATA_IQ_GRP_LB(256, 2) native_down_multi_kernel(const unsigned
                     const int n = min(GRP_NC, e1 - e);
                     const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 20);
                     const int words = n * (20 * 9);
-                    if (g > (int) blockIdx.y || e > e0) iq_grp_lds_barrier();
-                    iq_grp_stage_words_256(s_hq_buf, src, words);
-                    iq_grp_lds_barrier();
+                    if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
+                    stage_u32_vec128(s_hq_buf, src, words, threadIdx.x, 256);
+                    iq_sync_lds();
                     if (valid_r) {
                         if (n == 1) {
                             const int off1[1] = { 0 };
@@ -559,9 +517,9 @@ __global__ void STRATA_IQ_GRP_LB(256, 2) native_down_multi_kernel(const unsigned
                     const int n = min(GRP_NC, e1 - e);
                     const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 20);
                     const int words = n * (20 * 9);
-                    if (g > (int) blockIdx.y || e > e0) iq_grp_lds_barrier();
-                    iq_grp_stage_words_256(s_hq_buf, src, words);
-                    iq_grp_lds_barrier();
+                    if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
+                    stage_u32_vec128(s_hq_buf, src, words, threadIdx.x, 256);
+                    iq_sync_lds();
                     if (valid_r) {
                         if (n == 1) {
                             const int off1[1] = { 0 };
@@ -609,9 +567,9 @@ __global__ void STRATA_IQ_GRP_LB(256, 2) native_down_multi_kernel(const unsigned
                     const int n = min(GRP_NC, e1 - e);
                     const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 16);
                     const int words = n * (16 * 9);
-                    if (g > (int) blockIdx.y || e > e0) iq_grp_lds_barrier();
-                    iq_grp_stage_words_256(s_hq_buf, src, words);
-                    iq_grp_lds_barrier();
+                    if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
+                    stage_u32_vec128(s_hq_buf, src, words, threadIdx.x, 256);
+                    iq_sync_lds();
                     if (valid_r) {
                         if (n == 1) {
                             const int off1[1] = { 0 };
@@ -656,9 +614,9 @@ __global__ void STRATA_IQ_GRP_LB(256, 2) native_down_multi_kernel(const unsigned
                 const int n = min(GRP_NC, e1 - e);
                 const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 20);
                 const int words = n * (20 * 9);
-                if (g > (int) blockIdx.y || e > e0) iq_grp_lds_barrier();
-                iq_grp_stage_words_256(s_hq_buf, src, words);
-                iq_grp_lds_barrier();
+                if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
+                stage_u32_vec128(s_hq_buf, src, words, threadIdx.x, 256);
+                iq_sync_lds();
                 if (valid_r) {
                     if (n == 1) {
                         const int off1[1] = { 0 };

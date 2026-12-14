@@ -34,14 +34,10 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from terminal.serve.mix_serve_adapter import (  # noqa: E402
-    OS_VRAM_CAPS_MIB,
     PEAK_VRAM_SAFETY_MARGIN_MIB,
     LoraAdapterSpec,
     MixServeBudget,
     build_mix_serve_plan,
-    compute_mix_vram_budget,
-    estimate_lora_vram_mib,
-    format_lora_env_specs,
     get_safe_cap_mib,
     normalize_lora_specs,
     normalize_os_profile,
@@ -50,6 +46,7 @@ from terminal.serve.mix_serve_adapter import (  # noqa: E402
 
 DEFAULT_PROMPT_IDS = "151644,872,198,108386,151645,198,151644,77091,198"
 _CSV_INT_RE = re.compile(r"^\s*\d+(?:\s*,\s*\d+)*\s*$")
+_RE_SAFE_FILENAME = re.compile(r"[^A-Za-z0-9_.-]+")
 
 DEFAULT_LORA_DIR = "models/loras"
 DEFAULT_KLD_WARN_THRESHOLD = 0.15  # nats
@@ -899,11 +896,12 @@ def compute_logits_kld(
     base_top1 = 0
     cand_top1 = 0
     max_diff = 0.0
-    abs_diffs: List[float] = []
+    abs_diff_sum = 0.0
+    abs_diff_comp = 0.0  # Kahan/Neumaier compensation for O(1) memory
 
-    for i in range(n):
-        b = float(base_logits[i])
-        c = float(cand_logits[i])
+    for i, (rb, rc) in enumerate(zip(base_logits, cand_logits)):
+        b = float(rb)
+        c = float(rc)
         if not (math.isfinite(b) and math.isfinite(c)):
             raise ValueError(f"Non-finite logit encountered at index {i}: base={b!r}, cand={c!r}")
         if b > max_b:
@@ -913,11 +911,13 @@ def compute_logits_kld(
             max_c = c
             cand_top1 = i
         d = abs(b - c)
-        abs_diffs.append(d)
+        t = abs_diff_sum + d
+        abs_diff_comp += (abs_diff_sum - t) + d if abs_diff_sum >= d else (d - t) + abs_diff_sum
+        abs_diff_sum = t
         if d > max_diff:
             max_diff = d
 
-    mean_abs_diff = math.fsum(abs_diffs) / float(n)
+    mean_abs_diff = (abs_diff_sum + abs_diff_comp) / float(n)
 
     if max_diff == 0.0:
         return LogitsComparison(
@@ -930,20 +930,20 @@ def compute_logits_kld(
             mean_abs_logit_diff=0.0,
         )
 
-    sum_exp_b = math.fsum(math.exp(float(b) - max_b) for b in base_logits)
-    sum_exp_c = math.fsum(math.exp(float(c) - max_c) for c in cand_logits)
+    exp = math.exp
+    sum_exp_b = math.fsum(exp(float(b) - max_b) for b in base_logits)
+    sum_exp_c = math.fsum(exp(float(c) - max_c) for c in cand_logits)
     lse_b = max_b + math.log(sum_exp_b)
     lse_c = max_c + math.log(sum_exp_c)
 
-    kld_terms: List[float] = []
-    for i in range(n):
-        log_p = float(base_logits[i]) - lse_b
-        log_q = float(cand_logits[i]) - lse_c
-        p = math.exp(log_p)
-        if p > 0.0:
-            kld_terms.append(p * (log_p - log_q))
+    def _kld_gen():
+        for rb, rc in zip(base_logits, cand_logits):
+            log_p = float(rb) - lse_b
+            p = exp(log_p)
+            if p > 0.0:
+                yield p * (log_p - (float(rc) - lse_c))
 
-    kld = math.fsum(kld_terms)
+    kld = math.fsum(_kld_gen())
     if kld < 0.0 and kld > -1e-12:
         kld = 0.0
 
@@ -1041,10 +1041,23 @@ def parse_strata_mix_stdout(output: str) -> ParsedMetrics:
     )
 
 
+def _is_finite_number(val: object) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _coerce_finite_float(val: object, label: str) -> float:
+    if isinstance(val, bool):
+        raise ValueError(f"{label} must be a finite number, not bool ({val!r})")
+    fval = float(val)  # type: ignore[arg-type]
+    if not math.isfinite(fval):
+        raise ValueError(f"{label} must be finite, got {val!r}")
+    return fval
+
+
 def _pct_delta(base_val: Optional[float], cand_val: Optional[float]) -> Optional[float]:
-    if base_val is None or cand_val is None or base_val == 0.0:
+    if not (_is_finite_number(base_val) and _is_finite_number(cand_val)) or base_val == 0.0:
         return None
-    return round(((cand_val - base_val) / base_val) * 100.0, 2)
+    return round(((float(cand_val) - float(base_val)) / float(base_val)) * 100.0, 2)
 
 
 def compute_deltas_vs_base(
@@ -1053,8 +1066,8 @@ def compute_deltas_vs_base(
 ) -> Dict[str, Optional[float]]:
     """Compute percentage deltas vs ``base`` for key throughput/VRAM/MTP metrics."""
     peak_delta_mib: Optional[float] = None
-    if base.metrics.peak_vram_mib is not None and cand.metrics.peak_vram_mib is not None:
-        peak_delta_mib = round(cand.metrics.peak_vram_mib - base.metrics.peak_vram_mib, 2)
+    if _is_finite_number(base.metrics.peak_vram_mib) and _is_finite_number(cand.metrics.peak_vram_mib):
+        peak_delta_mib = round(float(cand.metrics.peak_vram_mib) - float(base.metrics.peak_vram_mib), 2)
 
     return {
         "pp_tok_s_pct": _pct_delta(base.metrics.pp_tok_s, cand.metrics.pp_tok_s),
@@ -1488,6 +1501,10 @@ def _coerce_sweep_point(raw: object) -> ScaleSweepPoint:
         raise ValueError(f"ΔKLD must be finite and >= 0.0, got {kld!r}")
     if not math.isfinite(cap):
         raise ValueError(f"capability_score must be finite, got {cap!r}")
+    if vram_mib is not None and not _is_finite_number(vram_mib):
+        raise ValueError(f"vram_mib must be finite, got {vram_mib!r}")
+    if tg_tok_s is not None and not _is_finite_number(tg_tok_s):
+        raise ValueError(f"tg_tok_s must be finite, got {tg_tok_s!r}")
     for s in scales:
         if not math.isfinite(s) or s < 0.0:
             raise ValueError(f"Scale values must be finite and >= 0.0, got {s!r}")
@@ -1864,12 +1881,23 @@ def render_compounding_report(
             f"{kld_cell} | {kld_status} | {zero_ssd_cell} |"
         )
 
+    _append_report_footer_sections(lines, report, cases, pareto=pareto)
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _append_report_footer_sections(
+    lines: List[str],
+    report: Mapping[str, object],
+    cases: Sequence[object],
+    *,
+    pareto: Optional[ParetoFrontierResult] = None,
+) -> None:
+    """Append optional Pareto sweep, Super-LoRA comparison, and uncensored reference sections."""
     pareto_dict: Optional[Mapping[str, object]] = None
     if pareto is not None:
         pareto_dict = _pareto_result_to_dict(pareto)
     elif isinstance(report.get("pareto_sweep"), Mapping):
         pareto_dict = report["pareto_sweep"]  # type: ignore[assignment]
-
     if pareto_dict is not None:
         lines.extend(_render_pareto_section_lines(pareto_dict))
 
@@ -1888,8 +1916,6 @@ def render_compounding_report(
     if has_uncensored_preset:
         lines.append("")
         lines.append(render_uncensored_reference_markdown().rstrip())
-
-    return "\n".join(lines).rstrip() + "\n"
 
 
 def _render_pareto_section_lines(pareto_dict: Mapping[str, object]) -> List[str]:
@@ -2243,7 +2269,7 @@ def build_auto_tune_super_lora_plan(
     def _logits_for(case_name: str) -> Optional[str]:
         if not dump_logits:
             return None
-        safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", case_name)
+        safe_name = _RE_SAFE_FILENAME.sub("_", case_name)
         return str(active_logits_dir / f"{safe_name}.logits.bin")
 
     def _make_bench(case: BenchCase) -> BenchCommandPlan:
@@ -2376,34 +2402,24 @@ def _normalize_autotune_measurement(
             raise ValueError(
                 f"Measurement for {name!r} is missing required numeric field {req_key!r}."
             )
-    decode_tok_s = float(raw["decode_tok_s"])  # type: ignore[arg-type]
-    vram_mib = float(raw["vram_mib"])  # type: ignore[arg-type]
-    delta_kld = float(raw["delta_kld"])  # type: ignore[arg-type]
+    decode_tok_s = _coerce_finite_float(raw["decode_tok_s"], f"{name!r}.decode_tok_s")
+    vram_mib = _coerce_finite_float(raw["vram_mib"], f"{name!r}.vram_mib")
+    delta_kld = _coerce_finite_float(raw["delta_kld"], f"{name!r}.delta_kld")
     top1_match_pct = (
-        float(raw["top1_match_pct"])  # type: ignore[arg-type]
+        _coerce_finite_float(raw["top1_match_pct"], f"{name!r}.top1_match_pct")
         if raw.get("top1_match_pct") is not None
         else 100.0
     )
     vram_headroom_mib = (
-        float(raw["vram_headroom_mib"])  # type: ignore[arg-type]
+        _coerce_finite_float(raw["vram_headroom_mib"], f"{name!r}.vram_headroom_mib")
         if raw.get("vram_headroom_mib") is not None
         else None
     )
-    for field_name, val in (
-        ("decode_tok_s", decode_tok_s),
-        ("vram_mib", vram_mib),
-        ("delta_kld", delta_kld),
-        ("top1_match_pct", top1_match_pct),
-    ):
-        if not math.isfinite(val):
-            raise ValueError(f"{name!r}.{field_name} must be finite, got {val!r}")
     if decode_tok_s < 0.0 or vram_mib < 0.0 or delta_kld < 0.0:
         raise ValueError(
             f"{name!r} has negative measurement: decode_tok_s={decode_tok_s}, "
             f"vram_mib={vram_mib}, delta_kld={delta_kld}"
         )
-    if vram_headroom_mib is not None and not math.isfinite(vram_headroom_mib):
-        raise ValueError(f"{name!r}.vram_headroom_mib must be finite.")
 
     out: Dict[str, object] = {
         "name": name,
@@ -2984,26 +3000,7 @@ def render_markdown_report(report: Mapping[str, object]) -> str:
             lines.append("```")
             lines.append("")
 
-    pareto_sweep = report.get("pareto_sweep")
-    if isinstance(pareto_sweep, Mapping):
-        lines.extend(_render_pareto_section_lines(pareto_sweep))
-
-    super_lora_comp = report.get("super_lora_comparison")
-    if not isinstance(super_lora_comp, Mapping):
-        super_lora_comp = compare_super_lora_vs_unmerged(report)
-    if isinstance(super_lora_comp, Mapping):
-        lines.extend(_render_super_lora_comparison_lines(super_lora_comp))
-
-    has_uncensored_preset = any(
-        isinstance(entry, Mapping)
-        and isinstance(entry.get("profile_settings"), Mapping)
-        and entry["profile_settings"].get("uncensored_preset")
-        for entry in cases
-    )
-    if has_uncensored_preset:
-        lines.append("")
-        lines.append(render_uncensored_reference_markdown().rstrip())
-
+    _append_report_footer_sections(lines, report, cases)
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -3049,12 +3046,13 @@ def run_benchmark_suite(
 
     results: List[BenchCaseResult] = []
     base_logits_file: Optional[str] = None
+    base_logits_cache: Optional[array.array] = None
 
     try:
         for case in cases:
             logits_path: Optional[str] = None
             if dump_logits and active_logits_dir is not None:
-                safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", case.name)
+                safe_name = _RE_SAFE_FILENAME.sub("_", case.name)
                 logits_path = str(active_logits_dir / f"{safe_name}.logits.bin")
 
             plan = build_bench_command(
@@ -3115,15 +3113,31 @@ def run_benchmark_suite(
                 continue
 
             t0 = time.monotonic()
-            proc = subprocess.run(
-                plan.argv,
-                env=plan.env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=timeout_s,
-                check=False,
-            )
+            try:
+                proc = subprocess.run(
+                    plan.argv,
+                    env=plan.env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    timeout=timeout_s,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                entry.wall_time_s = round(time.monotonic() - t0, 3)
+                entry.returncode = -1
+                partial = exc.stdout if isinstance(exc.stdout, str) else ""
+                entry.metrics = parse_strata_mix_stdout(partial)
+                entry.error = f"strata-mix timed out after {timeout_s}s"
+                results.append(entry)
+                continue
+            except OSError as exc:
+                entry.wall_time_s = round(time.monotonic() - t0, 3)
+                entry.returncode = -1
+                entry.error = f"failed to launch strata-mix: {exc}"
+                results.append(entry)
+                continue
+
             entry.wall_time_s = round(time.monotonic() - t0, 3)
             entry.returncode = proc.returncode
             entry.metrics = parse_strata_mix_stdout(proc.stdout or "")
@@ -3133,8 +3147,11 @@ def run_benchmark_suite(
             elif logits_path and os.path.isfile(logits_path):
                 if case.name == "base":
                     base_logits_file = logits_path
-                    base_arr = load_fp32_logits(base_logits_file)
-                    entry.logits_comparison = compute_logits_kld(base_arr, base_arr)
+                    base_logits_cache = load_fp32_logits(base_logits_file)
+                    entry.logits_comparison = compute_logits_kld(base_logits_cache, base_logits_cache)
+                elif base_logits_cache is not None:
+                    cand_arr = load_fp32_logits(logits_path)
+                    entry.logits_comparison = compute_logits_kld(base_logits_cache, cand_arr)
                 elif base_logits_file and os.path.isfile(base_logits_file):
                     entry.logits_comparison = compare_logits_files(base_logits_file, logits_path)
 
@@ -3196,7 +3213,17 @@ def run_benchmark_suite(
 def _write_text_file(path_str: str, content: str) -> None:
     p = Path(path_str)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(content, encoding="utf-8")
+    tmp_path = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    try:
+        tmp_path.write_text(content, encoding="utf-8")
+        os.replace(tmp_path, p)
+    except BaseException:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

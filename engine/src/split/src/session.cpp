@@ -2,6 +2,7 @@
 #include "env.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <random>
 #include <chrono>
@@ -42,11 +43,16 @@ Dist make_dist(const std::vector<std::pair<float, int>>& cand, const Sampling& s
     int keep = k;
     const double mx = cand[0].first;
     if (s.top_p < 1.f) {
+        std::vector<double> ew((size_t) k);
         double sum = 0.0;
-        for (int i = 0; i < k; ++i) sum += std::exp((double) cand[i].first - mx);
+        for (int i = 0; i < k; ++i) {
+            const double w = std::exp((double) cand[i].first - mx);
+            ew[(size_t) i] = w;
+            sum += w;
+        }
         double cum = 0.0;
         for (int i = 0; i < k; ++i) {
-            cum += std::exp((double) cand[i].first - mx) / sum;
+            cum += ew[(size_t) i] / sum;
             if (cum >= (double) s.top_p) {
                 keep = i + 1;
                 break;
@@ -62,6 +68,8 @@ Dist make_dist(const std::vector<std::pair<float, int>>& cand, const Sampling& s
             }
     }
     Dist d;
+    d.ids.reserve((size_t) keep);
+    d.p.reserve((size_t) keep);
     const double inv_t = 1.0 / s.temperature, smx = cand[0].first * inv_t;
     double sum = 0.0;
     for (int i = 0; i < keep; ++i) {
@@ -87,6 +95,7 @@ namespace {
 std::vector<std::pair<int, int>> window_counts(const std::vector<int>& seq, int n) {
     std::vector<std::pair<int, int>> out;
     const size_t start = seq.size() > (size_t) n ? seq.size() - n : 0;
+    out.reserve(seq.size() - start);
     for (size_t i = start; i < seq.size(); ++i) {
         if (seq[i] >= Engine::IMAGE_TOK) continue;   // image cells are not vocabulary tokens
         auto it = std::find_if(out.begin(), out.end(), [&](const std::pair<int, int>& c) { return c.first == seq[i]; });
@@ -175,7 +184,8 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
             }
         return best;
     };
-    const std::vector<int> hist = e_.history();
+    const std::vector<int>& hist = e_.history();
+    const size_t hist_len = hist.size();
     int ck_live = -1;
     const size_t from_live = usable(hist, live_.ckpts, ck_live);
     int best_parked = -1, ck_parked = -1;
@@ -209,8 +219,8 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
         live_ = std::move(c);
         std::fprintf(stderr, "conversation cache: restored %zu tokens in %.0f ms, parked=%zu bytes=%zu\n", from_parked, ms_since(t_load),
                      cache_->parked.size(), bytes_held());
-    } else if (from_live < hist.size()) {
-        if (from_live * 2 < hist.size() || hist.size() - from_live >= DROP_PARK_MIN) park_live();
+    } else if (from_live < hist_len) {
+        if (from_live * 2 < hist_len || hist_len - from_live >= DROP_PARK_MIN) park_live();
         if (ck_live >= 0) {
             e_.load_state(*live_.ckpts[(size_t) ck_live]);
         } else {
@@ -429,6 +439,10 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     std::mt19937_64 rng(s.seed ? *s.seed : std::random_device{}());
     std::uniform_real_distribution<double> unif(0.0, 1.0);
     const auto t0 = std::chrono::steady_clock::now();
+    struct TimingGuard {
+        Stats*& slot;
+        ~TimingGuard() { slot = nullptr; }
+    } timing_guard{timing_};
     timing_ = &st;
     std::vector<int> ctx(prompt_);   // every token so far, the next window's first row last
     int x = prompt_.back();
@@ -453,7 +467,10 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     // DFlash2 in place of the draft layer: one drafter round after each window gives up to 7 fixed drafts with the selector's probabilities; the window
     // keeps the drafts while the product of those probabilities stays at or over FNX_DF2_CONF (as the main engine's --draft-conf), at most K
     const bool df2 = e_.df2_on();
-    const double df2_conf = env_num("FNX_DF2_CONF", 0.35);
+    const double df2_conf = df2 ? env_num("FNX_DF2_CONF", 0.35) : 0.0;
+    std::vector<int> rows, pen_seq, tok_buf;
+    rows.reserve((size_t) MAXT);
+    std::vector<Engine::Df2Req> df2_rq(1);
     Finish fin = Finish::length;
     for (;;) {
         if (stop && stop->load()) {
@@ -464,14 +481,15 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         const int room = e_.max_ctx() - e_.pos() - 1;
         if (room < 0) break;
         if ((int) drafts.size() > room) drafts.resize(room), qs.resize(room);
-        std::vector<int> rows{x};
+        rows.clear();
+        rows.push_back(x);
         rows.insert(rows.end(), drafts.begin(), drafts.end());
         const int p = e_.pos();
         const auto tv = std::chrono::steady_clock::now();
         std::vector<int> o = e_.verify(rows);
         if (produced == 0) {   // FNX_DUMP_FIRST_LOGITS=PATH (diagnostics): the full-vocabulary logits of each request's first token to PATH.<n> (float32)
-            static const char* dump = std::getenv("FNX_DUMP_FIRST_LOGITS");
-            static int dump_n = 0;
+            const char* dump = std::getenv("FNX_DUMP_FIRST_LOGITS");
+            static std::atomic<int> dump_n{0};
             if (dump) {
                 const std::vector<float> row = e_.last_logits(1);
                 const std::string path = std::string(dump) + "." + std::to_string(dump_n++);
@@ -493,6 +511,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             const int T = (int) rows.size();
             Engine::Penalties pen;
             if (penalize) {
+                pen.rows.reserve((size_t) T);
                 std::vector<int> seq(ctx.size() > (size_t) s.pen_last_n ? ctx.end() - s.pen_last_n : ctx.begin(), ctx.end());
                 for (int j = 0; j < T; ++j) {
                     if (j > 0) seq.push_back(rows[j]);
@@ -510,7 +529,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                         o[n] = dr;
                         continue;
                     }
-                    const Dist p0 = d;
+                    const std::vector<double> p0 = d.p;
                     double rest = 0.0;
                     for (size_t i = 0; i < d.ids.size(); ++i) {
                         const double qi = fixed ? (d.ids[i] == dr ? 1.0 : 0.0) : q.prob(d.ids[i]);
@@ -519,7 +538,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                     }
                     // p <= q everywhere means p == q, where a draft is never rejected but by rounding: draw from p
                     if (rest > 1e-12) for (double& v : d.p) v /= rest;
-                    else d = p0;
+                    else d.p = p0;
                 }
                 o[n] = draw(d, unif(rng));
                 ++n;
@@ -559,7 +578,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         x = o[used - 1];
         if (done) break;
         // the draft layer reads the kept rows either way (its cells stay current for later turns)
-        std::vector<int> pen_seq;   // the penalty window before the next token: the context's last pen_last_n
+        pen_seq.clear();   // the penalty window before the next token: the context's last pen_last_n
         if (pen_drafts) pen_seq.assign(ctx.size() > (size_t) s.pen_last_n ? ctx.end() - s.pen_last_n : ctx.begin(), ctx.end());
         mtp_round = false;
         if (df2) {
@@ -567,11 +586,11 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                 drafts.clear(), qs.clear();
                 continue;
             }
-            std::vector<Engine::Df2Req> rq(1);
-            rq[0].lane = lane_, rq[0].row0 = 0, rq[0].used = used, rq[0].pos0 = p, rq[0].anchor = x;
-            e_.df2_draft(rq);
+            df2_rq[0] = Engine::Df2Req{};
+            df2_rq[0].lane = lane_, df2_rq[0].row0 = 0, df2_rq[0].used = used, df2_rq[0].pos0 = p, df2_rq[0].anchor = x;
+            e_.df2_draft(df2_rq);
             st.draft_ms += e_.last_df2_ms, ++st.draft_calls;
-            const int d1 = rq[0].tokens[0];
+            const int d1 = df2_rq[0].tokens[0];
             drafts = lookup(ctx, d1);   // a lookup that begins with the drafter's first draft goes on from there, as it does behind the draft layer's
             if (!drafts.empty()) {
                 ++st.lookup_rounds;
@@ -581,19 +600,20 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             int kmax = 0;
             double cum = 1.0;
             for (; kmax < std::min(K_, df2::kDrafts); ++kmax) {
-                cum *= (double) rq[0].probs[kmax];
+                cum *= (double) df2_rq[0].probs[kmax];
                 if (cum < df2_conf) break;
             }
             // as the draft layer's chain: the length follows how often each position stood (a draft after the first costs a verify row, no call),
             // every 4th round one draft longer so the position past the chosen length stays measured
             const int k = !adapt ? kmax : std::min(kmax, chain_len(0.0) + (++mtp_chains % 4 ? 0 : 1));
             mtp_round = k > 0;
-            drafts.assign(rq[0].tokens, rq[0].tokens + k);
+            drafts.assign(df2_rq[0].tokens, df2_rq[0].tokens + k);
             qs.assign(drafts.size(), Dist{});
             continue;
         }
         Dist q1;
-        const int d1 = draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, pen_seq, q1);
+        tok_buf.assign(o.begin(), o.begin() + used);
+        const int d1 = draft_one(used, true, 0, tok_buf, p, pen_seq, q1);
         if (!speculate) {
             drafts.clear(), qs.clear();
             continue;
@@ -614,7 +634,8 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         for (int j = 1; j < k; ++j) {
             if (pen_drafts) pen_seq.push_back(drafts.back());
             Dist q;
-            drafts.push_back(draft_one(1, false, j == 1 ? used - 1 : 0, {drafts.back()}, p + used - 1 + j, pen_seq, q));
+            tok_buf.assign(1, drafts.back());
+            drafts.push_back(draft_one(1, false, j == 1 ? used - 1 : 0, tok_buf, p + used - 1 + j, pen_seq, q));
             qs.push_back(std::move(q));
         }
     }

@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 
 namespace strata::ling32::gpu {
 namespace {
@@ -140,7 +141,7 @@ __global__ void __launch_bounds__(256) mla_exph_proj_kernel(const void* __restri
                 if (kb + key < nvalid) {
                     const __half* row = cache + static_cast<size_t>(k0 + kb + key) * lat_stride + kc * 64 + c4 * 4;
                     hv = *reinterpret_cast<const uint2*>(row);
-                    lv = *reinterpret_cast<const uint2*>(row + lat_stride / 2);
+                    lv = *reinterpret_cast<const uint2*>(row + (lat_stride >> 1));
                 }
                 *reinterpret_cast<uint2*>(Ah + key * kPS + c4 * 4) = hv;
                 *reinterpret_cast<uint2*>(Al + key * kPS + c4 * 4) = lv;
@@ -215,7 +216,7 @@ __global__ void __launch_bounds__(256, 2) mla_exph_rope_kernel(const void* __res
         if (key < nvalid) {
             const __half* row = static_cast<const __half*>(cache_v) + static_cast<size_t>(k0 + key) * lat_stride + kR + jp * 8;
             hv = *reinterpret_cast<const uint4*>(row);
-            lv = *reinterpret_cast<const uint4*>(row + lat_stride / 2);
+            lv = *reinterpret_cast<const uint4*>(row + (lat_stride >> 1));
         }
         *reinterpret_cast<uint4*>(Khi + o) = hv;
         *reinterpret_cast<uint4*>(Klo + o) = lv;
@@ -263,7 +264,7 @@ __global__ void __launch_bounds__(32 * kWarps, 1) mla_exph_attn_kernel(const __h
     if (row0 >= N) return;
     const int t_last = min(N - 1, row0 + 16 * kWarps - 1);
     const int nvis = min(nk_valid, pos0 + t_last + 1 - k0);   // slab keys that any row of the block can see
-    const int ntiles = nvis > 0 ? (nvis + kBK - 1) / kBK : 0;
+    const int ntiles = nvis > 0 ? ((nvis + kBK - 1) >> 5) : 0;
     if (ntiles == 0 && !first) return;
     const float neg_inf = -__builtin_huge_valf();
     const int wrow0 = row0 + w * 16;
@@ -429,16 +430,21 @@ bool mla_exph_ok(int nope, int rope, int vhead, int kv_lora) { return nope == kN
 
 size_t mla_exph_workspace_bytes(int nmax, int H, int slab) {
     if (nmax < 0 || H <= 0 || slab <= 0) return 0;
-    const size_t kv = static_cast<size_t>(H) * slab * (2 * kQK + 2 * kVD) * sizeof(__half);
-    const size_t qp = static_cast<size_t>(nmax) * H * 2 * kQK * sizeof(__half);
-    const size_t st = static_cast<size_t>(nmax) * H * (kVD + 2) * sizeof(float);
-    return kv + qp + st + 256;
+    const size_t h = static_cast<size_t>(H), sl = static_cast<size_t>(slab), nm = static_cast<size_t>(nmax);
+    constexpr size_t kKvPerHS = static_cast<size_t>(2 * kQK + 2 * kVD) * sizeof(__half);
+    constexpr size_t kQStPerNH = static_cast<size_t>(2 * kQK) * sizeof(__half) + static_cast<size_t>(kVD + 2) * sizeof(float);
+    if (h > std::numeric_limits<size_t>::max() / kKvPerHS || sl > std::numeric_limits<size_t>::max() / (h * kKvPerHS)) return 0;
+    const size_t kv = h * sl * kKvPerHS;
+    if (h > std::numeric_limits<size_t>::max() / kQStPerNH || (nm > 0 && nm > std::numeric_limits<size_t>::max() / (h * kQStPerNH))) return 0;
+    const size_t qst = nm * h * kQStPerNH;
+    if (kv > std::numeric_limits<size_t>::max() - qst - 256) return 0;
+    return kv + qst + 256;
 }
 
 void mla_exph_convert_weights(const uint16_t* bf16_in, size_t n, uint16_t* fp16_out, cudaStream_t s) {
     if (n == 0) return;
     const size_t n4 = (n + 3) >> 2;
-    mla_exph_cvt_kernel<<<static_cast<unsigned>((n4 + 255) / 256), 256, 0, s>>>(bf16_in, fp16_out, n);
+    mla_exph_cvt_kernel<<<static_cast<unsigned>((n4 + 255) >> 8), 256, 0, s>>>(bf16_in, fp16_out, n);
     check_cuda(cudaGetLastError(), "mla_exph_cvt_kernel launch");
 }
 
@@ -446,7 +452,11 @@ void mla_exph_convert_weights(const uint16_t* bf16_in, size_t n, uint16_t* fp16_
 void mla_exph_prefill(const float* q, const void* cache, int lat_stride, int cfmt, const uint16_t* wk16, const uint16_t* wv16, const float* gate, float* out, int N, int H, int pos0, float scale, void* ws,
                       size_t ws_bytes, int slab, cudaStream_t s) {
     if (N <= 0 || H <= 0) return;
-    if (pos0 < 0 || slab <= 0 || (slab % kPBM) != 0 || (slab % kBK) != 0) { std::fprintf(stderr, "ling32: expanded MLA invalid pos0=%d or slab=%d\n", pos0, slab); std::abort(); }
+    if (!q || !cache || !wk16 || !wv16 || !gate || !out || !ws || pos0 < 0 || lat_stride <= 0 || (cfmt == 3 && (lat_stride & 1) != 0) ||
+        static_cast<int64_t>(pos0) + N > std::numeric_limits<int>::max() || slab <= 0 || (slab & (kPBM - 1)) != 0 || (slab & (kBK - 1)) != 0) {
+        std::fprintf(stderr, "ling32: expanded MLA invalid args (pos0=%d, N=%d, slab=%d, lat_stride=%d)\n", pos0, N, slab, lat_stride);
+        std::abort();
+    }
     char* p = static_cast<char*>(ws);
     const size_t kpl = static_cast<size_t>(H) * slab * kQK, vpl = static_cast<size_t>(H) * slab * kVD, qpl = static_cast<size_t>(N) * H * kQK;
     __half* Khi = reinterpret_cast<__half*>(p);
@@ -473,11 +483,11 @@ void mla_exph_prefill(const float* q, const void* cache, int lat_stride, int cfm
     const int total = pos0 + N;
     for (int k0 = 0; k0 < total; k0 += slab) {
         const int nvalid = std::min(slab, total - k0);
-        mla_exph_proj_kernel<<<dim3(slab / kPBM, H), 256, proj_smem, s>>>(cache, lat_stride, cfmt, wk16, wv16, Khi, Klo, Vthi, Vtlo, slab, k0, nvalid);
+        mla_exph_proj_kernel<<<dim3(slab >> 6, H), 256, proj_smem, s>>>(cache, lat_stride, cfmt, wk16, wv16, Khi, Klo, Vthi, Vtlo, slab, k0, nvalid);
         check_cuda(cudaGetLastError(), "mla_exph_proj_kernel launch");
-        mla_exph_rope_kernel<<<dim3(slab / 32, H), 256, 0, s>>>(cache, lat_stride, cfmt, Khi, Klo, slab, k0, nvalid);
+        mla_exph_rope_kernel<<<dim3(slab >> 5, H), 256, 0, s>>>(cache, lat_stride, cfmt, Khi, Klo, slab, k0, nvalid);
         check_cuda(cudaGetLastError(), "mla_exph_rope_kernel launch");
-        mla_exph_attn_kernel<<<dim3((N + 16 * kWarps - 1) / (16 * kWarps), H), 32 * kWarps, kAttnSmem, s>>>(Qhi, Qlo, Khi, Klo, Vthi, Vtlo, Oacc, ML, N, H, pos0, k0, slab, nvalid, k0 == 0 ? 1 : 0, scale);
+        mla_exph_attn_kernel<<<dim3((N + 16 * kWarps - 1) >> 6, H), 32 * kWarps, kAttnSmem, s>>>(Qhi, Qlo, Khi, Klo, Vthi, Vtlo, Oacc, ML, N, H, pos0, k0, slab, nvalid, k0 == 0 ? 1 : 0, scale);
         check_cuda(cudaGetLastError(), "mla_exph_attn_kernel launch");
     }
     mla_exph_final_kernel<<<dim3(N, H), 32, 0, s>>>(Oacc, ML, gate, out, H);

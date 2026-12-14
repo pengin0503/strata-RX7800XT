@@ -93,6 +93,15 @@ export const NO_PARKED: string[] = [];
 export const NO_QUOTES: Quote[] = [];
 
 const MAX_TRACKED_ENTRIES = 200;
+const MD_TABLE_SEP_RE = /^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$/;
+const EDGE_PIPE_RE = /^\s*\|\s*|\s*\|\s*$/g;
+const INNER_PIPE_RE = /\s*\|\s*/g;
+const MULTI_SPACE_RE = /\s+/g;
+const CODE_FENCE_RE = /```([^\r\n`]*)\r?\n([\s\S]*?)```/g;
+const WHITESPACE_SPLIT_RE = /\s+/;
+const HTML_EXT_RE = /^html?$/i;
+const MD_EXT_RE = /^(md|mdx|markdown)$/i;
+const TRAILING_SLASH_RE = /[\\/]+$/;
 
 export function pruneMap<K, V>(map: Map<K, V>, max = MAX_TRACKED_ENTRIES): void {
   while (map.size > max) {
@@ -138,13 +147,18 @@ export function getSavedDraftRaw(key: string): string | null {
   }
 }
 
+function flushDraftToStorage(key: string, value: string): void {
+  writeSavedDraft(key, value);
+  try { syncDraftToResume(key, value); } catch { }
+}
+
 export function cleanQuotePreview(raw: string): string {
   return (raw ?? '')
     .split('\n')
-    .filter(line => !/^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$/.test(line))
-    .map(line => line.replace(/^\s*\|\s*|\s*\|\s*$/g, '').replace(/\s*\|\s*/g, ' · '))
+    .filter(line => !MD_TABLE_SEP_RE.test(line))
+    .map(line => line.replace(EDGE_PIPE_RE, '').replace(INNER_PIPE_RE, ' · '))
     .join(' ')
-    .replace(/\s+/g, ' ')
+    .replace(MULTI_SPACE_RE, ' ')
     .trim();
 }
 
@@ -221,29 +235,31 @@ export function readSelectionPopup(
   };
 }
 
-export function computePromptOffset(el: HTMLElement | null): 'up' | 'down' | null {
+function getLastPromptMetrics(el: HTMLElement | null): { vr: DOMRect; mr: DOMRect; topPad: number } | null {
   if (!el || !el.isConnected) return null;
   const prompts = el.querySelectorAll('.st-msg--user');
   const last = prompts.item(prompts.length - 1);
   if (!last) return null;
-  const vr = el.getBoundingClientRect();
-  const mr = last.getBoundingClientRect();
-  const topPad = parseFloat(getComputedStyle(el).paddingTop) || 0;
+  return {
+    vr: el.getBoundingClientRect(),
+    mr: last.getBoundingClientRect(),
+    topPad: parseFloat(getComputedStyle(el).paddingTop) || 0,
+  };
+}
+
+export function computePromptOffset(el: HTMLElement | null): 'up' | 'down' | null {
+  const m = getLastPromptMetrics(el);
+  if (!m || !el) return null;
   const botClearance = parseFloat(el.closest<HTMLElement>('.chatcol')?.style.getPropertyValue('--st-composer-clearance') ?? '') || 24;
-  if (mr.bottom < vr.top + topPad + 20) return 'up';
-  if (mr.top > vr.bottom - botClearance) return 'down';
+  if (m.mr.bottom < m.vr.top + m.topPad + 20) return 'up';
+  if (m.mr.top > m.vr.bottom - botClearance) return 'down';
   return null;
 }
 
 export function scrollElementToLastPrompt(el: HTMLElement | null): void {
-  if (!el || !el.isConnected) return;
-  const prompts = el.querySelectorAll('.st-msg--user');
-  const last = prompts.item(prompts.length - 1);
-  if (!last) return;
-  const vr = el.getBoundingClientRect();
-  const mr = last.getBoundingClientRect();
-  const topPad = parseFloat(getComputedStyle(el).paddingTop) || 0;
-  const nextTop = Math.max(0, el.scrollTop + (mr.top - vr.top) - topPad - 16);
+  const m = getLastPromptMetrics(el);
+  if (!m || !el) return;
+  const nextTop = Math.max(0, el.scrollTop + (m.mr.top - m.vr.top) - m.topPad - 16);
   if (!Number.isFinite(nextTop)) return;
   if (typeof el.scrollTo === 'function') el.scrollTo({ top: nextTop, behavior: scrollBehavior() });
   else el.scrollTop = nextTop;
@@ -267,11 +283,18 @@ export function restoreSessionScroll(
 
 export function collectSessionPreviews(session: Session | null): PreviewArtifact[] {
   const msgs = Array.isArray(session?.messages) ? session.messages : [];
-  const raw = [
-    ...msgs.flatMap(m => m.artifacts ?? []),
-    ...msgs.flatMap(m => (m.role === 'assistant' && !m.streaming && typeof m.content === 'string' && m.content ? allCodePreviews(m.id, m.content) : [])),
-  ];
-  return [...new Map(raw.map(a => [a.id, a])).values()];
+  const byId = new Map<string, PreviewArtifact>();
+  for (const m of msgs) {
+    if (m.artifacts) {
+      for (const a of m.artifacts) byId.set(a.id, a);
+    }
+  }
+  for (const m of msgs) {
+    if (m.role === 'assistant' && !m.streaming && typeof m.content === 'string' && m.content) {
+      for (const a of allCodePreviews(m.id, m.content)) byId.set(a.id, a);
+    }
+  }
+  return [...byId.values()];
 }
 
 export function computeExtraPreviewTabs(
@@ -282,11 +305,20 @@ export function computeExtraPreviewTabs(
   planTabId: string,
 ) {
   const msgs = Array.isArray(session?.messages) ? session.messages : [];
-  const closed = session?.closedPreviews ?? [];
+  const closedSet = new Set(session?.closedPreviews ?? []);
   const allTimeSkipRuns = session?.timeSkips ?? [];
-  const timeSkipRuns = allTimeSkipRuns.filter(
-    run => msgs.some(m => m.timeSkipId === run.id && m.role === 'assistant') && (!run.job || (run.job.files?.length ?? 0) > 0),
-  );
+  let timeSkipRuns: TimeSkipRun[];
+  if (allTimeSkipRuns.length) {
+    const assistantRunIds = new Set<string>();
+    for (const m of msgs) {
+      if (m.role === 'assistant' && m.timeSkipId) assistantRunIds.add(m.timeSkipId);
+    }
+    timeSkipRuns = allTimeSkipRuns.filter(
+      run => assistantRunIds.has(run.id) && (!run.job || (run.job.files?.length ?? 0) > 0),
+    );
+  } else {
+    timeSkipRuns = [];
+  }
   const runTabs: PreviewTab[] = timeSkipRuns
     .map((run, i) => ({
       id: timeSkipTabId(run.id),
@@ -294,8 +326,8 @@ export function computeExtraPreviewTabs(
       icon: 'branch' as const,
       controls: 'time-skip-content',
     }))
-    .filter(tab => !closed.includes(tab.id));
-  const planTab: PreviewTab[] = plan && plan.state !== 'rejected' && !closed.includes(planTabId)
+    .filter(tab => !closedSet.has(tab.id));
+  const planTab: PreviewTab[] = plan && plan.state !== 'rejected' && !closedSet.has(planTabId)
     ? [{ id: planTabId, title: 'Plan', icon: 'check' as const, controls: 'plan-content' }]
     : [];
   const browserTab: PreviewTab[] = browserView?.active
@@ -328,13 +360,13 @@ export function resolveInlineFileFallback(
   if (!messageText) return null;
   const ext = (fileName.split('.').pop() ?? '').toLowerCase();
   const fences: { lang: string; code: string }[] = [];
-  for (const match of messageText.matchAll(/```([^\r\n`]*)\r?\n([\s\S]*?)```/g)) {
-    fences.push({ lang: match[1].trim().split(/\s+/)[0]?.toLowerCase() ?? '', code: match[2] });
+  for (const match of messageText.matchAll(CODE_FENCE_RE)) {
+    fences.push({ lang: match[1].trim().split(WHITESPACE_SPLIT_RE)[0]?.toLowerCase() ?? '', code: match[2] });
   }
   const wanted = FENCE_LANG_MAP[ext] ?? (ext ? [ext] : []);
   const hit = fences.find(f => wanted.includes(f.lang)) ?? (fences.length === 1 ? fences[0] : undefined);
   if (!hit) return null;
-  const kind = /^html?$/i.test(ext) ? 'website' : /^(md|mdx|markdown)$/i.test(ext) ? 'markdown' : 'code';
+  const kind = HTML_EXT_RE.test(ext) ? 'website' : MD_EXT_RE.test(ext) ? 'markdown' : 'code';
   return { id: `inline:${sid ?? 'chat'}:${filePath}`, kind, title: fileName, content: hit.code, at: Date.now() };
 }
 
@@ -360,7 +392,7 @@ export function openInlineFileForSession(
 
 export function openInlineFolderForSession(sid: string | undefined, filePath: string, dirPath: string): void {
   if (!sid) return;
-  const cleanDir = dirPath.replace(/[\\/]+$/, '');
+  const cleanDir = dirPath.replace(TRAILING_SLASH_RE, '');
   void fileAction
     .open(sid, filePath, 'folder')
     .catch(() => (cleanDir ? fileAction.open(sid, cleanDir, 'app') : Promise.reject(new Error('No folder'))))
@@ -438,31 +470,33 @@ function safeRevokeObjectUrl(url: string): void {
 }
 
 export function useBlobUrls() {
-  const localUrls = useRef<string[]>([]);
+  const localUrls = useRef<Set<string>>(new Set());
   const revokeAll = useCallback(() => {
     for (const url of localUrls.current) safeRevokeObjectUrl(url);
-    localUrls.current = [];
+    localUrls.current.clear();
   }, []);
   const revokeUrl = useCallback((url: string | undefined) => {
     if (!url?.startsWith('blob:')) return;
     safeRevokeObjectUrl(url);
-    localUrls.current = localUrls.current.filter(u => u !== url);
+    localUrls.current.delete(url);
   }, []);
   const trackUrl = useCallback((url: string | undefined) => {
-    if (!url?.startsWith('blob:') || localUrls.current.includes(url)) return;
-    localUrls.current.push(url);
-    while (localUrls.current.length > MAX_TRACKED_ENTRIES) {
-      const oldest = localUrls.current.shift();
-      if (oldest) safeRevokeObjectUrl(oldest);
+    if (!url?.startsWith('blob:') || localUrls.current.has(url)) return;
+    localUrls.current.add(url);
+    while (localUrls.current.size > MAX_TRACKED_ENTRIES) {
+      const oldest = localUrls.current.values().next().value;
+      if (!oldest) break;
+      localUrls.current.delete(oldest);
+      safeRevokeObjectUrl(oldest);
     }
   }, []);
   const retainOnly = useCallback((keep: ReadonlySet<string>) => {
-    const next: string[] = [];
     for (const url of localUrls.current) {
-      if (keep.has(url)) next.push(url);
-      else safeRevokeObjectUrl(url);
+      if (!keep.has(url)) {
+        safeRevokeObjectUrl(url);
+        localUrls.current.delete(url);
+      }
     }
-    localUrls.current = next;
   }, []);
   useEffect(() => revokeAll, [revokeAll]);
   return { revokeUrl, trackUrl, retainOnly, revokeAll };
@@ -471,14 +505,15 @@ export function useBlobUrls() {
 export function useFocusFrame() {
   const frameRef = useRef(0);
   const schedule = useCallback((fn: () => void) => {
-    if (frameRef.current) cancelAnimationFrame(frameRef.current);
+    if (typeof requestAnimationFrame !== 'function') { fn(); return; }
+    if (frameRef.current && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frameRef.current);
     frameRef.current = requestAnimationFrame(() => {
       frameRef.current = 0;
       fn();
     });
   }, []);
   useEffect(() => () => {
-    if (frameRef.current) {
+    if (frameRef.current && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(frameRef.current);
       frameRef.current = 0;
     }
@@ -513,7 +548,8 @@ export function useComposerDraft(
       el.style.maxHeight = `${cap}px`;
       return;
     }
-    if (resizeFrame.current) cancelAnimationFrame(resizeFrame.current);
+    if (typeof requestAnimationFrame !== 'function') return;
+    if (resizeFrame.current && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(resizeFrame.current);
     resizeFrame.current = requestAnimationFrame(() => {
       resizeFrame.current = 0;
       const target = textareaRef.current;
@@ -539,12 +575,11 @@ export function useComposerDraft(
         clearTimeout(persistTimer.current);
         persistTimer.current = null;
         if (pendingDraftRef.current) {
-          writeSavedDraft(pendingDraftRef.current.key, pendingDraftRef.current.value);
-          try { syncDraftToResume(pendingDraftRef.current.key, pendingDraftRef.current.value); } catch { }
+          flushDraftToStorage(pendingDraftRef.current.key, pendingDraftRef.current.value);
           pendingDraftRef.current = null;
         }
       }
-      if (resizeFrame.current) {
+      if (resizeFrame.current && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(resizeFrame.current);
         resizeFrame.current = 0;
       }
@@ -560,16 +595,14 @@ export function useComposerDraft(
     if (persistTimer.current) { clearTimeout(persistTimer.current); persistTimer.current = null; }
     if (immediate) {
       pendingDraftRef.current = null;
-      writeSavedDraft(draftKey, value);
-      try { syncDraftToResume(draftKey, value); } catch { }
+      flushDraftToStorage(draftKey, value);
       return;
     }
     pendingDraftRef.current = { key: draftKey, value };
     persistTimer.current = setTimeout(() => {
       persistTimer.current = null;
       pendingDraftRef.current = null;
-      writeSavedDraft(draftKey, value);
-      try { syncDraftToResume(draftKey, value); } catch { }
+      flushDraftToStorage(draftKey, value);
     }, 250);
   }, [draftKey]);
 
@@ -673,14 +706,21 @@ export function useFocusModeNav(
       }
       if (!e.altKey || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
       e.preventDefault();
-      const turns = [...el.querySelectorAll<HTMLElement>('.st-msg--user')];
+      const turns = el.querySelectorAll<HTMLElement>('.st-msg--user');
       if (!turns.length) return;
       const top = el.scrollTop;
       const TURN_OFFSET = 16;
       const seen = TURN_OFFSET + 24;
-      const next = e.key === 'ArrowDown'
-        ? turns.find(t => t.offsetTop > top + seen)
-        : [...turns].reverse().find(t => t.offsetTop < top - seen);
+      let next: HTMLElement | undefined;
+      if (e.key === 'ArrowDown') {
+        for (let i = 0; i < turns.length; i++) {
+          if (turns[i].offsetTop > top + seen) { next = turns[i]; break; }
+        }
+      } else {
+        for (let i = turns.length - 1; i >= 0; i--) {
+          if (turns[i].offsetTop < top - seen) { next = turns[i]; break; }
+        }
+      }
       if (next) {
         pinned.current = false;
         el.scrollTo({ top: Math.max(0, next.offsetTop - TURN_OFFSET), behavior: scrollBehavior() });

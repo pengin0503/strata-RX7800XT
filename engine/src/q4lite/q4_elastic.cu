@@ -41,35 +41,21 @@ constexpr size_t kStage = 64ull << 20;
 constexpr int kRescueSlots = 48;
 
 uint64_t elastic_safe_cap_mib() {
-    static const uint64_t cap = []() -> uint64_t {
-        const char* cap_env = nullptr;
+    const char* cap_env = nullptr;
 #if !defined(__HIP_PLATFORM_AMD__)
-        cap_env = std::getenv("STRATA_CUDA_SAFE_CAP_MIB");
+    cap_env = std::getenv("STRATA_CUDA_SAFE_CAP_MIB");
 #endif
-        if (cap_env == nullptr || cap_env[0] == '\0') cap_env = std::getenv("STRATA_HIP_SAFE_CAP_MIB");
-        if (cap_env == nullptr || cap_env[0] == '\0') cap_env = std::getenv("STRATA_SAFE_HIP_CAP_MIB");
-        if (cap_env == nullptr || cap_env[0] == '\0') return 0ull;
-        char* endp = nullptr;
-        const unsigned long long v = std::strtoull(cap_env, &endp, 10);
-        return (endp != cap_env && *endp == '\0' && v > 0) ? static_cast<uint64_t>(v) : 0ull;
-    }();
-    return cap;
+    if (cap_env == nullptr || cap_env[0] == '\0') cap_env = std::getenv("STRATA_HIP_SAFE_CAP_MIB");
+    if (cap_env == nullptr || cap_env[0] == '\0') cap_env = std::getenv("STRATA_SAFE_HIP_CAP_MIB");
+    if (cap_env == nullptr || cap_env[0] == '\0') return 0ull;
+    char* endp = nullptr;
+    const unsigned long long v = std::strtoull(cap_env, &endp, 10);
+    return (endp != cap_env && *endp == '\0' && v > 0) ? static_cast<uint64_t>(v) : 0ull;
 }
 
-bool elastic_rescue_ring_enabled() {
-    static const bool on = env_is_one("STRATA_Q4_RESCUE_RING");
-    return on;
-}
-
-bool elastic_immutable_mirror_enabled() {
-    static const bool on = env_is_one("STRATA_Q4_IMMUTABLE_MIRROR");
-    return on;
-}
-
-bool elastic_strict_zero_ssd() {
-    static const bool on = env_is_one("STRATA_STRICT_ZERO_SSD");
-    return on;
-}
+bool elastic_rescue_ring_enabled() { return env_is_one("STRATA_Q4_RESCUE_RING"); }
+bool elastic_immutable_mirror_enabled() { return env_is_one("STRATA_Q4_IMMUTABLE_MIRROR"); }
+bool elastic_strict_zero_ssd() { return env_is_one("STRATA_STRICT_ZERO_SSD"); }
 
 uint64_t elastic_avail_vram(size_t freeb, size_t totalb, uint64_t floor_bytes, uint64_t vram_cap_bytes,
                             uint64_t expert_total, uint64_t rescue_reserve, uint64_t* cap_mib_out = nullptr) {
@@ -331,7 +317,7 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
             model.min_code = std::min({model.min_code, d.gu_code, d.dn_code});
             model.has_code[d.gu_code & 15] = model.has_code[d.dn_code & 15] = true;
         }
-    const uint64_t slab_align = (max_body + 4095) / 4096 * 4096;
+    const uint64_t slab_align = (max_body + 4095ull) & ~4095ull;
     const bool rescue_req = elastic_rescue_ring_enabled();
     const uint64_t rescue_reserve = rescue_req ? static_cast<uint64_t>(kRescueSlots) * slab_align : 0ull;
     // ---- the pool layout: the slabs packed in HOT ORDER (opt.order, hottest first; id order when empty), the same offsets in the card range and in the pinned
@@ -813,11 +799,12 @@ bool ElasticExperts::stage(int il, int n_pairs, const int* d_ridx, cudaStream_t 
         for (uint32_t k : I.rescue_miss) {
             int slot = -1;
             for (int t = 0; t < I.rescue_slots; ++t) {
-                const int c = (I.rescue_hand + t) % I.rescue_slots;
+                int c = I.rescue_hand + t;
+                if (c >= I.rescue_slots) c -= I.rescue_slots;
                 if (I.rescue_stamp[static_cast<size_t>(c)] != I.rescue_tick) { slot = c; break; }
             }
             if (slot < 0) break;
-            I.rescue_hand = (slot + 1) % I.rescue_slots;
+            I.rescue_hand = (slot + 1 == I.rescue_slots) ? 0 : (slot + 1);
             const int32_t old = I.rescue_owner[static_cast<size_t>(slot)];
             if (old >= 0) {
                 const size_t oz = static_cast<size_t>(old);
@@ -865,11 +852,12 @@ bool ElasticExperts::stage(int il, int n_pairs, const int* d_ridx, cudaStream_t 
     for (uint32_t k : I.ssd_miss) {
         int slot = -1;
         for (int t = 0; t < I.slots; ++t) {
-            const int c = (I.hand + t) % I.slots;
+            int c = I.hand + t;
+            if (c >= I.slots) c -= I.slots;
             if (I.slot_stamp[static_cast<size_t>(c)] != I.tick) { slot = c; break; }
         }
         if (slot < 0) { err = "SSD tier: more experts selected by one layer than ring slots"; return false; }
-        I.hand = (slot + 1) % I.slots;
+        I.hand = (slot + 1 == I.slots) ? 0 : (slot + 1);
         const int32_t old = I.slot_owner[static_cast<size_t>(slot)];
         if (old >= 0) { I.slot_of[static_cast<size_t>(old)] = -1; I.h_tab[static_cast<size_t>(old)] = nullptr; I.ssd_changed.push_back(static_cast<uint32_t>(old)); }
         I.slot_owner[static_cast<size_t>(slot)] = static_cast<int32_t>(k);

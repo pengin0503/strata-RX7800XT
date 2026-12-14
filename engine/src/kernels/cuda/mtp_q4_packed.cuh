@@ -152,8 +152,8 @@ struct PackedArgRow {
 
 __device__ __forceinline__ void packed_arg_combine(float& bv, int32_t& bi, float& bs,
                                                    float ov, int32_t oi, float os, int32_t none) {
-    if (oi >= none) return;
-    if (bi >= none) {
+    if (oi >= none || isnan(ov)) return;
+    if (bi >= none || isnan(bv)) {
         bv = ov;
         bi = oi;
         bs = os;

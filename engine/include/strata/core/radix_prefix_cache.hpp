@@ -195,26 +195,33 @@ public:
         const std::size_t rem = tokens.size() - pos;
         if (!can_ever_fit(rem, tier)) return fail_with_rollback();
 
-        const std::unordered_set<NodeId> protected_path = collect_ancestor_set(curr_id);
+        // Lazily compute protected ancestor set only when eviction is actually needed.
+        std::unordered_set<NodeId> protected_path;
+        bool protected_ready = false;
+        auto get_protected = [&]() -> const std::unordered_set<NodeId>* {
+            if (!protected_ready) {
+                protected_path = collect_ancestor_set(curr_id);
+                protected_ready = true;
+            }
+            return &protected_path;
+        };
 
         CacheTier actual_tier = tier;
         if (tier == CacheTier::Vram) {
             bool vram_ready = false;
             if (rem <= config_.vram_block_capacity) {
-                const std::size_t headroom = config_.vram_block_capacity - vram_used_blocks_;
-                if (rem > headroom) (void)evict_vram_to_ram_internal(rem - headroom, &protected_path);
-                vram_ready = (vram_used_blocks_ <= config_.vram_block_capacity &&
-                              rem <= (config_.vram_block_capacity - vram_used_blocks_));
+                const std::size_t headroom = sat_sub(config_.vram_block_capacity, vram_used_blocks_);
+                if (rem > headroom) (void)evict_vram_to_ram_internal(rem - headroom, get_protected());
+                vram_ready = (rem <= sat_sub(config_.vram_block_capacity, vram_used_blocks_));
             }
             if (!vram_ready) actual_tier = CacheTier::PinnedRam;
         }
 
         if (actual_tier == CacheTier::PinnedRam) {
             if (rem > config_.ram_block_capacity) return fail_with_rollback();
-            const std::size_t headroom = config_.ram_block_capacity - ram_used_blocks_;
-            if (rem > headroom) (void)evict_ram_internal(rem - headroom, &protected_path);
-            if (ram_used_blocks_ > config_.ram_block_capacity ||
-                rem > (config_.ram_block_capacity - ram_used_blocks_)) {
+            const std::size_t headroom = sat_sub(config_.ram_block_capacity, ram_used_blocks_);
+            if (rem > headroom) (void)evict_ram_internal(rem - headroom, get_protected());
+            if (rem > sat_sub(config_.ram_block_capacity, ram_used_blocks_)) {
                 return fail_with_rollback();
             }
         }
@@ -387,8 +394,10 @@ public:
 
         std::vector<NodeId> path;
         for (NodeId cur = node_id; cur != kRootNodeId && cur != kInvalidNodeId;) {
+            auto it = nodes_.find(cur);
+            if (it == nodes_.end()) return res;
             path.push_back(cur);
-            cur = nodes_.at(cur).parent;
+            cur = it->second.parent;
         }
         std::reverse(path.begin(), path.end());
 
@@ -405,13 +414,12 @@ public:
         const std::size_t blocks_needed = static_cast<std::size_t>(blocks_needed_u64);
         if (blocks_needed > config_.vram_block_capacity) return res;
 
-        const std::unordered_set<NodeId> protected_path(path.begin(), path.end());
-        const std::size_t headroom = config_.vram_block_capacity - vram_used_blocks_;
+        const std::size_t headroom = sat_sub(config_.vram_block_capacity, vram_used_blocks_);
         if (blocks_needed > headroom) {
+            const std::unordered_set<NodeId> protected_path(path.begin(), path.end());
             res.evicted_vram_blocks = evict_vram_to_ram_internal(blocks_needed - headroom, &protected_path);
         }
-        if (vram_used_blocks_ > config_.vram_block_capacity ||
-            blocks_needed > (config_.vram_block_capacity - vram_used_blocks_)) {
+        if (blocks_needed > sat_sub(config_.vram_block_capacity, vram_used_blocks_)) {
             return res;
         }
 
@@ -442,6 +450,10 @@ private:
         std::uint64_t last_access_tick = 0u;
         std::map<TokenId, NodeId> children;
     };
+
+    [[nodiscard]] static constexpr std::size_t sat_sub(std::size_t a, std::size_t b) noexcept {
+        return (a > b) ? (a - b) : 0u;
+    }
 
     void init_root() {
         Node root{};
@@ -525,7 +537,7 @@ private:
         Node& mid = mid_it->second;
         Node& child = child_it->second;
         if (mid.self_pin_count != 0u || mid.children.size() != 1u ||
-            child.parent != mid_id || mid.tier != child.tier) return;
+            child.parent != mid_id || mid.tier != child.tier || mid.edge_tokens.empty()) return;
         auto parent_it = nodes_.find(mid.parent);
         if (parent_it == nodes_.end()) return;
 
@@ -550,37 +562,52 @@ private:
         return false;
     }
 
+    template <typename EligiblePred>
+    [[nodiscard]] NodeId select_lru_victim(EligiblePred&& eligible) const noexcept {
+        NodeId victim_id = kInvalidNodeId;
+        std::uint64_t best_tick = (std::numeric_limits<std::uint64_t>::max)();
+        for (const auto& kv : nodes_) {
+            const Node& n = kv.second;
+            if (!eligible(n)) continue;
+            if (victim_id == kInvalidNodeId || n.last_access_tick < best_tick ||
+                (n.last_access_tick == best_tick && n.id < victim_id)) {
+                victim_id = n.id;
+                best_tick = n.last_access_tick;
+            }
+        }
+        return victim_id;
+    }
+
+    void detach_and_erase_leaf(NodeId victim_id) {
+        auto vit = nodes_.find(victim_id);
+        if (vit == nodes_.end()) return;
+        auto pit = nodes_.find(vit->second.parent);
+        if (pit != nodes_.end() && !vit->second.edge_tokens.empty()) {
+            pit->second.children.erase(vit->second.edge_tokens.front());
+        }
+        nodes_.erase(vit);
+    }
+
     std::size_t evict_vram_to_ram_internal(
         std::size_t needed_blocks, const std::unordered_set<NodeId>* protected_nodes) {
         if (needed_blocks == 0u || vram_used_blocks_ == 0u) return 0u;
         std::size_t freed = 0u;
         std::unordered_set<NodeId> skipped_victims;
         while (freed < needed_blocks && vram_used_blocks_ > 0u) {
-            NodeId victim_id = kInvalidNodeId;
-            std::uint64_t best_tick = (std::numeric_limits<std::uint64_t>::max)();
-            for (const auto& kv : nodes_) {
-                const Node& n = kv.second;
-                if (n.id == kRootNodeId || n.tier != CacheTier::Vram || n.subtree_pin_count > 0u ||
-                    (protected_nodes != nullptr && protected_nodes->count(n.id) > 0u) ||
-                    skipped_victims.count(n.id) > 0u || has_vram_child(n)) {
-                    continue;
-                }
-                if (victim_id == kInvalidNodeId || n.last_access_tick < best_tick ||
-                    (n.last_access_tick == best_tick && n.id < victim_id)) {
-                    victim_id = n.id;
-                    best_tick = n.last_access_tick;
-                }
-            }
+            const NodeId victim_id = select_lru_victim([&](const Node& n) noexcept {
+                return n.id != kRootNodeId && n.tier == CacheTier::Vram && n.subtree_pin_count == 0u &&
+                       (protected_nodes == nullptr || protected_nodes->count(n.id) == 0u) &&
+                       skipped_victims.count(n.id) == 0u && !has_vram_child(n);
+            });
             if (victim_id == kInvalidNodeId) break;
 
             auto& victim = nodes_.at(victim_id);
             const std::size_t nb = victim.kv_blocks.size();
             bool can_demote_to_ram = false;
             if (nb <= config_.ram_block_capacity) {
-                const std::size_t ram_headroom = config_.ram_block_capacity - ram_used_blocks_;
+                const std::size_t ram_headroom = sat_sub(config_.ram_block_capacity, ram_used_blocks_);
                 if (nb > ram_headroom) (void)evict_ram_internal(nb - ram_headroom, protected_nodes);
-                can_demote_to_ram = (ram_used_blocks_ <= config_.ram_block_capacity &&
-                                     nb <= (config_.ram_block_capacity - ram_used_blocks_));
+                can_demote_to_ram = (nb <= sat_sub(config_.ram_block_capacity, ram_used_blocks_));
             }
             if (can_demote_to_ram) {
                 victim.tier = CacheTier::PinnedRam;
@@ -593,11 +620,10 @@ private:
                     skipped_victims.insert(victim_id);
                     continue;
                 }
-                nodes_.at(victim.parent).children.erase(victim.edge_tokens.front());
                 vram_used_blocks_ -= nb;
                 telemetry_.evictions_dropped += nb;
                 freed += nb;
-                nodes_.erase(victim_id);
+                detach_and_erase_leaf(victim_id);
             }
         }
         return freed;
@@ -608,29 +634,17 @@ private:
         if (needed_blocks == 0u || ram_used_blocks_ == 0u) return 0u;
         std::size_t freed = 0u;
         while (freed < needed_blocks && ram_used_blocks_ > 0u) {
-            NodeId victim_id = kInvalidNodeId;
-            std::uint64_t best_tick = (std::numeric_limits<std::uint64_t>::max)();
-            for (const auto& kv : nodes_) {
-                const Node& n = kv.second;
-                if (n.id == kRootNodeId || n.tier != CacheTier::PinnedRam || n.subtree_pin_count > 0u ||
-                    !n.children.empty() || (protected_nodes != nullptr && protected_nodes->count(n.id) > 0u)) {
-                    continue;
-                }
-                if (victim_id == kInvalidNodeId || n.last_access_tick < best_tick ||
-                    (n.last_access_tick == best_tick && n.id < victim_id)) {
-                    victim_id = n.id;
-                    best_tick = n.last_access_tick;
-                }
-            }
+            const NodeId victim_id = select_lru_victim([&](const Node& n) noexcept {
+                return n.id != kRootNodeId && n.tier == CacheTier::PinnedRam && n.subtree_pin_count == 0u &&
+                       n.children.empty() && (protected_nodes == nullptr || protected_nodes->count(n.id) == 0u);
+            });
             if (victim_id == kInvalidNodeId) break;
 
-            const auto& victim = nodes_.at(victim_id);
-            const std::size_t nb = victim.kv_blocks.size();
-            nodes_.at(victim.parent).children.erase(victim.edge_tokens.front());
+            const std::size_t nb = nodes_.at(victim_id).kv_blocks.size();
             ram_used_blocks_ -= nb;
             telemetry_.evictions_dropped += nb;
             freed += nb;
-            nodes_.erase(victim_id);
+            detach_and_erase_leaf(victim_id);
         }
         return freed;
     }

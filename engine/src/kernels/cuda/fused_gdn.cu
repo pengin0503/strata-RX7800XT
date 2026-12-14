@@ -164,11 +164,10 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(S, 4) gdn_conv_l2_kernel(float* __restr
     h[c] = y;
 }
 
-__global__ void STRATA_GDN_LAUNCH_BOUNDS(256, 2) gdn_ab_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
-                                                     const uint16_t* __restrict__ wb, const float* __restrict__ dt,
-                                                     const float* __restrict__ ssm_a, float* __restrict__ gate,
-                                                     float* __restrict__ beta, int n, int h_v) {
-    const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+__device__ __forceinline__ void gdn_ab_row_impl(int row, int lane, const float* __restrict__ x,
+                                                const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
+                                                const float* __restrict__ dt, const float* __restrict__ ssm_a,
+                                                float* __restrict__ gate, float* __restrict__ beta, int n, int h_v) {
     if (row >= 2 * h_v) return;
     const bool is_beta = row >= h_v;
     const int r = is_beta ? row - h_v : row;
@@ -194,34 +193,26 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(256, 2) gdn_ab_kernel(const float* __re
     }
 }
 
+__global__ void STRATA_GDN_LAUNCH_BOUNDS(256, 2) gdn_ab_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
+                                                     const uint16_t* __restrict__ wb, const float* __restrict__ dt,
+                                                     const float* __restrict__ ssm_a, float* __restrict__ gate,
+                                                     float* __restrict__ beta, int n, int h_v) {
+    gdn_ab_row_impl(blockIdx.x * 8 + (threadIdx.x >> 5), threadIdx.x & 31, x, wa, wb, dt, ssm_a, gate, beta, n, h_v);
+}
+
 // Opt-in STRATA_GDN_AB_SMALLBLK=1 (Delta-KLD=0): 1 Wave32 per block (64 blocks for Qwen4 hv=32) saturating all 60 CUs on gfx1101.
 __global__ void STRATA_GDN_LAUNCH_BOUNDS(32, 4) gdn_ab_smallblk_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
                                                                        const uint16_t* __restrict__ wb, const float* __restrict__ dt,
                                                                        const float* __restrict__ ssm_a, float* __restrict__ gate,
                                                                        float* __restrict__ beta, int n, int h_v) {
-    const int row = blockIdx.x, lane = threadIdx.x & 31;
-    if (row >= 2 * h_v) return;
-    const bool is_beta = row >= h_v;
-    const int r = is_beta ? row - h_v : row;
-    const uint4* w4 = reinterpret_cast<const uint4*>((is_beta ? wb : wa) + (size_t) r * n);
-    float acc = 0.0f;
-    for (int j = lane; j < n / 8; j += 32) {
-        const uint4 wv = __ldg(w4 + j);
-        const float4 xa = __ldg(reinterpret_cast<const float4*>(x + j * 8));
-        const float4 xb = __ldg(reinterpret_cast<const float4*>(x + j * 8 + 4));
-        acc = fmaf(__uint_as_float(wv.x << 16), xa.x, acc); acc = fmaf(__uint_as_float(wv.x & 0xffff0000u), xa.y, acc);
-        acc = fmaf(__uint_as_float(wv.y << 16), xa.z, acc); acc = fmaf(__uint_as_float(wv.y & 0xffff0000u), xa.w, acc);
-        acc = fmaf(__uint_as_float(wv.z << 16), xb.x, acc); acc = fmaf(__uint_as_float(wv.z & 0xffff0000u), xb.y, acc);
-        acc = fmaf(__uint_as_float(wv.w << 16), xb.z, acc); acc = fmaf(__uint_as_float(wv.w & 0xffff0000u), xb.w, acc);
-    }
-    acc = gdn_wave32_sum(acc);
-    if (lane != 0) return;
-    if (is_beta) {
-        beta[r] = 1.0f / (1.0f + __expf(-acc));
-    } else {
-        const float v = acc + dt[r];
-        const float sp = v > 20.0f ? v : (v < -88.0f ? 0.0f : log1pf(__expf(v)));
-        gate[r] = sp * ssm_a[r];
+    gdn_ab_row_impl(blockIdx.x, threadIdx.x & 31, x, wa, wb, dt, ssm_a, gate, beta, n, h_v);
+}
+
+inline void check_cuda(const char* tag) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "%s: %s\n", tag, cudaGetErrorString(e));
+        std::exit(1);
     }
 }
 
@@ -234,8 +225,7 @@ void fused_gdn_conv_l2(float* history, const float* qkv, const float* conv_w, fl
         std::exit(1);
     }
     gdn_conv_l2_kernel<<<(unsigned) (channels / S), S, 0, (cudaStream_t) stream>>>(history, qkv, conv_w, h, qk_heads, eps);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { std::fprintf(stderr, "fused_gdn_conv_l2: %s\n", cudaGetErrorString(e)); std::exit(1); }
+    check_cuda("fused_gdn_conv_l2");
 }
 
 void fused_gdn_ab(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
@@ -244,16 +234,14 @@ void fused_gdn_ab(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
         std::fprintf(stderr, "fused_gdn_ab: invalid arguments\n");
         std::exit(1);
     }
-    const bool ab_smallblk = env_eq1("STRATA_GDN_AB_SMALLBLK");
-    if (ab_smallblk) {
+    if (env_eq1("STRATA_GDN_AB_SMALLBLK")) {
         gdn_ab_smallblk_kernel<<<(unsigned) (2 * h_v), 32, 0, (cudaStream_t) stream>>>(x, w_alpha, w_beta, dt, ssm_a, gate,
                                                                                         beta, n_embd, h_v);
     } else {
         gdn_ab_kernel<<<(unsigned) ((2 * h_v + 7) / 8), 256, 0, (cudaStream_t) stream>>>(x, w_alpha, w_beta, dt, ssm_a, gate,
                                                                                          beta, n_embd, h_v);
     }
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { std::fprintf(stderr, "fused_gdn_ab: %s\n", cudaGetErrorString(e)); std::exit(1); }
+    check_cuda("fused_gdn_ab");
 }
 
 // Opt-in STRATA_GDN_STEP_SPLIT=1 (Wave M1-D1, Delta-KLD=0): 2 blocks/head (64 blocks for Qwen4 HV=32 -> 60-CU saturation on gfx1101)
@@ -311,10 +299,10 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(kSplitCols * RG, 2) gdn_step_split2_ker
 
 template <bool SILU>
 __global__ void STRATA_GDN_LAUNCH_BOUNDS(S, 4) gdn_step_out_norm_128_kernel(
-    const float* __restrict__ z, const float* __restrict__ gamma, float eps, float* __restrict__ y) {
+    const float* __restrict__ z, const float* __restrict__ gamma, float eps, float* __restrict__ y, int h_v) {
     __shared__ float wsum[S / 32];
-    const int head = blockIdx.x, col = threadIdx.x;
-    const size_t idx = (size_t) head * S + col;
+    const int head = blockIdx.x, t = blockIdx.y, col = threadIdx.x;
+    const size_t idx = ((size_t) t * h_v + head) * S + col;
     const float oc = y[idx];
     const float sq_part = gdn_wave32_sum(oc * oc);
     if ((col & 31) == 0) wsum[col >> 5] = sq_part;
@@ -503,14 +491,6 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(kSplitVec2Cols * RG, 2) gdn_step_split2
 }
 
 namespace {
-bool gdn_step_split_enabled() {
-    return env_eq1("STRATA_GDN_STEP_SPLIT");
-}
-
-bool gdn_state_vec2_enabled() {
-    return env_eq1("STRATA_GDN_STATE_VEC2");
-}
-
 template <bool SILU>
 void step_norm(float* state, const float* q, const float* k, const float* v, const float* gate, const float* beta,
                const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, void* stream) {
@@ -518,9 +498,8 @@ void step_norm(float* state, const float* q, const float* k, const float* v, con
         std::fprintf(stderr, "fused_gdn_step_norm: invalid arguments\n");
         std::exit(1);
     }
-    const bool step_split = gdn_step_split_enabled();
-    const bool state_vec2 = gdn_state_vec2_enabled();
-    const bool use_vec2 = state_vec2 &&
+    const bool step_split = env_eq1("STRATA_GDN_STEP_SPLIT");
+    const bool use_vec2 = env_eq1("STRATA_GDN_STATE_VEC2") &&
                           (((reinterpret_cast<std::uintptr_t>(state) | reinterpret_cast<std::uintptr_t>(v) |
                              reinterpret_cast<std::uintptr_t>(y)) & 7u) == 0u);
     if (step_split) {
@@ -531,7 +510,7 @@ void step_norm(float* state, const float* q, const float* k, const float* v, con
             gdn_step_split2_kernel<<<dim3((unsigned) h_v, 2u), dim3(kSplitCols, RG), 0, (cudaStream_t) stream>>>(
                 state, q, k, v, gate, beta, y, h_k, h_v);
         }
-        gdn_step_out_norm_128_kernel<SILU><<<(unsigned) h_v, S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y);
+        gdn_step_out_norm_128_kernel<SILU><<<dim3((unsigned) h_v, 1u), S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, h_v);
     } else if (use_vec2) {
         gdn_step_norm_vec2_kernel<SILU><<<(unsigned) h_v, dim3(kVec2Cols, RG), 0, (cudaStream_t) stream>>>(
             state, q, k, v, gate, beta, z, gamma, eps, y, h_k, h_v);
@@ -539,11 +518,7 @@ void step_norm(float* state, const float* q, const float* k, const float* v, con
         gdn_step_norm_kernel<SILU><<<(unsigned) h_v, dim3(S, RG), 0, (cudaStream_t) stream>>>(state, q, k, v, gate, beta,
                                                                                              z, gamma, eps, y, h_k, h_v);
     }
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "fused_gdn_step_norm: %s\n", cudaGetErrorString(e));
-        std::exit(1);
-    }
+    check_cuda("fused_gdn_step_norm");
 }
 }  // namespace
 
@@ -570,9 +545,7 @@ namespace {
 
 constexpr int kRx7800XtCUs = 60;
 
-bool gdn_vgpr_verify_enabled() noexcept {
-    return env_eq1("STRATA_GDN_VGPR_VERIFY");
-}
+
 
 // Choose column split factor in {1, 2, 4} (dynamic num_warps in {16, 8, 4} Wave32s/block) so gridDim.x * gridDim.y
 // saturates RX 7800 XT's 60 CUs while keeping each lane's state slice fixed at RPG = 32 VGPRs.
@@ -590,7 +563,7 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(COLS * RG, 2) gdn_vgpr_verify_multi_ker
     constexpr int kLdsStride = COLS + 1;  // odd stride (33, 65, or 129 dwords): gcd(kLdsStride, 32) == 1, 0 LDS bank conflicts
     static_assert((S % COLS) == 0, "COLS must divide S");
     static_assert((kLdsStride & 1) == 1, "kLdsStride must be odd for Wave32 bank-conflict-free LDS");
-    alignas(16) __shared__ float sk[S], sq[S];
+    alignas(16) __shared__ float sk[2][S], sq[2][S];
     __shared__ float red_kv[RG][kLdsStride];
     __shared__ float red_o[RG][kLdsStride];
     static_assert(sizeof(sk) + sizeof(sq) + sizeof(red_kv) + sizeof(red_o) <= kGfx1101MaxLdsBytes,
@@ -614,13 +587,23 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(COLS * RG, 2) gdn_vgpr_verify_multi_ker
     const size_t v_tok_stride = (size_t) h_v * S;
     const float inv_sqrt_s = rsqrtf((float) S);
 
-    for (int t = 0; t < n_tok; ++t) {
+    if (n_tok > 0) {
         if (tid < (S >> 2)) {
-            const size_t qk_base = (size_t) t * qk_tok_stride + (size_t) qh * S;
-            reinterpret_cast<float4*>(sk)[tid] = __ldg(reinterpret_cast<const float4*>(k + qk_base) + tid);
-            reinterpret_cast<float4*>(sq)[tid] = __ldg(reinterpret_cast<const float4*>(q + qk_base) + tid);
+            const size_t qk_base0 = (size_t) qh * S;
+            reinterpret_cast<float4*>(sk[0])[tid] = __ldg(reinterpret_cast<const float4*>(k + qk_base0) + tid);
+            reinterpret_cast<float4*>(sq[0])[tid] = __ldg(reinterpret_cast<const float4*>(q + qk_base0) + tid);
         }
         STRATA_HIP_LDS_BARRIER();
+    }
+
+#pragma unroll 1
+    for (int t = 0; t < n_tok; ++t) {
+        const int cur = t & 1, nxt = cur ^ 1;
+        if (t + 1 < n_tok && tid < (S >> 2)) {
+            const size_t qk_next = (size_t) (t + 1) * qk_tok_stride + (size_t) qh * S;
+            reinterpret_cast<float4*>(sk[nxt])[tid] = __ldg(reinterpret_cast<const float4*>(k + qk_next) + tid);
+            reinterpret_cast<float4*>(sq[nxt])[tid] = __ldg(reinterpret_cast<const float4*>(q + qk_next) + tid);
+        }
 
         // Mandatory FP32 log-decay and beta for Delta-KLD = 0.0.
         const size_t gb_off = (size_t) t * h_v + head;
@@ -630,7 +613,7 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(COLS * RG, 2) gdn_vgpr_verify_multi_ker
 
         float kv = 0.0f;
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[cur][rg * RPG + r], kv);
         red_kv[rg][lc] = kv;
         STRATA_HIP_LDS_BARRIER();
 
@@ -641,8 +624,8 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(COLS * RG, 2) gdn_vgpr_verify_multi_ker
         float o = 0.0f;
 #pragma unroll
         for (int r = 0; r < RPG; ++r) {
-            s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
-            o = fmaf(s[r], sq[rg * RPG + r], o);
+            s[r] = fmaf(g, s[r], sk[cur][rg * RPG + r] * delta);
+            o = fmaf(s[r], sq[cur][rg * RPG + r], o);
         }
         red_o[rg][lc] = o;
         STRATA_HIP_LDS_BARRIER();
@@ -650,7 +633,6 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(COLS * RG, 2) gdn_vgpr_verify_multi_ker
         if (rg == 0) {
             y[vy_off] = (red_o[0][lc] + red_o[1][lc] + red_o[2][lc] + red_o[3][lc]) * inv_sqrt_s;
         }
-        if (t + 1 < n_tok) STRATA_HIP_LDS_BARRIER();
     }
 
     // Write VGPR-resident state back to VRAM at most ONCE (or 0 times for ReplaySSM output-only verify).
@@ -660,65 +642,37 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(COLS * RG, 2) gdn_vgpr_verify_multi_ker
     }
 }
 
-template <bool SILU>
-__global__ void STRATA_GDN_LAUNCH_BOUNDS(S, 4) gdn_step_out_norm_128_multi_kernel(
-    const float* __restrict__ z, const float* __restrict__ gamma, float eps, float* __restrict__ y, int h_v) {
-    __shared__ float wsum[S / 32];
-    const int head = blockIdx.x, t = blockIdx.y, col = threadIdx.x;
-    const size_t idx = ((size_t) t * h_v + head) * S + col;
-    const float oc = y[idx];
-    const float sq_part = gdn_wave32_sum(oc * oc);
-    if ((col & 31) == 0) wsum[col >> 5] = sq_part;
-    STRATA_HIP_LDS_BARRIER();
-    const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
-    const float denom = fmaxf(ss / (float) S + eps, kGdnSubnormalFloor);
-    const float scale = isfinite(denom) ? rsqrtf(denom) : 0.0f;
-    const float zz = z[idx];
-    if constexpr (SILU) y[idx] = oc * scale * gamma[col] * (zz / (1.0f + __expf(-zz)));
-    else y[idx] = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
+template <bool WRITE_STATE>
+void launch_vgpr_verify_split(int split, float* state, const float* q, const float* k, const float* v,
+                              const float* gate, const float* beta, float* y, int h_k, int h_v, int n_tok,
+                              cudaStream_t cs) {
+    if (split == 4) {
+        gdn_vgpr_verify_multi_kernel<S / 4, WRITE_STATE><<<dim3((unsigned) h_v, 4u), dim3(S / 4, RG), 0, cs>>>(
+            state, q, k, v, gate, beta, y, h_k, h_v, n_tok);
+    } else if (split == 2) {
+        gdn_vgpr_verify_multi_kernel<S / 2, WRITE_STATE><<<dim3((unsigned) h_v, 2u), dim3(S / 2, RG), 0, cs>>>(
+            state, q, k, v, gate, beta, y, h_k, h_v, n_tok);
+    } else {
+        gdn_vgpr_verify_multi_kernel<S, WRITE_STATE><<<dim3((unsigned) h_v, 1u), dim3(S, RG), 0, cs>>>(
+            state, q, k, v, gate, beta, y, h_k, h_v, n_tok);
+    }
 }
 
 template <bool SILU>
 bool vgpr_verify_multi_impl(float* state, const float* q, const float* k, const float* v, const float* gate,
                             const float* beta, const float* z, const float* gamma, float eps, float* y,
                             int h_k, int h_v, int n_tok, bool write_state, void* stream) {
-    if (!gdn_vgpr_verify_enabled()) return false;
+    if (!env_eq1("STRATA_GDN_VGPR_VERIFY")) return false;
     if (!state || !q || !k || !v || !gate || !beta || !z || !gamma || !y ||
         h_k <= 0 || h_v <= 0 || (h_v % h_k) != 0 || n_tok < 2 || n_tok > kGdnReplayMaxSpecN) {
         return false;
     }
     const int split = gdn_vgpr_choose_split(h_v);
     cudaStream_t cs = (cudaStream_t) stream;
-    if (write_state) {
-        if (split == 4) {
-            gdn_vgpr_verify_multi_kernel<S / 4, true><<<dim3((unsigned) h_v, 4u), dim3(S / 4, RG), 0, cs>>>(
-                state, q, k, v, gate, beta, y, h_k, h_v, n_tok);
-        } else if (split == 2) {
-            gdn_vgpr_verify_multi_kernel<S / 2, true><<<dim3((unsigned) h_v, 2u), dim3(S / 2, RG), 0, cs>>>(
-                state, q, k, v, gate, beta, y, h_k, h_v, n_tok);
-        } else {
-            gdn_vgpr_verify_multi_kernel<S, true><<<dim3((unsigned) h_v, 1u), dim3(S, RG), 0, cs>>>(
-                state, q, k, v, gate, beta, y, h_k, h_v, n_tok);
-        }
-    } else {
-        if (split == 4) {
-            gdn_vgpr_verify_multi_kernel<S / 4, false><<<dim3((unsigned) h_v, 4u), dim3(S / 4, RG), 0, cs>>>(
-                state, q, k, v, gate, beta, y, h_k, h_v, n_tok);
-        } else if (split == 2) {
-            gdn_vgpr_verify_multi_kernel<S / 2, false><<<dim3((unsigned) h_v, 2u), dim3(S / 2, RG), 0, cs>>>(
-                state, q, k, v, gate, beta, y, h_k, h_v, n_tok);
-        } else {
-            gdn_vgpr_verify_multi_kernel<S, false><<<dim3((unsigned) h_v, 1u), dim3(S, RG), 0, cs>>>(
-                state, q, k, v, gate, beta, y, h_k, h_v, n_tok);
-        }
-    }
-    gdn_step_out_norm_128_multi_kernel<SILU><<<dim3((unsigned) h_v, (unsigned) n_tok), S, 0, cs>>>(
-        z, gamma, eps, y, h_v);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "fused_gdn_vgpr_verify_multi: %s\n", cudaGetErrorString(e));
-        std::exit(1);
-    }
+    if (write_state) launch_vgpr_verify_split<true>(split, state, q, k, v, gate, beta, y, h_k, h_v, n_tok, cs);
+    else launch_vgpr_verify_split<false>(split, state, q, k, v, gate, beta, y, h_k, h_v, n_tok, cs);
+    gdn_step_out_norm_128_kernel<SILU><<<dim3((unsigned) h_v, (unsigned) n_tok), S, 0, cs>>>(z, gamma, eps, y, h_v);
+    check_cuda("fused_gdn_vgpr_verify_multi");
     return true;
 }
 

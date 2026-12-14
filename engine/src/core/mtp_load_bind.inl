@@ -318,10 +318,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         }
         FILE* f = std::fopen((rt_dir + "/experts.bin").c_str(), "rb");
         if (f == nullptr) { err = "mtp: cannot open experts.bin"; return false; }
-        struct Closer {
-            FILE* f;
-            ~Closer() { if (f != nullptr) std::fclose(f); }
-        } closer{f};
+        FileCloser closer{f};
         if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the 512 experts do not fit in VRAM"; return false; }
 #if !defined(_WIN32)
 #if defined(POSIX_FADV_SEQUENTIAL)
@@ -438,9 +435,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             }
         } kv_guard;
         qsa_set_kv_hybrid(false);
-        const char* draft_kv_fp16_env = std::getenv("STRATA_DRAFT_KV_FP16");
-        const bool draft_kv_fp16 = (draft_kv_fp16_env != nullptr && draft_kv_fp16_env[0] == '1');
-        if (draft_kv_fp16) {
+        if (env_flag_1("STRATA_DRAFT_KV_FP16")) {
             qsa_set_kv_int8(false);  // Phase H opt-in: preserve 16-bit draft KV for higher acceptance (ΔKLD=0)
             qsa_set_kv_q4(false);
         } else if (kv_guard.hybrid) {
@@ -558,20 +553,24 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
 }
 
 namespace {
-// STRATA_MTP_FULL_HEAD=1 (a diagnostic): draft over the whole vocabulary (the main head itself) instead of
-// rt/draft_vocab.bin's subset - the reference head, to measure what the subset costs in acceptance
-bool full_head_env() {
-    const char* v = std::getenv("STRATA_MTP_FULL_HEAD");
-    const bool on = (v != nullptr && v[0] == '1');
-    return on;
+bool full_head_env() { return env_flag_1("STRATA_MTP_FULL_HEAD"); }
+#if defined(STRATA_USE_HIP) && defined(STRATA_MTP_Q4)
+bool mtp_q4_packed_eligible(int device, int64_t n_embd, int64_t n_ids, int64_t row_bytes, bool single_dev) {
+    const char* flag = std::getenv("STRATA_MTP_Q4_PACKED");
+    if (flag == nullptr || *flag == '\0') return false;
+    if (single_dev) {
+        if (std::strcmp(flag, "1") != 0) return false;
+        int ndev = 0;
+        if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev != 1) { (void) cudaGetLastError(); return false; }
+    }
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return strata::kernels::mtp_q4_packed::eligible(flag, prop.gcnArchName, prop.warpSize, n_embd, n_ids, row_bytes);
 }
+#endif
 }  // namespace
 
-bool MtpDrafter::top2_env() {
-    const char* v = std::getenv("STRATA_MTP_TOP2");
-    const bool on = (v != nullptr && v[0] == '1');
-    return on;
-}
+bool MtpDrafter::top2_env() { return env_flag_1("STRATA_MTP_TOP2"); }
 
 // STRATA_MTP_TOP2=1 (a diagnostic for tree drafts): draft j's runner-up under the draft layer, from the head logits
 // the step just wrote (row 0), on the host.  Slow; only for measuring what a second branch would have caught.
@@ -647,31 +646,20 @@ bool MtpDrafter::experts_reclaim(std::string& err) {
 
 uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const {
     uint64_t bytes = head_logits_ ? 0 : (uint64_t) max_t_ * (uint64_t) n_vocab * sizeof(float);
-    if (dhead_ == nullptr && owns_draft_head_ && !full_head_env()) {
-        if (FILE* f = std::fopen(vocab_file().c_str(), "rb")) {
-            std::fseek(f, 0, SEEK_END);
-            const long size = std::ftell(f);
-            std::fclose(f);
-            if (size >= 4 && size % 4 == 0) {
-                const int64_t n_ids = (int64_t) (size / 4);
-                int64_t row_cap = strata::core::mtp_draft_head_row_cap((int64_t) head_row_bytes,
-                                                                        g_ ? g_->n_embd : 0, q4_head_);
+    uint64_t vsize = 0;
+    if (dhead_ == nullptr && owns_draft_head_ && !full_head_env() &&
+        file_size_bytes(vocab_file(), vsize) && vsize >= 4 && vsize % 4 == 0) {
+        const int64_t n_ids = (int64_t) (vsize / 4);
+        if (n_ids > 0 && (n_vocab <= 0 || n_ids <= n_vocab)) {
+            int64_t row_cap = strata::core::mtp_draft_head_row_cap((int64_t) head_row_bytes,
+                                                                    g_ ? g_->n_embd : 0, q4_head_);
 #if defined(STRATA_USE_HIP) && defined(STRATA_MTP_Q4)
-                if (q4_head_ && g_ != nullptr && device_ >= 0) {
-                    const char* flag = std::getenv("STRATA_MTP_Q4_PACKED");
-                    int ndev = 0;
-                    cudaDeviceProp prop{};
-                    if (flag != nullptr && std::strcmp(flag, "1") == 0 &&
-                        cudaGetDeviceCount(&ndev) == cudaSuccess && ndev == 1 &&
-                        cudaGetDeviceProperties(&prop, device_) == cudaSuccess &&
-                        strata::kernels::mtp_q4_packed::eligible(flag, prop.gcnArchName, prop.warpSize,
-                                                                 g_->n_embd, n_ids, (int64_t) head_row_bytes)) {
-                        row_cap = strata::kernels::mtp_q4_packed::row_bytes;
-                    }
-                }
-#endif
-                bytes += (uint64_t) n_ids * (uint64_t) row_cap + (uint64_t) size;
+            if (q4_head_ && g_ != nullptr && device_ >= 0 &&
+                mtp_q4_packed_eligible(device_, g_->n_embd, n_ids, (int64_t) head_row_bytes, true)) {
+                row_cap = strata::kernels::mtp_q4_packed::row_bytes;
             }
+#endif
+            bytes += (uint64_t) n_ids * (uint64_t) row_cap + vsize;
         }
     }
     // coupled draft sampling (STRATA_SPEC_COUPLED=1 only): an upper bound - the id -> subset map, the penalty ring,
@@ -875,15 +863,9 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             // #5841: --mtp-q4 head/all rewrites the subset as Q4_0 rows in place; a head in IQ4_XS has the narrower row, so the buffer takes the wider one
             bool packed = false;
 #if defined(STRATA_USE_HIP) && defined(STRATA_MTP_Q4)
-            const char* flag = std::getenv("STRATA_MTP_Q4_PACKED");
-            // For an already-Q4_0 head the generic conversion can requantize
-            // the original codes. Do not silently replace that with a byte copy.
-            if (q4_head_ && flag && head->type() != GGML_Q4_0 && !head->is_split() && head->device() == device_) {
-                cudaDeviceProp prop{};
-                if (cudaGetDeviceProperties(&prop, device_) == cudaSuccess)
-                    packed = strata::kernels::mtp_q4_packed::eligible(flag, prop.gcnArchName, prop.warpSize,
-                                                                      g_->n_embd, n_dvocab_, row_bytes);
-                else (void) cudaGetLastError();
+            // For an already-Q4_0 head the generic conversion can requantize the original codes.
+            if (q4_head_ && head->type() != GGML_Q4_0 && !head->is_split() && head->device() == device_) {
+                packed = mtp_q4_packed_eligible(device_, g_->n_embd, n_dvocab_, row_bytes, false);
             }
 #endif
             const int64_t head_cap = packed ? strata::kernels::mtp_q4_packed::row_bytes

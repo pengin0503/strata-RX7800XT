@@ -8,6 +8,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -25,6 +26,8 @@ require = bench.require
 ASSETS = ("binary", "pack", "native", "ple", "profile", "mtp", "vocab")
 N = 40 * 256
 MAX_NEW = 256
+_SERVE_RESIDENT_RE = re.compile(r"strata serve: resident RAM: .*?, (\d+) blob reads from the file")
+_SERVE_READS_RE = re.compile(r"strata serve: expert tiers: GPU .*? files (\d+) blobs")
 
 
 def ranking(path, *, learned=False):
@@ -92,7 +95,13 @@ async def protocol(proc, prompts, vocab):
             # 16-window adaptation interval a chance to run before exit.
             require(generated >= 80 and (fields[5] == "stop" or generated == MAX_NEW),
                     "too little decode for adaptive sampling; use a longer continuation")
-            require(int(fields[12]) == 0 and float(fields[13]) == 0, "expert spill during collection")
+            pp_ms = float(fields[3])
+            dec_ms = float(fields[4])
+            require(math.isfinite(pp_ms) and pp_ms >= 0.0 and math.isfinite(dec_ms) and dec_ms >= 0.0,
+                    "invalid non-finite or negative DONE timings")
+            file_mb = float(fields[13])
+            require(int(fields[12]) == 0 and math.isfinite(file_mb) and file_mb == 0.0,
+                    "expert spill during collection")
             require(0 <= int(fields[9]) <= int(fields[10]) and int(fields[10]) > 0,
                     "no routing lookups")
             results.append({"set": kind, "generated": generated, "finish": fields[5],
@@ -189,9 +198,9 @@ def run(a):
         require(f"draft head over {draft} tokens " in diagnostic, "draft subset not loaded")
         require(f"strata serve: expert profile saved to {scratch} (exit)" in diagnostic,
                 f"missing exit save; check adaptive tier in {log}")
-        resident = re.findall(r"strata serve: resident RAM: .*?, (\d+) blob reads from the file", diagnostic)
+        resident = _SERVE_RESIDENT_RE.findall(diagnostic)
         require(len(resident) == len(prompts) and not any(map(int, resident)), "missing or partial RAM residency")
-        reads = re.findall(r"strata serve: expert tiers: GPU .*? files (\d+) blobs", diagnostic)
+        reads = _SERVE_READS_RE.findall(diagnostic)
         require(len(reads) == len(prompts) and not any(map(int, reads)), "missing or nonzero expert reads")
         for f, stamp in stamps.items():
             require((f.stat().st_size, f.stat().st_mtime_ns) == stamp, f"input changed: {f}")

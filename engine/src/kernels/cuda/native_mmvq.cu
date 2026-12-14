@@ -6,7 +6,6 @@
 // Copyright (c) 2023-2026 The ggml authors
 //
 // RX 7800 XT (gfx1101, Wave32, ROCm 10.2 / HIP) EXCLUSIVE:
-//   - Dead CUDA sm_75 Turing q2_0_warp_rows_kernel, q8_1_il.cuh, and gfx906 Wave64 guards stripped.
 //   - Direct __builtin_amdgcn_sudot4 + fmaf + tuned __launch_bounds__(128, 4) in q8_wave32_kernel.
 //   - Preserves all public signatures and dynamic env toggles (STRATA_Q8_WAVE, STRATA_DENSE_I8_TC_MIN_T, etc.).
 
@@ -51,11 +50,51 @@ bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out,
 bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 
-
 #include "native_mmvq_quant_single.cuh"
 #include "native_mmvq_multi.cuh"
 #include "native_mmvq_il_kernels.cuh"
 #include "native_mmvq_packed.cuh"
+
+namespace {
+
+void validate_mmvq_args(int n_in, int n_out, int ncols, int block_elems,
+                        const void* weights, const void* x_q8_1, float* y, void* stream) {
+    validate_shape(n_in, ncols, block_elems);
+    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    validate_pointer(weights);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+}
+
+template <int BlockElems, void (*MmvqFn)(const void*, const void*, float*, int, int, int, void*)>
+void dispatch_large_f32(const void* weights, const float* x, void* scratch_q8_1,
+                        float* y, int n_in, int n_out, int ncols, void* stream) {
+    validate_shape(n_in, ncols, BlockElems);
+    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    validate_pointer(weights);
+    validate_pointer(x);
+    validate_pointer(scratch_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+    native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
+    MmvqFn(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
+}
+
+template <typename Traits, typename SingleLaunchFn>
+void dispatch_large_tail(const void* weights, const void* x_q8_1, float* y,
+                         int n_in, int n_out, int ncols, void* stream, SingleLaunchFn&& launch_single) {
+    STRATA_WAVE_MMVQ(Traits)
+    if (ncols > 1) {
+        launch_multi<Traits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+        launch_check();
+        return;
+    }
+    launch_single(static_cast<const Q81Block*>(x_q8_1), static_cast<cudaStream_t>(stream), dim3(WARP, WARPS));
+    launch_check();
+}
+
+}  // namespace
 
 void native_mmvq_set_multi_exact(bool exact) { g_multi_exact = exact; }
 bool native_mmvq_multi_exact() { return g_multi_exact; }
@@ -114,44 +153,21 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
 
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
-    validate_shape(n_in, ncols, QK);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
-    validate_pointer(weights);
-    validate_pointer(x_q8_1);
-    validate_pointer(y);
-    validate_stream(stream);
+    validate_mmvq_args(n_in, n_out, ncols, QK, weights, x_q8_1, y, stream);
     if (rdna_kq_mmvq(13, weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
-    STRATA_WAVE_MMVQ(Q5KTraits)
-    if (ncols > 1) {
-        launch_multi<Q5KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
-        launch_check();
-        return;
-    }
-    const auto* w = static_cast<const Q5KBlock*>(weights);
-    const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    const auto s = static_cast<cudaStream_t>(stream);
-    const dim3 threads(WARP, WARPS);
-    if (n_in / QK < VDR * WARPS * WARP / QI) {
-        const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        native_q5_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
-    } else {
-        native_q5_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
-    }
-    launch_check();
+    dispatch_large_tail<Q5KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream,
+        [&](const Q81Block* x, cudaStream_t s, dim3 threads) {
+            const auto* w = static_cast<const Q5KBlock*>(weights);
+            if (n_in / QK < VDR * WARPS * WARP / QI)
+                native_q5_k_mmvq_kernel<true><<<unsigned((std::size_t(n_out) + WARPS - 1) / WARPS), threads, 0, s>>>(w, x, y, n_in, n_out);
+            else
+                native_q5_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+        });
 }
 
 void native_q5_k_f32(const void* weights, const float* x, void* scratch_q8_1,
                      float* y, int n_in, int n_out, int ncols, void* stream) {
-    // Validate all outputs before enqueueing the first operation.
-    validate_shape(n_in, ncols, QK);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
-    validate_pointer(weights);
-    validate_pointer(x);
-    validate_pointer(scratch_q8_1);
-    validate_pointer(y);
-    validate_stream(stream);
-    native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
-    native_q5_k_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
+    dispatch_large_f32<QK, native_q5_k_mmvq>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
 #if !defined(__HIPCC__)
@@ -222,17 +238,11 @@ bool q2_0_warp_rows_on() {
     return on[dev] > 0;
 }
 }  // namespace
-
 #endif
 
 void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
-    validate_shape(n_in, ncols, 64);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
-    validate_pointer(weights);
-    validate_pointer(x_q8_1);
-    validate_pointer(y);
-    validate_stream(stream);
+    validate_mmvq_args(n_in, n_out, ncols, 64, weights, x_q8_1, y, stream);
     STRATA_WAVE_MMVQ(Q20Traits)
 #if !defined(__HIPCC__)
     // one column always (bitwise the single-column kernel); two to four only where the exact layout is the one in use
@@ -261,190 +271,92 @@ void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y,
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     const dim3 threads(WARP, WARPS);
-    if (n_in / 64 < WARPS * WARP / 2) {
-        const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        native_q2_0_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
-    } else {
+    if (n_in / 64 < WARPS * WARP / 2)
+        native_q2_0_mmvq_kernel<true><<<unsigned((std::size_t(n_out) + WARPS - 1) / WARPS), threads, 0, s>>>(w, x, y, n_in, n_out);
+    else
         native_q2_0_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
-    }
     launch_check();
 }
 
 void native_q2_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                      float* y, int n_in, int n_out, int ncols, void* stream) {
-    validate_shape(n_in, ncols, 64);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
-    validate_pointer(weights);
-    validate_pointer(x);
-    validate_pointer(scratch_q8_1);
-    validate_pointer(y);
-    validate_stream(stream);
-    native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
-    native_q2_0_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
+    dispatch_large_f32<64, native_q2_0_mmvq>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
 void native_q3_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
-    validate_shape(n_in, ncols, 256);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
-    validate_pointer(weights);
-    validate_pointer(x_q8_1);
-    validate_pointer(y);
-    validate_stream(stream);
-    STRATA_WAVE_MMVQ(Q3KTraits)
-    if (ncols > 1) {
-        launch_multi<Q3KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
-        launch_check();
-        return;
-    }
-    const auto* w = static_cast<const Q3KBlock*>(weights);
-    const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    const auto s = static_cast<cudaStream_t>(stream);
-    const dim3 threads(WARP, WARPS);
-    if (n_in / 256 < WARPS * WARP / 16) {
-        const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        native_q3_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
-    } else {
-        native_q3_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
-    }
-    launch_check();
+    validate_mmvq_args(n_in, n_out, ncols, 256, weights, x_q8_1, y, stream);
+    dispatch_large_tail<Q3KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream,
+        [&](const Q81Block* x, cudaStream_t s, dim3 threads) {
+            const auto* w = static_cast<const Q3KBlock*>(weights);
+            if (n_in / 256 < WARPS * WARP / 16)
+                native_q3_k_mmvq_kernel<true><<<unsigned((std::size_t(n_out) + WARPS - 1) / WARPS), threads, 0, s>>>(w, x, y, n_in, n_out);
+            else
+                native_q3_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+        });
 }
 
 void native_q3_k_f32(const void* weights, const float* x, void* scratch_q8_1,
                      float* y, int n_in, int n_out, int ncols, void* stream) {
-    validate_shape(n_in, ncols, 256);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
-    validate_pointer(weights);
-    validate_pointer(x);
-    validate_pointer(scratch_q8_1);
-    validate_pointer(y);
-    validate_stream(stream);
-    native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
-    native_q3_k_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
+    dispatch_large_f32<256, native_q3_k_mmvq>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
 void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
-    validate_shape(n_in, ncols, 256);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
-    validate_pointer(weights);
-    validate_pointer(x_q8_1);
-    validate_pointer(y);
-    validate_stream(stream);
+    validate_mmvq_args(n_in, n_out, ncols, 256, weights, x_q8_1, y, stream);
     if (rdna_kq_mmvq(23, weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
-    STRATA_WAVE_MMVQ(IQ4XSTraits)
-    if (ncols > 1) {
-        launch_multi<IQ4XSTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
-        launch_check();
-        return;
-    }
-    const auto* w = static_cast<const IQ4XSBlock*>(weights);
-    const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    const auto s = static_cast<cudaStream_t>(stream);
-    const dim3 threads(WARP, WARPS);
-    if (n_in / 256 < 4 * WARPS * WARP / 32) {
-        const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        native_iq4_xs_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
-    } else {
-        native_iq4_xs_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
-    }
-    launch_check();
+    dispatch_large_tail<IQ4XSTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream,
+        [&](const Q81Block* x, cudaStream_t s, dim3 threads) {
+            const auto* w = static_cast<const IQ4XSBlock*>(weights);
+            if (n_in / 256 < 4 * WARPS * WARP / 32)
+                native_iq4_xs_mmvq_kernel<true><<<unsigned((std::size_t(n_out) + WARPS - 1) / WARPS), threads, 0, s>>>(w, x, y, n_in, n_out);
+            else
+                native_iq4_xs_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+        });
 }
 
 void native_iq4_xs_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream) {
-    validate_shape(n_in, ncols, 256);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
-    validate_pointer(weights);
-    validate_pointer(x);
-    validate_pointer(scratch_q8_1);
-    validate_pointer(y);
-    validate_stream(stream);
-    native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
-    native_iq4_xs_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
+    dispatch_large_f32<256, native_iq4_xs_mmvq>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
 void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
-    validate_shape(n_in, ncols, 256);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
-    validate_pointer(weights);
-    validate_pointer(x_q8_1);
-    validate_pointer(y);
-    validate_stream(stream);
+    validate_mmvq_args(n_in, n_out, ncols, 256, weights, x_q8_1, y, stream);
     if (rdna_kq_mmvq(12, weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
-    STRATA_WAVE_MMVQ(Q4KTraits)
-    if (ncols > 1) {
-        launch_multi<Q4KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
-        launch_check();
-        return;
-    }
-    const auto* w = static_cast<const Q4KBlock*>(weights);
-    const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    const auto s = static_cast<cudaStream_t>(stream);
-    const dim3 threads(WARP, WARPS);
-    if (n_in / 256 < WARPS * WARP / 16) {
-        const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        native_q4_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
-    } else {
-        native_q4_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
-    }
-    launch_check();
+    dispatch_large_tail<Q4KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream,
+        [&](const Q81Block* x, cudaStream_t s, dim3 threads) {
+            const auto* w = static_cast<const Q4KBlock*>(weights);
+            if (n_in / 256 < WARPS * WARP / 16)
+                native_q4_k_mmvq_kernel<true><<<unsigned((std::size_t(n_out) + WARPS - 1) / WARPS), threads, 0, s>>>(w, x, y, n_in, n_out);
+            else
+                native_q4_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+        });
 }
 
 void native_q4_k_f32(const void* weights, const float* x, void* scratch_q8_1,
                      float* y, int n_in, int n_out, int ncols, void* stream) {
-    validate_shape(n_in, ncols, 256);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
-    validate_pointer(weights);
-    validate_pointer(x);
-    validate_pointer(scratch_q8_1);
-    validate_pointer(y);
-    validate_stream(stream);
-    native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
-    native_q4_k_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
+    dispatch_large_f32<256, native_q4_k_mmvq>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
 void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
     if (q6_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q6_PACKED=1 heads
-    validate_shape(n_in, ncols, 256);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
-    validate_pointer(weights);
-    validate_pointer(x_q8_1);
-    validate_pointer(y);
-    validate_stream(stream);
+    validate_mmvq_args(n_in, n_out, ncols, 256, weights, x_q8_1, y, stream);
     if (rdna_q6k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
-    STRATA_WAVE_MMVQ(Q6KTraits)
-    if (ncols > 1) {
-        launch_multi<Q6KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
-        launch_check();
-        return;
-    }
-    const auto* w = static_cast<const Q6KBlock*>(weights);
-    const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    const auto s = static_cast<cudaStream_t>(stream);
-    const dim3 threads(WARP, WARPS);
-    if (n_in / 256 < WARPS * WARP / 32) {
-        const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        native_q6_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
-    } else {
-        native_q6_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
-    }
-    launch_check();
+    dispatch_large_tail<Q6KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream,
+        [&](const Q81Block* x, cudaStream_t s, dim3 threads) {
+            const auto* w = static_cast<const Q6KBlock*>(weights);
+            if (n_in / 256 < WARPS * WARP / 32)
+                native_q6_k_mmvq_kernel<true><<<unsigned((std::size_t(n_out) + WARPS - 1) / WARPS), threads, 0, s>>>(w, x, y, n_in, n_out);
+            else
+                native_q6_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+        });
 }
 
 void native_q6_k_f32(const void* weights, const float* x, void* scratch_q8_1,
                      float* y, int n_in, int n_out, int ncols, void* stream) {
-    validate_shape(n_in, ncols, 256);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
-    validate_pointer(weights);
-    validate_pointer(x);
-    validate_pointer(scratch_q8_1);
-    validate_pointer(y);
-    validate_stream(stream);
-    native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
-    native_q6_k_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
+    dispatch_large_f32<256, native_q6_k_mmvq>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
 #if defined(__HIPCC__)
@@ -623,15 +535,7 @@ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
 void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream) {
     if (!q8_packed_registry().empty() && q8_packed_registry().count(weights)) {
-        validate_shape(n_in, ncols, 32);
-        if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
-        validate_pointer(weights);
-        validate_pointer(x);
-        validate_pointer(scratch_q8_1);
-        validate_pointer(y);
-        validate_stream(stream);
-        native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
-        native_q8_0_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
+        dispatch_large_f32<32, native_q8_0_mmvq>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
         return;
     }
     small_f32<Q80Block, 8>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
@@ -730,7 +634,6 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     default: throw std::invalid_argument("unsupported native MMVQ GGML type");
     }
 }
-
 
 #include "native_mmvq_il_tables.cuh"
 

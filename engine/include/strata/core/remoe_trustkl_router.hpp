@@ -180,6 +180,21 @@ inline double compute_exact_router_kld(const float* baseline_logits,
   return std::isfinite(kld) ? std::max(0.0, kld) : std::numeric_limits<double>::infinity();
 }
 
+namespace detail {
+
+inline double kld_from_phot_alpha(double p_hot, double alpha) noexcept {
+  if (!std::isfinite(alpha)) return std::numeric_limits<double>::infinity();
+  if (alpha <= 0.0 || p_hot <= 0.0 || p_hot >= 1.0) return 0.0;
+  const double log_term = alpha + std::log(p_hot + (1.0 - p_hot) * std::exp(-alpha));
+  return std::max(0.0, log_term - alpha * p_hot);
+}
+
+inline double sanitize_lambda_kl(double v) noexcept {
+  return (std::isfinite(v) && v >= 0.0) ? v : 1.0;
+}
+
+}  // namespace detail
+
 inline double compute_exact_kld_for_alpha(const std::vector<double>& base_probs,
                                           const uint8_t* is_recent_or_vram_hot,
                                           std::size_t num_experts,
@@ -193,10 +208,7 @@ inline double compute_exact_kld_for_alpha(const std::vector<double>& base_probs,
   for (std::size_t e = 0; e < num_experts; ++e) {
     if (is_recent_or_vram_hot[e] != 0) p_hot += base_probs[e];
   }
-  p_hot = std::clamp(p_hot, 0.0, 1.0);
-  if (p_hot <= 0.0 || p_hot >= 1.0) return 0.0;
-  const double log_term = alpha + std::log(p_hot + (1.0 - p_hot) * std::exp(-alpha));
-  return std::max(0.0, log_term - alpha * p_hot);
+  return detail::kld_from_phot_alpha(std::clamp(p_hot, 0.0, 1.0), alpha);
 }
 
 inline void select_topk_experts(const float* logits,
@@ -217,8 +229,14 @@ inline void select_topk_experts(const float* logits,
   std::partial_sort(out_indices.begin(),
                     out_indices.begin() + static_cast<std::ptrdiff_t>(k),
                     out_indices.end(),
-                    [logits](uint16_t a, uint16_t b) {
-                      return (logits[a] != logits[b]) ? (logits[a] > logits[b]) : (a < b);
+                    [logits](uint16_t a, uint16_t b) noexcept {
+                      const float la = logits[a];
+                      const float lb = logits[b];
+                      const bool na = std::isnan(la);
+                      const bool nb = std::isnan(lb);
+                      if (na != nb) return !na;
+                      if (na) return a < b;
+                      return (la != lb) ? (la > lb) : (a < b);
                     });
   out_indices.resize(k);
 }
@@ -226,8 +244,7 @@ inline void select_topk_experts(const float* logits,
 class RemoeTrustKlRouter {
  public:
   explicit RemoeTrustKlRouter(const RemoeTrustKlConfig& config = RemoeTrustKlConfig::from_env())
-      : config_(config),
-        lambda_kl_((std::isfinite(config.lambda_kl) && config.lambda_kl >= 0.0) ? config.lambda_kl : 1.0) {}
+      : config_(config), lambda_kl_(detail::sanitize_lambda_kl(config.lambda_kl)) {}
 
   const RemoeTrustKlConfig& config() const noexcept { return config_; }
   bool is_enabled() const noexcept {
@@ -246,7 +263,7 @@ class RemoeTrustKlRouter {
   std::uint64_t rejected_backoff_steps() const noexcept { return rejected_backoff_steps_; }
 
   void reset_stats() noexcept {
-    lambda_kl_ = std::max(0.0, config_.lambda_kl);
+    lambda_kl_ = detail::sanitize_lambda_kl(config_.lambda_kl);
     cumulative_kld_sum_ = 0.0;
     max_observed_kld_ = 0.0;
     total_steps_ = 0;
@@ -279,18 +296,18 @@ class RemoeTrustKlRouter {
       return res;
     }
 
-    if (!std::isfinite(lambda_kl_) || lambda_kl_ < 0.0) {
-      lambda_kl_ = 1.0;
-    }
+    lambda_kl_ = detail::sanitize_lambda_kl(lambda_kl_);
 
     baseline_logits_.assign(logits, logits + num_experts);
-    select_topk_experts(baseline_logits_.data(), num_experts, top_k, baseline_topk_);
-
     compute_log_softmax(baseline_logits_.data(), num_experts, base_log_probs_);
     base_probs_.resize(num_experts);
+    double p_hot = 0.0;
     for (std::size_t e = 0; e < num_experts; ++e) {
-      base_probs_[e] = std::exp(base_log_probs_[e]);
+      const double p = std::exp(base_log_probs_[e]);
+      base_probs_[e] = p;
+      if (is_recent_or_vram_hot[e] != 0) p_hot += p;
     }
+    p_hot = std::clamp(p_hot, 0.0, 1.0);
 
     const double hard_cap = std::min(config_.effective_kld_cap(), kRemoeHardRejectKld);
     const double target_cap = hard_cap * std::clamp(config_.safety_margin, 0.5, 1.0);
@@ -300,8 +317,7 @@ class RemoeTrustKlRouter {
       alpha /= std::sqrt(lambda_kl_);
     }
 
-    const double est_kld = compute_exact_kld_for_alpha(
-        base_probs_, is_recent_or_vram_hot, num_experts, alpha);
+    const double est_kld = detail::kld_from_phot_alpha(p_hot, alpha);
     const int bisect_iters = std::clamp(config_.max_bisect_iters, 1, 64);
     const double adapt_rate =
         (std::isfinite(config_.lambda_adapt_rate) && config_.lambda_adapt_rate >= 0.0)
@@ -314,7 +330,7 @@ class RemoeTrustKlRouter {
       double hi = alpha;
       for (int iter = 0; iter < bisect_iters; ++iter) {
         const double mid = 0.5 * (lo + hi);
-        if (compute_exact_kld_for_alpha(base_probs_, is_recent_or_vram_hot, num_experts, mid) <= target_cap) {
+        if (detail::kld_from_phot_alpha(p_hot, mid) <= target_cap) {
           lo = mid;
         } else {
           hi = mid;
@@ -334,7 +350,7 @@ class RemoeTrustKlRouter {
       }
     }
 
-    double exact_kld = compute_exact_router_kld(baseline_logits_.data(), logits, num_experts);
+    double exact_kld = compute_kld_against_cached_baseline(logits, num_experts);
     if (!std::isfinite(exact_kld) || exact_kld > hard_cap || exact_kld > kRemoeHardRejectKld) {
       std::copy(baseline_logits_.begin(), baseline_logits_.end(), logits);
       exact_kld = 0.0;
@@ -348,10 +364,15 @@ class RemoeTrustKlRouter {
 
     if (res.damped) ++damped_steps_;
 
-    select_topk_experts(logits, num_experts, top_k, modified_topk_);
-    std::sort(baseline_topk_.begin(), baseline_topk_.end());
-    std::sort(modified_topk_.begin(), modified_topk_.end());
-    res.topk_changed = (baseline_topk_ != modified_topk_);
+    if (res.applied_alpha > 0.0f) {
+      select_topk_experts(baseline_logits_.data(), num_experts, top_k, baseline_topk_);
+      select_topk_experts(logits, num_experts, top_k, modified_topk_);
+      std::sort(baseline_topk_.begin(), baseline_topk_.end());
+      std::sort(modified_topk_.begin(), modified_topk_.end());
+      res.topk_changed = (baseline_topk_ != modified_topk_);
+    } else {
+      res.topk_changed = false;
+    }
 
     res.delta_kld_vs_fixed_baseline = exact_kld;
     res.current_lambda_kl = lambda_kl_;
@@ -364,6 +385,18 @@ class RemoeTrustKlRouter {
   }
 
  private:
+  double compute_kld_against_cached_baseline(const float* modified_logits, std::size_t num_experts) {
+    if (has_non_finite_logits(modified_logits, num_experts)) {
+      return std::numeric_limits<double>::infinity();
+    }
+    compute_log_softmax(modified_logits, num_experts, mod_log_probs_);
+    double kld = 0.0;
+    for (std::size_t i = 0; i < num_experts; ++i) {
+      kld += base_probs_[i] * (base_log_probs_[i] - mod_log_probs_[i]);
+    }
+    return std::isfinite(kld) ? std::max(0.0, kld) : std::numeric_limits<double>::infinity();
+  }
+
   RemoeTrustKlConfig config_;
   double lambda_kl_ = 1.0;
   double cumulative_kld_sum_ = 0.0;
@@ -374,6 +407,7 @@ class RemoeTrustKlRouter {
 
   std::vector<float> baseline_logits_;
   std::vector<double> base_log_probs_;
+  std::vector<double> mod_log_probs_;
   std::vector<double> base_probs_;
   std::vector<uint16_t> baseline_topk_;
   std::vector<uint16_t> modified_topk_;
@@ -481,16 +515,17 @@ inline Qwen4SimMetrics run_qwen4_remoe_simulation_mode(const Qwen4SimParams& par
                                                        const Qwen4SimMetrics* baseline_ref = nullptr) {
   detail::RemoeSplitMix64 rng(params.seed);
 
-  std::vector<std::vector<float>> base_prior(
-      params.num_layers, std::vector<float>(params.num_experts, 0.0f));
-  std::vector<std::vector<float>> topic_state(
-      params.num_layers, std::vector<float>(params.num_experts, 0.0f));
+  const std::size_t total_le = params.num_layers * params.num_experts;
+  std::vector<float> base_prior(total_le, 0.0f);
+  std::vector<float> topic_state(total_le, 0.0f);
+  std::vector<uint8_t> prev_active(total_le, 0);
 
   for (std::size_t l = 0; l < params.num_layers; ++l) {
+    const std::size_t row = l * params.num_experts;
     for (std::size_t e = 0; e < params.num_experts; ++e) {
       const double rank_bias = -0.35 * std::log(1.0 + static_cast<double>(e) / 16.0);
-      base_prior[l][e] = static_cast<float>(rank_bias + 0.12 * rng.next_normal());
-      topic_state[l][e] = static_cast<float>(0.45 * rng.next_normal());
+      base_prior[row + e] = static_cast<float>(rank_bias + 0.12 * rng.next_normal());
+      topic_state[row + e] = static_cast<float>(0.45 * rng.next_normal());
     }
   }
 
@@ -500,8 +535,6 @@ inline Qwen4SimMetrics run_qwen4_remoe_simulation_mode(const Qwen4SimParams& par
     vram_caches.emplace_back(params.num_experts, params.vram_hotset_per_layer);
   }
 
-  std::vector<std::vector<uint8_t>> prev_active(
-      params.num_layers, std::vector<uint8_t>(params.num_experts, 0));
   RemoeTrustKlRouter router(config);
   std::vector<float> logits(params.num_experts, 0.0f);
   std::vector<uint8_t> hot_mask(params.num_experts, 0);
@@ -518,12 +551,13 @@ inline Qwen4SimMetrics run_qwen4_remoe_simulation_mode(const Qwen4SimParams& par
 
   for (std::size_t t = 0; t < params.num_tokens; ++t) {
     for (std::size_t l = 0; l < params.num_layers; ++l) {
+      const std::size_t row = l * params.num_experts;
       for (std::size_t e = 0; e < params.num_experts; ++e) {
-        topic_state[l][e] =
-            kArRho * topic_state[l][e] + kInnovationStd * static_cast<float>(rng.next_normal());
-        logits[e] = base_prior[l][e] + topic_state[l][e] +
+        topic_state[row + e] =
+            kArRho * topic_state[row + e] + kInnovationStd * static_cast<float>(rng.next_normal());
+        logits[e] = base_prior[row + e] + topic_state[row + e] +
                     kTokenNoiseStd * static_cast<float>(rng.next_normal());
-        hot_mask[e] = (prev_active[l][e] != 0 || vram_caches[l].is_resident(e)) ? 1 : 0;
+        hot_mask[e] = (prev_active[row + e] != 0 || vram_caches[l].is_resident(e)) ? 1 : 0;
       }
 
       (void)router.apply_in_place(logits.data(), params.num_experts, hot_mask.data(), params.top_k);
@@ -532,13 +566,13 @@ inline Qwen4SimMetrics run_qwen4_remoe_simulation_mode(const Qwen4SimParams& par
       if (t > 0) {
         total_reuse_slots += params.top_k;
         for (uint16_t eid : selected) {
-          if (prev_active[l][eid] != 0) ++total_reused_experts;
+          if (prev_active[row + eid] != 0) ++total_reused_experts;
         }
       }
 
-      std::fill(prev_active[l].begin(), prev_active[l].end(), 0);
+      std::fill_n(prev_active.begin() + static_cast<std::ptrdiff_t>(row), params.num_experts, uint8_t{0});
       for (uint16_t eid : selected) {
-        prev_active[l][eid] = 1;
+        prev_active[row + eid] = 1;
         ++total_expert_slots;
         if (vram_caches[l].access(eid)) ++total_vram_hits;
       }

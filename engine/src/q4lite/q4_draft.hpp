@@ -9,13 +9,30 @@
 // Switch: `--lookup N` (min match, 0 = off, the default: the decoder is then exactly the MTP-only one), `--num-draft DIGIT0` (token id of '0'), `STRATA_SWIFT_SAM_HYBRID=1`.
 #pragma once
 
+#include <cctype>
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <vector>
 
 namespace strata::spec { class SuffixDrafter; }
 
 namespace strata::q4lite {
+
+inline bool sam_hybrid_env_enabled() noexcept {
+    const char* raw = std::getenv("STRATA_SWIFT_SAM_HYBRID");
+    if (raw == nullptr || raw[0] == '\0') return false;
+    if (raw[0] == '1' && raw[1] == '\0') return true;
+    char buf[8];
+    size_t n = 0;
+    while (raw[n] != '\0' && n + 1 < sizeof(buf)) {
+        buf[n] = static_cast<char>(std::tolower(static_cast<unsigned char>(raw[n])));
+        ++n;
+    }
+    buf[n] = '\0';
+    return std::strcmp(buf, "on") == 0 || std::strcmp(buf, "true") == 0;
+}
 
 struct LookupCfg {
     int min_match = 0;          // 0 = suffix lookup off; else the last min_match+ tokens must have occurred before (3 or more)
@@ -27,7 +44,7 @@ struct LookupCfg {
     int cons_single = 0;             // 0 = plain suffix lookup; N > 0 = consensus lookup: with 2+ earlier occurrences only the continuation they agree on is drafted (templates: keys and braces, not values); a single occurrence needs an N-token match
     float mtp_tau = 0.0f;            // --mtp-conf TAU: an MTP window keeps the drafts while the product of the draft head's top-1 probabilities stays >= TAU (0 = all K drafts)
     bool sam_hybrid = false;         // Roadmap #11: enable lazy SAM/Suffix hybrid drafting (also enabled dynamically by STRATA_SWIFT_SAM_HYBRID=1)
-    bool enabled() const { return min_match > 0 || digit0 >= 0 || mtp_tau > 0.0f || sam_hybrid; }
+    bool enabled() const noexcept { return min_match > 0 || digit0 >= 0 || mtp_tau > 0.0f || sam_hybrid || sam_hybrid_env_enabled(); }
 };
 
 enum DraftSrc { kSrcMtp = 0, kSrcLookup = 1, kSrcNumeric = 2, kSrcGrammar = 3, kSrcSam = 4 };

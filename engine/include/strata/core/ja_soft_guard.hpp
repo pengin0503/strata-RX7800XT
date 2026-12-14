@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -93,7 +95,7 @@ inline uint32_t decode_utf8_multibyte(const uint8_t* b, uint8_t len) noexcept {
 }  // namespace detail
 
 inline bool decode_utf8_next(const char* data, size_t size, size_t& pos, uint32_t& cp) noexcept {
-    if (pos >= size) return false;
+    if (data == nullptr || pos >= size) return false;
     const auto* bytes = reinterpret_cast<const uint8_t*>(data);
     const uint8_t b0 = bytes[pos];
     if (b0 < 0x80u) {
@@ -133,8 +135,11 @@ public:
 
     template <typename Callback>
     void feed(const char* data, size_t size, Callback&& on_codepoint) noexcept {
-        for (size_t i = 0; i < size; ++i) {
-            const uint8_t b = static_cast<uint8_t>(data[i]);
+        if (data == nullptr || size == 0) return;
+        const auto* bytes = reinterpret_cast<const uint8_t*>(data);
+        size_t i = 0;
+        while (i < size) {
+            const uint8_t b = bytes[i];
             if (len_ == 0) {
                 if (b < 0x80u) {
                     on_codepoint(static_cast<uint32_t>(b));
@@ -147,6 +152,7 @@ public:
                 } else {
                     on_codepoint(0xFFFDu);
                 }
+                ++i;
             } else if ((b & 0xC0u) == 0x80u) {
                 buf_[len_++] = b;
                 if (len_ == expected_) {
@@ -154,12 +160,58 @@ public:
                     len_ = expected_ = 0;
                     on_codepoint(cp);
                 }
+                ++i;
             } else {
                 len_ = expected_ = 0;
                 on_codepoint(0xFFFDu);
-                --i;
             }
         }
+    }
+
+    size_t count_codepoints(const char* data, size_t size) noexcept {
+        if (data == nullptr || size == 0) return 0;
+        const auto* bytes = reinterpret_cast<const uint8_t*>(data);
+        size_t count = 0;
+        size_t i = 0;
+        while (i < size) {
+            if (len_ == 0) {
+                while (i < size) {
+                    const uint8_t b = bytes[i];
+                    if (b < 0x80u) {
+                        ++count;
+                        ++i;
+                    } else if ((b & 0xF0u) == 0xE0u && i + 2 < size &&
+                               (bytes[i + 1] & 0xC0u) == 0x80u &&
+                               (bytes[i + 2] & 0xC0u) == 0x80u) {
+                        ++count;
+                        i += 3;
+                    } else {
+                        break;
+                    }
+                }
+                if (i >= size) break;
+                const uint8_t b = bytes[i++];
+                if ((b & 0xE0u) == 0xC0u && b >= 0xC2u) {
+                    buf_[0] = b; len_ = 1; expected_ = 2;
+                } else if ((b & 0xF0u) == 0xE0u) {
+                    buf_[0] = b; len_ = 1; expected_ = 3;
+                } else if ((b & 0xF8u) == 0xF0u && b <= 0xF4u) {
+                    buf_[0] = b; len_ = 1; expected_ = 4;
+                } else {
+                    ++count;
+                }
+            } else if ((bytes[i] & 0xC0u) == 0x80u) {
+                buf_[len_++] = bytes[i++];
+                if (len_ == expected_) {
+                    len_ = expected_ = 0;
+                    ++count;
+                }
+            } else {
+                len_ = expected_ = 0;
+                ++count;
+            }
+        }
+        return count;
     }
 
 private:
@@ -288,10 +340,30 @@ public:
 
     void feed(const std::string& text) noexcept { feed(text.data(), text.size()); }
     void feed(const char* data, size_t len) noexcept {
-        for (size_t i = 0; i < len; ++i) step_byte(data[i]);
+        if (data == nullptr || len == 0) return;
+        size_t i = 0;
+        while (i < len) {
+            if (!in_fenced_ && !in_inline_ && !at_line_start_ && open_run_len_ == 0) {
+                while (i < len) {
+                    const char c = data[i];
+                    if (c == '\n' || c == '`') break;
+                    ++i;
+                }
+                if (i >= len) break;
+            } else if (in_fenced_ && !on_opening_line_ && !closing_candidate_ && !at_line_start_) {
+                const void* nl = std::memchr(data + i, '\n', len - i);
+                if (nl == nullptr) break;
+                i = static_cast<size_t>(static_cast<const char*>(nl) - data);
+            }
+            step_byte(data[i++]);
+        }
     }
 
 private:
+    static void sat_inc_u8(uint8_t& v) noexcept {
+        if (v < 255u) ++v;
+    }
+
     void step_byte(char c) noexcept {
         if (c == '\r') return;
 
@@ -303,8 +375,8 @@ private:
                     leading_spaces_ = close_run_len_ = 0;
                     closing_candidate_ = false;
                 } else if (c == fence_char_ && open_run_len_ > 0) {
-                    ++fence_len_;
-                    ++open_run_len_;
+                    sat_inc_u8(fence_len_);
+                    sat_inc_u8(open_run_len_);
                 } else {
                     open_run_len_ = 0;
                 }
@@ -322,7 +394,7 @@ private:
             }
             if (closing_candidate_) {
                 if (c == fence_char_ && close_run_len_ >= fence_len_) {
-                    ++close_run_len_;
+                    sat_inc_u8(close_run_len_);
                 } else if (c != ' ' && c != '\t') {
                     closing_candidate_ = at_line_start_ = false;
                     close_run_len_ = 0;
@@ -332,7 +404,8 @@ private:
             if (at_line_start_) {
                 if (close_run_len_ == 0 && c == ' ' && leading_spaces_ < 3) { ++leading_spaces_; return; }
                 if (c == fence_char_) {
-                    if (++close_run_len_ >= fence_len_) closing_candidate_ = true;
+                    sat_inc_u8(close_run_len_);
+                    if (close_run_len_ >= fence_len_) closing_candidate_ = true;
                     return;
                 }
                 at_line_start_ = false;
@@ -343,7 +416,8 @@ private:
 
         if (in_inline_) {
             if (c == '`') {
-                if (++inline_close_run_ == inline_delim_len_) {
+                sat_inc_u8(inline_close_run_);
+                if (inline_close_run_ == inline_delim_len_) {
                     in_inline_ = inline_seen_newline_ = false;
                     inline_delim_len_ = inline_close_run_ = 0;
                 }
@@ -377,7 +451,8 @@ private:
 
         if (open_run_len_ > 0) {
             if (c == open_run_char_) {
-                if (++open_run_len_ >= 3 && track_fences_ && at_line_start_) {
+                sat_inc_u8(open_run_len_);
+                if (open_run_len_ >= 3 && track_fences_ && at_line_start_) {
                     in_fenced_ = on_opening_line_ = true;
                     closing_candidate_ = at_line_start_ = false;
                     fence_char_ = open_run_char_;
@@ -442,6 +517,7 @@ class JaSoftGuard {
 public:
     static constexpr char kBinaryMagic[4] = {'J', 'A', 'S', 'G'};
     static constexpr uint32_t kBinaryVersion = 1u;
+    static constexpr uint32_t kMaxBinaryTableCount = 16777216u;
 
     JaSoftGuard() noexcept = default;
     explicit JaSoftGuard(const JaSoftGuardConfig& cfg) noexcept
@@ -499,8 +575,10 @@ public:
     }
 
     void on_token_bytes(const char* data, size_t len) noexcept {
-        tracker_.feed(data, len);
-        utf8_.feed(data, len, [this](uint32_t) noexcept { ++stats_.utf8_codepoints; });
+        if (data != nullptr && len > 0) {
+            tracker_.feed(data, len);
+            stats_.utf8_codepoints += utf8_.count_codepoints(data, len);
+        }
         ++stats_.tokens_seen;
         if (tracker_.in_code()) ++stats_.tokens_in_code;
         else ++stats_.tokens_outside_code;
@@ -551,9 +629,10 @@ public:
         float first_val = cfg_.penalty;
         for (;;) {
             if (*p < '0' || *p > '9') { err = "invalid token ID in logit_bias string"; return false; }
+            errno = 0;
             char* end = nullptr;
             const unsigned long id = std::strtoul(p, &end, 10);
-            if (*end != ':' || id >= static_cast<unsigned long>(vocab_size)) {
+            if (errno == ERANGE || end == p || *end != ':' || id >= static_cast<unsigned long>(vocab_size)) {
                 err = "token ID out of range or missing ':'";
                 return false;
             }
@@ -605,7 +684,8 @@ public:
         if (!ifs) { err = "failed to open binary table: " + path; return false; }
         BinaryHeader hdr{};
         ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
-        if (!ifs.good() || std::memcmp(hdr.magic, kBinaryMagic, 4) != 0 || hdr.version != kBinaryVersion) {
+        if (!ifs.good() || std::memcmp(hdr.magic, kBinaryMagic, 4) != 0 ||
+            hdr.version != kBinaryVersion || hdr.count > kMaxBinaryTableCount) {
             err = "invalid JASB/JASG binary table header";
             return false;
         }
@@ -650,9 +730,14 @@ public:
         while (p < stop) {
             while (p < stop && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',')) ++p;
             if (p >= stop) break;
+            errno = 0;
             char* end = nullptr;
             const long v = std::strtol(p, &end, 10);
-            if (end == p || v < 0) { err = "invalid integer in JSON \"token_ids\""; return false; }
+            if (errno == ERANGE || end == p || v < 0 ||
+                v > static_cast<long>((std::numeric_limits<int32_t>::max)())) {
+                err = "invalid integer in JSON \"token_ids\"";
+                return false;
+            }
             ids.push_back(static_cast<int32_t>(v));
             p = end;
         }

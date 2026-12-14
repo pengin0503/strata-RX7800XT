@@ -34,17 +34,61 @@ import strata_rx7800xt_common_autotune as common_tuner  # noqa: E402
 import strata_tune as stune  # noqa: E402
 import strata_zero_config_autotuner as zero_tuner  # noqa: E402
 
+ENGINE_DIR = REPO_ROOT / "engine"
+
 ROUND6_SWITCH_KEYS = (
+    "STRATA_HIP_GRAPH_SHAPE_CACHE",
+    "STRATA_LM_HEAD_NT_STREAM",
+    "STRATA_SWIFT_DYN_SPEC_DEPTH",
+    "STRATA_SWIFT_TREE_SPEC",
+    "STRATA_CPU_POOL_SPIN_US",
+    "STRATA_LEARNED_EXPERT_PLACEMENT",
+    "STRATA_PLE_PREDICTIVE_PREFETCH",
+    "STRATA_KV_DYNAMIC_DEMOTION",
+    "STRATA_KV_ROTATED_Q4",
+)
+
+# Round-6 drifted/hallucinated names that MUST NEVER reappear in any autotuner or test.
+DRIFTED_ROUND6_ENV_NAMES = (
     "STRATA_SWIFT_HIP_GRAPH_SHAPE_CACHE",
     "STRATA_SWIFT_LM_HEAD_NT_STREAM",
     "STRATA_SWIFT_DYNAMIC_SPEC_DEPTH",
-    "STRATA_SWIFT_TREE_SPEC",
+    "STRATA_SWIFT_SPEC_DEPTH_MAX",
+    "STRATA_SWIFT_TREE_SPEC_WIDTH",
     "STRATA_SWIFT_RYZEN9700X_POOL_SPIN",
+    "STRATA_CPU_SPIN_US",
     "STRATA_SWIFT_LEARNED_EXPERT_PLACEMENT",
     "STRATA_SWIFT_PLE_PREDICTIVE_PREFETCH",
+    "STRATA_SWIFT_PLE_PREFETCH_DEPTH",
     "STRATA_SWIFT_DYNAMIC_KV_DEMOTION",
     "STRATA_SWIFT_KV_ROTATED_Q4",
 )
+
+
+def _engine_strata_env_names() -> set[str]:
+    names: set[str] = set()
+    pat = re.compile(r'"(STRATA_[A-Z0-9_]+)"')
+    src_dir = ENGINE_DIR / "src"
+    if src_dir.is_dir():
+        for root in (ENGINE_DIR / "include", src_dir):
+            if not root.is_dir():
+                continue
+            for path in root.rglob("*"):
+                if path.is_file() and path.suffix in {".hpp", ".h", ".cuh", ".inl", ".cpp", ".cu", ".c"}:
+                    names.update(pat.findall(path.read_text(encoding="utf-8", errors="replace")))
+        return names
+    proc = subprocess.run(
+        ["git", "grep", "-hoE", '"STRATA_[A-Z0-9_]+"', "HEAD", "--", "engine/include", "engine/src"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    for line in proc.stdout.splitlines():
+        token = line.strip().strip('"')
+        if token.startswith("STRATA_"):
+            names.add(token)
+    return names
 
 PRESENCE_ONLY_KEYS = (
     "STRATA_RDNA_KQ_ALL",
@@ -64,15 +108,15 @@ def _valid_env(cap_mib: int = 15360, mall_mib: int = 52) -> dict[str, str]:
         "STRATA_L2_PF": "2",
         "STRATA_L2_PF_MIB": str(mall_mib),
         "STRATA_SWIFT_MALL_COLD": "1",
-        "STRATA_SWIFT_HIP_GRAPH_SHAPE_CACHE": "1",
-        "STRATA_SWIFT_LM_HEAD_NT_STREAM": "1",
-        "STRATA_SWIFT_DYNAMIC_SPEC_DEPTH": "1",
+        "STRATA_HIP_GRAPH_SHAPE_CACHE": "1",
+        "STRATA_LM_HEAD_NT_STREAM": "1",
+        "STRATA_SWIFT_DYN_SPEC_DEPTH": "1",
         "STRATA_SWIFT_TREE_SPEC": "0",
-        "STRATA_SWIFT_RYZEN9700X_POOL_SPIN": "1",
-        "STRATA_SWIFT_LEARNED_EXPERT_PLACEMENT": "1",
-        "STRATA_SWIFT_PLE_PREDICTIVE_PREFETCH": "1",
-        "STRATA_SWIFT_DYNAMIC_KV_DEMOTION": "1",
-        "STRATA_SWIFT_KV_ROTATED_Q4": "0",
+        "STRATA_CPU_POOL_SPIN_US": "50",
+        "STRATA_LEARNED_EXPERT_PLACEMENT": "1",
+        "STRATA_PLE_PREDICTIVE_PREFETCH": "1",
+        "STRATA_KV_DYNAMIC_DEMOTION": "1",
+        "STRATA_KV_ROTATED_Q4": "0",
     }
 
 
@@ -307,10 +351,99 @@ class TestSwiftRound6Invariants(unittest.TestCase):
             TOOLS_DIR / "strata_zero_config_autotuner.py",
             TOOLS_DIR / "strata_tune.py",
         )
-        pat = re.compile(r"^[A-Z0-9_]+\s*=\s*os\.(?:getenv|environ\.get)\(", re.MULTILINE)
+        pat = re.compile(r"^[A-Z0-9_]+\s*=\s*os\.(?:getenv\(|environ\.get\(|environ\[)", re.MULTILINE)
         for path in owned_tools:
             text = path.read_text(encoding="utf-8")
             self.assertNotRegex(text, pat, f"module-level cached getenv found in {path.name}")
+
+
+
+    def test_no_env_name_drift_against_cpp_engine(self) -> None:
+        engine_envs = _engine_strata_env_names()
+        self.assertGreater(len(engine_envs), 20, "expected C++ engine STRATA_* env names")
+
+        # 1. None of the 12 previously drifted Round-6 env names may appear in any autotuner source.
+        owned_tools = (
+            TOOLS_DIR / "gfx1101_shape_lut_autotuner.py",
+            TOOLS_DIR / "strata_rx7800xt_common_autotune.py",
+            TOOLS_DIR / "strata_zero_config_autotuner.py",
+            TOOLS_DIR / "strata_tune.py",
+        )
+        for path in owned_tools:
+            text = path.read_text(encoding="utf-8")
+            for drifted in DRIFTED_ROUND6_ENV_NAMES:
+                self.assertNotIn(drifted, text, f"drifted env name {drifted} found in {path.name}")
+
+        # 2. Every STRATA_* env var emitted by all 4 Swift Q4Lite candidate/plan builders MUST exist in C++.
+        all_envs = (
+            [c["env"] for c in common_tuner.build_swift_q4lite_round6_candidates(15360, include_presence_only=True)]
+            + [c["env"] for c in stune.generate_swift_round6_candidates(cap_mib=15360, include_presence_only=True)]
+            + [c["env"] for c in lut_tuner.generate_swift_q4lite_search_profile("ubuntu_2404_display", dry_run=True)["env_candidates"]]
+            + [zero_tuner.recommend_swift_q4lite_plan(os_profile="linux-display", conversation_tokens=65536, acceptance_rate=0.80, dry_run=True)["env"]]
+        )
+        emitted_strata = {k for env in all_envs for k in env if k.startswith("STRATA_")}
+        missing = sorted(emitted_strata - engine_envs)
+        self.assertEqual(missing, [], f"autotuners emit STRATA_* env vars absent from C++ engine: {missing}")
+
+    def test_round7_edge_case_gates_and_invalid_profiles(self) -> None:
+        ok_env = _valid_env(15360, 52)
+        ok_metrics = _valid_metrics()
+
+        # 1. Empty-string forbidden env vars (e.g. STRATA_DRIVE_TEMP="") are non-null in getenv() and must be rejected.
+        for forbidden in ("STRATA_DRIVE_TEMP", "GPU_MAX_HW_QUEUES", "HSA_OVERRIDE_GFX_VERSION"):
+            with self.subTest(forbidden_empty=forbidden):
+                bad_env = {**ok_env, forbidden: ""}
+                self.assertTrue(common_tuner.validate_swift_round6_gate(bad_env, ok_metrics, cap_mib=15360))
+                self.assertFalse(lut_tuner.evaluate_swift_round6_gates(bad_env, ok_metrics, vram_cap_mib=15360)[0])
+                self.assertTrue(zero_tuner.validate_swift_q4lite_gates(bad_env, ok_metrics, os_profile="linux-display"))
+                self.assertTrue(stune.validate_swift_round6_flags(bad_env, cap_mib=15360))
+
+        # 2. swap_used_gib > 0 alone (even when swap_used_kib == 0) must be rejected everywhere.
+        swap_gib_only = {**ok_metrics, "swap_used_kib": 0, "swap_used_gib": 0.25}
+        self.assertTrue(common_tuner.validate_swift_round6_gate(ok_env, swap_gib_only, cap_mib=15360))
+        self.assertFalse(lut_tuner.evaluate_swift_round6_gates(ok_env, swap_gib_only, vram_cap_mib=15360)[0])
+        self.assertTrue(zero_tuner.validate_swift_q4lite_gates(ok_env, swap_gib_only, os_profile="linux-display"))
+        self.assertTrue(stune.validate_swift_round6_metrics(swap_gib_only, cap_mib=15360))
+
+        # 3. Mismatched kld vs kld_mean (one valid, one over-limit or NaN) must be rejected everywhere.
+        for bad_pair in ({"kld": 0.001, "kld_mean": 0.02}, {"kld": 0.02, "kld_mean": 0.001}, {"kld": 0.001, "kld_mean": float("nan")}):
+            with self.subTest(bad_pair=bad_pair):
+                m = {**ok_metrics, **bad_pair}
+                self.assertTrue(common_tuner.validate_swift_round6_gate(ok_env, m, cap_mib=15360))
+                self.assertFalse(lut_tuner.evaluate_swift_round6_gates(ok_env, m, vram_cap_mib=15360)[0])
+                self.assertTrue(zero_tuner.validate_swift_q4lite_gates(ok_env, m, os_profile="linux-display"))
+                self.assertTrue(stune.validate_swift_round6_metrics(m, cap_mib=15360))
+
+        # 4. Negative metrics, non-positive throughput, and bool KLD must be rejected everywhere.
+        for bad_metric in (
+            {"tok_s": -10.0},
+            {"tok_s": 0.0},
+            {"ram_mib": -1.0},
+            {"kld": False, "kld_mean": False},
+        ):
+            with self.subTest(bad_metric=bad_metric):
+                m = {**ok_metrics, **bad_metric}
+                self.assertTrue(common_tuner.validate_swift_round6_gate(ok_env, m, cap_mib=15360))
+                self.assertFalse(lut_tuner.evaluate_swift_round6_gates(ok_env, m, vram_cap_mib=15360)[0])
+                self.assertTrue(zero_tuner.validate_swift_q4lite_gates(ok_env, m, os_profile="linux-display"))
+                self.assertTrue(stune.validate_swift_round6_metrics(m, cap_mib=15360))
+
+        # 5. Invalid autotuner profiles (bool caps/mall, negative mall, unsupported OS) must raise.
+        with self.assertRaises(common_tuner.InvariantViolationError):
+            common_tuner.build_swift_q4lite_round6_candidates(cap_mib=True)  # type: ignore[arg-type]
+        with self.assertRaises(common_tuner.InvariantViolationError):
+            common_tuner.build_swift_q4lite_round6_candidates(cap_mib=15360, mall_mib=-1)
+        with self.assertRaises(ValueError):
+            lut_tuner.generate_swift_q4lite_search_profile("windows_11_wddm")
+        with self.assertRaises(ValueError):
+            zero_tuner.recommend_swift_q4lite_plan(os_profile="win11-wddm")
+        with self.assertRaises(stune.GuardrailViolationError):
+            stune.generate_swift_round6_candidates(cap_mib=15360, mall_mib=True)  # type: ignore[arg-type]
+
+        # 6. strata_tune.validate_rx7800xt_invariants must reject negative memory/KLD/pagefile metrics.
+        for bad_rx in ({"vram_mib": -10.0}, {"ram_mib": -1.0}, {"kld_mean": -0.001}, {"pagefile_bytes": -1}):
+            with self.subTest(bad_rx=bad_rx):
+                self.assertTrue(stune.validate_rx7800xt_invariants(bad_rx))
 
 
 if __name__ == "__main__":

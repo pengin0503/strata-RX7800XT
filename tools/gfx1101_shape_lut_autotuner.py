@@ -39,24 +39,39 @@ DEFAULT_LAUNCH = {
 MIB_PER_GIB = 1024.0
 KV_K8V4_MIB_PER_1K = 7.68
 
-SWIFT_DISPLAY_CAP_MIB = 15360
-SWIFT_HEADLESS_CAP_MIB = 15872
-SWIFT_VALID_CAP_MIBS = (SWIFT_DISPLAY_CAP_MIB, SWIFT_HEADLESS_CAP_MIB)
-SWIFT_MALL_SAFE_CAP_MIB = 52
-SWIFT_KLD_MAX = 0.006
-SWIFT_NEEDLE_REQUIRED = 3
+if __package__:
+    from .strata_rx7800xt_common_autotune import (
+        FORBIDDEN_UNSET_ENV_VARS as _COMMON_FORBIDDEN_UNSET,
+        PRESENCE_ONLY_ENV_VARS as SWIFT_PRESENCE_ONLY_FLAGS,
+        SWIFT_DISPLAY_CAP_MIB,
+        SWIFT_HEADLESS_CAP_MIB,
+        SWIFT_KLD_MAX,
+        SWIFT_MALL_SAFE_CAP_MIB,
+        SWIFT_NEEDLE_REQUIRED,
+        SWIFT_VALID_CAP_MIBS,
+        build_swift_q4lite_round6_candidates as _build_common_swift_candidates,
+        sanitize_swift_env as _sanitize_swift_env,
+        validate_swift_round6_gate as _validate_common_swift_gate,
+    )
+else:
+    _TOOLS_DIR = str(Path(__file__).resolve().parent)
+    if _TOOLS_DIR not in sys.path:
+        sys.path.insert(0, _TOOLS_DIR)
+    from strata_rx7800xt_common_autotune import (  # noqa: E402
+        FORBIDDEN_UNSET_ENV_VARS as _COMMON_FORBIDDEN_UNSET,
+        PRESENCE_ONLY_ENV_VARS as SWIFT_PRESENCE_ONLY_FLAGS,
+        SWIFT_DISPLAY_CAP_MIB,
+        SWIFT_HEADLESS_CAP_MIB,
+        SWIFT_KLD_MAX,
+        SWIFT_MALL_SAFE_CAP_MIB,
+        SWIFT_NEEDLE_REQUIRED,
+        SWIFT_VALID_CAP_MIBS,
+        build_swift_q4lite_round6_candidates as _build_common_swift_candidates,
+        sanitize_swift_env as _sanitize_swift_env,
+        validate_swift_round6_gate as _validate_common_swift_gate,
+    )
 
-SWIFT_PRESENCE_ONLY_FLAGS = frozenset({
-    "STRATA_RDNA_KQ_ALL",
-    "STRATA_KV_MAIN_OFF",
-    "STRATA_MOE_DECOUPLED_K1",
-    "STRATA_MOE_DECOUPLED_K2",
-})
-SWIFT_FORBIDDEN_UNSET_FLAGS = frozenset({
-    "GPU_MAX_HW_QUEUES",
-    "HSA_OVERRIDE_GFX_VERSION",
-    "STRATA_DRIVE_TEMP",
-})
+SWIFT_FORBIDDEN_UNSET_FLAGS = frozenset(_COMMON_FORBIDDEN_UNSET)
 
 # Key Swift Qwen4 Heretic GEMV/projection shapes for 60-CU launch search
 SWIFT_Q4LITE_TARGET_SHAPES: tuple[tuple[str, int, int], ...] = (
@@ -228,20 +243,23 @@ def generate_candidate_space(
     if isinstance(cu_count, bool) or not isinstance(cu_count, int) or cu_count <= 0:
         raise ValueError(f"cu_count must be positive, got {cu_count!r}")
 
+    validated_nwarps: list[int] = []
+    for nwarps in nwarps_space:
+        if isinstance(nwarps, bool) or not isinstance(nwarps, int) or nwarps <= 0:
+            raise ValueError(f"Candidate parameters must be positive integers, got nwarps={nwarps!r}")
+        validated_nwarps.append(nwarps)
+
     candidates: list[CandidateConfig] = []
-    for nwarps, rows_per_block, split_k in itertools.product(
-        nwarps_space, rows_per_block_space, split_k_space
-    ):
+    for rows_per_block, split_k in itertools.product(rows_per_block_space, split_k_space):
         if (
-            isinstance(nwarps, bool) or not isinstance(nwarps, int) or nwarps <= 0
-            or isinstance(rows_per_block, bool) or not isinstance(rows_per_block, int) or rows_per_block <= 0
+            isinstance(rows_per_block, bool) or not isinstance(rows_per_block, int) or rows_per_block <= 0
             or isinstance(split_k, bool) or not isinstance(split_k, int) or split_k <= 0
         ):
             raise ValueError(
                 f"Candidate parameters must be positive integers, got "
-                f"nwarps={nwarps!r}, rows_per_block={rows_per_block!r}, split_k={split_k!r}"
+                f"rows_per_block={rows_per_block!r}, split_k={split_k!r}"
             )
-        grid_x = math.ceil(n / rows_per_block)
+        grid_x = (n + rows_per_block - 1) // rows_per_block
         report = classify_60cu_tail_effect(
             grid_x=grid_x,
             cu_count=cu_count,
@@ -252,34 +270,32 @@ def generate_candidate_space(
             continue
 
         k_per_split = k // split_k
-        # Heuristic score favors high wave_efficiency, penalizes severe tail effect,
-        # underfilled grids, excessive split_k reduction overhead, and tiny k_per_split.
-        score = report.wave_efficiency
+        base_score = report.wave_efficiency
         if report.is_tail_effect:
-            score -= 0.35
+            base_score -= 0.35
         if report.total_workgroups < cu_count:
-            score -= 0.25
+            base_score -= 0.25
         if split_k > 1:
-            score -= 0.03 * (split_k - 1)
+            base_score -= 0.03 * (split_k - 1)
         if k_per_split < 256:
-            score -= 0.15
-        if nwarps == 4:
-            score += 0.02  # Balanced Wave32 occupancy sweet spot on RDNA3 WGP
+            base_score -= 0.15
 
-        candidates.append(
-            CandidateConfig(
-                nwarps=nwarps,
-                rows_per_block=rows_per_block,
-                split_k=split_k,
-                grid_x=grid_x,
-                total_workgroups=report.total_workgroups,
-                wg_per_cu=report.wg_per_cu,
-                wave_efficiency=report.wave_efficiency,
-                is_tail_effect=report.is_tail_effect,
-                k_per_split=k_per_split,
-                heuristic_score=round(score, 4),
+        for nwarps in validated_nwarps:
+            score = base_score + (0.02 if nwarps == 4 else 0.0)
+            candidates.append(
+                CandidateConfig(
+                    nwarps=nwarps,
+                    rows_per_block=rows_per_block,
+                    split_k=split_k,
+                    grid_x=grid_x,
+                    total_workgroups=report.total_workgroups,
+                    wg_per_cu=report.wg_per_cu,
+                    wave_efficiency=report.wave_efficiency,
+                    is_tail_effect=report.is_tail_effect,
+                    k_per_split=k_per_split,
+                    heuristic_score=round(score, 4),
+                )
             )
-        )
 
     candidates.sort(
         key=lambda c: (
@@ -838,25 +854,6 @@ def _get_os_profile(name: str) -> OSProfile:
 # ---------------------------------------------------------------------------
 
 
-def _sanitize_swift_env(env: Mapping[str, Any]) -> dict[str, str]:
-    """Normalize env map: strip forbidden unset flags and omit disabled presence-only flags."""
-    cleaned: dict[str, str] = {}
-    for k in sorted(env.keys()):
-        v = env[k]
-        if k in SWIFT_FORBIDDEN_UNSET_FLAGS or v is None:
-            continue
-        sv = str(v).strip()
-        if k in SWIFT_PRESENCE_ONLY_FLAGS:
-            if sv.lower() in ("", "0", "false", "off"):
-                continue
-            cleaned[k] = "1"
-            continue
-        cleaned[k] = sv
-    cleaned["STRATA_HC_Q8"] = "0"
-    cleaned["STRATA_KV_FP8"] = "0"
-    return cleaned
-
-
 def plan_swift_q4lite_budget(
     os_profile_name: str = "ubuntu_2404_display",
     *,
@@ -926,73 +923,7 @@ def evaluate_swift_round6_gates(
     vram_cap_mib: int = SWIFT_DISPLAY_CAP_MIB,
 ) -> tuple[bool, list[str]]:
     """Enforce hard Swift Q4Lite Round-6 quality, memory, MALL, and env invariants."""
-    errors: list[str] = []
-    if isinstance(vram_cap_mib, bool) or vram_cap_mib not in SWIFT_VALID_CAP_MIBS:
-        errors.append(f"invalid_vram_cap_mib={vram_cap_mib!r}")
-
-    for forbidden in sorted(SWIFT_FORBIDDEN_UNSET_FLAGS):
-        val = candidate_env.get(forbidden)
-        if val is not None and str(val).strip() != "":
-            errors.append(f"forbidden_env_set:{forbidden}={val!r}")
-
-    if str(candidate_env.get("STRATA_HC_Q8", "0")).strip() != "0":
-        errors.append(f"STRATA_HC_Q8={candidate_env.get('STRATA_HC_Q8')!r} must be '0'")
-    if str(candidate_env.get("STRATA_KV_FP8", "0")).strip() != "0":
-        errors.append(f"STRATA_KV_FP8={candidate_env.get('STRATA_KV_FP8')!r} must be '0'")
-
-    if "STRATA_HIP_SAFE_CAP_MIB" in candidate_env:
-        try:
-            env_cap = int(str(candidate_env["STRATA_HIP_SAFE_CAP_MIB"]))
-            if env_cap not in SWIFT_VALID_CAP_MIBS or (vram_cap_mib in SWIFT_VALID_CAP_MIBS and env_cap > vram_cap_mib):
-                errors.append(f"STRATA_HIP_SAFE_CAP_MIB={env_cap} violates cap {vram_cap_mib}")
-        except ValueError:
-            errors.append(f"invalid_STRATA_HIP_SAFE_CAP_MIB={candidate_env['STRATA_HIP_SAFE_CAP_MIB']!r}")
-
-    for po_flag in sorted(SWIFT_PRESENCE_ONLY_FLAGS):
-        if po_flag in candidate_env:
-            raw = candidate_env[po_flag]
-            if raw is None or str(raw).strip().lower() in ("", "0", "false", "off"):
-                errors.append(f"presence_only_zero_pollution:{po_flag}={raw!r}")
-
-    if "STRATA_L2_PF_MIB" in candidate_env:
-        try:
-            pf_mib = int(str(candidate_env["STRATA_L2_PF_MIB"]))
-            if pf_mib < 0 or pf_mib > SWIFT_MALL_SAFE_CAP_MIB:
-                errors.append(f"STRATA_L2_PF_MIB={pf_mib} exceeds {SWIFT_MALL_SAFE_CAP_MIB} MiB")
-        except ValueError:
-            errors.append(f"invalid_STRATA_L2_PF_MIB={candidate_env['STRATA_L2_PF_MIB']!r}")
-
-    for key, val in sorted(metrics.items()):
-        if isinstance(val, bool):
-            continue
-        if isinstance(val, (int, float)) and not math.isfinite(float(val)):
-            errors.append(f"non_finite_metric:{key}={val!r}")
-
-    kld = metrics.get("kld")
-    if isinstance(kld, bool) or not isinstance(kld, (int, float)) or not math.isfinite(float(kld)) or not (0.0 <= float(kld) <= SWIFT_KLD_MAX):
-        errors.append(f"kld={kld!r} violates [0.0, {SWIFT_KLD_MAX}]")
-
-    n_pass = metrics.get("needle_passed")
-    n_tot = metrics.get("needle_total")
-    if (
-        isinstance(n_pass, bool) or isinstance(n_tot, bool)
-        or not isinstance(n_pass, int) or not isinstance(n_tot, int)
-        or n_pass != SWIFT_NEEDLE_REQUIRED or n_tot != SWIFT_NEEDLE_REQUIRED
-    ):
-        errors.append(f"needle={n_pass}/{n_tot} != {SWIFT_NEEDLE_REQUIRED}/{SWIFT_NEEDLE_REQUIRED}")
-
-    swap_kib = metrics.get("swap_used_kib", 0)
-    if isinstance(swap_kib, bool) or not isinstance(swap_kib, (int, float)) or not math.isfinite(float(swap_kib)) or float(swap_kib) != 0.0:
-        errors.append(f"swap_used_kib={swap_kib!r} != 0")
-
-    mall_mib = metrics.get("mall_mib", 0.0)
-    if isinstance(mall_mib, bool) or not isinstance(mall_mib, (int, float)) or not math.isfinite(float(mall_mib)) or not (0.0 <= float(mall_mib) <= SWIFT_MALL_SAFE_CAP_MIB):
-        errors.append(f"mall_mib={mall_mib!r} exceeds {SWIFT_MALL_SAFE_CAP_MIB}")
-
-    vram_mib = metrics.get("vram_mib", 0.0)
-    if isinstance(vram_mib, bool) or not isinstance(vram_mib, (int, float)) or not math.isfinite(float(vram_mib)) or float(vram_mib) < 0.0 or (vram_cap_mib in SWIFT_VALID_CAP_MIBS and float(vram_mib) > float(vram_cap_mib)):
-        errors.append(f"vram_mib={vram_mib!r} exceeds vram_cap_mib={vram_cap_mib}")
-
+    errors = _validate_common_swift_gate(candidate_env, metrics, cap_mib=vram_cap_mib)
     return len(errors) == 0, errors
 
 
@@ -1011,75 +942,10 @@ def generate_swift_q4lite_search_profile(
         ranked = generate_candidate_space(n=n_dim, k=k_dim, cu_count=GFX1101_CU_COUNT, filter_tail_effect=False)
         shape_candidates[op_name] = [c.to_dict() for c in ranked[:3]]
 
-    base_env: dict[str, Any] = {
-        "HIP_VISIBLE_DEVICES": "0",
-        "STRATA_HIP_SAFE_CAP_MIB": str(cap_mib),
-        "STRATA_HC_Q8": "0",
-        "STRATA_KV_FP8": "0",
-        "STRATA_NATIVE_ROUTER_256": "1",
-        "STRATA_HIP_GRAPH": "1",
-        "STRATA_L2_PF": "2",
-        "STRATA_L2_PF_MIB": str(mall_mib),
-        "STRATA_SWIFT_MALL_COLD": "1",
-        "STRATA_MTP_Q4_PACKED": "1",
-        "STRATA_KV_HOT_RECENT": "8192",
-        "STRATA_KV_HOT_SINK": "16",
-    }
-
-    switch_arms: list[tuple[str, dict[str, str]]] = [
-        (
-            "r6_safe_baseline",
-            {
-                "STRATA_SWIFT_HIP_GRAPH_SHAPE_CACHE": "0",
-                "STRATA_SWIFT_LM_HEAD_NT_STREAM": "0",
-                "STRATA_SWIFT_DYNAMIC_SPEC_DEPTH": "0",
-                "STRATA_SWIFT_TREE_SPEC": "0",
-                "STRATA_SWIFT_RYZEN9700X_POOL_SPIN": "0",
-                "STRATA_SWIFT_LEARNED_EXPERT_PLACEMENT": "0",
-                "STRATA_SWIFT_PLE_PREDICTIVE_PREFETCH": "0",
-                "STRATA_SWIFT_DYNAMIC_KV_DEMOTION": "0",
-                "STRATA_SWIFT_KV_ROTATED_Q4": "0",
-            },
-        ),
-        (
-            "r6_hip_graph_lmhead_spin",
-            {
-                "STRATA_SWIFT_HIP_GRAPH_SHAPE_CACHE": "1",
-                "STRATA_SWIFT_LM_HEAD_NT_STREAM": "1",
-                "STRATA_SWIFT_DYNAMIC_SPEC_DEPTH": "1",
-                "STRATA_SWIFT_TREE_SPEC": "0",
-                "STRATA_SWIFT_RYZEN9700X_POOL_SPIN": "1",
-                "STRATA_SWIFT_LEARNED_EXPERT_PLACEMENT": "1",
-                "STRATA_SWIFT_PLE_PREDICTIVE_PREFETCH": "1",
-                "STRATA_SWIFT_DYNAMIC_KV_DEMOTION": "0",
-                "STRATA_SWIFT_KV_ROTATED_Q4": "0",
-            },
-        ),
-        (
-            "r6_tree_spec_kv_demotion_rotq4",
-            {
-                "STRATA_SWIFT_HIP_GRAPH_SHAPE_CACHE": "1",
-                "STRATA_SWIFT_LM_HEAD_NT_STREAM": "1",
-                "STRATA_SWIFT_DYNAMIC_SPEC_DEPTH": "1",
-                "STRATA_SWIFT_TREE_SPEC": "1",
-                "STRATA_SWIFT_TREE_SPEC_WIDTH": "2",
-                "STRATA_SWIFT_RYZEN9700X_POOL_SPIN": "1",
-                "STRATA_SWIFT_LEARNED_EXPERT_PLACEMENT": "1",
-                "STRATA_SWIFT_PLE_PREDICTIVE_PREFETCH": "1",
-                "STRATA_SWIFT_DYNAMIC_KV_DEMOTION": "1",
-                "STRATA_SWIFT_KV_ROTATED_Q4": "1",
-            },
-        ),
-    ]
-
-    env_candidates = []
-    for arm_id, overrides in switch_arms:
-        merged = dict(base_env)
-        merged.update(overrides)
-        env_candidates.append({
-            "arm_id": arm_id,
-            "env": _sanitize_swift_env(merged),
-        })
+    common_cands = _build_common_swift_candidates(
+        cap_mib=cap_mib, mall_mib=mall_mib, include_presence_only=False
+    )
+    env_candidates = [{"arm_id": c["candidate_id"], "env": c["env"]} for c in common_cands]
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -1102,6 +968,7 @@ def generate_swift_q4lite_search_profile(
         "shape_candidates": shape_candidates,
         "env_candidates": env_candidates,
     }
+
 
 # ---------------------------------------------------------------------------
 # 5. CLI Entrypoint

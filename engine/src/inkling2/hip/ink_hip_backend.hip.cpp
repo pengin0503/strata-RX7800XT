@@ -120,10 +120,26 @@ static DeviceMemoryInfo query_device_memory(int gpu_index) noexcept {
 
 static inline void hip_ign(hipError_t) noexcept {}
 
-__global__ void __launch_bounds__(256) k_bf16_to_f32_vec(const uint16_t* src, float* dst, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = strata::inkling2::hip::bf16_to_f32(src[i]);
-}
+template <int N>
+struct ScopedHipEvents {
+    hipEvent_t ev[N]{};
+    bool active = false;
+    explicit ScopedHipEvents(bool on) noexcept : active(on) {
+        if (active) {
+            for (int i = 0; i < N; ++i) (void)hipEventCreate(&ev[i]);
+        }
+    }
+    ~ScopedHipEvents() noexcept {
+        if (active) {
+            for (int i = 0; i < N; ++i) {
+                if (ev[i]) (void)hipEventDestroy(ev[i]);
+            }
+        }
+    }
+    ScopedHipEvents(const ScopedHipEvents&) = delete;
+    ScopedHipEvents& operator=(const ScopedHipEvents&) = delete;
+    hipEvent_t operator[](int i) const noexcept { return ev[i]; }
+};
 
 __global__ void __launch_bounds__(256) k_f32_to_bf16_vec(const float* src, uint16_t* dst, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -857,13 +873,20 @@ public:
                 if (!hip_ok(hipSetDevice(gpu1_id_), "hipSetDevice peer", err)) return false;
                 peer_mem_info_ = query_device_memory(gpu1_id_);
                 if (reserve_extra != 0) peer_mem_info_.reserve_bytes += reserve_extra;
+                auto cleanup_peer_init = [&]() {
+                    if (ev_g1_done_) { (void)hipSetDevice(gpu1_id_); (void)hipEventDestroy(ev_g1_done_); ev_g1_done_ = nullptr; }
+                    if (peer_stream_) { (void)hipSetDevice(gpu1_id_); (void)hipStreamDestroy(peer_stream_); peer_stream_ = nullptr; }
+                    gpu1_id_ = -1;
+                    (void)hipSetDevice(gpu0_id_);
+                };
                 if (!hip_ok(hipStreamCreateWithFlags(&peer_stream_, hipStreamNonBlocking), "hipStreamCreate peer", err) ||
                     !hip_ok(hipEventCreateWithFlags(&ev_g1_done_, hipEventDisableTiming), "hipEventCreate peer", err)) {
-                    (void)hipSetDevice(gpu0_id_);
+                    cleanup_peer_init();
                     return false;
                 }
                 if (!hip_ok(hipSetDevice(gpu0_id_), "hipSetDevice restore0", err) ||
                     !hip_ok(hipEventCreateWithFlags(&ev_g0_to_g1_, hipEventDisableTiming), "hipEventCreate g0", err)) {
+                    cleanup_peer_init();
                     return false;
                 }
                 // Probe P2P with a 16-byte hardware roundtrip check; fall back to host-pinned bounce if unsupported or broken!
@@ -1001,7 +1024,7 @@ public:
         // KL of the CUDA 8 / 12 GB rows shows the FP8 K/V is the costly part of a small-card setup); the post-load check below still picks FP8 when the FP16 K/V does not fit.
         // STRATA_HIP_KV_FP8_SMALL=1 brings the old default back.
         default_kv_dtype_ = opts.kv_dtype;
-        const bool kv_fp8_small = std::getenv("STRATA_HIP_KV_FP8_SMALL") && std::getenv("STRATA_HIP_KV_FP8_SMALL")[0] == '1';
+        const bool kv_fp8_small = env_eq1("STRATA_HIP_KV_FP8_SMALL");
         if (opts.kv_dtype_auto &&
             ((opts.parallel >= 16 && mem_info_.effective_total_bytes <= 36ULL * 1073741824ULL) ||
              (kv_fp8_small && !mem_info_.is_uma && mem_info_.effective_total_bytes <= 13ULL * 1073741824ULL) ||
@@ -1394,7 +1417,7 @@ public:
         // For community .gguf (GGUF_RAW), preserve native lossless GGUF_RAW bytes for all 14 supported GGML types
         // (Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS/IQ3_XXS/IQ4_NL/Q4_0/Q3_K/Q2_K/MXFP4/BF16/F16/F32) for zero transcode overhead
         // and zero double-quant loss on VRAM, Peer GPU, AND RAM-spilled hybrid experts!
-        const bool force_sk_tc = (std::getenv("INK_HIP_FORCE_SK_TRANSCODE") && std::atoi(std::getenv("INK_HIP_FORCE_SK_TRANSCODE")) != 0);
+        const bool force_sk_tc = (env_int("INK_HIP_FORCE_SK_TRANSCODE", 0) != 0);
         adj_dir_ = model.expert_directory();
         expert_native_gguf_.assign(adj_dir_.size(), 0);
         size_t n_native_gguf = 0;
@@ -1457,7 +1480,7 @@ public:
                 std::fprintf(stderr, "[ink-hip] compact GGUF trunk: embedding in pinned host RAM, trunk in the card %.0f MiB\n", static_cast<double>(trunk_now) / 1048576.0);
             }
             if (model.m.embed_host_tail && !mem_info_.is_uma && mem_info_.effective_total_bytes <= 13ULL * 1073741824ULL && opts.chunk_auto &&
-                !(std::getenv("STRATA_INK_GGUF_CHUNK256") && std::getenv("STRATA_INK_GGUF_CHUNK256")[0] == '0')) {
+                !env_eq0("STRATA_INK_GGUF_CHUNK256")) {
                 hip_eff_chunk_ = 256;
                 std::fprintf(stderr, "[ink-hip] compact GGUF on a card of %.1f GiB: prefill chunk 256 (STRATA_INK_GGUF_CHUNK256=0 or --chunk N overrides)\n",
                              static_cast<double>(mem_info_.effective_total_bytes) / 1073741824.0);
@@ -2199,18 +2222,19 @@ public:
                             r9700::Fp8TrunkEntry{wp + static_cast<size_t>(qrg_n + kv_dim) * K, sp + qrg_n + kv_dim, kv_dim, K};
                     }
                 };
+                const bool taps_fp8_forced = r9700_taps_fp8_env();
                 for (int il = 0; il < c_.n_phys; ++il) {
                     const bool tapped_il = r9700_tap_layer(il);
-                    if (tapped_il && max_slots_ <= 16 && !r9700_taps_fp8_env()) continue;   // the layers whose output the drafter taps keep their shipped format (acceptance)
+                    if (tapped_il && max_slots_ <= 16 && !taps_fp8_forced) continue;   // the layers whose output the drafter taps keep their shipped format (acceptance)
                     if (trunk_qkvrg_[il].dev_ptr) {
                         quant_add(reinterpret_cast<const uint16_t*>(trunk_qkvrg_[il].dev_ptr), tot_qkvrg, D, true);
-                        if (tapped_il && !r9700_taps_fp8_env()) { const uint16_t* wq = reinterpret_cast<const uint16_t*>(trunk_qkvrg_[il].dev_ptr); r9700_tap_ws_.insert(wq); r9700_tap_ws_.insert(wq + static_cast<size_t>(qrg_n) * D); r9700_tap_ws_.insert(wq + static_cast<size_t>(qrg_n + kv_dim) * D); }
+                        if (tapped_il && !taps_fp8_forced) { const uint16_t* wq = reinterpret_cast<const uint16_t*>(trunk_qkvrg_[il].dev_ptr); r9700_tap_ws_.insert(wq); r9700_tap_ws_.insert(wq + static_cast<size_t>(qrg_n) * D); r9700_tap_ws_.insert(wq + static_cast<size_t>(qrg_n + kv_dim) * D); }
                     }
                     const std::string wo_k = "model.llm.layers." + std::to_string(il) + ".attn.wo_ud.weight";
                     auto it_wo = trunk_bf16_.find(wo_k);
                     if (it_wo != trunk_bf16_.end() && it_wo->second.dev_ptr) {
                         quant_add(reinterpret_cast<const uint16_t*>(it_wo->second.dev_ptr), D, q_dim, false);
-                        if (tapped_il && !r9700_taps_fp8_env()) r9700_tap_ws_.insert(reinterpret_cast<const uint16_t*>(it_wo->second.dev_ptr));
+                        if (tapped_il && !taps_fp8_forced) r9700_tap_ws_.insert(reinterpret_cast<const uint16_t*>(it_wo->second.dev_ptr));
                     }
                 }
             }
@@ -2383,10 +2407,11 @@ public:
                     halo_->sf4_wo.resize(c_.n_phys);
                     size_t sf4_bytes_tot = 0;
                     bool all_layers_sf4_trunk = true;
+                    const bool halo_taps_4bit = env_eq1("STRATA_INK_STRIXHALO_SF4_TAPS");
                     for (int il = 0; il < c_.n_phys; ++il) {
                         // The drafter taps the hidden states after layers 5, 11, 17 and 23 (visits 5, 23, 41 and the last): 4-bit weights there cut its acceptance
                         // (TRUNK4, 45% -> 32% with 4-bit everywhere, 46% with these layers kept). They stay in their shipped format.
-                        if (halo_sf4_keeps_layer(il)) continue;
+                        if (!halo_taps_4bit && r9700_tap_layer(il)) continue;
                         if (trunk_qkvrg_[il].dev_ptr && trunk_qkvrg_[il].bytes == static_cast<size_t>(tot_qkvrg) * D * sizeof(uint16_t)) {
                             auto& sm = halo_->sf4_qkvrg[il];
                             if (alloc_gpu_buffer(sm.d_p, static_cast<size_t>(tot_qkvrg) * (D >> 1), mem_info_.is_uma) == hipSuccess &&
@@ -2444,9 +2469,10 @@ public:
                     GpuBuffer d_max_bits;
                     int n_coda_tc = 0;
                     if (alloc_gpu_buffer(d_max_bits, sizeof(uint32_t), mem_info_.is_uma) == hipSuccess) {
+                        const bool halo_coda_taps_4bit = env_eq1("STRATA_INK_STRIXHALO_SF4_TAPS");
                         for (int il = 0; il < c_.n_phys; ++il) {
                             if (!layer_all_gpu_[il] || (layer_gu_class_[il] != 2 && layer_dn_class_[il] != 2)) continue;
-                            if (halo_sf4_keeps_layer(il)) continue;   // layer 23 ends the last drafter tap: its experts stay MX8
+                            if (!halo_coda_taps_4bit && r9700_tap_layer(il)) continue;   // layer 23 ends the last drafter tap: its experts stay MX8
                             GpuBuffer lbuf;
                             if (alloc_gpu_buffer(lbuf, static_cast<size_t>(c_.n_experts) * sf4_body_b, mem_info_.is_uma) != hipSuccess) {
                                 (void)hipGetLastError();
@@ -5377,7 +5403,7 @@ public:
         // (up to 16 slots) the FP8 trunk / MoE only read the prompt rows the drafter never looks at (older than its window before the prompt's end). STRATA_INK_R9700_FP8_TAIL=n
         // sets the length of the exact tail (default 2304, 0 = FP8 for every prompt row).
         if (r9700_ && has_df2_ && max_slots_ <= 16 && slot >= 0 && slot < max_slots_) {
-            static const int tail = [] { const char* e = std::getenv("STRATA_INK_R9700_FP8_TAIL"); return (e && *e) ? std::max(0, std::atoi(e)) : 2304; }();
+            const int tail = std::max(0, env_int("STRATA_INK_R9700_FP8_TAIL", 2304));
             if (r9700_fp8_until_.size() < static_cast<size_t>(max_slots_)) r9700_fp8_until_.assign(max_slots_, INT32_MAX);
             r9700_fp8_until_[slot] = (tail > 0) ? std::max(0, prompt_len - tail) : INT32_MAX;
         }
@@ -5419,7 +5445,7 @@ public:
 
     void df2_ingest(int B) {
         const int off = df2_off_;
-        static const bool no_ingest = std::getenv("STRATA_INK_DFLASH2_NOINGEST") != nullptr;   // ablation: the taps are captured, nothing is ingested
+        const bool no_ingest = env_is_set("STRATA_INK_DFLASH2_NOINGEST");   // ablation: the taps are captured, nothing is ingested
         if (off >= B || no_ingest) return;
         const size_t D = static_cast<size_t>(c_.hidden);
         df2_->ingest_dev(reinterpret_cast<const float*>(sc_taps_[0].dev_ptr) + off * D, reinterpret_cast<const float*>(sc_taps_[1].dev_ptr) + off * D,
@@ -5569,7 +5595,7 @@ public:
             ss.pend_td = df2_t_[df2_bucket(anchor_pos)][0];
             ss.pend_tc = nd > 0 ? df2_check_ms(anchor_pos, bm, tp) : 0.0;
         }
-        static const int fixed_nd = std::getenv("STRATA_INK_DFLASH2_FIXED") ? std::atoi(std::getenv("STRATA_INK_DFLASH2_FIXED")) : 0;   // measurement: always this many drafts
+        const int fixed_nd = env_int("STRATA_INK_DFLASH2_FIXED", 0);   // measurement: always this many drafts
         if (fixed_nd > 0) nd = std::min(fixed_nd, max_draft);
         if (df2_trace_) {
             std::fprintf(stderr, "[df2] pos %d anchor %d -> nd %d  conf", anchor_pos, anchor_tok, nd);
@@ -5637,7 +5663,7 @@ public:
         const int32_t h_in[2] = {anchor_pos, anchor_tok};
         if (!hip_ok(hipMemcpyAsync(d_toks, h_in, 2 * sizeof(int32_t), hipMemcpyHostToDevice, stream_), "dspark hdr", err)) return 0;
 
-        const bool ds_prof = (std::getenv("STRATA_HIP_DSPARK_PROF") && std::atoi(std::getenv("STRATA_HIP_DSPARK_PROF")) > 0);
+        const bool ds_prof = (env_int("STRATA_HIP_DSPARK_PROF", 0) > 0);
         const bool use_ds_graph = (!ds_prof && n_draft >= 1 && n_draft <= 7 &&
                                    static_cast<int>(dspark_qkv_.size()) == dspark_cfg_.n_layers &&
                                    dspark_qkv_[0].dev_ptr != nullptr && dspark_gu_[0].dev_ptr != nullptr && hd <= 128);
@@ -5655,11 +5681,8 @@ public:
             if (!hip_ok(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal), "dspark capture begin", err)) return 0;
         }
 
-        hipEvent_t devt[4]{};
-        if (ds_prof) {
-            for (int i = 0; i < 4; ++i) (void)hipEventCreate(&devt[i]);
-            (void)hipEventRecord(devt[0], stream_);
-        }
+        ScopedHipEvents<4> devt(ds_prof);
+        if (ds_prof) (void)hipEventRecord(devt[0], stream_);
 
         // 1. Build draft block [B, D]: row 0 = embed_norm(embed(anchor_tok)), rows 1..B-1 = mask_embed
         const auto& emb_pk = packed_trunk_.at("model.llm.embed.weight");
@@ -5808,7 +5831,6 @@ public:
             (void)hipEventElapsedTime(&mt, devt[0], devt[3]);
             std::fprintf(stderr, "[DSPARK-PROF] K=%d pos=%d tot=%.2fms | 3L=%.2f screen=%.2f markov=%.2f\n",
                          n_draft, anchor_pos, mt, m0, m1, m2);
-            for (int i = 0; i < 4; ++i) (void)hipEventDestroy(devt[i]);
         }
         return n_draft;
     }
@@ -5897,12 +5919,9 @@ public:
         }
 
         // ---- STAGE 1 & 2: Realized-Gain Cooldown + On-GPU W=4 Beam Draft + Sparse-MoE Bayes Tree Sizing ----
-        const bool tprof = (std::getenv("STRATA_HIP_TREE_PROF") && std::atoi(std::getenv("STRATA_HIP_TREE_PROF")) > 0);
-        hipEvent_t tev[4]{};
-        if (tprof) {
-            for (int i = 0; i < 4; ++i) (void)hipEventCreate(&tev[i]);
-            (void)hipEventRecord(tev[0], stream_);
-        }
+        const bool tprof = (env_int("STRATA_HIP_TREE_PROF", 0) > 0);
+        ScopedHipEvents<4> tev(tprof);
+        if (tprof) (void)hipEventRecord(tev[0], stream_);
 
         int32_t t_tok[kTreeMaxM];
         int32_t t_par[kTreeMaxM];
@@ -5920,7 +5939,6 @@ public:
             // Fast cooldown -> fall straight into 100% fused B=1 HIP Graph (graph_exec_) with zero draft overhead!
             --sl.tree_cool_rem;
             sl.dspark_skip_rem = std::max(sl.dspark_skip_rem, 1);
-            if (tprof) for (int i = 0; i < 4; ++i) (void)hipEventDestroy(tev[i]);
             return 0;
         }
         {
@@ -6186,7 +6204,6 @@ public:
             sl.tree_ema_gain = 0.80f * sl.tree_ema_gain + 0.20f * 0.65f;
             if (sl.tree_ema_gain < (fast_gov ? 0.94f : 0.82f)) sl.tree_cool_rem = fast_gov ? 16 : 12;
             sl.dspark_skip_rem = std::max(sl.dspark_skip_rem, 1);
-            if (tprof) for (int i = 0; i < 4; ++i) (void)hipEventDestroy(tev[i]);
             return 0;
         }
 
@@ -6471,7 +6488,6 @@ public:
             (void)hipEventElapsedTime(&mc, tev[2], tev[3]);
             std::fprintf(stderr, "[TREE-PROF] pos=%d M=%d acc=%d tot=%.2fms | draft=%.2f verify=%.2f commit=%.2f\n",
                          anchor_pos, M, n_acc, md + mv + mc, md, mv, mc);
-            for (int i = 0; i < 4; ++i) (void)hipEventDestroy(tev[i]);
         }
 
         sl.seq_len = anchor_pos + n_acc;
@@ -7802,6 +7818,10 @@ private:
                 !hip_ok(hipHostMalloc(reinterpret_cast<void**>(&h_ep_ids_),   tot_pairs * sizeof(int32_t), hipHostMallocDefault), "ep2 host ids", err) ||
                 !hip_ok(hipHostMalloc(reinterpret_cast<void**>(&h_ep_ws_),    tot_pairs * sizeof(float), hipHostMallocDefault), "ep2 host ws", err) ||
                 !hip_ok(hipHostMalloc(reinterpret_cast<void**>(&h_ep_y1_),    static_cast<size_t>(B) * D * sizeof(float), hipHostMallocDefault), "ep2 host y1", err)) {
+                if (h_ep_x_f16_) { (void)hipHostFree(h_ep_x_f16_); h_ep_x_f16_ = nullptr; }
+                if (h_ep_ids_)   { (void)hipHostFree(h_ep_ids_);   h_ep_ids_ = nullptr; }
+                if (h_ep_ws_)    { (void)hipHostFree(h_ep_ws_);    h_ep_ws_ = nullptr; }
+                if (h_ep_y1_)    { (void)hipHostFree(h_ep_y1_);    h_ep_y1_ = nullptr; }
                 return false;
             }
         }
@@ -8497,7 +8517,7 @@ private:
         for (const auto& p : swa_pools_) kv_gen_sum += p.pool_gen;
         for (const auto& p : glob_pools_) kv_gen_sum += p.pool_gen;
 
-        const int prof_mode = (std::getenv("STRATA_HIP_PROF") ? std::atoi(std::getenv("STRATA_HIP_PROF")) : 0);
+        const int prof_mode = env_int("STRATA_HIP_PROF", 0);
         // kvq Stage 3 graph resolution: `segment` is selectable but unavailable
         // in this codebase (kvq3_graph_segmentation_available() is false by
         // construction, see its comment), so auto/segment/uncaptured all run the
@@ -8600,8 +8620,9 @@ private:
             reinterpret_cast<const float*>(d_img_emb.dev_ptr),
             cur, B, D, c_.rms_eps);
 
+        const bool notap = env_is_set("STRATA_INK_DFLASH2_NOTAP");   // ablation only
+        const bool fp8_prefill_dense_on = !env_eq0("STRATA_INK_FP8_PREFILL_DENSE");
         auto maybe_tap = [&](int visit_id, const float* vec) {
-            static const bool notap = std::getenv("STRATA_INK_DFLASH2_NOTAP") != nullptr;   // ablation only
             if (!need_taps || notap) return;
             for (int k = 0; k < 4 && k < static_cast<int>(dspark_cfg_.target_visits.size()); ++k) {
                 if (dspark_cfg_.target_visits[k] == visit_id) {
@@ -8645,11 +8666,8 @@ private:
         float* msc   = reinterpret_cast<float*>(sc_m_sconv_.dev_ptr);
 
         const bool prof_on = (!use_graph && ((prof_mode == 1 && B >= 64) || prof_mode >= 2));
-        hipEvent_t pev[11]{};
+        ScopedHipEvents<11> pev(prof_on);
         double p_acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        if (prof_on) {
-            for (int i = 0; i < 11; ++i) (void)hipEventCreate(&pev[i]);
-        }
         auto pmark = [&](int idx) {
             if (prof_on) (void)hipEventRecord(pev[idx], stream_);
         };
@@ -9313,7 +9331,7 @@ private:
             } else if (is_contiguous_single_slot && B >= 64 && mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown) {
                 // Wave32 WMMA FlashAttention-2 Prefill (BQ=64, BK=64, 27 KB LDS = 2 WG/CU, uint2 V + hoisted rel_bias skip!)
                 const dim3 fgrid(c_.n_head, (B + 63) / 64);
-                if (prompt780_ && is_fp8 && fp8_prefill_dense(kvp, batch.slot_ids[0], batch.pos[0], B, swa_w, swa_r, err)) {
+                if (prompt780_ && is_fp8 && fp8_prefill_dense_on && fp8_prefill_dense(kvp, batch.slot_ids[0], batch.pos[0], B, swa_w, swa_r, err)) {
                     // FP8: the positions this batch reads converted to FP16 once (k_kv_fp8_to_f16_dense, the kernel's own
                     // conversion), then the FP16 3-head kernel over them through an identity page table (PR #7445)
                     k3_flash_swa_gqa_prefill_wmma<false, 3><<<dim3(c_.n_head / 3, (B + 63) / 64), 384, 0, stream_>>>(
@@ -10763,7 +10781,6 @@ private:
                 "[HIP-PROF] B=%d sum=%.2fms unemb=%.2fms tot=%.2fms (%.1f tok/s) | res_ctrl=%.2f qkvrg=%.2f sconv_kv=%.2f attn=%.2f wo_post=%.2f moe_prep=%.2f moe_w13=%.2f moe_w2_post=%.2f\n",
                 B, sum, unemb_ms, sum + unemb_ms, (sum + unemb_ms > 0.0 ? B * 1000.0 / (sum + unemb_ms) : 0.0),
                 p_acc[0], p_acc[1], p_acc[2], p_acc[3], p_acc[4], p_acc[5], p_acc[6], p_acc[7]);
-            for (int i = 0; i < 11; ++i) (void)hipEventDestroy(pev[i]);
         }
         if (!ok && kvq_prefill_batch) {
             // Never leave diverted rows only in the store: restore the pool before the request fails. If even that
@@ -10918,7 +10935,7 @@ private:
         if (B < 1 || B > max_b) return false;
         const bool want_exact = exact_verify_enabled_ && !(r9700_ && !r9700_->cfg.exact);
         const ExactRowsScope exact_scope(exact_rows_, want_exact);
-        const int tprof_lvl = (std::getenv("STRATA_HIP_TREE_PROF") ? std::atoi(std::getenv("STRATA_HIP_TREE_PROF")) : 0);
+        const int tprof_lvl = env_int("STRATA_HIP_TREE_PROF", 0);
         const bool tprof_detail = (tprof_lvl >= 2);
         const bool use_r9700_tgraph = (r9700_ && (B > 12 || sampled_mode));
         if (sampled_mode) {
@@ -10952,9 +10969,8 @@ private:
             if (g_exec != nullptr) { (void)hipGraphExecDestroy(g_exec); g_exec = nullptr; }
             if (!hip_ok(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal), "tree capture begin", err)) return false;
         }
-        hipEvent_t pev[11]{};
+        ScopedHipEvents<11> pev(tprof_detail);
         double p_acc[8] = {};
-        if (tprof_detail) for (int i = 0; i < 11; ++i) (void)hipEventCreate(&pev[i]);
         auto pm = [&](int idx) { if (tprof_detail) (void)hipEventRecord(pev[idx], stream_); };
         auto pf = [&]() {
             if (!tprof_detail) return;
@@ -11670,7 +11686,6 @@ private:
                 "[TREE-DETAIL] B=%d sum=%.2fms unemb=%.2fms tot=%.2fms | res_ctrl=%.2f qkvrg=%.2f sconv_kv=%.2f attn=%.2f wo_post=%.2f moe_prep=%.2f moe_w13=%.2f moe_w2_post=%.2f\n",
                 B, sum, unemb_ms, sum + unemb_ms,
                 p_acc[0], p_acc[1], p_acc[2], p_acc[3], p_acc[4], p_acc[5], p_acc[6], p_acc[7]);
-            for (int i = 0; i < 11; ++i) (void)hipEventDestroy(pev[i]);
             return true;
         }
 
@@ -11917,12 +11932,9 @@ private:
             return 0;
         }
 
-        const bool tprof = (std::getenv("STRATA_HIP_TREE_PROF") && std::atoi(std::getenv("STRATA_HIP_TREE_PROF")) > 0);
-        hipEvent_t tev[4]{};
-        if (tprof) {
-            for (int i = 0; i < 4; ++i) (void)hipEventCreate(&tev[i]);
-            (void)hipEventRecord(tev[0], stream_);
-        }
+        const bool tprof = (env_int("STRATA_HIP_TREE_PROF", 0) > 0);
+        ScopedHipEvents<4> tev(tprof);
+        if (tprof) (void)hipEventRecord(tev[0], stream_);
 
         // ---- STAGE 1: On-GPU W=4 Beam Draft (with 115MB INT4 UnembedScreenU4 when enabled -> 0.0000 KLD!) ----
         int32_t* d_hdr = reinterpret_cast<int32_t*>(d_dspark_toks_.dev_ptr);
@@ -12176,7 +12188,6 @@ private:
             sl.tree_ema_gain = 0.80f * sl.tree_ema_gain + 0.20f * 0.65f;
             if (sl.tree_ema_gain < 0.82f) sl.tree_cool_rem = 12;
             sl.dspark_skip_rem = std::max(sl.dspark_skip_rem, 1);
-            if (tprof) for (int i = 0; i < 4; ++i) (void)hipEventDestroy(tev[i]);
             return 0;
         }
 
@@ -12323,7 +12334,6 @@ private:
             (void)hipEventElapsedTime(&mc, tev[2], tev[3]);
             std::fprintf(stderr, "[HALO-TREE-PROF] pos=%d M=%d(%s) acc=%d tot=%.2fms | draft=%.2f verify+commit=%.2f ctx=%.2f\n",
                          anchor_pos, M, sampled ? "samp" : "grdy", n_acc, md + mv + mc, md, mv, mc);
-            for (int i = 0; i < 4; ++i) (void)hipEventDestroy(tev[i]);
         }
 
         sl.seq_len = anchor_pos + n_acc;
@@ -13097,21 +13107,13 @@ private:
         if (halo_) halo_->invalidate_graphs();
     }
 
-    // Strix Halo SF4 trunk / Coda transcode: true for the layers whose output the drafter taps (5, 11, 17, 23). They keep their shipped format.
-    // STRATA_INK_STRIXHALO_SF4_TAPS=1 puts them in 4-bit too (the owner's first version; measurement only).
-    static bool halo_sf4_keeps_layer(int il) {
-        static const bool taps_4bit = [] { const char* e = std::getenv("STRATA_INK_STRIXHALO_SF4_TAPS"); return e && e[0] == '1'; }();
-        return !taps_4bit && (il == 5 || il == 11 || il == 17 || il == 23);
-    }
-
     // R9700 FP8 trunk / FP8 MoE and the drafter-tapped layers (5, 11, 17, 23: the layers whose output DFlash 2 / DSpark reads). They keep their shipped format, except in a step of a
     // multi-slot batch with more than 16 rows (the C17..C64 decode rows): a lone request (rows from one slot) keeps exact taps, also on a --parallel 64 server.
     // STRATA_INK_R9700_FP8_TAPS=1 puts the tapped layers in FP8 everywhere (the owner's first version; measurement only).
     // p620 11-27: C64 serve 285 -> 360 tok/s e2e, 360 -> 462 steady; KLD at width 64 0.0110 prose / 0.0099 code against 0.0098 / 0.0092 for the default, floor 0.0055 / 0.0047.
     static bool r9700_tap_layer(int il) { return il == 5 || il == 11 || il == 17 || il == 23; }
     static bool r9700_taps_fp8_env() {
-        static const bool v = [] { const char* e = std::getenv("STRATA_INK_R9700_FP8_TAPS"); return e && e[0] == '1'; }();
-        return v;
+        return env_eq1("STRATA_INK_R9700_FP8_TAPS");
     }
     // may the step's tapped layers run in FP8? (rows > 16 from at least two slots, or the explicit switch)
     bool r9700_taps_fp8_rows_ok(const StepBatch& batch) const {
@@ -13336,7 +13338,6 @@ private:
     size_t fp8_scr_pos_ = 0;   // positions the scratch holds
     int fp8_id_pages_ = 0;     // pages in the identity page table (one row)
     bool fp8_prefill_dense(VisitKvPool& kvp, int slot, int pos0, int B, int swa_w, int swa_r, std::string& err) {
-        if (std::getenv("STRATA_INK_FP8_PREFILL_DENSE") && std::getenv("STRATA_INK_FP8_PREFILL_DENSE")[0] == '0') return false;
         const int elems = c_.n_kv * c_.head_dim;
         const int q_min = pos0;
         const int k_begin = (swa_w > 0 && q_min >= swa_w) ? (q_min - swa_w + 1) : 0;

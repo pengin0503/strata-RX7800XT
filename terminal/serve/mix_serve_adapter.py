@@ -342,6 +342,21 @@ def normalize_lora_specs(raw: object, default_scale: float = 1.0) -> Tuple[LoraA
     return tuple(out)
 
 
+_LORA_VRAM_HEURISTICS: Tuple[Tuple[Tuple[str, ...], float], ...] = (
+    (("heretic-v3",), 190.4),
+    (("heretic",), 240.0),
+    (("cyber-lora",), 70.94),
+    (("repair-lora",), 3.82),
+    (("japanese-fix",), 32.0),
+    (("antislop", "anti-slop"), 26.0),
+    (("omp-v3",), 48.0),
+    (("swiftfly",), 43.0),
+    (("stem-rft", "cot-compress"), 2.0),
+    (("uncensored-lora",), 138.0),
+    (("pi-lora",), 48.0),
+)
+
+
 def estimate_lora_vram_mib(loras: object) -> float:
     """Estimate total resident VRAM (MiB) for active LoRA adapters."""
     specs = normalize_lora_specs(loras)
@@ -358,36 +373,11 @@ def estimate_lora_vram_mib(loras: object) -> float:
             size_mib = os.path.getsize(spec.path) / 1048576.0
             mib = min(max(0.0, size_mib), LORA_VRAM_FILE_CAP_MIB)
         else:
-            fname = os.path.basename(spec.path).lower()
-            if "heretic-v3" in fname or "heretic_v3" in fname:
-                mib = 190.4
-            elif "heretic" in fname:
-                mib = 240.0
-            elif "cyber-lora" in fname or "cyber_lora" in fname:
-                mib = 70.94
-            elif "repair-lora" in fname or "repair_lora" in fname:
-                mib = 3.82
-            elif "japanese-fix" in fname or "japanese_fix" in fname:
-                mib = 32.0
-            elif "antislop" in fname or "anti-slop" in fname or "anti_slop" in fname:
-                mib = 26.0
-            elif "omp-v3" in fname or "omp_v3" in fname:
-                mib = 48.0
-            elif "swiftfly" in fname:
-                mib = 43.0
-            elif (
-                "stem_rft" in fname
-                or "stem-rft" in fname
-                or "cot_compress" in fname
-                or "cot-compress" in fname
-            ):
-                mib = 2.0
-            elif "uncensored-lora" in fname or "uncensored_lora" in fname:
-                mib = 138.0
-            elif "pi-lora" in fname or "pi_lora" in fname:
-                mib = 48.0
-            else:
-                mib = LORA_VRAM_DEFAULT_MIB
+            fname = os.path.basename(spec.path).lower().replace("_", "-")
+            mib = next(
+                (val for markers, val in _LORA_VRAM_HEURISTICS if any(m in fname for m in markers)),
+                LORA_VRAM_DEFAULT_MIB,
+            )
         total_mib += mib
     return round(total_mib, 2)
 
@@ -529,10 +519,13 @@ def build_mix_serve_plan(
     if model_path:
         _mdir = os.path.dirname(model_path)
         if _mdir and os.path.isdir(_mdir):
-            _mtp_cands = sorted(
-                f for f in os.listdir(_mdir)
-                if f.endswith(".strata") and "mtp" in f.lower()
-            )
+            try:
+                _mtp_cands = sorted(
+                    f for f in os.listdir(_mdir)
+                    if f.endswith(".strata") and "mtp" in f.lower()
+                )
+            except OSError:
+                _mtp_cands = []
             if _mtp_cands:
                 _ptq = [f for f in _mtp_cands if "ptq" in f.lower()]
                 _mtp_file = os.path.join(_mdir, _ptq[0] if _ptq else _mtp_cands[0])
@@ -607,6 +600,15 @@ def build_mix_serve_plan(
     )
 
 
+def _parse_kv_fields(tokens: Sequence[str]) -> Dict[str, str]:
+    kv: Dict[str, str] = {}
+    for item in tokens:
+        if "=" in item:
+            k, v = item.split("=", 1)
+            kv[k] = v
+    return kv
+
+
 def parse_mix_serve_line(line: str) -> Dict[str, object]:
     """Parse one stdout line from ``strata-mix --serve`` (q4_serve wire protocol)."""
     stripped = line.strip()
@@ -615,58 +617,38 @@ def parse_mix_serve_line(line: str) -> Dict[str, object]:
     parts = stripped.split()
     tag = parts[0]
 
-    if tag == "INFO":
-        kv: Dict[str, str] = {}
-        for item in parts[1:]:
-            if "=" in item:
-                k, v = item.split("=", 1)
-                kv[k] = v
-        return {"kind": "INFO", "fields": kv}
-    if tag == "READY" and len(parts) >= 2:
-        return {
-            "kind": "READY",
-            "max_ctx": int(parts[1]),
-            "supports_stop": "stop" in parts[2:],
-        }
-    if tag == "RESUME" and len(parts) >= 2:
-        return {"kind": "RESUME", "reused_tokens": int(parts[1])}
-    if tag == "PP" and len(parts) >= 5:
-        return {
-            "kind": "PP",
-            "done": int(parts[1]),
-            "total": int(parts[2]),
-            "ms": float(parts[3]),
-            "tok_s": float(parts[4]),
-        }
-    if tag == "T" and len(parts) >= 2:
-        return {"kind": "T", "token_id": int(parts[1])}
-    if tag in ("STAT", "DONE"):
-        kv = {}
-        for item in parts[1:]:
-            if "=" in item:
-                k, v = item.split("=", 1)
-                kv[k] = v
-        return {"kind": tag, "fields": kv}
+    if tag in ("INFO", "STAT", "DONE"):
+        return {"kind": tag, "fields": _parse_kv_fields(parts[1:])}
     if tag == "OK" and len(parts) >= 2:
-        kv = {}
-        for item in parts[2:]:
-            if "=" in item:
-                k, v = item.split("=", 1)
-                kv[k] = v
-        return {"kind": "OK", "command": parts[1], "fields": kv}
-    if tag == "LORA" and len(parts) >= 2:
-        try:
-            idx = int(parts[1])
-        except ValueError:
-            return {"kind": "UNKNOWN", "raw": stripped}
-        kv = {}
-        for item in parts[2:]:
-            if "=" in item:
-                k, v = item.split("=", 1)
-                kv[k] = v
-        return {"kind": "LORA", "index": idx, "fields": kv}
+        return {"kind": "OK", "command": parts[1], "fields": _parse_kv_fields(parts[2:])}
     if tag == "ERR":
         return {"kind": "ERR", "message": stripped[3:].strip()}
+    try:
+        if tag == "READY" and len(parts) >= 2:
+            return {
+                "kind": "READY",
+                "max_ctx": int(parts[1]),
+                "supports_stop": "stop" in parts[2:],
+            }
+        if tag == "RESUME" and len(parts) >= 2:
+            return {"kind": "RESUME", "reused_tokens": int(parts[1])}
+        if tag == "PP" and len(parts) >= 5:
+            ms, tok_s = float(parts[3]), float(parts[4])
+            if not (math.isfinite(ms) and math.isfinite(tok_s)):
+                return {"kind": "UNKNOWN", "raw": stripped}
+            return {
+                "kind": "PP",
+                "done": int(parts[1]),
+                "total": int(parts[2]),
+                "ms": ms,
+                "tok_s": tok_s,
+            }
+        if tag == "T" and len(parts) >= 2:
+            return {"kind": "T", "token_id": int(parts[1])}
+        if tag == "LORA" and len(parts) >= 2:
+            return {"kind": "LORA", "index": int(parts[1]), "fields": _parse_kv_fields(parts[2:])}
+    except ValueError:
+        return {"kind": "UNKNOWN", "raw": stripped}
     return {"kind": "UNKNOWN", "raw": stripped}
 
 
@@ -740,11 +722,7 @@ class MockMixServeSession:
         max_new = int(parts[1])
         token_str = parts[-1]
         prompt_tokens = [int(t) for t in token_str.split(",") if t]
-        params: Dict[str, str] = {}
-        for item in parts[2:-1]:
-            if "=" in item:
-                k, v = item.split("=", 1)
-                params[k] = v
+        params = _parse_kv_fields(parts[2:-1])
 
         temperature = float(params.get("temperature", "0.0"))
         can_resume = (
@@ -890,31 +868,27 @@ _RE_JAPANESE_KANA = re.compile(r"[\u3040-\u309F\u30A0-\u30FF]")
 _RE_CJK = re.compile(r"[\u4E00-\u9FFF]")
 
 
+_LORA_ROLE_MARKERS: Tuple[Tuple[Tuple[str, ...], str], ...] = (
+    (("heretic-v3",), "heretic_v3"),
+    (("cyber-lora",), "cyber_uncensored"),
+    (("repair-lora",), "repair"),
+    (("japanese-fix", "heretic"), "japanese_fix"),
+    (("antislop", "anti-slop"), "antislop_v2"),
+    (("omp-v3",), "omp_v3"),
+    (("swiftfly",), "swiftfly"),
+    (("stem-rft",), "stem_rft_v4"),
+    (("cot-compress",), "cot_compress"),
+    (("pi-lora",), "pi_lora"),
+    (("uncensored",), "uncensored"),
+)
+
+
 def _identify_lora_role(path: str) -> Optional[str]:
-    fname = os.path.basename(path).lower()
-    if "heretic-v3" in fname or "heretic_v3" in fname:
-        return "heretic_v3"
-    if "cyber-lora" in fname or "cyber_lora" in fname:
-        return "cyber_uncensored"
-    if "repair-lora" in fname or "repair_lora" in fname:
-        return "repair"
-    if "japanese-fix" in fname or "japanese_fix" in fname or "heretic" in fname:
-        return "japanese_fix"
-    if "antislop" in fname or "anti-slop" in fname or "anti_slop" in fname:
-        return "antislop_v2"
-    if "omp-v3" in fname or "omp_v3" in fname:
-        return "omp_v3"
-    if "swiftfly" in fname:
-        return "swiftfly"
-    if "stem_rft" in fname or "stem-rft" in fname:
-        return "stem_rft_v4"
-    if "cot_compress" in fname or "cot-compress" in fname:
-        return "cot_compress"
-    if "pi-lora" in fname or "pi_lora" in fname:
-        return "pi_lora"
-    if "uncensored-lora" in fname or "uncensored_lora" in fname or "uncensored" in fname:
-        return "uncensored"
-    return None
+    fname = os.path.basename(path).lower().replace("_", "-")
+    return next(
+        (role for markers, role in _LORA_ROLE_MARKERS if any(m in fname for m in markers)),
+        None,
+    )
 
 
 def _extract_prompt_text_and_images(messages: object) -> Tuple[str, bool]:
@@ -1100,9 +1074,10 @@ def compute_lora_synergy_metrics(
     fits_vram = vram_headroom_mib >= PEAK_VRAM_SAFETY_MARGIN_MIB
 
     uncensored_conflict = detect_double_uncensoring_conflict(specs)
-    ja_fix_count = sum(1 for sp in active_specs if _identify_lora_role(sp.path) == "japanese_fix")
+    active_roles = [_identify_lora_role(sp.path) for sp in active_specs]
+    ja_fix_count = sum(1 for r in active_roles if r == "japanese_fix")
     has_heretic = any("heretic" in os.path.basename(sp.path).lower() for sp in active_specs)
-    has_standalone_uncensored = any(_identify_lora_role(sp.path) == "uncensored" for sp in active_specs)
+    has_standalone_uncensored = "uncensored" in active_roles
 
     if active_count <= 1:
         interference_risk = "none"
@@ -1207,6 +1182,25 @@ def compute_lora_synergy_metrics(
     }
 
 
+_VALID_OS_PROFILES = frozenset(OS_PROFILE_ALIASES) | frozenset(OS_VRAM_CAPS_MIB)
+
+
+def _validate_preset_id(preset_id: str) -> str:
+    pid = str(preset_id or "").strip()
+    if pid not in LORA_ALPHA_STACK_PRESETS:
+        valid = ", ".join(sorted(LORA_ALPHA_STACK_PRESETS))
+        raise ValueError(f"Unknown preset_id {preset_id!r}. Valid presets: {valid}")
+    return pid
+
+
+def _validate_os_profile(os_profile: str) -> str:
+    profile = str(os_profile or "").strip()
+    if profile not in _VALID_OS_PROFILES:
+        valid_str = ", ".join(sorted(_VALID_OS_PROFILES))
+        raise ValueError(f"Unknown os_profile {os_profile!r}. Valid profiles: {valid_str}")
+    return profile
+
+
 def build_super_lora_cli_command(
     preset_id: str = "all_in_one_super_lora",
     method: str = "knots",
@@ -1220,10 +1214,7 @@ def build_super_lora_cli_command(
     prune_threshold: float = 1e-4,
 ) -> str:
     """Build the ``scripts/mix_lora_tool.py build-super-lora`` CLI command string."""
-    pid = str(preset_id or "").strip()
-    if pid not in LORA_ALPHA_STACK_PRESETS:
-        valid = ", ".join(sorted(LORA_ALPHA_STACK_PRESETS))
-        raise ValueError(f"Unknown preset_id {preset_id!r}. Valid presets: {valid}")
+    pid = _validate_preset_id(preset_id)
 
     merge_method = str(method or "").strip().lower()
     valid_methods = ("linear", "additive", "ties", "dare", "orthogonal", "knots")
@@ -1298,11 +1289,7 @@ def build_verify_super_lora_cli_command(
     if not path_str:
         raise ValueError(f"merged_path must be a non-empty path: {merged_path!r}")
 
-    profile = str(os_profile or "").strip()
-    valid_profiles = set(OS_PROFILE_ALIASES.keys()) | set(OS_VRAM_CAPS_MIB.keys())
-    if profile not in valid_profiles:
-        valid_str = ", ".join(sorted(valid_profiles))
-        raise ValueError(f"Unknown os_profile {os_profile!r}. Valid profiles: {valid_str}")
+    profile = _validate_os_profile(os_profile)
 
     return " ".join(
         [
@@ -1321,16 +1308,8 @@ def build_auto_tune_super_lora_cli_command(
     os_profile: str = "ubuntu_2404_display",
 ) -> str:
     """Build the ``scripts/bench_mix_lora.py --auto-tune-super-lora`` CLI command string."""
-    pid = str(preset_id or "").strip()
-    if pid not in LORA_ALPHA_STACK_PRESETS:
-        valid = ", ".join(sorted(LORA_ALPHA_STACK_PRESETS))
-        raise ValueError(f"Unknown preset_id {preset_id!r}. Valid presets: {valid}")
-
-    profile = str(os_profile or "").strip()
-    valid_profiles = set(OS_PROFILE_ALIASES.keys()) | set(OS_VRAM_CAPS_MIB.keys())
-    if profile not in valid_profiles:
-        valid_str = ", ".join(sorted(valid_profiles))
-        raise ValueError(f"Unknown os_profile {os_profile!r}. Valid profiles: {valid_str}")
+    pid = _validate_preset_id(preset_id)
+    profile = _validate_os_profile(os_profile)
 
     return " ".join(
         [

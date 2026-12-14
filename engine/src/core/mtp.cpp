@@ -114,23 +114,20 @@ namespace {
 
 constexpr float EPS = 1e-6f;
 
+bool env_flag_1(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] == '1';
+}
 // #783 PR-i: STRATA_MTP_CATCHUP_ALL=1 catches the drafter's K/V up for the whole verified window, rejected rows included
 bool mtp_catchup_all() {
     const char* v = std::getenv("STRATA_MTP_CATCHUP_ALL");
-    const bool on = (v != nullptr && v[0] != '\0' && v[0] != '0');
-    return on;
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
 }
-// STRATA_MTP_Q8_SM60=1 (opt-in, with STRATA_Q8_SM60=1): the drafter's own Q8_0 matrices (the draft head's subset,
-// the projections) run on the Pascal GEMV too (the drafts differ in rounding only: the Pascal kernel sums in another
-// order; the replies do not depend on the drafts)
+// STRATA_MTP_Q8_SM60=1 (opt-in, with STRATA_Q8_SM60=1): run the drafter's own Q8_0 matrices on the Pascal GEMV
 #if defined(STRATA_USE_HIP)
 constexpr bool mtp_q8_sm60() noexcept { return false; }
 #else
-bool mtp_q8_sm60() {
-    const char* v = std::getenv("STRATA_MTP_Q8_SM60");
-    const bool on = (v != nullptr && v[0] == '1');
-    return on;
-}
+bool mtp_q8_sm60() { return env_flag_1("STRATA_MTP_Q8_SM60"); }
 #endif
 constexpr int GGML_Q8_0 = 8;
 constexpr int GGML_Q4_0 = 2;
@@ -169,17 +166,15 @@ strata::kernels::QsaShapes shapes_of(const ModelGeometry& g) { return qsa_shapes
 #define STRATA_FILE_TELL64(f) ftello(f)
 #endif
 
+struct FileCloser {
+    FILE* f;
+    ~FileCloser() { if (f != nullptr) std::fclose(f); }
+};
+
 bool read_file(const std::string& path, std::vector<uint8_t>& out) {
-    // Loader fix (0.1.15+loaderfix.2): `ifstream::read` reaches the disk as 4095-byte reads on MSVC - the same
-    // split `load_experts_ranges` had - so the drafter's 111 MiB dense blob paid 4 KiB per operation on a cold
-    // start.  `fread` passes a request bigger than the stream buffer straight to `ReadFile()`.
     FILE* f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) return false;
-    // A `FILE*` has no destructor and the short-read path below returns early: the guard closes on every path.
-    struct Closer {
-        FILE* f;
-        ~Closer() { if (f != nullptr) std::fclose(f); }
-    } closer{f};
+    FileCloser closer{f};
 #if defined(__linux__)
     struct stat st{};
     if (fstat(fileno(f), &st) != 0 || st.st_size < 0) return false;
@@ -230,10 +225,7 @@ bool file_size_bytes(const std::string& path, uint64_t& out_bytes) {
 #else
     FILE* f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) return false;
-    struct Closer {
-        FILE* f;
-        ~Closer() { if (f != nullptr) std::fclose(f); }
-    } closer{f};
+    FileCloser closer{f};
     if (STRATA_FILE_SEEK64(f, 0, SEEK_END) != 0) return false;
     const long long n = (long long) STRATA_FILE_TELL64(f);
     if (n < 0) return false;
@@ -359,11 +351,12 @@ float mtp_adaptive_env_f(const char* name, float def, float lo, float hi) {
     if (!v || !*v) return def;
     char* end = nullptr;
     const float x = std::strtof(v, &end);
-    return (end != v && *end == '\0' && x >= lo && x <= hi) ? x : def;
+    return (end != v && *end == '\0' && std::isfinite(x) && x >= lo && x <= hi) ? x : def;
 }
 struct MtpAdaptiveSpec {
     float ema_acc = 0.0f;
     float ema_prop = 0.0f;
+    int samples = 0;
     int cur_cap = 0;
     int prev_prop = 0;
     int cooldown = 0;
@@ -398,8 +391,14 @@ int mtp_adaptive_spec_cap(const MtpDrafter* self, int64_t p, int a, int max_step
     if (st.prev_prop > 0) {
         const int acc = std::max(0, std::min(a, st.prev_prop));
         constexpr float kAlpha = 0.25f;
-        st.ema_acc = (1.0f - kAlpha) * st.ema_acc + kAlpha * (float) acc;
-        st.ema_prop = (1.0f - kAlpha) * st.ema_prop + kAlpha * (float) st.prev_prop;
+        if (st.samples == 0) {
+            st.ema_acc = (float) acc;
+            st.ema_prop = (float) st.prev_prop;
+        } else {
+            st.ema_acc = (1.0f - kAlpha) * st.ema_acc + kAlpha * (float) acc;
+            st.ema_prop = (1.0f - kAlpha) * st.ema_prop + kAlpha * (float) st.prev_prop;
+        }
+        if (st.samples < 1000000) ++st.samples;
         if (acc == st.prev_prop && st.prev_prop == st.cur_cap) {
             ++st.full_streak;
         } else {
@@ -410,7 +409,7 @@ int mtp_adaptive_spec_cap(const MtpDrafter* self, int64_t p, int a, int max_step
             ++st.cur_cap;
             st.full_streak = 0;
             st.cooldown = 2;
-        } else if (st.cooldown == 0 && st.ema_prop >= 1.5f) {
+        } else if (st.cooldown == 0 && st.samples >= 2 && st.ema_prop > 0.0f) {
             const float rate = st.ema_acc / st.ema_prop;
             if (rate < lo && st.cur_cap > 1) {
                 --st.cur_cap;

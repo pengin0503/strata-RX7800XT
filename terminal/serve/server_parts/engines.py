@@ -7,10 +7,10 @@ import json
 import math
 import os
 import queue
-import time
-import platform
 import re
+import select
 import signal
+import time
 import struct
 import subprocess
 import sys
@@ -221,13 +221,8 @@ def start_failure_hint(log: str | None, offset: int) -> str:
     """#474: what to change when the engine stopped at the start because the MTP draft head did not fit the VRAM
     left: the engine's own `strata mtp:` lines after that failure (0.1.36+: what it needs, what is free, the smaller
     subsets), else the same advice in words for an older engine.  "" for any other failure: the log says why."""
-    if not log:
-        return ""
-    try:
-        with open(log, "rb") as f:
-            f.seek(max(0, offset))
-            text = f.read(1 << 20).decode("utf-8", "replace")
-    except (OSError, ValueError):
+    text = start_log_text(log, offset)
+    if not text:
         return ""
     if DRAFT_HEAD_FAIL not in text:
         return commit_failure_hint(text)
@@ -314,8 +309,15 @@ def cpu_isa_words() -> tuple:
         text = Path("/proc/cpuinfo").read_text(errors="replace")
     except OSError:
         return "", []
-    model = next((x.split(":", 1)[1].strip() for x in text.splitlines() if x.lower().startswith("model name")), "")
-    flags = next((x.split(":", 1)[1].split() for x in text.splitlines() if x.lower().startswith("flags")), [])
+    model, flags = "", []
+    for line in text.splitlines():
+        low = line.lower()
+        if not model and low.startswith("model name"):
+            model = line.split(":", 1)[1].strip()
+        elif not flags and low.startswith("flags"):
+            flags = line.split(":", 1)[1].split()
+        if model and flags:
+            break
     have = ", ".join(f"{f} {'yes' if f in flags else 'NO'}" for f in ("avx", "avx2", "fma", "f16c", "avx512f"))
     missing = [f for f in ("avx", "avx2", "fma", "f16c") if f not in flags]
     return f"{model or 'this CPU'} ({have})", missing
@@ -354,15 +356,8 @@ def start_exit_note(rc: int | None, exe=None) -> str:
 def start_log_marks(log: str | None, offset: int) -> list:
     """The GPU runtime failure texts (TRANSIENT_START_MARKS) this start wrote to the log: what lets a retry notice say the
     GPU runtime failed.  [] when none, or no log."""
-    if not log:
-        return []
-    try:
-        with open(log, "rb") as f:
-            f.seek(offset)
-            text = f.read(64 * 1024).decode("utf-8", "replace")
-    except (OSError, ValueError):
-        return []
-    return [m for m in TRANSIENT_START_MARKS if m in text]
+    text = start_log_text(log, offset, limit=64 * 1024)
+    return [m for m in TRANSIENT_START_MARKS if m in text] if text else []
 
 
 # A start that ends at once with the GPU runtime's own failure and none of the engine's lines: on ROCm, a start right
@@ -435,6 +430,18 @@ FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed ou
                   "ERR verify: the GPU stopped waiting")
 
 
+_STAGE_PART_RE = re.compile(r"([0-9]{1,5})-([0-9]{1,5}) \(CUDA([0-9]{1,2})\)")
+_EXPERT_CACHE_DEV_RE = re.compile(r"--expert-cache-device([123])")
+_VISIBLE_DEVICES_RE = re.compile(r"[0-9]{1,5}(?:,[0-9]{1,5}){0,15}")
+_BSTAT_RE = re.compile(r"BSTAT ([1-9][0-9]{0,8}) ([1-9][0-9]{0,9}) ([1-9][0-9]{0,9}) ([1-9][0-9]{0,9})\r?\n?")
+_PSTAT_RE = re.compile(r"PSTAT (?:[2-9]|1[0-6]) [1-9][0-9]{0,10}(?: (?:0|[1-9][0-9]{0,10})){2,16}\r?\n?")
+_HIP_DEVICE_RE = re.compile(r"device\s+(\d+):\s*(.*)$")
+_HIP_ARCH_RE = re.compile(r"arch\s+(gfx[0-9a-f]+)\s*,\s*([\d.]+)\s*GiB(.*)$")
+_HIP_COMPILED_FOR_RE = re.compile(r"compiled for \(([^)]*)\)")
+_ARCH_SPLIT_RE = re.compile(r"[;,\s]+")
+_DIGITS_RE = re.compile(r"\d+")
+
+
 def parse_engine_stage_line(line: str) -> list[dict] | None:
     """Accept only the engine's final, contiguous stage plan (inclusive layer ends)."""
     prefix = "strata serve: layer split: layers "
@@ -447,7 +454,7 @@ def parse_engine_stage_line(line: str) -> list[dict] | None:
         return None
     stages, next_layer = [], 0
     for i, part in enumerate(parts):
-        match = re.fullmatch(r"([0-9]{1,5})-([0-9]{1,5}) \(CUDA([0-9]{1,2})\)", part)
+        match = _STAGE_PART_RE.fullmatch(part)
         if match is None:
             return None
         first, last, ordinal = map(int, match.groups())
@@ -491,7 +498,7 @@ def helper_gpus(cfg: dict, env: dict | None) -> list[tuple[int, str]]:
     for i, a in enumerate(args[:-1]):
         value = args[i + 1]
         ordinal, role = None, None
-        m = re.fullmatch(r"--expert-cache-device([123])", a)
+        m = _EXPERT_CACHE_DEV_RE.fullmatch(a)
         if m and (value == "auto" or (value.isdigit() and int(value) > 0)):
             ordinal, role = int(m.group(1)), "helper cache"
         elif a == "--peer-device" and value.isdigit() and int(value) > 0:
@@ -509,7 +516,7 @@ def visible_device_order(env: dict | None, backend: str | None) -> list[int]:
         return []
     name = "HIP_VISIBLE_DEVICES" if backend == "hip" else "CUDA_VISIBLE_DEVICES"
     value = (env or {}).get(name)
-    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,5}(?:,[0-9]{1,5}){0,15}", value):
+    if not isinstance(value, str) or not _VISIBLE_DEVICES_RE.fullmatch(value):
         return []
     devices = [int(part) for part in value.split(",")]
     return devices if all(0 <= device <= 65535 for device in devices) and len(set(devices)) == len(devices) else []
@@ -530,8 +537,7 @@ def parse_batch_window_sample(line: str) -> dict | None:
     """Read an opt-in engine BSTAT sample; rows are verifier work, not emitted tokens."""
     if len(line) > 80:
         return None
-    match = re.fullmatch(r"BSTAT ([1-9][0-9]{0,8}) ([1-9][0-9]{0,9}) "
-                         r"([1-9][0-9]{0,9}) ([1-9][0-9]{0,9})\r?\n?", line)
+    match = _BSTAT_RE.fullmatch(line)
     if match is None:
         return None
     windows, rows, active, elapsed_ms = map(int, match.groups())
@@ -543,8 +549,7 @@ def parse_batch_window_sample(line: str) -> dict | None:
 
 def parse_stage_in_flight_sample(line: str) -> dict | None:
     """Read bounded PSTAT host scheduling spans; these are not GPU utilization."""
-    if len(line) > 256 or re.fullmatch(
-            r"PSTAT (?:[2-9]|1[0-6]) [1-9][0-9]{0,10}(?: (?:0|[1-9][0-9]{0,10})){2,16}\r?\n?", line) is None:
+    if len(line) > 256 or _PSTAT_RE.fullmatch(line) is None:
         return None
     parts = line.strip().split(" ")
     stages, elapsed_us = int(parts[1]), int(parts[2])
@@ -749,7 +754,7 @@ def engine_silence_s(cfg: dict) -> float:
     v = cfg.get("engine_silence_s")
     if v is None:
         return ENGINE_SILENCE_S
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
         raise ValueError(f'"engine_silence_s" must be a number of seconds >= 0 (0 = no limit), not {v!r}')
     return float(v)
 
@@ -910,7 +915,7 @@ def learned_profile_args(cfg: dict, args: list[str]) -> list[str]:
         return args
     args = args + ["--expert-profile-save", save]
     every = cfg.get("expert_profile_save_every")
-    if isinstance(every, (int, float)) and not isinstance(every, bool) and every >= 0:
+    if isinstance(every, (int, float)) and not isinstance(every, bool) and math.isfinite(every) and every >= 0:
         args += ["--expert-profile-save-every", str(every)]
     if "--expert-profile" in args[:-1]:
         i = args.index("--expert-profile") + 1
@@ -932,6 +937,7 @@ def draft_costs_default(platform: str | None = None) -> bool:
     return (platform or sys.platform) in DRAFT_COSTS_DEFAULT_PLATFORMS
 
 
+_engine_texts_lock = threading.Lock()
 _engine_texts: dict = {}
 
 
@@ -943,13 +949,17 @@ def engine_has_text(exe: str, needle: bytes) -> bool | None:
     except (OSError, ValueError):
         return None
     key = (str(exe), st.st_size, st.st_mtime_ns, needle)
-    if key not in _engine_texts:
-        try:
-            with open(exe, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
-                _engine_texts[key] = data.find(needle) >= 0
-        except (OSError, ValueError):
-            _engine_texts[key] = None
-    return _engine_texts[key]
+    with _engine_texts_lock:
+        if key in _engine_texts:
+            return _engine_texts[key]
+    try:
+        with open(exe, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            result: bool | None = data.find(needle) >= 0
+    except (OSError, ValueError):
+        result = None
+    with _engine_texts_lock:
+        _engine_texts[key] = result
+    return result
 
 
 def draft_costs_dir() -> Path:
@@ -1005,7 +1015,11 @@ def hip_speed_scores(indices: list[int], root: str = "/sys/class/kfd/kfd/topolog
     for n in nodes:
         try:
             with open(os.path.join(root, str(n), "properties")) as fh:
-                props = dict(line.split() for line in fh if len(line.split()) == 2)
+                props = {}
+                for line in fh:
+                    kv = line.split()
+                    if len(kv) == 2:
+                        props[kv[0]] = kv[1]
             simd, clk = int(props.get("simd_count", 0)), int(props.get("max_engine_clk_fcompute", 0))
         except (OSError, ValueError):
             continue
@@ -1029,13 +1043,13 @@ def parse_hip_devices(text: str) -> list[dict]:
     found: list[dict] = []
     for line in text.splitlines():
         s = line.strip()
-        m = re.match(r"device\s+(\d+):\s*(.*)$", s)
+        m = _HIP_DEVICE_RE.match(s)
         if m:
             found.append({"index": int(m.group(1)), "name": m.group(2).strip(), "arch": "", "vram_gb": 0.0, "integrated": False, "cannot_run": None})
             continue
         if not found:
             continue
-        a = re.match(r"arch\s+(gfx[0-9a-f]+)\s*,\s*([\d.]+)\s*GiB(.*)$", s)
+        a = _HIP_ARCH_RE.match(s)
         if a and not found[-1]["arch"]:
             found[-1]["arch"], found[-1]["vram_gb"] = a.group(1), float(a.group(2))
             found[-1]["integrated"] = "integrated" in a.group(3)      # a newer engine says so itself
@@ -1049,7 +1063,7 @@ def parse_hip_devices(text: str) -> list[dict]:
 def hip_no_card_message(devices: list[dict]) -> str:
     """The plain line when the engine has code for none of the computer's cards."""
     cards = ", ".join(f"{d['name'] or 'graphics card'} ({d['arch'] or 'unknown'}{', integrated' if d['integrated'] else ''})" for d in devices)
-    built = next((m.group(1) for d in devices for m in [re.search(r"compiled for \(([^)]*)\)", d["cannot_run"] or "")] if m), "")
+    built = next((m.group(1) for d in devices for m in [_HIP_COMPILED_FOR_RE.search(d["cannot_run"] or "")] if m), "")
     text = f"[strata] none of this computer's graphics cards has code in this Strata engine{f' (it is built for {built})' if built else ''}. Cards found: {cards}."
     note = engine_component.no_package_note([d["arch"] for d in devices])
     return text + (f" {note}" if note else "")
@@ -1131,10 +1145,10 @@ def build_arch_numbers(value) -> list[int]:
     character, which said "built for sm_0, sm_1, sm_2 ..." on every Pascal card (0.2.16 retest, p1004)."""
     if value is None or value == "":
         return []
-    parts = list(value) if isinstance(value, (list, tuple, set)) else re.split(r"[;,\s]+", str(value))
+    parts = list(value) if isinstance(value, (list, tuple, set)) else _ARCH_SPLIT_RE.split(str(value))
     found = set()
     for part in parts:
-        m = re.search(r"\d+", str(part))
+        m = _DIGITS_RE.search(str(part))
         if m:
             found.add(int(m.group()))
     return sorted(found)
@@ -1228,7 +1242,6 @@ def prepare_mix_serve_launch(
     base_env: dict | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Build sanitized ``strata-mix --serve`` args (without leading binary/--serve) and env."""
-    import math
     from serve import mix_serve_adapter
     from serve.server_parts.engines_mix import apply_mix_track1_4_env, ensure_rocm_ld_library_path
 
@@ -1356,7 +1369,8 @@ def extract_mix_loras_from_args(args: list[str] | tuple[str, ...] | None) -> lis
             i += 2
             if i + 1 < len(seq) and seq[i] == "--lora-scale":
                 try:
-                    scale = float(seq[i + 1])
+                    cand = float(seq[i + 1])
+                    scale = cand if math.isfinite(cand) else 1.0
                 except ValueError:
                     scale = 1.0
                 i += 2
@@ -1364,7 +1378,8 @@ def extract_mix_loras_from_args(args: list[str] | tuple[str, ...] | None) -> lis
         elif tok == "--lora-scaled" and i + 2 < len(seq):
             path = seq[i + 1]
             try:
-                scale = float(seq[i + 2])
+                cand = float(seq[i + 2])
+                scale = cand if math.isfinite(cand) else 1.0
             except ValueError:
                 scale = 1.0
             raw_specs.append({"path": path, "scale": scale})
@@ -1402,17 +1417,22 @@ def validate_lora_scale_request(
     return index, scale_f
 
 
-def parse_lora_scale_response(line: str) -> tuple[int, float]:
-    """Parse one response line from ``strata-mix --serve`` for ``LORA_SCALE <idx> <scale>``."""
+def _check_lora_cmd_response(line: str, cmd_name: str) -> str:
     text = (line or "").strip()
     if not text:
-        raise RuntimeError("empty response from engine for LORA_SCALE")
+        raise RuntimeError(f"empty response from engine for {cmd_name}")
     if text.startswith("ERR"):
-        msg = text[3:].strip() or "engine refused LORA_SCALE command"
+        msg = text[3:].strip() or f"engine refused {cmd_name} command"
         low = msg.lower()
         if "invalid lora idx" in low or "out of range" in low:
             raise IndexError(msg)
         raise ValueError(msg)
+    return text
+
+
+def parse_lora_scale_response(line: str) -> tuple[int, float]:
+    """Parse one response line from ``strata-mix --serve`` for ``LORA_SCALE <idx> <scale>``."""
+    text = _check_lora_cmd_response(line, "LORA_SCALE")
     parts = text.split()
     if len(parts) >= 4 and parts[0] == "OK" and parts[1] == "LORA_SCALE":
         try:
@@ -1428,15 +1448,7 @@ def parse_lora_scale_response(line: str) -> tuple[int, float]:
 
 def parse_lora_layer_mask_response(line: str) -> tuple[int, int, int, float]:
     """Parse one response line from ``strata-mix --serve`` for ``LORA_LAYER_MASK <idx> <start> <end> <scale>``."""
-    text = (line or "").strip()
-    if not text:
-        raise RuntimeError("empty response from engine for LORA_LAYER_MASK")
-    if text.startswith("ERR"):
-        msg = text[3:].strip() or "engine refused LORA_LAYER_MASK command"
-        low = msg.lower()
-        if "invalid lora idx" in low or "out of range" in low:
-            raise IndexError(msg)
-        raise ValueError(msg)
+    text = _check_lora_cmd_response(line, "LORA_LAYER_MASK")
     parts = text.split()
     if len(parts) >= 6 and parts[0] == "OK" and parts[1] == "LORA_LAYER_MASK":
         try:
@@ -1612,25 +1624,31 @@ def classify_lora_task_intent(
     return "general", False
 
 
+_ENGINE_LORA_ROLE_MARKERS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("japanese-fix", "ja-fix", "os-ja", "heretic"), "japanese_fix"),
+    (("antislop", "anti-slop"), "antislop_v2"),
+    (("omp-v3",), "omp_v3"),
+    (("swiftfly",), "swiftfly_2_0"),
+    (("stem-rft", "stem-lora"), "stem_rft_v4"),
+    (("cot-compress",), "cot_compress_rft"),
+    (("uncensored-lora", "uncensored-r2", "openuncensored"), "uncensored_r2"),
+    (("pi-lora", "pi-coding"), "pi_coding_070"),
+)
+
+
 def _identify_lora_role(path: str) -> str | None:
-    low = os.path.basename(str(path)).lower()
-    if "japanese-fix" in low or "japanese_fix" in low or "ja-fix" in low or "os-ja" in low or "heretic" in low:
-        return "japanese_fix"
-    if "antislop" in low or "anti-slop" in low or "anti_slop" in low:
-        return "antislop_v2"
-    if "omp-v3" in low or "omp_v3" in low:
-        return "omp_v3"
-    if "swiftfly" in low:
-        return "swiftfly_2_0"
-    if "stem_rft" in low or "stem-lora" in low:
-        return "stem_rft_v4"
-    if "cot_compress" in low or "cot-compress" in low:
-        return "cot_compress_rft"
-    if "uncensored-lora" in low or "uncensored_r2" in low or "openuncensored" in low:
-        return "uncensored_r2"
-    if "pi-lora" in low or "pi_coding" in low:
-        return "pi_coding_070"
-    return None
+    low = os.path.basename(str(path)).lower().replace("_", "-")
+    return next(
+        (role for markers, role in _ENGINE_LORA_ROLE_MARKERS if any(m in low for m in markers)),
+        None,
+    )
+
+
+def _sum_lora_vram_mib(items) -> float:
+    return round(
+        sum(float(item.get("estimated_vram_mib", 0.0)) for item in items if isinstance(item, dict)),
+        2,
+    )
 
 
 class MixServeLoraSession:
@@ -1697,24 +1715,17 @@ class MixServeLoraSession:
     @property
     def estimated_vram_mib(self) -> float:
         with self._lock:
-            return round(
-                sum(float(item.get("estimated_vram_mib", 0.0)) for item in self._loras),
-                2,
-            )
+            return _sum_lora_vram_mib(self._loras)
 
     def list_loras(self) -> dict:
         """Return OpenAI-style list payload describing configured/active LoRAs."""
         with self._lock:
             items = [dict(item) for item in self._loras]
-            est = round(
-                sum(float(item.get("estimated_vram_mib", 0.0)) for item in items),
-                2,
-            )
             return {
                 "object": "list",
                 "data": items,
                 "count": len(items),
-                "estimated_vram_mib": est,
+                "estimated_vram_mib": _sum_lora_vram_mib(items),
             }
 
     def _exchange_command(self, cmd: str, timeout: float) -> str:
@@ -1735,12 +1746,13 @@ class MixServeLoraSession:
         except (OSError, ValueError) as exc:
             raise EngineDied(f"failed to send command to engine: {exc}") from exc
 
+        cmd_verb = cmd.split(" ", 1)[0] or "LORA"
         if self.lines is not None:
             deadline = time.monotonic() + max(0.1, float(timeout))
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise EngineDied("the engine did not answer the LORA_SCALE command")
+                    raise EngineDied(f"the engine did not answer the {cmd_verb} command")
                 try:
                     line = self.lines.get(timeout=min(remaining, 1.0))
                 except queue.Empty:
@@ -1759,10 +1771,15 @@ class MixServeLoraSession:
             except (AttributeError, OSError, ValueError):
                 fd = None
             if isinstance(fd, int) and fd >= 0:
-                import select
-                ready, _, _ = select.select([fd], [], [], max(0.1, float(timeout)))
+                eff_wait = max(0.1, float(timeout))
+                if hasattr(select, "poll"):
+                    poller = select.poll()
+                    poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+                    ready = poller.poll(int(eff_wait * 1000.0))
+                else:
+                    ready, _, _ = select.select([fd], [], [], eff_wait)
                 if not ready:
-                    raise EngineDied(f"the engine did not answer command within {timeout:.1f}s")
+                    raise EngineDied(f"the engine did not answer {cmd_verb} within {timeout:.1f}s")
         try:
             raw = stdout.readline()
         except (OSError, ValueError) as exc:
@@ -1800,10 +1817,6 @@ class MixServeLoraSession:
             self._loras[idx]["scale"] = resp_scale
             self._cached_scales[idx] = resp_scale
             items = [dict(item) for item in self._loras]
-            est = round(
-                sum(float(item.get("estimated_vram_mib", 0.0)) for item in items),
-                2,
-            )
             return {
                 "status": "ok",
                 "index": idx,
@@ -1811,7 +1824,7 @@ class MixServeLoraSession:
                 "lora": dict(self._loras[idx]),
                 "loras": items,
                 "count": len(items),
-                "estimated_vram_mib": est,
+                "estimated_vram_mib": _sum_lora_vram_mib(items),
             }
 
 
@@ -1829,15 +1842,11 @@ class MixServeLoraSession:
         """Return runtime LoRA routing, cache-hit, layer-mask, and VRAM engineering telemetry."""
         with self._lock:
             items = [dict(item) for item in self._loras]
-            est = round(
-                sum(float(item.get("estimated_vram_mib", 0.0)) for item in items),
-                2,
-            )
             metrics = _compute_lora_telemetry_metrics(items)
             return {
                 **metrics,
                 "adapter_count": len(items),
-                "estimated_vram_mib": est,
+                "estimated_vram_mib": _sum_lora_vram_mib(items),
                 "total_route_calls": self._total_route_calls,
                 "total_scale_commands_sent": self._total_scale_commands_sent,
                 "total_cache_hits": self._total_cache_hits,
@@ -2046,21 +2055,12 @@ def engine_list_loras(engine) -> dict:
                 "data": data,
                 "count": int(res.get("count", len(data))),
                 "estimated_vram_mib": round(
-                    float(
-                        res.get(
-                            "estimated_vram_mib",
-                            sum(float(item.get("estimated_vram_mib", 0.0)) for item in data if isinstance(item, dict)),
-                        )
-                    ),
+                    float(res.get("estimated_vram_mib", _sum_lora_vram_mib(data))),
                     2,
                 ),
             }
         if isinstance(res, list):
-            est = round(
-                sum(float(item.get("estimated_vram_mib", 0.0)) for item in res if isinstance(item, dict)),
-                2,
-            )
-            return {"object": "list", "data": res, "count": len(res), "estimated_vram_mib": est}
+            return {"object": "list", "data": res, "count": len(res), "estimated_vram_mib": _sum_lora_vram_mib(res)}
     session = get_mix_serve_lora_session(engine)
     if session is not None:
         return session.list_loras()
@@ -2103,7 +2103,7 @@ def _compute_lora_telemetry_metrics(items: list[dict] | None) -> dict:
             "scale": float(item.get("scale", 1.0)),
         }
         est = item.get("estimated_vram_mib")
-        if isinstance(est, (int, float)) and not isinstance(est, bool) and est > 0:
+        if isinstance(est, (int, float)) and not isinstance(est, bool) and math.isfinite(est) and est > 0:
             spec_dict["vram_mib"] = float(est)
         specs.append(spec_dict)
     m = mix_serve_adapter.compute_lora_synergy_metrics(specs, os_profile=os_profile)
@@ -2121,22 +2121,27 @@ def _compute_lora_telemetry_metrics(items: list[dict] | None) -> dict:
     }
 
 
+def _empty_lora_telemetry(data: list[dict] | None = None, *, count: int = 0, estimated_vram_mib: float = 0.0) -> dict:
+    items = list(data or [])
+    return {
+        **_compute_lora_telemetry_metrics(items),
+        "adapter_count": count,
+        "estimated_vram_mib": estimated_vram_mib,
+        "total_route_calls": 0,
+        "total_scale_commands_sent": 0,
+        "total_cache_hits": 0,
+        "layer_mask_commands_sent": 0,
+        "route_counts": {},
+        "last_route": None,
+        "layer_masks": {},
+        "loras": items,
+    }
+
+
 def engine_lora_telemetry(engine) -> dict:
     """Return runtime LoRA telemetry for the active engine."""
     if engine is None:
-        return {
-            **_compute_lora_telemetry_metrics([]),
-            "adapter_count": 0,
-            "estimated_vram_mib": 0.0,
-            "total_route_calls": 0,
-            "total_scale_commands_sent": 0,
-            "total_cache_hits": 0,
-            "layer_mask_commands_sent": 0,
-            "route_counts": {},
-            "last_route": None,
-            "layer_masks": {},
-            "loras": [],
-        }
+        return _empty_lora_telemetry()
     if hasattr(engine, "get_lora_telemetry") and callable(engine.get_lora_telemetry):
         raw = dict(engine.get_lora_telemetry())
         if "lora_vram_mib" not in raw or "interference_risk" not in raw:
@@ -2148,20 +2153,11 @@ def engine_lora_telemetry(engine) -> dict:
     if session is not None:
         return session.get_lora_telemetry()
     listed = engine_list_loras(engine)
-    data = listed.get("data", [])
-    return {
-        **_compute_lora_telemetry_metrics(data),
-        "adapter_count": listed.get("count", 0),
-        "estimated_vram_mib": listed.get("estimated_vram_mib", 0.0),
-        "total_route_calls": 0,
-        "total_scale_commands_sent": 0,
-        "total_cache_hits": 0,
-        "layer_mask_commands_sent": 0,
-        "route_counts": {},
-        "last_route": None,
-        "layer_masks": {},
-        "loras": data,
-    }
+    return _empty_lora_telemetry(
+        listed.get("data", []),
+        count=listed.get("count", 0),
+        estimated_vram_mib=listed.get("estimated_vram_mib", 0.0),
+    )
 
 
 def engine_route_loras(

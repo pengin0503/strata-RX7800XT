@@ -20,6 +20,7 @@ Pure Python standard library only.
 from __future__ import annotations
 
 import argparse
+import bisect
 import dataclasses
 import json
 import math
@@ -301,17 +302,12 @@ def sample_top_k_experts(rng: random.Random, cdf: Sequence[float], k: int) -> Li
     chosen: List[int] = []
     seen = set()
     while len(chosen) < k:
-        u = rng.random()
-        lo, hi = 0, n - 1
-        while lo < hi:
-            mid = (lo + hi) // 2
-            if cdf[mid] < u:
-                lo = mid + 1
-            else:
-                hi = mid
-        if lo not in seen:
-            seen.add(lo)
-            chosen.append(lo)
+        idx = bisect.bisect_left(cdf, rng.random())
+        if idx >= n:
+            idx = n - 1
+        if idx not in seen:
+            seen.add(idx)
+            chosen.append(idx)
     return chosen
 
 
@@ -402,6 +398,8 @@ class PriorityTwoSlotSDMAArbiter:
     """
 
     def __init__(self, slack_threshold_ms: float = PLE_SLACK_ADMISSION_THRESHOLD_MS) -> None:
+        if not math.isfinite(slack_threshold_ms) or slack_threshold_ms < 0.0:
+            raise ValueError(f"slack_threshold_ms must be finite and >= 0, got {slack_threshold_ms!r}")
         self.slot0_free_at: float = 0.0  # Critical path (PLE / L0-2)
         self.slot1_free_at: float = 0.0  # Opportunistic lookahead (cold MoE)
         self.slack_threshold_ms: float = slack_threshold_ms
@@ -476,6 +474,8 @@ def simulate_mode(
     ctx_k: int,
     num_tokens: int = 32,
     seed: int = 20261209,
+    *,
+    _trace: Optional[List[List[List[int]]]] = None,
 ) -> ModeSimulationResult:
     """Run discrete-event simulation for a given mode and context length."""
     if mode not in MODES:
@@ -489,7 +489,7 @@ def simulate_mode(
     is_pm_bapp = mode == "pm_bapp"
     dlc_enabled = is_pm_bapp
     budget = compute_layer_pin_allocation(profile, nonuniform_l0_2_pin=is_pm_bapp)
-    trace = generate_decode_trace(profile, num_tokens=num_tokens, seed=seed)
+    trace = _trace if _trace is not None else generate_decode_trace(profile, num_tokens=num_tokens, seed=seed)
 
     # MALL thrash penalty per cold expert transferred when dlc=1 is disabled vs enabled.
     mall_penalty_per_cold_ms = 0.004 if dlc_enabled else 0.045
@@ -523,8 +523,7 @@ def simulate_mode(
 
                 # 3. Synchronous cold MoE transfer (no dlc=1)
                 pinned_limit = budget.pinned_experts_per_layer[layer_idx]
-                cold_experts = [e for e in trace[tok][layer_idx] if e >= pinned_limit]
-                n_cold = len(cold_experts)
+                n_cold = sum(1 for e in trace[tok][layer_idx] if e >= pinned_limit)
                 total_cold_moe_misses += n_cold
                 if layer_idx <= 2:
                     layer_0_2_cold_moe_misses += n_cold
@@ -554,7 +553,7 @@ def simulate_mode(
         for tok in range(num_tokens):
             for layer_idx in range(NUM_LAYERS):
                 # 1. Wait for current layer's PLE row (HoL stall if blocked behind MoE)
-                ple_arrival = ple_ready.get((tok, layer_idx), now_ms)
+                ple_arrival = ple_ready.pop((tok, layer_idx), now_ms)
                 if ple_arrival > now_ms + 1e-9:
                     ple_stall_ms += ple_arrival - now_ms
                     ple_deadline_misses += 1
@@ -565,10 +564,10 @@ def simulate_mode(
 
                 if next_tok < num_tokens:
                     next_pinned = budget.pinned_experts_per_layer[next_layer]
-                    next_cold = [e for e in trace[next_tok][next_layer] if e >= next_pinned]
-                    if next_cold:
+                    n_next_cold = sum(1 for e in trace[next_tok][next_layer] if e >= next_pinned)
+                    if n_next_cold:
                         last_arrival = now_ms
-                        for _ in next_cold:
+                        for _ in range(n_next_cold):
                             last_arrival = sdma.submit(now_ms, EXPERT_SIZE_MIB, is_cold_moe=True)
                         moe_ready[(next_tok, next_layer)] = last_arrival
                     else:
@@ -587,19 +586,17 @@ def simulate_mode(
 
                 # 3. Current layer cold MoE arrival check
                 pinned_limit = budget.pinned_experts_per_layer[layer_idx]
-                cold_experts = [e for e in trace[tok][layer_idx] if e >= pinned_limit]
-                n_cold = len(cold_experts)
+                n_cold = sum(1 for e in trace[tok][layer_idx] if e >= pinned_limit)
                 total_cold_moe_misses += n_cold
                 if layer_idx <= 2:
                     layer_0_2_cold_moe_misses += n_cold
 
                 if n_cold > 0:
-                    if (tok, layer_idx) not in moe_ready:
-                        last_arrival = now_ms
-                        for _ in cold_experts:
-                            last_arrival = sdma.submit(now_ms, EXPERT_SIZE_MIB, is_cold_moe=True)
-                        moe_ready[(tok, layer_idx)] = last_arrival
-                    moe_arrival = moe_ready[(tok, layer_idx)]
+                    moe_arrival = moe_ready.pop((tok, layer_idx), None)
+                    if moe_arrival is None:
+                        moe_arrival = now_ms
+                        for _ in range(n_cold):
+                            moe_arrival = sdma.submit(now_ms, EXPERT_SIZE_MIB, is_cold_moe=True)
                     if moe_arrival > now_ms + 1e-9:
                         moe_bus_stall_ms += moe_arrival - now_ms
                         now_ms = moe_arrival
@@ -625,7 +622,7 @@ def simulate_mode(
         for tok in range(num_tokens):
             for layer_idx in range(NUM_LAYERS):
                 # 1. Verify current layer PLE readiness (Slot 0 guarantees 0 deadline misses)
-                ple_arrival = ple_ready.get((tok, layer_idx), now_ms)
+                ple_arrival = ple_ready.pop((tok, layer_idx), now_ms)
                 if ple_arrival > now_ms + 1e-9:
                     ple_stall_ms += ple_arrival - now_ms
                     ple_deadline_misses += 1
@@ -648,9 +645,9 @@ def simulate_mode(
                     # packed into GDN/QSA + FFN compute window with dlc=1 MALL bypass.
                     # Layers 0-2 are 100% VRAM-pinned (0 cold experts -> bus blackout).
                     next_pinned = budget.pinned_experts_per_layer[next_layer]
-                    next_cold = [e for e in trace[next_tok][next_layer] if e >= next_pinned]
-                    if next_cold:
-                        batch_mib = len(next_cold) * EXPERT_SIZE_MIB
+                    n_next_cold = sum(1 for e in trace[next_tok][next_layer] if e >= next_pinned)
+                    if n_next_cold:
+                        batch_mib = n_next_cold * EXPERT_SIZE_MIB
                         moe_ready[(next_tok, next_layer)] = arbiter.submit_opportunistic_moe(
                             issue_time_ms=now_ms,
                             size_mib=batch_mib,
@@ -665,14 +662,13 @@ def simulate_mode(
 
                 # 3. Current layer cold MoE arrival check
                 pinned_limit = budget.pinned_experts_per_layer[layer_idx]
-                cold_experts = [e for e in trace[tok][layer_idx] if e >= pinned_limit]
-                n_cold = len(cold_experts)
+                n_cold = sum(1 for e in trace[tok][layer_idx] if e >= pinned_limit)
                 total_cold_moe_misses += n_cold
                 if layer_idx <= 2:
                     layer_0_2_cold_moe_misses += n_cold
 
                 if n_cold > 0:
-                    moe_arrival = moe_ready.get((tok, layer_idx), now_ms)
+                    moe_arrival = moe_ready.pop((tok, layer_idx), now_ms)
                     if moe_arrival > now_ms + 1e-9:
                         moe_bus_stall_ms += moe_arrival - now_ms
                         now_ms = moe_arrival
@@ -740,11 +736,14 @@ def run_benchmark(
     overall_pass = True
 
     for ctx_k in contexts:
-        sync_res = simulate_mode("sync", ctx_k=ctx_k, num_tokens=num_tokens, seed=seed)
+        if ctx_k not in CONTEXT_PROFILES:
+            raise ValueError(f"Unsupported ctx_k: {ctx_k}. Expected one of {SUPPORTED_CONTEXTS}.")
+        shared_trace = generate_decode_trace(CONTEXT_PROFILES[ctx_k], num_tokens=num_tokens, seed=seed)
+        sync_res = simulate_mode("sync", ctx_k=ctx_k, num_tokens=num_tokens, seed=seed, _trace=shared_trace)
         async_res = simulate_mode(
-            "uncoordinated_async", ctx_k=ctx_k, num_tokens=num_tokens, seed=seed
+            "uncoordinated_async", ctx_k=ctx_k, num_tokens=num_tokens, seed=seed, _trace=shared_trace
         )
-        pm_res = simulate_mode("pm_bapp", ctx_k=ctx_k, num_tokens=num_tokens, seed=seed)
+        pm_res = simulate_mode("pm_bapp", ctx_k=ctx_k, num_tokens=num_tokens, seed=seed, _trace=shared_trace)
 
         stall_reduction_vs_sync_pct = (
             (1.0 - pm_res.total_pcie_bus_stall_ms / sync_res.total_pcie_bus_stall_ms) * 100.0
@@ -902,7 +901,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     contexts = list(SUPPORTED_CONTEXTS) if args.ctx == "all" else [int(args.ctx)]
     report = run_benchmark(contexts=contexts, num_tokens=args.tokens, seed=args.seed)
     if args.json:
-        print(json.dumps(report, indent=2))
+        print(json.dumps(report, indent=2, allow_nan=False))
     else:
         print(format_human_report(report))
     return 0 if report["all_checks_passed"] else 1

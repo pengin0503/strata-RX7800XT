@@ -124,6 +124,10 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchL
     const int n = (int) lanes.size();
     if (n < 1 || (int) limit.size() != n) throw std::runtime_error("batch decoder: one lane or more, a limit each");
     std::vector<int> ids, counts, rows, r0;
+    ids.reserve((size_t) n);
+    counts.reserve((size_t) n);
+    r0.reserve((size_t) n);
+    rows.reserve((size_t) MAXT);
     for (int i = 0; i < n; ++i) {
         const BatchLane& L = *lanes[(size_t) i];
         if (L.ctx.empty() || limit[(size_t) i] < 1) throw std::runtime_error("batch decoder: a lane without its next token or room for one");
@@ -136,7 +140,7 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchL
     }
     const int T = (int) rows.size();
     const auto tv = std::chrono::steady_clock::now();
-    const std::vector<int> o = e_.verify_rows(ids, counts, rows);
+    std::vector<int> o = e_.verify_rows(ids, counts, rows);
     last_verify_ms = ms_since(tv);
     last_rows = T;
     if (e_.last_capture_ms > 0.0) capture_ms_ = 0.8 * capture_ms_ + 0.2 * e_.last_capture_ms;
@@ -149,7 +153,8 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchL
     if (sample) {
         // each row's penalties as the lane alone would apply them: its window, then its rows before this one
         Engine::Penalties P;
-        if (pen)
+        if (pen) {
+            P.rows.reserve((size_t) T);
             for (int i = 0; i < n; ++i) {
                 const BatchLane& L = *lanes[(size_t) i];
                 const bool p = penalizes(L.s);
@@ -160,15 +165,17 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchL
                     P.rows.push_back(p ? penalty_row(seq, L.s) : Engine::Penalties::Row{});
                 }
             }
+        }
         cand = e_.top_tokens(T, P);
     }
     std::vector<int> keep((size_t) n), going;
+    going.reserve((size_t) n);
     std::vector<Emitted> out((size_t) n);
     std::vector<std::vector<int>> got((size_t) n);
     for (int i = 0; i < n; ++i) {
         BatchLane& L = *lanes[(size_t) i];
         const int k = counts[(size_t) i], b = r0[(size_t) i];
-        std::vector<int> oi(o.begin() + b, o.begin() + b + k);
+        int* oi = o.data() + b;
         if (L.shadow >= 0) {   // no drafts this window: the draft layer's unverified first draft, scored as it would have stood
             double stand;
             if (L.s.temperature <= 0.f) {
@@ -200,7 +207,7 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchL
                         oi[(size_t) a] = dr;
                         continue;
                     }
-                    const Dist p0 = d;
+                    const std::vector<double> p0 = d.p;
                     double rest = 0.0;
                     for (size_t m = 0; m < d.ids.size(); ++m) {
                         const double qm = fixed ? (d.ids[m] == dr ? 1.0 : 0.0) : q.prob(d.ids[m]);
@@ -209,7 +216,7 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchL
                     }
                     // p <= q everywhere means p == q, where a draft is never rejected but by rounding: draw from p
                     if (rest > 1e-12) for (double& v : d.p) v /= rest;
-                    else d = p0;
+                    else d.p = p0;
                 }
                 oi[(size_t) a] = draw(d, unif(L.rng));
                 ++a;
@@ -239,7 +246,7 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchL
         out[(size_t) i].n = used;
         L.offered += (long) L.drafts.size();
         L.accepted += used - 1;
-        got[(size_t) i].assign(oi.begin(), oi.begin() + used);
+        got[(size_t) i].assign(oi, oi + used);
         L.ctx.insert(L.ctx.end(), got[(size_t) i].begin(), got[(size_t) i].end());
         L.drafts.clear();
         L.qs.clear();
@@ -288,14 +295,16 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         }
     }
     const int ng = (int) going.size();
-    static const double df2_call_ms = env_num("FNX_DF2_CALL_MS", 2.5);   // one lane's drafter round (about 3 ms alone, overlapped between lanes)
-    for (RowOffer& of : offers) of.first_ms = df2 ? df2_call_ms : 0.0;   // (a lane that drafts nothing banks its taps and pays no round)
+    const double df2_call_ms = df2 ? env_num("FNX_DF2_CALL_MS", 2.5) : 0.0;   // one lane's drafter round (about 3 ms alone, overlapped between lanes)
+    for (RowOffer& of : offers) of.first_ms = df2_call_ms;   // (a lane that drafts nothing banks its taps and pays no round)
     const double base = cost_.round_ms + cost_.rows_ms(ng) + (mtp && !df2 ? cost_.call_ms * ng : 0.0);
     std::vector<int> plan;
     if (fixed_ >= 0) {
+        plan.reserve(offers.size());
         for (const RowOffer& of : offers) plan.push_back(std::min(fixed_, of.avail));
     } else {
         std::vector<int> ids;
+        ids.reserve(going.size());
         for (int i : going) ids.push_back(lanes[(size_t) i]->lane);
         const std::vector<std::vector<int>> held = e_.held_layouts(ids);
         plan = choose_rows(offers, MAXT, base, cost_, held, capture_ms_ / horizon_);
@@ -450,6 +459,8 @@ void BatchDecoder::draft_batched(const std::vector<BatchLane*>& lanes, const std
         std::vector<size_t> who;
         std::vector<Engine::DraftReq> cr;
         std::vector<Engine::Penalties::Row> crow;
+        who.reserve(ng);
+        cr.reserve(ng);
         crow.reserve(ng);   // (the requests point into it)
         for (size_t g = 0; g < ng; ++g) {
             if (k[g] <= j) continue;
@@ -488,11 +499,13 @@ void BatchDecoder::draft_batched(const std::vector<BatchLane*>& lanes, const std
 // begins with the round's first draft stands, else the round's drafts up to the plan (and the selector's confidence)
 void BatchDecoder::draft_df2(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<int>& r0, const std::vector<std::vector<int>>& got,
                              const std::vector<std::vector<int>>& look, const std::vector<int>& plan, const std::vector<int>& chain_room) {
-    static const double conf = env_num("FNX_DF2_CONF", 0.35);
-    static const int refresh = (int) env_int("FNX_DF2_REFRESH", 8);   // a lane with no drafts planned runs its drafter every this many windows, so its first draft stays scored
-    static const bool defer = env_int("FNX_DF2_DEFER", 1) != 0;
+    const double conf = env_num("FNX_DF2_CONF", 0.35);
+    const int refresh = (int) env_int("FNX_DF2_REFRESH", 8);   // a lane with no drafts planned runs its drafter every this many windows, so its first draft stays scored
+    const bool defer = env_int("FNX_DF2_DEFER", 1) != 0;
     std::vector<Engine::Df2Req> rq;
     std::vector<size_t> who;   // index into going of each request
+    rq.reserve(going.size());
+    who.reserve(going.size());
     for (size_t g = 0; g < going.size(); ++g) {
         const int i = going[g];
         BatchLane& L = *lanes[(size_t) i];

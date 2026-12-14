@@ -178,10 +178,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             strata_store_fence();
             ms_host += ms_since(tp);
         }
-        *(volatile uint32_t*) h_flag_ = 1;
+        verify_write_doorbell((volatile uint32_t*) h_flag_, 1);
         flag_raised = true;
     }
-    static const bool probe_on = env_on("STRATA_LAUNCH_PROBE");
+    const bool probe_on = env_on("STRATA_LAUNCH_PROBE");
     static std::atomic<int> probe_count{0};
     const int probe_idx = probe_on && !pre ? probe_count.fetch_add(1) : -1;
     const bool probe_this = probe_idx >= 0 && probe_idx < 12;
@@ -297,22 +297,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
-            *flag = 1;
+            verify_write_doorbell(flag, 1);
             ms_host += ms_since(tp);
         } else {
-            *flag = 1;
+            verify_write_doorbell(flag, 1);
         }
     } else {
-    const auto verify_timeout = [] {
-        constexpr int kDefSec = 30;   // #5718: ROCm/Linux memory-pressure reclaim can delay a layer past 20 s
-        const char* e = std::getenv("STRATA_VERIFY_TIMEOUT_S");
-        const int s = (e != nullptr && e[0] != '\0') ? std::atoi(e) : kDefSec;
-        return std::chrono::seconds(s > 0 ? s : kDefSec);
-    }();
-    const bool strict_fence = [] {
-        const char* e = std::getenv("STRATA_VERIFY_STRICT_FENCE");
-        return e != nullptr && e[0] != '\0' && e[0] != '0';
-    }();
+    const auto verify_timeout = verify_timeout_s();
+    const bool strict_fence = verify_strict_fence();
     // G == 1 (all standard decode windows T <= 8): plan pointers and env state are invariant across layers.
     if (G == 1) set_plan_slot(0);
     for (int64_t k = 0; k < steps; ++k) {
@@ -399,16 +391,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (g_trace) trace_ev((h_flagA_ != nullptr && *(volatile uint32_t*) h_flagA_ == want) ? "SERVED" : "SERVED-NO-PLAN-YET", k, l,
                               (int64_t) ms_since(b));   // aux: ms the CPU experts took
         progress_tick();
-#if defined(__x86_64__) || defined(_M_X64)
-        // x86-64 TSO: release compiler barrier + sfence flushes WC/PCIe writes without a redundant mfence/lock.
-        if (strict_fence) std::atomic_thread_fence(std::memory_order_seq_cst);
-        else std::atomic_thread_fence(std::memory_order_release);
-        strata_store_fence();
-#else
-        (void) strict_fence;
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        strata_store_fence();
-#endif
+        verify_publish_store_fence(strict_fence);
         if (h_bal_ != nullptr) {   // set_pcie_balance: the step's plan, its CPU and its PCIe experts
             const size_t bi = (size_t) ((k / G) * 2 + grp);
             if (bi < bal_ok_.size() && bi < bal_nc_.size() && bi < bal_np_.size()) {
@@ -439,7 +422,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             strata_store_fence();
             ms_host += ms_since(tp);
         }
-        if (!(test_stall && k + 1 == steps)) *flag = want;
+        if (!(test_stall && k + 1 == steps)) verify_write_doorbell(flag, want);
         if (h_bal_ != nullptr) {
             const size_t bi = (size_t) ((k / G) * 2 + grp);
             if (bi < bal_p_.size()) bal_p_[bi] = ms_since(b);
@@ -594,7 +577,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // the same place STRATA_DBG_NAN copies from).  One record is
     // {int32 magic, int32 T, int32 n_vocab, int32 record, int64 position}, then T * n_vocab FP32 rows; row 0 is
     // the window's first position (the last prompt token of a prefill), which is what a KL comparison wants.
-    if (static const char* const logits_path = std::getenv("STRATA_LOGITS_DUMP"); logits_path != nullptr && logits_path[0] != '\0') {
+    if (const char* const logits_path = std::getenv("STRATA_LOGITS_DUMP"); logits_path != nullptr && logits_path[0] != '\0') {
         static std::FILE* lf = std::fopen(logits_path, "wb");
         static int32_t lrec = 0;
         if (lf != nullptr && head_logits_ != nullptr && n_vocab_ > 0) {

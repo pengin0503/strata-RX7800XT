@@ -91,8 +91,7 @@ bool Q4Mtp::spec_prime(int pn, int d1, int* drafts, std::string& err) {
     cudaStream_t s = I.s;
     const int run_k = std::max(1, std::min(I.K, I.max_ctx - pn + 1));
     if (run_k > 1 && !I.ensure_kv(pn + run_k - 1, err)) return false;
-    const char* lsh_env = std::getenv("STRATA_Q4_SPEC_SCALAR_LEGACY_H2D");
-    const bool legacy_scalar_h2d = (lsh_env != nullptr && lsh_env[0] == '1');
+    const bool legacy_scalar_h2d = env_starts_one("STRATA_Q4_SPEC_SCALAR_LEGACY_H2D");
     if (!legacy_scalar_h2d) {
         // Wave 8: coalesce 3 tiny stack-sourced 4B H2D DMA copies into 1 kernarg launch (bit-identical)
         gpu::spec_prime_init(I.d_conf, I.d_pn, I.d_dr, 1.0f, pn, d1, s);
@@ -215,10 +214,7 @@ struct Dist {
     }
 };
 
-inline bool spec_sample_legacy_enabled() {
-    const char* e = std::getenv("STRATA_Q4_SPEC_SAMPLE_LEGACY");
-    return e != nullptr && e[0] == '1' && e[1] == '\0';
-}
+inline bool spec_sample_legacy_enabled() { return env_is_one("STRATA_Q4_SPEC_SAMPLE_LEGACY"); }
 
 void apply_pen_window(float* lg, int V, const SpecSampling& q, const int* seq_data, int seq_n, const int* extra_data, int extra_n, std::vector<int>& scratch) {
     if (q.pen_last_n == 0 || (q.pen_repeat == 1.0f && q.pen_freq == 0.0f && q.pen_present == 0.0f)) return;
@@ -453,8 +449,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     if (sp.has_penalty() && sp.pen_last_n != 0) {
         scratch.reserve(static_cast<size_t>(sp.pen_last_n > 0 ? sp.pen_last_n : 256));
     }
-    const char* lf_env = std::getenv("STRATA_Q4_LOGITS_FILTER_GPU");
-    const bool lf_env_on = (lf_env != nullptr && lf_env[0] == '1' && lf_env[1] == '\0');
+    const bool lf_env_on = env_is_one("STRATA_Q4_LOGITS_FILTER_GPU");
     const bool use_gpu_filter = sampled && lf_env_on && !(sp.has_penalty() && sp.pen_last_n != 0);
     const bool legacy_spec_sample = spec_sample_legacy_enabled();
     float filter_max_temp = std::max(0.0f, sp.temperature);
@@ -729,6 +724,7 @@ bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, 
     const int maxt = eng.opt.max_tokens;
     SpecDecoder dec(eng, mtp, K);
     dec.force_host = true;
+    const bool legacy_sample = spec_sample_legacy_enabled();
     int cur = -1;
     Dist dist;
     for (int done = 0; done < P;) {
@@ -736,7 +732,7 @@ bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, 
         const bool last = done + n == P;
         if (!eng.forward(prompt + done, n, last ? 1 : 0, last ? &lg : nullptr, err)) return false;
         if (last) {
-            if (spec_sample_legacy_enabled()) make_dist(lg.data(), V, sp, seq, copy, scratch, dist);
+            if (legacy_sample) make_dist(lg.data(), V, sp, seq, copy, scratch, dist);
             else make_dist_inplace(lg.data(), V, sp, seq.data(), static_cast<int>(seq.size()), nullptr, 0, scratch, dist);
             cur = dist.draw(rng);
             if (!dec.start(prompt + done, n, done, cur, err)) return false;
@@ -754,7 +750,7 @@ bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, 
     while (end == SpecDecoder::DecodeEnd::NeedPlain && made < gen) {   // the last tokens one at a time
         if (eng.pos() + 1 > eng.opt.max_ctx) { err = "spec: context full"; return false; }
         if (!eng.forward(&seq.back(), 1, 1, &lg, err)) return false;
-        if (spec_sample_legacy_enabled()) make_dist(lg.data(), V, sp, seq, copy, scratch, dist);
+        if (legacy_sample) make_dist(lg.data(), V, sp, seq, copy, scratch, dist);
         else make_dist_inplace(lg.data(), V, sp, seq.data(), static_cast<int>(seq.size()), nullptr, 0, scratch, dist);
         const int nxt = dist.draw(rng);
         seq.push_back(nxt);

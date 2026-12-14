@@ -40,6 +40,22 @@ from strata_cli.launch.custom import custom_alias
 
 ROOT = Path(__file__).resolve().parents[2]
 WINDOWS = os.name == "nt"
+_RE_VERSION = re.compile(r"\d+(?:\.\d+)*")
+_RE_ARGPARSE_ERR = re.compile(r"\s*(?:setup|strata)(?:\.py)?: error: (.+)")
+_RE_HOSTNAME = re.compile(r"[a-z0-9.-]+")
+_RE_QUOTED = re.compile(r"'([^']+)'")
+_RE_PORT_IN_USE = re.compile(r"port (\d+) is already in use")
+_RE_SERVER_ERR = re.compile(r"server\.py: error:|error:", re.I)
+_RE_LOG_PREFIX = re.compile(r"^(\[strata\]\s*)?(\d{4}-\d\d-\d\d[ T][\d:.]+\s*)?")
+
+
+def _close_stream(stream) -> None:
+    close = getattr(stream, "close", None)
+    if callable(close):
+        try:
+            close()
+        except OSError:
+            pass
 
 
 def install_isolation_words(catalog, data_dir: str | os.PathLike | None = None) -> list[str]:
@@ -67,7 +83,7 @@ GYRO_METAL_ENGINE = (0, 1, 47)
 
 def version_tuple(version: str | None) -> tuple[int, ...]:
     """'0.1.45.3' -> (0, 1, 45, 3); () when it is not a dotted run of numbers (a source build says so itself)."""
-    m = re.match(r"\d+(?:\.\d+)*", str(version or "").strip())
+    m = _RE_VERSION.match(str(version or "").strip())
     return tuple(int(x) for x in m.group(0).split(".")) if m else ()
 
 
@@ -87,7 +103,7 @@ def argparse_failure(lines: list[str]) -> str:
     """setup.py's own refusal of an option ("setup.py: error: argument --kv: invalid choice: ..."), which is neither an [X] line nor a
     traceback (#3785): the words after "error:" are the cause."""
     for line in reversed(lines):
-        found = re.match(r"\s*(?:setup|strata)(?:\.py)?: error: (.+)", line)
+        found = _RE_ARGPARSE_ERR.match(line)
         if found:
             return found.group(1).strip()[:300]
     return ""
@@ -102,7 +118,7 @@ def capital(text: str) -> str:
     """A reason that was written to stand alone ("the update feed could not be read: ...") starts the sentence it is joined to with a capital.
     A host name stays as it is written ("github.com did not answer ...", strata_control/netpolicy.py)."""
     first = text.split(" ", 1)[0]
-    if "." in first.strip(".") and re.fullmatch(r"[a-z0-9.-]+", first.rstrip(".")):
+    if "." in first.strip(".") and _RE_HOSTNAME.fullmatch(first.rstrip(".")):
         return text
     return text[:1].upper() + text[1:]
 
@@ -135,7 +151,7 @@ def setup_failure(lines: list[str], err: str, hint: str, details: str | None, ow
             return LaunchError(f"The model could not be installed. A file that setup needs is missing from this Strata install ({crashed}).",
                                "Update Strata (`strata update`) and run it again." + where, 6)
         if crashed.startswith("PermissionError"):
-            folder = re.findall(r"'([^']+)'", crashed)
+            folder = _RE_QUOTED.findall(crashed)
             shown = folder[-1] if folder else None
             try:                                              # the folder Strata was told to use, not a file inside it
                 shown = str(Path(shown).parent) if shown and Path(shown).name in ("models", "packs", "mtp") else shown
@@ -924,8 +940,11 @@ class DownloadPace:
         self.samples: list[tuple[float, float]] = []
 
     def add(self, done_gb: float) -> None:
+        val = float(done_gb)
+        if not math.isfinite(val):
+            return
         now = self.clock()
-        self.samples.append((now, float(done_gb)))
+        self.samples.append((now, val))
         self.samples = [s for s in self.samples if now - s[0] <= self.WINDOW_S]
 
     def mb_per_s(self) -> float | None:
@@ -939,8 +958,9 @@ class DownloadPace:
     def finishing(self, dl: dict) -> str:
         """" Finishing the last pieces (310 MB left, 0.4 MB/s)." near the end of a download, else ""."""
         total, done = float(dl.get("total_gb") or 0), float(dl.get("done_gb") or 0)
+        pct = float(dl.get("percent") or 0)
         left = total - done
-        if total <= 0 or left <= 0 or not (left <= self.END_GB or left <= total * self.END_FRACTION) or float(dl.get("percent") or 0) < 90:
+        if not (math.isfinite(total) and math.isfinite(done) and math.isfinite(pct)) or total <= 0 or left <= 0 or not (left <= self.END_GB or left <= total * self.END_FRACTION) or pct < 90:
             return ""
         speed = self.mb_per_s()
         pace = "" if speed is None else (f", {speed:.1f} MB/s" if speed >= 0.05 else ", waiting for data")
@@ -978,6 +998,8 @@ class SteadyBar:
 
     def apply(self, phase: str | None, dl: dict, already: bool, text: str) -> tuple[str, float]:
         pct = float(dl["percent"])
+        if not math.isfinite(pct):
+            pct = 0.0
         if phase == "download" and not already:
             self.last = dl
             self.high = max(self.high, pct)
@@ -995,6 +1017,8 @@ _END = object()
 
 def _elapsed(seconds: float) -> str:
     """'40 s', '3 min' (plain, rounded down)."""
+    if not math.isfinite(seconds) or seconds < 0:
+        return "0 s"
     seconds = int(seconds)
     return f"{seconds} s" if seconds < 90 else f"{seconds // 60} min"
 
@@ -1111,11 +1135,7 @@ class Runner:
                         p.wait(timeout=5)
                     except Exception:                        # noqa: BLE001
                         pass
-            if getattr(p, "stdout", None) is not None:
-                try:
-                    p.stdout.close()
-                except OSError:
-                    pass
+            _close_stream(getattr(p, "stdout", None))
             if p.poll() is None:
                 still_alive.append(p)
         self.children = still_alive
@@ -1210,11 +1230,7 @@ class Runner:
                         self.emit("engine", str(ev.get("message") or ""))
                 last = ev
         finally:
-            if getattr(p, "stdout", None) is not None:
-                try:
-                    p.stdout.close()
-                except OSError:
-                    pass
+            _close_stream(getattr(p, "stdout", None))
         tail = list(tail_buf)
         code = p.wait()
         if stale:
@@ -1738,11 +1754,7 @@ class Runner:
             except (OSError, ValueError):
                 pass
             finally:
-                if getattr(p, "stdout", None) is not None:
-                    try:
-                        p.stdout.close()
-                    except OSError:
-                        pass
+                _close_stream(getattr(p, "stdout", None))
                 q.put(_END)
         threading.Thread(target=pump, daemon=True).start()
         while True:
@@ -1965,7 +1977,7 @@ class Runner:
             tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
             try:
                 tmp.write_text("\n".join(lines[-400:]) + "\n", encoding="utf-8", errors="replace")
-                os.replace(tmp, path)
+                _atomic_mod.replace(tmp, path)
             finally:
                 tmp.unlink(missing_ok=True)
             return str(path)
@@ -2598,11 +2610,7 @@ class Runner:
             except (OSError, ValueError):
                 pass
             finally:
-                if getattr(p, "stdout", None) is not None:
-                    try:
-                        p.stdout.close()
-                    except OSError:
-                        pass
+                _close_stream(getattr(p, "stdout", None))
 
         reader = threading.Thread(target=_drain_tune_stdout, daemon=True)
         reader.start()
@@ -3657,16 +3665,7 @@ def engine_log_tail(config: Path | None, limit: int = 65536, since: dict | None 
             log = None
     if not log:
         return [], None
-    if since is not None:
-        return _lines_since(log, since.get(str(log)), limit), str(log)
-    try:
-        with open(log, "rb") as stream:
-            stream.seek(0, os.SEEK_END)
-            stream.seek(max(0, stream.tell() - limit))
-            data = stream.read().decode("utf-8", "replace")
-    except OSError:
-        return [], str(log)
-    return [x.rstrip() for x in data.splitlines() if x.strip()], str(log)
+    return _lines_since(log, since.get(str(log)) if since is not None else None, limit), str(log)
 
 
 def _reader_token_limit(config: Path | None) -> int | None:
@@ -3718,13 +3717,13 @@ def explain_engine_exit(result: dict, config: Path | None, marks: dict | None = 
     (round 8, L3: an Arc engine died with 'No device of requested type available' and the person saw only 'server_exited')."""
     server_lines = _lines_since(server_log, (marks or {}).get(str(server_log))) if (server_log and marks is not None) else []
     for x in server_lines:                                   # the server's own refusal (server.py: error: ...) is the cause when there is one
-        busy = re.search(r"port (\d+) is already in use", x)
+        busy = _RE_PORT_IN_USE.search(x)
         if busy:
             return (f"Port {busy.group(1)} is already in use by another program.",
                     f"Close it, or start with a different port (for example --port {int(busy.group(1)) + 1}). The server's log: {server_log}")
     lines, log = engine_log_tail(config, since=marks)
     if marks is not None and not lines:
-        own = [x for x in server_lines if re.search(r"server\.py: error:|error:", x, re.I)]
+        own = [x for x in server_lines if _RE_SERVER_ERR.search(x)]
         if own:
             lines, log = own, str(server_log)
     lines = lines or [x.strip() for x in str(result.get("log_tail") or "").split(" | ") if x.strip()]
@@ -3734,7 +3733,7 @@ def explain_engine_exit(result: dict, config: Path | None, marks: dict | None = 
     reader = None if vram_cause else reader_room.find(lines)      # the picture reader found no room on its card (ggml prints it, then aborts): not the engine's line, so a search of its own
     cause = vram_cause or next((x for x in reversed(lines) if CAUSE_LINE.search(x) and not x.lstrip().startswith(("strata generate: ", "strata serve: expert"))), None)
     cause = (cause or (lines[-1] if lines else "")).strip()
-    cause = re.sub(r"^(\[strata\]\s*)?(\d{4}-\d\d-\d\d[ T][\d:.]+\s*)?", "", cause)[:240]
+    cause = _RE_LOG_PREFIX.sub("", cause)[:240]
     state, why = result.get("state"), result.get("error") or result.get("message")
     if why == "startup_wait_expired":
         stage = "The model did not finish loading in time"
@@ -3749,7 +3748,7 @@ def explain_engine_exit(result: dict, config: Path | None, marks: dict | None = 
         real = next((x for x in reversed(lines) if any(p.search(x) for p, _ in KNOWN_CAUSES)), None)
         if real:
             hsa = None
-            cause = re.sub(r"^(\[strata\]\s*)?(\d{4}-\d\d-\d\d[ T][\d:.]+\s*)?", "", real.strip())[:240]
+            cause = _RE_LOG_PREFIX.sub("", real.strip())[:240]
         else:
             cause = ""
     if reader is not None and not hsa:                    # the plain sentence: which card, what the reader needs, what is free, and the next step
@@ -3759,8 +3758,9 @@ def explain_engine_exit(result: dict, config: Path | None, marks: dict | None = 
     text = stage + (f": {cause}" if cause else ".")
     if not text.endswith((".", "!")):
         text += "."
-    step = HSA_START_NEXT if hsa else (VRAM_STOP_NEXT if vram_cause else next((words for pattern, words in KNOWN_CAUSES if pattern.search(" ".join([cause, str(why or "")]))), "Run it again; if it repeats, report the log."))
-    if shared_memory and not hsa and not any(p.search(" ".join([cause, str(why or "")])) for p, _ in (*KNOWN_CAUSES[:2], KNOWN_CAUSES[-1])):
+    haystack = f"{cause} {why or ''}"
+    step = HSA_START_NEXT if hsa else (VRAM_STOP_NEXT if vram_cause else next((words for pattern, words in KNOWN_CAUSES if pattern.search(haystack)), "Run it again; if it repeats, report the log."))
+    if shared_memory and not hsa and not any(p.search(haystack) for p, _ in (*KNOWN_CAUSES[:2], KNOWN_CAUSES[-1])):
         # a Strix Halo: the settings fix the expert cache beside a RAM budget, and the engine ended with no error text of its own (STRIX-2Q, 11-01)
         try:
             from strata_control import uma_pool, user_args as _ua

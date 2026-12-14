@@ -81,8 +81,8 @@ pub(crate) fn custom_profile_env_vars() -> Vec<String> {
 
 /// Validate that a directory is a safe, real target for NSIS `/D=<dir>` (absolute, no quotes/newlines, not inside temp or `%LOCALAPPDATA%\Strata`).
 pub(crate) fn safe_installer_target_dir(dir: &Path, temp_dir: Option<&Path>, local_app_data: Option<&Path>) -> Option<String> {
-    let clean = strip_win_prefix(&dir.to_string_lossy());
-    let clean = clean.trim_end_matches(['\\', '/']).to_string();
+    let stripped = strip_win_prefix(&dir.to_string_lossy());
+    let clean = stripped.trim_end_matches(['\\', '/']);
     if clean.is_empty() || clean.contains('"') || clean.chars().any(|c| c.is_control()) {
         return None;
     }
@@ -92,7 +92,7 @@ pub(crate) fn safe_installer_target_dir(dir: &Path, temp_dir: Option<&Path>, loc
     if !looks_abs {
         return None;
     }
-    let norm = normalize_install_dir(&clean);
+    let norm = normalize_install_dir(clean);
     if let Some(tmp) = temp_dir {
         let tn = normalize_install_dir(&tmp.to_string_lossy());
         if !tn.is_empty() && (norm == tn || norm.starts_with(&format!("{tn}\\"))) {
@@ -105,7 +105,7 @@ pub(crate) fn safe_installer_target_dir(dir: &Path, temp_dir: Option<&Path>, loc
             return None;
         }
     }
-    Some(clean)
+    Some(clean.to_string())
 }
 
 /// Build the NSIS updater arguments: `/P /R /UPDATE`, plus an optional unquoted `/D=<dir>` (must be the final NSIS argument).
@@ -155,10 +155,10 @@ fn registered_install_dir() -> Option<PathBuf> {
         let mut bytes: u32 = 0;
         let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
         let rc = unsafe { RegGetValueW(HKEY_CURRENT_USER, sk.as_ptr(), vn_ptr, flags, std::ptr::null_mut(), std::ptr::null_mut(), &mut bytes) };
-        if rc != 0 || bytes < 2 {
+        if rc != 0 || bytes < 2 || bytes > 65_536 {
             return None;
         }
-        let mut buf = vec![0u16; (bytes as usize + 1) / 2];
+        let mut buf = vec![0u16; (bytes as usize).saturating_add(1) / 2];
         let rc2 = unsafe { RegGetValueW(HKEY_CURRENT_USER, sk.as_ptr(), vn_ptr, flags, std::ptr::null_mut(), buf.as_mut_ptr(), &mut bytes) };
         if rc2 != 0 {
             return None;
@@ -263,6 +263,12 @@ fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn record_error(progress: &Mutex<Progress>, message: String) {
+    let mut p = lock_unpoisoned(progress);
+    p.state = "error";
+    p.error = Some(message);
+}
+
 async fn stage_download(app: &AppHandle, progress: &Arc<Mutex<Progress>>) -> Result<StagedUpdate, String> {
     let updater = updater_for(app)?;
     let update = match updater.check().await.map_err(|e| e.to_string())? {
@@ -277,7 +283,7 @@ async fn stage_download(app: &AppHandle, progress: &Arc<Mutex<Progress>>) -> Res
         let progress = progress.clone();
         move |chunk: usize, total: Option<u64>| {
             let mut p = lock_unpoisoned(&progress);
-            p.downloaded += chunk as u64;
+            p.downloaded = p.downloaded.saturating_add(chunk as u64);
             p.total = total.unwrap_or(p.total);
         }
     };
@@ -286,11 +292,6 @@ async fn stage_download(app: &AppHandle, progress: &Arc<Mutex<Progress>>) -> Res
 }
 
 async fn apply_bytes(app: AppHandle, staged_update: StagedUpdate, progress: Arc<Mutex<Progress>>) {
-    let fail = |message: String| {
-        let mut p = lock_unpoisoned(&progress);
-        p.state = "error";
-        p.error = Some(message);
-    };
     lock_unpoisoned(&progress).state = "installing";
     #[cfg(windows)]
     {
@@ -310,7 +311,7 @@ async fn apply_bytes(app: AppHandle, staged_update: StagedUpdate, progress: Arc<
                 lock_unpoisoned(&progress).state = "done";
                 app.restart();
             }
-            Err(e) => fail(format!("{first}; {e}")),
+            Err(e) => record_error(&progress, format!("{first}; {e}")),
         },
     }
 }
@@ -321,11 +322,7 @@ async fn download_only(app: AppHandle, progress: Arc<Mutex<Progress>>, staged: A
             *lock_unpoisoned(&staged) = Some(ready);
             lock_unpoisoned(&progress).state = "staged";
         }
-        Err(message) => {
-            let mut p = lock_unpoisoned(&progress);
-            p.state = "error";
-            p.error = Some(message);
-        }
+        Err(message) => record_error(&progress, message),
     }
 }
 
@@ -336,9 +333,7 @@ async fn install(app: AppHandle, progress: Arc<Mutex<Progress>>, staged: Arc<Mut
         None => match stage_download(&app, &progress).await {
             Ok(s) => s,
             Err(message) => {
-                let mut p = lock_unpoisoned(&progress);
-                p.state = "error";
-                p.error = Some(message);
+                record_error(&progress, message);
                 return;
             }
         },
@@ -355,7 +350,12 @@ fn launch_installer(version: &str, bytes: &[u8]) -> Result<(), String> {
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     let temp = std::env::temp_dir();
-    let dir = temp.join(format!("strata-app-update-{version}"));
+    let safe_version: String = version
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .collect();
+    let safe_version = safe_version.trim_matches('.');
+    let dir = temp.join(format!("strata-app-update-{}", if safe_version.is_empty() { "unknown" } else { safe_version }));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let installer = dir.join("installer.exe");
     std::fs::write(&installer, bytes).map_err(|e| e.to_string())?;
@@ -440,6 +440,7 @@ fn handle(
     staged: &Arc<Mutex<Option<StagedUpdate>>>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
     while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 8192 {
@@ -448,17 +449,20 @@ fn handle(
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
     }
-    let head = String::from_utf8_lossy(&buf).to_string();
+    let head = String::from_utf8_lossy(&buf);
     let mut lines = head.lines();
-    let request = lines.next().unwrap_or_default().to_string();
+    let request = lines.next().unwrap_or_default();
     let supplied = lines
         .find_map(|l| {
             let (name, val) = l.split_once(':')?;
             name.trim().eq_ignore_ascii_case("authorization").then_some(val)
         })
-        .map(|v| v.trim().trim_start_matches("Bearer ").to_string())
-        .unwrap_or_default();
-    if !same(&supplied, token) {
+        .map(|v| {
+            let trimmed = v.trim();
+            trimmed.strip_prefix("Bearer ").unwrap_or(trimmed)
+        })
+        .unwrap_or("");
+    if !same(supplied, token) {
         return respond(&mut stream, "401 Unauthorized", &serde_json::json!({ "error": "not allowed" }));
     }
     let mut parts = request.split_whitespace();
@@ -469,45 +473,46 @@ fn handle(
             Err(e) => respond(&mut stream, "502 Bad Gateway", &serde_json::json!({ "error": e })),
         },
         ("POST", "/app-update/download") => {
-            {
-                let mut p = lock_unpoisoned(&progress);
+            let snap = {
+                let mut p = lock_unpoisoned(progress);
                 if p.state == "downloading" || p.state == "installing" {
                     return respond(&mut stream, "409 Conflict", &serde_json::json!({ "error": "An app update is already running." }));
                 }
-                if p.state == "staged" && lock_unpoisoned(&staged).is_some() {
+                if p.state == "staged" && lock_unpoisoned(staged).is_some() {
                     return respond(&mut stream, "200 OK", &p.json());
                 }
                 *p = Progress { state: "downloading", ..Default::default() };
-            }
+                p.json()
+            };
             tauri::async_runtime::spawn(download_only(app.clone(), progress.clone(), staged.clone()));
-            respond(&mut stream, "202 Accepted", &lock_unpoisoned(&progress).json());
+            respond(&mut stream, "202 Accepted", &snap);
         }
         ("POST", "/app-update/apply") => {
-            let ready = {
-                let mut p = lock_unpoisoned(&progress);
+            let (ready, snap) = {
+                let mut p = lock_unpoisoned(progress);
                 if p.state == "downloading" || p.state == "installing" {
                     return respond(&mut stream, "409 Conflict", &serde_json::json!({ "error": "An app update is already running." }));
                 }
-                let Some(taken) = lock_unpoisoned(&staged).take() else {
+                let Some(taken) = lock_unpoisoned(staged).take() else {
                     return respond(&mut stream, "409 Conflict", &serde_json::json!({ "error": "No downloaded app update is staged." }));
                 };
                 p.state = "installing";
-                taken
+                (taken, p.json())
             };
-            let snap = lock_unpoisoned(&progress).json();
             respond(&mut stream, "202 Accepted", &snap);
             tauri::async_runtime::spawn(apply_bytes(app.clone(), ready, progress.clone()));
         }
         ("POST", "/app-update/install") => {
-            {
-                let mut p = lock_unpoisoned(&progress);
+            let snap = {
+                let mut p = lock_unpoisoned(progress);
                 if p.state == "downloading" || p.state == "installing" {
                     return respond(&mut stream, "409 Conflict", &serde_json::json!({ "error": "An app update is already running." }));
                 }
                 *p = Progress { state: "downloading", ..Default::default() };
-            }
+                p.json()
+            };
             tauri::async_runtime::spawn(install(app.clone(), progress.clone(), staged.clone()));
-            respond(&mut stream, "202 Accepted", &lock_unpoisoned(&progress).json());
+            respond(&mut stream, "202 Accepted", &snap);
         }
         ("GET", "/app-update/status") => respond(&mut stream, "200 OK", &lock_unpoisoned(&progress).json()),
         ("POST", p) if p.starts_with("/shell/helper?") => {

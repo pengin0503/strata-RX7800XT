@@ -10,6 +10,7 @@ import os
 from strata_control import sysinfo
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from importlib import metadata, util
@@ -34,6 +35,9 @@ _COMPONENT_PATH_RE = (
     re.compile(r"^(?P<root>.+?[/\\]components[/\\]engine)[/\\](?P<ver>[^/\\]+)(?:[/\\](?P<rest>.*))?$", re.I),
     re.compile(r"^(?P<root>.+?[/\\]components[/\\]control)[/\\](?P<ver>[^/\\]+)(?:[/\\](?P<rest>.*))?$", re.I),
 )
+_IDX_RE = re.compile(r"[0-9]{1,4}")
+_MEM_RE = re.compile(r"[0-9]{1,9}")
+_ROCM_CARD_RE = re.compile(r"card([0-9]{1,4})")
 
 
 def _active_component_folder(root: Path) -> Path | None:
@@ -193,10 +197,8 @@ def _drafter_needs_mtp(cfg: dict) -> bool:
 
 def _item(name: str, path: Path, kind: str, *, required: bool = True) -> dict:
     try:
-        if kind == "file":
-            valid = path.is_file() and path.stat().st_size > 0
-        else:
-            valid = path.is_dir()
+        st = path.stat()
+        valid = (stat.S_ISREG(st.st_mode) and st.st_size > 0) if kind == "file" else stat.S_ISDIR(st.st_mode)
     except OSError:
         valid = False
     return {"name": name, "status": "ok" if valid else ("missing" if required else "optional_missing"),
@@ -218,7 +220,7 @@ def _selected_indices(value: object) -> list[int] | None:
     for part in parts:
         if type(part) is int and 0 <= part <= 1023:
             result.append(part)
-        elif isinstance(part, str) and re.fullmatch(r"[0-9]{1,4}", part.strip()) and int(part) <= 1023:
+        elif isinstance(part, str) and _IDX_RE.fullmatch(part.strip()) and int(part) <= 1023:
             result.append(int(part))
         else:
             raise ValueError("GPU selection must contain numeric device indices")
@@ -227,33 +229,43 @@ def _selected_indices(value: object) -> list[int] | None:
     return result
 
 
+def _run_probe_cmd(cmd: list[str], label: str) -> tuple[str | None, str | None]:
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False,
+        )
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        return None, f"{label} could not complete within five seconds"
+    if result.returncode != 0:
+        return None, f"{label} returned an error"
+    if len(result.stdout) > 65536:
+        return None, f"{label} output exceeded the size limit"
+    return result.stdout, None
+
+
 def _nvidia_cards() -> tuple[list[dict] | None, str | None]:
     """One bounded, read-only host query. It does not establish engine compatibility."""
     tool = shutil.which("nvidia-smi")
     if tool is None:
         return None, "nvidia-smi is not installed or is not on PATH"
-    try:
-        result = subprocess.run(
-            [tool, "--query-gpu=index,name,uuid,memory.total,driver_version",
-             "--format=csv,noheader,nounits"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False,
-        )
-    except (OSError, UnicodeError, subprocess.TimeoutExpired):
-        return None, "nvidia-smi could not complete within five seconds"
-    if result.returncode != 0:
-        return None, "nvidia-smi returned an error"
-    if len(result.stdout) > 65536:
-        return None, "nvidia-smi output exceeded the size limit"
+    stdout, err = _run_probe_cmd(
+        [tool, "--query-gpu=index,name,uuid,memory.total,driver_version", "--format=csv,noheader,nounits"],
+        "nvidia-smi",
+    )
+    if stdout is None:
+        return None, err
+    is_arm64 = sysinfo.machine().lower() in ("aarch64", "arm64")
     cards = []
     try:
-        for row in csv.reader(io.StringIO(result.stdout)):
+        for row in csv.reader(io.StringIO(stdout)):
             if not row or all(not part.strip() for part in row):
                 continue
             if len(row) != 5 or len(cards) >= 64:
                 raise ValueError("invalid field count")
             index_raw, name, uuid, memory_raw, driver = [part.strip() for part in row]
-            unified = memory_raw == "[N/A]" and sysinfo.machine().lower() in ("aarch64", "arm64")   # a DGX Spark's GB10: no separate graphics memory
-            if not (re.fullmatch(r"[0-9]{1,4}", index_raw)
-                    and (unified or re.fullmatch(r"[0-9]{1,9}", memory_raw))
+            unified = memory_raw == "[N/A]" and is_arm64   # a DGX Spark's GB10: no separate graphics memory
+            if not (_IDX_RE.fullmatch(index_raw)
+                    and (unified or _MEM_RE.fullmatch(memory_raw))
                     and 0 <= int(index_raw) <= 1023 and (unified or int(memory_raw) > 0)
                     and 1 <= len(name) <= 128 and 1 <= len(uuid) <= 128
                     and 1 <= len(driver) <= 64
@@ -288,19 +300,11 @@ def _parse_vram_mib(value: object, unit: str = "") -> int | None:
 
 
 def _rocm_cards_from_amd_smi(tool: str) -> tuple[list[dict] | None, str | None]:
+    stdout, err = _run_probe_cmd([tool, "static", "--json"], "amd-smi")
+    if stdout is None:
+        return None, err
     try:
-        result = subprocess.run(
-            [tool, "static", "--json"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False,
-        )
-    except (OSError, UnicodeError, subprocess.TimeoutExpired):
-        return None, "amd-smi could not complete within five seconds"
-    if result.returncode != 0:
-        return None, "amd-smi returned an error"
-    if len(result.stdout) > 65536:
-        return None, "amd-smi output exceeded the size limit"
-    try:
-        data = json.loads(result.stdout)
+        data = json.loads(stdout)
     except ValueError:
         return None, "amd-smi returned invalid JSON"
     entries = data.get("gpu_data") if isinstance(data, dict) else data
@@ -332,19 +336,11 @@ def _rocm_cards_from_amd_smi(tool: str) -> tuple[list[dict] | None, str | None]:
 
 
 def _rocm_cards_from_rocm_smi(tool: str) -> tuple[list[dict] | None, str | None]:
+    stdout, err = _run_probe_cmd([tool, "--showproductname", "--showmeminfo", "vram", "--json"], "rocm-smi")
+    if stdout is None:
+        return None, err
     try:
-        result = subprocess.run(
-            [tool, "--showproductname", "--showmeminfo", "vram", "--json"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False,
-        )
-    except (OSError, UnicodeError, subprocess.TimeoutExpired):
-        return None, "rocm-smi could not complete within five seconds"
-    if result.returncode != 0:
-        return None, "rocm-smi returned an error"
-    if len(result.stdout) > 65536:
-        return None, "rocm-smi output exceeded the size limit"
-    try:
-        data = json.loads(result.stdout)
+        data = json.loads(stdout)
     except ValueError:
         return None, "rocm-smi returned invalid JSON"
     if not isinstance(data, dict):
@@ -353,7 +349,7 @@ def _rocm_cards_from_rocm_smi(tool: str) -> tuple[list[dict] | None, str | None]
     for key, entry in data.items():
         if not isinstance(entry, dict):
             continue
-        m = re.fullmatch(r"card([0-9]{1,4})", str(key).strip().lower())
+        m = _ROCM_CARD_RE.fullmatch(str(key).strip().lower())
         if not m:
             continue
         parsed_entries.append((int(m.group(1)), entry))
@@ -403,7 +399,7 @@ def _rocm_cards_from_sysfs(sysfs_root: str = "/sys/class/drm") -> tuple[list[dic
         try:
             vram_bytes = int((dev / "mem_info_vram_total").read_text(encoding="utf-8", errors="replace").strip(), 0)
             if vram_bytes > 0:
-                mem_mib = vram_bytes // (1024 * 1024)
+                mem_mib = (vram_bytes // (1024 * 1024)) or None
         except (OSError, ValueError):
             pass
         name = "AMD GPU"
@@ -462,6 +458,22 @@ def _coexisting_gpu_info(primary_vendor: str) -> tuple[list[dict], list[dict]]:
     return other_cards, [{"code": "HETEROGENEOUS_MULTI_GPU", "severity": "info", "message": msg}]
 
 
+def _build_live_probe(cards: list[dict], selected: list[int] | None, *, primary_vendor: str,
+                      vendor_label: str, scope: str) -> tuple[dict, list[dict]]:
+    available = {card["index"] for card in cards}
+    missing = [index for index in selected or [] if index not in available]
+    issues = ([{"code": "GPU_NOT_VISIBLE", "severity": "error", "message":
+                f"selected {vendor_label} device indices are not visible: " + ", ".join(map(str, missing))}]
+              if missing else [])
+    other_cards, hetero_issues = _coexisting_gpu_info(primary_vendor)
+    issues.extend(hetero_issues)
+    probe = {"status": "missing_selected" if missing else ("ok" if selected is not None else "selection_unverified"),
+             "selected_indices": selected, "cards": cards, "scope": scope}
+    if other_cards:
+        probe["coexisting_cards"] = other_cards
+    return probe, issues
+
+
 def _live_probe(cfg: dict, backend: str) -> tuple[dict, list[dict]]:
     try:
         selected = _selected_indices(cfg.get("gpu"))
@@ -475,19 +487,10 @@ def _live_probe(cfg: dict, backend: str) -> tuple[dict, list[dict]]:
         if cards is None:
             return ({"status": "unavailable", "selected_indices": selected, "cards": [], "reason": reason},
                     [{"code": "LIVE_GPU_PROBE_UNAVAILABLE", "severity": "error", "message": reason}])
-        available = {card["index"] for card in cards}
-        missing = [index for index in selected or [] if index not in available]
-        issues = ([{"code": "GPU_NOT_VISIBLE", "severity": "error", "message":
-                    "selected AMD ROCm device indices are not visible: " + ", ".join(map(str, missing))}]
-                  if missing else [])
-        other_cards, hetero_issues = _coexisting_gpu_info("amd")
-        issues.extend(hetero_issues)
-        probe = {"status": "missing_selected" if missing else ("ok" if selected is not None else "selection_unverified"),
-                 "selected_indices": selected, "cards": cards,
-                 "scope": "host AMD ROCm card inventory only; engine execution, ROCm compatibility and topology unverified"}
-        if other_cards:
-            probe["coexisting_cards"] = other_cards
-        return probe, issues
+        return _build_live_probe(
+            cards, selected, primary_vendor="amd", vendor_label="AMD ROCm",
+            scope="host AMD ROCm card inventory only; engine execution, ROCm compatibility and topology unverified",
+        )
     if backend not in ("cuda", "cuda_or_cpu_unverified", "cpu"):
         return ({"status": "unverified", "selected_indices": selected, "cards": [],
                  "reason": f"{backend} device numbering needs a qualified live probe"},
@@ -498,19 +501,10 @@ def _live_probe(cfg: dict, backend: str) -> tuple[dict, list[dict]]:
         severity = "error" if selected is not None or backend == "cuda" else "warning"
         return ({"status": "unavailable", "selected_indices": selected, "cards": [], "reason": reason},
                 [{"code": "LIVE_GPU_PROBE_UNAVAILABLE", "severity": severity, "message": reason}])
-    available = {card["index"] for card in cards}
-    missing = [index for index in selected or [] if index not in available]
-    issues = ([{"code": "GPU_NOT_VISIBLE", "severity": "error", "message":
-                "selected NVIDIA device indices are not visible: " + ", ".join(map(str, missing))}]
-              if missing else [])
-    other_cards, hetero_issues = _coexisting_gpu_info("nvidia")
-    issues.extend(hetero_issues)
-    probe = {"status": "missing_selected" if missing else ("ok" if selected is not None else "selection_unverified"),
-             "selected_indices": selected, "cards": cards,
-             "scope": "host card inventory only; engine execution, CUDA compatibility and topology unverified"}
-    if other_cards:
-        probe["coexisting_cards"] = other_cards
-    return probe, issues
+    return _build_live_probe(
+        cards, selected, primary_vendor="nvidia", vendor_label="NVIDIA",
+        scope="host card inventory only; engine execution, CUDA compatibility and topology unverified",
+    )
 
 
 def inspect(config_path: Path | None, *, profile_id: str | None = None, live: bool = False) -> dict:
@@ -584,8 +578,8 @@ def inspect(config_path: Path | None, *, profile_id: str | None = None, live: bo
             candidate, separator, scale = raw.rpartition(":")
             if separator:
                 try:
-                    float(scale)
-                    raw = candidate
+                    if math.isfinite(float(scale)):
+                        raw = candidate
                 except ValueError:
                     pass
             kind = "file"

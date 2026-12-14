@@ -36,7 +36,6 @@
 #undef __ballot_sync
 #endif
 
-#include <algorithm>
 #include <cctype>
 #include <initializer_list>
 #include <climits>
@@ -349,10 +348,12 @@ bool Gemm::bf16_converts_x() const {
     return bf16_path() == 1;
 #endif
 }
+#if !defined(__HIPCC__)
 __global__ void __launch_bounds__(256) f16_to_bf16_kernel(const __half* __restrict__ in, uint16_t* __restrict__ out, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = (uint16_t) (__float_as_uint(__half2float(in[i])) >> 16);   // exact: the value was a BF16
 }
+#endif
 #if defined(__HIPCC__)
 // RDNA3 Wave32 (gfx1101) fallback dot-product GEMM with 128-bit vectorized loads and pure DPP/permlanex16 reduction.
 template <bool kBf16>
@@ -437,6 +438,68 @@ __global__ void __launch_bounds__(256, 2) hip_gemm_fallback_kernel(const uint16_
 #endif
 }
 #endif
+namespace {
+#ifdef STRATA_USE_HIP
+struct WmmaEnvFlags {
+    bool wmma_v2;
+    bool wmma_on;
+};
+// Dynamic std::getenv for A/B switches (never static-cached).
+WmmaEnvFlags wmma_gemm_flags() {
+    const char* wmma_v = std::getenv("STRATA_WMMA_GEMM");
+    const char* wmma_v2_env = std::getenv("STRATA_WMMA_GEMM_V2");
+    const char* wmma_sw = std::getenv("STRATA_RDNA3_WMMA_SWIZZLE");
+    const bool explicit_off = (wmma_v && wmma_v[0] == '0' && wmma_v[1] == '\0');
+    const bool v2 = (wmma_v2_env && std::atoi(wmma_v2_env) > 0);
+    const bool on = (wmma_v && wmma_v[0] != 0 && wmma_v[0] != '0') || v2 ||
+                    (!explicit_off && wmma_sw && std::atoi(wmma_sw) > 0);
+    return {v2, on};
+}
+struct PfGemmEnv {
+    bool pf_on;
+    bool pad_on;
+    int64_t min_t;
+};
+PfGemmEnv pf_gemm_env() {
+    const char* pf_v = std::getenv("STRATA_PF_GEMM");
+    const char* pad_v = std::getenv("STRATA_PF_PAD");
+    const char* min_v = std::getenv("STRATA_PF_SWITCH_MIN_T");
+    return {pf_v && pf_v[0] == '1', pad_v && pad_v[0] == '1', min_v ? (int64_t) std::atoll(min_v) : 0};
+}
+#endif
+#if defined(__HIPCC__)
+template <bool kBf16>
+void hip_cublas_gemm_or_fallback(void* handle, void* stream, const uint16_t* X, const uint16_t* W, float* Y,
+                                 int64_t T, int64_t N, int64_t K, int64_t ldy, int64_t ldx, float beta) {
+    static bool rocblas_broken = false;
+    const float alpha = 1.0f;
+    const int64_t ldx_eff = ldx ? ldx : K;
+    cublasStatus_t st = HIPBLAS_STATUS_INTERNAL_ERROR;
+    if (!rocblas_broken) {
+        constexpr auto kType = kBf16 ? CUDA_R_16BF : CUDA_R_16F;
+        st = cublasGemmEx((cublasHandle_t) handle, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
+                          kType, (int) K, X, kType, (int) ldx_eff, &beta, Y, CUDA_R_32F, (int) ldy,
+                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    }
+    if (st != CUBLAS_STATUS_SUCCESS && K > 0) {
+        if (!rocblas_broken) {
+            (void) hipGetLastError();
+            rocblas_broken = true;
+            std::fprintf(stderr,
+                         "prefill gemm: rocBLAS %s cublasGemmEx failed (status %d) for N=%lld T=%lld K=%lld; "
+                         "switching fallback to HIP kernel\n",
+                         kBf16 ? "BF16" : "F16", (int) st, (long long) N, (long long) T, (long long) K);
+        }
+        dim3 grid((unsigned) N, (unsigned) T);
+        hip_gemm_fallback_kernel<kBf16><<<grid, 256, 0, (cudaStream_t) stream>>>(X, W, Y, T, N, K, ldy, ldx_eff, beta);
+        return;
+    }
+    ck(st, kBf16 ? "cublasGemmEx" : "cublasGemmEx f16");
+    STRATA_ABSORB_HIPBLAS_STICKY(kBf16 ? "cublasGemmEx" : "cublasGemmEx f16");
+}
+#endif
+}  // namespace
+
 void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                 float beta, int64_t ldx, bool x_f16) {
     if (T <= 0 || N <= 0) return;
@@ -445,16 +508,10 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 #ifdef STRATA_USE_HIP
     // #313 (opt-in STRATA_WMMA_GEMM=1 / STRATA_WMMA_GEMM_V2=1 / STRATA_RDNA3_WMMA_SWIZZLE=1; STRATA_WMMA_BF16=0
     // excludes bf16): RDNA3 / RDNA3.5 WMMA dense GEMM, before hipBLASLt; dynamic std::getenv for A/B switches.
-    const char* wmma_v = std::getenv("STRATA_WMMA_GEMM");
-    const char* wmma_v2 = std::getenv("STRATA_WMMA_GEMM_V2");
-    const char* wmma_sw = std::getenv("STRATA_RDNA3_WMMA_SWIZZLE");
-    const bool wmma_explicit_off = (wmma_v && wmma_v[0] == '0' && wmma_v[1] == ' ');
-    const bool wmma_on = (wmma_v && wmma_v[0] != 0 && wmma_v[0] != '0') ||
-                         (wmma_v2 && std::atoi(wmma_v2) > 0) ||
-                         (!wmma_explicit_off && wmma_sw && std::atoi(wmma_sw) > 0);
+    const WmmaEnvFlags wf = wmma_gemm_flags();
     const char* bf16_v = std::getenv("STRATA_WMMA_BF16");
     const bool bf16_on = !bf16_v || (bf16_v[0] != 0 && bf16_v[0] != '0');
-    if (wmma_on && bf16_on && ldx == 0 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
+    if (wf.wmma_on && bf16_on && ldx == 0 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
         strata_wmma_gemm_bf16(X, W, Y, T, N, K, ldy, beta, stream_)) {
         return;
     }
@@ -473,7 +530,9 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
         return;
     }
 #endif
+#if !defined(__HIPCC__)
     const float alpha = 1.0f;
+#endif
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     if (try_hipblaslt(hipblaslt_state_, strata::prefill::hipblaslt::InputType::bf16, X, W, Y, T, N, K, ldy,
                       beta, stream_, ldx)) {
@@ -587,35 +646,14 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 #endif
     // Column-major view: Y^T[N, T] = W[N, K] (stored K x N col-major, transposed) . X^T[K, T].
 #if defined(__HIPCC__)
-    static bool rocblas_bf16_broken = false;
-    cublasStatus_t st = HIPBLAS_STATUS_INTERNAL_ERROR;
-    if (!rocblas_bf16_broken) {
-        st = cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
-                          CUDA_R_16BF, (int) K, X, CUDA_R_16BF, (int) (ldx ? ldx : K), &beta, Y, CUDA_R_32F, (int) ldy,
-                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-    }
-    if (st != CUBLAS_STATUS_SUCCESS && K > 0) {
-        if (!rocblas_bf16_broken) {
-            (void) hipGetLastError();
-            rocblas_bf16_broken = true;
-            std::fprintf(stderr,
-                         "prefill gemm: rocBLAS BF16 cublasGemmEx failed (status %d) for N=%lld T=%lld K=%lld; "
-                         "switching fallback to HIP kernel\n",
-                         (int) st, (long long) N, (long long) T, (long long) K);
-        }
-        const int64_t ldx_eff = ldx ? ldx : K;
-        dim3 grid((unsigned) N, (unsigned) T);
-        hip_gemm_fallback_kernel<true><<<grid, 256, 0, (cudaStream_t) stream_>>>(X, W, Y, T, N, K, ldy, ldx_eff, beta);
-        return;
-    }
-    ck(st, "cublasGemmEx");
+    hip_cublas_gemm_or_fallback<true>(handle_, stream_, X, W, Y, T, N, K, ldy, ldx, beta);
 #else
     ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
                     CUDA_R_16BF, (int) K, X, CUDA_R_16BF, (int) (ldx ? ldx : K), &beta, Y, CUDA_R_32F, (int) ldy,
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
        "cublasGemmEx");
-#endif
     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx");
+#endif
 }
 
 void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
@@ -625,23 +663,14 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
 #ifdef STRATA_USE_HIP
     // #313 (opt-in STRATA_WMMA_GEMM=1 / STRATA_WMMA_GEMM_V2=1 / STRATA_RDNA3_WMMA_SWIZZLE=1): RDNA3 / RDNA3.5 WMMA
     // dense GEMM, before hipBLASLt (falls through when false); dynamic std::getenv for A/B switches.
-    const char* wmma_v = std::getenv("STRATA_WMMA_GEMM");
-    const char* wmma_v2_env = std::getenv("STRATA_WMMA_GEMM_V2");
-    const char* wmma_sw = std::getenv("STRATA_RDNA3_WMMA_SWIZZLE");
-    const bool wmma_explicit_off = (wmma_v && wmma_v[0] == '0' && wmma_v[1] == ' ');
-    const bool wmma_v2 = (wmma_v2_env && std::atoi(wmma_v2_env) > 0);
-    const bool wmma_on = (wmma_v && wmma_v[0] != 0 && wmma_v[0] != '0') || wmma_v2 ||
-                         (!wmma_explicit_off && wmma_sw && std::atoi(wmma_sw) > 0);
-    const char* pf_v = std::getenv("STRATA_PF_GEMM");
-    const bool pf_on = (pf_v && pf_v[0] == '1');
-    const char* pf_min_v = std::getenv("STRATA_PF_SWITCH_MIN_T");
-    const int64_t pf_min_t = pf_min_v ? (int64_t) std::atoll(pf_min_v) : (int64_t) 0;
-    if (wmma_v2 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
+    const WmmaEnvFlags wf = wmma_gemm_flags();
+    const PfGemmEnv pf = pf_gemm_env();
+    if (wf.wmma_v2 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
         strata_wmma_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) {
         return;
     }
-    if (pf_on && T >= pf_min_t && strata_pf_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) return;   // S23: opt-in
-    if (wmma_on && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
+    if (pf.pf_on && T >= pf.min_t && strata_pf_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) return;   // S23: opt-in
+    if (wf.wmma_on && !wf.wmma_v2 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
         strata_wmma_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) {
         return;
     }
@@ -649,7 +678,9 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
 #if defined(__HIPCC__)
     if (f16_io_ && beta == 0.0f) { f16_inplace(X, W, Y, T, N, K, ldy); return; }
 #endif
+#if !defined(__HIPCC__)
     const float alpha = 1.0f;
+#endif
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     if (try_hipblaslt(hipblaslt_state_, strata::prefill::hipblaslt::InputType::f16, X, W, Y, T, N, K, ldy,
                       beta, stream_)) {
@@ -710,29 +741,8 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     }
     ck(st, "cublasGemmEx f16");
 #else
-    static bool rocblas_f16_broken = false;
-    cublasStatus_t st = HIPBLAS_STATUS_INTERNAL_ERROR;
-    if (!rocblas_f16_broken) {
-        st = cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
-                          CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) K, &beta, Y, CUDA_R_32F, (int) ldy,
-                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-    }
-    if (st != CUBLAS_STATUS_SUCCESS && K > 0) {
-        if (!rocblas_f16_broken) {
-            (void) hipGetLastError();
-            rocblas_f16_broken = true;
-            std::fprintf(stderr,
-                         "prefill gemm: rocBLAS F16 cublasGemmEx failed (status %d) for N=%lld T=%lld K=%lld; "
-                         "switching fallback to HIP kernel\n",
-                         (int) st, (long long) N, (long long) T, (long long) K);
-        }
-        dim3 grid((unsigned) N, (unsigned) T);
-        hip_gemm_fallback_kernel<false><<<grid, 256, 0, (cudaStream_t) stream_>>>(X, W, Y, T, N, K, ldy, K, beta);
-        return;
-    }
-    ck(st, "cublasGemmEx f16");
+    hip_cublas_gemm_or_fallback<false>(handle_, stream_, X, W, Y, T, N, K, ldy, 0, beta);
 #endif
-    STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx f16");
 }
 
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
@@ -841,12 +851,10 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     // S23 (opt-in STRATA_PF_PAD=1, with STRATA_PF_GEMM=1 on chunks of STRATA_PF_SWITCH_MIN_T+ tokens): the weight
     // dequantized into the scratch with row stride K + 64 halves, so no 4 KB-multiple stride camps on the memory
     // channels (gemm_probe8: K 6144 19 -> 29 TFLOPS from W alone, 35 with X padded too).  Bitwise the same products.
-    static const bool pad_on = [] { const char* v = std::getenv("STRATA_PF_PAD"); return v && v[0] == '1'; }();
-    static const bool pf_on = [] { const char* v = std::getenv("STRATA_PF_GEMM"); return v && v[0] == '1'; }();
-    static const int64_t pf_min_t = [] { const char* v = std::getenv("STRATA_PF_SWITCH_MIN_T"); return v ? (int64_t) std::atoll(v) : (int64_t) 0; }();
+    const PfGemmEnv pf = pf_gemm_env();
     // (strata_pf_padded_gemm_available(): the CURRENT device runs the padded gfx11 product.  On a gfx1151 + gfx1201 split the process-wide switch
     // is on for both stages; the gfx12 stage would dequantize the weight padded, find no product, and do it again unpadded below.)
-    if (pad_on && pf_on && T >= pf_min_t && T >= 64 && N >= 512 && K % 32 == 0 && N * (K + 64) <= scratch_elems_ &&
+    if (pf.pad_on && pf.pf_on && T >= pf.min_t && T >= 64 && N >= 512 && K % 32 == 0 && N * (K + 64) <= scratch_elems_ &&
         strata_pf_padded_gemm_available()) {
         const int64_t ldw = K + 64;
         if (strata::kernels::dequant_f16_ld(ggml_type, W_blocks, 0, N, K, ldw, scratch_, stream_) &&

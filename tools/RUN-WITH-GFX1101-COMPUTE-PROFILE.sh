@@ -3,7 +3,7 @@
 # - Sets amdgpu pp_power_profile_mode to 5 (COMPUTE) and amd_pstate EPP to performance for process lifetime only.
 # - Pins workload to single-CCD cores (default: 0-7) via taskset and adjusts scheduling priority via nice (default: -10).
 # - Explicitly leaves proven-stable 1050 mV undervolt (pp_od_clk_voltage / power1_cap) completely untouched.
-# - Guarantees EXIT/INT/TERM trap restoration to pp_power_profile_mode=0, power_dpm_force_performance_level=auto,
+# - Guarantees EXIT/INT/TERM trap restoration to original pp_power_profile_mode, power_dpm_force_performance_level,
 #   and original per-CPU energy_performance_preference values.
 
 set -euo pipefail
@@ -12,7 +12,7 @@ export STRATA_HC_Q8=0
 export STRATA_KV_FP8=0
 : "${STRATA_HIP_SAFE_CAP_MIB:=15360}"
 export STRATA_HIP_SAFE_CAP_MIB
-unset STRATA_DRIVE_TEMP || true
+unset STRATA_DRIVE_TEMP GPU_MAX_HW_QUEUES HSA_OVERRIDE_GFX_VERSION || true
 
 DRY_RUN=0
 CARD="card1"
@@ -24,9 +24,11 @@ NICE_VAL="-10"
 CMD=()
 
 # Restoration state
-STATE_MODIFIED_GPU=0
+STATE_MODIFIED_DPM=0
+STATE_MODIFIED_PROFILE=0
 STATE_MODIFIED_EPP=0
 ORIG_DPM_LEVEL="auto"
+ORIG_PROFILE_MODE="0"
 declare -A ORIG_EPP_MAP=()
 
 usage() {
@@ -46,7 +48,7 @@ Options:
 Notes:
   - Leaves proven-stable 1050 mV undervolt (pp_od_clk_voltage / power1_cap) untouched.
   - Defaults STRATA_HIP_SAFE_CAP_MIB to 15360 (display cap) if unset; preserves 15872 if caller set headless cap.
-  - Restores pp_power_profile_mode=0, power_dpm_force_performance_level=auto, and original amd_pstate EPP on EXIT/INT/TERM.
+  - Restores original pp_power_profile_mode, power_dpm_force_performance_level, and amd_pstate EPP on EXIT/INT/TERM.
 EOF
 }
 
@@ -164,7 +166,7 @@ if [[ "$GPU_PROFILE_ONLY" -eq 1 ]]; then
   table="$(<"$PROFILE_MODE_PATH")"
   orig_dpm="$(tr -d '[:space:]' < "$DPM_LEVEL_PATH")"
   mapfile -t originals < <(awk '/\*/ && $1 ~ /^[0-9]+$/ {print $1}' <<< "$table")
-  mapfile -t computes < <(awk '$1 ~ /^[0-9]+$/ && $2 ~ /^COMPUTE([:*])?$/ {print $1}' <<< "$table")
+  mapfile -t computes < <(awk '$1 ~ /^[0-9]+$/ && $2 ~ /^COMPUTE(\*?:?|:?\*?)$/ {print $1}' <<< "$table")
   if [[ ${#originals[@]} -ne 1 || ${#computes[@]} -ne 1 || ! "$orig_dpm" =~ ^[a-z_]+$ ]]; then
     echo "ERROR: cannot identify a single active and COMPUTE mode and restorable DPM mode" >&2
     exit 2
@@ -217,23 +219,28 @@ if [[ "$GPU_PROFILE_ONLY" -eq 1 ]]; then
 fi
 
 restore_state() {
-  local exit_code=$?
+  local exit_code=$? restored=0
   trap - EXIT INT TERM
   set +e
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    echo "[dry-run][trap] Restore ${PROFILE_MODE_PATH} -> 0 (BOOTUP_DEFAULT)"
-    echo "[dry-run][trap] Restore ${DPM_LEVEL_PATH} -> auto"
+    echo "[dry-run][trap] Restore ${PROFILE_MODE_PATH} -> ${ORIG_PROFILE_MODE:-0} (original)"
+    echo "[dry-run][trap] Restore ${DPM_LEVEL_PATH} -> ${ORIG_DPM_LEVEL:-auto}"
     echo "[dry-run][trap] Restore /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference -> original EPP"
     exit "$exit_code"
   fi
 
-  if [[ "$STATE_MODIFIED_GPU" -eq 1 ]]; then
-    if [[ -e "$PROFILE_MODE_PATH" ]]; then
-      write_sysfs "$PROFILE_MODE_PATH" "0" || echo "WARN: Failed to restore ${PROFILE_MODE_PATH} to 0" >&2
+  if [[ "$STATE_MODIFIED_PROFILE" -eq 1 && -e "$PROFILE_MODE_PATH" ]]; then
+    if ! write_sysfs "$PROFILE_MODE_PATH" "${ORIG_PROFILE_MODE:-0}"; then
+      echo "WARN: Failed to restore ${PROFILE_MODE_PATH} to ${ORIG_PROFILE_MODE:-0}" >&2
+      restored=1
     fi
-    if [[ -e "$DPM_LEVEL_PATH" ]]; then
-      write_sysfs "$DPM_LEVEL_PATH" "${ORIG_DPM_LEVEL:-auto}" || echo "WARN: Failed to restore ${DPM_LEVEL_PATH} to ${ORIG_DPM_LEVEL:-auto}" >&2
+  fi
+
+  if [[ "$STATE_MODIFIED_DPM" -eq 1 && -e "$DPM_LEVEL_PATH" ]]; then
+    if ! write_sysfs "$DPM_LEVEL_PATH" "${ORIG_DPM_LEVEL:-auto}"; then
+      echo "WARN: Failed to restore ${DPM_LEVEL_PATH} to ${ORIG_DPM_LEVEL:-auto}" >&2
+      restored=1
     fi
   fi
 
@@ -242,15 +249,21 @@ restore_state() {
     for epp_path in "${!ORIG_EPP_MAP[@]}"; do
       orig_val="${ORIG_EPP_MAP[$epp_path]}"
       if [[ -e "$epp_path" && -n "$orig_val" ]]; then
-        write_sysfs "$epp_path" "$orig_val" || echo "WARN: Failed to restore ${epp_path} to ${orig_val}" >&2
+        if ! write_sysfs "$epp_path" "$orig_val"; then
+          echo "WARN: Failed to restore ${epp_path} to ${orig_val}" >&2
+          restored=1
+        fi
       fi
     done
   fi
 
+  if [[ "$exit_code" -eq 0 ]]; then exit_code="$restored"; fi
   exit "$exit_code"
 }
 
-trap restore_state EXIT INT TERM
+trap restore_state EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "[dry-run] Target DRM card: ${CARD} (1050 mV undervolt left untouched; pp_od_clk_voltage NOT modified)"
@@ -274,10 +287,18 @@ fi
 
 # 1. Switch GPU power profile to COMPUTE (5) without touching 1050 mV undervolt (pp_od_clk_voltage)
 if [[ -e "$DPM_LEVEL_PATH" && -e "$PROFILE_MODE_PATH" ]]; then
-  ORIG_DPM_LEVEL="$(cat "$DPM_LEVEL_PATH" 2>/dev/null || echo "auto")"
+  ORIG_DPM_LEVEL="$(tr -d '[:space:]' < "$DPM_LEVEL_PATH" 2>/dev/null || echo "auto")"
+  [[ -n "$ORIG_DPM_LEVEL" ]] || ORIG_DPM_LEVEL="auto"
+  if [[ -r "$PROFILE_MODE_PATH" ]]; then
+    mapfile -t _orig_profiles < <(awk '/\*/ && $1 ~ /^[0-9]+$/ {print $1}' < "$PROFILE_MODE_PATH" 2>/dev/null || true)
+    if [[ ${#_orig_profiles[@]} -eq 1 ]]; then
+      ORIG_PROFILE_MODE="${_orig_profiles[0]}"
+    fi
+  fi
   write_sysfs "$DPM_LEVEL_PATH" "manual"
-  STATE_MODIFIED_GPU=1
+  STATE_MODIFIED_DPM=1
   write_sysfs "$PROFILE_MODE_PATH" "5"
+  STATE_MODIFIED_PROFILE=1
 else
   echo "WARN: ${DPM_LEVEL_PATH} or ${PROFILE_MODE_PATH} not found; skipping GPU COMPUTE profile switch." >&2
 fi
@@ -289,7 +310,8 @@ shopt -u nullglob
 
 if [[ ${#EPP_PATHS[@]} -gt 0 ]]; then
   for epp_path in "${EPP_PATHS[@]}"; do
-    orig_epp_val="$(cat "$epp_path" 2>/dev/null || echo "balance_performance")"
+    orig_epp_val="$(tr -d '[:space:]' < "$epp_path" 2>/dev/null || echo "balance_performance")"
+    [[ -n "$orig_epp_val" ]] || orig_epp_val="balance_performance"
     write_sysfs "$epp_path" "performance"
     ORIG_EPP_MAP["$epp_path"]="$orig_epp_val"
     STATE_MODIFIED_EPP=1

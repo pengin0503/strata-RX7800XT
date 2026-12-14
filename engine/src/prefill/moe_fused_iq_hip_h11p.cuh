@@ -361,7 +361,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                 for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
                     for (int nt = 0; nt < 4; ++nt) {
-                        if (64 * wn + 16 * nt >= nrows) continue;   // wave-uniform skip of empty 16-row columns
+                        if (64 * wn + 16 * nt >= nrows) break;      // wave-uniform skip of empty 16-row columns
                         float hv[8];
 #pragma unroll
                         for (int i = 0; i < 8; ++i) {
@@ -388,7 +388,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                 for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
                     for (int nt = 0; nt < 4; ++nt) {
-                        if (64 * wn + 16 * nt >= nrows) continue;   // wave-uniform skip of empty 16-row columns
+                        if (64 * wn + 16 * nt >= nrows) break;      // wave-uniform skip of empty 16-row columns
                         const int r = 64 * wn + 16 * nt + l16;
                         if (r < nrows) {
                             if constexpr (D16) {

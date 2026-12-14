@@ -42,6 +42,8 @@ void ExpertPool::native_rows(int e, int r0, int r1) {
 void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
     if (per_worker_) {   // task j on worker j, once per batch; the host has none (it never calls this for such a batch)
         if (id < 0 || id >= n_) return;
+        // Guard against a worker that captured an older epoch before leaving park and woke into a newer per_worker_ batch.
+        if ((uint32_t) (head_.load(std::memory_order_acquire) >> 32) != epoch) return;
         wstate_[(size_t) id].state.store(id, std::memory_order_relaxed);
         if (mode_ == 9) prefetch_task(id);
         else {

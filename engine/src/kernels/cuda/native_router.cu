@@ -97,33 +97,22 @@ __device__ __forceinline__ int nr_shfl_bcast0_i32(int v) {
 }
 
 __device__ __forceinline__ float warp_sum(float value) {
-#if STRATA_NATIVE_ROUTER_DPP_W32
     value += nr_shfl_xor_f32<16>(value);
     value += nr_shfl_xor_f32<8>(value);
     value += nr_shfl_xor_f32<4>(value);
     value += nr_shfl_xor_f32<2>(value);
     value += nr_shfl_xor_f32<1>(value);
-#else
-#pragma unroll
-    for (int mask = 16; mask; mask >>= 1) value += __shfl_xor_sync(kWarpFullMask, value, mask, 32);
-#endif
     return value;
 }
 __device__ __forceinline__ float warp_max(float value) {
-#if STRATA_NATIVE_ROUTER_DPP_W32
     value = fmaxf(value, nr_shfl_xor_f32<16>(value));
     value = fmaxf(value, nr_shfl_xor_f32<8>(value));
     value = fmaxf(value, nr_shfl_xor_f32<4>(value));
     value = fmaxf(value, nr_shfl_xor_f32<2>(value));
     value = fmaxf(value, nr_shfl_xor_f32<1>(value));
-#else
-#pragma unroll
-    for (int mask = 16; mask; mask >>= 1) value = fmaxf(value, __shfl_xor_sync(kWarpFullMask, value, mask, 32));
-#endif
     return value;
 }
 __device__ __forceinline__ void warp_argmax_xor(float& best, int& expert) {
-#if STRATA_NATIVE_ROUTER_DPP_W32
     auto step = [&](float other, int other_id) {
         if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
     };
@@ -132,20 +121,12 @@ __device__ __forceinline__ void warp_argmax_xor(float& best, int& expert) {
     step(nr_shfl_xor_f32<4>(best), nr_shfl_xor_i32<4>(expert));
     step(nr_shfl_xor_f32<2>(best), nr_shfl_xor_i32<2>(expert));
     step(nr_shfl_xor_f32<1>(best), nr_shfl_xor_i32<1>(expert));
-#else
-#pragma unroll
-    for (int mask = 16; mask; mask >>= 1) {
-        const float other = __shfl_xor_sync(kWarpFullMask, best, mask, 32);
-        const int other_id = __shfl_xor_sync(kWarpFullMask, expert, mask, 32);
-        if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
-    }
-#endif
 }
 __device__ __forceinline__ void warp_argmax_down(float& bv, int& bi) {
-#if STRATA_NATIVE_ROUTER_DPP_W32
     auto step = [&](float ov, int oi) {
         if (ov > bv || (ov == bv && oi >= 0 && (bi < 0 || oi < bi))) { bv = ov; bi = oi; }
     };
+#if STRATA_NATIVE_ROUTER_DPP_W32
     step(nr_shfl_xor_f32<16>(bv), nr_shfl_xor_i32<16>(bi));
     step(nr_shfl_xor_f32<8>(bv), nr_shfl_xor_i32<8>(bi));
     step(nr_shfl_xor_f32<4>(bv), nr_shfl_xor_i32<4>(bi));
@@ -154,9 +135,7 @@ __device__ __forceinline__ void warp_argmax_down(float& bv, int& bi) {
 #else
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_down_sync(kWarpFullMask, bv, off);
-        const int oi = __shfl_down_sync(kWarpFullMask, bi, off);
-        if (ov > bv || (ov == bv && oi >= 0 && (bi < 0 || oi < bi))) { bv = ov; bi = oi; }
+        step(__shfl_down_sync(kWarpFullMask, bv, off), __shfl_down_sync(kWarpFullMask, bi, off));
     }
 #endif
 }

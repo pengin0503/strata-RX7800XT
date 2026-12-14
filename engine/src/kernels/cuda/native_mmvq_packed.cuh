@@ -133,9 +133,16 @@ __global__ void native_q8_0_packed_kernel(const int8_t* __restrict__ qs, const h
         for (int kbx = tid / 4; kbx < nb; kbx += 2 * WARPS * WARP / 8) {
             const std::size_t block = std::size_t(row) * nb + kbx;
             const int* p = reinterpret_cast<const int*>(qs + block * 32) + kqs;
+#if defined(__HIPCC__)
+            const uint64_t v64 = STRATA_Q8P_LOAD(reinterpret_cast<const uint64_t*>(p));
+            const int v0 = static_cast<int>(static_cast<uint32_t>(v64));
+            const int v1 = static_cast<int>(static_cast<uint32_t>(v64 >> 32));
+            const float d0 = __half2float(__ushort_as_half(STRATA_Q8P_LOAD(reinterpret_cast<const uint16_t*>(dpl + block))));
+#else
             const int v0 = STRATA_Q8P_LOAD(p);
             const int v1 = STRATA_Q8P_LOAD(p + 1);
             const float d0 = dpl[block];
+#endif
 #pragma unroll
             for (int j = 0; j < NCOLS; ++j) {
                 const Q81Block* xb = x + std::size_t(j) * nb + kbx;

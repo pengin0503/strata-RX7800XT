@@ -101,6 +101,15 @@ Q8_0_BLOCK_BYTES = 34  # 2-byte f16 scale + 32 int8 quants
 
 FP16_MAX = 65504.0
 
+_MAX_GGUF_KV_COUNT = 1_048_576
+_MAX_GGUF_TENSOR_COUNT = 1_048_576
+_MAX_GGUF_NDIM = 16
+_MAX_GGUF_ARRAY_LEN = 16_777_216
+
+_F16_STRUCT = struct.Struct("<e")
+_Q8_0_BLOCK_STRUCT = struct.Struct("<e32b")
+_Q8_0_NP_DTYPE = np.dtype([("d", "<f2"), ("qs", "i1", (Q8_0_BLOCK_ELEMS,))]) if HAS_NUMPY else None
+
 # Qwen4 / Qwen3.5 GDN fused attn_qkv_gate split dimensions (matches mix_gguf_lora.hpp)
 QWEN4_GDN_QKV_ROWS = 8192
 QWEN4_GDN_Z_ROWS = 4096
@@ -157,6 +166,8 @@ def _align_up(value: int, alignment: int) -> int:
 
 
 def _read_exact(fp: BinaryIO, n: int) -> bytes:
+    if n < 0:
+        raise ValueError(f"Negative byte count requested: {n}")
     data = fp.read(n)
     if len(data) != n:
         raise ValueError(f"Unexpected EOF while reading {n} bytes (got {len(data)})")
@@ -186,6 +197,8 @@ def _read_gguf_value(fp: BinaryIO, vtype: int) -> Any:
         return struct.unpack(fmt, _read_exact(fp, struct.calcsize(fmt)))[0]
     if vtype == GGUF_TYPE_ARRAY:
         elem_type, count = struct.unpack("<IQ", _read_exact(fp, 12))
+        if count > _MAX_GGUF_ARRAY_LEN:
+            raise ValueError(f"Unreasonable GGUF array length: {count}")
         if elem_type in _GGUF_SCALAR_STRUCTS and elem_type != GGUF_TYPE_BOOL:
             fmt = _GGUF_SCALAR_STRUCTS[elem_type]
             size = struct.calcsize(fmt)
@@ -241,11 +254,8 @@ def f32_to_f16_bytes(values: Sequence[float]) -> bytes:
         arr = np.nan_to_num(arr, nan=0.0, posinf=FP16_MAX, neginf=-FP16_MAX)
         arr = np.clip(arr, -FP16_MAX, FP16_MAX)
         return arr.astype("<f2").tobytes()
-    try:
-        return struct.pack(f"<{n}e", *values)
-    except OverflowError:
-        clamped = [_clamp_f16(v) for v in values]
-        return struct.pack(f"<{n}e", *clamped)
+    clamped = [_clamp_f16(float(v)) for v in values]
+    return struct.pack(f"<{n}e", *clamped)
 
 
 def f32_to_q8_0_bytes(values: Sequence[float], *, force_pure_python: bool = False) -> bytes:
@@ -267,25 +277,21 @@ def f32_to_q8_0_bytes(values: Sequence[float], *, force_pure_python: bool = Fals
         d_f32 = d_f16.astype(np.float32)
         inv_d = np.divide(1.0, d_f32, out=np.zeros_like(d_f32), where=d_f32 != 0.0)[:, None]
         qs = np.clip(np.rint(blocks * inv_d), -127, 127).astype(np.int8)
-        packed = np.empty(
-            n_blocks,
-            dtype=np.dtype([("d", "<f2"), ("qs", "i1", (Q8_0_BLOCK_ELEMS,))]),
-        )
+        packed = np.empty(n_blocks, dtype=_Q8_0_NP_DTYPE)
         packed["d"] = d_f16
         packed["qs"] = qs
         return packed.tobytes()
 
-    block_struct = struct.Struct("<e32b")
     out = bytearray(n_blocks * Q8_0_BLOCK_BYTES)
     for b in range(n_blocks):
         start = b * Q8_0_BLOCK_ELEMS
         block = [_clamp_f16(float(x)) for x in values[start:start + Q8_0_BLOCK_ELEMS]]
         amax = max(abs(x) for x in block)
         d = _clamp_f16(amax / 127.0) if amax > 0.0 else 0.0
-        d_f16 = struct.unpack("<e", struct.pack("<e", d))[0]
+        d_f16 = _F16_STRUCT.unpack(_F16_STRUCT.pack(d))[0]
         inv_d = (1.0 / d_f16) if d_f16 != 0.0 else 0.0
         qs = [max(-127, min(127, int(round(x * inv_d)))) for x in block]
-        block_struct.pack_into(out, b * Q8_0_BLOCK_BYTES, d_f16, *qs)
+        _Q8_0_BLOCK_STRUCT.pack_into(out, b * Q8_0_BLOCK_BYTES, d_f16, *qs)
     return bytes(out)
 
 
@@ -316,6 +322,13 @@ def bf16_bytes_to_f32_array(raw: bytes, n_elems: int) -> array:
         raise ValueError(f"BF16 byte length mismatch: expected {expected}, got {len(raw)}")
     if n_elems == 0:
         return array("f")
+    if _use_numpy():
+        arr_f32 = (np.frombuffer(raw, dtype="<u2").astype("<u4") << 16).view("<f4")
+        arr = array("f")
+        arr.frombytes(arr_f32.tobytes())
+        if sys.byteorder != "little":
+            arr.byteswap()
+        return arr
     u16 = struct.unpack(f"<{n_elems}H", raw)
     u32_bytes = struct.pack(f"<{n_elems}I", *(v << 16 for v in u16))
     arr = array("f")
@@ -365,8 +378,7 @@ def q8_0_bytes_to_f32_array(raw: bytes, n_elems: int, *, force_pure_python: bool
     if n_elems == 0:
         return array("f")
     if _use_numpy(force_pure_python):
-        dt = np.dtype([("d", "<f2"), ("qs", "i1", (Q8_0_BLOCK_ELEMS,))])
-        blocks = np.frombuffer(raw, dtype=dt)
+        blocks = np.frombuffer(raw, dtype=_Q8_0_NP_DTYPE)
         dequant = (blocks["d"].astype(np.float32)[:, None] * blocks["qs"].astype(np.float32)).reshape(-1)
         out = array("f")
         out.frombytes(dequant.astype("<f4").tobytes())
@@ -374,9 +386,8 @@ def q8_0_bytes_to_f32_array(raw: bytes, n_elems: int, *, force_pure_python: bool
             out.byteswap()
         return out
     out = array("f")
-    block_struct = struct.Struct("<e32b")
     for b in range(n_blocks):
-        unpacked = block_struct.unpack_from(raw, b * Q8_0_BLOCK_BYTES)
+        unpacked = _Q8_0_BLOCK_STRUCT.unpack_from(raw, b * Q8_0_BLOCK_BYTES)
         d = unpacked[0]
         out.extend(d * q for q in unpacked[1:])
     return out
@@ -1908,6 +1919,7 @@ def read_gguf_lora(path: str) -> Dict[str, Any]:
     if not os.path.isfile(path):
         raise FileNotFoundError(f"GGUF LoRA file not found: {path}")
 
+    file_size = os.path.getsize(path)
     with open(path, "rb") as fp:
         magic = _read_exact(fp, 4)
         if magic != GGUF_MAGIC:
@@ -1915,6 +1927,10 @@ def read_gguf_lora(path: str) -> Dict[str, Any]:
         version, n_tensors, n_kv = struct.unpack("<IQQ", _read_exact(fp, 20))
         if version not in (2, 3):
             raise ValueError(f"Unsupported GGUF version {version} in {path!r} (expected 2 or 3)")
+        if n_tensors > _MAX_GGUF_TENSOR_COUNT:
+            raise ValueError(f"Unreasonable GGUF tensor count {n_tensors} in {path!r}")
+        if n_kv > _MAX_GGUF_KV_COUNT:
+            raise ValueError(f"Unreasonable GGUF metadata KV count {n_kv} in {path!r}")
 
         metadata: Dict[str, Any] = {}
         alpha_overrides: Dict[str, float] = {}
@@ -1923,18 +1939,29 @@ def read_gguf_lora(path: str) -> Dict[str, Any]:
             vtype = struct.unpack("<I", _read_exact(fp, 4))[0]
             val = _read_gguf_value(fp, vtype)
             metadata[key] = val
-            if (key.endswith(".alpha") or key.startswith("adapter.lora.alpha.")) and isinstance(val, (int, float)):
+            if (
+                (key.endswith(".alpha") or key.startswith("adapter.lora.alpha."))
+                and isinstance(val, (int, float))
+                and not isinstance(val, bool)
+            ):
                 fval = float(val)
                 if not math.isfinite(fval):
                     raise ValueError(f"Non-finite alpha override for {key!r} in {path!r}")
                 alpha_overrides[key] = fval
 
-        alignment = int(metadata.get("general.alignment", GGUF_DEFAULT_ALIGNMENT))
-        if alignment <= 0:
-            alignment = GGUF_DEFAULT_ALIGNMENT
+        raw_align = metadata.get("general.alignment", GGUF_DEFAULT_ALIGNMENT)
+        alignment = (
+            int(raw_align)
+            if isinstance(raw_align, int) and not isinstance(raw_align, bool) and raw_align > 0
+            else GGUF_DEFAULT_ALIGNMENT
+        )
 
         alpha_raw = metadata.get("adapter.lora.alpha", 0.0)
-        alpha_default = float(alpha_raw) if isinstance(alpha_raw, (int, float)) else 0.0
+        alpha_default = (
+            float(alpha_raw)
+            if isinstance(alpha_raw, (int, float)) and not isinstance(alpha_raw, bool)
+            else 0.0
+        )
         if not math.isfinite(alpha_default):
             raise ValueError(f"Non-finite adapter.lora.alpha in {path!r}")
 
@@ -1942,6 +1969,8 @@ def read_gguf_lora(path: str) -> Dict[str, Any]:
         for _ in range(n_tensors):
             name = _read_gguf_str(fp)
             ndim = struct.unpack("<I", _read_exact(fp, 4))[0]
+            if ndim > _MAX_GGUF_NDIM:
+                raise ValueError(f"Unreasonable GGUF tensor ndim={ndim} for {name!r} in {path!r}")
             dims = list(struct.unpack(f"<{ndim}Q", _read_exact(fp, ndim * 8))) if ndim > 0 else []
             ttype, offset = struct.unpack("<IQ", _read_exact(fp, 12))
             tensor_infos.append({
@@ -1977,7 +2006,13 @@ def read_gguf_lora(path: str) -> Dict[str, Any]:
             for d in dims:
                 n_elems *= d
             byte_size = ggml_tensor_byte_size(ti["ttype"], n_elems)
-            fp.seek(data_base + ti["offset"])
+            tensor_start = data_base + ti["offset"]
+            if tensor_start < data_base or tensor_start + byte_size > file_size:
+                raise ValueError(
+                    f"Tensor {name!r} payload [{tensor_start}, {tensor_start + byte_size}) "
+                    f"exceeds file size {file_size} in {path!r}"
+                )
+            fp.seek(tensor_start)
             raw = _read_exact(fp, byte_size)
             data_f32 = decode_ggml_tensor_f32(raw, ti["ttype"], n_elems)
 
@@ -2080,18 +2115,28 @@ def write_gguf_v3(
     if out_path.parent and not out_path.parent.exists():
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
+    tmp_path = out_path.with_name(f".{out_path.name}.{os.getpid()}.tmp")
     total_written = 0
-    with open(out_path, "wb") as fp:
-        fp.write(header)
-        total_written += len(header)
-        for idx, (_name, _dims, _ttype, raw_bytes) in enumerate(tensors):
-            expected_pos = data_base + tensor_offsets[idx]
-            if total_written < expected_pos:
-                pad = b"\x00" * (expected_pos - total_written)
-                fp.write(pad)
-                total_written += len(pad)
-            fp.write(raw_bytes)
-            total_written += len(raw_bytes)
+    try:
+        with open(tmp_path, "wb") as fp:
+            fp.write(header)
+            total_written += len(header)
+            for idx, (_name, _dims, _ttype, raw_bytes) in enumerate(tensors):
+                expected_pos = data_base + tensor_offsets[idx]
+                if total_written < expected_pos:
+                    pad = b"\x00" * (expected_pos - total_written)
+                    fp.write(pad)
+                    total_written += len(pad)
+                fp.write(raw_bytes)
+                total_written += len(raw_bytes)
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
 
     return total_written
 
@@ -2225,6 +2270,146 @@ def _concat_slice_factors(
     return a_cat, b_cat, r_sum
 
 
+def _scale_f32_array(arr: array, scale: float, force_pure_python: bool = False) -> array:
+    """Scale a float32 ``array('f')`` by ``scale`` (NumPy-accelerated when available)."""
+    if scale == 1.0 or len(arr) == 0:
+        return arr
+    if _use_numpy(force_pure_python):
+        scaled = (np.frombuffer(arr, dtype=np.float32) * np.float32(scale)).astype(np.float32, copy=False)
+        out = array("f")
+        out.frombytes(scaled.tobytes())
+        return out
+    return array("f", (v * scale for v in arr))
+
+
+def _build_slice_inputs(
+    extracted: Sequence[Tuple[array, array]],
+    contributors: Sequence[Tuple[Dict[str, Any], float, str]],
+    eff_scales: Sequence[float],
+    method: str,
+    n_out: int,
+    k_in: int,
+    *,
+    force_pure_python: bool = False,
+) -> List[Tuple[array, array, int, float]]:
+    """Build per-contributor ``(a, b, rank, scale)`` tuples for additive or Gram-Schmidt orthogonal merge."""
+    m = len(contributors)
+    if method == "additive":
+        return [
+            (extracted[i][0], extracted[i][1], contributors[i][0]["rank"], eff_scales[i])
+            for i in range(m)
+        ]
+    gram = [[0.0] * m for _ in range(m)]
+    for i in range(m):
+        ai, bi = extracted[i]
+        ri = contributors[i][0]["rank"]
+        si = eff_scales[i]
+        for j in range(i, m):
+            aj, bj = extracted[j]
+            rj = contributors[j][0]["rank"]
+            sj = eff_scales[j]
+            val = _pair_slice_inner_product(
+                ai, bi, ri, si, aj, bj, rj, sj, n_out, k_in,
+                force_pure_python=force_pure_python,
+            )
+            gram[i][j] = val
+            gram[j][i] = val
+    _proj, final_weights, _ratios = _gram_schmidt_from_gram(gram)
+    return [
+        (extracted[i][0], extracted[i][1], contributors[i][0]["rank"], eff_scales[i] * final_weights[i])
+        for i in range(m)
+    ]
+
+
+def _apply_svd_norm_and_boost(
+    per_slice_svd: List[Tuple[Any, List[float], Any]],
+    contributors: Sequence[Tuple[Dict[str, Any], float, str]],
+    eff_scales: Sequence[float],
+    n_out: int,
+    k_in: int,
+    n_slices: int,
+    *,
+    sparse_layer_boost: float,
+    norm_cap_ratio: Optional[float],
+    force_pure_python: bool = False,
+) -> Tuple[List[Tuple[Any, List[float], Any]], bool, bool, float]:
+    """Apply sparse-layer boost or norm-cap clamping to per-slice SVD singular values."""
+    m = len(contributors)
+    sparse_boosted = False
+    norm_clamped = False
+    if m == 1 and sparse_layer_boost != 1.0:
+        per_slice_svd = [
+            (u, [s * sparse_layer_boost for s in s_vals], vt)
+            for (u, s_vals, vt) in per_slice_svd
+        ]
+        sparse_boosted = True
+    elif m >= 2 and norm_cap_ratio is not None and norm_cap_ratio > 0.0:
+        max_single = _compute_max_single_contributor_norm(
+            contributors, eff_scales, n_out, k_in, n_slices,
+            force_pure_python=force_pure_python,
+        )
+        merged_norm = math.sqrt(
+            sum(s * s for (_u, s_vals, _vt) in per_slice_svd for s in s_vals)
+        )
+        if max_single > 0.0 and merged_norm > norm_cap_ratio * max_single:
+            clamp_scale = (norm_cap_ratio * max_single) / merged_norm
+            per_slice_svd = [
+                (u, [s * clamp_scale for s in s_vals], vt)
+                for (u, s_vals, vt) in per_slice_svd
+            ]
+            norm_clamped = True
+    tensor_frob = math.sqrt(
+        sum(s * s for (_u, s_vals, _vt) in per_slice_svd for s in s_vals)
+    )
+    return per_slice_svd, norm_clamped, sparse_boosted, tensor_frob
+
+
+def _assemble_svd_factors(
+    per_slice_svd: Sequence[Tuple[Any, List[float], Any]],
+    n_out: int,
+    k_in: int,
+    r_out: int,
+    *,
+    force_pure_python: bool = False,
+) -> Tuple[array, array, float, float]:
+    """Assemble flat A/B float32 arrays and spectral energies from per-slice SVD."""
+    total_energy = 0.0
+    kept_energy = 0.0
+    a_merged = array("f")
+    b_merged = array("f")
+    for u, s_vals, vt in per_slice_svd:
+        total_energy += sum(s * s for s in s_vals)
+        kept_energy += sum(s * s for s in s_vals[:r_out])
+        a_e, b_e = _factors_from_svd(
+            u, s_vals, vt, n_out, k_in, r_out, force_pure_python=force_pure_python
+        )
+        a_merged.extend(a_e)
+        b_merged.extend(b_e)
+    return a_merged, b_merged, total_energy, kept_energy
+
+
+def _collect_pair_contributors(
+    adapters: Sequence[Dict[str, Any]],
+    base: str,
+) -> Tuple[List[Tuple[Dict[str, Any], float, str]], int, int, int]:
+    """Collect all adapter pairs for ``base`` and validate identical shapes."""
+    contributors = [
+        (ad["pairs"][base], ad["weight"], ad["path"])
+        for ad in adapters
+        if base in ad["pairs"]
+    ]
+    ref = contributors[0][0]
+    k_in, n_out, n_exp = ref["k_in"], ref["n_out"], ref["n_exp"]
+    for pair, _w, src_path in contributors[1:]:
+        if (pair["k_in"], pair["n_out"], pair["n_exp"]) != (k_in, n_out, n_exp):
+            raise ValueError(
+                f"Shape mismatch for {base!r} in {src_path!r}: "
+                f"got ({pair['k_in']}, {pair['n_out']}, {pair['n_exp']}), "
+                f"expected ({k_in}, {n_out}, {n_exp})"
+            )
+    return contributors, k_in, n_out, n_exp
+
+
 def _compute_pair_svd_slices(
     base: str,
     contributors: Sequence[Tuple[Dict[str, Any], float, str]],
@@ -2247,36 +2432,11 @@ def _compute_pair_svd_slices(
 
     for e in range(n_slices):
         extracted = [_extract_expert_slice(pair, e) for pair, _w, _p in contributors]
-        if method == "additive":
-            slice_inputs = [
-                (extracted[i][0], extracted[i][1], contributors[i][0]["rank"], eff_scales[i])
-                for i in range(m)
-            ]
-            a_cat, b_cat, r_cat = _concat_slice_factors(slice_inputs, n_out, k_in)
-            u, s_vals, vt = _svd_decompose_low_rank_slice(
-                b_cat, a_cat, n_out, r_cat, k_in, force_pure_python=force_pure_python
+        if method in ("additive", "orthogonal"):
+            slice_inputs = _build_slice_inputs(
+                extracted, contributors, eff_scales, method, n_out, k_in,
+                force_pure_python=force_pure_python,
             )
-        elif method == "orthogonal":
-            gram = [[0.0] * m for _ in range(m)]
-            for i in range(m):
-                ai, bi = extracted[i]
-                ri = contributors[i][0]["rank"]
-                si = eff_scales[i]
-                for j in range(i, m):
-                    aj, bj = extracted[j]
-                    rj = contributors[j][0]["rank"]
-                    sj = eff_scales[j]
-                    val = _pair_slice_inner_product(
-                        ai, bi, ri, si, aj, bj, rj, sj, n_out, k_in,
-                        force_pure_python=force_pure_python,
-                    )
-                    gram[i][j] = val
-                    gram[j][i] = val
-            _proj, final_weights, _ratios = _gram_schmidt_from_gram(gram)
-            slice_inputs = [
-                (extracted[i][0], extracted[i][1], contributors[i][0]["rank"], eff_scales[i] * final_weights[i])
-                for i in range(m)
-            ]
             a_cat, b_cat, r_cat = _concat_slice_factors(slice_inputs, n_out, k_in)
             u, s_vals, vt = _svd_decompose_low_rank_slice(
                 b_cat, a_cat, n_out, r_cat, k_in, force_pure_python=force_pure_python
@@ -2412,38 +2572,16 @@ def _compose_pair_tensors(
         m = len(contributors)
         for e in range(n_slices):
             extracted = [_extract_expert_slice(pair, e) for pair, _w, _p in contributors]
-            if method == "additive":
-                slice_inputs = [
-                    (extracted[i][0], extracted[i][1], contributors[i][0]["rank"], eff_scales[i])
-                    for i in range(m)
-                ]
-            else:
-                gram = [[0.0] * m for _ in range(m)]
-                for i in range(m):
-                    ai, bi = extracted[i]
-                    ri = contributors[i][0]["rank"]
-                    si = eff_scales[i]
-                    for j in range(i, m):
-                        aj, bj = extracted[j]
-                        rj = contributors[j][0]["rank"]
-                        sj = eff_scales[j]
-                        val = _pair_slice_inner_product(
-                            ai, bi, ri, si, aj, bj, rj, sj, n_out, k_in,
-                            force_pure_python=force_pure_python,
-                        )
-                        gram[i][j] = val
-                        gram[j][i] = val
-                _proj, final_weights, _ratios = _gram_schmidt_from_gram(gram)
-                slice_inputs = [
-                    (extracted[i][0], extracted[i][1], contributors[i][0]["rank"], eff_scales[i] * final_weights[i])
-                    for i in range(m)
-                ]
+            slice_inputs = _build_slice_inputs(
+                extracted, contributors, eff_scales, method, n_out, k_in,
+                force_pure_python=force_pure_python,
+            )
             a_e, b_e, _ = _concat_slice_factors(slice_inputs, n_out, k_in)
             a_merged.extend(a_e)
             b_merged.extend(b_e)
 
         if m == 1 and sparse_layer_boost != 1.0:
-            b_merged = array("f", (v * sparse_layer_boost for v in b_merged))
+            b_merged = _scale_f32_array(b_merged, sparse_layer_boost, force_pure_python)
             sparse_boosted = True
         elif m >= 2 and norm_cap_ratio is not None and norm_cap_ratio > 0.0:
             max_single = _compute_max_single_contributor_norm(
@@ -2456,7 +2594,7 @@ def _compose_pair_tensors(
             )
             if max_single > 0.0 and merged_norm > norm_cap_ratio * max_single:
                 clamp_scale = (norm_cap_ratio * max_single) / merged_norm
-                b_merged = array("f", (v * clamp_scale for v in b_merged))
+                b_merged = _scale_f32_array(b_merged, clamp_scale, force_pure_python)
                 norm_clamped = True
 
         dims_a = [k_in, r_sum] if n_exp == 0 else [k_in, r_sum, n_exp]
@@ -2483,31 +2621,11 @@ def _compose_pair_tensors(
         force_pure_python=force_pure_python,
     )
 
-    m = len(contributors)
-    if m == 1 and sparse_layer_boost != 1.0:
-        per_slice_svd = [
-            (u, [s * sparse_layer_boost for s in s_vals], vt)
-            for (u, s_vals, vt) in per_slice_svd
-        ]
-        sparse_boosted = True
-    elif m >= 2 and norm_cap_ratio is not None and norm_cap_ratio > 0.0:
-        max_single = _compute_max_single_contributor_norm(
-            contributors, eff_scales, n_out, k_in, n_slices,
-            force_pure_python=force_pure_python,
-        )
-        merged_norm = math.sqrt(
-            sum(s * s for (_u, s_vals, _vt) in per_slice_svd for s in s_vals)
-        )
-        if max_single > 0.0 and merged_norm > norm_cap_ratio * max_single:
-            clamp_scale = (norm_cap_ratio * max_single) / merged_norm
-            per_slice_svd = [
-                (u, [s * clamp_scale for s in s_vals], vt)
-                for (u, s_vals, vt) in per_slice_svd
-            ]
-            norm_clamped = True
-
-    tensor_frob = math.sqrt(
-        sum(s * s for (_u, s_vals, _vt) in per_slice_svd for s in s_vals)
+    per_slice_svd, norm_clamped, sparse_boosted, tensor_frob = _apply_svd_norm_and_boost(
+        per_slice_svd, contributors, eff_scales, n_out, k_in, n_slices,
+        sparse_layer_boost=sparse_layer_boost,
+        norm_cap_ratio=norm_cap_ratio,
+        force_pure_python=force_pure_python,
     )
     if prune_threshold > 0.0 and tensor_frob < prune_threshold * 1e-2:
         dims_a = [k_in, 0] if n_exp == 0 else [k_in, 0, n_exp]
@@ -2536,18 +2654,9 @@ def _compose_pair_tensors(
 
     r_out, pruned_ranks_count = _prune_live_svd_rank(per_slice_svd, r_out, prune_threshold)
 
-    total_energy = 0.0
-    kept_energy = 0.0
-    a_merged = array("f")
-    b_merged = array("f")
-    for u, s_vals, vt in per_slice_svd:
-        total_energy += sum(s * s for s in s_vals)
-        kept_energy += sum(s * s for s in s_vals[:r_out])
-        a_e, b_e = _factors_from_svd(
-            u, s_vals, vt, n_out, k_in, r_out, force_pure_python=force_pure_python
-        )
-        a_merged.extend(a_e)
-        b_merged.extend(b_e)
+    a_merged, b_merged, total_energy, kept_energy = _assemble_svd_factors(
+        per_slice_svd, n_out, k_in, r_out, force_pure_python=force_pure_python
+    )
 
     dims_a = [k_in, r_out] if n_exp == 0 else [k_in, r_out, n_exp]
     dims_b = [r_out, n_out] if n_exp == 0 else [r_out, n_out, n_exp]
@@ -2717,24 +2826,8 @@ def merge_gguf_loras(
         # Two-pass adaptive global rank allocation across all tensors
         pending_entries: List[Dict[str, Any]] = []
         for base in all_bases:
-            contributors = [
-                (ad["pairs"][base], ad["weight"], ad["path"])
-                for ad in adapters
-                if base in ad["pairs"]
-            ]
-            ref = contributors[0][0]
-            k_in = ref["k_in"]
-            n_out = ref["n_out"]
-            n_exp = ref["n_exp"]
+            contributors, k_in, n_out, n_exp = _collect_pair_contributors(adapters, base)
             n_slices = n_exp if n_exp > 0 else 1
-
-            for pair, _w, src_path in contributors[1:]:
-                if (pair["k_in"], pair["n_out"], pair["n_exp"]) != (k_in, n_out, n_exp):
-                    raise ValueError(
-                        f"Shape mismatch for {base!r} in {src_path!r}: "
-                        f"got ({pair['k_in']}, {pair['n_out']}, {pair['n_exp']}), "
-                        f"expected ({k_in}, {n_out}, {n_exp})"
-                    )
 
             eff_scales = [
                 compute_effective_scale(pair["alpha"], pair["rank"], weight)
@@ -2752,31 +2845,16 @@ def merge_gguf_loras(
             )
 
             m = len(contributors)
-            if m == 1 and sparse_layer_boost != 1.0:
-                per_slice_svd = [
-                    (u, [s * sparse_layer_boost for s in s_vals], vt)
-                    for (u, s_vals, vt) in per_slice_svd
-                ]
-                sparse_boosted_tensors += 1
-            elif m >= 2 and norm_cap_ratio is not None and norm_cap_ratio > 0.0:
-                max_single = _compute_max_single_contributor_norm(
-                    contributors, eff_scales, n_out, k_in, n_slices,
-                    force_pure_python=force_pure_python,
-                )
-                merged_norm = math.sqrt(
-                    sum(s * s for (_u, s_vals, _vt) in per_slice_svd for s in s_vals)
-                )
-                if max_single > 0.0 and merged_norm > norm_cap_ratio * max_single:
-                    clamp_scale = (norm_cap_ratio * max_single) / merged_norm
-                    per_slice_svd = [
-                        (u, [s * clamp_scale for s in s_vals], vt)
-                        for (u, s_vals, vt) in per_slice_svd
-                    ]
-                    norm_clamped_tensors += 1
-
-            tensor_frob = math.sqrt(
-                sum(s * s for (_u, s_vals, _vt) in per_slice_svd for s in s_vals)
+            per_slice_svd, was_clamped, was_boosted, tensor_frob = _apply_svd_norm_and_boost(
+                per_slice_svd, contributors, eff_scales, n_out, k_in, n_slices,
+                sparse_layer_boost=sparse_layer_boost,
+                norm_cap_ratio=norm_cap_ratio,
+                force_pure_python=force_pure_python,
             )
+            if was_boosted:
+                sparse_boosted_tensors += 1
+            if was_clamped:
+                norm_clamped_tensors += 1
             if prune_threshold > 0.0 and tensor_frob < prune_threshold * 1e-2:
                 pruned_tensors += 1
                 continue
@@ -2813,16 +2891,11 @@ def merge_gguf_loras(
             n_out = entry["n_out"]
             n_exp = entry["n_exp"]
             r_out = allocated_ranks[base]
-            a_merged = array("f")
-            b_merged = array("f")
-            for u, s_vals, vt in entry["per_slice_svd"]:
-                total_spectral_energy += sum(s * s for s in s_vals)
-                kept_spectral_energy += sum(s * s for s in s_vals[:r_out])
-                a_e, b_e = _factors_from_svd(
-                    u, s_vals, vt, n_out, k_in, r_out, force_pure_python=force_pure_python
-                )
-                a_merged.extend(a_e)
-                b_merged.extend(b_e)
+            a_merged, b_merged, t_e, k_e = _assemble_svd_factors(
+                entry["per_slice_svd"], n_out, k_in, r_out, force_pure_python=force_pure_python
+            )
+            total_spectral_energy += t_e
+            kept_spectral_energy += k_e
             dims_a = [k_in, r_out] if n_exp == 0 else [k_in, r_out, n_exp]
             dims_b = [r_out, n_out] if n_exp == 0 else [r_out, n_out, n_exp]
             _finalize_pair(
@@ -2831,23 +2904,7 @@ def merge_gguf_loras(
             )
     else:
         for base in all_bases:
-            contributors = [
-                (ad["pairs"][base], ad["weight"], ad["path"])
-                for ad in adapters
-                if base in ad["pairs"]
-            ]
-            ref = contributors[0][0]
-            k_in = ref["k_in"]
-            n_out = ref["n_out"]
-            n_exp = ref["n_exp"]
-
-            for pair, _w, src_path in contributors[1:]:
-                if (pair["k_in"], pair["n_out"], pair["n_exp"]) != (k_in, n_out, n_exp):
-                    raise ValueError(
-                        f"Shape mismatch for {base!r} in {src_path!r}: "
-                        f"got ({pair['k_in']}, {pair['n_out']}, {pair['n_exp']}), "
-                        f"expected ({k_in}, {n_out}, {n_exp})"
-                    )
+            contributors, k_in, n_out, n_exp = _collect_pair_contributors(adapters, base)
 
             a_merged, b_merged, r_merged, dims_a, dims_b, stats = _compose_pair_tensors(
                 base,
@@ -3248,8 +3305,11 @@ def convert_safetensors_to_gguf(
     elif "lora_alpha" in config:
         lora_alpha = float(config["lora_alpha"])
         if config.get("use_rslora") and config.get("r"):
+            r_val = float(config["r"])
+            if r_val <= 0.0 or not math.isfinite(r_val):
+                raise ValueError(f"Invalid rsLoRA rank r={config['r']!r}")
             # Convert rsLoRA scaling (alpha / sqrt(r)) to equivalent standard (alpha_eff / r)
-            lora_alpha = lora_alpha * math.sqrt(float(config["r"]))
+            lora_alpha = lora_alpha * math.sqrt(r_val)
     elif "r" in config:
         lora_alpha = float(config["r"])
     else:
@@ -3263,6 +3323,7 @@ def convert_safetensors_to_gguf(
     source_dtypes: Dict[str, int] = {}
     f16_fallback_tensors: List[str] = []
 
+    st_file_size = os.path.getsize(safetensors_path)
     with open(safetensors_path, "rb") as fp:
         data_base, header = read_safetensors_header(fp)
         for key in sorted(header.keys()):
@@ -3280,6 +3341,10 @@ def convert_safetensors_to_gguf(
             dtype = str(meta["dtype"]).upper()
             shape = [int(d) for d in meta["shape"]]
             start, end = [int(x) for x in meta["data_offsets"]]
+            if start < 0 or end < start or data_base + end > st_file_size:
+                raise ValueError(
+                    f"Invalid safetensors data_offsets [{start}, {end}) for {key!r} (file size {st_file_size})"
+                )
             if len(shape) not in (2, 3):
                 raise ValueError(f"Unsupported tensor shape {shape} for {key!r}")
             n_elems = 1
@@ -3343,7 +3408,7 @@ def convert_safetensors_to_gguf(
     alpha_pattern = config.get("alpha_pattern")
     if isinstance(alpha_pattern, dict):
         for pat_key, pat_val in sorted(alpha_pattern.items()):
-            if not isinstance(pat_val, (int, float)) or not math.isfinite(float(pat_val)):
+            if not isinstance(pat_val, (int, float)) or isinstance(pat_val, bool) or not math.isfinite(float(pat_val)):
                 continue
             for base in sorted(mapped_pairs.keys()):
                 if pat_key in base:

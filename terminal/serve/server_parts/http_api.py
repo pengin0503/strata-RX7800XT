@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hmac
 import io
+import ipaddress
 import json
+import math
 import os
 import re
 import socket
@@ -44,7 +46,10 @@ class Server(ThreadingHTTPServer):
     # socketserver listens with a backlog of 5: a burst of 30-40 clients at once got "connection reset by peer" on the
     # first ones (measured on 4 x R9700, also with one request at a time); the requests wait in the server, not the kernel
     # (STRATA_HTTP_BACKLOG overrides it)
-    request_queue_size = max(5, int(os.environ.get("STRATA_HTTP_BACKLOG") or 256))
+    try:
+        request_queue_size = max(5, int(os.environ.get("STRATA_HTTP_BACKLOG") or 256))
+    except ValueError:
+        request_queue_size = 256
 
     def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
         if ":" in server_address[0]:
@@ -164,12 +169,15 @@ def host_name(value) -> str:
 
 
 def _is_ip(name: str) -> bool:
-    import ipaddress
     try:
         ipaddress.ip_address(name)
         return True
     except ValueError:
         return False
+
+
+def _is_finite_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def _name_in(name: str, names) -> bool:
@@ -261,15 +269,7 @@ def key_matches(given: str, key) -> bool:
     arrives as UTF-8 from most clients and as Latin-1 from some; the right key passes in both forms (#725: the
     bytes were re-encoded before, so a UTF-8 key never matched).  Constant-time (#213).  #1344: `key` may name several
     keys (see key_list); the given one must match any, and every key is compared whatever the outcome."""
-    raw = given.encode("latin-1", "replace")
-    ok = False
-    for k in key_list(key):
-        ok |= hmac.compare_digest(raw, k.encode())
-        try:
-            ok |= hmac.compare_digest(raw, k.encode("latin-1"))
-        except UnicodeEncodeError:
-            pass
-    return ok
+    return matched_key(given, key) is not None
 
 
 def matched_key(given: str, key):
@@ -377,7 +377,7 @@ def clean_shared_defaults(d, hy4: bool = False) -> dict:
     for key, value in d.items():
         if value is None or value == "":
             continue
-        number = isinstance(value, (int, float)) and not isinstance(value, bool)
+        number = _is_finite_number(value)
         if key == "reasoning_effort":
             if hy4 and value == "xhigh":
                 value = "max"
@@ -413,6 +413,11 @@ def clean_shared_defaults(d, hy4: bool = False) -> dict:
     return out
 
 
+_JOINED_FLAG_RE = re.compile(r"^(--[A-Za-z0-9][A-Za-z0-9-]*)(?:\s+|=)(\S.*)$")
+_BARE_FLAG_RE = re.compile(r"^--[A-Za-z0-9][A-Za-z0-9-]*$")
+_INT_STR_RE = re.compile(r"\s*[+-]?\d+\s*")
+
+
 def split_joined_args(cfg: dict) -> None:
     """#2267: an engine option written as ONE element of the config's "args" - "--ple-io mmap" or "--ple-io=mmap" - reaches
     the engine as a single argument ("unknown argument: --ple-io mmap"; the usual form is two elements, "--ple-io",
@@ -424,9 +429,9 @@ def split_joined_args(cfg: dict) -> None:
         return
     out, changed = [], []
     for a in args:
-        m = re.match(r"^(--[A-Za-z0-9][A-Za-z0-9-]*)(?:\s+|=)(\S.*)$", a) if isinstance(a, str) else None
+        m = _JOINED_FLAG_RE.match(a) if isinstance(a, str) else None
         prev = out[-1] if out else None
-        in_value_place = isinstance(prev, str) and re.match(r"^--[A-Za-z0-9][A-Za-z0-9-]*$", prev) is not None
+        in_value_place = isinstance(prev, str) and _BARE_FLAG_RE.match(prev) is not None
         if m is None or in_value_place:
             out.append(a)
             continue
@@ -536,7 +541,7 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
     for key, value in block.items():
         if value is None:
             continue
-        number = isinstance(value, (int, float)) and not isinstance(value, bool)
+        number = _is_finite_number(value)
         if key == "temperature":
             if not number or value < 0:
                 raise SystemExit(f"[strata] config sampling.temperature={value!r}: expected a number >= 0 (0 = greedy)")
@@ -615,14 +620,14 @@ def check_request_sampling(req) -> None:
                 num = int(num) if integer and num == int(num) else (num if not integer else None)
                 if integer and num is None:
                     raise ValueError
-                if not integer and re.fullmatch(r"\s*[+-]?\d+\s*", value):
+                if not integer and _INT_STR_RE.fullmatch(value):
                     num = int(value)
             except (ValueError, OverflowError):
                 raise ValueError(f"{key}: {'an integer' if integer else 'a number'}") from None
-            if num != num or num in (float("inf"), float("-inf")):
+            if not math.isfinite(num):
                 raise ValueError(f"{key}: {'an integer' if integer else 'a number'}")
             req[key] = value = num
-        if isinstance(value, bool) or not isinstance(value, int if integer else (int, float)):
+        if isinstance(value, bool) or not isinstance(value, int if integer else (int, float)) or not math.isfinite(value):
             raise ValueError(f"{key}: {'an integer' if integer else 'a number'}")
 
 
@@ -930,6 +935,10 @@ def arm_faulthandler(env: dict | None = None) -> bool:
 from .http_sampling import apply_rx7800xt_autotune_request_overrides  # noqa: E402, F401
 
 
+def _error_response(code: int, message: str, error_type: str = "invalid_request_error") -> tuple[int, dict]:
+    return code, {"error": {"type": error_type, "message": message}}
+
+
 def handle_get_loras(engine) -> tuple[int, dict]:
     """Handle ``GET /v1/loras`` for the active engine (empty list when none loaded; default OFF)."""
     from serve.server_parts.engines import engine_list_loras
@@ -947,44 +956,29 @@ def handle_post_lora_scale(engine, payload) -> tuple[int, dict]:
     )
 
     if not isinstance(payload, dict):
-        return 400, {
-            "error": {
-                "type": "invalid_request_error",
-                "message": "request body must be a JSON object",
-            }
-        }
+        return _error_response(400, "request body must be a JSON object")
     if "index" not in payload or "scale" not in payload:
-        return 400, {
-            "error": {
-                "type": "invalid_request_error",
-                "message": "missing required field 'index' or 'scale'",
-            }
-        }
+        return _error_response(400, "missing required field 'index' or 'scale'")
     try:
         idx, scale_f = validate_lora_scale_request(payload["index"], payload["scale"])
     except ValueError as exc:
-        return 400, {"error": {"type": "invalid_request_error", "message": str(exc)}}
+        return _error_response(400, str(exc))
 
     supports_lora = engine is not None and (
         (hasattr(engine, "set_lora_scale") and callable(engine.set_lora_scale))
         or is_mix_serve_engine(engine)
     )
     if not supports_lora:
-        return 503, {
-            "error": {
-                "type": "server_error",
-                "message": "active engine does not support runtime LoRA scaling",
-            }
-        }
+        return _error_response(503, "active engine does not support runtime LoRA scaling", "server_error")
 
     try:
         updated = engine_set_lora_scale(engine, idx, scale_f)
     except IndexError as exc:
-        return 404, {"error": {"type": "not_found_error", "message": str(exc)}}
+        return _error_response(404, str(exc), "not_found_error")
     except ValueError as exc:
-        return 400, {"error": {"type": "invalid_request_error", "message": str(exc)}}
+        return _error_response(400, str(exc))
     except (NotImplementedError, EngineDied, RuntimeError) as exc:
-        return 503, {"error": {"type": "server_error", "message": str(exc)}}
+        return _error_response(503, str(exc), "server_error")
 
     if isinstance(updated, dict):
         return 200, updated
@@ -1015,57 +1009,27 @@ def handle_post_lora_route(engine, payload) -> tuple[int, dict]:
     )
 
     if not isinstance(payload, dict):
-        return 400, {
-            "error": {
-                "type": "invalid_request_error",
-                "message": "request body must be a JSON object",
-            }
-        }
+        return _error_response(400, "request body must be a JSON object")
 
     task_intent = payload.get("task_intent")
     messages = payload.get("messages")
     has_images = payload.get("has_images", False)
 
     if task_intent is not None and not isinstance(task_intent, str):
-        return 400, {
-            "error": {
-                "type": "invalid_request_error",
-                "message": "'task_intent' must be a string",
-            }
-        }
+        return _error_response(400, "'task_intent' must be a string")
     if messages is not None and not isinstance(messages, list):
-        return 400, {
-            "error": {
-                "type": "invalid_request_error",
-                "message": "'messages' must be a list",
-            }
-        }
+        return _error_response(400, "'messages' must be a list")
     if not isinstance(has_images, bool):
-        return 400, {
-            "error": {
-                "type": "invalid_request_error",
-                "message": "'has_images' must be a boolean",
-            }
-        }
+        return _error_response(400, "'has_images' must be a boolean")
     if (task_intent is None or not task_intent.strip()) and messages is None and not has_images:
-        return 400, {
-            "error": {
-                "type": "invalid_request_error",
-                "message": "missing required field 'task_intent' or 'messages'",
-            }
-        }
+        return _error_response(400, "missing required field 'task_intent' or 'messages'")
 
     supports_lora = engine is not None and (
         (hasattr(engine, "apply_task_route") and callable(engine.apply_task_route))
         or is_mix_serve_engine(engine)
     )
     if not supports_lora:
-        return 503, {
-            "error": {
-                "type": "server_error",
-                "message": "active engine does not support runtime LoRA routing",
-            }
-        }
+        return _error_response(503, "active engine does not support runtime LoRA routing", "server_error")
 
     try:
         routed = engine_route_loras(
@@ -1075,9 +1039,9 @@ def handle_post_lora_route(engine, payload) -> tuple[int, dict]:
             has_images=has_images,
         )
     except ValueError as exc:
-        return 400, {"error": {"type": "invalid_request_error", "message": str(exc)}}
+        return _error_response(400, str(exc))
     except (NotImplementedError, EngineDied, RuntimeError) as exc:
-        return 503, {"error": {"type": "server_error", "message": str(exc)}}
+        return _error_response(503, str(exc), "server_error")
 
     return 200, routed
 
@@ -1136,27 +1100,15 @@ def _read_lora_json_body(handler) -> tuple[dict | None, tuple[int, dict] | None]
                 raise BadBody(413, f"request body exceeds {_MAX_LORA_BODY_BYTES} bytes")
             raw = handler.rfile.read(length) if length > 0 else b""
     except BadBody as exc:
-        return None, (
-            exc.status,
-            {"error": {"type": "invalid_request_error", "message": str(exc)}},
-        )
+        return None, _error_response(exc.status, str(exc))
     except (ValueError, OSError) as exc:
-        return None, (
-            400,
-            {"error": {"type": "invalid_request_error", "message": f"invalid request body: {exc}"}},
-        )
+        return None, _error_response(400, f"invalid request body: {exc}")
     if not raw:
-        return None, (
-            400,
-            {"error": {"type": "invalid_request_error", "message": "empty JSON body"}},
-        )
+        return None, _error_response(400, "empty JSON body")
     try:
         parsed = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
-        return None, (
-            400,
-            {"error": {"type": "invalid_request_error", "message": f"invalid JSON: {exc}"}},
-        )
+        return None, _error_response(400, f"invalid JSON: {exc}")
     return parsed, None
 
 
@@ -1169,6 +1121,7 @@ _SSE_TERMINAL_MARKERS = (
     b"event: response.completed",
     b"event: error",
 )
+_SSE_MARKER_OVERLAP = max(len(m) for m in _SSE_TERMINAL_MARKERS) - 1
 
 
 def sse_flush_interval_s(env: dict | None = None) -> float:
@@ -1180,7 +1133,7 @@ def sse_flush_interval_s(env: dict | None = None) -> float:
         ms = float(str(raw).strip())
     except ValueError:
         return 0.0
-    if ms <= 0.0 or ms != ms:
+    if not math.isfinite(ms) or ms <= 0.0:
         return 0.0
     return min(ms, 250.0) / 1000.0
 
@@ -1215,13 +1168,16 @@ class _CoalescingSseWfile:
         if n == 0:
             return 0
         with self._lock:
+            prev_len = len(self._buf)
             self._buf.extend(view)
             now = time.monotonic()
-            has_terminal = any(m in self._buf for m in _SSE_TERMINAL_MARKERS)
             if (
                 len(self._buf) >= self._max_bytes
                 or (now - self._last_flush) >= self._interval_s
-                or has_terminal
+                or any(
+                    self._buf.find(m, max(0, prev_len - _SSE_MARKER_OVERLAP)) != -1
+                    for m in _SSE_TERMINAL_MARKERS
+                )
             ):
                 self._drain_locked(now)
         return n
@@ -1283,12 +1239,11 @@ def _wrap_lora_routes(handler_cls):
             if fifo is not None and hasattr(fifo, "acquire") and hasattr(fifo, "release"):
                 wait_s = float(getattr(svc, "vram_wait_s", 30.0))
                 if not fifo.acquire(timeout=wait_s):
-                    return 503, {
-                        "error": {
-                            "type": "server_error",
-                            "message": "a request is still running; try again when it has finished",
-                        }
-                    }
+                    return _error_response(
+                        503,
+                        "a request is still running; try again when it has finished",
+                        "server_error",
+                    )
                 try:
                     return fn()
                 finally:
@@ -1339,15 +1294,24 @@ def _wrap_lora_routes(handler_cls):
             if callable(parent_finish):
                 return parent_finish()
 
+        def _blocked_by_guards(self, *, auth_first: bool, body: bool = True) -> bool:
+            def _check_auth() -> bool:
+                return hasattr(self, "_authorized") and callable(self._authorized) and not self._authorized()
+
+            def _check_foreign() -> bool:
+                return hasattr(self, "_foreign_page") and callable(self._foreign_page) and bool(
+                    self._foreign_page(body=body) if not body else self._foreign_page()
+                )
+
+            if auth_first:
+                return _check_auth() or _check_foreign()
+            return _check_foreign() or _check_auth()
+
         def do_GET(self):
             path = self.path.split("?", 1)[0].rstrip("/")
             if path in ("/v1/loras", "/v1/loras/telemetry"):
-                if hasattr(self, "_foreign_page") and callable(self._foreign_page):
-                    if self._foreign_page(body=False):
-                        return
-                if hasattr(self, "_authorized") and callable(self._authorized):
-                    if not self._authorized():
-                        return
+                if self._blocked_by_guards(auth_first=False, body=False):
+                    return
                 _, engine, _ = self._lora_engine_and_fifo()
                 if path == "/v1/loras/telemetry":
                     code, body = handle_get_lora_telemetry(engine)
@@ -1363,12 +1327,8 @@ def _wrap_lora_routes(handler_cls):
         def do_POST(self):
             path = self.path.split("?", 1)[0].rstrip("/")
             if path in ("/v1/loras/scale", "/v1/loras/route"):
-                if hasattr(self, "_authorized") and callable(self._authorized):
-                    if not self._authorized():
-                        return
-                if hasattr(self, "_foreign_page") and callable(self._foreign_page):
-                    if self._foreign_page():
-                        return
+                if self._blocked_by_guards(auth_first=True):
+                    return
                 payload, err = _read_lora_json_body(self)
                 if err is not None:
                     _send_lora_json(self, err[0], err[1])
@@ -1386,20 +1346,13 @@ def _wrap_lora_routes(handler_cls):
                 return
 
             if path in _AUTO_ROUTE_CHAT_PATHS:
-                if hasattr(self, "_foreign_page") and callable(self._foreign_page):
-                    if self._foreign_page():
-                        return
-                if hasattr(self, "_authorized") and callable(self._authorized):
-                    if not self._authorized():
-                        return
+                if self._blocked_by_guards(auth_first=False):
+                    return
                 try:
                     raw = self._peek_and_replay_body()
                 except BadBody as exc:
-                    _send_lora_json(
-                        self,
-                        exc.status,
-                        {"error": {"type": "invalid_request_error", "message": str(exc)}},
-                    )
+                    code, body = _error_response(exc.status, str(exc))
+                    _send_lora_json(self, code, body)
                     return
                 if raw and b"auto_route_loras" in raw:
                     try:

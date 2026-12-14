@@ -171,16 +171,14 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
     if (ar_on()) {   // the zero-doorbell graph never rings: it waits only for flag 1 (stage 0's PLE rows).
         // Per-window: with a loan in flight (ar_off_) the doorbell graph needs the per-layer service below.
         if (!gather_ple()) return -1;
-        *(volatile uint32_t*) h_flag_ = 1;
-#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
-        strata_store_fence();
-#endif
+        verify_write_doorbell((volatile uint32_t*) h_flag_, 1);
         fl_k_ = fl_total_;
         progress_tick();
         return 1;
     }
     const int G = groups_[T] == 2 ? 2 : 1;
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
+    const bool strict_fence = verify_strict_fence();
     while (fl_k_ < fl_total_) {
         const int64_t l = lb_ + fl_k_ / G;
         const uint32_t want = (uint32_t) (fl_k_ + 1);
@@ -217,8 +215,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         if (g_trace) trace_ev(*(volatile uint32_t*) h_flagA_ == want ? "SERVED" : "SERVED-NO-PLAN-YET", fl_k_, l,
                               (int64_t) ms_since(b));
         progress_tick();
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        strata_store_fence();
+        verify_publish_store_fence(strict_fence);
         if (!sink_.device_hits_only && *(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
             sink_.counts[0] = 0;
             sink_.counts[1] = 0;
@@ -230,10 +227,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
             raise_flag_b_ordered(want);   // behind any copy still queued from an earlier layer
         }
         if (fl_k_ == 0 && !gather_ple()) return -1;
-        *(volatile uint32_t*) h_flag_ = want;
-#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
-        strata_store_fence();
-#endif
+        verify_write_doorbell((volatile uint32_t*) h_flag_, want);
         ++fl_k_;
         ms_pool += ms_since(b);
         fl_since_ms_ = fl_flush_ms_ = now_ms();

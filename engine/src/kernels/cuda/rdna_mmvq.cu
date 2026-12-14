@@ -7,6 +7,7 @@
 //   - rdna_kq_kernel<FMT, NC>: Q4_K (12), Q5_K (13), IQ4_XS (23), IQ3_S (21) using strata-quant-common.h iq3s_grid
 //   - rdna_q80_wmma_t8_kernel: T=8..16 Q8_0 x q8_1 direct Wave32 INT8 WMMA (__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32)
 // Enabled via STRATA_RDNA_Q6K=1 or STRATA_HIP_FAST_DEC=1 on gfx1100..gfx1151 (zero rocWMMA dependency).
+#include "strata/common/rdna3_wave32_primitives.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
@@ -27,41 +28,17 @@ namespace strata::kernels {
 
 bool rdna_q6k_enabled();
 bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
-bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
-                    const void* w2, float* y2, int n_out2);
 bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
-bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
-                   const void* w2, float* y2, int n_out2);
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
 namespace {
 
-inline bool env_is_disabled(const char* v) {
-    if (!v || v[0] == '\0') return false;
-    if (v[0] == '0' && v[1] == '\0') return true;
-    if ((v[0] == 'f' || v[0] == 'F') && (v[1] == 'a' || v[1] == 'A') &&
-        (v[2] == 'l' || v[2] == 'L') && (v[3] == 's' || v[3] == 'S') &&
-        (v[4] == 'e' || v[4] == 'E') && v[5] == '\0') return true;
-    if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F') &&
-        (v[2] == 'f' || v[2] == 'F') && v[3] == '\0') return true;
-    return false;
-}
-
-inline bool env_is_enabled(const char* v) {
-    if (!v || v[0] == '\0' || env_is_disabled(v)) return false;
-    if (v[0] == '1' && v[1] == '\0') return true;
-    if ((v[0] == 't' || v[0] == 'T') && (v[1] == 'r' || v[1] == 'R') &&
-        (v[2] == 'u' || v[2] == 'U') && (v[3] == 'e' || v[3] == 'E') && v[4] == '\0') return true;
-    if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'n' || v[1] == 'N') && v[2] == '\0') return true;
-    return false;
-}
-
 inline bool env_flag(const char* name, bool default_val = false) {
+    const int tri = strata::common::detail::env_flag_tristate(name);
+    if (tri >= 0) return tri != 0;
     const char* v = std::getenv(name);
-    if (!v || v[0] == '\0') return default_val;
-    if (env_is_disabled(v)) return false;
-    return env_is_enabled(v);
+    return (v != nullptr && v[0] != '\0') ? false : default_val;
 }
 
 struct Q81 {
@@ -225,22 +202,6 @@ __device__ __forceinline__ uint4 ld128w(const uint8_t* p) {
     return ld128u(p);
 }
 
-__device__ __forceinline__ float wsum32_shfl(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32))
-#define STRATA_DPP_DN(val, c) __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(val), c, 0xf, 0xf, false))
-    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-    v += STRATA_DPP_DN(v, 0x168);
-    v += STRATA_DPP_DN(v, 0x164);
-    v += STRATA_DPP_DN(v, 0x162);
-    v += STRATA_DPP_DN(v, 0x161);
-#undef STRATA_DPP_DN
-#else
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_down(v, off, 32);
-#endif
-    return v;
-}
-
 __device__ __forceinline__ int q6k_unpack4(uint32_t ql_w, uint32_t qh_w, int ql_shift, int qh_shift) {
     const uint32_t lo = (ql_w >> ql_shift) & 0x0f0f0f0fu;
     const uint32_t hi = ((qh_w >> qh_shift) & 0x03030303u) << 4;
@@ -262,17 +223,10 @@ __device__ __forceinline__ int dot2(int w0, int w1, const int* q, int acc) {
 }
 
 template <int NC, bool NT = false, int UNR = (NC <= 2 ? 5 : NC <= 4 ? 3 : 2)>
-__global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_kernel(const uint8_t* __restrict__ w, const Q81* __restrict__ x,
-                                                       float* __restrict__ y, int n_in, int n_out,
-                                                       const uint8_t* __restrict__ w2, float* __restrict__ y2, int n_out2) {
+__global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_kernel(
+    const uint8_t* __restrict__ w, const Q81* __restrict__ x, float* __restrict__ y, int n_in, int n_out) {
     const int lane = threadIdx.x & 31;
-    int row = blockIdx.x * 8 + (threadIdx.x >> 5);
-    if (w2 != nullptr && row >= n_out) {
-        row -= n_out;
-        w = w2;
-        y = y2;
-        n_out = n_out2;
-    }
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
     if (row >= n_out) return;
     const int nsb = n_in / QK, xs = n_in / 32;
     const int n = lane >> 4, qd = (lane >> 2) & 3, l = (lane & 3) * 8;
@@ -311,17 +265,10 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_kerne
 }
 
 template <int NC, bool NT = false, int UNR = (NC <= 2 ? 2 : 1)>
-__global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_v2_kernel(const uint8_t* __restrict__ w, const Q81* __restrict__ x,
-                                                                                     float* __restrict__ y, int n_in, int n_out,
-                                                                                     const uint8_t* __restrict__ w2, float* __restrict__ y2, int n_out2) {
+__global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_v2_kernel(
+    const uint8_t* __restrict__ w, const Q81* __restrict__ x, float* __restrict__ y, int n_in, int n_out) {
     const int lane = threadIdx.x & 31;
-    int row = blockIdx.x * 8 + (threadIdx.x >> 5);
-    if (w2 != nullptr && row >= n_out) {
-        row -= n_out;
-        w = w2;
-        y = y2;
-        n_out = n_out2;
-    }
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
     if (row >= n_out) return;
     const int nsb = n_in / QK, xs = n_in / 32;
     const int half_sb = lane >> 4;
@@ -375,19 +322,12 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_v2_ke
 // Opt-in (STRATA_RDNA3_Q6K_HEAD_W32=1, default OFF) RDNA3 gfx1101 Wave32 Q6_K output-head GEMV:
 //   - 1 Wave32 (32 lanes) per output row; 8 lanes cooperatively cover 1 Q6_K superblock (4 superblocks/iter)
 //   - 128-bit coalesced loads (uint4) for ql[128], qh[64], and Q8_1 qs[32] (exact 16-elem Q6_K scale alignment)
-//   - Explicit Wave32 __shfl_down_sync reduction (zero Wave64 assumptions), FP32-equivalent math
+//   - Explicit Wave32 DPP reduction (zero Wave64 assumptions), FP32-equivalent math
 template <int NC, bool NT = false, int UNR = (NC <= 2 ? 2 : 1)>
 __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_head_w32_kernel(
-    const uint8_t* __restrict__ w, const Q81* __restrict__ x, float* __restrict__ y, int n_in, int n_out,
-    const uint8_t* __restrict__ w2, float* __restrict__ y2, int n_out2) {
+    const uint8_t* __restrict__ w, const Q81* __restrict__ x, float* __restrict__ y, int n_in, int n_out) {
     const int lane = threadIdx.x & 31;
-    int row = blockIdx.x * 8 + (threadIdx.x >> 5);
-    if (w2 != nullptr && row >= n_out) {
-        row -= n_out;
-        w = w2;
-        y = y2;
-        n_out = n_out2;
-    }
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
     if (row >= n_out) return;
     const int nsb = n_in / QK, xs = n_in / 32;
     const int sb0 = lane >> 3;
@@ -442,7 +382,7 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_head_
     }
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
-        const float v = wsum32_shfl(acc[c]);
+        const float v = wsum32(acc[c]);
         if (lane == 0) y[(size_t) c * n_out + row] = v;
     }
 }
@@ -468,23 +408,16 @@ template <> struct KFmt<23> { static constexpr int B = 136; };
 template <> struct KFmt<21> { static constexpr int B = 110; };
 
 template <int FMT, int NC, bool NT = false, int UNR = (FMT == 21 ? 2 : (NC <= 2 ? 5 : NC <= 4 ? 3 : 2))>
-__global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_kq_kernel(const uint8_t* __restrict__ w, const Q81* __restrict__ x,
-                                                      float* __restrict__ y, int n_in, int n_out,
-                                                      const uint8_t* __restrict__ w2, float* __restrict__ y2, int n_out2) {
+__global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_kq_kernel(
+    const uint8_t* __restrict__ w, const Q81* __restrict__ x, float* __restrict__ y, int n_in, int n_out) {
     constexpr int BB_ = KFmt<FMT>::B;
     const int lane = threadIdx.x & 31;
-    int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
     __shared__ uint32_t s_grid[FMT == 21 ? 512 : 1];
     static_assert(sizeof(s_grid) <= kGfx1101MaxLdsBytes, "rdna_kq_kernel LDS exceeds gfx1101 64 KB/CU");
     if constexpr (FMT == 21) {
         for (int i = threadIdx.x; i < 512; i += blockDim.x) s_grid[i] = iq3s_grid[i];
         strata::kernels::hip_unsloth::hip_lds_barrier();
-    }
-    if (w2 != nullptr && row >= n_out) {
-        row -= n_out;
-        w = w2;
-        y = y2;
-        n_out = n_out2;
     }
     if (row >= n_out) return;
     const int nsb = n_in / QK, xs = n_in / 32;
@@ -500,23 +433,23 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_kq_kernel
         float f1, f2 = 0.0f;
         if constexpr (FMT == 21) {
             const int l = lane & 3;
-            const uint8_t* qs = b + 2 + 8 * j + 2 * l;
-            const int qh = b[66 + j];
-            const uint32_t sg = b[74 + 4 * j + l];
-            const uint32_t g1 = s_grid[qs[0] | ((qh << (8 - 2 * l)) & 0x100)];
-            const uint32_t g2 = s_grid[qs[1] | ((qh << (7 - 2 * l)) & 0x100)];
+            const uint16_t qs16 = ld16w<NT>(b + 2 + 8 * j + 2 * l);
+            const int qh = ld8w<NT>(b + 66 + j);
+            const uint32_t sg = ld8w<NT>(b + 74 + 4 * j + l);
+            const uint32_t g1 = s_grid[(qs16 & 0xFFu) | ((qh << (8 - 2 * l)) & 0x100)];
+            const uint32_t g2 = s_grid[(qs16 >> 8) | ((qh << (7 - 2 * l)) & 0x100)];
             w0 = neg_by_signbits4(g1, sg & 0x0Fu);
             w1 = neg_by_signbits4(g2, (sg >> 4) & 0x0Fu);
-            const int sc = (b[106 + j / 2] >> (4 * (j & 1))) & 0x0f;
-            f1 = __half2float(*reinterpret_cast<const __half*>(b)) * (float) (1 + 2 * sc);
+            const int sc = (ld8w<NT>(b + 106 + j / 2) >> (4 * (j & 1))) & 0x0f;
+            f1 = __half2float(__ushort_as_half(ld16w<NT>(b))) * (float) (1 + 2 * sc);
         } else if constexpr (FMT == 23) {
             const int hl = l0 >= 16 ? 4 : 0;
             const uint32_t q0 = ld32w<NT>(b + 8 + 16 * j + (l0 & 15)), q1 = ld32w<NT>(b + 8 + 16 * j + (l0 & 15) + 4);
             w0 = (int) iq4_lut4((q0 >> hl) & 0x0f0f0f0fu);
             w1 = (int) iq4_lut4((q1 >> hl) & 0x0f0f0f0fu);
-            const uint16_t sh = *reinterpret_cast<const uint16_t*>(b + 2);
-            const int ls = ((b[4 + j / 2] >> (4 * (j & 1))) & 0xf) | (((sh >> (2 * j)) & 3) << 4);
-            f1 = __half2float(*reinterpret_cast<const __half*>(b)) * (float) (ls - 32);
+            const uint16_t sh = ld16w<NT>(b + 2);
+            const int ls = ((ld8w<NT>(b + 4 + j / 2) >> (4 * (j & 1))) & 0xf) | (((sh >> (2 * j)) & 3) << 4);
+            f1 = __half2float(__ushort_as_half(ld16w<NT>(b))) * (float) (ls - 32);
         } else {
             const int qo = (FMT == 12 ? 16 : 48) + (j >> 1) * 32 + l0, ns = 4 * (j & 1);
             uint32_t v0 = (ld32w<NT>(b + qo) >> ns) & 0x0f0f0f0fu, v1 = (ld32w<NT>(b + qo + 4) >> ns) & 0x0f0f0f0fu;
@@ -534,7 +467,9 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_kq_kernel
             int sc, m;
             if (j < 4) { sc = sb8(j) & 63; m = sb8(j + 4) & 63; }
             else { sc = (sb8(j + 4) & 0xF) | ((sb8(j - 4) >> 6) << 4); m = (sb8(j + 4) >> 4) | ((sb8(j) >> 6) << 4); }
-            const float2 dm = __half22float2(*reinterpret_cast<const half2*>(b));
+            const uint32_t dm_raw = ld32w<NT>(b);
+            const float2 dm = make_float2(__half2float(__ushort_as_half((uint16_t) dm_raw)),
+                                          __half2float(__ushort_as_half((uint16_t) (dm_raw >> 16))));
             f1 = dm.x * (float) sc;
             f2 = dm.y * (float) m;
         }
@@ -560,26 +495,24 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_kq_kernel
 }
 
 template <int FMT, bool NT>
-void kq_launch_slice_nt(const uint8_t* wb, const Q81* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s,
-                        const uint8_t* w2, float* y2, int n_out2) {
-    const unsigned blocks = (unsigned) ((n_out + 7) / 8 + (w2 ? (n_out2 + 7) / 8 : 0));
+void kq_launch_slice_nt(const uint8_t* wb, const Q81* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
+    const unsigned blocks = (unsigned) ((n_out + 7) / 8);
     switch (ncols) {
-        case 1: rdna_kq_kernel<FMT, 1, NT><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, w2, y2, n_out2); break;
-        case 2: rdna_kq_kernel<FMT, 2, NT><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, w2, y2, n_out2); break;
-        case 3: rdna_kq_kernel<FMT, 3, NT><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, w2, y2, n_out2); break;
-        case 4: rdna_kq_kernel<FMT, 4, NT><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, w2, y2, n_out2); break;
-        case 5: rdna_kq_kernel<FMT, 5, NT><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, w2, y2, n_out2); break;
-        case 6: rdna_kq_kernel<FMT, 6, NT><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, w2, y2, n_out2); break;
-        case 7: rdna_kq_kernel<FMT, 7, NT><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, w2, y2, n_out2); break;
-        default: rdna_kq_kernel<FMT, 8, NT><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, w2, y2, n_out2); break;
+        case 1: rdna_kq_kernel<FMT, 1, NT><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out); break;
+        case 2: rdna_kq_kernel<FMT, 2, NT><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out); break;
+        case 3: rdna_kq_kernel<FMT, 3, NT><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out); break;
+        case 4: rdna_kq_kernel<FMT, 4, NT><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out); break;
+        case 5: rdna_kq_kernel<FMT, 5, NT><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out); break;
+        case 6: rdna_kq_kernel<FMT, 6, NT><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out); break;
+        case 7: rdna_kq_kernel<FMT, 7, NT><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out); break;
+        default: rdna_kq_kernel<FMT, 8, NT><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out); break;
     }
 }
 
 template <int FMT>
-void kq_launch_slice(const uint8_t* wb, const Q81* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s,
-                     const uint8_t* w2, float* y2, int n_out2, bool use_nt) {
-    if (use_nt) kq_launch_slice_nt<FMT, true>(wb, x, y, n_in, n_out, ncols, s, w2, y2, n_out2);
-    else kq_launch_slice_nt<FMT, false>(wb, x, y, n_in, n_out, ncols, s, w2, y2, n_out2);
+void kq_launch_slice(const uint8_t* wb, const Q81* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s, bool use_nt) {
+    if (use_nt) kq_launch_slice_nt<FMT, true>(wb, x, y, n_in, n_out, ncols, s);
+    else kq_launch_slice_nt<FMT, false>(wb, x, y, n_in, n_out, ncols, s);
 }
 
 // ---- T=8..16 Wave32 INT8 WMMA target-verify GEMM for Q8_0 x Q8_1 (direct __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32) ----
@@ -606,51 +539,52 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(128, 4) rdna_q80_wmma_t8_kernel(const 
     const int row0 = (blockIdx.x * 4 + wv) * 16;
     const int nb = n_in / 32;
 
-    // +1 int32 stride padding (9 dwords, gcd(9, 32) == 1) eliminates 4-way LDS bank conflicts on Wave32 reads
+    // Double-buffered LDS with +1 int32 stride padding (9 dwords, gcd(9, 32) == 1):
+    // eliminates 4-way bank conflicts AND halves hip_lds_barrier() count from 2 to 1 per K-block (1280 B total LDS).
     constexpr int kSxStride = 9;
-    __shared__ int s_x[16][kSxStride];  // [col 0..15][8 int32 + 1 pad]
-    __shared__ float s_xd[16];          // [col 0..15] q8_1 scale
+    __shared__ int s_x[2][16][kSxStride];  // [buf][col 0..15][8 int32 + 1 pad]
+    __shared__ float s_xd[2][16];          // [buf][col 0..15] q8_1 scale
     static_assert(sizeof(s_x) + sizeof(s_xd) <= kGfx1101MaxLdsBytes,
                   "rdna_q80_wmma_t8_kernel LDS exceeds gfx1101 64 KB/CU");
 
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const int sc = tid >> 3;
+    const int si = tid & 7;
+    const int row = row0 + r16;
 
     for (int blk = 0; blk < nb; ++blk) {
-        // Cooperatively stage ncols x 32 int8 activations + scales into LDS (128 threads = 16 cols x 8 int32)
-        const int sc = tid >> 3;
-        const int si = tid & 7;
+        const int buf = blk & 1;
+        // Cooperatively stage ncols x 32 int8 activations + scales into alternating LDS buffer
         if (sc < ncols) {
             const Q81* xb = x + (size_t) sc * nb + blk;
-            s_x[sc][si] = reinterpret_cast<const int*>(xb->qs)[si];
-            if (si == 0) s_xd[sc] = __low2float(xb->ds);
+            s_x[buf][sc][si] = reinterpret_cast<const int*>(xb->qs)[si];
+            if (si == 0) s_xd[buf][sc] = __low2float(xb->ds);
         } else {
-            s_x[sc][si] = 0;
-            if (si == 0) s_xd[sc] = 0.0f;
+            s_x[buf][sc][si] = 0;
+            if (si == 0) s_xd[buf][sc] = 0.0f;
         }
         strata::kernels::hip_unsloth::hip_lds_barrier();
 
         // Load 16 rows x 32 int8 weights for this wave: lane (half, r16) loads row (row0 + r16)
-        const int row = row0 + r16;
         v4i a0 = {0, 0, 0, 0}, a1 = {0, 0, 0, 0};
         float wd = 0.0f;
         if (row < n_out) {
             const Q80* wb = w + (size_t) row * nb + blk;
             wd = __half2float(wb->d);
-            const auto* q16 = reinterpret_cast<const uint16_t*>(wb->qs);
-            auto ld32 = [&](int idx) -> int {
-                return (int) q16[2 * idx] | ((int) q16[2 * idx + 1] << 16);
-            };
-            a0[0] = ld32(0); a0[1] = ld32(1); a0[2] = ld32(2); a0[3] = ld32(3);
-            a1[0] = ld32(4); a1[1] = ld32(5); a1[2] = ld32(6); a1[3] = ld32(7);
+            const auto* q8 = reinterpret_cast<const uint8_t*>(wb->qs);
+            const uint4 lo = ld128u(q8);
+            const uint4 hi = ld128u(q8 + 16);
+            a0[0] = (int) lo.x; a0[1] = (int) lo.y; a0[2] = (int) lo.z; a0[3] = (int) lo.w;
+            a1[0] = (int) hi.x; a1[1] = (int) hi.y; a1[2] = (int) hi.z; a1[3] = (int) hi.w;
         }
-        v4i b0 = {s_x[r16][0], s_x[r16][1], s_x[r16][2], s_x[r16][3]};
-        v4i b1 = {s_x[r16][4], s_x[r16][5], s_x[r16][6], s_x[r16][7]};
+        v4i b0 = {s_x[buf][r16][0], s_x[buf][r16][1], s_x[buf][r16][2], s_x[buf][r16][3]};
+        v4i b1 = {s_x[buf][r16][4], s_x[buf][r16][5], s_x[buf][r16][6], s_x[buf][r16][7]};
         v8i ci = {0, 0, 0, 0, 0, 0, 0, 0};
         ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, ci, false);
         ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, ci, false);
         // Output layout on Wave32 WMMA: lane (half, col=r16) holds rows (2*k + half) for k=0..7 at column r16!
         // Fetch wd for row (row0 + 2*k + half) via lane shuffle from lane (2*k + half)
-        const float xd = s_xd[r16];
+        const float xd = s_xd[buf][r16];
         const int wd_bits = __float_as_int(wd);
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
@@ -659,7 +593,6 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(128, 4) rdna_q80_wmma_t8_kernel(const 
             const float wdk = half ? wd1 : wd0;
             acc[k] = fmaf(wdk * xd, (float) ci[k], acc[k]);
         }
-        if (blk + 1 < nb) strata::kernels::hip_unsloth::hip_lds_barrier();
     }
 
     if (r16 < ncols) {
@@ -708,10 +641,10 @@ bool rdna3_q6k_head_w32_enabled() {
 bool rdna3_use_nt_weights(size_t weight_bytes) {
     if (!arch_is_rdna3_or_4()) return false;
     if (const char* v = std::getenv("STRATA_RDNA3_NT_MOE_LOAD"); v != nullptr && v[0] != '\0') {
-        return !env_is_disabled(v) && env_is_enabled(v);
+        return strata::common::env_flag_enabled("STRATA_RDNA3_NT_MOE_LOAD");
     }
     if (const char* v = std::getenv("STRATA_MMVQ_NT_WEIGHTS"); v != nullptr && v[0] != '\0') {
-        return !env_is_disabled(v) && env_is_enabled(v);
+        return strata::common::env_flag_enabled("STRATA_MMVQ_NT_WEIGHTS");
     }
 #if defined(STRATA_RDNA3_NT_MOE_LOAD) && STRATA_RDNA3_NT_MOE_LOAD
     return true;
@@ -720,43 +653,30 @@ bool rdna3_use_nt_weights(size_t weight_bytes) {
 #endif
 }
 
+template <int NC, bool NT>
+void q6k_launch_nc(bool use_head_w32, bool use_v2, unsigned blocks, cudaStream_t s,
+                   const uint8_t* wb, const Q81* xc, float* yc, int n_in, int n_out) {
+    if (use_head_w32) {
+        rdna_q6k_head_w32_kernel<NC, NT><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out);
+    } else if (use_v2) {
+        rdna_q6k_v2_kernel<NC, NT><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out);
+    } else {
+        rdna_q6k_kernel<NC, NT><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out);
+    }
+}
+
 template <bool NT>
 void q6k_launch_slice_nt(bool use_head_w32, bool use_v2, unsigned blocks, int nc, cudaStream_t s,
-                         const uint8_t* wb, const Q81* xc, float* yc, int n_in, int n_out,
-                         const uint8_t* w2, float* y2c, int n_out2) {
-    if (use_head_w32) {
-        switch (nc) {
-            case 1: rdna_q6k_head_w32_kernel<1, NT><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
-            case 2: rdna_q6k_head_w32_kernel<2, NT><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
-            case 3: rdna_q6k_head_w32_kernel<3, NT><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
-            case 4: rdna_q6k_head_w32_kernel<4, NT><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
-            case 5: rdna_q6k_head_w32_kernel<5, NT><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
-            case 6: rdna_q6k_head_w32_kernel<6, NT><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
-            case 7: rdna_q6k_head_w32_kernel<7, NT><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
-            default: rdna_q6k_head_w32_kernel<8, NT><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
-        }
-    } else if (use_v2) {
-        switch (nc) {
-            case 1: rdna_q6k_v2_kernel<1, NT><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
-            case 2: rdna_q6k_v2_kernel<2, NT><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
-            case 3: rdna_q6k_v2_kernel<3, NT><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
-            case 4: rdna_q6k_v2_kernel<4, NT><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
-            case 5: rdna_q6k_v2_kernel<5, NT><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
-            case 6: rdna_q6k_v2_kernel<6, NT><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
-            case 7: rdna_q6k_v2_kernel<7, NT><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
-            default: rdna_q6k_v2_kernel<8, NT><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
-        }
-    } else {
-        switch (nc) {
-            case 1: rdna_q6k_kernel<1, NT><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
-            case 2: rdna_q6k_kernel<2, NT><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
-            case 3: rdna_q6k_kernel<3, NT><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
-            case 4: rdna_q6k_kernel<4, NT><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
-            case 5: rdna_q6k_kernel<5, NT><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
-            case 6: rdna_q6k_kernel<6, NT><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
-            case 7: rdna_q6k_kernel<7, NT><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
-            default: rdna_q6k_kernel<8, NT><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
-        }
+                         const uint8_t* wb, const Q81* xc, float* yc, int n_in, int n_out) {
+    switch (nc) {
+        case 1: q6k_launch_nc<1, NT>(use_head_w32, use_v2, blocks, s, wb, xc, yc, n_in, n_out); break;
+        case 2: q6k_launch_nc<2, NT>(use_head_w32, use_v2, blocks, s, wb, xc, yc, n_in, n_out); break;
+        case 3: q6k_launch_nc<3, NT>(use_head_w32, use_v2, blocks, s, wb, xc, yc, n_in, n_out); break;
+        case 4: q6k_launch_nc<4, NT>(use_head_w32, use_v2, blocks, s, wb, xc, yc, n_in, n_out); break;
+        case 5: q6k_launch_nc<5, NT>(use_head_w32, use_v2, blocks, s, wb, xc, yc, n_in, n_out); break;
+        case 6: q6k_launch_nc<6, NT>(use_head_w32, use_v2, blocks, s, wb, xc, yc, n_in, n_out); break;
+        case 7: q6k_launch_nc<7, NT>(use_head_w32, use_v2, blocks, s, wb, xc, yc, n_in, n_out); break;
+        default: q6k_launch_nc<8, NT>(use_head_w32, use_v2, blocks, s, wb, xc, yc, n_in, n_out); break;
     }
 }
 
@@ -764,56 +684,38 @@ void q6k_launch_slice_nt(bool use_head_w32, bool use_v2, unsigned blocks, int nc
 
 bool rdna_q6k_enabled() {
     if (const char* v = std::getenv("STRATA_RDNA_Q6K"); v != nullptr && v[0] != '\0') {
-        return !env_is_disabled(v) && env_is_enabled(v);
+        return strata::common::env_flag_enabled("STRATA_RDNA_Q6K");
     }
     if (const char* f = std::getenv("STRATA_HIP_FAST_DEC"); f != nullptr && f[0] != '\0') {
-        return !env_is_disabled(f) && env_is_enabled(f) && arch_is_rdna3_or_4();
+        return strata::common::env_flag_enabled("STRATA_HIP_FAST_DEC") && arch_is_rdna3_or_4();
     }
     return false;
 }
 
 bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
-    return rdna_kq_mmvq2(type, w, xq, y, n_in, n_out, ncols, stream, nullptr, nullptr, 0);
-}
-
-bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
-                   const void* w2v, float* y2, int n_out2) {
     if (!rdna_q6k_enabled() || !w || !xq || !y || n_in <= 0 || n_out <= 0 || n_in % QK != 0 || ncols < 1 || ncols > 16) return false;
     if ((reinterpret_cast<uintptr_t>(xq) & 3u) != 0u) return false;
     const uintptr_t w_align_mask = (type == 12 || type == 13) ? 3u : 1u;
     if ((reinterpret_cast<uintptr_t>(w) & w_align_mask) != 0u) return false;
-    if (w2v != nullptr && (!y2 || n_out2 <= 0 || n_out % 8 != 0 || (reinterpret_cast<uintptr_t>(w2v) & w_align_mask) != 0u)) return false;
     const auto* wb = static_cast<const uint8_t*>(w);
-    const auto* w2 = static_cast<const uint8_t*>(w2v);
     const auto* x = static_cast<const Q81*>(xq);
     cudaStream_t s = (cudaStream_t) stream;
     const int xs = n_in / 32;
     const bool kq_all = env_flag("STRATA_RDNA_KQ_ALL", false);
     if ((type == 12 || type == 13) && ncols < 4 && !kq_all) return false;
     const size_t blk_bytes = (type == 12) ? 144u : (type == 13) ? 176u : (type == 23) ? 136u : (type == 21) ? 110u : 0u;
-    const size_t total_rows = (size_t) n_out + (w2v ? (size_t) n_out2 : 0u);
-    const bool use_nt = rdna3_use_nt_weights(total_rows * (size_t) (n_in / QK) * blk_bytes);
+    const bool use_nt = rdna3_use_nt_weights((size_t) n_out * (size_t) (n_in / QK) * blk_bytes);
     for (int c0 = 0; c0 < ncols; c0 += 8) {
         const int nc = (ncols - c0) < 8 ? (ncols - c0) : 8;
         const Q81* xc = x + (size_t) c0 * xs;
         float* yc = y + (size_t) c0 * n_out;
-        float* y2c = y2 ? (y2 + (size_t) c0 * n_out2) : nullptr;
         switch (type) {
-            case 12:
-                kq_launch_slice<12>(wb, xc, yc, n_in, n_out, nc, s, w2, y2c, n_out2, use_nt);
-                break;
-            case 13:
-                kq_launch_slice<13>(wb, xc, yc, n_in, n_out, nc, s, w2, y2c, n_out2, use_nt);
-                break;
-            case 23:
-                kq_launch_slice<23>(wb, xc, yc, n_in, n_out, nc, s, w2, y2c, n_out2, use_nt);
-                break;
-            case 21:
-                kq_launch_slice<21>(wb, xc, yc, n_in, n_out, nc, s, w2, y2c, n_out2, use_nt);
-                break;
+            case 12: kq_launch_slice<12>(wb, xc, yc, n_in, n_out, nc, s, use_nt); break;
+            case 13: kq_launch_slice<13>(wb, xc, yc, n_in, n_out, nc, s, use_nt); break;
+            case 23: kq_launch_slice<23>(wb, xc, yc, n_in, n_out, nc, s, use_nt); break;
+            case 21: kq_launch_slice<21>(wb, xc, yc, n_in, n_out, nc, s, use_nt); break;
             case 8:
             case 18:
-                if (w2 != nullptr) return false;
                 if (!strata::kernels::hip_unsloth::hip_unsloth_dp4a_mmvq(type, wb, xc, yc, n_in, n_out, nc, 1.0f, s)) {
                     return false;
                 }
@@ -826,31 +728,22 @@ bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, 
 }
 
 bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
-    return rdna_q6k_mmvq2(w, xq, y, n_in, n_out, ncols, stream, nullptr, nullptr, 0);
-}
-
-bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
-                    const void* w2v, float* y2, int n_out2) {
     const bool use_head_w32 = rdna3_q6k_head_w32_enabled();
     if ((!use_head_w32 && !rdna_q6k_enabled()) || !w || !xq || !y || n_in <= 0 || n_out <= 0 || n_in % QK != 0 || ncols < 1 || ncols > 16) return false;
     if ((reinterpret_cast<uintptr_t>(xq) & 3u) != 0u || (reinterpret_cast<uintptr_t>(w) & 1u) != 0u) return false;
-    if (w2v != nullptr && (!y2 || n_out2 <= 0 || n_out % 8 != 0 || (reinterpret_cast<uintptr_t>(w2v) & 1u) != 0u)) return false;
     const auto* wb = static_cast<const uint8_t*>(w);
-    const auto* w2 = static_cast<const uint8_t*>(w2v);
     const auto* x = static_cast<const Q81*>(xq);
-    const unsigned blocks = (unsigned) ((n_out + 7) / 8 + (w2 ? (n_out2 + 7) / 8 : 0));
+    const unsigned blocks = (unsigned) ((n_out + 7) / 8);
     cudaStream_t s = (cudaStream_t) stream;
     const int xs = n_in / 32;
     const bool use_v2 = env_flag("STRATA_RDNA_Q6K_V2", false);
-    const size_t total_rows = (size_t) n_out + (w2v ? (size_t) n_out2 : 0u);
-    const bool use_nt = rdna3_use_nt_weights(total_rows * (size_t) (n_in / QK) * BB_Q6K);
+    const bool use_nt = rdna3_use_nt_weights((size_t) n_out * (size_t) (n_in / QK) * BB_Q6K);
     for (int c0 = 0; c0 < ncols; c0 += 8) {
         const int nc = (ncols - c0) < 8 ? (ncols - c0) : 8;
         const Q81* xc = x + (size_t) c0 * xs;
         float* yc = y + (size_t) c0 * n_out;
-        float* y2c = y2 ? (y2 + (size_t) c0 * n_out2) : nullptr;
-        if (use_nt) q6k_launch_slice_nt<true>(use_head_w32, use_v2, blocks, nc, s, wb, xc, yc, n_in, n_out, w2, y2c, n_out2);
-        else q6k_launch_slice_nt<false>(use_head_w32, use_v2, blocks, nc, s, wb, xc, yc, n_in, n_out, w2, y2c, n_out2);
+        if (use_nt) q6k_launch_slice_nt<true>(use_head_w32, use_v2, blocks, nc, s, wb, xc, yc, n_in, n_out);
+        else q6k_launch_slice_nt<false>(use_head_w32, use_v2, blocks, nc, s, wb, xc, yc, n_in, n_out);
     }
     return true;
 }
@@ -873,9 +766,7 @@ bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n
 
 bool rdna_q6k_enabled() { return false; }
 bool rdna_q6k_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
-bool rdna_q6k_mmvq2(const void*, const void*, float*, int, int, int, void*, const void*, float*, int) { return false; }
 bool rdna_kq_mmvq(int, const void*, const void*, float*, int, int, int, void*) { return false; }
-bool rdna_kq_mmvq2(int, const void*, const void*, float*, int, int, int, void*, const void*, float*, int) { return false; }
 bool rdna_q80_wmma_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
 
 #endif

@@ -49,7 +49,7 @@ __device__ __forceinline__ float kvq4_shfl_xor_f32(float v) {
     defined(__gfx1200__) || defined(__gfx1201__)
         return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xf, 0xf, false));
 #else
-        return __int_as_float(__builtin_amdgcn_ds_swizzle(x, (O << 10) | 0x1F));
+        return __int_as_float(__builtin_amdgcn_ds_swizzle(x, 0x8000 | (O << 10) | 0x1F));
 #endif
     }
 #else
@@ -184,7 +184,7 @@ fwht256_kernel(const float* __restrict__ src, float* __restrict__ dst, int64_t n
 // (element t in the low nibble, t + 16 in the high one). Ties in |x| resolve to the larger value in EVERY lane,
 // so all lanes agree on d (a plain `a > amax` could leave lanes with opposite signs and one block two scales).
 // Hardened: non-finite inputs sanitize to 0, and `d` is clamped to finite representable fp16 range.
-__device__ __forceinline__ uint16_t q4_group(float x, int lane, uint8_t& byte) {
+__device__ __forceinline__ uint16_t q4_group(float x, uint8_t& byte) {
     const float xf = sanitize_finite(x);
     float amax = fabsf(xf), mval = xf;
     kvq4_absmax_step<16>(amax, mval);
@@ -198,7 +198,6 @@ __device__ __forceinline__ uint16_t q4_group(float x, int lane, uint8_t& byte) {
     const uint8_t qc = (uint8_t) (q < 0 ? 0 : (q > 15 ? 15 : q));
     const uint8_t qhi = (uint8_t) kvq4_shfl_down16_u32((unsigned int) qc);
     byte = (uint8_t) (qc | (qhi << 4));
-    (void) lane;
     return f16_from_f32(d);
 }
 
@@ -210,7 +209,7 @@ bool kv_v_tq4_enabled() {
 
 // One 32-value group in one Wave32 (lane = element): FP32-only 4-bit Gaussian Lloyd-Max quantization
 // with norm-preserving scale (x . x_hat == ||x||_2^2) stored as fp16(eff_scale * kLutOne) in block_q4_0.
-__device__ __forceinline__ uint16_t q4_tq4_group(float x, int lane, uint8_t& byte) {
+__device__ __forceinline__ uint16_t q4_tq4_group(float x, uint8_t& byte) {
     const float xf = sanitize_finite(x);
     const float s2 = kvq4_warp_sum_f32(xf * xf);
 
@@ -232,7 +231,6 @@ __device__ __forceinline__ uint16_t q4_tq4_group(float x, int lane, uint8_t& byt
     }
     const uint8_t qhi = (uint8_t) kvq4_shfl_down16_u32((unsigned int) qc);
     byte = (uint8_t) (qc | (qhi << 4));
-    (void) lane;
     return f16_from_f32(stored_scale);
 }
 
@@ -242,29 +240,34 @@ __device__ __forceinline__ void q4_store(uint8_t* pool, long long row, int b, in
     if (lane < 16) blk->qs[lane] = byte;
 }
 
+__device__ __forceinline__ void q4_page_loc(long long pos, int page_size, const int32_t* __restrict__ table,
+                                            long long& pg_idx, long long& pg_off, long long& page) {
+    pg_idx = (page_size == 4) ? (pos >> 2) : (pos / page_size);
+    pg_off = (page_size == 4) ? (pos & 3)  : (pos % page_size);
+    page = (long long) __ldg(table + pg_idx);
+}
+
 // One block = one 32-value group of one KV head of K (plane 0) or V (plane 1) for token step_idx; 32 threads.
 __global__ void STRATA_KVQ4_LB(32, 8)
 kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
                     const int32_t* __restrict__ table, const int32_t* __restrict__ step,
-                    int step_stride, int planes,
+                    int step_stride, int planes, bool v_only,
                     const float* __restrict__ kcur, const float* __restrict__ vcur,
                     int kv_heads, int head_dim, int page_size, KvHostPools host, bool use_tq4) {
     const int step_idx = (int) (blockIdx.z / (unsigned) planes);
-    const bool is_v = (blockIdx.z % (unsigned) planes) == 1u;
+    const bool is_v = v_only || ((blockIdx.z % (unsigned) planes) == 1u);
     const long long pos = (long long) __ldg(step + (long long) step_idx * step_stride + kStepPos);
     if (pos < 0) return;
     const int h = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
-    const long long step_off = (long long) step_idx * kv_heads * head_dim;
     const float* src = is_v ? vcur : kcur;
-    const float x = __ldg(src + step_off + h * head_dim + b * QK4_0 + t);
+    const float x = __ldg(src + (long long) step_idx * kv_heads * head_dim + h * head_dim + b * QK4_0 + t);
     uint8_t byte;
-    const uint16_t d = use_tq4 ? q4_tq4_group(x, t, byte) : q4_group(x, t, byte);
-    const long long pg_idx = (page_size == 4) ? (pos >> 2) : (pos / page_size);
-    const long long pg_off = (page_size == 4) ? (pos & 3)  : (pos % page_size);
-    const long long page = (long long) __ldg(table + pg_idx);
+    const uint16_t d = use_tq4 ? q4_tq4_group(x, byte) : q4_group(x, byte);
+    long long pg_idx, pg_off, page;
+    q4_page_loc(pos, page_size, table, pg_idx, pg_off, page);
     if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + pg_off, b, t, d, byte);
-    if (host.k_q4 != nullptr)
-        q4_store(is_v ? host.v_q4 : host.k_q4, (pg_idx * kv_heads + h) * page_size + pg_off, b, t, d, byte);
+    uint8_t* const hq4 = is_v ? host.v_q4 : host.k_q4;
+    if (hq4 != nullptr) q4_store(hq4, (pg_idx * kv_heads + h) * page_size + pg_off, b, t, d, byte);
 }
 
 // The prompt path: grid (T, kv_heads, groups), K then V; also into the staging pool (identity layout) when given.
@@ -282,14 +285,15 @@ kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4
     const float* src = is_v ? V : K;
     const float x = __ldg(src + t * (kv_heads * head_dim) + h * head_dim + b * QK4_0 + th);
     uint8_t byte;
-    const uint16_t d = use_tq4 ? q4_tq4_group(x, th, byte) : q4_group(x, th, byte);
-    const long long pg_idx = (page_size == 4) ? (pos >> 2) : (pos / page_size);
-    const long long pg_off = (page_size == 4) ? (pos & 3)  : (pos % page_size);
-    const long long page = (long long) __ldg(table + pg_idx);
+    const uint16_t d = use_tq4 ? q4_tq4_group(x, byte) : q4_group(x, byte);
+    long long pg_idx, pg_off, page;
+    q4_page_loc(pos, page_size, table, pg_idx, pg_off, page);
     const long long row_id = (pg_idx * kv_heads + h) * page_size + pg_off;
     if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + pg_off, b, th, d, byte);
-    if (host.k_q4 != nullptr) q4_store(is_v ? host.v_q4 : host.k_q4, row_id, b, th, d, byte);
-    if (stage.k_q4 != nullptr) q4_store(is_v ? stage.v_q4 : stage.k_q4, row_id, b, th, d, byte);
+    uint8_t* const hq4 = is_v ? host.v_q4 : host.k_q4;
+    uint8_t* const sq4 = is_v ? stage.v_q4 : stage.k_q4;
+    if (hq4 != nullptr) q4_store(hq4, row_id, b, th, d, byte);
+    if (sq4 != nullptr) q4_store(sq4, row_id, b, th, d, byte);
 }
 
 // Gather step[kStepWidth] cells into FP16 scratch (the non-fused attention paths).
@@ -385,7 +389,7 @@ void kv_append_q4_steps(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table,
     const bool use_tq4 = v_only && kv_v_tq4_enabled();
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0), (unsigned) (n_steps * planes));
     kv_append_q4_kernel<<<grid, 32, 0, (cudaStream_t) stream>>>(
-        k_q4, v_q4, page_table, step, step_stride, planes, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
+        k_q4, v_q4, page_table, step, step_stride, planes, v_only, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
         (int) s.page_size, host ? *host : KvHostPools{}, use_tq4);
     check("kv_append_q4 launch");
 }
@@ -405,7 +409,8 @@ void kv_append_q4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64
     const KvHostPools h = host ? *host : KvHostPools{}, st = stage ? *stage : KvHostPools{};
     const bool v_only = (v_q4 != nullptr && v_q4 == k_q4 && V == K);
     const bool use_tq4 = v_only && kv_v_tq4_enabled();
-    for (int is_v = v_only ? 1 : 0; is_v < 2; ++is_v)
+    const int end_plane = (v_q4 == nullptr) ? 1 : 2;
+    for (int is_v = v_only ? 1 : 0; is_v < end_plane; ++is_v)
         kv_append_q4_batch_kernel<<<grid, 32, 0, cs>>>(k_q4, v_q4, page_table, pos0, K, V, (int) s.n_head_kv,
                                                        (int) s.head_dim, (int) s.page_size, is_v, h, st, use_tq4);
     check("kv_append_q4 batch launch");

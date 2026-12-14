@@ -151,7 +151,14 @@ int main() {
         check(hd.sam_hybrid_active() && k_on == 4 && src == strata::q4lite::kSrcSam &&
               match == 6 && out[0] == 8004 && out[3] == 8007 &&
               hd.should_bypass_mtp(src, match, k_on), "SAM hybrid recovers evicted needle span and enables MTP bypass");
+        // Red-team R7: LookupCfg::enabled() must honor dynamic STRATA_SWIFT_SAM_HYBRID=1
+        // and HostDrafter::propose must tolerate null src/match pointers.
+        strata::q4lite::LookupCfg empty_cfg;
+        check(empty_cfg.enabled(), "LookupCfg::enabled() honors STRATA_SWIFT_SAM_HYBRID=1");
+        const int k_null = hd.propose(4, out, nullptr, nullptr);
+        check(k_null == 4 && out[0] == 8004, "HostDrafter::propose handles null src/match safely");
         unsetenv("STRATA_SWIFT_SAM_HYBRID");
+        check(!empty_cfg.enabled(), "LookupCfg::enabled() returns false once STRATA_SWIFT_SAM_HYBRID unset");
     }
     std::printf("%s\n", fails ? "FAILED" : "ALL PASS");
     return fails ? 1 : 0;

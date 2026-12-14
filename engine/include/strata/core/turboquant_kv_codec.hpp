@@ -781,6 +781,14 @@ inline RotatedQ4ErrorBounds evaluate_rotated_q4_roundtrip(const float* ref,
   for (int i = 0; i < dim; ++i) {
     const double r = static_cast<double>(ref[i]);
     const double a = static_cast<double>(approx[i]);
+    if (!std::isfinite(r) || !std::isfinite(a)) {
+      b.nmse = std::numeric_limits<double>::infinity();
+      b.cosine_similarity = 0.0;
+      b.max_abs_error = std::numeric_limits<double>::infinity();
+      b.estimated_kld_upper_bound = std::numeric_limits<double>::infinity();
+      b.within_kld_budget = false;
+      return b;
+    }
     const double d = r - a;
     b.max_abs_error = std::max(b.max_abs_error, std::fabs(d));
     err_sq += d * d;

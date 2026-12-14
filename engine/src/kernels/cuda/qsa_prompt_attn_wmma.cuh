@@ -125,7 +125,7 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
     hip_lds_barrier();
     qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
     int qe = 0;
-    if (qm > 0.0f) frexpf(qm, &qe);
+    if (qm > 0.0f && isfinite(qm)) frexpf(qm, &qe);
     const float qup = ldexpf(1.0f, 14 - qe), qdown = ldexpf(scale_log2, qe - 14);
     // q A fragments of this wave's 64 dims: row = col (heads 12..15 zero), k = dim0 + kk*16 + i (gfx1101 holds all 16 k per lane)
     wh8 qh[4], ql[4];
@@ -169,8 +169,11 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
         if (c0 + lane < n) {
             const int cell = __ldg(ids + c0 + lane);
             if (cell >= 0) {
-                const long long page = (long long) __ldg(p.page_table + cell / page_size);
-                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                const bool ps4 = (page_size == 4);
+                const int blk = ps4 ? (cell >> 2) : (cell / page_size);
+                const int off = ps4 ? (cell & 3)  : (cell % page_size);
+                const long long page = (long long) __ldg(p.page_table + blk);
+                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + off;
             }
         }
         return r;
@@ -191,7 +194,8 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
             const uint4* src = reinterpret_cast<const uint4*>(p.v_q + row * HD + dim0);
             d.v[0] = kv_load_u4<NT_KV>(src);     d.v[1] = kv_load_u4<NT_KV>(src + 1);
             d.v[2] = kv_load_u4<NT_KV>(src + 2); d.v[3] = kv_load_u4<NT_KV>(src + 3);
-            d.vsc = __half2float(__ushort_as_half(kv_load_u16<NT_KV>(p.v_scale + row * (HD / KV_Q8_GROUP) + warp)));
+            const float vs_raw = __half2float(__ushort_as_half(kv_load_u16<NT_KV>(p.v_scale + row * (HD / KV_Q8_GROUP) + warp)));
+            d.vsc = isfinite(vs_raw) ? vs_raw : 0.0f;
         }
         // Pure Wave32 register-only cross-half exchange via permlanex16 (replaces 4 ds_bpermute LDS shuffles).
         const uint64_t r_u64 = static_cast<uint64_t>(row);
@@ -204,7 +208,10 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
         for (int nt = 0; nt < 2; ++nt) {
             const long long rr = (half == nt) ? row : row_other;
             d.ksc[nt] = 0.0f;
-            if (rr >= 0) d.ksc[nt] = __half2float(__ushort_as_half(kv_load_u16<NT_KV>(p.k_scale + rr * (HD / KV_Q8_GROUP) + warp)));
+            if (rr >= 0) {
+                const float ks_raw = __half2float(__ushort_as_half(kv_load_u16<NT_KV>(p.k_scale + rr * (HD / KV_Q8_GROUP) + warp)));
+                d.ksc[nt] = isfinite(ks_raw) ? ks_raw : 0.0f;
+            }
 #pragma unroll
             for (int kk = 0; kk < 4; ++kk) {
 #pragma unroll
@@ -285,7 +292,9 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
         {
             float vmax = S.vs[warp][lane];
             vmax = qsa_pa_warp_max_desc(vmax);
-            const float vup = vmax > 0.0f ? 16384.0f / vmax : 0.0f, vdown = vmax * (1.0f / 16384.0f);
+            const bool vmax_ok = (vmax > 0.0f && isfinite(vmax));
+            const float vup = vmax_ok ? 16384.0f / vmax : 0.0f;
+            const float vdown = vmax_ok ? vmax * (1.0f / 16384.0f) : 0.0f;
             wf8 tmp[4];
 #pragma unroll
             for (int j = 0; j < 4; ++j) tmp[j] = wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};

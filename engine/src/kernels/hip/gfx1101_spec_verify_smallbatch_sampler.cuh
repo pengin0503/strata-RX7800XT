@@ -32,8 +32,8 @@ verify_greedy_fused_w32_kernel(const float* __restrict__ logits,
     for (int r = 0; r < N; ++r) {
         const float* row = logits + static_cast<std::size_t>(r) * V;
         const bool aligned16 = (reinterpret_cast<uintptr_t>(row) & 15u) == 0u;
-        float   best_v = -3.402823466e38f;
-        int32_t best_i = 0;
+        float   best_v = __int_as_float(0xff800000);
+        int32_t best_i = 0x7FFFFFFF;
 
         if (aligned16) {
             const float4* row4 = reinterpret_cast<const float4*>(row);
@@ -61,10 +61,10 @@ verify_greedy_fused_w32_kernel(const float* __restrict__ logits,
         gfx11_lds_barrier();
 
         if (tid < 32) {
-            float   v = (tid < 16) ? sh_val[tid] : -3.402823466e38f;
+            float   v = (tid < 16) ? sh_val[tid] : __int_as_float(0xff800000);
             int32_t i = (tid < 16) ? sh_idx[tid] : 0x7FFFFFFF;
             w32_argmax_reduce(v, i);
-            if (tid == 0) { sh_val[0] = v; sh_am[r] = i; }
+            if (tid == 0) { sh_val[0] = v; sh_am[r] = (i < V) ? i : 0; }
         }
         gfx11_lds_barrier();
 
@@ -171,7 +171,7 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
     auto reduce_row_max = [&](const float* row) {
         const bool aligned16 = (reinterpret_cast<uintptr_t>(row) & 15u) == 0u;
         const int V4 = V >> 2;
-        float mx = -3.402823466e38f;
+        float mx = __int_as_float(0xff800000);
         if (aligned16) {
             const float4* row4 = reinterpret_cast<const float4*>(row);
             for (int i4 = tid; i4 < V4; i4 += 512) {
@@ -195,7 +195,7 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
         if (lane == 0) sh_max[warp] = mx;
         gfx11_lds_barrier();
         if (tid < 32) {
-            float v = (tid < 16) ? sh_max[tid] : -3.402823466e38f;
+            float v = (tid < 16) ? sh_max[tid] : __int_as_float(0xff800000);
             v = w32_max_f32(v);
             if (tid == 0) sh_max[0] = v;
         }
@@ -203,33 +203,34 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
     };
 
     // Helper: exact top-K (<=64) extraction + min_p/top_p normalization in FP64
-    // (iterative parallel argmax for K <= 64 guarantees exact tie-breaking with zero overflow)
+    // Uses strict descending-value / ascending-id upper bound (O(1) register compare vs O(rank) LDS scan).
     auto build_exact_topk_dist = [&](const float* row) {
         int actual_k = (K_cap < V) ? K_cap : V;
+        float   prev_v = __int_as_float(0x7f800000);  // +inf
+        int32_t prev_i = -1;
         for (int rank = 0; rank < actual_k; ++rank) {
-            float   best_v = -3.402823466e38f;
+            float   best_v = __int_as_float(0xff800000);
             int32_t best_i = 0x7FFFFFFF;
             for (int i = tid; i < V; i += 512) {
-                bool taken = false;
-                for (int prev = 0; prev < rank; ++prev) {
-                    if (sh_top_id[prev] == i) { taken = true; break; }
-                }
-                if (taken) continue;
                 const float x = row[i];
                 if (!isfinite(x)) continue;
-                if (x > best_v || (x == best_v && i < best_i)) { best_v = x; best_i = i; }
+                if (x < prev_v || (x == prev_v && i > prev_i)) {
+                    if (x > best_v || (x == best_v && i < best_i)) { best_v = x; best_i = i; }
+                }
             }
             w32_argmax_reduce(best_v, best_i);
             if (lane == 0) { sh_max[warp] = best_v; sh_idx[warp] = best_i; }
             gfx11_lds_barrier();
             if (tid < 32) {
-                float   v = (tid < 16) ? sh_max[tid] : -3.402823466e38f;
+                float   v = (tid < 16) ? sh_max[tid] : __int_as_float(0xff800000);
                 int32_t i = (tid < 16) ? sh_idx[tid] : 0x7FFFFFFF;
                 w32_argmax_reduce(v, i);
                 if (tid == 0) { sh_top_val[rank] = v; sh_top_id[rank] = i; }
             }
             gfx11_lds_barrier();
-            if (sh_top_id[rank] < 0 || sh_top_id[rank] >= V) {
+            prev_v = sh_top_val[rank];
+            prev_i = sh_top_id[rank];
+            if (prev_i < 0 || prev_i >= V) {
                 actual_k = rank;
                 break;
             }

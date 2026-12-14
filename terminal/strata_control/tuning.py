@@ -50,6 +50,7 @@ import json
 import math
 import os
 import platform
+import re
 from strata_control import sysinfo
 from strata_control.childenv import quiet_crash_env
 import statistics
@@ -127,6 +128,8 @@ DIMENSIONS: tuple[Dimension, ...] = (
 
 #: Flags that take no value: on when present, off when absent. A candidate records them as "1" / "0".
 BOOLEAN_FLAGS = frozenset(flag for _d in DIMENSIONS if all(isinstance(v, bool) for v in _d.values) for flag in _d.flags)
+_DIMENSIONS_BY_ID = {d.id: d for d in DIMENSIONS}
+_HELP_FLAG_RE = re.compile(r"^\s+(--[a-z0-9-]+)", re.MULTILINE)
 
 
 def flag_argv(flag: str, value: Any) -> list[str]:
@@ -203,7 +206,6 @@ def engine_command(engine: Path | str) -> list[str]:
     no weights). Running it through the current interpreter is what works on every OS: a ``#!`` line
     is ignored by Windows, which answers WinError 193.
     """
-    import sys
     path = str(engine)
     return [sys.executable, path] if path.lower().endswith(".py") else [path]
 
@@ -252,26 +254,27 @@ def engine_flag_inventory(engine: Path, wanted: Iterable[str] | None = None) -> 
     because a documented-flag list is not the same thing as the set of flags the parser accepts. The
     probe costs one short process per flag, so only the wanted ones are probed.
     """
+    env = engine_env(engine)
+    cmd = engine_command(engine)
     try:
-        proc = subprocess.run([*engine_command(engine), "--help"], capture_output=True, stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", timeout=20,
-                              env=engine_env(engine))
+        proc = subprocess.run([*cmd, "--help"], capture_output=True, stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", timeout=20,
+                              env=env)
     except (OSError, subprocess.SubprocessError):
         return None
-    import re
     text = f"{proc.stdout or ''}\n{proc.stderr or ''}"
-    flags = sorted(set(re.findall(r"^\s+(--[a-z0-9-]+)", text, re.MULTILINE)))
+    flags = sorted(set(_HELP_FLAG_RE.findall(text)))
     # `--help` on this engine exits 0 but writes to stderr; exit codes are not a reliable signal, so
     # the presence of a usable flag list is.
     if not flags:
         return None
     known = set(flags)
     for flag in sorted(set(wanted or ()) - known):
-        if engine_accepts_flag(engine, flag):
+        if engine_accepts_flag(engine, flag, env=env):
             known.add(flag)
     return sorted(known)
 
 
-def engine_accepts_flag(engine: Path, flag: str, timeout: float = 15.0) -> bool:
+def engine_accepts_flag(engine: Path, flag: str, timeout: float = 15.0, *, env: dict[str, str] | None = None) -> bool:
     """Whether the engine's own parser takes `flag`; False when it could not be asked.
 
     Run the flag bare and read the answer. A flag the parser knows either asks for its value
@@ -281,7 +284,7 @@ def engine_accepts_flag(engine: Path, flag: str, timeout: float = 15.0) -> bool:
     """
     try:
         proc = subprocess.run([*engine_command(engine), flag], capture_output=True, stdin=subprocess.DEVNULL, text=True,
-                              encoding="utf-8", errors="replace", timeout=timeout, env=engine_env(engine))
+                              encoding="utf-8", errors="replace", timeout=timeout, env=engine_env(engine) if env is None else env)
     except (OSError, subprocess.SubprocessError):
         return False
     answer = f"{proc.stdout or ''}\n{proc.stderr or ''}"
@@ -312,15 +315,19 @@ class Candidate:
     def ok(self) -> bool:
         return self.status == "PASS" and bool(self.metrics)
 
+    def _finite_values(self, metric: str) -> list[float]:
+        return [float(v) for m in self.metrics
+                if isinstance((v := m.get(metric)), (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))]
+
     def median(self, metric: str) -> float | None:
-        vals = [float(m[metric]) for m in self.metrics
-                if isinstance(m.get(metric), (int, float)) and not isinstance(m.get(metric), bool) and math.isfinite(float(m[metric]))]
+        vals = self._finite_values(metric)
         return statistics.median(vals) if vals else None
 
-    def worst(self, metric: str) -> float | None:
-        vals = [float(m[metric]) for m in self.metrics
-                if isinstance(m.get(metric), (int, float)) and not isinstance(m.get(metric), bool) and math.isfinite(float(m[metric]))]
-        return min(vals) if vals else None
+    def worst(self, metric: str, *, higher_is_better: bool = True) -> float | None:
+        vals = self._finite_values(metric)
+        if not vals:
+            return None
+        return min(vals) if higher_is_better else max(vals)
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -483,13 +490,12 @@ class Tuner:
             fd = os.open(lease, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError:
             other: dict[str, Any] = {}
-            if lease.exists():
-                try:
-                    loaded = json.loads(lease.read_text(encoding="utf-8"))
-                    if isinstance(loaded, dict):
-                        other = loaded
-                except (OSError, ValueError):
-                    pass
+            try:
+                loaded = json.loads(lease.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    other = loaded
+            except (OSError, ValueError):
+                pass
             raise RuntimeError(
                 "another tuning job holds the exclusive device lease "
                 f"({other.get('id', 'unknown')}, pid {other.get('pid', '?')}); "
@@ -604,7 +610,8 @@ class Tuner:
                 m = self.measure(Candidate(index=candidate.index, settings=candidate.settings,
                                            args=candidate.args, kind=candidate.kind))
             except Exception as e:  # noqa: BLE001
-                candidate.status = "TIMEOUT" if "timeout" in str(e).lower() else "UNMEASURED"
+                lowered = str(e).lower()
+                candidate.status = "TIMEOUT" if ("timeout" in lowered or "timed out" in lowered) else "UNMEASURED"
                 candidate.reason = str(e)[:400]
                 return
             # Order matters: these two rejections must happen *before* the measurement is recorded,
@@ -663,10 +670,9 @@ class Tuner:
         production interface does not accept it, so a winner that depended on it would not survive
         export. It is dropped here and the report says so.
         """
-        by_id = {d.id: d for d in DIMENSIONS}
         args: dict[str, str] = {}
         for key, value in settings.items():
-            dim = by_id.get(key)
+            dim = _DIMENSIONS_BY_ID.get(key)
             if dim is None or dim.benchmark_only:
                 continue
             flag = dim.flags[0]
@@ -699,13 +705,13 @@ class Tuner:
         recommendation: dict[str, Any] | None = None
         baseline_ref = baselines[0] if baselines else None
         if baseline_ref is not None:
-            base_worst = baseline_ref.worst(metric)
+            base_worst = baseline_ref.worst(metric, higher_is_better=higher_is_better)
             base_median = baseline_ref.median(metric)
             eligible = []
             for c in trials:
                 if not c.ok or len(c.metrics) < self.plan.repeats:
                     continue
-                worst = c.worst(metric)
+                worst = c.worst(metric, higher_is_better=higher_is_better)
                 median = c.median(metric)
                 if worst is None or median is None:
                     continue
@@ -759,8 +765,8 @@ class Tuner:
             # The grid is enumerated deterministically; a bounded sweep evaluates a *prefix* of it.
             # Reporting only "4 trials" would let a reader conclude that four was the whole space,
             # which is exactly how a partial search gets mistaken for a complete one.
-            "combinations_total": self._grid_size(),
-            "trials_are_a_prefix": self.trials_run < self._grid_size(),
+            "combinations_total": (grid_size := self._grid_size()),
+            "trials_are_a_prefix": self.trials_run < grid_size,
             "failures": [{"index": c.index, "status": c.status, "reason": c.reason}
                          for c in self.candidates if not c.ok],
             "drift": drift,
@@ -773,12 +779,12 @@ class Tuner:
 
     def _grid_size(self) -> int:
         """How many combinations the offered dimensions describe, before any bound."""
-        offered = {x.get("id") for x in self.plan.dimensions}
+        planned = {x.get("id"): x for x in self.plan.dimensions}
         total = 1
         matched = False
         for dim in DIMENSIONS:
-            if dim.id in offered:
-                spec = next(x for x in self.plan.dimensions if x.get("id") == dim.id)
+            spec = planned.get(dim.id)
+            if spec is not None:
                 vals = spec.get("values") or dim.values
                 if vals:
                     total *= len(vals)
@@ -869,7 +875,8 @@ def plan_tuning(engine: Path, backend: str, model: str, objective: str,
         id=uuid.uuid4().hex, backend=backend, engine=str(engine), identity=identity, context=context,
         engine_flags_known=flags is not None, model=model, profile_revision=profile_revision,
         objective=objective, workload=dict(workload), dimensions=dimensions, excluded=excluded,
-        fixed=fixed, max_trials=max(0, int(max_trials)), total_time_s=float(total_time_s),
+        fixed=fixed, max_trials=max(0, int(max_trials)),
+        total_time_s=(max(0.0, float(total_time_s)) if isinstance(total_time_s, (int, float)) and not isinstance(total_time_s, bool) and math.isfinite(float(total_time_s)) else 1800.0),
         repeats=max(1, int(repeats)), devices=list(devices),
     )
 

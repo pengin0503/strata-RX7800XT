@@ -104,6 +104,7 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_reg_kernel(const float* __
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
     int32_t* out = ids + qi * cap;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    if (width <= 0) return;
     if (n_kv <= width) {
         for (int64_t j = t; j < n_kv; j += TK_T) out[j] = (int32_t) j;
         return;
@@ -153,6 +154,9 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_reg_kernel(const float* __
             if (before < width && (above + inc >= width || t == 255)) {
                 s_digit = 255 - t;
                 s_above = before;
+            } else if (t == 0 && above >= width) {
+                s_digit = 255;
+                s_above = above;
             }
         }
         STRATA_HIP_LDS_BARRIER();
@@ -212,6 +216,7 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_wide_kernel(const float* _
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
     int32_t* out = ids + qi * cap;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    if (width <= 0) return;
     if (n_kv <= width) {
         for (int64_t j = t; j < n_kv; j += TK_T) out[j] = (int32_t) j;
         return;
@@ -278,6 +283,9 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_wide_kernel(const float* _
             if (before < width && (above + inc >= width || t == 255)) {
                 s_digit = 255 - t;
                 s_above = before;
+            } else if (t == 0 && above >= width) {
+                s_digit = 255;
+                s_above = above;
             }
         }
         STRATA_HIP_LDS_BARRIER();

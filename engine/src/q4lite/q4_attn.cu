@@ -2,6 +2,7 @@
 // geometry; this file wires them to the HF semantics of Qwen4 (gammas 1 + w, selection width 512 groups + tail, projection layouts) and adds the small
 // glue kernels (index_qk split, batched fp16 KV append, rope position fill).  Plain CUDA, no tensor-core or PTX code of its own.
 #include "q4_attn.hpp"
+#include "q4_env.hpp"
 
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -76,10 +77,10 @@ __global__ void __launch_bounds__(256, 4) fill_pos_kernel(int32_t* pos, int rows
 // index_qk_proj [N][(ixh+1)*ixd] -> qi [N][ixh*ixd] and raw [N][ixd]
 __global__ void __launch_bounds__(256, 4) split_idx_kernel(const float* __restrict__ idx, float* __restrict__ qi, float* __restrict__ raw, int N, int qw, int kw) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
-    const size_t total = (size_t) N * (qw + kw);
-    if (i >= total) return;
-    const size_t t = i / (qw + kw);
-    const int c = (int) (i % (qw + kw));
+    const size_t row_w = (size_t) (qw + kw);
+    if (i >= (size_t) N * row_w) return;
+    const size_t t = i / row_w;
+    const int c = (int) (i - t * row_w);
     const float v = idx[i];
     if (c < qw) qi[t * qw + c] = v; else raw[t * kw + (c - qw)] = v;
 }
@@ -89,11 +90,10 @@ __global__ void __launch_bounds__(256, 4) kv_append_batch_kernel(uint16_t* __res
                                        int pos0, int nkv, int hd) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     const size_t nkv_hd = (size_t) nkv * hd;
-    const size_t total = (size_t) N * nkv_hd;
-    if (i >= total) return;
+    if (i >= (size_t) N * nkv_hd) return;
     const size_t t = i / nkv_hd;
-    const int r = (int) (i % nkv_hd);
-    const int h = r / hd, d = r % hd;
+    const int r = (int) (i - t * nkv_hd);
+    const int h = r / hd, d = r - h * hd;
     const size_t cell = (size_t) pos0 + t;
     const size_t row = ((cell >> 2) * nkv + h) * 4 + (cell & 3);
     kp[row * hd + d] = K::f16_from_f32(k[i]);
@@ -115,8 +115,9 @@ __global__ void __launch_bounds__(128, 4) steps_kernel(int32_t* steps, int N, in
     int32_t* r = steps + (size_t) t * K::kStepCount;
     r[K::kStepPos] = pos0 + t;
     r[K::kStepNKv] = n_kv;
-    r[K::kStepNBid] = n_kv / ixb;
-    r[K::kStepWidth] = min(n_kv, budget + n_kv % ixb);
+    const int n_bid = n_kv / ixb;
+    r[K::kStepNBid] = n_bid;
+    r[K::kStepWidth] = min(n_kv, budget + (n_kv - n_bid * ixb));
 }
 void upload_steps(const AttnShape& s, AttnScratch& sc, int N, int pos0, cudaStream_t st) {
     steps_kernel<<<(N + 127) / 128, 128, 0, st>>>(sc.steps, N, pos0, s.ix_budget, s.ixb);
@@ -185,9 +186,10 @@ void kv_append_fmt(const AttnShape& s, const AttnState& st, AttnScratch& sc, con
     }
 }
 
-inline bool attn_tail_legacy_copy_enabled() {
-    const char* e = std::getenv("STRATA_Q4_ATTN_TAIL_LEGACY_COPY");
-    return e != nullptr && e[0] == '1' && e[1] == '\0';
+inline bool attn_tail_legacy_copy_enabled() { return env_is_one("STRATA_Q4_ATTN_TAIL_LEGACY_COPY"); }
+
+bool assign_indexer_state(const AttnShape& s, size_t pages, uint8_t* p, AttnState& o) {
+    return assign_indexer_state(s, pages, p, o);
 }
 
 // the indexer append of N raw keys at p0 (steps already uploaded for these positions when !native)
@@ -208,10 +210,7 @@ void indexer_append(const AttnShape& s, const AttnWeights& w, const AttnState& s
 
 bool attn_set_kv_format(int fmt) {
     if (fmt < kKvFp16 || fmt > kKvQ4 || (fmt == kKvFp8 && !K::kKvFp8Built)) return false;
-    if (fmt == kKvFp8) {
-        const char* fp8_env = std::getenv("STRATA_KV_FP8");
-        if (fp8_env != nullptr && fp8_env[0] == '0') return false;
-    }
+    if (fmt == kKvFp8 && !env_default_on("STRATA_KV_FP8")) return false;
     g_kv_fmt = fmt;
     K::kv_set_fp8(fmt == kKvFp8);
     return true;
@@ -301,14 +300,7 @@ bool attn_state_assign_ext(const AttnShape& s, int max_ctx, void* base, uint8_t*
     } else {
         o.k_q = (int8_t*) pools[0]; o.k_scale = (uint16_t*) pools[1]; o.v_q4 = pools[2];
     }
-    o.page_table = (int32_t*) p; p += al16(pg * 4);
-    o.ix_tail = (float*) p;   p += al16((size_t) kTail * s.ixd * 4);
-    o.ix_dead = (float*) p;   p += al16((size_t) s.ixd * 4);
-    o.ix_pooled = (float*) p; p += al16((pg + 1) * s.ixd * 4);
-    o.ix_block_pos = (int32_t*) p;
-    const int np = static_cast<int>(pg);
-    init_page_table_kernel<<<(np + 255) / 256, 256>>>(o.page_table, np);
-    return cudaGetLastError() == cudaSuccess;
+    return assign_indexer_state(s, pg, p, o);
 }
 
 void attn_state_reset(const AttnShape& s, const AttnState& st, cudaStream_t stream) {
@@ -379,17 +371,13 @@ bool attn_global_init(const AttnShape& s, int max_pos, std::string& err) {
 #endif
     // the decode attention variant with the lower latency at this geometry (attn_chunk_kernel_pre75 + merge v2, qsa_decode_attn.cu): 83 -> 55 us per layer at 4K on an A6000,
     // same results (tests); a user setting of STRATA_ATTN_DAILY (0 / 1) wins.  Read once at the first attention call.
-    static const bool attn_daily_init = [] {
-        if (std::getenv("STRATA_ATTN_DAILY") == nullptr) {
+    if (!env_set("STRATA_ATTN_DAILY")) {
 #if defined(_WIN32)
-            _putenv_s("STRATA_ATTN_DAILY", "1");
+        _putenv_s("STRATA_ATTN_DAILY", "1");
 #else
-            setenv("STRATA_ATTN_DAILY", "1", 1);
+        setenv("STRATA_ATTN_DAILY", "1", 1);
 #endif
-        }
-        return true;
-    }();
-    (void) attn_daily_init;
+    }
     if (max_pos <= 0 || s.n_rot <= 0 || (s.n_rot & 1) != 0) {
         err = "attn_global_init: invalid max_pos or n_rot";
         return false;
@@ -447,8 +435,7 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
             fill_pos_kernel<<<(N * s.nkv + 255) / 256, 256, 0, stream>>>(sc.pos, N * s.nkv, s.nkv, pos0);
         }
         norm_rope_rows(k_proj, s.hd, w.k_g, sc.k, N * s.nkv, s.hd, s.n_rot, kEps, K::rope_scaling(), sc.pos, stream);
-        const char* raw_legacy_env = std::getenv("STRATA_Q4_ATTN_RAW_LEGACY_COPY");
-        const bool raw_legacy_copy = raw_legacy_env != nullptr && raw_legacy_env[0] == '1' && raw_legacy_env[1] == '\0';
+        const bool raw_legacy_copy = env_is_one("STRATA_Q4_ATTN_RAW_LEGACY_COPY");
         const bool direct_raw = (vb != nullptr) && !raw_legacy_copy;
         float* const raw_dst = direct_raw ? vb->raw : sc.raw;
         split_idx_kernel<<<(unsigned) (((size_t) N * (qw + s.ixd) + 255) / 256), 256, 0, stream>>>(idx_qk, sc.qi, raw_dst, N, qw, s.ixd);
@@ -523,8 +510,9 @@ __global__ void __launch_bounds__(32, 1) decode_pos_kernel(int32_t* pos, int32_t
         const int n_kv = p + 1;
         steps[K::kStepPos] = p;
         steps[K::kStepNKv] = n_kv;
-        steps[K::kStepNBid] = n_kv / ixb;
-        steps[K::kStepWidth] = min(n_kv, budget + n_kv % ixb);
+        const int n_bid = n_kv / ixb;
+        steps[K::kStepNBid] = n_bid;
+        steps[K::kStepWidth] = min(n_kv, budget + (n_kv - n_bid * ixb));
     }
 }
 }  // namespace
@@ -575,7 +563,7 @@ bool attn_decode_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
 
 // ---- graph-capturable windows
 namespace {
-__global__ void __launch_bounds__(256, 2) win_pos_kernel(const AttnShape s, int32_t* pos_q, int32_t* pos_k, int32_t* pos_i, int32_t* steps, int pos0, int n) {
+__device__ __forceinline__ void fill_win_pos_impl(const AttnShape& s, int32_t* pos_q, int32_t* pos_k, int32_t* pos_i, int32_t* steps, int pos0, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < 16 * 16) {
         pos_q[i] = pos0 + min(i / s.nh, n - 1);
@@ -584,23 +572,26 @@ __global__ void __launch_bounds__(256, 2) win_pos_kernel(const AttnShape s, int3
     }
     if (i < n) {
         const int n_kv = pos0 + i + 1;
+        const int n_bid = n_kv / s.ixb;
         int32_t* r = steps + (size_t) i * K::kStepCount;
         r[K::kStepPos] = pos0 + i;
         r[K::kStepNKv] = n_kv;
-        r[K::kStepNBid] = n_kv / s.ixb;
-        r[K::kStepWidth] = min(n_kv, s.ix_budget + n_kv % s.ixb);
+        r[K::kStepNBid] = n_bid;
+        r[K::kStepWidth] = min(n_kv, s.ix_budget + (n_kv - n_bid * s.ixb));
     }
+}
+__global__ void __launch_bounds__(256, 2) win_pos_kernel(const AttnShape s, int32_t* pos_q, int32_t* pos_k, int32_t* pos_i, int32_t* steps, int pos0, int n) {
+    fill_win_pos_impl(s, pos_q, pos_k, pos_i, steps, pos0, n);
 }
 // fp16 KV append of n cells at the positions of the step records
 __global__ void __launch_bounds__(256, 4) kv_append_win_kernel(uint16_t* __restrict__ kp, uint16_t* __restrict__ vp, const float* __restrict__ k, const float* __restrict__ v, int n, int nkv, int hd,
                                      const int32_t* __restrict__ steps) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     const size_t nkv_hd = (size_t) nkv * hd;
-    const size_t total = (size_t) n * nkv_hd;
-    if (i >= total) return;
+    if (i >= (size_t) n * nkv_hd) return;
     const size_t t = i / nkv_hd;
-    const int r = (int) (i % nkv_hd);
-    const int h = r / hd, dd = r % hd;
+    const int r = (int) (i - t * nkv_hd);
+    const int h = r / hd, dd = r - h * hd;
     const size_t cell = (size_t) steps[t * K::kStepCount + K::kStepPos];
     const size_t row = ((cell >> 2) * nkv + h) * 4 + (cell & 3);
     kp[row * hd + dd] = K::f16_from_f32(k[i]);
@@ -631,21 +622,7 @@ void attn_win_set_pos(const AttnShape& s, const AttnWinDev& d, int pos0, int n, 
 // the same with the first position in DEVICE memory: *pos0_dev + add (MTP drafter: the position depends on the accepted count of the window before)
 namespace {
 __global__ void __launch_bounds__(256, 2) win_pos_dev_kernel(const AttnShape s, int32_t* pos_q, int32_t* pos_k, int32_t* pos_i, int32_t* steps, const int32_t* pos0p, int add, int n) {
-    const int pos0 = *pos0p + add;
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < 16 * 16) {
-        pos_q[i] = pos0 + min(i / s.nh, n - 1);
-        pos_k[i] = pos0 + min(i / s.nkv, n - 1);
-        pos_i[i] = pos0 + min(i / s.ixh, n - 1);
-    }
-    if (i < n) {
-        const int n_kv = pos0 + i + 1;
-        int32_t* r = steps + (size_t) i * K::kStepCount;
-        r[K::kStepPos] = pos0 + i;
-        r[K::kStepNKv] = n_kv;
-        r[K::kStepNBid] = n_kv / s.ixb;
-        r[K::kStepWidth] = min(n_kv, s.ix_budget + n_kv % s.ixb);
-    }
+    fill_win_pos_impl(s, pos_q, pos_k, pos_i, steps, *pos0p + add, n);
 }
 }  // namespace
 void attn_win_set_pos_dev(const AttnShape& s, const AttnWinDev& d, const int32_t* pos0_dev, int add, int n, cudaStream_t stream) {
@@ -663,8 +640,7 @@ bool attn_window_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
     try {
         K::native_qsa_rms_norm_rope(q_proj, 2 * s.hd, w.q_g, sc.q, n * s.nh, s.hd, s.n_rot, kEps, K::rope_scaling(), d.pos_q, stream);
         K::native_qsa_rms_norm_rope(k_proj, s.hd, w.k_g, sc.k, n * s.nkv, s.hd, s.n_rot, kEps, K::rope_scaling(), d.pos_k, stream);
-        const char* raw_legacy_env = std::getenv("STRATA_Q4_ATTN_RAW_LEGACY_COPY");
-        const bool raw_legacy_copy = raw_legacy_env != nullptr && raw_legacy_env[0] == '1' && raw_legacy_env[1] == '\0';
+        const bool raw_legacy_copy = env_is_one("STRATA_Q4_ATTN_RAW_LEGACY_COPY");
         const bool direct_raw = !raw_legacy_copy;
         float* const raw_dst = direct_raw ? vb.raw : sc.raw;
         split_idx_kernel<<<(unsigned) (((size_t) n * (qw + s.ixd) + 255) / 256), 256, 0, stream>>>(idx_qk, sc.qi, raw_dst, n, qw, s.ixd);

@@ -108,12 +108,20 @@ inline bool qsa_host_kv_offload_env_enabled(const char* env_override = nullptr) 
 
 /// Dynamic runtime toggle for attention-score-driven dynamic KV hot/cold demotion (never cached).
 inline bool qsa_host_kv_dynamic_demotion_enabled(const char* env_override = nullptr) noexcept {
+    auto env_truthy = [](const char* raw) noexcept -> bool {
+        if (!raw || raw[0] == '\0') return false;
+        return std::strcmp(raw, "1") == 0 || std::strcmp(raw, "true") == 0 ||
+               std::strcmp(raw, "TRUE") == 0 || std::strcmp(raw, "on") == 0 ||
+               std::strcmp(raw, "ON") == 0 || std::strcmp(raw, "yes") == 0 ||
+               std::strcmp(raw, "YES") == 0;
+    };
+    if (env_truthy(strata::common::default_env_lookup("STRATA_KV_FP8")) ||
+        env_truthy(strata::common::default_env_lookup("STRATA_HC_Q8")) ||
+        env_truthy(strata::common::default_env_lookup("STRATA_ALLOW_SSD_KV_SPILL"))) {
+        return false;
+    }
     if (env_override != nullptr) {
         return strata::common::is_exact_one(env_override);
-    }
-    if (strata::common::is_exact_one(strata::common::default_env_lookup("STRATA_KV_FP8")) ||
-        strata::common::is_exact_one(strata::common::default_env_lookup("STRATA_HC_Q8"))) {
-        return false;
     }
     return strata::common::is_exact_one(
         strata::common::default_env_lookup("STRATA_KV_DYNAMIC_DEMOTION"));
@@ -618,7 +626,10 @@ inline QsaDynamicHotColdBudget plan_qsa_dynamic_hot_cold_split(
         uint64_t mall_pin_cap_bytes = 52ULL * kQsaHostKvMiB) noexcept {
     QsaDynamicHotColdBudget out;
     out.total_blocks = total_blocks;
-    if (total_blocks == 0ULL || bytes_per_block == 0ULL) return out;
+    if (total_blocks == 0ULL || bytes_per_block == 0ULL) {
+        out.zero_leak_accounting = (total_blocks == 0ULL);
+        return out;
+    }
 
     // RX 7800 XT display cap hard ceiling: 15360 MiB.
     constexpr uint64_t kRx7800XtDisplayCapBytes = 15360ULL * kQsaHostKvMiB;

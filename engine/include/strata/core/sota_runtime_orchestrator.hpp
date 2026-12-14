@@ -2,7 +2,6 @@
 #ifndef STRATA_CORE_SOTA_RUNTIME_ORCHESTRATOR_HPP
 #define STRATA_CORE_SOTA_RUNTIME_ORCHESTRATOR_HPP
 
-// engine/include/strata/core/sota_runtime_orchestrator.hpp
 // Unified host-only C++20 SOTA Runtime Orchestrator & zero-overhead hook facade
 // covering Waves 1-6 (36 tracked modules).
 // Hard invariants (fail-closed): STRATA_KV_FP8==0, STRATA_HC_Q8==0, 0-SSD PASS,
@@ -50,13 +49,8 @@ inline bool is_env_char_or_unset(const char* name, char expected) noexcept {
   return v == nullptr || v[0] == '\0' || (v[0] == expected && v[1] == '\0');
 }
 
-inline bool is_strictly_zero_or_unset(const char* name) noexcept {
-  return is_env_char_or_unset(name, '0');
-}
-
-inline bool is_strictly_one_or_unset(const char* name) noexcept {
-  return is_env_char_or_unset(name, '1');
-}
+inline bool is_strictly_zero_or_unset(const char* name) noexcept { return is_env_char_or_unset(name, '0'); }
+inline bool is_strictly_one_or_unset(const char* name) noexcept { return is_env_char_or_unset(name, '1'); }
 
 inline bool resolve_module_flag(const char* name, bool autopilot_on) noexcept {
   const char* v = opt::detail::read_env_cstr(name);
@@ -79,17 +73,17 @@ inline bool env_gdn_linear_ok(bool request_gdn_quant_or_evict = false) noexcept 
          is_strictly_one_or_unset(kEnvSotaGdnLinearOnly);
 }
 
-inline std::uint64_t sat_add_u64(std::uint64_t a, std::uint64_t b) noexcept {
-  return sota_common::saturating_add_u64(a, b);
-}
-
-inline std::uint64_t sat_mul_u64(std::uint64_t a, std::uint64_t b) noexcept {
-  return sota_common::saturating_mul_u64(a, b);
-}
-
 inline double clamp_finite(double v, double lo, double hi, double fallback) noexcept {
   if (!std::isfinite(v)) return fallback;
   return std::clamp(sota_common::sanitize_finite_f64(v, fallback), lo, hi);
+}
+
+inline std::uint64_t scale_u64(std::uint64_t total, double frac) noexcept {
+  if (total == 0ULL || !std::isfinite(frac) || frac <= 0.0) return 0ULL;
+  if (frac >= 1.0) return total;
+  const double scaled = std::floor(static_cast<double>(total) * frac);
+  if (!std::isfinite(scaled) || scaled <= 0.0) return 0ULL;
+  return (scaled >= static_cast<double>(total)) ? total : static_cast<std::uint64_t>(scaled);
 }
 
 inline double compute_thermal_scale(double temp_c, double limit_c) noexcept {
@@ -107,7 +101,7 @@ inline std::uint32_t compute_splitkv_partitions(std::uint32_t seq_len,
   if (seq_len < 1024u || compute_units == 0u) return 1u;
   const std::uint32_t safe_heads = (kv_heads == 0u) ? 1u : kv_heads;
   const std::uint32_t max_by_seq = std::max<std::uint32_t>(1u, seq_len / 256u);
-  const std::uint32_t desired = 1u + (std::max<std::uint32_t>(1u, compute_units) - 1u) / safe_heads;
+  const std::uint32_t desired = 1u + (compute_units - 1u) / safe_heads;
   return std::clamp<std::uint32_t>(desired, 1u, std::min<std::uint32_t>(max_by_seq, 32u));
 }
 
@@ -118,22 +112,16 @@ inline void split_two_way_budget(std::uint64_t budget, std::uint64_t a_want, std
   if (budget == 0ULL || (a_want == 0ULL && b_want == 0ULL)) return;
   if (a_want == 0ULL) { b_out = std::min(budget, b_want); return; }
   if (b_want == 0ULL) { a_out = std::min(budget, a_want); return; }
-  if (sat_add_u64(a_want, b_want) <= budget) { a_out = a_want; b_out = b_want; return; }
+  if (sota_common::saturating_add_u64(a_want, b_want) <= budget) { a_out = a_want; b_out = b_want; return; }
 
   const double a_d = static_cast<double>(a_want);
   const double denom = a_d + static_cast<double>(b_want);
   const double frac_a = (denom > 0.0 && std::isfinite(denom)) ? std::clamp(a_d / denom, 0.0, 1.0) : 0.5;
-  const double raw_a = std::floor(static_cast<double>(budget) * frac_a);
-  std::uint64_t alloc_a = (!std::isfinite(raw_a) || raw_a <= 0.0)
-                              ? 0ULL
-                              : ((raw_a >= static_cast<double>(budget)) ? budget : static_cast<std::uint64_t>(raw_a));
-  alloc_a = std::min(alloc_a, std::min(a_want, budget));
+  std::uint64_t alloc_a = std::min(scale_u64(budget, frac_a), std::min(a_want, budget));
   std::uint64_t rem = budget - alloc_a;
   const std::uint64_t alloc_b = std::min(b_want, rem);
   rem -= alloc_b;
-  if (rem > 0ULL && alloc_a < a_want) {
-    alloc_a += std::min(rem, a_want - alloc_a);
-  }
+  if (rem > 0ULL && alloc_a < a_want) alloc_a += std::min(rem, a_want - alloc_a);
   a_out = alloc_a;
   b_out = alloc_b;
 }
@@ -159,8 +147,8 @@ inline MallBudgetAllocation arbitrate_mall_budget(std::uint64_t effective_cap,
   if (cap == 0ULL || active == 0u) return alloc;
 
   alloc.arbitrated = (active > 1u);
-  const std::uint64_t non_moe_want = sat_add_u64(ple_want, shadow_want);
-  if (sat_add_u64(moe_want, non_moe_want) <= cap) {
+  const std::uint64_t non_moe_want = sota_common::saturating_add_u64(ple_want, shadow_want);
+  if (sota_common::saturating_add_u64(moe_want, non_moe_want) <= cap) {
     alloc.moe_budget_bytes = moe_want;
     alloc.ple_allocated_bytes = ple_want;
     alloc.zen5_shadow_allocated_bytes = shadow_want;
@@ -355,7 +343,6 @@ struct SotaHardwareProfile {
   std::uint32_t zen5_physical_cores = kSotaZen5DefaultCores;
 
   static constexpr SotaHardwareProfile rx7800xt_single_gpu() noexcept { return {}; }
-
   static constexpr SotaHardwareProfile rx7800xt_rtx3060_dual_gpu() noexcept {
     SotaHardwareProfile p{};
     p.has_rtx3060 = true;
@@ -365,7 +352,6 @@ struct SotaHardwareProfile {
   }
 };
 
-// Stage 1: Prefill
 struct SotaPrefillStageRequest {
   std::uint32_t prompt_tokens = 0u;
   std::uint32_t radix_prefix_matched_tokens = 0u;
@@ -396,7 +382,6 @@ struct SotaPrefillStageDecision {
   std::uint32_t cascade_shared_prefix_tokens = 0u;
 };
 
-// Stage 2: KV Residency
 struct SotaKvResidencyRequest {
   std::uint64_t context_tokens = 0ULL;
   std::uint32_t num_attention_layers = 24u;
@@ -440,7 +425,6 @@ struct SotaKvResidencyDecision {
   std::uint64_t snapkv_retained_tokens = 0ULL;
 };
 
-// Stage 3: MoE Verify
 enum class SotaWmmaDispatchMode : std::uint8_t {
   ScalarValu = 0,
   Rdna3WmmaWave32 = 1,
@@ -492,7 +476,6 @@ struct SotaMoeVerifyDecision {
   std::uint64_t total_mall_allocated_bytes = 0ULL;
 };
 
-// Stage 4: Speculative Decoding
 enum class SotaSpecStrategy : std::uint8_t {
   BaselineNone = 0,
   GrammarGuidedSpecTree = 1,
@@ -556,7 +539,6 @@ struct SotaSpeculativeDecision {
   std::uint32_t parallel_verify_wave_lanes = 0u;
 };
 
-// Stage 5: Heterogeneous Dispatch
 struct SotaHeteroDispatchRequest {
   std::uint64_t total_work_units = 0ULL;
   std::uint32_t kv_seq_len = 0u;
@@ -585,7 +567,6 @@ struct SotaHeteroDispatchDecision {
   bool use_zen5_mall_shadow_cache = false;
 };
 
-// Wave 5-6 Cross-Module Conflict Resolution
 struct SotaWave56ArbitrationRequest {
   bool is_gdn_linear_layer = false;
   bool request_fp8_dequant = false;
@@ -634,11 +615,12 @@ class SotaRuntimeOrchestrator {
   SotaHardInvariantReport verify_hard_invariants(
       bool request_ssd_spill = false,
       bool request_gdn_quant_or_evict = false) const {
+    const EnvInvariants env = read_env_invariants(request_ssd_spill, request_gdn_quant_or_evict);
     SotaHardInvariantReport rep;
-    rep.kv_fp8_zero_ok = sota_orch_detail::is_strictly_zero_or_unset(kEnvSotaKvFp8Guard);
-    rep.hc_q8_zero_ok = sota_orch_detail::is_strictly_zero_or_unset(kEnvSotaHcQ8Guard);
-    rep.zero_ssd_pass_ok = sota_orch_detail::env_zero_ssd_ok(request_ssd_spill);
-    rep.gdn_linear_only_ok = sota_orch_detail::env_gdn_linear_ok(request_gdn_quant_or_evict);
+    rep.kv_fp8_zero_ok = env.kv_fp8_ok;
+    rep.hc_q8_zero_ok = env.hc_q8_ok;
+    rep.zero_ssd_pass_ok = env.zero_ssd_ok;
+    rep.gdn_linear_only_ok = env.gdn_linear_ok;
 
     if (!rep.kv_fp8_zero_ok) rep.violation_mask |= static_cast<std::uint32_t>(SotaInvariantBit::KvFp8Forbidden);
     if (!rep.hc_q8_zero_ok) rep.violation_mask |= static_cast<std::uint32_t>(SotaInvariantBit::HcQ8Forbidden);
@@ -650,35 +632,31 @@ class SotaRuntimeOrchestrator {
       rep.diagnostic_summary = "PASS(KV_FP8=0, HC_Q8=0, 0-SSD_PASS, GDN_LINEAR_ONLY)";
       return rep;
     }
-    std::ostringstream oss;
-    oss << "FAIL(";
-    bool first = true;
+    std::string summary = "FAIL(";
     auto append = [&](const char* msg) {
-      if (!first) oss << ", ";
-      oss << msg;
-      first = false;
+      if (summary.size() > 5u) summary += ", ";
+      summary += msg;
     };
     if (!rep.kv_fp8_zero_ok) append("STRATA_KV_FP8!=0");
     if (!rep.hc_q8_zero_ok) append("STRATA_HC_Q8!=0");
     if (!rep.zero_ssd_pass_ok) append("0-SSD_PASS_VIOLATED");
     if (!rep.gdn_linear_only_ok) append("GDN_LINEAR_ONLY_VIOLATED");
-    oss << ")";
-    rep.diagnostic_summary = oss.str();
+    summary += ')';
+    rep.diagnostic_summary = std::move(summary);
     return rep;
   }
 
   SotaWave56ConflictReport resolve_wave56_conflicts(
       const SotaWave56ArbitrationRequest& req) const noexcept {
     SotaWave56ConflictReport rep;
-    const bool env_fp8_ok = sota_orch_detail::is_strictly_zero_or_unset(kEnvSotaKvFp8Guard);
-    rep.zero_ssd_pass_enforced = sota_orch_detail::env_zero_ssd_ok(req.request_ssd_spill);
+    const EnvInvariants env = read_env_invariants(req.request_ssd_spill, false);
+    rep.zero_ssd_pass_enforced = env.zero_ssd_ok;
     rep.fp8_rejected_incoherence_dequant =
-        (req.request_fp8_dequant || !env_fp8_ok) && (flags_.incoherence_dequant || req.request_fp8_dequant);
+        (req.request_fp8_dequant || !env.kv_fp8_ok) && (flags_.incoherence_dequant || req.request_fp8_dequant);
     rep.fp8_rejected_adaptive_softcap_kv =
-        (req.request_fp8_kv || !env_fp8_ok) && (flags_.adaptive_softcap_kv || req.request_fp8_kv);
+        (req.request_fp8_kv || !env.kv_fp8_ok) && (flags_.adaptive_softcap_kv || req.request_fp8_kv);
 
-    if (!fast_env_invariants_ok(req.request_ssd_spill, false) ||
-        req.request_fp8_dequant || req.request_fp8_kv) {
+    if (!env.all_ok() || req.request_fp8_dequant || req.request_fp8_kv) {
       rep.invariants_ok = false;
       return rep;
     }
@@ -713,7 +691,7 @@ class SotaRuntimeOrchestrator {
     out.chunk_size_tokens = req.prompt_tokens;
     out.scheduled_chunks = (req.prompt_tokens > 0u) ? 1u : 0u;
     if (!any_active_ || !flags_.any_prefill_active()) return out;
-    if (!fast_env_invariants_ok(false, false)) { out.invariants_ok = false; return out; }
+    if (!read_env_invariants(false, false).all_ok()) { out.invariants_ok = false; return out; }
 
     std::uint32_t remaining = req.prompt_tokens;
     if (flags_.radix_prefix_cache && req.radix_prefix_matched_tokens > 0u) {
@@ -759,15 +737,16 @@ class SotaRuntimeOrchestrator {
 
   SotaKvResidencyDecision plan_kv_residency_stage(const SotaKvResidencyRequest& req) const noexcept {
     SotaKvResidencyDecision out;
-    if (req.request_fp8_kv || !sota_orch_detail::is_strictly_zero_or_unset(kEnvSotaKvFp8Guard)) {
+    const EnvInvariants env = read_env_invariants(req.request_ssd_spill, req.request_gdn_quant_or_evict);
+    if (req.request_fp8_kv || !env.kv_fp8_ok) {
       out.invariants_ok = false;
       out.fp8_kv_rejected = true;
       return out;
     }
-    if (!fast_env_invariants_ok(req.request_ssd_spill, req.request_gdn_quant_or_evict)) {
+    if (!env.all_ok()) {
       out.invariants_ok = false;
-      out.zero_ssd_pass_enforced = sota_orch_detail::env_zero_ssd_ok(req.request_ssd_spill);
-      out.gdn_linear_only_enforced = sota_orch_detail::env_gdn_linear_ok(req.request_gdn_quant_or_evict);
+      out.zero_ssd_pass_enforced = env.zero_ssd_ok;
+      out.gdn_linear_only_enforced = env.gdn_linear_ok;
       return out;
     }
     if (!any_active_ || !flags_.any_kv_residency_active()) return out;
@@ -795,24 +774,24 @@ class SotaRuntimeOrchestrator {
 
     if (req.num_gdn_linear_layers > 0u) {
       const std::uint64_t state_per_head =
-          sota_orch_detail::sat_mul_u64(sota_orch_detail::sat_mul_u64(req.head_dim, req.head_dim), 4ULL);
-      out.gdn_recurrent_state_bytes = sota_orch_detail::sat_mul_u64(
-          sota_orch_detail::sat_mul_u64(state_per_head, req.kv_heads), req.num_gdn_linear_layers);
+          sota_common::saturating_mul_u64(sota_common::saturating_mul_u64(req.head_dim, req.head_dim), 4ULL);
+      out.gdn_recurrent_state_bytes = sota_common::saturating_mul_u64(
+          sota_common::saturating_mul_u64(state_per_head, req.kv_heads), req.num_gdn_linear_layers);
     }
 
     const std::uint64_t primary_cap = std::min(req.rx7800xt_available_kv_bytes, hw_.rx7800xt_safe_vram_bytes);
     const std::uint64_t primary_kv_room =
         (primary_cap > out.gdn_recurrent_state_bytes) ? (primary_cap - out.gdn_recurrent_state_bytes) : 0ULL;
     const double ret_ratio = sota_orch_detail::clamp_finite(req.retrieval_head_ratio, 0.05, 1.0, 0.25);
-    const std::uint64_t q8_bytes_per_tok_head = sota_orch_detail::sat_mul_u64(2ULL, req.head_dim);
+    const std::uint64_t q8_bytes_per_tok_head = sota_common::saturating_mul_u64(2ULL, req.head_dim);
     const std::uint64_t turbo3_bytes_per_tok_head =
         std::max<std::uint64_t>(16ULL, (q8_bytes_per_tok_head * 7ULL) / 16ULL);
     const std::uint64_t effective_kv_tokens =
         (out.use_snapkv_heavy_hitter && req.snapkv_target_budget_tokens > 0ULL)
             ? out.snapkv_retained_tokens
             : req.context_tokens;
-    const std::uint64_t tok_heads_layers = sota_orch_detail::sat_mul_u64(
-        sota_orch_detail::sat_mul_u64(effective_kv_tokens, req.kv_heads),
+    const std::uint64_t tok_heads_layers = sota_common::saturating_mul_u64(
+        sota_common::saturating_mul_u64(effective_kv_tokens, req.kv_heads),
         pure_gdn_layer ? 0u : req.num_attention_layers);
 
     const double ret_units_d = std::ceil(static_cast<double>(tok_heads_layers) * ret_ratio);
@@ -820,11 +799,10 @@ class SotaRuntimeOrchestrator {
         (!std::isfinite(ret_units_d) || ret_units_d >= static_cast<double>(tok_heads_layers))
             ? tok_heads_layers
             : static_cast<std::uint64_t>(std::max(0.0, ret_units_d));
-    const std::uint64_t streaming_units =
-        (tok_heads_layers > retrieval_units) ? (tok_heads_layers - retrieval_units) : 0ULL;
-    const std::uint64_t total_kv_need = sota_orch_detail::sat_add_u64(
-        sota_orch_detail::sat_mul_u64(retrieval_units, q8_bytes_per_tok_head),
-        sota_orch_detail::sat_mul_u64(streaming_units, turbo3_bytes_per_tok_head));
+    const std::uint64_t streaming_units = tok_heads_layers - retrieval_units;
+    const std::uint64_t total_kv_need = sota_common::saturating_add_u64(
+        sota_common::saturating_mul_u64(retrieval_units, q8_bytes_per_tok_head),
+        sota_common::saturating_mul_u64(streaming_units, turbo3_bytes_per_tok_head));
 
     out.rx7800xt_hot_kv_bytes = std::min(total_kv_need, primary_kv_room);
     std::uint64_t overflow = total_kv_need - out.rx7800xt_hot_kv_bytes;
@@ -854,20 +832,21 @@ class SotaRuntimeOrchestrator {
 
   SotaMoeVerifyDecision plan_moe_verify_stage(const SotaMoeVerifyRequest& req) const noexcept {
     SotaMoeVerifyDecision out;
-    if (req.request_fp8_dequant || !sota_orch_detail::is_strictly_zero_or_unset(kEnvSotaKvFp8Guard)) {
+    const EnvInvariants env = read_env_invariants(false, false);
+    if (req.request_fp8_dequant || !env.kv_fp8_ok) {
       out.invariants_ok = false;
       out.fp8_dequant_rejected = true;
       return out;
     }
     if (!any_active_ || !flags_.any_moe_verify_active()) return out;
-    if (!fast_env_invariants_ok(false, false)) { out.invariants_ok = false; return out; }
+    if (!env.all_ok()) { out.invariants_ok = false; return out; }
 
     const std::uint64_t mall_cap =
         std::min(req.mall_pin_budget_bytes, std::min(hw_.rx7800xt_mall_pin_cap_bytes, kSotaSafeMallPinCapBytes));
     const bool moe_mall_on = flags_.mallpin_spec_moe || flags_.infinity_cache_tiler;
     const std::uint64_t moe_want =
         (moe_mall_on && req.expert_weight_bytes > 0ULL)
-            ? sota_orch_detail::sat_mul_u64(req.unique_experts_touched, req.expert_weight_bytes)
+            ? sota_common::saturating_mul_u64(req.unique_experts_touched, req.expert_weight_bytes)
             : 0ULL;
     const auto mall_alloc = sota_orch_detail::arbitrate_mall_budget(
         mall_cap, moe_want,
@@ -884,7 +863,7 @@ class SotaRuntimeOrchestrator {
       const auto pinned = static_cast<std::uint32_t>(
           std::min<std::uint64_t>(mall_alloc.moe_budget_bytes / req.expert_weight_bytes, req.unique_experts_touched));
       out.mall_pinned_expert_count = pinned;
-      out.mall_pinned_bytes = sota_orch_detail::sat_mul_u64(pinned, req.expert_weight_bytes);
+      out.mall_pinned_bytes = sota_common::saturating_mul_u64(pinned, req.expert_weight_bytes);
       out.use_mallpin_moe = (pinned > 0u);
     }
     out.total_mall_allocated_bytes =
@@ -915,7 +894,7 @@ class SotaRuntimeOrchestrator {
   SotaSpeculativeDecision plan_speculative_stage(const SotaSpeculativeRequest& req) const noexcept {
     SotaSpeculativeDecision out;
     if (!any_active_ || !flags_.any_speculative_active()) return out;
-    if (!fast_env_invariants_ok(false, false)) { out.invariants_ok = false; return out; }
+    if (!read_env_invariants(false, false).all_ok()) { out.invariants_ok = false; return out; }
 
     const double entropy = sota_orch_detail::clamp_finite(req.token_entropy_nats, 0.0, 12.0, 1.0);
     const double accept = sota_orch_detail::clamp_finite(req.recent_acceptance_rate, 0.0, 1.0, 0.5);
@@ -1008,7 +987,7 @@ class SotaRuntimeOrchestrator {
     SotaHeteroDispatchDecision out;
     out.rx7800xt_work_units = req.total_work_units;
     if (!any_active_ || !flags_.any_hetero_dispatch_active()) return out;
-    if (!fast_env_invariants_ok(false, false)) { out.invariants_ok = false; return out; }
+    if (!read_env_invariants(false, false).all_ok()) { out.invariants_ok = false; return out; }
 
     if (flags_.thermal_sustain_gov) {
       out.rx7800xt_thermal_scale =
@@ -1023,30 +1002,21 @@ class SotaRuntimeOrchestrator {
 
     if (flags_.hetero_zerobubble && req.total_work_units > 0ULL) {
       const double rx_bw =
-          std::max(1.0, sota_orch_detail::clamp_finite(req.rx7800xt_bw_gbs, 1.0, 4096.0, 624.0)) *
-          out.rx7800xt_thermal_scale;
-      const double nv_bw =
-          hw_.has_rtx3060
-              ? (std::max(1.0, sota_orch_detail::clamp_finite(req.rtx3060_bw_gbs, 1.0, 4096.0, 360.0)) *
-                 out.rtx3060_thermal_scale)
-              : 0.0;
-      const double cpu_bw =
-          (req.total_work_units >= 16ULL)
-              ? std::max(1.0, sota_orch_detail::clamp_finite(req.zen5_bw_gbs, 1.0, 512.0, 75.0))
-              : 0.0;
+          sota_orch_detail::clamp_finite(req.rx7800xt_bw_gbs, 1.0, 4096.0, 624.0) * out.rx7800xt_thermal_scale;
+      const double nv_bw = hw_.has_rtx3060
+          ? (sota_orch_detail::clamp_finite(req.rtx3060_bw_gbs, 1.0, 4096.0, 360.0) * out.rtx3060_thermal_scale)
+          : 0.0;
+      const double cpu_bw = (req.total_work_units >= 16ULL)
+          ? sota_orch_detail::clamp_finite(req.zen5_bw_gbs, 1.0, 512.0, 75.0)
+          : 0.0;
       const double total_bw = rx_bw + nv_bw + cpu_bw;
 
-      auto scale_work_u64 = [](std::uint64_t total, double frac) noexcept -> std::uint64_t {
-        if (total == 0ULL || !std::isfinite(frac) || frac <= 0.0) return 0ULL;
-        if (frac >= 1.0) return total;
-        const double scaled = std::floor(static_cast<double>(total) * frac);
-        if (!std::isfinite(scaled) || scaled <= 0.0) return 0ULL;
-        return (scaled >= static_cast<double>(total)) ? total : static_cast<std::uint64_t>(scaled);
-      };
-      const std::uint64_t nv_units = (nv_bw > 0.0) ? scale_work_u64(req.total_work_units, nv_bw / total_bw) : 0ULL;
+      const std::uint64_t nv_units =
+          (nv_bw > 0.0) ? sota_orch_detail::scale_u64(req.total_work_units, nv_bw / total_bw) : 0ULL;
       const std::uint64_t rem_after_nv = req.total_work_units - nv_units;
-      const std::uint64_t cpu_units =
-          (cpu_bw > 0.0) ? std::min(rem_after_nv, scale_work_u64(req.total_work_units, cpu_bw / total_bw)) : 0ULL;
+      const std::uint64_t cpu_units = (cpu_bw > 0.0)
+          ? std::min(rem_after_nv, sota_orch_detail::scale_u64(req.total_work_units, cpu_bw / total_bw))
+          : 0ULL;
       out.rtx3060_work_units = nv_units;
       out.zen5_work_units = cpu_units;
       out.rx7800xt_work_units = rem_after_nv - cpu_units;
@@ -1086,12 +1056,21 @@ class SotaRuntimeOrchestrator {
   }
 
  private:
-  bool fast_env_invariants_ok(bool request_ssd_spill, bool request_gdn_quant_or_evict) const noexcept {
-    return !sota_common::runtime_invariants_violated() &&
-           sota_orch_detail::is_strictly_zero_or_unset(kEnvSotaKvFp8Guard) &&
-           sota_orch_detail::is_strictly_zero_or_unset(kEnvSotaHcQ8Guard) &&
-           sota_orch_detail::env_zero_ssd_ok(request_ssd_spill) &&
-           sota_orch_detail::env_gdn_linear_ok(request_gdn_quant_or_evict);
+  struct EnvInvariants {
+    bool kv_fp8_ok = true;
+    bool hc_q8_ok = true;
+    bool zero_ssd_ok = true;
+    bool gdn_linear_ok = true;
+    bool all_ok() const noexcept { return kv_fp8_ok && hc_q8_ok && zero_ssd_ok && gdn_linear_ok; }
+  };
+
+  static EnvInvariants read_env_invariants(bool request_ssd_spill, bool request_gdn_quant_or_evict) noexcept {
+    return {
+        sota_orch_detail::is_strictly_zero_or_unset(kEnvSotaKvFp8Guard),
+        sota_orch_detail::is_strictly_zero_or_unset(kEnvSotaHcQ8Guard),
+        sota_orch_detail::env_zero_ssd_ok(request_ssd_spill),
+        sota_orch_detail::env_gdn_linear_ok(request_gdn_quant_or_evict),
+    };
   }
 
   SotaHardwareProfile hw_;

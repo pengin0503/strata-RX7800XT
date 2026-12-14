@@ -200,8 +200,10 @@ bool FileExpertSource::pin_cache_complement(
                     const size_t i = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
                     if (offsets[i] == kNoComplement) continue;
                     const uint64_t b = layer_blob_bytes_[(size_t) pr.first];
+                    if (b == 0u) continue;
                     const double hit_prob = std::max(inv_n, 1.0 - static_cast<double>(r_idx) * inv_n);
-                    const double miss_latency_us = std::max(1.0, static_cast<double>(b) / 24000.0);
+                    // Include 8.0 us fixed PCIe dispatch overhead so latency/byte utility does not cancel `b`.
+                    const double miss_latency_us = 8.0 + static_cast<double>(b) / 24000.0;
                     candidates.push_back(ExpertPlacementCandidate{pr.first, pr.second, hit_prob, miss_latency_us, b});
                 }
                 const auto ordered = plan_learned_expert_placement(candidates, n_layers_, /*per_layer_floor=*/1, comp_cap);
@@ -574,6 +576,43 @@ bool FileExpertSource::pin_cache_complement(
                     const char* v = std::getenv("STRATA_PARTIAL_PIN_GIB");
                     return (uint64_t) ((v != nullptr && std::atof(v) > 0 ? std::atof(v) : 24.0) * 1073741824.0);
                 }();
+                auto trim_to_expert_boundary = [&](uint64_t limit) -> uint64_t {
+                    if (limit >= bytes) return limit;
+                    for (size_t i = 0; i < offsets.size(); ++i) {
+                        if (offsets[i] == kNoComplement) continue;
+                        const uint64_t b = layer_blob_bytes_[i / (size_t) n_expert_];
+                        if (offsets[i] < limit && offsets[i] + b > limit) return offsets[i];
+                    }
+                    return limit;
+                };
+                auto register_prefix = [&](uint64_t start, uint64_t min_want, const char** stop_reason) {
+                    constexpr uint64_t kRegStep = 2ull << 30;
+                    bool reg_ok = false;
+                    for (uint64_t want = start; want >= min_want && want > 0; want = want > kRegStep ? want - kRegStep : 0) {
+                        const uint64_t cw = trim_to_expert_boundary(want);
+                        if (cw == 0) break;
+                        if (cudaHostRegister(arena, (size_t) cw, cudaHostRegisterMapped | cudaHostRegisterPortable) ==
+                            cudaSuccess) {
+                            void* alias = nullptr;
+                            if (cudaHostGetDevicePointer(&alias, arena, 0) == cudaSuccess && alias != nullptr) {
+                                device = (const uint8_t*) alias;
+                                partial_pin = cw;
+                                reg_ok = true;
+                                if (cw < start && stop_reason != nullptr && *stop_reason == nullptr)
+                                    *stop_reason = "the driver capped the page-locked prefix";
+                                break;
+                            }
+                            (void) cudaGetLastError();
+                            (void) cudaHostUnregister(arena);
+                            if (stop_reason != nullptr && *stop_reason == nullptr) *stop_reason = "no device alias";
+                            break;
+                        }
+                        (void) cudaGetLastError();
+                        if (want <= kRegStep) break;
+                    }
+                    if (!reg_ok && stop_reason != nullptr && *stop_reason == nullptr)
+                        *stop_reason = "the driver refused to page-lock it";
+                };
                 if (paced) {
                     // #1250: the pages are taken in 1 GiB steps by ordinary page faults (which reclaim file cache as
                     // they need to), each only while the RAM available (the cgroup's room included) stays above the
@@ -623,45 +662,8 @@ bool FileExpertSource::pin_cache_complement(
                         }
                         got += step;
                     }
-                    // cut at an expert boundary: a blob that runs past the registered range would be refused by a
-                    // cudaMemcpyAsync as not page-locked
-                    uint64_t w = got;
-                    for (size_t i = 0; i < offsets.size() && w < bytes; ++i) {
-                        if (offsets[i] == kNoComplement) continue;
-                        const uint64_t b = layer_blob_bytes_[i / (size_t) n_expert_];
-                        if (offsets[i] < got && offsets[i] + b > got) { w = offsets[i]; break; }
-                    }
-                    if (w > 0) {
-                        const uint64_t reg_step = 2ull << 30;
-                        bool reg_ok = false;
-                        for (uint64_t want = w; want > 0; want = want > reg_step ? want - reg_step : 0) {
-                            uint64_t cw = want;
-                            for (size_t i = 0; i < offsets.size() && cw < bytes; ++i) {
-                                if (offsets[i] == kNoComplement) continue;
-                                const uint64_t b = layer_blob_bytes_[i / (size_t) n_expert_];
-                                if (offsets[i] < want && offsets[i] + b > want) { cw = offsets[i]; break; }
-                            }
-                            if (cw == 0) break;
-                            if (cudaHostRegister(arena, (size_t) cw, cudaHostRegisterMapped | cudaHostRegisterPortable) ==
-                                cudaSuccess) {
-                                void* alias = nullptr;
-                                if (cudaHostGetDevicePointer(&alias, arena, 0) == cudaSuccess && alias != nullptr) {
-                                    device = (const uint8_t*) alias;
-                                    partial_pin = cw;
-                                    reg_ok = true;
-                                    if (cw < w && stop == nullptr) stop = "the driver capped the page-locked prefix";
-                                    break;
-                                }
-                                (void) cudaGetLastError();
-                                (void) cudaHostUnregister(arena);
-                                if (stop == nullptr) stop = "no device alias";
-                                break;
-                            }
-                            (void) cudaGetLastError();
-                            if (want <= reg_step) break;
-                        }
-                        if (!reg_ok && stop == nullptr) stop = "the driver refused to page-lock it";
-                    }
+                    const uint64_t w = trim_to_expert_boundary(got);
+                    if (w > 0) register_prefix(w, 1ull, &stop);
                     lock_off = partial_pin;
                     char msg[240];
                     if (stop != nullptr)
@@ -678,32 +680,7 @@ bool FileExpertSource::pin_cache_complement(
                     if (numa.place) numa.report((const uint8_t*) arena, got, partial_pin, bytes, stop);
 #endif
                 } else if (budget_bytes > 0 && partial_on) {
-                    const uint64_t step = 2ull << 30;
-                    for (uint64_t want = std::min(bytes, pin_cap); want >= step; want = want > step ? want - step : 0) {
-                        // cut at an expert boundary: a blob that started inside the registered range and ran past it
-                        // would be taken as page-locked by a cudaMemcpyAsync and refused ("adaptive refill failed")
-                        uint64_t w = want;
-                        for (size_t i = 0; i < offsets.size(); ++i) {
-                            if (offsets[i] == kNoComplement) continue;
-                            const uint64_t b = layer_blob_bytes_[i / (size_t) n_expert_];
-                            if (offsets[i] < want && offsets[i] + b > want) { w = offsets[i]; break; }
-                        }
-                        if (w == 0) break;
-                        if (cudaHostRegister(arena, (size_t) w, cudaHostRegisterMapped | cudaHostRegisterPortable) ==
-                            cudaSuccess) {
-                            void* alias = nullptr;
-                            if (cudaHostGetDevicePointer(&alias, arena, 0) == cudaSuccess && alias != nullptr) {
-                                device = (const uint8_t*) alias;
-                                partial_pin = w;
-                            } else {
-                                (void) cudaGetLastError();
-                                (void) cudaHostUnregister(arena);
-                            }
-                            break;
-                        }
-                        (void) cudaGetLastError();
-                        if (want <= step) break;
-                    }
+                    register_prefix(std::min(bytes, pin_cap), 2ull << 30, nullptr);
                     char msg[160];
                     std::snprintf(msg, sizeof msg, "%.2f GiB of it registered for the GPU (the hottest)",
                                   (double) partial_pin / 1073741824.0);
@@ -901,18 +878,19 @@ bool FileExpertSource::pin_cache_complement(
                  (double) resident_bytes() / 1073741824.0, (double) pinned_bytes() / 1073741824.0,
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - pin_t0).count(),
                  note.empty() ? "" : "; ", note.c_str());
+    const int64_t kept_lent = lend ? n_slots - keep_from : budget_lent;
     const int64_t lendable_all = lend ? n_slots - lend_from_slot : budget_lendable;   // 0: no lend region at all
     if (lendable_all > 0)
         std::fprintf(stderr, "FileExpertSource: %lld of the prompt path's %lld lendable slots keep their experts in RAM "
-                             "too%s\n", (long long) (lend ? n_slots - keep_from : budget_lent), (long long) lendable_all,
-                     (lend ? n_slots - keep_from : budget_lent) < lendable_all
+                             "too%s\n", (long long) kept_lent, (long long) lendable_all,
+                     kept_lent < lendable_all
                          ? " (the others are read from the file when lent: not enough RAM for them)" : "");
-    if (lendable_all > 0 && (lend ? n_slots - keep_from : budget_lent) < lendable_all) {
+    if (lendable_all > 0 && kept_lent < lendable_all) {
         // #1389: below full coverage the uncovered experts are read from the pack during a long prompt (a 74K prompt
         // routes through nearly all experts, so the misses repeat). The reporter measured 18% uncovered = -26% prompt
         // speed on a gfx1100; short prompts barely touch them. A warning, not a refusal.
         const long long lendable = (long long) lendable_all;
-        const long long missing = lendable - (long long) (lend ? n_slots - keep_from : budget_lent);
+        const long long missing = lendable - (long long) kept_lent;
         std::fprintf(stderr, "FileExpertSource: WARNING: %lld of %lld lendable slots (%.0f%%) will read their experts from the pack "
                              "during a long prompt; expect a slower prompt read on 50K+ token prompts (one measurement: 18%% uncovered "
                              "cost 26%%). %s and restart; the line above should read N of N.\n", missing, lendable,

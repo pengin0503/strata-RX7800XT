@@ -17,6 +17,78 @@
 
 namespace strata::inkling2::hip {
 
+// ---- Dynamic environment flag helpers (zero static caching) ----
+inline bool env_is_set(const char* name) noexcept {
+    return std::getenv(name) != nullptr;
+}
+inline bool env_eq1(const char* name) noexcept {
+    const char* e = std::getenv(name);
+    return e != nullptr && e[0] == '1';
+}
+inline bool env_eq0(const char* name) noexcept {
+    const char* e = std::getenv(name);
+    return e != nullptr && e[0] == '0';
+}
+inline bool env_bool(const char* name, bool def) noexcept {
+    const char* e = std::getenv(name);
+    return (e && *e) ? (e[0] != '0') : def;
+}
+inline int env_int(const char* name, int def) noexcept {
+    const char* e = std::getenv(name);
+    return (e && *e) ? std::atoi(e) : def;
+}
+inline double env_double(const char* name, double def) noexcept {
+    const char* e = std::getenv(name);
+    return (e && *e) ? std::atof(e) : def;
+}
+
+// ---- Shared Wave32 sub-warp & argmax reductions (KLD=0 exact shuffle order) ----
+__device__ __forceinline__ float wave4_max(float v) {
+    v = fmaxf(v, __shfl_xor(v, 1, 32));
+    v = fmaxf(v, __shfl_xor(v, 2, 32));
+    return v;
+}
+__device__ __forceinline__ float wave4_sum(float v) {
+    v += __shfl_xor(v, 1, 32);
+    v += __shfl_xor(v, 2, 32);
+    return v;
+}
+__device__ __forceinline__ float wave16_max(float v) {
+    v = fmaxf(v, __shfl_xor(v, 1, 32));
+    v = fmaxf(v, __shfl_xor(v, 2, 32));
+    v = fmaxf(v, __shfl_xor(v, 4, 32));
+    v = fmaxf(v, __shfl_xor(v, 8, 32));
+    return v;
+}
+__device__ __forceinline__ float wave16_max_desc(float v) {
+    v = fmaxf(v, __shfl_xor(v, 8, 32));
+    v = fmaxf(v, __shfl_xor(v, 4, 32));
+    v = fmaxf(v, __shfl_xor(v, 2, 32));
+    v = fmaxf(v, __shfl_xor(v, 1, 32));
+    return v;
+}
+__device__ __forceinline__ float wave16_sum_desc(float v) {
+    v += __shfl_xor(v, 8, 32);
+    v += __shfl_xor(v, 4, 32);
+    v += __shfl_xor(v, 2, 32);
+    v += __shfl_xor(v, 1, 32);
+    return v;
+}
+__device__ __forceinline__ float wave16_even_max(float v) {
+    v = fmaxf(v, __shfl_xor(v, 2, 32));
+    v = fmaxf(v, __shfl_xor(v, 4, 32));
+    v = fmaxf(v, __shfl_xor(v, 8, 32));
+    return v;
+}
+__device__ __forceinline__ void wave32_argmax(float& bv, int32_t& bi) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor(bv, off, 32);
+        const int32_t oi = __shfl_xor(bi, off, 32);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+}
+
 // Wire code_ids matching strata::quant::sk::SkCode
 constexpr int CODE_S1_25 = 0;
 constexpr int CODE_S1_5  = 1;
@@ -584,28 +656,6 @@ __host__ __device__ constexpr int sk_sb_bytes(int code) noexcept {
         case CODE_S6_K:  return 198;
         case CODE_S8_K:  return 262;
         default:         return 0;
-    }
-}
-
-__device__ __forceinline__ float sk_half_offset(int code) {
-    switch (code) {
-        case CODE_S2_K: return 1.5f;
-        case CODE_S3_K: return 3.5f;
-        case CODE_S4_K: return 7.5f;
-        case CODE_S5_K: return 15.5f;
-        case CODE_S6_K: return 31.5f;
-        default:        return 0.0f;
-    }
-}
-
-__device__ __forceinline__ int sk_i8_bias(int code) {
-    switch (code) {
-        case CODE_S2_K: return 3;
-        case CODE_S3_K: return 7;
-        case CODE_S4_K: return 15;
-        case CODE_S5_K: return 31;
-        case CODE_S6_K: return 63;
-        default:        return 0;
     }
 }
 
@@ -3225,45 +3275,6 @@ __global__ void __launch_bounds__(128) k_f32_wmma_f16(
 #else
     (void)W; (void)X; (void)bias; (void)Y; (void)M; (void)N; (void)K;
 #endif
-}
-
-// Q8_ROW linear: Inkling-2-Mini Q8_ROW wire layout is [rows] float32 scales FIRST, followed by [rows, cols] int8_t weights!
-template <int MT>
-__global__ void __launch_bounds__(256) k_q8row_gemv(
-    const int8_t* __restrict__ W,
-    const float* __restrict__ row_scales,
-    const float* __restrict__ X,
-    float* __restrict__ Y,
-    int M, int N, int K) {
-    const int wave = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int row = blockIdx.x * 8 + wave;
-    if (row >= N) return;
-    const int8_t* wr = W + static_cast<size_t>(row) * K;
-    const float sc = row_scales[row];
-    float acc[MT];
-#pragma unroll
-    for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
-
-    for (int k = lane * 4; k < K; k += 128) {
-        const uint32_t w4 = *reinterpret_cast<const uint32_t*>(wr + k);
-        const float f0 = static_cast<float>(static_cast<int8_t>(w4 & 0xFFu));
-        const float f1 = static_cast<float>(static_cast<int8_t>((w4 >> 8) & 0xFFu));
-        const float f2 = static_cast<float>(static_cast<int8_t>((w4 >> 16) & 0xFFu));
-        const float f3 = static_cast<float>(static_cast<int8_t>((w4 >> 24) & 0xFFu));
-#pragma unroll
-        for (int m = 0; m < MT; ++m) {
-            if (m < M) {
-                const float4 xv = *reinterpret_cast<const float4*>(X + static_cast<size_t>(m) * K + k);
-                acc[m] = fmaf(f0, xv.x, fmaf(f1, xv.y, fmaf(f2, xv.z, fmaf(f3, xv.w, acc[m]))));
-            }
-        }
-    }
-#pragma unroll
-    for (int m = 0; m < MT; ++m) {
-        const float sum = wave32_sum(acc[m]) * sc;
-        if (lane == 0 && m < M) Y[static_cast<size_t>(m) * N + row] = sum;
-    }
 }
 
 // Fused interleaved Gate+Up -> SITU(4.0, 25.0) activation (FP32 -> FP16 for w2 input)
@@ -6346,8 +6357,7 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ_wmma_sk_i8(
                 float am = 0.0f;
 #pragma unroll
                 for (int i = 0; i < 16; ++i) am = fmaxf(am, fabsf(xf[i]));
-                am = fmaxf(am, __shfl_xor(am, 1, 32));
-                am = fmaxf(am, __shfl_xor(am, 2, 32));
+                am = wave4_max(am);
                 const float d = am * (1.0f / 127.0f);
                 const float inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
                 int4 p4;
@@ -6528,8 +6538,7 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w2_wmma_sk_i8(
                 float am = 0.0f;
 #pragma unroll
                 for (int i = 0; i < 16; ++i) am = fmaxf(am, fabsf(xf[i]));
-                am = fmaxf(am, __shfl_xor(am, 1, 32));
-                am = fmaxf(am, __shfl_xor(am, 2, 32));
+                am = wave4_max(am);
                 const float d = am * (1.0f / 127.0f);
                 const float inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
                 int4 p4;
@@ -7015,10 +7024,7 @@ __global__ void __launch_bounds__(256) k_quant_f32_to_q8_64(
     if (blk >= n_blks64) return;
     const float4 v = *reinterpret_cast<const float4*>(src + static_cast<size_t>(blk) * 64 + sub * 4);
     float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-    am = fmaxf(am, __shfl_xor(am, 1, 32));
-    am = fmaxf(am, __shfl_xor(am, 2, 32));
-    am = fmaxf(am, __shfl_xor(am, 4, 32));
-    am = fmaxf(am, __shfl_xor(am, 8, 32));
+    am = wave16_max(am);
     const float inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
     *reinterpret_cast<int32_t*>(dst_q + static_cast<size_t>(blk) * 64 + sub * 4) =
         pack4_i8(clamp_i8(v.x * inv), clamp_i8(v.y * inv), clamp_i8(v.z * inv), clamp_i8(v.w * inv));
@@ -7038,10 +7044,7 @@ __global__ void __launch_bounds__(256) k_quant_f16_to_q8_64(
     h2_unpack(u.x, f0, f1);
     h2_unpack(u.y, f2, f3);
     float am = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
-    am = fmaxf(am, __shfl_xor(am, 1, 32));
-    am = fmaxf(am, __shfl_xor(am, 2, 32));
-    am = fmaxf(am, __shfl_xor(am, 4, 32));
-    am = fmaxf(am, __shfl_xor(am, 8, 32));
+    am = wave16_max(am);
     const float inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
     *reinterpret_cast<int32_t*>(dst_q + static_cast<size_t>(blk) * 64 + sub * 4) =
         pack4_i8(clamp_i8(f0 * inv), clamp_i8(f1 * inv), clamp_i8(f2 * inv), clamp_i8(f3 * inv));
@@ -7058,8 +7061,7 @@ __global__ void __launch_bounds__(256) k_quant_f32_to_q8_16(
     if (blk >= n_blks16) return;
     const float4 v = *reinterpret_cast<const float4*>(src + static_cast<size_t>(blk) * 16 + sub * 4);
     float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-    am = fmaxf(am, __shfl_xor(am, 1, 32));
-    am = fmaxf(am, __shfl_xor(am, 2, 32));
+    am = wave4_max(am);
     const float inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
     *reinterpret_cast<int32_t*>(dst_q + static_cast<size_t>(blk) * 16 + sub * 4) =
         pack4_i8(clamp_i8(v.x * inv), clamp_i8(v.y * inv), clamp_i8(v.z * inv), clamp_i8(v.w * inv));
@@ -7079,8 +7081,7 @@ __global__ void __launch_bounds__(256) k_quant_f16_to_q8_16(
     h2_unpack(u.x, f0, f1);
     h2_unpack(u.y, f2, f3);
     float am = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
-    am = fmaxf(am, __shfl_xor(am, 1, 32));
-    am = fmaxf(am, __shfl_xor(am, 2, 32));
+    am = wave4_max(am);
     const float inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
     *reinterpret_cast<int32_t*>(dst_q + static_cast<size_t>(blk) * 16 + sub * 4) =
         pack4_i8(clamp_i8(f0 * inv), clamp_i8(f1 * inv), clamp_i8(f2 * inv), clamp_i8(f3 * inv));
@@ -8787,7 +8788,7 @@ inline void launch_bf16_linear(
     }
     if (gen == strata::hip_uma::AmdGen::Rdna2 || gen == strata::hip_uma::AmdGen::Unknown) {
         // 64 x 64 tiles (same sums, bit-identical to the small-tile kernel); STRATA_HIP_RDNA2_GEMM=0 keeps the old kernel
-        static const bool big_tile_off = (std::getenv("STRATA_HIP_RDNA2_GEMM") != nullptr && std::getenv("STRATA_HIP_RDNA2_GEMM")[0] == '0');
+        const bool big_tile_off = env_eq0("STRATA_HIP_RDNA2_GEMM");
         if (!big_tile_off && M >= 32 && N >= 64 && (K & 31) == 0 && ((reinterpret_cast<uintptr_t>(W) | reinterpret_cast<uintptr_t>(X)) & 15u) == 0) {
             const dim3 grid((N + 63) / 64, (M + 63) / 64);
             k_bf16_fdot2_tiled64<<<grid, 256, 0, st>>>(W, X, bias, Y, M, N, K);
@@ -8820,8 +8821,7 @@ inline void launch_bf16_linear(
 // per-row kernels: teacher-forced KL against them on the RX 6700 XT, SQ-10: 0.0006 (2047 tokens, floor 0.0002), 0.0004 and 0.0022 (327 and 263 tokens), for +3% prefill at 4K (rel0223/amd-rdna32/RESULTS.md);
 // so by default, and below B = 96, the per-row kernels that stream the weights once per 8 tokens run.
 inline bool rdna2_moe_tiles(int B) {
-    static const bool on = (std::getenv("STRATA_HIP_RDNA2_MOE") != nullptr && std::getenv("STRATA_HIP_RDNA2_MOE")[0] == '1');
-    return on && B >= 96;
+    return B >= 96 && env_eq1("STRATA_HIP_RDNA2_MOE");
 }
 inline void launch_moe_w13_rdna2(const GpuExpertDesc* exps, const int32_t* off, const int32_t* btk, const half_t* x, half_t* act,
                                  int B, int D, int inter, int n_experts, float beta, float lb, hipStream_t st) {
@@ -8978,18 +8978,6 @@ inline void launch_f32_linear(
     }
     const dim3 grid((N + 7) / 8, (M + 3) / 4);
     k_f32_gemv_2d<<<grid, 256, 0, st>>>(W, X, bias, Y, M, N, K);
-}
-
-inline void launch_q8row_linear(
-    const int8_t* W, const float* row_scales, const float* X, float* Y,
-    int M, int N, int K, hipStream_t st) {
-    for (int m0 = 0; m0 < M; m0 += 4) {
-        const int bm = (M - m0) < 4 ? (M - m0) : 4;
-        const dim3 grid((N + 7) / 8);
-        if (bm == 1)      k_q8row_gemv<1><<<grid, 256, 0, st>>>(W, row_scales, X + static_cast<size_t>(m0) * K, Y + static_cast<size_t>(m0) * N, bm, N, K);
-        else if (bm == 2) k_q8row_gemv<2><<<grid, 256, 0, st>>>(W, row_scales, X + static_cast<size_t>(m0) * K, Y + static_cast<size_t>(m0) * N, bm, N, K);
-        else              k_q8row_gemv<4><<<grid, 256, 0, st>>>(W, row_scales, X + static_cast<size_t>(m0) * K, Y + static_cast<size_t>(m0) * N, bm, N, K);
-    }
 }
 
 // =================================================================================================

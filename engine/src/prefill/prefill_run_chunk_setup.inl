@@ -141,9 +141,10 @@
         // during setup), kick the pinned H2D DMA on m.ple_copy BEFORE layer 0 without blocking m.cs; then ple_land()
         // at layer 1 only waits on m.ple_copied[ple_buf] right before run_ple_block and launches the next gather.
         auto ple_start_upload = [&](bool wait_gather) -> bool {
-            if (!ple_pending || ple_uploaded) return true;
+            if (!ple_on || ple_uploaded) return true;
             const bool can_side_now = m.ple_copy != nullptr && m.ple_raw_free != nullptr &&
-                                      m.ple_pageable[ple_buf].empty() && (ple_copy_generic || ple_compact_on());
+                                      m.ple_pageable[ple_buf].empty() &&
+                                      (ple_copy_generic || (ple_compact_on() && m.ple_raw_dev != nullptr));
             if (!wait_gather) {
                 if (!can_side_now || !ple_next.valid() ||
                     ple_next.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
@@ -180,9 +181,9 @@
         // the chunk's rows onto the device just before layer 1 reads them, and the next chunk's gather started
         auto ple_land = [&]() -> bool {
             if (!ple_pending) return true;
-            ple_pending = false;
             const auto tp = Clock::now();
             if (!ple_start_upload(true)) return false;
+            ple_pending = false;
             if (ple_used_side && cudaStreamWaitEvent(m.cs, m.ple_copied[ple_buf], 0) != cudaSuccess) {
                 err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
                 return false;

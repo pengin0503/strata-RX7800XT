@@ -430,12 +430,23 @@ ROLE_PATTERNS = [
 ]
 
 
+_SMALL_TENSOR_RE = re.compile(
+    r"(norm\.weight|_norm\.weight|ssm_a|ssm_dt\.bias|ffn_gate_inp\.weight|ffn_gate_inp_shexp\.weight|"
+    r"ssm_alpha\.weight|ssm_beta\.weight|ssm_conv1d\.weight|ple_conv1d\.weight|hc_(attn|ffn)_inject\.weight)$"
+)
+_EXPERT_TENSOR_RE = re.compile(r"blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$")
+_LINK_NEXT_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
+_DRAFTER_NAME_RE = re.compile(r"mtp|draft", re.I)
+_BLK_NUM_RE = re.compile(r"blk\.(\d+)\.")
+_SLUG_RE = re.compile(r"[^a-z0-9.]+")
+_HF_RESOLVE_RE = re.compile(r"https?://[^/]+/(.+?)/resolve/")
+
+
 def tensor_role(name: str, shape: list[int]) -> str:
     for role, pat in ROLE_PATTERNS:
         if pat.search(name):
             return role
-    if len(shape) == 1 or re.search(r"(norm\.weight|_norm\.weight|ssm_a|ssm_dt\.bias|ffn_gate_inp\.weight|ffn_gate_inp_shexp\.weight|"
-                                    r"ssm_alpha\.weight|ssm_beta\.weight|ssm_conv1d\.weight|ple_conv1d\.weight|hc_(attn|ffn)_inject\.weight)$", name):
+    if len(shape) == 1 or _SMALL_TENSOR_RE.search(name):
         return "small"
     return "dense"
 
@@ -445,13 +456,15 @@ def analyse_quants(tensors: list[tuple[str, list[int], int]], g: Geometry | None
     by_type: dict[str, int] = {}
     roles: dict[str, dict[str, int]] = {}
     per_layer: dict[int, dict[str, int]] = {}
+    tensor_roles: list[tuple[str, int, str]] = []
     for name, shape, ty in tensors:
         tn = type_name(ty)
         by_type[tn] = by_type.get(tn, 0) + 1
         role = tensor_role(name, shape)
+        tensor_roles.append((name, ty, role))
         roles.setdefault(role, {})
         roles[role][tn] = roles[role].get(tn, 0) + 1
-        m = re.match(r"blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$", name)
+        m = _EXPERT_TENSOR_RE.match(name)
         if m:
             per_layer.setdefault(int(m.group(1)), {})[m.group(2)] = ty
     backends = ["cuda", "hip", "sycl", "metal"]
@@ -480,8 +493,7 @@ def analyse_quants(tensors: list[tuple[str, list[int], int]], g: Geometry | None
         L = BACKEND_LISTS[be]
         bad: list[dict] = []
         qwen35 = family == "qwen35moe"
-        for name, shape, ty in tensors:
-            role = tensor_role(name, shape)
+        for name, ty, role in tensor_roles:
             why = None
             if role == "small":
                 # qwen35moe (q36_engine.cu upload_f32): F32, BF16, F16 or Q8_0.  Flash-Next dequantizes small tensors with the generic
@@ -674,8 +686,15 @@ def _reject_non_finite_json(token: str):
     raise ValueError("non-finite JSON constant: %s" % token)
 
 
-def hf_list(repo: str, rev: str, subdir: str = "") -> list[dict]:
+def _hf_endpoint() -> str:
     base = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
+    if urllib.parse.urlparse(base).scheme not in ("http", "https"):
+        raise ValueError("HF_ENDPOINT must use http or https scheme: %r" % (base,))
+    return base
+
+
+def hf_list(repo: str, rev: str, subdir: str = "") -> list[dict]:
+    base = _hf_endpoint()
     url = "%s/api/models/%s/tree/%s/%s?recursive=true" % (base, repo, urllib.parse.quote(rev, safe=""), urllib.parse.quote(subdir.strip("/")))
     out: list[dict] = []
     max_pages = 200
@@ -692,7 +711,7 @@ def hf_list(repo: str, rev: str, subdir: str = "") -> list[dict]:
         if not isinstance(page, list):
             raise ValueError("HF tree response is not a JSON list")
         out.extend(e for e in page if isinstance(e, dict))
-        m = re.search(r'<([^>]+)>;\s*rel="next"', link)
+        m = _LINK_NEXT_RE.search(link)
         if m:
             next_url = urllib.parse.urljoin(url, m.group(1))
             if urllib.parse.urlparse(next_url).scheme not in ("http", "https"):
@@ -704,8 +723,8 @@ def hf_list(repo: str, rev: str, subdir: str = "") -> list[dict]:
 
 
 def read_hf_entry(repo: str, rev: str, e: dict) -> FileInfo:
-    base = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
-    url = "%s/%s/resolve/%s/%s" % (base, repo, rev, urllib.parse.quote(e["path"]))
+    base = _hf_endpoint()
+    url = "%s/%s/resolve/%s/%s" % (base, repo, urllib.parse.quote(rev, safe=""), urllib.parse.quote(e["path"]))
     h = QF.Header(e["path"], QF.RangeFile(url), int(e["size"]))
     oid = (e.get("lfs") or {}).get("oid")
     return FileInfo("%s:%s" % (repo, e["path"]), e["path"], int(e["size"]), h, oid, "Hugging Face LFS metadata" if oid else None, url)
@@ -750,7 +769,7 @@ def mtp_report(md: dict, arch: str | None, names: set[str], siblings: list[str])
     p = (arch or "") + "."
     n = md.get(p + "nextn_predict_layers")
     in_file = bool(n) or any(".nextn." in x for x in names)
-    sep = [s for s in siblings if re.search(r"mtp|draft", s, re.I)]
+    sep = [s for s in siblings if _DRAFTER_NAME_RE.search(s)]
     return {"in_file_layers": int(n) if isinstance(n, int) and not isinstance(n, bool) else 0, "nextn_tensors": sorted(x for x in names if ".nextn." in x)[:8],
             "in_file": in_file, "separate_drafter_files": sep}
 
@@ -775,7 +794,7 @@ def is_drafter(files: list[FileInfo]) -> bool:
 def drafter_report(files: list[FileInfo]) -> dict:
     md = files[0].md
     names = [t.name for f in files for t in f.tensors]
-    blks = sorted({int(m.group(1)) for n in names for m in [re.match(r"blk\.(\d+)\.", n)] if m})
+    blks = sorted({int(m.group(1)) for n in names for m in [_BLK_NUM_RE.match(n)] if m})
     types: dict[str, int] = {}
     for f in files:
         for t in f.tensors:
@@ -948,7 +967,7 @@ def verdict(rep: dict, arch: str | None) -> dict:
     ct = rep["chat_template"]
     if not ct.get("present"):
         warnings.append("no chat template in the file")
-    elif ct["tool_call_format"] in ("other",):
+    elif ct["tool_call_format"] == "other":
         warnings.append("the chat template documents tool calls in a form no parser handles (tool_call_format: other)")
     elif ct["tool_call_format"] == "json":
         notes.append("tool calls are the JSON form: the server's JSON parser is used (serve/frontend.py parser_for_template)")
@@ -991,7 +1010,7 @@ def verdict(rep: dict, arch: str | None) -> dict:
 
 # ====================================================================================================== the draft entry
 def slug(s: str) -> str:
-    return re.sub(r"[^a-z0-9.]+", "-", s.lower()).strip("-")
+    return _SLUG_RE.sub("-", s.lower()).strip("-")
 
 
 def draft_entry(rep: dict, files: list[FileInfo], arch: str | None) -> tuple[dict, dict]:
@@ -1009,7 +1028,7 @@ def draft_entry(rep: dict, files: list[FileInfo], arch: str | None) -> tuple[dic
     sha = {f["name"]: [f["size"], f["sha256"]] for f in rep["files"]}
     hf_repo = None
     if files[0].url:
-        m = re.match(r"https?://[^/]+/(.+?)/resolve/", files[0].url)
+        m = _HF_RESOLVE_RE.match(files[0].url)
         hf_repo = m.group(1) if m else None
     entry = {
         "_status": "DRAFT: made from GGUF headers by tools/qwen4_intake.py; not wired into setup.py; every value to be checked by a person",
@@ -1089,18 +1108,18 @@ def run(infos: list[FileInfo], build_tokenizer: bool = True) -> dict:
     for f in infos:
         (projectors if _arch_of(f.md) == "clip" else models).append(f)
     names = [f.name for f in infos]
+    proj_reports = [projector_report(p) for p in projectors]
     reps = []
     for s in group_sets(models):
         if is_drafter(s):
             reps.append(drafter_report(s))
             continue
-        pr = [projector_report(p) for p in projectors]
-        reps.append(analyse_set(s, siblings=names, build_tokenizer=build_tokenizer, projectors=pr))
+        reps.append(analyse_set(s, siblings=names, build_tokenizer=build_tokenizer, projectors=proj_reports))
     if not models:
-        reps = [{"architecture": "clip", "projectors": [projector_report(p) for p in projectors],
+        reps = [{"architecture": "clip", "projectors": proj_reports,
                  "verdict": {"case": "-", "reading": "picture readers only: no model in this input", "blockers": [], "warnings": [], "notes": []}}]
     return {"tool": "tools/qwen4_intake.py", "tool_version": TOOL_VERSION, "generated": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "sets": reps, "picture_readers": [projector_report(p) for p in projectors]}
+            "sets": reps, "picture_readers": proj_reports}
 
 
 def render(report: dict) -> str:

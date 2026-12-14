@@ -27,7 +27,7 @@ __device__ __forceinline__ float row_dot64(const uint8_t* row, const block_q8_1*
     }
     s = warp_sum(s);
     if ((lane & 31) == 0) s_w64[row_slot][lane >> 5] = s;
-    rowdot_sync_lds();
+    iq_sync_lds();
     return s_w64[row_slot][0] + s_w64[row_slot][1];
 }
 template<int TY>
@@ -98,7 +98,7 @@ __global__ void STRATA_AMD_EXP_BOUNDS native_gu_amd_kernel(const unsigned long l
         for (int e = e0; e < e1; ++e) {
             const float v = row_dot64<TG>(wr, xq + (size_t) ent_tok[e] * xb, nb, lane, s_w64, rslot, valid);
             if (valid && lane == 0) put(row, e, v);
-            rowdot_sync_lds();
+            iq_sync_lds();
         }
     } else if constexpr (MODE == 4) {
         const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -149,7 +149,7 @@ __global__ void STRATA_AMD_EXP_BOUNDS native_down_amd_kernel(const unsigned long
         for (int e = e0; e < e1; ++e) {
             const float v = row_dot64<TD>(wr, hq + (size_t) e * hb, nb, lane, s_w64, rslot, valid);
             if (valid && lane == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = v;
-            rowdot_sync_lds();
+            iq_sync_lds();
         }
     } else if constexpr (MODE == 4) {
         const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -387,11 +387,19 @@ constexpr int LDS_NT = 4;     // entries whose activations sit in LDS at once
      defined(__gfx1150__) || defined(__gfx1151__))
 // RX 7800 XT (gfx1101): 2 blocks/CU (16 Wave32s/CU -> <= 96 VGPRs/thread) balances LDS occupancy and spill-free regs.
 #define STRATA_LDS_LAUNCH_BOUNDS __launch_bounds__(256, 2)
-#define STRATA_LDS_OCC_BARRIER 1
 #else
 #define STRATA_LDS_LAUNCH_BOUNDS __launch_bounds__(256)
-#define STRATA_LDS_OCC_BARRIER 0
 #endif
+
+template<typename Fn>
+__device__ __forceinline__ void dispatch_ntc4(int cn, Fn&& fn) {
+    switch (cn) {
+        case 1: fn(std::integral_constant<int, 1>{}); break;
+        case 2: fn(std::integral_constant<int, 2>{}); break;
+        case 3: fn(std::integral_constant<int, 3>{}); break;
+        default: fn(std::integral_constant<int, 4>{}); break;
+    }
+}
 
 template<int TG, int SG, bool TI = false>
 __global__ void STRATA_LDS_LAUNCH_BOUNDS native_gu_lds_kernel(const unsigned long long* __restrict__ grp_ptr,
@@ -426,20 +434,12 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS native_gu_lds_kernel(const unsigned lon
     const int row_words = xb * 9;
     for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
         const int cn = min(LDS_NT, e1 - c0);
-        if (c0 > e0) rowdot_sync_lds();
+        if (c0 > e0) iq_sync_lds();
         for (int j = 0; j < cn; ++j) {
-            const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
-            int* dst = sx_raw + j * row_words;
-            if (((row_words & 3) == 0) && (((uintptr_t) src & 15u) == 0u) && (((uintptr_t) dst & 15u) == 0u)) {
-                const int4* src4 = reinterpret_cast<const int4*>(src);
-                int4* dst4 = reinterpret_cast<int4*>(dst);
-                const int n4 = row_words >> 2;
-                for (int i = tid; i < n4; i += 256) dst4[i] = src4[i];
-            } else {
-                for (int i = tid; i < row_words; i += 256) dst[i] = src[i];
-            }
+            stage_u32_vec128(reinterpret_cast<uint32_t*>(sx_raw + j * row_words),
+                             xq + (size_t) ent_tok[c0 + j] * xb, row_words, tid, 256);
         }
-        rowdot_sync_lds();
+        iq_sync_lds();
         for (int p = 0; p < LDS_RB / 16; ++p) {
             const int row0 = blockIdx.x * LDS_RB + p * 16 + warp, row1 = row0 + 8;
             if (row0 >= nrow) break;
@@ -469,12 +469,7 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS native_gu_lds_kernel(const unsigned lon
                         if (lane == 0) { put(row0, c0 + j, a); if (two) put(row1, c0 + j, b); }
                     }
                 };
-                switch (cn) {
-                    case 1: pass(std::integral_constant<int, 1>{}); break;
-                    case 2: pass(std::integral_constant<int, 2>{}); break;
-                    case 3: pass(std::integral_constant<int, 3>{}); break;
-                    default: pass(std::integral_constant<int, 4>{}); break;
-                }
+                dispatch_ntc4(cn, pass);
                 continue;
             }
             for (int j = 0; j < cn; ++j) {

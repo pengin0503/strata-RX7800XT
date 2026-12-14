@@ -122,8 +122,7 @@ class ChatTemplate:
             prompt = render(messages, tools)
             # Instructions include example XML and literal tag names, which are not model output. Parse only
             # complete calls to our probe functions, using the same body parser as OutputParser.
-            bodies = re.findall(r"<tool_call>\s*(<function=strata_caps_call_\d+>.*?</function>)\s*</tool_call>",
-                                prompt, re.S)
+            bodies = _CAPS_CALL_RE.findall(prompt)
             try:
                 parsed = [parse_tool_call(body) for body in bodies]
             except ValueError:
@@ -1049,6 +1048,29 @@ _LOOSE_PART = re.compile(r"<\s*(?:function[ \t]*[=:]?\s*|=\s*)?[A-Za-z0-9_.\-]*\
 
 # a quoted call's opener in a value: `<function=NAME>` and its first parameter or close; a bare FUNC_START is text
 _QUOTED_OPEN = re.compile(r"<function=[^<>\s]+>\s*(?:<parameter=|</function>)")
+_CAPS_CALL_RE = re.compile(r"<tool_call>\s*(<function=strata_caps_call_\d+>.*?</function>)\s*</tool_call>", re.S)
+_CLOSE_VERDICT_RE = re.compile(r"(?:</function>)?\s*</tool_call>")
+_DAMAGED_OPENER_PART_RE = re.compile(r"<=[^<>\s]*")
+_STRAY_CLOSER_PART_RE = re.compile(r"</(?!parameter>|function>|tool_call>)[^<>\s=/]*")
+_STUB_PART_RE = re.compile(r"</?[ \t]*|<[/=]?[^<>\s=/]*>?[ \t]*")
+_PARAM_SPLIT_RE = re.compile(r"[\s<>]")
+_JSON_ARGS_TAIL_RE = re.compile(r"\s*(?:</arguments>|" + re.escape(PARAM_END) + r")?")
+_COLON_TAIL_RE = re.compile(r"\s*" + re.escape(PARAM_END))
+_BARE_OPENER_PART_RE = re.compile(r"<[/=]?[^<>\s=/]*")
+_HEX4_RE = re.compile(r"[0-9a-fA-F]{4}")
+_HEX_STAR_RE = re.compile(r"[0-9a-fA-F]*")
+_COERCE_INT_RE = re.compile(r"[+-]?[0-9]+")
+_COERCE_NUM_RE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+_OPT_FUNC_END_RE = re.compile(r"\s*(?:</function>)?\s*")
+_FOLLOWER_FUNC_PART_RE = re.compile(r"function\s*=\s*([A-Za-z0-9_.\-]*)")
+_BARE_OPENER_WS_RE = re.compile(r"\s*[^<>\s]*\s*")
+_CALL_NAME_LEAD_RE = re.compile(r"\s*<function=([^<>\n]*)>")
+_PARAM_FIND_RE = re.compile(r"<parameter=\s*([^<>\s]+?)\s*>")
+_NEXT_CALL_OPEN_RE = re.compile(r"<tool_call>\s*<function=\s*[^<>\s]+\s*>")
+_CUT_FUNC_OPEN_RE = re.compile(r"<function=([^<>\s]+)[ \t]*\n")
+_IS_FUNC_CALL_RE = re.compile(r"<function=(\s*[^<>\s]+\s*)>")
+_IS_FUNC_PARTIAL_RE = re.compile(r"<function=\s*[^<>\s]*\s*")
+_JSON_DECODER = json.JSONDecoder()
 
 
 #: #4701: how much text after a closing sequence is looked at before the value is taken as ended there (a call followed by a long sentence)
@@ -1061,7 +1083,7 @@ def _close_verdict(after: str, final: bool) -> str:
     call, or prose with no closing tag after it.  "end": the value ends here; "continue": it goes on to the next `</parameter>`; "hold": not
     decidable yet (streaming): wait for more text.  Bounded: the end of the turn (`final`), a new `<tool_call>`, or CLOSE_LOOKAHEAD_CHARS of
     text decide, so a call is never held longer than that."""
-    m = re.match(r"(?:</function>)?\s*</tool_call>", after)
+    m = _CLOSE_VERDICT_RE.match(after)
     if not m:
         tail = after[len(FUNC_END):].lstrip() if after.startswith(FUNC_END) else after
         if not final and CALL_END.startswith(tail):
@@ -1164,10 +1186,10 @@ def param_end(text: str, final: bool = False, name: str | None = None, hold: boo
 def _nested_close(text: str, at: int) -> bool:
     """#5756: the `</parameter>` at `at` closes a `<parameter=` opener inside the value that is still open, on the same line (`<parameter=limit>25</parameter>`).
     The value's own closer comes after a line break, so a closer on the opener's own line is the nested pair's."""
-    opens = [m.start() for m in re.finditer(re.escape(PARAM_START), text[:at])]
-    if len(opens) <= text.count(PARAM_END, 0, at):
+    if text.count(PARAM_START, 0, at) <= text.count(PARAM_END, 0, at):
         return False
-    return "\n" not in text[opens[-1]:at]
+    last_open = text.rfind(PARAM_START, 0, at)
+    return text.find("\n", last_open, at) < 0
 
 
 def close_len(text: str, at: int, closer: str | None = None) -> int:
@@ -1193,7 +1215,7 @@ def _follower_form(after: str):
     may still become one (streaming); False otherwise (a tag of the value itself: the value goes on)."""
     if _DAMAGED_OPENER.match(after):
         return True
-    if re.fullmatch(r"<=[^<>\s]*", after):
+    if _DAMAGED_OPENER_PART_RE.fullmatch(after):
         return None
     m = _STRAY_CLOSER.match(after)
     if m:
@@ -1201,7 +1223,7 @@ def _follower_form(after: str):
         if rest.startswith(CALL_END):
             return True
         return None if not rest or CALL_END.startswith(rest) else False
-    return None if re.fullmatch(r"</(?!parameter>|function>|tool_call>)[^<>\s=/]*", after) else False
+    return None if _STRAY_CLOSER_PART_RE.fullmatch(after) else False
 
 
 # #6032 R5: the model's empty stub after a value (Gyro / Coder-L recordings): a lone `<` or `</` line, a line of one tag
@@ -1221,7 +1243,7 @@ def _stub_follows(after: str):
         if rest.startswith(_STUB_NEXT):
             return True
         return None if not rest or any(t.startswith(rest) for t in _STUB_NEXT) else False
-    return None if re.fullmatch(r"</?[ \t]*|<[/=]?[^<>\s=/]*>?[ \t]*", after) else False
+    return None if _STUB_PART_RE.fullmatch(after) else False
 
 
 NOT_PARAMS = ("function", "think", "parameter")
@@ -1232,7 +1254,7 @@ def param_name(opener: str, declared=None) -> str | None:
     cut at its first whitespace, `<` or `>` (the model ran a closer or `</think>` into it, or put a space before the
     `>`); None - the value is read and dropped - when that leaves nothing, a placeholder (null / none) or one of the
     call format's own tag names."""
-    name = re.split(r"[\s<>]", opener.lstrip(), maxsplit=1)[0]
+    name = _PARAM_SPLIT_RE.split(opener.lstrip(), maxsplit=1)[0]
     if declared and name in declared:        # #6461: a tool may declare a parameter called `function` (Playwright's browser_evaluate)
         return name
     if not name or name in NOT_PARAMS or name.lower() in ("null", "none"):
@@ -1251,12 +1273,12 @@ def json_args(s: str, props=None, notes: list | None = None):
     t = s[len(ARGS_START):]
     body = t.lstrip()
     try:
-        obj, end = json.JSONDecoder().raw_decode(body)
+        obj, end = _JSON_DECODER.raw_decode(body)
     except ValueError:
         return None
     if not isinstance(obj, dict):
         return None
-    tail = re.match(r"\s*(?:</arguments>|" + re.escape(PARAM_END) + r")?", body[end:])
+    tail = _JSON_ARGS_TAIL_RE.match(body, end)
     args = {}
     for k, v in obj.items():
         declared = declared_type((props or {}).get(k))
@@ -1265,7 +1287,7 @@ def json_args(s: str, props=None, notes: list | None = None):
             if v is _SKIP:
                 continue
         args[k] = v
-    return args, len(ARGS_START) + len(t) - len(body) + end + tail.end()
+    return args, len(ARGS_START) + len(t) - len(body) + tail.end()
 
 
 _COLON_OPENER = re.compile(r"<parameter=([^<>\s:=]+):[ \t]*([^\n<>]*)\n")
@@ -1295,10 +1317,10 @@ def opener_at(s: str, names=None, final: bool = False):
             if value.startswith('"'):
                 value = value[1:]
                 value = value[:-1] if value.endswith('"') else value
-            tail = re.match(r"\s*" + re.escape(PARAM_END), s[m.end():])
+            tail = _COLON_TAIL_RE.match(s, m.end())
             if tail is None and not final and PARAM_END.startswith(s[m.end():].lstrip()):
                 return "pending"
-            return param_name(m.group(1), names), m.end() + (tail.end() if tail else 0), value
+            return param_name(m.group(1), names), (tail.end() if tail else m.end()), value
         if "\n" not in s:
             # the `>` still arriving, or a long name: held, except that the call's own scan reads it as before when
             # the line ends (a `<parameter=` line with neither `>` nor a colon form is no opener)
@@ -1317,7 +1339,7 @@ def opener_at(s: str, names=None, final: bool = False):
         m = _BARE_OPENER.match(s)
         if m:
             return (m.group(1), m.end(), None) if m.group(1) in names else None
-        if not final and re.fullmatch(r"<[/=]?[^<>\s=/]*", s) and any(
+        if not final and _BARE_OPENER_PART_RE.fullmatch(s) and any(
                 n.startswith(s.lstrip("</=")) for n in names):
             return "pending"
     return None
@@ -1527,11 +1549,11 @@ class _Lenient:
             if c == "\\":
                 self.i += 1
                 e = s[self.i:self.i + 1]
-                if self.cut_ok and (not e or (e == "u" and len(s) - self.i - 1 < 4 and re.fullmatch(r"[0-9a-fA-F]*", s[self.i + 1:]))):
+                if self.cut_ok and (not e or (e == "u" and len(s) - self.i - 1 < 4 and _HEX_STAR_RE.fullmatch(s, self.i + 1))):
                     self.i = len(s)                 # cut inside an escape: the half escape is not text
                     self.cut = True
                     return "".join(out)
-                if e == "u" and re.fullmatch(r"[0-9a-fA-F]{4}", s[self.i + 1:self.i + 5]):
+                if e == "u" and _HEX4_RE.fullmatch(s, self.i + 1, self.i + 5):
                     out.append(chr(int(s[self.i + 1:self.i + 5], 16)))
                     self.i += 5
                     continue
@@ -1711,9 +1733,9 @@ def coerce_value(value: str, declared, notes: list | None = None):
     except ValueError:
         if not _declares(declared, "string"):
             # Python-form numbers JSON refuses (+10, 010, .5) are the declared integer / number
-            if _declares(declared, "integer") and re.fullmatch(r"[+-]?[0-9]+", s):
+            if _declares(declared, "integer") and _COERCE_INT_RE.fullmatch(s):
                 return int(s)
-            if _declares(declared, "number") and re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", s):
+            if _declares(declared, "number") and _COERCE_NUM_RE.fullmatch(s):
                 n = float(s)
                 if math.isfinite(n):
                     return n
@@ -1745,18 +1767,20 @@ def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = 
     rest = body[body.index(">") + 1:]
     props = ((schema or {}).get("parameters") or {}).get("properties") or {}
     args = {}
-    if recover and rest.lstrip().startswith(ARGS_START):     # #6032 R3: the arguments as one JSON object
-        got = json_args(rest.lstrip(), props, notes)
-        if got is None:
-            raise ValueError("malformed tool call: " + body[:80])
-        args.update(got[0])
-        rest = rest.lstrip()[got[1]:]
-    elif recover and rest.lstrip().startswith("{"):
-        # #6022 (recover): `<function=T>{"k": v}</function>` - a JSON object as the body is the call's arguments (it was run with none)
-        got = json_args(ARGS_START + rest.lstrip(), props, notes)
-        if got is not None and re.fullmatch(r"\s*(?:</function>)?\s*", rest.lstrip()[got[1] - len(ARGS_START):]):
+    if recover:
+        rest_s = rest.lstrip()
+        if rest_s.startswith(ARGS_START):     # #6032 R3: the arguments as one JSON object
+            got = json_args(rest_s, props, notes)
+            if got is None:
+                raise ValueError("malformed tool call: " + body[:80])
             args.update(got[0])
-            rest = ""
+            rest = rest_s[got[1]:]
+        elif rest_s.startswith("{"):
+            # #6022 (recover): `<function=T>{"k": v}</function>` - a JSON object as the body is the call's arguments (it was run with none)
+            got = json_args(ARGS_START + rest_s, props, notes)
+            if got is not None and _OPT_FUNC_END_RE.fullmatch(rest_s, got[1] - len(ARGS_START)):
+                args.update(got[0])
+                rest = ""
     openers = dropped = 0
     while True:
         # #6032 R2 (recover): where a parameter may begin, a damaged opener of a declared parameter not set yet
@@ -1968,7 +1992,7 @@ class OutputParser:
             partial = after.strip()
             if partial and "function=".startswith(partial):
                 return "wait"
-            m = re.fullmatch(r"function\s*=\s*([A-Za-z0-9_.\-]*)", partial)
+            m = _FOLLOWER_FUNC_PART_RE.fullmatch(partial)
             if m and any(name.startswith(m.group(1)) for name in self.schemas if isinstance(name, str)):
                 return "wait"
         if after.startswith(PARAM_START):
@@ -2001,7 +2025,7 @@ class OutputParser:
                 raw_name = self.buf[p + len(FUNC_START):gt if gt >= 0 else len(self.buf)]
                 name = raw_name.strip()
                 name = self.aliases.get(name, name)
-                if gt < 0 and re.fullmatch(r"\s*[^<>\s]*\s*", raw_name):
+                if gt < 0 and _BARE_OPENER_WS_RE.fullmatch(raw_name):
                     return p, False
                 if gt >= 0 and name in self.schemas:
                     return p, True
@@ -2279,7 +2303,7 @@ class OutputParser:
         """#6032 R4 (recover): the declared parameters of the tool the call in self.buf names, for call_end's walk."""
         if not self.recover:
             return None
-        m = re.match(r"\s*<function=([^<>\n]*)>", self.buf)
+        m = _CALL_NAME_LEAD_RE.match(self.buf)
         if not m:
             return None
         name = m.group(1).strip()
@@ -2530,7 +2554,7 @@ class OutputParser:
             if self.recover:
                 def bare(m):
                     body = m.group(3)
-                    names = re.findall(r"<parameter=\s*([^<>\s]+?)\s*>", body)
+                    names = _PARAM_FIND_RE.findall(body)
                     tool = None if m.group(2) in self.schemas else self._tool_by_params(names)
                     return f"{m.group(1)}<function={tool}>{body}</function>" if tool else m.group(0)
                 buf = _PREFIX_BARE.sub(bare, buf)
@@ -2600,7 +2624,7 @@ class OutputParser:
                 end, think = call_end(body, hold=False), body.find(THINK_END)
                 drop = len(CALL_END)
                 f = function_end(body)               # #4427: as in the answer, a following call opener confirms an omitted closer
-                if f >= 0 and (end < 0 or f < end) and re.match(r"<tool_call>\s*<function=\s*[^<>\s]+\s*>", body[f:].lstrip()):
+                if f >= 0 and (end < 0 or f < end) and _NEXT_CALL_OPEN_RE.match(body[f:].lstrip()):
                     end, drop = f, 0
                 if self.rbare:
                     end, drop = f, 0                 # ... it ends at its own `</function>`
@@ -2853,20 +2877,20 @@ class OutputParser:
                     continue
                 if kind == "wait":
                     after = ""
-                cut = re.match(r"<function=([^<>\s]+)[ \t]*\n", after) if self.recover else None
+                cut = _CUT_FUNC_OPEN_RE.match(after) if self.recover else None
                 if cut and self.aliases.get(cut.group(1), cut.group(1)) in self.schemas:
                     # #6032 R6 (recover): `<function=NAME` + line break - the `>` left out - of a declared tool
                     at = len(self.buf) - len(after)
                     self.buf = self.buf[:at] + FUNC_START + cut.group(1) + ">\n" + after[cut.end():]
                     continue
-                is_call = re.match(r"<function=(\s*[^<>\s]+\s*)>", after)
+                is_call = _IS_FUNC_CALL_RE.match(after)
                 if is_call:
                     raw_name = is_call.group(1)
                     name = raw_name.strip()
                     name = self.aliases.get(name, name)
                     if raw_name != raw_name.strip() and name not in self.schemas:
                         is_call = None     # only declared names gain whitespace normalization
-                is_partial = FUNC_START.startswith(after) or re.fullmatch(r"<function=\s*[^<>\s]*\s*", after)
+                is_partial = FUNC_START.startswith(after) or _IS_FUNC_PARTIAL_RE.fullmatch(after)
                 if not is_call and not is_partial:
                     out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
                     self.buf = self.buf[i + len(CALL_START):]
@@ -2964,7 +2988,7 @@ class OutputParser:
                     # Only a following call opener confirms an omitted wrapper closer.
                     f = self._function_end()
                     nxt = self.buf[f:].lstrip() if f >= 0 else ""
-                    if re.match(r"<tool_call>\s*<function=\s*[^<>\s]+\s*>", nxt):
+                    if _NEXT_CALL_OPEN_RE.match(nxt):
                         i, drop = f, 0
                     if self.recover:                # a batch in one wrapper: the next call follows </function>
                         if nxt.startswith(PARAM_START) and self._follower(nxt) == "param":

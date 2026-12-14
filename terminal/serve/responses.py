@@ -49,6 +49,19 @@ def _json_loads(raw: str):
     return json.loads(raw, parse_constant=_reject_json_constant)
 
 
+def _safe_int(val, default: int = 0) -> int:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+        return int(val)
+    return default
+
+
+def _decode_encrypted_text(enc: str) -> str:
+    obj = _json_loads(base64.b64decode(enc[len(ENCRYPTED_PREFIX):], validate=True).decode("utf-8"))
+    if not isinstance(obj, dict) or not isinstance(obj.get("text"), str):
+        raise ValueError("invalid encrypted reasoning payload")
+    return obj["text"]
+
+
 class ResponsesError(ValueError):
     """A request error in the Responses format: {"error": {"message", "type", "param", "code"}}."""
 
@@ -110,10 +123,7 @@ def _reasoning_text(item, param) -> str:
     enc = item.get("encrypted_content")
     if isinstance(enc, str) and enc.startswith(ENCRYPTED_PREFIX):
         try:
-            obj = _json_loads(base64.b64decode(enc[len(ENCRYPTED_PREFIX):], validate=True).decode("utf-8"))
-            if not isinstance(obj, dict) or not isinstance(obj.get("text"), str):
-                raise ValueError("invalid encrypted reasoning payload")
-            return obj["text"]
+            return _decode_encrypted_text(enc)
         except (ValueError, KeyError, TypeError, UnicodeError):
             raise ResponsesError("this reasoning item's encrypted_content is damaged", param + ".encrypted_content",
                                  "invalid_encrypted_content") from None
@@ -162,11 +172,9 @@ def _agent_payload(enc) -> str:
         return _UNREADABLE_PAYLOAD
     if enc.startswith(ENCRYPTED_PREFIX):
         try:
-            obj = _json_loads(base64.b64decode(enc[len(ENCRYPTED_PREFIX):], validate=True).decode("utf-8"))
-            text = obj["text"] if isinstance(obj, dict) else None
+            return _decode_encrypted_text(enc)
         except (ValueError, KeyError, TypeError, UnicodeError):
             return _UNREADABLE_PAYLOAD
-        return text if isinstance(text, str) else _UNREADABLE_PAYLOAD
     if _FOREIGN_CIPHERTEXT.fullmatch(enc.strip()):
         return _UNREADABLE_PAYLOAD
     return enc
@@ -574,13 +582,8 @@ _kept_prompt_tools = (None, None)                    # ((session_id, thread_id),
 
 def _codex_turn(req: dict):
     """-> (request_kind, (session_id, thread_id)) from Codex's turn metadata; the conversation is None without both."""
-    meta = req.get("client_metadata")
-    raw = meta.get("x-codex-turn-metadata") if isinstance(meta, dict) else None
-    try:
-        turn = _json_loads(raw) if isinstance(raw, str) else None
-    except ValueError:
-        turn = None
-    if not isinstance(turn, dict):
+    turn = _turn_body(req)
+    if turn is None:
         return None, None
     conversation = (turn.get("session_id"), turn.get("thread_id"))
     return turn.get("request_kind"), conversation if all(isinstance(x, str) and x for x in conversation) else None
@@ -741,7 +744,8 @@ class Assembler:
         item, self.item = self.item, None
         if item is None:
             return []
-        at, out = self.response["output"].index(item), []
+        output = self.response["output"]
+        at, out = (len(output) - 1 if output and output[-1] is item else output.index(item)), []
         item["status"] = status or ("incomplete" if item["type"] in CALL_ITEMS else "completed")
         if item["type"] == "message":
             content = item.get("content") or []
@@ -884,14 +888,10 @@ class Assembler:
                 out += self._release(text, "incomplete")   # cut short: the check takes only finish stop, so ended as plain text is
             else:
                 out += self._release(validate(text, done.get("finish")) if validate is not None else text)
-        raw_n = done.get("completion_tokens")
-        n = int(raw_n) if isinstance(raw_n, (int, float)) and not isinstance(raw_n, bool) else 0
-        raw_prompt = done.get("prompt_tokens")
-        prompt = int(raw_prompt) if isinstance(raw_prompt, (int, float)) and not isinstance(raw_prompt, bool) else int(self.prompt_tokens or 0)
-        raw_reused = done.get("reused")
-        reused = int(raw_reused) if isinstance(raw_reused, (int, float)) and not isinstance(raw_reused, bool) else 0
-        raw_reasoning = done.get("reasoning_tokens")
-        reasoning_n = int(raw_reasoning) if isinstance(raw_reasoning, (int, float)) and not isinstance(raw_reasoning, bool) else 0
+        n = _safe_int(done.get("completion_tokens"), 0)
+        prompt = _safe_int(done.get("prompt_tokens"), _safe_int(self.prompt_tokens, 0))
+        reused = _safe_int(done.get("reused"), 0)
+        reasoning_n = _safe_int(done.get("reasoning_tokens"), 0)
         self.response["usage"] = {
             "input_tokens": prompt, "input_tokens_details": {"cached_tokens": max(0, min(reused, prompt))},
             "output_tokens": n, "output_tokens_details": {"reasoning_tokens": max(0, reasoning_n)},

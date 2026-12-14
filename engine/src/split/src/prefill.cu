@@ -32,7 +32,6 @@
 #include <cstring>
 #include <map>
 #include <set>
-#include <vector>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -52,9 +51,10 @@ struct Arena {
     bool fits(size_t bytes) const { return ((off + 255) & ~(size_t) 255) + bytes <= size; }
     template <typename T> T* take(size_t n) {
         off = (off + 255) & ~(size_t) 255;
-        if (off + n * sizeof(T) > size) throw std::runtime_error("prefill: an arena overflowed");
+        const size_t bytes = n * sizeof(T);
+        if (off > size || n > (size - off) / sizeof(T)) throw std::runtime_error("prefill: an arena overflowed");
         T* p = base ? reinterpret_cast<T*>(base + off) : nullptr;
-        off += n * sizeof(T);
+        off += bytes;
         return p;
     }
 };
@@ -64,11 +64,6 @@ __device__ __forceinline__ float pf_silu(float x) { return x / (1.0f + __expf(-x
 __device__ __forceinline__ float pf_wsum(float v) {
 #pragma unroll
     for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    return v;
-}
-__device__ __forceinline__ float pf_wmax(float v) {
-#pragma unroll
-    for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
     return v;
 }
 __device__ float pf_block_sum(float v, float* sh) {
@@ -85,8 +80,14 @@ __device__ float pf_block_sum(float v, float* sh) {
 
 // ---------------------------------------------------------------- conversions
 __global__ void k_f16_f32(const __half* __restrict__ x, int rows, int cols, float* __restrict__ y, int ldy) {
-    for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < (size_t) rows * cols; e += (size_t) gridDim.x * blockDim.x)
-        y[(e / cols) * ldy + e % cols] = __half2float(x[e]);
+    const size_t total = (size_t) rows * cols;
+    if (ldy == cols) {
+        for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < total; e += (size_t) gridDim.x * blockDim.x)
+            y[e] = __half2float(x[e]);
+    } else {
+        for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < total; e += (size_t) gridDim.x * blockDim.x)
+            y[(e / cols) * ldy + e % cols] = __half2float(x[e]);
+    }
 }
 __global__ void k_bf16_f32(const uint16_t* __restrict__ x, size_t n, float* __restrict__ y) {
     for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x)
@@ -286,9 +287,10 @@ __global__ void __launch_bounds__(PF_FILL_THREADS) k_pf_fill(const int* __restri
 }
 // h = silu(gate) * up as f16 (the shared expert's down input)
 __global__ void k_pf_swiglu(const float* __restrict__ gu, int ffs, int C, __half* __restrict__ h) {
-    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < C * ffs; e += gridDim.x * blockDim.x) {
-        const int t = e / ffs, i = e % ffs;
-        h[e] = __float2half(pf_silu(gu[(size_t) t * 2 * ffs + i]) * gu[(size_t) t * 2 * ffs + ffs + i]);
+    const size_t total = (size_t) C * ffs;
+    for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < total; e += (size_t) gridDim.x * blockDim.x) {
+        const size_t t = e / (size_t) ffs, i = e % (size_t) ffs;
+        h[e] = __float2half(pf_silu(gu[t * 2 * ffs + i]) * gu[t * 2 * ffs + ffs + i]);
     }
 }
 
@@ -330,6 +332,8 @@ struct Engine::Pf {
     void* xq;                         // mixed as q8_1 (with a twin), for the experts through the decode kernels
     uint16_t* h16;                    // the experts' swiglu rows as f16, for the tensor-core down product
     bool moe_q8 = false;              // FNX_PF_MOE_Q8=1: the experts through the decode kernels' q8_1 arithmetic
+    bool gemm_log = false;            // FNX_PF_GEMM_LOG (refreshed per prefill_pass)
+    bool hc_check = false;            // FNX_PF_HC_CHECK (refreshed per prefill_pass)
     float *logits, *topw, *gu, *part, *shg;
     __half* shh;
     int *topi, *cnt, *jbase, *njobs;
@@ -461,7 +465,7 @@ struct Engine::Pf {
 namespace {
 // out[t * ldo + r] = W[r] . X[t] for t < C: W f16 [rows][cols], X f16 [C][cols]
 void pf_gemm(Engine::Pf& p, const __half* W, int rows, int cols, const __half* X, int C, float* out, int ldo, cudaStream_t s) {
-    if (std::getenv("FNX_PF_GEMM_LOG")) {   // each shape once (for tools/gemm_bench.cu)
+    if (p.gemm_log) {   // each shape once (for tools/gemm_bench.cu)
         static std::set<std::tuple<int, int, int, int>> seen;
         if (seen.insert({rows, cols, C, ldo}).second) std::fprintf(stderr, "pf_gemm: rows %d cols %d C %d ldo %d\n", rows, cols, C, ldo);
     }
@@ -644,12 +648,14 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
     }
     k_hcb_mixinj<<<C, HCM_THREADS, 0, s>>>(R, w_norm, p.rs, p.up32, mixed, mixh ? mixh : p.xh, nullptr, nullptr);   // prep made the inject rows
     // FNX_PF_HC_CHECK=1 (debugging): the inject rows the way k_hcb_mixinj made them, against prep's
-    static const bool check = std::getenv("FNX_PF_HC_CHECK") != nullptr;
-    if (check && w_inj) {
+    if (p.hc_check && w_inj) {
         float* ref = nullptr;
         float* scratch = nullptr;
-        ckc(cudaMalloc(&ref, (size_t) C * HC * 4), "hc check");
-        ckc(cudaMalloc(&scratch, (size_t) C * N * 4 * 2), "hc check");
+        if (cudaMalloc(&ref, (size_t) C * HC * 4) != cudaSuccess || cudaMalloc(&scratch, (size_t) C * N * 4 * 2) != cudaSuccess) {
+            if (ref) cudaFree(ref);
+            if (scratch) cudaFree(scratch);
+            ckc(cudaGetLastError(), "hc check");
+        }
         k_hcb_mixinj<<<C, HCM_THREADS, 0, s>>>(R, w_norm, p.rs, p.up32, scratch, reinterpret_cast<__half*>(scratch + (size_t) C * N), w_inj, ref);
         std::vector<float> a((size_t) C * HC), b(a.size());
         ckc(cudaMemcpyAsync(a.data(), ref, a.size() * 4, cudaMemcpyDeviceToHost, s), "hc check");
@@ -683,14 +689,14 @@ void pf_swap_rows(void* Mv, size_t row_bytes, int C, int g, int pieces, const vo
     auto b0 = [&](int part) { return part * C / NCARD; };
     const int ob = b0(own), oe = b0(own + 1), pb = b0(peer_part), pe = b0(peer_part + 1);
     for (int i = 0; i < pieces; ++i) {
-        const int a = ob + (int) ((long) (oe - ob) * i / pieces), e = ob + (int) ((long) (oe - ob) * (i + 1) / pieces);
+        const int a = ob + (int) ((int64_t) (oe - ob) * i / pieces), e = ob + (int) ((int64_t) (oe - ob) * (i + 1) / pieces);
         if (e > a)
             ckc(cudaMemcpyAsync(nin + (size_t) (a - ob) * row_bytes, M + (size_t) a * row_bytes, (size_t) (e - a) * row_bytes, cudaMemcpyDefault, s),
                 "swap send");
         cud(cuStreamWriteValue32((CUstream) s, (CUdeviceptr) (nflags + i), seq, 0), "swap flag");
     }
     for (int i = 0; i < pieces; ++i) {
-        const int a = pb + (int) ((long) (pe - pb) * i / pieces), e = pb + (int) ((long) (pe - pb) * (i + 1) / pieces);
+        const int a = pb + (int) ((int64_t) (pe - pb) * i / pieces), e = pb + (int) ((int64_t) (pe - pb) * (i + 1) / pieces);
         cud(cuStreamWaitValue32((CUstream) s, (CUdeviceptr) (flags + i), seq, CU_STREAM_WAIT_VALUE_GEQ), "swap wait");
         if (e > a)
             ckc(cudaMemcpyAsync(M + (size_t) a * row_bytes, in + (size_t) (a - pb) * row_bytes, (size_t) (e - a) * row_bytes, cudaMemcpyDefault, s),
@@ -775,7 +781,7 @@ void pf_attn_start(Engine::Pf& p, CardBuf& b, uint16_t* kc, uint16_t* vc, int g,
     const unsigned seq = p.att_seq[set] = ++p.seq;
     const int n = p.att_pieces;
     for (int i = 0; i < n; ++i) {
-        const int r0 = (int) ((long) C * i / n), r1 = (int) ((long) C * (i + 1) / n);
+        const int r0 = (int) ((int64_t) C * i / n), r1 = (int) ((int64_t) C * (i + 1) / n);
         attn_prompt(p.qg, kc, vc, b.pg, p.ctl, p.cells, p.ncells, g, C, r0, r1 - r0, p.apart[set], s);
         ckc(cudaEventRecord(p.ev_piece[i], s), "attn event");
         ckc(cudaStreamWaitEvent(b.st2, p.ev_piece[i], 0), "attn wait piece");
@@ -786,7 +792,7 @@ void pf_attn_start(Engine::Pf& p, CardBuf& b, uint16_t* kc, uint16_t* vc, int g,
         const size_t blk = attn_prompt_block_floats(C);
         ckc(cudaStreamWaitEvent(p.st3, p.ev_m[set], 0), "attn recv reuse");
         for (int i = 0; i < n; ++i) {
-            const int r0 = (int) ((long) C * i / n), r1 = (int) ((long) C * (i + 1) / n);
+            const int r0 = (int) ((int64_t) C * i / n), r1 = (int) ((int64_t) C * (i + 1) / n);
             const size_t off = attn_prompt_block_floats(r0);
             for (int slot = 0; slot < NCARD - 1; ++slot) {
                 cud(cuStreamWaitValue32((CUstream) p.st3, (CUdeviceptr) (p.aflags[set] + slot * ATT_PIECES_MAX + i), seq, CU_STREAM_WAIT_VALUE_GEQ), "attn wait (dma)");
@@ -893,13 +899,10 @@ void Engine::prefill_alloc() {
             p->qidx = a.take<float>((size_t) pf_c_ * 512);
             p->cells = a.take<int>((size_t) pf_c_ * qsa_maxsel());
             p->ncells = a.take<int>(pf_c_);
-            if (const char* qr = std::getenv("FNX_PF_QSA_ROWS")) {
-                char* end = nullptr;
-                const long v = std::strtol(qr, &end, 10);
-                if (end == qr || *end || v < MAXT || v % MAXT)
-                    throw std::runtime_error("FNX_PF_QSA_ROWS: a positive multiple of " + std::to_string(MAXT) + ", not '" + qr + "'");
-                p->qsa_pf_rows = (int) v;
-            }
+            const long long qr = env_int("FNX_PF_QSA_ROWS", p->qsa_pf_rows);
+            if (qr < MAXT || qr % MAXT)
+                throw std::runtime_error("FNX_PF_QSA_ROWS: a positive multiple of " + std::to_string(MAXT) + ", got " + std::to_string(qr));
+            p->qsa_pf_rows = (int) qr;
             p->scores = a.take<float>((size_t) std::max(attn_rows(), p->qsa_pf_rows) * (max_ctx_ / 4));
             p->apart[0] = a.take<float>(NCARD * attn_prompt_block_floats(pf_c_));
         };
@@ -1025,13 +1028,10 @@ void Engine::prefill_alloc() {
             p->arecv[s] = hpalloc<float>((NCARD - 1) * attn_prompt_block_floats(pf_c_));
             p->aflags[s] = hpalloc<unsigned>(ATT_FLAG_ROWS * ATT_PIECES_MAX);   // [slot][piece]
         }
-        if (const char* ap = std::getenv("FNX_PF_ATT_PIECES")) {
-            char* end = nullptr;
-            const long v = std::strtol(ap, &end, 10);
-            if (end == ap || *end || v < 1 || v > ATT_PIECES_MAX)
-                throw std::runtime_error("FNX_PF_ATT_PIECES: 1 to " + std::to_string(ATT_PIECES_MAX) + ", not '" + ap + "'");
-            p->att_pieces = (int) v;
-        }
+        const long long ap = env_int("FNX_PF_ATT_PIECES", p->att_pieces);
+        if (ap < 1 || ap > ATT_PIECES_MAX)
+            throw std::runtime_error("FNX_PF_ATT_PIECES: 1 to " + std::to_string(ATT_PIECES_MAX) + ", got " + std::to_string(ap));
+        p->att_pieces = (int) ap;
         for (cudaEvent_t& e : p->ev_piece) {
             ckc(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
             own_event(e);
@@ -1433,12 +1433,15 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     };
     // the chunk that runs: its rows, groups and buffers
     int C = 0, ng = 0, set = 0;
+    const bool gemm_log = std::getenv("FNX_PF_GEMM_LOG") != nullptr;
+    const bool hc_check = std::getenv("FNX_PF_HC_CHECK") != nullptr;
+    for (Pf* p : pf_) p->gemm_log = gemm_log, p->hc_check = hc_check;
     // FNX_PF_HCSPLIT: this pass's hyper-connection reads are split between the cards (every chunk of the pass long enough to be worth it)
     bool hs = pf_[0]->hcs;
-    static const int hs_full = (int) env_int("FNX_PF_HCSPLIT_FULL", 0);   // 1: every card reads all rows in one call; 2: all rows in two halves (the split's GEMM shapes)
+    const int hs_full = hs ? (int) env_int("FNX_PF_HCSPLIT_FULL", 0) : 0;   // 1: every card reads all rows in one call; 2: all rows in two halves (the split's GEMM shapes)
       // debugging: every card reads all the rows (the swap still runs): the answers must equal the unsplit path's
     // fewer than hcs_min chunks in the pass (default 3): the swap and the sum have nothing to hide behind, and the split read is slower than the plain one (6.4K prompt: 1.8 -> 2.3 s)
-    static const int hcs_min = (int) env_int("FNX_PF_HCSPLIT_MIN", 3);
+    const int hcs_min = hs ? (int) env_int("FNX_PF_HCSPLIT_MIN", 3) : 0;
     if ((int) chunks.size() < hcs_min) hs = false;
     for (const PfChunk& ck : chunks)
         if ((int) ck.tokens.size() < 512 || (pf_[0]->hcs_mode == 1 && (!pf_[0]->down_lt || (int) ck.tokens.size() != 4096))) hs = false;
@@ -1770,8 +1773,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             });
         }
     }
-    static const bool draft8 = env_flag("FNX_PF_DRAFT8");
-    if (mtp_ && !draft8)
+    if (mtp_ && !env_flag("FNX_PF_DRAFT8"))
         for (int j = 0; j < nk; ++j) {
             use(j);
             embed_token(chunks[(size_t) j].after, pos0[(size_t) j] + C, pf_after_[set]);
@@ -1828,8 +1830,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         }
     }
 #endif
-    static const bool timing = env_flag("FNX_PF_TIMING");
-    if (timing) {
+    if (env_flag("FNX_PF_TIMING")) {
         std::fprintf(stderr, "prefill pass at %d: %d chunks, %d rows in %.1f ms (embed + upload %.1f ms, enqueued in %.1f ms, draft layer %.1f ms)",
                      pos_ - rows, nk, rows, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pass).count(),
                      std::chrono::duration<double, std::milli>(t_up - t_pass).count(),

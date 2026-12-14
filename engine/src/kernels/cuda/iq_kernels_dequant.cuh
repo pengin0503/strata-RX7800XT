@@ -430,16 +430,6 @@ __device__ __forceinline__ void iq_syncwarp() {
 #endif
 }
 
-__device__ __forceinline__ void iq_lds_barrier() {
-#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
-}
 
 #if defined(__HIP_PLATFORM_AMD__)
 // RX 7800 XT (gfx1101) Wave32: (32, 16) caps VGPRs at ~32/thread across the 27-type dq_dispatch switch;
@@ -800,7 +790,7 @@ __global__ void __launch_bounds__(256, 2) s26_gu_l_kernel(const unsigned long lo
         const block_q8_1* xbase = xq;
         int off[GRP_NC];
         if constexpr (LX) {
-            if (e > e0) iq_lds_barrier();   // the previous chunk is done with s_x
+            if (e > e0) iq_sync_lds();   // the previous chunk is done with s_x
             for (int i = threadIdx.x; i < n * xb; i += 256) {
                 const int c = i / xb, j = i - c * xb;
                 memcpy(&s_x[c * S26_XMAX + j], &xq[(size_t) ent_tok[e + c] * xb + j], sizeof(s_x[0]));
@@ -812,8 +802,8 @@ __global__ void __launch_bounds__(256, 2) s26_gu_l_kernel(const unsigned long lo
 #pragma unroll
             for (int c = 0; c < GRP_NC; ++c) off[c] = ent_tok[e + min(c, n - 1)] * xb;
         }
-        if constexpr (LX) iq_lds_barrier();   // s_grid / s_x ready
-        else if constexpr (LT) { if (e == e0) iq_lds_barrier(); }
+        if constexpr (LX) iq_sync_lds();   // s_grid / s_x ready
+        else if constexpr (LT) { if (e == e0) iq_sync_lds(); }
         if (!live) continue;
         float s[RPW][GRP_NC];
 #pragma unroll
@@ -885,12 +875,12 @@ __global__ void __launch_bounds__(256, 2) s26_down_l_kernel(const unsigned long 
         const block_q8_1* hbase = hq;
         int off[GRP_NC];
         if constexpr (LX) {
-            if (e > e0) iq_lds_barrier();
+            if (e > e0) iq_sync_lds();
             for (int i = threadIdx.x; i < n * hb; i += 256) {
                 const int c = i / hb, j = i - c * hb;
                 memcpy(&s_h[c * S26_HMAX + j], &hq[(size_t) (e + c) * hb + j], sizeof(s_h[0]));
             }
-            iq_lds_barrier();
+            iq_sync_lds();
 #pragma unroll
             for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * S26_HMAX;
             hbase = s_h;

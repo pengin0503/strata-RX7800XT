@@ -4,6 +4,7 @@
 // Pack 26 Lane 3 — 100% Model-Agnostic SOTA Import (Wave 8-1):
 // Standalone C++20 unit test suite for HIP/CUDA Graph Bucket Capture & Replay Planner.
 
+#include "strata/core/batch_graph_key.hpp"
 #include "strata/core/hip_graph_bucket_planner.hpp"
 
 #include <cmath>
@@ -11,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <vector>
 
@@ -52,6 +54,7 @@ void reset_all_env() {
     set_env_var(kHipGraphBucketGdnLinearOnlyEnvVar, nullptr);
     set_env_var(kHipGraphBucketShapeCacheEnvVar, nullptr);
     set_env_var(kHipGraphBucketMaxShapesEnvVar, nullptr);
+    set_env_var("STRATA_HIP_GRAPH", nullptr);
 }
 
 strata::core::HipGraphBucketRequest make_valid_req(
@@ -758,6 +761,118 @@ void test_shape_specific_multi_shape_decode_mtp_and_invalidation() {
     ++g_tests_passed;
 }
 
+
+void test_r7_redteam_lru_and_killswitch_regressions() {
+    using namespace strata::core;
+    reset_all_env();
+
+    // 1. Global STRATA_HIP_GRAPH=0/off must override STRATA_HIP_GRAPH_SHAPE_CACHE=1 on planner.
+    set_env_var(kHipGraphBucketShapeCacheEnvVar, "1");
+    set_env_var("STRATA_HIP_GRAPH", "0");
+    {
+        auto cfg = hip_graph_bucket_make_preset_config(HipGraphBucketBackend::HipRx7800XtGfx1101);
+        HipGraphBucketPlanner planner(cfg);
+        auto req = make_valid_req(1u, 1024u, 240u, 0xCAFE0002ULL);
+        const auto d = planner.plan_step(req);
+        CHECK(d.action == HipGraphBucketAction::BypassEnvDisabled);
+        CHECK(!d.env_enabled);
+    }
+    set_env_var("STRATA_HIP_GRAPH", nullptr);
+
+    // 2. Dynamic STRATA_HIP_GRAPH_MAX_SHAPES=0 must block BOTH cache hits AND misses;
+    //    lowering STRATA_HIP_GRAPH_MAX_SHAPES dynamically must trim excess cached entries.
+    {
+        auto cfg = hip_graph_bucket_make_preset_config(HipGraphBucketBackend::HipRx7800XtGfx1101);
+        HipGraphBucketPlanner planner(cfg);
+        auto r1 = make_valid_req(1u, 1024u, 240u, 0xCAFE0003ULL);
+        auto r2 = make_valid_req(2u, 1024u, 240u, 0xCAFE0003ULL);
+        auto r3 = make_valid_req(3u, 1024u, 240u, 0xCAFE0003ULL);
+        CHECK(planner.plan_step(r1).action == HipGraphBucketAction::CaptureAndCacheGraph);
+        CHECK(planner.plan_step(r2).action == HipGraphBucketAction::CaptureAndCacheGraph);
+        CHECK(planner.plan_step(r3).action == HipGraphBucketAction::CaptureAndCacheGraph);
+        CHECK(planner.stats().entry_count == 3u);
+
+        set_env_var(kHipGraphBucketMaxShapesEnvVar, "0");
+        // Even previously cached r1 must NOT replay when MAX_SHAPES=0!
+        const auto d_hit_blocked = planner.plan_step(r1);
+        CHECK(d_hit_blocked.action == HipGraphBucketAction::FallbackEager);
+
+        // Lower MAX_SHAPES dynamically to 1 -> trims 2 oldest entries immediately on next plan_step.
+        set_env_var(kHipGraphBucketMaxShapesEnvVar, "1");
+        const auto d_trim = planner.plan_step(r3);
+        CHECK(d_trim.action == HipGraphBucketAction::ReplayCachedGraph);
+        CHECK(d_trim.evicted_count_this_step == 2u);
+        CHECK(planner.stats().entry_count == 1u);
+        CHECK(planner.stats().evictions == 2u);
+
+        // Combined KV-grow + pointer-change invalidation and topology invalidation stats parity.
+        set_env_var(kHipGraphBucketMaxShapesEnvVar, nullptr);
+        r2.pointer_signature = 0x1111ULL;
+        r3.pointer_signature = 0x2222ULL;
+        CHECK(planner.plan_step(r2).action == HipGraphBucketAction::CaptureAndCacheGraph);
+        CHECK(planner.plan_step(r3).action == HipGraphBucketAction::CaptureAndCacheGraph);
+        CHECK(planner.invalidate_on_kv_grow_or_pointer(1024u, 0x2222ULL) == 2u);
+        CHECK(planner.stats().entry_count == 1u);
+        const auto inv_before = planner.stats().invalidations;
+        CHECK(planner.invalidate_by_topology(0xCAFE0003ULL) == 1u);
+        CHECK(planner.stats().invalidations == inv_before + 1u);
+    }
+
+    // 3. ShapeGraphLruCache: zero handle leaks under 15360 MiB live VRAM cap + eviction headroom + kill-switch.
+    {
+        std::size_t destroyed = 0u;
+        ShapeGraphLruCache<int, std::function<void(int&)>> cache(
+            [&](int& h) {
+                if (h != 0) {
+                    ++destroyed;
+                    h = 0;
+                }
+            },
+            4u,
+            4ULL << 20,  // 4 MiB meta budget
+            kShapeGraphDisplayVramCapBytes);
+
+        ShapeGraphKey k1{}; k1.n_tok = 1; k1.kv_bucket = 1024; k1.ptr_signature = 0xA1ULL;
+        ShapeGraphKey k2{}; k2.n_tok = 2; k2.kv_bucket = 1024; k2.ptr_signature = 0xA1ULL;
+        ShapeGraphKey k3{}; k3.n_tok = 3; k3.kv_bucket = 2048; k3.ptr_signature = 0xA2ULL;
+
+        CHECK(cache.insert(k1, 101, 1ULL << 20, 14000ULL << 20));
+        CHECK(cache.insert(k2, 102, 1ULL << 20, 14001ULL << 20));
+        CHECK(cache.size() == 2u);
+        CHECK(destroyed == 0u);
+
+        // Live VRAM is right at 15360 MiB - 512 KiB (includes 2 MiB cached graphs), so inserting 1 MiB
+        // succeeds by evicting 1 MiB LRU victim k1 to stay <= 15360 MiB!
+        const std::uint64_t near_cap_with_evictable = kShapeGraphDisplayVramCapBytes - (512ULL << 10);
+        CHECK(cache.insert(k3, 103, 1ULL << 20, near_cap_with_evictable));
+        CHECK(cache.size() == 2u);
+        CHECK(destroyed == 1u);  // k1 cleanly destroyed
+        CHECK(!cache.contains(k1));
+
+        // Non-graph VRAM alone exceeds cap headroom -> must reject & destroy incoming handle without evicting!
+        ShapeGraphKey k4{}; k4.n_tok = 4; k4.kv_bucket = 2048; k4.ptr_signature = 0xA2ULL;
+        CHECK(!cache.insert(k4, 104, 1ULL << 20, kShapeGraphDisplayVramCapBytes + (4ULL << 20)));
+        CHECK(destroyed == 2u);  // incoming k4 destroyed
+        CHECK(cache.size() == 2u);
+
+        // Global STRATA_HIP_GRAPH=0 blocks find() and insert() cleanly.
+        set_env_var("STRATA_HIP_GRAPH", "off");
+        CHECK(cache.find(k3) == nullptr);
+        CHECK(!cache.insert(k4, 105, 512ULL << 10, 0u));
+        CHECK(destroyed == 3u);
+        set_env_var("STRATA_HIP_GRAPH", nullptr);
+
+        // Combined KV-grow + ptr invalidation.
+        CHECK(cache.invalidate_kv_grow_or_ptr(2048u, 0xA2ULL) == 1u);  // removes k2
+        CHECK(destroyed == 4u);
+        CHECK(cache.size() == 1u);
+        CHECK(cache.contains(k3));
+    }
+
+    reset_all_env();
+    ++g_tests_passed;
+}
+
 } // namespace
 
 int main() {
@@ -770,8 +885,9 @@ int main() {
     test_model_agnostic_all_architectures();
     test_adversarial_regressions();
     test_shape_specific_multi_shape_decode_mtp_and_invalidation();
+    test_r7_redteam_lru_and_killswitch_regressions();
 
-    std::printf("PASS: hip_graph_bucket_planner_test (%d/9 test groups passed)\n",
+    std::printf("PASS: hip_graph_bucket_planner_test (%d/10 test groups passed)\n",
                 g_tests_passed);
     return 0;
 }

@@ -77,7 +77,12 @@ impl BootCheckReport {
         if self.ok {
             return format!("RX 7800 XT 起動前チェック: 全{}項目正常", self.items.len());
         }
-        let failed: Vec<&str> = self.errors().into_iter().map(|i| i.key).collect();
+        let failed: Vec<&str> = self
+            .items
+            .iter()
+            .filter(|i| i.severity == CheckSeverity::Error)
+            .map(|i| i.key)
+            .collect();
         format!(
             "RX 7800 XT 起動前チェック: {}件の環境設定違反 ({})",
             failed.len(),
@@ -110,7 +115,7 @@ pub fn verify_v0229_env_with<F>(lookup: F) -> BootCheckReport
 where
     F: Fn(&str) -> Option<String>,
 {
-    let mut items = vec![
+    let items = vec![
         check_hw_queues(lookup(ENV_GPU_MAX_HW_QUEUES)),
         check_unset_with_reason(
             ENV_HSA_OVERRIDE_GFX_VERSION,
@@ -154,10 +159,7 @@ where
         ),
     ];
 
-    append_mtp_checks(&mut items, &lookup);
-
-    let ok = items.iter().all(|item| item.severity == CheckSeverity::Pass);
-    BootCheckReport { ok, items }
+    finalize_report(items, &lookup)
 }
 
 /// Ubuntu 24.04.5 LTS / ROCm 10.2 / RX 7800 XT (gfx1101) boot invariant verification.
@@ -170,7 +172,7 @@ pub fn verify_linux_rocm102_env_with<F>(lookup: F) -> BootCheckReport
 where
     F: Fn(&str) -> Option<String>,
 {
-    let mut items = vec![
+    let items = vec![
         check_hw_queues(lookup(ENV_GPU_MAX_HW_QUEUES)),
         check_unset_with_reason(
             ENV_HSA_OVERRIDE_GFX_VERSION,
@@ -197,8 +199,14 @@ where
         check_rocm_ld_library_path(lookup(ENV_ROCM_PATH), lookup(ENV_LD_LIBRARY_PATH)),
     ];
 
-    append_mtp_checks(&mut items, &lookup);
+    finalize_report(items, &lookup)
+}
 
+fn finalize_report<F>(mut items: Vec<BootCheckItem>, lookup: &F) -> BootCheckReport
+where
+    F: Fn(&str) -> Option<String>,
+{
+    append_mtp_checks(&mut items, lookup);
     let ok = items.iter().all(|item| item.severity == CheckSeverity::Pass);
     BootCheckReport { ok, items }
 }
@@ -257,11 +265,7 @@ where
                         let spec_prob = lookup(ENV_STRATA_SPEC_PROB);
                         if val > 0.0 && spec_prob.as_deref().map(str::trim) == Some("1") {
                             let gate = lookup(ENV_STRATA_SPEC_PROB_GATE);
-                            let gate_norm = gate
-                                .as_deref()
-                                .map(|s| s.trim().to_ascii_lowercase())
-                                .unwrap_or_default();
-                            if gate_norm == "top" {
+                            if gate.as_deref().map_or(false, |s| s.trim().eq_ignore_ascii_case("top")) {
                                 items.push(BootCheckItem {
                                     key: tau_key,
                                     severity: CheckSeverity::Pass,
@@ -376,8 +380,11 @@ fn check_unset_or_off(
     reason_ja: &'static str,
 ) -> BootCheckItem {
     let trimmed = actual.as_deref().map(str::trim).unwrap_or("");
-    let norm = trimmed.to_ascii_lowercase();
-    if norm.is_empty() || matches!(norm.as_str(), "0" | "false" | "off") {
+    if trimmed.is_empty()
+        || trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
         BootCheckItem {
             key,
             severity: CheckSeverity::Pass,
@@ -412,16 +419,16 @@ fn check_exact_value(
             message_ja: format!("{}={} を確認しました（正常）。", key, expected),
         }
     } else {
-        let shown = match trimmed {
-            Some(v) if !v.is_empty() => format!("={}", v),
-            _ => " が未設定です".to_string(),
+        let message_ja = match trimmed {
+            Some(v) if !v.is_empty() => format!("{}={}。{}", key, v, remediation_ja),
+            _ => format!("{} が未設定です。{}", key, remediation_ja),
         };
         BootCheckItem {
             key,
             severity: CheckSeverity::Error,
             actual,
             expected,
-            message_ja: format!("{}{}。{}", key, shown, remediation_ja),
+            message_ja,
         }
     }
 }

@@ -150,19 +150,7 @@ template<int TY> inline constexpr bool kHasApplyU = (TY == 16 || TY == 17 || TY 
 
 // LDS-only barrier (#3259, bsorensen110): the staging barriers of the grid / activation tables need the shared-memory stores to be
 // visible, not a global-memory fence; on gfx12 __syncthreads() is s_wait_loadcnt_dscnt 0; s_barrier; global_inv scope:SCOPE_SE.
-__device__ __forceinline__ void iq_sync_lds() {
-#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
-    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
-#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
-    // WGP-safe RDNA3 (gfx1101) LDS-only barrier: waits on lgkmcnt(0) without draining in-flight VMEM loads.
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();   // CUDA and non-RDNA3/4 targets keep the full barrier
-#endif
-}
+__device__ __forceinline__ void iq_sync_lds() { STRATA_HIP_LDS_BARRIER(); }
 
 // PR #8517 compile-time opt-in (default OFF): SWAR sign negation for IQ3_XXS (Split<18>) and IQ3_S (Split<21>).
 // Halves staged LDS grid footprint (IQ3_XXS 512 -> 256 u32s, IQ3_S 1024 -> 512 u32s) and avoids sign-mask LDS lookups.
@@ -172,9 +160,7 @@ __device__ __forceinline__ void iq_sync_lds() {
 
 __device__ __forceinline__ int iq3_swar_neg(uint32_t g, uint32_t nib) {
     // Every iq3xxs_grid (>= 4) and iq3s_grid (>= 1, odd) byte is nonzero, so (g ^ m) + b negates 1-bit masked bytes with no carry.
-    const uint32_t b = ((nib & 0x0Fu) * 0x00204081u) & 0x01010101u;
-    const uint32_t m = (b << 8) - b;
-    return (int) ((g ^ m) + b);
+    return iq_sign_negate_4(g, nib);
 }
 
 template<> inline constexpr bool kSplit<16> = true;

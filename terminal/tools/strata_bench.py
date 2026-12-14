@@ -78,6 +78,18 @@ def usable_key(value) -> str:
     return "" if text.lower() == "none" else text
 
 
+_PATH_USER_RE = re.compile(r"(?i)([A-Za-z]:)?([\\/])(Users|home)([\\/])(?!<)[^\\/\s\"':;,]+")
+_IP4_RE = re.compile(r"\b(?:192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])|169\.254)\.\d{1,3}\.\d{1,3}\b")
+_BEARER_RE = re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
+_PATH_EXT_RE = re.compile(r"\.(gguf|bin|json|pack|txt|jinja|so|dll|exe)$", re.I)
+_PATH_SEP_RE = re.compile(r"[\\/]")
+_QUANT_ARG_RE = re.compile(r"\.(gguf|pack)$|^[\w.-]+$")
+_VENDOR_STUB_RE = re.compile(r"(?i)\s*(nvidia|amd|intel|advanced micro devices)([ -](geforce|radeon|graphics|arc))?\s*")
+_LOG_KEEP_RE = re.compile(r"(?i)expert cache|slots|vram|ready|resident|kv |context|backend|gpu|prefill|mtp|spec|batch|version|hit")
+_SLUG_RE = re.compile(r"[^a-z0-9]+")
+_GPU_NOISE_RE = re.compile(r"(?i)\b(nvidia|geforce|amd|radeon|intel|graphics|corporation)\b")
+
+
 def redactor(extra: list[str] = (), key: str = ""):
     """-> f(text) -> text with this machine's home folders, user and host names, the Strata folder, IP addresses and the
     API key replaced.  Applied to everything that is written or printed from the server's or the machine's own text."""
@@ -103,18 +115,14 @@ def redactor(extra: list[str] = (), key: str = ""):
         add(x, "<private>", True)
     add(usable_key(key), "<key>", word=True, exact=True)
     subs.sort(key=lambda s: -s[2])      # by the text that is replaced: the word wrappers would make a short user name outrank the folder holding it
-    path_user = re.compile(r"(?i)([A-Za-z]:)?([\\/])(Users|home)([\\/])(?!<)[^\\/\s\"':;,]+")
-    ip4 = re.compile(r"\b(?:192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])|169\.254)\.\d{1,3}\.\d{1,3}\b")
-    bearer = re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
-
     def f(text):
         if not isinstance(text, str):
             return text
         for pat, label, _ in subs:
             text = pat.sub(label, text)
-        text = path_user.sub(lambda m: f"{m.group(1) or ''}{m.group(2)}{m.group(3)}{m.group(4)}<user>", text)
-        text = bearer.sub(r"\1<key>", text)
-        return ip4.sub("<ip>", text)
+        text = _PATH_USER_RE.sub(lambda m: f"{m.group(1) or ''}{m.group(2)}{m.group(3)}{m.group(4)}<user>", text)
+        text = _BEARER_RE.sub(r"\1<key>", text)
+        return _IP4_RE.sub("<ip>", text)
     return f
 
 
@@ -127,8 +135,14 @@ def redact_obj(obj, red):
 
 
 # ---------------------------------------------------------------------------------------------------------- HTTP
+def _check_http_url(url: str) -> str:
+    if not url.startswith(("http://", "https://")):
+        raise ValueError(f"unsupported URL scheme: {url!r}")
+    return url
+
+
 def http_json(base: str, path: str, key: str = "", timeout: float = 20):
-    req = urllib.request.Request(base + path, headers={"Authorization": "Bearer " + key} if key else {})
+    req = urllib.request.Request(_check_http_url(base + path), headers={"Authorization": "Bearer " + key} if key else {})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read())
 
@@ -149,7 +163,7 @@ def chat(base: str, key: str, messages: list, max_tokens: int, think: bool = Fal
     if not think:
         body["reasoning_effort"] = "none"
         body["chat_template_kwargs"] = {"enable_thinking": False}
-    req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode("utf-8"),
+    req = urllib.request.Request(_check_http_url(base + "/v1/chat/completions"), data=json.dumps(body).encode("utf-8"),
                                  headers={"Content-Type": "application/json",
                                           **({"Authorization": "Bearer " + key} if key else {})})
     t0 = time.perf_counter()
@@ -210,9 +224,8 @@ def digest(r: dict) -> dict:
     dec, dsrc = t.get("predicted_per_second"), "engine"
     if dec is None and r.get("first") is not None and gen > 1 and r["total"] > r["first"]:
         dec, dsrc = round((gen - 1) / (r["total"] - r["first"]), 1), "client"
-    pp, psrc = t.get("prompt_per_second"), "engine"
-    if pp is None:
-        pp, psrc = None, None
+    pp = t.get("prompt_per_second")
+    psrc = "engine" if pp is not None else None
     return {"ok": r.get("err") is None and r.get("first") is not None,
             "err": r.get("err"), "ttft_s": None if r.get("first") is None else round(r["first"], 3),
             "total_s": round(r["total"], 3), "prompt_tokens": prompt_tokens, "reused_tokens": cached,
@@ -657,8 +670,8 @@ SECRET_KEY = re.compile(r"(?i)key|token|secret|password|auth")
 
 
 def base_if_path(v):
-    if isinstance(v, str) and (("/" in v or "\\" in v) or re.search(r"\.(gguf|bin|json|pack|txt|jinja|so|dll|exe)$", v, re.I)):
-        return re.split(r"[\\/]", v.rstrip("\\/"))[-1]
+    if isinstance(v, str) and (("/" in v or "\\" in v) or _PATH_EXT_RE.search(v)):
+        return _PATH_SEP_RE.split(v.rstrip("\\/"))[-1]
     return v
 
 
@@ -688,7 +701,7 @@ def launch_line(view: dict) -> str:
 
 
 def detect_quant(view: dict) -> str | None:
-    names = [a for a in view.get("args", []) if isinstance(a, str) and re.search(r"\.(gguf|pack)$|^[\w.-]+$", a)]
+    names = [a for a in view.get("args", []) if isinstance(a, str) and _QUANT_ARG_RE.search(a)]
     names += [str(view.get("model_name") or "")]
     for n in names:
         m = QUANT.search(n)
@@ -772,8 +785,7 @@ def collect_machine(base: str, key: str, cfg: dict | None, gpu_arg: str | None =
     served = [n for n in (static.get("gpu_name") or "").split(" + ") if n and n != "?"]
     # the engine's own stub when the driver names no card is the vendor alone ("AMD Radeon"), not a card name:
     # taking it as one would throw away the real name amd-smi read (same guard as strata_cli/bench_facts.py)
-    served = [n for n in served if not re.fullmatch(r"(?i)\s*(nvidia|amd|intel|advanced micro devices)"
-                                                    r"([ -](geforce|radeon|graphics|arc))?\s*", n)]
+    served = [n for n in served if not _VENDOR_STUB_RE.fullmatch(n)]
     if served and not all(n in {g["name"] for g in local["gpus"]} for n in served):
         gpu_names, used = served, []
         local = {**local, "cuda": None}            # the PC's CUDA belongs to cards the engine did not use
@@ -899,14 +911,13 @@ def log_excerpt(path: Path, limit: int = 80) -> list[str]:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return []
-    keep = re.compile(r"(?i)expert cache|slots|vram|ready|resident|kv |context|backend|gpu|prefill|mtp|spec|batch|version|hit")
-    out = [x for x in lines if keep.search(x) and "[strata] done:" not in x]
+    out = [x for x in lines if _LOG_KEEP_RE.search(x) and "[strata] done:" not in x]
     return out[:limit]
 
 
 # --------------------------------------------------------------------------------------------------- the report
 def slug(text: str, limit: int = 40) -> str:
-    s = re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
+    s = _SLUG_RE.sub("-", (text or "").lower()).strip("-")
     return s[:limit].strip("-") or "unknown"
 
 
@@ -924,7 +935,7 @@ def gpu_slug(machine: dict) -> str:
             groups.append([name, 1])
     parts = []
     for name, count in groups:
-        n = re.sub(r"(?i)\b(nvidia|geforce|amd|radeon|intel|graphics|corporation)\b", " ", name)
+        n = _GPU_NOISE_RE.sub(" ", name)
         parts.append(slug(n, 30) if count == 1 else f"{count}x-{slug(n, 30)}")
     return "-plus-".join(parts)[:80].strip("-")
 
@@ -1221,7 +1232,7 @@ def main(argv=None) -> int:
             say(f"  ({len(out['failures'])} failed request(s), {len(out['skipped'])} skipped test(s): see the report)")
         if a.compare:
             say("\nCompared with " + a.compare + ":")
-            say(red(compare_table(load_results(Path(a.compare)), redact_obj(res, lambda s: s))))
+            say(red(compare_table(load_results(Path(a.compare)), res)))
         try:
             shown = d.relative_to(ROOT)
         except ValueError:

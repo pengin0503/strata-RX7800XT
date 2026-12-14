@@ -4,14 +4,15 @@
 // Hard invariants: STRATA_KV_FP8=0 (FP8 rejected), dynamic default-OFF STRATA_INCOHERENCE_DEQUANT.
 
 #include "sota_common_primitives.hpp"
-#include "strata/core/strata_opt_common.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
+#include <string_view>
 #include <vector>
 
 namespace strata::core {
@@ -99,62 +100,64 @@ inline constexpr std::size_t packed_payload_bytes(std::size_t count, std::uint8_
     return (count * static_cast<std::size_t>(bits) + 7u) / 8u;
 }
 
-inline void pack_codes(const std::vector<std::uint8_t>& codes,
-                       std::uint8_t bits,
-                       std::vector<std::uint8_t>& out_packed) {
-    const std::size_t n = codes.size();
-    const std::size_t out_bytes = packed_payload_bytes(n, bits);
-    out_packed.assign(out_bytes, 0u);
-    const std::uint32_t mask = (1u << bits) - 1u;
-    std::size_t bit_pos = 0u;
-    for (std::size_t i = 0u; i < n; ++i) {
-        const std::uint32_t code = static_cast<std::uint32_t>(codes[i]) & mask;
-        const std::size_t byte_idx = bit_pos >> 3u;
-        const std::size_t bit_off = bit_pos & 7u;
-        out_packed[byte_idx] = static_cast<std::uint8_t>(
-            out_packed[byte_idx] | static_cast<std::uint8_t>((code << bit_off) & 0xFFu));
-        if (bit_off + bits > 8u && (byte_idx + 1u) < out_bytes) {
-            out_packed[byte_idx + 1u] = static_cast<std::uint8_t>(
-                out_packed[byte_idx + 1u] | static_cast<std::uint8_t>((code >> (8u - bit_off)) & 0xFFu));
-        }
-        bit_pos += bits;
+inline void pack_code_at(std::uint8_t* out_packed,
+                         std::size_t out_bytes,
+                         std::size_t bit_pos,
+                         std::uint8_t bits,
+                         std::uint32_t code) noexcept {
+    const std::size_t byte_idx = bit_pos >> 3u;
+    const std::size_t bit_off = bit_pos & 7u;
+    out_packed[byte_idx] = static_cast<std::uint8_t>(
+        out_packed[byte_idx] | static_cast<std::uint8_t>((code << bit_off) & 0xFFu));
+    if (bit_off + bits > 8u && (byte_idx + 1u) < out_bytes) {
+        out_packed[byte_idx + 1u] = static_cast<std::uint8_t>(
+            out_packed[byte_idx + 1u] | static_cast<std::uint8_t>((code >> (8u - bit_off)) & 0xFFu));
     }
 }
 
-inline bool unpack_codes(const std::vector<std::uint8_t>& packed,
-                         std::size_t count,
-                         std::uint8_t bits,
-                         std::vector<std::uint8_t>& out_codes) {
-    if (packed.size() != packed_payload_bytes(count, bits)) return false;
-    out_codes.resize(count);
-    const std::uint32_t mask = (1u << bits) - 1u;
-    std::size_t bit_pos = 0u;
-    for (std::size_t i = 0u; i < count; ++i) {
-        const std::size_t byte_idx = bit_pos >> 3u;
-        const std::size_t bit_off = bit_pos & 7u;
-        std::uint32_t val = static_cast<std::uint32_t>(packed[byte_idx]) >> bit_off;
-        if (bit_off + bits > 8u) {
-            val |= static_cast<std::uint32_t>(packed[byte_idx + 1u]) << (8u - bit_off);
-        }
-        out_codes[i] = static_cast<std::uint8_t>(val & mask);
-        bit_pos += bits;
+inline std::uint8_t unpack_code_at(const std::uint8_t* packed,
+                                   std::size_t bit_pos,
+                                   std::uint8_t bits,
+                                   std::uint32_t mask) noexcept {
+    const std::size_t byte_idx = bit_pos >> 3u;
+    const std::size_t bit_off = bit_pos & 7u;
+    std::uint32_t val = static_cast<std::uint32_t>(packed[byte_idx]) >> bit_off;
+    if (bit_off + bits > 8u) {
+        val |= static_cast<std::uint32_t>(packed[byte_idx + 1u]) << (8u - bit_off);
     }
-    return true;
+    return static_cast<std::uint8_t>(val & mask);
 }
 
 }  // namespace incoherence_dequant_detail
 
 inline bool incoherence_dequant_enabled() noexcept {
-    return env_flag_enabled(kEnvIncoherenceDequant);
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return false;
+#else
+    const char* raw = std::getenv(kEnvIncoherenceDequant);
+    return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
+#endif
 }
 
 inline bool incoherence_fp8_env_requested() noexcept {
-    const char* raw = opt::detail::read_env_cstr(kEnvIncoherenceKvFp8);
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return false;
+#else
+    const char* raw = std::getenv(kEnvIncoherenceKvFp8);
     if (raw == nullptr || raw[0] == '\0') return false;
-    return !(sota_common::ascii_iequals(raw, "0") ||
-             sota_common::ascii_iequals(raw, "false") ||
-             sota_common::ascii_iequals(raw, "off") ||
-             sota_common::ascii_iequals(raw, "no"));
+    std::string_view sv(raw);
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+        sv.remove_suffix(1);
+    }
+    if (sv.empty()) return false;
+    return !(sv == "0" ||
+             sota_common::ascii_iequals(sv, "false") ||
+             sota_common::ascii_iequals(sv, "off") ||
+             sota_common::ascii_iequals(sv, "no"));
+#endif
 }
 
 inline bool incoherence_fp8_invariant_ok() noexcept {
@@ -253,6 +256,18 @@ inline const char* incoherence_status_name(IncoherenceStatus status) noexcept {
     return "unknown";
 }
 
+namespace incoherence_dequant_detail {
+
+inline constexpr bool bits_match_format(std::uint8_t bits, IncoherenceNumericFormat fmt) noexcept {
+    if (bits != 2u && bits != 3u && bits != 4u) return false;
+    if (fmt == IncoherenceNumericFormat::Int2Incoherence && bits != 2u) return false;
+    if (fmt == IncoherenceNumericFormat::Int3Incoherence && bits != 3u) return false;
+    if (fmt == IncoherenceNumericFormat::Int4Incoherence && bits != 4u) return false;
+    return true;
+}
+
+}  // namespace incoherence_dequant_detail
+
 struct IncoherencePlanRequest {
     IncoherenceTargetArch target_arch = IncoherenceTargetArch::Gfx1101Rdna3Wave32;
     std::uint32_t block_size = 32u;
@@ -326,23 +341,18 @@ inline IncoherenceBlockPlan plan_incoherence_block_dequant(const IncoherencePlan
         plan.status = IncoherenceStatus::InvalidBlockSize;
         return plan;
     }
-
-    if ((req.requested_format == IncoherenceNumericFormat::Int2Incoherence && req.bits != 2u) ||
-        (req.requested_format == IncoherenceNumericFormat::Int3Incoherence && req.bits != 3u) ||
-        (req.requested_format == IncoherenceNumericFormat::Int4Incoherence && req.bits != 4u) ||
-        (req.bits != 2u && req.bits != 3u && req.bits != 4u)) {
+    if (!incoherence_dequant_detail::bits_match_format(req.bits, req.requested_format)) {
         plan.status = IncoherenceStatus::UnsupportedBitWidth;
         return plan;
     }
 
-    const std::uint8_t resolved_bits = req.bits;
     plan.block_size = req.block_size;
-    plan.bits = resolved_bits;
-    plan.lut_entries = 1u << resolved_bits;
+    plan.bits = req.bits;
+    plan.lut_entries = 1u << req.bits;
     plan.fwht_stages = incoherence_dequant_detail::log2_pow2(req.block_size);
 
     plan.payload_bytes = static_cast<std::uint32_t>(
-        incoherence_dequant_detail::packed_payload_bytes(req.block_size, resolved_bits));
+        incoherence_dequant_detail::packed_payload_bytes(req.block_size, req.bits));
     plan.scale_bytes = req.fp16_scale ? 2u : 4u;
     plan.total_block_bytes = plan.payload_bytes + plan.scale_bytes;
     plan.fp16_block_bytes = req.block_size * 2u;
@@ -353,15 +363,13 @@ inline IncoherenceBlockPlan plan_incoherence_block_dequant(const IncoherencePlan
 
     const std::uint32_t elems_per_gpu_lane = (req.block_size == 64u) ? 2u : 1u;
     const std::uint32_t packed_regs = (plan.payload_bytes > 16u) ? 2u : 1u;
+    plan.zero_lds_lut = true;
 
     switch (req.target_arch) {
         case IncoherenceTargetArch::Gfx1101Rdna3Wave32:
             plan.lut_storage = IncoherenceLutStorage::VgprWave32Lut;
             plan.lanes_per_exec_unit = sota_common::kRx7800XtWaveSize;
             plan.vgpr_count = packed_regs + 1u + (elems_per_gpu_lane * 2u) + 2u;
-            plan.zmm_register_count = 0u;
-            plan.lds_bytes = 0u;
-            plan.zero_lds_lut = true;
             plan.isa_lut_instruction = "v_perm_b32 + ds_bpermute_b32 (Wave32 VGPR LUT)";
             plan.isa_fwht_instruction = "v_add_f32/v_sub_f32 + DPP16/ds_bpermute_b32";
             break;
@@ -369,29 +377,19 @@ inline IncoherenceBlockPlan plan_incoherence_block_dequant(const IncoherencePlan
             plan.lut_storage = IncoherenceLutStorage::Warp32PrmtLut;
             plan.lanes_per_exec_unit = sota_common::kRtx3060WarpSize;
             plan.vgpr_count = packed_regs + 1u + (elems_per_gpu_lane * 2u) + 2u;
-            plan.zmm_register_count = 0u;
-            plan.lds_bytes = 0u;
-            plan.zero_lds_lut = true;
             plan.isa_lut_instruction = "prmt.b32 + __shfl_sync (Warp32 register LUT)";
             plan.isa_fwht_instruction = "fma.rn.f32 + __shfl_xor_sync butterfly";
             break;
         case IncoherenceTargetArch::Zen5Avx512Vbmi2:
             plan.lut_storage = IncoherenceLutStorage::Avx512VpermbLut;
             plan.lanes_per_exec_unit = 16u;
-            plan.vgpr_count = 0u;
             plan.zmm_register_count = 1u + (req.block_size / 16u) + 2u;
-            plan.lds_bytes = 0u;
-            plan.zero_lds_lut = true;
             plan.isa_lut_instruction = "vpermb (AVX-512 VBMI2 ZMM byte-permute LUT)";
             plan.isa_fwht_instruction = "vaddps/vsubps + vpermd/vshuff32x4 FWHT";
             break;
         case IncoherenceTargetArch::GenericScalar:
             plan.lut_storage = IncoherenceLutStorage::ScalarTableFallback;
             plan.lanes_per_exec_unit = 1u;
-            plan.vgpr_count = 0u;
-            plan.zmm_register_count = 0u;
-            plan.lds_bytes = 0u;
-            plan.zero_lds_lut = true;
             plan.isa_lut_instruction = "scalar_lut_index";
             plan.isa_fwht_instruction = "scalar_fwht_butterfly";
             break;
@@ -408,13 +406,13 @@ inline IncoherenceStatus fwht_orthonormal_inplace_f32(float* data, std::size_t n
     if (data == nullptr || n == 0u) return IncoherenceStatus::InvalidBlockSize;
     if (!incoherence_dequant_detail::is_power_of_two(n)) return IncoherenceStatus::NonPowerOfTwoBlockSize;
     if (n > kIncoherenceMaxCodecBlockSize) return IncoherenceStatus::InvalidBlockSize;
+
+    std::array<double, kIncoherenceMaxCodecBlockSize> tmp;
     for (std::size_t i = 0u; i < n; ++i) {
         if (std::isnan(data[i])) return IncoherenceStatus::NaNDetected;
         if (std::isinf(data[i])) return IncoherenceStatus::InfDetected;
+        tmp[i] = static_cast<double>(data[i]);
     }
-
-    std::array<double, kIncoherenceMaxCodecBlockSize> tmp{};
-    for (std::size_t i = 0u; i < n; ++i) tmp[i] = static_cast<double>(data[i]);
 
     for (std::size_t stride = 1u; stride < n; stride <<= 1u) {
         const std::size_t step = stride << 1u;
@@ -429,7 +427,7 @@ inline IncoherenceStatus fwht_orthonormal_inplace_f32(float* data, std::size_t n
     }
 
     const double inv_sqrt_n = 1.0 / std::sqrt(static_cast<double>(n));
-    std::array<float, kIncoherenceMaxCodecBlockSize> out_f32{};
+    std::array<float, kIncoherenceMaxCodecBlockSize> out_f32;
     for (std::size_t i = 0u; i < n; ++i) {
         const float val = static_cast<float>(tmp[i] * inv_sqrt_n);
         if (std::isnan(val)) return IncoherenceStatus::NaNDetected;
@@ -502,15 +500,20 @@ inline IncoherenceEncodedBlock encode_incoherence_block_f32(
         out.status = IncoherenceStatus::InvalidBlockSize;
         return out;
     }
-    if ((cfg.format == IncoherenceNumericFormat::Int2Incoherence && cfg.bits != 2u) ||
-        (cfg.format == IncoherenceNumericFormat::Int3Incoherence && cfg.bits != 3u) ||
-        (cfg.format == IncoherenceNumericFormat::Int4Incoherence && cfg.bits != 4u) ||
-        (cfg.bits != 2u && cfg.bits != 3u && cfg.bits != 4u)) {
+    if (!incoherence_dequant_detail::bits_match_format(cfg.bits, cfg.format)) {
         out.status = IncoherenceStatus::UnsupportedBitWidth;
         return out;
     }
 
-    std::vector<float> rotated(count);
+    auto make_zero_block = [&]() -> IncoherenceEncodedBlock& {
+        out.scale = 0.0f;
+        out.is_zero_block = true;
+        out.packed_codes.assign(incoherence_dequant_detail::packed_payload_bytes(count, cfg.bits), 0u);
+        out.status = IncoherenceStatus::Ok;
+        return out;
+    };
+
+    std::array<float, kIncoherenceMaxCodecBlockSize> rotated;
     double sum_sq = 0.0;
     float max_abs_in = 0.0f;
     for (std::size_t i = 0u; i < count; ++i) {
@@ -526,11 +529,7 @@ inline IncoherenceEncodedBlock encode_incoherence_block_f32(
 
     out.block_size = static_cast<std::uint32_t>(count);
     if (max_abs_in <= kIncoherenceZeroNormEps || sum_sq <= 0.0) {
-        out.scale = 0.0f;
-        out.is_zero_block = true;
-        out.packed_codes.assign(incoherence_dequant_detail::packed_payload_bytes(count, cfg.bits), 0u);
-        out.status = IncoherenceStatus::Ok;
-        return out;
+        return make_zero_block();
     }
 
     const IncoherenceStatus fwht_st = fwht_orthonormal_inplace_f32(rotated.data(), count);
@@ -555,24 +554,25 @@ inline IncoherenceEncodedBlock encode_incoherence_block_f32(
     }
 
     if (!std::isfinite(scale) || scale <= kIncoherenceZeroNormEps) {
-        out.scale = 0.0f;
-        out.is_zero_block = true;
-        out.packed_codes.assign(incoherence_dequant_detail::packed_payload_bytes(count, cfg.bits), 0u);
-        out.status = IncoherenceStatus::Ok;
-        return out;
+        return make_zero_block();
     }
 
     const float inv_scale = 1.0f / scale;
     const bool use_inv_scale = std::isnormal(inv_scale);
-    std::vector<std::uint8_t> codes(count);
+    const std::size_t out_bytes = incoherence_dequant_detail::packed_payload_bytes(count, cfg.bits);
+    const std::uint32_t mask = (1u << cfg.bits) - 1u;
+    out.packed_codes.assign(out_bytes, 0u);
+    std::size_t bit_pos = 0u;
     for (std::size_t i = 0u; i < count; ++i) {
         const float norm_y = use_inv_scale ? (rotated[i] * inv_scale) : (rotated[i] / scale);
-        codes[i] = incoherence_dequant_detail::nearest_code_index(norm_y, lut, lut_size);
+        const std::uint32_t code =
+            static_cast<std::uint32_t>(incoherence_dequant_detail::nearest_code_index(norm_y, lut, lut_size)) & mask;
+        incoherence_dequant_detail::pack_code_at(out.packed_codes.data(), out_bytes, bit_pos, cfg.bits, code);
+        bit_pos += cfg.bits;
     }
 
     out.scale = scale;
     out.is_zero_block = false;
-    incoherence_dequant_detail::pack_codes(codes, cfg.bits, out.packed_codes);
     out.status = IncoherenceStatus::Ok;
     return out;
 }
@@ -625,12 +625,6 @@ inline IncoherenceDecodedBlock decode_incoherence_block_f32(
         return out;
     }
 
-    std::vector<std::uint8_t> codes;
-    if (!incoherence_dequant_detail::unpack_codes(encoded.packed_codes, n, encoded.bits, codes)) {
-        out.status = IncoherenceStatus::CorruptedBlock;
-        return out;
-    }
-
     const bool use_gaussian = (encoded.quant_mode == IncoherenceQuantMode::GaussianLloydMaxCodebook);
     std::size_t lut_size = 0u;
     const float* lut = incoherence_dequant_detail::select_lut(encoded.bits, use_gaussian, lut_size);
@@ -639,15 +633,20 @@ inline IncoherenceDecodedBlock decode_incoherence_block_f32(
         return out;
     }
 
+    const std::uint32_t mask = (1u << encoded.bits) - 1u;
+    const std::uint8_t* packed_ptr = encoded.packed_codes.data();
     out.weights.resize(n);
+    std::size_t bit_pos = 0u;
     for (std::size_t i = 0u; i < n; ++i) {
-        const std::size_t idx = codes[i];
+        const std::size_t idx =
+            incoherence_dequant_detail::unpack_code_at(packed_ptr, bit_pos, encoded.bits, mask);
         if (idx >= lut_size) {
             out.weights.clear();
             out.status = IncoherenceStatus::CorruptedBlock;
             return out;
         }
         out.weights[i] = lut[idx] * encoded.scale;
+        bit_pos += encoded.bits;
     }
 
     const IncoherenceStatus fwht_st = fwht_orthonormal_inplace_f32(out.weights.data(), n);

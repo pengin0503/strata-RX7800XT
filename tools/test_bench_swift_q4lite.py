@@ -338,5 +338,29 @@ class SwiftBench(SwiftFiles):
         self.assertEqual(self.run_bench("--dry-run", "--needle-passed", "4", "--needle-total", "3"), 1)
 
 
+
+    def test_round7_kld_bool_negative_limit_and_swap_meminfo_guards(self):
+        # Booleans, negative KL, Inf, and invalid limits must all be rejected.
+        for bad_kls in ([False], [True], [-1e-6], [float("inf")], [float("-inf")], ["0.0"]):
+            with self.subTest(bad_kls=bad_kls):
+                with self.assertRaises(ValueError):
+                    bench.check_kld_gate(bad_kls)
+        for bad_limit in (float("nan"), float("inf"), -0.001, True):
+            with self.subTest(bad_limit=bad_limit):
+                with self.assertRaises(ValueError):
+                    bench.check_kld_gate([0.0], limit=bad_limit)
+
+        # Negative SwapTotal / SwapFree in /proc/meminfo must be rejected.
+        bad_meminfo = self.paths["out"].with_name("bad_meminfo")
+        bad_meminfo.write_text("SwapTotal: -4 kB\nSwapFree: 0 kB\n")
+        with self.assertRaises(ValueError):
+            bench.swap_used_kib(bad_meminfo)
+
+        # Exceeding MALL_SAFE_CAP_MIB in an arm must be rejected.
+        with patch.dict(bench.ARMS, {"bad-mall": ("L2_PF", "0", "2", {"L2_PF_MIB": "64"})}):
+            with self.assertRaises(ValueError):
+                bench.arm_env("bad-mall")
+
+
 if __name__ == "__main__":
     unittest.main()

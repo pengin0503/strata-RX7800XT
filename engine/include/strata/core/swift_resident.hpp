@@ -82,6 +82,8 @@ struct SwiftResident {
                     ids[r] = picked[r];
                     weights[r] = updated[r] * scale;
                 }
+            } else {
+                return 0;
             }
         }
         return changes;

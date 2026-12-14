@@ -134,20 +134,11 @@ __device__ __forceinline__ float warp_reduce_max_f32(float v) {
 }
 
 __device__ __forceinline__ void warp_reduce_first_xor(float& bv, int& bi) {
-#if STRATA_SAMPLER_DPP_WAVE32
     take_first(bv, bi, shfl_xor_f32<16>(bv), shfl_xor_i32<16>(bi));
     take_first(bv, bi, shfl_xor_f32<8>(bv), shfl_xor_i32<8>(bi));
     take_first(bv, bi, shfl_xor_f32<4>(bv), shfl_xor_i32<4>(bi));
     take_first(bv, bi, shfl_xor_f32<2>(bv), shfl_xor_i32<2>(bi));
     take_first(bv, bi, shfl_xor_f32<1>(bv), shfl_xor_i32<1>(bi));
-#else
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_xor_sync(kWarpFullMask, bv, off);
-        const int oi = __shfl_xor_sync(kWarpFullMask, bi, off);
-        take_first(bv, bi, ov, oi);
-    }
-#endif
 }
 
 __device__ __forceinline__ void warp_reduce_first_down(float& bv, int& bi) {
@@ -345,6 +336,19 @@ sampler_greedy_cluster_kernel(const float* __restrict__ logits, int n_vocab, int
 }
 #endif  // !__HIPCC__
 
+__device__ __forceinline__ void softmax_normalize_warp(double* ex, int n, int lane) {
+    __syncwarp();
+    double sum = 0.0;
+    if (lane == 0) for (int i = 0; i < n; ++i) sum += ex[i];
+    sum = shfl_bcast0_f64(sum);
+    if (sum > 0.0 && isfinite(sum)) {
+        for (int i = lane; i < n; i += kWarpSize) ex[i] = ex[i] / sum;
+    } else {
+        for (int i = lane; i < n; i += kWarpSize) ex[i] = (i == 0) ? 1.0 : 0.0;
+    }
+    __syncwarp();
+}
+
 // Shared Wave32 top_p -> min_p -> temperature -> softmax probability chain.
 // Writes normalized probabilities into `ex[0..n_keep)` and returns `n_keep` in every lane.
 // Guards against all-NaN / all--inf shortlists without altering any finite path (dKLD=0).
@@ -362,16 +366,7 @@ __device__ int sampled_probs_warp(const float* sel_logit, int k, const SamplerPa
     }
     if (p.top_p < 1.0f) {
         for (int i = lane; i < k; i += kWarpSize) ex[i] = exp((double) sel_logit[i] - (double) mx);
-        __syncwarp();
-        double sum = 0.0;
-        if (lane == 0) for (int i = 0; i < k; ++i) sum += ex[i];
-        sum = shfl_bcast0_f64(sum);
-        if (sum > 0.0 && isfinite(sum)) {
-            for (int i = lane; i < k; i += kWarpSize) ex[i] = ex[i] / sum;
-        } else {
-            for (int i = lane; i < k; i += kWarpSize) ex[i] = (i == 0) ? 1.0 : 0.0;
-        }
-        __syncwarp();
+        softmax_normalize_warp(ex, k, lane);
         int cut = k;
         if (lane == 0) {
             double cum = 0.0;
@@ -405,16 +400,7 @@ __device__ int sampled_probs_warp(const float* sel_logit, int k, const SamplerPa
         return 1;
     }
     for (int i = lane; i < n_keep; i += kWarpSize) ex[i] = exp((double) (sel_logit[i] * inv_t) - (double) smx);
-    __syncwarp();
-    double sum = 0.0;
-    if (lane == 0) for (int i = 0; i < n_keep; ++i) sum += ex[i];
-    sum = shfl_bcast0_f64(sum);
-    if (sum > 0.0 && isfinite(sum)) {
-        for (int i = lane; i < n_keep; i += kWarpSize) ex[i] = ex[i] / sum;
-    } else {
-        for (int i = lane; i < n_keep; i += kWarpSize) ex[i] = (i == 0) ? 1.0 : 0.0;
-    }
-    __syncwarp();
+    softmax_normalize_warp(ex, n_keep, lane);
     return n_keep;
 }
 
@@ -448,52 +434,10 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
     }
 }
 
-// Reference sampled kernel (`STRATA_OLD_SAMPLER=1`).
-__global__ void STRATA_SAMPLER_LAUNCH_BOUNDS(1024, 1)
-sampler_kernel(const float* __restrict__ logits, int n_vocab, int n_tokens,
-               const int* __restrict__ history, int history_len, const SamplerParams p,
-               int* __restrict__ out) {
-    const int t = blockIdx.x;
-    if (t >= n_tokens) return;
-    const float* l = logits + (size_t) t * n_vocab;
-
-    int hlen = 0;
-    const int* hrow = penalty_window_row(history, history_len, t, p.penalty_last_n, hlen);
-    extern __shared__ unsigned int penal_bits[];
-    const bool use_bits = init_vocab_penalty_bitmap(penal_bits, n_vocab, hrow, hlen);
-
-    const int k = sampled_k(p.top_k, n_vocab);
-    __shared__ int sel_ids[kSelMax];
-    __shared__ float sel_logit[kSelMax];
-    __shared__ double ex[kSelMax];
-    __shared__ float sv[32];
-    __shared__ int si[32];
-    for (int i = 0; i < k; ++i) {
-        float bv = neg_inf_f32();
-        int best = n_vocab;
-        for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
-            bool taken = false;
-            for (int j = 0; j < i; ++j) if (sel_ids[j] == v) { taken = true; break; }
-            if (taken) continue;
-            const float raw = p.logit_bias ? l[v] + p.logit_bias[v] : l[v];
-            const float s = apply_penalties(raw, bitmap_hit_count(use_bits, penal_bits, hrow, hlen, v, p.penalty_freq), p);
-            if (s > bv) { bv = s; best = v; }
-        }
-        if (block_reduce_first(bv, best, n_vocab, sv, si)) {
-            sel_ids[i] = (best < n_vocab) ? best : 0;
-            sel_logit[i] = bv;
-        }
-        __syncthreads();
-    }
-    if ((threadIdx.x >> 5) != 0) return;
-    sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex);
-}
-
-// One-block sampled path (`STRATA_SAMPLER_ONE_BLOCK=1`, or split fallback): O(k * n_vocab).
-__global__ void STRATA_SAMPLER_LAUNCH_BOUNDS(1024, 1)
-sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history,
-                         int history_len, const SamplerParams p, int* __restrict__ out) {
-    const int t = blockIdx.x;
+template <bool UsePrevBound>
+__device__ __forceinline__ void sampler_one_block_impl(const float* __restrict__ logits, int n_vocab, int t,
+                                                       const int* __restrict__ history, int history_len,
+                                                       const SamplerParams& p, int* __restrict__ out) {
     const float* l = logits + (size_t) t * n_vocab;
 
     int hlen = 0;
@@ -513,20 +457,48 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
         float bv = neg_inf_f32();
         int best = n_vocab;
         for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
+            if constexpr (!UsePrevBound) {
+                bool taken = false;
+                for (int j = 0; j < i; ++j) if (sel_ids[j] == v) { taken = true; break; }
+                if (taken) continue;
+            }
             const float raw = p.logit_bias ? l[v] + p.logit_bias[v] : l[v];
             const float s = apply_penalties(raw, bitmap_hit_count(use_bits, penal_bits, hrow, hlen, v, p.penalty_freq), p);
-            if ((s < prev_v || (s == prev_v && v > prev_i)) && s > bv) { bv = s; best = v; }
+            if constexpr (UsePrevBound) {
+                if ((s < prev_v || (s == prev_v && v > prev_i)) && s > bv) { bv = s; best = v; }
+            } else {
+                if (s > bv) { bv = s; best = v; }
+            }
         }
         if (block_reduce_first(bv, best, n_vocab, sv, si)) {
             sel_ids[i] = (best < n_vocab) ? best : 0;
             sel_logit[i] = bv;
         }
         __syncthreads();
-        prev_v = sel_logit[i];
-        prev_i = sel_ids[i];
+        if constexpr (UsePrevBound) {
+            prev_v = sel_logit[i];
+            prev_i = sel_ids[i];
+        }
     }
     if ((threadIdx.x >> 5) != 0) return;
     sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex);
+}
+
+// Reference sampled kernel (`STRATA_OLD_SAMPLER=1`).
+__global__ void STRATA_SAMPLER_LAUNCH_BOUNDS(1024, 1)
+sampler_kernel(const float* __restrict__ logits, int n_vocab, int n_tokens,
+               const int* __restrict__ history, int history_len, const SamplerParams p,
+               int* __restrict__ out) {
+    const int t = blockIdx.x;
+    if (t >= n_tokens) return;
+    sampler_one_block_impl<false>(logits, n_vocab, t, history, history_len, p, out);
+}
+
+// One-block sampled path (`STRATA_SAMPLER_ONE_BLOCK=1`, or split fallback): O(k * n_vocab).
+__global__ void STRATA_SAMPLER_LAUNCH_BOUNDS(1024, 1)
+sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history,
+                         int history_len, const SamplerParams p, int* __restrict__ out) {
+    sampler_one_block_impl<true>(logits, n_vocab, blockIdx.x, history, history_len, p, out);
 }
 
 // ---- SPLIT top_k constants ----
@@ -926,7 +898,7 @@ spec_verify_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_voca
     if (dec == 2) {
         for (int i = lane; i < n_keep; i += kWarpSize) {
             double wi;
-            if (point) {
+            if (point || qid == nullptr) {
                 wi = sel_ids[i] == d ? 0.0 : ex[i];
             } else {
                 double qi = 0.0;
@@ -991,7 +963,7 @@ bool env_flag(const char* name) {
 }
 
 bool gumbel_env() {
-    return env_flag("STRATA_SPEC_GUMBEL");
+    return strata::core::coupled_gumbel_env();
 }
 
 SampledPath sampled_path() {

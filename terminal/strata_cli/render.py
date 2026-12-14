@@ -12,6 +12,7 @@ from strata_cli.client import card_link, complete_slots
 
 
 VIEWS = ("overview", "serving", "requests", "engine", "hardware", "logs")
+_GIB = float(1 << 30)
 
 
 def activity_continuity_notice(snapshot: dict) -> str | None:
@@ -109,25 +110,38 @@ def _cluster_width(cluster: str) -> int:
     return width
 
 
+def _clip_with_width(value: Any, width: int) -> tuple[str, int]:
+    limit = max(0, width)
+    text = str(value) if value is not None else "--"
+    if limit == 0:
+        return "", 0
+    if text.isascii() and text.isprintable():
+        clipped = text[:limit]
+        return clipped, len(clipped)
+    cells = 0
+    out = []
+    for cluster in _clusters(text):
+        needed = _cluster_width(cluster)
+        if cells + needed > limit:
+            break
+        out.append(cluster)
+        cells += needed
+    return "".join(out), cells
+
+
 def display_width(value: str) -> int:
+    if isinstance(value, str) and value.isascii() and value.isprintable():
+        return len(value)
     return sum(_cluster_width(cluster) for cluster in _clusters(value))
 
 
 def safe(value: Any, width: int = 80) -> str:
-    cells = 0
-    out = []
-    for cluster in _clusters(value):
-        needed = _cluster_width(cluster)
-        if cells + needed > max(0, width):
-            break
-        out.append(cluster)
-        cells += needed
-    return "".join(out)
+    return _clip_with_width(value, width)[0]
 
 
 def field(value: Any, width: int) -> str:
-    text = safe(value, width)
-    return text + " " * max(0, width - display_width(text))
+    text, cells = _clip_with_width(value, width)
+    return text + " " * max(0, width - cells)
 
 
 def number(value: Any, unit: str = "", digits: int = 0) -> str:
@@ -260,7 +274,7 @@ def _device(row: dict, width: int) -> str:
     label = f"GPU {idx if idx is not None else '?'}"
     used, total = _nonneg_num(row.get("mem_used")), _nonneg_num(row.get("mem_total"))
     unified = shares_memory(row.get("name")) and used is None and total is None      # S8: no "--/--" for a chip that has no memory of its own
-    mem = "shared memory" if unified else f"{number(used / 2**30 if used is not None else None, '', 1)}/{number(total / 2**30 if total is not None else None, ' GiB', 1)}"
+    mem = "shared memory" if unified else f"{number(used / _GIB if used is not None else None, '', 1)}/{number(total / _GIB if total is not None else None, ' GiB', 1)}"
     if width < 80:
         return _line(f"{label:<7} {mem:<17} util {number(row.get('util'), '%')}", width)
     name = short_gpu(row.get("name")) if row.get("name") else None
@@ -353,9 +367,10 @@ def _stage_in_flight(work: dict, width: int) -> str:
 
 def _device_detail(row: dict, topology: dict, width: int) -> list[str]:
     used, total = _nonneg_num(row.get("mem_used")), _nonneg_num(row.get("mem_total"))
-    used_gib = used / 2**30 if used is not None else None
-    total_gib = total / 2**30 if total is not None else None
+    used_gib = used / _GIB if used is not None else None
+    total_gib = total / _GIB if total is not None else None
     unified = shares_memory(row.get("name"))
+    link = "" if unified else card_link(row)
     return ["DEVICE DETAIL  (read only)",
             _line(f"GPU {number(row.get('index'))}   {safe(row.get('name'), 30)}", width),
             _line((f"Memory shared with the computer   Util {number(row.get('util'), '%')}" if unified and used_gib is None and total_gib is None else
@@ -364,7 +379,7 @@ def _device_detail(row: dict, topology: dict, width: int) -> list[str]:
                   # this card's own ceiling (NVML's enforced limit, sysfs power1_cap): the tile above shows the two
                   # cards' limits added together, so the card you picked needs its own
                   (f" of {number(row.get('power_limit'), ' W')}" if row.get("power_limit") is not None else "") +
-                  ("   PCIe not used (memory is shared)" if unified else f"   Link {card_link(row)}" if card_link(row) else ""), width),
+                  ("   PCIe not used (memory is shared)" if unified else f"   Link {link}" if link else ""), width),
             _line(f"Placement {safe(topology.get('mode'), 24)}; split {safe(topology.get('configured_split'), 24)}", width),
             _device_stage(topology, row.get("index"), width)]
 
@@ -427,7 +442,7 @@ def _wide_serving(lines: list[str], snapshot: dict, width: int, height: int,
             row = devices[i]
             used, total = _nonneg_num(row.get("mem_used")), _nonneg_num(row.get("mem_total"))
             memory = ("shared" if shares_memory(row.get("name")) and used is None and total is None else           # S8
-                      f"{number(used / 2**30 if used is not None else None, '', 1)}/{number(total / 2**30 if total is not None else None, '', 1)}G")
+                      f"{number(used / _GIB if used is not None else None, '', 1)}/{number(total / _GIB if total is not None else None, '', 1)}G")
             right.append(_line(f"{'>' if i == index else ' '} GPU {number(row.get('index')):<2} {field(row.get('name'), 8)} {memory:<11} {number(row.get('util'), '%'):>4} {number(row.get('temp'), 'C'):>4} {number(row.get('power'), 'W'):>5}", width-left_width-2))
     else:
         right.append("Per-device sensors unavailable")
@@ -470,7 +485,7 @@ def render_view(snapshot: dict, view: str, width: int = 80, height: int = 24,
     out = _render_view(snapshot, view, width, height, selected, frozen, filter_text, glyphs, connection, serving_pane, detail, connection_state, connect)
     if glyphs != "unicode":
         return out
-    return "\n".join(("─" * len(line.rstrip()) if len(line.strip()) >= 20 and set(line.strip()) == {"-"} else line) for line in out.split("\n"))
+    return "\n".join(("─" * len(line.rstrip()) if len(s := line.strip()) >= 20 and not s.strip("-") else line) for line in out.split("\n"))
 
 
 def _render_view(snapshot: dict, view: str, width: int = 80, height: int = 24,
@@ -586,7 +601,7 @@ def _render_view(snapshot: dict, view: str, width: int = 80, height: int = 24,
                     lines.append(_device(row, width))
                     if detail:
                         mem_used_v = _nonneg_num(row.get('mem_used'))
-                        lines += [f"VRAM {number(mem_used_v / 2**30 if mem_used_v is not None else None, ' GiB', 1)}",
+                        lines += [f"VRAM {number(mem_used_v / _GIB if mem_used_v is not None else None, ' GiB', 1)}",
                                   f"Util {number(row.get('util'), '%')}  Temp {number(row.get('temp'), ' C')}  Power {number(row.get('power'), ' W')}",
                                   _device_stage(topology, row.get("index"), width)]
                 else:
@@ -707,11 +722,10 @@ def _render_view(snapshot: dict, view: str, width: int = 80, height: int = 24,
         rows = [("LIVE", row) for row in active] + [("DONE", row) for row in shown]
         lines += [f"Live {len(active)}  /  recent {len(shown)}   No prompt bodies" + (f"   Filter: {safe(filter_text, 20)}  (Esc clears)" if filter_text else ""), ""]
         if rows:
-            index = min(max(0, selected), len(rows) - 1)
             capacity = max(1, height - len(lines) - (10 if detail else 4))
-            start = min(max(0, index - capacity // 2), max(0, len(rows) - capacity))
-            lines.append(f"Requests {start + 1}-{min(start + capacity, len(rows))} of {len(rows)}  (Up/Down scroll; Enter detail)")
-            for i in range(start, min(start + capacity, len(rows))):
+            index, start, end = _row_window(rows, selected, capacity)
+            lines.append(f"Requests {start + 1}-{end} of {len(rows)}  (Up/Down scroll; Enter detail)")
+            for i in range(start, end):
                 kind, row = rows[i]
                 cursor = ">" if i == index else " "
                 if kind == "LIVE":
@@ -779,7 +793,7 @@ def _render_view(snapshot: dict, view: str, width: int = 80, height: int = 24,
             lines.append("No per-device sensor readings")
         ram = snapshot.get("ram") or {}
         used, total = _nonneg_num(ram.get("used")), _nonneg_num(ram.get("total"))
-        lines += ["", f"RAM {number(used / 2**30 if used is not None else None, ' GiB', 1)} / {number(total / 2**30 if total is not None else None, ' GiB', 1)}"]
+        lines += ["", f"RAM {number(used / _GIB if used is not None else None, ' GiB', 1)} / {number(total / _GIB if total is not None else None, ' GiB', 1)}"]
     else:
         activity = snapshot.get("activity") or {}
         lines += ["Recent request activity (redacted; no prompt or tool content)", ""]

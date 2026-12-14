@@ -23,8 +23,13 @@
 #ifndef STRATA_HIP_LDS_BARRIER
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
-    defined(__gfx1153__) || defined(__gfx1200__) || defined(__gfx1201__))
-#define STRATA_HIP_LDS_BARRIER() do { __builtin_amdgcn_s_waitcnt(0xc07f); __builtin_amdgcn_s_barrier(); } while (0)
+    defined(__gfx1153__))
+#define STRATA_HIP_LDS_BARRIER() do { \
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); \
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10)); \
+    __builtin_amdgcn_s_barrier(); \
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); \
+} while (0)
 #else
 #define STRATA_HIP_LDS_BARRIER() __syncthreads()
 #endif
@@ -58,10 +63,10 @@ __device__ __forceinline__ float warp_sum(float x) {
     x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x162, 0xF, 0xF, false));
     x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x161, 0xF, 0xF, false));
 #else
-    x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), (8 << 10) | 0x1F));
-    x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), (4 << 10) | 0x1F));
-    x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), (2 << 10) | 0x1F));
-    x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), (1 << 10) | 0x1F));
+    x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x8000 | (8 << 10) | 0x1F));
+    x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x8000 | (4 << 10) | 0x1F));
+    x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x8000 | (2 << 10) | 0x1F));
+    x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x8000 | (1 << 10) | 0x1F));
 #endif
     return x;
 #else

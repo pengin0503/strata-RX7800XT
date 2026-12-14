@@ -29,7 +29,7 @@ import {
   type StoreCore,
   type Toast,
 } from './store-types';
-import type { Session, ToolCall } from './types';
+import type { ChatMessage, Session, ToolCall } from './types';
 
 export interface SessionsDeps {
   pushToast: (tone: Toast['tone'], title: string, body?: string, action?: Toast['action']) => string;
@@ -44,9 +44,20 @@ export interface SessionsDeps {
   releasedMessages: Map<string, string[]>;
 }
 
-const TS_TERMINAL = ['completed', 'cancelled', 'failed', 'interrupted'];
+const TS_TERMINAL = new Set(['completed', 'cancelled', 'failed', 'interrupted']);
+const TS_ABORTED = new Set(['failed', 'cancelled', 'interrupted']);
 const TS_WORKING = () => tr('Working on a copy of your files. Follow the progress in the sidebar.');
 const TS_READY = () => tr('The result is ready. Switch between Original and Updated, or compare them side by side.');
+
+const sumMessageTokens = (messages: readonly ChatMessage[]): number =>
+  messages.reduce((n, m) => n + (typeof m.tokens === 'number' && Number.isFinite(m.tokens) ? m.tokens : 0), 0);
+
+const sleepAbortable = (ms: number, signal?: AbortSignal) => new Promise<void>(resolve => {
+  if (signal?.aborted) { resolve(); return; }
+  const onAbort = () => { clearTimeout(t); resolve(); };
+  const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+  signal?.addEventListener('abort', onAbort, { once: true });
+});
 
 export function createSessionsController(core: StoreCore, deps: SessionsDeps) {
   const chatTransport = createHttpTransport();
@@ -160,8 +171,7 @@ export function createSessionsController(core: StoreCore, deps: SessionsDeps) {
     if (rev !== null && sessionWriter.rev(id) >= rev) return;
     if (here && (core.liveTurns.has(id) || sessionWriter.dirty(here))) return;
     const got = await chatTransport.get(id).catch(() => null);
-    if (!got) return;
-    if (locallyDeletedSessions.has(id)) return;
+    if (!got || locallyDeletedSessions.has(id)) return;
     const latestState = core.getState();
     const fresh = latestState.sessions.find(s => s.id === id);
     if (fresh && (core.liveTurns.has(id) || sessionWriter.dirty(fresh))) return;
@@ -268,9 +278,7 @@ export function createSessionsController(core: StoreCore, deps: SessionsDeps) {
   /* ---------------------------------------------------------- session CRUD */
 
   function togglePin(id: string) {
-    const sessions = core.getState().sessions.map((s) => (s.id === id ? { ...s, pinned: !s.pinned } : s));
-    persistSessions(sessions);
-    core.set({ sessions });
+    patchSession(id, (s) => ({ ...s, pinned: !s.pinned }), false);
   }
 
   function setChatPreferences(id: string | undefined, preferences: NonNullable<Session['preferences']>) {
@@ -342,9 +350,7 @@ export function createSessionsController(core: StoreCore, deps: SessionsDeps) {
 
   function markRead(id: string) {
     const at = new Date().toISOString();
-    const sessions = core.getState().sessions.map((s) => (s.id === id ? { ...s, lastReadAt: at } : s));
-    persistSessions(sessions);
-    core.set({ sessions });
+    patchSession(id, (s) => ({ ...s, lastReadAt: at }), false);
   }
 
   function selectSession(id: string) {
@@ -412,9 +418,7 @@ export function createSessionsController(core: StoreCore, deps: SessionsDeps) {
   }
 
   function renameSession(id: string, title: string) {
-    const sessions = core.getState().sessions.map((s) => (s.id === id ? { ...s, title, defaultTitle: false } : s));
-    persistSessions(sessions);
-    core.set({ sessions });
+    patchSession(id, (s) => ({ ...s, title, defaultTitle: false }), false);
   }
 
   function dismissAgent(sessionId: string, agentId: string) {
@@ -438,12 +442,12 @@ export function createSessionsController(core: StoreCore, deps: SessionsDeps) {
       const session = core.getState().sessions.find(s => s.id === sessionId);
       const current = session?.timeSkips?.find(r => r.id === run.id);
       if (!current || current.startedAt !== run.startedAt || !session?.messages.some(m => m.timeSkipId === run.id && m.role === 'assistant')) return;
-      patchSession(sessionId, s => ({
-        ...s,
-        updatedAt: new Date().toISOString(),
-        timeSkips: s.timeSkips?.map(r => (r.id === run.id ? { ...r, completedAt: run.startedAt + TIME_SKIP_DURATION } : r)),
-        messages: s.messages.map(m => (m.timeSkipId === run.id && m.role === 'assistant' ? { ...m, content: 'The updated result is ready. Switch between Original and Updated, or compare them side by side. This example uses sample outputs and simulated checks.' } : m)),
-      }));
+      patchRun(
+        sessionId,
+        run.id,
+        r => ({ ...r, completedAt: run.startedAt + TIME_SKIP_DURATION }),
+        'The updated result is ready. Switch between Original and Updated, or compare them side by side. This example uses sample outputs and simulated checks.',
+      );
     }, Number.isFinite(run.startedAt) ? Math.max(0, run.startedAt + TIME_SKIP_DURATION - Date.now()) : 0));
   }
 
@@ -451,11 +455,12 @@ export function createSessionsController(core: StoreCore, deps: SessionsDeps) {
     const run = core.getState().sessions.find(s => s.id === sessionId)?.timeSkips?.find(r => r.id === runId);
     if (!run) return;
     const next = { ...run, startedAt: Date.now(), completedAt: undefined, retainedVersion: undefined };
-    patchSession(sessionId, s => ({
-      ...s,
-      timeSkips: s.timeSkips?.map(r => (r.id === runId ? next : r)),
-      messages: s.messages.map(m => (m.timeSkipId === runId && m.role === 'assistant' ? { ...m, content: 'Revising the saved draft. Follow the result in the sidebar. This example uses sample outputs and simulated checks.' } : m)),
-    }));
+    patchRun(
+      sessionId,
+      runId,
+      () => next,
+      'Revising the saved draft. Follow the result in the sidebar. This example uses sample outputs and simulated checks.',
+    );
     scheduleTimeSkip(sessionId, next);
   }
 
@@ -542,13 +547,6 @@ export function createSessionsController(core: StoreCore, deps: SessionsDeps) {
     }
   }
 
-  const sleepAbortable = (ms: number, signal?: AbortSignal) => new Promise<void>(resolve => {
-    if (signal?.aborted) { resolve(); return; }
-    const onAbort = () => { clearTimeout(t); resolve(); };
-    const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
-
   const followingTimeSkips = new Set<string>();
   async function followTimeSkip(sessionId: string, runId: string, ownedTurn?: LiveTurn) {
     const key = sessionId + ':' + runId;
@@ -565,7 +563,7 @@ export function createSessionsController(core: StoreCore, deps: SessionsDeps) {
         try { job = (await api.get<{ run: TimeSkipJob }>('/api/timeskip/status?id=' + encodeURIComponent(run.job.id), signal)).run; misses = 0; }
         catch { if (signal?.aborted) return; misses += 1; }
         if (signal?.aborted) return;
-        if (job && TS_TERMINAL.includes(job.phase)) {
+        if (job && TS_TERMINAL.has(job.phase)) {
           let files: TimeSkipFile[] = [], extra: Partial<TimeSkipJob> = {};
           for (let tryNo = 0; tryNo < 4; tryNo++) {
             if (signal?.aborted) return;
@@ -578,7 +576,7 @@ export function createSessionsController(core: StoreCore, deps: SessionsDeps) {
           if (signal?.aborted) return;
           const finished = { ...job, ...forkFields(job as unknown as Record<string, unknown>) };
           patchRun(sessionId, runId, r => ({ ...r, completedAt: Date.now(), job: { ...r.job!, ...finished, ...extra } }), timeSkipEnding(finished, files));
-          if (files.length > 0 && !['failed', 'cancelled', 'interrupted'].includes(finished.phase)) {
+          if (files.length > 0 && !TS_ABORTED.has(finished.phase)) {
             patchSession(sessionId, s => ({ ...s, previewOpen: timeSkipTabId(runId) }));
           }
           return;
@@ -607,7 +605,7 @@ export function createSessionsController(core: StoreCore, deps: SessionsDeps) {
   async function keepTimeSkip(sessionId: string, runId: string, version: TimeSkipVersion) {
     const run = core.getState().sessions.find(s => s.id === sessionId)?.timeSkips?.find(r => r.id === runId);
     const job = run?.job;
-    if (!run || !job?.id || !job.phase || !TS_TERMINAL.includes(job.phase)) return;
+    if (!run || !job?.id || !job.phase || !TS_TERMINAL.has(job.phase)) return;
     if ((run.retainedVersion ?? 'original') === version && !(isForkJob(job) && run.retainedVersion === undefined)) {
       patchRun(sessionId, runId, r => ({ ...r, retainedVersion: version }));
       return;
@@ -691,6 +689,7 @@ export function createSessionsController(core: StoreCore, deps: SessionsDeps) {
 
     const now = new Date().toISOString();
     const named = customTitle?.trim();
+    const kept = source.messages.slice(0, at + 1);
     const branch: Session = {
       ...source,
       id: uid('s'),
@@ -698,9 +697,9 @@ export function createSessionsController(core: StoreCore, deps: SessionsDeps) {
       defaultTitle: false,
       createdAt: now,
       updatedAt: now,
-      messages: source.messages.slice(0, at + 1).map((m) => ({ ...m, id: uid('m') })),
+      messages: kept.map((m) => ({ ...m, id: uid('m') })),
       tokensIn: 0,
-      tokensOut: source.messages.slice(0, at + 1).reduce((n, m) => n + (typeof m.tokens === 'number' && Number.isFinite(m.tokens) ? m.tokens : 0), 0),
+      tokensOut: sumMessageTokens(kept),
       statsAvailable: false,
     };
     const sessions = [branch, ...state.sessions];
@@ -721,12 +720,10 @@ export function createSessionsController(core: StoreCore, deps: SessionsDeps) {
     const prompt = source.messages[at].content;
     const branchId = branchFrom(messageId);
     if (!branchId) return null;
-    patchSession(branchId, s => ({
-      ...s,
-      messages: s.messages.slice(0, -1),
-      tokensIn: 0,
-      tokensOut: s.messages.slice(0, -1).reduce((n, m) => n + (typeof m.tokens === 'number' && Number.isFinite(m.tokens) ? m.tokens : 0), 0),
-    }));
+    patchSession(branchId, s => {
+      const kept = s.messages.slice(0, -1);
+      return { ...s, messages: kept, tokensIn: 0, tokensOut: sumMessageTokens(kept) };
+    });
     safeSessionStorageSet(`strata.chat-draft.${branchId}`, prompt);
     return prompt;
   }
@@ -736,7 +733,10 @@ export function createSessionsController(core: StoreCore, deps: SessionsDeps) {
     const source = state.sessions.find(s => s.id === state.activeSession);
     if (!source || state.streaming) return;
     const end = messageId ? source.messages.findIndex(m => m.id === messageId) : source.messages.length - 1;
-    const user = source.messages.slice(0, end + 1).reverse().find(m => m.role === 'user');
+    let user: ChatMessage | undefined;
+    for (let i = Math.min(end, source.messages.length - 1); i >= 0; i--) {
+      if (source.messages[i].role === 'user') { user = source.messages[i]; break; }
+    }
     if (!user) return;
     const prompt = rewindTo(user.id);
     if (prompt !== null) {
@@ -768,10 +768,14 @@ export function createSessionsController(core: StoreCore, deps: SessionsDeps) {
     }));
   }
 
-  const lastAnswer = (sessionId: string) =>
-    [...(core.getState().sessions.find(s => s.id === sessionId)?.messages ?? [])]
-      .reverse()
-      .find(m => m.role === 'assistant' && !m.local);
+  const lastAnswer = (sessionId: string): ChatMessage | undefined => {
+    const msgs = core.getState().sessions.find(s => s.id === sessionId)?.messages;
+    if (!msgs) return undefined;
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i].role === 'assistant' && !msgs[i].local) return msgs[i];
+    }
+    return undefined;
+  };
 
   const loopScheduler = new LoopScheduler({
     async send(sessionId, { text, shown }) {
@@ -798,9 +802,7 @@ export function createSessionsController(core: StoreCore, deps: SessionsDeps) {
   }
 
   function dismissChat(id: string) {
-    const sessions = core.getState().sessions.map(s => (s.id === id ? { ...s, ackedAt: new Date().toISOString() } : s));
-    persistSessions(sessions);
-    core.set({ sessions });
+    patchSession(id, s => ({ ...s, ackedAt: new Date().toISOString() }), false);
   }
 
   function answerChatTool(sessionId: string, messageId: string, toolId: string, approved: boolean) {

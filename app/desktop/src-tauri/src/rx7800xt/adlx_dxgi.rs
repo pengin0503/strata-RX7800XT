@@ -147,6 +147,18 @@ struct RawSample {
     dxgi_budget_mib: Option<u32>,
 }
 
+impl RawSample {
+    const fn unavailable() -> Self {
+        Self {
+            source: TelemetrySource::Unavailable,
+            tbp_watts: None,
+            t_mem_c: None,
+            vram_global_used_mib: None,
+            dxgi_budget_mib: None,
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod platform {
     use super::{RawSample, TelemetrySource};
@@ -242,10 +254,13 @@ mod platform {
 
     impl DxgiHandle {
         fn init() -> Option<Self> {
-            let dll_name: Vec<u16> = "dxgi.dll\0".encode_utf16().collect();
+            const DXGI_DLL_W: [u16; 9] = [
+                b'd' as u16, b'x' as u16, b'g' as u16, b'i' as u16,
+                b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+            ];
             let dll = unsafe {
                 LoadLibraryExW(
-                    dll_name.as_ptr(),
+                    DXGI_DLL_W.as_ptr(),
                     ptr::null_mut(),
                     LOAD_LIBRARY_SEARCH_SYSTEM32,
                 )
@@ -290,7 +305,8 @@ mod platform {
                 } else {
                     unsafe { com_release(a1) };
                 }
-                idx += 1;
+                let Some(next_idx) = idx.checked_add(1) else { break };
+                idx = next_idx;
             }
             unsafe { com_release(factory) };
 
@@ -358,20 +374,14 @@ mod platform {
                     dxgi_budget_mib: Some(budget),
                 };
             }
-            RawSample {
-                source: TelemetrySource::Unavailable,
-                tbp_watts: None,
-                t_mem_c: None,
-                vram_global_used_mib: None,
-                dxgi_budget_mib: None,
-            }
+            RawSample::unavailable()
         }
     }
 }
 
 #[cfg(not(target_os = "windows"))]
 mod platform {
-    use super::{RawSample, TelemetrySource};
+    use super::RawSample;
 
     pub struct Backend;
 
@@ -381,13 +391,7 @@ mod platform {
         }
 
         pub fn sample(&mut self) -> RawSample {
-            RawSample {
-                source: TelemetrySource::Unavailable,
-                tbp_watts: None,
-                t_mem_c: None,
-                vram_global_used_mib: None,
-                dxgi_budget_mib: None,
-            }
+            RawSample::unavailable()
         }
     }
 }

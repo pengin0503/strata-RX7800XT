@@ -36,6 +36,14 @@ MAX_APPLICATION_BYTES = 8 * 1024
 MAX_AGE_SECONDS = 30 * 24 * 3600
 ALLOWED_SETTINGS = {"--pcie-frac", "--spec-min-p", "--pool-workers",
                     "--adapt-every", "--adapt-swaps", "--adapt-decay"}
+_HEX32_RE = re.compile(r"[0-9a-f]{32}")
+_HEX64_RE = re.compile(r"[0-9a-f]{64}")
+_ASCII_INT_RE = re.compile(r"[0-9]+")
+_APPLICATION_KEYS = frozenset({
+    "schema_version", "kind", "report_id", "report_body_sha256", "source_config",
+    "profile_revision", "before_config_sha256", "after_config_sha256",
+    "settings_path", "before_settings_sha256", "after_settings_sha256",
+})
 
 
 def _full_folder(name: str):
@@ -190,7 +198,7 @@ def _validate_settings(settings: object) -> dict[str, str]:
             if not 0 <= number <= 1:
                 raise ProfileError(f"calibration setting {flag} must be in 0..1", 5)
         else:
-            if not raw.isdecimal() or not 1 <= int(raw) <= 8192:
+            if not _ASCII_INT_RE.fullmatch(raw) or not 1 <= int(raw) <= 8192:
                 raise ProfileError(f"calibration setting {flag} must be a positive whole number", 5)
         out[flag] = raw
     return out
@@ -311,7 +319,7 @@ def _measure_locked(ref: str, path: Path, profile: dict | None, revision: str | 
     if not output.parent.is_dir():                    # before the 19 minute sweep, not after it (#3187)
         raise ProfileError("report output directory does not exist", 5)
     identity = _identity(path, cfg, profile, revision)
-    cal =_full_folder("tools.calibrate")
+    cal = _full_folder("tools.calibrate")
     execute = runner or cal.run
     runner_cfg = _runtime_cfg(cfg, profile)
     runner_cfg["exe"] = str(_resolved(cfg["exe"], cfg, path))
@@ -340,7 +348,7 @@ def _measure_locked(ref: str, path: Path, profile: dict | None, revision: str | 
               "identity": identity, "applicable": unchanged, "settings": settings,
               "measurements": result["report"]}
     if job_id is not None:
-        if not re.fullmatch(r"[0-9a-f]{32}", job_id):
+        if not _HEX32_RE.fullmatch(job_id):
             raise ProfileError("calibration job ID is invalid", 5)
         report["operation_id"] = job_id
     report["body_sha256"] = _body_sha256(report)
@@ -354,7 +362,8 @@ def _measure_locked(ref: str, path: Path, profile: dict | None, revision: str | 
 
 def load_report(path: Path) -> dict:
     try:
-        if not stat.S_ISREG(path.lstat().st_mode) or path.stat().st_size > MAX_REPORT_BYTES:
+        st = path.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_REPORT_BYTES:
             raise ProfileError("calibration report must be a regular file under 2 MiB", 5)
         report = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError) as exc:
@@ -368,7 +377,7 @@ def load_report(path: Path) -> dict:
             not isinstance(report.get("source_config"), str) or \
             type(report.get("created_at")) not in (int, float) or \
             not math.isfinite(report["created_at"]) or \
-            not re.fullmatch(r"[0-9a-f]{32}", str(report.get("report_id", ""))):
+            not _HEX32_RE.fullmatch(str(report.get("report_id", ""))):
         raise ProfileError("unsupported calibration report", 5)
     _validate_settings(report.get("settings"))
     if report.get("body_sha256") != _body_sha256(report):
@@ -528,10 +537,7 @@ def _load_application(path: Path, report: dict) -> dict:
         if isinstance(exc, ProfileError):
             raise
         raise ProfileError(f"cannot read calibration application record ({type(exc).__name__})", 5) from None
-    expected_keys = {"schema_version", "kind", "report_id", "report_body_sha256", "source_config",
-                     "profile_revision", "before_config_sha256", "after_config_sha256",
-                     "settings_path", "before_settings_sha256", "after_settings_sha256"}
-    if not isinstance(data, dict) or set(data) != expected_keys or \
+    if not isinstance(data, dict) or set(data) != _APPLICATION_KEYS or \
             type(data.get("schema_version")) is not int or data["schema_version"] != 1 or \
             data.get("kind") != "strata.engine.calibration.application" or \
             data.get("report_id") != report["report_id"] or \
@@ -542,10 +548,10 @@ def _load_application(path: Path, report: dict) -> dict:
             not Path(data["settings_path"]).is_absolute() or \
             not (data.get("before_settings_sha256") is None or
                  isinstance(data["before_settings_sha256"], str) and
-                 re.fullmatch(r"[0-9a-f]{64}", data["before_settings_sha256"])) or \
+                 _HEX64_RE.fullmatch(data["before_settings_sha256"])) or \
             not isinstance(data.get("after_settings_sha256"), str) or \
-            not re.fullmatch(r"[0-9a-f]{64}", data["after_settings_sha256"]) or \
-            not all(isinstance(data.get(key), str) and re.fullmatch(r"[0-9a-f]{64}", data[key])
+            not _HEX64_RE.fullmatch(data["after_settings_sha256"]) or \
+            not all(isinstance(data.get(key), str) and _HEX64_RE.fullmatch(data[key])
                     for key in ("before_config_sha256", "after_config_sha256")) or \
             data["before_config_sha256"] != report["identity"].get("source_sha256"):
         raise ProfileError("calibration application record has an unsupported shape", 5)
@@ -645,19 +651,7 @@ def _apply_locked(ref: str, path: Path, profile: dict | None, revision: str | No
         _replace_bytes(settings_path, new_settings)
     except Exception as exc:
         # Restore both stores if either write failed; backups remain for manual recovery.
-        failed = False
-        try:
-            _replace_bytes(path, source)
-        except OSError:
-            failed = True
-        try:
-            if previous_settings is None:
-                settings_path.unlink(missing_ok=True)
-            else:
-                _replace_bytes(settings_path, previous_settings)
-        except OSError:
-            failed = True
-        if failed:
+        if _restore_stores(path, source, settings_path, previous_settings):
             raise ProfileError(f"calibration apply failed ({type(exc).__name__}); restore from {backup}", 6) from None
         raise ProfileError(f"calibration apply failed ({type(exc).__name__}); config restored", 6) from None
     return {"changed": candidate_bytes != source, "report_id": report.get("report_id"), "source_config": str(path),
@@ -666,6 +660,23 @@ def _apply_locked(ref: str, path: Path, profile: dict | None, revision: str | No
             "previous_sha256": hashlib.sha256(source).hexdigest(),
             "current_sha256": hashlib.sha256(candidate_bytes).hexdigest(), "smoke_output_tokens": token_count,
             "setup_settings_persisted": True}
+
+
+def _restore_stores(config_path: Path, prev_config: bytes, settings_path: Path, prev_settings: bytes | None) -> bool:
+    """Best-effort restore of both config and settings files; returns True if either restore failed."""
+    failed = False
+    try:
+        _replace_bytes(config_path, prev_config)
+    except OSError:
+        failed = True
+    try:
+        if prev_settings is None:
+            settings_path.unlink(missing_ok=True)
+        else:
+            _replace_bytes(settings_path, prev_settings)
+    except OSError:
+        failed = True
+    return failed
 
 
 def _saved_bytes(path: Path, *, required: bool = True, owner_only: bool = False) -> bytes | None:
@@ -771,19 +782,7 @@ def rollback_result(ref: str, report_path: Path, *, exclusive_ack: bool = False,
             elif before_settings != current_settings:
                 _replace_bytes(settings_path, before_settings)
         except Exception as exc:
-            failed = False
-            try:
-                _replace_bytes(path, current_config)
-            except OSError:
-                failed = True
-            try:
-                if current_settings is None:
-                    settings_path.unlink(missing_ok=True)
-                else:
-                    _replace_bytes(settings_path, current_settings)
-            except OSError:
-                failed = True
-            if failed:
+            if _restore_stores(path, current_config, settings_path, current_settings):
                 raise ProfileError(f"calibration rollback failed ({type(exc).__name__}); "
                                    f"manual recovery may be needed from {application['backup']}", 6) from None
             raise ProfileError(f"calibration rollback failed ({type(exc).__name__}); applied state restored", 6) from None

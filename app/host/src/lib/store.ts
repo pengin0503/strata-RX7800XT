@@ -113,6 +113,10 @@ export {
 };
 export type { AppState, ChatDefaults, Prefs, Toast };
 
+const CTRL_CHARS_RE = /[\x00-\x1f]/g;
+const CURRENCY_CODE_RE = /^[A-Za-z]{3}$/;
+const SAFE_FILENAME_RE = /[<>:"/\\|?*\x00-\x1f]/g;
+
 const PREFS_DEFAULTS: Prefs = {
   language: 'en',
   fontFamily: '',
@@ -168,21 +172,23 @@ function loadPrefs(): Prefs {
       const raw = safeLocalStorageGet(key);
       if (!raw) continue;
       const parsed = JSON.parse(raw) as Partial<Prefs>;
+      const price = Number(parsed.electricityPrice);
+      const checkedAt = Number(parsed.lastAutoUpdateCheckAt);
       return {
         ...PREFS_DEFAULTS,
         ...parsed,
         language: validLanguage(parsed.language) ? parsed.language : 'en',
-        fontFamily: typeof parsed.fontFamily === 'string' ? parsed.fontFamily.slice(0, 128).replace(/[\x00-\x1f]/g, '') : '',
+        fontFamily: typeof parsed.fontFamily === 'string' ? parsed.fontFamily.slice(0, 128).replace(CTRL_CHARS_RE, '') : '',
         ...savedSizes(parsed, CONTENT_FS_MIN, CONTENT_FS_MAX),
         sizeDefaults: SIZE_DEFAULTS_VERSION,
-        electricityPrice: Number.isFinite(Number(parsed.electricityPrice)) && Number(parsed.electricityPrice) > 0 && Number(parsed.electricityPrice) < 1000 ? Number(parsed.electricityPrice) : 0,
-        electricityCurrency: typeof parsed.electricityCurrency === 'string' && /^[A-Za-z]{3}$/.test(parsed.electricityCurrency) ? parsed.electricityCurrency.toUpperCase() : '',
+        electricityPrice: Number.isFinite(price) && price > 0 && price < 1000 ? price : 0,
+        electricityCurrency: typeof parsed.electricityCurrency === 'string' && CURRENCY_CODE_RE.test(parsed.electricityCurrency) ? parsed.electricityCurrency.toUpperCase() : '',
         doneSound: parsed.doneSound === true,
         approvalNotify: parsed.approvalNotify === true,
         numberQuotes: parsed.numberQuotes === true,
         hideFailedTools: typeof parsed.hideFailedTools === 'boolean' ? parsed.hideFailedTools : undefined,
         autoUpdateCheck: parsed.autoUpdateCheck === true,
-        lastAutoUpdateCheckAt: Number.isFinite(Number(parsed.lastAutoUpdateCheckAt)) ? Number(parsed.lastAutoUpdateCheckAt) : 0,
+        lastAutoUpdateCheckAt: Number.isFinite(checkedAt) ? checkedAt : 0,
         autoChatTitle: parsed.autoChatTitle === true,
         whileBusy: validWhileBusy(parsed.whileBusy) ? parsed.whileBusy : 'wait',
         replyWidth: validReplyWidth(parsed.replyWidth),
@@ -202,10 +208,11 @@ void setTranslationLanguage(prefs.language);
 
 let lastApprovalNotice = '';
 
-let state: AppState = {
-  ...createInitialAppState(prefs, loadSessions(), prefs.hideFailedTools ?? HIDE_FAILED_TOOLS_BY_DEFAULT),
-  hideFailedTools: prefs.hideFailedTools ?? HIDE_FAILED_TOOLS_BY_DEFAULT,
-};
+let state: AppState = createInitialAppState(
+  prefs,
+  loadSessions(),
+  prefs.hideFailedTools ?? HIDE_FAILED_TOOLS_BY_DEFAULT,
+);
 
 const listeners = new Set<() => void>();
 const liveTurns = new Map<string, LiveTurn>();
@@ -361,7 +368,7 @@ async function announcePortNotice() {
   try {
     const shell = await api.get<{ portNotice: { wanted: number; used: number; terminal?: boolean; reserved?: boolean } | null }>('/api/shell');
     if (shell.portNotice?.terminal) pushToast('warn', tr('A model is already running from the Terminal'), tr('A model started with strata launch is using port {0}, so Strata opened on port {1} instead. The Terminal’s page on port {0} asks for its own API key, and this app does not use that page. To load a model here, stop the Terminal’s one first (strata launch --stop). Your chats stay on disk; only window preferences depend on the port.', [shell.portNotice.wanted, shell.portNotice.used]));
-    else if(shell.portNotice?.reserved)pushToast('warn',tr('Port {0} is reserved by the system',[shell.portNotice.wanted]),tr('Nothing is using port {0}, but the system keeps it back; on Windows this is often WSL (mirrored networking), Hyper-V or Docker. Strata started on port {1} and will use it again next time, so your chats and settings stay in one place. To choose a port yourself, open Settings and set App port. Your chats stay on disk; only window preferences depend on the port.',[shell.portNotice.wanted,shell.portNotice.used]));
+    else if (shell.portNotice?.reserved) pushToast('warn', tr('Port {0} is reserved by the system', [shell.portNotice.wanted]), tr('Nothing is using port {0}, but the system keeps it back; on Windows this is often WSL (mirrored networking), Hyper-V or Docker. Strata started on port {1} and will use it again next time, so your chats and settings stay in one place. To choose a port yourself, open Settings and set App port. Your chats stay on disk; only window preferences depend on the port.', [shell.portNotice.wanted, shell.portNotice.used]));
     else if (shell.portNotice) pushToast('warn', tr('Strata could not use its port'), tr('Port {0} is used by another program, so Strata started on port {1}. Your chats stay on disk; close the other program and restart Strata to return to port {0}.', [shell.portNotice.wanted, shell.portNotice.used]));
   } catch { /* a browser or an older host has no shell */ }
 }
@@ -447,13 +454,10 @@ export function pruneExpiredArchivedSessions(_now = Date.now()): number {
 }
 
 export function toggleArchive(id: string, nowIso = new Date().toISOString()) {
-  const sessions = state.sessions.map((s) => {
-    if (s.id !== id) return s;
+  patchSession(id, (s) => {
     const nextArchived = !s.archived;
     return { ...s, archived: nextArchived, archivedAt: nextArchived ? nowIso : undefined };
-  });
-  persistSessions(sessions);
-  set({ sessions });
+  }, false);
 }
 
 export function setActiveWorkspace(id: string) {
@@ -505,12 +509,13 @@ export async function deleteDamagedChat(id: string) {
 }
 
 export function newSession(): Session {
+  const now = new Date().toISOString();
   const session: Session = {
     id: uid('s'),
     title: 'New conversation',
     defaultTitle: true,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
+    createdAt: now,
+    updatedAt: now,
     messages: [],
     workspace: state.workspaces.find(w => w.id === state.activeWorkspace)?.path ?? state.workspacePath,
     tokensIn: 0,
@@ -559,8 +564,9 @@ export function addAgentAsk(sessionId: string, frame: { callId?: unknown; questi
   const ask = readAsk(frame);
   if (ask && loopScheduler.isRunning(sessionId)) { void answerAgentAsk(sessionId, ask.callId, null).catch(() => {}); return; }
   if (!ask) return;
-  const known = (state.agentAsks[sessionId] ?? []).some(a => a.callId === ask.callId);
-  setAsks(sessionId, [...(state.agentAsks[sessionId] ?? []).filter(a => a.callId !== ask.callId), ask]);
+  const currentAsks = state.agentAsks[sessionId] ?? [];
+  const known = currentAsks.some(a => a.callId === ask.callId);
+  setAsks(sessionId, [...currentAsks.filter(a => a.callId !== ask.callId), ask]);
   if (!known) void questionAsked(state.approvalNotify);
 }
 
@@ -589,7 +595,8 @@ export async function sendOversized(mode: 'file' | 'preview') {
   if (!failed) return;
   let reply: { message?: string };
   try {
-    reply = await api.post<{ message?: string }>('/api/chat/oversize', { sessionId: failed.sessionId, mode, text: failed.prompt, nativeModelId: nativeState()?.instances.length ? nativeState()?.defaultId : undefined });
+    const n = nativeState();
+    reply = await api.post<{ message?: string }>('/api/chat/oversize', { sessionId: failed.sessionId, mode, text: failed.prompt, nativeModelId: n?.instances.length ? n.defaultId : undefined });
   } catch {
     pushToast('error', 'The message could not be prepared. Try a shorter message.');
     return;
@@ -609,7 +616,7 @@ export function exportConversation() {
   if (!session) return;
   const text = '# ' + session.title + '\n\n' + session.messages.map(m => '## ' + m.role + '\n\n' + (m.role === 'assistant' ? tidyAnswer(m.content) : m.content)).join('\n\n');
   const url = URL.createObjectURL(new Blob([text], { type: 'text/markdown' }));
-  const safeName = session.title.replace(/[<>:"/\\|?*\x00-\x1f]/g, '').trim().slice(0, 60) || 'conversation';
+  const safeName = session.title.replace(SAFE_FILENAME_RE, '').trim().slice(0, 60) || 'conversation';
   const a = document.createElement('a'); a.href = url; a.download = safeName + '.md'; a.style.display = 'none';
   document.body.append(a); a.click(); a.remove();
   setTimeout(() => { try { URL.revokeObjectURL(url); } catch { } }, 1000);
@@ -629,9 +636,10 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
   }
   const resume = options.goalAction === 'resume';
   const planStart = options.planId;
-  const loopCommand = options.fromLoop || resume || planStart || reattach ? null : parseLoop(text.trim());
+  const trimmedText = text.trim();
+  const loopCommand = options.fromLoop || resume || planStart || reattach ? null : parseLoop(trimmedText);
   if (loopCommand) { await sessCtrl.runLoopCommand(loopCommand); return; }
-  const demoPrompt = resume || planStart || reattach ? null : timeSkipPrompt(text.trim());
+  const demoPrompt = resume || planStart || reattach ? null : timeSkipPrompt(trimmedText);
   if (demoPrompt !== null) {
     if (demoPrompt && (state.remoteModel || nativeState()?.instances.some(i => i.status === 'ready'))) void sessCtrl.startTimeSkipReal(demoPrompt);
     else if (state.connection === 'live' && demoPrompt) pushToast('info', 'Load a model first', 'Time-skip works on a loaded model. Choose one on the Models tab, then try again.');
@@ -639,15 +647,16 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
     else sessCtrl.startTimeSkipDemo(demoPrompt);
     return;
   }
+  const native = nativeState();
   if (state.connection === 'live' && !reattach) {
-    if (!nativeState() && !state.remoteModel && !state.library?.loaded) { pushToast('info', 'Still starting up', 'Strata is still checking your models. Try again in a moment.'); return; }
-    const why = noModelNotice(nativeState(), { remote: !!state.remoteModel, libraryLoaded: !!state.library?.loaded });
+    if (!native && !state.remoteModel && !state.library?.loaded) { pushToast('info', 'Still starting up', 'Strata is still checking your models. Try again in a moment.'); return; }
+    const why = noModelNotice(native, { remote: !!state.remoteModel, libraryLoaded: !!state.library?.loaded });
     if (why) { pushToast('info', why.title, why.message); return; }
   }
-  const pictureCheck = pictureStatus(nativeState(), state.remoteModel, state.providers);
+  const pictureCheck = pictureStatus(native, state.remoteModel, state.providers);
   if (!reattach && pendingChatPhotos(state.activeSession).length && !pictureCheck.ok) { pushToast('error', 'This model cannot read pictures', tr(pictureCheck.message)); return; }
   const pictures = reattach ? [] : takeChatPhotos(state.activeSession);
-  const body = text.trim() || (pictures.length ? 'Describe this picture.' : '');
+  const body = trimmedText || (pictures.length ? 'Describe this picture.' : '');
   if (!body && !resume && !planStart && !reattach) return;
 
   let sessionId = reattach ?? state.activeSession;
@@ -658,21 +667,22 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
     if (prev) { prev.abort.abort(); markTurn(sessionId, null, prev); }
   }
 
+  const currentSess = state.sessions.find(s => s.id === sessionId);
+  const currentMsgs = currentSess?.messages ?? [];
   const quoteSources = takeQuoteSources(body);
-  const userMsg: ChatMessage = { id: uid('m'), role: 'user', content: options.shown ?? body, at: new Date().toISOString(), ...(pictures.length ? { photos: pictures } : {}), ...(options.markdown ? { markdown: true } : {}), ...(quoteSources?{quotes:quoteSources}:{}) };
-  const lastReply = reattach ? [...(state.sessions.find(s => s.id === sessionId)?.messages ?? [])].reverse()[0] : undefined;
+  const nowIso = new Date().toISOString();
+  const userMsg: ChatMessage = { id: uid('m'), role: 'user', content: options.shown ?? body, at: nowIso, ...(pictures.length ? { photos: pictures } : {}), ...(options.markdown ? { markdown: true } : {}), ...(quoteSources ? { quotes: quoteSources } : {}) };
+  const lastReply = reattach ? currentMsgs.at(-1) : undefined;
   const resumedReply = lastReply?.role === 'assistant' && (!options.wake || lastReply.requestId === options.requestId) ? lastReply : undefined;
   let assistantId = resumedReply?.id ?? uid('m');
-  const assistantMsg: ChatMessage = { id: assistantId, role: 'assistant', content: '', at: new Date().toISOString(), streaming: true };
+  const assistantMsg: ChatMessage = { id: assistantId, role: 'assistant', content: '', at: nowIso, streaming: true };
 
-  const prior = (state.sessions.find((s) => s.id === sessionId)?.messages ?? [])
-    .filter(m => !m.timeSkipId && !m.local)
-    .filter((m) => m.role === 'user' || m.role === 'assistant')
-    .filter((m) => m.content.trim())
+  const prior = currentMsgs
+    .filter(m => !m.timeSkipId && !m.local && (m.role === 'user' || m.role === 'assistant') && m.content.trim())
     .map((m) => ({ role: m.role, content: m.content, photos: m.photos }))
     .slice(-40);
   const provisionalTitle = shortTitle(body);
-  const shouldAutoTitle = !reattach && !resume && !planStart && !options.title && prior.length === 0 && (state.sessions.find((s) => s.id === sessionId)?.messages.length ?? 0) === 0;
+  const shouldAutoTitle = !reattach && !resume && !planStart && !options.title && prior.length === 0 && currentMsgs.length === 0;
   let turnFinished = false;
 
   patchSession(sessionId, (s) => reattach ? ({
@@ -681,8 +691,8 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
   }) : ({
     ...s,
     defaultTitle: false,
-    title: s.messages.length === 0 && !resume && !planStart ? (options.title ?? (shortTitle(body))) : s.title,
-    updatedAt: new Date().toISOString(),
+    title: s.messages.length === 0 && !resume && !planStart ? (options.title ?? provisionalTitle) : s.title,
+    updatedAt: nowIso,
     messages: [...s.messages, ...(resume || planStart ? [] : [userMsg]), assistantMsg],
   }));
 
@@ -698,7 +708,22 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
   const imageSlots = photoHistorySlots(prior, pictures.length);
   const applyReasoning = (text: string) => patchAssistant((m) => ({ ...m, reasoning: (m.reasoning ?? '') + text, reasoningStartedAt: m.reasoningStartedAt ?? Date.now() }));
   const estimatedInputTokens = Math.ceil((body.length + prior.reduce((n, p) => n + p.content.length, 0)) / 4);
-  const applyDelta = (text: string) => patchAssistant((m) => { const content=tidyAnswer(m.content+text); if (m.reasoningStartedAt && m.reasoningMs === undefined) m = { ...m, reasoningMs: Math.max(0, Date.now() - m.reasoningStartedAt) }; const count=Math.max(1,Math.ceil((content.length+(m.reasoning?.length??0))/4)); return {...m,content,...(m.blocks?{blocks:appendText(m.blocks,text)}:{}),tokens:m.usageSource==='estimated'&&m.tps?m.tokens:count,inputTokens:m.inputTokens??estimatedInputTokens,usageSource:'estimated'}; });
+  const applyDelta = (text: string) => patchAssistant((m) => {
+    const content = tidyAnswer(m.content + text);
+    const reasoningMs = m.reasoningStartedAt && m.reasoningMs === undefined
+      ? Math.max(0, Date.now() - m.reasoningStartedAt)
+      : m.reasoningMs;
+    const count = Math.max(1, Math.ceil((content.length + (m.reasoning?.length ?? 0)) / 4));
+    return {
+      ...m,
+      content,
+      ...(reasoningMs !== undefined ? { reasoningMs } : {}),
+      ...(m.blocks ? { blocks: appendText(m.blocks, text) } : {}),
+      tokens: m.usageSource === 'estimated' && m.tps ? m.tokens : count,
+      inputTokens: m.inputTokens ?? estimatedInputTokens,
+      usageSource: 'estimated',
+    };
+  });
   const coalescer = createStreamCoalescer({
     onDelta: applyDelta,
     onReasoning: applyReasoning,
@@ -730,6 +755,9 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
     if (turnAbort.signal.aborted) return;
     const imageIds = !reattach && pictures.length ? await uploadChatPhotos(pictures, sessionId) : undefined;
     if (turnAbort.signal.aborted) return;
+    const latestSess = state.sessions.find(s => s.id === sessionId);
+    const latestPrefs = latestSess?.preferences;
+    const latestNative = nativeState();
     await streamPost(
       reattach ? '/api/chat/attach' : planStart ? '/api/plan/start-goal' : '/api/chat/stream',
       reattach ? { sessionId, ...(options.requestId ? { requestId: options.requestId } : {}) } : {
@@ -739,15 +767,15 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
         history,
         model: state.library?.loaded ?? state.library?.current ?? null,
         remoteModel: state.remoteModel,
-        nativeModelId: nativeState()?.instances.length ? nativeState()?.defaultId : undefined,
+        nativeModelId: latestNative?.instances.length ? latestNative.defaultId : undefined,
         ...(imageIds ? { imageIds } : {}),
-        useTools: state.sessions.find(s => s.id === sessionId)?.preferences?.useTools === true,
-        ...(state.sessions.find(s => s.id === sessionId)?.preferences?.agent === false ? { agent: false } : {}),
+        useTools: latestPrefs?.useTools === true,
+        ...(latestPrefs?.agent === false ? { agent: false } : {}),
         thinking: resolveDefaultThinking(state, sessionId),
-        thinkingBudget:state.sessions.find(s=>s.id===sessionId)?.preferences?.thinkingBudget??0,
-        mode:state.sessions.find(s=>s.id===sessionId)?.preferences?.mode??'manual',
+        thinkingBudget: latestPrefs?.thinkingBudget ?? 0,
+        mode: latestPrefs?.mode ?? 'manual',
         ...buildAutoTunePayload(state, sessionId, body),
-        workspaceId: workspaceIdForSession(state.workspaces, state.sessions.find(s => s.id === sessionId)) ?? state.activeWorkspace,
+        workspaceId: workspaceIdForSession(state.workspaces, latestSess) ?? state.activeWorkspace,
       },
       (frame) => {
         if (turnAbort.signal.aborted || !isCurrentTurn()) return;
@@ -787,14 +815,16 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
           const sent = frame.message as { text?: unknown } | undefined;
           if (frame.state === 'delivered' && sent && typeof sent.text === 'string') {
             const before = assistantId; assistantId = uid('m');
-            const next: ChatMessage = { id: assistantId, role: 'assistant', content: '', at: new Date().toISOString(), streaming: true };
-            patchSession(sessionId, sess => ({ ...sess, messages: [...sess.messages.map(m => m.id === before ? { ...m, streaming: false } : m), { id: uid('m'), role: 'user', content: sent.text as string, at: new Date().toISOString(), ...(((q) => (q ? { quotes: q } : {}))(takeQuoteSources(String(sent.text ?? '')))) }, next] }));
+            const deliveredAt = new Date().toISOString();
+            const quotes = takeQuoteSources(sent.text);
+            const next: ChatMessage = { id: assistantId, role: 'assistant', content: '', at: deliveredAt, streaming: true };
+            patchSession(sessionId, sess => ({ ...sess, messages: [...sess.messages.map(m => m.id === before ? { ...m, streaming: false } : m), { id: uid('m'), role: 'user', content: sent.text as string, at: deliveredAt, ...(quotes ? { quotes } : {}) }, next] }));
           }
         } else if (type === 'queued-release') {
           const left = Array.isArray(frame.messages) ? frame.messages.flatMap(q => (q && typeof (q as { text?: unknown }).text === 'string' ? [String((q as { text: string }).text)] : [])) : [];
           if (left.length) releasedMessages.set(sessionId, [...(releasedMessages.get(sessionId) ?? []), ...left]);
-        } else if (type === 'plan-step' || type === 'reasoning' || type === 'delta') {
-          /* handled above or via plan frame */
+        } else if (type === 'plan-step') {
+          /* handled via plan frame */
         } else if (type === 'notice') {
           const code = String(frame.code ?? 'notice');
           if (!noticed.has(code)) { noticed.add(code); pushToast('info', 'Agent', plainFailureText(String(frame.message ?? '')).message); }
@@ -841,8 +871,14 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
           clearStatus(sessionId);
           const rawDur = Number(frame.durationMs);
           workFinished(state.doneSound, Number.isFinite(rawDur) && rawDur >= 0 ? rawDur : Math.max(0, performance.now() - started));
-          patchSession(sessionId, (sess) => applyDoneSessionFrame(sess, frame));
-          patchAssistant((m) => applyDoneMessageFrame(m, frame, started));
+          patchSession(sessionId, (sess) => {
+            const withDoneMsg: Session = {
+              ...sess,
+              updatedAt: new Date().toISOString(),
+              messages: sess.messages.map((m) => (m.id === assistantId ? applyDoneMessageFrame(m, frame, started) : m)),
+            };
+            return applyDoneSessionFrame(withDoneMsg, frame);
+          });
           turnFinished = true;
           flushSessions();
         }

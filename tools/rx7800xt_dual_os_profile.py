@@ -12,9 +12,9 @@ Hardware target:
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict, dataclass
 import json
 import os
-from dataclasses import dataclass
 from pathlib import Path
 import re
 import shlex
@@ -73,34 +73,32 @@ VALID_PROFILES: tuple[str, ...] = (
 
 # Forbidden across ALL operating systems.
 # Truthy-forbidden flags must never be enabled (=1 / true / yes / on).
-FORBIDDEN_TRUTHY_FLAGS: frozenset[str] = frozenset(
-    {
-        "STRATA_KV_FP8",
-        "STRATA_HC_Q8",
-    }
-)
+FORBIDDEN_TRUTHY_FLAGS: frozenset[str] = frozenset({"STRATA_KV_FP8", "STRATA_HC_Q8"})
 
 # Presence-forbidden variables must never be set to any value.
 FORBIDDEN_ANY_SET_VARS: frozenset[str] = frozenset(
-    {
-        "STRATA_DRIVE_TEMP",
-        "GPU_MAX_HW_QUEUES",
-        "HSA_OVERRIDE_GFX_VERSION",
-    }
+    {"STRATA_DRIVE_TEMP", "GPU_MAX_HW_QUEUES", "HSA_OVERRIDE_GFX_VERSION"}
 )
 
 NTFS_FS_TYPES: frozenset[str] = frozenset(
-    {
-        "ntfs",
-        "ntfs3",
-        "fuseblk",
-        "fuse.ntfs",
-        "fuse.ntfs-3g",
-        "ntfs-3g",
-    }
+    {"ntfs", "ntfs3", "fuseblk", "fuse.ntfs", "fuse.ntfs-3g", "ntfs-3g"}
 )
 
 TRUTHY_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+
+# Precompiled regexes for hot parsing paths
+_AGENT_RE = re.compile(r"^\s*Agent\s+(\d+)\s*$")
+_KV_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9 /\-]*?):\s*(.+?)\s*$")
+_CARD_RE = re.compile(r"^card(\d+)$")
+_MOUNT_OCTAL_RE = re.compile(r"\\([0-7]{3})")
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+_ROCM_FIELD_MAP: dict[str, str] = {
+    "Name": "name",
+    "Marketing Name": "marketing_name",
+    "Device Type": "device_type",
+    "Uuid": "uuid",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -154,26 +152,7 @@ class OSProfile:
     requires_rocm_gpu_pinning: bool
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "os_family": self.os_family,
-            "display_mode": self.display_mode,
-            "shell": self.shell,
-            "budget": {
-                "vram_gib": self.budget.vram_gib,
-                "vram_mib": self.budget.vram_mib,
-                "ram_soft_gib": self.budget.ram_soft_gib,
-                "ram_soft_mib": self.budget.ram_soft_mib,
-                "ram_hard_gib": self.budget.ram_hard_gib,
-                "ram_hard_mib": self.budget.ram_hard_mib,
-            },
-            "hip_graph_default": self.hip_graph_default,
-            "hip_graph_opt_in_allowed": self.hip_graph_opt_in_allowed,
-            "pal_disable_sdma": self.pal_disable_sdma,
-            "telemetry_backend": self.telemetry_backend,
-            "default_model_dir": self.default_model_dir,
-            "requires_rocm_gpu_pinning": self.requires_rocm_gpu_pinning,
-        }
+        return asdict(self)
 
 
 # Each profile owns its own independent MemoryBudget instance.
@@ -241,19 +220,21 @@ _LINUX_ROCM_HEADLESS_PROFILE = OSProfile(
     requires_rocm_gpu_pinning=True,
 )
 
+_PROFILES: dict[str, OSProfile] = {
+    PROFILE_WIN11_WDDM: _WIN11_WDDM_PROFILE,
+    PROFILE_LINUX_ROCM_DISPLAY: _LINUX_ROCM_DISPLAY_PROFILE,
+    PROFILE_LINUX_ROCM_HEADLESS: _LINUX_ROCM_HEADLESS_PROFILE,
+}
+
 
 def get_profile(name: str) -> OSProfile:
     """Return the strictly separated OSProfile by canonical name."""
-    mapping = {
-        PROFILE_WIN11_WDDM: _WIN11_WDDM_PROFILE,
-        PROFILE_LINUX_ROCM_DISPLAY: _LINUX_ROCM_DISPLAY_PROFILE,
-        PROFILE_LINUX_ROCM_HEADLESS: _LINUX_ROCM_HEADLESS_PROFILE,
-    }
-    if name not in mapping:
+    profile = _PROFILES.get(name)
+    if profile is None:
         raise ProfileError(
             f"Unknown profile '{name}'. Valid profiles: {', '.join(VALID_PROFILES)}"
         )
-    return mapping[name]
+    return profile
 
 
 # ---------------------------------------------------------------------------
@@ -274,15 +255,9 @@ class GpuPinResult:
     note: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "target_arch": self.target_arch,
-            "gpu_index": self.gpu_index,
-            "agent_id": self.agent_id,
-            "source": self.source,
-            "detected_gpus": list(self.detected_gpus),
-            "pinned": self.pinned,
-            "note": self.note,
-        }
+        d = asdict(self)
+        d["detected_gpus"] = list(self.detected_gpus)
+        return d
 
 
 def parse_rocminfo_gpus(rocminfo_text: str) -> list[dict[str, Any]]:
@@ -294,11 +269,8 @@ def parse_rocminfo_gpus(rocminfo_text: str) -> list[dict[str, Any]]:
     agents: list[dict[str, Any]] = []
     current: dict[str, Any] | None = None
 
-    agent_re = re.compile(r"^\s*Agent\s+(\d+)\s*$")
-    kv_re = re.compile(r"^\s*([A-Za-z][A-Za-z0-9 /\-]*?):\s*(.+?)\s*$")
-
     for line in rocminfo_text.splitlines():
-        m_agent = agent_re.match(line)
+        m_agent = _AGENT_RE.match(line)
         if m_agent:
             if current is not None:
                 agents.append(current)
@@ -306,36 +278,29 @@ def parse_rocminfo_gpus(rocminfo_text: str) -> list[dict[str, Any]]:
             continue
         if current is None:
             continue
-        m_kv = kv_re.match(line)
+        m_kv = _KV_RE.match(line)
         if not m_kv:
             continue
-        key, val = m_kv.group(1).strip(), m_kv.group(2).strip()
-        if key == "Name" and "name" not in current:
-            current["name"] = val
-        elif key == "Marketing Name" and "marketing_name" not in current:
-            current["marketing_name"] = val
-        elif key == "Device Type" and "device_type" not in current:
-            current["device_type"] = val.upper()
-        elif key == "Uuid" and "uuid" not in current:
-            current["uuid"] = val
+        field_name = _ROCM_FIELD_MAP.get(m_kv.group(1).strip())
+        if field_name and field_name not in current:
+            val = m_kv.group(2).strip()
+            current[field_name] = val.upper() if field_name == "device_type" else val
 
     if current is not None:
         agents.append(current)
 
     gpus: list[dict[str, Any]] = []
-    gpu_idx = 0
     for ag in agents:
         if ag.get("device_type") == "GPU":
             gpus.append(
                 {
-                    "gpu_index": gpu_idx,
+                    "gpu_index": len(gpus),
                     "agent_id": ag["agent_id"],
                     "name": ag.get("name", ""),
                     "marketing_name": ag.get("marketing_name", ""),
                     "uuid": ag.get("uuid", ""),
                 }
             )
-            gpu_idx += 1
     return gpus
 
 
@@ -346,17 +311,15 @@ def parse_kfd_sysfs_gpus(
     if not kfd_nodes_root.is_dir():
         return []
 
-    def _node_sort_key(p: Path) -> int:
-        return int(p.name) if p.name.isdigit() else 10**9
-
     try:
         entries = list(kfd_nodes_root.iterdir())
     except OSError:
         return []
 
+    entries.sort(key=lambda p: int(p.name) if p.name.isdigit() else 10**9)
+
     gpus: list[dict[str, Any]] = []
-    gpu_idx = 0
-    for node_dir in sorted(entries, key=_node_sort_key):
+    for node_dir in entries:
         if not node_dir.is_dir():
             continue
         props_file = node_dir / "properties"
@@ -369,11 +332,13 @@ def parse_kfd_sysfs_gpus(
         props: dict[str, int] = {}
         for line in text.splitlines():
             parts = line.strip().split()
-            if len(parts) == 2 and parts[1].lstrip("-").isdigit():
-                props[parts[0]] = int(parts[1])
+            if len(parts) == 2:
+                try:
+                    props[parts[0]] = int(parts[1])
+                except ValueError:
+                    continue
         simd_count = props.get("simd_count", 0)
         if simd_count <= 0:
-            # CPU-only KFD node
             continue
         gfx_ver = props.get("gfx_target_version", 0)
         major = gfx_ver // 10000
@@ -382,7 +347,7 @@ def parse_kfd_sysfs_gpus(
         arch = f"gfx{major}{minor:x}{stepping:x}" if gfx_ver > 0 else "unknown"
         gpus.append(
             {
-                "gpu_index": gpu_idx,
+                "gpu_index": len(gpus),
                 "agent_id": int(node_dir.name) if node_dir.name.isdigit() else None,
                 "name": arch,
                 "gfx_target_version": gfx_ver,
@@ -390,7 +355,6 @@ def parse_kfd_sysfs_gpus(
                 "drm_render_minor": props.get("drm_render_minor"),
             }
         )
-        gpu_idx += 1
     return gpus
 
 
@@ -399,10 +363,7 @@ def _run_rocminfo() -> str | None:
     exe = shutil.which("rocminfo")
     if exe is None:
         rocm_bin = Path("/opt/rocm/bin/rocminfo")
-        if rocm_bin.is_file():
-            exe = str(rocm_bin)
-        else:
-            exe = "rocminfo"
+        exe = str(rocm_bin) if rocm_bin.is_file() else "rocminfo"
     clean_env = {
         k: v
         for k, v in os.environ.items()
@@ -421,9 +382,37 @@ def _run_rocminfo() -> str | None:
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return None
-    return proc.stdout
+    return proc.stdout if proc.returncode == 0 and proc.stdout.strip() else None
+
+
+def _match_target_gpu(
+    gpus: Sequence[dict[str, Any]],
+    target_arch: str,
+    source: str,
+    id_label: str,
+    source_desc: str,
+) -> GpuPinResult | None:
+    for gpu in gpus:
+        if gpu.get("name", "").lower() == target_arch:
+            return GpuPinResult(
+                target_arch=target_arch,
+                gpu_index=gpu["gpu_index"],
+                agent_id=gpu["agent_id"],
+                source=source,
+                detected_gpus=tuple(gpus),
+                pinned=True,
+                note=(
+                    f"Pinned {target_arch} ({id_label} {gpu['agent_id']}, "
+                    f"GPU index {gpu['gpu_index']}) from {source_desc}."
+                ),
+            )
+    if gpus:
+        found_names = ", ".join(g.get("name", "unknown") for g in gpus)
+        raise GpuPinningError(
+            f"Refusing to pin non-{target_arch} GPU (found: {found_names}). "
+            f"RX 7800 XT ({target_arch}) was not detected in {source_desc}."
+        )
+    return None
 
 
 def resolve_gfx1101_pinning(
@@ -442,55 +431,19 @@ def resolve_gfx1101_pinning(
     # 1. Primary source: rocminfo
     text = rocminfo_text if rocminfo_text is not None else _run_rocminfo()
     if text:
-        gpus = parse_rocminfo_gpus(text)
-        for gpu in gpus:
-            if gpu.get("name", "").lower() == target_arch:
-                return GpuPinResult(
-                    target_arch=target_arch,
-                    gpu_index=gpu["gpu_index"],
-                    agent_id=gpu["agent_id"],
-                    source="rocminfo",
-                    detected_gpus=tuple(gpus),
-                    pinned=True,
-                    note=(
-                        f"Pinned {target_arch} (Agent {gpu['agent_id']}, "
-                        f"GPU index {gpu['gpu_index']}) from rocminfo."
-                    ),
-                )
-        if gpus:
-            found_names = ", ".join(g.get("name", "unknown") for g in gpus)
-            raise GpuPinningError(
-                f"Refusing to pin non-{target_arch} GPU (found: {found_names}). "
-                f"RX 7800 XT ({target_arch}) was not detected in rocminfo."
-            )
+        res = _match_target_gpu(
+            parse_rocminfo_gpus(text), target_arch, "rocminfo", "Agent", "rocminfo"
+        )
+        if res is not None:
+            return res
 
     # 2. Secondary source: KFD sysfs topology
-    kfd_root = (
-        kfd_nodes_root
-        if kfd_nodes_root is not None
-        else Path("/sys/class/kfd/kfd/topology/nodes")
+    kfd_root = kfd_nodes_root if kfd_nodes_root is not None else Path("/sys/class/kfd/kfd/topology/nodes")
+    res = _match_target_gpu(
+        parse_kfd_sysfs_gpus(kfd_root), target_arch, "sysfs_kfd", "KFD node", "KFD sysfs"
     )
-    sysfs_gpus = parse_kfd_sysfs_gpus(kfd_root)
-    for gpu in sysfs_gpus:
-        if gpu.get("name", "").lower() == target_arch:
-            return GpuPinResult(
-                target_arch=target_arch,
-                gpu_index=gpu["gpu_index"],
-                agent_id=gpu["agent_id"],
-                source="sysfs_kfd",
-                detected_gpus=tuple(sysfs_gpus),
-                pinned=True,
-                note=(
-                    f"Pinned {target_arch} (KFD node {gpu['agent_id']}, "
-                    f"GPU index {gpu['gpu_index']}) from KFD sysfs."
-                ),
-            )
-    if sysfs_gpus:
-        found_names = ", ".join(g.get("name", "unknown") for g in sysfs_gpus)
-        raise GpuPinningError(
-            f"Refusing to pin non-{target_arch} GPU (found: {found_names}). "
-            f"RX 7800 XT ({target_arch}) was not detected in KFD sysfs."
-        )
+    if res is not None:
+        return res
 
     if not allow_unpinned_when_no_gpu:
         raise GpuPinningError(
@@ -556,17 +509,15 @@ def inspect_drm_dgpu_connectors(
     except OSError:
         return None, {}
 
-    card_re = re.compile(r"^card(\d+)$")
-
-    def _card_sort_key(p: Path) -> tuple[int, str]:
-        m = card_re.match(p.name)
-        return (int(m.group(1)), p.name) if m else (10**9, p.name)
+    card_entries: list[tuple[int, Path]] = []
+    for entry in drm_entries:
+        m = _CARD_RE.match(entry.name)
+        if m:
+            card_entries.append((int(m.group(1)), entry))
+    card_entries.sort(key=lambda pair: pair[0])
 
     dgpu_card: str | None = None
-
-    for entry in sorted(drm_entries, key=_card_sort_key):
-        if not card_re.match(entry.name):
-            continue
+    for _, entry in card_entries:
         vendor_file = entry / "device" / "vendor"
         device_file = entry / "device" / "device"
         if not (vendor_file.is_file() and device_file.is_file()):
@@ -592,10 +543,9 @@ def inspect_drm_dgpu_connectors(
         if not status_file.is_file():
             continue
         try:
-            status = status_file.read_text(encoding="utf-8", errors="replace").strip().lower()
+            connectors[entry.name] = status_file.read_text(encoding="utf-8", errors="replace").strip().lower()
         except OSError:
             continue
-        connectors[entry.name] = status
 
     return dgpu_card, connectors
 
@@ -620,48 +570,37 @@ def detect_os_profile(
     if plat.startswith("linux"):
         card, connectors = inspect_drm_dgpu_connectors(drm_root)
         if card is None:
-            return DetectionResult(
-                profile_name=PROFILE_LINUX_ROCM_DISPLAY,
-                platform_id=plat,
-                dgpu_drm_card=None,
-                dgpu_connectors={},
-                reason=(
-                    "Detected Linux host, but RX 7800 XT DRM card was not visible in "
-                    "sysfs; conservatively defaulting to linux_rocm_display (15.00 GiB)."
-                ),
+            prof_name = PROFILE_LINUX_ROCM_DISPLAY
+            reason = (
+                "Detected Linux host, but RX 7800 XT DRM card was not visible in "
+                "sysfs; conservatively defaulting to linux_rocm_display (15.00 GiB)."
             )
-        if not connectors:
-            return DetectionResult(
-                profile_name=PROFILE_LINUX_ROCM_DISPLAY,
-                platform_id=plat,
-                dgpu_drm_card=card,
-                dgpu_connectors={},
-                reason=(
-                    f"Detected Linux host with RX 7800 XT ({card}), but no connector "
-                    "status files found; conservatively defaulting to linux_rocm_display."
-                ),
+        elif not connectors:
+            prof_name = PROFILE_LINUX_ROCM_DISPLAY
+            reason = (
+                f"Detected Linux host with RX 7800 XT ({card}), but no connector "
+                "status files found; conservatively defaulting to linux_rocm_display."
             )
-        connected = [name for name, st in connectors.items() if st == "connected"]
-        if connected:
-            return DetectionResult(
-                profile_name=PROFILE_LINUX_ROCM_DISPLAY,
-                platform_id=plat,
-                dgpu_drm_card=card,
-                dgpu_connectors=connectors,
-                reason=(
+        else:
+            connected = [name for name, st in connectors.items() if st == "connected"]
+            if connected:
+                prof_name = PROFILE_LINUX_ROCM_DISPLAY
+                reason = (
                     f"Detected Linux host with active dGPU display output on {card} "
                     f"({', '.join(connected)}); selected linux_rocm_display (15.00 GiB)."
-                ),
-            )
+                )
+            else:
+                prof_name = PROFILE_LINUX_ROCM_HEADLESS
+                reason = (
+                    f"Detected Linux host with all connectors on {card} disconnected "
+                    "(iGPU display / dGPU compute-only); selected linux_rocm_headless (15.50 GiB)."
+                )
         return DetectionResult(
-            profile_name=PROFILE_LINUX_ROCM_HEADLESS,
+            profile_name=prof_name,
             platform_id=plat,
             dgpu_drm_card=card,
             dgpu_connectors=connectors,
-            reason=(
-                f"Detected Linux host with all connectors on {card} disconnected "
-                "(iGPU display / dGPU compute-only); selected linux_rocm_headless (15.50 GiB)."
-            ),
+            reason=reason,
         )
 
     raise ProfileError(
@@ -684,10 +623,8 @@ def parse_proc_mounts(mounts_text: str) -> list[tuple[str, str, str]]:
         parts = line.split()
         if len(parts) < 3:
             continue
-        device = parts[0]
-        mountpoint = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), parts[1])
-        fstype = parts[2].lower()
-        entries.append((device, mountpoint, fstype))
+        mountpoint = _MOUNT_OCTAL_RE.sub(lambda m: chr(int(m.group(1), 8)), parts[1])
+        entries.append((parts[0], mountpoint, parts[2].lower()))
     return entries
 
 
@@ -713,10 +650,11 @@ def detect_filesystem_type(
 
     for _dev, mp, fstype in mounts:
         norm_mp = os.path.normpath(mp)
-        if norm_mp == "/":
-            matched = normalized.startswith("/")
-        else:
-            matched = normalized == norm_mp or normalized.startswith(norm_mp + "/")
+        matched = (
+            normalized.startswith("/")
+            if norm_mp == "/"
+            else (normalized == norm_mp or normalized.startswith(norm_mp + "/"))
+        )
         if matched and len(norm_mp) > best_len:
             best_len = len(norm_mp)
             best_mp = norm_mp
@@ -741,14 +679,15 @@ def evaluate_ntfs_paths(
     """
     warnings: list[str] = []
     checked: dict[str, dict[str, Any]] = {}
+    effective_model_path = model_path or profile.default_model_dir
+    writable_targets = (
+        ("repo_writable", repo_path),
+        ("build_writable", build_path),
+        ("cache_writable", cache_path),
+    )
 
     if profile.os_family != "linux":
-        for role, path_val in (
-            ("model_read_only", model_path or profile.default_model_dir),
-            ("repo_writable", repo_path),
-            ("build_writable", build_path),
-            ("cache_writable", cache_path),
-        ):
+        for role, path_val in (("model_read_only", effective_model_path), *writable_targets):
             if path_val:
                 checked[role] = {
                     "path": path_val,
@@ -758,10 +697,7 @@ def evaluate_ntfs_paths(
                 }
         return {"checked_paths": checked, "warnings": warnings}
 
-    raw_mounts = mounts_text if mounts_text is not None else _read_proc_mounts()
-    mounts = parse_proc_mounts(raw_mounts)
-
-    effective_model_path = model_path or profile.default_model_dir
+    mounts = parse_proc_mounts(mounts_text if mounts_text is not None else _read_proc_mounts())
     model_fs, model_mp = detect_filesystem_type(effective_model_path, mounts)
     checked["model_read_only"] = {
         "path": effective_model_path,
@@ -771,11 +707,6 @@ def evaluate_ntfs_paths(
         "warning": None,
     }
 
-    writable_targets = (
-        ("repo_writable", repo_path),
-        ("build_writable", build_path),
-        ("cache_writable", cache_path),
-    )
     for role, path_val in writable_targets:
         if not path_val:
             continue
@@ -813,20 +744,14 @@ def validate_forbidden_flags(
     violations: list[str] = []
 
     for key, raw_val in env_map.items():
-        val = str(raw_val).strip()
+        val_low = str(raw_val).strip().lower()
         if key in FORBIDDEN_ANY_SET_VARS:
             violations.append(
                 f"{key} is strictly forbidden on all OS profiles (attempted value: {raw_val!r})."
             )
-        elif key in FORBIDDEN_TRUTHY_FLAGS and val.lower() in TRUTHY_VALUES:
-            violations.append(
-                f"{key}={raw_val} is strictly forbidden on all OS profiles."
-            )
-        elif (
-            key == "STRATA_HIP_GRAPH"
-            and not profile.hip_graph_opt_in_allowed
-            and val.lower() in TRUTHY_VALUES
-        ):
+        elif key in FORBIDDEN_TRUTHY_FLAGS and val_low in TRUTHY_VALUES:
+            violations.append(f"{key}={raw_val} is strictly forbidden on all OS profiles.")
+        elif key == "STRATA_HIP_GRAPH" and not profile.hip_graph_opt_in_allowed and val_low in TRUTHY_VALUES:
             violations.append(
                 f"STRATA_HIP_GRAPH={raw_val} is forbidden on {profile.name} "
                 "(must remain forced to 0 on Windows 11 WDDM)."
@@ -853,8 +778,6 @@ def build_environment(
     if extra_env:
         validate_forbidden_flags(extra_env, profile)
 
-    hip_graph_val = "1" if hip_graph_opt_in else str(profile.hip_graph_default)
-
     env: dict[str, str] = {
         "STRATA_OS_PROFILE": profile.name,
         "STRATA_GPU_ARCH": HARDWARE_SPEC["gpu"]["arch"],
@@ -862,7 +785,7 @@ def build_environment(
         "STRATA_RAM_SOFT_LIMIT_MIB": str(profile.budget.ram_soft_mib),
         "STRATA_RAM_HARD_LIMIT_MIB": str(profile.budget.ram_hard_mib),
         "STRATA_ZERO_SSD": "1",
-        "STRATA_HIP_GRAPH": hip_graph_val,
+        "STRATA_HIP_GRAPH": "1" if hip_graph_opt_in else str(profile.hip_graph_default),
         "STRATA_TELEMETRY_BACKEND": profile.telemetry_backend,
         "STRATA_MODEL_DIR": model_path or profile.default_model_dir,
     }
@@ -870,11 +793,10 @@ def build_environment(
     if profile.os_family == "windows":
         if profile.pal_disable_sdma:
             env["PAL_DISABLE_SDMA"] = "1"
-    else:
-        if gpu_pin is not None and gpu_pin.pinned and gpu_pin.gpu_index is not None:
-            idx = str(gpu_pin.gpu_index)
-            env["ROCR_VISIBLE_DEVICES"] = idx
-            env["HIP_VISIBLE_DEVICES"] = idx
+    elif gpu_pin is not None and gpu_pin.pinned and gpu_pin.gpu_index is not None:
+        idx = str(gpu_pin.gpu_index)
+        env["ROCR_VISIBLE_DEVICES"] = idx
+        env["HIP_VISIBLE_DEVICES"] = idx
 
     if extra_env:
         for k, v in extra_env.items():
@@ -901,31 +823,28 @@ def render_launch_script(
     command: Sequence[str] | None = None,
 ) -> str:
     """Generate a PowerShell 7 script (Windows) or Bash script (Linux)."""
-    unset_vars = sorted(FORBIDDEN_ANY_SET_VARS)
-    disabled_flags = sorted(FORBIDDEN_TRUTHY_FLAGS)
+    clear_vars = sorted(FORBIDDEN_ANY_SET_VARS) + sorted(FORBIDDEN_TRUTHY_FLAGS)
+    budget_comment = (
+        f"# VRAM: {profile.budget.vram_gib:.2f} GiB ({profile.budget.vram_mib} MiB) | "
+        f"RAM soft/hard: {profile.budget.ram_soft_gib:.2f}/{profile.budget.ram_hard_gib:.2f} GiB"
+    )
 
     if profile.shell == "pwsh":
         lines = [
             "# Requires -Version 7.0",
             f"# Auto-generated Strata launcher for profile: {profile.name}",
-            f"# VRAM: {profile.budget.vram_gib:.2f} GiB ({profile.budget.vram_mib} MiB) | "
-            f"RAM soft/hard: {profile.budget.ram_soft_gib:.2f}/{profile.budget.ram_hard_gib:.2f} GiB",
+            budget_comment,
             "Set-StrictMode -Version Latest",
             "$ErrorActionPreference = 'Stop'",
             "",
             "# Clear globally forbidden variables",
+            *(f"Remove-Item -Path Env:{var} -ErrorAction SilentlyContinue" for var in clear_vars),
+            "",
+            "# Profile-specific environment",
+            *(f"$env:{key} = {_ps_quote(val)}" for key, val in env.items()),
         ]
-        for var in unset_vars:
-            lines.append(f"Remove-Item -Path Env:{var} -ErrorAction SilentlyContinue")
-        for flag in disabled_flags:
-            lines.append(f"Remove-Item -Path Env:{flag} -ErrorAction SilentlyContinue")
-        lines.append("")
-        lines.append("# Profile-specific environment")
-        for key, val in env.items():
-            lines.append(f"$env:{key} = {_ps_quote(val)}")
         if command:
-            rendered_cmd = " ".join(_ps_quote(arg) for arg in command)
-            lines.extend(["", f"& {rendered_cmd}"])
+            lines.extend(["", "& " + " ".join(_ps_quote(arg) for arg in command)])
         return "\n".join(lines) + "\n"
 
     # Bash launcher for Ubuntu 24.04.5 LTS + ROCm 10.2
@@ -933,19 +852,16 @@ def render_launch_script(
         "#!/usr/bin/env bash",
         "set -euo pipefail",
         f"# Auto-generated Strata launcher for profile: {profile.name}",
-        f"# VRAM: {profile.budget.vram_gib:.2f} GiB ({profile.budget.vram_mib} MiB) | "
-        f"RAM soft/hard: {profile.budget.ram_soft_gib:.2f}/{profile.budget.ram_hard_gib:.2f} GiB",
+        budget_comment,
         "",
         "# Clear globally forbidden variables",
-        "unset " + " ".join(unset_vars + disabled_flags),
+        "unset " + " ".join(clear_vars),
         "",
         "# Profile-specific environment",
+        *(f"export {key}={shlex.quote(val)}" for key, val in env.items()),
     ]
-    for key, val in env.items():
-        lines.append(f"export {key}={shlex.quote(val)}")
     if command:
-        rendered_cmd = " ".join(shlex.quote(arg) for arg in command)
-        lines.extend(["", f"exec {rendered_cmd}"])
+        lines.extend(["", "exec " + " ".join(shlex.quote(arg) for arg in command)])
     return "\n".join(lines) + "\n"
 
 
@@ -974,10 +890,7 @@ def generate_profile_bundle(
     """Resolve profile, validate invariants, pin gfx1101 on Linux, and render outputs."""
     detection: DetectionResult | None = None
     if requested_profile == "auto":
-        detection = detect_os_profile(
-            platform_override=platform_override,
-            drm_root=drm_root,
-        )
+        detection = detect_os_profile(platform_override=platform_override, drm_root=drm_root)
         profile = get_profile(detection.profile_name)
     else:
         profile = get_profile(requested_profile)
@@ -1037,7 +950,7 @@ def _parse_kv_pairs(pairs: Sequence[str]) -> dict[str, str]:
             raise ProfileError(f"Invalid --env argument '{item}'. Expected KEY=VALUE.")
         k, v = item.split("=", 1)
         k = k.strip()
-        if not k or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
+        if not k or not _ENV_KEY_RE.match(k):
             raise ProfileError(f"Invalid --env argument '{item}'. Invalid environment variable name '{k}'.")
         parsed[k] = v
     return parsed

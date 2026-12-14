@@ -251,11 +251,10 @@ void Engine::set_images(const std::vector<Image>& images) {
 
 bool Engine::precap() const {
 #if FNX_HIP
-    static const bool on = env_int("FNX_PRECAP", 1) != 0;   // AMD: on (measured +18% with FNX_CAPTURE_AFTER=2 at 8 users, same bits; RESULTS-HIP.md section 8)
+    return env_int("FNX_PRECAP", 1) != 0;   // AMD: on (measured +18% with FNX_CAPTURE_AFTER=2 at 8 users, same bits; RESULTS-HIP.md section 8)
 #else
-    static const bool on = env_int("FNX_PRECAP", 0) != 0;   // NVIDIA: off in 0.2.9 (frozen)
+    return env_int("FNX_PRECAP", 0) != 0;   // NVIDIA: off in 0.2.9 (frozen)
 #endif
-    return on;
 }
 
 namespace {
@@ -273,11 +272,12 @@ void swap_slot(CardBuf& b, int T, CardBuf::GraphEntry& e) {
 
 bool Engine::batch_graph_ready(int T, const std::vector<int>& key) {
     CardBuf& b0 = *cb_[0];
+    const bool pc = precap();
     if (b0.batch_graphs[(size_t) T].exec && b0.batch_graphs[(size_t) T].key == key) {
-        if (precap()) for (CardBuf* b : cb_) b->batch_slot_used[(size_t) T] = ++graph_tick_;
+        if (pc) for (CardBuf* b : cb_) b->batch_slot_used[(size_t) T] = ++graph_tick_;
         return true;
     }
-    if (!precap()) return false;
+    if (!pc) return false;
     std::vector<CardBuf::GraphEntry>& cache = b0.batch_cache[(size_t) T];
     for (size_t i = 0; i < cache.size(); ++i)
         if (cache[i].key == key) {
@@ -291,19 +291,20 @@ bool Engine::batch_graph_ready(int T, const std::vector<int>& key) {
 }
 
 bool Engine::lazy_capture(const std::vector<int>& key) {
+    if (warming_) return false;
 #if FNX_HIP
-    static const long long after = env_int("FNX_CAPTURE_AFTER", 2);
+    const long long after = env_int("FNX_CAPTURE_AFTER", 2);
 #else
-    static const long long after = env_int("FNX_CAPTURE_AFTER", 0);
+    const long long after = env_int("FNX_CAPTURE_AFTER", 0);
 #endif
-    if (after < 2 || warming_) return false;
+    if (after < 2) return false;
     if (seen_.size() > 8192) seen_.clear();
     return ++seen_[key] < after;
 }
 
 void Engine::batch_graph_stash(int T) {
     if (!precap() || !cb_[0]->batch_graphs[(size_t) T].exec) return;
-    static const size_t max_graphs = (size_t) std::max<long long>(1, env_int("FNX_PRECAP_GRAPHS", 64));
+    const size_t max_graphs = (size_t) std::max<long long>(1, env_int("FNX_PRECAP_GRAPHS", 64));
     size_t total = 0;
     for (const auto& v : cb_[0]->batch_cache) total += v.size();
     int vt = -1;
@@ -341,6 +342,10 @@ void Engine::batch_graph_stash(int T) {
 
 void Engine::warm_graphs() {
     const int was = cur_;
+    struct WarmGuard {
+        bool& flag;
+        ~WarmGuard() { flag = false; }
+    } warm_guard{warming_};
     warming_ = true;
     std::vector<int> lanes;
     for (int i = 0; i < (int) lanes_.size(); ++i) lanes.push_back(i);
@@ -369,7 +374,8 @@ void Engine::warm_graphs() {
         step(std::vector<int>(lanes.begin(), lanes.begin() + n), std::vector<int>((size_t) n, tok));
     // batched windows with drafts (they share step()'s graph slots, one per row count): 2 .. MAXT rows over as many lanes
     // as there are, up to the rows, dealt out evenly
-    if (batch_drafts() != BatchDrafts::off && precap()) {
+    const BatchDrafts bd = batch_drafts();
+    if (bd != BatchDrafts::off && precap()) {
         // FNX_PRECAP: every uniform layout (k rows a lane) of the first n lanes, n = 1 .. lanes, kept as graphs: a window of the lanes
         // in order with the same drafts each (or none) then never captures. The mean capture is what the planner is charged
         const auto t0 = std::chrono::steady_clock::now();
@@ -389,7 +395,7 @@ void Engine::warm_graphs() {
         for (const auto& v : cb_[0]->batch_cache) total += (long) v.size();
         std::fprintf(stderr, "fnx: warm: precapture done: %lu captures, %.1f ms each, %ld graphs held, %.1f s\n", n_cap, warm_capture_ms, total,
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-    } else if (batch_drafts() != BatchDrafts::off)
+    } else if (bd != BatchDrafts::off)
         for (int T = 2; T <= MAXT; ++T) {
             const int n = std::min((int) lanes.size(), T);
             std::vector<int> counts((size_t) n, T / n);
@@ -504,16 +510,18 @@ Engine::SeqState::~SeqState() {
 }
 
 void stage_copy(CardBuf& b, const std::vector<std::pair<char*, size_t>>& pieces, char* host, size_t total, bool to_host) {
-    if (!b.stage[0]) {
-        for (int k = 0; k < 2; ++k) {
+    for (int k = 0; k < 2; ++k) {
+        if (!b.stage[k]) {
             const cudaError_t e = cudaHostAlloc((void**) &b.stage[k], STAGE_BYTES, cudaHostAllocPortable);
             if (e != cudaSuccess) {
                 cudaGetLastError();
                 b.stage[k] = nullptr;
                 throw std::runtime_error("state staging: page-locked host memory for 32 MiB: " + std::string(cudaGetErrorString(e)));
             }
-            ck(cudaEventCreateWithFlags(&b.stage_ev[k], cudaEventDisableTiming), "event");
             own_pinned(b.stage[k]);
+        }
+        if (!b.stage_ev[k]) {
+            ck(cudaEventCreateWithFlags(&b.stage_ev[k], cudaEventDisableTiming), "event");
             own_event(b.stage_ev[k]);
         }
     }
@@ -595,10 +603,11 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
         pieces[(size_t) c] = state_pieces(*cb_[c], m_.cards[c], mtp_ != nullptr, pos_, kv, half, lanes_[(size_t) cur_].pages);
         size_t n = 0;
         for (const auto& p : pieces[(size_t) c]) n += p.second;
+        const size_t alloc_n = std::max<size_t>(4096, (n + 4095) / 4096 * 4096);
 #ifdef _WIN32
-        s->host[c] = _aligned_malloc((n + 4095) / 4096 * 4096, 4096);
+        s->host[c] = _aligned_malloc(alloc_n, 4096);
 #else
-        s->host[c] = std::aligned_alloc(4096, (n + 4095) / 4096 * 4096);
+        s->host[c] = std::aligned_alloc(4096, alloc_n);
 #endif
         if (!s->host[c])
             throw std::runtime_error("save_state: host memory for " + std::to_string(n >> 20) + " MiB (" + std::to_string(host_available_mib()) +
@@ -1042,14 +1051,11 @@ bool ring_f32() {
 }
 
 BatchDrafts batch_drafts() {
-    static const BatchDrafts mode = [] {
-        const char* e = std::getenv("FNX_BATCH_DRAFTS");
-        if (!e || !std::strcmp(e, "1")) return BatchDrafts::mtp;
-        if (!std::strcmp(e, "0")) return BatchDrafts::off;
-        if (!std::strcmp(e, "lookup")) return BatchDrafts::lookup;
-        throw std::runtime_error(std::string("FNX_BATCH_DRAFTS: 0, lookup or 1, not '") + e + "'");
-    }();
-    return mode;
+    const char* e = std::getenv("FNX_BATCH_DRAFTS");
+    if (!e || !std::strcmp(e, "1")) return BatchDrafts::mtp;
+    if (!std::strcmp(e, "0")) return BatchDrafts::off;
+    if (!std::strcmp(e, "lookup")) return BatchDrafts::lookup;
+    throw std::runtime_error(std::string("FNX_BATCH_DRAFTS: 0, lookup or 1, not '") + e + "'");
 }
 
 RowSegs row_segs(const std::vector<int>& counts) {
@@ -1212,8 +1218,7 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
             ++cap_stat[0].n;
             cap_stat[0].ms += last_capture_ms;
         }
-        static const bool trace = env_int("FNX_PRECAP_TRACE", 0) != 0;
-        if (trace) {
+        if (env_int("FNX_PRECAP_TRACE", 0) != 0) {
             std::string t;
             for (size_t i = 0; i < lanes.size(); ++i) t += " " + std::to_string(lanes[i]) + ":" + std::to_string(counts[i]);
             std::fprintf(stderr, "fnx: %s verify_rows T=%d lanes:rows%s (%.1f ms)\n", eager ? "eager" : "capture", T, t.c_str(),
@@ -1221,8 +1226,7 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
         }
     }
     {   // FNX_BATCH_STATS=1: windows, graph captures, and the time between one window's start and the next's by the first one's row count; one block per 200 windows
-        static const bool stats = env_flag("FNX_BATCH_STATS");
-        if (stats) {
+        if (env_flag("FNX_BATCH_STATS")) {
             static unsigned long nw = 0, ncap = 0, rows_sum = 0, cnt_t[MAXT + 1] = {};
             static double cap_ms = 0, ms_t[MAXT + 1] = {};
             static int prev_t = 0;
@@ -1494,6 +1498,7 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
         if (mtp_->cards[c].dv1 > mtp_->cards[c].dv0 && h_.bv[c] > h_.bv[best]) best = c;
     if (cands) {
         last_draft_cands.clear();
+        last_draft_cands.reserve((size_t) NCARD * TOPK_N);
         for (int c = 0; c < NCARD; ++c) {
             if (mtp_->cards[c].dv1 <= mtp_->cards[c].dv0) continue;
             if (h_.mtp_tk_err[c] & 16u) throw std::runtime_error("draft: the draft layer's logits hold a NaN or inf");
@@ -1528,20 +1533,26 @@ std::vector<int> Engine::draft_lanes(const std::vector<DraftReq>& reqs) {
     const auto t0 = std::chrono::steady_clock::now();
     const int was = cur_;
     std::vector<int> off((size_t) nl);
-    int o = 0;
-    for (int i = 0; i < nl; ++i) {
-        const DraftReq& q = reqs[(size_t) i];
-        off[(size_t) i] = o;
-        use_lane(q.lane);   // the embeddings read the lane's images
-        for (int t = 0; t < q.T; ++t) {
-            embed_token(q.tokens[(size_t) t], q.pos0 + t + 1, h_.mtp_emb + (size_t) (o + t) * N);
-            h_.mtp_row_pos[o + t] = q.pos0 + t;
+    {
+        struct LaneGuard {
+            Engine* e;
+            int lane;
+            ~LaneGuard() { e->use_lane(lane); }
+        } lane_guard{this, was};
+        int o = 0;
+        for (int i = 0; i < nl; ++i) {
+            const DraftReq& q = reqs[(size_t) i];
+            off[(size_t) i] = o;
+            use_lane(q.lane);   // the embeddings read the lane's images
+            for (int t = 0; t < q.T; ++t) {
+                embed_token(q.tokens[(size_t) t], q.pos0 + t + 1, h_.mtp_emb + (size_t) (o + t) * N);
+                h_.mtp_row_pos[o + t] = q.pos0 + t;
+            }
+            h_.mtp_lctl[2 * i] = q.pos0;
+            h_.mtp_lctl[2 * i + 1] = 0;
+            o += q.T;
         }
-        h_.mtp_lctl[2 * i] = q.pos0;
-        h_.mtp_lctl[2 * i + 1] = 0;
-        o += q.T;
     }
-    use_lane(was);
     h_.mtp_ctl[0] = 0;
     h_.mtp_ctl[1] = (int) ring_tag();
     // the penalized tokens of the lanes that penalize their drafts, in each card's slice of the draft vocabulary: {k, indexes, counts}, as draft() lays them out
@@ -1630,6 +1641,7 @@ std::vector<int> Engine::draft_lanes(const std::vector<DraftReq>& reqs) {
     for (int i = 0; i < nl; ++i) {
         if (!reqs[(size_t) i].cands) continue;
         std::vector<std::pair<float, int>>& cd = last_lane_cands[(size_t) i];
+        cd.reserve((size_t) NCARD * TOPK_N);
         for (int c = 0; c < NCARD; ++c) {
             if (mtp_->cards[c].dv1 <= mtp_->cards[c].dv0) continue;
             const size_t at = (size_t) i * NCARD + c;
@@ -1656,8 +1668,7 @@ std::vector<int> Engine::draft_lanes(const std::vector<DraftReq>& reqs) {
 // ---- DFlash2 ------------------------------------------------------------------------------------------------------------------------------------
 #if FNX_DF2
 void Engine::df2_forget(int lane) {
-    static const bool trace = env_flag("FNX_DF2_TRACE");
-    if (trace) std::fprintf(stderr, "df2: lane %d forgotten (drafter ring_hi %ld, host ring [%ld, %ld))\n", lane, (long) df2_->ring_hi(lane), df2_lane_[(size_t) lane].lo, df2_lane_[(size_t) lane].hi);
+    if (env_flag("FNX_DF2_TRACE")) std::fprintf(stderr, "df2: lane %d forgotten (drafter ring_hi %ld, host ring [%ld, %ld))\n", lane, (long) df2_->ring_hi(lane), df2_lane_[(size_t) lane].lo, df2_lane_[(size_t) lane].hi);
     df2_->reset(lane);
     df2_lane_[(size_t) lane].lo = df2_lane_[(size_t) lane].hi = 0;
 }
@@ -1676,8 +1687,7 @@ void Engine::df2_catch_up(int lane, int pos0) {
     Df2Lane& L = df2_lane_[(size_t) lane];
     df2::Bridge& B = *df2_;
     long have = (long) B.ring_hi(lane);
-    static const bool trace = env_flag("FNX_DF2_TRACE");
-    if (trace && have != pos0) std::fprintf(stderr, "df2: lane %d catch-up at %d: drafter ring_hi %ld, host ring [%ld, %ld)\n", lane, pos0, have, L.lo, L.hi);
+    if (have != pos0 && env_flag("FNX_DF2_TRACE")) std::fprintf(stderr, "df2: lane %d catch-up at %d: drafter ring_hi %ld, host ring [%ld, %ld)\n", lane, pos0, have, L.lo, L.hi);
     if (have == pos0) return;
     if (have > pos0) {
         B.reset(lane);
@@ -1745,8 +1755,7 @@ void Engine::df2_draft(std::vector<Df2Req>& reqs) {
     for (Df2Req& r : reqs)
         if (!B.finish(r.lane, r.tokens, r.probs, err)) throw std::runtime_error("dflash2: " + err);
     last_df2_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    static const bool trace = env_flag("FNX_DF2_TRACE");
-    if (trace) {   // the mean wall time of a call by the number of lanes in it, every 400 calls
+    if (env_flag("FNX_DF2_TRACE")) {   // the mean wall time of a call by the number of lanes in it, every 400 calls
         static double ms[MAXT + 1] = {};
         static long n[MAXT + 1] = {}, calls = 0;
         const size_t k = std::min<size_t>(reqs.size(), MAXT);

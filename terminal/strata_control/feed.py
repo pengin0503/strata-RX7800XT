@@ -43,6 +43,9 @@ PLATFORMS = ("windows-x86_64", "linux-x86_64", "linux-aarch64", "macos-arm64", "
 #: Tauri's names for the same platforms (no desktop app is built for linux-aarch64: the entry only keeps the name parsable).
 TAURI_TARGETS = {"windows-x86_64": "windows-x86_64", "linux-x86_64": "linux-x86_64", "linux-aarch64": "linux-aarch64",
                  "macos-arm64": "darwin-aarch64", "macos-x86_64": "darwin-x86_64"}
+_BY_TAURI = {v: k for k, v in TAURI_TARGETS.items()}
+_NO_TRUSTED_KEYS = ("this build trusts no update key (update_keys.json is empty and STRATA_UPDATE_TRUSTED_KEYS is not set), "
+                    "so no update can be verified; nothing was downloaded")
 _VERSION = re.compile(r"\d+\.\d+\.\d+(?:\.\d+)?")
 _PRE_VERSION = re.compile(r"[0-9A-Za-z.]+")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
@@ -588,9 +591,8 @@ def parse(payload: bytes, *, source: str, key_id: str) -> Feed:
         if not isinstance(platforms, dict) or not platforms:
             raise FeedError("the feed's app entry lists no platforms")
         parsed_platforms = {}
-        by_tauri = {v: k for k, v in TAURI_TARGETS.items()}
         for target, entry in platforms.items():
-            plat = by_tauri.get(str(target).split("-nsis")[0].split("-msi")[0])
+            plat = _BY_TAURI.get(str(target).split("-nsis")[0].split("-msi")[0])
             if plat is None:
                 _skipping(skipped, f"the app for {target}", "a platform this Strata does not know")
                 continue
@@ -674,8 +676,7 @@ def verify_and_parse(payload: bytes, signature_bytes: bytes, *, source: str, tru
     """Check the signature over `payload`, then parse; then the three guards: the channel is the one asked for, the feed has
     not expired, and its sequence is not lower than the last one accepted (a replayed older feed is a downgrade)."""
     if not trusted:
-        raise FeedError("this build trusts no update key (update_keys.json is empty and STRATA_UPDATE_TRUSTED_KEYS is not set), "
-                        "so no update can be verified; nothing was downloaded")
+        raise FeedError(_NO_TRUSTED_KEYS)
     try:
         signature = json.loads(signature_bytes.decode("utf-8-sig"), parse_constant=_reject_non_finite_json)
     except (ValueError, UnicodeError):
@@ -719,8 +720,7 @@ def fetch(source: str, trusted: dict[str, bytes], *, timeout: float = 30, say=No
     """Read the feed and its signature from `source` (an https URL, a loopback http URL, a file URL or a folder/file path).  `automatic`: a read
     nobody asked for by name (strata_control/netpolicy.py rule 4b: a host that refused within the last hours is not asked again)."""
     if not trusted:
-        raise FeedError("this build trusts no update key (update_keys.json is empty and STRATA_UPDATE_TRUSTED_KEYS is not set), "
-                        "so no update can be verified; nothing was downloaded")
+        raise FeedError(_NO_TRUSTED_KEYS)
     location = source
     kind = transfer.kind_of(source)
     if kind == "path":
@@ -728,7 +728,7 @@ def fetch(source: str, trusted: dict[str, bytes], *, timeout: float = 30, say=No
         if path.is_dir():
             fname = feed_name()
             location = str(path / fname)
-            if not (path / fname).is_file() and (path / FEED_NAME).is_file():
+            if fname != FEED_NAME and not (path / fname).is_file() and (path / FEED_NAME).is_file():
                 location = str(path / FEED_NAME)                 # a local folder made for the common feed (a test feed, an offline copy)
     elif kind in ("http", "https"):
         base_url, sep, query = source.partition("?")

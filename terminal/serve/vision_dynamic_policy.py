@@ -42,7 +42,6 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 
 try:
     from terminal.serve.mix_serve_adapter import (
-        OS_PROFILE_ALIASES,
         OS_VRAM_CAPS_MIB,
         PEAK_VRAM_SAFETY_MARGIN_MIB,
         get_safe_cap_mib,
@@ -50,7 +49,6 @@ try:
     )
 except ImportError:  # pragma: no cover - direct script import fallback
     from mix_serve_adapter import (  # type: ignore[no-redef]
-        OS_PROFILE_ALIASES,
         OS_VRAM_CAPS_MIB,
         PEAK_VRAM_SAFETY_MARGIN_MIB,
         get_safe_cap_mib,
@@ -225,18 +223,7 @@ def resolve_vision_budget(
             "cpu_min_tokens": cpu_min,
         }
 
-    if detail_arg in VISION_DETAIL_TIERS:
-        max_tok, min_tok = VISION_DETAIL_TIERS[detail_arg][tier_key]
-        cpu_max, cpu_min = VISION_DETAIL_TIERS[detail_arg]["cpu"]
-        return {
-            "detail": detail_arg,
-            "max_tokens": max_tok,
-            "min_tokens": min_tok,
-            "cpu_max_tokens": cpu_max,
-            "cpu_min_tokens": cpu_min,
-        }
-
-    detail = "high" if ctx >= VISION_HIGH_MIN_CTX else "low"
+    detail = detail_arg if detail_arg in VISION_DETAIL_TIERS else ("high" if ctx >= VISION_HIGH_MIN_CTX else "low")
     max_tok, min_tok = VISION_DETAIL_TIERS[detail][tier_key]
     cpu_max, cpu_min = VISION_DETAIL_TIERS[detail]["cpu"]
     return {
@@ -432,6 +419,17 @@ def estimate_vision_loan_mib(max_tokens: int, batch_size: int = 1) -> float:
     return round(VISION_LOAN_BASE_MIB + scratch, 2)
 
 
+def _is_finite_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _close_proc_pipes(proc: Any) -> None:
+    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+        if pipe is not None:
+            with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+                pipe.close()
+
+
 def evaluate_vram_loan(
     *,
     os_profile: str,
@@ -455,7 +453,7 @@ def evaluate_vram_loan(
         ("borrowable_tail_mib", borrowable_tail_mib),
         ("margin_mib", margin_mib),
     ):
-        if not isinstance(_val, (int, float)) or isinstance(_val, bool) or not math.isfinite(_val):
+        if not _is_finite_number(_val):
             raise ValueError(f"{_name} must be a finite number.")
         if _val < 0:
             raise ValueError("VRAM quantities must be non-negative.")
@@ -465,44 +463,28 @@ def evaluate_vram_loan(
 
     headroom = float(usable_ceiling) - float(resident_vram_mib)
     if headroom < 0.0:
-        return VisionLoanBudget(
-            os_profile=canonical,
-            safe_cap_mib=safe_cap,
-            margin_mib=int(margin_mib),
-            usable_ceiling_mib=usable_ceiling,
-            resident_vram_mib=round(resident_vram_mib, 2),
-            requested_loan_mib=round(requested_loan_mib, 2),
-            borrowable_tail_mib=round(borrowable_tail_mib, 2),
-            borrowed_tail_mib=0.0,
-            projected_peak_mib=round(resident_vram_mib + requested_loan_mib, 2),
-            can_loan=False,
-            reason=(
-                f"no_room: resident VRAM ({resident_vram_mib:.1f} MiB) exceeds "
-                f"{canonical} safe ceiling ({usable_ceiling} MiB)"
-            ),
+        borrowed, projected_peak, can_loan = 0.0, resident_vram_mib + requested_loan_mib, False
+        reason = (
+            f"no_room: resident VRAM ({resident_vram_mib:.1f} MiB) exceeds "
+            f"{canonical} safe ceiling ({usable_ceiling} MiB)"
         )
-
-    needed_borrow = max(0.0, float(requested_loan_mib) - headroom)
-    if needed_borrow > float(borrowable_tail_mib):
-        return VisionLoanBudget(
-            os_profile=canonical,
-            safe_cap_mib=safe_cap,
-            margin_mib=int(margin_mib),
-            usable_ceiling_mib=usable_ceiling,
-            resident_vram_mib=round(resident_vram_mib, 2),
-            requested_loan_mib=round(requested_loan_mib, 2),
-            borrowable_tail_mib=round(borrowable_tail_mib, 2),
-            borrowed_tail_mib=0.0,
-            projected_peak_mib=round(resident_vram_mib - borrowable_tail_mib + requested_loan_mib, 2),
-            can_loan=False,
-            reason=(
+    else:
+        needed_borrow = max(0.0, float(requested_loan_mib) - headroom)
+        if needed_borrow > float(borrowable_tail_mib):
+            borrowed = 0.0
+            projected_peak = resident_vram_mib - borrowable_tail_mib + requested_loan_mib
+            can_loan = False
+            reason = (
                 f"no_room: cannot borrow {needed_borrow:.1f} MiB from ExpertCache tail "
                 f"(only {borrowable_tail_mib:.1f} MiB borrowable under {canonical} "
                 f"{usable_ceiling} MiB ceiling)"
-            ),
-        )
+            )
+        else:
+            borrowed = needed_borrow
+            projected_peak = float(resident_vram_mib) - needed_borrow + float(requested_loan_mib)
+            can_loan = True
+            reason = "ok"
 
-    projected_peak = float(resident_vram_mib) - needed_borrow + float(requested_loan_mib)
     return VisionLoanBudget(
         os_profile=canonical,
         safe_cap_mib=safe_cap,
@@ -511,10 +493,10 @@ def evaluate_vram_loan(
         resident_vram_mib=round(resident_vram_mib, 2),
         requested_loan_mib=round(requested_loan_mib, 2),
         borrowable_tail_mib=round(borrowable_tail_mib, 2),
-        borrowed_tail_mib=round(needed_borrow, 2),
+        borrowed_tail_mib=round(borrowed, 2),
         projected_peak_mib=round(projected_peak, 2),
-        can_loan=True,
-        reason="ok",
+        can_loan=can_loan,
+        reason=reason,
     )
 
 
@@ -590,7 +572,7 @@ def encode_images_wire(
     except (OSError, ValueError) as exc:
         raise EngineDiedError("the engine pipe closed while sending ENC") from exc
 
-    eff_timeout = float(timeout) if (isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and math.isfinite(timeout)) else 60.0
+    eff_timeout = float(timeout) if _is_finite_number(timeout) else 60.0
     deadline = time.monotonic() + max(10.0, eff_timeout) * max(1, len(jobs))
     replies: List[str] = []
     while len(replies) < len(jobs):
@@ -598,7 +580,7 @@ def encode_images_wire(
         if remaining <= 0:
             raise EngineDiedError("the engine did not answer the ENC command")
         try:
-            line = lines_queue.get(timeout=max(0.1, remaining))
+            line = lines_queue.get(timeout=remaining)
         except queue.Empty:
             raise EngineDiedError("the engine did not answer the ENC command") from None
         if line is None:
@@ -762,11 +744,7 @@ class DynamicVisionController:
 
     @staticmethod
     def _readline_bounded(stream: Any, *, timeout_s: float = 60.0, max_bytes: int = 65536) -> str:
-        eff_timeout = (
-            max(0.0, float(timeout_s))
-            if isinstance(timeout_s, (int, float)) and not isinstance(timeout_s, bool) and math.isfinite(timeout_s)
-            else 60.0
-        )
+        eff_timeout = max(0.0, float(timeout_s)) if _is_finite_number(timeout_s) else 60.0
         if os.name != "nt":
             fileno = getattr(stream, "fileno", None)
             if callable(fileno):
@@ -804,10 +782,7 @@ class DynamicVisionController:
             if proc.poll() is None:
                 self._reap_process_group(proc, timeout=3.0)
         finally:
-            for pipe in (proc.stdin, proc.stdout, proc.stderr):
-                if pipe is not None:
-                    with contextlib.suppress(OSError, ValueError):
-                        pipe.close()
+            _close_proc_pipes(proc)
 
     def shutdown(self) -> None:
         """Release all processes, handles, caches, and temporary work files."""
@@ -918,10 +893,7 @@ class DynamicVisionController:
                 raise RuntimeError(f"CPU vision sidecar failed to start: {ready!r}")
         except BaseException:
             self._reap_process_group(proc, timeout=3.0)
-            for pipe in (proc.stdin, proc.stdout, proc.stderr):
-                if pipe is not None:
-                    with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
-                        pipe.close()
+            _close_proc_pipes(proc)
             raise
         self.proc = proc
 
@@ -985,9 +957,13 @@ class DynamicVisionController:
                         cmd = f"ENCB {eff_max} {eff_min} {img} {part}\n"
                     else:
                         cmd = f"ENC {img} {part}\n"
-                    self.proc.stdin.write(cmd)
-                    self.proc.stdin.flush()
-                    reply = self._readline_bounded(self.proc.stdout, timeout_s=VISION_ENCODE_TIMEOUT_S, max_bytes=65536).strip()
+                    try:
+                        self.proc.stdin.write(cmd)
+                        self.proc.stdin.flush()
+                        reply = self._readline_bounded(self.proc.stdout, timeout_s=VISION_ENCODE_TIMEOUT_S, max_bytes=65536).strip()
+                    except (TimeoutError, OSError):
+                        self.close_sidecar()
+                        raise
                     if not reply.startswith("OK "):
                         raise ValueError(f"CPU vision sidecar failed: {reply!r}")
                     reply_parts = reply.split()
@@ -1010,13 +986,18 @@ class DynamicVisionController:
                     with contextlib.suppress(OSError):
                         part.unlink(missing_ok=True)
         except ImageTokenLimitError:
-            for k in added_keys:
-                entry = self.cache.pop(k, None)
-                if entry is not None:
-                    with contextlib.suppress(OSError):
-                        entry[0].unlink(missing_ok=True)
+            self._rollback_cache_keys(added_keys)
             raise
         return out_list
+
+    def _rollback_cache_keys(self, keys: Sequence[str]) -> None:
+        for k in keys:
+            entry = self.cache.pop(k, None)
+            self._media_handles.pop(k, None)
+            if entry is not None:
+                self._path_handles.pop(str(entry[0]), None)
+                with contextlib.suppress(OSError):
+                    entry[0].unlink(missing_ok=True)
 
     def manifest_handles(self, paths: Sequence[Path]) -> Optional[List[str]]:
         """Return ordered SVM1 media-cache handles for ``paths``, or None if any is missing."""
@@ -1183,13 +1164,7 @@ class DynamicVisionController:
                             with contextlib.suppress(OSError):
                                 part.unlink(missing_ok=True)
             except ImageTokenLimitError:
-                for k in added_keys:
-                    entry = self.cache.pop(k, None)
-                    self._media_handles.pop(k, None)
-                    if entry is not None:
-                        self._path_handles.pop(str(entry[0]), None)
-                        with contextlib.suppress(OSError):
-                            entry[0].unlink(missing_ok=True)
+                self._rollback_cache_keys(added_keys)
                 raise
             except ValueError as e:
                 msg = str(e)

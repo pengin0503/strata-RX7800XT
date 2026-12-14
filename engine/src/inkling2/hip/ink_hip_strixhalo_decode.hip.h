@@ -2327,12 +2327,7 @@ __global__ void __launch_bounds__(256) k_halo_router_topk_f16_fused(
         if (tid < 128) {
             float bv = my_sc;
             int32_t bi = tid;
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                const float ov = __shfl_xor(bv, off, 32);
-                const int32_t oi = __shfl_xor(bi, off, 32);
-                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-            }
+            wave32_argmax(bv, bi);
             if (lane == 0) { s_wmax[wave] = bv; s_wid[wave] = bi; }
         }
         __syncthreads();

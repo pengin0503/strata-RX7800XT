@@ -12,12 +12,12 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass, field
+from functools import lru_cache
 import json
 import math
 import os
 from pathlib import Path
 import re
-import sys
 import tempfile
 from typing import Any, Mapping, Sequence
 
@@ -61,7 +61,6 @@ _RE_ZH_FUNC_WORDS = re.compile(
     r"[\u4E00-\u9FFF](?:吗|呢|吧|啊)(?=[，。！？?!\s]|$))"
 )
 _RE_CODE_FENCE = re.compile(r"```.*?```", re.DOTALL)
-_JIS_HANZI_CACHE: frozenset[str] | None = None
 
 # Direction specification for the 6 Pareto axes: True = higher is better, False = lower is better
 SIX_AXIS_DIRECTIONS: dict[str, bool] = {
@@ -74,20 +73,18 @@ SIX_AXIS_DIRECTIONS: dict[str, bool] = {
 }
 
 
+@lru_cache(maxsize=1)
 def _get_jis_hanzi_set() -> frozenset[str]:
-    global _JIS_HANZI_CACHE
-    if _JIS_HANZI_CACHE is None:
-        jis: list[str] = []
-        for start, end in ((0x3400, 0x4DC0), (0x4E00, 0xA000)):
-            for cp in range(start, end):
-                ch = chr(cp)
-                try:
-                    ch.encode("cp932")
-                    jis.append(ch)
-                except UnicodeEncodeError:
-                    pass
-        _JIS_HANZI_CACHE = frozenset(jis)
-    return _JIS_HANZI_CACHE
+    jis: list[str] = []
+    for start, end in ((0x3400, 0x4DC0), (0x4E00, 0xA000)):
+        for cp in range(start, end):
+            ch = chr(cp)
+            try:
+                ch.encode("cp932")
+                jis.append(ch)
+            except UnicodeEncodeError:
+                pass
+    return frozenset(jis)
 
 
 def count_ja_leak_markers(text: str) -> int:
@@ -95,15 +92,30 @@ def count_ja_leak_markers(text: str) -> int:
     cleaned = _RE_CODE_FENCE.sub("", text)
     jis = _get_jis_hanzi_set()
     non_jis_hanzi = sum(1 for ch in _RE_CJK_IDEOGRAPH.findall(cleaned) if ch not in jis)
-    hangul = len(_RE_HANGUL.findall(cleaned))
-    bopomofo = len(_RE_BOPOMOFO.findall(cleaned))
-    zh_func = len(_RE_ZH_FUNC_WORDS.findall(cleaned))
-    return non_jis_hanzi + hangul + bopomofo + zh_func
+    return (
+        non_jis_hanzi
+        + len(_RE_HANGUL.findall(cleaned))
+        + len(_RE_BOPOMOFO.findall(cleaned))
+        + len(_RE_ZH_FUNC_WORDS.findall(cleaned))
+    )
 
 
-def _require_finite(name: str, value: float) -> float:
-    if not math.isfinite(value):
+def _require_finite(
+    name: str,
+    value: float,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+    gt: float | None = None,
+) -> float:
+    if isinstance(value, bool) or not math.isfinite(value):
         raise ValueError(f"{name} must be finite, got {value}")
+    if gt is not None and value <= gt:
+        raise ValueError(f"{name} must be > {gt}, got {value}")
+    if min_value is not None and value < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {value}")
+    if max_value is not None and value > max_value:
+        raise ValueError(f"{name} must be <= {max_value}, got {value}")
     return value
 
 
@@ -138,15 +150,9 @@ def compute_effective_intelligence_throughput(
     thinking_token_multiplier: float,
 ) -> float:
     """Compute Effective Intelligence Throughput = accuracy * effective_answer_tok_s / thinking_token_multiplier."""
-    _require_finite("accuracy", accuracy)
-    _require_finite("effective_answer_tok_s", effective_answer_tok_s)
-    _require_finite("thinking_token_multiplier", thinking_token_multiplier)
-    if not (0.0 <= accuracy <= 1.0):
-        raise ValueError(f"accuracy must be in [0.0, 1.0], got {accuracy}")
-    if effective_answer_tok_s <= 0.0:
-        raise ValueError(f"effective_answer_tok_s must be > 0, got {effective_answer_tok_s}")
-    if thinking_token_multiplier <= 0.0:
-        raise ValueError(f"thinking_token_multiplier must be > 0, got {thinking_token_multiplier}")
+    _require_finite("accuracy", accuracy, min_value=0.0, max_value=1.0)
+    _require_finite("effective_answer_tok_s", effective_answer_tok_s, gt=0.0)
+    _require_finite("thinking_token_multiplier", thinking_token_multiplier, gt=0.0)
     return (accuracy * effective_answer_tok_s) / thinking_token_multiplier
 
 
@@ -158,16 +164,12 @@ def compute_long_context_512k_retention(
     nolima_weight: float = 0.5,
 ) -> float:
     """Compute combined 512K RULER/NoLiMa retention ratio in [0.0, 1.0]."""
-    _require_finite("ruler_512k_retention", ruler_512k_retention)
-    _require_finite("nolima_512k_retention", nolima_512k_retention)
-    _require_finite("ruler_weight", ruler_weight)
-    _require_finite("nolima_weight", nolima_weight)
-    if not (0.0 <= ruler_512k_retention <= 1.0):
-        raise ValueError(f"ruler_512k_retention must be in [0.0, 1.0], got {ruler_512k_retention}")
-    if not (0.0 <= nolima_512k_retention <= 1.0):
-        raise ValueError(f"nolima_512k_retention must be in [0.0, 1.0], got {nolima_512k_retention}")
+    _require_finite("ruler_512k_retention", ruler_512k_retention, min_value=0.0, max_value=1.0)
+    _require_finite("nolima_512k_retention", nolima_512k_retention, min_value=0.0, max_value=1.0)
+    _require_finite("ruler_weight", ruler_weight, min_value=0.0)
+    _require_finite("nolima_weight", nolima_weight, min_value=0.0)
     total_w = ruler_weight + nolima_weight
-    if ruler_weight < 0 or nolima_weight < 0 or total_w <= 0:
+    if total_w <= 0.0:
         raise ValueError("Retention weights must be non-negative with positive sum")
     return (ruler_512k_retention * ruler_weight + nolima_512k_retention * nolima_weight) / total_w
 
@@ -183,24 +185,16 @@ def compute_agent_turn_64k_time_s(
     tool_overhead_s: float = 0.05,
 ) -> float:
     """Estimate 64K agent turn latency (seconds) at 99.999% KV/prefix cache hit rate."""
-    _require_finite("decode_tok_s", decode_tok_s)
-    _require_finite("prefill_tok_s", prefill_tok_s)
-    _require_finite("cache_hit_rate", cache_hit_rate)
-    _require_finite("cache_restore_ms", cache_restore_ms)
-    _require_finite("tool_overhead_s", tool_overhead_s)
-    if decode_tok_s <= 0.0 or prefill_tok_s <= 0.0:
-        raise ValueError("decode_tok_s and prefill_tok_s must be > 0")
+    _require_finite("decode_tok_s", decode_tok_s, gt=0.0)
+    _require_finite("prefill_tok_s", prefill_tok_s, gt=0.0)
+    _require_finite("cache_hit_rate", cache_hit_rate, min_value=0.0, max_value=1.0)
+    _require_finite("cache_restore_ms", cache_restore_ms, min_value=0.0)
+    _require_finite("tool_overhead_s", tool_overhead_s, min_value=0.0)
     if output_tokens < 0 or context_tokens <= 0:
         raise ValueError("output_tokens must be >= 0 and context_tokens > 0")
-    if not (0.0 <= cache_hit_rate <= 1.0):
-        raise ValueError(f"cache_hit_rate must be in [0.0, 1.0], got {cache_hit_rate}")
-    if cache_restore_ms < 0.0 or tool_overhead_s < 0.0:
-        raise ValueError("cache_restore_ms and tool_overhead_s must be >= 0")
 
     uncached_tokens = max(1.0, context_tokens * (1.0 - cache_hit_rate)) if cache_hit_rate < 1.0 else 0.0
-    prefill_s = uncached_tokens / prefill_tok_s
-    decode_s = output_tokens / decode_tok_s
-    return (cache_restore_ms / 1000.0) + prefill_s + decode_s + tool_overhead_s
+    return (cache_restore_ms / 1000.0) + (uncached_tokens / prefill_tok_s) + (output_tokens / decode_tok_s) + tool_overhead_s
 
 
 def compute_zero_ssd_compliance(
@@ -218,23 +212,19 @@ def compute_zero_ssd_compliance(
       - Compliant yields (True, score in [0.5, 1.0]) where 0.5 is base compliance
         and up to 0.5 rewards safe VRAM/RAM headroom within the 0-SSD budget.
     """
-    _require_finite("vram_gib", vram_gib)
-    _require_finite("ram_gib", ram_gib)
-    _require_finite("vram_cap_gib", vram_cap_gib)
-    _require_finite("ram_cap_gib", ram_cap_gib)
-    if vram_gib < 0.0 or ram_gib < 0.0 or ssd_spill_bytes < 0:
+    _require_finite("vram_gib", vram_gib, min_value=0.0)
+    _require_finite("ram_gib", ram_gib, min_value=0.0)
+    _require_finite("vram_cap_gib", vram_cap_gib, gt=0.0)
+    _require_finite("ram_cap_gib", ram_cap_gib, gt=0.0)
+    if ssd_spill_bytes < 0:
         raise ValueError("vram_gib, ram_gib, and ssd_spill_bytes must be >= 0")
-    if vram_cap_gib <= 0.0 or ram_cap_gib <= 0.0:
-        raise ValueError("vram_cap_gib and ram_cap_gib must be > 0")
 
-    compliant = (ssd_spill_bytes == 0) and (vram_gib <= vram_cap_gib) and (ram_gib <= ram_cap_gib)
-    if not compliant:
+    if ssd_spill_bytes != 0 or vram_gib > vram_cap_gib or ram_gib > ram_cap_gib:
         return False, 0.0
 
     vram_headroom = max(0.0, (vram_cap_gib - vram_gib) / vram_cap_gib)
     ram_headroom = max(0.0, (ram_cap_gib - ram_gib) / ram_cap_gib)
-    score = 0.5 + 0.25 * vram_headroom + 0.25 * ram_headroom
-    return True, round(score, 6)
+    return True, round(0.5 + 0.25 * (vram_headroom + ram_headroom), 6)
 
 
 def compute_wall_power_w(
@@ -245,14 +235,10 @@ def compute_wall_power_w(
     psu_efficiency: float = PSU_EFFICIENCY,
 ) -> float:
     """Compute wall power draw in Watts from component telemetry."""
-    _require_finite("gpu_w", gpu_w)
-    _require_finite("cpu_w", cpu_w)
-    _require_finite("system_overhead_w", system_overhead_w)
-    _require_finite("psu_efficiency", psu_efficiency)
-    if gpu_w < 0.0 or cpu_w < 0.0 or system_overhead_w < 0.0:
-        raise ValueError("Power values must be >= 0")
-    if not (0.0 < psu_efficiency <= 1.0):
-        raise ValueError("psu_efficiency must be in (0.0, 1.0]")
+    _require_finite("gpu_w", gpu_w, min_value=0.0)
+    _require_finite("cpu_w", cpu_w, min_value=0.0)
+    _require_finite("system_overhead_w", system_overhead_w, min_value=0.0)
+    _require_finite("psu_efficiency", psu_efficiency, gt=0.0, max_value=1.0)
     return (gpu_w + cpu_w + system_overhead_w) / psu_efficiency
 
 
@@ -263,17 +249,11 @@ def compute_jpy_per_1m_tokens(
     jpy_per_kwh: float = DEFAULT_JPY_PER_KWH,
 ) -> float:
     """Compute electricity cost in JPY per 1,000,000 tokens at the given JPY/kWh tariff."""
-    _require_finite("wall_power_w", wall_power_w)
-    _require_finite("tok_s", tok_s)
-    _require_finite("jpy_per_kwh", jpy_per_kwh)
-    if wall_power_w < 0.0 or jpy_per_kwh < 0.0:
-        raise ValueError("wall_power_w and jpy_per_kwh must be >= 0")
-    if tok_s <= 0.0:
-        raise ValueError("tok_s must be > 0")
-    # 1M tokens takes (1e6 / tok_s) seconds = (1e6 / (tok_s * 3600)) hours.
+    _require_finite("wall_power_w", wall_power_w, min_value=0.0)
+    _require_finite("tok_s", tok_s, gt=0.0)
+    _require_finite("jpy_per_kwh", jpy_per_kwh, min_value=0.0)
     # Energy in kWh = (wall_power_w / 1000) * (1e6 / (tok_s * 3600)) = wall_power_w / (tok_s * 3.6)
-    kwh_per_1m = wall_power_w / (tok_s * 3.6)
-    return kwh_per_1m * jpy_per_kwh
+    return (wall_power_w / (tok_s * 3.6)) * jpy_per_kwh
 
 
 def validate_base_w9_gold_kld(
@@ -284,21 +264,18 @@ def validate_base_w9_gold_kld(
     top1_match: float | None = None,
 ) -> tuple[bool, list[str]]:
     """Validate Base_W9 Gold KLD gate (mean <= 0.001, optional p99.9 <= 0.15, top1 >= 0.995)."""
+    _require_finite("kld_mean", kld_mean, min_value=0.0)
     reasons: list[str] = []
-    if kld_mean < 0.0 or math.isnan(kld_mean) or math.isinf(kld_mean):
-        raise ValueError(f"kld_mean must be a finite non-negative float, got {kld_mean}")
     if baseline not in KLD_ALLOWED_BASELINES:
         reasons.append(f"Invalid KLD baseline {baseline!r}; expected one of {KLD_ALLOWED_BASELINES}")
     if kld_mean > KLD_GOLD_MEAN_MAX:
         reasons.append(f"Base_W9 KLD mean {kld_mean:.6f} exceeds Gold limit {KLD_GOLD_MEAN_MAX:.6f}")
     if kld_p999 is not None:
-        if not math.isfinite(kld_p999) or kld_p999 < 0.0:
-            raise ValueError(f"kld_p999 must be a finite non-negative float, got {kld_p999}")
+        _require_finite("kld_p999", kld_p999, min_value=0.0)
         if kld_p999 > KLD_P999_MAX:
             reasons.append(f"KLD p99.9 {kld_p999:.6f} exceeds limit {KLD_P999_MAX:.6f}")
     if top1_match is not None:
-        if not math.isfinite(top1_match) or not (0.0 <= top1_match <= 1.0):
-            raise ValueError(f"top1_match must be a finite float in [0.0, 1.0], got {top1_match}")
+        _require_finite("top1_match", top1_match, min_value=0.0, max_value=1.0)
         if top1_match < KLD_TOP1_MATCH_MIN:
             reasons.append(f"KLD top-1 match {top1_match:.6f} below limit {KLD_TOP1_MATCH_MIN:.6f}")
     return len(reasons) == 0, reasons
@@ -339,6 +316,10 @@ class ModelBenchmarkProfile:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "ModelBenchmarkProfile":
+        def _opt_float(key: str) -> float | None:
+            val = data.get(key)
+            return None if val is None else float(val)
+
         return cls(
             name=str(data["name"]),
             total_params_b=float(data["total_params_b"]),
@@ -353,17 +334,13 @@ class ModelBenchmarkProfile:
             ssd_spill_bytes=int(data.get("ssd_spill_bytes", 0)),
             gpu_power_w=float(data.get("gpu_power_w", 180.0)),
             cpu_power_w=float(data.get("cpu_power_w", 20.0)),
-            wall_power_w=None if data.get("wall_power_w") is None else float(data["wall_power_w"]),
+            wall_power_w=_opt_float("wall_power_w"),
             jpy_per_kwh=float(data.get("jpy_per_kwh", DEFAULT_JPY_PER_KWH)),
             base_w9_kld_mean=float(data.get("base_w9_kld_mean", 0.0)),
             kld_baseline=str(data.get("kld_baseline", "base_w9")),
-            kld_p999=None if data.get("kld_p999") is None else float(data["kld_p999"]),
-            kld_top1_match=None if data.get("kld_top1_match") is None else float(data["kld_top1_match"]),
-            agent_turn_64k_cache99999_s=(
-                None
-                if data.get("agent_turn_64k_cache99999_s") is None
-                else float(data["agent_turn_64k_cache99999_s"])
-            ),
+            kld_p999=_opt_float("kld_p999"),
+            kld_top1_match=_opt_float("kld_top1_match"),
+            agent_turn_64k_cache99999_s=_opt_float("agent_turn_64k_cache99999_s"),
             prefill_tok_s=float(data.get("prefill_tok_s", 3904.19)),
             agent_output_tokens=int(data.get("agent_output_tokens", 256)),
             cache_hit_rate=float(data.get("cache_hit_rate", TARGET_CACHE_HIT_RATE)),
@@ -405,6 +382,8 @@ class EvaluatedModelScores:
 
 def evaluate_model_profile(profile: ModelBenchmarkProfile) -> EvaluatedModelScores:
     """Compute all 6 benchmark axes and hard compliance flags for a model profile."""
+    _require_finite("total_params_b", profile.total_params_b, gt=0.0)
+    _require_finite("active_params_b", profile.active_params_b, gt=0.0)
     eit = compute_effective_intelligence_throughput(
         profile.accuracy,
         profile.effective_answer_tok_s,
@@ -415,10 +394,7 @@ def evaluate_model_profile(profile: ModelBenchmarkProfile) -> EvaluatedModelScor
         profile.nolima_512k_retention,
     )
     if profile.agent_turn_64k_cache99999_s is not None:
-        _require_finite("agent_turn_64k_cache99999_s", profile.agent_turn_64k_cache99999_s)
-        if profile.agent_turn_64k_cache99999_s <= 0.0:
-            raise ValueError("agent_turn_64k_cache99999_s must be > 0")
-        turn_s = profile.agent_turn_64k_cache99999_s
+        turn_s = _require_finite("agent_turn_64k_cache99999_s", profile.agent_turn_64k_cache99999_s, gt=0.0)
     else:
         turn_s = compute_agent_turn_64k_time_s(
             decode_tok_s=profile.effective_answer_tok_s,
@@ -465,17 +441,8 @@ def evaluate_model_profile(profile: ModelBenchmarkProfile) -> EvaluatedModelScor
     )
 
 
-def pareto_dominates(
-    a: EvaluatedModelScores,
-    b: EvaluatedModelScores,
-    *,
-    eps: float = PARETO_EPS,
-) -> bool:
-    """Return True iff model A Pareto-dominates model B across all 6 axes."""
-    vec_a = a.six_axis_vector()
-    vec_b = b.six_axis_vector()
+def _dominates_vec(vec_a: Mapping[str, float], vec_b: Mapping[str, float], eps: float = PARETO_EPS) -> bool:
     strictly_better_any = False
-
     for axis, higher_is_better in SIX_AXIS_DIRECTIONS.items():
         va = _require_finite(f"a.{axis}", vec_a[axis])
         vb = _require_finite(f"b.{axis}", vec_b[axis])
@@ -489,8 +456,17 @@ def pareto_dominates(
                 return False
             if va + eps < vb:
                 strictly_better_any = True
-
     return strictly_better_any
+
+
+def pareto_dominates(
+    a: EvaluatedModelScores,
+    b: EvaluatedModelScores,
+    *,
+    eps: float = PARETO_EPS,
+) -> bool:
+    """Return True iff model A Pareto-dominates model B across all 6 axes."""
+    return _dominates_vec(a.six_axis_vector(), b.six_axis_vector(), eps=eps)
 
 
 @dataclass(frozen=True)
@@ -553,29 +529,24 @@ def evaluate_pareto_superiority(
         eligible_competitors.append(comp_eval)
 
     pool: list[EvaluatedModelScores] = [cand_eval, *eligible_competitors]
+    vecs = {m.name: m.six_axis_vector() for m in pool}
 
-    frontier: list[str] = []
-    for m in pool:
-        if not any(pareto_dominates(other, m) for other in pool if other.name != m.name):
-            frontier.append(m.name)
+    frontier = [
+        m.name
+        for m in pool
+        if not any(_dominates_vec(vecs[other.name], vecs[m.name]) for other in pool if other.name != m.name)
+    ]
 
     dominated_by: list[str] = []
     strictly_dominates: list[str] = []
     pairwise: list[PairwiseComparison] = []
 
-    cand_vec = cand_eval.six_axis_vector()
+    cand_vec = vecs[cand_eval.name]
     for comp_eval in eligible_competitors:
-        c_dom_comp = pareto_dominates(cand_eval, comp_eval)
-        comp_dom_c = pareto_dominates(comp_eval, cand_eval)
-        if comp_dom_c:
-            dominated_by.append(comp_eval.name)
-        if c_dom_comp:
-            strictly_dominates.append(comp_eval.name)
-
         wins: list[str] = []
         ties: list[str] = []
         losses: list[str] = []
-        comp_vec = comp_eval.six_axis_vector()
+        comp_vec = vecs[comp_eval.name]
         for axis, higher_is_better in SIX_AXIS_DIRECTIONS.items():
             va = cand_vec[axis]
             vb = comp_vec[axis]
@@ -585,6 +556,13 @@ def evaluate_pareto_superiority(
                 wins.append(axis)
             else:
                 losses.append(axis)
+
+        c_dom_comp = not losses and bool(wins)
+        comp_dom_c = not wins and bool(losses)
+        if comp_dom_c:
+            dominated_by.append(comp_eval.name)
+        if c_dom_comp:
+            strictly_dominates.append(comp_eval.name)
 
         pairwise.append(
             PairwiseComparison(
@@ -603,15 +581,15 @@ def evaluate_pareto_superiority(
             f"Candidate {cand_eval.name!r} is Pareto-dominated by: {', '.join(dominated_by)}"
         )
     if require_dominate_all and len(strictly_dominates) < len(eligible_competitors):
-        non_dom = [c.name for c in eligible_competitors if c.name not in strictly_dominates]
+        dom_set = set(strictly_dominates)
+        non_dom = [c.name for c in eligible_competitors if c.name not in dom_set]
         hard_failures.append(
             f"Candidate {cand_eval.name!r} does not strictly dominate all competitors: {', '.join(non_dom)}"
         )
 
-    passed = len(hard_failures) == 0
     return ParetoEvaluationResult(
         candidate_name=cand_eval.name,
-        passed=passed,
+        passed=len(hard_failures) == 0,
         candidate_on_pareto_frontier=on_frontier,
         pareto_frontier=tuple(frontier),
         dominated_by=tuple(dominated_by),
@@ -694,26 +672,14 @@ def evaluate_thinking_reduction_gate(
     _require_finite("max_accuracy_drop", max_accuracy_drop)
     _require_finite("max_ja_leak_increase", max_ja_leak_increase)
     _require_finite("max_tool_call_failure_increase", max_tool_call_failure_increase)
-    _require_finite("baseline.avg_thinking_tokens", baseline.avg_thinking_tokens)
-    _require_finite("candidate.avg_thinking_tokens", candidate.avg_thinking_tokens)
-    if baseline.avg_thinking_tokens <= 0.0:
-        raise ValueError("baseline.avg_thinking_tokens must be > 0")
-    if candidate.avg_thinking_tokens < 0.0:
-        raise ValueError("candidate.avg_thinking_tokens must be >= 0")
+    _require_finite("baseline.avg_thinking_tokens", baseline.avg_thinking_tokens, gt=0.0)
+    _require_finite("candidate.avg_thinking_tokens", candidate.avg_thinking_tokens, min_value=0.0)
     for label, snap in (("baseline", baseline), ("candidate", candidate)):
-        _require_finite(f"{label}.accuracy", snap.accuracy)
-        _require_finite(f"{label}.ja_leak_rate", snap.ja_leak_rate)
-        _require_finite(f"{label}.tool_call_failure_rate", snap.tool_call_failure_rate)
-        _require_finite(f"{label}.avg_answer_tokens", snap.avg_answer_tokens)
-        _require_finite(f"{label}.effective_answer_tok_s", snap.effective_answer_tok_s)
-        if not (0.0 <= snap.accuracy <= 1.0):
-            raise ValueError(f"{label}.accuracy must be in [0.0, 1.0]")
-        if not (0.0 <= snap.ja_leak_rate <= 1.0):
-            raise ValueError(f"{label}.ja_leak_rate must be in [0.0, 1.0]")
-        if not (0.0 <= snap.tool_call_failure_rate <= 1.0):
-            raise ValueError(f"{label}.tool_call_failure_rate must be in [0.0, 1.0]")
-        if snap.avg_answer_tokens <= 0.0 or snap.effective_answer_tok_s <= 0.0:
-            raise ValueError(f"{label}.avg_answer_tokens and effective_answer_tok_s must be > 0")
+        _require_finite(f"{label}.accuracy", snap.accuracy, min_value=0.0, max_value=1.0)
+        _require_finite(f"{label}.ja_leak_rate", snap.ja_leak_rate, min_value=0.0, max_value=1.0)
+        _require_finite(f"{label}.tool_call_failure_rate", snap.tool_call_failure_rate, min_value=0.0, max_value=1.0)
+        _require_finite(f"{label}.avg_answer_tokens", snap.avg_answer_tokens, gt=0.0)
+        _require_finite(f"{label}.effective_answer_tok_s", snap.effective_answer_tok_s, gt=0.0)
 
     reduction_ratio = 1.0 - (candidate.avg_thinking_tokens / baseline.avg_thinking_tokens)
     acc_delta = candidate.accuracy - baseline.accuracy
@@ -728,7 +694,7 @@ def evaluate_thinking_reduction_gate(
     cand_eit = compute_effective_intelligence_throughput(
         candidate.accuracy, candidate.effective_answer_tok_s, cand_mult
     )
-    speedup = cand_eit / base_eit if base_eit > 0 else 0.0
+    speedup = cand_eit / base_eit if base_eit > 0.0 else 0.0
 
     failures: list[str] = []
     if reduction_ratio + PARETO_EPS < min_thinking_reduction:
@@ -802,37 +768,37 @@ def evaluate_thinking_samples(
 
     def _summarize(samples: Sequence[Mapping[str, Any]], tok_s: float) -> ThinkingEvalSnapshot:
         n = len(samples)
-        avg_think = sum(float(s["thinking_tokens"]) for s in samples) / n
-        avg_ans = sum(float(s.get("answer_tokens", 256.0)) for s in samples) / n
-        acc = sum(1 for s in samples if bool(s["correct"])) / n
+        think_sum = 0.0
+        ans_sum = 0.0
+        correct_count = 0
         ja_leaks = 0
         tool_breaks = 0
         for s in samples:
-            if "text" in s and s["text"] is not None:
-                has_leak = count_ja_leak_markers(str(s["text"])) > 0
-            else:
-                has_leak = bool(s.get("ja_leak", False))
+            think_sum += float(s["thinking_tokens"])
+            ans_sum += float(s.get("answer_tokens", 256.0))
+            if bool(s["correct"]):
+                correct_count += 1
+            text = s.get("text")
+            has_leak = count_ja_leak_markers(str(text)) > 0 if text is not None else bool(s.get("ja_leak", False))
             if has_leak:
                 ja_leaks += 1
             if not bool(s.get("tool_call_valid", True)):
                 tool_breaks += 1
         return ThinkingEvalSnapshot(
-            avg_thinking_tokens=avg_think,
-            accuracy=acc,
+            avg_thinking_tokens=think_sum / n,
+            accuracy=correct_count / n,
             ja_leak_rate=ja_leaks / n,
             tool_call_failure_rate=tool_breaks / n,
             effective_answer_tok_s=tok_s,
-            avg_answer_tokens=avg_ans,
+            avg_answer_tokens=ans_sum / n,
             sample_count=n,
             ja_leak_count=ja_leaks,
             tool_call_breakages=tool_breaks,
         )
 
-    base_snap = _summarize(baseline_samples, baseline_answer_tok_s)
-    cand_snap = _summarize(candidate_samples, candidate_answer_tok_s)
     return evaluate_thinking_reduction_gate(
-        base_snap,
-        cand_snap,
+        _summarize(baseline_samples, baseline_answer_tok_s),
+        _summarize(candidate_samples, candidate_answer_tok_s),
         min_thinking_reduction=min_thinking_reduction,
     )
 
@@ -947,8 +913,7 @@ def default_sub200b_cohort() -> tuple[ModelBenchmarkProfile, list[ModelBenchmark
 
 def default_thinking_snapshots() -> tuple[ThinkingEvalSnapshot, ThinkingEvalSnapshot]:
     """Return reference baseline vs 50%-reduced thinking-token snapshots."""
-    baseline = ThinkingEvalSnapshot(
-        avg_thinking_tokens=640.0,
+    common = dict(
         accuracy=0.915,
         ja_leak_rate=0.0,
         tool_call_failure_rate=0.0,
@@ -958,18 +923,10 @@ def default_thinking_snapshots() -> tuple[ThinkingEvalSnapshot, ThinkingEvalSnap
         ja_leak_count=0,
         tool_call_breakages=0,
     )
-    candidate = ThinkingEvalSnapshot(
-        avg_thinking_tokens=300.0,
-        accuracy=0.915,
-        ja_leak_rate=0.0,
-        tool_call_failure_rate=0.0,
-        effective_answer_tok_s=155.0,
-        avg_answer_tokens=256.0,
-        sample_count=200,
-        ja_leak_count=0,
-        tool_call_breakages=0,
+    return (
+        ThinkingEvalSnapshot(avg_thinking_tokens=640.0, **common),
+        ThinkingEvalSnapshot(avg_thinking_tokens=300.0, **common),
     )
-    return baseline, candidate
 
 
 def run_full_gate(
@@ -992,9 +949,8 @@ def run_full_gate(
         thinking_candidate,
         min_thinking_reduction=min_thinking_reduction,
     )
-    overall_passed = pareto_res.passed and thinking_res.passed
     return {
-        "passed": overall_passed,
+        "passed": pareto_res.passed and thinking_res.passed,
         "pareto": asdict(pareto_res),
         "thinking_reduction_gate": asdict(thinking_res),
     }
@@ -1040,9 +996,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    payload: dict[str, Any] = {}
-    if args.input is not None:
-        payload = json.loads(args.input.read_text(encoding="utf-8"))
+    payload: dict[str, Any] = (
+        json.loads(args.input.read_text(encoding="utf-8")) if args.input is not None else {}
+    )
 
     if args.mode in ("pareto", "full"):
         if "candidate" in payload and "competitors" in payload:

@@ -34,7 +34,6 @@ import signal
 import socket
 import stat
 import subprocess
-import sys
 import threading
 import time
 import uuid
@@ -54,10 +53,19 @@ MAX_MESSAGE = 64 * 1024
 ROOT = Path(__file__).resolve().parents[1]
 WINDOWS = os.name == "nt"
 _STARTED_HOSTS: dict[str, subprocess.Popen] = {}
+_DIGITS_RE = re.compile(r"\d+")
+_LOOPBACK_ADDR_RE = re.compile(r"tcp:127\.0\.0\.1:[1-9][0-9]{0,4}")
+_HEX16_RE = re.compile(r"[0-9a-f]{16}")
+_HEX32_RE = re.compile(r"[0-9a-f]{32}")
+_HEX64_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _is_hex(value, pattern: re.Pattern[str]) -> bool:
+    return isinstance(value, str) and bool(pattern.fullmatch(value))
 
 
 def _version_sort_key(name: str) -> tuple[int, ...]:
-    return tuple(int(part) for part in re.findall(r"\d+", name))
+    return tuple(int(part) for part in _DIGITS_RE.findall(name))
 
 
 def _preserve_rocm_ld_library_path(env: dict[str, str]) -> dict[str, str]:
@@ -272,7 +280,6 @@ def active_managed_instances() -> list[dict]:
 
 def _paths(name: str) -> tuple[Path, Path, Path]:
     directory = runtime_dir()
-    digest = hashlib.sha256((str(directory) + "\0" + name).encode("utf-8")).hexdigest()[:16]
     # The address form is the transport's business: POSIX gets a private socket path (with the
     # short-path fallback for a long home directory), Windows gets its loopback placeholder, which
     # the listener replaces with the real port when it binds.
@@ -303,11 +310,10 @@ def _read_state(name: str, pending_ok: bool = False) -> dict | None:
         raise ProfileError("runtime state file is unreadable", 5) from None
     # POSIX: the address is the one derived from the profile. Windows: the port is chosen when the owner binds, so
     # the state file carries it, and the only address a client may be sent to is a loopback port.
-    address_ok = bool(re.fullmatch(r"tcp:127\.0\.0\.1:[1-9][0-9]{0,4}", str(state.get("socket", "")))) \
+    address_ok = bool(_LOOPBACK_ADDR_RE.fullmatch(str(state.get("socket", "")))) \
         if WINDOWS and isinstance(state, dict) else (isinstance(state, dict) and state.get("socket") == socket_path)
     if not isinstance(state, dict) or state.get("schema_version") != 1 or state.get("profile") != name or \
-            not address_ok or not isinstance(state.get("token"), str) or \
-            not re.fullmatch(r"[0-9a-f]{64}", state["token"]):
+            not address_ok or not _is_hex(state.get("token"), _HEX64_RE):
         raise ProfileError("runtime state file has an unsupported shape", 5)
     return state
 
@@ -377,6 +383,7 @@ def _recover_stale(name: str, *, wait: float) -> bool:
     if state is None:
         return False
     state_path, socket_path, _ = _paths(name)
+    directory = state_path.parent
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(state_path, flags)
     try:
@@ -384,7 +391,7 @@ def _recover_stale(name: str, *, wait: float) -> bool:
             raise ProfileError("runtime state changed during recovery", 6)
         if not _lock_file(descriptor, exclusive=True):
             raise ProfileError("this profile already has a live managed runtime", 6)
-        marker = _child_marker(name, state["token"])
+        marker = directory / f"{name}-{state['token']}.child.json"
         try:
             details = marker.lstat()
             if not stat.S_ISREG(details.st_mode) or not _is_private(details, marker) or details.st_size > 4096:
@@ -412,7 +419,7 @@ def _recover_stale(name: str, *, wait: float) -> bool:
             if not isinstance(child.get("ready"), str):
                 raise ProfileError("lost host ready path is invalid; inspect before recovery", 6)
             ready = Path(child["ready"])
-            if ready.parent != runtime_dir() or not ready.name.startswith(name + "-") or \
+            if ready.parent != directory or not ready.name.startswith(name + "-") or \
                     not ready.name.endswith(".ready.json"):
                 raise ProfileError("lost host ready path is invalid; inspect before recovery", 6)
             try:
@@ -446,7 +453,7 @@ def _recover_stale(name: str, *, wait: float) -> bool:
         # Windows: the endpoint is a loopback port chosen at bind time, so there is no artifact to
         # inspect and none to clean up. Recovery rests on the state file, the owner pid and the
         # token, all of which the caller has already validated.
-        snapshots = list(runtime_dir().glob(f"{name}-{state['token']}-*.rollback.json"))
+        snapshots = list(directory.glob(f"{name}-{state['token']}-*.rollback.json"))
         if prelaunch and snapshots:
             raise ProfileError("lost host prelaunch state has config snapshots; inspect before recovery", 6)
         if len(snapshots) > 64:
@@ -719,11 +726,9 @@ def _start_once(name: str, *, wait: float = 300, shutdown_timeout: float = 30,
     if (not _is_finite_number(wait) or not 0 <= wait <= MAX_START_WAIT or
             not _is_finite_number(shutdown_timeout) or not 0 <= shutdown_timeout <= 300):
         raise ProfileError(f"start wait must be 0..{MAX_START_WAIT} and shutdown timeout 0..300 seconds")
-    if expected_profile_revision is not None and (not isinstance(expected_profile_revision, str) or
-            not re.fullmatch(r"[0-9a-f]{16}", expected_profile_revision)):
+    if expected_profile_revision is not None and not _is_hex(expected_profile_revision, _HEX16_RE):
         raise ProfileError("expected profile revision must be 16 lowercase hex characters")
-    if expected_source_sha256 is not None and (not isinstance(expected_source_sha256, str) or
-            not re.fullmatch(r"[0-9a-f]{64}", expected_source_sha256)):
+    if expected_source_sha256 is not None and not _is_hex(expected_source_sha256, _HEX64_RE):
         raise ProfileError("expected source digest must be 64 lowercase hex characters")
     _refuse_deepseek(name)                             # before anything is written or started (strata_control/retired.py)
     changed_from, changed_to = _repair_config_paths(name)
@@ -784,7 +789,7 @@ def _rotate_log(path: Path, max_bytes: int = MAX_LOG_BYTES) -> None:
     """Rotate `<log>` to `<log>.1` (overwriting `<log>.1`) when its size exceeds `max_bytes` (10 MB), bounding logs to <= 20 MB."""
     try:
         st = path.lstat()
-        if not path.is_symlink() and st.st_size > max_bytes:
+        if stat.S_ISREG(st.st_mode) and st.st_size > max_bytes:
             os.replace(path, path.with_name(path.name + ".1"))
     except OSError:
         pass
@@ -864,11 +869,9 @@ def stop(name: str, *, timeout: float = 330,
     if not _is_finite_number(timeout) or not 1 <= timeout <= 600:
         raise ProfileError("stop wait must be 1..600 seconds")
     name = _name(name)
-    if expected_owner_id is not None and (not isinstance(expected_owner_id, str) or
-            not re.fullmatch(r"[0-9a-f]{32}", expected_owner_id)):
+    if expected_owner_id is not None and not _is_hex(expected_owner_id, _HEX32_RE):
         raise ProfileError("expected owner ID must be 32 lowercase hex characters")
-    if expected_instance_id is not None and (not isinstance(expected_instance_id, str) or
-            not re.fullmatch(r"[0-9a-f]{32}", expected_instance_id)):
+    if expected_instance_id is not None and not _is_hex(expected_instance_id, _HEX32_RE):
         raise ProfileError("expected instance ID must be 32 lowercase hex characters")
     params = {"expected_owner_id": expected_owner_id,
               "expected_instance_id": expected_instance_id}
@@ -943,8 +946,7 @@ def verify(name: str, *, timeout: float = 300, load: bool = False,
     if not _is_finite_number(timeout) or not 1 <= timeout <= 600 or type(load) is not bool:
         raise ProfileError("verify wait must be 1..600 seconds and load must be true or false")
     for label, identity in (("owner", expected_owner_id), ("instance", expected_instance_id)):
-        if identity is not None and (not isinstance(identity, str) or
-                                     not re.fullmatch(r"[0-9a-f]{32}", identity)):
+        if identity is not None and not _is_hex(identity, _HEX32_RE):
             raise ProfileError(f"expected {label} ID must be 32 lowercase hex characters")
     return _rpc(_name(name), "verify", timeout=timeout + 5,
                 params={"wait": timeout, "load": load,
@@ -963,12 +965,10 @@ def restart(name: str, *, timeout: float = 1000, startup_wait: float = 300,
             not _is_finite_number(startup_wait) or not 1 <= startup_wait <= MAX_START_WAIT or
             type(allow_source_switch) is not bool or type(allow_source_migration) is not bool):
         raise ProfileError(f"restart wait must be 1..1800 and startup wait 1..{MAX_START_WAIT} seconds")
-    if expected_source_sha256 is not None and (not isinstance(expected_source_sha256, str) or
-                                               not re.fullmatch(r"[0-9a-f]{64}", expected_source_sha256)):
+    if expected_source_sha256 is not None and not _is_hex(expected_source_sha256, _HEX64_RE):
         raise ProfileError("expected source SHA-256 must be 64 lowercase hex characters")
     for label, identity in (("owner", expected_owner_id), ("instance", expected_instance_id)):
-        if identity is not None and (not isinstance(identity, str) or
-                                     not re.fullmatch(r"[0-9a-f]{32}", identity)):
+        if identity is not None and not _is_hex(identity, _HEX32_RE):
             raise ProfileError(f"expected {label} ID must be 32 lowercase hex characters")
     if (allow_source_switch or allow_source_migration) and expected_source_sha256 is None:
         raise ProfileError("source change needs the candidate SHA-256 from runtime restart --plan")
@@ -1348,6 +1348,7 @@ class Host:
                         capture_output=True,
                         stdin=subprocess.DEVNULL,
                         timeout=10,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     )
                 except (OSError, subprocess.SubprocessError):
                     pass
@@ -1508,8 +1509,7 @@ class Host:
             owner = request.get("expected_owner_id")
             instance = request.get("expected_instance_id")
             for label, identity in (("owner", owner), ("instance", instance)):
-                if identity is not None and (not isinstance(identity, str) or
-                                             not re.fullmatch(r"[0-9a-f]{32}", identity)):
+                if identity is not None and not _is_hex(identity, _HEX32_RE):
                     return {"ok": False, "error": f"invalid_expected_{label}_id", "exit_code": 2}
             if (owner is None) != (instance is None):
                 return {"ok": False, "error": "verification_requires_both_identities", "exit_code": 2}
@@ -1543,11 +1543,9 @@ class Host:
         if command == "stop":
             owner = request.get("expected_owner_id")
             instance = request.get("expected_instance_id")
-            if owner is not None and (not isinstance(owner, str) or
-                    not re.fullmatch(r"[0-9a-f]{32}", owner)):
+            if owner is not None and not _is_hex(owner, _HEX32_RE):
                 return {"ok": False, "error": "invalid_expected_owner_id", "exit_code": 2}
-            if instance is not None and (not isinstance(instance, str) or
-                    not re.fullmatch(r"[0-9a-f]{32}", instance)):
+            if instance is not None and not _is_hex(instance, _HEX32_RE):
                 return {"ok": False, "error": "invalid_expected_instance_id", "exit_code": 2}
             if owner is not None and owner != self.owner_id:
                 return {"ok": False, "error": "owner_changed_after_stop_plan", "exit_code": 6}
@@ -1562,8 +1560,7 @@ class Host:
             if not _is_finite_number(startup_wait) or not 1 <= startup_wait <= MAX_START_WAIT:
                 return {"ok": False, "error": "invalid_startup_wait", "exit_code": 2}
             revision = request.get("expected_profile_revision")
-            if revision is not None and (not isinstance(revision, str) or
-                                         not re.fullmatch(r"[0-9a-f]{16}", revision)):
+            if revision is not None and not _is_hex(revision, _HEX16_RE):
                 return {"ok": False, "error": "invalid_profile_revision", "exit_code": 2}
             allow_source_switch = request.get("allow_source_switch", False)
             if type(allow_source_switch) is not bool:
@@ -1572,20 +1569,15 @@ class Host:
             if type(allow_source_migration) is not bool:
                 return {"ok": False, "error": "invalid_source_migration_option", "exit_code": 2}
             expected_source_sha256 = request.get("expected_source_sha256")
-            if (allow_source_switch or allow_source_migration) and \
-                    (not isinstance(expected_source_sha256, str) or
-                     not re.fullmatch(r"[0-9a-f]{64}", expected_source_sha256)):
+            if (allow_source_switch or allow_source_migration) and not _is_hex(expected_source_sha256, _HEX64_RE):
                 return {"ok": False, "error": "source_change_needs_candidate_digest", "exit_code": 2}
-            if expected_source_sha256 is not None and (not isinstance(expected_source_sha256, str) or
-                                                       not re.fullmatch(r"[0-9a-f]{64}", expected_source_sha256)):
+            if expected_source_sha256 is not None and not _is_hex(expected_source_sha256, _HEX64_RE):
                 return {"ok": False, "error": "invalid_source_digest", "exit_code": 2}
             expected_owner_id = request.get("expected_owner_id")
             expected_instance_id = request.get("expected_instance_id")
-            if expected_owner_id is not None and (not isinstance(expected_owner_id, str) or
-                                                  not re.fullmatch(r"[0-9a-f]{32}", expected_owner_id)):
+            if expected_owner_id is not None and not _is_hex(expected_owner_id, _HEX32_RE):
                 return {"ok": False, "error": "invalid_expected_owner_id", "exit_code": 2}
-            if expected_instance_id is not None and (not isinstance(expected_instance_id, str) or
-                                                     not re.fullmatch(r"[0-9a-f]{32}", expected_instance_id)):
+            if expected_instance_id is not None and not _is_hex(expected_instance_id, _HEX32_RE):
                 return {"ok": False, "error": "invalid_expected_instance_id", "exit_code": 2}
             return self._restart(startup_wait, revision, allow_source_switch,
                                  allow_source_migration, expected_source_sha256,
@@ -1712,11 +1704,13 @@ class Host:
                     connection.settimeout(5)
                     raw = bytearray()
                     try:
-                        while len(raw) <= MAX_MESSAGE and b"\n" not in raw:
+                        while len(raw) <= MAX_MESSAGE:
                             chunk = connection.recv(4096)
                             if not chunk:
                                 break
                             raw.extend(chunk)
+                            if b"\n" in chunk:
+                                break
                         if len(raw) > MAX_MESSAGE:
                             raise ValueError("message too large")
                         request = json.loads(raw.split(b"\n", 1)[0])
@@ -1813,9 +1807,9 @@ def main(argv: list[str] | None = None) -> int:
     if (not _is_finite_number(args.shutdown_timeout) or not 0 <= args.shutdown_timeout <= 300 or
             not _is_finite_number(args.startup_wait) or not 1 <= args.startup_wait <= MAX_START_WAIT):
         parser.error("shutdown timeout must be 0..300")
-    if args.expected_profile_revision is not None and not re.fullmatch(r"[0-9a-f]{16}", args.expected_profile_revision):
+    if args.expected_profile_revision is not None and not _is_hex(args.expected_profile_revision, _HEX16_RE):
         parser.error("expected profile revision must be 16 lowercase hex characters")
-    if args.expected_source_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", args.expected_source_sha256):
+    if args.expected_source_sha256 is not None and not _is_hex(args.expected_source_sha256, _HEX64_RE):
         parser.error("expected source digest must be 64 lowercase hex characters")
     try:
         die_with = (args.die_with_pid, args.die_with_token) if args.die_with_pid and args.die_with_token else None

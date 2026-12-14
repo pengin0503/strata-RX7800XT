@@ -7,6 +7,7 @@ bounded telemetry contract and theme. No server text is treated as markup.
 from __future__ import annotations
 
 import math
+import re
 import time
 from collections import deque
 from typing import Any
@@ -20,7 +21,8 @@ from rich.text import Text
 
 from strata_cli import nav
 from strata_cli.client import complete_slots
-from strata_cli.render import (_queue_wait, activity_continuity_notice, activity_label, display_width,
+from strata_cli.render import (_GIB, _finite_num as _finite_number, _queue_wait,
+                               activity_continuity_notice, activity_label, display_width,
                                field, group_occupancy, number, safe, short_gpu)
 
 
@@ -157,12 +159,6 @@ class MonitorHistory:
             self.device_vram[index].append(vram)
 
 
-def _finite_number(value: Any) -> float | None:
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
-        return float(value)
-    return None
-
-
 def _spark(values: Any, glyphs: str, width: int = 8) -> str:
     raw_samples = list(values or [])[-(width * 2 if glyphs == "braille" else width):]
     samples = [_finite_number(value) for value in raw_samples]
@@ -223,13 +219,19 @@ def _work_trend(values: Any, glyphs: str, label: str, unit: str, digits: int = 0
     return f"{label}  {graph}  {span}{unit}"
 
 
+_RE_STATUS_OK = re.compile(r"\b(?:READY|LIVE|GENERATING|READING)\b")
+_RE_STATUS_WARN = re.compile(r"\b(?:STALE|FROZEN|QUEUED|DRAINING)\b")
+_RE_STATUS_BAD = re.compile(r"\b(?:DISCONNECTED|INCOMPATIBLE|REJECTED|AUTH REQUIRED)\b")
+_RE_SPARK_GLYPHS = re.compile(r"[\u2800-\u28ff▁▂▃▄▅▆▇█]+")
+
+
 def _panel(lines: list[str], title: str, accent: str, *, color: bool) -> Panel:
     body = Text("\n".join(lines), no_wrap=True, overflow="crop")
     if color:
-        body.highlight_regex(r"\b(?:READY|LIVE|GENERATING|READING)\b", accent)
-        body.highlight_regex(r"\b(?:STALE|FROZEN|QUEUED|DRAINING)\b", "yellow")
-        body.highlight_regex(r"\b(?:DISCONNECTED|INCOMPATIBLE|REJECTED|AUTH REQUIRED)\b", "red")
-        body.highlight_regex(r"[\u2800-\u28ff▁▂▃▄▅▆▇█]+", accent)
+        body.highlight_regex(_RE_STATUS_OK, accent)
+        body.highlight_regex(_RE_STATUS_WARN, "yellow")
+        body.highlight_regex(_RE_STATUS_BAD, "red")
+        body.highlight_regex(_RE_SPARK_GLYPHS, accent)
     return Panel(body, title=Text(title, style=f"bold {accent}" if color else "bold"),
                  border_style="dim" if color else "", box=_rounded(), padding=(0, 1))
 
@@ -282,7 +284,7 @@ def _gib(value: Any) -> str:
     num = _finite_number(value)
     if num is None or num < 0:
         return "--"
-    return number(num / 2**30, "", 1)
+    return number(num / _GIB, "", 1)
 
 
 def _gpu_backend_tag(row: dict) -> str:
@@ -331,16 +333,16 @@ def _groups(work: dict, compact: bool, glyphs: str) -> list[str]:
     def label(group: int) -> str:
         replica = owners.get(group)
         return f"R{replica} G{group}" if replica is not None else f"G{group}"
-    labels = [f"{label(group)} {busy}/{total}"
-              for group, (busy, total) in sorted(occupancy.items())]
+    ordered = sorted(occupancy.items())
     if compact:
+        labels = [f"{label(group)} {busy}/{total}" for group, (busy, total) in ordered]
         lines = ["  ".join(labels[:2]), "  ".join(labels[2:4])] if len(labels) > 2 else ["  ".join(labels)]
         if len(labels) > 4:
             lines.append(f"+{len(labels) - 4} groups; press 2")
         return lines
     full, empty = ("#", ".") if glyphs == "ascii" else ("█", "░")
     lines = ["Pipeline groups · occupied slots" if glyphs != "ascii" else "Pipeline groups / occupied slots"]
-    for group, (busy, total) in sorted(occupancy.items())[:5]:
+    for group, (busy, total) in ordered[:5]:
         bar = full * min(busy, 8) + empty * min(max(0, total - busy), 8)
         lines.append(f"{label(group):<6} {bar}  {busy}/{total} slots")
     if len(occupancy) > 5:
@@ -859,6 +861,14 @@ def render_dashboard(snapshot: dict, *, width: int, height: int, history: Monito
                       height=max(8, height - 4))
         return Group(header, panel, Text(f"r Retry   q Detach   {nav.keys(connect)} Views", style="dim"))
 
+    age = _age(snapshot)
+    age_text = f"age {number(age, 's', 1)}"
+    footer = Text(nav.plain(0, max(20, width - display_width(age_text) - 4), connect) + "    " + age_text, style="dim")
+    if width >= 126 and height >= 34:
+        return _visual_overview(snapshot, history, width=width, height=height,
+                                header=header, footer=footer, live=live, glyphs=glyphs,
+                                color=color, theme=theme, filter_text=filter_text)
+
     model_name = safe(model.get("id"), 80)
     if compact and display_width(model_name) > 19:
         model_name = safe(model_name, 18) + "…"
@@ -946,13 +956,6 @@ def render_dashboard(snapshot: dict, *, width: int, height: int, history: Monito
                      "Per-card sensors; requests cross all stages"))
     requests = _request_lines(snapshot, compact, filter_text, tall=height >= 40)
     activity = _activity(snapshot, compact, filter_text)
-    age = _age(snapshot)
-    age_text = f"age {number(age, 's', 1)}"
-    footer = Text(nav.plain(0, max(20, width - display_width(age_text) - 4), connect) + "    " + age_text, style="dim")
-    if width >= 126 and height >= 34:
-        return _visual_overview(snapshot, history, width=width, height=height,
-                                header=header, footer=footer, live=live, glyphs=glyphs,
-                                color=color, theme=theme, filter_text=filter_text)
     left_sections = [(serving, "SERVING"), (performance, "PERFORMANCE"),
                      (batch, "BATCHING / PARALLEL")]
     if width >= 100 and height >= 40:

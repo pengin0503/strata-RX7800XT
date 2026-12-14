@@ -19,7 +19,6 @@
 #include "q4_batch.hpp"
 #include "q4_serve.hpp"
 
-#include <cstring>
 #include <functional>
 
 namespace strata::q4lite {
@@ -82,10 +81,8 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         const int pr = pictures_prepare(E, cfg, q, mp);   // pictures: encoded here, the run expanded, the M-RoPE table built (a single request only: the table is the engine's one)
         if (pr < 0) return 0;
         const bool mm_req = pr > 0;
+        if (!validate_prompt(q.ids, max_ctx, V)) return 0;
         const int T0 = static_cast<int>(q.ids.size());
-        if (T0 == 0) { proto("ERR empty prompt"); return 0; }
-        if (T0 >= max_ctx) { proto("ERR prompt exceeds context (%d of %d)", T0, max_ctx); return 0; }
-        for (int t : q.ids) if (t < 0 || t >= V) { proto("ERR token id out of range (vocab %d)", V); return 0; }
         Sl& s = sl[0];
         s.colg_ok = false;
         s.colg.clear();
@@ -93,11 +90,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         { bool mf = false; if (mm_table_for(E, mm_req, mp, mm_dirty, err, mf)) { s.tok.clear(); s.fed = 0; } if (mf) { proto("ERR image: %s", err.c_str()); return 1; } }
         std::mt19937_64 rng(q.seed ? q.seed : std::random_device{}());
         const int limit = std::min(q.max_new, std::max(0, max_ctx - T0 - 1));
-        int common = 0;
-        {
-            const int m = std::min<int>(static_cast<int>(s.tok.size()), T0);
-            while (common < m && s.tok[common] == q.ids[common]) ++common;
-        }
+        const int common = prefix_match_len(s.tok, q.ids);
         int start = 0;
         if (!mm_req && s.fed > 0 && E.pos() == s.fed && common >= s.fed && s.fed < T0) start = s.fed;
         if (start == 0) { E.reset(); s.fed = 0; }
@@ -156,9 +149,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             if (in.stop.load()) { finish = "cancel"; break; }
             if (made >= limit) break;
             if (spec && !mm_req && made == 1) {
-                SpecSampling sp;
-                sp.temperature = q.temperature; sp.top_p = q.top_p; sp.min_p = q.min_p; sp.top_k = q.top_k; sp.seed = q.seed;
-                sp.pen_repeat = q.pen_repeat; sp.pen_freq = q.pen_freq; sp.pen_present = q.pen_present; sp.pen_last_n = q.pen_last_n; sp.pen_from = q.pen_from;
+                const SpecSampling sp = make_spec_sampling(q);
                 SpecDecoder::DecodeEnd end = SpecDecoder::DecodeEnd::Done;
                 if (!spec->start(q.ids.data() + last_off, last_n, last_off, next, err) ||
                     !spec->decode(s.tok, made, limit, sp, rng,
@@ -203,7 +194,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         const int k = parse_slot(bline.c_str() + p1 + 1);
         GenReq q;
         std::string perr;
-        if (!parse_gen((co ? "GEN 1" : "GEN") + bline.substr(p2), q, perr)) { proto("ERR %s", perr.c_str()); return; }
+        if (!parse_gen_sv(std::string_view(bline).substr(p2), /*expect_gen=*/false, /*has_max_new=*/!co, q, perr)) { proto("ERR %s", perr.c_str()); return; }
         if (k < 0 || sl[k].st != St::Idle) { proto(co ? "ERR BCO: no such free slot" : "ERR BGEN: no such free slot"); return; }
         if (q.has_image) { proto("ERR image: a picture request runs as a single request (GEN) while no other request is running"); return; }
         if (mm_dirty) {   // the last single request was a picture: the identity table back, and slot 0 starts over (its cells were rotated by the picture's positions)
@@ -214,17 +205,11 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             if (mf) { proto("ERR image: %s", e2.c_str()); return; }
             sl[0].tok.clear(); sl[0].fed = 0; sl[0].colg_ok = false;
         }
+        if (!validate_prompt(q.ids, max_ctx, V)) return;
         const int T0 = static_cast<int>(q.ids.size());
-        if (T0 == 0) { proto("ERR empty prompt"); return; }
-        if (T0 >= max_ctx) { proto("ERR prompt exceeds context (%d of %d)", T0, max_ctx); return; }
-        for (int t : q.ids) if (t < 0 || t >= V) { proto("ERR token id out of range (vocab %d)", V); return; }
         if (!co) in.stop.store(false);   // a STOP that ended the single request just before this BGEN (the server stops the solo request and re-sends it as a slot) must not cancel this admission
         Sl& s = sl[k];
-        int common = 0;
-        {
-            const int m = std::min<int>(static_cast<int>(s.tok.size()), T0);
-            while (common < m && s.tok[common] == q.ids[common]) ++common;
-        }
+        const int common = prefix_match_len(s.tok, q.ids);
         // the slot already holds exactly this prompt (a BCO read it, the logits of its last token are kept)
         const bool same = s.colg_ok && s.fed == T0 && static_cast<int>(s.tok.size()) == T0 && common == T0 && E.slot_pos(k) == T0 && s.colg.size() >= static_cast<size_t>(V);
         if (co && same) { proto("BCOK %d %d", k, T0); return; }
@@ -367,11 +352,11 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             // The pass holds at most one chunk of rows; the shortest remainders are served in full, the longer ones share what is left.
             order.assign(adm.begin(), adm.end());
             std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return sl[a].goal - sl[a].done < sl[b].goal - sl[b].done; });
-            int left = chunk, cnt = static_cast<int>(order.size());
+            int left = chunk, rem_slots = static_cast<int>(order.size());
             jk.clear(); jn.clear(); jw.clear(); jids.clear();
             for (int k : order) {
                 const Sl& s = sl[k];
-                const int share = std::max(1, left / cnt--);
+                const int share = std::max(1, left / rem_slots--);
                 const int take = std::min(std::min(s.goal - s.done, share), left);
                 if (take < 1) continue;
                 left -= take;

@@ -31,24 +31,36 @@ OS_VRAM_CAPS_MIB: dict[str, int] = {
     "win11-wddm": 14848,
 }
 
-SWIFT_DISPLAY_CAP_MIB = 15360
-SWIFT_HEADLESS_CAP_MIB = 15872
-SWIFT_VALID_OS_PROFILES = ("linux-display", "linux-headless")
-SWIFT_MALL_SAFE_CAP_MIB = 52
-SWIFT_KLD_MAX = 0.006
-SWIFT_NEEDLE_REQUIRED = 3
+if __package__:
+    from .strata_rx7800xt_common_autotune import (
+        FORBIDDEN_UNSET_ENV_VARS as _COMMON_FORBIDDEN_UNSET,
+        PRESENCE_ONLY_ENV_VARS as PRESENCE_ONLY_ENV_FLAGS,
+        SWIFT_DISPLAY_CAP_MIB,
+        SWIFT_HEADLESS_CAP_MIB,
+        SWIFT_KLD_MAX,
+        SWIFT_MALL_SAFE_CAP_MIB,
+        SWIFT_NEEDLE_REQUIRED,
+        sanitize_swift_env as sanitize_env_flags,
+        validate_swift_round6_gate as _validate_common_swift_gate,
+    )
+else:
+    _TOOLS_DIR = str(Path(__file__).resolve().parent)
+    if _TOOLS_DIR not in sys.path:
+        sys.path.insert(0, _TOOLS_DIR)
+    from strata_rx7800xt_common_autotune import (  # noqa: E402
+        FORBIDDEN_UNSET_ENV_VARS as _COMMON_FORBIDDEN_UNSET,
+        PRESENCE_ONLY_ENV_VARS as PRESENCE_ONLY_ENV_FLAGS,
+        SWIFT_DISPLAY_CAP_MIB,
+        SWIFT_HEADLESS_CAP_MIB,
+        SWIFT_KLD_MAX,
+        SWIFT_MALL_SAFE_CAP_MIB,
+        SWIFT_NEEDLE_REQUIRED,
+        sanitize_swift_env as sanitize_env_flags,
+        validate_swift_round6_gate as _validate_common_swift_gate,
+    )
 
-PRESENCE_ONLY_ENV_FLAGS = frozenset({
-    "STRATA_RDNA_KQ_ALL",
-    "STRATA_KV_MAIN_OFF",
-    "STRATA_MOE_DECOUPLED_K1",
-    "STRATA_MOE_DECOUPLED_K2",
-})
-FORBIDDEN_UNSET_ENV_FLAGS = frozenset({
-    "GPU_MAX_HW_QUEUES",
-    "HSA_OVERRIDE_GFX_VERSION",
-    "STRATA_DRIVE_TEMP",
-})
+SWIFT_VALID_OS_PROFILES = ("linux-display", "linux-headless")
+FORBIDDEN_UNSET_ENV_FLAGS = frozenset(_COMMON_FORBIDDEN_UNSET)
 
 CONTEXT_TIERS = (8192, 32768, 65536, 98304, 196608, 262144)
 MAX_CONTEXT_BY_OS: dict[str, int] = {
@@ -111,6 +123,7 @@ _TRANSLATION_RE = re.compile(r"(翻訳|英訳|和訳|日本語にして|translat
 _CREATIVE_RE = re.compile(r"(小説|物語|ストーリー|詩|ロールプレイ|キャラ|脚本|ブレインストーミング|story|poem|creative|roleplay)", re.IGNORECASE)
 _REASONING_RE = re.compile(r"(比較|設計|アーキテクチャ|分析|なぜ|理由|トレードオフ|最適化|compare|design|analyze|trade-off)", re.IGNORECASE)
 _FACTUAL_RE = re.compile(r"(とは何|意味|定義|いつ|誰|どこ|手順|コマンド|what\s+is|who\s+is|when\s+did|how\s+to)", re.IGNORECASE)
+_DRM_CARD_RE = re.compile(r"card\d+")
 
 
 def _run_probe_cmd(cmd: list[str], timeout_s: float = 5.0) -> str | None:
@@ -198,7 +211,7 @@ def probe_gpu_devices(timeout_s: float = 5.0) -> dict[str, Any]:
         drm_root = Path("/sys/class/drm")
         if drm_root.is_dir():
             for card in sorted(drm_root.glob("card[0-9]*")):
-                if not re.fullmatch(r"card\d+", card.name):
+                if not _DRM_CARD_RE.fullmatch(card.name):
                     continue
                 dev_dir = card / "device"
                 vendor_file = dev_dir / "vendor"
@@ -353,25 +366,6 @@ def recommend_config(
 
 
 
-def sanitize_env_flags(env: Mapping[str, Any]) -> dict[str, str]:
-    """Strip forbidden unset flags, omit disabled presence-only flags (zero '=0' pollution), enforce HC_Q8=0/KV_FP8=0."""
-    cleaned: dict[str, str] = {}
-    for k in sorted(env.keys()):
-        v = env[k]
-        if k in FORBIDDEN_UNSET_ENV_FLAGS or v is None:
-            continue
-        sv = str(v).strip()
-        if k in PRESENCE_ONLY_ENV_FLAGS:
-            if sv.lower() in ("", "0", "false", "off"):
-                continue
-            cleaned[k] = "1"
-            continue
-        cleaned[k] = sv
-    cleaned["STRATA_HC_Q8"] = "0"
-    cleaned["STRATA_KV_FP8"] = "0"
-    return cleaned
-
-
 def build_swift_q4lite_env(
     os_profile: str = "linux-display",
     *,
@@ -400,16 +394,16 @@ def build_swift_q4lite_env(
         "STRATA_L2_PF_MIB": str(mall_mib),
         "STRATA_SWIFT_MALL_COLD": "1",
         "STRATA_MTP_Q4_PACKED": "1",
-        "STRATA_SWIFT_HIP_GRAPH_SHAPE_CACHE": "1",
-        "STRATA_SWIFT_LM_HEAD_NT_STREAM": "1",
-        "STRATA_SWIFT_DYNAMIC_SPEC_DEPTH": "1" if drafter["enabled"] else "0",
-        "STRATA_SWIFT_SPEC_DEPTH_MAX": str(drafter["draft_n"]),
+        "STRATA_HIP_GRAPH_SHAPE_CACHE": "1",
+        "STRATA_LM_HEAD_NT_STREAM": "1",
+        "STRATA_SWIFT_DYN_SPEC_DEPTH": "1" if drafter["enabled"] else "0",
+        "STRATA_SWIFT_DYN_SPEC_MAX_K": str(drafter["draft_n"]),
         "STRATA_SWIFT_TREE_SPEC": "1" if (enable_tree_spec and drafter["enabled"]) else "0",
-        "STRATA_SWIFT_RYZEN9700X_POOL_SPIN": "1",
-        "STRATA_SWIFT_LEARNED_EXPERT_PLACEMENT": "1",
-        "STRATA_SWIFT_PLE_PREDICTIVE_PREFETCH": "1",
-        "STRATA_SWIFT_DYNAMIC_KV_DEMOTION": dyn_kv_demotion,
-        "STRATA_SWIFT_KV_ROTATED_Q4": "1" if enable_rotated_kv_q4 else "0",
+        "STRATA_CPU_POOL_SPIN_US": "50",
+        "STRATA_LEARNED_EXPERT_PLACEMENT": "1",
+        "STRATA_PLE_PREDICTIVE_PREFETCH": "1",
+        "STRATA_KV_DYNAMIC_DEMOTION": dyn_kv_demotion,
+        "STRATA_KV_ROTATED_Q4": "1" if enable_rotated_kv_q4 else "0",
         "STRATA_KV_HOT_RECENT": "8192",
         "STRATA_KV_HOT_SINK": "16",
     }
@@ -429,70 +423,7 @@ def validate_swift_q4lite_gates(
         cap_mib = SWIFT_DISPLAY_CAP_MIB
     else:
         cap_mib = OS_VRAM_CAPS_MIB[os_profile]
-
-    for forbidden in sorted(FORBIDDEN_UNSET_ENV_FLAGS):
-        val = env.get(forbidden)
-        if val is not None and str(val).strip() != "":
-            violations.append(f"forbidden_env_set:{forbidden}={val!r}")
-
-    if str(env.get("STRATA_HC_Q8", "0")).strip() != "0":
-        violations.append(f"STRATA_HC_Q8={env.get('STRATA_HC_Q8')!r} must be '0'")
-    if str(env.get("STRATA_KV_FP8", "0")).strip() != "0":
-        violations.append(f"STRATA_KV_FP8={env.get('STRATA_KV_FP8')!r} must be '0'")
-
-    if "STRATA_HIP_SAFE_CAP_MIB" in env:
-        try:
-            env_cap = int(str(env["STRATA_HIP_SAFE_CAP_MIB"]))
-            if env_cap > cap_mib or env_cap not in (SWIFT_DISPLAY_CAP_MIB, SWIFT_HEADLESS_CAP_MIB):
-                violations.append(f"STRATA_HIP_SAFE_CAP_MIB={env_cap} violates cap {cap_mib}")
-        except ValueError:
-            violations.append(f"invalid_STRATA_HIP_SAFE_CAP_MIB={env['STRATA_HIP_SAFE_CAP_MIB']!r}")
-
-    for po_flag in sorted(PRESENCE_ONLY_ENV_FLAGS):
-        if po_flag in env:
-            raw = env[po_flag]
-            if raw is None or str(raw).strip().lower() in ("", "0", "false", "off"):
-                violations.append(f"presence_only_zero_pollution:{po_flag}={raw!r}")
-
-    if "STRATA_L2_PF_MIB" in env:
-        try:
-            pf_mib = int(str(env["STRATA_L2_PF_MIB"]))
-            if pf_mib < 0 or pf_mib > SWIFT_MALL_SAFE_CAP_MIB:
-                violations.append(f"STRATA_L2_PF_MIB={pf_mib} > {SWIFT_MALL_SAFE_CAP_MIB}")
-        except ValueError:
-            violations.append(f"invalid_STRATA_L2_PF_MIB={env['STRATA_L2_PF_MIB']!r}")
-
-    for key, val in sorted(metrics.items()):
-        if isinstance(val, bool):
-            continue
-        if isinstance(val, (int, float)) and not math.isfinite(float(val)):
-            violations.append(f"non_finite_metric:{key}={val!r}")
-
-    kld = metrics.get("kld")
-    if isinstance(kld, bool) or not isinstance(kld, (int, float)) or not math.isfinite(float(kld)) or not (0.0 <= float(kld) <= SWIFT_KLD_MAX):
-        violations.append(f"kld={kld!r} violates [0.0, {SWIFT_KLD_MAX}]")
-
-    n_pass = metrics.get("needle_passed")
-    n_tot = metrics.get("needle_total")
-    if (
-        isinstance(n_pass, bool) or isinstance(n_tot, bool)
-        or not isinstance(n_pass, int) or not isinstance(n_tot, int)
-        or n_pass != SWIFT_NEEDLE_REQUIRED or n_tot != SWIFT_NEEDLE_REQUIRED
-    ):
-        violations.append(f"needle={n_pass}/{n_tot} != {SWIFT_NEEDLE_REQUIRED}/{SWIFT_NEEDLE_REQUIRED}")
-
-    swap_kib = metrics.get("swap_used_kib", 0)
-    if isinstance(swap_kib, bool) or not isinstance(swap_kib, (int, float)) or not math.isfinite(float(swap_kib)) or float(swap_kib) != 0.0:
-        violations.append(f"swap_used_kib={swap_kib!r} != 0")
-
-    mall_mib = metrics.get("mall_mib", 0.0)
-    if isinstance(mall_mib, bool) or not isinstance(mall_mib, (int, float)) or not math.isfinite(float(mall_mib)) or not (0.0 <= float(mall_mib) <= SWIFT_MALL_SAFE_CAP_MIB):
-        violations.append(f"mall_mib={mall_mib!r} exceeds {SWIFT_MALL_SAFE_CAP_MIB}")
-
-    vram_mib = metrics.get("vram_mib", 0.0)
-    if isinstance(vram_mib, bool) or not isinstance(vram_mib, (int, float)) or not math.isfinite(float(vram_mib)) or float(vram_mib) < 0.0 or float(vram_mib) > float(cap_mib):
-        violations.append(f"vram_mib={vram_mib!r} exceeds cap_mib={cap_mib}")
-
+    violations.extend(_validate_common_swift_gate(env, metrics, cap_mib=cap_mib))
     return violations
 
 
@@ -590,7 +521,7 @@ def main(argv: list[str] | None = None) -> int:
             acceptance_rate=args.accept_rate,
             os_profile=os_prof,
             mall_mib=args.mall_mib,
-            dry_run=True if args.dry_run else True,
+            dry_run=True,
         )
     else:
         cfg = recommend_config(

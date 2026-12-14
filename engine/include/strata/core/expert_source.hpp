@@ -1214,6 +1214,8 @@ private:
     std::thread ram_thread_;
     bool ram_quit_ = false;
     std::atomic<int64_t> ram_staged_reads_{0}, ram_install_skips_{0}, ram_install_gpu_{0};
+    bool validate_resident_swap(int64_t layer, int64_t in, int64_t out,
+                                size_t& i_in, size_t& i_out, uint64_t& at, uint64_t& bytes) const;
     bool install_resident(int64_t layer, int64_t in, int64_t out, const uint8_t* src);   ///< the second half of replace_resident
     void ram_worker();
     void ram_stop();

@@ -21,10 +21,14 @@ static_assert(decide(23, 24, 2, 2) == ready);
 static_assert(decide(-1, 24, 0, 2) == invalid);
 static_assert(clamp_bytes(100ull << 20) == kSafeCapBytes);
 static_assert(clamped_remaining_bytes(kSafeCapBytes - 1024ull, 4096ull) == 1024ull);
+static_assert(line_count_capped(100ull << 20) == kSafeCapLines);
+static_assert(line_count_capped(100ull << 20, 3ull) == 0ull);
 static_assert(cap_mib_from_env(nullptr) == 52ull);
 static_assert(cap_mib_from_env("32") == 32ull);
 static_assert(cap_mib_from_env("64") == 52ull);
 static_assert(cap_mib_from_env("0") == 52ull);
+static_assert(cap_bytes_from_env("32") == (32ull << 20));
+static_assert(cap_bytes_from_env("999") == kSafeCapBytes);
 
 int main() {
     constexpr auto kMaxU64 = (std::numeric_limits<unsigned long long>::max)();
@@ -110,7 +114,7 @@ int main() {
     CHECK(!has_word_capped(kSafeCapLines, 64ull << 20));
     CHECK(!has_word_capped(kSafeCapLines, kMaxU64));
 
-    // Overflow-safe line_offset, line_count, and next_line.
+    // Overflow-safe line_offset, line_offset_capped, line_count, line_count_capped, and next_line.
     unsigned long long offset = 999ull;
     CHECK(!line_offset(0ull, 3ull, offset));
     CHECK(offset == 999ull);
@@ -119,6 +123,16 @@ int main() {
     CHECK(!line_offset(128ull, 16387ull, offset));
     CHECK(!line_offset(kMaxU64, kMaxU64, offset));
 
+    offset = 777ull;
+    CHECK(line_offset_capped(kSafeCapLines - 1ull, 64ull << 20, offset)
+          && offset == (kSafeCapLines - 1ull) * kCacheLineBytes);
+    offset = 777ull;
+    CHECK(!line_offset_capped(kSafeCapLines, 64ull << 20, offset));
+    CHECK(offset == 777ull);
+    CHECK(!line_offset_capped(kSafeCapLines, kMaxU64, offset, kMaxU64));
+    CHECK(!line_offset_capped(0ull, 64ull << 20, offset, 3ull));
+    CHECK(line_offset_capped(0ull, 64ull << 20, offset, 4ull) && offset == 0ull);
+
     CHECK(line_count(0ull) == 0ull);
     CHECK(line_count(3ull) == 0ull);
     CHECK(line_count(4ull) == 1ull);
@@ -126,6 +140,13 @@ int main() {
     CHECK(line_count(132ull) == 2ull);
     CHECK(line_count(kSafeCapBytes) == kSafeCapLines);
     CHECK(line_count(kMaxU64) == ((kMaxU64 - kWordBytes) >> kCacheLineShift) + 1ull);
+
+    CHECK(line_count_capped(0ull) == 0ull);
+    CHECK(line_count_capped(3ull) == 0ull);
+    CHECK(line_count_capped(4ull) == 1ull);
+    CHECK(line_count_capped(64ull << 20) == kSafeCapLines);
+    CHECK(line_count_capped(kMaxU64, kMaxU64) == kSafeCapLines);
+    CHECK(line_count_capped(64ull << 20, 16ull << 20) == ((16ull << 20) >> kCacheLineShift));
 
     unsigned long long next = 0ull;
     CHECK(next_line(0ull, 1024ull, next) && next == 1024ull);
@@ -139,13 +160,18 @@ int main() {
     CHECK(cap_mib_from_env("") == 52ull);
     CHECK(cap_mib_from_env("0") == 52ull);
     CHECK(cap_mib_from_env("-10") == 52ull);
+    CHECK(cap_mib_from_env("+32") == 52ull);
     CHECK(cap_mib_from_env("1") == 1ull);
+    CHECK(cap_mib_from_env("000032") == 32ull);
     CHECK(cap_mib_from_env("48") == 48ull);
     CHECK(cap_mib_from_env("52") == 52ull);
     CHECK(cap_mib_from_env("53") == 52ull);
     CHECK(cap_mib_from_env("999999999999999999999999") == 52ull);
     CHECK(cap_mib_from_env("32abc") == 52ull);
     CHECK(cap_mib_from_env(" 32") == 52ull);
+    CHECK(cap_bytes_from_env(nullptr) == kSafeCapBytes);
+    CHECK(cap_bytes_from_env("40") == (40ull << 20));
+    CHECK(cap_bytes_from_env("64") == kSafeCapBytes);
 
     return 0;
 }

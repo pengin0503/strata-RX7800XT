@@ -28,6 +28,26 @@ RUNTIME_KEYS = (
 
 
 _CAPABILITY_CACHE: dict[tuple[str, int, int], frozenset[str]] = {}
+_CAPABILITY_MARKERS = (
+    ("sample", b"HY4_FLASH_GPU_SAMPLE enabled"),
+    ("window", b"HY4_FLASH_WINDOW_SUPPLY initialized"),
+    ("window_cpu", b"HY4_FLASH_WINDOW_CPU enabled"),
+    ("window_borrow", b"prefill borrow: verify window drain failed"),
+    ("device_residual", b"STRATA_HY4_FLASH_PREFILL_LM_R"),
+    ("draft", b"HY4_FLASH_MTP_GRAPH captured"),
+    ("conditional", b"window conditional body capture failed"),
+    ("vision", b"hy4-flash requires a hy_v4_flash mmproj GGUF"),
+    ("kv_q8", b"HY4_FLASH_KV_Q8 enabled"),
+    # the engine's own text, present only in a build with the Hy4-Flash GGUF engine (CUDA: -DSTRATA_BUILD_HY4_FLASH=ON,
+    # Metal: -DSTRATA_BUILD_HY4_FLASH_METAL=ON); a build without it has neither string
+    ("gguf", b"HY4_FLASH_EXPERT_HOST mode="),
+    ("gguf", b"hy4-flash requires a hy_v4_flash mmproj GGUF"),
+    ("metal", b"STRATA_METAL_ARENA_GB"),
+    ("dfly5", b"dfly: --draft-max exceeds the GGUF block size minus the anchor"),
+    ("dfly", b"--draft dfly requires F16 or Q8_0 KV"),
+)
+_RTX_4090_RE = re.compile(r"\bRTX 4090\b", re.I)
+_H20_RE = re.compile(r"\bH20\b", re.I)
 
 
 def runtime_capabilities(exe: str) -> set[str]:
@@ -50,24 +70,7 @@ def runtime_capabilities(exe: str) -> set[str]:
 def _read_capabilities(exe: str) -> set[str]:
     try:
         with open(exe, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
-            return {name for name, marker in (
-                ("sample", b"HY4_FLASH_GPU_SAMPLE enabled"),
-                ("window", b"HY4_FLASH_WINDOW_SUPPLY initialized"),
-                ("window_cpu", b"HY4_FLASH_WINDOW_CPU enabled"),
-                ("window_borrow", b"prefill borrow: verify window drain failed"),
-                ("device_residual", b"STRATA_HY4_FLASH_PREFILL_LM_R"),
-                ("draft", b"HY4_FLASH_MTP_GRAPH captured"),
-                ("conditional", b"window conditional body capture failed"),
-                ("vision", b"hy4-flash requires a hy_v4_flash mmproj GGUF"),
-                ("kv_q8", b"HY4_FLASH_KV_Q8 enabled"),
-                # the engine's own text, present only in a build with the Hy4-Flash GGUF engine (CUDA: -DSTRATA_BUILD_HY4_FLASH=ON,
-                # Metal: -DSTRATA_BUILD_HY4_FLASH_METAL=ON); a build without it has neither string
-                ("gguf", b"HY4_FLASH_EXPERT_HOST mode="),
-                ("gguf", b"hy4-flash requires a hy_v4_flash mmproj GGUF"),
-                ("metal", b"STRATA_METAL_ARENA_GB"),
-                ("dfly5", b"dfly: --draft-max exceeds the GGUF block size minus the anchor"),
-                ("dfly", b"--draft dfly requires F16 or Q8_0 KV"),
-            ) if data.find(marker) >= 0}
+            return {name for name, marker in _CAPABILITY_MARKERS if data.find(marker) >= 0}
     except (OSError, ValueError):
         return set()
 
@@ -139,8 +142,13 @@ def mtp_model_layout(path: str) -> tuple[bool, int]:
 
 
 def is_48g_4090(card: dict) -> bool:
-    return (card.get("vendor") == "nvidia" and re.search(r"\bRTX 4090\b", card.get("name", ""), re.I) is not None
-            and 45 <= float(card.get("vram_gb") or 0) <= 50)
+    if card.get("vendor") != "nvidia" or _RTX_4090_RE.search(card.get("name", "") or "") is None:
+        return False
+    try:
+        vram = float(card.get("vram_gb") or 0)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(vram) and 45 <= vram <= 50
 
 
 #: Cards on which the working peak was measured above what trunk_reserve_gib() plus the prefill-chunk extra predicts, as
@@ -152,12 +160,13 @@ def is_48g_4090(card: dict) -> bool:
 #: 0.4 to 0.7 GiB of slack at those three chunk sizes.  The RTX A6000 is the same chip and the same kernels; it is listed on
 #: that ground, not measured.
 MEASURED_EXTRA_RESERVE_GIB = ((r"\bA40\b", 1.75), (r"\bRTX A6000\b", 1.75))
+_MEASURED_EXTRA_RESERVE_RE = tuple((re.compile(p, re.I), extra) for p, extra in MEASURED_EXTRA_RESERVE_GIB)
 
 
 def measured_extra_reserve_gib(card: dict | None) -> float:
     name = (card or {}).get("name", "") or ""
-    for pattern, extra in MEASURED_EXTRA_RESERVE_GIB:
-        if re.search(pattern, name, re.I):
+    for pattern, extra in _MEASURED_EXTRA_RESERVE_RE:
+        if pattern.search(name):
             return extra
     return 0.0
 
@@ -227,7 +236,7 @@ def apply_runtime_defaults(cfg: dict, s, computer) -> None:
     selected = s.gpus or [0]
     card = next((c for c in computer.usable_gpus if len(selected) == 1
                  and int(c.get("index", -1)) == selected[0] and c.get("vendor") == "nvidia"), None)
-    h20 = card is not None and re.search(r"\bH20\b", card.get("name", ""), re.I) is not None
+    h20 = card is not None and _H20_RE.search(card.get("name", "") or "") is not None
     ada_4090 = card is not None and is_48g_4090(card)
     # Feature defaults follow what the engine build supports, on any single CUDA card.
     caps = runtime_capabilities(cfg.get("exe", "")) if len(selected) == 1 and cfg.get("backend") == "cuda" else set()
@@ -245,7 +254,8 @@ def apply_runtime_defaults(cfg: dict, s, computer) -> None:
     mtp_shape_ok = mtp and "draft" in caps and mtp_model_layout(s.model_path)[0]
     chunk_key = "STRATA_HY4_FLASH_PREFILL_CHUNK"
     borrow_key = "STRATA_HY4_FLASH_PREFILL_BORROW"
-    available = available_vram_gib(card) if ada_4090 and "window_borrow" in caps else 0
+    available_probed: float | None = available_vram_gib(card) if ada_4090 and "window_borrow" in caps else None
+    available = available_probed if available_probed is not None else 0
     profile = prefill_loan_profile(s, card, available)
     if profile and s.expert_vram is not None and s.expert_vram >= profile[1]:
         chunk, _, credit = profile
@@ -269,7 +279,7 @@ def apply_runtime_defaults(cfg: dict, s, computer) -> None:
             env[chunk_key] = auto[chunk_key] = "256"
         elif card is not None and s.expert_vram is not None:
             context = s.context or DEFAULT_CONTEXT
-            available = available_vram_gib(card)
+            available = available_probed if available_probed is not None else available_vram_gib(card)
             spare = available - s.expert_vram - trunk_reserve_gib(context, s.kv or "fp16") - dfly_reserve_gib(s)
             if mtp:
                 spare -= draft_workspace_gib(context, s.kv or "fp16") + cfg.get("mtp_resident_bytes", 0) / 2**30
@@ -482,11 +492,16 @@ def defaults(s, computer, src: Path | None = None):
         if mtp:
             reserve += draft_reserve
             host_key = "STRATA_HY4_FLASH_MTP_HOST_EXPERTS"
-            if (host_key not in s.extra and host_key not in os.environ and
-                    vram - reserve - mtp_weight_bytes(model_file(s.model_path)) / 2**30 < MIN_EXPERT_VRAM_GIB):
-                # A 12 GiB card cannot also hold the draft experts: map them from host memory.
-                s.extra[host_key] = "1"
-            reserve += mtp_weight_bytes(model_file(s.model_path), host_experts=mtp_host_experts(s)) / 2**30
+            mfile = model_file(s.model_path)
+            full_mtp_bytes: int | None = None
+            if host_key not in s.extra and host_key not in os.environ:
+                full_mtp_bytes = mtp_weight_bytes(mfile)
+                if vram - reserve - full_mtp_bytes / 2**30 < MIN_EXPERT_VRAM_GIB:
+                    # A 12 GiB card cannot also hold the draft experts: map them from host memory.
+                    s.extra[host_key] = "1"
+            use_host_exps = mtp_host_experts(s)
+            mtp_bytes = full_mtp_bytes if (full_mtp_bytes is not None and not use_host_exps) else mtp_weight_bytes(mfile, host_experts=use_host_exps)
+            reserve += mtp_bytes / 2**30
         pool = vram - reserve - dfly_reserve_gib(s)
         profile = prefill_loan_profile(s, card, vram)
         if profile and pool + wide_reserve + profile[2] >= profile[1]:
@@ -582,18 +597,17 @@ def engine_path(s, src: Path) -> Path:
 
 def model_file(path: str) -> Path:
     # Preserve shard filenames in symlinked snapshots for sibling discovery.
+    from strata_control.models import SHARD
     p = Path(path).expanduser().absolute()
     if p.is_dir():
         candidates = sorted(p.glob("*.gguf"))
         candidates = [f for f in candidates if not f.name.startswith("mmproj")]
-        from strata_control.models import SHARD
         candidates = [f for f in candidates if (m := SHARD.fullmatch(f.name)) is None or int(m.group(2)) == 1]
         if len(candidates) != 1:
             raise ValueError("For hy4-flash, pass --model-path to one GGUF file when the folder contains several models.")
         p = candidates[0]
     if not p.is_file():
         raise ValueError(f"hy4-flash model is missing: {p}")
-    from strata_control.models import SHARD
     match = SHARD.fullmatch(p.name)
     if match:
         total = int(match.group(3))
@@ -711,30 +725,36 @@ def draft_workspace_gib(context: int, kv: str) -> float:
     return 0.12 + ctx * (20e3 - KV_SAVED_PER_DRAFT_TOKEN.get(kv, 0)) / 2**30
 
 
+_BASE_ENV: dict[str, str] = {
+    **{k: "1" for k in (
+        "STRATA_MMQ_KQ STRATA_HY4_FLASH_INDEXER STRATA_HY4_FLASH_DENSE_ARENA STRATA_HY4_FLASH_DEVICE_EPOCH "
+        "STRATA_HY4_FLASH_COMPACT_PAIR_GU STRATA_HY4_FLASH_RESIDENT_PAIR_GU STRATA_HY4_FLASH_PIN_EXPERT_MMAP "
+        "STRATA_HY4_FLASH_GRAPHS STRATA_HY4_FLASH_TOKEN_GRAPH STRATA_HY4_FLASH_ASYNC_MOE STRATA_HY4_FLASH_HOT_CACHE "
+        "STRATA_HY4_FLASH_ASYNC_COMPACT_MISS STRATA_HY4_FLASH_ASYNC_DEVICE_PLAN STRATA_HY4_FLASH_ASYNC_ROUTER_PUBLISH "
+        "STRATA_HY4_FLASH_ASYNC_SHARED_STREAM STRATA_HY4_FLASH_CPU_CACHE_FIRST STRATA_HY4_FLASH_CPU_DIRECT_PARTS "
+        "STRATA_CPU_Q81_VECTOR_QUANT STRATA_CPU_Q81_PAIR_GU STRATA_HY4_FLASH_PREFILL_PIPELINE "
+        "STRATA_HY4_FLASH_PREFILL_RESIDENT_MMQ STRATA_HY4_FLASH_PREFILL_ROW_PLAN STRATA_HY4_FLASH_PREFILL_ROW_SCATTER "
+        "STRATA_HY4_FLASH_PREFILL_QUANT_REUSE STRATA_HY4_FLASH_PREFILL_HOST_ASYNC STRATA_HY4_FLASH_PREFILL_DIRECT_DMA "
+        "STRATA_HY4_FLASH_CPU_Q81_ALIGNED STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR"
+    ).split()},
+    **{k: "0" for k in (
+        "STRATA_HY4_FLASH_ASYNC_MAP_SYNC_ONCE STRATA_HY4_FLASH_ASYNC_SHARED_EARLY STRATA_HY4_FLASH_ASYNC_SINGLE_PHASE "
+        "HY4_FLASH_ASYNC_PARALLEL_PIPELINE HY4_FLASH_ASYNC_STAGE_PIPELINE "
+        "STRATA_HY4_FLASH_HOT_CPU_COLD_FIRST STRATA_CPU_Q81_PAIR_VNNI STRATA_HY4_FLASH_CPU_NATIVE_Q8K "
+        "STRATA_HY4_FLASH_PREFILL_BORROW"
+    ).split()},
+    # Every routed slot may go to the CPU; the auto split decides how many actually do.
+    "STRATA_HY4_FLASH_CPU_SPLIT": "auto", "STRATA_HY4_FLASH_CPU_MISS_MAX": "16", "STRATA_HY4_FLASH_CPU_WORKERS": "32",
+    "STRATA_HY4_FLASH_PREFILL_OFFLOAD_MMQ": "64", "STRATA_HY4_FLASH_PREFILL_GROUP_ROWS": "1024",
+    "STRATA_HY4_FLASH_PREFILL_CHUNK": "1024", "STRATA_HY4_FLASH_PREFILL_SUPERCHUNK": "8192", "HY4_FLASH_ASYNC_STAGE_MAX_MISSES": "2",
+}
+
+
 def environment() -> dict[str, str]:
     """Default engine environment for serving. Use launch --set to override a value."""
-    on = """STRATA_MMQ_KQ STRATA_HY4_FLASH_INDEXER STRATA_HY4_FLASH_DENSE_ARENA STRATA_HY4_FLASH_DEVICE_EPOCH
-        STRATA_HY4_FLASH_COMPACT_PAIR_GU STRATA_HY4_FLASH_RESIDENT_PAIR_GU STRATA_HY4_FLASH_PIN_EXPERT_MMAP
-        STRATA_HY4_FLASH_GRAPHS STRATA_HY4_FLASH_TOKEN_GRAPH STRATA_HY4_FLASH_ASYNC_MOE STRATA_HY4_FLASH_HOT_CACHE
-        STRATA_HY4_FLASH_ASYNC_COMPACT_MISS STRATA_HY4_FLASH_ASYNC_DEVICE_PLAN STRATA_HY4_FLASH_ASYNC_ROUTER_PUBLISH
-        STRATA_HY4_FLASH_ASYNC_SHARED_STREAM STRATA_HY4_FLASH_CPU_CACHE_FIRST STRATA_HY4_FLASH_CPU_DIRECT_PARTS
-        STRATA_CPU_Q81_VECTOR_QUANT STRATA_CPU_Q81_PAIR_GU STRATA_HY4_FLASH_PREFILL_PIPELINE
-        STRATA_HY4_FLASH_PREFILL_RESIDENT_MMQ STRATA_HY4_FLASH_PREFILL_ROW_PLAN STRATA_HY4_FLASH_PREFILL_ROW_SCATTER
-        STRATA_HY4_FLASH_PREFILL_QUANT_REUSE STRATA_HY4_FLASH_PREFILL_HOST_ASYNC STRATA_HY4_FLASH_PREFILL_DIRECT_DMA
-        STRATA_HY4_FLASH_CPU_Q81_ALIGNED STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR"""
-    off = """STRATA_HY4_FLASH_ASYNC_MAP_SYNC_ONCE STRATA_HY4_FLASH_ASYNC_SHARED_EARLY STRATA_HY4_FLASH_ASYNC_SINGLE_PHASE
-        HY4_FLASH_ASYNC_PARALLEL_PIPELINE HY4_FLASH_ASYNC_STAGE_PIPELINE
-        STRATA_HY4_FLASH_HOT_CPU_COLD_FIRST STRATA_CPU_Q81_PAIR_VNNI STRATA_HY4_FLASH_CPU_NATIVE_Q8K
-        STRATA_HY4_FLASH_PREFILL_BORROW"""
-    env = {k: "1" for k in on.split()}
-    env.update({k: "0" for k in off.split()})
-    # Every routed slot may go to the CPU; the auto split decides how many actually do.
-    env.update(STRATA_HY4_FLASH_CPU_SPLIT="auto", STRATA_HY4_FLASH_CPU_MISS_MAX="16", STRATA_HY4_FLASH_CPU_WORKERS="32",
-               STRATA_HY4_FLASH_PREFILL_OFFLOAD_MMQ="64", STRATA_HY4_FLASH_PREFILL_GROUP_ROWS="1024",
-               STRATA_HY4_FLASH_PREFILL_CHUNK="1024", STRATA_HY4_FLASH_PREFILL_SUPERCHUNK="8192", HY4_FLASH_ASYNC_STAGE_MAX_MISSES="2")
     # PDL is an H20 tuning choice, not required for serving; the engine default remains
     # appropriate on other CUDA architectures. Users may enable it with --set.
-    return env
+    return dict(_BASE_ENV)
 
 
 def serving_environment(mtp: bool) -> dict[str, str]:
@@ -794,11 +814,11 @@ def config(s, src: Path) -> dict:
     # no CUDA card as well, so keying this on sys.platform alone made the two disagree: planning a CUDA
     # target on a Mac got CUDA defaults and a Metal config.  A Metal build is the one that reads the
     # unified-memory arena, so its own marker is the discriminator - the same rule the vision gate uses.
-    if "metal" in runtime_capabilities(str(engine_path(s, src))):
+    exe = str(engine_path(s, src))
+    if "metal" in runtime_capabilities(exe):
         return _metal_config(s, src, model, pack, mtp)
     draft_bytes = mtp_weight_bytes(model, host_experts=mtp_host_experts(s)) if mtp else 0
     env = serving_environment(mtp or bool(s.dfly_model))
-    exe = str(engine_path(s, src))
     vision_args = ["--vision-shard", str(vision_shard(s))] if s.vision == "on" else []
     return {"exe": exe, "cwd": str(src), "arch": "hy4-flash", "backend": "cuda",
             "model_name": "hy4-flash", "tokenizer": str(pack / "tokenizer"),

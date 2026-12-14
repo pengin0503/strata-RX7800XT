@@ -6,16 +6,6 @@ namespace {
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "iq_kernels_rowdot.cuh requires Wave32 (gfx1101)");
 #endif
 
-__device__ __forceinline__ void rowdot_sync_lds() {
-#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // WGP-safe lgkmcnt(0) only
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    iq_sync_lds();
-#endif
-}
 
 template<int O>
 __device__ __forceinline__ float iq_shfl_xor_f32(float v) {
@@ -299,7 +289,8 @@ __device__ __forceinline__ void row_dot_20_sub16(const uint8_t* row, const block
 
 // 16-lane sub-warp row dot for K = nb * ipb == 80 (all kSplit gate/up formats with n_embd == 2560):
 // 2 rows per warp (16 rows per 256-thread block), 100% active lanes, bitwise identical addition tree to row_dot_multi.
-template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false>
+template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false,
+         bool SWAR_NEG = (STRATA_IQ3_SWAR_NEG != 0), bool NT_LOAD = (STRATA_RDNA3_NT_MOE_LOAD != 0)>
 __device__ __forceinline__ void row_dot_80_sub16(const uint8_t* row, const block_q8_1* x, const int (&off)[NC], int n,
                                                  int t, float (&s)[NC], const uint32_t* __restrict__ s_grid = nullptr) {
     using F = Fmt<TY>;
@@ -308,7 +299,7 @@ __device__ __forceinline__ void row_dot_80_sub16(const uint8_t* row, const block
     for (int c = 0; c < NC; ++c) s[c] = 0.0f;
     for (int k = t; k < 80; k += 32) {
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W w = S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
+        const typename S::W w = iq_split_load<TY, STAGE_GRID, SWAR_NEG, NT_LOAD>(row, kbx, iqs, s_grid);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (EXACT_N || c < n) s[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
@@ -318,7 +309,7 @@ __device__ __forceinline__ void row_dot_80_sub16(const uint8_t* row, const block
     for (int c = 0; c < NC; ++c) s16[c] = 0.0f;
     for (int k = t + 16; k < 64; k += 32) {
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W w = S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
+        const typename S::W w = iq_split_load<TY, STAGE_GRID, SWAR_NEG, NT_LOAD>(row, kbx, iqs, s_grid);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (EXACT_N || c < n) s16[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
@@ -370,7 +361,8 @@ __device__ __forceinline__ void row_dot_160_sub8(const uint8_t* row, const block
 
 // 147-verify: row_dot_80_sub16 for two rows (a gate row and its up row) at once, both rows' weight loads of a step issued
 // before either is applied; each row's sums are row_dot_80_sub16's, in its order (the same bits).
-template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false>
+template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false,
+         bool SWAR_NEG = (STRATA_IQ3_SWAR_NEG != 0), bool NT_LOAD = (STRATA_RDNA3_NT_MOE_LOAD != 0)>
 __device__ __forceinline__ void row_dot2_80_sub16(const uint8_t* ra, const uint8_t* rb, const block_q8_1* x, const int (&off)[NC],
                                                   int n, int t, float (&sa)[NC], float (&sb)[NC],
                                                   const uint32_t* __restrict__ s_grid = nullptr) {
@@ -380,8 +372,8 @@ __device__ __forceinline__ void row_dot2_80_sub16(const uint8_t* ra, const uint8
     for (int c = 0; c < NC; ++c) { sa[c] = 0.0f; sb[c] = 0.0f; }
     for (int k = t; k < 80; k += 32) {
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W wa = S::template load<STAGE_GRID>(ra, kbx, iqs, s_grid);
-        const typename S::W wb = S::template load<STAGE_GRID>(rb, kbx, iqs, s_grid);
+        const typename S::W wa = iq_split_load<TY, STAGE_GRID, SWAR_NEG, NT_LOAD>(ra, kbx, iqs, s_grid);
+        const typename S::W wb = iq_split_load<TY, STAGE_GRID, SWAR_NEG, NT_LOAD>(rb, kbx, iqs, s_grid);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (EXACT_N || c < n) {
@@ -405,8 +397,8 @@ __device__ __forceinline__ void row_dot2_80_sub16(const uint8_t* ra, const uint8
     for (int c = 0; c < NC; ++c) { a16[c] = 0.0f; b16[c] = 0.0f; }
     for (int k = t + 16; k < 64; k += 32) {
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W wa = S::template load<STAGE_GRID>(ra, kbx, iqs, s_grid);
-        const typename S::W wb = S::template load<STAGE_GRID>(rb, kbx, iqs, s_grid);
+        const typename S::W wa = iq_split_load<TY, STAGE_GRID, SWAR_NEG, NT_LOAD>(ra, kbx, iqs, s_grid);
+        const typename S::W wb = iq_split_load<TY, STAGE_GRID, SWAR_NEG, NT_LOAD>(rb, kbx, iqs, s_grid);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (EXACT_N || c < n) {
@@ -438,7 +430,8 @@ __device__ __forceinline__ void row_dot2_80_sub16(const uint8_t* ra, const uint8
 
 // Bit-exact 16-lane sub-warp row dot for K = nb * ipb == 64 (Qwen4 n_embd 2048): lane t sums k = t, t + 32
 // and k = t + 16, t + 48, then merges with __fadd_rn and 4 shuffles (matching 32-lane warp_sum bit for bit).
-template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false>
+template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false,
+         bool SWAR_NEG = (STRATA_IQ3_SWAR_NEG != 0), bool NT_LOAD = (STRATA_RDNA3_NT_MOE_LOAD != 0)>
 __device__ __forceinline__ void row_dot_64_sub16(const uint8_t* row, const block_q8_1* x, const int (&off)[NC], int n,
                                                  int t, float (&s)[NC], const uint32_t* __restrict__ s_grid = nullptr) {
     using F = Fmt<TY>;
@@ -448,7 +441,7 @@ __device__ __forceinline__ void row_dot_64_sub16(const uint8_t* row, const block
 #pragma unroll
     for (int k = t; k < 64; k += 32) {
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W w = S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
+        const typename S::W w = iq_split_load<TY, STAGE_GRID, SWAR_NEG, NT_LOAD>(row, kbx, iqs, s_grid);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (EXACT_N || c < n) s[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
@@ -459,7 +452,7 @@ __device__ __forceinline__ void row_dot_64_sub16(const uint8_t* row, const block
 #pragma unroll
     for (int k = t + 16; k < 64; k += 32) {
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W w = S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
+        const typename S::W w = iq_split_load<TY, STAGE_GRID, SWAR_NEG, NT_LOAD>(row, kbx, iqs, s_grid);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (EXACT_N || c < n) s16[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
@@ -626,38 +619,38 @@ __device__ __forceinline__ const uint32_t* stage_iq_grid(uint32_t* s_buf, int ti
         return nullptr;
     } else if constexpr (TY == 16) {
         stage_u32_vec128(s_buf, iq2xxs_grid, 512, tid, nthreads);
-        rowdot_sync_lds();
+        iq_sync_lds();
         return s_buf;
     } else if constexpr (TY == 17) {
         stage_u32_vec128(s_buf, iq2xs_grid, 1024, tid, nthreads);
-        rowdot_sync_lds();
+        iq_sync_lds();
         return s_buf;
     } else if constexpr (TY == 22) {
         stage_u32_vec128(s_buf, iq2s_grid, 2048, tid, nthreads);
-        rowdot_sync_lds();
+        iq_sync_lds();
         return s_buf;
     } else if constexpr (TY == 29) {
         stage_u32_vec128(s_buf, iq1s_grid_gpu, 2048, tid, nthreads);
-        rowdot_sync_lds();
+        iq_sync_lds();
         return s_buf;
     } else if constexpr (TY == 18) {
         stage_u32_vec128(s_buf, iq3xxs_grid, 256, tid, nthreads);
 #if !STRATA_IQ3_SWAR_NEG
         stage_iq3xxs_masks(s_buf, tid, nthreads);
 #endif
-        rowdot_sync_lds();
+        iq_sync_lds();
         return s_buf;
     } else if constexpr (kTqType<TY>) {
         // Trellis int8 codebook: 2048 u16 (4 KB = 1024 u32), 128-bit staged into LDS
         stage_u32_vec128(s_buf, tq_lut_i8, 1024, tid, nthreads);
-        rowdot_sync_lds();
+        iq_sync_lds();
         return s_buf;
     } else if constexpr (TY == 21) {
         stage_u32_vec128(s_buf, iq3s_grid, 512, tid, nthreads);
 #if !STRATA_IQ3_SWAR_NEG
         stage_iq3s_masks(s_buf, tid, nthreads);
 #endif
-        rowdot_sync_lds();
+        iq_sync_lds();
         return s_buf;
     } else {
         return nullptr;

@@ -63,8 +63,9 @@ sys.path.insert(0, str(HERE))
 import gguf_reader as G  # noqa: E402
 
 FLOAT = {"BF16", "F32", "F16"}
-ROUTERS = ("ffn_gate_inp.weight", "ffn_gate_inp_shexp.weight")
 NOT_IN_PACK = {"per_layer_token_embd.weight"}      # the 28.8 GB PLE table: read from its GGUF by the engine
+_BLK_PREFIX = re.compile(r"^blk\.\d+\.")
+_SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
 # The float form the engine reads each pack tensor in (name without `blk.N.`; from eddoursul/Strata's FORM table).
 # The residual, router, GDN, QSA and PLE kernels read these small projections as BF16, the norms as F32 and the PLE
@@ -98,7 +99,7 @@ KIND = {"BF16": "4", "F16": "5", "F32": "2"}
 
 
 def form_of(name: str):
-    return FORM.get(re.sub(r"^blk\.\d+\.", "", name))
+    return FORM.get(_BLK_PREFIX.sub("", name))
 
 
 def needs_bf16(name: str, type_name: str) -> bool:
@@ -147,10 +148,10 @@ def f16_values(values: np.ndarray, name: str) -> np.ndarray:
 class Model:
     """All shards of one model: name -> (GGUFFile, TensorInfo, memmap, shard path)."""
 
-    def __init__(self, first: pathlib.Path):
-        m = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", first.name)
+    def __init__(self, first: pathlib.Path, first_gguf=None):
+        m = _SHARD_RE.search(first.name)
         paths = [first]
-        if m:
+        if m and int(m.group(2)) > 0:
             total = int(m.group(2))
             paths = [first.with_name(first.name[:m.start()] + "-%05d-of-%05d.gguf" % (i, total))
                      for i in range(1, total + 1)]
@@ -158,7 +159,7 @@ class Model:
         if missing:
             raise FileNotFoundError("missing model shards (wait for the download): " + ", ".join(missing))
         self.paths = paths
-        self.files = [G.GGUFFile(p) for p in paths]
+        self.files = [first_gguf if (first_gguf is not None and p == first) else G.GGUFFile(p) for p in paths]
         self.sizes = [p.stat().st_size for p in paths]
         check_split(self.files)
         self.where = {}
@@ -215,7 +216,6 @@ def check_split(files) -> None:
 
 
 ROLES = ("gate", "up", "down")
-N_EXPERT = 512
 ALIGN = 64
 NVFP4_TAIL = 16          # {s_gate, s_up, s_down, 0} after an NVFP4 expert blob
 
@@ -516,13 +516,17 @@ def index_from_base(a, src, base, out, g, T, mm) -> int:
     try:
         header, rows = read_index(base / "index.txt")
         new_rows, extra = [], []
-        served = 0
+        served = extra_off = 0
         for name, f in rows.items():
             t, bt = T.get(name), BT.get(name)
             if t is None or bt is None:
                 print("tensor %s missing from one of the models" % name)
                 return 1
             if t.type_name in FLOAT and bt.type_name in FLOAT:
+                bt_size = bt.expected_bytes()
+                if bt_size is None or bg.data_start + bt.offset + bt_size > bmm.size:
+                    print("base tensor %s is unsupported or truncated" % name)
+                    return 1
                 if t.type_name != bt.type_name or t.shape != bt.shape or \
                         not np.array_equal(tensor_bytes(mm, g, t), tensor_bytes(bmm, bg, bt)):
                     print("float tensor %s differs from the base model; this pack cannot reuse its dense.bin" % name)
@@ -533,8 +537,10 @@ def index_from_base(a, src, base, out, g, T, mm) -> int:
                     print("unexpected float type %s for %s" % (t.type_name, name))
                     return 1
                 nbytes = t.expected_bytes()
-                off = sum(len(b) + (-len(b)) % ALIGN for b in extra)
-                extra.append(tensor_bytes(mm, g, t).tobytes())
+                off = extra_off
+                blob = tensor_bytes(mm, g, t).tobytes()
+                extra.append(blob)
+                extra_off += len(blob) + (-len(blob)) % ALIGN
                 # file 3 = extra.bin, raw BF16 (index kind 4)
                 new_rows.append([name, "3", "4", str(off), str(nbytes), "0", str(nbytes), f[7], f[8]] + ["0"] * 10)
             else:
@@ -710,13 +716,17 @@ def hadamard_spec(meta: dict, layout, n_embd: int, n_ff: int):
     roles = [0] * n_layers
     for name in names:
         m = HADAMARD_ROLE.match(name)
-        if not m or int(m.group(1)) >= n_layers:
+        if not m:
+            return ("prism.hadamard folds %s; this engine applies the activation rotation to the routed experts "
+                    "(blk.N.ffn_{gate,up,down}_exps) only" % name)
+        l_idx = int(m.group(1))
+        if l_idx >= n_layers:
             return ("prism.hadamard folds %s; this engine applies the activation rotation to the routed experts "
                     "(blk.N.ffn_{gate,up,down}_exps) only" % name)
         bit = {"gate": 1, "up": 2, "down": 4}[m.group(2)]
-        if roles[int(m.group(1))] & bit:
+        if roles[l_idx] & bit:
             return "duplicate prism.hadamard weight %s" % name
-        roles[int(m.group(1))] |= bit
+        roles[l_idx] |= bit
     for l, r in enumerate(roles):
         if bool(r & 1) != bool(r & 2):
             return "layer %d: prism.hadamard folds only one of gate/up (they share one input)" % l
@@ -816,16 +826,11 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
 
     g = G.GGUFFile(src)
-    mm = np.memmap(src, dtype=np.uint8, mode="r")
+    model = Model(src, first_gguf=g)
     try:
-        model = Model(src)
-    except BaseException:
-        _close_memmap(mm)
-        raise
-    try:
-        return _run_pack(a, src, base, out, g, mm, model)
+        src_idx = model.paths.index(src)
+        return _run_pack(a, src, base, out, g, model.mmaps[src_idx], model)
     finally:
-        _close_memmap(mm)
         model.close()
 
 
@@ -894,14 +899,17 @@ def _run_pack(a, src: pathlib.Path, base: pathlib.Path | None, out: pathlib.Path
         # last layers with the GGUF too (six blobs, so an unchanged pack is still reused at once)
         with open(path, "rb") as f:
             for l, gt, dt, off, blob, ts in (layout[0], layout[len(layout) // 2], layout[-1]):
+                if not reuse:
+                    break
+                tail = nvfp4_tails(l, ts) if any(t.type_name == "NVFP4" for t in ts) else None
                 for e in (0, n_expert - 1):
                     f.seek(off + e * blob)
                     want_blob = b"".join(model.bytes(t.name).reshape(n_expert, -1)[e].tobytes() for t in ts)
-                    if any(t.type_name == "NVFP4" for t in ts):
-                        tail = nvfp4_tails(l, ts)
-                        want_blob += tail[e].tobytes() if tail is not None else b""
+                    if tail is not None:
+                        want_blob += tail[e].tobytes()
                     if f.read(blob) != want_blob:
                         reuse = False
+                        break
         if not reuse:
             print("%s matches %s but not this GGUF's expert blobs" % (path, sidecar.name))
     if path.exists() and not reuse and not a.experts_bin:
@@ -912,7 +920,7 @@ def _run_pack(a, src: pathlib.Path, base: pathlib.Path | None, out: pathlib.Path
         print("warning: %s has no %s, so nothing says it belongs to this model; the engine reads it instead of "
               "the GGUF (rerun with --experts-bin to rewrite it)" % (path, sidecar.name))
     if a.base:
-        if any(w[3] != src for w in model.where.values() if not w[1].name in NOT_IN_PACK):
+        if any(w[3] != src for w in model.where.values() if w[1].name not in NOT_IN_PACK):
             print("--base needs a model whose tensors are all in shard 1")
             return 1
         (out / "native_experts.txt").unlink(missing_ok=True)

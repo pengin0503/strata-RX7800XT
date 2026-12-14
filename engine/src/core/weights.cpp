@@ -17,11 +17,8 @@
 #include <cstring>
 #include <limits>
 
-#if defined(_WIN32)
-#include <io.h>
-#else
+#if !defined(_WIN32)
 #include <fcntl.h>
-#include <unistd.h>
 #endif
 
 namespace strata::core {
@@ -192,6 +189,41 @@ struct IndexRow {
     Seg segs[3];
     int n_segs = 0;
 };
+
+constexpr const char* gpu_api_name(const char* cuda_name, const char* hip_name) noexcept {
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+    (void) cuda_name;
+    return hip_name;
+#else
+    (void) hip_name;
+    return cuda_name;
+#endif
+}
+
+WeightRef make_weight_ref(const IndexRow& r, void* data, bool resident) {
+    WeightRef wr;
+    wr.data = data;
+    wr.resident = resident;
+    wr.bytes = r.dst_bytes;
+    wr.ne0 = r.ne0;
+    wr.ne1 = r.ne1;
+    wr.elements = r.ne0 * (r.ne1 > 0 ? r.ne1 : 1);
+    wr.kind = r.kind;
+    wr.code_bits = r.code_bits;
+    wr.code_bias = r.code_bias;
+    wr.group_elems = r.group_elems;
+    wr.codebook_iq4nl = r.codebook != 0;
+    wr.has_offset = r.has_offset != 0;
+    wr.codes_bytes = r.codes_bytes;
+    wr.scales_bytes = r.scales_bytes;
+    wr.offset_bytes = r.offset_bytes;
+    wr.src_off = r.src_off;
+    wr.src_bytes = r.src_bytes;
+    wr.file_id = r.file;
+    wr.scales_fp16 = r.scales_fp16 != 0;
+    wr.act_kind = r.act_kind;
+    return wr;
+}
 
 const char* file_name(int id) {
     switch (id) {
@@ -385,6 +417,10 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             err = std::string("index.txt: negative shape dimension for ") + name;
             return false;
         }
+        if (r.ne1 > 0 && r.ne0 > (std::numeric_limits<int64_t>::max)() / r.ne1) {
+            err = std::string("index.txt: shape element count overflow for ") + name;
+            return false;
+        }
         r.name = name;
         // plan v0.3 P6: a standalone native pack (tools/iq_pack.py) stores 16-bit floats as they are in the GGUF:
         // index kinds 4 (BF16) and 5 (F16) are copied and take the engine forms of kinds 1 and 3
@@ -450,7 +486,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             segs[n_segs++] = Seg{0, r.codes_bytes, 0, r.codes_bytes, Conv::Copy};
             if (r.scales_bytes) {
                 const uint64_t src_scale_bytes = r.scales_fp16 ? r.scales_bytes / 2 : r.scales_bytes;
-                if (r.scales_fp16 && (r.scales_bytes % 2 || src_scale_bytes * 2 != r.scales_bytes)) {
+                if (r.scales_fp16 && (r.scales_bytes & 1ull)) {
                     err = r.name + ": an fp16 scale plane of an odd byte count";
                     bad = true;
                 }
@@ -539,11 +575,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     if (stage_bytes && (cudaHostAlloc(&stage_arena.p, (size_t) stage_bytes, cudaHostAllocDefault) != cudaSuccess ||
                         !slot_ev.init())) {
         (void) cudaGetLastError();
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-        err = "hipHostMalloc for the staging buffers failed";
-#else
-        err = "cudaHostAlloc for the staging buffers failed";
-#endif
+        err = std::string(gpu_api_name("cudaHostAlloc", "hipHostMalloc")) + " for the staging buffers failed";
         return false;
     }
     uint8_t* const stage = static_cast<uint8_t*>(stage_arena.p);
@@ -556,8 +588,9 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     table_.clear();
     report_ = LoadReport{};
     pack_dir_ = pack_dir;
+#if !defined(_WIN32)
     const uint64_t prefault_budget = prefault_window_bytes();
-    (void) prefault_budget;
+#endif
 
     const double t_read0 = now_ms();
     double upload_ms = 0;
@@ -573,11 +606,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             cudaEventRecord(slot_ev.ev[cur_slot], upload_stream.s) != cudaSuccess) {
             (void) cudaGetLastError();
             (void) upload_stream.sync();
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-            err = "hipMemcpyAsync failed for " + batch_first->name;
-#else
-            err = "cudaMemcpyAsync failed for " + batch_first->name;
-#endif
+            err = std::string(gpu_api_name("cudaMemcpyAsync", "hipMemcpyAsync")) + " failed for " + batch_first->name;
             return false;
         }
         upload_ms += now_ms() - u0;
@@ -589,28 +618,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     for (size_t row_i = 0; row_i < rows.size(); ++row_i) {
         const IndexRow& r = rows[row_i];
         if (skipped[row_i]) {
-            WeightRef wr;
-            wr.data = nullptr;
-            wr.resident = false;
-            wr.bytes = r.dst_bytes;
-            wr.ne0 = r.ne0;
-            wr.ne1 = r.ne1;
-            wr.elements = r.ne0 * (r.ne1 > 0 ? r.ne1 : 1);
-            wr.kind = r.kind;
-            wr.code_bits = r.code_bits;
-            wr.code_bias = r.code_bias;
-            wr.group_elems = r.group_elems;
-            wr.codebook_iq4nl = r.codebook != 0;
-            wr.has_offset = r.has_offset != 0;
-            wr.codes_bytes = r.codes_bytes;
-            wr.scales_bytes = r.scales_bytes;
-            wr.offset_bytes = r.offset_bytes;
-            wr.src_off = r.src_off;
-            wr.src_bytes = r.src_bytes;
-            wr.file_id = r.file;
-            wr.scales_fp16 = r.scales_fp16 != 0;
-            wr.act_kind = r.act_kind;
-            table_[r.name] = wr;
+            table_[r.name] = make_weight_ref(r, nullptr, false);
             ++report_.tensors;
             continue;
         }
@@ -655,17 +663,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             }
             uint64_t done = 0;
             while (done < s.src_bytes) {
-                uint64_t n = std::min(CHUNK, s.src_bytes - done);
-                // WIDENING NEVER SPLITS AN ELEMENT.  CHUNK is even, so a full chunk cannot, but the tail of a
-                // plane whose length is odd would - and half an fp16 is a plausible-looking scale.
-                if (widening && (n & 1ull)) {
-                    if (n == 1) {
-                        (void) upload_stream.sync();
-                        err = r.name + ": an fp16 plane ending on a half element";
-                        return false;
-                    }
-                    n -= 1;
-                }
+                const uint64_t n = std::min(CHUNK, s.src_bytes - done);
                 if ((s.conv == Conv::Bf16High || s.conv == Conv::ToF16) && (n & 3ull)) {
                     (void) upload_stream.sync();
                     err = r.name + ": promoted float plane not 4-byte aligned";
@@ -761,27 +759,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             }
         }
 
-        WeightRef wr;
-        wr.data = dst_base + r.dst_off;
-        wr.bytes = r.dst_bytes;
-        wr.ne0 = r.ne0;
-        wr.ne1 = r.ne1;
-        wr.elements = r.ne0 * (r.ne1 > 0 ? r.ne1 : 1);
-        wr.kind = r.kind;
-        wr.code_bits = r.code_bits;
-        wr.code_bias = r.code_bias;
-        wr.group_elems = r.group_elems;
-        wr.codebook_iq4nl = r.codebook != 0;
-        wr.has_offset = r.has_offset != 0;
-        wr.codes_bytes = r.codes_bytes;
-        wr.scales_bytes = r.scales_bytes;
-        wr.offset_bytes = r.offset_bytes;
-        wr.src_off = r.src_off;
-        wr.src_bytes = r.src_bytes;
-        wr.file_id = r.file;
-        wr.scales_fp16 = r.scales_fp16 != 0;
-        wr.act_kind = r.act_kind;
-        table_[r.name] = wr;
+        table_[r.name] = make_weight_ref(r, dst_base + r.dst_off, true);
 
         ++report_.tensors;
         if ((r.kind == WeightKind::Bf16InF32 || r.kind == WeightKind::F16InF32) && !r.raw16) {
@@ -795,11 +773,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     const double u_tail = now_ms();
     if (upload_stream.sync() != cudaSuccess) {
         (void) cudaGetLastError();
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-        err = "hipStreamSynchronize after the load failed";
-#else
-        err = "cudaStreamSynchronize after the load failed";
-#endif
+        err = std::string(gpu_api_name("cudaStreamSynchronize", "hipStreamSynchronize")) + " after the load failed";
         return false;
     }
     upload_ms += now_ms() - u_tail;
@@ -830,8 +804,10 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
                         name.find(".hc_ffn_down.") != std::string::npos || name.find(".hc_ffn_up.") != std::string::npos;
         if (!hc || w.resident) continue;
         // the pack holds BF16 either promoted to f32 (4 B/elem) or as it is in the GGUF (a native pack, 2 B/elem)
+        uint64_t b2 = 0, b4 = 0;
         if (w.elements < 0 || w.kind != WeightKind::Bf16InF32 || w.ne0 % 32 != 0 ||
-            (w.src_bytes != (uint64_t) w.elements * 4 && w.src_bytes != (uint64_t) w.elements * 2)) {
+            mul_overflow_u64((uint64_t) w.elements, 2, b2) || mul_overflow_u64((uint64_t) w.elements, 4, b4) ||
+            (w.src_bytes != b4 && w.src_bytes != b2)) {
             err = "STRATA_HC_REQ8: " + name + " is not a BF16 tensor of whole 32-value blocks";
             return false;
         }
@@ -844,7 +820,8 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
         if (align_up_u64((uint64_t) w->elements, 256, q_bytes) ||
             align_up_u64(((uint64_t) w->elements / 32) * 4, 256, sc_bytes) ||
             add_overflow_u64(q_bytes, sc_bytes, step) ||
-            add_overflow_u64(total, step, total)) {
+            add_overflow_u64(total, step, total) ||
+            total > (std::numeric_limits<size_t>::max)()) {
             err = "STRATA_HC_REQ8: allocation size overflow";
             return false;
         }
@@ -852,11 +829,7 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
     DevGuard dev_guard;
     if (cudaMalloc((void**) &dev_guard.p, (size_t) total) != cudaSuccess || dev_guard.p == nullptr) {
         (void) cudaGetLastError();
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-        err = "STRATA_HC_REQ8: hipMalloc failed";
-#else
-        err = "STRATA_HC_REQ8: cudaMalloc failed";
-#endif
+        err = std::string("STRATA_HC_REQ8: ") + gpu_api_name("cudaMalloc", "hipMalloc") + " failed";
         return false;
     }
     uint8_t* dev = dev_guard.p;
@@ -883,36 +856,45 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
             cur_file = w->file_id;
             advise_sequential(cur.f);
         }
-        src.resize((size_t) w->elements);
+        const size_t n_elems = (size_t) w->elements;
         const bool raw16 = w->src_bytes == (uint64_t) w->elements * 2;
         bool ok = false;
         if (raw16) {
-            h_raw16.resize(src.size());
-            ok = read_at(cur.f, w->src_off, h_raw16.data(), h_raw16.size() * 2, err, "STRATA_HC_REQ8");
-            for (size_t i = 0; ok && i < h_raw16.size(); ++i) {
-                const uint32_t b = (uint32_t) h_raw16[i] << 16;   // bf16 -> f32 is exact
-                std::memcpy(&src[i], &b, 4);
-            }
+            h_raw16.resize(n_elems);
+            ok = read_at(cur.f, w->src_off, h_raw16.data(), n_elems * 2, err, "STRATA_HC_REQ8");
         } else {
-            ok = read_at(cur.f, w->src_off, src.data(), src.size() * 4, err, "STRATA_HC_REQ8");
+            src.resize(n_elems);
+            ok = read_at(cur.f, w->src_off, src.data(), n_elems * 4, err, "STRATA_HC_REQ8");
         }
         if (!ok) return false;
-        const size_t nb = src.size() / 32;
+        const size_t nb = n_elems / 32;
         uint8_t* codes = dev + at;
         int8_t* h_q = reinterpret_cast<int8_t*>(host_all.data() + at);
         uint64_t q_al = 0, sc_al = 0;
-        (void) align_up_u64(src.size(), 256, q_al);
+        (void) align_up_u64(n_elems, 256, q_al);
         at += q_al;
         float* scales = reinterpret_cast<float*>(dev + at);
         float* h_sc = reinterpret_cast<float*>(host_all.data() + at);
         (void) align_up_u64(nb * 4, 256, sc_al);
         at += sc_al;
+        float blk[32];
         for (size_t b = 0; b < nb; ++b) {   // Q8_0's rule: d = amax / 127, q = round-to-nearest-even(x / d)
-            if (b + 2 < nb) prefetch_nta_read(src.data() + (b + 2) * 32);
+            const float* vals = nullptr;
+            if (raw16) {
+                if (b + 2 < nb) prefetch_nta_read(h_raw16.data() + (b + 2) * 32);
+                for (int j = 0; j < 32; ++j) {
+                    const uint32_t bits = (uint32_t) h_raw16[b * 32 + j] << 16;
+                    std::memcpy(&blk[j], &bits, 4);
+                }
+                vals = blk;
+            } else {
+                if (b + 2 < nb) prefetch_nta_read(src.data() + (b + 2) * 32);
+                vals = src.data() + b * 32;
+            }
             float amax = 0.f;
             bool non_finite = false;
             for (int j = 0; j < 32; ++j) {
-                const float a = std::fabs(src[b * 32 + j]);
+                const float a = std::fabs(vals[j]);
                 if (!std::isfinite(a)) { non_finite = true; break; }
                 if (a > amax) amax = a;
             }
@@ -924,12 +906,12 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
                 continue;
             }
             for (int j = 0; j < 32; ++j) {
-                const float scaled = src[b * 32 + j] * id;
+                const float scaled = vals[j] * id;
                 const float qf = std::isfinite(scaled) ? std::clamp(std::nearbyint(scaled), -127.f, 127.f) : 0.f;
                 h_q[b * 32 + j] = (int8_t) qf;
             }
         }
-        pending.push_back(PendingCommit{w, codes, scales, src.size() + nb * 4});
+        pending.push_back(PendingCommit{w, codes, scales, n_elems + nb * 4});
     }
     cur.close();
     StreamGuard upload_stream;

@@ -41,6 +41,12 @@ class Detokenizer:
 
 
 OPENAI_MAX_STOP = 4                                  # OpenAI's limit on `stop`
+_TOKEN_LIMIT_INT_RE = re.compile(r"[+-]?[0-9]+")
+_CLOSEST_NORM_RE = re.compile(r"[_\-.\s]")
+_CALL_START_RE = re.compile(re.escape(CALL_START))
+_FUNC_START_RE = re.compile(re.escape(FUNC_START))
+_FUNC_NAME_RE = re.compile(r"<function=([^<>\n]+?)>")
+_JSON_CALL_NAME_RE = re.compile(r'<tool_call>\s*\{[^{}]*?"name"\s*:\s*"([^"\\\n]+)"', re.S)
 
 
 #: What a request may ask for that the all-cards split engine cannot do (its GEN parser has no such keys): answered with a 400 before anything is sent, not with an error in
@@ -90,7 +96,7 @@ def token_limit(value, name: str):
     ValueError = a 400."""
     if value is None:
         return None
-    if isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+", value):
+    if isinstance(value, str) and _TOKEN_LIMIT_INT_RE.fullmatch(value):
         value = int(value)
     if isinstance(value, bool) or not isinstance(value, (int, float)) or (isinstance(value, float) and (not math.isfinite(value) or not value.is_integer())) \
             or value < -1:
@@ -203,9 +209,8 @@ def closest_declared(name: str, declared: list[str]) -> str | None:
     import difflib
     if not name or not declared:
         return None
-    norm = lambda s: re.sub(r"[_\-.\s]", "", s.lower())     # noqa: E731
-    n = norm(name)
-    inside = [d for d in declared if norm(d) and (norm(d) in n or n in norm(d))]
+    n = _CLOSEST_NORM_RE.sub("", name.lower())
+    inside = [d for d in declared if (nd := _CLOSEST_NORM_RE.sub("", d.lower())) and (nd in n or n in nd)]
     if len(inside) == 1:
         return inside[0]
     best = difflib.get_close_matches(name.lower(), [d.lower() for d in declared], n=1, cutoff=0.75)
@@ -234,8 +239,8 @@ def dead_markup_tail(text: str) -> tuple[int, str] | None:
     start, reason, end = None, None, len(s)
     while True:
         part = s[:end]
-        iw = max((m.start() for m in re.finditer(re.escape(CALL_START), part) if _line_start(part, m.start())), default=-1)
-        ib = max((m.start() for m in re.finditer(re.escape(FUNC_START), part) if _line_start(part, m.start())), default=-1)
+        iw = max((m.start() for m in _CALL_START_RE.finditer(part) if _line_start(part, m.start())), default=-1)
+        ib = max((m.start() for m in _FUNC_START_RE.finditer(part) if _line_start(part, m.start())), default=-1)
         bare = ib > iw and (iw < 0 or CALL_END in part[iw:ib])
         i = ib if bare else iw
         if i < 0:
@@ -258,8 +263,8 @@ def dead_markup_tail(text: str) -> tuple[int, str] | None:
 
 def markup_names(text: str) -> list[str]:
     """The names written in `<function=NAME>` or JSON `<tool_call>` openers of a piece of text."""
-    out = [m.group(1).strip() for m in re.finditer(r"<function=([^<>\n]+?)>", text)]
-    for m in re.finditer(r"<tool_call>\s*\{[^{}]*?\"name\"\s*:\s*\"([^\"\\\n]+)\"", text, re.S):
+    out = [m.group(1).strip() for m in _FUNC_NAME_RE.finditer(text)]
+    for m in _JSON_CALL_NAME_RE.finditer(text):
         name = m.group(1).strip()
         if name and name not in out:
             out.append(name)
@@ -426,20 +431,22 @@ def answer_speed(last: dict, generated: int, wall_s: float | None = None) -> flo
     numbers; /metrics (`decode_tok_s`), the timings (`predicted_per_second`), the Terminal monitor and the app all use them.
     Only an engine that sent no DONE falls back to the server's own clock from the first token, and a clock younger than
     RATE_MIN_SPAN_S says nothing (it printed 1000000 tok/s for a one-token reply).  Prompt reading is never in it."""
-    produced, decode_ms = last.get("generated"), _finite_pos(last.get("decode_ms"))
-    if produced and produced >= 2 and decode_ms is not None:       # one token has no first-to-last span (a 1-token probe printed 1,250 tok/s)
+    produced, decode_ms = _finite_nonneg(last.get("generated")), _finite_pos(last.get("decode_ms"))
+    if produced is not None and produced >= 2 and decode_ms is not None:       # one token has no first-to-last span (a 1-token probe printed 1,250 tok/s)
         return round(produced / (decode_ms / 1000), 1)
+    generated_f = _finite_pos(generated)
     wall_f = _finite_pos(wall_s)
-    if generated and wall_f is not None and wall_f >= RATE_MIN_SPAN_S:
-        return round(generated / wall_f, 1)
+    if generated_f is not None and wall_f is not None and wall_f >= RATE_MIN_SPAN_S:
+        return round(generated_f / wall_f, 1)
     return None
 
 
 def _tok_s(tokens: int | None, ms: float | None, min_tokens: int = 1) -> float | None:
+    tokens_f = _finite_nonneg(tokens)
     ms_f = _finite_pos(ms)
-    if tokens is None or ms_f is None or tokens < min_tokens:
+    if tokens_f is None or ms_f is None or tokens_f < min_tokens:
         return None
-    return round(tokens / (ms_f / 1000.0), 1)
+    return round(tokens_f / (ms_f / 1000.0), 1)
 
 
 # ---------------------------------------------------------------------------
@@ -814,10 +821,13 @@ class ThinkSplit:
             self.answer_parts.append(answer_delta)
 
         if tokens is not None:
-            try:
-                tok_n = max(0, int(tokens)) if not (isinstance(tokens, float) and not math.isfinite(tokens)) else 0
-            except (TypeError, ValueError, OverflowError):
+            if isinstance(tokens, bool):
                 tok_n = 0
+            else:
+                try:
+                    tok_n = max(0, int(tokens)) if not (isinstance(tokens, float) and not math.isfinite(tokens)) else 0
+                except (TypeError, ValueError, OverflowError):
+                    tok_n = 0
             if think_delta and answer_delta:
                 t_len, a_len = len(think_delta), len(answer_delta)
                 t_share = int(round(tok_n * (t_len / (t_len + a_len))))
@@ -920,9 +930,9 @@ def think_split_metrics(
 
     if has_split:
         if think_tokens is None and answer_tokens is not None:
-            think_tokens = max(0, total_tokens - max(0, int(answer_tokens)))
+            think_tokens = max(0, total_tokens - int(_finite_nonneg(answer_tokens) or 0))
         if answer_tokens is None and think_tokens is not None:
-            answer_tokens = max(0, total_tokens - max(0, int(think_tokens)))
+            answer_tokens = max(0, total_tokens - int(_finite_nonneg(think_tokens) or 0))
         if think_ms_f is None and answer_ms_f is not None and total_decode_ms is not None:
             think_ms = max(0.0, total_decode_ms - answer_ms_f)
             think_ms_f = think_ms

@@ -460,14 +460,21 @@ inline ShadowKvHotColdTransition plan_shadowkv_hot_cold_transitions(
     cands.reserve(total_pages - hot_used);
     for (uint32_t p = 0; p < total_pages; ++p) {
       if (target_hot[p]) continue;
-      const bool needle = std::isfinite(needle_score_threshold) && scores[p] >= needle_score_threshold;
-      cands.push_back(Cand{scores[p], p, needle});
+      const float sc = std::isfinite(scores[p]) ? scores[p] : -std::numeric_limits<float>::infinity();
+      const bool needle = std::isfinite(needle_score_threshold) && sc >= needle_score_threshold;
+      cands.push_back(Cand{sc, p, needle});
     }
-    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) noexcept {
+    auto cand_better = [](const Cand& a, const Cand& b) noexcept {
       if (a.is_needle != b.is_needle) return a.is_needle > b.is_needle;
       if (a.score != b.score) return a.score > b.score;
       return a.pid < b.pid;
-    });
+    };
+    const std::size_t need = std::min<std::size_t>(budget - hot_used, cands.size());
+    if (need < cands.size()) {
+      std::nth_element(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(need), cands.end(), cand_better);
+      cands.resize(need);
+    }
+    std::sort(cands.begin(), cands.end(), cand_better);
     for (const auto& c : cands) {
       if (hot_used >= budget) break;
       target_hot[c.pid] = 1;

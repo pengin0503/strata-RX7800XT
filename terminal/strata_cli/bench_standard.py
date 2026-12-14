@@ -62,6 +62,10 @@ PERFORMANCE_CASES = ("short", "prompt-4k", "prompt-16k")
 METRICS = (("prompt_tps", "tokens/s"), ("decode_tps", "tokens/s"), ("ttft_s", "s"),
            ("first_answer_s", "s"), ("total_s", "s"))
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
+_RE_VENDOR_WORDS = re.compile(r"(?i)\b(nvidia|geforce|amd|radeon|intel|graphics|corporation)\b")
+_RE_NON_ALNUM = re.compile(r"[^a-z0-9]+")
+_RE_ISO_UTC = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
+_RE_WIN_DRIVE = re.compile(r"^[A-Za-z]:")
 
 
 class CorpusError(ProfileError):
@@ -893,8 +897,8 @@ def stop_engine(proc) -> str | None:
 
 
 def slug(text: str, limit: int = 40) -> str:
-    cleaned = re.sub(r"(?i)\b(nvidia|geforce|amd|radeon|intel|graphics|corporation)\b", " ", text or "")
-    return re.sub(r"[^a-z0-9]+", "-", cleaned.lower()).strip("-")[:limit].strip("-") or "unknown"
+    cleaned = _RE_VENDOR_WORDS.sub(" ", text or "")
+    return _RE_NON_ALNUM.sub("-", cleaned.lower()).strip("-")[:limit].strip("-") or "unknown"
 
 
 def no_server_text(address: str, profile: str | None = None) -> str:
@@ -1130,7 +1134,7 @@ def validate(doc: dict) -> list[str]:
     for field in ("id", "started_at", "status", "required_duration_s", "optional_duration_s", "optional_concurrency", "command"):
         need(field in run_block, f"run.{field} missing")
     need(run_block.get("status") in ("complete", "partial", "nonconforming"), "run.status")
-    need(bool(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", str(run_block.get("started_at")))), "run.started_at is not UTC ISO 8601")
+    need(bool(_RE_ISO_UTC.fullmatch(str(run_block.get("started_at")))), "run.started_at is not UTC ISO 8601")
     for field in ("gpus", "cpu", "ram_bytes", "storage", "background_workloads"):
         need(field in doc["hardware"], f"hardware.{field} missing")
     for gpu in doc["hardware"].get("gpus") or []:
@@ -1205,7 +1209,7 @@ def validate(doc: dict) -> list[str]:
     for artifact in doc["artifacts"]:
         need(artifact.get("kind") in ("config", "engine_log", "outputs", "provenance") and bool(HEX64.match(str(artifact.get("sha256"))))
              and not str(artifact.get("path")).startswith(("/", "\\")) and ".." not in Path(str(artifact.get("path"))).parts
-             and not re.match(r"^[A-Za-z]:", str(artifact.get("path"))), "artifact entry")
+             and not _RE_WIN_DRIVE.match(str(artifact.get("path"))), "artifact entry")
     nulls = set(scan_nulls(doc))
     need(nulls == set(doc["missing"]), "missing must list exactly the null values: "
          f"{sorted(nulls ^ set(doc['missing']))[:3]}")
@@ -1221,7 +1225,10 @@ def validate(doc: dict) -> list[str]:
 def _span(row: dict | None, digits: int = 1) -> str:
     if not row or row["n"] == 0:
         return "not measured"
-    return f"{row['median']:.{digits}f} ({row['min']:.{digits}f}-{row['max']:.{digits}f}) n={row['n']}"
+    med, lo, hi = row.get("median"), row.get("min"), row.get("max")
+    if any(v is None or isinstance(v, bool) or not math.isfinite(v) for v in (med, lo, hi)):
+        return "not measured"
+    return f"{med:.{digits}f} ({lo:.{digits}f}-{hi:.{digits}f}) n={row['n']}"
 
 
 def _find(doc: dict, phase: str, case: str, metric: str) -> dict | None:
@@ -1229,7 +1236,7 @@ def _find(doc: dict, phase: str, case: str, metric: str) -> dict | None:
 
 
 def _minutes(seconds: float | None) -> str:
-    if seconds is None:
+    if seconds is None or isinstance(seconds, bool) or not math.isfinite(seconds) or seconds < 0:
         return "not measured"
     return f"{int(seconds // 60)} min {int(seconds % 60)} s"
 
@@ -1409,7 +1416,10 @@ def load_if_standard(path: Path) -> dict | None:
         return None
     if not isinstance(head, dict) or head.get("format") != FORMAT:
         return None
-    return load(path)
+    problems = validate(head)
+    if problems:
+        raise ProfileError("not a valid standard benchmark result: " + problems[0], 5)
+    return head
 
 
 # #4325: `strata bench compare` read only the serving suites' older report, so a folder the default (standard) run wrote was refused. Two standard results are

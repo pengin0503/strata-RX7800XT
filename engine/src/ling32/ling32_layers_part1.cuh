@@ -100,42 +100,27 @@ __device__ __forceinline__ void warp_argmax(float& bv, int& bi) {
     warp_argmax_step(bv, bi, warp_shfl_xor_f32<2>(bv), warp_shfl_xor_i32<2>(bi));
     warp_argmax_step(bv, bi, warp_shfl_xor_f32<1>(bv), warp_shfl_xor_i32<1>(bi));
 }
-// sm: >= 33 floats.  Every thread of the block must call; all get the sum.
-__device__ float block_sum(float v, float* sm) {
+// sm: >= 33 floats.  Every thread of the block must call; all get the reduced value.
+template <bool IS_MAX>
+__device__ __forceinline__ float block_reduce(float v, float* sm) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = (blockDim.x + 31) >> 5;
-    v = warp_sum(v);
+    v = IS_MAX ? warp_max(v) : warp_sum(v);
     if (lane == 0) sm[w] = v;
     l32_lds_barrier();
     if (w == 0) {
-        float r = lane < nw ? sm[lane] : 0.0f;
-        r = warp_sum(r);
+        float r = lane < nw ? sm[lane] : (IS_MAX ? -FLT_MAX : 0.0f);
+        r = IS_MAX ? warp_max(r) : warp_sum(r);
         if (lane == 0) sm[32] = r;
     }
     l32_lds_barrier();
     return sm[32];
 }
-__device__ float block_max(float v, float* sm) {
-    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = (blockDim.x + 31) >> 5;
-    v = warp_max(v);
-    if (lane == 0) sm[w] = v;
-    l32_lds_barrier();
-    if (w == 0) {
-        float r = lane < nw ? sm[lane] : -FLT_MAX;
-        r = warp_max(r);
-        if (lane == 0) sm[32] = r;
-    }
-    l32_lds_barrier();
-    return sm[32];
-}
+__device__ float block_sum(float v, float* sm) { return block_reduce<false>(v, sm); }
+__device__ float block_max(float v, float* sm) { return block_reduce<true>(v, sm); }
 
 // ============================================================================================ KDA
-// conv(4 taps, the current token on the LAST tap) + SiLU for q, k, v; headwise L2 norm of q and k (x * rsqrt(sum x^2 + 1e-6)), q also * hd^-0.5.
-// grid (N, H), block hd.  hist [3][C][3] holds the previous 3 raw projection values (oldest first) of q, k, v.
-__global__ void __launch_bounds__(128, 4) kda_prep_kernel(const float* __restrict__ proj, int ps, const float* __restrict__ qw, const float* __restrict__ kw, const float* __restrict__ vw,
-                                const float* __restrict__ hist, float* __restrict__ qn, float* __restrict__ kn, float* __restrict__ vc, int H, int hd) {
-    const int t = blockIdx.x, h = blockIdx.y, C = H * hd, c = h * hd + threadIdx.x;
-    __shared__ float sm[40];
-    float y[3];
+__device__ __forceinline__ void kda_conv4_silu(const float* __restrict__ proj, int ps, const float* __restrict__ qw, const float* __restrict__ kw, const float* __restrict__ vw,
+                                               const float* __restrict__ hist, int t, int C, int c, float (&y)[3]) {
 #pragma unroll
     for (int which = 0; which < 3; ++which) {
         const float* w = (which == 0 ? qw : which == 1 ? kw : vw) + static_cast<size_t>(c) * 4;
@@ -148,6 +133,31 @@ __global__ void __launch_bounds__(128, 4) kda_prep_kernel(const float* __restric
         }
         y[which] = siluf(acc);
     }
+}
+
+__device__ __forceinline__ void kda_update_hist(const float* __restrict__ proj, int ps, float* __restrict__ hist, int N, int C, int which, int c, float* __restrict__ ext, int ext_len) {
+    float* hp = hist + (static_cast<size_t>(which) * C + c) * 3;
+    const float old[3] = {hp[0], hp[1], hp[2]};
+    if (ext) {   // speculative verify: the raw sequence [old history, the N rows], so that any accepted prefix can rebuild its history
+        float* e = ext + (static_cast<size_t>(which) * C + c) * ext_len;
+        e[0] = old[0]; e[1] = old[1]; e[2] = old[2];
+        for (int i = 0; i < N; ++i) e[3 + i] = proj[static_cast<size_t>(i) * ps + which * C + c];
+    }
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int idx = N - 3 + j;  // raw index in the batch, or negative: into the old history
+        hp[j] = idx >= 0 ? proj[static_cast<size_t>(idx) * ps + which * C + c] : old[3 + idx];
+    }
+}
+
+// conv(4 taps, the current token on the LAST tap) + SiLU for q, k, v; headwise L2 norm of q and k (x * rsqrt(sum x^2 + 1e-6)), q also * hd^-0.5.
+// grid (N, H), block hd.  hist [3][C][3] holds the previous 3 raw projection values (oldest first) of q, k, v.
+__global__ void __launch_bounds__(128, 4) kda_prep_kernel(const float* __restrict__ proj, int ps, const float* __restrict__ qw, const float* __restrict__ kw, const float* __restrict__ vw,
+                                const float* __restrict__ hist, float* __restrict__ qn, float* __restrict__ kn, float* __restrict__ vc, int H, int hd) {
+    const int t = blockIdx.x, h = blockIdx.y, C = H * hd, c = h * hd + threadIdx.x;
+    __shared__ float sm[40];
+    float y[3];
+    kda_conv4_silu(proj, ps, qw, kw, vw, hist, t, C, c, y);
     const float qs = block_sum(y[0] * y[0], sm), ks = block_sum(y[1] * y[1], sm);
     const size_t o = static_cast<size_t>(t) * C + c;
     qn[o] = y[0] * (1.0f / sqrtf(qs + 1e-6f)) * rsqrtf(static_cast<float>(hd));
@@ -159,20 +169,7 @@ __global__ void __launch_bounds__(128, 4) kda_prep_kernel(const float* __restric
 __global__ void __launch_bounds__(128, 4) kda_hist_kernel(const float* __restrict__ proj, int ps, float* __restrict__ hist, int N, int C, float* __restrict__ ext, int ext_len) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x, which = blockIdx.y;
     if (c >= C) return;
-    float* hp = hist + (static_cast<size_t>(which) * C + c) * 3;
-    const float old[3] = {hp[0], hp[1], hp[2]};
-    if (ext) {   // speculative verify: the raw sequence [old history, the N rows], so that any accepted prefix can rebuild its history
-        float* e = ext + (static_cast<size_t>(which) * C + c) * ext_len;
-        e[0] = old[0]; e[1] = old[1]; e[2] = old[2];
-        for (int i = 0; i < N; ++i) e[3 + i] = proj[static_cast<size_t>(i) * ps + which * C + c];
-    }
-    float nw[3];
-#pragma unroll
-    for (int j = 0; j < 3; ++j) {
-        const int idx = N - 3 + j;  // raw index in the batch, or negative: into the old history
-        nw[j] = idx >= 0 ? proj[static_cast<size_t>(idx) * ps + which * C + c] : old[3 + idx];
-    }
-    hp[0] = nw[0]; hp[1] = nw[1]; hp[2] = nw[2];
+    kda_update_hist(proj, ps, hist, N, C, which, c, ext, ext_len);
 }
 
 // the recurrence: per head, thread v owns column v of S[h][d][v] in registers for the whole batch.
@@ -206,18 +203,7 @@ __global__ void __launch_bounds__(HD) kda_step_fused_kernel(float* __restrict__ 
             if (v == 0) sbeta = acc;
         }
         float y[3];
-#pragma unroll
-        for (int which = 0; which < 3; ++which) {
-            const float* w = (which == 0 ? qw : which == 1 ? kw : vw) + static_cast<size_t>(c) * 4;
-            float acc = 0.0f;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int idx = t - 3 + j;
-                const float x = idx >= 0 ? proj[static_cast<size_t>(idx) * ps + which * C + c] : hist[(static_cast<size_t>(which) * C + c) * 3 + (3 + idx)];
-                acc += w[j] * x;
-            }
-            y[which] = siluf(acc);
-        }
+        kda_conv4_silu(proj, ps, qw, kw, vw, hist, t, C, c, y);
         const float qs = block_sum(y[0] * y[0], sm), ks = block_sum(y[1] * y[1], sm);
         sq[v] = y[0] * (1.0f / sqrtf(qs + 1e-6f)) * rsqrtf(static_cast<float>(HD));
         sk[v] = y[1] * (1.0f / sqrtf(ks + 1e-6f));
@@ -251,20 +237,7 @@ __global__ void __launch_bounds__(HD) kda_step_fused_kernel(float* __restrict__ 
     for (int d = 0; d < HD; ++d) Sh[static_cast<size_t>(d) * HD + v] = s[d];
     // conv history: the last 3 raw projections of this channel (only this thread reads and writes them)
 #pragma unroll
-    for (int which = 0; which < 3; ++which) {
-        float* hp = hist + (static_cast<size_t>(which) * C + c) * 3;
-        const float old[3] = {hp[0], hp[1], hp[2]};
-        if (ext) {   // speculative verify: the raw sequence [old history, the N rows] (any accepted prefix rebuilds its history from it)
-            float* e = ext + (static_cast<size_t>(which) * C + c) * ext_len;
-            e[0] = old[0]; e[1] = old[1]; e[2] = old[2];
-            for (int i = 0; i < N; ++i) e[3 + i] = proj[static_cast<size_t>(i) * ps + which * C + c];
-        }
-#pragma unroll
-        for (int j = 0; j < 3; ++j) {
-            const int idx = N - 3 + j;
-            hp[j] = idx >= 0 ? proj[static_cast<size_t>(idx) * ps + which * C + c] : old[3 + idx];
-        }
-    }
+    for (int which = 0; which < 3; ++which) kda_update_hist(proj, ps, hist, N, C, which, c, ext, ext_len);
 }
 
 template <int HD>
@@ -362,7 +335,7 @@ __global__ void __launch_bounds__(HD) kda_chunk_kernel(float* __restrict__ S, co
         if (v < c) b_s[v] = sigmoidf(beta_raw[static_cast<size_t>(s0 + v) * H + h]);
         l32_lds_barrier();
         for (int p = v; p < c * c; p += HD) {
-            const int t = p / c, i = p % c;
+            const int t = p / c, i = p - t * c;
             if (i > t) continue;
             float a = 0.0f, aq = 0.0f;
             for (int d = 0; d < HD; ++d) {
@@ -466,7 +439,7 @@ __global__ void __launch_bounds__(HD) kda_chunk_pre_kernel(const float* __restri
     if (v < c) b_s[v] = sigmoidf(beta_raw[static_cast<size_t>(s0 + v) * H + h]);
     l32_lds_barrier();
     for (int p = v; p < c * c; p += HD) {
-        const int t = p / c, i = p % c;
+        const int t = p / c, i = p - t * c;
         if (i > t) continue;
         float a = 0.0f, aq = 0.0f;
         for (int d = 0; d < HD; ++d) {
@@ -633,7 +606,7 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
     // AMD clang 23 and 24, fused them differently and moved the long_4k golden KL from 1e-5 to 3e-4): U = fma(bt, x, -(bt sub)), and the first term of the state update fma(k0, U0, e s).
     // These are the choices that reproduce kda_chunk_seq_kernel bit for bit on both toolchains (nine variants were compared, fm3 of them).
     constexpr int LD = HD + 4, NW = HD / 32, HH = HD / 2;
-    const int tid = threadIdx.x, v = tid & (HD - 1), hf = tid / HD, h = blockIdx.x, C = H * HD, w = v >> 5, lane = v & 31, wid = tid >> 5;
+    const int tid = threadIdx.x, v = tid & (HD - 1), hf = tid >= HD ? 1 : 0, h = blockIdx.x, C = H * HD, w = v >> 5, lane = v & 31, wid = tid >> 5;
     extern __shared__ __align__(16) float dyn[];
     float* kE_s = dyn;
     float* qE_s = kE_s + CH * LD;

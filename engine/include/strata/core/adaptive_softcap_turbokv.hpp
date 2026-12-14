@@ -37,6 +37,7 @@
 #pragma once
 
 #include "strata/core/sota_common_primitives.hpp"
+#include "strata/core/turboquant_kv_codec.hpp"
 
 #include <algorithm>
 #include <array>
@@ -76,72 +77,9 @@ inline bool env_zero_or_unset(const char* name) noexcept {
   return raw == nullptr || raw[0] == '\0' || sota_common::env_flag_explicitly_disabled(name);
 }
 
-// Portable IEEE-754 binary16 (FP16) conversion helpers (round-to-nearest-even).
-inline std::uint16_t f32_to_f16(float value) noexcept {
-  const std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
-  const std::uint32_t sign = (bits >> 16) & 0x8000u;
-  const std::int32_t exp = static_cast<std::int32_t>((bits >> 23) & 0xFFu) - 127;
-  std::uint32_t mant = bits & 0x7FFFFFu;
-
-  if (exp == 128) {
-    if (mant == 0) {
-      return static_cast<std::uint16_t>(sign | 0x7C00u);
-    }
-    return static_cast<std::uint16_t>(sign | 0x7E00u | (mant >> 13));
-  }
-  if (exp > 15) {
-    return static_cast<std::uint16_t>(sign | 0x7BFFu);
-  }
-  if (exp < -14) {
-    if (exp < -24) {
-      return static_cast<std::uint16_t>(sign);
-    }
-    mant |= 0x800000u;
-    const std::uint32_t shift = static_cast<std::uint32_t>(-14 - exp + 13);
-    const std::uint32_t lsb = (mant >> shift) & 1u;
-    const std::uint32_t round_bias = (1u << (shift - 1u)) - 1u + lsb;
-    const std::uint32_t rounded = (mant + round_bias) >> shift;
-    return static_cast<std::uint16_t>(sign | rounded);
-  }
-
-  const std::uint32_t h_exp = static_cast<std::uint32_t>(exp + 15) << 10;
-  const std::uint32_t lsb = (mant >> 13) & 1u;
-  const std::uint32_t round_bias = 0xFFFu + lsb;
-  const std::uint32_t h_mant = (mant + round_bias) >> 13;
-  if (h_mant == 0x400u) {
-    if (exp == 15) {
-      return static_cast<std::uint16_t>(sign | 0x7BFFu);
-    }
-    return static_cast<std::uint16_t>(sign | (h_exp + 0x400u));
-  }
-  return static_cast<std::uint16_t>(sign | h_exp | h_mant);
-}
-
-inline float f16_to_f32(std::uint16_t h) noexcept {
-  const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16;
-  const std::uint32_t exp = (h >> 10) & 0x1Fu;
-  std::uint32_t mant = h & 0x3FFu;
-
-  if (exp == 0) {
-    if (mant == 0) {
-      return std::bit_cast<float>(sign);
-    }
-    std::int32_t e = -14;
-    while ((mant & 0x400u) == 0) {
-      mant <<= 1;
-      --e;
-    }
-    mant &= 0x3FFu;
-    const std::uint32_t f_exp = static_cast<std::uint32_t>(e + 127) << 23;
-    return std::bit_cast<float>(sign | f_exp | (mant << 13));
-  }
-  if (exp == 31) {
-    const std::uint32_t f_mant = (mant == 0) ? 0u : (0x400000u | (mant << 13));
-    return std::bit_cast<float>(sign | 0x7F800000u | f_mant);
-  }
-  const std::uint32_t f_exp = (exp + 112u) << 23;
-  return std::bit_cast<float>(sign | f_exp | (mant << 13));
-}
+// Delegate FP16 conversions to turboquant_kv_codec.hpp (single source of truth).
+inline std::uint16_t f32_to_f16(float value) noexcept { return float_to_fp16(value); }
+inline float f16_to_f32(std::uint16_t h) noexcept { return fp16_to_float(h); }
 
 inline std::uint64_t sat_double_to_u64(double v) noexcept {
   if (!std::isfinite(v) || v <= 0.0) {
@@ -948,15 +886,16 @@ inline SoftcapQuantStatus quantize_head_kv(
     for (std::size_t qi = 0; qi < quant_count; ++qi) {
       const float* row = qk_buf.data() + qi * head_dim;
       std::uint8_t* dst = out_block.quant_k_data.data() + qi * packed_row_bytes;
-      for (std::size_t d = 0; d < head_dim; ++d) {
-        const auto& p = out_block.k_channel_params[d];
-        const std::uint8_t q = adaptive_softcap_detail::quantize_code_clamped(
-            row[d], p.zero_point, p.scale, 15.0f);
-        if ((d & 1u) == 0u) {
-          dst[d >> 1u] |= static_cast<std::uint8_t>(q & 0x0Fu);
-        } else {
-          dst[d >> 1u] |= static_cast<std::uint8_t>((q & 0x0Fu) << 4u);
-        }
+      for (std::size_t d = 0; d < head_dim; d += 2u) {
+        const auto& p0 = out_block.k_channel_params[d];
+        const std::uint8_t q0 = adaptive_softcap_detail::quantize_code_clamped(
+            row[d], p0.zero_point, p0.scale, 15.0f);
+        const std::uint8_t q1 = (d + 1u < head_dim)
+            ? adaptive_softcap_detail::quantize_code_clamped(
+                  row[d + 1u], out_block.k_channel_params[d + 1u].zero_point,
+                  out_block.k_channel_params[d + 1u].scale, 15.0f)
+            : 0u;
+        dst[d >> 1u] = pack_2x4bit(q0, q1);
       }
     }
   }
@@ -974,14 +913,14 @@ inline SoftcapQuantStatus quantize_head_kv(
     out_block.v_token_params[qi] = vp;
 
     std::uint8_t* dst = out_block.quant_v_data.data() + qi * packed_row_bytes;
-    for (std::size_t d = 0; d < head_dim; ++d) {
-      const std::uint8_t q = adaptive_softcap_detail::quantize_code_clamped(
+    for (std::size_t d = 0; d < head_dim; d += 2u) {
+      const std::uint8_t q0 = adaptive_softcap_detail::quantize_code_clamped(
           v_row[d], vp.zero_point, vp.scale, 15.0f);
-      if ((d & 1u) == 0u) {
-        dst[d >> 1u] |= static_cast<std::uint8_t>(q & 0x0Fu);
-      } else {
-        dst[d >> 1u] |= static_cast<std::uint8_t>((q & 0x0Fu) << 4u);
-      }
+      const std::uint8_t q1 = (d + 1u < head_dim)
+          ? adaptive_softcap_detail::quantize_code_clamped(
+                v_row[d + 1u], vp.zero_point, vp.scale, 15.0f)
+          : 0u;
+      dst[d >> 1u] = pack_2x4bit(q0, q1);
     }
   }
 
@@ -1376,11 +1315,7 @@ inline constexpr bool is_rotated_q4_head_dim(std::size_t dim) noexcept {
 }
 
 inline constexpr float rot_rademacher_sign(std::size_t idx, std::uint64_t seed) noexcept {
-  std::uint64_t z = seed + (static_cast<std::uint64_t>(idx) + 1ULL) * 0x9E3779B97F4A7C15ULL;
-  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-  z ^= (z >> 31);
-  return (z & 1ULL) == 0ULL ? 1.0f : -1.0f;
+  return rademacher_sign(static_cast<int>(idx), seed);
 }
 
 inline bool rot_fwht_inplace(float* x, std::size_t dim) noexcept {
@@ -1388,71 +1323,21 @@ inline bool rot_fwht_inplace(float* x, std::size_t dim) noexcept {
   for (std::size_t i = 0; i < dim; ++i) {
     if (!std::isfinite(x[i])) x[i] = 0.0f;
   }
-  const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(dim));
-  // Unrolled radix-4 stages len=1, 2
-  for (std::size_t i = 0; i < dim; i += 4u) {
-    const float x0 = x[i + 0], x1 = x[i + 1], x2 = x[i + 2], x3 = x[i + 3];
-    const float a0 = x0 + x1, a1 = x0 - x1;
-    const float a2 = x2 + x3, a3 = x2 - x3;
-    x[i + 0] = a0 + a2;
-    x[i + 1] = a1 + a3;
-    x[i + 2] = a0 - a2;
-    x[i + 3] = a1 - a3;
-  }
-  for (std::size_t len = 4u; len < dim; len <<= 1u) {
-    const std::size_t step = len << 1u;
-    const bool is_last = (step == dim);
-    for (std::size_t i = 0; i < dim; i += step) {
-      float* a = x + i;
-      float* b = a + len;
-      if (is_last) {
-        for (std::size_t j = 0; j < len; j += 4u) {
-          const float u0 = a[j + 0], v0 = b[j + 0];
-          const float u1 = a[j + 1], v1 = b[j + 1];
-          const float u2 = a[j + 2], v2 = b[j + 2];
-          const float u3 = a[j + 3], v3 = b[j + 3];
-          a[j + 0] = (u0 + v0) * inv_sqrt_d;
-          b[j + 0] = (u0 - v0) * inv_sqrt_d;
-          a[j + 1] = (u1 + v1) * inv_sqrt_d;
-          b[j + 1] = (u1 - v1) * inv_sqrt_d;
-          a[j + 2] = (u2 + v2) * inv_sqrt_d;
-          b[j + 2] = (u2 - v2) * inv_sqrt_d;
-          a[j + 3] = (u3 + v3) * inv_sqrt_d;
-          b[j + 3] = (u3 - v3) * inv_sqrt_d;
-        }
-      } else {
-        for (std::size_t j = 0; j < len; j += 4u) {
-          const float u0 = a[j + 0], v0 = b[j + 0];
-          const float u1 = a[j + 1], v1 = b[j + 1];
-          const float u2 = a[j + 2], v2 = b[j + 2];
-          const float u3 = a[j + 3], v3 = b[j + 3];
-          a[j + 0] = u0 + v0;
-          b[j + 0] = u0 - v0;
-          a[j + 1] = u1 + v1;
-          b[j + 1] = u1 - v1;
-          a[j + 2] = u2 + v2;
-          b[j + 2] = u2 - v2;
-          a[j + 3] = u3 + v3;
-          b[j + 3] = u3 - v3;
-        }
-      }
-    }
-  }
-  return true;
+  return fwht_inplace(x, static_cast<int>(dim));
 }
 
 inline void rot_forward_row(float* row, std::size_t dim, std::uint64_t seed) noexcept {
   for (std::size_t d = 0; d < dim; ++d) {
-    row[d] = std::isfinite(row[d]) ? (row[d] * rot_rademacher_sign(d, seed)) : 0.0f;
+    if (!std::isfinite(row[d])) row[d] = 0.0f;
   }
-  (void)rot_fwht_inplace(row, dim);
+  (void)rht_forward_inplace(row, static_cast<int>(dim), seed);
 }
 
 inline void rot_inverse_row(float* row, std::size_t dim, std::uint64_t seed) noexcept {
-  (void)rot_fwht_inplace(row, dim);
   for (std::size_t d = 0; d < dim; ++d) {
-    row[d] *= rot_rademacher_sign(d, seed);
+    if (!std::isfinite(row[d])) row[d] = 0.0f;
   }
+  (void)rht_inverse_inplace(row, static_cast<int>(dim), seed);
 }
 
 }  // namespace adaptive_softcap_detail
@@ -1567,8 +1452,13 @@ inline double compute_attention_kld(
     const float* ka = approx_keys + t * head_dim;
     for (std::size_t d = 0; d < head_dim; ++d) {
       const double qd = static_cast<double>(query[d]);
-      dr += qd * static_cast<double>(kr[d]);
-      da += qd * static_cast<double>(ka[d]);
+      const double krd = static_cast<double>(kr[d]);
+      const double kad = static_cast<double>(ka[d]);
+      if (!std::isfinite(qd) || !std::isfinite(krd) || !std::isfinite(kad)) {
+        return std::numeric_limits<double>::infinity();
+      }
+      dr += qd * krd;
+      da += qd * kad;
     }
     const double lr = static_cast<double>(apply_logit_softcap(static_cast<float>(dr) * inv_sqrt_d, softcap));
     const double la = static_cast<double>(apply_logit_softcap(static_cast<float>(da) * inv_sqrt_d, softcap));
@@ -1584,6 +1474,7 @@ inline double compute_attention_kld(
     sum_ref += z_ref[t];
     sum_app += z_app[t];
   }
+  if (!std::isfinite(sum_ref) || !std::isfinite(sum_app)) return std::numeric_limits<double>::infinity();
   if (sum_ref <= 0.0 || sum_app <= 0.0) return 0.0;
   double kld = 0.0;
   for (std::size_t t = 0; t < seq_len; ++t) {

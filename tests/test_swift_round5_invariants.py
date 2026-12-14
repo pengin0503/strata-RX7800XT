@@ -9,6 +9,7 @@ Verifies:
 """
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -23,6 +24,34 @@ if str(TOOLS_DIR) not in sys.path:
 import bench_swift_q4lite as bench  # noqa: E402
 import capture_swift_profile as capture  # noqa: E402
 import swift_vram_profile as vram  # noqa: E402
+
+
+
+def _engine_strata_env_names() -> set[str]:
+    names: set[str] = set()
+    pat = re.compile(r'"(STRATA_[A-Z0-9_]+)"')
+    src_dir = ENGINE_DIR / "src"
+    if src_dir.is_dir():
+        for root in (ENGINE_DIR / "include", src_dir):
+            if not root.is_dir():
+                continue
+            for path in root.rglob("*"):
+                if path.is_file() and path.suffix in {".hpp", ".h", ".cuh", ".inl", ".cpp", ".cu", ".c"}:
+                    names.update(pat.findall(path.read_text(encoding="utf-8", errors="replace")))
+        return names
+    # Sparse checkout fallback: read all quoted STRATA_* names from HEAD engine/include & engine/src
+    proc = subprocess.run(
+        ["git", "grep", "-hoE", '"STRATA_[A-Z0-9_]+"', "HEAD", "--", "engine/include", "engine/src"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    for line in proc.stdout.splitlines():
+        token = line.strip().strip('"')
+        if token.startswith("STRATA_"):
+            names.add(token)
+    return names
 
 
 class SwiftRound5Invariants(unittest.TestCase):
@@ -71,6 +100,9 @@ class SwiftRound5Invariants(unittest.TestCase):
         self.assertIn("clamp_bytes", header)
         self.assertIn("clamped_remaining_bytes", header)
         self.assertIn("line_offset", header)
+        self.assertIn("line_offset_capped", header)
+        self.assertIn("line_count_capped", header)
+        self.assertIn("cap_bytes_from_env", header)
         self.assertIn("next_line", header)
 
         # 0-SSD guards: STRATA_DRIVE_TEMP stripped by clean_env and unset in compute wrapper.
@@ -114,7 +146,7 @@ class SwiftRound5Invariants(unittest.TestCase):
         # KLD <= 0.006 gate must reject NaN (even after a valid 0.0 row!), Inf, negative, and > 0.006.
         self.assertEqual(bench.LIMIT, 0.006)
         self.assertEqual(bench.check_kld_gate([0.0, 0.006]), 0.006)
-        for bad_kls in ([], [0.0, float("nan")], [float("nan")], [0.0, float("inf")], [-0.0001], [0.006001]):
+        for bad_kls in ([], [False], [True], [0.0, float("nan")], [float("nan")], [0.0, float("inf")], [-0.0001], [0.006001]):
             with self.subTest(bad_kls=bad_kls):
                 with self.assertRaises(ValueError):
                     bench.check_kld_gate(bad_kls)
@@ -140,9 +172,9 @@ class SwiftRound5Invariants(unittest.TestCase):
         )
         self.assertGreater(len(swift_cpp_files), 0, "expected Swift C++ headers/sources")
 
-        # Catch both single-line `static const ... getenv(...)` and static const lambda wrappers.
-        single_line_pat = re.compile(r"\bstatic\s+const\b[^\n;]*\bgetenv\s*\(")
-        lambda_pat = re.compile(r"\bstatic\s+const\b[^;]{0,240}\bgetenv\s*\(", re.S)
+        # Catch static const/auto/bool/int getenv(...) and static lambda wrappers.
+        single_line_pat = re.compile(r"\bstatic\s+(?:const|auto|bool|int|unsigned|size_t)\b[^\n;]*\bgetenv\s*\(")
+        lambda_pat = re.compile(r"\bstatic\s+(?:const|auto)\b[^;]{0,240}\bgetenv\s*\(", re.S)
         offenders = []
         for path in swift_cpp_files:
             text = path.read_text(encoding="utf-8", errors="replace")
@@ -158,8 +190,23 @@ class SwiftRound5Invariants(unittest.TestCase):
         self.assertGreaterEqual(len(swift_py_files), 3)
         for path in swift_py_files:
             text = path.read_text(encoding="utf-8", errors="replace")
-            self.assertNotRegex(text, r"^[A-Z0-9_]+\s*=\s*os\.(?:getenv|environ\.get)\(",
+            self.assertNotRegex(text, r"^[A-Z0-9_]+\s*=\s*os\.(?:getenv\(|environ\.get\(|environ\[)",
                                 f"module-level cached getenv in {path.name}")
+
+
+
+    def test_bench_arms_env_vars_exist_in_cpp_engine(self):
+        engine_envs = _engine_strata_env_names()
+        self.assertGreater(len(engine_envs), 20, "expected C++ engine STRATA_* env names")
+        emitted: set[str] = set()
+        for arm in bench.ARMS:
+            for side_env in bench.arm_env(arm):
+                for key in side_env:
+                    if key.startswith("STRATA_"):
+                        emitted.add(key)
+        emitted.update({"STRATA_HIPBLASLT_TUNING", "STRATA_HIP_NIBBLE_LAYER", "STRATA_LOGITS_DUMP", "STRATA_DRIVE_TEMP"})
+        missing = sorted(emitted - engine_envs)
+        self.assertEqual(missing, [], f"bench_swift_q4lite.py emits STRATA_* env vars absent from C++ engine: {missing}")
 
 
 if __name__ == "__main__":

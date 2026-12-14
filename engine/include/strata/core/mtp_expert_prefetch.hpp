@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -44,9 +45,10 @@ inline std::size_t mtp_prefetch_traffic_cap_bytes_from_env() noexcept {
     if (val[0] == '-' || val[0] == '+' || std::isspace(static_cast<unsigned char>(val[0]))) {
         return 0u;
     }
+    errno = 0;
     char* end = nullptr;
     const unsigned long long base = std::strtoull(val, &end, 10);
-    if (end == val || base == 0ULL) return 0u;
+    if (errno == ERANGE || end == val || base == 0ULL) return 0u;
 
     unsigned long long mult = 1ULL;
     if (*end != '\0') {
@@ -156,9 +158,23 @@ struct MtpGovernorStats {
 
 class MtpPrefetchGovernor {
 public:
+    static constexpr std::size_t kFlatBitsetMaxEntries = 1u << 20;  // 1M (layer, expert) pairs = 128 KiB/bitset
+
     explicit MtpPrefetchGovernor(const MtpPrefetchConfig& cfg = MtpPrefetchConfig::from_env())
         : cfg_(cfg) {
         if (cfg_.max_queue_depth > 0) queue_.reserve(static_cast<std::size_t>(cfg_.max_queue_depth));
+        if (cfg_.n_layers > 0 && cfg_.n_experts > 0) {
+            const std::size_t nl = static_cast<std::size_t>(cfg_.n_layers);
+            const std::size_t ne = static_cast<std::size_t>(cfg_.n_experts);
+            if (nl <= kFlatBitsetMaxEntries / ne) {
+                flat_total_ = nl * ne;
+                const std::size_t words = (flat_total_ + 63u) >> 6;
+                hot_bits_.assign(words, 0ULL);
+                inflight_bits_.assign(words, 0ULL);
+                batch_gen_marks_.assign(flat_total_, 0u);
+                use_flat_ = true;
+            }
+        }
     }
 
     const MtpPrefetchConfig& config() const noexcept { return cfg_; }
@@ -168,6 +184,13 @@ public:
 
     void set_hot_resident(int layer_id, int expert_id, bool is_hot = true) {
         if (!is_valid_expert(layer_id, expert_id)) return;
+        if (use_flat_) {
+            const std::size_t idx = flat_index(layer_id, expert_id);
+            const std::uint64_t mask = 1ULL << (idx & 63u);
+            if (is_hot) hot_bits_[idx >> 6] |= mask;
+            else hot_bits_[idx >> 6] &= ~mask;
+            return;
+        }
         const std::uint64_t key = make_key(layer_id, expert_id);
         if (is_hot) {
             hot_resident_.insert(key);
@@ -181,13 +204,21 @@ public:
     }
 
     bool is_hot_resident(int layer_id, int expert_id) const noexcept {
-        return is_valid_expert(layer_id, expert_id) &&
-               hot_resident_.find(make_key(layer_id, expert_id)) != hot_resident_.end();
+        if (!is_valid_expert(layer_id, expert_id)) return false;
+        if (use_flat_) {
+            const std::size_t idx = flat_index(layer_id, expert_id);
+            return ((hot_bits_[idx >> 6] >> (idx & 63u)) & 1ULL) != 0ULL;
+        }
+        return hot_resident_.find(make_key(layer_id, expert_id)) != hot_resident_.end();
     }
 
     bool is_prefetched(int layer_id, int expert_id) const noexcept {
-        return is_valid_expert(layer_id, expert_id) &&
-               inflight_keys_.find(make_key(layer_id, expert_id)) != inflight_keys_.end();
+        if (!is_valid_expert(layer_id, expert_id)) return false;
+        if (use_flat_) {
+            const std::size_t idx = flat_index(layer_id, expert_id);
+            return ((inflight_bits_[idx >> 6] >> (idx & 63u)) & 1ULL) != 0ULL;
+        }
+        return inflight_keys_.find(make_key(layer_id, expert_id)) != inflight_keys_.end();
     }
 
     std::size_t queue_depth() const noexcept { return queue_.size(); }
@@ -200,10 +231,18 @@ public:
     }
 
     void record_prefetch_outcome(int layer_id, int expert_id, bool used, std::size_t bytes = 0) noexcept {
-        (void) layer_id;
-        (void) expert_id;
         if (used) return;
-        const std::uint64_t b = static_cast<std::uint64_t>(bytes > 0 ? bytes : cfg_.expert_blob_bytes);
+        std::size_t actual_bytes = bytes;
+        if (actual_bytes == 0u) {
+            for (const auto& intent : queue_) {
+                if (intent.layer_id == layer_id && intent.expert_id == expert_id) {
+                    actual_bytes = intent.bytes;
+                    break;
+                }
+            }
+            if (actual_bytes == 0u) actual_bytes = cfg_.expert_blob_bytes;
+        }
+        const std::uint64_t b = static_cast<std::uint64_t>(actual_bytes);
         stats_.round_wasted_bytes += b;
         stats_.total_wasted_bytes += b;
     }
@@ -222,38 +261,47 @@ public:
         const std::size_t wasted_cap =
             (cfg_.max_wasted_bytes_per_round > 0) ? cfg_.max_wasted_bytes_per_round : env_cap;
 
-        auto pred_utility = [&](const ExpertPrediction& p) noexcept -> double {
-            const double conf = std::isfinite(p.confidence) ? std::clamp(p.confidence, 0.0, 1.0) : 0.0;
-            if (!use_learned || !std::isfinite(p.miss_latency_us) || p.miss_latency_us <= 0.0) {
-                return conf;
+        scratch_scored_.clear();
+        scratch_scored_.reserve(predictions.size());
+        for (std::size_t i = 0; i < predictions.size(); ++i) {
+            const auto& p = predictions[i];
+            const bool fin_conf = std::isfinite(p.confidence);
+            const double clamped_conf = fin_conf ? std::clamp(p.confidence, 0.0, 1.0) : -1.0;
+            double util = fin_conf ? clamped_conf : -1.0;
+            if (use_learned && fin_conf && std::isfinite(p.miss_latency_us) && p.miss_latency_us > 0.0) {
+                const std::size_t b = (p.expert_bytes > 0) ? p.expert_bytes : cfg_.expert_blob_bytes;
+                if (b > 0u) {
+                    const double u = (clamped_conf * p.miss_latency_us) / static_cast<double>(b);
+                    if (std::isfinite(u)) util = u;
+                }
             }
-            const std::size_t b = (p.expert_bytes > 0) ? p.expert_bytes : cfg_.expert_blob_bytes;
-            if (b == 0u) return conf;
-            const double u = (conf * p.miss_latency_us) / static_cast<double>(b);
-            return std::isfinite(u) ? u : conf;
-        };
+            scratch_scored_.push_back(ScoredPred{i, util, clamped_conf});
+        }
 
-        scratch_preds_.assign(predictions.begin(), predictions.end());
-        std::stable_sort(scratch_preds_.begin(), scratch_preds_.end(),
-                         [&](const ExpertPrediction& a, const ExpertPrediction& b) {
+        std::stable_sort(scratch_scored_.begin(), scratch_scored_.end(),
+                         [&](const ScoredPred& sa, const ScoredPred& sb) noexcept {
+                             const auto& a = predictions[sa.idx];
+                             const auto& b = predictions[sb.idx];
                              if (a.horizon_step != b.horizon_step) return a.horizon_step < b.horizon_step;
-                             if (use_learned) {
-                                 const double ua = pred_utility(a);
-                                 const double ub = pred_utility(b);
-                                 if (ua != ub) return ua > ub;
-                             }
-                             const double ca = std::isfinite(a.confidence) ? a.confidence : -1.0;
-                             const double cb = std::isfinite(b.confidence) ? b.confidence : -1.0;
-                             if (ca != cb) return ca > cb;
+                             if (use_learned && sa.utility != sb.utility) return sa.utility > sb.utility;
+                             if (sa.clamped_conf != sb.clamped_conf) return sa.clamped_conf > sb.clamped_conf;
                              if (a.layer_id != b.layer_id) return a.layer_id < b.layer_id;
                              return a.expert_id < b.expert_id;
                          });
 
-        batch_seen_.clear();
+        if (use_flat_) {
+            if (++batch_gen_ == 0u) {
+                std::fill(batch_gen_marks_.begin(), batch_gen_marks_.end(), 0u);
+                batch_gen_ = 1u;
+            }
+        } else {
+            batch_seen_.clear();
+        }
         const std::size_t max_depth = static_cast<std::size_t>(cfg_.max_queue_depth);
-        scheduled.reserve(std::min(scratch_preds_.size(), max_depth));
+        scheduled.reserve(std::min(scratch_scored_.size(), max_depth));
 
-        for (const auto& pred : scratch_preds_) {
+        for (const auto& sp : scratch_scored_) {
+            const auto& pred = predictions[sp.idx];
             if (!is_valid_expert(pred.layer_id, pred.expert_id) ||
                 pred.horizon_step < 1 || pred.horizon_step > cfg_.lookahead_horizon ||
                 !std::isfinite(pred.confidence)) {
@@ -268,15 +316,32 @@ public:
                 ++stats_.filtered_low_confidence;
                 continue;
             }
-            const std::uint64_t key = make_key(pred.layer_id, pred.expert_id);
-            if (hot_resident_.find(key) != hot_resident_.end()) {
-                ++stats_.filtered_resident_hot;
-                continue;
+
+            if (use_flat_) {
+                const std::size_t idx = flat_index(pred.layer_id, pred.expert_id);
+                const std::size_t word = idx >> 6;
+                const std::uint64_t mask = 1ULL << (idx & 63u);
+                if ((hot_bits_[word] & mask) != 0ULL) {
+                    ++stats_.filtered_resident_hot;
+                    continue;
+                }
+                if ((inflight_bits_[word] & mask) != 0ULL || batch_gen_marks_[idx] == batch_gen_) {
+                    ++stats_.filtered_duplicate;
+                    continue;
+                }
+                batch_gen_marks_[idx] = batch_gen_;
+            } else {
+                const std::uint64_t key = make_key(pred.layer_id, pred.expert_id);
+                if (hot_resident_.find(key) != hot_resident_.end()) {
+                    ++stats_.filtered_resident_hot;
+                    continue;
+                }
+                if (inflight_keys_.find(key) != inflight_keys_.end() || !batch_seen_.insert(key).second) {
+                    ++stats_.filtered_duplicate;
+                    continue;
+                }
             }
-            if (inflight_keys_.find(key) != inflight_keys_.end() || !batch_seen_.insert(key).second) {
-                ++stats_.filtered_duplicate;
-                continue;
-            }
+
             if (queue_.size() >= max_depth) {
                 ++stats_.filtered_queue_full;
                 continue;
@@ -290,9 +355,12 @@ public:
 
             if (wasted_cap > 0u) {
                 const std::uint64_t cap_u64 = static_cast<std::uint64_t>(wasted_cap);
-                if (stats_.round_wasted_bytes >= cap_u64 ||
-                    round_pending_expected_waste_ > cap_u64 - stats_.round_wasted_bytes ||
-                    expected_waste > cap_u64 - stats_.round_wasted_bytes - round_pending_expected_waste_) {
+                const std::uint64_t rem_waste =
+                    (stats_.round_wasted_bytes < cap_u64) ? (cap_u64 - stats_.round_wasted_bytes) : 0ULL;
+                if (rem_waste == 0ULL ||
+                    static_cast<std::uint64_t>(blob_bytes) > rem_waste ||
+                    round_pending_expected_waste_ > rem_waste ||
+                    expected_waste > rem_waste - round_pending_expected_waste_) {
                     ++stats_.filtered_traffic_cap;
                     continue;
                 }
@@ -310,7 +378,12 @@ public:
                 pred.layer_id, pred.expert_id, pred.confidence,
                 pred.horizon_step, blob_bytes, next_seq_id_++};
             queue_.push_back(intent);
-            inflight_keys_.insert(key);
+            if (use_flat_) {
+                const std::size_t idx = flat_index(pred.layer_id, pred.expert_id);
+                inflight_bits_[idx >> 6] |= (1ULL << (idx & 63u));
+            } else {
+                inflight_keys_.insert(make_key(pred.layer_id, pred.expert_id));
+            }
             scheduled.push_back(intent);
             ++stats_.intents_scheduled;
             stats_.round_prefetch_bytes += static_cast<std::uint64_t>(blob_bytes);
@@ -339,7 +412,12 @@ public:
                 } else {
                     round_pending_expected_waste_ = 0;
                 }
-                inflight_keys_.erase(make_key(queue_[i].layer_id, queue_[i].expert_id));
+                if (use_flat_) {
+                    const std::size_t idx = flat_index(queue_[i].layer_id, queue_[i].expert_id);
+                    inflight_bits_[idx >> 6] &= ~(1ULL << (idx & 63u));
+                } else {
+                    inflight_keys_.erase(make_key(queue_[i].layer_id, queue_[i].expert_id));
+                }
                 ++retired;
             } else {
                 if (write_idx != i) queue_[write_idx] = queue_[i];
@@ -352,8 +430,15 @@ public:
     }
 
     void clear_queue() noexcept {
+        if (use_flat_) {
+            for (const auto& intent : queue_) {
+                const std::size_t idx = flat_index(intent.layer_id, intent.expert_id);
+                inflight_bits_[idx >> 6] &= ~(1ULL << (idx & 63u));
+            }
+        } else {
+            inflight_keys_.clear();
+        }
         queue_.clear();
-        inflight_keys_.clear();
         round_pending_expected_waste_ = 0;
     }
 
@@ -363,9 +448,20 @@ public:
     }
 
 private:
+    struct ScoredPred {
+        std::size_t idx;
+        double utility;
+        double clamped_conf;
+    };
+
     static std::uint64_t make_key(int layer_id, int expert_id) noexcept {
         return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(layer_id)) << 32) |
                static_cast<std::uint64_t>(static_cast<std::uint32_t>(expert_id));
+    }
+
+    std::size_t flat_index(int layer_id, int expert_id) const noexcept {
+        return static_cast<std::size_t>(layer_id) * static_cast<std::size_t>(cfg_.n_experts) +
+               static_cast<std::size_t>(expert_id);
     }
 
     bool is_valid_expert(int layer_id, int expert_id) const noexcept {
@@ -374,10 +470,16 @@ private:
     }
 
     MtpPrefetchConfig cfg_;
+    bool use_flat_ = false;
+    std::size_t flat_total_ = 0;
+    std::vector<std::uint64_t> hot_bits_;
+    std::vector<std::uint64_t> inflight_bits_;
+    std::vector<std::uint32_t> batch_gen_marks_;
+    std::uint32_t batch_gen_ = 0;
     std::unordered_set<std::uint64_t> hot_resident_;
     std::unordered_set<std::uint64_t> inflight_keys_;
     std::unordered_set<std::uint64_t> batch_seen_;
-    std::vector<ExpertPrediction> scratch_preds_;
+    std::vector<ScoredPred> scratch_scored_;
     std::vector<PrefetchIntent> queue_;
     MtpGovernorStats stats_;
     std::uint64_t round_pending_expected_waste_ = 0;

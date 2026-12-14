@@ -22,6 +22,7 @@
 //   3. The DEQUANTIZED value is `q * d16`, the fp16 scale, not `q * d32`.  The block stores fp16 and that is
 //      what a reader multiplies by.
 #include "strata/kernels/quantize_act.hpp"
+#include "strata/common/rdna3_wave32_primitives.hpp"
 #include "strata/kernels/quantize_act_dev.cuh"
 #include "strata/kernels/swiglu.cuh"
 #include "strata/kernels/bf16_bits.hpp"
@@ -39,7 +40,11 @@ namespace strata::kernels {
 namespace {
 
 constexpr int QK8_0 = 32;
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+constexpr unsigned long long kWarpFullMask = 0xFFFFFFFFull;
+#else
 constexpr unsigned kWarpFullMask = 0xFFFFFFFFu;
+#endif
 
 #if defined(__gfx1101__) || defined(__HIP_PLATFORM_AMD__)
 #define STRATA_QA_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
@@ -67,31 +72,22 @@ constexpr unsigned kWarpFullMask = 0xFFFFFFFFu;
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "quantize_act RDNA3/RDNA4 path requires Wave32");
 #endif
 
-inline bool qa_env_disabled(const char* v) {
-    if (!v || v[0] == '\0') return false;
-    if (v[0] == '0' && v[1] == '\0') return true;
-    if ((v[0] == 'f' || v[0] == 'F') && (v[1] == 'a' || v[1] == 'A') &&
-        (v[2] == 'l' || v[2] == 'L') && (v[3] == 's' || v[3] == 'S') &&
-        (v[4] == 'e' || v[4] == 'E') && v[5] == '\0') return true;
-    if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F') &&
-        (v[2] == 'f' || v[2] == 'F') && v[3] == '\0') return true;
-    return false;
-}
-
-inline bool qa_env_enabled(const char* v) {
-    if (!v || v[0] == '\0' || qa_env_disabled(v)) return false;
-    if (v[0] == '1' && v[1] == '\0') return true;
-    if ((v[0] == 't' || v[0] == 'T') && (v[1] == 'r' || v[1] == 'R') &&
-        (v[2] == 'u' || v[2] == 'U') && (v[3] == 'e' || v[3] == 'E') && v[4] == '\0') return true;
-    if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'n' || v[1] == 'N') && v[2] == '\0') return true;
-    return false;
-}
-
 inline bool qa_env_flag(const char* name, bool default_val = false) {
-    const char* v = std::getenv(name);
-    if (!v || v[0] == '\0') return default_val;
-    if (qa_env_disabled(v)) return false;
-    return qa_env_enabled(v);
+    const int state = strata::common::detail::env_flag_tristate(name);
+    return state >= 0 ? (state == 1) : default_val;
+}
+
+__device__ __forceinline__ void qa_lds_barrier() {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // WGP-safe lgkmcnt(0) only
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
 }
 
 template <int O>
@@ -137,7 +133,6 @@ __device__ __forceinline__ float wave32_max_sub8(float v) {
 // inf, and this file's fixture is O(1) throughout, so it passed.  A numpy-generated oracle caught it on its
 // first run.  Three copies of a converter whose failure mode is silent wrong bits was two copies too many.
 
-
 #if STRATA_QA_WARP_Q8_0
 // HIP Wave32: coalesced 128-byte lane-parallel Q8_0 quantization (in-register DPP on RDNA3/RDNA4, shuffle fallback otherwise).
 __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) quantize_q8_0_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,
@@ -149,11 +144,7 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) quantize_q8_0_kernel(const float
     uint8_t* out = blocks + b * 34;
     const float amax = wave32_max(fmaxf(0.0f, fabsf(xi)));
     if (amax == 0.0f) {
-        if (lane == 0) {
-            const uint16_t zb = f16_from_f32(0.0f);
-            out[0] = (uint8_t) (zb & 0xFF);
-            out[1] = (uint8_t) (zb >> 8);
-        }
+        if (lane == 0) { out[0] = 0; out[1] = 0; }
         out[2 + lane] = 0;
         return;
     }
@@ -173,19 +164,17 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) quantize_q8_0_kernel(const float
 __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) quantize_q8_0_vec4_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,
                                           long long n_blocks) {
     const long long tid = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (((tid & ~31LL) >> 3) >= n_blocks) return;  // warp-uniform exit for safe shuffle/DPP
     const long long b = tid >> 3;
     const int sub = (int) (tid & 7);
-    if (b >= n_blocks) return;
-    const float4 v = reinterpret_cast<const float4*>(x + b * QK8_0)[sub];
-    uint8_t* out = blocks + b * 34;
+    const bool active = b < n_blocks;
+    const float4 v = active ? reinterpret_cast<const float4*>(x + b * QK8_0)[sub] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     const float local_max = fmaxf(fmaxf(0.0f, fabsf(v.x)), fmaxf(fabsf(v.y), fmaxf(fabsf(v.z), fabsf(v.w))));
     const float amax = wave32_max_sub8(local_max);
+    if (!active) return;
+    uint8_t* out = blocks + b * 34;
     if (amax == 0.0f) {
-        if (sub == 0) {
-            const uint16_t zb = f16_from_f32(0.0f);
-            out[0] = (uint8_t) (zb & 0xFF);
-            out[1] = (uint8_t) (zb >> 8);
-        }
+        if (sub == 0) { out[0] = 0; out[1] = 0; }
         const uint32_t zero4 = 0u;
         __builtin_memcpy(out + 2 + sub * 4, &zero4, 4);
         return;
@@ -276,13 +265,15 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) quantize_q8_0_scaled_kernel(cons
 __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) quantize_q8_0_scaled_vec4_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,
                                                  float* __restrict__ scales, long long n_blocks) {
     const long long tid = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (((tid & ~31LL) >> 3) >= n_blocks) return;  // warp-uniform exit for safe shuffle/DPP
     const long long b = tid >> 3;
     const int sub = (int) (tid & 7);
-    if (b >= n_blocks) return;
-    const float4 v = reinterpret_cast<const float4*>(x + b * QK8_0)[sub];
-    uint8_t* out = blocks + b * 34;
+    const bool active = b < n_blocks;
+    const float4 v = active ? reinterpret_cast<const float4*>(x + b * QK8_0)[sub] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     const float local_max = fmaxf(fmaxf(0.0f, fabsf(v.x)), fmaxf(fabsf(v.y), fmaxf(fabsf(v.z), fabsf(v.w))));
     const float amax = wave32_max_sub8(local_max);
+    if (!active) return;
+    uint8_t* out = blocks + b * 34;
     const float s = amax > 0.f ? amax / 127.f : 0.f;
     const float inv = s > 0.f ? 1.f / s : 0.f;
     if (sub == 0) {
@@ -489,11 +480,7 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) swilu_quantize_q8_0_kernel(const
         out[2 + lane] = (uint8_t) (int8_t) q;
     } else {
         if (amax == 0.0f) {
-            if (lane == 0) {
-                const uint16_t zb = f16_from_f32(0.0f);
-                out[0] = (uint8_t) (zb & 0xFF);
-                out[1] = (uint8_t) (zb >> 8);
-            }
+            if (lane == 0) { out[0] = 0; out[1] = 0; }
             out[2 + lane] = 0;
             return;
         }
@@ -548,7 +535,7 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(64, 4) swilu_quantize_q8_K_kernel(const 
             p[warp][j] = v;
         }
     }
-    __syncthreads();  // WGP-safe LDS barrier (no early warp return before barrier)
+    qa_lds_barrier();  // WGP-safe LDS-only barrier (no early warp return before barrier)
     if (b < n_blocks && lane == 0) quantize_q8_K_block(p[warp], blocks + b * Q8K_BYTES);
 #else
     __shared__ float p[2][QK_K];                           // one row per warp (2 warps per block)
@@ -566,6 +553,13 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(64, 4) swilu_quantize_q8_K_kernel(const 
     __syncwarp();
     if (lane == 0) quantize_q8_K_block(p[warp], blocks + b * Q8K_BYTES);
 #endif
+}
+
+void require_multiple(const char* what, int64_t n, int mult) {
+    if (n % mult != 0) {
+        std::fprintf(stderr, "%s: n %lld is not a multiple of %d\n", what, (long long) n, mult);
+        std::exit(1);
+    }
 }
 
 void check_launch(const char* what, void* stream) {
@@ -598,6 +592,15 @@ void swilu_quantize_q8_0_launch(const float* gate, const float* up, float* gate_
     check_launch("swilu_quantize_q8_0", stream);
 }
 
+void swilu_quantize_q8_0_dispatch(const float* gate, const float* up, float* gate_out, int64_t n, int swilu_kind,
+                                  uint8_t* blocks, float* scales, void* stream) {
+    switch (swilu_kind) {
+        case 0: swilu_quantize_q8_0_launch<0>(gate, up, gate_out, n, blocks, scales, stream); break;
+        case 1: swilu_quantize_q8_0_launch<1>(gate, up, gate_out, n, blocks, scales, stream); break;
+        default: swilu_quantize_q8_0_launch<2>(gate, up, gate_out, n, blocks, scales, stream); break;
+    }
+}
+
 // ===================== every activation image of x in ONE pass =====================
 //
 // The layer start quantized `x` with two or three kernels (Q8_0, Q8_K, bf16) - three reads of the same
@@ -626,42 +629,25 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 2) quantize_images_kernel(const flo
 void swilu_quantize_q8_0(const float* gate, const float* up, float* gate_out, int64_t n, int swilu_kind,
                          uint8_t* blocks, void* stream) {
     if (n <= 0) return;
-    if (n % QK8_0 != 0) {
-        std::fprintf(stderr, "swilu_quantize_q8_0: n %lld is not a multiple of %d\n", (long long) n, QK8_0);
-        std::exit(1);
-    }
-    switch (swilu_kind) {
-        case 0: swilu_quantize_q8_0_launch<0>(gate, up, gate_out, n, blocks, nullptr, stream); break;
-        case 1: swilu_quantize_q8_0_launch<1>(gate, up, gate_out, n, blocks, nullptr, stream); break;
-        default: swilu_quantize_q8_0_launch<2>(gate, up, gate_out, n, blocks, nullptr, stream); break;
-    }
+    require_multiple("swilu_quantize_q8_0", n, QK8_0);
+    swilu_quantize_q8_0_dispatch(gate, up, gate_out, n, swilu_kind, blocks, nullptr, stream);
 }
 
 void swilu_quantize_q8_0_scaled(const float* gate, const float* up, float* gate_out, int64_t n, int swilu_kind,
                                 uint8_t* blocks, float* scales, void* stream) {
     if (n <= 0) return;
-    if (n % QK8_0 != 0) {
-        std::fprintf(stderr, "swilu_quantize_q8_0_scaled: n %lld is not a multiple of %d\n", (long long) n, QK8_0);
-        std::exit(1);
-    }
+    require_multiple("swilu_quantize_q8_0_scaled", n, QK8_0);
     if (scales == nullptr) {
         std::fprintf(stderr, "swilu_quantize_q8_0_scaled: scales is null\n");
         std::exit(1);
     }
-    switch (swilu_kind) {
-        case 0: swilu_quantize_q8_0_launch<0>(gate, up, gate_out, n, blocks, scales, stream); break;
-        case 1: swilu_quantize_q8_0_launch<1>(gate, up, gate_out, n, blocks, scales, stream); break;
-        default: swilu_quantize_q8_0_launch<2>(gate, up, gate_out, n, blocks, scales, stream); break;
-    }
+    swilu_quantize_q8_0_dispatch(gate, up, gate_out, n, swilu_kind, blocks, scales, stream);
 }
 
 void swilu_quantize_q8_K(const float* gate, const float* up, float* gate_out, int64_t n, int swilu_kind,
                          uint8_t* blocks, void* stream) {
     if (n <= 0) return;
-    if (n % QK_K != 0) {
-        std::fprintf(stderr, "swilu_quantize_q8_K: n %lld is not a multiple of %d\n", (long long) n, QK_K);
-        std::exit(1);
-    }
+    require_multiple("swilu_quantize_q8_K", n, QK_K);
     const long long nb = n / QK_K;
     const int threads = 64;                                  // 2 warps = 2 blocks of 256 pairs
     const unsigned grid = (unsigned) ((nb + 1) / 2);
@@ -675,10 +661,7 @@ void swilu_quantize_q8_K(const float* gate, const float* up, float* gate_out, in
 
 void quantize_q8_0(const float* x, uint8_t* blocks, int64_t n, void* stream) {
     if (n <= 0) return;
-    if (n % QK8_0 != 0) {
-        std::fprintf(stderr, "quantize_q8_0: n %lld is not a multiple of %d\n", (long long) n, QK8_0);
-        std::exit(1);
-    }
+    require_multiple("quantize_q8_0", n, QK8_0);
     const long long nb = n / QK8_0;
     const int threads = 128;
 #if STRATA_QA_WARP_Q8_0
@@ -701,10 +684,7 @@ void quantize_q8_0(const float* x, uint8_t* blocks, int64_t n, void* stream) {
 /// multiplier instead of the block's fp16 `d`.  `scales` must not be null.
 void quantize_q8_0_scaled(const float* x, uint8_t* blocks, float* scales, int64_t n, void* stream) {
     if (n <= 0) return;
-    if (n % QK8_0 != 0) {
-        std::fprintf(stderr, "quantize_q8_0_scaled: n %lld is not a multiple of %d\n", (long long) n, QK8_0);
-        std::exit(1);
-    }
+    require_multiple("quantize_q8_0_scaled", n, QK8_0);
     if (scales == nullptr) {
         std::fprintf(stderr, "quantize_q8_0_scaled: scales is null\n");
         std::exit(1);
@@ -728,10 +708,7 @@ void quantize_q8_0_scaled(const float* x, uint8_t* blocks, float* scales, int64_
 
 void dequant_q8_0(const uint8_t* blocks, float* x, int64_t n, void* stream) {
     if (n <= 0) return;
-    if (n % QK8_0 != 0) {
-        std::fprintf(stderr, "dequant_q8_0: n %lld is not a multiple of %d\n", (long long) n, QK8_0);
-        std::exit(1);
-    }
+    require_multiple("dequant_q8_0", n, QK8_0);
     const long long nb = n / QK8_0;
     const int threads = 128;
     const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
@@ -741,10 +718,7 @@ void dequant_q8_0(const uint8_t* blocks, float* x, int64_t n, void* stream) {
 
 void quantize_q8_K(const float* x, uint8_t* blocks, int64_t n, void* stream) {
     if (n <= 0) return;
-    if (n % QK_K != 0) {
-        std::fprintf(stderr, "quantize_q8_K: n %lld is not a multiple of %d\n", (long long) n, QK_K);
-        std::exit(1);
-    }
+    require_multiple("quantize_q8_K", n, QK_K);
     const long long nb = n / QK_K;
     if (STRATA_QA_WARP_Q8_0 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u &&
         (reinterpret_cast<uintptr_t>(blocks) & 3u) == 0u && qa_env_flag("STRATA_Q8K_WAVE32", true)) {
@@ -761,10 +735,7 @@ void quantize_q8_K(const float* x, uint8_t* blocks, int64_t n, void* stream) {
 
 void dequant_q8_K(const uint8_t* blocks, float* x, int64_t n, void* stream) {
     if (n <= 0) return;
-    if (n % QK_K != 0) {
-        std::fprintf(stderr, "dequant_q8_K: n %lld is not a multiple of %d\n", (long long) n, QK_K);
-        std::exit(1);
-    }
+    require_multiple("dequant_q8_K", n, QK_K);
     const long long nb = n / QK_K;
     const int threads = 64;
     const unsigned grid = (unsigned) ((nb + threads - 1) / threads);

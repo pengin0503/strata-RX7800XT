@@ -20,12 +20,9 @@ import math
 import os
 from pathlib import Path
 import random
-import re
-import shutil
 import socket
 import sqlite3
 import struct
-import subprocess
 import sys
 import tempfile
 import time
@@ -118,24 +115,45 @@ P0_REQUIRED_ENV_VALUES: dict[str, str] = {
     "PAL_DISABLE_SDMA": "1",
 }
 
-SWIFT_DISPLAY_CAP_MIB: int = 15360
-SWIFT_HEADLESS_CAP_MIB: int = 15872
-SWIFT_VALID_CAP_MIBS: tuple[int, int] = (SWIFT_DISPLAY_CAP_MIB, SWIFT_HEADLESS_CAP_MIB)
-SWIFT_MALL_SAFE_CAP_MIB: int = 52
-SWIFT_KLD_MAX: float = 0.006
-SWIFT_NEEDLE_REQUIRED: int = 3
+if __package__:
+    from .strata_rx7800xt_common_autotune import (
+        FORBIDDEN_UNSET_ENV_VARS as _COMMON_FORBIDDEN_UNSET,
+        InvariantViolationError as _CommonInvariantViolationError,
+        PRESENCE_ONLY_ENV_VARS as SWIFT_PRESENCE_ONLY_FLAGS,
+        SWIFT_DISPLAY_CAP_MIB,
+        SWIFT_HEADLESS_CAP_MIB,
+        SWIFT_KLD_MAX,
+        SWIFT_MALL_SAFE_CAP_MIB,
+        SWIFT_NEEDLE_REQUIRED,
+        SWIFT_VALID_CAP_MIBS,
+        _is_truthy_env as _is_truthy,
+        build_swift_q4lite_round6_candidates as _build_common_swift_candidates,
+        sanitize_swift_env as sanitize_swift_round6_env,
+        validate_swift_round6_env as _validate_common_swift_env,
+        validate_swift_round6_metrics as _validate_common_swift_metrics,
+    )
+else:
+    _TOOLS_DIR = str(Path(__file__).resolve().parent)
+    if _TOOLS_DIR not in sys.path:
+        sys.path.insert(0, _TOOLS_DIR)
+    from strata_rx7800xt_common_autotune import (  # noqa: E402
+        FORBIDDEN_UNSET_ENV_VARS as _COMMON_FORBIDDEN_UNSET,
+        InvariantViolationError as _CommonInvariantViolationError,
+        PRESENCE_ONLY_ENV_VARS as SWIFT_PRESENCE_ONLY_FLAGS,
+        SWIFT_DISPLAY_CAP_MIB,
+        SWIFT_HEADLESS_CAP_MIB,
+        SWIFT_KLD_MAX,
+        SWIFT_MALL_SAFE_CAP_MIB,
+        SWIFT_NEEDLE_REQUIRED,
+        SWIFT_VALID_CAP_MIBS,
+        _is_truthy_env as _is_truthy,
+        build_swift_q4lite_round6_candidates as _build_common_swift_candidates,
+        sanitize_swift_env as sanitize_swift_round6_env,
+        validate_swift_round6_env as _validate_common_swift_env,
+        validate_swift_round6_metrics as _validate_common_swift_metrics,
+    )
 
-SWIFT_PRESENCE_ONLY_FLAGS: frozenset[str] = frozenset({
-    "STRATA_RDNA_KQ_ALL",
-    "STRATA_KV_MAIN_OFF",
-    "STRATA_MOE_DECOUPLED_K1",
-    "STRATA_MOE_DECOUPLED_K2",
-})
-SWIFT_FORBIDDEN_UNSET_FLAGS: frozenset[str] = frozenset({
-    "GPU_MAX_HW_QUEUES",
-    "HSA_OVERRIDE_GFX_VERSION",
-    "STRATA_DRIVE_TEMP",
-})
+SWIFT_FORBIDDEN_UNSET_FLAGS: frozenset[str] = frozenset(_COMMON_FORBIDDEN_UNSET)
 
 
 class RebootRequiredError(RuntimeError):
@@ -170,68 +188,6 @@ def _default_state_dir() -> Path:
     if sys.platform == "win32":
         return Path("K:/Strata/state")
     return Path.home() / ".local" / "state" / "strata"
-
-
-def detect_gpu_topology(*, timeout_s: float = 5.0) -> dict[str, Any]:
-    """Detect RX 7800 XT (gfx1101, ROCm 10.2) + RTX 3060 (sm_86, CUDA) coexistence safely."""
-    rocm_archs: list[str] = []
-    cuda_gpus: list[dict[str, str]] = []
-    if shutil.which("rocminfo"):
-        try:
-            out = subprocess.run(["rocminfo"], capture_output=True, text=True,
-                                 encoding="utf-8", errors="replace", timeout=timeout_s).stdout
-            rocm_archs = sorted(set(re.findall(r"\bgfx[0-9a-f]{3,5}\b", out.lower())))
-        except (OSError, subprocess.SubprocessError):
-            pass
-    if not rocm_archs and sys.platform.startswith("linux"):
-        kfd_root = Path("/sys/class/kfd/kfd/topology/nodes")
-        if kfd_root.is_dir():
-            for prop in kfd_root.glob("*/properties"):
-                try:
-                    txt = prop.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    continue
-                m = re.search(r"^gfx_target_version\s+(\d+)", txt, re.MULTILINE)
-                if m:
-                    ver = int(m.group(1))
-                    if ver > 0:
-                        major, minor, step = ver // 10000, (ver // 100) % 100, ver % 100
-                        rocm_archs.append(f"gfx{major}{minor}{step:x}")
-            rocm_archs = sorted(set(rocm_archs))
-    if shutil.which("nvidia-smi"):
-        try:
-            nv_res = subprocess.run(
-                ["nvidia-smi", "--query-gpu=name,compute_cap,memory.total", "--format=csv,noheader"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout_s,
-            )
-            out = nv_res.stdout if nv_res.returncode == 0 else ""
-            for line in out.splitlines():
-                parts = [p.strip() for p in line.split(",")]
-                if len(parts) >= 2 and parts[0]:
-                    cap = parts[1].replace(".", "")
-                    cuda_gpus.append({
-                        "name": parts[0],
-                        "arch": f"sm_{cap}" if cap.isdigit() else parts[1],
-                        "memory": parts[2] if len(parts) >= 3 else "",
-                    })
-        except (OSError, subprocess.SubprocessError):
-            pass
-    has_gfx1101 = TARGET_GFX in rocm_archs
-    has_sm86 = any(g.get("arch") == "sm_86" for g in cuda_gpus)
-    return {
-        "platform": sys.platform,
-        "rocm_archs": rocm_archs,
-        "cuda_gpus": cuda_gpus,
-        "has_rocm_gfx1101": has_gfx1101,
-        "has_cuda_sm86": has_sm86,
-        "coexistence_mode": bool(rocm_archs and cuda_gpus),
-    }
-
-
-def _is_truthy(val: Any) -> bool:
-    if val is None:
-        return False
-    return str(val).strip().lower() not in ("", "0", "false", "off")
 
 
 def validate_runtime_flags(flags: Mapping[str, Any]) -> list[str]:
@@ -364,11 +320,17 @@ def validate_rx7800xt_invariants(metrics: Mapping[str, Any]) -> list[str]:
     if "gfx" in metrics and str(metrics["gfx"]).strip().lower() != TARGET_GFX:
         violations.append(f"gfx={metrics['gfx']!r} != {TARGET_GFX!r}")
 
-    def _chk_float(key: str, default: float) -> float:
-        val = float(metrics.get(key, default))
+    def _chk_float(key: str, default: float, *, allow_negative: bool = False) -> float:
+        raw = metrics.get(key, default)
+        if isinstance(raw, bool):
+            violations.append(f"{key}={raw!r} is boolean")
+            return default
+        val = float(raw)
         if not math.isfinite(val):
             violations.append(f"{key}={val!r} is non-finite")
             return default
+        if not allow_negative and val < 0.0:
+            violations.append(f"{key}={val!r} is negative")
         return val
 
     shared_vram = _chk_float("shared_vram_mib", 0.0)
@@ -388,10 +350,12 @@ def validate_rx7800xt_invariants(metrics: Mapping[str, Any]) -> list[str]:
     if ram_mib > RAM_CAP_MIB:
         violations.append(f"ram_mib={ram_mib:.2f} > {RAM_CAP_MIB:.1f} ({RAM_CAP_GIB:.2f} GiB)")
 
-    if int(metrics.get("pagefile_bytes", 0)) > 0 or _chk_float("pagefile_mib", 0.0) > 0.0:
-        violations.append("0-SSD breach: pagefile > 0")
-    if int(metrics.get("io_read_bytes", 0)) > 0 or _chk_float("io_read_mbps", 0.0) > 0.0:
-        violations.append("0-SSD breach: io_read > 0")
+    pf_bytes = metrics.get("pagefile_bytes", 0)
+    if isinstance(pf_bytes, bool) or int(pf_bytes) != 0 or _chk_float("pagefile_mib", 0.0) != 0.0:
+        violations.append("0-SSD breach: pagefile != 0")
+    io_bytes = metrics.get("io_read_bytes", 0)
+    if isinstance(io_bytes, bool) or int(io_bytes) != 0 or _chk_float("io_read_mbps", 0.0) != 0.0:
+        violations.append("0-SSD breach: io_read != 0")
 
     if "kld_baseline" in metrics:
         kb = str(metrics["kld_baseline"]).strip().lower()
@@ -510,33 +474,6 @@ def mark_hand_set(profile: Mapping[str, Any], *, lever: str, keys: Sequence[str]
     else:
         out.pop("hand_set", None)
     return out
-
-
-def merge_profile_overrides(
-    current: Mapping[str, Any],
-    proposed_overrides: Mapping[str, Any],
-    *,
-    profile_name: str = "active",
-    warn_keys: Sequence[str] = ("host", "port", "parallel"),
-) -> tuple[dict[str, Any], list[str]]:
-    saved = dict(current.get("overrides") or {})
-    want = dict(proposed_overrides)
-    keep = hand_set_keys(current)
-    warnings: list[str] = []
-    for key in keep:
-        if want.get(key) != saved[key] and key in warn_keys:
-            chose = f"{key}={want[key]}" if key in want else f"no {key} setting"
-            warnings.append(
-                f"Keeping your saved {key}={saved[key]} for profile {profile_name}: "
-                f"this launch would have used {chose}. "
-                f"To change it, run: strata profile set {profile_name} {key}=<value>"
-            )
-        want[key] = saved[key]
-    merged = {k: v for k, v in current.items() if k != "hand_set"}
-    merged["overrides"] = want
-    if keep:
-        merged["hand_set"] = keep
-    return merged, warnings
 
 
 def merge_lever_preserving_hand_set(
@@ -829,31 +766,42 @@ def solve_moe_pin_ranked(
     weights = list(layer_weights) if layer_weights is not None else [
         1.35 if i <= 2 else (0.90 if i % 4 == 3 else 1.00) for i in range(L)
     ]
-    indexed_layers = [
-        sorted(((eid, float(v) if math.isfinite(float(v)) else 0.0) for eid, v in enumerate(row)), key=lambda t: (-t[1], t[0]))
-        for row in expert_scores
-    ]
+    indexed_layers: list[list[tuple[int, float]]] = []
+    for i, row in enumerate(expert_scores):
+        w = weights[i]
+        layer_items: list[tuple[int, float]] = []
+        for eid, v in enumerate(row):
+            fv = float(v)
+            layer_items.append((eid, w * fv if math.isfinite(fv) else 0.0))
+        layer_items.sort(key=lambda t: (-t[1], t[0]))
+        indexed_layers.append(layer_items)
+
     cap_per = [min(len(r), max_per_layer if max_per_layer is not None else len(r)) for r in indexed_layers]
     slots = [min(min_per_layer, cap_per[i]) for i in range(L)]
     remaining = max(0, min(total_slots, sum(cap_per)) - sum(slots))
 
-    heap: list[tuple[float, int]] = []
-    for i in range(L):
-        if slots[i] < cap_per[i]:
-            heapq.heappush(heap, (-(weights[i] * indexed_layers[i][slots[i]][1]), i))
+    heap: list[tuple[float, int]] = [
+        (-indexed_layers[i][slots[i]][1], i)
+        for i in range(L)
+        if slots[i] < cap_per[i]
+    ]
+    heapq.heapify(heap)
 
     while remaining > 0 and heap:
-        _, i = heapq.heappop(heap)
-        slots[i] += 1
+        i = heap[0][1]
+        next_slot = slots[i] + 1
+        slots[i] = next_slot
         remaining -= 1
-        if slots[i] < cap_per[i]:
-            heapq.heappush(heap, (-(weights[i] * indexed_layers[i][slots[i]][1]), i))
+        if next_slot < cap_per[i]:
+            heapq.heapreplace(heap, (-indexed_layers[i][next_slot][1], i))
+        else:
+            heapq.heappop(heap)
 
-    total_val = sum(weights[i] * sum(v for _, v in indexed_layers[i][: slots[i]]) for i in range(L))
+    total_val = sum(sum(wv for _, wv in indexed_layers[i][: slots[i]]) for i in range(L))
     ranked: list[tuple[int, int, float]] = [
-        (i, eid, weights[i] * val)
+        (i, eid, wv)
         for i, row in enumerate(indexed_layers)
-        for eid, val in row
+        for eid, wv in row
     ]
     ranked.sort(key=lambda t: (-t[2], t[0], t[1]))
     return slots, total_val, ranked
@@ -903,6 +851,7 @@ def run_tuning_session(
             pjson = json.dumps(cand, sort_keys=True)
             if pjson in already:
                 continue
+            already.add(pjson)
             guard_violations = validate_runtime_flags(cand)
             if "mtp_sidecar" in cand or "mtp_sidecar_sha256" in cand:
                 guard_violations.extend(
@@ -1026,66 +975,13 @@ def evaluate_bisect_health(*, sdma_mbs: float, t_mem_c: float, whea_errors: int,
 
 
 
-def sanitize_swift_round6_env(flags: Mapping[str, Any]) -> dict[str, str]:
-    """Strip forbidden unset flags, omit disabled presence-only flags, and enforce HC_Q8=0/KV_FP8=0."""
-    cleaned: dict[str, str] = {}
-    for k in sorted(flags.keys()):
-        v = flags[k]
-        if k in SWIFT_FORBIDDEN_UNSET_FLAGS or v is None:
-            continue
-        sv = str(v).strip()
-        if k in SWIFT_PRESENCE_ONLY_FLAGS:
-            if not _is_truthy(sv):
-                continue
-            cleaned[k] = "1"
-            continue
-        cleaned[k] = sv
-    cleaned["STRATA_HC_Q8"] = "0"
-    cleaned["STRATA_KV_FP8"] = "0"
-    return cleaned
-
-
 def validate_swift_round6_flags(
     flags: Mapping[str, Any],
     *,
     cap_mib: int = SWIFT_DISPLAY_CAP_MIB,
 ) -> list[str]:
     """Validate Swift Q4Lite Round-5 + Round-6 dynamic env switches and safety invariants."""
-    violations: list[str] = []
-    if isinstance(cap_mib, bool) or cap_mib not in SWIFT_VALID_CAP_MIBS:
-        violations.append(f"invalid_cap_mib={cap_mib!r} (expected {SWIFT_VALID_CAP_MIBS})")
-
-    for key in sorted(SWIFT_FORBIDDEN_UNSET_FLAGS):
-        val = flags.get(key)
-        if val is not None and str(val).strip() != "":
-            violations.append(f"{key}={val!r} must remain unset")
-
-    if str(flags.get("STRATA_HC_Q8", "0")).strip() != "0":
-        violations.append(f"STRATA_HC_Q8={flags.get('STRATA_HC_Q8')!r} must be '0'")
-    if str(flags.get("STRATA_KV_FP8", "0")).strip() != "0":
-        violations.append(f"STRATA_KV_FP8={flags.get('STRATA_KV_FP8')!r} must be '0'")
-
-    if "STRATA_HIP_SAFE_CAP_MIB" in flags:
-        try:
-            env_cap = int(str(flags["STRATA_HIP_SAFE_CAP_MIB"]))
-            if env_cap not in SWIFT_VALID_CAP_MIBS or (cap_mib in SWIFT_VALID_CAP_MIBS and env_cap > cap_mib):
-                violations.append(f"STRATA_HIP_SAFE_CAP_MIB={env_cap} violates cap_mib={cap_mib}")
-        except ValueError:
-            violations.append(f"invalid STRATA_HIP_SAFE_CAP_MIB={flags['STRATA_HIP_SAFE_CAP_MIB']!r}")
-
-    for po_key in sorted(SWIFT_PRESENCE_ONLY_FLAGS):
-        if po_key in flags and not _is_truthy(flags[po_key]):
-            violations.append(f"{po_key}={flags[po_key]!r} is presence-only and must be unset when disabled")
-
-    if "STRATA_L2_PF_MIB" in flags:
-        try:
-            pf_mib = int(str(flags["STRATA_L2_PF_MIB"]))
-            if pf_mib < 0 or pf_mib > SWIFT_MALL_SAFE_CAP_MIB:
-                violations.append(f"STRATA_L2_PF_MIB={pf_mib} exceeds safe MALL cap {SWIFT_MALL_SAFE_CAP_MIB} MiB")
-        except ValueError:
-            violations.append(f"invalid STRATA_L2_PF_MIB={flags['STRATA_L2_PF_MIB']!r}")
-
-    return violations
+    return _validate_common_swift_env(flags, cap_mib=cap_mib)
 
 
 def validate_swift_round6_metrics(
@@ -1094,49 +990,7 @@ def validate_swift_round6_metrics(
     cap_mib: int = SWIFT_DISPLAY_CAP_MIB,
 ) -> list[str]:
     """Validate Swift Q4Lite Round-6 hard quality/memory acceptance gates (KLD<=0.006, Needle 3/3, 0-SSD, <=52 MiB MALL)."""
-    violations: list[str] = []
-    if isinstance(cap_mib, bool) or cap_mib not in SWIFT_VALID_CAP_MIBS:
-        violations.append(f"invalid_cap_mib={cap_mib!r}")
-
-    for key, val in sorted(metrics.items()):
-        if isinstance(val, bool):
-            continue
-        if isinstance(val, (int, float)) and not math.isfinite(float(val)):
-            violations.append(f"{key}={val!r} is non-finite")
-
-    raw_kld = metrics.get("kld_mean", metrics.get("kld"))
-    if isinstance(raw_kld, bool) or not isinstance(raw_kld, (int, float)):
-        violations.append(f"kld={raw_kld!r} missing or invalid")
-    else:
-        kld_val = float(raw_kld)
-        if not math.isfinite(kld_val) or kld_val < 0.0 or kld_val > SWIFT_KLD_MAX:
-            violations.append(f"kld={kld_val!r} violates [0.0, {SWIFT_KLD_MAX}]")
-
-    n_pass = metrics.get("needle_passed")
-    n_tot = metrics.get("needle_total")
-    if (
-        isinstance(n_pass, bool) or isinstance(n_tot, bool)
-        or not isinstance(n_pass, int) or not isinstance(n_tot, int)
-        or n_pass != SWIFT_NEEDLE_REQUIRED or n_tot != SWIFT_NEEDLE_REQUIRED
-    ):
-        violations.append(f"needle={n_pass}/{n_tot} != {SWIFT_NEEDLE_REQUIRED}/{SWIFT_NEEDLE_REQUIRED}")
-
-    swap_kib = metrics.get("swap_used_kib", 0)
-    swap_gib = metrics.get("swap_used_gib", 0.0)
-    if isinstance(swap_kib, bool) or not isinstance(swap_kib, (int, float)) or not math.isfinite(float(swap_kib)) or float(swap_kib) != 0.0:
-        violations.append(f"swap_used_kib={swap_kib!r} != 0 (0-SSD breach)")
-    if isinstance(swap_gib, bool) or not isinstance(swap_gib, (int, float)) or not math.isfinite(float(swap_gib)) or float(swap_gib) != 0.0:
-        violations.append(f"swap_used_gib={swap_gib!r} != 0.0 (0-SSD breach)")
-
-    mall_mib = metrics.get("mall_mib", 0.0)
-    if isinstance(mall_mib, bool) or not isinstance(mall_mib, (int, float)) or not math.isfinite(float(mall_mib)) or not (0.0 <= float(mall_mib) <= SWIFT_MALL_SAFE_CAP_MIB):
-        violations.append(f"mall_mib={mall_mib!r} exceeds {SWIFT_MALL_SAFE_CAP_MIB}")
-
-    vram_mib = metrics.get("vram_mib", 0.0)
-    if isinstance(vram_mib, bool) or not isinstance(vram_mib, (int, float)) or not math.isfinite(float(vram_mib)) or float(vram_mib) < 0.0 or (cap_mib in SWIFT_VALID_CAP_MIBS and float(vram_mib) > float(cap_mib)):
-        violations.append(f"vram_mib={vram_mib!r} exceeds cap_mib={cap_mib}")
-
-    return violations
+    return _validate_common_swift_metrics(metrics, cap_mib=cap_mib)
 
 
 def generate_swift_round6_candidates(
@@ -1146,91 +1000,26 @@ def generate_swift_round6_candidates(
     include_presence_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Generate deterministic Swift Q4Lite Round-5 + Round-6 candidate env configs."""
-    if isinstance(cap_mib, bool) or cap_mib not in SWIFT_VALID_CAP_MIBS:
-        raise GuardrailViolationError(f"cap_mib must be in {SWIFT_VALID_CAP_MIBS}, got {cap_mib!r}")
-    if isinstance(mall_mib, bool) or not isinstance(mall_mib, int) or not (0 <= mall_mib <= SWIFT_MALL_SAFE_CAP_MIB):
-        raise GuardrailViolationError(f"mall_mib must be an int in [0, {SWIFT_MALL_SAFE_CAP_MIB}], got {mall_mib!r}")
-
-    base: dict[str, Any] = {
-        "HIP_VISIBLE_DEVICES": "0",
-        "STRATA_HIP_SAFE_CAP_MIB": str(cap_mib),
-        "STRATA_HC_Q8": "0",
-        "STRATA_KV_FP8": "0",
-        "STRATA_NATIVE_ROUTER_256": "1",
-        "STRATA_HIP_GRAPH": "1",
-        "STRATA_L2_PF": "2",
-        "STRATA_L2_PF_MIB": str(mall_mib),
-        "STRATA_SWIFT_MALL_COLD": "1",
-        "STRATA_MTP_Q4_PACKED": "1",
-        "STRATA_KV_HOT_RECENT": "8192",
-        "STRATA_KV_HOT_SINK": "16",
-    }
-
-    arms: list[tuple[str, dict[str, str]]] = [
-        (
-            "swift_r6_baseline",
-            {
-                "STRATA_SWIFT_HIP_GRAPH_SHAPE_CACHE": "0",
-                "STRATA_SWIFT_LM_HEAD_NT_STREAM": "0",
-                "STRATA_SWIFT_DYNAMIC_SPEC_DEPTH": "0",
-                "STRATA_SWIFT_TREE_SPEC": "0",
-                "STRATA_SWIFT_RYZEN9700X_POOL_SPIN": "0",
-                "STRATA_SWIFT_LEARNED_EXPERT_PLACEMENT": "0",
-                "STRATA_SWIFT_PLE_PREDICTIVE_PREFETCH": "0",
-                "STRATA_SWIFT_DYNAMIC_KV_DEMOTION": "0",
-                "STRATA_SWIFT_KV_ROTATED_Q4": "0",
-            },
-        ),
-        (
-            "swift_r6_graph_lmhead_spin",
-            {
-                "STRATA_SWIFT_HIP_GRAPH_SHAPE_CACHE": "1",
-                "STRATA_SWIFT_LM_HEAD_NT_STREAM": "1",
-                "STRATA_SWIFT_DYNAMIC_SPEC_DEPTH": "1",
-                "STRATA_SWIFT_TREE_SPEC": "0",
-                "STRATA_SWIFT_RYZEN9700X_POOL_SPIN": "1",
-                "STRATA_SWIFT_LEARNED_EXPERT_PLACEMENT": "1",
-                "STRATA_SWIFT_PLE_PREDICTIVE_PREFETCH": "1",
-                "STRATA_SWIFT_DYNAMIC_KV_DEMOTION": "0",
-                "STRATA_SWIFT_KV_ROTATED_Q4": "0",
-            },
-        ),
-        (
-            "swift_r6_tree_spec_kv_rotq4",
-            {
-                "STRATA_SWIFT_HIP_GRAPH_SHAPE_CACHE": "1",
-                "STRATA_SWIFT_LM_HEAD_NT_STREAM": "1",
-                "STRATA_SWIFT_DYNAMIC_SPEC_DEPTH": "1",
-                "STRATA_SWIFT_TREE_SPEC": "1",
-                "STRATA_SWIFT_TREE_SPEC_WIDTH": "2",
-                "STRATA_SWIFT_RYZEN9700X_POOL_SPIN": "1",
-                "STRATA_SWIFT_LEARNED_EXPERT_PLACEMENT": "1",
-                "STRATA_SWIFT_PLE_PREDICTIVE_PREFETCH": "1",
-                "STRATA_SWIFT_DYNAMIC_KV_DEMOTION": "1",
-                "STRATA_SWIFT_KV_ROTATED_Q4": "1",
-            },
-        ),
-    ]
-    if include_presence_only:
-        arms.append((
-            "swift_r6_presence_optin",
-            {
-                "STRATA_SWIFT_HIP_GRAPH_SHAPE_CACHE": "1",
-                "STRATA_SWIFT_LM_HEAD_NT_STREAM": "1",
-                "STRATA_RDNA_Q6K": "1",
-                "STRATA_RDNA_KQ_ALL": "1",
-            },
-        ))
-
+    try:
+        candidates = _build_common_swift_candidates(
+            cap_mib=cap_mib,
+            mall_mib=mall_mib,
+            include_presence_only=include_presence_only,
+        )
+    except _CommonInvariantViolationError as exc:
+        raise GuardrailViolationError(str(exc)) from exc
     out: list[dict[str, Any]] = []
-    for name, overrides in arms:
-        merged = dict(base)
-        merged.update(overrides)
-        env = sanitize_swift_round6_env(merged)
+    for cand in candidates:
+        env = cand["env"]
         violations = validate_swift_round6_flags(env, cap_mib=cap_mib)
         if violations:
             raise GuardrailViolationError("; ".join(violations))
-        out.append({"candidate_id": name, "cap_mib": cap_mib, "mall_mib": mall_mib, "env": env})
+        out.append({
+            "candidate_id": cand["candidate_id"],
+            "cap_mib": cap_mib,
+            "mall_mib": mall_mib,
+            "env": env,
+        })
     return out
 
 

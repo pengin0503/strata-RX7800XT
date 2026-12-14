@@ -9,6 +9,7 @@
 #define STRATA_CORE_MIRA_HOT_STAGE_CACHE_HPP
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -20,10 +21,25 @@
 
 #include "strata/common/moe_hotset_and_trustkl.hpp"
 #include "strata/common/rx7800xt_env_guard.hpp"
+#include "strata/core/sota_common_primitives.hpp"
 
 namespace strata::core {
 
 namespace detail {
+
+inline bool parse_u64_strict(const char* v, bool allow_trailing_ws, uint64_t& out) noexcept {
+    if (v == nullptr || v[0] < '0' || v[0] > '9') return false;
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long val = std::strtoull(v, &end, 10);
+    if (errno == ERANGE || end == v) return false;
+    if (allow_trailing_ws) {
+        while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+    }
+    if (*end != '\0') return false;
+    out = static_cast<uint64_t>(val);
+    return true;
+}
 
 inline bool parse_env_double(const char* name, double lo, double hi, bool lo_inclusive, double& out) noexcept {
     const char* v = strata::common::default_env_lookup(name);
@@ -37,12 +53,11 @@ inline bool parse_env_double(const char* name, double lo, double hi, bool lo_inc
 }
 
 inline bool parse_env_u64(const char* name, uint64_t lo, uint64_t hi, uint64_t& out) noexcept {
-    const char* v = strata::common::default_env_lookup(name);
-    if (v == nullptr || v[0] == '\0') return false;
-    char* end = nullptr;
-    const unsigned long long val = std::strtoull(v, &end, 10);
-    if (end == v || *end != '\0' || val < lo || val > hi) return false;
-    out = static_cast<uint64_t>(val);
+    uint64_t val = 0;
+    if (!parse_u64_strict(strata::common::default_env_lookup(name), false, val) || val < lo || val > hi) {
+        return false;
+    }
+    out = val;
     return true;
 }
 
@@ -265,11 +280,8 @@ public:
 
         SlotEntry& dst = slots_[static_cast<size_t>(dst_slot)];
         if (!dst.occupied) {
-            if (use_stage) {
-                ++stage_used_;
-            } else {
-                ++hot_used_;
-            }
+            if (use_stage) ++stage_used_;
+            else ++hot_used_;
         }
         dst.occupied = true;
         dst.partition = use_stage ? MiraPartition::kStage : MiraPartition::kHot;
@@ -311,17 +323,16 @@ private:
 
     void apply_decay() noexcept {
         for (SlotEntry& s : slots_) {
-            if (s.occupied) {
-                s.decayed_freq *= cfg_.decay_factor;
-            }
+            if (s.occupied) s.decayed_freq *= cfg_.decay_factor;
         }
         ++stats_.decay_epochs;
     }
 
     int32_t select_target_slot(int32_t lo, int32_t hi, bool is_hot, MiraAccessOutcome& out) noexcept {
-        for (int32_t i = lo; i < hi; ++i) {
-            if (!slots_[static_cast<size_t>(i)].occupied) {
-                return i;
+        const bool has_free = is_hot ? (hot_used_ < hot_cap_) : (stage_used_ < stage_cap_);
+        if (has_free) {
+            for (int32_t i = lo; i < hi; ++i) {
+                if (!slots_[static_cast<size_t>(i)].occupied) return i;
             }
         }
         // Evict lowest decayed_freq (tie-break by oldest last_step, then lowest slot index)
@@ -339,11 +350,8 @@ private:
             residency_[key_index(v.layer, v.expert)] = -1;
             out.evicted_layer = v.layer;
             out.evicted_expert = v.expert;
-            if (is_hot) {
-                ++stats_.hot_evictions;
-            } else {
-                ++stats_.stage_evictions;
-            }
+            if (is_hot) ++stats_.hot_evictions;
+            else ++stats_.stage_evictions;
         }
         return victim;
     }
@@ -374,11 +382,7 @@ inline uint64_t align_slot_bytes_up(uint64_t bytes, uint64_t align_bytes = 256UL
     if (align_bytes <= 1ULL) return bytes;
     const uint64_t rem = bytes % align_bytes;
     if (rem == 0ULL) return bytes;
-    const uint64_t pad = align_bytes - rem;
-    if (bytes > (std::numeric_limits<uint64_t>::max)() - pad) {
-        return (std::numeric_limits<uint64_t>::max)();
-    }
-    return bytes + pad;
+    return sota_common::saturating_add_u64(bytes, align_bytes - rem);
 }
 
 struct PerLayerHeterogeneousBudget {
@@ -414,7 +418,7 @@ inline void finalize_budget(PerLayerHeterogeneousBudget& b,
     if (b.total_slots > 0) {
         b.min_slot_bytes = (min_raw == (std::numeric_limits<uint64_t>::max)()) ? 0ULL : min_raw;
         b.max_slot_bytes = max_raw;
-        b.uniform_max_bytes = max_stride * static_cast<uint64_t>(b.total_slots);
+        b.uniform_max_bytes = sota_common::saturating_mul_u64(max_stride, static_cast<uint64_t>(b.total_slots));
         b.saved_bytes = (b.uniform_max_bytes >= b.exact_bytes)
                             ? (b.uniform_max_bytes - b.exact_bytes)
                             : 0ULL;
@@ -442,11 +446,11 @@ inline PerLayerHeterogeneousBudget compute_per_layer_heterogeneous_budget(
     for (size_t l = 0; l < n; ++l) {
         if (layer_expert_bytes[l] <= 0 || layer_slot_counts[l] <= 0) continue;
         const uint64_t raw = static_cast<uint64_t>(layer_expert_bytes[l]);
-        const uint64_t stride = align_slot_bytes_up(raw + guard_bytes, align_bytes);
+        const uint64_t stride = align_slot_bytes_up(sota_common::saturating_add_u64(raw, guard_bytes), align_bytes);
         const uint64_t slots = static_cast<uint64_t>(layer_slot_counts[l]);
-        const uint64_t lbytes = stride * slots;
+        const uint64_t lbytes = sota_common::saturating_mul_u64(stride, slots);
         b.layer_bytes[l] = lbytes;
-        b.exact_bytes += lbytes;
+        b.exact_bytes = sota_common::saturating_add_u64(b.exact_bytes, lbytes);
         b.total_slots += static_cast<int64_t>(slots);
         if (stride > max_stride) max_stride = stride;
         if (raw < min_raw) min_raw = raw;
@@ -475,8 +479,8 @@ inline PerLayerHeterogeneousBudget compute_heterogeneous_slot_budget(
     for (const int64_t sb : slot_bytes) {
         if (sb <= 0) continue;
         const uint64_t raw = static_cast<uint64_t>(sb);
-        const uint64_t stride = align_slot_bytes_up(raw + guard_bytes, align_bytes);
-        b.exact_bytes += stride;
+        const uint64_t stride = align_slot_bytes_up(sota_common::saturating_add_u64(raw, guard_bytes), align_bytes);
+        b.exact_bytes = sota_common::saturating_add_u64(b.exact_bytes, stride);
         ++b.total_slots;
         if (stride > max_stride) max_stride = stride;
         if (raw < min_raw) min_raw = raw;
@@ -503,8 +507,9 @@ inline std::vector<int64_t> plan_per_layer_slots_for_budget(
     uint64_t round_cost = 0ULL;
     for (size_t l = 0; l < n; ++l) {
         if (layer_expert_bytes[l] <= 0) return counts;
-        strides[l] = align_slot_bytes_up(static_cast<uint64_t>(layer_expert_bytes[l]) + guard_bytes, align_bytes);
-        round_cost += strides[l];
+        strides[l] = align_slot_bytes_up(
+            sota_common::saturating_add_u64(static_cast<uint64_t>(layer_expert_bytes[l]), guard_bytes), align_bytes);
+        round_cost = sota_common::saturating_add_u64(round_cost, strides[l]);
     }
     if (round_cost == 0ULL) return counts;
 
@@ -560,14 +565,7 @@ inline bool read_sysfs_u64_file(const std::string& path, uint64_t& out) noexcept
     char buf[64] = {};
     const bool got = (std::fgets(buf, static_cast<int>(sizeof(buf)), f) != nullptr);
     std::fclose(f);
-    if (!got) return false;
-    char* end = nullptr;
-    const unsigned long long val = std::strtoull(buf, &end, 10);
-    if (end == buf) return false;
-    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
-    if (*end != '\0') return false;
-    out = static_cast<uint64_t>(val);
-    return true;
+    return got && parse_u64_strict(buf, true, out);
 }
 
 }  // namespace detail

@@ -1,55 +1,20 @@
 // src/artifact/gguf_reader.cpp - the `strata-gguf` CLI.  The reader itself is header-only in
 // include/strata/artifact/gguf_reader.hpp; this file is just the entry point, so it cannot drift
 // from the library it exercises.
-// Zen 5 / Linux NVMe read-only hardening: O_RDONLY | O_CLOEXEC, POSIX_FADV_SEQUENTIAL, MADV_HUGEPAGE,
-// EINTR-safe pread preflight, and strictly 0 B SSD writes.
 #include "strata/artifact/gguf_reader.hpp"
 
-#include <cerrno>
 #include <limits>
 
-#if !defined(_WIN32)
-#include <fcntl.h>
+#if defined(__linux__)
 #include <sys/mman.h>
-#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
 #ifndef STRATA_GGUF_MAIN_DISABLED
 namespace {
 
-#if !defined(_WIN32)
-bool pread_exact(int fd, void* dst, size_t bytes, uint64_t off) noexcept {
-    const uint64_t max_off = static_cast<uint64_t>((std::numeric_limits<off_t>::max)());
-    if (off > max_off || static_cast<uint64_t>(bytes) > max_off - off) return false;
-    uint8_t* p = static_cast<uint8_t*>(dst);
-    size_t done = 0;
-    while (done < bytes) {
-        const ssize_t n = ::pread(fd, p + done, bytes - done, static_cast<off_t>(off + done));
-        if (n > 0) {
-            done += static_cast<size_t>(n);
-            continue;
-        }
-        if (n < 0 && errno == EINTR) continue;
-        return false;
-    }
-    return true;
-}
-
-// Strict read-only NVMe preflight: O_RDONLY | O_CLOEXEC, POSIX_FADV_SEQUENTIAL, EINTR-safe magic check, 0 B writes.
-void preflight_ro_nvme(const char* path) {
-    const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return;
-#if defined(POSIX_FADV_SEQUENTIAL)
-    (void) ::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
-#endif
-    uint8_t magic[4] = {};
-    (void) pread_exact(fd, magic, sizeof(magic), 0);
-    ::close(fd);
-}
-
-void advise_mapped_payload(const strata::GgufFile& g, bool sequential) noexcept {
 #if defined(__linux__)
+void advise_mapped_payload(const strata::GgufFile& g, bool sequential) noexcept {
     const auto& tensors = g.tensors();
     if (tensors.empty() || g.file_size() <= g.data_start()) return;
     const uint64_t payload = g.file_size() - g.data_start();
@@ -60,7 +25,9 @@ void advise_mapped_payload(const strata::GgufFile& g, bool sequential) noexcept 
     if (tensors.front().offset > static_cast<uint64_t>(p0_addr)) return;
     const uintptr_t data_base = p0_addr - static_cast<uintptr_t>(tensors.front().offset);
     if (payload > static_cast<uint64_t>((std::numeric_limits<uintptr_t>::max)() - data_base)) return;
-    const uintptr_t a0 = data_base & ~uintptr_t{4095u};
+    const long ps = ::sysconf(_SC_PAGESIZE);
+    const uintptr_t page_mask = (ps > 0 && (ps & (ps - 1)) == 0) ? (static_cast<uintptr_t>(ps) - 1u) : uintptr_t{4095u};
+    const uintptr_t a0 = data_base & ~page_mask;
     const size_t len = static_cast<size_t>((data_base + static_cast<uintptr_t>(payload)) - a0);
 #if defined(MADV_HUGEPAGE)
     (void) ::madvise(reinterpret_cast<void*>(a0), len, MADV_HUGEPAGE);
@@ -68,10 +35,6 @@ void advise_mapped_payload(const strata::GgufFile& g, bool sequential) noexcept 
     if (sequential) {
         (void) ::madvise(reinterpret_cast<void*>(a0), len, MADV_SEQUENTIAL);
     }
-#else
-    (void) g;
-    (void) sequential;
-#endif
 }
 #endif
 
@@ -99,11 +62,8 @@ int main(int argc, char** argv) {
     }
     const bool check = (argc > 2 && std::strcmp(argv[2], "--check") == 0);
     try {
-#if !defined(_WIN32)
-        preflight_ro_nvme(argv[1]);
-#endif
         strata::GgufFile g(argv[1]);
-#if !defined(_WIN32)
+#if defined(__linux__)
         advise_mapped_payload(g, check);
 #endif
         const auto& tensors = g.tensors();
@@ -113,14 +73,12 @@ int main(int argc, char** argv) {
                     (unsigned long long)g.file_size());
 
         if (check) {
-            // Single linear pass: count blk.*, Q2_0 (42), BF16 (30), F32 (0) and build sorted offset table
-            // without repeated allocations or string-compare passes.
             size_t n_blk = 0;
             uint64_t n_q2_0 = 0, n_bf16 = 0, n_f32 = 0;
             std::vector<const strata::TensorInfo*> ordered;
             ordered.reserve(tensors.size());
             for (const auto& t : tensors) {
-                if (t.name.rfind("blk.", 0) == 0) ++n_blk;
+                if (t.name.starts_with("blk.")) ++n_blk;
                 if (t.type == 42u) ++n_q2_0;
                 else if (t.type == 30u) ++n_bf16;
                 else if (t.type == 0u) ++n_f32;
@@ -130,9 +88,6 @@ int main(int argc, char** argv) {
             std::printf("  Q2_0 %llu   BF16 %llu   F32 %llu\n", (unsigned long long)n_q2_0,
                         (unsigned long long)n_bf16, (unsigned long long)n_f32);
 
-            // Every tensor's byte size must land inside the gap to the next tensor's offset, since
-            // GGUF aligns every tensor. That is the same bracket test tools/verify_q2_0_geometry.py
-            // uses, and it validates block_geometry() against the file rather than asserting it.
             std::sort(ordered.begin(), ordered.end(), [](const strata::TensorInfo* a, const strata::TensorInfo* b) {
                 return a->offset < b->offset;
             });
@@ -155,8 +110,6 @@ int main(int argc, char** argv) {
                     ++bad;
                     continue;
                 }
-                // The bracket is on the GAP to the next tensor's offset, not on that offset itself -
-                // offsets are relative to data_start, so the gap is a difference. Overflow-safe check.
                 const uint64_t next_off = (i + 1 < ordered.size() && ordered[i + 1]->offset <= payload_bytes)
                                               ? ordered[i + 1]->offset
                                               : payload_bytes;
@@ -165,7 +118,11 @@ int main(int argc, char** argv) {
             }
             std::printf("  geometry bracket: %zu out of range, %zu types unknown\n", bad, unknown);
             const std::string err = strata::check_architecture(g);
-            std::printf("  architecture guard: %s\n", err.empty() ? "PASS" : ("FAIL - " + err).c_str());
+            if (err.empty()) {
+                std::printf("  architecture guard: PASS\n");
+            } else {
+                std::printf("  architecture guard: FAIL - %s\n", err.c_str());
+            }
             if (bad) return 1;
         }
         return 0;

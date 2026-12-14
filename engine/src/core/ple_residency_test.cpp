@@ -1,7 +1,12 @@
 #include "strata/core/ple_residency.hpp"
 #include "strata/core/ple_mall_joint_prefetch.hpp"
+#include "strata/core/resident_ram_copy.hpp"
+#include "strata/core/rdna3_infinity_cache_expert_pin.hpp"
+#include "strata/core/mtp_expert_prefetch.hpp"
 #include <array>
+#include <atomic>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #include <cstdio>
@@ -429,6 +434,152 @@ int main() {
             check(plan.fits_cache_budget && plan.total_pinned_bytes <= (52ull << 20), "strict <= 52 MiB MALL cap");
             check(plan.zero_ssd_pass_verified && plan.ssd_io_bytes == 0ull, "strict 0-SSD PASS");
             check(plan.effective_spill_tier == PleMallStorageTier::HostDdr5Pinned, "spills only to DDR5");
+        }
+
+        // 6. Round-7 Adversarial Red-Team Regressions
+        {
+            // 6a. O_DIRECT / plan_direct_io_span must reject NULL dst_addr for zero-bounce
+            const DirectIoSpanPlan null_dst = plan_direct_io_span(4096ull, 4096ull, 0u, 4096ull);
+            check(null_dst.valid && !null_dst.zero_bounce_eligible, "NULL dst_addr cannot be zero-bounce eligible");
+
+            // 6b. meminfo_free_and_droppable saturating sum on Cached + Buffers + SReclaimable
+            uint64_t fb = 0, db = 0;
+            const std::string huge_mem =
+                "MemFree: 10 kB\nCached: 18014398509481983 kB\nBuffers: 18014398509481983 kB\n";
+            check(meminfo_free_and_droppable(huge_mem, fb, db) && db == UINT64_MAX,
+                  "meminfo Cached+Buffers saturates without uint64 wrap");
+
+            // 6c. Leading whitespace & ERANGE overflow in PLE env parsers
+            set_env(kEnvPleQueueDepth, " 16");
+            check(ple_predictive_queue_depth() == kPleDefaultQueueDepth, "leading space queue depth falls back");
+            set_env(kEnvPleQueueDepth, "99999999999999999999999999999");
+            check(ple_predictive_queue_depth() == kPleMaxQueueDepth, "ERANGE positive queue depth clamps to max");
+            set_env(kEnvPleRamCacheMib, " 256");
+            check(ple_ram_cache_mib() == kPleDefaultRamCacheMib, "leading space RAM cache MiB falls back");
+            set_env(kEnvPleRamCacheMib, "99999999999999999999999999999");
+            check(ple_ram_cache_mib() == kPleMaxRamCacheMib, "ERANGE positive RAM cache MiB clamps to max");
+
+            // 6d. Thread-safe concurrent PleHotTokenCache + PlePredictivePrefetchQueue stress test
+            {
+                PleHotTokenCache conc_cache(32ull * kPleQ8_0HeadRowBytes, kPleQ8_0HeadRowBytes);
+                PlePredictivePrefetchQueue conc_pq(16u);
+                std::atomic<bool> stop{false};
+                std::thread writer([&] {
+                    std::array<uint8_t, kPleQ8_0HeadRowBytes> row{};
+                    for (uint64_t i = 0; i < 400; ++i) {
+                        row.fill(static_cast<uint8_t>(i & 0xFFu));
+                        conc_cache.admit(i % 64u, row.data(), (i & 1u) ? PleTokenClass::Japanese : PleTokenClass::Normal);
+                        const uint32_t dr[2] = {static_cast<uint32_t>(i % 64u), static_cast<uint32_t>((i + 1u) % 64u)};
+                        conc_pq.enqueue_draft_rows(dr, 2u, &conc_cache);
+                    }
+                    stop.store(true, std::memory_order_release);
+                });
+                std::thread reader([&] {
+                    std::array<uint8_t, kPleQ8_0HeadRowBytes> out_buf{};
+                    std::vector<uint32_t> batch;
+                    while (!stop.load(std::memory_order_acquire)) {
+                        for (uint64_t k = 0; k < 16u; ++k) (void) conc_cache.lookup(k, out_buf.data());
+                        if (conc_pq.pop_dispatch_batch(batch, 4u) > 0u) {
+                            for (uint32_t r : batch) (void) conc_pq.mark_completed(r);
+                        }
+                    }
+                });
+                writer.join();
+                reader.join();
+                const auto cst = conc_cache.stats();
+                check(cst.resident_bytes <= cst.budget_bytes, "concurrent cache respects budget");
+            }
+
+            // 6e. Learned expert placement: NaN/Inf/zero-bytes + overflow sentinel + round-robin floor anti-starvation
+            {
+                check(align_up_cacheline_64(UINT64_MAX - 10ull) == 0ull, "align_up_cacheline_64 overflow returns 0 sentinel");
+                const double nan_v = std::numeric_limits<double>::quiet_NaN();
+                const double inf_v = std::numeric_limits<double>::infinity();
+                check(latency_weighted_placement_utility(nan_v, 10.0, 4096u) == 0.0, "NaN prob -> 0 utility");
+                check(latency_weighted_placement_utility(0.5, inf_v, 4096u) == 0.0, "Inf latency -> 0 utility");
+                check(latency_weighted_placement_utility(0.5, 10.0, 0u) == 0.0, "zero bytes -> 0 utility");
+
+                // 4 layers, per_layer_floor=2, budget fits exactly 4 experts (4 * 4096 B).
+                // Round-robin floor must give EVERY layer 1 expert instead of giving layers 0-1 two each and starving 2-3!
+                std::vector<ExpertPlacementCandidate> cands = {
+                    {0, 0, 0.99, 100.0, 4096u}, {0, 1, 0.98, 100.0, 4096u},
+                    {1, 0, 0.97, 100.0, 4096u}, {1, 1, 0.96, 100.0, 4096u},
+                    {2, 0, 0.50, 50.0,  4096u}, {2, 1, 0.49, 50.0,  4096u},
+                    {3, 0, 0.40, 50.0,  4096u}, {3, 1, 0.39, 50.0,  4096u},
+                    {0, 2, nan_v, inf_v, 4096u}, {1, 2, 0.5, 10.0, 0u},
+                };
+                const auto picked = plan_learned_expert_placement(cands, 4, /*per_layer_floor=*/2, 4u * 4096u);
+                check(picked.size() == 4u, "picked exactly 4 experts within budget");
+                std::array<int, 4> per_layer_cnt{0, 0, 0, 0};
+                for (const auto& pr : picked) per_layer_cnt[static_cast<size_t>(pr.first)]++;
+                check(per_layer_cnt[0] == 1 && per_layer_cnt[1] == 1 && per_layer_cnt[2] == 1 && per_layer_cnt[3] == 1,
+                      "round-robin per-layer floor prevents layer starvation under tight budget");
+
+                // PinnedRamComplementView overflow & zero-byte safety
+                PinnedRamComplementView bad_view{};
+                uint8_t dummy_byte = 0;
+                uint64_t dummy_off = 0;
+                uint64_t dummy_sz = 0;
+                bad_view.host_base = &dummy_byte;
+                bad_view.offsets = &dummy_off;
+                bad_view.layer_blob_bytes = &dummy_sz;
+                bad_view.offset_count = 1;
+                bad_view.complement_bytes = 1;
+                bad_view.n_layers = 1ll << 32;
+                bad_view.n_expert = 1ll << 32;
+                check(!bad_view.valid(), "PinnedRamComplementView::valid catches n_layers*n_expert overflow");
+                bad_view.n_layers = 1;
+                bad_view.n_expert = 1;
+                check(bad_view.valid() && bad_view.lookup_host(0, 0) == nullptr, "zero-byte layer blob returns nullptr");
+            }
+
+            // 6f. Rdna3InfinityCacheExpertPinPlanner unconditional <= 52 MiB MALL & <= 15360 MiB VRAM caps + anti-starvation
+            {
+                Rdna3MallConfig cfg;
+                cfg.total_mall_bytes = 96ULL * kMiB;
+                cfg.safe_pin_budget_bytes = 80ULL * kMiB;
+                cfg.safe_hip_vram_cap_mib = 24576ULL;
+                cfg.use_learned_placement = true;
+                cfg.per_layer_residency_floor = 2u;
+                Rdna3InfinityCacheExpertPinPlanner mall_planner(cfg);
+                check(mall_planner.config().safe_pin_budget_bytes == kRx7800XtSafeMallPinCapBytes,
+                      "MALL pin budget unconditionally capped at <= 52 MiB even for non-64 MiB total_mall_bytes");
+                check(mall_planner.config().safe_hip_vram_cap_mib <= 15360ULL,
+                      "HIP VRAM cap clamped to <= 15360 MiB");
+
+                // 4 layers, 2 tensors each of 13 MiB -> 52 MiB fits 4 tensors -> every layer gets 1 (no starvation)
+                std::vector<MallTensorDescriptor> tensors;
+                for (uint32_t l = 0; l < 4u; ++l) {
+                    tensors.push_back({l * 2u, l, TensorRole::RoutedExpert, 13ULL * kMiB, 0.9 - 0.1 * l, 50.0});
+                    tensors.push_back({l * 2u + 1u, l, TensorRole::RoutedExpert, 13ULL * kMiB, 0.89 - 0.1 * l, 50.0});
+                }
+                const auto sum = mall_planner.plan_with_gate(tensors, true);
+                check(sum.pinned_working_set_bytes <= kRx7800XtSafeMallPinCapBytes, "MALL working set <= 52 MiB");
+                std::array<int, 4> lp{0, 0, 0, 0};
+                for (const auto& a : sum.assignments) {
+                    if (a.pinned_in_mall) lp[a.layer_id]++;
+                }
+                check(lp[0] == 1 && lp[1] == 1 && lp[2] == 1 && lp[3] == 1,
+                      "MALL round-robin per-layer floor prevents layer starvation");
+            }
+
+            // 6g. MtpPrefetchGovernor ERANGE env cap + worst-case single-prefetch traffic cap + flat bitset
+            {
+                set_env(kMtpPrefetchTrafficCapEnvVar, "9999999999999999999999999999999999");
+                check(mtp_prefetch_traffic_cap_bytes_from_env() == 0u, "ERANGE traffic cap rejected cleanly");
+                set_env(kMtpPrefetchTrafficCapEnvVar, nullptr);
+
+                MtpPrefetchConfig mcfg;
+                mcfg.enabled = true;
+                mcfg.expert_blob_bytes = 2u << 20;  // 2 MiB
+                mcfg.max_wasted_bytes_per_round = 1u << 20;  // 1 MiB (< single 2 MiB expert!)
+                MtpPrefetchGovernor gov(mcfg);
+                gov.begin_round();
+                // Even with confidence=1.0, a 2 MiB prefetch must not be scheduled when cap is 1 MiB
+                const auto sched = gov.schedule({ExpertPrediction{0, 5, 1.0, 1, 50.0, 2u << 20}});
+                check(sched.empty() && gov.stats().filtered_traffic_cap == 1u,
+                      "traffic cap blocks single prefetch exceeding remaining waste cap even at confidence=1.0");
+            }
         }
 
         // Clean up env vars

@@ -24,27 +24,26 @@ constexpr int64_t kGdnW12MinT = kGdnWmmaMin;
 static_assert(S == 128 && GW_NW == 8, "gdn_wmma kernels assume S == 128 (GW_NW == 8, Wave32)");
 
 inline int gdn_chunked_env() {   // -1 unset, else the number
-    static const int v = [] { const char* e = std::getenv("STRATA_GDN_CHUNKED"); return e == nullptr || e[0] == '\0' ? -1 : std::atoi(e); }();
-    return v;
+    const char* e = std::getenv("STRATA_GDN_CHUNKED");
+    return e == nullptr || e[0] == '\0' ? -1 : std::atoi(e);
 }
 inline bool gdn_chunked_auto(int64_t T) {   // unset: only on gfx12, only for long chunks (the caller has checked the device)
-    static const int64_t lo = [] { const char* e = std::getenv("STRATA_GDN_CHUNKED_MIN"); return e != nullptr && e[0] != '\0' ? (int64_t) std::atoll(e) : (int64_t) 30000; }();
-    static const bool gfx12_defaults = [] { const char* e = std::getenv("STRATA_GFX12_DEFAULTS"); return !(e != nullptr && e[0] == '0'); }();
+    const char* lo_e = std::getenv("STRATA_GDN_CHUNKED_MIN");
+    const int64_t lo = lo_e != nullptr && lo_e[0] != '\0' ? (int64_t) std::atoll(lo_e) : (int64_t) 30000;
+    const char* d_e = std::getenv("STRATA_GFX12_DEFAULTS");
+    const bool gfx12_defaults = !(d_e != nullptr && d_e[0] == '0');
     return gdn_chunked_env() < 0 && gfx12_defaults && T >= lo;
 }
 // Opt-in Wave32 BF16->FP32 WMMA chunked GDN prefill on RDNA3 / gfx11 (default OFF, ΔKLD=0.0 when off).
 // Compile-time STRATA_GDN_MMA_DEFAULT=1 (CMake option STRATA_GDN_MMA) sets the default; runtime STRATA_GDN_MMA=1/0 overrides.
 inline bool gdn_mma_bf16_on() {
-    static const bool on = [] {
-        const char* e = std::getenv("STRATA_GDN_MMA");
-        if (e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
+    const char* e = std::getenv("STRATA_GDN_MMA");
+    if (e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
 #if defined(STRATA_GDN_MMA_DEFAULT) && STRATA_GDN_MMA_DEFAULT
-        return true;
+    return true;
 #else
-        return false;
+    return false;
 #endif
-    }();
-    return on;
 }
 // Wave AA (AA-7): Opt-in (default OFF, ΔKLD=0.0 when unset) RDNA3 gfx1101 WMMA GroupSize=8 tile swizzling
 // and s_setprio(1/0) wave priority bracketing.
@@ -647,8 +646,8 @@ void* gdn_split_tp_buf(size_t bytes, hipStream_t s) {
     return ptr;
 }
 bool gdn_chunked_split_on() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_GDN_CHUNKED_SPLIT"); return v && v[0] == '1'; }();
-    return on;
+    const char* v = std::getenv("STRATA_GDN_CHUNKED_SPLIT");
+    return v != nullptr && v[0] == '1';
 }
 __global__ void __launch_bounds__(S, 4) gdn_out_norm_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
                                                          float eps, float* __restrict__ y, uint16_t* __restrict__ y16,
@@ -733,7 +732,8 @@ bool gdn_rec_wmma(float* state, const float* h, const float* gate, const float* 
     if (gfx12) {
         _Float16* tp = reinterpret_cast<_Float16*>(y);
         gdn_w12_prep_kernel<false><<<dim3(HK, (unsigned) nch), 32 * GW_VPK, 0, s>>>(h, nullptr, gate, beta, tp, T);
-        static const bool lb = [] { const char* v = std::getenv("STRATA_GDN_W12_LB"); return v == nullptr || std::atoi(v) != 0; }();
+        const char* lb_v = std::getenv("STRATA_GDN_W12_LB");
+        const bool lb = lb_v == nullptr || std::atoi(lb_v) != 0;
         if (lb)
             gdn_w12_scan_kernel<true, false><<<HV, GW_NW * 32, 0, s>>>(state, h, nullptr, gate, beta, z, gamma,
                                                                        reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
@@ -751,18 +751,12 @@ bool gdn_rec_wmma(float* state, const float* h, const float* gate, const float* 
 bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state, const float* gate,
                     const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y, uint16_t* y16,
                     int64_t T, void* stream, int64_t ld16) {
-    static const bool on = [] {
-        const char* f = std::getenv("STRATA_GDN_FUSE");
-        return (gdn_chunked_env() != 0 || gdn_mma_bf16_on()) && (f == nullptr || std::atoi(f) != 0);
-    }();
-    static const bool gfx11_fuse = [] {
-        const char* v = std::getenv("STRATA_GDN_FUSE_GFX11");
-        return v && v[0] == '1';
-    }();
-    static const int64_t gfx11_min_t = [] {
-        const char* v = std::getenv("STRATA_GDN_CHUNKED_MIN");
-        return (v != nullptr && v[0] != '\0') ? (int64_t) std::atoll(v) : (int64_t) 2048;
-    }();
+    const char* f = std::getenv("STRATA_GDN_FUSE");
+    const bool on = (gdn_chunked_env() != 0 || gdn_mma_bf16_on()) && (f == nullptr || std::atoi(f) != 0);
+    const char* gf_v = std::getenv("STRATA_GDN_FUSE_GFX11");
+    const bool gfx11_fuse = gf_v != nullptr && gf_v[0] == '1';
+    const char* min_v = std::getenv("STRATA_GDN_CHUNKED_MIN");
+    const int64_t gfx11_min_t = (min_v != nullptr && min_v[0] != '\0') ? (int64_t) std::atoll(min_v) : (int64_t) 2048;
     if (!on || T < kGdnWmmaMin || !history || !qkv || !conv_w || !hbuf || !state || !gate || !beta || !z || !gamma || !y || !y16) return false;
     if (ld16 <= 0) ld16 = (int64_t) HV * S;
     if (ld16 < (int64_t) HV * S || ld16 % 8 != 0) return false;
@@ -790,7 +784,8 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
         return true;
     }
     gdn_w12_prep_kernel<true><<<dim3(HK, (unsigned) nch), 32 * GW_VPK, 0, s>>>(nullptr, h16, gate, beta, tp, T);
-    static const bool lb = [] { const char* v = std::getenv("STRATA_GDN_W12_LB"); return v == nullptr || std::atoi(v) != 0; }();
+    const char* lb_v = std::getenv("STRATA_GDN_W12_LB");
+    const bool lb = lb_v == nullptr || std::atoi(lb_v) != 0;
     if (lb)
         gdn_w12_scan_kernel<true, true><<<HV, GW_NW * 32, 0, s>>>(state, nullptr, h16, gate, beta, z, gamma,
                                                                   reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);

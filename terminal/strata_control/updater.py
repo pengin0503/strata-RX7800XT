@@ -33,6 +33,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -53,6 +54,49 @@ STATE_DIR = ".updates"
 STAGE_DIR = ".s"                 # staging is short on purpose: <components>\.s\<4 hex>\engine\<folder> (see longpath.py)
 SKEW_FREE_BYTES = 1.15
 STALE_PARTIAL_SECONDS = 24 * 3600
+
+_KFD_GFX_RE = re.compile(r"^gfx_target_version\s+(\d+)", re.MULTILINE)
+_GFX_TOKEN_RE = re.compile(r"\bgfx[0-9a-f]{3,4}\b")
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_CLI_OPT_RE = re.compile(r"^\s+--[a-z0-9][a-z0-9-]*", re.MULTILINE)
+_CMAKE_VER_RE = re.compile(r"^\s*project\([^)]*?VERSION\s+([0-9]+(?:\.[0-9]+)+)", re.MULTILINE)
+
+
+def _atomic_write_text(path: Path, text: str, *, prefix: str, fsync: bool = True) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temp = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=path.parent)
+    try:
+        try:
+            stream = os.fdopen(descriptor, "w", encoding="utf-8")
+        except BaseException:
+            os.close(descriptor)
+            raise
+        with stream:
+            stream.write(text)
+            stream.flush()
+            if fsync:
+                os.fsync(stream.fileno())
+        _atomic_mod.replace(temp, path)
+    finally:
+        try:
+            if os.path.exists(temp):
+                os.unlink(temp)
+        except OSError:
+            pass
+
+
+def _hardlink_replace(src: Path, dst: Path) -> bool:
+    tmp_link = dst.with_name(f".hl-{uuid.uuid4().hex[:8]}-{dst.name}")
+    try:
+        os.link(src, tmp_link)
+        _atomic_mod.replace(tmp_link, dst)
+        return True
+    except OSError:
+        try:
+            tmp_link.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
 
 
 def megabytes(n) -> int:
@@ -242,7 +286,7 @@ def _run_reaped(cmd: list[str], *, timeout: float, env: dict | None = None, cwd:
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
         return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
-    except subprocess.TimeoutExpired:
+    except BaseException:
         if os.name != "nt":
             for sig, grace in ((signal.SIGTERM, 2.0), (signal.SIGKILL, 2.0)):
                 try:
@@ -266,13 +310,14 @@ def _run_reaped(cmd: list[str], *, timeout: float, env: dict | None = None, cwd:
                 proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 pass
+        raise
+    finally:
         for pipe in (proc.stdout, proc.stderr):
             if pipe is not None:
                 try:
                     pipe.close()
                 except OSError:
                     pass
-        raise
 
 
 def updates_dir(root: Path) -> Path:
@@ -340,27 +385,8 @@ class State:
         del log[:-30]
 
     def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         self.data["schema_version"] = 1
-        descriptor, temp = tempfile.mkstemp(prefix=".state-", suffix=".tmp", dir=self.path.parent)
-        try:
-            try:
-                stream = os.fdopen(descriptor, "w", encoding="utf-8")
-            except BaseException:
-                os.close(descriptor)
-                raise
-            with stream:
-                json.dump(self.data, stream, indent=1, sort_keys=True)
-                stream.write("\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            _atomic_mod.replace(temp, self.path)
-        finally:
-            try:
-                if os.path.exists(temp):
-                    os.unlink(temp)
-            except OSError:
-                pass
+        _atomic_write_text(self.path, json.dumps(self.data, indent=1, sort_keys=True) + "\n", prefix=".state-")
 
 
 # ---------------------------------------------------------------------------------------------- hardware
@@ -374,7 +400,7 @@ def _gfx_names() -> list[str]:
                 text = (node / "properties").read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            match = re.search(r"^gfx_target_version\s+(\d+)", text, re.MULTILINE)
+            match = _KFD_GFX_RE.search(text)
             if match and int(match.group(1)) > 0:
                 value = int(match.group(1))
                 found.append(f"gfx{value // 10000}{(value // 100) % 100:x}{value % 100:x}")
@@ -383,7 +409,7 @@ def _gfx_names() -> list[str]:
         if tool:
             try:
                 done = _run_reaped([tool], timeout=10)
-                found = sorted(set(re.findall(r"\bgfx[0-9a-f]{3,4}\b", done.stdout)))
+                found = sorted(set(_GFX_TOKEN_RE.findall(done.stdout)))
             except (OSError, subprocess.SubprocessError):
                 pass
     if not found and os.name != "nt":
@@ -414,7 +440,6 @@ def detect_hardware(environ=None) -> dict:
     ``STRATA_ENGINE_BACKEND`` overrides the backend like it does for a start. Anything unreadable is left empty, which the
     selection treats as "cannot tell", never as a refusal."""
     environ = os.environ if environ is None else environ
-    prefer = ""
     family, prefer = ec.split_backend(environ.get(ec.ENV_BACKEND, ""))
     if prefer:
         # "hip-rx9070" is how the feed labels a package; accept it as "the hip family, this variant"
@@ -594,7 +619,7 @@ def _extract_with_links(archive: Path, destination: Path, fmt: str) -> None:
             if not m.issym():
                 raise components.UnsafeArchive(f"the archive contains a member that is not a file or a symbolic link ({m.name!r})")
             link = m.linkname.replace("\\", "/")
-            if not link or link.startswith("/") or re.match(r"^[A-Za-z]:", link):
+            if not link or link.startswith("/") or _WIN_DRIVE_RE.match(link):
                 raise components.UnsafeArchive(f"the archive has an absolute symbolic link ({m.name!r})")
             resolved = (destination / m.name).parent.joinpath(link).resolve()
             if resolved != root and root not in resolved.parents:
@@ -621,14 +646,18 @@ def _extract_with_links(archive: Path, destination: Path, fmt: str) -> None:
             os.symlink(linkname, target)
 
 
-def extract(archive: Path, destination: Path, fmt: str, installed_bytes: int, *, allow_links: bool = False) -> None:
+def extract(archive: Path, destination: Path, fmt: str, installed_bytes: int, *, allow_links: bool = False,
+            precomputed_size: int | None = None) -> None:
     """Unpack into a fresh folder. The archive's own total size must not exceed what the signed feed declared, so a package
     cannot grow into a disk-filling bomb; names and links are checked by `components.safe_extract` before anything is written
     (an engine package may not contain links; a Control bundle may contain relative links that stay inside it)."""
-    try:
-        total = _archive_size(archive, fmt)
-    except (tarfile.TarError, zipfile.BadZipFile, OSError, EOFError) as exc:
-        raise UpdateError(f"the downloaded archive cannot be read ({type(exc).__name__})", 5) from None
+    if precomputed_size is None:
+        try:
+            total = _archive_size(archive, fmt)
+        except (tarfile.TarError, zipfile.BadZipFile, OSError, EOFError) as exc:
+            raise UpdateError(f"the downloaded archive cannot be read ({type(exc).__name__})", 5) from None
+    else:
+        total = precomputed_size
     if total > installed_bytes:
         raise UpdateError(f"the archive holds {total} bytes, the signed feed says the package is {installed_bytes}; not unpacked", 5)
     destination = longpath.long_path(destination)        # extended-length form: a long user name must not stop the unpacking
@@ -890,7 +919,7 @@ def sweep_stale_partials(root: Path, *, now: float | None = None, max_age_s: flo
         for item in entries:
             try:
                 st = item.lstat()
-                if not item.is_dir() and (now_ts - st.st_mtime) > max_age_s:
+                if not stat.S_ISDIR(st.st_mode) and (now_ts - st.st_mtime) > max_age_s:
                     item.unlink(missing_ok=True)
                     removed.append(item.name)
             except OSError:
@@ -1009,7 +1038,7 @@ def dedupe_engine_files(component: ec.EngineComponent, components_root: Path) ->
         for _cand_rel, cand in ordered:
             try:
                 c_stat = cand.lstat()
-                if cand.is_symlink() or not cand.is_file() or c_stat.st_size != size:
+                if not stat.S_ISREG(c_stat.st_mode) or c_stat.st_size != size:
                     continue
                 if c_stat.st_ino and c_stat.st_ino == t_stat.st_ino and c_stat.st_dev == t_stat.st_dev:
                     saved_bytes += size
@@ -1025,17 +1054,9 @@ def dedupe_engine_files(component: ec.EngineComponent, components_root: Path) ->
                     continue
             except OSError:
                 continue
-            tmp_link = target.with_name(f".hl-{uuid.uuid4().hex[:8]}-{target.name}")
-            try:
-                os.link(cand, tmp_link)
-                _atomic_mod.replace(tmp_link, target)
+            if _hardlink_replace(cand, target):
                 saved_bytes += size
                 break
-            except OSError:
-                try:
-                    tmp_link.unlink(missing_ok=True)
-                except OSError:
-                    pass
     return saved_bytes
 
 
@@ -1247,24 +1268,7 @@ def _same_failure_again(ctx: "Context | None", component: ec.EngineComponent, re
     except (OSError, ValueError):
         before = None
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temp = tempfile.mkstemp(prefix=".last-fail-", suffix=".tmp", dir=path.parent)
-        try:
-            try:
-                stream = os.fdopen(descriptor, "w", encoding="utf-8")
-            except BaseException:
-                os.close(descriptor)
-                raise
-            with stream:
-                json.dump(now, stream)
-                stream.flush()
-            _atomic_mod.replace(temp, path)
-        finally:
-            try:
-                if os.path.exists(temp):
-                    os.unlink(temp)
-            except OSError:
-                pass
+        _atomic_write_text(path, json.dumps(now), prefix=".last-fail-", fsync=False)
     except OSError:
         pass
     return isinstance(before, dict) and before.get("version") == now["version"] and before.get("reason") == now["reason"]
@@ -1292,7 +1296,7 @@ def binary_smoke(component: ec.EngineComponent, timeout: float = 60, ctx: "Conte
         raise TestStartFailed(component.version, f"the engine could not run ({type(exc).__name__}: {exc})") from None
     if done.returncode != 0:
         text = (done.stderr or "") + "\n" + (done.stdout or "")
-        options = re.findall(r"^\s+--[a-z0-9][a-z0-9-]*", text, re.MULTILINE)
+        options = _CLI_OPT_RE.findall(text)
         if done.returncode == 2 and len(options) >= 5:
             # an engine built before it answered --version prints its usage (the list of its own options) and exits 2: it loaded, its libraries
             # resolved, the GPU runtime started and its argument parser ran. That is what this test is for; say so, do not fail it.
@@ -1552,11 +1556,19 @@ def test_ram_need_gb(cfg: dict) -> float | None:
       beyond the headroom;
     the light arguments leave no KV cache in RAM and no picture reader. Without the arena figure: setup's whole-PC figure less the system's share,
     else the size of the model files. None when nothing is known (then the full test runs, as before)."""
+    def _arg_after(flag: str) -> str | None:
+        try:
+            idx = args.index(flag)
+        except ValueError:
+            return None
+        return args[idx + 1] if idx + 1 < len(args) else None
+
     args = [str(a) for a in cfg.get("args") or []]
     extra = ENGINE_BASE_GB + TEST_HEADROOM_GB
-    if "--ple-io" in args[:-1] and args[args.index("--ple-io") + 1] == "ram" and "--ple-gguf" in args[:-1]:
+    ple_gguf = _arg_after("--ple-gguf")
+    if _arg_after("--ple-io") == "ram" and ple_gguf:
         try:
-            extra += Path(args[args.index("--ple-gguf") + 1]).stat().st_size / 1e9        # the PLE table locked in RAM (not after light_test_args)
+            extra += Path(ple_gguf).stat().st_size / 1e9        # the PLE table locked in RAM (not after light_test_args)
         except OSError:
             pass
     budget = _flag_number(args, "--resident-budget-gib")
@@ -1576,10 +1588,10 @@ def test_ram_need_gb(cfg: dict) -> float | None:
             return float(entry["arena_gb"]) + extra
         return max(0.0, float(entry["ram_gb"]) - TABLE_OS_SHARE_GB)
     total = 0
-    for flag in ("--native", "--ple-gguf"):
-        if flag in args[:-1]:
+    for val in (_arg_after("--native"), ple_gguf):
+        if val:
             try:
-                total += Path(args[args.index(flag) + 1]).stat().st_size
+                total += Path(val).stat().st_size
             except OSError:
                 pass
     return total / 1e9 + extra if total else None
@@ -1757,7 +1769,6 @@ def prune_old_engines(root: Path, *, active: ec.EngineComponent | None, section:
     """Keep the active engine and at most one previous version for the same (platform, backend); remove older ones unless in use."""
     if active is None:
         return []
-    from strata_control import folder_use
     found, _ = ec.scan(root)
     same = [item for item in found if item.platform == active.platform and item.backend == active.backend and not item.local]
     ordered = sorted(same, key=lambda item: (ec._version_key(item.version), item.root.name), reverse=True)
@@ -1893,17 +1904,11 @@ def _finish_engine_install(ctx: Context, state: State, pkg: feedmod.EnginePackag
         live.mkdir(parents=True, exist_ok=True)
         final = live / name
         staged_folder = stage_root / "engine" / name
-        if final.exists():
-            if (final / ec.MANIFEST).is_file() and _manifest_sha(final) == pkg.manifest_sha256:
-                shutil.rmtree(longpath.long_path(staged_folder), ignore_errors=True)       # already installed byte for byte: only the state changes
-            else:
-                final = live / f"{name}-{pkg.manifest_sha256[:8]}"
-                _move_dir(staged_folder, final)
-                try:
-                    dedupe_engine_files(ec.read_manifest(final), root)
-                except (ec.ComponentProblem, OSError):
-                    pass
+        if final.exists() and (final / ec.MANIFEST).is_file() and _manifest_sha(final) == pkg.manifest_sha256:
+            shutil.rmtree(longpath.long_path(staged_folder), ignore_errors=True)       # already installed byte for byte: only the state changes
         else:
+            if final.exists():
+                final = live / f"{name}-{pkg.manifest_sha256[:8]}"
             _move_dir(staged_folder, final)
             try:
                 dedupe_engine_files(ec.read_manifest(final), root)
@@ -1989,7 +1994,7 @@ def install_engine_file(ctx: Context, archive: Path) -> dict:
             folder = stage_root / "engine" / "incoming"
             longpath.long_path(folder.parent).mkdir(parents=True, exist_ok=True)
             ctx.say("verify", "Unpacking the engine file", component="engine")
-            extract(archive, folder, fmt, total)
+            extract(archive, folder, fmt, total, precomputed_size=total)
             try:
                 component = ec.read_manifest(folder)
             except ec.ComponentProblem as exc:
@@ -2189,7 +2194,8 @@ def source_tree_version(root: Path | None = None) -> str | None:
     Used only to PRINT what a checkout runs (`update --check` said `Control  ?: available`); the decision to stage a Control copy does not use it."""
     root = root or Path(__file__).resolve().parents[1]
     try:
-        found = re.search(r"^\s*project\([^)]*?VERSION\s+([0-9]+(?:\.[0-9]+)+)", (root / "CMakeLists.txt" if (root / "CMakeLists.txt").is_file() else root.parent / "engine" / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace"), re.MULTILINE)
+        cmake_path = root / "CMakeLists.txt" if (root / "CMakeLists.txt").is_file() else root.parent / "engine" / "CMakeLists.txt"
+        found = _CMAKE_VER_RE.search(cmake_path.read_text(encoding="utf-8", errors="replace"))
     except OSError:
         return None
     return found.group(1) if found else None
@@ -2253,15 +2259,15 @@ def _dedupe_control_python(target_dir: Path, previous_dir: Path) -> int:
     saved = 0
     for item in cur_py.rglob("*"):
         try:
-            if item.is_symlink() or not item.is_file() or item.suffix == ".pyc" or "__pycache__" in item.parts:
+            if item.suffix == ".pyc" or "__pycache__" in item.parts:
                 continue
             t_stat = item.lstat()
-            if t_stat.st_size < 4096:
+            if not stat.S_ISREG(t_stat.st_mode) or t_stat.st_size < 4096:
                 continue
             rel = item.relative_to(cur_py)
             cand = prev_py / rel
             c_stat = cand.lstat()
-            if cand.is_symlink() or not cand.is_file() or c_stat.st_size != t_stat.st_size:
+            if not stat.S_ISREG(c_stat.st_mode) or c_stat.st_size != t_stat.st_size:
                 continue
             if c_stat.st_ino and c_stat.st_ino == t_stat.st_ino and c_stat.st_dev == t_stat.st_dev:
                 saved += t_stat.st_size
@@ -2270,16 +2276,8 @@ def _dedupe_control_python(target_dir: Path, previous_dir: Path) -> int:
                 continue
             if ec._sha256(cand) != ec._sha256(item):
                 continue
-            tmp_link = item.with_name(f".hl-{uuid.uuid4().hex[:8]}-{item.name}")
-            try:
-                os.link(cand, tmp_link)
-                _atomic_mod.replace(tmp_link, item)
+            if _hardlink_replace(cand, item):
                 saved += t_stat.st_size
-            except OSError:
-                try:
-                    tmp_link.unlink(missing_ok=True)
-                except OSError:
-                    pass
         except OSError:
             continue
     return saved
@@ -2324,24 +2322,7 @@ def update_control(ctx: Context, feed: feedmod.Feed, state: State) -> dict:
         section["previous"] = previous
         pointer = control_dir(root) / "active.json"
         payload = json.dumps({"version": pkg.version, "folder": pkg.version, "sha256": pkg.sha256})
-        descriptor, temp = tempfile.mkstemp(prefix=".active-", suffix=".tmp", dir=pointer.parent)
-        try:
-            try:
-                stream = os.fdopen(descriptor, "w", encoding="utf-8")
-            except BaseException:
-                os.close(descriptor)
-                raise
-            with stream:
-                stream.write(payload)
-                stream.flush()
-                os.fsync(stream.fileno())
-            _atomic_mod.replace(temp, pointer)
-        finally:
-            try:
-                if os.path.exists(temp):
-                    os.unlink(temp)
-            except OSError:
-                pass
+        _atomic_write_text(pointer, payload, prefix=".active-")
         keep = {pkg.version} | ({previous["folder"]} if previous and previous.get("folder") else set())
         for entry_dir in control_dir(root).iterdir():
             if entry_dir.is_dir() and entry_dir.name not in keep and not folder_use.in_use(entry_dir):      # (never the Control a running server runs from)
@@ -2415,7 +2396,8 @@ def update_app(ctx: Context, feed: feedmod.Feed) -> dict:
         raise UpdateError(f"the app installer failed its signature check: {exc}; it was deleted", 5) from None
     target_dir = updates_dir(root) / "app"
     target_dir.mkdir(parents=True, exist_ok=True)
-    name = Path(transfer.resolve_ref(transfer.base_of(feed.source), entry["url"]).replace("\\", "/")).name or f"strata-app-{feed.app.version}"
+    raw_name = Path(transfer.resolve_ref(transfer.base_of(feed.source), entry["url"]).replace("\\", "/")).name
+    name = raw_name if raw_name not in ("", ".", "..") else f"strata-app-{feed.app.version}"
     target = target_dir / name
     _atomic_mod.replace(archive, target)
     for other in list(target_dir.iterdir()):

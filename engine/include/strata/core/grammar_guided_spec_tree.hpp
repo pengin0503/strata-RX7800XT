@@ -7,6 +7,7 @@
 #include "strata/core/strata_opt_common.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -66,17 +67,9 @@ public:
     bool empty() const noexcept { return vocab_size_ == 0u; }
     const std::vector<std::uint32_t>& words() const noexcept { return words_; }
 
-    void set(std::size_t token_id) noexcept {
-        if (token_id < vocab_size_) words_[token_id >> 5u] |= (std::uint32_t{1u} << (token_id & 31u));
-    }
-
-    void clear(std::size_t token_id) noexcept {
-        if (token_id < vocab_size_) words_[token_id >> 5u] &= ~(std::uint32_t{1u} << (token_id & 31u));
-    }
-
-    bool test(std::size_t token_id) const noexcept {
-        return token_id < vocab_size_ && ((words_[token_id >> 5u] >> (token_id & 31u)) & 1u) != 0u;
-    }
+    void set(std::size_t token_id) noexcept { if (token_id < vocab_size_) words_[token_id >> 5u] |= (1u << (token_id & 31u)); }
+    void clear(std::size_t token_id) noexcept { if (token_id < vocab_size_) words_[token_id >> 5u] &= ~(1u << (token_id & 31u)); }
+    bool test(std::size_t token_id) const noexcept { return token_id < vocab_size_ && ((words_[token_id >> 5u] >> (token_id & 31u)) & 1u) != 0u; }
 
     void clear_all() noexcept { std::fill(words_.begin(), words_.end(), 0u); }
 
@@ -85,32 +78,32 @@ public:
         mask_trailing_bits();
     }
 
-    std::size_t popcount() const noexcept {
-        std::size_t count = 0u;
-        for (const std::uint32_t w : words_) count += static_cast<std::size_t>(std::popcount(w));
-        return count;
-    }
+    std::size_t popcount() const noexcept { return popcount_prefix(vocab_size_); }
 
     std::size_t popcount_prefix(std::size_t limit) const noexcept {
-        const std::size_t n = std::min(limit, vocab_size_);
-        if (n == 0u) return 0u;
-        const std::size_t full_words = n >> 5u;
+        const std::size_t n = std::min(limit, vocab_size_), full = n >> 5u, rem = n & 31u;
         std::size_t count = 0u;
-        for (std::size_t wi = 0u; wi < full_words; ++wi) {
-            count += static_cast<std::size_t>(std::popcount(words_[wi]));
-        }
-        const std::size_t rem = n & 31u;
-        if (rem != 0u) {
-            count += static_cast<std::size_t>(std::popcount(words_[full_words] & ((std::uint32_t{1u} << rem) - 1u)));
-        }
+        for (std::size_t wi = 0u; wi < full; ++wi) count += static_cast<std::size_t>(std::popcount(words_[wi]));
+        if (rem != 0u) count += static_cast<std::size_t>(std::popcount(words_[full] & ((1u << rem) - 1u)));
         return count;
     }
 
-    bool any() const noexcept {
-        for (const std::uint32_t w : words_) {
-            if (w != 0u) return true;
+    bool any() const noexcept { return std::any_of(words_.begin(), words_.end(), [](std::uint32_t w) noexcept { return w != 0u; }); }
+
+    template <typename Fn>
+    void for_each_set_bit(std::size_t limit, Fn&& fn) const {
+        const std::size_t n = std::min(limit, vocab_size_);
+        for (std::size_t wi = 0u; wi < words_.size(); ++wi) {
+            const std::size_t base = wi << 5u;
+            if (base >= n) break;
+            std::uint32_t w = words_[wi];
+            const std::size_t rem = n - base;
+            if (rem < 32u) w &= ((std::uint32_t{1u} << rem) - 1u);
+            while (w != 0u) {
+                fn(base + static_cast<std::size_t>(std::countr_zero(w)));
+                w &= (w - 1u);
+            }
         }
-        return false;
     }
 
     std::int32_t single_allowed_token() const noexcept {
@@ -130,16 +123,13 @@ public:
 
     std::int32_t first_allowed_token(std::size_t limit) const noexcept {
         const std::size_t n = std::min(limit, vocab_size_);
-        for (std::size_t wi = 0u; wi < words_.size(); ++wi) {
-            const std::size_t base = wi << 5u;
-            if (base >= n) break;
-            std::uint32_t w = words_[wi];
-            const std::size_t rem = n - base;
-            if (rem < 32u) w &= ((std::uint32_t{1u} << rem) - 1u);
+        for (std::size_t wi = 0u; wi < words_.size() && (wi << 5u) < n; ++wi) {
+            const std::size_t base = wi << 5u, rem = n - base;
+            const std::uint32_t w = words_[wi] & (rem < 32u ? ((std::uint32_t{1u} << rem) - 1u) : 0xFFFFFFFFu);
             if (w != 0u) {
                 const std::size_t tok = base + static_cast<std::size_t>(std::countr_zero(w));
-                if (tok > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) return -1;
-                return static_cast<std::int32_t>(tok);
+                return tok <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())
+                           ? static_cast<std::int32_t>(tok) : -1;
             }
         }
         return -1;
@@ -161,33 +151,23 @@ public:
 
         const float neg_inf = -std::numeric_limits<float>::infinity();
         std::size_t masked = 0u, sanitized = 0u;
-
-        for (std::size_t wi = 0u; wi < words_.size(); ++wi) {
-            const std::size_t base = wi << 5u;
-            if (base >= eff) break;
-            const std::size_t end = std::min(base + 32u, eff);
-            const std::uint32_t w = words_[wi];
-
+        for (std::size_t wi = 0u; wi < words_.size() && (wi << 5u) < eff; ++wi) {
+            const std::size_t base = wi << 5u, span = std::min<std::size_t>(32u, eff - base), end = base + span;
+            const std::uint32_t full_mask = (span == 32u) ? 0xFFFFFFFFu : ((1u << span) - 1u);
+            const std::uint32_t w = words_[wi] & full_mask;
             if (w == 0u) {
                 std::fill(logits + base, logits + end, neg_inf);
-                masked += (end - base);
-            } else if (w == 0xFFFFFFFFu && (end - base) == 32u) {
-                for (std::size_t i = base; i < end; ++i) {
-                    if (std::isnan(logits[i])) { logits[i] = neg_inf; ++sanitized; }
-                }
+                masked += span;
+            } else if (w == full_mask) {
+                for (std::size_t i = base; i < end; ++i) if (std::isnan(logits[i])) { logits[i] = neg_inf; ++sanitized; }
             } else {
                 for (std::size_t i = base; i < end; ++i) {
-                    if (((w >> (i - base)) & 1u) == 0u) {
-                        logits[i] = neg_inf;
-                        ++masked;
-                    } else if (std::isnan(logits[i])) {
-                        logits[i] = neg_inf;
-                        ++sanitized;
-                    }
+                    if (((w >> (i - base)) & 1u) == 0u) { logits[i] = neg_inf; ++masked; }
+                    else if (std::isnan(logits[i])) { logits[i] = neg_inf; ++sanitized; }
                 }
             }
         }
-        for (std::size_t i = eff; i < n; ++i) { logits[i] = neg_inf; ++masked; }
+        if (eff < n) { std::fill(logits + eff, logits + n, neg_inf); masked += (n - eff); }
 
         res.applied = true;
         res.masked_count = masked;
@@ -287,21 +267,17 @@ public:
         chain.end_state = start_state;
         if (!is_valid_state(start_state) || max_jump_len == 0u) return chain;
 
-        std::vector<GrammarStateId> visited;
-        visited.reserve(std::min<std::size_t>(max_jump_len + 1u, 64u));
-        visited.push_back(start_state);
-
         GrammarStateId cur = start_state;
         while (chain.tokens.size() < max_jump_len) {
             const auto forced = single_forced_transition(cur, stop_at_accepting);
             if (!forced.has_value()) break;
-            if (std::find(visited.begin(), visited.end(), forced->second) != visited.end()) {
+            if (forced->second == start_state ||
+                std::find(chain.states.begin(), chain.states.end(), forced->second) != chain.states.end()) {
                 chain.hit_cycle = true;
                 break;
             }
             chain.tokens.push_back(forced->first);
             chain.states.push_back(forced->second);
-            visited.push_back(forced->second);
             cur = forced->second;
             chain.end_state = cur;
         }
@@ -387,6 +363,7 @@ public:
         if (max_results == 0u) return out;
         const auto it = buckets_.find(lead_token);
         if (it == buckets_.end()) return out;
+        out.reserve(std::min(max_results, it->second.continuations.size()));
         for (const auto& cont : it->second.continuations) {
             out.push_back(cont);
             if (out.size() >= max_results) break;
@@ -484,21 +461,26 @@ struct GrammarSpecTree {
                ((nodes[query_node].ancestor_mask >> key_node) & 1ULL) != 0ULL;
     }
 
-    std::vector<std::int32_t> path_tokens(std::size_t node_idx) const {
-        if (node_idx >= nodes.size()) return {};
-        std::vector<std::size_t> chain;
+    void append_path_tokens(std::size_t node_idx, std::vector<std::int32_t>& out) const {
+        if (node_idx >= nodes.size()) return;
+        std::array<std::size_t, kGrammarSpecMaxTreeNodes> chain{};
+        std::size_t chain_len = 0u;
         std::int32_t cur = static_cast<std::int32_t>(node_idx);
-        while (cur > 0 && static_cast<std::size_t>(cur) < nodes.size() && chain.size() < nodes.size()) {
-            chain.push_back(static_cast<std::size_t>(cur));
+        const std::size_t limit = std::min(nodes.size(), kGrammarSpecMaxTreeNodes);
+        while (cur > 0 && static_cast<std::size_t>(cur) < nodes.size() && chain_len < limit) {
+            chain[chain_len++] = static_cast<std::size_t>(cur);
             cur = nodes[static_cast<std::size_t>(cur)].parent_idx;
         }
-        std::reverse(chain.begin(), chain.end());
-
-        std::vector<std::int32_t> out;
-        for (const std::size_t idx : chain) {
-            out.push_back(nodes[idx].token_id);
-            out.insert(out.end(), nodes[idx].jump_tokens.begin(), nodes[idx].jump_tokens.end());
+        for (std::size_t i = chain_len; i > 0u; --i) {
+            const auto& node = nodes[chain[i - 1u]];
+            out.push_back(node.token_id);
+            out.insert(out.end(), node.jump_tokens.begin(), node.jump_tokens.end());
         }
+    }
+
+    std::vector<std::int32_t> path_tokens(std::size_t node_idx) const {
+        std::vector<std::int32_t> out;
+        append_path_tokens(node_idx, out);
         return out;
     }
 
@@ -537,16 +519,22 @@ inline MaskedGreedyResult masked_greedy_argmax(const std::vector<float>& logits,
     float best_val = -std::numeric_limits<float>::infinity();
     bool have_best = false;
 
-    for (std::size_t i = 0u; i < limit; ++i) {
-        if (use_mask && !mask->test(i)) continue;
+    auto visit = [&](std::size_t i) noexcept {
         const float v = logits[i];
-        if (std::isnan(v)) { ++res.non_finite_sanitized; continue; }
+        if (std::isnan(v)) { ++res.non_finite_sanitized; return; }
         if (!have_best || v > best_val) {
             best_val = v;
             best_tok = static_cast<std::int32_t>(i);
             have_best = true;
         }
+    };
+
+    if (use_mask) {
+        mask->for_each_set_bit(limit, visit);
+    } else {
+        for (std::size_t i = 0u; i < limit; ++i) visit(i);
     }
+
     if (!have_best) best_tok = use_mask ? mask->first_allowed_token(limit) : 0;
     res.token_id = best_tok;
     return res;
@@ -571,75 +559,78 @@ public:
         if (!fsm.is_valid_state(root_state)) return tree;
 
         const std::size_t max_nodes = config_.max_nodes;
+        tree.nodes.reserve(max_nodes);
+        tree.children.reserve(max_nodes);
+
         GrammarSpecTreeNode root{};
         root.token_id = root_token;
-        root.entry_grammar_state = root_state;
-        root.grammar_state = root_state;
+        root.entry_grammar_state = root.grammar_state = root_state;
         root.ancestor_mask = 1ULL;
         tree.nodes.push_back(std::move(root));
         tree.children.emplace_back();
 
         if (max_nodes <= 1u || config_.max_depth == 0u) return tree;
 
+        struct PendingCandidate {
+            std::size_t parent_idx; std::int32_t token_id; GrammarStateId entry_state;
+            float token_log_prob, cum_log_prob, cum_prob;
+        };
+        struct LegalLogit { std::int32_t token_id; GrammarStateId next_state; float logit; bool is_pos_inf; };
+
+        std::vector<std::int32_t> full_prefix = base_prefix;
         std::vector<std::size_t> frontier = {0u};
+        std::vector<PendingCandidate> level_candidates;
+        std::vector<LegalLogit> legal;
+
         for (std::uint32_t depth = 1u;
              depth <= config_.max_depth && !frontier.empty() && tree.nodes.size() < max_nodes;
              ++depth) {
-            struct PendingCandidate {
-                std::size_t parent_idx = 0u;
-                std::int32_t token_id = -1;
-                GrammarStateId entry_state = kInvalidGrammarState;
-                float token_log_prob = -std::numeric_limits<float>::infinity();
-                float cum_log_prob = -std::numeric_limits<float>::infinity();
-                float cum_prob = 0.0f;
-            };
-            std::vector<PendingCandidate> level_candidates;
+            level_candidates.clear();
 
             for (const std::size_t parent_idx : frontier) {
                 const GrammarSpecTreeNode& parent = tree.nodes[parent_idx];
                 const GrammarStateId p_state = parent.grammar_state;
                 const GrammarBitmask* mask = fsm.bitmask_for_state(p_state);
-                if (mask == nullptr) continue;
+                if (mask == nullptr || !draft_logits_fn) continue;
 
-                std::vector<std::int32_t> full_prefix = base_prefix;
-                const auto path = tree.path_tokens(parent_idx);
-                full_prefix.insert(full_prefix.end(), path.begin(), path.end());
+                full_prefix.resize(base_prefix.size());
+                tree.append_path_tokens(parent_idx, full_prefix);
 
-                std::vector<float> logits = draft_logits_fn ? draft_logits_fn(full_prefix) : std::vector<float>{};
+                const std::vector<float> logits = draft_logits_fn(full_prefix);
                 if (logits.empty()) continue;
 
-                const GrammarMaskApplyResult apply_res = mask->apply_to_logits(logits.data(), logits.size());
-                tree.stats.non_finite_logits_sanitized += apply_res.non_finite_sanitized;
-                if (apply_res.fallback_all_zero) {
+                const std::size_t eff = std::min(logits.size(), mask->vocab_size());
+                const std::size_t allowed = mask->popcount_prefix(eff);
+                if (allowed == 0u) {
                     ++tree.stats.all_masked_fallbacks;
                     continue;
                 }
-                tree.stats.draft_candidates_evaluated += apply_res.effective_vocab;
-                tree.stats.draft_candidates_masked_by_grammar += apply_res.masked_count;
+                tree.stats.draft_candidates_evaluated += eff;
+                tree.stats.draft_candidates_masked_by_grammar += (logits.size() - allowed);
 
-                struct LegalLogit { std::int32_t token_id; float logit; bool is_pos_inf; };
-                std::vector<LegalLogit> legal;
-                legal.reserve(apply_res.allowed_count);
+                legal.clear();
+                legal.reserve(allowed);
                 float max_finite = -std::numeric_limits<float>::infinity();
                 std::size_t pos_inf_count = 0u;
 
-                for (std::size_t tok = 0u; tok < apply_res.effective_vocab; ++tok) {
-                    if (!mask->test(tok)) continue;
-                    if (fsm.transition(p_state, static_cast<std::int32_t>(tok)) == kInvalidGrammarState) continue;
+                mask->for_each_set_bit(eff, [&](std::size_t tok) {
                     float v = logits[tok];
                     if (std::isnan(v)) {
                         ++tree.stats.non_finite_logits_sanitized;
                         v = -std::numeric_limits<float>::infinity();
                     }
+                    const auto tok_i32 = static_cast<std::int32_t>(tok);
+                    const GrammarStateId next_st = fsm.transition(p_state, tok_i32);
+                    if (next_st == kInvalidGrammarState) return;
                     if (std::isinf(v) && v > 0.0f) {
                         ++tree.stats.non_finite_logits_sanitized;
                         ++pos_inf_count;
-                        legal.push_back({static_cast<std::int32_t>(tok), v, true});
+                        legal.push_back({tok_i32, next_st, v, true});
                     } else {
                         if (std::isfinite(v) && v > max_finite) max_finite = v;
-                        legal.push_back({static_cast<std::int32_t>(tok), v, false});
+                        legal.push_back({tok_i32, next_st, v, false});
                     }
-                }
+                });
                 if (legal.empty()) continue;
 
                 double sum_exp = 0.0;
@@ -655,13 +646,13 @@ public:
                                          ? (static_cast<double>(max_finite) + std::log(sum_exp))
                                          : 0.0;
 
-                std::sort(legal.begin(), legal.end(), [](const LegalLogit& a, const LegalLogit& b) {
-                    if (a.is_pos_inf != b.is_pos_inf) return a.is_pos_inf;
-                    if (a.logit != b.logit) return a.logit > b.logit;
-                    return a.token_id < b.token_id;
-                });
-
                 const std::size_t per_parent_keep = std::min(legal.size(), config_.top_b_per_level);
+                std::partial_sort(legal.begin(), legal.begin() + static_cast<std::ptrdiff_t>(per_parent_keep),
+                                  legal.end(), [](const LegalLogit& a, const LegalLogit& b) noexcept {
+                                      if (a.is_pos_inf != b.is_pos_inf) return a.is_pos_inf;
+                                      return (a.logit != b.logit) ? (a.logit > b.logit) : (a.token_id < b.token_id);
+                                  });
+
                 for (std::size_t k = 0u; k < per_parent_keep; ++k) {
                     const auto& item = legal[k];
                     float lp = -std::numeric_limits<float>::infinity();
@@ -682,35 +673,32 @@ public:
                         continue;
                     }
                     level_candidates.push_back(PendingCandidate{
-                        parent_idx, item.token_id, fsm.transition(p_state, item.token_id), lp, cum_lp, cum_p});
+                        parent_idx, item.token_id, item.next_state, lp, cum_lp, cum_p});
                 }
             }
 
             if (level_candidates.empty()) break;
 
-            std::sort(level_candidates.begin(), level_candidates.end(),
-                      [](const PendingCandidate& a, const PendingCandidate& b) {
-                          if (a.cum_log_prob != b.cum_log_prob) return a.cum_log_prob > b.cum_log_prob;
-                          if (a.parent_idx != b.parent_idx) return a.parent_idx < b.parent_idx;
-                          return a.token_id < b.token_id;
-                      });
-
             const std::size_t beam_cap = std::min(level_candidates.size(), config_.top_b_per_level);
+            std::partial_sort(level_candidates.begin(),
+                              level_candidates.begin() + static_cast<std::ptrdiff_t>(beam_cap),
+                              level_candidates.end(), [](const PendingCandidate& a, const PendingCandidate& b) noexcept {
+                                  if (a.cum_log_prob != b.cum_log_prob) return a.cum_log_prob > b.cum_log_prob;
+                                  return (a.parent_idx != b.parent_idx) ? (a.parent_idx < b.parent_idx) : (a.token_id < b.token_id);
+                              });
             tree.stats.pruned_level_beam += (level_candidates.size() - beam_cap);
 
-            std::vector<std::size_t> next_frontier;
-            next_frontier.reserve(beam_cap);
+            frontier.clear();
             for (std::size_t i = 0u; i < beam_cap; ++i) {
                 if (tree.nodes.size() >= max_nodes) {
                     tree.stats.pruned_node_budget += (beam_cap - i);
                     break;
                 }
                 const auto& c = level_candidates[i];
-                next_frontier.push_back(append_node_with_jump_forward(
+                frontier.push_back(append_node_with_jump_forward(
                     tree, fsm, c.parent_idx, c.token_id, c.entry_state,
                     c.token_log_prob, c.cum_log_prob, c.cum_prob, GrammarSpecNodeSource::DraftBeam));
             }
-            frontier = std::move(next_frontier);
         }
 
         if (config_.enable_lookahead_injection && lookahead_pool != nullptr && tree.nodes.size() < max_nodes) {
@@ -739,28 +727,20 @@ private:
         const std::size_t new_idx = tree.nodes.size();
         const GrammarSpecTreeNode& parent = tree.nodes[parent_idx];
 
-        GrammarSpecTreeNode node{};
-        node.token_id = token_id;
-        node.parent_idx = static_cast<std::int32_t>(parent_idx);
-        node.depth = parent.depth + 1u;
-        node.start_token_offset = parent.end_token_offset() + 1;
-        node.entry_grammar_state = entry_state;
-        node.grammar_state = entry_state;
-        node.token_log_prob = token_log_prob;
-        node.cum_log_prob = cum_log_prob;
-        node.cum_prob = cum_prob;
-        node.ancestor_mask = parent.ancestor_mask | (1ULL << new_idx);
-        node.source = source;
+        GrammarSpecTreeNode node{token_id, {}, static_cast<std::int32_t>(parent_idx),
+                                 parent.depth + 1u, parent.end_token_offset() + 1,
+                                 entry_state, entry_state, token_log_prob, cum_log_prob, cum_prob,
+                                 parent.ancestor_mask | (1ULL << new_idx), source};
 
         if (config_.enable_jump_forward && config_.max_jump_len > 0u) {
-            const JumpForwardChain chain = fsm.extract_jump_forward_chain(
+            JumpForwardChain chain = fsm.extract_jump_forward_chain(
                 entry_state, config_.max_jump_len, config_.stop_jump_at_accepting);
             if (chain.hit_cycle) ++tree.stats.jump_forward_cycles_detected;
             if (!chain.empty()) {
-                node.jump_tokens = chain.tokens;
+                tree.stats.jump_forward_tokens_compressed += chain.tokens.size();
+                node.jump_tokens = std::move(chain.tokens);
                 node.grammar_state = chain.end_state;
                 ++tree.stats.jump_forward_edges_created;
-                tree.stats.jump_forward_tokens_compressed += chain.tokens.size();
             }
         }
         if (node.depth > tree.stats.max_reached_depth) tree.stats.max_reached_depth = node.depth;
@@ -930,10 +910,10 @@ inline ConstrainedTreeVerifyResult verify_constrained_tree_greedy(
     }
     std::vector<std::vector<float>> node_logits;
     node_logits.reserve(tree.num_nodes());
+    std::vector<std::int32_t> full_prefix = base_prefix;
     for (std::size_t i = 0u; i < tree.num_nodes(); ++i) {
-        std::vector<std::int32_t> full_prefix = base_prefix;
-        const auto path = tree.path_tokens(i);
-        full_prefix.insert(full_prefix.end(), path.begin(), path.end());
+        full_prefix.resize(base_prefix.size());
+        tree.append_path_tokens(i, full_prefix);
         node_logits.push_back(target_logits_fn(full_prefix));
     }
     return verify_constrained_tree_greedy(tree, fsm, root_state, node_logits);

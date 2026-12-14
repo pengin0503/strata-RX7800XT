@@ -55,6 +55,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     memory_plan_test
     slot_sample_runs_test
     verify_mapped_test
+    device_hits_plan_test
     batch_layout_fast_test
     guarded_head_test
     greedy_split_test
@@ -69,6 +70,9 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     endif()
     if(NOT EXISTS "${_strata_hf_src}" AND _strata_hf_test STREQUAL "verify_replay_host_test")
       set(_strata_hf_src "${_strata_hf_repo_root}/engine/tests/core/verify_replay_host_test.cpp")
+    endif()
+    if(NOT EXISTS "${_strata_hf_src}" AND _strata_hf_test STREQUAL "device_hits_plan_test")
+      set(_strata_hf_src "${_strata_hf_repo_root}/engine/src/core/device_hits_plan_test.cpp")
     endif()
     if(EXISTS "${_strata_hf_src}" AND NOT TARGET ${_strata_hf_test})
       add_executable(${_strata_hf_test} "${_strata_hf_src}")

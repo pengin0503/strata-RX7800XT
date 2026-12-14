@@ -18,6 +18,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -476,6 +477,63 @@ int main(int argc, char** argv) {
         if (wrong || dq_wrong) ++bad;
         cudaFree(dx); cudaFree(dy); cudaFree(db); cudaFree(dq);
     }
+
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__))
+    // A mixed-size, mixed-alignment mapped batch captured once and replayed
+    // with new host values. Both the legacy and packed grids must preserve
+    // every raw word, including holes and the zero-length descriptor.
+    {
+        using namespace strata::kernels;
+        constexpr size_t count = 40000;
+        constexpr size_t bytes = count * sizeof(uint32_t);
+        const size_t off[] = {4, 32776, 33001, 33200, 33301};
+        const int64_t len[] = {32768, 64, 65, 0, 4099};
+        uint32_t* host = nullptr;
+        uint32_t* alias = nullptr;
+        uint32_t* dev = nullptr;
+        cudaStream_t stream = nullptr;
+        check(cudaHostAlloc((void**) &host, bytes, cudaHostAllocMapped), "multi-copy mapped host");
+        check(cudaHostGetDevicePointer((void**) &alias, host, 0), "multi-copy alias");
+        check(cudaMalloc(&dev, bytes), "multi-copy output");
+        check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "multi-copy stream");
+        MappedCopy copies[5];
+        for (int i = 0; i < 5; ++i) copies[i] = {dev + off[i], alias + off[i], len[i]};
+        const char* old_multi = std::getenv("STRATA_MTP_MULTI_COPY");
+        const char* old_packed = std::getenv("STRATA_MTP_MULTI_COPY_PACK_GRID");
+        const bool had_multi = old_multi != nullptr, had_packed = old_packed != nullptr;
+        const std::string multi_value = had_multi ? old_multi : "";
+        const std::string packed_value = had_packed ? old_packed : "";
+        setenv("STRATA_MTP_MULTI_COPY", "1", 1);
+        std::vector<uint32_t> got(count), want(count);
+        for (bool packed : {false, true}) {
+            setenv("STRATA_MTP_MULTI_COPY_PACK_GRID", packed ? "1" : "0", 1);
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "multi-copy capture");
+            copy_from_mapped_multi(copies, 5, stream);
+            check(cudaStreamEndCapture(stream, &graph), "multi-copy capture end");
+            check(cudaGraphInstantiate(&exec, graph, 0), "multi-copy instantiate");
+            for (uint32_t pass = 0; pass < 2; ++pass) {
+                for (size_t j = 0; j < count; ++j) host[j] = uint32_t(j * 2654435761u) ^ (pass * 0x12345678u);
+                std::fill(want.begin(), want.end(), 0xa5a5a5a5u);
+                for (int i = 0; i < 5; ++i)
+                    std::memcpy(want.data() + off[i], host + off[i], size_t(len[i]) * sizeof(uint32_t));
+                check(cudaMemsetAsync(dev, 0xa5, bytes, stream), "multi-copy output guards");
+                check(cudaGraphLaunch(exec, stream), "multi-copy replay");
+                check(cudaMemcpyAsync(got.data(), dev, bytes, cudaMemcpyDeviceToHost, stream), "multi-copy result");
+                check(cudaStreamSynchronize(stream), "multi-copy sync");
+                if (got != want) ++bad;
+            }
+            check(cudaGraphExecDestroy(exec), "multi-copy exec destroy");
+            check(cudaGraphDestroy(graph), "multi-copy graph destroy");
+        }
+        if (had_multi) setenv("STRATA_MTP_MULTI_COPY", multi_value.c_str(), 1); else unsetenv("STRATA_MTP_MULTI_COPY");
+        if (had_packed) setenv("STRATA_MTP_MULTI_COPY_PACK_GRID", packed_value.c_str(), 1); else unsetenv("STRATA_MTP_MULTI_COPY_PACK_GRID");
+        cudaStreamDestroy(stream);
+        cudaFree(dev);
+        cudaFreeHost(host);
+    }
+#endif
 
     std::printf("\nelementwise: %d failures\n", bad);
     if (bad) return 1;

@@ -1,5 +1,6 @@
 // src/kernels/cuda/elementwise.cu - P2.S5 + PR #19 W2-04: Wave32-tuned glue kernels.
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/mapped_copy_grid.hpp"
 #include "strata/kernels/dp4a.hpp"
 
 #include "strata/kernels/bf16_bits.hpp"
@@ -458,11 +459,7 @@ copy_i32_from_mapped_kernel(int32_t* __restrict__ dst, const volatile int32_t* s
 
 struct MappedCopies { MappedCopy c[8]; };
 
-__global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 4)
-copy_from_mapped_multi_kernel(MappedCopies a) {
-    const MappedCopy c = a.c[blockIdx.y];
-    const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t st = (int64_t) gridDim.x * blockDim.x;
+__device__ __forceinline__ void copy_mapped_range(MappedCopy c, int64_t i0, int64_t st) {
     if ((c.words & 3) == 0 && ((uintptr_t) c.dst & 15u) == 0u && ((uintptr_t) c.src & 15u) == 0u) {
         const volatile float4* s = (const volatile float4*) c.src;
         for (int64_t i = i0; i < (c.words >> 2); i += st) ((float4*) c.dst)[i] = const_cast<const float4*>(s)[i];
@@ -470,6 +467,23 @@ copy_from_mapped_multi_kernel(MappedCopies a) {
         const volatile int32_t* s = (const volatile int32_t*) c.src;
         for (int64_t i = i0; i < c.words; i += st) ((int32_t*) c.dst)[i] = s[i];
     }
+}
+
+__global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 4)
+copy_from_mapped_multi_kernel(MappedCopies a) {
+    const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t st = (int64_t) gridDim.x * blockDim.x;
+    copy_mapped_range(a.c[blockIdx.y], i0, st);
+}
+
+__global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 4)
+copy_from_mapped_packed_kernel(MappedCopies a, MappedCopyGrid g) {
+    unsigned slot = 0;
+    while (slot < 7 && blockIdx.x >= g.end[slot]) ++slot;
+    const unsigned first = slot ? g.end[slot - 1] : 0;
+    const int64_t i0 = (int64_t) (blockIdx.x - first) * blockDim.x + threadIdx.x;
+    const int64_t st = (int64_t) (g.end[slot] - first) * blockDim.x;
+    copy_mapped_range(a.c[slot], i0, st);
 }
 
 template <bool Bf16>
@@ -649,6 +663,16 @@ void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
     }
     const int64_t units = (most + 3) / 4;
     const unsigned bx = (unsigned) ((units + 255) / 256 < 32 ? (units + 255) / 256 : 32);
+    const unsigned legacy_blocks = (bx < 1 ? 1 : bx) * (unsigned) n;
+    const char* packed = std::getenv("STRATA_MTP_MULTI_COPY_PACK_GRID");
+    if (packed && packed[0] == '1' && packed[1] == '\0') {
+        const MappedCopyGrid g = mapped_copy_grid(copies, n, THREADS);
+        if (g.blocks && g.blocks < legacy_blocks) {
+            copy_from_mapped_packed_kernel<<<g.blocks, THREADS, 0, (cudaStream_t) stream>>>(a, g);
+            check_launch("copy_from_mapped_packed");
+            return;
+        }
+    }
     copy_from_mapped_multi_kernel<<<dim3(bx < 1 ? 1 : bx, (unsigned) n), THREADS, 0, (cudaStream_t) stream>>>(a);
     check_launch("copy_from_mapped_multi");
 }

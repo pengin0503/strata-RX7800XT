@@ -1,5 +1,6 @@
 // CPU descriptor oracle: the graph kernels themselves need gfx1101 replay.
 #include "strata/core/verify_mapped.hpp"
+#include "strata/kernels/mapped_copy_grid.hpp"
 
 #include <algorithm>
 #include <iostream>
@@ -78,5 +79,41 @@ int main() {
             offset += mt * width;
         }
     }
-    std::cout << "3000 commit layouts + 864 input shapes OK\n";
+    // The packed launch assigns only useful blocks to each copy, but the
+    // per-copy grid stride must still cover every word/vector exactly once.
+    using namespace strata::kernels;
+    alignas(16) int32_t da[4] = {}, sa[4] = {};
+    MappedCopy c[8] = {{da, sa, 32768}, {da, sa, 64}, {da, sa, 64}, {da, sa, 64}};
+    auto grid = mapped_copy_grid(c, 4, 256);
+    CHECK(grid.blocks == 35 && grid.end[0] == 32 && grid.end[1] == 33 && grid.end[2] == 34 && grid.end[3] == 35);
+    for (int k = 0; k < 2000; ++k) {
+        const int n = 1 + gen() % 8;
+        for (int i = 0; i < n; ++i) {
+            int64_t w = gen() % 100000;
+            if (k % 4 == 0) w &= ~3ll;
+            if (i % 3 == 0 && k % 3 == 0) w = 0;
+            c[i] = {da + (gen() % 2), sa, w};
+        }
+        grid = mapped_copy_grid(c, n, 256);
+        unsigned prev = 0;
+        for (int i = 0; i < n; ++i) {
+            const bool vec = c[i].words % 4 == 0 && c[i].dst == da;
+            const int64_t units = vec ? c[i].words / 4 : c[i].words;
+            const unsigned blocks = grid.end[i] - prev;
+            CHECK(blocks == (units ? std::min<int64_t>(32, (units + 255) / 256) : 0));
+            if (units) {
+                std::vector<uint8_t> visits(units);
+                for (unsigned b = prev; b < grid.end[i]; ++b)
+                    for (unsigned t = 0; t < 256; ++t)
+                        for (int64_t j = (b - prev) * 256 + t; j < units; j += blocks * 256) ++visits[j];
+                CHECK(std::all_of(visits.begin(), visits.end(), [](int v) { return v == 1; }));
+            }
+            prev = grid.end[i];
+        }
+        CHECK(grid.blocks == prev);
+    }
+    c[0] = {da, sa, INT64_MAX};
+    CHECK(mapped_copy_grid(c, 1, 256).blocks == 32);
+    CHECK(mapped_copy_grid(c, 0, 256).blocks == 0 && mapped_copy_grid(c, 9, 256).blocks == 0);
+    std::cout << "3000 commit layouts + 864 input shapes + 2000 packed grids OK\n";
 }

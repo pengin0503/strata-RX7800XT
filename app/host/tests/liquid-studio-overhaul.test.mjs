@@ -234,7 +234,9 @@ test('True Liquid Glass shell, floating chat chrome, glass ReasoningBlock, and S
   assert.ok(toolbarBodies.some((b) => /backdrop-filter:\s*var\(--st-material-regular\)/.test(b)), '.chat-toolbar applies frosted glass');
 
   // Chat tracks floating composer height into --st-composer-clearance
-  assert.match(chat, /--st-composer-clearance/);
+  assert.match(chat, /useComposerClearance\(wrapRef\)/);
+  const helpers = read('src/screens/ChatHelpers.ts');
+  assert.match(helpers, /function useComposerClearance\([\s\S]*?style\.setProperty\('--st-composer-clearance'/);
 
   // Interactive glass ReasoningBlock
   assert.match(rz, /className="rz__icon"/);

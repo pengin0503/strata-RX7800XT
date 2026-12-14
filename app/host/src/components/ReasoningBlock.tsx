@@ -6,12 +6,65 @@ import { formatStepDuration, hasMeaningfulWorkSteps, type WorkLogStep } from '..
 import { Icon } from './ui';
 import { Rx7800XtThinkingPanel } from './rx7800xt/Rx7800XtThinkingPanel';
 import { extendActiveSessionThinkingBudget, useStore } from '../lib/store';
-import { loadDesktopMixUiPrefs } from '../lib/mixServeDesktopBridge.mjs';
+import { DESKTOP_MIX_UI_PREFS_STORAGE_KEY, loadDesktopMixUiPrefs } from '../lib/mixServeDesktopBridge.mjs';
 
 const PARA_SPLIT_RE = /\r?\n\s*\r?\n/;
 const READ_MSG_RE = /^(?:read|reading) your message$/i;
 const EMPTY_PARAGRAPHS: string[] = [];
 const EMPTY_STEPS: WorkLogStep[] = [];
+
+// Collapsed history rows need neither a store subscription nor a pair of
+// window listeners. Only the expanded reasoning detail uses this budget.
+function ReasoningDetails({ message, thinking, elapsedMs, onOpenChange }: {
+  message: ChatMessage;
+  thinking: boolean;
+  elapsedMs: number;
+  onOpenChange: (next: boolean) => void;
+}) {
+  const sessionThinkBudget = useStore(
+    s => s.sessions.find(sess => sess.id === s.activeSession)?.preferences?.thinkingBudget
+  );
+  const useFallback = sessionThinkBudget == null;
+  const [prefsThinkBudget, setPrefsThinkBudget] = useState<number | undefined>(
+    () => useFallback ? loadDesktopMixUiPrefs().thinkBudget : undefined
+  );
+  useEffect(() => {
+    if (!useFallback || typeof window === 'undefined') return undefined;
+    const syncPrefs = () => setPrefsThinkBudget(loadDesktopMixUiPrefs().thinkBudget);
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key === DESKTOP_MIX_UI_PREFS_STORAGE_KEY) syncPrefs();
+    };
+    const onMixConfig = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ thinkBudget?: number } | undefined>).detail;
+      if (typeof detail?.thinkBudget === 'number' && Number.isFinite(detail.thinkBudget)) {
+        setPrefsThinkBudget(detail.thinkBudget);
+      } else {
+        syncPrefs();
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('strata:rx7800xt-mix-config', onMixConfig);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('strata:rx7800xt-mix-config', onMixConfig);
+    };
+  }, [useFallback]);
+  const text = message.reasoning ?? '';
+  const tokens = Math.ceil(text.length / 4);
+  const budget = sessionThinkBudget ?? prefsThinkBudget ?? 0;
+  return <Rx7800XtThinkingPanel
+    thinkingText={text}
+    thinkingTokens={tokens}
+    estimated
+    elapsedMs={elapsedMs}
+    prefillTokS={message.promptTps ?? null}
+    decodeTokS={message.tps ?? null}
+    truncated={!thinking && budget > 0 && tokens >= budget}
+    currentThinkBudget={budget}
+    onOpenChange={onOpenChange}
+    onExtendThinking={extendActiveSessionThinkingBudget}
+  />;
+}
 
 /**
  * Unified quiet reasoning & progress trace above the assistant's answer (Antigravity style):
@@ -31,30 +84,6 @@ export function ReasoningBlock({
   const [open, setOpen] = useState(false);
   const [panelOpen, setPanelOpen] = useState(false);
   const [stick, setStick] = useState(true);
-  const sessionThinkBudget = useStore(
-    s => s.sessions.find(sess => sess.id === s.activeSession)?.preferences?.thinkingBudget
-  );
-  const [prefsThinkBudget, setPrefsThinkBudget] = useState<number | undefined>(
-    () => loadDesktopMixUiPrefs().thinkBudget
-  );
-  useEffect(() => {
-    if (typeof window === 'undefined') return undefined;
-    const syncPrefs = () => setPrefsThinkBudget(loadDesktopMixUiPrefs().thinkBudget);
-    const onMixConfig = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ thinkBudget?: number } | undefined>).detail;
-      if (typeof detail?.thinkBudget === 'number' && Number.isFinite(detail.thinkBudget)) {
-        setPrefsThinkBudget(detail.thinkBudget);
-      } else {
-        syncPrefs();
-      }
-    };
-    window.addEventListener('storage', syncPrefs);
-    window.addEventListener('strata:rx7800xt-mix-config', onMixConfig);
-    return () => {
-      window.removeEventListener('storage', syncPrefs);
-      window.removeEventListener('strata:rx7800xt-mix-config', onMixConfig);
-    };
-  }, []);
   const thinking = !!message.streaming && message.reasoningMs === undefined && !message.content;
   const startMs = message.reasoningStartedAt ?? (message.at ? Date.parse(message.at) : NaN);
   const [now, setNow] = useState(() => Date.now());
@@ -77,9 +106,6 @@ export function ReasoningBlock({
   const liveTook = thinking && Number.isFinite(startMs) ? thoughtDuration(Math.max(0, now - startMs)) : null;
   const fallbackMs = message.reasoningMs ?? (typeof totalDurationMs === 'number' && Number.isFinite(totalDurationMs) && totalDurationMs >= 1000 ? totalDurationMs : undefined);
   const elapsedMs = thinking && Number.isFinite(startMs) ? Math.max(0, now - startMs) : (fallbackMs ?? 0);
-  const estThinkTokens = text ? Math.max(1, Math.ceil(text.length / 4)) : 0;
-  const currentThinkBudget = sessionThinkBudget ?? prefsThinkBudget ?? 0;
-  const thinkTruncated = !thinking && currentThinkBudget > 0 && estThinkTokens >= currentThinkBudget;
   const took = thoughtDuration(fallbackMs);
   const label = thinking ? lastReasoningLine(text) || tr('Thinking…') : took ? tr('Thought for {0}', [took]) : tr('Reasoning');
   const paragraphs = useMemo(
@@ -122,18 +148,7 @@ export function ReasoningBlock({
       ) : null}
       {open ? (
         <div className="rz__body" ref={body} tabIndex={0} aria-label={tr('Model reasoning')} onScroll={e => setStick(atBottom(e.currentTarget))}>
-          <Rx7800XtThinkingPanel
-            thinkingText={text}
-            thinkingTokens={estThinkTokens}
-            elapsedMs={elapsedMs}
-            prefillTokS={message.promptTps ?? null}
-            decodeTokS={message.tps ?? null}
-            truncated={thinkTruncated}
-            currentThinkBudget={currentThinkBudget}
-            defaultOpen={false}
-            onOpenChange={setPanelOpen}
-            onExtendThinking={extendActiveSessionThinkingBudget}
-          />
+          <ReasoningDetails message={message} thinking={thinking} elapsedMs={elapsedMs} onOpenChange={setPanelOpen}/>
           {!panelOpen ? (paragraphs.length > 1 ? paragraphs.map((para, idx) => <p className="rz__para" key={idx}>{para}</p>) : text) : null}
         </div>
       ) : null}

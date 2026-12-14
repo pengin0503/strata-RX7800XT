@@ -1,3 +1,4 @@
+import { sessionContextUsed } from '../lib/chat-metrics';
 import { tr } from '../lib/i18n';
 import { modelFamilyIcon } from '../lib/model-icons';
 import { useEffect, useRef, useState } from 'react';
@@ -100,9 +101,7 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
     const mode = modes.find(m => m.value === (session?.preferences?.mode ?? defaultMode)) ?? modes.find(m => m.value === 'manual') ?? modes[0];
     const effort = activeEfforts.includes(session?.preferences?.thinking ?? '') ? session!.preferences!.thinking! : (isHy4Active ? 'High' : isInklingActive ? 'Low' : 'Medium');
     const budget = session?.preferences?.thinkingBudget ?? 0;
-    const tokensIn = typeof session?.tokensIn === 'number' && Number.isFinite(session.tokensIn) ? session.tokensIn : 0;
-    const tokensOut = typeof session?.tokensOut === 'number' && Number.isFinite(session.tokensOut) ? session.tokensOut : 0;
-    const usedTokens = Math.max(0, tokensIn + tokensOut);
+    const usedTokens = sessionContextUsed(session);
     const promptTokens = draft ? Math.ceil(draft.length / 4) : 0;
     const defaultOsProfile: OsProfileId = hardwarePlatform === 'win32'
         ? 'windows_11_wddm'
@@ -252,6 +251,7 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
     {!remoteModel && (
       <Rx7800XtContextRing
         usedTokens={usedTokens}
+        currentCtx={nativeModel?.status === 'ready' ? nativeModel.metrics?.engine?.max_context ?? nativeModel.context : undefined}
         promptText={draft}
         promptTokens={promptTokens}
         osProfile={defaultOsProfile}

@@ -220,3 +220,13 @@ test("strict isNumericInput rejects Infinity, boolean, whitespace-only, array, a
     assert.equal(ring.radius, 8);
   }
 });
+
+test("context planning includes the incoming prompt without counting it as resident history", () => {
+  const tuned = computeZeroConfigAutoTune({
+    usedTokens: 8000, promptTokens: 25000, currentCtx: 32768, osProfile: "ubuntu_2404_display",
+  });
+  assert.equal(tuned.nCtx, 65536);
+  assert.equal(computeContextRingState({ usedTokens: 8000, autoTune: tuned }).usedTokens, 8000);
+  assert.equal(computeZeroConfigAutoTune({ usedTokens: 3000, promptTokens: 0, currentCtx: 8192 }).nCtx, 8192);
+  assert.equal(computeZeroConfigAutoTune({ usedTokens: 3000, promptTokens: 190000, osProfile: "windows_11_wddm" }).nCtx, 131072);
+});

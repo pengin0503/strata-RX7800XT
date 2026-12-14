@@ -350,7 +350,7 @@ export function saveLastLoadedModel(
 export function loadLastLoadedModel(storage?: StorageLike): RememberedModelRecord | null;
 export function clearLastLoadedModel(storage?: StorageLike): void;
 
-export function loadDesktopMixUiPrefs(storage?: StorageLike): DesktopMixUiPrefs;
+export function loadDesktopMixUiPrefs(storage?: StorageLike, fallbackMethod?: DesktopLoraMergeMethod): DesktopMixUiPrefs;
 export function saveDesktopMixUiPrefs(
   prefs: Partial<DesktopMixUiPrefs>,
   storage?: StorageLike
@@ -362,6 +362,7 @@ export function formatThinkingSpeedSummary(opts?: {
   prefillTokS?: number | null;
   decodeTokS?: number | null;
   truncated?: boolean;
+  estimated?: boolean;
 }): ThinkingSpeedSummary;
 
 export function resolveDesktopSafeCapMib(osProfile?: string): number;

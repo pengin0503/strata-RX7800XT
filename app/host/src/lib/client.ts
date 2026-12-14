@@ -196,9 +196,6 @@ export async function streamPost(
       }
       if (signal?.aborted) break;
       buffer += decoder.decode(value, { stream: true });
-      if (buffer.length > MAX_STREAM_LINE_CHARS && !buffer.includes('\n')) {
-        throw new ApiError('Stream frame exceeded maximum size', 413);
-      }
       let start = 0;
       let idx: number;
       while ((idx = buffer.indexOf('\n', start)) >= 0) {
@@ -210,6 +207,7 @@ export async function streamPost(
         if (!line) continue;
         const parsed = parseObjectFrame(line);
         if (parsed) onFrame(parsed);
+        if (signal?.aborted) return;
       }
       if (start > 0) buffer = buffer.slice(start);
       if (buffer.length > MAX_STREAM_LINE_CHARS) {
@@ -226,7 +224,7 @@ export async function streamPost(
     }
   } finally {
     signal?.removeEventListener('abort', onAbort);
-    if (!streamDone) void reader.cancel().catch(() => {});
+    if (!streamDone && !signal?.aborted) void reader.cancel().catch(() => {});
     try { reader.releaseLock(); } catch { /* ignore release errors on cancelling stream */ }
   }
 }

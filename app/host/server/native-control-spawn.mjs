@@ -2,6 +2,7 @@
 import { existsSync, readFileSync, writeFileSync, renameSync, rmSync } from 'node:fs';
 import { join, resolve, sep, delimiter } from 'node:path';
 import { createServer } from 'node:net';
+import { StringDecoder } from 'node:string_decoder';
 import { installerEnvironment, UPDATE_LOCK_HELD } from './control-runtime.mjs';
 import { withoutParallel, FALLBACK_NOTE } from './native-parallel.mjs';
 import { saferStart } from './native-resources.mjs';
@@ -106,26 +107,31 @@ const MAX_STREAM_LINE_BUFFER = 64 * 1024;
 
 export function attachStreamLines(stream, onLines) {
   if (!stream || typeof stream.on !== 'function') return;
+  const decoder = new StringDecoder('utf8');
   let pending = '';
-  const flush = (raw = '') => {
-    const tail = pending.trim();
+  const flush = () => {
+    const tail = (pending + decoder.end()).slice(-MAX_STREAM_LINE_BUFFER).trim();
     pending = '';
-    if (tail) onLines([tail], raw || tail);
+    if (tail) onLines([tail], tail);
   };
   stream.on('data', chunk => {
-    const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk ?? '');
+    const text = typeof chunk === 'string' ? chunk : decoder.write(chunk);
     if (!text) return;
+    // Cap a single long line, not the whole chunk: a busy engine can batch
+    // many complete startup or progress records into one read.
     pending += text;
-    if (pending.length > MAX_STREAM_LINE_BUFFER) {
-      pending = pending.slice(-MAX_STREAM_LINE_BUFFER);
+    const lines = [];
+    let start = 0, idx;
+    while ((idx = pending.indexOf('\n', start)) >= 0) {
+      const end = pending[idx - 1] === '\r' ? idx - 1 : idx;
+      if (end > start) lines.push(pending.slice(Math.max(start, end - MAX_STREAM_LINE_BUFFER), end));
+      start = idx + 1;
     }
-    const parts = pending.split(/\r?\n/);
-    pending = parts.pop() ?? '';
-    const lines = parts.filter(Boolean);
+    pending = pending.slice(Math.max(start, pending.length - MAX_STREAM_LINE_BUFFER));
     if (lines.length) onLines(lines, text);
   });
-  stream.once?.('end', () => flush());
-  stream.once?.('close', () => flush());
+  stream.once?.('end', flush);
+  stream.once?.('close', flush);
 }
 
 export function executeCommand(spawnProcess, append, cmd, args, cwd, { timeoutMs = 60000 } = {}) {

@@ -1,4 +1,5 @@
 import { api, ApiError, onEvent, type StreamEvent } from './client';
+import { sessionContextUsed } from './chat-metrics';
 import { estimate, execution, contextTokens } from './experience';
 import { applyGoalFrame } from './goal';
 import { catalogLoaded, loadCatalog, setTranslationLanguage, validLanguage, type Language } from './i18n';
@@ -159,10 +160,13 @@ export function buildAutoTunePayload(state: AppState, sessionId: string, body: s
   const osProfile: OsProfileId = state.hardware?.host?.platform === 'win32'
     ? 'windows_11_wddm'
     : 'ubuntu_2404_display';
+  const native = nativeState();
+  const active = native?.instances?.find(i => i.id === native.defaultId && i.status === 'ready');
   const tuned = applyManualAutoTuneOverrides(
     computeZeroConfigAutoTune({
       promptText: body,
-      usedTokens: (Number.isFinite(cur?.tokensIn) ? cur!.tokensIn : 0) + (Number.isFinite(cur?.tokensOut) ? cur!.tokensOut : 0),
+      usedTokens: sessionContextUsed(cur),
+      currentCtx: active?.metrics?.engine?.max_context ?? active?.context,
       promptTokens: Math.ceil(body.length / 4),
       osProfile,
     }),
@@ -1049,6 +1053,6 @@ export function applyDoneSessionFrame(sess: Session, frame: Record<string, unkno
     tokensOut: (Number.isFinite(sess.tokensOut) ? sess.tokensOut : 0) + addOut,
     statsAvailable: finNum(frame.tokensIn) !== undefined
       && finNum(frame.tokensOut) !== undefined
-      && sess.messages.filter(m => m.role === 'assistant' && !m.streaming).every(m => typeof m.inputTokens === 'number'),
+      && sess.messages.every(m => m.role !== 'assistant' || m.streaming || typeof m.inputTokens === 'number'),
   };
 }

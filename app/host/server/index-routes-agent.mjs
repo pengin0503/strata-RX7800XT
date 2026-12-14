@@ -415,9 +415,19 @@ async function openai(req, res, path, method, via) {
 }
 
 async function routeInference(req, res, path, method, via) {
-  if(native.state().instances.length){
-    if(path==='/v1/models'&&method==='GET')return json(res,200,{object:'list',data:nativeModelEntries(native.state().instances)});
-    if(method==='POST'&&['/v1/chat/completions','/v1/messages','/v1/responses'].includes(path)){if(store.get().serving?.pauseServing)return error(res,503,'New API requests are paused.');if(path==='/v1/responses'&&!native.state().capabilities.responses)return error(res,501,'Update the native Strata installation to use the Responses API.');return nativeGateway({req,res,path,body:await readJsonObject(req,12*1024*1024),control:native,serving,mcpAllowed:model=>serving.mcpToolsAllowed(req,via,model)});}
+  // Formatting a native snapshot also formats its jobs, hardware and
+  // catalog. One snapshot is enough to select and answer the route.
+  const snapshot = native.state();
+  if (snapshot.instances.length) {
+    if (path === '/v1/models' && method === 'GET') return json(res, 200, { object: 'list', data: nativeModelEntries(snapshot.instances) });
+    if (method === 'POST' && ['/v1/chat/completions', '/v1/messages', '/v1/responses'].includes(path)) {
+      if (store.get().serving?.pauseServing) return error(res, 503, 'New API requests are paused.');
+      if (path === '/v1/responses' && !snapshot.capabilities.responses) return error(res, 501, 'Update the native Strata installation to use the Responses API.');
+      return nativeGateway({
+        req, res, path, body: await readJsonObject(req, 12 * 1024 * 1024), control: native, serving,
+        mcpAllowed: model => serving.mcpToolsAllowed(req, via, model),
+      });
+    }
   }
   if(path==='/v1/responses'&&method==='POST')return error(res,503,'Load a native Strata model to use the Responses API.');
 

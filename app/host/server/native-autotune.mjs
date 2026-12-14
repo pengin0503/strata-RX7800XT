@@ -5,6 +5,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { endTreeThenKill, ownGroup } from './process-tree.mjs';
 import { mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -37,14 +38,18 @@ function lastErrorLine(stderr, fallback) {
 
 function collectStreams(child) {
   const state = { out: '', err: '' };
-  child.stdout?.on('data', c => {
-    state.out += c;
-    if (state.out.length > MAX_STDOUT_CHARS) state.out = state.out.slice(-TRIM_STDOUT_CHARS);
-  });
-  child.stderr?.on('data', c => {
-    state.err += c;
-    if (state.err.length > MAX_STDERR_CHARS) state.err = state.err.slice(-TRIM_STDERR_CHARS);
-  });
+  const collect = (stream, key, limit, keep) => {
+    if (!stream) return;
+    const decoder = new StringDecoder('utf8');
+    const append = text => {
+      state[key] += text;
+      if (state[key].length > limit) state[key] = state[key].slice(-keep);
+    };
+    stream.on('data', c => append(typeof c === 'string' ? c : decoder.write(c)));
+    child.once('close', () => append(decoder.end()));
+  };
+  collect(child.stdout, 'out', MAX_STDOUT_CHARS, TRIM_STDOUT_CHARS);
+  collect(child.stderr, 'err', MAX_STDERR_CHARS, TRIM_STDERR_CHARS);
   return state;
 }
 
@@ -95,8 +100,8 @@ export function createAutoTune({ launcher, workDir, spawnProcess = spawn, pollMs
   const runJson = async (args, timeoutMs, fallback) => {
     const r = await run([...args, '--output', 'json'], { timeoutMs });
     if (r.json?.ok === false) throw new Error(r.json.error?.message ?? fallback);
-    if (r.code !== 0 && !r.json) throw new Error(lastErrorLine(r.stderr, fallback));
-    return r.json ?? {};
+    if (r.code !== 0 || !r.json) throw new Error(lastErrorLine(r.stderr, fallback));
+    return r.json;
   };
 
   return {
@@ -174,6 +179,12 @@ export function createAutoTune({ launcher, workDir, spawnProcess = spawn, pollMs
         if (!json) throw new Error(lastErrorLine(streams.err, `The tune stopped (exit ${code}).`));
         if (json.ok === false) throw new Error(json.error?.message ?? 'The tune failed.');
         const result = json.result ?? json;
+        // tune_commands.py returns 6 for both a failed baseline and an
+        // inconclusive run. Only the latter is a valid no-change result.
+        const inconclusive = kind !== 'recheck' && code === 6 && result.outcome === 'inconclusive';
+        if (code !== 0 && !inconclusive) {
+          throw new Error(result.message || lastErrorLine(streams.err, `The tune stopped (exit ${code}).`));
+        }
         if (kind === 'recheck') return { summary: json.verdict === 'keep' ? 'Still as fast as when it was saved.' : (json.reason ?? 'Checked.'), ...json };
         return { summary: resultSentence(result), ...result };
       } finally {

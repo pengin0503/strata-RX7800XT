@@ -97,3 +97,10 @@ test('a stored thinking budget of 768 (a slider step) survives a reload, and eff
   assert.equal(store.formatThinkingBudget(768), '768');
   assert.equal(store.formatThinkingBudget(2048), '2K');
 });
+
+test('a restart retains the increased contrast choice and migrates the old high value', async () => {
+  for (const contrast of ['increased', 'high', 'unknown']) {
+    const { store } = await load({ [PREFS_KEY]: JSON.stringify({ contrast }) });
+    assert.equal(store.getState().contrast, contrast === 'unknown' ? 'standard' : 'increased');
+  }
+});

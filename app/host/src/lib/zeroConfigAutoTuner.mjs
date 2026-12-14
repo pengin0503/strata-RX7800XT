@@ -221,7 +221,10 @@ export function computeZeroConfigAutoTune({
   previousEwma = null,
 } = {}) {
   const intent = classifyPromptIntent(promptText);
-  const ctx = resolveDynamicContext({ usedTokens, currentCtx, osProfile });
+  // Grow for the request about to run, not a turn after a long paste.
+  // The ring separately reports what is already in the cache.
+  const required = Math.max(0, finiteNumber(usedTokens, 0)) + Math.max(0, finiteNumber(promptTokens, 0));
+  const ctx = resolveDynamicContext({ usedTokens: required, currentCtx, osProfile });
   const batch = resolveBatchSizes(promptTokens);
   const draft = resolveAdaptiveDraftN({ observedAcceptanceRate, previousEwma });
 

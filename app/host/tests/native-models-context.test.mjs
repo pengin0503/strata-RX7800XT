@@ -3,7 +3,7 @@
 // first) and, here, also as context_length, the field OpenAI-style clients read; the app's API key stays the one the person set.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { createAgentAndOpenAiRoutes } from '../server/index-routes-agent.mjs';
 import { nativeModelEntries } from '../server/native-models.mjs';
 
 const instances = [
@@ -24,7 +24,19 @@ test('ready models carry their window as context_length and meta.n_ctx; an unkno
   assert.ok(!('context_length' in unknown) && !('n_ctx' in unknown.meta), 'never reported as 0');
 });
 
-test('the host\'s /v1/models answers with these entries', () => {
-  const src = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
-  assert.match(src, /if\(path==='\/v1\/models'&&method==='GET'\)return json\(res,200,\{object:'list',data:nativeModelEntries\(native\.state\(\)\.instances\)\}\);/);
+test('the host serves model metadata and aliases from exactly one native snapshot', async () => {
+  let reads = 0;
+  const { openai } = createAgentAndOpenAiRoutes({
+    native: { state: () => { reads++; return { instances }; } },
+    serving: { authorized: () => true, v1OriginRefused: () => false },
+    shellNotifier: null, llmProxy: {},
+  });
+  let status, body;
+  await openai({}, {
+    writeHead(code) { status = code; },
+    end(text) { body = JSON.parse(text); },
+  }, '/v1/models', 'GET', 'app');
+  assert.equal(status, 200);
+  assert.deepEqual(body, { object: 'list', data: JSON.parse(JSON.stringify(nativeModelEntries(instances))) });
+  assert.equal(reads, 1);
 });

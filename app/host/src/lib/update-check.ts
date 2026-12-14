@@ -25,11 +25,12 @@ export function useInstalledVersions(): InstalledVersions {
 /** The one place the app asks the host to check for updates. Called only from a button press. */
 export async function fetchUpdateCheck(_signal?: AbortSignal): Promise<UpdateCheckResult> {
   // Local RX 7800 XT build: disable official update checks / automatic downloads.
+  const message = 'Update checks are disabled in this local build.';
   return {
-    strata: { status: 'current', currentVersion: null, latestVersion: null, releaseUrl: null, notes: null },
-    engine: { status: 'current', currentVersion: null, latestVersion: null, releaseUrl: null, notes: null },
+    strata: { status: 'unavailable', canInstall: false, message },
+    engine: { status: 'unavailable', canInstall: false, message },
     checkedAt: new Date().toISOString(),
-  } as UpdateCheckResult;
+  };
 }
 
 const EVENT = 'strata:update-check';

@@ -134,5 +134,11 @@ test('the command menu offers /compact, and picking it summarises the chat at on
 
 test('a command that runs at once clears only the "/..." typed to find it, never a message being written (PR #5092 review)', () => {
   const chat = read('../src/screens/Chat.tsx');
-  assert.ok(chat.includes('const commands = useSlashCommands(() => { if (/^\\/\\S*$/.test(draft)) clearDraft(); }, setDraft);'));
+  const pattern = /const SLASH_ONLY_RE = \/(.*)\/;/.exec(chat);
+  assert.ok(pattern);
+  const onlySlash = new RegExp(pattern[1]);
+  assert.ok(onlySlash.test('/') && onlySlash.test('/help'));
+  for (const draft of ['text', '/help me', '/a\n/b', ' /']) assert.ok(!onlySlash.test(draft));
+  assert.match(chat, /const clearSlashDraft = useCallback\(\(\) => \{ if \(SLASH_ONLY_RE.test\(draftRef.current\)\) clearDraft\(\);/);
+  assert.match(chat, /useSlashCommands\(clearSlashDraft, setDraft\)/);
 });

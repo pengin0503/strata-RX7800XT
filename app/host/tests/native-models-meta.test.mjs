@@ -73,9 +73,11 @@ test('every ready instance gets its own rows', () => {
   assert.equal(rows.find(r => r.id === 'qwen-iq2_xs').meta.n_ctx, 32768);
 });
 
-test('the native route in index.mjs uses nativeModelEntries instead of the stripped map', async () => {
-  const src = await readFile(fileURLToPath(new URL('../server/index.mjs', import.meta.url)), 'utf8');
-  const route = src.split('\n').find(l => l.includes("if(path==='/v1/models'&&method==='GET')"));
+test('the host routes native models through the shared metadata mapper', async () => {
+  const host = await readFile(fileURLToPath(new URL('../server/index.mjs', import.meta.url)), 'utf8');
+  assert.match(host, /\{ handleAgentApi, openai \} = createAgentAndOpenAiRoutes\(/);
+  const src = await readFile(fileURLToPath(new URL('../server/index-routes-agent.mjs', import.meta.url)), 'utf8');
+  const route = src.split('\n').find(l => /path\s*===\s*'\/v1\/models'\s*&&\s*method\s*===\s*'GET'/.test(l));
   assert.ok(route, 'the native /v1/models route line is found');
   assert.match(route, /nativeModelEntries/, 'the route delegates to the shared mapper');
   assert.doesNotMatch(route, /owned_by:'strata',meta:\{instanceId/, 'the old inline stripped map is gone');

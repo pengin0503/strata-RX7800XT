@@ -1,3 +1,4 @@
+import type { RememberedModelRecord } from './mixServeDesktopBridge.mjs';
 import { useEffect, useSyncExternalStore } from 'react';
 import { api } from './client';
 import type { Hardware, RuntimeModels } from './types';
@@ -21,12 +22,22 @@ const listeners=new Set<()=>void>();
 let settled=false;
 export const nativeSettled=()=>settled;
 export function subscribeNative(fn:()=>void){listeners.add(fn);return()=>{listeners.delete(fn);};}
-function put(value:NativeState){if(state&&JSON.stringify(state)===JSON.stringify(value))return;state=value;listeners.forEach(fn=>fn());}
+// An event or a newer completed request must not be rolled back by a
+// previously started poll. A new poll alone does not invalidate a reply.
+let issued = 0, accepted = 0;
+function put(value: NativeState, revision = ++issued) {
+  if (revision < accepted) return;
+  accepted = revision;
+  if (state && JSON.stringify(state) === JSON.stringify(value)) return;
+  state = value;
+  listeners.forEach(fn => fn());
+}
 /** The host pushes its whole native state (jobs included) at every progress step: the page shows it at once, without waiting for the next poll. */
 export function applyNativeEvent(value:unknown){if(value&&typeof value==='object'&&'available' in value&&'jobs' in value)put(value as NativeState);}
 const READ_LIMIT_MS=60000;
 const activeLightControllers=new Set<AbortController>();
 function read(force:boolean):Promise<void>{
+ const revision = ++issued;
  const controller=new AbortController();
  if(!force)activeLightControllers.add(controller);
  const request=api.get<NativeState>(`/api/native${force?'?refresh=1':''}`,controller.signal);
@@ -34,15 +45,33 @@ function read(force:boolean):Promise<void>{
  let stop:ReturnType<typeof setTimeout>|undefined;
  let timedOut=false;
  const limit=new Promise<never>((_,reject)=>{stop=setTimeout(()=>{timedOut=true;controller.abort();reject(new Error('The host did not answer in time.'));},READ_LIMIT_MS);});
- return Promise.race([request,limit]).then(put).catch(error=>{if(!timedOut&&controller.signal.aborted)return;if(state){state={...state,error:error instanceof Error?error.message:String(error),instances:(state.instances??[]).map(i=>({...i,metrics:null,phase:'unavailable'}))};listeners.forEach(fn=>fn());}}).finally(()=>{clearTimeout(stop);activeLightControllers.delete(controller);if(!settled){settled=true;listeners.forEach(fn=>fn());}});
+ return Promise.race([request, limit]).then(value => {
+   if (!controller.signal.aborted) put(value, revision);
+ }).catch(error => {
+   if (revision < accepted || (!timedOut && controller.signal.aborted) || !state) return;
+   put({
+     ...state, error: error instanceof Error ? error.message : String(error),
+     instances: (state.instances ?? []).map(i => ({ ...i, metrics: null, phase: 'unavailable' })),
+   }, revision);
+ }).finally(() => {
+   clearTimeout(stop);
+   activeLightControllers.delete(controller);
+   if (!settled) { settled = true; listeners.forEach(fn => fn()); }
+ });
 }
 /* Two kinds of read that never wait for each other: the light poll (the host answers at once with the jobs it holds) and the forced read after an action (the host
    re-reads the installation, which can take many seconds while a download is writing). A slow forced read used to hold every later poll, so a running download looked stuck. */
-let light:Promise<void>|null=null,forced:Promise<void>|null=null,again=false;
+let light: Promise<void> | null = null, forced: Promise<void> | null = null, queued: Promise<void> | null = null;
 /** A forced refresh (after an action) never joins a read that began before the action: that read cannot know about the new job. It waits for it, then reads again. */
 export function refreshNative(force=false):Promise<void>{
  if(!force){if(light)return light;light=read(false).finally(()=>{light=null;});return light;}
- if(forced){if(again)return forced;again=true;return forced.then(()=>{again=false;return refreshNative(true);});}
+ if (forced) {
+   queued ??= forced.then(() => {
+     queued = null;
+     return refreshNative(true);
+   });
+   return queued;
+ }
  forced=read(true).finally(()=>{forced=null;});return forced;
 }
 const POLL_MS=2500,RUNNING_POLL_MS=1000;
@@ -72,6 +101,31 @@ export function useNative<T=NativeState|null>(selector:(s:NativeState|null)=>T=i
  useEffect(()=>{schedule();},[running]);
  return slice;
 }
+/** A model label can be shared by different quantizations or editions.
+ * A remembered native id must never load a different file just because the
+ * latter is already running. Only old, untyped records may fall back to a
+ * unique name if their id is no longer known. */
+export function rememberedTarget(
+  saved: RememberedModelRecord,
+  native: NativeState | null,
+  variants: readonly { id: string; name: string }[] = [],
+): { instance: string } | { native: string } | { variant: string } | null {
+  if (saved.format !== 'native' && variants.some(v => v.id === saved.path)) return { variant: saved.path };
+  const ready = (native?.instances ?? []).filter(i => i.status === 'ready');
+  const exact = ready.find(i => i.model === saved.path);
+  if (exact) return { instance: exact.id };
+  const installed = (native?.installed?.models ?? []).filter(m => m.ready);
+  if (installed.some(m => m.model === saved.path) || (saved.format === 'native' && native?.available)) {
+    return { native: saved.path };
+  }
+  if (saved.format !== 'auto' || !saved.name) return null;
+  const matches = new Map<string, { instance: string } | { native: string } | { variant: string }>();
+  for (const m of installed) if (m.model_name === saved.name || m.display_name === saved.name) matches.set('n:' + m.model, { native: m.model });
+  for (const i of ready) if (i.label === saved.name) matches.set('n:' + i.model, { instance: i.id });
+  for (const v of variants) if (v.name === saved.name) matches.set('v:' + v.id, { variant: v.id });
+  return matches.size === 1 ? matches.values().next().value ?? null : null;
+}
+
 export const nativeState=()=>state;
 /** QAGUI 0213: the engine answered but Control's list of installed models has not arrived yet (the first seconds after a start): a downloaded model must not be offered as a download. */
 export const installedListPending=(value:Pick<NativeState,'available'|'installed'|'error'|'checking'>|null|undefined):boolean=>!!value&&(value.checking===true||value.available===true&&!value.installed&&!value.error);
@@ -88,7 +142,7 @@ export function nativeRouting(native:NativeState|null,hardware:Hardware|null):Ru
 export async function nativeAction<T=unknown>(path:string,body:unknown={}){const result=await api.post<T>(`/api/native/${path}`,body);
  // A started operation is a job: show it at once instead of waiting for the next read (the owner saw download progress only after switching tabs).
  const job=result as unknown as NativeJob|undefined;
- if(state&&job&&typeof job.id==='string'&&path==='operations'&&!(state.jobs??[]).some(j=>j.id===job.id)){state={...state,jobs:[...(state.jobs??[]),job]};listeners.forEach(fn=>fn());}
+ if(state&&job&&typeof job.id==='string'&&path==='operations'&&!(state.jobs??[]).some(j=>j.id===job.id)){put({ ...state, jobs: [...(state.jobs ?? []), job] });}
  await refreshNative(true);return result;}
 
 export {nativeVersionLabel} from './native-catalog';

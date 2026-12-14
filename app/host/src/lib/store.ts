@@ -33,7 +33,7 @@ import {
 import { newestServingState } from './serving-state';
 import { photoData, uploadChatPhotos, photoHistorySlots, pendingChatPhotos, takeChatPhotos } from './chat-photos';
 import { readHistoryPictures, lostPicturesNote } from './history-pictures';
-import { nativeAction, nativeState } from './native';
+import { nativeAction, nativeState, rememberedTarget } from './native';
 import { pictureStatus } from './pictures';
 import { noModelNotice } from './no-model';
 import { endPreviewDeferral } from './recovery';
@@ -177,7 +177,8 @@ function loadPrefs(): Prefs {
       const price = Number(parsed.electricityPrice);
       const checkedAt = Number(parsed.lastAutoUpdateCheckAt);
       const theme = parsed.theme === 'light' || parsed.theme === 'dark' || parsed.theme === 'system' ? parsed.theme : PREFS_DEFAULTS.theme;
-      const contrast = parsed.contrast === 'standard' || parsed.contrast === 'high' ? parsed.contrast : PREFS_DEFAULTS.contrast;
+      const savedContrast: unknown = parsed.contrast;
+      const contrast = savedContrast === 'increased' || savedContrast === 'high' ? 'increased' : PREFS_DEFAULTS.contrast;
       const density = parsed.density === 'comfortable' || parsed.density === 'compact' ? parsed.density : PREFS_DEFAULTS.density;
       const motion = parsed.motion === 'system' || parsed.motion === 'reduced' ? parsed.motion : PREFS_DEFAULTS.motion;
       const transparency = parsed.transparency === 'translucent' || parsed.transparency === 'opaque' ? parsed.transparency : PREFS_DEFAULTS.transparency;
@@ -1035,24 +1036,21 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
     if (!detail) { try { detail = loadLastLoadedModel(); } catch { detail = null; } }
     if (!detail?.path) { try { clearLastLoadedModel(); } catch { } go('models'); return; }
     const finish = () => { rxReloadInFlight = false; };
-    const native = nativeState();
-    if (native) {
-      const readyInstance = native.instances.find(i => i.status === 'ready' && (i.model === detail.path || i.label === detail.name));
-      if (readyInstance) {
-        rxReloadInFlight = true;
-        void nativeAction(`instances/${readyInstance.id}/default`).then(() => { selectRemoteModel(null); }).catch(() => { go('models'); }).finally(finish);
-        return;
-      }
-      const installedNative = native.installed?.models.find(m => m.ready && (m.model === detail.path || m.model_name === detail.name || m.display_name === detail.name));
-      if (installedNative || (detail.format === 'native' && native.available)) {
-        rxReloadInFlight = true;
-        void nativeAction('operations', { kind: 'load', args: { model: installedNative?.model ?? detail.path } }).then(() => { selectRemoteModel(null); }).catch(() => { go('models'); }).finally(finish);
-        return;
-      }
-    }
-    const found = state.library?.variants.find(v => v.id === detail.path || v.name === detail.name);
-    if (!found) { try { clearLastLoadedModel(); } catch { } go('models'); return; }
+    const target = rememberedTarget(detail, nativeState(), state.library?.variants);
+    // The catalog may still be booting. Do not erase a valid model id just
+    // because this snapshot cannot resolve it yet.
+    if (!target) { go('models'); return; }
     rxReloadInFlight = true;
-    void loadVariant(found.id).then((ok) => { if (!ok) go('models'); else selectRemoteModel(null); }).catch(() => { go('models'); }).finally(finish);
+    if ('variant' in target) {
+      void loadVariant(target.variant).then(ok => {
+        if (ok) selectRemoteModel(null);
+        else go('models');
+      }).catch(() => { go('models'); }).finally(finish);
+      return;
+    }
+    const action = 'instance' in target
+      ? nativeAction(`instances/${target.instance}/default`)
+      : nativeAction('operations', { kind: 'load', args: { model: target.native } });
+    void action.then(() => { selectRemoteModel(null); }).catch(() => { go('models'); }).finally(finish);
   });
 }

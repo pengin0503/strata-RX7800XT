@@ -27,7 +27,8 @@ test('streamed text and reasoning are applied in groups, and everything else app
   assert.match(store, /waitingTimer \?\?= setTimeout\(flushWaiting, 90\)/);
   // the order of frames the person sees is the order written: a frame of any other kind flushes first
   assert.match(store, /if \(type === 'delta' \|\| type === 'reasoning'\) \{ queueText\(type, String\(frame\.text \?\? ''\)\); return; \}\s*flushWaiting\(\);/);
-  // a failure or the end of the turn never leaves text behind
-  assert.match(store, /\} catch \(err\) \{\s*flushWaiting\(\);/);
-  assert.match(store, /\} finally \{\s*flushWaiting\(\);/);
+  // A stale turn must never write into its successor. The owner drains
+  // queued text before cleanup unless it was cancelled.
+  assert.match(store, /\} catch \(err\) \{\s*if \(isCurrentTurn\(\)\) \{\s*flushWaiting\(\);/);
+  assert.match(store, /\} finally \{\s*const owned = isCurrentTurn\(\);\s*if \(waitingTimer !== null\) \{ clearTimeout\(waitingTimer\); waitingTimer = null; \}\s*if \(owned && !turnAbort.signal.aborted\) coalescer.flushWaiting\(\);\s*coalescer.cancel\(\);/);
 });

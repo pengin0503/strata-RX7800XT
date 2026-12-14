@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { transform } from 'esbuild';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { nativeFixture, finishJob } from './helpers/native-fixture.mjs';
@@ -35,7 +36,10 @@ test('usedBy is declared before the card choice that calls it (a const used earl
 
 test('a model that failed to start is not offered in the chat model picker', async () => {
   const picker = await readFile(new URL('../src/components/ChatModelPicker.tsx', import.meta.url), 'utf8');
-  assert.equal((picker.match(/native\?\.instances\.filter\(i => i\.status !== 'error'\)\.map/g) ?? []).length, 2);
+  for (const source of ['instances', 'nativeInstances']) {
+    assert.ok(picker.includes(`${source}.filter(i => i.status !== 'error').map`), source);
+  }
+  assert.equal((picker.match(/disabled=\{streaming \|\| i.status !== 'ready'\}/g) ?? []).length, 2);
 });
 
 import { friendlyModelName } from '../server/model-names.mjs';
@@ -57,7 +61,11 @@ test('a loaded model is named from the catalog (family and version), the file id
 test('card names use the GPU numbering of the other screens, and the fit figures subtract the models that stay loaded', async () => {
   const models = await readFile(new URL('../src/components/NativeModels.tsx', import.meta.url), 'utf8');
   const roles = await readFile(new URL('../src/lib/gpu-roles.ts', import.meta.url), 'utf8');
-  assert.ok(roles.includes('`GPU ${c.index + 1}`'));    // GPU 1 is card 0, as on every other screen
+  const { code } = await transform(roles, { loader: 'ts', format: 'esm' });
+  const { gpuLabel } = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
+  assert.equal(gpuLabel({ index: 0 }), 'GPU 1');
+  assert.equal(gpuLabel({ index: 1 }), 'GPU 2');
+  assert.equal(gpuLabel({ index: NaN }), 'GPU 1');
   assert.match(await readFile(new URL('../src/components/GpuRoles.tsx', import.meta.url), 'utf8'), /\{gpuLabel\(c\)\} · \{c\.name\}/);
   assert.match(models, /const keptModels = expert && multiple/);
   assert.match(models, /inUse=\{keptModels\.length \?/);

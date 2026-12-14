@@ -12,6 +12,7 @@ export interface Rx7800XtThinkingPanelProps {
   prefillTokS?: number | null;
   decodeTokS?: number | null;
   truncated?: boolean;
+  estimated?: boolean;
   currentThinkBudget?: number;
   defaultOpen?: boolean;
   onOpenChange?: (open: boolean) => void;
@@ -29,6 +30,7 @@ export const Rx7800XtThinkingPanel: FC<Rx7800XtThinkingPanelProps> = ({
   prefillTokS = null,
   decodeTokS = null,
   truncated = false,
+  estimated = false,
   currentThinkBudget = 768,
   defaultOpen = false,
   onOpenChange,
@@ -52,8 +54,9 @@ export const Rx7800XtThinkingPanel: FC<Rx7800XtThinkingPanelProps> = ({
         prefillTokS: safePrefill,
         decodeTokS: safeDecode,
         truncated,
+        estimated,
       }),
-    [safeTokens, safeElapsedMs, safePrefill, safeDecode, truncated]
+    [safeTokens, safeElapsedMs, safePrefill, safeDecode, truncated, estimated]
   );
 
   const clampedCurrentBudget = clampThinkBudget(safeBudget);
@@ -146,7 +149,7 @@ export const Rx7800XtThinkingPanel: FC<Rx7800XtThinkingPanelProps> = ({
               cursor: "pointer",
             }}
           >
-            思考を伸ばして再生成 ({nextBudget})
+            次の回答の思考上限を延長 ({nextBudget})
           </button>
         )}
       </div>

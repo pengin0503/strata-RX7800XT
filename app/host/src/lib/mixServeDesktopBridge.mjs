@@ -526,13 +526,13 @@ const PREFILL_SCRATCH_MIB_PER_TOKEN = 0.45;
 const PREFILL_CHUNK_LADDER = Object.freeze([2048, 1536, 1024, 512, 256]);
 
 function resolveStorage(storage) {
-  if (storage && typeof storage.getItem === "function" && typeof storage.setItem === "function") {
-    return storage;
+  // WebKitGTK can throw on the localStorage property itself, even before getItem.
+  try {
+    const store = storage ?? globalThis.localStorage;
+    return store && typeof store.getItem === "function" && typeof store.setItem === "function" ? store : null;
+  } catch {
+    return null;
   }
-  if (typeof globalThis !== "undefined" && globalThis.localStorage) {
-    return globalThis.localStorage;
-  }
-  return null;
 }
 
 export function clampThinkBudget(value) {
@@ -1292,70 +1292,44 @@ function normalizeLoraMergeMethod(value) {
   return DESKTOP_LORA_MERGE_METHODS.includes(method) ? method : "orthogonal";
 }
 
-export function loadDesktopMixUiPrefs(storage) {
-  const defaults = {
-    alwaysShowMixBar: false,
-    presetId: "chat",
-    thinkBudget: undefined,
-    temperature: undefined,
-    kvFormat: "auto",
-    loras: [],
-    loraAutoRoute: false,
-    loraMergeMethod: "orthogonal",
+function optionalSetting(value) {
+  if (typeof value !== "number" && !(typeof value === "string" && value.trim())) return undefined;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+function normalizeDesktopMixUiPrefs(prefs, fallbackMethod = "orthogonal") {
+  const thinkBudget = optionalSetting(prefs.thinkBudget);
+  const temperature = optionalSetting(prefs.temperature);
+  return {
+    alwaysShowMixBar: prefs.alwaysShowMixBar === true,
+    presetId: typeof prefs.presetId === "string" && Object.hasOwn(DESKTOP_MIX_PRESETS, prefs.presetId)
+      ? prefs.presetId : "chat",
+    thinkBudget: thinkBudget === undefined ? undefined : clampThinkBudget(thinkBudget),
+    temperature: temperature === undefined ? undefined : clampTemperature(temperature),
+    kvFormat: ["auto", "fp16", "int8", "k8v4"].includes(prefs.kvFormat) ? prefs.kvFormat : "auto",
+    loras: normalizeDesktopMixLoras(prefs.loras),
+    loraAutoRoute: prefs.loraAutoRoute === true,
+    loraMergeMethod: normalizeLoraMergeMethod(prefs.loraMergeMethod ?? fallbackMethod),
   };
+}
+
+export function loadDesktopMixUiPrefs(storage, fallbackMethod) {
   const store = resolveStorage(storage);
-  if (!store) return defaults;
   try {
-    const raw = store.getItem(DESKTOP_MIX_UI_PREFS_STORAGE_KEY);
-    if (!raw) return defaults;
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object") return defaults;
-    const presetId = Object.prototype.hasOwnProperty.call(DESKTOP_MIX_PRESETS, parsed.presetId)
-      ? parsed.presetId
-      : "chat";
-    const kvAllowed = ["auto", "fp16", "int8", "k8v4"];
-    const kvFormat = kvAllowed.includes(parsed.kvFormat) ? parsed.kvFormat : "auto";
-    return {
-      alwaysShowMixBar: Boolean(parsed.alwaysShowMixBar),
-      presetId,
-      thinkBudget: Number.isFinite(Number(parsed.thinkBudget))
-        ? clampThinkBudget(parsed.thinkBudget)
-        : undefined,
-      temperature: Number.isFinite(Number(parsed.temperature))
-        ? clampTemperature(parsed.temperature)
-        : undefined,
-      kvFormat,
-      loras: normalizeDesktopMixLoras(parsed.loras),
-      loraAutoRoute: Boolean(parsed.loraAutoRoute),
-      loraMergeMethod: normalizeLoraMergeMethod(parsed.loraMergeMethod),
-    };
-  } catch {
-    return defaults;
-  }
+    const raw = store?.getItem(DESKTOP_MIX_UI_PREFS_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return normalizeDesktopMixUiPrefs(parsed, fallbackMethod);
+    }
+  } catch { /* no usable preferences */ }
+  return normalizeDesktopMixUiPrefs({}, fallbackMethod);
 }
 
 export function saveDesktopMixUiPrefs(prefs, storage) {
   const store = resolveStorage(storage);
   if (!store || !prefs || typeof prefs !== "object") return null;
-  const presetId = Object.prototype.hasOwnProperty.call(DESKTOP_MIX_PRESETS, prefs.presetId)
-    ? prefs.presetId
-    : "chat";
-  const kvAllowed = ["auto", "fp16", "int8", "k8v4"];
-  const kvFormat = kvAllowed.includes(prefs.kvFormat) ? prefs.kvFormat : "auto";
-  const clean = {
-    alwaysShowMixBar: Boolean(prefs.alwaysShowMixBar),
-    presetId,
-    thinkBudget: Number.isFinite(Number(prefs.thinkBudget))
-      ? clampThinkBudget(prefs.thinkBudget)
-      : undefined,
-    temperature: Number.isFinite(Number(prefs.temperature))
-      ? clampTemperature(prefs.temperature)
-      : undefined,
-    kvFormat,
-    loras: normalizeDesktopMixLoras(prefs.loras),
-    loraAutoRoute: Boolean(prefs.loraAutoRoute),
-    loraMergeMethod: normalizeLoraMergeMethod(prefs.loraMergeMethod),
-  };
+  const clean = normalizeDesktopMixUiPrefs(prefs);
   try {
     store.setItem(DESKTOP_MIX_UI_PREFS_STORAGE_KEY, JSON.stringify(clean));
     return clean;
@@ -1370,15 +1344,15 @@ export function formatThinkingSpeedSummary({
   prefillTokS = null,
   decodeTokS = null,
   truncated = false,
+  estimated = false,
 } = {}) {
   const rawTokens = Number(thinkingTokens);
   const tokens = Number.isFinite(rawTokens) ? Math.max(0, Math.floor(rawTokens)) : 0;
   const rawElapsed = Number(elapsedMs);
   const sec = Number.isFinite(rawElapsed) ? Math.max(0, rawElapsed / 1000) : 0;
   const secStr = sec >= 10 ? sec.toFixed(1) : sec.toFixed(2);
-  const headerLabelJa = truncated
-    ? `思考 ${tokens} tok・${secStr}秒（上限到達）`
-    : `思考 ${tokens} tok・${secStr}秒`;
+  const limit = truncated ? (estimated ? "（上限の目安）" : "（上限到達）") : "";
+  const headerLabelJa = `思考 ${estimated ? "推定" : ""}${tokens} tok・${secStr}秒${limit}`;
 
   const speedParts = [];
   if (Number.isFinite(Number(prefillTokS)) && Number(prefillTokS) > 0) {
@@ -1484,15 +1458,16 @@ export function buildDesktopMixRuntimeConfig({
   frspecProfile,
   loras = [],
 } = {}) {
-  const preset = DESKTOP_MIX_PRESETS[presetId] ?? DESKTOP_MIX_PRESETS.chat;
+  const preset = typeof presetId === "string" && Object.hasOwn(DESKTOP_MIX_PRESETS, presetId)
+    ? DESKTOP_MIX_PRESETS[presetId] : DESKTOP_MIX_PRESETS.chat;
   const targetCtx = Number.isFinite(Number(nCtx)) && Number(nCtx) > 0 ? Number(nCtx) : preset.nCtx;
   const targetKv = kvFormat ?? preset.kvFormat;
   const targetTemp =
-    Number.isFinite(Number(temperature)) && Number(temperature) >= 0
+    optionalSetting(temperature) >= 0
       ? clampTemperature(temperature)
       : preset.temperature;
   const targetThink =
-    Number.isFinite(Number(thinkBudget)) && Number(thinkBudget) >= 0
+    optionalSetting(thinkBudget) >= 0
       ? clampThinkBudget(thinkBudget)
       : preset.thinkBudget;
   const targetFrspec = frspecProfile || preset.frspecProfile;

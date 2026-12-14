@@ -46,12 +46,23 @@ test('unreadable or blocked storage is harmless', () => {
   globalThis.localStorage = saved;
 });
 
-test('opening the Engine and Update settings makes no update call: only a button press does', async () => {
+test('the local build never contacts the updater and reports unavailable rather than up-to-date on demand', async () => {
   const src = async name => (await readFile(new URL(`../src/${name}`, import.meta.url), 'utf8')).replace(/\r\n/g, '\n');
   const ops = await src('components/NativeOperations.tsx'), upd = await src('components/SettingsUpdates.tsx'), lib = await src('lib/update-check.ts');
   assert.doesNotMatch(ops, /\/api\/updates\/check/, 'NativeOperations has no direct call');
   assert.doesNotMatch(upd, /\/api\/updates\/check/);
-  assert.equal(lib.match(/\/api\/updates\/check/g).length, 1, 'one place asks the host');
+  assert.doesNotMatch(lib, /\/api\/updates\/check/, 'the local build disables official checks');
+  const check = lib.match(/export async function fetchUpdateCheck\([\s\S]*?\n\}/)?.[0];
+  assert.ok(check);
+  assert.doesNotMatch(check, /\bfetch\(|\bapi\./);
+  const { code } = await transform(check, { loader: 'ts', format: 'esm' });
+  const { fetchUpdateCheck } = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
+  const result = await fetchUpdateCheck();
+  for (const part of [result.strata, result.engine]) {
+    assert.equal(part.status, 'unavailable');
+    assert.equal(part.canInstall, false);
+    assert.match(part.message, /disabled/);
+  }
   // every caller of the check sits inside a function that only a click starts
   // Settings > Engine no longer checks or updates at all (it lists, switches and deletes installed engines); About does
   assert.doesNotMatch(ops, /fetchUpdateCheck|checkForUpdates/, 'the Engine tab has no update check');

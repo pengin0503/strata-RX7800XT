@@ -67,52 +67,34 @@ function strataUrl() {
  */
 const MAX_SSE_BUFFER_CHARS = 4 * 1024 * 1024;
 
-async function fetchWithTimeout(url, options = {}, timeoutMs = 5000) {
-  const safeOpts = options && typeof options === 'object' ? options : {};
-  const extSignal = safeOpts.signal ?? null;
-  const controller = new AbortController();
-  const onExtAbort = () => controller.abort(extSignal.reason);
-  if (extSignal) {
-    if (extSignal.aborted) {
-      onExtAbort();
-    } else {
-      extSignal.addEventListener('abort', onExtAbort, { once: true });
-    }
+// Keep the deadline alive through the body read: a starting worker may send
+// headers and then stall. These small discovery requests have no caller signal.
+async function probeJson(url, timeoutMs) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+  if (!res.ok) {
+    void res.body?.cancel?.().catch(() => {});
+    return null;
   }
-  const safeTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 5000;
-  const timer = setTimeout(() => {
-    const err = new Error(`Request timed out after ${safeTimeout}ms`);
-    err.name = 'TimeoutError';
-    controller.abort(err);
-  }, safeTimeout);
-  timer.unref?.();
-  try {
-    return await fetch(url, { ...safeOpts, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-    extSignal?.removeEventListener?.('abort', onExtAbort);
-  }
+  return res.json();
+}
+
+// Coalesce overlapping polls, never cache a completed probe. Forced refreshes
+// (e.g. immediately after loading a model) must see a new sample.
+const workerProbes = new Map();
+function workerProbe(baseUrl, force) {
+  if (force) return probeStrata(baseUrl);
+  const pending = workerProbes.get(baseUrl);
+  if (pending) return pending;
+  const probe = probeStrata(baseUrl).finally(() => workerProbes.delete(baseUrl));
+  workerProbes.set(baseUrl, probe);
+  return probe;
 }
 
 async function probeStrata(baseUrl) {
   try {
-    const res = await fetchWithTimeout(`${baseUrl.replace(/\/v1$/, '')}/v1/status`, {}, 900);
-    if (!res.ok) {
-      await res.body?.cancel?.().catch(() => {});
-      return null;
-    }
-    const status = await res.json().catch(() => null);
-    if (!status || typeof status !== 'object') return null;
-    if (status.service !== 'strata') return null;
-    const models = await fetchWithTimeout(`${baseUrl}/models`, {}, 900)
-      .then(async (r) => {
-        if (!r.ok) {
-          await r.body?.cancel?.().catch(() => {});
-          return null;
-        }
-        return r.json().catch(() => null);
-      })
-      .catch(() => null);
+    const status = await probeJson(`${baseUrl}/status`, 900);
+    if (status?.service !== 'strata') return null;
+    const models = await probeJson(`${baseUrl}/models`, 900).catch(() => null);
     const modelList = Array.isArray(models?.data) ? models.data : [];
     return {
       kind: 'strata',
@@ -135,16 +117,11 @@ async function probeStrata(baseUrl) {
 export async function detectBackend(opts = {}) {
   const { force = false } = opts && typeof opts === 'object' ? opts : {};
   // 1. Strata's own engine, always first: it is the product's inference path.
-  const strata = await probeStrata(strataUrl());
+  const strata = await workerProbe(strataUrl(), force);
   if (strata) {
     backend = strata;
     checkedAt = Date.now();
     return backend;
-  }
-
-  if (requiresRealEngine() && !supervisor.isRunning()) {
-    // No simulation is permitted here. Try the supervisor and the identified candidates below,
-    // and if none is a real engine the caller gets a typed error rather than invented tokens.
   }
 
   if (supervisor.isRunning()) {
@@ -159,29 +136,22 @@ export async function detectBackend(opts = {}) {
     return backend;
   }
 
-  if (!force && backend && backend.kind !== 'engine' && Date.now() - checkedAt < 20_000) return backend;
+  if (!force && backend && backend.kind !== 'engine' && backend.kind !== 'strata' && Date.now() - checkedAt < 20_000) return backend;
 
   for (const c of CANDIDATES) {
     try {
-      const res = await fetchWithTimeout(`${c.url}/models`, {}, 700);
-      if (!res.ok) {
-        await res.body?.cancel?.().catch(() => {});
-        continue;
-      }
-      if (res.ok) {
-        const data = await res.json().catch(() => ({}));
-        const rawList = Array.isArray(data?.data) ? data.data : [];
-        const models = rawList.map((m) => m?.id).filter((id) => typeof id === 'string' && id);
-        if (!chatModelId(models)) continue;   // a server that lists no model has nothing to answer with: not adopted (#5574)
-        backend = {
-          kind: 'openai-compatible',
-          name: c.name,
-          baseUrl: c.url,
-          models,
-        };
-        checkedAt = Date.now();
-        return backend;
-      }
+      const data = await probeJson(`${c.url}/models`, 700);
+      const rawList = Array.isArray(data?.data) ? data.data : [];
+      const models = rawList.map((m) => m?.id).filter((id) => typeof id === 'string' && id);
+      if (!chatModelId(models)) continue;   // a server that lists no model has nothing to answer with: not adopted (#5574)
+      backend = {
+        kind: 'openai-compatible',
+        name: c.name,
+        baseUrl: c.url,
+        models,
+      };
+      checkedAt = Date.now();
+      return backend;
     } catch {
       /* try the next candidate */
     }
@@ -342,8 +312,6 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
     throw new Error(`Engine responded ${res.status}${detail ? `: ${detail.slice(0, 200)}` : ''}`);
   }
 
-  emitFrame({ type: 'start', demo: false });
-
   const reader = res.body.getReader();
   const stopListening = cancelOnAbort(reader, signal);   // the engine's request ends when the person leaves, even if fetch's own abort is not heard (stream-abort.mjs)
   const decoder = new TextDecoder();
@@ -378,21 +346,23 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
 
   let streamDone = false;
   try {
-    for (;;) {
+    signal?.throwIfAborted();
+    emitFrame({ type: 'start', demo: false });
+    readLoop: for (;;) {
       const { done, value } = await reader.read();
       if (done) streamDone = true;
+      signal?.throwIfAborted();
       buffer += done ? decoder.decode() + '\n' : decoder.decode(value, { stream: true });
-      if (buffer.length > MAX_SSE_BUFFER_CHARS) {
-        throw new Error('Engine SSE stream exceeded maximum line buffer size.');
-      }
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
-
-      for (const line of lines) {
-        const trimmed = line.trim();
+      // The limit is per line, not per network packet. Do not allocate an
+      // entire array of lines, including frames that follow [DONE].
+      let start = 0, idx;
+      while ((idx = buffer.indexOf('\n', start)) >= 0) {
+        if (idx - start > MAX_SSE_BUFFER_CHARS) throw new Error('Engine SSE stream exceeded maximum line buffer size.');
+        const trimmed = buffer.slice(start, idx).trim();
+        start = idx + 1;
         if (!trimmed.startsWith('data:')) continue;
         const payload = trimmed.slice(5).trim();
-        if (payload === '[DONE]') continue;
+        if (payload === '[DONE]') break readLoop;
         let parsed;
         try {
           parsed = JSON.parse(payload);
@@ -401,7 +371,10 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
         }
         if (!parsed || typeof parsed !== 'object') continue;
         if (parsed.error) throw new Error(typeof parsed.error === 'string' ? parsed.error : (parsed.error.message ?? 'Inference failed.'));
-        if(parsed.strata_mcp)emitFrame({type:'native-tool',event:parsed.strata_mcp});
+        if (parsed.strata_mcp) {
+          emitFrame({ type: 'native-tool', event: parsed.strata_mcp });
+          signal?.throwIfAborted();
+        }
         if(parsed.timings)timings=parsed.timings;
         if(parsed.choices?.[0]?.finish_reason)finishReason=parsed.choices[0].finish_reason;
 
@@ -420,16 +393,22 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
           if (firstTokenAt === null) firstTokenAt = Date.now();
           chunks++; chars+=delta.reasoning_content.length;
           emitFrame({ type: 'reasoning', text: delta.reasoning_content });
+          signal?.throwIfAborted();
           liveStats();
+          signal?.throwIfAborted();
         }
         if (typeof delta.content === 'string' && delta.content) {
           if (!writing) { engine?.beginGenerating(); writing = true; }
           if (firstTokenAt === null) firstTokenAt = Date.now();
           chunks++; chars+=delta.content.length;
           emitFrame({ type: 'delta', text: delta.content });
+          signal?.throwIfAborted();
           liveStats();
+          signal?.throwIfAborted();
         }
       }
+      if (start) buffer = buffer.slice(start);
+      if (buffer.length > MAX_SSE_BUFFER_CHARS) throw new Error('Engine SSE stream exceeded maximum line buffer size.');
       if (done) break;
     }
   } finally {

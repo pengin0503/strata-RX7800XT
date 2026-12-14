@@ -1222,3 +1222,43 @@ test("buildAutoTuneSuperLoraCliCommand builds scripts/bench_mix_lora.py --auto-t
   assert.throws(() => buildAutoTuneSuperLoraCliCommand("unknown_preset"), RangeError);
   assert.throws(() => buildAutoTuneSuperLoraCliCommand("all_in_one_super_lora", "unknown_os"), RangeError);
 });
+
+test("restricted WebKit storage falls back for all load and save operations", () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  try {
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true, get() { throw new Error("storage not available"); },
+    });
+    assert.equal(loadDesktopMixUiPrefs().presetId, "chat");
+    assert.equal(saveDesktopMixUiPrefs({ presetId: "deep" }), null);
+    assert.equal(loadLastLoadedModel(), null);
+    assert.equal(saveLastLoadedModel({ path: "/models/swift.gguf" }), null);
+    clearLastLoadedModel();
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "localStorage", previous);
+    else delete globalThis.localStorage;
+  }
+});
+
+test("absent overrides keep the preset values, explicit greedy decoding is preserved", () => {
+  const storage = makeMockStorage();
+  const saved = saveDesktopMixUiPrefs({
+    presetId: "deep", thinkBudget: null, temperature: "", loraAutoRoute: "false",
+  }, storage);
+  assert.equal(saved.thinkBudget, undefined);
+  assert.equal(saved.temperature, undefined);
+  assert.equal(saved.loraAutoRoute, false);
+  const loaded = loadDesktopMixUiPrefs(storage);
+  const base = buildDesktopMixRuntimeConfig(loaded);
+  assert.equal(base.temperature, 0.35);
+  assert.equal(base.thinkBudget, 2048);
+  const greedy = buildDesktopMixRuntimeConfig({ presetId: "code", temperature: 0 });
+  assert.equal(greedy.mtpMode, "greedy");
+  assert.equal(buildDesktopMixRuntimeConfig({ presetId: "constructor" }).presetId, "chat");
+});
+
+test("estimated reasoning tokens are not marked as a confirmed engine truncation", () => {
+  const summary = formatThinkingSpeedSummary({ thinkingTokens: 800, truncated: true, estimated: true });
+  assert.match(summary.headerLabelJa, /推定/);
+  assert.doesNotMatch(summary.headerLabelJa, /上限到達/);
+});

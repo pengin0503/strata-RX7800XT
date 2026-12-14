@@ -575,19 +575,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
   onLoraAutoRouteChange,
   onLoraTaskRoute,
 }) => {
-  const savedPrefs = useMemo(() => {
-    try { return loadDesktopMixUiPrefs(); }
-    catch {
-      return {
-        alwaysShowMixBar: false,
-        presetId: "chat" as DesktopMixPresetId,
-        thinkBudget: undefined,
-        temperature: undefined,
-        kvFormat: "auto" as DesktopKvRequest,
-        loras: [] as DesktopMixLoraEntry[],
-      };
-    }
-  }, []);
+  const savedPrefs = useMemo(() => loadDesktopMixUiPrefs(undefined, "knots"), []);
 
   const [presetId, setPresetId] = useState<DesktopMixPresetId>(initialPreset ?? savedPrefs.presetId);
   const [thinkBudget, setThinkBudget] = useState<number | undefined>(savedPrefs.thinkBudget);
@@ -595,10 +583,13 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
   const [kvFormat, setKvFormat] = useState<DesktopKvRequest>(savedPrefs.kvFormat);
   const [loras, setLoras] = useState<DesktopMixLoraEntry[]>(() => savedPrefs.loras ?? []);
   const [loraPanelOpen, setLoraPanelOpen] = useState<boolean>(false);
-  const [internalLoraAutoRoute, setInternalLoraAutoRoute] = useState<boolean>(false);
+  const [internalLoraAutoRoute, setInternalLoraAutoRoute] = useState<boolean>(savedPrefs.loraAutoRoute);
   const [activeTaskRouteId, setActiveTaskRouteId] = useState<string | null>(null);
   const [mergeHelperOpen, setMergeHelperOpen] = useState<boolean>(false);
-  const [mergeMethod, setMergeMethod] = useState<LoraMergeMethod>("knots");
+  const [mergeMethod, setMergeMethod] = useState<LoraMergeMethod>(() => {
+    const method = savedPrefs.loraMergeMethod;
+    return method === "orthogonal" || method === "ties" ? method : "knots";
+  });
   const [mergeQ8, setMergeQ8] = useState<boolean>(true);
   const [internalAlwaysShow, setInternalAlwaysShow] = useState<boolean>(savedPrefs.alwaysShowMixBar);
   const [rememberedModel, setRememberedModel] = useState<RememberedModelRecord | null>(() => {
@@ -669,9 +660,11 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
         temperature,
         kvFormat,
         loras,
+        loraAutoRoute,
+        loraMergeMethod: mergeMethod,
       });
     } catch { /* restricted WebKitGTK storage */ }
-  }, [alwaysShow, presetId, thinkBudget, temperature, kvFormat, loras]);
+  }, [alwaysShow, presetId, thinkBudget, temperature, kvFormat, loras, loraAutoRoute, mergeMethod]);
 
   const onApplyConfigRef = useRef(onApplyConfig);
   onApplyConfigRef.current = onApplyConfig;

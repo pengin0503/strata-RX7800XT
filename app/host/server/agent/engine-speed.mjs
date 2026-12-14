@@ -4,11 +4,19 @@
  * so the chat footer reads the same. Nothing here is a guess from the stream: it returns null when the engine does not say.
  */
 
+// A turn cancelled before its first model call owns no request. In
+// particular, slice(-0) would return the entire engine history.
+function requestLimit(attempts = Infinity) {
+  if (attempts === Infinity) return Infinity;
+  return Number.isFinite(attempts) && attempts >= 1 ? Math.floor(attempts) : 0;
+}
+
 /** Sum the engine's finished requests that began at or after `since` (ms). `attempts` is how many model requests the turn made:
  *  when the engine lists more (another chat ran at the same time), only the newest `attempts` are the turn's. */
 export function sumEngineRequests(requests, { since, attempts = Infinity } = {}) {
   if (!Array.isArray(requests) || !Number.isFinite(since)) return null;
-  const limit = attempts === Infinity ? Infinity : (Number.isFinite(attempts) ? Math.max(1, Math.floor(attempts)) : 1);
+  const limit = requestLimit(attempts);
+  if (!limit) return null;
   const mine = requests
     .filter(r => Number.isFinite(r?.time) && r.time * 1000 >= since - 1500)
     .sort((a, b) => a.time - b.time)
@@ -37,6 +45,7 @@ export function sumEngineRequests(requests, { since, attempts = Infinity } = {})
 
 /** Ask a local engine for its request history. Any failure is null: the caller keeps the stream's own estimate. */
 export async function turnEngineSpeed({ baseUrl, key, since, attempts, fetcher = fetch, timeoutMs = 1500 } = {}) {
+  if (!Number.isFinite(since) || !requestLimit(attempts)) return null;
   try {
     const parsed = new URL(baseUrl);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;

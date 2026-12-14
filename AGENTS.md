@@ -2,7 +2,7 @@
 
 - **Repository**: `pengin0503/strata-RX7800XT` (Ubuntu default clone: `~/Strata`)
 - **Primary Branch**: `rx7800xt-opt`
-- **Build Scope**: HIP/ROCm `gfx1101` only (`GGML_CUDA=OFF`, `GGML_SYCL=OFF`, `GGML_METAL=OFF`). No GitHub Releases or tags.
+- **Primary Build**: Ubuntu HIP/ROCm `gfx1101` (`GGML_CUDA=OFF`, `GGML_SYCL=OFF`, `GGML_METAL=OFF`). No Releases/tags.
 
 ## Mission and operating principles
 
@@ -12,8 +12,8 @@
 - Prefer model/quantization-independent runtime optimization; specialize by operation, layout, shape and device, not model name. Keep validated fallbacks; see experiment protocol.
 - Work autonomously within scope: profile, implement, build, measure, analyze and iterate without routine confirmation. Reversible breaking code changes within the optimization mission need no approval. Escalate irreversible data loss, hardware safety risks or changes outside the mission.
 - Minimize owner burden. Track priorities in NEXT_ACTION and evidence in the ledger. Reuse tooling; expand only with demonstrated benefit.
-- Rules apply to all agents; slash commands are optional.
-- Windows support is retired. Linux gfx1101 is the sole development and validation target; keep historical evidence, not Windows compatibility.
+- Slash commands are optional for all agents.
+- Retire Windows/WDDM/DXGI; keep history, Linux CUDA (`sm_86`), Multi-GPU/Split-Engine, AVX2 and portable CPU paths. Prioritize gfx1101.
 
 ## Target Hardware (Stock-Clocked)
 

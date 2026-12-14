@@ -52,6 +52,15 @@ struct Dims {
 // Qwen3.6-35B-A3B (unsloth/Qwen3.6-35B-A3B-MTP-GGUF, every quant) and Qwen3.8-Flash-Next, as their files say
 const Dims kQwen36 = {41, 2048, 16, 2, 256, 256, 8, 512, 512, 4, 128, 16, 32, 4096, 4, 1, 0, 0, 0, 0};
 const Dims kFlashNext = {48, 2560, 24, 2, 256, 512, 10, 640, 640, 4, 128, 16, 48, 6144, 4, 0, 4, 320, 4, 128};
+// The positive qwen4exp fixture follows the target selected at configure time. Retain the
+// independent 48-layer Flash-Next fixture to check that a different build actually refuses it.
+constexpr auto& cshape = strata::core::kCompiledGeometry;
+constexpr Dims kTarget = {
+    cshape.n_layers + cshape.n_mtp_layers, cshape.n_embd, cshape.n_head, cshape.n_head_kv,
+    cshape.head_dim, cshape.n_expert, cshape.n_expert_used, cshape.n_ff, cshape.n_ff_shexp,
+    cshape.ssm_d_conv, cshape.ssm_state_size, cshape.ssm_k_heads, cshape.ssm_v_heads,
+    cshape.ssm_value_dim, cshape.qsa_interval, cshape.n_mtp_layers, cshape.hc, cshape.hc_lr,
+    cshape.idx_q_heads, cshape.idx_key_dim};
 // tiny models of each family for the layout checks (every tensor F32, a few KB)
 const Dims kTiny36 = {5, 64, 2, 1, 16, 4, 2, 32, 32, 4, 8, 2, 4, 32, 4, 1, 0, 0, 0, 0};
 const Dims kTinyFlash = {8, 64, 2, 1, 16, 4, 2, 32, 32, 4, 8, 2, 4, 32, 4, 0, 2, 8, 2, 8};
@@ -75,9 +84,9 @@ std::vector<Kv> metadata(const char* arch, const Dims& d, uint64_t vocab) {
                           fixture::u32(p + "ssm.time_step_rank", d.v_heads),
                           fixture::u32(p + "ssm.inner_size", d.inner),
                           fixture::u32(p + "full_attention_interval", d.interval)};
-    if (std::string(arch) == "qwen35moe") {
+    if (d.nextn || std::string(arch) == "qwen35moe")
         kv.push_back(fixture::u32(p + "nextn_predict_layers", d.nextn));
-    } else {
+    if (std::string(arch) != "qwen35moe") {
         kv.push_back(fixture::u32(p + "hyper_connection.count", d.hc));
         kv.push_back(fixture::u32(p + "hyper_connection.low_rank", d.hc_lr));
         kv.push_back(fixture::u32(p + "attention.indexer.head_count", d.idx_heads));
@@ -195,7 +204,7 @@ int main(int argc, char** argv) {
         // the guards
         const fs::path q36 = d.path / "q36.gguf", fn = d.path / "fn.gguf", other = d.path / "other.gguf";
         fixture::write(q36, metadata("qwen35moe", kQwen36, 8), {});
-        fixture::write(fn, metadata("qwen4exp", kFlashNext, 8), {});
+        fixture::write(fn, metadata("qwen4exp", kTarget, 8), {});
         fixture::write(other, {fixture::str("general.architecture", "llama")}, {});
         const strata::GgufFile a(q36.string()), b(fn.string()), c(other.string());
         check(strata::model_family(a) == strata::ModelFamily::Qwen35Moe &&
@@ -221,7 +230,7 @@ int main(int argc, char** argv) {
         // the geometry of the real models, from their metadata values
         const fs::path q36 = d.path / "q36g.gguf", fn = d.path / "fng.gguf";
         fixture::write(q36, metadata("qwen35moe", kQwen36, 248320), {});
-        fixture::write(fn, metadata("qwen4exp", kFlashNext, 248320), {});
+        fixture::write(fn, metadata("qwen4exp", kTarget, 248320), {});
         strata::core::ModelGeometry g;
         int64_t k = 0;
         std::string err;
@@ -241,16 +250,31 @@ int main(int argc, char** argv) {
         check(!strata::core::compiled_geometry_mismatch(g).empty(), "Qwen3.6 does not match the compiled kernels");
         strata::core::ModelGeometry f;
         const bool okf = geometry_of(fn, f, k, err);
-        const strata::core::ModelGeometry c;
-        check(okf && strata::core::compiled_geometry_mismatch(f).empty() && k == 10 && f.n_expert == c.n_expert &&
-                  f.ssm_conv_channels == c.ssm_conv_channels && f.n_vocab == c.n_vocab && f.hc_dim() == c.hc_dim(),
-              "Flash-Next's metadata gives exactly the compiled geometry");
-        Dims coder = kFlashNext;
-        coder.experts = 256;
+        check(okf && strata::core::compiled_geometry_mismatch(f).empty() && k == cshape.n_expert_used &&
+                  f.n_expert == cshape.n_expert && f.n_layers == cshape.n_layers && f.n_mtp_layers == cshape.n_mtp_layers &&
+                  f.ssm_conv_channels == cshape.ssm_conv_channels && f.n_vocab == 248320 && f.hc_dim() == cshape.hc_dim(),
+              "qwen4exp metadata gives the compiled geometry and the file's MTP tail");
+        const fs::path legacy = d.path / "flash-next.gguf";
+        fixture::write(legacy, metadata("qwen4exp", kFlashNext, 8), {});
+        const bool legacy_fits = strata::core::compiled_geometry_mismatch(strata::core::ModelGeometry{}).empty();
+        check(geometry_of(legacy, f, k, err) == legacy_fits, "Flash-Next metadata runs only on a matching build");
+        const fs::path trunk = d.path / "trunk.gguf";
+        fixture::write(trunk, {fixture::str("general.architecture", "qwen4exp"),
+                               fixture::u32("qwen4exp.block_count", cshape.n_layers),
+                               fixture::u32("qwen4exp.embedding_length", cshape.n_embd),
+                               fixture::u32("qwen4exp.attention.head_count", cshape.n_head),
+                               fixture::u32("qwen4exp.attention.head_count_kv", cshape.n_head_kv),
+                               fixture::u32("qwen4exp.expert_count", cshape.n_expert),
+                               fixture::u32("qwen4exp.expert_used_count", cshape.n_expert_used)}, {});
+        check(geometry_of(trunk, f, k, err) && f.n_mtp_layers == 0 && f.n_layers == cshape.n_layers &&
+                  strata::core::compiled_geometry_mismatch(f).empty(),
+              "a trunk-only file inherits the compiled FF and GDN widths, not Flash-Next's");
+        Dims coder = kTarget;
+        coder.experts /= 2;
         const fs::path cp = d.path / "coder.gguf";
         fixture::write(cp, metadata("qwen4exp", coder, 8), {});
-        check(geometry_of(cp, f, k, err) && f.n_expert == 256 && strata::core::compiled_geometry_mismatch(f).empty(),
-              "the Coder's 256 experts are a run-time size, not a kernel mismatch");
+        check(geometry_of(cp, f, k, err) && f.n_expert == (int64_t) coder.experts && strata::core::compiled_geometry_mismatch(f).empty(),
+              "a pruned expert count is a run-time size, not a kernel mismatch");
         Dims wrong = kQwen36;
         wrong.inner = 4000;
         const fs::path wp = d.path / "wrong.gguf";

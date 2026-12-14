@@ -4,7 +4,7 @@
 // Header-only and GPU-free: the engine, the tools and the unit tests (tests/core/model_family_test.cpp) share it.
 //
 //   * geometry_from_gguf: fills core::ModelGeometry from "<arch>.*" keys.  For qwen4exp the keys a file does not
-//     carry keep Flash-Next's values (the struct defaults, which every published qwen4exp file matches); for
+//     carry keep the compiled values (as in read_geometry), except that the MTP tail is file-specific; for
 //     qwen35moe every key is required (check_architecture_qwen35moe).
 //   * compiled_geometry_mismatch: the first field where a geometry differs from the shapes this engine's kernels
 //     are built for (the expert count and top-k are run-time values and are not compared).
@@ -33,8 +33,11 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     if (!err.empty()) return false;
     const strata::ModelFamily family = strata::model_family(meta);
     const std::string p = std::string(strata::model_family_arch(family)) + ".";
-    g = ModelGeometry{};
+    // Match the defaults used by the guard. In particular a q4_lite file without optional FF/GDN
+    // metadata must not silently acquire Flash-Next dimensions on the second read.
+    g = family == strata::ModelFamily::Qwen4Exp ? kCompiledGeometry : ModelGeometry{};
     g.family = family;
+    g.n_mtp_layers = 0; // a tail exists only when nextn_predict_layers declares it
     // a key the file carries replaces the default; `required` keys were checked present by the guard
     auto num = [&](const char* key, int64_t& dst) {
         if (const strata::MetaValue* v = meta.get(p + key))
@@ -104,8 +107,8 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     return true;
 }
 
-/// The first geometry field that differs from the shapes this engine's kernels are built for (ModelGeometry's
-/// defaults, Flash-Next's), as "<what> is <got>, this engine's kernels are built for <want>"; empty when none.
+/// The first geometry field that differs from the shapes this engine's kernels are built for
+/// (kCompiledGeometry), as "<what> is <got>, this engine's kernels are built for <want>"; empty when none.
 /// n_expert and top-k are run-time sizes (the Coder ships 256 experts) and n_vocab is the embedding's business.
 inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
     const ModelGeometry& c = kCompiledGeometry;

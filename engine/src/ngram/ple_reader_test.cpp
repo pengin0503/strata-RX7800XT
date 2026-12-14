@@ -216,6 +216,28 @@ void format_round_trip(const std::string& dir, const k::PleFormatInfo& f, uint32
             f.dequant(raw.data(), f.needs_scale ? 0.75f : 1.0f, ref);
             CHECK(std::memcmp(tok + (size_t) h * k::PLE_HEAD_DIM, ref, sizeof ref) == 0, "%s: %s: gather head %d differs", f.name, name, h);
         }
+        // A single issue/collect must also reuse an exact prefetch, even
+        // if another token is prefetched before its result is consumed.
+        if (mode == k::PleIo::Direct) {
+            const auto requested = [&] {
+                unsigned long long n = 0;
+                return std::sscanf(t.io_report().c_str(), "ple io: %llu rows", &n) == 1 ? n : ~0ull;
+            };
+            const auto before = requested();
+            uint32_t other[16];
+            for (int h = 0; h < 16; ++h) other[h] = (rows16[h] + 1) % rows;
+            t.prefetch_rows(other);
+            t.prefetch_rows(rows16);
+            CHECK(t.issue(rows16), "%s: prefetched issue", f.name);
+            CHECK(requested() == before + 32, "%s: hit unnecessarily reissued 16 rows", f.name);
+            t.prefetch_rows(other);
+            float actual[16 * k::PLE_HEAD_DIM];
+            CHECK(t.collect(actual, err), "%s: prefetched collect: %s", f.name, err.c_str());
+            CHECK(!std::memcmp(tok, actual, sizeof tok), "%s: reused prefetch was overwritten", f.name);
+            t.wait_prefetches();
+            CHECK(t.issue(rows16) && t.collect(actual, err), "%s: plain issue after hit", f.name);
+            CHECK(requested() == before + 64, "%s: stale prefetch reuse", f.name);
+        }
         // a prompt chunk: gather_batch over more rows than one prefetch window (4096), one of them past the table's end
         {
             const size_t nt = 700, nr = nt * 16;     // 11200 rows, three windows

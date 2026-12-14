@@ -3,6 +3,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -64,13 +65,16 @@ class TestCMakeHardwareFreeTests(unittest.TestCase):
                 f"{name} is not listed in HardwareFreeTests.cmake",
             )
 
-    @unittest.skipUnless(shutil.which("cmake") and shutil.which("g++"), "GNU CMake toolchain required")
+    @unittest.skipUnless(
+        sys.platform.startswith("linux") and all(shutil.which(x) for x in ("cmake", "g++", "make")),
+        "Linux GNU Make/CMake toolchain required",
+    )
     def test_release_host_checks_keep_assertions_active(self) -> None:
         # The standalone tier is often built with -DCMAKE_BUILD_TYPE=Release.
         # Check compile arguments for standard and specially registered tests.
         with tempfile.TemporaryDirectory() as tmp:
             subprocess.run([
-                "cmake", "-S", str(self.repo_root / "engine"), "-B", tmp,
+                "cmake", "-S", str(self.repo_root / "engine"), "-B", tmp, "-G", "Unix Makefiles",
                 "-DCMAKE_CXX_COMPILER=g++", "-DSTRATA_CHECKS_ONLY=HOST",
                 "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
             ], capture_output=True, text=True, check=True)

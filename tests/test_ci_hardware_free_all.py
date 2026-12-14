@@ -190,6 +190,33 @@ class TestCiHardwareFreeAll(unittest.TestCase):
             last.write_text("echo also-ok\n", encoding="utf-8")
             self.assertEqual(subprocess.run(["bash", "-e", "-c", run_line], cwd=tmp).returncode, 0)
 
+    def test_ci_check_jobs_reject_not_run_steps(self) -> None:
+        workflow = SCRIPT_PATH.parents[1] / ".github" / "workflows" / "check.yml"
+        launchers = [line.strip() for line in workflow.read_text(encoding="utf-8").splitlines()
+                     if line.strip().startswith("run: python tools/check --only ")]
+        self.assertGreaterEqual(len(launchers), 3)
+        for launch in launchers:
+            self.assertIn("--strict", launch.split())
+        # Keep manual cross-platform checks permissive, but exercise the strict
+        # invocation used by CI with its required toolchain missing.
+        import os
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH.parent / "check"), "--only", "cmake-cpu", "--strict"],
+            env={**os.environ, "PATH": ""}, capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("NOT RUN", proc.stdout)
+
+    def test_python_cache_requirements_globs_exist(self) -> None:
+        root = SCRIPT_PATH.parents[1]
+        workflow = root / ".github" / "workflows" / "check.yml"
+        globs = [line.split(": ", 1)[1] for line in
+                 workflow.read_text(encoding="utf-8").splitlines()
+                 if line.strip().startswith("cache-dependency-path: ") and "requirements" in line]
+        self.assertEqual(len(globs), 3)
+        for pattern in globs:
+            self.assertIn(root / "terminal/requirements.txt", set(root.glob(pattern)))
+
     def _assert_valid_schema(self, payload: dict) -> None:
         self.assertTrue(REQUIRED_TOP_LEVEL_KEYS.issubset(payload.keys()))
         self.assertEqual(payload["schema_version"], "1.0")

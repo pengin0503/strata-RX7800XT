@@ -326,6 +326,23 @@ void pack_capacity_cases() {
         fail_alloc_above = (std::numeric_limits<size_t>::max)();
         return commands;
     };
+    // A long run must not reserve more than 256 KiB per slot solely for packing.
+    {
+        CHECK(setenv("STRATA_UNIVERSAL_H2D_PACK", "1", 1) == 0);
+        UniversalDoubleBufH2D ring;
+        bool staged = false;
+        std::string err;
+        constexpr size_t piece = 4096, count = 128;
+        std::vector<uint8_t> src(piece * count), dst(src.size(), 0);
+        BlobPart parts[count];
+        for (size_t i = 0; i < src.size(); ++i) src[i] = uint8_t(i * 17 + i / piece);
+        for (size_t i = 0; i < count; ++i) parts[i] = {src.data() + i * piece, piece, i * piece};
+        const int before = submitted;
+        CHECK(ring.try_submit(dst.data(), parts, count, src.size(), dst.size(), staged, err, true,
+                              H2DStagingGrowth::Exact) && staged);
+        CHECK(pinned <= 2 * 256 * 1024 + 63 && submitted - before == 2);
+        CHECK(ring.sync_and_handoff(err) && dst == src);
+    }
     const int exact = run(false, false, false);
     const int packed = run(true, false, false);
     const int fallback = run(true, true, false);

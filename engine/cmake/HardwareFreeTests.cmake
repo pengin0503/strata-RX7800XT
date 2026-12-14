@@ -40,6 +40,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     weight_staging_test
     universal_h2d_test
     pinned_ring_test
+    conversation_token_match_test
     mmvq_fused_plan_test
     sampler_penalty_count_test
     sampler_scratch_cache_test

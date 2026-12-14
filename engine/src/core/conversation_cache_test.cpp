@@ -281,6 +281,21 @@ static void checked_prefix_lookup() {
     auto wide = q;
     wide[1] += (int64_t{1} << 32);
     check(!cache.best(wide, {}, true).tokens, "never truncate int64 comparisons");
+    ConversationCheckpoint long_cp;
+    long_cp.ids.resize(32768, 93);
+    std::vector<int64_t> long_prompt(long_cp.ids.begin(), long_cp.ids.end());
+    long_prompt.push_back(17);
+    check(conversation_prefix(long_cp, long_prompt, {}) == 32768,
+          "long mixed-width checkpoint matches exactly");
+    long_prompt[16384] += int64_t{1} << 32;
+    check(conversation_prefix(long_cp, long_prompt, {}) == 0,
+          "middle mismatch cannot be hidden by matching endpoints");
+    long_prompt.pop_back();
+    check(!conversation_covers(long_cp, long_prompt, {}),
+          "long mixed-width coverage rejects mismatching high bits");
+    long_prompt[16384] = 93;
+    check(conversation_covers(long_cp, long_prompt, {}),
+          "long exact mixed-width coverage matches");
 }
 
 int main() {

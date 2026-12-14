@@ -26,6 +26,7 @@ if __package__:
         detect as detect_vram,
     )
     from .verify_kld_gate import compute_row_kl
+    from .swift_spec_depth import SPEC_ARMS, spec_settings, read_speculation
 else:
     from swift_vram_profile import (
         DISPLAY_CAP_MIB,
@@ -34,6 +35,7 @@ else:
         detect as detect_vram,
     )
     from verify_kld_gate import compute_row_kl
+    from swift_spec_depth import SPEC_ARMS, spec_settings, read_speculation
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "terminal" / "tools"))
 from gguf_reader import GGUFFile  # noqa: E402
 
@@ -52,6 +54,7 @@ PRESENCE_ONLY_FLAGS = frozenset({
 # default. In particular GDN_COMMIT_SPLIT/COMMIT_BATCH/MTP_MULTI_COPY and
 # FUSED_SWIGLU_Q81 are default-on ablations. KQ_ALL tests getenv != nullptr.
 ARMS = {
+    **{arm: (None, None, None, {}) for arm in SPEC_ARMS},
     "commit-split": ("GDN_COMMIT_SPLIT", "0", "1", {"GDN_SPLIT": "0", "COMMIT_BATCH": "0"}),
     "gdn-rolling": ("GDN_ROLLING_COMMIT", "0", "1",
                     {"GDN_SPLIT": "0", "GDN_COMMIT_SPLIT": "1", "COMMIT_BATCH": "1", "GDN_FUSE_HISTORY": "0"}),
@@ -310,29 +313,32 @@ def validate(a):
             "cold KV needs a whole page between the sink and recent window")
     require(a.arm != "ple-copy" or len(prompt) - 1 > 16384, "PLE overlap needs multiple prefill chunks")
     require(a.decode_bin_tokens == 0 or a.decode_bin_tokens >= 8, "--decode-bin-tokens must be 0 or >= 8")
+    require(a.arm not in SPEC_ARMS or not a.decode_bin_tokens,
+            "spec-width arms require untraced timings; legacy bins assume width 3")
     require(a.repeats >= 3, "at least three timed pairs required")
     return files, prompt, vocab, draft
 
 
-def engine_command(a, profile, extra):
+def engine_command(a, profile, extra, *, spec=3):
     resident = getattr(a, "kv_resident", 0)
     kv = ["--kv-resident", resident] if resident else []
     return list(map(str, (a.binary, "--pack", a.pack, "--native", a.native,
                           "--ple-gguf", a.ple, "--ple-io", "direct",
                           "--expert-profile", profile, "--expert-cache", "auto",
                           "--expert-cache-per-layer", "--resident-experts", "--kv", "int8",
-                          "--mtp", a.mtp, "--mtp-draft-vocab", a.vocab, "--spec", 3, *extra,
+                          "--mtp", a.mtp, "--mtp-draft-vocab", a.vocab, "--spec", spec, *extra,
                           "--prefill", 16384, "--max-context", getattr(a, "max_context", 32768), *kv, "--greedy")))
 
 
 def command(a, side):
     profile = a.candidate_profile if side == "B" and a.arm == "profile" else a.profile
-    extra = ["--suffix-draft", 4 if a.arm == "autosam" else 3]
+    spec, suffix = spec_settings(a.arm, side)
+    extra = ["--suffix-draft", suffix]
     if a.arm == "q4-packed" or (side == "B" and a.arm == "q4-head"):
         extra += ["--mtp-q4", "head"]
     if a.arm in PARTIAL_DEVICE_HITS_ARMS:
         extra += ["--pcie-frac", 0]
-    cmd = engine_command(a, profile, extra) + ["--tokens-file", str(a.tokens), "--max-new", str(a.max_new)]
+    cmd = engine_command(a, profile, extra, spec=spec) + ["--tokens-file", str(a.tokens), "--max-new", str(a.max_new)]
     if a.arm == "compute-profile" and side == "B":
         # Time-limit the engine inside the wrapper, not the wrapper itself.
         # subprocess.run(timeout=...) would SIGKILL the restoration trap.
@@ -623,6 +629,8 @@ def run(a):
         check_inputs()
         output = log.read_text()
         ids, metrics = parse(output, prompt, count)
+        if a.arm in SPEC_ARMS:
+            metrics["speculation"] = read_speculation(output, spec_settings(a.arm, side)[0])
         if a.arm in STREAMED_KV_ARMS:
             metrics["kv"] = kv_evidence(diagnostic, a.arm, side, a.kv_resident, a.max_context, len(prompt))
         if trace:
@@ -690,6 +698,11 @@ def run(a):
             values = [r[metric] for r in report["runs"] if r["side"] == side]
             report["summary"][side][metric] = {
                 "median": statistics.median(values), "min": min(values), "max": max(values)}
+        if a.arm in SPEC_ARMS:
+            for key in ("rounds", "accepted", "offered", "acceptance", "tokens_per_round"):
+                values = [r["speculation"][key] for r in report["runs"] if r["side"] == side]
+                report["summary"][side]["spec_" + key] = {
+                    "median": statistics.median(values), "min": min(values), "max": max(values)}
         if a.decode_bin_tokens:
             # Individual ranges vary by a few tokens at speculative boundaries;
             # keep exact spans in each run and summarize only the endpoint rates.

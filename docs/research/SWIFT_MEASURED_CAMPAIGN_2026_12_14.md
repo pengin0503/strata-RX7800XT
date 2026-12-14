@@ -151,3 +151,20 @@ assertions, not independent automated grading. Candidate does not promote
 settings. Failed or incomplete evidence is not counted as a win. A
 single-contrast allowlist excludes privileged power changes, special files
 and streamed-KV arms. No changes to model defaults or kernel code.
+
+## Phase 3: isolate MTP verify width
+
+The `spec-2` and `spec-4` A/B arms compare native width 3 with
+width 2 or 4, respectively. Both sides disable suffix drafting
+(`--suffix-draft 0`) because otherwise the runtime expands the lookup
+window and the printed verify width is not the MTP width. Native IQ
+requires `--spec >= 2`; width 1 is not a valid arm. These comparisons
+are not versus the normal suffix-enabled baseline. The engine must
+report the requested width, nonzero offered drafts, valid accepted
+counts and internally consistent printed ratios. Per-run counts
+and their timed medians are recorded alongside latency. Existing trace
+bins assume width 3 and are intentionally disabled for these two arms.
+No width is made the default. List these arms explicitly in the queue
+manifest only after reviewing the historical ledger (some quantizations
+have already rejected width 4). A winning arm still needs an independent
+test with the normal suffix policy before promotion.

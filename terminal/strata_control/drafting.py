@@ -1089,9 +1089,8 @@ def expected_slots(vram_mib: float, args: list[Any]) -> int:
     runtime's gap, the dense weights, the KV session of ``--max-context`` / ``--kv``, the prompt buffers, the reserve; the draft layer's allowance in the base
     is the DFlash2's own now, it is the only drafter), over one slot of the pack (pack_slot_mib). An estimate good to about 10% (two engine starts); the steps
     of CONF_STEPS are wider."""
-    from strata_control import vram_fit
-    ctx = _flag_value(args, "--max-context")
-    ctx = int(ctx) if ctx and ctx.isdigit() else DEFAULT_CONTEXT
+    from strata_control import run_context, vram_fit
+    ctx = run_context.context_tokens({"args": args}) or DEFAULT_CONTEXT
     kv = _flag_value(args, "--kv") or "int8"
     reserve = _flag_value(args, "--vram-reserve-mib")
     reserve = int(reserve) if reserve and reserve.isdigit() else SLOT_RESERVE_MIB

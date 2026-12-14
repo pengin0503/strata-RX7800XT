@@ -1,6 +1,7 @@
 
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
 #include "strata/core/layer.hpp"
+#include "strata/core/kv_elastic_rx7800xt.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/native_head.hpp"
@@ -52,7 +53,6 @@
 #include <vector>
 namespace strata::core {
 #include "layer_pr18_gdn_moe.inl"
-#include "strata/core/kv_elastic_rx7800xt.hpp"
 #include "layer_qsa_kv.inl"
 #include "layer_qsa_block_ple.inl"
 }  // namespace strata::core

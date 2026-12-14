@@ -118,74 +118,8 @@ void kv_host_free(uint8_t* h, uint64_t bytes, bool via_register) {
 // ---- the elastic K/V (--kv-grow): one VMM range per state, each pool array at a chunk boundary in it
 bool g_kv_elastic = false;
 int64_t g_kv_elastic_init = 16384;
-struct ElasticPool {
-    strata::core::VmmRange range;
-    std::vector<uint64_t> off, per_slot;   // each array's offset in the range (whole chunks) and bytes per page slot
-    int64_t n_slots = 0, page_size = 0;
-};
+#include "layer_qsa_kv_grow.inl"
 std::vector<std::unique_ptr<ElasticPool>> g_pools;
-
-int64_t pool_chunks(const ElasticPool& p, size_t a, int64_t slots) {
-    const uint64_t G = strata::core::vmm_granularity();
-    if (G == 0 || slots <= 0 || a >= p.per_slot.size()) return 0;
-    return (int64_t) (((uint64_t) slots * p.per_slot[a] + G - 1) / G);
-}
-int64_t pool_slots(const ElasticPool& p, int64_t cells) {
-    if (p.page_size <= 0 || p.n_slots <= 0) return 0;
-    return std::min<int64_t>(p.n_slots, std::max<int64_t>((cells + p.page_size - 1) / p.page_size, 1));
-}
-/// Whole page slots every array of the pool has mapped.
-int64_t pool_slots_mapped(const ElasticPool& p) {
-    const uint64_t G = strata::core::vmm_granularity();
-    if (G == 0) return 0;
-    int64_t slots = p.n_slots;
-    for (size_t a = 0; a < p.off.size(); ++a) {
-        if (p.per_slot[a] == 0) return 0;
-        const int64_t c0 = (int64_t) (p.off[a] / G);
-        const int64_t end = a + 1 < p.off.size() ? (int64_t) (p.off[a + 1] / G) : p.range.chunks();
-        int64_t c = 0;
-        while (c0 + c < end && p.range.mapped(c0 + c)) ++c;
-        slots = std::min<int64_t>(slots, (int64_t) ((uint64_t) c * G / p.per_slot[a]));
-    }
-    return slots;
-}
-bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::VmmChunk()>& take, cudaStream_t stream) {
-    const uint64_t G = strata::core::vmm_granularity();
-    if (G == 0) return false;
-    const int64_t slots = pool_slots(p, cells);
-    thread_local std::vector<int64_t> fresh;
-    for (size_t a = 0; a < p.off.size(); ++a) {
-        const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots);
-        fresh.clear();
-        if (c1 > c0) fresh.reserve((size_t) (c1 - c0));
-        for (int64_t c = c0; c < c1; ++c)
-            if (!p.range.mapped(c)) fresh.push_back(c);
-        if (fresh.empty()) continue;
-        if (!p.range.map_range(c0, c1, take)) {
-            std::fprintf(stderr, "strata: the elastic K/V could not map %zu chunks (the driver has no VRAM left)\n",
-                         fresh.size());
-            return false;
-        }
-        // Coalesce contiguous freshly mapped chunks into single async hipMemsetAsync calls on `stream`.
-        size_t i = 0;
-        while (i < fresh.size()) {
-            const int64_t run_start = fresh[i];
-            int64_t run_end = run_start + 1;
-            ++i;
-            while (i < fresh.size() && fresh[i] == run_end) {
-                ++run_end;
-                ++i;
-            }
-            const size_t span_bytes = (size_t) ((uint64_t) (run_end - run_start) * G);
-            if (cudaMemsetAsync(p.range.base() + (uint64_t) run_start * G, 0, span_bytes, stream) != cudaSuccess) {
-                std::fprintf(stderr, "strata: the elastic K/V could not clear a chunk: %s\n",
-                             cudaGetErrorString(cudaGetLastError()));
-                return false;
-            }
-        }
-    }
-    return true;
-}
 }  // namespace
 
 void qsa_set_kv_elastic(bool enabled, int64_t init_cells) {
@@ -356,6 +290,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             st.host = strata::kernels::KvHostPools{};
         }
         if (elastic_pushed && !g_pools.empty()) {
+#if defined(STRATA_USE_HIP)
+            (void) init_stream.sync();  // a later host allocation can fail with pool fills still queued
+#endif
             g_pools.pop_back();
             st.kv_elastic = -1;
         }

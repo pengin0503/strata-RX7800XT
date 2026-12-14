@@ -79,6 +79,15 @@ const argValue = (args, flag) => {
   return eq !== undefined ? eq.slice(prefix.length) : undefined;
 };
 
+// Q4 Lite writes both spellings to the same field. Read the last override,
+// including saved --flag=value forms, before sizing concurrent sessions.
+function maxContext(args) {
+  for (let i = args.length - 1; i >= 0; --i) {
+    const match = /^--max-(?:context|ctx)(?:=(.*))?$/.exec(args[i]);
+    if (match) return match[1] ?? args[i + 1] ?? '';
+  }
+}
+
 /** Graphics memory (GB) one slot's session takes at `context` tokens. Flash-Next: 12 attention layers; Qwen3.6: 45 KB per token. */
 export function slotGb(opts) {
   const { context, kv = 'int8', family = 'flash' } = opts && typeof opts === 'object' ? opts : {};
@@ -92,7 +101,7 @@ export function slotGb(opts) {
 export function engineFacts(config = {}) {
   const cfg = config && typeof config === 'object' ? config : {};
   const args = Array.isArray(cfg.args) ? cfg.args.map(String) : [];
-  const rawCtx = Number(argValue(args, '--max-context') ?? argValue(args, '--context') ?? cfg.max_context ?? cfg.context);
+  const rawCtx = Number(maxContext(args) ?? argValue(args, '--context') ?? cfg.max_context ?? cfg.context);
   const context = Number.isFinite(rawCtx) && rawCtx > 0 ? rawCtx : null;
   const kv = /q4/i.test(argValue(args, '--kv') ?? argValue(args, '--kv-type') ?? '') ? 'q4_0' : 'int8';
   const family = /qwen3\.6|qwen36|35b-a3b/i.test(`${cfg.model_name ?? ''} ${args.join(' ')}`) ? 'q36' : 'flash';

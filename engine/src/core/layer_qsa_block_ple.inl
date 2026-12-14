@@ -781,7 +781,7 @@ bool ple_upload_pinned_async(float* emb_dev, const float* emb_host, void* stream
             bool in_flight = false;
         };
         struct PlePinRing {
-            static constexpr size_t kSlots = 8u;
+            enum : size_t { kSlots = 8u };
             std::mutex mu;
             PlePinSlot slots[kSlots];
             size_t next = 0u;

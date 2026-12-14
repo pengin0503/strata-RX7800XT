@@ -8594,6 +8594,8 @@ def make_handler(svc: Service):
                                  "family": svc.family,
                                  "images": svc.has_vision(), "api_key": bool(svc.api_key),
                                  "image_generation": svc.images is not None,
+                                 # Idle/lazy or explicit unload isn't a dead engine: keep this launch reusable.
+                                 "unloaded": getattr(svc.engine, "unloaded", False) is True,
                                  "loaded": svc.loaded(), "service": "strata"})
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is

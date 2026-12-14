@@ -338,9 +338,12 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
     cfg = copy.deepcopy(cfg)
     args = [str(a) for a in cfg.get("args") or []]
 
-    def put(flag: str, value: str) -> None:
-        if flag in args:
-            i = args.index(flag)
+    def put(flag: str, value: str, at: int | None = None) -> None:
+        if at is not None or flag in args:
+            i = args.index(flag) if at is None else at
+            if args[i].startswith(flag + "="):
+                args[i] = flag + "=" + value
+                return
             if i + 1 < len(args) and not args[i + 1].startswith("--"):
                 args[i + 1] = value
                 return
@@ -349,7 +352,15 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
             args.extend([flag, value])
 
     if s.context:
-        put("--context" if cfg.get("arch") == "hy4-flash" else "--max-context", str(int(s.context)))
+        from strata_control import run_context
+        arch = str(cfg.get("arch") or "").strip().lower()
+        preferred = run_context.ARCH_CONTEXT_FLAG.get(arch)
+        option = run_context.context_option(args, arch)
+        if option and (not preferred or option[1] == preferred):
+            i, flag = option
+            put(flag, str(int(s.context)), i)
+        else:
+            put(preferred or "--max-context", str(int(s.context)))
     if "--engram" in args or s.family == "inkling-2-mini" or str(cfg.get("arch") or "").lower() == "inkling2_loop":  # native .strata engines (strata-hy4, strata-inkling): context + Vision shard (--vision <file>)
         if s.vision == "off" and "--vision" in args:
             at = args.index("--vision")
@@ -2773,6 +2784,22 @@ class Runner:
             out.append({"profile": pid, "name": pid[7:], "port": port, "choices": self._saved_choices(pid)})
         return out
 
+    def engine_alive(self, row: dict) -> bool:
+        """#7586: a crash can leave the server up with the engine gone. Do not treat intentional
+        unload (including lazy start) or unreadable health responses as a reason to restart."""
+        from strata_control import loopback
+        try:
+            # /health is public even on a keyed launch. Do not forward a
+            # key, follow redirects, or ask a system proxy about localhost.
+            with loopback.urlopen(f"http://127.0.0.1:{int(row['port'])}/health", timeout=4) as resp:
+                raw = resp.read(65537)
+                if len(raw) > 65536:
+                    return True
+                body = json.loads(raw)
+                return not (isinstance(body, dict) and body.get("loaded") is False and body.get("unloaded") is not True)
+        except Exception:                                    # noqa: BLE001 - an unreadable probe does not authorize a restart
+            return True
+
     def running_phrase(self, row: dict) -> str:
         """`Gyro-S is running on port 8080 with 32K` for the restart question."""
         c = row.get("choices") or {}
@@ -2807,7 +2834,10 @@ class Runner:
         own = next((r for r in running if r["profile"] == self.profile), None)
         same_port = [r for r in running if r["profile"] != self.profile and r["port"] == int(self.s.port)]
         beside = [r for r in running if r["profile"] != self.profile and r["port"] != int(self.s.port)]
-        if own and not self.retune and not same_port and own["choices"] == self.choices() and own["port"] == int(self.s.port):
+        reusable = (own and not self.retune and not same_port and own["choices"] == self.choices()
+                    and own["port"] == int(self.s.port))
+        dead = reusable and not self.engine_alive(own)
+        if reusable and not dead:
             self.checked()
             self.config_path = launch_dir() / f"{self.name}.json"
             urls = acc.urls_for(self.s, tunnel_url=(acc.tunnel_info(self.profile) or {}).get("url"))
@@ -2823,8 +2853,17 @@ class Runner:
         what = "; ".join(self.describe_running(r) for r in blocking)
         if not self.restart:
             if self.confirm_restart is not None:
-                if not self.confirm_restart(f"{self.running_phrase(blocking[0])}. Restart it with these settings?", "Answers in progress stop."):
+                if dead:
+                    asked = f"{self.running_phrase(own)}, but its engine is not running. Restart it with these settings?"
+                else:
+                    asked = f"{self.running_phrase(blocking[0])}. Restart it with these settings?"
+                if not self.confirm_restart(asked, "Answers in progress stop."):
+                    if dead:
+                        raise LaunchError("Left as it is: the engine was not restarted.", "", 130)
                     raise LaunchError("Left as it is: the running model keeps serving.", "", 130)
+            elif dead:
+                raise LaunchError(f"{self.running_phrase(own)}, but its engine is not running (it may have crashed).",
+                                  "Add --restart to stop it and start these, or run `strata launch --stop` first.", 6)
             else:
                 raise LaunchError(f"A model is already running: {what}. These choices are different.",
                                   "Add --restart to stop it and start these, or run `strata launch --stop` first.", 6)

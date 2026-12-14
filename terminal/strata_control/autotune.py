@@ -1009,10 +1009,8 @@ def context_from_config(cfg: dict[str, Any], *, engine_backend: str | None, opts
     wanted = gpu_cfg if isinstance(gpu_cfg, list) else (
         [gpu_cfg] if isinstance(gpu_cfg, int) and not isinstance(gpu_cfg, bool) else None)
     used = [g for g in pool if not wanted or g.get("index") in wanted] or pool
-    ctx_tokens = 32768
-    for i, a in enumerate(args):
-        if a == "--max-context" and i + 1 < len(args) and str(args[i + 1]).isdigit():
-            ctx_tokens = int(args[i + 1])
+    from strata_control import run_context
+    ctx_tokens = run_context.context_tokens(cfg) or 32768
     mem = system.get("memory") or {}
     cpu = system.get("cpu") or {}
     arch = None

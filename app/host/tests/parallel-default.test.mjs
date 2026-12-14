@@ -16,6 +16,14 @@ import { buildProfile } from '../server/agent/profile.mjs';
 const hw = (gb, n = 1) => ({ gpus: Array.from({ length: n }, (_, i) => ({ index: i, vram_gb: gb })) });
 const cfg = (context, extra = {}) => ({ args: ['--max-context', String(context), '--mtp', '/m', '--spec', '4'], gpu: 0, ...extra });
 
+test('Swift slot sizing honors the last max-context spelling, including saved equals forms', () => {
+  const sizing = args => chooseParallel({ config: { args, arch: 'qwen4exp_q4_lite', gpu: 0 }, hardware: hw(16) });
+  for (const args of [['--max-ctx', '131072'], ['--max-context', '8192', '--max-ctx=131072'],
+    ['--max-ctx=8192', '--max-context', '131072'], ['--max-context=8192', '--max-context=131072']]) {
+    assert.deepEqual(sizing(args), sizing(['--max-context', '131072']));
+  }
+});
+
 test('the default aims for 4 request slots; the policy is one switch; with no hardware read it is one at a time', () => {
   assert.equal(DEFAULT_SLOTS, 4);
   assert.ok(['fit', 'fixed'].includes(PARALLEL_POLICY));

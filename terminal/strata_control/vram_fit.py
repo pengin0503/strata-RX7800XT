@@ -325,8 +325,8 @@ def fit_start(cfg: dict, args: list, vram_mib: float | None, backend: str | None
 
     res_s = flag("--kv-resident")
     kv_resident = int(res_s) if res_s and str(res_s).isdigit() else 0
-    ctx_s = flag("--max-context")
-    ctx = int(ctx_s) if ctx_s and str(ctx_s).isdigit() else 131072
+    from strata_control import run_context
+    ctx = run_context.context_tokens({"arch": cfg.get("arch"), "args": args}) or 131072
     reserve_s = flag("--vram-reserve-mib")
     reserve = int(reserve_s) if reserve_s and str(reserve_s).isdigit() else 700      # the engine's default reserve
     user = [str(a) for a in (cfg.get("user_args") or [])]

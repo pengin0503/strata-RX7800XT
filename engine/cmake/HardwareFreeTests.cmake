@@ -29,6 +29,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     swift_hipblaslt_test
     kv_mall_dispatch_test
     kv_hot_window_test
+    kv_pool_grow_test
     kv_cold_q4_test
     expert_activation_test
     swift_mid_topk_test

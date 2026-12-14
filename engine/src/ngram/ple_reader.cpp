@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <utility>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -297,10 +299,11 @@ struct RowCache {
     void clear() {
         sets = 0;
         set_mask = 0;
-        keys.clear();
+        // Closing a large table must also return its key/CLOCK allocations.
+        std::vector<uint32_t>().swap(keys);
         data.reset();
-        next.clear();
-        ref_bits.clear();
+        std::vector<uint8_t>().swap(next);
+        std::vector<uint8_t>().swap(ref_bits);
         used = 0;
     }
 
@@ -435,7 +438,7 @@ struct Job {
 struct PageIndex {
     std::vector<uint32_t> slots;
 
-    void clear() { slots.clear(); }
+    void clear() { std::vector<uint32_t>().swap(slots); }
     size_t probe(uint64_t page, const std::vector<Job>& jobs) const {
         const size_t mask = slots.size() - 1;
         const uint64_t x = (page / PAGE) * 0x9E3779B97F4A7C15ull;
@@ -728,16 +731,20 @@ struct PleReader::Impl {
 
     bool release_delayed() {
         const double now = now_us();
-        for (size_t i = 0; i < delayed.size();) {
-            if (now - inflight[(uint32_t) delayed[i].tag].issued_us >= delay_us) {
-                const Completion c = delayed[i];
-                delayed.erase(delayed.begin() + (ptrdiff_t) i);
-                if (!finish(c)) return false;
+        // Stable compaction: a whole batch can become ready together. Keep
+        // draining completed slots after a failed read, just like process().
+        size_t keep = 0;
+        bool ok = true;
+        for (size_t i = 0; i < delayed.size(); ++i) {
+            if (stop || now - inflight[(uint32_t) delayed[i].tag].issued_us >= delay_us) {
+                if (!finish(delayed[i])) ok = false;
             } else {
-                ++i;
+                if (keep != i) delayed[keep] = delayed[i];
+                ++keep;
             }
         }
-        return true;
+        delayed.resize(keep);
+        return ok;
     }
 
     /// Caller-thread mode: process whatever has completed; blocks up to `timeout_ms` for the first completion.
@@ -760,7 +767,11 @@ struct PleReader::Impl {
                 const double due = keepalive_due(now);
                 if (due < 0) cv_work.wait(lk);
                 else if (now >= due) queue_keepalive();
-                else cv_work.wait_for(lk, std::chrono::microseconds(std::max<int64_t>(1000, (int64_t) (due - now))));
+                else {
+                    // Recheck extremely long periods daily instead of overflowing chrono's nanoseconds.
+                    const auto wait_us = static_cast<int64_t>(std::clamp(due - now, 1000.0, 86400.0e6));
+                    cv_work.wait_for(lk, std::chrono::microseconds(wait_us));
+                }
             }
             if (stop && !busy()) break;
             if (error.empty() && !pump() && error.empty()) error = "PleReader: submit failed";
@@ -1092,11 +1103,11 @@ void PleReader::close() {
     m.cp2_table_bytes = 0;
     m.cp2_dim = 0;
     m.cp2_row_bytes = 0;
-    m.queue.clear();
+    std::vector<Job>().swap(m.queue);
     m.queue_head = 0;
     m.tickets.clear();
     m.scratch_by_page.clear();
-    m.scratch_jobs.clear();
+    std::vector<Job>().swap(m.scratch_jobs);
     m.delayed.clear();
     m.inflight.clear();
     m.free_slots.clear();
@@ -1299,9 +1310,6 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         auto& by_page = m.scratch_by_page;                // aligned offset -> index in `jobs`
         auto& jobs = m.scratch_jobs;
         jobs.clear();
-        const size_t est = std::min<size_t>(n, 4096u);
-        by_page.reset(est);
-        if (jobs.capacity() < est) jobs.reserve(est);
         const uint32_t rb = m.row_bytes;
         for (size_t i = 0; i < n; ++i) {
             uint8_t* dst = out_raw + i * rb;
@@ -1318,6 +1326,13 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             const uint64_t at = m.table_offset + (uint64_t) rows[i] * rb;
             const uint64_t first = at / PAGE * PAGE;
             const uint32_t length = (uint32_t) ((at + rb - 1) / PAGE * PAGE - first + PAGE);
+            if (jobs.empty()) {
+                // A warm prefill may need no I/O at all. Only build/clear
+                // the page index on the first miss, sizing for rows left.
+                const size_t est = std::min<size_t>(n - i, 4096u);
+                by_page.reset(est);
+                if (jobs.capacity() < est) jobs.reserve(est);
+            }
             const size_t index = by_page.index(first, jobs);
             if (index != jobs.size()) {
                 Job& j = jobs[index];
@@ -1389,15 +1404,17 @@ void PleReader::set_keepalive(double period_ms, double window_s) {
     {
         std::lock_guard<std::mutex> lk(m.mu);
         const bool strict_zero_ssd = env_flag_eq1("STRATA_STRICT_ZERO_SSD");
-        m.keep_us = (!strict_zero_ssd && m.threaded && period_ms > 0) ? period_ms * 1000.0 : 0.0;
-        m.keep_window_us = window_s > 0 ? window_s * 1e6 : 0.0;
+        const double period_us = period_ms * 1000.0;
+        const double window_us = window_s * 1e6;
+        m.keep_us = !strict_zero_ssd && m.threaded && period_us > 0 && std::isfinite(period_us) ? period_us : 0.0;
+        m.keep_window_us = window_us > 0 && std::isfinite(window_us) ? window_us : 0.0;
     }
     m.cv_work.notify_all();
 }
 
 void PleReader::set_injected_delay_us(double delay_us) {
     std::lock_guard<std::mutex> lk(impl_->mu);
-    impl_->delay_us = delay_us < 0 ? 0 : delay_us;
+    impl_->delay_us = delay_us > 0 && std::isfinite(delay_us) ? delay_us : 0.0;
 }
 const ReaderStats& PleReader::stats() const { return impl_->stats; }
 ReaderStats PleReader::snapshot() const {
@@ -1410,10 +1427,18 @@ void PleReader::reset_stats() {
     Impl& m = *impl_;
     std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
     if (m.threaded) lk.lock();                     // the worker may be counting a keep-alive read
-    m.stats = ReaderStats{};
+    ReaderStats cleared;
+    cleared.read_us.swap(m.stats.read_us);
+    cleared.read_us.clear();   // keep bounded ring storage across requests
+    m.stats = std::move(cleared);
     m.ring_pos = 0;
 }
 uint64_t PleReader::cache_capacity() const { return impl_->cache.sets * WAYS; }
-uint64_t PleReader::cache_size() const { return impl_->cache.used; }
+uint64_t PleReader::cache_size() const {
+    Impl& m = *impl_;
+    std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
+    if (m.threaded) lk.lock();   // insert() updates used in the completion worker
+    return m.cache.used;
+}
 
 }  // namespace strata::ngram

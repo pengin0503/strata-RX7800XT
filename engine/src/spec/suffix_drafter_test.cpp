@@ -14,6 +14,8 @@
 #include "strata/spec/suffix_drafter.hpp"
 
 #include <cstdio>
+#include <climits>
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -62,6 +64,45 @@ Sim simulate(const std::vector<int32_t>& history, const std::vector<int32_t>& ta
 }
 
 void unit_tests() {
+    {   // The last valid block of ten digit IDs ends exactly at INT32_MAX.
+        const int d0 = INT32_MAX - 9;
+        const std::vector<int32_t> h{0,d0+1,0,d0+2,0,d0+3,0,d0+4,0};
+        int32_t out[4]{};
+        check(strata::spec::numeric_progression_draft(h, d0, 4, out) == 4 && out[0] == d0 + 5 &&
+              out[1] == 0 && out[2] == d0 + 6, "numeric digit range includes INT32_MAX");
+        check(strata::spec::numeric_progression_draft(h, d0 + 1, 4, out) == 0, "invalid digit range disabled");
+        SuffixDrafter d(INT_MAX, 32, 256);
+        d.set_shadow_sam(true);
+        d.append(h.data(), h.size());
+        check(!d.propose(4, out), "oversized minimum match remains unreachable");
+    }
+    for (int auto_min : {0, 4}) for (bool sam : {false, true}) {
+        // Continuing turns, an early edit invisible to a tail-only check, rollback and empty prompt.
+        SuffixDrafter warm(3, 64, 2048, auto_min);
+        warm.set_shadow_sam(sam);
+        std::vector<int64_t> ids;
+        for (int i = 0; i < 1100; ++i) ids.push_back(i % 11);
+        for (int turn = 0; turn < 6; ++turn) {
+            if (turn == 1) ids.insert(ids.end(), {0, 1, 2, 3, 4});
+            if (turn == 2) ids[1] = 99;
+            if (turn == 3) ids.resize(200);
+            if (turn == 4) ids.clear();
+            if (turn == 5) ids.insert(ids.end(), {9, 8, 7, 6, 5, 4, 9, 8, 7, 6});
+            warm.set_prompt(ids);
+            check(!warm.last_match() && !warm.last_source(), "request-local proposal metadata reset");
+            SuffixDrafter cold(3, 64, 2048, auto_min);
+            cold.set_shadow_sam(sam);
+            for (auto id : ids) cold.append((int32_t) id);
+            check(warm.history() == cold.history(), "every committed prefix ID must match");
+            for (int extra = 0; extra <= 4; ++extra) {
+                int32_t x[8]{}, y[8]{}, pending[]{5, 4, 3, 2};
+                const int k = warm.propose_after(pending, extra, 8, x);
+                check(k == cold.propose_after(pending, extra, 8, y) && warm.last_match() == cold.last_match() &&
+                      warm.last_source() == cold.last_source() && std::equal(x, x + k, y),
+                      "prompt reuse must equal a fresh index, including pending drafts");
+            }
+        }
+    }
     {   // a repeated passage is proposed verbatim
         SuffixDrafter d;
         const std::vector<int32_t> doc = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};

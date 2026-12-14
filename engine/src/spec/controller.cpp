@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 
 namespace strata::spec {
 namespace {
@@ -41,7 +42,9 @@ double CostModel::step_ms(int k, bool mtp) const {
     const double cpu = (1.0 - hr) * sanitize_nonneg(cpu_all_miss_ms) * u * (1.0 + extra * (uses_per_expert - 1.0));
     const double draft = static_cast<double>(k_eff) * sanitize_nonneg(mtp ? mtp_draft_ms : lookup_draft_ms);
     const double total = dense + cpu + sanitize_nonneg(sync_ms) + draft;
-    return (std::isfinite(total) && total > kMinStepMs) ? total : kMinStepMs;
+    // Overflow means prohibitively expensive, not a near-free winning window.
+    if (!std::isfinite(total)) return (std::numeric_limits<double>::max)();
+    return std::max(total, kMinStepMs);
 }
 
 Controller::Controller(CostModel cost, double min_gain, double ema)

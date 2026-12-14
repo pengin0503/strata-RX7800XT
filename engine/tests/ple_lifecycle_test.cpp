@@ -2,6 +2,8 @@
 // regressions were waits for completions which could never arrive.
 #include "strata/ngram/ple_reader.hpp"
 #include <cstdlib>
+#include <limits>
+#include <algorithm>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -54,6 +56,23 @@ int main(int argc, char** argv) {
         dst.assign(src.size(), 0);
         REQUIRE(rd.collect(rd.issue(rows, 4, dst.data()), err));
         REQUIRE(dst == src);
+        rd.close();
+        // Non-finite fault injection must not leave a worker or caller permanently polling.
+        REQUIRE(rd.open(path, 0, 4, 4, 16, err, threaded, page));
+        rd.set_injected_delay_us(std::numeric_limits<double>::infinity());
+        REQUIRE(rd.collect(rd.issue(rows, 4, dst.data()), err));
+        REQUIRE(rd.stats().late_injected == 0 && rd.cache_size() == 4);
+        const auto capacity = rd.stats().read_us.capacity();
+        rd.reset_stats();
+        REQUIRE(capacity && rd.stats().read_us.empty() && rd.stats().read_us.capacity() == capacity);
+        std::vector<uint32_t> repeated(129, 1);
+        repeated.back() = 7;
+        dst.assign(repeated.size() * page, 255);
+        REQUIRE(rd.collect(rd.issue(repeated.data(), repeated.size(), dst.data()), err));
+        REQUIRE(rd.stats().reads == 0 && rd.stats().cache_hits == 128);
+        for (size_t i = 0; i < 128; ++i)
+            REQUIRE(std::equal(src.begin() + page, src.begin() + 2 * page, dst.begin() + i * page));
+        REQUIRE(std::all_of(dst.end() - page, dst.end(), [](uint8_t b) { return b == 0; }));
         rd.close();
     }
 }

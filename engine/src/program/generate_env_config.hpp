@@ -1,6 +1,8 @@
 // src/program/generate_env_config.hpp - Centralized cached/inline std::getenv helpers for generate.cpp.
 #pragma once
 
+#include "generate_numeric.hpp"
+
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -21,7 +23,7 @@ inline std::optional<std::string> copy_env(const char* key) {
 
 inline bool is_eq1(const char* key) {
     const char* v = std::getenv(key);
-    return v != nullptr && v[0] == '1';
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
 
 }  // namespace detail
@@ -48,13 +50,15 @@ inline bool trace_on() { return trace_raw() != nullptr; }
 
 STRATA_ENV_SET(spill_off, "STRATA_SPILL_OFF")
 
-/// Parsed STRATA_RESIDENT_HEADROOM_GIB when set to a finite value >= 0.0; std::nullopt otherwise.
+/// Zero is an explicit override. Invalid values must not erase the automatic safety reserve.
 inline std::optional<double> resident_headroom_gib() {
-    const char* s = std::getenv("STRATA_RESIDENT_HEADROOM_GIB");
-    if (s == nullptr) return std::nullopt;
-    char* end = nullptr;
-    const double gib = std::strtod(s, &end);
-    return (end != s && std::isfinite(gib) && gib >= 0.0) ? std::optional<double>(gib) : std::nullopt;
+    return generate_numeric::gib(std::getenv("STRATA_RESIDENT_HEADROOM_GIB"));
+}
+
+inline std::optional<uint64_t> resident_headroom_bytes() {
+    if (const auto gib = resident_headroom_gib())
+        return static_cast<uint64_t>(*gib * generate_numeric::bytes_per_gib);
+    return std::nullopt;
 }
 
 STRATA_ENV_RAW(stage_trim_raw, "STRATA_STAGE_TRIM")

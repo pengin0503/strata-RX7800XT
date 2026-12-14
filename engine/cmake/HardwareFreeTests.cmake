@@ -43,6 +43,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     sampler_penalty_count_test
     sampler_scratch_cache_test
     prompt_wire_test
+    generate_numeric_test
     batch_graph_key_test
     native_core_review_test
     memory_plan_test

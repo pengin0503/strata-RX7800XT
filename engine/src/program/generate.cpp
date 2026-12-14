@@ -134,6 +134,8 @@
 #include "strata/program/adapt_decay.hpp"
 #include "strata/program/batch_read.hpp"
 #include "strata/program/prompt_wire.hpp"
+#include "strata/program/serve_commands.hpp"
+#include <string_view>
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
 #include "strata/program/split_rules.hpp"
@@ -329,6 +331,7 @@ namespace nib = strata::core::nibble;
 #include "swift_nibble_mirror.inl"
 #endif
 namespace env_cfg = strata::program::env_cfg;
+namespace cli_num = strata::program::generate_numeric;
 
 inline bool env_is_set(const char* k) { return std::getenv(k) != nullptr; }
 inline bool env_eq1(const char* k) { const char* v = std::getenv(k); return v != nullptr && v[0] == '1'; }
@@ -811,10 +814,10 @@ int chain_tail(const strata::spec::SuffixDrafter& sfx, const int32_t* pending, i
 
 // --lookup-chain: the registered extra draft sources (strata/spec/draft_source.hpp) see the committed context too
 void extra_sources_reset() {
-    for (auto& src : strata::spec::extra_draft_sources()) src->reset();
+    for (auto& src : strata::spec::extra_draft_sources()) if (src) src->reset();
 }
 void extra_sources_append(const int32_t* t, size_t n) {
-    for (auto& src : strata::spec::extra_draft_sources()) src->append(t, n);
+    for (auto& src : strata::spec::extra_draft_sources()) if (src) src->append(t, n);
 }
 
 using strata::program::parse_i64_list;
@@ -2974,12 +2977,6 @@ static void exit_if_gpu_fatal(const std::string& err) {
     }
 }
 
-namespace {
-// The client-cancel flag for the prompt read (the engine half of #962/#3675): the stdin reader thread and the
-// in_shared stop flag live below where the E-9 on_chunk lambda needs the flag, so a file-scope atomic carries it.
-std::atomic<bool> g_prompt_stop_req{false};
-}
-
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
 static int engine_main(int argc, char** argv) {   // main() is at the end of this file (#3431)
 #else
@@ -3162,6 +3159,10 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", what); std::exit(2); }
             return argv[++i];
         };
+        auto next_int = [&](const char* flag) { return cli_num::required(flag, cli_num::number<int>(next(flag))); };
+        auto next_i64 = [&](const char* flag) { return cli_num::required(flag, cli_num::number<long long>(next(flag))); };
+        auto next_real = [&](const char* flag) { return cli_num::required(flag, cli_num::number<double>(next(flag))); };
+        auto next_float = [&](const char* flag) { return cli_num::required(flag, cli_num::number<float>(next(flag))); };
         bool parsed = true;
         if (a == "--help" || a == "-h") { usage(); return 0; }
         else if (a == "--gpu") { (void) next("--gpu"); }   // applied at startup, before any CUDA call
@@ -3184,26 +3185,26 @@ int main(int argc, char** argv) {
             }
             have_tokens = true;
         }
-        else if (a == "--max-new") o.max_new = std::atoll(next("--max-new"));
-        else if (a == "--max-context") o.max_context = std::atoll(next("--max-context"));
+        else if (a == "--max-new") o.max_new = next_i64("--max-new");
+        else if (a == "--max-context") o.max_context = next_i64("--max-context");
         else if (a == "--rope-scaling") o.rope_scaling = next("--rope-scaling");
-        else if (a == "--rope-scale") o.rope_scale = std::atof(next("--rope-scale"));
-        else if (a == "--rope-freq-base") o.rope_freq_base = std::atof(next("--rope-freq-base"));
-        else if (a == "--rope-freq-scale") o.rope_freq_scale = std::atof(next("--rope-freq-scale"));
-        else if (a == "--yarn-orig-ctx") o.yarn_orig_ctx = std::atof(next("--yarn-orig-ctx"));
-        else if (a == "--yarn-ext-factor") o.yarn_ext_factor = std::atof(next("--yarn-ext-factor"));
-        else if (a == "--yarn-attn-factor") o.yarn_attn_factor = std::atof(next("--yarn-attn-factor"));
-        else if (a == "--yarn-beta-fast") o.yarn_beta_fast = std::atof(next("--yarn-beta-fast"));
-        else if (a == "--yarn-beta-slow") o.yarn_beta_slow = std::atof(next("--yarn-beta-slow"));
+        else if (a == "--rope-scale") o.rope_scale = next_real("--rope-scale");
+        else if (a == "--rope-freq-base") o.rope_freq_base = next_real("--rope-freq-base");
+        else if (a == "--rope-freq-scale") o.rope_freq_scale = next_real("--rope-freq-scale");
+        else if (a == "--yarn-orig-ctx") o.yarn_orig_ctx = next_real("--yarn-orig-ctx");
+        else if (a == "--yarn-ext-factor") o.yarn_ext_factor = next_real("--yarn-ext-factor");
+        else if (a == "--yarn-attn-factor") o.yarn_attn_factor = next_real("--yarn-attn-factor");
+        else if (a == "--yarn-beta-fast") o.yarn_beta_fast = next_real("--yarn-beta-fast");
+        else if (a == "--yarn-beta-slow") o.yarn_beta_slow = next_real("--yarn-beta-slow");
         else if (a == "--greedy") o.greedy = true;
-        else if (a == "--seed") { o.seed = (uint64_t) std::atoll(next("--seed")); o.greedy = false; }
-        else if (a == "--top-k") o.top_k = std::atoi(next("--top-k"));
-        else if (a == "--top-p") o.top_p = (float) std::atof(next("--top-p"));
-        else if (a == "--temperature") o.temperature = (float) std::atof(next("--temperature"));
-        else if (a == "--think-temp") { o.think_temp = (float) std::atof(next("--think-temp")); o.think_temp_set = true; }
-        else if (a == "--answer-temp") { o.answer_temp = (float) std::atof(next("--answer-temp")); o.answer_temp_set = true; }
-        else if (a == "--think-start-id") o.think_start_id = (int32_t) std::atoi(next("--think-start-id"));
-        else if (a == "--think-end-id") o.think_end_id = (int32_t) std::atoi(next("--think-end-id"));
+        else if (a == "--seed") { o.seed = cli_num::required("--seed", cli_num::seed(next("--seed"))); o.greedy = false; }
+        else if (a == "--top-k") o.top_k = next_int("--top-k");
+        else if (a == "--top-p") o.top_p = next_float("--top-p");
+        else if (a == "--temperature") o.temperature = next_float("--temperature");
+        else if (a == "--think-temp") { o.think_temp = next_float("--think-temp"); o.think_temp_set = true; }
+        else if (a == "--answer-temp") { o.answer_temp = next_float("--answer-temp"); o.answer_temp_set = true; }
+        else if (a == "--think-start-id") o.think_start_id = (int32_t) next_int("--think-start-id");
+        else if (a == "--think-end-id") o.think_end_id = (int32_t) next_int("--think-end-id");
         else if (a == "--dump-logits") o.dump_logits = next("--dump-logits");
         else if (a == "--logits-stride") {
             if (have_logits_stride) { std::fprintf(stderr, "--logits-stride must be supplied only once\n"); return 2; }
@@ -3220,16 +3221,16 @@ int main(int argc, char** argv) {
         else if (a == "--ple-gguf") o.ple_gguf = next("--ple-gguf");
         else if (a == "--no-ple") o.no_ple = true;
         else if (a == "--ple-io") { o.ple_io = next("--ple-io"); o.ple_io_explicit = true; }
-        else if (a == "--ple-row-cache") o.ple_row_cache = std::atoll(next("--ple-row-cache"));
-        else if (a == "--ple-inflight") o.ple_inflight = std::atoi(next("--ple-inflight"));
+        else if (a == "--ple-row-cache") o.ple_row_cache = next_i64("--ple-row-cache");
+        else if (a == "--ple-inflight") o.ple_inflight = next_int("--ple-inflight");
         else if (a == "--ple-delay-us") {
-            const double v = std::atof(next("--ple-delay-us"));
+            const double v = next_real("--ple-delay-us");
             if (!std::isfinite(v) || v < 0.0) { std::fprintf(stderr, "strata generate: --ple-delay-us must be a finite number >= 0\n"); return 2; }
             o.ple_delay_us = v;
         }
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
         else if (a == "--kv") o.kv = next("--kv");
-        else if (a == "--kv-resident") o.kv_resident = std::atoll(next("--kv-resident"));
+        else if (a == "--kv-resident") o.kv_resident = next_i64("--kv-resident");
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
         else if (a == "--stream-token") o.stream_token = true;
@@ -3258,7 +3259,7 @@ int main(int argc, char** argv) {
         else if (a == "--stage-timing") o.stage_timing = true;
         else if (a == "--graph-only") o.graph_only = true;
         else if (a == "--gpu-only-full") o.gpu_only_full = true;
-        else if (a == "--pool-workers") o.pool_workers = std::atoi(next("--pool-workers"));
+        else if (a == "--pool-workers") o.pool_workers = next_int("--pool-workers");
         else if (a == "--pool-tasks") {
             const char* v = next("--pool-tasks");
             char* end = nullptr;
@@ -3308,29 +3309,29 @@ int main(int argc, char** argv) {
         if (!parsed) {
         if (a == "--expert-cache") {
             const std::string v = next("--expert-cache");
-            o.expert_cache = (v == "auto") ? -1 : std::atoi(v.c_str());
+            o.expert_cache = (v == "auto") ? -1 : cli_num::required(a.c_str(), cli_num::number<int>(v.c_str()));
         }
         else if (a == "--expert-cache-device1" || a == "--expert-cache-device2" || a == "--expert-cache-device3") {
             const size_t r = (size_t) (a.back() - '1');
             const std::string v = next(a.c_str());
             o.expert_cache_remote_auto[r] = v == "auto";
-            o.expert_cache_remote[r] = v == "auto" ? std::numeric_limits<int>::max() : std::atoi(v.c_str());
+            o.expert_cache_remote[r] = v == "auto" ? std::numeric_limits<int>::max() : cli_num::required(a.c_str(), cli_num::number<int>(v.c_str()));
         }
         else if (a == "--remote-expert-opt") o.remote_expert_opt = true;
         else if (a == "--expert-cache-remote-placement")
             o.expert_cache_remote_placement = next("--expert-cache-remote-placement");
-        else if (a == "--vram-reserve-mib") { o.vram_reserve_mib = std::atoi(next("--vram-reserve-mib")); o.vram_reserve_given = true; }
+        else if (a == "--vram-reserve-mib") { o.vram_reserve_mib = next_int("--vram-reserve-mib"); o.vram_reserve_given = true; }
         else if (a == "--vram-reserve-later-mib")
-            o.vram_reserve_later_mib = std::atoi(next("--vram-reserve-later-mib"));
+            o.vram_reserve_later_mib = next_int("--vram-reserve-later-mib");
         else if (a == "--prefill") {
             const std::string v = next("--prefill");
             o.prefill_auto = v == "auto" || v.rfind("auto:", 0) == 0;
             // #282: auto:N (N = 16384 or 32768) or STRATA_PREFILL_AUTO_MAX lets auto take chunks above 8192
             const char* env_max = std::getenv("STRATA_PREFILL_AUTO_MAX");
-            const long long want_max = v.rfind("auto:", 0) == 0 ? std::atoll(v.c_str() + 5)
+            const long long want_max = v.rfind("auto:", 0) == 0 ? cli_num::required("--prefill auto:", cli_num::number<long long>(v.c_str() + 5))
                                      : (o.prefill_auto && env_max != nullptr ? std::atoll(env_max) : 8192);
             o.prefill_auto_max = want_max >= 32768 ? 32768 : want_max >= 16384 ? 16384 : 8192;
-            o.prefill_chunk = o.prefill_auto ? o.prefill_auto_max : std::atoll(v.c_str());
+            o.prefill_chunk = o.prefill_auto ? o.prefill_auto_max : cli_num::required("--prefill", cli_num::number<long long>(v.c_str()));
             {   // #1630: Windows HIP, RX 7900 XTX: a first long prompt at 8192-token chunks charged ~70 GB of commit and
                 // killed the engine; 7500 and below were flat.  A bare auto stops at 6144; a chunk the user names stays.
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
@@ -3356,47 +3357,51 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--prefill-pipe") {
-            const double v = std::atof(next("--prefill-pipe"));
+            const double v = next_real("--prefill-pipe");
             if (!std::isfinite(v) || v < 0.0) { std::fprintf(stderr, "strata generate: --prefill-pipe must be a finite number >= 0\n"); return 2; }
             o.prefill_pipe = v;
         }
         else if (a == "--no-split-rows") o.no_split_rows = true;
         else if (a == "--no-prefill-borrow") o.no_prefill_borrow = true;
         else if (a == "--vram-elastic") o.vram_elastic = true;
-        else if (a == "--vram-segment-mib") o.vram_segment_mib = std::atoll(next("--vram-segment-mib"));
-        else if (a == "--prefill-until") o.prefill_until = std::atoll(next("--prefill-until"));
+        else if (a == "--vram-segment-mib") o.vram_segment_mib = next_i64("--vram-segment-mib");
+        else if (a == "--prefill-until") o.prefill_until = next_i64("--prefill-until");
         else if (a == "--dump-final-r") o.dump_final_r = next("--dump-final-r");
-        else if (a == "--spec") o.spec = std::atoi(next("--spec"));
-        else if (a == "--batch") o.batch = std::atoi(next("--batch"));
-        else if (a == "--slots") o.batch = std::atoi(next("--slots"));   // the same as --batch
+        else if (a == "--spec") o.spec = next_int("--spec");
+        else if (a == "--batch") o.batch = next_int("--batch");
+        else if (a == "--slots") o.batch = next_int("--slots");   // the same as --batch
         else if (a == "--trim-stage-weights") { o.trim_stage_weights = true; o.trim_stage_flag = 1; }
         else if (a == "--batch-groups") {
             const char* bgv = next("--batch-groups");
             o.batch_groups_set = true;
             if (std::strcmp(bgv, "auto") == 0) o.batch_groups_auto = true;
-            else o.batch_groups = std::atoi(bgv);
+            else o.batch_groups = cli_num::required("--batch-groups", cli_num::number<int>(bgv));
         }
         else if (a == "--batch-mtp") o.batch_mtp = true;
         else if (a == "--spec-oracle") o.spec_oracle = next("--spec-oracle");
-        else if (a == "--spec-corrupt") o.spec_corrupt = std::atoi(next("--spec-corrupt"));
+        else if (a == "--spec-corrupt") o.spec_corrupt = next_int("--spec-corrupt");
         else if (a == "--spec-follow") o.spec_follow = next("--spec-follow");
         else if (a == "--window-hashes") o.window_hashes = next("--window-hashes");
         else if (a == "--mtp") o.mtp = next("--mtp");
-        else if (a == "--mtp-window") o.mtp_window = std::atoll(next("--mtp-window"));
+        else if (a == "--mtp-window") o.mtp_window = next_i64("--mtp-window");
         else if (a == "--pcie-frac") {
-            const double v = std::atof(next("--pcie-frac"));
+            const double v = next_real("--pcie-frac");
             if (!std::isfinite(v)) { std::fprintf(stderr, "strata generate: --pcie-frac must be a finite number\n"); return 2; }
             o.pcie_frac = v;
         }
-        else if (a == "--adapt-every") { o.adapt_every = std::atoi(next("--adapt-every")); o.adapt_every_given = true; }
-        else if (a == "--adapt-decay") { o.adapt_decay = strata::program::adapt_decay_checked(std::atof(next("--adapt-decay"))); o.adapt_decay_given = true; }   // #1284: outside 0..1 -> 0.7, said
+        else if (a == "--adapt-every") { o.adapt_every = next_int("--adapt-every"); o.adapt_every_given = true; }
+        else if (a == "--adapt-decay") {
+            const auto decay = cli_num::number<double>(next("--adapt-decay"));
+            o.adapt_decay = strata::program::adapt_decay_checked(decay.value_or(std::numeric_limits<double>::quiet_NaN()));
+            o.adapt_decay_given = true;   // #1284: outside 0..1 -> 0.7, said
+        }
         else if (a == "--adapt-min-gain") {
-            const double v = std::atof(next("--adapt-min-gain"));
+            const float v = next_float("--adapt-min-gain");
             if (!std::isfinite(v) || v < 0.0) { std::fprintf(stderr, "strata generate: --adapt-min-gain must be a finite number >= 0\n"); return 2; }
             o.adapt_min_gain = (float) v;
         }
-        else if (a == "--adapt-async") { o.adapt_async = std::atoi(next("--adapt-async")) != 0 ? 1 : 0; o.adapt_async_given = o.adapt_async; }
-        else if (a == "--spec-min-p") o.spec_min_p = std::atof(next("--spec-min-p"));
+        else if (a == "--adapt-async") { o.adapt_async = next_int("--adapt-async") != 0 ? 1 : 0; o.adapt_async_given = o.adapt_async; }
+        else if (a == "--spec-min-p") o.spec_min_p = next_real("--spec-min-p");
         else if (a == "--stop-eos") o.stop_eos = true;
         else if (a == "--spec-split") o.spec_split = true;
         else if (a == "--layer-split") o.layer_split = next("--layer-split");
@@ -3406,7 +3411,7 @@ int main(int argc, char** argv) {
         else if (a == "--serve") { o.serve = true; strata::core::set_serve_error_line(true); }   // #6054: a check that fails ends at once, with an ERR line
         else if (a == "--vision") o.vision = true;
         else if (a == "--session-save-reclaim") o.session_save_reclaim = true;
-        else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
+        else if (a == "--prompt-cache") o.prompt_cache = std::max(0, next_int("--prompt-cache"));
         else if (a == "--conversation-cache-swap-block-mib") {
             const std::string value = next(a.c_str());
             if (value == "-h" || (value.size() >= 2 && value[0] == '-' && value[1] == '-')) {
@@ -3447,20 +3452,20 @@ int main(int argc, char** argv) {
         else if (a == "--conversation-spill-dir") o.conversation_spill_dir = next("--conversation-spill-dir");
         else if (a == "--prompt-cache-tail") o.prompt_cache_tail = true;
         else if (a == "--prompt-cache-spread") o.prompt_cache_spread = true;
-        else if (a == "--prompt-cache-every") o.prompt_cache_every = std::max(0LL, std::atoll(next("--prompt-cache-every")));
-        else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
-        else if (a == "--turn-token") o.turn_token = std::atoll(next("--turn-token"));
-        else if (a == "--tail-role-token") o.tail_role_token = std::atoll(next("--tail-role-token"));
-        else if (a == "--short-read") { o.short_read = std::max(0LL, std::atoll(next("--short-read"))); o.short_read_set = true; }
+        else if (a == "--prompt-cache-every") o.prompt_cache_every = std::max(0LL, next_i64("--prompt-cache-every"));
+        else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, next_i64("--prompt-cache-root"));
+        else if (a == "--turn-token") o.turn_token = next_i64("--turn-token");
+        else if (a == "--tail-role-token") o.tail_role_token = next_i64("--tail-role-token");
+        else if (a == "--short-read") { o.short_read = std::max(0LL, next_i64("--short-read")); o.short_read_set = true; }
         else if (a == "--prefill-head-alias") o.prefill_head_alias = true;
-        else if (a == "--pipeline-windows") o.pipeline_windows = std::max(0, std::min(2, std::atoi(next("--pipeline-windows"))));
+        else if (a == "--pipeline-windows") o.pipeline_windows = std::max(0, std::min(2, next_int("--pipeline-windows")));
         else if (a == "--no-trim-stage-weights") { o.trim_stage_weights = false; o.trim_stage_flag = 0; }
-        else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(next("--suffix-draft")));
-        else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(next("--mtp-max-t")));
-        else if (a == "--lookup-max-t") o.lookup_max_t = std::max(0, std::atoi(next("--lookup-max-t")));
+        else if (a == "--suffix-draft") o.suffix_draft = std::max(0, next_int("--suffix-draft"));
+        else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, next_int("--mtp-max-t"));
+        else if (a == "--lookup-max-t") o.lookup_max_t = std::max(0, next_int("--lookup-max-t"));
         else if (a == "--lookup-sizes") o.lookup_sizes = next("--lookup-sizes");
-        else if (a == "--lookup-chain") o.lookup_chain = std::clamp(std::atoi(next("--lookup-chain")), 0, 7);
-        else if (a == "--lookup-chain-min") o.lookup_chain_min = std::max(3, std::atoi(next("--lookup-chain-min")));
+        else if (a == "--lookup-chain") o.lookup_chain = std::clamp(next_int("--lookup-chain"), 0, 7);
+        else if (a == "--lookup-chain-min") o.lookup_chain_min = std::max(3, next_int("--lookup-chain-min"));
         else if (a == "--mtp-hnorm") {
             const std::string v = next("--mtp-hnorm");
             if (v != "pooled" && v != "stream") {
@@ -3494,9 +3499,9 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--draft-rule") o.draft_rule = next("--draft-rule");
-        else if (a == "--draft-mtp-spec") { o.draft_mtp_spec = std::max(2, std::atoi(next("--draft-mtp-spec"))); o.draft_mtp_spec_set = true; }
+        else if (a == "--draft-mtp-spec") { o.draft_mtp_spec = std::max(2, next_int("--draft-mtp-spec")); o.draft_mtp_spec_set = true; }
         else if (a == "--draft-mtp-min-p") {
-            const double v = std::atof(next("--draft-mtp-min-p"));
+            const double v = next_real("--draft-mtp-min-p");
             if (!std::isfinite(v)) { std::fprintf(stderr, "strata generate: --draft-mtp-min-p must be a finite number\n"); return 2; }
             o.draft_mtp_min_p = std::clamp(v, 0.0, 1.0);
         }
@@ -3509,11 +3514,11 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--draft-conf") {
-            const double v = std::atof(next("--draft-conf"));
+            const double v = next_real("--draft-conf");
             if (!std::isfinite(v)) { std::fprintf(stderr, "strata generate: --draft-conf must be a finite number\n"); return 2; }
             o.draft_conf = std::clamp(v, 0.0, 1.0);
         }
-        else if (a == "--draft-cap") o.draft_cap = std::max(0, std::atoi(next("--draft-cap")));
+        else if (a == "--draft-cap") o.draft_cap = std::max(0, next_int("--draft-cap"));
         else if (a == "--control-vector") o.cvec_files.push_back({next("--control-vector"), 1.0f});
         else if (a == "--control-vector-scaled") {
             // FILE:SCALE, comma-separated; the LAST colon splits, so a Windows path (C:\...) keeps its drive
@@ -3531,8 +3536,8 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--control-vector-layer-range") {
-            o.cvec_first = std::atoi(next("--control-vector-layer-range"));
-            o.cvec_last = std::atoi(next("--control-vector-layer-range"));
+            o.cvec_first = next_int("--control-vector-layer-range");
+            o.cvec_last = next_int("--control-vector-layer-range");
         }
         else if (a == "--cvec-mode") {
             const std::string m = next("--cvec-mode");
@@ -3543,7 +3548,7 @@ int main(int argc, char** argv) {
         else if (a == "--cvec-dir") {
             const std::string d = next("--cvec-dir");
             if (d == "per-layer") o.cvec_single = -1;
-            else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
+            else if (d.rfind("single:", 0) == 0) o.cvec_single = cli_num::required("--cvec-dir single:", cli_num::number<int>(d.c_str() + 7));
             else { std::fprintf(stderr, "--cvec-dir: per-layer or single:L, got '%s'\n", d.c_str()); return 2; }
         }
         else if (a == "--script-ban-file") o.script_ban_file = next("--script-ban-file");
@@ -3553,21 +3558,21 @@ int main(int argc, char** argv) {
             if (!parse_i64_list(next("--eos-ids"), o.eos_ids, e)) { std::fprintf(stderr, "--eos-ids: %s\n", e.c_str()); return 2; }
             o.stop_eos = true;
         }
-        else if (a == "--adapt-swaps") { o.adapt_swaps = std::atoi(next("--adapt-swaps")); o.adapt_swaps_given = true; }
+        else if (a == "--adapt-swaps") { o.adapt_swaps = next_int("--adapt-swaps"); o.adapt_swaps_given = true; }
         else if (a == "--expert-cache-cpu-order") o.expert_cache_cpu_order = true;
         else if (a == "--expert-cache-per-layer") o.expert_cache_per_layer = true;
-        else if (a == "--peer-device") o.peer_device = std::atoi(next("--peer-device"));
-        else if (a == "--peer-reserve-mib") o.peer_reserve_mib = std::atoi(next("--peer-reserve-mib"));
-        else if (a == "--peer-slots") o.peer_slots = std::atoll(next("--peer-slots"));
-        else if (a == "--peer-adapt-swaps") o.peer_adapt_swaps = std::atoi(next("--peer-adapt-swaps"));
-        else if (a == "--peer-prefill-rows") o.peer_prefill_rows = std::atoll(next("--peer-prefill-rows"));
+        else if (a == "--peer-device") o.peer_device = next_int("--peer-device");
+        else if (a == "--peer-reserve-mib") o.peer_reserve_mib = next_int("--peer-reserve-mib");
+        else if (a == "--peer-slots") o.peer_slots = next_i64("--peer-slots");
+        else if (a == "--peer-adapt-swaps") o.peer_adapt_swaps = next_int("--peer-adapt-swaps");
+        else if (a == "--peer-prefill-rows") o.peer_prefill_rows = next_i64("--peer-prefill-rows");
         else if (a == "--no-hit-poke") o.no_hit_poke = true;
         else if (a == "--expert-profile") o.expert_profile = next("--expert-profile");
         else if (a == "--expert-profile-save") o.expert_profile_save = next("--expert-profile-save");
         else if (a == "--draft-costs") o.draft_costs = next("--draft-costs");
         else if (a == "--draft-costs-key") o.draft_costs_key = next("--draft-costs-key");
         else if (a == "--expert-profile-save-every") {
-            const double v = std::atof(next("--expert-profile-save-every"));
+            const double v = next_real("--expert-profile-save-every");
             if (!std::isfinite(v) || v < 0.0) { std::fprintf(stderr, "strata generate: --expert-profile-save-every must be a finite number >= 0\n"); return 2; }
             o.expert_profile_save_min = v;
         }
@@ -3581,13 +3586,12 @@ int main(int argc, char** argv) {
             // A/B arms: STRATA_RESIDENT_PIN=0 keeps the copy pageable (the --resident-cpu-experts form);
             // STRATA_RESIDENT_HEADROOM_GIB=N leaves N GiB of the available RAM free instead of 4
             o.resident_pin = strata::core::resident_pin_from_env(env_cfg::resident_pin_raw());
-            if (const char* v = std::getenv("STRATA_RESIDENT_HEADROOM_GIB"); v != nullptr && std::atof(v) >= 0.0)
-                o.resident_headroom = (uint64_t) (std::atof(v) * 1073741824.0);
+            if (const auto bytes = env_cfg::resident_headroom_bytes()) o.resident_headroom = *bytes;
         }
         else if (a == "--ram-keep-gib") {
-            const double gib = std::atof(next("--ram-keep-gib"));
-            if (!std::isfinite(gib) || gib < 0.0) { std::fprintf(stderr, "strata generate: --ram-keep-gib needs a finite N >= 0\n"); return 2; }
-            o.ram_keep = strata::core::ram_keep_from_gib(gib);
+            const auto gib = cli_num::gib(next("--ram-keep-gib"));
+            if (!gib) { std::fprintf(stderr, "strata generate: --ram-keep-gib needs a nonnegative GiB value in byte range\n"); return 2; }
+            o.ram_keep = strata::core::ram_keep_from_gib(*gib);
             ram_keep_by_flag = true;
         }
         else if (a == "--ssd-experts") {
@@ -3597,20 +3601,19 @@ int main(int argc, char** argv) {
             o.resident_budget = 0;
         }
         else if (a == "--resident-budget-gib" || a == "--ram-experts-gb") {
-            const double gib = std::atof(next(a.c_str()));
-            if (!std::isfinite(gib) || gib < 0.0) { std::fprintf(stderr, "strata generate: %s needs a finite N >= 0\n", a.c_str()); return 2; }
-            if (gib == 0.0) {
+            const auto gib = cli_num::gib(next(a.c_str()));
+            if (!gib) { std::fprintf(stderr, "strata generate: %s needs a nonnegative GiB value in byte range\n", a.c_str()); return 2; }
+            if (*gib == 0.0) {
                 o.ssd_experts = true;
                 o.mmap_experts = true;
                 o.resident_cpu_experts = o.resident_pin = o.resident_soft = false;
                 o.resident_budget = 0;
             } else {
-                o.resident_budget = (uint64_t) (gib * 1073741824.0);
+                o.resident_budget = static_cast<uint64_t>(*gib * cli_num::bytes_per_gib);
                 o.mmap_experts = o.resident_cpu_experts = true;
                 o.resident_pin = strata::core::resident_pin_from_env(env_cfg::resident_pin_raw());
                 o.resident_headroom = 4ull << 30;
-                if (const char* v = std::getenv("STRATA_RESIDENT_HEADROOM_GIB"); v != nullptr && std::atof(v) >= 0.0)
-                    o.resident_headroom = (uint64_t) (std::atof(v) * 1073741824.0);
+                if (const auto bytes = env_cfg::resident_headroom_bytes()) o.resident_headroom = *bytes;
             }
         }
         else if (a == "--stats") o.stats = true;
@@ -3648,8 +3651,8 @@ int main(int argc, char** argv) {
         // raises the headroom of the explicit RAM modes (--resident-budget-gib, --resident-experts) to at least W, unless
         // STRATA_RESIDENT_HEADROOM_GIB is set (that value wins).
         if (!ram_keep_by_flag)
-            if (const char* v = std::getenv("STRATA_RAM_KEEP_GIB"); v != nullptr && v[0] != '\0' && std::atof(v) > 0.0)
-                o.ram_keep = strata::core::ram_keep_from_gib(std::atof(v));
+            if (const auto gib = cli_num::gib(std::getenv("STRATA_RAM_KEEP_GIB")))
+                o.ram_keep = strata::core::ram_keep_from_gib(*gib);
         if (o.ram_keep > 0 && !env_cfg::resident_headroom_gib().has_value() && o.resident_headroom < o.ram_keep)
             o.resident_headroom = o.ram_keep;
     }
@@ -4248,8 +4251,7 @@ int main(int argc, char** argv) {
             o.resident_soft = !strata::core::strict_zero_ssd_from_env();
             if (o.resident_headroom == 0) {
                 o.resident_headroom = 2ull << 30;
-                if (const char* v = std::getenv("STRATA_RESIDENT_HEADROOM_GIB"); v != nullptr && std::atof(v) >= 0.0)
-                    o.resident_headroom = (uint64_t) (std::atof(v) * 1073741824.0);
+                if (const auto bytes = env_cfg::resident_headroom_bytes()) o.resident_headroom = *bytes;
             }
             std::fprintf(stderr, "strata generate: STRATA_HOST_EXPERT_SPILLOVER_ONLY=1: skipping full host "
                                  "expert arena; host RAM holds only non-VRAM spillover experts "
@@ -4426,7 +4428,7 @@ int main(int argc, char** argv) {
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
         o.mtp_max_t = o.spec;
-        o.spec = std::min(o.spec + 2, 8);   // kVerifyMaxT
+        o.spec = std::min(o.spec, 6) + 2;   // kVerifyMaxT
     }
     // --lookup-max-t N: lookup windows up to N tokens, the MTP's stay at --spec.  Not given: 12 where the pr-nv2 runs measured it (serve, one GPU, the 8-row
     // build: rewrites and agent edit turns +11..14%, prose and code within noise); --lookup-max-t 0 or STRATA_LOOKUP_MAX_T=0 turns it off.  The wide
@@ -4477,7 +4479,7 @@ int main(int argc, char** argv) {
     if (o.lookup_chain > 0 && o.spec >= 2) {
         if (o.mtp_max_t == 0) o.mtp_max_t = o.spec;
         const int chain_base = o.spec;
-        o.spec = std::max(chain_base, std::min(std::max(chain_base, o.mtp_max_t) + o.lookup_chain, 8));  // kVerifyNarrowT
+        o.spec = std::max(chain_base, std::min(std::max(chain_base, o.mtp_max_t), 8 - o.lookup_chain) + o.lookup_chain);  // kVerifyNarrowT
     }
     // A speculative (solo) window holds at most kVerifyNarrowT rows: the hand-offs, the penalty history and the drafters'
     // buffers are sized for that.  Only a plain --batch forms the wider windows of a build with kVerifyMaxT > 8.
@@ -8079,9 +8081,7 @@ int main(int argc, char** argv) {
     constexpr bool kWindowsHost = false;
 #endif
     const uint64_t ram_fallback_headroom = [&] {
-        std::optional<uint64_t> env_headroom;
-        if (const char* v = std::getenv("STRATA_RESIDENT_HEADROOM_GIB"); v != nullptr && std::atof(v) >= 0.0)
-            env_headroom = (uint64_t) (std::atof(v) * 1073741824.0);
+        const auto env_headroom = env_cfg::resident_headroom_bytes();
         return strata::core::fallback_headroom(env_headroom, o.ram_keep, strata::core::fallback_safety_headroom(kWindowsHost));
     }();
     for (bool again = true; again;) {
@@ -13410,6 +13410,18 @@ int main(int argc, char** argv) {
             const strata::core::OnDevice on(mtp.device());
             cudaStreamSynchronize(mtp.stream());
         };
+        // stdin is read on its own thread, so a STOP line reaches a request that is still running (the client went
+        // away, or pressed Esc): the flag is checked between prompt chunks and between verify windows.
+        // 0.1.44: the reader is detached and may sit in read(2) past QUIT (the server writes more, or closes stdin, while
+        // main returns and the process exits), so what it touches is shared with it, never main's locals: a line or
+        // EOF after QUIT used to lock a destroyed mutex (undefined behaviour; an abort on macOS).
+        struct StdinShared : strata::program::ServeCommands {
+            std::mutex mu;
+            std::condition_variable cv;
+            bool eof = false;
+        };
+        const auto in_shared = std::make_shared<StdinShared>();
+        std::atomic<bool>& stop_req = in_shared->stop_req;
         std::vector<int64_t> cur;
         // ---- the conversation cache (see ConvCheckpoint).  `live` is what the session holds right now: the tokens
         // it has consumed, so a request that starts with exactly them continues without any copy.  `checks` are the
@@ -14371,7 +14383,7 @@ int main(int argc, char** argv) {
             // A client cancel ends the read at the next chunk (the engine half of #962/#3675): on Metal the prompt
             // read runs through prompt_run's chunk loop, which only aborts when this returns false, and the decode
             // loop's own stop check is the first to see it otherwise - after the whole prompt has been read.
-            if (g_prompt_stop_req.load()) { e = "cancelled"; return false; }
+            if (stop_req.load()) { e = "cancelled"; return false; }
             auto& nxt = sp_chunk_nxt;
             nxt.resize((size_t) T);
             for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
@@ -15519,13 +15531,17 @@ int main(int argc, char** argv) {
         // #477: write the learned profile (between requests and at QUIT: a prompt's lent slots are back by then).
         // A swap still in flight counts as done - its expert is resident once the copy lands.  `why`: for the log.
         auto save_profile = [&](const char* why) {
+            if (heat.empty()) return;
             const bool all_res_now = kvg.opt_in.refill_hetero
                 ? strata::core::kv_grow_all_resident_now(host_res.data(), host_res.size())
                 : false;
-            const bool any_heat = kvg.opt_in.refill_hetero &&
+            const bool any_heat = all_res_now &&
                 std::any_of(heat.begin(), heat.end(), [](double h) { return h > 0.0; });
-            if (!strata::core::kv_grow_should_save_profile(!heat.empty(), all_res_now, any_heat, kvg.opt_in.refill_hetero))
+            if (!strata::core::kv_grow_should_save_profile(!heat.empty(), all_res_now, any_heat, kvg.opt_in.refill_hetero)) {
+                // Nothing to save: do not rescan all experts on each short request until the next period.
+                profile_saved_at = Clock::now();
                 return;
+            }
             std::vector<uint8_t> resident(host_res.size(), 0);
             for (size_t i = 0; i < host_res.size(); ++i) resident[i] = host_res[i] >= 0;
             for (const auto& p : pending) resident[(size_t) p.first] = 1;
@@ -15541,20 +15557,6 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: the expert profile was not saved: %s\n", e.c_str());
             profile_saved_at = Clock::now();
         };
-        // stdin is read on its own thread, so a STOP line reaches a request that is still running (the client went
-        // away, or pressed Esc): the flag is checked between prompt chunks and between verify windows.
-        // 0.1.44: the reader is detached and may sit in read(2) past QUIT (the server writes more, or closes stdin, while
-        // main returns and the process exits), so what it touches is shared with it, never main's locals: a line or
-        // EOF after QUIT used to lock a destroyed mutex (undefined behaviour; an abort on macOS).
-        struct StdinShared {
-            std::atomic<bool> stop_req{false};
-            std::mutex mu;
-            std::condition_variable cv;
-            std::deque<std::string> lines;
-            bool eof = false;
-        };
-        const auto in_shared = std::make_shared<StdinShared>();
-        std::atomic<bool>& stop_req = in_shared->stop_req;
         std::mutex& in_mu = in_shared->mu;
         std::condition_variable& in_cv = in_shared->cv;
         std::deque<std::string>& in_lines = in_shared->lines;
@@ -15594,10 +15596,8 @@ int main(int argc, char** argv) {
             };
             while (getline_fd(l)) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
-                if (l == "STOP") { st->stop_req.store(true); g_prompt_stop_req.store(true); continue; }
                 std::lock_guard<std::mutex> lk(st->mu);
-                st->lines.push_back(std::move(l));
-                st->cv.notify_one();
+                if (st->push(std::move(l))) st->cv.notify_one();
             }
             std::lock_guard<std::mutex> lk(st->mu);
             st->eof = true;
@@ -15606,10 +15606,7 @@ int main(int argc, char** argv) {
         auto next_line = [&](std::string& out) -> bool {
             std::unique_lock<std::mutex> lk(in_mu);
             in_cv.wait(lk, [&] { return !in_lines.empty() || in_eof; });
-            if (in_lines.empty()) return false;
-            out = std::move(in_lines.front());
-            in_lines.pop_front();
-            return true;
+            return in_shared->pop(out);
         };
         sp.should_stop = [&] { return stop_req.load(); };
 #if defined(STRATA_USE_HIP) && defined(__linux__)
@@ -15981,8 +15978,11 @@ int main(int argc, char** argv) {
         if (use_mtp && S_mtp < S) mtp.set_max_drafts(S_mtp - 1);
         // --pipeline-windows 2 loads the drafter with 8 rows: the serial loop's chain keeps its own length
         else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);
-        const int auto_sam_min = strata::spec::SuffixDrafter::auto_sam_min_from_env();
-        strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096, auto_sam_min);
+        const bool lookup_enabled = o.suffix_draft > 0 || o.lookup_chain > 0;
+        const int auto_sam_min = lookup_enabled ? strata::spec::SuffixDrafter::auto_sam_min_from_env() : 0;
+        strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64,
+                                        lookup_enabled ? (size_t) o.max_context + 4096 : 0, auto_sam_min);
+        if (lookup_enabled) sfx.configure_from_env();
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         strata::spec::DraftPolicy policy_idle(S);   // --draft auto: the other drafter's learned costs; swapped in with it when a request uses the other drafter
         bool policy_is_df2 = use_df2;   // which drafter's costs `policy` holds (the engine's first drafter; swapped with policy_idle when a request uses the other one)
@@ -16425,10 +16425,7 @@ int main(int argc, char** argv) {
         auto batch_on = [&] { for (const BSlot& b : bs) if (b.active) return true; return false; };
         auto try_next_line = [&](std::string& out) -> bool {
             std::lock_guard<std::mutex> lk(in_mu);
-            if (in_lines.empty()) return false;
-            out = std::move(in_lines.front());
-            in_lines.pop_front();
-            return true;
+            return in_shared->pop(out);
         };
         // the session a request just left behind (its prompt) -> slot b's sessions, on every stage
         // the main sessions and the slot sessions of a stage live on the same device and are carved alike, so
@@ -17233,8 +17230,10 @@ int main(int argc, char** argv) {
         std::vector<strata::spec::SuffixDrafter> slot_sfx;
         if (plk) {
             slot_sfx.reserve(bs.size());
-            for (size_t b = 0; b < bs.size(); ++b)
+            for (size_t b = 0; b < bs.size(); ++b) {
                 slot_sfx.emplace_back(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096, auto_sam_min);
+                slot_sfx.back().configure_from_env();
+            }
             std::fprintf(stderr, "strata generate: STRATA_PIPED_LOOKUP: a slot's window in the pipelined groups takes up to %d "
                                  "rows, the prompt lookup's drafts where they promise more than the draft layer's\n",
                          pmtp_rows_per_slot);
@@ -18132,8 +18131,6 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            stop_req.store(false);   // a STOP that arrived between requests is stale
-            g_prompt_stop_req.store(false);   // the prompt read's cancel flag resets with it (#962/#3675)
             err.clear();
             // Disk sessions: SAVE <path> | RESTORE <path>, between requests (the path runs to the end of the line,
             // UTF-8).  The file holds what a parked conversation holds (conversation_file.hpp).  Answers: SAVED /
@@ -18445,61 +18442,55 @@ int main(int argc, char** argv) {
             // slot_read=1 (BGEN): the server takes DONE and BADM without a token, so the turn may be read in its slot
             // (STRATA_SLOT_READ, below).  Absent = the admission's first token on the main sessions, as before.
             bool req_slot_read = false;
-            bool req_bad_float = false;
-            if (endp != nullptr) {   // GENI takes the same keys (#75: image requests were always greedy); its
-                                     // embedding file path is the first token without an =
-                for (;;) {
-                    std::string tok;
-                    size_t eq;
-                    if (!strata::program::read_prompt_key(endp, tok, eq)) break;
-                    const std::string key = tok.substr(0, eq);
-                    const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
-                    if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
-                    else if (key == "pen_from") req_pen_from = std::atoll(tok.c_str() + eq + 1);
-                    else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
-                    else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
-                    else if (key == "prefill") req_prefill_only = std::atoi(tok.c_str() + eq + 1) != 0;
-                    else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
-                    else if (key == "hold") {
-                        char* he = nullptr;
-                        const long long hn = std::strtoll(tok.c_str() + eq + 1, &he, 10);
-                        if (he != nullptr && *he == ':' && hn > 0) {
-                            char* ie = nullptr;
-                            const long long hid = std::strtoll(he + 1, &ie, 10);
-                            if (ie != he + 1 && *ie == '\0' && hid >= 0) { req_hold_n = hn; req_hold_id = hid; }
-                        }
+            bool req_bad_number = false;
+            if (endp != nullptr) {   // GENI takes the same keys; its file path is the first field without '='
+                std::string tok;
+                size_t eq;
+                while (!req_bad_number && strata::program::read_prompt_key(endp, tok, eq)) {
+                    const std::string_view key(tok.data(), eq);
+                    const char* value = tok.c_str() + eq + 1;
+                    // Only parse the type that the key needs. In particular do
+                    // not run strtof on a bias list, a 64-bit seed or an unknown key.
+                    const auto checked = [&](auto v) {
+                        if (!v) req_bad_number = true;
+                        return v.value_or(0);
+                    };
+                    const auto integer = [&] { return checked(cli_num::number<int>(value)); };
+                    const auto real = [&] { return checked(cli_num::request_float(value)); };
+                    if (key == "logit_bias") { req_bias_text = value; req_bias_present = true; }
+                    else if (key == "pen_from") req_pen_from = checked(cli_num::number<long long>(value));
+                    else if (key == "cvec") req_cvec = integer();
+                    else if (key == "ckpt") req_ckpt = integer() != 0;
+                    else if (key == "prefill") req_prefill_only = integer() != 0;
+                    else if (key == "pin") req_pin = std::max(0LL, checked(cli_num::number<long long>(value)));
+                    else if (key == "hold") req_bad_number = !strata::program::parse_thinking_hold(value, req_hold_n, req_hold_id);
+                    else if (key == "temperature") req_temperature = real();
+                    else if (key == "think_temp") req_think_temp = real();
+                    else if (key == "answer_temp") req_answer_temp = real();
+                    else if (key == "think_start_id") req_think_start_id = integer();
+                    else if (key == "think_end_id") req_think_end_id = integer();
+                    else if (key == "top_p") {
+                        req_top_p = real();
+                        if (req_top_p <= 0.0f || req_top_p > 1.0f) req_bad_number = true;
                     }
-                    else if (key == "temperature") { if (!std::isfinite(fv)) req_bad_float = true; else req_temperature = fv; }
-                    else if (key == "think_temp") { if (!std::isfinite(fv)) req_bad_float = true; else req_think_temp = fv; }
-                    else if (key == "answer_temp") { if (!std::isfinite(fv)) req_bad_float = true; else req_answer_temp = fv; }
-                    else if (key == "think_start_id") req_think_start_id = (int32_t) std::atoi(tok.c_str() + eq + 1);
-                    else if (key == "think_end_id") req_think_end_id = (int32_t) std::atoi(tok.c_str() + eq + 1);
-                    else if (key == "top_p") { if (!std::isfinite(fv) || fv <= 0.0f || fv > 1.0f) req_bad_float = true; else req_top_p = fv; }
-                    else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
-                    else if (key == "logprobs") req_logprobs = std::atoi(tok.c_str() + eq + 1);
-                    else if (key == "allowed") {
-                        const std::string csv = tok.substr(eq + 1);
-                        size_t p = 0;
-                        while (p < csv.size()) {
-                            const size_t c = csv.find(",", p);
-                            const std::string one = csv.substr(p, c == std::string::npos ? std::string::npos : c - p);
-                            if (!one.empty()) req_allowed.push_back((int32_t) std::atoi(one.c_str()));
-                            if (c == std::string::npos) break;
-                            p = c + 1;
-                        }
+                    else if (key == "top_k") req_top_k = integer();
+                    else if (key == "logprobs") req_logprobs = integer();
+                    else if (key == "allowed") req_bad_number = !strata::program::append_allowed_ids(value, req_allowed);
+                    else if (key == "min_p") req_min_p = real();
+                    else if (key == "penalty_last_n") req_penalty_last_n = integer();
+                    else if (key == "penalty_repeat") {
+                        req_penalty_repeat = real();
+                        if (req_penalty_repeat <= 0.0f) req_bad_number = true;
                     }
-                    else if (key == "min_p") { if (!std::isfinite(fv)) req_bad_float = true; else req_min_p = fv; }
-                    else if (key == "penalty_last_n") req_penalty_last_n = std::atoi(tok.c_str() + eq + 1);
-                    else if (key == "penalty_repeat") { if (!std::isfinite(fv) || fv <= 0.0f) req_bad_float = true; else req_penalty_repeat = fv; }
-                    else if (key == "penalty_freq") { if (!std::isfinite(fv)) req_bad_float = true; else req_penalty_freq = fv; }
-                    else if (key == "penalty_present") { if (!std::isfinite(fv)) req_bad_float = true; else req_penalty_present = fv; }
-                    else if (key == "seed") req_seed = std::strtoull(tok.c_str() + eq + 1, nullptr, 10);
-                    else if (key == "pcie_frac") { if (!std::isfinite(fv)) req_bad_float = true; else { req_pcie_frac = std::clamp((double) fv, 0.0, 1.0); req_pcie_set = true; } }
-                    else if (key == "spec_min_p") { if (!std::isfinite(fv)) req_bad_float = true; else { req_spec_min_p = std::clamp((double) fv, 0.0, 1.0); req_min_p_set = true; } }
-                    else if (key == "draft") req_draft = tok.substr(eq + 1);
-                    else if (key == "pipe") { if (!std::isfinite(fv)) req_bad_float = true; else req_pipe = std::max(0.0, (double) fv); }
-                    else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
-                    else if (key == "slot_read") req_slot_read = std::atoi(tok.c_str() + eq + 1) != 0;
+                    else if (key == "penalty_freq") req_penalty_freq = real();
+                    else if (key == "penalty_present") req_penalty_present = real();
+                    else if (key == "seed") req_seed = checked(cli_num::seed(value));
+                    else if (key == "pcie_frac") { req_pcie_frac = std::clamp((double) real(), 0.0, 1.0); req_pcie_set = true; }
+                    else if (key == "spec_min_p") { req_spec_min_p = std::clamp((double) real(), 0.0, 1.0); req_min_p_set = true; }
+                    else if (key == "draft") req_draft = value;
+                    else if (key == "pipe") req_pipe = std::max(0.0, (double) real());
+                    else if (key == "aux_cpus") req_aux_cpus = integer() != 0 ? 1 : 0;
+                    else if (key == "slot_read") req_slot_read = integer() != 0;
                     else if (key == "img_keys") {
                         req_img_keys.clear();
                         const char* q = tok.c_str() + eq + 1;
@@ -18515,7 +18506,7 @@ int main(int argc, char** argv) {
                     // unknown keys are skipped: the ids start at the first token without '='
                 }
             }
-            if (req_bad_float) {
+            if (req_bad_number) {
                 std::printf("ERR bad request: invalid or non-finite sampling parameter\n");
                 continue;
             }
@@ -19094,20 +19085,8 @@ int main(int argc, char** argv) {
                         sl.rd_ck = turn_at;
                     }
                     if (plk) {
-                        // STRATA_PIPED_LOOKUP: the slot's lookup history - its tokens and the one its next window was to
-                        // feed - goes on with this prompt where the prompt continues it, and is indexed again where the
-                        // read starts earlier (the turn checkpoint): at the reply's first token it is the whole prompt
-                        strata::spec::SuffixDrafter& sx = slot_sfx[(size_t) b];
-                        const std::vector<int32_t>& h = sx.history();
-                        bool on = h.size() >= (size_t) rd_from && h.size() <= (size_t) n;
-                        for (size_t i = (size_t) std::max<int64_t>(0, rd_from - 64); on && i < h.size(); ++i)
-                            on = h[i] == (int32_t) ids[i];
-                        const size_t have = on ? h.size() : 0;
-                        std::vector<int32_t> rest;
-                        rest.reserve((size_t) n - have);
-                        for (size_t i = have; i < (size_t) n; ++i) rest.push_back((int32_t) ids[i]);
-                        if (!on) sx.reset();
-                        sx.append(rest.data(), rest.size());
+                        // Check every retained token, not only 64 around the turn checkpoint.
+                        slot_sfx[(size_t) b].set_prompt(ids);
                     }
                     const double set_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
                     std::fprintf(stderr, "strata batch: slot %d reads its conversation's next turn in its own windows: %lld "
@@ -21246,14 +21225,10 @@ int main(int argc, char** argv) {
             std::array<int32_t, 16> tr_s{};
             int tr_k = 0, tr_match = 0;
             std::vector<int32_t> sbuf((size_t) S, 0);
-            const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
-            if (sfx_on) {
-                sfx.reset();
-                for (int64_t t : ids) sfx.append((int32_t) t);
-            }
+            if (lookup_enabled) sfx.set_prompt(ids);
             if (o.lookup_chain > 0) {
                 extra_sources_reset();
-                for (int64_t t : ids) { const int32_t t32 = (int32_t) t; extra_sources_append(&t32, 1); }
+                extra_sources_append(sfx.history().data(), sfx.size());
             }
             // This request's source planner: the live policy at its start, then only committed outcomes (no round
             // times, no rows past the accepted ones: their Philox counters are drawn again by the next rounds).
@@ -22709,7 +22684,7 @@ int main(int argc, char** argv) {
                     if (req_logprobs >= 0) emit_lp_line(ver, i, outv[(size_t) i], req_logprobs, req_allowed);
                     strata::core::progress_beat();
                     ++produced_n;
-                    if (sfx_on) sfx.append(outv[(size_t) i]);
+                    if (lookup_enabled) sfx.append(outv[(size_t) i]);
                     if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 }
@@ -23255,8 +23230,7 @@ int main(int argc, char** argv) {
                         strata::spec::SuffixDrafter& sx = slot_sfx[(size_t) admit_slot];
                         const std::vector<int32_t>& h = sfx.history();
                         if (h.size() == sl.ids.size() + 1 && h.back() == sl.x &&
-                            std::equal(sl.ids.end() - std::min<size_t>(sl.ids.size(), 64), sl.ids.end(),
-                                       h.end() - 1 - (std::ptrdiff_t) std::min<size_t>(sl.ids.size(), 64))) {
+                            std::equal(sl.ids.begin(), sl.ids.end(), h.begin())) {
                             std::swap(sx, sfx);
                         } else {
                             sx.reset();
@@ -24445,8 +24419,11 @@ int main(int argc, char** argv) {
         std::vector<int64_t> accepted_hist((size_t) o.spec, 0);
         int64_t rounds = 0, drafts_total = 0, drafts_ok = 0, corrupt_counter = 0;
         if (use_mtp && S_mtp < o.spec) mtp.set_max_drafts(S_mtp - 1);
-        const int auto_sam_min = strata::spec::SuffixDrafter::auto_sam_min_from_env();
-        strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096, auto_sam_min);
+        const bool lookup_enabled = o.suffix_draft > 0 || o.lookup_chain > 0;
+        const int auto_sam_min = lookup_enabled ? strata::spec::SuffixDrafter::auto_sam_min_from_env() : 0;
+        strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64,
+                                        lookup_enabled ? (size_t) o.max_context + 4096 : 0, auto_sam_min);
+        if (lookup_enabled) sfx.configure_from_env();
         strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
         auto source_policy = policy;   // this generation's: committed outcomes only (observe_committed)
         strata::spec::DraftPolicy::ChainState chain_st;
@@ -24473,15 +24450,13 @@ int main(int argc, char** argv) {
         int64_t chain_windows = 0, chain_drafts = 0, chain_ok = 0;   // --lookup-chain's own counts
         std::vector<int32_t> cbuf((size_t) o.spec, 0), ctail;
         strata::spec::PromptLookupSource lookup_src(sfx);
-        const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
-        if (sfx_on) {
-            for (int64_t t : o.tokens) sfx.append((int32_t) t);
+        if (lookup_enabled) {
+            sfx.set_prompt(o.tokens);
             for (int64_t t : produced) sfx.append((int32_t) t);
         }
         if (o.lookup_chain > 0) {
             extra_sources_reset();
-            for (int64_t t : o.tokens) { const int32_t t32 = (int32_t) t; extra_sources_append(&t32, 1); }
-            for (int64_t t : produced) { const int32_t t32 = (int32_t) t; extra_sources_append(&t32, 1); }
+            extra_sources_append(sfx.history().data(), sfx.size());
         }
         const double pool_ms0 = drive.cpu_ms;
         const int64_t misses0 = drive.d.multi_misses, entries0 = drive.d.multi_entries;
@@ -24792,7 +24767,7 @@ int main(int argc, char** argv) {
             for (int i = 0; i <= a && (int64_t) produced.size() < max_new && !eos; ++i) {
                 produced.push_back(outv[(size_t) i]);
                 if (cli_phase.enabled && cli_phase.observe_token(outv[(size_t) i])) phase_flipped = true;
-                if (sfx_on) sfx.append(outv[(size_t) i]);
+                if (lookup_enabled) sfx.append(outv[(size_t) i]);
                 if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
                 eos = o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 if (!follow.empty()) { follow_differ += fdiff[(size_t) i]; ++follow_emitted; }
@@ -24997,9 +24972,9 @@ int main(int argc, char** argv) {
 
     const int64_t decoded = (int64_t) produced.size();
     std::printf("prompt  :");
-    for (int64_t t : o.tokens) std::printf(" %lld", (long long) t);
+    if (!strata::program::write_summary_ids(stdout, o.tokens)) return 1;
     std::printf("\noutput  :");
-    for (int64_t t : produced) std::printf(" %lld", (long long) t);
+    if (!strata::program::write_summary_ids(stdout, produced)) return 1;
     std::printf("\n");
     const double decode_ms = decoded > 0 ? total_ms / (double) decoded : 0.0;
     std::printf("%-24s %lld tokens in %.1f ms  ->  %.2f tok/s\n", "decode", (long long) decoded, total_ms,

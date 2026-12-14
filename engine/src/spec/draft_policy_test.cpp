@@ -380,10 +380,23 @@ int main() {
         const bool ok = strata::spec::read_cost_file(path, c.key, r, why);
         check(ok && r.tables[0].size() == 4 && r.tables[0][3] == 23.65 && r.tables[1].empty() && r.tables[2].size() == 2,
               "file: read back with its key, every bucket as written");
+        {
+            CostFile wrong = c;
+            wrong.tables[0].resize(strata::spec::CostLearner::kMaxT + 1, 5.0);
+            check(!strata::spec::write_cost_file(path, wrong, why), "file: oversized table rejected before replace");
+            wrong = c;
+            wrong.fresh = true;
+            check(!strata::spec::write_cost_file(path, wrong, why), "file: fresh checkpoint may not contain a table");
+            check(strata::spec::read_cost_file(path, c.key, r, why) && r.tables[0] == c.tables[0],
+                  "file: failed save preserves the prior learned table");
+        }
         check(!strata::spec::read_cost_file(path, "card B|engine 1|model m spec 6", r, why) && !why.empty(), "file: another key is not loaded");
         check(!strata::spec::read_cost_file((dir / "none.costs").string(), c.key, r, why), "file: a missing file is not loaded");
         { std::ofstream f(path, std::ios::binary | std::ios::trunc); f << "strata-draft-costs 2\nkey x\nbucket 0 15.1,18"; }
         check(!strata::spec::read_cost_file(path, "x", r, why), "file: a cut-short file (no end line) is not loaded");
+        check(r.tables[0].empty(), "file: partial data never escapes a failed load");
+        { std::ofstream f(path, std::ios::binary | std::ios::trunc); f << "strata-draft-costs 2\nkey x\nbucket 0 15.1,\nend\n"; }
+        check(!strata::spec::read_cost_file(path, "x", r, why), "file: an empty final entry is not a valid cost");
         { std::ofstream f(path, std::ios::binary | std::ios::trunc); f << "strata-draft-costs 2\nkey x\nbucket 0 15.1,abc\nend\n"; }
         check(!strata::spec::read_cost_file(path, "x", r, why), "file: a malformed table is not loaded");
         check(strata::spec::write_cost_file(path, c, why) && strata::spec::read_cost_file(path, c.key, r, why), "file: a bad file is replaced whole");

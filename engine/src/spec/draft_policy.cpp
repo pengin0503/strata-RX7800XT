@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <utility>
 
 namespace strata::spec {
 namespace {
@@ -64,6 +65,16 @@ inline double sanitize_prob(double p) { return std::isfinite(p) ? std::clamp(p, 
 thread_local std::vector<float> tls_scratch;
 thread_local std::vector<float> tls_pool;
 
+// Samples grow one round at a time. Exact reserve(n) at every new high-water
+// mark reallocated both scratch vectors repeatedly during cost learning.
+void prepare_scratch(std::vector<float>& buf, size_t n) {
+    buf.clear();
+    if (buf.capacity() < n) {
+        constexpr size_t cap = 2u * CostLearner::kKeep;  // fresh + late
+        buf.reserve(std::max(n, std::min(cap, buf.capacity() * 2)));
+    }
+}
+
 struct StateEffectHint {
     const CostLearner* learner = nullptr;
     int bucket = -1;
@@ -82,8 +93,7 @@ struct ScopedStateEffectHint {
 
 size_t fill_finite_scratch(const float* data, size_t n) {
     if (data == nullptr || n == 0) return 0;
-    tls_scratch.clear();
-    tls_scratch.reserve(n);
+    prepare_scratch(tls_scratch, n);
     for (size_t i = 0; i < n; ++i)
         if (std::isfinite(data[i])) tls_scratch.push_back(data[i]);
     return tls_scratch.size();
@@ -98,7 +108,7 @@ double trimmed_mean(const float* data, size_t n) {
     const size_t m = fill_finite_scratch(data, n);
     if (m == 0) return 0.0;
     const size_t k = (size_t) ((double) m * CostLearner::kTrim);
-    if (2 * k >= m) {
+    if (k == 0 || 2 * k >= m) {
         double s = 0.0;
         for (size_t i = 0; i < m; ++i) s += tls_scratch[i];
         return s / (double) m;
@@ -137,8 +147,7 @@ double exact_median(const float* data, size_t n) {
 inline std::pair<const float*, size_t> pool_slice(const std::vector<float>& fresh, const std::vector<float>& late, bool pooled) {
     if (!pooled || late.empty()) return {fresh.data(), fresh.size()};
     if (fresh.empty()) return {late.data(), late.size()};
-    tls_pool.clear();
-    tls_pool.reserve(fresh.size() + late.size());
+    prepare_scratch(tls_pool, fresh.size() + late.size());
     tls_pool.insert(tls_pool.end(), fresh.begin(), fresh.end());
     tls_pool.insert(tls_pool.end(), late.begin(), late.end());
     return {tls_pool.data(), tls_pool.size()};
@@ -206,7 +215,8 @@ bool CostLearner::state_known(int bucket, int min_n) const {
 int CostLearner::usable(int bucket, int t, int min_n) const {
     if (bucket < 0 || bucket >= kCtxBuckets || t < 1 || t > kMaxT) return 0;
     int n = (int) s_[(size_t) bucket][(size_t) t].size();
-    if (!state_effect(bucket, min_n)) n += (int) late_s_[(size_t) bucket][(size_t) t].size();
+    const auto late = late_s_[(size_t) bucket][(size_t) t].size();
+    if (late && !state_effect(bucket, min_n)) n += static_cast<int>(late);
     return n;
 }
 
@@ -331,7 +341,9 @@ CostLearner::Verdict CostLearner::check(int64_t min_rounds, int min_n) const {
     }
     // no state effect: every round counts.  With one: the fresh rounds, or, for a stretch that never paused (one long burst keeps only its first kFreshS
     // seconds), kFallbackFactor x the quota in rounds of any age when the fresh ones are at least 1 / kFallbackShare of the quota
-    const bool enough = effect ? (rounds_ >= min_rounds || (rounds_ + late_ >= kFallbackFactor * min_rounds && rounds_ * kFallbackShare >= min_rounds))
+    const bool enough = effect ? (rounds_ >= min_rounds ||
+                                  ((rounds_ + late_) / kFallbackFactor >= min_rounds &&
+                                   rounds_ >= min_rounds / kFallbackShare + (min_rounds % kFallbackShare != 0)))
                                : rounds_ + late_ >= min_rounds;
     v.ready = enough && any && every_bucket_ok;
     return v;
@@ -350,8 +362,9 @@ std::string one_line(std::string s) {
 }
 }  // namespace
 
-bool read_cost_file(const std::string& path, const std::string& key, CostFile& out, std::string& why) {
-    out = CostFile{};
+bool read_cost_file(const std::string& path, const std::string& key, CostFile& result, std::string& why) {
+    result = CostFile{};
+    CostFile out;   // commit only after validating the complete file, including "end"
     std::ifstream f(utf8_path(path), std::ios::binary);
     if (!f) { why = "no table file yet"; return false; }
     std::string line;
@@ -438,26 +451,36 @@ bool read_cost_file(const std::string& path, const std::string& key, CostFile& o
             return false;
         }
         std::vector<double> v;
+        v.reserve(CostLearner::kMaxT);
         const char* q = line.c_str() + used;
         while (*q != '\0') {
             char* e = nullptr;
             const double x = std::strtod(q, &e);
             if (e == q || !(x > 0.0) || !(x < 1e5)) { why = "a malformed table"; return false; }
+            if (v.size() >= CostLearner::kMaxT) { why = "a table of the wrong length"; return false; }
             v.push_back(x);
             q = e;
-            if (*q == ',') ++q;
+            if (*q == ',' && q[1] != '\0') ++q;
             else if (*q != '\0') { why = "a malformed table"; return false; }
         }
-        if (v.empty() || (int) v.size() > CostLearner::kMaxT) { why = "a table of the wrong length"; return false; }
+        if (v.empty()) { why = "a table of the wrong length"; return false; }
         out.tables[(size_t) b] = std::move(v);
         any = true;
     }
     if (!ended || (!any && !out.fresh) || (any && out.fresh)) { why = "the file is cut short"; return false; }
     out.key = key;
+    result = std::move(out);
     return true;
 }
 
 bool write_cost_file(const std::string& path, const CostFile& c, std::string& why) {
+    // Never replace a usable table with a shape read_cost_file cannot load.
+    bool any = false;
+    for (const auto& table : c.tables) {
+        if (table.size() > CostLearner::kMaxT) { why = "a table of the wrong length"; return false; }
+        any = any || !table.empty();
+    }
+    if (any == c.fresh) { why = "inconsistent draft cost table state"; return false; }
     namespace fs = std::filesystem;
     std::error_code ec;
     const fs::path p = utf8_path(path);
@@ -512,8 +535,8 @@ bool write_cost_file(const std::string& path, const CostFile& c, std::string& wh
             f << b;
         }
         f << "end\n";
-        f.flush();
-        if (!f) { f.close(); why = "could not write the file"; fs::remove(tmp, ec); return false; }
+        f.close();   // include delayed errors from the final flush/close before rename
+        if (!f) { why = "could not write the file"; fs::remove(tmp, ec); return false; }
     }
     fs::rename(tmp, p, ec);   // replaces an older file whole (MoveFileEx with REPLACE_EXISTING on Windows)
     if (ec) { why = "could not replace the file (" + ec.message() + ")"; fs::remove(tmp, ec); return false; }

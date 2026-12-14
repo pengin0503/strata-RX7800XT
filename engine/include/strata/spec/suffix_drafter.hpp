@@ -52,6 +52,9 @@ public:
     size_t index_bytes() const { return table_.capacity() * sizeof(Slot) + auto_sam_.capacity() * sizeof(AutoPair); }
 
     void reset();
+    /// Begin a new request from validated token IDs. Reuse the index only when the
+    /// entire committed history is an exact prefix; pending drafts are never indexed.
+    void set_prompt(const std::vector<int64_t>& ids);
     /// Add tokens to the history (the prompt, then every accepted token).
     void append(const int32_t* tokens, size_t n);
     void append(int32_t token) { append(&token, 1); }
@@ -86,6 +89,8 @@ public:
     const std::vector<int32_t>& history() const { return hist_; }
 
 private:
+    template <class T> void append_ids(const T* tokens, size_t n);
+
     struct Slot {
         uint64_t key = 0;             // trigram hash + 1 (0 = empty)
         uint32_t pos[WAYS] = {};      // end positions, most recent first

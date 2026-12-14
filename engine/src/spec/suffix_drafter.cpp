@@ -134,12 +134,15 @@ int match_plain(const uint32_t* pos, int n_pos, const TokAt& tok_at, size_t cur,
     for (int w = 0; w < ways; ++w) {
         const size_t p = pos[w];
         if (p >= cur) continue;                             // the current suffix itself
+        // End positions descend; older candidates cannot beat this length.
+        if (p < static_cast<size_t>(best_len)) break;
         int len = 0;
         while (len < max_match && static_cast<size_t>(len) <= p &&
                tok_at(p - static_cast<size_t>(len)) == tok_at(cur - static_cast<size_t>(len))) {
             ++len;
         }
         if (len > best_len) { best_len = len; best_end = p; }   // most recent first, so ties keep the newer
+        if (best_len == max_match) break;
     }
     if (best_len < min_match) return 0;
     last_match = best_len;
@@ -195,8 +198,8 @@ int match_consensus(const uint32_t* pos, int n_pos, const TokAt& tok_at, size_t 
 
 // Stack-only numeric progression drafter over a contiguous token span (zero heap allocations for max_k <= 64).
 int numeric_progression_draft_span(const int32_t* h, int n, int d0, int max_k, int32_t* out) {
-    if (h == nullptr || out == nullptr || d0 < 0 || n < 8 || max_k <= 0) return 0;
-    auto isd = [d0](int32_t t) noexcept { return t >= d0 && t < d0 + 10; };
+    if (h == nullptr || out == nullptr || d0 < 0 || d0 > INT32_MAX - 9 || n < 8 || max_k <= 0) return 0;
+    auto isd = [d0](int32_t t) noexcept { return t >= d0 && t <= d0 + 9; };
     const int W = std::min(n, kNumWindow);
 
     // Low-latency fast-path: a progression needs >= 4 number segments (hence >= 4 digit tokens);
@@ -431,8 +434,16 @@ void SuffixDrafter::sync_shadow_sam() {
 }
 
 void SuffixDrafter::configure_from_env() {
-    if (const char* c = std::getenv("STRATA_SUFFIX_CONS"); c != nullptr && c[0] != '\0') cons_single_ = std::max(0, std::atoi(c));
-    if (const char* d = std::getenv("STRATA_SUFFIX_DIGIT0"); d != nullptr && d[0] != '\0') digit0_ = std::atoi(d);
+    auto read_int = [](const char* key, int current, int disabled) {
+        const char* s = std::getenv(key);
+        if (!s || !*s) return current;
+        const char* end = s + std::strlen(s);
+        int value = 0;
+        const auto r = std::from_chars(s, end, value);
+        return r.ec == std::errc{} && r.ptr == end ? value : disabled;
+    };
+    cons_single_ = std::max(0, read_int("STRATA_SUFFIX_CONS", cons_single_, 0));
+    digit0_ = read_int("STRATA_SUFFIX_DIGIT0", digit0_, -1);
     bool want_sam = false;
     bool sam_specified = false;
     if (const char* s = std::getenv("STRATA_SHADOW_SAM"); s != nullptr && s[0] != '\0') {
@@ -447,9 +458,11 @@ void SuffixDrafter::configure_from_env() {
 }
 
 void SuffixDrafter::reset() {
-    hist_.clear();
-    std::fill(table_.begin(), table_.end(), Slot{});
-    std::fill(auto_sam_.begin(), auto_sam_.end(), AutoPair{});
+    if (!hist_.empty()) {
+        hist_.clear();
+        std::fill(table_.begin(), table_.end(), Slot{});
+        std::fill(auto_sam_.begin(), auto_sam_.end(), AutoPair{});
+    }
     last_match_ = 0;
     last_source_ = 0;
     sam_synced_ = 0;
@@ -485,14 +498,26 @@ const SuffixDrafter::Slot* SuffixDrafter::candidates(int32_t a, int32_t b, int32
     return &scratch;
 }
 
+void SuffixDrafter::set_prompt(const std::vector<int64_t>& ids) {
+    if (hist_.size() > ids.size() || !std::equal(hist_.begin(), hist_.end(), ids.begin())) reset();
+    last_match_ = last_source_ = 0;
+    const size_t keep = hist_.size();
+    if (ids.size() > keep) append_ids(ids.data() + keep, ids.size() - keep);
+}
+
 void SuffixDrafter::append(const int32_t* tokens, size_t n) {
+    append_ids(tokens, n);
+}
+
+template <class T>
+void SuffixDrafter::append_ids(const T* tokens, size_t n) {
     if (tokens == nullptr || n == 0) return;
-    if (n > 1 && n <= std::numeric_limits<size_t>::max() - hist_.size() && hist_.capacity() < hist_.size() + n) {
-        hist_.reserve(hist_.size() + n);
-    }
-    for (size_t i = 0; i < n; ++i) {
-        hist_.push_back(tokens[i]);
-        const size_t end = hist_.size() - 1;
+    const size_t first = hist_.size();
+    // A single insert grows geometrically across short accepted windows; reserving
+    // exactly size+n on each overflow copied the entire history for every batch.
+    if (n == 1) hist_.push_back(static_cast<int32_t>(*tokens));
+    else hist_.insert(hist_.end(), tokens, tokens + n);
+    for (size_t end = first; end < hist_.size(); ++end) {
         if (end < 2 || end > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) continue;
         if (!auto_sam_.empty()) {
             // Publish an occurrence only once its successor is committed.
@@ -585,7 +610,7 @@ int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, i
     }
     if (nl > 0) last_source_ = 1;
 
-    if (shadow_sam_on_ && total >= static_cast<size_t>(min_match_ + 1) && !(nl >= max_k && last_match_ >= 12)) {
+    if (shadow_sam_on_ && total > static_cast<size_t>(min_match_) && !(nl >= max_k && last_match_ >= 12)) {
         sync_shadow_sam();
         int32_t sb[kStackToksCap];
         int sm = 0;

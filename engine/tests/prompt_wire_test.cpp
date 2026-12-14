@@ -1,4 +1,5 @@
 #include "strata/program/prompt_wire.hpp"
+#include "strata/program/serve_commands.hpp"
 
 #include <iostream>
 
@@ -32,6 +33,59 @@ int main() {
     p = line.data();
     CHECK(!read_prompt_key(p, tok, eq) && *p == '\0');
 
+    // The unbuffered CLI summary has exactly one leading space per ID.
+    // Span multiple chunks, including both signed 64-bit endpoints.
+    {
+        std::FILE* fp = std::tmpfile();
+        CHECK(fp != nullptr);
+        CHECK(write_summary_ids(fp, {}));
+        std::vector<int64_t> seq{INT64_MIN, INT64_MAX, 0, -1, 42};
+        seq.insert(seq.end(), ids.begin(), ids.begin() + 32768);
+        CHECK(write_summary_ids(fp, seq));
+        std::string expected;
+        for (int64_t id : seq) expected += " " + std::to_string(id);
+        std::rewind(fp);
+        std::string actual(expected.size(), '?');
+        CHECK(std::fread(actual.data(), 1, actual.size(), fp) == actual.size());
+        CHECK(std::fgetc(fp) == EOF && actual == expected);
+        CHECK(std::fclose(fp) == 0);
+    }
+    {
+        // Exercise both orders of the stdin-reader/consumer race without sleeps.
+        ServeCommands q;
+        std::string cmd;
+        CHECK(!q.pop(cmd));
+        for (auto gen : {"GEN 8 1,2", "GENI 8 file 1,2", "BGEN 0 8 1,2", "BGENI 0 8 file 1,2"}) {
+            q.push("STOP");                         // idle: stale
+            q.push(gen);
+            CHECK(q.pop(cmd) && cmd == gen && !q.stop_req.load());
+            q.push("STOP");                         // after dequeue: live request
+            CHECK(q.stop_req.load() && !q.pop(cmd));
+            q.push(gen);
+            q.push("STOP");                         // coalesced read: queued request
+            q.push("STOP");
+            q.push("GEN 3 9");
+            CHECK(q.pop(cmd) && cmd == gen && q.stop_req.load());
+            CHECK(q.pop(cmd) && cmd == "GEN 3 9" && !q.stop_req.load());
+            CHECK(!q.pop(cmd));
+        }
+        q.push("BSTOP 3");
+        q.push("BYIELD 2");
+        q.push("QUIT");
+        CHECK(q.pop(cmd) && cmd == "BSTOP 3");
+        CHECK(q.pop(cmd) && cmd == "BYIELD 2");
+        CHECK(q.pop(cmd) && cmd == "QUIT" && !q.pop(cmd));
+    }
+    {
+        long long budget = -1, token = -1;
+        CHECK(parse_thinking_hold("768:123", budget, token) && budget == 768 && token == 123);
+        for (auto bad : {"", "0:1", "7:", "8:1x", "5:-3", "1::2", "9223372036854775808:1"})
+            CHECK(!parse_thinking_hold(bad, budget, token) && budget == 768 && token == 123);
+        std::vector<int32_t> allowed{15};
+        CHECK(append_allowed_ids("1,2,0", allowed) && allowed == std::vector<int32_t>({15, 1, 2, 0}));
+        for (auto bad : {"1,", "3x", ",", "5,,1", "-1", "2147483648"})
+            CHECK(!append_allowed_ids(bad, allowed) && allowed.size() == 4);
+    }
     PromptWire wire;
     using Result = PromptWire::Result;
     auto read = [&](const char* s) { return wire.parse(s, ids, err); };

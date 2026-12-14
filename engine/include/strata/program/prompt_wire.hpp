@@ -4,22 +4,77 @@
 #include <charconv>
 #include <cstdint>
 #include <cstring>
+#include <cstdio>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace strata::program {
+
+// stdout is unbuffered for live tokens. Batch only the post-decode summary
+// so long prompts do not pay for one stdout write per ID. No prompt-sized copy.
+inline bool write_summary_ids(std::FILE* file, const std::vector<int64_t>& ids) {
+    char buf[4096];
+    char* p = buf;
+    const auto flush = [&]() {
+        const size_t n = static_cast<size_t>(p - buf);
+        p = buf;
+        return !n || std::fwrite(buf, 1, n, file) == n;
+    };
+    for (int64_t id : ids) {
+        // One space, sign and up to 19 decimal digits.
+        if (buf + sizeof(buf) - p < 21 && !flush()) return false;
+        *p++ = ' ';
+        p = std::to_chars(p, buf + sizeof(buf), id).ptr;
+    }
+    return flush();
+}
 
 // Advance only over key=value fields. The first other field (GENI path or
 // potentially multi-MiB token CSV) must stay in the input buffer, uncopied.
 inline bool read_prompt_key(char*& p, std::string& tok, size_t& eq) {
     while (*p == ' ') ++p;
-    const size_t n = std::strcspn(p, " ");
-    const auto sep = static_cast<const char*>(std::memchr(p, '=', n));
-    if (!sep) return false;
-    eq = static_cast<size_t>(sep - p);
+    const size_t key_len = std::strcspn(p, "= ");
+    if (p[key_len] != '=') return false;
+    eq = key_len;
+    const size_t n = eq + 1 + std::strcspn(p + eq + 1, " ");
     tok.assign(p, n);
     p += n;
     return true;
+}
+
+// Parse the entire hold=N:ID field before replacing any prior budget.
+inline bool parse_thinking_hold(std::string_view value, long long& budget, long long& token) {
+    if (value.empty()) return false;
+    const char* end = value.data() + value.size();
+    long long n = 0, id = 0;
+    auto a = std::from_chars(value.data(), end, n);
+    if (a.ec != std::errc{} || n <= 0 || a.ptr == end || *a.ptr != ':') return false;
+    auto b = std::from_chars(a.ptr + 1, end, id);
+    if (b.ec != std::errc{} || b.ptr != end || id < 0) return false;
+    budget = n;
+    token = id;
+    return true;
+}
+
+// allowed= runs on the logprobs path. Avoid allocating a string per ID;
+// malformed IDs must not silently select ID zero or partially change a list.
+inline bool append_allowed_ids(std::string_view csv, std::vector<int32_t>& out) {
+    if (csv.empty()) return false;
+    const size_t start = out.size();
+    const char* p = csv.data();
+    const char* end = p + csv.size();
+    for (;;) {
+        int32_t id = 0;
+        auto r = std::from_chars(p, end, id);
+        if (r.ec != std::errc{} || id < 0 || (r.ptr != end && *r.ptr != ',')) {
+            out.resize(start);
+            return false;
+        }
+        out.push_back(id);
+        if (r.ptr == end) return true;
+        p = r.ptr + 1;
+    }
 }
 
 // The caller owns allocation and clears the output if this append fails.

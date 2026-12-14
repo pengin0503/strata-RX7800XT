@@ -2,6 +2,7 @@
 #include "strata/spec/controller.hpp"
 
 #include <cstdio>
+#include <limits>
 
 using namespace strata::spec;
 
@@ -14,6 +15,12 @@ const char* name(Source s) { return s == Source::Mtp ? "mtp" : s == Source::Look
 }  // namespace
 
 int main() {
+    {
+        CostModel expensive;
+        expensive.mtp_draft_ms = (std::numeric_limits<double>::max)();
+        check(expensive.step_ms(2, true) >= expensive.step_ms(1, true), "overflow does not make a draft look free");
+        check(Controller(expensive).choose(0, 0, true).source == Source::None, "overflowing MTP work cannot win");
+    }
     {   // priors (MTP 0.86 per draft): MTP with a short-to-medium window beats plain decoding
         Controller c;
         const Choice ch = c.choose(0, 0, true);

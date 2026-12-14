@@ -10,6 +10,18 @@ import unittest
 SOURCE = r'''
 #include "strata/core/dispatch_stats.hpp"
 #include <iostream>
+#include <new>
+#include <chrono>
+// Count allocations only in the warmed-up hot path of the calling thread.
+thread_local bool track_allocations = false;
+thread_local size_t allocations = 0;
+[[gnu::noinline]] void* operator new(size_t n) {
+    if (track_allocations) ++allocations;
+    if (void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+[[gnu::noinline]] void operator delete(void* p) noexcept { std::free(p); }
+[[gnu::noinline]] void operator delete(void* p, size_t) noexcept { std::free(p); }
 #include <thread>
 #include <unordered_set>
 #include <vector>
@@ -36,6 +48,42 @@ int main(int argc, char** argv) {
             hashes.insert(KeyHash{}(k));
         }
         std::cout << hashes.size();
+        return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "notes") {
+        const char* label = "a long dispatch fallback reason that exceeds small string storage";
+        stats.note(label);
+        { Scope capture(3, 1); stats.note(label); }
+        // The caller owns and may overwrite its buffer. Force both intern and
+        // counter maps to rehash, and exercise small as well as long strings.
+        std::vector<std::thread> workers;
+        for (unsigned t = 0; t < 4; ++t) {
+            workers.emplace_back([&, t] {
+                char buf[96];
+                for (unsigned i = 0; i < 512; ++i) {
+                    std::snprintf(buf, sizeof buf, "s%u-%u", t, i);
+                    stats.note(buf);
+                    std::snprintf(buf, sizeof buf, "unique long fallback reason thread=%u index=%u", t, i);
+                    stats.note(buf);
+                    stats.note(label);
+                }
+                std::memset(buf, 'x', sizeof buf);
+            });
+        }
+        for (auto& t : workers) t.join();
+        char copy[96];
+        std::strcpy(copy, label);
+        const auto start = std::chrono::steady_clock::now();
+        track_allocations = true;
+        for (unsigned i = 0; i < 10000; ++i) {
+            stats.note(copy);
+            { Scope capture(3, 1); stats.note(copy, 2); }
+        }
+        track_allocations = false;
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        std::memset(copy, 'x', sizeof copy);
+        std::cout << allocations << " " << std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()
+                  << "\n---\n" << stats.json();
         return 0;
     }
     std::vector<std::thread> threads;
@@ -107,6 +155,22 @@ class DispatchStatsCacheTest(unittest.TestCase):
                 self.assertEqual(len(counts), 8002)
                 self.assertTrue(all(counts[(-1, -1), i] == 1 for i in range(10000, 18000)))
                 self.assertEqual([r['n'] for r in data['counts'] if r.get('key') == 'completed'], [3])
+
+    def test_repeated_text_notes_allocate_nothing_and_own_keys(self):
+        label = 'a long dispatch fallback reason that exceeds small string storage'
+        for fast in ('0', '1'):
+            with self.subTest(fast=fast):
+                metrics, report = self.run_mode(fast, '1', 'notes').split('\n---\n')
+                self.assertEqual(int(metrics.split()[0]), 0)
+                rows = json.loads(report)['counts']
+                counts = {(tuple(r['scope']), r['key']): r['n'] for r in rows}
+                self.assertEqual(len(counts), 4098)
+                self.assertEqual(counts[(-1, -1), label], 12049)
+                self.assertEqual(counts[(3, 1), label], 20001)
+                for t in range(4):
+                    for i in range(512):
+                        self.assertEqual(counts[(-1, -1), f's{t}-{i}'], 1)
+                        self.assertEqual(counts[(-1, -1), f'unique long fallback reason thread={t} index={i}'], 1)
 
     def test_disabled_still_empty(self):
         _, final = self.run_mode('1', '0').split('\n---\n')

@@ -20,8 +20,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -82,13 +84,17 @@ public:
         std::lock_guard<std::mutex> lk(m_);
         map_.try_emplace(k, 0).first->second.fetch_add(n, std::memory_order_relaxed);
     }
-    // a free-text path / reason; interned once per distinct text
+    // a free-text path / reason; owned once per distinct text, looked up without allocating
     void note(const char* text, uint64_t n = 1) {
         if (!on_) return;
         std::lock_guard<std::mutex> lk(m_);
         auto it = intern_.find(text);
         uint16_t id;
-        if (it == intern_.end()) { id = (uint16_t) names_.size(); names_.push_back(text); intern_.emplace(text, id); }
+        if (it == intern_.end()) {
+            id = (uint16_t) names_.size();
+            names_.emplace_back(text);
+            intern_.emplace(names_.back(), id);
+        }
         else id = it->second;
         Key k; k.cat = kStr; k.var = id; k.scope = scope();
         map_.try_emplace(k, 0).first->second.fetch_add(n, std::memory_order_relaxed);
@@ -155,8 +161,10 @@ private:
     bool fast_count_ = false;
     std::mutex m_;
     std::unordered_map<Key, std::atomic<uint64_t>, KeyHash> map_;
-    std::unordered_map<std::string, uint16_t> intern_;
-    std::vector<std::string> names_;
+    // End insertion into deque preserves references, including SSO strings.
+    // The views refer only to owned, immutable names, never caller buffers.
+    std::deque<std::string> names_;
+    std::unordered_map<std::string_view, uint16_t> intern_;
     std::atomic<uint64_t> launches_[64][4];
 };
 

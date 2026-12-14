@@ -92,7 +92,17 @@ class TestRound3UniversalInvariants(unittest.TestCase):
                         if "getenv(" in ln and re.search(rf"\b{re.escape(sym)}\b", ln)
                     ]
 
-                hits = sorted(set(direct_hits + indirect_hits))
+                helper_hits = []
+                if rel.endswith("/native_gr_postops.cu"):
+                    # The native GR path uses the shared live probe instead of
+                    # spelling out getenv at each call site.
+                    helper_hits = [i for i, line in enumerate(lines)
+                                   if f'env_flag_enabled("{env_name}")' in line]
+                    self.assertGreater(len(helper_hits), 0)
+                    shared = (ENGINE_ROOT / "include/strata/common/rdna3_wave32_primitives.hpp").read_text()
+                    self.assertRegex(shared, r"env_flag_tristate\([^)]*\)[^{]*\{[^}]*\}\s*const char\* val = std::getenv\(name\)")
+                    self.assertIn("return detail::env_flag_tristate(name) == 1;", shared)
+                hits = sorted(set(direct_hits + indirect_hits + helper_hits))
                 self.assertGreater(
                     len(hits),
                     0,
@@ -141,10 +151,13 @@ class TestRound3UniversalInvariants(unittest.TestCase):
         self.assertIn("STRATA_ZERO_SSD_PASS", planner)
 
         ple = (REPO_ROOT / "engine/src/ngram/ple_reader.cpp").read_text(encoding="utf-8")
-        self.assertIn('std::getenv("STRATA_STRICT_ZERO_SSD")', ple)
+        self.assertRegex(ple, r"inline bool env_flag_eq1\([^)]*\)[^{]*\{\s*const char\* v = std::getenv\(name\);")
+        self.assertIn('if (env_flag_eq1("STRATA_STRICT_ZERO_SSD"))', ple)
+        self.assertIn('const bool strict_zero_ssd = env_flag_eq1("STRATA_STRICT_ZERO_SSD");', ple)
 
-        kv_q8 = (REPO_ROOT / "engine/src/kernels/cuda/kv_q8.cu").read_text(encoding="utf-8")
-        self.assertIn("#if defined(STRATA_KV_FP8) && STRATA_KV_FP8", kv_q8)
+        for header in ("kv_fp8.hpp", "qsa_decode_attn.hpp"):
+            code = (ENGINE_ROOT / "include/strata/kernels" / header).read_text(encoding="utf-8")
+            self.assertIn("#if defined(STRATA_KV_FP8) && STRATA_KV_FP8", code)
 
     def test_sm86_cuda_parity_guards_intact_in_round3_sources(self):
         kv_mall = (REPO_ROOT / "engine/include/strata/kernels/kv_mall_hint.hpp").read_text(encoding="utf-8")
@@ -192,6 +205,7 @@ class TestRound3UniversalInvariants(unittest.TestCase):
 #include <iostream>
 
 #include "strata/kernels/kv_mall_hint.hpp"
+#include "strata/kernels/kv_fp8.hpp"
 #include "strata/core/hipblaslt_algo_cache.hpp"
 #include "strata/core/hip_graph_bucket_planner.hpp"
 
@@ -206,6 +220,7 @@ static void set_env_var(const char* k, const char* v) {
 int main() {
     using namespace strata::kernels;
     using namespace strata::core;
+    static_assert(!kKvFp8Built, "the hardware-free baseline must not enable FP8 KV");
 
     // 1. STRATA_UNIVERSAL_KV_MALL_HINT: dynamic toggling + 52 MiB MALL cap + overflow safety
     static_assert(kUniversalKvMallSafeCapBytes == 52ULL * 1024ULL * 1024ULL, "MALL cap must be 52 MiB");

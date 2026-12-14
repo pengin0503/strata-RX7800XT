@@ -19,6 +19,7 @@ Pure Python 3.11+ standard library only.
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from dataclasses import asdict, dataclass, field
 import json
 import math
@@ -51,7 +52,10 @@ DEFAULT_TEST_TIMEOUT_SEC: int = 300
 MAX_SUBPROCESS_OUTPUT_BYTES: int = 4 * 1024 * 1024
 
 _RE_UNITTEST_SEP = re.compile(r"(?m)^={40,}\s*$")
-_RE_UNITTEST_RAN = re.compile(r"Ran\s+(\d+)\s+test")
+_RE_UNITTEST_FOOTER = re.compile(
+    r"(?m)^Ran ([0-9]+) tests? in [^\n]+\n[ \t\r\n]*"
+    r"(?:OK|FAILED)(?: \(([^\n)]*)\))?[ \t\r]*$"
+)
 _RE_UNITTEST_STAT = re.compile(r"\b(failures|errors|skipped)=(\d+)")
 _RE_PATCH_PREFIX = re.compile(r"^(?:a/|b/|\./)+")
 
@@ -85,20 +89,40 @@ def _safe_float(value: Any, default: float = 0.0) -> tuple[float, bool]:
     return (num, True) if math.isfinite(num) else (default, False)
 
 
-def _read_stream_bounded(stream: Any, limit: int, out_buf: list[bytes]) -> None:
+def _read_stream_bounded(
+    stream: Any, limit: int, out_buf: list[bytes], *, keep_tail: bool = True
+) -> None:
     if stream is None:
         return
-    collected = bytearray()
+    # Preserve the first diagnostic and the final summary even for very noisy tests.
+    # Stdout for JSON gates retains its original prefix-only policy.
+    prefix_limit = limit // 2 if keep_tail else limit
+    tail_limit = limit - prefix_limit
+    prefix = bytearray()
+    tail: deque[bytes] = deque()
+    tail_size = 0
     truncated = False
     try:
         while chunk := stream.read(65536):
-            if len(collected) < limit:
-                remaining = limit - len(collected)
-                collected.extend(chunk[:remaining])
-                if len(chunk) > remaining:
-                    truncated = True
-            else:
+            needed = prefix_limit - len(prefix)
+            prefix.extend(chunk[:needed])
+            rest = chunk[needed:]
+            if not rest:
+                continue
+            if tail_limit == 0:
                 truncated = True
+                continue
+            tail.append(rest)
+            tail_size += len(rest)
+            while tail_size > tail_limit:
+                truncated = True
+                overflow = tail_size - tail_limit
+                oldest = tail.popleft()
+                if overflow < len(oldest):
+                    tail.appendleft(oldest[overflow:])
+                    tail_size -= overflow
+                else:
+                    tail_size -= len(oldest)
     except OSError:
         pass
     finally:
@@ -106,9 +130,8 @@ def _read_stream_bounded(stream: Any, limit: int, out_buf: list[bytes]) -> None:
             stream.close()
         except OSError:
             pass
-    if truncated:
-        collected.extend(b"\n...[truncated]...\n")
-    out_buf.append(bytes(collected))
+    marker = b"\n...[truncated]...\n" if truncated else b""
+    out_buf.append(bytes(prefix) + marker + b"".join(tail))
 
 
 def _terminate_process_group(proc: subprocess.Popen[bytes]) -> None:
@@ -165,7 +188,8 @@ def _run_subprocess(
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
     t_out = threading.Thread(
-        target=_read_stream_bounded, args=(proc.stdout, max_output_bytes, out_chunks), daemon=True
+        target=_read_stream_bounded, args=(proc.stdout, max_output_bytes, out_chunks),
+        kwargs={"keep_tail": False}, daemon=True
     )
     t_err = threading.Thread(
         target=_read_stream_bounded, args=(proc.stderr, max_output_bytes, err_chunks), daemon=True
@@ -366,10 +390,9 @@ def _extract_unittest_failures(stderr: str, stdout: str, max_items: int = 20) ->
 
 def _parse_unittest_counts(stderr: str) -> dict[str, int]:
     counts: dict[str, int] = {"tests_ran": 0, "failures": 0, "errors": 0, "skipped": 0}
-    if ran_match := _RE_UNITTEST_RAN.search(stderr):
-        counts["tests_ran"] = int(ran_match.group(1))
-    for key, val in _RE_UNITTEST_STAT.findall(stderr):
-        counts[key] = int(val)
+    for ran, stats in _RE_UNITTEST_FOOTER.findall(stderr):
+        counts = {"tests_ran": int(ran), "failures": 0, "errors": 0, "skipped": 0}
+        counts.update((key, int(val)) for key, val in _RE_UNITTEST_STAT.findall(stats))
     return counts
 
 
@@ -790,6 +813,13 @@ def _finalize_unittest_result(
     fail_prefix_fn: Any,
 ) -> GateResult:
     counts = _parse_unittest_counts(stderr)
+    if rc == 0 and counts["tests_ran"] <= counts["skipped"]:
+        detail = "No unittest ran; discovery found no tests, all were skipped, or the summary is missing"
+        return _finalize_gate(
+            gate_id, name, rc, elapsed_ms, cmd, "",
+            {**base_metrics, **counts, "failed_tests": []}, [detail],
+            fail_error_code="NO_TESTS_EXECUTED",
+        )
     ok = rc == 0
     failed_items = [] if ok else _extract_unittest_failures(stderr, stdout)
     tail = _summarize_failure_tail(stderr, stdout)

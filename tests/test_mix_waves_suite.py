@@ -69,29 +69,18 @@ class TestMixWavesSuite(unittest.TestCase):
         self.assertIn("parse_config_from_process_env", facade)
         self.assertIn("is_exact_baseline_mode", facade)
         self.assertIn("class Track14RuntimeFacade", facade)
-        if '#include "mix_track1_4_runtime_facade.hpp"' not in mix_main:
-            return
-
-        # Track 1-4 CLI flags
-        for flag in (
-            "--track14-lossless-sampler",
-            "--track14-sampler-preset",
-            "--track14-composite-drafter",
-            "--track14-quality-guards",
-            "--track14-json-mask",
-            "--track14-serve-session",
-            "--track14-yarn-leansparse",
-            "--track14-yarn-target-ctx",
-            "--track14-seed",
-            "--track14-status",
-        ):
-            self.assertIn(flag, mix_main, f"Missing CLI flag {flag}")
-
-        # Hard-lock & baseline invariants
+        self.assertIn('#include "mix_track1_4_runtime_facade.hpp"', mix_main)
+        # Current entry point uses the native LoRA flags and consults the
+        # facade twice: startup env validation, then resolved adapter paths.
+        for flag in ("--lora", "--lora-scaled", "--lora-info", "--lora-scale"):
+            self.assertIn(f'a == "{flag}"', mix_main, f"Missing CLI flag {flag}")
+        self.assertIn("strata::mix::parse_config_from_process_env()", mix_main)
+        self.assertIn("if (!env_parsed.validation.ok)", mix_main)
         self.assertIn("STRATA_KV_FP8=0 invariant", mix_main)
-        self.assertIn("strata::mix::validate_config(track14_cfg)", mix_main)
-        self.assertIn("track14_cfg.lora_adapters.size() > 1", mix_main)
-        self.assertIn("single LoRA only invariant violated", mix_main)
+        self.assertIn("strata::mix::validate_config(lora_cfg)", mix_main)
+        self.assertIn("if (!lora_val.ok)", mix_main)
+        self.assertIn("cfg.lora_adapters.size() > 1", facade)
+        self.assertIn("single-LoRA invariant violated", facade)
         self.assertIn("0-SSD   : pswpin_delta=%llu, pswpout_delta=%llu (%s)", mix_main)
 
     def test_wave17_linux_futex_and_fused_gr_split(self) -> None:

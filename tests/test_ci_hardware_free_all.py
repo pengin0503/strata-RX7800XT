@@ -133,6 +133,63 @@ class TestCiHardwareFreeAll(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.mod = _load_orchestrator_module()
 
+    def test_unittest_footer_ignores_embedded_counts(self) -> None:
+        log = (
+            "inner: Ran 666 tests (skipped=19, errors=14)\n"
+            "Ran 6 tests in 0.200s\n\nOK (skipped=2)\n"
+        )
+        self.assertEqual(
+            self.mod._parse_unittest_counts(log),
+            {"tests_ran": 6, "failures": 0, "errors": 0, "skipped": 2},
+        )
+
+    def test_empty_or_all_skipped_unittest_does_not_pass(self) -> None:
+        for footer in ("Ran 0 tests in 0.000s\n\nOK\n",
+                       "Ran 1 test in 0.000s\n\nOK (skipped=1)\n", ""):
+            with self.subTest(footer=footer):
+                gate = self.mod._finalize_unittest_result(
+                    "python", "Python", 0, "", footer, 10.0, ["test"], {},
+                    lambda _: "passed", lambda *_: "failed",
+                )
+                self.assertEqual(gate.status, "FAIL")
+                self.assertEqual(gate.error_code, "NO_TESTS_EXECUTED")
+
+    def test_long_test_output_keeps_early_failure_and_final_counts(self) -> None:
+        import io
+        # Exceptions occur at the start of the test report, counts at the end.
+        out = []
+        self.mod._read_stream_bounded(
+            io.BytesIO(b"first failure\n" + b"x" * 200 + b"\nRan 6 tests in 1.000s\n\nFAILED (failures=1)\n"),
+            120, out,
+        )
+        self.assertIn(b"first failure", out[0])
+        self.assertIn(b"FAILED (failures=1)", out[0])
+        self.assertIn(b"truncated", out[0])
+        self.assertEqual(self.mod._parse_unittest_counts(out[0].decode())["tests_ran"], 6)
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required to check the CI shell step")
+    def test_ci_checks_every_shell_script(self) -> None:
+        workflow = SCRIPT_PATH.parents[1] / ".github" / "workflows" / "hardware-free-tests.yml"
+        rest = workflow.read_text(encoding="utf-8").split("      - name: Check shell script syntax\n", 1)[1]
+        run_line = rest.splitlines()[0].removeprefix("        run: ")
+        if run_line == "|":
+            steps = rest.splitlines()[1:]
+            run_line = "\n".join(line[10:] for line in steps[:next(
+                i for i, line in enumerate(steps) if line.strip() and not line.startswith(" " * 10)
+            )])
+        with tempfile.TemporaryDirectory() as tmp:
+            tools = Path(tmp) / "tools"
+            tools.mkdir()
+            first = tools / "a.sh"
+            last = tools / "z utility.sh"
+            first.write_text("echo ok\n", encoding="utf-8")
+            last.write_text("if broken\n", encoding="utf-8")
+            proc = subprocess.run(["bash", "-e", "-c", run_line], cwd=tmp, capture_output=True)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(b"z utility.sh", proc.stderr)
+            last.write_text("echo also-ok\n", encoding="utf-8")
+            self.assertEqual(subprocess.run(["bash", "-e", "-c", run_line], cwd=tmp).returncode, 0)
+
     def _assert_valid_schema(self, payload: dict) -> None:
         self.assertTrue(REQUIRED_TOP_LEVEL_KEYS.issubset(payload.keys()))
         self.assertEqual(payload["schema_version"], "1.0")

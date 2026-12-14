@@ -29,7 +29,10 @@ jobs:
           python-version: "3.12"
 
       - name: Check shell script syntax
-        run: bash -n tools/*.sh
+        run: |
+          for script in tools/*.sh; do
+            bash -n -- "$script"
+          done
 
       - name: Run Python hardware-free unit tests
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v

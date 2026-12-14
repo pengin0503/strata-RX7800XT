@@ -251,8 +251,10 @@ inline std::string gguf_input_scale_name(const std::string& weight_name) {
 class GgufFile {
 public:
     using Metadata = std::map<std::string, MetaValue, std::less<>>;
-    explicit GgufFile(const std::string& path) : path_(path) {
-        try { open(); }
+    // Defer only for metadata probes and one-tensor loads. A miss still maps to parse the header.
+    enum class Mapping { Eager, OnPayload };
+    explicit GgufFile(const std::string& path, Mapping mapping = Mapping::Eager) : path_(path) {
+        try { open(mapping); }
         catch (...) { close(); throw; }
     }
     ~GgufFile() { close(); }
@@ -285,9 +287,17 @@ public:
         auto it = header_->meta.find(key);
         return it == header_->meta.end() ? nullptr : &it->second;
     }
-    const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + header_->data_start + t.offset; }
+    const uint8_t* tensor_data(const TensorInfo& t) const {
+#ifndef _WIN32
+        // Map the already-stamped descriptor, never a second path lookup. Keep concurrent readers safe.
+        if (deferred_) std::call_once(map_once_, [this] { map_payload(); });
+#endif
+        return base_ + header_->data_start + t.offset;
+    }
 
 private:
+    friend class GgufModel;
+    friend class GgufSplitValidation;
     // Only owned header values are shared. Payloads always come from the current mapping; no
     // cached string, tensor, or index entry refers into a previously mapped file.
     struct Header {
@@ -302,8 +312,19 @@ private:
         std::unordered_map<std::string_view, size_t> tensor_index;
         Metadata meta;
     };
-    void open() {
+#ifndef _WIN32
+    void map_payload() const {
+        void* p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd_, 0);
+        if (p == MAP_FAILED) throw std::runtime_error("mmap failed");
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        if (size_ >= (2u << 20)) (void)madvise(p, size_, MADV_HUGEPAGE);
+#endif
+        base_ = (const uint8_t*)p;
+    }
+#endif
+    void open(Mapping mapping) {
 #ifdef _WIN32
+        (void) mapping;
         const int wlen = MultiByteToWideChar(CP_UTF8, 0, path_.c_str(), -1, nullptr, 0);
         if (wlen <= 0) throw std::runtime_error("cannot convert UTF-8 path " + path_);
         std::wstring wpath(static_cast<size_t>(wlen), L'\0');
@@ -337,12 +358,6 @@ private:
         struct stat st{};
         if (fstat(fd, &st) != 0 || st.st_size < 0) throw std::runtime_error("fstat failed");
         size_ = (uint64_t)st.st_size;
-        void* p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
-        if (p == MAP_FAILED) throw std::runtime_error("mmap failed");
-#if defined(__linux__) && defined(MADV_HUGEPAGE)
-        if (size_ >= (2u << 20)) (void)madvise(p, size_, MADV_HUGEPAGE);
-#endif
-        base_ = (const uint8_t*)p;
 #endif
         const char* cache_env = std::getenv("STRATA_GGUF_HEADER_CACHE");
         bool cache_on = cache_env == nullptr || cache_env[0] != '0';
@@ -378,11 +393,13 @@ private:
         if (cache_on) {
             std::lock_guard<std::mutex> lk(cache_mu);
             const auto it = cache.find(path_);
-            if (it != cache.end() && it->second.stamp == stamp) {
-                header_ = it->second.header;
-                return;
-            }
+            if (it != cache.end() && it->second.stamp == stamp) header_ = it->second.header;
         }
+#ifndef _WIN32
+        deferred_ = header_ && mapping == Mapping::OnPayload;
+        if (!deferred_) map_payload();
+#endif
+        if (header_) return;
         auto hnew = std::make_shared<Header>();
         parse(*hnew);
         header_ = std::move(hnew);
@@ -460,7 +477,7 @@ private:
     }
 
     std::string path_;
-    const uint8_t* base_ = nullptr;
+    mutable const uint8_t* base_ = nullptr;
     uint64_t size_ = 0;
     std::shared_ptr<const Header> header_;
 #ifdef _WIN32
@@ -468,6 +485,8 @@ private:
     void* map_ = nullptr;
 #else
     int fd_ = -1;
+    bool deferred_ = false;
+    mutable std::once_flag map_once_;
 #endif
 };
 
@@ -483,6 +502,20 @@ inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
     return blocks * (uint64_t) bb;
 }
 
+/// The family of the model whose metadata shard is `g` (Unknown when it has no or another architecture).
+inline ModelFamily model_family(const GgufFile& g) {
+    const MetaValue* arch = g.get("general.architecture");
+    return arch ? model_family_from_arch(arch->s) : ModelFamily::Unknown;
+}
+
+// A successful split check, not a second cache. Weak header identities keep neither the directory
+// nor the file mappings alive. Each header belongs to exactly one cache key (literal path + open-file
+// stamp). A cold, changed, recently written or evicted shard therefore forces full validation.
+class GgufSplitValidation {
+    friend class GgufModel;
+    std::vector<std::weak_ptr<const GgufFile::Header>> headers_;
+};
+
 // The shards of one model (strata::gguf_split_paths), opened together; tensors are looked up across all of them.
 // From eddoursul/Strata 8029fa9, with the split-key validation of #255 (gopinath87607) made a property of the
 // model rather than of one loader: a split GGUF carries the model's metadata (general.architecture and the
@@ -495,11 +528,31 @@ inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
 // shard renamed into the family), a split model whose tensor directories do not add up to split.tensors.count,
 // and a tensor name present in two shards (GGUF has no index to say which one is meant).
 class GgufModel {
-public:
-    explicit GgufModel(const std::vector<std::string>& paths) {
+    enum class Use { Full, NativePreflight, NativeWeights };
+    GgufModel(const std::vector<std::string>& paths, Use use, const GgufSplitValidation* prior) {
         if (paths.empty()) throw std::runtime_error("GGUF: a model needs at least one shard");
         shards_.reserve(paths.size());
-        for (const auto& p : paths) shards_.push_back(std::make_unique<GgufFile>(p));
+        const auto mapping = use == Use::Full ? GgufFile::Mapping::Eager : GgufFile::Mapping::OnPayload;
+        bool matched = prior && paths.size() > 1 && prior->headers_.size() == paths.size();
+        for (const auto& p : paths) {
+            auto shard = std::make_unique<GgufFile>(p, mapping);
+            // Preserve --native error precedence: a known unsupported family wins over later shard errors.
+            if (use == Use::NativePreflight && shards_.empty()) {
+                const auto family = model_family(*shard);
+                if (family != ModelFamily::Unknown && !model_family_runs(family))
+                    throw std::runtime_error(model_family_not_supported(family));
+            }
+            if (matched) {
+                const auto& expected = prior->headers_[shards_.size()];
+                // Compare control blocks, not addresses that could be recycled after cache eviction.
+                matched = !expected.owner_before(shard->header_) && !shard->header_.owner_before(expected);
+            }
+            shards_.push_back(std::move(shard));
+        }
+        if (matched) {
+            reused_ = true;
+            return;
+        }
         validate_split();
         if (shards_.size() == 1) return; // already indexed by GgufFile
         size_t total_tensors = 0;
@@ -514,6 +567,23 @@ public:
                                              shards_[i]->path() + ")");
             }
     }
+public:
+    explicit GgufModel(const std::vector<std::string>& paths) : GgufModel(paths, Use::Full, nullptr) {}
+    static GgufModel native_preflight(const std::vector<std::string>& paths) {
+        return GgufModel(paths, Use::NativePreflight, nullptr);
+    }
+    static GgufModel native_weights(const std::vector<std::string>& paths, const GgufSplitValidation* prior) {
+        return GgufModel(paths, Use::NativeWeights, prior);
+    }
+    GgufSplitValidation validation() const {
+        GgufSplitValidation result;
+        if (shards_.size() > 1) {
+            result.headers_.reserve(shards_.size());
+            for (const auto& shard : shards_) result.headers_.push_back(shard->header_);
+        }
+        return result;
+    }
+    bool reused_split_validation() const { return reused_; }
     /// Opens every shard of the model that `any_shard` belongs to (throws when one is missing).
     static GgufModel open(const std::string& any_shard) { return GgufModel(gguf_split_paths(any_shard)); }
 
@@ -523,10 +593,15 @@ public:
     const GgufFile& meta() const { return *shards_[0]; }
     /// The tensor named `name` (its shard index in `*shard`), or nullptr.
     const TensorInfo* find(std::string_view name, size_t* shard = nullptr) const {
-        if (shards_.size() == 1) {
-            const TensorInfo* t = shards_[0]->find(name);
-            if (t && shard) *shard = 0;
-            return t;
+        if (shards_.size() == 1 || reused_) {
+            // The head/embedding each need just one name. Probe the existing per-shard indexes
+            // rather than rebuilding the entire cross-shard index for one lookup.
+            for (size_t i = 0; i < shards_.size(); ++i)
+                if (const auto* t = shards_[i]->find(name)) {
+                    if (shard) *shard = i;
+                    return t;
+                }
+            return nullptr;
         }
         const auto it = index_.find(name);
         if (it == index_.end()) return nullptr;
@@ -576,16 +651,11 @@ private:
                                      " tensors, but split.tensors.count is " + std::to_string(total->u));
     }
 
+    bool reused_ = false;
     std::vector<std::unique_ptr<GgufFile>> shards_;
     // Built from the ordered shard owners above; the views cannot outlive the owned (not mapped) names.
     std::unordered_map<std::string_view, std::pair<size_t, const TensorInfo*>> index_;
 };
-
-/// The family of the model whose metadata shard is `g` (Unknown when it has no or another architecture).
-inline ModelFamily model_family(const GgufFile& g) {
-    const MetaValue* arch = g.get("general.architecture");
-    return arch ? model_family_from_arch(arch->s) : ModelFamily::Unknown;
-}
 
 /// True when `t` is a GGUF integer scalar type (not string, array, float, or bool).
 inline bool meta_is_int_type(MetaType t) {

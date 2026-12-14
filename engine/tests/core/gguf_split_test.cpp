@@ -11,8 +11,10 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -242,6 +244,89 @@ int main(int argc, char** argv) {
             first_ok = g && m.in_bounds(*g, 2);
         } catch (...) {}
         check(truncated && first_ok, "a truncated shard: its last tensor is out of bounds, the others are not");
+    }
+    {
+        TempDir d;
+        const auto paths = write_model(d.path, [](int i, auto& kv, auto&, uint64_t&) {
+            if (i == 0) kv[0] = fixture::str("general.architecture", "qwen35moe");
+            if (i == 2) kv = fixture::split_keys(1, 4, 7);
+        });
+        std::string why;
+        try { (void) strata::GgufModel::native_preflight(paths); }
+        catch (const std::exception& e) { why = e.what(); }
+        check(why == strata::model_family_not_supported(strata::ModelFamily::Qwen35Moe) &&
+              error_of(paths).find("does not declare itself shard 3") != std::string::npos,
+              "only native preflight checks a recognised unsupported family before split consistency");
+    }
+    {
+        TempDir d;
+        const auto paths = write_model(d.path, same);
+        using strata::GgufModel;
+        const char* env = std::getenv("STRATA_GGUF_HEADER_CACHE");
+        const bool cache_on = !env || env[0] != '0';
+        // Cache eligibility excludes the file's timestamp tick and the following two seconds.
+        if (cache_on) std::this_thread::sleep_for(std::chrono::seconds(3));
+        const auto receipt = GgufModel::native_preflight(paths).validation();
+        {
+            const auto m = GgufModel::native_weights(paths, &receipt);
+            size_t s = 99;
+            const auto* t = m.find("token_embd.weight", &s);
+            check(m.reused_split_validation() == cache_on && t && s == 1 && m.in_bounds(*t, s) &&
+                  m.shard(s).tensor_data(*t)[11] == fixture::pattern(2, 11),
+                  "embedding load after preflight teardown: reuse only with cached headers, fresh payload");
+            s = 99;
+            check(!m.find("token_embd", &s) && s == 99 && m.find("output_norm.weight", &s) && s == 3,
+                  "receipt lookup preserves misses and the owning shard, including metadata-only shard 1");
+            check(!GgufModel::native_weights(paths, nullptr).reused_split_validation(),
+                  "an independent override is fully validated even if its headers are warm");
+        }
+        auto order = paths;
+        std::swap(order[1], order[2]);
+        auto refusal = [&](const auto& shards) {
+            try { (void) GgufModel::native_weights(shards, &receipt); }
+            catch (const std::exception& e) { return std::string(e.what()); }
+            return std::string();
+        };
+        const auto reordered = refusal(order);
+        check(!reordered.empty() && reordered == error_of(order), "ordered shard identities are mandatory");
+        auto alias = paths;
+        alias[2] = (d.path / "." / shard_name(3, 4)).string();
+        check(!GgufModel::native_weights(alias, &receipt).reused_split_validation(),
+              "a different path spelling for the same shard takes the ordinary validation path");
+        check(refusal(std::vector<std::string>{paths.front()}).find("opened as a whole") != std::string::npos,
+              "split receipt does not validate a subset");
+        TempDir replacement;
+        const auto fresh = write_model(replacement.path, [](int i, auto&, auto& ts, uint64_t&) {
+            if (i == 1) ts[0].seed = 42;
+            if (i == 3) ts[0].name = "token_embd.weight";
+        });
+#ifndef _WIN32
+        {
+            const auto open_before_rename = GgufModel::native_weights(paths, &receipt);
+            fs::rename(fresh[1], paths[1]);
+            size_t s = 99;
+            const auto* t = open_before_rename.find("output.weight", &s);
+            check(t && s == 1 && open_before_rename.shard(s).tensor_data(*t)[23] == fixture::pattern(1, 23),
+                  "deferred mapping uses its opened descriptor even after the path was replaced");
+        }
+#else
+        fs::remove(paths[1]);
+        fs::rename(fresh[1], paths[1]);
+#endif
+        {
+            const auto m = GgufModel::native_weights(paths, &receipt);
+            size_t s = 99;
+            const auto* t = m.find("output.weight", &s);
+            check(!m.reused_split_validation() && t && s == 1 && m.shard(s).tensor_data(*t)[23] == fixture::pattern(42, 23),
+                  "same-size shard replacement: full validation; head reads the replacement payload");
+        }
+        const auto current = GgufModel::native_preflight(paths).validation();
+        fs::remove(paths[3]);
+        fs::rename(fresh[3], paths[3]);
+        std::string why;
+        try { (void) GgufModel::native_weights(paths, &current); }
+        catch (const std::exception& e) { why = e.what(); }
+        check(why.find("in two shards") != std::string::npos, "an unrelated shard cannot introduce a duplicate");
     }
     std::printf(g_fail ? "gguf_split_test: %d FAILED\n" : "gguf_split_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;

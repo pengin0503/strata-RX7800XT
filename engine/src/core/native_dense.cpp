@@ -1,4 +1,5 @@
 #include "strata/core/native_dense.hpp"
+#include "strata/core/on_device.hpp"
 #include "strata/core/qwen4_27b_dense_planner.hpp"
 #include "strata/core/run_manifest.hpp"
 #include "strata/core/weights.hpp"
@@ -194,7 +195,7 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
                                std::set<std::string>& out, std::string& err) {
     try {
         for (const auto& path : shards) {
-            strata::GgufFile gguf(path);
+            const strata::GgufFile gguf(path, strata::GgufFile::Mapping::OnPayload);
             for (const auto& tensor : gguf.tensors())
                 if (eligible(tensor, include_ple_key) && strata::kernels::native_mmvq_supported(tensor.type) &&
                     tensor.shape.size() == 2)
@@ -226,7 +227,7 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
             return l < 0 || (l >= lb && l < le);
         };
         for (const auto& path : shards) {
-            strata::GgufFile gguf(path);
+            const strata::GgufFile gguf(path, strata::GgufFile::Mapping::OnPayload);
             for (const auto& tensor : gguf.tensors()) {
                 if (hc_q8 && hc_q8_name(tensor.name) && tensor.shape.size() == 2) {
                     const bool f32_inject = hc_q8_inject && tensor.type == 0 && tensor.name.ends_with("_inject.weight");

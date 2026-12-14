@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""Matched Swift long reasoning/continuation with independent JA and code controls.
+
+Run once per contrast. See docs/SWIFT_LONG_AB.md. This is a timing screen,
+never an adoption verdict. Only the standard native --spec 3 + suffix path.
+"""
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+import statistics
+import struct
+import subprocess
+import sys
+import tempfile
+
+if __package__:
+    from . import bench_swift_q4lite as bench
+else:
+    import bench_swift_q4lite as bench
+
+require = bench.require
+BIN = 1024
+LONG = 32768
+# Qwen4 IDs in terminal/tools/qwen4_intake.py and engine/src/program/generate_cli.hpp.
+EOS = {248044, 248046}
+THINK = (248045, 74455, 198, 248068)  # <|im_start|>assistant\n<think>
+# Only contrasts that can run on both short and long prompts with common
+# inputs. No privileged wrappers, width changes or streamed-only experiments.
+ARMS = sorted(k for k, (flag, *_) in bench.ARMS.items()
+              if flag and k not in bench.STREAMED_KV_ARMS | {"ple-copy", "lt-warm", "nibble-layer"})
+
+
+def check_ids(ids, count, thinking, reference):
+    require(len(ids) == count and EOS.isdisjoint(ids), "short output or EOS: choose a longer task")
+    if thinking:
+        require({248045, 248068, 248069}.isdisjoint(ids),
+                "assistant left or restarted thinking before the full budget")
+    if reference is not None:
+        n = min(count, len(reference))
+        require(ids[:n] == reference[:n], "output differs across budgets or tracing modes")
+
+
+def check_times(metrics):
+    # Wall time encloses both disjoint engine intervals. TTFT overlaps the
+    # first decode round, so check it separately. Each printed ms rounds to 0.1.
+    wall = metrics["process_seconds"] * 1000
+    ttft, prefill, decode = (metrics[k] for k in ("ttft_ms", "prefill_ms", "decode_ms"))
+    require(0 < prefill <= ttft <= wall + 0.05 and 0 < decode and prefill + decode <= wall + 0.1,
+            "inconsistent engine and process timings")
+
+
+def paired(runs, metric):
+    """B/A per adjacent pair, not the ratio of two separately sorted medians."""
+    require(len(runs) >= 6 and len(runs) % 2 == 0, "incomplete paired timing")
+    values = {"A": [], "B": [], "paired_B_over_A": []}
+    for i in range(0, len(runs), 2):
+        order = "AB" if i % 4 == 0 else "BA"
+        for side, run in zip(order, runs[i:i + 2]):
+            require(run["side"] == side, "wrong pair order")
+            v = metric(run)
+            require(type(v) in (int, float) and math.isfinite(v) and v > 0, "invalid timing")
+            values[side].append(v)
+        values["paired_B_over_A"].append(values["B"][-1] / values["A"][-1])
+    return {k: dict(raw=v, median=statistics.median(v), min=min(v), max=max(v)) for k, v in values.items()}
+
+
+def trace_summary(runs, count):
+    # decode_bins already checks every window, timing and speculative total
+    # against stdout. There is no timestamp at an intra-round boundary.
+    for run in runs:
+        bins = run["decode_bins"]
+        require(len(bins) == count // BIN and bins[0]["first_token"] == 2
+                and bins[-1]["last_token"] == count and sum(b["tokens"] for b in bins) == count - 1,
+                "incomplete 1K bins")
+    summary = []
+    for i in range(count // BIN):
+        row = {"target_end": (i + 1) * BIN,
+               "tok_s": paired(runs, lambda r: r["decode_bins"][i]["tok_s"])}
+        for side in "AB":
+            row[side] = {k: [r["decode_bins"][i][k] for r in runs if r["side"] == side]
+                         for k in ("first_token", "last_token", "tokens", "rounds", "round_ms")}
+        summary.append(row)
+    return {
+        "bins": summary,
+        "post_first_round_tok_s": paired(runs, lambda r: (count - 1) * 1000 /
+                                         sum(b["round_ms"] for b in r["decode_bins"])),
+        "last_over_first_bin": paired(runs, lambda r: r["decode_bins"][-1]["tok_s"] /
+                                       r["decode_bins"][0]["tok_s"]),
+    }
+
+
+def prepare(a, cache):
+    require(40960 <= a.max_context <= 1048576, "need --max-context >= 40960 for 32K + 8K")
+    require(a.repeats >= 3, "need at least three timed pairs")
+    # "strata" as argv[0] would search PATH, not necessarily launch the
+    # executable whose bytes were validated in this working directory.
+    a.binary = a.binary.absolute()
+    paths = {"ja": a.ja, "code": a.code, "long": a.long}
+    stamps, vocab, draft, digests = bench.validate_assets(a, paths.values(), a.arm, hash_cache=cache)
+    require(vocab == 248320 and draft == 95324, "expected Swift Qwen4 and 95,324 draft IDs")
+    prompts = {k: bench.read_prompt(p, vocab, 8192 if k == "long" else 256, a.max_context)
+               for k, p in paths.items()}
+    require(len(prompts["ja"]) <= 2048 and len(prompts["code"]) <= 2048 and prompts["ja"] != prompts["code"],
+            "JA and code need distinct 2..2048-token inputs")
+    ids = prompts["long"]
+    require(len(ids) == LONG, "long input must be exactly 32768 IDs; no truncation or padding")
+    if a.workload == "thinking":
+        require(tuple(ids[-4:]) == THINK or tuple(ids[-5:]) == THINK + (198,),
+                "thinking needs a final Qwen4 assistant turn opening <think>")
+    vram = bench.detect_vram() if a.vram_profile == "auto" else {
+        "cap_mib": bench.DISPLAY_CAP_MIB, "reason": "display default"}
+    plan = []
+    cases = []
+    for role, count, step in (("ja", 256, 0), ("code", 256, 0),
+                              ("long", 2048, 0), ("long", 2048, BIN),
+                              ("long", 8192, 0), ("long", 8192, BIN)):
+        key = f"long_{count}" if role == "long" else role
+        name = key + ("_trace" if step else "")
+        case = argparse.Namespace(**vars(a))
+        case.tokens, case.out = paths[role], a.out / name
+        case.max_new, case.decode_bin_tokens = count, step
+        case.stop_eos, case.kv_resident = True, 0
+        case.lt_tuning = case.candidate_profile = case.nibble_layer = case.compute_card = None
+        cases.append((key, case))
+        plan.append(dict(name=name, prompt_tokens=len(prompts[role]), max_new=count,
+                         decode_bin_tokens=step, commands={s: bench.command(case, s) for s in "AB"}))
+    return stamps, cases, {
+        "status": "dry-run" if a.dry_run else "incomplete", "adoption": False,
+        "binary_sha256": bench.input_hash(a.binary, stamps[a.binary], cache),
+        "native_sha256": digests[a.native],
+        "arm": a.arm, "workload": a.workload, "repeats": a.repeats, "plan": plan,
+        "vram": vram, "env": dict(zip("AB", bench.arm_env(a.arm, vram["cap_mib"]))),
+        "quality_scope": "8 generated positions only; full greedy IDs checked separately, no corpus KLD or Needle",
+        "cases": {},
+    }
+
+
+def screen(cases):
+    # Zero tolerance by design. A median observation is not statistical
+    # significance. Never average a short regression away with long wins.
+    require(set(cases) == {"ja", "code", "long_2048", "long_8192"}
+            and all("trace" in cases[k] for k in ("long_2048", "long_8192")),
+            "incomplete suite: need both controls and traced/untraced long pairs")
+    regressions = []
+    trace_slowdowns = []
+    for key, case in cases.items():
+        for metric in ("prefill_ms", "ttft_ms", "decode_ms", "process_seconds"):
+            if case["untraced"][metric]["paired_B_over_A"]["median"] > 1:
+                regressions.append(f"{key}.{metric}")
+        if "trace" in case:
+            for row in case["trace"]["bins"]:
+                if row["tok_s"]["paired_B_over_A"]["median"] < 1:
+                    trace_slowdowns.append(f"{key}@{row['target_end']}")
+    return dict(untraced_regressions=regressions, trace_slowdowns=trace_slowdowns,
+                rule="paired medians; zero tolerance, not statistical significance; traces diagnostic only")
+
+
+def run(a):
+    cache = {}
+    stamps, cases, result = prepare(a, cache)
+
+    def unchanged():
+        for path, stamp in stamps.items():
+            require(bench.input_stamp(path) == stamp, f"input changed during suite: {path}")
+
+    unchanged()
+    if a.dry_run:
+        return result
+    a.out.mkdir(parents=True, exist_ok=False)
+    reference = None
+    for (key, case), planned in zip(cases, result["plan"], strict=True):
+        unchanged()
+        long = case.tokens == a.long
+
+        def check_run(ids, diagnostic, metrics):
+            pack = bench.counter(diagnostic, r"strata generate: native pack: (.*) experts \(largest blob ")
+            ple = bench.counter(diagnostic, r"strata generate: PLE on, table [1-9]\d* rows of (.+)$")
+            require(pack == str(a.pack) and ple == str(a.ple), "wrong runtime native pack or PLE table")
+            require(metrics["zero_ssd_pass"], "missing or failed swap / spill evidence")
+            check_times(metrics)
+            count = 8 if metrics["label"].startswith("quality-") else case.max_new
+            check_ids(ids, count, long and a.workload == "thinking", reference if long else None)
+
+        # Private Linux tmpfs; never persist synchronized multi-MiB LOGS.
+        with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="swift-long-") as tmp:
+            report, ids = bench.run(case, hash_cache=cache, dump_dir=Path(tmp), check_run=check_run)
+        unchanged()
+        require(report["status"] == "measured; not a promotion gate"
+                and report["vram"] == result["vram"] and report["env"] == result["env"]
+                and report["commands"] == planned["commands"], "incomplete or changed comparison")
+        require(report["gates"]["zero_ssd"]["pass"] is True, "missing or failed swap / spill evidence")
+        require(len(report["quality_kl"]) == 8 and report["gates"]["kld"]["pass"] is True,
+                "missing eight-token quality evidence")
+        runs = report["runs"]
+        require(len(runs) == 2 * a.repeats, "missing timed pairs")
+        if long:
+            reference = ids
+        if case.decode_bin_tokens:
+            result["cases"][key]["trace"] = trace_summary(runs, case.max_new)
+        else:
+            result["cases"][key] = {
+                "output_sha256_le_i32": hashlib.sha256(struct.pack(f"<{len(ids)}i", *ids)).hexdigest(),
+                "untraced": {m: paired(runs, lambda r: r[m]) for m in
+                             ("prefill_ms", "prefill", "ttft_ms", "decode_ms", "decode", "process_seconds")},
+            }
+    result["screen"] = screen(result["cases"])
+    result["status"] = "measured; timing screen only"
+    # No partially written suite verdict if interrupted.
+    tmp = a.out / ".suite.tmp"
+    tmp.write_text(json.dumps(result, allow_nan=False) + "\n", encoding="utf-8")
+    tmp.replace(a.out / "suite.json")
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    for arg in ("binary", "pack", "native", "ple", "profile", "mtp", "vocab", "ja", "code", "long", "out"):
+        parser.add_argument("--" + arg, type=Path, required=True)
+    parser.add_argument("--arm", choices=ARMS, required=True)
+    parser.add_argument("--max-context", type=int, default=40960)
+    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--vram-profile", choices=("display", "auto"), default="display")
+    parser.add_argument("--workload", choices=("thinking", "generation"), default="thinking")
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        result = run(args)
+        print(json.dumps(result if args.dry_run else result["screen"], indent=2, allow_nan=False))
+    except (OSError, ValueError, KeyError, IndexError, TypeError, OverflowError, EOFError,
+            struct.error, subprocess.TimeoutExpired) as exc:
+        print(f"Swift long suite blocked: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -162,7 +162,7 @@ void NativeHead::unload() {
 }
 
 bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err,
-                      int peer_device) {
+                      int peer_device, const GgufSplitValidation* prior) {
     if (loaded()) { err = "native head is already loaded"; return false; }
     if (n_in <= 0 || n_out <= 0 || n_in > INT_MAX || n_out > INT_MAX || n_in % 256) {
         err = "native head requires positive int32 dimensions and whole 256-value rows";
@@ -170,7 +170,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
     }
     try {
         // The architecture is the metadata shard's; output.weight comes from whichever shard holds it.
-        const strata::GgufModel model(shards);
+        const auto model = strata::GgufModel::native_weights(shards, prior);
         err = strata::check_engine_architecture(model.meta());
         if (!err.empty()) return false;
         size_t at = 0;
@@ -187,6 +187,8 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             err = "native head: truncated output.weight payload";
             return false;
         }
+        // On a header hit the mapping can be deferred. Resolve it before any device allocation.
+        const auto* raw = gguf.tensor_data(*tensor);
         void* weights = nullptr;
         void* scratch = nullptr;
         void* scratch_il = nullptr;
@@ -247,7 +249,6 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                         if (ok1) ok1 = cudaMemset(peer_arg_scratch_, 0, strata::kernels::argmax_rows_scratch_bytes(max_st)) == cudaSuccess;
                     }
                     if (ok0 && ok1) {
-                        const auto* raw = static_cast<const uint8_t*>(gguf.tensor_data(*tensor));
                         strata::platform::advise_willneed(raw, bytes);
                         ok0 = cudaMemcpy(weights_, raw, bytes0, cudaMemcpyHostToDevice) == cudaSuccess;
                         if (ok0) {
@@ -289,8 +290,8 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             void* dp = nullptr;
             if (cudaHostAlloc(&hp, bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
                 cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess) {
-                strata::platform::advise_willneed(gguf.tensor_data(*tensor), bytes);
-                std::memcpy(hp, gguf.tensor_data(*tensor), bytes);
+                strata::platform::advise_willneed(raw, bytes);
+                std::memcpy(hp, raw, bytes);
                 host = hp;
                 weights = dp;
                 status = cudaSuccess;
@@ -310,9 +311,9 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             }
         }
         if (status == cudaSuccess && host == nullptr) {
-            strata::platform::advise_willneed(gguf.tensor_data(*tensor), bytes);
+            strata::platform::advise_willneed(raw, bytes);
             UploadStream up;
-            status = cudaMemcpyAsync(weights, gguf.tensor_data(*tensor), bytes, cudaMemcpyHostToDevice, up.s);
+            status = cudaMemcpyAsync(weights, raw, bytes, cudaMemcpyHostToDevice, up.s);
             if (status == cudaSuccess) status = up.sync();
         }
         if (status != cudaSuccess) {
@@ -659,9 +660,10 @@ NativeEmbed::~NativeEmbed() {
     else if (dev_) cudaFree(const_cast<void*>(dev_));   // the VRAM fallback below
 }
 
-bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, std::string& err) {
+bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, std::string& err,
+                       const GgufSplitValidation* prior) {
     try {
-        const strata::GgufModel model(shards);
+        const auto model = strata::GgufModel::native_weights(shards, prior);
         // --embd-gguf's one-tensor file (tools/embd_bf16_pack.py) says "strata-embd": only its tensor is checked
         const strata::MetaValue* arch = model.meta().get("general.architecture");
         err = arch != nullptr && arch->s == "strata-embd" ? std::string() : strata::check_engine_architecture(model.meta());
@@ -684,11 +686,12 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
             bytes_ = 0;
             return false;
         }
-        strata::platform::advise_willneed(gguf.tensor_data(*t), bytes_);   // copied out of the mapping below
+        const auto* raw = gguf.tensor_data(*t);
+        strata::platform::advise_willneed(raw, bytes_);   // copied out of the mapping below
         auto upload_vram = [&](void*& out_dev) -> bool {
             if (cudaMalloc(&out_dev, bytes_) != cudaSuccess) return false;
             UploadStream up;
-            if (cudaMemcpyAsync(out_dev, gguf.tensor_data(*t), bytes_, cudaMemcpyHostToDevice, up.s) == cudaSuccess &&
+            if (cudaMemcpyAsync(out_dev, raw, bytes_, cudaMemcpyHostToDevice, up.s) == cudaSuccess &&
                 up.sync() == cudaSuccess) {
                 return true;
             }
@@ -731,7 +734,7 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
                          (unsigned long long) (bytes_ >> 20));
             dev_ = d;
         } else {
-            std::memcpy(host_, gguf.tensor_data(*t), bytes_);
+            std::memcpy(host_, raw, bytes_);
             void* d = nullptr;
 #if defined(STRATA_USE_HIP)
             // #325: the Windows HIP stack can refuse the device alias of a mapped allocation; fall back cleanly to VRAM.

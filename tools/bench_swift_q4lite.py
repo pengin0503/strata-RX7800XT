@@ -216,7 +216,20 @@ def input_stamp(path):
     return info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino, info.st_ctime_ns
 
 
-def validate_assets(a, prompts, arm=None, candidate=None):
+def input_hash(path, stamp, cache):
+    """Reuse only within one in-process suite with a pinned file identity."""
+    if cache is not None and path in cache:
+        original, digest = cache[path]
+        require(stamp == original == input_stamp(path), f"input changed during suite: {path}")
+        return digest
+    digest = sha(path)
+    if cache is not None:
+        require(input_stamp(path) == stamp, f"input changed while hashing: {path}")
+        cache[path] = stamp, digest
+    return digest
+
+
+def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None):
     pack, mtp = a.pack, a.mtp
     files = [a.binary, a.native, a.ple, a.profile, *prompts, a.vocab,
              *(pack / f for f in ("index.txt", "dense.bin", "native_experts.txt",
@@ -315,7 +328,7 @@ def validate_assets(a, prompts, arm=None, candidate=None):
         pack / "experts.bin": metadata["experts_sha256"],
     }
     for path, expected in digests.items():
-        require(sha(path) == expected, f"stale or mismatched iq_pack digest: {path}")
+        require(input_hash(path, stamps[path], hash_cache) == expected, f"stale or mismatched iq_pack digest: {path}")
     require(all(input_stamp(path) == stamp for path, stamp in stamps.items()), "input changed during preflight")
     return stamps, vocab, len(ids), digests
 
@@ -350,7 +363,7 @@ def kv_evidence(text, arm, side, resident, context, prompt_tokens):
     return {"resident": rounded, "context": context, "cold_bytes_per_layer": saved}
 
 
-def validate(a):
+def validate(a, *, hash_cache=None):
     require((a.arm == "lt-warm") == bool(a.lt_tuning), "--lt-tuning is required only for --arm lt-warm")
     require((a.arm == "compute-profile") == bool(a.compute_card),
             "--compute-card is required only for --arm compute-profile")
@@ -367,7 +380,8 @@ def validate(a):
     if needle_passed is not None:
         require(needle_total > 0 and 0 <= needle_passed <= needle_total,
                 "invalid --needle-passed / --needle-total counts")
-    stamps, vocab, draft, digests = validate_assets(a, [a.tokens], a.arm, a.candidate_profile)
+    stamps, vocab, draft, digests = validate_assets(
+        a, [a.tokens], a.arm, a.candidate_profile, hash_cache=hash_cache)
     require(4096 <= a.max_context <= 1048576, "context must be between 4096 and 1048576 cells")
     require(a.kv_resident == 0 or 4096 <= a.kv_resident < a.max_context, "invalid streamed KV window")
     prompt = read_prompt(a.tokens, vocab, a.max_new, a.max_context)
@@ -405,6 +419,8 @@ def command(a, side):
         # subprocess.run(timeout=...) would SIGKILL the restoration trap.
         return ["bash", str(COMPUTE_WRAPPER), "--gpu-profile-only", "--card", a.compute_card, "--",
                 "timeout", "--signal=TERM", "--kill-after=10s", "1800s", *cmd]
+    if getattr(a, "stop_eos", False):
+        cmd.insert(-2, "--stop-eos")  # keep --max-new COUNT last for the quality launch
     return cmd
 
 
@@ -534,7 +550,7 @@ def spec_totals(text, count):
     return dict(rounds=rounds, width=width, accepted=accepted, drafts=drafts)
 
 
-def decode_bins(path, text, count, step, decode_ms):
+def decode_bins(path, text, count, step, decode_ms, *, context_left=None):
     """Single-run native STRATA_SPEC_TRACE, not --serve. Keep each round's full cost
     and emitted burst together, reporting actual 1-based boundaries instead of
     interpolating across them. Token 1 belongs to TTFT and has no trace record.
@@ -553,6 +569,10 @@ def decode_bins(path, text, count, step, decode_ms):
             require(math.isfinite(duration) and duration > 0 and
                     len(probs) == width - 1 and all(0 <= float(p) <= 1 for p in probs),
                     "invalid trace timing/probability")
+            # p = prompt_tokens - 1 + emitted. The last burst can exceed
+            # --max-new but the entire verification window must fit.
+            require(context_left is None or emitted - 1 + t <= context_left,
+                    "trace window exceeds available context")
             rounds += 1
             accepted += a
             drafts += t - 1
@@ -624,8 +644,9 @@ def quality_kl(x, y, exact):
     return compute_row_kl(x, y)
 
 
-def run(a):
-    stamps, prompt, vocab, draft, digests = validate(a)
+def run(a, *, hash_cache=None, dump_dir=None, check_run=None):
+    """Return the report and verified output IDs. Suite-only scratch is caller-owned."""
+    stamps, prompt, vocab, draft, digests = validate(a, hash_cache=hash_cache)
     vram = detect_vram() if a.vram_profile == "auto" else {"cap_mib": DISPLAY_CAP_MIB, "reason": "display default"}
     require(vram["cap_mib"] in VALID_CAP_MIBS, f"invalid detected VRAM cap: {vram['cap_mib']}")
     headless = vram["cap_mib"] == HEADLESS_CAP_MIB
@@ -635,7 +656,7 @@ def run(a):
         "decode_bin_tokens": a.decode_bin_tokens,
         "draft_tokens": draft, "prompt_tokens": len(prompt), "target_vocab": vocab,
         "inputs": {str(f): {"bytes": n, "mtime_ns": m, "sha256": digests.get(f)
-                           or (sha(f) if f == a.binary or n < 128 << 20 else None)}
+                           or (input_hash(f, stamps[f], hash_cache) if f == a.binary or n < 128 << 20 else None)}
                    for f, (n, m, *_) in stamps.items()},
         "commands": {side: command(a, side) for side in "AB"},
         "env": dict(zip("AB", arm_env(a.arm, vram["cap_mib"]))), "runs": [], "kl_limit": LIMIT,
@@ -652,8 +673,7 @@ def run(a):
     if a.nibble_layer is not None:
         report["env"]["B"]["STRATA_HIP_NIBBLE_LAYER"] = str(a.nibble_layer)
     if a.dry_run:
-        print(json.dumps(report, indent=2))
-        return
+        return report, []
 
     power = compute_profile_plan(a.compute_card) if a.compute_card else None
     if power:
@@ -751,16 +771,17 @@ def run(a):
         if a.arm in STREAMED_KV_ARMS:
             metrics["kv"] = kv_evidence(diagnostic, a.arm, side, a.kv_resident, a.max_context, len(prompt))
         if trace:
-            metrics["decode_bins"] = decode_bins(trace, output, count, a.decode_bin_tokens, metrics["decode_ms"])
+            metrics["decode_bins"] = decode_bins(
+                trace, output, count, a.decode_bin_tokens, metrics["decode_ms"],
+                context_left=a.max_context - len(prompt))
+        # Process wall time includes init and shutdown, unlike engine TTFT.
+        require(math.isfinite(elapsed) and elapsed > 0, "invalid process elapsed seconds")
+        metrics["process_seconds"] = elapsed
         if a.arm == "lt-warm":
-            # Pre-resolving descriptors shifts some work into init. Report
-            # process wall time as well as the engine's timed token rates.
-            require(math.isfinite(elapsed) and elapsed > 0, "invalid process elapsed seconds")
-            metrics["process_seconds"] = elapsed
             keys = lt_launches(diagnostic, side)
             require(report.setdefault("lt_keys", keys) == keys, "Swift hipBLASLt shapes or solutions changed")
         require(min(ids) >= 0 and max(ids) < vocab, "out-of-range output ID")
-        return ids, dict(
+        result = dict(
             metrics,
             side=side,
             label=label,
@@ -772,6 +793,9 @@ def run(a):
             zero_ssd_pass=(metrics["expert_prefill_file_bytes"] == 0 and before[:2] == after[:2]
                            and swap_used_before == swap_used_after == 0),
         )
+        if check_run:
+            check_run(ids, diagnostic, result)
+        return ids, result
 
     save()
     # Separate warm-up/quality pair: the dump synchronises and changes the head
@@ -780,7 +804,7 @@ def run(a):
     rows = []
     quality_runs = []
     for side in "AB":
-        dump = a.out / (side + ".logs.bin")
+        dump = (dump_dir or a.out) / (side + ".logs.bin")
         ids, q_metrics = launch("quality-" + side, side, n, dump)
         quality_runs.append(q_metrics)
         if side == "A":
@@ -789,6 +813,10 @@ def run(a):
         rows.append(committed(dump, len(prompt) - 1, n, vocab, q_metrics["speculation"]))
     report["quality_runs"] = quality_runs
     report["quality_kl"] = [quality_kl(x, y, a.arm == "lt-warm") for x, y in zip(*rows, strict=True)]
+    if dump_dir is not None:
+        # Reclaim suite tmpfs pages before the measured runs.
+        for side in "AB":
+            (dump_dir / (side + ".logs.bin")).unlink()
     require(len(report["quality_kl"]) == n, "incomplete verify prefix")
     save()
     max_kl = check_kld_gate(report["quality_kl"], LIMIT)
@@ -828,7 +856,7 @@ def run(a):
                     "median": statistics.median(values), "min": min(values), "max": max(values)}
     report["status"] = "measured; not a promotion gate"
     save()
-    print(json.dumps(report["summary"], indent=2))
+    return report, expected
 
 
 def main(argv=None):
@@ -853,7 +881,9 @@ def main(argv=None):
     parser.add_argument("--needle-total", type=int, help="optional Needle gate total count (requires --needle-passed)")
     parser.add_argument("--dry-run", action="store_true")
     try:
-        run(parser.parse_args(argv))
+        args = parser.parse_args(argv)
+        report, _ = run(args)
+        print(json.dumps(report if args.dry_run else report["summary"], indent=2))
     except (OSError, ValueError, KeyError, IndexError, TypeError, EOFError,
             struct.error, subprocess.TimeoutExpired) as exc:
         print(f"Swift A/B stopped: {exc}", file=sys.stderr)

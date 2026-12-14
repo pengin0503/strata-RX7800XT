@@ -3143,7 +3143,7 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--native") != 0 && std::strcmp(argv[i], "--model") != 0) continue;
         bool qwen35 = false;
         try {
-            const strata::GgufFile meta(strata::gguf_split_paths(argv[i + 1]).front());
+            const strata::GgufFile meta(strata::gguf_split_paths(argv[i + 1]).front(), strata::GgufFile::Mapping::OnPayload);
             qwen35 = strata::model_family(meta) == strata::ModelFamily::Qwen35Moe;
         } catch (const std::exception&) {
             // not readable here: the normal path below reports it
@@ -4522,25 +4522,17 @@ int main(int argc, char** argv) {
         if (n > 0 && n < o.adapt_every && wr > 0) { o.adapt_warm_every = n; o.adapt_warm_rounds = wr; }
     }
     strata::core::layer_set_shared_early(!o.shared_late);
+    strata::GgufSplitValidation native_validation;   // weak identities only; never retains the mapped weights
     if (!o.native_preset.empty()) {
         try {
             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native).  A missing shard is an error
             // here: it used to be skipped, leaving a model with some tensors absent and a later error, or none.
             o.native_shards = strata::gguf_split_paths(o.native_preset);
-            // a model family Strata recognises but has no engine path for yet (Qwen3.6-35B-A3B) is refused here,
-            // with a message that says so, before anything else about the file is judged
-            {
-                const strata::GgufFile meta(o.native_shards.front());
-                const std::string why = strata::model_family_not_supported(strata::model_family(meta));
-                if (strata::model_family(meta) != strata::ModelFamily::Unknown && !why.empty()) {
-                    std::fprintf(stderr, "strata generate: --native %s: %s\n", o.native_preset.c_str(), why.c_str());
-                    return 2;
-                }
-            }
             // --ple-gguf defaults to the shard that holds the PLE table, found by name: shard 2 of the ISTA files
             // and of Unsloth's UD-Q4_K_XL, shard 1 of Swift's
             {
-                const strata::GgufModel model(o.native_shards);
+                const auto model = strata::GgufModel::native_preflight(o.native_shards);
+                native_validation = model.validation();
                 if (o.ple_gguf.empty() && !o.no_ple) {
                     size_t at = 0;
                     if (model.find("per_layer_token_embd.weight", &at) != nullptr) o.ple_gguf = o.native_shards[at];
@@ -4580,12 +4572,6 @@ int main(int argc, char** argv) {
             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native), then the PLE shard: a split
             // may put any layer in any shard (Swift's GGUFs: layers 13-47 in shard 2, the PLE table in shard 1)
             o.native_dense_gguf = o.native_shards;
-            // a PLE-only table holds no projections (strata::kernels::ple_gguf_table_only says which files are one)
-            bool ple_only = false;
-            try {
-                strata::GgufFile pg(o.ple_gguf);
-                ple_only = strata::kernels::ple_gguf_table_only(pg);
-            } catch (const std::exception&) {}
             // The PLE shard is often kept on another disk, so --ple-gguf can name the same file that the split
             // discovery found beside --native, through a different path (a symlink, a bind mount, a second mount
             // point). Compare file identity, not the path string: admitting one split.no twice makes NativeDense
@@ -4599,8 +4585,15 @@ int main(int argc, char** argv) {
             };
             const bool ple_present = std::any_of(o.native_dense_gguf.begin(), o.native_dense_gguf.end(),
                                                  [&](const std::string& s) { return same_shard(s, o.ple_gguf); });
-            if (!ple_only && !ple_present)
-                o.native_dense_gguf.push_back(o.ple_gguf);
+            if (!ple_present) {
+                // Only a distinct sidecar can add projections; don't reopen an existing model shard.
+                bool ple_only = false;
+                try {
+                    const strata::GgufFile pg(o.ple_gguf, strata::GgufFile::Mapping::OnPayload);
+                    ple_only = strata::kernels::ple_gguf_table_only(pg);
+                } catch (const std::exception&) {}
+                if (!ple_only) o.native_dense_gguf.push_back(o.ple_gguf);
+            }
         }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         // CUDA, a file that carries the hyper-connection projections as Q8_0 (Unsloth's UD-* files): the Q8_0 read is on by default (owner yes
@@ -4722,10 +4715,11 @@ int main(int argc, char** argv) {
                              "session, which a layer split does not have; run them without --layer-split\n");
         return 2;
     }
+    const auto* head_validation = !o.native_preset.empty() && o.native_head_gguf == o.native_preset
+                                      ? &native_validation : nullptr;
     if (!o.native_head_gguf.empty()) {
         try {
-            o.native_head_shards = o.native_head_gguf == o.native_preset ? o.native_shards
-                                                                         : strata::gguf_split_paths(o.native_head_gguf);
+            o.native_head_shards = head_validation ? o.native_shards : strata::gguf_split_paths(o.native_head_gguf);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "strata generate: --native-head-gguf %s: %s\n", o.native_head_gguf.c_str(), e.what());
             return 2;
@@ -5070,7 +5064,7 @@ int main(int argc, char** argv) {
             // against the shapes this engine's kernels are built for.  The expert count and top-k are run-time
             // sizes: a pruned variant (GSQ-RCO Coder) ships fewer experts than the canonical 512x10.
             try {
-                strata::GgufFile model_gguf(o.native_shards.front());   // the metadata shard
+                const strata::GgufFile model_gguf(o.native_shards.front(), strata::GgufFile::Mapping::OnPayload);
                 std::string gerr;
                 if (!strata::core::geometry_from_gguf(model_gguf, g, K, gerr)) {
                     std::fprintf(stderr, "strata generate: %s\n", gerr.c_str());
@@ -5203,8 +5197,10 @@ int main(int argc, char** argv) {
             return 2;
         }
         const auto embed_t0 = std::chrono::steady_clock::now();
-        if (!native_embed.load(o.embd_gguf.empty() ? o.native_shards : std::vector<std::string>{o.embd_gguf}, g.n_embd,
-                               g.n_vocab, err)) {
+        const bool embed_ok = o.embd_gguf.empty()
+            ? native_embed.load(o.native_shards, g.n_embd, g.n_vocab, err, &native_validation)
+            : native_embed.load({o.embd_gguf}, g.n_embd, g.n_vocab, err);
+        if (!embed_ok) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -7273,7 +7269,8 @@ int main(int argc, char** argv) {
         const bool last = i + 1 == stages.size();
         const strata::core::WeightRef* wo_s = st.wt.find("output.weight");
         if (wo_s == nullptr ||
-            (last && !o.native_head_gguf.empty() && !st.head.load(o.native_head_shards, g.n_embd, wo_s->ne1, err))) {
+            (last && !o.native_head_gguf.empty() &&
+             !st.head.load(o.native_head_shards, g.n_embd, wo_s->ne1, err, -1, head_validation))) {
             std::fprintf(stderr, "strata generate: layer split, CUDA%d head: %s%s\n", st.dev,
                          wo_s == nullptr ? "output.weight is missing" : err.c_str(),
                          wo_s == nullptr ? "" : vram_free_note().c_str());
@@ -7900,7 +7897,7 @@ int main(int argc, char** argv) {
     strata::core::NativeHead native_head;
     if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
-        if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device)) {
+        if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device, head_validation)) {
             std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str());
             return 1;
         }
@@ -18841,7 +18838,7 @@ int main(int argc, char** argv) {
                     (void) cudaGetLastError();
                     move_spacer = nullptr;
                 }
-                const bool head_ok = native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device);
+                const bool head_ok = native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device, head_validation);
                 if (move_spacer != nullptr) (void) cudaFree(move_spacer);
                 if (!head_ok) {
                     std::printf("ERR restoring the native output head failed: %s\n", err.c_str());

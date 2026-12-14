@@ -1,6 +1,7 @@
 // Split from native_mmvq.cu: Q8_1 quantization, Wave32 DPP reductions, and single-column MMVQ kernels.
 // RX 7800 XT (gfx1101, Wave32, ROCm 10.2 / HIP) exclusive.
 #pragma once
+#include <strata/core/hip_wave32_primitives.cuh>
 
 namespace {
 
@@ -36,15 +37,11 @@ inline bool mmvq_env_enabled(const char* v) {
 inline bool mmvq_env_flag(const char* name, bool default_val = false) {
     const char* v = std::getenv(name);
     if (!v || v[0] == '\0') return default_val;
-    if (mmvq_env_disabled(v)) return false;
     return mmvq_env_enabled(v);
 }
 
 inline bool mmvq_nt_weights_enabled(std::size_t weight_bytes) {
-    if (const char* v = std::getenv("STRATA_MMVQ_NT_WEIGHTS"); v != nullptr && v[0] != '\0') {
-        return !mmvq_env_disabled(v) && mmvq_env_enabled(v);
-    }
-    return weight_bytes >= kMmvqNtLargeWeightBytes;
+    return mmvq_env_flag("STRATA_MMVQ_NT_WEIGHTS", weight_bytes >= kMmvqNtLargeWeightBytes);
 }
 
 struct Q5KBlock {
@@ -135,41 +132,16 @@ static_assert(sizeof(IQ4NLBlock) == 18 && alignof(IQ4NLBlock) == 2 && offsetof(I
 
 template <int O>
 __device__ __forceinline__ float mmvq_shfl_xor_f32(float v) {
-#if STRATA_MMVQ_DPP_W32
-    const int x = __float_as_int(v);
-    if constexpr (O == 16) {
-        return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    } else {
-        static_assert(O == 1 || O == 2 || O == 4 || O == 8, "invalid gfx1101 DPP row_xmask");
-        return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xf, 0xf, false));
-    }
-#else
-    return __shfl_xor_sync(0xffffffffu, v, O, WARP);
-#endif
+    return strata::core::wave32_shfl_xor_f32<O>(v);
 }
 
 template <int O>
 __device__ __forceinline__ unsigned int mmvq_shfl_xor_u32(unsigned int v) {
-#if STRATA_MMVQ_DPP_W32
-    const int x = static_cast<int>(v);
-    if constexpr (O == 16) {
-        return static_cast<unsigned int>(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    } else {
-        static_assert(O == 1 || O == 2 || O == 4 || O == 8, "invalid gfx1101 DPP row_xmask");
-        return static_cast<unsigned int>(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xf, 0xf, false));
-    }
-#else
-    return __shfl_xor_sync(0xffffffffu, v, O, WARP);
-#endif
+    return strata::core::wave32_shfl_xor_u32<O>(v);
 }
 
 __device__ __forceinline__ float warp_sum(float x) {
-    x += mmvq_shfl_xor_f32<16>(x);
-    x += mmvq_shfl_xor_f32<8>(x);
-    x += mmvq_shfl_xor_f32<4>(x);
-    x += mmvq_shfl_xor_f32<2>(x);
-    x += mmvq_shfl_xor_f32<1>(x);
-    return x;
+    return strata::core::wave32_reduce_sum_f32(x);
 }
 
 __device__ __forceinline__ float warp_max(float x) {
@@ -413,7 +385,7 @@ __global__ void native_q5_k_mmvq_kernel(const Q5KBlock* __restrict__ w,
             }
         }
     }
-    __shared__ float partial[WARPS - 1][ROWS][WARP];
+    __shared__ __align__(16) float partial[WARPS - 1][ROWS][WARP];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
@@ -476,7 +448,7 @@ __global__ void native_q2_0_mmvq_kernel(const Q20Block* __restrict__ w,
             }
         }
     }
-    __shared__ float partial[WARPS - 1][ROWS][WARP];
+    __shared__ __align__(16) float partial[WARPS - 1][ROWS][WARP];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
@@ -511,21 +483,66 @@ __device__ __forceinline__ int load_int_b2(const void* ptr, int i32) {
 #endif
 }
 
+__device__ __forceinline__ uint64_t load_u64_b2(const void* ptr, int i32) {
+#if defined(__HIPCC__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+                           defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
+                           defined(__gfx1200__) || defined(__gfx1201__))
+    uint64_t v;
+    __builtin_memcpy(&v, static_cast<const uint16_t*>(ptr) + 2 * i32, sizeof(uint64_t));
+    return v;
+#else
+    const uint32_t lo = static_cast<uint32_t>(load_int_b2(ptr, i32));
+    const uint32_t hi = static_cast<uint32_t>(load_int_b2(ptr, i32 + 1));
+    return uint64_t(lo) | (uint64_t(hi) << 32);
+#endif
+}
+
 template <bool NT>
 __device__ __forceinline__ int load_int_b2_nt(const void* ptr, int i32) {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
     if constexpr (NT) {
-        const auto* p = static_cast<const uint8_t*>(ptr) + 4 * i32;
-        if ((reinterpret_cast<std::uintptr_t>(p) & 3u) == 0u) {
-            return __builtin_nontemporal_load(reinterpret_cast<const int*>(p));
-        }
-        const auto* p16 = reinterpret_cast<const uint16_t*>(p);
-        const uint32_t lo = __builtin_nontemporal_load(p16);
-        const uint32_t hi = __builtin_nontemporal_load(p16 + 1);
-        return static_cast<int>(lo | (hi << 16));
+        using i32_a2 = int __attribute__((aligned(2)));
+        return __builtin_nontemporal_load(
+            reinterpret_cast<const i32_a2*>(static_cast<const uint8_t*>(ptr) + 4 * i32));
     }
 #endif
     return load_int_b2(ptr, i32);
+}
+
+template <bool NT>
+__device__ __forceinline__ uint64_t load_u64_b2_nt(const void* ptr, int i32) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
+    if constexpr (NT) {
+        using u64_a2 = uint64_t __attribute__((aligned(2)));
+        return __builtin_nontemporal_load(
+            reinterpret_cast<const u64_a2*>(static_cast<const uint8_t*>(ptr) + 4 * i32));
+    }
+#endif
+    return load_u64_b2(ptr, i32);
+}
+
+template <bool NT>
+__device__ __forceinline__ float load_half_nt(const half* ptr) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
+    if constexpr (NT) {
+        return __half2float(__ushort_as_half(
+            __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(ptr))));
+    }
+#endif
+    return __half2float(*ptr);
+}
+
+template <bool NT>
+__device__ __forceinline__ half2 load_half2_nt(const half2* ptr) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
+    if constexpr (NT) {
+        const uint32_t bits = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(ptr));
+        half2 h;
+        __builtin_memcpy(&h, &bits, sizeof(half2));
+        return h;
+    }
+#endif
+    return *ptr;
 }
 
 template <bool NT>
@@ -601,7 +618,7 @@ __global__ void native_q3_k_mmvq_kernel(const Q3KBlock* __restrict__ w,
             }
         }
     }
-    __shared__ float partial[WARPS - 1][ROWS][WARP];
+    __shared__ __align__(16) float partial[WARPS - 1][ROWS][WARP];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
@@ -692,7 +709,7 @@ __global__ void native_iq4_xs_mmvq_kernel(const IQ4XSBlock* __restrict__ w,
             }
         }
     }
-    __shared__ float partial[WARPS - 1][ROWS][WARP];
+    __shared__ __align__(16) float partial[WARPS - 1][ROWS][WARP];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
@@ -786,7 +803,7 @@ __global__ void native_q4_k_mmvq_kernel(const Q4KBlock* __restrict__ w,
             }
         }
     }
-    __shared__ float partial[WARPS - 1][ROWS][WARP];
+    __shared__ __align__(16) float partial[WARPS - 1][ROWS][WARP];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
@@ -918,7 +935,7 @@ __global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
             }
         }
     }
-    __shared__ float partial[WARPS - 1][ROWS][WARP];
+    __shared__ __align__(16) float partial[WARPS - 1][ROWS][WARP];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
@@ -977,16 +994,16 @@ __device__ __forceinline__ float small_q8_dot(const Q50Block* __restrict__ w,
     return d * (sumi * ds.x - 8 * ds.y);
 }
 
+template<bool NT = false>
 __device__ __forceinline__ float small_q8_dot(const Q80Block* __restrict__ w,
                                              const Q81Block* __restrict__ x, int iqs) {
-    int sumi = 0;
-#pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        const int v = load_int_b2(w->qs, iqs + i);
-        const int u = reinterpret_cast<const int*>(x->qs)[iqs + i];
-        sumi = mmvq_dp4a(v, u, sumi);
-    }
-    const float d0 = w->d;
+    const uint64_t v64 = load_u64_b2_nt<NT>(w->qs, iqs);
+    const uint64_t u64 = load_u64_b2(x->qs, iqs);
+    int sumi = mmvq_dp4a(static_cast<int>(static_cast<uint32_t>(v64)),
+                         static_cast<int>(static_cast<uint32_t>(u64)), 0);
+    sumi = mmvq_dp4a(static_cast<int>(static_cast<uint32_t>(v64 >> 32)),
+                     static_cast<int>(static_cast<uint32_t>(u64 >> 32)), sumi);
+    const float d0 = load_half_nt<NT>(&w->d);
     const float d1 = __low2float(x->ds);
     return d0 * d1 * float(sumi);
 }
@@ -1007,7 +1024,7 @@ __device__ __forceinline__ float small_q8_dot(const IQ4NLBlock* __restrict__ w,
 
 // QI=4 for Q4_0/Q5_0/IQ4_NL and QI=8 for Q8_0. With VDR=2 this preserves
 // the pinned 64/32-block iteration and 2048/1024-element small-K thresholds.
-template<typename Weight, int Qi, bool SmallK>
+template<typename Weight, int Qi, bool SmallK, bool NT = false>
 __launch_bounds__(WARPS * WARP, STRATA_MMVQ_MIN_BLOCKS_HIP4)
 __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
                                          const Q81Block* __restrict__ x,
@@ -1022,13 +1039,17 @@ __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
         const int kqs = 2 * (tid % (Qi / 2));
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) {
-            if (row0 + i < n_out) {
+            if (!SmallK || row0 + i < n_out) {
                 const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
-                tmp[i] += small_q8_dot(w + block, x + kbx, kqs);
+                if constexpr (std::is_same_v<Weight, Q80Block>) {
+                    tmp[i] += small_q8_dot<NT>(w + block, x + kbx, kqs);
+                } else {
+                    tmp[i] += small_q8_dot(w + block, x + kbx, kqs);
+                }
             }
         }
     }
-    __shared__ float partial[WARPS - 1][ROWS][WARP];
+    __shared__ __align__(16) float partial[WARPS - 1][ROWS][WARP];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];

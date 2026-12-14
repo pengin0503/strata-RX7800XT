@@ -6,6 +6,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#if defined(__AVX2__) || defined(__F16C__)
+#include <immintrin.h>
+#endif
 
 namespace strata::q4lite {
 
@@ -50,7 +53,7 @@ bool Q4File::read_tensor(const TensorInfo& t, int section, std::vector<uint8_t>&
 bool Q4File::read_tensor(const TensorInfo& t, int section, void* dst, std::string& err) const {
     if (section != 1 && section != 2) { err = "tensor section must be 1 or 2"; return false; }
     const auto& s = rd_.header().sections[section];
-    if (t.off + t.bytes > s.byte_length) { err = "tensor " + t.name + " runs past its section"; return false; }
+    if (t.off > s.byte_length || t.bytes > s.byte_length - t.off) { err = "tensor " + t.name + " runs past its section"; return false; }
     return rd_.read_at(s.file_offset + t.off, dst, static_cast<size_t>(t.bytes), err);
 }
 
@@ -66,11 +69,26 @@ bool Q4File::read_float(const TensorInfo& t, int section, std::vector<float>& ou
         return true;
     case Fmt::BF16:
         if (raw.size() != n * 2) { err = t.name + ": byte count"; return false; }
-        for (size_t i = 0; i < n; ++i) { uint16_t b; std::memcpy(&b, raw.data() + 2 * i, 2); out[i] = bf16_to_f32(b); }
+        size_t i = 0;
+#if defined(__AVX2__)
+        for (; i + 8 <= n; i += 8) {
+            __m128i v16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(raw.data() + 2 * i));
+            __m256i v32 = _mm256_slli_epi32(_mm256_cvtepu16_epi32(v16), 16);
+            _mm256_storeu_ps(out.data() + i, _mm256_castsi256_ps(v32));
+        }
+#endif
+        for (; i < n; ++i) { uint16_t b; std::memcpy(&b, raw.data() + 2 * i, 2); out[i] = bf16_to_f32(b); }
         return true;
     case Fmt::F16:
         if (raw.size() != n * 2) { err = t.name + ": byte count"; return false; }
-        for (size_t i = 0; i < n; ++i) { uint16_t b; std::memcpy(&b, raw.data() + 2 * i, 2); out[i] = f16_to_f32(b); }
+        size_t i = 0;
+#if defined(__F16C__) && defined(__AVX2__)
+        for (; i + 8 <= n; i += 8) {
+            __m128i v16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(raw.data() + 2 * i));
+            _mm256_storeu_ps(out.data() + i, _mm256_cvtph_ps(v16));
+        }
+#endif
+        for (; i < n; ++i) { uint16_t b; std::memcpy(&b, raw.data() + 2 * i, 2); out[i] = f16_to_f32(b); }
         return true;
     case Fmt::S4_K: case Fmt::S5_K: case Fmt::S6_K: case Fmt::S8_K: {
         const int code = ling32::fmt_sk_code(t.fmt);
@@ -100,7 +118,7 @@ bool Q4File::validate_directory(std::string& err) const {
             const std::string tag = "expert (layer " + std::to_string(m) + ", id " + std::to_string(eid) + "): ";
             if (e.expert_id != eid) { err = tag + "directory says id " + std::to_string(e.expert_id); return false; }
             if (e.body_offset % kPage16K != 0 || e.body_bytes % kPage16K != 0) { err = tag + "slab is not 16 KiB aligned"; return false; }
-            if (e.body_offset + e.body_bytes > sec4) { err = tag + "slab runs past Section 4"; return false; }
+            if (e.body_offset > sec4 || e.body_bytes > sec4 - e.body_offset) { err = tag + "slab runs past Section 4"; return false; }
             const int gc = e.gu_code_id, dc = e.dn_code_id;
             if (!sk_bytes(gc) || !sk_bytes(dc)) { err = tag + "unknown codec id"; return false; }
             const uint64_t dn_off = static_cast<uint64_t>(2 * c.I_moe) + sb_gu_n * sk_bytes(gc);

@@ -206,8 +206,10 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     CK(cudaMemGetInfo(&fr, &tot));
     const size_t reserve = (size_t) 768 << 20;
     const bool has_vram_budget = std::isfinite(vram_gib) && vram_gib >= 0.0;
-    const size_t budget = has_vram_budget ? (size_t) (vram_gib * (double) (1ull << 30))
-                                          : (fr > reserve ? fr - reserve : 0);
+    const double budget_bytes_d = has_vram_budget ? (vram_gib * (double) (1ull << 30)) : 0.0;
+    const size_t budget = has_vram_budget
+                              ? (budget_bytes_d >= (double) SIZE_MAX ? SIZE_MAX : (size_t) budget_bytes_d)
+                              : (fr > reserve ? fr - reserve : 0);
     // every expert fits once the packed Q8_0 decode copies are given back (a file a few GiB larger than the card's
     // room, UD-Q6_K_XL on 32 GB): drop them - the decode reads the GGUF layout then, bitwise the same outputs, a little
     // slower - rather than run the hybrid mode with its CPU share and streamed prompt layers.  STRATA_Q36_KEEP_PACKED=1
@@ -405,7 +407,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         Engine::Hy& H = E.hy[li];
         H.slot_of.assign((size_t) ne, -1);
         H.exp_in_slot.assign((size_t) S, 0);
-        for (int s = 0; s < S; ++s) {
+        for (int s = 0; s < S && (int64_t) s < ne; ++s) {
             H.slot_of[(size_t) s] = s;
             H.exp_in_slot[(size_t) s] = s;
         }
@@ -428,12 +430,24 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         CK(cudaHostAlloc((void**) &E.cpu_chk, T * Kp * N * 4, cudaHostAllocDefault));   // rows to compare bit for bit
     if (!alloc_vram((void**) &E.ecpu, T * Kp * N * 4, "expert scratch (E.ecpu)")) return false;
     if (!alloc_vram((void**) &E.d_miss, T * Kp * 4, "expert misses (E.d_miss)")) return false;
+#if defined(_WIN32)
     E.acts = (uint8_t*) std::malloc(T * C::kNativeActBytes + 64);
+#else
+    void* aligned_acts = nullptr;
+    if (posix_memalign(&aligned_acts, 64, (size_t) T * C::kNativeActBytes + 64) == 0) {
+        E.acts = (uint8_t*) aligned_acts;
+    } else {
+        E.acts = nullptr;
+    }
+#endif
     if (!E.acts) {
         err = "no host memory for native expert activations";
         return false;
     }
     CK(cudaEventCreateWithFlags(&E.ev_route, cudaEventDisableTiming));
+    CK(cudaEventCreateWithFlags(&E.ev_route_ready, cudaEventDisableTiming));
+    CK(cudaEventCreateWithFlags(&E.ev_cpu_up, cudaEventDisableTiming));
+    CK(cudaStreamCreateWithFlags(&E.cst, cudaStreamNonBlocking));
     if (staging) {
         bool stage_ok = true;
         for (int b = 0; b < 2; ++b) {
@@ -462,7 +476,6 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             }
         }
         if (stage_ok) {
-            CK(cudaStreamCreateWithFlags(&E.cst, cudaStreamNonBlocking));
             for (int b = 0; b < 2; ++b) {
                 CK(cudaMemsetAsync(E.stage[b], 0, max_layer + kMmqTail, E.cst));
                 CK(cudaEventCreateWithFlags(&E.ev_copy[b], cudaEventDisableTiming));

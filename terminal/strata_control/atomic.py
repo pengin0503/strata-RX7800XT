@@ -57,3 +57,27 @@ def write_text(path: PathLike, text: str, *, encoding: str = "utf-8") -> None:
         except OSError:
             pass
         raise
+
+
+def write_bytes(path: PathLike, data: bytes) -> None:
+    """Write `data` to `path` through a neighbouring temporary file, so a reader never sees half a file."""
+    target = Path(path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    tmp = Path(tmp_name)
+    fd_owned = True
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fd_owned = False
+            fh.write(data)
+        replace(tmp, target)
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise

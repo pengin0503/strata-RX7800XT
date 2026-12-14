@@ -156,7 +156,7 @@ __device__ __forceinline__ float q36ref_shfl_xor_f32(float v) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     const int x = __float_as_int(v);
     if constexpr (O == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xF, 0xF, false));
+    else return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 | O, 0xF, 0xF, false));
 #elif defined(__HIP_PLATFORM_AMD__)
     return __shfl_xor(v, O, 32);
 #else
@@ -404,7 +404,7 @@ struct Tensor {
 
 size_t row_bytes_of(int type, int64_t n) {
     int be = 0, bb = 0;
-    if (!strata::block_geometry((uint32_t) type, be, bb)) return 0;
+    if (!strata::block_geometry((uint32_t) type, be, bb) || be <= 0 || bb < 0 || n < 0) return 0;
     return (size_t) (n / be) * (size_t) bb;
 }
 
@@ -721,16 +721,34 @@ void forward(const Model& m, State& s, int tok, float* layers) {
             auto& w = s.h_wts;
             CK(cudaMemcpyAsync(r.data(), s.router, r.size() * 4, cudaMemcpyDeviceToHost, g_st));
             CK(cudaStreamSynchronize(g_st));
-            const float mx = *std::max_element(r.begin(), r.end());
-            double sum = 0;
-            for (float& v : r) sum += (v = std::exp(v - mx));
-            for (float& v : r) v = (float) (v / sum);
+            if (!r.empty()) {
+                float mx = -INFINITY;
+                for (float v : r) if (std::isfinite(v) && v > mx) mx = v;
+                double sum = 0.0;
+                if (std::isfinite(mx)) {
+                    for (float& v : r) {
+                        v = std::isfinite(v) ? std::exp(v - mx) : 0.0f;
+                        sum += v;
+                    }
+                }
+                if (std::isfinite(sum) && sum > 0.0) {
+                    for (float& v : r) v = (float) (v / sum);
+                } else {
+                    const float uni = 1.0f / (float) r.size();
+                    for (float& v : r) v = uni;
+                }
+            }
             for (int i = 0; i < (int) idx.size(); ++i) idx[i] = i;
             std::partial_sort(idx.begin(), idx.begin() + K, idx.end(),
                               [&](int a, int b) { return r[a] > r[b] || (r[a] == r[b] && a < b); });
-            float ws = 0;
+            float ws = 0.0f;
             for (int i = 0; i < K; ++i) ws += (w[i] = r[idx[i]]);
-            for (float& v : w) v /= ws;
+            if (std::isfinite(ws) && ws > 0.0f) {
+                for (float& v : w) v /= ws;
+            } else if (K > 0) {
+                const float uni = 1.0f / (float) K;
+                for (float& v : w) v = uni;
+            }
             for (int i = 0; i < K; ++i) g_ids_host[i] = idx[i];
             CK(cudaMemcpyAsync(s.ids, idx.data(), K * sizeof(int), cudaMemcpyHostToDevice, g_st));
             CK(cudaMemcpyAsync(s.wts, w.data(), K * 4, cudaMemcpyHostToDevice, g_st));
@@ -847,14 +865,26 @@ int main(int argc, char** argv) {
     s.ctx = ctx;
     init_state(m, s);
     const int N = (int) m.g.n_embd, NL = (int) m.g.n_layers, V = (int) m.g.n_vocab;
-    const int total = (int) prompt.size() + n_gen - 1;
-    if (total > ctx) {
-        std::fprintf(stderr, "q36ref: %d positions do not fit --ctx %d\n", total, ctx);
+    if (ctx <= 0 || n_gen < 1) {
+        std::fprintf(stderr, "q36ref: invalid --ctx (%d) or --max-tokens (%d)\n", ctx, n_gen);
         return 2;
     }
+    const int64_t total64 = (int64_t) prompt.size() + (int64_t) n_gen - 1;
+    if (total64 > (int64_t) ctx) {
+        std::fprintf(stderr, "q36ref: %lld positions do not fit --ctx %d\n", (long long) total64, ctx);
+        return 2;
+    }
+    const int total = (int) total64;
     FILE* fl = dump_layers.empty() ? nullptr : std::fopen(dump_layers.c_str(), "wb");
     FILE* fg = dump_logits.empty() ? nullptr : std::fopen(dump_logits.c_str(), "wb");
     FILE* ff = dump_full.empty() ? nullptr : std::fopen(dump_full.c_str(), "wb");
+    if ((!dump_layers.empty() && !fl) || (!dump_logits.empty() && !fg) || (!dump_full.empty() && !ff)) {
+        std::fprintf(stderr, "q36ref: failed to open requested dump file(s)\n");
+        if (fl) std::fclose(fl);
+        if (fg) std::fclose(fg);
+        if (ff) std::fclose(ff);
+        return 1;
+    }
     std::vector<float> layers((size_t) NL * N), logits((size_t) V);
     const auto t0 = std::chrono::steady_clock::now();
     int next = -1;
@@ -888,6 +918,6 @@ int main(int argc, char** argv) {
     for (int t : gen) std::printf(" %d", t);
     std::printf("\n");
     std::fprintf(stderr, "q36ref: %zu prompt + %zu generated positions in %.2f s (%.2f tok/s, one token at a time)\n",
-                 prompt.size(), gen.size(), sec, (double) total / sec);
+                 prompt.size(), gen.size(), sec, (double) total / std::max(1e-9, sec));
     return 0;
 }

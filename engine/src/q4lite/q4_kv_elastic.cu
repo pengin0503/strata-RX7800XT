@@ -132,9 +132,17 @@ bool KvElastic::ensure(int64_t cells, std::string& err) {
     for (auto& q : I.pools) {
         const int64_t need = q->chunks_for(cells, I.gran);
         if (need <= q->mapped) continue;
+        const size_t k_before = k;
         if (!q->range.map_range(q->mapped, need, [&] { return k < h.size() ? h[k++] : 0ull; })) {
+            std::vector<unsigned long long> freed;
             for (int64_t i = q->mapped; i < need; ++i) {
-                if (const unsigned long long uh = q->range.unmap(i)) core::vmm_chunk_free(uh);
+                if (const unsigned long long uh = q->range.unmap(i)) {
+                    freed.push_back(uh);
+                    core::vmm_chunk_free(uh);
+                }
+            }
+            for (size_t j = k_before; j < k; ++j) {
+                if (std::find(freed.begin(), freed.end(), h[j]) == freed.end()) core::vmm_chunk_free(h[j]);
             }
             for (size_t j = k; j < h.size(); ++j) core::vmm_chunk_free(h[j]);   // the chunks not handed to a range yet
             h.clear();

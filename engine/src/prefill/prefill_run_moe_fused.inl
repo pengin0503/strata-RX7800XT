@@ -26,7 +26,7 @@
                         // persistent grid, so fewer launches leave fewer grid tails) - at most kMaxBatch, or up to
                         // kBatchRoom in a WideBatch on the native NT = 256 kernels (STRATA_PF_FUSED_NT=256 or _F16=1) or
                         // the warp-specialized kernel (STRATA_PF_FUSED_WS=1)
-                        const int pf_batch_ov = env_cfg::pf_batch_override();
+                        const int pf_batch_ov = run_pf_batch_ov;
                         const int pf_batch = pf_batch_ov > 0 ? std::min(pf_batch_ov, fused::kBatchRoom) : fused::kMaxBatch;
                         const bool wide = fused_nat && !fp4_nat && !fp8_nat && pf_batch > fused::kMaxBatch && fused::native_wide();
                         const int per_launch = wide ? pf_batch : std::min(pf_batch, fused::kMaxBatch);
@@ -57,7 +57,10 @@
                         const size_t per = (size_t) std::max(1, m.ring / 3);
                         size_t k = seq_start[(size_t) l];
                         const size_t kend = seq_start[(size_t) l + 1];
-                        const bool pf_batch_rel = env_cfg::pf_fused_batch_rel();
+                        const bool pf_batch_rel = run_pf_batch_rel;
+                        if (fused_nat && !fp4_nat && !fp8_nat) {
+                            fused::want_dm_f16(run_pf_dm16 && ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0);
+                        }
                         for (int32_t e = 0; e < m.g->n_expert;) {
                             fused::Batch b;
                             std::optional<fused::WideBatch> wb;   // wide: the launch's pointers (b keeps e0 / e1)
@@ -94,7 +97,6 @@
                                 const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
                                 fp8_mxf_tc::experts(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                             } else if (fused_nat) {
-                                fused::want_dm_f16(pf_dm16() && rows_cpu == 0 && !peer_now && ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0);
                                 const auto& f = lay.fmt[(size_t) l];
                                 const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
                                 if (wb) {
@@ -127,7 +129,8 @@
                             }
                         }
                         if (fused_nat && had_d) fused::set_down_rotation(false, nullptr);
-                        if (fused_nat && (fused::p1a_wanted() || h11p_wanted_now)) {
+                        const bool p1a_now = fused_nat && fused::p1a_wanted();
+                        if (fused_nat && (p1a_now || h11p_wanted_now)) {
                             fused::p1a_input(nullptr, 0);
-                            if (fused::p1a_wanted()) p1a_report(lay.fmt, (size_t) l, p1a_layer);
+                            if (p1a_now) p1a_report(lay.fmt, (size_t) l, p1a_layer);
                         }

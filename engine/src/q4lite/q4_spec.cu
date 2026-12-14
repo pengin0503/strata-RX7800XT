@@ -1,6 +1,8 @@
 // src/q4lite/q4_spec.cu - see q4_spec.hpp.  Plain float32 / int32 kernels, no tensor cores, no PTX.
 #include "q4_spec.hpp"
+#include "strata/core/hip_wave32_primitives.cuh"
 
+#include <atomic>
 #include <cstdint>
 
 #include "q4_env.hpp"
@@ -10,16 +12,24 @@ namespace strata::q4lite::gpu {
 namespace {
 
 // ---- RDNA3 gfx1101 Wave32 toggle (default ON, ΔKLD = 0.0, STRATA_Q4_SPEC_WAVE32=0 disables) + Wave64-safe guard
+inline bool spec_dev_is_warp32(int dev) {
+    static std::atomic<int> cache[64];
+    const int d = dev < 0 ? 0 : dev;
+    if (d < 64) {
+        const int c = cache[d].load(std::memory_order_relaxed);
+        if (c != 0) return c == 2;
+    }
+    cudaDeviceProp prop{};
+    const bool ok = cudaGetDeviceProperties(&prop, d) == cudaSuccess && prop.warpSize == 32;
+    if (d < 64) cache[d].store(ok ? 2 : 1, std::memory_order_relaxed);
+    return ok;
+}
+
 inline bool spec_wave32_enabled() {
     if (!env_default_on("STRATA_Q4_SPEC_WAVE32")) return false;
-    static const bool dev_warp32 = [] {
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) return false;
-        cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || prop.warpSize != 32) return false;
-        return true;
-    }();
-    return dev_warp32;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    return spec_dev_is_warp32(dev);
 }
 
 inline bool is_aligned16(const void* p) {
@@ -39,7 +49,7 @@ __device__ __forceinline__ float w32_shfl_xor_f32(float v) {
 #if STRATA_Q4_SPEC_DPP_W32
     const int x = __float_as_int(v);
     if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));
+    else return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 | M, 0xF, 0xF, false));
 #elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
     return __shfl_xor(v, M, 32);
 #else
@@ -84,16 +94,26 @@ __device__ __forceinline__ float w32_reduce_sum(float v) {
     return v;
 }
 
-__global__ void __launch_bounds__(32) accept_kernel(const int* __restrict__ am, const int* __restrict__ ids, int N, int* __restrict__ keep) {
-    if (threadIdx.x != 0) return;
-    int k = 1;
-    while (k < N && am[k - 1] == ids[k]) ++k;
-    *keep = k;
+__global__ void __launch_bounds__(32, 1) accept_kernel(const int* __restrict__ am, const int* __restrict__ ids, int N, int* __restrict__ keep) {
+    const int lane = threadIdx.x & 31;
+    const int mismatch = (lane < N - 1) && (am[lane] != ids[lane + 1]);
+    const unsigned mm = w32_ballot(mismatch);
+    if (lane == 0) {
+        if (mm != 0u) {
+            *keep = __ffs(static_cast<int>(mm));
+        } else if (N <= 33) {
+            *keep = (N > 1) ? N : 1;
+        } else {
+            int k = 33;
+            while (k < N && am[k - 1] == ids[k]) ++k;
+            *keep = k;
+        }
+    }
 }
 __device__ __forceinline__ float siluf2(float x) { return x / (1.0f + expf(-x)); }
 
 // grid (ceil(ch/256), N): element (t, ch); identical to ple_conv_kernel of q4_glue.cu
-__global__ void __launch_bounds__(256) ple_conv_only_kernel(float* __restrict__ h, const float* __restrict__ gv, const float* __restrict__ gvn, const float* __restrict__ w, const float* __restrict__ hist,
+__global__ void __launch_bounds__(256, 4) ple_conv_only_kernel(float* __restrict__ h, const float* __restrict__ gv, const float* __restrict__ gvn, const float* __restrict__ w, const float* __restrict__ hist,
                                      int N, int ch, int K, int dil) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (c >= ch) return;
@@ -109,7 +129,7 @@ __global__ void __launch_bounds__(256) ple_conv_only_kernel(float* __restrict__ 
 }
 
 // Opt-in Wave32 vectorized PLE conv (STRATA_Q4_SPEC_WAVE32=1): 128-bit float4 loads/stores on gvn/gv/h
-__global__ void __launch_bounds__(256) ple_conv_only_w32_kernel(float* __restrict__ h, const float* __restrict__ gv, const float* __restrict__ gvn, const float* __restrict__ w,
+__global__ void __launch_bounds__(256, 4) ple_conv_only_w32_kernel(float* __restrict__ h, const float* __restrict__ gv, const float* __restrict__ gvn, const float* __restrict__ w,
                                                                 const float* __restrict__ hist, int N, int ch, int K, int dil) {
     const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
     const int ch4 = ch >> 2;
@@ -146,7 +166,7 @@ __global__ void __launch_bounds__(256) ple_conv_only_w32_kernel(float* __restric
     reinterpret_cast<float4*>(h)[at4] = hv;
 }
 
-__global__ void __launch_bounds__(256) ple_hist_keep_kernel(const float* __restrict__ gvn, const float* __restrict__ hist, float* __restrict__ out, const int* __restrict__ keep, int ch, int H) {
+__global__ void __launch_bounds__(256, 4) ple_hist_keep_kernel(const float* __restrict__ gvn, const float* __restrict__ hist, float* __restrict__ out, const int* __restrict__ keep, int ch, int H) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= ch * H) return;
     const int c = i / H, k = i % H;
@@ -154,7 +174,7 @@ __global__ void __launch_bounds__(256) ple_hist_keep_kernel(const float* __restr
     out[i] = p >= 0 ? gvn[static_cast<size_t>(p) * ch + c] : hist[static_cast<size_t>(c) * H + (H + p)];
 }
 // In-place per-channel PLE history shift (H <= 16): eliminates scratch traffic and D2D memcpy launch.
-__global__ void __launch_bounds__(256) ple_hist_keep_inplace_kernel(const float* __restrict__ gvn, float* __restrict__ hist, const int* __restrict__ keep, int ch, int H) {
+__global__ void __launch_bounds__(256, 4) ple_hist_keep_inplace_kernel(const float* __restrict__ gvn, float* __restrict__ hist, const int* __restrict__ keep, int ch, int H) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= ch) return;
     const int kv = *keep;
@@ -169,23 +189,55 @@ __global__ void __launch_bounds__(256) ple_hist_keep_inplace_kernel(const float*
         hist[static_cast<size_t>(c) * H + k] = tmp[k];
     }
 }
-__global__ void __launch_bounds__(32) refresh_ids_kernel(const int* __restrict__ win, const int* __restrict__ am, const int* __restrict__ keep, int n, int* __restrict__ out) {
+// Wave32 float4-vectorized in-place PLE history shift for common H (compile-time unrolled, zero local-array spills, Delta-KLD = 0.0).
+template <int H_CONST>
+__global__ void __launch_bounds__(256, 4) ple_hist_keep_inplace_w32_kernel(const float* __restrict__ gvn, float* __restrict__ hist, const int* __restrict__ keep, int ch) {
+    const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int ch4 = ch >> 2;
+    if (c4 >= ch4) return;
+    const int c = c4 << 2;
+    const int kv = *keep;
+    const float4* gvn4 = reinterpret_cast<const float4*>(gvn);
+    float4 tmp[H_CONST];
+#pragma unroll
+    for (int k = 0; k < H_CONST; ++k) {
+        const int p = kv + k - H_CONST;
+        if (p >= 0) {
+            tmp[k] = gvn4[static_cast<size_t>(p) * ch4 + c4];
+        } else {
+            const int hoff = H_CONST + p;
+            tmp[k] = make_float4(
+                hist[static_cast<size_t>(c + 0) * H_CONST + hoff],
+                hist[static_cast<size_t>(c + 1) * H_CONST + hoff],
+                hist[static_cast<size_t>(c + 2) * H_CONST + hoff],
+                hist[static_cast<size_t>(c + 3) * H_CONST + hoff]);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < H_CONST; ++k) {
+        hist[static_cast<size_t>(c + 0) * H_CONST + k] = tmp[k].x;
+        hist[static_cast<size_t>(c + 1) * H_CONST + k] = tmp[k].y;
+        hist[static_cast<size_t>(c + 2) * H_CONST + k] = tmp[k].z;
+        hist[static_cast<size_t>(c + 3) * H_CONST + k] = tmp[k].w;
+    }
+}
+__global__ void __launch_bounds__(32, 1) refresh_ids_kernel(const int* __restrict__ win, const int* __restrict__ am, const int* __restrict__ keep, int n, int* __restrict__ out) {
     const int i = threadIdx.x;
     if (i >= n) return;
     const int k = *keep;
     out[i] = i < k - 1 ? win[i + 1] : (i == k - 1 ? am[k - 1] : 0);
 }
 template <typename T>
-__global__ void __launch_bounds__(256) select_row_t_kernel(const float* __restrict__ R, const int* __restrict__ keep, int n, int elems, float* __restrict__ out) {
+__global__ void __launch_bounds__(256, 4) select_row_t_kernel(const float* __restrict__ R, const int* __restrict__ keep, int n, int elems, float* __restrict__ out) {
     const int row = keep ? *keep - 1 : n - 1;
     const T* src = reinterpret_cast<const T*>(R) + static_cast<size_t>(row) * elems;
     T* dst = reinterpret_cast<T*>(out);
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < elems; i += gridDim.x * blockDim.x) dst[i] = src[i];
 }
-__global__ void __launch_bounds__(32) scalar_sum_kernel(int* dst, const int* a, const int* b, int add) {
+__global__ void __launch_bounds__(32, 1) scalar_sum_kernel(int* dst, const int* a, const int* b, int add) {
     if (threadIdx.x == 0) *dst = *a + (b ? *b : 0) + add;
 }
-__global__ void __launch_bounds__(32) pack_report_kernel(const int* keep, const int* am, const int* dr, const float* conf, int* report) {
+__global__ void __launch_bounds__(32, 1) pack_report_kernel(const int* keep, const int* am, const int* dr, const float* conf, int* report) {
     const int i = threadIdx.x;
     if (i == 0) report[0] = *keep;
     if (i < 16) report[1 + i] = am[i];
@@ -194,7 +246,7 @@ __global__ void __launch_bounds__(32) pack_report_kernel(const int* keep, const 
 }
 // out = the largest softmax probability of one logits row of n values (the draft head's confidence in its argmax); one block of 1024 threads
 __global__ void __launch_bounds__(1024) top1_prob_kernel(const float* __restrict__ lg, int n, float* __restrict__ out) {
-    __shared__ float sh[32];
+    __shared__ __align__(16) float sh[32];
     float mx = __int_as_float(0xff800000);
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         const float x = lg[i];
@@ -202,15 +254,15 @@ __global__ void __launch_bounds__(1024) top1_prob_kernel(const float* __restrict
     }
     mx = w32_reduce_max(mx);
     if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = mx;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (threadIdx.x < 32) {
         float v = threadIdx.x < (blockDim.x >> 5) ? sh[threadIdx.x] : __int_as_float(0xff800000);
         v = w32_reduce_max(v);
         if (threadIdx.x == 0) sh[0] = v;
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     mx = sh[0];
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     float sum = 0.f;
     if (isfinite(mx)) {
         for (int i = threadIdx.x; i < n; i += blockDim.x) {
@@ -220,7 +272,7 @@ __global__ void __launch_bounds__(1024) top1_prob_kernel(const float* __restrict
     }
     sum = w32_reduce_sum(sum);
     if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = sum;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (threadIdx.x < 32) {
         float t = threadIdx.x < (blockDim.x >> 5) ? sh[threadIdx.x] : 0.f;
         t = w32_reduce_sum(t);
@@ -229,8 +281,8 @@ __global__ void __launch_bounds__(1024) top1_prob_kernel(const float* __restrict
 }
 
 // Opt-in Wave32 vectorized top1_prob (STRATA_Q4_SPEC_WAVE32=1): float4 loads + two-stage Wave32 shuffle reduction (no serial thread-0 sum loop)
-__global__ void __launch_bounds__(512) top1_prob_w32_kernel(const float* __restrict__ lg, int n, float* __restrict__ out) {
-    __shared__ float sh[16];
+__global__ void __launch_bounds__(512, 2) top1_prob_w32_kernel(const float* __restrict__ lg, int n, float* __restrict__ out) {
+    __shared__ __align__(16) float sh[16];
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
@@ -251,15 +303,15 @@ __global__ void __launch_bounds__(512) top1_prob_w32_kernel(const float* __restr
     }
     mx = w32_reduce_max(mx);
     if (lane == 0) sh[warp] = mx;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (tid < 32) {
         float v = tid < 16 ? sh[tid] : __int_as_float(0xff800000);
         v = w32_reduce_max(v);
         if (tid == 0) sh[0] = v;
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     mx = sh[0];
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
 
     float sum = 0.0f;
     if (isfinite(mx)) {
@@ -277,7 +329,7 @@ __global__ void __launch_bounds__(512) top1_prob_w32_kernel(const float* __restr
     }
     sum = w32_reduce_sum(sum);
     if (lane == 0) sh[warp] = sum;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (tid < 32) {
         float t = tid < 16 ? sh[tid] : 0.0f;
         t = w32_reduce_sum(t);
@@ -288,7 +340,7 @@ __global__ void __launch_bounds__(512) top1_prob_w32_kernel(const float* __restr
 // the drafter's tail refresh: of the `*keep` kept rows of an N-row window only the last T are fed to the drafter (--mtp-tail).  grid (ceil(HD / 256), T).
 // s = max(0, keep - T); row i of the tail is window row s + i (clamped for the padding rows past keep); ids as build_refresh_ids; aux[0] = p0 + s, aux[1] = keep - s
 template <typename T>
-__global__ void __launch_bounds__(256) tail_prep_t_kernel(const int* __restrict__ win, const int* __restrict__ am, const int* __restrict__ keep, const float* __restrict__ R, int N, int T, int elems,
+__global__ void __launch_bounds__(256, 4) tail_prep_t_kernel(const int* __restrict__ win, const int* __restrict__ am, const int* __restrict__ keep, const float* __restrict__ R, int N, int T, int elems,
                                    const int* __restrict__ p0, int* __restrict__ ids_out, float* __restrict__ R_out, int* __restrict__ aux) {
     const int k = *keep;
     const int s = k > T ? k - T : 0;
@@ -326,6 +378,17 @@ void ple_hist_commit(const float* gvn, float* hist, float* scratch, const int* k
     const int H = (K - 1) * dil;
     const bool legacy_copy = env_is_one("STRATA_Q4_PLE_HIST_LEGACY_COPY");
     if (!legacy_copy && H > 0 && H <= 16) {
+        if (spec_wave32_enabled() && (ch & 3) == 0 && is_aligned16(gvn)) {
+            const int g = ((ch >> 2) + 255) / 256;
+            switch (H) {
+                case 1: ple_hist_keep_inplace_w32_kernel<1><<<g, 256, 0, s>>>(gvn, hist, keep, ch); return;
+                case 2: ple_hist_keep_inplace_w32_kernel<2><<<g, 256, 0, s>>>(gvn, hist, keep, ch); return;
+                case 3: ple_hist_keep_inplace_w32_kernel<3><<<g, 256, 0, s>>>(gvn, hist, keep, ch); return;
+                case 4: ple_hist_keep_inplace_w32_kernel<4><<<g, 256, 0, s>>>(gvn, hist, keep, ch); return;
+                case 6: ple_hist_keep_inplace_w32_kernel<6><<<g, 256, 0, s>>>(gvn, hist, keep, ch); return;
+                default: break;
+            }
+        }
         ple_hist_keep_inplace_kernel<<<(ch + 255) / 256, 256, 0, s>>>(gvn, hist, keep, ch, H);
         return;
     }
@@ -344,7 +407,7 @@ void select_row(const float* R, const int* keep, int n, int HD, float* out, cuda
 void scalar_sum(int* dst, const int* a, const int* b, int add, cudaStream_t s) { scalar_sum_kernel<<<1, 32, 0, s>>>(dst, a, b, add); }
 void pack_report(const int* keep, const int* am, const int* dr, const float* conf, int* report, cudaStream_t s) { pack_report_kernel<<<1, 32, 0, s>>>(keep, am, dr, conf, report); }
 __global__ void __launch_bounds__(1024) logits_filter_rows_kernel(const float* __restrict__ lg, int V, float margin, FilteredLogitsRow* __restrict__ out) {
-    __shared__ float sh_max[32];
+    __shared__ __align__(16) float sh_max[32];
     __shared__ int sh_cnt;
     __shared__ int sh_nan;
 
@@ -356,7 +419,7 @@ __global__ void __launch_bounds__(1024) logits_filter_rows_kernel(const float* _
     const int nwarps = blockDim.x >> 5;
 
     if (tid == 0) { sh_cnt = 0; sh_nan = 0; }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
 
     float mx = -3.402823466e38f;
     int has_nan = 0;
@@ -371,13 +434,13 @@ __global__ void __launch_bounds__(1024) logits_filter_rows_kernel(const float* _
     if (w32_ballot(has_nan) != 0u && lane == 0) atomicOr(&sh_nan, 1);
     mx = w32_reduce_max(mx);
     if (lane == 0) sh_max[warp] = mx;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (tid < 32) {
         float v = tid < nwarps ? sh_max[tid] : -3.402823466e38f;
         v = w32_reduce_max(v);
         if (tid == 0) sh_max[0] = v;
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
 
     if (sh_nan != 0) {
         if (tid == 0) { out_row->count = kLogitsFilterCap + 1; out_row->max_val = 0.0f; }
@@ -406,7 +469,7 @@ __global__ void __launch_bounds__(1024) logits_filter_rows_kernel(const float* _
             }
         }
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (tid == 0) {
         out_row->count = sh_cnt;
         out_row->max_val = row_max;
@@ -414,8 +477,8 @@ __global__ void __launch_bounds__(1024) logits_filter_rows_kernel(const float* _
 }
 
 // Opt-in Wave32 vectorized logits filter (STRATA_Q4_SPEC_WAVE32=1): 128-bit float4 loads, deferred warp NaN ballot (zero inner-loop LDS atomics), 512 threads (16 Wave32 warps)
-__global__ void __launch_bounds__(512) logits_filter_rows_w32_kernel(const float* __restrict__ lg, int V, float margin, FilteredLogitsRow* __restrict__ out) {
-    __shared__ float sh_max[16];
+__global__ void __launch_bounds__(512, 2) logits_filter_rows_w32_kernel(const float* __restrict__ lg, int V, float margin, FilteredLogitsRow* __restrict__ out) {
+    __shared__ __align__(16) float sh_max[16];
     __shared__ int sh_cnt;
     __shared__ int sh_nan;
 
@@ -427,7 +490,7 @@ __global__ void __launch_bounds__(512) logits_filter_rows_w32_kernel(const float
     const int warp = tid >> 5;
 
     if (tid == 0) { sh_cnt = 0; sh_nan = 0; }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
 
     float mx = -3.402823466e38f;
     int has_nan = 0;
@@ -439,13 +502,13 @@ __global__ void __launch_bounds__(512) logits_filter_rows_w32_kernel(const float
     if (w32_ballot(has_nan) != 0u && lane == 0) atomicOr(&sh_nan, 1);
     mx = w32_reduce_max(mx);
     if (lane == 0) sh_max[warp] = mx;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (tid < 32) {
         float v = tid < 16 ? sh_max[tid] : -3.402823466e38f;
         v = w32_reduce_max(v);
         if (tid == 0) sh_max[0] = v;
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
 
     if (sh_nan != 0) {
         if (tid == 0) { out_row->count = kLogitsFilterCap + 1; out_row->max_val = 0.0f; }
@@ -459,28 +522,34 @@ __global__ void __launch_bounds__(512) logits_filter_rows_w32_kernel(const float
         const int i4 = base4 + tid;
         const bool inb = i4 < V4;
         const float4 v = inb ? row_lg4[i4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        const float vals[4] = {v.x, v.y, v.z, v.w};
+        const int p0 = (inb && v.x >= thresh) ? 1 : 0;
+        const int p1 = (inb && v.y >= thresh) ? 1 : 0;
+        const int p2 = (inb && v.z >= thresh) ? 1 : 0;
+        const int p3 = (inb && v.w >= thresh) ? 1 : 0;
+        if (w32_ballot(p0 | p1 | p2 | p3) != 0u) {
+            const float vals[4] = {v.x, v.y, v.z, v.w};
+            const int passes[4] = {p0, p1, p2, p3};
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const float x = vals[k];
-            const int pass = (inb && x >= thresh) ? 1 : 0;
-            const unsigned mask = w32_ballot(pass);
-            if (mask != 0u) {
-                const int wcnt = __popc(mask);
-                int base = 0;
-                if (lane == 0) base = atomicAdd(&sh_cnt, wcnt);
-                base = w32_bcast0(base);
-                if (pass) {
-                    const int pos = base + __popc(mask & lower_mask);
-                    if (pos < kLogitsFilterCap) {
-                        out_row->ids[pos] = (i4 << 2) + k;
-                        out_row->vals[pos] = x;
+            for (int k = 0; k < 4; ++k) {
+                const int pass = passes[k];
+                const unsigned mask = w32_ballot(pass);
+                if (mask != 0u) {
+                    const int wcnt = __popc(mask);
+                    int base = 0;
+                    if (lane == 0) base = atomicAdd(&sh_cnt, wcnt);
+                    base = w32_bcast0(base);
+                    if (pass) {
+                        const int pos = base + __popc(mask & lower_mask);
+                        if (pos < kLogitsFilterCap) {
+                            out_row->ids[pos] = (i4 << 2) + k;
+                            out_row->vals[pos] = vals[k];
+                        }
                     }
                 }
             }
         }
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (tid == 0) {
         out_row->count = sh_cnt;
         out_row->max_val = row_max;
@@ -532,7 +601,7 @@ struct GatherRowIdx32 {
 };
 
 template <typename T>
-__global__ void __launch_bounds__(256) gather_rows_f32_t_kernel(
+__global__ void __launch_bounds__(256, 4) gather_rows_f32_t_kernel(
     const float* __restrict__ src, float* __restrict__ dst,
     GatherRowIdx32 rows, int n_rows, int elems) {
     const int r = blockIdx.y;
@@ -575,7 +644,7 @@ void gather_rows_f32(const float* src, float* dst, const int* h_row_idx, int n_r
 
 // Round-6 Lane 4: Single-wave (32-lane) bitmask tree greedy acceptance kernel (sm_86 & gfx1101 parity).
 // Evaluates up to 64 nodes (2 nodes per lane) in parallel per tree depth step via w32_ballot.
-__global__ void __launch_bounds__(32) spec_tree_accept_kernel(
+__global__ void __launch_bounds__(32, 1) spec_tree_accept_kernel(
     const int* __restrict__ target_argmax,
     const int* __restrict__ token_ids,
     const std::uint64_t* __restrict__ children_mask,

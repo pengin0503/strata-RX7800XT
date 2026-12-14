@@ -211,7 +211,7 @@ __global__ void STRATA_IQ_GRP_LB(256, 2) native_gu_multi_kernel(const unsigned l
                 const int e0 = grp_start[g], e1 = grp_start[g + 1];
                 for (int e = e0; e < e1; e += GRP_NC) {
                     const int n = min(GRP_NC, e1 - e);
-                    iq_sync_lds();
+                    if (e > e0 || g > (int) blockIdx.y) iq_sync_lds();
                     for (int i = 0; i < n; ++i) {
                         const uint32_t* src = reinterpret_cast<const uint32_t*>(xq + (size_t) ent_tok[e + i] * xb);
                         stage_u32_vec128(s_x + i * xb * 9, src, xb * 9, threadIdx.x, 256);
@@ -306,7 +306,7 @@ template<> __device__ __forceinline__ void st_f<__half>(__half* p, float v) { *p
 template<typename T>
 __global__ void __launch_bounds__(1024, 1) hadamard_rows_kernel(const T* __restrict__ x, T* __restrict__ y, int64_t width,
                                      const float* __restrict__ signs, float scale) {
-    extern __shared__ float hbuf[];
+    extern __shared__ __align__(16) float hbuf[];
     const int n = blockDim.x, i = threadIdx.x;
     const int64_t col = (int64_t) blockIdx.x * n + i, at = (int64_t) blockIdx.y * width + col;
     float v = ld_f<T>(x + at);
@@ -419,7 +419,7 @@ __global__ void STRATA_IQ_GRP_LB(256, 2) native_down_multi_kernel(const unsigned
                     const int n = min(GRP_NC, e1 - e);
                     const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 20);
                     const int words = n * (20 * 9);
-                    iq_sync_lds();
+                    if (e > e0 || g > (int) blockIdx.y) iq_sync_lds();
                     stage_u32_vec128(s_hq_buf, src, words, threadIdx.x, 256);
                     iq_sync_lds();
                     for (int rc = blockIdx.x; rc * 32 < L.n_embd; rc += gridDim.x) {

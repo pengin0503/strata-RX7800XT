@@ -13,7 +13,7 @@
                             return false;
                         }
                         bool cpu_maybe = pool_hold.held && !stream_all && m.src != nullptr && !m.cpu_dead &&
-                                         lay.native && (!m.pp || pf_peer_cpu()) && !lay.fmt.empty();
+                                         lay.native && (!m.pp || run_pf_peer_cpu) && !lay.fmt.empty();
                         // The share's two pinned buffers are small (~50 MB) but are had mid-request, when the host may have
                         // nothing left (0.1.41 report: tight RAM, chats failing).  A buffer that cannot be had ends the share
                         // for this engine - the GPU takes every expert, as with STRATA_PREFILL_CPU_SHARE=0 - instead of
@@ -31,7 +31,7 @@
                         // eligible layers alternate, without first, until CPU_MIN_RATIOS ratios are in; then the
                         // cheaper arm, and every CPU_PROBE-th layer the other one (a prime: the probes move across
                         // the layers from one chunk to the next), so both stay measured.
-                        if (cpu_maybe && cpu_share_env() < 0.0) {
+                        if (cpu_maybe && run_cpu_share_env < 0.0) {
                             constexpr int64_t CPU_PROBE = 29;
                             constexpr int CPU_MIN_RATIOS = 3;
                             const int64_t i = m.cpu_layers++;
@@ -111,7 +111,7 @@
                                     m.cpu_gate = v[m.cpu_nratio / 2] < 1.0;
                                 }
                                 // debug: STRATA_DBG_CPU_GATE=1 prints each reading and what the next layers do
-                                if (std::getenv("STRATA_DBG_CPU_GATE") != nullptr)
+                                if (run_dbg_cpu_gate)
                                     std::fprintf(stderr, "cpu gate: layer %d %s, %lld non-resident, %.2f ms (%.4f a expert) -> %s\n",
                                                  m.pend_l, m.pend_wall == 2 ? "shared" : "not shared", (long long) m.pend_wall_n,
                                                  w_ms, w, m.cpu_gate ? "share" : "do not share");
@@ -154,8 +154,8 @@
                         if (cpu_maybe) {
                             cand.clear();   // (tokens, expert)
                             int64_t nstream = 0;
-                            const int share_nt = cpu_share_nt();
-                            const double share_env = cpu_share_env();
+                            const int share_nt = run_cpu_share_nt;
+                            const double share_env = run_cpu_share_env;
                             for (int32_t e = 0; e < m.g->n_expert; ++e) {
                                 const int32_t c = m.cnt[(size_t) e];
                                 if (c == 0 || (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0))
@@ -212,7 +212,7 @@
                         }
                         // STRATA_PF_PEER_CPU: beside the peer the CPU's block goes before the peer's, which stays the tail
                         // (its combine takes every row from back_at on); alone, last as before
-                        const bool tier_sort = detail::mmq_tier_sort_requested();
+                        const bool tier_sort = run_mmq_tier_sort;
                         const bool cpu_mid = !on_peer.empty() && !on_cpu.empty();
                         order_peer_res.clear();
                         if (tier_sort && pre_peer && !on_peer.empty()) {
@@ -275,7 +275,7 @@
                         // STRATA_MMQ_GROUP_SORT=1 (opt-in, exact): the same order for the full groups only, where each
                         // tile is one block's whole K (MmqPlan::group_sort); the partial group keeps its ID order and bits.
                         // STRATA_MMQ_RESIDENT_SORT_NE=1 / STRATA_MMQ_TIER_SORT=1 take precedence (sorting the partial group too).
-                        const bool sort_all = detail::mmq_resident_sort_requested() || tier_sort;
+                        const bool sort_all = run_mmq_resident_sort || tier_sort;
                         const bool sort_full = !sort_all && use_mmq && mmq_plan().group_sort[(size_t) l] &&
                                                order.size() >= (size_t) MMQ_GROUP;
                         const int32_t* layer_res = m.host_res && m.cache ? m.host_res + (size_t) l * m.g->n_expert : nullptr;
@@ -307,12 +307,12 @@
                         }
                         // Diagnostics: STRATA_DUMP_MOE_INPUT=path, STRATA_DUMP_MOE_LAYER=l - the first chunk's MoE input
                         // of layer l ({T, N, K} int64, T x N floats, T x K expert ids) for testing products on real rows
-                        const char* dump_moe = std::getenv("STRATA_DUMP_MOE_INPUT");
+                        const char* dump_moe = run_dump_moe;
                         static bool dumped_moe = false;
                         // STRATA_DUMP_MOE_LAYER=all (research): every layer of the process's first chunk, layer l into <path>.L<l> (the layers come in order; the second chunk and later
                         // requests are not dumped)
-                        const bool dump_all = env_cfg::dump_moe_layer_all();
-                        const int dump_moe_idx = env_cfg::dump_moe_layer_index();
+                        const bool dump_all = run_dump_moe_all;
+                        const int dump_moe_idx = run_dump_moe_idx;
                         static int dump_next = 0;
                         const bool dump_this = dump_moe != nullptr && (dump_all ? l == dump_next
                                                                                : (!dumped_moe && l == dump_moe_idx));
@@ -356,7 +356,7 @@
                             }
                             const int64_t r0c = cpu_at;
                             const strata::kernels::cpu::NativeFmt& cf = lay.fmt[(size_t) l];
-                            if (cpu_share_env() < 0.0) {
+                            if (run_cpu_share_env < 0.0) {
                                 if (m.cpu_ev[0] == nullptr) (void) cudaEventCreate(&m.cpu_ev[0]);
                                 if (m.cpu_ev[1] == nullptr) (void) cudaEventCreate(&m.cpu_ev[1]);
                                 if (m.cpu_ev[0] != nullptr) (void) cudaEventRecord(m.cpu_ev[0], m.cs);

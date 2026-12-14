@@ -56,56 +56,12 @@ inline bool is_aligned16(const void* p) {
     return ((uintptr_t) p & 15u) == 0;
 }
 
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-template <int O>
-__device__ __forceinline__ int se_shfl_xor_i32(int v) {
-    if constexpr (O == 16) {
-        return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
-    } else {
-        return __builtin_amdgcn_update_dpp(0, v, 0x160 | O, 0xf, 0xf, false);
-    }
-}
-
-template <int O>
-__device__ __forceinline__ double se_shfl_xor_f64(double v) {
-    int halves[2];
-    memcpy(halves, &v, sizeof(double));
-    halves[0] = se_shfl_xor_i32<O>(halves[0]);
-    halves[1] = se_shfl_xor_i32<O>(halves[1]);
-    double out;
-    memcpy(&out, halves, sizeof(double));
-    return out;
-}
-#endif
-
 __device__ __forceinline__ double warp_sum_d(double v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    v += se_shfl_xor_f64<16>(v);
-    v += se_shfl_xor_f64<8>(v);
-    v += se_shfl_xor_f64<4>(v);
-    v += se_shfl_xor_f64<2>(v);
-    v += se_shfl_xor_f64<1>(v);
-    return v;
-#else
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(kWarpFullMask, v, off);
-    return __shfl_sync(kWarpFullMask, v, 0);
-#endif
+    return strata::core::wave32_reduce_sum_f64(v);
 }
 
 __device__ __forceinline__ float se_warp_sum_f32(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    v += __int_as_float(se_shfl_xor_i32<16>(__float_as_int(v)));
-    v += __int_as_float(se_shfl_xor_i32<8>(__float_as_int(v)));
-    v += __int_as_float(se_shfl_xor_i32<4>(__float_as_int(v)));
-    v += __int_as_float(se_shfl_xor_i32<2>(__float_as_int(v)));
-    v += __int_as_float(se_shfl_xor_i32<1>(__float_as_int(v)));
-    return v;
-#else
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(kWarpFullMask, v, off);
-    return __shfl_sync(kWarpFullMask, v, 0);
-#endif
+    return strata::core::wave32_reduce_sum_f32(v);
 }
 
 template <bool NATIVE>
@@ -167,7 +123,7 @@ __device__ __forceinline__ double bf16_pair_dot(uint32_t xb, uint32_t wb) {
 __global__ void __launch_bounds__(kScalarGateThreads, 2)
 scalar_gate_kernel(const uint16_t* __restrict__ x_bf16, const uint16_t* __restrict__ w_bf16,
                    float* __restrict__ out, int n_embd) {
-    __shared__ double scratch[kScalarGateThreads / 32];  // 8 warps: launch is <<<1, 256>>>
+    __shared__ __align__(16) double scratch[kScalarGateThreads / 32];  // 8 warps: launch is <<<1, 256>>>
     double acc = 0.0;
     if ((n_embd & 7) == 0 && (((uintptr_t) x_bf16 | (uintptr_t) w_bf16) & 15u) == 0) {
         const int n8 = n_embd >> 3;
@@ -287,7 +243,7 @@ inline bool se_env_flag_enabled(const char* name, bool default_val) {
 __global__ void __launch_bounds__(kScalarGateThreads, 4)
 fused_native_gate_scale_vec4_kernel(const float* __restrict__ x, const uint16_t* __restrict__ gate_inp_bf16,
                                     float* __restrict__ g_out, float* __restrict__ out, int n_embd) {
-    __shared__ float scratch[kScalarGateThreads / 32];
+    __shared__ __align__(16) float scratch[kScalarGateThreads / 32];
     const int t = blockIdx.x;
     const float* xt = x + (size_t) t * n_embd;
     float* ot = out + (size_t) t * n_embd;

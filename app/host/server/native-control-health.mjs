@@ -109,13 +109,18 @@ export function createStartWaitHelper(control, getSnapshot) {
 export function createDiskSpaceCache(statfsImpl) {
   const cache = new Map();
   function invalidateDiskSpace() { cache.clear(); }
+  function remember(path, now, value) {
+    cache.set(path, { at: now, value });
+    if (cache.size > 16) cache.delete(cache.keys().next().value);
+    return value;
+  }
   function diskSpace(path) {
     if (!path) return null;
     const now = Date.now(), hit = cache.get(path);
     if (hit && now - hit.at < DISK_SPACE_TTL_MS) return hit.value;
     try {
       const s = statfsImpl(path);
-      const blockSize = Number(s.bsize);
+      const blockSize = Number(s?.bsize);
       if (!Number.isFinite(blockSize) || blockSize <= 0) return null;
       // Some filesystems report availability but not total capacity (or vice versa).
       // Never turn a missing or negative count into a full drive with zero bytes free.
@@ -123,12 +128,9 @@ export function createDiskSpaceCache(statfsImpl) {
         const value = blocks == null ? NaN : Number(blocks) * blockSize;
         return Number.isFinite(value) && value >= 0 ? value : null;
       };
-      const free = bytes(s.bavail), total = bytes(s.blocks);
+      const free = bytes(s?.bavail), total = bytes(s?.blocks);
       if (free === null && total === null) return null;
-      const value = { free, total };
-      cache.set(path, { at: now, value });
-      if (cache.size > 16) cache.delete(cache.keys().next().value);
-      return value;
+      return remember(path, now, { free, total });
     } catch { return null; }
   }
   return { diskSpace, invalidateDiskSpace };

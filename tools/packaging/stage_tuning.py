@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -32,7 +34,22 @@ def stage(stage_dir: Path, archs: list[str], version: int | None, tables: Path, 
     info = stage_dir / "BUILD.json"
     meta = json.loads(info.read_text(encoding="utf-8-sig")) if info.is_file() else {}
     meta["hipblaslt_version"] = version
-    info.write_text(json.dumps(meta, indent=1) + "\n", encoding="utf-8")
+    info.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(info.parent), prefix=".BUILD.json.", suffix=".tmp", delete=False) as fh:
+            tmp_path = fh.name
+            fh.write(json.dumps(meta, indent=1) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, info)
+    except BaseException:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
     copied = ht.stage_tables(stage_dir, archs, version, tables)
     left = ht.missing_report(archs, version, tables)
     for arch, have in left.items():

@@ -189,8 +189,8 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
     constexpr int SGN = (WT == T_IQ2_XXS || WT == T_IQ2_XS || WT == T_IQ2_S || WT == T_IQ3_XXS || WT == T_IQ3_S)
                             ? sign_entries(WT) : 1;
     __shared__ __align__(16) uint4 ssign[SGN];                   // the signs of a sign byte, as byte masks
-    __shared__ int srow[kTileRows];
-    __shared__ float hs_sep[(GU && !ALIAS) ? kTileRows : 1][65];
+    __shared__ __align__(16) int srow[kTileRows];
+    __shared__ __align__(16) float hs_sep[(GU && !ALIAS) ? kTileRows : 1][65];
     static_assert(!ALIAS || (size_t) kTileRows * 65 * 4 <= (size_t) 2 * NW_ROWS * WLD, "H tile must fit the weight buffers");
     float(*hs)[65] = ALIAS ? reinterpret_cast<float(*)[65]>(wtbuf) : hs_sep;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
@@ -439,7 +439,7 @@ native_f16_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
     __shared__ __align__(16) uint8_t lds[STAGE_BYTES];
     __shared__ __align__(16) uint8_t sgrid[GB];
     __shared__ __align__(16) uint4 ssign[SGN];
-    __shared__ int srow[BN];
+    __shared__ __align__(16) int srow[BN];
     uint8_t* s_w = lds;
     auto* s_sc = reinterpret_cast<uint32_t*>(lds + ROWS * WLD8);
     auto* s_act = reinterpret_cast<uint4*>(lds + W_BYTES);

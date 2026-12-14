@@ -18,7 +18,14 @@
             img_cap = need;
         }
         if (need > 0) CK(cudaMemcpy(d_img, rows.data(), need * 4, cudaMemcpyHostToDevice));
-        if (!mrope.empty()) CK(cudaMemcpy(d_mtab, mrope.data(), mrope.size() * 4, cudaMemcpyHostToDevice));
+        if (!mrope.empty()) {
+            if (!d_mtab || mrope.size() > (size_t) ctx * 3) {
+                std::fprintf(stderr, "strata-q36: mrope table size %zu exceeds allocated ctx*3 (%zu)\n",
+                             mrope.size(), (size_t) ctx * 3);
+                std::exit(1);
+            }
+            CK(cudaMemcpy(d_mtab, mrope.data(), mrope.size() * 4, cudaMemcpyHostToDevice));
+        }
         img_map = cell_row;
         img_prompt_cells = n_prompt;
         img_active = true;
@@ -261,6 +268,8 @@
         rows_mode = true;
         rows_G = T;
         rows_deferred = true;
+        no_ext_step = q36_env_flag("STRATA_Q36_NO_EXT");
+        peer_vs_c0_step = q36_env_peer_vs_c0();
         run_graph_key(3000 + T, [&] {
             K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok_m, T, N, y, st);
             k_rms_ld<<<T, kThreads, 0, st>>>(y, N, m->mtp_enorm, mtp_cat, 2 * N, N, m->eps);                 // [e | ...]
@@ -280,6 +289,10 @@
     }
     /// Row r's logits of the last step_rows, on the host.
     void host_logits_row(int r, std::vector<float>& out) {
+        if (r < 0 || r >= kVerify) {
+            std::fprintf(stderr, "strata-q36: host_logits_row index %d out of range [0, %d)\n", r, kVerify);
+            std::exit(1);
+        }
         out.resize((size_t) m->g.n_vocab);
         CK(cudaMemcpyAsync(out.data(), logits + (size_t) r * m->g.n_vocab, out.size() * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));

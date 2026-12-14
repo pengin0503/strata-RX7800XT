@@ -8,6 +8,7 @@ import json
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -46,7 +47,7 @@ def run(cfg, port, tag):
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=5) as r:
                     if r.status == 200:
                         break
-            except Exception:
+            except (urllib.error.URLError, OSError):
                 pass
             time.sleep(2)
         post(port, "Say hi.", 8)

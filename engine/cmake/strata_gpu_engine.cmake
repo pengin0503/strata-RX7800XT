@@ -124,6 +124,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(STRATA_IQ3_SWAR_NEG)
     target_compile_definitions(strata_kernels PUBLIC STRATA_IQ3_SWAR_NEG=1)
   endif()
+  option(STRATA_IQ3S_RAW_PAIR "Enable OddRail-55 raw_pair uint2 XOR sign table for IQ3_S (type 21)" ON)
+  target_compile_definitions(strata_kernels PUBLIC STRATA_IQ3S_RAW_PAIR=$<BOOL:${STRATA_IQ3S_RAW_PAIR}>)
   # Exact gfx1100 prompt scorer (PR1825 method port): optional standalone test,
   # also available where the published source omits tests/.
   option(STRATA_PARITY_GFX1100_QSA_SCORES "Build the exact gfx1100 QSA score/ID check" OFF)
@@ -288,6 +290,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # FMA changes tie results. The embedding gather also relies on separately rounded operations.
     set_source_files_properties(src/kernels/cuda/elementwise.cu src/kernels/cuda/quantize_act.cu
       PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    # R27: Bit-exact gfx11 (RDNA3 RX 7800 XT) AMDGPU LLVM codegen flags: fuses adjacent v_mov_b32_dpp + ALU
+    # into v_*_dpp without altering IEEE-754 rounding, and removes device ABI call overhead/scratch spills.
+    if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx11")
+      target_compile_options(strata_kernels PRIVATE
+        "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-mllvm -amdgpu-dpp-combine=true>"
+        "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-mllvm -amdgpu-early-inline-all=true>"
+        "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-mllvm -amdgpu-function-calls=false>")
+    endif()
   endif()
 
   set(STRATA_ORACLE_SOURCE_DIR "" CACHE PATH "Pinned llama.cpp source for independent CUDA parity tests")

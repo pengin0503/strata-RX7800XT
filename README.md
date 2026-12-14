@@ -11,17 +11,25 @@
 他の環境での動作は保証しません。不具合の報告や質問は本家
 [Niko1221/Strata](https://github.com/Niko1221/Strata) へお願いします。
 
-## The only target machine
+## Target machine & supported Linux scope (Round 32, 2026-12-14)
 
 | | |
 |---|---|
-| GPU | AMD Radeon RX 7800 XT (gfx1101, 16 GB) |
-| CPU | AMD Ryzen 7 9700X |
+| Primary GPU | AMD Radeon RX 7800 XT (`gfx1101`, 16 GiB VRAM, 60 CUs, Wave32, 64 MiB MALL) — ROCm 10.2 (`STRATA_HIP_SAFE_CAP_MIB=15872` headless) |
+| Secondary / Expansion GPU | NVIDIA GeForce RTX 3060 (`sm_86`, Linux CUDA, multi-GPU / split-engine preserved) |
+| CPU | AMD Ryzen 7 9700X (Zen 5 AVX-512; AVX2 & portable fallbacks preserved) |
 | RAM | 32 GB DDR5 |
-| OS | Windows |
+| OS | **Ubuntu 24.04.5 LTS (Linux exclusive — Windows/WDDM/DXGI support retired in R32)** |
 
 The optimisations live on the **`rx7800xt-opt`** branch. The `main` branch
 is an unmodified mirror of upstream.
+
+### Round 17–32 Highlights (`Qwen4-35B-A3B` Swift GGUF & Engine Quality)
+
+- **4-in-1 Fused PLE Kernel (`STRATA_Q4_FUSED_PLE=1`, default ON, `Delta-KLD=0.0`)**: Fuses `hc_norm(ple_key)` + `hc_norm(h)` + `ple_gate` + `hc_norm(gv)` into a single `ple_norm_gate_norm_fused` launch (`engine/src/q4lite/q4_glue.cu`), keeping `D=2048` in VGPRs across both `gfx1101` (ROCm 10.2) and `sm_86` (CUDA RTX 3060) and eliminating 3 launches + 6 global VRAM passes per PLE layer.
+- **Wave32 DPP Consolidation & Zero Alignment Violations**: Unified Wave32 butterfly shuffles/reductions onto `strata::core::wave32_*` (`hip_wave32_primitives.cuh`), fixed `old=0, bound_ctrl=false` DPP bugs and strict-aliasing UB, and achieved **P0=0 / P1=0 / P2=0** across 234 GPU kernel files (`tools/audit_shared_align.py`).
+- **Ubuntu Linux Exclusive Slimming (R32)**: Retired Windows/WDDM/DXGI scripts, `.ps1`/`.bat` tooling, and `win11_wddm_fixed_arena.hpp` while keeping Linux CUDA (`sm_86`), multi-GPU/split-engine, and CPU AVX2/portable fallbacks intact.
+- **Full RX 7800 XT Feature Wiring (R31)**: Wired all non-rejected RX 7800 XT engine/serve/UI modules (`pending_cuda_error`, `rx7800xt_waste_cut`, `layer_knapsack_cache`, `mtp_expert_prefetch`, `kv_elastic_rx7800xt`, `mix_spec_prob`, `agent_harness`, `entropy_spec_coscheduler`, `vram_ledger`, `Rx7800XtHeaderPill`, `os-runtime-profile`, `LocalRlhfSetting`, `LocalRlhfCompareCard`), while keeping benchmark-rejected experiments (`alesha-v3`, `rdna3_bf16_wmma_fa`, `qsa_indexer_int8_hip`) OFF.
 
 ## Qwen4-35B-A3B (newest work, 2026-12-07)
 

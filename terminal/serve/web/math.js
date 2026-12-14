@@ -124,16 +124,27 @@
   }
   // hydrate(container): draw the placeholders in a container. A formula drawn before is placed at once, so a streaming
   // answer that is rebuilt on every frame does not flicker back to source text.
+  function hydrateSlot(slot, isStillValid) {
+    const source = decodeURIComponent(slot.dataset.math), display = slot.dataset.display === "1";
+    const known = done.get(keyOf(source, display));
+    if (known && known.ok) { place(slot, known, root.tr); return; }
+    result(source, display).then((r) => {
+      if (!isStillValid(slot)) return;
+      place(slot, r, root.tr);
+    });
+  }
   function hydrate(container) {
     const generation = container._mathGeneration = (container._mathGeneration || 0) + 1;
     for (const slot of container.querySelectorAll("[data-math]")) {
-      const source = decodeURIComponent(slot.dataset.math), display = slot.dataset.display === "1";
-      const known = done.get(keyOf(source, display));
-      if (known && known.ok) { place(slot, known, root.tr); continue; }
-      result(source, display).then((r) => {
-        if (generation !== container._mathGeneration || !container.contains(slot)) return;
-        place(slot, r, root.tr);
-      });
+      hydrateSlot(slot, (s) => generation === container._mathGeneration && container.contains(s));
+    }
+  }
+  function hydrateNodes(nodes) {
+    const isConnected = (s) => s.isConnected;
+    for (const node of nodes) {
+      if (!node || node.nodeType !== 1) continue;
+      if (node.hasAttribute("data-math")) hydrateSlot(node, isConnected);
+      for (const slot of node.querySelectorAll("[data-math]")) hydrateSlot(slot, isConnected);
     }
   }
   function script(url) {
@@ -145,7 +156,7 @@
       document.head.append(s);
     });
   }
-  const api = {split, markdown, hydrate, reset, script, result};
+  const api = {split, markdown, hydrate, hydrateNodes, reset, script, result};
   root.StrataMath = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);

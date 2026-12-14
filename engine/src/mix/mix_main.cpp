@@ -29,6 +29,7 @@
 #include <hipblas/hipblas.h>
 
 #include <algorithm>
+#include <limits>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -96,9 +97,9 @@ hipGraphExec_t capture_hip_graph(hipStream_t st, Fn&& body_fn, const char* tag) 
         throw;
     }
     const hipError_t end_err = hipStreamEndCapture(st, &g);
-    if (end_err != hipSuccess) {
+    if (end_err != hipSuccess || !g) {
         if (g) (void)hipGraphDestroy(g);
-        check_hip(end_err, tag);
+        check_hip(end_err != hipSuccess ? end_err : hipErrorInvalidValue, tag);
     }
     hipGraphExec_t inst = nullptr;
     const hipError_t inst_err = hipGraphInstantiate(&inst, g, nullptr, nullptr, 0);
@@ -725,10 +726,12 @@ struct MixRuntime {
             universal_graph_buckets.run_or_capture(key, stream, std::forward<Fn>(body_fn), tag);
             return;
         }
-        if (fallback_exec && fallback_sig != topo_sig) {
-            if (stream) (void)hipStreamSynchronize(stream);
-            (void)hipGraphExecDestroy(fallback_exec);
-            fallback_exec = nullptr;
+        if (fallback_sig != topo_sig) {
+            if (fallback_exec) {
+                if (stream) (void)hipStreamSynchronize(stream);
+                (void)hipGraphExecDestroy(fallback_exec);
+                fallback_exec = nullptr;
+            }
             fallback_warmed = false;
         }
         if (!fallback_warmed) {
@@ -745,6 +748,7 @@ struct MixRuntime {
     }
 
 #include "mix_runtime_init.inl"
+#include "mix_spec_prob.hpp"
 #include "mix_runtime_decode.inl"
 #include "mix_runtime_prefill.inl"
 
@@ -839,6 +843,68 @@ int main(int argc, char** argv) {
     std::string dump_logits_path;
     bool serve_mode = false;
 
+    // Opt-in Track 1-4 runtime flags (all default OFF unless opted in via env or CLI).
+    bool cli_track14_lossless_sampler = false;
+    bool cli_track14_sampler_preset_set = false;
+    strata::mix::SamplerPreset cli_track14_sampler_preset = strata::mix::SamplerPreset::ExactGreedy;
+    bool cli_track14_composite_drafter = false;
+    bool cli_track14_quality_guards = false;
+    bool cli_track14_json_mask = false;
+    bool cli_track14_serve_session = false;
+    bool cli_track14_yarn_leansparse = false;
+    bool cli_track14_yarn_target_ctx_set = false;
+    uint32_t cli_track14_yarn_target_ctx = 262144u;
+    uint64_t track14_seed = 0ULL;
+    bool track14_status = false;
+
+    auto parse_cli_int = [](const char* s, const char* flag, int& out) -> bool {
+        if (!s || !*s) {
+            std::fprintf(stderr, "ERROR: invalid integer for %s\n", flag);
+            return false;
+        }
+        errno = 0;
+        char* end = nullptr;
+        long long v = std::strtoll(s, &end, 10);
+        if (errno != 0 || end == s || *end != '\0' ||
+            v < static_cast<long long>(std::numeric_limits<int>::min()) ||
+            v > static_cast<long long>(std::numeric_limits<int>::max())) {
+            std::fprintf(stderr, "ERROR: invalid integer '%s' for %s\n", s, flag);
+            return false;
+        }
+        out = static_cast<int>(v);
+        return true;
+    };
+    auto parse_cli_u64 = [](const char* s, const char* flag, uint64_t& out) -> bool {
+        if (!s || !*s || s[0] == '-') {
+            std::fprintf(stderr, "ERROR: invalid unsigned integer for %s\n", flag);
+            return false;
+        }
+        errno = 0;
+        char* end = nullptr;
+        unsigned long long v = std::strtoull(s, &end, 10);
+        if (errno != 0 || end == s || *end != '\0') {
+            std::fprintf(stderr, "ERROR: invalid unsigned integer '%s' for %s\n", s, flag);
+            return false;
+        }
+        out = static_cast<uint64_t>(v);
+        return true;
+    };
+    auto parse_cli_float_finite = [](const char* s, const char* flag, float& out) -> bool {
+        if (!s || !*s) {
+            std::fprintf(stderr, "ERROR: invalid float for %s\n", flag);
+            return false;
+        }
+        errno = 0;
+        char* end = nullptr;
+        float v = std::strtof(s, &end);
+        if (errno != 0 || end == s || *end != '\0' || !std::isfinite(v)) {
+            std::fprintf(stderr, "ERROR: invalid finite float '%s' for %s\n", s, flag);
+            return false;
+        }
+        out = v;
+        return true;
+    };
+
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if ((a == "--mix" || a == "--model") && i + 1 < argc) mix_path = argv[++i];
@@ -852,11 +918,13 @@ int main(int argc, char** argv) {
         }
         else if (a == "--lora-scaled" && i + 2 < argc) {
             std::string lp = argv[++i];
-            float sc = std::stof(argv[++i]);
+            float sc = 1.0f;
+            if (!parse_cli_float_finite(argv[++i], "--lora-scaled", sc)) return 2;
             lora_specs.push_back({std::move(lp), sc});
         }
         else if (a == "--lora-scale" && i + 1 < argc) {
-            float sc = std::stof(argv[++i]);
+            float sc = 1.0f;
+            if (!parse_cli_float_finite(argv[++i], "--lora-scale", sc)) return 2;
             if (!lora_specs.empty()) {
                 lora_specs.back().scale = sc;
             } else {
@@ -871,27 +939,71 @@ int main(int argc, char** argv) {
                 spec_auto = true;
                 spec_k = 2;
             } else {
-                spec_k = std::stoi(sv);
+                if (!parse_cli_int(sv.c_str(), "--spec", spec_k)) return 2;
             }
         }
         else if (a == "--ids" && i + 1 < argc) ids_csv = argv[++i];
         else if (a == "--ids-file" && i + 1 < argc) ids_file = argv[++i];
-        else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::stoi(argv[++i]);
-        else if ((a == "--max-ctx" || a == "--ctx") && i + 1 < argc) max_ctx = std::stoi(argv[++i]);
+        else if (a == "--max-tokens" && i + 1 < argc) {
+            if (!parse_cli_int(argv[++i], "--max-tokens", max_tokens)) return 2;
+        }
+        else if ((a == "--max-ctx" || a == "--ctx") && i + 1 < argc) {
+            if (!parse_cli_int(argv[++i], a.c_str(), max_ctx)) return 2;
+        }
         else if (a == "--prefill-chunk" && i + 1 < argc) {
             std::string cv = argv[++i];
             if (cv == "auto") { prefill_chunk = -1; prefill_chunk_explicit = true; }
-            else { prefill_chunk = std::stoi(cv); prefill_chunk_explicit = true; }
+            else {
+                if (!parse_cli_int(cv.c_str(), "--prefill-chunk", prefill_chunk)) return 2;
+                prefill_chunk_explicit = true;
+            }
         }
-        else if (a == "--prefill-len" && i + 1 < argc) prefill_repeat = std::stoi(argv[++i]);
-        else if (a == "--cap-mib" && i + 1 < argc) cap_mib = std::stoull(argv[++i]);
-        else if (a == "--graph" && i + 1 < argc) use_graph = (std::stoi(argv[++i]) != 0);
+        else if (a == "--prefill-len" && i + 1 < argc) {
+            if (!parse_cli_int(argv[++i], "--prefill-len", prefill_repeat)) return 2;
+        }
+        else if (a == "--cap-mib" && i + 1 < argc) {
+            if (!parse_cli_u64(argv[++i], "--cap-mib", cap_mib)) return 2;
+        }
+        else if (a == "--graph" && i + 1 < argc) {
+            int gval = 0;
+            if (!parse_cli_int(argv[++i], "--graph", gval)) return 2;
+            use_graph = (gval != 0);
+        }
         else if (a == "--kv" && i + 1 < argc) kv_name = argv[++i];
         else if (a == "--kv-hybrid") kv_hybrid = true;
         else if (a == "--kv-cold-q4") { kv_hybrid = true; kv_cold_q4 = true; }
-        else if (a == "--kv-hybrid-vram-layers" && i + 1 < argc) { kv_hybrid = true; kv_hybrid_vram_layers = std::stoi(argv[++i]); }
+        else if (a == "--kv-hybrid-vram-layers" && i + 1 < argc) {
+            kv_hybrid = true;
+            if (!parse_cli_int(argv[++i], "--kv-hybrid-vram-layers", kv_hybrid_vram_layers)) return 2;
+        }
         else if (a == "--dump-logits" && i + 1 < argc) dump_logits_path = argv[++i];
         else if (a == "--debug") debug = true;
+        else if (a == "--track14-lossless-sampler") cli_track14_lossless_sampler = true;
+        else if (a == "--track14-sampler-preset" && i + 1 < argc) {
+            const char* pv = argv[++i];
+            if (!strata::mix::detail::parse_sampler_preset_str(pv, cli_track14_sampler_preset)) {
+                std::fprintf(stderr, "ERROR: unknown --track14-sampler-preset '%s' (supported: exact_greedy, code_json, ja_chat, think_reasoning)\n", pv);
+                return 2;
+            }
+            cli_track14_sampler_preset_set = true;
+        }
+        else if (a == "--track14-composite-drafter") cli_track14_composite_drafter = true;
+        else if (a == "--track14-quality-guards") cli_track14_quality_guards = true;
+        else if (a == "--track14-json-mask") cli_track14_json_mask = true;
+        else if (a == "--track14-serve-session") cli_track14_serve_session = true;
+        else if (a == "--track14-yarn-leansparse") cli_track14_yarn_leansparse = true;
+        else if (a == "--track14-yarn-target-ctx" && i + 1 < argc) {
+            const char* yv = argv[++i];
+            if (!strata::mix::detail::parse_yarn_target_ctx_str(yv, cli_track14_yarn_target_ctx)) {
+                std::fprintf(stderr, "ERROR: unsupported --track14-yarn-target-ctx '%s' (supported: 262144, 524288, 1048576)\n", yv);
+                return 2;
+            }
+            cli_track14_yarn_target_ctx_set = true;
+        }
+        else if (a == "--track14-seed" && i + 1 < argc) {
+            if (!parse_cli_u64(argv[++i], "--track14-seed", track14_seed)) return 2;
+        }
+        else if (a == "--track14-status") track14_status = true;
     }
     if (!lora_info_path.empty()) {
         strata::mix::GgufLoraInspectReport rep{};
@@ -913,15 +1025,76 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(rep.estimated_vram_bytes));
         return 0;
     }
-    // Startup hard-lock validation (STRATA_HC_Q8=0, STRATA_KV_FP8=0, STRATA_DRIVE_TEMP unset,
-    // STRATA_MIX_TREE_VERIFY=0, single-LoRA invariant across STRATA_LORA_ADAPTERS & STRATA_MIX_LORAS).
+    // Startup hard-lock & Track 1-4 opt-in config validation (STRATA_HC_Q8=0, STRATA_KV_FP8=0,
+    // STRATA_DRIVE_TEMP unset, STRATA_MIX_TREE_VERIFY=0, single-LoRA invariant).
+    const auto env_parsed = strata::mix::parse_config_from_process_env();
+    if (!env_parsed.validation.ok) {
+        std::fprintf(stderr, "ERROR: startup runtime hard-lock validation failed: %s\n",
+                     env_parsed.validation.summary().c_str());
+        return 2;
+    }
+    strata::mix::Track14RuntimeConfig track14_cfg = env_parsed.config;
     {
-        const auto env_parsed = strata::mix::parse_config_from_process_env();
-        if (!env_parsed.validation.ok) {
-            std::fprintf(stderr, "ERROR: startup runtime hard-lock validation failed: %s\n",
-                         env_parsed.validation.summary().c_str());
+        const char* env_cd = std::getenv("STRATA_MIX_ENABLE_COMPOSITE_DRAFTER");
+        if (!env_cd || env_cd[0] == '\0') track14_cfg.enable_composite_drafter = false;
+        const char* env_qg = std::getenv("STRATA_MIX_ENABLE_QUALITY_GUARDS");
+        if (!env_qg || env_qg[0] == '\0') track14_cfg.enable_quality_guards = false;
+    }
+    if (cli_track14_lossless_sampler) track14_cfg.enable_lossless_sampler = true;
+    if (cli_track14_sampler_preset_set) track14_cfg.sampler_preset = cli_track14_sampler_preset;
+    if (cli_track14_composite_drafter) track14_cfg.enable_composite_drafter = true;
+    if (cli_track14_quality_guards) track14_cfg.enable_quality_guards = true;
+    if (cli_track14_json_mask) track14_cfg.enable_json_grammar_mask = true;
+    if (cli_track14_serve_session) track14_cfg.enable_serve_session = true;
+    if (cli_track14_yarn_leansparse) track14_cfg.enable_yarn_leansparse = true;
+    if (cli_track14_yarn_target_ctx_set) track14_cfg.yarn_target_ctx = cli_track14_yarn_target_ctx;
+    if (!lora_specs.empty()) {
+        track14_cfg.lora_adapters.clear();
+        track14_cfg.lora_adapters.reserve(lora_specs.size());
+        for (const auto& sp : lora_specs) track14_cfg.lora_adapters.push_back(sp.path);
+    }
+    if (track14_cfg.lora_adapters.size() > 1) {
+        std::fprintf(stderr, "ERROR: single LoRA only invariant violated (%zu adapters requested)\n",
+                     track14_cfg.lora_adapters.size());
+        return 2;
+    }
+    {
+        const auto track14_val = strata::mix::validate_config(track14_cfg);
+        if (!track14_val.ok) {
+            std::fprintf(stderr, "ERROR: Track 1-4 runtime validation failed: %s\n",
+                         track14_val.summary().c_str());
             return 2;
         }
+    }
+    if (track14_status) {
+        std::printf("TRACK14 STATUS: baseline=%s lossless_sampler=%d composite_drafter=%d quality_guards=%d json_mask=%d serve_session=%d yarn_leansparse=%d yarn_target_ctx=%u seed=%llu loras=%zu\n",
+                    track14_cfg.is_exact_baseline_mode() ? "ON" : "OFF",
+                    track14_cfg.enable_lossless_sampler ? 1 : 0,
+                    track14_cfg.enable_composite_drafter ? 1 : 0,
+                    track14_cfg.enable_quality_guards ? 1 : 0,
+                    track14_cfg.enable_json_grammar_mask ? 1 : 0,
+                    track14_cfg.enable_serve_session ? 1 : 0,
+                    track14_cfg.enable_yarn_leansparse ? 1 : 0,
+                    static_cast<unsigned>(track14_cfg.yarn_target_ctx),
+                    static_cast<unsigned long long>(track14_seed),
+                    track14_cfg.lora_adapters.size());
+        return 0;
+    }
+    if (max_tokens < 0 || max_tokens > (1 << 24)) {
+        std::fprintf(stderr, "ERROR: --max-tokens must be in [0, %d]\n", (1 << 24));
+        return 2;
+    }
+    if (max_ctx < 16 || max_ctx > (1 << 24)) {
+        std::fprintf(stderr, "ERROR: --max-ctx must be in [16, %d]\n", (1 << 24));
+        return 2;
+    }
+    if (prefill_repeat < 0 || prefill_repeat > (1 << 24)) {
+        std::fprintf(stderr, "ERROR: --prefill-len must be in [0, %d]\n", (1 << 24));
+        return 2;
+    }
+    if (kv_hybrid_vram_layers < -1) {
+        std::fprintf(stderr, "ERROR: --kv-hybrid-vram-layers must be >= -1\n");
+        return 2;
     }
     if (!prefill_chunk_explicit) {
         if (const char* env_chunk = std::getenv("STRATA_MIX_PREFILL_CHUNK")) {
@@ -988,8 +1161,15 @@ int main(int argc, char** argv) {
                 prompt_ids.push_back(base[prompt_ids.size() % base.size()]);
             }
         }
-        if (max_ctx < static_cast<int>(prompt_ids.size()) + max_tokens + 16) {
-            max_ctx = static_cast<int>(prompt_ids.size()) + max_tokens + 64;
+        const int64_t min_ctx64 = static_cast<int64_t>(prompt_ids.size()) + static_cast<int64_t>(max_tokens) + 16;
+        if (min_ctx64 > static_cast<int64_t>(1 << 24)) {
+            std::fprintf(stderr, "ERROR: prompt length + max_tokens exceeds maximum context (%d)\n", (1 << 24));
+            return 2;
+        }
+        if (static_cast<int64_t>(max_ctx) < min_ctx64) {
+            const int64_t expanded = std::min<int64_t>(static_cast<int64_t>(1 << 24),
+                                                       static_cast<int64_t>(prompt_ids.size()) + static_cast<int64_t>(max_tokens) + 64);
+            max_ctx = static_cast<int>(expanded);
         }
     }
 
@@ -1192,7 +1372,8 @@ int main(int argc, char** argv) {
     long sam_overrides = 0;
     if (use_autosam) {
         const char* env_sm = std::getenv("STRATA_MTP_AUTOSAM_MIN_MATCH");
-        const int min_m = (env_sm && std::atoi(env_sm) >= 3) ? std::atoi(env_sm) : 3;
+        const int parsed_sm = env_sm ? std::atoi(env_sm) : 0;
+        const int min_m = (parsed_sm >= 3) ? parsed_sm : 3;
         autosam.init(min_m);
         autosam.push_batch_2way(prompt_ids.data(), prompt_ids.size());
     }

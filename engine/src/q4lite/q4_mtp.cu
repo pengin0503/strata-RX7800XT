@@ -103,10 +103,12 @@ bool Q4Mtp::spec_prime(int pn, int d1, int* drafts, std::string& err) {
         if (!cu_ok(cudaMemcpyAsync(I.d_pn, &hp[0], sizeof(int), cudaMemcpyHostToDevice, s), "pn H2D", err) || !cu_ok(cudaMemcpyAsync(I.d_dr, &hp[1], sizeof(int), cudaMemcpyHostToDevice, s), "d1 H2D", err))
             return false;
     }
+    I.reset_round_env();
     for (int j = 1; j < run_k; ++j)
         if (!I.draft_step(j, err)) return false;
     gpu::pack_report(I.d_pn, I.d_pn, I.d_dr, I.d_conf, I.d_report, s);   // (keep / am slots unused here)
     if (!cu_ok(cudaMemcpyAsync(I.h_report, I.d_report, 40 * sizeof(int), cudaMemcpyDeviceToHost, s), "report D2H", err) || !cu_ok(cudaStreamSynchronize(s), "spec_prime", err)) return false;
+    I.h_ids_inflight = false;
     for (int j = 0; j < run_k; ++j) drafts[j] = I.h_report[17 + j];
     for (int j = run_k; j < I.K; ++j) drafts[j] = d1;
     return true;
@@ -124,10 +126,11 @@ bool Q4Mtp::Impl::run_graph(cudaGraphExec_t& ge, int& state, BodyFn&& body_fn, s
         const bool bok = body_fn(s);
         cudaGraph_t g = nullptr;
         cudaError_t e = cudaStreamEndCapture(s, &g);
-        if (!bok || e != cudaSuccess) { if (g) cudaGraphDestroy(g); if (e != cudaSuccess) err = std::string("MTP graph end: ") + cudaGetErrorString(e); return false; }
+        if (!bok || e != cudaSuccess || !g) { if (g) cudaGraphDestroy(g); if (e != cudaSuccess) err = std::string("MTP graph end: ") + cudaGetErrorString(e); else if (bok) err = "MTP graph end: null graph"; return false; }
+        if (ge) { cudaGraphExecDestroy(ge); ge = nullptr; }
         e = cudaGraphInstantiate(&ge, g, 0);
         cudaGraphDestroy(g);
-        if (e != cudaSuccess) { err = std::string("MTP graph instantiate: ") + cudaGetErrorString(e); return false; }
+        if (e != cudaSuccess) { ge = nullptr; err = std::string("MTP graph instantiate: ") + cudaGetErrorString(e); return false; }
         state = 2;
     }
     return cu_ok(cudaGraphLaunch(ge, s), "MTP graph launch", err);
@@ -150,6 +153,13 @@ bool Q4Mtp::set_tail(int T, std::string& err) {
     if (!I.arena) { err = "Q4Mtp::set_tail before init"; return false; }
     if (T < 0 || T > 8) { err = "--mtp-tail: 0..8"; return false; }
     if (T > 0 && I.d_Rtail == nullptr && !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_Rtail), static_cast<size_t>(8) * I.c.hcD() * sizeof(float)), "MTP tail rows", err)) return false;
+    if (I.tail != T) {
+        if (I.s) (void)cudaStreamSynchronize(I.s);
+        for (int n = 0; n < 17; ++n) {
+            if (I.gref_t[n]) { cudaGraphExecDestroy(I.gref_t[n]); I.gref_t[n] = nullptr; }
+            I.gstate_ref_t[n] = 0;
+        }
+    }
     I.tail = T;
     return true;
 }
@@ -160,6 +170,7 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
     Impl& I = *p_;
     cudaStream_t s = I.s;
     if (N < 2 || N > 16) { err = "spec: window size out of range (2..16)"; return false; }   // N = K + 1 for MTP windows; host-drafted windows (--lookup) are 2..16 wide
+    I.reset_round_env();
     auto refresh = [&](cudaStream_t st) -> bool {
         gpu::build_refresh_ids(sd.ids, sd.am, sd.keep, N, I.d_ids, st);
         attn_win_set_pos_dev(I.as, I.win, sd.p0, 0, N, st);
@@ -187,6 +198,7 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
         if (!I.draft_step(j, err)) return false;
     gpu::pack_report(sd.keep, sd.am, I.d_dr, I.d_conf, I.d_report, s);
     if (!cu_ok(cudaMemcpyAsync(I.h_report, I.d_report, 40 * sizeof(int), cudaMemcpyDeviceToHost, s), "report D2H", err) || !cu_ok(cudaStreamSynchronize(s), "spec round", err)) return false;
+    I.h_ids_inflight = false;
     std::memcpy(rep, I.h_report, 40 * sizeof(int));
     return true;
 }

@@ -257,8 +257,9 @@ struct GgufLoraHost {
     }
 
     static float compute_effective_scale(float alpha, int rank, float u_scale) {
-        if (rank <= 0) return 0.0f;
-        return (alpha > 0.0f) ? (u_scale * alpha / static_cast<float>(rank)) : u_scale;
+        if (rank <= 0 || !std::isfinite(alpha) || !std::isfinite(u_scale)) return 0.0f;
+        const float eff = (alpha > 0.0f) ? (u_scale * alpha / static_cast<float>(rank)) : u_scale;
+        return std::isfinite(eff) ? eff : 0.0f;
     }
 
     void set_layer_scale(int il, float s) {

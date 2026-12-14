@@ -218,10 +218,11 @@ def _watch(child: subprocess.Popen) -> None:
 
 def release(child: subprocess.Popen | None) -> None:
     """The child has been reaped (or ended on purpose): stop watching it. Harmless where nothing is watching."""
-    if child is None:
+    pid = getattr(child, "pid", None)
+    if pid is None:
         return
     with _watchers_lock:
-        watcher = _watchers.pop(child.pid, None)
+        watcher = _watchers.pop(pid, None)
     if watcher is not None:
         _stop_watcher(watcher)
 
@@ -340,11 +341,13 @@ def popen(args, role: str = "engine", **kw) -> subprocess.Popen:
             for c in dead:
                 _children.discard(c)
             _children.add(child)
-    try:
-        token = procs.write_record(child.pid, role, profile=os.environ.get("STRATA_RUNTIME_PROFILE") or None)
-        threading.Thread(target=_after_exit, args=(child, token), name="strata-lifeline-reaper", daemon=True).start()
-    except Exception:  # noqa: BLE001 - a record is a safety net, never a reason to fail a start
-        pass
+    pid = getattr(child, "pid", None)
+    if isinstance(pid, int):
+        try:
+            token = procs.write_record(pid, role, profile=os.environ.get("STRATA_RUNTIME_PROFILE") or None)
+            threading.Thread(target=_after_exit, args=(child, token), name="strata-lifeline-reaper", daemon=True).start()
+        except (OSError, RuntimeError, ValueError):
+            pass
     return child
 
 

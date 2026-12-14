@@ -337,8 +337,8 @@ __global__ void __launch_bounds__(WARPS * 32) dense_i8_tc_decode_kernel(
     const size_t rbytes = row_bytes_of(GTYPE, n_in);
 
     __shared__ alignas(16) int8_t s_xq[MAX_T * 256];
-    __shared__ float s_dx[MAX_T * 8];
-    __shared__ float s_xs[MAX_T * 8];
+    __shared__ __align__(16) float s_dx[MAX_T * 8];
+    __shared__ __align__(16) float s_xs[MAX_T * 8];
     __shared__ alignas(16) uint32_t s_w[WARPS][16][chunk_u32_of<GTYPE>()];
 
     float acc[NTILES][4];
@@ -443,8 +443,8 @@ __global__ void __launch_bounds__(256) dense_i8_tc_prefill_kernel(
     const size_t rbytes = row_bytes_of(GTYPE, (int) K);
 
     __shared__ alignas(16) int8_t s_xq[BN * 256];
-    __shared__ float s_dx[BN * 8];
-    __shared__ float s_xs[BN * 8 * kXsMul];
+    __shared__ __align__(16) float s_dx[BN * 8];
+    __shared__ __align__(16) float s_xs[BN * 8 * kXsMul];
     __shared__ alignas(16) uint32_t s_grid[grid_u32_of<GTYPE>()];
     stage_type_grid<GTYPE>(s_grid, tid, 256);
 

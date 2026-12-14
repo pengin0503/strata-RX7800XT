@@ -71,8 +71,10 @@ inline float dot_f32_fast(const float* a, const float* b, int n) noexcept {
 // a prompt matmul reads each weight row from memory once and reuses it for all M rows from L1.  Every y[m][n] is the same dot product as before, so the result does
 // not depend on the thread count.  (It used to be parallel over m, and not at all when M * N < 4096: the q / k / v / o projections of a decode step ran on one thread.)
 void matmul_f32(const float* x, const float* w, float* y, int M, int N, int K, const float* bias = nullptr) {
+#ifdef _OPENMP
     const bool par = static_cast<size_t>(M) * static_cast<size_t>(N) * static_cast<size_t>(K) >= (static_cast<size_t>(1) << 20);
     #pragma omp parallel for schedule(static) if (par)
+#endif
     for (int n = 0; n < N; ++n) {
         const float* wn = w + static_cast<size_t>(n) * K;
         const float bn = bias ? bias[n] : 0.0f;
@@ -470,7 +472,7 @@ public:
 
         // 2. Run all 48 virtual visits (L0..5 x1, L6..17 x3 passes, L18..23 x1)
         int visit = 0;
-        auto run_visit = [&](int ip, int pass_idx, const std::vector<float>* msgs) -> bool {
+        auto run_visit = [&](int ip, int /*pass_idx*/, const std::vector<float>* msgs) -> bool {
             maybe_tap(visit, cur);
             const std::string p = "model.llm.layers." + std::to_string(ip);
             const bool is_swa = c_.is_swa[ip] != 0;
@@ -483,7 +485,9 @@ public:
             if (ip > 0) {
                 const auto& q_res = trunk_f32_.at("model.llm.attn_res.attn_queries." + std::to_string(ip - 1));
                 const int nq = is_swa ? 1 : 3;
+#ifdef _OPENMP
                 #pragma omp parallel for schedule(static) if (B > 1)
+#endif
                 for (int b = 0; b < B; ++b) {
                     std::vector<const float*> blk_ptrs(blocks.size());
                     for (size_t k = 0; k < blocks.size(); ++k) blk_ptrs[k] = blocks[k].data() + static_cast<size_t>(b) * D;
@@ -511,7 +515,9 @@ public:
                     const float* wd = trunk_f32_.at(cp + ".down_weight").data();
                     const float* wg = trunk_f32_.at(cp + ".gain_weight").data();
                     const float* wf = trunk_f32_.at(cp + ".forget_weight").data();
+#ifdef _OPENMP
                     #pragma omp parallel for schedule(static) if (B > 1)
+#endif
                     for (int b = 0; b < B; ++b) {
                         std::vector<float> out_c(D);
                         loop_control_f32(ins[j]->data() + static_cast<size_t>(b) * D,
@@ -672,7 +678,6 @@ public:
 
                 // Compute relative-position bias table[h, d] for d in 0..min(pos_b, rel_extent)
                 const int k_start = is_swa ? std::max(0, pos_b - c_.swa_win + 1) : 0;
-                const int k_len = pos_b - k_start + 1;
                 const int max_d = std::min(pos_b, c_.rel_extent - 1);
                 for (int h = 0; h < c_.n_head; ++h) {
                     const float* rh = rb + h * c_.d_rel;
@@ -761,7 +766,9 @@ public:
             residual = cur;
             const auto& mlp_q = trunk_f32_.at("model.llm.attn_res.mlp_queries." + std::to_string(ip));
             std::vector<float> mlp_in(B * D);
+#ifdef _OPENMP
             #pragma omp parallel for schedule(static) if (B > 1)
+#endif
             for (int b = 0; b < B; ++b) {
                 std::vector<const float*> blk_ptrs(blocks.size());
                 for (size_t k = 0; k < blocks.size(); ++k) blk_ptrs[k] = blocks[k].data() + static_cast<size_t>(b) * D;
@@ -773,7 +780,9 @@ public:
                 const float* wd = trunk_f32_.at(cp + ".down_weight").data();
                 const float* wg = trunk_f32_.at(cp + ".gain_weight").data();
                 const float* wf = trunk_f32_.at(cp + ".forget_weight").data();
+#ifdef _OPENMP
                 #pragma omp parallel for schedule(static) if (B > 1)
+#endif
                 for (int b = 0; b < B; ++b) {
                     std::vector<float> out_c(D);
                     loop_control_f32(mlp_in.data() + static_cast<size_t>(b) * D,
@@ -901,7 +910,9 @@ public:
                     }
                 }
 
+#ifdef _OPENMP
                 #pragma omp parallel for schedule(dynamic)
+#endif
                 for (int wi = static_cast<int>(w0); wi < static_cast<int>(w1); ++wi) {
                     const int eid = active_exps[wi];
                     const int dir_idx = model_->dir_index_of[ip * c_.n_experts + eid];
@@ -929,11 +940,15 @@ public:
                         if (cold_store_.wait_gate_up(cslot)) {
                             body_ptr = wave_ptrs[static_cast<size_t>(wi) - w0];
                         } else {
+#ifdef _OPENMP
                             #pragma omp critical
+#endif
                             { io_ok = false; io_err = "cold NVMe gate+up read failed"; }
                         }
                     } else {
+#ifdef _OPENMP
                         #pragma omp critical
+#endif
                         {
                             std::string e2;
                             if (!model_->read_expert_body(dir_idx, disk_buf, e2)) {
@@ -951,7 +966,9 @@ public:
                                                    ent.dn_offset, xe.data(), m, D, c_.inter, exp_y[wi].data(),
                                                    cslot >= 0 ? dw_cb : nullptr, &dw_ctx);
                         if (cslot >= 0 && !dw_ctx.ok) {
+#ifdef _OPENMP
                             #pragma omp critical
+#endif
                             { io_ok = false; io_err = "cold NVMe down read failed"; }
                         }
                     }
@@ -1024,7 +1041,9 @@ public:
                 if (p_idx > 0) {
                     msgs.resize(static_cast<size_t>(B) * 4 * D);
                     const float* mq = msg_queries_[ip].data();
+#ifdef _OPENMP
                     #pragma omp parallel for schedule(static) if (B > 1)
+#endif
                     for (int b = 0; b < B; ++b) {
                         std::vector<const float*> bank_ptrs(bank.size());
                         for (size_t k = 0; k < bank.size(); ++k) bank_ptrs[k] = bank[k].data() + static_cast<size_t>(b) * D;
@@ -1046,7 +1065,9 @@ public:
         const auto& out_q = trunk_f32_.at("model.llm.attn_res.output_query");
         const auto& out_nw = trunk_f32_.at("model.llm.norm.weight");
         std::vector<float> h_norm(static_cast<size_t>(B) * D);
+#ifdef _OPENMP
         #pragma omp parallel for schedule(static) if (B > 1)
+#endif
         for (int b = 0; b < B; ++b) {
             std::vector<const float*> blk_ptrs(blocks.size());
             for (size_t k = 0; k < blocks.size(); ++k) blk_ptrs[k] = blocks[k].data() + static_cast<size_t>(b) * D;
@@ -1079,14 +1100,21 @@ public:
             for (int b = 0; b < B; ++b) if (batch.want_logits[b]) want_idx.push_back(b);
             const int n_want = static_cast<int>(want_idx.size());
             if (n_want > 0) {
-                #pragma omp parallel for schedule(static)
-                for (int v = 0; v < V; ++v) {
-                    float wrow[4096];  // D=2304 <= 4096
-                    decode_packed_row(unemb_pk, v, wrow);
-                    for (int wi = 0; wi < n_want; ++wi) {
-                        const float* hb = h_norm.data() + static_cast<size_t>(want_idx[wi]) * D;
-                        const float z = dot_f32_fast(hb, wrow, D);
-                        logits_out[static_cast<size_t>(wi) * V + v] = cap * std::tanh(z * inv_cap);
+#ifdef _OPENMP
+                #pragma omp parallel
+#endif
+                {
+                    std::vector<float> wrow(static_cast<size_t>(D));
+#ifdef _OPENMP
+                    #pragma omp for schedule(static)
+#endif
+                    for (int v = 0; v < V; ++v) {
+                        decode_packed_row(unemb_pk, v, wrow.data());
+                        for (int wi = 0; wi < n_want; ++wi) {
+                            const float* hb = h_norm.data() + static_cast<size_t>(want_idx[wi]) * D;
+                            const float z = dot_f32_fast(hb, wrow.data(), D);
+                            logits_out[static_cast<size_t>(wi) * V + v] = cap * std::tanh(z * inv_cap);
+                        }
                     }
                 }
             }
@@ -1247,21 +1275,27 @@ public:
             // Deterministic first-max argmax over unpadded vocab (softcap is strictly monotone!)
             int32_t best_id = 0;
             float best_z = -1e30f;
+#ifdef _OPENMP
             #pragma omp parallel
+#endif
             {
                 int32_t loc_id = 0;
                 float loc_z = -1e30f;
-                float wrow[4096];
+                std::vector<float> wrow(static_cast<size_t>(D));
+#ifdef _OPENMP
                 #pragma omp for schedule(static)
+#endif
                 for (int v = 0; v < V; ++v) {
-                    decode_packed_row(unemb_pk, v, wrow);
-                    float z = dot_f32_fast(combined.data(), wrow, D);
+                    decode_packed_row(unemb_pk, v, wrow.data());
+                    float z = dot_f32_fast(combined.data(), wrow.data(), D);
                     if (z > loc_z || (z == loc_z && v < loc_id)) {
                         loc_z = z;
                         loc_id = v;
                     }
                 }
+#ifdef _OPENMP
                 #pragma omp critical
+#endif
                 {
                     if (loc_z > best_z || (loc_z == best_z && loc_id < best_id)) {
                         best_z = loc_z;

@@ -44,14 +44,14 @@ struct Ue4m3Table {   // ggml_ue4m3_to_fp32 (ggml-impl.h): halved for the double
 };
 constexpr Ue4m3Table kUe4m3;
 
-// software prefetch distance in bytes (STRATA_NVFP4_PREFETCH, 0 = off), as the AVX-512 rows
-// (read on first use, behind the CPU check: a static initialiser here would run on every CPU, see above)
-inline int prefetch_distance() {
-    static const int v = [] {
-        const char* e = std::getenv("STRATA_NVFP4_PREFETCH");
-        return e ? std::atoi(e) : 2048;
-    }();
-    return v;
+// software prefetch distance in bytes (STRATA_NVFP4_PREFETCH, 0 = off), hoisted once per dispatch (no static cache)
+inline int prefetch_distance() noexcept {
+    const char* e = std::getenv("STRATA_NVFP4_PREFETCH");
+    if (!e || e[0] == '\0') return 2048;
+    char* end = nullptr;
+    const long v = std::strtol(e, &end, 10);
+    if (end == e) return 2048;
+    return v > 0 ? (v > 65536L ? 65536 : (int) v) : 0;
 }
 
 inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
@@ -91,13 +91,12 @@ struct Acts {   // per token and block, the two Q8_0 blocks' scales; built once 
 };
 
 template <int NT>
-inline void row_dot(const uint8_t* row, const Acts& a, float* res) {
+inline void row_dot(const uint8_t* row, const Acts& a, float* res, int prefetch_ahead) {
     const __m128i kv = _mm_loadu_si128((const __m128i*) kvalues_fp4);
     const __m256i ones = _mm256_set1_epi16(1);
     __m256 acc[NT];
     for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
     const block_nvfp4* x = (const block_nvfp4*) row;
-    const int prefetch_ahead = prefetch_distance();
     for (int ib = 0; ib < a.nb; ++ib) {
         if (prefetch_ahead > 0) _mm_prefetch((const char*) (x + ib) + prefetch_ahead, _MM_HINT_T0);
         const __m256i v01 = values32(x[ib].qs, kv), v23 = values32(x[ib].qs + 16, kv);
@@ -126,9 +125,15 @@ template <int NT>
 void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, const Acts& a, float* const* ff, int r0, int r1,
              float sg, float su) {
     float g[NT], u[NT];
+    const int pf_dist = prefetch_distance();
+    const bool do_pf = pf_dist > 0;
     for (int r = r0; r < r1; ++r) {
-        row_dot<NT>(blob + (size_t) r * gu_row, a, g);
-        row_dot<NT>(blob + up_off + (size_t) r * gu_row, a, u);
+        if (do_pf && r + 1 < r1) {
+            _mm_prefetch((const char*) (blob + (size_t) (r + 1) * gu_row), _MM_HINT_T0);
+            _mm_prefetch((const char*) (blob + up_off + (size_t) (r + 1) * gu_row), _MM_HINT_T0);
+        }
+        row_dot<NT>(blob + (size_t) r * gu_row, a, g, pf_dist);
+        row_dot<NT>(blob + up_off + (size_t) r * gu_row, a, u, pf_dist);
         for (int t = 0; t < NT; ++t) {   // native_gu_rows' ggml path, operation for operation
             const float gs = g[t] * sg, us = u[t] * su;
             ff[t][r] = (gs / (1.f + std::exp(-gs))) * us;
@@ -139,8 +144,11 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, const Acts& a, f
 template <int NT>
 void dot_rows(const uint8_t* w, size_t row_bytes, const Acts& a, float* const* out, int r0, int r1, float scale) {
     float res[NT];
+    const int pf_dist = prefetch_distance();
+    const bool do_pf = pf_dist > 0;
     for (int r = r0; r < r1; ++r) {
-        row_dot<NT>(w + (size_t) r * row_bytes, a, res);
+        if (do_pf && r + 1 < r1) _mm_prefetch((const char*) (w + (size_t) (r + 1) * row_bytes), _MM_HINT_T0);
+        row_dot<NT>(w + (size_t) r * row_bytes, a, res, pf_dist);
         for (int t = 0; t < NT; ++t) out[t][r] = res[t] * scale;
     }
 }
@@ -158,10 +166,13 @@ inline void slices(int nt, F&& run) {
 
 }  // namespace
 
-bool nvfp4_256_fits(int n) { return n % QK_NVFP4 == 0 && n / QK_NVFP4 <= kMaxBlocks; }
+bool nvfp4_256_fits(int n) { return n > 0 && n % QK_NVFP4 == 0 && n / QK_NVFP4 <= kMaxBlocks; }
 
 void nvfp4_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                        float* const* ff, int r0, int r1, float s_gate, float s_up) {
+    if (!blob || !act || !ff || nt <= 0 || !nvfp4_256_fits(n)) return;
+    if (r0 < 0) r0 = 0;
+    if (r0 >= r1) return;
     slices(nt, [&](int t0, int w) {
         const Acts a(act + t0, w, n / QK_NVFP4);
         float* const* f = ff + t0;
@@ -180,6 +191,9 @@ void nvfp4_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
 
 void nvfp4_256_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                     int r0, int r1, float scale) {
+    if (!w || !act || !out || nt <= 0 || !nvfp4_256_fits(n)) return;
+    if (r0 < 0) r0 = 0;
+    if (r0 >= r1) return;
     slices(nt, [&](int t0, int k) {
         const Acts a(act + t0, k, n / QK_NVFP4);
         float* const* o = out + t0;

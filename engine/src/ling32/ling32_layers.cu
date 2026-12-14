@@ -508,15 +508,18 @@ __global__ void __launch_bounds__(32, 8) prune_experts_kernel(int* ridx, float* 
 }
 
 void prune_experts(int* ridx, float* rw, int N, int top_k, float tau, cudaStream_t s) {
+    if (N <= 0 || top_k <= 0) return;
     prune_experts_kernel<<<(N + 31) >> 5, 32, 0, s>>>(ridx, rw, N, top_k, tau);
 }
 
 void swiglu(const float* g, int gs, const float* u, int us, float lim, bool post_silu, float* out, int os, int N, int I, cudaStream_t s) {
+    if (N <= 0 || I <= 0) return;
     swiglu_kernel<<<dim3((I + 255) >> 8, N), 256, 0, s>>>(g, gs, u, us, lim, post_silu ? 1 : 0, out, os, I);
 }
 
 
 void gemv2_swiglu_s8(const uint8_t* Wg, const uint8_t* Wu, int rows, int K, const float* act, int N, float lim, bool post_silu, float* out, int out_stride, cudaStream_t s) {
+    if (N <= 0 || rows <= 0) return;
     const int gx = (rows + 3) >> 2;
     if (N <= 1) gemv2_swiglu_kernel<1><<<dim3(gx, N), 128, 0, s>>>(Wg, Wu, rows, K, act, N, lim, post_silu ? 1 : 0, out, out_stride);
     else if (N <= 4) gemv2_swiglu_kernel<4><<<dim3(gx, (N + 3) >> 2), 128, 0, s>>>(Wg, Wu, rows, K, act, N, lim, post_silu ? 1 : 0, out, out_stride);
@@ -537,13 +540,14 @@ void moe_experts_fused(const uint8_t* sec4, const ExpertDesc* desc, int layer_ba
     }
     const int units = top_k * ((2 * I + 6 * L32_FUSED_R - 1) / (6 * L32_FUSED_R)) + top_k * ((D + 6 * L32_FUSED_R - 1) / (6 * L32_FUSED_R));
     const char* e = std::getenv("L32_FUSED_BLK");
-    const int mult = std::max(1, e ? std::atoi(e) : 4);
+    const int mult = std::clamp(e ? std::atoi(e) : 4, 1, 64);
     const int blocks = std::max(1, std::min(units, mult * n));
     moe_experts_fused_kernel<<<blocks, 192, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, act_in, lim, post_silu ? 1 : 0, gu, ye, ctr, slab_ptrs);
 }
 
 void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* gu, cudaStream_t s,
             const uint8_t* const* slab_ptrs) {
+    if (N <= 0 || top_k <= 0 || I <= 0) return;
     const dim3 grid((2 * I + 3) >> 2, N * top_k);
     if (act_q8) moe_gemv_kernel<false, true><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, E, 2 * I, D, act, gu, slab_ptrs);
     else moe_gemv_kernel<false, false><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, E, 2 * I, D, act, gu, slab_ptrs);
@@ -551,23 +555,32 @@ void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const i
 
 void moe_act(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, const float* gu, int N, int top_k, int I, float lim, bool post_silu, void* out, bool out_q8,
              cudaStream_t s, const uint8_t* const* slab_ptrs) {
+    if (N <= 0 || top_k <= 0 || I < 128) return;
     if (out_q8) moe_act_kernel<true><<<N * top_k, (I >> 7) << 5, 0, s>>>(sec4, desc, layer_base, idx, gu, I, lim, post_silu ? 1 : 0, out, slab_ptrs);
     else moe_act_kernel<false><<<N * top_k, (I >> 7) << 5, 0, s>>>(sec4, desc, layer_base, idx, gu, I, lim, post_silu ? 1 : 0, out, slab_ptrs);
 }
 
 void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* ye, cudaStream_t s,
             const uint8_t* const* slab_ptrs) {
+    if (N <= 0 || top_k <= 0 || D <= 0) return;
     const dim3 grid((D + 3) >> 2, N * top_k);
     if (act_q8) moe_gemv_kernel<true, true><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, E, D, I, act, ye, slab_ptrs);
     else moe_gemv_kernel<true, false><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, E, D, I, act, ye, slab_ptrs);
 }
 
-void moe_combine(float* x, const float* ye, const float* w, int N, int top_k, int D, cudaStream_t s, const float* ysh) { moe_combine_kernel<<<N, 256, 0, s>>>(x, ye, w, top_k, D, ysh); }
+void moe_combine(float* x, const float* ye, const float* w, int N, int top_k, int D, cudaStream_t s, const float* ysh) {
+    if (N <= 0 || D <= 0) return;
+    moe_combine_kernel<<<N, 256, 0, s>>>(x, ye, w, top_k, D, ysh);
+}
 
 void moe_combine_norm(float* x, const float* ye, const float* w, int N, int top_k, int D, cudaStream_t s, const float* ysh, const float* gamma, float eps, float* hout) {
+    if (N <= 0 || D <= 0) return;
     moe_combine_norm_kernel<<<N, 256, 0, s>>>(x, ye, w, top_k, D, ysh, gamma, eps, hout);
 }
 
-void argmax_rows(const float* logits, int N, int V, int* out, cudaStream_t s) { argmax_kernel<<<N, 256, 0, s>>>(logits, V, out); }
+void argmax_rows(const float* logits, int N, int V, int* out, cudaStream_t s) {
+    if (N <= 0 || V <= 0) return;
+    argmax_kernel<<<N, 256, 0, s>>>(logits, V, out);
+}
 
 }  // namespace strata::ling32::gpu

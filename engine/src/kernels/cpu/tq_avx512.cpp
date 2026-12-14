@@ -16,6 +16,8 @@
 
 #include <immintrin.h>
 
+#include <cstring>
+
 #if defined(_MSC_VER) && !defined(__clang__) && defined(__AVX512VL__) && !defined(__AVX512VNNI__)
 #define __AVX512VNNI__ 1
 #endif
@@ -54,13 +56,19 @@ static inline __m128i reduce4(__m512i p0, __m512i p1, __m512i p2, __m512i p3) {
     return _mm_add_epi32(_mm256_castsi256_si128(d), _mm256_extracti128_si256(d, 1));
 }
 
+static inline long long ld64_tab(const int16_t* table, uint32_t s) {
+    long long v;
+    std::memcpy(&v, table + (size_t) s * 4, sizeof(v));
+    return v;
+}
+
 // four state-table rows (8 bytes each) into one YMM; two make a ZMM
-static inline __m256i rows4(const long long* tab, uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3) {
-    return _mm256_set_epi64x(tab[s3], tab[s2], tab[s1], tab[s0]);
+static inline __m256i rows4(const int16_t* tab, uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3) {
+    return _mm256_set_epi64x(ld64_tab(tab, s3), ld64_tab(tab, s2), ld64_tab(tab, s1), ld64_tab(tab, s0));
 }
 
 template <int KB>
-static inline __m512i rows8(const long long* tab, const uint8_t* qs, uint64_t wr, int t0) {
+static inline __m512i rows8(const int16_t* tab, const uint8_t* qs, uint64_t wr, int t0) {
     const __m256i lo = rows4(tab, tq_state<KB>(qs, wr, t0 + 0), tq_state<KB>(qs, wr, t0 + 1),
                              tq_state<KB>(qs, wr, t0 + 2), tq_state<KB>(qs, wr, t0 + 3));
     const __m256i hi = rows4(tab, tq_state<KB>(qs, wr, t0 + 4), tq_state<KB>(qs, wr, t0 + 5),
@@ -72,7 +80,7 @@ template <int KB, int NT>
 void rows_t_nt(const int16_t* table, const uint8_t* w, size_t row_bytes, int nb, const TqAct* const* a,
                float* const* out, int r0, int r1) {
     constexpr size_t bsz = 2 + 4 * KB;
-    const long long* tab = (const long long*) table;
+    const int16_t* tab = table;
     const __m512i z = _mm512_setzero_si512();
 
     for (int r = r0; r < r1; ++r) {
@@ -108,7 +116,9 @@ void rows_t_nt(const int16_t* table, const uint8_t* w, size_t row_bytes, int nb,
 template <int KB>
 void rows_t(const int16_t* table, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt, float* const* out, int r0,
             int r1) {
-    if (r0 >= r1 || nt <= 0 || n < 0) return;
+    if (!table || !w || !a || !out || nt <= 0 || n < 0) return;
+    if (r0 < 0) r0 = 0;
+    if (r0 >= r1) return;
     const int nb = n / 128;
     if (nb == 0) {
         for (int r = r0; r < r1; ++r)

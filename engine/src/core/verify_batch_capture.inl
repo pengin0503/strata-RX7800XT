@@ -56,15 +56,19 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     cudaGraphExec_t& ex = exec_bm_[key];
     if (ex != nullptr) return true;
     if (ss_ != nullptr && ss_->alesha_loop != nullptr && ss_->alesha_loop->is_active() &&
-        alesha_a_prelude_ == nullptr) {
+        (alesha_a_prelude_ == nullptr || alesha_s_prev_ == nullptr)) {
         const size_t buf_bytes = static_cast<size_t>(max_t_) *
                                  static_cast<size_t>(strata::loop::alesha_v3::kStateDim) * sizeof(float);
-        if (cudaMalloc(&alesha_a_prelude_, buf_bytes) != cudaSuccess ||
-            cudaMalloc(&alesha_s_prev_, buf_bytes) != cudaSuccess) {
+        if ((alesha_a_prelude_ == nullptr && cudaMalloc(&alesha_a_prelude_, buf_bytes) != cudaSuccess) ||
+            (alesha_s_prev_ == nullptr && cudaMalloc(&alesha_s_prev_, buf_bytes) != cudaSuccess)) {
+            if (alesha_a_prelude_ != nullptr) { cudaFree(alesha_a_prelude_); alesha_a_prelude_ = nullptr; }
+            if (alesha_s_prev_ != nullptr) { cudaFree(alesha_s_prev_); alesha_s_prev_ = nullptr; }
+            (void) cudaGetLastError();
             err = "verify: alesha-v3 scratch cudaMalloc failed";
             return false;
         }
     }
+    (void) strata::core::take_pending_cuda_error("verify_batch_capture");
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin batch capture failed";
         return false;
@@ -114,15 +118,19 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
     if (ss_ != nullptr && ss_->alesha_loop != nullptr && ss_->alesha_loop->is_active() &&
-        alesha_a_prelude_ == nullptr) {
+        (alesha_a_prelude_ == nullptr || alesha_s_prev_ == nullptr)) {
         const size_t buf_bytes = static_cast<size_t>(max_t_) *
                                  static_cast<size_t>(strata::loop::alesha_v3::kStateDim) * sizeof(float);
-        if (cudaMalloc(&alesha_a_prelude_, buf_bytes) != cudaSuccess ||
-            cudaMalloc(&alesha_s_prev_, buf_bytes) != cudaSuccess) {
+        if ((alesha_a_prelude_ == nullptr && cudaMalloc(&alesha_a_prelude_, buf_bytes) != cudaSuccess) ||
+            (alesha_s_prev_ == nullptr && cudaMalloc(&alesha_s_prev_, buf_bytes) != cudaSuccess)) {
+            if (alesha_a_prelude_ != nullptr) { cudaFree(alesha_a_prelude_); alesha_a_prelude_ = nullptr; }
+            if (alesha_s_prev_ != nullptr) { cudaFree(alesha_s_prev_); alesha_s_prev_ = nullptr; }
+            (void) cudaGetLastError();
             err = "verify: alesha-v3 scratch cudaMalloc failed";
             return false;
         }
     }
+    (void) strata::core::take_pending_cuda_error("verify_batch_capture");
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin batch commit capture failed";
         return false;
@@ -291,17 +299,21 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
         return made;
     };
     if (ss_ != nullptr && ss_->alesha_loop != nullptr && ss_->alesha_loop->is_active() &&
-        alesha_a_prelude_ == nullptr) {
+        (alesha_a_prelude_ == nullptr || alesha_s_prev_ == nullptr)) {
         const size_t buf_bytes = static_cast<size_t>(max_t_) *
                                  static_cast<size_t>(strata::loop::alesha_v3::kStateDim) * sizeof(float);
-        if (cudaMalloc(&alesha_a_prelude_, buf_bytes) != cudaSuccess ||
-            cudaMalloc(&alesha_s_prev_, buf_bytes) != cudaSuccess) {
+        if ((alesha_a_prelude_ == nullptr && cudaMalloc(&alesha_a_prelude_, buf_bytes) != cudaSuccess) ||
+            (alesha_s_prev_ == nullptr && cudaMalloc(&alesha_s_prev_, buf_bytes) != cudaSuccess)) {
+            if (alesha_a_prelude_ != nullptr) { cudaFree(alesha_a_prelude_); alesha_a_prelude_ = nullptr; }
+            if (alesha_s_prev_ != nullptr) { cudaFree(alesha_s_prev_); alesha_s_prev_ = nullptr; }
+            (void) cudaGetLastError();
             err = "verify: alesha-v3 scratch cudaMalloc failed";
             return false;
         }
     }
     // the save: the window's rows [0, S) of the scratch the commit replays -> the group's saved rows [hbase, +S)
     if (sex == nullptr) {
+        (void) strata::core::take_pending_cuda_error("verify_batch_capture");
         if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
             err = "verify: begin save capture failed";
             return false;
@@ -332,6 +344,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
     }
     // the commit: as capture_commit_batch, replaying the saved rows; the accepted prefixes come from commitd_
     if (cex == nullptr) {
+        (void) strata::core::take_pending_cuda_error("verify_batch_capture");
         if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
             err = "verify: begin deferred commit capture failed";
             return false;

@@ -23,7 +23,7 @@ __device__ void sp_digit(const int* __restrict__ h, int width, int above, int& d
     const int v = h[t];
     int x = v;                                     // inclusive suffix scan over t = 255..0: reverse index r = 255 - t
     const int lane = t & 31, w = t >> 5;
-    __shared__ int s_w[SP_W];
+    __shared__ __align__(16) int s_w[SP_W];
     // scan in reverse order: thread t holds element r = 255 - t
     int e = h[255 - t];
     for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, e, o); if (lane >= o) e += y; }
@@ -51,8 +51,8 @@ __device__ void sp_digit(const int* __restrict__ h, int width, int above, int& d
 template <int P>
 __global__ void __launch_bounds__(SP_T) topk_split_hist_kernel(const float* __restrict__ scores,
                                                                const int32_t* __restrict__ steps, int64_t max_blocks) {
-    __shared__ int hist[SP_W][256];
-    __shared__ int s_buf[256];
+    __shared__ __align__(16) int hist[SP_W][256];
+    __shared__ __align__(16) int s_buf[256];
     const int q = blockIdx.y, t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int32_t* st = steps + (int64_t) q * kStepCount;
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
@@ -92,8 +92,8 @@ __global__ void __launch_bounds__(SP_T) topk_split_hist_kernel(const float* __re
 // the threshold from pass 3's histogram, then each chunk's cells above / at it
 __global__ void __launch_bounds__(SP_T) topk_split_count_kernel(const float* __restrict__ scores,
                                                                 const int32_t* __restrict__ steps, int64_t max_blocks) {
-    __shared__ int s_buf[256];
-    __shared__ int s_r[2][SP_W];
+    __shared__ __align__(16) int s_buf[256];
+    __shared__ __align__(16) int s_r[2][SP_W];
     const int q = blockIdx.y, t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int32_t* st = steps + (int64_t) q * kStepCount;
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
@@ -292,10 +292,10 @@ __device__ __forceinline__ int ts_block_scan(int v, int* s_w) {   // exclusive s
 __global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __restrict__ scores,
                                                                  const int32_t* __restrict__ steps, int64_t max_blocks,
                                                                  int64_t cap, int32_t* __restrict__ ids) {
-    __shared__ uint32_t s_key[TS_CAP];
-    __shared__ int32_t s_idx[TS_CAP];
-    __shared__ int hist[256];
-    __shared__ int s_w[TK_T / 32];
+    __shared__ __align__(16) uint32_t s_key[TS_CAP];
+    __shared__ __align__(16) int32_t s_idx[TS_CAP];
+    __shared__ __align__(16) int hist[256];
+    __shared__ __align__(16) int s_w[TK_T / 32];
     __shared__ int s_cnt, s_cells, s_digit, s_above;
     const int64_t qi = blockIdx.x;
     const int32_t* st = steps + qi * kStepCount;

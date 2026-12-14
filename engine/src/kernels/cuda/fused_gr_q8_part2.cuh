@@ -7,8 +7,8 @@ __global__ void __launch_bounds__(THREADS, (T <= 4) ? 4 : 3) gr_up_q8_split_v2_k
     static_assert((HC * UCOLS) % WARPS == 0 && RPW_U >= 1 && (LR % 4) == 0 && (LR / 4) <= THREADS && (T * UCOLS) <= THREADS,
                   "up_split_v2 geometry");
     __shared__ __align__(16) float lo[T][LR];
-    __shared__ float rsS[T][HC];
-    __shared__ float g[T][HC][UCOLS];
+    __shared__ __align__(16) float rsS[T][HC];
+    __shared__ __align__(16) float g[T][HC][UCOLS];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int d0 = blockIdx.x * UCOLS;
     const int tk = tsum_token<P>(lane);
@@ -167,9 +167,9 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_bf16tc_kernel(GrMulti m, f
     constexpr int ROW_U32 = ROW_BYTES / 4;    // 170 uint32s per row chunk
     constexpr int TC_RG = LR / 32;            // 10 row groups of 32 rows (+1 inject group)
     __shared__ alignas(16) uint16_t xs_bf[8][Q8_KC];     // 10,240 B (BF16 activations, full FP32 exponent range)
-    __shared__ float red_b[8][NB];                       //    640 B (deterministic ssp per block)
+    __shared__ __align__(16) float red_b[8][NB];                       //    640 B (deterministic ssp per block)
     __shared__ alignas(16) uint32_t s_w[16][ROW_U32];    // 10,880 B (16 rows x 680 B, 100% coalesced load)
-    __shared__ float p_acc[WARPS][8][16];                //  4,096 B (total ~26 KB -> 3-4 CTAs/SM!)
+    __shared__ __align__(16) float p_acc[WARPS][8][16];                //  4,096 B (total ~26 KB -> 3-4 CTAs/SM!)
 
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int rg = blockIdx.x, kc = blockIdx.y, c = kc / Q8_CPS;
@@ -316,10 +316,10 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_bf16tc_kernel(GrMulti m, con
     constexpr int STREAM_BYTES = UPM_COLS * NB_UP * Q8B; // 16 * 340 = 5,440 contiguous bytes per stream
     constexpr int STREAM_U32 = STREAM_BYTES / 4;         // 1,360 uint32s per stream
     __shared__ alignas(16) uint16_t lo_bf[8][LR];        //  5,120 B (BF16 SiLU(lo), exact FP32 exponent range!)
-    __shared__ uint16_t s_i8_bf16[256];                  //    512 B (bit-exact int8 -> bf16 LUT, zero I2F/CVT in loop!)
-    __shared__ float rsS[T][HC];
-    __shared__ float g_out[T][HC][UPM_COLS];
-    __shared__ float p1[HC][8][UPM_COLS];
+    __shared__ __align__(16) uint16_t s_i8_bf16[256];                  //    512 B (bit-exact int8 -> bf16 LUT, zero I2F/CVT in loop!)
+    __shared__ __align__(16) float rsS[T][HC];
+    __shared__ __align__(16) float g_out[T][HC][UPM_COLS];
+    __shared__ __align__(16) float p1[HC][8][UPM_COLS];
     __shared__ alignas(16) uint32_t s_w[HC][STREAM_U32]; // 21,760 B (4 streams x 5,440 B coalesced)
 
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -467,10 +467,10 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_tc_kernel(GrMulti m, float
     constexpr int ROW_U2 = ROW_BYTES / 8;     // 85 uint2s per row chunk
     constexpr int TC_RG = LR / 16;            // 20 row groups of 16 rows (+1 inject group -> 336 CTAs!)
     __shared__ alignas(16) int8_t xs_q[8][Q8_KC];        //  5,120 B
-    __shared__ float xs_d[8][NB];                        //    640 B
-    __shared__ float red_b[8][NB];                       //    640 B (deterministic, zero-spill ssp per block)
+    __shared__ __align__(16) float xs_d[8][NB];                        //    640 B
+    __shared__ __align__(16) float red_b[8][NB];                       //    640 B (deterministic, zero-spill ssp per block)
     __shared__ alignas(16) uint2 s_w[16][ROW_U2];        // 10,880 B (16 rows x 680 B, 100% aligned uint2 load!)
-    __shared__ float p_acc[WARPS][8][16];                //  4,096 B (total ~21.4 KB -> 4+ CTAs/SM!)
+    __shared__ __align__(16) float p_acc[WARPS][8][16];                //  4,096 B (total ~21.4 KB -> 4+ CTAs/SM!)
 
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int rg = blockIdx.x, kc = blockIdx.y, c = kc / Q8_CPS;
@@ -618,10 +618,10 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_kernel(GrMulti m, const f
     constexpr int STREAM_BYTES = UP8_COLS * NB_UP * Q8B;    // 8 * 340 = 2,720 contiguous bytes per stream (% 16 == 0!)
     constexpr int STREAM_U4 = STREAM_BYTES / 16;            // 170 uint4s per stream (3 loads/thread!)
     __shared__ alignas(16) int8_t lo_q[8][LR];              //  2,560 B (direct warp-quantized SiLU(lo), zero float lo!)
-    __shared__ float lo_d[8][NB_UP];                        //    320 B
-    __shared__ float rsS[T][HC];                            //    128 B
-    __shared__ float g_out[T][HC][UP8_COLS];                //  1,024 B
-    __shared__ float p_acc[4][HC][8][UP8_COLS];             //  4,096 B
+    __shared__ __align__(16) float lo_d[8][NB_UP];                        //    320 B
+    __shared__ __align__(16) float rsS[T][HC];                            //    128 B
+    __shared__ __align__(16) float g_out[T][HC][UP8_COLS];                //  1,024 B
+    __shared__ __align__(16) float p_acc[4][HC][8][UP8_COLS];             //  4,096 B
     __shared__ alignas(16) uint4 s_w[HC][STREAM_U4];        // 10,880 B (total ~19 KB -> 5+ CTAs/SM!)
 
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;

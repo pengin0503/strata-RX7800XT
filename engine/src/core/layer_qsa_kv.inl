@@ -151,11 +151,13 @@ int64_t pool_slots_mapped(const ElasticPool& p) {
 }
 bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::VmmChunk()>& take, cudaStream_t stream) {
     const uint64_t G = strata::core::vmm_granularity();
+    if (G == 0) return false;
     const int64_t slots = pool_slots(p, cells);
     thread_local std::vector<int64_t> fresh;
     for (size_t a = 0; a < p.off.size(); ++a) {
         const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots);
         fresh.clear();
+        if (c1 > c0) fresh.reserve((size_t) (c1 - c0));
         for (int64_t c = c0; c < c1; ++c)
             if (!p.range.mapped(c)) fresh.push_back(c);
         if (fresh.empty()) continue;
@@ -188,7 +190,10 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
 
 void qsa_set_kv_elastic(bool enabled, int64_t init_cells) {
     g_kv_elastic = enabled && strata::core::vmm_available();
-    if (init_cells > 0) g_kv_elastic_init = init_cells;
+    if (init_cells > 0) {
+        const int64_t aligned = strata::core::kv_elastic_target(init_cells, 64);
+        g_kv_elastic_init = aligned > 0 ? aligned : init_cells;
+    }
 }
 bool qsa_kv_elastic() { return g_kv_elastic; }
 int64_t qsa_kv_elastic_cells() {
@@ -198,6 +203,7 @@ int64_t qsa_kv_elastic_cells() {
 }
 int64_t qsa_kv_elastic_need(int64_t cells) {
     const uint64_t G = strata::core::vmm_granularity();
+    if (G == 0) return 0;
     int64_t n = 0;
     for (const auto& p : g_pools) {
         const int64_t slots = pool_slots(*p, cells);
@@ -216,6 +222,7 @@ bool qsa_kv_elastic_grow(int64_t cells, const std::function<strata::core::VmmChu
 }
 int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(strata::core::VmmChunk)>& give) {
     const uint64_t G = strata::core::vmm_granularity();
+    if (G == 0) return 0;
     int64_t n = 0;
     for (auto& p : g_pools) {
         const int64_t slots = pool_slots(*p, cells);

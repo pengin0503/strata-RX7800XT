@@ -218,10 +218,10 @@ combine_k10_vec4_hits(const float4* __restrict__ parts4, const float4* __restric
         }
         int lm = static_cast<int>(local_mask);
         lm |= __builtin_amdgcn_permlanex16(lm, lm, 0x76543210u, 0xfedcba98u, false, false);
-        lm |= __builtin_amdgcn_mov_dpp(lm, 0x168, 0xF, 0xF, false);
-        lm |= __builtin_amdgcn_mov_dpp(lm, 0x164, 0xF, 0xF, false);
-        lm |= __builtin_amdgcn_mov_dpp(lm, 0x162, 0xF, 0xF, false);
-        lm |= __builtin_amdgcn_mov_dpp(lm, 0x161, 0xF, 0xF, false);
+        lm |= __builtin_amdgcn_update_dpp(0, lm, 0x168, 0xF, 0xF, true);
+        lm |= __builtin_amdgcn_update_dpp(0, lm, 0x164, 0xF, 0xF, true);
+        lm |= __builtin_amdgcn_update_dpp(0, lm, 0x162, 0xF, 0xF, true);
+        lm |= __builtin_amdgcn_update_dpp(0, lm, 0x161, 0xF, 0xF, true);
         if ((threadIdx.x & 31) == 0 && lm != 0) atomicOr(&hit_mask, lm);
 #else
         for (int h = threadIdx.x; h < nh; h += blockDim.x) {
@@ -283,29 +283,41 @@ void launch_moe_combine_impl(const float* parts, const float* weights, const flo
 #else
     constexpr bool kAllowVec4 = !ZADD;
 #endif
-    if (kAllowVec4 && is_vec4_combine_eligible(parts, shared, output, n_embd, k)) {
-        const int64_t n4 = n_embd >> 2;
-        const dim3 grid(unsigned((n4 + kMoeVec4Threads - 1) / kMoeVec4Threads), unsigned(n_tok));
-        if (skip_zero) {
-            combine_k10_vec4<ZADD, GATED, true><<<grid, kMoeVec4Threads, 0, cs>>>(
-                reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
-                reinterpret_cast<float4*>(output), n4, shared_gate);
+    if (!parts || !weights || !output)
+        throw std::invalid_argument("native MoE combine requires non-null parts, weights, and output");
+    constexpr int kMaxGridY = 65535;
+    const bool use_vec4 = kAllowVec4 && is_vec4_combine_eligible(parts, shared, output, n_embd, k);
+    for (int t0 = 0; t0 < n_tok; t0 += kMaxGridY) {
+        const unsigned chunk = unsigned((n_tok - t0 < kMaxGridY) ? (n_tok - t0) : kMaxGridY);
+        const float* p_cur = parts + size_t(t0) * size_t(k) * size_t(n_embd);
+        const float* w_cur = weights + size_t(t0) * size_t(k);
+        const float* s_cur = shared ? (shared + size_t(t0) * size_t(n_embd)) : nullptr;
+        const float* g_cur = shared_gate ? (shared_gate + size_t(t0)) : nullptr;
+        float* o_cur = output + size_t(t0) * size_t(n_embd);
+        if (use_vec4) {
+            const int64_t n4 = n_embd >> 2;
+            const dim3 grid(unsigned((n4 + kMoeVec4Threads - 1) / kMoeVec4Threads), chunk);
+            if (skip_zero) {
+                combine_k10_vec4<ZADD, GATED, true><<<grid, kMoeVec4Threads, 0, cs>>>(
+                    reinterpret_cast<const float4*>(p_cur), w_cur, reinterpret_cast<const float4*>(s_cur),
+                    reinterpret_cast<float4*>(o_cur), n4, g_cur);
+            } else {
+                combine_k10_vec4<ZADD, GATED, false><<<grid, kMoeVec4Threads, 0, cs>>>(
+                    reinterpret_cast<const float4*>(p_cur), w_cur, reinterpret_cast<const float4*>(s_cur),
+                    reinterpret_cast<float4*>(o_cur), n4, g_cur);
+            }
         } else {
-            combine_k10_vec4<ZADD, GATED, false><<<grid, kMoeVec4Threads, 0, cs>>>(
-                reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
-                reinterpret_cast<float4*>(output), n4, shared_gate);
+            const dim3 grid(unsigned((n_embd + kMoeScalarThreads - 1) / kMoeScalarThreads), chunk);
+            if (skip_zero) {
+                combine<ZADD, GATED, true><<<grid, kMoeScalarThreads, 0, cs>>>(
+                    p_cur, w_cur, s_cur, o_cur, n_embd, int(k), g_cur);
+            } else {
+                combine<ZADD, GATED, false><<<grid, kMoeScalarThreads, 0, cs>>>(
+                    p_cur, w_cur, s_cur, o_cur, n_embd, int(k), g_cur);
+            }
         }
-    } else {
-        const dim3 grid(unsigned((n_embd + kMoeScalarThreads - 1) / kMoeScalarThreads), unsigned(n_tok));
-        if (skip_zero) {
-            combine<ZADD, GATED, true><<<grid, kMoeScalarThreads, 0, cs>>>(
-                parts, weights, shared, output, n_embd, int(k), shared_gate);
-        } else {
-            combine<ZADD, GATED, false><<<grid, kMoeScalarThreads, 0, cs>>>(
-                parts, weights, shared, output, n_embd, int(k), shared_gate);
-        }
+        check_moe_launch();
     }
-    check_moe_launch();
 }
 }  // namespace
 
@@ -334,7 +346,7 @@ bool native_moe_combine_hits_supported(const float* parts, const float* shared, 
 void native_moe_combine_multi_hits_added(const float* parts, const float* hits, const int32_t* dst, const int32_t* count,
                                          const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
                                          int n_tok, void* stream) {
-    if (!stream || !native_moe_combine_hits_supported(parts, shared, output, n_embd, k, n_tok) || ((uintptr_t) hits & 15u) != 0)
+    if (!stream || !hits || !dst || !count || !weights || !native_moe_combine_hits_supported(parts, shared, output, n_embd, k, n_tok) || ((uintptr_t) hits & 15u) != 0)
         throw std::invalid_argument("native MoE combine (hits added) requires k = 10, aligned spans, 1..8 tokens (16 in a wide build)");
     const int64_t n4 = n_embd >> 2;
     combine_k10_vec4_hits<<<dim3(unsigned((n4 + kMoeVec4Threads - 1) / kMoeVec4Threads), (unsigned) n_tok),

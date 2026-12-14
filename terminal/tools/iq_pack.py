@@ -600,11 +600,13 @@ def expert_layout(model: Model, src: pathlib.Path):
     exps = [n for n in T if n.startswith("blk.") and n.endswith("_exps.weight")]
     # An in-file MTP block is not a routing layer of the trunk: the engine's table has exactly n_layers entries
     # (Qwen4-35B-A3B: block_count 41, nextn_predict_layers 1 -> 40).  Its experts come from the drafter, if any.
-    n_mtp = int(meta.get("qwen4exp.nextn_predict_layers", 0) or 0)
+    mtp_prefix = "qwen4exp" if meta.get("qwen4exp.nextn_predict_layers") else (
+                 "qwen35moe" if meta.get("qwen35moe.nextn_predict_layers") else None)
+    n_mtp = int(meta.get(f"{mtp_prefix}.nextn_predict_layers", 0) or 0) if mtp_prefix else 0
     if n_mtp > 0:
-        bc = meta.get("qwen4exp.block_count")
+        bc = meta.get(f"{mtp_prefix}.block_count")
         if not isinstance(bc, int) or isinstance(bc, bool) or bc <= n_mtp:
-            return "missing or invalid qwen4exp.block_count for MTP model"
+            return f"missing or invalid {mtp_prefix}.block_count for MTP model"
         trunk = bc - n_mtp
         exps = [n for n in exps if int(n.split(".")[1]) < trunk]
     if not exps:

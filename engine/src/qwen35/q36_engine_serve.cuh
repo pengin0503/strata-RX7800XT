@@ -74,8 +74,10 @@ struct Serve {
         std::lock_guard<std::mutex> lk(mu);
         for (auto it = lines.begin(); it != lines.end();) {
             if (it->rfind("BSTOP ", 0) == 0) {
-                const int b = std::atoi(it->c_str() + 6);
-                if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
+                const char* p = it->c_str() + 6;
+                char* end = nullptr;
+                const long b = std::strtol(p, &end, 10);
+                if (end != p && b >= 0 && b < (long) slots.size()) slots[(size_t) b].stop = true;
                 it = lines.erase(it);
             } else if (it->rfind("BYIELD", 0) == 0) {   // (a read here does not give way: the server then goes on)
                 it = lines.erase(it);
@@ -717,8 +719,10 @@ struct Serve {
             if (!have) { window(); continue; }
             if (line.empty()) continue;
             if (line.rfind("BSTOP ", 0) == 0) {
-                const int b = std::atoi(line.c_str() + 6);
-                if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
+                const char* p = line.c_str() + 6;
+                char* end = nullptr;
+                const long b = std::strtol(p, &end, 10);
+                if (end != p && b >= 0 && b < (long) slots.size()) slots[(size_t) b].stop = true;
             } else if (line.rfind("BYIELD", 0) == 0) {
                 // (a read that has ended)
             } else if (line.rfind("GEN", 0) == 0 || line.rfind("BGEN", 0) == 0) {

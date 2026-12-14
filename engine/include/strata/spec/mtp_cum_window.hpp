@@ -179,14 +179,21 @@ struct AdaptiveDraftWidth {
 
     int next_draft_len(int fallback_cap) const noexcept {
         if (!enabled) return fallback_cap;
-        const int want = static_cast<int>(std::ceil(al_ema)) + 1;
-        return std::min(fallback_cap, std::max(min_draft, std::min(max_draft, want)));
+        if (fallback_cap <= 0) return 0;
+        const int lo = std::max(1, min_draft);
+        const int hi = std::max(lo, max_draft);
+        const double safe_ema = std::isfinite(al_ema) ? std::clamp(al_ema, 0.0, static_cast<double>(hi)) : static_cast<double>(lo);
+        const int want = static_cast<int>(std::ceil(safe_ema)) + 1;
+        return std::min(fallback_cap, std::clamp(want, lo, hi));
     }
 
     void observe_accepted(int accepted_drafts) noexcept {
         if (!enabled) return;
-        const double acc = static_cast<double>(std::max(0, accepted_drafts));
-        al_ema = 0.85 * al_ema + 0.15 * acc;
+        const int lo = std::max(1, min_draft);
+        const int hi = std::max(lo, max_draft);
+        const double acc = static_cast<double>(std::clamp(accepted_drafts, 0, hi));
+        const double prev = std::isfinite(al_ema) ? std::clamp(al_ema, 0.0, static_cast<double>(hi)) : static_cast<double>(lo);
+        al_ema = std::clamp(0.85 * prev + 0.15 * acc, 0.0, static_cast<double>(hi));
     }
 };
 
@@ -215,7 +222,7 @@ struct AdaptiveDraftVocabGuard {
 
     void observe_token(int32_t tok) noexcept {
         if (!enabled) return;
-        if (tok >= subset_limit && !is_control_token(tok)) {
+        if ((tok < 0 || tok >= subset_limit) && !is_control_token(tok)) {
             out_of_subset_cooldown = window_len;
         } else if (out_of_subset_cooldown > 0) {
             --out_of_subset_cooldown;

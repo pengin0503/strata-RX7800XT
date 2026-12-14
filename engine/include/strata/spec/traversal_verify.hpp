@@ -467,10 +467,13 @@ STRATA_TRAV_HD inline int trav_sort_q_desc(const DraftDist& s, double* qs) {
 /// Gumbel-top-k ordering of Q's support (Plackett-Luce sampling without replacement).
 STRATA_TRAV_HD inline void rrs_gumbel_order(const DraftDist& s, uint64_t node, int* order) {
     const int n = trav_clamp_count(s.count);
+    const double neg_inf = -std::numeric_limits<double>::infinity();
     double key[kTravMaxK];
     for (int i = 0; i < n; ++i) {
         const double u = trav_open_uniform(s.seed, s.base, node, i);
-        key[i] = std::log(s.q[i]) - std::log(-std::log(u));
+        const double u_safe = (u > 1e-300 && u < 1.0) ? u : 0.5;
+        const double qi = s.q[i];
+        key[i] = (qi > 0.0 && std::isfinite(qi)) ? (std::log(qi) - std::log(-std::log(u_safe))) : neg_inf;
         order[i] = i;
     }
     for (int i = 1; i < n; ++i) {
@@ -514,7 +517,9 @@ STRATA_TRAV_HD inline void rrs_slot_logq(const DraftDist& s, float* ov) {
     double qs[kTravMaxK];
     const int n = trav_sort_q_desc(s, qs);
     const float neg_inf = -std::numeric_limits<float>::infinity();
-    for (int c = 0; c < kTravMaxK; ++c) ov[c] = c < n ? static_cast<float>(std::log(qs[c])) : neg_inf;
+    for (int c = 0; c < kTravMaxK; ++c) {
+        ov[c] = (c < n && qs[c] > 0.0 && std::isfinite(qs[c])) ? static_cast<float>(std::log(qs[c])) : neg_inf;
+    }
 }
 
 /// Longest prefix of `s`'s drafted children matching `kid[0..n)`.
@@ -532,13 +537,18 @@ STRATA_TRAV_HD inline void rrs_slot_logq_rheo(const DraftDist& s, int m, float* 
     const int m_clamped = m < 0 ? 0 : m;
     const int nt = m_clamped < n ? m_clamped : n;
     const float neg_inf = -std::numeric_limits<float>::infinity();
-    for (int c = 0; c < kTravMaxK; ++c) ov[c] = c < nt ? static_cast<float>(std::log(qs[c])) : neg_inf;
+    for (int c = 0; c < kTravMaxK; ++c) {
+        ov[c] = (c < nt && qs[c] > 0.0 && std::isfinite(qs[c])) ? static_cast<float>(std::log(qs[c])) : neg_inf;
+    }
     if (n > nt) {
         double z = 0.0;
-        for (int i = nt; i < n; ++i) z += qs[i];
+        for (int i = nt; i < n; ++i) {
+            if (qs[i] > 0.0 && std::isfinite(qs[i])) z += qs[i];
+        }
         if (z > 1.0) z = 1.0;
-        const double ref = nt > 0 ? qs[nt - 1] : 1.0;
-        ov[nt] = static_cast<float>(std::log(z < ref ? z : ref));
+        const double ref = (nt > 0 && qs[nt - 1] > 0.0 && std::isfinite(qs[nt - 1])) ? qs[nt - 1] : 1.0;
+        const double tail_p = z < ref ? z : ref;
+        ov[nt] = (tail_p > 0.0 && std::isfinite(tail_p)) ? static_cast<float>(std::log(tail_p)) : neg_inf;
     }
 }
 

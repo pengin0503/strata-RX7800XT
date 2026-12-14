@@ -17,7 +17,7 @@ Interleaving: engines cannot be loaded together (12 GB card, 64 GB RAM), so one 
 (start, warm-up, cells, stop), and rounds alternate the config order.  Medians are taken over rounds.
 The caller holds the machine's GPU lock.  Processes are stopped by PID only.
 """
-import argparse, json, os, re, statistics, subprocess, sys, threading, time, urllib.request
+import argparse, json, os, re, statistics, subprocess, sys, threading, time, urllib.error, urllib.request
 from pathlib import Path
 
 import psutil
@@ -90,7 +90,7 @@ def _rocm_vram_used_mib():
                 if cards:
                     chosen = cards[idx][1] if 0 <= idx < len(cards) else cards[0][1]
                     return int(chosen["VRAM Total Used Memory (B)"]) // (1024 * 1024)
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         pass
     return -1
 
@@ -117,7 +117,7 @@ def _cuda_vram_used_mib():
                         idx = 0
                 val = lines[idx] if 0 <= idx < len(lines) else lines[0]
                 return int(val.split()[0])
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
         pass
     return -1
 
@@ -204,7 +204,7 @@ class Engine:
                 r = http(health, timeout=5)
                 if r.get("status", "ok") == "ok":
                     break
-            except Exception:
+            except (urllib.error.URLError, OSError, ValueError):
                 pass
             time.sleep(2)
         else:

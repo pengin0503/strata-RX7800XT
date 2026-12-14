@@ -8,6 +8,7 @@ import json
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -49,7 +50,7 @@ def wait(port, proc):
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=5) as r:
                 if r.status == 200:
                     return
-        except Exception:
+        except (urllib.error.URLError, OSError):
             pass
         time.sleep(3)
     raise SystemExit("server did not come up")

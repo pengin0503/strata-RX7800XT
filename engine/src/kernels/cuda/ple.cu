@@ -53,29 +53,12 @@ inline bool is_aligned16(const void* p) { return ((uintptr_t) p & 15u) == 0; }
 
 template <int O>
 __device__ __forceinline__ int ple_shfl_xor_i32(int v) {
-#if STRATA_PLE_DPP_W32
-    if constexpr (O == 16)
-        return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
-    else
-        return __builtin_amdgcn_update_dpp(0, v, 0x160 | O, 0xf, 0xf, false);
-#else
-    return __shfl_xor_sync(kPleWarpFullMask, v, O);
-#endif
+    return strata::core::wave32_shfl_xor_i32<O>(v);
 }
 
 template <int O>
 __device__ __forceinline__ double ple_shfl_xor_f64(double v) {
-#if STRATA_PLE_DPP_W32
-    int halves[2];
-    memcpy(halves, &v, sizeof(double));
-    halves[0] = ple_shfl_xor_i32<O>(halves[0]);
-    halves[1] = ple_shfl_xor_i32<O>(halves[1]);
-    double out;
-    memcpy(&out, halves, sizeof(double));
-    return out;
-#else
-    return __shfl_xor_sync(kPleWarpFullMask, v, O);
-#endif
+    return strata::core::wave32_shfl_xor_f64<O>(v);
 }
 
 __device__ __forceinline__ double ple_warp_sum_f64(double v) {
@@ -133,7 +116,7 @@ __device__ double block_sum(double v, double* scratch) {
 STRATA_PLE_LAUNCH_BOUNDS(THREADS, 4)
 __global__ void gnorm_kernel(const float* __restrict__ x, const float* __restrict__ w,
                              float* __restrict__ y, int n_embd, float eps) {
-    __shared__ double scratch[8];
+    __shared__ __align__(16) double scratch[8];
     const int c = blockIdx.x;
     const float* xc = x + (size_t) c * n_embd;
     const float* wc = w + (size_t) c * n_embd;
@@ -178,7 +161,7 @@ __global__ void gnorm_kernel(const float* __restrict__ x, const float* __restric
 STRATA_PLE_LAUNCH_BOUNDS(THREADS, 4)
 __global__ void gate_kernel(const float* __restrict__ key, const float* __restrict__ query,
                             float* __restrict__ gate, int n_embd, float inv_sqrt_n) {
-    __shared__ double scratch[8];
+    __shared__ __align__(16) double scratch[8];
     const int c = blockIdx.x;
     const float* kc = key + (size_t) c * n_embd;
     const float* qc = query + (size_t) c * n_embd;
@@ -304,7 +287,7 @@ __global__ void to_bf16_vec4_kernel(const float4* __restrict__ x4, uint2* __rest
 __constant__ int8_t kPleIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 STRATA_PLE_LAUNCH_BOUNDS(256, 4)
 __global__ void ple_iq4nl_dequant_kernel(const uint8_t* __restrict__ raw, int64_t n, float* __restrict__ out) {
-    __shared__ int8_t s_iq4nl[16];
+    __shared__ __align__(16) int8_t s_iq4nl[16];
     if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kPleIq4Nl[threadIdx.x];
     STRATA_HIP_LDS_BARRIER();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;

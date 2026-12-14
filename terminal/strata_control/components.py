@@ -435,7 +435,7 @@ class ComponentStore:
 
     def _save_state(self, data: dict[str, Any]) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(data, indent=1, sort_keys=True) + "\n"
+        payload = json.dumps(data, indent=1, sort_keys=True, allow_nan=False) + "\n"
         fd, tmp_name = tempfile.mkstemp(prefix=f".{self.state_path.name}.", suffix=".tmp", dir=self.state_path.parent)
         tmp_path = Path(tmp_name)
         try:
@@ -500,7 +500,7 @@ class ComponentStore:
             (staging / ".complete").write_text(
                 json.dumps({"cache_key": component.cache_key, "id": component.id,
                             "version": component.version, "installed_at": time.time()},
-                           indent=1) + "\n", encoding="utf-8")
+                           indent=1, allow_nan=False) + "\n", encoding="utf-8")
             if destination.exists():
                 shutil.rmtree(destination, ignore_errors=True)
             _atomic_mod.replace(staging, destination)

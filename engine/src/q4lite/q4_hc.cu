@@ -1,9 +1,9 @@
-// src/q4lite/q4_hc.cu - the fused hyper-connection read (Qwen4MoeTextGatedResidual) for 1..4 tokens: 4 launches instead of 9 per sub-layer.
+// src/q4lite/q4_hc.cu - the fused hyper-connection read (Qwen4MoeTextGatedResidual) for 1..16 tokens: 2..3 launches instead of 9..10 per sub-layer.
 //
 //   hc_norm_rot      h -> hn (group RMS, 1 + w) and rot = FWHT-128(hn)                                   (was hc_norm + fwht128)
 //   s8_split2        down(rot) and inject(rot): two packed S8_K matrices over the same input, one launch  (was 2 GEMVs)
-//   hc_up_mix        t -> silu(t / hc) -> FWHT-128 -> up GEMV -> sigmoid -> mean over the branches of (m * hn) -> x
-//                                                                                                        (was hc_down_act + fwht128 + GEMV + hc_mix)
+//   hc_up_mix[_fwht] t -> silu(t / hc) -> FWHT-128 -> up GEMV -> sigmoid -> mean over branches -> x [and optional xr = FWHT-128(x)]
+//                                                                                                        (was hc_down_act + fwht128 + GEMV + hc_mix [+ fwht128])
 // All arithmetic is float32 with the same operations as the separate kernels; only the summation order of the GEMV differs from Ling's (as gemv_s8_split).
 #include "q4_hc.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
@@ -27,6 +27,10 @@ namespace strata::q4lite::gpu {
 
 namespace {
 
+constexpr uint32_t kHcEnvWave32    = 1u << 0;
+constexpr uint32_t kHcEnvTwoLaunch = 1u << 1;
+constexpr uint32_t kHcEnvValid     = 1u << 2;
+
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
 inline bool hc_dev_is_warp32(int dev) {
     static std::atomic<int> cache[64];
@@ -41,15 +45,27 @@ inline bool hc_dev_is_warp32(int dev) {
     return ok;
 }
 
-inline bool hc_wave32_fuse_enabled() {
-    if (!env_is_one("STRATA_Q4_HC_WAVE32_FUSE")) return false;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return false;
-    return hc_dev_is_warp32(dev);
-}
-
 inline bool is_aligned16(const void* p) {
     return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
+}
+#else
+inline bool hc_dev_is_sm75_plus(int dev) {
+    static std::atomic<int> cache[64];
+    const int d = dev < 0 ? 0 : dev;
+    if (d < 64) {
+        const int c = cache[d].load(std::memory_order_relaxed);
+        if (c != 0) return c == 2;
+    }
+    int major = 0, minor = 0;
+    bool ok = true;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess) {
+        ok = major * 10 + minor >= 75;
+    } else {
+        (void) cudaGetLastError();
+    }
+    if (d < 64) cache[d].store(ok ? 2 : 1, std::memory_order_relaxed);
+    return ok;
 }
 #endif
 
@@ -61,8 +77,8 @@ void run_split2(const int8_t* q_down, const float* e_down, int rank, const int8_
         return;
     }
     if constexpr (NT <= 4) {
-    if (q_inj) k_s8_split2<NT><<<rank + hc, 128, 0, s>>>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw);
-    else k_s8_split2<NT><<<rank, 128, 0, s>>>(q_down, e_down, rank, q_down, e_down, hc, K, rot, t, raw);
+        if (q_inj) k_s8_split2<NT><<<rank + hc, 128, 0, s>>>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw);
+        else k_s8_split2<NT><<<rank, 128, 0, s>>>(q_down, e_down, rank, q_down, e_down, hc, K, rot, t, raw);
     }
 }
 
@@ -82,18 +98,47 @@ void run_split2_w32(const int8_t* q_down, const float* e_down, int rank, const i
 
 }  // namespace
 
+uint32_t hc_resolve_env_flags() {
+    uint32_t flags = kHcEnvValid;
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    if (env_is_one("STRATA_Q4_HC_WAVE32_FUSE")) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && hc_dev_is_warp32(dev)) flags |= kHcEnvWave32;
+    }
+    const char* d_hc = std::getenv("STRATA_Q4_D_HC");
+    if (d_hc && d_hc[0] == '1') flags |= kHcEnvTwoLaunch;
+#else
+    const char* d_hc = std::getenv("STRATA_Q4_D_HC");
+    if (d_hc && d_hc[0] == '0') {
+        // explicitly disabled
+    } else if (d_hc && d_hc[0] == '1') {
+        flags |= kHcEnvTwoLaunch;
+    } else {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || hc_dev_is_sm75_plus(dev)) flags |= kHcEnvTwoLaunch;
+    }
+#endif
+    return flags;
+}
+
 bool hc_fused_ok(int hc, int D, int rank, int K, int N) { return hc == 4 && D == 2048 && rank == 256 && K == hc * D && N >= 1 && N <= 16; }   // 5..8 rows run as NT = 8, 9..16 as NT = 16 (rows beyond N are scratch: the buffers hold max_tokens >= 16 rows)
 
 void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, const float* e_down, const int8_t* q_up, const float* e_up, const int8_t* q_inj, const float* e_inj, int hc, int D, int rank,
-                   float eps, int N, float* hn, float* rot, float* t, float* raw, float* x, cudaStream_t s) {
+                   float eps, int N, float* hn, float* rot, float* t, float* raw, float* x, cudaStream_t s, float* xr, uint32_t env_flags) {
+    const uint32_t flags = (env_flags & kHcEnvValid) ? env_flags : hc_resolve_env_flags();
+    const bool fuse_xr = (xr != nullptr) && ((D & 127) == 0);
+    const float inv_hc = 1.0f / static_cast<float>(hc);
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-    if (hc_wave32_fuse_enabled() && hc == 4 && D == 2048 && rank == 256 &&
+    if ((flags & kHcEnvWave32) && hc == 4 && D == 2048 && rank == 256 &&
         is_aligned16(h) && is_aligned16(norm_w) && is_aligned16(t) && is_aligned16(x) &&
         (N == 1 || (is_aligned16(hn) && is_aligned16(rot)))) {
-        const float inv_hc = 1.0f / static_cast<float>(hc);
-        if (N == 1) {   // 2-launch Wave32 fused path: low-VGPR k_hc_nd_w32 + bank-conflict-free k_hc_up_mix_r_w32<4>
+        if (N == 1) {   // 2-launch Wave32 fused path: low-VGPR k_hc_nd_w32 + bank-conflict-free up+mix[+fwht128]
             k_hc_nd_w32<<<rank + (q_inj ? hc : 0), 128, 0, s>>>(q_down, e_down, rank, q_inj ? q_inj : q_down, q_inj ? e_inj : e_down, h, norm_w, eps, t, raw, hn);
-            k_hc_up_mix_r_w32<4><<<D / 4, 256, 0, s>>>(t, q_up, e_up, h, norm_w, hn, hc, D, inv_hc, x);
+            if (fuse_xr) {
+                k_hc_up_mix_fwht_r_512<<<D / 128, 512, 0, s>>>(t, q_up, e_up, h, norm_w, hn, hc, D, inv_hc, x, xr);
+            } else {
+                k_hc_up_mix_r_w32<4><<<D / 4, 256, 0, s>>>(t, q_up, e_up, h, norm_w, hn, hc, D, inv_hc, x);
+            }
             return;
         }
         k_hc_norm_rot_w32<<<dim3(hc, N), 256, 0, s>>>(h, norm_w, hc, D, eps, hn, rot);
@@ -116,35 +161,29 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
             case 16: run_split2<16>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw, s); break;
             default: run_split2<16>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw, s); break;
         }
-        k_hc_up_mix_w32<4><<<dim3(D / 4, N), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);
+        if (fuse_xr) {
+            k_hc_up_mix_fwht_256<<<dim3(D / 128, N), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x, xr);
+        } else {
+            k_hc_up_mix_w32<4><<<dim3(D / 4, N), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);
+        }
         return;
     }
 #endif
     // default on for CUDA sm_75+, opt-in default-OFF on HIP (STRATA_Q4_D_HC=1 saves 81 launches/step at N=1, Delta-KLD=0)
-    const bool nd = [] {
-        const char* e = std::getenv("STRATA_Q4_D_HC");
-        if (e && e[0] == '0') return false;
-        if (e && e[0] == '1') return true;
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-        return false;
-#else
-        static const bool sm75_plus = [] {
-            int dev = 0, major = 0, minor = 0;
-            if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess)
-                return major * 10 + minor >= 75;
-            (void) cudaGetLastError();
-            return true;
-        }();
-        return sm75_plus;
-#endif
-    }();
-    if (nd && N == 1 && hc == 4 && D == 2048 && rank == 256) {   // two launches instead of three (hn holds the four group rstd values)
+    if (N == 1 && hc == 4 && D == 2048 && rank == 256 && (flags & kHcEnvTwoLaunch)) {   // two launches instead of three (hn holds the four group rstd values)
         k_hc_nd<<<rank + (q_inj ? hc : 0), 128, 0, s>>>(q_down, e_down, rank, q_inj ? q_inj : q_down, q_inj ? e_inj : e_down, h, norm_w, eps, t, raw, hn);
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-        k_hc_up_mix_r_m<4><<<D / 4, 256, 0, s>>>(t, q_up, e_up, h, norm_w, hn, hc, D, 1.0f / static_cast<float>(hc), x);
+        if (fuse_xr) {
+            k_hc_up_mix_fwht_r_512<<<D / 128, 512, 0, s>>>(t, q_up, e_up, h, norm_w, hn, hc, D, inv_hc, x, xr);
+        } else {
+            k_hc_up_mix_r_m<4><<<D / 4, 256, 0, s>>>(t, q_up, e_up, h, norm_w, hn, hc, D, inv_hc, x);
+        }
 #else
-        strata::ling32::gpu::launch_pdl(k_hc_up_mix_r, dim3(D / 2), dim3(256), 0, s, t, q_up, e_up, h, norm_w, hn, hc, D, 1.0f / static_cast<float>(hc), x);   // programmatic launch when STRATA_Q4_D_PDL is on (sm_90+), a plain launch otherwise
+        if (fuse_xr) {
+            strata::ling32::gpu::launch_pdl(k_hc_up_mix_fwht_r_512, dim3(D / 128), dim3(512), 0, s, t, q_up, e_up, h, norm_w, hn, hc, D, inv_hc, x, xr);
+        } else {
+            strata::ling32::gpu::launch_pdl(k_hc_up_mix_r, dim3(D / 2), dim3(256), 0, s, t, q_up, e_up, h, norm_w, hn, hc, D, inv_hc, x);   // programmatic launch when STRATA_Q4_D_PDL is on (sm_90+), a plain launch otherwise
+        }
 #endif
         return;
     }
@@ -169,7 +208,14 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
         case 16: run_split2<16>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw, s); break;
         default: run_split2<16>(q_down, e_down, rank, q_inj, e_inj, hc, K, rot, t, raw, s); break;
     }
-    const float inv_hc = 1.0f / static_cast<float>(hc);
+    if (fuse_xr) {
+        if (N == 1) {
+            k_hc_up_mix_fwht_512<<<dim3(D / 128, 1), 512, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x, xr);
+        } else {
+            k_hc_up_mix_fwht_256<<<dim3(D / 128, N), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x, xr);
+        }
+        return;
+    }
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
     if (D % 4 == 0) {
         k_hc_up_mix_m<4><<<dim3(D / 4, N), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);   // 4 positions per block: 6.4 us per call against 23.6 us for the 2-position kernel (R9700; 8 positions: 17 us, 16: 7.5 us)
@@ -198,17 +244,25 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
 }
 
 void hc_read_fused_f(const float* h, const float* norm_w, const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj, int hc, int D, int rank, float eps, float* hn, float* rot, float* t, float* raw,
-                     float* x, cudaStream_t s) {
+                     float* x, cudaStream_t s, float* xr, uint32_t env_flags) {
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-    if (hc_wave32_fuse_enabled() && hc == 4 && D == 2048 &&
+    const uint32_t flags = (env_flags & kHcEnvValid) ? env_flags : hc_resolve_env_flags();
+    if ((flags & kHcEnvWave32) && hc == 4 && D == 2048 &&
         is_aligned16(h) && is_aligned16(norm_w) && is_aligned16(hn) && is_aligned16(rot)) {
         k_hc_norm_rot_w32<<<dim3(hc, 1), 256, 0, s>>>(h, norm_w, hc, D, eps, hn, rot);
     } else
+#else
+    (void) env_flags;
 #endif
     k_hc_norm_rot<<<dim3(hc, 1), 256, 0, s>>>(h, norm_w, hc, D, eps, hn, rot);
     const int K = hc * D;
     k_s8_split2f<<<rank + (w_inj ? hc : 0), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, K, rot, t, raw);
-    k_hc_up_mix_f<<<D / 2, 256, 0, s>>>(t, w_up, hn, hc, D, 1.0f / static_cast<float>(hc), x);
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    if (xr != nullptr && (D & 127) == 0) {
+        k_hc_up_mix_fwht_f_512<<<D / 128, 512, 0, s>>>(t, w_up, hn, hc, D, inv_hc, x, xr);
+    } else {
+        k_hc_up_mix_f<<<D / 2, 256, 0, s>>>(t, w_up, hn, hc, D, inv_hc, x);
+    }
 }
 
 }  // namespace strata::q4lite::gpu

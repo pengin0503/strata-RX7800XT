@@ -84,6 +84,7 @@ export function TasksScreen() {
     const [tasks, setTasks] = useState<Task[]>([]), [query, setQuery] = useState(''), [sort, setSort] = useState('next'), archived = false;
     const [editor, setEditor] = useState<Task | null>(null), [assistant, setAssistant] = useState(false), [pending, setPending] = useState(false), [error, setError] = useState(''), [ready, setReady] = useState(false), [result, setResult] = useState<string | null>(null), [deletingTask, setDeletingTask] = useState<Task | null>(null);
     const mountedRef = useRef(true);
+    const tasksSigRef = useRef('');
     useEffect(() => {
         mountedRef.current = true;
         return () => { mountedRef.current = false; };
@@ -94,7 +95,12 @@ export function TasksScreen() {
         }>('/api/tasks', signal);
         if (!mountedRef.current || signal?.aborted)
             return;
-        setTasks(Array.isArray(data?.tasks) ? data.tasks : []);
+        const nextTasks = Array.isArray(data?.tasks) ? data.tasks : [];
+        const sig = JSON.stringify(nextTasks);
+        if (sig !== tasksSigRef.current) {
+            tasksSigRef.current = sig;
+            setTasks(nextTasks);
+        }
         setReady(true);
     }
     useEffect(() => {

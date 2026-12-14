@@ -8,6 +8,7 @@ import re
 from serve.frontend import OutputParser
 
 # `{%- set HYTK = ':6124c78e' %}`, single or double quoted, any spacing.
+_ARG_KEY_RE = re.compile(r"<arg_key([^>]*)>")
 _HYTK = re.compile(r"""set\s+HYTK\s*=\s*(['"])(.*?)\1""")
 
 _TAG_MAX = 64          # every marker below is far shorter; a longer run starting with '<' is text
@@ -25,7 +26,7 @@ def suffix_from_template(text: str) -> str | None:
         return m.group(2)
     # No HYTK, but the hy4-flash markers may still be there literally (a hand-edited template). The arg_key/arg_value
     # pair is the one shape no other family here uses, so it is what identifies the grammar.
-    m = re.search(r"<arg_key([^>]*)>", text)
+    m = _ARG_KEY_RE.search(text)
     return m.group(1) if m is not None else None
 
 

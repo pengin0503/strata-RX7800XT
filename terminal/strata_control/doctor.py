@@ -452,8 +452,8 @@ def _coexisting_gpu_info(primary_vendor: str) -> tuple[list[dict], list[dict]]:
     if not other_cards:
         return [], []
     other_label = "NVIDIA" if primary_vendor == "amd" else "AMD ROCm"
-    total_mib = sum(c["memory_mib"] for c in other_cards if isinstance(c.get("memory_mib"), int))
-    summary = ", ".join(f"{c['name']} ({c['memory_mib']} MiB)" if isinstance(c.get("memory_mib"), int) else c["name"] for c in other_cards)
+    total_mib = sum(c["memory_mib"] for c in other_cards if isinstance(c.get("memory_mib"), int) and not isinstance(c.get("memory_mib"), bool))
+    summary = ", ".join(f"{c['name']} ({c['memory_mib']} MiB)" if isinstance(c.get("memory_mib"), int) and not isinstance(c.get("memory_mib"), bool) else c["name"] for c in other_cards)
     msg = f"coexisting {other_label} GPU(s) detected: {summary}" + (f" (total {total_mib} MiB)" if total_mib > 0 else "")
     return other_cards, [{"code": "HETEROGENEOUS_MULTI_GPU", "severity": "info", "message": msg}]
 

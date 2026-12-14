@@ -85,7 +85,17 @@
         tip.textContent = tipFor(heat, cellAt(ev.clientX - box.left, ev.clientY - box.top, box.width, box.height, heat.layers, heat.experts));
       });
       canvas.addEventListener("mouseleave", () => { tip.textContent = ""; });
-      root.addEventListener("resize", () => { if (timer) draw(); });
+      let resizeRaf = 0;
+      root.addEventListener("resize", () => {
+        if (!timer || document.hidden || resizeRaf) return;
+        resizeRaf = (typeof requestAnimationFrame === "function" ? requestAnimationFrame : (fn) => setTimeout(fn, 16))(() => {
+          resizeRaf = 0;
+          if (timer && !document.hidden) draw();
+        });
+      });
+      if (typeof document !== "undefined") {
+        document.addEventListener("visibilitychange", () => { if (timer && !document.hidden) refresh(); });
+      }
     }
     stop();
     refresh();

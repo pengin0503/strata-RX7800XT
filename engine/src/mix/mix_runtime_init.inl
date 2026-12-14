@@ -4,7 +4,7 @@
               bool enable_spec = false,
               const strata::kernels::PleIoOptions& ple_io = strata::kernels::PleIoOptions{}) {
         spec_enabled = enable_spec;
-        const int clamped_ctx = std::max(ctx_len, 4);
+        const int clamped_ctx = std::clamp(ctx_len, 4, std::numeric_limits<int>::max() - 3);
         max_ctx = ((clamped_ctx + 3) / 4) * 4;
         const int alloc_n = enable_spec ? kMaxN : 1;
         check_hip(hipStreamCreate(&stream), "hipStreamCreate");
@@ -104,6 +104,11 @@
             check_hip(hipMalloc(&d_attn_state_buf, ext_sb * 10), "attn_states_ext");
             strata::q4lite::KvPoolSpec hot_specs[4], cold_specs[4];
             const int n_hot_pools = strata::q4lite::attn_kv_pool_specs(attn_shape, max_ctx, hot_specs);
+            if (n_hot_pools < 0 || n_hot_pools > 4) {
+                std::fprintf(stderr, "ERROR: invalid hot KV pool count %d
+", n_hot_pools);
+                std::exit(1);
+            }
             size_t hot_layer_bytes = 0, hot_offs[4] = {0, 0, 0, 0};
             for (int p = 0; p < n_hot_pools; ++p) {
                 hot_offs[p] = hot_layer_bytes;
@@ -111,6 +116,12 @@
             }
             strata::q4lite::attn_set_kv_format(cold_fmt);
             const int n_cold_pools = strata::q4lite::attn_kv_pool_specs(attn_shape, max_ctx, cold_specs);
+            if (n_cold_pools < 0 || n_cold_pools > 4) {
+                strata::q4lite::attn_set_kv_format(hot_fmt);
+                std::fprintf(stderr, "ERROR: invalid cold KV pool count %d
+", n_cold_pools);
+                std::exit(1);
+            }
             size_t cold_layer_bytes = 0, cold_offs[4] = {0, 0, 0, 0};
             for (int p = 0; p < n_cold_pools; ++p) {
                 cold_offs[p] = cold_layer_bytes;
@@ -741,6 +752,17 @@
 
     bool set_lora_scale(int adapter_id, float new_user_scale) {
         if (adapter_id < 0 || adapter_id >= loaded_lora_count || !std::isfinite(new_user_scale)) return false;
+        bool finite_ok = true;
+        auto check_vec = [&](std::vector<DenseLoraGpu>& v) {
+            for (const auto& e : v) {
+                if (e.adapter_id == adapter_id && !std::isfinite(e.base_ratio * new_user_scale)) {
+                    finite_ok = false;
+                }
+            }
+        };
+        check_vec(lm_head_loras);
+        for (auto& L : layer_loras) L.for_each_vec(check_vec);
+        if (!finite_ok) return false;
         if (static_cast<size_t>(adapter_id) < loaded_loras.size()) {
             loaded_loras[static_cast<size_t>(adapter_id)].scale = new_user_scale;
         }
@@ -761,6 +783,21 @@
     bool set_lora_layer_mask(int adapter_id, int start_layer, int end_layer, float new_user_scale) {
         if (adapter_id < 0 || adapter_id >= loaded_lora_count || !std::isfinite(new_user_scale)) return false;
         if (start_layer < 0 || end_layer < start_layer || end_layer >= kLayers) return false;
+        bool finite_ok = true;
+        auto check_vec = [&](std::vector<DenseLoraGpu>& v) {
+            for (const auto& e : v) {
+                if (e.adapter_id == adapter_id && !std::isfinite(e.base_ratio * new_user_scale)) {
+                    finite_ok = false;
+                }
+            }
+        };
+        if (!layer_loras.empty()) {
+            const int hi = std::min(end_layer, static_cast<int>(layer_loras.size()) - 1);
+            for (int il = start_layer; il <= hi; ++il) {
+                layer_loras[static_cast<size_t>(il)].for_each_vec(check_vec);
+            }
+        }
+        if (!finite_ok) return false;
         auto update_vec = [&](std::vector<DenseLoraGpu>& v) {
             for (auto& e : v) {
                 if (e.adapter_id == adapter_id) e.scale = e.base_ratio * new_user_scale;

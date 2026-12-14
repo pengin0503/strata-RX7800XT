@@ -22,16 +22,27 @@ fn ok_status(status_line: &str) -> bool {
 
 /// True when `"key"` is followed (after optional spaces and a colon) by the quoted `value`.
 fn json_text_member(body: &str, key: &str, value: &str) -> bool {
-    let needle = format!("\"{key}\"");
+    if key.is_empty() {
+        return false;
+    }
     let mut rest = body;
-    while let Some(i) = rest.find(&needle) {
-        let after = rest[i + needle.len()..].trim_start();
-        if let Some(after) = after.strip_prefix(':') {
-            if after.trim_start().strip_prefix('"').map(|t| t.starts_with(value) && t[value.len()..].starts_with('"')).unwrap_or(false) {
-                return true;
+    while let Some(i) = rest.find(key) {
+        let before_quote = i > 0 && rest.as_bytes()[i - 1] == b'"';
+        let after_key = &rest[i + key.len()..];
+        if before_quote {
+            if let Some(after_quote) = after_key.strip_prefix('"') {
+                if let Some(after_colon) = after_quote.trim_start().strip_prefix(':') {
+                    if after_colon
+                        .trim_start()
+                        .strip_prefix('"')
+                        .is_some_and(|t| t.starts_with(value) && t[value.len()..].starts_with('"'))
+                    {
+                        return true;
+                    }
+                }
             }
         }
-        rest = &rest[i + needle.len()..];
+        rest = after_key;
     }
     false
 }

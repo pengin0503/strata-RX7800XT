@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -79,19 +80,23 @@ inline constexpr uint64_t qsa_host_kv_bytes_per_cell(
     const uint64_t hd = static_cast<uint64_t>(head_dim);
     switch (fmt) {
         case QsaHostKvFormat::K8V4: {
-            const uint64_t k_bytes = hd + (hd / 64ULL) * 2ULL;
-            const uint64_t v_bytes = (hd / 32ULL) * 18ULL;
-            return nh * (k_bytes + v_bytes);
+            const uint64_t k_groups = (hd + 63ULL) / 64ULL;
+            const uint64_t v_groups = (hd + 31ULL) / 32ULL;
+            const uint64_t k_bytes = qsa_sat_add_u64(hd, qsa_sat_mul_u64(k_groups, 2ULL));
+            const uint64_t v_bytes = qsa_sat_mul_u64(v_groups, 18ULL);
+            return qsa_sat_mul_u64(nh, qsa_sat_add_u64(k_bytes, v_bytes));
         }
         case QsaHostKvFormat::Int8: {
-            const uint64_t q8_per_plane = hd + (hd / 64ULL) * 2ULL;
-            return nh * q8_per_plane * 2ULL;
+            const uint64_t k_groups = (hd + 63ULL) / 64ULL;
+            const uint64_t q8_per_plane = qsa_sat_add_u64(hd, qsa_sat_mul_u64(k_groups, 2ULL));
+            return qsa_sat_mul_u64(nh, qsa_sat_mul_u64(q8_per_plane, 2ULL));
         }
         case QsaHostKvFormat::OctaveK3V4: {
-            return nh * ((248ULL * hd) / 256ULL);
+            const uint64_t octave_bytes = qsa_sat_mul_u64(248ULL, hd) / 256ULL;
+            return qsa_sat_mul_u64(nh, octave_bytes);
         }
         case QsaHostKvFormat::Fp16: {
-            return nh * hd * 2ULL * 2ULL;
+            return qsa_sat_mul_u64(nh, qsa_sat_mul_u64(hd, 4ULL));
         }
     }
     return 0ULL;
@@ -427,9 +432,9 @@ inline QsaHostKvDmaEstimate estimate_qsa_host_kv_dma(
                              : qsa_host_kv_bytes_per_cell(spec.kv_format, spec.n_kv_heads, spec.head_dim);
     if (bpc == 0ULL) return est;
 
-    const uint64_t blk_bytes = static_cast<uint64_t>(spec.idx_block) * bpc;
-    est.bytes_per_layer = spec.blocks_per_layer * blk_bytes;
-    est.bytes_per_token = est.bytes_per_layer * static_cast<uint64_t>(spec.n_qsa_layers);
+    const uint64_t blk_bytes = qsa_sat_mul_u64(static_cast<uint64_t>(spec.idx_block), bpc);
+    est.bytes_per_layer = qsa_sat_mul_u64(spec.blocks_per_layer, blk_bytes);
+    est.bytes_per_token = qsa_sat_mul_u64(est.bytes_per_layer, static_cast<uint64_t>(spec.n_qsa_layers));
     est.mib_per_layer = static_cast<double>(est.bytes_per_layer) / static_cast<double>(kQsaHostKvMiB);
     est.mib_per_token = static_cast<double>(est.bytes_per_token) / static_cast<double>(kQsaHostKvMiB);
 

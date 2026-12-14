@@ -82,7 +82,7 @@ __device__ __forceinline__ float warp_xor_f32(float v) {
     if constexpr (O == 16)
         return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
     else
-        return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xF, 0xF, false));
+        return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 | O, 0xF, 0xF, false));
 #else
     return __shfl_xor_sync(kWarpFullMask, v, O);
 #endif
@@ -94,7 +94,7 @@ __device__ __forceinline__ int warp_xor_i32(int v) {
     if constexpr (O == 16)
         return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
     else
-        return __builtin_amdgcn_mov_dpp(v, 0x160 | O, 0xF, 0xF, false);
+        return __builtin_amdgcn_update_dpp(v, v, 0x160 | O, 0xF, 0xF, false);
 #else
     return __shfl_xor_sync(kWarpFullMask, v, O);
 #endif
@@ -146,10 +146,10 @@ __device__ __forceinline__ int warp_incl_scan(int x, int lane) {
 #if STRATA_MF_DPP_WAVE32
     // Wave32 inclusive scan: in-register DPP row_shr (bound_ctrl=true zeroes OOB lanes per 16-lane row),
     // then permlanex16 broadcasts lane 15's row-0 total into lanes 16..31.
-    x += __builtin_amdgcn_mov_dpp(x, 0x111, 0xF, 0xF, true);
-    x += __builtin_amdgcn_mov_dpp(x, 0x112, 0xF, 0xF, true);
-    x += __builtin_amdgcn_mov_dpp(x, 0x114, 0xF, 0xF, true);
-    x += __builtin_amdgcn_mov_dpp(x, 0x118, 0xF, 0xF, true);
+    x += __builtin_amdgcn_update_dpp(0, x, 0x111, 0xF, 0xF, true);
+    x += __builtin_amdgcn_update_dpp(0, x, 0x112, 0xF, 0xF, true);
+    x += __builtin_amdgcn_update_dpp(0, x, 0x114, 0xF, 0xF, true);
+    x += __builtin_amdgcn_update_dpp(0, x, 0x118, 0xF, 0xF, true);
     const int carry = __builtin_amdgcn_permlanex16(x, x, 0xffffffffu, 0xffffffffu, false, false);
     if (lane >= 16) x += carry;
     return x;
@@ -230,7 +230,7 @@ quant_act_kernel(const float* __restrict__ x, int64_t nblk, uint8_t* __restrict_
 // ---- grouping: counts, offsets and tiles, placement
 __global__ void __launch_bounds__(kGroupMaxThreads, 1)
 count_kernel(const int32_t* __restrict__ ids, int64_t n, int E, int32_t* __restrict__ cnt) {
-    extern __shared__ int32_t hist[];
+    extern __shared__ __align__(16) int32_t hist[];
     for (int e = threadIdx.x; e < E; e += blockDim.x) hist[e] = 0;
     __syncthreads();
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
@@ -266,7 +266,7 @@ __device__ __forceinline__ void write_expert_tiles(Tables tb, int e, int o, int 
 // one block, a thread per expert (E <= 1024)
 __global__ void __launch_bounds__(kGroupMaxThreads, 1)
 scan_kernel(Tables tb, int E) {
-    __shared__ int sh[32];
+    __shared__ __align__(16) int sh[32];
     static_assert(sizeof(sh) <= kGfx1101MaxLdsBytes, "gfx1101 LDS <= 64 KB/CU");
     const int e = threadIdx.x;
     const int c = e < E ? max(0, tb.cnt[e]) : 0, nt = (c + kTileRows - 1) / kTileRows;
@@ -283,7 +283,7 @@ scan_kernel(Tables tb, int E) {
 // one block, a thread per expert (E <= 1024), the same tables scan_kernel writes
 __global__ void __launch_bounds__(kGroupMaxThreads, 1)
 bounds_kernel(const int32_t* __restrict__ bounds, Tables tb, int E) {
-    __shared__ int sh[32];
+    __shared__ __align__(16) int sh[32];
     static_assert(sizeof(sh) <= kGfx1101MaxLdsBytes, "gfx1101 LDS <= 64 KB/CU");
     const int e = threadIdx.x;
     const int o = e < E ? bounds[e] : 0;
@@ -554,8 +554,8 @@ expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ ac
     constexpr int ACT_LD = NKB * AB;                  // bytes per activation row
     constexpr unsigned M2 = 0x03030303u;
     __shared__ __align__(16) uint16_t wsc[W_ROWS * NKB];        // the item's weight scales (fp16), [row][kb]
-    __shared__ int srow[kTileRows];
-    __shared__ float hs[GU ? kTileRows : 1][GU ? 65 : 1];      // GU: H of the item's 64 features, [tile row][feature]
+    __shared__ __align__(16) int srow[kTileRows];
+    __shared__ __align__(16) float hs[GU ? kTileRows : 1][GU ? 65 : 1];      // GU: H of the item's 64 features, [tile row][feature]
     static_assert(W_THREADS % 32 == 0, "gfx1101 Wave32 threadblock multiple");
     static_assert(sizeof(wsc) + sizeof(srow) + sizeof(hs) <= kGfx1101MaxLdsBytes, "gfx1101 LDS <= 64 KB/CU");
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
@@ -740,7 +740,7 @@ static int wgp_blocks(int occ) {
         const char* v = std::getenv("STRATA_PF_OCC");
         return v != nullptr ? std::atoi(v) : 0;
     }();
-    return env > 0 ? env : 2 * std::max(occ, 1);
+    return env > 0 ? std::min(env, 64) : 2 * std::max(occ, 1);
 }
 #endif
 void init_dev_info(int dev, DevInfo& d) {

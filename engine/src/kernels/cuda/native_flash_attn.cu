@@ -121,7 +121,7 @@ __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
     }
     float2 qreg[16];
     float2 vkq[16] = {};
-    __shared__ float tile[4 * 4 * 256];
+    __shared__ __align__(16) float tile[4 * 4 * 256];
     __shared__ float max_shared[32], sum_shared[32];
     static_assert(sizeof(tile) + sizeof(max_shared) + sizeof(sum_shared) <= kGfx1101MaxLdsBytes,
                   "native_flash_attn attend LDS exceeds gfx1101 64 KB/CU");

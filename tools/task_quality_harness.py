@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -205,6 +206,8 @@ def call_endpoint(
         seed=seed,
     )
 
+    if urllib.parse.urlparse(endpoint).scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported endpoint URL scheme: {endpoint!r}")
     req = urllib.request.Request(endpoint, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"})
     t0 = time.perf_counter()
     ttft_s: Optional[float] = None
@@ -218,8 +221,14 @@ def call_endpoint(
                 line = raw.decode("utf-8", errors="replace").strip()
                 if not line.startswith("data: ") or line == "data: [DONE]":
                     continue
-                ev = json.loads(line[6:])
-                ch = (ev.get("choices") or [{}])[0]
+                try:
+                    ev = json.loads(line[6:])
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                choices = ev.get("choices") or []
+                ch = choices[0] if (isinstance(choices, list) and choices and isinstance(choices[0], dict)) else {}
                 if ch.get("finish_reason"):
                     finish_reason = ch["finish_reason"]
                 delta = ch.get("delta") or {}
@@ -291,7 +300,7 @@ def aggregate_summary(
     reason_items = [x for x in results if x["category"] == "reason"]
     hard_leaks = sum(x.get("hard_cnt", 0) for x in ja_items)
     soft_leaks = sum(x.get("soft_cnt", 0) for x in ja_items)
-    ja_scores = [x["score"] for x in ja_items if isinstance(x.get("score"), (int, float)) and math.isfinite(x["score"])]
+    ja_scores = [x["score"] for x in ja_items if isinstance(x.get("score"), (int, float)) and not isinstance(x.get("score"), bool) and math.isfinite(x["score"])]
     ja_mean = statistics.mean(ja_scores) if ja_scores else 0.0
     ja_pass = sum(1 for x in ja_items if x["pass"])
     code_pass = sum(1 for x in code_items if x["pass"])

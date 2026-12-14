@@ -358,7 +358,12 @@ def apply_recommendation(*, job: dict[str, Any], config_path: Path,
     if not plan.applicable:
         raise ApplyError("; ".join(plan.reasons))
 
-    before = json.loads(config_path.read_text(encoding="utf-8-sig"))
+    try:
+        before = json.loads(config_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        raise ApplyError(f"the run configuration could not be read ({type(exc).__name__}); nothing was written") from None
+    if not isinstance(before, dict):
+        raise ApplyError("the run configuration is not a JSON object; nothing was written")
     candidate = apply_args_to_config(before, args_to_argv(
         (job.get("report") or {}).get("recommendation", {}).get("args") or {}))
 
@@ -376,7 +381,11 @@ def apply_recommendation(*, job: dict[str, Any], config_path: Path,
         verified_tokens = int(tokens)
 
     # Re-read after verification: a user edit during a long verification must not be overwritten.
-    if _sha256(config_path.read_bytes()) != plan.before_sha256:
+    try:
+        current_bytes = config_path.read_bytes()
+    except OSError as exc:
+        raise ApplyError(f"the run configuration could not be re-read after verification ({type(exc).__name__}); nothing was written") from None
+    if _sha256(current_bytes) != plan.before_sha256:
         raise ApplyError("the run configuration changed during verification; nothing was written")
 
     application_id = f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{plan.job_id[:12]}"

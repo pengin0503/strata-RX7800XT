@@ -27,9 +27,11 @@ use tauri::AppHandle;
 use tauri_plugin_updater::UpdaterExt;
 
 /// Where an endpoint other than the one in `tauri.conf.json` may come from: a local test feed. Only loopback or https.
+#[cfg_attr(feature = "rx7800xt-custom", allow(dead_code))]
 const ENDPOINT_ENV: &str = "STRATA_UPDATE_APP_ENDPOINT";
 
 /// Environment variables that point Strata Desktop at a custom profile/storage layout (e.g. a user launcher script).
+#[cfg_attr(feature = "rx7800xt-custom", allow(dead_code))]
 const CUSTOM_PROFILE_ENVS: [&str; 6] = [
     "STRATA_DESKTOP_DATA_DIR",
     "STRATA_HOME",
@@ -40,6 +42,7 @@ const CUSTOM_PROFILE_ENVS: [&str; 6] = [
 ];
 
 /// Strip Windows verbatim prefix (`\\?\`) and surrounding quotes from a path string.
+#[cfg_attr(feature = "rx7800xt-custom", allow(dead_code))]
 fn strip_win_prefix(raw: &str) -> String {
     let trimmed = raw.trim().trim_matches('"');
     if let Some(rest) = trimmed.strip_prefix(r"\\?\UNC\") {
@@ -52,6 +55,7 @@ fn strip_win_prefix(raw: &str) -> String {
 }
 
 /// Normalize a Windows directory path for case-insensitive equality comparison (Issue #6573).
+#[cfg_attr(feature = "rx7800xt-custom", allow(dead_code))]
 pub(crate) fn normalize_install_dir(raw: &str) -> String {
     let clean = strip_win_prefix(raw).replace('/', "\\");
     let trimmed = clean.trim_end_matches('\\');
@@ -63,6 +67,7 @@ pub(crate) fn normalize_install_dir(raw: &str) -> String {
 }
 
 /// True when `running` and `registered` are both known and point to different folders.
+#[cfg_attr(feature = "rx7800xt-custom", allow(dead_code))]
 pub(crate) fn install_path_mismatch(running: Option<&Path>, registered: Option<&Path>) -> bool {
     match (running, registered) {
         (Some(a), Some(b)) => {
@@ -75,6 +80,7 @@ pub(crate) fn install_path_mismatch(running: Option<&Path>, registered: Option<&
 }
 
 /// Return active custom profile override environment variable names (non-empty) on this process.
+#[cfg_attr(feature = "rx7800xt-custom", allow(dead_code))]
 pub(crate) fn custom_profile_env_vars() -> Vec<String> {
     CUSTOM_PROFILE_ENVS
         .iter()
@@ -84,6 +90,7 @@ pub(crate) fn custom_profile_env_vars() -> Vec<String> {
 }
 
 /// Validate that a directory is a safe, real target for NSIS `/D=<dir>` (absolute, no quotes/newlines, not inside temp or `%LOCALAPPDATA%\Strata`).
+#[cfg_attr(feature = "rx7800xt-custom", allow(dead_code))]
 pub(crate) fn safe_installer_target_dir(dir: &Path, temp_dir: Option<&Path>, local_app_data: Option<&Path>) -> Option<String> {
     let stripped = strip_win_prefix(&dir.to_string_lossy());
     let clean = stripped.trim_end_matches(['\\', '/']);
@@ -113,6 +120,7 @@ pub(crate) fn safe_installer_target_dir(dir: &Path, temp_dir: Option<&Path>, loc
 }
 
 /// Build the NSIS updater arguments: `/P /R /UPDATE`, plus an optional unquoted `/D=<dir>` (must be the final NSIS argument).
+#[cfg_attr(feature = "rx7800xt-custom", allow(dead_code))]
 pub(crate) fn installer_cli_args(target_dir: Option<&Path>, temp_dir: Option<&Path>, local_app_data: Option<&Path>) -> (Vec<&'static str>, Option<String>) {
     let base = vec!["/P", "/R", "/UPDATE"];
     let d_arg = target_dir
@@ -238,7 +246,18 @@ pub struct Bridge {
 #[cfg_attr(feature = "rx7800xt-custom", allow(dead_code))]
 fn endpoint_override() -> Option<String> {
     let url = std::env::var(ENDPOINT_ENV).ok()?;
-    if url.starts_with("https://") || url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:") {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    if url.starts_with("https://") {
+        return Some(url);
+    }
+    let rest = url
+        .strip_prefix("http://127.0.0.1:")
+        .or_else(|| url.strip_prefix("http://localhost:"))?;
+    let port_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let port_str = &rest[..port_end];
+    if !port_str.is_empty() && port_str.bytes().all(|b| b.is_ascii_digit()) && port_str.parse::<u16>().is_ok() {
         Some(url)
     } else {
         None
@@ -483,7 +502,7 @@ fn handle(
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 8192 {
         match stream.read(&mut chunk) {
@@ -491,7 +510,8 @@ fn handle(
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
     }
-    let head = String::from_utf8_lossy(&buf);
+    let head_raw = String::from_utf8_lossy(&buf);
+    let head = head_raw.split_once("\r\n\r\n").map_or(head_raw.as_ref(), |(h, _)| h);
     let mut lines = head.lines();
     let request = lines.next().unwrap_or_default();
     let supplied = lines
@@ -703,7 +723,7 @@ pub fn start(app: &AppHandle, token: String, host_port: u16) -> Option<Bridge> {
 }
 
 /// Environment for the App Host: where the bridge is, which app version this is.
-#[allow(dead_code)]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub fn apply_env(cmd: &mut std::process::Command, app: &AppHandle, bridge: Option<&Bridge>) {
     cmd.env("STRATA_APP_VERSION", app.package_info().version.to_string());
     if let Some(bridge) = bridge {
@@ -739,6 +759,8 @@ mod tests {
             ("http://127.0.0.1:19080/app/latest.json", true),
             ("http://localhost:19080/latest.json", true),
             ("http://example.com/latest.json", false),
+            ("http://127.0.0.1:80@evil.com/latest.json", false),
+            ("http://localhost:80@evil.com/latest.json", false),
             ("file:///etc/passwd", false),
         ] {
             std::env::set_var(ENDPOINT_ENV, value);

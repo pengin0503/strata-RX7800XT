@@ -255,7 +255,7 @@ void dequant_q3_K(const block_q3_K* STRATA_RESTRICT x, float* STRATA_RESTRICT y,
     constexpr uint32_t kmask2 = 0x0f0f0f0fu;
 
     uint32_t aux[4];
-    const int8_t* scales = reinterpret_cast<const int8_t*>(aux);
+    const uint8_t* scales = reinterpret_cast<const uint8_t*>(aux);
 
     for (int64_t i = 0; i < nb; ++i) {
         const float d_all = fp16_to_fp32(x[i].d);

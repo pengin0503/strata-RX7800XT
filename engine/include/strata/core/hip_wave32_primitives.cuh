@@ -127,7 +127,7 @@ __device__ __forceinline__ int wave32_shfl_xor_i32(int v) {
         return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
     } else if constexpr (Offset == 1 || Offset == 2 || Offset == 4 || Offset == 8) {
 #if STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12
-        return __builtin_amdgcn_mov_dpp(v, 0x160 | Offset, 0xF, 0xF, false);
+        return __builtin_amdgcn_update_dpp(v, v, 0x160 | Offset, 0xF, 0xF, false);
 #else
         return __builtin_amdgcn_ds_swizzle(v, kWave32DsSwizzleXorPattern<Offset>);
 #endif
@@ -161,23 +161,34 @@ __device__ __forceinline__ float wave32_shfl_xor_f32(float v) {
 // Wave32 butterfly reductions (exact FP32 associativity preserved)
 // ---------------------------------------------------------------------------
 
+// Zero-fill variant for sum reductions so inactive lanes contribute 0.0f (never doubling v).
+template <int Offset>
+__device__ __forceinline__ float wave32_shfl_xor_f32_sum(float v) {
+#if STRATA_HIP_DEVICE_WAVE32 && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
+    if constexpr (Offset == 1 || Offset == 2 || Offset == 4 || Offset == 8) {
+        return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x160 | Offset, 0xF, 0xF, true));
+    }
+#endif
+    return wave32_shfl_xor_f32<Offset>(v);
+}
+
 // Full Wave32 sum reduction in descending butterfly order (16 -> 8 -> 4 -> 2 -> 1).
 __device__ __forceinline__ float wave32_reduce_sum_f32(float v) {
-    v += wave32_shfl_xor_f32<16>(v);
-    v += wave32_shfl_xor_f32<8>(v);
-    v += wave32_shfl_xor_f32<4>(v);
-    v += wave32_shfl_xor_f32<2>(v);
-    v += wave32_shfl_xor_f32<1>(v);
+    v += wave32_shfl_xor_f32_sum<16>(v);
+    v += wave32_shfl_xor_f32_sum<8>(v);
+    v += wave32_shfl_xor_f32_sum<4>(v);
+    v += wave32_shfl_xor_f32_sum<2>(v);
+    v += wave32_shfl_xor_f32_sum<1>(v);
     return v;
 }
 
 // Full Wave32 sum reduction in ascending butterfly order (1 -> 2 -> 4 -> 8 -> 16).
 __device__ __forceinline__ float wave32_reduce_sum_f32_asc(float v) {
-    v += wave32_shfl_xor_f32<1>(v);
-    v += wave32_shfl_xor_f32<2>(v);
-    v += wave32_shfl_xor_f32<4>(v);
-    v += wave32_shfl_xor_f32<8>(v);
-    v += wave32_shfl_xor_f32<16>(v);
+    v += wave32_shfl_xor_f32_sum<1>(v);
+    v += wave32_shfl_xor_f32_sum<2>(v);
+    v += wave32_shfl_xor_f32_sum<4>(v);
+    v += wave32_shfl_xor_f32_sum<8>(v);
+    v += wave32_shfl_xor_f32_sum<16>(v);
     return v;
 }
 
@@ -188,6 +199,34 @@ __device__ __forceinline__ float wave32_reduce_max_f32(float v) {
     v = fmaxf(v, wave32_shfl_xor_f32<4>(v));
     v = fmaxf(v, wave32_shfl_xor_f32<2>(v));
     v = fmaxf(v, wave32_shfl_xor_f32<1>(v));
+    return v;
+}
+
+// Wave32 XOR shuffle for double (splits into two 32-bit halves on AMD Wave32 DPP).
+template <int Offset>
+__device__ __forceinline__ double wave32_shfl_xor_f64(double v) {
+#if STRATA_HIP_DEVICE_WAVE32
+    int halves[2];
+    __builtin_memcpy(halves, &v, sizeof(double));
+    halves[0] = wave32_shfl_xor_i32<Offset>(halves[0]);
+    halves[1] = wave32_shfl_xor_i32<Offset>(halves[1]);
+    double out;
+    __builtin_memcpy(&out, halves, sizeof(double));
+    return out;
+#elif defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    return __shfl_xor(v, Offset, 32);
+#else
+    return __shfl_xor_sync(0xffffffffu, v, Offset, 32);
+#endif
+}
+
+// Full Wave32 FP64 sum reduction in descending butterfly order (16 -> 8 -> 4 -> 2 -> 1).
+__device__ __forceinline__ double wave32_reduce_sum_f64(double v) {
+    v += wave32_shfl_xor_f64<16>(v);
+    v += wave32_shfl_xor_f64<8>(v);
+    v += wave32_shfl_xor_f64<4>(v);
+    v += wave32_shfl_xor_f64<2>(v);
+    v += wave32_shfl_xor_f64<1>(v);
     return v;
 }
 

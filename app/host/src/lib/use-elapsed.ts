@@ -6,9 +6,16 @@ export function useElapsed(since: string | undefined, on = true): number | null 
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!on || !Number.isFinite(start)) return undefined;
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
+    const tick = () => {
+      if (typeof document === 'undefined' || document.visibilityState !== 'hidden') setNow(Date.now());
+    };
+    tick();
+    const timer = setInterval(tick, 1000);
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', tick);
+    return () => {
+      clearInterval(timer);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', tick);
+    };
   }, [on, start]);
   return Number.isFinite(start) ? Math.max(0, now - start) : null;
 }

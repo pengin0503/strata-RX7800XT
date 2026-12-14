@@ -16,8 +16,12 @@ backend use them, and the Metal runtime reads this file as text and selects the 
 from __future__ import annotations
 
 import argparse
+import ast
+import operator
+import os
 import pathlib
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 OUT = ROOT.parent / "engine" / "include" / "strata" / "quant" / "strata-quant-common.h"
@@ -110,9 +114,37 @@ BLOCKS = (
 )
 
 
+_BIN_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.FloorDiv: operator.floordiv,
+}
+_UNARY_OPS = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+
+
+def _eval_ast(node: ast.AST) -> int:
+    if isinstance(node, ast.Expression):
+        return _eval_ast(node.body)
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+        return int(node.value)
+    if isinstance(node, ast.Name):
+        if node.id not in MACROS:
+            raise ValueError(f"unknown macro in expression: {node.id!r}")
+        return int(MACROS[node.id])
+    if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
+        return int(_BIN_OPS[type(node.op)](_eval_ast(node.left), _eval_ast(node.right)))
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
+        return int(_UNARY_OPS[type(node.op)](_eval_ast(node.operand)))
+    raise ValueError(f"unsupported expression node: {ast.dump(node)}")
+
+
 def _value(expr: str) -> int:
     py = expr.replace("/", "//")
-    return int(eval(py, {"__builtins__": {}}, dict(MACROS)))  # noqa: S307 (our own constant expressions)
+    return _eval_ast(ast.parse(py, mode="eval"))
 
 
 def struct_bytes(fields) -> int:
@@ -432,7 +464,22 @@ def main() -> int:
             return 1
         print("strata-quant-common.h: ok")
         return 0
-    OUT.write_text(want, encoding="utf-8", newline="\n")
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="\n", dir=str(OUT.parent), prefix=f".{OUT.name}.", suffix=".tmp", delete=False) as fh:
+            tmp_path = fh.name
+            fh.write(want)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, OUT)
+    except BaseException:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
     print("wrote %s (%d bytes)" % (OUT.relative_to(ROOT).as_posix(), len(want.encode())))
     return 0
 

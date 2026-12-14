@@ -57,7 +57,7 @@ def local_addresses() -> list[str]:
                     if address.startswith(("127.", "169.254.", "0.")) or low in ("::1", "::") or low.startswith("fe80:"):
                         continue
                     found.append(address)
-    except Exception:                                      # noqa: BLE001
+    except (ImportError, OSError, AttributeError):
         pass
     return list(dict.fromkeys(found))
 
@@ -108,7 +108,7 @@ def lan_ips() -> list[str]:
             for i in infos:
                 if i.family == socket.AF_INET:
                     found.append(i.address)
-    except Exception:                                      # noqa: BLE001
+    except (ImportError, OSError, AttributeError):
         pass
     private = [a for a in dict.fromkeys(found) if _is_private(a) and not a.startswith("127.") and not a.startswith("169.254.")]
     return private
@@ -496,7 +496,7 @@ def start_tunnel(name: str, port: int, *, wait: float = 45.0) -> tuple[str | Non
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 fd_owned = False
-                f.write(json.dumps(state))
+                f.write(json.dumps(state, allow_nan=False))
                 f.flush()
                 os.fsync(f.fileno())
             try:
@@ -541,7 +541,7 @@ def start_tunnel(name: str, port: int, *, wait: float = 45.0) -> tuple[str | Non
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                         )
-                    except Exception:                      # noqa: BLE001
+                    except (OSError, subprocess.SubprocessError):
                         pass
                     if proc.poll() is None:
                         proc.kill()

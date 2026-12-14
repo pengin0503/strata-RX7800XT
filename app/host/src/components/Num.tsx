@@ -9,7 +9,7 @@ export function useTweened(target: number | null, duration = 600): number | null
   const from = useRef<number | null>(target);
   const frame = useRef(0);
   useEffect(() => {
-    if (target === null || from.current === null || reduced() || target === from.current) { from.current = target; setShown(target); return; }
+    if (target === null || from.current === null || reduced() || (typeof document !== 'undefined' && document.hidden) || target === from.current) { from.current = target; setShown(target); return; }
     const start = performance.now(), origin = from.current;
     cancelAnimationFrame(frame.current);
     const step = (now: number) => {

@@ -120,6 +120,21 @@ static DeviceMemoryInfo query_device_memory(int gpu_index) noexcept {
 
 static inline void hip_ign(hipError_t) noexcept {}
 
+struct ScopedStreamCapture {
+    hipStream_t stream = nullptr;
+    bool active = false;
+    void arm(hipStream_t st) noexcept { stream = st; active = true; }
+    void disarm() noexcept { active = false; }
+    ~ScopedStreamCapture() noexcept {
+        if (active && stream != nullptr) {
+            hipGraph_t g = nullptr;
+            (void)hipStreamEndCapture(stream, &g);
+            if (g != nullptr) (void)hipGraphDestroy(g);
+            (void)hipGetLastError();
+        }
+    }
+};
+
 template <int N>
 struct ScopedHipEvents {
     hipEvent_t ev[N]{};
@@ -2162,11 +2177,25 @@ public:
             }
 
             if (r9700_->cfg.async_ckpt) {
-                (void)hipStreamCreateWithFlags(&r9700_->dma_stream, hipStreamNonBlocking);
-                (void)hipEventCreateWithFlags(&r9700_->ev_ckpt_ready, hipEventDisableTiming);
-                r9700_->pend_ckpt.resize(std::min(max_slots_, kPromptCkptMaxSlots));
-                for (auto& pc : r9700_->pend_ckpt) {
-                    (void)hipEventCreateWithFlags(&pc.ev_dma_done, hipEventDisableTiming);
+                bool ckpt_ok = (hipStreamCreateWithFlags(&r9700_->dma_stream, hipStreamNonBlocking) == hipSuccess) &&
+                               (hipEventCreateWithFlags(&r9700_->ev_ckpt_ready, hipEventDisableTiming) == hipSuccess);
+                if (ckpt_ok) {
+                    r9700_->pend_ckpt.resize(std::min(max_slots_, kPromptCkptMaxSlots));
+                    for (auto& pc : r9700_->pend_ckpt) {
+                        if (hipEventCreateWithFlags(&pc.ev_dma_done, hipEventDisableTiming) != hipSuccess) {
+                            ckpt_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (!ckpt_ok) {
+                    for (auto& pc : r9700_->pend_ckpt) {
+                        if (pc.ev_dma_done) { (void)hipEventDestroy(pc.ev_dma_done); pc.ev_dma_done = nullptr; }
+                    }
+                    r9700_->pend_ckpt.clear();
+                    if (r9700_->ev_ckpt_ready) { (void)hipEventDestroy(r9700_->ev_ckpt_ready); r9700_->ev_ckpt_ready = nullptr; }
+                    if (r9700_->dma_stream) { (void)hipStreamDestroy(r9700_->dma_stream); r9700_->dma_stream = nullptr; }
+                    r9700_->cfg.async_ckpt = false;
                 }
             }
 
@@ -5449,7 +5478,7 @@ public:
 
     void df2_ingest(int B) {
         const int off = df2_off_;
-        const bool no_ingest = env_is_set("STRATA_INK_DFLASH2_NOINGEST");   // ablation: the taps are captured, nothing is ingested
+        const bool no_ingest = env_eq1("STRATA_INK_DFLASH2_NOINGEST");   // ablation: the taps are captured, nothing is ingested
         if (off >= B || no_ingest) return;
         const size_t D = static_cast<size_t>(c_.hidden);
         df2_->ingest_dev(reinterpret_cast<const float*>(sc_taps_[0].dev_ptr) + off * D, reinterpret_cast<const float*>(sc_taps_[1].dev_ptr) + off * D,
@@ -5684,6 +5713,8 @@ public:
             if (g_exec != nullptr) { (void)hipGraphExecDestroy(g_exec); g_exec = nullptr; }
             if (!hip_ok(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal), "dspark capture begin", err)) return 0;
         }
+        ScopedStreamCapture ds_cap_guard;
+        if (use_ds_graph) ds_cap_guard.arm(stream_);
 
         ScopedHipEvents<4> devt(ds_prof);
         if (ds_prof) (void)hipEventRecord(devt[0], stream_);
@@ -5812,6 +5843,7 @@ public:
         if (ds_prof) (void)hipEventRecord(devt[3], stream_);
 
         if (use_ds_graph) {
+            ds_cap_guard.disarm();
             hipGraph_t g = nullptr;
             if (!hip_ok(hipStreamEndCapture(stream_, &g), "dspark capture end", err)) return 0;
             hipGraphExec_t& g_exec = graph_dspark_exec_[n_draft];
@@ -5958,6 +5990,8 @@ public:
                     graph_beam_draft_exec_ = nullptr;
                 }
                 if (!hip_ok(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal), "beam capture begin", err)) return 0;
+                ScopedStreamCapture beam_cap_guard;
+                beam_cap_guard.arm(stream_);
 
                 const auto& emb_pk = packed_trunk_.at("model.llm.embed.weight");
                 k_embed_lookup<<<1, 256, 0, stream_>>>(
@@ -6068,6 +6102,7 @@ public:
                         w_in, kNumCand, step, rank, c_.logit_softcap);
                 }
 
+                beam_cap_guard.disarm();
                 hipGraph_t g = nullptr;
                 if (!hip_ok(hipStreamEndCapture(stream_, &g), "beam capture end", err)) return 0;
                 hipError_t ie = hipGraphInstantiate(&graph_beam_draft_exec_, g, nullptr, nullptr, 0);
@@ -6829,6 +6864,8 @@ public:
             const int rank = dspark_cfg_.markov_rank;
             if (graph_beam_draft_exec_) { (void)hipGraphExecDestroy(graph_beam_draft_exec_); graph_beam_draft_exec_ = nullptr; }
             if (!hip_ok(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal), "st beam cap begin", err)) return 0;
+            ScopedStreamCapture st_beam_cap_guard;
+            st_beam_cap_guard.arm(stream_);
             const auto& emb_pk = packed_trunk_.at("model.llm.embed.weight");
             k_embed_lookup<<<1, 256, 0, stream_>>>(
                 emb_pk.buf.dev_ptr, emb_pk.info.fmt, static_cast<int>(emb_pk.info.rows()),
@@ -6914,6 +6951,7 @@ public:
                     d_sco, reinterpret_cast<const int32_t*>(d_dspark_cand_i_.dev_ptr) + static_cast<size_t>(step - 1) * kNumCand,
                     d_stb, d_sta, d_btok, d_bnod, d_blp, d_pool, d_cnt, w_in, kNumCand, step, rank, c_.logit_softcap);
             }
+            st_beam_cap_guard.disarm();
             hipGraph_t g = nullptr;
             if (!hip_ok(hipStreamEndCapture(stream_, &g), "st beam cap end", err)) return 0;
             hipError_t ie = hipGraphInstantiate(&graph_beam_draft_exec_, g, nullptr, nullptr, 0);
@@ -8591,9 +8629,9 @@ private:
                 }
                 if (!hip_ok(le, "logits buf", err)) return false;
             }
-            std::vector<int32_t> want_seq(B);
+            int32_t want_seq[64];
             for (int b = 0; b < B; ++b) want_seq[b] = b;
-            (void)hipMemcpyAsync(sc_want_idx_.dev_ptr, want_seq.data(), B * 4, hipMemcpyHostToDevice, stream_);
+            (void)hipMemcpyAsync(sc_want_idx_.dev_ptr, want_seq, static_cast<size_t>(B) * 4, hipMemcpyHostToDevice, stream_);
 
             hipGraphExec_t& g_exec = is_verify_graph ? graph_verify_exec_[B] : graph_exec_;
             const bool g_hit = is_verify_graph
@@ -8623,6 +8661,8 @@ private:
                 return false;
             }
         }
+        ScopedStreamCapture main_cap_guard;
+        if (use_graph) main_cap_guard.arm(stream_);
 
         // 1. Embeddings
         float* cur = reinterpret_cast<float*>(sc_cur_.dev_ptr);
@@ -8635,7 +8675,7 @@ private:
             reinterpret_cast<const float*>(d_img_emb.dev_ptr),
             cur, B, D, c_.rms_eps);
 
-        const bool notap = env_is_set("STRATA_INK_DFLASH2_NOTAP");   // ablation only
+        const bool notap = env_eq1("STRATA_INK_DFLASH2_NOTAP");   // ablation only
         const bool fp8_prefill_dense_on = !env_eq0("STRATA_INK_FP8_PREFILL_DENSE");
         auto maybe_tap = [&](int visit_id, const float* vec) {
             if (!need_taps || notap) return;
@@ -10670,6 +10710,7 @@ private:
                     reinterpret_cast<float*>(sc_logits_.dev_ptr), B, V, D, c_.logit_softcap);
             }
 
+            main_cap_guard.disarm();
             hipGraph_t g = nullptr;
             if (!hip_ok(hipStreamEndCapture(stream_, &g), "hipStreamEndCapture", err)) return false;
             hipGraphExec_t& g_exec = is_verify_graph ? graph_verify_exec_[B] : graph_exec_;
@@ -10961,9 +11002,9 @@ private:
                 free_gpu_buffer(sc_logits_);
                 if (!hip_ok(alloc_gpu_buffer(sc_logits_, lbytes, mem_info_.is_uma), "tree sampled logits", err)) return false;
             }
-            std::vector<int32_t> want_seq(B);
+            int32_t want_seq[64];
             for (int b = 0; b < B; ++b) want_seq[b] = b;
-            (void)hipMemcpyAsync(sc_want_idx_.dev_ptr, want_seq.data(), B * 4, hipMemcpyHostToDevice, stream_);
+            (void)hipMemcpyAsync(sc_want_idx_.dev_ptr, want_seq, static_cast<size_t>(B) * 4, hipMemcpyHostToDevice, stream_);
         }
         hipGraphExec_t& g_exec = use_r9700_tgraph
             ? (sampled_mode ? r9700_->graph_tree16_sampled[B] : r9700_->graph_tree16_greedy[B])
@@ -10984,6 +11025,8 @@ private:
             if (g_exec != nullptr) { (void)hipGraphExecDestroy(g_exec); g_exec = nullptr; }
             if (!hip_ok(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal), "tree capture begin", err)) return false;
         }
+        ScopedStreamCapture tree_cap_guard;
+        if (!tprof_detail) tree_cap_guard.arm(stream_);
         ScopedHipEvents<11> pev(tprof_detail);
         double p_acc[8] = {};
         auto pm = [&](int idx) { if (tprof_detail) (void)hipEventRecord(pev[idx], stream_); };
@@ -11704,6 +11747,7 @@ private:
             return true;
         }
 
+        tree_cap_guard.disarm();
         hipGraph_t g = nullptr;
         if (!hip_ok(hipStreamEndCapture(stream_, &g), "tree capture end", err)) return false;
         hipError_t ie = hipGraphInstantiate(&g_exec, g, nullptr, nullptr, 0);
@@ -11966,6 +12010,8 @@ private:
         } else {
             if (beam_g != nullptr) { (void)hipGraphExecDestroy(beam_g); beam_g = nullptr; }
             if (!hip_ok(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal), "halo beam cap begin", err)) return 0;
+            ScopedStreamCapture halo_beam_cap_guard;
+            halo_beam_cap_guard.arm(stream_);
 
             const auto& emb_pk = packed_trunk_.at("model.llm.embed.weight");
             k_embed_lookup<<<1, 256, 0, stream_>>>(
@@ -12083,6 +12129,7 @@ private:
                     w_in, kNumCand, step, rank, c_.logit_softcap);
             }
 
+            halo_beam_cap_guard.disarm();
             hipGraph_t g = nullptr;
             if (!hip_ok(hipStreamEndCapture(stream_, &g), "halo beam cap end", err)) return 0;
             hipError_t ie = hipGraphInstantiate(&beam_g, g, nullptr, nullptr, 0);
@@ -12392,6 +12439,8 @@ private:
         }
         if (g_exec != nullptr) { (void)hipGraphExecDestroy(g_exec); g_exec = nullptr; }
         if (!hip_ok(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal), "halo tree cap begin", err)) return false;
+        ScopedStreamCapture halo_tree_cap_guard;
+        halo_tree_cap_guard.arm(stream_);
 
         const int q_dim = c_.n_head * c_.head_dim;
         const int kv_dim = c_.n_kv * c_.head_dim;
@@ -13054,6 +13103,7 @@ private:
             reinterpret_cast<float*>(d_tree_taps_win_[3].dev_ptr),
             d_wp, D);
 
+        halo_tree_cap_guard.disarm();
         hipGraph_t g = nullptr;
         if (!hip_ok(hipStreamEndCapture(stream_, &g), "halo tree cap end", err)) return false;
         hipError_t ie = hipGraphInstantiate(&g_exec, g, nullptr, nullptr, 0);
@@ -13429,8 +13479,8 @@ private:
     double df2_ratio_ = 4.2;                                 // MoE share of a verify step in the window-size model (--draft-cost / STRATA_INK_DFLASH2_RATIO); 8 when part of the experts is on the host
     bool df2_ratio_set_ = false;
     std::vector<int> df2_skip_, df2_plain_run_;              // per slot: steps left without a draft after plain decisions
-    bool df2_noskip_ = std::getenv("STRATA_INK_DFLASH2_NOSKIP") != nullptr;
-    bool df2_trace_ = std::getenv("STRATA_INK_DFLASH2_TRACE") != nullptr;   // one line per draft: position, window, confidences, ids
+    bool df2_noskip_ = env_eq1("STRATA_INK_DFLASH2_NOSKIP");
+    bool df2_trace_ = env_eq1("STRATA_INK_DFLASH2_TRACE");   // one line per draft: position, window, confidences, ids
     bool df2_cost_on_ = false;                               // measured-cost DFlash 2 window (780M switch; STRATA_INK_DFLASH2_COST=1 / =0)
     double df2_plain_ = 1.0;                               // > 0: a plain step is allowed when the window does not pay (--draft-plain, STRATA_INK_DFLASH2_PLAIN=0 turns it off)
     int max_slots_ = 1;

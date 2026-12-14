@@ -1019,7 +1019,7 @@ struct InkHipDFlash2 {
     // ingest scratch
     float *d_ix = nullptr, *d_ic = nullptr, *d_icn = nullptr, *d_ikc = nullptr, *d_ivc = nullptr;
     long n_drafts_run = 0, n_ingest_rows = 0;
-    bool prof = std::getenv("STRATA_INK_DFLASH2_PROF") != nullptr;
+    bool prof = []() { const char* e = std::getenv("STRATA_INK_DFLASH2_PROF"); return e != nullptr && e[0] != '\0' && e[0] != '0'; }();
     double prof_draft_ms = 0;
 
     std::vector<void*> owned;
@@ -1102,7 +1102,8 @@ struct InkHipDFlash2 {
             }
         }
         // STRATA_INK_DFLASH2_SF4=bf16: widen the file's SF4 matrices on the host to bf16 (shared decoder ink_dflash2_mix.h) instead of running them as SF4 (about 360 MiB more on the card)
-        const bool sf4_widen = std::getenv("STRATA_INK_DFLASH2_SF4") && std::string(std::getenv("STRATA_INK_DFLASH2_SF4")) == "bf16";
+        const char* sf4_env = std::getenv("STRATA_INK_DFLASH2_SF4");
+        const bool sf4_widen = (sf4_env != nullptr && std::strcmp(sf4_env, "bf16") == 0);
         uint16_t* tmp = nullptr;   // the largest matrix, bf16, before it is quantized
         if (hipMalloc((void**)&tmp, (size_t)kFF * kHidden * 2) != hipSuccess) { err = "out of GPU memory for the DFlash 2 loader"; return false; }
         auto up_q = [&](const std::string& name, int N, int K, int& kind, void*& q, void*& sc, float& outer) -> bool {
@@ -1151,13 +1152,15 @@ struct InkHipDFlash2 {
                 return true;
             }
             if (!read_t(name, (size_t)N * K * 2, "BF16", false)) return false;
-            HDF2_CK(hipMemcpy(tmp, host.data(), (size_t)N * K * 2, hipMemcpyHostToDevice));
             if (kind == 0) {
                 q = wal<uint16_t>((size_t)N * K);
                 sc = nullptr;
                 if (!q) { err = "out of GPU memory for the DFlash 2 weights"; return false; }
                 HDF2_CK(hipMemcpy(q, host.data(), (size_t)N * K * 2, hipMemcpyHostToDevice));
-            } else if (kind == 2) {
+                return true;
+            }
+            HDF2_CK(hipMemcpy(tmp, host.data(), (size_t)N * K * 2, hipMemcpyHostToDevice));
+            if (kind == 2) {
                 q = wal<uint8_t>((size_t)N * K / 2);
                 sc = wal<half_t>((size_t)N * (K / 32));
                 if (!q || !sc) { err = "out of GPU memory for the DFlash 2 weights"; return false; }
@@ -1382,22 +1385,25 @@ struct InkHipDFlash2 {
     double ing_ms[3] = {0, 0, 0};
     long ing_rows = 0, ing_calls = 0;
 
+    std::vector<int64_t> ingest_mx_, ingest_mn_;
+
     // host bookkeeping of what was ingested (call once per forward with the batch's slots / positions, graph hit or not)
     void note_ingest(const int32_t* slots, const int32_t* pos, int n) {
-        std::vector<int64_t> mx(max_slots, -1), mn(max_slots, INT64_MAX);
+        ingest_mx_.assign(static_cast<size_t>(max_slots), -1);
+        ingest_mn_.assign(static_cast<size_t>(max_slots), INT64_MAX);
         for (int i = 0; i < n; ++i) {
             const int s = slots[i];
             if (s < 0 || s >= max_slots) continue;
-            mx[s] = std::max<int64_t>(mx[s], pos[i]);
-            mn[s] = std::min<int64_t>(mn[s], pos[i]);
+            ingest_mx_[s] = std::max<int64_t>(ingest_mx_[s], pos[i]);
+            ingest_mn_[s] = std::min<int64_t>(ingest_mn_[s], pos[i]);
         }
         constexpr int kKeep = hdf2::kRingCap - 16;
         for (int s = 0; s < max_slots; ++s) {
-            if (mx[s] < 0) continue;
+            if (ingest_mx_[s] < 0) continue;
             // rows below mn that the ring already holds stay valid when the batch continues or re-starts inside them (a cached prompt prefix reused without a rollback call);
             // a gap above what was ingested, or a start below the oldest valid row, means nothing before mn is known
-            if (mn[s] > hi[s] || mn[s] < lo[s]) lo[s] = mn[s];
-            hi[s] = mx[s] + 1;
+            if (ingest_mn_[s] > hi[s] || ingest_mn_[s] < lo[s]) lo[s] = ingest_mn_[s];
+            hi[s] = ingest_mx_[s] + 1;
             lo[s] = std::max<int64_t>(lo[s], hi[s] - kKeep);
         }
         n_ingest_rows += n;
@@ -1516,7 +1522,7 @@ struct InkHipDFlash2 {
     }
 
     hipGraphExec_t g_draft = nullptr;
-    bool graph_enabled = !(std::getenv("STRATA_INK_DFLASH2_GRAPH") && std::getenv("STRATA_INK_DFLASH2_GRAPH")[0] == '0');
+    bool graph_enabled = []() { const char* e = std::getenv("STRATA_INK_DFLASH2_GRAPH"); return !(e != nullptr && e[0] == '0'); }();
     bool graph_failed = false;
 
     // the whole block forward + head + selector on stream st (everything it needs per draft is in d_meta)
@@ -1576,22 +1582,31 @@ struct InkHipDFlash2 {
     bool prof_stages = [] { const char* e = std::getenv("STRATA_INK_DFLASH2_PROF"); return e && e[0] == '2'; }();
     hipEvent_t pev[8] = {};
     double pst[8] = {};
-    int head_blocks_n = [] { const char* e = std::getenv("STRATA_INK_DFLASH2_HEAD_BLOCKS"); return e && std::atoi(e) > 0 ? std::atoi(e) : 768; }();
+    int head_blocks_n = [] {
+        const char* e = std::getenv("STRATA_INK_DFLASH2_HEAD_BLOCKS");
+        if (!e || !*e) return 768;
+        char* end = nullptr;
+        const long v = std::strtol(e, &end, 10);
+        return (end != e && v > 0 && v <= 65535) ? static_cast<int>(v) : 768;
+    }();
     void mark(int i, hipStream_t st) {
-        if (!prof_stages) return;
-        if (!pev[i]) (void)hipEventCreate(&pev[i]);
+        if (!prof_stages || i < 0 || i >= 8) return;
+        if (!pev[i] && hipEventCreate(&pev[i]) != hipSuccess) return;
         (void)hipEventRecord(pev[i], st);
     }
     void stages_collect() {
         if (!prof_stages || !pev[0] || !pev[6]) return;
         for (int i = 1; i <= 6; ++i) {
             float ms = 0;
-            if (hipEventElapsedTime(&ms, pev[i - 1], pev[i]) == hipSuccess) pst[i] += ms;
+            if (pev[i - 1] && pev[i] && hipEventElapsedTime(&ms, pev[i - 1], pev[i]) == hipSuccess) pst[i] += ms;
         }
     }
 
     void free_all() {
         drop_graph();
+        for (int i = 0; i < 8; ++i) {
+            if (pev[i]) { (void)hipEventDestroy(pev[i]); pev[i] = nullptr; }
+        }
         for (auto& p : ring_k_h) if (p) (void)hipFree(p);
         for (auto& p : ring_v_h) if (p) (void)hipFree(p);
         ring_k_h.clear();

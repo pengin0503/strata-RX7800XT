@@ -80,6 +80,11 @@ export function onEvent(handler: (e: StreamEvent) => void, onStatus?: (s: 'live'
   let reconnectDelayMs = 2000;
   let closed = false;
   let seenAt = Date.now();
+  let wakeGraceUntil = 0;
+  let wakeTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearWakeTimer = () => {
+    if (wakeTimer !== undefined) { clearTimeout(wakeTimer); wakeTimer = undefined; }
+  };
   const names = ['engine', 'monitor', 'models', 'native', 'image-models', 'runtime', 'providers', 'serving', 'download', 'log', 'setup', 'skills', 'task', 'goal', 'timeskip', 'plan', 'queue', 'chats', 'chat-wake', 'browser-view'];
   const scheduleReconnect = () => {
     if (closed || reconnectTimer !== undefined) return;
@@ -96,6 +101,8 @@ export function onEvent(handler: (e: StreamEvent) => void, onStatus?: (s: 'live'
     source?.close();
     source = undefined;
     seenAt = Date.now();
+    wakeGraceUntil = 0;
+    clearWakeTimer();
     let current: EventSource;
     try {
       current = new EventSource(`${BASE}/api/events`);
@@ -109,6 +116,8 @@ export function onEvent(handler: (e: StreamEvent) => void, onStatus?: (s: 'live'
       current.addEventListener(name, ((ev: MessageEvent) => {
         if (closed || source !== current) return;
         seenAt = Date.now();
+        wakeGraceUntil = 0;
+        clearWakeTimer();
         reconnectDelayMs = 2000;
         const data = parseObjectFrame(String(ev.data ?? ''));
         if (data) handler({ event: name, data });
@@ -117,6 +126,8 @@ export function onEvent(handler: (e: StreamEvent) => void, onStatus?: (s: 'live'
     current.addEventListener('open', () => {
       if (closed || source !== current) return;
       seenAt = Date.now();
+      wakeGraceUntil = 0;
+      clearWakeTimer();
       reconnectDelayMs = 2000;
       onStatus?.('live');
     });
@@ -128,6 +139,8 @@ export function onEvent(handler: (e: StreamEvent) => void, onStatus?: (s: 'live'
     current.addEventListener('message', ev => {
       if (closed || source !== current) return;
       seenAt = Date.now();
+      wakeGraceUntil = 0;
+      clearWakeTimer();
       reconnectDelayMs = 2000;
       const data = parseObjectFrame(String((ev as MessageEvent).data ?? ''));
       if (data) handler({ event: 'message', data });
@@ -136,14 +149,40 @@ export function onEvent(handler: (e: StreamEvent) => void, onStatus?: (s: 'live'
   connect();
   // The host sends monitor frames each second. Some proxies leave a dead SSE
   // socket open, so silence must also invalidate readings and retry the stream.
-  const watchdog = setInterval(() => {
-    if (closed || Date.now() - seenAt <= 10000) return;
+  const WAKE_GRACE_MS = 3000;
+  const checkStale = () => {
+    if (closed || reconnectTimer !== undefined) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    const now = Date.now();
+    if (now < wakeGraceUntil || now - seenAt <= 10000) return;
     onStatus?.('offline');
     connect();
-  }, 5000);
+  };
+  const watchdog = setInterval(checkStale, 5000);
+  const onVisible = () => {
+    if (typeof document === 'undefined') return;
+    if (document.visibilityState === 'hidden') {
+      clearWakeTimer();
+      return;
+    }
+    if (document.visibilityState === 'visible' && !closed && reconnectTimer === undefined) {
+      if (Date.now() - seenAt > 10000) {
+        // Give a healthy socket time to deliver the next 1 s host heartbeat before declaring offline.
+        wakeGraceUntil = Date.now() + WAKE_GRACE_MS;
+        clearWakeTimer();
+        wakeTimer = setTimeout(() => {
+          wakeTimer = undefined;
+          checkStale();
+        }, WAKE_GRACE_MS);
+      }
+    }
+  };
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible);
   return () => {
     closed = true;
     clearInterval(watchdog);
+    clearWakeTimer();
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
     if (reconnectTimer !== undefined) { clearTimeout(reconnectTimer); reconnectTimer = undefined; }
     source?.close();
     source = undefined;

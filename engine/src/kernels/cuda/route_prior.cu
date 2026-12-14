@@ -40,7 +40,7 @@ __device__ __forceinline__ int rp_shfl_xor_i32(int v) {
     if constexpr (O == 16) {
         return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
     } else {
-        return __builtin_amdgcn_mov_dpp(v, 0x160 | O, 0xF, 0xF, false);
+        return __builtin_amdgcn_update_dpp(v, v, 0x160 | O, 0xF, 0xF, false);
     }
 #else
     return __shfl_xor_sync(kWarpFullMask, v, O, 32);

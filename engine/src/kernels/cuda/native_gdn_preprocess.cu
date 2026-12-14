@@ -55,10 +55,10 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_gdn_preprocess RDNA3/RDNA4 
 __device__ __forceinline__ float warp_sum(float value) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     value += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(value), __float_as_int(value), 0x76543210u, 0xfedcba98u, false, false));
-    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x168, 0xF, 0xF, false));
-    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x164, 0xF, 0xF, false));
-    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x162, 0xF, 0xF, false));
-    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x161, 0xF, 0xF, false));
+    value += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(value), 0x168, 0xF, 0xF, true));
+    value += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(value), 0x164, 0xF, 0xF, true));
+    value += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(value), 0x162, 0xF, 0xF, true));
+    value += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(value), 0x161, 0xF, 0xF, true));
     return value;
 #else
 #pragma unroll
@@ -68,12 +68,15 @@ __device__ __forceinline__ float warp_sum(float value) {
 #endif
 }
 
+constexpr int kGdnNormThreads = S;   // 128 = 4 Wave32 waves on gfx1101 (zero idle zero-waves)
+constexpr int kGdnGateThreads = 32;  // 1 Wave32 wave for HV=32
+
 __device__ __forceinline__ float norm_sum(float value, float* sums) {
-    const int lane = threadIdx.x % 32;
+    const int lane = threadIdx.x & 31;
     value = warp_sum(value);
-    if (lane == 0) sums[threadIdx.x / 32] = value;
+    if (lane == 0) sums[threadIdx.x >> 5] = value;
     __syncthreads();
-    value = lane < 8 ? sums[lane] : 0.0f;
+    value = lane < (kGdnNormThreads / 32) ? sums[lane] : 0.0f;
     return warp_sum(value);
 }
 
@@ -83,9 +86,8 @@ __device__ __forceinline__ float safe_rsqrt(float denom) {
     return isfinite(r) ? r : 0.0f;
 }
 
-__device__ __forceinline__ float rms_inv_scale(float value, int col, float epsilon, float* sums) {
-    float partial = col < S ? (value * value) : 0.0f;
-    partial = norm_sum(partial, sums);
+__device__ __forceinline__ float rms_inv_scale(float value, float epsilon, float* sums) {
+    const float partial = norm_sum(value * value, sums);
     const float mean_sq = isfinite(partial) ? (partial / float(S)) : 0.0f;
     return safe_rsqrt(mean_sq + epsilon);
 }
@@ -113,29 +115,27 @@ conv_silu(float* __restrict__ history, const float* __restrict__ input,
     for (int tap = 0; tap < 3; ++tap) history[c * 3 + tap] = values[tap + 1];
 }
 
-__global__ void __launch_bounds__(kGdnPreprocessThreads, 2)
+__global__ void __launch_bounds__(kGdnNormThreads, 4)
 l2_norm(float* input, float epsilon, float scale_after) {
-    __shared__ float sums[32];
+    __shared__ __align__(16) float sums[kGdnNormThreads / 32];
     static_assert(sizeof(sums) <= kGfx1101MaxLdsBytes,
                   "l2_norm LDS exceeds gfx1101 65536 B/CU budget");
     const int col = threadIdx.x;
     input += size_t(blockIdx.x) * S;
-    const float value = col < S ? input[col] : 0.0f;
-    const float scale = rms_inv_scale(value, col, epsilon, sums);
-    if (col < S) {
-        // Preserve the FP32 store boundary between RMSNorm and ggml_scale.
-        const float normalized = __fmul_rn(scale, value);
-        input[col] = __fmaf_rn(normalized, scale_after, 0.0f);
-    }
+    const float value = input[col];
+    const float scale = rms_inv_scale(value, epsilon, sums);
+    // Preserve the FP32 store boundary between RMSNorm and ggml_scale.
+    const float normalized = __fmul_rn(scale, value);
+    input[col] = __fmaf_rn(normalized, scale_after, 0.0f);
 }
 
-__global__ void __launch_bounds__(kGdnPreprocessThreads, 2)
+__global__ void __launch_bounds__(kGdnGateThreads, 4)
 beta_sigmoid(float* beta, int count) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) beta[i] = sigmoid(beta[i]);
 }
 
-__global__ void __launch_bounds__(kGdnPreprocessThreads, 2)
+__global__ void __launch_bounds__(kGdnGateThreads, 4)
 gate_softplus(const float* __restrict__ alpha, const float* __restrict__ dt,
               const float* __restrict__ ssm_a, float* __restrict__ gate, int count) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -147,21 +147,19 @@ gate_softplus(const float* __restrict__ alpha, const float* __restrict__ dt,
     gate[i] = (isfinite(g) && fabsf(g) >= kGdnSubnormalFloor) ? g : 0.0f;
 }
 
-__global__ void __launch_bounds__(kGdnPreprocessThreads, 2)
+__global__ void __launch_bounds__(kGdnNormThreads, 4)
 out_norm(const float* __restrict__ input, const float* __restrict__ z,
          const float* __restrict__ gamma, float* __restrict__ output, float epsilon) {
-    __shared__ float sums[32];
+    __shared__ __align__(16) float sums[kGdnNormThreads / 32];
     static_assert(sizeof(sums) <= kGfx1101MaxLdsBytes,
                   "out_norm LDS exceeds gfx1101 65536 B/CU budget");
     const int col = threadIdx.x;
     const size_t offset = size_t(blockIdx.x) * S;
-    const float value = col < S ? input[offset + col] : 0.0f;
-    const float scale = rms_inv_scale(value, col, epsilon, sums);
-    if (col < S) {
-        // RMSNorm+gamma is one pinned fused operator, followed by sigmoid*mul.
-        const float weighted = __fmul_rn(__fmul_rn(scale, value), gamma[col]);
-        output[offset + col] = weighted * sigmoid(z[offset + col]);
-    }
+    const float value = input[offset + col];
+    const float scale = rms_inv_scale(value, epsilon, sums);
+    // RMSNorm+gamma is one pinned fused operator, followed by sigmoid*mul.
+    const float weighted = __fmul_rn(__fmul_rn(scale, value), gamma[col]);
+    output[offset + col] = weighted * sigmoid(z[offset + col]);
 }
 
 struct Span { const void* pointer; size_t bytes; };
@@ -212,15 +210,15 @@ void native_gdn_conv_silu(float* history, const float* input, const float* weigh
 void native_gdn_l2_norm(float* input, int64_t rows, int64_t cols, float epsilon, void* stream) {
     norm_geometry(rows, cols, epsilon, stream);
     valid({input, size_t(rows) * S * sizeof(float)});
-    l2_norm<<<unsigned(rows), kGdnPreprocessThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+    l2_norm<<<unsigned(rows), kGdnNormThreads, 0, static_cast<cudaStream_t>(stream)>>>(
         input, epsilon / S, 1.0f / sqrtf(float(S)));
     check_launch();
 }
 void native_gdn_beta_gate(float* beta, int64_t heads, void* stream) {
     count_and_stream(heads, stream);
     valid({beta, size_t(heads) * sizeof(float)});
-    beta_sigmoid<<<unsigned((heads + kGdnPreprocessThreads - 1) / kGdnPreprocessThreads),
-                   kGdnPreprocessThreads, 0, static_cast<cudaStream_t>(stream)>>>(beta, int(heads));
+    beta_sigmoid<<<unsigned((heads + kGdnGateThreads - 1) / kGdnGateThreads),
+                   kGdnGateThreads, 0, static_cast<cudaStream_t>(stream)>>>(beta, int(heads));
     check_launch();
 }
 void native_gdn_gate(const float* alpha, const float* dt, const float* ssm_a,
@@ -233,8 +231,8 @@ void native_gdn_gate(const float* alpha, const float* dt, const float* ssm_a,
         valid(input);
         disjoint(output, input);
     }
-    gate_softplus<<<unsigned((heads + kGdnPreprocessThreads - 1) / kGdnPreprocessThreads),
-                    kGdnPreprocessThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+    gate_softplus<<<unsigned((heads + kGdnGateThreads - 1) / kGdnGateThreads),
+                    kGdnGateThreads, 0, static_cast<cudaStream_t>(stream)>>>(
         alpha, dt, ssm_a, gate, int(heads));
     check_launch();
 }
@@ -249,7 +247,7 @@ void native_gdn_out_norm(const float* output, const float* z, const float* gamma
         valid(input);
         disjoint(writable, input);
     }
-    out_norm<<<unsigned(heads), kGdnPreprocessThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+    out_norm<<<unsigned(heads), kGdnNormThreads, 0, static_cast<cudaStream_t>(stream)>>>(
         output, z, gamma, destination, epsilon);
     check_launch();
 }

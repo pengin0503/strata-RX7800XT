@@ -15,6 +15,7 @@
 #include "strata/core/sota_common_primitives.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>

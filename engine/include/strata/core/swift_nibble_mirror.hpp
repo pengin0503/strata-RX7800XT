@@ -18,7 +18,7 @@ constexpr int kExperts = 256;
 constexpr size_t kMirrorBytes = nibble::kGuBytes * kExperts;
 constexpr size_t kMirrorHeaderBytes = 1024u;  // 256-byte aligned header preceding mirrored slots
 constexpr uint32_t kMirrorHeaderMagic = 0x534E4D32u;  // 'SNM2'
-constexpr int kMaxBudgetMib = 15360;  // RX 7800 XT display-active VRAM cap (15360 MiB)
+constexpr int kMaxBudgetMib = 15872;  // RX 7800 XT headless safe VRAM cap (15872 MiB)
 
 static_assert(kMirrorHeaderBytes % nibble::kSlotAlign == 0,
               "swift_nibble: MirrorHeaderBytes must preserve 256-byte slot alignment");
@@ -253,6 +253,13 @@ inline void publish_layer(int l, const uint8_t* codes) {
         active.layer = l;
         active.codes = codes;
     }
+}
+
+inline const uint8_t* codes_for(int64_t l) {
+    if (l < 0 || l >= kLayers) return nullptr;
+    const uint8_t* ptr = active.layer_codes[static_cast<size_t>(l)];
+    if (ptr != nullptr) return ptr;
+    return (active.codes != nullptr && active.layer == l) ? active.codes : nullptr;
 }
 
 inline bool selected(int64_t l, bool vram) {

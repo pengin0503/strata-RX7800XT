@@ -45,14 +45,14 @@ struct Ue4m3Table {   // ggml_ue4m3_to_fp32 (ggml-impl.h): halved for the double
 constexpr Ue4m3Table kUe4m3;
 
 // software prefetch distance in bytes (STRATA_NVFP4_PREFETCH, 0 = off): the rows stream from DRAM through 4 KB
-// pages, where the hardware prefetchers stop at every page boundary; the IQ kernel's E-2 knob, same default
-// (read on first use, behind the CPU check: a static initialiser here would run on every CPU, see above)
-inline int prefetch_distance() {
-    static const int v = [] {
-        const char* e = std::getenv("STRATA_NVFP4_PREFETCH");
-        return e ? std::atoi(e) : 2048;
-    }();
-    return v;
+// pages, where the hardware prefetchers stop at every page boundary; hoisted once per dispatch (no static cache)
+inline int prefetch_distance() noexcept {
+    const char* e = std::getenv("STRATA_NVFP4_PREFETCH");
+    if (!e || e[0] == '\0') return 2048;
+    char* end = nullptr;
+    const long v = std::strtol(e, &end, 10);
+    if (end == e) return 2048;
+    return v > 0 ? (v > 65536L ? 65536 : (int) v) : 0;
 }
 
 inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
@@ -96,14 +96,13 @@ struct Acts {
 };
 
 template <int NT>
-inline void row_dot(const uint8_t* row, const Acts& a, float* res) {
+inline void row_dot(const uint8_t* row, const Acts& a, float* res, int prefetch_ahead) {
     const __m512i mag = _mm512_broadcast_i32x4(_mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, 1, 2, 3, 4, 6, 8, 12));
     const __m512i eight = _mm512_set1_epi8(8);
     const __m512i zero = _mm512_setzero_si512();
     __m512 acc[NT];
     for (int t = 0; t < NT; ++t) acc[t] = _mm512_setzero_ps();
     const block_nvfp4* x = (const block_nvfp4*) row;
-    const int prefetch_ahead = prefetch_distance();
     for (int ib = 0; ib < a.nb; ++ib) {
         if (prefetch_ahead > 0) _mm_prefetch((const char*) (x + ib) + prefetch_ahead, _MM_HINT_T0);
         const __m512i codes = codes64(x[ib].qs);
@@ -126,14 +125,15 @@ template <int NT>
 void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, const Acts& a, float* const* ff, int r0, int r1,
              float sg, float su) {
     float g[NT], u[NT];
-    const bool do_pf = prefetch_distance() > 0;
+    const int pf_dist = prefetch_distance();
+    const bool do_pf = pf_dist > 0;
     for (int r = r0; r < r1; ++r) {
         if (do_pf && r + 1 < r1) {
             _mm_prefetch((const char*) (blob + (size_t) (r + 1) * gu_row), _MM_HINT_T0);
             _mm_prefetch((const char*) (blob + up_off + (size_t) (r + 1) * gu_row), _MM_HINT_T0);
         }
-        row_dot<NT>(blob + (size_t) r * gu_row, a, g);
-        row_dot<NT>(blob + up_off + (size_t) r * gu_row, a, u);
+        row_dot<NT>(blob + (size_t) r * gu_row, a, g, pf_dist);
+        row_dot<NT>(blob + up_off + (size_t) r * gu_row, a, u, pf_dist);
         for (int t = 0; t < NT; ++t) {
             const float gs = g[t] * sg;
             ff[t][r] = (gs / (1.f + std::exp(-gs))) * (u[t] * su);
@@ -144,17 +144,18 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, const Acts& a, f
 template <int NT>
 void dot_rows(const uint8_t* w, size_t row_bytes, const Acts& a, float* const* out, int r0, int r1, float scale) {
     float res[NT];
-    const bool do_pf = prefetch_distance() > 0;
+    const int pf_dist = prefetch_distance();
+    const bool do_pf = pf_dist > 0;
     for (int r = r0; r < r1; ++r) {
         if (do_pf && r + 1 < r1) _mm_prefetch((const char*) (w + (size_t) (r + 1) * row_bytes), _MM_HINT_T0);
-        row_dot<NT>(w + (size_t) r * row_bytes, a, res);
+        row_dot<NT>(w + (size_t) r * row_bytes, a, res, pf_dist);
         for (int t = 0; t < NT; ++t) out[t][r] = res[t] * scale;
     }
 }
 
 }  // namespace
 
-bool nvfp4_512_fits(int n) { return n % QK_NVFP4 == 0 && n / QK_NVFP4 <= kMaxBlocks; }
+bool nvfp4_512_fits(int n) { return n > 0 && n % QK_NVFP4 == 0 && n / QK_NVFP4 <= kMaxBlocks; }
 
 // Windows wider than 7 run in balanced slices of at most 7: at 8 the accumulators no longer fit beside the loads and
 // MSVC spills (measured 0.32 ms for 8 tokens against 2 x 0.13 for 4 + 4).
@@ -170,6 +171,9 @@ inline void slices(int nt, F&& run) {
 
 void nvfp4_512_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                        float* const* ff, int r0, int r1, float s_gate, float s_up) {
+    if (!blob || !act || !ff || nt <= 0 || !nvfp4_512_fits(n)) return;
+    if (r0 < 0) r0 = 0;
+    if (r0 >= r1) return;
     slices(nt, [&](int t0, int w) {
         const Acts a(act + t0, w, n / QK_NVFP4);
         float* const* f = ff + t0;
@@ -187,6 +191,9 @@ void nvfp4_512_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
 
 void nvfp4_512_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                     int r0, int r1, float scale) {
+    if (!w || !act || !out || nt <= 0 || !nvfp4_512_fits(n)) return;
+    if (r0 < 0) r0 = 0;
+    if (r0 >= r1) return;
     slices(nt, [&](int t0, int k) {
         const Acts a(act + t0, k, n / QK_NVFP4);
         float* const* o = out + t0;

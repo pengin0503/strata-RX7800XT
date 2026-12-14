@@ -4,8 +4,10 @@
 #include "generate_numeric.hpp"
 
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <string>
 
@@ -59,6 +61,13 @@ inline std::optional<uint64_t> resident_headroom_bytes() {
     if (const auto gib = resident_headroom_gib())
         return static_cast<uint64_t>(*gib * generate_numeric::bytes_per_gib);
     return std::nullopt;
+}
+
+/// Converts a non-negative finite GiB value to bytes, saturating before uint64_t overflow.
+inline uint64_t gib_to_bytes_clamped(double gib) {
+    if (!std::isfinite(gib) || gib <= 0.0) return 0ull;
+    constexpr double kMaxGib = 17179869183.0;   // < UINT64_MAX / 1073741824
+    return gib >= kMaxGib ? (std::numeric_limits<uint64_t>::max)() : static_cast<uint64_t>(gib * 1073741824.0);
 }
 
 STRATA_ENV_RAW(stage_trim_raw, "STRATA_STAGE_TRIM")

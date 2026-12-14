@@ -48,7 +48,7 @@ __device__ __forceinline__ float w32_shfl_xor_f32(float v) {
 #if defined(__HIP_DEVICE_COMPILE__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32)
     const int x = __float_as_int(v);
     if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));
+    else return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 | M, 0xF, 0xF, false));
 #elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
     return __shfl_xor(v, M, 32);
 #else
@@ -60,7 +60,7 @@ template <int M>
 __device__ __forceinline__ int w32_shfl_xor_i32(int v) {
 #if defined(__HIP_DEVICE_COMPILE__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32)
     if constexpr (M == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
-    else return __builtin_amdgcn_mov_dpp(v, 0x160 | M, 0xF, 0xF, false);
+    else return __builtin_amdgcn_update_dpp(v, v, 0x160 | M, 0xF, 0xF, false);
 #elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
     return __shfl_xor(v, M, 32);
 #else
@@ -139,7 +139,7 @@ __device__ __forceinline__ float block_sum(float v, float* sh) {
 
 // grid (N, hc), block 256: one group of D values per block
 __global__ void __launch_bounds__(256, 4) hc_norm_kernel(const float* __restrict__ h, const float* __restrict__ w, int hc, int D, float eps, float* __restrict__ hn) {
-    __shared__ float sh[8];
+    __shared__ __align__(16) float sh[8];
     const size_t base = (static_cast<size_t>(blockIdx.x) * hc + blockIdx.y) * D;
     const size_t wb = static_cast<size_t>(blockIdx.y) * D;
     float ss = 0.0f;
@@ -151,7 +151,7 @@ __global__ void __launch_bounds__(256, 4) hc_norm_kernel(const float* __restrict
 
 // Opt-in Wave32 vectorized hc_norm (STRATA_Q4_SPEC_WAVE32=1): 128-bit float4 I/O + single-pass register cache for D == 2048
 __global__ void __launch_bounds__(256, 4) hc_norm_w32_kernel(const float* __restrict__ h, const float* __restrict__ w, int hc, int D, float eps, float* __restrict__ hn) {
-    __shared__ float sh[8];
+    __shared__ __align__(16) float sh[8];
     const int d4 = D >> 2;
     const float4* h4 = reinterpret_cast<const float4*>(h + (static_cast<size_t>(blockIdx.x) * hc + blockIdx.y) * D);
     const float4* w4 = reinterpret_cast<const float4*>(w + static_cast<size_t>(blockIdx.y) * D);
@@ -277,8 +277,8 @@ __global__ void __launch_bounds__(256, 4) hc_repeat_w32_kernel(const float* __re
 
 // one block per token, E <= 1024 threads (one expert per thread); the top_k rounds pick the max (lowest index on ties)
 __global__ void __launch_bounds__(1024, 1) route_topk_kernel(const float* __restrict__ logits, int E, int top_k, int norm_topk, int* __restrict__ idx, float* __restrict__ w) {
-    extern __shared__ float sm[];   // [E] probabilities, then 2 x 32 reduction scratch
-    __shared__ float s_outv[16];
+    extern __shared__ __align__(16) float sm[];   // [E] probabilities, then 2 x 32 reduction scratch
+    __shared__ __align__(16) float s_outv[16];
     float* p = sm;
     float* redv = sm + E;
     int* redi = reinterpret_cast<int*>(sm + E + 32);
@@ -324,8 +324,8 @@ __global__ void __launch_bounds__(1024, 1) route_topk_kernel(const float* __rest
 // Opt-in Wave32 route_topk (STRATA_Q4_SPEC_WAVE32=1): __launch_bounds__, LDS s_outv (no private-memory spills), Wave32 two-stage shuffle reductions
 template <int MAX_THR>
 __global__ void __launch_bounds__(MAX_THR, MAX_THR <= 256 ? 4 : 1) route_topk_w32_kernel(const float* __restrict__ logits, int E, int top_k, int norm_topk, int* __restrict__ idx, float* __restrict__ w) {
-    extern __shared__ float sm[];   // [E] probabilities, then 2 x 32 reduction scratch
-    __shared__ float s_outv[16];
+    extern __shared__ __align__(16) float sm[];   // [E] probabilities, then 2 x 32 reduction scratch
+    __shared__ __align__(16) float s_outv[16];
     float* p = sm;
     float* redv = sm + E;
     int* redi = reinterpret_cast<int*>(sm + E + 32);
@@ -429,7 +429,7 @@ __global__ void __launch_bounds__(256, 4) moe_merge_w32_kernel(const float* __re
 
 // grid (hc, N), block 256
 __global__ void __launch_bounds__(256, 4) ple_gate_kernel(const float* __restrict__ key_n, const float* __restrict__ q_n, const float* __restrict__ value, int hc, int D, float* __restrict__ gv) {
-    __shared__ float sh[8];
+    __shared__ __align__(16) float sh[8];
     const int c = blockIdx.x, t = blockIdx.y;
     const size_t base = (static_cast<size_t>(t) * hc + c) * D;
     float acc = 0.0f;
@@ -443,7 +443,7 @@ __global__ void __launch_bounds__(256, 4) ple_gate_kernel(const float* __restric
 }
 
 __global__ void __launch_bounds__(256, 4) ple_gate_w32_kernel(const float* __restrict__ key_n, const float* __restrict__ q_n, const float* __restrict__ value, int hc, int D, float* __restrict__ gv) {
-    __shared__ float sh[8];
+    __shared__ __align__(16) float sh[8];
     const int c = blockIdx.x, t = blockIdx.y;
     const int D4 = D >> 2;
     const size_t base4 = (static_cast<size_t>(t) * hc + c) * D4;
@@ -543,6 +543,144 @@ __global__ void __launch_bounds__(256, 4) ple_hist_inplace_kernel(const float* _
 }
 }  // namespace
 
+// R32: 4-in-1 fused PLE kernel (hc_norm(key) + hc_norm(h) + ple_gate + hc_norm(gv)) for gfx1101 (Wave32) & sm_86 (CUDA).
+// For D == 2048 (Qwen4-35B-A3B), keeps all 2x float4 per thread in VGPRs with zero VRAM traffic for key_n / q_n / gv read-back.
+__global__ void __launch_bounds__(256, 4) ple_norm_gate_norm_fused_w32_kernel(
+    const float* __restrict__ ple_key, const float* __restrict__ norm_key,
+    const float* __restrict__ h, const float* __restrict__ norm_query,
+    const float* __restrict__ value, const float* __restrict__ norm_conv,
+    int hc, int D, float eps, float* __restrict__ gv, float* __restrict__ gvn) {
+    __shared__ __align__(16) float sh[8];
+    const int c = blockIdx.x, t = blockIdx.y;
+    const int D4 = D >> 2;
+    const size_t base4 = (static_cast<size_t>(t) * hc + c) * D4;
+    const size_t wb4 = static_cast<size_t>(c) * D4;
+    const float4* k4 = reinterpret_cast<const float4*>(ple_key) + base4;
+    const float4* q4 = reinterpret_cast<const float4*>(h) + base4;
+    const float4* wk4 = reinterpret_cast<const float4*>(norm_key) + wb4;
+    const float4* wq4 = reinterpret_cast<const float4*>(norm_query) + wb4;
+    const float4* wc4 = reinterpret_cast<const float4*>(norm_conv) + wb4;
+    const float4* v4 = reinterpret_cast<const float4*>(value) + static_cast<size_t>(t) * D4;
+    float4* gv4 = reinterpret_cast<float4*>(gv) + base4;
+    float4* gvn4 = reinterpret_cast<float4*>(gvn) + base4;
+    const float inv_d = 1.0f / static_cast<float>(D);
+
+    if (D == 2048) {
+        const float4 k0 = k4[threadIdx.x];
+        const float4 k1 = k4[threadIdx.x + 256];
+        const float4 q0 = q4[threadIdx.x];
+        const float4 q1 = q4[threadIdx.x + 256];
+
+        float ssk = k0.x * k0.x + k0.y * k0.y + k0.z * k0.z + k0.w * k0.w
+                  + k1.x * k1.x + k1.y * k1.y + k1.z * k1.z + k1.w * k1.w;
+        ssk = block_sum_w32(ssk, sh);
+        const float rk = rsqrtf(ssk * inv_d + eps);
+
+        float ssq = q0.x * q0.x + q0.y * q0.y + q0.z * q0.z + q0.w * q0.w
+                  + q1.x * q1.x + q1.y * q1.y + q1.z * q1.z + q1.w * q1.w;
+        ssq = block_sum_w32(ssq, sh);
+        const float rq = rsqrtf(ssq * inv_d + eps);
+
+        const float4 wk0 = wk4[threadIdx.x];
+        const float4 wk1 = wk4[threadIdx.x + 256];
+        const float4 wq0 = wq4[threadIdx.x];
+        const float4 wq1 = wq4[threadIdx.x + 256];
+
+        float dot = (k0.x * rk * (1.0f + wk0.x)) * (q0.x * rq * (1.0f + wq0.x))
+                  + (k0.y * rk * (1.0f + wk0.y)) * (q0.y * rq * (1.0f + wq0.y))
+                  + (k0.z * rk * (1.0f + wk0.z)) * (q0.z * rq * (1.0f + wq0.z))
+                  + (k0.w * rk * (1.0f + wk0.w)) * (q0.w * rq * (1.0f + wq0.w))
+                  + (k1.x * rk * (1.0f + wk1.x)) * (q1.x * rq * (1.0f + wq1.x))
+                  + (k1.y * rk * (1.0f + wk1.y)) * (q1.y * rq * (1.0f + wq1.y))
+                  + (k1.z * rk * (1.0f + wk1.z)) * (q1.z * rq * (1.0f + wq1.z))
+                  + (k1.w * rk * (1.0f + wk1.w)) * (q1.w * rq * (1.0f + wq1.w));
+        dot = block_sum_w32(dot, sh);
+
+        float gate = dot / sqrtf(static_cast<float>(D));
+        const float sgn = gate > 0.0f ? 1.0f : (gate < 0.0f ? -1.0f : 0.0f);
+        gate = sqrtf(fmaxf(fabsf(gate), 1e-6f)) * sgn;
+        const float sg = sigmoidf_(gate);
+
+        const float4 v0 = v4[threadIdx.x];
+        const float4 v1 = v4[threadIdx.x + 256];
+        const float4 g0 = make_float4(sg * v0.x, sg * v0.y, sg * v0.z, sg * v0.w);
+        const float4 g1 = make_float4(sg * v1.x, sg * v1.y, sg * v1.z, sg * v1.w);
+        gv4[threadIdx.x] = g0;
+        gv4[threadIdx.x + 256] = g1;
+
+        float ssg = g0.x * g0.x + g0.y * g0.y + g0.z * g0.z + g0.w * g0.w
+                  + g1.x * g1.x + g1.y * g1.y + g1.z * g1.z + g1.w * g1.w;
+        ssg = block_sum_w32(ssg, sh);
+        const float rg = rsqrtf(ssg * inv_d + eps);
+
+        const float4 wc0 = wc4[threadIdx.x];
+        const float4 wc1 = wc4[threadIdx.x + 256];
+        gvn4[threadIdx.x] = make_float4(g0.x * rg * (1.0f + wc0.x), g0.y * rg * (1.0f + wc0.y),
+                                        g0.z * rg * (1.0f + wc0.z), g0.w * rg * (1.0f + wc0.w));
+        gvn4[threadIdx.x + 256] = make_float4(g1.x * rg * (1.0f + wc1.x), g1.y * rg * (1.0f + wc1.y),
+                                              g1.z * rg * (1.0f + wc1.z), g1.w * rg * (1.0f + wc1.w));
+        return;
+    }
+
+    float ssk = 0.0f, ssq = 0.0f;
+    for (int i = threadIdx.x; i < D4; i += 256) {
+        const float4 kv = k4[i];
+        const float4 qv = q4[i];
+        ssk += kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w;
+        ssq += qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w;
+    }
+    ssk = block_sum_w32(ssk, sh);
+    ssq = block_sum_w32(ssq, sh);
+    const float rk = rsqrtf(ssk * inv_d + eps);
+    const float rq = rsqrtf(ssq * inv_d + eps);
+
+    float dot = 0.0f;
+    for (int i = threadIdx.x; i < D4; i += 256) {
+        const float4 kv = k4[i];
+        const float4 qv = q4[i];
+        const float4 wkv = wk4[i];
+        const float4 wqv = wq4[i];
+        dot += (kv.x * rk * (1.0f + wkv.x)) * (qv.x * rq * (1.0f + wqv.x))
+             + (kv.y * rk * (1.0f + wkv.y)) * (qv.y * rq * (1.0f + wqv.y))
+             + (kv.z * rk * (1.0f + wkv.z)) * (qv.z * rq * (1.0f + wqv.z))
+             + (kv.w * rk * (1.0f + wkv.w)) * (qv.w * rq * (1.0f + wqv.w));
+    }
+    dot = block_sum_w32(dot, sh);
+    float gate = dot / sqrtf(static_cast<float>(D));
+    const float sgn = gate > 0.0f ? 1.0f : (gate < 0.0f ? -1.0f : 0.0f);
+    gate = sqrtf(fmaxf(fabsf(gate), 1e-6f)) * sgn;
+    const float sg = sigmoidf_(gate);
+
+    float ssg = 0.0f;
+    for (int i = threadIdx.x; i < D4; i += 256) {
+        const float4 vv = v4[i];
+        const float4 gvv = make_float4(sg * vv.x, sg * vv.y, sg * vv.z, sg * vv.w);
+        gv4[i] = gvv;
+        ssg += gvv.x * gvv.x + gvv.y * gvv.y + gvv.z * gvv.z + gvv.w * gvv.w;
+    }
+    ssg = block_sum_w32(ssg, sh);
+    const float rg = rsqrtf(ssg * inv_d + eps);
+    for (int i = threadIdx.x; i < D4; i += 256) {
+        const float4 gvv = gv4[i];
+        const float4 wcv = wc4[i];
+        gvn4[i] = make_float4(gvv.x * rg * (1.0f + wcv.x), gvv.y * rg * (1.0f + wcv.y),
+                              gvv.z * rg * (1.0f + wcv.z), gvv.w * rg * (1.0f + wcv.w));
+    }
+}
+
+bool ple_norm_gate_norm_fused(const float* ple_key, const float* norm_key, const float* h, const float* norm_query,
+                              const float* value, const float* norm_conv, int N, int hc, int D, float eps,
+                              float* gv, float* gvn, cudaStream_t s) {
+    if (!spec_wave32_enabled() || N <= 0 || hc <= 0 || D <= 0 || (D & 3) != 0) return false;
+    if (!is_aligned16(ple_key) || !is_aligned16(norm_key) || !is_aligned16(h) || !is_aligned16(norm_query) ||
+        !is_aligned16(value) || !is_aligned16(norm_conv) || !is_aligned16(gv) || !is_aligned16(gvn)) {
+        return false;
+    }
+    ple_norm_gate_norm_fused_w32_kernel<<<dim3(hc, N), 256, 0, s>>>(
+        ple_key, norm_key, h, norm_query, value, norm_conv, hc, D, eps, gv, gvn);
+    return true;
+}
+
 void ple_gate(const float* key_n, const float* q_n, const float* value, int N, int hc, int D, float* gv, cudaStream_t s) {
     if (spec_wave32_enabled() && (D & 3) == 0 && is_aligned16(key_n) && is_aligned16(q_n) && is_aligned16(value) && is_aligned16(gv)) {
         ple_gate_w32_kernel<<<dim3(hc, N), 256, 0, s>>>(key_n, q_n, value, hc, D, gv);
@@ -550,14 +688,66 @@ void ple_gate(const float* key_n, const float* q_n, const float* value, int N, i
     }
     ple_gate_kernel<<<dim3(hc, N), 256, 0, s>>>(key_n, q_n, value, hc, D, gv);
 }
+// R33: Fused single-token (N == 1) PLE conv + residual add + in-place history shift (gfx1101 + sm_86, Delta-KLD = 0.0).
+// Eliminates the separate ple_hist_inplace_kernel launch and redundant gvn/hist global memory reads on decode.
+__global__ void __launch_bounds__(256, 4) ple_conv_hist_n1_w32_kernel(
+    float* __restrict__ h, const float* __restrict__ gv, const float* __restrict__ gvn,
+    const float* __restrict__ w, float* __restrict__ hist, int ch, int K, int dil) {
+    const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int ch4 = ch >> 2;
+    if (c4 >= ch4) return;
+    const int c = c4 << 2;
+    const int H = (K - 1) * dil;
+    const float4 cur_gvn = reinterpret_cast<const float4*>(gvn)[c4];
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (int j = 0; j < K; ++j) {
+        const int src = -(K - 1 - j) * dil;
+        float x0, x1, x2, x3;
+        if (src == 0) {
+            x0 = cur_gvn.x; x1 = cur_gvn.y; x2 = cur_gvn.z; x3 = cur_gvn.w;
+        } else {
+            const int hoff = H + src;
+            x0 = hist[static_cast<size_t>(c + 0) * H + hoff];
+            x1 = hist[static_cast<size_t>(c + 1) * H + hoff];
+            x2 = hist[static_cast<size_t>(c + 2) * H + hoff];
+            x3 = hist[static_cast<size_t>(c + 3) * H + hoff];
+        }
+        acc0 += w[static_cast<size_t>(c + 0) * K + j] * x0;
+        acc1 += w[static_cast<size_t>(c + 1) * K + j] * x1;
+        acc2 += w[static_cast<size_t>(c + 2) * K + j] * x2;
+        acc3 += w[static_cast<size_t>(c + 3) * K + j] * x3;
+    }
+    const float4 gvv = reinterpret_cast<const float4*>(gv)[c4];
+    float4 hv = reinterpret_cast<const float4*>(h)[c4];
+    hv.x += gvv.x + siluf_(acc0);
+    hv.y += gvv.y + siluf_(acc1);
+    hv.z += gvv.z + siluf_(acc2);
+    hv.w += gvv.w + siluf_(acc3);
+    reinterpret_cast<float4*>(h)[c4] = hv;
+
+    // Shift hist[c+0..3, 0..H-1] left by 1 and append cur_gvn (safe: N == 1 has 1 thread per 4 channels)
+    const float cur_arr[4] = {cur_gvn.x, cur_gvn.y, cur_gvn.z, cur_gvn.w};
+    for (int lane_c = 0; lane_c < 4; ++lane_c) {
+        float* hc_row = hist + static_cast<size_t>(c + lane_c) * H;
+        for (int k = 0; k < H - 1; ++k) hc_row[k] = hc_row[k + 1];
+        hc_row[H - 1] = cur_arr[lane_c];
+    }
+}
+
 void ple_conv_add(float* h, const float* gv, const float* gvn, const float* w, float* hist, float* scratch, int N, int ch, int K, int dil, cudaStream_t s) {
     const int H = (K - 1) * dil;
+    const bool legacy_hist = env_is_one("STRATA_Q4_PLE_HIST_LEGACY_COPY");
+    if (N == 1 && !legacy_hist && H > 0 && H <= 16 && spec_wave32_enabled() && (ch & 3) == 0 &&
+        is_aligned16(h) && is_aligned16(gv) && is_aligned16(gvn)) {
+        ple_conv_hist_n1_w32_kernel<<<((ch >> 2) + 255) / 256, 256, 0, s>>>(h, gv, gvn, w, hist, ch, K, dil);
+        return;
+    }
     if (spec_wave32_enabled() && (ch & 3) == 0 && is_aligned16(h) && is_aligned16(gv) && is_aligned16(gvn)) {
         ple_conv_w32_kernel<<<dim3(((ch >> 2) + 255) / 256, N), 256, 0, s>>>(h, gv, gvn, w, hist, N, ch, K, dil);
     } else {
         ple_conv_kernel<<<dim3((ch + 255) / 256, N), 256, 0, s>>>(h, gv, gvn, w, hist, N, ch, K, dil);
     }
-    if (!env_is_one("STRATA_Q4_PLE_HIST_LEGACY_COPY") && H > 0 && H <= 16) {
+    if (!legacy_hist && H > 0 && H <= 16) {
         ple_hist_inplace_kernel<<<(ch + 255) / 256, 256, 0, s>>>(gvn, hist, N, ch, H);
         return;
     }
@@ -702,8 +892,8 @@ __device__ __forceinline__ void arg_better(float& bv, int& bi, float ov, int oi)
 template <bool W32_MERGE>
 __device__ __forceinline__ void argmax_par_epilogue(float bv, int bi, int row, int b, int nb, int sl, int* __restrict__ out) {
     w32_reduce_argmax(bv, bi);
-    __shared__ float sv[kArgThr / 32];
-    __shared__ int si[kArgThr / 32];
+    __shared__ __align__(16) float sv[kArgThr / 32];
+    __shared__ __align__(16) int si[kArgThr / 32];
     __shared__ bool last;
     if ((threadIdx.x & 31) == 0) { sv[threadIdx.x >> 5] = bv; si[threadIdx.x >> 5] = bi; }
     glue_lds_barrier();

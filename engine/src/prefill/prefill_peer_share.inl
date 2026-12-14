@@ -250,10 +250,11 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
         for (int b = 0; b < 2 && ok; ++b) ok = hipEventCreateWithFlags(&pp->ev_dm[b], hipEventDisableTiming) == hipSuccess;
         const char* fs = std::getenv("STRATA_PF_PEER_STREAM");
         const double ps_default = (kPfOwnOnlyBuild && any_peer_i8) ? 0.0 : 0.35;
-        pp->ps_frac = fs ? std::atof(fs) : ps_default;
+        const double ps_raw = fs ? std::atof(fs) : ps_default;
+        pp->ps_frac = std::isfinite(ps_raw) ? std::clamp(ps_raw, 0.0, 1.0) : 0.0;
         if (pp->ps_frac > 0.0 && all_peer_layers && m.T_max >= stream_all_min()) {
             pp->RP = 48;
-            if (const char* pr = std::getenv("STRATA_PF_PEER_RING"); pr != nullptr) pp->RP = std::atoi(pr);
+            if (const char* pr = std::getenv("STRATA_PF_PEER_RING"); pr != nullptr) pp->RP = std::clamp(std::atoi(pr), 1, 256);
             pp->pstage.assign((size_t) pp->RP, nullptr);
             pp->pcopied.assign((size_t) pp->RP, nullptr);
             pp->pused.assign((size_t) pp->RP, nullptr);

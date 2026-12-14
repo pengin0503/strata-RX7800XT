@@ -16,6 +16,7 @@
 #define GGML_COMMON_IMPL_CPP
 #include "ggml-common.h"
 
+#include <atomic>
 #include <immintrin.h>
 #if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ <= 12)
 #pragma GCC diagnostic push
@@ -70,14 +71,43 @@ struct IqRuntimeCfg {
     bool zen5_nta_pf;
     bool zen5_l2_tile;
 };
-// Trivial constant-initialized TLS (zero namespace-scope runtime constructors in AVX-512 TU; #391 safe).
-// Refreshed dynamically via std::getenv on every public entry point so runtime toggles take effect immediately.
+// Trivial constant-initialized atomics + TLS (zero namespace-scope runtime constructors in AVX-512 TU; #391 safe).
+// Refreshes once per batch epoch when inside NativeEnvBatchScope, or on every standalone call when epoch == 0.
+alignas(64) std::atomic<uint64_t> g_iq_batch_epoch{0};
+alignas(64) std::atomic<uint64_t> g_iq_batch_seq{0};
+IqRuntimeCfg g_iq_batch_cfg{false, 2048, false, false};
 inline thread_local IqRuntimeCfg tl_iq_cfg{false, 2048, false, false};
+inline thread_local uint64_t tl_iq_epoch{0};
+
+inline void iq_refresh_cfg_uncached(IqRuntimeCfg& dst) noexcept {
+    dst.gather = iq_gather_env();
+    dst.prefetch_ahead = iq_prefetch_env();
+    dst.zen5_nta_pf = strata::kernels::zen5_nta_prefetch_enabled();
+    dst.zen5_l2_tile = strata::kernels::zen5_l2_tile_blocking_enabled();
+}
 inline void iq_refresh_cfg() noexcept {
-    tl_iq_cfg.gather = iq_gather_env();
-    tl_iq_cfg.prefetch_ahead = iq_prefetch_env();
-    tl_iq_cfg.zen5_nta_pf = strata::kernels::zen5_nta_prefetch_enabled();
-    tl_iq_cfg.zen5_l2_tile = strata::kernels::zen5_l2_tile_blocking_enabled();
+    const uint64_t ep = g_iq_batch_epoch.load(std::memory_order_acquire);
+    if (ep != 0) {
+        if (tl_iq_epoch != ep) {
+            for (int tries = 0; tries < 4; ++tries) {
+                const uint64_t s1 = g_iq_batch_seq.load(std::memory_order_acquire);
+                if (s1 & 1ull) continue;
+                const IqRuntimeCfg snap = g_iq_batch_cfg;
+                std::atomic_thread_fence(std::memory_order_acquire);
+                const uint64_t s2 = g_iq_batch_seq.load(std::memory_order_relaxed);
+                if (s1 == s2 && g_iq_batch_epoch.load(std::memory_order_acquire) == ep) {
+                    tl_iq_cfg = snap;
+                    tl_iq_epoch = ep;
+                    return;
+                }
+            }
+            iq_refresh_cfg_uncached(tl_iq_cfg);
+            tl_iq_epoch = 0;
+        }
+        return;
+    }
+    tl_iq_epoch = 0;
+    iq_refresh_cfg_uncached(tl_iq_cfg);
 }
 struct IqGatherProxy {
     operator bool() const noexcept { return tl_iq_cfg.gather; }
@@ -111,24 +141,14 @@ inline __m512i tab8_u64(const uint64_t* t, size_t i0, size_t i1, size_t i2, size
                         size_t i4, size_t i5, size_t i6, size_t i7) {
     return _mm512_inserti64x4(_mm512_castsi256_si512(tab4_u64(t, i0, i1, i2, i3)), tab4_u64(t, i4, i5, i6, i7), 1);
 }
-// 16x 32-bit table lookups assembled in vector registers (vmovss + vpunpckldq/lqdq + vinserti128/64x4):
-// avoids 16 scalar GPR->ZMM packs in IQ3_XXS / IQ3_S when !gather (bit-exact with _mm512_set_epi32)
-inline __m128i tab4_u32(const uint32_t* t, size_t a, size_t b, size_t c, size_t d) {
-    float fa, fb, fc, fd;
-    std::memcpy(&fa, t + a, sizeof(fa));
-    std::memcpy(&fb, t + b, sizeof(fb));
-    std::memcpy(&fc, t + c, sizeof(fc));
-    std::memcpy(&fd, t + d, sizeof(fd));
-    const __m128i va = _mm_castps_si128(_mm_load_ss(&fa));
-    const __m128i vb = _mm_castps_si128(_mm_load_ss(&fb));
-    const __m128i vc = _mm_castps_si128(_mm_load_ss(&fc));
-    const __m128i vd = _mm_castps_si128(_mm_load_ss(&fd));
-    return _mm_unpacklo_epi64(_mm_unpacklo_epi32(va, vb), _mm_unpacklo_epi32(vc, vd));
-}
+// R28 (Zen 5 AVX-512): Pack 2x uint32_t LUT loads in 64-bit GPRs before crossing to YMM/ZMM (cuts shuffle uops 3x).
 inline __m256i tab8_u32(const uint32_t* t, size_t i0, size_t i1, size_t i2, size_t i3,
                         size_t i4, size_t i5, size_t i6, size_t i7) {
-    return _mm256_inserti128_si256(_mm256_castsi128_si256(tab4_u32(t, i0, i1, i2, i3)),
-                                   tab4_u32(t, i4, i5, i6, i7), 1);
+    const uint64_t p0 = (uint64_t) t[i0] | ((uint64_t) t[i1] << 32);
+    const uint64_t p1 = (uint64_t) t[i2] | ((uint64_t) t[i3] << 32);
+    const uint64_t p2 = (uint64_t) t[i4] | ((uint64_t) t[i5] << 32);
+    const uint64_t p3 = (uint64_t) t[i6] | ((uint64_t) t[i7] << 32);
+    return _mm256_set_epi64x((long long) p3, (long long) p2, (long long) p1, (long long) p0);
 }
 inline __m512i tab16_u32(const uint32_t* t, size_t i0, size_t i1, size_t i2, size_t i3,
                          size_t i4, size_t i5, size_t i6, size_t i7,
@@ -314,12 +334,24 @@ template <bool VP> struct Fmt<21, VP> {   // IQ3_S: d, qs[64], qh[8], signs[32],
             idx = _mm512_mask_add_epi32(idx, (__mmask16) (h0 | (h1 << 8)), idx, _mm512_set1_epi32(256));
             g = _mm512_i32gather_epi32(idx, iq3s_grid, 4);
         } else {
+#if defined(__BMI2__)
+            const uint64_t hi0 = _pdep_u64(h0, 0x0101010101010101ULL);
+            const uint64_t hi1 = _pdep_u64(h1, 0x0101010101010101ULL);
+            const __m128i qv = _mm_loadu_si128((const __m128i*) q);
+            const __m128i hv = _mm_set_epi64x((long long) hi1, (long long) hi0);
+            alignas(32) uint16_t idx[16];
+            _mm_store_si128((__m128i*) idx,       _mm_unpacklo_epi8(qv, hv));
+            _mm_store_si128((__m128i*) (idx + 8), _mm_unpackhi_epi8(qv, hv));
+            g = tab16_u32(iq3s_grid, idx[0], idx[1], idx[2], idx[3], idx[4], idx[5], idx[6], idx[7],
+                          idx[8], idx[9], idx[10], idx[11], idx[12], idx[13], idx[14], idx[15]);
+#else
 #define G3(k, h, kk) (size_t) (q[k] | (((h >> kk) & 1) << 8))
             g = tab16_u32(iq3s_grid, G3(0, h0, 0), G3(1, h0, 1), G3(2, h0, 2), G3(3, h0, 3),
                           G3(4, h0, 4), G3(5, h0, 5), G3(6, h0, 6), G3(7, h0, 7),
                           G3(8, h1, 0), G3(9, h1, 1), G3(10, h1, 2), G3(11, h1, 3),
                           G3(12, h1, 4), G3(13, h1, 5), G3(14, h1, 6), G3(15, h1, 7));
 #undef G3
+#endif
         }
         m = _cvtu64_mask64(u64(b + 74 + 8 * j));
         const uint8_t s = b[106 + j];
@@ -349,10 +381,13 @@ template <bool VP> struct Fmt<23, VP> {
     }
 };
 
+template <bool Singleton> struct IqAccVec { using type = __m512; };
+template <> struct IqAccVec<true> { using type = __m256; };
+
 template <int TY, int NT, bool Singleton = false, typename Dec = Fmt<TY>>
 inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     // Decode weights once for the group; select the accumulation order at compile time.
-    using Acc = std::conditional_t<Singleton, __m256, __m512>;
+    using Acc = typename IqAccVec<Singleton>::type;
     Acc accf[NT];
     for (int t = 0; t < NT; ++t) {
         if constexpr (Singleton) accf[t] = _mm256_setzero_ps();
@@ -879,6 +914,17 @@ void q50_512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* co
     if (!w || !hq || !out || nt <= 0 || r0 >= r1 || n < 0) return;
     iq_refresh_cfg();
     qd_rows_nt(nt, w, row_bytes, n, hq, out, r0, r1);
+}
+
+void iq512_env_batch_begin(uint64_t epoch) noexcept {
+    g_iq_batch_seq.fetch_add(1, std::memory_order_release);
+    iq_refresh_cfg_uncached(g_iq_batch_cfg);
+    g_iq_batch_seq.fetch_add(1, std::memory_order_release);
+    g_iq_batch_epoch.store(epoch, std::memory_order_release);
+}
+
+void iq512_env_batch_end() noexcept {
+    g_iq_batch_epoch.store(0, std::memory_order_release);
 }
 
 }  // namespace strata::kernels::cpu

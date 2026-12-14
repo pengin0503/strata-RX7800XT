@@ -185,7 +185,10 @@ inline int32_t sample_spec_prob_draft_impl(
         }
     }
     const int32_t local_tok = LosslessSampler::sample_from_candidates(cands, rng);
-    if (frspec_ids && local_tok >= 0 && local_tok < draft_rows) return frspec_ids[local_tok];
+    if (frspec_ids && local_tok >= 0 && local_tok < draft_rows) {
+        const int32_t gid = frspec_ids[local_tok];
+        return (gid >= 0 && gid < full_vocab) ? gid : 0;
+    }
     return (local_tok >= 0 && local_tok < full_vocab) ? local_tok : 0;
 }
 

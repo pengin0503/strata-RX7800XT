@@ -151,7 +151,8 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     // QA_DUMP=<file> QA_LAYER=n (S23 probe): the engine's own selections (STRATA_QSA_DUMP records {layer, pos0, T, cap} +
     // T*cap cells): the last record of that layer, whose T must be nq and pos0 + T ctx
     if (const char* df = std::getenv("QA_DUMP")) {
-        const int want = std::getenv("QA_LAYER") ? std::atoi(std::getenv("QA_LAYER")) : 3;
+        const char* ql_env = std::getenv("QA_LAYER");
+        const int want = ql_env != nullptr ? std::atoi(ql_env) : 3;
         std::FILE* f = std::fopen(df, "rb");
         if (!f) { std::fprintf(stderr, "QA_DUMP: cannot open\n"); std::exit(2); }
         int32_t h[4];

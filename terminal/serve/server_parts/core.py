@@ -491,6 +491,38 @@ def _parse_budget_v2_flag(value) -> bool | None:
     return None
 
 
+AGENT_HARNESS_ENV = "STRATA_AGENT_HARNESS"
+EG_STCS_ENV = "STRATA_EG_STCS"
+
+
+def agent_harness_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True only when explicitly opted in via `STRATA_AGENT_HARNESS=1` (zero import cost when OFF)."""
+    source_env = os.environ if env is None else env
+    return bool(_parse_budget_v2_flag(source_env.get(AGENT_HARNESS_ENV)))
+
+
+def load_agent_harness_module(env: Mapping[str, str] | None = None):
+    """Lazily import `terminal.serve.agent_harness` only when `STRATA_AGENT_HARNESS=1`."""
+    if not agent_harness_enabled(env):
+        return None
+    from . import agent_harness
+    return agent_harness
+
+
+def entropy_spec_coscheduler_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True only when explicitly opted in via `STRATA_EG_STCS=1` (zero import cost when OFF)."""
+    source_env = os.environ if env is None else env
+    return bool(_parse_budget_v2_flag(source_env.get(EG_STCS_ENV)))
+
+
+def load_entropy_spec_coscheduler_module(env: Mapping[str, str] | None = None):
+    """Lazily import `terminal.serve.entropy_spec_coscheduler` only when `STRATA_EG_STCS=1`."""
+    if not entropy_spec_coscheduler_enabled(env):
+        return None
+    from . import entropy_spec_coscheduler
+    return entropy_spec_coscheduler
+
+
 def thinking_budget_v2_enabled(
     req: Mapping | None = None,
     env: Mapping[str, str] | None = None,

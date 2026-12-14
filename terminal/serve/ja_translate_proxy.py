@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import re
+import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
@@ -120,8 +121,9 @@ def build_plamo3_payload(prompt: str, max_tokens: int = 1024, model: str = "plam
 
 class HistoryTranslationLRU:
     def __init__(self, max_entries: int = 2048) -> None:
-        self._max = max_entries
+        self._max = max(0, int(max_entries))
         self._data: OrderedDict[str, str] = OrderedDict()
+        self._lock = threading.Lock()
 
     @staticmethod
     def _key(role: str, content: str) -> str:
@@ -129,17 +131,21 @@ class HistoryTranslationLRU:
 
     def get(self, role: str, content: str) -> Optional[str]:
         k = self._key(role, content)
-        if k not in self._data:
-            return None
-        self._data.move_to_end(k)
-        return self._data[k]
+        with self._lock:
+            if k not in self._data:
+                return None
+            self._data.move_to_end(k)
+            return self._data[k]
 
     def put(self, role: str, content: str, translated: str) -> None:
+        if self._max <= 0:
+            return
         k = self._key(role, content)
-        self._data[k] = translated
-        self._data.move_to_end(k)
-        while len(self._data) > self._max:
-            self._data.popitem(last=False)
+        with self._lock:
+            self._data[k] = translated
+            self._data.move_to_end(k)
+            while len(self._data) > self._max:
+                self._data.popitem(last=False)
 
 
 def split_preserving_fences(markdown: str) -> List[Tuple[bool, str]]:

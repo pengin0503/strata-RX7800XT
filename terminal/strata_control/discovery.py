@@ -249,7 +249,7 @@ def _write_data_dir(file: Path, folder: str, at: float) -> bool:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=file.parent,
                                          prefix=f".{file.name}.", suffix=".tmp", delete=False) as fh:
             temp = Path(fh.name)
-            fh.write(json.dumps(current, indent=1))
+            fh.write(json.dumps(current, indent=1, allow_nan=False))
             fh.flush()
             os.fsync(fh.fileno())
         atomic.replace(temp, file)

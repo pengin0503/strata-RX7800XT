@@ -1,5 +1,6 @@
 // src/core/graph.cpp - P2.S5: the GraphRegistry implementation + Roadmap #18 shape-specific LRU cache.
 #include "strata/core/graph.hpp"
+#include "strata/core/pending_cuda_error.hpp"
 
 #include "strata/platform/cpu_relax.hpp"
 
@@ -68,6 +69,7 @@ bool CapturedGraph::begin_unchecked(void* stream, std::string& err) {
         err = "begin: this CapturedGraph is already recorded";
         return false;
     }
+    (void) strata::core::take_pending_cuda_error("CapturedGraph::begin_unchecked");
     const cudaError_t e = cudaStreamBeginCapture((cudaStream_t) stream, cudaStreamCaptureModeThreadLocal);
     return e == cudaSuccess ? true : fail(err, "cudaStreamBeginCapture", e);
 }

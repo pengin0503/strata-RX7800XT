@@ -33,7 +33,7 @@ constexpr int QK8_0 = 32;
 __global__ void s2_gemv_q8_kernel(const uint8_t* __restrict__ act, const uint8_t* __restrict__ codes,
                                   const float* __restrict__ scales, float* __restrict__ y, long long n_in,
                                   long long n_out, int threads_per_row) {
-    extern __shared__ float partial[];
+    extern __shared__ __align__(16) float partial[];
     const long long o = blockIdx.x;
     if (o >= n_out) return;
     const int tid = threadIdx.x;

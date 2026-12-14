@@ -67,19 +67,19 @@ __device__ __forceinline__ void fwht256_row(float* b) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     // Intra-wave stages h = 1, 2, 4, 8 via in-register DPP row_xmask
     {
-        const float p = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
+        const float p = __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x161, 0xF, 0xF, false));
         v = (i & 1) ? (p - v) : (v + p);
     }
     {
-        const float p = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
+        const float p = __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x162, 0xF, 0xF, false));
         v = (i & 2) ? (p - v) : (v + p);
     }
     {
-        const float p = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
+        const float p = __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x164, 0xF, 0xF, false));
         v = (i & 4) ? (p - v) : (v + p);
     }
     {
-        const float p = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false));
+        const float p = __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x168, 0xF, 0xF, false));
         v = (i & 8) ? (p - v) : (v + p);
     }
     // Intra-wave stage h = 16 via v_permlanex16_b32
@@ -232,13 +232,6 @@ __global__ void __launch_bounds__(kThreads, 4) k_gdn_gb(float* alpha, const floa
     alpha[i] = softplus(alpha[i] + dt[h]) * ssm_a[h];
     beta[i] = sigm(beta[i]);
 }
-/// sh[t] *= sigmoid(gate[t]) (the shared expert's scalar gate), rows of n.
-__global__ void __launch_bounds__(kThreads, 4) k_gate_rows(float* sh, const float* gate, int n, int T) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (int64_t) n * T) return;
-    sh[i] *= sigm(gate[i / n]);
-}
-
 /// Batch rows (several sessions decoded in one window, one token each): row t reads and writes the cache of session
 /// slot[t] at cell[t]; its rotary position is cell[t] + delta[t].  Every field null: one session, the rows are its
 /// consecutive cells *pos0 + t (the prompt, a verify window, a decode step).
@@ -428,7 +421,7 @@ __global__ void __launch_bounds__(kChunkCells, 2) k_attn_part(const float* q, co
         s = a * scale;
     }
     const float m = block_max(s, sh);
-    const float e = p < npos ? expf(s - m) : 0.f;
+    const float e = (p < npos && isfinite(m) && isfinite(s)) ? expf(s - m) : 0.f;
     sc[j] = e;
     const float l = block_sum(e, sh);
     const int n = min(kChunkCells, npos - p0);
@@ -476,7 +469,7 @@ __global__ void __launch_bounds__(kChunkCells, 2) k_attn_part16(const float* q, 
         s = a * scale;
     }
     const float m = block_max(s, sh);
-    const float e = p < npos ? expf(s - m) : 0.f;
+    const float e = (p < npos && isfinite(m) && isfinite(s)) ? expf(s - m) : 0.f;
     sc[j] = e;
     const float l = block_sum(e, sh);
     const int n = min(kChunkCells, npos - p0);
@@ -530,7 +523,7 @@ __global__ void __launch_bounds__(kChunkCells, 2) k_attn_part8(const float* q, c
         s = a * ksc[(size_t) kvh * ctx + p] * scale;
     }
     const float m = block_max(s, sh);
-    const float e = p < npos ? expf(s - m) : 0.f;
+    const float e = (p < npos && isfinite(m) && isfinite(s)) ? expf(s - m) : 0.f;
     sc[j] = e;
     const float l = block_sum(e, sh);
     const int n = min(kChunkCells, npos - p0);
@@ -591,7 +584,7 @@ __global__ void __launch_bounds__(kChunkCells, 2) k_attn_part4(const float* q, c
         s = a * scale;
     }
     const float m = block_max(s, sh);
-    const float e = p < npos ? expf(s - m) : 0.f;
+    const float e = (p < npos && isfinite(m) && isfinite(s)) ? expf(s - m) : 0.f;
     sc[j] = e;
     const float l = block_sum(e, sh);
     const int n = min(kChunkCells, npos - p0);

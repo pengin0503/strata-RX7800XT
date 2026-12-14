@@ -128,15 +128,15 @@ class Cache(unittest.TestCase):
             base = f'http://127.0.0.1:{httpd.server_address[1]}/'
             try:
                 with self.assertRaises(urllib.error.HTTPError) as error:
-                    urllib.request.urlopen(base + media['url'])
+                    urllib.request.urlopen(base + media['url'], timeout=10)
                 self.assertEqual(error.exception.code, 401)
                 req = urllib.request.Request(base + media['url'], headers={'Authorization': 'Bearer test-key'})
-                with urllib.request.urlopen(req) as response:
+                with urllib.request.urlopen(req, timeout=10) as response:
                     self.assertEqual(response.read(), PNG)
                     self.assertEqual(response.headers['Content-Type'], 'image/png')
                 req = urllib.request.Request(base + 'tool-media/../../secret.png', headers={'Authorization': 'Bearer test-key'})
                 with self.assertRaises(urllib.error.HTTPError) as error:
-                    urllib.request.urlopen(req)
+                    urllib.request.urlopen(req, timeout=10)
                 self.assertEqual(error.exception.code, 404)
             finally:
                 httpd.shutdown()

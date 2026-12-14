@@ -406,7 +406,7 @@ __global__ void STRATA_WMMA_LAUNCH_BOUNDS(128, 4) hip_wmma_q80_mmvq_kernel(
     // +1 int32 stride padding (9 dwords, gcd(9, 32) == 1) eliminates 4-way LDS bank conflicts on Wave32 reads
     constexpr int kSxStride = 9;
     __shared__ int s_x[16][kSxStride] __attribute__((aligned(16)));
-    __shared__ float s_xd[16];
+    __shared__ __align__(16) float s_xd[16];
     static_assert(sizeof(s_x) + sizeof(s_xd) <= kGfx1101MaxLdsBytes,
                   "hip_wmma_q80_mmvq_kernel LDS exceeds gfx1101 64 KB/CU");
 
@@ -666,7 +666,7 @@ __global__ void STRATA_WMMA_LAUNCH_BOUNDS(128, 2) hip_wmma_dequant_prefill_kerne
     constexpr int BM = 64, BN = 64, BK = 64, LDK = BK + 8;
     __shared__ _Float16 sW[BN][LDK] __attribute__((aligned(16)));
     __shared__ _Float16 sX[BM][LDK] __attribute__((aligned(16)));
-    __shared__ uint32_t s_grid[TY == 18 ? 256 : 1];
+    __shared__ __align__(16) uint32_t s_grid[TY == 18 ? 256 : 1];
     static_assert(sizeof(sW) + sizeof(sX) + sizeof(s_grid) <= kGfx1101MaxLdsBytes,
                   "hip_wmma_dequant_prefill_kernel LDS exceeds gfx1101 64 KB/CU");
 

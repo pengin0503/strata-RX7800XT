@@ -9,6 +9,7 @@
 
 #include <immintrin.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -68,7 +69,7 @@ inline float h2f(const uint8_t* p) {
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 void quantize_oracle_q8_0(const float* x, int n, ActQ& a) {
-    a.nchunks = n / QKA;
+    a.nchunks = n > 0 ? std::min(n / QKA, MAXC) : 0;
     for (int chunk = 0; chunk < a.nchunks; ++chunk) {
         const float* xb = x + chunk * QKA;
         __m256 v0 = _mm256_loadu_ps(xb);
@@ -143,19 +144,22 @@ inline float hsum_ps(__m256 v) {
 // products built for eight blocks at a time; the weight-independent correction is one FMA per eight blocks.
 // The sum order differs from the 256-bit kernel (last-bit differences); the verify window and plain decode both
 // use this kernel, so speculative decode still reproduces plain decode exactly.
-// Dynamic env check (no namespace-scope runtime constructor in AVX-512 TU; value-aware, never presence-only).
+// Dynamic env check (no namespace-scope runtime constructor in AVX-512 TU; hoisted once per entry point).
 inline bool use_zmm() noexcept {
     const char* v = std::getenv("STRATA_CPU_YMM");
     if (v == nullptr || v[0] == '\0') return true;
-    return !(v[0] == '1' && v[1] == '\0') && std::atoi(v) == 0;
+    return !(v[0] == '1' && v[1] == '\0') && std::strtol(v, nullptr, 10) == 0;
 }
 
 // Opt-in Zen 5 prefetch & L2 tile blocking controls (all default OFF -> Delta-KLD = 0).
-// Evaluated once per public entry point and passed down to avoid std::getenv() in hot row/block loops.
+// Evaluated dynamically once per public entry point and passed down (no static env cache).
 inline int zen5_prefetch_mode() noexcept {
     if (strata::kernels::zen5_nta_prefetch_enabled()) return 1;
     if (strata::kernels::zen5_l2_tile_blocking_enabled()) return 2;
     return 0;
+}
+inline bool zen5_l2_tile_mode() noexcept {
+    return strata::kernels::zen5_l2_tile_blocking_enabled();
 }
 inline void zen5_prefetch_line(const void* p, int pf_mode) noexcept {
     if (pf_mode == 1) {
@@ -250,7 +254,7 @@ inline void row_dot_multi_z_impl(const uint8_t* codes, const uint8_t* scales, co
         }
         for (int i = 0; i < nb; ++i) {
             const int b = b0 + i;
-            const __m512i w = unpack64_q2_0_t<HasVbmi>(codes + b * 16, ctrl, mask3);
+            const __m512i w = unpack64_q2_0_t<HasVbmi>(codes + (size_t) b * 16, ctrl, mask3);
             const __m512i idx = _mm512_add_epi32(base, _mm512_set1_epi32(2 * i));
             for (int t = 0; t < NT; ++t) {
                 const __m512i dot = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w,
@@ -307,8 +311,8 @@ inline void row_dot_multi(const uint8_t* codes, const uint8_t* scales, const Act
     for (int t = 0; t < NT; ++t) { acc[t] = _mm256_setzero_ps(); corr[t] = 0.f; }
     for (int b = 0; b < nblocks; ++b) {
         const float d = h2f(scales + 2 * b);
-        const __m256i lo = unpack_q2_0(codes + b * 16);
-        const __m256i hi = unpack_q2_0(codes + b * 16 + 8);
+        const __m256i lo = unpack_q2_0(codes + (size_t) b * 16);
+        const __m256i hi = unpack_q2_0(codes + (size_t) b * 16 + 8);
         for (int t = 0; t < NT; ++t) {
             const __m256 slo = _mm256_cvtepi32_ps(
                 _mm256_dpbusd_epi32(_mm256_setzero_si256(), lo, _mm256_load_si256((const __m256i*) (a[t]->q + b * QK))));
@@ -397,7 +401,7 @@ void act_quant_q8_1(const float* x, int n, ActQ& a) {
         quantize_oracle_q8_0(x, n, a);
         return;
     }
-    a.nchunks = n / QKA;
+    a.nchunks = std::min(n / QKA, MAXC);
     // Plan v0.3 P6: AVX-512, the same operations per element as the scalar loop below (max of |x|, one multiply,
     // +-0.5 away from zero, truncation, clamp), so the result is bitwise the scalar one.  The scalar loop took
     // ~22 us per 2560 values - 3.2 ms of every speculative round.
@@ -511,7 +515,7 @@ void gu_rows_multi(const uint8_t* blob, const ActQ* const* a1, float* const* ff,
     alignas(64) float g[NT], u[NT];
     const bool zmm = use_zmm();
     const int pf_mode = zen5_prefetch_mode();
-    const bool l2_tile = strata::kernels::zen5_l2_tile_blocking_enabled();
+    const bool l2_tile = zen5_l2_tile_mode();
     const int step = l2_tile
                          ? strata::kernels::plan_zen5_l2_tile((size_t) (2 * ROW_GU + 4 * SC_GU), r1 - r0, NT, sizeof(ActQ)).tile_rows
                          : (r1 - r0);
@@ -536,7 +540,7 @@ void down_rows_multi(const uint8_t* blob, const ActQ* const* a2, float* const* o
     alignas(64) float o[NT];
     const bool zmm = use_zmm();
     const int pf_mode = zen5_prefetch_mode();
-    const bool l2_tile = strata::kernels::zen5_l2_tile_blocking_enabled();
+    const bool l2_tile = zen5_l2_tile_mode();
     const int step = l2_tile
                          ? strata::kernels::plan_zen5_l2_tile((size_t) (ROW_D + 2 * SC_D), r1 - r0, NT, sizeof(ActQ)).tile_rows
                          : (r1 - r0);
@@ -561,7 +565,10 @@ void s2_expert_gu_rows_multi(const uint8_t* blob, const ActQ* const* a1, int n_t
     if (!blob || !a1 || !ff || n_tokens <= 0) return;
     if (r0 < 0) r0 = 0;
     if (r0 >= r1) return;
-    dispatch_nt8(n_tokens, [&]<int NT>() { gu_rows_multi<NT>(blob, a1, ff, r0, r1); });
+    for (int t0 = 0; t0 < n_tokens; t0 += MAXT) {
+        const int k = std::min(MAXT, n_tokens - t0);
+        dispatch_nt8(k, [&]<int NT>() { gu_rows_multi<NT>(blob, a1 + t0, ff + t0, r0, r1); });
+    }
 }
 
 void s2_expert_down_rows_multi(const uint8_t* blob, const ActQ* const* a2, int n_tokens, float* const* out, int r0,
@@ -569,7 +576,10 @@ void s2_expert_down_rows_multi(const uint8_t* blob, const ActQ* const* a2, int n
     if (!blob || !a2 || !out || n_tokens <= 0) return;
     if (r0 < 0) r0 = 0;
     if (r0 >= r1) return;
-    dispatch_nt8(n_tokens, [&]<int NT>() { down_rows_multi<NT>(blob, a2, out, r0, r1); });
+    for (int t0 = 0; t0 < n_tokens; t0 += MAXT) {
+        const int k = std::min(MAXT, n_tokens - t0);
+        dispatch_nt8(k, [&]<int NT>() { down_rows_multi<NT>(blob, a2 + t0, out + t0, r0, r1); });
+    }
 }
 
 // ================================ plan v0.3 P6: Q2_0 rows in the GGUF block layout ================================
@@ -629,7 +639,7 @@ template<int NT>
 void q2g_rows(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, float* const* out, int r0, int r1) {
     alignas(64) float res[NT];
     const int pf_mode = zen5_prefetch_mode();
-    const bool l2_tile = strata::kernels::zen5_l2_tile_blocking_enabled();
+    const bool l2_tile = zen5_l2_tile_mode();
     const int step = l2_tile
                          ? strata::kernels::plan_zen5_l2_tile(row_bytes, r1 - r0, NT, sizeof(ActQ)).tile_rows
                          : (r1 - r0);
@@ -653,7 +663,10 @@ void q2_0_gguf_rows_multi(const uint8_t* w, size_t row_bytes, int nblocks, const
     if (!w || !a || !out || nt <= 0 || nblocks <= 0) return;
     if (r0 < 0) r0 = 0;
     if (r0 >= r1) return;
-    dispatch_nt8(nt, [&]<int NT>() { q2g_rows<NT>(w, row_bytes, nblocks, a, out, r0, r1); });
+    for (int t0 = 0; t0 < nt; t0 += MAXT) {
+        const int k = std::min(MAXT, nt - t0);
+        dispatch_nt8(k, [&]<int NT>() { q2g_rows<NT>(w, row_bytes, nblocks, a + t0, out + t0, r0, r1); });
+    }
 }
 
 void s2_expert_vnni_multi(const uint8_t* blob, const ActQ* const* a1, int n_tokens, float* const* out,

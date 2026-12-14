@@ -11,6 +11,7 @@ import argparse
 import os
 import re
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import doc_pages  # noqa: E402
@@ -70,14 +71,32 @@ def main(argv=None):
     args = ap.parse_args(argv)
     want = build()
     if args.check:
-        have = open(OUT, encoding="utf-8", newline="").read().replace("\r\n", "\n") if os.path.exists(OUT) else ""
+        if os.path.exists(OUT):
+            with open(OUT, encoding="utf-8", newline="") as f:
+                have = f.read().replace("\r\n", "\n")
+        else:
+            have = ""
         if have != want:
             print("FAIL docs/bench-results/README.md is out of date (run python tools/bench_results_index.py)")
             return 1
         print("bench results index: ok")
         return 0
-    with open(OUT, "w", encoding="utf-8", newline="\n") as f:
-        f.write(want)
+    out_dir = os.path.dirname(OUT) or "."
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="\n", dir=out_dir, prefix=".README.md.", suffix=".tmp", delete=False) as f:
+            tmp_path = f.name
+            f.write(want)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, OUT)
+    except BaseException:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
     print("wrote %s" % OUT)
     return 0
 

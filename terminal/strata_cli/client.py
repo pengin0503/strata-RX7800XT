@@ -106,6 +106,9 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+_OPENER_DIRECT = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}))
+
+
 @dataclass(frozen=True)
 class Endpoint:
     root: str
@@ -131,8 +134,7 @@ class Endpoint:
         if self.credential:
             headers["Authorization"] = "Bearer " + self.credential
         req = urllib.request.Request(self.base_url + path, headers=headers)
-        direct = [urllib.request.ProxyHandler({})] if this_computer(urllib.parse.urlsplit(self.base_url).hostname or "") else []
-        opener = urllib.request.build_opener(_NoRedirect, *direct)
+        opener = _OPENER_DIRECT if this_computer(urllib.parse.urlsplit(self.base_url).hostname or "") else urllib.request.build_opener(_NoRedirect)
         try:
             with opener.open(req, timeout=self.timeout) as response:
                 content_type = response.headers.get("Content-Type", "")

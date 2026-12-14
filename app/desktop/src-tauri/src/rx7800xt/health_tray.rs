@@ -100,7 +100,7 @@ impl HealthSnapshot {
     }
 }
 
-pub fn format_tray_tooltip(snapshot: &HealthSnapshot) -> String {
+fn write_tray_tooltip(out: &mut String, snapshot: &HealthSnapshot) {
     use std::fmt::Write as _;
     let level = HealthLevel::from_snapshot(snapshot);
     let used_gib = f64::from(snapshot.vram_used_mib) / 1024.0;
@@ -111,7 +111,6 @@ pub fn format_tray_tooltip(snapshot: &HealthSnapshot) -> String {
         "0-SSD 超過"
     };
 
-    let mut out = String::with_capacity(128);
     let _ = write!(
         out,
         "Strata RX 7800 XT [{}] | VRAM {:.2}/{:.2} GiB | {} | SDMA {}",
@@ -130,6 +129,11 @@ pub fn format_tray_tooltip(snapshot: &HealthSnapshot) -> String {
     if snapshot.reboot_required {
         out.push_str(" | 再起動推奨");
     }
+}
+
+pub fn format_tray_tooltip(snapshot: &HealthSnapshot) -> String {
+    let mut out = String::with_capacity(128);
+    write_tray_tooltip(&mut out, snapshot);
     out
 }
 
@@ -259,7 +263,8 @@ impl From<&TelemetrySnapshot> for HealthSnapshot {
 
 pub fn format_tray_tooltip_telemetry(t: &TelemetrySnapshot) -> String {
     use std::fmt::Write as _;
-    let mut out = format_tray_tooltip(&HealthSnapshot::from(t));
+    let mut out = String::with_capacity(192);
+    write_tray_tooltip(&mut out, &HealthSnapshot::from(t));
     if let Some(w) = t.tbp_watts.filter(|v| v.is_finite()) {
         let _ = write!(out, " | TBP {:.0}W", w);
     }
@@ -289,14 +294,17 @@ pub fn find_rx7800xt_drm_card(sys_root: &Path) -> Option<PathBuf> {
     }
     cards.sort_by_key(|(idx, _)| *idx);
     for (_, card_path) in cards {
-        let dev = card_path.join("device");
-        let is_amd = fs::read_to_string(dev.join("vendor"))
+        let mut dev = card_path.join("device");
+        dev.push("vendor");
+        let is_amd = fs::read_to_string(&dev)
             .ok()
             .map_or(false, |v| v.trim().eq_ignore_ascii_case(AMD_VENDOR_ID_HEX));
+        dev.pop();
         if !is_amd {
             continue;
         }
-        let is_7800xt = fs::read_to_string(dev.join("device"))
+        dev.push("device");
+        let is_7800xt = fs::read_to_string(&dev)
             .ok()
             .map_or(false, |d| d.trim().eq_ignore_ascii_case(RX7800XT_DEVICE_ID_HEX));
         if is_7800xt {
@@ -306,6 +314,17 @@ pub fn find_rx7800xt_drm_card(sys_root: &Path) -> Option<PathBuf> {
     None
 }
 
+const HWMON_TEMP_FILES: [(&str, &str); 8] = [
+    ("temp1_label", "temp1_input"),
+    ("temp2_label", "temp2_input"),
+    ("temp3_label", "temp3_input"),
+    ("temp4_label", "temp4_input"),
+    ("temp5_label", "temp5_input"),
+    ("temp6_label", "temp6_input"),
+    ("temp7_label", "temp7_input"),
+    ("temp8_label", "temp8_input"),
+];
+
 fn read_hwmon_power_and_mem_temp(dev_dir: &Path) -> (Option<f32>, Option<f32>) {
     let Ok(hwmons) = fs::read_dir(dev_dir.join("hwmon")) else {
         return (None, None);
@@ -313,26 +332,41 @@ fn read_hwmon_power_and_mem_temp(dev_dir: &Path) -> (Option<f32>, Option<f32>) {
     let mut tbp_watts: Option<f32> = None;
     let mut t_mem_c: Option<f32> = None;
     for entry in hwmons.flatten() {
-        let hwmon = entry.path();
+        let mut path = entry.path();
         if tbp_watts.is_none() {
+            let mut zero_fallback: Option<f32> = None;
             for power_file in ["power1_average", "power1_input"] {
-                if let Ok(raw) = fs::read_to_string(hwmon.join(power_file)) {
+                path.push(power_file);
+                let read = fs::read_to_string(&path);
+                path.pop();
+                if let Ok(raw) = read {
                     if let Ok(uw) = raw.trim().parse::<u64>() {
                         let w = (uw as f64 / 1_000_000.0) as f32;
-                        if w.is_finite() && w >= 0.0 {
+                        if w.is_finite() && w > 0.0 && w <= 1_000.0 {
                             tbp_watts = Some(w);
                             break;
+                        } else if uw == 0 && zero_fallback.is_none() {
+                            zero_fallback = Some(0.0);
                         }
                     }
                 }
             }
+            if tbp_watts.is_none() {
+                tbp_watts = zero_fallback;
+            }
         }
         if t_mem_c.is_none() {
-            for idx in 1..=8 {
-                let label_path = hwmon.join(format!("temp{idx}_label"));
-                let Ok(label) = fs::read_to_string(&label_path) else { continue };
-                if label.trim().eq_ignore_ascii_case("mem") {
-                    if let Ok(raw) = fs::read_to_string(hwmon.join(format!("temp{idx}_input"))) {
+            for &(label_file, input_file) in &HWMON_TEMP_FILES {
+                path.push(label_file);
+                let label_res = fs::read_to_string(&path);
+                path.pop();
+                let Ok(label) = label_res else { continue };
+                let trimmed = label.trim();
+                if trimmed.eq_ignore_ascii_case("mem") || trimmed.eq_ignore_ascii_case("memory") {
+                    path.push(input_file);
+                    let raw_res = fs::read_to_string(&path);
+                    path.pop();
+                    if let Ok(raw) = raw_res {
                         if let Ok(mc) = raw.trim().parse::<i64>() {
                             let c = (mc as f64 / 1_000.0) as f32;
                             if c.is_finite() && c > 0.0 && c <= 150.0 {
@@ -361,9 +395,13 @@ fn read_sysfs_mib(path: &Path) -> Option<u32> {
 /// Non-blocking Linux sysfs telemetry poll targeting exclusively the discrete RX 7800 XT (`0x747e`).
 pub fn read_linux_sysfs_telemetry(sys_root: &Path) -> Option<TelemetrySnapshot> {
     let card = find_rx7800xt_drm_card(sys_root)?;
-    let dev = card.join("device");
-    let used_mib = read_sysfs_mib(&dev.join("mem_info_vram_used")).unwrap_or(0);
-    let total_mib = read_sysfs_mib(&dev.join("mem_info_vram_total")).unwrap_or(16_384);
+    let mut dev = card.join("device");
+    dev.push("mem_info_vram_used");
+    let used_mib = read_sysfs_mib(&dev).unwrap_or(0);
+    dev.pop();
+    dev.push("mem_info_vram_total");
+    let total_mib = read_sysfs_mib(&dev).unwrap_or(16_384);
+    dev.pop();
     let (tbp_watts, t_mem_c) = read_hwmon_power_and_mem_temp(&dev);
     let health = HealthSnapshot {
         vram_used_mib: used_mib,
@@ -531,6 +569,37 @@ mod tests {
         assert_eq!(snap.dxgi_budget_mib, 16_384);
         assert_eq!(snap.tbp_watts, Some(195.0));
         assert_eq!(snap.t_mem_c, Some(80.0));
+        assert_eq!(snap.ladder_state, HealthLevel::Green);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn linux_sysfs_falls_back_from_zero_power_average_to_power_input() {
+        let root = std::env::temp_dir().join(format!("strata-ht-pwr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dgpu = root.join("class/drm/card1/device");
+        let hwmon = dgpu.join("hwmon/hwmon1");
+        fs::create_dir_all(&hwmon).unwrap();
+        fs::write(dgpu.join("vendor"), "0x1002
+").unwrap();
+        fs::write(dgpu.join("device"), "0x747e
+").unwrap();
+        fs::write(hwmon.join("power1_average"), "0
+").unwrap();
+        fs::write(hwmon.join("power1_input"), "182500000
+").unwrap();
+        fs::write(hwmon.join("temp1_label"), "junction
+").unwrap();
+        fs::write(hwmon.join("temp1_input"), "95000
+").unwrap();
+        fs::write(hwmon.join("temp2_label"), "memory
+").unwrap();
+        fs::write(hwmon.join("temp2_input"), "78000
+").unwrap();
+
+        let snap = read_linux_sysfs_telemetry(&root).expect("rx7800xt power fallback snapshot");
+        assert_eq!(snap.tbp_watts, Some(182.5));
+        assert_eq!(snap.t_mem_c, Some(78.0));
         assert_eq!(snap.ladder_state, HealthLevel::Green);
         let _ = fs::remove_dir_all(&root);
     }

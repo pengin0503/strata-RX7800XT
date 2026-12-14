@@ -86,7 +86,9 @@ function aggregate(readings,key,mode='sum') {
   return mode==='max'?Math.max(...values):values.reduce((n,v)=>n+v,0)/(mode==='mean'?values.length:1);
 }
 
+let tickHardwareCache = null;
 function hardwareSnapshot() {
+  if (tickHardwareCache) return tickHardwareCache;
   const demo=process.env.STRATA_REAL_ENGINE!=='1',hw=state.hardware;
   const devices=cachedHardware()?.gpus??hwCache?.gpus??[];
   const deviceById=new Map(devices.map(g=>[g.id??`${g.vendor}:${g.index}`,g]));
@@ -186,7 +188,7 @@ function tick() {
      (on some PCs the storage queries stall the whole system); it ends a couple of minutes after the Monitor was last seen. */
   if(Date.now()>drivesUntil+120000)stopTemperatures();
   if(!allowWindowsPoll&&Date.now()>Math.max(watchedUntil,windowsActiveUntil)+120000){stopSystemTelemetry();stopWindowsGpu();}
-  addEnergy(meteredPowerW(reportedPowerW(hardwareSnapshot().gpus)),Date.now());   /* the engine's own reading counts where the host has none (#3727) */
+  /* Energy accounting runs once per tick after measuredHardware is computed below. */
   const hw = state.hardware;
   const busy = state.phase === 'generating' || state.phase === 'reading' || state.phase === 'thinking';
 
@@ -239,26 +241,34 @@ function tick() {
   const demo = process.env.STRATA_REAL_ENGINE !== '1';
   const outNow = state.phase === 'generating' ? state.target.outputTps : 0;
   const promptNow = state.phase === 'reading' ? state.target.promptTps : 0;
-  const measuredHardware=hardwareSnapshot();
-  state.telemetry.thermals = demo ? 'demo' : measuredHardware.gpuTempC !== null ? 'sensor' : 'none';
-  state.telemetry.memory = demo ? 'demo' : measuredHardware.vramUsedGb !== null ? 'sensor' : state.variantId ? 'estimated' : 'none';
+  tickHardwareCache = null;
+  try {
+    const measuredHardware = hardwareSnapshot();
+    tickHardwareCache = measuredHardware;
+    addEnergy(meteredPowerW(reportedPowerW(hardwareSnapshot().gpus)), now);   /* the engine's own reading counts where the host has none (#3727) */
+    measuredHardware.energyWh = round(energyWh(), 3);
+    state.telemetry.thermals = demo ? 'demo' : measuredHardware.gpuTempC !== null ? 'sensor' : 'none';
+    state.telemetry.memory = demo ? 'demo' : measuredHardware.vramUsedGb !== null ? 'sensor' : state.variantId ? 'estimated' : 'none';
 
-  state.history = [
-    ...state.history.slice(-(HISTORY - 1)),
-    {
-      t: Date.now(),
-      outputTps: round(outNow * (demo ? 0.9 + Math.random() * 0.2 : 1), 1),
-      promptTps: round(promptNow * (demo ? 0.9 + Math.random() * 0.2 : 1), 0),
-      ...measuredHardware,
-    },
-  ];
+    state.history = [
+      ...state.history.slice(-(HISTORY - 1)),
+      {
+        t: now,
+        outputTps: round(outNow * (demo ? 0.9 + Math.random() * 0.2 : 1), 1),
+        promptTps: round(promptNow * (demo ? 0.9 + Math.random() * 0.2 : 1), 0),
+        ...measuredHardware,
+      },
+    ];
 
-  if (!engine.running) state.queue.running = busy ? 1 : 0;
-  state.context.pct = clamp((state.context.usedTokens / Math.max(state.context.maxTokens, 1)) * 100, 0, 100);
-  if (!hubRef || hubRef.size > 0) hubRef?.send('monitor', snapshot());
+    if (!engine.running) state.queue.running = busy ? 1 : 0;
+    state.context.pct = clamp((state.context.usedTokens / Math.max(state.context.maxTokens, 1)) * 100, 0, 100);
+    if (!hubRef || hubRef.size > 0) hubRef?.send('monitor', snapshot(measuredHardware));
+  } finally {
+    tickHardwareCache = null;
+  }
 }
 
-export function snapshot() {
+export function snapshot(precomputedHardware) {
   const last = state.history.at(-1);
   const engine = supervisor.status() ?? {};
   const engineMetrics = engine.metrics ?? {};
@@ -278,7 +288,7 @@ export function snapshot() {
     queue: { ...state.queue },
     context: { ...state.context, parts: { ...state.contextParts } },
     expertCache: { ...state.expertCache },
-    hardware: hardwareSnapshot(),
+    hardware: precomputedHardware ?? hardwareSnapshot(),
     requests: servingState().requests,
     conversationCache: { source: 'unavailable' },
     history: state.history,

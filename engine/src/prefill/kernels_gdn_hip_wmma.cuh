@@ -170,7 +170,7 @@ __device__ __forceinline__ typename GwTraits<BF16>::vec16_t gw_ld(const typename
 }
 __device__ __forceinline__ void gw_lds_wait() {
 #if defined(STRATA_GDN_WMMA)
-    ::strata::core::hip_lds_wait_lgkm0();
+    ::strata::core::hip_lds_wait();
 #else
     __threadfence_block();
 #endif
@@ -181,12 +181,11 @@ __device__ __forceinline__ void gw_lds_barrier() {
     STRATA_HIP_LDS_BARRIER();
 }
 // Pure RDNA3 Wave32 DPP inclusive 16-lane prefix sum (row_shr:1/2/4/8, bound_ctrl=true zeroes OOB lanes 0..d-1).
-__device__ __forceinline__ float gw_incl_scan16(float g, int l) {
-    (void) l;
-    g += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(g), 0x111, 0xF, 0xF, true));
-    g += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(g), 0x112, 0xF, 0xF, true));
-    g += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(g), 0x114, 0xF, 0xF, true));
-    g += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(g), 0x118, 0xF, 0xF, true));
+__device__ __forceinline__ float gw_incl_scan16(float g) {
+    g += __int_as_float(__builtin_amdgcn_update_dpp(0), 0x111, 0xF, 0xF, true));
+    g += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(g), 0x112, 0xF, 0xF, true));
+    g += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(g), 0x114, 0xF, 0xF, true));
+    g += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(g), 0x118, 0xF, 0xF, true));
     return g;
 }
 
@@ -199,7 +198,7 @@ __global__ void __launch_bounds__(32 * GW_VPK, 2) gdn_wmma_prep_kernel(const flo
     using Traits = GwTraits<BF16>;
     using ElemT = typename Traits::elem_t;
     using Vec16 = typename Traits::vec16_t;
-    __shared__ float sa[GW_VPK][GW_CK * GW_SA_LD], sg[GW_VPK][GW_CK], sb[GW_VPK][GW_CK];
+    __shared__ __align__(16) float sa[GW_VPK][GW_CK * GW_SA_LD], sg[GW_VPK][GW_CK], sb[GW_VPK][GW_CK];
     int ch = blockIdx.y, qh = blockIdx.x;
     if constexpr (Swizzle) {
         rdna3_swizzle_tile_id<8>(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, ch, qh);
@@ -257,7 +256,7 @@ __global__ void __launch_bounds__(32 * GW_VPK, 2) gdn_wmma_prep_kernel(const flo
     if (l < GW_CK) {
         const bool ok = t0 + l < T;
         float g = ok ? gate[(t0 + l) * HV + vh] : 0.0f;
-        g = gw_incl_scan16(g, l);
+        g = gw_incl_scan16(g);
         sg[w][l] = g;
         sb[w][l] = ok ? beta[(t0 + l) * HV + vh] : 0.0f;
     }
@@ -339,7 +338,7 @@ __device__ __forceinline__ unsigned gw_touch(const float* __restrict__ h, const 
     return __float_as_uint(p[32 * (part & 3)]);
 }
 
-template<bool H16 = false, bool BF16 = false, bool Swizzle = false>
+template<bool H16 = false, bool BF16 = false>
 __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __restrict__ state, const float* __restrict__ h,
                                                                    const _Float16* __restrict__ h16,
                                                                    const float* __restrict__ gate, const float* __restrict__ beta,
@@ -353,7 +352,7 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
     __shared__ __attribute__((aligned(16))) ElemT sk[GW_CK * GW_KP], sq[GW_CK * GW_KP], skt[S * GW_SKT_LD],
         stp[2 * GW_CK * GW_CK];
     __shared__ __attribute__((aligned(16))) float sv[GW_CK * S], so[GW_CK * S], sn[GW_CK * GW_NW];
-    __shared__ float sg[GW_CK], sb[GW_CK], sgam[S];
+    __shared__ __align__(16) float sg[GW_CK], sb[GW_CK], sgam[S];
     static_assert(sizeof(sk) + sizeof(sq) + sizeof(skt) + sizeof(stp) + sizeof(sv) + sizeof(so) + sizeof(sn) +
                       sizeof(sg) + sizeof(sb) + sizeof(sgam) <= 65536u,
                   "gdn_wmma_scan_kernel LDS exceeds gfx1101 64 KiB/CU");
@@ -399,7 +398,7 @@ __global__ void __launch_bounds__(GW_NW * 32, 1) gdn_wmma_scan_kernel(float* __r
             if (threadIdx.x < GW_CK) {
                 const bool ok = t0 + l < T;
                 float g = ok ? cur.g : 0.0f;
-                g = gw_incl_scan16(g, l);
+                g = gw_incl_scan16(g);
                 sg[l] = g;
                 sb[l] = ok ? cur.b : 0.0f;
             }
@@ -485,7 +484,7 @@ __global__ void __launch_bounds__(128, 2) gdn_wmma_scan_split_kernel(float* __re
         stp[2 * GW_CK * GW_CK];
     constexpr int GW_SV_SPLIT_LD = 80;
     __shared__ __attribute__((aligned(16))) float sv[GW_CK * GW_SV_SPLIT_LD];
-    __shared__ float sg[GW_CK], sb[GW_CK];
+    __shared__ __align__(16) float sg[GW_CK], sb[GW_CK];
     static_assert(2 * (sizeof(sk) + sizeof(sq) + sizeof(skt) + sizeof(stp) + sizeof(sv) + sizeof(sg) + sizeof(sb)) <= 65536u,
                   "gdn_wmma_scan_split_kernel must fit 2 WG/CU in gfx1101 64 KiB LDS");
     const ElemT *st_ = stp, *sp_ = stp + GW_CK * GW_CK;
@@ -560,7 +559,7 @@ __global__ void __launch_bounds__(128, 2) gdn_wmma_scan_split_kernel(float* __re
         if (threadIdx.x < GW_CK) {
             const bool ok = t0 + l < T;
             float g = ok ? gate[(t0 + l) * HV + vh] : 0.0f;
-            g = gw_incl_scan16(g, l);
+            g = gw_incl_scan16(g);
             sg[l] = g;
             sb[l] = ok ? beta[(t0 + l) * HV + vh] : 0.0f;
         }
@@ -686,13 +685,11 @@ void gdn_launch_gfx11_wmma(float* state, const float* h, const _Float16* h16, co
     ElemT* tp = reinterpret_cast<ElemT*>(y);
     if (swizzle) {
         gdn_wmma_prep_kernel<H16, BF16, true><<<dim3(HK, (unsigned) nch), 32 * GW_VPK, 0, s>>>(h, h16, gate, beta, tp, T);
-        gdn_wmma_scan_kernel<H16, BF16, true><<<HV, GW_NW * 32, 0, s>>>(state, h, h16, gate, beta, z, gamma,
-                                                                        reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
     } else {
         gdn_wmma_prep_kernel<H16, BF16, false><<<dim3(HK, (unsigned) nch), 32 * GW_VPK, 0, s>>>(h, h16, gate, beta, tp, T);
-        gdn_wmma_scan_kernel<H16, BF16, false><<<HV, GW_NW * 32, 0, s>>>(state, h, h16, gate, beta, z, gamma,
-                                                                         reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
     }
+    gdn_wmma_scan_kernel<H16, BF16><<<HV, GW_NW * 32, 0, s>>>(state, h, h16, gate, beta, z, gamma,
+                                                              reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
 }
 #include "gdn_wmma12.inc"
 // Lock-free per-device cache for gfx11/gfx12 WMMA capability.
@@ -794,15 +791,17 @@ __global__ void __launch_bounds__(S, 4) gdn_out_norm_kernel(const float* __restr
                                                          float eps, float* __restrict__ y, uint16_t* __restrict__ y16,
                                                          int64_t ld16) {
     static_assert(S == 128, "gdn_out_norm_kernel assumes S == 128 (4 warps/waves of 32)");
-    __shared__ float wsum[4];
+    __shared__ __align__(16) float wsum[4];
     const int64_t t = blockIdx.x;
     const int head = blockIdx.y, col = threadIdx.x;
     const size_t at = (size_t) t * HV * S + (size_t) head * S + col;
     const float oc = y[at];
+    const float g_col = gamma[col];
+    const float z_at = z[at];
     float sp = warp_sum(oc * oc);
     if ((col & 31) == 0) wsum[col >> 5] = sp;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
-    const float v = oc * rsqrtf(ss * (1.0f / (float) S) + eps) * gamma[col] * sigm(z[at]);
+    const float v = oc * rsqrtf(ss * (1.0f / (float) S) + eps) * g_col * sigm(z_at);
     y16[(size_t) t * ld16 + (size_t) head * S + col] = hf(v);
 }

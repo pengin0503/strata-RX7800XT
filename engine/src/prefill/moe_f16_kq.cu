@@ -102,7 +102,7 @@ __global__ void __launch_bounds__(THREADS) gate_up_kernel(const Batch b, const N
     static_assert(GU_EPI_BYTES <= STAGE_BYTES, "the epilogue fits the stage");
     static_assert((size_t) STAGE_BYTES + sizeof(int) * (size_t) BN <= kGfx1101MaxLdsBytes, "gfx1101 LDS <= 64 KB/CU");
     __shared__ __attribute__((aligned(16))) uint8_t lds[STAGE_BYTES];
-    __shared__ int srow[BN];
+    __shared__ __align__(16) int srow[BN];
     auto* s_codes = reinterpret_cast<uint4*>(lds);
     auto* s_high = reinterpret_cast<uint32_t*>(lds + CODE_BYTES);
     auto* s_scale = reinterpret_cast<uint32_t*>(lds + CODE_BYTES + HIGH_BYTES);
@@ -240,7 +240,7 @@ __global__ void __launch_bounds__(THREADS) down_kernel(const Batch b, const Nati
     static_assert(D_EPI_BYTES <= STAGE_BYTES, "the epilogue fits the stage");
     static_assert((size_t) STAGE_BYTES + sizeof(int) * (size_t) BN <= kGfx1101MaxLdsBytes, "gfx1101 LDS <= 64 KB/CU");
     __shared__ __attribute__((aligned(16))) uint8_t lds[STAGE_BYTES];
-    __shared__ int srow[BN];
+    __shared__ __align__(16) int srow[BN];
     auto* s_codes = reinterpret_cast<uint4*>(lds);
     auto* s_high = reinterpret_cast<uint32_t*>(lds + CODE_BYTES);
     auto* s_scale = reinterpret_cast<uint32_t*>(lds + CODE_BYTES + HIGH_BYTES);

@@ -38,14 +38,44 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "hip_unsloth_dp4a requires RDNA3 Wa
 
 __device__ __forceinline__ float hip_wsum8(float v) {
 #if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32))
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xF, 0xF, true));
     return v;
 #else
 #pragma unroll
     for (int o = 4; o > 0; o >>= 1) v += __shfl_xor(v, o, 8);
     return v;
+#endif
+}
+
+// Non-temporal (MALL-bypassing) streaming weight load helpers for RDNA3/gfx1101.
+// Streaming weight matrices bypass L1/L2/MALL while activations (X/sh), KV, and block scales stay cached.
+template <typename T>
+__device__ __forceinline__ T hip_nt_ld(const T* p) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__HIP_PLATFORM_AMD__)
+    return __builtin_nontemporal_load(p);
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ int hip_nt_ld_b4(const void* ptr, int i32) {
+    return hip_nt_ld(static_cast<const int*>(ptr) + i32);
+}
+
+__device__ __forceinline__ int hip_nt_ld_b2(const void* ptr, int i32) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__HIP_PLATFORM_AMD__)
+    const uint16_t* p16 = static_cast<const uint16_t*>(ptr) + 2 * i32;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(p16);
+    if ((addr & 3u) == 0u) {
+        return static_cast<int>(__builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(addr)));
+    }
+    const uint32_t lo = __builtin_nontemporal_load(p16);
+    const uint32_t hi = __builtin_nontemporal_load(p16 + 1);
+    return static_cast<int>(lo | (hi << 16));
+#else
+    return hip_ld_b2(ptr, i32);
 #endif
 }
 
@@ -129,7 +159,7 @@ struct HipSplit<12> : HipSplitK45Base {
         const auto* b = reinterpret_cast<const block_q4_K*>(row) + kbx;
         const int bq8_off = (iqs >> 2) & ~1;
         const int* q4 = reinterpret_cast<const int*>(b->qs + 16 * bq8_off + 4 * ((iqs >> 1) & 3));
-        const int raw0 = q4[0], raw1 = q4[4];
+        const int raw0 = hip_nt_ld(q4 + 0), raw1 = hip_nt_ld(q4 + 4);
         W r;
         r.v0[0] = (raw0 >> 0) & 0x0F0F0F0F;
         r.v1[0] = (raw1 >> 0) & 0x0F0F0F0F;
@@ -149,8 +179,8 @@ struct HipSplit<13> : HipSplitK45Base {
         const int qsub = (iqs >> 1) & 3;
         const int* ql = reinterpret_cast<const int*>(b->qs + 16 * bq8_off + 4 * qsub);
         const int* qh = reinterpret_cast<const int*>(b->qh + 4 * qsub);
-        const int vl0 = ql[0], vl1 = ql[4];
-        const int vh0 = qh[0] >> bq8_off, vh1 = qh[4] >> bq8_off;
+        const int vl0 = hip_nt_ld(ql + 0), vl1 = hip_nt_ld(ql + 4);
+        const int vh0 = hip_nt_ld(qh + 0) >> bq8_off, vh1 = hip_nt_ld(qh + 4) >> bq8_off;
         W r;
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
@@ -176,8 +206,8 @@ struct HipSplit<14> {
         const auto* b = reinterpret_cast<const block_q6_K*>(row) + kbx;
         const int scale_off = 8 * (iqs >> 4) + ((iqs & 15) >> 2);
         const int vh_shift = 2 * ((iqs & 15) >> 3);
-        const uint32_t vl = static_cast<uint32_t>(hip_ld_b2(b->ql, iqs));
-        const uint32_t vh = static_cast<uint32_t>(hip_ld_b2(b->qh, 8 * (iqs >> 4) + (iqs & 7))) >> vh_shift;
+        const uint32_t vl = static_cast<uint32_t>(hip_nt_ld_b2(b->ql, iqs));
+        const uint32_t vh = static_cast<uint32_t>(hip_nt_ld_b2(b->qh, 8 * (iqs >> 4) + (iqs & 7))) >> vh_shift;
         W r;
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
@@ -215,8 +245,8 @@ struct HipSplit<8> {
     __device__ static __forceinline__ W load(const uint8_t* row, int kbx, int iqs, const uint32_t*) {
         const auto* b = reinterpret_cast<const block_q8_0*>(row) + kbx;
         W r;
-        r.q[0] = hip_ld_b2(b->qs, iqs + 0);
-        r.q[1] = hip_ld_b2(b->qs, iqs + 1);
+        r.q[0] = hip_nt_ld_b2(b->qs, iqs + 0);
+        r.q[1] = hip_nt_ld_b2(b->qs, iqs + 1);
         r.d = __half2float(b->d);
         return r;
     }
@@ -241,7 +271,7 @@ struct HipSplit<23> {
         W r;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            r.v[j] = hip_iq4_lut16(static_cast<uint32_t>(hip_ld_b4(b->qs, iqs + j)));
+            r.v[j] = hip_iq4_lut16(static_cast<uint32_t>(hip_nt_ld_b4(b->qs, iqs + j)));
         }
         const int ls = ((b->scales_l[iqs >> 3] >> (iqs & 0x04)) & 0x0F) |
                        (((b->scales_h >> (iqs >> 1)) & 0x03) << 4);
@@ -272,9 +302,9 @@ struct HipSplit<18> {
     };
     __device__ static __forceinline__ W load(const uint8_t* row, int kbx, int iqs, const uint32_t* sgrid) {
         const auto* b = reinterpret_cast<const block_iq3_xxs*>(row) + kbx;
-        const int2 q3p = make_int2(hip_ld_b2(b->qs, iqs), hip_ld_b2(b->qs, iqs + 1));
+        const int2 q3p = make_int2(hip_nt_ld_b2(b->qs, iqs), hip_nt_ld_b2(b->qs, iqs + 1));
         const auto* q3 = reinterpret_cast<const uint8_t*>(&q3p);
-        const uint32_t aux32 = static_cast<uint32_t>(hip_ld_b2(b->qs, 16 + (iqs >> 1)));
+        const uint32_t aux32 = static_cast<uint32_t>(hip_nt_ld_b2(b->qs, 16 + (iqs >> 1)));
         W r;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
@@ -318,8 +348,8 @@ struct HipSplit<40> {
             const int iqs0 = iqs + 2 * i;
             const int iqs1 = iqs0 + 1;
             const int is = iqs0 >> 1;
-            r.v0[i] = hip_fp4_lut16(static_cast<uint32_t>(hip_ld_b4(b->qs, iqs0)));
-            r.v1[i] = hip_fp4_lut16(static_cast<uint32_t>(hip_ld_b4(b->qs, iqs1)));
+            r.v0[i] = hip_fp4_lut16(static_cast<uint32_t>(hip_nt_ld_b4(b->qs, iqs0)));
+            r.v1[i] = hip_fp4_lut16(static_cast<uint32_t>(hip_nt_ld_b4(b->qs, iqs1)));
             r.sc[i] = hip_ue4m3_to_f32_half(b->d[is]);
         }
         return r;
@@ -350,7 +380,7 @@ __global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) hip_dp4a_mmvq_
     const block_q8_1* __restrict__ X, float* __restrict__ Y,
     int n_in, int n_out, float global_scale) {
     using S = HipSplit<TY>;
-    __shared__ uint32_t sgrid[S::has_grid ? 256 : 1];
+    __shared__ __align__(16) uint32_t sgrid[S::has_grid ? 256 : 1];
     if constexpr (S::has_grid) {
         sgrid[threadIdx.x] = iq3xxs_grid[threadIdx.x];
         hip_lds_barrier();
@@ -398,7 +428,7 @@ __global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, 2) hip_dp4a_mmvq_r2_kernel(
     const block_q8_1* __restrict__ X, float* __restrict__ Y,
     int n_in, int n_out, float global_scale) {
     using S = HipSplit<TY>;
-    __shared__ uint32_t sgrid[S::has_grid ? 256 : 1];
+    __shared__ __align__(16) uint32_t sgrid[S::has_grid ? 256 : 1];
     if constexpr (S::has_grid) {
         sgrid[threadIdx.x] = iq3xxs_grid[threadIdx.x];
         hip_lds_barrier();
@@ -473,8 +503,11 @@ void launch_dp4a_mmvq_ty(const uint8_t* W, std::size_t rb, const block_q8_1* X, 
                          int n_in, int n_out, int ncols, float gscale, hipStream_t s) {
     const unsigned blocks = static_cast<unsigned>((n_out + 7) >> 3);
     const int xs = n_in >> 5;
-    const bool use_dsy = (TY == 12 || TY == 13) && dp4a_k_dsy_on();
-    const bool allow_r2 = (n_out <= 4096) && dp4a_r2_on();
+    bool use_dsy = false;
+    if constexpr (TY == 12 || TY == 13) {
+        use_dsy = dp4a_k_dsy_on();
+    }
+    const bool allow_r2 = (n_out <= 4096) && ((ncols & 7) == 1) && dp4a_r2_on();
     for (int c0 = 0; c0 < ncols; c0 += 8) {
         const int nc = (ncols - c0) < 8 ? (ncols - c0) : 8;
         const block_q8_1* xc = X + static_cast<std::size_t>(c0) * xs;
@@ -516,9 +549,9 @@ __global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, 2) hip_exp8_gu_fused_kernel(
     HipExpertLayout L,
     block_q8_1* __restrict__ hq) {
     using S = HipSplit<TG>;
-    __shared__ uint32_t sgrid[S::has_grid ? 256 : 1];
-    __shared__ float res[kLdsNt][RES_STRIDE];
-    extern __shared__ int sx_raw[];
+    __shared__ __align__(16) uint32_t sgrid[S::has_grid ? 256 : 1];
+    __shared__ __align__(16) float res[kLdsNt][RES_STRIDE];
+    extern __shared__ __align__(16) int sx_raw[];
 
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -626,8 +659,8 @@ __global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, 2) hip_down_lds_kernel(
     HipExpertLayout L,
     float* __restrict__ out) {
     using S = HipSplit<TD>;
-    __shared__ uint32_t sgrid[S::has_grid ? 256 : 1];
-    extern __shared__ int sh_raw[];
+    __shared__ __align__(16) uint32_t sgrid[S::has_grid ? 256 : 1];
+    extern __shared__ __align__(16) int sh_raw[];
 
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -788,10 +821,11 @@ bool hip_unsloth_exp8_gu_fused(const HipExpertLayout& L, const unsigned long lon
     const std::size_t sh = static_cast<std::size_t>(kLdsNt) * static_cast<std::size_t>(L.n_embd / 32) * sizeof(block_q8_1);
     // Keep total LDS (dynamic + static res + optional sgrid) within 64 KiB RDNA limit.
     // STRATA_DP4A_LDS_PAD=1 (Wave 10 opt-in, default OFF): pad res[kLdsNt][64] -> [68] to eliminate RDNA3 LDS bank conflicts.
+    if (sh + kLdsNt * 64u * sizeof(float) + 1024u > 65536u) return false;
     const char* lds_pad_env = std::getenv("STRATA_DP4A_LDS_PAD");
     const bool lds_pad = lds_pad_env != nullptr && lds_pad_env[0] == '1';
     const std::size_t res_stride = lds_pad ? 68u : 64u;
-    if (sh + kLdsNt * res_stride * sizeof(float) + 1024u > 65536u) return false;
+    if (lds_pad && sh + kLdsNt * res_stride * sizeof(float) + 1024u > 65536u) return false;
 
     hipStream_t s = static_cast<hipStream_t>(stream);
     const auto* xq = static_cast<const block_q8_1*>(x_q8_1);

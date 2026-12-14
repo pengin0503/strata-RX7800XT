@@ -3,6 +3,7 @@
 // See include/strata/kernels/gdn.hpp for the state layout (S, h_v, S) and for why the recurrence needs no
 // barrier at all: every line of it touches only one (j, h) column, so one thread owns a column end to end.
 #include "strata/kernels/gdn.hpp"
+#include "strata/core/hip_wave32_primitives.cuh"
 
 #include <cuda_runtime.h>
 
@@ -37,8 +38,8 @@ __device__ __forceinline__ double shfl_xor_f64(double v) {
         halves[0] = __builtin_amdgcn_permlanex16(halves[0], halves[0], 0x76543210u, 0xfedcba98u, false, false);
         halves[1] = __builtin_amdgcn_permlanex16(halves[1], halves[1], 0x76543210u, 0xfedcba98u, false, false);
     } else {
-        halves[0] = __builtin_amdgcn_mov_dpp(halves[0], 0x160 | O, 0xF, 0xF, false);
-        halves[1] = __builtin_amdgcn_mov_dpp(halves[1], 0x160 | O, 0xF, 0xF, false);
+        halves[0] = __builtin_amdgcn_update_dpp(halves[0], halves[0], 0x160 | O, 0xF, 0xF, false);
+        halves[1] = __builtin_amdgcn_update_dpp(halves[1], halves[1], 0x160 | O, 0xF, 0xF, false);
     }
     double out;
     __builtin_memcpy(&out, halves, sizeof(double));
@@ -90,7 +91,11 @@ __global__ void __launch_bounds__(JTHREADS, 8) gdn_step_kernel(float* __restrict
             qs[i] = q_src[i];
         }
     }
+#if defined(__HIPCC__) && (JTHREADS <= 32)
+    ::strata::core::hip_lds_wait();
+#else
     __syncthreads();
+#endif
     if (j >= S) return;
 
     // Uniform per-head scalars loaded via RDNA3 scalar path (zero LDS traffic).
@@ -118,10 +123,10 @@ __global__ void __launch_bounds__(JTHREADS, 8) gdn_step_kernel(float* __restrict
     }
     o[static_cast<size_t>(h) * S + j] = dot;
 #else
-    __shared__ float ks[MAX_H][128];
-    __shared__ float qs[MAX_H][128];
-    __shared__ float dec_s[MAX_H];
-    __shared__ float beta_s[MAX_H];
+    __shared__ __align__(16) float ks[MAX_H][128];
+    __shared__ __align__(16) float qs[MAX_H][128];
+    __shared__ __align__(16) float dec_s[MAX_H];
+    __shared__ __align__(16) float beta_s[MAX_H];
 
     const int h0 = blockIdx.y * MAX_H;
     const int nh = min(MAX_H, h_v - h0);
@@ -140,7 +145,11 @@ __global__ void __launch_bounds__(JTHREADS, 8) gdn_step_kernel(float* __restrict
             beta_s[hi] = beta[h];
         }
     }
+#if defined(__HIPCC__) && (JTHREADS <= 32)
+    ::strata::core::hip_lds_wait();
+#else
     __syncthreads();
+#endif
     if (j >= S) return;
 
     for (int hi = 0; hi < nh; ++hi) {

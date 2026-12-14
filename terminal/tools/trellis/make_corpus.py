@@ -126,7 +126,7 @@ def build(tok, split: str, n: int, seg: int, rnd: random.Random, seed: int, code
     for p in code_files(code_dirs, {".py", ".cpp", ".h", ".hpp", ".c", ".cu", ".js", ".sh", ".cmake", ".rs", ".go"}):
         try:
             pool += windows(tok, p.read_text(encoding="utf-8", errors="ignore")[:60000], seg)[:2]
-        except Exception:
+        except (OSError, ValueError):
             pass
     rnd.shuffle(pool)
     segs += [{"name": "code_%03d" % i, "ids": w} for i, w in enumerate(pool[:int(n * quota["code"])])]

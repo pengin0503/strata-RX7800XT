@@ -47,9 +47,9 @@ mix_pf_router_hist_scan_kernel(
     int M_slots,
     int E,
     int moe_tile) {
-    __shared__ int32_t s_cnt[256];
-    __shared__ int32_t s_off[256];
-    __shared__ int32_t s_toff[256];
+    __shared__ __align__(16) int32_t s_cnt[256];
+    __shared__ __align__(16) int32_t s_off[256];
+    __shared__ __align__(16) int32_t s_toff[256];
 
     const int tid = static_cast<int>(threadIdx.x);
     s_cnt[tid] = 0;

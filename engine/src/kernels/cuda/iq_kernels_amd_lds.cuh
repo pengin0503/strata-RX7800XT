@@ -91,14 +91,14 @@ __global__ void STRATA_AMD_EXP_BOUNDS native_gu_amd_kernel(const unsigned long l
         (is_up ? up : gate)[(size_t) e * L.n_ff + (is_up ? row - (int) L.n_ff : row)] = v;
     };
     if constexpr (MODE == 1) {
-        __shared__ float s_w64[4][2];
+        __shared__ __align__(16) float s_w64[4][2];
         const int lane = threadIdx.x & 63, rslot = threadIdx.x >> 6, row = blockIdx.x * 4 + rslot;
         const bool valid = row < nrow;
         const uint8_t* wr = valid ? wrow(row) : nullptr;
         for (int e = e0; e < e1; ++e) {
             const float v = row_dot64<TG>(wr, xq + (size_t) ent_tok[e] * xb, nb, lane, s_w64, rslot, valid);
             if (valid && lane == 0) put(row, e, v);
-            iq_sync_lds();
+            if (e + 1 < e1) iq_sync_lds();
         }
     } else if constexpr (MODE == 4) {
         const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -142,14 +142,14 @@ __global__ void STRATA_AMD_EXP_BOUNDS native_down_amd_kernel(const unsigned long
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     const int nrow = (int) L.n_embd;
     if constexpr (MODE == 1) {
-        __shared__ float s_w64[4][2];
+        __shared__ __align__(16) float s_w64[4][2];
         const int lane = threadIdx.x & 63, rslot = threadIdx.x >> 6, r = blockIdx.x * 4 + rslot;
         const bool valid = r < nrow;
         const uint8_t* wr = valid ? (blob + L.down_off + (size_t) r * L.d_row) : nullptr;
         for (int e = e0; e < e1; ++e) {
             const float v = row_dot64<TD>(wr, hq + (size_t) e * hb, nb, lane, s_w64, rslot, valid);
             if (valid && lane == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = v;
-            iq_sync_lds();
+            if (e + 1 < e1) iq_sync_lds();
         }
     } else if constexpr (MODE == 4) {
         const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -411,7 +411,7 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS native_gu_lds_kernel(const unsigned lon
     using GT = typename GridOf<TG>::T;
     using F = Fmt<TG>;
     STRATA_SHARED_ALIGN16(GT, sgrid, GridOf<TG>::N);
-    extern __shared__ int sx_raw[];   // LDS_NT tokens x xb blocks of q8_1 (36 bytes = 9 ints each)
+    extern __shared__ __align__(16) int sx_raw[];   // LDS_NT tokens x xb blocks of q8_1 (36 bytes = 9 ints each)
     const int g = blockIdx.y;
     if (g >= *n_groups) return;       // uniform over the block
     const int e0 = grp_start[g], e1 = grp_start[g + 1];

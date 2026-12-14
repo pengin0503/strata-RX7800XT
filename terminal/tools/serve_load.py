@@ -11,7 +11,7 @@ byte with `--compare DIR` (greedy answers of a request must not depend on who el
 
 Standard library only.  The prompts are fixed texts, so two runs of the tool send the same requests.
 """
-import argparse, json, os, statistics, sys, threading, time, urllib.request
+import argparse, json, os, statistics, sys, tempfile, threading, time, urllib.parse, urllib.request
 
 TOPICS = [
     "the history of lighthouses and how their lenses worked",
@@ -38,7 +38,11 @@ def one(url, key, model, i, words, max_tokens, res, extra, think, nonce=""):
         body["reasoning_effort"] = "none"
         body["chat_template_kwargs"] = {"enable_thinking": False}
     body.update(extra)
-    req = urllib.request.Request(url + "/v1/chat/completions", data=json.dumps(body).encode(),
+    endpoint = url + "/v1/chat/completions"
+    if urllib.parse.urlparse(endpoint).scheme not in ("http", "https"):
+        res[i] = {"first": None, "tokens": 0, "total": 0.0, "text": "", "err": f"ValueError('unsupported URL scheme: {url!r}')"}
+        return
+    req = urllib.request.Request(endpoint, data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json",
                                           **({"Authorization": "Bearer " + key} if key else {})})
     t0 = time.perf_counter()
@@ -120,27 +124,30 @@ def main():
             firsts = [r["first"] for r in res.values() if r["first"] is not None]
             tot = [r["total"] for r in res.values()]
             per = [r["tokens"] / max(r["total"] - (r["first"] or 0), 1e-6) for r in res.values()]
-            rows.append({"wall": wall, "toks": toks, "tps": toks / wall, "first": firsts, "lat": tot, "per": per, "err": errs})
+            tps = toks / wall if wall > 0 else 0.0
+            rows.append({"wall": wall, "toks": toks, "tps": tps, "first": firsts, "lat": tot, "per": per, "err": errs})
             if a.save:
                 d = os.path.join(a.save, f"c{c}", f"r{rd}")
                 os.makedirs(d, exist_ok=True)
                 for i, r in res.items():
-                    open(os.path.join(d, f"{i}.txt"), "w", encoding="utf-8").write(r["text"])
+                    with open(os.path.join(d, f"{i}.txt"), "w", encoding="utf-8") as fh:
+                        fh.write(r["text"])
             if a.compare:
                 for i, r in res.items():
                     p = os.path.join(a.compare, f"c{c}", f"r{rd}", f"{i}.txt")
                     if os.path.exists(p):
-                        ref = open(p, encoding="utf-8").read()
+                        with open(p, encoding="utf-8") as fh:
+                            ref = fh.read()
                         if ref != r["text"]:
                             n = next((k for k, (x, y) in enumerate(zip(ref, r["text"])) if x != y), min(len(ref), len(r["text"])))
                             print(f"  DIFF c={c} round={rd} req={i}: first difference at char {n}")
                             bad += 1
-            print(f"c={c} round={rd}: {toks} tokens in {wall:.1f}s = {toks / wall:.1f} tok/s total"
+            print(f"c={c} round={rd}: {toks} tokens in {wall:.1f}s = {tps:.1f} tok/s total"
                   + (f"  ERRORS {errs[:2]}" if errs else ""), flush=True)
         allf = [x for r in rows for x in r["first"]]
         alll = [x for r in rows for x in r["lat"]]
         allp = [x for r in rows for x in r["per"]]
-        s = {"clients": c, "total_tps": statistics.median(r["tps"] for r in rows),
+        s = {"clients": c, "total_tps": statistics.median([r["tps"] for r in rows]) if rows else float("nan"),
              "per_req_tps": statistics.median(allp) if allp else float("nan"),
              "first_p50": pct(allf, .5), "first_p95": pct(allf, .95),
              "lat_p50": pct(alll, .5), "lat_p95": pct(alll, .95), "errors": sum(len(r["err"]) for r in rows)}
@@ -150,7 +157,23 @@ def main():
         print(f"{s['clients']:>7}  {s['total_tps']:>11.1f}  {s['per_req_tps']:>13.1f}  "
               f"{s['first_p50']:>7.2f}/{s['first_p95']:<7.2f}  {s['lat_p50']:>8.2f}/{s['lat_p95']:<8.2f}  {s['errors']}")
     if a.json:
-        json.dump(out, open(a.json, "w"), indent=1)
+        out_dir = os.path.dirname(os.path.abspath(a.json)) or "."
+        os.makedirs(out_dir, exist_ok=True)
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=out_dir, prefix=f".{os.path.basename(a.json)}.", suffix=".tmp", delete=False) as fh:
+                tmp_path = fh.name
+                json.dump(out, fh, indent=1)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, a.json)
+        except BaseException:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            raise
     if a.compare:
         print("compare:", "ALL IDENTICAL" if not bad else f"{bad} DIFFERENT")
     return 1 if bad else 0

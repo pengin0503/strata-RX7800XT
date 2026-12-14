@@ -206,9 +206,9 @@ __device__ __forceinline__ void gu_epilogue(const v8f (&acc)[BN / 16], uint8_t* 
                     hv[k] = gt / (1.0f + __expf(-gt)) * up;
                     am = fmaxf(am, fabsf(hv[k]));
                 }
-                am = fmaxf(am, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(am), 0x161, 0xF, 0xF, false)));
-                am = fmaxf(am, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(am), 0x162, 0xF, 0xF, false)));
-                am = fmaxf(am, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(am), 0x164, 0xF, 0xF, false)));
+                am = fmaxf(am, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(am), __float_as_int(am), 0x161, 0xF, 0xF, false)));
+                am = fmaxf(am, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(am), __float_as_int(am), 0x162, 0xF, 0xF, false)));
+                am = fmaxf(am, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(am), __float_as_int(am), 0x164, 0xF, 0xF, false)));
                 const float inv = am > 0.0f ? 127.0f / am : 0.0f;
                 uint32_t wd = 0u;
                 int csum = 0;
@@ -218,9 +218,9 @@ __device__ __forceinline__ void gu_epilogue(const v8f (&acc)[BN / 16], uint8_t* 
                     csum += c;
                     wd |= (uint32_t) (uint8_t) (int8_t) c << (8 * k);
                 }
-                csum += __builtin_amdgcn_mov_dpp(csum, 0x161, 0xF, 0xF, false);
-                csum += __builtin_amdgcn_mov_dpp(csum, 0x162, 0xF, 0xF, false);
-                csum += __builtin_amdgcn_mov_dpp(csum, 0x164, 0xF, 0xF, false);
+                csum += __builtin_amdgcn_update_dpp(0, csum, 0x161, 0xF, 0xF, true);
+                csum += __builtin_amdgcn_update_dpp(0, csum, 0x162, 0xF, 0xF, true);
+                csum += __builtin_amdgcn_update_dpp(0, csum, 0x164, 0xF, 0xF, true);
                 uint8_t* o = out + (size_t) (row0 + r) * H_LD + (size_t) fb * AB;
                 reinterpret_cast<uint32_t*>(o + 32 * hh)[sub] = wd;
                 if (sub == 0) {
@@ -287,7 +287,7 @@ __device__ __forceinline__ void down_epilogue(const v8f (&acc)[BN / 16], uint8_t
             if constexpr (D16) {
                 const float v = fminf(fmaxf(tile[flat], -65504.0f), 65504.0f);
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
-                const float nx = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
+                const float nx = __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x161, 0xF, 0xF, false));
 #else
                 const float nx = __shfl_down(v, 1);
 #endif

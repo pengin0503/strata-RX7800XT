@@ -433,7 +433,7 @@ public:
         const PolicyStatus st = check_ready(req_topology);
         if (st != PolicyStatus::Ok) return st;
         t = std::clamp(t, 1, kMaxT);
-        const int acc = (std::max)(0, accepted);
+        const int acc = std::clamp(accepted, 0, t - 1);
         const int d_steps = draft_steps >= 0 ? draft_steps : (t - 1);
         if (std::isfinite(round_ms) && round_ms > 0.0) {
             add_cost(t, round_ms, d_steps);
@@ -962,6 +962,7 @@ public:
     static constexpr int kArms = 2;
     static constexpr int kDepthBuckets = 4;  // [0,2K) [2K,8K) [8K,32K) [32K,...)
     static constexpr int kMinTokens = 48;
+    static constexpr std::size_t kMaxCells = 1024u;
 
     explicit RequestDrafterBandit(bool enabled = false, double second_margin = 0.99,
                                   int min_tokens = kMinTokens) noexcept
@@ -992,7 +993,12 @@ public:
         if (!enabled_ || !second_avail || topology == VerifyTopology::TreeVerify) {
             return First;
         }
-        Cell& c = cells_[kind];
+        auto it = cells_.find(kind);
+        if (it == cells_.end()) {
+            if (cells_.size() >= kMaxCells) return prior_;
+            it = cells_.emplace(kind, Cell{}).first;
+        }
+        Cell& c = it->second;
         Bucket& b = c.b[static_cast<std::size_t>(depth_bucket(pos))];
         const Arm first_explore = prior_;
         const Arm second_explore = prior_ == First ? Second : First;
@@ -1016,7 +1022,12 @@ public:
             return;
         }
         const double speed = static_cast<double>(committed) / (decode_ms / 1000.0);
-        Cell& c = cells_[kind];
+        auto it = cells_.find(kind);
+        if (it == cells_.end()) {
+            if (cells_.size() >= kMaxCells) return;
+            it = cells_.emplace(kind, Cell{}).first;
+        }
+        Cell& c = it->second;
         ++c.reqs;
         Bucket& b = c.b[static_cast<std::size_t>(depth_bucket(pos))];
         double& cur = b.tps[arm];

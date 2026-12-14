@@ -56,7 +56,7 @@ struct Q5KTraits {
         r.vh[0] = load_int_aligned_nt<NT>(qh) >> r.bq8_offset;
         r.vh[1] = load_int_aligned_nt<NT>(qh + 4) >> r.bq8_offset;
         mmvq_k45_scale_min(bq5->scales, r.bq8_offset, r.aux);
-        r.dm = bq5->dm;
+        r.dm = load_half2_nt<NT>(&bq5->dm);
         return r;
     }
     __device__ static W load(const Block* __restrict__ bq5, int iqs) { return load_nt<false>(bq5, iqs); }
@@ -82,7 +82,7 @@ struct Q4KTraits {
         r.v[0] = load_int_aligned_nt<NT>(ql);
         r.v[1] = load_int_aligned_nt<NT>(ql + 4);
         mmvq_k45_scale_min(bq4->scales, r.bq8_offset, r.aux);
-        r.dm = bq4->dm;
+        r.dm = load_half2_nt<NT>(&bq4->dm);
         return r;
     }
     __device__ static W load(const Block* __restrict__ bq4, int iqs) { return load_nt<false>(bq4, iqs); }
@@ -171,7 +171,7 @@ struct Q6KTraits {
         r.vi1 = mmvq_sub32_bytes(((vl >> 4) & 0x0f0f0f0f) | (vh & 0x30303030));
         r.sc0 = w->scales[scale_offset];
         r.sc1 = w->scales[scale_offset + 4];
-        r.d = w->d;
+        r.d = load_half_nt<NT>(&w->d);
         return r;
     }
     __device__ static W load(const Block* __restrict__ w, int iqs) { return load_nt<false>(w, iqs); }
@@ -301,19 +301,17 @@ struct SmallTraits<Q80Block, 8> {
     template<bool NT = false>
     __device__ static W load_nt(const Block* __restrict__ w, int iqs) {
         W r;
-#pragma unroll
-        for (int i = 0; i < 2; ++i) r.v[i] = load_int_b2_nt<NT>(w->qs, iqs + i);
-        r.d0 = w->d;
+        const uint64_t v64 = load_u64_b2_nt<NT>(w->qs, iqs);
+        r.v[0] = static_cast<int>(static_cast<uint32_t>(v64));
+        r.v[1] = static_cast<int>(static_cast<uint32_t>(v64 >> 32));
+        r.d0 = load_half_nt<NT>(&w->d);
         return r;
     }
     __device__ static W load(const Block* __restrict__ w, int iqs) { return load_nt<false>(w, iqs); }
     __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
-        int sumi = 0;
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int u = reinterpret_cast<const int*>(x->qs)[iqs + i];
-            sumi = mmvq_dp4a(r.v[i], u, sumi);
-        }
+        const uint64_t u64 = load_u64_b2(x->qs, iqs);
+        int sumi = mmvq_dp4a(r.v[0], static_cast<int>(static_cast<uint32_t>(u64)), 0);
+        sumi = mmvq_dp4a(r.v[1], static_cast<int>(static_cast<uint32_t>(u64 >> 32)), sumi);
         const float d1 = __low2float(x->ds);
         return r.d0 * d1 * float(sumi);
     }
@@ -416,19 +414,25 @@ __device__ __forceinline__ void native_mmvq_multi_block(const typename F::Block*
     }
     for (; kbx < blocks_per_row; kbx += BPI) {
         const int kby = kbx * F::KBY;
+        typename F::W wv[ROWS];
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) {
             if (row0 + i < n_out) {
                 const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
-                const typename F::W wv = mmvq_trait_load<F, NT>(w + block, kqs);
+                wv[i] = mmvq_trait_load<F, NT>(w + block, kqs);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+            if (row0 + i < n_out) {
 #pragma unroll
                 for (int j = 0; j < NCOLS; ++j)
-                    tmp[j][i] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
+                    tmp[j][i] += F::apply(wv[i], x + std::size_t(j) * x_stride + kby, kqs);
             }
         }
     }
     if constexpr (NW > 1) {
-        __shared__ float partial[NW - 1][NCOLS][ROWS][WARP];
+        __shared__ __align__(16) float partial[NW - 1][NCOLS][ROWS][WARP];
         if (threadIdx.y > 0) {
 #pragma unroll
             for (int j = 0; j < NCOLS; ++j)
@@ -516,12 +520,17 @@ bool q8_0_rows1(int n_in, int n_out) {
         (void) n_in; (void) n_out;
         return false;
     } else {
+        const int c = dev_class();
+        if (c == 0 || c == 4) return false;
         if (const char* v = std::getenv("STRATA_NO_MMVQ_ROWS2"); v != nullptr && v[0] != '\0' && mmvq_env_disabled(v)) {
             return false;
         }
-        const int c = dev_class();
+#if defined(__HIPCC__)
+        return (c == 1 && n_in <= 4096 && n_out >= 4096);
+#else
         return (c == 1 && n_in <= 4096 && n_out >= 4096) || (c == 2 && n_out >= 2048) ||
                (c == 3 && mmvq_env_flag("STRATA_Q80_ROWS1", false));
+#endif
     }
 }
 
@@ -636,7 +645,7 @@ __global__ void b6_mmvq_rows_kernel(const typename F::Block* __restrict__ w, con
             }
         }
     }
-    __shared__ float partial[WARPS - 1][NCOLS][ROWS][WARP];
+    __shared__ __align__(16) float partial[WARPS - 1][NCOLS][ROWS][WARP];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int j = 0; j < NCOLS; ++j)
@@ -719,7 +728,7 @@ __global__ void q8_v70_kernel(const typename F::Block* __restrict__ w, const Q81
 #pragma unroll
             for (int j = 0; j < NCOLS; ++j) tmp[j][i] += F::apply(wv[it][i], x + std::size_t(j) * x_stride + kby, kqs);
     }
-    __shared__ float partial[WARPS - 1][NCOLS][ROWS][WARP];
+    __shared__ __align__(16) float partial[WARPS - 1][NCOLS][ROWS][WARP];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int j = 0; j < NCOLS; ++j)

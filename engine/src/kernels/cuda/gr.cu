@@ -51,10 +51,10 @@ __device__ __forceinline__ float sigmoid_f(float x) { return 1.0f / (1.0f + expf
 __device__ __forceinline__ float warp_sumf(float v) {
 #if STRATA_GR_DPP_WAVE32
     v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xF, 0xF, true));
     return v;
 #else
 #pragma unroll
@@ -108,7 +108,7 @@ __device__ __forceinline__ float dot_bf16_vec8(uint4 wv, const uint16_t* __restr
 template <bool FP32_ACT>
 __global__ void __launch_bounds__(THREADS, 4) gr_norm_kernel(const float* __restrict__ R, const float* __restrict__ w_norm, float eps,
                                int n_embd, float* __restrict__ xn, uint16_t* __restrict__ xq) {
-    __shared__ float scratch[WARPS];
+    __shared__ __align__(16) float scratch[WARPS];
     const int c = blockIdx.x;
     const float* Rc = R + (size_t) c * n_embd;
     const float* wc = w_norm + (size_t) c * n_embd;
@@ -201,7 +201,7 @@ __global__ void __launch_bounds__(THREADS, 4) gr_down_kernel(const Activation* _
     }
     acc = warp_sumf(acc);
 
-    __shared__ float part[WARPS];
+    __shared__ __align__(16) float part[WARPS];
     if (lane == 0) part[warp] = acc;
     STRATA_HIP_LDS_BARRIER();
     if (warp == 0) {
@@ -271,7 +271,7 @@ __global__ void __launch_bounds__(THREADS, 4) gr_gate_mean_kernel(const Activati
 
 __global__ void __launch_bounds__(THREADS, 4) gr_write_kernel(const float* __restrict__ R, const float* __restrict__ block_out,
                                 const float* __restrict__ inject, int n_embd, int hc, float* __restrict__ out) {
-    extern __shared__ unsigned char smem_raw[];
+    extern __shared__ __align__(16) unsigned char smem_raw[];
     float* w = (float*) smem_raw;
     if ((int) threadIdx.x < hc) w[threadIdx.x] = 2.0f * sigmoid_f(__ldg(inject + threadIdx.x) / (float) hc);
     STRATA_HIP_LDS_BARRIER();

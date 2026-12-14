@@ -166,7 +166,7 @@ template <int O>
 __device__ __forceinline__ int vhead_shfl_xor_i32(int v) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     if constexpr (O == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
-    else return __builtin_amdgcn_mov_dpp(v, 0x160 | O, 0xF, 0xF, false);
+    else return __builtin_amdgcn_update_dpp(v, v, 0x160 | O, 0xF, 0xF, false);
 #else
     return __shfl_xor_sync(kWarpFullMask, v, O);
 #endif
@@ -450,7 +450,7 @@ __global__ void __launch_bounds__(128, 4) vhead_prep_kernel(const Q81Block* __re
         }
         sq += (double) dx * (double) dx * (double) q_sq;
     }
-    __shared__ double s_red[4];
+    __shared__ __align__(16) double s_red[4];
     const int lane = tid & 31, warp = tid >> 5;
     sq = vhead_warp_sum_f64(sq);
     if (lane == 0) s_red[warp] = sq;
@@ -585,10 +585,10 @@ __global__ void STRATA_VHEAD_STAGE1_LB vhead_stage1_tc_kernel(
 
     // K-chunked 256-elem (8 block_q8_1) shared memory: only ~5.1 KB (T<=8) or ~10.2 KB (T<=16) -> max occupancy!
     __shared__ alignas(16) int8_t s_xq[MAX_T * 256];
-    __shared__ float s_dx[MAX_T * 8];
-    __shared__ float s_xsum[MAX_T * (IS_Q6K ? 16 : 8)];
-    __shared__ float s_xnorm[MAX_T];
-    __shared__ float s_cta_lo[WARPS][MAX_T];
+    __shared__ __align__(16) float s_dx[MAX_T * 8];
+    __shared__ __align__(16) float s_xsum[MAX_T * (IS_Q6K ? 16 : 8)];
+    __shared__ __align__(16) float s_xnorm[MAX_T];
+    __shared__ __align__(16) float s_cta_lo[WARPS][MAX_T];
 
     if (tid < MAX_T) s_xnorm[tid] = tid < T ? x_norm[tid] : 0.0f;
 
@@ -717,10 +717,10 @@ __global__ void STRATA_VHEAD_STAGE1_LB vhead_stage1_wave32_kernel(
     const bool tile_valid = tile < n_tiles;
 
     __shared__ alignas(16) int8_t s_xq[MAX_T * 256];
-    __shared__ float s_dx[MAX_T * 8];
-    __shared__ float s_xsum[MAX_T * (IS_Q6K ? 16 : 8)];
-    __shared__ float s_xnorm[MAX_T];
-    __shared__ float s_cta_lo[WARPS][MAX_T];
+    __shared__ __align__(16) float s_dx[MAX_T * 8];
+    __shared__ __align__(16) float s_xsum[MAX_T * (IS_Q6K ? 16 : 8)];
+    __shared__ __align__(16) float s_xnorm[MAX_T];
+    __shared__ __align__(16) float s_cta_lo[WARPS][MAX_T];
 
     if (tid < MAX_T) s_xnorm[tid] = tid < T ? x_norm[tid] : 0.0f;
 

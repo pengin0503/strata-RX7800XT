@@ -189,7 +189,7 @@ __global__ void __launch_bounds__(kKktThreads, kKktMinBlocks) gdn_chunk_kkt_kern
                                                                const float* __restrict__ gcum, int nchunks) {
     (void) nchunks;
     constexpr int SP = kKktSp;
-    extern __shared__ float sh[];
+    extern __shared__ __align__(16) float sh[];
     float* ks = sh;
     float* qs = sh + CH * SP;
     const int hh = blockIdx.y, ch = blockIdx.x, qh = STRATA_GDN_QH(hh, HK, HV);
@@ -579,13 +579,14 @@ struct Ws {
     float* P = nullptr;      // [SEG][HV][CH][CH]
     float* gcum = nullptr;   // [SEG*CH][HV]
     size_t cap = 0;          // in chunks
-    void ensure(size_t chunks) {
+    void ensure(size_t chunks, cudaStream_t cs) {
         if (chunks <= cap) return;
-        if (A) cudaFree(A);
-        if (P) cudaFree(P);
-        if (gcum) cudaFree(gcum);
+        if (A || P || gcum) (void) cudaStreamSynchronize(cs);
+        if (A) { cudaFree(A); A = nullptr; }
+        if (P) { cudaFree(P); P = nullptr; }
+        if (gcum) { cudaFree(gcum); gcum = nullptr; }
+        cap = 0;
         cudaGetLastError();
-        cap = chunks;
         const size_t mat = chunks * HV * CH * CH;
         if (cudaMalloc((void**) &A, mat * sizeof(float)) != cudaSuccess ||
             cudaMalloc((void**) &P, mat * sizeof(float)) != cudaSuccess ||
@@ -599,6 +600,7 @@ struct Ws {
                          cudaGetErrorString(cudaGetLastError()));
             std::exit(1);
         }
+        cap = chunks;
     }
     ~Ws() {
         if (A) cudaFree(A);
@@ -665,8 +667,6 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
     const int64_t T64 = T - T % CH;
     if (T64 <= 0) return;
     cudaStream_t cs = (cudaStream_t) stream;
-    const char* forced_v = std::getenv("STRATA_GDN_CHUNK");
-    const int forced = forced_v && *forced_v ? std::atoi(forced_v) : -1;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
         cudaGetLastError();
@@ -674,8 +674,11 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
     }
 #if !defined(__HIPCC__)
     const bool wmma_ok = gdn_chunk_cc_of(dev) == 70;
+    const char* forced_v = wmma_ok ? std::getenv("STRATA_GDN_CHUNK") : nullptr;
+    const int forced = forced_v && *forced_v ? std::atoi(forced_v) : -1;
 #else
     const bool wmma_ok = false;
+    const int forced = -1;
 #endif
     static std::mutex attr_mu;
     static std::atomic<bool> attr_done[64] = {};
@@ -706,11 +709,18 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
                           wmma_attr[dev].load(std::memory_order_relaxed);
     Ws& w = ws();
     const size_t chunks_total = (size_t) (T64 / CH);
-    w.ensure(chunks_total < SEG ? (chunks_total ? chunks_total : 1) : SEG);
-    const char* prof_env = std::getenv("STRATA_GDN_CHUNK_PROF"); const bool prof = prof_env != nullptr && prof_env[0] != '\0' && prof_env[0] != '0';
+    w.ensure(chunks_total < SEG ? (chunks_total ? chunks_total : 1) : SEG, cs);
+    const char* prof_env = std::getenv("STRATA_GDN_CHUNK_PROF"); bool prof = prof_env != nullptr && prof_env[0] != '\0' && prof_env[0] != '0';
     cudaEvent_t pe0{}, pe1{};
     float ms[3] = {0, 0, 0};
-    if (prof) cudaEventCreate(&pe0), cudaEventCreate(&pe1);
+    if (prof) {
+        if (cudaEventCreate(&pe0) != cudaSuccess || cudaEventCreate(&pe1) != cudaSuccess) {
+            if (pe0) { cudaEventDestroy(pe0); pe0 = nullptr; }
+            if (pe1) { cudaEventDestroy(pe1); pe1 = nullptr; }
+            cudaGetLastError();
+            prof = false;
+        }
+    }
     auto prof_end = [&](int idx, bool restart) {
         if (!prof) return;
         cudaEventRecord(pe1, cs);

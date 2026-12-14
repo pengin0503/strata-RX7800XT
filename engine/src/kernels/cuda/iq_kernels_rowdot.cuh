@@ -13,7 +13,7 @@ __device__ __forceinline__ float iq_shfl_xor_f32(float v) {
     if constexpr (O == 16)
         return __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
     else
-        return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x160 + O, 0xF, 0xF, false));
+        return __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x160 + O, 0xF, 0xF, false));
 #else
     return __shfl_xor_sync(0xffffffffu, v, O);
 #endif
@@ -42,7 +42,7 @@ __device__ __forceinline__ uint32_t iq_shfl_xor_u32(uint32_t v) {
     if constexpr (O == 16)
         return (uint32_t) __builtin_amdgcn_permlanex16((int) v, (int) v, 0x76543210u, 0xfedcba98u, false, false);
     else
-        return (uint32_t) __builtin_amdgcn_mov_dpp((int) v, 0x160 + O, 0xF, 0xF, false);
+        return (uint32_t) __builtin_amdgcn_update_dpp((int) v, (int) v, 0x160 + O, 0xF, 0xF, false);
 #else
     return __shfl_xor_sync(0xffffffffu, v, O);
 #endif
@@ -359,6 +359,29 @@ __device__ __forceinline__ void row_dot_160_sub8(const uint8_t* row, const block
     }
 }
 
+// R29: Planar 16B-aligned SoA view of staged block_q8_1 activations (zero extra LDS bytes: 16 + 16 + 4 = 36 B/block).
+// Enables 2 x ds_load_b128 (int4) + pre-converted float d8 instead of 8 x ds_load_b32 + __low2float.
+struct Q8_1Planar {
+    const int4* __restrict__ qs0;
+    const int4* __restrict__ qs1;
+    const float* __restrict__ d8;
+};
+
+__device__ __forceinline__ float iq_load_planar_u(const Q8_1Planar& x, int idx, int (&u)[8]) {
+    const int4 v0 = x.qs0[idx];
+    const int4 v1 = x.qs1[idx];
+    u[0] = v0.x; u[1] = v0.y; u[2] = v0.z; u[3] = v0.w;
+    u[4] = v1.x; u[5] = v1.y; u[6] = v1.z; u[7] = v1.w;
+    return x.d8[idx];
+}
+
+template<int TY>
+__device__ __forceinline__ float iq_apply_planar(const typename Split<TY>::W& w, const Q8_1Planar& x, int idx) {
+    int u[8];
+    const float d8 = iq_load_planar_u(x, idx, u);
+    return Split<TY>::apply_u(w, u, d8);
+}
+
 // 147-verify: row_dot_80_sub16 for two rows (a gate row and its up row) at once, both rows' weight loads of a step issued
 // before either is applied; each row's sums are row_dot_80_sub16's, in its order (the same bits).
 template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false,
@@ -570,6 +593,141 @@ __device__ __forceinline__ void row_dot_16_sub8(const uint8_t* row, const block_
     }
 }
 
+template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false,
+         bool SWAR_NEG = (STRATA_IQ3_SWAR_NEG != 0), bool NT_LOAD = (STRATA_RDNA3_NT_MOE_LOAD != 0)>
+__device__ __forceinline__ void row_dot2_80_sub16_planar(const uint8_t* ra, const uint8_t* rb, const Q8_1Planar& x,
+                                                         const int (&off)[NC], int n, int t,
+                                                         float (&sa)[NC], float (&sb)[NC],
+                                                         const uint32_t* __restrict__ s_grid = nullptr) {
+    using F = Fmt<TY>;
+    using S = Split<TY>;
+#pragma unroll
+    for (int c = 0; c < NC; ++c) { sa[c] = 0.0f; sb[c] = 0.0f; }
+    for (int k = t; k < 80; k += 32) {
+        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+        const typename S::W wa = iq_split_load<TY, STAGE_GRID, SWAR_NEG, NT_LOAD>(ra, kbx, iqs, s_grid);
+        const typename S::W wb = iq_split_load<TY, STAGE_GRID, SWAR_NEG, NT_LOAD>(rb, kbx, iqs, s_grid);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (EXACT_N || c < n) {
+                int u[8];
+                const float d8 = iq_load_planar_u(x, off[c] + k, u);
+                sa[c] += S::apply_u(wa, u, d8);
+                sb[c] += S::apply_u(wb, u, d8);
+            }
+    }
+    float a16[NC], b16[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) { a16[c] = 0.0f; b16[c] = 0.0f; }
+    for (int k = t + 16; k < 64; k += 32) {
+        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+        const typename S::W wa = iq_split_load<TY, STAGE_GRID, SWAR_NEG, NT_LOAD>(ra, kbx, iqs, s_grid);
+        const typename S::W wb = iq_split_load<TY, STAGE_GRID, SWAR_NEG, NT_LOAD>(rb, kbx, iqs, s_grid);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (EXACT_N || c < n) {
+                int u[8];
+                const float d8 = iq_load_planar_u(x, off[c] + k, u);
+                a16[c] += S::apply_u(wa, u, d8);
+                b16[c] += S::apply_u(wb, u, d8);
+            }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        if (EXACT_N || c < n) {
+            sa[c] = __fadd_rn(sa[c], a16[c]);
+            sb[c] = __fadd_rn(sb[c], b16[c]);
+            sa[c] = iq_dpp_sum_f32<8>(sa[c]);
+            sb[c] = iq_dpp_sum_f32<8>(sb[c]);
+        }
+    }
+}
+
+template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false,
+         bool SWAR_NEG = (STRATA_IQ3_SWAR_NEG != 0), bool NT_LOAD = (STRATA_RDNA3_NT_MOE_LOAD != 0)>
+__device__ __forceinline__ void row_dot2_64_sub16_planar(const uint8_t* ra, const uint8_t* rb, const Q8_1Planar& x,
+                                                         const int (&off)[NC], int n, int t,
+                                                         float (&sa)[NC], float (&sb)[NC],
+                                                         const uint32_t* __restrict__ s_grid = nullptr) {
+    using F = Fmt<TY>;
+    using S = Split<TY>;
+#pragma unroll
+    for (int c = 0; c < NC; ++c) { sa[c] = 0.0f; sb[c] = 0.0f; }
+#pragma unroll
+    for (int k = t; k < 64; k += 32) {
+        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+        const typename S::W wa = iq_split_load<TY, STAGE_GRID, SWAR_NEG, NT_LOAD>(ra, kbx, iqs, s_grid);
+        const typename S::W wb = iq_split_load<TY, STAGE_GRID, SWAR_NEG, NT_LOAD>(rb, kbx, iqs, s_grid);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (EXACT_N || c < n) {
+                int u[8];
+                const float d8 = iq_load_planar_u(x, off[c] + k, u);
+                sa[c] += S::apply_u(wa, u, d8);
+                sb[c] += S::apply_u(wb, u, d8);
+            }
+    }
+    float a16[NC], b16[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) { a16[c] = 0.0f; b16[c] = 0.0f; }
+#pragma unroll
+    for (int k = t + 16; k < 64; k += 32) {
+        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+        const typename S::W wa = iq_split_load<TY, STAGE_GRID, SWAR_NEG, NT_LOAD>(ra, kbx, iqs, s_grid);
+        const typename S::W wb = iq_split_load<TY, STAGE_GRID, SWAR_NEG, NT_LOAD>(rb, kbx, iqs, s_grid);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (EXACT_N || c < n) {
+                int u[8];
+                const float d8 = iq_load_planar_u(x, off[c] + k, u);
+                a16[c] += S::apply_u(wa, u, d8);
+                b16[c] += S::apply_u(wb, u, d8);
+            }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        if (EXACT_N || c < n) {
+            sa[c] = __fadd_rn(sa[c], a16[c]);
+            sb[c] = __fadd_rn(sb[c], b16[c]);
+            sa[c] = iq_dpp_sum_f32<8>(sa[c]);
+            sb[c] = iq_dpp_sum_f32<8>(sb[c]);
+        }
+    }
+}
+
+template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false,
+         bool SWAR_NEG = (STRATA_IQ3_SWAR_NEG != 0), bool NT_LOAD = (STRATA_RDNA3_NT_MOE_LOAD != 0)>
+__device__ __forceinline__ void row_dot_16_sub8_planar(const uint8_t* row, const Q8_1Planar& x, const int (&off)[NC],
+                                                       int n, int t, float (&s)[NC],
+                                                       const uint32_t* __restrict__ s_grid = nullptr) {
+    using F = Fmt<TY>;
+    using S = Split<TY>;
+    float s0[NC], s8[NC];
+    {
+        const int k = t;
+        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+        const typename S::W w = iq_split_load<TY, STAGE_GRID, SWAR_NEG, NT_LOAD>(row, kbx, iqs, s_grid);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            s0[c] = (EXACT_N || c < n) ? __fadd_rn(0.0f, iq_apply_planar<TY>(w, x, off[c] + k)) : 0.0f;
+    }
+    {
+        const int k = t + 8;
+        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+        const typename S::W w = iq_split_load<TY, STAGE_GRID, SWAR_NEG, NT_LOAD>(row, kbx, iqs, s_grid);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            s8[c] = (EXACT_N || c < n) ? __fadd_rn(0.0f, iq_apply_planar<TY>(w, x, off[c] + k)) : 0.0f;
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        if (EXACT_N || c < n) {
+            s[c] = __fadd_rn(s0[c], s8[c]);
+            s[c] = iq_dpp_sum_f32<4>(s[c]);
+        }
+    }
+}
+
 // The sign-mask tables that follow the codebook words in a staged IQ3_XXS / IQ3_S table (see stage_iq_grid): the byte
 // masks of every 7-bit sign field (IQ3_XXS, 2 x 128 words at +256) and of a sign byte's bits 0-3 and 4-7 (IQ3_S, 2 x 256
 // words at +512).  Split<18>::load<true> and Split<21>::load<true> read them, so every kernel that stages these two
@@ -587,7 +745,23 @@ __device__ __forceinline__ void stage_iq3xxs_masks(uint32_t* s_buf, int tid, int
         s_buf[384 + u] = mh;
     }
 }
+__device__ __forceinline__ uint32_t iq3s_odd_xor_mask(uint32_t nib) {
+    // Expand low 4 bits to 0x00/0x01 bytes, then scale by 0xFE (254) with zero carry.
+#if defined(__HIP_PLATFORM_AMD__)
+    const uint32_t b = __umul24(nib & 0xFu, 0x00204081u) & 0x01010101u;
+#else
+    const uint32_t b = ((nib & 0xFu) * 0x00204081u) & 0x01010101u;
+#endif
+    return b * 254u;
+}
 __device__ __forceinline__ void stage_iq3s_masks(uint32_t* s_buf, int tid, int nthreads) {
+#if STRATA_IQ3S_RAW_PAIR
+    uint2* s_pair = reinterpret_cast<uint2*>(s_buf + 512);
+    for (int u = tid; u < 256; u += nthreads) {
+        s_pair[u] = make_uint2(iq3s_odd_xor_mask((uint32_t) u),
+                               iq3s_odd_xor_mask((uint32_t) u >> 4));
+    }
+#else
     for (int u = tid; u < 256; u += nthreads) {
         uint32_t ml = 0, mh = 0;
 #pragma unroll
@@ -598,6 +772,7 @@ __device__ __forceinline__ void stage_iq3s_masks(uint32_t* s_buf, int tid, int n
         s_buf[512 + u] = ml;
         s_buf[768 + u] = mh;
     }
+#endif
 }
 
 __device__ __forceinline__ void stage_u32_vec128(uint32_t* __restrict__ dst, const void* __restrict__ src,

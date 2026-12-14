@@ -107,7 +107,7 @@ def refresh_cache(check: Callable[[], object], root=None, *, max_age_hours: floa
     try:
         folder = base / updater.STATE_DIR
         folder.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps({"at": dt.datetime.now(dt.timezone.utc).isoformat()})
+        payload = json.dumps({"at": dt.datetime.now(dt.timezone.utc).isoformat()}, allow_nan=False)
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=folder, prefix=".notice-attempt.", suffix=".tmp", delete=False) as tf:
             tmp_path = tf.name
             tf.write(payload)
@@ -148,7 +148,7 @@ def start_daily_check(on_done: Callable[[], None] | None = None, root=None, *, f
                 return updater.check(ctx)
             if refresh_cache(check, root) and on_done is not None:
                 on_done()
-        except BaseException:                            # noqa: BLE001 - never a message, never a trace
+        except Exception:                                # noqa: BLE001 - never a message, never a trace
             pass
     thread = threading.Thread(target=work, name="strata-daily-check", daemon=True)
     thread.start()

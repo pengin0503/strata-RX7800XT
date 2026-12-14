@@ -97,7 +97,7 @@ __device__ __forceinline__ float w32_shfl_xor_f32(float v) {
 #if defined(__HIP_DEVICE_COMPILE__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32)
     const int x = __float_as_int(v);
     if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));
+    else return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 | M, 0xF, 0xF, false));
 #elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
     return __shfl_xor(v, M, 32);
 #else
@@ -128,17 +128,17 @@ __device__ __forceinline__ float block_sum(float v, float* sm) {
     v = w32_reduce_sum(v);
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     if (lane == 0) sm[w] = v;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     float t = lane < (blockDim.x >> 5) ? sm[lane] : 0.0f;
     t = w32_reduce_sum(t);
     t = w32_broadcast_lane0(t);
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     return t;
 }
 
 // dn[t, k] = (m[t, k] - x[t, k]) * rsqrt(mean_k (m - x)^2 + eps) * w1[k]     grid (N), 128-bit float4 vectorized
 __global__ void __launch_bounds__(kTG) k_dual_norm(const float* __restrict__ x, const float* __restrict__ m, const float* __restrict__ w1, float* __restrict__ dn, int hd, float eps) {
-    __shared__ float sm[8];
+    __shared__ __align__(16) float sm[8];
     const size_t base = static_cast<size_t>(blockIdx.x) * hd;
     float s = 0.0f;
     if ((hd & 3) == 0) {
@@ -170,7 +170,7 @@ __global__ void __launch_bounds__(kTG) k_dual_norm(const float* __restrict__ x, 
 // tmp[t, r] = [silu](sum_k x[t, k] * A[r, k])     grid (rank, N), 128-bit float4 vectorized
 template <bool APPLY_SILU>
 __global__ void __launch_bounds__(kTG) k_proj_a(const float* __restrict__ x, const float* __restrict__ a, float* __restrict__ tmp, int in_dim, int rank) {
-    __shared__ float sm[8];
+    __shared__ __align__(16) float sm[8];
     const int r = blockIdx.x, t = blockIdx.y;
     const float* xr = x + static_cast<size_t>(t) * in_dim;
     const float* ar = a + static_cast<size_t>(r) * in_dim;
@@ -210,11 +210,11 @@ __global__ void __launch_bounds__(kMaxRank) k_scale_flag(float* __restrict__ tmp
 // y[t, o] += (HAS_GATE ? g[o] : 1) * sum_r tmp[t, r] * B[o, r]     grid (ceil(out / 256), N), LDS-cached tmp[t, :] + float4 weights
 template <bool HAS_GATE>
 __global__ void __launch_bounds__(256) k_proj_b_add(const float* __restrict__ tmp, const float* __restrict__ b, const float* __restrict__ g, float* __restrict__ y, int out_dim, int rank) {
-    __shared__ float sh_tr[kMaxRank];
+    __shared__ __align__(16) float sh_tr[kMaxRank];
     const int t = blockIdx.y;
     const float* tr = tmp + static_cast<size_t>(t) * rank;
     if (threadIdx.x < rank) sh_tr[threadIdx.x] = tr[threadIdx.x];
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     const int o = blockIdx.x * blockDim.x + threadIdx.x;
     if (o >= out_dim) return;
     const float* br = b + static_cast<size_t>(o) * rank;

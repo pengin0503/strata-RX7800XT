@@ -172,7 +172,7 @@ static int wgp_blocks(int occ) {
         const char* v = std::getenv("STRATA_PF_OCC");
         return v != nullptr ? std::atoi(v) : 0;
     }();
-    return env > 0 ? env : 2 * std::max(occ, 1);
+    return env > 0 ? std::min(env, 64) : 2 * std::max(occ, 1);
 }
 // The occupancy variants' (W, X1) blocks per WGP: as many as are resident at once, so the persistent grid has no second
 // wave.  gfx12 (a WGP: 128 KB of LDS, 1536 VGPRs per SIMD; the compiler's occupancy, -Rpass-analysis=kernel-resource-usage,
@@ -186,7 +186,7 @@ static int occ_blocks(bool w12, int type, bool gu) {
         const char* v = std::getenv("STRATA_PF_OCC_W");
         return v != nullptr ? std::atoi(v) : 0;
     }();
-    if (env > 0) return env;
+    if (env > 0) return std::min(env, 64);
     // gfx11 too (gfx1151, IQ2_S gate/up: 235 VGPRs and 37,120 B of LDS leave room for 3 blocks of 8 waves per WGP; a grid of 4 per WGP
     // ran a second, lopsided wave: 16K tokens, one layer, IQ2_S / IQ4_NL 81.7 -> 76.5 ms)
     // The K-quant kernels (Q4_K / Q5_K gate/up, Q5_1 down) reach this launch only with the trial switch STRATA_PF_KQ_OCC=1 (experts_native):

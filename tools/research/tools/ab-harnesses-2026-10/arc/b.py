@@ -80,7 +80,7 @@ def main():
                 print(f"[{a.tag}] {case}#{r} pt={pt} pp={rec['pp']:.1f} gen={g} tg={rec['tg']:.1f}", file=sys.stderr, flush=True)
     finally:
         try: p.stdin.write("QUIT\n"); p.stdin.flush()
-        except Exception: pass
+        except OSError: pass
         try: p.wait(timeout=60)
         except subprocess.TimeoutExpired: p.kill()
         log.close()

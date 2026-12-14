@@ -207,7 +207,7 @@ __global__ void __launch_bounds__(256, 4) moe_scatter_add_kernel(const float* __
 
 // ---------------------------------------------------------------- QSA helpers
 __global__ void __launch_bounds__(256, 4) rms_rows_kernel(float* __restrict__ x, const float* __restrict__ w, int64_t cols, int64_t ld, float eps) {
-    __shared__ float sh[32];
+    __shared__ __align__(16) float sh[32];
     float* r = x + (int64_t) blockIdx.x * ld;
     float ss = 0.0f;
     for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) ss += r[c] * r[c];
@@ -260,8 +260,8 @@ __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int
                                                             float freq_scale, float corr_low, float corr_high,
                                                             float ext_factor, float mscale, const int32_t* __restrict__ mtab,
                                                             strata::kernels::RopeTab rt) {
-    __shared__ float sh[32];
-    __shared__ float sv[256];
+    __shared__ __align__(16) float sh[32];
+    __shared__ __align__(16) float sv[256];
     const int64_t row = blockIdx.x;             // t * heads + h
     const int64_t t = row / heads, h = row - t * heads;
     const int tid = threadIdx.x;
@@ -329,7 +329,7 @@ __global__ void __launch_bounds__(64, 8) kv_append_kernel(const float* __restric
     }
     float a = fabsf(x);
     a = warp_max(a);
-    __shared__ float wm[2];
+    __shared__ __align__(16) float wm[2];
     if ((threadIdx.x & 31) == 0) wm[threadIdx.x >> 5] = a;
     qsa_lds_barrier();
     const float amax = fmaxf(wm[0], wm[1]);

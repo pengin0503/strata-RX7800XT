@@ -8,6 +8,8 @@ Sources supported:
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import struct
 import sys
 from pathlib import Path
@@ -91,6 +93,24 @@ def _check_pre(tok: dict) -> None:
         raise NotInklingTokenizer("the model is not byte-level BPE")
 
 
+def _atomic_write_text(path: Path, text: str, *, newline: str | None = None) -> None:
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline=newline, dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp", delete=False) as fh:
+            tmp_path = fh.name
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 def convert(tokenizer_json, chat_template: str, out_dir, *, bos: int | None = DEFAULT_BOS,
             eos: int | None = DEFAULT_EOS, pad: int | None = DEFAULT_PAD) -> dict:
     """Write Strata's tokenizer directory from HF tokenizer.json and chat_template.jinja."""
@@ -126,11 +146,11 @@ def convert(tokenizer_json, chat_template: str, out_dir, *, bos: int | None = DE
     }
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    (out / "vocab.json").write_text(json.dumps({t: i for i, t in enumerate(tokens)}, ensure_ascii=False), encoding="utf-8")
-    (out / "merges.txt").write_text("\n".join(merges), encoding="utf-8")
-    (out / "token_type.json").write_text(json.dumps(types), encoding="utf-8")
-    (out / "tokenizer.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
-    (out / "chat_template.jinja").write_text(chat_template, encoding="utf-8", newline="\n")
+    _atomic_write_text(out / "vocab.json", json.dumps({t: i for i, t in enumerate(tokens)}, ensure_ascii=False))
+    _atomic_write_text(out / "merges.txt", "\n".join(merges))
+    _atomic_write_text(out / "token_type.json", json.dumps(types))
+    _atomic_write_text(out / "tokenizer.json", json.dumps(cfg, ensure_ascii=False, indent=1))
+    _atomic_write_text(out / "chat_template.jinja", chat_template, newline="\n")
     return cfg
 
 

@@ -13,6 +13,8 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <cerrno>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 
@@ -64,13 +66,19 @@ inline bool env_truthy(const char* name, bool def_val) noexcept {
     const char* v = std::getenv(name);
     if (!v || !*v) return def_val;
     if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
+    if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F') &&
+        (v[2] == 'f' || v[2] == 'F') && v[3] == '\0') return false;
     return true;
 }
 
 inline int env_int(const char* name, int def_val, int lo, int hi) noexcept {
     const char* v = std::getenv(name);
     if (!v || !*v) return def_val;
-    int x = std::atoi(v);
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v || errno == ERANGE || parsed < INT_MIN || parsed > INT_MAX) return def_val;
+    int x = static_cast<int>(parsed);
     if (x < lo) x = lo;
     if (x > hi) x = hi;
     return x;

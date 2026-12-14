@@ -425,6 +425,11 @@ pub fn apply_autostart(enabled: bool) -> Result<(), String> {
             Ok(())
         }
     }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (&exe_str, enabled);
+        Err("autostart is not supported on this platform".into())
+    }
 }
 
 #[cfg(test)]

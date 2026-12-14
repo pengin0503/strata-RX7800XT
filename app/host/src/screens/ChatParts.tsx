@@ -1,4 +1,5 @@
 import { Suspense, useEffect, useState } from 'react';
+import { LocalRlhfCompareCard, type LocalRlhfCompareCardProps } from '../components/LocalRlhfCompareCard';
 import { tr } from '../lib/i18n';
 import { lazyScreen } from '../lib/lazy-screen';
 import { scrollBehavior } from '../lib/responsive';
@@ -232,8 +233,10 @@ export function AssistantGroupedBlocks({
   onOpenFolder: (filePath: string, dirPath: string) => void;
 }) {
   const blocks = Array.isArray(message?.blocks) ? message.blocks : [];
+  const rlhfCompare = (message as unknown as { localRlhfCompare?: LocalRlhfCompareCardProps | null })?.localRlhfCompare ?? null;
   return (
     <>
+      {rlhfCompare ? <LocalRlhfCompareCard {...rlhfCompare} /> : null}
       {blocks.map((b, i) =>
         b.kind === 'group' ? (
           <ActivityLine key={b.id} group={b} sessionId={activeSession ?? ''} onPreview={onPreview} />

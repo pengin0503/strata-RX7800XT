@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List
@@ -60,6 +61,8 @@ def call_openai_chat(endpoint: str, model: str, messages: List[Dict[str, str]], 
         "max_tokens": 1024,
         "chat_template_kwargs": {"enable_thinking": enable_thinking},
     }
+    if urllib.parse.urlparse(endpoint).scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported endpoint URL scheme: {endpoint!r}")
     req = urllib.request.Request(
         endpoint,
         data=json.dumps(payload).encode("utf-8"),

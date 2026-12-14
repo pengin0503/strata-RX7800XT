@@ -55,7 +55,7 @@ __device__ __forceinline__ float mtp_shfl_xor_f32(float v) {
 #if STRATA_Q4_MTP_DPP_W32
     const int x = __float_as_int(v);
     if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));
+    else return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 | M, 0xF, 0xF, false));
 #elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
     return __shfl_xor(v, M, 32);
 #else
@@ -76,7 +76,7 @@ __device__ __forceinline__ float mtp_warp32_reduce_sum(float v) {
 // ---- small kernels
 // out[r][i] = x[r][i] * rsqrt(mean_i x[r][i]^2 + eps) * w[i]   (w = 1 + raw weight; one block per row, any dim)
 __global__ void __launch_bounds__(256, 4) rms_rows_kernel(const float* __restrict__ x, const float* __restrict__ w, int dim, float eps, float* __restrict__ out) {
-    __shared__ float sh[8];
+    __shared__ __align__(16) float sh[8];
     const float* xr = x + static_cast<size_t>(blockIdx.x) * dim;
     float acc = 0.0f;
     for (int i = threadIdx.x; i < dim; i += blockDim.x) acc += xr[i] * xr[i];
@@ -91,7 +91,7 @@ __global__ void __launch_bounds__(256, 4) rms_rows_kernel(const float* __restric
 }
 // Opt-in Wave32 vectorized RMSNorm (STRATA_Q4_MTP_WAVE32=1): 128-bit float4 I/O; single-pass register-cached for dim == 2048 (zero local-array spills).
 __global__ void __launch_bounds__(256, 4) rms_rows_w32_kernel(const float* __restrict__ x, const float* __restrict__ w, int dim, float eps, float* __restrict__ out) {
-    __shared__ float sh[8];
+    __shared__ __align__(16) float sh[8];
     const float4* x4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(blockIdx.x) * dim);
     const float4* w4 = reinterpret_cast<const float4*>(w);
     float4* o4 = reinterpret_cast<float4*>(out + static_cast<size_t>(blockIdx.x) * dim);
@@ -180,7 +180,7 @@ __global__ void __launch_bounds__(256, 4) swiglu_w32_kernel(const float* __restr
 __global__ void __launch_bounds__(256, 4) hc_up_mix_f32_w32_kernel(
     const float* __restrict__ w_up, const float* __restrict__ t_in, const float* __restrict__ hn,
     int hc, int D, int hc_rank, float* __restrict__ xout) {
-    __shared__ float st[256];
+    __shared__ __align__(16) float st[256];
     const int tok = blockIdx.y;
     const float inv_hc = 1.0f / static_cast<float>(hc);
     const float* t_row = t_in + static_cast<size_t>(tok) * hc_rank;
@@ -283,6 +283,26 @@ struct Q4Mtp::Impl {
     float* d_conf = nullptr;        // [8] the draft head's top-1 probability of each draft of the round (--mtp-conf)
     float* conf_dst = nullptr;       // where the next head pass writes its confidence (nullptr: not computed)
     int* h_report = nullptr;        // pinned
+    int* h_ids = nullptr;           // pinned staging [M + 1]: h_ids[0..M-1], h_arg = h_ids + M
+    int* h_arg = nullptr;
+    cudaEvent_t ev_ids_done = nullptr;
+    bool h_ids_inflight = false;
+    struct RoundEnv {
+        bool valid = false;
+        bool w32 = false;
+        bool q4_fused_on = true;
+        int q4_fused_blk = 4;
+    } round_env;
+    void reset_round_env() { round_env.valid = false; }
+    const RoundEnv& get_round_env() {
+        if (!round_env.valid) {
+            round_env.w32 = mtp_wave32_enabled();
+            round_env.q4_fused_on = strata::core::resolve_fusion_flag("STRATA_Q4_FUSED", /*fallback_mega_fuse=*/true);
+            round_env.q4_fused_blk = std::max(1, env_int("Q4_FUSED_BLK", 4));
+            round_env.valid = true;
+        }
+        return round_env;
+    }
     cudaGraphExec_t gstep[9] = {nullptr}, gref[17] = {nullptr}, gref_t[17] = {nullptr};
     int gstate_ref_t[17] = {0};
     int tail = 0;                   // --mtp-tail T: refresh only the last T kept rows of a window (0 = all rows, as before)
@@ -308,11 +328,10 @@ struct Q4Mtp::Impl {
         }
         if (inject) L::gemv_f32(w.inject, c.hc, c.hcD(), hn, n, raw, s);
     }
-    void moe_routed(int n) {
+    void moe_routed(int n, bool q4_fused_on, int q4_fused_blk) {
         const int P = n * c.top_k;
-        if (n == 1 && moe_ctr && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe) &&
-            strata::core::resolve_fusion_flag("STRATA_Q4_FUSED", /*fallback_mega_fuse=*/true)) {
-            gpu::moe_experts_fused(sec4, d_experts, 0, ridx, c.top_k, c.D, c.I_moe, xr, 0.0f, false, gu, ye, moe_ctr, slab_tab, s);
+        if (n == 1 && q4_fused_on && moe_ctr && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
+            gpu::moe_experts_fused(sec4, d_experts, 0, ridx, c.top_k, c.D, c.I_moe, xr, 0.0f, false, gu, ye, moe_ctr, slab_tab, s, q4_fused_blk);
         } else if (n >= 16 && have_gw) {
             gpu::grouped_route(gw, ridx, P, s);
             gpu::grouped_gu(gw, sec4, d_experts, 0, slab_tab, P, c.top_k, c.D, c.I_moe, xr, gu, s);
@@ -513,6 +532,9 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     auto fail_init = [&]() {
         kv_fmt_guard.restore();
         if (I.use_kv_el) { I.kv_el.release(); I.kv_el.set_source(nullptr); I.use_kv_el = false; }
+        if (I.ev_ids_done) { cudaEventDestroy(I.ev_ids_done); I.ev_ids_done = nullptr; }
+        I.h_ids_inflight = false;
+        if (I.h_ids) { cudaFreeHost(I.h_ids); I.h_ids = nullptr; I.h_arg = nullptr; }
         if (I.h_report) { cudaFreeHost(I.h_report); I.h_report = nullptr; }
         if (I.emb_dev) { cudaFree(I.emb_dev); I.emb_dev = nullptr; }
         if (I.d_embids) { cudaFree(I.d_embids); I.d_embids = nullptr; }
@@ -552,6 +574,12 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
         I.d_dr = ip; I.d_pn = ip + 8; I.d_pos = ip + 16; I.d_report = ip + 24; I.d_aux = ip + 64; I.d_conf = reinterpret_cast<float*>(ip + 72);
     }
     if (!I.h_report && !cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_report), 40 * sizeof(int)), "MTP pinned report", err)) return fail_init();
+    if (!I.h_ids) {
+        if (!cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_ids), (static_cast<size_t>(I.M) + 1) * sizeof(int)), "MTP pinned ids", err)) return fail_init();
+        I.h_arg = I.h_ids + I.M;
+    }
+    if (!I.ev_ids_done && !cu_ok(cudaEventCreateWithFlags(&I.ev_ids_done, cudaEventDisableTiming), "MTP ids event", err)) return fail_init();
+    I.h_ids_inflight = false;
     if (!target.embed.p) {
         const int rows = std::min(c.V, 65536);
         const size_t rb = static_cast<size_t>(c.D / 256) * 262;
@@ -582,6 +610,9 @@ void Q4Mtp::destroy() {
     I.tail = 0;
     for (int& v : I.gstate_step) v = 0;
     for (int& v : I.gstate_ref) v = 0;
+    if (I.ev_ids_done) { cudaEventDestroy(I.ev_ids_done); I.ev_ids_done = nullptr; }
+    I.h_ids_inflight = false;
+    if (I.h_ids) { cudaFreeHost(I.h_ids); I.h_ids = nullptr; I.h_arg = nullptr; }
     if (I.h_report) { cudaFreeHost(I.h_report); I.h_report = nullptr; }
     if (I.screen_buf) { cudaFree(I.screen_buf); I.screen_buf = nullptr; }
     if (I.emb_dev) { cudaFree(I.emb_dev); I.emb_dev = nullptr; }
@@ -608,6 +639,7 @@ void Q4Mtp::reset() {
     if (!I.arena) return;
     attn_state_reset(I.as, I.ast, I.s);
     cudaStreamSynchronize(I.s);
+    I.h_ids_inflight = false;
     if (I.use_kv_el) I.kv_el.shrink_to_initial();
     I.last_n = 0;
 }
@@ -664,7 +696,8 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
     } else {
         L::embed_s8k(tgt->embed.p, D, ids_dev, n, E, s);
     }
-    const bool w32 = mtp_wave32_enabled();
+    const RoundEnv& renv = get_round_env();
+    const bool w32 = renv.w32;
     L::fwht128(E, Ex, n, D, s);
     if (w32 && (D & 3) == 0 && is_aligned16(Ex) && is_aligned16(emb_n1) && is_aligned16(en)) {
         rms_rows_w32_kernel<<<n, 256, 0, s>>>(Ex, emb_n1, D, c.eps, en);
@@ -723,7 +756,7 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
     L::gemv_f32(sh_gate, 1, D, x, n, sg, s);
     sec("router_shared");
     L::fwht128(x, xr, n, D, s);
-    moe_routed(n);
+    moe_routed(n, renv.q4_fused_on, renv.q4_fused_blk);
     sec("moe_routed");
     if (w32) {
         gpu::moe_merge_inject(ye, rw, shy, sg, raw, n, c.top_k, D, c.hc, Rm, s);
@@ -773,13 +806,33 @@ bool Q4Mtp::step(const float* d_R, const int* toks, int n, int pos0, int* next_t
     };
     if (!I.ensure_kv(pos0 + n, err)) return false;
     ++I.prof_calls;
-    if (!cu_ok(cudaMemcpyAsync(I.d_ids, toks, n * sizeof(int), cudaMemcpyHostToDevice, s), "MTP ids H2D", err)) return false;
+    I.reset_round_env();
+    if (n == 1) {
+        gpu::write_scalar_i32(I.d_ids, toks[0], s);
+    } else {
+        if (I.h_ids_inflight && !cu_ok(cudaEventSynchronize(I.ev_ids_done), "MTP ids wait", err)) return false;
+        std::memcpy(I.h_ids, toks, static_cast<size_t>(n) * sizeof(int));
+        if (!cu_ok(cudaMemcpyAsync(I.d_ids, I.h_ids, static_cast<size_t>(n) * sizeof(int), cudaMemcpyHostToDevice, s), "MTP ids H2D", err)) return false;
+        if (!cu_ok(cudaEventRecord(I.ev_ids_done, s), "MTP ids record", err)) return false;
+        I.h_ids_inflight = true;
+    }
     if (!I.body(n, d_R, I.d_ids, 0, pos0, nullptr, next_tok ? I.d_arg : nullptr, sec, err)) return false;
     I.last_n = n;
-    if (next_tok && !cu_ok(cudaMemcpyAsync(next_tok, I.d_arg, sizeof(int), cudaMemcpyDeviceToHost, s), "MTP argmax D2H", err)) return false;
-    const bool okf = cu_ok(cudaStreamSynchronize(s), "MTP step", err);
-    sec("head_sync");
-    return okf;
+    if (next_tok) {
+        if (!cu_ok(cudaMemcpyAsync(I.h_arg, I.d_arg, sizeof(int), cudaMemcpyDeviceToHost, s), "MTP argmax D2H", err)) return false;
+        const bool okf = cu_ok(cudaStreamSynchronize(s), "MTP step", err);
+        I.h_ids_inflight = false;
+        if (okf) *next_tok = *I.h_arg;
+        sec("head_sync");
+        return okf;
+    }
+    if (profile) {
+        const bool okf = cu_ok(cudaStreamSynchronize(s), "MTP step", err);
+        I.h_ids_inflight = false;
+        sec("head_sync");
+        return okf;
+    }
+    return cu_ok(cudaGetLastError(), "MTP step", err);
 }
 
 

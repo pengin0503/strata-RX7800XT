@@ -1043,7 +1043,7 @@ class Host:
                     started = winproc.process_started(pid)     # one more try: the child may not be queryable yet
                 if started is not None:
                     payload["started"] = started   # tells this process from a later one with the same number
-        profiles._atomic(_child_marker(self.name, self.token), (json.dumps(payload) + "\n").encode("utf-8"))
+        profiles._atomic(_child_marker(self.name, self.token), (json.dumps(payload, allow_nan=False) + "\n").encode("utf-8"))
 
     def _host_arg(self) -> str:
         args = self.args or []
@@ -1666,7 +1666,7 @@ class Host:
             self._mark_child("no_child")           # (#4250) before the state exists: a host lost from here on, before it starts a server, is recoverable
             self.state_fd = _write_new(self.state_path, (json.dumps({"schema_version": 1, "profile": self.name,
                                                                      "socket": bound_address, "token": self.token,
-                                                                     "host_pid": os.getpid()}) + "\n").encode("utf-8"))
+                                                                     "host_pid": os.getpid()}, allow_nan=False) + "\n").encode("utf-8"))
             self.starting = True
             threading.Thread(target=self._startup, name="strata-owner-startup", daemon=True).start()
             while self.running:

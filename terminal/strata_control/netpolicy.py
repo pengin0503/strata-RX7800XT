@@ -237,7 +237,7 @@ class RefusalNote:
                 return
             p.parent.mkdir(parents=True, exist_ok=True)
             from strata_control import atomic
-            atomic.write_text(p, json.dumps(data, sort_keys=True))
+            atomic.write_text(p, json.dumps(data, sort_keys=True, allow_nan=False))
         except OSError:
             pass
 
@@ -364,6 +364,10 @@ def create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_ad
             last = exc
             if sock is not None:
                 sock.close()
+        except BaseException:
+            if sock is not None:
+                sock.close()
+            raise
     if last is not None and not isinstance(last, TimeoutError):
         raise last
     raise TimeoutError(f"{host} did not accept a connection within {limit:.0f} s")
@@ -443,9 +447,7 @@ def urlopen(request, timeout=None):
         if _OPENER is None:
             _OPENER = build_opener()
         opener = _OPENER
-    if timeout is None:
-        return opener.open(request)
-    return opener.open(request, timeout=timeout)
+    return opener.open(request, timeout=RETRY_CONNECT_S if timeout is None else timeout)
 
 
 # ------------------------------------------------------------------------------------------------ one request under the rule
@@ -488,7 +490,7 @@ def open_url(open_fn: Callable, request, *, host: str | None = None, say: Callab
                 if exc.code in RETRY_HTTP and not last:
                     try:
                         exc.close()
-                    except Exception:                            # noqa: BLE001
+                    except OSError:
                         pass
                     sleep(gap)
                     continue

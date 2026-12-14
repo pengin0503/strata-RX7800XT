@@ -236,7 +236,7 @@ int main(int argc, char** argv) {
                 for (int c = 0; c < per; ++c) {
                     const uint8_t* blob = arena + (size_t) (r.next() % E) * ebytes;
                     if (readonly) {   // the same bytes in the same order (gate row, up row, ..., down rows), only summed: what the memory system alone costs
-                        sink ^= read_expert(blob, f.gu_row, f.d_row, f.up_off, f.down_off, (int) f.n_ff, (int) f.n_embd);
+                        sink = sink ^ read_expert(blob, f.gu_row, f.d_row, f.up_off, f.down_off, (int) f.n_ff, (int) f.n_embd);
                         continue;
                     }
                     const void* ap[1] = {a0.data()};

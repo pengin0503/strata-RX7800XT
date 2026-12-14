@@ -1,5 +1,6 @@
 #include "strata/core/logit_bias.hpp"
 #include <cstdio>
+#include <cmath>
 #include <cstdlib>
 
 int main() {

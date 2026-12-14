@@ -14,9 +14,14 @@ MAX_RETRIES = 3
 POLL_SECONDS = 0.5
 
 
+_REQUIRED_MIB_RE = re.compile(
+    r'^not enough RAM to save the session '
+    r'\((\d+) MiB plus a floor of (\d+) MiB needed,'
+)
+
+
 def required_mib(error) -> int | None:
-    match = re.search(r'^not enough RAM to save the session '
-                      r'\((\d+) MiB plus a floor of (\d+) MiB needed,', str(error))
+    match = _REQUIRED_MIB_RE.search(str(error))
     # Each diagnostic term rounds bytes down; two MiB preserve admission headroom.
     return sum(map(int, match.groups())) + 2 if match else None
 

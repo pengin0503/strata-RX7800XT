@@ -42,13 +42,16 @@
 STRATA_SK_NS_OPEN
 namespace {
 
-inline void prefetch_128(const void* p) noexcept {
+inline void prefetch_sb(const void* p, size_t sb_b) noexcept {
 #if defined(STRATA_SK_AVX512_VNNI) || defined(STRATA_SK_AVX2)
     const char* pc = static_cast<const char*>(p);
-    _mm_prefetch(pc,      _MM_HINT_T0);
-    _mm_prefetch(pc + 64, _MM_HINT_T0);
+    _mm_prefetch(pc, _MM_HINT_T0);
+    if (sb_b > 64)  _mm_prefetch(pc + 64,  _MM_HINT_T0);
+    if (sb_b > 128) _mm_prefetch(pc + 128, _MM_HINT_T0);
+    if (sb_b > 192) _mm_prefetch(pc + 192, _MM_HINT_T0);
 #else
     (void) p;
+    (void) sb_b;
 #endif
 }
 
@@ -833,7 +836,7 @@ float dot_sk_q8_1_row(const uint8_t* raw, SkCode code, const BlockQ8_1_G64* x, s
 
     for (size_t s = 0; s < n_sb; ++s) {
         if (s + 2 < n_sb) {
-            prefetch_128(raw + (s + 2) * sb_b);
+            prefetch_sb(raw + (s + 2) * sb_b, sb_b);
 #if defined(STRATA_SK_AVX512_VNNI) || defined(STRATA_SK_AVX2)
             _mm_prefetch(reinterpret_cast<const char*>(x + (s + 2) * NUM_SUB), _MM_HINT_T0);
 #endif
@@ -872,7 +875,7 @@ void gemm_sk_q8_1(
             float acc[16]{};
             size_t sub_global = 0;
             for (size_t s = 0; s < n_sb; ++s) {
-                if (s + 2 < n_sb) prefetch_128(row + (s + 2) * sb_b);
+                if (s + 2 < n_sb) prefetch_sb(row + (s + 2) * sb_b, sb_b);
                 if (!dot_sk_sb_tile<false, false>(row + s * sb_b, code, xs, x_stride, t0, m_tile, sub_global, acc, nullptr)) return;
             }
             for (size_t t = 0; t < m_tile; ++t) out[(t0 + t) * nrows + r] = acc[t];
@@ -1127,9 +1130,17 @@ float dot_f32(const float* a, const float* b, size_t n) noexcept {
 #if defined(STRATA_SK_AVX512_VNNI)
     __m512 s0 = _mm512_setzero_ps(), s1 = _mm512_setzero_ps(), s2 = _mm512_setzero_ps(), s3 = _mm512_setzero_ps();
     for (; i + 64 <= n; i += 64) {
-        if (i + 128 < n) {
-            _mm_prefetch(reinterpret_cast<const char*>(a + i + 128), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(b + i + 128), _MM_HINT_T0);
+        if (i + 192 <= n) {
+            const char* pa = reinterpret_cast<const char*>(a + i + 128);
+            const char* pb = reinterpret_cast<const char*>(b + i + 128);
+            _mm_prefetch(pa,       _MM_HINT_T0);
+            _mm_prefetch(pa + 64,  _MM_HINT_T0);
+            _mm_prefetch(pa + 128, _MM_HINT_T0);
+            _mm_prefetch(pa + 192, _MM_HINT_T0);
+            _mm_prefetch(pb,       _MM_HINT_T0);
+            _mm_prefetch(pb + 64,  _MM_HINT_T0);
+            _mm_prefetch(pb + 128, _MM_HINT_T0);
+            _mm_prefetch(pb + 192, _MM_HINT_T0);
         }
         s0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i),      _mm512_loadu_ps(b + i),      s0);
         s1 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 16), _mm512_loadu_ps(b + i + 16), s1);
@@ -1180,6 +1191,52 @@ float dot_mx8_f32_row(
     size_t ncols) noexcept {
     if (weights_e4m3 == nullptr || scales_ue8m0 == nullptr || x == nullptr || ncols < 32) return 0.0f;
     const size_t n_blk = ncols / 32;
+#if defined(STRATA_SK_AVX512_VNNI)
+    // Avoid microcoded vgatherdps on Zen 5: 32 L1D LUT loads + 2x native 512-bit FMA per 32-weight block.
+    __m512 vacc0 = _mm512_setzero_ps();
+    __m512 vacc1 = _mm512_setzero_ps();
+    for (size_t b = 0; b < n_blk; ++b) {
+        if (b + 2 < n_blk) {
+            _mm_prefetch(reinterpret_cast<const char*>(weights_e4m3 + (b + 2) * 32), _MM_HINT_T0);
+            const char* px = reinterpret_cast<const char*>(x + (b + 2) * 32);
+            _mm_prefetch(px,      _MM_HINT_T0);
+            _mm_prefetch(px + 64, _MM_HINT_T0);
+        }
+        const __m512 vsc = _mm512_set1_ps(ue8m0_to_f32(scales_ue8m0[b]));
+        const uint8_t* w = weights_e4m3 + b * 32;
+        const float* xb = x + b * 32;
+        alignas(64) float tmp[32];
+        for (int j = 0; j < 32; j += 4) {
+            tmp[j + 0] = kE4M3Lut.v[w[j + 0]];
+            tmp[j + 1] = kE4M3Lut.v[w[j + 1]];
+            tmp[j + 2] = kE4M3Lut.v[w[j + 2]];
+            tmp[j + 3] = kE4M3Lut.v[w[j + 3]];
+        }
+        vacc0 = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_load_ps(tmp),      vsc), _mm512_loadu_ps(xb),      vacc0);
+        vacc1 = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_load_ps(tmp + 16), vsc), _mm512_loadu_ps(xb + 16), vacc1);
+    }
+    return _mm512_reduce_add_ps(_mm512_add_ps(vacc0, vacc1));
+#elif defined(STRATA_SK_AVX2)
+    __m256 vacc0 = _mm256_setzero_ps();
+    __m256 vacc1 = _mm256_setzero_ps();
+    for (size_t b = 0; b < n_blk; ++b) {
+        const __m256 vsc = _mm256_set1_ps(ue8m0_to_f32(scales_ue8m0[b]));
+        const uint8_t* w = weights_e4m3 + b * 32;
+        const float* xb = x + b * 32;
+        alignas(32) float tmp[32];
+        for (int j = 0; j < 32; j += 4) {
+            tmp[j + 0] = kE4M3Lut.v[w[j + 0]];
+            tmp[j + 1] = kE4M3Lut.v[w[j + 1]];
+            tmp[j + 2] = kE4M3Lut.v[w[j + 2]];
+            tmp[j + 3] = kE4M3Lut.v[w[j + 3]];
+        }
+        vacc0 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_load_ps(tmp +  0), vsc), _mm256_loadu_ps(xb +  0), vacc0);
+        vacc1 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_load_ps(tmp +  8), vsc), _mm256_loadu_ps(xb +  8), vacc1);
+        vacc0 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_load_ps(tmp + 16), vsc), _mm256_loadu_ps(xb + 16), vacc0);
+        vacc1 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_load_ps(tmp + 24), vsc), _mm256_loadu_ps(xb + 24), vacc1);
+    }
+    return hsum_ps_avx2(_mm256_add_ps(vacc0, vacc1));
+#else
     float total = 0.0f;
     for (size_t b = 0; b < n_blk; ++b) {
         const float sc = ue8m0_to_f32(scales_ue8m0[b]);
@@ -1195,6 +1252,7 @@ float dot_mx8_f32_row(
         total += ((acc0 + acc1) + (acc2 + acc3)) * sc;
     }
     return total;
+#endif
 }
 
 void dequant_paired2_sk_rows(
@@ -1252,7 +1310,7 @@ void gemv_paired2_sk_q8_1(
         float acc1 = 0.0f;
         size_t sub_global = 0;
         for (size_t s = 0; s < sb_per_pair; ++s) {
-            if (s + 2 < sb_per_pair) prefetch_128(pr + (s + 2) * sb_b);
+            if (s + 2 < sb_per_pair) prefetch_sb(pr + (s + 2) * sb_b, sb_b);
             if (!dot_sk_sb_tile<true, true>(pr + s * sb_b, code, x, sub_per_row, 0, 1, sub_global, &acc0, &acc1)) return;
         }
         out[2 * p]     = acc0;
@@ -1290,7 +1348,7 @@ void gemm_paired2_sk_q8_1(
             float acc1[16]{};
             size_t sub_global = 0;
             for (size_t s = 0; s < sb_per_pair; ++s) {
-                if (s + 2 < sb_per_pair) prefetch_128(pr + (s + 2) * sb_b);
+                if (s + 2 < sb_per_pair) prefetch_sb(pr + (s + 2) * sb_b, sb_b);
                 if (!dot_sk_sb_tile<true, false>(pr + s * sb_b, code, xs, sub_per_row, t0, m_tile, sub_global, acc0, acc1)) return;
             }
             for (size_t t = 0; t < m_tile; ++t) {

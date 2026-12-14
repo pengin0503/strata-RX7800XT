@@ -41,7 +41,7 @@ pub struct Options {
 }
 
 pub fn parse_args(args: &[String], ui_env: Option<&str>) -> Options {
-    let mut o = Options { browser: matches!(ui_env.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("browser")), ..Options::default() };
+    let mut o = Options { browser: ui_env.is_some_and(|v| v.trim().eq_ignore_ascii_case("browser")), ..Options::default() };
     for a in args.iter().skip(1) {
         match a.as_str() {
             "--browser" => o.browser = true,
@@ -108,9 +108,11 @@ pub fn write_session(s: &Session) {
     }
     let text = serde_json::json!({ "pid": s.pid, "port": s.port, "token": s.token, "mode": s.mode }).to_string();
     let file_name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or(std::borrow::Cow::Borrowed("app-session.json"));
-    let tmp = path.with_file_name(format!("{file_name}.{}.tmp", std::process::id()));
+    let token = crate::random_token();
+    let nonce = token.get(..8).unwrap_or("0");
+    let tmp = path.with_file_name(format!("{file_name}.{}.{nonce}.tmp", std::process::id()));
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -417,6 +419,7 @@ pub fn restart_after_update() -> i32 {
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+        #[cfg(target_os = "linux")]
         close_fds_in_child(&mut cmd);
     }
     match cmd.spawn() {

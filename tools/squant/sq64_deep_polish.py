@@ -365,21 +365,21 @@ class DeepScaleQATModule(nn.Module):
         if engram is not None:
             try:
                 engram.close()
-            except Exception:
+            except (OSError, RuntimeError):
                 pass
             self.engram = None
         mm = getattr(self, "mm", None)
         if mm is not None:
             try:
                 mm.close()
-            except Exception:
+            except (OSError, RuntimeError):
                 pass
             self.mm = None
         fp = getattr(self, "fp", None)
         if fp is not None:
             try:
                 fp.close()
-            except Exception:
+            except (OSError, RuntimeError):
                 pass
             self.fp = None
 

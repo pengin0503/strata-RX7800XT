@@ -80,6 +80,7 @@ __device__ __forceinline__ uint2 ntload2(const uint2* p) {
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
 
 #define STRATA_GR_DPP(v, ctrl) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), ctrl, 0xf, 0xf, false))
+#define STRATA_GR_DPP_MAX(v, ctrl) __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), ctrl, 0xf, 0xf, false))
 
 __device__ __forceinline__ float wsum(float v) {
     v += STRATA_GR_DPP(v, 0xB1);
@@ -91,18 +92,18 @@ __device__ __forceinline__ float wsum(float v) {
 }
 
 __device__ __forceinline__ float max8(float v) {
-    v = fmaxf(v, STRATA_GR_DPP(v, 0x161));
-    v = fmaxf(v, STRATA_GR_DPP(v, 0x162));
-    v = fmaxf(v, STRATA_GR_DPP(v, 0x164));
+    v = fmaxf(v, STRATA_GR_DPP_MAX(v, 0x161));
+    v = fmaxf(v, STRATA_GR_DPP_MAX(v, 0x162));
+    v = fmaxf(v, STRATA_GR_DPP_MAX(v, 0x164));
     return v;
 }
 
 __device__ __forceinline__ float wmax32(float v) {
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false)));
-    v = fmaxf(v, STRATA_GR_DPP(v, 0x168));
-    v = fmaxf(v, STRATA_GR_DPP(v, 0x164));
-    v = fmaxf(v, STRATA_GR_DPP(v, 0x162));
-    v = fmaxf(v, STRATA_GR_DPP(v, 0x161));
+    v = fmaxf(v, STRATA_GR_DPP_MAX(v, 0x168));
+    v = fmaxf(v, STRATA_GR_DPP_MAX(v, 0x164));
+    v = fmaxf(v, STRATA_GR_DPP_MAX(v, 0x162));
+    v = fmaxf(v, STRATA_GR_DPP_MAX(v, 0x161));
     return v;
 }
 
@@ -188,7 +189,7 @@ __device__ __forceinline__ void stage_down_xs(const RdnaGr& m, float (&xs)[T][H]
 template <int T, int RW>
 __global__ void STRATA_GR_LAUNCH_BOUNDS(TH, (T <= 4 ? 2 : 1)) rdna_gr_down(RdnaGr m) {
     __shared__ __align__(16) float xs[T][H];
-    __shared__ float sq[WV][T];
+    __shared__ __align__(16) float sq[WV][T];
     static_assert(sizeof(xs) + sizeof(sq) <= kGfx1101MaxLdsBytes,
                   "rdna_gr_down LDS exceeds gfx1101 64 KB/CU");
     const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
@@ -279,8 +280,8 @@ __device__ __forceinline__ void inject_slice(const RdnaGr& m, int slice) {
 template <int T, int RW>
 __device__ __forceinline__ void down_a8_body(const RdnaGr& m, const int bx, const int by) {
     __shared__ __align__(16) uint32_t xq[T][H / 4];
-    __shared__ float xd[T][H / 32];
-    __shared__ float sq[WV][T];
+    __shared__ __align__(16) float xd[T][H / 32];
+    __shared__ __align__(16) float sq[WV][T];
     static_assert(sizeof(xq) + sizeof(xd) + sizeof(sq) <= kGfx1101MaxLdsBytes,
                   "rdna_gr_down_a8 LDS exceeds gfx1101 64 KB/CU");
     const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
@@ -401,12 +402,13 @@ __device__ __forceinline__ void q8_tail(const RdnaGr& m, int d0) {
 template <int T, bool A8 = false>
 __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     __shared__ __align__(16) uint32_t loq[A8 ? T : 1][LR / 4];
-    __shared__ float lod[A8 ? T : 1][LR / 32];
+    __shared__ __align__(16) float lod[A8 ? T : 1][LR / 32];
     __shared__ __align__(16) float lo[T][LR];
-    __shared__ float rs[T][HC];
+    __shared__ __align__(16) float rs[T][HC];
+    __shared__ __align__(16) float gw[T][HC];
     // +1 float stride padding (17 dwords, gcd(17, 32) == 1) prevents LDS bank conflicts in HC reduction.
     constexpr int kUcStride = UC + 1;
-    __shared__ float g[T][HC][kUcStride];
+    __shared__ __align__(16) float g[T][HC][kUcStride];
     static_assert(sizeof(loq) + sizeof(lod) + sizeof(lo) + sizeof(rs) + sizeof(g) <= kGfx1101MaxLdsBytes,
                   "rdna_gr_up LDS exceeds gfx1101 64 KB/CU");
     const int t = threadIdx.x;
@@ -435,6 +437,7 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
         const float denom = fmaxf(s / (float) N + m.a[k].eps, kGrSubnormalFloor);
         rs[k][cs] = isfinite(denom) ? rsqrtf(denom) : 0.0f;
         if (bx == 0) m.a[k].rs[cs] = rs[k][cs];
+        gw[k][cs] = m.a[k].apply ? 2.0f * sigm(m.a[k].inj_prev[cs] / (float) HC) : 0.0f;
     }
     STRATA_HIP_LDS_BARRIER();
     for (int idx = t; idx < T * PR; idx += TH) {
@@ -479,7 +482,7 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
             const FusedGrArgs& a = m.a[k];
             float r = __ldg(a.R + i);
             if (a.apply) {
-                r = fmaf(a.bo_prev[d], 2.0f * sigm(a.inj_prev[c] / (float) HC), r);
+                r = fmaf(a.bo_prev[d], gw[k][c], r);
                 a.R_out[i] = r;
             }
             g[k][c][dd] = r * wn * rs[k][c] * sigm(acc[k]);
@@ -552,7 +555,7 @@ constexpr int kDownStreamMinBlocks =
 template <int T, int RW>
 __global__ void STRATA_GR_LAUNCH_BOUNDS(TH, kDownStreamMinBlocks<T>) rdna_gr_down_stream(RdnaGr m) {
     __shared__ __align__(16) float xs[T][H];
-    __shared__ float sq[WV][T];
+    __shared__ __align__(16) float sq[WV][T];
     static_assert(sizeof(xs) + sizeof(sq) <= kGfx1101MaxLdsBytes,
                   "rdna_gr_down_stream LDS exceeds gfx1101 64 KB/CU");
     const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
@@ -618,9 +621,10 @@ __global__ void STRATA_GR_LAUNCH_BOUNDS(TH, kDownStreamMinBlocks<T>) rdna_gr_dow
 template <int T, int UC_CUR, int TH_CUR>
 __device__ __forceinline__ void up_stream_body(const RdnaGr& m) {
     __shared__ __align__(16) float lo[T][LR];
-    __shared__ float rs[T][HC];
+    __shared__ __align__(16) float rs[T][HC];
+    __shared__ __align__(16) float gw[T][HC];
     constexpr int kUcCurStride = UC_CUR + 1;
-    __shared__ float g[T][HC][kUcCurStride];
+    __shared__ __align__(16) float g[T][HC][kUcCurStride];
     static_assert(sizeof(lo) + sizeof(rs) + sizeof(g) <= kGfx1101MaxLdsBytes,
                   "rdna_gr_up_stream LDS exceeds gfx1101 64 KB/CU");
     const int bx = blockIdx.x;
@@ -635,6 +639,7 @@ __device__ __forceinline__ void up_stream_body(const RdnaGr& m) {
         const float denom = fmaxf(s / (float) N + m.a[k].eps, kGrSubnormalFloor);
         rs[k][cs] = isfinite(denom) ? rsqrtf(denom) : 0.0f;
         if (bx == 0) m.a[k].rs[cs] = rs[k][cs];
+        gw[k][cs] = m.a[k].apply ? 2.0f * sigm(m.a[k].inj_prev[cs] / (float) HC) : 0.0f;
     }
     STRATA_HIP_LDS_BARRIER();
     for (int idx = t; idx < T * PR; idx += TH_CUR) {
@@ -676,7 +681,7 @@ __device__ __forceinline__ void up_stream_body(const RdnaGr& m) {
             const FusedGrArgs& a = m.a[k];
             float r = __ldg(a.R + i);
             if (a.apply) {
-                r = fmaf(a.bo_prev[d], 2.0f * sigm(a.inj_prev[c] / (float) HC), r);
+                r = fmaf(a.bo_prev[d], gw[k][c], r);
                 a.R_out[i] = r;
             }
             g[k][c][dd] = r * wn * rs[k][c] * sigm(acc[k]);

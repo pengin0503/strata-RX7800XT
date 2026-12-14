@@ -25,7 +25,7 @@ __device__ __forceinline__ int warp_shfl_xor_i32(int v) {
         return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
     } else {
         static_assert(O == 1 || O == 2 || O == 4 || O == 8, "invalid DPP row_xmask");
-        return __builtin_amdgcn_mov_dpp(v, 0x160 | O, 0xF, 0xF, false);
+        return __builtin_amdgcn_update_dpp(v, v, 0x160 | O, 0xF, 0xF, false);
     }
 #else
     return __shfl_xor_sync(0xFFFFFFFFu, v, O);

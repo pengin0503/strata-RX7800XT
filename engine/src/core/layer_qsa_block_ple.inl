@@ -382,9 +382,10 @@ bool block_layer_pre(const WeightTable& tables, const ModelGeometry& g, int64_t 
     // the device half: `ple_block` reading `emb_dev`, and the history shift.
     const bool fused = g_fused_gr && stage_prefix == 0 && half == 0 &&
                        strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr);
+    const bool run0 = stage_prefix > 0 ? (stage_prefix >= 1) : (half == 0 || half == 1);
     // layer-1's FFN write has not been applied to R yet - unless a control vector follows it, which needs R
     bool pending_ffn = fused && layer > 0 && !strata::kernels::cvec().covers(layer - 1);
-    if (ple != nullptr && ple->ready() && layer == 1 && (half == 0 || half == 1)) {
+    if (ple != nullptr && ple->ready() && layer == 1 && run0) {
         if (pending_ffn) {
             const strata::kernels::GrShapes gs0{g.n_embd, g.hc, g.hc_lr};
             gr_write(bb.R, bb.block_out, bb.inject2, gs0, bb.R, stream);
@@ -435,7 +436,6 @@ if (!w_norm[h]->data || !w_inject[h]->data || (!w_down[h]->data && !w_down[h]->h
 float* R = bb.R;
     // R0.11: WHICH STAGES TO RUN.  `stage_prefix == 0` means "as `half` says", so every caller that predates
     // this parameter is bit-for-bit unaffected; `stage_prefix == k` runs stages 0..k-1 and ignores `half`.
-    const bool run0 = stage_prefix > 0 ? (stage_prefix >= 1) : (half == 0 || half == 1);
     const bool run1 = stage_prefix > 0 ? (stage_prefix >= 2) : (half == 0 || half == 1);
     const bool run2 = stage_prefix > 0 ? (stage_prefix >= 3) : (half == 0 || half == 1);
     const bool run3 = stage_prefix > 0 ? (stage_prefix >= 4) : (half == 0 || half == 2);
@@ -497,17 +497,6 @@ inline bool ple_layer_predictive_prefetch_enabled() noexcept {
     return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
 
-inline uint32_t ple_layer_queue_depth() noexcept {
-    constexpr uint32_t kDefaultDepth = 32u;
-    constexpr uint32_t kMaxDepth = 256u;
-    const char* v = std::getenv("STRATA_PLE_QUEUE_DEPTH");
-    if (v == nullptr || v[0] == '\0') return kDefaultDepth;
-    char* end = nullptr;
-    const long long parsed = std::strtoll(v, &end, 10);
-    if (end == v || *end != '\0' || parsed <= 0) return kDefaultDepth;
-    return parsed > static_cast<long long>(kMaxDepth) ? kMaxDepth : static_cast<uint32_t>(parsed);
-}
-
 inline uint64_t ple_layer_ram_cache_mib() noexcept {
     constexpr uint64_t kDefaultMib = 512ull;
     constexpr uint64_t kMaxMib = 8192ull;
@@ -558,27 +547,6 @@ public:
     static constexpr size_t kWays = 8u;
     static constexpr size_t kElems = static_cast<size_t>(strata::kernels::NG_N_EMBD);
     static constexpr size_t kEntryBytes = kElems * sizeof(float);
-
-    // Single-lock batch residency filter for MTP draft prefetching (avoids N lock acquisitions per token).
-    void filter_missing_batch(const PleLayerTokenKey* keys, size_t n, uint64_t budget_mib, uint8_t* is_missing) {
-        std::lock_guard<std::mutex> lk(mu_);
-        ensure_budget_locked_(budget_mib);
-        if (num_sets_ == 0u) {
-            std::memset(is_missing, 1, n);
-            return;
-        }
-        for (size_t i = 0u; i < n; ++i) {
-            const size_t base = static_cast<size_t>(keys[i].hash() & (num_sets_ - 1u)) * kWays;
-            bool found = false;
-            for (size_t w = 0u; w < kWays; ++w) {
-                if (meta_[base + w].valid && meta_[base + w].key == keys[i]) {
-                    found = true;
-                    break;
-                }
-            }
-            is_missing[i] = found ? 0u : 1u;
-        }
-    }
 
     // Single-lock hot-path lookup + pending staging (eliminates double lock & intermediate hit_buf copy).
     bool lookup_and_set_pending(const strata::kernels::PleTable* table, const PleLayerTokenKey& key,
@@ -743,47 +711,6 @@ inline PleLayerTokenKey make_ple_layer_key(const PleRun& p, int32_t tok, int32_t
 }
 
 }  // namespace
-
-/// Bounded-queue predictive async direct-IO prefetch for MTP draft tokens before verification lands.
-/// Guarded by dynamic STRATA_PLE_PREDICTIVE_PREFETCH=1 and STRATA_PLE_QUEUE_DEPTH; skips RAM-cached tokens.
-size_t ple_prefetch_mtp_draft_tokens(const PleRun& p, const int32_t* draft_tokens, size_t n_draft,
-                                     const int32_t* prev2) {
-    if (!ple_layer_predictive_prefetch_enabled() || !p.ready() || draft_tokens == nullptr || n_draft == 0u) {
-        return 0u;
-    }
-    const uint32_t max_q = ple_layer_queue_depth();
-    const uint64_t cache_mib = ple_layer_ram_cache_mib();
-    const size_t limit = std::min<size_t>(n_draft, static_cast<size_t>(max_q));
-    PleLayerTokenKey keys[256];
-    int32_t hists[256][2];
-    uint8_t missing[256];
-    int32_t hist[2] = {prev2 != nullptr ? prev2[0] : strata::kernels::TOKEN_NULL,
-                       prev2 != nullptr ? prev2[1] : strata::kernels::TOKEN_NULL};
-    for (size_t i = 0u; i < limit; ++i) {
-        const int32_t tok = draft_tokens[i];
-        hists[i][0] = hist[0];
-        hists[i][1] = hist[1];
-        keys[i] = make_ple_layer_key(p, tok, hist[0], hist[1]);
-        hist[0] = hist[1];
-        hist[1] = tok;
-    }
-    if (cache_mib == 0ull) {
-        std::memset(missing, 1, limit);
-    } else {
-        ple_layer_ram_cache().filter_missing_batch(keys, limit, cache_mib, missing);
-    }
-    size_t prefetched = 0u;
-    for (size_t i = 0u; i < limit; ++i) {
-        if (missing[i] != 0u) {
-            const int32_t tok = draft_tokens[i];
-            uint32_t rows[strata::kernels::PLE_N_HEADS];
-            strata::kernels::ngram_rows(&tok, hists[i], 1, p.consts, rows);
-            p.table->prefetch_rows(rows);
-            ++prefetched;
-        }
-    }
-    return prefetched;
-}
 
 bool ple_issue_token(const PleRun& p, std::string& err) {
     if (!p.ready()) { err = "ple_issue_token: the PLE run is not ready"; return false; }

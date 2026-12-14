@@ -184,12 +184,13 @@ fn control_dir(res: &Path) -> Option<PathBuf> {
 /// ROCm 10.2 shared libraries on Ubuntu 24.04.5 LTS even inside an AppImage or desktop launcher.
 #[cfg(target_os = "linux")]
 pub(crate) fn rocm_ld_library_path(rocm_path: Option<&str>, existing_ld: Option<&str>) -> Option<String> {
-    let root = rocm_path
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/opt/rocm"));
-    let mut merged: Vec<String> = Vec::new();
+    let root = Path::new(
+        rocm_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("/opt/rocm"),
+    );
+    let mut merged: Vec<String> = Vec::with_capacity(8);
     for sub in ["lib", "lib64"] {
         let dir = root.join(sub);
         if dir.is_dir() {
@@ -520,7 +521,9 @@ fn start_host(app: &tauri::AppHandle) -> Result<u16, String> {
     // The signed app updater (Tauri) is reached by the host through a token-protected loopback bridge.
     let bridge = updater::start(app, random_token(), port);
     updater::apply_env(&mut cmd, app, bridge.as_ref());
-    *app.state::<ShutdownToken>().0.lock().unwrap_or_else(|e| e.into_inner()) = Some(token);
+    if let Some(st) = app.try_state::<ShutdownToken>() {
+        *st.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(token);
+    }
 
     // The host's lines go to the run log (a packaged Windows app has no console, so they were lost before).
     let log = desktoplog::run_log();
@@ -542,8 +545,12 @@ fn start_host(app: &tauri::AppHandle) -> Result<u16, String> {
     } else {
         None
     };
-    *app.state::<HostProcess>().0.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
-    *app.state::<HostPort>().0.lock().unwrap_or_else(|e| e.into_inner()) = Some(port);
+    if let Some(st) = app.try_state::<HostProcess>() {
+        *st.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+    }
+    if let Some(st) = app.try_state::<HostPort>() {
+        *st.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(port);
+    }
 
     // Give Node ~60 ms to initialize and bind (or wake immediately once it prints its ready line) before probing.
     match ready_rx {
@@ -555,7 +562,7 @@ fn start_host(app: &tauri::AppHandle) -> Result<u16, String> {
 
     let state_app = app.clone();
     wait_for_health(port, Duration::from_secs(60), move || {
-        let state = state_app.state::<HostProcess>();
+        let state = state_app.try_state::<HostProcess>()?;
         let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
         match guard.as_mut().map(|c| c.try_wait()) {
             Some(Ok(Some(status))) => Some(format!("exit status {status}")),
@@ -600,20 +607,15 @@ fn kill_host(app: &tauri::AppHandle) {
 /// then always reap with `wait()` so neither zombie children nor orphaned `strata-serve` / WebKit processes leak.
 #[cfg(target_os = "linux")]
 pub(crate) fn terminate_child_process_group(child: &mut Child) {
-    extern "C" {
-        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
-    }
-    const SIGTERM: std::ffi::c_int = 15;
-    const SIGKILL: std::ffi::c_int = 9;
     if let Ok(Some(_)) = child.try_wait() {
         return;
     }
     let pid = child.id();
     if pid > 1 && pid <= i32::MAX as u32 {
-        let pgid = -(pid as std::ffi::c_int);
+        let pgid = -(pid as libc::pid_t);
         // SAFETY: `pgid` is strictly negative (< -1), targeting only the child's own process group.
         unsafe {
-            let _ = kill(pgid, SIGTERM);
+            let _ = libc::kill(pgid, libc::SIGTERM);
         }
         let grace = Instant::now() + Duration::from_millis(500);
         while Instant::now() < grace {
@@ -623,7 +625,7 @@ pub(crate) fn terminate_child_process_group(child: &mut Child) {
             std::thread::sleep(Duration::from_millis(25));
         }
         unsafe {
-            let _ = kill(pgid, SIGKILL);
+            let _ = libc::kill(pgid, libc::SIGKILL);
         }
     }
     let _ = child.kill();
@@ -677,7 +679,7 @@ fn main() {
     // JSON report and exits 0/1. This is what makes the shipped artifact verifiable without a human
     // at the screen — the lesson from the Electron attempt, where a packaged app that never started
     // its host hung with no output at all.
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
     // Windows and macOS: the run log and the panic hook come first, before anything that can fail. A start that goes wrong then leaves a
     // log, a crash file and a message box instead of a process that is gone with 0xc0000409 and nothing else (Linux: supervisor.rs).
     #[cfg(not(target_os = "linux"))]
@@ -732,7 +734,7 @@ fn run_embedded() {
     // macOS: WKWebView ends the page's web content process under memory pressure and leaves a blank window; the page is loaded again (#5079).
     #[cfg(target_os = "macos")]
     let builder = builder.on_web_content_process_terminate(|webview| {
-        let port = *webview.app_handle().state::<HostPort>().0.lock().unwrap_or_else(|e| e.into_inner());
+        let port = webview.app_handle().try_state::<HostPort>().and_then(|s| *s.0.lock().unwrap_or_else(|e| e.into_inner()));
         let Some(port) = port else { return };
         let failed = webview.url().ok().map(|u| u.to_string());
         let target = webview.clone();
@@ -768,7 +770,7 @@ fn run_embedded() {
                     desktoplog::startup_failed(&e)
                 }
             };
-            let shell_token = handle.state::<ShutdownToken>().0.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+            let shell_token = handle.try_state::<ShutdownToken>().and_then(|s| s.0.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap_or_default();
             if let Err(e) = open_window(app, port, &shell_token) {
                 kill_host(&handle);
                 desktoplog::startup_failed(&format!("the Strata window could not be opened: {e}"))
@@ -1080,7 +1082,7 @@ fn hand_over_drop(window: tauri::WebviewWindow, port: u16, token: String, paths:
             Some(&body),
         );
         let files = match answer {
-            Ok((status, text)) if status.contains(" 200") => serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v.get("files").cloned()),
+            Ok((status, text)) if status.contains(" 200") => serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|mut v| v.get_mut("files").map(serde_json::Value::take)),
             Ok((status, _)) => { eprintln!("[strata] the host did not take the dropped files: {status}"); None }
             Err(e) => { eprintln!("[strata] the dropped files could not be handed to the host: {e}"); None }
         };

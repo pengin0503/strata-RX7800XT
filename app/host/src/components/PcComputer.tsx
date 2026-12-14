@@ -21,10 +21,24 @@ export function PcComputer(props: Omit<React.ComponentProps<typeof PcFitCard>, '
   const ramUsed = bytesGb(nativeHw?.ram_used) ?? hostRamUsed;
   const diskRead = useStore(s => tenth(s.monitor?.hardware?.diskReadGbs));
   useEffect(() => {
-    const ask = () => { if (typeof document === 'undefined' || document.visibilityState !== 'hidden') void api.get('/api/monitor').catch(() => undefined); };
+    let controller: AbortController | null = null;
+    const ask = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      controller?.abort();
+      controller = new AbortController();
+      void api.get('/api/monitor', controller.signal).catch(() => undefined);
+    };
+    const onVisible = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') ask();
+    };
     ask();
     const timer = setInterval(ask, 10000);
-    return () => clearInterval(timer);
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(timer);
+      controller?.abort();
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
+    };
   }, []);
   const vramTotal = bytesGb(nativeHw?.gpu_mem_total) ?? props.vramAllGb ?? props.vramGb;
   const live: PcLive = {

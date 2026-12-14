@@ -87,6 +87,7 @@ export function NativeOperations() {
         let alive = true;
         let inFlight = false;
         let controller: AbortController | null = null;
+        let lastKey = '';
         const read = () => {
             if (inFlight || (typeof document !== 'undefined' && document.hidden))
                 return;
@@ -96,11 +97,26 @@ export function NativeOperations() {
             controller = current;
             void api.get<{
                 logs: typeof logs;
-            }>('/api/native/logs', current.signal).then(value => { if (alive && !current.signal.aborted && Array.isArray(value?.logs)) setLogs(value.logs); }).catch(() => { }).finally(() => { inFlight = false; });
+            }>('/api/native/logs', current.signal).then(value => {
+                if (!alive || current.signal.aborted || !Array.isArray(value?.logs)) return;
+                const first = value.logs[0];
+                const last = value.logs[value.logs.length - 1];
+                const key = `${value.logs.length}:${first?.at ?? ''}:${last?.at ?? ''}:${last?.line ?? ''}`;
+                if (key !== lastKey) { lastKey = key; setLogs(value.logs); }
+            }).catch(() => { }).finally(() => { inFlight = false; });
+        };
+        const onVisible = () => {
+            if (typeof document !== 'undefined' && document.visibilityState === 'visible') read();
         };
         read();
         const timer = setInterval(read, 2000);
-        return () => { alive = false; controller?.abort(); clearInterval(timer); };
+        if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible);
+        return () => {
+            alive = false;
+            controller?.abort();
+            clearInterval(timer);
+            if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
+        };
     }, [showLogs]);
     // The window cannot save a download, so the host writes the file to Downloads and says where.
     async function saveLogs() {

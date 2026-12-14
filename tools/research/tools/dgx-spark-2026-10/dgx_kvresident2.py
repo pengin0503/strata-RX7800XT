@@ -9,6 +9,7 @@ import random
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -42,7 +43,7 @@ def run(cfg_name, tag, port=8091):
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=5) as r:
                     if r.status == 200:
                         break
-            except Exception:
+            except (urllib.error.URLError, OSError):
                 pass
             time.sleep(3)
         prompt = build(int(sys.argv[2]) if len(sys.argv) > 2 else 47000, random.Random(7))

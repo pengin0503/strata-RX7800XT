@@ -59,6 +59,7 @@ void PleHash::init(int ngram_size, int heads_per_ngram, int64_t vocab_base, int 
 }
 
 void PleHash::rows(const int32_t* tok, int n, const int32_t* ctx, uint32_t* out) const {
+    if (n <= 0 || ngram < 2 || ngram > 8) return;
     const int c = ngram - 1;
     const size_t total = static_cast<size_t>(c) + static_cast<size_t>(n);
     int32_t stack_hist[64];
@@ -73,18 +74,19 @@ void PleHash::rows(const int32_t* tok, int n, const int32_t* ctx, uint32_t* out)
     for (int i = 0; i < n; ++i) {
         const int p = c + i;
         int64_t sh[8];   // shifted tokens 0..ngram-1
-        for (int s = 0; s < ngram; ++s) {
-            bool ok = p - s >= 0;
-            for (int q = p - s; ok && q < p; ++q)   // an EOS between the source and the current position cuts the context
-                if (hist[q] == eos) ok = false;
+        sh[0] = hist[p];
+        bool ok = true;
+        for (int s = 1; s < ngram; ++s) {
+            if (ok && (p - s < 0 || hist[p - s] == eos)) ok = false;
             sh[s] = ok ? hist[p - s] : eos;
         }
+        uint64_t mixed = static_cast<uint64_t>(sh[0]) * mult[0];
         for (int g = 2; g <= ngram; ++g) {
-            uint64_t mixed = static_cast<uint64_t>(sh[0]) * mult[0];
-            for (int pos = 1; pos < g; ++pos) mixed ^= static_cast<uint64_t>(sh[pos]) * mult[pos];
+            mixed ^= static_cast<uint64_t>(sh[g - 1]) * mult[g - 1];
             for (int hh = 0; hh < heads_per; ++hh) {
                 const int head = (g - 2) * heads_per + hh;
-                out[static_cast<size_t>(i) * n_heads + head] = static_cast<uint32_t>(mixed % vocab[head] + offset[head]);
+                const uint64_t v = vocab[head];
+                out[static_cast<size_t>(i) * n_heads + head] = v > 0 ? static_cast<uint32_t>(mixed % v + offset[head]) : static_cast<uint32_t>(offset[head]);
             }
         }
     }

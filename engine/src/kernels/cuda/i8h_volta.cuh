@@ -47,8 +47,14 @@ __device__ __forceinline__ uint2 i8h_cvt4(uint32_t w) {
     const uint32_t c = w ^ 0x80808080u;
     const uint32_t lo = __byte_perm(c, 0x64646464u, 0x5140), hi = __byte_perm(c, 0x64646464u, 0x7362);
     const __half2 m = __floats2half2_rn(1152.0f, 1152.0f);
-    const __half2 l = __hsub2(*(const __half2*) &lo, m), h = __hsub2(*(const __half2*) &hi, m);
-    return make_uint2(*(const uint32_t*) &l, *(const uint32_t*) &h);
+    __half2 lo_h, hi_h;
+    __builtin_memcpy(&lo_h, &lo, sizeof(lo_h));
+    __builtin_memcpy(&hi_h, &hi, sizeof(hi_h));
+    const __half2 l = __hsub2(lo_h, m), h = __hsub2(hi_h, m);
+    uint32_t lu, hu;
+    __builtin_memcpy(&lu, &l, sizeof(lu));
+    __builtin_memcpy(&hu, &h, sizeof(hu));
+    return make_uint2(lu, hu);
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700

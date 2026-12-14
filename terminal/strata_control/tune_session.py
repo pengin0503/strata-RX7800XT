@@ -397,7 +397,7 @@ class WorkerEngine:
             finally:
                 try:
                     e.close()
-                except Exception:  # noqa: BLE001
+                except OSError:
                     pass
             reason = f"the worker refused the request ({e.code}): {err_body!r}"
             status = "NO_TOKENS"
@@ -602,13 +602,7 @@ class WorkerSession:
             engine_log.write_text("", encoding="utf-8")
             cfg.update({"api_key": key, "port": port, "host": "127.0.0.1", "open_browser": False, "log": str(engine_log)})
             cfg_path = self.workdir / f"run-{n}.json"
-            cfg_tmp = self.workdir / f".run-{n}.json.tmp"
-            try:
-                cfg_tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
-                atomic.replace(cfg_tmp, cfg_path)
-            except BaseException:
-                cfg_tmp.unlink(missing_ok=True)
-                raise
+            atomic.write_text(cfg_path, json.dumps(cfg, indent=1, allow_nan=False))
             spawn_env = quiet_crash_env(dict(os.environ))      # no debugger on a user's machine (strata_control/childenv.py)
             spawn_env.update(self.extra_env)
             spawn_env.pop("STRATA_API_KEY", None)        # the server reads this variable before the config's "api_key": the worker answers only to the key made for it (#5056)
@@ -697,7 +691,7 @@ class WorkerSession:
                                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                             timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                                         )
-                                    except Exception:      # noqa: BLE001
+                                    except (OSError, subprocess.SubprocessError):
                                         pass
                                     if proc.poll() is None:
                                         proc.kill()

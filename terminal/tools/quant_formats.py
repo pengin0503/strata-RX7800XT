@@ -14,9 +14,12 @@ import argparse
 import glob
 import io
 import json
+import os
 import pathlib
 import re
 import sys
+import tempfile
+import urllib.parse
 import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -43,8 +46,11 @@ class RangeFile(io.RawIOBase):
     def _fill(self, need_to: int) -> None:
         while self.buf_at + len(self.buf) < need_to:
             start = self.buf_at + len(self.buf)
+            if urllib.parse.urlparse(self.url).scheme not in ("http", "https"):
+                raise ValueError(f"unsupported URL scheme: {self.url!r}")
             req = urllib.request.Request(self.url, headers={"Range": f"bytes={start}-{start + self.CHUNK - 1}"})
-            data = urllib.request.urlopen(req, timeout=120).read()
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                data = resp.read()
             if not data:
                 raise EOFError(self.url)
             self.buf += data
@@ -72,7 +78,8 @@ class Header(G.GGUFFile):
 
 
 def hf_headers(repo: str, rev: str, d: str) -> list[Header]:
-    tree = json.load(urllib.request.urlopen(f"https://huggingface.co/api/models/{repo}/tree/{rev}/{d}", timeout=60))
+    with urllib.request.urlopen(f"https://huggingface.co/api/models/{repo}/tree/{rev}/{d}", timeout=60) as resp:
+        tree = json.load(resp)
     out = []
     for e in sorted(tree, key=lambda e: e["path"]):
         if e["type"] == "file" and e["path"].endswith(".gguf"):
@@ -150,7 +157,23 @@ def main() -> int:
         js = {"roles": {r: {t: {"layers": sorted(v["layers"]), "bytes": v["bytes"], "n": v["n"]}
                             for t, v in d.items()} for r, d in s["roles"].items()},
               "per_layer": {str(k): v for k, v in sorted(s["per_layer"].items())}}
-        pathlib.Path(a.json).write_text(json.dumps(js, indent=1))
+        out_path = pathlib.Path(a.json)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(out_path.parent), prefix=f".{out_path.name}.", suffix=".tmp", delete=False) as fh:
+                tmp_path = fh.name
+                fh.write(json.dumps(js, indent=1))
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, out_path)
+        except BaseException:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            raise
     return 0
 
 

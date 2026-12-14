@@ -75,7 +75,7 @@ def remember(feed: feedmod.Feed, root: str | os.PathLike | None = None) -> None:
         descriptor, temp = tempfile.mkstemp(prefix=".feed-models-", suffix=".tmp", dir=path.parent)
         try:
             with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                json.dump(doc, stream)
+                json.dump(doc, stream, allow_nan=False)
             atomic.replace(temp, path)
         finally:
             if os.path.exists(temp):

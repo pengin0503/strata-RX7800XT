@@ -57,10 +57,10 @@ constexpr unsigned int kMmvfWarpMask = 0xffffffffu;
 __device__ __forceinline__ float mmvf_warp_sum(float value) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     value += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(value), __float_as_int(value), 0x76543210u, 0xfedcba98u, false, false));
-    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x168, 0xf, 0xf, false));
-    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x164, 0xf, 0xf, false));
-    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x162, 0xf, 0xf, false));
-    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x161, 0xf, 0xf, false));
+    value += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(value), 0x168, 0xf, 0xf, true));
+    value += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(value), 0x164, 0xf, 0xf, true));
+    value += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(value), 0x162, 0xf, 0xf, true));
+    value += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(value), 0x161, 0xf, 0xf, true));
     return value;
 #else
 #pragma unroll
@@ -91,7 +91,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE, (BLOCK_SIZE <= 128 ? 4 : 2)) bf16_
     const uint16_t* row = w + (size_t) blockIdx.x * n_in;
     const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
     const float2* inputs2 = reinterpret_cast<const float2*>(x);
-    __shared__ float partials[NW];
+    __shared__ __align__(16) float partials[NW];
     float acc = 0.0f;
     if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2560) {
         // STRATA_SMALL_UNR bit 0: the router-shaped single-column read, five passes of one weight pair each (all in range), constant
@@ -209,7 +209,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE, (BLOCK_SIZE <= 128 ? 4 : 2)) bf16_
     const int t = threadIdx.x;
     const uint16_t* row = w + (size_t) blockIdx.x * n_in;
     const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
-    __shared__ float partials[NT][NW];
+    __shared__ __align__(16) float partials[NT][NW];
     float acc[NT];
 #pragma unroll
     for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
@@ -336,7 +336,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE, (BLOCK_SIZE <= 128 ? 2 : 1)) bf16_
     if constexpr (AUX) {
         if (blockIdx.x == gridDim.x - 1) { w = w_aux; y = y_aux; ldy = ldy_aux; n_out = 1; o0 = 0; }
     }
-    __shared__ float partials[RPB][NT][NW];
+    __shared__ __align__(16) float partials[RPB][NT][NW];
     float acc[RPB][NT];
 #pragma unroll
     for (int r = 0; r < RPB; ++r)
@@ -347,11 +347,15 @@ __global__ void __launch_bounds__(BLOCK_SIZE, (BLOCK_SIZE <= 128 ? 2 : 1)) bf16_
 #pragma unroll
         for (int k = 0; k < NT; ++k)
             if (k < n_tok) in[k] = __ldg(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + pair);
+        uint32_t wv[RPB];
+#pragma unroll
+        for (int r = 0; r < RPB; ++r) {
+            wv[r] = (o0 + r < n_out) ? __ldg(reinterpret_cast<const uint32_t*>(w + (size_t) (o0 + r) * n_in) + pair) : 0u;
+        }
 #pragma unroll
         for (int r = 0; r < RPB; ++r) {
             if (o0 + r >= n_out) break;
-            const uint32_t weight = __ldg(reinterpret_cast<const uint32_t*>(w + (size_t) (o0 + r) * n_in) + pair);
-            const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
+            const float w0 = f32_from_bf16((uint16_t) wv[r]), w1 = f32_from_bf16((uint16_t) (wv[r] >> 16));
 #pragma unroll
             for (int k = 0; k < NT; ++k) {
                 if (k < n_tok) {
@@ -585,7 +589,7 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
 
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream) {
-    if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
+    if (n_tok == 1) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
     if (mmvf_wave_on() && bf16_gemv_fp32_mmvf_wave(x, ldx, w, y, ldy, n_in, n_out, n_tok, stream)) return;   // STRATA_MMVF_WAVE=1
     if (n_tok < 1 || n_tok > STRATA_VERIFY_MAX_T || n_in <= 0 || n_in > std::numeric_limits<int>::max() ||
         (n_in & 1) != 0 || n_out <= 0 || n_out > std::numeric_limits<int>::max() || (ldx & 1) != 0 ||
@@ -616,7 +620,6 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
 #define STRATA_MMVF_M(N) case N: \
     switch (n_tok) { \
         STRATA_MMVF_WIDE(N) \
-        case 1: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 1, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
         case 2: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 2, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
         case 3: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 3, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
         case 4: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 4, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \

@@ -53,6 +53,16 @@ inline uint16_t act_fp32_to_fp16(float f) noexcept {
 }
 
 #if defined(__AVX512F__)
+inline int act_ctz16(unsigned m) noexcept {
+#if defined(_MSC_VER)
+    unsigned long idx = 0;
+    _BitScanForward(&idx, m);
+    return static_cast<int>(idx);
+#else
+    return __builtin_ctz(m);
+#endif
+}
+
 // Bit-exact IEEE-754 roundf (round half away from zero) for 16 float lanes in [-127, 127].
 inline __m512i avx512_roundf_epi32(__m512 v) noexcept {
     const __m512i sign_mask = _mm512_set1_epi32(static_cast<int>(0x80000000u));
@@ -70,6 +80,7 @@ inline __m512i avx512_roundf_epi32(__m512 v) noexcept {
 
 void q8_0_ref(const float* STRATA_RESTRICT x, block_q8_0* STRATA_RESTRICT y, int64_t k) {
     assert(k % QK8_0 == 0);
+    if (k <= 0 || x == nullptr || y == nullptr) return;
     const int nb = (int) (k / QK8_0);
 
     for (int i = 0; i < nb; i++) {
@@ -81,8 +92,8 @@ void q8_0_ref(const float* STRATA_RESTRICT x, block_q8_0* STRATA_RESTRICT y, int
         const __m512 v0 = _mm512_loadu_ps(xb);
         const __m512 v1 = _mm512_loadu_ps(xb + 16);
         const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_abs_ps(v0), _mm512_abs_ps(v1)));
-        const float d = amax / ((1 << 7) - 1);
-        const float id = d ? 1.0f / d : 0.0f;
+        const float d = std::isfinite(amax) ? (amax / ((1 << 7) - 1)) : 0.0f;
+        const float id = (d > 0.0f && std::isfinite(1.0f / d)) ? 1.0f / d : 0.0f;
         y[i].d = act_fp32_to_fp16(d);
         const __m512 vid = _mm512_set1_ps(id);
         const __m512i q0 = avx512_roundf_epi32(_mm512_mul_ps(v0, vid));
@@ -97,8 +108,8 @@ void q8_0_ref(const float* STRATA_RESTRICT x, block_q8_0* STRATA_RESTRICT y, int
             amax = MAX(amax, fabsf(v));
         }
 
-        const float d = amax / ((1 << 7) - 1);
-        const float id = d ? 1.0f/d : 0.0f;
+        const float d = std::isfinite(amax) ? (amax / ((1 << 7) - 1)) : 0.0f;
+        const float id = (d > 0.0f && std::isfinite(1.0f / d)) ? 1.0f / d : 0.0f;
 
         y[i].d = act_fp32_to_fp16(d);
 
@@ -114,6 +125,7 @@ void q8_0_ref(const float* STRATA_RESTRICT x, block_q8_0* STRATA_RESTRICT y, int
 void q8_1_ref(const float* STRATA_RESTRICT x, block_q8_1* STRATA_RESTRICT y, int64_t k) {
     assert(QK8_1 == 32);
     assert(k % QK8_1 == 0);
+    if (k <= 0 || x == nullptr || y == nullptr) return;
     const int nb = (int) (k / QK8_1);
 
     for (int i = 0; i < nb; i++) {
@@ -125,15 +137,15 @@ void q8_1_ref(const float* STRATA_RESTRICT x, block_q8_1* STRATA_RESTRICT y, int
         const __m512 v0 = _mm512_loadu_ps(xb);
         const __m512 v1 = _mm512_loadu_ps(xb + 16);
         const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_abs_ps(v0), _mm512_abs_ps(v1)));
-        const float d = amax / ((1 << 7) - 1);
-        const float id = d ? 1.0f / d : 0.0f;
+        const float d = std::isfinite(amax) ? (amax / ((1 << 7) - 1)) : 0.0f;
+        const float id = (d > 0.0f && std::isfinite(1.0f / d)) ? 1.0f / d : 0.0f;
         y[i].d = act_fp32_to_fp16(d);
         const __m512 vid = _mm512_set1_ps(id);
-        const __m512i q0 = avx512_roundf_epi32(_mm512_mul_ps(v0, vid));
-        const __m512i q1 = avx512_roundf_epi32(_mm512_mul_ps(v1, vid));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(y[i].qs), _mm512_cvtepi32_epi8(q0));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(y[i].qs + 16), _mm512_cvtepi32_epi8(q1));
-        const int sum = _mm512_reduce_add_epi32(_mm512_add_epi32(q0, q1));
+        const __m128i qb0 = _mm512_cvtepi32_epi8(avx512_roundf_epi32(_mm512_mul_ps(v0, vid)));
+        const __m128i qb1 = _mm512_cvtepi32_epi8(avx512_roundf_epi32(_mm512_mul_ps(v1, vid)));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(y[i].qs), qb0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(y[i].qs + 16), qb1);
+        const int sum = _mm512_reduce_add_epi32(_mm512_add_epi32(_mm512_cvtepi8_epi32(qb0), _mm512_cvtepi8_epi32(qb1)));
         y[i].s = act_fp32_to_fp16(sum * d);
 #else
         float amax = 0.0f; // absolute max
@@ -143,8 +155,8 @@ void q8_1_ref(const float* STRATA_RESTRICT x, block_q8_1* STRATA_RESTRICT y, int
             amax = MAX(amax, fabsf(v));
         }
 
-        const float d = amax / ((1 << 7) - 1);
-        const float id = d ? 1.0f/d : 0.0f;
+        const float d = std::isfinite(amax) ? (amax / ((1 << 7) - 1)) : 0.0f;
+        const float id = (d > 0.0f && std::isfinite(1.0f / d)) ? 1.0f / d : 0.0f;
 
         y[i].d = act_fp32_to_fp16(d);
 
@@ -168,6 +180,7 @@ void q8_1_ref(const float* STRATA_RESTRICT x, block_q8_1* STRATA_RESTRICT y, int
 
 void q8_K_ref(const float* STRATA_RESTRICT x, block_q8_K* STRATA_RESTRICT y, int64_t k) {
     assert(k % QK_K == 0);
+    if (k <= 0 || x == nullptr || y == nullptr) return;
     const int64_t nb = k / QK_K;
 
     for (int64_t i = 0; i < nb; i++) {
@@ -195,7 +208,7 @@ void q8_K_ref(const float* STRATA_RESTRICT x, block_q8_K* STRATA_RESTRICT y, int
         for (int j = 0; j < QK_K; j += 16) {
             const __mmask16 eq = _mm512_cmp_ps_mask(_mm512_abs_ps(_mm512_loadu_ps(x + j)), vamax, _CMP_EQ_OQ);
             if (eq != 0) {
-                const int lane = __builtin_ctz(static_cast<unsigned>(eq));
+                const int lane = act_ctz16(static_cast<unsigned>(eq));
                 max = x[j + lane];
                 break;
             }
@@ -216,8 +229,9 @@ void q8_K_ref(const float* STRATA_RESTRICT x, block_q8_K* STRATA_RESTRICT y, int
             const __m512 xv = _mm512_loadu_ps(x + g * 16);
             // `_mm512_cvtps_epi32` uses round-half-to-even (matching `nearest_int` for |v| <= 4194303).
             const __m512i qi = _mm512_min_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(xv, viscale)), v127);
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(y[i].qs + g * 16), _mm512_cvtepi32_epi8(qi));
-            y[i].bsums[g] = static_cast<int16_t>(_mm512_reduce_add_epi32(qi));
+            const __m128i qb = _mm512_cvtepi32_epi8(qi);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(y[i].qs + g * 16), qb);
+            y[i].bsums[g] = static_cast<int16_t>(_mm512_reduce_add_epi32(_mm512_cvtepi8_epi32(qb)));
         }
         y[i].d = 1 / iscale;
         x += QK_K;
@@ -261,6 +275,7 @@ void q4_0_ref(const float* STRATA_RESTRICT x, block_q4_0* STRATA_RESTRICT y, int
     static const int qk = QK4_0;
 
     assert(k % qk == 0);
+    if (k <= 0 || x == nullptr || y == nullptr) return;
 
     const int nb = (int) (k / qk);
 
@@ -280,14 +295,14 @@ void q4_0_ref(const float* STRATA_RESTRICT x, block_q4_0* STRATA_RESTRICT y, int
             const __m512 vamax = _mm512_set1_ps(amax);
             const __mmask16 m0 = _mm512_cmp_ps_mask(a0, vamax, _CMP_EQ_OQ);
             if (m0 != 0) {
-                max = xb[__builtin_ctz(static_cast<unsigned>(m0))];
+                max = xb[act_ctz16(static_cast<unsigned>(m0))];
             } else {
                 const __mmask16 m1 = _mm512_cmp_ps_mask(a1, vamax, _CMP_EQ_OQ);
-                if (m1 != 0) max = xb[16 + __builtin_ctz(static_cast<unsigned>(m1))];
+                if (m1 != 0) max = xb[16 + act_ctz16(static_cast<unsigned>(m1))];
             }
         }
-        const float d  = max / -8;
-        const float id = d ? 1.0f / d : 0.0f;
+        const float d  = std::isfinite(max) ? (max / -8) : 0.0f;
+        const float id = (d != 0.0f && std::isfinite(1.0f / d)) ? 1.0f / d : 0.0f;
         y[i].d = act_fp32_to_fp16(d);
         const __m512 vid = _mm512_set1_ps(id);
         const __m512 v85 = _mm512_set1_ps(8.5f);
@@ -308,8 +323,8 @@ void q4_0_ref(const float* STRATA_RESTRICT x, block_q4_0* STRATA_RESTRICT y, int
             }
         }
 
-        const float d  = max / -8;
-        const float id = d ? 1.0f/d : 0.0f;
+        const float d  = std::isfinite(max) ? (max / -8) : 0.0f;
+        const float id = (d != 0.0f && std::isfinite(1.0f / d)) ? 1.0f / d : 0.0f;
 
         y[i].d = act_fp32_to_fp16(d);
 

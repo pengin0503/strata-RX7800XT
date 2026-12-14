@@ -766,7 +766,7 @@ struct NibGgufArgs {
 template<int TG, bool CHECK>
 __global__ void STRATA_NIB_LB(kNibGgufThreads, 4) nib_gguf_kernel(NibGgufArgs a) {
     constexpr int BB = (int) sizeof(typename NibBlk<TG>::B);
-    __shared__ uint32_t s_rows[kNibGgufRows * 1100 / 4];
+    __shared__ __align__(16) uint32_t s_rows[kNibGgufRows * 1100 / 4];
     const int q = a.first + (int) blockIdx.y;
     const uint8_t* slot = a.dev != nullptr ? (const uint8_t*) a.dev[q] : a.p[q];
     constexpr int kRowBlocks = (int) (nibk::kRows / kNibGgufRows);
@@ -831,7 +831,7 @@ __global__ void STRATA_NIB_LB(256, 4) nib_hash_kernel(const unsigned long long* 
             h += (uint64_t) (w ^ (uint32_t) i) * nibk::kHashMul;
         }
     h = iq_dpp_sum_u64(h);
-    __shared__ uint64_t s_h[8];
+    __shared__ __align__(16) uint64_t s_h[8];
     if ((threadIdx.x & 31) == 0) s_h[threadIdx.x >> 5] = h;
     iq_sync_lds();
     if (threadIdx.x < 32) {

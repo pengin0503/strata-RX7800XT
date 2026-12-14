@@ -5,6 +5,7 @@ same dict the JSON /metrics returns) plus three latency histograms observed when
 What vLLM has no name for is the JSON's own facts under `strata:`, named after the JSON's keys (live.tok_s ->
 strata:live_tok_s, totals.decode_ms -> strata:totals_decode_seconds_total, hardware.gpu_util -> strata:gpu_util), so
 the two formats say the same thing and a panel can be moved from the Monitor tab to Grafana by its key."""
+import math
 import threading
 
 # vLLM's buckets for the request latencies (seconds)
@@ -26,7 +27,8 @@ class Histogram:
         self.n = 0
 
     def observe(self, v: float, times: int = 1):
-        if v is None or times <= 0:
+        if (v is None or isinstance(v, bool) or not isinstance(v, (int, float))
+                or not math.isfinite(v) or v < 0 or times <= 0):
             return
         for i, b in enumerate(BUCKETS):
             if v <= b:
@@ -57,12 +59,13 @@ class Latencies:
 
 
 def _num(v, default=0):
-    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else default
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else default
 
 
 def render(m: dict, lat: dict) -> str:
     """The text for one scrape.  `m` is Service.metrics(), `lat` Latencies.snapshot()."""
-    model = str((m.get("engine") or {}).get("model") or "strata").replace("\\", "\\\\").replace('"', '\\"')
+    model = (str((m.get("engine") or {}).get("model") or "strata")
+             .replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", ""))
     lab = f'model_name="{model}"'
     live, totals = m.get("live") or {}, m.get("totals") or {}
     out = []
@@ -79,7 +82,7 @@ def render(m: dict, lat: dict) -> str:
     metric("vllm:num_requests_waiting", "gauge", "Requests waiting for their turn.",
            _num(live.get("queued")) + _num(live.get("waiting")))
     metric("vllm:kv_cache_usage_perc", "gauge", "The running request's share of the context (1 = full).",
-           round(min(1.0, used / ctx), 4) if ctx else 0)
+           round(min(1.0, max(0.0, used / ctx)), 4) if ctx > 0 else 0)
     metric("vllm:prompt_tokens_total", "counter", "Prompt tokens of the finished requests.",
            _num(totals.get("prompt_tokens")))
     metric("vllm:generation_tokens_total", "counter", "Generated tokens.", _num(totals.get("output_tokens")))
@@ -115,7 +118,7 @@ def strata(m: dict, out: list, lab: str):
     typed = set()
 
     def metric(name, kind, help_, value, labels=""):
-        if not isinstance(value, (int, float)) or isinstance(value, bool):
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
             return                                       # unknown here (no GPU telemetry, an older engine): no sample
         if name not in typed:                            # one HELP / TYPE per family, before its first sample
             typed.add(name)

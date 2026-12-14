@@ -147,6 +147,8 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     }
     const auto batch_timeout = verify_timeout_s();
     const bool strict_fence = verify_strict_fence();
+    refresh_p2p_scatter_env();
+    set_plan_slot(0);
     for (int64_t k = 0; k < steps; ++k) {
         const int64_t l = lb_ + k;
         const uint32_t want = (uint32_t) (k + 1);
@@ -175,7 +177,6 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         strata_load_fence();   // as above, for the batch loop's wait
         const Clock::time_point b = Clock::now();
         cur_layer_ = want - 1;
-        set_plan_slot(0);
         progress_at("verify batch: the CPU experts of layer", l);
         // The recorded graph consumes the helper mask and weighted sum just as
         // the solo graph does. Reset both and supply this layer's routing weights.
@@ -416,8 +417,11 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
             sx.ple_prev[0] = sx.ple_prev[1];
             sx.ple_prev[1] = tokens[t];
         }
+    refresh_p2p_scatter_env();
+    set_plan_slot(0);
     b_k_ = 0;
     b_steps_ = le_ - lb_;
+    b_timeout_s_ = verify_timeout_s();
     ring_now();
     b_running_.store(true, std::memory_order_release);   // last: an external server reads the rest after it
     return true;
@@ -434,7 +438,7 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
         strata_store_fence();
         verify_write_doorbell((volatile uint32_t*) h_flag_, 1);
     }
-    const bool strict_fence = verify_strict_fence();
+    int strict_fence = -1;
     for (;;) {
         // the window's row count is read after the served-layer count: with external serving the window this call
         // began on can have finished and the next one been launched meanwhile, and batch_launch writes its rows
@@ -443,16 +447,16 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
         if (ar_on() || k >= b_steps_) break;
         const uint32_t want = (uint32_t) (k + 1);
         if (*seq < want) return 0;
+        if (strict_fence < 0) strict_fence = verify_strict_fence() ? 1 : 0;
         strata_load_fence();
         const int S = last_t_;
         const Clock::time_point b = Clock::now();
         cur_layer_ = want - 1;
-        set_plan_slot(0);
         if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
         if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, lb_ + k);
         if (remote_opt_) remote_opt_->end();
         progress_tick();
-        verify_publish_store_fence(strict_fence);
+        verify_publish_store_fence(strict_fence != 0);
         if (!sink_.device_hits_only && h_flagA_ != nullptr && *(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
             sink_.counts[0] = 0;
             sink_.counts[1] = 0;
@@ -492,7 +496,7 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
                 b_running_ = false;
                 return -1;
             }
-            if (now - last_ring() > verify_timeout_s()) {
+            if (now - last_ring() > b_timeout_s_) {
                 err = "verify batch: timed out at layer " + std::to_string(lb_ + k) +
                       released_note(release_gpu_waits(5000));
                 b_running_ = false;
@@ -515,7 +519,7 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
                 b_running_ = false;
                 return -1;
             }
-            if (now - last_ring() > verify_timeout_s()) {
+            if (now - last_ring() > b_timeout_s_) {
                 err = "verify batch: timed out at layer " + std::to_string(lb_ + b_k_) +
                       released_note(release_gpu_waits(5000));
                 b_running_ = false;

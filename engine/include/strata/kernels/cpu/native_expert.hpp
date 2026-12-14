@@ -85,4 +85,15 @@ void native_gu_rows_invariant(const NativeFmt& f, const uint8_t* blob, const voi
 void native_down_rows_invariant(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt,
                                 float* const* out, int r0, int r1);
 
+// R29: Re-entrant batch-epoch env snapshot (refreshes once per forward/pool batch, zero static const getenv).
+void native_env_batch_begin() noexcept;
+void native_env_batch_end() noexcept;
+
+struct NativeEnvBatchScope {
+    NativeEnvBatchScope() noexcept { native_env_batch_begin(); }
+    ~NativeEnvBatchScope() noexcept { native_env_batch_end(); }
+    NativeEnvBatchScope(const NativeEnvBatchScope&) = delete;
+    NativeEnvBatchScope& operator=(const NativeEnvBatchScope&) = delete;
+};
+
 }  // namespace strata::kernels::cpu

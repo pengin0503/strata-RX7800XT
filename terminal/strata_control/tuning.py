@@ -430,7 +430,7 @@ class Tuner:
         }
 
     def save(self) -> None:
-        payload = json.dumps(self.to_dict(), indent=2)
+        payload = json.dumps(self.to_dict(), indent=2, allow_nan=False)
         fd, tmp_name = tempfile.mkstemp(prefix=".job-", suffix=".tmp", dir=self.state_file.parent)
         tmp = Path(tmp_name)
         try:
@@ -509,7 +509,7 @@ class Tuner:
         try:
             with fh:
                 json.dump({"id": self.id, "pid": os.getpid(), "at": self.clock(),
-                           "devices": self.plan.devices}, fh)
+                           "devices": self.plan.devices}, fh, allow_nan=False)
                 fh.flush()
         except BaseException:
             lease.unlink(missing_ok=True)

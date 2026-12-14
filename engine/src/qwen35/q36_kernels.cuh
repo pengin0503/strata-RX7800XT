@@ -37,7 +37,7 @@ template <int O>
 __device__ __forceinline__ int wshfl_xor_i32(int v) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     if constexpr (O == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
-    else return __builtin_amdgcn_mov_dpp(v, 0x160 | O, 0xF, 0xF, false);
+    else return __builtin_amdgcn_update_dpp(v, v, 0x160 | O, 0xF, 0xF, false);
 #else
     return __shfl_xor_sync(kQ36WarpFullMask, v, O, 32);
 #endif
@@ -320,16 +320,18 @@ __global__ void __launch_bounds__(1024) k_moe_out_small(float* x, const float* p
 
 /// Shared small-batch (<= 64 entries) expert grouping body used by k_group_small and k_route_group.
 template <bool HY>
-__device__ __forceinline__ void group_small_body(const int32_t* ids_src, int n_ent, int K_, int e, const int32_t* slot_of,
+__device__ __forceinline__ void group_small_body(const int32_t* ids_src, int n_ent, int n_expert, int K_, int e, const int32_t* slot_of,
                                                  const uint8_t* blobs, unsigned long long blob, unsigned long long* grp_ptr,
                                                  int32_t* grp_start, int32_t* n_groups, int32_t* ent_dst, int32_t* ent_tok,
                                                  int* sid) {
-    const int id = e < n_ent ? ids_src[e] : 0;
-    const bool valid = e < n_ent && (!HY || slot_of[id] >= 0);
+    const int id = e < n_ent ? ids_src[e] : -1;
+    const bool id_ok = (id >= 0 && id < n_expert);
+    const bool valid = e < n_ent && id_ok && (!HY || slot_of[id] >= 0);
     int rank = 0;
     if (valid) {
         for (int e2 = 0; e2 < n_ent; ++e2) {
             const int id2 = ids_src[e2];
+            if (id2 < 0 || id2 >= n_expert) continue;
             if (HY && slot_of[id2] < 0) continue;
             if (id2 < id || (id2 == id && e2 < e)) ++rank;
         }
@@ -347,7 +349,10 @@ __device__ __forceinline__ void group_small_body(const int32_t* ids_src, int n_e
     }
     if (e == 0) {
         int nv = 0;
-        for (int e2 = 0; e2 < n_ent; ++e2) nv += (!HY || slot_of[ids_src[e2]] >= 0) ? 1 : 0;
+        for (int e2 = 0; e2 < n_ent; ++e2) {
+            const int id2 = ids_src[e2];
+            if (id2 >= 0 && id2 < n_expert && (!HY || slot_of[id2] >= 0)) ++nv;
+        }
         int G = nv > 0 ? 1 : 0;
         for (int q = 1; q < nv; ++q) G += sid[q - 1] != sid[q] ? 1 : 0;
         grp_start[G] = nv;
@@ -359,12 +364,12 @@ __device__ __forceinline__ void group_small_body(const int32_t* ids_src, int n_e
 /// parallel instead of one thread walking all the experts; the same group / entry arrays.  HY: only the entries whose
 /// expert has a VRAM slot (slot_of >= 0), the group's blob at blobs + slot * blob.
 template <bool HY>
-__global__ void __launch_bounds__(64) k_group_small(const int32_t* ids, int n_ent, int K_, const int32_t* slot_of, const uint8_t* blobs,
+__global__ void __launch_bounds__(64) k_group_small(const int32_t* ids, int n_ent, int n_expert, int K_, const int32_t* slot_of, const uint8_t* blobs,
                               unsigned long long blob, unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups,
                               int32_t* ent_dst, int32_t* ent_tok) {
     __shared__ int sid[64];
-    if (n_ent < 0 || n_ent > 64 || K_ <= 0) return;
-    group_small_body<HY>(ids, n_ent, K_, threadIdx.x, slot_of, blobs, blob, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, sid);
+    if (n_ent < 0 || n_ent > 64 || K_ <= 0 || n_expert <= 0) return;
+    group_small_body<HY>(ids, n_ent, n_expert, K_, threadIdx.x, slot_of, blobs, blob, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, sid);
 }
 
 /// route_topk<256, 8> (native_router.cu, copied: the same expressions) for n_tok <= 8 tokens (one warp each) and, in the same
@@ -423,7 +428,7 @@ __global__ void __launch_bounds__(256) k_route_group(const float* __restrict__ l
         if (lane < K) weights[(size_t) tk * K + lane] = selected * inverse_selected_sum;
     }
     __syncthreads();
-    group_small_body<HY>(sids, n_tok * K, K, (tk << 5) + lane, slot_of, blobs, blob, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, sid);
+    group_small_body<HY>(sids, n_tok * K, NE, K, (tk << 5) + lane, slot_of, blobs, blob, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, sid);
 }
 
 }  // namespace q36k

@@ -31,7 +31,7 @@ constexpr size_t tc_smem_bytes(bool f16c, int mt, bool split) {
            ((split && mt > 1) ? static_cast<size_t>(4) * 9 * mt * 32 * 16 + 16 : 0);
 }
 
-__device__ __forceinline__ uint32_t h2bits(__half2 h) { return *reinterpret_cast<uint32_t*>(&h); }
+__device__ __forceinline__ uint32_t h2bits(__half2 h) { uint32_t bits; __builtin_memcpy(&bits, &h, sizeof(bits)); return bits; }
 
 __device__ __forceinline__ void split_h2(float x0, float x1, uint32_t& hi, uint32_t& lo) {
     const __half2 h = __floats2half2_rn(x0, x1);

@@ -97,7 +97,7 @@ pub fn is_stop_requested(base_dir: &Path) -> bool {
     stop_flag_path(base_dir).exists()
 }
 
-fn validate_path_text(path: &Path, field: &'static str) -> Result<String, TunerBridgeError> {
+fn validate_path_text<'a>(path: &'a Path, field: &'static str) -> Result<&'a str, TunerBridgeError> {
     let text = path
         .to_str()
         .ok_or(TunerBridgeError::InvalidPath(field))?
@@ -105,13 +105,13 @@ fn validate_path_text(path: &Path, field: &'static str) -> Result<String, TunerB
     if text.is_empty() || text.starts_with('-') || text.chars().any(|c| c.is_control()) {
         return Err(TunerBridgeError::InvalidPath(field));
     }
-    Ok(text.to_string())
+    Ok(text)
 }
 
 pub fn build_tuner_command_args(config: &TunerLaunchConfig) -> Result<Vec<String>, TunerBridgeError> {
     let root_text = validate_path_text(&config.repo_root, "repo_root")?;
-    let script_path = Path::new(&root_text).join(TUNER_SCRIPT_REL_PATH);
-    let script_text = validate_path_text(&script_path, "script_path")?;
+    let script_path = Path::new(root_text).join(TUNER_SCRIPT_REL_PATH);
+    let script_text = validate_path_text(&script_path, "script_path")?.to_string();
     let clamped_minutes = config.minutes.clamp(MIN_TUNE_MINUTES, MAX_TUNE_MINUTES);
     let mut args = Vec::with_capacity(12);
     args.push(script_text);
@@ -121,17 +121,17 @@ pub fn build_tuner_command_args(config: &TunerLaunchConfig) -> Result<Vec<String
 
     if let Some(profile) = &config.profile_path {
         args.push("--profile".to_string());
-        args.push(validate_path_text(profile, "profile_path")?);
+        args.push(validate_path_text(profile, "profile_path")?.to_string());
     }
     if let Some(state_db) = &config.state_db_path {
         args.push("--state-db".to_string());
-        args.push(validate_path_text(state_db, "state_db_path")?);
+        args.push(validate_path_text(state_db, "state_db_path")?.to_string());
     }
     if let Some(stop_dir) = &config.stop_flag_dir {
         let dir_text = validate_path_text(stop_dir, "stop_flag_dir")?;
-        let flag_path = stop_flag_path(Path::new(&dir_text));
+        let flag_path = stop_flag_path(Path::new(dir_text));
         args.push("--stop-flag".to_string());
-        args.push(validate_path_text(&flag_path, "stop_flag")?);
+        args.push(validate_path_text(&flag_path, "stop_flag")?.to_string());
     }
     if let Some(lever) = &config.lever {
         let trimmed = lever.trim();
@@ -149,17 +149,17 @@ pub fn build_tuner_command_args(config: &TunerLaunchConfig) -> Result<Vec<String
 /// Merge `$ROCM_PATH/lib` and `$ROCM_PATH/lib64` (defaulting to `/opt/rocm`) ahead of existing
 /// `LD_LIBRARY_PATH` entries when those directories exist on disk.
 pub fn merge_rocm_ld_library_path(rocm_path: Option<&str>, existing_ld: Option<&str>) -> Option<String> {
-    let root = rocm_path
+    let root_text = rocm_path
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/opt/rocm"));
-    let mut entries: Vec<String> = Vec::new();
+        .filter(|s| !s.is_empty() && !s.contains(':') && !s.chars().any(|c| c.is_control()))
+        .unwrap_or("/opt/rocm");
+    let root = Path::new(root_text);
+    let mut entries: Vec<String> = Vec::with_capacity(8);
     for sub in ["lib", "lib64"] {
         let dir = root.join(sub);
         if dir.is_dir() {
-            let text = dir.to_string_lossy().into_owned();
-            if !entries.iter().any(|e| e == &text) {
+            let text = dir.to_string_lossy().trim_end_matches('/').to_string();
+            if !text.is_empty() && !entries.iter().any(|e| e == &text) {
                 entries.push(text);
             }
         }
@@ -168,8 +168,9 @@ pub fn merge_rocm_ld_library_path(rocm_path: Option<&str>, existing_ld: Option<&
         return None;
     }
     if let Some(existing) = existing_ld {
-        for part in existing.split(':').filter(|p| !p.is_empty()) {
-            if !entries.iter().any(|e| e == part) {
+        for raw_part in existing.split(':') {
+            let part = raw_part.trim().trim_end_matches('/');
+            if !part.is_empty() && !part.chars().any(|c| c.is_control()) && !entries.iter().any(|e| e == part) {
                 entries.push(part.to_string());
             }
         }
@@ -193,6 +194,8 @@ pub fn build_tuner_command(
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
+        // Enforce native gfx1101 execution on ROCm 10.2 by scrubbing any inherited override.
+        cmd.env_remove("HSA_OVERRIDE_GFX_VERSION");
         let rocm_path = std::env::var("ROCM_PATH").ok();
         let existing_ld = std::env::var("LD_LIBRARY_PATH").ok();
         if let Some(ld) = merge_rocm_ld_library_path(rocm_path.as_deref(), existing_ld.as_deref()) {

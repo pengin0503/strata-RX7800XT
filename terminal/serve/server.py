@@ -311,7 +311,6 @@ from strata_control.childenv import arena_env, limit_own_arenas, quiet_crash_env
 from strata_control import reader_room  # noqa: E402
 
 tls.install()       # #3722: image URLs and tool servers over HTTPS are checked against the operating system's certificates
-from strata_control import hipblaslt_tuning  # noqa: E402
 from strata_control import speed_switches  # noqa: E402
 from strata_control import vision_reader  # noqa: E402
 from strata_control import draft_layer  # noqa: E402
@@ -1098,7 +1097,7 @@ class StrataEngine:
             warned = commit_limit.commit_warning(start_log_text(log, log_start)) if log else None
             if warned:
                 self.info["commit_warning"] = warned
-        except Exception:                               # noqa: BLE001 - a note must never stop a start
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
             pass
         try:                                            # which drafter runs, and in plain words why not the one that was asked for
             if self.inkling_engine:
@@ -1109,7 +1108,7 @@ class StrataEngine:
                     print(f"[strata] {left_out}", flush=True)
             else:
                 self.info.update(drafting.engine_info(args, start_log_text(log, log_start), drafting.take_note()))
-        except Exception:                               # noqa: BLE001 - a note must never stop a start
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
             pass
         self.ended = False                              # READY: alive from here (restart() set it True, #344)
         self.closing = False                            # #6055: close() is ending this engine (set before its STOP)
@@ -1384,9 +1383,13 @@ class StrataEngine:
                 pass
         try:
             import psutil
-            read = psutil.Process(self.proc.pid).io_counters().read_bytes
-        except Exception:  # noqa: BLE001 - psutil missing, the process gone, no permission: the log alone
-            pass
+        except ImportError:
+            psutil = None
+        if psutil is not None:
+            try:
+                read = psutil.Process(self.proc.pid).io_counters().read_bytes
+            except (psutil.Error, OSError, AttributeError, RuntimeError):
+                pass
         return size, read
 
     @staticmethod
@@ -3672,20 +3675,27 @@ class Vision:
         if proc is None:
             return
         try:
-            if hasattr(proc, "poll") and proc.poll() is None:
+            poll = getattr(proc, "poll", None)
+            kill = getattr(proc, "kill", None)
+            if callable(kill) and (not callable(poll) or poll() is None):
                 try:
-                    proc.kill()
+                    kill()
                 except OSError:
                     pass
-            if hasattr(proc, "wait"):
-                proc.wait(timeout=5)
+            wait = getattr(proc, "wait", None)
+            if callable(wait):
+                try:
+                    wait(timeout=5)
+                except TypeError:
+                    wait()
         except (OSError, subprocess.TimeoutExpired):
             pass
         lifeline.release(proc)
         for pipe in (getattr(proc, "stdin", None), getattr(proc, "stdout", None)):
-            if pipe is not None:
+            close = getattr(pipe, "close", None)
+            if callable(close):
                 try:
-                    pipe.close()
+                    close()
                 except (OSError, ValueError):
                     pass
 
@@ -4138,7 +4148,7 @@ def drafting_card_class() -> str:
         try:
             from strata_control import engine_component
             archs = list(engine_component.cuda_archs_present()) + list(engine_component.hip_archs_present())
-        except Exception:                                    # noqa: BLE001 - an unknown card is the "other" class, never an error
+        except (ImportError, OSError, RuntimeError, ValueError, AttributeError):
             pass
         _CARD_CLASS.append(drafting.card_class(archs))
     return _CARD_CLASS[0]
@@ -5991,7 +6001,14 @@ class Service:
             # the requests in flight that are not in a slot: the one alone on the solo path, or waiting their turn
             in_slots = sum(1 for x in slots if x["state"] != "idle")
             if PAR_COUNTERS:
-                live["par_counters"] = dict(self.par_counters)
+                eng_pc = getattr(self.engine, "par_counters", None)
+                if isinstance(eng_pc, dict):
+                    eng_cv = getattr(self.engine, "slot_cv", None)
+                    if eng_cv is not None:
+                        with eng_cv:
+                            live["par_counters"] = dict(eng_pc)
+                    else:
+                        live["par_counters"] = dict(eng_pc)
             live.update(parallel=par, running=running, slots=slots, outside_slots=max(0, running - in_slots),
                         waiting=int(getattr(self.engine, "waiting", 0) or 0),
                         admitting=int(getattr(self.engine, "admitting", 0) or 0))
@@ -7569,18 +7586,14 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     # that times the first data chunk (llama-benchy's TTFR / est_ppt) would otherwise see a prefill of ~0 ms.  vLLM
     # and llama.cpp send it with the engine's first output too.  The keep-alive comments are not data and go first.
     opened = False
-
-    def first():
-        nonlocal opened
-        if opened:
-            return ()
-        opened = True
-        return (chunk({"role": "assistant", "content": ""}),)
-
     lp = LogprobEntries(svc, allowed_ids(req), cancel) if top_logprobs(req) is not None else None
 
+    def _first_chunk():
+        return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]}
+
     def with_lp(c, key):
-        got = lp.spell(svc.engine, c["choices"][0]["delta"][key]) if lp is not None else None
+        got = lp.spell(svc.engine, c["choices"][0]["delta"][key])
         if got:
             c["choices"][0]["logprobs"] = {key: got}
         return c
@@ -7596,34 +7609,57 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             # now it carries the progress when the client asked, and stays the comment when there is nothing to report.
             pp = prompt_progress(svc) if want_progress else None
             if pp is not None:
-                yield from first()
-            yield None if pp is None else {**chunk({}), "prompt_progress": pp}
+                if not opened:
+                    opened = True
+                    yield _first_chunk()
+                c = chunk({})
+                c["prompt_progress"] = pp
+                yield c
+            else:
+                yield None
         elif kind == "mcp":
-            yield from first()
+            if not opened:
+                opened = True
+                yield _first_chunk()
             c = chunk({})
             c["strata_mcp"] = x
             yield c
         elif kind == "event":
             ev: Event = x
-            if ev.kind == "reasoning" and ev.text:
-                yield from first()
-                yield with_lp(chunk({"reasoning_content": ev.text}), "reasoning_content")
-            elif ev.kind == "content" and ev.text:
-                yield from first()
-                yield with_lp(chunk({"content": ev.text}), "content")
-            elif ev.kind == "tool_start":
+            ek = ev.kind
+            if ek == "content":
+                if ev.text:
+                    if not opened:
+                        opened = True
+                        yield _first_chunk()
+                    c = chunk({"content": ev.text})
+                    yield with_lp(c, "content") if lp is not None else c
+            elif ek == "reasoning":
+                if ev.text:
+                    if not opened:
+                        opened = True
+                        yield _first_chunk()
+                    c = chunk({"reasoning_content": ev.text})
+                    yield with_lp(c, "reasoning_content") if lp is not None else c
+            elif ek == "tool_args":
+                if not opened:
+                    opened = True
+                    yield _first_chunk()
+                yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "function": {"arguments": ev.text}}]})
+            elif ek == "tool_start":
                 streamed[ev.call.id] = calls
                 calls += 1
-                yield from first()
+                if not opened:
+                    opened = True
+                    yield _first_chunk()
                 yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "id": ev.call.id, "type": "function",
                                              "function": {"name": ev.call.name, "arguments": ""}}]})
-            elif ev.kind == "tool_args":
-                yield from first()
-                yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "function": {"arguments": ev.text}}]})
-            elif ev.kind == "tool_call" and ev.call.id in streamed:
+            elif ek == "tool_call" and ev.call.id in streamed:
                 finished.add(ev.call.id)
-            elif ev.kind == "tool_call":
-                yield from first()
+            elif ek == "tool_call":
+                if not opened:
+                    opened = True
+                    yield _first_chunk()
                 yield chunk({"tool_calls": [{"index": calls, "id": ev.call.id, "type": "function",
                                              "function": {"name": ev.call.name,
                                                           "arguments": json.dumps(ev.call.arguments, ensure_ascii=False)}}]})
@@ -7631,7 +7667,9 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
         else:
             answered_done = True
             # a streamed call without its final tool_call is one the output ended inside: not "tool_calls" (#211)
-            yield from first()                     # an empty answer still opens with the role
+            if not opened:                         # an empty answer still opens with the role
+                opened = True
+                yield _first_chunk()
             whole = calls and streamed.keys() <= finished
             finish = "tool_calls" if whole and x["finish"] == "stop" else {"cancel": "stop"}.get(x["finish"], x["finish"])
             last = chunk({}, finish)
@@ -7711,6 +7749,10 @@ def structured_chunks(chunks, validator):
 
 
 # ------------------------------------------------------------------------------------------------ Anthropic
+_ANTHROPIC_EVENT_KIND = {"reasoning": "thinking", "content": "text", "tool_call": "tool_use", "tool_start": "tool_use"}
+_ANTHROPIC_STOP_REASON = {"stop": "end_turn", "length": "max_tokens", "cancel": "end_turn"}
+
+
 def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, deferred=False):
     mid = "msg_" + uuid.uuid4().hex[:24]
     yield "message_start", {"type": "message_start", "message": {
@@ -7736,8 +7778,8 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
             if ev.kind == "tool_call" and ev.call.id in streamed:
                 finished.add(ev.call.id)
                 continue
-            want = {"reasoning": "thinking", "content": "text", "tool_call": "tool_use", "tool_start": "tool_use"}[ev.kind]
-            if ev.kind not in ("tool_call", "tool_start") and not ev.text:
+            want = _ANTHROPIC_EVENT_KIND[ev.kind]
+            if want != "tool_use" and not ev.text:
                 continue
             if ev.kind == "tool_start":
                 streamed.add(ev.call.id)
@@ -7747,10 +7789,13 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                     yield close()
                 index += 1
                 open_kind = want
-                block = {"thinking": {"type": "thinking", "thinking": "", "signature": ""},
-                         "text": {"type": "text", "text": ""},
-                         "tool_use": {"type": "tool_use", "id": ev.call.id if ev.call else "", "name":
-                                      ev.call.name if ev.call else "", "input": {}}}[want]
+                if want == "text":
+                    block = {"type": "text", "text": ""}
+                elif want == "thinking":
+                    block = {"type": "thinking", "thinking": "", "signature": ""}
+                else:
+                    block = {"type": "tool_use", "id": ev.call.id if ev.call else "",
+                             "name": ev.call.name if ev.call else "", "input": {}}
                 yield "content_block_start", {"type": "content_block_start", "index": index, "content_block": block}
             if want == "thinking":
                 yield "content_block_delta", {"type": "content_block_delta", "index": index,
@@ -7769,7 +7814,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                 yield close()
             stop = "stop_sequence" if x.get("stop_sequence") is not None else \
                 "tool_use" if used_tool and streamed <= finished and x["finish"] == "stop" else \
-                {"stop": "end_turn", "length": "max_tokens", "cancel": "end_turn"}[x["finish"]]
+                _ANTHROPIC_STOP_REASON[x["finish"]]
             # the final counts (message_start could only say the whole prompt): what was read now stays for the next
             # request, a cache write; input_tokens keeps the last token, as 0 makes Claude Code count the prompt twice (#1013)
             whole = max(len(ids), int(x.get("prompt_tokens") or 0))     # (pictures: their tokens count)
@@ -7801,10 +7846,51 @@ def body_limit() -> int:
     return mib << 20 if mib > 0 else CHUNKED_BODY_MAX
 
 
+def _sanitize_json_value(obj):
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_value(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_json_value(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [_sanitize_json_value(v) for v in obj]
+    return obj
+
+
+_COMPACT_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+_DEFAULT_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, allow_nan=False)
+
+
+def _json_dumps_safe(obj, *, ensure_ascii: bool = False, separators=None) -> str:
+    if not ensure_ascii:
+        if separators == (",", ":"):
+            try:
+                return _COMPACT_JSON_ENCODER.encode(obj)
+            except ValueError:
+                return _COMPACT_JSON_ENCODER.encode(_sanitize_json_value(obj))
+        if separators is None:
+            try:
+                return _DEFAULT_JSON_ENCODER.encode(obj)
+            except ValueError:
+                return _DEFAULT_JSON_ENCODER.encode(_sanitize_json_value(obj))
+    try:
+        return json.dumps(obj, ensure_ascii=ensure_ascii, separators=separators, allow_nan=False)
+    except ValueError:
+        return json.dumps(_sanitize_json_value(obj), ensure_ascii=ensure_ascii, separators=separators, allow_nan=False)
+
+
 def make_handler(svc: Service):
     class Handler(BaseHTTPRequestHandler):
         timeout = PEER_STALL_S
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
+
+        def setup(self):
+            super().setup()
+            try:
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except (OSError, AttributeError):
+                pass
 
         record = None                                       # #332: this request's monitor record, if kept
         watch_done = None                                   # #430 #431: stops this request's disconnect watcher
@@ -7864,6 +7950,11 @@ def make_handler(svc: Service):
                     raise BadBody(413, f"the request body is larger than {limit >> 20} MiB")
                 left = size
                 while left > 0:
+                    if deadline is not None:
+                        wait = deadline - time.monotonic()
+                        if wait <= 0:
+                            return b"".join(parts)
+                        self.connection.settimeout(wait)
                     piece = self.rfile.read(min(left, 1 << 20))
                     if not piece:
                         raise BadBody(400, "the chunked request body ended early")
@@ -7878,8 +7969,12 @@ def make_handler(svc: Service):
             limit = body_limit()
             if self._chunked():
                 return self._read_chunked(limit)
+            cl_vals = (self.headers.get_all("Content-Length") if hasattr(self.headers, "get_all")
+                       else ([self.headers["Content-Length"]] if "Content-Length" in self.headers else [])) or []
+            if len(cl_vals) > 1 and len({str(v).strip() for v in cl_vals}) > 1:
+                raise BadBody(400, "conflicting Content-Length headers")
             try:
-                length = int(self.headers.get("Content-Length", 0))
+                length = int(str(cl_vals[0]).strip()) if cl_vals else 0
             except ValueError:
                 raise BadBody(400, "invalid Content-Length") from None
             if length < 0:
@@ -7961,7 +8056,7 @@ def make_handler(svc: Service):
                                  f"or add the page's host to \"allowed_hosts\" (or its origin to \"cors_origins\") "
                                  f"in the config"}})
                 return True
-            if body and not self.headers.get("Content-Type", "").startswith("application/json"):
+            if body and self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
                 self._json(415, {"error": {"message": "send application/json"}})
                 return True
             return False
@@ -8050,7 +8145,7 @@ def make_handler(svc: Service):
                 error = {**obj["error"], "type": anthropic_error_type(code, obj["error"].get("type"))}
                 obj = {"type": "error", **obj, "error": error, "request_id": request_id}
                 headers = {**(headers or {}), "request-id": request_id}
-            body = json.dumps(obj, ensure_ascii=False).encode()
+            body = _json_dumps_safe(obj, ensure_ascii=False).encode()
             if self.record is not None:
                 if len(body) > 1_048_576:
                     raw = body[:1_048_576].decode("utf-8", errors="replace")
@@ -8072,6 +8167,9 @@ def make_handler(svc: Service):
             self._cors()
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
+            self._write_body(body)
+
+        def _write_body(self, body: bytes) -> None:
             try:
                 self.wfile.write(body)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -8114,8 +8212,9 @@ def make_handler(svc: Service):
                 if not _TOOL_MEDIA_NAME_RE.fullmatch(name) or not hub or not hub.media_dir:
                     self._json(404, {"error": {"message": "not found"}})
                     return
-                file = Path(hub.media_dir) / name
-                if not file.is_file():
+                media_dir = Path(hub.media_dir).resolve()
+                file = (media_dir / name).resolve()
+                if not file.is_relative_to(media_dir) or not file.is_file():
                     self._json(404, {"error": {"message": "not found"}})
                     return
                 body = file.read_bytes()
@@ -8126,13 +8225,17 @@ def make_handler(svc: Service):
                 self.send_header("Cache-Control", "private, max-age=86400")
                 self.send_header("Cross-Origin-Resource-Policy", "same-origin")
                 self.end_headers()
-                self.wfile.write(body)
+                self._write_body(body)
                 return
             if path.startswith("/fonts/"):
                 # the web app's font (Outfit, OFL: serve/web/fonts); the page falls back to the system font
                 name = path[len("/fonts/"):]
-                f = ROOT / "serve" / "web" / "fonts" / name
-                if "/" in name or "\\" in name or not name.endswith(".woff2") or not f.is_file():
+                if "/" in name or "\\" in name or "\0" in name or not name.endswith(".woff2"):
+                    self._json(404, {"error": {"message": "not found"}})
+                    return
+                fonts_dir = (ROOT / "serve" / "web" / "fonts").resolve()
+                f = (fonts_dir / name).resolve()
+                if not f.is_relative_to(fonts_dir) or not f.is_file():
                     self._json(404, {"error": {"message": "not found"}})
                     return
                 body = f.read_bytes()
@@ -8141,7 +8244,7 @@ def make_handler(svc: Service):
                 self.send_header("Cache-Control", "max-age=86400")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                self._write_body(body)
                 return
             sub = web_subtree_file(path)
             if path.startswith(("/web/locales/", "/web/vendor/")):
@@ -8156,16 +8259,20 @@ def make_handler(svc: Service):
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                self._write_body(body)
                 return
             if path.startswith("/web/"):
                 # the web app's own files (serve/web): styles, script, icon sprite - same origin, no CDN
                 name = path[len("/web/"):]
                 types = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
                          ".svg": "image/svg+xml"}
-                f = ROOT / "serve" / "web" / name
                 ext = os.path.splitext(name)[1]
-                if "/" in name or "\\" in name or ext not in types or not f.is_file():
+                if "/" in name or "\\" in name or "\0" in name or ext not in types:
+                    self._json(404, {"error": {"message": "not found"}})
+                    return
+                web_dir = (ROOT / "serve" / "web").resolve()
+                f = (web_dir / name).resolve()
+                if not f.is_relative_to(web_dir) or not f.is_file():
                     self._json(404, {"error": {"message": "not found"}})
                     return
                 body = f.read_bytes()
@@ -8174,7 +8281,7 @@ def make_handler(svc: Service):
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                self._write_body(body)
                 return
             if path == "/metrics/prometheus":
                 if self._authorized():
@@ -8183,7 +8290,7 @@ def make_handler(svc: Service):
                     self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
-                    self.wfile.write(body)
+                    self._write_body(body)
                 return
             if path == "/metrics":
                 from serve import prometheus
@@ -8194,7 +8301,7 @@ def make_handler(svc: Service):
                         self.send_header("Content-Type", prometheus.CONTENT_TYPE)
                         self.send_header("Content-Length", str(len(body)))
                         self.end_headers()
-                        self.wfile.write(body)
+                        self._write_body(body)
                     return
                 if self._authorized():
                     # the last 12 requests; `?requests=all` every one kept (the Monitor's "Show all", issue #35)
@@ -8415,7 +8522,7 @@ def make_handler(svc: Service):
                     self.send_header("Content-Security-Policy", PAGE_CSP)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                self._write_body(body)
             elif path in ("/health", "/api/health"):
                 self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
                                  "family": svc.family,
@@ -8434,7 +8541,7 @@ def make_handler(svc: Service):
                 self.send_header("Cache-Control", "private, max-age=86400")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                self._write_body(body)
             elif path == "/status":
                 if not self._authorized():                  # #212: it shows the end of the last answer
                     return
@@ -8816,8 +8923,13 @@ def make_handler(svc: Service):
                     self._json(400, {"error": {"message": "incomplete control request body"}})
                     return False
                 return True
+            cl_vals = (self.headers.get_all("Content-Length") if hasattr(self.headers, "get_all")
+                       else ([self.headers["Content-Length"]] if "Content-Length" in self.headers else [])) or []
+            if len(cl_vals) > 1 and len({str(v).strip() for v in cl_vals}) > 1:
+                self._json(400, {"error": {"message": "conflicting Content-Length headers"}})
+                return False
             try:
-                length = int(self.headers.get("Content-Length", "0"))
+                length = int(str(cl_vals[0]).strip()) if cl_vals else 0
             except ValueError:
                 self._json(400, {"error": {"message": "invalid Content-Length"}})
                 return False
@@ -8840,7 +8952,7 @@ def make_handler(svc: Service):
         def _own_page(self, what) -> bool:
             """Only JSON (a form or a "simple" cross-site request can't send it without a CORS preflight, which this
             server never grants) and no foreign Origin: a web page elsewhere must not change settings or run tools."""
-            if not self.headers.get("Content-Type", "").startswith("application/json"):
+            if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
                 self._json(415, {"error": {"message": "send application/json"}})
                 return False
             if self._foreign_origin():
@@ -8897,8 +9009,15 @@ def make_handler(svc: Service):
                 origin = raw_origin.strip().rstrip("/")
                 if not origin:
                     return True
-                return origin.split("://", 1)[-1] != self.headers.get("Host", "") and \
-                    origin not in svc.trusted_origins
+                if origin in svc.trusted_origins:
+                    return False
+                parsed = urlsplit(origin)
+                host = (self.headers.get("Host") or "").strip().lower()
+                if (parsed.scheme.lower() in ("http", "https") and parsed.netloc
+                        and not parsed.path and not parsed.query and not parsed.fragment
+                        and host and parsed.netloc.lower() == host):
+                    return False
+                return True
             sec_fetch_sites = image_source_api._header_get_all(self.headers, "Sec-Fetch-Site") if self.headers is not None else []
             return any(str(v).strip().lower() not in ("", "none", "same-origin") for v in sec_fetch_sites)
 
@@ -8943,6 +9062,10 @@ def make_handler(svc: Service):
             self._json(200, {"shared": bool(shared), "defaults": shared})
 
         def _sse(self):
+            try:
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except (OSError, AttributeError):
+                pass
             self._note(http_status=200)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -8950,10 +9073,6 @@ def make_handler(svc: Service):
             self.send_header("X-Accel-Buffering", "no")   # nginx and similar proxies pass each event at once
             self._cors()
             self.end_headers()
-            try:
-                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except (OSError, AttributeError):
-                pass
             # (#4271) a stuck write ends as OSError: disconnected.  The connection's own PEER_STALL_S deadline stays the
             # bound when it is the shorter one: one stall rule for every socket operation.
             limits = [x for x in (STREAM_WRITE_TIMEOUT_S, self.timeout) if x]     # self.timeout: PEER_STALL_S when the class was made
@@ -8964,10 +9083,10 @@ def make_handler(svc: Service):
                     pass
 
         def _sse_data(self, payload):
-            self.wfile.write(f"data: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n".encode())
+            self.wfile.write(f"data: {_json_dumps_safe(payload, ensure_ascii=False, separators=(',', ':'))}\n\n".encode())
 
         def _sse_event(self, event_name: str, payload):
-            self.wfile.write(f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n".encode())
+            self.wfile.write(f"event: {event_name}\ndata: {_json_dumps_safe(payload, ensure_ascii=False, separators=(',', ':'))}\n\n".encode())
 
         def _capture(self, items, api):
             """Retain bounded input/output for the monitor without changing the API response (the items as they
@@ -8994,21 +9113,31 @@ def make_handler(svc: Service):
                             delta = event.get("delta", {})
                             content, reasoning = delta.get("text", ""), delta.get("thinking", "")
                             usage, timings = event.get("usage"), None
-                        with svc.status_lock:
-                            for name, value in (("output", content), ("reasoning", reasoning)):
-                                if value:
-                                    cur = self.record[name]
+                        if content or reasoning or usage or timings:
+                            rec = self.record
+                            with svc.status_lock:
+                                if content:
+                                    cur = rec["output"]
                                     if len(cur) >= 262144:
-                                        self.record[name + "_truncated"] = True
-                                    elif len(cur) + len(value) > 262144:
-                                        self.record[name] = cur + value[:262144 - len(cur)]
-                                        self.record[name + "_truncated"] = True
+                                        rec["output_truncated"] = True
+                                    elif len(cur) + len(content) > 262144:
+                                        rec["output"] = cur + content[:262144 - len(cur)]
+                                        rec["output_truncated"] = True
                                     else:
-                                        self.record[name] += value
-                            if usage:
-                                self.record["usage"] = usage
-                            if timings:
-                                self.record["timings"] = timings
+                                        rec["output"] = cur + content
+                                if reasoning:
+                                    cur = rec["reasoning"]
+                                    if len(cur) >= 262144:
+                                        rec["reasoning_truncated"] = True
+                                    elif len(cur) + len(reasoning) > 262144:
+                                        rec["reasoning"] = cur + reasoning[:262144 - len(cur)]
+                                        rec["reasoning_truncated"] = True
+                                    else:
+                                        rec["reasoning"] = cur + reasoning
+                                if usage:
+                                    rec["usage"] = usage
+                                if timings:
+                                    rec["timings"] = timings
                     yield item
             finally:
                 items.close()
@@ -9020,7 +9149,8 @@ def make_handler(svc: Service):
                 return
             text, count = req.get("prompt"), req.get("n_predict")
             supported = {"prompt", "n_predict", "temperature", "seed", "ignore_eos", "cache_prompt", "stream"}
-            if set(req) - supported or req.get("stream", False) is not False or req.get("temperature", 0) != 0:
+            temp = req.get("temperature", 0)
+            if set(req) - supported or req.get("stream", False) is not False or isinstance(temp, bool) or temp != 0:
                 raise ValueError("hy4-flash /completion supports non-streaming greedy text generation")
             if not isinstance(text, str) or type(count) is not int or count < 1:
                 raise ValueError("send a text prompt and a positive integer n_predict")
@@ -9593,11 +9723,12 @@ class KeyLimits:
 
     def snapshot(self):
         """What GET /status shows: names, counts and limits - never a key."""
-        return {"slots": self.slots(),
-                "keys": [{"name": p["name"], "inflight": self.held[p["name"]],
-                          "max_concurrent": p["max_concurrent"], "reserved_capacity": p["reserved_capacity"]}
-                         for p in self.policies],
-                "unlisted": {"inflight": self.held[self.OTHER], "max": self._reach(None)}}
+        with self.cv:
+            return {"slots": self.slots(),
+                    "keys": [{"name": p["name"], "inflight": self.held[p["name"]],
+                              "max_concurrent": p["max_concurrent"], "reserved_capacity": p["reserved_capacity"]}
+                             for p in self.policies],
+                    "unlisted": {"inflight": self.held[self.OTHER], "max": self._reach(None)}}
 
 
 def api_key_limits_of(value, slots: int):
@@ -9678,6 +9809,11 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     normal layer-split config under "split_fallback": if that engine refuses or fails to come up, say so in one plain line and start the
     normal one instead, so a start never fails because of the option. Any other config starts exactly as before."""
     fb = cfg.get("split_fallback")
+    if str((env or os.environ).get("STRATA_VRAM_LEDGER", "")).strip().lower() in ("1", "true", "yes", "on"):
+        from . import vram_ledger as _vram_ledger
+        _vram_ledger.assert_no_forbidden_flags(env if isinstance(env, dict) else os.environ)
+        if isinstance(env, dict):
+            env = _vram_ledger.sanitize_rx7800xt_env(env)
     if is_mix_serve_config(cfg, exe):
         mix_args, mix_env = prepare_mix_serve_launch(cfg, exe, env)
         return StrataEngine(exe, mix_args + (effort_end or []), cwd=cfg.get("cwd"), log=cfg.get("log"), env=mix_env, lazy=lazy,
@@ -9772,7 +9908,7 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
             if e is not None:
                 try:
                     e.close()
-                except Exception:        # noqa: BLE001
+                except (OSError, RuntimeError, ValueError, AttributeError):
                     pass
         rp.remove_arena(arena)
         i, e = errors[0]
@@ -9816,7 +9952,7 @@ def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bo
         for e in engines.values():
             try:
                 e.close()
-            except Exception:        # noqa: BLE001
+            except (OSError, RuntimeError, ValueError, AttributeError):
                 pass
         shutil.rmtree(work, ignore_errors=True)
         raise
@@ -9985,7 +10121,7 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
             if (tpath / "vocab.json").exists():
                 print(f"[strata] generated missing tokenizer from {model_path.name} -> {tpath}", flush=True)
                 return True
-        except Exception:                               # noqa: BLE001
+        except (OSError, ValueError, KeyError, RuntimeError):
             pass
     # 2. Companion tokenizer.json / tokenizer.hf.json + chat_template.jinja
     search_dirs: list[Path] = []
@@ -10006,7 +10142,7 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
                     if (tpath / "vocab.json").exists():
                         print(f"[strata] generated missing tokenizer from {tj} -> {tpath}", flush=True)
                         return True
-                except Exception:                       # noqa: BLE001
+                except (OSError, ValueError, KeyError, RuntimeError):
                     pass
     # 3. Export via the shape engine binary (`--export-tokenizer`)
     if model_path is not None and model_path.is_file() and model_path.suffix.lower() == ".strata":
@@ -10036,7 +10172,7 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
                     if (tpath / "vocab.json").exists():
                         print(f"[strata] exported missing tokenizer via {exe.name} -> {tpath}", flush=True)
                         return True
-        except Exception:                               # noqa: BLE001
+        except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
             pass
     return (tpath / "vocab.json").exists()
 
@@ -10058,7 +10194,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     try:                                               # files made by a run as administrator still belong to the user
         from strata_control import private_files as _pf
         _pf.adopt_user_defaults()
-    except Exception:
+    except (ImportError, OSError, AttributeError, RuntimeError):
         pass
     event_sink = lifecycle_event
 

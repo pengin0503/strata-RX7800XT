@@ -17,6 +17,7 @@ import statistics
 import sys
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -69,6 +70,8 @@ def run_turn(base_url: str, messages: List[Dict[str, str]], max_tokens: int, see
     }
     base = base_url.rstrip("/")
     endpoint = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
+    if urllib.parse.urlparse(endpoint).scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported base URL scheme: {base_url!r}")
     req = urllib.request.Request(
         endpoint,
         data=json.dumps(payload).encode("utf-8"),
@@ -213,7 +216,7 @@ def main() -> int:
         if reader is not None:
             try:
                 reader.close()
-            except Exception:
+            except OSError:
                 pass
 
     sess_s = max(0.0, time.perf_counter() - t_sess_0)

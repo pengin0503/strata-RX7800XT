@@ -9,7 +9,8 @@ import bench_results_index as bri  # noqa: E402
 
 class BenchResultsIndex(unittest.TestCase):
     def test_the_index_is_current_and_lists_every_folder(self):
-        have = open(bri.OUT, encoding="utf-8", newline="").read().replace("\r\n", "\n")
+        with open(bri.OUT, encoding="utf-8", newline="") as f:
+            have = f.read().replace("\r\n", "\n")
         self.assertEqual(have, bri.build(), "run python tools/bench_results_index.py")
         for name in os.listdir(bri.RESULTS):
             if os.path.isdir(os.path.join(bri.RESULTS, name)):

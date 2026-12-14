@@ -14,6 +14,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 
 #include <string>
+#include <cstring>
 #include <utility>
 #include <vector>
 

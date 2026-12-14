@@ -18,6 +18,10 @@
 #include <filesystem>
 #include <map>
 #include <numeric>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace strata::q4lite {
 
@@ -177,7 +181,10 @@ struct ElasticExperts::Impl {
     std::vector<float> h_delta;                // the picks since the last tick (fallback if pinned alloc fails)
     float* h_delta_pinned = nullptr;           // pinned host mirror for stream-async usage D2H
     float lt_tokens = 0.0f;                    // tokens behind `longterm` (decayed the same way)
-    uint8_t* swap_stage = nullptr;             // pinned, one slab
+    uint8_t* swap_stage[2] = {nullptr, nullptr};  // pinned, double-buffered slabs for async swaps
+    cudaEvent_t swap_ev[2] = {nullptr, nullptr};
+    bool swap_ev_armed[2] = {false, false};
+    int swap_buf = 0;
     int swaps_per_round = 0;
     int prev_n = 0, calls_since = 0;
     double tokens_pending = 0, tokens_seen = 0;
@@ -261,7 +268,12 @@ void ElasticExperts::release() {
     if (p_->ridx_host) { cudaFreeHost(p_->ridx_host); p_->ridx_host = nullptr; p_->ridx_cap = 0; }
     p_->df.close();
     if (p_->m) { p_->m->stager = nullptr; p_->m->tracker = nullptr; }
-    if (p_->swap_stage) { cudaFreeHost(p_->swap_stage); p_->swap_stage = nullptr; }
+    for (int b = 0; b < 2; ++b) {
+        if (p_->swap_ev_armed[b]) { cudaEventSynchronize(p_->swap_ev[b]); p_->swap_ev_armed[b] = false; }
+        if (p_->swap_ev[b]) { cudaEventDestroy(p_->swap_ev[b]); p_->swap_ev[b] = nullptr; }
+    }
+    if (p_->swap_stage[0]) { cudaFreeHost(p_->swap_stage[0]); p_->swap_stage[0] = nullptr; p_->swap_stage[1] = nullptr; }
+    p_->swap_buf = 0;
     if (p_->h_delta_pinned) { cudaFreeHost(p_->h_delta_pinned); p_->h_delta_pinned = nullptr; }
     if (p_->m && p_->m->d_usage) { cudaFree(p_->m->d_usage); p_->m->d_usage = nullptr; }
     if (p_->d_tab) { cudaFree(p_->d_tab); p_->d_tab = nullptr; }
@@ -513,34 +525,99 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
     void* stage = nullptr;
     e = cudaMallocHost(&stage, kStage);
     if (e != cudaSuccess) { err = cu_msg(e, "stage buffer"); return false; }
-    {   // Section 4 is read in file order, in windows of up to 64 MiB; each slab goes to its place in the pool (card prefix) or the arena
+    {   // Section 4 is read in file order, double-buffered in 32 MiB windows so NVMe reads overlap PCIe H2D DMA.
+        constexpr size_t kHalfStage = kStage / 2;
+        uint8_t* stages[2] = { static_cast<uint8_t*>(stage), static_cast<uint8_t*>(stage) + kHalfStage };
+        cudaEvent_t ev[2] = { nullptr, nullptr };
+        bool ev_armed[2] = { false, false };
+        int buf = 0;
+#if defined(__linux__)
+        int advise_fd = !f.path().empty() ? ::open(f.path().c_str(), O_RDONLY) : -1;
+#endif
+        auto cleanup_stage = [&]() {
+            for (int b = 0; b < 2; ++b) {
+                if (ev_armed[b]) { cudaEventSynchronize(ev[b]); ev_armed[b] = false; }
+                if (ev[b]) { cudaEventDestroy(ev[b]); ev[b] = nullptr; }
+            }
+#if defined(__linux__)
+            if (advise_fd >= 0) { ::close(advise_fd); advise_fd = -1; }
+#endif
+            cudaFreeHost(stage);
+        };
+        if (cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming) != cudaSuccess) {
+            err = cu_msg(cudaGetLastError(), "stage events");
+            cleanup_stage();
+            return false;
+        }
         std::vector<uint32_t> by_file(n);
         std::iota(by_file.begin(), by_file.end(), 0u);
         std::sort(by_file.begin(), by_file.end(), [&](uint32_t a, uint32_t b) { return file_off[a] < file_off[b]; });
-        uint8_t* st = static_cast<uint8_t*>(stage);
-        size_t i = 0;
-        while (i < n) {
-            if (I.is_ssd[by_file[i]]) { ++i; continue; }
-            const uint64_t w0 = file_off[by_file[i]];
-            size_t j = i;
+        auto next_window = [&](size_t start_i, size_t& out_i, size_t& out_j, uint64_t& out_w0, uint64_t& out_w1) -> bool {
+            size_t ii = start_i;
+            while (ii < n && I.is_ssd[by_file[ii]]) ++ii;
+            if (ii >= n) return false;
+            const uint64_t w0 = file_off[by_file[ii]];
+            size_t jj = ii;
             uint64_t w1 = w0;
-            while (j < n && !I.is_ssd[by_file[j]] && file_off[by_file[j]] == w1 && w1 + model.experts[by_file[j]].body_bytes - w0 <= kStage) { w1 += model.experts[by_file[j]].body_bytes; ++j; }
-            if (j == i) { err = "slab larger than the staging window"; cudaFreeHost(stage); return false; }
-            if (!f.reader().read_at(base + w0, st, static_cast<size_t>(w1 - w0), err)) { cudaFreeHost(stage); return false; }
-            // Issue async PCIe H2D copies for VRAM slabs first, then overlap DDR5 RAM-tier memcpy while DMA runs.
-            bool any_h2d = false;
-            for (size_t a = i; a < j; ++a) {
-                const uint32_t k = by_file[a];
-                if (I.end[k] <= P) {
-                    const uint8_t* src = st + (file_off[k] - w0);
-                    const size_t nb = static_cast<size_t>(model.experts[k].body_bytes);
-                    e = cudaMemcpyAsync(I.range.base() + I.off[k], src, nb, cudaMemcpyHostToDevice, I.xfer_stream);
-                    if (e != cudaSuccess) { err = cu_msg(e, "expert upload"); cudaFreeHost(stage); return false; }
-                    any_h2d = true;
-                }
+            while (jj < n && !I.is_ssd[by_file[jj]] && file_off[by_file[jj]] == w1 && w1 + model.experts[by_file[jj]].body_bytes - w0 <= kHalfStage) {
+                w1 += model.experts[by_file[jj]].body_bytes;
+                ++jj;
             }
-            for (size_t a = i; a < j; ++a) {
-                const uint32_t k = by_file[a];
+            out_i = ii; out_j = jj; out_w0 = w0; out_w1 = w1;
+            return true;
+        };
+        size_t i = 0, j = 0;
+        uint64_t w0 = 0, w1 = 0;
+        bool has_win = next_window(0, i, j, w0, w1);
+#if defined(__linux__)
+        if (has_win && advise_fd >= 0 && j > i) {
+            ::posix_fadvise(advise_fd, static_cast<off_t>(base + w0), static_cast<off_t>(w1 - w0), POSIX_FADV_WILLNEED);
+        }
+#endif
+        while (has_win) {
+            if (j == i) { err = "slab larger than the staging window"; cleanup_stage(); return false; }
+            size_t ni = 0, nj = 0;
+            uint64_t nw0 = 0, nw1 = 0;
+            const bool has_next = next_window(j, ni, nj, nw0, nw1);
+            if (ev_armed[buf]) {
+                e = cudaEventSynchronize(ev[buf]);
+                ev_armed[buf] = false;
+                if (e != cudaSuccess) { err = cu_msg(e, "expert upload sync"); cleanup_stage(); return false; }
+            }
+            uint8_t* st = stages[buf];
+            if (!f.reader().read_at(base + w0, st, static_cast<size_t>(w1 - w0), err)) { cleanup_stage(); return false; }
+#if defined(__linux__)
+            if (has_next && advise_fd >= 0 && nj > ni) {
+                ::posix_fadvise(advise_fd, static_cast<off_t>(base + nw0), static_cast<off_t>(nw1 - nw0), POSIX_FADV_WILLNEED);
+            }
+#endif
+            // Issue coalesced async PCIe H2D copies for contiguous VRAM slabs first, then overlap RAM-tier memcpy while DMA runs.
+            bool any_h2d = false;
+            size_t a = i;
+            while (a < j) {
+                const uint32_t k0 = by_file[a];
+                if (I.end[k0] > P) { ++a; continue; }
+                const uint64_t f_start = file_off[k0];
+                const uint64_t d_start = I.off[k0];
+                size_t run_bytes = static_cast<size_t>(model.experts[k0].body_bytes);
+                size_t b_idx = a + 1;
+                while (b_idx < j) {
+                    const uint32_t kn = by_file[b_idx];
+                    if (I.end[kn] <= P && file_off[kn] == f_start + run_bytes && I.off[kn] == d_start + run_bytes) {
+                        run_bytes += static_cast<size_t>(model.experts[kn].body_bytes);
+                        ++b_idx;
+                    } else {
+                        break;
+                    }
+                }
+                e = cudaMemcpyAsync(I.range.base() + d_start, st + (f_start - w0), run_bytes, cudaMemcpyHostToDevice, I.xfer_stream);
+                if (e != cudaSuccess) { err = cu_msg(e, "expert upload"); cleanup_stage(); return false; }
+                any_h2d = true;
+                a = b_idx;
+            }
+            for (size_t r = i; r < j; ++r) {
+                const uint32_t k = by_file[r];
                 if (I.end[k] > P) {
                     const uint8_t* src = st + (file_off[k] - w0);
                     const size_t nb = static_cast<size_t>(model.experts[k].body_bytes);
@@ -548,13 +625,23 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
                 }
             }
             if (any_h2d) {
-                e = cudaStreamSynchronize(I.xfer_stream);
-                if (e != cudaSuccess) { err = cu_msg(e, "expert upload sync"); cudaFreeHost(stage); return false; }
+                e = cudaEventRecord(ev[buf], I.xfer_stream);
+                if (e != cudaSuccess) { err = cu_msg(e, "expert upload event"); cleanup_stage(); return false; }
+                ev_armed[buf] = true;
+                buf ^= 1;
             }
-            i = j;
+            has_win = has_next;
+            i = ni; j = nj; w0 = nw0; w1 = nw1;
         }
+        for (int b = 0; b < 2; ++b) {
+            if (ev_armed[b]) {
+                e = cudaEventSynchronize(ev[b]);
+                ev_armed[b] = false;
+                if (e != cudaSuccess) { err = cu_msg(e, "expert upload sync"); cleanup_stage(); return false; }
+            }
+        }
+        cleanup_stage();
     }
-    cudaFreeHost(stage);
     if (!I.publish(P, err)) return false;
     model.d_slab_ptrs = I.d_tab;
     model.d_sec4 = I.range.base();
@@ -588,11 +675,27 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
         I.usage_path = opt.usage_path;
         I.score.assign(n, 0.0f);
         if (I.longterm.size() != n) { I.longterm.assign(n, 0.0f); I.lt_tokens = 0.0f; }
-        const bool ok = cudaMalloc(reinterpret_cast<void**>(&model.d_usage), n * sizeof(float)) == cudaSuccess &&
-                        cudaMemsetAsync(model.d_usage, 0, n * sizeof(float), I.xfer_stream) == cudaSuccess &&
-                        cudaStreamSynchronize(I.xfer_stream) == cudaSuccess &&
-                        cudaMallocHost(reinterpret_cast<void**>(&I.swap_stage), slab_align) == cudaSuccess;
+        bool ok = cudaMalloc(reinterpret_cast<void**>(&model.d_usage), n * sizeof(float)) == cudaSuccess &&
+                  cudaMemsetAsync(model.d_usage, 0, n * sizeof(float), I.xfer_stream) == cudaSuccess &&
+                  cudaStreamSynchronize(I.xfer_stream) == cudaSuccess;
         if (ok) {
+            if (cudaMallocHost(reinterpret_cast<void**>(&I.swap_stage[0]), slab_align * 2) == cudaSuccess) {
+                I.swap_stage[1] = I.swap_stage[0] + slab_align;
+                if (cudaEventCreateWithFlags(&I.swap_ev[0], cudaEventDisableTiming) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&I.swap_ev[1], cudaEventDisableTiming) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    for (int b = 0; b < 2; ++b) if (I.swap_ev[b]) { cudaEventDestroy(I.swap_ev[b]); I.swap_ev[b] = nullptr; }
+                    I.swap_stage[1] = nullptr;
+                }
+            } else {
+                (void) cudaGetLastError();
+                ok = cudaMallocHost(reinterpret_cast<void**>(&I.swap_stage[0]), slab_align) == cudaSuccess;
+                I.swap_stage[1] = nullptr;
+            }
+        }
+        if (ok) {
+            I.swap_ev_armed[0] = I.swap_ev_armed[1] = false;
+            I.swap_buf = 0;
             if (cudaMallocHost(reinterpret_cast<void**>(&I.h_delta_pinned), n * sizeof(float)) != cudaSuccess) {
                 I.h_delta_pinned = nullptr;
                 I.h_delta.assign(n, 0.0f);
@@ -603,7 +706,8 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
         }
         else {
             if (model.d_usage) { cudaFree(model.d_usage); model.d_usage = nullptr; }
-            if (I.swap_stage) { cudaFreeHost(I.swap_stage); I.swap_stage = nullptr; }
+            for (int b = 0; b < 2; ++b) if (I.swap_ev[b]) { cudaEventDestroy(I.swap_ev[b]); I.swap_ev[b] = nullptr; }
+            if (I.swap_stage[0]) { cudaFreeHost(I.swap_stage[0]); I.swap_stage[0] = nullptr; I.swap_stage[1] = nullptr; }
             (void) cudaGetLastError();
             std::fprintf(stderr, "q4lite tier: the usage tracking could not allocate its buffers: off\n");
         }
@@ -735,23 +839,41 @@ bool ElasticExperts::tick(int n_tokens, cudaStream_t s, std::string& err) {
     }
     int done = 0;
     for (auto& kv : I.tick_cls) {
+        if (done >= I.swaps_per_round) break;
         auto& card = kv.second.first;
         auto& host = kv.second.second;
-        std::sort(card.begin(), card.end(), [&](uint32_t a, uint32_t b) { return I.score[a] < I.score[b]; });
-        std::sort(host.begin(), host.end(), [&](uint32_t a, uint32_t b) { return I.score[a] > I.score[b]; });
-        for (size_t i = 0; i < card.size() && i < host.size() && done < I.swaps_per_round; ++i) {
+        const size_t need_k = std::min({card.size(), host.size(), static_cast<size_t>(I.swaps_per_round - done)});
+        if (need_k == 0) continue;
+        std::partial_sort(card.begin(), card.begin() + static_cast<std::ptrdiff_t>(need_k), card.end(), [&](uint32_t a, uint32_t b) { return I.score[a] < I.score[b]; });
+        std::partial_sort(host.begin(), host.begin() + static_cast<std::ptrdiff_t>(need_k), host.end(), [&](uint32_t a, uint32_t b) { return I.score[a] > I.score[b]; });
+        for (size_t i = 0; i < need_k && done < I.swaps_per_round; ++i) {
             const uint32_t A = card[i], B = host[i];
             if (!(I.score[B] >= 1.0f && I.score[B] > I.score[A] * 1.5f + 0.5f)) break;
             const size_t sz = static_cast<size_t>(kv.first);
-            if (done > 0) {
-                // Wait only before reusing swap_stage; the final swap + table upload stays async on stream `s`.
+            uint8_t* stage_ptr = I.swap_stage[0];
+            if (I.swap_stage[1] != nullptr) {
+                const int b = I.swap_buf;
+                if (I.swap_ev_armed[b]) {
+                    e = cudaEventSynchronize(I.swap_ev[b]);
+                    I.swap_ev_armed[b] = false;
+                    if (e != cudaSuccess) { err = cu_msg(e, "expert swap sync"); return false; }
+                }
+                stage_ptr = I.swap_stage[b];
+            } else if (done > 0) {
                 e = cudaStreamSynchronize(s);
                 if (e != cudaSuccess) { err = cu_msg(e, "expert swap sync"); return false; }
             }
-            std::memcpy(I.swap_stage, I.ap(I.off[B]), sz);                                                               // the hot expert's bytes out of the RAM tier
-            e = cudaMemcpyAsync(I.ap(I.off[B]), I.range.base() + I.off[A], sz, cudaMemcpyDeviceToHost, s);                // the cold expert from the card into that slot
-            if (e == cudaSuccess) e = cudaMemcpyAsync(I.range.base() + I.off[A], I.swap_stage, sz, cudaMemcpyHostToDevice, s);   // the hot expert into the card slot
+            std::memcpy(stage_ptr, I.ap(I.off[B]), sz);                                                               // the hot expert's bytes out of the RAM tier
+            e = cudaMemcpyAsync(I.ap(I.off[B]), I.range.base() + I.off[A], sz, cudaMemcpyDeviceToHost, s);            // the cold expert from the card into that slot
+            if (e == cudaSuccess) e = cudaMemcpyAsync(I.range.base() + I.off[A], stage_ptr, sz, cudaMemcpyHostToDevice, s);   // the hot expert into the card slot
             if (e != cudaSuccess) { err = cu_msg(e, "expert swap"); return false; }
+            if (I.swap_stage[1] != nullptr) {
+                const int b = I.swap_buf;
+                e = cudaEventRecord(I.swap_ev[b], s);
+                if (e != cudaSuccess) { err = cu_msg(e, "expert swap event"); return false; }
+                I.swap_ev_armed[b] = true;
+                I.swap_buf ^= 1;
+            }
             std::swap(I.off[A], I.off[B]);
             std::swap(I.end[A], I.end[B]);
             ++done;

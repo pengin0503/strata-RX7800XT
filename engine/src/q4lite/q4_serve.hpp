@@ -80,10 +80,11 @@ inline void proto_flush() {
 }
 inline void vproto(bool flush, const char* fmt, va_list ap) {
     char buf[2048];
-    vsnprintf(buf, sizeof buf, fmt, ap);
+    const int n = vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
+    size_t len = (n < 0) ? 0 : std::min(static_cast<size_t>(n), sizeof(buf) - 2);
+    buf[len++] = '\n';
     FILE* o = g_out ? g_out : stdout;
-    fputs(buf, o);
-    fputc('\n', o);
+    std::fwrite(buf, 1, len, o);
     if (flush) fflush(o);
 }
 inline void proto_buf(const char* fmt, ...) {
@@ -97,6 +98,22 @@ inline void proto(const char* fmt, ...) {
     va_start(ap, fmt);
     vproto(true, fmt, ap);
     va_end(ap);
+}
+// Fast-path token emission: avoids vsnprintf format parsing and fputs+fputc double locking on every decoded token.
+inline void proto_tok(int id, bool flush) {
+    char buf[24];
+    buf[0] = 'T';
+    buf[1] = ' ';
+    const auto [ptr, ec] = std::to_chars(buf + 2, buf + sizeof(buf) - 1, id);
+    if (ec != std::errc{}) {
+        if (flush) proto("T %d", id);
+        else proto_buf("T %d", id);
+        return;
+    }
+    *ptr = '\n';
+    FILE* o = g_out ? g_out : stdout;
+    std::fwrite(buf, 1, static_cast<size_t>((ptr + 1) - buf), o);
+    if (flush) fflush(o);
 }
 
 // Dynamic env-derived serve flags (evaluated per request so runtime env toggles are always respected).
@@ -128,7 +145,7 @@ public:
             while (std::getline(std::cin, line)) {
                 while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
                 if (line == "STOP") {
-                    state->stop.store(true);
+                    state->stop.store(true, std::memory_order_relaxed);
                     continue;
                 }
                 const bool quit = line == "QUIT";
@@ -177,6 +194,20 @@ struct GenReq {
     int think_start_id = 248068, think_end_id = 248069;
     std::vector<int> ids;
     bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
+    void reset() {
+        max_new = 0;
+        temperature = 0.0f; top_p = 1.0f; min_p = 0.0f;
+        top_k = 64;
+        seed = 0;
+        pen_repeat = 1.0f; pen_freq = 0.0f; pen_present = 0.0f;
+        pen_last_n = 64; pen_from = -1;
+        has_image = false;
+        images.clear();
+        loop_passes = 0;
+        think_temp = -1.0f; answer_temp = -1.0f;
+        think_start_id = 248068; think_end_id = 248069;
+        ids.clear();
+    }
 };
 
 inline int hex_digit(char c) noexcept {
@@ -378,11 +409,26 @@ inline SpecSampling make_spec_sampling(const GenReq& q) noexcept {
 // Full-vocab NaN/Inf guard: bitmask exponent check (0x7F800000) catches every NaN and +/-Inf without stride blind spots.
 inline bool finite_row(const float* lg, int V) {
     if (!lg || V <= 0) return false;
-    uint32_t bad = 0;
-    for (int i = 0; i < V; ++i) {
+    constexpr uint32_t kExpMask = 0x7F800000u;
+    uint32_t b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+    int i = 0;
+    const int n4 = V & ~3;
+    for (; i < n4; i += 4) {
+        uint32_t u0, u1, u2, u3;
+        std::memcpy(&u0, lg + i, 4);
+        std::memcpy(&u1, lg + i + 1, 4);
+        std::memcpy(&u2, lg + i + 2, 4);
+        std::memcpy(&u3, lg + i + 3, 4);
+        b0 |= static_cast<uint32_t>((u0 & kExpMask) == kExpMask);
+        b1 |= static_cast<uint32_t>((u1 & kExpMask) == kExpMask);
+        b2 |= static_cast<uint32_t>((u2 & kExpMask) == kExpMask);
+        b3 |= static_cast<uint32_t>((u3 & kExpMask) == kExpMask);
+    }
+    uint32_t bad = b0 | b1 | b2 | b3;
+    for (; i < V; ++i) {
         uint32_t u = 0;
         std::memcpy(&u, lg + i, sizeof(u));
-        bad |= ((u & 0x7F800000u) == 0x7F800000u) ? 1u : 0u;
+        bad |= static_cast<uint32_t>((u & kExpMask) == kExpMask);
     }
     return bad == 0;
 }
@@ -553,17 +599,24 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         if (cfg.lookup.warm && !spec->warm(werr)) { proto("ERR lookup warm-up: %s", werr.c_str()); return 1; }
         std::fprintf(stderr, "q4-lite: host drafts on (lookup min match %d, max window %d, numeric digit0 %d)\n", cfg.lookup.min_match, cfg.lookup.max_t, cfg.lookup.digit0);
     }
-    auto is_eos = [&](int t) { return std::find(cfg.eos.begin(), cfg.eos.end(), t) != cfg.eos.end(); };
+    const int* const eos_p = cfg.eos.data();
+    const size_t eos_n = cfg.eos.size();
+    auto is_eos = [eos_p, eos_n](int t) noexcept {
+        for (size_t i = 0; i < eos_n; ++i) if (eos_p[i] == t) return true;
+        return false;
+    };
+    GenReq q;
+    std::string perr;
     while (in.next(line)) {
         if (line == "QUIT") break;
         if (line.empty()) continue;
-        GenReq q;
-        std::string perr;
+        q.reset();
+        perr.clear();
         if (!parse_gen(line, q, perr)) {
             proto("ERR %s", perr.c_str());
             continue;
         }
-        in.stop.store(false);
+        in.stop.store(false, std::memory_order_relaxed);
         // ---- pictures: one image=<path> key per <|image_pad|> placeholder (inside <|vision_start|> ... <|vision_end|>); the engine encodes them, expands the run, builds the M-RoPE table.  No prefix reuse, no MTP for such a request.
         const double t_pic0 = now_s();
         MmPrompt mp;
@@ -625,7 +678,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             fed = done;
             const double ms = (now_s() - t0) * 1000.0;
             proto("PP %d %d %.0f %.1f", done, T0, ms, (done - start) / std::max(1e-9, ms / 1000.0));
-            if (!last && in.stop.load()) { cancelled = true; break; }
+            if (!last && in.stop.load(std::memory_order_relaxed)) { cancelled = true; break; }
         }
         const double prompt_ms = (now_s() - t0) * 1000.0;
         if (cancelled) {
@@ -663,9 +716,9 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             tok.push_back(next);
             if (phase.enabled) phase.observe_token(next);
             ++made;
-            proto("T %d", next);
+            proto_tok(next, /*flush=*/true);
             if (is_eos(next)) { finish = "stop"; break; }
-            if (in.stop.load()) { finish = "cancel"; break; }
+            if (in.stop.load(std::memory_order_relaxed)) { finish = "cancel"; break; }
             if (made >= limit) break;
             if (spec && !mm_req && made == 1) {
                 // speculative rounds for the rest of the request (the first token above came from the prefill logits through the normal sampler)
@@ -675,13 +728,13 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 if (!spec->start(q.ids.data() + last_off, last_n, last_off, next, err) ||
                     !spec->decode(tok, made, limit, sp, rng,
                                   [&](int t) {
-                                      proto_buf("T %d", t);
+                                      proto_tok(t, /*flush=*/false);
                                       if (is_eos(t)) { finish = "stop"; return false; }
                                       // PR #8500: a STOP ends the request after this window so kept tokens already in engine state are sent and the next request reuses the KV prefix
-                                      if (in.stop.load()) finish = "cancel";
+                                      if (in.stop.load(std::memory_order_relaxed)) finish = "cancel";
                                       return true;
                                   },
-                                  [&]() { proto_flush(); if (in.stop.load()) { finish = "cancel"; return true; } return false; }, &sstats, end, err)) {
+                                  [&]() { proto_flush(); if (in.stop.load(std::memory_order_relaxed)) { finish = "cancel"; return true; } return false; }, &sstats, end, err)) {
                     proto("ERR mtp: %s", err.c_str());
                     return 1;
                 }

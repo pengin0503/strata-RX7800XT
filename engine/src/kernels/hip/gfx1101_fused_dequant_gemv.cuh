@@ -131,6 +131,12 @@ __device__ __forceinline__ float nt_ld_half_f32(const void* p) {
     return __half2float(__ushort_as_half(nt_ld_u16(p)));
 }
 
+__device__ __forceinline__ float ld_half_f32_cached(const void* p) {
+    uint16_t bits;
+    __builtin_memcpy(&bits, p, sizeof(bits));
+    return __half2float(__ushort_as_half(bits));
+}
+
 __device__ __forceinline__ float2 nt_ld_half2_f32(const void* p) {
     const uint32_t raw = nt_ld_b2_u32(p, 0);
     __half2 h2;
@@ -166,14 +172,14 @@ template <int SUBWARP>
 __device__ __forceinline__ float dpp_subwarp_sum(float v) {
     static_assert(SUBWARP == 8 || SUBWARP == 16 || SUBWARP == 32, "SUBWARP must be 8, 16, or 32");
 #if defined(__HIP_DEVICE_COMPILE__)
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false));
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false));
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, true));
     if constexpr (SUBWARP >= 16) {
-        v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false));
+        v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, true));
     }
     if constexpr (SUBWARP == 32) {
-        v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+        v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, true));
     }
 #else
     for (int off = 1; off < SUBWARP; off <<= 1) {
@@ -190,13 +196,14 @@ __device__ __forceinline__ float dpp_subwarp_sum(float v) {
 // ===========================================================================
 #if defined(QK_K) && defined(QK8_1)
 
-// Branchless non-temporal 6-bit scale/min extraction for block_q4_K.
-__device__ __forceinline__ void q4k_scale_min_nt(const uint8_t* scales8, int bq8_offset, uint16_t aux[2]) {
+// Branchless cached 6-bit scale/min extraction for block_q4_K (shared across lanes in L1/L2/MALL).
+__device__ __forceinline__ void q4k_scale_min_cached(const uint8_t* scales8, int bq8_offset, uint16_t aux[2]) {
+    const auto* scales = reinterpret_cast<const uint16_t*>(scales8);
     const int j = bq8_offset >> 1;
     const int jm = j & 1;
-    const uint32_t s0 = nt_ld_u16(scales8 + 2 * (jm + 0));
-    const uint32_t s2 = nt_ld_u16(scales8 + 2 * (jm + 2));
-    const uint32_t s4 = nt_ld_u16(scales8 + 2 * (jm + 4));
+    const uint32_t s0 = scales[jm + 0];
+    const uint32_t s2 = scales[jm + 2];
+    const uint32_t s4 = scales[jm + 4];
     const uint32_t hi = static_cast<uint32_t>(-static_cast<int32_t>(j >= 2));
     aux[0] = static_cast<uint16_t>(((s0 & 0x3f3fu) & ~hi) |
                                    ((((s4 >> 0) & 0x0f0fu) | ((s0 & 0xc0c0u) >> 2)) & hi));
@@ -231,10 +238,10 @@ struct GgmlFusedTrait<22> {
         const uint32_t qs_packed    = nt_ld_b2_u32(b->qs, grp);
         const uint32_t signs_packed = nt_ld_b2_u32(b->qs, 8 + grp);
         const uint32_t qh           = nt_ld_u8(&b->qh[grp]);
-        const uint32_t sc           = nt_ld_u8(&b->scales[grp]);
+        const uint32_t sc           = b->scales[grp];
         const int ls0 = static_cast<int>(sc & 0x0Fu);
         const int ls1 = static_cast<int>(sc >> 4);
-        const float d = nt_ld_half_f32(&b->d);
+        const float d = ld_half_f32_cached(&b->d);
 
         int sumi0[NC], sumi1[NC];
 #pragma unroll
@@ -296,7 +303,7 @@ struct GgmlFusedTrait<18> {
         const uint32_t q3_hi = nt_ld_b2_u32(b->qs, iqs + 1);
         const uint32_t aux32 = nt_ld_b2_u32(b->qs, 16 + grp);
         const int ls = static_cast<int>(aux32 >> 28);
-        const float d = nt_ld_half_f32(&b->d);
+        const float d = ld_half_f32_cached(&b->d);
 
         int sumi[NC];
 #pragma unroll
@@ -349,8 +356,8 @@ struct GgmlFusedTrait<12> {
         const int raw0    = nt_ld(q4p + 0);
         const int raw1    = nt_ld(q4p + 4);
         uint16_t aux[2];
-        q4k_scale_min_nt(b->scales, bq8_off, aux);
-        const float2 dm = nt_ld_half2_f32(&b->dm);
+        q4k_scale_min_cached(b->scales, bq8_off, aux);
+        const float2 dm = __half22float2(b->dm);
 
         const int v0[2] = {(raw0 >> 0) & 0x0F0F0F0F, (raw0 >> 4) & 0x0F0F0F0F};
         const int v1[2] = {(raw1 >> 0) & 0x0F0F0F0F, (raw1 >> 4) & 0x0F0F0F0F};
@@ -498,12 +505,12 @@ __global__ void __launch_bounds__(256, 4) gfx1101_s8_gemv_nt_kernel(
         float eff;
         if constexpr (FILE_FORM) {
             const uint8_t* sbp = wrow + static_cast<std::size_t>(sb) * 262u;
-            const float Dh = nt_ld_half_f32(sbp);
-            eff = Dh * (static_cast<float>(nt_ld_u8(sbp + 2 + g)) / 255.0f);
+            const float Dh = ld_half_f32_cached(sbp);
+            eff = Dh * (static_cast<float>(sbp[2 + g]) / 255.0f);
             ww[0] = nt_ld_b2_u32(sbp + 6 + idx0, 0);
             ww[1] = nt_ld_b2_u32(sbp + 6 + idx0, 1);
         } else {
-            eff = nt_ld(erow + sb * 4 + g);
+            eff = erow[sb * 4 + g];
             const uint2 w = nt_ld(reinterpret_cast<const uint2*>(wrow + sb * 256 + idx0));
             ww[0] = w.x;
             ww[1] = w.y;
@@ -679,7 +686,7 @@ __global__ void __launch_bounds__(256, 4) gfx1101_moe_sk_gemv_kernel(
     const void* a = Q8
         ? static_cast<const void*>(static_cast<const strata::q4lite::gpu::Q8Blk*>(act) + a_off * (K >> 6))
         : static_cast<const void*>(static_cast<const float*>(act) + a_off * K);
-    const uint8_t* wbase = slab + (DN ? d.dn_off : static_cast<std::size_t>(2 * I));
+    const uint8_t* wbase = slab + (DN ? d.dn_off : static_cast<std::size_t>(I) * 2u);
     const int nsb = K >> 8;
 
     auto run_code = [&](auto c_tag) {
@@ -691,11 +698,11 @@ __global__ void __launch_bounds__(256, 4) gfx1101_moe_sk_gemv_kernel(
         // Each superblock has 32 chunks of 8 weights; subwarp walks them in stride SUBWARP.
         for (int sb = 0; sb < nsb; ++sb) {
             const uint8_t* blk = wrow + static_cast<std::size_t>(sb) * SB;
-            const float D = nt_ld_half_f32(blk);
+            const float D = ld_half_f32_cached(blk);
 #pragma unroll
             for (int wlane = slane; wlane < 32; wlane += SUBWARP) {
                 const int g = wlane >> 3;
-                const float eff = D * gfx11_div255(nt_ld_u8(blk + 2 + g));
+                const float eff = D * gfx11_div255(blk[2 + g]);
                 uint32_t w0, w1;
                 sk_unpack8_nt<C>(blk, wlane, s_tab, w0, w1);
                 if constexpr (!Q8) {
@@ -749,10 +756,12 @@ inline void launch_moe_sk_gemv(
     int layer_base, const int* idx, int N, int top_k, int rows, int K, int I,
     const void* act, float* out, const uint8_t* const* slab_ptrs,
     const uint32_t* e8p, hipStream_t s) {
-    if ((!slab_ptrs && !sec4) || !desc || !idx || !act || !out || N <= 0 || top_k <= 0 || rows <= 0 || K <= 0 || (K & 255) != 0) {
+    if ((!slab_ptrs && !sec4) || !desc || !idx || !act || !out || N <= 0 || top_k <= 0 || rows <= 0 || K <= 0 || I < 0 || (K & 255) != 0) {
         return;
     }
-    const int P = N * top_k;
+    const std::int64_t P64 = static_cast<std::int64_t>(N) * static_cast<std::int64_t>(top_k);
+    if (P64 <= 0 || P64 > 65535) return;
+    const unsigned P = static_cast<unsigned>(P64);
     if (K <= 512) {
         // 8-lane subwarps -> 32 rows/WG (eliminates latency starvation on K=512 down projection)
         const dim3 grid(static_cast<unsigned>((rows + 31) / 32), static_cast<unsigned>(P));

@@ -423,6 +423,7 @@ struct DirectFile::Impl {
     bool wake_pending = false;
     std::atomic<bool> wake_armed{false};
     std::mutex aio_reaped_mu;   // only touched on EAGAIN reap / wait drain / close
+    std::atomic<bool> has_aio_reaped{false};
     std::deque<Completion> aio_reaped;
 
     int reap_aio_events_for_eagain() noexcept {
@@ -434,6 +435,7 @@ struct DirectFile::Impl {
             got = sys_io_getevents(aio_ctx, 1L, kReapBatch, evs, &ts);
         } while (got < 0 && errno == EINTR);
         if (got <= 0) return 0;
+        Completion tmp[kReapBatch];
         int pushed = 0;
         for (long i = 0; i < got; ++i) {
             const uint64_t tag = static_cast<uint64_t>(evs[i].data);
@@ -450,22 +452,23 @@ struct DirectFile::Impl {
                         (void) arm_wake_locked();
                     }
                 }
-                std::lock_guard<std::mutex> rlk(aio_reaped_mu);
-                aio_reaped.push_back(Completion{DirectFile::WAKE_TAG, 0, true});
-                ++pushed;
+                tmp[pushed++] = Completion{DirectFile::WAKE_TAG, 0, true};
                 continue;
             }
             const int64_t res = static_cast<int64_t>(evs[i].res);
+            tmp[pushed++] = Completion{tag, res >= 0 ? static_cast<uint32_t>(res) : 0u, res >= 0};
+        }
+        if (pushed > 0) {
             std::lock_guard<std::mutex> rlk(aio_reaped_mu);
-            aio_reaped.push_back(Completion{tag, res >= 0 ? static_cast<uint32_t>(res) : 0u, res >= 0});
-            ++pushed;
+            for (int i = 0; i < pushed; ++i) aio_reaped.push_back(tmp[i]);
+            has_aio_reaped.store(true, std::memory_order_release);
         }
         return pushed;
     }
 
     bool arm_wake_locked() noexcept {
         if (wake_efd < 0 || aio_ctx == 0) {
-            wake_armed.store(false, std::memory_order_relaxed);
+            wake_armed.store(false, std::memory_order_release);
             return false;
         }
         struct iocb cb{};
@@ -477,11 +480,11 @@ struct DirectFile::Impl {
         for (;;) {
             const long r = sys_io_submit(aio_ctx, 1, ptrs);
             if (r == 1) {
-                wake_armed.store(true, std::memory_order_relaxed);
+                wake_armed.store(true, std::memory_order_release);
                 return true;
             }
             if (r < 0 && errno == EINTR) continue;
-            wake_armed.store(false, std::memory_order_relaxed);
+            wake_armed.store(false, std::memory_order_release);
             return false;
         }
     }
@@ -516,7 +519,7 @@ struct DirectFile::Impl {
 
     void destroy_aio() noexcept {
         use_aio = false;
-        wake_armed.store(false, std::memory_order_relaxed);
+        wake_armed.store(false, std::memory_order_release);
         if (aio_ctx != 0) {
             sys_io_destroy(aio_ctx);
             aio_ctx = 0;
@@ -532,6 +535,7 @@ struct DirectFile::Impl {
         {
             std::lock_guard<std::mutex> rlk(aio_reaped_mu);
             aio_reaped.clear();
+            has_aio_reaped.store(false, std::memory_order_release);
         }
     }
 #endif
@@ -667,13 +671,14 @@ int DirectFile::submit_batch(const ReadReq* reqs, int count, std::string& err) {
 
 #if defined(__linux__)
     if (impl_->use_aio) {
-        constexpr int kMaxChunk = 64;
-        alignas(64) struct iocb cbs[kMaxChunk]{};
+        constexpr int kMaxChunk = 128;
+        alignas(64) struct iocb cbs[kMaxChunk];
         struct iocb* ptrs[kMaxChunk];
         const uint32_t fildes = static_cast<uint32_t>(impl_->fd);
         int submitted = 0;
         while (submitted < count) {
             const int chunk = std::min(count - submitted, kMaxChunk);
+            std::memset(cbs, 0, static_cast<size_t>(chunk) * sizeof(struct iocb));
             for (int i = 0; i < chunk; ++i) {
 #if defined(__x86_64__)
                 if (i + 4 < chunk) _mm_prefetch(reinterpret_cast<const char*>(&reqs[submitted + i + 4]), _MM_HINT_T0);
@@ -759,7 +764,7 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
 
 #if defined(__linux__)
     if (impl_->use_aio) {
-        {
+        if (impl_->has_aio_reaped.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> rlk(impl_->aio_reaped_mu);
             if (!impl_->aio_reaped.empty()) {
                 int n = 0;
@@ -767,12 +772,16 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
                     out[n++] = impl_->aio_reaped.front();
                     impl_->aio_reaped.pop_front();
                 }
+                if (impl_->aio_reaped.empty()) {
+                    impl_->has_aio_reaped.store(false, std::memory_order_release);
+                }
                 return n;
             }
+            impl_->has_aio_reaped.store(false, std::memory_order_release);
         }
-        if (!impl_->wake_armed.load(std::memory_order_relaxed)) {
+        if (!impl_->wake_armed.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lk(impl_->wake_mu);
-            if (!impl_->wake_armed.load(std::memory_order_relaxed)) (void) impl_->arm_wake_locked();
+            if (!impl_->wake_armed.load(std::memory_order_acquire)) (void) impl_->arm_wake_locked();
         }
         constexpr int kMaxEvents = 128;
         struct io_event evs[kMaxEvents];

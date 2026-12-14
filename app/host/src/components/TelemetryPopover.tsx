@@ -75,7 +75,14 @@ export function ChatTelemetry({ session }: {
     // While a reply is being written the durations keep counting once a second; the readings come from the Monitor's own stream.
     const [now, setNow] = useState(() => Date.now());
     const working = !!session?.messages.some(x => x.streaming);
-    useEffect(() => { if (!working) return; setNow(Date.now()); const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t); }, [working]);
+    useEffect(() => {
+        if (!working) return;
+        const tick = () => { if (typeof document === 'undefined' || !document.hidden) setNow(Date.now()); };
+        tick();
+        const t = setInterval(tick, 1000);
+        if (typeof document !== 'undefined') document.addEventListener('visibilitychange', tick);
+        return () => { clearInterval(t); if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', tick); };
+    }, [working]);
     const m = chatMetrics(session, monitor, runningContext ?? (engine ? contextTokens(engine.beginner.contextLength) : undefined), now);
     // #5091: where the assistant starts summarising older messages by itself, from the host (the figure the agent decides on), shown beside the room left.
     const [compaction, setCompaction] = useState<CompactionModel | null>(null);
@@ -132,11 +139,11 @@ export function HeaderContextMeter({ session }: { session: Session | null }) {
     const working = !!session?.messages.some(x => x.streaming);
     useEffect(() => {
         if (!working) return;
-        setNow(Date.now());
-        const t = setInterval(() => {
-            setNow(Date.now());
-        }, 1000);
-        return () => clearInterval(t);
+        const tick = () => { if (typeof document === 'undefined' || !document.hidden) setNow(Date.now()); };
+        tick();
+        const t = setInterval(tick, 1000);
+        if (typeof document !== 'undefined') document.addEventListener('visibilitychange', tick);
+        return () => { clearInterval(t); if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', tick); };
     }, [working]);
     useEffect(() => {
         if (!open) return;

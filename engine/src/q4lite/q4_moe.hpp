@@ -59,7 +59,7 @@ void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const i
 // One token, top_k == 8, I == 512 (or 128 * k up to 1024), D % 256 == 0: the three stages in one persistent kernel.  gu: scratch [top_k][2I] floats, ye: [top_k][D], ctr: 32 zeroed ints (self-resetting).
 bool moe_experts_fused_ok(int top_k, int D, int I);
 void moe_experts_fused(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int top_k, int D, int I, const float* act_in, float lim, bool post_silu, float* gu, float* ye, int* ctr,
-                       const uint8_t* const* slab_ptrs, cudaStream_t s);
+                       const uint8_t* const* slab_ptrs, cudaStream_t s, int fused_blk_mult = 0);
 
 // ---- grouped by expert (prefill, verify batches of any size).  Pairs are sorted by expert; each slab row block is read once per tile of up to 16 pairs.  Float activations.
 struct GroupWork {

@@ -84,30 +84,14 @@ __device__ __forceinline__ float safe_expf_fast(float diff) {
 
 template <int O>
 __device__ __forceinline__ float shfl_xor_f32(float v) {
-#if STRATA_PATTN_DPP_W32
-    const int x = __float_as_int(v);
-    if constexpr (O == 16) {
-        return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    } else {
-        static_assert(O == 1 || O == 2 || O == 4 || O == 8, "invalid DPP row_xmask");
-        return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xf, 0xf, false));
-    }
-#else
-    return __shfl_xor_sync(0xffffffffu, v, O);
-#endif
+    return strata::core::wave32_shfl_xor_f32<O>(v);
 }
 
 __device__ __forceinline__ float warp_sum_x(float v) {
-    v += shfl_xor_f32<16>(v); v += shfl_xor_f32<8>(v);
-    v += shfl_xor_f32<4>(v); v += shfl_xor_f32<2>(v);
-    v += shfl_xor_f32<1>(v);
-    return v;
+    return strata::core::wave32_reduce_sum_f32(v);
 }
 __device__ __forceinline__ float warp_max_x(float v) {
-    v = fmaxf(v, shfl_xor_f32<16>(v)); v = fmaxf(v, shfl_xor_f32<8>(v));
-    v = fmaxf(v, shfl_xor_f32<4>(v)); v = fmaxf(v, shfl_xor_f32<2>(v));
-    v = fmaxf(v, shfl_xor_f32<1>(v));
-    return v;
+    return strata::core::wave32_reduce_max_f32(v);
 }
 
 // pool row of cell `c0 + t` of query selection `ids` (attn_chunk_kernel_pre75's srow), -1 masked / absent
@@ -281,8 +265,8 @@ __global__ void __launch_bounds__(THREADS, 2) ps_score_x_kernel(const float* __r
     float* const blk = blocks + (((size_t) blockIdx.z * n_kv_heads + kvh) * n_chunks + chunk) * PS_BLK;
     __shared__ __align__(16) int8_t sk[CHUNK][HD];
     __shared__ __align__(16) float sks[CHUNK][NSC];
-    __shared__ float sp[G][SP_STRIDE];
-    __shared__ long long srow[CHUNK];
+    __shared__ __align__(16) float sp[G][SP_STRIDE];
+    __shared__ __align__(16) long long srow[CHUNK];
     const int n_ids = __ldg(step + kStepWidth);
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int c0 = chunk * CHUNK;
@@ -332,9 +316,9 @@ __global__ void __launch_bounds__(64, 4) ps_value_d4_kernel(QsaAttnPools p, cons
     const int t = threadIdx.x;
     const float* const blk0 = blocks + ((size_t) z * n_kv_heads + kvh) * n_chunks * PS_BLK;
     __shared__ float sm_m[NCM][G], sm_w[NCM][G], sm_l[NCM][G];
-    __shared__ float sL[G];
+    __shared__ __align__(16) float sL[G];
     __shared__ __align__(16) float spt[CHUNK][G];
-    __shared__ long long srow[CHUNK];
+    __shared__ __align__(16) long long srow[CHUNK];
     const int width = __ldg(steps + (size_t) z * kStepCount + kStepWidth);
     const int n_act = width > 0 ? min(n_chunks, (width - 1) / CHUNK + 1) : 0;
     for (int i = t; i < n_act * G; i += NT) {

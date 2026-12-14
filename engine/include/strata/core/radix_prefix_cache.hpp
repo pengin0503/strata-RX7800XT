@@ -402,6 +402,7 @@ public:
         std::reverse(path.begin(), path.end());
 
         std::vector<NodeId> ram_nodes;
+        ram_nodes.reserve(path.size());
         std::uint64_t blocks_needed_u64 = 0u;
         for (const NodeId id : path) {
             const auto& n = nodes_.at(id);

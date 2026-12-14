@@ -102,21 +102,10 @@ def neutral_profile_if_other_shape(shipped, first_shard, pack, GGUFFile, say=pri
             table = [[-1] * n_expert for _ in range(n_layer)]
             for slot, (layer, e) in enumerate(ranked):
                 table[layer][e] = slot
-            tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
-            try:
-                with open(tmp, "wb") as f:
-                    f.write(b"STRP" + struct.pack("<5I", 1, n_layer, n_expert, len(ranked), len(ranked)))
-                    for layer, e in ranked:
-                        f.write(struct.pack("<HH", layer, e))
-                    for layer in range(n_layer):
-                        f.write(struct.pack("<%di" % n_expert, *table[layer]))
-                atomic.replace(tmp, out)
-            except BaseException:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
+            parts = [b"STRP" + struct.pack("<5I", 1, n_layer, n_expert, len(ranked), len(ranked))]
+            parts.extend(struct.pack("<HH", layer, e) for layer, e in ranked)
+            parts.extend(struct.pack("<%di" % n_expert, *table[layer]) for layer in range(n_layer))
+            atomic.write_bytes(out, b"".join(parts))
         say("  This model's shape differs from Flash-Next, so a neutral expert profile is used.")
         return out
     except (OSError, ValueError, StopIteration, struct.error):

@@ -23,7 +23,7 @@ __global__ void STRATA_S27_LAUNCH_BOUNDS s27_gu_kernel(const unsigned long long*
                                                      float* __restrict__ gate, float* __restrict__ up) {
     using F = Fmt<TG>;
     using S = S27<TG>;
-    __shared__ block_q8_1 s_x[LX ? GRP_NC * S26_XMAX : 1];
+    __shared__ __align__(16) block_q8_1 s_x[LX ? GRP_NC * S26_XMAX : 1];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -114,7 +114,7 @@ __global__ void STRATA_S27_LAUNCH_BOUNDS s27_down_kernel(const unsigned long lon
                                                        float* __restrict__ out) {
     using F = Fmt<TD>;
     using S = S27<TD>;
-    __shared__ block_q8_1 s_h[LX ? GRP_NC * S26_HMAX : 1];
+    __shared__ __align__(16) block_q8_1 s_h[LX ? GRP_NC * S26_HMAX : 1];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -605,9 +605,9 @@ __device__ __forceinline__ void dws_row40(const uint8_t* row, const block_q8_1* 
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-        s[c] += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(s[c]), 0x164, 0xF, 0xF, false));
-        s[c] += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(s[c]), 0x162, 0xF, 0xF, false));
-        s[c] += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(s[c]), 0x161, 0xF, 0xF, false));
+        s[c] += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(s[c]), 0x164, 0xF, 0xF, true));
+        s[c] += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(s[c]), 0x162, 0xF, 0xF, true));
+        s[c] += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(s[c]), 0x161, 0xF, 0xF, true));
 #else
 #pragma unroll
         for (int o = 4; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
@@ -677,10 +677,10 @@ __device__ __forceinline__ void dws_row20(const uint8_t* row, const block_q8_1* 
     for (int c = 0; c < NC; ++c) {
         s[c] = __fadd_rn(s[c], s16[c]);
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-        s[c] += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(s[c]), 0x168, 0xF, 0xF, false));
-        s[c] += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(s[c]), 0x164, 0xF, 0xF, false));
-        s[c] += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(s[c]), 0x162, 0xF, 0xF, false));
-        s[c] += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(s[c]), 0x161, 0xF, 0xF, false));
+        s[c] += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(s[c]), 0x168, 0xF, 0xF, true));
+        s[c] += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(s[c]), 0x164, 0xF, 0xF, true));
+        s[c] += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(s[c]), 0x162, 0xF, 0xF, true));
+        s[c] += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(s[c]), 0x161, 0xF, 0xF, true));
 #else
 #pragma unroll
         for (int o = 8; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
@@ -725,7 +725,7 @@ __global__ void __launch_bounds__(256, 4) native_down_ws_kernel(const unsigned l
     const int ng = *n_groups;
     for (; g < ng; g += gridDim.y) {   // the group stride, as native_down_multi_kernel
         if (g != (int) blockIdx.y) {
-            __syncthreads();
+            STRATA_HIP_LDS_BARRIER();
             gpu = grp_ptr[g];
             e0 = grp_start[g];
             e1 = grp_start[g + 1];
@@ -754,13 +754,13 @@ __global__ void __launch_bounds__(256, 4) native_down_ws_kernel(const unsigned l
         for (int e = e0; e < e1; e += NCMAX) {
             const int n = min(NCMAX, e1 - e);
             if (e != e0) {
-                __syncthreads();
+                STRATA_HIP_LDS_BARRIER();
 #pragma unroll
                 for (int c = 0; c < NCMAX; ++c) dst[c] = ent_dst[min(e + c, e1 - 1)];
             }
             const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 20);
             for (int i = tid; i < n * 180; i += 256) s_hq_buf[i] = src[i];
-            __syncthreads();
+            STRATA_HIP_LDS_BARRIER();
 #pragma unroll
             for (int p = 0; p < P; ++p) {
                 const int rl = p * RPP + sub;

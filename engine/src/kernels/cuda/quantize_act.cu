@@ -89,7 +89,7 @@ __device__ __forceinline__ int wave32_xor_i32(int x) {
         return __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false);
     } else {
         static_assert(O == 1 || O == 2 || O == 4 || O == 8, "invalid DPP row_xmask");
-        return __builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xF, 0xF, false);
+        return __builtin_amdgcn_update_dpp(x, x, 0x160 | O, 0xF, 0xF, false);
     }
 #else
     return __shfl_xor_sync(kWarpFullMask, x, O);
@@ -488,7 +488,7 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) swilu_quantize_q8_0_kernel(const
         out[2 + lane] = (uint8_t) (int8_t) (isfinite(q) ? q : 0.0);
     }
 #else
-    __shared__ float p[4][Q8_0_BLOCK];                     // one row per warp (4 warps per block)
+    __shared__ __align__(16) float p[4][Q8_0_BLOCK];                     // one row per warp (4 warps per block)
     const int warps_per_block = (int) (blockDim.x >> 5);
     const long long b = (long long) blockIdx.x * warps_per_block + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
@@ -513,7 +513,7 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(64, 4) swilu_quantize_q8_K_kernel(const 
                                            float* __restrict__ gate_out, uint8_t* __restrict__ blocks,
                                            long long n_blocks) {
 #if defined(__HIP_PLATFORM_AMD__)
-    __shared__ float p[2][QK_K + 1];                       // +1 bank-conflict-free LDS padding on gfx1101
+    __shared__ __align__(16) float p[2][QK_K + 1];                       // +1 bank-conflict-free LDS padding on gfx1101
     const int warps_per_block = (int) (blockDim.x >> 5);
     const long long b = (long long) blockIdx.x * warps_per_block + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
@@ -530,7 +530,7 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(64, 4) swilu_quantize_q8_K_kernel(const 
     qa_lds_barrier();  // WGP-safe LDS-only barrier (no early warp return before barrier)
     if (b < n_blocks && lane == 0) quantize_q8_K_block(p[warp], blocks + b * Q8K_BYTES);
 #else
-    __shared__ float p[2][QK_K];                           // one row per warp (2 warps per block)
+    __shared__ __align__(16) float p[2][QK_K];                           // one row per warp (2 warps per block)
     const int warps_per_block = (int) (blockDim.x >> 5);
     const long long b = (long long) blockIdx.x * warps_per_block + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;

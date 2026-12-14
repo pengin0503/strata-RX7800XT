@@ -89,11 +89,28 @@ export function ReasoningBlock({
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!thinking || !Number.isFinite(startMs)) return undefined;
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
+    const tick = () => {
+      if (typeof document === 'undefined' || !document.hidden) setNow(Date.now());
+    };
+    tick();
+    const timer = setInterval(tick, 1000);
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', tick);
+    return () => {
+      clearInterval(timer);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', tick);
+    };
   }, [thinking, startMs]);
-  useEffect(() => { if (open && stick && body.current) body.current.scrollTop = body.current.scrollHeight; }, [text, open, stick]);
+  useEffect(() => {
+    if (!open || !stick || !body.current) return undefined;
+    if (typeof requestAnimationFrame !== 'function') {
+      body.current.scrollTop = body.current.scrollHeight;
+      return undefined;
+    }
+    const rafId = requestAnimationFrame(() => {
+      if (body.current) body.current.scrollTop = body.current.scrollHeight;
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [text, open, stick]);
   useEffect(() => {
     if (!open) return undefined;
     setStick(true);

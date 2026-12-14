@@ -405,19 +405,24 @@ struct AdaptiveSpecController {
     float ema_decay = 0.85f;
 
     int update(float step_accept_rate, bool sam_strong_match) noexcept {
+        const int lo = std::max(1, min_k);
+        const int hi = std::max(lo, max_k);
+        current_k = std::clamp(current_k, lo, hi);
         if (!std::isfinite(step_accept_rate)) return current_k;
+        const float decay = std::isfinite(ema_decay) ? std::clamp(ema_decay, 0.0f, 1.0f) : 0.85f;
+        const float prev_ema = std::isfinite(ema_accept) ? std::clamp(ema_accept, 0.0f, 1.0f) : 0.70f;
         const float rate = std::clamp(step_accept_rate, 0.0f, 1.0f);
-        ema_accept = ema_decay * ema_accept + (1.0f - ema_decay) * rate;
+        ema_accept = std::clamp(decay * prev_ema + (1.0f - decay) * rate, 0.0f, 1.0f);
         ++steps_since_switch;
         if (steps_since_switch < min_dwell) return current_k;
 
         int target_k = current_k;
         if (sam_strong_match && ema_accept > 0.75f + margin) {
-            target_k = std::min(max_k, current_k + 1);
+            target_k = std::min(hi, current_k + 1);
         } else if (ema_accept > 0.80f + margin) {
-            target_k = std::min(max_k, current_k + 1);
+            target_k = std::min(hi, current_k + 1);
         } else if (ema_accept < 0.45f - margin) {
-            target_k = std::max(min_k, current_k - 1);
+            target_k = std::max(lo, current_k - 1);
         }
         if (target_k != current_k) {
             current_k = target_k;
@@ -458,15 +463,23 @@ struct UnbiasedAdaptiveSpecController {
     }
 
     float estimated_p() const noexcept {
-        return ema_eval > 1e-6f ? (ema_acc / ema_eval) : prior_p;
+        const float safe_prior = std::isfinite(prior_p) ? std::clamp(prior_p, 0.0f, 1.0f) : 0.65f;
+        if (!std::isfinite(ema_acc) || !std::isfinite(ema_eval) || ema_eval <= 1e-6f) return safe_prior;
+        return std::clamp(ema_acc / ema_eval, 0.0f, 1.0f);
     }
 
     int observe(int drafts_offered, int accepted, bool sam_strong_match = false) noexcept {
+        const int lo = std::max(1, min_k);
+        const int hi = std::max(lo, max_k);
+        current_k = std::clamp(current_k, lo, hi);
         if (drafts_offered <= 0) return current_k;
         const int a = std::clamp(accepted, 0, drafts_offered);
         const int n_eval = std::min(drafts_offered, a + 1);
-        ema_acc = gamma * ema_acc + static_cast<float>(a);
-        ema_eval = gamma * ema_eval + static_cast<float>(n_eval);
+        const float g = std::isfinite(gamma) ? std::clamp(gamma, 0.0f, 0.9999f) : 0.90f;
+        const float prev_acc = (std::isfinite(ema_acc) && ema_acc >= 0.0f) ? ema_acc : (prior_w * prior_p);
+        const float prev_eval = (std::isfinite(ema_eval) && ema_eval > 0.0f) ? ema_eval : prior_w;
+        ema_acc = g * prev_acc + static_cast<float>(a);
+        ema_eval = g * prev_eval + static_cast<float>(n_eval);
         ++steps_since_switch;
         if (steps_since_switch < min_dwell) return current_k;
 

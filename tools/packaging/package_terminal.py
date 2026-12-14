@@ -54,6 +54,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path, PureWindowsPath
@@ -205,12 +206,15 @@ def fetch_python(target: str, cache: Path) -> Path:
     pin = PYTHON_PINS[target]
     archive = cache / pin["file"].replace("+", "_")
     if not archive.exists():
+        if urllib.parse.urlparse(pin["url"]).scheme not in ("http", "https"):
+            raise SystemExit(f"refusing unsupported CPython download URL scheme: {pin['url']!r}")
         print(f"fetching the pinned CPython from {pin['url']}")
         fd, tmp_name = tempfile.mkstemp(prefix=f".{archive.name}.", suffix=".part", dir=str(cache))
         part = Path(tmp_name)
         try:
-            with urllib.request.urlopen(pin["url"], timeout=120) as resp, os.fdopen(fd, "wb") as fh:
-                shutil.copyfileobj(resp, fh, length=1 << 20)
+            with os.fdopen(fd, "wb") as fh:
+                with urllib.request.urlopen(pin["url"], timeout=120) as resp:
+                    shutil.copyfileobj(resp, fh, length=1 << 20)
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(part, archive)

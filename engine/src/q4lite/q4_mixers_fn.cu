@@ -41,31 +41,26 @@ inline bool mixers_dev_is_warp32(int dev) {
     return ok;
 }
 
-// Opt-in gfx1101 Wave32 mixer glue optimizations (default OFF; Delta-KLD = 0.0 when unset or enabled):
-//  1) 1-Wave32-per-block FWHT-128 for small-M mixer outputs (n128 <= 256, e.g. N = 1..8) to spread 32+ blocks
-//     across gfx1101's 60 CUs instead of 8 blocks (4 warps/block) in stock fwht128, with bit-identical math.
-//  2) Extended gemv_f32_pair fusion up to N/B <= 16 in gdn / gdn_batch / gdn_seg.
-inline bool mixers_wave32_enabled() {
-    if (!env_is_one("STRATA_Q4_MIXERS_WAVE32")) return false;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return false;
-    return mixers_dev_is_warp32(dev);
-}
-
-inline bool gdn_qkv_legacy_copy_enabled() { return env_starts_one("STRATA_Q4_GDN_QKV_LEGACY_COPY"); }
-
 inline bool is_aligned16(const void* p) {
     return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
 }
 
 constexpr float kMixerFwhtNorm128 = 0.08838834764831845f;
 
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_Q4_MIXERS_DPP_W32 1
+#else
+#define STRATA_Q4_MIXERS_DPP_W32 0
+#endif
+
 template <int M>
 __device__ __forceinline__ float fwht_shfl_xor(float v) {
-#if defined(__HIP_DEVICE_COMPILE__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32)
+#if STRATA_Q4_MIXERS_DPP_W32
     const int x = __float_as_int(v);
     if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));
+    else return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 | M, 0xF, 0xF, false));
 #elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
     return __shfl_xor(v, M, 32);
 #else
@@ -106,8 +101,8 @@ fwht128_wave32_kernel(const float* __restrict__ x, float* __restrict__ y, int n1
     *reinterpret_cast<float4*>(y + off) = make_float4(v[0], v[1], v[2], v[3]);
 }
 
-inline void mixer_fwht128(const float* x, float* y, int M, int K, cudaStream_t s) {
-    if (mixers_wave32_enabled() && (K & 127) == 0 && is_aligned16(x) && is_aligned16(y)) {
+inline void mixer_fwht128(const float* x, float* y, int M, int K, bool wave32_on, cudaStream_t s) {
+    if (wave32_on && (K & 127) == 0 && is_aligned16(x) && is_aligned16(y)) {
         const int n128 = M * (K >> 7);
         if (n128 > 0 && n128 <= 256) {
             fwht128_wave32_kernel<<<n128, 32, 0, s>>>(x, y, n128);
@@ -126,6 +121,8 @@ public:
         m_ = &m;
         const Q4Cfg& c = m.cfg;
         MX_CK(cudaSetDevice(opt.device), err);
+        dev_ = opt.device;
+        refresh_env();
         MX_CK(cudaStreamCreate(&own_), err);
         gs_.hk = c.gdn_kheads; gs_.hv = c.gdn_vheads; gs_.S = c.gdn_kdim; gs_.conv_k = c.conv_k;
         as_.nh = c.n_head; as_.nkv = c.n_kv; as_.hd = c.head_dim; as_.n_rot = c.rope_dim;
@@ -303,28 +300,30 @@ public:
                     MX_CK(cudaStreamSynchronize(own_), err);
                 }
                 // the window kernels (n = 2..4), eagerly once: verify + commit of one GDN and one attention layer
-                int gfirst = -1;
-                for (int il = 0; il < nl && gfirst < 0; ++il) if (!c.is_full[il]) gfirst = il;
-                const int32_t one = 1;
-                cudaMemcpyAsync(gsc_.keep, &one, 4, cudaMemcpyHostToDevice, own_);
-                cudaMemsetAsync(pj_qkv_, 0, (size_t) 4 * c.conv_dim() * 4, own_);
-                cudaMemsetAsync(pj_z_, 0, (size_t) 4 * c.val_dim() * 4, own_);
-                cudaMemsetAsync(pj_a_, 0, (size_t) 4 * gs_.hv * 4, own_);
-                cudaMemsetAsync(pj_b_, 0, (size_t) 4 * gs_.hv * 4, own_);
-                for (int n = 2; n <= 4 && win_ok_; ++n) {
-                    std::string e2;
-                    attn_win_set_pos(as_, win_, 8, n, own_);
-                    bool ok = attn_window_dev(as_, attn_[first].w, attn_[first].st, asc_, win_, attn_[first].vb, n, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, own_, e2, /*preserve_tail=*/true);
-                    if (ok && gfirst >= 0) {
-                        G& g = gdn_[gfirst];
-                        ok = gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, n, pj_y_, own_, e2) &&
-                             gdn_commit_dev(gs_, g.w, g.st, gsc_, g.vb, n, gsc_.keep, own_, e2);
-                    }
-                    if (ok) ok = attn_window_commit_dev(as_, attn_[first].w, attn_[first].st, win_, attn_[first].vb, n, gsc_.keep, own_, e2, /*tail_preserved=*/true);
-                    cudaStreamSynchronize(own_);
-                    if (!ok || cudaGetLastError() != cudaSuccess) {
-                        std::fprintf(stderr, "q4lite: graph-capturable verify windows unavailable (%s)\n", e2.c_str());
-                        win_ok_ = false;
+                if (win_ok_) {
+                    int gfirst = -1;
+                    for (int il = 0; il < nl && gfirst < 0; ++il) if (!c.is_full[il]) gfirst = il;
+                    const int32_t one = 1;
+                    cudaMemcpyAsync(gsc_.keep, &one, 4, cudaMemcpyHostToDevice, own_);
+                    cudaMemsetAsync(pj_qkv_, 0, (size_t) 4 * c.conv_dim() * 4, own_);
+                    cudaMemsetAsync(pj_z_, 0, (size_t) 4 * c.val_dim() * 4, own_);
+                    cudaMemsetAsync(pj_a_, 0, (size_t) 4 * gs_.hv * 4, own_);
+                    cudaMemsetAsync(pj_b_, 0, (size_t) 4 * gs_.hv * 4, own_);
+                    for (int n = 2; n <= 4 && win_ok_; ++n) {
+                        std::string e2;
+                        attn_win_set_pos(as_, win_, 8, n, own_);
+                        bool ok = attn_window_dev(as_, attn_[first].w, attn_[first].st, asc_, win_, attn_[first].vb, n, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, own_, e2, /*preserve_tail=*/true);
+                        if (ok && gfirst >= 0) {
+                            G& g = gdn_[gfirst];
+                            ok = gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, n, pj_y_, own_, e2) &&
+                                 gdn_commit_dev(gs_, g.w, g.st, gsc_, g.vb, n, gsc_.keep, own_, e2);
+                        }
+                        if (ok) ok = attn_window_commit_dev(as_, attn_[first].w, attn_[first].st, win_, attn_[first].vb, n, gsc_.keep, own_, e2, /*tail_preserved=*/true);
+                        cudaStreamSynchronize(own_);
+                        if (!ok || cudaGetLastError() != cudaSuccess) {
+                            std::fprintf(stderr, "q4lite: graph-capturable verify windows unavailable (%s)\n", e2.c_str());
+                            win_ok_ = false;
+                        }
                     }
                 }
             }
@@ -348,6 +347,7 @@ public:
 
     void reset() override {
         if (!m_) return;
+        refresh_env();
         for (size_t il = 0; il < gdn_.size(); ++il) {
             if (gdn_[il].st.S) { gdn_state_reset(gs_, gdn_[il].st, own_); gdn_[il].pending = false; gdn_[il].vb.n = 0; }
             if (attn_state_present(attn_[il].st)) { attn_state_reset(as_, attn_[il].st, own_); attn_[il].vb.n = 0; }
@@ -382,7 +382,7 @@ public:
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.qkv, xr, B, pj_qkv_, c.conv_dim(), s);
         gemv_dense(W.z, xr, B, pj_z_, c.val_dim(), s);
-        if (B <= 4 || (mixers_wave32_enabled() && B <= 16)) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, B, pj_a_, pj_b_, s);
+        if (B <= 4 || (wave32_on_ && B <= 16)) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, B, pj_a_, pj_b_, s);
         else { L::gemv_f32(W.a, gs_.hv, D_, x, B, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, B, pj_b_, s); }
         if (!for_rows(B, s, err, [&](int r, int k, cudaStream_t st, std::string& e) {
                 const int sl = il + slots_of[r] * nl_ * T_;
@@ -393,7 +393,7 @@ public:
                 pos_[sl] = pos_of[r] + 1;
                 return true;
             })) return false;
-        mixer_fwht128(pj_y_, pj_r_, B, c.val_dim(), s);
+        mixer_fwht128(pj_y_, pj_r_, B, c.val_dim(), wave32_on_, s);
         gemv_dense(W.out, pj_r_, B, y, D_, s);
         return true;
     }
@@ -427,7 +427,7 @@ public:
                 pos_[sl] = pos_of[r] + 1;
                 return true;
             })) return false;
-        mixer_fwht128(pj_o_, pj_r_, B, c.q_dim(), s);
+        mixer_fwht128(pj_o_, pj_r_, B, c.q_dim(), wave32_on_, s);
         gemv_dense(W.o, pj_r_, B, y, D_, s);
         return true;
     }
@@ -439,7 +439,7 @@ public:
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
         gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
-        if (N <= 4 || (mixers_wave32_enabled() && N <= 16)) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
+        if (N <= 4 || (wave32_on_ && N <= 16)) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
         else { L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s); }
         for (int j = 0; j < nseg; ++j) {
             const int sl = il + slots_of[j] * nl_ * T_;
@@ -450,7 +450,7 @@ public:
             if (!gdn_run(gs_, g.w, g.st, gsc_, pj_qkv_ + r * c.conv_dim(), pj_z_ + r * c.val_dim(), pj_a_ + r * gs_.hv, pj_b_ + r * gs_.hv, nn[j], pj_y_ + r * c.val_dim(), s, err)) return false;
             pos_[sl] = pos_of[j] + nn[j];
         }
-        mixer_fwht128(pj_y_, pj_r_, N, c.val_dim(), s);
+        mixer_fwht128(pj_y_, pj_r_, N, c.val_dim(), wave32_on_, s);
         gemv_dense(W.out, pj_r_, N, y, D_, s);
         return true;
     }
@@ -474,7 +474,7 @@ public:
             if (!attn_run(as_, a.w, a.st, asc_, pj_q_ + r * 2 * c.q_dim(), pj_k_ + r * c.kv_dim(), pj_v_ + r * c.kv_dim(), pj_ix_ + r * as_.ix_width(), nn[j], pos_of[j], pj_o_ + r * c.q_dim(), s, err, opt_, nullptr)) return false;
             pos_[sl] = pos_of[j] + nn[j];
         }
-        mixer_fwht128(pj_o_, pj_r_, N, c.q_dim(), s);
+        mixer_fwht128(pj_o_, pj_r_, N, c.q_dim(), wave32_on_, s);
         gemv_dense(W.o, pj_r_, N, y, D_, s);
         return true;
     }
@@ -496,10 +496,10 @@ public:
         const bool do_verify = verify_mode_ && N <= kGdnVerifyMax;
         // Wave 10: write QKV directly into g.vb.qkv during verify so gdn_verify skips 30x D2D copies/step.
         // Kill-switch: STRATA_Q4_GDN_QKV_LEGACY_COPY=1 restores the pj_qkv_ -> vb.qkv copy.
-        float* qkv_dst = (do_verify && !gdn_qkv_legacy_copy_enabled() && g.vb.qkv) ? g.vb.qkv : pj_qkv_;
+        float* qkv_dst = (do_verify && !gdn_qkv_legacy_copy_ && g.vb.qkv) ? g.vb.qkv : pj_qkv_;
         gemv_dense(W.qkv, xr, N, qkv_dst, c.conv_dim(), s);
         gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
-        if (N <= 4 || (N <= 16 && (env_default_on("STRATA_Q4_EAGER_VERIFY_OPT") || mixers_wave32_enabled()))) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
+        if (N <= 4 || (N <= 16 && (eager_verify_opt_ || wave32_on_))) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
         else {
             L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);
             L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s);
@@ -513,7 +513,7 @@ public:
             if (!gdn_run(gs_, g.w, g.st, gsc_, pj_qkv_, pj_z_, pj_a_, pj_b_, N, pj_y_, s, err)) return false;
             pos_[il] = pos0 + N;
         }
-        mixer_fwht128(pj_y_, pj_r_, N, c.val_dim(), s);   // out_proj is stored in the FWHT-128 domain on K
+        mixer_fwht128(pj_y_, pj_r_, N, c.val_dim(), wave32_on_, s);   // out_proj is stored in the FWHT-128 domain on K
         gemv_dense(W.out, pj_r_, N, y, D_, s);
         return true;
     }
@@ -536,7 +536,7 @@ public:
         if (verify_mode_ && !vm) { err = "attn: a verify window holds at most 16 tokens"; return false; }
         if (!attn_run(as_, a.w, a.st, asc_, pj_q_, pj_k_, pj_v_, pj_ix_, N, pos0, pj_o_, s, err, opt_, vm ? &a.vb : nullptr)) return false;
         if (vm) { a.pending = true; pending_n_[il] = N; } else pos_[il] = pos0 + N;
-        mixer_fwht128(pj_o_, pj_r_, N, c.q_dim(), s);
+        mixer_fwht128(pj_o_, pj_r_, N, c.q_dim(), wave32_on_, s);
         gemv_dense(W.o, pj_r_, N, y, D_, s);
         return true;
     }
@@ -564,7 +564,7 @@ public:
         gemv_dense(W.v, xr, 1, pj_v_, c.kv_dim(), s);
         gemv_dense(W.ix_qk, xr, 1, pj_ix_, as_.ix_width(), s);
         if (!attn_decode_dev(as_, a.w, a.st, asc_, dec_, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, s, err)) return false;
-        mixer_fwht128(pj_o_, pj_r_, 1, c.q_dim(), s);
+        mixer_fwht128(pj_o_, pj_r_, 1, c.q_dim(), wave32_on_, s);
         gemv_dense(W.o, pj_r_, 1, y, D_, s);
         return true;
     }
@@ -587,13 +587,13 @@ public:
         const GdnLayer& W = m_->layers[il].gdn;
         const Q4Cfg& c = m_->cfg;
         // Wave 10: write QKV directly into g.vb.qkv during verify so gdn_verify skips 30x D2D copies/step (kill-switch: STRATA_Q4_GDN_QKV_LEGACY_COPY=1).
-        float* qkv_dst = (!gdn_qkv_legacy_copy_enabled() && g.vb.qkv) ? g.vb.qkv : pj_qkv_;
+        float* qkv_dst = (!gdn_qkv_legacy_copy_ && g.vb.qkv) ? g.vb.qkv : pj_qkv_;
         gemv_dense(W.qkv, xr, n, qkv_dst, c.conv_dim(), s);
         gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s);
         if (n <= 16) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, n, pj_a_, pj_b_, s);   // windows up to 16 rows: the same per-token arithmetic for every n
         else { L::gemv_f32(W.a, gs_.hv, D_, x, n, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, n, pj_b_, s); }
         if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, qkv_dst, pj_z_, pj_a_, pj_b_, n, pj_y_, s, err)) return false;
-        mixer_fwht128(pj_y_, pj_r_, n, c.val_dim(), s);
+        mixer_fwht128(pj_y_, pj_r_, n, c.val_dim(), wave32_on_, s);
         gemv_dense(W.out, pj_r_, n, y, D_, s);
         return true;
     }
@@ -610,7 +610,7 @@ public:
         gemv_dense(W.v, xr, n, pj_v_, c.kv_dim(), s);
         gemv_dense(W.ix_qk, xr, n, pj_ix_, as_.ix_width(), s);
         if (!attn_window_dev(as_, a.w, a.st, asc_, win_, a.vb, n, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, s, err, /*preserve_tail=*/true)) return false;
-        mixer_fwht128(pj_o_, pj_r_, n, c.q_dim(), s);
+        mixer_fwht128(pj_o_, pj_r_, n, c.q_dim(), wave32_on_, s);
         gemv_dense(W.o, pj_r_, n, y, D_, s);
         return true;
     }
@@ -792,6 +792,13 @@ private:
     void join_workers(int B, cudaStream_t s) {
         for (int k = 0; k < std::min(KW_, B); ++k) { cudaEventRecord(wev_[k], wst_[k]); cudaStreamWaitEvent(s, wev_[k], 0); }
     }
+    void refresh_env() {
+        wave32_on_ = env_is_one("STRATA_Q4_MIXERS_WAVE32") && mixers_dev_is_warp32(dev_);
+        gdn_qkv_legacy_copy_ = env_starts_one("STRATA_Q4_GDN_QKV_LEGACY_COPY");
+        eager_verify_opt_ = env_default_on("STRATA_Q4_EAGER_VERIFY_OPT");
+    }
+    int dev_ = 0;
+    bool wave32_on_ = false, gdn_qkv_legacy_copy_ = false, eager_verify_opt_ = true;
     int maxn_ = 0, max_ctx_ = 0, D_ = 0;
     bool verify_mode_ = false, global_ = false;
     cudaStream_t own_ = nullptr;   // the native Flash-Next kernels refuse the legacy default stream: warm-up and rollback use this one

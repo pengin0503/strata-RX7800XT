@@ -330,22 +330,31 @@ function readJsonBody(req) {
     const chunks = [];
     let totalBytes = 0;
     let settled = false;
+    const cleanup = () => {
+      req.off?.('data', onData);
+      req.off?.('end', onEnd);
+      req.off?.('error', onError);
+      req.off?.('aborted', onAborted);
+      req.off?.('close', onClose);
+    };
     const finish = (fn, value) => {
       if (settled) return;
       settled = true;
+      cleanup();
       fn(value);
     };
-    req.on('data', (chunk) => {
+    const onData = (chunk) => {
       if (settled) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
       totalBytes += buf.length;
       if (totalBytes > MAX_BODY_BYTES) {
+        req.pause?.();
         finish(reject, new Error('payload_too_large'));
         return;
       }
       chunks.push(buf);
-    });
-    req.on('end', () => {
+    };
+    const onEnd = () => {
       if (settled) return;
       const raw = Buffer.concat(chunks).toString('utf8').trim();
       if (!raw) {
@@ -362,8 +371,17 @@ function readJsonBody(req) {
       } catch (err) {
         finish(reject, err);
       }
-    });
-    req.on('error', (err) => finish(reject, err));
+    };
+    const onError = (err) => finish(reject, err);
+    const onAborted = () => finish(reject, new Error('request_aborted'));
+    const onClose = () => {
+      if (!settled && !req.complete) finish(reject, new Error('request_aborted'));
+    };
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('aborted', onAborted);
+    req.on('close', onClose);
   });
 }
 

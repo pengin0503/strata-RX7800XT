@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <utility>
 
 namespace strata::q4lite {
 
@@ -35,6 +36,51 @@ template <class T>
 bool dalloc(T** p, size_t n, const char* what, std::string& err) {
     return cu_ok(cudaMalloc(reinterpret_cast<void**>(p), n * sizeof(T)), what, err);
 }
+// Pinned host staging buffer (cudaMallocHost / cudaFreeHost) with optional pageable fallback.
+// Eliminates synchronous CPU bounce copies on ROCm/HIP SDMA and CUDA async H2D/D2H transfers.
+template <class T>
+struct PinnedHostBuf {
+    T* ptr = nullptr;
+    size_t count = 0;
+    std::vector<T> fallback;
+
+    PinnedHostBuf() = default;
+    ~PinnedHostBuf() { free(); }
+    PinnedHostBuf(const PinnedHostBuf&) = delete;
+    PinnedHostBuf& operator=(const PinnedHostBuf&) = delete;
+
+    bool alloc(size_t n, bool allow_fallback = true) {
+        if (n == 0) { free(); return true; }
+        if (n <= count && (ptr != nullptr || (allow_fallback && fallback.size() >= n))) return true;
+        free();
+        T* p = nullptr;
+        if (cudaMallocHost(reinterpret_cast<void**>(&p), n * sizeof(T)) == cudaSuccess && p != nullptr) {
+            ptr = p;
+            count = n;
+            return true;
+        }
+        (void)cudaGetLastError();
+        if (!allow_fallback) return false;
+        fallback.resize(n);
+        count = n;
+        return true;
+    }
+    void free() {
+        if (ptr) { cudaFreeHost(ptr); ptr = nullptr; }
+        fallback.clear();
+        fallback.shrink_to_fit();
+        count = 0;
+    }
+    T* data() { return ptr ? ptr : fallback.data(); }
+    const T* data() const { return ptr ? ptr : fallback.data(); }
+    size_t size() const { return count; }
+    bool is_pinned() const { return ptr != nullptr; }
+    void swap(PinnedHostBuf& o) noexcept {
+        std::swap(ptr, o.ptr);
+        std::swap(count, o.count);
+        fallback.swap(o.fallback);
+    }
+};
 
 // the routed-expert math of one layer (KEXP's kernels: per-expert codes 1..8; xr is the FWHT-128 rotated input)
 struct MoeScratch {
@@ -51,14 +97,14 @@ bool tc_codes_ok(const GpuModel& m, MoeScratch& ms) {
     ms.tc_mask = mask;
     return mask != 0 && (mask & ~((1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8))) == 0;
 }
-void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, int N, const int* d_idx, const float* d_xr, float* d_gu, float* d_act, float* d_ye, cudaStream_t s) {
+void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, int N, const int* d_idx, const float* d_xr, float* d_gu, float* d_act, float* d_ye, cudaStream_t s,
+                bool q4_fused_on = true, int q4_fused_blk = 4) {
     const Q4Cfg& c = m.cfg;
     const int lb = il * c.n_exp;
     const int P = N * c.top_k;
-    // Dynamic fusion toggle (zero static const caching; only checked on N == 1 decode)
-    if (N == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe) &&
-        strata::core::resolve_fusion_flag("STRATA_Q4_FUSED", /*fallback_mega_fuse=*/true)) {
-        gpu::moe_experts_fused(m.d_sec4, m.d_experts, lb, d_idx, c.top_k, c.D, c.I_moe, d_xr, 0.0f, false, d_gu, d_ye, ms.ctr, m.d_slab_ptrs, s);
+    // Hoisted fusion toggle (R33: evaluated once per forward() to avoid 80x std::getenv per decode token)
+    if (N == 1 && q4_fused_on && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
+        gpu::moe_experts_fused(m.d_sec4, m.d_experts, lb, d_idx, c.top_k, c.D, c.I_moe, d_xr, 0.0f, false, d_gu, d_ye, ms.ctr, m.d_slab_ptrs, s, q4_fused_blk);
     } else if (ms.tc && N >= ms.tc_min_n && ms.gw.perm && tc_codes_ok(m, ms)) {
         gpu::grouped_tc_route(ms.gw, d_idx, P, s);
         gpu::grouped_tc_gu(ms.gw, m.d_sec4, m.d_experts, lb, m.d_slab_ptrs, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, ms.tc_mode, ms.tc_mask, s);
@@ -112,6 +158,7 @@ struct Q4Engine::Impl {
     bool win_req = false, win_mode = false;
     int win_state[17] = {0};           // per n: 0 fresh, 1 warmed up (one eager window), 2 graphs captured
     cudaGraphExec_t gwin[17] = {nullptr}, gcom[17] = {nullptr};
+    uint32_t win_sig = 0;              // dynamic env signature for captured window graphs
     int win_start_ctx[2] = {0, 0};
     // sampling windows (host accept): the verify graph without the accept kernel, the commit launched later with the host's keep
     bool win_sample = false;
@@ -132,23 +179,39 @@ struct Q4Engine::Impl {
     unsigned int* rctr = nullptr;   // the fused router's ticket counter
     bool graphs = true, graph_ready = false, gdn_pos_dirty = false, has_ple = false;
     std::vector<cudaGraphExec_t> gexec;   // decode graphs: one per segment between two eager points (slot 0; the graphs capture the slot's state pointers, so every slot has its own set)
+    uint32_t gexec_sig = 0;               // dynamic env + n_logits signature for slot 0 decode graphs
     // --parallel: batch slots.  Slot 0's state lives in pos_ / ple_ctx / ple_hist; select_slot swaps the current slot's values into slots[cur] and loads the new one's.
-    struct SlotSt { int pos = 0; int32_t ctx[2] = {0, 0}; float* hist = nullptr; std::vector<cudaGraphExec_t> gexec; };
+    struct SlotSt { int pos = 0; int32_t ctx[2] = {0, 0}; float* hist = nullptr; std::vector<cudaGraphExec_t> gexec; uint32_t gexec_sig = 0; };
     int nslots = 1, cur = 0;
     std::vector<SlotSt> slots;
     std::vector<cudaGraphExec_t>& gx() { return cur == 0 ? gexec : slots[cur].gexec; }
+    uint32_t& gx_sig() { return cur == 0 ? gexec_sig : slots[cur].gexec_sig; }
     // forward_batch: one token per row, row r = slot bslot[r] at position bpos[r]
     bool batch = false;
     std::vector<int> bslot, bpos;
     // forward_segments: the joint read of several prompts; segment j = n[j] consecutive tokens of slot sg_slot[j] from position sg_pos[j], starting at row sg_row0[j].  sg_lrow = the rows whose logits are wanted
     bool seg = false;
     std::vector<int> sg_slot, sg_row0, sg_n, sg_pos, sg_lrow;
-    std::vector<float> ple_host;
+    PinnedHostBuf<float> ple_host;     // pinned PLE H2D staging (pageable fallback if cudaMallocHost fails)
     std::vector<uint32_t> ple_rows;
+    PinnedHostBuf<int> h_ids_stage;    // pinned ids H2D staging (true async SDMA from pageable caller memory)
+    PinnedHostBuf<int> h_argmax_stage; // pinned argmax D2H staging
+    PinnedHostBuf<float> h_logits_stage; // lazy pinned logits D2H staging (capped at 64 MiB)
+    bool logits_pin_failed = false;
+    static constexpr size_t kMaxPinnedLogitsBytes = 64ULL * 1024 * 1024;
+    float* ensure_logits_stage(size_t elems) {
+        if (logits_pin_failed || elems == 0 || elems > kMaxPinnedLogitsBytes / sizeof(float)) return nullptr;
+        if (h_logits_stage.is_pinned() && h_logits_stage.size() >= elems) return h_logits_stage.data();
+        if (!h_logits_stage.alloc(elems, /*allow_fallback=*/false)) {
+            logits_pin_failed = true;
+            return nullptr;
+        }
+        return h_logits_stage.data();
+    }
     std::vector<int32_t> mrope_host;   // reusable host staging for set_mm_positions (zero per-call alloc)
     // the PLE rows of the NEXT prefill chunk, gathered on the host while the GPU runs this one (hint_next): valid for exactly these ids and this context
     std::vector<int32_t> hint, pre_ids;
-    std::vector<float> pre_host;
+    PinnedHostBuf<float> pre_host;     // pinned double-buffer swapped with ple_host on hint_next hit
     std::vector<uint32_t> pre_rows;
     int32_t pre_ctx[2] = {0, 0};
     bool pre_valid = false;
@@ -273,12 +336,14 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
              dalloc(&I.ple_hist, HD * (c.ple_conv_k - 1) * c.ngram, "ple_hist", err) && dalloc(&I.ple_tmp, HD * (c.ple_conv_k - 1) * c.ngram, "ple_tmp", err) &&
              dalloc(&I.ple_snap, HD * (c.ple_conv_k - 1) * c.ngram, "ple_snap", err);
         if (!ok) return fail_init();
-        I.ple_host.resize(M * pe);
+        I.ple_host.alloc(M * pe, /*allow_fallback=*/true);
         I.ple_rows.resize(M * c.ngram_heads * (c.ngram - 1));
         I.pre_rows.resize(I.ple_rows.size());
         I.hash.init(c.ngram, c.ngram_heads, c.ngram_vocab_base, c.V, c.ngram_seed, 0, c.eos_id);
     }
     if (!dalloc(&I.d_argmax, static_cast<size_t>(std::max(opt.logits_rows, 16)), "argmax", err) || !dalloc(&I.d_keep, 8, "keep", err) || !dalloc(&I.d_p0, 8, "p0", err)) return fail_init();
+    (void)I.h_ids_stage.alloc(M, /*allow_fallback=*/false);
+    (void)I.h_argmax_stage.alloc(static_cast<size_t>(std::max(opt.logits_rows, 16)), /*allow_fallback=*/false);
     if (!gpu::moe_init(opt.device)) { err = "moe_init failed"; return fail_init(); }
     if (!dalloc(&I.moe.ctr, 32, "moe ctr", err)) return fail_init();
     if (!cu_ok(cudaMemsetAsync(I.moe.ctr, 0, 32 * sizeof(int), I.s), "moe ctr memset", err)) return fail_init();
@@ -365,6 +430,8 @@ void Q4Engine::destroy() {
     if (g_ple_calls > 0 && env_set("STRATA_Q4_TIMING")) { std::fprintf(stderr, "q4lite timing: PLE gather (host) %.1f us per single-token forward over %ld calls\n", 1000.0 * g_ple_ms / g_ple_calls, g_ple_calls); g_ple_calls = 0; g_ple_ms = 0; }
     for (cudaGraphExec_t g : I.gexec) if (g) cudaGraphExecDestroy(g);
     I.gexec.clear();
+    I.gexec_sig = 0;
+    I.win_sig = 0;
     for (size_t k = 0; k < I.slots.size(); ++k) {
         for (cudaGraphExec_t g : I.slots[k].gexec) if (g) cudaGraphExecDestroy(g);
         I.slots[k].gexec.clear();
@@ -403,6 +470,12 @@ void Q4Engine::destroy() {
     if (I.d_filt) { cudaFree(I.d_filt); I.d_filt = nullptr; }
     if (I.h_filt) { cudaFreeHost(I.h_filt); I.h_filt = nullptr; }
     if (I.h_commit_stage) { cudaFreeHost(I.h_commit_stage); I.h_commit_stage = nullptr; }
+    I.ple_host.free();
+    I.pre_host.free();
+    I.h_ids_stage.free();
+    I.h_argmax_stage.free();
+    I.h_logits_stage.free();
+    I.logits_pin_failed = false;
     I.spec_open = false;
     if (I.ridx) { cudaFree(I.ridx); I.ridx = nullptr; }
     if (I.s) { cudaStreamDestroy(I.s); I.s = nullptr; }

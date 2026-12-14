@@ -70,7 +70,7 @@ template <bool STAGE_X>
 __global__ void s2_gemv_fast_kernel(const uint16_t* __restrict__ x, const uint8_t* __restrict__ codes,
                                     const float* __restrict__ scales, float* __restrict__ y, long long n_in,
                                     long long n_out, int threads_per_row) {
-    extern __shared__ float smem[];
+    extern __shared__ __align__(16) float smem[];
     __half* sx = reinterpret_cast<__half*>(smem);           // [threads_per_row, ...] partials live after
     float* partial = smem + (STAGE_X ? (MAX_SHARED_HALVES / 2) : 0);
 

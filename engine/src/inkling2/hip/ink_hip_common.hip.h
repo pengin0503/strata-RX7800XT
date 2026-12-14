@@ -71,16 +71,14 @@ typedef int iv4 __attribute__((ext_vector_type(4)));
 typedef int iv8 __attribute__((ext_vector_type(8)));
 
 // ---- Opt-in switches of the MayaInk-AMD port (M-A load batching, M-B unembed block preload), default OFF ----
-// Parsed once on first use, like rdna2_moe_tiles() / the STRATA_INK_DFLASH2_* switches: the value of the first
-// getenv() wins, and only "1" turns the batched / preloaded path on.  With the switch off the launch selects the
-// original kernel instantiation (the original loop is still in the source, under the off branch of the same kernel).
-inline bool ink_ma_loadbatch() {
+// Dynamically queried (zero static caching) with exact "1" matching so runtime/test env toggles take effect immediately.
+inline bool ink_ma_loadbatch() noexcept {
     const char* e = std::getenv("STRATA_INK_MA_LOADBATCH");
-    return e != nullptr && e[0] == '1';
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
 }
-inline bool ink_mb_preload() {
+inline bool ink_mb_preload() noexcept {
     const char* e = std::getenv("STRATA_INK_MB_PRELOAD");
-    return e != nullptr && e[0] == '1';
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
 }
 
 // ---- Fast LDS barrier (RDNA4 split dscnt wait + barrier) ----
@@ -95,8 +93,8 @@ __device__ __forceinline__ void sync_lds() {
 // ---- Wave32 DPP reductions (single-cycle intra-wave ALU shuffles on RDNA2/3/3.5/4, zero LDS) ----
 __device__ __forceinline__ float wave32_sum(float v) {
 #if defined(__HIP_DEVICE_COMPILE__) && (INK_GFX12 || INK_GFX11 || INK_RDNA2)
-    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xB1, 0xf, 0xf, true));
-    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4E, 0xf, 0xf, true));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0xB1, 0xf, 0xf, true));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x4E, 0xf, 0xf, true));
     v += __shfl_xor(v, 4, 32);
     v += __shfl_xor(v, 8, 32);
     v += __shfl_xor(v, 16, 32);
@@ -113,8 +111,8 @@ __device__ __forceinline__ float wave32_sum(float v) {
 
 __device__ __forceinline__ float wave32_max(float v) {
 #if defined(__HIP_DEVICE_COMPILE__) && (INK_GFX12 || INK_GFX11 || INK_RDNA2)
-    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xB1, 0xf, 0xf, true)));
-    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4E, 0xf, 0xf, true)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(__builtin_bit_cast(int, v), __builtin_bit_cast(int, v), 0xB1, 0xf, 0xf, false)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(__builtin_bit_cast(int, v), __builtin_bit_cast(int, v), 0x4E, 0xf, 0xf, false)));
     v = fmaxf(v, __shfl_xor(v, 4, 32));
     v = fmaxf(v, __shfl_xor(v, 8, 32));
     v = fmaxf(v, __shfl_xor(v, 16, 32));

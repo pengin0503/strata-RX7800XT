@@ -125,7 +125,7 @@ __global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_gnorm(const float* 
                                const float* __restrict__ weight,
                                float* __restrict__ out,
                                float eps) {
-    __shared__ float smem[kNumWarps + 1];
+    __shared__ __align__(16) float smem[kNumWarps + 1];
     const int h    = blockIdx.x;  // 0..3
     const int tid  = threadIdx.x;
     const int base = h * kHiddenDim;
@@ -175,7 +175,7 @@ __global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_proj_a(const float*
                                 const float* __restrict__ w_a,
                                 float* __restrict__ h_mid,
                                 int in_dim) {
-    __shared__ float smem[kNumWarps + 1];
+    __shared__ __align__(16) float smem[kNumWarps + 1];
     const int r   = blockIdx.x;  // 0..127
     const int tid = threadIdx.x;
     const float* row = w_a + static_cast<size_t>(r) * static_cast<size_t>(in_dim);
@@ -258,9 +258,9 @@ __global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_entry_combine(const
                                        int delta_rms_match,
                                        float eps) {
 #if defined(__HIP_PLATFORM_AMD__)
-    __shared__ float smem3[3][kNumWarps + 1];
+    __shared__ __align__(16) float smem3[3][kNumWarps + 1];
 #else
-    __shared__ float smem[kNumWarps + 1];
+    __shared__ __align__(16) float smem[kNumWarps + 1];
 #endif
     const int h    = blockIdx.x;
     const int tid  = threadIdx.x;
@@ -379,9 +379,9 @@ __global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_mixer_combine(const
                                        int delta_rms_match,
                                        float eps) {
 #if defined(__HIP_PLATFORM_AMD__)
-    __shared__ float smem2[2][kNumWarps + 1];
+    __shared__ __align__(16) float smem2[2][kNumWarps + 1];
 #else
-    __shared__ float smem[kNumWarps + 1];
+    __shared__ __align__(16) float smem[kNumWarps + 1];
 #endif
     const int h    = blockIdx.x;
     const int tid  = threadIdx.x;

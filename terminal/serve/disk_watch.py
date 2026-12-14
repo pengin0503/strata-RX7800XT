@@ -317,7 +317,7 @@ def _try_schedule_idle_watch(interval_s: float, callback: Callable[[], bool]) ->
         if watch is not None and hasattr(watch, "add"):
             watch.add(interval_s, callback, repeat=True)
             return True
-    except Exception:  # noqa: BLE001
+    except (ImportError, OSError, RuntimeError, ValueError, AttributeError):
         pass
     return False
 

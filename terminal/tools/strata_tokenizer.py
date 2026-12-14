@@ -325,7 +325,7 @@ class Tokenizer:
                     eos = eos.get("content")
                 if isinstance(eos, str) and eos in ids:
                     sp["tokenizer.ggml.eos_token_id"] = int(ids[eos])
-            except Exception:
+            except (OSError, json.JSONDecodeError, ValueError, TypeError, KeyError):
                 pass
         return cls([str(x) for x in tokens], merges, [types.get(i, 1) for i in range(n)], pre, sp)
 

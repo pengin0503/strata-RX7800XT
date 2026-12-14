@@ -1209,7 +1209,7 @@ __global__ void __launch_bounds__(256) k_quant_bf16_to_q8_g32(
     int8_t* __restrict__ W_q8,
     half_t* __restrict__ W_sc,
     int N, int K) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1101__) && !defined(__gfx1101__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1101__)
     return;
 #endif
 
@@ -1240,7 +1240,7 @@ __global__ void __launch_bounds__(256) k_halo_q8_quant_x_g32(
     int8_t* __restrict__ X_q8,
     float* __restrict__ X_d,
     int M, int K) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1101__) && !defined(__gfx1101__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1101__)
     return;
 #endif
 
@@ -1272,7 +1272,7 @@ __global__ void __launch_bounds__(256) k_q8_g32_gemv_halo(
     const float* __restrict__ X_d,     // [M, K/32]
     float* __restrict__ Y,             // [M, N]
     int M, int N, int K) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1101__) && !defined(__gfx1101__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1101__)
     return;
 #endif
 
@@ -1812,7 +1812,7 @@ __global__ void __launch_bounds__(256) k_q8_g32_qkvrg_split_halo(
     float* __restrict__ v_out,
     float* __restrict__ sinks_out,
     int M, int q_dim, int r_dim, int kv_dim, int n_sink, int K) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1101__) && !defined(__gfx1101__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1101__)
     return;
 #endif
 

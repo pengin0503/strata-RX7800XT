@@ -131,11 +131,11 @@ class Eng:
     def close(self):
         try:
             self.send("STOP")
-        except Exception:
+        except OSError:
             pass
         try:
             self.p.stdin.close()
-        except Exception:
+        except OSError:
             pass
         try:
             self.p.wait(timeout=30)

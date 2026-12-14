@@ -82,7 +82,7 @@ __global__ void __launch_bounds__(128, 4) gdn_conv_l2_kernel(const float* __rest
         v0 = v1; v1 = v2; v2 = x;
     }
     if (blockIdx.x >= 2 * HK) return;   // v channels: no norm
-    __shared__ float part[16][4];
+    __shared__ __align__(16) float part[16][4];
     for (int64_t tb = t0; tb < t1; tb += 16) {
         const int n = (int) (t1 - tb < 16 ? t1 - tb : 16);
         for (int j = 0; j < n; ++j) {   // (each thread reads back its own stored value)
@@ -175,7 +175,7 @@ __global__ void __launch_bounds__(S, 4) gdn_l2_kernel(float* __restrict__ h, flo
     float* x = h + t * C + head * S;
     const float v = x[threadIdx.x];
     const float sq = warp_sum(v * v);
-    __shared__ float part[4];
+    __shared__ __align__(16) float part[4];
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = sq;
     __syncthreads();
     const float ss = part[0] + part[1] + part[2] + part[3];
@@ -238,7 +238,7 @@ __global__ void __launch_bounds__(S * RG, 2) gdn_rec_kernel(float* __restrict__ 
                                                             const float* __restrict__ gamma, float eps,
                                                             float* __restrict__ y, uint16_t* __restrict__ y16, int64_t T,
                                                             int64_t ld16) {
-    __shared__ float sk[S], sq[S], red[RG][S], red_o[RG][S], wsum[16];
+    __shared__ __align__(16) float sk[S], sq[S], red[RG][S], red_o[RG][S], wsum[16];
     const int head = blockIdx.x, col = threadIdx.x, rg = threadIdx.y, tid = rg * S + col;
     const int qh = head % HK;
     float s[RPG];
@@ -295,7 +295,7 @@ __global__ void __launch_bounds__(CB * RG, 4) gdn_rec_cols_kernel(float* __restr
                                                                   const float* __restrict__ gate,
                                                                   const float* __restrict__ beta,
                                                                   float* __restrict__ oc_out, int64_t T) {
-    __shared__ float sk[S], sq[S], red[RG][CB], red_o[RG][CB];
+    __shared__ __align__(16) float sk[S], sq[S], red[RG][CB], red_o[RG][CB];
     const int head = blockIdx.x / NCB, cb = blockIdx.x % NCB;
     const int c = threadIdx.x, rg = threadIdx.y, tid = rg * CB + c, col = cb * CB + c;
     const int qh = head % HK;
@@ -341,7 +341,15 @@ __global__ void __launch_bounds__(CB * RG, 4) gdn_rec_cols_pipe_kernel(float* __
                                                                        const float* __restrict__ beta,
                                                                        float* __restrict__ oc_out, int64_t T) {
     constexpr int NT = CB * RG, LPT = S / NT;   // threads, q/k rows loaded per thread
-    __shared__ float sk[S], sq[S], red[RG][CB], red_o[RG][CB];
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32) && !defined(STRATA_HIP_GFX906)
+    constexpr bool kWave32Readlane = (CB == 32 && RG == 4 && LPT == 1 && RPG == 32);
+#else
+    constexpr bool kWave32Readlane = false;
+#endif
+    __shared__ __align__(16) float sk[kWave32Readlane ? 1 : S];
+    __shared__ __align__(16) float sq[kWave32Readlane ? 1 : S];
+    __shared__ __align__(16) float red[RG][CB];
+    __shared__ __align__(16) float red_o[RG][CB];
     const int head = blockIdx.x / NCB, cb = blockIdx.x % NCB;
     const int c = threadIdx.x, rg = threadIdx.y, tid = rg * CB + c, col = cb * CB + c;
     const int qh = head % HK;
@@ -366,31 +374,63 @@ __global__ void __launch_bounds__(CB * RG, 4) gdn_rec_cols_pipe_kernel(float* __
 #pragma unroll
         for (int u = 0; u < LPT; ++u) { cq[u] = nq[u]; ck[u] = nk[u]; }
         const float cv = nv, cg = ng, cbt = nb;
-        if (t > 0) __syncthreads();
+        if constexpr (!kWave32Readlane) {
+            if (t > 0) STRATA_HIP_LDS_BARRIER();
 #pragma unroll
-        for (int u = 0; u < LPT; ++u) { sq[tid + u * NT] = cq[u]; sk[tid + u * NT] = ck[u]; }
-        __syncthreads();
+            for (int u = 0; u < LPT; ++u) { sq[tid + u * NT] = cq[u]; sk[tid + u * NT] = ck[u]; }
+            STRATA_HIP_LDS_BARRIER();
+        }
         if (t + 1 < T) fetch(t + 1);
         const float g = __expf(cg);
         float kv = 0.0f;
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
+        for (int r = 0; r < RPG; ++r) {
+            float kr;
+            if constexpr (kWave32Readlane) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+                kr = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(ck[0]), r));
+#else
+                kr = 0.0f;
+#endif
+            } else {
+                kr = sk[rg * RPG + r];
+            }
+            kv = fmaf(s[r], kr, kv);
+        }
         red[rg][c] = kv;
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         const float kv_col = red[0][c] + red[1][c] + red[2][c] + red[3][c];
         const float delta = (cv - g * kv_col) * cbt;
         float o = 0.0f;
 #pragma unroll
         for (int r = 0; r < RPG; ++r) {
-            s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
-            o = fmaf(s[r], sq[rg * RPG + r], o);
+            float kr, qr;
+            if constexpr (kWave32Readlane) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+                kr = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(ck[0]), r));
+                qr = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(cq[0]), r));
+#else
+                kr = 0.0f;
+                qr = 0.0f;
+#endif
+            } else {
+                kr = sk[rg * RPG + r];
+                qr = sq[rg * RPG + r];
+            }
+            s[r] = fmaf(g, s[r], kr * delta);
+            o = fmaf(s[r], qr, o);
         }
         red_o[rg][c] = o;
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         if (rg == 0) oc_out[t * HV * S + head * S + col] = (red_o[0][c] + red_o[1][c] + red_o[2][c] + red_o[3][c]) * rs_s;
     }
+    int wcol = col;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    asm volatile("" : "+v"(wcol));
+#endif
+    float* const wbase = state + ((size_t) (rg * RPG) * HV + head) * S;
 #pragma unroll
-    for (int r = 0; r < RPG; ++r) base[r * rs] = s[r];
+    for (int r = 0; r < RPG; ++r) wbase[r * rs + wcol] = s[r];
 }
 #if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
 // v100/gdn-chunk: 4-accumulator chain-split recurrence (opt-in STRATA_GDN_REC_WARP=2 on Volta sm_70).
@@ -400,7 +440,7 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_cols_pipe_fast_kernel(float* 
                                                                         const float* __restrict__ beta,
                                                                         float* __restrict__ oc_out, int64_t T) {
     constexpr int NT = CB * RG, LPT = S / NT;
-    __shared__ float sk[S], sq[S], red[RG][CB];
+    __shared__ __align__(16) float sk[S], sq[S], red[RG][CB];
     const int head = blockIdx.x / NCB, cb = blockIdx.x % NCB;
     const int c = threadIdx.x, rg = threadIdx.y, tid = rg * CB + c, col = cb * CB + c;
     const int qh = head % HK;

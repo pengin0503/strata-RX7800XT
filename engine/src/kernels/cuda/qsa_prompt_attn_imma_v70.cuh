@@ -667,7 +667,6 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
             }
         }
         __syncthreads();
-        __syncthreads();
         // p.v: warp w owns dims [64w, 64w+64) (int8 scale group w), QP q its 16 dims 64w+16q..; the V scale is folded
         // into p relative to the chunk's largest, times 2^14 (as v1)
         {

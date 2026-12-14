@@ -16,7 +16,7 @@ __global__ void __launch_bounds__(256) gr_norm_kernel(const float* __restrict__ 
                                float* __restrict__ xn, uint16_t* __restrict__ xn16, uint16_t* __restrict__ xn16_lo,
                                int f16img) {
 #if defined(__HIPCC__)
-    __shared__ float sh[8];   // 256 threads = 8 x Wave32 on gfx1101
+    __shared__ __align__(16) float sh[8];   // 256 threads = 8 x Wave32 on gfx1101
     const int64_t row = blockIdx.x;                 // t * 4 + c
     const int c = (int) (row % HC);
     const float* r = R + row * N;
@@ -40,7 +40,7 @@ __global__ void __launch_bounds__(256) gr_norm_kernel(const float* __restrict__ 
         if (xn16_lo) xn16_lo[row * N + d] = bf_lo(v, h);
     }
 #else
-    __shared__ float sh[32];
+    __shared__ __align__(16) float sh[32];
     const int64_t row = blockIdx.x;                 // t * 4 + c
     const int c = (int) (row % HC);
     const float* r = R + row * N;
@@ -62,7 +62,7 @@ __global__ void __launch_bounds__(256) gr_norm_rs_kernel(const float* __restrict
                                   float* __restrict__ rs_out, uint16_t* __restrict__ xn16,
                                   uint16_t* __restrict__ xn16_lo, int64_t ldx, int f16img) {
 #if defined(__HIPCC__)
-    __shared__ float sh[8];   // 256 threads = 8 x Wave32 on gfx1101
+    __shared__ __align__(16) float sh[8];   // 256 threads = 8 x Wave32 on gfx1101
     const int64_t row = blockIdx.x;                 // t * 4 + c
     const int c = (int) (row % HC);
     const float* r = R + row * N;
@@ -87,7 +87,7 @@ __global__ void __launch_bounds__(256) gr_norm_rs_kernel(const float* __restrict
         if (xn16_lo) xn16_lo[xo + d] = bf_lo(v, h);
     }
 #else
-    __shared__ float sh[32];
+    __shared__ __align__(16) float sh[32];
     const int64_t row = blockIdx.x;                 // t * 4 + c
     const int c = (int) (row % HC);
     const float* r = R + row * N;
@@ -135,9 +135,9 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
                                                                float* __restrict__ rs_out, uint16_t* __restrict__ xn16,
                                                                uint16_t* __restrict__ xn16_lo, int64_t ldx, int f16img) {
 #if defined(__HIPCC__)
-    __shared__ float sh[8];
+    __shared__ __align__(16) float sh[8];
 #else
-    __shared__ float sh[32];
+    __shared__ __align__(16) float sh[32];
 #endif
     __shared__ __align__(16) float xs[N];   // the vector path's row, read back in the scalar thread order
     const int64_t row = blockIdx.x;                 // t * 4 + c
@@ -228,10 +228,10 @@ __global__ void __launch_bounds__(256) gr_write_cvec_norm_rs_kernel(
     const float* __restrict__ w, float eps, float* __restrict__ rs_out, uint16_t* __restrict__ xn16,
     uint16_t* __restrict__ xn16_lo, int64_t ldx, int f16img) {
 #if defined(__HIPCC__)
-    __shared__ float sh[8];
+    __shared__ __align__(16) float sh[8];
 #else
-    __shared__ float sh[32];
-    __shared__ float part[8];
+    __shared__ __align__(16) float sh[32];
+    __shared__ __align__(16) float part[8];
 #endif
     const int64_t row = blockIdx.x;                 // t * 4 + c
     const int64_t t = row / HC;

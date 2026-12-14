@@ -151,7 +151,7 @@ def repair(configs) -> tuple[list[str], list[str]]:
             continue
         try:
             from strata_control import profiles
-            profiles._atomic(c, json.dumps(new, indent=2).encode("utf-8"))
+            profiles._atomic(c, json.dumps(new, indent=2, allow_nan=False).encode("utf-8"))
         except (OSError, ValueError):
             continue
         notes.append(f"{c.name}: {len(found)} path{'s' if len(found) != 1 else ''} named folders of an earlier Strata version that an update removed ("

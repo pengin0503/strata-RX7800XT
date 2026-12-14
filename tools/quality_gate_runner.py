@@ -25,6 +25,7 @@ import math
 import os
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -109,6 +110,8 @@ def query_server(endpoint: str, model: str, prompt: str, max_tokens: int = 128, 
     if logprobs:
         payload["logprobs"] = True
         payload["top_logprobs"] = 20
+    if urllib.parse.urlparse(endpoint).scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported endpoint URL scheme: {endpoint!r}")
     req = urllib.request.Request(
         endpoint,
         data=json.dumps(payload).encode("utf-8"),

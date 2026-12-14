@@ -135,79 +135,110 @@ __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(HD, 4) attn_merge_kernel(const flo
 //     selected are the very fmaf's attn_merge_kernel computes (same operands, same order), and a skipped chunk leaves
 //     L and acc as they were, as its `continue` does.
 // The HIP host stub and device code must instantiate the same template.
-// __gfx1101__ is device-only, so use the shared HIP platform macro here.
+// R29: 64-thread (2 Wave32) float4 batched merge + Wave32 DPP max + cooperative weight precompute.
+constexpr int kMergeThreads = HD / 4;
+static_assert(HD % 4 == 0 && kMergeThreads == 64, "attn_merge_v2_kernel expects HD == 256 (64 threads)");
 #if defined(__HIP_PLATFORM_AMD__)
-constexpr int kMergeU = 8;
+constexpr int kMergeU = 4;              // 4 x float4 = 64B/thread in flight
 #else
-constexpr int kMergeU = 16;
+constexpr int kMergeU = 8;
 #endif
-
-template <int U, bool TAIL>
-__device__ __forceinline__ void merge_max_block(const float* __restrict__ pm, int c0, int n_act, float& M) {
-    float mm[U];
-#pragma unroll
-    for (int u = 0; u < U; ++u) mm[u] = (!TAIL || c0 + u < n_act) ? __ldg(pm + (size_t) (c0 + u) * G) : -FLT_MAX;
-#pragma unroll
-    for (int u = 0; u < U; ++u)
-        if (!TAIL || c0 + u < n_act) M = fmaxf(M, mm[u]);
-}
-
-template <int U, bool TAIL>
-__device__ __forceinline__ void merge_sum_block(const float* __restrict__ pm, const float* __restrict__ pl,
-                                                const float* __restrict__ pa, int c0, int n_act, float M, float& L,
-                                                float& acc) {
-    float mm[U], ll[U], aa[U];
-#pragma unroll
-    for (int u = 0; u < U; ++u) {
-        const bool in = !TAIL || c0 + u < n_act;
-        mm[u] = in ? __ldg(pm + (size_t) (c0 + u) * G) : -FLT_MAX;
-        ll[u] = in ? __ldg(pl + (size_t) (c0 + u) * G) : 0.0f;
-        aa[u] = in ? __ldg(pa + (size_t) (c0 + u) * G * HD) : 0.0f;
-    }
-#pragma unroll
-    for (int u = 0; u < U; ++u) {
-        const float w = safe_expf_fast(mm[u] - M);
-        const float L_next = fmaf(ll[u], w, L);
-        const float acc_next = fmaf(aa[u], w, acc);
-        const bool live = !(mm[u] == -FLT_MAX) && isfinite(mm[u]);
-        L = live ? L_next : L;
-        acc = live ? acc_next : acc;
-    }
-}
 
 template <int U>
-#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
-__global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(HD, 4) attn_merge_v2_kernel(const float* __restrict__ part_acc,
-#else
-__global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(HD, 3) attn_merge_v2_kernel(const float* __restrict__ part_acc,
-#endif
-                                                           const float* __restrict__ part_m,
-                                                           const float* __restrict__ part_l, int n_chunks,
-                                                           const int32_t* __restrict__ steps,
-                                                           float* __restrict__ attn, long long scratch_stride = 0) {
+__global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(kMergeThreads, 8)
+attn_merge_v2_kernel(const float* __restrict__ part_acc,
+                     const float* __restrict__ part_m,
+                     const float* __restrict__ part_l, int n_chunks,
+                     const int32_t* __restrict__ steps,
+                     float* __restrict__ attn, long long scratch_stride = 0) {
     part_acc += (size_t) blockIdx.y * (size_t) scratch_stride;
-    part_m += (size_t) blockIdx.y * (size_t) scratch_stride;
-    part_l += (size_t) blockIdx.y * (size_t) scratch_stride;
-    attn += (size_t) blockIdx.y * (size_t) gridDim.x * HD;
-    // the step record the chunk kernel read for this query (attn_chunk_kernel: step + blockIdx.z * kStepCount)
+    part_m   += (size_t) blockIdx.y * (size_t) scratch_stride;
+    part_l   += (size_t) blockIdx.y * (size_t) scratch_stride;
+    attn     += (size_t) blockIdx.y * (size_t) gridDim.x * HD;
+
     const int width = __ldg(steps + (size_t) blockIdx.y * kStepCount + kStepWidth);
     const int n_act = (width > 0 && n_chunks > 0) ? min(n_chunks, (width - 1) / CHUNK + 1) : 0;
-    const int h = blockIdx.x;                 // global query head
+    const int h = blockIdx.x;
     const int kvh = h / G, hl = h % G;
-    const int d = threadIdx.x;
-    // chunk c of this head: part_m / part_l [(kvh * n_chunks + c) * G + hl], part_acc [that * HD + d]
+    const int t = threadIdx.x;          // 0..63 (float4 index in [0..HD/4))
+    const int lane = t & 31, warp = t >> 5;
+    constexpr int kHd4 = HD / 4;
+
     const size_t base = (size_t) kvh * (size_t) n_chunks * G + (size_t) hl;
     const float* pm = part_m + base;
     const float* pl = part_l + base;
-    const float* pa = part_acc + base * HD + (size_t) d;
-    const int n_full = n_act - n_act % U;
-    float M = -FLT_MAX;
-    for (int c0 = 0; c0 < n_full; c0 += U) merge_max_block<U, false>(pm, c0, n_act, M);
-    if (n_full < n_act) merge_max_block<U, true>(pm, n_full, n_act, M);
-    float L = 0.0f, acc = 0.0f;
-    for (int c0 = 0; c0 < n_full; c0 += U) merge_sum_block<U, false>(pm, pl, pa, c0, n_act, M, L, acc);
-    if (n_full < n_act) merge_sum_block<U, true>(pm, pl, pa, n_full, n_act, M, L, acc);
-    attn[(size_t) h * HD + d] = (L > 0.0f && isfinite(L)) ? (acc / L) : 0.0f;
+    const float4* pa4 = reinterpret_cast<const float4*>(part_acc + base * HD) + t;
+
+    __shared__ __align__(16) float sm_w[kMergeThreads];
+    __shared__ __align__(16) float sm_l[kMergeThreads];
+    __shared__ __align__(16) float sm_wave[2];
+    static_assert(sizeof(sm_w) + sizeof(sm_l) + sizeof(sm_wave) <= kGfx1101MaxLdsBytes,
+                  "attn_merge_v2_kernel LDS exceeds gfx1101 64 KB/CU");
+
+    // Phase 1: cooperative max (Wave32 DPP max + 2-float LDS combine); cache tile-0 part_m in VGPR.
+    const float m_t0 = (t < n_act) ? __ldg(pm + (size_t) t * G) : -FLT_MAX;
+    float m_loc = m_t0;
+    for (int c = t + kMergeThreads; c < n_act; c += kMergeThreads) {
+        m_loc = fmaxf(m_loc, __ldg(pm + (size_t) c * G));
+    }
+    m_loc = strata::core::wave32_reduce_max_f32(m_loc);
+    if (lane == 0) sm_wave[warp] = m_loc;
+    STRATA_HIP_LDS_BARRIER();
+    const float M = fmaxf(sm_wave[0], sm_wave[1]);
+
+    // Phase 2: tiled cooperative weight precompute (64 chunks/tile) + batched float4 accumulation.
+    float L = 0.0f;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int c0 = 0; c0 < n_act; c0 += kMergeThreads) {
+        const int tile_n = min(kMergeThreads, n_act - c0);
+        if (t < tile_n) {
+            const int c = c0 + t;
+            const float mc = (c0 == 0) ? m_t0 : __ldg(pm + (size_t) c * G);
+            const bool live = !(mc == -FLT_MAX) && isfinite(mc);
+            sm_w[t] = live ? safe_expf_fast(mc - M) : -1.0f;
+            sm_l[t] = live ? __ldg(pl + (size_t) c * G) : 0.0f;
+        }
+        STRATA_HIP_LDS_BARRIER();
+
+        const int k_full = tile_n - (tile_n % U);
+        for (int k = 0; k < k_full; k += U) {
+            float4 aa[U];
+            float ww[U], ll[U];
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                ww[u] = sm_w[k + u];
+                ll[u] = sm_l[k + u];
+                aa[u] = __ldg(pa4 + (size_t) (c0 + k + u) * G * kHd4);
+            }
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                const bool live = (ww[u] >= 0.0f);
+                L     = live ? fmaf(ll[u],   ww[u], L)     : L;
+                acc.x = live ? fmaf(aa[u].x, ww[u], acc.x) : acc.x;
+                acc.y = live ? fmaf(aa[u].y, ww[u], acc.y) : acc.y;
+                acc.z = live ? fmaf(aa[u].z, ww[u], acc.z) : acc.z;
+                acc.w = live ? fmaf(aa[u].w, ww[u], acc.w) : acc.w;
+            }
+        }
+        for (int k = k_full; k < tile_n; ++k) {
+            const float w = sm_w[k];
+            if (w >= 0.0f) {
+                const float l = sm_l[k];
+                const float4 a = __ldg(pa4 + (size_t) (c0 + k) * G * kHd4);
+                L     = fmaf(l,   w, L);
+                acc.x = fmaf(a.x, w, acc.x);
+                acc.y = fmaf(a.y, w, acc.y);
+                acc.z = fmaf(a.z, w, acc.z);
+                acc.w = fmaf(a.w, w, acc.w);
+            }
+        }
+        if (c0 + kMergeThreads < n_act) STRATA_HIP_LDS_BARRIER();
+    }
+
+    const bool ok = (L > 0.0f && isfinite(L));
+    const float4 out = ok ? make_float4(acc.x / L, acc.y / L, acc.z / L, acc.w / L)
+                          : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    reinterpret_cast<float4*>(attn + (size_t) h * HD)[t] = out;
 }
 
 
@@ -412,7 +443,12 @@ inline bool attn_nt_kv_stream(int kv_mode, int64_t n_q, int64_t cap, const QsaSh
 int attn_merge_v2() {
     const char* v = std::getenv("STRATA_ATTN_MERGE_V2");
     const int env = (v != nullptr && *v != '\0') ? (std::atoi(v) != 0 ? 1 : 0) : -1;
-    return env >= 0 ? env : (daily_attn() ? 1 : 0);
+    if (env >= 0) return env;
+#if defined(__HIPCC__)
+    return (qsa_hip_dev_caps() & 4u) != 0u ? 1 : 0;   // default ON for RDNA3/4 Wave32 (gfx11/gfx12)
+#else
+    return daily_attn() ? 1 : 0;
+#endif
 }
 
 // Wave U6: strictly opt-in (default OFF, Delta-KLD=0.0 when unset/0) ROCm HIP Wave32 PHOTON-Hopfield
@@ -528,8 +564,8 @@ void launch_merge(int v2, const float* part_acc, const float* part_m, const floa
         return;
     }
     if (v2)
-        attn_merge_v2_kernel<kMergeU><<<dim3(n_head, n_q), HD, 0, st>>>(part_acc, part_m, part_l, n_chunks, steps,
-                                                                         attn, stride);
+        attn_merge_v2_kernel<kMergeU><<<dim3(n_head, n_q), kMergeThreads, 0, st>>>(part_acc, part_m, part_l, n_chunks,
+                                                                                   steps, attn, stride);
     else
         attn_merge_kernel<<<dim3(n_head, n_q), HD, 0, st>>>(part_acc, part_m, part_l, n_chunks, attn, stride);
 }
@@ -561,7 +597,7 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     const bool use_rdna3_dpp = qsa_use_rdna3_dpp(kernel);
 #else
     constexpr bool use_rdna3_dpp = false;
-#define STRATA_ATTN_LANE_SEL(M, NT) attn_chunk_kernel<M, true>
+#define STRATA_ATTN_LANE_SEL(M, NT) ((NT) ? attn_chunk_kernel<M, true, false, false, true> : attn_chunk_kernel<M, true>)
 #endif
     if (lane_cell && !use_rdna3_dpp) {
         dispatch_kv_mode(kv_mode, [&](auto m_tag) {
@@ -794,11 +830,19 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     } else
 #endif
     {
+        const bool lane_cell = lane_cell_attn() && !rdna3_dpp_attn();
         dispatch_kv_mode(kv_mode, [&](auto m_tag) {
             constexpr int M = decltype(m_tag)::value;
-            STRATA_ATTN_CHUNK(M, nt_kv)<<<grid, THREADS, 0, st>>>(
-                q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size, L.scale,
-                L.part_acc, L.part_m, L.part_l, L.n_chunks, 0, 0);
+            if (lane_cell) {
+                (nt_kv ? attn_chunk_kernel<M, true, false, false, true>
+                       : attn_chunk_kernel<M, true, false, false, false>)<<<grid, THREADS, 0, st>>>(
+                    q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size, L.scale,
+                    L.part_acc, L.part_m, L.part_l, L.n_chunks, 0, 0);
+            } else {
+                STRATA_ATTN_CHUNK(M, nt_kv)<<<grid, THREADS, 0, st>>>(
+                    q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size, L.scale,
+                    L.part_acc, L.part_m, L.part_l, L.n_chunks, 0, 0);
+            }
         });
     }
     launch_merge(attn_merge_v2(), L.part_acc, L.part_m, L.part_l, L.n_chunks, step, attn, 0,

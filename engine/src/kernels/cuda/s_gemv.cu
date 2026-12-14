@@ -35,7 +35,7 @@ __device__ __forceinline__ void s_gemv_lds_barrier() {
 
 __device__ __forceinline__ float s_gemv_wsum32_down(float v) {
 #if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32))
-#define STRATA_SGEMV_DPP(val, c) __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(val), c, 0xf, 0xf, false))
+#define STRATA_SGEMV_DPP(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, true))
     v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
     v += STRATA_SGEMV_DPP(v, 0x168);
     v += STRATA_SGEMV_DPP(v, 0x164);
@@ -51,7 +51,7 @@ __device__ __forceinline__ float s_gemv_wsum32_down(float v) {
 
 __device__ __forceinline__ float s_gemv_wsum_sub32(float v, int n) {
 #if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32))
-#define STRATA_SGEMV_DPP_SUB(val, c) __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(val), c, 0xf, 0xf, false))
+#define STRATA_SGEMV_DPP_SUB(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, true))
     if (n >= 16) v += STRATA_SGEMV_DPP_SUB(v, 0x168);
     if (n >= 8)  v += STRATA_SGEMV_DPP_SUB(v, 0x164);
     if (n >= 4)  v += STRATA_SGEMV_DPP_SUB(v, 0x162);
@@ -86,7 +86,7 @@ __global__ void STRATA_SGEMV_LB(128, 4) s_gemv_naive_kernel(
     const float* __restrict__ scales, const float* __restrict__ offset,
     float* __restrict__ y, long long n_in, long long n_out, int bias,
     int codebook, int group_elems, int has_offset) {
-    __shared__ signed char s_iq4nl[16];
+    __shared__ __align__(16) signed char s_iq4nl[16];
     if (codebook == (int) Codebook::Iq4Nl) {
         if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kIq4Nl[threadIdx.x];
         s_gemv_lds_barrier();
@@ -138,7 +138,7 @@ __global__ void STRATA_SGEMV_LB(256, 2) s_gemv_q8_split_kernel(
     const long long o = (long long) blockIdx.x * warps_per_block + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
 
-    __shared__ signed char s_iq4nl[16];
+    __shared__ __align__(16) signed char s_iq4nl[16];
     if (codebook == (int) Codebook::Iq4Nl) {
         if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kIq4Nl[threadIdx.x];
         s_gemv_lds_barrier();
@@ -211,8 +211,8 @@ __global__ void s_gemv_split_kernel(
     const float* __restrict__ scales, const float* __restrict__ offset,
     float* __restrict__ y, long long n_in, long long n_out, int bias,
     int codebook, int group_shift, int has_offset, int threads_per_row) {
-    extern __shared__ float partial[];
-    __shared__ signed char s_iq4nl[16];
+    extern __shared__ __align__(16) float partial[];
+    __shared__ __align__(16) signed char s_iq4nl[16];
     if (codebook == (int) Codebook::Iq4Nl) {
         if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kIq4Nl[threadIdx.x];
 #if defined(__HIP_PLATFORM_AMD__)

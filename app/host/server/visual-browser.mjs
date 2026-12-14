@@ -146,9 +146,11 @@ function connectWebSocket(wsUrl, timeoutMs = 10_000) {
     req.on('upgrade', (_res, socket) => {
       const listeners = [];
       const closeListeners = [];
+      const MAX_WS_MESSAGE_BYTES = 64 * 1024 * 1024;
       let closed = false;
       let buf = Buffer.alloc(0);
       let frag = [];
+      let fragBytes = 0;
       const emitClose = () => {
         if (closed) return;
         closed = true;
@@ -158,6 +160,7 @@ function connectWebSocket(wsUrl, timeoutMs = 10_000) {
       };
       socket.on('error', () => { try { socket.destroy(); } catch {} });
       socket.on('data', chunk => {
+        if (buf.length + chunk.length > MAX_WS_MESSAGE_BYTES + 16) { socket.destroy(); return; }
         buf = Buffer.concat([buf, chunk]);
         while (buf.length >= 2) {
           const b0 = buf[0], b1 = buf[1];
@@ -200,10 +203,13 @@ function connectWebSocket(wsUrl, timeoutMs = 10_000) {
             continue;
           }
           if (opcode === 0xa) continue;
+          fragBytes += payload.length;
+          if (fragBytes > MAX_WS_MESSAGE_BYTES) { frag = []; fragBytes = 0; socket.destroy(); return; }
           frag.push(payload);
           if (fin) {
             const full = Buffer.concat(frag).toString('utf8');
             frag = [];
+            fragBytes = 0;
             for (const fn of [...listeners]) { try { fn(full); } catch {} }
           }
         }

@@ -10,7 +10,7 @@ __global__ void __launch_bounds__(64) map_ids_kernel(int32_t* ids, const int32_t
 
 __global__ void __launch_bounds__(1024) row_top_prob_kernel(const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ ids,
                                     float* __restrict__ probs) {
-    __shared__ float part[32];
+    __shared__ __align__(16) float part[32];
     const int t = blockIdx.x;
     const int32_t id = ids[t];
     if (id < 0 || id >= n_vocab) {
@@ -26,7 +26,7 @@ __global__ void __launch_bounds__(1024) row_top_prob_kernel(const float* __restr
     for (int i = threadIdx.x; i < n_vocab; i += blockDim.x) s += __expf(l[i] - m);
     s = vk_warp_sum_f32(s);
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = s;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
 #if !defined(STRATA_HIP_GFX906)
     if (threadIdx.x < 32) {
         const int nw = (int) (blockDim.x >> 5);
@@ -127,12 +127,13 @@ __device__ __forceinline__ void arg_take(float ov, int oi, float& bv, int& bi) {
     if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
 }
 
+template<int kMaxOff = 16>
 __device__ __forceinline__ void arg_warp_reduce(float& bv, int& bi) {
-    arg_take(vk_shfl_xor_f32<16>(bv), vk_shfl_xor_i32<16>(bi), bv, bi);
-    arg_take(vk_shfl_xor_f32<8>(bv), vk_shfl_xor_i32<8>(bi), bv, bi);
-    arg_take(vk_shfl_xor_f32<4>(bv), vk_shfl_xor_i32<4>(bi), bv, bi);
-    arg_take(vk_shfl_xor_f32<2>(bv), vk_shfl_xor_i32<2>(bi), bv, bi);
-    arg_take(vk_shfl_xor_f32<1>(bv), vk_shfl_xor_i32<1>(bi), bv, bi);
+    if constexpr (kMaxOff >= 16) arg_take(vk_shfl_xor_f32<16>(bv), vk_shfl_xor_i32<16>(bi), bv, bi);
+    if constexpr (kMaxOff >= 8)  arg_take(vk_shfl_xor_f32<8>(bv),  vk_shfl_xor_i32<8>(bi),  bv, bi);
+    if constexpr (kMaxOff >= 4)  arg_take(vk_shfl_xor_f32<4>(bv),  vk_shfl_xor_i32<4>(bi),  bv, bi);
+    if constexpr (kMaxOff >= 2)  arg_take(vk_shfl_xor_f32<2>(bv),  vk_shfl_xor_i32<2>(bi),  bv, bi);
+    if constexpr (kMaxOff >= 1)  arg_take(vk_shfl_xor_f32<1>(bv),  vk_shfl_xor_i32<1>(bi),  bv, bi);
 }
 
 // a block's (value, index) pick, in thread 0; `none` is the index of no candidate
@@ -142,18 +143,23 @@ __device__ __forceinline__ void arg_block(float& bv, int& bi, int none, int& bad
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
     // Carry a Wave32 any-vote in the sign bit of the local winner.
     // Use the existing LDS exchange/barrier, not a second block reduction.
-    if constexpr (Guard) bi = guarded_head::pack(bi, __any_sync(0xffffffffu, bad) != 0);
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    constexpr unsigned long long kVkWarpMask = 0xffffffffull;
+#else
+    constexpr unsigned int kVkWarpMask = 0xffffffffu;
+#endif
+    if constexpr (Guard) bi = guarded_head::pack(bi, __any_sync(kVkWarpMask, bad) != 0);
     if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (warp == 0) {
         const int nw = (int) (blockDim.x >> 5);
         bv = lane < nw ? sv[lane] : __int_as_float(0xff800000);
         bi = lane < nw ? si[lane] : none;
         if constexpr (Guard) {
-            bad = __any_sync(0xffffffffu, bi < 0);
+            bad = __any_sync(kVkWarpMask, bi < 0);
             bi = guarded_head::unpack(bi);
         }
-        arg_warp_reduce(bv, bi);
+        arg_warp_reduce<kArgThreads <= 256 ? 4 : 16>(bv, bi);
     }
 }
 
@@ -227,8 +233,8 @@ __device__ __forceinline__ void argmax_body(const float* __restrict__ logits, in
     }
     // The publication barrier below also ends the first use of these
     // arrays. Reuse the same exchange in the last CTA's final reduction.
-    __shared__ float sv[32];
-    __shared__ int si[32];
+    __shared__ __align__(16) float sv[32];
+    __shared__ __align__(16) int si[32];
     arg_block<Guard>(bv, bi, n, bad, sv, si);
     __shared__ bool last;
     if (threadIdx.x == 0) {
@@ -388,9 +394,9 @@ __global__ void __launch_bounds__(kDraftHead2Threads)
 draft_head2_pass1_kernel(const float* __restrict__ logits, int n_vocab, int per_block,
                          DraftHead2Row* __restrict__ rows) {
     constexpr int kWarps = kDraftHead2Threads / 32;
-    __shared__ float sm[kWarps];
-    __shared__ int32_t si[kWarps];
-    __shared__ float ss[kWarps];
+    __shared__ __align__(16) float sm[kWarps];
+    __shared__ __align__(16) int32_t si[kWarps];
+    __shared__ __align__(16) float ss[kWarps];
 
     const int row = (int) blockIdx.y;
     const int b = (int) blockIdx.x;
@@ -424,7 +430,7 @@ draft_head2_pass1_kernel(const float* __restrict__ logits, int n_vocab, int per_
         si[warp] = bi;
         ss[warp] = bs;
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
 
     if (warp == 0) {
         if (lane < kWarps) {
@@ -491,14 +497,22 @@ void argmax_rows(const float* logits, int n_rows, int n, void* scratch, int32_t*
 }
 
 #if defined(STRATA_USE_HIP)
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+inline bool is_rdna3_or_gfx12_head_device();
+#endif
 bool try_guarded_argmax_rows(const float* logits, int n_rows, int n, void* scratch,
                              int32_t* out, uint32_t* flags, void* stream) {
     static_assert(kNonfiniteBlocks == guarded_head::stripes);
     static_assert(kArgMaxBlocks >= guarded_head::stripes * guarded_head::max_parts);
     static_assert(kArgThreads >= kArgMaxBlocks);
     const auto layout = guarded_head::plan(n);
-    const char* opt = std::getenv("STRATA_VERIFY_FUSED_GUARD");
-    if (!opt || opt[0] != '1' || opt[1] || !layout.parts || !flags || !out || !scratch || !logits || n_rows <= 0)
+    const int env = env_tristate("STRATA_VERIFY_FUSED_GUARD");
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    const bool enabled = env >= 0 ? (env != 0) : is_rdna3_or_gfx12_head_device();
+#else
+    const bool enabled = env > 0;
+#endif
+    if (!enabled || !layout.parts || !flags || !out || !scratch || !logits || n_rows <= 0)
         return false;
     guarded_argmax_rows_kernel<<<dim3((unsigned) layout.blocks(), (unsigned) n_rows), kArgThreads, 0,
                                  (cudaStream_t) stream>>>(logits, n, layout.span, (ArgRow*) scratch, out, flags);
@@ -706,9 +720,9 @@ lm_head_lora_proj_a_kernel(const float* __restrict__ mixed, const void* __restri
         }
     }
     acc = vk_warp_sum_f32(acc);
-    __shared__ float smem[8];
+    __shared__ __align__(16) float smem[8];
     if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = acc;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
 #if !defined(STRATA_HIP_GFX906)
     if (threadIdx.x < 32) {
         float tot = (threadIdx.x < 8) ? smem[threadIdx.x] : 0.0f;
@@ -728,13 +742,13 @@ template <bool IsF16>
 __global__ void __launch_bounds__(256)
 lm_head_lora_proj_b_kernel(float* __restrict__ logits, const void* __restrict__ b_ptr,
                            const float* __restrict__ z, int rank, int n_vocab, float eff_scale) {
-    extern __shared__ float s_z[];
+    extern __shared__ __align__(16) float s_z[];
     const int t = (int) blockIdx.y;
     const float* zt = z + (size_t) t * (size_t) rank;
     for (int r = (int) threadIdx.x; r < rank; r += 256) {
         s_z[r] = zt[r];
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     const int v = (int) blockIdx.x * 256 + (int) threadIdx.x;
     if (v >= n_vocab) return;
     float acc = 0.0f;

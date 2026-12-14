@@ -332,6 +332,9 @@ private:
         size_ = (uint64_t)st.st_size;
         void* p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
         if (p == MAP_FAILED) throw std::runtime_error("mmap failed");
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        if (size_ >= (2u << 20)) (void)madvise(p, size_, MADV_HUGEPAGE);
+#endif
         base_ = (const uint8_t*)p;
 #endif
         const char* cache_env = std::getenv("STRATA_GGUF_HEADER_CACHE");
@@ -493,6 +496,9 @@ public:
         for (const auto& p : paths) shards_.push_back(std::make_unique<GgufFile>(p));
         validate_split();
         if (shards_.size() == 1) return; // already indexed by GgufFile
+        size_t total_tensors = 0;
+        for (const auto& s : shards_) total_tensors += s->tensors().size();
+        index_.reserve(total_tensors);
         for (size_t i = 0; i < shards_.size(); ++i)
             for (const auto& t : shards_[i]->tensors()) {
                 const auto ins = index_.emplace(t.name, std::make_pair(i, &t));
@@ -565,7 +571,7 @@ private:
     }
 
     std::vector<std::unique_ptr<GgufFile>> shards_;
-    std::map<std::string, std::pair<size_t, const TensorInfo*>> index_;
+    std::unordered_map<std::string, std::pair<size_t, const TensorInfo*>> index_;
 };
 
 /// The family of the model whose metadata shard is `g` (Unknown when it has no or another architecture).

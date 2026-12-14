@@ -182,9 +182,11 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         for (int64_t i = 0; i < pages; ++i) ident[(size_t) i] = (int32_t) i;
         if (hipMalloc((void**) &m.ident_table, ident.size() * 4) != hipSuccess ||
             hipMemcpyAsync(m.ident_table, ident.data(), ident.size() * 4, hipMemcpyHostToDevice, m.cs) != hipSuccess ||
-            hipStreamSynchronize(m.cs) != hipSuccess)
+            hipStreamSynchronize(m.cs) != hipSuccess) {
+            if (m.ident_table) { (void) hipFree(m.ident_table); m.ident_table = nullptr; }
+            (void) hipGetLastError();
             ok = false;
-        else
+        } else
             m.owned.push_back(m.ident_table);
     }
     if (!ok) { err = "prefill: host buffers or events for a chunk of " + std::to_string(chunk) + " tokens"; return false; }
@@ -199,8 +201,12 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         if (env_cfg::kv_prefetch()) {
             if ((!m.kv_copy && hipStreamCreateWithFlags(&m.kv_copy, hipStreamNonBlocking) != hipSuccess) ||
                 (!m.kv_released && hipEventCreateWithFlags(&m.kv_released, hipEventDisableTiming) != hipSuccess) ||
-                (!m.kv_ready && hipEventCreateWithFlags(&m.kv_ready, hipEventDisableTiming) != hipSuccess))
+                (!m.kv_ready && hipEventCreateWithFlags(&m.kv_ready, hipEventDisableTiming) != hipSuccess)) {
+                if (m.kv_ready) { (void) hipEventDestroy(m.kv_ready); m.kv_ready = nullptr; }
+                if (m.kv_released) { (void) hipEventDestroy(m.kv_released); m.kv_released = nullptr; }
+                if (m.kv_copy) { (void) hipStreamDestroy(m.kv_copy); m.kv_copy = nullptr; }
                 (void) hipGetLastError();
+            }
         }
     }
 #endif

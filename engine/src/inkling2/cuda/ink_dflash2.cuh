@@ -16,6 +16,8 @@
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -40,7 +42,14 @@ struct InkDFlash2 {
     float theta = 10000.0f;
     int mask_id = 200056;
     bool host_codebooks = false;
-    double conf_pow = std::getenv("STRATA_INK_DFLASH2_CONF_POW") ? std::atof(std::getenv("STRATA_INK_DFLASH2_CONF_POW")) : 1.0;   // < 1 trusts the selector more
+    double conf_pow = []() {
+        const char* ev = std::getenv("STRATA_INK_DFLASH2_CONF_POW");
+        if (!ev || !*ev) return 1.0;
+        errno = 0;
+        char* end = nullptr;
+        const double v = std::strtod(ev, &end);
+        return (end != ev && errno != ERANGE && std::isfinite(v)) ? v : 1.0;
+    }();   // < 1 trusts the selector more
     bool w4 = false;   // 4-bit block weights (tight-VRAM cards; STRATA_INK_DFLASH2_W4=0|1)
     bool f32 = false;  // NV-OLDER: a card below sm_80: the BF16 matrices are held as FP32 and multiplied with cuBLAS FP32 (see df2_f32_path), the head screen is a dp4a kernel
     bool screen_cublas = false;   // the head screen runs through the cuBLAS INT8 GEMM (sm_80+; STRATA_INK_DFLASH2_SCREEN=cublas|kernel decides)

@@ -157,10 +157,10 @@ template <int MASK>
 __device__ __forceinline__ float iq_shfl_xor_f32(float v) {
 #if STRATA_IQ_DPP_W32
     const int iv = __float_as_int(v);
-    if constexpr (MASK == 1)  return __int_as_float(__builtin_amdgcn_update_dpp(0, iv, 0x161, 0xf, 0xf, false));
-    if constexpr (MASK == 2)  return __int_as_float(__builtin_amdgcn_update_dpp(0, iv, 0x162, 0xf, 0xf, false));
-    if constexpr (MASK == 4)  return __int_as_float(__builtin_amdgcn_update_dpp(0, iv, 0x164, 0xf, 0xf, false));
-    if constexpr (MASK == 8)  return __int_as_float(__builtin_amdgcn_update_dpp(0, iv, 0x168, 0xf, 0xf, false));
+    if constexpr (MASK == 1)  return __int_as_float(__builtin_amdgcn_update_dpp(iv, iv, 0x161, 0xf, 0xf, false));
+    if constexpr (MASK == 2)  return __int_as_float(__builtin_amdgcn_update_dpp(iv, iv, 0x162, 0xf, 0xf, false));
+    if constexpr (MASK == 4)  return __int_as_float(__builtin_amdgcn_update_dpp(iv, iv, 0x164, 0xf, 0xf, false));
+    if constexpr (MASK == 8)  return __int_as_float(__builtin_amdgcn_update_dpp(iv, iv, 0x168, 0xf, 0xf, false));
     if constexpr (MASK == 16) return __int_as_float(__builtin_amdgcn_permlanex16(iv, iv, 0x76543210u, 0xfedcba98u, false, false));
     return __shfl_xor_sync(0xffffffffu, v, MASK);
 #else
@@ -170,11 +170,11 @@ __device__ __forceinline__ float iq_shfl_xor_f32(float v) {
 
 __device__ __forceinline__ float iq_wmax32(float v) {
 #if STRATA_IQ_DPP_W32
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x161, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x162, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x164, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x168, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false)));
     return v;
 #else
 #pragma unroll
@@ -185,10 +185,10 @@ __device__ __forceinline__ float iq_wmax32(float v) {
 
 __device__ __forceinline__ int iq_wsum32_i32(int v) {
 #if STRATA_IQ_DPP_W32
-    v += __builtin_amdgcn_update_dpp(0, v, 0x161, 0xf, 0xf, false);
-    v += __builtin_amdgcn_update_dpp(0, v, 0x162, 0xf, 0xf, false);
-    v += __builtin_amdgcn_update_dpp(0, v, 0x164, 0xf, 0xf, false);
-    v += __builtin_amdgcn_update_dpp(0, v, 0x168, 0xf, 0xf, false);
+    v += __builtin_amdgcn_update_dpp(0, v, 0x161, 0xf, 0xf, true);
+    v += __builtin_amdgcn_update_dpp(0, v, 0x162, 0xf, 0xf, true);
+    v += __builtin_amdgcn_update_dpp(0, v, 0x164, 0xf, 0xf, true);
+    v += __builtin_amdgcn_update_dpp(0, v, 0x168, 0xf, 0xf, true);
     v += __builtin_amdgcn_permlanex16(0, v, 0x76543210u, 0xfedcba98u, false, false);
     return v;
 #else

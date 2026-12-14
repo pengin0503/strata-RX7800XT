@@ -134,8 +134,8 @@ __global__ void __launch_bounds__(THREADS) persist_kernel(PArgs f) {
     using A = typename std::conditional<DP, double, float>::type;
     __shared__ __align__(16) float xs[T][SL];
     __shared__ __align__(16) float lo[T][LR];
-    __shared__ float s_rs[T][HC];
-    __shared__ float g[T][HC][UPC];
+    __shared__ __align__(16) float s_rs[T][HC];
+    __shared__ __align__(16) float g[T][HC][UPC];
     const int tid = threadIdx.x, lane = tid & 31, b = blockIdx.x;
     const FusedGrArgs& a0 = f.a[0];
     // (A) block b: columns [128 b, 128 b + 128) of D (one stream): R' * w_norm into LDS, the slice's sum of squares, and

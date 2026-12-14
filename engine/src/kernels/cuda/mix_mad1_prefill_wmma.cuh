@@ -159,7 +159,7 @@ mix_lm_head_lora_stage1_f16_kernel(
     }
     // Wave32 DPP reduction
     sum = wave32_sum_dpp(sum);
-    __shared__ float s_wave[8];
+    __shared__ __align__(16) float s_wave[8];
     const int wid = tid >> 5;
     const int lane = tid & 31;
     if (lane == 0) s_wave[wid] = sum;
@@ -180,7 +180,7 @@ mix_lm_head_lora_stage2_f16_kernel(
     int V,
     int R,
     float eff_scale) {
-    __shared__ float s_z[320];
+    __shared__ __align__(16) float s_z[320];
     const int tid = static_cast<int>(threadIdx.x);
     const int tr = T_CONST * R;
     for (int i = tid; i < tr; i += 256) {
@@ -347,7 +347,7 @@ mix_bf16_gemm_n4_kernel(
     s1 = wave32_sum_dpp(s1);
     s2 = wave32_sum_dpp(s2);
     s3 = wave32_sum_dpp(s3);
-    __shared__ float sw[4][8];
+    __shared__ __align__(16) float sw[4][8];
     if (lane == 0) {
         sw[0][wid] = s0;
         sw[1][wid] = s1;
@@ -391,7 +391,7 @@ mix_bf16_gemm_small_n_kernel(
         sum = fmaf(bf16_to_f32(w_row[i]), x_row[i], sum);
     }
     sum = wave32_sum_dpp(sum);
-    __shared__ float s_w[8];
+    __shared__ __align__(16) float s_w[8];
     const int wid = tid >> 5;
     const int lane = tid & 31;
     if (lane == 0) s_w[wid] = sum;
@@ -787,10 +787,10 @@ mix_router_topk_sg_kernel(
     defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
     vmax = fmaxf(vmax, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(vmax), __float_as_int(vmax), 0x76543210u, 0xfedcba98u, false, false)));
-    vmax = fmaxf(vmax, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(vmax), 0x168, 0xF, 0xF, false)));
-    vmax = fmaxf(vmax, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(vmax), 0x164, 0xF, 0xF, false)));
-    vmax = fmaxf(vmax, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(vmax), 0x162, 0xF, 0xF, false)));
-    vmax = fmaxf(vmax, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(vmax), 0x161, 0xF, 0xF, false)));
+    vmax = fmaxf(vmax, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(vmax), __float_as_int(vmax), 0x168, 0xF, 0xF, false)));
+    vmax = fmaxf(vmax, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(vmax), __float_as_int(vmax), 0x164, 0xF, 0xF, false)));
+    vmax = fmaxf(vmax, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(vmax), __float_as_int(vmax), 0x162, 0xF, 0xF, false)));
+    vmax = fmaxf(vmax, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(vmax), __float_as_int(vmax), 0x161, 0xF, 0xF, false)));
 #elif defined(__HIP_PLATFORM_AMD__)
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -842,8 +842,8 @@ mix_router_topk_sg_kernel(
             if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
         }
 #define STRATA_MIX_DPP_ARGMAX(CTRL) do { \
-            const float ov = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(mv), (CTRL), 0xF, 0xF, false)); \
-            const int oi = __builtin_amdgcn_mov_dpp(mi, (CTRL), 0xF, 0xF, false); \
+            const float ov = __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(mv), __float_as_int(mv), (CTRL), 0xF, 0xF, false)); \
+            const int oi = __builtin_amdgcn_update_dpp(mi, mi, (CTRL), 0xF, 0xF, false); \
             if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; } \
         } while (0)
         STRATA_MIX_DPP_ARGMAX(0x168);
@@ -999,7 +999,7 @@ mix_moe_lora_down_r2_add_f16_kernel(
     int n_ff,
     int D,
     float scale) {
-    __shared__ float s_z[2];
+    __shared__ __align__(16) float s_z[2];
     const int slot = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int e = top_ids[slot];

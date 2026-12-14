@@ -346,6 +346,8 @@
         std::memcpy(h_win_ids_pinned, win_ids, static_cast<size_t>(N) * sizeof(int32_t));
         check_hip(hipMemcpyAsync(d_win_ids, h_win_ids_pinned, static_cast<size_t>(N) * sizeof(int32_t), hipMemcpyHostToDevice, stream), "verify win_ids H2D");
         const DecodeStepEnvSnapshot step_env = DecodeStepEnvSnapshot::capture();
+        const auto spec_prob_cfg = strata::mix::SpecProbConfig::from_env();
+        (void) spec_prob_cfg;
         if (use_graph) {
             run_or_capture_bucketed_graph(/*mode_tag=*/1, N, pos + N, step_env,
                                           verify_warmed[N], verify_graph_exec[N], verify_graph_sig[N],

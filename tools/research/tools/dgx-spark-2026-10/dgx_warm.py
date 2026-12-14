@@ -13,6 +13,7 @@ import random
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -77,7 +78,7 @@ def main():
                 with urllib.request.urlopen(f"http://127.0.0.1:{a.port}/v1/models", timeout=5) as r:
                     if r.status == 200:
                         break
-            except Exception:
+            except (urllib.error.URLError, OSError):
                 pass
             time.sleep(3)
         print(f"{a.tag}: ready in {time.time() - t0:.0f} s", flush=True)

@@ -63,7 +63,7 @@ __device__ __forceinline__ float gr_shfl_xor(float v) {
     if constexpr (O == 16) {
         return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
     } else {
-        return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xF, 0xF, false));
+        return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 | O, 0xF, 0xF, false));
     }
 #elif defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
     return __shfl_xor(v, O, 32);
@@ -180,11 +180,17 @@ constexpr bool kDownDynXn = (size_t) D * 4 + 512 > 48 * 1024;
 __device__ __forceinline__ void gr_norm_stream_block(
         const FusedGrArgs& a, float* xn, float (&part)[WARPS][HC], float (&s_rs)[HC],
         int t, int lane, int warp, bool write_rs) {
+    const float gw_lane = (a.apply && lane < HC) ? 2.0f * sigmoidf_(a.inj_prev[lane] / (float) HC) : 0.0f;
     float gw[HC];
 #pragma unroll
-    for (int c = 0; c < HC; ++c) gw[c] = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
+    for (int c = 0; c < HC; ++c) gw[c] = gr_shfl_idx(gw_lane, c);
     float ss[HC] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int i = t * 4; i < D; i += THREADS * 4) {
+    constexpr int kIters = (D + THREADS * 4 - 1) / (THREADS * 4);
+    float4 reg[kIters];
+#pragma unroll
+    for (int it = 0; it < kIters; ++it) {
+        const int i = t * 4 + it * (THREADS * 4);
+        if (i >= D) break;
         const int c = i / N, d = i - c * N;
         float4 r = *reinterpret_cast<const float4*>(a.R + i);
         if (a.apply) {
@@ -196,7 +202,7 @@ __device__ __forceinline__ void gr_norm_stream_block(
         float sq = r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
 #pragma unroll
         for (int cc = 0; cc < HC; ++cc) if (cc == c) ss[cc] += sq;
-        *reinterpret_cast<float4*>(xn + i) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
+        reg[it] = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
     }
 #pragma unroll
     for (int c = 0; c < HC; ++c) {
@@ -211,11 +217,13 @@ __device__ __forceinline__ void gr_norm_stream_block(
         if (write_rs) a.rs[t] = s_rs[t];
     }
     gr_lds_barrier();
-    for (int i = t * 4; i < D; i += THREADS * 4) {
+#pragma unroll
+    for (int it = 0; it < kIters; ++it) {
+        const int i = t * 4 + it * (THREADS * 4);
+        if (i >= D) break;
         const float sr = s_rs[i / N];
-        float4 v = *reinterpret_cast<const float4*>(xn + i);
-        v.x *= sr; v.y *= sr; v.z *= sr; v.w *= sr;
-        *reinterpret_cast<float4*>(xn + i) = v;
+        *reinterpret_cast<float4*>(xn + i) =
+            make_float4(reg[it].x * sr, reg[it].y * sr, reg[it].z * sr, reg[it].w * sr);
     }
 }
 
@@ -224,8 +232,8 @@ __global__ void __launch_bounds__(THREADS, 1) gr_down_kernel(FusedGrArgs a) {
     __shared__ __align__(16) float xn_static[kDownDynXn ? 1 : D];
     extern __shared__ __align__(16) float xn_dyn[];
     float* const xn = kDownDynXn ? xn_dyn : xn_static;
-    __shared__ float part[WARPS][HC];
-    __shared__ float s_rs[HC];
+    __shared__ __align__(16) float part[WARPS][HC];
+    __shared__ __align__(16) float s_rs[HC];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     // 1. R' * w_norm into shared memory, and the per-stream sums of squares of R'.
     gr_norm_stream_block(a, xn, part, s_rs, t, lane, warp, blockIdx.x == 0);
@@ -253,10 +261,16 @@ __global__ void __launch_bounds__(THREADS, 1) gr_down_kernel(FusedGrArgs a) {
 template <bool Q8 = false>
 __global__ void __launch_bounds__(THREADS, 4) gr_up_kernel(FusedGrArgs a) {
     __shared__ __align__(16) float lo[LR];
-    __shared__ float g[HC][UP_COLS];
+    __shared__ __align__(16) float g[HC][UP_COLS + 1];
+    __shared__ __align__(16) float s_rs[HC];
+    __shared__ __align__(16) float s_gw[HC];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int d0 = blockIdx.x * UP_COLS;
-    for (int k = t; k < LR; k += THREADS) lo[k] = a.lo[k];
+    if (t < LR / 4) *reinterpret_cast<float4*>(lo + 4 * t) = *reinterpret_cast<const float4*>(a.lo + 4 * t);
+    if (t < HC) {
+        s_rs[t] = a.rs[t];
+        s_gw[t] = a.apply ? 2.0f * sigmoidf_(a.inj_prev[t] / (float) HC) : 0.0f;
+    }
     gr_lds_barrier();
     // 128 rows (4 streams x 32 columns), 16 per warp: 320 bf16 = 40 chunks of 8.
     for (int r = warp; r < HC * UP_COLS; r += WARPS) {
@@ -266,21 +280,22 @@ __global__ void __launch_bounds__(THREADS, 4) gr_up_kernel(FusedGrArgs a) {
         if (lane < LR / 8 - 32)
             acc += dotw<Q8>(q8, ldw<Q8>(a.w_up, a.s_up, (size_t) i * LR + (size_t) (32 + lane) * 8), lo + (32 + lane) * 8);
         acc = warp_sum(acc);
-        if (lane == 0) {
-            float rv = a.R[i];
-            if (a.apply) {
-                rv = fmaf(a.bo_prev[d0 + dd], 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC), rv);
-                a.R_out[i] = rv;                       // this block owns column d0+dd of every stream
-            }
-            const float x = rv * a.w_norm[i] * a.rs[c];
-            g[c][dd] = x * sigmoidf_(acc);
-        }
+        if (lane == 0) g[c][dd] = sigmoidf_(acc);
     }
     gr_lds_barrier();
     if (t < UP_COLS) {
+        const float bo = a.apply ? __ldg(a.bo_prev + d0 + t) : 0.0f;
         float s = 0.0f;
 #pragma unroll
-        for (int c = 0; c < HC; ++c) s += g[c][t];
+        for (int c = 0; c < HC; ++c) {
+            const int i = c * N + d0 + t;
+            float rv = __ldg(a.R + i);
+            if (a.apply) {
+                rv = fmaf(bo, s_gw[c], rv);
+                a.R_out[i] = rv;                       // this block owns column d0+t of every stream
+            }
+            s = __fadd_rn(s, __fmul_rn(rv * __ldg(a.w_norm + i) * s_rs[c], g[c][t]));
+        }
         a.mixed[d0 + t] = s / (float) HC;
     }
 }
@@ -330,8 +345,8 @@ __device__ __forceinline__ void gr_q8_tail_n(const GrMulti& m, int d0) {
 __device__ __forceinline__ void gr_q8_tail(const GrMulti& m, int d0) { gr_q8_tail_n<2>(m, d0); }
 // Step 1 of `gr_down_kernel`, one block per token, same threads and reduction order: rs[t] and xn[t] to global.
 __global__ void __launch_bounds__(THREADS, 4) gr_norm_multi_kernel(GrMulti m) {
-    __shared__ float part[WARPS][HC];
-    __shared__ float s_rs[HC];
+    __shared__ __align__(16) float part[WARPS][HC];
+    __shared__ __align__(16) float s_rs[HC];
     const FusedGrArgs& a = m.a[blockIdx.x];
     float* xn = m.xn + (size_t) blockIdx.x * D;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -464,7 +479,7 @@ __device__ __forceinline__ void gr_up_eval_row(
 template <int MAX_T = kFusedGrMaxT, bool EXACT_T = false, bool Q8 = false>
 __global__ void __launch_bounds__(THREADS, MAX_T <= 4 ? 4 : 2) gr_up_multi_kernel(GrMulti m) {
     __shared__ __align__(16) float lo[MAX_T][LR];
-    __shared__ float g[MAX_T][HC][UPM_COLS + 1];   // +1 stride avoids 2-way LDS bank conflict across tokens
+    __shared__ __align__(16) float g[MAX_T][HC][UPM_COLS + 1];   // +1 stride avoids 2-way LDS bank conflict across tokens
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int T = EXACT_T ? MAX_T : m.T;
     const int d0 = blockIdx.x * UPM_COLS;
@@ -525,7 +540,7 @@ bool gr_up_wide_on() {
 template <int MAX_T = kFusedGrMaxT, bool EXACT_T = false>
 __global__ void __launch_bounds__(THREADS, MAX_T <= 4 ? 4 : 2) gr_up_wide_kernel(GrMulti m) {
     __shared__ __align__(16) float lo[MAX_T][LR];
-    __shared__ float g[MAX_T][HC][UPW_COLS];
+    __shared__ __align__(16) float g[MAX_T][HC][UPW_COLS];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int T = EXACT_T ? MAX_T : m.T;
     const int d0 = blockIdx.x * UPW_COLS;
@@ -565,7 +580,7 @@ gr_up75_kernel(GrMulti m) {
     constexpr bool HAS_TAIL = (LR == 320);        // LR == 256 (Qwen4-35B-A3B) has 32 uint4 chunks -> zero tail
     static_assert(RPW == 8 && UPM_COLS == 2 * WARPS && HC == 4 && (LR == 256 || LR == 320), "geometry");
     __shared__ __align__(16) float lo[MAX_T][LR];
-    __shared__ float g[MAX_T][HC][UPM_COLS + 1];   // +1 stride avoids 2-way LDS bank conflict across tokens
+    __shared__ __align__(16) float g[MAX_T][HC][UPM_COLS + 1];   // +1 stride avoids 2-way LDS bank conflict across tokens
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int T = EXACT_T ? MAX_T : m.T;
     const int d0 = blockIdx.x * UPM_COLS;
@@ -659,11 +674,11 @@ __global__ void __launch_bounds__(Q32_THREADS, MAX_T <= 4 ? 2 : 1) gr_up_q32_ker
     __shared__ __align__(16) float lo[MAX_T][LR];
 #if defined(__HIP_PLATFORM_AMD__)
     // +1 dword padding eliminates 32-way LDS bank conflicts on RDNA3 Wave32 (gcd(33, 32) == 1)
-    __shared__ float g[MAX_T][HC][Q32_COLS + 1];
+    __shared__ __align__(16) float g[MAX_T][HC][Q32_COLS + 1];
 #else
-    __shared__ float g[MAX_T][HC][Q32_COLS];
+    __shared__ __align__(16) float g[MAX_T][HC][Q32_COLS];
 #endif
-    __shared__ float mixed_s[MAX_T][Q32_COLS];
+    __shared__ __align__(16) float mixed_s[MAX_T][Q32_COLS];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int T = EXACT_T ? MAX_T : m.T;
     const int d0 = blockIdx.x * Q32_COLS;
@@ -717,7 +732,6 @@ __device__ __forceinline__ uint4 ldg_v4(const uint4* p) {
     return v;
 #endif
 }
-constexpr int TQ3 = N / 8 / 32;                    // uint4 weight chunks per lane in one stream's slice (10)
 
 // PF (BW-DENSE, bitwise the PF = 0 kernel): bit 0 issues the staging's loads (R, bo, w_norm of every token) before using any
 // of them; bit 1 loads the warp's weight row into registers first. R2V == 1, S == 1 only.
@@ -728,7 +742,7 @@ template <int S, int MAX_T = kFusedGrMaxT, bool EXACT_T = false, int R2V = 1, in
 __global__ void __launch_bounds__(THREADS, 2) gr_down_v3_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
     extern __shared__ __align__(16) float xs[];    // [T][N / S]
     constexpr int R2 = R2V;                        // down rows per warp (R2V > 1: fewer blocks, each stages its stream slice once for R2V x the rows; the same dots)
-    __shared__ float red[WARPS][MAX_T];
+    __shared__ __align__(16) float red[WARPS][MAX_T];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int T = EXACT_T ? MAX_T : m.T;
     // S = 2: each stream's 2560 columns in two halves (blockIdx.y = stream * S + half): twice the blocks
@@ -936,8 +950,8 @@ template <int S, int MAX_T = kFusedGrMaxT, bool EXACT_T = false, int PF = 0>
 __global__ void __launch_bounds__(THREADS, MAX_T <= 4 ? 4 : 2) gr_up_v3_kernel(GrMulti m, const float* __restrict__ part,
                                                            const float* __restrict__ ssg) {
     __shared__ __align__(16) float lo[MAX_T][LR];
-    __shared__ float rsS[MAX_T][HC];
-    __shared__ float g[MAX_T][HC][UPM_COLS + 1];   // +1 stride avoids 2-way LDS bank conflict across tokens
+    __shared__ __align__(16) float rsS[MAX_T][HC];
+    __shared__ __align__(16) float g[MAX_T][HC][UPM_COLS + 1];   // +1 stride avoids 2-way LDS bank conflict across tokens
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int T = EXACT_T ? MAX_T : m.T;
     const int d0 = blockIdx.x * UPM_COLS;

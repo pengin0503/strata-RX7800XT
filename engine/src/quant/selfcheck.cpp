@@ -79,11 +79,14 @@ void make_weights_into(Type t, int n, Rng& r, std::vector<uint8_t>& row) {
             case Type::IQ1_S: blk<block_iq1_s>(row, i)->d = kH1; break;
             case Type::IQ4_XS: blk<block_iq4_xs>(row, i)->d = kH1; break;
             case Type::IQ1_M: {   // the fp16 scale is spread over the top nibbles of the four 16-bit scale words: 0x3C00 = nibbles 0, 0, C, 3
-                uint16_t* sc = reinterpret_cast<uint16_t*>(blk<block_iq1_m>(row, i)->scales);
+                uint16_t sc[4];
+                block_iq1_m* b = blk<block_iq1_m>(row, i);
+                std::memcpy(sc, b->scales, sizeof(sc));
                 sc[0] = (uint16_t) ((sc[0] & 0x0FFF) | 0x0000);
                 sc[1] = (uint16_t) ((sc[1] & 0x0FFF) | 0x0000);
                 sc[2] = (uint16_t) ((sc[2] & 0x0FFF) | 0xC000);
                 sc[3] = (uint16_t) ((sc[3] & 0x0FFF) | 0x3000);
+                std::memcpy(b->scales, sc, sizeof(sc));
                 break;
             }
             default: break;

@@ -85,7 +85,6 @@ void dispatch_large_f32(const void* weights, const float* x, void* scratch_q8_1,
 template <typename Traits, typename SingleLaunchFn>
 void dispatch_large_tail(const void* weights, const void* x_q8_1, float* y,
                          int n_in, int n_out, int ncols, void* stream, SingleLaunchFn&& launch_single) {
-    STRATA_WAVE_MMVQ(Traits)
     if (ncols > 1) {
         launch_multi<Traits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
@@ -100,7 +99,6 @@ void dispatch_large_tail(const void* weights, const void* x_q8_1, float* y,
 void native_mmvq_set_multi_exact(bool exact) { g_multi_exact = exact; }
 bool native_mmvq_multi_exact() { return g_multi_exact; }
 void native_mmvq_set_b6_rows(int mode) { g_b6_rows = mode; }
-int native_mmvq_b6_rows() { return b6_rows_mode(); }
 
 std::size_t native_q8_1_bytes(int n_in, int ncols) {
     validate_shape(n_in, ncols);
@@ -244,7 +242,6 @@ bool q2_0_warp_rows_on() {
 void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
     validate_mmvq_args(n_in, n_out, ncols, 64, weights, x_q8_1, y, stream);
-    STRATA_WAVE_MMVQ(Q20Traits)
 #if !defined(__HIPCC__)
     // one column always (bitwise the single-column kernel); two to four only where the exact layout is the one in use
     if (ncols <= 4 && (ncols == 1 || g_multi_exact) && q2_0_warp_rows_on()) {
@@ -316,11 +313,6 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
         });
 }
 
-void native_iq4_xs_f32(const void* weights, const float* x, void* scratch_q8_1,
-                      float* y, int n_in, int n_out, int ncols, void* stream) {
-    dispatch_large_f32<256, native_iq4_xs_mmvq>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
-}
-
 void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
     validate_mmvq_args(n_in, n_out, ncols, 256, weights, x_q8_1, y, stream);
@@ -333,11 +325,6 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
             else
                 native_q4_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
         });
-}
-
-void native_q4_k_f32(const void* weights, const float* x, void* scratch_q8_1,
-                     float* y, int n_in, int n_out, int ncols, void* stream) {
-    dispatch_large_f32<256, native_q4_k_mmvq>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
 void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
@@ -355,11 +342,6 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
         });
 }
 
-void native_q6_k_f32(const void* weights, const float* x, void* scratch_q8_1,
-                     float* y, int n_in, int n_out, int ncols, void* stream) {
-    dispatch_large_f32<256, native_q6_k_mmvq>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
-}
-
 #if defined(__HIPCC__)
 #include "mtp_q4_packed.cuh"
 #endif
@@ -369,19 +351,9 @@ void native_q4_0_mmvq(const void* weights, const void* x_q8_1, float* y,
     small_mmvq<Q40Block, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
-void native_q4_0_f32(const void* weights, const float* x, void* scratch_q8_1,
-                      float* y, int n_in, int n_out, int ncols, void* stream) {
-    small_f32<Q40Block, 4>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
-}
-
 void native_q5_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
     small_mmvq<Q50Block, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
-}
-
-void native_q5_0_f32(const void* weights, const float* x, void* scratch_q8_1,
-                      float* y, int n_in, int n_out, int ncols, void* stream) {
-    small_f32<Q50Block, 4>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
 template<int NCOLS>
@@ -447,8 +419,9 @@ __global__ void q8_wave32_kernel(const Q80Block* __restrict__ w, const Q81Block*
                 const int kbx = 8 * vw + (lane >> 2) + 32 * it;
                 if (kbx < BPR && row0 + i < n_out) {
                     const Q80Block* b = w + std::size_t(row0 + i) * BPR + kbx;
-                    v[i][vw][it][0] = load_int_b2(b->qs, kqs);
-                    v[i][vw][it][1] = load_int_b2(b->qs, kqs + 1);
+                    const uint64_t v64 = load_u64_b2(b->qs, kqs);
+                    v[i][vw][it][0] = static_cast<int>(static_cast<uint32_t>(v64));
+                    v[i][vw][it][1] = static_cast<int>(static_cast<uint32_t>(v64 >> 32));
                     d[i][vw][it] = __half2float(b->d);
                 }
             }
@@ -466,9 +439,9 @@ __global__ void q8_wave32_kernel(const Q80Block* __restrict__ w, const Q81Block*
                     const int kbx = 8 * vw + (lane >> 2) + 32 * it;
                     if (kbx < BPR) {
                         const Q81Block* xb = x + std::size_t(j) * BPR + kbx;
-                        const int* xq = reinterpret_cast<const int*>(xb->qs) + kqs;
-                        int sumi = mmvq_dp4a(v[i][vw][it][0], xq[0], 0);
-                        sumi = mmvq_dp4a(v[i][vw][it][1], xq[1], sumi);
+                        const uint64_t u64 = load_u64_b2(xb->qs, kqs);
+                        int sumi = mmvq_dp4a(v[i][vw][it][0], static_cast<int>(static_cast<uint32_t>(u64)), 0);
+                        sumi = mmvq_dp4a(v[i][vw][it][1], static_cast<int>(static_cast<uint32_t>(u64 >> 32)), sumi);
                         const float d1 = __low2float(xb->ds);
                         t = fmaf(d[i][vw][it] * d1, float(sumi), t);
                     }
@@ -533,23 +506,9 @@ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
-void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
-                      float* y, int n_in, int n_out, int ncols, void* stream) {
-    if (!q8_packed_registry().empty() && q8_packed_registry().count(weights)) {
-        dispatch_large_f32<32, native_q8_0_mmvq>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
-        return;
-    }
-    small_f32<Q80Block, 8>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
-}
-
 void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
     small_mmvq<IQ4NLBlock, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
-}
-
-void native_iq4_nl_f32(const void* weights, const float* x, void* scratch_q8_1,
-                      float* y, int n_in, int n_out, int ncols, void* stream) {
-    small_f32<IQ4NLBlock, 4>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
 bool native_mmvq_supported(int ggml_type) noexcept {

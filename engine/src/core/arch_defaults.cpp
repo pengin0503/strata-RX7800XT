@@ -1,5 +1,6 @@
 // src/core/arch_defaults.cpp - see include/strata/core/arch_defaults.hpp.
 #include "strata/core/arch_defaults.hpp"
+#include "strata/core/rx7800xt_waste_cut.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/amd_community.hpp"
 #include "strata/core/gfx11_extra.hpp"
@@ -99,45 +100,6 @@ void warn_if_gfx1101_vram_cap_exceeds(std::uint64_t safe_cap_mib, const char* ca
     }
 }
 
-/// PR #19 Lane 07: RX 7800 XT (gfx1101) Windows 11 + ROCm 10.2 WDDM safety guardrails.
-///   - Keeps HIP Graphs strictly OFF by default (STRATA_HIP_GRAPH=0) to prevent 0xC0000374 heap corruption.
-///   - Warns loudly if GPU_MAX_HW_QUEUES is unexpectedly set on Windows 11 (must remain UNSET on WDDM).
-///   - Reports 14848 MiB (14.50 GiB) safe HIP cap awareness and warns if STRATA_VRAM_CAP_MIB exceeds it.
-void apply_gfx1101_win11_wddm_guard(const char* gcn_arch, bool integrated, bool windows) {
-    if (!windows || integrated || !strata::kernels::gfx_arch_is_discrete_rdna3(gcn_arch)) {
-        return;
-    }
-    const bool is_gfx1101 = strata::kernels::gfx_arch_is(gcn_arch, "gfx1101");
-
-    // 1. Diagnostic guard if GPU_MAX_HW_QUEUES is unexpectedly set on Windows 11.
-    if (const char* hwq = std::getenv("GPU_MAX_HW_QUEUES"); hwq != nullptr && hwq[0] != '\0') {
-        std::fprintf(stderr,
-                     "strata: WARNING: GPU_MAX_HW_QUEUES=%s is set on Windows 11 (%s); "
-                     "ROCm 10.2 WDDM requires GPU_MAX_HW_QUEUES UNSET to avoid queue starvation/hangs\n",
-                     hwq, gcn_arch ? gcn_arch : "gfx11");
-    }
-
-    // 2. Windows ROCm 10 HIP Graphs strictly OFF by default (prevents 0xC0000374 heap corruption).
-    const char* hg = std::getenv("STRATA_HIP_GRAPH");
-    if (hg == nullptr || hg[0] == '\0') {
-        set_default({"STRATA_HIP_GRAPH", "0"});
-    } else if (std::strcmp(hg, "1") == 0) {
-        std::fprintf(stderr,
-                     "strata: WARNING: STRATA_HIP_GRAPH=1 is set on Windows 11 (%s); "
-                     "Windows ROCm 10 HIP Graphs can trigger 0xC0000374 heap corruption (recommended: STRATA_HIP_GRAPH=0)\n",
-                     gcn_arch ? gcn_arch : "gfx11");
-    }
-
-    // 3. gfx1101 (RX 7800 XT 16 GB) Safe HIP Cap (14848 MiB = 14.50 GiB) awareness.
-    if (is_gfx1101) {
-        warn_if_gfx1101_vram_cap_exceeds(kGfx1101Win11SafeHipCapMiB, "Win11 safe HIP cap (14.50 GiB)", "WDDM eviction");
-        std::fprintf(stderr,
-                     "strata: gfx1101 (RX 7800 XT, Win11 WDDM guard): STRATA_HIP_GRAPH=0 (ROCm 10 heap-corruption guard), "
-                     "safe HIP VRAM cap %llu MiB (14.50 GiB, 1536 MiB WDDM headroom)\n",
-                     (unsigned long long) kGfx1101Win11SafeHipCapMiB);
-    }
-}
-
 bool linux_display_active() noexcept {
     return env_is_nonempty("DISPLAY") || env_is_nonempty("WAYLAND_DISPLAY");
 }
@@ -146,7 +108,11 @@ std::uint64_t gfx1101_linux_safe_hip_cap_mib() noexcept {
     return linux_display_active() ? kGfx1101LinuxDisplaySafeHipCapMiB : kGfx1101LinuxHeadlessSafeHipCapMiB;
 }
 
-/// RX 7800 XT (gfx1101) Linux ROCm 10.2 KFD + 0 B SSD write invariant guard (diagnostic-only; never mutates env).
+/// RX 7800 XT (gfx1101) Linux ROCm 10.2 KFD runtime defaults + safety guard:
+///   - Applies ROCm 10.2 async SDMA / MALL / VRAM residency defaults (15872 MiB headless, 15360 MiB display)
+///     when STRATA_GFX11_DEFAULTS!=0 and not STRATA_DEFAULTS=026, without overwriting user env vars.
+///   - NEVER sets GPU_MAX_HW_QUEUES (1 serializes async SDMA/compute streams; 6 triggers queue contention).
+///   - Warns on unsafe GPU_MAX_HW_QUEUES=1/6, HSA_ENABLE_SDMA=0, STRATA_VRAM_CAP_MIB > safe cap, or STRATA_DRIVE_TEMP.
 void apply_gfx1101_linux_rocm_guard(const char* gcn_arch, bool integrated, bool windows) {
     if (windows || integrated || !strata::kernels::gfx_arch_is(gcn_arch, "gfx1101")) {
         return;
@@ -164,6 +130,28 @@ void apply_gfx1101_linux_rocm_guard(const char* gcn_arch, bool integrated, bool 
                      "keep STRATA_DRIVE_TEMP unset to uphold the 0 B SSD write invariant\n",
                      dt);
     }
+    if (const char* hwq = std::getenv("GPU_MAX_HW_QUEUES");
+        hwq != nullptr && (std::strcmp(hwq, "1") == 0 || std::strcmp(hwq, "6") == 0)) {
+        std::fprintf(stderr,
+                     "strata: WARNING: GPU_MAX_HW_QUEUES=%s is set on RX 7800 XT (gfx1101) Linux ROCm 10.2; "
+                     "keep GPU_MAX_HW_QUEUES unset (1 serializes async SDMA/compute streams; 6 risks queue contention)\n",
+                     hwq);
+    }
+    if (env_is_zero("HSA_ENABLE_SDMA")) {
+        std::fprintf(stderr,
+                     "strata: WARNING: HSA_ENABLE_SDMA=0 is set on RX 7800 XT (gfx1101) Linux ROCm 10.2; "
+                     "disabling SDMA forces H2D expert transfers onto compute shaders and hurts PCIe 4.0 x16 DMA overlap\n");
+    }
+    if (env_is_zero("STRATA_GFX11_DEFAULTS") || strata::qwen_defaults_026()) {
+        return;
+    }
+    // Maximize async SDMA / 64 MiB MALL / GDDR6 VRAM residency on Ubuntu 24.04.5 + ROCm 10.2 (user overrides win).
+    // GPU_MAX_HW_QUEUES is intentionally NEVER set here.
+    set_default_cstr("STRATA_VRAM_CAP_MIB", display_active ? "15360" : "15872");
+    set_default_cstr("HSA_ENABLE_SDMA", "1");
+    set_default_cstr("HSA_ENABLE_SDMA_GPU_POLL", "1");
+    set_default_cstr("GPU_STREAMOPS_CP_WAIT", "1");
+    set_default_cstr("HIP_FORCE_DEV_KERNARG", "1");
 }
 
 /// Opt-in SOTA profile expansion (Pack 23 Lane 8):
@@ -563,17 +551,16 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
     std::vector<std::string> set = apply_env_table(arch_default_env(gcn_arch));
     {   // discrete RDNA3 (gfx1100 / gfx1101 / gfx1102, gfx11_extra.hpp); kept apart from the returned list like gfx12_extra.hpp
         if (!integrated) {
-            // Apply Windows 11 WDDM / Linux ROCm safety invariants before discrete RDNA3 defaults:
-            // enforces STRATA_HIP_GRAPH=0 (ROCm 10 heap-corruption guard), warns if GPU_MAX_HW_QUEUES is set,
-            // and logs safe HIP VRAM cap awareness for gfx1101.
-            apply_gfx1101_win11_wddm_guard(gcn_arch, integrated, kWinHost);
+            // Apply Linux ROCm 10.2 gfx1101 runtime defaults (async SDMA, MALL kernarg, 15872 MiB headless cap)
+            // and safety warnings (GPU_MAX_HW_QUEUES=1/6, HSA_ENABLE_SDMA=0, STRATA_DRIVE_TEMP, VRAM cap).
             apply_gfx1101_linux_rocm_guard(gcn_arch, integrated, kWinHost);
+            (void) apply_rx7800xt_waste_cut_env(gcn_arch);
 
             std::vector<std::string> ex11;
             ex11.reserve(32);
             for (const auto& kv : gfx11_discrete_exact_env(gcn_arch, kWinHost)) {
-                // Hard Win11 WDDM rule: never auto-set GPU_MAX_HW_QUEUES on Windows 11.
-                if (kWinHost && kv.first == "GPU_MAX_HW_QUEUES") continue;
+                // Hard RDNA3 rule: never auto-set GPU_MAX_HW_QUEUES (1 serializes async SDMA/streams; 6 risks contention).
+                if (kv.first == "GPU_MAX_HW_QUEUES") continue;
                 if (std::getenv(kv.first.c_str()) != nullptr) continue;
                 set_default(kv);
                 ex11.push_back(kv.first);

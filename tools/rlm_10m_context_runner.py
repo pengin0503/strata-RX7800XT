@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List
@@ -44,6 +45,8 @@ def call_chat(endpoint: str, model: str, system: str, user: str) -> str:
         "max_tokens": 1024,
         "chat_template_kwargs": {"enable_thinking": False},
     }
+    if urllib.parse.urlparse(endpoint).scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported endpoint URL scheme: {endpoint!r}")
     req = urllib.request.Request(
         endpoint,
         data=json.dumps(payload).encode("utf-8"),

@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 pub const MAX_HEADER_BYTES: u64 = 64 * 1024 * 1024;
@@ -63,12 +63,14 @@ impl PreflightReport {
             }
         }
         fn map_json(m: &BTreeMap<String, u64>) -> String {
-            let mut out = String::from("{");
+            use std::fmt::Write as _;
+            let mut out = String::with_capacity(m.len().saturating_mul(16).saturating_add(2));
+            out.push('{');
             for (i, (k, v)) in m.iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
-                out.push_str(&format!("{}:{}", json_escape(k), v));
+                let _ = write!(out, "{}:{}", json_escape(k), v);
             }
             out.push('}');
             out
@@ -92,6 +94,7 @@ impl PreflightReport {
 }
 
 pub fn json_escape(s: &str) -> String {
+    use std::fmt::Write as _;
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
@@ -101,7 +104,9 @@ pub fn json_escape(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
@@ -154,6 +159,7 @@ fn ggml_type_geometry(type_id: u32) -> Option<(&'static str, u64, u64)> {
         39 => Some(("MXFP4", 32, 17)),
         40 => Some(("NVFP4", 64, 36)),
         42 => Some(("Q2_0", 64, 18)),
+        43 => Some(("F8_E4M3", 1, 1)),
         143 => Some(("PTQ1_0", 128, 28)),
         144 => Some(("TQ2_T", 128, 34)),
         145 => Some(("TQK6", 128, 26)),
@@ -197,6 +203,7 @@ impl<R: Read + Seek> BoundedReader<R> {
             match self.stream.read(&mut buf[read..]) {
                 Ok(0) => return Err(PreflightError::new("GGUF metadata is truncated")),
                 Ok(n) => read += n,
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(_) => return Err(PreflightError::new("GGUF metadata could not be read")),
             }
         }
@@ -214,6 +221,7 @@ impl<R: Read + Seek> BoundedReader<R> {
                 match self.stream.read(&mut scratch[..chunk]) {
                     Ok(0) => return Err(PreflightError::new("GGUF metadata is truncated")),
                     Ok(n) => left -= n,
+                    Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
                     Err(_) => return Err(PreflightError::new("GGUF metadata could not be read")),
                 }
             }
@@ -242,21 +250,49 @@ impl<R: Read + Seek> BoundedReader<R> {
     }
 
     fn string(&mut self, capture: bool) -> Result<Option<String>, PreflightError> {
+        self.string_bounded(capture, MAX_STRING_BYTES, "GGUF metadata string is too large to inspect")
+    }
+
+    fn string_bounded(
+        &mut self,
+        capture: bool,
+        max_bytes: u64,
+        too_large_msg: &'static str,
+    ) -> Result<Option<String>, PreflightError> {
         let size = self.u64()?;
-        if size > MAX_STRING_BYTES {
-            return Err(PreflightError::new(
-                "GGUF metadata string is too large to inspect",
-            ));
+        if size > max_bytes {
+            return Err(PreflightError::new(too_large_msg));
         }
         if !capture {
             self.skip(size)?;
             return Ok(None);
         }
-        let mut buf = vec![0u8; size as usize];
+        self.check_avail(size)?;
+        let len = usize::try_from(size).map_err(|_| PreflightError::new(too_large_msg))?;
+        let mut buf = vec![0u8; len];
         self.take_exact(&mut buf)?;
         let s = String::from_utf8(buf)
             .map_err(|_| PreflightError::new("GGUF metadata has invalid UTF-8"))?;
         Ok(Some(s))
+    }
+
+    fn read_str_into<'a>(
+        &mut self,
+        buf: &'a mut Vec<u8>,
+        max_bytes: u64,
+        too_large_msg: &'static str,
+    ) -> Result<&'a str, PreflightError> {
+        let size = self.u64()?;
+        if size > max_bytes {
+            return Err(PreflightError::new(too_large_msg));
+        }
+        self.check_avail(size)?;
+        let len = usize::try_from(size).map_err(|_| PreflightError::new(too_large_msg))?;
+        buf.clear();
+        buf.resize(len, 0);
+        self.take_exact(buf)?;
+        std::str::from_utf8(buf)
+            .map_err(|_| PreflightError::new("GGUF metadata has invalid UTF-8"))
     }
 
     fn skip_or_capture_value(
@@ -376,18 +412,13 @@ pub fn inspect_metadata(path: &Path) -> Result<PreflightReport, PreflightError> 
     let mut alignment: Option<u64> = None;
     let mut bad_alignment = false;
 
+    let mut name_buf: Vec<u8> = Vec::with_capacity(256);
+
     for _ in 0..keys {
-        let key = reader
-            .string(true)?
-            .ok_or_else(|| PreflightError::new("GGUF metadata key is invalid or too long"))?;
-        if key.len() > 256 {
-            return Err(PreflightError::new(
-                "GGUF metadata key is invalid or too long",
-            ));
-        }
+        let key = reader.read_str_into(&mut name_buf, 256, "GGUF metadata key is invalid or too long")?;
         let value_type = reader.u32()?;
         let is_capture_str = matches!(
-            key.as_str(),
+            key,
             "general.architecture" | "tokenizer.ggml.model" | "clip.projector_type"
         );
         if is_capture_str && value_type != 8 {
@@ -397,7 +428,7 @@ pub fn inspect_metadata(path: &Path) -> Result<PreflightReport, PreflightError> 
         }
         let is_alignment = key == "general.alignment";
         let val = reader.skip_or_capture_value(value_type, is_capture_str, is_alignment)?;
-        match key.as_str() {
+        match key {
             "general.architecture" => {
                 if let MetaValue::String(s) = val {
                     architecture = s;
@@ -414,14 +445,10 @@ pub fn inspect_metadata(path: &Path) -> Result<PreflightReport, PreflightError> 
                 }
             }
             "tokenizer.ggml.tokens" => {
-                if let MetaValue::Array(elem_t, count) = val {
-                    tokenizer_tokens_present = elem_t == 8 && count > 0;
-                }
+                tokenizer_tokens_present = matches!(val, MetaValue::Array(8, count) if count > 0);
             }
             "tokenizer.ggml.merges" => {
-                if let MetaValue::Array(elem_t, count) = val {
-                    tokenizer_merges_present = elem_t == 8 && count > 0;
-                }
+                tokenizer_merges_present = matches!(val, MetaValue::Array(8, count) if count > 0);
             }
             "general.alignment" => match val {
                 MetaValue::Uint(v) => {
@@ -447,17 +474,16 @@ pub fn inspect_metadata(path: &Path) -> Result<PreflightReport, PreflightError> 
     let mut tensor_types: BTreeMap<String, u64> = BTreeMap::new();
     let mut expert_tensor_types: BTreeMap<String, u64> = BTreeMap::new();
     let mut required_payload_bytes: u64 = 0;
-    let mut extents: Vec<(u64, u64)> = Vec::with_capacity(tensors as usize);
+    let mut extents: Vec<(u64, u64)> = Vec::with_capacity((tensors as usize).min(1024));
 
     for _ in 0..tensors {
-        let name = reader
-            .string(true)?
-            .ok_or_else(|| PreflightError::new("GGUF tensor name is invalid or too long"))?;
-        if name.is_empty() || name.len() > 256 {
+        let name = reader.read_str_into(&mut name_buf, 256, "GGUF tensor name is invalid or too long")?;
+        if name.is_empty() {
             return Err(PreflightError::new(
                 "GGUF tensor name is invalid or too long",
             ));
         }
+        let is_expert = name.contains("_exps") || name.contains(".experts.");
         let dimensions = reader.u32()?;
         if !(1..=8).contains(&dimensions) {
             return Err(PreflightError::new(
@@ -492,9 +518,17 @@ pub fn inspect_metadata(path: &Path) -> Result<PreflightReport, PreflightError> 
             .ok_or_else(|| PreflightError::new("GGUF tensor shape is invalid"))?;
         required_payload_bytes = required_payload_bytes.max(needed);
         extents.push((offset, needed));
-        *tensor_types.entry(type_name.to_string()).or_insert(0) += 1;
-        if name.contains("_exps") || name.contains(".experts.") {
-            *expert_tensor_types.entry(type_name.to_string()).or_insert(0) += 1;
+        if let Some(count) = tensor_types.get_mut(type_name) {
+            *count += 1;
+        } else {
+            tensor_types.insert(type_name.to_string(), 1);
+        }
+        if is_expert {
+            if let Some(count) = expert_tensor_types.get_mut(type_name) {
+                *count += 1;
+            } else {
+                expert_tensor_types.insert(type_name.to_string(), 1);
+            }
         }
     }
 
@@ -520,7 +554,7 @@ pub fn inspect_metadata(path: &Path) -> Result<PreflightReport, PreflightError> 
         ));
     }
     if tensors == 1 {
-        let end = data_start + required_payload_bytes;
+        let end = data_start.saturating_add(required_payload_bytes);
         if file_size.saturating_sub(end) >= 64 {
             return Err(PreflightError::new(
                 "single-tensor GGUF shard has unexplained trailing bytes",
@@ -642,5 +676,34 @@ mod tests {
             err.message,
             "single-tensor GGUF shard has unexplained trailing bytes"
         );
+    }
+
+    #[test]
+    fn supports_fp8_mxfp4_q2_0_and_iq4_xs_geometries() {
+        let p = temp_path("fp8_mxfp4");
+        // F8_E4M3 (43): 16 elems = 16 B at off 0
+        // MXFP4 (39): 32 elems = 17 B at off 32
+        // Q2_0 (42): 64 elems = 18 B at off 64
+        // IQ4_XS (23): 256 elems = 136 B at off 96 -> needed 232 B
+        let data = build_gguf(
+            &[
+                ("blk.0.attn_q.weight", &[16], 43, 0),
+                ("blk.0.ffn_gate_exps.weight", &[32], 39, 32),
+                ("blk.0.ffn_up_exps.weight", &[64], 42, 64),
+                ("blk.0.ffn_down.weight", &[256], 23, 96),
+            ],
+            Some("qwen3next"),
+            232,
+        );
+        File::create(&p).unwrap().write_all(&data).unwrap();
+        let rep = inspect_metadata(&p).unwrap();
+        let _ = fs::remove_file(&p);
+        assert_eq!(rep.tensor_types.get("F8_E4M3"), Some(&1));
+        assert_eq!(rep.tensor_types.get("MXFP4"), Some(&1));
+        assert_eq!(rep.tensor_types.get("Q2_0"), Some(&1));
+        assert_eq!(rep.tensor_types.get("IQ4_XS"), Some(&1));
+        assert_eq!(rep.expert_tensor_types.get("MXFP4"), Some(&1));
+        assert_eq!(rep.expert_tensor_types.get("Q2_0"), Some(&1));
+        assert_eq!(rep.payload_bytes_required, 232);
     }
 }

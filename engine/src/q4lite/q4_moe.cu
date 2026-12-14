@@ -86,17 +86,21 @@ __global__ void __launch_bounds__(128, 4) k_debug_dot(int code, const uint8_t* _
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- host side: the E8P table per device
 std::mutex g_mu;
-const uint32_t* g_e8p_dev[64] = {};
+std::atomic<const uint32_t*> g_e8p_dev[64] = {};
+
+const uint32_t* e8p_dev_for(int dev) {
+    const uint32_t* p = g_e8p_dev[dev & 63].load(std::memory_order_acquire);
+    if (!p) {
+        moe_init(dev);
+        p = g_e8p_dev[dev & 63].load(std::memory_order_acquire);
+    }
+    return p;
+}
 
 const uint32_t* e8p_dev() {
     int dev = 0;
     cudaGetDevice(&dev);
-    const uint32_t* p = g_e8p_dev[dev & 63];
-    if (!p) {
-        moe_init(dev);
-        p = g_e8p_dev[dev & 63];
-    }
-    return p;
+    return e8p_dev_for(dev);
 }
 
 }  // namespace
@@ -105,12 +109,12 @@ bool moe_set_e8p_table(const uint8_t* host_2048) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
     std::lock_guard<std::mutex> lk(g_mu);
-    uint32_t* p = const_cast<uint32_t*>(g_e8p_dev[dev & 63]);
+    uint32_t* p = const_cast<uint32_t*>(g_e8p_dev[dev & 63].load(std::memory_order_acquire));
     if (!p) {
         void* q = nullptr;
         if (cudaMalloc(&q, 2048) != cudaSuccess) return false;
         p = static_cast<uint32_t*>(q);
-        g_e8p_dev[dev & 63] = p;
+        g_e8p_dev[dev & 63].store(p, std::memory_order_release);
     }
     return cudaMemcpy(p, host_2048, 2048, cudaMemcpyHostToDevice) == cudaSuccess;
 }
@@ -126,7 +130,7 @@ bool moe_init(int device) {
     cudaGetDevice(&dev);
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        ok = g_e8p_dev[dev & 63] != nullptr;
+        ok = g_e8p_dev[dev & 63].load(std::memory_order_acquire) != nullptr;
     }
     if (!ok) ok = moe_set_e8p_table(tab);
     if (device >= 0 && device != cur) cudaSetDevice(cur);
@@ -170,7 +174,7 @@ void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const i
 bool moe_experts_fused_ok(int top_k, int D, int I) { return top_k == 8 && I >= 128 && I <= 1024 && (D & 255) == 0 && (I & 255) == 0; }
 
 void moe_experts_fused(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int top_k, int D, int I, const float* act_in, float lim, bool post_silu, float* gu, float* ye, int* ctr,
-                       const uint8_t* const* slab_ptrs, cudaStream_t s) {
+                       const uint8_t* const* slab_ptrs, cudaStream_t s, int fused_blk_mult) {
     static std::atomic<int> sms[64];
     int dev = 0;
     cudaGetDevice(&dev);
@@ -182,9 +186,9 @@ void moe_experts_fused(const uint8_t* sec4, const ExpertDesc* desc, int layer_ba
     n = std::max(1, n);
     const int nw = I / 128, per_unit = nw * kFRB;
     const int units = top_k * ((2 * I + per_unit - 1) / per_unit) + top_k * ((D + per_unit - 1) / per_unit);
-    const int mult = std::max(1, env_int("Q4_FUSED_BLK", 4));
+    const int mult = fused_blk_mult > 0 ? fused_blk_mult : std::max(1, env_int("Q4_FUSED_BLK", 4));
     const int blocks = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(units, static_cast<int64_t>(mult) * n)));
-    k_fused<<<blocks, nw * 32, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, act_in, lim, post_silu ? 1 : 0, gu, ye, ctr, slab_ptrs, e8p_dev());
+    k_fused<<<blocks, nw * 32, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, act_in, lim, post_silu ? 1 : 0, gu, ye, ctr, slab_ptrs, e8p_dev_for(dev));
 }
 
 bool grouped_alloc(GroupWork& w, int max_pairs, int n_exp) {
@@ -377,8 +381,21 @@ __global__ void __launch_bounds__(256, 4) k_swiglu_mul(const float* __restrict__
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) out[i] = q4_swiglu(g[i], u[i], 0.0f, 0);
 }
+__global__ void __launch_bounds__(256, 4) k_swiglu_mul_f4(const float4* __restrict__ g, const float4* __restrict__ u, float4* __restrict__ out, size_t n4) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const float4 ga = g[i], ua = u[i];
+    out[i] = make_float4(q4_swiglu(ga.x, ua.x, 0.0f, 0), q4_swiglu(ga.y, ua.y, 0.0f, 0), q4_swiglu(ga.z, ua.z, 0.0f, 0), q4_swiglu(ga.w, ua.w, 0.0f, 0));
+}
 }  // namespace
-void swiglu_mul(const float* g, const float* u, float* out, size_t n, cudaStream_t s) { k_swiglu_mul<<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(g, u, out, n); }
+void swiglu_mul(const float* g, const float* u, float* out, size_t n, cudaStream_t s) {
+    if ((n & 3u) == 0 && ((reinterpret_cast<uintptr_t>(g) | reinterpret_cast<uintptr_t>(u) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0) {
+        const size_t n4 = n >> 2;
+        k_swiglu_mul_f4<<<static_cast<unsigned>((n4 + 255) / 256), 256, 0, s>>>(reinterpret_cast<const float4*>(g), reinterpret_cast<const float4*>(u), reinterpret_cast<float4*>(out), n4);
+        return;
+    }
+    k_swiglu_mul<<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(g, u, out, n);
+}
 
 int g_dense_tc_min_n = 0;
 int g_dense_tc_mode = 0;
@@ -395,6 +412,33 @@ __global__ void __launch_bounds__(256, 4) k_sum_z(const float* __restrict__ part
 #pragma unroll 4
     for (int z = 1; z < nz; ++z) a += part[z * zstride + i];
     out[t * out_stride + r] = a;
+}
+
+__global__ void __launch_bounds__(256, 4) k_sum_z_f4(const float4* __restrict__ part, int nz, size_t zstride4, int N, int rows4, float4* __restrict__ out, int out_stride4) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<size_t>(N) * rows4) return;
+    const size_t t = i / rows4, r = i - t * rows4;
+    float4 a = part[i];
+#pragma unroll 4
+    for (int z = 1; z < nz; ++z) {
+        const float4 p = part[z * zstride4 + i];
+        a.x += p.x;
+        a.y += p.y;
+        a.z += p.z;
+        a.w += p.w;
+    }
+    out[t * out_stride4 + r] = a;
+}
+
+void launch_sum_z(const float* part, int nz, size_t zstride, int N, int rows, float* out, int out_stride, cudaStream_t s) {
+    if ((rows & 3) == 0 && (out_stride & 3) == 0 && (zstride & 3u) == 0 &&
+        ((reinterpret_cast<uintptr_t>(part) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0) {
+        const int rows4 = rows >> 2;
+        const size_t total4 = static_cast<size_t>(N) * rows4;
+        k_sum_z_f4<<<static_cast<unsigned>((total4 + 255) / 256), 256, 0, s>>>(reinterpret_cast<const float4*>(part), nz, zstride >> 2, N, rows4, reinterpret_cast<float4*>(out), out_stride >> 2);
+        return;
+    }
+    k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(N) * rows + 255) / 256), 256, 0, s>>>(part, nz, zstride, N, rows, out, out_stride);
 }
 
 bool ensure_split_k_part(float*& part, size_t& part_cap, int nz, int N, int rows, float*& dst, int& stride, size_t& zstride) {
@@ -555,7 +599,7 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     case 6: dense_mode<6>(mode, tn, W, rows, K, N, ws->g, dst, stride, zstride, nz, s); break;
     default: dense_mode<8>(mode, tn, W, rows, K, N, ws->g, dst, stride, zstride, nz, s); break;
     }
-    if (nz > 1) k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(N) * rows + 255) / 256), 256, 0, s>>>(ws->part, nz, zstride, N, rows, out, out_stride);
+    if (nz > 1) launch_sum_z(ws->part, nz, zstride, N, rows, out, out_stride, s);
     return true;
 }
 
@@ -654,7 +698,7 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
         if (!ensure_split_k_part(ws->part, ws->part_cap, z, N, rows, dst_d, stride_d, zstride_d)) return false;
         if (i8 >= 2) dir_nq<2>(nq, q, e, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
         else dir_nq<1>(nq, q, e, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
-        if (z > 1) k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(N) * rows + 255) / 256), 256, 0, s>>>(ws->part, z, zstride_d, N, rows, out, out_stride);
+        if (z > 1) launch_sum_z(ws->part, z, zstride_d, N, rows, out, out_stride, s);
         return true;
     }
     const int rb = (rows + kTcM - 1) / kTcM, nsb = K >> 8;
@@ -686,7 +730,7 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     case 6: dense8_ns<6>(i8, tn, W, rows, K, N, ws->g, dst, stride, zstride, nz, s); break;
     default: dense8_ns<8>(i8, tn, W, rows, K, N, ws->g, dst, stride, zstride, nz, s); break;
     }
-    if (nz > 1) k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(N) * rows + 255) / 256), 256, 0, s>>>(ws->part, nz, zstride, N, rows, out, out_stride);
+    if (nz > 1) launch_sum_z(ws->part, nz, zstride, N, rows, out, out_stride, s);
     return true;
 }
 void dense_release() {

@@ -757,8 +757,8 @@ __global__ void __launch_bounds__(256, 2) s26_gu_l_kernel(const unsigned long lo
                                                        const int32_t* __restrict__ ent_tok,
                                                        const block_q8_1* __restrict__ xq, NativeExpertLayout L,
                                                        float* __restrict__ gate, float* __restrict__ up) {
-    __shared__ uint32_t s_grid[LT ? 512 : 1];
-    __shared__ block_q8_1 s_x[LX ? GRP_NC * S26_XMAX : 1];
+    __shared__ __align__(16) uint32_t s_grid[LT ? 512 : 1];
+    __shared__ __align__(16) block_q8_1 s_x[LX ? GRP_NC * S26_XMAX : 1];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     if constexpr (LT)
@@ -853,7 +853,7 @@ __global__ void __launch_bounds__(256, 2) s26_down_l_kernel(const unsigned long 
                                                          const int32_t* __restrict__ ent_dst,
                                                          const block_q8_1* __restrict__ hq, NativeExpertLayout L,
                                                          float* __restrict__ out) {
-    __shared__ block_q8_1 s_h[LX ? GRP_NC * S26_HMAX : 1];
+    __shared__ __align__(16) block_q8_1 s_h[LX ? GRP_NC * S26_HMAX : 1];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;

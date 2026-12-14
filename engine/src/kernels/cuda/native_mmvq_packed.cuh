@@ -25,8 +25,6 @@ void launch_check() {
     }
 }
 
-// Empty on gfx1101 (Wave32); preserved for native_mmvq.cu call sites.
-#define STRATA_WAVE_MMVQ(...)
 
 template<typename Weight, int Qi>
 void small_mmvq(const void* weights, const void* x_q8_1, float* y,
@@ -50,23 +48,15 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_small_mmvq_kernel<Weight, Qi, true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
-        native_small_mmvq_kernel<Weight, Qi, false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+        const bool use_nt = std::is_same_v<Weight, Q80Block> && dev_class() == 4 &&
+                            mmvq_nt_weights_enabled(std::size_t(n_out) * std::size_t(n_in / 32) * sizeof(Weight));
+        if (use_nt) {
+            native_small_mmvq_kernel<Weight, Qi, false, true><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+        } else {
+            native_small_mmvq_kernel<Weight, Qi, false, false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+        }
     }
     launch_check();
-}
-
-template<typename Weight, int Qi>
-void small_f32(const void* weights, const float* x, void* scratch_q8_1,
-               float* y, int n_in, int n_out, int ncols, void* stream) {
-    validate_shape(n_in, ncols, 32);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
-    validate_pointer(weights);
-    validate_pointer(x);
-    validate_pointer(scratch_q8_1);
-    validate_pointer(y);
-    validate_stream(stream);
-    native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
-    small_mmvq<Weight, Qi>(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
 // STRATA_Q8_SM60=1 (opt-in, written for Pascal GP100): every Q8_0 dense matrix and the head get the packed planes
@@ -97,12 +87,12 @@ bool q8_inplace_on() {
     return yes;
 #endif
 }
+#if !defined(__HIPCC__)
 int q8_inplace_min_out() {
     const char* e = std::getenv("STRATA_Q8_INPLACE_MIN_OUT");
     const int n = (e && !mmvq_env_disabled(e)) ? std::atoi(e) : 0;
     return n >= 1 ? n : 640;
 }
-#if !defined(__HIPCC__)
 #include "q8_sm60.cuh"
 #endif
 
@@ -126,7 +116,7 @@ __global__ void native_q8_0_packed_kernel(const int8_t* __restrict__ qs, const h
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int nb = n_in / 32;
     const int kqs = 2 * (tid % 4);
-    __shared__ float partial[2][WARPS - 1][NCOLS][WARP];
+    __shared__ __align__(16) float partial[2][WARPS - 1][NCOLS][WARP];
     int buf = 0;
     for (int row = int(blockIdx.x); row < n_out; row += row_step, buf ^= 1) {
         float tmp[NCOLS] = {};
@@ -146,10 +136,9 @@ __global__ void native_q8_0_packed_kernel(const int8_t* __restrict__ qs, const h
 #pragma unroll
             for (int j = 0; j < NCOLS; ++j) {
                 const Q81Block* xb = x + std::size_t(j) * nb + kbx;
-                const int* u = reinterpret_cast<const int*>(xb->qs);
-                int sumi = 0;
-                sumi = mmvq_dp4a(v0, u[kqs], sumi);
-                sumi = mmvq_dp4a(v1, u[kqs + 1], sumi);
+                const uint64_t u64 = load_u64_b2(xb->qs, kqs);
+                int sumi = mmvq_dp4a(v0, static_cast<int>(static_cast<uint32_t>(u64)), 0);
+                sumi = mmvq_dp4a(v1, static_cast<int>(static_cast<uint32_t>(u64 >> 32)), sumi);
                 const float d1 = __low2float(xb->ds);
                 tmp[j] += d0 * d1 * float(sumi);
             }
@@ -304,7 +293,7 @@ __global__ void native_q6_k_packed_kernel(const int* __restrict__ ql, const int*
     const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
     const int vh_shift = 2 * ((iqs % 16) / 8);
     const int qh_word = 8 * (iqs / 16) + iqs % 8;
-    __shared__ float partial[2][WARPS - 1][NCOLS][WARP];
+    __shared__ __align__(16) float partial[2][WARPS - 1][NCOLS][WARP];
     int buf = 0;
     for (int row = int(blockIdx.x); row < n_out; row += row_step, buf ^= 1) {
         float tmp[NCOLS] = {};

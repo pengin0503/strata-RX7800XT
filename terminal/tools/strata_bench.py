@@ -1070,7 +1070,8 @@ def compare_table(old: dict, new: dict) -> str:
         if x is None and y is None:
             continue
         ch = (f"{(y - x) / x * 100:+.1f}%"
-              if isinstance(x, (int, float)) and isinstance(y, (int, float))
+              if isinstance(x, (int, float)) and not isinstance(x, bool)
+              and isinstance(y, (int, float)) and not isinstance(y, bool)
               and math.isfinite(x) and math.isfinite(y) and x != 0 else "")
         rows.append(f"{k:32s} {('-' if x is None else format(x, '.2f')):>12s} {('-' if y is None else format(y, '.2f')):>12s} {ch:>9s}")
     ho, hn = old["machine"], new["machine"]

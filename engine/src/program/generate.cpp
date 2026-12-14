@@ -5737,10 +5737,14 @@ int main(int argc, char** argv) {
         // page is read anyway (default 100, 0 = off), STRATA_SSD_KEEPALIVE_WINDOW = seconds after the last row
         // request that this goes on (default 60; then the SSD may sleep until the next request).
         {
-            const char* ka = std::getenv("STRATA_SSD_KEEPALIVE");
-            const char* kw = std::getenv("STRATA_SSD_KEEPALIVE_WINDOW");
-            pio.keepalive_ms = ka != nullptr && *ka ? std::clamp(std::atof(ka), 0.0, 10000.0) : 100.0;
-            pio.keepalive_window_s = kw != nullptr && *kw ? std::clamp(std::atof(kw), 1.0, 86400.0) : 60.0;
+            auto parse_clamped = [](const char* s, double lo, double hi, double fallback) -> double {
+                if (s == nullptr || s[0] == '\0') return fallback;
+                char* end = nullptr;
+                const double val = std::strtod(s, &end);
+                return (end != s && std::isfinite(val)) ? std::clamp(val, lo, hi) : fallback;
+            };
+            pio.keepalive_ms = parse_clamped(std::getenv("STRATA_SSD_KEEPALIVE"), 0.0, 10000.0, 100.0);
+            pio.keepalive_window_s = parse_clamped(std::getenv("STRATA_SSD_KEEPALIVE_WINDOW"), 1.0, 86400.0, 60.0);
             if (pio.mode != strata::kernels::PleIo::Direct || !pio.io_thread) pio.keepalive_ms = 0;
         }
         if (!ple_table.open(o.ple_gguf, err, pio)) {
@@ -7347,7 +7351,8 @@ int main(int argc, char** argv) {
     // one while the draft layer is at least --spec-min-p sure of it, as the solo path extends its windows
     int pm_drafts = 0;
     if (piped_mtp) {
-        pm_drafts = std::clamp(std::atoi(std::getenv("STRATA_PIPED_MTP")), 1,
+        const char* mp = std::getenv("STRATA_PIPED_MTP");
+        pm_drafts = std::clamp(mp != nullptr ? std::atoi(mp) : 1, 1,
                                std::max(1, std::min(o.spec - 1, (int) strata::kernels::kVerifyNarrowT - 1)));
     }
     // STRATA_PIPED_LOOKUP (opt-in, #5864, off until the two-card measurement: =1 with STRATA_PIPED_MTP and the prompt
@@ -7900,8 +7905,7 @@ int main(int argc, char** argv) {
         if (!df2_solo) return (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab);
         int64_t bytes = (int64_t) std::min(o.spec, (int) strata::kernels::kVerifyNarrowT) * n_vocab * (int64_t) sizeof(float);
         if (FILE* f = std::fopen(df2_vocab_path().c_str(), "rb")) {
-            std::fseek(f, 0, SEEK_END);
-            const long size = std::ftell(f);
+            const long size = (std::fseek(f, 0, SEEK_END) == 0) ? std::ftell(f) : -1L;
             std::fclose(f);
             if (size >= 4 && size % 4 == 0) bytes += (int64_t) (size / 4) * (int64_t) native_head.row_bytes() + (int64_t) size;
         }
@@ -8702,9 +8706,12 @@ int main(int argc, char** argv) {
         if (!wddm_discrete && !o.vram_reserve_given && !o.vision && spill_discrete_gpu()) {
             size_t fb_lv = 0, tb_lv = 0;
             if (cudaMemGetInfo(&fb_lv, &tb_lv) == cudaSuccess) {
-                const int lv_res = strata::core::low_vram_auto_reserve_mib(true, o.vram_reserve_given, o.vram_reserve_mib, (uint64_t) tb_lv);
+                int lv_res = strata::core::low_vram_auto_reserve_mib(true, o.vram_reserve_given, o.vram_reserve_mib, (uint64_t) tb_lv);
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+                if (lv_res > (int) kVramSafeMib) lv_res = (int) kVramSafeMib;
+#endif
                 if (lv_res < o.vram_reserve_mib) {
-                    std::fprintf(stderr, "strata generate: low-VRAM card (%.1f GiB): automatic reserve %d MiB (was %d MiB) to expand the expert cache (--vram-reserve-mib N sets it)\n",
+                    std::fprintf(stderr, "strata generate: discrete Linux card (%.1f GiB): automatic reserve %d MiB (was %d MiB) to expand the expert cache (--vram-reserve-mib N sets it)\n",
                                  (double) tb_lv / 1073741824.0, lv_res, o.vram_reserve_mib);
                     o.vram_reserve_mib = lv_res;
                 }
@@ -11936,8 +11943,16 @@ int main(int argc, char** argv) {
         {
             const char* v = std::getenv("STRATA_RAM_ADAPT2");
             ram_adapt2.on = v != nullptr && std::atoi(v) != 0;
-            if (const char* w = std::getenv("STRATA_RAM_ADAPT_PROMPT_W")) ram_adapt2.prompt_w = (float) std::max(0.0, std::atof(w));
-            if (const char* w = std::getenv("STRATA_RAM_ADAPT_CACHED_W")) ram_adapt2.cached_w = (float) std::clamp(std::atof(w), 0.0, 1.0);
+            if (const char* w = std::getenv("STRATA_RAM_ADAPT_PROMPT_W")) {
+                char* end = nullptr;
+                const double val = std::strtod(w, &end);
+                if (end != w && std::isfinite(val)) ram_adapt2.prompt_w = (float) std::max(0.0, val);
+            }
+            if (const char* w = std::getenv("STRATA_RAM_ADAPT_CACHED_W")) {
+                char* end = nullptr;
+                const double val = std::strtod(w, &end);
+                if (end != w && std::isfinite(val)) ram_adapt2.cached_w = (float) std::clamp(val, 0.0, 1.0);
+            }
             if (const char* w = std::getenv("STRATA_RAM_ADAPT_PER_LAYER")) ram_adapt2.per_layer = std::max(1, std::atoi(w));
             if (const char* w = std::getenv("STRATA_RAM_ADAPT_SKIP_TOP")) ram_adapt2.skip_top = std::max(0, std::atoi(w));
         }
@@ -12833,9 +12848,12 @@ int main(int argc, char** argv) {
         vh.d_res = thits.d_res;
         // STRATA_ROUTE_RESIDENT_MTP=1 (EXPERIMENTAL, with STRATA_ROUTE_RESIDENT=<margin>; changes the output): the MTP
         // draft's router gets the same residency bias, with the last layer's residency row as its table (single GPU)
-        if (use_mtp && stages.empty() && thits.d_res != nullptr && std::getenv("STRATA_ROUTE_RESIDENT") != nullptr &&
+        if (const char* rr_env = std::getenv("STRATA_ROUTE_RESIDENT");
+            use_mtp && stages.empty() && thits.d_res != nullptr && rr_env != nullptr &&
             env_atoi_ne0("STRATA_ROUTE_RESIDENT_MTP")) {
-            const float margin = (float) std::atof(std::getenv("STRATA_ROUTE_RESIDENT"));
+            char* rr_end = nullptr;
+            const double rr_val = std::strtod(rr_env, &rr_end);
+            const float margin = (rr_end != rr_env && std::isfinite(rr_val)) ? (float) rr_val : 0.0f;
             int lo = 6, hi = 9;
             if (const char* v = std::getenv("STRATA_ROUTE_RESIDENT_RANKS")) std::sscanf(v, "%d-%d", &lo, &hi);
             if (margin > 0.0f) {
@@ -14572,10 +14590,11 @@ int main(int argc, char** argv) {
         const int64_t total_expert_pairs = g.n_layers * g.n_expert;
         int64_t live_gpu_slots = xcache.slots();
         for (const auto& stp : stages) live_gpu_slots += stp->cache.slots();
+        const bool tiny_cache_on = strata::core::tiny_cache_rules_enabled(std::getenv("STRATA_TINY_CACHE"));
         {
             const double cov = total_expert_pairs > 0 ? (double) live_gpu_slots / (double) total_expert_pairs : 0.0;
             if (!apply_adapt_mid_defaults(o, live_gpu_slots, total_expert_pairs, !all_experts_resident, "strata serve") &&
-                cov < 0.15 && strata::core::tiny_cache_rules_enabled(std::getenv("STRATA_TINY_CACHE"))) {   // opt-in since 0.2.21 (#6782 / #6799)
+                cov < 0.15 && tiny_cache_on) {   // opt-in since 0.2.21 (#6782 / #6799)
                 const int damp = strata::core::low_vram_adapt_swaps(o.adapt_swaps, o.adapt_swaps_given, live_gpu_slots, total_expert_pairs);
                 if (damp != o.adapt_swaps) {
                     std::fprintf(stderr, "strata serve: tiny expert cache (%lld of %lld slots, %.1f%%): dampening adaptive swaps %d -> %d "
@@ -14589,7 +14608,7 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> pinned_pair;
         if (!profile.empty() && !host_res.empty() && live_gpu_slots > 0 && !all_experts_resident) {
             const char* pin_env = std::getenv("STRATA_CACHE_PIN_FRAC");
-            const int64_t pin_n = (strata::core::tiny_cache_rules_enabled(std::getenv("STRATA_TINY_CACHE")) || (pin_env != nullptr && pin_env[0] != '\0'))
+            const int64_t pin_n = (tiny_cache_on || (pin_env != nullptr && pin_env[0] != '\0'))
                                       ? strata::core::low_vram_pin_slots(live_gpu_slots, total_expert_pairs, pin_env) : 0;   // pinning: opt-in since 0.2.21
             if (pin_n > 0) {
                 pinned_pair.assign((size_t) total_expert_pairs, 0);
@@ -14694,7 +14713,11 @@ int main(int argc, char** argv) {
         int pending_age = 0;   // the windows the pending swaps have waited (adapt_lag)
         std::vector<void*> pin_live;   // the swaps' locked arena pages (pin_blob), unlocked once they have landed
         cudaEvent_t adapt_ev = nullptr;
-        cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming);
+        if (cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming) != cudaSuccess) {
+            std::fprintf(stderr, "strata generate: adapt_ev cudaEventCreateWithFlags failed\n");
+            return 1;
+        }
+        struct AdaptEvGuard { cudaEvent_t& ev; ~AdaptEvGuard() { if (ev != nullptr) cudaEventDestroy(ev); } } adapt_ev_guard{adapt_ev};
         // 0.1.43 STRATA_ADAPT_OVERLAP=1 (adapt_overlap above): the single-GPU, plain-RAM-arena decode loop only
         strata::core::AdaptGate agate;
         bool aflipped = false;   // the pending swaps are in the tables and their copies may still be landing
@@ -14714,8 +14737,10 @@ int main(int argc, char** argv) {
                               : adapt_lag() != 1 || adapt_nowait() ? "not with STRATA_ADAPT_LAG / STRATA_ADAPT_NOWAIT"
                               // the resident RAM mode is exact too (soft_commit_exchanges) but not a win everywhere: RTX A4000 +7.0%
                               // (5/5 pairs), RTX 3060 on a 46 GB box -2.6% (0/5; the CPU experts and the copies share the RAM bandwidth)
-                              : src.complement_ready() && !(std::getenv("STRATA_ADAPT_OVERLAP_RESIDENT") &&
-                                                            std::getenv("STRATA_ADAPT_OVERLAP_RESIDENT")[0] == '1')
+                              : src.complement_ready() && !([] {
+                                    const char* v = std::getenv("STRATA_ADAPT_OVERLAP_RESIDENT");
+                                    return v != nullptr && v[0] == '1';
+                                }())
                                     ? "not in the resident RAM mode unless STRATA_ADAPT_OVERLAP_RESIDENT=1"
                               : drive.d.usage.empty() ? "the adaptive tier is off"
                               : nullptr;
@@ -23460,7 +23485,8 @@ int main(int argc, char** argv) {
                     fb_prev = fb;
                 }
             }
-            const bool cold_log = env_is_set("STRATA_COLD_OVERLAP") || env_is_set("STRATA_IO_STATS");
+            const char* cold_v = std::getenv("STRATA_COLD_OVERLAP");
+            const bool cold_log = (cold_v != nullptr && cold_v[0] != '\0' && std::atoi(cold_v) != 0) || env_cfg::io_stats_on();
             if (drive.d.cold_mode != 0 && cold_log) {   // 149-cold STRATA_COLD_OVERLAP: this request's layers that had a blob to read
                 static strata::core::ExpertDispatch cp;
                 const strata::core::ExpertDispatch& c = drive.d;
@@ -23898,9 +23924,10 @@ int main(int argc, char** argv) {
             }
         }
         if (final_r != nullptr) {
-            if (const cudaError_t ce = cudaMemcpy(final_r_host.data(), ss.R, final_r_host.size() * sizeof(float), cudaMemcpyDeviceToHost);
-                ce != cudaSuccess) {
-                std::fprintf(stderr, "strata generate: final_r D2H cudaMemcpy failed: %s\n", cudaGetErrorString(ce));
+            if (const cudaError_t ce = cudaMemcpyAsync(final_r_host.data(), ss.R, final_r_host.size() * sizeof(float),
+                                                       cudaMemcpyDeviceToHost, (cudaStream_t) main_cs);
+                ce != cudaSuccess || cudaStreamSynchronize((cudaStream_t) main_cs) != cudaSuccess) {
+                std::fprintf(stderr, "strata generate: final_r D2H cudaMemcpyAsync failed: %s\n", cudaGetErrorString(ce));
                 return 1;
             }
             const int64_t posrec[2] = {pos, tok};
@@ -24220,7 +24247,11 @@ int main(int argc, char** argv) {
         int pending_age = 0;   // the windows the pending swaps have waited (adapt_lag)
         std::vector<void*> pin_live;   // the swaps' locked arena pages (pin_blob), unlocked once they have landed
         cudaEvent_t adapt_ev = nullptr;
-        cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming);
+        if (cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming) != cudaSuccess) {
+            std::fprintf(stderr, "strata generate: adapt_ev cudaEventCreateWithFlags failed\n");
+            return 1;
+        }
+        struct AdaptEvGuard { cudaEvent_t& ev; ~AdaptEvGuard() { if (ev != nullptr) cudaEventDestroy(ev); } } adapt_ev_guard{adapt_ev};
         int64_t adapt_rounds = 0;   // counted here: `rounds` is declared below the adapt lambda
         auto apply_pending = [&](bool wait) {
             if (pending.empty()) return;

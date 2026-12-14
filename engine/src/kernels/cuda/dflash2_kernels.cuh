@@ -74,48 +74,12 @@ static const Df2DevicePropsEntry* df2_current_device_props() {
     return df2_device_props_for(dev);
 }
 
-// Bit-exact Wave32 register-only butterfly shuffles/reductions via permlanex16 + DPP row_xmask on AMD Wave32,
-// with exact __shfl_xor_sync fallback on CUDA and Wave64/gfx906.
 template <int O>
-__device__ __forceinline__ int df2_xmov_i32(int v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32 && !defined(STRATA_HIP_GFX906)
-    if constexpr (O == 16) {
-        return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
-    } else {
-        static_assert(O == 1 || O == 2 || O == 4 || O == 8, "invalid gfx1101 DPP row_xmask");
-        return __builtin_amdgcn_update_dpp(0, v, 0x160 | O, 0xf, 0xf, false);
-    }
-#else
-    return __shfl_xor_sync(0xffffffffu, v, O);
-#endif
-}
-
+__device__ __forceinline__ int df2_xmov_i32(int v) { return strata::core::wave32_shfl_xor_i32<O>(v); }
 template <int O>
-__device__ __forceinline__ float df2_xmov_f32(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32 && !defined(STRATA_HIP_GFX906)
-    return __int_as_float(df2_xmov_i32<O>(__float_as_int(v)));
-#else
-    return __shfl_xor_sync(0xffffffffu, v, O);
-#endif
-}
-
-__device__ __forceinline__ float df2_wave_sum(float v) {
-    v += df2_xmov_f32<16>(v);
-    v += df2_xmov_f32<8>(v);
-    v += df2_xmov_f32<4>(v);
-    v += df2_xmov_f32<2>(v);
-    v += df2_xmov_f32<1>(v);
-    return v;
-}
-
-__device__ __forceinline__ float df2_wave_max(float v) {
-    v = fmaxf(v, df2_xmov_f32<16>(v));
-    v = fmaxf(v, df2_xmov_f32<8>(v));
-    v = fmaxf(v, df2_xmov_f32<4>(v));
-    v = fmaxf(v, df2_xmov_f32<2>(v));
-    v = fmaxf(v, df2_xmov_f32<1>(v));
-    return v;
-}
+__device__ __forceinline__ float df2_xmov_f32(float v) { return strata::core::wave32_shfl_xor_f32<O>(v); }
+__device__ __forceinline__ float df2_wave_sum(float v) { return strata::core::wave32_reduce_sum_f32(v); }
+__device__ __forceinline__ float df2_wave_max(float v) { return strata::core::wave32_reduce_max_f32(v); }
 
 template <int O>
 __device__ __forceinline__ void df2_topk_step(float& bv, int& bi) {
@@ -219,9 +183,9 @@ __global__ void STRATA_DF2_ATTN_BOUNDS attn_part_kernel(const float* __restrict_
     __shared__ __align__(16) float Qs[32 * AS];
     __shared__ __align__(16) float Ks[32 * AS];   // the K tile, then the V tile
     __shared__ __align__(16) float Ps[32 * PS];
-    __shared__ float Sc[32 * 33];
-    __shared__ float m_s[32], l_s[32], corr_s[32];
-    __shared__ unsigned char kvalid[32];   // key t of the tile holds the context row it should (ring tags, serve: a ring left by another conversation)
+    __shared__ __align__(16) float Sc[32 * 33];
+    __shared__ __align__(16) float m_s[32], l_s[32], corr_s[32];
+    __shared__ __align__(16) unsigned char kvalid[32];   // key t of the tile holds the context row it should (ring tags, serve: a ring left by another conversation)
     const int qgrp = blockIdx.x, n_qgrp = nh >> 2, kvh = qgrp / (n_qgrp / nkv), chunk = blockIdx.y, tid = threadIdx.x;
     const int s = *anchor_pos;
     const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
@@ -271,14 +235,14 @@ __global__ void STRATA_DF2_ATTN_BOUNDS attn_part_kernel(const float* __restrict_
     float4 kreg[8], vreg[8];
     fetch(k_begin, kreg, kring, kblk);
     for (int k0 = k_begin; k0 < k_end; k0 += 32) {
-        __syncthreads();   // Ks free (the last tile's V reads done); Qs / m_s written on the first pass
+        STRATA_HIP_LDS_BARRIER();   // Ks free (the last tile's V reads done); Qs / m_s written on the first pass
         put(kreg);
         if (tid < 32) {
             const int k = k0 + tid;
             kvalid[tid] = (tag == nullptr || k >= nctx || k >= nkeys) ? 1 : (tag[(lo + k) % ring_slots] == (ep | (int64_t) (lo + k)) ? 1 : 0);
         }
         fetch(k0, vreg, vring, vblk);   // this tile's V, hidden behind the S stage and the softmax
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         if (tid < 64) {   // S tile: 4 queries x 4 keys per thread
             const int qg = tid >> 3, kg = tid & 7;
             float acc[4][4];
@@ -310,7 +274,7 @@ __global__ void STRATA_DF2_ATTN_BOUNDS attn_part_kernel(const float* __restrict_
                     Sc[qi * 33 + t] = ok ? acc[i][j] : -INFINITY;
                 }
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         {   // online softmax: query = tid / 4, 8 keys each, 4 lanes per query
             const int qi = tid >> 2, sub = tid & 3;
             float v[8], tmax = -INFINITY;
@@ -332,10 +296,10 @@ __global__ void STRATA_DF2_ATTN_BOUNDS attn_part_kernel(const float* __restrict_
             psum += df2_xmov_f32<2>(psum);
             if (sub == 0) { l_s[qi] = l_s[qi] * corr + psum; m_s[qi] = mn; corr_s[qi] = corr; }
         }
-        __syncthreads();   // Ps, corr_s complete; every read of Ks (the S tile) done
+        STRATA_HIP_LDS_BARRIER();   // Ps, corr_s complete; every read of Ks (the S tile) done
         put(vreg);
         if (k0 + 32 < k_end) fetch(k0 + 32, kreg, kring, kblk);   // the next tile's K, hidden behind the PV stage
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         {
             const float4 c4 = *reinterpret_cast<const float4*>(&corr_s[qg_pv * 4]);
             const float cr[4] = {c4.x, c4.y, c4.z, c4.w};
@@ -357,7 +321,7 @@ __global__ void STRATA_DF2_ATTN_BOUNDS attn_part_kernel(const float* __restrict_
             }
         }
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (tid < 32) { pbase[tid * 130] = m_s[tid]; pbase[tid * 130 + 1] = l_s[tid]; }
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -408,9 +372,9 @@ __global__ void __launch_bounds__(128, 2) attn_part_wmma_gfx11_kernel(
         _Float16 Vt[HD * VS_H];
     } KV;
     __shared__ __align__(16) _Float16 Ps[32 * PS_H];
-    __shared__ float Sc[32 * 33];
-    __shared__ float m_s[32], l_s[32], corr_s[32];
-    __shared__ unsigned char kvalid[32];
+    __shared__ __align__(16) float Sc[32 * 33];
+    __shared__ __align__(16) float m_s[32], l_s[32], corr_s[32];
+    __shared__ __align__(16) unsigned char kvalid[32];
 
     const int qgrp = blockIdx.x, n_qgrp = nh >> 2, kvh = qgrp / (n_qgrp / nkv), chunk = blockIdx.y, tid = threadIdx.x;
     const int wave = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
@@ -457,7 +421,7 @@ __global__ void __launch_bounds__(128, 2) attn_part_wmma_gfx11_kernel(
     float4 kreg[8], vreg[8];
     fetch(k_begin, kreg, kring, kblk);
     for (int k0 = k_begin; k0 < k_end; k0 += 32) {
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
             const int i = tid + u * 128, t = i >> 5, d4 = i & 31;
@@ -470,7 +434,7 @@ __global__ void __launch_bounds__(128, 2) attn_part_wmma_gfx11_kernel(
             kvalid[tid] = (tag == nullptr || k >= nctx || k >= nkeys) ? 1 : (tag[(lo + k) % ring_slots] == (ep | (int64_t) (lo + k)) ? 1 : 0);
         }
         fetch(k0, vreg, vring, vblk);
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
 
         // S = Q * K^T: all 4 Wave32s active on 2x2 grid of 16x16 tiles, 8 K-steps of 16
         df2_f8 sc_acc = df2_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -491,7 +455,7 @@ __global__ void __launch_bounds__(128, 2) attn_part_wmma_gfx11_kernel(
             else if (ok) ok = df2_block_key_visible(causal, row, k - nctx);
             Sc[qi * 33 + t] = ok ? sc_acc[i] : -INFINITY;
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
 
         // Online softmax: 4 lanes per query, DPP register reduction, writes row-major FP16 Ps[qi][t]
         {
@@ -517,7 +481,7 @@ __global__ void __launch_bounds__(128, 2) attn_part_wmma_gfx11_kernel(
             psum += df2_xmov_f32<2>(psum);
             if (sub == 0) { l_s[qi] = l_s[qi] * corr + psum; m_s[qi] = mn; corr_s[qi] = corr; }
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
 
         // Stage V transposed as Vt[d][t] so both P[q][0..15] and Vt[d][0..15] are contiguous 32B WMMA fragment loads
 #pragma unroll
@@ -530,7 +494,7 @@ __global__ void __launch_bounds__(128, 2) attn_part_wmma_gfx11_kernel(
             KV.Vt[(d4 * 4 + 3) * VS_H + t] = (_Float16) v.w;
         }
         if (k0 + 32 < k_end) fetch(k0 + 32, kreg, kring, kblk);
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
 
         // Rescale O and accumulate O += P * V via 2 K-steps of 16 keys across 4 dim tiles (64 dims/wave)
 #pragma unroll
@@ -549,7 +513,7 @@ __global__ void __launch_bounds__(128, 2) attn_part_wmma_gfx11_kernel(
             O[dt] = df2_wmma_f16(pa1, vb1, O[dt]);
         }
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (tid < 32) { pbase[tid * 130] = m_s[tid]; pbase[tid * 130 + 1] = l_s[tid]; }
 #pragma unroll
     for (int dt = 0; dt < 4; ++dt) {
@@ -615,9 +579,9 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
         uint16_t VT[HD * VS16];                             // 9,216 B: [d][t]
     } kv_s;
     __shared__ __align__(16) uint16_t Ps16[32 * VS16];      // 2,304 B: [qi][t]
-    __shared__ float Sc[32 * 33];                           // 4,224 B
-    __shared__ float m_s[32], l_s[32], corr_s[32];
-    __shared__ unsigned char kvalid[32];
+    __shared__ __align__(16) float Sc[32 * 33];                           // 4,224 B
+    __shared__ __align__(16) float m_s[32], l_s[32], corr_s[32];
+    __shared__ __align__(16) unsigned char kvalid[32];
 
     const int kvh = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31;

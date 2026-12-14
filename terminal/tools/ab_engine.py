@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -58,7 +59,7 @@ def wait_ready(port: int, proc: subprocess.Popen, timeout: float = 1800) -> None
                 if r.status == 200:
                     post(port, "Say hi.", 8)
                     return
-        except Exception:
+        except (urllib.error.URLError, OSError, ValueError):
             pass
         time.sleep(3)
     raise TimeoutError("server not ready")
@@ -74,63 +75,65 @@ def main() -> int:
     ap.add_argument("--long-words", type=int, default=6000)
     ap.add_argument("--log", default="ab_engine.jsonl")
     a = ap.parse_args()
-    base = json.loads(Path(a.config).read_text())
+    base = json.loads(Path(a.config).read_text(encoding="utf-8"))
     arms = []
     for s in a.arms:
         name, _, kv = s.partition(":")
         env = dict(x.split("=", 1) for x in kv.split(",") if x)
         arms.append((name, env))
     reqs = [(f"chat{i}", p) for i, p in enumerate(PROMPTS)] + [("long", long_prompt(a.long_words))]
-    out = open(a.log, "a")
     res: dict = {n: {} for n, _ in arms}
-    for rnd in range(a.rounds):
-        order = arms if rnd % 2 == 0 else arms[::-1]
-        for name, env in order:
-            cfg = dict(base)
-            e = dict(env)
-            if "exe" in e:
-                cfg["exe"] = e.pop("exe")
-            if "xargs" in e:                       # extra engine arguments, ';'-separated
-                cfg["args"] = list(base["args"]) + e.pop("xargs").split(";")
-            cfg["port"] = a.port
-            cfg["log"] = str(Path(tempfile.gettempdir()) / f"ab_{name}_r{rnd}.log")
-            Path(cfg["log"]).write_text("", encoding="utf-8")   # do not append to a previous A/B run (#4545)
-            cpath = Path(tempfile.gettempdir()) / f"ab_{name}.json"
-            cpath.write_text(json.dumps(cfg, indent=1))
-            penv = dict(os.environ, **e)
-            proc = subprocess.Popen([sys.executable, str(ROOT / "serve" / "server.py"), "--engine", "strata", "--config",
-                                     str(cpath), "--port", str(a.port)], cwd=str(ROOT), env=penv,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            try:
-                t0 = time.time()
-                wait_ready(a.port, proc)
-                print(f"round {rnd} {name}: ready in {time.time() - t0:.0f} s", flush=True)
-                for tag, p in reqs:
-                    r = post(a.port, p, a.max_new)
-                    t = r.get("timings", {})
-                    row = {"round": rnd, "arm": name, "req": tag, "decode": t.get("predicted_per_second"),
-                           "prompt": t.get("prompt_per_second"), "prompt_n": t.get("prompt_n"),
-                           "n": r.get("usage", {}).get("completion_tokens"),
-                           "text": r["choices"][0]["message"].get("content", "")[:80]}
-                    out.write(json.dumps(row) + "\n")
-                    out.flush()
-                    res[name].setdefault(tag, []).append(row)
-                    print(f"  {tag:6s} decode {row['decode']} tok/s  prompt {row['prompt']} tok/s ({row['prompt_n']})  "
-                          f"n {row['n']}", flush=True)
-            finally:
-                proc.terminate()
+    with open(a.log, "a", encoding="utf-8") as out:
+        for rnd in range(a.rounds):
+            order = arms if rnd % 2 == 0 else arms[::-1]
+            for name, env in order:
+                cfg = dict(base)
+                e = dict(env)
+                if "exe" in e:
+                    cfg["exe"] = e.pop("exe")
+                if "xargs" in e:                       # extra engine arguments, ';'-separated
+                    cfg["args"] = list(base["args"]) + e.pop("xargs").split(";")
+                cfg["port"] = a.port
+                cfg["log"] = str(Path(tempfile.gettempdir()) / f"ab_{name}_r{rnd}.log")
+                Path(cfg["log"]).write_text("", encoding="utf-8")   # do not append to a previous A/B run (#4545)
+                cpath = Path(tempfile.gettempdir()) / f"ab_{name}.json"
+                cpath.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+                penv = dict(os.environ, **e)
+                proc = subprocess.Popen([sys.executable, str(ROOT / "serve" / "server.py"), "--engine", "strata", "--config",
+                                         str(cpath), "--port", str(a.port)], cwd=str(ROOT), env=penv,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 try:
-                    proc.wait(60)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                time.sleep(5)
+                    t0 = time.time()
+                    wait_ready(a.port, proc)
+                    print(f"round {rnd} {name}: ready in {time.time() - t0:.0f} s", flush=True)
+                    for tag, p in reqs:
+                        r = post(a.port, p, a.max_new)
+                        t = r.get("timings", {})
+                        row = {"round": rnd, "arm": name, "req": tag, "decode": t.get("predicted_per_second"),
+                               "prompt": t.get("prompt_per_second"), "prompt_n": t.get("prompt_n"),
+                               "n": r.get("usage", {}).get("completion_tokens"),
+                               "text": r["choices"][0]["message"].get("content", "")[:80]}
+                        out.write(json.dumps(row) + "\n")
+                        out.flush()
+                        res[name].setdefault(tag, []).append(row)
+                        print(f"  {tag:6s} decode {row['decode']} tok/s  prompt {row['prompt']} tok/s ({row['prompt_n']})  "
+                              f"n {row['n']}", flush=True)
+                finally:
+                    proc.terminate()
+                    try:
+                        proc.wait(60)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                    time.sleep(5)
     print("\nmedians over rounds:")
     for tag, _ in reqs:
         cells = []
         for name, _ in arms:
             rows = res[name].get(tag, [])
-            d = statistics.median([x["decode"] for x in rows if x["decode"]]) if rows else float("nan")
-            pr = statistics.median([x["prompt"] for x in rows if x["prompt"]]) if rows else float("nan")
+            d_vals = [x["decode"] for x in rows if x.get("decode")]
+            p_vals = [x["prompt"] for x in rows if x.get("prompt")]
+            d = statistics.median(d_vals) if d_vals else float("nan")
+            pr = statistics.median(p_vals) if p_vals else float("nan")
             cells.append(f"{name}: decode {d:6.1f}  prompt {pr:7.1f}")
         print(f"  {tag:6s} | " + " | ".join(cells))
     return 0

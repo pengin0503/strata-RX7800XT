@@ -52,7 +52,7 @@ __device__ __forceinline__ float warp_xor_f32(float v) {
     if constexpr (O == 16)
         return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
     else
-        return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xF, 0xF, false));
+        return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 | O, 0xF, 0xF, false));
 #else
     return __shfl_xor_sync(0xffffffffu, v, O);
 #endif
@@ -171,9 +171,9 @@ __global__ void __launch_bounds__(NT, 2) dense_fp4_tc_kernel(const uint8_t* __re
 #if defined(STRATA_DENSE_FP4_DEV)
     __shared__ alignas(16) uint8_t s_wqs[2][BM * W_STRIDE]; // 2 * 6,144 = 12,288 B
     __shared__ alignas(16) uint8_t s_aqs[2][BN * A_STRIDE]; // 2 * 3,072 =  6,144 B
-    __shared__ uint32_t s_wsc[2][BM];                       // 2 *   512 =  1,024 B
-    __shared__ uint32_t s_asc[2][BN];                       // 2 *   256 =    512 B
-    __shared__ float s_agb[2][BN];                          // 2 *   256 =    512 B (total 20,480 B)
+    __shared__ __align__(16) uint32_t s_wsc[2][BM];                       // 2 *   512 =  1,024 B
+    __shared__ __align__(16) uint32_t s_asc[2][BN];                       // 2 *   256 =    512 B
+    __shared__ __align__(16) float s_agb[2][BN];                          // 2 *   256 =    512 B (total 20,480 B)
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;

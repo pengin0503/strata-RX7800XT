@@ -20,7 +20,7 @@ __device__ __forceinline__ int wave32_xor_i32(int v) {
     if constexpr (MASK == 16)
         return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
     else if constexpr (MASK == 1 || MASK == 2 || MASK == 4 || MASK == 8)
-        return __builtin_amdgcn_mov_dpp(v, 0x160 | MASK, 0xF, 0xF, false);
+        return __builtin_amdgcn_update_dpp(v, v, 0x160 | MASK, 0xF, 0xF, false);
     else
         return __shfl_xor(v, MASK);
 }

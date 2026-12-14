@@ -123,6 +123,8 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     fl_k_ = 0;
     fl_total_ = (le_ - lb_) * G;
     fl_prof_ = prof_on_ && G == 1 && prof_pin_ != nullptr;
+    refresh_p2p_scatter_env();
+    if (G == 1) set_plan_slot(0);
     if (trace_h_ != nullptr) std::memset(trace_h_, 0, trace_n_ * 8);   // #649: this window's breadcrumbs only
     std::atomic_thread_fence(std::memory_order_seq_cst);
     trace_ev("WINDOW (pipelined)", -1, -1, pos0 * 16 + T);
@@ -178,7 +180,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
     }
     const int G = groups_[T] == 2 ? 2 : 1;
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
-    const bool strict_fence = verify_strict_fence();
+    int strict_fence = -1;
     while (fl_k_ < fl_total_) {
         const int64_t l = lb_ + fl_k_ / G;
         const uint32_t want = (uint32_t) (fl_k_ + 1);
@@ -201,12 +203,13 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
             }
             return 0;
         }
+        if (strict_fence < 0) strict_fence = verify_strict_fence() ? 1 : 0;
         strata_load_fence();
         const Clock::time_point b = Clock::now();
         ms_wait += now_ms() - fl_since_ms_;
         const int grp = (int) (fl_k_ % G);
         cur_layer_ = want - 1;
-        set_plan_slot(grp);
+        if (G > 1) set_plan_slot(grp);
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window (pipelined): the CPU experts of layer", l);
         if (pool != nullptr)
@@ -215,7 +218,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         if (g_trace) trace_ev(*(volatile uint32_t*) h_flagA_ == want ? "SERVED" : "SERVED-NO-PLAN-YET", fl_k_, l,
                               (int64_t) ms_since(b));
         progress_tick();
-        verify_publish_store_fence(strict_fence);
+        verify_publish_store_fence(strict_fence != 0);
         if (!sink_.device_hits_only && *(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
             sink_.counts[0] = 0;
             sink_.counts[1] = 0;

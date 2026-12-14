@@ -1164,9 +1164,8 @@ def _urlopen(req, timeout=None):
     try:
         # strata_control/netpolicy.py: `timeout` bounds the connection phase (lookup, connect, TLS, the answer's headers); a read after
         # the answer that gets no byte for netpolicy.STALL_S ends the connection
-        if open_fn is _tr._opener.open and timeout is None:
-            return open_fn(req)
-        return open_fn(req, timeout=timeout)
+        effective_timeout = netpolicy.RETRY_CONNECT_S if timeout is None else timeout
+        return open_fn(req, timeout=effective_timeout)
     except urllib.error.URLError as e:
         if tls.is_certificate_error(e):               # not the raw urlopen text, and never a way to skip the check
             raise tls.CertificateProblem(tls.host_of(url)) from None
@@ -1840,7 +1839,8 @@ def cpu_info():
         avx512 = bool(pf(41)) and _cpuid_avx512_full()
     else:
         try:
-            txt = open("/proc/cpuinfo").read()
+            with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as _fh:
+                txt = _fh.read()
             mflags = re.search(r"^flags\s*:\s*(.*)$", txt, re.M)
             if mflags is None:
                 # aarch64 lists Features, not the x86 flags line, and no "model name": lscpu names the cores (a DGX Spark:
@@ -1905,7 +1905,8 @@ def cpu_floor(avx2: bool) -> str:
         f = _cpuid_floor()
     else:
         try:
-            txt = open("/proc/cpuinfo").read()
+            with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as _fh:
+                txt = _fh.read()
             flags = set(re.search(r"^flags\s*:\s*(.*)$", txt, re.M).group(1).split())
         except (OSError, AttributeError):
             flags = set()
@@ -3140,7 +3141,7 @@ def _save_pieces(part: Path, total: int, done: set) -> bool:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fd_owned = False
-                fh.write(json.dumps({"v": 1, "total": total, "chunk": DL_CHUNK, "done": _ranges(done)}))
+                fh.write(json.dumps({"v": 1, "total": total, "chunk": DL_CHUNK, "done": _ranges(done)}, allow_nan=False))
                 fh.flush()
                 os.fsync(fh.fileno())
             atomic.replace(tmp, side)
@@ -3179,7 +3180,7 @@ def _claim_part(part: Path, url: str, etag: str | None = None):
             old = None
     if old is None or (etag and not old.get("etag")):
         try:
-            src.write_text(json.dumps({"url": url, "etag": etag}), encoding="utf-8")
+            src.write_text(json.dumps({"url": url, "etag": etag}, allow_nan=False), encoding="utf-8")
         except OSError:
             pass
 
@@ -4224,7 +4225,7 @@ def migrate_run_configs(folder) -> list:
             continue
         try:
             shutil.copyfile(path, path.with_name(path.name + ".bak"))
-            atomic.write_text(path, json.dumps(new, indent=1), encoding="utf-8")
+            atomic.write_text(path, json.dumps(new, indent=1, allow_nan=False), encoding="utf-8")
             moved.append(path.name)
         except OSError:
             continue
@@ -4498,7 +4499,7 @@ def pip_install(packages, what, extra=()):
     acquisition.require(what)
     say(f"  Installing {what} ...")
     run([sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", *extra, *need])
-    stamp.write_text(json.dumps(sorted(set(have) | set(need)), indent=0))
+    stamp.write_text(json.dumps(sorted(set(have) | set(need)), indent=0, allow_nan=False))
     stamp.with_name(stamp.name + ".os").write_text(sys.platform, encoding="utf-8")
     ok(f"{what} installed")
 
@@ -5559,7 +5560,7 @@ def engine_from_feed(eng: Path, updating: bool = False, backend: str | None = No
         meta = {}
     if meta.get("source") != "prebuilt":                # the setup's own books: a ready-made engine, not one compiled here
         meta["source"] = "prebuilt"
-        (tmp / "BUILD.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
+        (tmp / "BUILD.json").write_text(json.dumps(meta, indent=1, allow_nan=False), encoding="utf-8")
     atomic.replace(eng / "BUILD.json", eng / "BUILD.json.prev") if (eng / "BUILD.json").exists() else None
     install_unpacked(tmp, eng)
     shutil.rmtree(tmp, ignore_errors=True)
@@ -5763,7 +5764,7 @@ def rocm_root(archs):
         if have.get("version") == wheel:               # the same version for another GPU family: its own libraries
             run(pip + ["--force-reinstall", "--no-deps", f"rocm=={wheel}"])
         run(pip + [f"rocm[libraries,devel]=={wheel}"])
-        stamp.write_text(json.dumps({"version": wheel, "index": index}))
+        stamp.write_text(json.dumps({"version": wheel, "index": index}, allow_nan=False))
     sdk = Path(sys.executable).parent / "rocm-sdk"
     root = Path(out([str(sdk), "path", "--root"]).strip())
     if not rocm_clang(root).exists():
@@ -5874,7 +5875,7 @@ def build_engine_hip(gpu, llama, vision="none") -> Path:
             "lib_dirs": dirs, "src": src, **({"isa_floor": floor} if floor else {})}
     if vision != "none":
         return build_vision_hip(eng, stamp, meta, llama, vsrc, archs, vision)
-    stamp.write_text(json.dumps(meta, indent=1))
+    stamp.write_text(json.dumps(meta, indent=1, allow_nan=False))
     ok(f"engine compiled: {eng / EXE}")
     return eng
 
@@ -5944,7 +5945,7 @@ def build_vision_hip(eng: Path, stamp: Path, meta: dict, llama, vsrc, archs: lis
     except Exception as e:                               # noqa: BLE001 - the CPU reader is there; pictures work without the GPU one
         warn(f"the GPU picture reader did not compile ({e}): pictures are read on the CPU")
         return eng
-    stamp.write_text(json.dumps({**meta, "vision": "gpu", "vision_archs": archs, "vision_gpu": HVEXE, "vision_cpu": VEXE}, indent=1))
+    stamp.write_text(json.dumps({**meta, "vision": "gpu", "vision_archs": archs, "vision_gpu": HVEXE, "vision_cpu": VEXE}, indent=1, allow_nan=False))
     ok(f"picture reader (GPU): {eng / HVEXE}, (CPU fallback): {eng / VEXE}")
     return eng
 
@@ -5958,7 +5959,7 @@ def build_vision_cpu(eng: Path, stamp: Path, meta: dict, llama, vsrc) -> Path:
                     find_vcvars() if WIN else None,
                     "build-vision-cpu.bat" if WIN else "")   # #881: MSVC's environment on Windows, as the CUDA path has
         shutil.copy2(ROOT / "build-vision" / "bin" / VEXE, eng / VEXE)
-    stamp.write_text(json.dumps({**meta, "vision": "cpu", "vision_src": vsrc}, indent=1))
+    stamp.write_text(json.dumps({**meta, "vision": "cpu", "vision_src": vsrc}, indent=1, allow_nan=False))
     ok(f"engine: {eng / EXE}, image encoder (CPU): {eng / VEXE}")
     return eng
 
@@ -6124,7 +6125,7 @@ def build_image_engine(backend: str, gpu: dict, noise: bool = False, vae: bool =
     if not built.exists():
         fail(f"the image generator's build finished without {built}", f"delete the folder {bdir.name} and run again")
     shutil.copy2(built, exe)
-    stamp.write_text(json.dumps({**want, "lib_dirs": lib_dirs}, indent=1))
+    stamp.write_text(json.dumps({**want, "lib_dirs": lib_dirs}, indent=1, allow_nan=False))
     ok(f"image generator compiled: {exe}")
     return exe, lib_dirs
 
@@ -6824,7 +6825,8 @@ def install_build_tools(gpu, yes):
         if not have_cc:
             run(["sudo", "apt-get", "install", "-y", "build-essential"])
         if nvcc is None or cuda_v < need_cuda:
-            osr = dict(line.split("=", 1) for line in open("/etc/os-release").read().splitlines() if "=" in line)
+            with open("/etc/os-release", encoding="utf-8", errors="replace") as _fh:
+                osr = dict(line.split("=", 1) for line in _fh.read().splitlines() if "=" in line)
             repo = cuda_apt_repo(osr)
             if repo is None:
                 fail("the CUDA Toolkit can be installed automatically on Ubuntu 22.04 / 24.04 and Debian 12 / 13 only",
@@ -7134,7 +7136,7 @@ def build_engine(gpu, vision, yes, llama, toolkit=None) -> Path:
     stamp.write_text(json.dumps({"source": "local", "version": source_version(), "archs": archs,
                                  "vision": vision, **({"toolkit": 12} if t12 else {}),
                                  "cuda_dirs": dirs, "src": src, "vision_src": vsrc if want_vision else None,
-                                 **({"isa_floor": floor} if floor else {})}, indent=1))
+                                 **({"isa_floor": floor} if floor else {})}, indent=1, allow_nan=False))
     ok(f"engine compiled: {eng / EXE}")
     return eng
 
@@ -7467,7 +7469,7 @@ def save_settings(s: dict) -> None:
         s = {**s, "data_dir_at": time.time()}           # when the models folder was chosen: the app and the Terminal keep the newer choice
     try:
         settings_path().parent.mkdir(parents=True, exist_ok=True)
-        atomic.write_text(settings_path(), json.dumps(s, indent=1), encoding="utf-8")
+        atomic.write_text(settings_path(), json.dumps(s, indent=1, allow_nan=False), encoding="utf-8")
     except OSError as e:
         warn(f"could not save {settings_path()} ({e})")
 
@@ -7701,7 +7703,7 @@ def write_config(path: Path, cfg: dict):
     before the first run config is written (the data folder beside it is), so the very first write failed there."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    atomic.write_text(path, json.dumps(cfg, indent=1), encoding="utf-8")
+    atomic.write_text(path, json.dumps(cfg, indent=1, allow_nan=False), encoding="utf-8")
     _RUN_CONFIGS.append(Path(path))
 
 
@@ -8750,7 +8752,7 @@ def move_over_old_layout() -> list:
         if dst.is_file() and dst.name.startswith("strata-") and dst.suffix == ".json":
             try:
                 data = json.loads(dst.read_text(encoding="utf-8-sig"))
-                dst.write_text(json.dumps(walk(data), indent=2) + "\n", encoding="utf-8")
+                dst.write_text(json.dumps(walk(data), indent=2, allow_nan=False) + "\n", encoding="utf-8")
             except (OSError, ValueError) as e:
                 warn(f"{dst}: the paths in it could not be updated: {e}")
         elif dst.is_file() and dst.name.startswith("run-"):
@@ -9861,7 +9863,7 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
         dst.chmod(dst.stat().st_mode | 0o755)
     meta = {"version": "local", "backend": "hip" if hip else ("metal" if sys.platform == "darwin" else "cuda"),
             "source": "local", "shape": shape, "entrypoint": exe_name}
-    (out_dir / "BUILD.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    (out_dir / "BUILD.json").write_text(json.dumps(meta, indent=2, allow_nan=False), encoding="utf-8")
     ok(f"built {target} locally: {dst}")
     return out_dir
 
@@ -11003,12 +11005,12 @@ def inkling_plan_extra(gpu) -> dict:
     try:
         if g.get("index") is not None and not g.get("uma") and not g.get("unified") and gpu_drives_display(g):
             out["desktop"] = True
-    except Exception:                                  # noqa: BLE001
+    except (OSError, ValueError, TypeError, KeyError):
         pass
     try:                                                # the card's compute capability ("86" -> 86): a GGUF's dense share depends on it
         if str(g.get("arch", "")).isdigit():
             out["sm"] = int(g["arch"])
-    except Exception:                                  # noqa: BLE001
+    except (ValueError, TypeError, KeyError):
         pass
     return out
 
@@ -11887,12 +11889,12 @@ def main() -> int:
     try:                                               # the engine programs setup runs start no debugger on a user's machine (strata_control/childenv.py)
         from strata_control.childenv import quiet_crash_env
         quiet_crash_env()
-    except Exception:
+    except (ImportError, OSError, AttributeError):
         pass
     try:                                               # files made by a run as administrator still belong to the user
         from strata_control import private_files as _pf
         _pf.adopt_user_defaults()
-    except Exception:
+    except (ImportError, OSError, AttributeError):
         pass
     _peek = lambda flag: next((v.split("=", 1)[1] if v.startswith(flag + "=") else sys.argv[i + 2] if i + 2 < len(sys.argv) else None   # noqa: E731
                                for i, v in enumerate(sys.argv[1:]) if v == flag or v.startswith(flag + "=")), None)

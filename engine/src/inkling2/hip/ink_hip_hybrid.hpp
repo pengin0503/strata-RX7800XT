@@ -387,8 +387,19 @@ public:
             const size_t ring_bytes = static_cast<size_t>(n_slots) * slot_stride_;
             if (strata::hip_uma::alloc_gpu_buffer(d_cache_ring_, ring_bytes, is_uma_) == hipSuccess) {
                 slots_.resize(n_slots);
+                bool ev_ok = true;
                 for (int i = 0; i < n_slots; ++i) {
-                    (void)hipEventCreateWithFlags(&slots_[i].ready_ev, hipEventDisableTiming);
+                    if (hipEventCreateWithFlags(&slots_[i].ready_ev, hipEventDisableTiming) != hipSuccess) {
+                        ev_ok = false;
+                        break;
+                    }
+                }
+                if (!ev_ok) {
+                    for (auto& sl : slots_) {
+                        if (sl.ready_ev) { (void)hipEventDestroy(sl.ready_ev); sl.ready_ev = nullptr; }
+                    }
+                    slots_.clear();
+                    strata::hip_uma::free_gpu_buffer(d_cache_ring_);
                 }
             }
         }
@@ -407,15 +418,16 @@ public:
     }
 
     bool ensure_doorbell_cap(int B, int D, int top_k) {
-        if (B <= db_cap_B_ && D <= db_cap_D_) return true;
+        if (B <= db_cap_B_ && D <= db_cap_D_ && top_k <= db_cap_K_) return true;
         free_doorbell();
         const int nb = std::max(B, 16);
         const int nd = std::max(D, 2304);
+        const int nk = std::max(top_k, 8);
         const unsigned flags = hipHostMallocCoherent | hipHostMallocMapped;
         if (hipHostMalloc(&h_x_,     static_cast<size_t>(nb) * nd * sizeof(float), flags) != hipSuccess ||
             hipHostMalloc(&h_y_,     static_cast<size_t>(nb) * nd * sizeof(float), flags) != hipSuccess ||
-            hipHostMalloc(&h_ids_,   static_cast<size_t>(nb) * top_k * sizeof(int32_t), flags) != hipSuccess ||
-            hipHostMalloc(&h_ws_,    static_cast<size_t>(nb) * top_k * sizeof(float), flags) != hipSuccess ||
+            hipHostMalloc(&h_ids_,   static_cast<size_t>(nb) * nk * sizeof(int32_t), flags) != hipSuccess ||
+            hipHostMalloc(&h_ws_,    static_cast<size_t>(nb) * nk * sizeof(float), flags) != hipSuccess ||
             strata::hip_uma::alloc_gpu_buffer(d_step_exps_, 128u * sizeof(GpuExpertDesc), is_uma_) != hipSuccess ||
             strata::hip_uma::alloc_gpu_buffer(d_cpu_y_, static_cast<size_t>(nb) * nd * sizeof(float), is_uma_) != hipSuccess) {
             free_doorbell();
@@ -423,6 +435,7 @@ public:
         }
         db_cap_B_ = nb;
         db_cap_D_ = nd;
+        db_cap_K_ = nk;
         return true;
     }
 
@@ -618,7 +631,7 @@ private:
         if (h_ws_)  { (void)hipHostFree(h_ws_);  h_ws_ = nullptr; }
         strata::hip_uma::free_gpu_buffer(d_step_exps_);
         strata::hip_uma::free_gpu_buffer(d_cpu_y_);
-        db_cap_B_ = db_cap_D_ = 0;
+        db_cap_B_ = db_cap_D_ = db_cap_K_ = 0;
     }
 
     bool active_ = false;
@@ -636,7 +649,7 @@ private:
     uint64_t cache_hits_ = 0;
     uint64_t prefetches_issued_ = 0;
 
-    int db_cap_B_ = 0, db_cap_D_ = 0;
+    int db_cap_B_ = 0, db_cap_D_ = 0, db_cap_K_ = 0;
     void* h_x_ = nullptr;
     void* h_y_ = nullptr;
     void* h_ids_ = nullptr;

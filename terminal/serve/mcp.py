@@ -445,7 +445,7 @@ class HttpTransport:
             finally:
                 try:
                     e.close()
-                except Exception:  # noqa: BLE001
+                except (OSError, http.client.HTTPException, AttributeError):
                     pass
             detail = body[:300]
             gone = bool(self.session) and (e.code == 404 or (e.code == 400 and _session_gone_text(body)))
@@ -536,7 +536,7 @@ class HttpTransport:
         except urllib.error.HTTPError as e:
             try:
                 e.close()
-            except Exception:  # noqa: BLE001
+            except (OSError, http.client.HTTPException, AttributeError):
                 pass
         except (OSError, http.client.HTTPException, ValueError):
             pass
@@ -833,7 +833,7 @@ class McpHub:
         for s in self.servers.values():
             try:
                 s.close()
-            except Exception:  # noqa: BLE001 - closing is best effort
+            except (OSError, RuntimeError, AttributeError):
                 pass
 
 

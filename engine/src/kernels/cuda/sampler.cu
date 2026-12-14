@@ -82,10 +82,10 @@ __device__ __forceinline__ int shfl_xor_i32(int x) {
     } else {
 #if STRATA_SAMPLER_DPP_ROW_XMASK
         static_assert(M == 1 || M == 2 || M == 4 || M == 8, "invalid gfx1101 DPP row_xmask");
-        return __builtin_amdgcn_update_dpp(0, x, 0x160 | M, 0xF, 0xF, false);
+        return __builtin_amdgcn_update_dpp(x, x, 0x160 | M, 0xF, 0xF, false);
 #else
-        if constexpr (M == 1) return __builtin_amdgcn_mov_dpp(x, 0xB1, 0xF, 0xF, false);
-        else if constexpr (M == 2) return __builtin_amdgcn_mov_dpp(x, 0x4E, 0xF, 0xF, false);
+        if constexpr (M == 1) return __builtin_amdgcn_update_dpp(x, x, 0xB1, 0xF, 0xF, false);
+        else if constexpr (M == 2) return __builtin_amdgcn_update_dpp(x, x, 0x4E, 0xF, 0xF, false);
         else return __hip_ds_swizzle(x, strata::core::kWave32DsSwizzleXorPattern<M>);
 #endif
     }
@@ -161,7 +161,7 @@ __device__ __forceinline__ bool block_reduce_first(float& bv, int& bi, int n_voc
     const int warp = (int) (threadIdx.x >> 5);
     const int lane = (int) (threadIdx.x & (kWarpSize - 1));
     if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (warp == 0) {
         const int nw = (int) ((blockDim.x + kWarpSize - 1) >> 5);
         bv = lane < nw ? sv[lane] : neg_inf_f32();
@@ -224,13 +224,13 @@ __device__ __forceinline__ bool init_vocab_penalty_bitmap(unsigned int* penal_bi
     const bool use_bits = hrow != nullptr && hlen > 0 && bits_words > 0;
     if (use_bits) {
         for (int w = threadIdx.x; w < bits_words; w += blockDim.x) penal_bits[w] = 0u;
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         for (int i = threadIdx.x; i < hlen; i += blockDim.x) {
             if (hrow[i] >= 0 && hrow[i] < n_vocab) {
                 atomicOr(&penal_bits[hrow[i] >> 5], 1u << (hrow[i] & 31));
             }
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
     }
     return use_bits;
 }
@@ -243,7 +243,7 @@ sampler_greedy_kernel(const float* __restrict__ logits, int n_vocab, const int* 
     const float* l = logits + (size_t) t * n_vocab;
     int hlen = 0;
     const int* hrow = penalty_window_row(history, history_len, t, plen, hlen);
-    extern __shared__ unsigned int penal_bits[];
+    extern __shared__ __align__(16) unsigned int penal_bits[];
     const bool use_bits = init_vocab_penalty_bitmap(penal_bits, n_vocab, hrow, hlen);
 
     float bv = neg_inf_f32();
@@ -267,8 +267,8 @@ sampler_greedy_kernel(const float* __restrict__ logits, int n_vocab, const int* 
         }
     }
 
-    __shared__ float sv[32];
-    __shared__ int si[32];
+    __shared__ __align__(16) float sv[32];
+    __shared__ __align__(16) int si[32];
     if (block_reduce_first(bv, best, n_vocab, sv, si)) {
         out[t] = (best < n_vocab) ? best : 0;
     }
@@ -288,10 +288,10 @@ constexpr int kAmThreads = 1024;
 __global__ void __launch_bounds__(kAmThreads)
 sampler_greedy_cluster_kernel(const float* __restrict__ logits, int n_vocab, int* __restrict__ out) {
 #if STRATA_AM_CLUSTER
-    __shared__ float sv[32];
-    __shared__ int si[32];
-    __shared__ float cv[kAmCtas];
-    __shared__ int ci[kAmCtas];
+    __shared__ __align__(16) float sv[32];
+    __shared__ __align__(16) int si[32];
+    __shared__ __align__(16) float cv[kAmCtas];
+    __shared__ __align__(16) int ci[kAmCtas];
     unsigned rank;
     asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(rank));
     asm volatile("barrier.cluster.arrive.relaxed.aligned;\n" ::: "memory");
@@ -443,15 +443,15 @@ __device__ __forceinline__ void sampler_one_block_impl(const float* __restrict__
 
     int hlen = 0;
     const int* hrow = penalty_window_row(history, history_len, t, p.penalty_last_n, hlen);
-    extern __shared__ unsigned int penal_bits[];
+    extern __shared__ __align__(16) unsigned int penal_bits[];
     const bool use_bits = init_vocab_penalty_bitmap(penal_bits, n_vocab, hrow, hlen);
 
     const int k = sampled_k(p.top_k, n_vocab);
-    __shared__ int sel_ids[kSelMax];
-    __shared__ float sel_logit[kSelMax];
-    __shared__ double ex[kSelMax];
-    __shared__ float sv[32];
-    __shared__ int si[32];
+    __shared__ __align__(16) int sel_ids[kSelMax];
+    __shared__ __align__(16) float sel_logit[kSelMax];
+    __shared__ __align__(16) double ex[kSelMax];
+    __shared__ __align__(16) float sv[32];
+    __shared__ __align__(16) int si[32];
     float prev_v = pos_inf_f32();
     int prev_i = -1;
     for (int i = 0; i < k; ++i) {
@@ -475,7 +475,7 @@ __device__ __forceinline__ void sampler_one_block_impl(const float* __restrict__
             sel_ids[i] = (best < n_vocab) ? best : 0;
             sel_logit[i] = bv;
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         if constexpr (UsePrevBound) {
             prev_v = sel_logit[i];
             prev_i = sel_ids[i];
@@ -523,7 +523,7 @@ __device__ __forceinline__ void warp_merge_lists(const int2* lists, int nl, int 
         hv[m] = neg_inf_f32();
         hi[m] = n_vocab;
         if (L < nl) {
-            const int2 c = lists[(size_t) L * stride];
+            const int2 c = __ldg(&lists[(size_t) L * stride]);
             hi[m] = c.x;
             hv[m] = __int_as_float(c.y);
         }
@@ -539,7 +539,7 @@ __device__ __forceinline__ void warp_merge_lists(const int2* lists, int nl, int 
             for (int m = 0; m < 2; ++m) {
                 if (hi[m] != bi) continue;
                 if (++pos[m] < k) {
-                    const int2 c = lists[(size_t) (lane + kWarpSize * m) * stride + pos[m]];
+                    const int2 c = __ldg(&lists[(size_t) (lane + kWarpSize * m) * stride + pos[m]]);
                     hi[m] = c.x;
                     hv[m] = __int_as_float(c.y);
                 } else {
@@ -551,15 +551,15 @@ __device__ __forceinline__ void warp_merge_lists(const int2* lists, int nl, int 
     }
 }
 
-__device__ __forceinline__ void warp_copy_and_merge(const int2* src, int2* lists, int n_blocks, int stride, int k,
-                                                    int n_vocab, int* sel_ids, float* sel_logit) {
+__device__ __forceinline__ void warp_merge_direct(const int2* __restrict__ src, int n_blocks, int stride, int k,
+                                                  int n_vocab, int* sel_ids, float* sel_logit) {
     const int lane = (int) (threadIdx.x & (kWarpSize - 1));
-    for (int e = lane; e < n_blocks * stride; e += kWarpSize) lists[e] = src[e];
-    __syncwarp();
-    warp_merge_lists(lists, n_blocks, stride, k, n_vocab, [&](int i, float v, int id) {
+    warp_merge_lists(src, n_blocks, stride, k, n_vocab, [&](int i, float v, int id) {
         if (lane == 0) { sel_ids[i] = id < n_vocab ? id : 0; sel_logit[i] = v; }
     });
+#if !STRATA_SAMPLER_DPP_WAVE32
     __syncwarp();
+#endif
 }
 
 // SPLIT STAGE 1: top_k of each 4,096-logit block (4 Wave32 warps per block).
@@ -574,18 +574,18 @@ __device__ __forceinline__ void split_part_body(const float* __restrict__ logits
 
     int hlen = 0;
     const int* hrow = Plain ? nullptr : penalty_window_row(history, history_len, t, p.penalty_last_n, hlen);
-    __shared__ unsigned int bits[kSplitBlockSpan / 32];
+    __shared__ __align__(16) unsigned int bits[kSplitBlockSpan / 32];
     const bool use_bits = hrow != nullptr && hlen > 0;
     if (use_bits) {
         for (int w = threadIdx.x; w < kSplitBlockSpan / 32; w += blockDim.x) bits[w] = 0u;
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         for (int i = threadIdx.x; i < hlen; i += blockDim.x) {
             const int h = hrow[i];
             if (h >= 0 && h < n_vocab && h >= blo && h - blo < kSplitBlockSpan) {
                 atomicOr(&bits[(h - blo) >> 5], 1u << ((h - blo) & 31));
             }
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
     }
 
     const int lo = blo + warp * kSplitWarpSpan;
@@ -605,7 +605,7 @@ __device__ __forceinline__ void split_part_body(const float* __restrict__ logits
         }
     }
 
-    __shared__ int2 wl[kSplitWarps][kSelMax + 1];
+    __shared__ __align__(16) int2 wl[kSplitWarps][kSelMax + 1];
     float prev_v = pos_inf_f32();
     int prev_i = -1;
     int i = 0;
@@ -627,7 +627,7 @@ __device__ __forceinline__ void split_part_body(const float* __restrict__ logits
         prev_i = i0;
     }
     for (int r = i + lane; r < k; r += kWarpSize) wl[warp][r] = make_int2(n_vocab, kNegInfBits);
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (warp == 0) {
         int2* dst = cand + ((size_t) t * n_blocks + blockIdx.x) * k;
         warp_merge_lists(&wl[0][0], kSplitWarps, kSelMax + 1, k, n_vocab, [&](int r, float v, int id) {
@@ -685,9 +685,9 @@ sampler_greedy_part_kernel(const float* __restrict__ logits, int n_vocab, int n_
         }
     }
     warp_reduce_first_xor(bv, bi);
-    __shared__ int2 wl[kSplitWarps];
+    __shared__ __align__(16) int2 wl[kSplitWarps];
     if (lane == 0) wl[warp] = make_int2(bi, __float_as_int(bv));
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (warp == 0) {
         int2 c = lane < kSplitWarps ? wl[lane] : make_int2(n_vocab, kNegInfBits);
         float mv = __int_as_float(c.y);
@@ -718,11 +718,10 @@ __global__ void STRATA_SAMPLER_LAUNCH_BOUNDS(kWarpSize, 1)
 sampler_split_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_vocab, const SamplerParams p, int k,
                            int* __restrict__ out) {
     const int t = blockIdx.x;
-    __shared__ int2 lists[kSplitMaxBlocks * kSelMax];
-    __shared__ int sel_ids[kSelMax];
-    __shared__ float sel_logit[kSelMax];
-    __shared__ double ex[kSelMax];
-    warp_copy_and_merge(cand + (size_t) t * n_blocks * k, lists, n_blocks, k, k, n_vocab, sel_ids, sel_logit);
+    __shared__ __align__(16) int sel_ids[kSelMax];
+    __shared__ __align__(16) float sel_logit[kSelMax];
+    __shared__ __align__(16) double ex[kSelMax];
+    warp_merge_direct(cand + (size_t) t * n_blocks * k, n_blocks, k, k, n_vocab, sel_ids, sel_logit);
     sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex);
 }
 
@@ -748,10 +747,10 @@ coupled_penalize_kernel(float* __restrict__ logits, int nv, const int* __restric
     const int h = strata::core::coupled_hist_len(p.penalty_last_n, cap);
     if (h <= 0) return;
     const int* hrow = ring + strata::core::coupled_hist_start(cap, j, h);
-    extern __shared__ unsigned int seen[];
+    extern __shared__ __align__(16) unsigned int seen[];
     const int words = (nv + 31) / 32;
     for (int w = threadIdx.x; w < words; w += blockDim.x) seen[w] = 0u;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     for (int i = threadIdx.x; i < h; i += blockDim.x) {
         const int v = hrow[i];
         if (v < 0 || v >= id_vocab) continue;
@@ -772,13 +771,12 @@ coupled_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int kp
     SamplerParams p = *dp;
     p.counter = strata::core::coupled_draft_counter((int64_t) step_rec[0]);
     const int k = sampled_k(p.top_k, nv);
-    __shared__ int2 lists[kSplitMaxBlocks * kSelMax];
-    __shared__ int sel_ids[kSelMax];
-    __shared__ float sel_logit[kSelMax];
-    __shared__ double ex[kSelMax];
-    __shared__ int pick[1];
-    __shared__ float prob[1];
-    warp_copy_and_merge(cand, lists, n_blocks, kpart, k, nv, sel_ids, sel_logit);
+    __shared__ __align__(16) int sel_ids[kSelMax];
+    __shared__ __align__(16) float sel_logit[kSelMax];
+    __shared__ __align__(16) double ex[kSelMax];
+    __shared__ __align__(16) int pick[1];
+    __shared__ __align__(16) float prob[1];
+    warp_merge_direct(cand, n_blocks, kpart, k, nv, sel_ids, sel_logit);
     if (p.greedy || !(p.temperature > 0.0f) || !isfinite(p.temperature)) {
         if (lane == 0) { pick[0] = sel_ids[0]; prob[0] = 1.0f; }
     } else {
@@ -805,13 +803,12 @@ spec_draft_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int
     SamplerParams p = *dp;
     p.temperature *= tscale;
     const int k = sampled_k(p.top_k, nv);
-    __shared__ int2 lists[kSplitMaxBlocks * kSelMax];
-    __shared__ int sel_ids[kSelMax];
-    __shared__ float sel_logit[kSelMax];
-    __shared__ double ex[kSelMax];
-    __shared__ int pick[1];
-    __shared__ float prob[1];
-    warp_copy_and_merge(cand, lists, n_blocks, kpart, k, nv, sel_ids, sel_logit);
+    __shared__ __align__(16) int sel_ids[kSelMax];
+    __shared__ __align__(16) float sel_logit[kSelMax];
+    __shared__ __align__(16) double ex[kSelMax];
+    __shared__ __align__(16) int pick[1];
+    __shared__ __align__(16) float prob[1];
+    warp_merge_direct(cand, n_blocks, kpart, k, nv, sel_ids, sel_logit);
     int n_keep = 1;
     if (p.greedy || !(p.temperature > 0.0f) || !isfinite(p.temperature)) {
         if (lane == 0) { pick[0] = 0; prob[0] = 1.0f; ex[0] = 1.0; }
@@ -859,12 +856,11 @@ spec_verify_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_voca
                          int* __restrict__ out) {
     const int t = blockIdx.x;
     const int lane = (int) threadIdx.x;
-    __shared__ int2 lists[kSplitMaxBlocks * kSelMax];
-    __shared__ int sel_ids[kSelMax];
-    __shared__ float sel_logit[kSelMax];
-    __shared__ double ex[kSelMax];
-    __shared__ double rw[kSelMax];
-    warp_copy_and_merge(cand + (size_t) t * n_blocks * k, lists, n_blocks, k, k, n_vocab, sel_ids, sel_logit);
+    __shared__ __align__(16) int sel_ids[kSelMax];
+    __shared__ __align__(16) float sel_logit[kSelMax];
+    __shared__ __align__(16) double ex[kSelMax];
+    __shared__ __align__(16) double rw[kSelMax];
+    warp_merge_direct(cand + (size_t) t * n_blocks * k, n_blocks, k, k, n_vocab, sel_ids, sel_logit);
     const int n_keep = sampled_probs_warp(sel_logit, k, p, ex);
     const uint64_t pos = p.counter + (uint64_t) t;
     const int d = t < T - 1 ? dtok[t] : -1;

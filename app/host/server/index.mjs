@@ -51,7 +51,7 @@ import * as supervisor from './supervisor.mjs';
 import { detectBackend, currentBackend, inferenceLine } from './inference.mjs';
 import { VARIANTS } from './catalog.mjs';
 import { keepStreamAlive } from './stream-beat.mjs';
-import { EventHub, InvalidJsonError, badRequest, error, requestUrl } from './util.mjs';
+import { EventHub, InvalidJsonError, PayloadTooLargeError, badRequest, error, requestUrl } from './util.mjs';
 import { createUploads } from './chat-uploads.mjs';
 import { createNativeDrops } from './native-drop.mjs';
 import { createVisionProbe, readsPicturesByDefault } from './vision-probe.mjs';
@@ -81,6 +81,7 @@ import { createCoreApiRoutes } from './index-routes-core.mjs';
 import { createWorkspaceApiRoutes } from './index-routes-workspace.mjs';
 import { createAgentAndOpenAiRoutes } from './index-routes-agent.mjs';
 import { createRx7800xtRouter } from './rx7800xt/router.mjs';
+import { mountLocalRlhfMiddleware } from './local-rlhf-wiring.mjs';
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 const ROOT = resolve(HERE, '..');
@@ -552,6 +553,10 @@ const server = http.createServer(async (req, res) => {
       if (res.headersSent) { safeResEnd(res); return; }
       return error(res, 400, err.message);
     }
+    if (err instanceof PayloadTooLargeError) {
+      if (res.headersSent) { safeResEnd(res); return; }
+      return error(res, 413, err.message, { code: err.code });
+    }
     console.error('[strata]', err);
     if (res.headersSent) { safeResEnd(res); return; }   // a stream already began: it ends here (a second writeHead would throw out of this handler and end the process)
     error(res, 500, err?.message ?? 'Internal error');
@@ -602,10 +607,15 @@ const { handleAgentApi, openai } = createAgentAndOpenAiRoutes({
 });
 
 const handleRx7800xtApi = createRx7800xtRouter({ workspaceRoot: WORKSPACE });
+const localRlhf = mountLocalRlhfMiddleware();
 
 async function api(req, res, path, method, url) {
   if (path === '/api/rx7800xt' || path.startsWith('/api/rx7800xt/')) {
     await handleRx7800xtApi(req, res);
+    return undefined;
+  }
+  if (path === '/api/local-rlhf' || path.startsWith('/api/local-rlhf/')) {
+    await localRlhf.handler(req, res, path, method);
     return undefined;
   }
   if ((await handleCoreApi(req, res, path, method, url)) !== false) return undefined;

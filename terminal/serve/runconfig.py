@@ -10,7 +10,10 @@ used from the next start on.
 from __future__ import annotations
 
 import json
+import math
+import os
 import shutil
+import stat
 from pathlib import Path
 
 from strata_control import user_args
@@ -75,7 +78,7 @@ def view(cfg: dict, path: str | Path) -> dict:
 
 
 def _number(key, v, whole=False, lo=0.0, hi=None, lo_open=False):
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or (whole and v != int(v)) or \
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or (whole and v != int(v)) or \
             (v <= lo if lo_open else v < lo) or (hi is not None and v > hi):
         rng = f"{'more than' if lo_open else 'at least'} {lo:g}" + (f" and at most {hi:g}" if hi is not None else "")
         raise ValueError(f"{key}: expected a {'whole ' if whole else ''}number, {rng}, not {v!r}")
@@ -175,10 +178,26 @@ def apply(cfg: dict, changes: dict) -> tuple[dict, list[str]]:
 def save(path: str | Path, cfg: dict) -> Path:
     """The config written whole (a temporary file moved over the old one), the earlier one kept as <name>.bak."""
     path = Path(path)
+    mode = None
+    if os.name != "nt":
+        try:
+            mode = stat.S_IMODE(path.stat().st_mode)
+        except OSError:
+            mode = None
     bak = path.with_name(path.name + ".bak")
     shutil.copyfile(path, bak)
+    if mode is not None:
+        try:
+            os.chmod(bak, mode)
+        except OSError:
+            pass
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    tmp.write_text(json.dumps(cfg, indent=1, allow_nan=False), encoding="utf-8")
+    if mode is not None:
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
     _atomic_mod.replace(tmp, path)
     return bak
 

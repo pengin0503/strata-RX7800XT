@@ -464,6 +464,11 @@ public:
             size_t n = 1;
             for (int64_t d : vt.shape) n *= static_cast<size_t>(d);
             std::vector<float> w(n);
+            const size_t elem_bytes = (vt.fmt == F_BF16 || vt.fmt == F_F16) ? 2u : 4u;
+            if (vt.off > s1.size() || n > (s1.size() - vt.off) / elem_bytes) {
+                err = "vision tensor out of section bounds: " + kv.first;
+                return false;
+            }
             const uint8_t* src = s1.data() + vt.off;
             if (vt.fmt == F_BF16) {
                 const uint16_t* p = reinterpret_cast<const uint16_t*>(src);
@@ -498,6 +503,10 @@ public:
         const int D = c.hidden;          // 1024
         const int H = c.heads;           // 16
         const int hd = c.head_dim;       // 64
+        if (img.grid_h <= 0 || img.grid_w <= 0 || merge <= 0 || patch <= 0 || D <= 0 || H <= 0 || hd <= 0 || c.posemb_grid <= 0) {
+            err = "vision encoder: invalid image or model geometry";
+            return false;
+        }
 
         auto W = [&](const std::string& name) -> const float* {
             auto it = weights_.find(name);
@@ -542,10 +551,16 @@ public:
         const float* w_cls_pos = W("model.visual.backbone.embeddings.cls_position_embedding");
         const float* w_patch = W("model.visual.backbone.embeddings.patch_embedding.weight");
         const float* w_pos = W("model.visual.backbone.embeddings.position_embedding");
+        if (!w_cls || !w_cls_pos || !w_patch || !w_pos) {
+            err = "vision encoder: missing required embedding weights";
+            return false;
+        }
         for (int d = 0; d < D; ++d) cur[d] = w_cls[d] + w_cls_pos[d];
 
         const int G = c.posemb_grid;  // 32
+#ifdef _OPENMP
         #pragma omp parallel for schedule(static)
+#endif
         for (int p = 0; p < n_patches; ++p) {
             float* dst = cur.data() + static_cast<size_t>(p + 1) * D;
             const float* xp = patch_buf.data() + static_cast<size_t>(p) * patch_in;
@@ -619,7 +634,9 @@ public:
             linear_bias(norm.data(), W(p + ".self_attn.v_proj.weight"), W(p + ".self_attn.v_proj.bias"), v.data(), S, D, D);
 
             // Apply pairwise axial 2D RoPE to Q and K
+#ifdef _OPENMP
             #pragma omp parallel for schedule(static)
+#endif
             for (int t = 0; t < S; ++t) {
                 const float* rc = rope_cos.data() + static_cast<size_t>(t) * hd;
                 const float* rs = rope_sin.data() + static_cast<size_t>(t) * hd;
@@ -638,7 +655,9 @@ public:
             }
 
             // Full non-causal self-attention across all S tokens
+#ifdef _OPENMP
             #pragma omp parallel for schedule(static)
+#endif
             for (int qi = 0; qi < S; ++qi) {
                 std::vector<float> sc(S);
                 for (int h = 0; h < H; ++h) {
@@ -653,7 +672,7 @@ public:
                     }
                     float sum = 0.0f;
                     for (int ki = 0; ki < S; ++ki) { sc[ki] = std::exp(sc[ki] - mx); sum += sc[ki]; }
-                    const float inv = 1.0f / sum;
+                    const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
                     float* ov = attn_out.data() + (static_cast<size_t>(qi) * H + h) * hd;
                     std::memset(ov, 0, hd * sizeof(float));
                     for (int ki = 0; ki < S; ++ki) {
@@ -705,7 +724,9 @@ private:
     }
 
     static void layer_norm_rows(float* x, const float* w, const float* b, int rows, int D, float eps) {
+#ifdef _OPENMP
         #pragma omp parallel for schedule(static)
+#endif
         for (int r = 0; r < rows; ++r) {
             float* xr = x + static_cast<size_t>(r) * D;
             float mean = 0.0f;
@@ -719,7 +740,9 @@ private:
     }
 
     static void linear_bias(const float* x, const float* w, const float* b, float* y, int M, int N, int K) {
+#ifdef _OPENMP
         #pragma omp parallel for schedule(static)
+#endif
         for (int m = 0; m < M; ++m) {
             const float* xm = x + static_cast<size_t>(m) * K;
             float* ym = y + static_cast<size_t>(m) * N;

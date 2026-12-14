@@ -32,6 +32,7 @@ import hashlib
 import json
 import math
 import os
+import shlex
 import shutil
 import signal
 import stat
@@ -136,6 +137,34 @@ _CMD_BUILTINS = frozenset((
     "move path pause popd prompt pushd rd rem ren rename rmdir set setlocal shift start time title type "
     "ver verify vol").split())
 _CMD_OPERATORS = set("&|<>^%")
+_POSIX_SHELL_META = set("|&;<>()`$\n*?")
+_POSIX_SHELL_BUILTINS = frozenset((
+    "exit", "cd", "export", "unset", "set", "eval", "exec", "source", ".",
+    "return", "shift", "trap", "wait", "read", "ulimit", "umask", "alias", "unalias",
+))
+
+
+def _command_argv(command: str) -> list[str]:
+    """Build an explicit argv list so subprocesses always run with ``shell=False``."""
+    text = command.strip()
+    if not text:
+        raise ValueError("empty command")
+    if os.name != "nt":
+        argv = shlex.split(text, posix=True)
+        if not argv:
+            raise ValueError("empty command")
+        if (_POSIX_SHELL_META & set(text)) or argv[0] in _POSIX_SHELL_BUILTINS:
+            return [shutil.which("sh") or "/bin/sh", "-c", text]
+        return argv
+    if _CMD_OPERATORS & set(text):
+        return [os.environ.get("COMSPEC", "cmd.exe"), "/c", text]
+    argv = shlex.split(text, posix=False)
+    if not argv:
+        raise ValueError("empty command")
+    cleaned = [a[1:-1] if len(a) >= 2 and a[0] == a[-1] == '"' else a for a in argv]
+    if cleaned[0].lower() in _CMD_BUILTINS:
+        return [os.environ.get("COMSPEC", "cmd.exe"), "/c", text]
+    return cleaned
 
 
 def _shell_could_not_run(command: str, returncode: int, env: dict[str, str]) -> bool:
@@ -173,18 +202,19 @@ def _close_pipes(process: subprocess.Popen[str]) -> None:
 
 
 def _run_shell(command: str, cwd: str, timeout: float, env: dict[str, str]) -> "subprocess.CompletedProcess[str]":
-    """``subprocess.run(shell=True)`` that also stops what the shell started when the check times out.
+    """Run a check command with ``shell=False`` and stop the entire process tree if it times out.
 
-    ``cmd.exe /c`` is a parent process: killing it leaves the real program holding the output pipes,
-    so a hung check would block here until it ended on its own. On Windows the whole tree is killed.
+    When a shell builtin or operator requires ``sh -c`` or ``cmd.exe /c``, killing only the parent
+    would leave the child holding the output pipes, so the full process group / tree is terminated.
     """
+    argv = _command_argv(command)
     popen_kwargs: dict[str, Any] = dict(
-        shell=True, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        shell=False, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, encoding="utf-8", errors="replace", env=env,
     )
     if os.name != "nt":
         popen_kwargs["start_new_session"] = True
-    with subprocess.Popen(command, **popen_kwargs) as process:
+    with subprocess.Popen(argv, **popen_kwargs) as process:
         try:
             out, err = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -216,7 +246,7 @@ def _run_shell(command: str, cwd: str, timeout: float, env: dict[str, str]) -> "
                 except (OSError, subprocess.TimeoutExpired):
                     _close_pipes(process)
             raise
-        return subprocess.CompletedProcess(command, process.returncode, out, err)
+        return subprocess.CompletedProcess(argv, process.returncode, out, err)
 
 
 def run_check(spec: CheckSpec, workdir: Path, env: dict[str, str] | None = None) -> CheckResult:
@@ -234,8 +264,9 @@ def run_check(spec: CheckSpec, workdir: Path, env: dict[str, str] | None = None)
             return CheckResult(spec.id, spec.kind, "unknown",
                                detail=f"timed out after {spec.timeout_s:.0f}s",
                                duration_ms=int((time.monotonic() - started) * 1000))
-        except OSError as e:
-            return CheckResult(spec.id, spec.kind, "unknown", detail=f"could not run: {e}")
+        except (OSError, ValueError) as e:
+            return CheckResult(spec.id, spec.kind, "unknown", detail=f"the check's command could not be run: {e}",
+                               duration_ms=int((time.monotonic() - started) * 1000))
         tail = lambda s: (s or "")[-2000:]  # noqa: E731 - a local shorthand
         if _shell_could_not_run(spec.command, proc.returncode, merged_env):
             # The shell's own "not executable" / "command not found" (126/127 on sh, 9009 on cmd).
@@ -252,7 +283,11 @@ def run_check(spec: CheckSpec, workdir: Path, env: dict[str, str] | None = None)
                            duration_ms=int((time.monotonic() - started) * 1000))
 
     # file assertion
-    target = workdir / spec.file  # type: ignore[operator]
+    workdir_resolved = workdir.resolve()
+    target = (workdir / spec.file).resolve()  # type: ignore[operator]
+    if not target.is_relative_to(workdir_resolved):
+        return CheckResult(spec.id, spec.kind, "error", detail=f"{spec.file} escapes workspace",
+                           duration_ms=int((time.monotonic() - started) * 1000))
     try:
         st = target.stat()
     except FileNotFoundError:
@@ -377,14 +412,27 @@ class TimeSkipRun:
     (Harness owns the loop) while Strata Control owns the job and its evidence.
     """
 
+    @staticmethod
+    def _validate_run_id(root: Path, run_id: str) -> Path:
+        if (not isinstance(run_id, str) or not run_id or run_id in (".", "..")
+                or "/" in run_id or "\\" in run_id or "\x00" in run_id):
+            raise TimeSkipError(f"invalid Time-skip run id: {run_id!r}")
+        base = Path(root).resolve()
+        candidate = (base / run_id).resolve()
+        if candidate.parent != base:
+            raise TimeSkipError(f"invalid Time-skip run id: {run_id!r}")
+        return Path(root) / run_id
+
     def __init__(self, root: Path, workspace: Path, prompt: str,
                  checks: Sequence[CheckSpec], max_attempts: int = DEFAULT_MAX_ATTEMPTS,
                  run_id: str | None = None, clock: Callable[[], float] = time.time) -> None:
         self.id = run_id or uuid.uuid4().hex
-        self.root = root / self.id
+        self.root = self._validate_run_id(Path(root), self.id)
         self.workspace = Path(workspace)
         self.prompt = prompt
         self.checks = list(checks)
+        if isinstance(max_attempts, bool):
+            raise TimeSkipError("max_attempts must be an integer")
         self.max_attempts = max(0, int(max_attempts))
         self.clock = clock
         self.state = "queued"
@@ -426,20 +474,11 @@ class TimeSkipRun:
         }
 
     def save(self) -> None:
-        tmp = self.state_file.with_name(f"{self.state_file.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-        try:
-            tmp.write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
-            atomic.replace(tmp, self.state_file)
-        except BaseException:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+        atomic.write_text(self.state_file, json.dumps(self.to_dict(), indent=2, ensure_ascii=False, allow_nan=False))
 
     @staticmethod
     def load(root: Path, run_id: str) -> dict[str, Any]:
-        p = Path(root) / run_id / "run.json"
+        p = TimeSkipRun._validate_run_id(Path(root), run_id) / "run.json"
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -708,9 +747,12 @@ class TimeSkipRun:
 
         rollback = self.root / "rollback"
         copy_tree(dest, rollback)
+        dest_resolved = dest.resolve()
         try:
             for rel in removed:
-                target = dest / rel
+                target = (dest / rel).resolve()
+                if not target.is_relative_to(dest_resolved):
+                    raise TimeSkipError(f"refusing to remove path outside workspace: {rel}")
                 if target.exists():
                     target.unlink()
             for dirpath, dirnames, filenames in os.walk(kept):

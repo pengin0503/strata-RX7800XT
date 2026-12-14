@@ -374,7 +374,7 @@ def read_small(location: str, *, limit: int = SMALL_LIMIT, timeout: float = 30, 
     except urllib.error.HTTPError as exc:
         try:
             exc.close()
-        except Exception:                                # noqa: BLE001
+        except OSError:
             pass
         raise TransferError(f"the update server answered {exc.code} for {location}") from None
     except (urllib.error.URLError, OSError, TimeoutError) as exc:
@@ -509,7 +509,7 @@ def _transfer(location, partial: Path, have: int, size: int, progress, cancel, t
     except urllib.error.HTTPError as exc:
         try:
             exc.close()
-        except Exception:                                # noqa: BLE001
+        except OSError:
             pass
         if exc.code == 416:
             partial.unlink(missing_ok=True)

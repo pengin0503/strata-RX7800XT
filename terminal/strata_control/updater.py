@@ -409,7 +409,7 @@ class State:
 
     def save(self) -> None:
         self.data["schema_version"] = 1
-        _atomic_write_text(self.path, json.dumps(self.data, indent=1, sort_keys=True) + "\n", prefix=".state-")
+        _atomic_write_text(self.path, json.dumps(self.data, indent=1, sort_keys=True, allow_nan=False) + "\n", prefix=".state-")
 
 
 # ---------------------------------------------------------------------------------------------- hardware
@@ -1312,7 +1312,7 @@ def _same_failure_again(ctx: "Context | None", component: ec.EngineComponent, re
     except (OSError, ValueError):
         before = None
     try:
-        _atomic_write_text(path, json.dumps(now), prefix=".last-fail-", fsync=False)
+        _atomic_write_text(path, json.dumps(now, allow_nan=False), prefix=".last-fail-", fsync=False)
     except OSError:
         pass
     return isinstance(before, dict) and before.get("version") == now["version"] and before.get("reason") == now["reason"]
@@ -1718,7 +1718,7 @@ def default_test_start(stage_root: Path, component: ec.EngineComponent, ctx: Con
         cfg["port"] = _free_port()
         cfg["log"] = str(sandbox / "engine.log")
         config_path = sandbox / "run.json"
-        _atomic_write_text(config_path, json.dumps(cfg, indent=1), prefix=".run-", fsync=False)
+        _atomic_write_text(config_path, json.dumps(cfg, indent=1, allow_nan=False), prefix=".run-", fsync=False)
         env = {"STRATA_COMPONENTS_DIR": str(stage_root), "STRATA_PROFILE_DIR": str(sandbox / "profiles"),
                "STRATA_RUNTIME_DIR": str(sandbox / "runtime"), "STRATA_NO_ACQUIRE": "1",
                "STRATA_ENGINE_BACKEND": component.backend}
@@ -2365,7 +2365,7 @@ def update_control(ctx: Context, feed: feedmod.Feed, state: State) -> dict:
         section = state.section("control")
         section["previous"] = previous
         pointer = control_dir(root) / "active.json"
-        payload = json.dumps({"version": pkg.version, "folder": pkg.version, "sha256": pkg.sha256})
+        payload = json.dumps({"version": pkg.version, "folder": pkg.version, "sha256": pkg.sha256}, allow_nan=False)
         _atomic_write_text(pointer, payload, prefix=".active-")
         keep = {pkg.version} | ({previous["folder"]} if previous and previous.get("folder") else set())
         for entry_dir in control_dir(root).iterdir():

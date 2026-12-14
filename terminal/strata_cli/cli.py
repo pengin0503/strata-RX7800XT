@@ -10,6 +10,7 @@ import math
 import os
 import re
 import signal
+import shlex
 import subprocess
 import sys
 import time
@@ -1494,14 +1495,8 @@ def _bench_standard(a: argparse.Namespace, machine: bool) -> int:
         print(f"\nERROR: the engine this run started could not be stopped: {stop_problem}. It may still hold the server port "
               "and the GPU: stop it by hand before the next run. This run is marked FAILED.", file=sys.stderr, flush=True)
         try:
-            err_path = out_dir / "ENGINE-NOT-STOPPED.txt"
-            err_tmp = err_path.with_name(f"{err_path.name}.{os.getpid()}.tmp")
-            try:
-                err_tmp.write_text(stop_problem + "\n", encoding="utf-8")
-                from strata_control import atomic
-                atomic.replace(err_tmp, err_path)
-            finally:
-                err_tmp.unlink(missing_ok=True)
+            from strata_control import atomic
+            atomic.write_text(out_dir / "ENGINE-NOT-STOPPED.txt", stop_problem + "\n")
         except OSError:
             pass
     path = out_dir / "results.json"
@@ -1710,9 +1705,9 @@ def _timeskip(a: argparse.Namespace) -> int:
     if a.timeskip_command == "apply":
         try:
             data = store.get(a.run_id)
+            run = _reopen_run(store, data)
         except time_skip.TimeSkipError as e:
             return _error(str(e), 2, a.output == "json")
-        run = _reopen_run(store, data)
         destination = Path(a.workspace) if a.workspace else None
         try:
             if a.restore:
@@ -1766,23 +1761,35 @@ def _timeskip(a: argparse.Namespace) -> int:
             timeout_s = 1800.0
         if not math.isfinite(timeout_s):
             timeout_s = 1800.0
-        proc = subprocess.Popen(
-            a.revise_command, shell=True, cwd=str(candidate), env=env,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", errors="replace",
-            start_new_session=(os.name != "nt"),
-        )
         try:
-            stdout, stderr = proc.communicate(timeout=timeout_s if timeout_s > 0 else None)
-        except subprocess.TimeoutExpired:
-            _kill_proc_group(proc)
-            raise time_skip.TimeSkipError(f"the revision command timed out after {int(timeout_s)}s") from None
-        except BaseException:
-            _kill_proc_group(proc)
-            raise
-        if proc.returncode != 0:
+            revise_argv = shlex.split(a.revise_command, posix=(os.name != "nt"))
+        except ValueError as exc:
+            raise time_skip.TimeSkipError(f"invalid revision command syntax: {exc}") from None
+        if not revise_argv:
+            raise time_skip.TimeSkipError("the revision command is empty")
+        if os.name == "nt":
+            revise_argv = [tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] == '"' else tok for tok in revise_argv]
+        try:
+            with subprocess.Popen(
+                revise_argv, shell=False, cwd=str(candidate), env=env,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace",
+                start_new_session=(os.name != "nt"),
+            ) as proc:
+                try:
+                    stdout, stderr = proc.communicate(timeout=timeout_s if timeout_s > 0 else None)
+                except subprocess.TimeoutExpired:
+                    _kill_proc_group(proc)
+                    raise time_skip.TimeSkipError(f"the revision command timed out after {int(timeout_s)}s") from None
+                except BaseException:
+                    _kill_proc_group(proc)
+                    raise
+                returncode = proc.returncode
+        except OSError as exc:
+            raise time_skip.TimeSkipError(f"the revision command could not be started: {exc}") from None
+        if returncode != 0:
             raise time_skip.TimeSkipError(
-                f"the revision command failed (exit {proc.returncode}): "
+                f"the revision command failed (exit {returncode}): "
                 f"{(stderr or stdout or '')[-300:]}")
         return (stdout or "").strip()[-500:] or None
 
@@ -1809,16 +1816,26 @@ def _timeskip(a: argparse.Namespace) -> int:
 def _reopen_run(store, data: dict):
     """Rebuild a run object from its durable record so apply/restore survive a restart."""
     from strata_control import time_skip
-    run = time_skip.TimeSkipRun(store.root, Path(data["workspace"]), data["prompt"], [],
-                                run_id=data["id"])
-    run.state = data.get("state", run.state)
-    run.checkpoints = [time_skip.Checkpoint(**cp) for cp in data.get("checkpoints", [])]
-    run.attempts = [time_skip.Attempt(**att) for att in data.get("attempts", [])]
-    run.selected_checkpoint = data.get("selected_checkpoint")
-    run.decision = data.get("decision")
-    run.events = data.get("events", [])
-    run.started_at = data.get("started_at", run.started_at)
-    run.finished_at = data.get("finished_at")
+    if not isinstance(data, dict):
+        raise time_skip.TimeSkipError("Time-skip run record is malformed")
+    try:
+        run = time_skip.TimeSkipRun(store.root, Path(data["workspace"]), data["prompt"], [],
+                                    run_id=data["id"])
+        run.state = data.get("state", run.state)
+        checkpoints = data.get("checkpoints", [])
+        attempts = data.get("attempts", [])
+        if not isinstance(checkpoints, list) or not isinstance(attempts, list):
+            raise TypeError("checkpoints and attempts must be lists")
+        run.checkpoints = [time_skip.Checkpoint(**cp) for cp in checkpoints]
+        run.attempts = [time_skip.Attempt(**att) for att in attempts]
+        run.selected_checkpoint = data.get("selected_checkpoint")
+        run.decision = data.get("decision")
+        events = data.get("events", [])
+        run.events = events if isinstance(events, list) else []
+        run.started_at = data.get("started_at", run.started_at)
+        run.finished_at = data.get("finished_at")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise time_skip.TimeSkipError(f"Time-skip run record is malformed: {exc}") from None
     return run
 
 

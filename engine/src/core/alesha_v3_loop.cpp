@@ -322,7 +322,12 @@ bool parse_sidecar_json(const std::string& path, AdapterSidecarConfig& cfg, std:
         cfg.delta_rms_match = it->second.as_bool();
     }
     if (auto it = obj.find("max_trained_passes"); it != obj.end() && it->second.is_number()) {
-        cfg.max_trained_passes = static_cast<int>(it->second.as_number());
+        const double raw_passes = it->second.as_number();
+        if (!std::isfinite(raw_passes) || raw_passes < 1.0 || raw_passes > 1024.0) {
+            err = "alesha-v3 max_trained_passes out of supported range [1, 1024]";
+            return false;
+        }
+        cfg.max_trained_passes = static_cast<int>(raw_passes);
     }
     if (auto it = obj.find("mixer_source"); it != obj.end() && it->second.is_string()) {
         cfg.mixer_source = it->second.as_string();

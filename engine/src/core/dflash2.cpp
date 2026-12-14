@@ -654,10 +654,8 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     const bool head_native = Dflash2Drafter::head_native() && (head_device < 0 || head_device == device_);
     if (!vocab_file.empty() && !head_native) {
         if (std::FILE* vf = std::fopen(vocab_file.c_str(), "rb")) {
-            std::fseek(vf, 0, SEEK_END);
-            const long size = std::ftell(vf);
-            std::fseek(vf, 0, SEEK_SET);
-            if (size >= 4 && size % 4 == 0) {
+            const long size = (std::fseek(vf, 0, SEEK_END) == 0) ? std::ftell(vf) : -1L;
+            if (size >= 4 && size % 4 == 0 && std::fseek(vf, 0, SEEK_SET) == 0) {
                 vocab.resize((size_t) size / 4);
                 if (!fread_full_eintr(vocab.data(), vocab.size() * 4, vf)) vocab.clear();
             }

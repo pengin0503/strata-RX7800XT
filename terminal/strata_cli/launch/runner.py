@@ -874,7 +874,7 @@ def write_private(path: Path, data: dict) -> None:
     fd, tmp = tempfile.mkstemp(prefix=".launch-cfg-", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as fh:
-            fh.write((json.dumps(data, indent=1, ensure_ascii=False) + "\n").encode("utf-8"))
+            fh.write((json.dumps(data, indent=1, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8"))
         try:
             os.chmod(tmp, 0o600)
         except OSError:
@@ -1143,17 +1143,17 @@ class Runner:
                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                     timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                                 )
-                            except Exception:                # noqa: BLE001
+                            except (OSError, subprocess.SubprocessError):
                                 pass
                             if p.poll() is None:
                                 p.kill()
                         else:
                             p.kill()
-                    except Exception:                        # noqa: BLE001
+                    except (OSError, subprocess.SubprocessError):
                         pass
                     try:
                         p.wait(timeout=5)
-                    except Exception:                        # noqa: BLE001
+                    except (OSError, subprocess.SubprocessError):
                         pass
             _close_stream(getattr(p, "stdout", None))
             if p.poll() is None:
@@ -2010,12 +2010,8 @@ class Runner:
             folder = launch_dir()
             folder.mkdir(parents=True, exist_ok=True)
             path = folder / f"{self.name}.setup.log"
-            tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-            try:
-                tmp.write_text("\n".join(lines[-400:]) + "\n", encoding="utf-8", errors="replace")
-                _atomic_mod.replace(tmp, path)
-            finally:
-                tmp.unlink(missing_ok=True)
+            text = ("\n".join(lines[-400:]) + "\n").encode("utf-8", errors="replace").decode("utf-8")
+            _atomic_mod.write_text(path, text)
             return str(path)
         except (OSError, ValueError):
             return None
@@ -2966,7 +2962,7 @@ class Runner:
             args = inkling_kind.engine_args(cfg, exe, announce=False)
             self.emit("start", "Measuring whether drafting makes this model faster on this computer (two short runs; once for this setup)…", None)
             inkling_probe.probe_run_config(cfg, exe, args, env=child_env(cfg), cwd=cfg.get("cwd"))
-            _atomic_mod.write_text(self.config_path, json.dumps(cfg, indent=1))
+            _atomic_mod.write_text(self.config_path, json.dumps(cfg, indent=1, allow_nan=False))
         except Exception as e:                               # noqa: BLE001 - a measurement is never a reason to stop a launch
             self.emit("start", f"The drafting measurement could not be made ({type(e).__name__}: {e}); drafting stays off.", None, level="warn")
 

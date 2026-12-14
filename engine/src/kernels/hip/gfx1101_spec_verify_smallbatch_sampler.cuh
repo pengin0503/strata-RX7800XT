@@ -18,11 +18,11 @@ verify_greedy_fused_w32_kernel(const float* __restrict__ logits,
                                const int32_t* __restrict__ win_ids,
                                int N, int V, bool compute_top1_conf,
                                SpecVerifyResult* __restrict__ out) {
-    __shared__ float   sh_val[16];
-    __shared__ int32_t sh_idx[16];
-    __shared__ double  sh_sum[16];
-    __shared__ int32_t sh_am[kMaxSmallBatchN];
-    __shared__ float   sh_conf[kMaxSmallBatchN];
+    __shared__ __align__(16) float   sh_val[16];
+    __shared__ __align__(16) int32_t sh_idx[16];
+    __shared__ __align__(16) double  sh_sum[16];
+    __shared__ __align__(16) int32_t sh_am[kMaxSmallBatchN];
+    __shared__ __align__(16) float   sh_conf[kMaxSmallBatchN];
 
     const int tid  = threadIdx.x;
     const int lane = tid & 31;
@@ -138,12 +138,12 @@ verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
                                    const int32_t* __restrict__ win_ids,
                                    int N, int V, SpecSampleParams sp,
                                    SpecVerifyResult* __restrict__ out) {
-    __shared__ float   sh_max[16];
-    __shared__ int32_t sh_idx[16];
-    __shared__ double  sh_sum[16];
-    __shared__ int32_t sh_top_id[kMaxTopK];
-    __shared__ float   sh_top_val[kMaxTopK];
-    __shared__ double  sh_top_pr[kMaxTopK];
+    __shared__ __align__(16) float   sh_max[16];
+    __shared__ __align__(16) int32_t sh_idx[16];
+    __shared__ __align__(16) double  sh_sum[16];
+    __shared__ __align__(16) int32_t sh_top_id[kMaxTopK];
+    __shared__ __align__(16) float   sh_top_val[kMaxTopK];
+    __shared__ __align__(16) double  sh_top_pr[kMaxTopK];
     __shared__ int32_t sh_cut;
     __shared__ int32_t sh_keep;
     __shared__ int32_t sh_next_tok;

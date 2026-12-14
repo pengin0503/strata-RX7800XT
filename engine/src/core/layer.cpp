@@ -52,6 +52,7 @@
 #include <vector>
 namespace strata::core {
 #include "layer_pr18_gdn_moe.inl"
+#include "strata/core/kv_elastic_rx7800xt.hpp"
 #include "layer_qsa_kv.inl"
 #include "layer_qsa_block_ple.inl"
 }  // namespace strata::core

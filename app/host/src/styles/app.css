@@ -149,6 +149,7 @@ html[data-window-hidden] *,
 html[data-window-hidden] *::before,
 html[data-window-hidden] *::after {
   animation-play-state: paused !important;
+  will-change: auto !important;
 }
 html[data-window-hidden] {
   --st-material-thin: none;

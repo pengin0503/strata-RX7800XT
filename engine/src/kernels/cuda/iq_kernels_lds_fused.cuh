@@ -17,7 +17,7 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_down_lds_kernel(
     constexpr bool kStageSplit = (TD == 18 || TD == 21);
     constexpr int kGridN = (TD == 21) ? (SWAR_NEG ? 512 : 1024) : (TD == 18) ? (SWAR_NEG ? 256 : 512) : 1;
     STRATA_SHARED_ALIGN16_U32(sgrid, kGridN);
-    extern __shared__ int sh_raw[];   // LDS_NT entries x hb blocks of q8_1
+    extern __shared__ __align__(16) int sh_raw[];   // LDS_NT entries x hb blocks of q8_1
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
@@ -31,8 +31,7 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_down_lds_kernel(
     } else if constexpr (TD == 21) {
         stage_u32_vec128(sgrid, iq3s_grid, 512, tid, 256);
         if constexpr (!SWAR_NEG) {
-            sgrid[512 + tid] = (uint32_t) nib_mask((uint32_t) tid);
-            sgrid[768 + tid] = (uint32_t) nib_mask((uint32_t) tid >> 4);
+            stage_iq3s_masks(sgrid, tid, 256);
         }
     }
     const uint8_t* blob = (const uint8_t*) grp_ptr[g];
@@ -41,15 +40,31 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_down_lds_kernel(
     const int n_items = nb * F::ipb;
     const int nrow = (int) L.n_embd;
     const block_q8_1* sh = (const block_q8_1*) sh_raw;
-    constexpr bool kDownSplit = kSplit<TD> || (TD == 7);
-    constexpr bool kCanSub8 = kDownSplit && (TD != 8);
+    constexpr bool kPlanarLds = kHasApplyU<TD>;
+    constexpr bool kCanSub8 = kSplit<TD> && (TD != 8);
     constexpr bool kCanSub16 = kSplit<TD> && (TD != 40 && TD != 20);
     const bool use_sub8 = kCanSub8 && (n_items == 40 || n_items == 20 || n_items == 24 || (qwen4_subwarp && kSplit<TD> && n_items == 16));
     const bool use_sub16 = kCanSub16 && !use_sub8 && (n_items == 80 || n_items == 16 || n_items == 48);
     for (int c0 = e0; c0 < e1; c0 += lds_nt) {
         const int cn = min(lds_nt, e1 - c0);
         if (c0 > e0) iq_sync_lds();
-        stage_u32_vec128(reinterpret_cast<uint32_t*>(sh_raw), hq + (size_t) c0 * hb, cn * hb * 9, tid, 256);
+        const int n_blk = cn * hb;
+        Q8_1Planar sh_p{nullptr, nullptr, nullptr};
+        if constexpr (kPlanarLds) {
+            int4* p_qs0 = reinterpret_cast<int4*>(sh_raw);
+            int4* p_qs1 = p_qs0 + n_blk;
+            float* p_d8 = reinterpret_cast<float*>(p_qs1 + n_blk);
+            const block_q8_1* src = hq + (size_t) c0 * hb;
+            for (int b = tid; b < n_blk; b += 256) {
+                const int* q = reinterpret_cast<const int*>(src[b].qs);
+                p_qs0[b] = make_int4(q[0], q[1], q[2], q[3]);
+                p_qs1[b] = make_int4(q[4], q[5], q[6], q[7]);
+                p_d8[b]  = __low2float(src[b].ds);
+            }
+            sh_p = {p_qs0, p_qs1, p_d8};
+        } else {
+            stage_u32_vec128(reinterpret_cast<uint32_t*>(sh_raw), hq + (size_t) c0 * hb, n_blk * 9, tid, 256);
+        }
         iq_sync_lds();
         if constexpr (kCanSub8) if (use_sub8) {
             // 8-lane sub-warp (4 rows/warp = 32 rows/block in 2 passes of 32 = 64 rows), 100% active lanes + hoisted load!
@@ -67,7 +82,10 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_down_lds_kernel(
                             int off[NTC];
 #pragma unroll
                             for (int j = 0; j < NTC; ++j) off[j] = j * hb;
-                            row_dot_16_sub8<TD, NTC, true, kStageSplit, SWAR_NEG, NT_LOAD>(w, sh, off, NTC, slane, s, sgrid);
+                            if constexpr (kPlanarLds)
+                                row_dot_16_sub8_planar<TD, NTC, true, kStageSplit, SWAR_NEG, NT_LOAD>(w, sh_p, off, NTC, slane, s, sgrid);
+                            else
+                                row_dot_16_sub8<TD, NTC, true, kStageSplit, SWAR_NEG, NT_LOAD>(w, sh, off, NTC, slane, s, sgrid);
                             if (slane == 0) {
 #pragma unroll
                                 for (int j = 0; j < NTC; ++j) {
@@ -118,15 +136,12 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_down_lds_kernel(
                             const auto rw = iq_split_load<TD, kStageSplit, SWAR_NEG, NT_LOAD>(w, kbx, iqs, sgrid);
 #pragma unroll
                             for (int j = 0; j < NTC; ++j) {
-                                const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
-                                s[j] += Split<TD>::apply(rw, xk, iqs);
-                            }
-                        } else if constexpr (TD == 7) {
-                            const auto rw = S27<7>::load(w, kbx, iqs);
-#pragma unroll
-                            for (int j = 0; j < NTC; ++j) {
-                                const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
-                                s[j] += S27<7>::apply(rw, xk, iqs);
+                                if constexpr (kPlanarLds) {
+                                    s[j] += iq_apply_planar<TD>(rw, sh_p, j * hb + k);
+                                } else {
+                                    const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
+                                    s[j] += Split<TD>::apply(rw, xk, iqs);
+                                }
                             }
                         }
                     }
@@ -148,6 +163,53 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_down_lds_kernel(
             // 16-lane sub-warp (2 rows/warp = 16 rows/pass x 4 passes = 64 rows), 100% active lanes + hoisted load!
             const int sub_row = (tid >> 4);   // 0..15 within block
             const int t16 = tid & 15;         // 0..15 within sub-warp
+            // R27: Qwen4 35B A3B I_moe=512 (n_items==16): fixed single item per lane (kbx=t16>>3, iqs=(t16&7)<<1).
+            // Pair 2 rows per pass (2 passes instead of 4) for 2x VMEM MLP and hoist activation sh[t16] into registers.
+            if constexpr (kHasApplyU<TD>) {
+                static_assert(F::ipb == 8 && F::step == 2 && F::qk == 256, "kHasApplyU expects 256-elem 8-item IQ layout");
+                if (n_items == 16) {
+                    const int kbx = t16 >> 3, iqs = (t16 & 7) << 1;
+                    auto pass16_q4 = [&](auto ntc) {
+                        constexpr int NTC = decltype(ntc)::value;
+                        int u0[8];
+                        float d0 = 0.0f;
+                        if constexpr (NTC == 1) {
+                            d0 = iq_load_planar_u(sh_p, t16, u0);
+                        }
+#pragma unroll
+                        for (int p = 0; p < 2; ++p) {
+                            const int r0 = blockIdx.x * LDS_RB + p * 32 + sub_row, r1 = r0 + 16;
+                            if (r0 >= nrow) break;
+                            const bool two = (r1 < nrow);
+                            const uint8_t* w0 = blob + L.down_off + (size_t) r0 * L.d_row;
+                            const uint8_t* w1 = blob + L.down_off + (size_t) (two ? r1 : r0) * L.d_row;
+                            const auto rw0 = iq_split_load<TD, kStageSplit, SWAR_NEG, NT_LOAD>(w0, kbx, iqs, sgrid);
+                            const auto rw1 = iq_split_load<TD, kStageSplit, SWAR_NEG, NT_LOAD>(w1, kbx, iqs, sgrid);
+#pragma unroll
+                            for (int j = 0; j < NTC; ++j) {
+                                float v0, v1;
+                                if constexpr (NTC == 1) {
+                                    v0 = Split<TD>::apply_u(rw0, u0, d0);
+                                    v1 = Split<TD>::apply_u(rw1, u0, d0);
+                                } else {
+                                    int u[8];
+                                    const float d8 = iq_load_planar_u(sh_p, j * 16 + t16, u);
+                                    v0 = Split<TD>::apply_u(rw0, u, d8);
+                                    v1 = Split<TD>::apply_u(rw1, u, d8);
+                                }
+                                v0 = iq_dpp_sum_f32<8>(v0);
+                                v1 = iq_dpp_sum_f32<8>(v1);
+                                if (t16 == 0) {
+                                    out[(size_t) ent_dst[c0 + j] * L.n_embd + r0] = v0;
+                                    if (two) out[(size_t) ent_dst[c0 + j] * L.n_embd + r1] = v1;
+                                }
+                            }
+                        }
+                    };
+                    dispatch_ntc4(cn, pass16_q4);
+                    continue;
+                }
+            }
             for (int p = 0; p < 4; ++p) {
                 const int r = blockIdx.x * LDS_RB + p * 16 + sub_row;
                 if (r >= nrow) break;
@@ -177,8 +239,12 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_down_lds_kernel(
                             const auto rw = iq_split_load<TD, kStageSplit, SWAR_NEG, NT_LOAD>(w, kbx, iqs, sgrid);
 #pragma unroll
                             for (int j = 0; j < NTC; ++j) {
-                                const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
-                                s[j] += Split<TD>::apply(rw, xk, iqs);
+                                if constexpr (kPlanarLds) {
+                                    s[j] += iq_apply_planar<TD>(rw, sh_p, j * hb + k);
+                                } else {
+                                    const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
+                                    s[j] += Split<TD>::apply(rw, xk, iqs);
+                                }
                             }
                         }
 #pragma unroll
@@ -186,7 +252,6 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_down_lds_kernel(
                             float v = s[j];
                             v = iq_dpp_sum_f32<8>(v);
                             if (t16 == 0) {
-                                if constexpr (TD == 40) v *= sd;
                                 out[(size_t) ent_dst[c0 + j] * L.n_embd + r] = v;
                             }
                         }
@@ -214,16 +279,13 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_down_lds_kernel(
                         const auto rw1 = iq_split_load<TD, kStageSplit, SWAR_NEG, NT_LOAD>(w1, kbx, iqs, sgrid);
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) {
-                            const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
-                            if constexpr (kHasApplyU<TD>) {
-                                const block_q8_1& xb = xk[iqs / 2];
+                            if constexpr (kPlanarLds) {
                                 int u[8];
-#pragma unroll
-                                for (int m = 0; m < 8; ++m) u[m] = get_int_b4(xb.qs, m);
-                                const float d8 = __low2float(xb.ds);
+                                const float d8 = iq_load_planar_u(sh_p, j * hb + k, u);
                                 s0[j] += Split<TD>::apply_u(rw0, u, d8);
                                 s1[j] += Split<TD>::apply_u(rw1, u, d8);
                             } else {
+                                const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
                                 s0[j] += Split<TD>::apply(rw0, xk, iqs);
                                 s1[j] += Split<TD>::apply(rw1, xk, iqs);
                             }
@@ -276,8 +338,8 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_gu_fused_kernel(
         : 1;
     using GT = typename std::conditional<(TG == 16 || TG == 17 || TG == 22), uint64_t, uint32_t>::type;
     STRATA_SHARED_ALIGN16(GT, sgrid, kGridN);
-    __shared__ float res[LDS_NT][65];  // +1 bank-conflict-free LDS padding (32 banks on RDNA3)
-    extern __shared__ int sx_raw[];
+    __shared__ __align__(16) float res[LDS_NT][65];  // +1 bank-conflict-free LDS padding (32 banks on RDNA3)
+    extern __shared__ __align__(16) int sx_raw[];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
@@ -290,11 +352,7 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_gu_fused_kernel(
             if constexpr (TG == 18) {
                 stage_iq3xxs_masks((uint32_t*) sgrid, tid, 256);
             } else if constexpr (TG == 21) {
-                // Fill sign mask tables at [512..767] (low nibble) and [768..1023] (high nibble) for Split<21>::load<true>.
-                const uint32_t m_lo = (uint32_t) nib_mask((uint32_t) tid);
-                const uint32_t m_hi = (uint32_t) nib_mask((uint32_t) tid >> 4);
-                sgrid[512 + tid] = m_lo;
-                sgrid[768 + tid] = m_hi;
+                stage_iq3s_masks(reinterpret_cast<uint32_t*>(sgrid), tid, 256);
             }
         }
     }
@@ -308,10 +366,33 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_gu_fused_kernel(
         return blob + (i < 32 ? (size_t) 0 : L.up_off) + (size_t) (r0 + (i & 31)) * L.gu_row;
     };
     constexpr bool kStageSplit = (TG == 16 || TG == 17 || TG == 18 || TG == 21 || TG == 22);
+    constexpr bool kPlanarLds = kHasApplyU<TG>;
     for (int c0 = e0; c0 < e1; c0 += lds_nt) {
         const int cn = min(lds_nt, e1 - c0);
         const int row_words = xb * 9;
-        if (cn > 1 && cn <= 4 && ((row_words & 3) == 0) && (((uintptr_t) xq & 15u) == 0u) && (((uintptr_t) sx_raw & 15u) == 0u)) {
+        Q8_1Planar sx_p{nullptr, nullptr, nullptr};
+        if constexpr (kPlanarLds) {
+            static_assert(LDS_NT == 4, "planar staging expects LDS_NT == 4");
+            const int n_blk = cn * xb;
+            int4* p_qs0 = reinterpret_cast<int4*>(sx_raw);
+            int4* p_qs1 = p_qs0 + n_blk;
+            float* p_d8 = reinterpret_cast<float*>(p_qs1 + n_blk);
+            const int tok0 = ent_tok[c0];
+            const int tok1 = ent_tok[c0 + min(1, cn - 1)];
+            const int tok2 = ent_tok[c0 + min(2, cn - 1)];
+            const int tok3 = ent_tok[c0 + min(3, cn - 1)];
+            for (int b = tid; b < n_blk; b += 256) {
+                const int c = (b >= xb) + (b >= 2 * xb) + (b >= 3 * xb);
+                const int rem = b - c * xb;
+                const int tk = (c == 0) ? tok0 : (c == 1 ? tok1 : (c == 2 ? tok2 : tok3));
+                const block_q8_1& src = xq[(size_t) tk * xb + rem];
+                const int* q = reinterpret_cast<const int*>(src.qs);
+                p_qs0[b] = make_int4(q[0], q[1], q[2], q[3]);
+                p_qs1[b] = make_int4(q[4], q[5], q[6], q[7]);
+                p_d8[b]  = __low2float(src.ds);
+            }
+            sx_p = {p_qs0, p_qs1, p_d8};
+        } else if (cn > 1 && cn <= 4 && ((row_words & 3) == 0) && (((uintptr_t) xq & 15u) == 0u) && (((uintptr_t) sx_raw & 15u) == 0u)) {
             static_assert(LDS_NT == 4, "flattened staging expects LDS_NT == 4");
             const int tok0 = ent_tok[c0];
             const int tok1 = ent_tok[c0 + min(1, cn - 1)];
@@ -321,7 +402,8 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_gu_fused_kernel(
             const int total4 = cn * n4;
             int4* dst4 = (int4*) sx_raw;
             for (int i = tid; i < total4; i += 256) {
-                const int c = i / n4;
+                // cn <= 4: branchless index avoids software 32-bit sdiv on gfx1101
+                const int c = (i >= n4) + (i >= 2 * n4) + (i >= 3 * n4);
                 const int rem = i - c * n4;
                 const int tk = (c == 0) ? tok0 : (c == 1 ? tok1 : (c == 2 ? tok2 : tok3));
                 const int4* src4 = (const int4*) (xq + (size_t) tk * xb);
@@ -352,12 +434,21 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_gu_fused_kernel(
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) off[j] = j * xb;
                         float s0[NTC], s1[NTC];
-                        if (is80)
-                            row_dot2_80_sub16<TG, NTC, true, kStageSplit, SWAR_NEG, NT_LOAD>(
-                                w0, w1, sx, off, NTC, t16, s0, s1, (const uint32_t*) sgrid);
-                        else
-                            row_dot2_64_sub16<TG, NTC, true, kStageSplit, SWAR_NEG, NT_LOAD>(
-                                w0, w1, sx, off, NTC, t16, s0, s1, (const uint32_t*) sgrid);
+                        if constexpr (kPlanarLds) {
+                            if (is80)
+                                row_dot2_80_sub16_planar<TG, NTC, true, kStageSplit, SWAR_NEG, NT_LOAD>(
+                                    w0, w1, sx_p, off, NTC, t16, s0, s1, (const uint32_t*) sgrid);
+                            else
+                                row_dot2_64_sub16_planar<TG, NTC, true, kStageSplit, SWAR_NEG, NT_LOAD>(
+                                    w0, w1, sx_p, off, NTC, t16, s0, s1, (const uint32_t*) sgrid);
+                        } else {
+                            if (is80)
+                                row_dot2_80_sub16<TG, NTC, true, kStageSplit, SWAR_NEG, NT_LOAD>(
+                                    w0, w1, sx, off, NTC, t16, s0, s1, (const uint32_t*) sgrid);
+                            else
+                                row_dot2_64_sub16<TG, NTC, true, kStageSplit, SWAR_NEG, NT_LOAD>(
+                                    w0, w1, sx, off, NTC, t16, s0, s1, (const uint32_t*) sgrid);
+                        }
                         if (t16 == 0) {
 #pragma unroll
                             for (int j = 0; j < NTC; ++j) { res[j][i0] = s0[j]; res[j][i1] = s1[j]; }
@@ -383,16 +474,13 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_BLOCKS) native_gu_fused_kernel(
                             const auto rw1 = iq_split_load<TG, kStageSplit, SWAR_NEG, NT_LOAD>(w1, kbx, iqs, (const uint32_t*) sgrid);
 #pragma unroll
                             for (int j = 0; j < NTC; ++j) {
-                                const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
-                                if constexpr (kHasApplyU<TG>) {
-                                    const block_q8_1& xb0 = xk[iqs / 2];
+                                if constexpr (kPlanarLds) {
                                     int u[8];
-#pragma unroll
-                                    for (int m = 0; m < 8; ++m) u[m] = get_int_b4(xb0.qs, m);
-                                    const float d8 = __low2float(xb0.ds);
+                                    const float d8 = iq_load_planar_u(sx_p, j * xb + k, u);
                                     s0[j] += Split<TG>::apply_u(rw0, u, d8);
                                     s1[j] += Split<TG>::apply_u(rw1, u, d8);
                                 } else {
+                                    const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
                                     s0[j] += Split<TG>::apply(rw0, xk, iqs);
                                     s1[j] += Split<TG>::apply(rw1, xk, iqs);
                                 }
@@ -452,9 +540,9 @@ bool gfx1151_exp8(int dev) {
 }
 int g_exp_mode = -1;   // native_expert_set_mode (the bench); -1 = STRATA_EXP_MODE, else the card's default
 int exp_mode() {
+    if (g_exp_mode >= 0) return g_exp_mode;
     const char* v_em = std::getenv("STRATA_EXP_MODE");
     const int m = v_em ? std::atoi(v_em) : -1;
-    if (g_exp_mode >= 0) return g_exp_mode;
     if (m >= 0) return m;
     // RX 7800 XT (gfx1101): Mode 8 keeps the grid and group activations in LDS with SwiGLU + q8_1 fused
     // when hip_exp8_auto_enabled(dev) is active (STRATA_GFX11_EXP8 / STRATA_GFX11_DEFAULTS).

@@ -36,6 +36,11 @@ void Verifier::pcie_balance_window(int64_t steps, int G) {
     M.solve();
 }
 
+void Verifier::refresh_p2p_scatter_env() {
+    const char* p2p_scatter_env = std::getenv("STRATA_P2P_DECODE_SCATTER");
+    p2p_scatter_ = (p2p_scatter_env != nullptr && p2p_scatter_env[0] != '\0' && p2p_scatter_env[0] != '0');
+}
+
 void Verifier::set_plan_slot(int grp) {
     const int64_t cap = sink_.cap;
     int32_t* base = h_plan_ + (size_t) grp * (size_t) plan_i32_;
@@ -58,11 +63,8 @@ void Verifier::set_plan_slot(int grp) {
     // The host reads this only on layers where the graph publishes weights. The
     // same slot and device_hits_active() predicate select both sides of the ring.
     sink_.swift_weights = sink_.device_hits_only && swift_topk_.enabled() ? h_w_ + (size_t) tb * 8 : nullptr;
-    // STRATA_P2P_DECODE_SCATTER=1 (opt-in; #6023 had it always on): the decode peer writes its experts' outputs straight into this
-    // buffer over P2P (expert_pool_dispatch_multi); unset, they come back through the host as before.
-    const char* p2p_scatter_env = std::getenv("STRATA_P2P_DECODE_SCATTER");
-    const bool p2p_scatter = (p2p_scatter_env != nullptr && p2p_scatter_env[0] != '\0' && p2p_scatter_env[0] != '0');
-    sink_.hit_out_dev = (p2p_scatter && hit_out_ != nullptr && ss_ != nullptr && g_ != nullptr)
+    // STRATA_P2P_DECODE_SCATTER=1 (opt-in; #6023 had it always on): refreshed once per window by refresh_p2p_scatter_env().
+    sink_.hit_out_dev = (p2p_scatter_ && hit_out_ != nullptr && ss_ != nullptr && g_ != nullptr)
                             ? hit_out_ + (size_t) tb * ss_->k * g_->n_embd
                             : nullptr;
 }
@@ -150,7 +152,7 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
     if (head_bitplane_used_) {
         ensure_head_logits(T);
     }
-    ensure_full_logits(T, true);
+    ensure_full_logits(T, false);
     // Copy on cs_ so it stays ordered behind any ensure_head_logits / ensure_full_logits work without stalling other streams
     thread_local std::vector<float> h;
     h.resize((size_t) T * (size_t) n_vocab_);

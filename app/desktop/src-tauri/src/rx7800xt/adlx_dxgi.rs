@@ -79,7 +79,8 @@ pub fn accumulate_session_jpy(
         Some(w) if w.is_finite() && w >= 0.0 => {
             let dt = dt_secs.clamp(0.0, 10.0);
             let kwh = (w as f64) * (dt / 3_600.0) / 1_000.0;
-            base + kwh * jpy_per_kwh
+            let next = base + kwh * jpy_per_kwh;
+            if next.is_finite() { next } else { base }
         }
         _ => base,
     }

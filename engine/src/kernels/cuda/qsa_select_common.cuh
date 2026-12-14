@@ -204,7 +204,7 @@ d = qsa_warp_sum_f32(d);
 __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restrict__ scores,
                                                             const int32_t* __restrict__ steps, int64_t max_blocks,
                                                             int64_t cap, int32_t* __restrict__ ids) {
-    __shared__ int hist[256];
+    __shared__ __align__(16) int hist[256];
     __shared__ int s_a[TOPK_T], s_b[TOPK_T];
     __shared__ int s_digit, s_above;
     const int64_t qi = blockIdx.x;

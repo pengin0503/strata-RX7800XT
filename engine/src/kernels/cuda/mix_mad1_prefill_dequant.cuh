@@ -1149,7 +1149,7 @@ mix_hc_norm_f32_f16_kernel(
     float eps,
     float* __restrict__ hn_f32,
     uint16_t* __restrict__ hn_f16) {
-    __shared__ float sh[8];
+    __shared__ __align__(16) float sh[8];
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;

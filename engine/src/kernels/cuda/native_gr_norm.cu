@@ -46,10 +46,10 @@ constexpr unsigned int kNormWarpFullMask = 0xffffffffu;
 __device__ __forceinline__ float norm_warp_sum(float value) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     value += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(value), __float_as_int(value), 0x76543210u, 0xfedcba98u, false, false));
-    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x168, 0xF, 0xF, false));
-    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x164, 0xF, 0xF, false));
-    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x162, 0xF, 0xF, false));
-    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x161, 0xF, 0xF, false));
+    value += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(value), 0x168, 0xF, 0xF, true));
+    value += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(value), 0x164, 0xF, 0xF, true));
+    value += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(value), 0x162, 0xF, 0xF, true));
+    value += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(value), 0x161, 0xF, 0xF, true));
     return value;
 #else
 #pragma unroll
@@ -74,7 +74,7 @@ __device__ __forceinline__ void norm_lds_barrier() {
 // reduction. There is no warp-0-only broadcast or downward-shuffle tree.
 template<int BlockSize>
 __device__ __forceinline__ float norm_block_scale(float partial, int n_cols, float epsilon) {
-    __shared__ float sums[32];
+    __shared__ __align__(16) float sums[32];
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     partial = norm_warp_sum(partial);

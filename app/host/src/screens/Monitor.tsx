@@ -77,9 +77,17 @@ export function MonitorScreen() {
             controller = new AbortController();
             void api.get('/api/monitor?drives=1', controller.signal).catch(() => undefined);
         };
+        const onVisible = () => {
+            if (typeof document !== 'undefined' && document.visibilityState === 'visible') ask();
+        };
         ask();
         const timer = setInterval(ask, 10000);
-        return () => { clearInterval(timer); controller?.abort(); };
+        if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible);
+        return () => {
+            clearInterval(timer);
+            controller?.abort();
+            if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
+        };
     }, []);
     return <LegacyMonitorScreen native={native?.instances.length ? native : null}/>;
 }

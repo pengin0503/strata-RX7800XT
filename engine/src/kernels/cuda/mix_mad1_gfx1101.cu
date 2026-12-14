@@ -52,7 +52,7 @@ __device__ __forceinline__ float wave32_dpp_xor_f32(float v) {
     } else {
         static_assert(Off == 1 || Off == 2 || Off == 4 || Off == 8,
                       "wave32_dpp_xor_f32 offset must be in {1,2,4,8,16}");
-        return __int_as_float(__builtin_amdgcn_mov_dpp(iv, 0x160 | Off, 0xf, 0xf, false));
+        return __int_as_float(__builtin_amdgcn_update_dpp(iv, iv, 0x160 | Off, 0xf, 0xf, false));
     }
 }
 
@@ -374,7 +374,7 @@ mix_mad1_gemv_v2_kernel(
     uint32_t mad_a,
     uint32_t mad_b) {
     constexpr int kSmemStride = CHUNK_ROWS + 1;  // odd stride -> zero LDS bank conflicts
-    __shared__ float smem[NUM_WAVES][kSmemStride];
+    __shared__ __align__(16) float smem[NUM_WAVES][kSmemStride];
     const int chunk_base = blockIdx.x * CHUNK_ROWS;
     const int tid = threadIdx.x;
     float val = 0.0f;
@@ -421,7 +421,7 @@ moe_batched_gate_up_kernel(
     int n_embd,
     uint32_t mad_a,
     uint32_t mad_b) {
-    __shared__ float smem[8][kChunkRows + 1];
+    __shared__ __align__(16) float smem[8][kChunkRows + 1];
     const int chunk_base = blockIdx.x * kChunkRows;
     const int slot = blockIdx.y;
     const int tid = threadIdx.x;
@@ -449,7 +449,7 @@ moe_batched_down_combine_kernel(
     int n_ff,
     uint32_t mad_a,
     uint32_t mad_b) {
-    __shared__ float smem[4][kChunkRows + 1];
+    __shared__ __align__(16) float smem[4][kChunkRows + 1];
     const int chunk_base = blockIdx.x * kChunkRows;
     const int tid = threadIdx.x;
 
@@ -612,7 +612,7 @@ mix_hc_up_mix_bf16_kernel(
     int hc,
     int D,
     int hc_rank) {
-    __shared__ float s_acc[4];
+    __shared__ __align__(16) float s_acc[4];
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -700,7 +700,7 @@ mix_router_prune_mass_kernel(
     if (t >= N || top_k <= 1 || top_k > 16) return;
     int32_t ids[16];
     float ws[16];
-    const int base = t * top_k;
+    const size_t base = static_cast<size_t>(t) * static_cast<size_t>(top_k);
     for (int k = 0; k < top_k; ++k) {
         ids[k] = d_ridx[base + k];
         ws[k] = d_rw[base + k];
@@ -861,8 +861,8 @@ void mix_swiglu_mul_f32(
 void mix_moe_add_shared_hc_inject_f32(
     float* d_h, const float* d_routed, const float* d_shared, const float* d_sg, const float* d_raw,
     int hc, int D, void* stream) {
+    if (hc <= 0 || D <= 0 || (D & 3) != 0 || !d_h || !d_routed || !d_shared || !d_sg || !d_raw) return;
     const int D4 = D >> 2;
-    if (hc <= 0 || D4 <= 0 || !d_h || !d_routed || !d_shared || !d_sg || !d_raw) return;
     hipLaunchKernelGGL(mix_moe_add_shared_hc_inject_kernel, dim3(static_cast<unsigned>((D4 + 255) / 256)),
                        dim3(256), 0, static_cast<hipStream_t>(stream),
                        d_h, d_routed, d_shared, d_sg, d_raw, hc, D);

@@ -75,8 +75,8 @@ __global__ void __launch_bounds__(128) tp_score1_kernel(const float* __restrict_
                                                         int64_t max_blocks, int64_t reach, float* __restrict__ out,
                                                         int* __restrict__ tiles) {
     __shared__ __align__(16) uint32_t sK[TC_NB * TC_KS];
-    __shared__ float red[IDX_HEADS][TC_QT][TC_NB + 1];
-    __shared__ int s_nbid[TC_QT];
+    __shared__ __align__(16) float red[IDX_HEADS][TC_QT][TC_NB + 1];
+    __shared__ __align__(16) int s_nbid[TC_QT];
     const int t = threadIdx.x, lane = t & 31, h = t >> 5, gid = lane >> 2, tig = lane & 3;
     const int64_t q0 = (int64_t) blockIdx.x * TC_QT;
     if (blockIdx.y == 0 && t == 0) tiles[blockIdx.x] = 0;
@@ -223,10 +223,10 @@ __global__ void __launch_bounds__(TPB_T) tp_band_kernel(const float* __restrict_
     extern __shared__ __align__(16) uint32_t tp_sm[];
     uint32_t* c_key = tp_sm;                                           // [kCandCap] S1 keys (first: the sample)
     int32_t* c_blk = reinterpret_cast<int32_t*>(tp_sm + tp::kCandCap);  // [kCandCap] their blocks
-    __shared__ int hist[256];
+    __shared__ __align__(16) int hist[256];
     __shared__ int s_misc[2], s_n, s_bad, s_wf[TPB_T / 32], s_cnt[8];
     __shared__ float s_e[TPB_T / 32], s_P, s_Q, s_E;
-    __shared__ double s_hn[TPB_T / 32][2];
+    __shared__ __align__(16) double s_hn[TPB_T / 32][2];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int64_t qi = blockIdx.x;
     const int32_t* st = steps + qi * kStepCount;
@@ -386,7 +386,7 @@ __global__ void __launch_bounds__(128) tp_rescore_kernel(const float* __restrict
                                                          const int* __restrict__ ids, const int* __restrict__ tiles,
                                                          float* __restrict__ out) {
     __shared__ __align__(16) float sq[IDX_HEADS * IDX_DIM];
-    __shared__ int s_cnt[8];
+    __shared__ __align__(16) int s_cnt[8];
     const int64_t qi = blockIdx.x;
     if (mode[qi] != 1 || tiles[qi / TC_QT] != 0) return;   // nothing listed, or the full kernel takes the tile
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, tig = lane & 3;
@@ -459,7 +459,7 @@ __global__ void __launch_bounds__(128) tp_full_kernel(const float* __restrict__ 
     extern __shared__ __align__(16) float sm[];
     float* sQ = sm;                                   // [TC_QT][TC_QS]
     float* sK = sm + TC_QT * TC_QS;                   // [TC_NB][TC_KS]
-    __shared__ int s_nbid[TC_QT];
+    __shared__ __align__(16) int s_nbid[TC_QT];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, tig = lane & 3;
     const int64_t q0 = (int64_t) blockIdx.y * TC_QT;
     for (int i = t; i < TC_QT * IDX_HEADS * IDX_DIM / 4; i += 128) {
@@ -550,8 +550,8 @@ __global__ void __launch_bounds__(256) tp_check_kernel(const float* __restrict__
                                                        const float2* __restrict__ qc, const int* __restrict__ mode,
                                                        const int* __restrict__ cnt, const int* __restrict__ lists,
                                                        const int* __restrict__ tiles) {
-    extern __shared__ uint32_t tp_mark[];
-    __shared__ unsigned long long s_acc[6];
+    extern __shared__ __align__(16) uint32_t tp_mark[];
+    __shared__ __align__(16) unsigned long long s_acc[6];
     __shared__ unsigned int s_ratio;
     const int t = threadIdx.x;
     const int64_t qi = blockIdx.x;

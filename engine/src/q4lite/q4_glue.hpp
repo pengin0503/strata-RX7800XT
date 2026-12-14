@@ -36,6 +36,11 @@ void moe_merge_inject(const float* ye, const float* w, const float* sh, const fl
 // ---- PLE (Qwen4MoeTextPLELayer).  key_n / q_n: group-normed key projection / residual stream [N, hc*D]; value [N, D]
 // gv[t][c*D + d] = sigmoid(g) * value[t][d] with g = sqrt(max(|gate|, 1e-6)) * sign(gate), gate = sum_d key_n[t][c][d] * q_n[t][c][d] / sqrt(D)
 void ple_gate(const float* key_n, const float* q_n, const float* value, int N, int hc, int D, float* gv, cudaStream_t s);
+// R32 fused 4-in-1 PLE op (gfx1101 ROCm + sm_86 CUDA, bit-exact Delta-KLD=0.0):
+// fuses hc_norm(ple_key) + hc_norm(h) + ple_gate + hc_norm(gv) into one launch, eliminating intermediate VRAM traffic.
+bool ple_norm_gate_norm_fused(const float* ple_key, const float* norm_key, const float* h, const float* norm_query,
+                              const float* value, const float* norm_conv, int N, int hc, int D, float eps,
+                              float* gv, float* gvn, cudaStream_t s);
 // h[t][ch] += gv[t][ch] + silu( sum_j w[ch][j] * x[t - (K-1-j)*dil][ch] ), x = gvn (the group-normed gv) with the history before the call hist [hc*D][(K-1)*dil]
 // (oldest first; zeros at the start of a sequence); hist is advanced to the last (K-1)*dil inputs.  scratch: hc*D*(K-1)*dil floats.
 void ple_conv_add(float* h, const float* gv, const float* gvn, const float* w, float* hist, float* scratch, int N, int ch, int K, int dil, cudaStream_t s);

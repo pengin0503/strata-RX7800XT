@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1414,7 +1415,14 @@ struct InkSyclModel {
         // 3. Plan expert directory (preserving native lossless FMT_GGUF_RAW for all 14 supported GGML types!)
         //    & 3x loop-weighted VRAM vs Host-USM placement
         const size_t n_total = (size_t)man.c.n_phys * (size_t)man.c.n_experts;
-        const bool force_sk_tc = (std::getenv("INK_SYCL_FORCE_SK_TRANSCODE") && std::atoi(std::getenv("INK_SYCL_FORCE_SK_TRANSCODE")) != 0);
+        const bool force_sk_tc = []() {
+            const char* ev = std::getenv("INK_SYCL_FORCE_SK_TRANSCODE");
+            if (!ev || !*ev) return false;
+            errno = 0;
+            char* end = nullptr;
+            const long v = std::strtol(ev, &end, 10);
+            return (end != ev && errno != ERANGE && v != 0);
+        }();
         std::vector<strata::artifact::StrataExpertEntry> adj_dir = mf.expert_directory();
         std::vector<uint8_t> native_gguf(adj_dir.size(), 0);
         size_t n_native_gguf = 0;

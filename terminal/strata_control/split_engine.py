@@ -37,7 +37,6 @@ import os
 import pathlib
 import re
 import sys
-import uuid
 
 # What has been run with the host exchange, per make: {make: {architecture: card counts}}.  NVIDIA: 2x RTX A6000 (boston, sm_86), 2x RTX PRO 6000 (srv118, sm_120).
 # AMD: 4x Radeon AI PRO R9700 (r9700, gfx1201; phaseA-tests/sfnx/RESULTS-HIP.md): 4 cards with UD-Q4_K_XL, 3 cards with the IQ3_S set, 2 cards with the IQ3_S set at 8K context and 2 slots only
@@ -521,7 +520,7 @@ def ram_gib() -> tuple[float, float]:
             m.dwLength = ctypes.sizeof(_MS)
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
                 return m.tp / (1 << 30), m.ap / (1 << 30)
-        except Exception:                                    # noqa: BLE001
+        except (OSError, AttributeError, ValueError):
             pass
     return 0.0, 0.0
 
@@ -654,13 +653,25 @@ def record_launch_manifest(d: Decision, mode_: str, environ: dict | None = None)
             "split_engine_mode": mode_, "engine": "all-cards-split" if d.use_split else "native-layer-split", "reasons": list(d.reasons),
             "cards": d.cards, "card_arch": d.arch, "routed_types": list(d.routed_types), "untested": list(d.untested),
             "need_vram_gib": nv, "need_ram_gib": nr, "amd_auto_rule": auto_rule(d)}}
+        import tempfile
         path = target + ".launch.json"
-        tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(doc, f, indent=2, sort_keys=True, allow_nan=False)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
+        parent_dir = os.path.dirname(path) or "."
+        fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.", suffix=".tmp", dir=parent_dir)
+        fd_owned = True
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+                fd_owned = False
+                json.dump(doc, f, indent=2, sort_keys=True, allow_nan=False)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+        except BaseException:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise
         from strata_control import atomic
         atomic.replace(tmp, path)
         return True

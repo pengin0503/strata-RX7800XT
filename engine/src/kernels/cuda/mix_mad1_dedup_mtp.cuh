@@ -19,10 +19,10 @@ __device__ __forceinline__ void mix_dedup_lds_barrier() {
 __device__ __forceinline__ float mix_dedup_wave32_sum_dpp(float v) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xf, 0xf, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xf, 0xf, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xf, 0xf, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, true));
     return v;
 #elif defined(__HIP_PLATFORM_AMD__)
 #pragma unroll
@@ -39,10 +39,10 @@ __device__ __forceinline__ float mix_dedup_wave32_sum_dpp(float v) {
 __device__ __forceinline__ int mix_dedup_wave32_max_i32_dpp(int v) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     v = max(v, __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false));
-    v = max(v, __builtin_amdgcn_mov_dpp(v, 0x168, 0xf, 0xf, false));
-    v = max(v, __builtin_amdgcn_mov_dpp(v, 0x164, 0xf, 0xf, false));
-    v = max(v, __builtin_amdgcn_mov_dpp(v, 0x162, 0xf, 0xf, false));
-    v = max(v, __builtin_amdgcn_mov_dpp(v, 0x161, 0xf, 0xf, false));
+    v = max(v, __builtin_amdgcn_update_dpp(v, v, 0x168, 0xf, 0xf, false));
+    v = max(v, __builtin_amdgcn_update_dpp(v, v, 0x164, 0xf, 0xf, false));
+    v = max(v, __builtin_amdgcn_update_dpp(v, v, 0x162, 0xf, 0xf, false));
+    v = max(v, __builtin_amdgcn_update_dpp(v, v, 0x161, 0xf, 0xf, false));
     return v;
 #elif defined(__HIP_PLATFORM_AMD__)
 #pragma unroll
@@ -64,8 +64,8 @@ moe_dedup_plan_kernel(
     const int M = min(T * top_k, 40);  // bounded to Mix1DedupPlan::groups[40] capacity
     if (M <= 0) return;
     const int tid = static_cast<int>(threadIdx.x);
-    __shared__ int32_t s_ids[64];
-    __shared__ uint8_t s_rep[64];
+    __shared__ __align__(16) int32_t s_ids[64];
+    __shared__ __align__(16) uint8_t s_rep[64];
     const int32_t my_eid = (tid < M) ? top_ids[tid] : -1;
     s_ids[tid] = my_eid;
     mix_dedup_lds_barrier();
@@ -318,9 +318,9 @@ __device__ __forceinline__ void moe_dedup_dispatch_batch(
     const int cnt = static_cast<int>(grp.count);
     if (cnt <= 0 || grp.eid < 0) return;
 
-    __shared__ float smem16[NUM_WAVES][16][2];
+    __shared__ __align__(16) float smem16[NUM_WAVES][16][2];
     constexpr int kSmem8C = (MAX_C >= 3 ? (MAX_C | 1) : 1);  // odd inner stride reduces LDS bank conflicts at MAX_C=4
-    __shared__ float smem8[NUM_WAVES][8][kSmem8C];
+    __shared__ __align__(16) float smem8[NUM_WAVES][8][kSmem8C];
     const int chunk_base = static_cast<int>(blockIdx.x) * 16;
     const int tid = threadIdx.x;
     const Mix1ExpertDesc desc = table[grp.eid];
@@ -967,8 +967,8 @@ mix_gdn_ab_gates_batch_kernel(
     int K) {
     // 1 head h per block, 4 Wave32s split K -> 32 blocks, zero d_a/d_b memory traffic!
     // Pad inner dim to odd (T | 1) to eliminate LDS bank conflicts across warps at T=2,4.
-    __shared__ float s_a[4][T | 1];
-    __shared__ float s_b[4][T | 1];
+    __shared__ __align__(16) float s_a[4][T | 1];
+    __shared__ __align__(16) float s_b[4][T | 1];
     const int h = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;

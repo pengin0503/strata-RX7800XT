@@ -52,7 +52,7 @@ __global__ void __launch_bounds__(128) block_scores_tc_kernel(const float* __res
     extern __shared__ __align__(16) float sm[];
     float* sQ = sm;                                   // [TC_QT][TC_QS]
     float* sK = sm + TC_QT * TC_QS;                   // [TC_NB][TC_KS]
-    __shared__ int s_nbid[TC_QT];
+    __shared__ __align__(16) int s_nbid[TC_QT];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, tig = lane & 3;
     const int64_t q0 = (int64_t) blockIdx.y * TC_QT;
     for (int i = t; i < TC_QT * IDX_HEADS * IDX_DIM / 4; i += 128) {
@@ -204,7 +204,7 @@ __global__ void __launch_bounds__(128, 2) block_scores_wmma_kernel(const float* 
                                                                 int64_t max_blocks, int64_t reach,
                                                                 float* __restrict__ out) {
     __shared__ __align__(16) uint16_t sq[3][IDX_HEADS][WQT][WQS];   // hi / mid / lo, [head][query][dim]
-    __shared__ int s_nbid[WQT];
+    __shared__ __align__(16) int s_nbid[WQT];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, l16 = lane & 15, g = lane >> 4;
     const int64_t q0 = (int64_t) blockIdx.y * WQT;
     for (int i = t; i < WQT * IDX_HEADS * IDX_DIM / 4; i += 128) {

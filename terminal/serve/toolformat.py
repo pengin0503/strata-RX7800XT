@@ -40,10 +40,13 @@ def tool_format(source: str) -> str:
     return "other"
 
 
+_GEN_PROMPT_THINK_RE = re.compile(r"add_generation_prompt.*?<think>", re.S)
+
+
 def thinking_tags(source: str) -> dict:
     """The reasoning tags the template mentions: whether it writes `<think>` itself (into the generation prompt) and takes an
     `enable_thinking` switch."""
     src = source if isinstance(source, str) else ""
     return {"has_think_tags": "<think>" in src and "</think>" in src,
             "enable_thinking_switch": "enable_thinking" in src,
-            "generation_prompt_opens_think": bool(re.search(r"add_generation_prompt.*?<think>", src, re.S))}
+            "generation_prompt_opens_think": bool(_GEN_PROMPT_THINK_RE.search(src))}

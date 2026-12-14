@@ -709,7 +709,16 @@ const int64_t g_test_stall = [] {
 // a host that is gone (a killed process must not leave a kernel spinning on its card).
 const unsigned long long g_split_wait_ns = [] {
     const char* e = std::getenv("STRATA_SPLIT_WAIT_MS");
-    return (unsigned long long) (e != nullptr ? std::atoll(e) : 30000) * 1000000ull;
+    if (e == nullptr || e[0] == '\0') return 30000ull * 1000000ull;
+    errno = 0;
+    char* end = nullptr;
+    const long long ms = std::strtoll(e, &end, 10);
+    if (end == e) return 30000ull * 1000000ull;
+    if (errno == ERANGE && ms > 0) return (std::numeric_limits<unsigned long long>::max)();
+    if (ms <= 0) return 0ull;
+    constexpr unsigned long long kMaxMs = (std::numeric_limits<unsigned long long>::max)() / 1000000ull;
+    const unsigned long long ums = static_cast<unsigned long long>(ms);
+    return ums >= kMaxMs ? (std::numeric_limits<unsigned long long>::max)() : ums * 1000000ull;
 }();
 // test hook: STRATA_TEST_HANDOFF_DROP=N - the writing stage's N-th window (1-based) leaves its hand-off flag down, as
 // if the publish were lost; the reading stage's bounded wait (or the host's) must then end the window cleanly.

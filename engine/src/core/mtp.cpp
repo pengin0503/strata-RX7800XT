@@ -55,6 +55,7 @@ void project_argmax_prob(const uint8_t* packed, const void* xq, int rows, int co
 #include <unordered_map>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -274,13 +275,17 @@ bool mtp_tail_record(const MtpDrafter* self, cudaStream_t cs) {
     return true;
 }
 bool mtp_tail_wait(const MtpDrafter* self, std::string* err) {
-    std::lock_guard<std::mutex> lk(mtp_tail_mu());
-    auto it = mtp_tail_map().find(self);
-    if (it == mtp_tail_map().end() || it->second.ev == nullptr || !it->second.pending) {
-        return true;
+    cudaEvent_t ev = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mtp_tail_mu());
+        auto it = mtp_tail_map().find(self);
+        if (it == mtp_tail_map().end() || it->second.ev == nullptr || !it->second.pending) {
+            return true;
+        }
+        it->second.pending = false;
+        ev = it->second.ev;
     }
-    it->second.pending = false;
-    const cudaError_t se = cudaEventSynchronize(it->second.ev);
+    const cudaError_t se = cudaEventSynchronize(ev);
     if (se != cudaSuccess) {
         if (err) *err = std::string("mtp draft tail sync: ") + cudaGetErrorString(se);
         (void) cudaGetLastError();
@@ -336,7 +341,6 @@ std::unordered_map<const MtpDrafter*, MtpAdaptiveSpec>& mtp_adaptive_map() {
     return mp;
 }
 void mtp_adaptive_spec_reset(const MtpDrafter* self) {
-    if (!mtp_adaptive_spec_enabled()) return;
     std::lock_guard<std::mutex> lk(mtp_adaptive_mu());
     mtp_adaptive_map().erase(self);
 }

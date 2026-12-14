@@ -36,7 +36,7 @@
                         // writes the rows of Dm the combine reads.  Not with a layer the fused kernels take (they are the faster path on the
                         // cards that have them), (in a build with MMQ) a layer the CPU share took experts of, a peer, STRATA_MMQ_DIRECT / _WS, the WMMA tiles, STRATA_PF_GROUP_SCRATCH, NVFP4
                         // tails, Hadamard-folded or nibble layers; and only for groups of 256 entries or more (native_expert_i8_prompt).
-                        const bool i8_group_env = env_cfg::prefill_group_gather();   // the group walk's own switch: the I8 launches ride on it
+                        const bool i8_group_env = run_group_gather;   // the group walk's own switch: the I8 launches ride on it
                         strata::kernels::NativeExpertLayout i8_L{};
                         bool i8_l = false;
                         bool i8_few = false;   // the few-rows route: the layer's groups run on native_expert_grouped, the activations as quantize_q8_1_rows makes them
@@ -114,7 +114,9 @@
 #endif
                             }
                             if (fz_fp4) fp4_tc::quantize_act(m.mixed, T, N, m.Xq, m.cs);
-                            else fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
+                            else if (!(m.mixed_h != nullptr && !had_gu && !had_d &&
+                                       fused::h11p_wanted() && fused::h11p_takes_pair(mmq_gt, mmq_dt)))
+                                fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
                         }
                         if (i8_l) {   // the layer's T tokens as q8_1 rows, once (the grouped kernels' activations)
                             static std::atomic<bool> said{false};
@@ -223,7 +225,7 @@
                             // products beat the per-group MMQ at this layer's rows per expert, H can be q8_1 in one pass
                             // (no Hadamard, NVFP4 or FP4 rows; not STRATA_DBG_NAN, which reads H in floats), and not the
                             // fused layout (its Hq holds stream_all_min() - 1 tokens' rows).
-                            const bool ws_dbg = env_cfg::dbg_nan();
+                            const bool ws_dbg = dbg_nan;
                             const double ws_u = n > 0 ? (double) rows_local / (double) n : 0.0;
                             if (ws::mode() != 0 && m.xoff_dev != nullptr && m.ws_chunks != nullptr && n > 0 && !ws_dbg &&
                                 lay.native && m.cache != nullptr && m.host_res != nullptr && !wmma_l &&

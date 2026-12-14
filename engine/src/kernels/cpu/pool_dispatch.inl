@@ -42,8 +42,12 @@ void ExpertPool::native_rows(int e, int r0, int r1) {
 void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
     if (per_worker_) {   // task j on worker j, once per batch; the host has none (it never calls this for such a batch)
         if (id < 0 || id >= n_) return;
-        // Guard against a worker that captured an older epoch before leaving park and woke into a newer per_worker_ batch.
-        if ((uint32_t) (head_.load(std::memory_order_acquire) >> 32) != epoch) return;
+        // Guard against a worker that captured an older epoch before leaving park and woke into a newer per_worker_ batch
+        // (or saw per_worker_=true while head_ still holds an already-exhausted normal batch with hi >= hn).
+        const uint64_t h = head_.load(std::memory_order_acquire);
+        const uint32_t hn = (uint32_t) (h >> 16) & 0xffffu;
+        const uint32_t hi = (uint32_t) h & 0xffffu;
+        if ((uint32_t) (h >> 32) != epoch || hi >= hn) return;
         wstate_[(size_t) id].state.store(id, std::memory_order_relaxed);
         if (mode_ == 9) prefetch_task(id);
         else {
@@ -212,13 +216,15 @@ void ExpertPool::run_phase(int mode, int n_tasks, bool per_worker) {
     if (host_works_ && !per_worker) drain(-1, host_scratch_, e);
     wait_done(n_tasks);
     const int64_t dg_c = dg ? now_ns() : 0;
-    wait_parked("after a phase");
-    if (dg) {
-        const int64_t dg_d = now_ns();
-        dg_wp_before_ns_ += dg_b - dg_a;
-        dg_phase_ns_ += dg_c - dg_pub_ns_.load(std::memory_order_relaxed);
-        dg_wp_after_ns_ += dg_d - dg_c;
-        ++dg_phases_;
+    if (numa_phase() || dg) {
+        wait_parked("after a phase");
+        if (dg) {
+            const int64_t dg_d = now_ns();
+            dg_wp_before_ns_ += dg_b - dg_a;
+            dg_phase_ns_ += dg_c - dg_pub_ns_.load(std::memory_order_relaxed);
+            dg_wp_after_ns_ += dg_d - dg_c;
+            ++dg_phases_;
+        }
     }
     // Each slice's stamp is stored after its last `done` increment, so `wait_done` can return before it lands; the
     // thread that stored it has parked again since (it left the park to claim), and that re-park is what the wait
@@ -245,7 +251,6 @@ void ExpertPool::run_split(ExpertJob* jobs, int n) {
     run_phase(1, n * parts_a_);
     for (int e = 0; e < n; ++e) act_quant_q8_1(split_[(size_t) e].ff, FF, split_[(size_t) e].a2);
     run_phase(2, n * parts_b_);
-    mode_ = 0;
     if (dg) ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
@@ -302,11 +307,11 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
         ms_drain_ += std::chrono::duration<double, std::milli>(t3 - t0).count();
     }
     multi_bytes += (int64_t) n * (int64_t) BLOB;
-    mode_ = 0;
 }
 
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, NativeArithmetic arithmetic) {
     if (n <= 0) return;
+    NativeEnvBatchScope env_batch_scope;
     const bool dg = diag_pool_on();
     const auto t0 = dg ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     // more distinct experts than buffers: run them in batches

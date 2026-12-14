@@ -41,10 +41,10 @@ __device__ __forceinline__ int s2_dp4a(int a, int b, int c) {
 __device__ __forceinline__ float warp_sum(float v) {
 #if STRATA_S2_GRP_DPP_W32
     v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xf, 0xf, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xf, 0xf, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xf, 0xf, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, true));
     return v;
 #else
 #pragma unroll
@@ -56,10 +56,10 @@ __device__ __forceinline__ float warp_sum(float v) {
 __device__ __forceinline__ float warp_max_xor(float v) {
 #if STRATA_S2_GRP_DPP_W32
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xf, 0xf, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xf, 0xf, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xf, 0xf, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x168, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x164, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x162, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x161, 0xf, 0xf, false)));
     return v;
 #else
 #pragma unroll
@@ -408,9 +408,9 @@ __device__ __forceinline__ float row_dot_cpu_order(const uint8_t* codes, const u
     }
     // _mm_add_ps(low128, high128), then two _mm_hadd_ps. The pair order is 4, 1, 2.
 #if STRATA_S2_GRP_DPP_W32
-    acc = __fadd_rn(acc, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(acc), 0x164, 0xf, 0xf, false)));
-    acc = __fadd_rn(acc, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(acc), 0x161, 0xf, 0xf, false)));
-    acc = __fadd_rn(acc, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(acc), 0x162, 0xf, 0xf, false)));
+    acc = __fadd_rn(acc, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(acc), 0x164, 0xf, 0xf, true)));
+    acc = __fadd_rn(acc, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(acc), 0x161, 0xf, 0xf, true)));
+    acc = __fadd_rn(acc, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(acc), 0x162, 0xf, 0xf, true)));
 #else
     acc = __fadd_rn(acc, __shfl_down_sync(kWarpFullMask, acc, 4, 8));
     acc = __fadd_rn(acc, __shfl_down_sync(kWarpFullMask, acc, 1, 8));
@@ -509,7 +509,7 @@ __global__ void __launch_bounds__(128, 4)
 hit_select_multi_kernel(const int32_t* __restrict__ ids, const int32_t* __restrict__ res_row, int n,
                         int n_expert, int32_t* __restrict__ slot, int32_t* __restrict__ dst,
                         int32_t* __restrict__ count) {
-    __shared__ int warp_count[4];
+    __shared__ __align__(16) int warp_count[4];
     const int i = threadIdx.x, lane = i & 31, warp = i >> 5;
     int s = -1;
     if (i < n) {
@@ -595,8 +595,8 @@ gu_grouped_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t*
                   const uint8_t* __restrict__ x_q8_0, const float* __restrict__ x_scales,
                   float* __restrict__ gate_up, int cap_entries) {
     // SoA [GMAX][8][H / 32]: eliminates 8-way LDS bank conflicts on stride-8 int loads/stores.
-    __shared__ int xs_q[GMAX][8][H / 32];
-    __shared__ float xs_d[GMAX][H / 32];
+    __shared__ __align__(16) int xs_q[GMAX][8][H / 32];
+    __shared__ __align__(16) float xs_d[GMAX][H / 32];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int e0 = grp_start[g] + SKIP, ne = min(grp_start[g + 1] - e0, GMAX);
@@ -650,8 +650,8 @@ down_grouped_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_
                     const uint8_t* __restrict__ h_q8_0, const float* __restrict__ h_scales,
                     float* __restrict__ out) {
     // SoA [GMAX][8][FF / 32]: eliminates LDS bank conflicts on stride-8 int reads in the hot loop.
-    __shared__ int hs_q[GMAX][8][FF / 32];
-    __shared__ float hs_d[GMAX][FF / 32];
+    __shared__ __align__(16) int hs_q[GMAX][8][FF / 32];
+    __shared__ __align__(16) float hs_d[GMAX][FF / 32];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int e0 = grp_start[g] + SKIP, ne = min(grp_start[g + 1] - e0, GMAX);
@@ -714,8 +714,8 @@ gu_grouped_t_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_
                     const uint8_t* __restrict__ x_q8_0, const float* __restrict__ x_scales,
                     float* __restrict__ gate_up, int cap_entries) {
     constexpr int NC = H / 32;
-    __shared__ int xs_w[8 * MAX_E * NC];
-    __shared__ int2 xs_dh[MAX_E * NC];
+    __shared__ __align__(16) int xs_w[8 * MAX_E * NC];
+    __shared__ __align__(16) int2 xs_dh[MAX_E * NC];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int e0 = grp_start[g] + SKIP, ne = min(grp_start[g + 1] - e0, GMAX);
@@ -812,8 +812,8 @@ down_grouped_t_kernel(const unsigned long long* __restrict__ grp_ptr, const int3
                       const uint8_t* __restrict__ h_q8_0, const float* __restrict__ h_scales,
                       float* __restrict__ out) {
     constexpr int NC = FF / 32;
-    __shared__ int hs_w[8 * MAX_E * NC];
-    __shared__ int2 hs_dh[MAX_E * NC];
+    __shared__ __align__(16) int hs_w[8 * MAX_E * NC];
+    __shared__ __align__(16) int2 hs_dh[MAX_E * NC];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int e0 = grp_start[g] + SKIP, ne = min(grp_start[g + 1] - e0, GMAX);

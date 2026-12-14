@@ -1,5 +1,6 @@
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/layer_knapsack_cache.hpp"
 #include "strata/core/expert_cache_refuse.hpp"
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
 #include "strata/core/wddm_anti_sawtooth.hpp"
@@ -501,6 +502,13 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
 #if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
     if (blob_bytes > 1 && sota_expert_cache_hook_active()) {
         sota_expert_cache_emit_telemetry_once("expert_cache.open", n_layers, n_expert, n_slots, blob_bytes);
+    }
+    if (blob_bytes > 1 && layer_knapsack_cache_enabled()) {
+        const std::uint64_t clamped = clamp_knapsack_vram_budget(static_cast<std::uint64_t>(want));
+        std::fprintf(stderr,
+                     "strata: STRATA_LAYER_KNAPSACK_CACHE=1: knapsack budget active (requested=%.2f GiB, clamped=%.2f GiB, layers=%lld, experts=%lld)\n",
+                     (double) want / 1073741824.0, (double) clamped / 1073741824.0,
+                     (long long) n_layers, (long long) n_expert);
     }
 #endif
     return true;

@@ -79,7 +79,20 @@ __device__ __forceinline__ float dotf(int d) { return __int_as_float(d) - MAGICF
 
 // ---- the load stage: a 32-value sub-block's bytes into registers, then int8 and scales
 __device__ __forceinline__ uint32_t ld16(const uint8_t* p) { return *(const uint16_t*) p; }
+#if defined(__HIPCC__)
+__device__ __forceinline__ uint32_t ld32(const uint8_t* p) {
+    uint32_t v;
+    __builtin_memcpy(&v, p, 4);
+    return v;
+}
+__device__ __forceinline__ uint2 ld64(const uint8_t* p) {
+    uint2 v;
+    __builtin_memcpy(&v, p, 8);
+    return v;
+}
+#else
 __device__ __forceinline__ uint32_t ld32(const uint8_t* p) { return ld16(p) | (ld16(p + 2) << 16); }
+#endif
 __device__ __forceinline__ float half_at(uint32_t w) { return __half2float(__ushort_as_half((unsigned short) w)); }
 
 // NVFP4's UE4M3 scale byte, halved (the E2M1 values are doubled): 0 and 0x7F (NaN) are 0.
@@ -159,9 +172,21 @@ template <int T, int NW> __device__ __forceinline__ void load_unit(const uint8_t
         w[0] = ld32(bp + 2 + 4 * ib); w[1] = ld32(bp + 34 + 4 * ib);
         w[2] = ld16(bp) | ((uint32_t) bp[66 + ib] << 16) | ((uint32_t) bp[74 + ib] << 24);
     } else if constexpr (T == T_IQ3_XXS) {
-        w[0] = ld32(bp + 2 + 8 * ib); w[1] = ld32(bp + 6 + 8 * ib); w[2] = ld32(bp + 66 + 4 * ib); w[3] = ld16(bp);
+#if defined(__HIPCC__)
+        const uint2 q01 = ld64(bp + 2 + 8 * ib);
+        w[0] = q01.x; w[1] = q01.y;
+#else
+        w[0] = ld32(bp + 2 + 8 * ib); w[1] = ld32(bp + 6 + 8 * ib);
+#endif
+        w[2] = ld32(bp + 66 + 4 * ib); w[3] = ld16(bp);
     } else if constexpr (T == T_IQ3_S) {
-        w[0] = ld32(bp + 2 + 8 * ib); w[1] = ld32(bp + 6 + 8 * ib); w[2] = ld32(bp + 74 + 4 * ib);
+#if defined(__HIPCC__)
+        const uint2 q01 = ld64(bp + 2 + 8 * ib);
+        w[0] = q01.x; w[1] = q01.y;
+#else
+        w[0] = ld32(bp + 2 + 8 * ib); w[1] = ld32(bp + 6 + 8 * ib);
+#endif
+        w[2] = ld32(bp + 74 + 4 * ib);
         w[3] = ld16(bp) | ((uint32_t) bp[66 + ib] << 16) | ((uint32_t) ((bp[106 + ib / 2] >> (4 * (ib & 1))) & 15) << 24);
     } else if constexpr (T == T_IQ4_XS) {
 #pragma unroll

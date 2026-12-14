@@ -194,8 +194,7 @@
         const bool one = T == 1;
         // a decode batch of up to 8 rows takes the router and the shared expert's gate in one product too (rows of 257) when the fused
         // router follows; the prompt chunks and the checks keep the separate products
-        const bool no_ext = std::getenv("STRATA_Q36_NO_EXT") != nullptr;
-        const bool ext = one || (fast_k && !no_ext && !verify_k && T <= kGemmT && g.n_expert == 256 && Kp == 8);
+        const bool ext = one || (fast_k && !no_ext_step && !verify_k && T <= kGemmT && g.n_expert == 256 && Kp == 8);
         if (ext) f32mm(L.router_ext, h, logits_r, N, (int) g.n_expert + 1, T);
         else f32mm(L.router, h, logits_r, N, (int) g.n_expert, T);
         // the hybrid rows path: a batch of up to hybrid_t rows; when only the MTP block is hybrid, its every batch
@@ -234,13 +233,13 @@
             int64_t maxr = 0;
             if (mql || lhy(li)) {
                 CK(cudaMemsetAsync(rcnt, 0, (size_t) ne * 4, st));
-                k_route_count<<<grid1(n_ent), kThreads, 0, st>>>(ids, (int) n_ent, rcnt);
+                k_route_count<<<grid1(n_ent), kThreads, 0, st>>>(ids, (int) n_ent, ne, rcnt);
             }
             if (mql) {
                 // MMQ: the entries sorted by expert on the device, gate+up as one [2 FF] product per expert, SwiGLU, down
                 // into rows the combine reads through entry -> sorted row
                 k_route_scan<<<1, 32, 0, st>>>(rcnt, ne, rbounds, rcur, rmax);
-                k_route_scatter<<<grid1(n_ent), kThreads, 0, st>>>(ids, (int) n_ent, Kp, rcur, ent_dst, ent_tok, rinv);
+                k_route_scatter<<<grid1(n_ent), kThreads, 0, st>>>(ids, (int) n_ent, ne, Kp, rcur, ent_dst, ent_tok, rinv);
                 CK(cudaMemcpyAsync(hpin + 10, rmax, 4, cudaMemcpyDeviceToHost, st));
             }
             if (lhy(li)) CK(cudaMemcpyAsync(h_cnt + li * g.n_expert, rcnt, (size_t) ne * 4, cudaMemcpyDeviceToHost, st));
@@ -325,14 +324,19 @@
     /// their greedy picks (`pick`).  `verify`: a verify window (the GDN state left for commit()).
     void forward(int T, int64_t p0, int heads, bool graph_mode, bool verify) {
         if (T <= 0) return;
+#if defined(STRATA_Q36_CPU_POOL)
+        strata::kernels::cpu::NativeEnvBatchScope env_batch_scope;
+#endif
+        no_ext_step = q36_env_flag("STRATA_Q36_NO_EXT");
+        peer_vs_c0_step = q36_env_peer_vs_c0();
         const auto& g = m->g;
         const int N = (int) g.n_embd;
         if (main_hybrid && T > hybrid_t && use_pf) {
-            std::vector<int> seq;
-            seq.reserve(m->layers.size());
+            stream_seq_buf.clear();
+            stream_seq_buf.reserve(m->layers.size());
             for (size_t l = 0; l < m->layers.size(); ++l)
-                if (lhy(l)) seq.push_back((int) l);
-            stream_begin(seq);
+                if (lhy(l)) stream_seq_buf.push_back((int) l);
+            stream_begin(stream_seq_buf);
         }
         K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok, T, N, x, st);
         if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(x, d_img, d_map, N);   // a picture's cells take its rows
@@ -383,6 +387,11 @@
     /// hmtp gets each row's normed output.  `draft`: logits of the last row and its pick (`pick_m`).
     void forward_mtp(int T, int64_t p0, const float* seeds, bool draft, bool graph_mode) {
         if (T <= 0) return;
+#if defined(STRATA_Q36_CPU_POOL)
+        strata::kernels::cpu::NativeEnvBatchScope env_batch_scope;
+#endif
+        no_ext_step = q36_env_flag("STRATA_Q36_NO_EXT");
+        peer_vs_c0_step = q36_env_peer_vs_c0();
         const auto& g = m->g;
         const int N = (int) g.n_embd;
         if (main_hybrid && lhy(m->layers.size()) && T > hybrid_t && use_pf) stream_begin({(int) m->layers.size()});

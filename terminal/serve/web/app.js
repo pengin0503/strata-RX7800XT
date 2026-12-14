@@ -87,7 +87,7 @@ function showTab(name) {
   if (tab === "images") $("img-prompt").focus();
   if (location.hash.slice(1) !== tab) history.replaceState(null, "", tab === "chat" ? location.pathname : `#${tab}`);
   if (tab === "chat") $("input").focus();
-  if (tab === "monitor") loadMcp();
+  if (tab === "monitor") { loadMcp(); wakePoll(0); }
   if (tab === "about") loadConfig();
   if (lastMetrics) render(lastMetrics);
 }
@@ -214,7 +214,7 @@ function setMetric(key, value, unit, sub, why) {
 }
 
 let lastMetrics = null, metricsFailures = 0, keyWarned = false, mcpTick = 0;
-let metricsEpoch = 0, pollTimer = null;
+let metricsEpoch = 0, pollTimer = null, pollInFlight = false, pollDueAt = 0;
 // After Load or Unload returns, a poll that started earlier can still say the opposite. Hold the POST's state until a later
 // poll agrees, or until the first poll that started after the POST arrives. (PR #3550 by sakuumomo)
 let metricsHold = null;
@@ -226,8 +226,33 @@ function metricsAgree(live, state) {
 }
 // #7063: the 401 messages say where the key comes from, in one more sentence
 const keyFrom = () => tr("toast.keyFrom", "That is the key the server was started with: --api-key, STRATA_API_KEY, the run config's api_key, or the sk-strata- key that strata launch made when sharing beyond this computer.");
+function nextPollDelay() {
+  const live = lastMetrics && lastMetrics.live;
+  const activeState = live && (live.state === "reading" || live.state === "generating" || live.queued > 0);
+  if (tab === "monitor" || busy != null || imageBusy || modelOp != null || activeState) return 1000;
+  return 3000;
+}
+function schedulePoll(ms) {
+  clearTimeout(pollTimer);
+  if (document.hidden) { pollTimer = null; pollDueAt = 0; return; }
+  pollDueAt = Date.now() + ms;
+  pollTimer = setTimeout(poll, ms);
+}
+function wakePoll(maxWaitMs = 0) {
+  if (!webStarted || document.hidden || pollInFlight) return;
+  if (maxWaitMs <= 0) {
+    clearTimeout(pollTimer); pollTimer = null; pollDueAt = 0;
+    poll();
+    return;
+  }
+  if (!pollTimer || pollDueAt > Date.now() + maxWaitMs) schedulePoll(maxWaitMs);
+}
 async function poll() {
+  if (document.hidden || pollInFlight) { if (document.hidden) { pollTimer = null; pollDueAt = 0; } return; }
+  clearTimeout(pollTimer); pollTimer = null; pollDueAt = 0;
+  pollInFlight = true;
   const epoch = ++metricsEpoch;
+  let holdRetry = false;
   try {
     const r = await fetch(reqShowAll ? "metrics?requests=all" : "metrics", {headers: headers()});
     if (r.status === 401) {
@@ -236,21 +261,24 @@ async function poll() {
     } else if (r.ok) {
       const m = await r.json();
       if (metricsHold && epoch <= metricsHold.after && !metricsAgree(m.live, metricsHold.state)) {
-        clearTimeout(pollTimer); pollTimer = setTimeout(poll, 1000);
-        return;
+        holdRetry = true;
+      } else {
+        if (metricsHold && (metricsAgree(m.live, metricsHold.state) || epoch > metricsHold.after)) metricsHold = null;
+        lastMetrics = m;
+        metricsFailures = 0;
+        render(lastMetrics);
       }
-      if (metricsHold && (metricsAgree(m.live, metricsHold.state) || epoch > metricsHold.after)) metricsHold = null;
-      lastMetrics = m;
-      metricsFailures = 0;
-      render(lastMetrics);
     } else {
       throw new Error(`HTTP ${r.status}`);
     }
   } catch (e) {
     if (++metricsFailures === 3) setPill("error", tr("pill.unreachable", "Server not reachable"));
+  } finally {
+    pollInFlight = false;
   }
+  if (holdRetry) { schedulePoll(1000); return; }
   if (tab === "monitor" && ++mcpTick % 10 === 0) loadMcp();       // server states change rarely: every 10 s
-  clearTimeout(pollTimer); pollTimer = setTimeout(poll, 1000);
+  schedulePoll(nextPollDelay());
 }
 
 function setPill(state, text) {
@@ -267,7 +295,11 @@ function fitHeader() {
   header.classList.remove("st-header--clip");
   if (header.scrollWidth > header.clientWidth) header.classList.add("st-header--clip");
 }
-window.addEventListener("resize", fitHeader);
+let fitHeaderRaf = 0;
+window.addEventListener("resize", () => {
+  if (fitHeaderRaf) return;
+  fitHeaderRaf = requestAnimationFrame(() => { fitHeaderRaf = 0; fitHeader(); });
+});
 
 // ------------------------------------------------------------------ Load / Unload (POST /load, /unload: the header button)
 // Metrics stay "unloaded" until the engine is READY, so a turn or an image job on this page has to paint Loading itself.
@@ -339,6 +371,7 @@ $("unload-btn").onclick = async () => {
   }
   modelOp = loadingNow ? "load" : "unload";
   modelButton(now);
+  wakePoll(1000);
   if (loadingNow) toast("info", tr("model.loadingToast", "Loading the model"), tr("model.fewMinutes", "This can take a few minutes."));
   const remember = (state) => {
     if (!lastMetrics) lastMetrics = {};
@@ -871,7 +904,7 @@ function renderMcp() {
   $("mcp-sum").textContent = servers.length ? `${fmt(mcpInfo.tools)} tools · ${ready.length} of ${servers.length} servers connected` : "";
   $("mcp-row-sub").textContent = mcpInfo.tools ? `${fmt(mcpInfo.tools)} tools from ${ready.map((s) => s.name).join(", ")}; the model calls them when it decides to`
                                                : "no server is connected yet (see the Monitor)";
-  $("mcp-list").innerHTML = servers.map((s) => {
+  const mcpHtml = servers.map((s) => {
     const [cls, text] = MCP_STATE[s.status] || ["", s.status];
     const info = s.info && s.info.name ? ` · ${s.info.name}${s.info.version ? ` ${s.info.version}` : ""}` : "";
     return `<div class="mcp-server"><div class="mcp-server__head"><span class="st-badge ${cls}">${esc(text)}</span>` +
@@ -880,6 +913,8 @@ function renderMcp() {
       (s.tools.length ? `<div class="mcp-server__tools">${s.tools.map((t) => `<span class="chip" title="${esc(t.description || "")}">${esc(t.tool)}</span>`).join("")}</div>` : "") +
       `</div>`;
   }).join("");
+  const mcpListEl = $("mcp-list");
+  if (mcpListEl._lastHtml !== mcpHtml) { mcpListEl._lastHtml = mcpHtml; mcpListEl.innerHTML = mcpHtml; }
 }
 
 // ------------------------------------------------------------------ Model settings (GET / POST /config, #564)
@@ -1156,8 +1191,19 @@ window.addEventListener("pagehide", () => {
   if (busy && busy.controller) busy.controller.abort();
 });
 window.addEventListener("pageshow", (event) => {
-  if (event.persisted) { hydrateToolImages(document); if (!pollTimer) poll(); }
+  if (event.persisted) { hydrateToolImages(document); if (!pollTimer && !document.hidden) poll(); }
 });
+let webStarted = false;
+const syncWebVisibility = () => {
+  document.documentElement.toggleAttribute("data-window-hidden", document.hidden);
+  if (document.hidden) {
+    clearTimeout(pollTimer); pollTimer = null; pollDueAt = 0;
+  } else if (webStarted && !pollTimer && !pollInFlight) {
+    poll();
+  }
+};
+syncWebVisibility();
+document.addEventListener("visibilitychange", syncWebVisibility);
 function safeToolMedia(url) { return typeof url === "string" && RE_TOOL_MEDIA.test(url); }
 function toolImages(t) {
   return (t.images || []).filter((im) => safeToolMedia(im.url)).map((im) =>
@@ -1214,44 +1260,55 @@ function onTool(m, x) {
 // patch only the active tail block per requestAnimationFrame instead of rebuilding
 // the entire message DOM on every frame.
 const _streamTpl = document.createElement("template");
-function parseStreamFragment(html, withMath, withToolImages) {
+function appendStreamFragment(parent, html, withMath, withToolImages) {
   _streamTpl.innerHTML = html;
   const frag = _streamTpl.content;
-  if (withToolImages) hydrateToolImages(frag);
-  if (withMath) StrataMath.hydrate(frag);
-  return frag;
+  const added = Array.from(frag.childNodes);
+  parent.appendChild(frag);
+  if (withToolImages) {
+    for (const n of added) {
+      if (n.nodeType === 1) hydrateToolImages(n);
+    }
+  }
+  if (withMath) StrataMath.hydrateNodes(added);
 }
 function findSafeMarkdownSplit(text, from, mathEnabled) {
-  let pos = from, safe = from, inFence = false, inDollar = false, bracketDepth = 0;
+  let pos = from, safe = from, inFence = false, inDollar = false, bracketDepth = 0, parenDepth = 0;
   const len = text.length;
   while (pos < len) {
     const nl = text.indexOf("\n", pos);
     const hasNl = nl >= 0;
     const end = hasNl ? nl : len;
-    const line = text.slice(pos, end);
+    const line = text.slice(pos, end).replace(/\r$/, "");
     const nextPos = hasNl ? nl + 1 : len;
     if (!inFence) {
       if (line.startsWith("```") && !line.slice(3).includes("`")) {
         inFence = true;
       } else {
         if (mathEnabled) {
+          let inCode = false;
           for (let i = 0; i < line.length; i++) {
-            if (line[i] === "\\") {
+            const ch = line[i];
+            if (ch === "`") { inCode = !inCode; continue; }
+            if (inCode) continue;
+            if (ch === "\\") {
               const nxt = line[i + 1];
               if (nxt === "[") { bracketDepth++; i++; continue; }
               if (nxt === "]") { if (bracketDepth > 0) bracketDepth--; i++; continue; }
+              if (nxt === "(") { parenDepth++; i++; continue; }
+              if (nxt === ")") { if (parenDepth > 0) parenDepth--; i++; continue; }
               i++; continue;
             }
-            if (line[i] === "$" && line[i + 1] === "$") { inDollar = !inDollar; i++; }
+            if (ch === "$" && line[i + 1] === "$") { inDollar = !inDollar; i++; }
           }
         }
-        if (hasNl && !line.trim() && !inDollar && bracketDepth === 0) {
+        if (hasNl && !line.trim() && !inDollar && bracketDepth === 0 && parenDepth === 0) {
           safe = nextPos;
         }
       }
     } else if (/^```[ \t]*$/.test(line)) {
       inFence = false;
-      if (hasNl && !inDollar && bracketDepth === 0) safe = nextPos;
+      if (hasNl && !inDollar && bracketDepth === 0 && parenDepth === 0) safe = nextPos;
     }
     pos = nextPos;
   }
@@ -1331,7 +1388,7 @@ function updateAssistant(el, m, streaming) {
     const tSig = toolsFingerprint(tools);
     const mathOn = !!settings.math;
     let st = el._stream;
-    const canIncrement = st && el._bubbleMode === "stream" && st.math === mathOn &&
+    const canIncrement = st && st.msg === m && el._bubbleMode === "stream" && st.math === mathOn &&
       st.tSig === tSig && text.length >= st.committedLen &&
       (st.committedLen === 0 || text.startsWith(st.committedPrefix));
     if (!canIncrement) {
@@ -1346,25 +1403,26 @@ function updateAssistant(el, m, streaming) {
           prefixHtml += toolHtml(t, k) + toolImages(t);
         });
         committedLen = pos;
-        if (prefixHtml) bubble.appendChild(parseStreamFragment(prefixHtml, mathOn, true));
+        if (prefixHtml) appendStreamFragment(bubble, prefixHtml, mathOn, true);
       }
       st = {
+        msg: m,
         committedLen,
         committedPrefix: committedLen ? text.slice(0, committedLen) : "",
         committedNodes: bubble.childNodes.length,
-        textLen: -1,
+        text: null,
         tSig,
         math: mathOn,
       };
       el._stream = st;
       el._bubbleMode = "stream";
     }
-    if (st.textLen !== text.length) {
+    if (st.text !== text) {
       while (bubble.childNodes.length > st.committedNodes) bubble.lastChild.remove();
       const nextCommit = findSafeMarkdownSplit(text, st.committedLen, mathOn);
       if (nextCommit > st.committedLen) {
         const chunkHtml = answerMarkdown(text.slice(st.committedLen, nextCommit));
-        if (chunkHtml) bubble.appendChild(parseStreamFragment(chunkHtml, mathOn, false));
+        if (chunkHtml) appendStreamFragment(bubble, chunkHtml, mathOn, false);
         st.committedLen = nextCommit;
         st.committedPrefix = text.slice(0, nextCommit);
         st.committedNodes = bubble.childNodes.length;
@@ -1372,9 +1430,9 @@ function updateAssistant(el, m, streaming) {
       const tailText = text.slice(st.committedLen);
       if (tailText) {
         const tailHtml = answerMarkdown(tailText);
-        if (tailHtml) bubble.appendChild(parseStreamFragment(tailHtml, mathOn, false));
+        if (tailHtml) appendStreamFragment(bubble, tailHtml, mathOn, false);
       }
-      st.textLen = text.length;
+      st.text = text;
     }
     bubble.classList.add("cursor");
   } else {
@@ -1659,6 +1717,7 @@ async function generateReply(opts = {}) {
   busy = {controller, msg: m, cut: false, cutAfterTool: false};
   setBusy(true);
   paintLive();
+  wakePoll(1000);
 
   const body = {model: health.model, messages: finishing ? finishMessages(m) : apiMessages(), stream: true,
                 reasoning_effort: finishing ? "none" : settings.thinking};
@@ -1690,42 +1749,52 @@ async function generateReply(opts = {}) {
     }
     const reader = r.body.getReader(), dec = new TextDecoder();
     let buf = "";
+    const handleSseLine = (rawLine) => {
+      const line = rawLine.trim();
+      if (!line.startsWith("data:")) return;                  // ": keep-alive" comments while a long prompt is read
+      const data = line.slice(5).trim();
+      if (data === "[DONE]") return;
+      let j;
+      try { j = JSON.parse(data); } catch (e) { return; }
+      if (j.error) throw new Error(j.error.message || tr("toast.engineError", "the engine reported an error"));
+      if (j.usage) usage = j.usage;
+      if (j.strata_mcp) {
+        onTool(m, j.strata_mcp);
+        // an interjection waited for a running tool: it has its result now, so the answer can stop
+        if (busy.cutAfterTool && !busy.cut && !(m.tools || []).some((t) => t.state === "running")) { busy.cut = true; controller.abort(); }
+      }
+      const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
+      const lastTool = m.tools && m.tools.length ? m.tools[m.tools.length - 1] : null;   // a new round after a tool
+      if (d.reasoning_content) {
+        if (!firstAt) firstAt = performance.now();
+        if (!thinkStart) thinkStart = performance.now();
+        if (lastTool && m.reasoning && lastTool.rat === m.reasoning.length) m.reasoning += "\n\n";
+        m.reasoning += d.reasoning_content;
+      }
+      if (d.content) {
+        if (!firstAt) firstAt = performance.now();
+        if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
+        if (lastTool && m.text && lastTool.at === m.text.length) m.text += "\n\n";
+        m.text += d.content;
+      }
+      if (!frame) frame = requestAnimationFrame(paint);
+    };
     try {
     for (;;) {
       const {value, done} = await reader.read();
-      if (done) break;
+      if (done) {
+        buf += dec.decode();
+        if (buf) {
+          for (const rem of buf.split("\n")) handleSseLine(rem);
+          buf = "";
+        }
+        break;
+      }
       buf += dec.decode(value, {stream: true});
       let pos = 0, nl;
       while ((nl = buf.indexOf("\n", pos)) >= 0) {
-        const line = buf.slice(pos, nl).trim();
+        handleSseLine(buf.slice(pos, nl));
         pos = nl + 1;
-        if (!line.startsWith("data:")) continue;              // ": keep-alive" comments while a long prompt is read
-        const data = line.slice(5).trim();
-        if (data === "[DONE]") continue;
-        let j;
-        try { j = JSON.parse(data); } catch (e) { continue; }
-        if (j.error) throw new Error(j.error.message || tr("toast.engineError", "the engine reported an error"));
-        if (j.usage) usage = j.usage;
-        if (j.strata_mcp) {
-          onTool(m, j.strata_mcp);
-          // an interjection waited for a running tool: it has its result now, so the answer can stop
-          if (busy.cutAfterTool && !busy.cut && !(m.tools || []).some((t) => t.state === "running")) { busy.cut = true; controller.abort(); }
-        }
-        const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
-        const lastTool = m.tools && m.tools.length ? m.tools[m.tools.length - 1] : null;   // a new round after a tool
-        if (d.reasoning_content) {
-          if (!firstAt) firstAt = performance.now();
-          if (!thinkStart) thinkStart = performance.now();
-          if (lastTool && m.reasoning && lastTool.rat === m.reasoning.length) m.reasoning += "\n\n";
-          m.reasoning += d.reasoning_content;
-        }
-        if (d.content) {
-          if (!firstAt) firstAt = performance.now();
-          if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
-          if (lastTool && m.text && lastTool.at === m.text.length) m.text += "\n\n";
-          m.text += d.content;
-        }
-        if (!frame) frame = requestAnimationFrame(paint);
       }
       if (pos > 0) buf = buf.slice(pos);
     }
@@ -2060,7 +2129,8 @@ async function start() {
   loadHealth().then(loadMcp);
   showTab(location.hash.slice(1) || "chat");
   if (startQuestion && tab === "chat") $("input").focus();
-  poll();
+  webStarted = true;
+  if (!document.hidden) poll();
   requestAnimationFrame(fitHeader);
 }
 start();
@@ -2075,6 +2145,7 @@ $("img-form").onsubmit = async (ev) => {
   imageBusy = true;
   $("img-go").disabled = true;
   paintLive();
+  wakePoll(1000);
   const t0 = performance.now();
   $("img-hint").textContent = "Generating\u2026 (a minute or more on a small GPU)";
   try {

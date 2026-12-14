@@ -65,9 +65,14 @@
         const auto& g = m->g;
         const int N = (int) g.n_embd, Kp = (int) m->top_k;
         const int64_t n_ent = (int64_t) T * Kp;
-        CK(cudaMemcpyAsync(h_ids, ids, (size_t) n_ent * 4, cudaMemcpyDeviceToHost, st));
-        CK(cudaMemcpyAsync(h_h, h, (size_t) T * N * 4, cudaMemcpyDeviceToHost, st));
-        CK(cudaEventRecord(ev_route, st));
+        cudaStream_t copy_st = cst ? cst : st;
+        if (cst) {
+            CK(cudaEventRecord(ev_route_ready, st));
+            CK(cudaStreamWaitEvent(cst, ev_route_ready, 0));
+        }
+        CK(cudaMemcpyAsync(h_ids, ids, (size_t) n_ent * 4, cudaMemcpyDeviceToHost, copy_st));
+        CK(cudaMemcpyAsync(h_h, h, (size_t) T * N * 4, cudaMemcpyDeviceToHost, copy_st));
+        CK(cudaEventRecord(ev_route, copy_st));
         group_entries(L, hy[li].slot_of_d, T);
         if (!xq_post) quant(h, N, T, xq);   // the experts' and the shared expert's input
         K::native_expert_grouped(L.L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
@@ -105,7 +110,7 @@
         // the rotation's sign vectors and the 4-bit slot form are card 0's: those layers keep the pool for every entry
         if (L.L.had_block != 0 || L.L.gu_nib) return 0;
         const std::vector<int>& slot0 = hy[li].slot_of;
-        const bool vs_c0 = q36_env_peer_vs_c0();   // the check: card 0's own experts
+        const bool vs_c0 = peer_vs_c0_step;        // hoisted per-forward STRATA_Q36_PEER_VS_C0
         const auto t_launch = Clock::now();   // S7: the host's own share of a launch (grouping, copies, kernels)
         h_kind.resize((size_t) n_ent);
         std::vector<int>& ent = peer_ent;
@@ -113,6 +118,10 @@
         long long miss = 0;
         for (int e = 0; e < n_ent; ++e) {
             const int x = h_ids[e];
+            if (x < 0 || (size_t) x >= slot0.size()) {
+                h_kind[(size_t) e] = 0;
+                continue;
+            }
             const int8_t k = slot0[(size_t) x] >= 0 ? (vs_c0 && P.has((int) li, x) ? 2 : 0) : (P.has((int) li, x) ? 2 : 1);
             h_kind[(size_t) e] = k;
             if (k == 2) ent.push_back(e);
@@ -209,10 +218,25 @@
         if (peer_on) CK(cudaEventRecord(peer.ev_xq, st));
         const int n_peer = peer_on ? peer_share(li, T) : 0;
         // the missed entries per expert (up to MAXT tokens per job)
+        if (T <= 0) return;
         jobs.clear();
-        std::vector<char> quantized((size_t) T, 0);
+        hy_quantized.assign((size_t) T, 0);
+        if (hy_open_slot.size() < (size_t) g.n_expert) hy_open_slot.assign((size_t) g.n_expert, -1);
+        for (int tx : hy_open_touched) {
+            if (tx >= 0 && (size_t) tx < hy_open_slot.size()) hy_open_slot[(size_t) tx] = -1;
+        }
+        hy_open_touched.clear();
+        struct HySlotResetGuard {
+            std::vector<int>& slot;
+            std::vector<int>& touched;
+            ~HySlotResetGuard() {
+                for (int tx : touched) {
+                    if (tx >= 0 && (size_t) tx < slot.size()) slot[(size_t) tx] = -1;
+                }
+                touched.clear();
+            }
+        } hy_slot_guard{hy_open_slot, hy_open_touched};
         int n_cpu = 0;
-        std::map<int, size_t> open;   // expert -> its job with room
         const bool defer = rows_deferred && li < m->layers.size();
         if (defer) {
             if (row_ids.size() < m->layers.size()) row_ids.resize(m->layers.size());
@@ -220,6 +244,10 @@
         }
         for (int e = 0; e < n_ent; ++e) {
             const int x = h_ids[e];
+            if (x < 0 || x >= (int) g.n_expert || (size_t) x >= H.slot_of.size() || (size_t) x >= H.score.size()) {
+                h_miss[e] = 0;
+                continue;
+            }
             if (!defer) H.score[(size_t) x] += 1.0;
             // Only read h_kind when peer_share populated it (n_peer > 0); otherwise fall back cleanly to card-0/CPU split.
             const int8_t k = n_peer > 0 ? h_kind[(size_t) e] : (int8_t) (H.slot_of[(size_t) x] < 0 ? 1 : 0);
@@ -228,18 +256,20 @@
             if (k == 2 && cpu_chk == nullptr) continue;   // the second card computes this entry's row
             if (k != 2) ++n_cpu;
             const int t = e / Kp;
-            if (!quantized[(size_t) t]) {
+            if (!hy_quantized[(size_t) t]) {
                 C::native_quant_act(H.fmt, h_h + (size_t) t * N, acts + (size_t) t * C::kNativeActBytes);
-                quantized[(size_t) t] = 1;
+                hy_quantized[(size_t) t] = 1;
             }
-            auto it = open.find(x);
-            if (it == open.end() || jobs[it->second].nt == C::MAXT) {
+            int slot_j = hy_open_slot[(size_t) x];
+            if (slot_j < 0 || jobs[(size_t) slot_j].nt == C::MAXT) {
+                if (slot_j < 0) hy_open_touched.push_back(x);
                 C::ExpertJobMulti j;
                 j.blob = L.hblobs + (size_t) x * L.stride;
+                slot_j = (int) jobs.size();
                 jobs.push_back(j);
-                it = open.insert_or_assign(x, jobs.size() - 1).first;
+                hy_open_slot[(size_t) x] = slot_j;
             }
-            C::ExpertJobMulti& j = jobs[it->second];
+            C::ExpertJobMulti& j = jobs[(size_t) slot_j];
             j.nact[j.nt] = acts + (size_t) t * C::kNativeActBytes;
             j.out[j.nt] = (k == 2 ? cpu_chk : cpu_out) + (size_t) e * N;
             ++j.nt;
@@ -254,11 +284,16 @@
             tier_wait_ms += ms_since(w0);
         }
         if (n_cpu == 0 && n_peer == 0) return;
-        CK(cudaMemcpyAsync(ecpu, cpu_out, (size_t) n_ent * N * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_miss, h_miss, (size_t) n_ent * 4, cudaMemcpyHostToDevice, st));
+        cudaStream_t copy_st = cst ? cst : st;
+        CK(cudaMemcpyAsync(ecpu, cpu_out, (size_t) n_ent * N * 4, cudaMemcpyHostToDevice, copy_st));
+        CK(cudaMemcpyAsync(d_miss, h_miss, (size_t) n_ent * 4, cudaMemcpyHostToDevice, copy_st));
+        if (cst) {
+            CK(cudaEventRecord(ev_cpu_up, cst));
+            CK(cudaStreamWaitEvent(st, ev_cpu_up, 0));
+        }
         k_merge_cpu<<<n_ent, kThreads, 0, st>>>(eparts, ecpu, d_miss, N);
         if (n_peer > 0 && cpu_chk != nullptr) {
-            const bool vs_c0 = q36_env_peer_vs_c0();
+            const bool vs_c0 = peer_vs_c0_step;
             int bad = 0, n_cmp = 0;
             if (vs_c0) {
                 // STRATA_Q36_PEER_VS_C0: the rows both cards computed, the peer's against card 0's, bit for bit
@@ -266,7 +301,9 @@
                 CK(cudaStreamSynchronize(st));
             }
             for (int e = 0; e < n_ent; ++e) {
-                if (h_kind[(size_t) e] != 2 || (vs_c0 && H.slot_of[(size_t) h_ids[e]] < 0)) continue;
+                const int xe = h_ids[e];
+                if (xe < 0 || (size_t) xe >= H.slot_of.size()) continue;
+                if (h_kind[(size_t) e] != 2 || (vs_c0 && H.slot_of[(size_t) xe] < 0)) continue;
                 ++n_cmp;
                 const float* pa = cpu_out + (size_t) e * N;
                 const float* pb = cpu_chk + (size_t) e * N;
@@ -315,13 +352,20 @@
         if (!f) { std::fprintf(stderr, "strata-q36: cannot write %s\n", tmp.c_str()); return; }
         const char magic[4] = {'S', 'T', 'R', 'P'};
         const uint32_t hdr[5] = {1u, (uint32_t) nl, (uint32_t) ne, slot_total, (uint32_t) pairs.size()};
-        std::fwrite(magic, 1, 4, f);
-        std::fwrite(hdr, sizeof(uint32_t), 5, f);
+        bool write_ok = (std::fwrite(magic, 1, 4, f) == 4) &&
+                        (std::fwrite(hdr, sizeof(uint32_t), 5, f) == 5);
         for (const auto& pr : pairs) {
+            if (!write_ok) break;
             const uint16_t e[2] = {pr.second.first, pr.second.second};
-            std::fwrite(e, sizeof(uint16_t), 2, f);
+            write_ok = (std::fwrite(e, sizeof(uint16_t), 2, f) == 2);
         }
-        std::fclose(f);
+        if (std::ferror(f)) write_ok = false;
+        if (std::fclose(f) != 0) write_ok = false;
+        if (!write_ok) {
+            std::remove(tmp.c_str());
+            std::fprintf(stderr, "strata-q36: write failed for %s\n", tmp.c_str());
+            return;
+        }
         if (std::rename(tmp.c_str(), dump_profile.c_str()) != 0)
             std::fprintf(stderr, "strata-q36: cannot rename %s\n", tmp.c_str());
     }
@@ -484,18 +528,34 @@
         for (auto& kv : row_graphs)
             if (kv.second) CK(cudaGraphExecDestroy(kv.second));
         row_graphs.clear();
+        graph_sig_set = false;
     }
 
     template <class F> void graph_run(cudaGraphExec_t& gx, F body) {
         if (!use_graph) { body(); return; }
+        const bool cur_no_ext = q36_env_flag("STRATA_Q36_NO_EXT");
+        const uint64_t cur_sig = (cur_no_ext ? 1ULL : 0ULL) | (static_cast<uint64_t>(static_cast<uint32_t>(draft_n)) << 1u);
+        if (graph_sig_set && graph_sig != cur_sig) {
+            CK(cudaStreamSynchronize(st));
+            reset_graphs();
+        }
+        graph_sig = cur_sig;
+        graph_sig_set = true;
         if (!gx) {
             cudaGraph_t graph = nullptr;
             CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-            body();
+            try {
+                body();
+            } catch (...) {
+                (void) cudaStreamEndCapture(st, &graph);
+                if (graph != nullptr) (void) cudaGraphDestroy(graph);
+                throw;
+            }
             const cudaError_t ec = cudaStreamEndCapture(st, &graph);
-            const cudaError_t ei = (ec == cudaSuccess && graph != nullptr) ? cudaGraphInstantiate(&gx, graph, 0) : ec;
+            const cudaError_t ei = (ec != cudaSuccess) ? ec : (graph != nullptr ? cudaGraphInstantiate(&gx, graph, 0) : cudaErrorUnknown);
             if (graph != nullptr) (void) cudaGraphDestroy(graph);
             if (ei != cudaSuccess) {
+                gx = nullptr;
                 if (strata::core::volta_forever_active()) {
                     (void) cudaGetLastError();
                     std::fprintf(stderr, "strata-q36: CUDA Graph instantiate returned %s under volta-forever "

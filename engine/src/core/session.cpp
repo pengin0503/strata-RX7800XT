@@ -657,7 +657,10 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
         if (l + 1 < g.n_layers && !launch_pre(l + 1, kLoopTag, err)) return false;
         gr.ms_host += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ring).count();
     }
-    if (cudaStreamSynchronize(cs) != cudaSuccess) { err = "session_loop: final sync"; return false; }
+    if ((!overlap || dump_layers != nullptr) && cudaStreamSynchronize(cs) != cudaSuccess) {
+        err = "session_loop: final sync";
+        return false;
+    }
     return true;
 }
 

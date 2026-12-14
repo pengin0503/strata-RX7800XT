@@ -55,9 +55,9 @@ _RE_SHARED_DECL = re.compile(
 )
 _RE_ALIGN16 = re.compile(
     r"(?:"
-    r"(?:__align__|alignas)\s*\(\s*(?:16|32|64|128|256|512)\s*\)"
+    r"(?:__align__|alignas)\s*\(\s*(?:16|32|64|128|256|512|1024|2048|4096)\s*\)"
     r"|alignas\s*\(\s*(?:float4|int4|uint4|double2|long2|ulong2)\s*\)"
-    r"|__attribute__\s*\(\(\s*aligned\s*\(\s*(?:16|32|64|128|256|512)\s*\)\s*\)\)"
+    r"|__attribute__\s*\(\(\s*aligned\s*\(\s*(?:16|32|64|128|256|512|1024|2048|4096)\s*\)\s*\)\)"
     r"|\bSTRATA_SHARED_ALIGN16\b"
     r")"
 )

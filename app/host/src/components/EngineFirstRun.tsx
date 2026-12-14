@@ -62,17 +62,27 @@ export function useEngineNeeded(): boolean | null {
         let live = true;
         let controller: AbortController | null = null;
         const ask = () => {
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
             controller?.abort();
             const next = new AbortController();
             controller = next;
-            return api.get<ControlStatusEngine>('/api/control/status', next.signal).then(s => {
+            void api.get<ControlStatusEngine>('/api/control/status', next.signal).then(s => {
                 if (!live || next.signal.aborted) return;
                 setNeeded(engineNeededFromStatus(s));
             }, () => { if (live && !next.signal.aborted) setNeeded(false); });
         };
-        void ask();
-        const timer = setInterval(() => void ask(), 3000);
-        return () => { live = false; controller?.abort(); clearInterval(timer); };
+        const onVisible = () => {
+            if (typeof document !== 'undefined' && document.visibilityState === 'visible') ask();
+        };
+        ask();
+        const timer = setInterval(ask, 3000);
+        if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible);
+        return () => {
+            live = false;
+            controller?.abort();
+            clearInterval(timer);
+            if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
+        };
     }, []);
     return needed;
 }
@@ -129,8 +139,8 @@ export function EngineFirstRun({ onDone }: { onDone: () => void }) {
     useEffect(() => {
         let alive = true;
         let pollController: AbortController | null = null;
-        const timer = setInterval(() => {
-            if (!started.current) return;
+        const poll = () => {
+            if (!started.current || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return;
             pollController?.abort();
             const next = new AbortController();
             pollController = next;
@@ -141,8 +151,18 @@ export function EngineFirstRun({ onDone }: { onDone: () => void }) {
                 if (r?.job?.state === 'done') setFinished(true);
                 if (r?.job && r.job.state !== 'running') started.current = false;
             }, () => { });
-        }, 700);
-        return () => { alive = false; pollController?.abort(); clearInterval(timer); };
+        };
+        const onVisible = () => {
+            if (typeof document !== 'undefined' && document.visibilityState === 'visible') poll();
+        };
+        const timer = setInterval(poll, 700);
+        if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible);
+        return () => {
+            alive = false;
+            pollController?.abort();
+            clearInterval(timer);
+            if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
+        };
     }, []);
 
     async function start() {

@@ -16,6 +16,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <limits>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -152,6 +153,10 @@ struct MixMtpDrafter {
               hipStream_t s,
               std::string& err) {
         const auto t0 = std::chrono::steady_clock::now();
+        if (ctx_len <= 0 || ctx_len > std::numeric_limits<int>::max() - 3) {
+            err = "MTP invalid ctx_len";
+            return false;
+        }
         target = &tgt;
         stream = s;
         max_ctx = ((ctx_len + 3) / 4) * 4;
@@ -256,6 +261,10 @@ struct MixMtpDrafter {
 
         // 3. Section 4 experts
         {
+            if (c.n_exp <= 0 || c.I_moe <= 0 || c.D <= 0) {
+                err = "MTP invalid expert dimensions";
+                return false;
+            }
             const uint64_t tot = f.section_bytes(4), base = f.section_offset(4);
             const size_t sx = static_cast<size_t>(c.I_moe) * 2;
             std::vector<uint8_t> raw(static_cast<size_t>(tot));
@@ -264,29 +273,47 @@ struct MixMtpDrafter {
                 const size_t n = static_cast<size_t>(std::min<uint64_t>(kStage, tot - done));
                 if (!f.reader().read_at(base + done, raw.data() + done, n, err)) return false;
             }
-            std::vector<strata::q4lite::ExpertDesc> desc(c.n_exp);
-            std::vector<size_t> offs(c.n_exp);
+            std::vector<strata::q4lite::ExpertDesc> desc(static_cast<size_t>(c.n_exp));
+            std::vector<size_t> offs(static_cast<size_t>(c.n_exp));
             size_t cur = 0;
             for (int e = 0; e < c.n_exp; ++e) {
                 const auto& en = f.expert(0, e);
-                const size_t dn_b = static_cast<size_t>(c.D) * c.I_moe / 256 * strata::q4lite::sk_bytes(en.dn_code_id);
+                const uint64_t dn_b = static_cast<uint64_t>(c.D) * static_cast<uint64_t>(c.I_moe) / 256ull *
+                                      static_cast<uint64_t>(strata::q4lite::sk_bytes(en.dn_code_id));
+                if (en.body_offset > tot || static_cast<uint64_t>(en.dn_offset) > tot - en.body_offset ||
+                    dn_b > tot - en.body_offset - static_cast<uint64_t>(en.dn_offset)) {
+                    err = "MTP expert section4 bounds overflow";
+                    return false;
+                }
+                const uint64_t payload_b = static_cast<uint64_t>(en.dn_offset) + dn_b;
+                const uint64_t aligned_b = ((static_cast<uint64_t>(sx) + payload_b + 255ull) / 256ull) * 256ull;
+                if (static_cast<uint64_t>(sx) + static_cast<uint64_t>(en.dn_offset) >
+                        static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
+                    aligned_b > static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
+                    aligned_b > std::numeric_limits<size_t>::max() - cur) {
+                    err = "MTP expert packed size overflow";
+                    return false;
+                }
                 strata::q4lite::ExpertDesc d{};
                 d.gu_code = en.gu_code_id;
                 d.dn_code = en.dn_code_id;
-                d.dn_off = static_cast<int>(sx + en.dn_offset);
-                d.body_bytes = static_cast<int>((sx + en.dn_offset + dn_b + 255) / 256 * 256);
+                d.dn_off = static_cast<int>(sx + static_cast<size_t>(en.dn_offset));
+                d.body_bytes = static_cast<int>(aligned_b);
                 d.off = cur;
-                offs[e] = cur;
+                offs[static_cast<size_t>(e)] = cur;
                 cur += static_cast<size_t>(d.body_bytes);
-                desc[e] = d;
+                desc[static_cast<size_t>(e)] = d;
             }
             std::vector<uint8_t> packed(cur, 0);
             for (int e = 0; e < c.n_exp; ++e) {
                 const auto& en = f.expert(0, e);
-                uint16_t* sxd = reinterpret_cast<uint16_t*>(packed.data() + offs[e]);
+                uint16_t* sxd = reinterpret_cast<uint16_t*>(packed.data() + offs[static_cast<size_t>(e)]);
                 for (int i = 0; i < c.I_moe; ++i) sxd[i] = 0x3C00;
-                const size_t dn_b = static_cast<size_t>(c.D) * c.I_moe / 256 * strata::q4lite::sk_bytes(en.dn_code_id);
-                std::memcpy(packed.data() + offs[e] + sx, raw.data() + en.body_offset, static_cast<size_t>(en.dn_offset) + dn_b);
+                const size_t dn_b = static_cast<size_t>(static_cast<uint64_t>(c.D) * static_cast<uint64_t>(c.I_moe) / 256ull *
+                                                        static_cast<uint64_t>(strata::q4lite::sk_bytes(en.dn_code_id)));
+                std::memcpy(packed.data() + offs[static_cast<size_t>(e)] + sx,
+                            raw.data() + en.body_offset,
+                            static_cast<size_t>(en.dn_offset) + dn_b);
             }
             check(hipMalloc(&sec4, cur), "mtp sec4");
             check(hipMemcpy(sec4, packed.data(), cur, hipMemcpyHostToDevice), "mtp sec4 h2d");
@@ -346,6 +373,11 @@ struct MixMtpDrafter {
             strata::q4lite::attn_set_kv_format(mtp_fmt);
             strata::q4lite::KvPoolSpec specs[4];
             const int n_pools = strata::q4lite::attn_kv_pool_specs(as, max_ctx, specs);
+            if (n_pools < 0 || n_pools > 4) {
+                strata::q4lite::attn_set_kv_format(prev_fmt);
+                err = "MTP invalid KV pool count";
+                return false;
+            }
             size_t kv_tot = 0, offs[4] = {0, 0, 0, 0};
             for (int i = 0; i < n_pools; ++i) { offs[i] = kv_tot; kv_tot += al(static_cast<size_t>(specs[i].full)); }
             check(hipHostMalloc(&h_mtp_kv_pinned, kv_tot, hipHostMallocMapped), "mtp kv pinned");
@@ -543,9 +575,12 @@ struct MixMtpDrafter {
             if (g) { (void)hipGraphExecDestroy(g); g = nullptr; }
         };
         drop(chain_graph);
+        chain_warmed = false;
         for (int i = 0; i <= kMaxN; ++i) {
             drop(ref_graph[i]);
+            ref_warmed[i] = false;
             drop(ref_nohead_graph[i]);
+            ref_nohead_warmed[i] = false;
         }
     }
 
@@ -694,14 +729,15 @@ struct MixMtpDrafter {
             throw;
         }
         const hipError_t end_err = hipStreamEndCapture(stream, &g);
-        if (end_err != hipSuccess) {
+        if (end_err != hipSuccess || !g) {
             if (g) (void)hipGraphDestroy(g);
-            check(end_err, tag);
+            check(end_err != hipSuccess ? end_err : hipErrorInvalidValue, tag);
         }
         hipGraphExec_t inst = nullptr;
         const hipError_t inst_err = hipGraphInstantiate(&inst, g, nullptr, nullptr, 0);
         if (g) (void)hipGraphDestroy(g);
         check(inst_err, tag);
+        if (dst) { (void)hipGraphExecDestroy(dst); dst = nullptr; }
         dst = inst;
     }
 

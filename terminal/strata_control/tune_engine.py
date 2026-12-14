@@ -638,7 +638,7 @@ class EngineHarness:
                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                         timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                                     )
-                                except Exception:          # noqa: BLE001
+                                except (OSError, subprocess.SubprocessError):
                                     pass
                                 if self._proc.poll() is None:
                                     self._proc.kill()

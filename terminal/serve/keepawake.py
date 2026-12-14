@@ -64,7 +64,7 @@ class KeepAwake:
                 held = want
         try:
             self._call(ES_CONTINUOUS)
-        except Exception:             # noqa: BLE001
+        except (OSError, AttributeError, TypeError, ValueError):
             pass
 
     def _start(self):

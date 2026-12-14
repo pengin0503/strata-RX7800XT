@@ -322,7 +322,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 def _write_state(new: Path, **fields) -> None:
     try:
-        _atomic_write_text(new / STATE_FILE, json.dumps(fields, indent=1))
+        _atomic_write_text(new / STATE_FILE, json.dumps(fields, indent=1, allow_nan=False))
     except OSError:
         pass
 
@@ -361,12 +361,12 @@ def interrupted(data: Path) -> dict | None:
     if not Path(st["from"]).is_dir():
         return None
     pid, token = st.get("pid"), st.get("token")
-    if st["state"] == "running" and isinstance(pid, int) and token and pid != os.getpid():
+    if st["state"] == "running" and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and token and pid != os.getpid():
         try:
             from strata_control import procs
             if procs.start_token(pid) == token:
                 return None
-        except Exception:
+        except (ImportError, OSError, ValueError):
             pass
     return st
 
@@ -402,7 +402,7 @@ def repoint_config(cfg_file: Path, old: Path, new: Path) -> bool:
     fixed = fix(cfg)
     if fixed == cfg:
         return False
-    _atomic_write_text(cfg_file, json.dumps(fixed, indent=2) + "\n")
+    _atomic_write_text(cfg_file, json.dumps(fixed, indent=2, allow_nan=False) + "\n")
     return True
 
 

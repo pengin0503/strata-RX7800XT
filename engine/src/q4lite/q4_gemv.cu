@@ -7,6 +7,7 @@
 #include "q4_gemv.hpp"
 #include "ling32_dev.cuh"
 #include "q4_env.hpp"
+#include "strata/core/hip_wave32_primitives.cuh"
 
 #include <cuda_fp16.h>
 
@@ -16,7 +17,7 @@ namespace strata::q4lite::gpu {
 
 namespace {
 
-// 128-bit cache-global / non-temporal load + Wave32 DPP (HIP RDNA3) / warp-shuffle (CUDA) reduction
+// 128-bit cache-global / non-temporal load + streaming weight loads on AMD HIP (bit-exact; keeps activations hot in L0/L1/MALL).
 __device__ __forceinline__ float4 q4_ldcg4(const float* p) {
 #if defined(__HIP_PLATFORM_AMD__)
     using f32x4 = float __attribute__((ext_vector_type(4)));
@@ -27,23 +28,34 @@ __device__ __forceinline__ float4 q4_ldcg4(const float* p) {
 #endif
 }
 
-__device__ __forceinline__ float q4_w32_sum_dpp(float v) {
-#if defined(__HIP_DEVICE_COMPILE__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32) && \
-    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
-    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
-#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
-#pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) v += __shfl_xor(v, off, 32);
+__device__ __forceinline__ uint32_t q4_ld_nt_u32(const uint32_t* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return __builtin_nontemporal_load(p);
 #else
-#pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    return *p;
 #endif
-    return v;
+}
+
+__device__ __forceinline__ uint2 q4_ld_nt_u2(const uint2* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+    using u32x2 = uint32_t __attribute__((ext_vector_type(2)));
+    const u32x2 v = __builtin_nontemporal_load(reinterpret_cast<const u32x2*>(p));
+    return make_uint2(v[0], v[1]);
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ int q4_w32_bcast0_i32(int v) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __shfl(v, 0, 32);
+#else
+    return __shfl_sync(0xFFFFFFFFu, v, 0);
+#endif
+}
+
+__device__ __forceinline__ float q4_w32_sum_dpp(float v) {
+    return strata::core::wave32_reduce_sum_f32(v);
 }
 
 __device__ __forceinline__ void load_s8f_lane(const uint8_t* sbp, int g, int idx0, float& eff, uint2& w) {
@@ -52,12 +64,12 @@ __device__ __forceinline__ void load_s8f_lane(const uint8_t* sbp, int g, int idx
     const uintptr_t a = reinterpret_cast<uintptr_t>(sbp + 6 + idx0);
     const uint32_t* wp = reinterpret_cast<const uint32_t*>(a & ~static_cast<uintptr_t>(3));
     if (a & 2) {
-        const uint32_t w0 = wp[0], w1 = wp[1], w2 = wp[2];
+        const uint32_t w0 = q4_ld_nt_u32(wp + 0), w1 = q4_ld_nt_u32(wp + 1), w2 = q4_ld_nt_u32(wp + 2);
         w.x = __funnelshift_r(w0, w1, 16);
         w.y = __funnelshift_r(w1, w2, 16);
     } else {
-        w.x = wp[0];
-        w.y = wp[1];
+        w.x = q4_ld_nt_u32(wp + 0);
+        w.y = q4_ld_nt_u32(wp + 1);
     }
 }
 
@@ -73,7 +85,7 @@ __device__ __forceinline__ float dot8_s8(uint2 w, const float4& xa, const float4
 
 // Unified split-K GEMV for NT <= 4 tokens over packed (FILE=false) or file-form 262-byte superblock (FILE=true) S8_K matrices.
 template <int WPR, int UNR, int NT, bool FILE>
-__global__ void __launch_bounds__(128) k_s8_split(const void* __restrict__ qv, const float* __restrict__ ep, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int out_stride) {
+__global__ void __launch_bounds__(128, NT <= 4 ? 4 : 2) k_s8_split(const void* __restrict__ qv, const float* __restrict__ ep, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int out_stride) {
     constexpr int RPB = 4 / WPR;                       // rows per block (4 warps per block)
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row_in_block = warp / WPR, part = warp & (WPR - 1);
@@ -95,7 +107,7 @@ __global__ void __launch_bounds__(128) k_s8_split(const void* __restrict__ qv, c
                 load_s8f_lane(wr + static_cast<size_t>(sb) * 262, g, idx0, eff, w);
             } else {
                 eff = er[sb * 4 + g];
-                w = *reinterpret_cast<const uint2*>(qr + sb * 256 + idx0);
+                w = q4_ld_nt_u2(reinterpret_cast<const uint2*>(qr + sb * 256 + idx0));
             }
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
@@ -112,11 +124,11 @@ __global__ void __launch_bounds__(128) k_s8_split(const void* __restrict__ qv, c
             for (int t = 0; t < NT; ++t) out[static_cast<size_t>(t) * out_stride + row] = acc[t];
         }
     } else {
-        __shared__ float part_sum[4][NT];
+        __shared__ __align__(16) float part_sum[4][NT];
 #pragma unroll
         for (int t = 0; t < NT; ++t)
             if (lane == 0) part_sum[warp][t] = acc[t];
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         if (lane == 0 && part == 0 && row < rows) {
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
@@ -131,7 +143,7 @@ __global__ void __launch_bounds__(128) k_s8_split(const void* __restrict__ qv, c
 
 // Wide windows (NT = 5..16 tokens, or opt-in HIP NT=2..4): RB rows per warp share every activation load (one float4 pair per token and superblock for RB rows instead of one per row).
 template <int WPR, int NT, int RB, bool FILE>
-__global__ void __launch_bounds__(128) k_s8_nt(const void* __restrict__ qv, const float* __restrict__ ep, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int out_stride) {
+__global__ void __launch_bounds__(128, (RB * NT <= 8) ? 4 : 2) k_s8_nt(const void* __restrict__ qv, const float* __restrict__ ep, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int out_stride) {
     constexpr int RPB = 4 / WPR;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row_in_block = warp / WPR, part = warp & (WPR - 1);
@@ -155,7 +167,7 @@ __global__ void __launch_bounds__(128) k_s8_nt(const void* __restrict__ qv, cons
                     load_s8f_lane(static_cast<const uint8_t*>(qv) + (static_cast<size_t>(rr) * nsb + sb) * 262, g, idx0, eff[r], w[r]);
                 } else {
                     eff[r] = ep[static_cast<size_t>(rr) * (K >> 6) + sb * 4 + g];
-                    w[r] = *reinterpret_cast<const uint2*>(static_cast<const int8_t*>(qv) + static_cast<size_t>(rr) * K + sb * 256 + idx0);
+                    w[r] = q4_ld_nt_u2(reinterpret_cast<const uint2*>(static_cast<const int8_t*>(qv) + static_cast<size_t>(rr) * K + sb * 256 + idx0));
                 }
             }
 #pragma unroll
@@ -180,13 +192,13 @@ __global__ void __launch_bounds__(128) k_s8_nt(const void* __restrict__ qv, cons
                     for (int t = 0; t < NT; ++t) out[static_cast<size_t>(t) * out_stride + row0 + r] = acc[r][t];
         }
     } else {
-        __shared__ float part_sum[4][RB][NT];
+        __shared__ __align__(16) float part_sum[4][RB][NT];
 #pragma unroll
         for (int r = 0; r < RB; ++r)
 #pragma unroll
             for (int t = 0; t < NT; ++t)
                 if (lane == 0) part_sum[warp][r][t] = acc[r][t];
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         if (lane == 0 && part == 0 && row0 < rows) {
 #pragma unroll
             for (int r = 0; r < RB; ++r)
@@ -234,10 +246,11 @@ void launch_s8(const void* qv, const float* ep, int rows, int K, const float* x,
 }
 
 template <bool FILE>
-void dispatch_s8(const void* qv, const float* ep, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+void dispatch_s8(const void* qv, const float* ep, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s, int nt_hip_opt) {
 #if defined(STRATA_USE_HIP)
-    const bool nt_hip = env_is_one("STRATA_Q4_GEMV_NT_HIP");
+    const bool nt_hip = (nt_hip_opt >= 0) ? (nt_hip_opt != 0) : env_is_one("STRATA_Q4_GEMV_NT_HIP");
 #else
+    (void) nt_hip_opt;
     const bool nt_hip = false;
 #endif
     for (int off = 0; off < N; off += 16) {
@@ -272,11 +285,12 @@ __device__ unsigned g_sw_fwht_ctr[kSwFwhtMaxSlots];
 __device__ __forceinline__ float siluf_sw(float x) { return x / (1.0f + expf(-x)); }
 
 // Paired gate+up dot over file-form S8_K rows: shares activation float4 loads across Wg and Wu with bit-identical accumulation order.
-template <int NT>
+template <int NT, int UNR = (NT <= 4 ? 2 : 1)>
 __device__ __forceinline__ void row_dot_s8f_pair(const uint8_t* __restrict__ wg_row, const uint8_t* __restrict__ wu_row,
                                                  int nsb, const float* __restrict__ act, int K, int N, int t0,
                                                  int lane, float ag[NT], float au[NT]) {
     const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+#pragma unroll UNR
     for (int sb = 0; sb < nsb; ++sb) {
         float eff_g, eff_u;
         uint2 wg, wu;
@@ -294,7 +308,7 @@ __device__ __forceinline__ void row_dot_s8f_pair(const uint8_t* __restrict__ wg_
 }
 
 template <int NT, bool FUSED = true>
-__global__ void __launch_bounds__(128) k_gemv2_swiglu_fwht128_s8(
+__global__ void __launch_bounds__(128, NT <= 4 ? 4 : 2) k_gemv2_swiglu_fwht128_s8(
     const uint8_t* __restrict__ Wg, const uint8_t* __restrict__ Wu,
     int rows, int K, const float* __restrict__ act, int N,
     float* __restrict__ tmp, float* __restrict__ out, int out_stride) {
@@ -304,51 +318,90 @@ __global__ void __launch_bounds__(128) k_gemv2_swiglu_fwht128_s8(
     const int t0   = blockIdx.y * NT;
     const int nsb  = K >> 8;
     const int r_base = tile * 128 + sub * 16 + warp * 4;
-    for (int ri = 0; ri < 4; ++ri) {
-        const int row = r_base + ri;
-        float ag[NT], au[NT];
-#pragma unroll
-        for (int t = 0; t < NT; ++t) ag[t] = au[t] = 0.0f;
-        const size_t roff = static_cast<size_t>(row) * nsb * 262;
-        row_dot_s8f_pair<NT>(Wg + roff, Wu + roff, nsb, act, K, N, t0, lane, ag, au);
-#pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            ag[t] = q4_w32_sum_dpp(ag[t]);
-            au[t] = q4_w32_sum_dpp(au[t]);
+    if constexpr (NT == 1) {
+        float vals[4];
+        for (int ri = 0; ri < 4; ++ri) {
+            const int row = r_base + ri;
+            float ag[1] = {0.0f}, au[1] = {0.0f};
+            const size_t roff = static_cast<size_t>(row) * nsb * 262;
+            row_dot_s8f_pair<1>(Wg + roff, Wu + roff, nsb, act, K, N, t0, lane, ag, au);
+            const float vg = q4_w32_sum_dpp(ag[0]);
+            const float vu = q4_w32_sum_dpp(au[0]);
+            if (lane == 0) vals[ri] = siluf_sw(vg) * vu;
         }
-        if (lane == 0) {
+        if (lane == 0 && t0 < N) {
+            *reinterpret_cast<float4*>(tmp + static_cast<size_t>(t0) * rows + r_base) =
+                make_float4(vals[0], vals[1], vals[2], vals[3]);
+        }
+    } else {
+        for (int ri = 0; ri < 4; ++ri) {
+            const int row = r_base + ri;
+            float ag[NT], au[NT];
 #pragma unroll
-            for (int t = 0; t < NT; ++t)
-                if (t0 + t < N)
-                    tmp[static_cast<size_t>(t0 + t) * rows + row] = siluf_sw(ag[t]) * au[t];
+            for (int t = 0; t < NT; ++t) ag[t] = au[t] = 0.0f;
+            const size_t roff = static_cast<size_t>(row) * nsb * 262;
+            row_dot_s8f_pair<NT>(Wg + roff, Wu + roff, nsb, act, K, N, t0, lane, ag, au);
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                ag[t] = q4_w32_sum_dpp(ag[t]);
+                au[t] = q4_w32_sum_dpp(au[t]);
+            }
+            if (lane == 0) {
+#pragma unroll
+                for (int t = 0; t < NT; ++t)
+                    if (t0 + t < N)
+                        tmp[static_cast<size_t>(t0 + t) * rows + row] = siluf_sw(ag[t]) * au[t];
+            }
         }
     }
     if constexpr (!FUSED) return;
     const int slot = blockIdx.y * (rows >> 7) + tile;
     if (slot < 0 || slot >= kSwFwhtMaxSlots) return;
-    __shared__ int is_last;
     __syncthreads();
-    if (threadIdx.x == 0) {
+    if constexpr (NT == 1) {
+        // Zero LDS, zero 2nd/3rd barriers: only warp 0 participates in FWHT-128 for NT=1.
+        if (warp != 0) return;
+        int last = 0;
+        if (lane == 0) {
+            __threadfence();
+            last = (atomicAdd(&g_sw_fwht_ctr[slot], 1u) == static_cast<unsigned>(kSwFwhtBpt - 1)) ? 1 : 0;
+            if (last) g_sw_fwht_ctr[slot] = 0u;
+        }
+        last = q4_w32_bcast0_i32(last);
+        if (!last) return;
         __threadfence();
-        is_last = (atomicAdd(&g_sw_fwht_ctr[slot], 1u) == static_cast<unsigned>(kSwFwhtBpt - 1)) ? 1 : 0;
+        if (t0 < N) {
+            const float* src = tmp + static_cast<size_t>(t0) * rows + tile * 128 + lane * 4;
+            const float4 v4 = q4_ldcg4(src);
+            float v[4] = { v4.x, v4.y, v4.z, v4.w };
+            strata::ling32::gpu::dev::fwht128_warp(v, lane);
+            *reinterpret_cast<float4*>(out + static_cast<size_t>(t0) * out_stride + tile * 128 + lane * 4) =
+                make_float4(v[0], v[1], v[2], v[3]);
+        }
+    } else {
+        __shared__ int is_last;
+        if (threadIdx.x == 0) {
+            __threadfence();
+            const int last = (atomicAdd(&g_sw_fwht_ctr[slot], 1u) == static_cast<unsigned>(kSwFwhtBpt - 1)) ? 1 : 0;
+            if (last) g_sw_fwht_ctr[slot] = 0u;
+            is_last = last;
+        }
+        STRATA_HIP_LDS_BARRIER();
+        if (!is_last) return;
+        __threadfence();
+        for (int t = warp; t < NT; t += 4) {
+            if (t0 + t >= N) continue;
+            const float* src = tmp + static_cast<size_t>(t0 + t) * rows + tile * 128 + lane * 4;
+            const float4 v4 = q4_ldcg4(src);
+            float v[4] = { v4.x, v4.y, v4.z, v4.w };
+            strata::ling32::gpu::dev::fwht128_warp(v, lane);
+            *reinterpret_cast<float4*>(out + static_cast<size_t>(t0 + t) * out_stride + tile * 128 + lane * 4) =
+                make_float4(v[0], v[1], v[2], v[3]);
+        }
     }
-    __syncthreads();
-    if (!is_last) return;
-    __threadfence();
-    for (int t = warp; t < NT; t += 4) {
-        if (t0 + t >= N) continue;
-        const float* src = tmp + static_cast<size_t>(t0 + t) * rows + tile * 128 + lane * 4;
-        const float4 v4 = q4_ldcg4(src);
-        float v[4] = { v4.x, v4.y, v4.z, v4.w };
-        strata::ling32::gpu::dev::fwht128_warp(v, lane);
-        *reinterpret_cast<float4*>(out + static_cast<size_t>(t0 + t) * out_stride + tile * 128 + lane * 4) =
-            make_float4(v[0], v[1], v[2], v[3]);
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) g_sw_fwht_ctr[slot] = 0u;
 }
 
-__global__ void __launch_bounds__(128) k_fwht128_tile(
+__global__ void __launch_bounds__(128, 4) k_fwht128_tile(
     const float* __restrict__ tmp, int rows, int N,
     float* __restrict__ out, int out_stride) {
     const int warp  = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -386,14 +439,14 @@ void gemv2_swiglu_fwht128_s8(const uint8_t* Wg, const uint8_t* Wu, int rows, int
     }
 }
 
-void gemv_s8f(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+void gemv_s8f(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s, int nt_hip_opt) {
     if (N <= 0 || rows <= 0 || K <= 0 || !W || !x || !out) return;
-    dispatch_s8<true>(W, nullptr, rows, K, x, N, out, out_stride, s);
+    dispatch_s8<true>(W, nullptr, rows, K, x, N, out, out_stride, s, nt_hip_opt);
 }
 
-void gemv_s8_split(const int8_t* q, const float* ep, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+void gemv_s8_split(const int8_t* q, const float* ep, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s, int nt_hip_opt) {
     if (N <= 0 || rows <= 0 || K <= 0 || !q || !ep || !x || !out) return;
-    dispatch_s8<false>(q, ep, rows, K, x, N, out, out_stride, s);
+    dispatch_s8<false>(q, ep, rows, K, x, N, out, out_stride, s, nt_hip_opt);
 }
 
 }  // namespace strata::q4lite::gpu

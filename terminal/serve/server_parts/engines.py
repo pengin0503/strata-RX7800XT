@@ -334,12 +334,12 @@ def start_exit_note(rc: int | None, exe=None) -> str:
         try:                                        # systemd-oomd ended it (serve/oomd_pacer.py): say so in plain words
             from serve.oomd_pacer import killed_words
             note += killed_words(rc)
-        except Exception:                           # noqa: BLE001 - a nicety
+        except (ImportError, OSError, ValueError, RuntimeError):
             pass
     try:                                            # 0xC0000135: say which DLL (the loader prints nothing)
         from serve.loader_diag import missing_note
         note += missing_note(rc, exe)
-    except Exception:
+    except (ImportError, OSError, ValueError, RuntimeError):
         pass
     if rc is not None and ((rc < 0 and os.name != "nt" and -rc == int(getattr(signal, "SIGILL", 4))) or
                            (rc & 0xFFFFFFFF) == 0xC000001D):
@@ -2035,7 +2035,7 @@ def get_mix_serve_lora_session(engine) -> MixServeLoraSession | None:
         )
         try:
             engine._mix_lora_session = session
-        except Exception:
+        except (AttributeError, TypeError):
             pass
     else:
         session.proc = getattr(engine, "proc", session.proc)

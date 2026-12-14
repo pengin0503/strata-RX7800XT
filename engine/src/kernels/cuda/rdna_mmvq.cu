@@ -67,7 +67,7 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "rdna_mmvq requires Wave32 on RDNA3
 
 __device__ __forceinline__ float wsum32(float v) {
 #if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32))
-#define STRATA_DPP6(val, c) __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(val), c, 0xf, 0xf, false))
+#define STRATA_DPP6(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, true))
     v += STRATA_DPP6(v, 0x161);
     v += STRATA_DPP6(v, 0x162);
     v += STRATA_DPP6(v, 0x164);
@@ -242,8 +242,10 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_kerne
 #pragma unroll UNR
     for (int sb = 0; sb < nsb; ++sb) {
         const uint8_t* b = wr + (size_t) sb * BB_Q6K;
-        const uint32_t l0 = ld32w<NT>(b + ql_off), l1 = ld32w<NT>(b + ql_off + 4);
-        const uint32_t h0 = ld32w<NT>(b + qh_off), h1 = ld32w<NT>(b + qh_off + 4);
+        const uint64_t l64 = ld64w<NT>(b + ql_off);
+        const uint64_t h64 = ld64w<NT>(b + qh_off);
+        const uint32_t l0 = (uint32_t) l64, l1 = (uint32_t) (l64 >> 32);
+        const uint32_t h0 = (uint32_t) h64, h1 = (uint32_t) (h64 >> 32);
         const int sc = (int) (int8_t) ld8w<NT>(b + sc_off);
         const float d = __half2float(__ushort_as_half(ld16w<NT>(b + 208)));
         const int w0 = q6k_unpack4(l0, h0, ns, hs);
@@ -252,8 +254,9 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_kerne
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
             const Q81* xb8 = x + (size_t) c * xs + sb * 8 + xb;
-            const int* q = reinterpret_cast<const int*>(xb8->qs) + xi;
-            const int s = dot2(w0, w1, q, 0);
+            const uint64_t q64 = ld64u(reinterpret_cast<const uint8_t*>(xb8->qs) + (xi << 2));
+            int s = dot4_s8(w0, (int) (uint32_t) q64, 0);
+            s = dot4_s8(w1, (int) (uint32_t) (q64 >> 32), s);
             acc[c] = fmaf(ds * __low2float(xb8->ds), (float) s, acc[c]);
         }
     }
@@ -413,7 +416,7 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_kq_kernel
     constexpr int BB_ = KFmt<FMT>::B;
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
-    __shared__ uint32_t s_grid[FMT == 21 ? 512 : 1];
+    __shared__ __align__(16) uint32_t s_grid[FMT == 21 ? 512 : 1];
     static_assert(sizeof(s_grid) <= kGfx1101MaxLdsBytes, "rdna_kq_kernel LDS exceeds gfx1101 64 KB/CU");
     if constexpr (FMT == 21) {
         for (int i = threadIdx.x; i < 512; i += blockDim.x) s_grid[i] = iq3s_grid[i];
@@ -444,7 +447,8 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_kq_kernel
             f1 = __half2float(__ushort_as_half(ld16w<NT>(b))) * (float) (1 + 2 * sc);
         } else if constexpr (FMT == 23) {
             const int hl = l0 >= 16 ? 4 : 0;
-            const uint32_t q0 = ld32w<NT>(b + 8 + 16 * j + (l0 & 15)), q1 = ld32w<NT>(b + 8 + 16 * j + (l0 & 15) + 4);
+            const uint64_t q64 = ld64w<NT>(b + 8 + 16 * j + (l0 & 15));
+            const uint32_t q0 = (uint32_t) q64, q1 = (uint32_t) (q64 >> 32);
             w0 = (int) iq4_lut4((q0 >> hl) & 0x0f0f0f0fu);
             w1 = (int) iq4_lut4((q1 >> hl) & 0x0f0f0f0fu);
             const uint16_t sh = ld16w<NT>(b + 2);
@@ -452,10 +456,12 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_kq_kernel
             f1 = __half2float(__ushort_as_half(ld16w<NT>(b))) * (float) (ls - 32);
         } else {
             const int qo = (FMT == 12 ? 16 : 48) + (j >> 1) * 32 + l0, ns = 4 * (j & 1);
-            uint32_t v0 = (ld32w<NT>(b + qo) >> ns) & 0x0f0f0f0fu, v1 = (ld32w<NT>(b + qo + 4) >> ns) & 0x0f0f0f0fu;
+            const uint64_t q64 = ld64w<NT>(b + qo);
+            uint32_t v0 = ((uint32_t) q64 >> ns) & 0x0f0f0f0fu, v1 = ((uint32_t) (q64 >> 32) >> ns) & 0x0f0f0f0fu;
             if constexpr (FMT == 13) {
-                v0 |= ((ld32w<NT>(b + 16 + l0) >> j) & 0x01010101u) << 4;
-                v1 |= ((ld32w<NT>(b + 16 + l0 + 4) >> j) & 0x01010101u) << 4;
+                const uint64_t h64 = ld64w<NT>(b + 16 + l0);
+                v0 |= (((uint32_t) h64 >> j) & 0x01010101u) << 4;
+                v1 |= (((uint32_t) (h64 >> 32) >> j) & 0x01010101u) << 4;
             }
             w0 = (int) v0;
             w1 = (int) v1;
@@ -476,13 +482,16 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_kq_kernel
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
             const Q81* xb8 = x + (size_t) c * xs + sb * 8 + j;
-            const int* q = reinterpret_cast<const int*>(xb8->qs) + (l0 >> 2);
+            const uint64_t xq64 = ld64u(reinterpret_cast<const uint8_t*>(xb8->qs) + l0);
+            const int xq0 = (int) (uint32_t) xq64, xq1 = (int) (uint32_t) (xq64 >> 32);
             const float d8 = __low2float(xb8->ds);
-            const int s1 = dot2(w0, w1, q, 0);
+            int s1 = dot4_s8(w0, xq0, 0);
+            s1 = dot4_s8(w1, xq1, s1);
             if constexpr (FMT == 23 || FMT == 21) {
                 acc[c] = fmaf(d8 * f1, (float) s1, acc[c]);
             } else {
-                const int s2 = dot2(0x01010101, 0x01010101, q, 0);
+                int s2 = dot4_s8(0x01010101, xq0, 0);
+                s2 = dot4_s8(0x01010101, xq1, s2);
                 acc[c] = fmaf(d8, f1 * (float) s1 - f2 * (float) s2, acc[c]);
             }
         }
@@ -542,8 +551,8 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(128, 4) rdna_q80_wmma_t8_kernel(const 
     // Double-buffered LDS with +1 int32 stride padding (9 dwords, gcd(9, 32) == 1):
     // eliminates 4-way bank conflicts AND halves hip_lds_barrier() count from 2 to 1 per K-block (1280 B total LDS).
     constexpr int kSxStride = 9;
-    __shared__ int s_x[2][16][kSxStride];  // [buf][col 0..15][8 int32 + 1 pad]
-    __shared__ float s_xd[2][16];          // [buf][col 0..15] q8_1 scale
+    __shared__ __align__(16) int s_x[2][16][kSxStride];  // [buf][col 0..15][8 int32 + 1 pad]
+    __shared__ __align__(16) float s_xd[2][16];          // [buf][col 0..15] q8_1 scale
     static_assert(sizeof(s_x) + sizeof(s_xd) <= kGfx1101MaxLdsBytes,
                   "rdna_q80_wmma_t8_kernel LDS exceeds gfx1101 64 KB/CU");
 

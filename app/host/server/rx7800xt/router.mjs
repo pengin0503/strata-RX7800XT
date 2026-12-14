@@ -40,6 +40,7 @@ import { createDocsPackEngine } from './docs-pack.mjs';
 import { createSseHub, createSseStream } from './sse-guard.mjs';
 import { RX7800XT_GSQ_RCO_PROFILES } from './gsq-rco-parity.mjs';
 import { validateRx7800xtEnv } from './env-fingerprint.mjs';
+import { detectOsRuntimeProfile, buildDrawerOsSummary } from './os-runtime-profile.mjs';
 
 const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1', 'localhost']);
 const DEFAULT_JPY_PER_KWH = 31;
@@ -350,8 +351,10 @@ export function createRx7800xtRouter({
       const derivedLevel = (caps.vramCapExceeded || caps.ramCapExceeded || ram.state === 'hard_refusal')
         ? 'RED'
         : (base.level ?? (ram.state === 'soft_pressure' ? 'YELLOW' : 'GREEN'));
+      const osProfile = buildDrawerOsSummary(detectOsRuntimeProfile({ platform, env }));
       return sendJson(res, 200, {
         level: derivedLevel,
+        osProfile,
         vramUsedGib,
         vramBudgetGib,
         vramCapExceeded: caps.vramCapExceeded,

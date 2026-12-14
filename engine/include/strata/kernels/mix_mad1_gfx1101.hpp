@@ -753,18 +753,6 @@ void launch_mix_lora_batch_2d_q8_0(
 /// in FP32 before a single write-back to d_y.
 /// When broadcast_x is false (default), d_x has shape [T * top_k, K_in];
 /// when broadcast_x is true, d_x has shape [T, K_in] and is broadcast across top_k.
-void launch_mix_lora_batch_3d_moe_f16(
-    const StrataMixLoraSlotArg* slots,
-    int n_slots,
-    const float* d_x,
-    const int32_t* d_top_ids,
-    float* d_y,
-    int T,
-    int top_k,
-    int N_out,
-    int K_in,
-    void* stream,
-    bool broadcast_x = false);
 
 /// Fused Multi-LoRA Batch 3D MoE Native Q8_0 GEMV (up to 16 slots in one kernel launch):
 /// For each active expert slot s in [0, T * top_k) with expert id e = d_top_ids[s]:

@@ -8,6 +8,8 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cerrno>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 
@@ -48,7 +50,11 @@ inline bool env_set(const char* name) noexcept {
 inline int parse_env_int(const char* name, int default_val) noexcept {
     const char* v = std::getenv(name);
     if (!v || !*v) return default_val;
-    return std::atoi(v);
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v || errno == ERANGE || parsed < INT_MIN || parsed > INT_MAX) return default_val;
+    return static_cast<int>(parsed);
 }
 
 // The FAST set is on by default for a verified R9700 (gfx1201, >= 28 GiB, name R9700; every other card refuses silently); STRATA_INK_R9700=0 turns it off, STRATA_INK_R9700_EXACT=1 asks

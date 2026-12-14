@@ -29,12 +29,13 @@ export function TaskTree({ collapsed }: {
     const [leaving, setLeaving] = useState<string | null>(null);
     const mountedRef = useRef(true);
     const leavingRef = useRef<string | null>(null), animationTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const lastTasksSigRef = useRef('');
     useEffect(() => {
         mountedRef.current = true;
         let alive = true;
         let controller: AbortController | null = null;
         const refresh = () => {
-            if (!alive)
+            if (!alive || (typeof document !== 'undefined' && document.visibilityState === 'hidden'))
                 return;
             controller?.abort();
             const next = new AbortController();
@@ -43,7 +44,12 @@ export function TaskTree({ collapsed }: {
                 tasks: TaskLeaf[];
             }>('/api/tasks', next.signal).then(r => {
                 if (alive && mountedRef.current && !next.signal.aborted && !leavingRef.current) {
-                    setTasks(Array.isArray(r?.tasks) ? r.tasks.filter(t => t && !t.archived) : []);
+                    const filtered = Array.isArray(r?.tasks) ? r.tasks.filter(t => t && !t.archived) : [];
+                    const sig = JSON.stringify(filtered);
+                    if (sig !== lastTasksSigRef.current) {
+                        lastTasksSigRef.current = sig;
+                        setTasks(filtered);
+                    }
                     setError('');
                 }
             }).catch(e => {
@@ -52,9 +58,15 @@ export function TaskTree({ collapsed }: {
                 setError(e instanceof Error ? e.message : String(e));
             });
         };
+        const onVisible = () => {
+            if (typeof document !== 'undefined' && document.visibilityState === 'visible')
+                refresh();
+        };
         refresh();
         const timer = setInterval(refresh, 5000);
         window.addEventListener('strata:tasks', refresh);
+        if (typeof document !== 'undefined')
+            document.addEventListener('visibilitychange', onVisible);
         return () => {
             alive = false;
             mountedRef.current = false;
@@ -66,6 +78,8 @@ export function TaskTree({ collapsed }: {
                 animationTimer.current = null;
             }
             window.removeEventListener('strata:tasks', refresh);
+            if (typeof document !== 'undefined')
+                document.removeEventListener('visibilitychange', onVisible);
         };
     }, []);
     async function deleteTask() {
@@ -91,6 +105,7 @@ export function TaskTree({ collapsed }: {
                 leavingRef.current = null;
                 if (!mountedRef.current)
                     return;
+                lastTasksSigRef.current = '';
                 setTasks(ts => ts.filter(t => t.id !== task.id));
                 setLeaving(null);
                 window.dispatchEvent(new Event('strata:tasks'));

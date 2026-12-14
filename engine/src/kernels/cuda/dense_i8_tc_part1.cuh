@@ -145,7 +145,7 @@ __device__ __forceinline__ float dense_i8_xmov_f32(float v) {
     if constexpr (O == 16) {
         return __int_as_float(__builtin_amdgcn_permlanex16(vi, vi, 0x76543210u, 0xfedcba98u, false, false));
     } else {
-        return __int_as_float(__builtin_amdgcn_mov_dpp(vi, 0x160 | O, 0xf, 0xf, false));
+        return __int_as_float(__builtin_amdgcn_update_dpp(vi, vi, 0x160 | O, 0xf, 0xf, false));
     }
 #else
     return __shfl_xor_sync(0xffffffffu, v, O);

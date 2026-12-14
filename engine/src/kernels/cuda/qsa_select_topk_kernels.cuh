@@ -96,8 +96,8 @@ template <int PER>
 __global__ void __launch_bounds__(TK_T, 1) block_topk_reg_kernel(const float* __restrict__ scores,
                                                                  const int32_t* __restrict__ steps, int64_t max_blocks,
                                                                  int64_t cap, int32_t* __restrict__ ids) {
-    __shared__ int hist[TK_T / 32][256];
-    __shared__ int s_warp[33];
+    __shared__ __align__(16) int hist[TK_T / 32][256];
+    __shared__ __align__(16) int s_warp[33];
     __shared__ int s_digit, s_above;
     const int64_t qi = blockIdx.x;
     const int32_t* st = steps + qi * kStepCount;
@@ -132,17 +132,12 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_reg_kernel(const float* __
             if ((key[j] & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[warp][(key[j] >> shift) & 255], w);
         }
         STRATA_HIP_LDS_BARRIER();
-        if (t < 256) {                                // fold the warps' histograms into warp 0's
-            int s = 0;
-            for (int w2 = 0; w2 < TK_T / 32; ++w2) s += hist[w2][t];
-            hist[0][t] = s;
-        }
-        STRATA_HIP_LDS_BARRIER();
-        // the digit: the first bin from the top where the count above reaches `width` (bin 0 when none of 255..1
-        // does).  Threads 0-255 (warps 0-7) prefix-sum the 256 bins in descending order via Wave32 DPP scan.
+        // FoldRelay: threads 0-255 fold the 32 per-warp histograms in descending bin order directly into `v`
+        // and immediately run the Wave32 DPP inclusive scan, eliminating the intermediate hist[0] write + barrier.
         int v = 0, x = 0;
         if (t < 256) {
-            v = hist[0][255 - t];
+            const int bin = 255 - t;
+            for (int w2 = 0; w2 < TK_T / 32; ++w2) v += hist[w2][bin];
             x = qsa_warp_incl_scan_i32(v, lane);
             if (lane == 31) s_warp[warp] = x;
         }
@@ -162,7 +157,8 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_reg_kernel(const float* __
         STRATA_HIP_LDS_BARRIER();
         prefix |= (uint32_t) s_digit << shift;
         above = s_above;
-        STRATA_HIP_LDS_BARRIER();
+        // Next iteration clears its own warp-local hist[warp][*] (already read before the barrier above) and
+        // does not overwrite s_digit/s_above until after two CTA barriers, so no trailing barrier is needed.
     }
     const uint32_t thr = prefix;
     const int64_t eq_budget = width - above;
@@ -177,13 +173,30 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_reg_kernel(const float* __
         else if (key[j] == thr) eq += w;
     }
     int tot;
-    const int eq_before = block_excl_scan(eq, s_warp, tot);
-    int64_t my_eq = eq_budget - eq_before;
-    if (my_eq < 0) my_eq = 0;
-    if (my_eq > eq) my_eq = eq;
-    const int sel = gt + (int) my_eq;
-    int64_t wpos = block_excl_scan(sel, s_warp, tot);
-    int64_t eq_left = my_eq;
+    int64_t wpos = 0;
+    int64_t eq_left = 0;
+    // Single-pass packed scan when total gt < width <= 4095 (always true for QSA topk=2048) and total eq <= 270336 < 2^19:
+    // low 12 bits hold gt_before (no carry into bit 12), high 20 bits hold eq_before (fits in signed int32).
+    if (width <= 4095) {
+        const int packed = block_excl_scan(gt + (eq << 12), s_warp, tot);
+        const int gt_before = packed & 4095;
+        const int eq_before = packed >> 12;
+        const int eq_b = (int) eq_budget;
+        const int eq_prior = eq_before < eq_b ? eq_before : eq_b;
+        int my_eq = eq_b - eq_before;
+        if (my_eq < 0) my_eq = 0;
+        if (my_eq > eq) my_eq = eq;
+        wpos = (int64_t) (gt_before + eq_prior);
+        eq_left = my_eq;
+    } else {
+        const int eq_before = block_excl_scan(eq, s_warp, tot);
+        int64_t my_eq = eq_budget - eq_before;
+        if (my_eq < 0) my_eq = 0;
+        if (my_eq > eq) my_eq = eq;
+        const int sel = gt + (int) my_eq;
+        wpos = block_excl_scan(sel, s_warp, tot);
+        eq_left = my_eq;
+    }
 #pragma unroll
     for (int j = 0; j < PER; ++j) {
         const int64_t b = b0 + j;
@@ -208,7 +221,7 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_wide_kernel(const float* _
                                                                   const int32_t* __restrict__ steps, int64_t max_blocks,
                                                                   int64_t cap, int32_t* __restrict__ ids) {
     if (ONLY_FAILED && !g_tk_fail[blockIdx.x]) return;
-    __shared__ int hist[TK_T / 32][256];
+    __shared__ __align__(16) int hist[TK_T / 32][256];
     __shared__ int s_gt[TK_T / 32], s_eq[TK_T / 32], s_warp[8];
     __shared__ int s_digit, s_above;
     const int64_t qi = blockIdx.x;
@@ -423,11 +436,11 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
                                                                   const int32_t* __restrict__ steps, int64_t max_blocks,
                                                                   int64_t cap, int32_t* __restrict__ ids) {
 #if STRATA_SEL_CLUSTER
-    extern __shared__ uint32_t keys[];                  // this CTA's blocks' keys
+    extern __shared__ __align__(16) uint32_t keys[];                  // this CTA's blocks' keys
     __shared__ __align__(16) int hin[2][CL_N][256];     // the cluster's histograms, slot = the pushing rank
     __shared__ __align__(16) int hloc[2][256];          // this CTA's histogram
-    __shared__ unsigned long long cnt[CL_N];            // per rank: its cells above thr (low 32 bits) and at it (high)
-    __shared__ unsigned long long s_warp[33];
+    __shared__ __align__(16) unsigned long long cnt[CL_N];            // per rank: its cells above thr (low 32 bits) and at it (high)
+    __shared__ __align__(16) unsigned long long s_warp[33];
     __shared__ uint32_t s_prefix;
     __shared__ int s_above;
     const unsigned rank = cl_rank();
@@ -642,7 +655,7 @@ template <int PASS>
 __global__ void __launch_bounds__(MT_T, 4) block_topk_multi_hist_kernel(const float* __restrict__ scores,
                                                                         const int32_t* __restrict__ steps,
                                                                         int64_t max_blocks, int32_t* __restrict__ scratch) {
-    __shared__ int h[MT_W][256];
+    __shared__ __align__(16) int h[MT_W][256];
     __shared__ int s_w[MT_W], s_ex[256], s_i;
     const MtQuery m = mt_query(steps);
     if (m.all) return;
@@ -777,7 +790,7 @@ __global__ void __launch_bounds__(MT_T, 4) block_topk_multi_emit_kernel(const fl
                                                                         int64_t max_blocks, int64_t cap,
                                                                         int32_t* __restrict__ ids,
                                                                         const int32_t* __restrict__ scratch) {
-    __shared__ unsigned long long s_w[MT_W];
+    __shared__ __align__(16) unsigned long long s_w[MT_W];
     const MtQuery m = mt_query(steps);
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     int32_t* out = ids + (int64_t) blockIdx.y * cap;

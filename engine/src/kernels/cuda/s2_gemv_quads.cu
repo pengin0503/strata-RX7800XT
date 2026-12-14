@@ -33,7 +33,7 @@ constexpr int CODES_PER_BYTE_S2 = 4;
 __global__ void s2_gemv_quads_kernel(const uint16_t* __restrict__ x, const uint8_t* __restrict__ codes,
                                      const float* __restrict__ scales, float* __restrict__ y, long long n_in,
                                      long long n_out, int threads_per_row) {
-    extern __shared__ float partial[];
+    extern __shared__ __align__(16) float partial[];
     const long long o = blockIdx.x;
     if (o >= n_out) return;
     const int tid = threadIdx.x;

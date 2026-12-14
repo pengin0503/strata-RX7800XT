@@ -51,7 +51,7 @@ __device__ __forceinline__ void mix_mad1_gemv_batch_core(
     int chunk_base,
     uint32_t mad_a,
     uint32_t mad_b) {
-    __shared__ float smem[NUM_WAVES][CHUNK_ROWS * T + 1];  // odd wave stride eliminates RDNA3 LDS bank conflicts
+    __shared__ __align__(16) float smem[NUM_WAVES][CHUNK_ROWS * T + 1];  // odd wave stride eliminates RDNA3 LDS bank conflicts
     const int tid = threadIdx.x;
     const int wave_id = tid >> 5;
     const int lane = tid & 31;
@@ -295,7 +295,7 @@ moe_batched_gate_up_batch_kernel(
     int n_embd,
     uint32_t mad_a,
     uint32_t mad_b) {
-    __shared__ float smem[8][kChunkRows];
+    __shared__ __align__(16) float smem[8][kChunkRows];
     const int chunk_base = static_cast<int>(blockIdx.x) * kChunkRows;
     const int flat_slot = static_cast<int>(blockIdx.y);  // 0 .. T*top_k - 1
     const int tok = flat_slot / top_k;
@@ -337,7 +337,7 @@ moe_batched_down_combine_batch_kernel(
     uint32_t mad_a,
     uint32_t mad_b) {
     constexpr int kDownChunk = 8;
-    __shared__ float smem[4][kDownChunk];
+    __shared__ __align__(16) float smem[4][kDownChunk];
     const int chunk_base = static_cast<int>(blockIdx.x) * kDownChunk;
     const int tok = static_cast<int>(blockIdx.y);
     const int tid = threadIdx.x;
@@ -586,7 +586,7 @@ mix_hc_down_inject_bf16_batch_kernel(
     int hc,
     int HD) {
     // 1 row per block, 4 Wave32s split K=HD -> 260 blocks on 60 CUs (zero 65-block tail effect!)
-    __shared__ float s_wave[4][T | 1];  // odd inner stride eliminates LDS bank conflicts at T=2,4
+    __shared__ __align__(16) float s_wave[4][T | 1];  // odd inner stride eliminates LDS bank conflicts at T=2,4
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -641,7 +641,7 @@ mix_hc_up_mix_bf16_batch_kernel(
     int D) {
     // Process 4 consecutive d columns per block; read t_in (<=5 KiB, L0/L1-resident) directly
     // to eliminate 4-way s_t LDS bank conflicts & barrier, and pad s_acc inner dim to 5 (conflict-free).
-    __shared__ float s_acc[4][T][5];  // [k][t][warp], padded to avoid 2-3-way bank conflicts
+    __shared__ __align__(16) float s_acc[4][T][5];  // [k][t][warp], padded to avoid 2-3-way bank conflicts
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;

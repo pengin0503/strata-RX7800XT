@@ -82,7 +82,7 @@ def save(settings: LaunchSettings, name: str | None = None) -> LaunchSettings:
     previous = load(name, missing_ok=True)
     s = settings.copy(name=name)
     s.created = (previous.created if previous else None) or s.created or now_text()
-    _private_write(path, (json.dumps(s.to_dict(), indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8"))
+    _private_write(path, (json.dumps(s.to_dict(), indent=2, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode("utf-8"))
     return s
 
 

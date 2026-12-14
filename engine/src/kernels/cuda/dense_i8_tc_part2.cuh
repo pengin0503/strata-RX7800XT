@@ -38,8 +38,8 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
     constexpr bool kNeedXs = (GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K || GTYPE == kTypeQ2_K);
 
     __shared__ alignas(16) int8_t s_xq[MAX_T * 256];
-    __shared__ float s_dx[MAX_T * 8];
-    __shared__ float s_xs[kNeedXs ? (MAX_T * 8 * kXsMul) : 1];
+    __shared__ __align__(16) float s_dx[MAX_T * 8];
+    __shared__ __align__(16) float s_xs[kNeedXs ? (MAX_T * 8 * kXsMul) : 1];
     __shared__ alignas(16) uint32_t s_w[16][MAX_U32];
     __shared__ alignas(16) uint32_t s_grid[grid_u32_of<GTYPE>()];
     stage_type_grid<GTYPE>(s_grid, tid, 256);
@@ -446,7 +446,7 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
 
     // Reduce the 8 warps' partial sums using s_w as scratch (8 * MAX_T * 16 floats <= 8 * 16 * 16 * 4 = 8 KB;
     // use a dedicated small 4 KB / 8 KB smem buffer).
-    __shared__ float s_red[8][MAX_T][16];
+    __shared__ __align__(16) float s_red[8][MAX_T][16];
 #pragma unroll
     for (int nt = 0; nt < NTILES; ++nt) {
         const int t0 = nt * 8 + 2 * tig;

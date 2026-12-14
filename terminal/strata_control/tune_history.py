@@ -192,7 +192,7 @@ class HistoryStore:
             note=note)
         with self.index.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"schema_version": SCHEMA_VERSION, **rec.to_dict()},
-                                sort_keys=True) + "\n")
+                                sort_keys=True, allow_nan=False) + "\n")
         return rec
 
     def records(self) -> list[HistoryRecord]:

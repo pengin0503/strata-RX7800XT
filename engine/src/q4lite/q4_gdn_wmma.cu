@@ -26,7 +26,7 @@ __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x
 #include "q4_gdn_wmma_g11.inc"
 #include "q4_gdn_wmma_g12.inc"
 
-__global__ void k_h16_to_f32(const uint16_t* __restrict__ y16, float* __restrict__ y, size_t n) {
+__global__ void __launch_bounds__(256) k_h16_to_f32(const uint16_t* __restrict__ y16, float* __restrict__ y, size_t n) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) y[i] = __half2float(__ushort_as_half(y16[i]));
 }

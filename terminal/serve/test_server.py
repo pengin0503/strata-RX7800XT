@@ -5793,7 +5793,7 @@ class ModelAliases(unittest.TestCase):
         for path in ("/v1/models/does-not-exist", "/models/does-not-exist"):
             req = urllib.request.Request(self.base + path)
             try:
-                urllib.request.urlopen(req)
+                urllib.request.urlopen(req, timeout=10)
                 self.fail(f"expected 404 on {path}")
             except urllib.error.HTTPError as e:
                 self.assertEqual(e.code, 404)

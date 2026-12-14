@@ -37,7 +37,7 @@ def _install_dirs() -> list[Path]:
         from strata_control import discovery
         out.append(discovery.app_install_dir())
         out += [pl.path for pl in discovery.places(here=ENGINE)]
-    except Exception:
+    except (ImportError, OSError, AttributeError):
         pass
     return out
 

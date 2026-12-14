@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 namespace strata::core {
@@ -52,24 +53,38 @@ struct OctaveGroupMeta {
 };
 
 inline void octave_quantize_group32(const float* src, int bits, OctaveGroupMeta& meta, uint8_t* q_out) noexcept {
-    const int qmax = (1 << bits) - 1;
-    float mn = src[0], mx = src[0];
-    for (int i = 1; i < 32; ++i) {
-        mn = std::min(mn, src[i]);
-        mx = std::max(mx, src[i]);
+    if (src == nullptr || q_out == nullptr) {
+        meta.min_val = 0.0f;
+        meta.scale = 0.0f;
+        return;
     }
-    const float range = mx - mn;
+    const int clamped_bits = std::max(1, std::min(8, bits));
+    const int qmax = (1 << clamped_bits) - 1;
+    auto sanitize = [](float v) noexcept -> float { return std::isfinite(v) ? v : 0.0f; };
+    float mn = sanitize(src[0]);
+    float mx = mn;
+    for (int i = 1; i < 32; ++i) {
+        const float v = sanitize(src[i]);
+        mn = std::min(mn, v);
+        mx = std::max(mx, v);
+    }
+    const double range = static_cast<double>(mx) - static_cast<double>(mn);
     meta.min_val = mn;
-    meta.scale = (range > 1e-12f) ? (range / static_cast<float>(qmax)) : 0.0f;
-    const float inv_s = (meta.scale > 0.0f) ? (1.0f / meta.scale) : 0.0f;
+    const double scale_d = (range > 1e-12) ? (range / static_cast<double>(qmax)) : 0.0;
+    const float scale_f = static_cast<float>(scale_d);
+    meta.scale = (std::isfinite(scale_f) && scale_f > 0.0f) ? scale_f : 0.0f;
+    const double inv_s = (meta.scale > 0.0f) ? (1.0 / static_cast<double>(meta.scale)) : 0.0;
     for (int i = 0; i < 32; ++i) {
-        int q = static_cast<int>(std::lround((src[i] - mn) * inv_s));
+        const double v = static_cast<double>(sanitize(src[i]));
+        const double scaled = (v - static_cast<double>(mn)) * inv_s;
+        int q = std::isfinite(scaled) ? static_cast<int>(std::lround(scaled)) : 0;
         q = std::max(0, std::min(qmax, q));
         q_out[i] = static_cast<uint8_t>(q);
     }
 }
 
 inline void octave_dequantize_group32(const OctaveGroupMeta& meta, const uint8_t* q_in, float* dst) noexcept {
+    if (q_in == nullptr || dst == nullptr) return;
     for (int i = 0; i < 32; ++i) {
         dst[i] = meta.min_val + static_cast<float>(q_in[i]) * meta.scale;
     }

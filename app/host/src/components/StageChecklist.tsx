@@ -20,8 +20,16 @@ export function StageChecklist({ summary, streaming, startedAt, finishedDuration
 
   useEffect(() => {
     if (!streaming) return;
-    const t = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(t);
+    const tick = () => {
+      if (typeof document === 'undefined' || !document.hidden) setNow(Date.now());
+    };
+    tick();
+    const t = setInterval(tick, 1000);
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', tick);
+    return () => {
+      clearInterval(t);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', tick);
+    };
   }, [streaming]);
 
   const total = summary.items.length;

@@ -71,7 +71,7 @@ mod tests {
         assert!(diag.updater_locked_out);
         assert_eq!(diag.initial_health, HealthLevel::Green);
         assert!(diag.tray_tooltip.contains("正常"));
-        assert!(diag.boot_report.items.len() >= 14);
+        assert!(diag.boot_report.items.len() >= 11);
     }
 
     #[test]

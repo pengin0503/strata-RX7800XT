@@ -123,7 +123,7 @@ def _inputs(a) -> dict:
     elif drafting.normalize(mode) in ("auto", "mtp") and not getattr(a, "no_split", False) and _split_expected({**cfg, "drafting": mode}, args, bool(getattr(a, "engines_unloading", False))):
         a._split = True                                      # the plan says so (the app's Models screen and its load read it); asked with the choice in hand, as the Terminal does
         mode = "mtp"                                         # the all-cards split engine runs the MTP draft layer: the app fetches that, not DFlash2's drafter
-    parallel = cfg.get("parallel") if isinstance(cfg.get("parallel"), int) else 0
+    parallel = cfg.get("parallel") if isinstance(cfg.get("parallel"), int) and not isinstance(cfg.get("parallel"), bool) else 0
     slot_drafts = False
     if str(backend or "").lower() == "cuda" and drafting.request_count(args, parallel) in drafting.SLOT_DRAFT_REQUESTS:     # (the card is only read for a start that could be in the class)
         sig = _signals(a, {"backend": backend, "archs": archs})
@@ -170,7 +170,7 @@ def _is_inkling_drafting(a) -> bool:
             cfg = json.loads(p.read_text(encoding="utf-8-sig"))
             if model and str(cfg.get("model_name") or "").lower() == str(model).strip().lower() and inkling_kind.is_inkling(cfg):
                 return True
-    except Exception:
+    except (OSError, ValueError, TypeError, KeyError):
         pass
     return False
 

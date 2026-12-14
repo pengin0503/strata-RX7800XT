@@ -13,22 +13,25 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import math
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, List
 
 
 def group_confidence_score(token_logprobs: List[float], window: int = 16) -> float:
     """DeepConf-high score: minimum sliding-window mean logprob (higher is more confident)."""
-    if not token_logprobs:
+    vals = [float(x) for x in token_logprobs if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x))]
+    if not vals:
         return -10.0
-    if len(token_logprobs) <= window:
-        return sum(token_logprobs) / len(token_logprobs)
-    best_min = 0.0
-    cur = sum(token_logprobs[:window])
-    best_min = cur / window
-    for i in range(window, len(token_logprobs)):
-        cur += token_logprobs[i] - token_logprobs[i - window]
-        best_min = min(best_min, cur / window)
+    win = max(1, int(window))
+    if len(vals) <= win:
+        return sum(vals) / len(vals)
+    cur = sum(vals[:win])
+    best_min = cur / win
+    for i in range(win, len(vals)):
+        cur += vals[i] - vals[i - win]
+        best_min = min(best_min, cur / win)
     return best_min
 
 
@@ -41,6 +44,8 @@ def sample_trajectory(endpoint: str, model: str, prompt: str, temp: float = 0.6,
         "max_tokens": 2048,
         "logprobs": True,
     }
+    if urllib.parse.urlparse(endpoint).scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported endpoint URL scheme: {endpoint!r}")
     req = urllib.request.Request(
         endpoint,
         data=json.dumps(payload).encode("utf-8"),
@@ -51,7 +56,13 @@ def sample_trajectory(endpoint: str, model: str, prompt: str, temp: float = 0.6,
         data = json.loads(resp.read().decode("utf-8"))
     ch = data["choices"][0]
     content = ch["message"]["content"]
-    lps = [float(t["logprob"]) for t in ((ch.get("logprobs") or {}).get("content") or [])]
+    lps: List[float] = []
+    for t in ((ch.get("logprobs") or {}).get("content") or []):
+        if not isinstance(t, dict):
+            continue
+        raw_lp = t.get("logprob")
+        if isinstance(raw_lp, (int, float)) and not isinstance(raw_lp, bool) and math.isfinite(float(raw_lp)):
+            lps.append(float(raw_lp))
     return {"seed": seed, "content": content, "deepconf": group_confidence_score(lps)}
 
 
@@ -70,6 +81,8 @@ def pairwise_judge(endpoint: str, model: str, prompt: str, a: str, b: str) -> st
         "max_tokens": 8,
         "chat_template_kwargs": {"enable_thinking": False},
     }
+    if urllib.parse.urlparse(endpoint).scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported endpoint URL scheme: {endpoint!r}")
     req = urllib.request.Request(
         endpoint,
         data=json.dumps(payload).encode("utf-8"),

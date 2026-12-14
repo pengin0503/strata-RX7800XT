@@ -405,8 +405,8 @@ __global__ void __launch_bounds__(W2_NT, 2) gemm_iq_f16_w2_kernel(const uint8_t*
     constexpr int NL = w2_nl<TY>(), NSUB = tr::raw_k / W2_KT;
     __shared__ __align__(128) __half xs[W2_RB * W2_LD];
     __shared__ __align__(128) __half ys[W2_CB * W2_LD];
-    __shared__ uint2 tab[tr::ntab];
-    __shared__ uint32_t raw[W2_RB * tr::segw_s];
+    __shared__ __align__(16) uint2 tab[tr::ntab];
+    __shared__ __align__(16) uint32_t raw[W2_RB * tr::segw_s];
 
     const int e = blockIdx.y / ch_per_e, ch = blockIdx.y % ch_per_e;
     const int c0 = bounds[e] + ch * W2_CB, r1 = bounds[e + 1];

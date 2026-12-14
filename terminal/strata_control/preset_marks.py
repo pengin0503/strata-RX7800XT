@@ -57,7 +57,7 @@ def _write(path: Path, data: dict) -> None:
     descriptor, temp = tempfile.mkstemp(prefix=".recheck-", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump(data, stream, indent=1, sort_keys=True)
+            json.dump(data, stream, indent=1, sort_keys=True, allow_nan=False)
             stream.write("\n")
         _atomic_mod.replace(temp, path)
     finally:

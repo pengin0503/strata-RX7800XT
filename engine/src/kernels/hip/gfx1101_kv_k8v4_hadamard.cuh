@@ -98,7 +98,7 @@ __device__ __forceinline__ float wave32_xor(float v) {
         return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
     } else {
         static_assert(MASK == 1 || MASK == 2 || MASK == 4 || MASK == 8, "invalid DPP row_xmask");
-        return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | MASK, 0xF, 0xF, false));
+        return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 | MASK, 0xF, 0xF, false));
     }
 #else
     return __shfl_xor_sync(kWave32Mask, v, MASK, 32);
@@ -521,6 +521,7 @@ inline ErrorT launch_pack_k8v4(const K8V4Pools& pools, const float* k_in, const 
                                const int32_t* pos_arr, int64_t pos0, int n_tokens, int n_kv_heads,
                                int head_dim, bool rotate_k, bool rotate_v, StreamT stream) {
     if (n_tokens <= 0 || n_kv_heads <= 0) return (ErrorT) 0;
+    if (n_tokens > 65535 || n_kv_heads > 65535) return hipErrorInvalidValue;
     if (k_in == nullptr || v_in == nullptr ||
         pools.k_q == nullptr || pools.k_scale == nullptr ||
         pools.v_q4 == nullptr || pools.v_scale == nullptr) {

@@ -575,6 +575,8 @@ public:
         // 2. Count PrimaryGpu blocks and collect demotable/promotable candidates in a single pass.
         std::vector<size_t> demotable;
         std::vector<size_t> promotable;
+        demotable.reserve(n);
+        promotable.reserve(n);
         uint32_t cur_gpu = 0;
         const bool finite_needle = std::isfinite(needle_score_threshold);
         for (size_t i = 0; i < n; ++i) {

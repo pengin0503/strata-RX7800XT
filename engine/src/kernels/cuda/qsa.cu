@@ -225,7 +225,7 @@ __global__ void __launch_bounds__(1024, 1) indexer_key_append_kernel(
     float* __restrict__ pooled, int32_t* __restrict__ block_pos,
     int idx_dim, int r, int n_rot, const float* __restrict__ cos_tab,
     const float* __restrict__ sin_tab, const int32_t* __restrict__ mtab) {
-    extern __shared__ double s_mean[];
+    extern __shared__ __align__(16) double s_mean[];
     const int d = threadIdx.x;
     const int pos = (int) __ldg(pos_dev);
     const int b = pos / r;
@@ -283,7 +283,7 @@ __global__ void __launch_bounds__(1024, 1) qsa_index_kernel(
     const int32_t* __restrict__ step, float* __restrict__ cell_scores) {
     const long long n_bid = (long long) __ldg(step + kStepNBid);
     const long long n_kv = (long long) __ldg(step + kStepNKv);
-    __shared__ double s_dot[32];
+    __shared__ __align__(16) double s_dot[32];
     const long long b = blockIdx.x;
     if (b > n_bid) return;
     const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -328,8 +328,8 @@ __global__ void __launch_bounds__(TOPK_THREADS, 2) topk_kernel(
     const float* __restrict__ scores, const int32_t* __restrict__ step, int* __restrict__ out_ids) {
     const long long n_kv = (long long) __ldg(step + kStepNKv);
     const long long width = (long long) __ldg(step + kStepWidth);
-    __shared__ int s_a[TOPK_THREADS];
-    __shared__ int s_b[TOPK_THREADS];
+    __shared__ __align__(16) int s_a[TOPK_THREADS];
+    __shared__ __align__(16) int s_b[TOPK_THREADS];
     __shared__ int s_tot;
     __shared__ long long s_cgt;
     const int t = threadIdx.x;
@@ -486,7 +486,7 @@ __global__ void __launch_bounds__(1024, 1) qsa_attend_kernel(
     int n_head, int n_head_kv, int head_dim,
     float* __restrict__ attn, float* __restrict__ weights) {
     const long long n_ids = (long long) __ldg(step + kStepWidth);
-    extern __shared__ float s_w[];  // 32 floats for reductions + CAPACITY floats for scores/weights
+    extern __shared__ __align__(16) float s_w[];  // 32 floats for reductions + CAPACITY floats for scores/weights
     float* red = s_w;
     float* w = s_w + 32;
     const int h = blockIdx.x;

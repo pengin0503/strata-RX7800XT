@@ -119,7 +119,7 @@ __device__ __forceinline__ void q8_up_reduce_rs_lo(const GrMulti& m, const float
 template <int T>
 __global__ void __launch_bounds__(THREADS, (T <= 4) ? 2 : 1) gr_down_q8_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
     __shared__ __align__(16) float xs[T][Q8_KC];
-    __shared__ float red[WARPS][T + 1];
+    __shared__ __align__(16) float red[WARPS][T + 1];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int rg = blockIdx.x, kc = blockIdx.y, c = kc / Q8_CPS;
     const bool inj = rg == Q8_RG;
@@ -188,8 +188,8 @@ template <int T>
 __global__ void __launch_bounds__(THREADS, 2) gr_up_q8_kernel(GrMulti m, const float* __restrict__ part,
                                                               const float* __restrict__ ssg) {
     __shared__ __align__(16) float lo[T][LR];
-    __shared__ float rsS[T][HC];
-    __shared__ float g[T][HC][UPM_COLS + 1];
+    __shared__ __align__(16) float rsS[T][HC];
+    __shared__ __align__(16) float g[T][HC][UPM_COLS + 1];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int d0 = blockIdx.x * UPM_COLS;
     q8_up_reduce_rs_lo<T, THREADS>(m, part, ssg, rsS, lo, t);
@@ -253,9 +253,9 @@ template <int T, int G = 1>
 __global__ void __launch_bounds__(Q32_THREADS, 1) gr_up_q8_q32_kernel(GrMulti m, const float* __restrict__ part,
                                                                       const float* __restrict__ ssg) {
     __shared__ __align__(16) float lo[T][LR];
-    __shared__ float rsS[T][HC];
-    __shared__ float g[T][HC][Q32_COLS + 1];
-    __shared__ float mixed_s[T][Q32_COLS + 1];
+    __shared__ __align__(16) float rsS[T][HC];
+    __shared__ __align__(16) float g[T][HC][Q32_COLS + 1];
+    __shared__ __align__(16) float mixed_s[T][Q32_COLS + 1];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int d0 = blockIdx.x * Q32_COLS;
     constexpr int RPW8 = HC * Q32_COLS / Q32_WARPS;     // 8 rows per warp
@@ -356,7 +356,7 @@ __global__ void __launch_bounds__(THREADS, (T <= 4) ? 2 : 1) gr_down_q8_fast_ker
     constexpr int P = pow2_ceil(T);
     constexpr int RG_ = LR / (WARPS * RPW);
     __shared__ __align__(16) float xs[T][Q8_KC];
-    __shared__ float red[WARPS][T + 1];
+    __shared__ __align__(16) float red[WARPS][T + 1];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int rg = blockIdx.x, kc = blockIdx.y, c = kc / Q8_CPS;
     const bool inj = rg == RG_;
@@ -455,7 +455,7 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_q8_sm70_kernel(GrMulti m, 
     constexpr int P = pow2_ceil(T);
     constexpr int RG_ = LR / (WARPS * RPW);
     __shared__ __align__(16) float xs[T][Q8_KC];
-    __shared__ float red[WARPS][T + 1];
+    __shared__ __align__(16) float red[WARPS][T + 1];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int rg = blockIdx.x, kc = blockIdx.y, c = kc / Q8_CPS;
     const bool inj = rg == RG_;
@@ -521,8 +521,8 @@ __global__ void __launch_bounds__(THREADS, 2) gr_up_q8_fast_kernel(GrMulti m, co
     constexpr int P = pow2_ceil(T);
     constexpr int RPW8 = HC * UPM_COLS / WARPS;
     __shared__ __align__(16) float lo[T][LR];
-    __shared__ float rsS[T][HC];
-    __shared__ float g[T][HC][UPM_COLS + 1];
+    __shared__ __align__(16) float rsS[T][HC];
+    __shared__ __align__(16) float g[T][HC][UPM_COLS + 1];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int d0 = blockIdx.x * UPM_COLS;
     static_assert(!PF, "gr_up_q8_fast_kernel only supports PF = false");
@@ -585,7 +585,7 @@ template <int T>
 __global__ void __launch_bounds__(THREADS, 4) gr_mid_q8_kernel(GrMulti m, const float* __restrict__ part,
                                                                const float* __restrict__ ssg) {
     const int t = threadIdx.x, k = blockIdx.x;
-    __shared__ float rsS[HC];
+    __shared__ __align__(16) float rsS[HC];
     if (t < HC) {
         float ss = 0.0f;
 #pragma unroll
@@ -620,8 +620,8 @@ __global__ void __launch_bounds__(THREADS, (T <= 4) ? 4 : ((UCOLS >= 16 && T >= 
     constexpr int RPW_U = HC * UCOLS / WARPS;
     static_assert((HC * UCOLS) % WARPS == 0 && RPW_U >= 1, "up_split geometry");
     __shared__ __align__(16) float lo[T][LR];
-    __shared__ float rsS[T][HC];
-    __shared__ float g[T][HC][UCOLS + 1];
+    __shared__ __align__(16) float rsS[T][HC];
+    __shared__ __align__(16) float g[T][HC][UCOLS + 1];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int d0 = blockIdx.x * UCOLS;
     const int tk = tsum_token<P>(lane);
@@ -726,7 +726,7 @@ __global__ void __launch_bounds__(THREADS, (T <= 4) ? 4 : 3) gr_down_q8_sm70_v2_
     constexpr int P = pow2_ceil(T);
     constexpr int RG_ = LR / (WARPS * RPW);
     __shared__ __align__(16) float xs[T][Q8_KC];
-    __shared__ float red[WARPS][T];
+    __shared__ __align__(16) float red[WARPS][T];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int rg = blockIdx.x, kc = blockIdx.y, c = kc / Q8_CPS;
     const bool inj = rg == RG_;

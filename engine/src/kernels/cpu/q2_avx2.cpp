@@ -277,7 +277,7 @@ void rows_bp_zen5(const uint8_t* w, size_t row_bytes, int npairs, const ActQ* co
 }
 #endif
 
-inline bool bitplane_env() {
+inline bool bitplane_env() noexcept {
     const char* e = std::getenv("STRATA_Q2_BITPLANE");
     return e != nullptr && e[0] == '1';
 }
@@ -288,7 +288,9 @@ bool q2_bitplane_enabled() { return bitplane_env(); }
 
 void q2_0_gguf_rows_multi_avx2_v(bool vnni_rows, const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a,
                                  int nt, float* const* out, int r0, int r1) {
-    if (nt <= 0 || r0 >= r1 || nblocks <= 0) return;
+    if (!w || !a || !out || nt <= 0 || nblocks <= 0) return;
+    if (r0 < 0) r0 = 0;
+    if (r0 >= r1) return;
 #if STRATA_AVXVNNI
     if (vnni_rows) {
         vnni::rows_nt(w, row_bytes, nblocks, a, nt, out, r0, r1);
@@ -306,7 +308,9 @@ void q2_0_gguf_rows_multi_avx2_legacy(const uint8_t* w, size_t row_bytes, int nb
 
 void q2_0_gguf_rows_multi_avx2(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
                                float* const* out, int r0, int r1) {
-    if (nt <= 0 || r0 >= r1 || nblocks <= 0) return;
+    if (!w || !a || !out || nt <= 0 || nblocks <= 0) return;
+    if (r0 < 0) r0 = 0;
+    if (r0 >= r1) return;
     bool bp = bitplane_env() && nblocks % 2 == 0;
     for (int t = 0; t < nt && bp; ++t) bp = a[t]->bp_pairs == nblocks / 2;
     if (!bp) {
@@ -409,7 +413,7 @@ STRATA_Q2_ZEN5_FN void act_quant_q8_1_zen5(const float* x, ActQ& a) {
 }  // namespace
 
 void act_quant_q8_1_avx2(const float* x, int n, ActQ& a) {
-    if (n <= 0) {
+    if (!x || n <= 0) {
         a.nchunks = 0;
         a.bp_pairs = 0;
         return;

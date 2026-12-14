@@ -713,6 +713,26 @@ struct ExpertDispatch {
     const char* fail = nullptr;
     int64_t fail_layer = -1;
     int64_t fail_expert = -1;
+
+    /// Per-window snapshot of hot-path environment knobs (refreshed on each window start, never static-const cached).
+    struct EnvSnapshot {
+        bool initialized = false;
+        int64_t last_layer = -1;
+        bool ptrace = false;
+        bool dec_batch = true;
+        bool host_zero_hits = false;
+        bool partial_fastpath = true;
+        bool next_layer_miss_pf = true;
+        bool adapt_antithrash = true;
+        int adapt_min_win = 2;
+        bool device_plan_env = false;
+        bool act_dump = false;
+        int cold_env = -1;
+        int tail_rank = 0;
+        bool pcie_min1 = false;
+        bool adapt_fetch_low_miss = false;
+        std::string route_dump_env;
+    } env;
 };
 
 /// `strata::core::PoolFn`, exactly.  Silent on failure BY SIGNATURE - see `ExpertDispatch::fail`.

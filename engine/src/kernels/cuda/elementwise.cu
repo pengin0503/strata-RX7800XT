@@ -1,7 +1,6 @@
 // src/kernels/cuda/elementwise.cu - P2.S5 + PR #19 W2-04: Wave32-tuned glue kernels.
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/dp4a.hpp"
-#include "strata/core/hip_wave32_primitives.cuh"
 
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -42,17 +41,14 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "elementwise.cu requires Wave32 (gf
 #define STRATA_EW_DPP_WAVE32 0
 #endif
 
-__device__ __forceinline__ void ew_lds_barrier() {
-    STRATA_HIP_LDS_BARRIER();
-}
 
 __device__ __forceinline__ float wave32_sum(float v) {
 #if STRATA_EW_DPP_WAVE32
     v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xF, 0xF, true));
     return v;
 #else
 #pragma unroll
@@ -80,7 +76,7 @@ __device__ __forceinline__ void copy_vec_block(const float* __restrict__ x, floa
 }
 
 inline bool is_aligned_f4(const void* a, const void* b, int64_t n) {
-    return (n & 3) == 0 && ((uintptr_t) a & 15u) == 0u && ((uintptr_t) b & 15u) == 0u;
+    return a != nullptr && b != nullptr && (n & 3) == 0 && ((uintptr_t) a & 15u) == 0u && ((uintptr_t) b & 15u) == 0u;
 }
 
 inline void require_aligned_f4(const char* what, const void* a, const void* b, int64_t n) {
@@ -402,7 +398,7 @@ copy_rows_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* sr
         for (int i = 0; i < c; ++i) h |= hit_rows[i] == row;
         hit = h;
     }
-    ew_lds_barrier();
+    __syncthreads();  // Full VMEM/system-fence visibility required before reading host-mapped src
     float4* d = dst + (int64_t) row * row4;
     if (hit) {
         for (int64_t i = threadIdx.x; i < row4; i += blockDim.x) d[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -564,7 +560,8 @@ void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream) 
 }
 
 void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width, void* stream) {
-    if (n <= 0) return;
+    if (n <= 0 || width <= 0) return;
+    if (rows == nullptr) { std::fprintf(stderr, "scatter_rows_f32: null rows\n"); std::exit(1); }
     require_aligned_f4("scatter_rows_f32", dst, src, width);
     scatter_rows_kernel<<<(unsigned) n, 128, 0, (cudaStream_t) stream>>>((const float4*) src, (float4*) dst, rows, width >> 2);
     check_launch("scatter_rows_f32");
@@ -572,7 +569,7 @@ void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t
 
 void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
                            const int32_t* count, void* stream) {
-    if (rows <= 0) return;
+    if (rows <= 0 || width <= 0) return;
     require_aligned_f4("copy_rows_from_mapped", dst, src, width);
     copy_rows_from_mapped_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
         (float4*) dst, (const volatile float4*) src, width >> 2, hit_rows, count);
@@ -581,7 +578,7 @@ void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t w
 
 void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* dst, const float* src, int64_t rows,
                                  int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream) {
-    if (rows <= 0) return;
+    if (rows <= 0 || width <= 0) return;
     require_aligned_f4("copy_rows_from_mapped_after", dst, src, width);
     copy_rows_from_mapped_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
         (float4*) dst, (const volatile float4*) src, width >> 2, hit_rows, count, (const volatile uint32_t*) flag, value);
@@ -631,7 +628,7 @@ void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* str
 }
 
 void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
-    if (n <= 0) return;
+    if (n <= 0 || copies == nullptr) return;
     if (n > 8) { std::fprintf(stderr, "copy_from_mapped_multi: at most 8 copies\n"); std::exit(1); }
     const char* multi_e = std::getenv("STRATA_MTP_MULTI_COPY");
     if (multi_e != nullptr && multi_e[0] == '0') {

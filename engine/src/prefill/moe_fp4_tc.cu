@@ -229,11 +229,11 @@ __global__ void __launch_bounds__(NT, 1) fp4_tc_kernel(Batch b, NativeGeom geo, 
 
     __shared__ alignas(16) uint8_t s_wqs[2][WR * W_STRIDE]; // 2 * 12,288 = 24,576 B
     __shared__ alignas(16) uint8_t s_aqs[2][TR * A_STRIDE]; // 2 *  3,072 =  6,144 B
-    __shared__ uint32_t s_wsc[2][WR];                       // 2 *  1,024 =  2,048 B
-    __shared__ uint32_t s_asc[2][TR];                       // 2 *    256 =    512 B
-    __shared__ float s_agb[2][TR];                          // 2 *    256 =    512 B
-    __shared__ int32_t s_row[TR];                           //                 256 B
-    __shared__ float s_am32[4][TR];                         //               1,024 B (total 35,072 B)
+    __shared__ __align__(16) uint32_t s_wsc[2][WR];                       // 2 *  1,024 =  2,048 B
+    __shared__ __align__(16) uint32_t s_asc[2][TR];                       // 2 *    256 =    512 B
+    __shared__ __align__(16) float s_agb[2][TR];                          // 2 *    256 =    512 B
+    __shared__ __align__(16) int32_t s_row[TR];                           //                 256 B
+    __shared__ __align__(16) float s_am32[4][TR];                         //               1,024 B (total 35,072 B)
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;

@@ -254,8 +254,8 @@ __global__ void __launch_bounds__(256, 2) block_scores_thread_kernel(const float
                                                                     int64_t max_blocks, int64_t reach,
                                                                     float* __restrict__ out) {
     __shared__ __align__(16) float4 ks[TS_KB][IDX_DIM / 4];
-    __shared__ float so[TS_Q][TS_KB + 1];
-    __shared__ int64_t s_nbid[TS_Q];
+    __shared__ __align__(16) float so[TS_Q][TS_KB + 1];
+    __shared__ __align__(16) int64_t s_nbid[TS_Q];
     // Four lanes per query, lane j (0..3) one quarter of the tree for all four heads: the partials c[j] of lane 0's
     // xor-shuffle sum combine groups j, j+16, j+8, j+24, j+4, j+20, j+12, j+28, and only then do the quarters meet
     // (c0 + c2, c1 + c3, then their sum) - two shuffles here.  A key load now feeds four heads: four times fewer
@@ -348,8 +348,8 @@ __global__ void __launch_bounds__(256, 1) block_scores_thread_kernel(const float
                                                                     int64_t max_blocks, int64_t reach,
                                                                     float* __restrict__ out) {
     __shared__ __align__(16) float4 ks[TS_KB][IDX_DIM / 4];
-    __shared__ float so[TS_Q][TS_KB + 1];
-    __shared__ int64_t s_nbid[TS_Q];
+    __shared__ __align__(16) float so[TS_Q][TS_KB + 1];
+    __shared__ __align__(16) int64_t s_nbid[TS_Q];
     // Four lanes per query, lane j (0..3) one quarter of the tree for all four heads: the partials c[j] of lane 0's
     // xor-shuffle sum combine groups j, j+16, j+8, j+24, j+4, j+20, j+12, j+28, and only then do the quarters meet
     // (c0 + c2, c1 + c3, then their sum) - two shuffles here.  A key load now feeds four heads: four times fewer
@@ -447,7 +447,7 @@ __global__ void __launch_bounds__(DX_T, (NQ <= 4 ? 2 : 1)) block_scores_dx_kerne
     float* Ks = dx_smem;                                 // [DX_NB][DX_KS]
     float* Qs = Ks + DX_NB * DX_KS;                      // [NQ][IDX_HEADS][IDX_DIM]
     float* Ds = Qs + NQ * IDX_HEADS * IDX_DIM;           // [NQ][IDX_HEADS][DX_NB]: each head's sum, for the relu pass
-    __shared__ int64_t s_nbid[NQ];
+    __shared__ __align__(16) int64_t s_nbid[NQ];
     const int t = threadIdx.x, lane = t & 31, h = t >> 5;
     if (t < NQ) s_nbid[t] = steps[t * kStepCount + kStepNBid];
     STRATA_HIP_LDS_BARRIER();

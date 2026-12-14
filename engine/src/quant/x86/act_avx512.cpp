@@ -84,7 +84,7 @@ void quantize_q8_0_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
     int64_t i = 0;
     // 2-block unroll overlaps dual 512-bit horizontal max, vdivss, and F16C conversions on Zen 5 pipes.
     for (; i + 1 < nb; i += 2, x += 64) {
-        if (i + 6 < nb) {
+        if (i + 7 < nb) {
             _mm_prefetch((const char*) (x + 192), _MM_HINT_T0);
             _mm_prefetch((const char*) (x + 224), _MM_HINT_T0);
         }
@@ -99,8 +99,8 @@ void quantize_q8_0_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
         const float d_b = max_b / 127.f;
         y[i + 0].d = f2h(d_a);
         y[i + 1].d = f2h(d_b);
-        const float id_a = (max_a != 0.0f) ? 127.f / max_a : 0.0f;
-        const float id_b = (max_b != 0.0f) ? 127.f / max_b : 0.0f;
+        const float id_a = (max_a > 0.0f && std::isfinite(127.f / max_a)) ? 127.f / max_a : 0.0f;
+        const float id_b = (max_b > 0.0f && std::isfinite(127.f / max_b)) ? 127.f / max_b : 0.0f;
         const __m512 mul_a = _mm512_set1_ps(id_a);
         const __m512 mul_b = _mm512_set1_ps(id_b);
 
@@ -120,7 +120,7 @@ void quantize_q8_0_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
         const float max_scalar = zmm_hmax_abs_pair(v0, v1, absm);
         const float d = max_scalar / 127.f;
         y[i].d = f2h(d);
-        const float id = (max_scalar != 0.0f) ? 127.f / max_scalar : 0.0f;
+        const float id = (max_scalar > 0.0f && std::isfinite(127.f / max_scalar)) ? 127.f / max_scalar : 0.0f;
         const __m512 mul = _mm512_set1_ps(id);
 
         const __m512i i0 = zmm_scale_round_i32(v0, mul);
@@ -141,7 +141,7 @@ void quantize_q8_1_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
 
     int64_t i = 0;
     for (; i + 1 < nb; i += 2, x += 64) {
-        if (i + 6 < nb) {
+        if (i + 7 < nb) {
             _mm_prefetch((const char*) (x + 192), _MM_HINT_T0);
             _mm_prefetch((const char*) (x + 224), _MM_HINT_T0);
         }
@@ -156,8 +156,8 @@ void quantize_q8_1_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
         const float d_b = max_b / 127.f;
         y[i + 0].d = f2h(d_a);
         y[i + 1].d = f2h(d_b);
-        const float id_a = (max_a != 0.0f) ? 127.f / max_a : 0.0f;
-        const float id_b = (max_b != 0.0f) ? 127.f / max_b : 0.0f;
+        const float id_a = (max_a > 0.0f && std::isfinite(127.f / max_a)) ? 127.f / max_a : 0.0f;
+        const float id_b = (max_b > 0.0f && std::isfinite(127.f / max_b)) ? 127.f / max_b : 0.0f;
         const __m512 mul_a = _mm512_set1_ps(id_a);
         const __m512 mul_b = _mm512_set1_ps(id_b);
 
@@ -181,7 +181,7 @@ void quantize_q8_1_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
         const float max_scalar = zmm_hmax_abs_pair(v0, v1, absm);
         const float d = max_scalar / 127.f;
         y[i].d = f2h(d);
-        const float id = (max_scalar != 0.0f) ? 127.f / max_scalar : 0.0f;
+        const float id = (max_scalar > 0.0f && std::isfinite(127.f / max_scalar)) ? 127.f / max_scalar : 0.0f;
         const __m512 mul = _mm512_set1_ps(id);
 
         const __m512i i0 = zmm_scale_round_i32(v0, mul);

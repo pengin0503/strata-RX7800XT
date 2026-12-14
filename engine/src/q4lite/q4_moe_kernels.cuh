@@ -9,8 +9,16 @@ namespace dk = strata::ling32::gpu::dev;
 
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 #define Q4_LDCG(p) (*reinterpret_cast<const volatile float*>(p))   // data of other blocks, read after their fence
+__device__ __forceinline__ float4 q4_ldcg4(const float* p) {
+    using f32x4 = float __attribute__((ext_vector_type(4)));
+    const f32x4 v = *reinterpret_cast<const volatile f32x4*>(p);
+    return make_float4(v[0], v[1], v[2], v[3]);
+}
 #else
 #define Q4_LDCG(p) __ldcg(p)
+__device__ __forceinline__ float4 q4_ldcg4(const float* p) {
+    return __ldcg(reinterpret_cast<const float4*>(p));
+}
 #endif
 #define Q4_MOE_LDS_BARRIER() STRATA_HIP_LDS_BARRIER()
 #if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
@@ -62,40 +70,8 @@ __device__ __forceinline__ int q4_dp4a(int a, int b, int c) {
 #endif
 }
 
-template <int M>
-__device__ __forceinline__ float moe_shfl_xor_f32(float v) {
-    static_assert(M == 1 || M == 2 || M == 4 || M == 8 || M == 16, "moe_shfl_xor_f32 mask must be power of two in 1..16");
-#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && \
-    (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32) && \
-    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
-    const int x = __float_as_int(v);
-    if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));
-#elif defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
-    return __shfl_xor(v, M, 32);
-#else
-    return __shfl_xor_sync(kFull, v, M);
-#endif
-}
-
-__device__ __forceinline__ float warp_sum(float v) {
-    v += moe_shfl_xor_f32<16>(v);
-    v += moe_shfl_xor_f32<8>(v);
-    v += moe_shfl_xor_f32<4>(v);
-    v += moe_shfl_xor_f32<2>(v);
-    v += moe_shfl_xor_f32<1>(v);
-    return v;
-}
-
-__device__ __forceinline__ float warp_max(float v) {
-    v = fmaxf(v, moe_shfl_xor_f32<16>(v));
-    v = fmaxf(v, moe_shfl_xor_f32<8>(v));
-    v = fmaxf(v, moe_shfl_xor_f32<4>(v));
-    v = fmaxf(v, moe_shfl_xor_f32<2>(v));
-    v = fmaxf(v, moe_shfl_xor_f32<1>(v));
-    return v;
-}
+__device__ __forceinline__ float warp_sum(float v) { return strata::core::wave32_reduce_sum_f32(v); }
+__device__ __forceinline__ float warp_max(float v) { return strata::core::wave32_reduce_max_f32(v); }
 __device__ __forceinline__ uint32_t ld16(const uint8_t* p) { return *reinterpret_cast<const uint16_t*>(p); }
 __device__ __forceinline__ uint32_t swar_sub4(uint32_t x, uint32_t y) {   // per-byte x - y modulo 256
     return ((x | 0x80808080u) - (y & 0x7F7F7F7Fu)) ^ ((x ^ ~y) & 0x80808080u);
@@ -131,7 +107,9 @@ __device__ __forceinline__ void dispatch_code(int code, F&& f) {
 template <int C>
 __device__ __forceinline__ void fill_tab(uint32_t* s_tab, const uint32_t* e8p, int tid, int nt) {
     if constexpr (C == 7) {
-        for (int i = tid; i < 512; i += nt) s_tab[i] = e8p[i];
+        uint4* dst4 = reinterpret_cast<uint4*>(s_tab);
+        const uint4* src4 = reinterpret_cast<const uint4*>(e8p);
+        for (int i = tid; i < 128; i += nt) dst4[i] = src4[i];
         Q4_MOE_LDS_BARRIER();
     } else if constexpr (C == 1) {
         for (int b = tid; b < 256; b += nt) {
@@ -189,9 +167,14 @@ __device__ __forceinline__ uint32_t qprep(uint32_t w) { return code_signed(C) ? 
 // weight j (0..3) of a word (after qprep) as the float q of the CPU reference, without the slow int -> float conversion: 2^23 + byte as float bits, minus 2^23 (+ 128 / - half), all exact
 template <int C>
 __device__ __forceinline__ float qval(uint32_t wp, int j) {
-    const float f = __uint_as_float(((wp >> (8 * j)) & 0xFFu) | 0x4B000000u);
-    if constexpr (code_signed(C)) return f - 8388736.0f;
-    else return (f - 8388608.0f) - sk_half(C);
+    if constexpr (code_signed(C)) {
+        const float f = __uint_as_float(((wp >> (8 * j)) & 0xFFu) | 0x4B000000u);
+        return f - 8388736.0f;
+    } else {
+        // 2^22 = 4194304.0f has ULP = 0.5f, so 4194304.0f + sk_half(C) is exact in FP32 (1 sub instead of 2, bit-exact for all bytes 0..255)
+        const uint32_t b2 = (j == 0) ? ((wp & 0xFFu) << 1) : ((wp >> (8 * j - 1)) & 0x1FEu);
+        return __uint_as_float(b2 | 0x4A800000u) - (4194304.0f + sk_half(C));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- the row dot
@@ -291,9 +274,27 @@ __global__ void Q4_MOE_LB_GEMV k_gemv(const uint8_t* __restrict__ sec4, const Ex
         const void* ap[1] = {a};
         row_dot<C, Q8, kRB, 1>(rp, nsb, ap, 1, lane, s_tab, acc);
         if (lane == 0) {
+            if constexpr (kRB == 2) {
+                if ((rows & 1) == 0 && row0 + 1 < rows) {
+                    *reinterpret_cast<float2*>(out + static_cast<size_t>(p) * rows + row0) = make_float2(acc[0][0], acc[1][0]);
+                } else {
 #pragma unroll
-            for (int r = 0; r < kRB; ++r)
-                if (row0 + r < rows) out[static_cast<size_t>(p) * rows + row0 + r] = acc[r][0];
+                    for (int r = 0; r < kRB; ++r)
+                        if (row0 + r < rows) out[static_cast<size_t>(p) * rows + row0 + r] = acc[r][0];
+                }
+            } else if constexpr (kRB == 4) {
+                if ((rows & 3) == 0 && row0 + 3 < rows) {
+                    *reinterpret_cast<float4*>(out + static_cast<size_t>(p) * rows + row0) = make_float4(acc[0][0], acc[1][0], acc[2][0], acc[3][0]);
+                } else {
+#pragma unroll
+                    for (int r = 0; r < kRB; ++r)
+                        if (row0 + r < rows) out[static_cast<size_t>(p) * rows + row0 + r] = acc[r][0];
+                }
+            } else {
+#pragma unroll
+                for (int r = 0; r < kRB; ++r)
+                    if (row0 + r < rows) out[static_cast<size_t>(p) * rows + row0 + r] = acc[r][0];
+            }
         }
     });
 }
@@ -347,7 +348,7 @@ __global__ void Q4_MOE_LB_FUSED k_fused(const uint8_t* __restrict__ sec4, const 
                                                const uint32_t* __restrict__ e8p) {
     __shared__ __align__(16) float act_s[1024];
     __shared__ __align__(16) uint32_t s_tab[512];
-    __shared__ int s_unit[2];
+    __shared__ __align__(16) int s_unit[2];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5, nt = blockDim.x;
     const int per_unit = nw * kFRB;
     const int rows1 = 2 * I, u1 = (rows1 + per_unit - 1) / per_unit, u2 = (D + per_unit - 1) / per_unit;
@@ -355,7 +356,7 @@ __global__ void Q4_MOE_LB_FUSED k_fused(const uint8_t* __restrict__ sec4, const 
     int cur = -1, tab_kind = 0, u_slot = 0;
     for (;;) {
         if (tid == 0) s_unit[u_slot] = atomicAdd(&ctr[0], 1);
-        __syncthreads();
+        Q4_MOE_LDS_BARRIER();
         const int u = s_unit[u_slot];
         u_slot ^= 1;
         if (u >= n1 + n2) break;
@@ -375,9 +376,27 @@ __global__ void Q4_MOE_LB_FUSED k_fused(const uint8_t* __restrict__ sec4, const 
                     const void* ap[1] = {act_in};
                     row_dot<C, false, kFRB, 1>(rp, nsb, ap, 1, lane, s_tab, acc);
                     if (lane == 0) {
+                        if constexpr (kFRB == 4) {
+                            if (rbase + 3 < rows1) {
+                                *reinterpret_cast<float4*>(gu + static_cast<size_t>(p) * rows1 + rbase) = make_float4(acc[0][0], acc[1][0], acc[2][0], acc[3][0]);
+                            } else {
 #pragma unroll
-                        for (int r = 0; r < kFRB; ++r)
-                            if (rbase + r < rows1) gu[static_cast<size_t>(p) * rows1 + rbase + r] = acc[r][0];
+                                for (int r = 0; r < kFRB; ++r)
+                                    if (rbase + r < rows1) gu[static_cast<size_t>(p) * rows1 + rbase + r] = acc[r][0];
+                            }
+                        } else if constexpr (kFRB == 2) {
+                            if (rbase + 1 < rows1) {
+                                *reinterpret_cast<float2*>(gu + static_cast<size_t>(p) * rows1 + rbase) = make_float2(acc[0][0], acc[1][0]);
+                            } else {
+#pragma unroll
+                                for (int r = 0; r < kFRB; ++r)
+                                    if (rbase + r < rows1) gu[static_cast<size_t>(p) * rows1 + rbase + r] = acc[r][0];
+                            }
+                        } else {
+#pragma unroll
+                            for (int r = 0; r < kFRB; ++r)
+                                if (rbase + r < rows1) gu[static_cast<size_t>(p) * rows1 + rbase + r] = acc[r][0];
+                        }
                     }
                 });
             }
@@ -404,14 +423,20 @@ __global__ void Q4_MOE_LB_FUSED k_fused(const uint8_t* __restrict__ sec4, const 
                 if (warp * 128 < I) {
                     const __half* sxd = reinterpret_cast<const __half*>(slab);
                     const float* g = gu + static_cast<size_t>(p) * rows1;
-                    float vv[4];
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        const int e = warp * 128 + lane * 4 + i;
-                        vv[i] = q4_swiglu(Q4_LDCG(g + e), Q4_LDCG(g + I + e), lim, post_silu) / __half2float(sxd[e]);
-                    }
+                    const int e0 = warp * 128 + lane * 4;
+                    const float4 ga = q4_ldcg4(g + e0);
+                    const float4 gb = q4_ldcg4(g + I + e0);
+                    const __half2* sxd2 = reinterpret_cast<const __half2*>(sxd + e0);
+                    const float2 s0 = __half22float2(sxd2[0]);
+                    const float2 s1 = __half22float2(sxd2[1]);
+                    float vv[4] = {
+                        q4_swiglu(ga.x, gb.x, lim, post_silu) / s0.x,
+                        q4_swiglu(ga.y, gb.y, lim, post_silu) / s0.y,
+                        q4_swiglu(ga.z, gb.z, lim, post_silu) / s1.x,
+                        q4_swiglu(ga.w, gb.w, lim, post_silu) / s1.y,
+                    };
                     dk::fwht128_warp(vv, lane);
-                    *reinterpret_cast<float4*>(act_s + warp * 128 + lane * 4) = make_float4(vv[0], vv[1], vv[2], vv[3]);
+                    *reinterpret_cast<float4*>(act_s + e0) = make_float4(vv[0], vv[1], vv[2], vv[3]);
                 }
                 Q4_MOE_LDS_BARRIER();
                 cur = p;
@@ -427,9 +452,27 @@ __global__ void Q4_MOE_LB_FUSED k_fused(const uint8_t* __restrict__ sec4, const 
                 const void* ap[1] = {act_s};
                 row_dot<C, false, kFRB, 1>(rp, nsb, ap, 1, lane, s_tab, acc);
                 if (lane == 0) {
+                    if constexpr (kFRB == 4) {
+                        if (rbase + 3 < D) {
+                            *reinterpret_cast<float4*>(ye + static_cast<size_t>(p) * D + rbase) = make_float4(acc[0][0], acc[1][0], acc[2][0], acc[3][0]);
+                        } else {
 #pragma unroll
-                    for (int r = 0; r < kFRB; ++r)
-                        if (rbase + r < D) ye[static_cast<size_t>(p) * D + rbase + r] = acc[r][0];
+                            for (int r = 0; r < kFRB; ++r)
+                                if (rbase + r < D) ye[static_cast<size_t>(p) * D + rbase + r] = acc[r][0];
+                        }
+                    } else if constexpr (kFRB == 2) {
+                        if (rbase + 1 < D) {
+                            *reinterpret_cast<float2*>(ye + static_cast<size_t>(p) * D + rbase) = make_float2(acc[0][0], acc[1][0]);
+                        } else {
+#pragma unroll
+                            for (int r = 0; r < kFRB; ++r)
+                                if (rbase + r < D) ye[static_cast<size_t>(p) * D + rbase + r] = acc[r][0];
+                        }
+                    } else {
+#pragma unroll
+                        for (int r = 0; r < kFRB; ++r)
+                            if (rbase + r < D) ye[static_cast<size_t>(p) * D + rbase + r] = acc[r][0];
+                    }
                 }
             });
         }
@@ -449,7 +492,7 @@ __global__ void Q4_MOE_LB_FUSED k_fused(const uint8_t* __restrict__ sec4, const 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- grouped by expert
 // one block: sort the pairs by expert (counting sort), list the tiles of up to kGNT pairs
 __global__ void __launch_bounds__(1024, 1) k_route(const int* __restrict__ idx, int P, int E, int* perm, int* tile_e, int* tile_j, int* exp_start, int* exp_cnt, int* ntiles, int tn) {
-    extern __shared__ int sm[];   // cnt[E], cur[E]
+    extern __shared__ __align__(16) int sm[];   // cnt[E], cur[E]
     int* cnt = sm;
     int* cur = sm + E;
     for (int e = threadIdx.x; e < 2 * E; e += blockDim.x) sm[e] = 0;
@@ -462,10 +505,12 @@ __global__ void __launch_bounds__(1024, 1) k_route(const int* __restrict__ idx, 
     if (threadIdx.x == 0) {
         int run = 0, nt = 0;
         for (int e = 0; e < E; ++e) {
+            const int c = cnt[e];
             exp_start[e] = run;
-            exp_cnt[e] = cnt[e];
-            run += cnt[e];
-            for (int j = 0; j * tn < cnt[e]; ++j) {
+            exp_cnt[e] = c;
+            cnt[e] = run;   // keep prefix sum in LDS so scatter stays LDS-coherent after Q4_MOE_LDS_BARRIER
+            run += c;
+            for (int j = 0; j * tn < c; ++j) {
                 tile_e[nt] = e;
                 tile_j[nt] = j;
                 ++nt;
@@ -473,10 +518,10 @@ __global__ void __launch_bounds__(1024, 1) k_route(const int* __restrict__ idx, 
         }
         ntiles[0] = nt;
     }
-    __syncthreads();
+    Q4_MOE_LDS_BARRIER();
     for (int p = threadIdx.x; p < P; p += blockDim.x) {
         const int e = idx[p];
-        if (static_cast<unsigned>(e) < static_cast<unsigned>(E)) perm[exp_start[e] + atomicAdd(&cur[e], 1)] = p;
+        if (static_cast<unsigned>(e) < static_cast<unsigned>(E)) perm[cnt[e] + atomicAdd(&cur[e], 1)] = p;
     }
 }
 
@@ -517,12 +562,27 @@ __global__ void Q4_MOE_LB_GROUPED k_grouped(const uint8_t* __restrict__ sec4, co
         float acc[kGRB][kGNT];
         row_dot<C, false, kGRB, kGNT>(rp, nsb, ap, cnt, lane, s_tab, acc);
         if (lane == 0) {
-#pragma unroll
-            for (int r = 0; r < kGRB; ++r)
-                if (row0 + r < rows)
+            if constexpr (kGRB == 2) {
+                if ((rows & 1) == 0 && row0 + 1 < rows) {
 #pragma unroll
                     for (int t = 0; t < kGNT; ++t)
-                        if (t < cnt) out[static_cast<size_t>(pp[t]) * rows + row0 + r] = acc[r][t];
+                        if (t < cnt) *reinterpret_cast<float2*>(out + static_cast<size_t>(pp[t]) * rows + row0) = make_float2(acc[0][t], acc[1][t]);
+                } else {
+#pragma unroll
+                    for (int r = 0; r < kGRB; ++r)
+                        if (row0 + r < rows)
+#pragma unroll
+                            for (int t = 0; t < kGNT; ++t)
+                                if (t < cnt) out[static_cast<size_t>(pp[t]) * rows + row0 + r] = acc[r][t];
+                }
+            } else {
+#pragma unroll
+                for (int r = 0; r < kGRB; ++r)
+                    if (row0 + r < rows)
+#pragma unroll
+                        for (int t = 0; t < kGNT; ++t)
+                            if (t < cnt) out[static_cast<size_t>(pp[t]) * rows + row0 + r] = acc[r][t];
+            }
         }
     });
 }
@@ -818,7 +878,7 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
                 const uint32_t w[2] = {w0, w1};
                 wd[c] = dk::decode8_int<code_signed(C) ? 8 : C>(w);
             }
-            __syncthreads();   // the weight tile of the group is complete
+            Q4_MOE_LDS_BARRIER();   // the weight tile of the group is complete
             float cg[TN / 8][4];
 #if defined(L32_VOLTA_PATH)   // sm_70: WMMA group step (ling32_dev.cuh); the host passes MODE without bit 2 there
             dk::volta_group_step<MODE & 3, NQ>(Ws + warp * 16 * kTcLd, Xh, Xl, Xm, kTcLd, Sx + TN + warp * 16 * dk::kVoltaCwLd, lane, cg);
@@ -860,7 +920,7 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
                 tot[jj][2] += (effB * c0) * cg[jj][2];
                 tot[jj][3] += (effB * c1) * cg[jj][3];
             }
-            __syncthreads();   // the weight and activation tiles are free again
+            Q4_MOE_LDS_BARRIER();   // the weight and activation tiles are free again
             if (gi + 1 < sb1 * 4) store_x();
         }
     }
@@ -871,7 +931,7 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
         Cb[(jj * 8 + 2 * tq) * kTcCl + rB] = tot[jj][2];
         Cb[(jj * 8 + 2 * tq + 1) * kTcCl + rB] = tot[jj][3];
     }
-    __syncthreads();
+    Q4_MOE_LDS_BARRIER();
     static_assert(kTcM == 64, "tc_body: kTcM must be 64");
     for (int i = tid; i < TN * kTcM; i += 128) {
         const int c = i >> 6, r = i & 63;

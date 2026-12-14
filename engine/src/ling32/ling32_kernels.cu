@@ -36,10 +36,10 @@ __device__ __forceinline__ void l32k_lds_barrier() {
 __device__ __forceinline__ float warp_sum32(float v) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xF, 0xF, true));
     return v;
 #else
 #pragma unroll
@@ -602,14 +602,21 @@ static bool gemv_f32_rows_on() {   // STRATA_L32_GATE_ROWS=0 turns the row-block
     return !(e && e[0] == '0');
 }
 void gemv_f32(const float* W, int rows, int K, const float* x, int N, float* out, cudaStream_t s) {
+    if (N <= 0 || rows <= 0) return;
     if (N <= 1) gemv_f32_kernel<1><<<dim3((rows + 3) >> 2, N), 128, 0, s>>>(W, rows, K, x, N, out);
     else if (N <= 4) gemv_f32_kernel<4><<<dim3((rows + 3) >> 2, (N + 3) >> 2), 128, 0, s>>>(W, rows, K, x, N, out);
     else if (N >= 64 && (rows & 3) == 0 && (K & 3) == 0 && gemv_f32_rows_on()) gemv_f32_rows_kernel<8, 4><<<dim3((rows + 15) >> 4, (N + 7) >> 3), 128, 0, s>>>(W, rows, K, x, N, out);
     else gemv_f32_kernel<8><<<dim3((rows + 3) >> 2, (N + 7) >> 3), 128, 0, s>>>(W, rows, K, x, N, out);
 }
 
-void rmsnorm(const float* x, const float* gamma, float eps, float* y, int N, int D, cudaStream_t s) { rmsnorm_kernel<<<N, 256, 0, s>>>(x, gamma, eps, y, D); }
+void rmsnorm(const float* x, const float* gamma, float eps, float* y, int N, int D, cudaStream_t s) {
+    if (N <= 0) return;
+    rmsnorm_kernel<<<N, 256, 0, s>>>(x, gamma, eps, y, D);
+}
 
-void embed_s8k(const uint8_t* W, int D, const int* ids, int N, float* x, cudaStream_t s) { embed_s8k_kernel<<<N, 256, 0, s>>>(W, D, ids, x); }
+void embed_s8k(const uint8_t* W, int D, const int* ids, int N, float* x, cudaStream_t s) {
+    if (N <= 0) return;
+    embed_s8k_kernel<<<N, 256, 0, s>>>(W, D, ids, x);
+}
 
 }  // namespace strata::ling32::gpu

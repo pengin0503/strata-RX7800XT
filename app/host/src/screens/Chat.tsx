@@ -293,22 +293,31 @@ export function ChatScreen() {
     scrollElementToLastPrompt(el);
   }, []);
 
+  const promptOffsetRaf = useRef(0);
+  const schedulePromptOffset = useCallback((el: HTMLElement | null) => {
+    if (!el || !el.isConnected) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      setLastPromptOff(computePromptOffset(el));
+      return;
+    }
+    if (promptOffsetRaf.current) return;
+    promptOffsetRaf.current = requestAnimationFrame(() => {
+      promptOffsetRaf.current = 0;
+      const cur = scroller.current;
+      if (cur && cur.isConnected) setLastPromptOff(computePromptOffset(cur));
+    });
+  }, []);
+  useEffect(() => () => {
+    if (promptOffsetRaf.current && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(promptOffsetRaf.current);
+      promptOffsetRaf.current = 0;
+    }
+  }, []);
+
   useEffect(() => {
     const el = scroller.current;
     const inner = el?.querySelector('.chat__inner');
     if (!el || !inner || typeof ResizeObserver === 'undefined') return undefined;
-    let promptRaf = 0;
-    const schedulePromptOffset = () => {
-      if (promptRaf) return;
-      if (typeof requestAnimationFrame === 'function') {
-        promptRaf = requestAnimationFrame(() => {
-          promptRaf = 0;
-          if (el.isConnected) setLastPromptOff(computePromptOffset(el));
-        });
-      } else {
-        setLastPromptOff(computePromptOffset(el));
-      }
-    };
     const ro = new ResizeObserver(() => {
       if (!el.isConnected) return;
       if (pinned.current && readerHasSelection(el)) {
@@ -318,15 +327,14 @@ export function ChatScreen() {
       }
       if (pinned.current)
         el.scrollTop = el.scrollHeight;
-      schedulePromptOffset();
+      schedulePromptOffset(el);
     });
     ro.observe(inner);
     ro.observe(el);
     return () => {
       ro.disconnect();
-      if (promptRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(promptRaf);
     };
-  }, [session?.id, messageCount === 0]);
+  }, [session?.id, messageCount === 0, schedulePromptOffset]);
 
   const remote = useStore(s => s.remoteModel);
   const providers = useStore(s => s.providers);
@@ -344,8 +352,8 @@ export function ChatScreen() {
       setAwayFromBottom(distanceFromBottom(el) > PILL_DISTANCE);
     }
     if (pinned.current || sent) scrollToLatest();
-    setLastPromptOff(computePromptOffset(el));
-  }, [session?.messages?.length, session?.messages?.at(-1)?.content, scrollToLatest]);
+    schedulePromptOffset(el);
+  }, [session?.messages?.length, session?.messages?.at(-1)?.content, scrollToLatest, schedulePromptOffset]);
 
   useEffect(() => {
     const el = scroller.current;
@@ -468,7 +476,7 @@ export function ChatScreen() {
             const distance = distanceFromBottom(el);
             pinned.current = followAfterScroll(distance, pinned.current, Date.now() - readerInput.current);
             setAwayFromBottom(distance > PILL_DISTANCE);
-            setLastPromptOff(computePromptOffset(el));
+            schedulePromptOffset(el);
           }}
           onWheel={e => {
             readerInput.current = Date.now();

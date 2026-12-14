@@ -210,7 +210,7 @@ class Engine:
                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                         timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                                     )
-                                except Exception:          # noqa: BLE001
+                                except (OSError, subprocess.SubprocessError):
                                     pass
                                 if self.p.poll() is None:
                                     self.p.kill()
@@ -345,7 +345,7 @@ def main(argv: list[str]) -> int:
         print("--exe is required")
         return 2
     result = probe(lambda a: Engine(exe, a), args, margin=margin, tokens=tokens, on_args=on_args, key="")
-    text = json.dumps(result, indent=1)
+    text = json.dumps(result, indent=1, allow_nan=False)
     print(text)
     if out:
         with open(out, "w", encoding="utf-8") as f:

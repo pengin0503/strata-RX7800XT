@@ -127,9 +127,16 @@ export function TimeSkipPanel({ run, sessionId, inline, expanded, onCompare, onC
     useEffect(() => {
         if (run.completedAt || real || frame.done)
             return;
-        setNow(Date.now());
-        const timer = setInterval(() => setNow(Date.now()), 250);
-        return () => clearInterval(timer);
+        const tick = () => {
+            if (typeof document === 'undefined' || !document.hidden) setNow(Date.now());
+        };
+        tick();
+        const timer = setInterval(tick, 250);
+        if (typeof document !== 'undefined') document.addEventListener('visibilitychange', tick);
+        return () => {
+            clearInterval(timer);
+            if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', tick);
+        };
     }, [run.id, run.startedAt, run.completedAt, real, frame.done]);
     useEffect(() => { setVersion(run.retainedVersion ?? 'updated'); setDetails(false); setMenu(false); setImageCompare(false); }, [run.id, run.startedAt, run.retainedVersion]);
     function openResult(which: TimeSkipVersion) {

@@ -458,9 +458,11 @@ __global__ void __launch_bounds__(128 * VPK) gdn_chunk_scan_kernel(float* __rest
 // keeps its memory, cost host time the GPU waited for (a 2K prompt's recurrence took 78 ms against 34 ms for
 // gdn_rec_kh_kernel).
 float* gdn_chunk_scratch() {
+    static std::mutex mu;
     static float* bufs[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return nullptr; }
+    std::lock_guard<std::mutex> lk(mu);
     if (bufs[dev] == nullptr) {
         const size_t n = (size_t) (GSB / GCH) * HV * (2 * GCH * GCH + GCH);
         if (cudaMalloc((void**) &bufs[dev], n * sizeof(float)) != cudaSuccess) {

@@ -51,35 +51,8 @@ struct Q80Block {
 };
 static_assert(sizeof(Q81Block) == 36 && sizeof(Q80Block) == 34);
 
-__device__ __forceinline__ float warp_sum(float x) {
-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
-    x += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x161, 0xf, 0xf, false));
-    x += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x162, 0xf, 0xf, false));
-    x += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x164, 0xf, 0xf, false));
-    x += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x168, 0xf, 0xf, false));
-    x += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(x), 0x76543210, 0xfedcba98, false, false));
-    return x;
-#else
-#pragma unroll
-    for (int offset = WARP / 2; offset > 0; offset >>= 1) x += __shfl_xor_sync(0xffffffffu, x, offset, WARP);
-    return x;
-#endif
-}
-
-__device__ __forceinline__ float warp_max(float x) {
-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
-    x = fmaxf(x, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x161, 0xf, 0xf, false)));
-    x = fmaxf(x, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x162, 0xf, 0xf, false)));
-    x = fmaxf(x, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x164, 0xf, 0xf, false)));
-    x = fmaxf(x, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x168, 0xf, 0xf, false)));
-    x = fmaxf(x, __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(x), 0x76543210, 0xfedcba98, false, false)));
-    return x;
-#else
-#pragma unroll
-    for (int offset = WARP / 2; offset > 0; offset >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, offset, WARP));
-    return x;
-#endif
-}
+__device__ __forceinline__ float warp_sum(float x) { return strata::core::wave32_reduce_sum_f32(x); }
+__device__ __forceinline__ float warp_max(float x) { return strata::core::wave32_reduce_max_f32(x); }
 
 __device__ __forceinline__ int load_int_b2(const void* ptr, int i32) {
     const auto* x = static_cast<const uint16_t*>(ptr);
@@ -447,7 +420,7 @@ __device__ __forceinline__ void mk_exit(const MkGdnArgs& a) {
 template <int NCOLS, bool MAP>
 __global__ void __launch_bounds__(TH) mk_gdn_kernel(MkGdnArgs a) {
     __shared__ int slot;
-    __shared__ float conv_part[TH / S][S / 32];
+    __shared__ __align__(16) float conv_part[TH / S][S / 32];
     __shared__ StepShared step_sh;
     const uint64_t kernel_t0 = (uint64_t) wall_clock64();
     const int tid = (int) threadIdx.x;

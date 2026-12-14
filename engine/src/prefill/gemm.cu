@@ -400,11 +400,11 @@ __global__ void __launch_bounds__(256, 2) hip_gemm_fallback_kernel(const uint16_
 #if defined(__HIP_DEVICE_COMPILE__) && !defined(STRATA_HIP_GFX906) && \
     (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
      defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
-#define STRATA_GEMM_DPP(v, m) __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), (m), 0xf, 0xf, false))
+#define STRATA_GEMM_DPP(v, m) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), (m), 0xf, 0xf, true))
     sum += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(sum), __float_as_int(sum), 0x76543210u, 0xfedcba98u, false, false));
     sum += STRATA_GEMM_DPP(sum, 0x168); sum += STRATA_GEMM_DPP(sum, 0x164);
     sum += STRATA_GEMM_DPP(sum, 0x162); sum += STRATA_GEMM_DPP(sum, 0x161);
-    __shared__ float wsum[8];
+    __shared__ __align__(16) float wsum[8];
     if ((threadIdx.x & 31) == 0) wsum[threadIdx.x >> 5] = sum;
     __syncthreads();
     if (threadIdx.x < 8) {
@@ -418,7 +418,7 @@ __global__ void __launch_bounds__(256, 2) hip_gemm_fallback_kernel(const uint16_
     __syncthreads();
 #undef STRATA_GEMM_DPP
 #else
-    __shared__ float smem[256];
+    __shared__ __align__(16) float smem[256];
     smem[threadIdx.x] = sum;
     __syncthreads();
     for (int s = 128; s > 0; s >>= 1) {
@@ -443,12 +443,14 @@ struct WmmaEnvFlags {
 // Dynamic std::getenv for A/B switches (never static-cached).
 WmmaEnvFlags wmma_gemm_flags() {
     const char* wmma_v = std::getenv("STRATA_WMMA_GEMM");
-    const char* wmma_v2_env = std::getenv("STRATA_WMMA_GEMM_V2");
-    const char* wmma_sw = std::getenv("STRATA_RDNA3_WMMA_SWIZZLE");
     const bool explicit_off = (wmma_v && wmma_v[0] == '0' && wmma_v[1] == '\0');
+    const char* wmma_v2_env = std::getenv("STRATA_WMMA_GEMM_V2");
     const bool v2 = (wmma_v2_env && std::atoi(wmma_v2_env) > 0);
-    const bool on = (wmma_v && wmma_v[0] != 0 && wmma_v[0] != '0') || v2 ||
-                    (!explicit_off && wmma_sw && std::atoi(wmma_sw) > 0);
+    bool on = (wmma_v && wmma_v[0] != 0 && wmma_v[0] != '0') || v2;
+    if (!on && !explicit_off) {
+        const char* wmma_sw = std::getenv("STRATA_RDNA3_WMMA_SWIZZLE");
+        on = (wmma_sw && std::atoi(wmma_sw) > 0);
+    }
     return {v2, on};
 }
 struct PfGemmEnv {
@@ -504,12 +506,15 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 #ifdef STRATA_USE_HIP
     // #313 (opt-in STRATA_WMMA_GEMM=1 / STRATA_WMMA_GEMM_V2=1 / STRATA_RDNA3_WMMA_SWIZZLE=1; STRATA_WMMA_BF16=0
     // excludes bf16): RDNA3 / RDNA3.5 WMMA dense GEMM, before hipBLASLt; dynamic std::getenv for A/B switches.
-    const WmmaEnvFlags wf = wmma_gemm_flags();
-    const char* bf16_v = std::getenv("STRATA_WMMA_BF16");
-    const bool bf16_on = !bf16_v || (bf16_v[0] != 0 && bf16_v[0] != '0');
-    if (wf.wmma_on && bf16_on && ldx == 0 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
-        strata_wmma_gemm_bf16(X, W, Y, T, N, K, ldy, beta, stream_)) {
-        return;
+    if (!f16_io_ && !x_f16 && ldx == 0 && T >= 16 && (beta == 0.0f || beta == 1.0f)) {
+        const WmmaEnvFlags wf = wmma_gemm_flags();
+        if (wf.wmma_on) {
+            const char* bf16_v = std::getenv("STRATA_WMMA_BF16");
+            const bool bf16_on = !bf16_v || (bf16_v[0] != 0 && bf16_v[0] != '0');
+            if (bf16_on && strata_wmma_gemm_bf16(X, W, Y, T, N, K, ldy, beta, stream_)) {
+                return;
+            }
+        }
     }
 #endif
 #if defined(__HIPCC__)
@@ -659,16 +664,18 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
 #ifdef STRATA_USE_HIP
     // #313 (opt-in STRATA_WMMA_GEMM=1 / STRATA_WMMA_GEMM_V2=1 / STRATA_RDNA3_WMMA_SWIZZLE=1): RDNA3 / RDNA3.5 WMMA
     // dense GEMM, before hipBLASLt (falls through when false); dynamic std::getenv for A/B switches.
-    const WmmaEnvFlags wf = wmma_gemm_flags();
-    const PfGemmEnv pf = pf_gemm_env();
-    if (wf.wmma_v2 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
-        strata_wmma_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) {
-        return;
-    }
-    if (pf.pf_on && T >= pf.min_t && strata_pf_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) return;   // S23: opt-in
-    if (wf.wmma_on && !wf.wmma_v2 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
-        strata_wmma_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) {
-        return;
+    if (T >= 16 && (beta == 0.0f || beta == 1.0f)) {
+        const WmmaEnvFlags wf = wmma_gemm_flags();
+        if (wf.wmma_v2 && strata_wmma_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) {
+            return;
+        }
+        if (T >= 64 && N >= 512 && K >= 32 && (K % 32 == 0)) {
+            const PfGemmEnv pf = pf_gemm_env();
+            if (pf.pf_on && T >= pf.min_t && strata_pf_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) return;   // S23: opt-in
+        }
+        if (wf.wmma_on && !wf.wmma_v2 && strata_wmma_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) {
+            return;
+        }
     }
 #endif
 #if defined(__HIPCC__)
@@ -845,31 +852,42 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     // S23 (opt-in STRATA_PF_PAD=1, with STRATA_PF_GEMM=1 on chunks of STRATA_PF_SWITCH_MIN_T+ tokens): the weight
     // dequantized into the scratch with row stride K + 64 halves, so no 4 KB-multiple stride camps on the memory
     // channels (gemm_probe8: K 6144 19 -> 29 TFLOPS from W alone, 35 with X padded too).  Bitwise the same products.
-    const PfGemmEnv pf = pf_gemm_env();
-    // (strata_pf_padded_gemm_available(): the CURRENT device runs the padded gfx11 product.  On a gfx1151 + gfx1201 split the process-wide switch
-    // is on for both stages; the gfx12 stage would dequantize the weight padded, find no product, and do it again unpadded below.)
-    if (pf.pad_on && pf.pf_on && T >= pf.min_t && T >= 64 && N >= 512 && K % 32 == 0 && N * (K + 64) <= scratch_elems_ &&
-        strata_pf_padded_gemm_available()) {
-        const int64_t ldw = K + 64;
-        if (strata::kernels::dequant_f16_ld(ggml_type, W_blocks, 0, N, K, ldw, scratch_, stream_) &&
-            strata_pf_gemm_f16_ld(X, ldx > 0 ? ldx : K, scratch_, ldw, Y, T, N, K, ldy, beta, stream_)) {
-            return;
+    if (T >= 64 && N >= 512 && K >= 32 && (K % 32 == 0) && (beta == 0.0f || beta == 1.0f) &&
+        (ldx <= 0 || (ldx >= K && (ldx % 8 == 0))) && N * (K + 64) <= scratch_elems_) {
+        const PfGemmEnv pf = pf_gemm_env();
+        // (strata_pf_padded_gemm_available(): the CURRENT device runs the padded gfx11 product.  On a gfx1151 + gfx1201 split the process-wide switch
+        // is on for both stages; the gfx12 stage would dequantize the weight padded, find no product, and do it again unpadded below.)
+        if (pf.pad_on && pf.pf_on && T >= pf.min_t && strata_pf_padded_gemm_available()) {
+            const int64_t ldw = K + 64;
+            if (strata::kernels::dequant_f16_ld(ggml_type, W_blocks, 0, N, K, ldw, scratch_, stream_)) {
+                const bool ran = strata_pf_gemm_f16_ld(X, ldx > 0 ? ldx : K, scratch_, ldw, Y, T, N, K, ldy, beta, stream_);
+                if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+                if (ran) return;
+            }
         }
     }
 #endif
     if (ldx > 0 && ldx != K) {
 #ifdef STRATA_USE_HIP
         // X arrived padded but the weight cannot be (an i-quant without a strided dequant, or the scratch is too
-        // small for N x (K + 64)): the weight unpadded, X read at its stride - the same products, the same bits
+        // small for N x (K + 64)): the weight unpadded, X read at its stride - the same products, the same bits.
+        // Verify every slice meets strata_pf_gemm_f16_ld preconditions upfront so a trailing n < 512 slice can never
+        // partially mutate Y (double-accumulating when beta == 1.0f) before falling back to unpad_x.
         const int64_t rows = scratch_elems_ / K;
-        bool ok = rows > 0 && strata_pf_padded_gemm_available();
-        if (ldy <= 0) ldy = N;
-        for (int64_t r0 = 0; ok && r0 < N; r0 += rows) {
-            const int64_t n = (N - r0 < rows) ? N - r0 : rows;
-            strata::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
-            ok = strata_pf_gemm_f16_ld(X, ldx, scratch_, K, Y + r0, T, n, K, ldy, beta, stream_);
+        const int64_t rem = rows > 0 ? (N % rows) : 0;
+        bool ok = T >= 64 && N >= 512 && K >= 32 && (K % 32 == 0) && (beta == 0.0f || beta == 1.0f) &&
+                  ldx >= K && (ldx % 8 == 0) && rows >= 512 && (rem == 0 || rem >= 512) &&
+                  strata_pf_padded_gemm_available();
+        if (ok) {
+            if (ldy <= 0) ldy = N;
+            for (int64_t r0 = 0; ok && r0 < N; r0 += rows) {
+                const int64_t n = (N - r0 < rows) ? N - r0 : rows;
+                strata::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
+                ok = strata_pf_gemm_f16_ld(X, ldx, scratch_, K, Y + r0, T, n, K, ldy, beta, stream_);
+            }
+            if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+            if (ok) return;
         }
-        if (ok) return;
 #endif
         // Nothing took a padded X: the padded product is the gfx11 matrix cores' (STRATA_PF_PAD asks
         // strata_pf_padded_gemm_available() before padding now, so this is a stale producer or another card's
@@ -951,7 +969,8 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             w16_budget_ = 16ll << 30;
             w16_reserve_ = kW16AutoReserve;
         } else if (v != nullptr) {
-            w16_budget_ = (int64_t) std::atoll(v) * (1ll << 20);
+            const int64_t mib = std::clamp<int64_t>(std::atoll(v), 0, 1ll << 30);
+            w16_budget_ = mib << 20;
             w16_reserve_ = 2ll << 30;
         } else {
             // INT3 turned the default off (11-01) because gemm_dequant_side_parity failed with it on sm_86 / sm_120 / sm_121.  That test builds its Gemm

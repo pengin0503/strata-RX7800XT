@@ -327,7 +327,7 @@ int strata::qwen35::run(int argc, char** argv) {
             q36_setenv_opt("STRATA_PF_FUSED", "1", true);
     }
     if (mtp_d < 0 || mtp_d > 7) { std::fprintf(stderr, "strata-q36: --mtp takes 0 .. 7 drafts\n"); return 2; }
-    if (chunk < 0 || chunk > 4096 || ctx < 256) { std::fprintf(stderr, "strata-q36: bad --chunk / --max-context\n"); return 2; }
+    if (chunk < 0 || chunk > 4096 || ctx < 256 || ctx > (1 << 24) || n_gen < 0) { std::fprintf(stderr, "strata-q36: bad --chunk / --max-context / --max-tokens\n"); return 2; }
     Model m;
     std::string err;
     try {
@@ -438,7 +438,8 @@ int strata::qwen35::run(int argc, char** argv) {
         // llama-bench's shapes: a prompt of bench_pp tokens from a fresh state, then bench_tg tokens one at a time
         std::vector<int32_t> toks((size_t) std::max(bench_pp, 1));
         std::mt19937 rng(1234);
-        for (auto& t : toks) t = (int32_t) (rng() % 200000u);
+        const uint32_t vocab_mod = std::max<uint32_t>(1u, (uint32_t) m.g.n_vocab);
+        for (auto& t : toks) t = (int32_t) (rng() % vocab_mod);
         for (int rep = 0; rep < 3; ++rep) {
             E.reset();
             const Engine::TierSnap tstart = E.tier_snap();   // S7: the tier's counters for this rep alone
@@ -455,8 +456,8 @@ int strata::qwen35::run(int argc, char** argv) {
             }
             const double tg_ms = ms_since(t1);
             std::printf("bench %d: pp%d %.1f tok/s, tg%d %.1f tok/s\n", rep, (int) toks.size(),
-                        (double) toks.size() / (pp_ms / 1000.0), bench_tg,
-                        bench_tg > 0 ? (double) bench_tg / (tg_ms / 1000.0) : 0.0);
+                        (double) toks.size() / std::max(1e-9, pp_ms / 1000.0), bench_tg,
+                        bench_tg > 0 ? (double) bench_tg / std::max(1e-9, tg_ms / 1000.0) : 0.0);
             std::fflush(stdout);
             if (E.peer.comp != nullptr) {   // S7: hits, PCIe volume and the wait on card 1, for this rep
                 char where[32];
@@ -479,6 +480,10 @@ int strata::qwen35::run(int argc, char** argv) {
                      ir.rows.size() / (size_t) m.g.n_embd, (int) ir.delta);
     }
     FILE* ff = dump_full.empty() ? nullptr : std::fopen(dump_full.c_str(), "wb");
+    if (!dump_full.empty() && !ff) {
+        std::fprintf(stderr, "strata-q36: cannot open %s for writing\n", dump_full.c_str());
+        return 1;
+    }
     std::vector<float> lg;
     std::vector<int32_t> gen;
     gen.reserve((size_t) std::max(n_gen, 0));
@@ -496,20 +501,22 @@ int strata::qwen35::run(int argc, char** argv) {
         while ((int) gen.size() < n_gen) {
             gen.push_back(nx);
             if ((int) gen.size() >= n_gen) break;
-            const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks);
+            const int a_raw = E.spec_step(nx, fix, E.mtp_d, drafts, picks);
+            const int a = std::clamp(a_raw, 0, std::min((int) drafts.size(), 15));
             offered += E.mtp_d;
             accepted += a;
             fix.assign(drafts.begin(), drafts.begin() + a);
             for (int i = 0; i < a && (int) gen.size() < n_gen; ++i) gen.push_back(drafts[(size_t) i]);
             nx = picks[a];
         }
-        gen.resize((size_t) n_gen);
+        gen.resize((size_t) std::max(n_gen, 0));
         std::printf("gen:");
         for (int t : gen) std::printf(" %d", t);
         std::printf("\n");
+        const double tg_ms = ms_since(t1);
         std::fprintf(stderr, "strata-q36: prompt %zu tokens in %.1f ms, %zu generated in %.1f ms (%.1f tok/s), MTP %d drafts: "
-                     "%lld of %lld accepted (%.0f%%)\n", prompt.size(), pp_ms, gen.size(), ms_since(t1),
-                     gen.size() / (ms_since(t1) / 1000.0), E.mtp_d, accepted, offered,
+                     "%lld of %lld accepted (%.0f%%)\n", prompt.size(), pp_ms, gen.size(), tg_ms,
+                     (double) gen.size() / std::max(1e-9, tg_ms / 1000.0), E.mtp_d, accepted, offered,
                      offered ? 100.0 * accepted / offered : 0.0);
         return 0;
     }
@@ -528,8 +535,9 @@ int strata::qwen35::run(int argc, char** argv) {
     std::printf("gen:");
     for (int t : gen) std::printf(" %d", t);
     std::printf("\n");
+    const double tg_ms = ms_since(t1);
     std::fprintf(stderr, "strata-q36: prompt %zu tokens in %.1f ms (%.1f tok/s), %zu generated in %.1f ms (%.1f tok/s)\n",
-                 prompt.size(), pp_ms, prompt.size() / (pp_ms / 1000.0), gen.size(), ms_since(t1),
-                 gen.size() / (ms_since(t1) / 1000.0));
+                 prompt.size(), pp_ms, (double) prompt.size() / std::max(1e-9, pp_ms / 1000.0), gen.size(), tg_ms,
+                 (double) gen.size() / std::max(1e-9, tg_ms / 1000.0));
     return 0;
 }

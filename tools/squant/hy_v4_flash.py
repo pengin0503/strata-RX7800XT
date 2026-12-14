@@ -98,7 +98,7 @@ class ShardLoader:
         if callable(exit_fn):
             try:
                 exit_fn(None, None, None)
-            except Exception:
+            except (OSError, RuntimeError):
                 pass
 
     def close(self) -> None:
@@ -117,7 +117,7 @@ class ShardLoader:
     def __del__(self) -> None:
         try:
             self.close()
-        except Exception:
+        except (OSError, AttributeError, RuntimeError):
             pass
 
     def _get_handle(self, fname: str):
@@ -208,7 +208,7 @@ class EngramTableReader:
     def __del__(self) -> None:
         try:
             self.close()
-        except Exception:
+        except (OSError, AttributeError, RuntimeError):
             pass
 
     def hash_tokens(self, mod_idx: int, token_ids: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -331,7 +331,7 @@ class Hy4FlashStreamedModel:
     def __del__(self) -> None:
         try:
             self.close()
-        except Exception:
+        except (OSError, AttributeError, RuntimeError):
             pass
 
     def _hc_pre(self, x: torch.Tensor, prefix: str) -> Tuple[torch.Tensor, torch.Tensor]:

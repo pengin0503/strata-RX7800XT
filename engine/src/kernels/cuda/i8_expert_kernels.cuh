@@ -21,7 +21,7 @@ __device__ __forceinline__ int i8_dot(int a, int b, int c) {
 
 __global__ void __launch_bounds__(256, 4) i8_tiles_kernel(const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups, int bm,
                                                           int32_t* __restrict__ tile_off) {
-    __shared__ int s_wave[8];
+    __shared__ __align__(16) int s_wave[8];
     const int ng = *n_groups, tid = threadIdx.x;
     if (ng < 0 || bm <= 0) return;
     const int lane = tid & 31, wave = tid >> 5;
@@ -34,10 +34,10 @@ __global__ void __launch_bounds__(256, 4) i8_tiles_kernel(const int32_t* __restr
     int v = sum;
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     int t;
-    t = __builtin_amdgcn_mov_dpp(v, 0x111, 0xf, 0xf, true); if ((lane & 15) >= 1) v += t;
-    t = __builtin_amdgcn_mov_dpp(v, 0x112, 0xf, 0xf, true); if ((lane & 15) >= 2) v += t;
-    t = __builtin_amdgcn_mov_dpp(v, 0x114, 0xf, 0xf, true); if ((lane & 15) >= 4) v += t;
-    t = __builtin_amdgcn_mov_dpp(v, 0x118, 0xf, 0xf, true); if ((lane & 15) >= 8) v += t;
+    t = __builtin_amdgcn_update_dpp(0, v, 0x111, 0xf, 0xf, true); if ((lane & 15) >= 1) v += t;
+    t = __builtin_amdgcn_update_dpp(0, v, 0x112, 0xf, 0xf, true); if ((lane & 15) >= 2) v += t;
+    t = __builtin_amdgcn_update_dpp(0, v, 0x114, 0xf, 0xf, true); if ((lane & 15) >= 4) v += t;
+    t = __builtin_amdgcn_update_dpp(0, v, 0x118, 0xf, 0xf, true); if ((lane & 15) >= 8) v += t;
     const int hi_add = __builtin_amdgcn_permlanex16(v, v, 0xffffffffu, 0xffffffffu, false, false);
     if (lane >= 16) v += hi_add;
 #else

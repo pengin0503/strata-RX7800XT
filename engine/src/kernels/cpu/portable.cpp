@@ -33,8 +33,6 @@
 namespace strata::kernels::cpu {
 namespace {
 
-std::atomic<bool> oracle_q8_0{false};
-
 [[noreturn]] void unsupported(const char* what) {
     std::fprintf(stderr,
                  "strata: %s is x86-only (AVX2/AVX-512) and this build has no portable version.\n"
@@ -134,7 +132,7 @@ void bf16_rows_dot_multi_zen5(const uint16_t* w, int rows, int cols, const float
 void act_quant_q8_1(const float* x, int n, ActQ& a) {
     // The Q8_0 oracle contract (expert.cpp's quantize_oracle_q8_0) is an AVX rounding.  The legacy scalar loop
     // below is what the engine uses; the oracle flag would silently quantize differently here.
-    if (oracle_q8_0.load(std::memory_order_relaxed)) unsupported("the Q8_0 oracle activation quantizer");
+    if (expert_oracle_q8_0_enabled()) unsupported("the Q8_0 oracle activation quantizer");
     if (!x || n <= 0) {
         a.nchunks = 0;
         return;

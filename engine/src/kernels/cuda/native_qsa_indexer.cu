@@ -83,8 +83,8 @@ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const
                         int32_t* __restrict__ block_pos, int max_cells, float theta_scale, float freq_scale,
                         float corr_low, float corr_high, float ext_factor, float mscale,
                         const int32_t* __restrict__ mtab, const RopeTab& rt) {
-    __shared__ float values[D];
-    __shared__ float partials[THREADS / 32];
+    __shared__ __align__(16) float values[D];
+    __shared__ __align__(16) float partials[THREADS / 32];
     const int d = threadIdx.x;
     for (int step_idx = 0; step_idx < n_steps; ++step_idx) {
         const int pos = __ldg(pos_dev + int64_t(step_idx) * int64_t(pos_stride));
@@ -156,8 +156,8 @@ __global__ void __launch_bounds__(THREADS, 4) append_first(const float* __restri
                              float freq_scale, float corr_low, float corr_high, float ext_factor, float mscale,
                              const int32_t* __restrict__ mtab, RopeTab rt) {
     const int d = threadIdx.x;
-    __shared__ float values[D];
-    __shared__ float partials[THREADS / 32];
+    __shared__ __align__(16) float values[D];
+    __shared__ __align__(16) float partials[THREADS / 32];
     const float incoming = __half2float(__float2half_rn(__ldg(raw + d)));
     float sum = incoming;
 #pragma unroll
@@ -179,8 +179,8 @@ __global__ void __launch_bounds__(THREADS, 4) append_blocks(const float* __restr
                               const int32_t* __restrict__ mtab, RopeTab rt) {
     const int64_t b = first_block + int64_t(blockIdx.x);
     const int d = threadIdx.x;
-    __shared__ float values[D];
-    __shared__ float partials[THREADS / 32];
+    __shared__ __align__(16) float values[D];
+    __shared__ __align__(16) float partials[THREADS / 32];
     auto key = [&](int j) -> float {
         const int64_t cell = b * R + j;
         return cell >= p0 ? __half2float(__float2half_rn(__ldg(raw + std::size_t(cell - p0) * D + d)))

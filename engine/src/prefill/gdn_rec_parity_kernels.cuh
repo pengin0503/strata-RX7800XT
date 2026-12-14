@@ -95,10 +95,10 @@ inline const GdnDevCaps& gdn_dev_caps(int dev) {
 __device__ __forceinline__ float warp_sum(float v) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xF, 0xF, true));
     return v;
 #else
 #pragma unroll
@@ -124,8 +124,8 @@ __device__ __forceinline__ unsigned long long warp_sum_u64(unsigned long long v)
     const int masks[4] = {0x168, 0x164, 0x162, 0x161};
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const uint32_t plo = (uint32_t) __builtin_amdgcn_mov_dpp((int) lo, masks[i], 0xF, 0xF, false);
-        const uint32_t phi = (uint32_t) __builtin_amdgcn_mov_dpp((int) hi, masks[i], 0xF, 0xF, false);
+        const uint32_t plo = (uint32_t) __builtin_amdgcn_update_dpp((int) lo, (int) lo, masks[i], 0xF, 0xF, false);
+        const uint32_t phi = (uint32_t) __builtin_amdgcn_update_dpp((int) hi, (int) hi, masks[i], 0xF, 0xF, false);
         pair_add(lo, hi, plo, phi, lo, hi);
     }
     return ((unsigned long long) hi << 32) | lo;
@@ -138,10 +138,10 @@ __device__ __forceinline__ unsigned long long warp_sum_u64(unsigned long long v)
 
 __device__ __forceinline__ float warp_incl_scan_f32(float v, int lane) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x111, 0xF, 0xF, true));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x112, 0xF, 0xF, true));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x114, 0xF, 0xF, true));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x118, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x111, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x112, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x114, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x118, 0xF, 0xF, true));
     const int x = __float_as_int(v);
     const float carry = __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0xffffffffu, 0xffffffffu, false, false));
     if (lane >= 16) v += carry;
@@ -719,7 +719,7 @@ GdnGpuErr gdn_rec_tc(float* state, const float* h, const float* gate, const floa
 
 __device__ __forceinline__ float gdn_out_norm_val(const float* __restrict__ z, const float* __restrict__ gamma,
                                                   float eps, const float* __restrict__ y, size_t at, int col) {
-    __shared__ float wsum[4];
+    __shared__ __align__(16) float wsum[4];
     const float oc = y[at];
     const float sp = warp_sum(oc * oc);
     if ((col & 31) == 0) wsum[col >> 5] = sp;
@@ -761,7 +761,7 @@ __global__ void __launch_bounds__(256, 4) fill_gauss(float* x, int64_t n, float 
 __global__ void __launch_bounds__(S, 4) l2_rows(float* h, float eps) {
     float* x = h + (int64_t) blockIdx.y * C + (int64_t) blockIdx.x * S;
     const float v = x[threadIdx.x];
-    __shared__ float part[4];
+    __shared__ __align__(16) float part[4];
     const float sq = warp_sum(v * v);
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = sq;
     __syncthreads();
@@ -840,7 +840,7 @@ __global__ void __launch_bounds__(1) wait_sitting(const volatile unsigned long l
 }
 __global__ void __launch_bounds__(1) release_sms(volatile unsigned* release, unsigned gen) { *release = gen; }
 __global__ void __launch_bounds__(CB * RG) land(int* where, unsigned* landed, unsigned* apart) {
-    extern __shared__ unsigned char land_smem[];
+    extern __shared__ __align__(16) unsigned char land_smem[];
     if (threadIdx.x != 0 || threadIdx.y != 0) return;
     where[blockIdx.x] = sm_id();
     atomicAdd(landed, 1u);

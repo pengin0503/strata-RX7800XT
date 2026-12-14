@@ -16,7 +16,11 @@ namespace {
 
 constexpr int QK = 64;
 
-__global__ void s2_gemv_kernel(const uint16_t* __restrict__ x, const uint8_t* __restrict__ codes,
+#if defined(__HIP_PLATFORM_AMD__)
+__global__ void __launch_bounds__(128, 4) s2_gemv_kernel(const uint16_t* __restrict__ x, const uint8_t* __restrict__ codes,
+#else
+__global__ void __launch_bounds__(128) s2_gemv_kernel(const uint16_t* __restrict__ x, const uint8_t* __restrict__ codes,
+#endif
                                const float* __restrict__ scales, float* __restrict__ y, long long n_in,
                                long long n_out) {
     const long long o = (long long) blockIdx.x * blockDim.x + threadIdx.x;

@@ -4,6 +4,8 @@
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_memory.hpp"
 
+#include <cstdint>
+
 namespace strata::core {
 
 struct SessionSaveReclaimed {

@@ -317,6 +317,7 @@ void NativeDense::release() {
                 for (void* b : cl)
                     if (b != nullptr) any_left = true;
             if (!any_left) {
+                OnDevice on(d);
                 for (int i = 0; i < 2; ++i) {
                     if (g_hc_ev[d][i] != nullptr) {
                         (void) cudaEventDestroy(g_hc_ev[d][i]);

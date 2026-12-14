@@ -131,7 +131,7 @@ class StrataHy4Runner:
     def __del__(self) -> None:
         try:
             self.close()
-        except Exception:
+        except (OSError, AttributeError, RuntimeError):
             pass
 
     def get_trunk(self, name: str, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:

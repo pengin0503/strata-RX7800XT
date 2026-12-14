@@ -553,7 +553,10 @@
                     check_hip(hipStreamSynchronize(stream), "pf route sync");
 
                     std::memset(exp_cnt, 0, sizeof(exp_cnt));
-                    for (int s = 0; s < M_slots; ++s) ++exp_cnt[h_ridx_p[s]];
+                    for (int s = 0; s < M_slots; ++s) {
+                        const int e = h_ridx_p[s];
+                        if (e >= 0 && e < kNExp) ++exp_cnt[e];
+                    }
                     exp_off[0] = 0;
                     for (int e = 0; e < kNExp; ++e) {
                         exp_off[e + 1] = exp_off[e] + exp_cnt[e];
@@ -561,6 +564,7 @@
                     }
                     for (int s = 0; s < M_slots; ++s) {
                         const int e = h_ridx_p[s];
+                        if (e < 0 || e >= kNExp) continue;
                         const int dst = exp_cur[e]++;
                         h_gather_p[dst] = s / pf_top_k;
                         if (use_pf_combine) h_tok_slots_p[s] = dst;

@@ -155,6 +155,7 @@ struct SwiftNibbleMirror {
                 SWIFT_TRY(cudaMemset(output.p, arm ? 0x00 : 0xff, out_bytes));
                 k::native_expert_grouped(L, rp, start, count, dst, tok, cap, cap, x.p, scratch.p,
                                          reinterpret_cast<float*>(output.p), nullptr);
+                SWIFT_TRY(cudaGetLastError());
                 SWIFT_TRY(cudaMemcpy(result[arm].data(), output.p, out_bytes, cudaMemcpyDeviceToHost));
                 SWIFT_TRY(cudaMemcpy(result[arm].data() + out_bytes, scratch.p + hq_off, hq_bytes, cudaMemcpyDeviceToHost));
             }

@@ -26,10 +26,10 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_ple_postops requires gfx110
 __device__ __forceinline__ float warp_sum(float x) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     x += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(x), __float_as_int(x), 0x76543210u, 0xfedcba98u, false, false));
-    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x168, 0xF, 0xF, false));
-    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x164, 0xF, 0xF, false));
-    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x162, 0xF, 0xF, false));
-    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x161, 0xF, 0xF, false));
+    x += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x168, 0xF, 0xF, true));
+    x += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x164, 0xF, 0xF, true));
+    x += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x162, 0xF, 0xF, true));
+    x += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x161, 0xF, 0xF, true));
     return x;
 #elif defined(__HIP_PLATFORM_AMD__)
 #pragma unroll
@@ -87,7 +87,7 @@ __device__ __forceinline__ void load_conv_taps(const uint16_t* __restrict__ weig
 
 __global__ void __launch_bounds__(512, 2) gate_kernel(const float* key, const float* query, float* gate, float scale) {
     // Preserve exact SUM_ROWS sequential lane order and materialized MUL rounding (never dot FMA) without 8-VGPR array.
-    constexpr int kLanes = (N > 4096) ? ((N + 511) / 512) : 8;
+    constexpr int kLanes = (N + 511) / 512;
     const size_t row_off = size_t(blockIdx.x) * N;
     float sum = 0.0f;
 #pragma unroll
@@ -95,7 +95,7 @@ __global__ void __launch_bounds__(512, 2) gate_kernel(const float* key, const fl
         const int d = threadIdx.x + j * 512;
         sum += (d < N) ? __fmul_rn(key[row_off + d], query[row_off + d]) : 0.0f;
     }
-    __shared__ float partials[16];
+    __shared__ __align__(16) float partials[16];
     sum = warp_sum(sum);
     const int lane = threadIdx.x & 31;
     if (!lane) partials[threadIdx.x >> 5] = sum;
@@ -169,7 +169,7 @@ __global__ void __launch_bounds__(1024, 1) rms_rep_kernel(const float* input, co
         vals[r] = value;
         partial += value * value;
     }
-    __shared__ float sums[32];
+    __shared__ __align__(16) float sums[32];
     partial = warp_sum(partial);
     const int lane = tid & 31;
     if (lane == 0) sums[tid >> 5] = partial;
@@ -181,6 +181,88 @@ __global__ void __launch_bounds__(1024, 1) rms_rep_kernel(const float* input, co
     for (int r = 0; r < kRegs; ++r) {
         const int col = tid + r * BlockSize;
         if (col < N) output[col] = scale * vals[r] * __ldg(gamma + col);
+    }
+}
+
+// R29: Pair independent key & query RMSNorms into one dim3(rows, 2) launch (doubles CU occupancy, -1 launch).
+template <bool RuntimeDiv>
+__global__ void __launch_bounds__(1024, 1) rms_rep_pair_kernel(
+    const float* key_in, const float* __restrict__ key_gamma, float* key_out,
+    const float* q_in, const float* __restrict__ q_gamma, float* q_out,
+    int n_cols, float epsilon) {
+    constexpr int BlockSize = 1024;
+    constexpr int kRegs = (N + BlockSize - 1) / BlockSize;
+    const int tid = threadIdx.x;
+    const bool is_q = (blockIdx.y != 0);
+    const float* input = (is_q ? q_in : key_in) + size_t(blockIdx.x) * N;
+    float* output = (is_q ? q_out : key_out) + size_t(blockIdx.x) * N;
+    const float* gamma = (is_q ? q_gamma : key_gamma) + size_t(blockIdx.x % H) * N;
+    float vals[kRegs];
+    float partial = 0.0f;
+#pragma unroll
+    for (int r = 0; r < kRegs; ++r) {
+        const int col = tid + r * BlockSize;
+        const float value = (col < N) ? input[col] : 0.0f;
+        vals[r] = value;
+        partial += value * value;
+    }
+    __shared__ __align__(16) float sums[32];
+    partial = warp_sum(partial);
+    const int lane = tid & 31;
+    if (lane == 0) sums[tid >> 5] = partial;
+    ple_lds_barrier();
+    partial = warp_sum(sums[lane]);
+    const float denom = RuntimeDiv ? (partial / n_cols + epsilon) : (partial / N + NG_RMS_EPS);
+    const float scale = (denom > 0.0f && isfinite(denom)) ? rsqrtf(denom) : 0.0f;
+#pragma unroll
+    for (int r = 0; r < kRegs; ++r) {
+        const int col = tid + r * BlockSize;
+        if (col < N) output[col] = scale * vals[r] * __ldg(gamma + col);
+    }
+}
+
+// R29: Fuse broadcast (value * gate -> gated) + weighted RMSNorm (gated -> normalized) in registers (-1 launch, -32 KiB readback).
+template <bool RuntimeDiv>
+__global__ void __launch_bounds__(1024, 1) broadcast_rms_kernel(
+    const float* __restrict__ value, const float* __restrict__ gate,
+    const float* __restrict__ gamma, float* __restrict__ gated,
+    float* __restrict__ normalized, int n_cols, float epsilon) {
+    constexpr int BlockSize = 1024;
+    constexpr int kRegs = (N + BlockSize - 1) / BlockSize;
+    const int tid = threadIdx.x;
+    const int row = int(blockIdx.x);
+    const int tok = row / H;
+    const int h = row % H;
+    const float g = __ldg(gate + row);
+    const float* val_row = value + size_t(tok) * N;
+    float* gated_row = gated + size_t(row) * N;
+    float* norm_row = normalized + size_t(row) * N;
+    const float* gam_row = gamma + size_t(h) * N;
+    float vals[kRegs];
+    float partial = 0.0f;
+#pragma unroll
+    for (int r = 0; r < kRegs; ++r) {
+        const int col = tid + r * BlockSize;
+        float v = 0.0f;
+        if (col < N) {
+            v = __fmul_rn(val_row[col], g);
+            gated_row[col] = v;
+        }
+        vals[r] = v;
+        partial += v * v;
+    }
+    __shared__ __align__(16) float sums[32];
+    partial = warp_sum(partial);
+    const int lane = tid & 31;
+    if (lane == 0) sums[tid >> 5] = partial;
+    ple_lds_barrier();
+    partial = warp_sum(sums[lane]);
+    const float denom = RuntimeDiv ? (partial / n_cols + epsilon) : (partial / N + NG_RMS_EPS);
+    const float scale = (denom > 0.0f && isfinite(denom)) ? rsqrtf(denom) : 0.0f;
+#pragma unroll
+    for (int r = 0; r < kRegs; ++r) {
+        const int col = tid + r * BlockSize;
+        if (col < N) norm_row[col] = scale * vals[r] * __ldg(gam_row + col);
     }
 }
 
@@ -212,7 +294,7 @@ __global__ void __launch_bounds__(1024, 1) rms_rep_rt_kernel(const float* input,
             partial += value * value;
         }
     }
-    __shared__ float sums[32];
+    __shared__ __align__(16) float sums[32];
     partial = warp_sum(partial);
     const int lane = tid & 31;
     if (lane == 0) sums[tid >> 5] = partial;
@@ -332,25 +414,11 @@ void native_ple_postops_batch_impl(float* key, float* hidden, const float* value
     auto st = static_cast<cudaStream_t>(stream);
     const unsigned rows = unsigned(size_t(T) * H);
     const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
-    if constexpr (Snap) {
-        rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(key, w.norm_key, key, N, NG_RMS_EPS);
-        rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm, N, NG_RMS_EPS);
-    } else {
-        rms_rep_kernel<<<rows, 1024, 0, st>>>(key, w.norm_key, key);
-        rms_rep_kernel<<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm);
-    }
+    rms_rep_pair_kernel<Snap><<<dim3(rows, 2), 1024, 0, st>>>(
+        key, w.norm_key, key, hidden, w.norm_query, query_norm, N, NG_RMS_EPS);
     gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
-    if ((N & 3) == 0 && (D & 3) == 0 && ((reinterpret_cast<uintptr_t>(value) | reinterpret_cast<uintptr_t>(gated)) & 15u) == 0u) {
-        const unsigned blocks4 = unsigned((size_t(T) * (D / 4) + 255) / 256);
-        broadcast_batch_vec4_kernel<<<blocks4, 256, 0, st>>>(
-            reinterpret_cast<const float4*>(value), gate, reinterpret_cast<float4*>(gated), T);
-    } else {
-        broadcast_batch_kernel<<<blocks, 256, 0, st>>>(value, gate, gated, T);
-    }
-    if constexpr (Snap)
-        rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm, N, NG_RMS_EPS);
-    else
-        rms_rep_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm);
+    broadcast_rms_kernel<Snap><<<rows, 1024, 0, st>>>(
+        value, gate, w.norm_conv, gated, query_norm, N, NG_RMS_EPS);
     if (universal_fused_act_enabled())
         conv_residual_batch_kernel<true><<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
     else
@@ -382,18 +450,13 @@ void native_ple_postops(const float* projected_key, const float* hidden,
             if (!(i == 1 && j == 4 && b.query == b.normalized) && overlaps(outputs[i], outputs[j]))
                 throw std::invalid_argument("native PLE postops writable spans overlap");
     }
-    native_gr_rms_norm_weighted(projected_key, w.norm_key, b.key, N, H, NG_RMS_EPS, stream);
-    native_gr_rms_norm_weighted(hidden, w.norm_query, b.query, N, H, NG_RMS_EPS, stream);
     auto st = static_cast<cudaStream_t>(stream);
+    rms_rep_pair_kernel<true><<<dim3(H, 2), 1024, 0, st>>>(
+        projected_key, w.norm_key, b.key, hidden, w.norm_query, b.query, N, NG_RMS_EPS);
     gate_kernel<<<H, 512, 0, st>>>(b.key, b.query, b.gate, 1.0f / std::sqrt(float(N)));
-    if ((N & 3) == 0 && (D & 3) == 0 && ((reinterpret_cast<uintptr_t>(value) | reinterpret_cast<uintptr_t>(b.gated)) & 15u) == 0u) {
-        broadcast_vec4_kernel<<<unsigned((D / 4 + 255) / 256), 256, 0, st>>>(
-            reinterpret_cast<const float4*>(value), b.gate, reinterpret_cast<float4*>(b.gated));
-    } else {
-        broadcast_kernel<<<unsigned((D + 255) / 256), 256, 0, st>>>(value, b.gate, b.gated);
-    }
+    broadcast_rms_kernel<true><<<H, 1024, 0, st>>>(
+        value, b.gate, w.norm_conv, b.gated, b.normalized, N, NG_RMS_EPS);
     launch_check();
-    native_gr_rms_norm_weighted(b.gated, w.norm_conv, b.normalized, N, H, NG_RMS_EPS, stream);
     if (universal_fused_act_enabled())
         conv_residual_kernel<true><<<unsigned((D + 255) / 256), 256, 0, st>>>(history, b.normalized, w.conv1d_f16, hidden, b.gated, b.conv, b.result);
     else

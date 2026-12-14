@@ -43,14 +43,9 @@ def run(a) -> int:
     decision, line, warn = SE.apply_run_config(work, allow_untested=os.environ.get("STRATA_SPLIT_ALLOW_UNTESTED") == "1")
     wrote = None
     if decision.use_split and a.out:
-        out = Path(a.out)
-        tmp = out.with_name(out.name + ".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(work, f, indent=2)
-            f.write("\n")
         from strata_control import atomic
-        atomic.replace(tmp, out)
+        out = Path(a.out)
+        atomic.write_text(out, json.dumps(work, indent=2, allow_nan=False) + "\n")
         wrote = str(out)
     if machine:
         print(json.dumps({"schema_version": 1, "ok": True, "split": bool(decision.use_split), "line": line, "warn": bool(warn), "reasons": list(decision.reasons),

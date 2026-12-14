@@ -350,7 +350,23 @@ def main() -> int:
             shutil.rmtree(sandbox, ignore_errors=True)
     results["ok"] = ok
     if a.json:
-        Path(a.json).write_text(json.dumps(results, indent=2), encoding="utf-8")
+        out_path = Path(a.json)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(out_path.parent), prefix=f".{out_path.name}.", suffix=".tmp", delete=False) as fh:
+                tmp_path = fh.name
+                fh.write(json.dumps(results, indent=2))
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, out_path)
+        except BaseException:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            raise
     print("SMOKE " + ("OK" if ok else "FAILED"))
     return 0 if ok else 1
 

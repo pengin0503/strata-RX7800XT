@@ -46,10 +46,52 @@ struct SwiftResident {
             total += weights[r];
         }
         if (!(total > 0.f)) return 0;
+        const bool need6 = (res[picked[6]] < 0) && (weights[6] != 0.f);
+        const bool need7 = (res[picked[7]] < 0) && (weights[7] != 0.f);
+        if (!need6 && !need7) return 0;
         int changes = 0;
-        for (int r = 6; r <= 7; ++r) {
+        if (need6 && need7) {
+            // Single-pass top-2 resident scan across 256 experts (halves global logit traffic & reductions).
+            const float cap6 = logits[picked[6]];
+            const float cap7 = logits[picked[7]];
+            const float max_cap = (cap6 > cap7) ? cap6 : cap7;
+            float best1 = -INFINITY, best2 = -INFINITY;
+            int ch1 = -1, ch2 = -1;
+            for (int e = lane; e < 256; e += Width) {
+                if (res[e] < 0) continue;
+                const float score = logits[e];
+                if (!std::isfinite(score) || score > max_cap) continue;
+                bool used = false;
+                for (int q = 0; q < 8; ++q) used |= (picked[q] == e);
+                if (used) continue;
+                if (score > best1) {
+                    best2 = best1; ch2 = ch1;
+                    best1 = score; ch1 = e;
+                } else if (score > best2) {
+                    best2 = score; ch2 = e;
+                }
+            }
+            // Reduce top-1 across the wave, then mask out ch1 and reduce top-2.
+            float r1 = best1; int c1 = ch1;
+            reduce(r1, c1);
+            float r2 = (ch1 == c1) ? best2 : best1;
+            int   c2 = (ch1 == c1) ? ch2   : ch1;
+            reduce(r2, c2);
+            // Match sequential r=6 then r=7 greedy semantics: rank 6 takes highest resident <= cap6.
+            if (c1 >= 0 && c1 < 256 && std::isfinite(r1) && r1 <= cap6 && (cap6 - r1 <= margin)) {
+                picked[6] = c1;
+                ++changes;
+                if (c2 >= 0 && c2 < 256 && std::isfinite(r2) && r2 <= cap7 && (cap7 - r2 <= margin)) {
+                    picked[7] = c2;
+                    ++changes;
+                }
+            } else if (c1 >= 0 && c1 < 256 && std::isfinite(r1) && r1 <= cap7 && (cap7 - r1 <= margin)) {
+                picked[7] = c1;
+                ++changes;
+            }
+        } else {
+            const int r = need6 ? 6 : 7;
             const int old = picked[r];
-            if (res[old] >= 0 || weights[r] == 0.f) continue;
             float best = -INFINITY;
             int choice = -1;
             for (int e = lane; e < 256; e += Width) {
@@ -78,6 +120,11 @@ struct SwiftResident {
             }
             const float scale = total / sum;
             if (sum > 0.f && std::isfinite(scale)) {
+                // Keep ranks 6 and 7 monotonically ordered by weight when a swap inverts them.
+                if (updated[7] > updated[6]) {
+                    const int tmp_id = picked[6]; picked[6] = picked[7]; picked[7] = tmp_id;
+                    const float tmp_w = updated[6]; updated[6] = updated[7]; updated[7] = tmp_w;
+                }
                 for (int r = 0; r < 8; ++r) {
                     ids[r] = picked[r];
                     weights[r] = updated[r] * scale;

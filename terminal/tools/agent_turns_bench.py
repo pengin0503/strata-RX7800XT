@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import statistics
 import subprocess
@@ -148,7 +149,7 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--log", default="agent_turns_bench.jsonl")
     a = ap.parse_args()
-    base = json.loads(Path(a.config).read_text())
+    base = json.loads(Path(a.config).read_text(encoding="utf-8"))
     arms = []
     for s in a.arms:
         name, _, kv = s.partition(":")
@@ -156,59 +157,67 @@ def main() -> int:
     work = turns()
     if a.max_turns:
         work = work[:a.max_turns]
-    out = open(a.log, "a")
     res: dict = {n: {} for n, _ in arms}
-    for rnd in range(a.rounds):
-        for name, env in (arms if rnd % 2 == 0 else arms[::-1]):
-            cfg = dict(base)
-            e = dict(env)
-            if "exe" in e:
-                cfg["exe"] = e.pop("exe")
-            if "xargs" in e:
-                cfg["args"] = list(base["args"]) + e.pop("xargs").split(";")
-            cfg["port"] = a.port
-            cfg["log"] = str(Path(tempfile.gettempdir()) / f"agent_turns_{name}_r{rnd}.log")
-            cpath = Path(tempfile.gettempdir()) / f"agent_turns_{name}.json"
-            cpath.write_text(json.dumps(cfg, indent=1))
-            proc = subprocess.Popen([sys.executable, str(ROOT / "serve" / "server.py"), "--engine", "strata", "--config",
-                                     str(cpath), "--port", str(a.port)], cwd=str(ROOT), env=dict(os.environ, **e),
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            try:
-                t0 = time.time()
-                wait_ready(a.port, proc)
-                print(f"round {rnd} {name}: ready in {time.time() - t0:.0f} s", flush=True)
-                for tag, msgs in work:
-                    r = post(a.port, msgs, a.max_new, a.seed)
-                    t = r.get("timings", {})
-                    row = {"round": rnd, "arm": name, "turn": tag, "decode": t.get("predicted_per_second"),
-                           "prompt_n": t.get("prompt_n"), "prompt": t.get("prompt_per_second"),
-                           "n": r.get("usage", {}).get("completion_tokens")}
-                    out.write(json.dumps(row) + "\n")
-                    out.flush()
-                    res[name].setdefault(tag, []).append(row)
-                    print(f"  {tag:16s} decode {row['decode']} tok/s  prompt {row['prompt_n']} tokens", flush=True)
-            finally:
-                proc.terminate()
+    with open(a.log, "a", encoding="utf-8") as out:
+        for rnd in range(a.rounds):
+            for name, env in (arms if rnd % 2 == 0 else arms[::-1]):
+                cfg = dict(base)
+                e = dict(env)
+                if "exe" in e:
+                    cfg["exe"] = e.pop("exe")
+                if "xargs" in e:
+                    cfg["args"] = list(base["args"]) + e.pop("xargs").split(";")
+                cfg["port"] = a.port
+                cfg["log"] = str(Path(tempfile.gettempdir()) / f"agent_turns_{name}_r{rnd}.log")
+                cpath = Path(tempfile.gettempdir()) / f"agent_turns_{name}.json"
+                cpath.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+                proc = subprocess.Popen([sys.executable, str(ROOT / "serve" / "server.py"), "--engine", "strata", "--config",
+                                         str(cpath), "--port", str(a.port)], cwd=str(ROOT), env=dict(os.environ, **e),
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 try:
-                    proc.wait(60)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                time.sleep(5)
+                    t0 = time.time()
+                    wait_ready(a.port, proc)
+                    print(f"round {rnd} {name}: ready in {time.time() - t0:.0f} s", flush=True)
+                    for tag, msgs in work:
+                        r = post(a.port, msgs, a.max_new, a.seed)
+                        t = r.get("timings", {})
+                        row = {"round": rnd, "arm": name, "turn": tag, "decode": t.get("predicted_per_second"),
+                               "prompt_n": t.get("prompt_n"), "prompt": t.get("prompt_per_second"),
+                               "n": r.get("usage", {}).get("completion_tokens")}
+                        out.write(json.dumps(row) + "\n")
+                        out.flush()
+                        res[name].setdefault(tag, []).append(row)
+                        print(f"  {tag:16s} decode {row['decode']} tok/s  prompt {row['prompt_n']} tokens", flush=True)
+                finally:
+                    proc.terminate()
+                    try:
+                        proc.wait(60)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                    time.sleep(5)
     first = arms[0][0]
 
     def per_turn(name: str, tag: str) -> float:
-        v = [x["decode"] for x in res[name].get(tag, []) if x["decode"]]
+        v = [x["decode"] for x in res[name].get(tag, []) if x.get("decode")]
         return statistics.mean(v) if v else float("nan")
 
     print(f"\nper-turn decode ratio to {first} (mean over rounds per turn, then the median over turns):")
     for name, _ in arms:
-        med = statistics.median([per_turn(name, t) for t, _ in work])
+        vals = [v for t, _ in work if math.isfinite(v := per_turn(name, t))]
+        med = statistics.median(vals) if vals else float("nan")
         if name == first:
             print(f"  {name:10s} median decode {med:6.1f} tok/s")
             continue
-        r = [per_turn(name, t) / per_turn(first, t) for t, _ in work]
-        print(f"  {name:10s} median decode {med:6.1f} tok/s   x{statistics.median(r):.3f} (x{min(r):.2f} to "
-              f"x{max(r):.2f}), {sum(x > 1 for x in r)}/{len(r)} turns faster")
+        r = []
+        for t, _ in work:
+            num, den = per_turn(name, t), per_turn(first, t)
+            if math.isfinite(num) and math.isfinite(den) and den > 0:
+                r.append(num / den)
+        if r:
+            print(f"  {name:10s} median decode {med:6.1f} tok/s   x{statistics.median(r):.3f} (x{min(r):.2f} to "
+                  f"x{max(r):.2f}), {sum(x > 1 for x in r)}/{len(r)} turns faster")
+        else:
+            print(f"  {name:10s} median decode {med:6.1f} tok/s   (no valid ratio pairs)")
     return 0
 
 

@@ -59,38 +59,19 @@ void check(const char* what) {
 #define STRATA_VK_DPP_W32 0
 #endif
 
-// RX 7800 XT (gfx1101) Wave32 in-register DPP (permlanex16 + row_xmask + row_shr inclusive scan), zero LDS shuffles,
-// with __shfl_*_sync fallbacks for CUDA (sm_86 / NVIDIA).
+// RX 7800 XT (gfx1101) Wave32 in-register DPP + Wave64/CUDA fallbacks via hip_wave32_primitives.cuh.
 template <int O>
 __device__ __forceinline__ int vk_shfl_xor_i32(int v) {
-#if STRATA_VK_DPP_W32
-    if constexpr (O == 16) {
-        return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
-    } else {
-        static_assert(O == 1 || O == 2 || O == 4 || O == 8, "invalid gfx1101 DPP row_xmask");
-        return __builtin_amdgcn_update_dpp(0, v, 0x160 | O, 0xf, 0xf, false);
-    }
-#else
-    return __shfl_xor_sync(0xffffffffu, v, O);
-#endif
+    return strata::core::wave32_shfl_xor_i32<O>(v);
 }
 
 template <int O>
 __device__ __forceinline__ float vk_shfl_xor_f32(float v) {
-#if STRATA_VK_DPP_W32
-    return __int_as_float(vk_shfl_xor_i32<O>(__float_as_int(v)));
-#else
-    return __shfl_xor_sync(0xffffffffu, v, O);
-#endif
+    return strata::core::wave32_shfl_xor_f32<O>(v);
 }
 
 __device__ __forceinline__ float vk_warp_sum_f32(float v) {
-    v += vk_shfl_xor_f32<16>(v);
-    v += vk_shfl_xor_f32<8>(v);
-    v += vk_shfl_xor_f32<4>(v);
-    v += vk_shfl_xor_f32<2>(v);
-    v += vk_shfl_xor_f32<1>(v);
-    return v;
+    return strata::core::wave32_reduce_sum_f32(v);
 }
 
 // Exact Wave32 inclusive prefix sum: in-register DPP row_shr + readlane(15) on gfx1101, __shfl_up_sync on CUDA.
@@ -254,16 +235,29 @@ void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64
 }
 
 void add_streams_broadcast(const float* h, const float* e, float* R, int64_t n_embd, int hc, int n_tok, void* stream) {
-    add_streams_broadcast_kernel<<<dim3((unsigned) ((n_embd * hc + 255) / 256), (unsigned) n_tok), 256, 0,
-                                   (cudaStream_t) stream>>>(h, e, R, n_embd, hc);
-    check("add_streams_broadcast");
+    if (n_embd <= 0 || hc <= 0 || n_tok <= 0) return;
+    if (!h || !e || !R) { std::fprintf(stderr, "add_streams_broadcast: null pointer\n"); std::exit(1); }
+    constexpr int kMaxGridY = 65535;
+    const unsigned bx = (unsigned) ((n_embd * hc + 255) / 256);
+    for (int t0 = 0; t0 < n_tok; t0 += kMaxGridY) {
+        const int chunk = (n_tok - t0 < kMaxGridY) ? (n_tok - t0) : kMaxGridY;
+        const size_t rh_off = (size_t) t0 * (size_t) n_embd * (size_t) hc;
+        const size_t e_off  = (size_t) t0 * (size_t) n_embd;
+        add_streams_broadcast_kernel<<<dim3(bx, (unsigned) chunk), 256, 0,
+                                       (cudaStream_t) stream>>>(h + rh_off, e + e_off, R + rh_off, n_embd, hc);
+        check("add_streams_broadcast");
+    }
 }
 
 void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int64_t n, uint8_t* dst, void* stream) {
+    if (n <= 0 || row_bytes <= 0) return;
+    if (!src || !ids || !dst) { std::fprintf(stderr, "gather_rows: null pointer\n"); std::exit(1); }
     cudaStream_t s = (cudaStream_t) stream;
-    if (row_bytes % 16 == 0)
+    const uintptr_t sa = reinterpret_cast<uintptr_t>(src);
+    const uintptr_t da = reinterpret_cast<uintptr_t>(dst);
+    if (row_bytes % 16 == 0 && (sa & 15u) == 0u && (da & 15u) == 0u)
         gather_rows_kernel<<<60 * 8, 256, 0, s>>>((const uint4*) src, row_bytes / 16, ids, n, (uint4*) dst);
-    else if (row_bytes % 4 == 0)
+    else if (row_bytes % 4 == 0 && (sa & 3u) == 0u && (da & 3u) == 0u)
         gather_rows_kernel<<<60 * 8, 256, 0, s>>>((const uint32_t*) src, row_bytes / 4, ids, n, (uint32_t*) dst);
     else
         gather_rows_kernel<<<60 * 8, 256, 0, s>>>(src, row_bytes, ids, n, dst);
@@ -425,14 +419,14 @@ __device__ __forceinline__ void resident_plan_common(const int32_t* __restrict__
                                                      uint32_t* skip, uint32_t ring, volatile uint32_t* plan_err,
                                                      const float* weights) {
     constexpr int NW = NT / 32;
-    __shared__ int32_t s_ids[NT];
-    __shared__ int32_t s_excl[NT];
-    __shared__ int32_t s_wsum[NW];
+    __shared__ __align__(16) int32_t s_ids[NT];
+    __shared__ __align__(16) int32_t s_excl[NT];
+    __shared__ __align__(16) int32_t s_wsum[NW];
     __shared__ int s_bad;
     const int tid = threadIdx.x;
     if constexpr (AllResident) {
         if (tid == 0) s_bad = 0;
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
     }
 
     int32_t eid = -1;
@@ -450,7 +444,7 @@ __device__ __forceinline__ void resident_plan_common(const int32_t* __restrict__
     } else if constexpr (!AllResident) {
         s_ids[tid] = -1;
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if constexpr (AllResident) {
         if (s_bad) {
             if (tid == 0 && skip != nullptr) *skip = 0;
@@ -483,7 +477,7 @@ __device__ __forceinline__ void resident_plan_common(const int32_t* __restrict__
     const int pref = vk_warp_scan_inclusive_i32(my_pack, lane);
     s_excl[tid] = pref - my_pack;
     if (lane == 31) s_wsum[warp] = pref;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
 
     int32_t* counts = pl;
     int32_t* start = pl + 4;
@@ -510,6 +504,7 @@ __device__ __forceinline__ void resident_plan_common(const int32_t* __restrict__
         dst[out_idx] = tid;
         tok[out_idx] = tid / k;
     }
+    __syncthreads();  // Ensure all global stores to pl complete before thread 0 fences and signals skip
     if (tid == 0) {
         int tot = 0;
 #pragma unroll
@@ -574,8 +569,8 @@ template <int NT>
 __global__ void __launch_bounds__(NT) route_tail_renorm_kernel(const int32_t* __restrict__ ids, float* __restrict__ w,
                                                                const int32_t* __restrict__ res, int n_tok, int k,
                                                                int n_expert, int tail_rank) {
-    __shared__ int32_t s_ids[NT];
-    __shared__ uint8_t s_skip[NT];
+    __shared__ __align__(16) int32_t s_ids[NT];
+    __shared__ __align__(16) uint8_t s_skip[NT];
     const int tid = threadIdx.x;
     const int n = n_tok * k;
 
@@ -586,7 +581,7 @@ __global__ void __launch_bounds__(NT) route_tail_renorm_kernel(const int32_t* __
     } else {
         s_ids[tid] = -1;
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
 
     uint8_t sk = 0;
     if (tid < n && eid >= 0 && eid < n_expert && res[eid] < 0) {
@@ -600,7 +595,7 @@ __global__ void __launch_bounds__(NT) route_tail_renorm_kernel(const int32_t* __
         if (min_r >= tail_rank) sk = 1;
     }
     s_skip[tid] = sk;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
 
     if (tid < n_tok) {
         float orig_sum = 0.0f;
@@ -891,7 +886,7 @@ __global__ void __launch_bounds__(128, 4) swift_mall_cold_kernel(
         action = work ? swift_mall::decide(hits, capacity, hits < capacity ? *done : 0u, ring)
                       : swift_mall::count;
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (action == swift_mall::touched) {
         const unsigned stride = gridDim.x * blockDim.x;
         for (int r = 0; r < s.n; ++r) {
@@ -956,16 +951,34 @@ void wait_flag_ge_stamped(const uint32_t* flag, uint32_t value, unsigned long lo
 void embedding_gather_dev(const uint8_t* codes, const float* scales, const float* offsets, const int32_t* tokens,
                           int n_tok, int64_t n, int code_bits, int code_bias, int group_elems, uint64_t row_codes,
                           uint64_t row_groups, float* out, void* stream) {
-    embedding_gather_dev_kernel<<<dim3((unsigned) ((n + 255) / 256), (unsigned) n_tok), 256, 0,
-                                  (cudaStream_t) stream>>>(codes, scales, offsets, tokens, n, code_bits, code_bias,
-                                                           group_elems, row_codes, row_groups, out);
-    check("embedding_gather_dev");
+    if (n_tok <= 0 || n <= 0) return;
+    if (!codes || !scales || !tokens || !out || code_bits <= 0 || code_bits > 8 || (8 % code_bits) != 0 || group_elems <= 0) {
+        std::fprintf(stderr, "embedding_gather_dev: invalid arguments\n");
+        std::exit(1);
+    }
+    constexpr int kMaxGridY = 65535;
+    const unsigned bx = (unsigned) ((n + 255) / 256);
+    for (int t0 = 0; t0 < n_tok; t0 += kMaxGridY) {
+        const int chunk = (n_tok - t0 < kMaxGridY) ? (n_tok - t0) : kMaxGridY;
+        embedding_gather_dev_kernel<<<dim3(bx, (unsigned) chunk), 256, 0,
+                                      (cudaStream_t) stream>>>(codes, scales, offsets, tokens + t0, n, code_bits, code_bias,
+                                                               group_elems, row_codes, row_groups, out + (size_t) t0 * (size_t) n);
+        check("embedding_gather_dev");
+    }
 }
 
 void broadcast_streams(const float* x, float* R, int64_t n_embd, int hc, int n_tok, void* stream) {
-    broadcast_streams_kernel<<<dim3((unsigned) ((n_embd * hc + 255) / 256), (unsigned) n_tok), 256, 0,
-                               (cudaStream_t) stream>>>(x, R, n_embd, hc);
-    check("broadcast_streams");
+    if (n_embd <= 0 || hc <= 0 || n_tok <= 0) return;
+    if (!x || !R) { std::fprintf(stderr, "broadcast_streams: null pointer\n"); std::exit(1); }
+    constexpr int kMaxGridY = 65535;
+    const unsigned bx = (unsigned) ((n_embd * hc + 255) / 256);
+    for (int t0 = 0; t0 < n_tok; t0 += kMaxGridY) {
+        const int chunk = (n_tok - t0 < kMaxGridY) ? (n_tok - t0) : kMaxGridY;
+        broadcast_streams_kernel<<<dim3(bx, (unsigned) chunk), 256, 0,
+                                   (cudaStream_t) stream>>>(x + (size_t) t0 * (size_t) n_embd,
+                                                            R + (size_t) t0 * (size_t) n_embd * (size_t) hc, n_embd, hc);
+        check("broadcast_streams");
+    }
 }
 
 void hc_mean_streams(const float* R, float* out, int64_t n_embd, int hc, void* stream) {
@@ -980,6 +993,8 @@ void route_marginal_stats(const int32_t* ids, int n, int k, unsigned long long* 
 }
 
 void copy_indexed(float* dst, const float* src, int64_t stride, const int32_t* index, int64_t n, void* stream) {
+    if (n <= 0) return;
+    if (!dst || !src || !index) { std::fprintf(stderr, "copy_indexed: null pointer\n"); std::exit(1); }
     const unsigned blocks = (unsigned) ((n + 255) / 256 < 64 ? (n + 255) / 256 : 64);
     copy_indexed_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(dst, src, stride, index, n);
     check("copy_indexed");

@@ -59,8 +59,8 @@ __global__ void __launch_bounds__(QTH, 2) gdn_rec_quad_kernel(float* __restrict_
                                                               const float* __restrict__ beta,
                                                               float* __restrict__ oc_out, int64_t T) {
     __shared__ __align__(16) float sqk[2][HT][2][4 * QRS];   // [buffer][token][q | k][group][row (padded)]
-    __shared__ float sgb[2][2][HT];                         // [buffer][gate | beta][token]
-    __shared__ float sv[2][HT][QCB];                        // [buffer][token][column] v
+    __shared__ __align__(16) float sgb[2][2][HT];                         // [buffer][gate | beta][token]
+    __shared__ __align__(16) float sv[2][HT][QCB];                        // [buffer][token][column] v
     static_assert(sizeof(sqk) + sizeof(sgb) + sizeof(sv) <= 65536u, "gdn_rec_quad_kernel LDS exceeds gfx1101 64 KiB/CU");
     if (T <= 0) return;
     const int head = blockIdx.x / (S / QCB), cb = blockIdx.x % (S / QCB);
@@ -160,8 +160,8 @@ __global__ void __launch_bounds__(QTH, 2) gdn_rec_quad_pp_kernel(float* __restri
                                                                  const float* __restrict__ beta,
                                                                  float* __restrict__ oc_out, int64_t T) {
     __shared__ __align__(16) float sqk[2][HT][2][4 * QRS];   // [buffer][token][q | k][group][row (padded)]
-    __shared__ float sgb[2][2][HT];                         // [buffer][gate | beta][token]
-    __shared__ float sv[2][HT][QCB];                        // [buffer][token][column] v
+    __shared__ __align__(16) float sgb[2][2][HT];                         // [buffer][gate | beta][token]
+    __shared__ __align__(16) float sv[2][HT][QCB];                        // [buffer][token][column] v
     static_assert(sizeof(sqk) + sizeof(sgb) + sizeof(sv) <= 65536u, "gdn_rec_quad_pp_kernel LDS exceeds gfx1101 64 KiB/CU");
     if (T <= 0) return;
     const int head = blockIdx.x / (S / QCB), cb = blockIdx.x % (S / QCB);
@@ -282,8 +282,8 @@ __global__ void __launch_bounds__(QTH, 2) gdn_rec_quad2c_kernel(float* __restric
                                                                 const float* __restrict__ beta,
                                                                 float* __restrict__ oc_out, int64_t T) {
     __shared__ __align__(16) float sqk[2][HT][2][4 * QRS];
-    __shared__ float sgb[2][2][HT];
-    __shared__ float sv[2][HT][C2CB];
+    __shared__ __align__(16) float sgb[2][2][HT];
+    __shared__ __align__(16) float sv[2][HT][C2CB];
     static_assert(sizeof(sqk) + sizeof(sgb) + sizeof(sv) <= 65536u, "gdn_rec_quad2c_kernel LDS exceeds gfx1101 64 KiB/CU");
     if (T <= 0) return;
     const int head = blockIdx.x / (S / C2CB), cb = blockIdx.x % (S / C2CB);
@@ -394,7 +394,7 @@ __global__ void __launch_bounds__(S, 4) gdn_out_norm_loop_kernel(const float* __
                                                                  float eps, float* __restrict__ y,
                                                                  uint16_t* __restrict__ y16,
                                                                  int64_t rows, int64_t ld16) {
-    __shared__ float wsum[2][4];
+    __shared__ __align__(16) float wsum[2][4];
     if (rows <= 0) return;
     const int col = threadIdx.x;
     const float gam = gamma[col];

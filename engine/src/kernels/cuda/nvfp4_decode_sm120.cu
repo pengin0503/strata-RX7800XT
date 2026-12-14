@@ -202,8 +202,8 @@ __global__ void __launch_bounds__(128) nvfp4_gu_tc_sm120_kernel(
     const int n_chunks = (int) (L.n_embd >> 8); // 10 chunks of 256 elements (4 NVFP4 blocks = 8 Q8_1 blocks)
 
     __shared__ alignas(16) int8_t s_xq[kCnMax * 256]; // 2,048 B
-    __shared__ float s_dx[kCnMax * 8];                //   256 B
-    __shared__ float s_res[kCnMax][64];               // 2,048 B
+    __shared__ __align__(16) float s_dx[kCnMax * 8];                //   256 B
+    __shared__ __align__(16) float s_res[kCnMax][64];               // 2,048 B
     __shared__ alignas(16) uint32_t s_w[4][16][36];   // 9,216 B (total 13.6 KB -> max occupancy!)
 
     for (int c0 = e0; c0 < e1; c0 += kCnMax) {
@@ -310,7 +310,7 @@ __global__ void __launch_bounds__(128) nvfp4_down_tc_sm120_kernel(
     const int n_blk64 = (int) (L.n_ff >> 6);  // 10 NVFP4 blocks
 
     __shared__ alignas(16) int8_t s_xq[kCnMax * 256]; // 2,048 B
-    __shared__ float s_dx[kCnMax * 8];                //   256 B
+    __shared__ __align__(16) float s_dx[kCnMax * 8];                //   256 B
     __shared__ alignas(16) uint32_t s_w[4][16][36];   // 9,216 B (total 11.5 KB -> max occupancy!)
 
     for (int c0 = e0; c0 < e1; c0 += kCnMax) {

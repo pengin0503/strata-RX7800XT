@@ -42,7 +42,7 @@
         for (int32_t e = 0; e < NEr; ++e)
             if (cnt[(size_t) e] > 0) uniq.push_back(e);
         auto resident = [&](int32_t e) { return m.host_res && m.cache && m.host_res[(size_t) l * NEr + e] >= 0; };
-        if (!fp16_l && !fz_l && detail::mmq_tier_sort_requested()) {
+        if (!fp16_l && !fz_l && lm_mmq_tier_sort) {
             const int32_t* layer_res = m.host_res && m.cache ? m.host_res + (size_t) l * NEr : nullptr;
             auto& layer_pin = lm_layer_pin; layer_pin.clear();
             if (m.src != nullptr) {
@@ -185,7 +185,7 @@
         }
         // P4-SMALL / MMQ group gather: a fused layer or grouped-MMQ layer holds its open group's staged slots until
         // the group's launch (`STAGE_GRP` slots).
-        const bool lm_group_env = env_cfg::prefill_group_gather();
+        const bool lm_group_env = lm_group_gather;
         const bool group_lm = lm_group_env && !fz_l && !fp16_l && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax;
         const bool need_grp = fz_l || group_lm;
         const int stage_n = need_grp ? STAGE_GRP : STAGE;
@@ -234,7 +234,7 @@
             return true;
         };
         const size_t mmq_gub = fp16_l ? 0 : mmq::matrix_bytes(mmq_gt, kFF2, N), mmq_db = fp16_l ? 0 : mmq::matrix_bytes(mmq_dt, N, kFF);
-        const bool stream_ahead = stream_ahead_enabled();
+        const bool stream_ahead = lm_stream_ahead;
         const size_t lookahead = group_lm ? (size_t) std::max(0, STAGE_GRP - MMQ_GROUP - 1) : (fz_l ? ahead : (size_t) std::max(0, STAGE - 1));
         const size_t max_pending = group_lm ? (size_t) std::max(1, STAGE_GRP - 4) : (size_t) std::max(1, STAGE);
         size_t staged = 0, pending = 0, u = 0;

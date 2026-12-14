@@ -10,31 +10,44 @@ import type { Task } from './tasks';
  */
 interface Shared { tasks: Task[]; pending: BoardPending[] | null; ready: boolean; error: string }
 let shared: Shared = { tasks: [], pending: null, ready: false, error: '' };
+let lastSharedSig = '';
 const listeners = new Set<() => void>();
 let timer: ReturnType<typeof setInterval> | null = null;
 let inFlight = false;
 let queued = false;
 const isHidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
 
+function commitShared(next: Shared): boolean {
+  let sig = '';
+  try { sig = JSON.stringify(next); } catch { sig = String(Date.now()); }
+  if (sig === lastSharedSig) return false;
+  lastSharedSig = sig;
+  shared = next;
+  return true;
+}
+
 async function refresh() {
   if (inFlight) return;
   inFlight = true;
+  let changed = false;
   try {
     const [tasks, waiting] = await Promise.all([
       api.get<{ tasks: Task[] }>('/api/tasks'),
       api.get<{ chats: { chatId: string; folder: string | null; pending: { callId: string; at: number }[] }[] }>('/api/agent/pending').catch(() => null),
     ]);
-    shared = {
+    changed = commitShared({
       tasks: Array.isArray(tasks?.tasks) ? tasks.tasks : [],
       // Unknown (the host did not answer) is not the same as "nothing waits": the chats' own cards are trusted then.
-      pending: waiting && Array.isArray(waiting.chats) ? waiting.chats.filter(c => c && Array.isArray(c.pending)).map(c => { const times = c.pending.map(p => p.at).filter(Number.isFinite); return { chatId: c.chatId, folder: c.folder, callIds: c.pending.map(p => p.callId), at: times.length ? Math.min(...times) : Date.now() }; }) : null,
+      pending: waiting && Array.isArray(waiting.chats) ? waiting.chats.filter(c => c && Array.isArray(c.pending)).map(c => { const times = c.pending.map(p => p.at).filter(Number.isFinite); const prevAt = shared.pending?.find(p => p.chatId === c.chatId)?.at; return { chatId: c.chatId, folder: c.folder, callIds: c.pending.map(p => p.callId), at: times.length ? Math.min(...times) : (prevAt ?? Date.now()) }; }) : null,
       ready: true, error: '',
-    };
+    });
   } catch (e) {
-    shared = { ...shared, ready: true, error: e instanceof Error ? e.message : String(e) };
+    changed = commitShared({ ...shared, ready: true, error: e instanceof Error ? e.message : String(e) });
   } finally {
     inFlight = false;
-    for (const l of [...listeners]) { try { l(); } catch { /* ignore listener error */ } }
+    if (changed) {
+      for (const l of [...listeners]) { try { l(); } catch { /* ignore listener error */ } }
+    }
     if (queued) {
       queued = false;
       if (listeners.size) void refresh();

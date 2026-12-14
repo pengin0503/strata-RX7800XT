@@ -50,8 +50,8 @@ __device__ __forceinline__ nh_h16 nh_ld(const _Float16* p) {
     return __builtin_bit_cast(nh_h16, t);
 }
 
-template <int T, bool SS = false>
-__device__ __forceinline__ void nh_put_fast(const uint32_t (&w)[raw_words(T)], const uint8_t* grid, const uint4* sgn,
+template <int T>
+__device__ __forceinline__ void nh_put_fast(const uint32_t (&w)[raw_words(T)], const uint8_t* grid,
                                             uint32_t (&hw)[16]) {
     const nh_h2 z2 = {(_Float16) 0.0f, (_Float16) 0.0f};
     if constexpr (T == T_Q2_0) {
@@ -93,7 +93,7 @@ __device__ __forceinline__ void nh_put_fast(const uint32_t (&w)[raw_words(T)], c
         } else if constexpr (T == T_IQ2_S) {
             const uint32_t qh = (w[2] >> 16) & 255;
 #pragma unroll
-            for (int l = 0; l < 4; ++l) { gi[l] = ((w[0] >> (8 * l)) & 255) | ((qh << (8 - 2 * l)) & 0x300); si[l] = (w[1] >> (8 * l)) & 255; }
+            for (int l = 0; l < 4; ++l) { gi[l] = ((w[0] >> (8 * l)) & 255) | ((qh << (8 - 2 * l)) & 0x300); }
             const float d = half_at(w[2]);
             const uint32_t sc = w[2] >> 24;
             s0 = d * (float) (2 * (sc & 15) + 1) * 0.125f;
@@ -111,11 +111,15 @@ __device__ __forceinline__ void nh_put_fast(const uint32_t (&w)[raw_words(T)], c
             for (int l = 0; l < 4; ++l) {
                 gi[2 * l] = ((w[l >> 1] >> (16 * (l & 1))) & 255) | ((qh << (8 - 2 * l)) & 256);
                 gi[2 * l + 1] = ((w[l >> 1] >> (16 * (l & 1) + 8)) & 255) | ((qh << (7 - 2 * l)) & 256);
-                si[l] = (w[2] >> (8 * l)) & 255;
             }
             s0 = s1 = half_at(w[3]) * (float) (1 + 2 * (w[3] >> 24));
         }
         const nh_h2 sa = {(_Float16) s0, (_Float16) s0}, sb = {(_Float16) s1, (_Float16) s1};
+        // R28+R29: Register sign-bit injection for all 5 IQ formats (zero ssign LDS reads under HG).
+        constexpr bool kSign32 = (T == T_IQ3_S || T == T_IQ2_S);
+        const uint32_t sw = (T == T_IQ3_S) ? w[2] : (T == T_IQ2_S ? w[1] : 0u);
+        const uint32_t p_lo = kSign32 ? ((sw & 0x00005555u) | ((sw & 0x0000AAAAu) << 15)) : 0u;
+        const uint32_t p_hi = kSign32 ? (((sw & 0x55550000u) >> 15) | (sw & 0xAAAA0000u)) : 0u;
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
             uint32_t g[4];
@@ -126,24 +130,30 @@ __device__ __forceinline__ void nh_put_fast(const uint32_t (&w)[raw_words(T)], c
                 const uint4 a = ((const uint4*) grid)[gi[l]];
                 g[0] = a.x; g[1] = a.y; g[2] = a.z; g[3] = a.w;
             }
-            uint4 sg;
-            if constexpr (SS) {
-                const uint2 a = reinterpret_cast<const uint2*>(sgn)[si[l] & 15], b = reinterpret_cast<const uint2*>(sgn)[si[l] >> 4];
-                sg = make_uint4(a.x, a.y, b.x, b.y);
-            } else {
-                sg = sgn[si[l]];
-            }
             const nh_h2 sc = (per16(T) && l >= 2) ? sb : sa;
-            hw[4 * l + 0] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(nh_h2, g[0] ^ sg.x) * sc + z2);
-            hw[4 * l + 1] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(nh_h2, g[1] ^ sg.y) * sc + z2);
-            hw[4 * l + 2] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(nh_h2, g[2] ^ sg.z) * sc + z2);
-            hw[4 * l + 3] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(nh_h2, g[3] ^ sg.w) * sc + z2);
+            uint32_t ps;
+            int sh0;
+            if constexpr (kSign32) {
+                ps = (l < 2) ? p_lo : p_hi;
+                sh0 = (l < 2) ? (15 - 8 * l) : (14 - 8 * (l - 2));
+            } else {
+                const uint32_t bb = si[l] | ((__popc(si[l]) & 1u) << 7);
+                ps = (bb & 0x55u) | ((bb & 0xAAu) << 15);
+                sh0 = 15;
+            }
+            hw[4 * l + 0] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(nh_h2, g[0] | ((ps << sh0)       & 0x80008000u)) * sc + z2);
+            hw[4 * l + 1] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(nh_h2, g[1] | ((ps << (sh0 - 2)) & 0x80008000u)) * sc + z2);
+            hw[4 * l + 2] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(nh_h2, g[2] | ((ps << (sh0 - 4)) & 0x80008000u)) * sc + z2);
+            hw[4 * l + 3] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(nh_h2, g[3] | ((ps << (sh0 - 6)) & 0x80008000u)) * sc + z2);
         }
     }
 }
 
 __host__ __device__ constexpr int nh_wpe(int t, bool gu) {
-    return STRATA_NH_WPE && !gu && t == T_Q2_0 ? 6 : 1;
+    if (!STRATA_NH_WPE) return 1;
+    if (!gu && t == T_Q2_0) return 6;
+    if (t == T_IQ3_S || t == T_IQ3_XXS) return 4;
+    return 1;
 }
 
 template <int WT, bool GU, bool D16 = false>
@@ -164,13 +174,11 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
     _Float16(*bt)[HLD] = reinterpret_cast<_Float16(*)[HLD]>(smem + NW_ROWS * HLD);
     constexpr bool HG = STRATA_NH_HGRID && grid_bytes(WT) > 0;
     __shared__ __align__(16) uint8_t sgrid[HG ? 2 * GB : GB];
-    constexpr bool SS = HG && sign_entries(WT) == 256;
-    constexpr int SGN = SS ? 8 : (WT == T_IQ2_XXS || WT == T_IQ2_XS || WT == T_IQ2_S || WT == T_IQ3_XXS || WT == T_IQ3_S)
+    constexpr int SGN = (!HG && (WT == T_IQ2_XXS || WT == T_IQ2_XS || WT == T_IQ2_S || WT == T_IQ3_XXS || WT == T_IQ3_S))
                             ? sign_entries(WT) : 1;
     __shared__ __align__(16) uint4 ssign[SGN];
-    __shared__ int srow[TP];
-    __shared__ int spp[kMaxBatch + 1];
-    static_assert(sizeof(smem) + sizeof(sgrid) + sizeof(ssign) + sizeof(srow) + sizeof(spp) <= 65536u,
+    __shared__ __align__(16) int spp[kMaxBatch + 1];
+    static_assert(sizeof(smem) + sizeof(sgrid) + sizeof(ssign) + sizeof(spp) <= 65536u,
                   "native_h11p_kernel LDS exceeds gfx1101 64 KiB/CU budget");
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int wm = wave & 3, wn = wave >> 2, l16 = lane & 15, hi = lane >> 4;
@@ -188,22 +196,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
         }
     }
     if constexpr (SGN > 1) {
-        if constexpr (SS) {
-            uint2* t = reinterpret_cast<uint2*>(ssign);
-            for (int i = tid; i < 16; i += NTH)
-                t[i] = make_uint2((i & 1) * 0x8000u | ((i >> 1) & 1) * 0x80000000u, ((i >> 2) & 1) * 0x8000u | ((i >> 3) & 1) * 0x80000000u);
-        } else if constexpr (HG) {
-            for (int i = tid; i < SGN; i += NTH) {
-                uint32_t bb = (uint32_t) i;
-                if (SGN == 128) bb ^= (__popc(bb) & 1) << 7;
-                uint32_t m[4];
-#pragma unroll
-                for (int p = 0; p < 4; ++p) m[p] = ((bb >> (2 * p)) & 1) * 0x8000u | ((bb >> (2 * p + 1)) & 1) * 0x80000000u;
-                ssign[i] = make_uint4(m[0], m[1], m[2], m[3]);
-            }
-        } else {
-            for (int i = tid; i < SGN; i += NTH) ssign[i] = sign_entry(i, SGN == 128);
-        }
+        for (int i = tid; i < SGN; i += NTH) ssign[i] = sign_entry(i, SGN == 128);
     }
     const int ne = b.e1 - b.e0;
     if (ne <= 0 || ne > kMaxBatch) return;
@@ -254,7 +247,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
         auto put = [&](const uint32_t (&raw)[raw_words(WT)]) {
             if constexpr (HG || (STRATA_NH_Q2FAST && WT == T_Q2_0)) {
                 uint32_t hw[16];
-                nh_put_fast<WT, SS>(raw, sgrid, ssign, hw);
+                nh_put_fast<WT>(raw, sgrid, hw);
                 uint4* d = reinterpret_cast<uint4*>(&wt[ur][32 * uj]);
 #pragma unroll
                 for (int k = 0; k < 4; ++k) d[k] = make_uint4(hw[4 * k], hw[4 * k + 1], hw[4 * k + 2], hw[4 * k + 3]);
@@ -283,22 +276,21 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
 #pragma unroll
             for (int k = 0; k < 4; ++k) d[k] = make_uint4(hw[4 * k], hw[4 * k + 1], hw[4 * k + 2], hw[4 * k + 3]);
         };
-        nw_barrier();
-        if (tid < TP) {
-            const int r = row0 + min(tid, nrows - 1);
-            srow[tid] = GU ? src[r] : r;
-        }
+        if (w != (int) blockIdx.x) nw_barrier();
+        const bool b_on = (wave << 4) < nrows;
+        const int r_act = row0 + min(ur, nrows - 1);
+        const int sr = (GU && b_on) ? src[r_act] : r_act;
+        const uint4* bsrc = reinterpret_cast<const uint4*>(act + (size_t) sr * KD + 32 * uj);
         uint32_t raw[raw_words(WT)] = {};
         load_unit<WT>(unit(0), sub(0), raw);
-        nw_barrier();
-        const uint4* bsrc = reinterpret_cast<const uint4*>(act + (size_t) srow[ur] * KD + 32 * uj);
-        uint4 b0 = bsrc[0], b1 = bsrc[1], b2 = bsrc[2], b3 = bsrc[3];
+        uint4 b0{}, b1{}, b2{}, b3{};
+        if (b_on) { b0 = bsrc[0]; b1 = bsrc[1]; b2 = bsrc[2]; b3 = bsrc[3]; }
         uint4* bdst = reinterpret_cast<uint4*>(&bt[ur][32 * uj]);
         put(raw);
-        bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3;
+        if (b_on) { bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3; }
         if (NS > 1) {
             load_unit<WT>(unit(1), sub(1), raw);
-            b0 = bsrc[8]; b1 = bsrc[9]; b2 = bsrc[10]; b3 = bsrc[11];
+            if (b_on) { b0 = bsrc[8]; b1 = bsrc[9]; b2 = bsrc[10]; b3 = bsrc[11]; }
         }
         const bool on = 64 * wn < nrows;
         nh_f8 acc[2][4];
@@ -348,10 +340,10 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
             if (s + 1 < NS) {
                 nw_barrier();
                 put(raw);
-                bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3;
+                if (b_on) { bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3; }
                 if (s + 2 < NS) {
                     load_unit<WT>(unit(s + 2), sub(s + 2), raw);
-                    b0 = bsrc[8 * (s + 2)]; b1 = bsrc[8 * (s + 2) + 1]; b2 = bsrc[8 * (s + 2) + 2]; b3 = bsrc[8 * (s + 2) + 3];
+                    if (b_on) { b0 = bsrc[8 * (s + 2)]; b1 = bsrc[8 * (s + 2) + 1]; b2 = bsrc[8 * (s + 2) + 2]; b3 = bsrc[8 * (s + 2) + 3]; }
                 }
             }
         }
@@ -437,7 +429,7 @@ int nh_blocks_wgp() {
         return 2;
     }
     const int lds = std::max<int>(1, (int) fa.sharedSizeBytes);
-    const int reg_gran = std::max(24, ((fa.numRegs + 23) / 24) * 24);
+    const int reg_gran = std::min(256, std::max(24, ((fa.numRegs + 23) / 24) * 24));
     const int waves = std::min(16, 1536 / reg_gran);
     const int v = std::max(1, std::min({3, 131072 / lds, waves / 2}));
     cache[dev].store(v, std::memory_order_release);

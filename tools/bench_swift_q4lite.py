@@ -553,9 +553,13 @@ def run(a):
     dest = a.out / "report.json"
 
     def save():
-        tmp = dest.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
-        tmp.replace(dest)
+        tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
+        try:
+            tmp.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+            os.replace(tmp, dest)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
 
     def check_inputs():
         for f, stamp in stamps.items():

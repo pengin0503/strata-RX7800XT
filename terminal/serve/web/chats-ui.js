@@ -178,7 +178,7 @@ function deleteChat(c) {
   toast("info", tr("chat.deleted", "Chat deleted"), H.chatTitle(c, untitled()), 6000, {label: tr("undo", "Undo"), run: () => {
     if (chats.includes(c)) return;                  // already put back
     chats.splice(Math.min(i, chats.length), 0, c);  // the display is sorted by time, so only the index matters
-    if (wasOpen) showChat(c); else { chatStore.put(H.cleanChat(c)); renderSidebar(); }
+    if (wasOpen && !busy) showChat(c); else { chatStore.put(H.cleanChat(c)); renderSidebar(); }
   }});
 }
 // rename: the row turns into a field; Enter or a click outside keeps the name, Escape gives it up

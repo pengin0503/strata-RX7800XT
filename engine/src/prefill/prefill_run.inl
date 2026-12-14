@@ -48,6 +48,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         if ((!m.kv_copy && cudaStreamCreateWithFlags(&m.kv_copy, cudaStreamNonBlocking) != cudaSuccess) ||
             (!m.kv_released && cudaEventCreateWithFlags(&m.kv_released, cudaEventDisableTiming) != cudaSuccess) ||
             (!m.kv_ready && cudaEventCreateWithFlags(&m.kv_ready, cudaEventDisableTiming) != cudaSuccess)) {
+            if (m.kv_ready) { (void) cudaEventDestroy(m.kv_ready); m.kv_ready = nullptr; }
+            if (m.kv_released) { (void) cudaEventDestroy(m.kv_released); m.kv_released = nullptr; }
+            if (m.kv_copy) { (void) cudaStreamDestroy(m.kv_copy); m.kv_copy = nullptr; }
             (void) cudaGetLastError();
             err = "prefill: KV prefetch stream/events";
             return false;
@@ -198,10 +201,48 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     std::vector<int> stage_of; stage_of.reserve(ne_res);
     std::vector<int> job_of; job_of.reserve(ne_res);
 
+    // Hoist per-run_impl dynamic env switches once (zero per-layer/per-half getenv() overhead, zero stale static const caches).
     const bool step_sync = env_cfg::pf_step_sync();
     const bool stop_in_chunk = env_cfg::stop_layers();
     const bool kva_gdn_norm = env_cfg::kva_gdn_norm();
     const bool dbg_nan = env_cfg::dbg_nan();
+    const bool run_gr_unfused = gr_unfused();
+    const bool run_pf_hc_fuse = pf_hc_fuse();
+    const bool run_pf_hcdown = pf_hcdown();
+    const bool run_hcd_exact = hcd_exact();
+    const bool run_hc_pad = run_pf_hcdown || run_hcd_exact || run_pf_hc_fuse;
+    const bool run_hc_upmix = hc_upmix();
+    const int64_t run_pf_switch_min_t = pf_switch_min_t();
+    const bool run_pf_pad = pf_pad();
+    const bool run_cvec_fuse = cvec_fuse();
+    const bool run_pf_dm16 = pf_dm16();
+    const bool run_qsa_fuse_nr = qsa_fuse_nr();
+    const bool run_qsa_fuse_gate = qsa_fuse_gate();
+    const bool run_select_old = env_cfg::select_old();
+    const bool run_prompt_attn_old = env_cfg::prompt_attn_old();
+    const bool run_stream_ahead = stream_ahead_enabled();
+    const double run_cpu_share_env = cpu_share_env();
+    const bool run_pf_peer_cpu = pf_peer_cpu();
+    const int run_cpu_share_nt = cpu_share_nt();
+    const bool run_mmq_tier_sort = detail::mmq_tier_sort_requested();
+    const bool run_mmq_resident_sort = detail::mmq_resident_sort_requested();
+    const bool run_group_gather = env_cfg::prefill_group_gather();
+    const bool run_i8_defer = env_cfg::i8_defer();
+    const int run_pf_batch_ov = env_cfg::pf_batch_override();
+    const bool run_pf_batch_rel = env_cfg::pf_fused_batch_rel();
+    const bool run_fr_env = fewrows_switch(std::getenv("STRATA_PF_FEWROWS"), gp100_fp16_default(env_cfg::prefill_mmq_raw()));
+    const int run_hc_upmix_checks = [] { const char* e = std::getenv("STRATA_HC_UPMIX_CHECK"); return e ? std::atoi(e) : 0; }();
+    const int run_cvec_fuse_checks = [] { const char* e = std::getenv("STRATA_CVEC_FUSE_CHECK"); return e ? std::atoi(e) : 0; }();
+    const bool run_sel_overlap = std::getenv("STRATA_SEL_OVERLAP") != nullptr;
+    const bool run_idx_fp16_check = std::getenv("STRATA_IDX_FP16_CHECK") != nullptr;
+    const char* const run_qsa_dump = std::getenv("STRATA_QSA_DUMP");
+    const char* const run_dbg_feat_path = env_cfg::dbg_feat_path();
+    const char* const run_dbg_route_ovr_path = env_cfg::dbg_route_override_path();
+    const bool run_force_slow_layer = [] { const char* e = std::getenv("STRATA_DBG_FORCE_SLOW_LAYER"); return e && e[0] == '1'; }();
+    const bool run_dbg_cpu_gate = std::getenv("STRATA_DBG_CPU_GATE") != nullptr;
+    const char* const run_dump_moe = std::getenv("STRATA_DUMP_MOE_INPUT");
+    const bool run_dump_moe_all = run_dump_moe != nullptr && env_cfg::dump_moe_layer_all();
+    const int run_dump_moe_idx = run_dump_moe != nullptr ? env_cfg::dump_moe_layer_index() : -1;
 
     // Hoisted streamed-expert plan scratch (zero per-chunk heap reallocations across 16K-192K prefills).
     struct StreamEntry { int32_t l, e; const uint8_t* blob; int job; };
@@ -292,27 +333,27 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 core::WeightRef wd_q8, wu_q8;
                 if (!hc_acquire_q8_views(wd, wu, wd_q8, wu_q8, m.cs, err)) return false;
                 pt.mark(kPfHc, cs);
-                const int64_t ldx = hc_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) && !gr_unfused() &&
+                const int64_t ldx = run_hc_pad && T >= std::max<int64_t>(run_pf_switch_min_t, 64) && !run_gr_unfused &&
                                             !m.xn16_lo ? D + XN_PAD : D;
                 const bool xf16 = m.xn_f16 && !m.xn16_lo && ldx == D;
-                if (gr_unfused()) gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, m.cs, m.xn16_lo, xf16);
+                if (run_gr_unfused) gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, m.cs, m.xn16_lo, xf16);
                 else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16);
                 normed = false;
                 pt.mark(kPfHcDown, cs);
                 bool hcd = false;
                 bool hcd_silu = false;
                 bool hdown = false;
-                if (pf_hc_fuse() && !m.f16_io && (D % 64 == 0) && wd->q8_scale == nullptr && ldx != D && !m.lo16_lo && !xf16 &&
+                if (run_pf_hc_fuse && !m.f16_io && (D % 64 == 0) && wd->q8_scale == nullptr && ldx != D && !m.lo16_lo && !xf16 &&
                     wd->kind == core::WeightKind::Bf16InF32 && wd->data && wd->ne0 == D && wd->ne1 == LR &&
                     wi->kind == core::WeightKind::Bf16InF32 && wi->data && wi->ne0 == D && wi->ne1 == HC &&
                     strata_pf_hcdown_silu_bf16(m.xn16, ldx, (const uint16_t*) wd->data, (const uint16_t*) wi->data, LR,
                                                HC, m.lo16, m.inj, T, D, 1.0f / (float) HC, false, m.cs)) {
                     hcd = true;
                     hcd_silu = true;
-                } else if (wd->q8_scale == nullptr && ldx != D && !pf_hcdown() && hcd_exact()) {
+                } else if (wd->q8_scale == nullptr && ldx != D && !run_pf_hcdown && run_hcd_exact) {
                     hdown = wd->kind == core::WeightKind::Bf16InF32 && wd->data && wd->ne0 == D && wd->ne1 == LR &&
                             m.gemm.bf16_hcd_exact(m.xn16, ldx, (const uint16_t*) wd->data, m.lo, T, LR, D);
-                } else if (wd->q8_scale == nullptr && ldx != D && pf_hcdown()) {
+                } else if (wd->q8_scale == nullptr && ldx != D && run_pf_hcdown) {
                     if (wd->kind != core::WeightKind::Bf16InF32 || !wd->data || wd->ne0 != D || wd->ne1 != LR ||
                         wi->kind != core::WeightKind::Bf16InF32 || !wi->data || wi->ne0 != D || wi->ne1 != HC ||
                         !strata_pf_hcdown_bf16(m.xn16, ldx, (const uint16_t*) wd->data, (const uint16_t*) wi->data, LR,
@@ -326,10 +367,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (!hcd_silu) gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
                 pt.mark(kPfHcUp, cs);
                 bool upmixed = false;
-                if (wu->q8_scale == nullptr && (hc_upmix() || pf_hc_fuse()) && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
+                if (wu->q8_scale == nullptr && (run_hc_upmix || run_pf_hc_fuse) && T >= std::max(run_pf_switch_min_t, hc_upmix_min_t()) && !run_gr_unfused && !m.lo16_lo && !m.mixed_bf_lo &&
                     wu->kind == core::WeightKind::Bf16InF32 && wu->data && wu->ne0 == LR && wu->ne1 == D) {
-                    const char* check_e = std::getenv("STRATA_HC_UPMIX_CHECK");
-                    const int want_checks = check_e ? std::atoi(check_e) : 0;
+                    const int want_checks = run_hc_upmix_checks;
                     static int done_checks = 0;
                     if (want_checks > done_checks) {
                         ++done_checks;
@@ -359,7 +399,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (!hcd && !bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                 pt.mark(kPfHcMix, cs);
                 if (!upmixed) {
-                    if (gr_unfused()) {
+                    if (run_gr_unfused) {
                         gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h, m.mixed_bf_lo);
                     } else {
                         gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h,
@@ -378,7 +418,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                 if (half == 0 && !core::is_qsa_layer(g, l)) {
                     // ======================= GDN =======================
-                    const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
+                    const int64_t ld_y = run_pf_pad && T >= std::max<int64_t>(run_pf_switch_min_t, 64) ? ZV + ZV_PAD : 0;
                     if (!run_gdn_mixer(m, g, v, ss.gdn_state, ss.gdn_ord0, gdn_index, gdn_floats, T, ld_y,
                                        kva_state_only, kva_gdn_norm, cs, pt, err)) return false;
                     ++gdn_index;
@@ -402,15 +442,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     pt.mark(kPfCombine, cs);
                     if (cpu_fut.valid()) {
-                        if (cpu_share_env() < 0.0 && m.cpu_ev[1] != nullptr) (void) cudaEventRecord(m.cpu_ev[1], m.cs);
+                        if (run_cpu_share_env < 0.0 && m.cpu_ev[1] != nullptr) (void) cudaEventRecord(m.cpu_ev[1], m.cs);
                         if (!cpu_fut.get()) { err = "prefill: a CPU expert has no blob"; return false; }
-                        if (cpu_share_env() < 0.0 && n_stream > n_cpu) {
+                        if (run_cpu_share_env < 0.0 && n_stream > n_cpu) {
                             m.cpu_pend = true;
                             m.pend_cpu_ms = cpu_ms;
                             m.pend_n_cpu = n_cpu;
                             m.pend_n_gpu = n_stream - n_cpu;
                         }
-                        stats_.cpu_share = cpu_share_env() >= 0.0 ? cpu_share_env() : m.cpu_share_now;
+                        stats_.cpu_share = run_cpu_share_env >= 0.0 ? run_cpu_share_env : m.cpu_share_now;
                         const int64_t r0c = cpu_at;
                         (void) cudaMemcpyAsync(m.Dm + (size_t) r0c * N, m.cpu_rows, (size_t) rows_cpu * N * sizeof(float),
                                               cudaMemcpyHostToDevice, m.cs);
@@ -472,10 +512,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const bool steered = half == 1 && strata::kernels::cvec().covers(l);
                 const float *cv_dir = nullptr, *cv_s = nullptr;
                 const int* cv_on = nullptr;
-                const bool cv_fused = steered && cvec_fuse() && !gr_unfused() && nl < LE && !(nl == 1 && ple_on) &&
+                const bool cv_fused = steered && run_cvec_fuse && !run_gr_unfused && nl < LE && !(nl == 1 && ple_on) &&
                                       strata::kernels::cvec().n_embd == N && strata::kernels::cvec().hc == HC &&
                                       strata::kernels::cvec_tables(&cv_dir, &cv_s, &cv_on);
-                const bool fuse = !gr_unfused() && nl < LE && !(half == 1 && nl == 1 && ple_on) && (!steered || cv_fused);
+                const bool fuse = !run_gr_unfused && nl < LE && !(half == 1 && nl == 1 && ple_on) && (!steered || cv_fused);
                 const core::WeightRef* wnn = nullptr;
                 if (fuse) {
                     const core::LayerView vn(*m.wt, nl);
@@ -483,8 +523,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!wnn) return false;
                 }
                 if (wnn && cv_fused) {
-                    const char* check_e = std::getenv("STRATA_CVEC_FUSE_CHECK");
-                    const int want_checks = check_e ? std::atoi(check_e) : 0;
+                    const int want_checks = run_cvec_fuse_checks;
                     static int done_checks = 0;
                     if (want_checks > done_checks) {
                         ++done_checks;

@@ -3,6 +3,7 @@
 //! Any other command line is a usage error (exit 2, nothing on stdout), so a caller of another protocol falls back instead of misreading.
 
 use std::env;
+use std::ffi::OsString;
 use std::path::Path;
 use std::process;
 
@@ -11,7 +12,7 @@ use strata_gguf_preflight::{inspect_metadata, json_escape};
 const PROTOCOL: &str = "1";
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
     if args.len() != 4 || args[0] != "--strata-protocol" || args[1] != PROTOCOL || args[2] != "inspect" {
         eprintln!("usage: strata-gguf-preflight --strata-protocol 1 inspect <shard.gguf>");
         process::exit(2);

@@ -13,7 +13,7 @@ Metrics where lower is better (ttft_*, tpot_*, max_gap_*, latency_*) are inverte
 `--baseline-arm`/`--cand-arm` choose the arms (default A and B).  A pair missing either arm, an invalid ledger
 (no server usage) or a block with errors is reported and left out.
 """
-import argparse, glob, json, math, random, sys
+import argparse, glob, json, math, os, random, sys, tempfile
 from collections import defaultdict
 
 LOWER_BETTER = ("ttft", "tpot", "max_gap", "latency", "lag", "joiner_ttft", "incumbent_gap", "makespan")
@@ -38,7 +38,8 @@ def load(paths):
     rows, skipped = [], []
     for p in paths:
         try:
-            L = json.load(open(p))
+            with open(p, encoding="utf-8") as fh:
+                L = json.load(fh)
         except Exception as e:  # noqa: BLE001
             skipped.append((p, f"unreadable {e}"))
             continue
@@ -64,8 +65,12 @@ def analyze(rows, metric, a_arm="A", b_arm="B", target=None, min_confirm=20, boo
     for key, pairs in sorted(groups.items(), key=lambda kv: str(kv[0])):
         ratios, used = [], []
         for pid, arms in pairs.items():
-            if a_arm in arms and b_arm in arms and arms[a_arm] and arms[b_arm]:
-                r = arms[b_arm] / arms[a_arm]
+            va, vb = arms.get(a_arm), arms.get(b_arm)
+            if (
+                isinstance(va, (int, float)) and not isinstance(va, bool) and math.isfinite(va) and va > 0
+                and isinstance(vb, (int, float)) and not isinstance(vb, bool) and math.isfinite(vb) and vb > 0
+            ):
+                r = vb / va
                 ratios.append(1 / r if lower_is_better(metric) else r)
                 used.append(pid)
         if not ratios:
@@ -118,7 +123,23 @@ def main(argv=None):
         print(f"{r['workload']:8} {str(lvl):>6} {r['metric']:14} {r['pairs']:>5} {r['geomean']:>8.3f} [{r['ci95'][0]:.3f},{r['ci95'][1]:.3f}] "
               f"{r['pairs_better']:>3}/{r['pairs']:<3}  {r['kind']}: {r['decision']}")
     if a.json:
-        json.dump(res, open(a.json, "w"), indent=1)
+        out_dir = os.path.dirname(os.path.abspath(a.json)) or "."
+        os.makedirs(out_dir, exist_ok=True)
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=out_dir, prefix=f".{os.path.basename(a.json)}.", suffix=".tmp", delete=False) as fh:
+                tmp_path = fh.name
+                json.dump(res, fh, indent=1)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, a.json)
+        except BaseException:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            raise
     return 0
 
 

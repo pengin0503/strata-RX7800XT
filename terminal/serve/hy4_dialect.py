@@ -142,13 +142,17 @@ class Hy4Dialect:
         return tail
 
 
+import re as _re
+
+_FORCE_CALL_RE = _re.compile(r"<tool_call>\n(?:<function=([^>\n]+)>\n)?")
+
+
 def force_text(force):
     """forced_call's opening of the call the reply must make (Qwen's spelling) in Hy4's: `<tool_call>\\n<function=NAME>\\n` -> `<tool_calls:opensource><tool_call:opensource>NAME`.
     It is written into the prompt (and fed to the parser, which reads it through the translator)."""
     if not isinstance(force, str):
         return force
-    import re
-    m = re.fullmatch(r"<tool_call>\n(?:<function=([^>\n]+)>\n)?", force)
+    m = _FORCE_CALL_RE.fullmatch(force)
     if not m:
         return force
     return CALLS + CALL + (m.group(1) or "")

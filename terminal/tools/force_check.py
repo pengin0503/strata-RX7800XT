@@ -163,14 +163,14 @@ class Engine:
                     self.p.kill()
                 try:
                     self.p.wait(timeout=10)
-                except Exception:
+                except (subprocess.TimeoutExpired, OSError):
                     pass
         finally:
             for stream in (self.p.stdin, self.p.stdout, self.errf):
                 try:
                     if stream is not None:
                         stream.close()
-                except Exception:
+                except OSError:
                     pass
 
 
@@ -544,7 +544,7 @@ def cmd_gen_neutral(a):
             try:
                 if http_json(url + "/health", timeout=5).get("status") == "ok":
                     break
-            except Exception:
+            except (urllib.error.URLError, OSError, ValueError):
                 pass
             if time.time() - t0 > a.writer_wait:
                 raise SystemExit("gen-neutral: the writer was not ready after %d s" % a.writer_wait)
@@ -574,11 +574,11 @@ def cmd_gen_neutral(a):
                 except Exception:
                     try:
                         p.kill()
-                    except Exception:
+                    except OSError:
                         pass
                 try:
                     p.wait(timeout=10)
-                except Exception:
+                except (subprocess.TimeoutExpired, OSError):
                     pass
         finally:
             log.close()

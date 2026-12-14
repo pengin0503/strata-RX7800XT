@@ -71,7 +71,6 @@ add_library(q4lite_core STATIC
   ${engine_root}/src/ling32/ling32_vision.cpp
   q4_file.cpp
   q4_ple.cpp
-  q4_moe_cpu.cpp
   q4_tier.cpp q4_draft.cpp
   ${engine_root}/src/spec/suffix_drafter.cpp)
 target_include_directories(q4lite_core PUBLIC ${engine_root}/include ${_zstd_inc})

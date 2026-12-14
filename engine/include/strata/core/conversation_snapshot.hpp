@@ -6,6 +6,7 @@
 #include "strata/core/session.hpp"
 
 #include <string>
+#include <cstdint>
 
 namespace strata::core {
 

@@ -210,18 +210,25 @@ inline UbTreeCompiledBudget ubtree_prune_connected_budget(const std::vector<UbTr
     selected[root_old] = 1u;
     kept_old.push_back(root_old);
 
-    // Pre-build adjacency list for reachable nodes within max_depth
-    std::vector<std::vector<size_t>> adj(n);
-    for (size_t i = 0; i < n; ++i) {
+    // Pre-build flat singly-linked child lists (2 flat vectors instead of O(n) nested vector allocations)
+    std::vector<size_t> first_child(n, n);
+    std::vector<size_t> next_sibling(n, n);
+    for (size_t i = n; i-- > 0;) {
         if (i == root_old || reachable[i] != 1u) continue;
         if (max_depth >= 0 && exact_depth[i] > max_depth) continue;
         const int32_t p = candidates[i].parent_idx;
         if (p >= 0 && static_cast<size_t>(p) < n) {
-            adj[static_cast<size_t>(p)].push_back(i);
+            const size_t pu = static_cast<size_t>(p);
+            next_sibling[i] = first_child[pu];
+            first_child[pu] = i;
         }
     }
 
-    std::vector<size_t> frontier = adj[root_old];
+    std::vector<size_t> frontier;
+    frontier.reserve(std::min<size_t>(n, cap * 2));
+    for (size_t child = first_child[root_old]; child != n; child = next_sibling[child]) {
+        frontier.push_back(child);
+    }
     while (kept_old.size() < cap && !frontier.empty()) {
         size_t best_pos = 0;
         for (size_t k = 1; k < frontier.size(); ++k) {
@@ -241,7 +248,7 @@ inline UbTreeCompiledBudget ubtree_prune_connected_budget(const std::vector<UbTr
         if (selected[chosen]) continue;
         selected[chosen] = 1u;
         kept_old.push_back(chosen);
-        for (size_t child : adj[chosen]) {
+        for (size_t child = first_child[chosen]; child != n; child = next_sibling[child]) {
             if (!selected[child]) frontier.push_back(child);
         }
     }

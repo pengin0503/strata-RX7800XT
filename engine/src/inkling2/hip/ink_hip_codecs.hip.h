@@ -11,6 +11,9 @@
 #pragma once
 
 #include "ink_hip_common.hip.h"
+#include <cerrno>
+#include <climits>
+#include <cmath>
 #include <type_traits>
 #include "ink_hip_iq_codecs.hip.h"
 #include "ink_hip_rdna2_gemm.hip.h"
@@ -23,11 +26,11 @@ inline bool env_is_set(const char* name) noexcept {
 }
 inline bool env_eq1(const char* name) noexcept {
     const char* e = std::getenv(name);
-    return e != nullptr && e[0] == '1';
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
 }
 inline bool env_eq0(const char* name) noexcept {
     const char* e = std::getenv(name);
-    return e != nullptr && e[0] == '0';
+    return e != nullptr && e[0] == '0' && e[1] == '\0';
 }
 inline bool env_bool(const char* name, bool def) noexcept {
     const char* e = std::getenv(name);
@@ -35,11 +38,21 @@ inline bool env_bool(const char* name, bool def) noexcept {
 }
 inline int env_int(const char* name, int def) noexcept {
     const char* e = std::getenv(name);
-    return (e && *e) ? std::atoi(e) : def;
+    if (!e || !*e) return def;
+    errno = 0;
+    char* end = nullptr;
+    const long v = std::strtol(e, &end, 10);
+    if (end == e || errno == ERANGE || v < INT_MIN || v > INT_MAX) return def;
+    return static_cast<int>(v);
 }
 inline double env_double(const char* name, double def) noexcept {
     const char* e = std::getenv(name);
-    return (e && *e) ? std::atof(e) : def;
+    if (!e || !*e) return def;
+    errno = 0;
+    char* end = nullptr;
+    const double v = std::strtod(e, &end);
+    if (end == e || errno == ERANGE || !std::isfinite(v)) return def;
+    return v;
 }
 
 // ---- Shared Wave32 sub-warp & argmax reductions (KLD=0 exact shuffle order) ----

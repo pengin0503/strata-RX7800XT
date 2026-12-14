@@ -78,8 +78,8 @@ __global__ void __launch_bounds__(128) gemm_tc_kernel(Df2Segs segs, const int8_t
                                                       const float* __restrict__ xd, int n_in, int ncols) {
 #if STRATA_DF2_TC_SM80
     __shared__ alignas(16) int8_t s_xq[8][512];   // 4,096 B
-    __shared__ float s_xd[8][16];                 //   512 B
-    __shared__ float s_out[4][16][8];             // 2,048 B
+    __shared__ __align__(16) float s_xd[8][16];                 //   512 B
+    __shared__ __align__(16) float s_out[4][16][8];             // 2,048 B
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int g = lane >> 2, tig = lane & 3, t0 = 2 * tig, t1 = t0 + 1;
@@ -155,8 +155,8 @@ __global__ void __launch_bounds__(128) gemm_batch_tc_kernel(Df2Segs segs, const 
                                                             const float* __restrict__ xd, int n_in, int ncols) {
 #if STRATA_DF2_TC_SM80
     __shared__ alignas(16) int8_t s_xq[64][128];  // 8,192 B
-    __shared__ float s_xd[64][4];                 // 1,024 B
-    __shared__ float s_out[4][16][8];             // 2,048 B
+    __shared__ __align__(16) float s_xd[64][4];                 // 1,024 B
+    __shared__ __align__(16) float s_out[4][16][8];             // 2,048 B
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int g = lane >> 2, tig = lane & 3, t0 = 2 * tig, t1 = t0 + 1;
@@ -259,7 +259,7 @@ __global__ void __launch_bounds__(256) quant_rows_kernel(const float* __restrict
 __global__ void __launch_bounds__(256) rms_quant_kernel(const float* __restrict__ h, const float* __restrict__ gamma, float* __restrict__ xn, int N, float eps,
                                  int8_t* __restrict__ xq, float* __restrict__ xd) {
     const int col = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    __shared__ float red[8];
+    __shared__ __align__(16) float red[8];
     float ss = 0.0f;
     for (int i = tid; i < N; i += 256) { const float v = h[(size_t) col * N + i]; ss += v * v; }
     ss = df2_wave_sum(ss);
@@ -297,7 +297,7 @@ __global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* __res
                                                               float eps, int8_t* __restrict__ xq, float* __restrict__ xd) {
     const int b = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int groups = H / group, nb = H / 32;
-    __shared__ float red[32];
+    __shared__ __align__(16) float red[32];
     float v[3];
     float ss = 0.0f;
 #pragma unroll
@@ -356,8 +356,8 @@ __global__ void __launch_bounds__(HD) norm_rope_qk_kernel(const float* __restric
     const float* in = isq ? q : k;
     const float* gamma = isq ? gq : gk;
     float* out = isq ? qo : ko;
-    __shared__ float red[4];
-    __shared__ float y[HD];
+    __shared__ __align__(16) float red[4];
+    __shared__ __align__(16) float y[HD];
     const size_t idx = ((size_t) r * heads + h) * HD + d;
     out[idx] = df2_norm_rope_elem(in[idx], gamma[d], table, r, d, eps, red, y);
 }
@@ -366,8 +366,8 @@ __global__ void __launch_bounds__(HD) kv_ring_kernel(const float* __restrict__ k
                                const float* __restrict__ table, float* __restrict__ kring, float* __restrict__ vring, int slots, int heads, float eps,
                                int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr) {
     const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
-    __shared__ float red[4];
-    __shared__ float y[HD];
+    __shared__ __align__(16) float red[4];
+    __shared__ __align__(16) float y[HD];
     const size_t in_idx = ((size_t) r * heads + h) * HD + d;
     const float rot = df2_norm_rope_elem(kin[in_idx], gk[d], table, r, d, eps, red, y);
     const int slot = (int) (pos[r] % slots);
@@ -436,9 +436,9 @@ constexpr int TK_CHUNK_MAX = 4096;
 __device__ __forceinline__ bool better(float va, int ia, float vb, int ib) { return va > vb || (va == vb && ia < ib); }
 
 __global__ void __launch_bounds__(256) topk_part_kernel(const float* __restrict__ logits, int n, float* __restrict__ cval, int32_t* __restrict__ cidx) {
-    __shared__ float vals[TK_CHUNK_MAX];
-    __shared__ float wv[8];
-    __shared__ int wi[8];
+    __shared__ __align__(16) float vals[TK_CHUNK_MAX];
+    __shared__ __align__(16) float wv[8];
+    __shared__ __align__(16) int wi[8];
     const int row = blockIdx.x, blk = blockIdx.y, tid = threadIdx.x;
     const int cs = (n + kDf2TopBlocks - 1) / kDf2TopBlocks;
     const int c0 = blk * cs, c1 = min(c0 + cs, n);
@@ -476,9 +476,9 @@ __global__ void __launch_bounds__(256) topk_part_kernel(const float* __restrict_
 __global__ void __launch_bounds__(256) topk_merge_kernel(const float* __restrict__ cval, const int32_t* __restrict__ cidx, const int32_t* __restrict__ idx_map,
                                   float* __restrict__ val, int32_t* __restrict__ tok) {
     constexpr int NC = kDf2TopBlocks * kDf2TopK;
-    __shared__ float sv[NC];
-    __shared__ int si[NC];
-    __shared__ float wv[8];
+    __shared__ __align__(16) float sv[NC];
+    __shared__ __align__(16) int si[NC];
+    __shared__ __align__(16) float wv[8];
     __shared__ int wi[8], wp[8];
     const int row = blockIdx.x, tid = threadIdx.x;
     for (int i = tid; i < NC; i += 256) { sv[i] = cval[(size_t) row * NC + i]; si[i] = cidx[(size_t) row * NC + i]; }
@@ -523,8 +523,8 @@ template <bool Q4>
 __global__ void __launch_bounds__(256) select_kernel(const float* __restrict__ hp, const float* __restrict__ unary, const int32_t* __restrict__ tok,
                               const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb, int rank, int rows,
                               const int32_t* __restrict__ anchor_tok, int32_t* __restrict__ out_tok, float* __restrict__ out_prob) {
-    __shared__ float vp[256];
-    __shared__ float sc[kDf2TopK];
+    __shared__ __align__(16) float vp[256];
+    __shared__ __align__(16) float sc[kDf2TopK];
     __shared__ int prev;
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
     if (tid == 0) prev = *anchor_tok;

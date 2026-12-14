@@ -26,7 +26,7 @@ __device__ __forceinline__ float warp_xor_f32(float v) {
     if constexpr (O == 16)
         return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
     else
-        return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xF, 0xF, false));
+        return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 | O, 0xF, 0xF, false));
 #else
     return __shfl_xor_sync(0xffffffffu, v, O);
 #endif
@@ -37,7 +37,7 @@ __device__ __forceinline__ int warp_xor_i32(int v) {
     if constexpr (O == 16)
         return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
     else
-        return __builtin_amdgcn_mov_dpp(v, 0x160 | O, 0xF, 0xF, false);
+        return __builtin_amdgcn_update_dpp(v, v, 0x160 | O, 0xF, 0xF, false);
 #else
     return __shfl_xor_sync(0xffffffffu, v, O);
 #endif

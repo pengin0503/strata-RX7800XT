@@ -36,10 +36,10 @@ __device__ __forceinline__ void kv_stream_lds_barrier() {
 // In-register Wave32 inclusive prefix sum using RDNA3 DPP row_shr (1,2,4,8) + permlanex16 (zero ds_bpermute LDS).
 __device__ __forceinline__ int wave32_inclusive_scan_i32(int x, int lane) {
 #if defined(__HIP_DEVICE_COMPILE__)
-    x += __builtin_amdgcn_mov_dpp(x, 0x111, 0xF, 0xF, true);  // row_shr:1, bound_ctrl:1 (zero fill)
-    x += __builtin_amdgcn_mov_dpp(x, 0x112, 0xF, 0xF, true);  // row_shr:2
-    x += __builtin_amdgcn_mov_dpp(x, 0x114, 0xF, 0xF, true);  // row_shr:4
-    x += __builtin_amdgcn_mov_dpp(x, 0x118, 0xF, 0xF, true);  // row_shr:8
+    x += __builtin_amdgcn_update_dpp(0, x, 0x111, 0xF, 0xF, true);  // row_shr:1, bound_ctrl:1 (zero fill)
+    x += __builtin_amdgcn_update_dpp(0, x, 0x112, 0xF, 0xF, true);  // row_shr:2
+    x += __builtin_amdgcn_update_dpp(0, x, 0x114, 0xF, 0xF, true);  // row_shr:4
+    x += __builtin_amdgcn_update_dpp(0, x, 0x118, 0xF, 0xF, true);  // row_shr:8
     const int carry = __builtin_amdgcn_permlanex16(x, x, 0xffffffffu, 0xffffffffu, false, false);
     if (lane >= 16) x += carry;
     return x;
@@ -136,7 +136,7 @@ template <bool Hot>
 __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __restrict__ ids,
                                              const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
     __shared__ int s_nmiss, s_lookups, s_cut;
-    __shared__ int warp_sums[32];
+    __shared__ __align__(16) int warp_sums[32];
     int epoch = m.ctl[0] + 1;
     if (epoch <= 0) epoch = 1;
     if (threadIdx.x == 0) { s_nmiss = 0; s_lookups = 0; }
@@ -335,10 +335,26 @@ __device__ __forceinline__ void copy_page(const Runs& r, long long b, long long 
                 continue;
             }
         }
-        const auto* src = reinterpret_cast<const uint4*>(r.src[a] + offset);
-        auto* dst = reinterpret_cast<uint4*>(out);
+        const uint8_t* src_b = r.src[a] + offset;
+        const uintptr_t align_bits = reinterpret_cast<uintptr_t>(src_b) | reinterpret_cast<uintptr_t>(out);
+        if ((align_bits & 15u) == 0u) {
+            const auto* src = reinterpret_cast<const uint4*>(src_b);
+            auto* dst = reinterpret_cast<uint4*>(out);
+            const unsigned n16 = len >> 4;
 #pragma unroll 4
-        for (unsigned i = threadIdx.x; i < len / 16; i += blockDim.x) dst[i] = src[i];
+            for (unsigned i = threadIdx.x; i < n16; i += blockDim.x) dst[i] = src[i];
+            const unsigned tail_off = n16 << 4;
+            for (unsigned i = tail_off + threadIdx.x; i < len; i += blockDim.x) out[i] = src_b[i];
+        } else if ((align_bits & 3u) == 0u) {
+            const auto* src = reinterpret_cast<const uint32_t*>(src_b);
+            auto* dst = reinterpret_cast<uint32_t*>(out);
+            const unsigned n4 = len >> 2;
+            for (unsigned i = threadIdx.x; i < n4; i += blockDim.x) dst[i] = src[i];
+            const unsigned tail_off = n4 << 2;
+            for (unsigned i = tail_off + threadIdx.x; i < len; i += blockDim.x) out[i] = src_b[i];
+        } else {
+            for (unsigned i = threadIdx.x; i < len; i += blockDim.x) out[i] = src_b[i];
+        }
     }
 }
 

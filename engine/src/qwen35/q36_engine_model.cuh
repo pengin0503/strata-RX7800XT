@@ -60,7 +60,7 @@ struct Model {
 
 constexpr size_t kMmqTail = 4096;
 size_t gcd_sz(size_t a, size_t b) { return b ? gcd_sz(b, a % b) : a; }
-size_t lcm_sz(size_t a, size_t b) { return a / gcd_sz(a, b) * b; }
+size_t lcm_sz(size_t a, size_t b) { return (a == 0 || b == 0) ? 0 : (a / gcd_sz(a, b) * b); }
 size_t block_bytes(int type) {
     int be = 0, bb = 0;
     return strata::block_geometry((uint32_t) type, be, bb) ? (size_t) bb : 1;
@@ -68,7 +68,7 @@ size_t block_bytes(int type) {
 
 size_t row_bytes(int type, int64_t n) {
     int be = 0, bb = 0;
-    if (!strata::block_geometry((uint32_t) type, be, bb)) return 0;
+    if (!strata::block_geometry((uint32_t) type, be, bb) || be <= 0 || bb < 0 || n < 0) return 0;
     return (size_t) (n / be) * (size_t) bb;
 }
 
@@ -113,6 +113,10 @@ inline float f16_to_f32(uint16_t h) {
 /// A tensor as f32 on the device (F32 uploaded directly without host copy; BF16 / F16 / Q8_0 widened with Zen 5 AVX-512 / F16C when available).
 float* upload_f32(const strata::TensorInfo& t, const uint8_t* src) {
     const size_t n = (size_t) t.elements();
+    if (n > SIZE_MAX / 4) {
+        std::fprintf(stderr, "strata-q36: upload_f32 size overflow (%zu elements)\n", n);
+        std::exit(1);
+    }
     float* d = nullptr;
     CK(cudaMalloc(&d, n * 4));
     if (t.type == 0) {

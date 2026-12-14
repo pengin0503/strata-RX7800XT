@@ -1317,7 +1317,8 @@ int main(int argc, char** argv) {
     std::vector<int32_t> hist = ids;
     int pos = static_cast<int>(ids.size());
     // INK_LOGITS_HASH=1: FNV-1a of the raw logits bytes of every step on stderr (repeat-run fingerprint, bitwise).
-    const bool hash_logits = std::getenv("INK_LOGITS_HASH") && std::getenv("INK_LOGITS_HASH")[0] == '1';
+    const char* hl_env = std::getenv("INK_LOGITS_HASH");
+    const bool hash_logits = (hl_env != nullptr && hl_env[0] == '1');
     auto logits_hash = [&](int step) {
         if (!hash_logits) return;
         uint64_t h = 1469598103934665603ull;

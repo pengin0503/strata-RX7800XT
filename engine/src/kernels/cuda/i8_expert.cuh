@@ -90,7 +90,7 @@ __device__ __forceinline__ float i8_half(uint32_t w) { return __half2float(__ush
 // tables and strides are unchanged), numbers as MMQ's quantizer (quantize_mmq_q8_1, layout D4): d_inv = 127 / amax, q = round(x * d_inv), d = 1 / d_inv, the scale kept in FP32.
 // (The q8_1 half2 would round d to FP16 - up to 2^-11 per block - and the kernels would differ from MMQ's output by more than float rounding.)  An all-zero block: q 0, d 0.
 __device__ __forceinline__ int8_t i8_code(float x, float d_inv, float amax) { return amax == 0.0f ? (int8_t) 0 : (int8_t) roundf(x * d_inv); }
-__device__ __forceinline__ void i8_put_scale(block_q8_1* b, float amax, float d_inv) { *reinterpret_cast<uint32_t*>(&b->ds) = __float_as_uint(amax == 0.0f ? 0.0f : 1.0f / d_inv); }
+__device__ __forceinline__ void i8_put_scale(block_q8_1* b, float amax, float d_inv) { const uint32_t bits = __float_as_uint(amax == 0.0f ? 0.0f : 1.0f / d_inv); __builtin_memcpy(&b->ds, &bits, sizeof(bits)); }
 // Wave32 DPP in-register XOR shuffle/reduction helpers (RDNA3/4 Wave32, exact fallback on CUDA/Wave64).
 template <int O>
 __device__ __forceinline__ float i8_shfl_xor_f32(float v) {
@@ -100,7 +100,7 @@ __device__ __forceinline__ float i8_shfl_xor_f32(float v) {
     if constexpr (O == 16)
         return __int_as_float(__builtin_amdgcn_permlanex16(vi, vi, 0x76543210u, 0xfedcba98u, false, false));
     else
-        return __int_as_float(__builtin_amdgcn_mov_dpp(vi, 0x160 | O, 0xF, 0xF, false));
+        return __int_as_float(__builtin_amdgcn_update_dpp(vi, vi, 0x160 | O, 0xF, 0xF, false));
 #else
     return __shfl_xor_sync(0xffffffffu, v, O);
 #endif

@@ -83,7 +83,7 @@ def _atomic(path: Path, payload: bytes) -> None:
 
 
 def _write_json(path: Path, obj: Any) -> None:
-    _atomic(path, (json.dumps(obj, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8"))
+    _atomic(path, (json.dumps(obj, indent=2, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode("utf-8"))
 
 
 def _read_json(path: Path, default: Any) -> Any:
@@ -610,7 +610,7 @@ def record_trials(trials: list[dict[str, Any]], *, hw_hash: str, model_digest: s
     p.parent.mkdir(parents=True, exist_ok=True)
     with open(p, "a", encoding="utf-8") as fh:
         for r in rows:
-            fh.write(json.dumps(r, sort_keys=True) + "\n")
+            fh.write(json.dumps(r, sort_keys=True, allow_nan=False) + "\n")
 
 
 def bad_signatures(*, hw_hash: str, model_digest: str | None, engine_sha: str | None) -> set[str]:

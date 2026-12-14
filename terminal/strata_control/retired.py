@@ -232,7 +232,7 @@ def _pack_model_dir(pack: Path) -> Path | None:
 
 def config_folders(cfg: Mapping) -> list[Path]:
     """The folders that hold a DeepSeek config's model: the model folder its pack names, then the pack itself (existing ones only)."""
-    args = [str(x) for x in (cfg.get("args") or []) if isinstance(x, (str, int, float))]
+    args = [str(x) for x in (cfg.get("args") or []) if isinstance(x, (str, int, float)) and not isinstance(x, bool)]
     out: list[Path] = []
     for flag in ("--pack", "--model"):
         if flag in args and args.index(flag) + 1 < len(args):

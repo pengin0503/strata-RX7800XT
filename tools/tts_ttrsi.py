@@ -32,6 +32,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -306,6 +307,8 @@ class OpenAICompatClient:
         self._transport = transport
 
     def _http_post(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if urllib.parse.urlparse(self.endpoint).scheme not in ("http", "https"):
+            raise ValueError(f"Unsupported endpoint URL scheme: {self.endpoint!r}")
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
@@ -320,7 +323,10 @@ class OpenAICompatClient:
                 raw = resp.read().decode("utf-8", errors="replace")
                 return json.loads(raw)
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
+            try:
+                body = exc.read().decode("utf-8", errors="replace")
+            finally:
+                exc.close()
             raise RuntimeError(f"HTTP {exc.code} from {self.endpoint}: {body[:500]}") from exc
         except urllib.error.URLError as exc:
             raise RuntimeError(f"Failed to connect to {self.endpoint}: {exc.reason}") from exc

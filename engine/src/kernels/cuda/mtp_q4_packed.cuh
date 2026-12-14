@@ -211,9 +211,9 @@ __global__ void native_q4_0_packed_mtp_argmax_pass1_kernel(const uint8_t* __rest
                                                            const Q81Block* __restrict__ x,
                                                            int rows, PackedArgRow* __restrict__ scratch) {
     constexpr int kWarps = 8;
-    __shared__ float sm[kWarps];
-    __shared__ int32_t si[kWarps];
-    __shared__ float ss[kWarps];
+    __shared__ __align__(16) float sm[kWarps];
+    __shared__ __align__(16) int32_t si[kWarps];
+    __shared__ __align__(16) float ss[kWarps];
 
     const int lane = int(threadIdx.x);
     const int warp = int(threadIdx.y);

@@ -41,9 +41,9 @@
 #if defined(STRATA_HIP_NIBBLE_MIRROR)
                 // A mirror is not an ExpertCache layout. No CPU, PCIe or
                 // prompt path reads it; raw down data stays at L.down_off.
-                if (strata::core::swift_nibble::selected(l, vram)) {
+                if (const uint8_t* mirror_ptr = vram ? strata::core::swift_nibble::codes_for(l) : nullptr) {
                     L.gu_nib = true;
-                    L.gu_mirror = strata::core::swift_nibble::active.codes;
+                    L.gu_mirror = mirror_ptr;
                     L.gu_ids = ids_ + tb * K;
                     L.gu_dst = p_dst;
                 }

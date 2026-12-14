@@ -121,13 +121,7 @@ def _unlink_quiet(path: Path) -> None:
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    try:
-        tmp.write_bytes(data)
-        atomic.replace(tmp, path)
-    except BaseException:
-        _unlink_quiet(tmp)
-        raise
+    atomic.write_bytes(path, data)
 
 
 REACH_SECONDS = 6.0
@@ -145,7 +139,7 @@ def online(url: str, timeout: float = REACH_SECONDS) -> bool:
     except urllib.error.HTTPError as exc:
         try:
             exc.close()
-        except Exception:                                # noqa: BLE001
+        except OSError:
             pass
         return True
     except (urllib.error.URLError, OSError, TimeoutError, ValueError, transfer.TransferError) as exc:

@@ -5,6 +5,7 @@
 #include "strata/core/progress.hpp"   // #4682: a completed table read is progress for the serve watchdog
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <utility>
@@ -939,11 +940,17 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
             uint64_t headroom_bytes = 2048ull * 1024ull * 1024ull;
             if (const char* hr_env = std::getenv("STRATA_PLE_RAM_NOPIN_HEADROOM_MIB");
                 hr_env != nullptr && hr_env[0] != '\0') {
-                const long long hr_mib = std::atoll(hr_env);
-                if (hr_mib >= 0) {
-                    const uint64_t mib = static_cast<uint64_t>(hr_mib);
-                    constexpr uint64_t kMaxMib = (std::numeric_limits<uint64_t>::max)() >> 20;
-                    headroom_bytes = (mib >= kMaxMib) ? (std::numeric_limits<uint64_t>::max)() : (mib << 20);
+                errno = 0;
+                char* end = nullptr;
+                const long long hr_mib = std::strtoll(hr_env, &end, 10);
+                if (end != hr_env && *end == '\0') {
+                    if (errno == ERANGE && hr_mib > 0) {
+                        headroom_bytes = (std::numeric_limits<uint64_t>::max)();
+                    } else if (errno == 0 && hr_mib >= 0) {
+                        const uint64_t mib = static_cast<uint64_t>(hr_mib);
+                        constexpr uint64_t kMaxMib = (std::numeric_limits<uint64_t>::max)() >> 20;
+                        headroom_bytes = (mib >= kMaxMib) ? (std::numeric_limits<uint64_t>::max)() : (mib << 20);
+                    }
                 }
             }
 #endif

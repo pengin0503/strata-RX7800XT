@@ -415,8 +415,15 @@ bool FileExpertSource::pin_cache_complement(
         // STRATA_NUMA_SPLIT placement forces the drop and the paced path whatever the guard (STRATA_PIN_GUARD=0 included)
         const uint64_t pace_reserve = [&] {
             const char* v = std::getenv("STRATA_PIN_RESERVE_GIB");
-            return v != nullptr && std::atof(v) > 0 ? (uint64_t) (std::atof(v) * 1073741824.0)
-                                                     : std::max<uint64_t>(headroom_bytes, 2ull << 30);
+            if (v != nullptr && v[0] != '\0') {
+                char* end = nullptr;
+                const double gib = std::strtod(v, &end);
+                if (end != v && std::isfinite(gib) && gib > 0.0) {
+                    constexpr double kMaxGib = 17179869183.0;
+                    return gib >= kMaxGib ? (std::numeric_limits<uint64_t>::max)() : (uint64_t) (gib * 1073741824.0);
+                }
+            }
+            return std::max<uint64_t>(headroom_bytes, 2ull << 30);
         }();
 #if defined(__linux__)
         if (pin) {
@@ -574,7 +581,14 @@ bool FileExpertSource::pin_cache_complement(
                 // unable to page-lock the prompt path's small buffers afterwards (RTX 5070, WDDM)
                 const uint64_t pin_cap = [] {
                     const char* v = std::getenv("STRATA_PARTIAL_PIN_GIB");
-                    return (uint64_t) ((v != nullptr && std::atof(v) > 0 ? std::atof(v) : 24.0) * 1073741824.0);
+                    double gib = 24.0;
+                    if (v != nullptr && v[0] != '\0') {
+                        char* end = nullptr;
+                        const double parsed = std::strtod(v, &end);
+                        if (end != v && std::isfinite(parsed) && parsed > 0.0) gib = parsed;
+                    }
+                    constexpr double kMaxGib = 17179869183.0;
+                    return gib >= kMaxGib ? (std::numeric_limits<uint64_t>::max)() : (uint64_t) (gib * 1073741824.0);
                 }();
                 auto trim_to_expert_boundary = [&](uint64_t limit) -> uint64_t {
                     if (limit >= bytes) return limit;

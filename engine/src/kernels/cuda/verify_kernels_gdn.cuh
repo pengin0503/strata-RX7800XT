@@ -40,7 +40,7 @@ __device__ __forceinline__ void gdn_lds_barrier() {
 __device__ __forceinline__ void gdn_conv_l2_body(const int bx, const int by, float* hist, const float* __restrict__ qkv,
                                                               const float* __restrict__ w, float* __restrict__ h,
                                                               int C, int qk_heads, float eps, int t_begin, bool commit) {
-    __shared__ float part[S / 32];
+    __shared__ __align__(16) float part[S / 32];
     const int t = t_begin + by;
     const int c = bx * S + threadIdx.x;
     // the window of token t: [hist0, hist1, hist2, x_0, ..., x_t], its last four entries
@@ -56,7 +56,8 @@ __device__ __forceinline__ void gdn_conv_l2_body(const int bx, const int by, flo
         hist[c * 3 + 1] = v2;
         hist[c * 3 + 2] = x;
     }
-    float sum = v0 * w[c * 4] + v1 * w[c * 4 + 1] + v2 * w[c * 4 + 2] + x * w[c * 4 + 3];
+    const float4 w4 = *reinterpret_cast<const float4*>(w + c * 4);
+    float sum = v0 * w4.x + v1 * w4.y + v2 * w4.z + x * w4.w;
     float y = sum / (1.0f + __expf(-sum));
     if ((int) bx < qk_heads) {
         float sq = y * y;
@@ -249,7 +250,8 @@ __device__ __forceinline__ void gdn_rolling_state(float* __restrict__ state, con
                                                    const float* __restrict__ gate, const float* __restrict__ beta,
                                                    int h_k, int h_v, int n) {
     static_assert(RG == 4 && RPG == 32);
-    __shared__ float red[RG][32];
+    if (n <= 0) return;
+    __shared__ __align__(16) float red[2][RG][32];
     const int head = blockIdx.x, lane = threadIdx.x, rg = threadIdx.y;
     const auto layout = gdn_rolling::locate(head, blockIdx.y, rg, lane, h_k, h_v);
     const int col = layout.col, k_index = layout.k, v_index = layout.v;
@@ -274,10 +276,10 @@ __device__ __forceinline__ void gdn_rolling_state(float* __restrict__ state, con
 #pragma unroll
         for (int r = 0; r < RPG; ++r)
             kv = fmaf(s[r], gdn_key_lane(key, r), kv);
-        if (t > 0) gdn_lds_barrier();  // All groups finished reading the previous red[].
-        red[rg][lane] = kv;
-        gdn_lds_barrier();  // All four partials are visible.
-        const float kv_col = red[0][lane] + red[1][lane] + red[2][lane] + red[3][lane];
+        const int buf = t & 1;
+        red[buf][rg][lane] = kv;
+        gdn_lds_barrier();  // All four partials in red[buf] are visible.
+        const float kv_col = red[buf][0][lane] + red[buf][1][lane] + red[buf][2][lane] + red[buf][3][lane];
         const float delta = (value - g * kv_col) * b;
 #pragma unroll
         for (int r = 0; r < RPG; ++r)
@@ -339,7 +341,7 @@ inline bool gdn_rolling_env() {
 #endif
 
 // engine-latency: gdn_conv_commit_kernel for every GDN layer in one launch (blockIdx.y = the layer)
-__global__ void __launch_bounds__(256) gdn_conv_commit_layers_kernel(float* __restrict__ hist0, long long hist_stride, const float* __restrict__ qkv0,
+__global__ void STRATA_GDN_COMMIT_LB gdn_conv_commit_layers_kernel(float* __restrict__ hist0, long long hist_stride, const float* __restrict__ qkv0,
                                               long long qkv_stride, int C, const int32_t* __restrict__ n_keep) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
@@ -352,8 +354,12 @@ __global__ void __launch_bounds__(256) gdn_conv_commit_layers_kernel(float* __re
 __device__ __forceinline__ void gdn_step_commit_body(float* __restrict__ state, const float* __restrict__ hbuf, int C,
                                                      const float* __restrict__ gate, const float* __restrict__ beta,
                                                      int h_k, int h_v, int n) {
-    __shared__ float sk[S];
-    __shared__ float red[RG][32];
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    gdn_rolling_state(state, hbuf, C, gate, beta, h_k, h_v, n);
+    return;
+#endif
+    __shared__ __align__(16) float sk[S];
+    __shared__ __align__(16) float red[RG][32];
     const int head = blockIdx.x;
     const int col_local = threadIdx.x;
     const int col = blockIdx.y * 32 + col_local;
@@ -368,7 +374,7 @@ __device__ __forceinline__ void gdn_step_commit_body(float* __restrict__ state, 
     for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
     for (int t = 0; t < n; ++t) {
         const float* ht = hbuf + (size_t) t * C;
-        gdn_lds_barrier();
+        if (t > 0) gdn_lds_barrier();
         sk[tid] = ht[qk + qh * S + tid];
         gdn_lds_barrier();
         const float g = __expf(gate[(size_t) t * h_v + head]);
@@ -433,10 +439,11 @@ __global__ void STRATA_GDN_STEP_LB gdn_step_norm_multi_kernel(float* __restrict_
         T = grp.ntok[gi];
         n_keep = grp.keep[gi];
     }
-    __shared__ float sk[2][S], sq[2][S];
-    __shared__ float red_kv[RG][kGdnLdsStride];
-    __shared__ float red_o[RG][kGdnLdsStride];
-    __shared__ float wsum[S / 32];
+    __shared__ __align__(16) float sk[2][S];
+    __shared__ __align__(16) float sq[2][S];
+    __shared__ __align__(16) float red_kv[RG][kGdnLdsStride];
+    __shared__ __align__(16) float red_o[RG][kGdnLdsStride];
+    __shared__ __align__(16) float wsum[S / 32];
     static_assert(sizeof(sk) + sizeof(sq) + sizeof(red_kv) + sizeof(red_o) + sizeof(wsum) <= 65536u,
                   "gdn_step_norm_multi_kernel LDS exceeds 64 KiB");
     const int head = blockIdx.x;
@@ -446,9 +453,10 @@ __global__ void STRATA_GDN_STEP_LB gdn_step_norm_multi_kernel(float* __restrict_
     const int qk = S * h_k;             // q at [0, qk), k at [qk, 2qk), v at [2qk, ...)
     const int value_dim = S * h_v;
     const int n = ALL_OUT ? T : (n_keep ? *n_keep : T);
-    if (n > 0) {
-        if (rg == 0) sk[0][col] = hbuf[qk + qh * S + col];
-        else if (rg == 1 && (ALL_OUT || 0 >= t_out_begin)) sq[0][col] = hbuf[qh * S + col];
+    if (n > 0 && col < (S >> 2)) {
+        if (rg == 0) reinterpret_cast<float4*>(sk[0])[col] = __ldg(reinterpret_cast<const float4*>(hbuf + qk + qh * S) + col);
+        else if (rg == 1 && (ALL_OUT || 0 >= t_out_begin))
+            reinterpret_cast<float4*>(sq[0])[col] = __ldg(reinterpret_cast<const float4*>(hbuf + qh * S) + col);
     }
     const float gam = (rg == 0) ? gamma[col] : 0.0f;
     float s[RPG];
@@ -456,16 +464,17 @@ __global__ void STRATA_GDN_STEP_LB gdn_step_norm_multi_kernel(float* __restrict_
     const size_t row_stride = (size_t) h_v * S;
 #pragma unroll
     for (int r = 0; r < RPG; ++r) s[r] = ALL_OUT ? __ldg(&base[r * row_stride]) : base[r * row_stride];
+    if (n > 0) gdn_lds_barrier();
     for (int t = 0; t < n; ++t) {
         const int cur = t & 1, nxt = (t + 1) & 1;
         const float* ht = hbuf + (size_t) t * C;
         const bool need_out = ALL_OUT || (t >= t_out_begin);
-        gdn_lds_barrier();
-        if (t + 1 < n) {
+        if (t + 1 < n && col < (S >> 2)) {
             const float* ht_next = ht + C;
             const bool need_next = ALL_OUT || (t + 1 >= t_out_begin);
-            if (rg == 0) sk[nxt][col] = ht_next[qk + qh * S + col];
-            else if (rg == 1 && need_next) sq[nxt][col] = ht_next[qh * S + col];
+            if (rg == 0) reinterpret_cast<float4*>(sk[nxt])[col] = __ldg(reinterpret_cast<const float4*>(ht_next + qk + qh * S) + col);
+            else if (rg == 1 && need_next)
+                reinterpret_cast<float4*>(sq[nxt])[col] = __ldg(reinterpret_cast<const float4*>(ht_next + qh * S) + col);
         }
         const float g = __expf(gate[(size_t) t * h_v + head]);
         float kv = 0.0f;
@@ -478,6 +487,7 @@ __global__ void STRATA_GDN_STEP_LB gdn_step_norm_multi_kernel(float* __restrict_
         if (!need_out) {
 #pragma unroll
             for (int r = 0; r < RPG; ++r) s[r] = fmaf(g, s[r], sk[cur][rg * RPG + r] * delta);
+            gdn_lds_barrier();
             continue;
         }
         float o = 0.0f;
@@ -508,8 +518,13 @@ __global__ void STRATA_GDN_STEP_LB gdn_step_norm_multi_kernel(float* __restrict_
         }
     }
     if (!ALL_OUT && n_keep != nullptr && n > 0) {
+        int write_col = col;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+        asm volatile("" : "+v"(write_col));
+#endif
+        float* const wbase = state + ((size_t) (rg * RPG) * h_v + head) * S;
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+        for (int r = 0; r < RPG; ++r) wbase[r * row_stride + write_col] = s[r];
     }
 }
 
@@ -547,8 +562,8 @@ __global__ void __launch_bounds__(GS_COLS * RG, 2) gdn_step_split_kernel(float* 
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     // Wave32 (gfx1101): each row-group is one Wave32 holding its own 32 K/Q elements.
     // Broadcast via v_readlane_b32 (0 LDS traffic for K/Q) and split red_kv/red_o (2 barriers/tok vs 5), bit-exact.
-    __shared__ float red_kv[RG][GS_COLS];
-    __shared__ float red_o[RG][GS_COLS];
+    __shared__ __align__(16) float red_kv[RG][GS_COLS];
+    __shared__ __align__(16) float red_o[RG][GS_COLS];
     float kn = hbuf[qk + qh * S + tid];
     float qn = hbuf[qh * S + tid];
     float vn = hbuf[2 * qk + head * S + col];
@@ -598,7 +613,7 @@ __global__ void __launch_bounds__(GS_COLS * RG, 2) gdn_step_split_kernel(float* 
     }
 #else
     __shared__ float sk[S], sq[S];
-    __shared__ float red[RG][GS_COLS];
+    __shared__ __align__(16) float red[RG][GS_COLS];
 #pragma unroll
     for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
     for (int t = 0; t < n; ++t) {
@@ -663,7 +678,7 @@ __global__ void __launch_bounds__(GS_COLS * RG, 2) gdn_state_replay_kernel(float
     const int qh = STRATA_GDN_QH(head, h_k, h_v);
     const int qk = S * h_k;
     __shared__ float sk[S], sq[S];
-    __shared__ float red[RG][GS_COLS];
+    __shared__ __align__(16) float red[RG][GS_COLS];
     float gv[MAXT], bv[MAXT], vv[MAXT];
 #pragma unroll
     for (int t = 0; t < MAXT; ++t) {
@@ -719,7 +734,7 @@ __global__ void STRATA_GDN_OUT_LB gdn_out_norm_kernel(const float* __restrict__ 
                                                              float eps, float* __restrict__ y, int h_v, int T,
                                                              const int32_t* __restrict__ n_keep, int t_out_begin,
                                                              GdnQ81* __restrict__ xq) {
-    __shared__ float wsum[S * RG / 32];
+    __shared__ __align__(16) float wsum[S * RG / 32];
     const int head = blockIdx.x, t = blockIdx.y + t_out_begin, col = threadIdx.x, rg = threadIdx.y;
     const int tid = rg * S + col;
     const int n = n_keep ? *n_keep : T;
@@ -753,7 +768,7 @@ __global__ void __launch_bounds__(S, 4) gdn_out_norm_128_kernel(const float* __r
                                                                 float eps, float* __restrict__ y, int h_v, int T,
                                                                 const int32_t* __restrict__ n_keep, int t_out_begin,
                                                                 GdnQ81* __restrict__ xq) {
-    __shared__ float wsum[S / 32];
+    __shared__ __align__(16) float wsum[S / 32];
     const int head = blockIdx.x, t = blockIdx.y + t_out_begin, col = threadIdx.x;
     const int n = n_keep ? *n_keep : T;
     if (t >= n) return;

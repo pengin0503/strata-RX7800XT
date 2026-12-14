@@ -12,14 +12,24 @@ export function useEngineUnpacking(active: boolean): boolean {
     let live = true;
     let controller: AbortController | undefined;
     const ask = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       controller?.abort();
       const current = new AbortController();
       controller = current;
-      return api.get<{ engineSetup?: boolean }>('/api/control/status', current.signal).then(s => { if (live && !current.signal.aborted) setUnpacking(s?.engineSetup === true); }, () => {});
+      void api.get<{ engineSetup?: boolean }>('/api/control/status', current.signal).then(s => { if (live && !current.signal.aborted) setUnpacking(s?.engineSetup === true); }, () => {});
     };
-    void ask();
-    const timer = setInterval(() => void ask(), 2000);
-    return () => { live = false; controller?.abort(); clearInterval(timer); };
+    const onVisible = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') ask();
+    };
+    ask();
+    const timer = setInterval(ask, 2000);
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      live = false;
+      controller?.abort();
+      clearInterval(timer);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [active]);
   return unpacking;
 }

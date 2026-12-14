@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 
@@ -146,9 +147,23 @@ bool mlock_aligned_region(void* p, uint64_t bytes, std::string& note) {
         (void) ::madvise(aligned_p, aligned_len, MADV_HUGEPAGE);
     }
 #endif
-    if (mlock(aligned_p, aligned_len) != 0) {
+    int rc = 0;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        rc = mlock(aligned_p, aligned_len);
+        if (rc == 0) break;
         const int err = errno;
-        note = "mlock failed (errno " + std::to_string(err) + ": " + std::strerror(err) + "; raise ulimit -l)";
+        if (err == EINTR || (err == EAGAIN && attempt == 0)) continue;
+        note = "mlock failed (errno " + std::to_string(err) + ": " + std::strerror(err);
+        if (err == ENOMEM || err == EPERM) {
+            struct rlimit rl{};
+            if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+                note += "; RLIMIT_MEMLOCK=" +
+                        std::to_string(static_cast<unsigned long long>(rl.rlim_cur >> 10)) + " KiB, raise ulimit -l";
+            } else {
+                note += "; raise ulimit -l";
+            }
+        }
+        note += ")";
         return false;
     }
     return true;
@@ -325,9 +340,14 @@ void advise_willneed(const void* p, uint64_t bytes) {
     const uintptr_t pg = page_size_bytes(), end = start + static_cast<uintptr_t>(bytes);
     const uintptr_t aligned_start = start & ~(pg - 1u);
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-    constexpr uint64_t kHuge = 2ull << 20;
-    if (bytes >= kHuge && (aligned_start & (kHuge - 1u)) == 0u) {
-        (void) madvise(reinterpret_cast<void*>(aligned_start), static_cast<size_t>(end - aligned_start), MADV_HUGEPAGE);
+    constexpr uintptr_t kHuge = static_cast<uintptr_t>(2ull << 20);
+    if (bytes >= kHuge && aligned_start <= (std::numeric_limits<uintptr_t>::max)() - (kHuge - 1u)) {
+        const uintptr_t huge_start = (aligned_start + (kHuge - 1u)) & ~(kHuge - 1u);
+        const uintptr_t huge_end = end & ~(kHuge - 1u);
+        if (huge_end > huge_start) {
+            (void) madvise(reinterpret_cast<void*>(huge_start), static_cast<size_t>(huge_end - huge_start),
+                           MADV_HUGEPAGE);
+        }
     }
 #endif
     uintptr_t a = aligned_start;

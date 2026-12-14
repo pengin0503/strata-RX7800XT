@@ -24,6 +24,21 @@ namespace {
 // in 3 of 5 runs on that PC (with --adapt-swaps 0).  Unset: nothing here runs.
 void advise_mapped_experts(void* view, size_t bytes, const std::string& path, int fd = -1) {
 #if defined(__linux__)
+    // Linux THP hint (MADV_HUGEPAGE) for multi-MiB mapped expert files: reduces Zen 5 dTLB misses on host expert reads
+    // while honoring STRATA_NO_ARENA_THP=1 (e.g. iGPU UMA setups).
+#if defined(MADV_HUGEPAGE)
+    const char* no_thp = std::getenv("STRATA_NO_ARENA_THP");
+    const bool allow_thp = (no_thp == nullptr || no_thp[0] != '1');
+    if (allow_thp && view != nullptr && bytes >= (2u << 20)) {
+        (void) madvise(view, bytes, MADV_HUGEPAGE);
+    }
+#endif
+#if defined(MADV_WILLNEED)
+    if (const char* wn = std::getenv("STRATA_EXPERTS_WILLNEED");
+        wn != nullptr && wn[0] == '1' && wn[1] == '\0' && view != nullptr && bytes > 0) {
+        (void) madvise(view, bytes, MADV_WILLNEED);
+    }
+#endif
     const bool on = [] {
         const char* v = std::getenv("STRATA_EXPERTS_SEQ_READAHEAD");
         return v != nullptr && v[0] == '1' && v[1] == '\0';
@@ -178,7 +193,22 @@ uint64_t FileExpertSource::io_budget_now() const {
     return (uint64_t) std::max(16.0 * 1048576.0, b);
 }
 
+namespace {
+std::atomic<bool> g_io_pf_sort_conf{false};
+std::atomic<size_t> g_io_enqueue_max_q{512u};
+
+void refresh_io_pf_env_snapshots() noexcept {
+    const char* v = std::getenv("STRATA_IO_PF_SORT_CONF");
+    g_io_pf_sort_conf.store(v != nullptr && v[0] == '1' && v[1] == '\0', std::memory_order_relaxed);
+    const size_t max_q = ple_predictive_prefetch_enabled()
+                             ? static_cast<size_t>(ple_predictive_queue_depth(kPleDefaultQueueDepth, kPleMaxQueueDepth))
+                             : 512u;
+    g_io_enqueue_max_q.store(max_q, std::memory_order_relaxed);
+}
+}  // namespace
+
 void FileExpertSource::io_window_tick() {
+    refresh_io_pf_env_snapshots();
     const auto now = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lk(io_mu_);
     if (io_win_t0_.time_since_epoch().count() != 0) {
@@ -215,7 +245,7 @@ void FileExpertSource::warm_scored(int64_t layer, const int64_t* experts, const 
         const uint64_t budget = io_budget_now();
         // PR #11 Wave 3 (opt-in, default OFF): STRATA_IO_PF_SORT_CONF=1 sorts candidates by
         // descending router confidence so highest-value experts always win the NVMe I/O budget first.
-        const bool sort_conf = []() { const char* v = std::getenv("STRATA_IO_PF_SORT_CONF"); return v != nullptr && v[0] == '1' && v[1] == '\0'; }();
+        const bool sort_conf = g_io_pf_sort_conf.load(std::memory_order_relaxed);
         int ord[64];
         const bool use_ord = sort_conf && conf != nullptr && n > 1 && n <= 64;
         if (use_ord) {
@@ -276,21 +306,32 @@ void FileExpertSource::set_io_prefetch(bool on, int threads) {
         const char* v = std::getenv("STRATA_IO_PF_STAGE");
         io_fill_ = role_ptr_.empty() && !(v != nullptr && std::atoi(v) != 0);
     }
+    refresh_io_pf_env_snapshots();
     io_pf_ = true;
     io_stats_ = true;
     io_quit_ = false;
     {   // 149-prefetch: STRATA_IO_PF_SCHED=1 - deadlines, confidence admission and a per-window byte budget (off: as before)
         const char* v = std::getenv("STRATA_IO_PF_SCHED");
         io_sched_ = v != nullptr && std::atoi(v) != 0;
-        if (const char* m = std::getenv("STRATA_IO_PF_MINCONF")) io_minconf_ = (float) std::clamp(std::atof(m), 0.0, 1.0);
-        if (const char* m = std::getenv("STRATA_IO_PF_BUDGET_MB")) io_budget_fixed_ = (uint64_t) std::max(0.0, std::atof(m) * 1048576.0);
-        if (const char* m = std::getenv("STRATA_IO_PF_BUDGET_FRAC")) io_budget_frac_ = std::clamp(std::atof(m), 0.01, 4.0);
-        if (const char* m = std::getenv("STRATA_IO_PF_TARGET")) io_target_ = std::clamp(std::atof(m), 0.0, 1.0);
+        auto parse_finite = [](const char* s, double fallback) -> double {
+            if (s == nullptr || s[0] == '\0') return fallback;
+            char* end = nullptr;
+            const double val = std::strtod(s, &end);
+            return (end != s && std::isfinite(val)) ? val : fallback;
+        };
+        if (const char* m = std::getenv("STRATA_IO_PF_MINCONF")) io_minconf_ = (float) std::clamp(parse_finite(m, io_minconf_), 0.0, 1.0);
+        if (const char* m = std::getenv("STRATA_IO_PF_BUDGET_MB")) {
+            const double mb = parse_finite(m, 0.0);
+            constexpr double kMaxMb = 17592186044415.0;   // < UINT64_MAX / 1048576
+            io_budget_fixed_ = mb <= 0.0 ? 0ull : (mb >= kMaxMb ? (std::numeric_limits<uint64_t>::max)() : (uint64_t) (mb * 1048576.0));
+        }
+        if (const char* m = std::getenv("STRATA_IO_PF_BUDGET_FRAC")) io_budget_frac_ = std::clamp(parse_finite(m, io_budget_frac_), 0.01, 4.0);
+        if (const char* m = std::getenv("STRATA_IO_PF_TARGET")) io_target_ = std::clamp(parse_finite(m, io_target_), 0.0, 1.0);
         gate_on_ = true;   // 0.2.0: the decode gate comes with io prefetch; STRATA_IO_PF_GATE=0 turns it off
         if (const char* m = std::getenv("STRATA_IO_PF_GATE"); m != nullptr && m[0] != '\0') gate_on_ = std::atoi(m) != 0;
-        if (const char* m = std::getenv("STRATA_IO_PF_GATE_LO")) gate_lo_ = std::clamp(std::atof(m), 0.0, 1.0);
-        if (const char* m = std::getenv("STRATA_IO_PF_GATE_HI")) gate_hi_ = std::clamp(std::atof(m), gate_lo_, 1.0);
-        if (const char* m = std::getenv("STRATA_IO_PF_GATE_USEFUL")) gate_min_useful_ = std::clamp(std::atof(m), 0.0, 1.0);
+        if (const char* m = std::getenv("STRATA_IO_PF_GATE_LO")) gate_lo_ = std::clamp(parse_finite(m, gate_lo_), 0.0, 1.0);
+        if (const char* m = std::getenv("STRATA_IO_PF_GATE_HI")) gate_hi_ = std::clamp(parse_finite(m, gate_hi_), gate_lo_, 1.0);
+        if (const char* m = std::getenv("STRATA_IO_PF_GATE_USEFUL")) gate_min_useful_ = std::clamp(parse_finite(m, gate_min_useful_), 0.0, 1.0);
     }
     if (!pf_mark_) {
         pf_mark_.reset(new std::atomic<uint8_t>[(size_t) (n_layers_ * n_expert_)]);
@@ -325,9 +366,7 @@ void FileExpertSource::io_stop() {
 }
 
 void FileExpertSource::io_enqueue(int64_t layer, int64_t expert, bool ahead) {
-    const size_t max_q = ple_predictive_prefetch_enabled()
-                             ? static_cast<size_t>(ple_predictive_queue_depth(kPleDefaultQueueDepth, kPleMaxQueueDepth))
-                             : 512u;
+    const size_t max_q = g_io_enqueue_max_q.load(std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lk(io_mu_);
         while (io_q_.size() >= max_q) {   // the predictions run ahead of the reads: the oldest are the stalest
@@ -759,8 +798,19 @@ void FileExpertSource::close() {
     pdirect_.clear();
     {
         std::lock_guard<std::mutex> lk(stage_mu_);
-        // the buffers' last copies end before they are freed (#1237)
-        if (!stage_ev_.empty()) (void) cudaDeviceSynchronize();
+        // the buffers' last copies end before they are freed (#1237): wait only on live copy events when tracked
+        if (!stage_ev_.empty()) {
+            if (stage_ev_live_.size() == stage_ev_.size()) {
+                for (size_t i = 0; i < stage_ev_.size(); ++i) {
+                    if (stage_ev_live_[i] != 0 && stage_ev_[i] != nullptr) {
+                        (void) cudaEventSynchronize((cudaEvent_t) stage_ev_[i]);
+                        stage_ev_live_[i] = 0;
+                    }
+                }
+            } else {
+                (void) cudaDeviceSynchronize();
+            }
+        }
         stage_free_events();
         stage_buf_.clear();
         stage_key_.clear();

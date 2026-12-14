@@ -8,8 +8,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import statistics
+import tempfile
 import time
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -39,8 +42,11 @@ def measure_ttft_once(base_url: str, prompt: str, thinking: str, max_tokens: int
     if thinking == "off":
         payload["reasoning_effort"] = "off"
 
+    endpoint = f"{base_url.rstrip('/')}/v1/chat/completions"
+    if urllib.parse.urlparse(endpoint).scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported base URL scheme: {base_url!r}")
     req = urllib.request.Request(
-        f"{base_url}/v1/chat/completions",
+        endpoint,
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
@@ -59,8 +65,15 @@ def measure_ttft_once(base_url: str, prompt: str, thinking: str, max_tokens: int
             if not line.startswith("data: ") or line == "data: [DONE]":
                 continue
             now = time.perf_counter()
-            ev = json.loads(line[6:])
-            delta = (ev.get("choices") or [{}])[0].get("delta") or {}
+            try:
+                ev = json.loads(line[6:])
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            choices = ev.get("choices") or []
+            first = choices[0] if (isinstance(choices, list) and choices and isinstance(choices[0], dict)) else {}
+            delta = first.get("delta") if isinstance(first.get("delta"), dict) else {}
             if t_role is None and delta.get("role") == "assistant" and not delta.get("content") and not delta.get("reasoning_content"):
                 t_role = now
             if t_first_any is None and (delta.get("content") or delta.get("reasoning_content")):
@@ -119,13 +132,14 @@ def main() -> int:
             trials_data.append(res)
 
         any_vals = [x["ttft_any_ms"] for x in trials_data if x["ttft_any_ms"] is not None]
-        p50 = statistics.median(any_vals)
+        p50 = statistics.median(any_vals) if any_vals else 0.0
         p95 = pct(any_vals, 0.95)
-        mx = max(any_vals)
+        mx = max(any_vals) if any_vals else 0.0
         bimodal = (p95 / p50 > 1.25) or (mx - p50 > 300.0) if p50 > 0 else False
+        pt_vals = [x["prompt_tokens"] for x in trials_data]
         row = {
             "bucket": label,
-            "prompt_tokens_avg": round(statistics.mean([x["prompt_tokens"] for x in trials_data]), 1),
+            "prompt_tokens_avg": round(statistics.mean(pt_vals), 1) if pt_vals else 0.0,
             "ttft_any_p50_ms": round(p50, 2),
             "ttft_any_p95_ms": p95,
             "ttft_any_max_ms": mx,
@@ -136,7 +150,21 @@ def main() -> int:
         print(f"[{label}] p50={row['ttft_any_p50_ms']}ms p95={p95}ms max={mx}ms bimodal={bimodal}")
 
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
-    args.out_json.write_text(json.dumps({"thinking": args.thinking, "buckets": summary_rows}, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(args.out_json.parent), prefix=f".{args.out_json.name}.", suffix=".tmp", delete=False) as fh:
+            tmp_path = fh.name
+            fh.write(json.dumps({"thinking": args.thinking, "buckets": summary_rows}, ensure_ascii=False, indent=2))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, args.out_json)
+    except BaseException:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
     return 0
 
 

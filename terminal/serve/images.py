@@ -271,7 +271,7 @@ def _rgba_pixels(data: bytes, w: int, h: int, cs):
                 a = np.asarray(im)
                 if a.shape == (h, w, 4):
                     return a
-    except Exception:  # noqa: BLE001 - a missing or broken Pillow: the fallback below
+    except (ImportError, OSError, ValueError, TypeError, AttributeError):
         pass
     raw = zlib.decompress(b"".join(c[8:-4] for t, c in cs if t == b"IDAT"))
     stride = w * 4

@@ -64,25 +64,11 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "qsa_prompt_attn RDNA3 path require
 
 template <int O>
 __device__ __forceinline__ float qsa_pa_shfl_xor(float v) {
-#if STRATA_QSA_PA_DPP_W32
-    const int x = __float_as_int(v);
-    if constexpr (O == 16) {
-        return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    } else {
-        return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xf, 0xf, false));
-    }
-#else
-    return __shfl_xor_sync(0xffffffffu, v, O);
-#endif
+    return strata::core::wave32_shfl_xor_f32<O>(v);
 }
 
 __device__ __forceinline__ float qsa_pa_warp_max_desc(float v) {
-    v = fmaxf(v, qsa_pa_shfl_xor<16>(v));
-    v = fmaxf(v, qsa_pa_shfl_xor<8>(v));
-    v = fmaxf(v, qsa_pa_shfl_xor<4>(v));
-    v = fmaxf(v, qsa_pa_shfl_xor<2>(v));
-    v = fmaxf(v, qsa_pa_shfl_xor<1>(v));
-    return v;
+    return strata::core::wave32_reduce_max_f32(v);
 }
 
 __device__ __forceinline__ float qsa_pa_sub8_max_asc(float v) {
@@ -618,8 +604,7 @@ namespace {
 inline bool qsa_prompt_attn_matrix_cores_requested_dev(int dev) {
     const int mode = hip_wmma_mode_env(), arch = hip_wmma_arch(dev);
     return mode != 0 && arch != 3 && !g_wmma_failed.load(std::memory_order_acquire) &&
-           (mode >= 1 || rdna3_bf16_fa_on() || (arch == 1 && qsa_prefill_fuse_gfx11_on()) ||
-            (arch == 2 && strata::core::kGfx12PromptDefaultsOn));
+           (mode >= 1 || rdna3_bf16_fa_on() || (arch == 1 && qsa_prefill_fuse_gfx11_on()));
 }
 #endif
 }  // namespace
@@ -635,13 +620,7 @@ bool qsa_prompt_attn_matrix_cores_requested() {
 }
 
 bool qsa_prompt_attn_matrix_cores_gfx12() {
-#if defined(__HIPCC__)
-    int dev = 0;
-    if (hipGetDevice(&dev) != hipSuccess) { (void) hipGetLastError(); return false; }
-    return qsa_prompt_attn_matrix_cores_requested_dev(dev) && hip_wmma_arch(dev) == 2;
-#else
     return false;
-#endif
 }
 
 bool qsa_hip_wmma_active() { return qsa_prompt_attn_matrix_cores_requested(); }

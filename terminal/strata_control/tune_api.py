@@ -160,7 +160,7 @@ class ApiHarness:
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                             )
-                        except Exception:                  # noqa: BLE001
+                        except (OSError, subprocess.SubprocessError):
                             pass
                         if self._proc.poll() is None:
                             self._proc.kill()
@@ -260,7 +260,7 @@ class ApiHarness:
             finally:
                 try:
                     e.close()
-                except Exception:  # noqa: BLE001
+                except OSError:
                     pass
             raise MeasurementError(f"the worker refused the request ({e.code}): {detail}") from None
         except (urllib.error.URLError, OSError) as e:
@@ -341,7 +341,7 @@ def make_api_measure(*, python: Path | str, serve_dir: Path, config_path: Path, 
         candidate_cfg = apply_args_to_config(base, args_to_argv(args) if isinstance(args, dict) else list(args))
         with tempfile.NamedTemporaryFile("w", prefix="strata-tune-candidate-", suffix=".json",
                                          delete=False, encoding="utf-8") as fh:
-            json.dump(candidate_cfg, fh, indent=1)
+            json.dump(candidate_cfg, fh, indent=1, allow_nan=False)
             path = Path(fh.name)
         harness = ApiHarness(python=python, serve_dir=serve_dir, config_path=path, port=port,
                              boot_timeout_s=boot_timeout_s, request_timeout_s=request_timeout_s)

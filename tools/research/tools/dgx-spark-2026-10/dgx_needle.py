@@ -67,7 +67,7 @@ def main() -> int:
                 with urllib.request.urlopen(f"http://127.0.0.1:{a.port}/v1/models", timeout=5) as r:
                     if r.status == 200:
                         break
-            except Exception:
+            except (urllib.error.URLError, OSError):
                 pass
             time.sleep(2)
         post(a.port, "Say hi.", 8)

@@ -215,7 +215,7 @@ __device__ __forceinline__ void tc8_body(uint8_t* smem, const uint8_t* wbase, in
                 wd[c] = i8_decode8<C>(w0, w1);
             }
             P_MARK(2);
-            __syncthreads();   // the weight tile of the group is complete
+            Q4_MOE_LDS_BARRIER();   // the weight tile of the group is complete
             P_MARK(3);
             uint32_t a[2][4];
 #pragma unroll
@@ -262,7 +262,7 @@ __device__ __forceinline__ void tc8_body(uint8_t* smem, const uint8_t* wbase, in
                 tot[jj][3] += (effB * c1) * __int2float_rn(cg[jj][3]);
             }
             P_MARK(5);
-            __syncthreads();   // the weight and activation tiles are free again
+            Q4_MOE_LDS_BARRIER();   // the weight and activation tiles are free again
             if (!(Q4I8_SKIP & 8) && gi + 1 < sb1 * 4) store_x();
             P_MARK(6);
         }
@@ -274,7 +274,7 @@ __device__ __forceinline__ void tc8_body(uint8_t* smem, const uint8_t* wbase, in
         Cb[(jj * 8 + 2 * tq) * kTcCl + rB] = tot[jj][2];
         Cb[(jj * 8 + 2 * tq + 1) * kTcCl + rB] = tot[jj][3];
     }
-    __syncthreads();
+    Q4_MOE_LDS_BARRIER();
     for (int i = tid; i < TN * kTcM; i += 128) {
         const int c = i / kTcM, r = i % kTcM;
         if (c < nt && row0 + r < rows) out[static_cast<size_t>(pair_of(c)) * out_stride + row0 + r] = Cb[c * kTcCl + r];
@@ -398,7 +398,7 @@ __device__ __forceinline__ void tc8_body(uint8_t* smem, const uint8_t* wbase, in
                 else unpack8<C>(blk, g * 8 + (tid & 1) * 4 + c, s_tab, w0, w1);
                 wd[c] = i8_decode8<C>(w0, w1);
             }
-            __syncthreads();   // the weight tile of the group and the activation tiles are complete
+            Q4_MOE_LDS_BARRIER();   // the weight tile of the group and the activation tiles are complete
             iacc_t cg[NQ];
 #pragma unroll
             for (int q = 0; q < NQ; ++q) cg[q] = iacc_t{0, 0, 0, 0, 0, 0, 0, 0};
@@ -434,7 +434,7 @@ __device__ __forceinline__ void tc8_body(uint8_t* smem, const uint8_t* wbase, in
                     else tot[q][i] += (eff[i] * c0) * static_cast<float>(cg[q][i]);
                 }
             }
-            __syncthreads();   // the weight and activation tiles are free again
+            Q4_MOE_LDS_BARRIER();   // the weight and activation tiles are free again
             if (!(Q4I8_SKIP & 8) && gi + 1 < sb1 * 4) store_x();
         }
     }
@@ -442,7 +442,7 @@ __device__ __forceinline__ void tc8_body(uint8_t* smem, const uint8_t* wbase, in
     for (int q = 0; q < NQ; ++q)
 #pragma unroll
         for (int i = 0; i < 8; ++i) Cb[(q * 16 + (lane & 15)) * kTcCl + arow[i]] = tot[q][i];
-    __syncthreads();
+    Q4_MOE_LDS_BARRIER();
     for (int i = tid; i < TN * kTcM; i += 128) {
         const int c = i / kTcM, r = i % kTcM;
         if (c < nt && row0 + r < rows) out[static_cast<size_t>(pair_of(c)) * out_stride + row0 + r] = Cb[c * kTcCl + r];

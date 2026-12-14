@@ -62,9 +62,13 @@ struct SideArgs {
 };
 
 // ONE WARP PER OUTPUT PAIR: gate row o and up row o, two accumulations, one SwiGLU store.
-__global__ void pair_kernel(SideArgs g, SideArgs u, float* __restrict__ out, long long n_in, long long n_out,
+#if defined(__HIP_PLATFORM_AMD__)
+__global__ void __launch_bounds__(256, 2) pair_kernel(SideArgs g, SideArgs u, float* __restrict__ out, long long n_in, long long n_out,
+#else
+__global__ void __launch_bounds__(256) pair_kernel(SideArgs g, SideArgs u, float* __restrict__ out, long long n_in, long long n_out,
+#endif
                             int swilu_kind, int tpr) {
-    __shared__ float s2p[8][32];                     // the S2 tree, per warp (8 warps per block)
+    __shared__ __align__(16) float s2p[8][32];                     // the S2 tree, per warp (8 warps per block)
     const int warp_in_block = threadIdx.x >> 5;
     const long long o = (long long) blockIdx.x * (blockDim.x >> 5) + warp_in_block;
     if (o >= n_out) return;

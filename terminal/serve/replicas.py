@@ -228,7 +228,7 @@ def shared_arena_plan(cfg: dict, n_replicas: int, *, shm: str = "/dev/shm", plat
                     if avail / 2**30 < need + 4:
                         warn = (f" WARNING: about {need:.0f} GB are needed for {n_replicas} engines and {avail / 2**30:.0f} GB "
                                 "are free: the last engine may not fit (fewer replicas, or the layer split, is safer)")
-            except Exception:    # noqa: BLE001
+            except (ImportError, OSError, KeyError, ValueError, TypeError, AttributeError):
                 pass
             return path, (f"one shared expert arena for {n_replicas} replicas (memory object of the server, not limited by "
                           f"the size of /dev/shm): the experts are in RAM once.{warn}")
@@ -681,8 +681,18 @@ class ReplicaEngine:
             pass
         proc = getattr(e, "proc", None)
         try:
-            if proc is not None and proc.poll() is None:
-                proc.kill()
+            if proc is not None:
+                if proc.poll() is None:
+                    proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except (subprocess.TimeoutExpired, OSError, ValueError, AttributeError):
+                    pass
+                try:
+                    from serve import lifeline
+                    lifeline.release(proc)
+                except (ImportError, OSError, AttributeError, ValueError):
+                    pass
         except (OSError, AttributeError, ValueError):
             pass
         self.router.forget(k)

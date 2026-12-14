@@ -214,40 +214,68 @@ __device__ __forceinline__ int32_t abs_sum_i8x4(int32_t packed) noexcept {
     return s;
 }
 
-// Wave32 XOR-butterfly reductions using `__shfl_xor_sync(0xffffffffu, ...)`.
-template <typename T>
-__device__ __forceinline__ T shfl_xor_w32(T v, int off) noexcept {
-#if defined(__CUDACC__) || defined(__shfl_xor_sync)
-    return __shfl_xor_sync(0xffffffffu, v, off);
+// Wave32 XOR-butterfly reductions using RDNA3 in-register DPP on HIP (zero LDS/swizzle fallback)
+// and `__shfl_xor_sync(0xffffffffu, ...)` on CUDA.
+template <int Offset>
+__device__ __forceinline__ int32_t shfl_xor_w32(int32_t v) noexcept {
+#if defined(__HIPCC__)
+    return static_cast<int32_t>(::strata::core::wave32_shfl_xor_i32<Offset>(static_cast<int>(v)));
 #else
-    return __shfl_xor(v, off, kWave32Size);
+    return __shfl_xor_sync(0xffffffffu, v, Offset);
+#endif
+}
+
+template <int Offset>
+__device__ __forceinline__ float shfl_xor_w32(float v) noexcept {
+#if defined(__HIPCC__)
+    return ::strata::core::wave32_shfl_xor_f32<Offset>(v);
+#else
+    return __shfl_xor_sync(0xffffffffu, v, Offset);
+#endif
+}
+
+template <int Offset>
+__device__ __forceinline__ uint32_t shfl_xor_w32(uint32_t v) noexcept {
+#if defined(__HIPCC__)
+    return static_cast<uint32_t>(::strata::core::wave32_shfl_xor_u32<Offset>(static_cast<unsigned int>(v)));
+#else
+    return __shfl_xor_sync(0xffffffffu, v, Offset);
 #endif
 }
 
 __device__ __forceinline__ int32_t wave32_sum_i32(int32_t v) noexcept {
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += shfl_xor_w32(v, off);
+    v += shfl_xor_w32<16>(v);
+    v += shfl_xor_w32<8>(v);
+    v += shfl_xor_w32<4>(v);
+    v += shfl_xor_w32<2>(v);
+    v += shfl_xor_w32<1>(v);
     return v;
 }
 
 __device__ __forceinline__ float wave32_sum_f32(float v) noexcept {
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += shfl_xor_w32(v, off);
+    v += shfl_xor_w32<16>(v);
+    v += shfl_xor_w32<8>(v);
+    v += shfl_xor_w32<4>(v);
+    v += shfl_xor_w32<2>(v);
+    v += shfl_xor_w32<1>(v);
     return v;
 }
 
 __device__ __forceinline__ float wave32_max_f32(float v) noexcept {
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        const float other = shfl_xor_w32(v, off);
-        v = (other > v) ? other : v;
-    }
+    float other = shfl_xor_w32<16>(v); v = (other > v) ? other : v;
+    other = shfl_xor_w32<8>(v);        v = (other > v) ? other : v;
+    other = shfl_xor_w32<4>(v);        v = (other > v) ? other : v;
+    other = shfl_xor_w32<2>(v);        v = (other > v) ? other : v;
+    other = shfl_xor_w32<1>(v);        v = (other > v) ? other : v;
     return v;
 }
 
 __device__ __forceinline__ uint32_t wave32_or_u32(uint32_t v) noexcept {
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v |= shfl_xor_w32(v, off);
+    v |= shfl_xor_w32<16>(v);
+    v |= shfl_xor_w32<8>(v);
+    v |= shfl_xor_w32<4>(v);
+    v |= shfl_xor_w32<2>(v);
+    v |= shfl_xor_w32<1>(v);
     return v;
 }
 
@@ -521,7 +549,9 @@ static __global__ void qsa_idx8_rescore_candidates_fp32_kernel(const float* __re
             continue;
         }
 
-        const float* k_ptr = pooled_fp32_exact + static_cast<int64_t>(blk_id) * kIdxDim + base_d;
+        const float4 kv4 = *reinterpret_cast<const float4*>(
+            pooled_fp32_exact + static_cast<int64_t>(blk_id) * kIdxDim + base_d);
+        const float kv_arr[4] = {kv4.x, kv4.y, kv4.z, kv4.w};
         float d0 = 0.0f;
         float d1 = 0.0f;
         float d2 = 0.0f;
@@ -529,7 +559,7 @@ static __global__ void qsa_idx8_rescore_candidates_fp32_kernel(const float* __re
 
 #pragma unroll
         for (int i = 0; i < kElemsPerLane; ++i) {
-            const float kv = k_ptr[i];
+            const float kv = kv_arr[i];
             d0 += q0[i] * kv;
             d1 += q1[i] * kv;
             d2 += q2[i] * kv;

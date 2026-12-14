@@ -3,64 +3,7 @@
 // CUDA (sm_75/sm_80+/sm_86): full v2 int8 KV & split-decode kernels restored.
 namespace {
 
-#if defined(__HIPCC__)
-constexpr int CH2 = 32;
-
-struct Smem2 {
-    int8_t kv[2][4][2][CH2][64];
-    float sc[2][4][2][CH2];
-    float part[4][16][CH2 + 1];
-    float p[16][CH2 + 1];
-    float qmax[4];
-    float alpha[16];
-    float lsum[16];
-    float mrow[16];
-};
-
-__global__ void __launch_bounds__(THREADS, 2) prompt_attn_i8_kernel(const float* __restrict__ q, QsaAttnPools p,
-                                                                    const int32_t* __restrict__ ids,
-                                                                    const int32_t* __restrict__ steps, int n_kv_heads,
-                                                                    int page_size, float scale_log2,
-                                                                    float* __restrict__ attn, int cap) {
-    (void) q; (void) p; (void) ids; (void) steps; (void) n_kv_heads;
-    (void) page_size; (void) scale_log2; (void) attn; (void) cap;
-}
-
-__global__ void __launch_bounds__(THREADS, 2) decode_attn_i8_split_kernel(const float* __restrict__ q, QsaAttnPools p,
-                                                                          const int32_t* __restrict__ ids,
-                                                                          const int32_t* __restrict__ steps, int n_kv_heads,
-                                                                          int page_size, float scale_log2,
-                                                                          float* __restrict__ part, int cap) {
-    (void) q; (void) p; (void) ids; (void) steps; (void) n_kv_heads;
-    (void) page_size; (void) scale_log2; (void) part; (void) cap;
-}
-
-// The splits of each (query, head) merged with the log-sum-exp rescale (base 2), in split order;
-// a block per (query, head), a thread per dimension (HD = 256 -> 8 Wave32s, 4 blocks/CU on gfx1101).
-__global__ void __launch_bounds__(HD, 4) decode_attn_merge_kernel(const float* __restrict__ part, int n_head, int nsp,
-                                                                  float* __restrict__ attn) {
-    const int qi = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
-    const size_t qs = (size_t) qi * nsp * n_head * (HD + 2);
-    float M = -INFINITY;
-    for (int s = 0; s < nsp; ++s) M = fmaxf(M, part[qs + (size_t) s * n_head * (HD + 2) + (size_t) n_head * HD + 2 * h]);
-    float L = 0.0f, o = 0.0f;
-    for (int s = 0; s < nsp; ++s) {
-        const float* ps = part + qs + (size_t) s * n_head * (HD + 2);
-        const float m = ps[(size_t) n_head * HD + 2 * h], l = ps[(size_t) n_head * HD + 2 * h + 1];
-        const float w = m == -INFINITY ? 0.0f : exp2f(m - M);
-        L = fmaf(l, w, L);
-        o = fmaf(ps[(size_t) h * HD + d], w, o);
-    }
-    attn[((size_t) qi * n_head + h) * HD + d] = L > 0.0f ? o * (1.0f / L) : 0.0f;
-}
-
-bool launch_i8(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
-               const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
-    (void) q; (void) pools; (void) ids; (void) steps; (void) cap;
-    (void) s; (void) attn; (void) n_q; (void) st;
-    return false;
-}
-#else  // CUDA
+#if !defined(__HIPCC__)  // CUDA
 // ---- v2 (int8 KV): warp w owns dims [64w, 64w+64) for both q.k and p.v, which is also int8 scale group w. So a
 // warp needs only its own 64-byte slice of each K and V row: it gathers it itself with cp.async into its own
 // double-buffered stage while it computes the previous chunk, and q stays in registers. Only the q.k partial sums

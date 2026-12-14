@@ -459,13 +459,9 @@ void ExpertPool::publish() {
         }
 #elif defined(__linux__)
         if (fast_wake_) {
-            // Under NUMA split (numa_n_ > 0), workers only drain their own slice; a partial futex wake
-            // could wake threads exclusively from one slice and starve the other. Always wake all on
-            // stop, per-worker batches, or NUMA-split pools.
-            const int wake_n = (stop_.load(std::memory_order_acquire) || per_worker_ || numa_n_ > 0)
-                                   ? INT_MAX
-                                   : (std::max)(1, (std::min)(njobs_, n_));
-            linux_futex_wake(&epoch_, wake_n);
+            // Cold path (sleepers_ != 0): always wake all sleepers so no worker remains asleep with a stale
+            // epoch across subsequent batch transitions (matching Windows WakeByAddressAll and condvar notify_all).
+            linux_futex_wake(&epoch_, INT_MAX);
             return;
         }
 #endif
@@ -710,7 +706,7 @@ void ExpertPool::wait_parked(const char* what) {
     } pf_end{this};
     uint32_t spins = 0;
     std::chrono::steady_clock::time_point t0{};
-    const bool adaptive_spin = zen5_adaptive_spin_on();
+    bool adaptive_spin = false;
     int first_busy = 0;
     for (;;) {
         if (fast_park_) {
@@ -718,9 +714,10 @@ void ExpertPool::wait_parked(const char* what) {
                 // Spin on this straggler's cache line without touching already-parked workers' lines.
             } else {
                 int next_busy = -1;
-                // Workers monotonically transition parked 0 -> 1 during wait_parked (only the host bumps epoch_),
-                // so 0..first_busy are already parked; resume scanning from first_busy + 1.
-                for (int i = first_busy + 1; i < n_; ++i) {
+                // A worker that woke late from the current epoch can transition parked 1 -> 0 while we spin on
+                // another straggler, so sweep all n_ workers (wrapping past first_busy) before declaring all parked.
+                for (int k = 0; k < n_; ++k) {
+                    const int i = (first_busy + 1 + k) % n_;
                     if (wstate_[(size_t) i].parked.load(std::memory_order_acquire) == 0) {
                         next_busy = i;
                         break;
@@ -733,6 +730,7 @@ void ExpertPool::wait_parked(const char* what) {
             break;
         }
         strata_cpu_pause();
+        if (spins == 256u) adaptive_spin = zen5_adaptive_spin_on();
         if (adaptive_spin && spins >= 256u) {
             strata_cpu_pause();
             strata_cpu_pause();
@@ -758,7 +756,7 @@ void ExpertPool::wait_done(int n) {
     if (diag_pool_on()) hstate_ms_.store(now_ms(), std::memory_order_relaxed);
     uint32_t spins = 0, seen = 0;
     std::chrono::steady_clock::time_point t0{};
-    const bool adaptive_spin = zen5_adaptive_spin_on();
+    bool adaptive_spin = false;
     for (;;) {
         uint32_t d = 0;
         if (numa_phase())   // the slices' counts, each bounded by its tasks: the sum is n only when every slice is done
@@ -767,6 +765,7 @@ void ExpertPool::wait_done(int n) {
             d = done_.load(std::memory_order_acquire);
         if (d >= (uint32_t) n) return;                                // `>=`: never a wait that an overshoot outlives
         strata_cpu_pause();
+        if (spins == 256u) adaptive_spin = zen5_adaptive_spin_on();
         if (adaptive_spin && spins >= 256u) {
             strata_cpu_pause();
             strata_cpu_pause();

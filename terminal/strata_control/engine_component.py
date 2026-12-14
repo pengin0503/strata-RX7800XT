@@ -578,7 +578,7 @@ def save_backend(value, environ=None) -> Path | None:
     else:
         data.pop(SAVED_KEY, None)
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(data, indent=1)
+    payload = json.dumps(data, indent=1, allow_nan=False)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -907,7 +907,7 @@ def _windows_display_adapters_registry() -> list[dict]:
                 memory = int.from_bytes(memory[:8], "little")
             found.append({"vendor": match.group(1).lower(), "device": int(match.group(2), 16),
                           "name": str(values.get("DriverDesc") or ""),
-                          "vram_gb": (int(memory) / 2 ** 30) if isinstance(memory, int) and memory > 0 else 0.0})
+                          "vram_gb": (int(memory) / 2 ** 30) if isinstance(memory, int) and not isinstance(memory, bool) and memory > 0 else 0.0})
     return found
 
 

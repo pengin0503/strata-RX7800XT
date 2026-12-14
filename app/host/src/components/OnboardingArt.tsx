@@ -57,7 +57,7 @@ function DownloadCounter({ value, label, plain, note }: {
     useEffect(() => {
         const from = previous.current;
         previous.current = finiteValue;
-        if (finiteValue === undefined || from === undefined || prefersReducedMotion()) {
+        if (finiteValue === undefined || from === undefined || prefersReducedMotion() || (typeof document !== 'undefined' && document.hidden)) {
             setShown(finiteValue);
             return;
         }
@@ -98,7 +98,9 @@ export function OnboardingTour({ page, onChange }: {
         setPhase(reduced ? 2 : 0);
         if (reduced)
             return;
-        const timer = setInterval(() => setPhase(value => (value + 1) % 3), 2600);
+        const timer = setInterval(() => {
+            if (typeof document === 'undefined' || !document.hidden) setPhase(value => (value + 1) % 3);
+        }, 2600);
         return () => clearInterval(timer);
     }, [safePage, replay]);
     const item = tour[safePage];

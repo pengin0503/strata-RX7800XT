@@ -64,7 +64,11 @@ pub fn logs_dir() -> PathBuf {
 
 /// "20261018-014503" in UTC, from the system clock (no time crate).
 pub fn stamp(now: SystemTime) -> String {
-    let secs = now.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
+    const MAX_STAMP_SECS: u64 = 253_402_300_799; // 9999-12-31T23:59:59Z
+    let secs = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs().min(MAX_STAMP_SECS))
+        .unwrap_or(0) as i64;
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // civil-from-days (Howard Hinnant), proleptic Gregorian
     let z = days + 719_468;
@@ -346,10 +350,33 @@ fn newest(dir: &Path, prefix: &str, crash: bool) -> Vec<PathBuf> {
     sorted_log_names(dir, prefix, crash).into_iter().rev().map(|n| dir.join(n)).collect()
 }
 
+const MAX_LOG_COLLECT_BYTES: u64 = 512 * 1024;
+
+fn read_bounded_lossy(path: &Path, max_bytes: u64) -> String {
+    let Ok(file) = std::fs::File::open(path) else { return String::new() };
+    let mut buf = Vec::new();
+    let _ = file.take(max_bytes).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 fn tail_lines(path: &Path, n: usize) -> String {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
+    use std::io::{Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else { return String::new() };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(MAX_LOG_COLLECT_BYTES);
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    let _ = file.take(MAX_LOG_COLLECT_BYTES).read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
     let lines: Vec<&str> = text.lines().collect();
-    lines[lines.len().saturating_sub(n)..].join("\n")
+    let slice = if start > 0 && !lines.is_empty() {
+        &lines[1..]
+    } else {
+        &lines[..]
+    };
+    slice[slice.len().saturating_sub(n)..].join("\n")
 }
 
 /// `--save-logs`: one text file with what we need to look at a crash. Returns its path.
@@ -368,7 +395,7 @@ pub fn save_logs(out_dir: &Path) -> std::io::Result<PathBuf> {
     let crashes = newest(&dir, "desktop-crash-", true);
     let _ = writeln!(t, "\n\n##### Window crash logs ({} found, newest first, at most 3 shown)", crashes.len());
     for p in crashes.iter().take(3) {
-        let _ = writeln!(t, "\n----- {}\n{}", p.display(), std::fs::read_to_string(p).unwrap_or_default());
+        let _ = writeln!(t, "\n----- {}\n{}", p.display(), read_bounded_lossy(p, MAX_LOG_COLLECT_BYTES));
     }
     let runs = newest(&dir, "desktop-", false);
     let _ = writeln!(t, "\n\n##### Shell logs ({} found, last 300 lines of the newest 2)", runs.len());

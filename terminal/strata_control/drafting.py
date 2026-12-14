@@ -764,7 +764,7 @@ def converted_ok(data_dir: str | Path | None, *, size: int | None = None, sha256
         if sha256_of(path) != want_sha:
             return False
         try:
-            payload = json.dumps({"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": want_sha})
+            payload = json.dumps({"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": want_sha}, allow_nan=False)
             fd, tmp_name = tempfile.mkstemp(prefix=f".{marker.name}.", suffix=".tmp", dir=str(marker.parent))
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -1401,7 +1401,7 @@ def os_language_signals(env: Any = None, system: str | None = None) -> dict[str,
         ui += [x for x in str(env.get("LANGUAGE", "")).split(":") if x]
         ui += [str(env.get(k, "")) for k in ("LC_ALL", "LC_MESSAGES", "LANG") if env.get(k)]
         region += [str(env.get(k, "")) for k in ("LC_CTYPE", "LC_TIME", "LC_NUMERIC", "LC_MONETARY") if env.get(k)]
-    except Exception:                        # noqa: BLE001
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
         pass
     if system == "Windows":
         ui_w, region_w, kb_w = _windows_languages()
@@ -1414,7 +1414,7 @@ def os_language_signals(env: Any = None, system: str | None = None) -> dict[str,
             ui = [str(x) for x in prefs.get("AppleLanguages") or []] + ui
             if prefs.get("AppleLocale"):
                 region = [str(prefs["AppleLocale"])] + region
-        except Exception:                    # noqa: BLE001
+        except (OSError, plistlib.InvalidFileException, ValueError, TypeError, KeyError):
             pass
     return {"ui": ui, "region": region, "keyboards": keyboards}
 
@@ -1447,18 +1447,18 @@ def _windows_languages() -> tuple[list[str], list[str], list[str]]:
             raw = ctypes.create_unicode_buffer(size.value)
             if k32.GetUserPreferredUILanguages(0x8, ctypes.byref(count), raw, ctypes.byref(size)):
                 ui = [x for x in ctypes.wstring_at(ctypes.addressof(raw), size.value).split("\x00") if x]
-    except Exception:                        # noqa: BLE001
+    except (OSError, AttributeError, ValueError, TypeError):
         pass
     if not ui:
         try:
             ui = [x for x in (locale_name(k32.GetUserDefaultUILanguage()),) if x]
-        except Exception:                    # noqa: BLE001
+        except (OSError, AttributeError, ValueError, TypeError):
             pass
     try:
         buf = ctypes.create_unicode_buffer(85)
         if k32.GetUserDefaultLocaleName(buf, 85) > 0 and buf.value:
             region = [buf.value]
-    except Exception:                        # noqa: BLE001
+    except (OSError, AttributeError, ValueError, TypeError):
         pass
     try:
         u32 = ctypes.windll.user32
@@ -1468,7 +1468,7 @@ def _windows_languages() -> tuple[list[str], list[str], list[str]]:
             layouts = (ctypes.c_void_p * n)()
             got = u32.GetKeyboardLayoutList(n, layouts)
             keyboards = [x for x in (locale_name(int(layouts[i] or 0) & 0xFFFF) for i in range(max(0, got))) if x]
-    except Exception:                        # noqa: BLE001
+    except (OSError, AttributeError, ValueError, TypeError):
         pass
     return ui, region, keyboards
 

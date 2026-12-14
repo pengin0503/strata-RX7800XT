@@ -24,7 +24,7 @@ static_assert(N % H_TILE == 0 && N % 512 == 0, "a staged tile never straddles tw
 static_assert(H_TILE % 256 == 0, "a staged tile holds whole rounds of 32 chunks: the plain read's lane order");
 
 __global__ void __launch_bounds__(THREADS, 4) gr_norm_split_kernel(GrMulti m) {
-    __shared__ float part[WARPS];
+    __shared__ __align__(16) float part[WARPS];
     __shared__ float s_rs;
     const FusedGrArgs& a = m.a[blockIdx.x];
     const int c = blockIdx.y;
@@ -72,7 +72,7 @@ __global__ void __launch_bounds__(THREADS, 4) gr_norm_split_kernel(GrMulti m) {
 // bitwise the same; what goes is the loop's one-iteration-at-a-time loads and the second pass that read xn back from
 // global memory (a write, a barrier, a read: two memory latencies).
 __global__ void __launch_bounds__(THREADS, 4) gr_norm_split_fast_kernel(GrMulti m) {
-    __shared__ float part[WARPS];
+    __shared__ __align__(16) float part[WARPS];
     __shared__ float s_rs;
     const FusedGrArgs& a = m.a[blockIdx.x];
     const int c = blockIdx.y;
@@ -526,7 +526,7 @@ __global__ void __launch_bounds__(32 * V70_UC * T) gr_up_ts_kernel(GrMulti m) {
         constexpr int UC = V70_UC, NT = 32 * UC * T;
         static_assert(UC == 2, "V70_UC bit-shift geometry");
         __shared__ __align__(16) float lo[T][LR];
-        __shared__ float g[T][HC][UC];
+        __shared__ __align__(16) float g[T][HC][UC];
         const int t = threadIdx.x, j = t & 7, grp = t >> 3;
         const int k = grp % T, r = grp / T, c = r >> 1, dd = r & 1, d0 = blockIdx.x * UC, i = c * N + d0 + dd;
         const FusedGrArgs& a = m.a[k];
@@ -775,8 +775,8 @@ std::atomic<int> g_variant[64];
 constexpr int NQ = D / (THREADS * 4);   // 10 float4 per thread
 static_assert(D % (THREADS * 4) == 0, "whole float4 per thread");
 __global__ void __launch_bounds__(THREADS, 2) gr_norm_fast_kernel(GrMulti m) {
-    __shared__ float part[WARPS][HC];
-    __shared__ float s_rs[HC];
+    __shared__ __align__(16) float part[WARPS][HC];
+    __shared__ __align__(16) float s_rs[HC];
     const FusedGrArgs& a = m.a[blockIdx.x];
     float* xn = m.xn + (size_t) blockIdx.x * D;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -847,7 +847,7 @@ __device__ __forceinline__ float xor8(float v) {
 }
 __global__ void __launch_bounds__(THREADS, 2) gr_up_fast_kernel(GrMulti m) {
     __shared__ __align__(16) float lo[kFusedGrMaxT][LR];
-    __shared__ float g[kFusedGrMaxT][HC][UPM_COLS + 1];
+    __shared__ __align__(16) float g[kFusedGrMaxT][HC][UPM_COLS + 1];
     const int t = threadIdx.x, j = t & 7, grp = t >> 3;
     const int T = m.T;
     const int d0 = blockIdx.x * UPM_COLS;

@@ -177,7 +177,7 @@ def ram_bytes() -> int | None:
     try:
         import psutil
         return int(psutil.virtual_memory().total)
-    except Exception:                                   # noqa: BLE001
+    except (ImportError, OSError, AttributeError):
         pass
     try:
         for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace").splitlines():

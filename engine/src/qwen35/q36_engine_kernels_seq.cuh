@@ -158,9 +158,12 @@ __global__ void __launch_bounds__(kThreads, 4) k_put_rows(float* __restrict__ x,
 /// The prompt's routed entries sorted by expert for MMQ: bounds[x] .. bounds[x + 1] are expert x's rows; sorted row r
 /// holds entry dst[r] (= t * K + k, the row of the per-slot outputs) of token src[r].  The order inside an expert is the
 /// atomics' (no output depends on it: every row's products are its own).  cnt / cur: n_expert ints of scratch.
-__global__ void __launch_bounds__(kThreads, 4) k_route_count(const int32_t* ids, int n_ent, int32_t* cnt) {
+__global__ void __launch_bounds__(kThreads, 4) k_route_count(const int32_t* ids, int n_ent, int n_expert, int32_t* cnt) {
     const int e = blockIdx.x * blockDim.x + threadIdx.x;
-    if (e < n_ent) atomicAdd(&cnt[ids[e]], 1);
+    if (e < n_ent) {
+        const int ex = ids[e];
+        if (ex >= 0 && ex < n_expert) atomicAdd(&cnt[ex], 1);
+    }
 }
 __global__ void __launch_bounds__(32, 1) k_route_scan(const int32_t* cnt, int n_expert, int32_t* bounds, int32_t* cur, int32_t* max_rows) {
     if (threadIdx.x != 0) return;
@@ -174,11 +177,13 @@ __global__ void __launch_bounds__(32, 1) k_route_scan(const int32_t* cnt, int n_
     bounds[n_expert] = pos;
     *max_rows = mx;
 }
-__global__ void __launch_bounds__(kThreads, 4) k_route_scatter(const int32_t* ids, int n_ent, int K_, int32_t* cur, int32_t* dst, int32_t* src,
+__global__ void __launch_bounds__(kThreads, 4) k_route_scatter(const int32_t* ids, int n_ent, int n_expert, int K_, int32_t* cur, int32_t* dst, int32_t* src,
                                 int32_t* inv) {
     const int e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= n_ent || K_ <= 0) return;
-    const int r = atomicAdd(&cur[ids[e]], 1);
+    const int ex = ids[e];
+    if (ex < 0 || ex >= n_expert) return;
+    const int r = atomicAdd(&cur[ex], 1);
     dst[r] = e;
     src[r] = e / K_;
     inv[e] = r;   // entry e's sorted row: where its down product lands

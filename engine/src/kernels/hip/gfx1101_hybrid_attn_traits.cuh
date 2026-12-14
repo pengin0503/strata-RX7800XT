@@ -311,7 +311,7 @@ STRATA_HYB_D int32_t wave32_dpp_xor_i32(int32_t v) noexcept {
         return static_cast<int32_t>(
             __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false));
     } else {
-        return __builtin_amdgcn_mov_dpp(v, 0x160 | Off, 0xF, 0xF, false);
+        return __builtin_amdgcn_update_dpp(v, v, 0x160 | Off, 0xF, 0xF, false);
     }
 #else
     return __shfl_xor(v, Off, kWaveSize);
@@ -357,16 +357,19 @@ template <int Width = kWaveSize>
 STRATA_HYB_D float wave_inclusive_prefix_sum_f32(float v, int lane) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__)
     if constexpr (Width >= 2) {
-        v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int32_t, v), 0x111, 0xF, 0xF, true));
+        const float t = __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int32_t, v), 0x111, 0xF, 0xF, true));
+        if constexpr (Width < 16) { if ((lane & (Width - 1)) >= 1) v += t; } else { v += t; }
     }
     if constexpr (Width >= 4) {
-        v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int32_t, v), 0x112, 0xF, 0xF, true));
+        const float t = __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int32_t, v), 0x112, 0xF, 0xF, true));
+        if constexpr (Width < 16) { if ((lane & (Width - 1)) >= 2) v += t; } else { v += t; }
     }
     if constexpr (Width >= 8) {
-        v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int32_t, v), 0x114, 0xF, 0xF, true));
+        const float t = __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int32_t, v), 0x114, 0xF, 0xF, true));
+        if constexpr (Width < 16) { if ((lane & (Width - 1)) >= 4) v += t; } else { v += t; }
     }
     if constexpr (Width >= 16) {
-        v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int32_t, v), 0x118, 0xF, 0xF, true));
+        v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int32_t, v), 0x118, 0xF, 0xF, true));
     }
     if constexpr (Width > 16) {
         const int32_t vb = __builtin_bit_cast(int32_t, v);

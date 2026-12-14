@@ -141,8 +141,16 @@ struct TokenGraphMetaStore {
         lock.clear(std::memory_order_release);
     }
 
+    struct Guard {
+        TokenGraphMetaStore& s;
+        explicit Guard(TokenGraphMetaStore& store) noexcept : s(store) { s.acquire(); }
+        ~Guard() { s.release(); }
+        Guard(const Guard&) = delete;
+        Guard& operator=(const Guard&) = delete;
+    };
+
     void record(const TokenGraph* tg, uint64_t sig, const void* parts_dev, const TokenHits* hits) {
-        acquire();
+        Guard g(*this);
         const uint64_t hsig = token_graph_hits_signature(hits);
         const cudaGraphExec_t ex = tg ? tg->exec : nullptr;
         for (auto& e : entries) {
@@ -151,12 +159,10 @@ struct TokenGraphMetaStore {
                 e.state_sig = sig;
                 e.parts_dev = parts_dev;
                 e.hits_sig = hsig;
-                release();
                 return;
             }
         }
         entries.push_back(TokenGraphMetaEntry{tg, ex, sig, parts_dev, hsig});
-        release();
     }
 
     bool matches_capture(const TokenGraph* tg, uint64_t sig, const void* parts_dev, const TokenHits* hits) {
@@ -478,6 +484,7 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
     cudaStreamDestroy(cs);
     if (!ok) { if (graph) cudaGraphDestroy(graph); return false; }
     if (ce != cudaSuccess) {
+        if (graph) cudaGraphDestroy(graph);
         err = std::string("session_capture_token: end capture: ") + cudaGetErrorString(ce);
         return false;
     }

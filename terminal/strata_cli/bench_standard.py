@@ -1089,7 +1089,7 @@ def run(target: Target, out: Path | None, *, out_root: Path | None = None, optio
                        "status_reasons": reasons_nonconforming or (
                            [collector.abort] if collector.abort else []),
                        "started_engine": started_engine,
-                       "server_requests_before_run": prior if isinstance(prior, int) else None,
+                       "server_requests_before_run": prior if isinstance(prior, int) and not isinstance(prior, bool) else None,
                        "other_engine_options": other_options,
                        "request_checks": {rid: v for rid, v in extras.items()},
                        "optional_stage_skipped": skipped_optional,
@@ -1140,7 +1140,7 @@ def validate(doc: dict) -> list[str]:
         need(field in doc["hardware"], f"hardware.{field} missing")
     for gpu in doc["hardware"].get("gpus") or []:
         need(gpu.get("memory_kind") in ("dedicated", "shared"), "gpu memory_kind")
-        need(isinstance(gpu.get("device_index"), int), "gpu device_index")
+        need(isinstance(gpu.get("device_index"), int) and not isinstance(gpu.get("device_index"), bool), "gpu device_index")
     for field in ("os", "drivers", "runtime", "strata_commit", "engine_version", "build_kind", "runner_commit", "build_options"):
         need(field in doc["software"], f"software.{field} missing")
     need(doc["software"].get("build_kind") in ("release", "source"), "software.build_kind")

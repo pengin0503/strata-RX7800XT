@@ -140,6 +140,7 @@ public:
         const int64_t clamped_lo = (std::max<int64_t>)(0, lo);
         const int64_t clamped_hi = (std::min<int64_t>)(hi, chunks());
         std::vector<int64_t> fresh;
+        if (clamped_hi > clamped_lo) fresh.reserve(static_cast<size_t>(clamped_hi - clamped_lo));
         for (int64_t c = clamped_lo; c < clamped_hi; ++c) {
             if (!mapped(c)) fresh.push_back(c);
         }
@@ -649,6 +650,8 @@ public:
         // Collect candidates for promotion (cold pinned or high-EMA) and demotion (hot unpinned).
         std::vector<uint32_t> promo_cands;
         std::vector<uint32_t> demo_cands;
+        promo_cands.reserve(pages_.size());
+        demo_cands.reserve(pages_.size());
         uint32_t cur_hot = 0;
         for (const auto& st : pages_) {
             if (st.is_hot) {

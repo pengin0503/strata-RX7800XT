@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import ctypes
-import os
 import re
 import struct
 import subprocess
@@ -68,10 +67,24 @@ SMC_GPU_KEYS = {
 SMC_GPU_TIER_KEYS = {("M4", ""): ("Tg0G", "Tg0H"), ("M4", "Pro"): ("Tg1U", "Tg1k"), ("M4", "Max"): ("Tg1U", "Tg1k")}
 
 
+_APPLE_CHIP_RE = re.compile(r"\bApple (M\d+|A\d+ Pro)(?: (Pro|Max|Ultra))?\b")
+_MODEL_NAME_RE = re.compile(r'"model" = "([^"]+)"')
+_IOREG_BLOCK_RE = re.compile(r"^\s*\+-o ", re.M)
+_IOREG_NUM_RES: dict[str, re.Pattern] = {}
+
+
+def _ioreg_num_re(key: str) -> re.Pattern:
+    pat = _IOREG_NUM_RES.get(key)
+    if pat is None:
+        pat = re.compile(r'"%s"=([0-9.]+)' % re.escape(key))
+        _IOREG_NUM_RES[key] = pat
+    return pat
+
+
 def smc_gpu_keys(brand):
     """The SMC keys of the GPU's die sensors for this CPU brand string ("Apple M4 Pro"), or None for a chip the table
     does not have (Intel, or an Apple chip newer than Stats' table)."""
-    m = re.search(r"\bApple (M\d+|A\d+ Pro)(?: (Pro|Max|Ultra))?\b", brand or "")
+    m = _APPLE_CHIP_RE.search(brand or "")
     keys = SMC_GPU_KEYS.get(m.group(1)) if m else None
     if not keys:
         return None
@@ -369,7 +382,7 @@ class _Metal:
         self._name = None
         b = blocks[index] if 0 <= index < len(blocks) else None
         if b:
-            m = re.search(r'"model" = "([^"]+)"', b)
+            m = _MODEL_NAME_RE.search(b)
             self._name = m.group(1) if m else None
 
     _recent: list = []                      # (M2) [monotonic time, text]: one registry read serves the questions of the same moment
@@ -400,7 +413,7 @@ class _Metal:
             out = (self._run() if text is None else text) or ""
         except OSError:                     # ioreg missing, or a caller's runner that raises
             return []
-        return [b for b in re.split(r"^\s*\+-o ", out, flags=re.M) if '"PerformanceStatistics"' in b]
+        return [b for b in _IOREG_BLOCK_RE.split(out) if '"PerformanceStatistics"' in b]
 
     def _block(self):
         b = self._blocks()
@@ -418,7 +431,7 @@ class _Metal:
             return {}
 
         def num(key):
-            m = re.search(r'"%s"=([0-9.]+)' % re.escape(key), b)
+            m = _ioreg_num_re(key).search(b)
             return float(m.group(1)) if m else None
 
         out = {}

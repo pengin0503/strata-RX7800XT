@@ -669,13 +669,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             strata::dispatch::note("init: all-resident graph declined: STRATA_VERIFY_ALL_RESIDENT=0");
     }
     // E-6: device-side planning / hit-group planning (read dynamically so tests can toggle env vars)
+    const char* dh_env = std::getenv("STRATA_VERIFY_DEVICE_HITS");
+    const bool dh_env_on = device_hits_env_on(dh_env);
     {
         const char* v = std::getenv("STRATA_VERIFY_DEVICE_PLAN");
-        if (v == nullptr) v = std::getenv("STRATA_VERIFY_DEVICE_HITS");
+        if (v == nullptr) v = dh_env;
         device_plan_ = !all_resident_ && !always_publish_ && (v != nullptr && std::atoi(v) != 0);
         device_hits_ = !all_resident_ && !always_publish_ && hits.d_res != nullptr && hits.cache_base != nullptr &&
-                       (device_hits_env_on(std::getenv("STRATA_VERIFY_DEVICE_HITS")) ||
-                        strata::core::is_zero_copy_moe_mailbox_enabled());
+                       (dh_env_on || strata::core::is_zero_copy_moe_mailbox_enabled());
         if (device_hits_) device_plan_ = false;
     }
     bool mall_trace = false;
@@ -683,7 +684,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // A cold-only request must not silently fall back to the old unconditional arm.
     swift_mall_ = false;
     if (strata::kernels::swift_mall::enabled(std::getenv("STRATA_L2_PF"), std::getenv("STRATA_SWIFT_MALL_COLD")) &&
-        device_hits_ && device_hits_env_on(std::getenv("STRATA_VERIFY_DEVICE_HITS")) &&
+        device_hits_ && dh_env_on &&
         lb_ == 0 && le_ == g.n_layers &&
         SwiftMidTopK::geometry(g.n_layers, g.n_expert, ss.k, g.n_embd, g.n_ff) &&
         !ColdDynamicTopKConfig::from_env().enabled && tail_skip_rank() == 0 &&
@@ -697,7 +698,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 #endif
     const bool need_hcount   = (hflag_out_d_ != nullptr && hcount_d_ == nullptr);
     const bool need_qcnt     = (g_qfuse() || g_qfuse_hc());
-    const bool need_skip     = (all_resident_ || device_plan_ || device_hits_) && device_plan_;
+    const bool need_skip     = device_plan_;
     const bool need_slot_off = (all_resident_ || device_plan_ || device_hits_) && hits.slot_off != nullptr && hits.n_slots > 0;
 
     // ---- the device arena: the same sequence counted, then carved (coalescing all small scratch cudaMallocs)

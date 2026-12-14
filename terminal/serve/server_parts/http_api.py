@@ -63,6 +63,14 @@ class Server(ThreadingHTTPServer):
         socketserver.TCPServer.server_bind(self)
         self.server_name, self.server_port = self.server_address[:2]
 
+    def get_request(self):
+        conn, addr = super().get_request()
+        try:
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except (OSError, AttributeError):
+            pass
+        return conn, addr
+
     def handle_error(self, request, client_address):
         if not isinstance(sys.exc_info()[1], ConnectionError):   # a client that hangs up needs no stack trace
             super().handle_error(request, client_address)
@@ -325,7 +333,8 @@ def origins_of(value, key: str, wildcard: bool) -> list[str]:
             out.append(x)
             continue
         scheme, sep, rest = x.partition("://")
-        if scheme not in ("http", "https") or not sep or not rest or "/" in rest or "*" in rest:
+        if (scheme not in ("http", "https") or not sep or not rest or "/" in rest or "*" in rest
+                or any(c in x for c in ("\r", "\n", "\0"))):
             raise SystemExit(f"[strata] {key}: {x!r} is not an origin like https://chat.example.com"
                              + ("" if wildcard else " (no wildcards here)"))
         out.append(x)
@@ -1074,16 +1083,22 @@ def _maybe_auto_route_request(engine, req: dict) -> dict | None:
     )
 
 
+_COMPACT_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
 def _send_lora_json(handler, code: int, obj: dict) -> None:
     if hasattr(handler, "_json") and callable(handler._json):
         handler._json(code, obj)
         return
-    body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    body = _COMPACT_JSON_ENCODER.encode(obj).encode("utf-8")
     handler.send_response(code)
     handler.send_header("Content-Type", "application/json")
     handler.send_header("Content-Length", str(len(body)))
     handler.end_headers()
-    handler.wfile.write(body)
+    try:
+        handler.wfile.write(body)
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        pass
 
 
 def _read_lora_json_body(handler) -> tuple[dict | None, tuple[int, dict] | None]:
@@ -1106,7 +1121,10 @@ def _read_lora_json_body(handler) -> tuple[dict | None, tuple[int, dict] | None]
     if not raw:
         return None, _error_response(400, "empty JSON body")
     try:
-        parsed = json.loads(raw.decode("utf-8"))
+        parsed = json.loads(
+            raw.decode("utf-8"),
+            parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"invalid JSON constant {c!r}")),
+        )
     except (UnicodeDecodeError, ValueError) as exc:
         return None, _error_response(400, f"invalid JSON: {exc}")
     return parsed, None

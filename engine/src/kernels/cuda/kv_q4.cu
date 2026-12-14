@@ -8,7 +8,6 @@
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/octave_kv_gfx1101.hpp"
 
-#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include "strata/core/hip_wave32_primitives.cuh"
 #include <cmath>
@@ -79,15 +78,6 @@ __device__ __forceinline__ void kvq4_absmax_step(float& amax, float& mval) {
         amax = a;
         mval = v;
     }
-}
-
-__device__ __forceinline__ float kvq4_warp_sum_f32(float v) {
-    v += kvq4_shfl_xor_f32<16>(v);
-    v += kvq4_shfl_xor_f32<8>(v);
-    v += kvq4_shfl_xor_f32<4>(v);
-    v += kvq4_shfl_xor_f32<2>(v);
-    v += kvq4_shfl_xor_f32<1>(v);
-    return v;
 }
 
 // FP16 representable finite bounds for Q4_0 block scale `d`:
@@ -196,7 +186,7 @@ bool kv_v_tq4_enabled() {
 // with norm-preserving scale (x . x_hat == ||x||_2^2) stored as fp16(eff_scale * kLutOne) in block_q4_0.
 __device__ __forceinline__ uint16_t q4_tq4_group(float x, uint8_t& byte) {
     const float xf = sanitize_finite(x);
-    const float s2 = kvq4_warp_sum_f32(xf * xf);
+    const float s2 = strata::core::wave32_reduce_sum_f32(xf * xf);
 
     uint8_t qc = 8u;
     float stored_scale = 0.0f;
@@ -205,7 +195,7 @@ __device__ __forceinline__ uint16_t q4_tq4_group(float x, uint8_t& byte) {
         const float y = xf * (octave_gfx1101::kLutMult4 / rms);
         qc = octave_gfx1101::quantize_lut4_code(y);
         const float q_val = (float) octave_gfx1101::lut4_val(qc);
-        const float dot_num = kvq4_warp_sum_f32(xf * q_val);
+        const float dot_num = strata::core::wave32_reduce_sum_f32(xf * q_val);
         if (dot_num > 0.0f && isfinite(dot_num)) {
             const float raw_scale = (s2 / dot_num) * octave_gfx1101::kLutOne;
             constexpr float kTq4ScaleFp16MaxFinite = 33264.0f;  // 126 * (33264 / 64) == 65488.5 <= 65504 (max finite fp16 on dequant)
@@ -371,6 +361,11 @@ void kv_append_q4_steps(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table,
     need_256(s, "kv_append_q4");
     const bool v_only = (v_q4 != nullptr && v_q4 == k_q4 && vcur == kcur);
     const int planes = (v_q4 == nullptr || v_only) ? 1 : 2;
+    if ((int64_t) n_steps * planes > 65535) {
+        std::fprintf(stderr, "kv_append_q4: n_steps * planes (%lld) exceeds 65535 grid.z limit\n",
+                     (long long) ((int64_t) n_steps * planes));
+        std::exit(1);
+    }
     const bool use_tq4 = v_only && kv_v_tq4_enabled();
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0), (unsigned) (n_steps * planes));
     kv_append_q4_kernel<<<grid, 32, 0, (cudaStream_t) stream>>>(
@@ -405,6 +400,11 @@ void kv_gather_q4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* 
                        const int32_t* step, int64_t max_ids, const QsaShapes& s, uint16_t* k_scratch,
                        uint16_t* v_scratch, void* stream) {
     if (max_ids <= 0) return;
+    need_256(s, "kv_gather_q4");
+    if (!k_q4 || !page_table || !ids || !step || !k_scratch) {
+        std::fprintf(stderr, "kv_gather_q4: null pointer\n");
+        std::exit(1);
+    }
     const int blocks_per_head = (int) (s.head_dim / QK4_0);
     const int64_t total_blocks = max_ids * s.n_head_kv * blocks_per_head;
     const int rows_per_block = 4;

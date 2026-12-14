@@ -3,6 +3,8 @@
 // STRATA_VERIFY_ASYNC_LAUNCH=1 launches from a helper thread; STRATA_LAUNCH_PROBE=1 logs launch timing.
 #define STRATA_VERIFY_HGL 1
 #include "strata/core/batch_rows.hpp"
+#include "strata/core/pending_cuda_error.hpp"
+#include "strata/core/mtp_expert_prefetch.hpp"
 #include "strata/kernels/swift_mall_cold.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -92,6 +94,7 @@
 #include <optional>
 #include <thread>
 #include <vector>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -166,12 +169,20 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             prev[1] = tokens[t];
             ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
         }
+        if (strata::core::is_mtp_expert_prefetch_enabled()) {
+            static std::atomic<bool> logged_mtp_pf{false};
+            if (!logged_mtp_pf.exchange(true, std::memory_order_relaxed)) {
+                std::fprintf(stderr, "strata: STRATA_MTP_EXPERT_PREFETCH=1 active (traffic_cap=%zu B)\n",
+                             strata::core::mtp_prefetch_traffic_cap_bytes_from_env());
+            }
+        }
     }
     std::optional<HostGraphLaunch> launch_o;   // (not set when the previous stage launched this window already)
     const bool test_stall = g_test_stall > 0 && windows + 1 == g_test_stall;   // #267 test hook (off: false)
     bool flag_raised = false;   // the PLE flag went up before the launch (early_ple_flag_mode)
     bool& graph_launched = ar_off_ ? launched_nr_[sel_long_][T] : launched_[sel_long_][T];
-    if (!pre && ar_on() && !test_stall && (early_ple_flag_mode() == 1 || (early_ple_flag_mode() == 2 && !graph_launched))) {
+    const int ple_flag_mode = (!pre && ar_on() && !test_stall) ? early_ple_flag_mode() : 0;
+    if (ple_flag_mode == 1 || (ple_flag_mode == 2 && !graph_launched)) {
         if (do_ple) {
             const Clock::time_point tp = Clock::now();
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
@@ -306,6 +317,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     } else {
     const auto verify_timeout = verify_timeout_s();
     const bool strict_fence = verify_strict_fence();
+    refresh_p2p_scatter_env();
     // G == 1 (all standard decode windows T <= 8): plan pointers and env state are invariant across layers.
     if (G == 1) set_plan_slot(0);
     for (int64_t k = 0; k < steps; ++k) {
@@ -590,10 +602,17 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             if (le == cudaSuccess) {
                 const int32_t hdr[4] = {0x53474F4C /*"LOGS"*/, T, (int32_t) n_vocab_, lrec++};
                 const int64_t hpos = pos0;
-                std::fwrite(hdr, sizeof hdr, 1, lf);
-                std::fwrite(&hpos, sizeof hpos, 1, lf);
-                std::fwrite(h.data(), sizeof(float), h.size(), lf);
-                std::fflush(lf);
+                const bool w_ok = std::fwrite(hdr, sizeof hdr, 1, lf) == 1 &&
+                                  std::fwrite(&hpos, sizeof hpos, 1, lf) == 1 &&
+                                  std::fwrite(h.data(), sizeof(float), h.size(), lf) == h.size() &&
+                                  std::fflush(lf) == 0;
+                if (!w_ok) {
+                    static bool w_said = false;
+                    if (!w_said) {
+                        w_said = true;
+                        std::fprintf(stderr, "strata verify: STRATA_LOGITS_DUMP write failed\n");
+                    }
+                }
             } else {
                 static bool said = false;
                 if (!said) {

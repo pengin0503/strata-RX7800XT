@@ -165,7 +165,7 @@ class Checkpoint:
         for f in list(self._fh.values()):
             try:
                 f.close()
-            except Exception:
+            except OSError:
                 pass
         self._fh.clear()
 
@@ -178,7 +178,7 @@ class Checkpoint:
     def __del__(self) -> None:
         try:
             self.close()
-        except Exception:
+        except (OSError, AttributeError):
             pass
 
 

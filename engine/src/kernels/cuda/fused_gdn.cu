@@ -44,10 +44,10 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "fused_gdn requires Wave32 on RX 78
 __device__ __forceinline__ float gdn_wave32_sum(float v) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xf, 0xf, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xf, 0xf, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xf, 0xf, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, true));
 #else
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -66,9 +66,9 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(S * RG, 2) gdn_step_norm_kernel(float* 
                                                                const float* __restrict__ gamma, float eps,
                                                                float* __restrict__ y, int h_k, int h_v) {
     alignas(16) __shared__ float sk[S], sq[S];
-    __shared__ float red_kv[RG][kGdnLdsStride];
-    __shared__ float red_o[RG][kGdnLdsStride];
-    __shared__ float wsum[S * RG / 32];
+    __shared__ __align__(16) float red_kv[RG][kGdnLdsStride];
+    __shared__ __align__(16) float red_o[RG][kGdnLdsStride];
+    __shared__ __align__(16) float wsum[S * RG / 32];
     static_assert(sizeof(sk) + sizeof(sq) + sizeof(red_kv) + sizeof(red_o) + sizeof(wsum) <= kGfx1101MaxLdsBytes,
                   "gdn_step_norm_kernel LDS exceeds gfx1101 64 KB/CU");
     const int head = blockIdx.x;
@@ -128,7 +128,7 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(S * RG, 2) gdn_step_norm_kernel(float* 
 __global__ void STRATA_GDN_LAUNCH_BOUNDS(S, 4) gdn_conv_l2_kernel(float* __restrict__ hist, const float* __restrict__ qkv,
                                                         const float* __restrict__ w, float* __restrict__ h,
                                                         int qk_heads, float eps) {
-    __shared__ float part[S / 32];
+    __shared__ __align__(16) float part[S / 32];
     static_assert(sizeof(part) <= kGfx1101MaxLdsBytes, "gdn_conv_l2_kernel LDS exceeds gfx1101 64 KB/CU");
     const int c = blockIdx.x * S + threadIdx.x;
     const float v0 = hist[c * 3], v1 = hist[c * 3 + 1], v2 = hist[c * 3 + 2], x = qkv[c];
@@ -239,8 +239,8 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(kSplitCols * RG, 2) gdn_step_split2_ker
     const float* __restrict__ v, const float* __restrict__ gate, const float* __restrict__ beta,
     float* __restrict__ y, int h_k, int h_v) {
     alignas(16) __shared__ float sk[S], sq[S];
-    __shared__ float red_kv[RG][kSplitLdsStride];
-    __shared__ float red_o[RG][kSplitLdsStride];
+    __shared__ __align__(16) float red_kv[RG][kSplitLdsStride];
+    __shared__ __align__(16) float red_o[RG][kSplitLdsStride];
     static_assert(sizeof(sk) + sizeof(sq) + sizeof(red_kv) + sizeof(red_o) <= kGfx1101MaxLdsBytes,
                   "gdn_step_split2_kernel LDS exceeds gfx1101 64 KB/CU");
     const int head = blockIdx.x;
@@ -285,7 +285,7 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(kSplitCols * RG, 2) gdn_step_split2_ker
 template <bool SILU>
 __global__ void STRATA_GDN_LAUNCH_BOUNDS(S, 4) gdn_step_out_norm_128_kernel(
     const float* __restrict__ z, const float* __restrict__ gamma, float eps, float* __restrict__ y, int h_v) {
-    __shared__ float wsum[S / 32];
+    __shared__ __align__(16) float wsum[S / 32];
     const int head = blockIdx.x, t = blockIdx.y, col = threadIdx.x;
     const size_t idx = ((size_t) t * h_v + head) * S + col;
     const float oc = y[idx];
@@ -317,9 +317,9 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(kVec2Cols * RG, 2) gdn_step_norm_vec2_k
     const float* __restrict__ z, const float* __restrict__ gamma, float eps,
     float* __restrict__ y, int h_k, int h_v) {
     alignas(16) __shared__ float sk[S], sq[S];
-    __shared__ float red_kv[2][kVec2PlaneStride];
-    __shared__ float red_o[2][kVec2PlaneStride];
-    __shared__ float wsum[S / 32];
+    __shared__ __align__(16) float red_kv[2][kVec2PlaneStride];
+    __shared__ __align__(16) float red_o[2][kVec2PlaneStride];
+    __shared__ __align__(16) float wsum[S / 32];
     static_assert(sizeof(sk) + sizeof(sq) + sizeof(red_kv) + sizeof(red_o) + sizeof(wsum) <= kGfx1101MaxLdsBytes,
                   "gdn_step_norm_vec2_kernel LDS exceeds gfx1101 64 KB/CU");
     const int head = blockIdx.x;
@@ -411,8 +411,8 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(kSplitVec2Cols * RG, 2) gdn_step_split2
     const float* __restrict__ v, const float* __restrict__ gate, const float* __restrict__ beta,
     float* __restrict__ y, int h_k, int h_v) {
     alignas(16) __shared__ float sk[S], sq[S];
-    __shared__ float red_kv[2][RG][kSplitVec2LdsStride];
-    __shared__ float red_o[2][RG][kSplitVec2LdsStride];
+    __shared__ __align__(16) float red_kv[2][RG][kSplitVec2LdsStride];
+    __shared__ __align__(16) float red_o[2][RG][kSplitVec2LdsStride];
     static_assert(sizeof(sk) + sizeof(sq) + sizeof(red_kv) + sizeof(red_o) <= kGfx1101MaxLdsBytes,
                   "gdn_step_split2_vec2_kernel LDS exceeds gfx1101 64 KB/CU");
     const int head = blockIdx.x;
@@ -522,159 +522,5 @@ void fused_gdn_step_norm_silu(float* state, const float* q, const float* k, cons
 
 // ============================================================================================================
 // Wave AA (AA-8): Strictly opt-in STRATA_GDN_VGPR_VERIFY=1 (default OFF, Delta-KLD = 0.0 when unset).
-// RDNA3 Wave32 multi-token (N = 2..8) VGPR-resident GDN recurrence (inspired by exllamav3-rocm & llama.cpp#33868):
-// Keeps each lane's 32-element state slice in VGPRs across all N drafted tokens instead of round-tripping the
-// ~3 MiB/layer state to VRAM per token, with dynamic num_warps tuned for RX 7800 XT's 60 CUs and FP32 gates/decay.
-// ============================================================================================================
-namespace {
-
-constexpr int kRx7800XtCUs = 60;
-
-
-
-// Choose column split factor in {1, 2, 4} (dynamic num_warps in {16, 8, 4} Wave32s/block) so gridDim.x * gridDim.y
-// saturates RX 7800 XT's 60 CUs while keeping each lane's state slice fixed at RPG = 32 VGPRs.
-int gdn_vgpr_choose_split(int h_v) noexcept {
-    if (h_v * 2 < kRx7800XtCUs) return 4;   // h_v <= 29 -> 4 blocks/head, 32 cols/block, 4 Wave32s/block (128 threads)
-    if (h_v < kRx7800XtCUs) return 2;       // h_v 30..59 (e.g. 32/48) -> 2 blocks/head, 64 cols/block, 8 Wave32s/block (256 threads)
-    return 1;                               // h_v >= 60 -> 1 block/head, 128 cols/block, 16 Wave32s/block (512 threads)
-}
-
-template <int COLS, bool WRITE_STATE>
-__global__ void STRATA_GDN_LAUNCH_BOUNDS(COLS * RG, 2) gdn_vgpr_verify_multi_kernel(
-    float* __restrict__ state, const float* __restrict__ q, const float* __restrict__ k,
-    const float* __restrict__ v, const float* __restrict__ gate, const float* __restrict__ beta,
-    float* __restrict__ y, int h_k, int h_v, int n_tok) {
-    constexpr int kLdsStride = COLS + 1;  // odd stride (33, 65, or 129 dwords): gcd(kLdsStride, 32) == 1, 0 LDS bank conflicts
-    static_assert((S % COLS) == 0, "COLS must divide S");
-    static_assert((kLdsStride & 1) == 1, "kLdsStride must be odd for Wave32 bank-conflict-free LDS");
-    alignas(16) __shared__ float sk[2][S], sq[2][S];
-    __shared__ float red_kv[RG][kLdsStride];
-    __shared__ float red_o[RG][kLdsStride];
-    static_assert(sizeof(sk) + sizeof(sq) + sizeof(red_kv) + sizeof(red_o) <= kGfx1101MaxLdsBytes,
-                  "gdn_vgpr_verify_multi_kernel LDS exceeds gfx1101 64 KB/CU");
-
-    const int head = blockIdx.x;
-    const int lc = threadIdx.x;                     // 0..COLS-1
-    const int col = blockIdx.y * COLS + lc;         // 0..S-1
-    const int rg = threadIdx.y;                     // 0..RG-1
-    const int tid = rg * COLS + lc;                 // 0..COLS*RG-1
-    const int qh = STRATA_GDN_QH(head, h_k, h_v);
-
-    // Load this lane's RPG = 32 state elements from VRAM ONCE into VGPRs.
-    float s[RPG];
-    float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
-    const size_t row_stride = (size_t) h_v * S;
-#pragma unroll
-    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
-
-    const size_t qk_tok_stride = (size_t) h_k * S;
-    const size_t v_tok_stride = (size_t) h_v * S;
-    const float inv_sqrt_s = rsqrtf((float) S);
-
-    if (n_tok > 0) {
-        if (tid < (S >> 2)) {
-            const size_t qk_base0 = (size_t) qh * S;
-            reinterpret_cast<float4*>(sk[0])[tid] = __ldg(reinterpret_cast<const float4*>(k + qk_base0) + tid);
-            reinterpret_cast<float4*>(sq[0])[tid] = __ldg(reinterpret_cast<const float4*>(q + qk_base0) + tid);
-        }
-        STRATA_HIP_LDS_BARRIER();
-    }
-
-#pragma unroll 1
-    for (int t = 0; t < n_tok; ++t) {
-        const int cur = t & 1, nxt = cur ^ 1;
-        if (t + 1 < n_tok && tid < (S >> 2)) {
-            const size_t qk_next = (size_t) (t + 1) * qk_tok_stride + (size_t) qh * S;
-            reinterpret_cast<float4*>(sk[nxt])[tid] = __ldg(reinterpret_cast<const float4*>(k + qk_next) + tid);
-            reinterpret_cast<float4*>(sq[nxt])[tid] = __ldg(reinterpret_cast<const float4*>(q + qk_next) + tid);
-        }
-
-        // Mandatory FP32 log-decay and beta for Delta-KLD = 0.0.
-        const size_t gb_off = (size_t) t * h_v + head;
-        const float g_raw = __expf(gate[gb_off]);
-        const float g = isfinite(g_raw) ? g_raw : 0.0f;
-        const float b = beta[gb_off];
-
-        float kv = 0.0f;
-#pragma unroll
-        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[cur][rg * RPG + r], kv);
-        red_kv[rg][lc] = kv;
-        STRATA_HIP_LDS_BARRIER();
-
-        const float kv_col = red_kv[0][lc] + red_kv[1][lc] + red_kv[2][lc] + red_kv[3][lc];
-        const size_t vy_off = (size_t) t * v_tok_stride + (size_t) head * S + col;
-        const float delta = (v[vy_off] - g * kv_col) * b;
-
-        float o = 0.0f;
-#pragma unroll
-        for (int r = 0; r < RPG; ++r) {
-            s[r] = fmaf(g, s[r], sk[cur][rg * RPG + r] * delta);
-            o = fmaf(s[r], sq[cur][rg * RPG + r], o);
-        }
-        red_o[rg][lc] = o;
-        STRATA_HIP_LDS_BARRIER();
-
-        if (rg == 0) {
-            y[vy_off] = (red_o[0][lc] + red_o[1][lc] + red_o[2][lc] + red_o[3][lc]) * inv_sqrt_s;
-        }
-    }
-
-    // Write VGPR-resident state back to VRAM at most ONCE (or 0 times for ReplaySSM output-only verify).
-    if constexpr (WRITE_STATE) {
-#pragma unroll
-        for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
-    }
-}
-
-template <bool WRITE_STATE>
-void launch_vgpr_verify_split(int split, float* state, const float* q, const float* k, const float* v,
-                              const float* gate, const float* beta, float* y, int h_k, int h_v, int n_tok,
-                              cudaStream_t cs) {
-    if (split == 4) {
-        gdn_vgpr_verify_multi_kernel<S / 4, WRITE_STATE><<<dim3((unsigned) h_v, 4u), dim3(S / 4, RG), 0, cs>>>(
-            state, q, k, v, gate, beta, y, h_k, h_v, n_tok);
-    } else if (split == 2) {
-        gdn_vgpr_verify_multi_kernel<S / 2, WRITE_STATE><<<dim3((unsigned) h_v, 2u), dim3(S / 2, RG), 0, cs>>>(
-            state, q, k, v, gate, beta, y, h_k, h_v, n_tok);
-    } else {
-        gdn_vgpr_verify_multi_kernel<S, WRITE_STATE><<<dim3((unsigned) h_v, 1u), dim3(S, RG), 0, cs>>>(
-            state, q, k, v, gate, beta, y, h_k, h_v, n_tok);
-    }
-}
-
-template <bool SILU>
-bool vgpr_verify_multi_impl(float* state, const float* q, const float* k, const float* v, const float* gate,
-                            const float* beta, const float* z, const float* gamma, float eps, float* y,
-                            int h_k, int h_v, int n_tok, bool write_state, void* stream) {
-    if (!env_eq1("STRATA_GDN_VGPR_VERIFY")) return false;
-    if (!state || !q || !k || !v || !gate || !beta || !z || !gamma || !y ||
-        h_k <= 0 || h_v <= 0 || (h_v % h_k) != 0 || n_tok < 2 || n_tok > kGdnReplayMaxSpecN) {
-        return false;
-    }
-    const int split = gdn_vgpr_choose_split(h_v);
-    cudaStream_t cs = (cudaStream_t) stream;
-    if (write_state) launch_vgpr_verify_split<true>(split, state, q, k, v, gate, beta, y, h_k, h_v, n_tok, cs);
-    else launch_vgpr_verify_split<false>(split, state, q, k, v, gate, beta, y, h_k, h_v, n_tok, cs);
-    gdn_step_out_norm_128_kernel<SILU><<<dim3((unsigned) h_v, (unsigned) n_tok), S, 0, cs>>>(z, gamma, eps, y, h_v);
-    check_cuda("fused_gdn_vgpr_verify_multi");
-    return true;
-}
-
-}  // namespace
-
-bool fused_gdn_vgpr_verify_multi(float* state, const float* q, const float* k, const float* v, const float* gate,
-                                 const float* beta, const float* z, const float* gamma, float eps, float* y,
-                                 int h_k, int h_v, int n_tok, bool write_state, void* stream) {
-    return vgpr_verify_multi_impl<false>(state, q, k, v, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, write_state,
-                                         stream);
-}
-
-bool fused_gdn_vgpr_verify_multi_silu(float* state, const float* q, const float* k, const float* v, const float* gate,
-                                      const float* beta, const float* z, const float* gamma, float eps, float* y,
-                                      int h_k, int h_v, int n_tok, bool write_state, void* stream) {
-    return vgpr_verify_multi_impl<true>(state, q, k, v, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, write_state,
-                                        stream);
-}
 
 }  // namespace strata::kernels

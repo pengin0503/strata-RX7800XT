@@ -213,15 +213,10 @@ def _mark(path: Path) -> Path:
 
 def _write_mark(path: Path, sha256: str) -> None:
     mark = _mark(path)
-    tmp = mark.with_name(f".{mark.name}.{os.getpid()}.tmp")
     try:
-        tmp.write_text(f"sha256 {sha256}", encoding="utf-8")
-        atomic.replace(tmp, mark)
+        atomic.write_text(mark, f"sha256 {sha256}")
     except OSError:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        pass
 
 
 def _marked(path: Path, projector: Projector) -> bool:

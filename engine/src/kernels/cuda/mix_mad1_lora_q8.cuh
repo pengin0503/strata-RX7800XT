@@ -115,7 +115,7 @@ mix_moe_lora_down_general_add_f16_kernel(
     int R,
     float scale) {
     __shared__ alignas(16) float s_h[256];
-    __shared__ float s_z[64];
+    __shared__ __align__(16) float s_z[64];
 
     const int slot = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
@@ -296,7 +296,7 @@ __device__ __forceinline__ void mix_lora_batch_gemv_block_device(
     constexpr int kTileK = 256;
     constexpr int kMaxSmemZ = 1024;
     __shared__ alignas(16) float s_x[kTileK];
-    __shared__ float s_z[kMaxSmemZ];
+    __shared__ __align__(16) float s_z[kMaxSmemZ];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int wid = tid >> 5;
@@ -436,46 +436,6 @@ mix_lora_batch_2d_f16_kernel(
         A_ptrs, B_ptrs, ranks, scales, param.n_slots, x_row, y_row, N_out, K_in);
 }
 
-__global__ void __launch_bounds__(256)
-mix_lora_batch_3d_moe_f16_kernel(
-    MixLoraBatchParam param,
-    const float* __restrict__ d_x,
-    const int32_t* __restrict__ d_top_ids,
-    float* __restrict__ d_y,
-    int top_k,
-    int N_out,
-    int K_in,
-    int broadcast_x) {
-    const int eslot = static_cast<int>(blockIdx.y);
-    const int e = d_top_ids[eslot];
-    if (e < 0) return;
-
-    const int x_idx = broadcast_x ? (eslot / top_k) : eslot;
-    const float* x_row = d_x + static_cast<size_t>(x_idx) * K_in;
-    float* y_row = d_y + static_cast<size_t>(eslot) * N_out;
-
-    const uint16_t* A_ptrs[kMixLoraBatchMaxSlots];
-    const uint16_t* B_ptrs[kMixLoraBatchMaxSlots];
-    int ranks[kMixLoraBatchMaxSlots];
-    float scales[kMixLoraBatchMaxSlots];
-    for (int si = 0; si < param.n_slots; ++si) {
-        const StrataMixLoraSlotArg& s = param.slots[si];
-        if (s.eff_scale == 0.0f || !s.A_f16 || !s.B_f16 || s.rank <= 0 || (s.n_exp > 0 && e >= s.n_exp)) {
-            A_ptrs[si] = nullptr;
-            B_ptrs[si] = nullptr;
-            ranks[si] = 0;
-            scales[si] = 0.0f;
-        } else {
-            A_ptrs[si] = s.A_f16 + static_cast<size_t>(e) * static_cast<size_t>(s.rank) * static_cast<size_t>(K_in);
-            B_ptrs[si] = s.B_f16 + static_cast<size_t>(e) * static_cast<size_t>(N_out) * static_cast<size_t>(s.rank);
-            ranks[si] = s.rank;
-            scales[si] = s.eff_scale;
-        }
-    }
-
-    mix_lora_batch_gemv_block_device(
-        A_ptrs, B_ptrs, ranks, scales, param.n_slots, x_row, y_row, N_out, K_in);
-}
 
 }  // namespace
 
@@ -514,44 +474,6 @@ void launch_mix_lora_batch_2d_f16(
     }
 }
 
-void launch_mix_lora_batch_3d_moe_f16(
-    const StrataMixLoraSlotArg* slots,
-    int n_slots,
-    const float* d_x,
-    const int32_t* d_top_ids,
-    float* d_y,
-    int T,
-    int top_k,
-    int N_out,
-    int K_in,
-    void* stream,
-    bool broadcast_x) {
-    const int n_eslots = T * top_k;
-    if (!slots || n_slots <= 0 || !d_x || !d_top_ids || !d_y || n_eslots <= 0 || top_k <= 0 || N_out <= 0 || K_in <= 0) return;
-    hipStream_t s = static_cast<hipStream_t>(stream);
-    const dim3 grid(static_cast<unsigned>((N_out + 255) / 256), static_cast<unsigned>(n_eslots));
-
-    for (int base = 0; base < n_slots; base += kMixLoraBatchMaxSlots) {
-        MixLoraBatchParam param{};
-        const int count = (base + kMixLoraBatchMaxSlots <= n_slots) ? kMixLoraBatchMaxSlots : (n_slots - base);
-        param.n_slots = count;
-        bool any_active = false;
-        for (int i = 0; i < count; ++i) {
-            param.slots[i] = slots[base + i];
-            if (param.slots[i].A_f16 && param.slots[i].B_f16 &&
-                param.slots[i].rank > 0 && param.slots[i].eff_scale != 0.0f) {
-                any_active = true;
-            }
-        }
-        if (!any_active) continue;
-        hipLaunchKernelGGL(
-            mix_lora_batch_3d_moe_f16_kernel,
-            grid,
-            dim3(256),
-            0, s,
-            param, d_x, d_top_ids, d_y, top_k, N_out, K_in, broadcast_x ? 1 : 0);
-    }
-}
 
 
 namespace {
@@ -672,7 +594,7 @@ __device__ __forceinline__ void mix_lora_batch_q8_0_gemv_block_device(
     constexpr int kTileK = 256;
     constexpr int kMaxSmemZ = 1024;
     __shared__ alignas(16) float s_x[kTileK];
-    __shared__ float s_z[kMaxSmemZ];
+    __shared__ __align__(16) float s_z[kMaxSmemZ];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int wid = tid >> 5;
@@ -1050,7 +972,7 @@ mix_moe_lora_gate_up_add_f16_kernel(
     float scale,
     int is_up) {
     __shared__ alignas(16) float s_x[256];
-    __shared__ float s_z[64];
+    __shared__ __align__(16) float s_z[64];
 
     const int slot = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
@@ -1108,7 +1030,7 @@ mix_moe_lora_gate_up_add_q8_0_kernel(
     float scale,
     int is_up) {
     __shared__ alignas(16) float s_x[256];
-    __shared__ float s_z[64];
+    __shared__ __align__(16) float s_z[64];
 
     const int slot = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
@@ -1165,7 +1087,7 @@ mix_moe_lora_down_general_add_q8_0_kernel(
     int R,
     float scale) {
     __shared__ alignas(16) float s_h[256];
-    __shared__ float s_z[64];
+    __shared__ __align__(16) float s_z[64];
 
     const int slot = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);

@@ -483,7 +483,7 @@ __device__ __forceinline__ float warp_xor_f32(float v) {
     if constexpr (O == 16)
         return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
     else
-        return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xF, 0xF, false));
+        return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 | O, 0xF, 0xF, false));
 #else
     return __shfl_xor_sync(0xffffffffu, v, O);
 #endif
@@ -551,9 +551,9 @@ __global__ void __launch_bounds__(NT, 1) fp8_mxf_tc_kernel(Batch b, NativeGeom g
 
     __shared__ alignas(16) uint8_t s_wqs[2][WR * W_STRIDE]; // 2 * 10,240 = 20,480 B
     __shared__ alignas(16) uint8_t s_aqs[2][TR * A_STRIDE]; // 2 * 10,240 = 20,480 B
-    __shared__ uint8_t s_wsc[2][2][WR];                     //                 512 B
-    __shared__ uint8_t s_asc[2][2][TR];                     //                 512 B
-    __shared__ int32_t s_row[TR];                           //                 512 B
+    __shared__ __align__(16) uint8_t s_wsc[2][2][WR];                     //                 512 B
+    __shared__ __align__(16) uint8_t s_asc[2][2][TR];                     //                 512 B
+    __shared__ __align__(16) int32_t s_row[TR];                           //                 512 B
     __shared__ alignas(16) uint32_t s_grid[grid_words<WT>()];
 
     const int tid = threadIdx.x;
@@ -817,12 +817,8 @@ bool built() { return true; }
 bool available() { return dev_state().ok; }
 
 bool wanted(int gu_type, int d_type) {
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_PF_MXFP8_MOE");
-        if (v == nullptr || v[0] == '\0') return 0;   // opt-in: TR=128 wins at >=8K prompts; keep lossless W4A8 default for 2K prompts
-        return std::atoi(v) != 0 ? 1 : 0;
-    }();
-    if (env == 0) return false;
+    const char* v = std::getenv("STRATA_PF_MXFP8_MOE");
+    if (v == nullptr || v[0] == '\0' || std::atoi(v) == 0) return false;   // opt-in: TR=128 wins at >=8K prompts; keep lossless W4A8 default for 2K prompts
     return available() && gu_covered(gu_type) && d_covered(d_type);
 }
 

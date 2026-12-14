@@ -78,10 +78,10 @@ template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;    
 __device__ __forceinline__ float warp_sum(float v) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xF, 0xF, true));
     return v;
 #elif defined(__HIP_PLATFORM_AMD__)
 #pragma unroll
@@ -156,6 +156,13 @@ __device__ __forceinline__ void iq_sync_lds() { STRATA_HIP_LDS_BARRIER(); }
 // Halves staged LDS grid footprint (IQ3_XXS 512 -> 256 u32s, IQ3_S 1024 -> 512 u32s) and avoids sign-mask LDS lookups.
 #ifndef STRATA_IQ3_SWAR_NEG
 #define STRATA_IQ3_SWAR_NEG 0
+#endif
+
+// OddRail-55 raw_pair (IQ3_S / type 21 ONLY — NEVER type 18 IQ3_XXS):
+// Stages 0x00/0xFE bytewise XOR masks as uint2[256] at s_grid + 512 (same 2048 B LDS footprint).
+// Bit-exact because every iq3s_grid byte is odd: (-g) & 0xFF == g ^ 0xFE with zero carry.
+#ifndef STRATA_IQ3S_RAW_PAIR
+#define STRATA_IQ3S_RAW_PAIR 1
 #endif
 
 __device__ __forceinline__ int iq3_swar_neg(uint32_t g, uint32_t nib) {
@@ -349,34 +356,62 @@ template<> struct Split<18> {   // IQ3_XXS
 template<> inline constexpr bool kSplit<21> = true;
 template<> struct Split<21> {   // IQ3_S
     struct W { int g[8]; int ls; float dw; };
-    template<bool STAGE_GRID = false, bool SWAR_NEG = (STRATA_IQ3_SWAR_NEG != 0)>
+    template<bool STAGE_GRID = false, bool SWAR_NEG = (STRATA_IQ3_SWAR_NEG != 0),
+             bool NT_LOAD = (STRATA_RDNA3_NT_MOE_LOAD != 0)>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
         const block_iq3_s* bq3 = (const block_iq3_s*) vbq + kbx;
-        const int2 qs_packed = make_int2(get_int_b2(bq3->qs, iqs + 0), get_int_b2(bq3->qs, iqs + 1));
-        const uint8_t* qs = (const uint8_t*) &qs_packed;
+        uint64_t qs64;
+        uint32_t signs_u32;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
+        if constexpr (NT_LOAD) {
+            const uint32_t q0 = static_cast<uint32_t>(get_int_b2_nt_t<true>(bq3->qs, iqs + 0));
+            const uint32_t q1 = static_cast<uint32_t>(get_int_b2_nt_t<true>(bq3->qs, iqs + 1));
+            qs64 = static_cast<uint64_t>(q0) | (static_cast<uint64_t>(q1) << 32);
+            signs_u32 = static_cast<uint32_t>(get_int_b2_nt_t<true>(bq3->signs, iqs / 2));
+        } else {
+            __builtin_memcpy(&qs64, bq3->qs + 4 * iqs, 8);
+            __builtin_memcpy(&signs_u32, bq3->signs + 2 * iqs, 4);
+        }
+#else
+        const uint32_t q0 = static_cast<uint32_t>(get_int_b2(bq3->qs, iqs + 0));
+        const uint32_t q1 = static_cast<uint32_t>(get_int_b2(bq3->qs, iqs + 1));
+        qs64 = static_cast<uint64_t>(q0) | (static_cast<uint64_t>(q1) << 32);
+        signs_u32 = static_cast<uint32_t>(get_int_b2(bq3->signs, iqs / 2));
+#endif
+        const uint32_t qs_lo = static_cast<uint32_t>(qs64);
+        const uint32_t qs_hi = static_cast<uint32_t>(qs64 >> 32);
         const int qh = bq3->qh[iqs / 2];
-        const int signs_packed_32 = get_int_b2(bq3->signs, iqs / 2);
-        const uint8_t* signs_packed_8 = (const uint8_t*) &signs_packed_32;
         const uint32_t* grid = STAGE_GRID ? s_grid : iq3s_grid;
         W r;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
-            const int2 grid_pos = make_int2(grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
-                                            grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
+            const uint32_t qw = (l0 < 4) ? qs_lo : qs_hi;
+            const int bshift = (l0 & 2) * 8;
+            const uint32_t idx0 = ((qw >> bshift) & 0xFFu) | ((qh << (8 - l0)) & 0x100);
+            const uint32_t idx1 = ((qw >> (bshift + 8)) & 0xFFu) | ((qh << (7 - l0)) & 0x100);
+            const int2 grid_pos = make_int2(grid[idx0], grid[idx1]);
+            const uint32_t sb = (signs_u32 >> (4 * l0)) & 0xFFu;
             if constexpr (SWAR_NEG) {
                 // Every iq3s_grid byte is odd (>= 1), so SWAR negation is exact and avoids sign-mask LDS lookups and __vcmpne4/__vsub4.
-                const uint32_t sb = signs_packed_8[l0 / 2];
                 r.g[l0 + 0] = iq3_swar_neg((uint32_t) grid_pos.x, sb);
                 r.g[l0 + 1] = iq3_swar_neg((uint32_t) grid_pos.y, sb >> 4);
             } else if constexpr (STAGE_GRID) {
+#if STRATA_IQ3S_RAW_PAIR
+                // OddRail-55 raw_pair: every iq3s_grid byte is odd, so (-g) & 0xFF == g ^ 0xFE with zero carry.
+                // s_grid + 512 is 16B-aligned uint2[256] holding {mask_lo, mask_hi} of 0x00/0xFE bytes.
+                const uint2 m = reinterpret_cast<const uint2*>(s_grid + 512)[sb];
+                r.g[l0 + 0] = static_cast<int>(static_cast<uint32_t>(grid_pos.x) ^ m.x);
+                r.g[l0 + 1] = static_cast<int>(static_cast<uint32_t>(grid_pos.y) ^ m.y);
+#else
                 // The staged tables hold the byte masks of a sign byte's bits 0-3 and 4-7; every iq3s_grid byte is
                 // odd, so (g ^ mask) + (mask & 0x01010101) negates the masked bytes with no carry into the next.
-                const uint32_t ml = s_grid[512 + signs_packed_8[l0 / 2]], mh = s_grid[768 + signs_packed_8[l0 / 2]];
+                const uint32_t ml = s_grid[512 + sb], mh = s_grid[768 + sb];
                 r.g[l0 + 0] = (int) (((uint32_t) grid_pos.x ^ ml) + (ml & 0x01010101u));
                 r.g[l0 + 1] = (int) (((uint32_t) grid_pos.y ^ mh) + (mh & 0x01010101u));
+#endif
             } else {
-                const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0x00000000);
-                const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17), 0x00000000);
+                const int signs0 = __vcmpne4(((sb & 0x03) << 7) | ((sb & 0x0C) << 21), 0x00000000);
+                const int signs1 = __vcmpne4(((sb & 0x30) << 3) | ((sb & 0xC0) << 17), 0x00000000);
                 r.g[l0 + 0] = __vsub4(grid_pos.x ^ signs0, signs0);
                 r.g[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
             }
@@ -868,7 +903,7 @@ __device__ __forceinline__ typename Split<TY>::W iq_split_load(const void* __res
     if constexpr (TY == 18) {
         return Split<18>::template load<STAGE_GRID, SWAR_NEG, NT_LOAD>(vbq, kbx, iqs, s_grid);
     } else if constexpr (TY == 21) {
-        return Split<21>::template load<STAGE_GRID, SWAR_NEG>(vbq, kbx, iqs, s_grid);
+        return Split<21>::template load<STAGE_GRID, SWAR_NEG, NT_LOAD>(vbq, kbx, iqs, s_grid);
     } else {
         return Split<TY>::template load<STAGE_GRID>(vbq, kbx, iqs, s_grid);
     }

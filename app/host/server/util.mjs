@@ -65,6 +65,14 @@ export function badRequest(res) {
 }
 
 export class InvalidJsonError extends Error {}
+export class PayloadTooLargeError extends Error {
+  constructor(message = 'Request body too large') {
+    super(message);
+    this.name = 'PayloadTooLargeError';
+    this.status = 413;
+    this.code = 'too-big';
+  }
+}
 
 export async function readBody(req, limit = 4 * 1024 * 1024) {
   const chunks = [];
@@ -72,7 +80,7 @@ export async function readBody(req, limit = 4 * 1024 * 1024) {
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += buf.length;
-    if (size > limit) throw new Error('Request body too large');
+    if (size > limit) throw new PayloadTooLargeError('Request body too large');
     chunks.push(buf);
   }
   if (!chunks.length) return {};
@@ -192,7 +200,7 @@ export async function readRaw(req, limit = 16 * 1024 * 1024) {
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += buf.length;
-    if (size > limit) throw new Error('That upload is too big.');
+    if (size > limit) throw new PayloadTooLargeError('That upload is too big.');
     chunks.push(buf);
   }
   return Buffer.concat(chunks);

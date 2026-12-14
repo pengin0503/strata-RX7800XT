@@ -101,10 +101,10 @@ void gemm(int M, int N, int K, const float* A, int lda, const void* W, bool bf16
 __device__ __forceinline__ float warp_sum(float v) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xF, 0xF, true));
 #else
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -114,10 +114,10 @@ __device__ __forceinline__ float warp_sum(float v) {
 __device__ __forceinline__ float warp_max(float v) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x168, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x164, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x162, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(__float_as_int(v), __float_as_int(v), 0x161, 0xF, 0xF, false)));
 #else
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
@@ -438,11 +438,12 @@ bool VisionGpu::encode(const PreparedImage& img, std::vector<float>& out, std::s
     busy_ = true;
     struct Done { VisionGpu* g; ~Done() { g->busy_ = false; g->last_use_ = std::chrono::steady_clock::now(); g->cv_.notify_all(); } } done{this};
     const VisionCfg& c = cfg_;
-    if (c.head_dim() != AHD || c.hidden % 4 || c.ffn % 4 || img.gh % c.merge || img.gw % c.merge || img.pix.empty()) { err = "vision gpu: unsupported geometry"; return false; }
+    if (c.head_dim() != AHD || c.merge <= 0 || img.gh <= 0 || img.gw <= 0 || c.hidden % 4 || c.ffn % 4 || img.gh % c.merge || img.gw % c.merge || img.pix.empty()) { err = "vision gpu: unsupported geometry"; return false; }
     if (!cuok(cudaSetDevice(device_), "cudaSetDevice", err)) return false;
     const int S = img.gh * img.gw, D = c.hidden, F = c.ffn, H = c.heads, PV = c.patch_vals(), T = S / (c.merge * c.merge), MD = c.merged_dim(), O = c.out_dim, MID = c.mid();
     // activations for this picture
     const size_t n_x = static_cast<size_t>(S) * D, n_qkv = static_cast<size_t>(S) * 3 * D, n_mlp = static_cast<size_t>(S) * F, n_pix = static_cast<size_t>(S) * PV, n_p0 = static_cast<size_t>(T) * MID, n_out = static_cast<size_t>(T) * O;
+    if (img.pix.size() < n_pix) { err = "vision gpu: pixel buffer too small"; return false; }
     const size_t total_f = n_x * 3 + n_qkv + n_mlp + n_pix + n_p0 + n_out;   // x, h, att, qkv, mlp, pix, p0, out
     float* buf = nullptr;
     int* ipos = nullptr;
@@ -464,18 +465,24 @@ bool VisionGpu::encode(const PreparedImage& img, std::vector<float>& out, std::s
                         hr[i] = br * M2 + dy;
                         hc[i] = bc * M2 + dx;
                     }
-        cudaMemcpyAsync(prow, hr.data(), static_cast<size_t>(S) * 4, cudaMemcpyHostToDevice, s);
-        cudaMemcpyAsync(pcol, hc.data(), static_cast<size_t>(S) * 4, cudaMemcpyHostToDevice, s);
-        cudaMemcpyAsync(pix, img.pix.data(), n_pix * 4, cudaMemcpyHostToDevice, s);
+        if (!cuok(cudaMemcpyAsync(prow, hr.data(), static_cast<size_t>(S) * 4, cudaMemcpyHostToDevice, s), "cudaMemcpyAsync (prow)", err) ||
+            !cuok(cudaMemcpyAsync(pcol, hc.data(), static_cast<size_t>(S) * 4, cudaMemcpyHostToDevice, s), "cudaMemcpyAsync (pcol)", err) ||
+            !cuok(cudaMemcpyAsync(pix, img.pix.data(), n_pix * 4, cudaMemcpyHostToDevice, s), "cudaMemcpyAsync (pix)", err)) {
+            (void) cudaStreamSynchronize(s);
+            return false;
+        }
     }
-    auto fetch = [&](std::vector<float>& v, const float* dp, size_t n) {
+    auto fetch = [&](std::vector<float>& v, const float* dp, size_t n) -> bool {
         v.resize(n);
-        cudaMemcpyAsync(v.data(), dp, n * 4, cudaMemcpyDeviceToHost, s);
-        cudaStreamSynchronize(s);
+        if (!cuok(cudaMemcpyAsync(v.data(), dp, n * 4, cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync (vision ckpt)", err)) {
+            (void) cudaStreamSynchronize(s);
+            return false;
+        }
+        return cuok(cudaStreamSynchronize(s), "cudaStreamSynchronize (vision ckpt)", err);
     };
     gemm(S, D, PV, pix, PV, W.patch_w, true, PV, W.patch_b, x, D, false, s);
     pos_embed_kernel<<<S, 128, 0, s>>>(x, W.pos, img.gh, img.gw, c.pos_side, D, c.merge);
-    if (ck) fetch(ck->embed, x, n_x);
+    if (ck && !fetch(ck->embed, x, n_x)) return false;
     const int ln_blocks = (S + 7) / 8;
     const float scale = 1.0f / std::sqrt(static_cast<float>(AHD));
     for (int il = 0; il < c.depth; ++il) {
@@ -489,15 +496,18 @@ bool VisionGpu::encode(const PreparedImage& img, std::vector<float>& out, std::s
         gemm(S, F, D, h, D, B.fc1_w, true, D, B.fc1_b, mlp, F, false, s);
         gelu_tanh_kernel<<<1024, 256, 0, s>>>(mlp, n_mlp);
         gemm(S, D, F, mlp, F, B.fc2_w, true, F, B.fc2_b, x, D, true, s);
-        if (ck && (il == 0 || il == 13 || il == 26)) fetch(il == 0 ? ck->blk0 : il == 13 ? ck->blk13 : ck->blk26, x, n_x);
+        if (ck && (il == 0 || il == 13 || il == 26) && !fetch(il == 0 ? ck->blk0 : il == 13 ? ck->blk13 : ck->blk26, x, n_x)) return false;
     }
     layernorm_kernel<<<ln_blocks, 256, 0, s>>>(x, W.merger_w, W.merger_b, h, S, D, c.eps);
-    if (ck) fetch(ck->merged, h, n_x);
+    if (ck && !fetch(ck->merged, h, n_x)) return false;
     gemm(T, MID, MD, h, MD, W.lp0_w, true, MD, W.lp0_b, p0, MID, false, s);
     gelu_erf_kernel<<<1024, 256, 0, s>>>(p0, n_p0);
     gemm(T, O, MID, p0, MID, W.lp2_w, true, MID, W.lp2_b, dout, O, false, s);
     out.resize(n_out);
-    cudaMemcpyAsync(out.data(), dout, n_out * 4, cudaMemcpyDeviceToHost, s);
+    if (!cuok(cudaMemcpyAsync(out.data(), dout, n_out * 4, cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync (out)", err)) {
+        (void) cudaStreamSynchronize(s);
+        return false;
+    }
     const cudaError_t e = cudaStreamSynchronize(s);
     if (e != cudaSuccess) { err = std::string("vision gpu: ") + cudaGetErrorString(e); return false; }
     if (const cudaError_t e2 = cudaGetLastError(); e2 != cudaSuccess) { err = std::string("vision gpu: ") + cudaGetErrorString(e2); return false; }

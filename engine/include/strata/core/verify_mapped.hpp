@@ -3,6 +3,7 @@
 #include "strata/kernels/elementwise.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 

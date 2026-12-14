@@ -57,10 +57,10 @@ __device__ __forceinline__ void l32_lds_barrier() {
 // Pure Wave32 DPP inclusive prefix scan on RX 7800 XT (row_shr:1/2/4/8 + readlane 15 carry); warp-shuffle scan on CUDA.
 __device__ __forceinline__ int l32_wave32_scan_inc_i32(int v, int lane) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    v += __builtin_amdgcn_mov_dpp(v, 0x111, 0xF, 0xF, true);   // row_shr:1
-    v += __builtin_amdgcn_mov_dpp(v, 0x112, 0xF, 0xF, true);   // row_shr:2
-    v += __builtin_amdgcn_mov_dpp(v, 0x114, 0xF, 0xF, true);   // row_shr:4
-    v += __builtin_amdgcn_mov_dpp(v, 0x118, 0xF, 0xF, true);   // row_shr:8
+    v += __builtin_amdgcn_update_dpp(0, v, 0x111, 0xF, 0xF, true);   // row_shr:1
+    v += __builtin_amdgcn_update_dpp(0, v, 0x112, 0xF, 0xF, true);   // row_shr:2
+    v += __builtin_amdgcn_update_dpp(0, v, 0x114, 0xF, 0xF, true);   // row_shr:4
+    v += __builtin_amdgcn_update_dpp(0, v, 0x118, 0xF, 0xF, true);   // row_shr:8
     const int lo_sum = __builtin_amdgcn_readlane(v, 15);
     if (lane >= 16) v += lo_sum;
     return v;
@@ -83,14 +83,15 @@ __global__ void __launch_bounds__(1024, 1) moe_route_kernel(const int* __restric
     const int t = threadIdx.x;
     const int lane = t & 31;
     const int wave = t >> 5;
-    if (t < n_exp) { cnt[t] = 0; fill[t] = 0; }
+    const int ne = n_exp < 1024 ? n_exp : 1024;
+    if (t < ne) { cnt[t] = 0; fill[t] = 0; }
     l32_lds_barrier();
     for (int p = t; p < P; p += blockDim.x) {
         const int e = idx[p];
-        if (e >= 0 && e < n_exp) atomicAdd(&cnt[e], 1);
+        if (e >= 0 && e < ne) atomicAdd(&cnt[e], 1);
     }
     l32_lds_barrier();
-    const int c = t < n_exp ? cnt[t] : 0;
+    const int c = t < ne ? cnt[t] : 0;
     const int nt_e = (c + tn - 1) / tn;
     const int inc_c = l32_wave32_scan_inc_i32(c, lane);
     const int inc_t = l32_wave32_scan_inc_i32(nt_e, lane);
@@ -109,7 +110,7 @@ __global__ void __launch_bounds__(1024, 1) moe_route_kernel(const int* __restric
         if (lane == 31) ntiles[0] = st;
     }
     l32_lds_barrier();
-    if (t < n_exp) {
+    if (t < ne) {
         const int s0 = w_cnt[wave] + inc_c - c;
         const int ts0 = w_tile[wave] + inc_t - nt_e;
         start[t] = s0;
@@ -123,7 +124,7 @@ __global__ void __launch_bounds__(1024, 1) moe_route_kernel(const int* __restric
     l32_lds_barrier();
     for (int p = t; p < P; p += blockDim.x) {
         const int e = idx[p];
-        if (e >= 0 && e < n_exp) perm[start[e] + atomicAdd(&fill[e], 1)] = p;
+        if (e >= 0 && e < ne) perm[start[e] + atomicAdd(&fill[e], 1)] = p;
     }
 }
 

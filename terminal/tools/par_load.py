@@ -265,7 +265,7 @@ def aggregate(recs, window_s, slo=None):
     """Level metrics.  window_s = one shared wall window for all requests (first submit to last completion)."""
     ok = [r for r in recs if not r["err"]]
     toks = sum(r["completion_tokens"] or 0 for r in ok)
-    valid_win = isinstance(window_s, (int, float)) and math.isfinite(window_s) and window_s > 0
+    valid_win = isinstance(window_s, (int, float)) and not isinstance(window_s, bool) and math.isfinite(window_s) and window_s > 0
     agg = {"requests": len(recs), "errors": len(recs) - len(ok), "window_s": window_s, "tokens": toks,
            "agg_tps": toks / window_s if valid_win else None,
            "prompt_tokens": sum(r["prompt_tokens"] or 0 for r in ok),

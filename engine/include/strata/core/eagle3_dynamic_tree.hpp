@@ -273,6 +273,7 @@ public:
         frontier.reserve(effective_top_b);
         next_frontier.reserve(effective_top_b);
         level_candidates.reserve(effective_top_b * 2u);
+        valid_dedup.reserve(effective_top_b);
 
         for (std::uint32_t next_depth = 1u; next_depth <= static_cast<std::uint32_t>(effective_max_depth); ++next_depth) {
             if (frontier.empty()) break;

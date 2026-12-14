@@ -46,6 +46,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -1072,6 +1073,16 @@ inline SoftcapErrorMetrics compute_softcap_error_metrics(
   for (std::size_t i = 0; i < n; ++i) {
     const double r = static_cast<double>(ref[i]);
     const double a = static_cast<double>(approx[i]);
+    if (!std::isfinite(r) || !std::isfinite(a)) {
+      const double inf = std::numeric_limits<double>::infinity();
+      m.max_abs_error = inf;
+      m.mse = inf;
+      m.normalized_mse = inf;
+      m.softcap_weighted_mse = inf;
+      m.near_zero_mse = inf;
+      m.cosine_similarity = 0.0;
+      return m;
+    }
     const double d = r - a;
     const double ad = std::fabs(d);
     if (ad > m.max_abs_error) m.max_abs_error = ad;
@@ -1442,8 +1453,16 @@ inline double compute_attention_kld(
     std::size_t head_dim,
     float softcap) noexcept {
   if (!query || !ref_keys || !approx_keys || seq_len == 0 || head_dim == 0) return 0.0;
-  const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(head_dim));
-  std::vector<double> z_ref(seq_len), z_app(seq_len);
+  const double inv_sqrt_d = 1.0 / std::sqrt(static_cast<double>(head_dim));
+  const bool use_softcap = std::isfinite(softcap) && softcap > 0.0f;
+  const double cap = static_cast<double>(softcap);
+  std::vector<double> z_ref, z_app;
+  try {
+    z_ref.resize(seq_len);
+    z_app.resize(seq_len);
+  } catch (...) {
+    return std::numeric_limits<double>::infinity();
+  }
   double max_ref = -std::numeric_limits<double>::infinity();
   double max_app = -std::numeric_limits<double>::infinity();
   for (std::size_t t = 0; t < seq_len; ++t) {
@@ -1460,8 +1479,13 @@ inline double compute_attention_kld(
       dr += qd * krd;
       da += qd * kad;
     }
-    const double lr = static_cast<double>(apply_logit_softcap(static_cast<float>(dr) * inv_sqrt_d, softcap));
-    const double la = static_cast<double>(apply_logit_softcap(static_cast<float>(da) * inv_sqrt_d, softcap));
+    const double sr = dr * inv_sqrt_d;
+    const double sa = da * inv_sqrt_d;
+    const double lr = use_softcap ? (cap * std::tanh(sr / cap)) : sr;
+    const double la = use_softcap ? (cap * std::tanh(sa / cap)) : sa;
+    if (!std::isfinite(lr) || !std::isfinite(la)) {
+      return std::numeric_limits<double>::infinity();
+    }
     z_ref[t] = lr;
     z_app[t] = la;
     if (lr > max_ref) max_ref = lr;

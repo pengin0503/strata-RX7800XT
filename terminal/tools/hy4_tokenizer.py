@@ -17,6 +17,8 @@ does not (`<think:opensource>`, the tool-call tags: always matched in text, as Q
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import struct
 import sys
 from pathlib import Path
@@ -107,6 +109,24 @@ def _check_pre(tok: dict) -> None:
         raise NotHy4Tokenizer("the file has a text normalizer; this Strata applies none")
 
 
+def _atomic_write_text(path: Path, text: str, *, newline: str | None = None) -> None:
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline=newline, dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp", delete=False) as fh:
+            tmp_path = fh.name
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 def convert(tokenizer_json, chat_template: str, out_dir, *, bos: int | None = None, eos: int | None = None, pad: int | None = None) -> dict:
     """Write the tokenizer directory from the Hugging Face tokenizer JSON (text or dict) and the chat template; returns the tokenizer.json config written."""
     tok = json.loads(tokenizer_json) if isinstance(tokenizer_json, (str, bytes)) else tokenizer_json
@@ -131,11 +151,11 @@ def convert(tokenizer_json, chat_template: str, out_dir, *, bos: int | None = No
            "source": "Hy4-Flash .strata Section 0 (tokenizer_json, chat_template)"}
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    (out / "vocab.json").write_text(json.dumps({t: i for i, t in enumerate(tokens)}, ensure_ascii=False), encoding="utf-8")
-    (out / "merges.txt").write_text("\n".join(merges), encoding="utf-8")
-    (out / "token_type.json").write_text(json.dumps(types), encoding="utf-8")
-    (out / "tokenizer.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
-    (out / "chat_template.jinja").write_text(chat_template, encoding="utf-8", newline="\n")
+    _atomic_write_text(out / "vocab.json", json.dumps({t: i for i, t in enumerate(tokens)}, ensure_ascii=False))
+    _atomic_write_text(out / "merges.txt", "\n".join(merges))
+    _atomic_write_text(out / "token_type.json", json.dumps(types))
+    _atomic_write_text(out / "tokenizer.json", json.dumps(cfg, ensure_ascii=False, indent=1))
+    _atomic_write_text(out / "chat_template.jinja", chat_template, newline="\n")
     return cfg
 
 

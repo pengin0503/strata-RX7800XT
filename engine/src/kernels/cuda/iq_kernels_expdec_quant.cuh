@@ -155,7 +155,7 @@ __global__ void __launch_bounds__(256, MINB) expdec_gu_kernel(
     const int ng = *n_groups;
     if (blockIdx.y >= ng) return;
     STRATA_SHARED_ALIGN16(int4, s_u, ED_NC * 2 * ED_XB);
-    __shared__ float s_ds[ED_NC * ED_XB];
+    __shared__ __align__(16) float s_ds[ED_NC * ED_XB];
     STRATA_SHARED_ALIGN16_U32(s_grid_buf, EdGrid<TG>::words);
     const int tid = threadIdx.x;
     EdGrid<TG>::copy(s_grid_buf, tid);   // visible after the staging's iq_sync_lds
@@ -345,7 +345,7 @@ const unsigned long long* __restrict__ grp_ptr,
     constexpr int LANES = TD == 20 ? 8 : 16;
     constexpr int RPP = (256 / LANES) * R;   // rows per pass
     STRATA_SHARED_ALIGN16(int4, s_u, ED_NC * 2 * ED_HB);
-    __shared__ float s_ds[ED_NC * ED_HB];
+    __shared__ __align__(16) float s_ds[ED_NC * ED_HB];
     const int tid = threadIdx.x;
     const int sw = tid / LANES, t = tid % LANES;
     const int nrow = (int) L.n_embd;
@@ -401,7 +401,7 @@ __global__ void __launch_bounds__(256, 4) sm86_down_iq4nl_clean_kernel(const uns
     const int ng = *n_groups;
     if ((int) blockIdx.y >= ng) return;
     STRATA_SHARED_ALIGN16(int4, s_u, ED_NC * 2 * ED_HB);
-    __shared__ float s_ds[ED_NC * ED_HB];
+    __shared__ __align__(16) float s_ds[ED_NC * ED_HB];
     const int tid = threadIdx.x;
     const int r = (int) blockIdx.x * 32 + (tid >> 3);
     const int t = tid & 7;
@@ -524,9 +524,9 @@ __global__ void __launch_bounds__(512) native_gu_swiglu_kernel(
     STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TG, STAGE_GRID>::value);
     const uint32_t* s_grid = stage_iq_grid<TG, STAGE_GRID>(s_grid_buf, threadIdx.x, 512);
 #if defined(__HIPCC__)
-    __shared__ float sh[GRP_NC][33];  // +1 bank-conflict-free LDS padding (32 banks on RDNA3)
+    __shared__ __align__(16) float sh[GRP_NC][33];  // +1 bank-conflict-free LDS padding (32 banks on RDNA3)
 #else
-    __shared__ float sh[GRP_NC][32];
+    __shared__ __align__(16) float sh[GRP_NC][32];
 #endif
     const int sw = threadIdx.x >> 4, t = threadIdx.x & 15, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r = blockIdx.x * 32 + sw;                       // the hidden column (gate row r, up row r)

@@ -23,9 +23,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import math
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -44,6 +46,8 @@ JA_NUANCE_RE = re.compile(
 
 
 def post_json(url: str, payload: dict[str, Any], timeout: int = 600) -> dict[str, Any]:
+    if urllib.parse.urlparse(url).scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported upstream URL scheme: {url!r}")
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -100,7 +104,7 @@ def mean_top_logprob_confidence(choice: dict[str, Any]) -> float:
         finite_lps: list[float] = []
         for t in top:
             raw_lp = t.get("logprob", -10.0)
-            if raw_lp is None:
+            if raw_lp is None or isinstance(raw_lp, bool):
                 continue
             try:
                 fval = float(raw_lp)
@@ -321,7 +325,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     body.get("draft", ""),
                     body.get("question", ""),
                 )
-            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
                 self._handle_upstream_error(exc)
                 return
             self._send_json(200, res)
@@ -348,7 +352,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     n_samples,
                     max_tokens,
                 )
-            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
                 self._handle_upstream_error(exc)
                 return
             self._send_json(200, res)
@@ -373,7 +377,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
             try:
                 resp = post_json(f"{self.upstream}{self.path}", body)
-            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
                 self._handle_upstream_error(exc)
                 return
 
@@ -400,10 +404,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     except urllib.error.HTTPError as exc:
                         try:
                             exc.close()
-                        except Exception:
+                        except OSError:
                             pass
-                    except Exception:
-                        pass
+                    except (urllib.error.URLError, OSError, ValueError) as exc:
+                        print(f"[phase_x_thinking_proxy] followup request failed: {exc}", file=sys.stderr)
 
             self._send_json(200, resp)
             return

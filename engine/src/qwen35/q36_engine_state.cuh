@@ -248,7 +248,15 @@
 #if defined(STRATA_Q36_CPU_POOL)
     std::unique_ptr<strata::kernels::cpu::ExpertPool> pool;
     std::vector<strata::kernels::cpu::ExpertJobMulti> jobs;
+    std::vector<char> hy_quantized;      // reusable per-layer token quantization flags (zero per-layer alloc)
+    std::vector<int> hy_open_slot;       // expert -> open job index (-1 = none), replaces per-layer std::map
+    std::vector<int> hy_open_touched;    // touched expert ids for O(n_ent) reset of hy_open_slot
 #endif
+    bool no_ext_step = false;            // hoisted per-forward STRATA_Q36_NO_EXT (dynamic, zero static const)
+    bool peer_vs_c0_step = false;        // hoisted per-forward STRATA_Q36_PEER_VS_C0 (dynamic, zero static const)
+    uint64_t graph_sig = 0;              // dynamic flag signature for captured gsets/row_graphs
+    bool graph_sig_set = false;
+    std::vector<int> stream_seq_buf;     // reusable scratch for forward() -> stream_begin()
     float *h_h = nullptr, *cpu_out = nullptr, *ecpu = nullptr;
     int32_t *h_ids = nullptr, *h_miss = nullptr, *d_miss = nullptr, *h_cnt = nullptr;
     long long prompt_chunks = 0;      // prompt chunks run on card 0 alone (the tier serves decode only)
@@ -260,7 +268,7 @@
     float* cpu_chk = nullptr;    // STRATA_Q36_PEER_VERIFY: the CPU's own rows for the peer's entries, bit-compared
     long long chk_rows = 0, chk_bad = 0;
     double chk_max = 0;
-    cudaEvent_t ev_route = nullptr;
+    cudaEvent_t ev_route = nullptr, ev_route_ready = nullptr, ev_cpu_up = nullptr;
     uint8_t* stage[2] = {};
     cudaStream_t cst = nullptr;
     cudaEvent_t ev_copy[2] = {}, ev_used[2] = {};

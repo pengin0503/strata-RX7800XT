@@ -168,3 +168,35 @@ No width is made the default. List these arms explicitly in the queue
 manifest only after reviewing the historical ledger (some quantizations
 have already rejected width 4). A winning arm still needs an independent
 test with the normal suffix policy before promotion.
+
+## Phase 4: measured Roofline (not static peak estimates)
+
+The timeline CLI now emits a SHA-256 of the actual CSV bytes consumed.
+Use an explicit agent and observation interval, then supply independently
+measured, normalized device counters and calibrated rates for the same
+workload, clock/power state and operation convention:
+
+```sh
+python3 tools/rocm_timeline_summary.py --csv trace.csv --agent AGENT --start-ns START --end-ns END > timeline.json
+python3 tools/rocm_measured_roofline.py --trace timeline.json --counters counters.json --calibration calibration.json
+```
+
+The counter JSON must contain `agent`, `start_ns`, `end_ns`,
+`trace_sha256`, `scope` equal to `full-window`, `source`,
+`operation_kind`, `committed_tokens` and measured `dram_bytes`
+(read plus write, not L2 traffic) and `operations`. Missing traffic or
+operation counts yield an insufficient-evidence diagnosis. Zero counts
+are rejected to prevent zero-read capture mistakes. The calibration JSON
+requires `source`, the same `operation_kind`, `dram_bytes_per_s` and
+`operations_per_s`. Use identical operation counting (e.g. two FLOPs per
+FMA) and decimal units. The tool does not invent ROCm counter names or
+assume an FP16 compute rate for mixed or quantized kernels.
+
+Memory and compute utilization are relative to the supplied empirical
+calibration. >=80% is a near-ceiling indicator; >105% indicates conflicting
+calibration or scope. No numeric conditional throughput bound is reported
+if either measured rate exceeds its calibration or evidence is incomplete.
+The conditional bound uses max(bytes / rate, ops / rate), not a sum, and
+assumes unchanged work. Kernel overlap and uncovered time are reported
+separately; neither proves host stalls or causal critical paths.
+No actual GPU counters or calibration values were captured in this PR.

@@ -1,9 +1,11 @@
+import hashlib
 import io
+import tempfile
 import sys
 import unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
-from rocm_timeline_summary import summarize
+from rocm_timeline_summary import summarize, summarize_file
 
 
 class TimelineTest(unittest.TestCase):
@@ -31,6 +33,15 @@ class TimelineTest(unittest.TestCase):
                 summarize(io.StringIO(header+row), '1', 0, 10)
         with self.assertRaises(ValueError):
             summarize(io.StringIO('Name,DurationNs\nA,4\n'), '1', 0, 10)
+
+    def test_file_hash_binds_exact_csv_bytes(self):
+        raw = b'\xef\xbb\xbfAgent_Id,Kernel_Name,Start_Timestamp,End_Timestamp\r\n1,A,0,20\r\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'trace.csv'
+            path.write_bytes(raw)
+            result = summarize_file(path, '1', 0, 20)
+        self.assertEqual(result['trace_sha256'], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(result['kernel_busy_ns'], 20)
 
     def test_touching_endpoints(self):
         r = summarize(io.StringIO('Agent_Id,Kernel_Name,Start_Timestamp,End_Timestamp\n'

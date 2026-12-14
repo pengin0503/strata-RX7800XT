@@ -34,6 +34,8 @@ import random
 import re
 import struct
 import sys
+import tempfile
+import time
 from typing import Any, BinaryIO, Dict, List, Optional, Sequence, Tuple
 
 try:
@@ -105,6 +107,8 @@ _MAX_GGUF_KV_COUNT = 1_048_576
 _MAX_GGUF_TENSOR_COUNT = 1_048_576
 _MAX_GGUF_NDIM = 16
 _MAX_GGUF_ARRAY_LEN = 16_777_216
+_MAX_GGUF_ARRAY_DEPTH = 16
+_MAX_GGUF_ALIGNMENT = 65_536
 
 _F16_STRUCT = struct.Struct("<e")
 _Q8_0_BLOCK_STRUCT = struct.Struct("<e32b")
@@ -187,7 +191,9 @@ def _read_gguf_str(fp: BinaryIO) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
-def _read_gguf_value(fp: BinaryIO, vtype: int) -> Any:
+def _read_gguf_value(fp: BinaryIO, vtype: int, _depth: int = 0) -> Any:
+    if _depth > _MAX_GGUF_ARRAY_DEPTH:
+        raise ValueError(f"GGUF metadata nesting depth exceeds limit ({_MAX_GGUF_ARRAY_DEPTH})")
     if vtype == GGUF_TYPE_STRING:
         return _read_gguf_str(fp)
     if vtype == GGUF_TYPE_BOOL:
@@ -204,7 +210,7 @@ def _read_gguf_value(fp: BinaryIO, vtype: int) -> Any:
             size = struct.calcsize(fmt)
             raw = _read_exact(fp, size * count)
             return list(struct.unpack(f"<{count}{fmt[1:]}", raw)) if count > 0 else []
-        return [_read_gguf_value(fp, elem_type) for _ in range(count)]
+        return [_read_gguf_value(fp, elem_type, _depth + 1) for _ in range(count)]
     raise ValueError(f"Unsupported GGUF metadata value type: {vtype}")
 
 
@@ -1952,7 +1958,12 @@ def read_gguf_lora(path: str) -> Dict[str, Any]:
         raw_align = metadata.get("general.alignment", GGUF_DEFAULT_ALIGNMENT)
         alignment = (
             int(raw_align)
-            if isinstance(raw_align, int) and not isinstance(raw_align, bool) and raw_align > 0
+            if (
+                isinstance(raw_align, int)
+                and not isinstance(raw_align, bool)
+                and 1 <= raw_align <= _MAX_GGUF_ALIGNMENT
+                and (raw_align & (raw_align - 1)) == 0
+            )
             else GGUF_DEFAULT_ALIGNMENT
         )
 
@@ -2001,6 +2012,8 @@ def read_gguf_lora(path: str) -> Dict[str, Any]:
             dims = ti["dims"]
             if len(dims) not in (2, 3):
                 raise ValueError(f"Unsupported tensor ndim={len(dims)} for {name!r} in {path!r}")
+            if any(d <= 0 for d in dims):
+                raise ValueError(f"Non-positive tensor dimension {dims} for {name!r} in {path!r}")
 
             n_elems = 1
             for d in dims:
@@ -2073,6 +2086,21 @@ def read_gguf_lora(path: str) -> Dict[str, Any]:
     }
 
 
+def _atomic_replace(src, dst, *, patience: float = 5.0) -> None:
+    """Retry-safe os.replace for Windows 11 where concurrent readers can raise PermissionError."""
+    deadline = time.monotonic() + patience
+    step = 0.02
+    while True:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if os.name != "nt" or time.monotonic() >= deadline:
+                raise
+            time.sleep(step)
+            step = min(step * 1.5, 0.25)
+
+
 def write_gguf_v3(
     output_path: str,
     kv_entries: Sequence[Tuple[str, int, Any]],
@@ -2085,8 +2113,8 @@ def write_gguf_v3(
     Each item in ``tensors`` is ``(name, dims, ggml_type, raw_bytes)``.
     Returns total bytes written.
     """
-    if alignment <= 0:
-        raise ValueError(f"Alignment must be positive (got {alignment})")
+    if alignment <= 0 or alignment > _MAX_GGUF_ALIGNMENT or (alignment & (alignment - 1)) != 0:
+        raise ValueError(f"Alignment must be a power of 2 in [1, {_MAX_GGUF_ALIGNMENT}] (got {alignment})")
 
     header = bytearray()
     header += GGUF_MAGIC
@@ -2115,10 +2143,13 @@ def write_gguf_v3(
     if out_path.parent and not out_path.parent.exists():
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    tmp_path = out_path.with_name(f".{out_path.name}.{os.getpid()}.tmp")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{out_path.name}.", suffix=".tmp", dir=str(out_path.parent))
+    tmp_path = Path(tmp_name)
+    fd_owned = True
     total_written = 0
     try:
-        with open(tmp_path, "wb") as fp:
+        with os.fdopen(fd, "wb") as fp:
+            fd_owned = False
             fp.write(header)
             total_written += len(header)
             for idx, (_name, _dims, _ttype, raw_bytes) in enumerate(tensors):
@@ -2129,8 +2160,15 @@ def write_gguf_v3(
                     total_written += len(pad)
                 fp.write(raw_bytes)
                 total_written += len(raw_bytes)
-        os.replace(tmp_path, out_path)
+            fp.flush()
+            os.fsync(fp.fileno())
+        _atomic_replace(tmp_path, out_path)
     except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         if tmp_path.exists():
             try:
                 tmp_path.unlink()
@@ -3299,18 +3337,28 @@ def convert_safetensors_to_gguf(
             raise FileNotFoundError(f"adapter_config.json not found: {config_path}")
         with open(config_path, "r", encoding="utf-8") as cf:
             config = json.load(cf)
+        if not isinstance(config, dict):
+            raise ValueError(f"adapter_config.json must be a JSON object: {config_path}")
 
     if alpha_override is not None:
+        if isinstance(alpha_override, bool):
+            raise ValueError(f"Invalid boolean alpha_override: {alpha_override!r}")
         lora_alpha = float(alpha_override)
     elif "lora_alpha" in config:
+        if isinstance(config["lora_alpha"], bool):
+            raise ValueError(f"Invalid boolean lora_alpha: {config['lora_alpha']!r}")
         lora_alpha = float(config["lora_alpha"])
         if config.get("use_rslora") and config.get("r"):
+            if isinstance(config["r"], bool):
+                raise ValueError(f"Invalid boolean rsLoRA rank r={config['r']!r}")
             r_val = float(config["r"])
             if r_val <= 0.0 or not math.isfinite(r_val):
                 raise ValueError(f"Invalid rsLoRA rank r={config['r']!r}")
             # Convert rsLoRA scaling (alpha / sqrt(r)) to equivalent standard (alpha_eff / r)
             lora_alpha = lora_alpha * math.sqrt(r_val)
     elif "r" in config:
+        if isinstance(config["r"], bool):
+            raise ValueError(f"Invalid boolean rank r={config['r']!r}")
         lora_alpha = float(config["r"])
     else:
         raise ValueError("Could not determine lora_alpha (missing adapter_config.json 'lora_alpha' and --alpha)")
@@ -3338,15 +3386,21 @@ def convert_safetensors_to_gguf(
                 continue
 
             gguf_name, base, role = mapped
+            if not isinstance(meta, dict):
+                raise ValueError(f"Invalid safetensors tensor metadata for {key!r}")
             dtype = str(meta["dtype"]).upper()
-            shape = [int(d) for d in meta["shape"]]
-            start, end = [int(x) for x in meta["data_offsets"]]
+            raw_shape = meta.get("shape")
+            raw_offsets = meta.get("data_offsets")
+            if not isinstance(raw_shape, list) or not isinstance(raw_offsets, list) or len(raw_offsets) != 2:
+                raise ValueError(f"Malformed safetensors shape/data_offsets for {key!r}")
+            shape = [int(d) for d in raw_shape]
+            start, end = int(raw_offsets[0]), int(raw_offsets[1])
             if start < 0 or end < start or data_base + end > st_file_size:
                 raise ValueError(
                     f"Invalid safetensors data_offsets [{start}, {end}) for {key!r} (file size {st_file_size})"
                 )
-            if len(shape) not in (2, 3):
-                raise ValueError(f"Unsupported tensor shape {shape} for {key!r}")
+            if len(shape) not in (2, 3) or any(d <= 0 for d in shape):
+                raise ValueError(f"Unsupported or non-positive tensor shape {shape} for {key!r}")
             n_elems = 1
             for d in shape:
                 n_elems *= d

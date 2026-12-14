@@ -198,8 +198,8 @@ void rows_tqp_fast_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* con
 
 // #5873: off unless STRATA_TQP_AVX2_FAST=1 (read once).  Our paired A/B (GCC, Ryzen 5 5600X) did not reproduce the PR's gain.
 bool tqp_fast_on() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_TQP_AVX2_FAST"); return v != nullptr && v[0] == '1'; }();
-    return on;
+    const char* v = std::getenv("STRATA_TQP_AVX2_FAST");
+    return v != nullptr && v[0] == '1';
 }
 
 }  // namespace

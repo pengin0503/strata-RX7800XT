@@ -13,11 +13,11 @@
                     // the routed ids + weights (and for the layers in STRATA_DBG_FEAT_LAYERS the router-input hidden state, bf16);
                     // STRATA_DBG_ROUTE_OVERRIDE=<file> replaces the routing of the layers listed in that file with the file's ids + weights.
                     {
-                        static const char* feat_path = env_cfg::dbg_feat_path();
-                        static const char* ovr_path = env_cfg::dbg_route_override_path();
+                        const char* feat_path = env_cfg::dbg_feat_path();
+                        const char* ovr_path = env_cfg::dbg_route_override_path();
                         if (feat_path != nullptr || ovr_path != nullptr) {
                             static std::FILE* ff = feat_path ? std::fopen(feat_path, "wb") : nullptr;
-                            static std::vector<bool> featl = [] {
+                            const std::vector<bool> featl = [] {
                                 std::vector<bool> r(64, false);
                                 const char* e = std::getenv("STRATA_DBG_FEAT_LAYERS");
                                 std::string s = e ? e : "3,4,15,16,27,28,39,40";
@@ -139,7 +139,7 @@
                     // and fused_ring() keep the shrink and this decision in step; this is the backstop for anything that
                     // drifts: a clear error, never a hang.
                     // STRATA_DBG_FORCE_SLOW_LAYER=1 (a test of the backstop): layer 0 counts as one the fused path does not take
-                    static const bool force_slow = [] { const char* e = std::getenv("STRATA_DBG_FORCE_SLOW_LAYER"); return e && e[0] == '1'; }();
+                    const bool force_slow = [] { const char* e = std::getenv("STRATA_DBG_FORCE_SLOW_LAYER"); return e && e[0] == '1'; }();
                     if ((!fused_l || (force_slow && l == 0)) && m.fused_bufs && T >= stream_all_min()) {
                         err = "prefill: the fused layout's MoE buffers are too small for layer " + std::to_string(l) +
                               "'s expert path at a chunk of " + std::to_string(T) + " tokens";

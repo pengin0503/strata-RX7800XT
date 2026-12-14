@@ -1,3 +1,4 @@
+#pragma once
 #ifndef STRATA_CORE_MIXED_COLD_QUANT_PLANNER_HPP
 #define STRATA_CORE_MIXED_COLD_QUANT_PLANNER_HPP
 // engine/include/strata/core/mixed_cold_quant_planner.hpp

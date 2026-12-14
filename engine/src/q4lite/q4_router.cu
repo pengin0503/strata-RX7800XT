@@ -2,6 +2,7 @@
 // last block to finish (ticket counter, self-resetting: graph safe).  Replaces gemv_f32 + route_topk + gemv_f32 (3 launches, ~15 us) of the MoE layer.
 // Also: gemv_f32_pair / gemv_bf16_pair, two matrices of the same shape over the same x in one launch (the GDN a / b projections).
 #include "q4_router.hpp"
+#include "strata/core/hip_wave32_primitives.cuh"
 
 #include <cstdint>
 #include "q4_env.hpp"
@@ -26,18 +27,7 @@ static __device__ __forceinline__ float q4_router_ldcg(const float* p) { return 
 #endif
 
 __device__ __forceinline__ void router_lds_barrier() {
-#if defined(STRATA_HIP_LDS_BARRIER)
     STRATA_HIP_LDS_BARRIER();
-#elif defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
-    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
-#elif defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
 }
 
 #if defined(__HIPCC__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32) && \

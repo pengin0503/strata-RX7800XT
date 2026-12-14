@@ -2,6 +2,8 @@
 
 // CUDA device intrinsics used by Strata kernels on supported wave32 HIP targets.
 // This header is included only from the HIP cuda_runtime compatibility shim.
+#include "../core/hip_wave32_primitives.cuh"
+
 #if defined(__HIPCC__)
 #include <hip/hip_version.h>
 
@@ -173,23 +175,9 @@ __device__ __forceinline__ unsigned match_any_sync(uint32_t mask, int value) {
     return m;
 }
 
-// WGP-safe LDS-only barrier for ROCm 10.2 clang on gfx11/gfx12 (prevents dropped lgkmcnt(0)/s_wait_dscnt).
+// WGP-safe LDS-only barrier for ROCm 10.2 clang on gfx11/gfx12 (delegates to canonical header).
 __device__ __forceinline__ void lds_barrier() {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) || \
-    defined(__gfx1170__) || defined(__gfx1171__) || defined(__gfx1172__)
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#elif defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1250__)
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    asm volatile("s_wait_dscnt 0x0" ::: "memory");
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
+    ::strata::core::hip_lds_barrier();
 }
 
 }  // namespace strata::hip_compat
@@ -213,8 +201,4 @@ __device__ __forceinline__ void lds_barrier() {
 // backoff hint, so use its smallest portable delay independently of CUDA cycle counts.
 #define __nanosleep(cycles) __builtin_amdgcn_s_sleep(1)
 
-#define STRATA_HIP_LDS_BARRIER() (::strata::hip_compat::lds_barrier())
-
-#else
-#define STRATA_HIP_LDS_BARRIER() __syncthreads()
 #endif  // defined(__HIPCC__)

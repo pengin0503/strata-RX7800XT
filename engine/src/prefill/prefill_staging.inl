@@ -52,7 +52,7 @@ struct Stager {
                 // --aux-cpus: the copy threads go to the spare CPUs with the other helpers; STRATA_AUX_STAGER=0 leaves them where
                 // they were created (a small spare set would then hold all of them: it limits the copy rate of a long read)
                 strata::platform::name_this_thread("strata-stage");
-                static const bool keep = [] { const char* v = std::getenv("STRATA_AUX_STAGER"); return v != nullptr && std::atoi(v) == 0; }();
+                const bool keep = [] { const char* v = std::getenv("STRATA_AUX_STAGER"); return v != nullptr && std::atoi(v) == 0; }();
                 if (keep) strata::aux_cpus::note_owned_thread();
                 else strata::aux_cpus::pin_current_thread();
                 work();
@@ -469,12 +469,9 @@ struct Prefill::Impl {
     int32_t* tp_ref_ids = nullptr;
     size_t tp_ref_sc_n = 0, tp_ref_ids_n = 0;
     int64_t sel_batch = [] {
-        static const int64_t kSelBatch = [] {
-            const char* v = std::getenv("STRATA_QSA_SEL_BATCH");
-            const int b = v ? std::atoi(v) : 256;
-            return (b >= 16 && b <= 256) ? (int64_t) b : (int64_t) 256;
-        }();
-        return kSelBatch;
+        const char* v = std::getenv("STRATA_QSA_SEL_BATCH");
+        const int b = v ? std::atoi(v) : 256;
+        return (b >= 16 && b <= 256) ? (int64_t) b : (int64_t) 256;
     }(), max_blocks = 0;
     float* attn_scratch = nullptr;
     int64_t attn_batch = 32, cap = 0;

@@ -1201,7 +1201,7 @@ def run_connect(a: argparse.Namespace) -> int:
             from strata_cli.launch import check
             results = check.run_checks(h.id if not h.built_in else "opencode", tgt.url, key, tgt.model)
             passed = all(r.ok for r in results)
-            payload["checks"] = [{"name": r.name, "ok": r.ok, "detail": r.detail, "seconds": round(r.seconds, 1) if isinstance(r.seconds, (int, float)) and math.isfinite(r.seconds) else None} for r in results]
+            payload["checks"] = [{"name": r.name, "ok": r.ok, "detail": r.detail, "seconds": round(r.seconds, 1) if isinstance(r.seconds, (int, float)) and not isinstance(r.seconds, bool) and math.isfinite(r.seconds) else None} for r in results]
             payload["checked_server"] = tgt.url
             payload["ok"] = passed
             if not passed:
@@ -1261,7 +1261,7 @@ def run_connect(a: argparse.Namespace) -> int:
         _say("Checking: one prompt and one tool call, sent the way this app sends them (this can take a minute).")
         results = check.run_checks(h.id if not h.built_in else "opencode", tgt.url, key, tgt.model)
         for r in results:
-            sec_txt = f"{r.seconds:.0f} s" if isinstance(r.seconds, (int, float)) and math.isfinite(r.seconds) else "-- s"
+            sec_txt = f"{r.seconds:.0f} s" if isinstance(r.seconds, (int, float)) and not isinstance(r.seconds, bool) and math.isfinite(r.seconds) else "-- s"
             _say(f"{'PASS' if r.ok else 'FAIL'} {r.name}: {r.detail} ({sec_txt})")
         if not all(r.ok for r in results):
             return 1

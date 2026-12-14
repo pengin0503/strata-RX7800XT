@@ -5,6 +5,7 @@
 //   3. Linux amdgpu sysfs VRAM accounting (STRATA_SYSFS_VRAM_ACCOUNTING=1, vLLM#70422)
 //
 // All feature flags default OFF (Delta-KLD = 0.0). Pure C++17, host-testable without GPU headers.
+#pragma once
 #ifndef STRATA_CORE_MIRA_HOT_STAGE_CACHE_HPP
 #define STRATA_CORE_MIRA_HOT_STAGE_CACHE_HPP
 

@@ -27,14 +27,7 @@
 #include "strata/kernels/gdn_pairing.hpp"
 #include "strata/kernels/kv_mall_hint.hpp"
 
-#ifndef STRATA_HIP_LDS_BARRIER
-#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__))
-// WGP-safe LDS-only barrier for RDNA3 (gfx1101, ROCm 10.2): waits on lgkmcnt(0) without draining in-flight vmcnt.
-#define STRATA_HIP_LDS_BARRIER()                                            do {                                                                        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");         __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));                         __builtin_amdgcn_s_barrier();                                           __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");     } while (0)
-#else
-#define STRATA_HIP_LDS_BARRIER() __syncthreads()
-#endif
-#endif
+#include "strata/core/hip_wave32_primitives.cuh"
 
 namespace strata::prefill {
 namespace {

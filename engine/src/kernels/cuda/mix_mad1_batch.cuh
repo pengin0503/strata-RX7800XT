@@ -11,36 +11,7 @@ namespace {
 // ds_swizzle + permlanex16 on other AMD Wave32, __shfl_xor on Wave64,
 // and __shfl_xor_sync on CUDA).
 __device__ __forceinline__ float mix_batch_wave32_sum(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
-    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
-    defined(__gfx1200__) || defined(__gfx1201__)
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false));
-#else
-    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x8000 | (1 << 10) | 0x1F));
-    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x8000 | (2 << 10) | 0x1F));
-    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x8000 | (4 << 10) | 0x1F));
-    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x8000 | (8 << 10) | 0x1F));
-#endif
-    const int b16 = __float_as_int(v);
-    v += __int_as_float(__builtin_amdgcn_permlanex16(b16, b16, 0x76543210u, 0xfedcba98u, false, false));
-    return v;
-#elif defined(__HIP_PLATFORM_AMD__)
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        v += __shfl_xor(v, off, 32);
-    }
-    return v;
-#else
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        v += __shfl_xor_sync(0xffffffffu, v, off, 32);
-    }
-    return v;
-#endif
+    return strata::core::wave32_reduce_sum_f32_asc(v);
 }
 
 __device__ __forceinline__ void mix_batch_lds_barrier() {

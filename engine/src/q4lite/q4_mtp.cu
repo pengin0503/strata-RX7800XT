@@ -1,6 +1,7 @@
 // src/q4lite/q4_mtp.cu - see q4_mtp.hpp.  The MTP layer on plain fp32 weights (BF16 on file, widened at load), the routed experts through KEXP's kernels (the sidecar's own
 // Section 3 / 4, layer_base 0), the attention through q4_attn (own KV cache and indexer state), and the greedy speculative loop.
 #include "q4_mtp.hpp"
+#include "strata/core/hip_wave32_primitives.cuh"
 #include "strata/core/format_agnostic_opt.hpp"
 #include "strata/core/phase_sampling.hpp"
 #include "strata/spec/mtp_cum_window.hpp"

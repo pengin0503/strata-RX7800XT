@@ -614,8 +614,8 @@ struct InkSyRunner {
     const float* df32(const std::string& n) const { return reinterpret_cast<const float*>(mod->man.get_d(n).dev_ptr); }
 
     static bool sy_graph_enabled() {
-        static const bool v = [] { const char* e = std::getenv("INK_SY_GRAPH"); return e && e[0] == '1'; }();
-        return v;
+        const char* e = std::getenv("INK_SY_GRAPH");
+        return e && e[0] == '1';
     }
 
     // Records enqueue() into a command graph (once per key) and submits it. False when the graph extension or the backend

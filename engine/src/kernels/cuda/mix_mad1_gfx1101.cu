@@ -10,6 +10,7 @@
 #include "strata/kernels/mix_mad1_gfx1101.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strata/core/hip_wave32_primitives.cuh"
 #include <hip/hip_fp16.h>
 #include <hipblaslt/hipblaslt.h>
 #include <mutex>
@@ -39,10 +40,7 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "mix_mad1_gfx1101.cu requires Wave3
 
 // WGP-safe LDS-only barrier (lgkmcnt(0) + s_barrier; leaves global VMEM prefetches in flight).
 __device__ __forceinline__ void mix_lds_barrier() {
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+    STRATA_HIP_LDS_BARRIER();
 }
 
 template <int Off>

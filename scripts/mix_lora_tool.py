@@ -59,6 +59,9 @@ import os
 import shlex
 import struct
 import sys
+import tempfile
+import time
+import urllib.parse
 import urllib.request
 from typing import Any, BinaryIO, Dict, List, Optional, Sequence, Tuple
 
@@ -569,10 +572,15 @@ def _read_gguf_str(fp: BinaryIO) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
-def _skip_gguf_val(fp: BinaryIO, vtype: int) -> None:
+_MAX_GGUF_ARRAY_DEPTH = 16
+
+
+def _skip_gguf_val(fp: BinaryIO, vtype: int, _depth: int = 0) -> None:
+    if _depth > _MAX_GGUF_ARRAY_DEPTH:
+        raise ValueError(f"GGUF metadata nesting depth exceeds limit ({_MAX_GGUF_ARRAY_DEPTH})")
     st = _GGUF_SCALAR_STRUCTS.get(vtype)
     if st is not None:
-        fp.seek(st.size, os.SEEK_CUR)
+        _read_exact(fp, st.size)
     elif vtype == 8:  # STRING
         length = _read_u64(fp)
         if length > _MAX_GGUF_STR_LEN:
@@ -588,7 +596,7 @@ def _skip_gguf_val(fp: BinaryIO, vtype: int) -> None:
             fp.seek(elem_st.size * count, os.SEEK_CUR)
         else:
             for _ in range(count):
-                _skip_gguf_val(fp, elem_type)
+                _skip_gguf_val(fp, elem_type, _depth + 1)
     else:
         raise ValueError(f"Unsupported GGUF metadata value type: {vtype}")
 
@@ -2220,6 +2228,8 @@ def resolve_hf_download_url(adapter_id: str, *, revision: str = "main") -> str:
     repo = str(meta["repo"]).strip("/")
     hf_file_path = str(meta["hf_file_path"]).lstrip("/")
     rev = str(revision or "main").strip("/")
+    if not rev or ".." in rev or any(c in rev for c in ("/", "\\", "?", "#", "\x00")) or any(c.isspace() for c in rev):
+        raise ValueError(f"Unsafe HuggingFace revision identifier: {revision!r}")
     return f"https://huggingface.co/{repo}/resolve/{rev}/{hf_file_path}"
 
 
@@ -2327,28 +2337,64 @@ def _quantize_downloaded_gguf_to_q8_0(input_path: str, output_path: str) -> Dict
     }
 
 
+def _atomic_replace(src, dst, *, patience: float = 5.0) -> None:
+    """Retry-safe os.replace for Windows 11 where concurrent readers can raise PermissionError."""
+    deadline = time.monotonic() + patience
+    step = 0.02
+    while True:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if os.name != "nt" or time.monotonic() >= deadline:
+                raise
+            time.sleep(step)
+            step = min(step * 1.5, 0.25)
+
+
 def _download_file_streaming(url: str, dest_path: str) -> int:
-    """Download ``url`` to ``dest_path`` atomically via a ``.part`` temporary file."""
+    """Download ``url`` to ``dest_path`` atomically via a unique ``.part`` temporary file."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise ValueError(f"Refusing non-HTTPS or malformed download URL: {url!r}")
     parent = os.path.dirname(os.path.abspath(dest_path))
     if parent:
         os.makedirs(parent, exist_ok=True)
     headers = {"User-Agent": "strata-mix-lora-tool/1.0"}
+    host = parsed.hostname.lower()
     hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_HUB_TOKEN")
-    if hf_token:
+    if hf_token and (host == "huggingface.co" or host.endswith(".huggingface.co")):
         headers["Authorization"] = f"Bearer {hf_token.strip()}"
     req = urllib.request.Request(url, headers=headers)
-    tmp_path = f"{dest_path}.part"
+    fd, tmp_path = tempfile.mkstemp(prefix=f".{os.path.basename(dest_path)}.", suffix=".part", dir=parent or ".")
+    fd_owned = True
     total = 0
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp, open(tmp_path, "wb") as fp:
+        with urllib.request.urlopen(req, timeout=120) as resp, os.fdopen(fd, "wb") as fp:
+            fd_owned = False
+            expected_len: Optional[int] = None
+            raw_cl = resp.headers.get("Content-Length") if getattr(resp, "headers", None) is not None else None
+            if raw_cl is not None and str(raw_cl).strip().isdigit():
+                expected_len = int(str(raw_cl).strip())
             while True:
                 chunk = resp.read(1024 * 1024)
                 if not chunk:
                     break
                 fp.write(chunk)
                 total += len(chunk)
-        os.replace(tmp_path, dest_path)
+            fp.flush()
+            os.fsync(fp.fileno())
+        if total == 0:
+            raise ValueError(f"Empty download response from {url!r}")
+        if expected_len is not None and total != expected_len:
+            raise ValueError(f"Truncated download from {url!r}: expected {expected_len} bytes, got {total}")
+        _atomic_replace(tmp_path, dest_path)
     except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         if os.path.exists(tmp_path):
             try:
                 os.remove(tmp_path)

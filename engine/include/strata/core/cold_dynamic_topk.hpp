@@ -1,3 +1,4 @@
+#pragma once
 #ifndef STRATA_CORE_COLD_DYNAMIC_TOPK_HPP
 #define STRATA_CORE_COLD_DYNAMIC_TOPK_HPP
 // engine/include/strata/core/cold_dynamic_topk.hpp

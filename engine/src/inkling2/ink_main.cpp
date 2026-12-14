@@ -745,10 +745,12 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
         int32_t next = argmax_f32(logits.data(), V);
         out.assign(1, next);
         int pos = P;
-        static const bool dump_steps = [] { const char* e = std::getenv("STRATA_SPEC_CHECK_STEPS"); return e && e[0] == '1'; }();
+        const char* e_steps = std::getenv("STRATA_SPEC_CHECK_STEPS");
+        const bool dump_steps = e_steps && e_steps[0] == '1';
         // STRATA_SPEC_CHECK_SNAP=1: value-neutral work between the prompt and the first decode step (a ShortConv snapshot: allocations
         // and two read-only kernels, what a prompt checkpoint save does); the answer must not change
-        static const bool neutral_snap = [] { const char* e = std::getenv("STRATA_SPEC_CHECK_SNAP"); return e && e[0] == '1'; }();
+        const char* e_snap = std::getenv("STRATA_SPEC_CHECK_SNAP");
+        const bool neutral_snap = e_snap && e_snap[0] == '1';
         if (neutral_snap) backend->snapshot_slot(0);
         if (hashes && dump_steps) printf("[steps] prefill %016llx top1 %d\n", static_cast<unsigned long long>(fnv_f32(logits.data(), V)), next);
         while (static_cast<int>(out.size()) < n_gen) {

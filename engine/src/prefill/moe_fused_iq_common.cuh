@@ -11,8 +11,8 @@ void ck(cudaError_t e, const char* what) {
 
 // STRATA_PF_SYNC_DEBUG=1 (a diagnostic, #7115): synchronize after each fused expert launch and print details on error.
 bool sync_debug() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_PF_SYNC_DEBUG"); return v != nullptr && v[0] == '1'; }();
-    return on;
+    const char* v = std::getenv("STRATA_PF_SYNC_DEBUG");
+    return v != nullptr && v[0] == '1';
 }
 template <class B>
 void dbg_sync(cudaStream_t s, const char* stage, const B& b, int gu_type, int d_type, int64_t n, int n_expert, int ww, unsigned grid) {

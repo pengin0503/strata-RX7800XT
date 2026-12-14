@@ -171,14 +171,28 @@ function loadPrefs(): Prefs {
     try {
       const raw = safeLocalStorageGet(key);
       if (!raw) continue;
-      const parsed = JSON.parse(raw) as Partial<Prefs>;
+      const rawParsed: unknown = JSON.parse(raw);
+      if (!rawParsed || typeof rawParsed !== 'object' || Array.isArray(rawParsed)) continue;
+      const parsed = rawParsed as Partial<Prefs>;
       const price = Number(parsed.electricityPrice);
       const checkedAt = Number(parsed.lastAutoUpdateCheckAt);
+      const theme = parsed.theme === 'light' || parsed.theme === 'dark' || parsed.theme === 'system' ? parsed.theme : PREFS_DEFAULTS.theme;
+      const contrast = parsed.contrast === 'standard' || parsed.contrast === 'high' ? parsed.contrast : PREFS_DEFAULTS.contrast;
+      const density = parsed.density === 'comfortable' || parsed.density === 'compact' ? parsed.density : PREFS_DEFAULTS.density;
+      const motion = parsed.motion === 'system' || parsed.motion === 'reduced' ? parsed.motion : PREFS_DEFAULTS.motion;
+      const transparency = parsed.transparency === 'translucent' || parsed.transparency === 'opaque' ? parsed.transparency : PREFS_DEFAULTS.transparency;
       return {
         ...PREFS_DEFAULTS,
         ...parsed,
         language: validLanguage(parsed.language) ? parsed.language : 'en',
         fontFamily: typeof parsed.fontFamily === 'string' ? parsed.fontFamily.slice(0, 128).replace(CTRL_CHARS_RE, '') : '',
+        theme,
+        contrast,
+        rail: parsed.rail === true,
+        focus: parsed.focus === true,
+        density,
+        motion,
+        transparency,
         ...savedSizes(parsed, CONTENT_FS_MIN, CONTENT_FS_MAX),
         sizeDefaults: SIZE_DEFAULTS_VERSION,
         electricityPrice: Number.isFinite(price) && price > 0 && price < 1000 ? price : 0,
@@ -193,6 +207,7 @@ function loadPrefs(): Prefs {
         whileBusy: validWhileBusy(parsed.whileBusy) ? parsed.whileBusy : 'wait',
         replyWidth: validReplyWidth(parsed.replyWidth),
         chatDefaults: validChatDefaults(parsed.chatDefaults),
+        shareTelemetry: parsed.shareTelemetry === true,
       };
     } catch {
       /* fall through to the next key */
@@ -616,10 +631,16 @@ export function exportConversation() {
   if (!session) return;
   const text = '# ' + session.title + '\n\n' + session.messages.map(m => '## ' + m.role + '\n\n' + (m.role === 'assistant' ? tidyAnswer(m.content) : m.content)).join('\n\n');
   const url = URL.createObjectURL(new Blob([text], { type: 'text/markdown' }));
-  const safeName = session.title.replace(SAFE_FILENAME_RE, '').trim().slice(0, 60) || 'conversation';
+  const rawSafeName = session.title.replace(SAFE_FILENAME_RE, '').trim().slice(0, 60);
+  const safeName = !rawSafeName || rawSafeName === '.' || rawSafeName === '..' ? 'conversation' : rawSafeName;
   const a = document.createElement('a'); a.href = url; a.download = safeName + '.md'; a.style.display = 'none';
-  document.body.append(a); a.click(); a.remove();
-  setTimeout(() => { try { URL.revokeObjectURL(url); } catch { } }, 1000);
+  try {
+    document.body.append(a);
+    a.click();
+  } finally {
+    a.remove();
+    setTimeout(() => { try { URL.revokeObjectURL(url); } catch { } }, 1000);
+  }
 }
 
 /* --------------------------------------------------------------- streaming */
@@ -822,12 +843,12 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
           }
         } else if (type === 'queued-release') {
           const left = Array.isArray(frame.messages) ? frame.messages.flatMap(q => (q && typeof (q as { text?: unknown }).text === 'string' ? [String((q as { text: string }).text)] : [])) : [];
-          if (left.length) releasedMessages.set(sessionId, [...(releasedMessages.get(sessionId) ?? []), ...left]);
+          if (left.length) releasedMessages.set(sessionId, [...(releasedMessages.get(sessionId) ?? []), ...left].slice(-50));
         } else if (type === 'plan-step') {
           /* handled via plan frame */
         } else if (type === 'notice') {
           const code = String(frame.code ?? 'notice');
-          if (!noticed.has(code)) { noticed.add(code); pushToast('info', 'Agent', plainFailureText(String(frame.message ?? '')).message); }
+          if (!noticed.has(code)) { if (noticed.size >= 200) noticed.clear(); noticed.add(code); pushToast('info', 'Agent', plainFailureText(String(frame.message ?? '')).message); }
         } else if (type === 'agent-question') {
           addAgentAsk(sessionId, frame);
         } else if (type === 'agent-question-end') {
@@ -1001,7 +1022,7 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
         ...(cur?.preferences?.rx7800xtOverrides ?? {}),
         ...(Number.isFinite(detail.temperature) ? { temperature: detail.temperature } : {}),
         ...(Number.isFinite(detail.budget.nCtx) && detail.budget.nCtx > 0 ? { nCtx: detail.budget.nCtx } : {}),
-        osProfile: detail.budget.osProfile,
+        ...(typeof detail.budget.osProfile === 'string' && detail.budget.osProfile ? { osProfile: detail.budget.osProfile } : {}),
       },
     };
     if (Number.isFinite(detail.thinkBudget) && detail.thinkBudget >= 0) patch.thinkingBudget = detail.thinkBudget;
@@ -1032,6 +1053,6 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
     const found = state.library?.variants.find(v => v.id === detail.path || v.name === detail.name);
     if (!found) { try { clearLastLoadedModel(); } catch { } go('models'); return; }
     rxReloadInFlight = true;
-    void loadVariant(found.id).then((ok) => { if (!ok) go('models'); else selectRemoteModel(null); }).finally(finish);
+    void loadVariant(found.id).then((ok) => { if (!ok) go('models'); else selectRemoteModel(null); }).catch(() => { go('models'); }).finally(finish);
   });
 }

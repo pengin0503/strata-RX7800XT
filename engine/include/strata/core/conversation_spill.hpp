@@ -1,3 +1,4 @@
+#pragma once
 #ifndef STRATA_CORE_CONVERSATION_SPILL_HPP
 #define STRATA_CORE_CONVERSATION_SPILL_HPP
 // SSD tier of the conversation cache: per-process/persistent spill namespace, budget, cost model, and background writer.

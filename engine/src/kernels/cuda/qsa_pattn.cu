@@ -16,9 +16,7 @@
 #include "strata/core/geometry.hpp"
 
 #include <cuda_runtime.h>
-#ifndef STRATA_HIP_LDS_BARRIER
-#define STRATA_HIP_LDS_BARRIER() __syncthreads()
-#endif
+#include "strata/core/hip_wave32_primitives.cuh"
 
 #include <atomic>
 #include <cfloat>

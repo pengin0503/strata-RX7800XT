@@ -56,7 +56,7 @@ import tarfile
 import tempfile
 import urllib.request
 import zipfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 REPO = Path(__file__).resolve().parents[2]
 ROOT = REPO / "terminal"          # the Terminal's source tree: the same layout as the archive
@@ -498,21 +498,34 @@ def add_installer(folder: Path, source: Path = ROOT) -> dict:
 
 
 def _safe_extract_tar(tf: tarfile.TarFile, dest: Path) -> None:
-    if hasattr(tarfile, "tar_filter"):
-        tf.extractall(dest, filter="tar")
-        return
-    base = dest.resolve()
-    for member in tf.getmembers():
-        if member.isdev() or member.isfifo():
-            raise SystemExit(f"refusing unsafe tar special file: {member.name}")
-        target = (base / member.name).resolve()
-        if target != base and base not in target.parents:
-            raise SystemExit(f"refusing tar path traversal: {member.name}")
-        if member.issym() or member.islnk():
-            link_target = (target.parent / member.linkname).resolve() if member.issym() else (base / member.linkname).resolve()
-            if link_target != base and base not in link_target.parents:
-                raise SystemExit(f"refusing tar link traversal: {member.name} -> {member.linkname}")
-    tf.extractall(dest)
+    dest_resolved = dest.resolve()
+    members = tf.getmembers()
+    for m in members:
+        raw_name = m.name
+        if not raw_name or "\x00" in raw_name:
+            raise SystemExit(f"refusing unsafe tar member path: {raw_name!r}")
+        if raw_name.startswith(("/", "\\")) or PureWindowsPath(raw_name).drive or (len(raw_name) >= 2 and raw_name[1] == ":"):
+            raise SystemExit(f"refusing absolute or drive-qualified tar member path: {raw_name!r}")
+        parts = [p for p in raw_name.replace("\\", "/").split("/") if p not in ("", ".")]
+        if any(p == ".." for p in parts):
+            raise SystemExit(f"refusing tar path traversal: {raw_name!r}")
+        target = (dest_resolved.joinpath(*parts) if parts else dest_resolved).resolve()
+        if os.path.commonpath([str(dest_resolved), str(target)]) != str(dest_resolved):
+            raise SystemExit(f"refusing tar member escaping destination: {raw_name!r}")
+        if m.isdev() or m.ischr() or m.isblk() or m.isfifo():
+            raise SystemExit(f"refusing unsafe tar special file: {raw_name!r}")
+        if m.issym() or m.islnk():
+            link_raw = m.linkname
+            if not link_raw or "\x00" in link_raw or link_raw.startswith(("/", "\\")) or PureWindowsPath(link_raw).drive or (len(link_raw) >= 2 and link_raw[1] == ":"):
+                raise SystemExit(f"refusing unsafe tar link target: {raw_name!r} -> {link_raw!r}")
+            base = target.parent if m.issym() else dest_resolved
+            link_target = (base / link_raw.replace("\\", "/")).resolve()
+            if os.path.commonpath([str(dest_resolved), str(link_target)]) != str(dest_resolved):
+                raise SystemExit(f"refusing tar link traversal: {raw_name!r} -> {link_raw!r}")
+    try:
+        tf.extractall(dest_resolved, members=members, filter="tar")
+    except TypeError:
+        tf.extractall(dest_resolved, members=members)
 
 
 def write_archive(root: Path, name: str, out_dir: Path, kind: str) -> Path:

@@ -1,3 +1,4 @@
+#pragma once
 #ifndef STRATA_CORE_RESIDENT_RAM_COPY_HPP
 #define STRATA_CORE_RESIDENT_RAM_COPY_HPP
 // The resident RAM copy of the experts: how STRATA_RESIDENT_PIN is read, the mode the automatic RAM copy takes when the

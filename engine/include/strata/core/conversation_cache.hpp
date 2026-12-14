@@ -1,3 +1,4 @@
+#pragma once
 #ifndef STRATA_CORE_CONVERSATION_CACHE_HPP
 #define STRATA_CORE_CONVERSATION_CACHE_HPP
 // CPU-only ownership and matching policy for parked conversations (token, image, and steering match required).

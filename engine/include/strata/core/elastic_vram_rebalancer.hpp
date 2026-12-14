@@ -1,3 +1,4 @@
+#pragma once
 #ifndef STRATA_CORE_ELASTIC_VRAM_REBALANCER_HPP
 #define STRATA_CORE_ELASTIC_VRAM_REBALANCER_HPP
 // engine/include/strata/core/elastic_vram_rebalancer.hpp

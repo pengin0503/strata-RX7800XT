@@ -16,9 +16,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include "strata/kernels/dp4a.hpp"
-#ifndef STRATA_HIP_LDS_BARRIER
-#define STRATA_HIP_LDS_BARRIER() __syncthreads()
-#endif
+#include "strata/core/hip_wave32_primitives.cuh"
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>

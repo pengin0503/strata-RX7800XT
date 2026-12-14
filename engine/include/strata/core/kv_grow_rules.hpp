@@ -10,6 +10,7 @@
 // experts from, and at least one donatable slot (below `top` above `floor`, or above `top` up to `top_cap`); without one
 // of those the K/V still grows, from new VRAM alone. (Before, the whole elastic K/V was switched off in that case while
 // its pools stayed at their first cells, and a longer prompt wrote past them: an illegal memory access.)
+#pragma once
 #ifndef STRATA_CORE_KV_GROW_RULES_HPP
 #define STRATA_CORE_KV_GROW_RULES_HPP
 

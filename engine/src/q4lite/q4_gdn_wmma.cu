@@ -4,6 +4,7 @@
 #include "q4_gdn_tc.hpp"
 
 #include <cuda_runtime.h>
+#include "strata/core/hip_wave32_primitives.cuh"
 
 #include <cstdint>
 #include <cstring>

@@ -29,12 +29,9 @@ inline bool xmx_enabled() {
 }
 
 inline int xmx_moe_min_n() {
-    static const int v = [] {
-        const char* e = std::getenv("INK_SYCL_XMX_MOE_MIN_N");
-        if (e && e[0]) return std::max(1, std::atoi(e));
-        return 12;
-    }();
-    return v;
+    const char* e = std::getenv("INK_SYCL_XMX_MOE_MIN_N");
+    if (e && e[0]) return std::max(1, std::atoi(e));
+    return 12;
 }
 
 struct InkSyXmxScratch {

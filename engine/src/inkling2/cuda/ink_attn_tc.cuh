@@ -576,18 +576,12 @@ inline int splits_cur() {
 // K/V tile buffers in shared memory: 2 = one barrier per tile (35 KB per block, 2 blocks per SM), 1 = two barriers (18 KB). D = tiles of raw K/V in flight per
 // thread (registers). STRATA_INK_TC_ATTN_NBUF=1|2 and STRATA_INK_TC_ATTN_DEPTH=1|2|3 pick them for the A/B runs.
 inline int nbuf_cfg() {
-    static const int v = [] {
-        const char* e = std::getenv("STRATA_INK_TC_ATTN_NBUF");
-        return (e && e[0] == '1') ? 1 : 2;
-    }();
-    return v;
+    const char* e = std::getenv("STRATA_INK_TC_ATTN_NBUF");
+    return (e && e[0] == '1') ? 1 : 2;
 }
 inline int depth_cfg() {
-    static const int v = [] {
-        const char* e = std::getenv("STRATA_INK_TC_ATTN_DEPTH");
-        return (e && e[0] >= '1' && e[0] <= '3') ? (e[0] - '0') : 2;
-    }();
-    return v;
+    const char* e = std::getenv("STRATA_INK_TC_ATTN_DEPTH");
+    return (e && e[0] >= '1' && e[0] <= '3') ? (e[0] - '0') : 2;
 }
 
 template <int FMT, int NBUF, int D>

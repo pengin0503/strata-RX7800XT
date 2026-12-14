@@ -279,25 +279,28 @@ struct InkSharedCfg {
     bool all = false;   // also the visits whose K/V is entirely in VRAM
 };
 
-inline const InkSharedCfg& ink_verify_shared_cfg() {
-    static const InkSharedCfg cfg = [] {
-        InkSharedCfg c;
-        const char* e = std::getenv("STRATA_INK_VERIFY_SHARED_KV");
-        if (!e || !e[0] || e[0] == '0') return c;
-        c.all = (e[0] == 'a' || e[0] == 'A');
-        int rg = 8;
-        if (const char* r = std::getenv("STRATA_INK_VERIFY_SHARED_ROWS")) rg = std::atoi(r);
-        if (!(rg == 1 || rg == 2 || rg == 4 || rg == 6 || rg == 8)) rg = 8;
+inline InkSharedCfg ink_verify_shared_cfg() {
+    InkSharedCfg c;
+    const char* e = std::getenv("STRATA_INK_VERIFY_SHARED_KV");
+    if (!e || !e[0] || e[0] == '0') return c;
+    c.all = (e[0] == 'a' || e[0] == 'A');
+    int rg = 8;
+    if (const char* r = std::getenv("STRATA_INK_VERIFY_SHARED_ROWS")) rg = std::atoi(r);
+    if (!(rg == 1 || rg == 2 || rg == 4 || rg == 6 || rg == 8)) rg = 8;
+    static int checked_rg[9] = {};   // 0 unchecked, 1 passed, -1 failed
+    if (checked_rg[rg] == 0) {
         if (!ink_shared_selfcheck(rg)) {
+            checked_rg[rg] = -1;
             std::fprintf(stderr, "[InkCUDA] STRATA_INK_VERIFY_SHARED_KV: the one-read verify kernel does not reproduce the old kernel's bits on this build / card: left OFF\n");
             return c;
         }
-        c.rg = rg;
+        checked_rg[rg] = 1;
         std::fprintf(stderr, "[InkCUDA] STRATA_INK_VERIFY_SHARED_KV: verify steps read each KV cell once per group of %d rows (%s); bit-identical to the old kernel (start-up check passed)\n",
                      rg, c.all ? "every global visit" : "global visits with a host tail");
-        return c;
-    }();
-    return cfg;
+    }
+    if (checked_rg[rg] < 0) return c;
+    c.rg = rg;
+    return c;
 }
 
 // Launch the shared kernel for the given row-group size.  Returns false when it does not apply (the caller launches the old kernel).

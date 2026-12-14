@@ -24,6 +24,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include "strata/core/hip_wave32_primitives.cuh"
 #include <cstdlib>
 #include <cstring>
 #include <type_traits>
@@ -93,14 +94,7 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "gfx1101_fused_dequant_gemv.cuh req
 
 // WGP-safe LDS-only barrier (lgkmcnt(0) + s_barrier; leaves global VMEM prefetches in flight).
 __device__ __forceinline__ void gfx1101_lds_barrier() {
-#if defined(__HIP_DEVICE_COMPILE__)
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
+    STRATA_HIP_LDS_BARRIER();
 }
 
 template <typename T>

@@ -62,19 +62,33 @@ export interface StreamEvent {
   data: Record<string, unknown>;
 }
 
+function parseObjectFrame(raw: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Subscribe to the host event stream. Returns an unsubscribe function. */
 export function onEvent(handler: (e: StreamEvent) => void, onStatus?: (s: 'live' | 'offline') => void) {
   let source: EventSource | undefined;
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  let reconnectDelayMs = 2000;
   let closed = false;
   let seenAt = Date.now();
   const names = ['engine', 'monitor', 'models', 'native', 'image-models', 'runtime', 'providers', 'serving', 'download', 'log', 'setup', 'skills', 'task', 'goal', 'timeskip', 'plan', 'queue', 'chats', 'chat-wake', 'browser-view'];
   const scheduleReconnect = () => {
     if (closed || reconnectTimer !== undefined) return;
+    const delay = reconnectDelayMs;
+    reconnectDelayMs = Math.min(15000, reconnectDelayMs * 2);
     reconnectTimer = setTimeout(() => {
       reconnectTimer = undefined;
       connect();
-    }, 2000);
+    }, delay);
   };
   const connect = () => {
     if (closed) return;
@@ -95,11 +109,17 @@ export function onEvent(handler: (e: StreamEvent) => void, onStatus?: (s: 'live'
       current.addEventListener(name, ((ev: MessageEvent) => {
         if (closed || source !== current) return;
         seenAt = Date.now();
-        try { handler({ event: name, data: JSON.parse(ev.data) as Record<string, unknown> }); }
-        catch { /* Ignore malformed frames without losing valid state. */ }
+        reconnectDelayMs = 2000;
+        const data = parseObjectFrame(String(ev.data ?? ''));
+        if (data) handler({ event: name, data });
       }) as EventListener);
     }
-    current.addEventListener('open', () => { if (closed || source !== current) return; seenAt = Date.now(); onStatus?.('live'); });
+    current.addEventListener('open', () => {
+      if (closed || source !== current) return;
+      seenAt = Date.now();
+      reconnectDelayMs = 2000;
+      onStatus?.('live');
+    });
     current.addEventListener('error', () => {
       if (closed || source !== current) return;
       onStatus?.('offline');
@@ -108,8 +128,9 @@ export function onEvent(handler: (e: StreamEvent) => void, onStatus?: (s: 'live'
     current.addEventListener('message', ev => {
       if (closed || source !== current) return;
       seenAt = Date.now();
-      try { handler({ event: 'message', data: JSON.parse((ev as MessageEvent).data) as Record<string, unknown> }); }
-      catch { /* Ignore malformed frames. */ }
+      reconnectDelayMs = 2000;
+      const data = parseObjectFrame(String((ev as MessageEvent).data ?? ''));
+      if (data) handler({ event: 'message', data });
     });
   };
   connect();
@@ -175,17 +196,20 @@ export async function streamPost(
       }
       if (signal?.aborted) break;
       buffer += decoder.decode(value, { stream: true });
+      if (buffer.length > MAX_STREAM_LINE_CHARS && !buffer.includes('\n')) {
+        throw new ApiError('Stream frame exceeded maximum size', 413);
+      }
       let start = 0;
       let idx: number;
       while ((idx = buffer.indexOf('\n', start)) >= 0) {
+        if (idx - start > MAX_STREAM_LINE_CHARS) {
+          throw new ApiError('Stream frame exceeded maximum size', 413);
+        }
         const line = buffer.slice(start, idx).trim();
         start = idx + 1;
         if (!line) continue;
-        try {
-          onFrame(JSON.parse(line) as Record<string, unknown>);
-        } catch {
-          /* ignore partial frame */
-        }
+        const parsed = parseObjectFrame(line);
+        if (parsed) onFrame(parsed);
       }
       if (start > 0) buffer = buffer.slice(start);
       if (buffer.length > MAX_STREAM_LINE_CHARS) {
@@ -194,12 +218,10 @@ export async function streamPost(
     }
     if (!signal?.aborted) {
       buffer += decoder.decode();
-      if (buffer.trim()) {
-        try {
-          onFrame(JSON.parse(buffer.trim()) as Record<string, unknown>);
-        } catch {
-          /* ignore */
-        }
+      const tail = buffer.trim();
+      if (tail) {
+        const parsed = parseObjectFrame(tail);
+        if (parsed) onFrame(parsed);
       }
     }
   } finally {

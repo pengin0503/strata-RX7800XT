@@ -2,6 +2,7 @@
 // ling32_dev.cuh row_dot, so the codes shared with Ling give the same bits), accumulates s = fma chain over its 8 products, acc = fma(eff, s, acc) over the superblocks, and the 32
 // lane sums are added by the xor butterfly 16, 8, 4, 2, 1.  RB rows are decoded and dotted together (more loads in flight) and NT tokens share one decode of the weights.
 #include "q4_moe.hpp"
+#include "strata/core/hip_wave32_primitives.cuh"
 #include "q4_env.hpp"
 #include "q4_prefill.hpp"
 

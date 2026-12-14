@@ -1,3 +1,4 @@
+#pragma once
 #ifndef STRATA_CORE_JA_SOFT_GUARD_HPP
 #define STRATA_CORE_JA_SOFT_GUARD_HPP
 // Code-block-exempt Japanese soft logit_bias guard (default OFF, Delta-KLD = 0.0).

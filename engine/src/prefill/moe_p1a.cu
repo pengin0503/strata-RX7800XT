@@ -32,6 +32,7 @@
 // SOFTWARE.
 #include "moe_p1a.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/core/hip_wave32_primitives.cuh"
 
 #include <hip/hip_fp16.h>
 
@@ -64,10 +65,7 @@ constexpr int kQ4K = (int) strata::quant::Type::Q4_K, kQ5K = (int) strata::quant
 
 #if P1A_DEVICE
 __device__ __forceinline__ void p1a_lds_barrier() {
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));   // gfx11 simm16: lgkmcnt(0) only
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+    STRATA_HIP_LDS_BARRIER();
 }
 __device__ __forceinline__ v8f wmma(v16h a, v16h b, v8f c) { return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c); }
 __device__ __forceinline__ uint32_t gather_bit(uint32_t w, int s) { return (((w >> s) & 0x01010101U) * 0x01020408U) >> 24U; }

@@ -99,12 +99,19 @@ def totals_write_file(path: str | Path, totals: dict[str, Any]) -> None:
     target = os.path.abspath(path)
     directory = os.path.dirname(target)
     os.makedirs(directory, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=directory, suffix=".tmp")
+    fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(target)}.", suffix=".tmp", dir=directory)
+    fd_owned = True
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd_owned = False
             json.dump(data, f, indent=2)
         _atomic_replace(tmp, target)
     except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp)
         except OSError:

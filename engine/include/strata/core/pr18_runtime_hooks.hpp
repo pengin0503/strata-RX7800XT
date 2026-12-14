@@ -1,3 +1,4 @@
+#pragma once
 #ifndef STRATA_CORE_PR18_RUNTIME_HOOKS_HPP
 #define STRATA_CORE_PR18_RUNTIME_HOOKS_HPP
 // Unified runtime switchboard and minimal engine hook for PR #18 / PR #19.

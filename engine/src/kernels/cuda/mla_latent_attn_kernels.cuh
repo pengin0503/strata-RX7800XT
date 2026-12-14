@@ -4,14 +4,7 @@
 
 // ---- shared device helpers
 __device__ __forceinline__ void mla_lds_barrier() {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // gfx11 simm16: lgkmcnt(0) only
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
+    STRATA_HIP_LDS_BARRIER();
 }
 
 __device__ __forceinline__ void pdl_wait() {
@@ -74,26 +67,7 @@ __device__ __forceinline__ float final_mult(float m, float l, const float* sinks
 
 template <int O>
 __device__ __forceinline__ float mla_shfl_xor(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    const int x = __float_as_int(v);
-    if constexpr (O == 16) {
-        return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    } else if constexpr (O == 1 || O == 2 || O == 4 || O == 8) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
-    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
-    defined(__gfx1200__) || defined(__gfx1201__)
-        return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xF, 0xF, false));
-#else
-        return __int_as_float(__builtin_amdgcn_ds_swizzle(x, 0x8000 | (O << 10) | 0x1F));
-#endif
-    } else {
-        return __shfl_xor(v, O);
-    }
-#elif defined(__HIP_PLATFORM_AMD__)
-    return __shfl_xor(v, O);
-#else
-    return __shfl_xor_sync(0xffffffffu, v, O);
-#endif
+    return strata::core::wave32_shfl_xor_f32<O>(v);
 }
 
 // butterfly reduce-scatter

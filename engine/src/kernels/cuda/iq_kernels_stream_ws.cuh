@@ -353,11 +353,8 @@ bool expdec_down(const NativeExpertLayout& L, int64_t gy, int64_t cap_groups, cu
 //   =1 or =6: IQ4_NL (20) -> sm86_down_iq4nl_clean_kernel (rb=32, 0 stack spill); Q2_0 (42) -> expdec_down_kernel<42,2> (rb=64)
 //   =5:       Q2_0-only (expdec_down_kernel<42,2>, rb=64), leaving IQ4_NL on default
 int sm86_down_ws_mode() {
-    static const int mode = [] {
-        const int v = env_int_or("STRATA_SM86_DOWN_WS", 0);
-        return (v == 1 || v == 5 || v == 6) ? v : 0;
-    }();
-    return mode;
+    const int v = env_int_or("STRATA_SM86_DOWN_WS", 0);
+    return (v == 1 || v == 5 || v == 6) ? v : 0;
 }
 bool sm86_down_ws_ok(const NativeExpertLayout& L) {
     return (L.d_type == 20 || (L.d_type == 42 && L.n_embd % 2 == 0)) && L.n_ff == 32 * ED_HB && L.n_embd > 0 &&
@@ -434,7 +431,8 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
 // capability 12.0 card (sm120_series.hpp; RTX PRO 5000, 6 pairs: decode +0.6% story, +0.9% code, +0.5% 8K, 6/6 each, the
 // same tokens), off elsewhere; STRATA_GU_SWIGLU=0 turns it off.
 bool gu_swiglu_on() {
-    static const int env = [] { const char* v = std::getenv("STRATA_GU_SWIGLU"); return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
+    const char* v = std::getenv("STRATA_GU_SWIGLU");
+    const int env = v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     if (env >= 0) return env != 0;
 #if defined(__HIPCC__)
     return false;
@@ -797,7 +795,7 @@ __global__ void __launch_bounds__(256, 4) native_down_ws_kernel(const unsigned l
 // STRATA_DOWN_WS=1 on a compute capability 6.0 device: the IQ4_NL / Q2_0 down rows at n_ff 640 take
 // native_down_ws_kernel (whatever the expert mode: it is bitwise mode 0's, and mode 8's matches mode 0)
 bool down_ws_on(const NativeExpertLayout& L) {
-    static const bool env = env_on("STRATA_DOWN_WS");
+    const bool env = env_on("STRATA_DOWN_WS");
     if (!env || g_old_kernels || g_no_sub16_gu || L.n_ff != 640 || (L.d_type != 20 && L.d_type != 42)) return false;
     static int per_dev[64];   // 0 unknown, 1 no, 2 yes
     int dev = 0;

@@ -1,6 +1,7 @@
 #include "strata/kernels/alesha_v3_kernels.hpp"
 
 #include <cuda_runtime.h>
+#include "strata/core/hip_wave32_primitives.cuh"
 
 #include <cmath>
 #include <cstdint>
@@ -32,29 +33,7 @@ constexpr unsigned int kWarpFullMask = 0xffffffffu;
 #endif
 
 __device__ __forceinline__ float alesha_warp_sum_f32(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-#if defined(__GFX11__) || defined(__GFX12__) ||     defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) ||     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) ||     defined(__gfx1200__) || defined(__gfx1201__)
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
-#else
-    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x8000 | (8 << 10) | 0x1F));
-    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x8000 | (4 << 10) | 0x1F));
-    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x8000 | (2 << 10) | 0x1F));
-    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x8000 | (1 << 10) | 0x1F));
-#endif
-    return v;
-#elif defined(__HIP_PLATFORM_AMD__)
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o);
-    return v;
-#else
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(kWarpFullMask, v, o);
-    return v;
-#endif
+    return strata::core::wave32_reduce_sum_f32(v);
 }
 
 // smem needs kNumWarps + 1 floats: [0..kNumWarps-1] hold warp partials and [kNumWarps] holds the broadcast

@@ -6,6 +6,7 @@
 #include "strata/kernels/kv_mall_hint.hpp"
 
 #include <cuda_runtime.h>
+#include "strata/core/hip_wave32_primitives.cuh"
 #include "strata/kernels/kv_cold_store.cuh"
 
 #include <atomic>
@@ -83,36 +84,10 @@ kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
     const float* src = is_v ? vcur : kcur;
     const float xf = sanitize_finite(__ldg(src + (size_t) h * head_dim + g * KV_Q8_GROUP + t));
     // max |x| over the 64 values: two Wave32 warps, then combine through shared memory in a fixed order.
-    float a = fabsf(xf);
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    a = fmaxf(a, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(a), __float_as_int(a), 0x76543210u, 0xfedcba98u, false, false)));
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) ||     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) ||     defined(__gfx1200__) || defined(__gfx1201__)
-    a = fmaxf(a, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(a), 0x168, 0xF, 0xF, false)));
-    a = fmaxf(a, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(a), 0x164, 0xF, 0xF, false)));
-    a = fmaxf(a, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(a), 0x162, 0xF, 0xF, false)));
-    a = fmaxf(a, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(a), 0x161, 0xF, 0xF, false)));
-#else
-    a = fmaxf(a, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(a), 0x8000 | (8 << 10) | 0x1F)));
-    a = fmaxf(a, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(a), 0x8000 | (4 << 10) | 0x1F)));
-    a = fmaxf(a, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(a), 0x8000 | (2 << 10) | 0x1F)));
-    a = fmaxf(a, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(a), 0x8000 | (1 << 10) | 0x1F)));
-#endif
-#else
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(kWarpFullMask, a, o));
-#endif
+    float a = strata::core::wave32_reduce_max_f32(fabsf(xf));
     __shared__ float warp_max[2];
     if ((t & 31) == 0) warp_max[t >> 5] = a;
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
-    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
-    defined(__gfx1153__))
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));   // GFX11 lgkmcnt(0) only (no VMEM barrier needed)
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
+    STRATA_HIP_LDS_BARRIER();
     const float amax = fmaxf(warp_max[0], warp_max[1]);
     const uint16_t sbits = f16_from_f32(clamp_q8_scale(amax / 127.0f));
     const float sf = f32_from_f16(sbits);                          // quantize against the STORED scale

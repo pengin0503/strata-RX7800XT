@@ -55,10 +55,8 @@ inline int device_major() {
 }
 
 inline bool wanted() {
-    static const int env = [] {
-        const char* e = std::getenv("STRATA_INK_PDL");
-        return (e != nullptr && *e != '\0') ? (std::atoi(e) != 0 ? 1 : 0) : -1;
-    }();
+    const char* e = std::getenv("STRATA_INK_PDL");
+    const int env = (e != nullptr && *e != '\0') ? (std::atoi(e) != 0 ? 1 : 0) : -1;
     if (env >= 0) return env == 1;
     int dev = 0, sms = 0;   // the measured card: the 5090 row (160..192 SMs); other cc 12.x cards (5060 Ti, ...) stay off until measured
     if (device_major() != kDefaultOnMajor || cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
@@ -66,11 +64,8 @@ inline bool wanted() {
 }
 
 inline int port_mode() {
-    static const int v = [] {
-        const char* e = std::getenv("STRATA_INK_PDL_PORT");
-        return (e != nullptr && std::atoi(e) == 1) ? 1 : 2;
-    }();
-    return v;
+    const char* e = std::getenv("STRATA_INK_PDL_PORT");
+    return (e != nullptr && std::atoi(e) == 1) ? 1 : 2;
 }
 
 struct Registry {
@@ -148,8 +143,10 @@ inline bool rewrite(cudaGraph_t g, RewriteStats& st) {
     std::unordered_map<cudaGraphNode_t, int> kind;   // 0 not a kernel, 1 a kernel, 2 a kernel that may start early
     std::unordered_map<cudaGraphNode_t, long> nblk;  // blocks of a kernel node
     // measured on the 5090: an early-started kernel behind a tiny upstream kernel (1..8 blocks: top-k, bin) only spins; these two knobs bisect that
-    static const long min_up = [] { const char* e = std::getenv("STRATA_INK_PDL_MINBLK"); return e ? std::atol(e) : 2L; }();      // the upstream kernel has at least this many blocks (default 2: behind a one-block kernel an early start only spins; measured on the 5090, exact 121.9 vs 139.1 tok/s)
-    static const long max_down = [] { const char* e = std::getenv("STRATA_INK_PDL_MAXBLK"); return e ? std::atol(e) : 0L; }();   // the downstream kernel has at most this many (0 = no limit)
+    const char* e_min_up = std::getenv("STRATA_INK_PDL_MINBLK");
+    const long min_up = e_min_up ? std::atol(e_min_up) : 2L;      // the upstream kernel has at least this many blocks (default 2: behind a one-block kernel an early start only spins; measured on the 5090, exact 121.9 vs 139.1 tok/s)
+    const char* e_max_down = std::getenv("STRATA_INK_PDL_MAXBLK");
+    const long max_down = e_max_down ? std::atol(e_max_down) : 0L;   // the downstream kernel has at most this many (0 = no limit)
     auto classify = [&](cudaGraphNode_t n) -> int {
         auto it = kind.find(n);
         if (it != kind.end()) return it->second;

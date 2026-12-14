@@ -51,17 +51,13 @@ __device__ __forceinline__ gw_h16 gw_ld(const _Float16* p) {   // 32 bytes of LD
 // The wave's own LDS writes complete (read back across its lanes).  A gfx11 instruction: gfx12 device passes never run these kernels.
 __device__ __forceinline__ void gw_lds_wait() {
 #if defined(STRATA_GDN_WMMA)
-    __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    ::strata::core::hip_lds_wait_lgkm0();
 #endif
 }
 // A barrier over LDS only.  __syncthreads() is a workgroup fence over all memory, which on gfx11 also waits for every
 // global load in flight: the scan's loads of the next chunk would have to land before each barrier.
 __device__ __forceinline__ void gw_lds_barrier() {
-#if defined(STRATA_GDN_WMMA)
-    __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-#else
-    __syncthreads();   // the gfx11-only instruction must not reach a gfx12 device pass
-#endif
+    STRATA_HIP_LDS_BARRIER();
 }
 
 // A block per (key head, chunk) - the grid's x the key head, so the blocks in flight read the same token rows (blocks

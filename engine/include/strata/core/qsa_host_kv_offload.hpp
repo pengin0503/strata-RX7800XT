@@ -7,6 +7,7 @@
 // Strictly opt-in via STRATA_QSA_HOST_KV_OFFLOAD=1 (default OFF, Delta-KLD = 0.0 when off;
 // byte-exact block gather also preserves Delta-KLD = 0.0 when on).
 // Pure C++17 header-only implementation (no CUDA/HIP/OS headers required).
+#pragma once
 #ifndef STRATA_CORE_QSA_HOST_KV_OFFLOAD_HPP
 #define STRATA_CORE_QSA_HOST_KV_OFFLOAD_HPP
 

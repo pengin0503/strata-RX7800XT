@@ -3237,10 +3237,8 @@ template <typename ModelT>
 inline void transcode_mx8_to_sf4_inplace(ModelT& m, cudaStream_t st) {
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
     if (!moe_opt_on() || exact_mode_on() || m.ls_active || m.ep2_active || m.hybrid.active || !m.d_sec4) return;
-    static const bool tc_on = [] {
-        const char* e = std::getenv("STRATA_INK_SM120_MX8_TO_SF4");
-        return !e || e[0] != '0';
-    }();
+    const char* e_tc = std::getenv("STRATA_INK_SM120_MX8_TO_SF4");
+    const bool tc_on = !e_tc || e_tc[0] != '0';
     if (!tc_on) return;
 
     int n_conv = 0;
@@ -3444,20 +3442,16 @@ inline void launch_ink_moe_rtx5090(
         launch_ink_moe_router(st, cublas, gate_w, gate_b, x_f32, M, ws, route_scale, force_exact_dec);
     }
 
-    static const bool m1_tc_on = [] {
-        const char* e = std::getenv("STRATA_INK_SM120_M1_TC");
-        return e && e[0] == '1';
-    }();
+    const char* e_m1_tc = std::getenv("STRATA_INK_SM120_M1_TC");
+    const bool m1_tc_on = e_m1_tc && e_m1_tc[0] == '1';
     // 2a. Dedicated Zero-Bin Zero-Smem M=1 SF4/MX8 L1-Direct Kernel (or optional sm_120 NVFP4 TC via STRATA_INK_SM120_M1_TC=1!)
     if (M == 1 && !m1_tc_on && d_scratch_h2 != nullptr && !info.has_sk && !info.has_gguf && (info.has_sf4 || info.has_mx8)) {
         ink_moe_mark(1);
         __half2* x_h2 = d_scratch_h2;
         __half2* h_h2 = d_scratch_h2 + (kInkHidden / 2);
         k_ink_f32_to_h2<<<(kInkHidden / 2 + 255) / 256, 256, 0, st>>>(x_f32, x_h2, kInkHidden / 2);
-        static const int m1_dn_pf = [] {   // PERF-STEP: STRATA_INK_M1_DNPF=1 (default 0 until measured)
-            const char* e = std::getenv("STRATA_INK_M1_DNPF");
-            return (e != nullptr && e[0] == '1') ? 1 : 0;
-        }();
+        const char* e_m1_pf = std::getenv("STRATA_INK_M1_DNPF");   // PERF-STEP: STRATA_INK_M1_DNPF=1 (default 0 until measured)
+        const int m1_dn_pf = (e_m1_pf != nullptr && e_m1_pf[0] == '1') ? 1 : 0;
         k_ink_moe_gu_m1_l1<<<dim3(kInkInter / 16, kInkTopK), 256, 0, st>>>(sec4_base, experts, ws.topk_idx, x_h2, h_h2, m1_dn_pf);
         ink_moe_mark(2);
         k_ink_moe_dn_m1_l1<<<dim3((kInkHidden / 2) / 16, kInkTopK), 256, 0, st>>>(sec4_base, experts, ws.topk_idx, ws.topk_w, h_h2, ws.y_pair);

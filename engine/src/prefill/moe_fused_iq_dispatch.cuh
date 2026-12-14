@@ -1,7 +1,7 @@
 // Modular fragment of src/prefill/moe_fused_iq.cu: format coverage, env switches, staging guard, and launch dispatch (HIP gfx1101 + CUDA).
 // Opt-in on top of STRATA_PF_FUSED=1: STRATA_PF_FUSED_KQ=1 takes UD-Q4_K_XL's formats (KL-gated).
 bool kq_on() {
-    static const bool on = [] {
+    const bool on = [] {
         const char* v = std::getenv("STRATA_PF_FUSED_KQ");
         if (v != nullptr && v[0] != '\0') return v[0] == '1';
 #if defined(__HIPCC__) && defined(_WIN32)
@@ -67,10 +67,10 @@ bool q8d_f16_default(const DevInfo& d) {
 #if defined(__HIPCC__)
     if (d.w12 || !(d.g1151 || d.g11)) return false;
     if (d.g11) {
-        static const bool off11 = [] { const char* v = std::getenv("STRATA_GFX11_DEFAULTS"); return v != nullptr && v[0] == '0'; }();
+        const bool off11 = [] { const char* v = std::getenv("STRATA_GFX11_DEFAULTS"); return v != nullptr && v[0] == '0'; }();
         if (off11) return false;
     }
-    static const bool off = [] { const char* v = std::getenv("STRATA_PF_Q8D_F16"); return v != nullptr && v[0] == '0'; }();
+    const bool off = [] { const char* v = std::getenv("STRATA_PF_Q8D_F16"); return v != nullptr && v[0] == '0'; }();
     return !off;
 #else
     (void) d;
@@ -82,15 +82,15 @@ bool q8d_f16_default(const DevInfo& d) {
 bool q50_on(const DevInfo& d) {
 #if defined(__HIPCC__)
     if (!d.w12 && !d.g1151 && !d.g11) return false;
-    static const int env = [] { const char* v = std::getenv("STRATA_PF_FUSED_Q50"); return v == nullptr || v[0] == '\0' ? -1 : (v[0] == '1' ? 1 : 0); }();
+    const int env = [] { const char* v = std::getenv("STRATA_PF_FUSED_Q50"); return v == nullptr || v[0] == '\0' ? -1 : (v[0] == '1' ? 1 : 0); }();
     if (env >= 0) return env == 1;
     if (d.w12) return strata::core::kGfx12PromptDefaultsOn;
     if (d.g11) {
-        static const bool off11 = [] { const char* v = std::getenv("STRATA_GFX11_DEFAULTS"); return v != nullptr && v[0] == '0'; }();
+        const bool off11 = [] { const char* v = std::getenv("STRATA_GFX11_DEFAULTS"); return v != nullptr && v[0] == '0'; }();
         return !off11;
     }
 #if defined(_WIN32)
-    static const bool off1151 = [] { const char* v = std::getenv("STRATA_GFX1151_DEFAULTS"); return v != nullptr && v[0] == '0'; }();
+    const bool off1151 = [] { const char* v = std::getenv("STRATA_GFX1151_DEFAULTS"); return v != nullptr && v[0] == '0'; }();
     return !off1151;
 #else
     return false;
@@ -103,22 +103,21 @@ bool q50_on(const DevInfo& d) {
 
 #if defined(__HIPCC__)
 bool q8d_hip_requested() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_PF_FUSED_Q8D"); return v != nullptr && v[0] == '1'; }();
-    return on;
+    const char* v = std::getenv("STRATA_PF_FUSED_Q8D");
+    return v != nullptr && v[0] == '1';
 }
 
 bool tq_hip_requested() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_PF_FUSED_TQ"); return v != nullptr && v[0] == '1'; }();
-    return on;
+    const char* v = std::getenv("STRATA_PF_FUSED_TQ");
+    return v != nullptr && v[0] == '1';
 }
 
 static int tq_g1151_switch() {
-    static const int v = strata::prefill::fused_tq_hip::parse_switch(std::getenv("STRATA_PF_TQ_G1151"));
-    return v;
+    return strata::prefill::fused_tq_hip::parse_switch(std::getenv("STRATA_PF_TQ_G1151"));
 }
 static bool tq_g1151_defaults_off() {
-    static const bool off = [] { const char* v = std::getenv("STRATA_GFX1151_DEFAULTS"); return v != nullptr && v[0] == '0'; }();
-    return off;
+    const char* v = std::getenv("STRATA_GFX1151_DEFAULTS");
+    return v != nullptr && v[0] == '0';
 }
 #if defined(_WIN32)
 constexpr bool kTqWin = true;
@@ -127,8 +126,7 @@ constexpr bool kTqWin = false;
 #endif
 
 static int tq_g11_switch() {
-    static const int v = strata::prefill::fused_tq_hip::parse_switch(std::getenv("STRATA_PF_TQ_G11"));
-    return v;
+    return strata::prefill::fused_tq_hip::parse_switch(std::getenv("STRATA_PF_TQ_G11"));
 }
 static bool tq_g11(const DevInfo& d) {
     return strata::prefill::fused_tq_hip::g11_on(d.g11, tq_hip_requested(), tq_g11_switch(), strata::prefill::fused_tq_hip::kG11DefaultOn) ||
@@ -144,13 +142,13 @@ static bool tq_hip_pair(const DevInfo& d, bool gyro_s, bool gyro_m) {
 }
 
 bool q8gu_hip_requested() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_PF_FUSED_Q8GU"); return v != nullptr && v[0] == '1'; }();
-    return on;
+    const char* v = std::getenv("STRATA_PF_FUSED_Q8GU");
+    return v != nullptr && v[0] == '1';
 }
 
 bool q6k_hip_requested() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_PF_FUSED_Q6K"); return v != nullptr && v[0] == '1'; }();
-    return on;
+    const char* v = std::getenv("STRATA_PF_FUSED_Q6K");
+    return v != nullptr && v[0] == '1';
 }
 #endif
 
@@ -162,7 +160,7 @@ bool d_covered_on(int t, const DevInfo& d) {
     if (t == T_TQK7 || t == T_TQ2_T) return tq_hip_device(d);
     if (t == T_NVFP4) return d.g11_wmma && !d.w12 && h11p_wanted();
     if constexpr (D_ROWS_K % 256 == 0) {
-        static const bool fd_on = [] {
+        const bool fd_on = [] {
             const char* v = std::getenv("STRATA_PF_MOE_FUSED_DEQUANT");
             return v != nullptr && v[0] == '1';
         }();
@@ -281,7 +279,7 @@ bool staged_blobs_ok(const Batch& b, const NativeGeom& g) {
 
 // STRATA_PF_FUSED_TILE=64|128 forces work item width (4 / 2), 0 when unset.
 int forced_ww() {
-    static const int forced = [] {
+    const int forced = [] {
         const char* v = std::getenv("STRATA_PF_FUSED_TILE");
         const int t = v ? std::atoi(v) : 0;
         return t == 64 ? 4 : t == 128 ? 2 : 0;
@@ -296,7 +294,7 @@ int pick_ww(int64_t n, int n_expert, bool staged, bool wide, int kq) {
     const strata::prefill::fused_tile::Pick pk = strata::prefill::fused_tile::pick({d.s120, d.s121, d.sms, d.s86}, n, n_expert, staged, wide, kq);
     using strata::prefill::fused_tile::Why;
     if (pk.why != Why::kBand) {
-        static const bool dbg = [] { const char* v = std::getenv("STRATA_PF_TILE_DEBUG"); return v != nullptr && v[0] == '1'; }();
+        const bool dbg = [] { const char* v = std::getenv("STRATA_PF_TILE_DEBUG"); return v != nullptr && v[0] == '1'; }();
         if (dbg) {
             const double avg = (double) n / std::max(n_expert, 1);
             const char* cls = pk.why == Why::kS121 ? "s121" : pk.why == Why::kS120Small ? "s120 small" : pk.why == Why::kStaged ? "staged" : pk.why == Why::kS86Wide ? "s86 wide" : pk.why == Why::kS86Kq ? "s86 kq" : pk.why == Why::kS120Kq ? "s120 kq" : "s120";

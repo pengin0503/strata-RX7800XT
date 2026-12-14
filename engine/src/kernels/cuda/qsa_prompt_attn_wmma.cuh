@@ -47,14 +47,7 @@ using SmemW = SmemWT<16>;
 #endif
 
 __device__ __forceinline__ void hip_lds_barrier() {
-#if STRATA_PA_RDNA3_DEVICE
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
+    STRATA_HIP_LDS_BARRIER();
 }
 
 __device__ __forceinline__ wf8 wmma_f16(wh8 a, wh8 b, wf8 c) {

@@ -1,3 +1,4 @@
+#pragma once
 #ifndef STRATA_CORE_ADVANCED_SAMPLER_PIPELINE_HPP
 #define STRATA_CORE_ADVANCED_SAMPLER_PIPELINE_HPP
 // llama.cpp / FlashInfer Advanced Sampling Pipeline (DRY + Top-N-sigma + Min-P + XTC).

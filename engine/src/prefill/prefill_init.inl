@@ -69,7 +69,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
     {
         // PR #8471: opt-in STRATA_PF_STREAM_PAD=0..8 (default 0, Delta-KLD=0) avoids HIP copy-stream queue aliasing.
-        static const int pad = [] { const char* v = std::getenv("STRATA_PF_STREAM_PAD"); return v ? std::max(0, std::min(8, std::atoi(v))) : 0; }();
+        const int pad = [] { const char* v = std::getenv("STRATA_PF_STREAM_PAD"); return v ? std::max(0, std::min(8, std::atoi(v))) : 0; }();
         static std::vector<hipStream_t> pads;
         while ((int) pads.size() < pad) {
             hipStream_t d = nullptr;
@@ -286,9 +286,9 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             m.gemm.warm_swift_hipblaslt(chunk);
 #endif
         set_act_f16(m.f16_io);
-        static const bool f16_range = env_cfg::f16_range();
+        const bool f16_range = env_cfg::f16_range();
         if (f16_range) { set_f16_range(true); gemm_set_f16_range(true); }
-        static const bool xn_env = [] { const char* e = std::getenv("STRATA_XN_F16"); return e == nullptr || e[0] != '0'; }();
+        const bool xn_env = [] { const char* e = std::getenv("STRATA_XN_F16"); return e == nullptr || e[0] != '0'; }();
         m.xn_f16 = xn_env && !m.f16_io && m.gemm.bf16_converts_x();
     }
     pf_mark("init: GEMM scratch + workspace (Alloc takes so far)", tr_last, o.tr_asked);
@@ -524,8 +524,8 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
 #endif
     const core::OnDevice on_device(m.device);
     auto decline = [&](const char* reason) { if (why != nullptr) *why = reason; return false; };
-    static const bool off = [] { const char* v = std::getenv("STRATA_MTP_BATCH"); return v != nullptr && v[0] == '0'; }();
-    static const bool ring_ok = [] { const char* v = std::getenv("STRATA_MTP_BATCH_RING"); return v == nullptr || v[0] != '0'; }();
+    const bool off = [] { const char* v = std::getenv("STRATA_MTP_BATCH"); return v != nullptr && v[0] == '0'; }();
+    const bool ring_ok = [] { const char* v = std::getenv("STRATA_MTP_BATCH_RING"); return v == nullptr || v[0] != '0'; }();
     core::QsaState& st = mtp.kv_state_rw();
     if (off) return decline("STRATA_MTP_BATCH=0");
     if (n <= 0 || m.g == nullptr || m.region == nullptr) return decline("no prompt scratch region on this path");
@@ -556,7 +556,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         return decline("the token embedding is not gatherable on this path");
     const int64_t r0 = std::max<int64_t>(0, mtp.first_needed() - cell0);
     if (r0 >= n) return true;
-    static const bool f16_only = [] { const char* v = std::getenv("STRATA_MTP_BATCH_F16"); return v == nullptr || v[0] != '0'; }();
+    const bool f16_only = [] { const char* v = std::getenv("STRATA_MTP_BATCH_F16"); return v == nullptr || v[0] != '0'; }();
     const bool q8 = !f16_only && mmq::built() && mmq::fits(kQ8_0, Nn) && mmq::fits(kQ8_0, KV);
     const uint64_t per_row = 4 * (2 * Nn + 4 * HCN + LR + HC + Nn + 2 * KV + 1) + 2 * (Nn + 2 * HCN + LR + Nn) + 64 +
                              (q8 ? (uint64_t) mmq::q8_bytes(g.hc, Nn) + 8 * g.hc : 0);
@@ -588,7 +588,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     int32_t* ident = q8 ? (int32_t*) carve((size_t) ids_rows * 4) : nullptr;
     int32_t* bnd = q8 ? (int32_t*) carve(16) : nullptr;
     if ((uint64_t) (q - m.region) > m.region_bytes) return decline("the batch buffers do not fit the scratch region");
-    static const bool timing = std::getenv("STRATA_DRAFT_TIMING") != nullptr;
+    const bool timing = std::getenv("STRATA_DRAFT_TIMING") != nullptr;
     if (timing) (void) hipStreamSynchronize(m.cs);
     const auto ti0 = Clock::now();
     if (!mtp.idle(err)) return false;

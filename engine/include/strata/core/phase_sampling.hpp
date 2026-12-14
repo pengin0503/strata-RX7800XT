@@ -1,3 +1,4 @@
+#pragma once
 #ifndef STRATA_CORE_PHASE_SAMPLING_HPP
 #define STRATA_CORE_PHASE_SAMPLING_HPP
 // engine/include/strata/core/phase_sampling.hpp

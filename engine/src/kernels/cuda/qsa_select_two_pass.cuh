@@ -641,24 +641,25 @@ bool tp_device_ok() {
 }  // namespace
 
 bool qsa_two_pass_on() {
-    static two_pass::RequestStatus status(std::getenv("STRATA_SELECT_TWO_PASS"));
-    if (!status.requested()) return false;
+    if (!two_pass::requested_from(std::getenv("STRATA_SELECT_TWO_PASS"))) return false;
     // the card current at this call (a layer split can mix cards): sm_75 or STRATA_QSA_WARP=1|select keep the other
     // scorer there, so the switch says once that it is not used; checked here too, so a short prompt says it as well
-    if (!tp_device_ok()) (void) status.on("this CUDA card or with STRATA_QSA_WARP");
+    if (!tp_device_ok()) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) {
+            two_pass::RequestStatus tmp("1");
+            (void) tmp.on("this CUDA card or with STRATA_QSA_WARP");
+        }
+    }
     return true;
 }
 bool qsa_two_pass_check_on() {
-    static const bool on = env_is_1("STRATA_SELECT_TWO_PASS_CHECK");
-    return on;
+    return env_is_1("STRATA_SELECT_TWO_PASS_CHECK");
 }
 int64_t qsa_two_pass_min_blocks() {
-    static const int64_t v = [] {
-        const char* e = std::getenv("STRATA_SELECT_TWO_PASS_MIN");
-        const long long x = e ? std::atoll(e) : (long long) two_pass::kMinBlocksDefault;
-        return (int64_t) (x < 0 ? 0 : x);
-    }();
-    return v;
+    const char* e = std::getenv("STRATA_SELECT_TWO_PASS_MIN");
+    const long long x = e ? std::atoll(e) : (long long) two_pass::kMinBlocksDefault;
+    return (int64_t) (x < 0 ? 0 : x);
 }
 uint64_t qsa_two_pass_scratch_bytes(int64_t nq_cap, int64_t max_blocks) { return two_pass::layout(nq_cap, max_blocks).total; }
 
@@ -751,8 +752,13 @@ bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream) {
 }
 #else   // HIP: the two-pass scorer is CUDA-only (the gfx12 WMMA scorer has another arithmetic); nothing runs
 bool qsa_two_pass_on() {   // false; a set switch says once that it is not used here
-    static two_pass::RequestStatus status(std::getenv("STRATA_SELECT_TWO_PASS"));
-    return status.on("HIP");
+    if (!two_pass::requested_from(std::getenv("STRATA_SELECT_TWO_PASS"))) return false;
+    static std::atomic<bool> warned{false};
+    if (!warned.exchange(true)) {
+        two_pass::RequestStatus tmp("1");
+        (void) tmp.on("HIP");
+    }
+    return false;
 }
 bool qsa_two_pass_check_on() { return false; }
 int64_t qsa_two_pass_min_blocks() { return two_pass::kMinBlocksDefault; }

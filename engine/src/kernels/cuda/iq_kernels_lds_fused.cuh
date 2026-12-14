@@ -452,7 +452,8 @@ bool gfx1151_exp8(int dev) {
 }
 int g_exp_mode = -1;   // native_expert_set_mode (the bench); -1 = STRATA_EXP_MODE, else the card's default
 int exp_mode() {
-    static const int m = [] { const char* v = std::getenv("STRATA_EXP_MODE"); return v ? std::atoi(v) : -1; }();
+    const char* v_em = std::getenv("STRATA_EXP_MODE");
+    const int m = v_em ? std::atoi(v_em) : -1;
     if (g_exp_mode >= 0) return g_exp_mode;
     if (m >= 0) return m;
     // RX 7800 XT (gfx1101): Mode 8 keeps the grid and group activations in LDS with SwiGLU + q8_1 fused
@@ -468,10 +469,14 @@ int exp_mode() {
 #if !defined(__HIPCC__)
             const IqDevProps* dp = iq_dev_props(dev);
             const int major = dp ? dp->major : 0, minor = dp ? dp->minor : 0;
-            static const bool sm70_on = [] { const char* v = std::getenv("STRATA_SM70_TABLE"); return v != nullptr && std::atoi(v) != 0; }();
-            static const bool sm60_on = [] { const char* v = std::getenv("STRATA_SM60_TABLE"); return v == nullptr || std::atoi(v) != 0; }();
-            static const bool sm61_on = [] { const char* v = std::getenv("STRATA_SM61_TABLE"); return v == nullptr || std::atoi(v) != 0; }();
-            static const bool sm121_on = [] { const char* v = std::getenv("STRATA_SM121_PERF"); return v == nullptr || std::atoi(v) != 0; }();
+            const char* v70 = std::getenv("STRATA_SM70_TABLE");
+            const char* v60 = std::getenv("STRATA_SM60_TABLE");
+            const char* v61 = std::getenv("STRATA_SM61_TABLE");
+            const char* v121 = std::getenv("STRATA_SM121_PERF");
+            const bool sm70_on = v70 != nullptr && std::atoi(v70) != 0;
+            const bool sm60_on = v60 == nullptr || std::atoi(v60) != 0;
+            const bool sm61_on = v61 == nullptr || std::atoi(v61) != 0;
+            const bool sm121_on = v121 == nullptr || std::atoi(v121) != 0;
             const bool p100 = major == 6 && minor == 0 && sm60_on;
             const bool p40 = major == 6 && minor == 1 && sm61_on;
             const bool gb10 = major == 12 && minor == 1 && !strata::qwen_defaults_026() && sm121_on;
@@ -491,7 +496,7 @@ int g_exp_phase = 0;   // the bench: 0 all, 1 gate/up + swiglu + quantize only, 
 // The down projection's mode on Turing's default: mode 4 is slower than the CUDA layout once groups have 3+ entries
 // (12 x 3: 36.5 -> 40.8 us, 16 x 4: 56.9 -> 68.9) - windows of 4+ tokens (cap_groups > 30) keep mode 0 there.
 int sm75_down_em(int em0, int64_t cap_groups) {
-    static const bool exp_mode_env_set = std::getenv("STRATA_EXP_MODE") != nullptr;
+    const bool exp_mode_env_set = std::getenv("STRATA_EXP_MODE") != nullptr;
     if (em0 != 4 || g_exp_mode >= 0 || exp_mode_env_set || cap_groups <= 30) return em0;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return em0;

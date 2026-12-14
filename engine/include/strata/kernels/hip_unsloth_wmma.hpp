@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include "strata/core/hip_wave32_primitives.cuh"
 #include <cstring>
 
 #if defined(__HIPCC__)
@@ -78,19 +79,7 @@ using i32x8_t = int __attribute__((ext_vector_type(8)));
 // WGP-safe LDS-only barrier: avoids global_inv scope:SCOPE_SE on gfx12 and prevents LLVM from
 // sinking LDS stores past s_barrier in WGP mode on gfx11/gfx12.
 __device__ __forceinline__ void hip_lds_barrier() {
-#if STRATA_HIP_UNSLOTH_WMMA_GFX12
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    asm volatile("s_wait_dscnt 0x0" ::: "memory");
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#elif STRATA_HIP_UNSLOTH_WMMA_GFX11
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
+    STRATA_HIP_LDS_BARRIER();
 }
 
 // Output row within a 16x16 C/D tile for accumulator element i (0..7) and lane half hi = (lane >> 4).

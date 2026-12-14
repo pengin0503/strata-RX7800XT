@@ -47,22 +47,7 @@ constexpr unsigned int kQsaWarpFullMask = 0xffffffffu;
 
 template <int O>
 __device__ __forceinline__ int qsa_shfl_xor_i32(int v) {
-#if STRATA_QSA_DPP_W32
-    if constexpr (O == 16) {
-        return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
-    } else {
-        static_assert(O == 1 || O == 2 || O == 4 || O == 8, "invalid DPP row_xmask");
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) || \
-    defined(__gfx1200__) || defined(__gfx1201__)
-        return __builtin_amdgcn_mov_dpp(v, 0x160 | O, 0xF, 0xF, false);
-#else
-        return __builtin_amdgcn_ds_swizzle(v, 0x8000 | (O << 10) | 0x1F);
-#endif
-    }
-#else
-    return __shfl_xor_sync(kQsaWarpFullMask, v, O);
-#endif
+    return strata::core::wave32_shfl_xor_i32<O>(v);
 }
 
 template <int O>

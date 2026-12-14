@@ -1159,6 +1159,21 @@ def render(report: dict) -> str:
     return "\n".join(out)
 
 
+def _atomic_replace(src, dst, *, patience: float = 5.0) -> None:
+    """Retry-safe os.replace for Windows 11 where concurrent readers can raise PermissionError."""
+    deadline = time.monotonic() + patience
+    step = 0.02
+    while True:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if os.name != "nt" or time.monotonic() >= deadline:
+                raise
+            time.sleep(step)
+            step = min(step * 1.5, 0.25)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("paths", nargs="*", help="folders or .gguf files")
@@ -1188,7 +1203,7 @@ def main(argv=None) -> int:
             fh.write(json.dumps(report, indent=1, default=str, allow_nan=False).encode("utf-8"))
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_name, out_path)
+        _atomic_replace(tmp_name, out_path)
     except BaseException:
         if fd_owned:
             try:

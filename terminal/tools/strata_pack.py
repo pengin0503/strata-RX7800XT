@@ -32,6 +32,7 @@ import json
 import os
 import pathlib
 import tempfile
+import time
 
 import numpy as np
 
@@ -233,6 +234,21 @@ def _close_mmap(mm) -> None:
             pass
 
 
+def _atomic_replace(src, dst, *, patience: float = 5.0) -> None:
+    """Retry-safe os.replace for Windows 11 where concurrent readers can raise PermissionError."""
+    deadline = time.monotonic() + patience
+    step = 0.02
+    while True:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if os.name != "nt" or time.monotonic() >= deadline:
+                raise
+            time.sleep(step)
+            step = min(step * 1.5, 0.25)
+
+
 def _atomic_write_text(path: pathlib.Path, text: str) -> None:
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     fd_owned = True
@@ -242,7 +258,7 @@ def _atomic_write_text(path: pathlib.Path, text: str) -> None:
             fh.write(text.encode("utf-8"))
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_name, path)
+        _atomic_replace(tmp_name, path)
     except BaseException:
         if fd_owned:
             try:
@@ -373,7 +389,7 @@ def build(gguf: pathlib.Path, out_dir: pathlib.Path, n_layers: int | None, skip_
                     except OSError:
                         pass
                     return 1
-                os.replace(tmp_name, path)
+                _atomic_replace(tmp_name, path)
             except BaseException:
                 if fd_owned:
                     try:

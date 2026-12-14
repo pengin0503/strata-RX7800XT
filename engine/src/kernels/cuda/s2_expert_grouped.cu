@@ -14,6 +14,7 @@
 // Wave 24: Modular split into s2_expert_grouped_kernels.cuh + RDNA3/RDNA4 Wave32 DPP reductions + SoA LDS staging.
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/core/geometry.hpp"
+#include "strata/core/hip_wave32_primitives.cuh"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/f16_bits.hpp"
 

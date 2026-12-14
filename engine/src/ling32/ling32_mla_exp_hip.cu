@@ -17,6 +17,7 @@
 #if defined(STRATA_USE_HIP)
 
 #include "ling32_dev.cuh"
+#include "strata/core/hip_wave32_primitives.cuh"
 
 #include <cuda_fp16.h>
 
@@ -372,10 +373,8 @@ __global__ void __launch_bounds__(32 * kWarps, 1) mla_exph_attn_kernel(const __h
                 Ph[r * kPSs + c] = hi;
                 Pl[r * kPSs + c] = lo;
             }
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
-        asm volatile("s_wait_dscnt 0x0" ::: "memory");       // RDNA4 Wave32: per-wave Ph/Pl LDS fence without stalling other waves
-#elif defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
-        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");   // RX 7800 XT (gfx1101) Wave32: per-wave Ph/Pl LDS fence without stalling other waves
+#if STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12
+        ::strata::core::hip_lds_wait_lgkm0();                // RDNA3/4 Wave32: per-wave Ph/Pl LDS fence without stalling other waves
 #else
         __syncthreads();
 #endif

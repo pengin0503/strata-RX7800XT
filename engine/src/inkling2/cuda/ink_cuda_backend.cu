@@ -1139,7 +1139,7 @@ public:
         // host time between two steps (sampling, protocol, batch building), the step call's wall time (launches + head + top-K + sync)
         // and the GPU span of the call (first event to the event after the top-K, before the sync).
         struct StepTimeGuard {
-            static bool on() { static const bool v = [] { const char* e = std::getenv("STRATA_INK_STEPTIME"); return e && e[0] == '1'; }(); return v; }
+            static bool on() { const char* e = std::getenv("STRATA_INK_STEPTIME"); return e && e[0] == '1'; }
             bool act = false;
             std::chrono::steady_clock::time_point t0;
             cudaEvent_t e0 = nullptr;
@@ -1277,8 +1277,9 @@ public:
             }
             // PERF-STEP: STRATA_INK_HEAD_SCREEN=1: the exact top-128 of a single row through the INT8 screening index (the full BF16 head and top-k are skipped);
             // STRATA_INK_HEAD_SCREEN_CHECK=1 also runs the full path and compares every key (the full path's answer is the one returned)
-            static const bool hs_on = strata::ink::ink_head_screen_wanted(gpu_id_);
-            static const bool hs_chk = [] { const char* e = std::getenv("STRATA_INK_HEAD_SCREEN_CHECK"); return e != nullptr && e[0] == '1'; }();
+            const bool hs_on = strata::ink::ink_head_screen_wanted(gpu_id_);
+            const char* e_hs_chk = std::getenv("STRATA_INK_HEAD_SCREEN_CHECK");
+            const bool hs_chk = e_hs_chk != nullptr && e_hs_chk[0] == '1';
             static long hs_cmp = 0, hs_bad = 0;
             if (hs_on && nw == 1 && cand_out && !hs_chk && topk_.ensure(1) && runner_->head_screen_cands(h_src, topk_)) {
                 const int kc = std::min(kInkCandidates, V);
@@ -1690,10 +1691,8 @@ public:
         // 2. Root-PLD-First (zero-cost exact >=3-gram suffix spine) + W=3..4 Multi-Branch Bayes-Optimal Beam Tree!
         max_nodes = want_cap;
         const int base_max = dspark_opt ? std::min(12, max_nodes) : max_nodes;
-        static const bool pld_on = [] {
-            const char* e = std::getenv("STRATA_INK_SM120_PLD");
-            return !e || e[0] != '0';
-        }();
+        const char* e_pld = std::getenv("STRATA_INK_SM120_PLD");
+        const bool pld_on = !e_pld || e_pld[0] != '0';
         auto find_pld = [&](const int32_t* key, int klen, int max_cont, int32_t* out_cont, int* out_n = nullptr) -> int {
             const int hi = anchor_pos - 1;
             const int lo = std::max(0, hi - 16384);
@@ -1842,14 +1841,10 @@ public:
             }
 
             // 2c. Optional 2-Block Chained DSpark (depth 8..14) when Block-1 spine is high-confidence!
-            static const bool chain2_on = [] {
-                const char* e = std::getenv("STRATA_INK_SM120_CHAIN2");
-                return !e || e[0] != '0';
-            }();
-            static const float chain2_thr = [] {
-                const char* e = std::getenv("STRATA_INK_SM120_CHAIN2_THR");
-                return (e && *e) ? (float)std::atof(e) : 0.55f;
-            }();
+            const char* e_c2 = std::getenv("STRATA_INK_SM120_CHAIN2");
+            const bool chain2_on = !e_c2 || e_c2[0] != '0';
+            const char* e_c2_thr = std::getenv("STRATA_INK_SM120_CHAIN2_THR");
+            const float chain2_thr = (e_c2_thr && *e_c2_thr) ? (float)std::atof(e_c2_thr) : 0.55f;
             if (chain2_on && !leaf_extended && leaf_id > 0 && leaf_id < tr.M &&
                 tr.depth[leaf_id] == 7 && tr.M + 2 <= max_nodes &&
                 dspark_->last_deepest_logp > -10.0f && std::exp((double)dspark_->last_deepest_logp) >= (double)chain2_thr) {
@@ -2090,11 +2085,8 @@ public:
         if (dspark_->df2 && B > dspark_->df2->max_slots) return 0;   // DFlash 2 keeps context rings for at most STRATA_INK_DFLASH2_SLOTS (16) slots
         if (bspec_->gov_plain_steps > 0) { --bspec_->gov_plain_steps; return 0; }
 
-        static const int k_draft_cfg = [] {
-            const char* e = std::getenv("STRATA_INK_SM120_BSPEC_KD");
-            int v = (e && *e) ? std::atoi(e) : 3;
-            return std::max(1, std::min(3, v));
-        }();
+        const char* e_kd = std::getenv("STRATA_INK_SM120_BSPEC_KD");
+        const int k_draft_cfg = std::max(1, std::min(3, (e_kd && *e_kd) ? std::atoi(e_kd) : 3));
         int K_draft = k_draft_cfg;
         while (K_draft > 1 && B * (K_draft + 1) > bspec_->m_cap) --K_draft;
         const int K_slot = K_draft + 1;

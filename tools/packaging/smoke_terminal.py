@@ -25,6 +25,7 @@ import os
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -33,7 +34,7 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 
 def free_port() -> int:
@@ -42,19 +43,64 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+def _safe_extract_zip(zf: zipfile.ZipFile, dest_resolved: Path) -> None:
+    infos = zf.infolist()
+    for info in infos:
+        raw_name = info.filename
+        if not raw_name or "\x00" in raw_name:
+            raise SystemExit(f"unsafe path in zip archive: {raw_name!r}")
+        if raw_name.startswith(("/", "\\")) or PureWindowsPath(raw_name).drive or (len(raw_name) >= 2 and raw_name[1] == ":"):
+            raise SystemExit(f"absolute or drive-qualified path in zip archive: {raw_name!r}")
+        parts = [p for p in raw_name.replace("\\", "/").split("/") if p not in ("", ".")]
+        if any(p == ".." for p in parts):
+            raise SystemExit(f"path traversal in zip archive: {raw_name!r}")
+        if stat.S_ISLNK(info.external_attr >> 16):
+            raise SystemExit(f"refusing symlink entry in zip archive: {raw_name!r}")
+        target = (dest_resolved.joinpath(*parts) if parts else dest_resolved).resolve()
+        if os.path.commonpath([str(dest_resolved), str(target)]) != str(dest_resolved):
+            raise SystemExit(f"zip entry escapes destination: {raw_name!r}")
+    zf.extractall(dest_resolved, members=infos)
+
+
+def _safe_extract_tar(tf: tarfile.TarFile, dest_resolved: Path) -> None:
+    members = tf.getmembers()
+    for m in members:
+        raw_name = m.name
+        if not raw_name or "\x00" in raw_name:
+            raise SystemExit(f"unsafe path in tar archive: {raw_name!r}")
+        if raw_name.startswith(("/", "\\")) or PureWindowsPath(raw_name).drive or (len(raw_name) >= 2 and raw_name[1] == ":"):
+            raise SystemExit(f"absolute or drive-qualified path in tar archive: {raw_name!r}")
+        parts = [p for p in raw_name.replace("\\", "/").split("/") if p not in ("", ".")]
+        if any(p == ".." for p in parts):
+            raise SystemExit(f"path traversal in tar archive: {raw_name!r}")
+        target = (dest_resolved.joinpath(*parts) if parts else dest_resolved).resolve()
+        if os.path.commonpath([str(dest_resolved), str(target)]) != str(dest_resolved):
+            raise SystemExit(f"tar entry escapes destination: {raw_name!r}")
+        if m.isdev() or m.ischr() or m.isblk() or m.isfifo():
+            raise SystemExit(f"refusing special device/FIFO entry in tar archive: {raw_name!r}")
+        if m.issym() or m.islnk():
+            link_raw = m.linkname
+            if not link_raw or "\x00" in link_raw or link_raw.startswith(("/", "\\")) or PureWindowsPath(link_raw).drive or (len(link_raw) >= 2 and link_raw[1] == ":"):
+                raise SystemExit(f"unsafe link target in tar archive: {raw_name!r} -> {link_raw!r}")
+            base = target.parent if m.issym() else dest_resolved
+            link_target = (base / link_raw.replace("\\", "/")).resolve()
+            if os.path.commonpath([str(dest_resolved), str(link_target)]) != str(dest_resolved):
+                raise SystemExit(f"tar link escapes destination: {raw_name!r} -> {link_raw!r}")
+    try:
+        tf.extractall(dest_resolved, members=members, filter="tar")
+    except TypeError:
+        tf.extractall(dest_resolved, members=members)
+
+
 def extract(archive: Path, dest: Path) -> Path:
     dest.mkdir(parents=True, exist_ok=True)
     dest_resolved = dest.resolve()
     if archive.suffix == ".zip":
         with zipfile.ZipFile(archive) as zf:
-            for info in zf.infolist():
-                target = (dest_resolved / info.filename).resolve()
-                if not target.is_relative_to(dest_resolved):
-                    raise SystemExit(f"unsafe path in zip archive: {info.filename!r}")
-            zf.extractall(dest_resolved)
+            _safe_extract_zip(zf, dest_resolved)
     else:
         with tarfile.open(archive) as tf:
-            tf.extractall(dest_resolved, filter="tar")
+            _safe_extract_tar(tf, dest_resolved)
     roots = [p for p in dest_resolved.iterdir() if p.is_dir()]
     if len(roots) != 1:
         raise SystemExit(f"expected one folder in the archive, found {[p.name for p in roots]}")

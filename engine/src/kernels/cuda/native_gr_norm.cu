@@ -26,6 +26,7 @@
 #include "strata/common/rdna3_wave32_primitives.hpp"
 
 #include <cuda_runtime.h>
+#include "strata/core/hip_wave32_primitives.cuh"
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -66,16 +67,7 @@ __device__ __forceinline__ float norm_warp_sum(float value) {
 #endif
 
 __device__ __forceinline__ void norm_lds_barrier() {
-#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
-    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
-#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // WGP-safe lgkmcnt(0) only
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
+    STRATA_HIP_LDS_BARRIER();
 }
 
 // Pinned block_reduce<SUM, BlockSize>: every warp repeats the final XOR

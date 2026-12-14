@@ -6,6 +6,7 @@
 //                                                                                                        (was hc_down_act + fwht128 + GEMV + hc_mix)
 // All arithmetic is float32 with the same operations as the separate kernels; only the summation order of the GEMV differs from Ling's (as gemv_s8_split).
 #include "q4_hc.hpp"
+#include "strata/core/hip_wave32_primitives.cuh"
 
 #include "ling32_dev.cuh"
 #include "ling32_kernels.hpp"

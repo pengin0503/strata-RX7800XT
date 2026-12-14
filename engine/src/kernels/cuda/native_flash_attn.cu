@@ -20,6 +20,7 @@
 
 #include "strata/kernels/native_flash_attn.hpp"
 #include <cuda_runtime.h>
+#include "strata/core/hip_wave32_primitives.cuh"
 #include <cuda_fp16.h>
 #include <cfloat>
 #include <cstddef>
@@ -51,32 +52,12 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_flash_attn RDNA3/RDNA4 path
 #endif
 
 __device__ __forceinline__ void fa_lds_barrier() {
-#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__))
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
+    STRATA_HIP_LDS_BARRIER();
 }
 
 template <int M>
 __device__ __forceinline__ float fa_shfl_xor(float x) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    const int xi = __float_as_int(x);
-    if constexpr (M == 16) {
-        return __int_as_float(__builtin_amdgcn_permlanex16(xi, xi, 0x76543210u, 0xfedcba98u, false, false));
-    } else {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) ||     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) ||     defined(__gfx1200__) || defined(__gfx1201__)
-        return __int_as_float(__builtin_amdgcn_mov_dpp(xi, 0x160 | M, 0xF, 0xF, false));
-#else
-        return __int_as_float(__builtin_amdgcn_ds_swizzle(xi, 0x8000 | (M << 10) | 0x1F));
-#endif
-    }
-#else
-    return __shfl_xor_sync(kWarpFullMask, x, M, 32);
-#endif
+    return strata::core::wave32_shfl_xor_f32<M>(x);
 }
 
 template<int Width> __device__ __forceinline__ float warp_sum(float x) {

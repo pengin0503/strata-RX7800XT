@@ -19,28 +19,7 @@
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "qsa requires Wave32 on RX 7800 XT (gfx1101)");
 #endif
 
-#ifndef STRATA_HIP_LDS_BARRIER
-#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
-// WGP-safe LDS-only barrier for RX 7800 XT (gfx1101, ROCm 10.2): waits on lgkmcnt(0) without draining in-flight vmcnt.
-#define STRATA_HIP_LDS_BARRIER()                                        \
-    do {                                                                \
-        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); \
-        __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));                 \
-        __builtin_amdgcn_s_barrier();                                   \
-        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); \
-    } while (0)
-#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
-#define STRATA_HIP_LDS_BARRIER()                                        \
-    do {                                                                \
-        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); \
-        __builtin_amdgcn_s_wait_dscnt(0);                               \
-        __builtin_amdgcn_s_barrier();                                   \
-        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); \
-    } while (0)
-#else
-#define STRATA_HIP_LDS_BARRIER() __syncthreads()
-#endif
-#endif
+#include "strata/core/hip_wave32_primitives.cuh"
 
 #include <atomic>
 #include <cfloat>
@@ -124,23 +103,7 @@ __device__ __forceinline__ uint32_t pack_f16x2(float a, float b) {
 // HIP Wave64: __shfl_xor(..., 32); CUDA: __shfl_xor_sync).
 template <int O>
 __device__ __forceinline__ int shfl_xor_i32(int v) {
-#if STRATA_QSA_DPP_W32
-    if constexpr (O == 16) {
-        return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
-    } else {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) || \
-    defined(__gfx1200__) || defined(__gfx1201__)
-        return __builtin_amdgcn_mov_dpp(v, 0x160 | O, 0xF, 0xF, false);
-#else
-        return __builtin_amdgcn_ds_swizzle(v, 0x8000 | (O << 10) | 0x1F);
-#endif
-    }
-#elif defined(__HIP_PLATFORM_AMD__)
-    return __shfl_xor(v, O, 32);
-#else
-    return __shfl_xor_sync(0xffffffffu, v, O);
-#endif
+    return strata::core::wave32_shfl_xor_i32<O>(v);
 }
 
 template <int O>

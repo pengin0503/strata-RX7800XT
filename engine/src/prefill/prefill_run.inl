@@ -328,9 +328,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 bool upmixed = false;
                 if (wu->q8_scale == nullptr && (hc_upmix() || pf_hc_fuse()) && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
                     wu->kind == core::WeightKind::Bf16InF32 && wu->data && wu->ne0 == LR && wu->ne1 == D) {
-                    static int checks = [] { const char* e = std::getenv("STRATA_HC_UPMIX_CHECK"); return e ? std::atoi(e) : 0; }();
-                    if (checks > 0) {
-                        --checks;
+                    const char* check_e = std::getenv("STRATA_HC_UPMIX_CHECK");
+                    const int want_checks = check_e ? std::atoi(check_e) : 0;
+                    static int done_checks = 0;
+                    if (want_checks > done_checks) {
+                        ++done_checks;
                         if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err)) return false;
                         gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h);
                         std::vector<float> ref((size_t) T * N), got((size_t) T * N);
@@ -481,9 +483,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!wnn) return false;
                 }
                 if (wnn && cv_fused) {
-                    static int checks = [] { const char* e = std::getenv("STRATA_CVEC_FUSE_CHECK"); return e ? std::atoi(e) : 0; }();
-                    if (checks > 0) {
-                        --checks;
+                    const char* check_e = std::getenv("STRATA_CVEC_FUSE_CHECK");
+                    const int want_checks = check_e ? std::atoi(check_e) : 0;
+                    static int done_checks = 0;
+                    if (want_checks > done_checks) {
+                        ++done_checks;
                         float *Rc = nullptr, *rc = nullptr;
                         uint16_t* xc = nullptr;
                         const bool check_alloc_ok =

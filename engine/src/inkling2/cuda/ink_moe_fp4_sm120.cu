@@ -4063,10 +4063,8 @@ int& pfq_override() {
 }
 
 static bool pfq_on() {
-    static const bool env_on = [] {
-        const char* e = std::getenv("STRATA_INK_SM120_PFQ");
-        return !(e && e[0] == '0');
-    }();
+    const char* e = std::getenv("STRATA_INK_SM120_PFQ");
+    const bool env_on = !(e && e[0] == '0');
     const int ov = pfq_override();
     return ov >= 0 ? ov > 0 : env_on;
 }
@@ -4112,20 +4110,20 @@ static inline bool sel_on(const Sm120MoeSel* s) { return s && s->active; }
 // On a 5090 the 32 B per row and K64 step weight reads left the memory system at about half its bandwidth; asking for 128 contiguous bytes of a row
 // ahead of time takes the gate/up phase at 64 slots from 20.6 to 13.1 ms (SQ-20). A prefetch is a hint: it changes no result.
 static int sf4_pf_env(bool gu) {
-    static const int v_gu = [] { const char* e = std::getenv("STRATA_INK_SM120_PF"); return e ? std::atoi(e) : 128; }();
-    static const int v_dn = [] { const char* e = std::getenv("STRATA_INK_SM120_PFD"); return e ? std::atoi(e) : 0; }();
-    return gu ? v_gu : v_dn;
+    if (gu) {
+        const char* e = std::getenv("STRATA_INK_SM120_PF");
+        return e ? std::atoi(e) : 128;
+    }
+    const char* e = std::getenv("STRATA_INK_SM120_PFD");
+    return e ? std::atoi(e) : 0;
 }
 
 // The MX8 kernel (layers 20-23 of a native NVFP4 file, SQ-20) takes the same window only on request: STRATA_INK_SM120_PF_MX8 = 1 (128 B) or a window in bytes,
 // default 0 = no prefetch, which is the code path before the prefetch existed.
 static int mx8_pf_env() {
-    static const int v = [] {
-        const char* e = std::getenv("STRATA_INK_SM120_PF_MX8");
-        const int x = e ? std::atoi(e) : 0;
-        return x == 1 ? 128 : (x >= 32 ? (x / 32) * 32 : 0);
-    }();
-    return v;
+    const char* e = std::getenv("STRATA_INK_SM120_PF_MX8");
+    const int x = e ? std::atoi(e) : 0;
+    return x == 1 ? 128 : (x >= 32 ? (x / 32) * 32 : 0);
 }
 
 void quantize_act_fp4(const float* x, int rows, int cols, uint8_t* xa, cudaStream_t stream, bool per_row) {

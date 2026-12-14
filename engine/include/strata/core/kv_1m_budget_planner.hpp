@@ -2,6 +2,7 @@
 // 4K-1M Context Budget Planner for Qwen4-35B-A3B (MoE) and Qwen4-27B Dense on RX 7800 XT + 32 GiB DDR5.
 // Wired to strata::common (rx7800xt_env_guard.hpp, rx7800xt_kv_tiered_pager.hpp) and sota_common_primitives.hpp;
 // default-OFF (Delta-KLD = 0.0).
+#pragma once
 #ifndef STRATA_CORE_KV_1M_BUDGET_PLANNER_HPP
 #define STRATA_CORE_KV_1M_BUDGET_PLANNER_HPP
 

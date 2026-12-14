@@ -48,14 +48,7 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "fused_gr RDNA3 path requires Wave3
 
 // WGP-safe LDS-only barrier for RDNA3 (gfx1101, ROCm 10.2): waits on lgkmcnt(0) without draining in-flight vmcnt.
 __device__ __forceinline__ void gr_lds_barrier() {
-#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) ||     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));   // lgkmcnt(0) only
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
+    STRATA_HIP_LDS_BARRIER();
 }
 
 // RDNA3 Wave32 DPP butterfly XOR: v_permlanex16_b32 for O=16, in-register v_mov_b32_dpp row_xmask:O for O<16.

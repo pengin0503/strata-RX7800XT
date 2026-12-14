@@ -31,6 +31,7 @@
 //   logits (f32, [step][vocab]) for the teacher-forced KL check (tools/qwen35/kl.py).
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/family_layout.hpp"
+#include "strata/core/hip_wave32_primitives.cuh"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_router.hpp"
@@ -146,16 +147,7 @@ constexpr int kWarps = kThreads / 32;
 
 // RDNA3 (gfx1101, ROCm 10.2) WGP-safe lgkmcnt(0)-only LDS barrier: avoids draining in-flight VMEM loads.
 __device__ __forceinline__ void q36ref_lds_barrier() {
-#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
-    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
-#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
+    STRATA_HIP_LDS_BARRIER();
 }
 
 // Wave32 DPP reductions for RX 7800 XT (gfx1101), Wave64 HIP & CUDA __shfl_xor_sync fallbacks.

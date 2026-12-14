@@ -1,6 +1,7 @@
 // engine/include/strata/core/zero_copy_moe_mailbox.hpp
 // PR #16 Wave 2 Package I2: Persistent Coherent Zero-Copy MoE SPSC Mailbox.
 // Opt-in via STRATA_ZERO_COPY_MOE_MAILBOX=1 (default OFF -> Delta-KLD = 0.0).
+#pragma once
 #ifndef STRATA_CORE_ZERO_COPY_MOE_MAILBOX_HPP
 #define STRATA_CORE_ZERO_COPY_MOE_MAILBOX_HPP
 

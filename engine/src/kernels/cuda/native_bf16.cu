@@ -11,22 +11,7 @@
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_bf16 requires Wave32 on RX 7800 XT (gfx1101)");
 #endif
 
-#ifndef STRATA_HIP_LDS_BARRIER
-#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
-#define STRATA_HIP_LDS_BARRIER() asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory")
-#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
-// WGP-safe LDS-only barrier for RX 7800 XT (gfx1101, ROCm 10.2): waits on lgkmcnt(0) without draining in-flight vmcnt.
-#define STRATA_HIP_LDS_BARRIER()                                        \
-    do {                                                                \
-        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); \
-        __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));                 \
-        __builtin_amdgcn_s_barrier();                                   \
-        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); \
-    } while (0)
-#else
-#define STRATA_HIP_LDS_BARRIER() __syncthreads()
-#endif
-#endif
+#include "strata/core/hip_wave32_primitives.cuh"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>

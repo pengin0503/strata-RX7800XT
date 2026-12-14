@@ -865,7 +865,7 @@ def start_server(cfg_path: Path, port: int, gpu: str | None, log_path: Path):
             stage = tmp.with_name(f"{tmp.name}.{os.getpid()}.tmp")
             try:
                 stage.write_text(json.dumps(safe, ensure_ascii=False), encoding="utf-8")
-                os.replace(stage, tmp)
+                _atomic_replace(stage, tmp)
             except BaseException:
                 stage.unlink(missing_ok=True)
                 raise
@@ -1107,11 +1107,26 @@ def short_table(res: dict) -> str:
     return "\n".join(lines)
 
 
+def _atomic_replace(src, dst, *, patience: float = 5.0) -> None:
+    """Retry-safe os.replace for Windows 11 where concurrent readers can raise PermissionError."""
+    deadline = time.monotonic() + patience
+    step = 0.02
+    while True:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if os.name != "nt" or time.monotonic() >= deadline:
+                raise
+            time.sleep(step)
+            step = min(step * 1.5, 0.25)
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
         tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, path)
+        _atomic_replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise

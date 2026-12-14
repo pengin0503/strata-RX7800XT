@@ -3,6 +3,7 @@
 // STRATA_QSA_PHOTON=1, default OFF, Delta-KLD=0.0 when off, HIP-safe).
 //
 // Pure C++17 header-only implementation (no CUDA/HIP/OS headers required).
+#pragma once
 #ifndef STRATA_CORE_QSA_PHOTON_RESIDUAL_HPP
 #define STRATA_CORE_QSA_PHOTON_RESIDUAL_HPP
 

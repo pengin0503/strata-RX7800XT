@@ -45,9 +45,10 @@ const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1', 'localho
 const DEFAULT_JPY_PER_KWH = 31;
 const DEFAULT_MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
 const MAX_TELEMETRY_SSE_CLIENTS = 16;
-let activeTelemetrySseClients = 0;
 
 function isLoopbackReq(req) {
+  const fwd = req?.headers?.['x-forwarded-for'] ?? req?.headers?.['forwarded'];
+  if (typeof fwd === 'string' && fwd.trim() !== '') return false;
   const addr = req?.socket?.remoteAddress ?? req?.remoteAddress ?? '';
   return LOOPBACK_ADDRS.has(String(addr));
 }
@@ -69,6 +70,12 @@ function assertPlainJsonObject(value) {
 }
 
 async function readJsonBody(req, { maxBytes = DEFAULT_MAX_BODY_BYTES } = {}) {
+  const contentLength = Number(req?.headers?.['content-length']);
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    const err = new Error('Payload too large');
+    err.code = 'PAYLOAD_TOO_LARGE';
+    throw err;
+  }
   if (req?.body !== undefined) {
     if (typeof req.body === 'string') {
       if (Buffer.byteLength(req.body, 'utf8') > maxBytes) {
@@ -204,6 +211,7 @@ export function createRx7800xtRouter({
   let governorInstance = null;
   const voiceEventLog = [];
   const voiceSseHub = createSseHub();
+  let activeTelemetrySseClients = 0;
   let tunerState = { running: false, minutes: 15, startedAt: null, stopRequested: false };
 
   function broadcastVoiceEvent(eventName, data) {
@@ -523,11 +531,22 @@ export function createRx7800xtRouter({
       if (stream.closed) return;
       activeTelemetrySseClients += 1;
       let sseReleased = false;
+      let timer = null;
       const releaseSseClient = () => {
+        if (timer !== null) {
+          clearInterval(timer);
+          timer = null;
+        }
         if (sseReleased) return;
         sseReleased = true;
+        res.off?.('close', releaseSseClient);
+        res.removeListener?.('close', releaseSseClient);
         activeTelemetrySseClients = Math.max(0, activeTelemetrySseClients - 1);
       };
+      if (stream.signal.aborted) {
+        releaseSseClient();
+        return;
+      }
       stream.signal.addEventListener('abort', releaseSseClient, { once: true });
       res.once?.('close', releaseSseClient);
       if (url.searchParams.get('once') === '1') {
@@ -536,38 +555,40 @@ export function createRx7800xtRouter({
           if (!stream.closed) stream.end('telemetry', snap);
         } catch {
           stream.close('telemetry_error');
+        } finally {
+          releaseSseClient();
         }
         return;
       }
       try {
         const initialSnap = await sampleTelemetry();
-        if (stream.closed || stream.signal.aborted) return;
+        if (stream.closed || stream.signal.aborted) { releaseSseClient(); return; }
         stream.send('telemetry', initialSnap);
       } catch {
         stream.close('telemetry_error');
+        releaseSseClient();
         return;
       }
-      if (stream.closed || stream.signal.aborted) return;
+      if (stream.closed || stream.signal.aborted) { releaseSseClient(); return; }
 
       const intervalMs = Math.max(250, Math.min(60_000, parseOptionalNumber(url.searchParams.get('intervalMs'), 1000)));
       let inFlight = false;
-      const timer = setInterval(async () => {
-        if (stream.closed || stream.signal.aborted) { clearInterval(timer); return; }
+      timer = setInterval(async () => {
+        if (stream.closed || stream.signal.aborted) { releaseSseClient(); return; }
         if (inFlight) return;
         inFlight = true;
         try {
           const snap = await sampleTelemetry();
           if (!stream.closed) stream.send('telemetry', snap);
         } catch {
-          clearInterval(timer);
           stream.close('telemetry_error');
+          releaseSseClient();
         } finally {
           inFlight = false;
         }
       }, intervalMs);
       timer.unref?.();
-      stream.signal.addEventListener('abort', () => clearInterval(timer), { once: true });
-      if (stream.closed || stream.signal.aborted) clearInterval(timer);
+      if (stream.closed || stream.signal.aborted) releaseSseClient();
       return;
     }
 
@@ -962,6 +983,12 @@ export function createRx7800xtRouter({
       if (targetPath === null && command === null) {
         return sendJson(res, 400, { error: 'missing_path_or_command' });
       }
+      if (targetPath !== null && typeof targetPath !== 'string') {
+        return sendJson(res, 400, { error: 'invalid_path' });
+      }
+      if (command !== null && typeof command !== 'string') {
+        return sendJson(res, 400, { error: 'invalid_command' });
+      }
       let mod;
       try {
         mod = await loadSecurity();
@@ -1086,7 +1113,8 @@ export function createRx7800xtRouter({
         const acq = engine.acquire({});
         if (!acq.ok) return sendJson(res, 409, { ok: false, error: 'ram_guard_denied', ...acq });
       }
-      const sp = engine.startSpeaking(parsed.body?.text ?? '', parsed.body?.chunkOptions);
+      const speakText = typeof parsed.body?.text === 'string' ? parsed.body.text : '';
+      const sp = engine.startSpeaking(speakText, parsed.body?.chunkOptions);
       if (!sp.ok) return sendJson(res, 400, { ok: false, reason: sp.reason, state: sp.state });
       broadcastVoiceEvent('speak', { utteranceId: sp.utteranceId, chunks: sp.chunks });
       return sendJson(res, 200, {
@@ -1137,7 +1165,8 @@ export function createRx7800xtRouter({
         return sendJson(res, 503, { error: 'module_unavailable', module: err.moduleName ?? 'backup-power', detail: err.message });
       }
       const entries = Array.isArray(parsed.body?.entries) ? parsed.body.entries : [];
-      const opts = parsed.body?.maxBytes !== undefined ? { maxBytes: parsed.body.maxBytes } : {};
+      const maxBytes = parseOptionalNumber(parsed.body?.maxBytes, null);
+      const opts = maxBytes !== null && maxBytes > 0 ? { maxBytes } : {};
       const plan = await mod.planPortableBackup(entries, opts);
       return sendJson(res, 200, plan);
     }
@@ -1147,7 +1176,8 @@ export function createRx7800xtRouter({
       if (!parsed.ok) return;
       const minutes = Math.max(5, Math.min(60, parseOptionalNumber(parsed.body?.minutes, 15)));
       if (tunerController && typeof tunerController.start === 'function') {
-        const result = await tunerController.start({ minutes, lever: parsed.body?.lever ?? 'runtime_flags' });
+        const lever = typeof parsed.body?.lever === 'string' && parsed.body.lever.trim() ? parsed.body.lever.trim() : 'runtime_flags';
+        const result = await tunerController.start({ minutes, lever });
         return sendJson(res, 200, { ok: true, ...result });
       }
       tunerState = { running: true, minutes, startedAt: new Date().toISOString(), stopRequested: false };

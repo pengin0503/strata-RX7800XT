@@ -19,23 +19,7 @@ __device__ __forceinline__ float safe_expf_fast(float diff) {
 // (gfx11/gfx12) or ds_swizzle bitmode XOR on other Wave32 targets; keeps __shfl_xor_sync on CUDA/Wave64.
 template <int M> __device__ __forceinline__ float shfl_wave32_xor(float v) {
     static_assert(M == 1 || M == 2 || M == 4 || M == 8 || M == 16, "invalid butterfly XOR mask");
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    const int x = __float_as_int(v);
-    if constexpr (M == 16) {
-        return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    } else {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
-        return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));   // row_xmask:M
-#else
-        return __int_as_float(__builtin_amdgcn_ds_swizzle(x, 0x8000 | (M << 10) | 0x1F)); // bitmode XOR:M
-#endif
-    }
-#elif defined(__HIP_PLATFORM_AMD__)
-    return __shfl_xor(v, M, 32);
-#else
-    return __shfl_xor_sync(kWarpFullMask, v, M);
-#endif
+    return strata::core::wave32_shfl_xor_f32<M>(v);
 }
 
 template <bool DPP, int M> __device__ __forceinline__ float shfl_x(float v) {

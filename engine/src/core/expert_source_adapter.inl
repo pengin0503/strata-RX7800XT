@@ -181,12 +181,9 @@ namespace {
 std::atomic<int> g_tail_skip_rank{-1};   // -1: not resolved yet
 }  // namespace
 int tail_skip_rank() {
-    int r = g_tail_skip_rank.load(std::memory_order_relaxed);
-    if (r < 0) {
-        r = tail_skip_rank_from_text(std::getenv("STRATA_ROUTE_TAIL_SKIP"));
-        g_tail_skip_rank.store(r, std::memory_order_relaxed);
-    }
-    return r;
+    const int r = g_tail_skip_rank.load(std::memory_order_relaxed);
+    if (r >= 0) return r;
+    return tail_skip_rank_from_text(std::getenv("STRATA_ROUTE_TAIL_SKIP"));
 }
 void set_tail_skip_rank(int r) { g_tail_skip_rank.store(r > 0 && r < 10 ? r : 0, std::memory_order_relaxed); }
 
@@ -401,17 +398,26 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // STRATA_ROUTE_DUMP=<file> (bench only, off by default): one text line per layer-window, "layer n_tok nd nmiss | e:rows:res ..." in routing
         // order (res 1 = resident in the GPU cache, 0 = a miss the CPU computes unless the PCIe share takes it, 2 = tail-skipped), for replaying placement
         // policies offline on the routing the engine really produced (round 0216 P3.1).
-        static std::FILE* const route_dump = [] { const char* f = std::getenv("STRATA_ROUTE_DUMP"); return f != nullptr && f[0] != '\0' ? std::fopen(f, "a") : nullptr; }();
-        if (route_dump != nullptr) {
-            std::fprintf(route_dump, "%lld %lld %d %d |", (long long) d.layers, (long long) n_tok, nd, nmiss);
-            for (int q = 0; q < nd; ++q) {
-                const int32_t e = ids[distinct[q]];
-                int rows = 0;
-                for (int16_t i = (int16_t) distinct[q]; i >= 0; i = next_same[i]) ++rows;
-                const int res = skip_d[q] ? 2 : (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) ? 1 : 0;
-                std::fprintf(route_dump, " %d:%d:%d", (int) e, rows, res);
+        const char* route_dump_env = std::getenv("STRATA_ROUTE_DUMP");
+        if (route_dump_env != nullptr && route_dump_env[0] != '\0') {
+            static std::string route_dump_path;
+            static std::FILE* route_dump = nullptr;
+            if (route_dump == nullptr || route_dump_path != route_dump_env) {
+                if (route_dump != nullptr) { std::fclose(route_dump); route_dump = nullptr; }
+                route_dump_path = route_dump_env;
+                route_dump = std::fopen(route_dump_path.c_str(), "a");
             }
-            std::fputc(10, route_dump);
+            if (route_dump != nullptr) {
+                std::fprintf(route_dump, "%lld %lld %d %d |", (long long) d.layers, (long long) n_tok, nd, nmiss);
+                for (int q = 0; q < nd; ++q) {
+                    const int32_t e = ids[distinct[q]];
+                    int rows = 0;
+                    for (int16_t i = (int16_t) distinct[q]; i >= 0; i = next_same[i]) ++rows;
+                    const int res = skip_d[q] ? 2 : (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) ? 1 : 0;
+                    std::fprintf(route_dump, " %d:%d:%d", (int) e, rows, res);
+                }
+                std::fputc(10, route_dump);
+            }
         }
         // STRATA_PCIE_BALANCE (opt-in, #1548): the count comes from the measured CPU and GPU costs instead of the share
         const bool pcie_ok = (d.pcie_num > 0 || d.pcie_model.on) && d.src->pcie_layer(d.layers);

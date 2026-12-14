@@ -3,6 +3,7 @@
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #include "strata/kernels/gdn_pairing.hpp"
+#include "strata/core/hip_wave32_primitives.cuh"
 #include "strata/kernels/swift_mall_cold.hpp"
 #include "strata/kernels/gdn_rolling_layout.hpp"
 #include "strata/kernels/gdn_conv_fusion.hpp"

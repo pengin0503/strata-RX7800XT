@@ -4,6 +4,7 @@
 #include "strata/kernels/mla_latent_attn.hpp"
 
 #include <cuda_fp16.h>
+#include "strata/core/hip_wave32_primitives.cuh"
 
 #include <atomic>
 #include <cmath>

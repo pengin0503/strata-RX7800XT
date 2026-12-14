@@ -42,7 +42,7 @@ I8Volta i8_volta() {
 #if defined(__HIPCC__)
     return {};
 #else
-    static const int sw = strata::kernels::i8_switch_parse(std::getenv("STRATA_I8_SM70"));
+    const int sw = strata::kernels::i8_switch_parse(std::getenv("STRATA_I8_SM70"));
     int dev = 0;
     if (!strata::kernels::i8_volta_rule_on(sw) || cudaGetDevice(&dev) != cudaSuccess) return {};
     const IqDevProps* dp = iq_dev_props(dev);

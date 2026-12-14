@@ -1,6 +1,7 @@
 // src/prefill/kernels.cu - see include/strata/prefill/kernels.hpp.
 // Supports AMD RX 7800 XT (gfx1101, Wave32, 60 CUs, 64 MiB Infinity Cache, ROCm 10.2 / HIP) and NVIDIA CUDA (sm_86 / sm_80+ / sm_70).
 #include "strata/prefill/kernels.hpp"
+#include "strata/core/hip_wave32_primitives.cuh"
 #if !defined(__HIPCC__)
 #include "strata/prefill/gdn_chunk.hpp"
 #include "strata/prefill/gdn_probe.hpp"

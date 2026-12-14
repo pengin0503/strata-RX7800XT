@@ -21,6 +21,7 @@
 //        STRATA_SAMPLER_CCD_BETA=0.1      (default: 0.1, plausibility mask)
 //
 // Strictly no `ink_*` modifications. Win11 MSVC/Clang-CL + GCC/Clang portable.
+#pragma once
 #ifndef STRATA_CORE_FRONTIER_SAMPLER_HPP
 #define STRATA_CORE_FRONTIER_SAMPLER_HPP
 

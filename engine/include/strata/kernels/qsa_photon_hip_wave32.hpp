@@ -8,6 +8,7 @@
 #include "strata/common/rdna3_wave32_primitives.hpp"
 #include "strata/common/rx7800xt_env_guard.hpp"
 #include "strata/core/qsa_photon_residual.hpp"
+#include "strata/core/hip_wave32_primitives.cuh"
 #include "strata/kernels/gfx_arch.hpp"
 
 #include <algorithm>
@@ -220,20 +221,7 @@ static_assert(kDefaultGfx1101LdsPlan.fits_32k_budget() &&
 
 STRATA_PHOTON_HIP_HD inline void wgp_lds_barrier() noexcept {
 #if defined(__HIP_DEVICE_COMPILE__)
-#if defined(__gfx1200__) || defined(__gfx1201__)
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    asm volatile("s_wait_dscnt 0x0" ::: "memory");
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
-      defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
+    STRATA_HIP_LDS_BARRIER();
 #endif
 }
 

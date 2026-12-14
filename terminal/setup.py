@@ -58,6 +58,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
@@ -1145,21 +1146,30 @@ def _urlopen(req, timeout=None):
     """Every network request of this file goes through here: starting and serving never reach the network
     (strata_control/acquisition.py), only an explicit setup, update or install does."""
     acquisition.require("a download")
+    from strata_control import transfer as _tr
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    _tr.check_url_policy(url)
     try:
-        from strata_control import transfer as _tr
-        url = req.full_url if hasattr(req, "full_url") else str(req)
         auth = _tr.hf_auth_headers(url)
         if auth and isinstance(req, urllib.request.Request) and not req.has_header("Authorization"):
             req.add_unredirected_header("Authorization", auth["Authorization"])
     except Exception:                                  # noqa: BLE001 - optional HF_TOKEN helper never breaks a public download
         pass
+    open_fn = (
+        _tr._opener.open
+        if getattr(netpolicy.urlopen, "__module__", "") == netpolicy.__name__
+        and getattr(netpolicy.urlopen, "__name__", "") == "urlopen"
+        else netpolicy.urlopen
+    )
     try:
         # strata_control/netpolicy.py: `timeout` bounds the connection phase (lookup, connect, TLS, the answer's headers); a read after
         # the answer that gets no byte for netpolicy.STALL_S ends the connection
-        return netpolicy.urlopen(req, timeout=timeout)
+        if open_fn is _tr._opener.open and timeout is None:
+            return open_fn(req)
+        return open_fn(req, timeout=timeout)
     except urllib.error.URLError as e:
         if tls.is_certificate_error(e):               # not the raw urlopen text, and never a way to skip the check
-            raise tls.CertificateProblem(tls.host_of(req.full_url if hasattr(req, "full_url") else str(req))) from None
+            raise tls.CertificateProblem(tls.host_of(url)) from None
         raise
 
 
@@ -3124,11 +3134,27 @@ def _save_pieces(part: Path, total: int, done: set) -> bool:
         with open(part, "r+b") as g:
             os.fsync(g.fileno())
         side = part.with_name(part.name + ".chunks")
-        tmp = side.with_name(side.name + ".tmp")
-        tmp.write_text(json.dumps({"v": 1, "total": total, "chunk": DL_CHUNK, "done": _ranges(done)}), encoding="utf-8")
-        with open(tmp, "r+b") as g:
-            os.fsync(g.fileno())
-        atomic.replace(tmp, side)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{side.name}.", suffix=".tmp", dir=side.parent)
+        tmp = Path(tmp_name)
+        fd_owned = True
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fd_owned = False
+                fh.write(json.dumps({"v": 1, "total": total, "chunk": DL_CHUNK, "done": _ranges(done)}))
+                fh.flush()
+                os.fsync(fh.fileno())
+            atomic.replace(tmp, side)
+        except BaseException:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         return True
     except OSError:
         return False
@@ -3645,7 +3671,7 @@ def download(url, dst: Path, what=None):
     if pin_here and not dst.exists() and bad.is_file():
         # an earlier run kept this file as .bad (keep_bad): hash it again before anything is downloaded; if it matches the pin now it is the file
         if bad.stat().st_size == pin_here[0] and _hash_file(bad, pin_here[0]) == pin_here[1]:
-            os.replace(bad, dst)
+            atomic.replace(bad, dst)
             mark(dst, f"sha256 {pin_here[1]}")
             ok(f"{what or dst.name} is already here (checked)")
             return
@@ -3913,7 +3939,7 @@ def keep_bad(s: Path) -> Path | None:
     bad = s.with_name(s.name + ".bad")
     try:
         bad.unlink(missing_ok=True)                    # at most one .bad per file
-        os.replace(s, bad)
+        atomic.replace(s, bad)
         return bad
     except OSError:
         s.unlink(missing_ok=True)
@@ -4188,9 +4214,7 @@ def migrate_run_configs(folder) -> list:
             continue
         try:
             shutil.copyfile(path, path.with_name(path.name + ".bak"))
-            tmp = path.with_name(path.name + ".tmp")
-            tmp.write_text(json.dumps(new, indent=1), encoding="utf-8")
-            atomic.replace(tmp, path)
+            atomic.write_text(path, json.dumps(new, indent=1), encoding="utf-8")
             moved.append(path.name)
         except OSError:
             continue
@@ -5299,7 +5323,7 @@ def amd_gpus_windows(adapters=None, registry=None) -> list[dict]:
             mem = r.get("HardwareInformation.qwMemorySize")
             if isinstance(mem, bytes):
                 mem = int.from_bytes(mem[:8], "little")
-            mem = int(mem) if isinstance(mem, int) and mem > 0 else 0
+            mem = int(mem) if isinstance(mem, int) and not isinstance(mem, bool) and mem > 0 else 0
             live = bool(ad.get("driver")) and str(r.get("DriverVersion") or "") == str(ad["driver"])
             cands.append((mem > 0, live, k, mem, r))
         if cands:                                      # one with a size first, then the installed driver's, then the first
@@ -5526,7 +5550,7 @@ def engine_from_feed(eng: Path, updating: bool = False, backend: str | None = No
     if meta.get("source") != "prebuilt":                # the setup's own books: a ready-made engine, not one compiled here
         meta["source"] = "prebuilt"
         (tmp / "BUILD.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
-    (eng / "BUILD.json").replace(eng / "BUILD.json.prev") if (eng / "BUILD.json").exists() else None
+    atomic.replace(eng / "BUILD.json", eng / "BUILD.json.prev") if (eng / "BUILD.json").exists() else None
     install_unpacked(tmp, eng)
     shutil.rmtree(tmp, ignore_errors=True)
     if not (eng / EXE).exists():
@@ -5584,8 +5608,12 @@ def get_prebuilt_hip(url_base, gpu, updating=False) -> Path | None:
         return None
     tmp = eng / "_unpack"
     shutil.rmtree(tmp, ignore_errors=True)
-    with zipfile.ZipFile(z) as f:
-        f.extractall(tmp)
+    from strata_control import components as _sc_components
+    try:
+        _sc_components.safe_extract(z, tmp, fmt="zip")
+    except (zipfile.BadZipFile, _sc_components.UnsafeArchive):
+        drop_archive(z)
+        raise
     try:
         meta = json.loads((tmp / "BUILD.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -5975,14 +6003,13 @@ def vulkan_sdk() -> Path | None:
     base = ROOT / "third_party" / "vulkan-sdk"
     sdk = base / QI.VULKAN_SDK_VERSION / "x86_64"
     if not (sdk / "bin" / "glslc").exists():
-        import tarfile
         tar = ROOT / "third_party" / f"vulkansdk-{QI.VULKAN_SDK_VERSION}.tar.xz"
         download(QI.VULKAN_SDK_URL, tar, f"the Vulkan SDK {QI.VULKAN_SDK_VERSION} (LunarG, for compiling only)")
         verify_sha256(tar, QI.VULKAN_SDK_SIZE, QI.VULKAN_SDK_SHA256)
         shutil.rmtree(base, ignore_errors=True)
         base.mkdir(parents=True)
-        with tarfile.open(tar) as t:
-            t.extractall(base, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
+        from strata_control import updater as _sc_updater
+        _sc_updater._extract_with_links(tar, base, "tar.xz")
         tar.unlink(missing_ok=True)
         tar.with_name(tar.name + ".done").unlink(missing_ok=True)
     os.environ["VULKAN_SDK"] = str(sdk)
@@ -6358,7 +6385,7 @@ def install_unpacked(tmp: Path, eng: Path) -> None:
             shutil.move(str(dst), str(prev / dst.name))
             moved.append(dst)
         for p in new:
-            p.replace(eng / p.name)
+            atomic.replace(p, eng / p.name)
             placed.append(eng / p.name)
     except OSError:
         for dst in placed:                             # back to the old engine, whole
@@ -6444,7 +6471,7 @@ def get_prebuilt(url_base, gpu, vision, updating=False, toolkit=13) -> Path | No
             ok("ready-made engine already installed")
             return eng
         say(f"  Updating the ready-made engine ({meta.get('version')} -> {'.'.join(map(str, MIN_ENGINE))} or newer) ...")
-        info.replace(eng / "BUILD.json.prev")   # kept for the .previous copy
+        atomic.replace(info, eng / "BUILD.json.prev")   # kept for the .previous copy
     if is_arm64() and sys.platform.startswith("linux"):
         # a DGX Spark: the release has no flat engine zip for it (and the CUDA 12 engine is x86). The signed feed has the linux-aarch64
         # package when the release carries one; without it the caller compiles (spark/build_engine.sh does the same by hand)
@@ -6485,11 +6512,11 @@ def get_prebuilt(url_base, gpu, vision, updating=False, toolkit=13) -> Path | No
         return None
     tmp = eng / "_unpack"
     shutil.rmtree(tmp, ignore_errors=True)
-    try:
-        with zipfile.ZipFile(z) as f:
-            f.extractall(tmp)
-    except zipfile.BadZipFile:                         # not a zip, or a damaged one: a kept .done mark would make
-        drop_archive(z)                                # every later run fail on it instead of downloading it again
+    from strata_control import components as _sc_components
+    try:                                               # validated ZipFile(z) extraction (blocks ZipSlip / symlinks)
+        _sc_components.safe_extract(z, tmp, fmt="zip")
+    except (zipfile.BadZipFile, _sc_components.UnsafeArchive):  # not a zip, damaged, or unsafe: a kept .done mark would make
+        drop_archive(z)                                         # every later run fail on it instead of downloading it again
         raise
     meta = json.loads((tmp / "BUILD.json").read_text(encoding="utf-8"))
     if tuple(int(x) for x in str(meta.get("version", "0")).split(".")[:4] if x.isdigit()) < MIN_ENGINE:
@@ -6594,7 +6621,7 @@ def update_installed_engine(url_base, toolkit=None, rebuild=False) -> None:
     kept = eng / "BUILD.json.prev"
     if not info.exists() and kept.exists() and (eng / EXE).exists():
         try:
-            kept.replace(info)
+            atomic.replace(kept, info)
             warn("an earlier engine update did not finish: trying it again")
         except OSError:
             pass
@@ -7419,7 +7446,8 @@ def settings_path() -> Path:
 
 def load_settings() -> dict:
     try:
-        return json.loads(settings_path().read_text(encoding="utf-8"))
+        data = json.loads(settings_path().read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -7429,7 +7457,7 @@ def save_settings(s: dict) -> None:
         s = {**s, "data_dir_at": time.time()}           # when the models folder was chosen: the app and the Terminal keep the newer choice
     try:
         settings_path().parent.mkdir(parents=True, exist_ok=True)
-        settings_path().write_text(json.dumps(s, indent=1), encoding="utf-8")
+        atomic.write_text(settings_path(), json.dumps(s, indent=1), encoding="utf-8")
     except OSError as e:
         warn(f"could not save {settings_path()} ({e})")
 
@@ -7663,9 +7691,7 @@ def write_config(path: Path, cfg: dict):
     before the first run config is written (the data folder beside it is), so the very first write failed there."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
-    atomic.replace(tmp, path)
+    atomic.write_text(path, json.dumps(cfg, indent=1), encoding="utf-8")
     _RUN_CONFIGS.append(Path(path))
 
 
@@ -8243,9 +8269,15 @@ def share_sibling_file(dst: Path, parent: Path, name: str, size: int) -> bool:
             try:
                 os.link(src, dst)
             except OSError:
-                tmp = dst.with_name(dst.name + ".copying")
-                shutil.copyfile(src, tmp)
-                os.replace(tmp, dst)
+                fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".copying", dir=dst.parent)
+                os.close(fd)
+                tmp = Path(tmp_name)
+                try:
+                    shutil.copyfile(src, tmp)
+                    atomic.replace(tmp, dst)
+                except BaseException:
+                    tmp.unlink(missing_ok=True)
+                    raise
             return True
         except OSError:
             continue
@@ -8961,7 +8993,7 @@ def vision_tokens(asked: int | None, vision: str, earlier: Path | None) -> int:
         except (OSError, ValueError, AttributeError):
             v = None
         mt = v.get("max_tokens") if isinstance(v, dict) and bool(v.get("gpu")) == (vision == "gpu") else None
-        if isinstance(mt, int) and mt > 0 and mt != default:
+        if isinstance(mt, int) and not isinstance(mt, bool) and mt > 0 and mt != default:
             asked = mt
     if asked is None:
         return default

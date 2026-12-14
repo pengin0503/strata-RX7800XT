@@ -1,3 +1,4 @@
+#pragma once
 #ifndef STRATA_CORE_SSD_STREAM_SCHEDULER_HPP
 #define STRATA_CORE_SSD_STREAM_SCHEDULER_HPP
 // SPDX-License-Identifier: MIT

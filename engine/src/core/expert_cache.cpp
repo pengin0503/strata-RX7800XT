@@ -24,6 +24,7 @@
 #include <atomic>
 #include "strata/core/on_device.hpp"
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -159,10 +160,11 @@ uint64_t safe_hip_cap_bytes_if_enabled() noexcept {
     const char* cap_env = std::getenv("STRATA_VRAM_CAP_MIB");
     if (cap_env == nullptr || cap_env[0] == '\0') cap_env = std::getenv("STRATA_HIP_SAFE_CAP_MIB");
     if (cap_env == nullptr || cap_env[0] == '\0') cap_env = std::getenv("STRATA_SAFE_HIP_CAP_MIB");
-    if (cap_env != nullptr && cap_env[0] != '\0') {
+    if (cap_env != nullptr && cap_env[0] != '\0' && cap_env[0] != '-') {
         char* end = nullptr;
+        errno = 0;
         const unsigned long long mib = std::strtoull(cap_env, &end, 10);
-        if (end != cap_env && *end == '\0' && mib > 0 && mib <= 1048576ULL) {
+        if (errno == 0 && end != cap_env && *end == '\0' && mib > 0 && mib <= 1048576ULL) {
             const uint64_t req = mib * 1024ULL * 1024ULL;
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
             return req < kRx7800XtWin32SafeHipCapBytes ? req : kRx7800XtWin32SafeHipCapBytes;
@@ -237,8 +239,15 @@ size_t device_free_bytes() {
                 return 6L;
             }();
             const unsigned long long head = (unsigned long long) gib << 30;
-            const unsigned long long avail = kb << 10;
-            if (avail > head && avail - head > free_b) free_b = (size_t) (avail - head);
+            const unsigned long long max_ull = (std::numeric_limits<unsigned long long>::max)();
+            const unsigned long long avail = (kb > (max_ull >> 10)) ? max_ull : (kb << 10);
+            if (avail > head) {
+                const unsigned long long rem = avail - head;
+                const size_t clamped = rem > (unsigned long long) (std::numeric_limits<size_t>::max)()
+                                           ? (std::numeric_limits<size_t>::max)()
+                                           : (size_t) rem;
+                if (clamped > free_b) free_b = clamped;
+            }
         }
     }
 #endif
@@ -283,7 +292,10 @@ size_t device_free_bytes() {
             }
         }
         if (sysfs.ok) {
-            free_b = (size_t) sysfs.free_bytes();
+            const uint64_t sb = sysfs.free_bytes();
+            free_b = sb > (uint64_t) (std::numeric_limits<size_t>::max)()
+                         ? (std::numeric_limits<size_t>::max)()
+                         : (size_t) sb;
         }
     }
 #endif
@@ -339,9 +351,11 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         return false;
     }
 
+    const uint64_t max_arena_bytes = std::min<uint64_t>((uint64_t) (std::numeric_limits<size_t>::max)(),
+                                                        (uint64_t) (std::numeric_limits<int64_t>::max)());
     if ((blob_bytes > 1 && n_slots > (std::numeric_limits<int32_t>::max)()) ||
-        (uint64_t) n_slots > (std::numeric_limits<size_t>::max)() / (uint64_t) blob_bytes ||
-        (uint64_t) n_layers > (std::numeric_limits<size_t>::max)() / (uint64_t) n_expert) {
+        (uint64_t) n_slots > max_arena_bytes / (uint64_t) blob_bytes ||
+        (uint64_t) n_layers > ((std::numeric_limits<size_t>::max)() / sizeof(int32_t)) / (uint64_t) n_expert) {
         err = "ExpertCache: requested slot arena or residency table size overflows";
         return false;
     }
@@ -495,8 +509,17 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
 bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_layers, int64_t n_expert,
                              std::string& err) {
     if (slot_bytes.empty()) { err = "ExpertCache: no slots"; return false; }
+    if (n_layers <= 0 || n_expert <= 0) {
+        err = "ExpertCache: n_layers and n_expert must be positive";
+        return false;
+    }
     if (slot_bytes.size() > (size_t) (std::numeric_limits<int32_t>::max)()) {
         err = "ExpertCache: slot count exceeds int32 limit";
+        return false;
+    }
+    const int64_t guard = guard_req_ > 0 ? guard_req_ : 0;
+    if (guard > (std::numeric_limits<int64_t>::max)() - 255) {
+        err = "ExpertCache: slot guard overflows alignment stride";
         return false;
     }
     int64_t mx = 0;
@@ -506,9 +529,13 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
             err = "ExpertCache: slot_bytes entries must be positive";
             return false;
         }
+        if (slot_bytes[i] > (std::numeric_limits<int64_t>::max)() - guard - 255) {
+            err = "ExpertCache: slot_bytes entry overflows alignment stride";
+            return false;
+        }
         // 256-byte aligned slots, so every blob starts where the kernels' vector loads expect it (and the
         // STRATA_MMQ_DIRECT guard after each blob, 0 by default)
-        const uint64_t stride = (uint64_t) slot_stride(slot_bytes[i], guard_req_);
+        const uint64_t stride = (uint64_t) slot_stride(slot_bytes[i], guard);
         if (stride > (std::numeric_limits<uint64_t>::max)() - off[i]) {
             err = "ExpertCache: sized slot arena offset overflow";
             return false;
@@ -630,22 +657,25 @@ void ExpertCache::layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) cons
 
 int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
-    const int32_t slot = residency_[(size_t) layer * (size_t) n_expert_ + (size_t) expert];
+    const size_t at = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (at >= residency_.size()) return kNotResident;
+    const int32_t slot = residency_[at];
     // Deterministic eviction guard: a slot outside [0, live_slots_) is never treated as resident.
     return (slot >= 0 && slot < live_slots_) ? slot : kNotResident;
 }
 
 int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
-    if (sealed_) return kNotResident;   // STRATA_EXPERT_NIBBLE: nothing is admitted (and so filled) after the startup fill
+    if (sealed_ || base_ == nullptr) return kNotResident;   // STRATA_EXPERT_NIBBLE: nothing is admitted (and so filled) after the startup fill
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
     const size_t at = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (at >= residency_.size()) return kNotResident;
     if (residency_[at] != kNotResident) {
-        return (residency_[at] < live_slots_) ? residency_[at] : kNotResident;
+        return (residency_[at] >= 0 && residency_[at] < live_slots_) ? residency_[at] : kNotResident;
     }
     // R4.2g: THE PER-LAYER PATH.  Same "no eviction" rule, but the ceiling is this layer's own range rather
     // than one counter shared by all 48 - which is what confined the measured hit rate to 2.97%.
     if (per_layer_) {
-        if (layer_next_.empty()) return kNotResident;
+        if ((size_t) layer >= layer_next_.size()) return kNotResident;
         int64_t lo = 0, hi = 0;
         layer_slot_range(layer, lo, hi);
         const int64_t effective_hi = std::min(hi, live_slots_);
@@ -654,25 +684,32 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
         ++admitted_;
         return residency_[at];
     }
-    if (next_free_ >= live_slots_) return kNotResident;   // full: no eviction, deliberately - see the header
+    if (next_free_ < 0 || next_free_ >= live_slots_ || next_free_ > (std::numeric_limits<int32_t>::max)()) return kNotResident;   // full: no eviction, deliberately - see the header
     residency_[at] = (int32_t) next_free_;
     return (int32_t) next_free_++;
 }
 
 uint8_t* ExpertCache::device_slot(int32_t slot) {
     if (base_ == nullptr || slot < 0 || slot >= live_slots_) return nullptr;
-    if (!off_.empty()) return base_ + off_[(size_t) slot];
+    if (!off_.empty()) {
+        if ((size_t) slot + 1u >= off_.size()) return nullptr;
+        return base_ + off_[(size_t) slot];
+    }
     return base_ + (size_t) slot * (size_t) blob_;
 }
 
 const uint8_t* ExpertCache::device_slot(int32_t slot) const {
     if (base_ == nullptr || slot < 0 || slot >= live_slots_) return nullptr;
-    if (!off_.empty()) return base_ + off_[(size_t) slot];
+    if (!off_.empty()) {
+        if ((size_t) slot + 1u >= off_.size()) return nullptr;
+        return base_ + off_[(size_t) slot];
+    }
     return base_ + (size_t) slot * (size_t) blob_;
 }
 
 size_t ExpertCache::slot_capacity(int32_t slot) const {
-    if (slot < 0 || slot >= live_slots_) return 0;
+    if (base_ == nullptr || slot < 0 || slot >= live_slots_) return 0;
+    if (!off_.empty() && (size_t) slot + 1u >= off_.size()) return 0;
     return (size_t) slot_room(slot);
 }
 
@@ -694,13 +731,17 @@ namespace {
 bool validate_slot_fill(uint8_t* dst, size_t cap, int32_t slot, int64_t slots,
                         const uint8_t* host_blob, int64_t bytes, const char* fn,
                         size_t& out_n, std::string& err) {
-    if (bytes > 0 && (uint64_t) bytes > (uint64_t) cap) {
-        err = std::string("ExpertCache::") + fn + ": blob size exceeds slot capacity";
+    if (bytes < 0) {
+        err = std::string("ExpertCache::") + fn + ": negative byte count";
         return false;
     }
-    if (dst == nullptr) {
+    if (dst == nullptr || cap == 0) {
         err = std::string("ExpertCache::") + fn + ": slot " + std::to_string(slot) + " is outside 0.." +
-              std::to_string(slots - 1);
+              std::to_string(slots > 0 ? slots - 1 : 0);
+        return false;
+    }
+    if (bytes > 0 && (uint64_t) bytes > (uint64_t) cap) {
+        err = std::string("ExpertCache::") + fn + ": blob size exceeds slot capacity";
         return false;
     }
     if (host_blob == nullptr) {
@@ -804,7 +845,7 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
     if (sealed_) sealed_write("fill_slot_queued_parts", slot);
     uint8_t* dst = device_slot(slot);
     const size_t cap = slot_capacity(slot);
-    if (dst == nullptr || parts == nullptr || n <= 0) {
+    if (dst == nullptr || cap == 0 || parts == nullptr || n <= 0) {
         err = "ExpertCache::fill_slot_queued_parts: slot outside the arena or no pieces";
         return false;
     }
@@ -869,6 +910,10 @@ bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::strin
     const size_t cap = slot_capacity(slot);
     if (src == nullptr || cap == 0) {
         err = "ExpertCache::verify_slot: slot outside the arena";
+        return false;
+    }
+    if (bytes < 0) {
+        err = "ExpertCache::verify_slot: negative byte count";
         return false;
     }
     if (bytes > 0 && (uint64_t) bytes > (uint64_t) cap) {

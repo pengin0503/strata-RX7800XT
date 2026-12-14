@@ -170,21 +170,15 @@ __device__ __forceinline__ typename GwTraits<BF16>::vec16_t gw_ld(const typename
 }
 __device__ __forceinline__ void gw_lds_wait() {
 #if defined(STRATA_GDN_WMMA)
-    __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    ::strata::core::hip_lds_wait_lgkm0();
 #else
     __threadfence_block();
 #endif
 }
 // WGP-safe LDS-only barrier matching wmma_gemm.cu: prevents ROCm clang from reordering LDS ops or dropping
-// s_waitcnt lgkmcnt(0) before s_barrier in WGP mode on gfx11, without stalling global loads in flight.
+// lgkmcnt(0) before s_barrier in WGP mode on gfx11, without stalling global loads in flight.
 __device__ __forceinline__ void gw_lds_barrier() {
-#if defined(STRATA_GDN_WMMA)
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
+    STRATA_HIP_LDS_BARRIER();
 }
 // Pure RDNA3 Wave32 DPP inclusive 16-lane prefix sum (row_shr:1/2/4/8, bound_ctrl=true zeroes OOB lanes 0..d-1).
 __device__ __forceinline__ float gw_incl_scan16(float g, int l) {

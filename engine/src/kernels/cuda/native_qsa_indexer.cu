@@ -20,20 +20,7 @@
 #include <limits>
 #include <stdexcept>
 
-#ifndef STRATA_HIP_LDS_BARRIER
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
-    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
-    defined(__gfx1153__))
-#define STRATA_HIP_LDS_BARRIER() do { \
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); \
-    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10)); \
-    __builtin_amdgcn_s_barrier(); \
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); \
-} while (0)
-#else
-#define STRATA_HIP_LDS_BARRIER() __syncthreads()
-#endif
-#endif
+#include "strata/core/hip_wave32_primitives.cuh"
 
 namespace strata::kernels {
 namespace {
@@ -53,28 +40,7 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_qsa_indexer gfx1101 path re
 #endif
 
 __device__ __forceinline__ float warp_sum(float x) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    x += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(x), __float_as_int(x), 0x76543210u, 0xfedcba98u, false, false));
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) || \
-    defined(__gfx1200__) || defined(__gfx1201__)
-    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x168, 0xF, 0xF, false));
-    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x164, 0xF, 0xF, false));
-    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x162, 0xF, 0xF, false));
-    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x161, 0xF, 0xF, false));
-#else
-    x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x8000 | (8 << 10) | 0x1F));
-    x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x8000 | (4 << 10) | 0x1F));
-    x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x8000 | (2 << 10) | 0x1F));
-    x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x8000 | (1 << 10) | 0x1F));
-#endif
-    return x;
-#else
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1)
-        x += __shfl_xor_sync(kWarpFullMask, x, offset, 32);
-    return x;
-#endif
+    return strata::core::wave32_reduce_sum_f32(x);
 }
 
 __device__ __forceinline__ void norm_scale_store(float mean, const float* __restrict__ gamma, float epsilon,

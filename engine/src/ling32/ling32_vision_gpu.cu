@@ -3,6 +3,7 @@
 #include "ling32_vision_gpu.hpp"
 
 #include <cuda_runtime.h>
+#include "strata/core/hip_wave32_primitives.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -27,31 +28,12 @@ __device__ __forceinline__ float bf2f(uint16_t v) { return __uint_as_float(stati
 
 // WGP-safe LDS-only workgroup barrier for RX 7800 XT (gfx1101): waits on lgkmcnt(0) without draining in-flight vmcnt.
 __device__ __forceinline__ void vision_lds_barrier() {
-#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
-    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
-#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));   // lgkmcnt(0) only
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
+    STRATA_HIP_LDS_BARRIER();
 }
 
 // Intra-wave LDS-only completion wait for RX 7800 XT Wave32 (SIMT lockstep within a single wave, no s_barrier stall).
 __device__ __forceinline__ void vision_wave_lds_wait() {
-#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
-    asm volatile("s_wait_dscnt 0x0" ::: "memory");
-#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));   // lgkmcnt(0) only
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#elif defined(__HIP_PLATFORM_AMD__)
-    __threadfence_block();
-#else
-    __syncwarp();
-#endif
+    ::strata::core::hip_lds_wait();
 }
 
 // ---------------------------------------------------------------------------------------------------------------- SGEMM

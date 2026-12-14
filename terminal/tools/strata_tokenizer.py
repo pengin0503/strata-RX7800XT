@@ -28,6 +28,7 @@ import json
 import os
 import pathlib
 import threading
+import time
 
 import regex
 
@@ -669,11 +670,26 @@ class PromptEncoder:
 
 
 # ------------------------------------------------------------------ the pack's tokenizer/ directory
+def _atomic_replace(src, dst, *, patience: float = 5.0) -> None:
+    """Retry-safe os.replace for Windows 11 where concurrent readers can raise PermissionError."""
+    deadline = time.monotonic() + patience
+    step = 0.02
+    while True:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if os.name != "nt" or time.monotonic() >= deadline:
+                raise
+            time.sleep(step)
+            step = min(step * 1.5, 0.25)
+
+
 def _atomic_write_text(path: pathlib.Path, text: str, newline: str | None = None) -> None:
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
         tmp.write_text(text, encoding="utf-8", newline=newline)
-        os.replace(tmp, path)
+        _atomic_replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise

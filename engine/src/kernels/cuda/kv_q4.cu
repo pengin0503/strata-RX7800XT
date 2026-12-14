@@ -10,6 +10,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "strata/core/hip_wave32_primitives.cuh"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -38,23 +39,7 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "kv_q4.cu requires Wave32 (gfx1101)
 
 template <int O>
 __device__ __forceinline__ float kvq4_shfl_xor_f32(float v) {
-#if STRATA_KVQ4_DPP_W32
-    const int x = __float_as_int(v);
-    if constexpr (O == 16) {
-        return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    } else {
-        static_assert(O == 1 || O == 2 || O == 4 || O == 8, "invalid DPP row_xmask");
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) || \
-    defined(__gfx1200__) || defined(__gfx1201__)
-        return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xf, 0xf, false));
-#else
-        return __int_as_float(__builtin_amdgcn_ds_swizzle(x, 0x8000 | (O << 10) | 0x1F));
-#endif
-    }
-#else
-    return __shfl_xor_sync(kWarpFullMask, v, O, 32);
-#endif
+    return strata::core::wave32_shfl_xor_f32<O>(v);
 }
 
 __device__ __forceinline__ unsigned int kvq4_shfl_down16_u32(unsigned int v) {

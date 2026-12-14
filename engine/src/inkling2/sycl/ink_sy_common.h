@@ -50,12 +50,9 @@ inline double now_s() {
 // STRATA_SYCL_NO_XMX=1 (or the older name INK_SYCL_NO_XMX=1) turns the oneMKL XMX GEMM path off. On Arc A-series (Alchemist / DG2) that GEMM
 // gives last-bit differences between runs in prompt reading; without it the logits repeat, at about 40% of the prompt speed (docs/INTEL.md).
 inline bool sy_no_xmx_requested() {
-    static const bool v = [] {
-        const char* e = std::getenv("STRATA_SYCL_NO_XMX");
-        if (!e || !e[0]) e = std::getenv("INK_SYCL_NO_XMX");
-        return e && e[0] == '1';
-    }();
-    return v;
+    const char* e = std::getenv("STRATA_SYCL_NO_XMX");
+    if (!e || !e[0]) e = std::getenv("INK_SYCL_NO_XMX");
+    return e && e[0] == '1';
 }
 
 inline void sy_setenv(const char* k, const char* v, int overwrite = 1) {
@@ -230,15 +227,12 @@ struct SyProf {
     long steps = 0;
 };
 inline SyProf& sy_prof() {
-    static SyProf p = [] {
-        SyProf q;
-        const char* e = std::getenv("INK_SY_PROF");
-        q.on = e && (e[0] == '1' || e[0] == '2');
-        q.fine = e && e[0] == '2';
-        const char* t = std::getenv("INK_SY_TIMING");
-        q.timing = (t && t[0] == '1') || q.on;
-        return q;
-    }();
+    static SyProf p;
+    const char* e = std::getenv("INK_SY_PROF");
+    p.on = e && (e[0] == '1' || e[0] == '2');
+    p.fine = e && e[0] == '2';
+    const char* t = std::getenv("INK_SY_TIMING");
+    p.timing = (t && t[0] == '1') || p.on;
     return p;
 }
 inline void sy_prof_begin(int M) {
@@ -370,8 +364,8 @@ inline void h2d_sync(void* d, const void* h, size_t b) { if (b) Q().memcpy(d, h,
 inline void d2h(void* h, const void* d, size_t b) { if (b) Q().memcpy(h, d, b); }
 // INK_SY_D2D_KERNEL=1 copies with a small kernel instead of queue.memcpy (same bytes, experiment for Level Zero copy-engine sync cost).
 inline bool d2d_kernel_mode() {
-    static const bool v = [] { const char* e = std::getenv("INK_SY_D2D_KERNEL"); return e && e[0] == '1'; }();
-    return v;
+    const char* e = std::getenv("INK_SY_D2D_KERNEL");
+    return e && e[0] == '1';
 }
 inline void d2d(void* dst, const void* src, size_t b) {
     if (!b) return;

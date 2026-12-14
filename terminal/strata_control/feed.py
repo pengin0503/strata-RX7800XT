@@ -742,7 +742,7 @@ def fetch(source: str, trusted: dict[str, bytes], *, timeout: float = 30, say=No
     except transfer.Unreachable as exc:
         f = exc.failure                                  # the network rule (W7 and its two companions): the host, and that nothing installed is lost
         key = {"offline": "update_offline", "again": "update_again"}.get(f.kind, "update_no_answer")
-        secs = max(1, int(round(f.seconds))) if isinstance(f.seconds, (int, float)) and math.isfinite(f.seconds) else 1
+        secs = max(1, int(round(f.seconds))) if isinstance(f.seconds, (int, float)) and not isinstance(f.seconds, bool) and math.isfinite(f.seconds) else 1
         raise FeedUnreachable(netpolicy.WORDS[key].format(host=f.host, seconds=secs), 6) from None
     except transfer.TransferError as exc:
         raise FeedError(f"the update feed could not be read: {exc}", 6) from None

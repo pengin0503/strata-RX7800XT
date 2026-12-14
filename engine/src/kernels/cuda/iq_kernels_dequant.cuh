@@ -560,8 +560,7 @@ bool g_stage_grid_mmvq = g_stage_grid && env_eq1("STRATA_IQ_STAGE_GRID_MMVQ");
 // it is not on by default.  On an RTX 3090 Ti, forced on, the IQ3_S layers took 3-13% longer.
 bool stage_tables_on() {
     if (!g_stage_grid) return false;
-    static const bool on = env_on("STRATA_IQ_STAGE_TABLES");
-    return on;
+    return env_on("STRATA_IQ_STAGE_TABLES");
 }
 
 // The trellis types (Gyro: TQ2_T / TQK6 / TQK7) read a 4 KB int8 codebook with 8 random lookups per 16 weights.  The
@@ -569,7 +568,8 @@ bool stage_tables_on() {
 // weight in the decode, the global lookups are replayed per distinct line) and leave it in global memory elsewhere
 // (the newer cards' L1 absorbs it).  STRATA_TQ_STAGE=1 / 0 forces it either way; bitwise the same result both ways.
 bool tq_stage_on() {
-    static const int env = [] { const char* v = std::getenv("STRATA_TQ_STAGE"); return v != nullptr && v[0] != '\0' ? (v[0] != '0' ? 1 : 0) : -1; }();
+    const char* v = std::getenv("STRATA_TQ_STAGE");
+    const int env = v != nullptr && v[0] != '\0' ? (v[0] != '0' ? 1 : 0) : -1;
     if (env >= 0) return env == 1 && g_stage_grid;
 #if defined(__HIPCC__)
     return false;
@@ -589,23 +589,18 @@ bool tq_sub8_on() {
 #if defined(__HIPCC__)
     return false;
 #else
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_TQ_STAGE");
-        if (v != nullptr && v[0] == '0') return false;
-        v = std::getenv("STRATA_TQ_SUB8");
-        return !(v != nullptr && v[0] == '0');
-    }();
+    const char* v = std::getenv("STRATA_TQ_STAGE");
+    if (v != nullptr && v[0] == '0') return false;
+    v = std::getenv("STRATA_TQ_SUB8");
+    const bool on = !(v != nullptr && v[0] == '0');
     return on && g_stage_grid && !g_no_sub16_gu && !tq_stage_on();
 #endif
 }
 // row chunks per block of the staged trellis gate/up and down kernels (STRATA_TQ_ROWCH, default 4)
 int tq_row_chunks() {
-    static const int n = [] {
-        const char* v = std::getenv("STRATA_TQ_ROWCH");
-        const int k = v != nullptr ? std::atoi(v) : 4;
-        return k < 1 ? 1 : k > 32 ? 32 : k;
-    }();
-    return n;
+    const char* v = std::getenv("STRATA_TQ_ROWCH");
+    const int k = v != nullptr ? std::atoi(v) : 4;
+    return k < 1 ? 1 : k > 32 ? 32 : k;
 }
 
 template<int TY, bool STAGE_GRID = kStageIqGrid<TY>>

@@ -75,12 +75,12 @@ typedef int iv8 __attribute__((ext_vector_type(8)));
 // getenv() wins, and only "1" turns the batched / preloaded path on.  With the switch off the launch selects the
 // original kernel instantiation (the original loop is still in the source, under the off branch of the same kernel).
 inline bool ink_ma_loadbatch() {
-    static const bool on = [] { const char* e = std::getenv("STRATA_INK_MA_LOADBATCH"); return e != nullptr && e[0] == '1'; }();
-    return on;
+    const char* e = std::getenv("STRATA_INK_MA_LOADBATCH");
+    return e != nullptr && e[0] == '1';
 }
 inline bool ink_mb_preload() {
-    static const bool on = [] { const char* e = std::getenv("STRATA_INK_MB_PRELOAD"); return e != nullptr && e[0] == '1'; }();
-    return on;
+    const char* e = std::getenv("STRATA_INK_MB_PRELOAD");
+    return e != nullptr && e[0] == '1';
 }
 
 // ---- Fast LDS barrier (RDNA4 split dscnt wait + barrier) ----

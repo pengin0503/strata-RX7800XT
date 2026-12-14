@@ -9,9 +9,7 @@
 #include "strata/kernels/native_gr_postops.hpp"
 
 #include <cuda_runtime.h>
-#ifndef STRATA_HIP_LDS_BARRIER
-#define STRATA_HIP_LDS_BARRIER() __syncthreads()
-#endif
+#include "strata/core/hip_wave32_primitives.cuh"
 
 #include <cmath>
 #include <cstdint>

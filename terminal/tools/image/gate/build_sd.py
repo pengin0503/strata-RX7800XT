@@ -135,8 +135,9 @@ def main() -> int:
                         h.update(b)
                 if tar.stat().st_size != QI.VULKAN_SDK_SIZE or h.hexdigest() != QI.VULKAN_SDK_SHA256:
                     raise SystemExit("the Vulkan SDK download does not match its pinned size / sha256")
+                (root / "vulkan-sdk").mkdir(parents=True, exist_ok=True)
                 with tarfile.open(tar) as t:
-                    t.extractall(root / "vulkan-sdk", filter="data")
+                    _safe_extract_tar(t, root / "vulkan-sdk")
                 tar.unlink()
             env["VULKAN_SDK"] = str(sdk)
             env["PATH"] = f"{sdk / 'bin'}{os.pathsep}{env['PATH']}"

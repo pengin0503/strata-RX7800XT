@@ -10,6 +10,7 @@
 //   - Preserves all public signatures and dynamic env toggles (STRATA_Q8_WAVE, STRATA_DENSE_I8_TC_MIN_T, etc.).
 
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/core/hip_wave32_primitives.cuh"
 #include "../mmvq_fused_plan.hpp"
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/dp4a.hpp"

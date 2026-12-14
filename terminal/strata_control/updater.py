@@ -85,6 +85,29 @@ def _atomic_write_text(path: Path, text: str, *, prefix: str, fsync: bool = True
             pass
 
 
+def _atomic_write_bytes(path: Path, data: bytes, *, prefix: str, fsync: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temp = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=path.parent)
+    try:
+        try:
+            stream = os.fdopen(descriptor, "wb")
+        except BaseException:
+            os.close(descriptor)
+            raise
+        with stream:
+            stream.write(data)
+            stream.flush()
+            if fsync:
+                os.fsync(stream.fileno())
+        _atomic_mod.replace(temp, path)
+    finally:
+        try:
+            if os.path.exists(temp):
+                os.unlink(temp)
+        except OSError:
+            pass
+
+
 def _hardlink_replace(src: Path, dst: Path) -> bool:
     tmp_link = dst.with_name(f".hl-{uuid.uuid4().hex[:8]}-{dst.name}")
     try:
@@ -1236,7 +1259,7 @@ def _keep_text(ctx: "Context | None", component: ec.EngineComponent, text: str) 
         target = updates_dir(ctx.components) / "logs"
         target.mkdir(parents=True, exist_ok=True)
         path = target / f"test-start-{component.version}.log"
-        path.write_bytes(text.encode("utf-8", errors="replace")[-65536:])
+        _atomic_write_bytes(path, text.encode("utf-8", errors="replace")[-65536:], prefix=".log-")
         logs = sorted(target.glob("test-start-*.log"), key=lambda p: p.stat().st_mtime)
         for old in logs[:-5]:
             old.unlink(missing_ok=True)
@@ -1362,7 +1385,7 @@ def _keep_log(sandbox: Path, component: ec.EngineComponent, ctx: Context) -> Non
         data = _read_tail_bytes(log, 65536)
         target = updates_dir(ctx.components) / "logs"
         target.mkdir(parents=True, exist_ok=True)
-        (target / f"test-start-{component.version}.log").write_bytes(data)
+        _atomic_write_bytes(target / f"test-start-{component.version}.log", data, prefix=".log-")
         logs = sorted(target.glob("test-start-*.log"), key=lambda p: p.stat().st_mtime)
         for old in logs[:-5]:
             old.unlink(missing_ok=True)
@@ -1409,7 +1432,7 @@ def _keep_records(sandbox: Path, component: ec.EngineComponent, ctx: Context) ->
                         data = (json.dumps(_scrub(_json_loads(data.decode("utf-8-sig", errors="replace"))), indent=1) + "\n").encode("utf-8")
                     except ValueError:
                         pass                                                   # not JSON after all: kept as it is
-                (target / source.name).write_bytes(data)
+                _atomic_write_bytes(target / source.name, data, prefix=".rec-")
             except OSError:
                 continue
         folders = sorted((d for d in target.parent.glob("test-start-*-failed") if d.is_dir()), key=lambda d: d.stat().st_mtime)
@@ -1695,7 +1718,7 @@ def default_test_start(stage_root: Path, component: ec.EngineComponent, ctx: Con
         cfg["port"] = _free_port()
         cfg["log"] = str(sandbox / "engine.log")
         config_path = sandbox / "run.json"
-        config_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+        _atomic_write_text(config_path, json.dumps(cfg, indent=1), prefix=".run-", fsync=False)
         env = {"STRATA_COMPONENTS_DIR": str(stage_root), "STRATA_PROFILE_DIR": str(sandbox / "profiles"),
                "STRATA_RUNTIME_DIR": str(sandbox / "runtime"), "STRATA_NO_ACQUIRE": "1",
                "STRATA_ENGINE_BACKEND": component.backend}

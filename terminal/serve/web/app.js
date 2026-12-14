@@ -1210,36 +1210,189 @@ function onTool(m, x) {
                       state: x.skipped ? "skipped" : x.ok ? "done" : "error"});
   }
 }
+// Incremental streaming DOM helpers: commit completed Markdown blocks once and
+// patch only the active tail block per requestAnimationFrame instead of rebuilding
+// the entire message DOM on every frame.
+const _streamTpl = document.createElement("template");
+function parseStreamFragment(html, withMath, withToolImages) {
+  _streamTpl.innerHTML = html;
+  const frag = _streamTpl.content;
+  if (withToolImages) hydrateToolImages(frag);
+  if (withMath) StrataMath.hydrate(frag);
+  return frag;
+}
+function findSafeMarkdownSplit(text, from, mathEnabled) {
+  let pos = from, safe = from, inFence = false, inDollar = false, bracketDepth = 0;
+  const len = text.length;
+  while (pos < len) {
+    const nl = text.indexOf("\n", pos);
+    const hasNl = nl >= 0;
+    const end = hasNl ? nl : len;
+    const line = text.slice(pos, end);
+    const nextPos = hasNl ? nl + 1 : len;
+    if (!inFence) {
+      if (line.startsWith("```") && !line.slice(3).includes("`")) {
+        inFence = true;
+      } else {
+        if (mathEnabled) {
+          for (let i = 0; i < line.length; i++) {
+            if (line[i] === "\\") {
+              const nxt = line[i + 1];
+              if (nxt === "[") { bracketDepth++; i++; continue; }
+              if (nxt === "]") { if (bracketDepth > 0) bracketDepth--; i++; continue; }
+              i++; continue;
+            }
+            if (line[i] === "$" && line[i + 1] === "$") { inDollar = !inDollar; i++; }
+          }
+        }
+        if (hasNl && !line.trim() && !inDollar && bracketDepth === 0) {
+          safe = nextPos;
+        }
+      }
+    } else if (/^```[ \t]*$/.test(line)) {
+      inFence = false;
+      if (hasNl && !inDollar && bracketDepth === 0) safe = nextPos;
+    }
+    pos = nextPos;
+  }
+  return safe;
+}
+function toolsFingerprint(tools) {
+  if (!tools || !tools.length) return "";
+  let s = String(tools.length);
+  for (let i = 0; i < tools.length; i++) {
+    const t = tools[i];
+    s += `|${t.id}:${t.state}:${t.open ? 1 : 0}:${t.at || 0}:${t.result ? t.result.length : -1}:${(t.images && t.images.length) || 0}`;
+  }
+  return s;
+}
+function assistantRefs(el) {
+  let r = el._refs;
+  if (!r) {
+    r = {
+      det: el.querySelector("details.think"),
+      thinkTitle: el.querySelector(".think-title"),
+      thinkBody: el.querySelector(".thinking"),
+      bubble: el.querySelector(".st-bubble"),
+      metaText: el.querySelector(".meta-text"),
+      copyBtn: el.querySelector("[data-msg-copy]"),
+      finishBtn: el.querySelector("[data-msg-finish]"),
+    };
+    el._refs = r;
+  }
+  return r;
+}
 function updateAssistant(el, m, streaming) {
-  const det = el.querySelector("details.think");
+  const {det, thinkTitle, thinkBody, bubble, metaText, copyBtn, finishBtn} = assistantRefs(el);
   if (m.reasoning) {
-    det.hidden = false;
+    if (det.hidden) det.hidden = false;
     const thinkingNow = streaming && !m.text && !m.fromThinking;   // finishing a stopped reply thinks no further (#5508)
-    el.querySelector(".think-title").textContent = thinkingNow ? tr("think.now", "Thinking…") :
+    const nextTitle = thinkingNow ? tr("think.now", "Thinking…") :
       m.thinkSecs != null ? tr("think.for", "Thought for {s} s", {s: fmt(m.thinkSecs, 1)}) : tr("think.done", "Thoughts");
-    const body = el.querySelector(".thinking");
-    if (det.open || thinkingNow) body.textContent = m.reasoning;
-    else body.dataset.pending = "1";
+    if (el._thinkTitle !== nextTitle) { el._thinkTitle = nextTitle; thinkTitle.textContent = nextTitle; }
+    if (det.open || thinkingNow) {
+      if (el._thinkText !== m.reasoning) {
+        const prev = el._thinkText || "";
+        if (prev && m.reasoning.length > prev.length && m.reasoning.startsWith(prev) &&
+            thinkBody.childNodes.length === 1 && thinkBody.firstChild.nodeType === 3) {
+          thinkBody.firstChild.appendData(m.reasoning.slice(prev.length));
+        } else {
+          thinkBody.textContent = m.reasoning;
+        }
+        el._thinkText = m.reasoning;
+        delete thinkBody.dataset.pending;
+      }
+    } else if (!thinkBody.dataset.pending) {
+      thinkBody.dataset.pending = "1";
+    }
     // open while it streams (if wanted), closed once the answer starts - unless the user toggled it themselves
     if (thinkingNow && settings.show && !det.dataset.touched && !det.open) { det._auto = true; det.open = true; }
     if (!thinkingNow && det.open && !det.dataset.touched) { det._auto = true; det.open = false; }
   }
-  const bubble = el.querySelector(".st-bubble");
   if (m.error) {
-    bubble.innerHTML = `<div class="msg-error"></div>`;
-    bubble.firstChild.textContent = m.error;
+    if (el._bubbleMode !== "error" || el._bubbleErr !== m.error) {
+      bubble.innerHTML = `<div class="msg-error"></div>`;
+      bubble.firstChild.textContent = m.error;
+      el._bubbleMode = "error";
+      el._bubbleErr = m.error;
+      el._stream = null;
+    }
+    bubble.classList.remove("cursor");
   } else if (!m.text && streaming && !(m.tools && m.tools.length)) {
-    bubble.innerHTML = m.reasoning ? `<span class="muted cursor">Writing</span>` : `<span class="cursor"></span>`;
+    const mode = m.reasoning ? "ph-write" : "ph-cursor";
+    if (el._bubbleMode !== mode) {
+      bubble.innerHTML = m.reasoning ? `<span class="muted cursor">Writing</span>` : `<span class="cursor"></span>`;
+      el._bubbleMode = mode;
+      el._stream = null;
+    }
+  } else if (streaming) {
+    const text = m.text || "";
+    const tools = m.tools || [];
+    const tSig = toolsFingerprint(tools);
+    const mathOn = !!settings.math;
+    let st = el._stream;
+    const canIncrement = st && el._bubbleMode === "stream" && st.math === mathOn &&
+      st.tSig === tSig && text.length >= st.committedLen &&
+      (st.committedLen === 0 || text.startsWith(st.committedPrefix));
+    if (!canIncrement) {
+      bubble.textContent = "";
+      let committedLen = 0;
+      if (tools.length) {
+        let prefixHtml = "", pos = 0;
+        tools.forEach((t, k) => {
+          const at = Math.min(Math.max(t.at || 0, pos), text.length);
+          if (at > pos) prefixHtml += answerMarkdown(text.slice(pos, at));
+          pos = at;
+          prefixHtml += toolHtml(t, k) + toolImages(t);
+        });
+        committedLen = pos;
+        if (prefixHtml) bubble.appendChild(parseStreamFragment(prefixHtml, mathOn, true));
+      }
+      st = {
+        committedLen,
+        committedPrefix: committedLen ? text.slice(0, committedLen) : "",
+        committedNodes: bubble.childNodes.length,
+        textLen: -1,
+        tSig,
+        math: mathOn,
+      };
+      el._stream = st;
+      el._bubbleMode = "stream";
+    }
+    if (st.textLen !== text.length) {
+      while (bubble.childNodes.length > st.committedNodes) bubble.lastChild.remove();
+      const nextCommit = findSafeMarkdownSplit(text, st.committedLen, mathOn);
+      if (nextCommit > st.committedLen) {
+        const chunkHtml = answerMarkdown(text.slice(st.committedLen, nextCommit));
+        if (chunkHtml) bubble.appendChild(parseStreamFragment(chunkHtml, mathOn, false));
+        st.committedLen = nextCommit;
+        st.committedPrefix = text.slice(0, nextCommit);
+        st.committedNodes = bubble.childNodes.length;
+      }
+      const tailText = text.slice(st.committedLen);
+      if (tailText) {
+        const tailHtml = answerMarkdown(tailText);
+        if (tailHtml) bubble.appendChild(parseStreamFragment(tailHtml, mathOn, false));
+      }
+      st.textLen = text.length;
+    }
+    bubble.classList.add("cursor");
   } else {
     bubble.innerHTML = answerHtml(m);
     hydrateToolImages(bubble);
     if (settings.math) StrataMath.hydrate(bubble);
-    if (streaming) bubble.classList.add("cursor"); else bubble.classList.remove("cursor");
+    bubble.classList.remove("cursor");
+    el._bubbleMode = "full";
+    el._stream = null;
   }
-  el.querySelector(".meta-text").textContent = m.meta || (streaming ? "" : m.stopped ? tr("chat.stopped", "Stopped") : "");
-  el.querySelector("[data-msg-copy]").hidden = streaming || !m.text;
-  const finish = el.querySelector("[data-msg-finish]");
-  if (finish) finish.hidden = streaming || !canFinishFromThinking(m);
+  const nextMeta = m.meta || (streaming ? "" : m.stopped ? tr("chat.stopped", "Stopped") : "");
+  if (el._metaText !== nextMeta) { el._metaText = nextMeta; metaText.textContent = nextMeta; }
+  const hideCopy = streaming || !m.text;
+  if (copyBtn.hidden !== hideCopy) copyBtn.hidden = hideCopy;
+  if (finishBtn) {
+    const hideFinish = streaming || !canFinishFromThinking(m);
+    if (finishBtn.hidden !== hideFinish) finishBtn.hidden = hideFinish;
+  }
 }
 function renderChat() {
   const chat = $("chat");
@@ -1328,7 +1481,7 @@ $("chat").addEventListener("toggle", (e) => {
   if (d._auto) { d._auto = false; return; }          // our own open/close, not the user's
   d.dataset.touched = "1";
   const body = d.querySelector(".thinking");
-  if (d.open && body.dataset.pending) { body.textContent = messages[+d.closest(".st-msg").dataset.i].reasoning; delete body.dataset.pending; }
+  if (d.open && body.dataset.pending) { const msgElNode = d.closest(".st-msg"); const reasoning = messages[+msgElNode.dataset.i].reasoning; body.textContent = reasoning; msgElNode._thinkText = reasoning; delete body.dataset.pending; }
 }, true);
 
 function apiMessages() {
@@ -1542,10 +1695,10 @@ async function generateReply(opts = {}) {
       const {value, done} = await reader.read();
       if (done) break;
       buf += dec.decode(value, {stream: true});
-      let nl;
-      while ((nl = buf.indexOf("\n")) >= 0) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
+      let pos = 0, nl;
+      while ((nl = buf.indexOf("\n", pos)) >= 0) {
+        const line = buf.slice(pos, nl).trim();
+        pos = nl + 1;
         if (!line.startsWith("data:")) continue;              // ": keep-alive" comments while a long prompt is read
         const data = line.slice(5).trim();
         if (data === "[DONE]") continue;
@@ -1574,6 +1727,7 @@ async function generateReply(opts = {}) {
         }
         if (!frame) frame = requestAnimationFrame(paint);
       }
+      if (pos > 0) buf = buf.slice(pos);
     }
     } finally { try { reader.releaseLock(); } catch (_) {} }
   } catch (e) {

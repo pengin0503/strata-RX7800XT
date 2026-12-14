@@ -19,6 +19,7 @@ import json
 import math
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -27,7 +28,7 @@ import threading
 import time
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 _TOOLS_DIR = Path(__file__).resolve().parent
 if str(_TOOLS_DIR) not in sys.path:
@@ -697,13 +698,25 @@ def _kill_proc_group(proc: subprocess.Popen[bytes]) -> None:
             continue
 
 
+def _parse_cmd_argv(cmd: Union[str, Sequence[str]]) -> List[str]:
+    """Parse a benchmark command into an explicit argv list for shell=False execution."""
+    if isinstance(cmd, str):
+        argv = shlex.split(cmd, posix=(os.name != "nt"))
+    else:
+        argv = [str(part) for part in cmd]
+    if not argv:
+        raise ValueError("Benchmark command must not be empty")
+    return argv
+
+
 def _run_bounded_shell(
-    cmd: str,
+    cmd: Union[str, Sequence[str]],
     *,
     timeout_s: Optional[float] = DEFAULT_BENCH_TIMEOUT_S,
     max_output_bytes: int = MAX_BENCH_OUTPUT_BYTES,
 ) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=(os.name != "nt"))
+    argv = _parse_cmd_argv(cmd)
+    proc = subprocess.Popen(argv, shell=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=(os.name != "nt"))
     out_chunks: List[bytes] = []
     err_chunks: List[bytes] = []
     t_out = threading.Thread(target=_read_pipe_bounded, args=(proc.stdout, max_output_bytes, out_chunks), daemon=True)
@@ -720,25 +733,26 @@ def _run_bounded_shell(
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
     return subprocess.CompletedProcess(
-        cmd, proc.returncode,
+        argv, proc.returncode,
         (out_chunks[0] if out_chunks else b"").decode("utf-8", errors="replace"),
         (err_chunks[0] if err_chunks else b"").decode("utf-8", errors="replace"),
     )
 
 
 def run_benchmark_command(
-    cmd: str,
+    cmd: Union[str, Sequence[str]],
     *,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     fallback_tokens_out: int = 512,
     timeout_s: Optional[float] = DEFAULT_BENCH_TIMEOUT_S,
 ) -> BenchmarkMeasurement:
     """Execute a benchmark command (injectable `runner` for CI mocking) and parse metrics."""
+    argv = _parse_cmd_argv(cmd)
     t0 = time.perf_counter()
     if runner is subprocess.run:
-        proc = _run_bounded_shell(cmd, timeout_s=timeout_s)
+        proc = _run_bounded_shell(argv, timeout_s=timeout_s)
     else:
-        proc = runner(cmd, shell=True, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout_s, check=False)
+        proc = runner(argv, shell=False, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout_s, check=False)
     elapsed_s = time.perf_counter() - t0
     if proc.returncode != 0:
         raise RuntimeError(f"Benchmark command exited with code {proc.returncode}: {(proc.stderr or proc.stdout).strip()}")

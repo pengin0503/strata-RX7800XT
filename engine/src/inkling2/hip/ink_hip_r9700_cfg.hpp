@@ -61,13 +61,11 @@ inline bool master_explicit() noexcept {
 }
 
 inline bool master_env_on() noexcept {
-    static const bool on = parse_env_truthy("STRATA_INK_R9700", kDefaultOn);
-    return on;
+    return parse_env_truthy("STRATA_INK_R9700", kDefaultOn);
 }
 
 inline bool exact_env_on() noexcept {
-    static const bool on = parse_env_truthy("STRATA_INK_R9700_EXACT", false);
-    return on;
+    return parse_env_truthy("STRATA_INK_R9700_EXACT", false);
 }
 
 // Per-ordinal 0..15 hardware verification cache: 0 = unchecked, 1 = verified R9700, -1 = refused

@@ -101,13 +101,11 @@ inline bool master_explicit() noexcept {
 }
 
 inline bool master_env_requested() noexcept {
-    static const bool req = env_truthy("STRATA_INK_STRIXHALO", kDefaultOn);
-    return req;
+    return env_truthy("STRATA_INK_STRIXHALO", kDefaultOn);
 }
 
 inline bool exact_env_requested() noexcept {
-    static const bool req = env_truthy("STRATA_INK_STRIXHALO_EXACT", false);
-    return req;
+    return env_truthy("STRATA_INK_STRIXHALO_EXACT", false);
 }
 
 // Per-ordinal 0..15 cached real-card gate:

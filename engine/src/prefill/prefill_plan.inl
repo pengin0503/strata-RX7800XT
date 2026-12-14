@@ -39,7 +39,7 @@
 namespace {
 // the staging pool of a streamed session: every page of one layer (same sequence in init and bytes_needed)
 // STRATA_KV_STAGE_OWN (A/B only): the staging pool gets its own allocation instead of borrowed expert slots
-bool stage_own() { static const bool v = std::getenv("STRATA_KV_STAGE_OWN") != nullptr; return v; }
+bool stage_own() { return std::getenv("STRATA_KV_STAGE_OWN") != nullptr; }
 void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::kernels::QsaShapes& s,
                 strata::kernels::KvHostPools& st, bool& ok) {
     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
@@ -207,8 +207,8 @@ static_assert(strata::prefill::i8grp::kGroupMax == strata::prefill::mmq::kGather
 
 // STRATA_I8_COUNT=1 (diagnostic, off by default)
 bool i8_count_on() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_I8_COUNT"); return v != nullptr && std::atoi(v) != 0; }();
-    return on;
+    const char* v = std::getenv("STRATA_I8_COUNT");
+    return v != nullptr && std::atoi(v) != 0;
 }
 struct I8Count {
     int64_t layers = 0, layers_i8 = 0, ent = 0, ent_i8 = 0, groups_i8 = 0, min_avg = INT64_MAX, layers_few = 0, ent_few = 0;
@@ -237,9 +237,9 @@ bool pf_wmma() {
 #if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
     return false;
 #else
-    static const bool on = [] {
-        const char* e = std::getenv("STRATA_PF_WMMA");
-        if (e == nullptr || e[0] != '1') return false;
+    const char* e = std::getenv("STRATA_PF_WMMA");
+    if (e == nullptr || e[0] != '1') return false;
+    static const bool dev_ok = [] {
         int n = 0;
         if (cudaGetDeviceCount(&n) != cudaSuccess || n <= 0) return false;
         for (int d = 0; d < n; ++d) {
@@ -248,7 +248,7 @@ bool pf_wmma() {
         }
         return true;
     }();
-    return on;
+    return dev_ok;
 #endif
 }
 bool gp100_fp16_default(const char* env) {
@@ -377,12 +377,13 @@ const MmqPlan& mmq_plan() {
             }
             own_only_line_flush();
             {
-                static const bool dense_mmq_said = [] {
+                static std::atomic<bool> dense_mmq_said{false};
+                if (!dense_mmq_said.load(std::memory_order_relaxed)) {
                     const std::string t = strata::prefill::dense_mmq_notice(std::getenv("STRATA_DENSE_MMQ"));
-                    if (!t.empty()) std::fprintf(stderr, "%s\n", t.c_str());
-                    return true;
-                }();
-                (void) dense_mmq_said;
+                    if (!t.empty() && !dense_mmq_said.exchange(true, std::memory_order_relaxed)) {
+                        std::fprintf(stderr, "%s\n", t.c_str());
+                    }
+                }
             }
             std::string sw;
             for (const std::string& k : own_only_switches()) sw += (sw.empty() ? "" : " ") + k;
@@ -457,7 +458,7 @@ bool i8_wants_identity() {
 }
 
 bool pf_group_scratch() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_PF_GROUP_SCRATCH"); return v != nullptr && std::atoi(v) != 0; }();
+    const bool on = [] { const char* v = std::getenv("STRATA_PF_GROUP_SCRATCH"); return v != nullptr && std::atoi(v) != 0; }();
     if (!on) return false;
     static const bool ok = [] {
         const MmqPlan& mp = mmq_plan();
@@ -475,7 +476,7 @@ bool pf_group_scratch() {
 struct MoeRange { int32_t a, b, rel; };
 
 int64_t group_cap_rows(size_t T, int64_t n_expert) {
-    static const int64_t forced = [] { const char* v = std::getenv("STRATA_PF_GROUP_CAP"); return v ? (int64_t) std::atoll(v) : 0; }();
+    const int64_t forced = [] { const char* v = std::getenv("STRATA_PF_GROUP_CAP"); return v ? (int64_t) std::atoll(v) : 0; }();
     if (forced > 0) return std::max<int64_t>(forced, (int64_t) T);
     const int64_t avg = (int64_t) T * K * MMQ_GROUP / std::max<int64_t>(n_expert, 1);
     return ((int64_t) T + 3 * avg + 63) / 64 * 64;
@@ -486,7 +487,7 @@ size_t bounds_ints(int64_t n_expert) {
 }
 
 bool pf_hc_region() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_PF_HC_REGION"); return v != nullptr && std::atoi(v) != 0; }();
+    const bool on = [] { const char* v = std::getenv("STRATA_PF_HC_REGION"); return v != nullptr && std::atoi(v) != 0; }();
     return on && !gr_unfused();
 }
 
@@ -635,24 +636,25 @@ inline bool grow_host_pinned(T*& p, size_t& have, size_t want_n, bool clear_last
 
 // STRATA_PREFILL_WARM=0 turns it off.
 void warm_gemm_libraries(int device) {
-    static const bool off = env_cfg::prefill_warm_disabled();
-    if (off) return;
+    if (env_cfg::prefill_warm_disabled()) return;
 #if defined(STRATA_USE_HIP)
-    static const bool arch_ok = [] {
+    static const std::pair<bool, std::vector<std::string>> dev_archs = [] {
         std::vector<std::string> archs;
         int n = 0;
-        if (hipGetDeviceCount(&n) != hipSuccess) { (void) hipGetLastError(); return true; }
+        if (hipGetDeviceCount(&n) != hipSuccess) { (void) hipGetLastError(); return std::make_pair(false, std::move(archs)); }
         for (int i = 0; i < n && i < 32; ++i) {
             hipDeviceProp_t p{};
             if (cached_device_properties(i, p)) archs.emplace_back(p.gcnArchName);
         }
-        const bool wanted = warm_gemm_wanted(archs, env_cfg::prefill_warm_raw());
-        if (!wanted)
+        return std::make_pair(true, std::move(archs));
+    }();
+    if (dev_archs.first && !warm_gemm_wanted(dev_archs.second, env_cfg::prefill_warm_raw())) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true, std::memory_order_relaxed))
             std::fprintf(stderr, "strata prefill: no hipBLAS warm-up: the cards are of more than one architecture "
                                  "(it slows prompts there, #3204); the first prompt loads the libraries (STRATA_PREFILL_WARM=1 asks for it)\n");
-        return wanted;
-    }();
-    if (!arch_ok) return;
+        return;
+    }
 #endif
     static std::mutex mu;
     static unsigned done_mask = 0;   // per device: each card loads its own code objects

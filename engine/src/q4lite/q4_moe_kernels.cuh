@@ -12,20 +12,7 @@ namespace dk = strata::ling32::gpu::dev;
 #else
 #define Q4_LDCG(p) __ldcg(p)
 #endif
-#if defined(STRATA_HIP_LDS_BARRIER)
 #define Q4_MOE_LDS_BARRIER() STRATA_HIP_LDS_BARRIER()
-#elif defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
-#define Q4_MOE_LDS_BARRIER() asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory")
-#elif defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
-#define Q4_MOE_LDS_BARRIER() do { \
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); \
-    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10)); \
-    __builtin_amdgcn_s_barrier(); \
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); \
-} while (0)
-#else
-#define Q4_MOE_LDS_BARRIER() __syncthreads()
-#endif
 #if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
 // RX 7800 XT (gfx1101, RDNA3 Wave32): 6 blocks/CU on memory-bound k_gemv (24 waves/CU, 128 VGPR cap);
 // keep 2 blocks/CU on register-heavy k_fused / k_grouped / k_tc to prevent VGPR spilling.

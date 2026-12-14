@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstddef>
+#include "strata/core/hip_wave32_primitives.cuh"
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -173,19 +174,12 @@ STRATA_HYB_D float neg_inf_f32() noexcept { return bitcast_u32_f32(0xff800000u);
 
 STRATA_HYB_D void lds_wait() noexcept {
 #if STRATA_GFX11_WMMA_PASS
-    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
+    ::strata::core::hip_lds_wait_lgkm0();
 #endif
 }
 
 STRATA_HYB_D void lds_barrier() noexcept {
-#if STRATA_GFX11_WMMA_PASS
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
+    STRATA_HIP_LDS_BARRIER();
 }
 
 STRATA_HYB_D void consume_prefetch(unsigned v) noexcept {

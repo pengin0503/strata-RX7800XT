@@ -2,6 +2,7 @@
 // absorbed MLA (latent KV cache, pair-interleaved RoPE, absorbed attention), the ALF-LB router (also the lookahead ranking), SwiGLU with the
 // per-layer clamp, and the routed-expert GEMVs.  The maths is the upstream modeling file's (BailingMoeV3*) and fla's KDA kernels.
 #include "ling32_dev.cuh"
+#include "strata/core/hip_wave32_primitives.cuh"
 #include "strata/kernels/mla_latent_attn.hpp"
 
 #include <cuda_fp16.h>

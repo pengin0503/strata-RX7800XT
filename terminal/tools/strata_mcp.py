@@ -195,6 +195,21 @@ def _json_loads(raw):
     return json.loads(raw, parse_constant=_reject_json_constant)
 
 
+def _atomic_replace(src, dst, *, patience: float = 5.0) -> None:
+    """Retry-safe os.replace for Windows 11 where concurrent readers can raise PermissionError."""
+    deadline = time.monotonic() + patience
+    step = 0.02
+    while True:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if os.name != "nt" or time.monotonic() >= deadline:
+                raise
+            time.sleep(step)
+            step = min(step * 1.5, 0.25)
+
+
 def _preserve_rocm_env(env: dict) -> dict:
     """On Linux, preserve $ROCM_PATH/lib and $ROCM_PATH/lib64 in LD_LIBRARY_PATH without duplicating entries."""
     if WIN or sys.platform == "darwin":
@@ -968,8 +983,11 @@ class Strata:
             f.unlink(missing_ok=True)
         else:
             tmp = f.with_suffix(".tmp")
-            tmp.write_text(json.dumps(d, indent=1), encoding="utf-8")
-            os.replace(tmp, f)
+            try:
+                tmp.write_text(json.dumps(d, indent=1), encoding="utf-8")
+                _atomic_replace(tmp, f)
+            finally:
+                tmp.unlink(missing_ok=True)
 
     def reap(self):
         self.children = [p for p in self.children if p.poll() is None]
@@ -3017,7 +3035,7 @@ class Tools:
         spec_tmp = spec_path.with_suffix(".json.tmp")
         try:
             spec_tmp.write_text(json.dumps(spec, indent=1), encoding="utf-8")
-            os.replace(spec_tmp, spec_path)
+            _atomic_replace(spec_tmp, spec_path)
         finally:
             spec_tmp.unlink(missing_ok=True)
         s.save_state("install-result", None)
@@ -3428,7 +3446,7 @@ def install_job(spec_path: str) -> int:
         tmp = result.with_suffix(".tmp")
         try:
             tmp.write_text(json.dumps({**old, "job": spec["job"], **kw}, indent=1), encoding="utf-8")
-            os.replace(tmp, result)
+            _atomic_replace(tmp, result)
         finally:
             tmp.unlink(missing_ok=True)
 

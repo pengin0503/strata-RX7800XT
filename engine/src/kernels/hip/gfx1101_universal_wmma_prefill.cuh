@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include "strata/core/hip_wave32_primitives.cuh"
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -135,14 +136,7 @@ using f16_frag_t = _Float16 __attribute__((ext_vector_type(16)));
 
 /// WGP-safe LDS-only barrier (lgkmcnt(0) + s_barrier on gfx1101).
 __device__ __forceinline__ void lds_barrier() {
-#if STRATA_UWMMA_GFX11
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // wait lgkmcnt(0) only
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
+    STRATA_HIP_LDS_BARRIER();
 }
 
 /// 0-way bank-conflict XOR swizzle for BK = 32 (4 x uint4 chunks per row, 64 B/row):

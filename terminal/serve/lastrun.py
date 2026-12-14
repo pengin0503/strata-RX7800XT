@@ -11,9 +11,11 @@ Linux only: another system's hard ends (a closed console, the app's job object) 
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -74,12 +76,42 @@ def oomd_killed_since(epoch: float, run=subprocess.run) -> bool:
     return done.returncode == 0 and any("systemd-oomd killed" in line for line in (done.stdout or "").splitlines())
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        from strata_control import atomic as _atomic
+    except ImportError:
+        _atomic = None
+    if _atomic is not None:
+        _atomic.write_text(path, text)
+        return
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp = Path(tmp_name)
+    fd_owned = True
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd_owned = False
+            fh.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def previous_end_words(marker: dict | None, *, journal=oomd_killed_since) -> str:
     """The sentence(s) for a leftover marker of a server that is gone; "" when there is nothing to say."""
     if not isinstance(marker, dict) or not _gone(marker):
         return ""
     started = marker.get("started")
-    if isinstance(started, (int, float)) and journal(float(started)):
+    if isinstance(started, (int, float)) and not isinstance(started, bool) and math.isfinite(started) and journal(float(started)):
         return OOMD_WORDS
     return UNCLEAN_WORDS
 
@@ -101,10 +133,7 @@ def begin(profile: str | None = None, *, state_base: Path | None = None, say=Non
         words = previous_end_words(old, journal=journal)
         if words:
             (say or (lambda text: print(text, flush=True)))(words)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps({"pid": os.getpid(), "token": _token(os.getpid()), "started": time.time(), "profile": profile}), encoding="utf-8")
-        os.replace(tmp, path)
+        _atomic_write_text(path, json.dumps({"pid": os.getpid(), "token": _token(os.getpid()), "started": time.time(), "profile": profile}))
         return path
     except Exception:                                    # noqa: BLE001 - a nicety, never a reason for a start to fail
         return None

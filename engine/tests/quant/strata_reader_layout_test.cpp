@@ -531,6 +531,9 @@ int main() {
         check(strata_manifest_top_value(R"({"k":18446744073709551615})", "k", false, t) &&
               t == "18446744073709551615", "preserve all 20 digits of a valid uint64");
         check(!strata_manifest_top_value("", "k", false, t), "empty text: absent");
+        t = "untouched";
+        check(!strata_manifest_top_value(R"({"k":1})", nullptr, false, t) && t == "untouched",
+              "a null manifest key is absent and does not touch the result");
         check(strata_manifest_expert_count(manifest_text("x")) == 12, "expert count = 4 layers x 3 experts, from the top level");
         check(strata_manifest_expert_count("{\"num_physical_layers\":4}") == 0, "one key only: 0");
         check(strata_manifest_expert_count("{\"num_physical_layers\":99999999999,\"num_experts_per_layer\":2}") == UINT64_MAX, "an absurd count: UINT64_MAX (refused later)");

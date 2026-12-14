@@ -57,7 +57,8 @@ test('before anything is loaded the card says what the chosen version would take
 
 test('the numbers come from the host\'s readings, polled while the page is open and read without redrawing the Models page', () => {
   const wrapper = readFileSync(fileURLToPath(new URL('../src/components/PcComputer.tsx', import.meta.url)), 'utf8');
-  assert.match(wrapper, /api\.get\('\/api\/monitor'\)/);
+  assert.match(wrapper, /api\.get\('\/api\/monitor', controller\.signal\)/);
+  assert.match(wrapper, /clearInterval\(timer\);\s*controller\?\.abort\(\);/);
   assert.match(wrapper, /useStore\(s => tenth\(s\.monitor\?\.hardware\?\.vramUsedGb\)\)/);
   assert.match(wrapper, /useStore\(s => tenth\(s\.monitor\?\.hardware\?\.ramUsedGb\)\)/);
 });

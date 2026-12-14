@@ -85,7 +85,7 @@ test('the switch is a saved preference, off by default, and the composer reads i
   assert.match(store, /numberQuotes: parsed\.numberQuotes === true,/);
   assert.match(store, /export function setNumberQuotes\(numberQuotes: boolean\) \{\n  set\(\{ numberQuotes: numberQuotes === true \}\);\n  savePrefs\(\);\n\}/);
   assert.match(store, /const quoteSources = takeQuoteSources\(body\);/);
-  assert.match(store, /\.\.\.\(quoteSources\?\{quotes:quoteSources\}:\{\}\)/);
+  assert.match(store, /const userMsg: ChatMessage = \{[^;]*\.\.\.\(quoteSources\s*\?\s*\{\s*quotes:\s*quoteSources\s*\}\s*:\s*\{\}\)/);
   const chat = src('src/screens/Chat.tsx');
   assert.match(chat, /quotedMessage\(quotes, text, numberQuotes\)/g);
   assert.match(chat, /function quotedMessage\(quotes: readonly Quote\[\], text: string, numbered = false\): string \{/);

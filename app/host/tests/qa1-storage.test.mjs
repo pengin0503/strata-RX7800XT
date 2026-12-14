@@ -1,7 +1,10 @@
+import './helpers/isolate-profile.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { nativeUnloadPlan } from '../server/storage-check.mjs';
+import { createCoreApiRoutes } from '../server/index-routes-core.mjs';
+import { requestJson } from './helpers/host-json-request.mjs';
 
 const loaded = [{ id: 'a', model: 'gyro-gyro-s' }, { id: 'b', model: 'iq3_s' }];
 
@@ -18,9 +21,29 @@ test('O01: changing the folder unloads the loaded models only when the person ag
 });
 
 test('O01: the route uses that plan and the screen asks for an unload only when the folder differs', async () => {
-  const route = await readFile(new URL('../server/index.mjs', import.meta.url), 'utf8');
-  assert.match(route, /nativeUnloadPlan\(\{changed,unload:body\.unload,instances:native\.state\(\)\.instances\}\)/);
-  assert.doesNotMatch(route, /for\(const instance of native\.state\(\)\.instances\)await native\.unload\(instance\.id\);\}\s*\n\s*storageChanging = true/);
+  const events = [], state = {};
+  const route = createCoreApiRoutes({
+    state,
+    store: {
+      MODELS_DIR: 'current', validateModelsDirectory: value => value,
+      changeModelsDirectory: dir => events.push(['change', dir]),
+    },
+    native: { state: () => ({ jobs: [], instances: loaded }), unload: async id => events.push(['unload', id]) },
+    runtimeState: () => ({ instances: [] }), runtimeModels: { libraryState: value => value },
+    serving: { state: () => ({ requests: [] }) },
+    models: { directoryBusy: () => false, init() {}, library: () => ({}) },
+    imageModels: { busy: () => false, rescan: () => ({}) },
+    engine: { markStopped() {}, config: () => ({}) }, monitor: { idle() {} },
+    hub: { send() {} }, setupState: () => ({}), hardware: { detect: () => ({}) },
+  });
+  const move = (directory, unload, status) => requestJson(route, '/api/storage/models-directory', 'POST', { directory, unload }, status);
+  await move('current', true, 200);
+  assert.deepEqual(events, [], 'even an explicit unload must not affect a folder check');
+  assert.match((await move('new', false, 409)).error, /Unload native models/);
+  assert.deepEqual(events, [], 'refusal leaves the folder and all loaded models alone');
+  await move('new', true, 200);
+  assert.deepEqual(events, [['unload', 'a'], ['unload', 'b'], ['change', 'new']]);
+  assert.equal(state.storageChanging, false);
   const screen = await readFile(new URL('../src/components/SettingsStorage.tsx', import.meta.url), 'utf8');
   assert.match(screen, /changeModelDirectory\(path, path\.trim\(\) !== currentDirectory\)/);
 });
@@ -45,8 +68,8 @@ test('item 8: "Strata" in Settings is the app\'s version; Strata Control\'s 0.1.
   assert.equal(appVersionLabel('0.2.0-beta', '0.1.45'), '0.2.0-beta');
   assert.equal(appVersionLabel('dev', '0.1.45'), '0.1.45');
   assert.equal(appVersionLabel(undefined, undefined), undefined);
-  const route = await readFile(new URL('../server/index.mjs', import.meta.url), 'utf8');
-  assert.match(route, /appVersion:appVersionToShow\(setupState\(\)\.app\.version,native\.state\(\)\.version\)/);
+  const route = await readFile(new URL('../server/index-routes-core.mjs', import.meta.url), 'utf8');
+  assert.match(route, /path === '\/api\/updates\/check' && method === 'GET'\) return json\(res, 200, await checkUpdates\(\{ appVersion:\s*appVersionToShow\(setupState\(\)\.app\.version,\s*native\.state\(\)\.version\)/);
   const updates = await readFile(new URL('../src/components/SettingsUpdates.tsx', import.meta.url), 'utf8');
   assert.doesNotMatch(updates, /native\?\.version \?\? appVersion/, 'the Strata row no longer prefers Control\'s version');
   assert.match(updates, /AboutVersions/);

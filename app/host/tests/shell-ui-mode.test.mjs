@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createAppUi } from '../server/app-ui.mjs';
+import { build } from 'esbuild';
 
 const read = p => readFileSync(fileURLToPath(new URL(p, import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
 
@@ -27,9 +28,25 @@ test('the Linux shell still sets the mode it starts in', () => {
   assert.match(read('../../desktop/src-tauri/src/supervisor.rs'), /cmd\.env\("STRATA_UI_MODE", mode\)/);
 });
 
-test('in window mode the page sends links to the host; with no mode it has nothing to hand them to', () => {
-  assert.equal(createAppUi({ env: { STRATA_UI_MODE: 'window' }, createUpdater: () => null }).state().mode, 'window');
-  assert.equal(createAppUi({ env: {}, createUpdater: () => null }).state().mode, null);
-  const opener = read('../src/lib/open-external.ts');
-  assert.match(opener, /if \(mode\.mode === 'window'\) \{\s*try \{ await d\.post\('\/api\/artifacts\/open', \{ action: 'open', url \}\); return; \}/);
+test('in window mode the page sends links to the host; with no mode it has nothing to hand them to', async () => {
+  const windowMode = createAppUi({ env: { STRATA_UI_MODE: 'window' }, createUpdater: () => null }).state();
+  const noMode = createAppUi({ env: {}, createUpdater: () => null }).state();
+  assert.equal(windowMode.mode, 'window');
+  assert.equal(noMode.mode, null);
+  const out = await build({
+    entryPoints: [fileURLToPath(new URL('../src/lib/open-external.ts', import.meta.url))],
+    bundle: true, write: false, platform: 'node', format: 'esm',
+  });
+  const { openExternal } = await import(`data:text/javascript;base64,${Buffer.from(out.outputFiles[0].contents).toString('base64')}`);
+  const calls = [];
+  const deps = {
+    post: async (path, body) => calls.push([path, body]),
+    open: url => calls.push(['browser', url]),
+  };
+  await openExternal(' https://example.test ', { ...deps, known: () => windowMode });
+  await openExternal(' https://example.test ', { ...deps, known: () => noMode });
+  assert.deepEqual(calls, [
+    ['/api/artifacts/open', { action: 'open', url: 'https://example.test/' }],
+    ['browser', 'https://example.test/'],
+  ]);
 });

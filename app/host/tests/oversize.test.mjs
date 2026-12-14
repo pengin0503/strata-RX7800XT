@@ -1,10 +1,13 @@
 // A message too large for the window, made small enough to send: the text as a file in the chat's folder, or a shortened preview.
+import './helpers/isolate-profile.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { prepareOversized } from '../server/oversize.mjs';
+import { createWorkspaceApiRoutes } from '../server/index-routes-workspace.mjs';
+import { requestJson } from './helpers/host-json-request.mjs';
 
 const big = 'q=0x1f ok;'.repeat(11000);   // 110,000 characters
 const engine = (tokens) => async () => ({ ok: true, json: async () => ({ input_tokens: tokens }) });
@@ -53,13 +56,27 @@ test('a short text is returned as it is', async () => {
   assert.equal(r.message, 'short');
 });
 
-test('the host serves it at /api/chat/oversize, from the chat\'s own folder and the loaded model', () => {
-  const index = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
-  const at = index.indexOf("path === '/api/chat/oversize'");
-  assert.ok(at > 0);
-  const route = index.slice(at, at + 900);
-  assert.match(route, /prepareOversized\(/);
-  assert.match(route, /chatRoot\(String\(body\.sessionId/);
-  assert.match(route, /native\.resolveInstance\(body\.nativeModelId/);
-  assert.ok(!existsSync('/nonexistent'), 'sanity');
+test('the host serves it at /api/chat/oversize, from the chat\'s own folder and the loaded model', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'strata-oversize-route-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const models = [], sessions = [];
+  const route = createWorkspaceApiRoutes({
+    native: {
+      state: () => ({ defaultId: 'default' }),
+      resolveInstance(id) { models.push(id); return { context: id === 'small' ? 8192 : 32768 }; },
+    },
+    chatRoot(id) { sessions.push(id); return root; },
+  });
+  const post = options => requestJson(route, '/api/chat/oversize', 'POST', { sessionId: 'chat-A', text: big, ...options });
+  const file = await post({ mode: 'file', nativeModelId: 'small' });
+  assert.equal(file.mode, 'file');
+  assert.equal(dirname(file.path), root);
+  assert.equal(readFileSync(file.path, 'utf8'), big);
+  assert.ok(file.message.includes(file.path));
+  const small = await post({ mode: 'preview', nativeModelId: 'small' });
+  const large = await post({ mode: 'preview' });
+  assert.equal(small.mode, 'preview');
+  assert.ok(small.kept > 0 && small.kept < large.kept, 'preview uses the selected model’s window');
+  assert.deepEqual(models, ['small', 'small', 'default']);
+  assert.deepEqual(sessions, ['chat-A', 'chat-A', 'chat-A']);
 });

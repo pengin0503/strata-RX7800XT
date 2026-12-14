@@ -3,7 +3,7 @@ import { tr } from '../lib/i18n';
 import { api } from '../lib/client';
 import { nativeAction, useNative, type NativeJob } from '../lib/native';
 import { resumeAfterUpdate } from '../lib/agent-pause';
-import { fetchUpdateCheck, publishUpdateCheck, useInstalledVersions, useLastUpdateCheck, useStrataUpdateWaiting } from '../lib/update-check';
+import { fetchUpdateCheck, publishUpdateCheck, useInstalledVersions, useLastUpdateCheck } from '../lib/update-check';
 import { flushSessions, getState, pushToast } from '../lib/store';
 import { plainFailureText } from '../lib/plain-errors';
 import { saveUiResumeSnapshot } from '../lib/ui-resume';
@@ -12,10 +12,8 @@ import { Icon } from './ui';
 /**
  * Minimal one-click update button in the left sidebar footer.
  *
- * Shows a clean icon + text button when an update is waiting (`Update available`). Clicking starts
- * downloading in the background while the loaded model and open chat continue normally; once ready,
- * the host snapshots the loaded model configuration, pauses agents, unloads the model, installs the
- * update, restarts Strata, and restores the exact model configuration and open chat/window.
+ * The local build shows progress for an active update or lets a person resume paused agents.
+ * A cached official update offer must never replace the resume action.
  */
 export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
   const [paused, setPaused] = useState(false);
@@ -23,7 +21,6 @@ export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
   const [starting, setStarting] = useState(false);
   const mountedRef = useRef(true);
   const watchedJobId = useRef<string | null>(null);
-  const updateWaiting = useStrataUpdateWaiting();
   const installedVersions = useInstalledVersions();
   const lastCheck = useLastUpdateCheck(installedVersions);
   const hasRelevantJobs = useNative(n => !!n?.jobs?.some(j => j.kind === 'update-strata' || j.id === watchedJobId.current));
@@ -110,7 +107,7 @@ export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
     }
   };
 
-  const isResumeOnly = paused && !busy && !updateWaiting;
+  const isResumeOnly = paused && !busy;
   const rawNextVersion = !isResumeOnly
     ? (lastCheck?.strata?.status === 'available' ? lastCheck.strata.latestVersion : null) ?? (appUpdateOffer || null)
     : null;

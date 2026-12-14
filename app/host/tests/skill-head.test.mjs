@@ -60,8 +60,12 @@ test('a message no skill picks, and a disabled skill, add nothing', () => {
 });
 
 test('no plain chat path of the host puts skill instructions in the system prompt', () => {
-  const src = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
-  assert.equal((src.match(/skillInstructions\(/g) ?? []).length, 0);
-  assert.equal((src.match(/withSkills\(skillState/g) ?? []).length, 4);
-  assert.equal((src.match(/historyWithSkills\(skillState/g) ?? []).length, 4);
+  const host = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
+  const turns = readFileSync(new URL('../server/index-turns.mjs', import.meta.url), 'utf8');
+  assert.match(host, /const turnSub = createTurnSubsystem\(/);
+  for (const [src, count] of [[host, 1], [turns, 3]]) {
+    assert.doesNotMatch(src, /skillInstructions\s*\(/);
+    assert.equal((src.match(/message:\s*withSkills\(state\.skillState,\s*message,\s*workspaceId\)/g) ?? []).length, count);
+    assert.equal((src.match(/history:\s*historyWithSkills\(state\.skillState,/g) ?? []).length, count);
+  }
 });

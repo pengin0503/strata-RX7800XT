@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -87,17 +88,30 @@ public:
     // a free-text path / reason; owned once per distinct text, looked up without allocating
     void note(const char* text, uint64_t n = 1) {
         if (!on_) return;
-        std::lock_guard<std::mutex> lk(m_);
-        auto it = intern_.find(text);
-        uint16_t id;
-        if (it == intern_.end()) {
-            id = (uint16_t) names_.size();
-            names_.emplace_back(text);
-            intern_.emplace(names_.back(), id);
+        const std::string_view name(text);
+        const uint16_t sc = scope();
+        NoteCacheEntry* cached = nullptr;
+        if (fast_count_) {
+            // Cache by content and capture scope, never by caller address.
+            // Owned names and atomic map counters survive every insertion.
+            thread_local NoteCacheEntry cache[64]{};
+            cached = &cache[(std::hash<std::string_view>{}(name) ^ (size_t(sc) * 0x9E3779B9u)) & 63u];
+            if (cached->counter && cached->scope == sc && cached->name == name) {
+                cached->counter->fetch_add(n, std::memory_order_relaxed);
+                return;
+            }
         }
-        else id = it->second;
-        Key k; k.cat = kStr; k.var = id; k.scope = scope();
-        map_.try_emplace(k, 0).first->second.fetch_add(n, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(m_);
+        auto it = intern_.find(name);
+        if (it == intern_.end()) {
+            const auto id = (uint16_t) names_.size();
+            names_.emplace_back(name);
+            it = intern_.emplace(names_.back(), id).first;
+        }
+        Key k; k.cat = kStr; k.var = it->second; k.scope = sc;
+        auto* counter = &map_.try_emplace(k, 0).first->second;
+        if (cached) *cached = NoteCacheEntry{it->first, sc, counter};
+        counter->fetch_add(n, std::memory_order_relaxed);
     }
     void graph_launch(int T, int kind) {   // kind: 0 all-resident graph, 1 doorbell (partial) graph, 2 other
         if (!on_) return;
@@ -155,6 +169,11 @@ private:
     void note_capture_(int T, int kind) { note(("capture T" + std::to_string(T) + "/k" + std::to_string(kind)).c_str()); }
     struct CacheEntry {
         Key key{};
+        std::atomic<uint64_t>* counter = nullptr;
+    };
+    struct NoteCacheEntry {
+        std::string_view name{};
+        uint16_t scope = 0;
         std::atomic<uint64_t>* counter = nullptr;
     };
     bool on_ = true;

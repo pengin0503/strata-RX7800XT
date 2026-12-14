@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -15,6 +16,14 @@ SOURCE = r'''
 // Count allocations only in the warmed-up hot path of the calling thread.
 thread_local bool track_allocations = false;
 thread_local size_t allocations = 0;
+thread_local size_t mutex_locks = 0;
+#if defined(STRATA_TEST_WRAP_MUTEX)
+extern "C" int __real_pthread_mutex_lock(pthread_mutex_t*);
+extern "C" int __wrap_pthread_mutex_lock(pthread_mutex_t* m) {
+    if (track_allocations) ++mutex_locks;
+    return __real_pthread_mutex_lock(m);
+}
+#endif
 [[gnu::noinline]] void* operator new(size_t n) {
     if (track_allocations) ++allocations;
     if (void* p = std::malloc(n ? n : 1)) return p;
@@ -82,7 +91,7 @@ int main(int argc, char** argv) {
         track_allocations = false;
         const auto elapsed = std::chrono::steady_clock::now() - start;
         std::memset(copy, 'x', sizeof copy);
-        std::cout << allocations << " " << std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()
+        std::cout << allocations << " " << mutex_locks << " " << std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()
                   << "\n---\n" << stats.json();
         return 0;
     }
@@ -118,8 +127,9 @@ class DispatchStatsCacheTest(unittest.TestCase):
         src.write_text(SOURCE, encoding='utf-8')
         cls.binary = path / 'test'
         include = Path(__file__).resolve().parents[1] / 'engine' / 'include'
+        wrap = ['-DSTRATA_TEST_WRAP_MUTEX', '-Wl,--wrap=pthread_mutex_lock'] if sys.platform.startswith('linux') else []
         subprocess.run(['g++', '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
-                        '-pthread', '-I', str(include), str(src), '-o', str(cls.binary)],
+                        '-pthread', *wrap, '-I', str(include), str(src), '-o', str(cls.binary)],
                        check=True, timeout=60)
 
     def run_mode(self, fast, enabled='1', *args):
@@ -162,6 +172,8 @@ class DispatchStatsCacheTest(unittest.TestCase):
             with self.subTest(fast=fast):
                 metrics, report = self.run_mode(fast, '1', 'notes').split('\n---\n')
                 self.assertEqual(int(metrics.split()[0]), 0)
+                if sys.platform.startswith('linux'):
+                    self.assertEqual(int(metrics.split()[1]), 0 if fast == '1' else 20000)
                 rows = json.loads(report)['counts']
                 counts = {(tuple(r['scope']), r['key']): r['n'] for r in rows}
                 self.assertEqual(len(counts), 4098)

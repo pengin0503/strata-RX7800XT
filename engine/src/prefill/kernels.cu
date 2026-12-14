@@ -1,6 +1,7 @@
 // src/prefill/kernels.cu - see include/strata/prefill/kernels.hpp.
 // Supports AMD RX 7800 XT (gfx1101, Wave32, 60 CUs, 64 MiB Infinity Cache, ROCm 10.2 / HIP) and NVIDIA CUDA (sm_86 / sm_80+ / sm_70).
 #include "strata/prefill/kernels.hpp"
+#include "strata/kernels/f16_bits.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
 #if !defined(__HIPCC__)
 #include "strata/prefill/gdn_chunk.hpp"
@@ -43,6 +44,9 @@ using GpuStream = cudaStream_t;
 #endif
 
 #include "kernels_common.cuh"
+#if defined(__HIPCC__)
+#include "kernels_ple_q8.cuh"
+#endif
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
 static_assert(kGfx1101WaveSize == 32, "RX 7800 XT (gfx1101) Wave32 exclusive");
 #endif
@@ -181,6 +185,30 @@ bool f16_range_read(float& max_abs, unsigned long long& over, bool reset) {
     return true;
 #endif
 }
+
+#if defined(__HIPCC__)
+bool enqueue_ple_q8_image(const uint8_t* raw, uint16_t* hi, uint16_t* lo, uint16_t* key, int64_t n, void* stream) {
+    if (!raw || !hi || n <= 0 || n > INT_MAX || n % 32) return false;
+    const auto h = uintptr_t(hi), l = uintptr_t(lo), k = uintptr_t(key);
+    const auto overlap = [bytes = uintptr_t(n) * 2](uintptr_t a, uintptr_t b, uintptr_t a_bytes) {
+        return a && b && (a > b ? a - b < bytes : b - a < a_bytes);
+    };
+    const auto r = uintptr_t(raw), packed = uintptr_t(n / 32) * 34, plane = uintptr_t(n) * 2;
+    if (((h | l | k) & 7u) || overlap(h, l, plane) || overlap(h, k, plane) || overlap(l, k, plane) ||
+        overlap(r, h, packed) || overlap(r, l, packed) || overlap(r, k, packed)) return false;
+    const unsigned groups = unsigned(n / 4);
+    const unsigned blocks = (groups + 255) / 256;
+    // Keep the exact act16 / hf_sat conversion and diagnostics. All selected planes share one read.
+    if (key) {
+        if (lo) ple_q8_image_kernel<true, true><<<blocks, 256, 0, (GpuStream) stream>>>(raw, hi, lo, key, groups);
+        else ple_q8_image_kernel<true, false><<<blocks, 256, 0, (GpuStream) stream>>>(raw, hi, lo, key, groups);
+    } else {
+        if (lo) ple_q8_image_kernel<false, true><<<blocks, 256, 0, (GpuStream) stream>>>(raw, hi, lo, key, groups);
+        else ple_q8_image_kernel<false, false><<<blocks, 256, 0, (GpuStream) stream>>>(raw, hi, lo, key, groups);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+#endif
 
 void to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
     if (n <= 0) return;

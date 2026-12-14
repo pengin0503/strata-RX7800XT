@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+"""Separate synchronized ROCm diagnostic for a completed Swift qsa-prefix suite."""
+from array import array
+from bisect import bisect_right
+from collections import Counter, defaultdict
+import csv
+from functools import lru_cache
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import struct
+import subprocess
+import sys
+import time
+
+if __package__:
+    from . import bench_swift_long as suite
+else:
+    import bench_swift_long as suite
+
+bench = suite.bench
+require = bench.require
+CATEGORIES = ("qsa_score", "qsa_topk", "qsa_attn", "kv_append", "other",
+              "copy_h2d", "copy_d2h", "copy_d2d", "copy_h2h")
+DIRECTIONS = {
+    "MEMORY_COPY_HOST_TO_DEVICE": "copy_h2d", "MEMORY_COPY_DEVICE_TO_HOST": "copy_d2h",
+    "MEMORY_COPY_DEVICE_TO_DEVICE": "copy_d2d", "MEMORY_COPY_HOST_TO_HOST": "copy_h2h",
+}
+AXES = [k + "_Size_" + axis for k in ("Workgroup", "Grid") for axis in "XYZ"]
+
+
+class Timeline:
+    """Exact sweep, without retaining CSV rows or assuming ordered queue flushes."""
+    def __init__(self):
+        self.chunks = defaultdict(lambda: array("I"))
+        self.calls = Counter()
+
+    def add(self, kind, start, end):
+        self.calls[kind] += 1
+        index = CATEGORIES.index(kind) * 2
+        # 26 timestamp bits + 5 event bits; two 32-bit entries per dispatch.
+        self.chunks[start >> 26].append(((start & 0x3ffffff) << 5) | index)
+        self.chunks[end >> 26].append(((end & 0x3ffffff) << 5) | index | 1)
+
+    def report(self):
+        busy = prev = 0
+        depth = [0] * len(CATEGORIES)
+        total, solo, active = Counter(), Counter(), set()
+        for chunk in sorted(self.chunks):
+            for event in sorted(self.chunks.pop(chunk)):
+                now, slot = (chunk << 26) + (event >> 5), (event & 31) >> 1
+                if active and now > prev:
+                    dt = now - prev
+                    busy += dt
+                    for k in active:
+                        total[k] += dt
+                        if len(active) == 1:
+                            solo[k] += dt
+                if event & 1:
+                    depth[slot] -= 1
+                    if not depth[slot]:
+                        active.remove(slot)
+                else:
+                    depth[slot] += 1
+                    active.add(slot)
+                prev = now
+        require(not active, "incomplete event intervals")
+        return dict(observed_union_ns=busy, categories={
+            k: dict(events=self.calls[k], union_ns=total[i], solo_ns=solo[i])
+            for i, k in enumerate(CATEGORIES) if self.calls[k]})
+
+
+def number(value):
+    require(value.isascii() and value.isdecimal() and len(value) <= 20, "invalid integer in trace")
+    n = int(value)
+    require(n < 2**64, "out of range value in trace")
+    return n
+
+
+def events(path, pid, fields):
+    with path.open(encoding="utf-8-sig", newline="") as f:
+        reader = csv.reader(f, strict=True)
+        header = next(reader, [])
+        required = set(fields.split()) | {"Start_Timestamp", "End_Timestamp", "Correlation_Id"}
+        require(len(header) == len(set(header)) and required <= set(header), f"invalid schema: {path}")
+        if "Process_Id" in header:
+            required.add("Process_Id")
+        indices = [(key, header.index(key)) for key in required]
+        count = 0
+        for row in reader:
+            require(len(row) == len(header), f"malformed CSV row in {path}")
+            v = {k: row[i] for k, i in indices}
+            if "Process_Id" in v:
+                require(number(v["Process_Id"]) == pid, "mismatched trace PID")
+            start, end = number(v["Start_Timestamp"]), number(v["End_Timestamp"])
+            number(v["Correlation_Id"])  # graph nodes may share it: not a unique join key
+            require(start <= end, "invalid trace interval")
+            count += 1
+            yield start, end, v
+        require(count, f"empty trace domain: {path}")
+
+
+def anchors(path, pid, tag, rows, bins):
+    markers, threads = {}, set()
+    prefix = f"strata.swift.{tag}."
+    for start, end, v in events(path, pid, "Domain Function Process_Id Thread_Id"):
+        name = v["Function"]
+        if not name.startswith("strata.swift."):
+            continue
+        require(v["Domain"] in ("MARKER_CORE_API", "MARKER_CORE_RANGE_API")
+                and start < end and name.startswith(prefix) and name not in markers, "ambiguous Swift marker")
+        threads.add(number(v["Thread_Id"]))
+        markers[name] = (start, end)
+    require(len(threads) == 1 and 0 not in threads, "expected one engine marker thread")
+    phases, windows = [], []
+    for b in bins:
+        key = prefix + f"phase.{b['first_token']}"
+        require(key in markers, f"missing {key}")
+        left, right = markers.pop(key)
+        require((not phases or phases[-1][1] <= left)
+                and right - left + 500 * b["rounds"] >= b["round_us"] * 1000, "inconsistent phase timing")
+        phases.append((left, right))
+        for _ in range(b["rounds"]):
+            i = len(windows)
+            emitted, t, _, suffix = rows[i]
+            key = prefix + f"verify.{i+1}.{emitted}.{t}.{suffix}"
+            require(key in markers, f"missing {key}")
+            start, end = markers.pop(key)
+            require(left <= start < end <= right and (not windows or windows[-1][1] <= start),
+                    "overlap or verification outside phase")
+            windows.append((start, end))
+    require(not markers and len(windows) == len(rows), "unmatched Swift ranges")
+    return phases, windows
+
+
+@lru_cache(maxsize=2048)
+def classify(name, side):
+    # Match the kernel identifier, never argument types such as QsaAttnPools.
+    match = re.search(r"(?:^|::|\s)(\w+)(?:<([^()]*)>)?\s*(?:\(|$)", name.replace("(anonymous namespace)::", ""))
+    fn = match[1] if match else ""
+    if fn == "block_topk_reg_kernel":
+        expected = "11,true" if side == "B" else "11,false"
+        require((match[2] or "").replace(" ", "") == expected, "wrong or truncated register selector")
+        return "topk"
+    if fn == "block_scores_multi_kernel":
+        return "score"
+    if fn in {"attn_chunk_kernel", "attn_chunk_kernel_pre75"}:
+        return "chunk"
+    if fn in {"attn_merge_kernel", "attn_merge_v2_kernel"}:
+        return "merge"
+    if fn in {"kv_append_q8_kernel", "kv_append_q8_x4_kernel"}:
+        return "kv"
+    return "other"
+
+
+def verify_event(v, kind, seen):
+    wx, wy, wz, x, y, z = (number(v[k]) for k in AXES)
+    require(wx > 0 and wy == wz == 1 and x > 0 and x % wx == 0 and y > 0 and z > 0, "bad launch grid")
+    gx = x // wx  # Grid_Size_X is work-items, not workgroups
+    if kind == "topk":
+        require(wx == 1024 and y == z == 1, "wrong topk shape")
+        seen["topk"] += gx
+        seen["calls"] += 1
+        return "qsa_topk"
+    if kind == "score":
+        require(wx == 256 and gx == 256 and y == z == 1, "wrong multi score shape")
+        seen["score"] += 1
+        return "qsa_score"
+    if kind == "kv":
+        require(gx == 2 and y in (2, 4) and z % 2 == 0, "wrong INT8 KV shape")
+        seen["kv"] += z // 2
+        return "kv_append"
+    if kind == "chunk":
+        require(gx == 33 and y == 2, "wrong attention chunk shape")
+        seen["chunk"] += z
+    else:
+        require(gx == 16 and z == 1, "wrong attention merge shape")
+        seen["merge"] += y
+    return "qsa_attn"
+
+
+def analyze(folder, pid, tag, side, rows, bins):
+    paths = {}
+    for domain in ("marker_api", "kernel", "memory_copy"):
+        found = list(folder.rglob(f"*_{domain}_trace.csv"))
+        require(len(found) == 1 and found[0].name == f"{pid}_{domain}_trace.csv", f"ambiguous {domain} trace")
+        paths[domain] = found[0]
+    require(len({p.parent for p in paths.values()}) == 1, "mixed trace directories")
+    phases, windows = anchors(paths["marker_api"], pid, tag, rows, bins)
+    starts = [p[0] for p in phases]
+    checks = [Counter() for _ in rows]
+    times = [Timeline() for _ in bins]
+    verify_starts = [s for s, _ in windows]
+    gpu = None
+    resources = {}
+    # A sparse, per-queue bitmap avoids millions of Python tuple objects.
+    dispatches = defaultdict(int)
+    for domain, columns in (("kernel", "Kind Kernel_Name Agent_Id Dispatch_Id Queue_Id Scratch_Size VGPR_Count " + " ".join(AXES)),
+                            ("memory_copy", "Kind Direction Source_Agent_Id Destination_Agent_Id")):
+        for start, end, v in events(paths[domain], pid, columns):
+            kernel = domain == "kernel"
+            require(v["Kind"] == ("KERNEL_DISPATCH" if kernel else "MEMORY_COPY"), "wrong trace kind")
+            if end <= starts[0] or start >= phases[-1][1]:
+                continue  # prefill, TTFT and teardown excluded
+            b = bisect_right(starts, start) - 1
+            require(b >= 0 and start < end <= phases[b][1], "activity straddles or escapes phase")
+            if kernel:
+                if not gpu:
+                    gpu = v["Agent_Id"]
+                require(gpu and gpu == v["Agent_Id"] and v["Kernel_Name"], "missing or mixed GPU dispatches")
+                kind = classify(v["Kernel_Name"], side)
+                category = "other"
+                if kind != "other":
+                    page, bit = divmod(number(v["Dispatch_Id"]), 1024)
+                    key = (number(v["Queue_Id"]), page)
+                    require(not dispatches[key] & (1 << bit), "repeated tracked dispatch")
+                    dispatches[key] |= 1 << bit
+                    i = bisect_right(verify_starts, start) - 1
+                    if i >= 0 and start < windows[i][1]:
+                        require(end <= windows[i][1], "kernel crosses verification end")
+                        category = verify_event(v, kind, checks[i])
+                        if kind in ("score", "topk"):
+                            # Static metadata as reported, not bytes transferred or an occupancy estimate.
+                            usage = {k: number(v[k]) for k in ("Scratch_Size", "VGPR_Count")}
+                            require(resources.setdefault(category, usage) == usage, "inconsistent kernel resources")
+                    else:
+                        require(kind not in ("topk", "score") and (i + 1 == len(windows) or end <= windows[i + 1][0]),
+                                "kernel outside or crossing verification")
+                        # Draft attention and KV have the same names. Do not charge them to verify.
+            else:
+                direction = v["Direction"]
+                require(direction in DIRECTIONS, "unknown copy direction")
+                category = DIRECTIONS[direction]
+                src, dst = v["Source_Agent_Id"], v["Destination_Agent_Id"]
+                require(src and dst and (src == gpu) == (category in ("copy_d2h", "copy_d2d"))
+                        and (dst == gpu) == (category in ("copy_h2d", "copy_d2d")), "copy agent mismatch")
+            times[b].add(category, start, end)
+    for i, (_, t, _, _) in enumerate(rows):
+        c = checks[i]
+        require(c["score"] == c["calls"] and c["topk"] == c["kv"] == c["chunk"] == c["merge"] == 10 * t,
+                f"incomplete 10-layer verification at post-TTFT round {i+1}: {dict(c)}")
+    result, offset = [], 0
+    for span, (left, right), timeline in zip(bins, phases, times, strict=True):
+        block = rows[offset:offset + span["rounds"]]
+        offset += len(block)
+        info = {k: span[k] for k in ("first_token", "last_token", "tokens", "rounds")}
+        for suffix, key in enumerate(("mtp", "suffix")):
+            source = [(t - 1, a) for _, t, a, s in block if s == suffix]
+            drafts, accepted = sum(d for d, _ in source), sum(a for _, a in source)
+            info[key] = dict(rounds=len(source), drafts=drafts, accepted=accepted,
+                             acceptance=accepted / drafts if drafts else None)
+        result.append(dict(**info, gpu=gpu, dispatch_resources=resources, phase_ns=right - left, verified_rows=sum(t for _, t, _, _ in block),
+                           tokens_per_round=span["tokens"] / span["rounds"], **timeline.report()))
+    return result
+
+
+def run(a):
+    require(a.arm == "qsa-prefix" and not a.require_plan and a.max_context == 40960,
+            "profile requires --arm qsa-prefix at --max-context 40960")
+    stamps, _, plan = suite.prepare(a, {})
+    # A reference is data, never executable input. Recreate the commands and
+    # controlled environment locally (same binary and on-disk file identities).
+    reference = json.loads(a.reference_suite.read_bytes())
+    keys = ("arm", "workload", "plan", "input_sha256", "input_stamps", "binary_sha256_by_side",
+            "vram", "device_filters", "env", "repeats")
+    require(reference["status"] == "measured; timing screen only" and all(
+        plan[k] == reference[k] for k in keys), "requires matching completed local qsa-prefix suite")
+    for c in plan["plan"]:
+        quality = reference["quality_kl"][c["name"]]
+        require(len(quality) == 8, "missing reference quality pair")
+        bench.check_kld_gate(quality, bench.LIMIT)
+    key = f"long_{a.max_new}"
+    digest = reference["cases"][key]["output_sha256_le_i32"]
+    cmd = next(c["commands"][a.side] for c in plan["plan"] if c["name"] == key + "_trace")
+    tag = secrets.token_hex(8)
+    trace = a.out.absolute() / "rounds.trace"
+    folder = a.out.absolute() / "rocprof"
+    argv = ["rocprofv3", "--marker-trace", "--kernel-trace", "--memory-copy-trace", "--output-format",
+            "csv", "-d", str(folder), "--", *cmd]
+    env = {**plan["env"][a.side], "STRATA_VERIFY_ROCTX": "1", "STRATA_SWIFT_PHASE_ID": tag,
+           "STRATA_SPEC_TRACE": str(trace)}
+    result = dict(status="dry-run", adoption=False, side=a.side, command=argv, env=env,
+                  binary_sha256=plan["binary_sha256"], reference_suite=str(a.reference_suite))
+    if a.dry_run:
+        return result
+    prompt = bench.read_prompt(a.long, 248320, a.max_new, a.max_context)
+    require(all(bench.input_stamp(f) == stamp for f, stamp in stamps.items()), "changed profile input")
+    if a.vram_profile == "auto":
+        require(bench.detect_vram() == plan["vram"], "changed GPU visibility or cap")
+    require(not any(k.startswith("ROCPROF") for k in os.environ), "remove inherited rocprofiler settings")
+    a.out.mkdir(parents=True, exist_ok=False)
+    log, err = a.out / "engine.log", a.out / "engine.stderr"
+    before = bench.swap()
+    require(bench.swap_used_kib() == 0, "swap already in use")
+    with log.open("w") as stdout, err.open("w") as stderr:
+        started = time.perf_counter()
+        proc = subprocess.run(argv, stdout=stdout, stderr=stderr, env={**bench.clean_env(), **env}, timeout=3600)
+        elapsed = time.perf_counter() - started
+    require(proc.returncode == 0, f"rocprofv3 failed: see {err}")
+    require(all(bench.input_stamp(f) == stamp for f, stamp in stamps.items()), "changed profile input")
+    diagnostic, output = err.read_text(errors="replace"), log.read_text()
+    pid = int(bench.counter(diagnostic, rf"strata: Swift phases {tag} pid=(\d+) \(synchronized diagnostic only\)$"))
+    require(pid > 0 and "draft head over 95324 tokens " in diagnostic
+            and bench.counter(diagnostic, r"strata generate: native pack: (.*) experts \(largest blob ") == str(a.pack)
+            and bench.counter(diagnostic, r"strata generate: PLE on, table [1-9]\d* rows of (.+)$") == str(a.ple),
+            "invalid native Swift diagnostic")
+    ids, metrics = bench.parse(output, prompt, a.max_new)
+    suite.check_ids(ids, a.max_new, a.workload == "thinking", None)
+    gpu = suite.native_diagnostics(diagnostic, len(prompt), metrics)
+    require(gpu and gpu == reference["runtime"]["engine_gpu"], "missing or changed native GPU")
+    require(suite.id_digest(ids) == digest, "profile output differs from unprofiled run")
+    require(metrics["expert_prefill_file_bytes"] == 0 and bench.spec_totals(output, a.max_new)["width"] == 5,
+            "missing spill or width evidence")
+    rows = []
+    bins = bench.decode_bins(trace, output, a.max_new, suite.BIN, metrics["decode_ms"],
+                             context_left=a.max_context - len(prompt), windows=rows)
+    suite.check_times({**metrics, "process_seconds": elapsed, "decode_bins": bins})
+    suffix = [(t-1, accepted) for _, t, accepted, source in rows if source]
+    native = bench.counter(output, r"suffix drafts +(\d+) windows, drafts accepted (\d+) of (\d+)$")
+    require(tuple(map(int, native)) == (len(suffix), sum(a for _, a in suffix), sum(t for t, _ in suffix)),
+            "suffix counters disagree with trace")
+    phases = analyze(folder, pid, tag, a.side, rows, bins)
+    after = bench.swap()
+    require(before[:2] == after[:2] and after[2] >= before[2] and bench.swap_used_kib() == 0, "swap activity")
+    result.update(status="synchronized diagnostic only", pid=pid, gpu=gpu,
+                  output_sha256_le_i32=digest, phases=phases)
+    temp = a.out / ".phases.tmp"
+    temp.write_text(json.dumps(result, allow_nan=False, indent=2) + "\n")
+    temp.replace(a.out / "phases.json")
+    return result
+
+
+def summary(phase):
+    # Per verified row distinguishes extra work from fewer tokens retained
+    # per speculative round. Missing observations are never zeroes.
+    row = {key: phase[key] for key in ("first_token", "last_token", "tokens_per_round")}
+    row.update(mtp_acceptance=phase["mtp"]["acceptance"], suffix_acceptance=phase["suffix"]["acceptance"])
+    row["observed_us_per_token"] = {k: round(v["union_ns"] / (1000 * phase["tokens"]), 3)
+                                     for k, v in phase["categories"].items()}
+    row["verify_us_per_row"] = {k: round(v["union_ns"] / (1000 * phase["verified_rows"]), 3)
+                                 for k, v in phase["categories"].items() if k in CATEGORIES[:4]}
+    return row
+
+
+def main(argv=None):
+    parser = suite.argument_parser(__doc__)
+    parser.add_argument("--side", required=True, choices=("A", "B"))
+    parser.add_argument("--max-new", required=True, type=int, choices=(2048, 8192))
+    parser.add_argument("--reference-suite", required=True, type=Path)
+    a = parser.parse_args(argv)
+    try:
+        result = run(a)
+        preview = result if a.dry_run else {"status": result["status"], "phases": [summary(p) for p in result["phases"]]}
+        print(json.dumps(preview, indent=2, allow_nan=False))
+    except (ValueError, OSError, IndexError, KeyError, TypeError, OverflowError, EOFError,
+            csv.Error, struct.error, subprocess.TimeoutExpired) as exc:
+        print(f"Swift QSA profile blocked: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

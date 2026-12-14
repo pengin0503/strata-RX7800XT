@@ -172,6 +172,13 @@ void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const in
                void* stream, const strata::kernels::KvHostPools* host = nullptr,
                const strata::kernels::KvHostPools* stage = nullptr);
 
+#if defined(STRATA_USE_HIP)
+/// n elements (whole 34-byte GGUF Q8_0 blocks) to act16, optional BF16 residual and optional
+/// saturated FP16 native key in one enqueue. Outputs must be disjoint, 8-byte aligned and separate
+/// from raw. No synchronization. Failure is terminal for the subbatch, not a request to re-enqueue.
+bool enqueue_ple_q8_image(const uint8_t* raw, uint16_t* hi, uint16_t* lo, uint16_t* key, int64_t n, void* stream);
+#endif
+
 /// fp32 -> fp16 bits and fp32 -> bf16, n elements (the two activation images of the prompt GEMMs).
 void to_f16(const float* x, uint16_t* y, int64_t n, void* stream);
 void to_bf16(const float* x, uint16_t* y, int64_t n, void* stream, uint16_t* ylo = nullptr);

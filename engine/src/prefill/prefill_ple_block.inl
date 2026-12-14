@@ -1,7 +1,14 @@
 // Shared by chunk-major and layer-major prefill. Only the former can supply direct Q8_0 rows.
+struct PleImageStats {
+    int64_t expanded = 0, fused = 0, tokens = 0;
+    bool low = false;
+};
+
 template <typename ImplT>
 bool run_ple_block(ImplT& m, float* ple_hist, const strata::kernels::PleWeights& pw, void* ple_scratch, int64_t T,
-                   bool ple_batch, cudaStream_t cs, PfTimer& pt, double& ms_ple, std::string& err, bool packed_q8 = false) {
+                   bool ple_batch, cudaStream_t cs, PfTimer& pt, double& ms_ple, std::string& err, bool packed_q8 = false,
+                   bool fuse_q8 = false, PleImageStats* images = nullptr) {
+    if (images) *images = {};
     if (packed_q8 && !ple_batch) {
         err = "prefill PLE: packed rows require batched projections";
         return false;
@@ -28,31 +35,46 @@ bool run_ple_block(ImplT& m, float* ple_hist, const strata::kernels::PleWeights&
             uint16_t* e16 = (uint16_t*) carve_f(((size_t) nb * N + 1) / 2);
             uint16_t* e16_lo = bf16x2(m.f16_io) ? (uint16_t*) carve_f(((size_t) nb * N + 1) / 2) : nullptr;
             const float* emb = m.ple_emb + s0 * N;
+            const bool fused = packed_q8 && fuse_q8;
+            // The native key and value can use different formats. qn is not live until postops,
+            // after both GEMMs on cs. Keep the key image separate from the value and its BF16 low bits.
+            uint16_t* key_image = fused && !pw.key_bf16 ? reinterpret_cast<uint16_t*>(qn) : nullptr;
             if (packed_q8) {
-                // m.ple_emb keeps the entire packed chunk. Borrow only this subbatch's value output:
-                // both key variants finish converting emb on cs before the beta=0 value GEMM writes val.
-                // The low BF16 term then reads e16_lo, not emb. No region growth or new device allocation.
 #if defined(STRATA_USE_HIP)
                 const uint8_t* raw = reinterpret_cast<const uint8_t*>(m.ple_emb) +
                                      (size_t) s0 * strata::kernels::PLE_N_HEADS * strata::kernels::PLE_ROW_BYTES_Q8_0;
-                if (!strata::kernels::enqueue_dequant_q8_0(raw, val, nb * N, cs)) {
-                    err = "prefill PLE: Q8_0 dequantization launch failed";
-                    return false;
+                if (fused) {
+                    if (!enqueue_ple_q8_image(raw, e16, e16_lo, key_image, nb * N, cs)) {
+                        err = "prefill PLE: Q8_0 image launch failed";
+                        return false;
+                    }
+                } else {
+                    // The packed control borrows val. Both conversions finish on cs before the
+                    // beta=0 value GEMM writes val; the low term only reads e16_lo.
+                    if (!strata::kernels::enqueue_dequant_q8_0(raw, val, nb * N, cs)) {
+                        err = "prefill PLE: Q8_0 dequantization launch failed";
+                        return false;
+                    }
+                    emb = val;
                 }
-                emb = val;
+                if (images) {
+                    ++(fused ? images->fused : images->expanded);
+                    images->tokens += nb;
+                    images->low = e16_lo != nullptr;
+                }
 #else
                 err = "prefill PLE: packed transfer requires HIP";
                 return false;
 #endif
             }
             if (pw.key_bf16 != nullptr) {
-                to_bf16(emb, e16, nb * N, cs, e16_lo);
+                if (!fused) to_bf16(emb, e16, nb * N, cs, e16_lo);
                 m.gemm.bf16(e16, pw.key_bf16, key, nb, HD, N);
                 if (e16_lo) m.gemm.bf16(e16_lo, pw.key_bf16, key, nb, HD, N, 0, 1.0f);
             } else {
-                to_f16(emb, e16, nb * N, cs);
-                m.gemm.native(e16, pw.key_native_type, pw.key_native_data, key, nb, HD, N);
-                to_bf16(emb, e16, nb * N, cs, e16_lo);
+                if (!fused) to_f16(emb, e16, nb * N, cs);
+                m.gemm.native(fused ? key_image : e16, pw.key_native_type, pw.key_native_data, key, nb, HD, N);
+                if (!fused) to_bf16(emb, e16, nb * N, cs, e16_lo);
             }
             m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
             if (e16_lo) m.gemm.bf16(e16_lo, pw.value_bf16, val, nb, N, N, 0, 1.0f);

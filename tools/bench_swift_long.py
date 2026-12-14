@@ -33,7 +33,7 @@ DEVICE_FILTERS = ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_D
 # Only contrasts that can run on both short and long prompts with common
 # inputs. No privileged wrappers, width changes or streamed-only experiments.
 ARMS = sorted(k for k, (flag, *_) in bench.ARMS.items()
-              if flag and k not in bench.STREAMED_KV_ARMS | {"ple-copy", "ple-q8-transfer", "lt-warm", "nibble-layer"})
+              if flag and k not in bench.STREAMED_KV_ARMS | {"ple-copy", "ple-q8-transfer", "ple-q8-image", "lt-warm", "nibble-layer"})
 
 
 def check_ids(ids, count, thinking, reference):
@@ -205,6 +205,9 @@ def prepare(a, cache):
         "status": "dry-run" if a.dry_run else "incomplete", "adoption": False,
         "binary_sha256": hashes["A"], "binary_sha256_by_side": hashes,
         "input_sha256": {str(f): digests[f] for f in stamps if f in digests},
+        # Allow a separately profiled qsa-prefix replay on the same host.
+        # File identity is not a content digest for un-hashed PLE / MTP files.
+        **({"input_stamps": {str(f): list(s) for f, s in stamps.items()}} if a.arm == "qsa-prefix" else {}),
         "native_sha256": digests[a.native],
         "arm": a.arm, "workload": a.workload, "repeats": a.repeats, "plan": plan,
         "vram": vram, "env": env,
@@ -352,8 +355,8 @@ def run(a):
     return result
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+def argument_parser(description=__doc__):
+    parser = argparse.ArgumentParser(description=description)
     for arg in ("binary", "pack", "native", "ple", "profile", "mtp", "vocab", "ja", "code", "long", "out"):
         parser.add_argument("--" + arg, type=Path, required=True)
     contrast = parser.add_mutually_exclusive_group(required=True)
@@ -367,7 +370,11 @@ def main(argv=None):
     parser.add_argument("--vram-profile", choices=("display", "auto"), default="display")
     parser.add_argument("--workload", choices=("thinking", "generation"), default="thinking")
     parser.add_argument("--dry-run", action="store_true")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv=None):
+    args = argument_parser().parse_args(argv)
     if args.candidate_binary:
         args.arm = "binary"
     try:

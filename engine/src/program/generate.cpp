@@ -112,6 +112,7 @@
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/pcie_share_rule.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/core/verify_roctx.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/core/gated_proposal.hpp"
@@ -24619,7 +24620,28 @@ int main(int argc, char** argv) {
                                   nullptr, gated_proposal ? &generation : nullptr);
         };
         int win_cap = o.spec;   // the widest window the VRAM allows (lowered on an out-of-memory capture, see below)
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        const char* phase_id = std::getenv("STRATA_SWIFT_PHASE_ID");
+        if (phase_id) {
+            if (!native_pack || multi_gpu || !use_mtp || spec_uses_df2 || spec_trace == nullptr ||
+                n_prompt != 32768 || (max_new != 2048 && max_new != 8192) ||
+                std::strlen(phase_id) != 16 || std::strspn(phase_id, "0123456789abcdef") != 16) {
+                std::fprintf(stderr, "strata: invalid Swift phase profiling run\n");
+                return 1;
+            }
+            std::fprintf(stderr, "strata: Swift phases %s pid=%ld (synchronized diagnostic only)\n",
+                         phase_id, (long) getpid());
+        }
+        strata::core::SwiftPhases phases(phase_id);
+        auto drain = [] { return cudaDeviceSynchronize() == cudaSuccess; };
+#endif
         while ((int64_t) produced.size() < max_new) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+            if (phase_id && !phases.begin(produced.size(), drain)) {
+                std::fprintf(stderr, "strata: Swift phase drain or ROCTx unavailable\n");
+                return 1;
+            }
+#endif
             const Clock::time_point t0 = Clock::now();
             bool dfr_lookup = false;
             int dfr_T = 0, dfr_match = 0;
@@ -24760,7 +24782,14 @@ int main(int argc, char** argv) {
             else if (strata::spec::mtp_q_applies(use_mtp, spec_uses_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp) && o.spec_corrupt <= 0)
                 ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
             const auto decode_pool_fn = use_mtp && mtp.prob() ? &drive_pool_multi_invariant : &drive_pool_multi;
-            if (!ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err)) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+            if (phase_id && !phases.window(rounds, produced.size(), T, from_sfx)) return 1;
+#endif
+            const bool verified = ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err);
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+            if (phase_id) phases.verified();
+#endif
+            if (!verified) {
                 // The graph of a window size is captured the first time it is used, and the draft source took VRAM: when the capture runs
                 // out of memory the window gets one row narrower (the widths below it are already captured) instead of the run failing.
                 if (T > 2 && !first_window && !gated_proposal && err.find("out of memory") != std::string::npos) {
@@ -24882,6 +24911,12 @@ int main(int argc, char** argv) {
             if (gated_proposal && !initial_round) source_policy.observe_committed(from_sfx, from_sfx ? T : std::min(S_mtp, room), a, sfx_match);
             if (gated_proposal && !initial_round && timed_round)   // p has advanced: the window was p - a - 1 ..
                 source_policy.defer_cost(std::max<int64_t>(p - a - 2 + T, p + S_mtp), T, round_ms);
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+            if (phase_id && !phases.finish(produced.size(), drain)) {
+                std::fprintf(stderr, "strata: Swift phase completion failed\n");
+                return 1;
+            }
+#endif
             if (spec_trace != nullptr && timed_round) {
                 std::fprintf(spec_trace, "%d %d %d %.3f", T, a, from_sfx ? 1 : 0, round_ms);
                 for (int i = 0; i < o.spec - 1; ++i) std::fprintf(spec_trace, " %.4f", (double) dwin[(size_t) i]);

@@ -86,6 +86,7 @@ controlled environment settings. Use the same binary containing the relevant por
 | T4-2/3 | `swiglu`, `dpp` | fused shared SwiGLU or attention DPP 0→1 |
 | T4-4/5 | `ple-copy`, `swizzle` | generic PLE copy (Q8_0, not compact IQ4_NL; >16,385 prompt IDs) or WMMA swizzle |
 | M01 | `ple-q8-transfer` | Keep the generic copy stream on. Transfer host-expanded FP32 → original Q8_0, then expand each subbatch on the GPU. Needs a ≥4,096-token prefill chunk. |
+| M01 follow-up | `ple-q8-image` | Packed Q8_0 on **both** sides. Compare GPU expansion followed by casts against direct projection images on gfx1101. |
 | T4-6 | `mall-cold` | Compare baseline off against the **changed** cold-wait-only 128-byte path. B needs actual touched CTAs and zero invalid evidence. The earlier unrestricted mode is not retried. |
 | T4-7 | `profile` | `--profile` → `--candidate-profile` with distinct contents; no training in measured runs |
 
@@ -204,6 +205,47 @@ evictions and swap before considering a default.
 rows matched after host expansion. This deliberately hot working set excludes
 hashing, H2D, projection and device execution. It is not SSD, RX 7800 XT or TTFT
 evidence.
+
+### Direct projection images: compare to the packed control
+
+Use the same commands above with `--arm ple-q8-image` and fresh output directories.
+Run `ple_iq4nl_dequant_test` first: on HIP it now compares the real packed GPU
+expansion + cast kernels against the fused images for both key paths, BF16,
+BF16 high/low and saturated FP16. It checks bit patterns, untouched planes and
+the FP16 range maximum and overflow count. A missing GPU (exit 77) is not evidence.
+
+* Both sides set `STRATA_PLE_Q8_TRANSFER=1`. Only B enables
+  `STRATA_PLE_Q8_IMAGE=1` (default off). It needs the same eligible packed path
+  **and** a gfx1101 device. An ineligible device or chunk keeps the old path;
+  a failed enqueue aborts instead of replaying the subbatch.
+* For a BF16 key one projection image feeds both GEMMs. A quantized native key
+  needs a distinct saturated FP16 image. B borrows the start of `qn` for that
+  image; the key GEMM consumes it on the compute stream before postops overwrite
+  `qn`. The optional weight-dequantization side stream only touches its own GEMM
+  scratch. Value and low images keep their old slots. No new arena, graph,
+  transfer stream, event or weight format.
+* The report checks every packed chunk on quality and timed launches. `ple_transfer`
+  records `native`, `f16`, `low`, `expanded` and `fused`. A must actually expand;
+  B must actually fuse. The input shape, projection modes, successful subbatch
+  count and covered token count must agree. The same exact sampled-logit and
+  full greedy-ID checks as the transfer arm apply. Short tails retain FP32.
+
+At 16K **both arms transfer 34 MiB**. B drops one FP32 scratch write and one
+read for BF16 keys (256 MiB), or one write and two reads for native keys
+(384 MiB). Conversion launches per subbatch drop from 2 or 3 to 1. These are
+logical operations, not measured DRAM traffic. Eight lanes share each 34-byte
+block, each requesting its scale. Counting duplicate scale requests gives
+48 rather than 34 MiB of source loads, leaving 242 or 370 MiB fewer requested
+bytes before coalescing, excluding flags and unchanged GEMMs. Extra scale
+conversions, register pressure and diagnostics can offset the benefit.
+
+Hardware-free check: the four Wave32 variants compiled from `kernels.cu` for
+gfx1101 (LLVM 19, HIP 7.1 headers and 6.3 device libraries) used 9–16 VGPR,
+12–17 SGPR and no scratch or spills. The 92 existing text sections matched
+the packed baseline byte for byte in the relocatable device objects. CPU replay
+of the kernel arithmetic checked all 65,536 FP16 scale encodings × 256 signed
+codes for the six projection modes, with range tracking off and on. Neither
+that replay nor the compiled ISA establishes device parity or faster TTFT.
 
 ## T4-7: collect a Swift candidate before measuring
 

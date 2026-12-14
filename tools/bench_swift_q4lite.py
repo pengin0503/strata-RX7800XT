@@ -78,6 +78,8 @@ ARMS = {
     "ple-copy": ("PLE_COPY_STREAM_GENERIC", "0", "1", {"PLE_COMPACT": "0"}),
     "ple-q8-transfer": ("PLE_Q8_TRANSFER", "0", "1", {"PLE_TRANSFER_PROBE": "1", "PLE_BATCH": "1",
                                                       "PLE_COPY_STREAM_GENERIC": "1", "PLE_COMPACT": "0"}),
+    "ple-q8-image": ("PLE_Q8_IMAGE", "0", "1", {"PLE_Q8_TRANSFER": "1", "PLE_TRANSFER_PROBE": "1",
+                                                "PLE_BATCH": "1", "PLE_COPY_STREAM_GENERIC": "1", "PLE_COMPACT": "0"}),
     "swizzle": ("RDNA3_WMMA_SWIZZLE", "0", "1", {}),
     "dense-fusion": ("FUSE_DENSE_PROJ", "0", "1", {}),
     "autosam": ("MTP_AUTOSAM", "0", "1", {"MTP_AUTOSAM_MIN_MATCH": "4"}),
@@ -192,7 +194,7 @@ def lt_launches(text, side):
     return sorted({f"{dtype} {t} {n} {k} {solution}" for _, dtype, t, n, k, solution in found})
 
 
-def ple_transfer(text, side, tokens):
+def ple_transfer(text, side, tokens, *, image=False):
     """Verify the actual layouts submitted to the batched consumer, including short FP32 tails."""
     chunks = []
     offset = 0
@@ -206,12 +208,27 @@ def ple_transfer(text, side, tokens):
         start, count, packed, size, early, wait = map(int, match.groups())
         require(start == offset and 0 < count <= 16384 and offset + count <= tokens,
                 "invalid PLE transfer chunk coverage")
-        require(packed == (side == "B" and count >= 4096) and size == count * (2176 if packed else 8192),
+        require(packed == ((image or side == "B") and count >= 4096) and size == count * (2176 if packed else 8192),
                 "wrong PLE transfer layout or payload")
         chunks.append(dict(offset=start, tokens=count, packed=packed, bytes=size, early=early, host_wait_us=wait))
         offset += count
     require(offset == tokens and any(c["tokens"] >= 4096 for c in chunks),
             "missing or incomplete eligible PLE transfer")
+    if image:
+        packed_chunks = [chunk for chunk in chunks if chunk["packed"]]
+        markers = [line for line in text.splitlines() if "strata PLE image:" in line]
+        require(len(markers) == len(packed_chunks), "missing or extra PLE image dispatch")
+        for chunk, line in zip(packed_chunks, markers, strict=True):
+            marker = re.fullmatch(
+                r"strata PLE image: offset=(\d+) tokens=(\d+) native=([01]) f16=([01]) low=([01]) "
+                r"expanded=(\d+) fused=(\d+)", line)
+            require(marker, "malformed PLE image evidence")
+            start, count, native, f16, low, expanded, fused = map(int, marker.groups())
+            require(start == chunk["offset"] and count == chunk["tokens"] and not (f16 and low),
+                    "inconsistent PLE image layout or coverage")
+            require(0 < expanded + fused <= count and (expanded == 0 if side == "B" else fused == 0),
+                    "wrong PLE image dispatch")
+            chunk.update(native=native, f16=f16, low=low, expanded=expanded, fused=fused)
     return chunks
 
 
@@ -434,7 +451,7 @@ def validate(a, *, hash_cache=None):
     require(a.arm != "kv-cold-q4" or _cold_bytes_per_layer(len(prompt)) > 0,
             "cold KV needs a whole page between the sink and recent window")
     require(a.arm != "ple-copy" or len(prompt) - 1 > 16384, "PLE overlap needs multiple prefill chunks")
-    require(a.arm != "ple-q8-transfer" or len(prompt) - 1 >= 4096, "PLE transfer requires >=4096 prefill tokens")
+    require(a.arm not in {"ple-q8-transfer", "ple-q8-image"} or len(prompt) - 1 >= 4096, "PLE transfer requires >=4096 prefill tokens")
     require(a.decode_bin_tokens == 0 or a.decode_bin_tokens >= 8, "--decode-bin-tokens must be 0 or >= 8")
     require(a.repeats >= 3, "at least three timed pairs required")
     return stamps, prompt, vocab, draft, digests
@@ -597,7 +614,7 @@ def spec_totals(text, count):
     return dict(rounds=rounds, width=width, accepted=accepted, drafts=drafts)
 
 
-def decode_bins(path, text, count, step, decode_ms, *, context_left=None):
+def decode_bins(path, text, count, step, decode_ms, *, context_left=None, windows=None):
     """Single-run native STRATA_SPEC_TRACE, not --serve. Keep each round's full cost
     and emitted burst together, reporting actual 1-based boundaries instead of
     interpolating across them. Token 1 belongs to TTFT and has no trace record.
@@ -627,6 +644,8 @@ def decode_bins(path, text, count, step, decode_ms, *, context_left=None):
             # --max-new but the entire verification window must fit.
             require(context_left is None or emitted - 1 + t <= context_left,
                     "trace window exceeds available context")
+            if windows is not None:
+                windows.append((emitted, t, a, int(sfx)))
             rounds += 1
             accepted += a
             drafts += t - 1
@@ -842,8 +861,13 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
         # Process wall time includes init and shutdown, unlike engine TTFT.
         require(math.isfinite(elapsed) and elapsed > 0, "invalid process elapsed seconds")
         metrics["process_seconds"] = elapsed
-        if a.arm == "ple-q8-transfer":
-            chunks = ple_transfer(diagnostic, side, len(prompt) - 1)
+        if a.arm in {"ple-q8-transfer", "ple-q8-image"}:
+            image = a.arm == "ple-q8-image"
+            chunks = ple_transfer(diagnostic, side, len(prompt) - 1, image=image)
+            if image:
+                plan = [[c["native"], c["f16"], c["low"], c["expanded"] + c["fused"]]
+                        for c in chunks if c["packed"]]
+                require(report.setdefault("ple_image_plan", plan) == plan, "PLE image mode or subbatch count changed")
             shape = [c["tokens"] for c in chunks]
             require(report.setdefault("ple_chunk_tokens", shape) == shape, "PLE transfer chunk sizes changed")
             metrics["ple_transfer"] = chunks
@@ -882,7 +906,7 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
         require(ids == reference, "quality pair output mismatch")
         rows.append(committed(dump, len(prompt) - 1, n, vocab, q_metrics["speculation"]))
     report["quality_runs"] = quality_runs
-    exact = a.arm in {"lt-warm", "ple-q8-transfer"}
+    exact = a.arm in {"lt-warm", "ple-q8-transfer", "ple-q8-image"}
     report["quality_kl"] = [quality_kl(x, y, exact) for x, y in zip(*rows, strict=True)]
     if dump_dir is not None:
         # Reclaim suite tmpfs pages before the measured runs.

@@ -11,6 +11,9 @@
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/quantize_act.hpp"
+#if defined(STRATA_USE_HIP)
+#include "strata/prefill/kernels.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -23,6 +26,52 @@
 
 namespace {
 using namespace strata::kernels;
+
+#if defined(STRATA_USE_HIP)
+// Reference: the existing packed transfer's FP32 expansion, to_f16 and to_bf16 on this GPU.
+bool check_ple_images(const uint8_t* raw, const float* expanded, int64_t n) {
+    using namespace strata::prefill;
+    struct Images {
+        uint16_t* data = nullptr;
+        ~Images() { if (data) cudaFree(data); }
+    } storage;
+    const size_t bytes = 3 * n * sizeof(uint16_t);
+    if (cudaMalloc((void**) &storage.data, bytes) != cudaSuccess) return false;
+    auto* hi = storage.data;
+    std::vector<uint16_t> ref(3 * n), got(3 * n);
+    if (enqueue_ple_q8_image(raw, hi, nullptr, nullptr, n - 1, nullptr) ||
+        enqueue_ple_q8_image(raw, hi + 1, nullptr, nullptr, n, nullptr) ||
+        enqueue_ple_q8_image(raw, hi, hi + 4, nullptr, n, nullptr) ||
+        enqueue_ple_q8_image(reinterpret_cast<const uint8_t*>(hi) + 2, hi, nullptr, nullptr, n, nullptr)) return false;
+    set_f16_range(true);
+    bool ok = true;
+    for (int mode : {0, 1, 2}) for (bool native : {false, true}) {
+        set_act_f16(mode == 2);
+        auto* lo = mode == 1 ? hi + n : nullptr;
+        auto* key = native ? hi + 2 * n : nullptr;
+        float a = 0, b = 0;
+        unsigned long long count_a = 0, count_b = 0;
+        if (!f16_range_read(a, count_a, true) || cudaMemset(hi, 0x5a, bytes) != cudaSuccess) return false;
+        if (native) to_f16(expanded, key, n, nullptr);
+        to_bf16(expanded, hi, n, nullptr, lo);
+        if (cudaMemcpy(ref.data(), hi, bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            !f16_range_read(a, count_a, true) || cudaMemset(hi, 0x5a, bytes) != cudaSuccess ||
+            !enqueue_ple_q8_image(raw, hi, lo, key, n, nullptr) ||
+            cudaMemcpy(got.data(), hi, bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            !f16_range_read(b, count_b, true)) return false;
+        // Include untouched planes, signed zeros and NaN bits. Native + act-FP16 must count both images.
+        if (ref != got || std::memcmp(&a, &b, sizeof a) || count_a != count_b ||
+            ((native || mode == 2) && !count_a)) {
+            std::printf("Q8_0 image mismatch mode=%d native=%d count=%llu/%llu\n", mode, int(native), count_a, count_b);
+            ok = false;
+        }
+    }
+    set_act_f16(false);
+    set_f16_range(false);
+    std::printf("  Q8_0 packed vs fused: six image and range comparisons: %s\n", ok ? "OK" : "FAILED");
+    return ok;
+}
+#endif
 
 int check(const std::vector<uint8_t>& raw, int64_t rows, const char* what, bool q8 = false) {
     float* dout = nullptr;
@@ -44,6 +93,11 @@ int check(const std::vector<uint8_t>& raw, int64_t rows, const char* what, bool 
     if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("CUDA error for %s: %s\n", what, cudaGetErrorString(cudaGetLastError())); return 1; }
     std::vector<float> got((size_t) rows * PLE_HEAD_DIM), want(got.size());
     if (cudaMemcpy(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return 1;
+#if defined(STRATA_USE_HIP)
+    const bool image_ok = !q8 || check_ple_images(draw, dout, rows * PLE_HEAD_DIM);
+#else
+    const bool image_ok = true;
+#endif
     cudaFree(dout);
     cudaFree(draw);
     const auto& fmt = ple_format_info(q8 ? PleFormat::Q8_0 : PleFormat::IQ4_NL);
@@ -59,7 +113,7 @@ int check(const std::vector<uint8_t>& raw, int64_t rows, const char* what, bool 
     }
     std::printf("  %-52s %lld rows: %s\n", what, (long long) rows, diff ? "*** DIFFERS ***" : "bitwise equal");
     if (diff) std::printf("      %lld values differ, first at %lld\n", diff, first);
-    return diff ? 1 : 0;
+    return (diff || !image_ok) ? 1 : 0;
 }
 }  // namespace
 

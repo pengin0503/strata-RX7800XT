@@ -529,10 +529,7 @@ new.replace(src)
         path.write_text(path.read_text().replace('solution=42"', 'solution=42" + os.environ["STRATA_SWIFT_HIPBLASLT_WARM"]'))
         self.assertNotEqual(self.run_bench(*args, "--out", str(path.parent / "mismatch")), 0)
 
-    def test_ple_q8_transfer_requires_real_contrast(self):
-        opts = ["--arm", "ple-q8-transfer"]
-        self.assertIn(opts[-1], bench.ARMS)
-        self.assertNotEqual(self.run_bench(*opts, "--dry-run"), 0)
+    def ple_stub(self):
         p = self.paths
         p["tokens"].write_text("2 " * 4097)
         stub = (p["binary"].read_text().replace("2 + seq", "4096 + seq")
@@ -544,6 +541,37 @@ mode = int(os.environ["STRATA_PLE_Q8_TRANSFER"])
 assert all(os.environ["STRATA_" + k] == "1" for k in ("PLE_TRANSFER_PROBE", "PLE_COPY_STREAM_GENERIC", "PLE_BATCH"))
 print(f"strata PLE transfer: offset=0 tokens=4096 direct_q8=1 batch=1 side=1 packed={mode} bytes={4096*(2176 if mode else 8192)} early=0 host_wait_us=371", file=sys.stderr)
 """
+        return stub
+
+    def test_ple_q8_image_requires_packed_control_and_dispatch(self):
+        opts = ["--arm", "ple-q8-image"]
+        self.assertIn(opts[-1], bench.ARMS)
+        self.assertNotEqual(self.run_bench(*opts, "--dry-run"), 0)
+        p = self.paths
+        stub = self.ple_stub() + """
+assert mode == 1
+fused = int(os.environ["STRATA_PLE_Q8_IMAGE"])
+print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*(1-fused)} fused={3*fused}", file=sys.stderr)
+"""
+        p["binary"].write_text(stub)
+        self.assertEqual(self.run_bench(*opts), 0, self.stderr.getvalue())
+        report = json.loads((p["out"] / "report.json").read_text())
+        for r in report["runs"] + report["quality_runs"]:
+            event = r["ple_transfer"][0]
+            self.assertEqual(event["bytes"], 4096 * 2176)
+            self.assertEqual((event["expanded"], event["fused"]), (3, 0) if r["side"] == "A" else (0, 3))
+        for i, (old, new) in enumerate((("fused = int(", "fused = 0 if 'STRATA_LOGITS_DUMP' not in os.environ else int("),
+                                        ("native=1", "native={1-fused}"), ("3*fused", "4*fused"),
+                                        ("2, 0, 1, 0", "2, -0.0 if os.environ['STRATA_PLE_Q8_IMAGE']=='1' else 0, 1, 0"))):
+            p["binary"].write_text(stub.replace(old, new))
+            self.assertNotEqual(self.run_bench(*opts, "--out", str(p["out"].parent / f"bad-image-{i}")), 0)
+
+    def test_ple_q8_transfer_requires_real_contrast(self):
+        opts = ["--arm", "ple-q8-transfer"]
+        self.assertIn(opts[-1], bench.ARMS)
+        self.assertNotEqual(self.run_bench(*opts, "--dry-run"), 0)
+        p = self.paths
+        stub = self.ple_stub()
         p["binary"].write_text(stub)
         self.assertEqual(self.run_bench(*opts), 0, self.stderr.getvalue())
         report = json.loads((p["out"] / "report.json").read_text())
@@ -561,6 +589,13 @@ print(f"strata PLE transfer: offset=0 tokens=4096 direct_q8=1 batch=1 side=1 pac
         tail = "strata PLE transfer: offset=16384 tokens=4095 direct_q8=1 batch=1 side=1 packed=0 bytes=33546240 early=0 host_wait_us=21"
         good = chunk + "\n" + tail
         self.assertEqual([r["packed"] for r in bench.ple_transfer(good, "B", 20479)], [1, 0])
+        image = "\nstrata PLE image: offset=0 tokens=16384 native=0 f16=0 low=1 expanded=0 fused=7"
+        self.assertEqual(bench.ple_transfer(good + image, "B", 20479, image=True)[0]["fused"], 7)
+        for bad in ("", image * 2, image.replace("offset=0", "offset=4"), image.replace("16384", "16383"),
+                    image.replace("f16=0", "f16=1"), image.replace("fused=7", "fused=0"),
+                    image.replace("expanded=0", "expanded=1"), image.replace("fused=7", "fused=16385")):
+            with self.subTest(marker=bad), self.assertRaisesRegex(ValueError, "PLE image"):
+                bench.ple_transfer(good + bad, "B", 20479, image=True)
         for bad in ("", chunk, tail, good + "\n" + tail, good + "\nstrata PLE transfer: invalid",
                     good.replace("side=1", "side=0"), good.replace("direct_q8=1", "direct_q8=0"),
                     good.replace("batch=1", "batch=0"), good.replace("offset=16384", "offset=16383"),
@@ -612,7 +647,7 @@ print(f"strata PLE transfer: offset=0 tokens=4096 direct_q8=1 batch=1 side=1 pac
                 opts.extend(["--compute-card", "card2"])
             if arm == "nibble-layer":
                 opts.extend(["--nibble-layer", "4"])
-            if arm in ("ple-copy", "ple-q8-transfer"):
+            if arm in ("ple-copy", "ple-q8-transfer", "ple-q8-image"):
                 self.paths["tokens"].write_text("2 " * 16386)
             if arm in bench.STREAMED_KV_ARMS:
                 self.paths["tokens"].write_text("2 " * 16386)

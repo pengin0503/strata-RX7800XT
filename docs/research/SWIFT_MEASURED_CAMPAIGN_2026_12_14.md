@@ -83,3 +83,71 @@ uncovered time is NOT proven host stall or GPU idle (copies and untraced work
 may occur). This is a coverage diagnostic, not a full dependency critical path
 or hardware utilization metric. Actual ROCm 10.2 trace ingestion remains to be
 verified on the target machine. Four synthetic timeline unit tests are included.
+
+## Phase 2: serial experiment queue
+
+The Linux-only stdlib queue reuses the A/B runner, with no arbitrary shell
+commands or runtime configuration writes. Create a manifest (paths relative
+to the manifest, or absolute):
+
+```json
+{
+  "assets": {
+    "binary": "/data/build/strata",
+    "pack": "/data/Swift/pack-trunk40",
+    "native": "/data/Swift/trunk40.gguf",
+    "ple": "/data/Qwen4-35B-A3B-PLE-Q8_0.gguf",
+    "profile": "/data/Swift/expert-profile.bin",
+    "mtp": "/data/Swift/mtp-rt-q4",
+    "vocab": "/data/Swift/draft_vocab_ja_code_95k.bin"
+  },
+  "prompts": {"ja": "ja.ids", "code": "code.ids", "needle": "needle.ids"},
+  "arms": ["guard", "dense-fusion"],
+  "max_context": 32768,
+  "repeats": 3,
+  "vram_profile": "display"
+}
+```
+
+```sh
+python3 tools/swift_experiment_queue.py --root results/queue plan --manifest campaign.json --machine gfx1101-rocm10.2-stock-display
+python3 tools/swift_experiment_queue.py --root results/queue run --manifest campaign.json --machine gfx1101-rocm10.2-stock-display --max-arms 2
+```
+
+Use the same queue root for all invocations on this GPU and never run other
+GPU benchmarks concurrently. The machine label is operator-supplied and
+must stay stable for identical hardware/driver/power settings. The queue
+preflights all three cases using the native runner, verifies each measured
+report against its preflight, and stops a new attempt at the first failed
+quality/swap/timing check. It uses an exclusive root lock and atomically
+written state. A completed, blocked or interrupted key is never rerun
+automatically. The key includes runner hash, binary hash, asset metadata,
+prompt file digests, commands, env and the machine label; path or revision
+changes can create a new key, so this is exact experiment deduplication,
+not semantic identification of all historical failed hypotheses. Historical
+Markdown rejections still need operator review before listing an arm.
+Interrupted processes with an unresolved running state block new runs;
+after verifying that the engine really stopped, explicitly use
+`ack-interrupted --key KEY --engine-stopped` with the same root.
+An interrupt handled by the queue kills its child process group; a hard
+kill or machine crash may leave an unresolved run.
+
+A measured attempt remains pending-needle. Decode and inspect the outputs
+of both arms using the existing independent needle procedure. Save an
+evidence JSON file (replace the digest with the actual SHA-256 from the
+attempt's state.json, and the counts with actual observations):
+
+```json
+{"report_sha256":"REPLACE_WITH_NEEDLE_REPORT_SHA256","A":3,"B":3,"total":3}
+```
+
+```sh
+python3 tools/swift_experiment_queue.py --root results/queue finalize --key KEY --needle-evidence evidence.json
+```
+
+The original reports are not rewritten; their hashes must match the
+recorded files. Both arms must pass 3/3, and the counts are operator
+assertions, not independent automated grading. Candidate does not promote
+settings. Failed or incomplete evidence is not counted as a win. A
+single-contrast allowlist excludes privileged power changes, special files
+and streamed-KV arms. No changes to model defaults or kernel code.

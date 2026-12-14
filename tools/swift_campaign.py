@@ -31,7 +31,7 @@ def digest_ok(digest):
             all(c in '0123456789abcdef' for c in digest))
 
 
-def inspect(report, case):
+def inspect(report, case, *, require_needle=True):
     require(report['status'] == 'measured; not a promotion gate', 'incomplete report')
     repeats = report['repeats']
     require(type(repeats) is int and repeats >= 3, 'need at least three pairs')
@@ -50,7 +50,7 @@ def inspect(report, case):
     require(gates['zero_ssd']['pass'] is True and
             number(gates['zero_ssd']['max_swap_used_kib']) == 0, 'swap gate failed')
     needle = gates['needle']
-    require(case != 'needle' or (needle['pass'] is True and needle['passed'] == needle['total'] == 3),
+    require(not require_needle or case != 'needle' or (needle['pass'] is True and needle['passed'] == needle['total'] == 3),
             'independent needle 3/3 not supplied')
     require(needle['pass'] is not False, 'needle failed')
     runs, quality = report['runs'], report['quality_runs']

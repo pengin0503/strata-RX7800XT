@@ -1,4 +1,4 @@
-# Next Action — RX 7800 XT (`gfx1101`) Dual-OS Authoritative Runbook
+# Next Action — RX 7800 XT (`gfx1101`) Linux Authoritative Runbook
 
 **Last Updated**: `2026-12-13`
 **Target Hardware**: AMD Radeon RX 7800 XT (`gfx1101`, 16 GiB VRAM) + AMD Ryzen 7 9700X (with iGPU) on **ASUS TUF GAMING B650-PLUS WIFI**
@@ -11,7 +11,7 @@
 
 ## Shared runtime candidates — 2026-12-14 (target GPU UNMEASURED)
 
-Owner priority: reusable model/quantization-independent improvements. Continue common runtime profiling and implementation instead of adding more Swift-only switches. The current Swift assets remain a convenient within-model baseline.
+Owner priority: Linux RX 7800 XT (gfx1101) first; reusable model/quantization-independent improvements. Windows support is retired; preserve prior Windows results as historical evidence only. Continue common runtime profiling and implementation instead of adding more Swift-only switches. The current Swift assets remain a convenient within-model baseline.
 
 - Experiment branch `chatgpt/universal-runtime-hotpaths-20261214` based on `2f8db4d6`: dispatch full-shape hash and optional thread-local counter cache (`30266df5`), bounded H2D staging growth (`ce9c81b6`). Both are actual common runtime code changes, not a new model format.
 - Dispatch: compare original binary with candidate hash fix, with dispatch stats enabled in both; separately compare candidate with `STRATA_DISPATCH_FAST_COUNT=0/1`. The cache is default OFF: single-thread synthetic measurements did not favor it. Include `STRATA_DISPATCH_STATS=0` as a diagnostic arm, not as an equivalent telemetry baseline.

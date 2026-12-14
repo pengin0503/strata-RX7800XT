@@ -13,7 +13,7 @@
 - Work autonomously within scope: profile, implement, build, measure, analyze and iterate without routine confirmation. Reversible breaking code changes within the optimization mission need no approval. Escalate irreversible data loss, hardware safety risks or changes outside the mission.
 - Minimize owner burden. Track priorities in NEXT_ACTION and evidence in the ledger. Reuse tooling; expand only with demonstrated benefit.
 - Rules apply to all agents; slash commands are optional.
-- Windows is a historical comparison/fallback environment, not a coequal optimization target.
+- Windows support is retired. Linux gfx1101 is the sole development and validation target; keep historical evidence, not Windows compatibility.
 
 ## Target Hardware (Stock-Clocked)
 
@@ -31,7 +31,7 @@
 
 Remote agents must not claim hardware measurements; use CI/static tests and leave reproducible hardware validation commands. Skip completed setup checks. Historical helper output cannot override this guide.
 
-## Dual-OS Operating Summary (Strictly Separated)
+## Dual-OS Operating Summary (Linux active; Windows historical)
 
 Never merge or cross-apply numeric caps between OSes. See `.agents/rules/dual-os-invariants.md`.
 
@@ -40,7 +40,7 @@ Never merge or cross-apply numeric caps between OSes. See `.agents/rules/dual-os
   - **VRAM cap**: `15872 MiB` (`15.50 GiB`) headless (preferred) / `15360 MiB` (`15.00 GiB`) display fallback.
   - `STRATA_HIP_GRAPH`: opt-in A/B testable (`0` vs `1`).
   - Host memory: `vm.swappiness=0`, Swap=`0`, 2 MiB HugePages / `mlock` (`tools/SETUP-LINUX-ZERO-SSD-SYSCTL.sh`); Windows `K:\Models` RO-mounted at `/mnt/win-k-models`.
-- **Windows 11 + TheRock ROCm 10.2** (`K:\Strata\.rocm-win`):
+- **Historical only — Windows 11 + TheRock ROCm 10.2** (`K:\Strata\.rocm-win`):
   - WDDM cap: `STRATA_HIP_SAFE_CAP_MIB=14848` (`14.50 GiB`), `STRATA_HIP_GRAPH=0`, `GPU_MAX_HW_QUEUES` UNSET, `HSA_OVERRIDE_GFX_VERSION` UNSET, graceful exit only.
 
 ## Shared Hard Invariants
@@ -50,8 +50,8 @@ Never merge or cross-apply numeric caps between OSes. See `.agents/rules/dual-os
 - **Adoption gates**: Experimental branches may enable or replace implementations directly. Adopt only after reproducible target-hardware gains, KLD (`<= 0.006`), Needle `3/3`, stability and no unintended spill. Remove superseded implementations when validated; retain Git rollback.
 - **Protected evidence**: Never delete `docs/bench-results/`, `docs/history/`, `docs/research/`, or `PROGRESS.md`.
 
-## Rules, Skills (15) & Helper Tools
+## Rules, Skills (13) & Helper Tools
 
 - **Rules**: `.agents/rules/dual-os-invariants.md` (`always_on`), `.agents/rules/gfx1101-kernels.md` (`glob: engine/**`)
-- **Skills (15)**: `/session-resume`, `/linux-igpu-headless`, `/linux-day1-pipeline`, `/linux-build`, `/linux-bench`, `/linux-profile`, `/linux-bottleneck-hunt`, `/linux-power-cost`, `/linux-longctx`, `/zero-config-autotune`, `/dead-end-audit`, `/log-result`, `/win11-build`, `/win11-bench`, `/rx7800xt-real-hw-autofix`
+- **Skills (15)**: `/session-resume`, `/linux-igpu-headless`, `/linux-day1-pipeline`, `/linux-build`, `/linux-bench`, `/linux-profile`, `/linux-bottleneck-hunt`, `/linux-power-cost`, `/linux-longctx`, `/zero-config-autotune`, `/dead-end-audit`, `/log-result`, `/rx7800xt-real-hw-autofix`
 - **Helpers**: See skills and `docs/NEXT_ACTION.md`.

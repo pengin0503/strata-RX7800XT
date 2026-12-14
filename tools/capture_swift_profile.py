@@ -30,27 +30,7 @@ _SERVE_RESIDENT_RE = re.compile(r"strata serve: resident RAM: .*?, (\d+) blob re
 _SERVE_READS_RE = re.compile(r"strata serve: expert tiers: GPU .*? files (\d+) blobs")
 
 
-def ranking(path, *, learned=False):
-    """Check the STRP v1 pairs and inverse table written by write_expert_profile."""
-    require(path.is_file() and not path.is_symlink() and 24 <= path.stat().st_size <= 24 + 8 * N,
-            f"missing or invalid profile: {path}")
-    data = path.read_bytes()
-    magic, version, layers, experts, slots, count = struct.unpack_from("<4s5I", data)
-    require((magic, version, layers, experts) == (b"STRP", 1, 40, 256) and 0 < count <= slots <= N,
-            "expected a Swift STRP v1 profile (40 layers x 256 experts)")
-    require(not learned or count == N, "incomplete learned ranking")
-    end = 24 + count * 4
-    require(len(data) == end + N * 4 or (not learned and len(data) == end), "invalid STRP length")
-    inverse = [-1] * N
-    pairs = list(struct.iter_unpack("<HH", data[24:end]))
-    for rank, (layer, expert) in enumerate(pairs):
-        require(layer < 40 and expert < 256, "out-of-range STRP pair")
-        i = layer * 256 + expert
-        require(inverse[i] == -1, "duplicate STRP pair")
-        inverse[i] = rank
-    if len(data) > end:
-        require(data[end:] == struct.pack(f"<{N}i", *inverse), "invalid STRP inverse table")
-    return pairs
+ranking = bench.ranking
 
 
 async def protocol(proc, prompts, vocab):
@@ -139,8 +119,7 @@ async def serve(cmd, env, prompts, vocab, log):
 def run(a):
     training = [("ja", p) for p in a.train_ja] + [("code", p) for p in a.train_code]
     inputs = training + [("holdout", p) for p in a.holdout]
-    files, vocab, draft = bench.validate_assets(a, [p for _, p in inputs])
-    stamps = {f: (f.stat().st_size, f.stat().st_mtime_ns) for f in files}
+    stamps, vocab, draft, digests = bench.validate_assets(a, [p for _, p in inputs])
     prior = ranking(a.profile)
     identities, prompts = {}, []
     for kind, path in inputs:
@@ -171,6 +150,7 @@ def run(a):
               "profile": "Linux-ROCm10.2-headless" if headless else "Linux-ROCm10.2-display",
               "vram": vram, "env": env,
               "inputs_by_id_sha256": identities, "baseline_sha256": bench.sha(a.profile),
+              "pack_sha256": {str(k): v for k, v in digests.items()},
               "draft_tokens": draft, "comparisons": comparisons}
     report["command"] = cmd + ["--expert-profile-save", "<private-temporary-path>"]
     if a.dry_run:
@@ -191,7 +171,8 @@ def run(a):
                                            env, prompts, vocab, log))
         after = bench.swap()
         swap_used_after = bench.swap_used_kib()
-        require(before == after, f"swap changed: {before} -> {after}")
+        require(before[:2] == after[:2], f"swap changed: {before[:2]} -> {after[:2]}")
+        require(after[2] >= before[2], "system major-fault counter reset")
         require(swap_used_after <= swap_used_before,
                 f"SwapUsed grew: {swap_used_before} KiB -> {swap_used_after} KiB")
         diagnostic = log.read_text(errors="replace")
@@ -203,16 +184,19 @@ def run(a):
         reads = _SERVE_READS_RE.findall(diagnostic)
         require(len(reads) == len(prompts) and not any(map(int, reads)), "missing or nonzero expert reads")
         for f, stamp in stamps.items():
-            require((f.stat().st_size, f.stat().st_mtime_ns) == stamp, f"input changed: {f}")
+            require(bench.input_stamp(f) == stamp, f"input changed: {f}")
         candidate = ranking(scratch, learned=True)
         changes = sum(x != y for x, y in zip(prior, candidate))
         require(changes > 0, "unchanged routing ranks")
         report.update(info=info, requests=requests, changed_prior_ranks=changes,
-                      candidate_sha256=bench.sha(scratch), swap_before=before, swap_after=after,
+                      candidate_sha256=bench.sha(scratch), swap_before=before[:2], swap_after=after[:2],
+                      pgmajfault_delta=after[2] - before[2],
+                      zero_ssd_scope="Serve DONE and resident/decode counters plus system swap; not scoped prefill "
+                                     "or physical I/O evidence. System pgmajfault is diagnostic only.",
                       swap_used_kib_before=swap_used_before, swap_used_kib_after=swap_used_after,
-                      zero_ssd_pass=(before == after and swap_used_before == swap_used_after == 0))
+                      zero_ssd_pass=(before[:2] == after[:2] and swap_used_before == swap_used_after == 0))
         with (a.out / "capture.json").open("x") as stream:
-            json.dump(report, stream, indent=2)
+            json.dump(report, stream, indent=2, allow_nan=False)
         os.link(scratch, dest)  # atomic publication, refuses any pre-existing target
     print(f"Swift candidate only: {dest}. Run held-out comparisons separately:")
     for argv in comparisons:

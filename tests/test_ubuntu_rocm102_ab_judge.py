@@ -17,6 +17,27 @@ import ubuntu_rocm102_ab_judge as judge  # noqa: E402
 
 
 class TestUbuntuRocm102AbJudge(unittest.TestCase):
+    def test_adoption_requires_matched_work_and_no_hidden_slowdown(self):
+        base = dict(case="baseline", decode_tok_s=100, prefill_tok_s=2000, decode_ms_per_token=10,
+                    peak_ram_mib=12000, peak_vram_mib=14500, stable=True, delta_kld=0, needle_pass="3/3",
+                    pswpin_delta=0, pswpout_delta=0, pgmajfault_delta=0, model="same", ids_file="ja",
+                    flags={}, prefill_tokens=256, decode_steps=256)
+        for case in ("candidate", "kernarg_scratch"):
+            cand = dict(base, case=case, decode_tok_s=104, decode_ms_per_token=1000 / 104)
+            def verdict(**change):
+                return judge.judge_records([base, dict(cand, **change)])[-1].verdict
+            self.assertEqual(verdict(), "ADOPT")
+            for change in (dict(decode_steps=3), dict(model="other"), dict(prefill_tokens=255),
+                           dict(ids_file="code"), dict(flags={"chunk": 123}), dict(decode_ms_per_token=20)):
+                with self.subTest(case=case, change=change):
+                    self.assertEqual(verdict(**change), "UNMEASURED")
+            self.assertNotEqual(verdict(decode_tok_s=50, decode_ms_per_token=20, prefill_tok_s=2040), "ADOPT")
+            self.assertNotEqual(verdict(prefill_tok_s=1000), "ADOPT")
+            self.assertNotEqual(verdict(decode_tok_s=100.996, decode_ms_per_token=1000 / 100.996), "ADOPT")
+            for key in ("model", "ids_file", "flags", "prefill_tokens", "decode_steps"):
+                stripped = [{k: v for k, v in r.items() if k != key} for r in (base, cand)]
+                self.assertEqual(judge.judge_records(stripped)[1].verdict, "UNMEASURED", key)
+
     def test_adopts_speedup_and_rejects_0ssd_kld_needle_and_power_regressions(self) -> None:
         records = [
             {
@@ -88,7 +109,9 @@ class TestUbuntuRocm102AbJudge(unittest.TestCase):
         ]
 
         for rec in records:
-            rec.update(stable=True, peak_ram_mib=12000, peak_vram_mib=14500, decode_ms_per_token=10)
+            rec.update(stable=True, peak_ram_mib=12000, peak_vram_mib=14500,
+                       decode_ms_per_token=1000 / rec["decode_tok_s"], model="same", ids_file="ja",
+                       flags={}, prefill_tokens=256, decode_steps=256)
         res = {j.case: j for j in judge.judge_records(records)}
         self.assertEqual(res["baseline"].verdict, "BASELINE")
         self.assertEqual(res["kernarg_scratch"].verdict, "ADOPT")
@@ -139,10 +162,12 @@ class TestUbuntuRocm102AbJudge(unittest.TestCase):
     def test_missing_evidence_either_order_never_adopts(self) -> None:
         base = dict(case="baseline", decode_tok_s=40, prefill_tok_s=600, decode_ms_per_token=25,
                     peak_ram_mib=8192, peak_vram_mib=14200, stable=True, delta_kld=0, needle_pass="3/3",
-                    pswpin_delta=0, pswpout_delta=0, pgmajfault_delta=0)
-        cand = dict(base, case="candidate", decode_tok_s=45)
+                    pswpin_delta=0, pswpout_delta=0, pgmajfault_delta=0, model="same", ids_file="ja",
+                    flags={}, prefill_tokens=256, decode_steps=256)
+        cand = dict(base, case="candidate", decode_tok_s=45, decode_ms_per_token=1000 / 45)
         self.assertEqual(judge.judge_records([cand, base])[0].verdict, "ADOPT")
-        for change in (dict(delta_kld=float("nan")), dict(needle_pass=None), dict(pswpout_delta=False),
+        for change in (dict(delta_kld=float("nan")), dict(delta_kld=-1), dict(cumulative_delta_kld=-1),
+                       dict(needle_pass=None), dict(pswpout_delta=False),
                        dict(pgmajfault_delta=0.1), dict(peak_ram_mib=0), dict(stable=None),
                        dict(prefill_tok_s=float("inf")), dict(zero_ssd_ok="unknown")):
             for pair in ([dict(cand, **change), base], [cand, dict(base, **change)]):

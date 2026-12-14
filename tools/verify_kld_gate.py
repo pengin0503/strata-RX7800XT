@@ -16,6 +16,9 @@ Supported binary float32 dump formats (auto-detected by default):
        followed by n_rows * n_vocab little-endian float32 values.
   2. Raw headerless float32 format (e.g. STRATA_DUMP_FIRST_LOGITS `.logits` / `.f32`):
        n_rows * n_vocab little-endian float32 values (1 row if --vocab-size omitted).
+Do not pass speculative STRATA_LOGITS_DUMP records here. Their rejected rows
+require native round counters; use bench_swift_q4lite.py for that comparison.
+With a baseline directory each candidate arm must cover every baseline case.
 
 Examples:
   python3 tools/verify_kld_gate.py --self-test
@@ -125,7 +128,15 @@ def load_logit_dump(
     if not path.is_file():
         raise FileNotFoundError(f"Logit dump not found: {path}")
 
-    raw = path.read_bytes()
+    # LOGS headers and positions are 4-byte aligned, but not logits. In
+    # particular, the magic word interpreted as FP32 can dominate *both*
+    # softmaxes and turn completely different predictions into GOLD. Refuse
+    # this unsupported format even with --format raw, before loading the file.
+    with path.open("rb") as stream:
+        if stream.read(4) == b"LOGS":
+            raise ValueError(f"{path}: speculative LOGS needs the Swift A/B committed-row verifier")
+        stream.seek(0)
+        raw = stream.read()
     nbytes = len(raw)
     if nbytes == 0:
         raise ValueError(f"Logit dump is empty: {path}")
@@ -153,6 +164,8 @@ def load_logit_dump(
     hdr = _try_headered() if fmt in ("headered", "auto") else None
     if hdr is not None:
         n_vocab, n_rows = hdr
+        if vocab_size is not None and n_vocab != vocab_size:
+            raise ValueError(f"{path}: header vocabulary {n_vocab} != --vocab-size {vocab_size}")
         detected_fmt = "headered"
         payload = memoryview(raw)[8:]
     elif fmt == "headered":
@@ -454,13 +467,15 @@ def _match_candidate_to_baseline(
     cand_file: Path,
     base_by_name: Dict[str, Path],
     base_by_stem: Dict[str, Path],
-    base_by_prefix: Dict[str, Path],
+    base_by_prefix: Dict[str, List[Path]],
 ) -> Optional[Path]:
-    return (
-        base_by_name.get(cand_file.name)
-        or base_by_stem.get(cand_file.stem)
-        or base_by_prefix.get(_case_stem_without_run(cand_file.stem))
-    )
+    exact = base_by_name.get(cand_file.name) or base_by_stem.get(cand_file.stem)
+    if exact is not None:
+        return exact
+    matches = base_by_prefix.get(_case_stem_without_run(cand_file.stem), [])
+    if len(matches) > 1:
+        raise ValueError(f"Ambiguous baseline repeat for {cand_file.name}")
+    return matches[0] if matches else None
 
 
 def parse_candidate_spec(spec: str) -> Tuple[str, Path]:
@@ -498,7 +513,7 @@ def evaluate_arms(
     single_base: Optional[LogitDump] = None
     base_by_name: Dict[str, Path] = {}
     base_by_stem: Dict[str, Path] = {}
-    base_by_prefix: Dict[str, Path] = {}
+    base_by_prefix: Dict[str, List[Path]] = {}
 
     if baseline.is_file():
         single_base = _get_base(baseline)
@@ -507,9 +522,11 @@ def evaluate_arms(
         if not base_files:
             raise ValueError(f"No logit dump files found in baseline directory: {baseline}")
         for p in base_files:
+            if p.stem in base_by_stem:
+                raise ValueError(f"Ambiguous baseline case: {p.stem}")
             base_by_name[p.name] = p
             base_by_stem[p.stem] = p
-            base_by_prefix.setdefault(_case_stem_without_run(p.stem), p)
+            base_by_prefix.setdefault(_case_stem_without_run(p.stem), []).append(p)
 
     for arm_name, cand_path in candidate_specs:
         cand_files = _list_logit_files(cand_path) if cand_path.is_dir() else [cand_path]
@@ -517,6 +534,7 @@ def evaluate_arms(
             raise ValueError(f"No logit dump files found for arm '{arm_name}': {cand_path}")
 
         cases: List[CaseResult] = []
+        remaining = set(base_by_name)
         for cf in cand_files:
             if single_base is not None:
                 base_dump = single_base
@@ -527,6 +545,7 @@ def evaluate_arms(
                         f"No matching baseline file in {baseline} for candidate {cf.name}"
                     )
                 base_dump = _get_base(bf)
+                remaining.discard(bf.name)
 
             cases.append(
                 compare_dumps(
@@ -538,6 +557,8 @@ def evaluate_arms(
                     silver_max=silver_max,
                 )
             )
+        if remaining:
+            raise ValueError(f"Arm {arm_name!r} missing baseline cases: {', '.join(sorted(remaining))}")
         arm_results.append(_aggregate_arm(arm_name, cases))
 
     return arm_results
@@ -578,7 +599,9 @@ def build_report(
         counts[a.grade] = counts.get(a.grade, 0) + 1
         total_cases += len(a.cases)
 
-    overall = worst_grade([a.grade for a in arms]) if arms else GRADE_GOLD
+    if not total_cases:
+        raise ValueError("Cannot grade a KLD report without cases")
+    overall = worst_grade([a.grade for a in arms])
     return {
         "schema_version": SCHEMA_VERSION,
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),

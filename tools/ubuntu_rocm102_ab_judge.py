@@ -10,6 +10,8 @@ matching benchmark JSONL) against RX 7800 XT hard invariants:
 Exit 3 means evidence is incomplete; timing-only runs cannot authorize adoption.
 Both arms require measured peak_ram_mib, peak_vram_mib, decode_ms_per_token,
 stable (boolean), delta_kld, needle_pass and all three integer VM deltas.
+All cases need matching model, prompt, flags and prefill/decode counts;
+neither phase may regress to obtain ADOPT through a gain in the other.
 """
 
 from __future__ import annotations
@@ -77,6 +79,16 @@ def parse_mix_metrics(log: str) -> dict[str, Any]:
 
 def _missing_evidence(rec: dict[str, Any]) -> list[str]:
     missing = []
+    for key in ("case", "model"):
+        if not isinstance(rec.get(key), str) or not rec[key].strip():
+            missing.append(key)
+    if not any(isinstance(rec.get(k), str) and rec[k].strip() for k in ("ids_file", "ids_inline")):
+        missing.append("prompt")
+    if not isinstance(rec.get("flags"), dict):
+        missing.append("flags")
+    for key in ("decode_steps", "prefill_tokens"):
+        if type(rec.get(key)) is not int or rec[key] <= 0:
+            missing.append(key)
     for key in ("decode_tok_s", "prefill_tok_s", "decode_ms_per_token", "peak_ram_mib", "peak_vram_mib"):
         if (_safe_float(rec.get(key)) or 0) <= 0:
             missing.append(key)
@@ -87,10 +99,17 @@ def _missing_evidence(rec: dict[str, Any]) -> list[str]:
         missing.append("zero_ssd_ok")
     if not isinstance(rec.get("stable"), bool):
         missing.append("stable")
-    if _safe_float(rec.get("delta_kld")) is None:
-        missing.append("delta_kld")
-    if "cumulative_delta_kld" in rec and _safe_float(rec["cumulative_delta_kld"]) is None:
-        missing.append("cumulative_delta_kld")
+    for key in ("delta_kld", "cumulative_delta_kld"):
+        if key == "delta_kld" or key in rec:
+            value = _safe_float(rec.get(key))
+            if value is None or value < 0:
+                missing.append(key)
+    # mix_main prints both values rounded to two decimal places. Their
+    # rounding intervals must contain a pair whose product is 1000.
+    ms = _safe_float(rec.get("decode_ms_per_token"))
+    rate = _safe_float(rec.get("decode_tok_s"))
+    if ms and rate and not (ms - 0.005) * (rate - 0.005) <= 1000 <= (ms + 0.005) * (rate + 0.005):
+        missing.append("consistent decode rate")
     if not rec.get("needle_pass"):
         missing.append("needle_pass")
     return missing
@@ -107,7 +126,7 @@ def _total_gpu_power(rec: dict[str, Any]) -> float | None:
 def _pct_delta(cur: float | None, base: float | None) -> float | None:
     if cur is None or base is None or not math.isfinite(cur) or not math.isfinite(base) or base <= 0.0:
         return None
-    return round(100.0 * (cur - base) / base, 2)
+    return (cur - base) / base * 100.0
 
 
 def judge_records(
@@ -116,8 +135,9 @@ def judge_records(
     min_adopt_gain_pct: float = 1.0,
     max_tok_j_drop_pct: float = 5.0,
 ) -> list[AbCaseJudgment]:
-    if not math.isfinite(min_adopt_gain_pct) or not math.isfinite(max_tok_j_drop_pct):
-        raise ValueError("min_adopt_gain_pct and max_tok_j_drop_pct must be finite.")
+    if not (math.isfinite(min_adopt_gain_pct) and min_adopt_gain_pct > 0
+            and math.isfinite(max_tok_j_drop_pct) and max_tok_j_drop_pct >= 0):
+        raise ValueError("Require finite positive gain and finite nonnegative tok/J tolerance.")
     if not records:
         return []
 
@@ -183,8 +203,9 @@ def judge_records(
         pre_gain = _pct_delta(pre, base_pre)
         tpj_delta = _pct_delta(tpj, base_tpj)
 
-        if name == "candidate" and any(
-            rec.get(key) != base_rec.get(key) for key in ("model", "ids_file", "prefill_tokens", "flags")
+        if name != "baseline" and any(
+            rec.get(key) != base_rec.get(key)
+            for key in ("model", "ids_file", "ids_inline", "prefill_tokens", "decode_steps", "flags")
         ):
             missing.append("matched build inputs")
         if name == "interrupt_off" and tpj_delta is None:
@@ -211,6 +232,9 @@ def judge_records(
                 reasons.append(
                     f"POWER_REGRESSION (tok/J {tpj_delta:+.2f}%, gain {best_gain if best_gain is not None else 0.0:+.2f}%)"
                 )
+            elif dec_gain < 0 or pre_gain < 0:
+                verdict = "HOLD"
+                reasons.append(f"phase regression (decode {dec_gain:+.2f}%, prefill {pre_gain:+.2f}%)")
             elif best_gain is not None and best_gain >= min_adopt_gain_pct:
                 verdict = "ADOPT"
                 reasons.append(f"speedup +{best_gain:.2f}% with 0-SSD & quality intact")
@@ -230,7 +254,7 @@ def judge_records(
                 prefill_gain_pct=pre_gain,
                 tok_per_joule_delta_pct=tpj_delta,
                 zero_ssd_ok=zero_ssd_ok,
-                quality_ok=quality_ok and delta_kld is not None and needle == "3/3" and "cumulative_delta_kld" not in missing,
+                quality_ok=quality_ok and needle == "3/3" and "delta_kld" not in missing and "cumulative_delta_kld" not in missing,
                 reasons=reasons,
             )
         )

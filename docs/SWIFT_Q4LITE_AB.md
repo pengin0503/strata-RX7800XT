@@ -10,7 +10,7 @@ made to historical benchmarks, model files, the server or launch defaults.
 
 Use the **Swift-Qwen4-35B-A3B-Uncensored-Heretic-GSQ-RCO-IQ3_XXS** split trunk GGUF,
 not a mix-s model, not an unsplit 41-layer source and not a raw PLE shard as the target.
-Pass the matching standalone `terminal/tools/iq_pack.py --compat-bf16` output, including
+Pass the matching standalone `terminal/tools/iq_pack.py --experts-bin --compat-bf16` output, including
 the original `conversions.json`, `native_experts.txt` and `experts.bin.src.json`. The native
 path must contain “Swift”. A generic trunk basename inside a Swift folder works.
 The PLE is the existing separate `Qwen4-35B-A3B-PLE-Q8_0.gguf`. The MTP is the
@@ -48,9 +48,15 @@ default `display` never probes. The cap is not a guarantee against memory pressu
 
 The prompt is comma- or whitespace-separated integer IDs from the **Swift tokenizer**.
 Supply a fresh output directory for each case; logs include prompt/output IDs. Dry-run
-reads metadata and prints the plan, never executes the binary. It checks GGUF tensor
-types and the pack's source names, sizes and index hash, not the full origin or contents
-of multi-GiB weights. Retain upstream checksums and the build revision with your results.
+checks the assets and prints the plan without executing the binary. Both dry and live
+runs require the current schema-2 expert sidecar. To upgrade, rerun the pack command
+above with the original split trunk and output paths. Preflight reads the **entire**
+trunk, dense and expert binaries plus both indexes once per invocation to compare
+SHA-256 against the packer's sidecars. This can read tens of GiB and affect the OS
+page cache; hashing is outside timed pairs and is not a cold-start benchmark.
+Subsequent launches check file identity, size and timestamps, not a fresh hash.
+The separate PLE check covers the 128-wide Q8_0 geometry and payload extent; it
+does not hash the full table. Retain upstream checksums and the build revision.
 Do not run concurrent benchmarks. Keep the same GPU, power profile, clock and display
 state. Use separate JA and Code prompts, 16K prefill and 32,511-token Needle + 256;
 check the decoded Japanese Needle answer independently for **AMBER-7419, Morimoto,
@@ -88,8 +94,11 @@ There is no speculative rerun of previously rejected unrestricted L2 prefetch, a
 no CLI sampled-sampler flag in this greedy verify set. Top-K and resident routing
 are behavior-changing: the tool requires their Swift dispatch banners, rejects
 a different greedy token sequence, and is only a conservative short screen.
-For resident routing also require nonzero swaps in the device statistics;
-touching no experts is not a performance experiment.
+Timed resident routing B must report nonzero swaps and consistent decode counters.
+Timed early PLE requires the reused-graph mode marker from both processes;
+partial VRAM residency bypasses the contrast and is not a valid early PLE test.
+Profile A/B checks the actual STRP rankings; adding an inverse table to the same
+ordered pairs does not qualify as a different profile.
 
 ## Evidence and limits
 
@@ -103,7 +112,11 @@ affinity, niceness or clocks; the control arm runs the same command without it.
 Check the plan first with `--dry-run`. It does not permanently apply a power policy.
 
 * First an untimed quality pair writes `STRATA_LOGITS_DUMP` for up to 8 generated tokens.
-  The verifier's LOGS window positions exclude rejected draft rows. Each committed
+  The verifier's LOGS window positions exclude rejected draft rows. A capture warning
+  or disagreement with the engine's round and draft counts stops the test, including
+  when a missing final record appears to fit in a rejected suffix. Do not use
+  `verify_kld_gate.py` on LOGS; it supports first-logit raw and `--dump-logits` files
+  only, and directory comparisons require complete baseline coverage. Each committed
   position must have finite logits and KL(A || B) ≤ 0.006, with identical greedy IDs.
   The dump synchronizes the device and can change head dispatch, so it is **off** in
   the timed pairs. This is a short quality screen, not a full corpus KLD result.
@@ -111,14 +124,25 @@ Check the plan first with `--dry-run`. It does not permanently apply a power pol
   output IDs and the same prefix as the quality run. `report.json` includes individual
   rates, medians and ranges. Every process must return zero, acknowledge the draft
   subset, report zero expert file reads (resident and decode tiers) and have unchanged
-  system pswpin/pswpout. Deliberate PLE direct reads are not expert spill. Missing
-  evidence, counter drift or mismatch stops the run. Inspect stderr and OS GPU memory
+  system pswpin/pswpout. Nonzero logical `prefill expert file bytes` stops the run.
+  Without that counter older binaries can still measure throughput but cannot pass
+  `gates.zero_ssd`. The cumulative "prompt copies" field includes startup and is
+  not a substitute. Swap usage at either endpoint also prevents a pass. The
+  system-wide `pgmajfault_delta` per launch includes startup and unrelated processes;
+  it is diagnostic, **not** a gate. None of this proves zero physical disk I/O.
+  Deliberate PLE direct reads are not expert spill. Inspect stderr and OS GPU memory
   pressure independently for KFD evictions; these counters alone cannot exclude them.
 * DPP and Q4 arms check engine diagnostics. Other switches may be bypassed by shape,
   graph or device dispatch. Verify the relevant kernel trace/counters separately before
   crediting a change. An old binary ignoring a flag can output identical IDs and speed.
   A completed report is **not** a pass for adoption; check long-context behavior,
   corpus KLD, correctness, variance and actual dispatch before changing any defaults.
+* To examine sustained decode separately from TTFT, e.g. for a 32K prompt, add
+  `--max-context 65536 --max-new 8192 --decode-bin-tokens 1024`. The CLI expands
+  `--spec 3` to a five-row maximum with suffix lookup. The harness reads the four
+  probability columns, charges whole rounds to actual token spans, and excludes
+  token 1 from bins. Endpoint summaries require at least two whole bins and no
+  partial remainder. Compare against a separate untraced run for absolute speed.
 
 ## T4-7: collect a Swift candidate before measuring
 

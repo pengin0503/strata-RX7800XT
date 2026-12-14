@@ -63,7 +63,7 @@ ARMS = {
     "wait": ("FUSE_WAIT", "0", "1", {}),
     "hits": ("FUSE_HITS", "0", "1", {}),
     "one-token": ("ONE_TOKEN_COMMIT", "0", "1", {}),
-    "early-ple": ("VERIFY_EARLY_PLE_FLAG", "1", "2", {}),
+    "early-ple": ("VERIFY_EARLY_PLE_FLAG", "1", "2", {"AB_TRACE_EARLY_PLE": "1"}),
     "shared": ("SH_STREAM", "0", "1", {}),
     "mixer": ("SIDE_MIXER", "0", "2", {}),
     "hc": ("QFUSE_HC", "0", "1", {}),
@@ -113,6 +113,14 @@ _PROMPT_SPLIT_RE = re.compile(r"[\s,]+")
 _CARD_RE = re.compile(r"card\d+")
 _GPU_PROFILE_RE = re.compile(r"^GPU profile (\d+) -> (\d+) -> \1", re.M)
 _MALL_CTA_RE = re.compile(r"Swift MALL 128B CTAs: touched=(\d+) all_hits=(\d+) ready=(\d+) invalid=(\d+)")
+_ROUTER_STATS = re.compile(
+    r"^route-resident: margin=0\.125 ranks=7-8 windows T<=8 \(decode\): "
+    r"tail_nonres=(\d+) swaps=(\d+) \([\d.]+%\) nonres_entries before=(\d+) after=(\d+)$",
+    re.M,
+)
+SSD_SCOPE = ("No measured prefill expert file bytes or resident/decode file blobs, no system swap "
+             "activity or endpoint usage. System pgmajfault is diagnostic only, including startup "
+             "and other processes. Not physical I/O telemetry; deliberate PLE reads are not expert spill.")
 _KV_STREAM_RE = re.compile(r"KV streaming: (\d+) of (\d+) cells per QSA layer in VRAM")
 _KV_COLD_RE = re.compile(r"KV cold Q4_64: (\d+) bytes saved in this host layer, (\d+) bytes pinned")
 
@@ -179,6 +187,35 @@ def lt_launches(text, side):
     return sorted({f"{dtype} {t} {n} {k} {solution}" for _, dtype, t, n, k, solution in found})
 
 
+def ranking(path, *, learned=False):
+    """Check the STRP v1 pairs and inverse table written by write_expert_profile."""
+    N = 40 * 256
+    require(path.is_file() and not path.is_symlink() and 24 <= path.stat().st_size <= 24 + 8 * N,
+            f"missing or invalid profile: {path}")
+    data = path.read_bytes()
+    magic, version, layers, experts, slots, count = struct.unpack_from("<4s5I", data)
+    require((magic, version, layers, experts) == (b"STRP", 1, 40, 256) and 0 < count <= slots <= N,
+            "expected a Swift STRP v1 profile (40 layers x 256 experts)")
+    require(not learned or count == N, "incomplete learned ranking")
+    end = 24 + count * 4
+    require(len(data) == end + N * 4 or (not learned and len(data) == end), "invalid STRP length")
+    inverse = [-1] * N
+    pairs = list(struct.iter_unpack("<HH", data[24:end]))
+    for rank, (layer, expert) in enumerate(pairs):
+        require(layer < 40 and expert < 256, "out-of-range STRP pair")
+        i = layer * 256 + expert
+        require(inverse[i] == -1, "duplicate STRP pair")
+        inverse[i] = rank
+    if len(data) > end:
+        require(data[end:] == struct.pack(f"<{N}i", *inverse), "invalid STRP inverse table")
+    return pairs
+
+
+def input_stamp(path):
+    info = path.stat()
+    return info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino, info.st_ctime_ns
+
+
 def validate_assets(a, prompts, arm=None, candidate=None):
     pack, mtp = a.pack, a.mtp
     files = [a.binary, a.native, a.ple, a.profile, *prompts, a.vocab,
@@ -187,7 +224,6 @@ def validate_assets(a, prompts, arm=None, candidate=None):
              *(mtp / f for f in ("dense.txt", "dense.bin", "experts.txt", "experts.bin"))]
     if candidate:
         files.append(candidate)
-        require(sha(a.profile) != sha(candidate), "identical expert profiles")
     lt_tuning = getattr(a, "lt_tuning", None)
     if lt_tuning:
         files.append(lt_tuning)
@@ -195,6 +231,10 @@ def validate_assets(a, prompts, arm=None, candidate=None):
         require(f.is_file() and f.stat().st_size, f"missing or empty: {f}")
         require(all(not _MIX_S_RE.search(str(p)) for p in (f, f.resolve())),
                 f"not a Swift asset: {f}")
+    stamps = {f: input_stamp(f) for f in files}
+    prior = ranking(a.profile)
+    if candidate:
+        require(prior != ranking(candidate), "identical expert rankings")
     if lt_tuning:
         rows = [line.split() for line in lt_tuning.read_text().splitlines()
                 if line.strip() and not line.lstrip().startswith("#")]
@@ -213,8 +253,18 @@ def validate_assets(a, prompts, arm=None, candidate=None):
     require("swift" in str(a.native).lower(), "use an explicitly Swift-named native path")
     require(_PLE_Q8_RE.search(a.ple.name), "expected PLE-Q8_0.gguf")
     ple = GGUFFile(a.ple)
-    require(any(t.name == "per_layer_token_embd.weight" and t.type_id == 8 for t in ple.tensors),
-            "not a Q8_0 PLE table")
+    tables = [t for t in ple.tensors if t.name == "per_layer_token_embd.weight"]
+    require(len(tables) == 1 and tables[0].type_id == 8, "not a Q8_0 PLE table")
+    table = tables[0]
+    # Match PleTable::open for q4_lite: 2048 / 16 = 128 components, not
+    # the older geometry's 160. A standalone table fills the data section.
+    require(len(table.shape) == 2 and table.shape[0] == 128 and table.shape[1] > 0,
+            "expected 128-wide Swift Q8_0 PLE rows")
+    size = table.expected_bytes()
+    available = a.ple.stat().st_size - ple.data_start
+    require(size == table.shape[1] * 136 and table.offset + size <= available
+            and (len(ple.tensors) > 1 or (table.offset == 0 and size == available)),
+            "Swift Q8_0 PLE payload length mismatch")
     target = GGUFFile(a.native)
     require(not _MIX_S_META_RE.search(str(target.metadata.get("general.name", ""))),
             "unexpected mix-s metadata")
@@ -230,9 +280,13 @@ def validate_assets(a, prompts, arm=None, candidate=None):
     index = pack / "native_experts.txt"
     metadata = json.loads((pack / "experts.bin.src.json").read_text())
     dense = json.loads((pack / "conversions.json").read_text())
+    require(metadata.get("schema") == 2 and "source_sha256" in dense and "index_sha256" in dense,
+            "need current iq_pack provenance: rerun iq_pack.py --experts-bin --compat-bf16")
     require(metadata["shards"] == dense["source_shards"] == source and dense["compat_bf16"] is True
             and metadata["bytes"] == (pack / "experts.bin").stat().st_size
-            and metadata["native_experts_sha256"] == sha(index), "stale or mismatched iq_pack output")
+            and metadata["source_sha256"] == dense["source_sha256"]
+            and isinstance(metadata["source_sha256"], list) and len(metadata["source_sha256"]) == 1,
+            "stale or mismatched iq_pack output")
     rows = [line.split() for line in index.read_text().splitlines() if line and not line.startswith("#")]
     require(len(rows) == 40 and all(row[0] == str(i) for i, row in enumerate(rows))
             and any("18" in row[1:3] for row in rows), "expected 40-layer IQ3_XXS (GGML 18)")
@@ -250,7 +304,20 @@ def validate_assets(a, prompts, arm=None, candidate=None):
     vocab = dims[0]
     ids = array.array("i", a.vocab.read_bytes())
     require(len(set(ids)) == len(ids) and min(ids) >= 0 and max(ids) < vocab, "invalid draft vocab")
-    return files, vocab, len(ids)
+    # Both sidecars must bind actual bytes. A same-size GGUF replacement
+    # (e.g. merged LoRA) must not be compared against a stale expert cache.
+    # Hash each large file once before launching, never inside the timed loop.
+    digests = {
+        index: metadata["native_experts_sha256"],
+        pack / "index.txt": dense["index_sha256"],
+        a.native: metadata["source_sha256"][0],
+        pack / "dense.bin": dense["dense_sha256"],
+        pack / "experts.bin": metadata["experts_sha256"],
+    }
+    for path, expected in digests.items():
+        require(sha(path) == expected, f"stale or mismatched iq_pack digest: {path}")
+    require(all(input_stamp(path) == stamp for path, stamp in stamps.items()), "input changed during preflight")
+    return stamps, vocab, len(ids), digests
 
 
 def read_prompt(path, vocab, max_new, max_context=32768):
@@ -300,7 +367,7 @@ def validate(a):
     if needle_passed is not None:
         require(needle_total > 0 and 0 <= needle_passed <= needle_total,
                 "invalid --needle-passed / --needle-total counts")
-    files, vocab, draft = validate_assets(a, [a.tokens], a.arm, a.candidate_profile)
+    stamps, vocab, draft, digests = validate_assets(a, [a.tokens], a.arm, a.candidate_profile)
     require(4096 <= a.max_context <= 1048576, "context must be between 4096 and 1048576 cells")
     require(a.kv_resident == 0 or 4096 <= a.kv_resident < a.max_context, "invalid streamed KV window")
     prompt = read_prompt(a.tokens, vocab, a.max_new, a.max_context)
@@ -311,7 +378,7 @@ def validate(a):
     require(a.arm != "ple-copy" or len(prompt) - 1 > 16384, "PLE overlap needs multiple prefill chunks")
     require(a.decode_bin_tokens == 0 or a.decode_bin_tokens >= 8, "--decode-bin-tokens must be 0 or >= 8")
     require(a.repeats >= 3, "at least three timed pairs required")
-    return files, prompt, vocab, draft
+    return stamps, prompt, vocab, draft, digests
 
 
 def engine_command(a, profile, extra):
@@ -353,12 +420,15 @@ def compute_profile_plan(card):
 
 def swap(vmstat=Path("/proc/vmstat")):
     fields = {}
+    keys = ("pswpin", "pswpout", "pgmajfault")
     for line in vmstat.read_text().splitlines():
         parts = line.split()
-        if len(parts) >= 2:
+        if parts and parts[0] in keys:
+            require(len(parts) == 2 and parts[0] not in fields, "invalid /proc/vmstat counters")
             fields[parts[0]] = parts[1]
-    counters = int(fields["pswpin"]), int(fields["pswpout"])
-    require(min(counters) >= 0, "negative swap counters in /proc/vmstat")
+    require(len(fields) == len(keys), "missing swap or major-fault counters in /proc/vmstat")
+    counters = tuple(int(fields[k]) for k in keys)
+    require(min(counters) >= 0, "negative VM counters in /proc/vmstat")
     return counters
 
 
@@ -367,8 +437,9 @@ def swap_used_kib(meminfo=Path("/proc/meminfo")):
     for line in meminfo.read_text().splitlines():
         if line.startswith(("SwapTotal:", "SwapFree:")):
             parts = line.split()
-            if len(parts) >= 2:
-                values[parts[0].rstrip(":")] = int(parts[1])
+            key = parts[0].rstrip(":")
+            require(len(parts) == 3 and parts[2] == "kB" and key not in values, "invalid swap fields")
+            values[key] = int(parts[1])
     require("SwapTotal" in values and "SwapFree" in values, "missing SwapTotal/SwapFree in /proc/meminfo")
     require(values["SwapTotal"] >= 0 and values["SwapFree"] >= 0, "negative SwapTotal/SwapFree in /proc/meminfo")
     require(values["SwapFree"] <= values["SwapTotal"], "SwapFree exceeds SwapTotal in /proc/meminfo")
@@ -423,7 +494,15 @@ def parse(text, prompt, count):
     resident = counter(text, r"resident RAM +.*?, (\d+) blob reads from the file")
     reads, mb = counter(text, r"expert tiers +decode: RAM \d+ blobs, files (\d+) blobs, ([\d.]+) MB read from the files")
     require(int(resident) == int(reads) == 0 and float(mb) == 0, "expert spill (file reads)")
-    metrics = {}
+    metrics = {"expert_file_reads": int(resident), "expert_decode_file_reads": int(reads),
+               "expert_decode_file_mb": float(mb)}
+    # The older "prompt copies" field includes startup and is rounded to
+    # 0.1 MB. Never count it as a measurement of the prompt interval.
+    prefill_bytes = None
+    if re.search(r"^prefill expert file bytes", text, re.M):
+        prefill_bytes = int(counter(text, r"prefill expert file bytes: (\d+)$"))
+        require(prefill_bytes == 0, "expert spill (prefill file bytes)")
+    metrics["expert_prefill_file_bytes"] = prefill_bytes
     for name, n in (("decode", count), ("prefill", len(prompt) - 1)):
         pattern = rf"{name} +(\d+) tokens in ([\d.]+) ms +-> +([\d.]+) tok/s"
         if name == "prefill":
@@ -432,12 +511,27 @@ def parse(text, prompt, count):
         require(int(tokens) == n, f"wrong {name} token count")
         require(math.isfinite(float(rate)) and float(rate) > 0, f"invalid {name} rate")
         require(math.isfinite(float(ms)), f"invalid {name} duration")
+        # The generator rounds milliseconds to 0.1 and rates to 0.01.
+        duration, speed = float(ms), float(rate)
+        require((duration - 0.05) * (speed - 0.005) <= n * 1000 <=
+                (duration + 0.05) * (speed + 0.005), f"inconsistent {name} duration and rate")
         metrics[name] = float(rate)
         metrics[name + "_ms"] = float(ms)
         if ttft:
-            require(math.isfinite(float(ttft[0])), "invalid time to first token")
+            require(math.isfinite(float(ttft[0])) and float(ttft[0]) >= duration, "invalid time to first token")
             metrics["ttft_ms"] = float(ttft[0])
     return ids, metrics
+
+
+def spec_totals(text, count):
+    # generate.cpp expands --spec 3 to 5 with --suffix-draft enabled.
+    # The first round is TTFT: it always verifies just one row, with no
+    # drafts. The last one may accept more rows than --max-new emits.
+    fields = counter(text, r"speculation +(\d+) rounds of (\d+), drafts accepted (\d+) of (\d+) ")
+    rounds, width, accepted, drafts = map(int, fields)
+    require(width in (3, 5) and 1 < rounds <= count and 0 <= accepted <= drafts <= (rounds - 1) * (width - 1)
+            and count <= rounds + accepted < count + width, "inconsistent speculation counters")
+    return dict(rounds=rounds, width=width, accepted=accepted, drafts=drafts)
 
 
 def decode_bins(path, text, count, step, decode_ms):
@@ -445,17 +539,20 @@ def decode_bins(path, text, count, step, decode_ms):
     and emitted burst together, reporting actual 1-based boundaries instead of
     interpolating across them. Token 1 belongs to TTFT and has no trace record.
     """
-    totals = counter(text, r"speculation +(\d+) rounds of 3, drafts accepted (\d+) of (\d+) ")
+    totals = spec_totals(text, count)
+    width = totals["width"]
     emitted, rounds, accepted, drafts = 1, 1, 0, 0
     bins = []
     start, boundary, in_bin, ms, elapsed = 2, min(step, count), 0, 0.0, 0.0
     with path.open() as stream:
         for line in stream:
-            t, a, sfx, duration, p1, p2 = line.split()
+            t, a, sfx, duration, *probs = line.split()
             t, a, duration = int(t), int(a), float(duration)
-            require(emitted < count and 0 <= a < t <= 5 and sfx in ("0", "1"), "invalid trace window")
+            require(emitted < count and 0 <= a < t <= width and sfx in ("0", "1")
+                    and (sfx == "1" or t <= 3), "invalid trace window")
             require(math.isfinite(duration) and duration > 0 and
-                    all(math.isfinite(float(p)) for p in (p1, p2)), "invalid trace timing/probability")
+                    len(probs) == width - 1 and all(0 <= float(p) <= 1 for p in probs),
+                    "invalid trace timing/probability")
             rounds += 1
             accepted += a
             drafts += t - 1
@@ -468,25 +565,27 @@ def decode_bins(path, text, count, step, decode_ms):
                 bins.append(dict(first_token=start, last_token=emitted, tokens=n,
                                  rounds=in_bin, round_ms=ms, tok_s=n * 1000 / ms))
                 start, boundary, in_bin, ms = emitted + 1, min(boundary + step, count), 0, 0.0
-    require(emitted == count and (rounds, accepted, drafts) == tuple(map(int, totals)),
+    require(emitted == count and (rounds, accepted, drafts) ==
+            (totals["rounds"], totals["accepted"], totals["drafts"]),
             "incomplete or inconsistent speculative trace")
     # stdout rounds total time to 0.1 ms, the trace to 0.001 ms per round.
     require(elapsed <= decode_ms + 0.05 + rounds * 0.0005, "trace exceeds reported decode time")
     return bins
 
 
-def committed(path, pos, count, vocab):
+def committed(path, pos, count, vocab, totals):
     # verify.cpp LOGS: the next header gives the accepted prefix + 1. Look
     # ahead by seeking over speculative rows instead of keeping all windows
     # in RAM. Even the discarded suffix must be complete on disk.
-    end, record = pos + count, 0
+    end, record, drafts, accepted = pos + count, 0, 0, 0
     with path.open("rb") as stream:
         size = os.fstat(stream.fileno()).st_size
         header = stream.read(24)
         require(header, "missing first verify record")
         while header:
             magic, t, v, seq, p = struct.unpack("<4iq", header)
-            require(magic == 0x53474F4C and 1 <= t <= 5 and v == vocab and seq == record
+            require(magic == 0x53474F4C and 1 <= t <= totals["width"] and v == vocab and seq == record
+                    and (record or t == 1) and record < totals["rounds"]
                     and pos <= p < end and (record or p == pos), "invalid LOGS header")
             offset = stream.tell()
             next_offset = offset + t * vocab * 4
@@ -495,6 +594,16 @@ def committed(path, pos, count, vocab):
             header = stream.read(24)
             next_pos = struct.unpack("<4iq", header)[-1] if header else end
             require(0 < next_pos - p <= t and next_pos <= end, "gap or overlap in verify dump")
+            drafts += t - 1
+            if header:
+                accepted += next_pos - p - 1
+            else:
+                # EOF alone cannot delimit the final committed prefix. If
+                # a later dump vanished, its rows may appear to fit inside
+                # this window's *rejected* suffix. Require independent totals.
+                final_accepted = totals["accepted"] - accepted
+                require(record + 1 == totals["rounds"] and drafts == totals["drafts"]
+                        and end - p - 1 <= final_accepted < t, "LOGS window totals disagree with engine")
             stream.seek(offset)
             for _ in range(next_pos - p):
                 row = array.array("f")
@@ -516,8 +625,7 @@ def quality_kl(x, y, exact):
 
 
 def run(a):
-    files, prompt, vocab, draft = validate(a)
-    stamps = {f: (f.stat().st_size, f.stat().st_mtime_ns) for f in files}
+    stamps, prompt, vocab, draft, digests = validate(a)
     vram = detect_vram() if a.vram_profile == "auto" else {"cap_mib": DISPLAY_CAP_MIB, "reason": "display default"}
     require(vram["cap_mib"] in VALID_CAP_MIBS, f"invalid detected VRAM cap: {vram['cap_mib']}")
     headless = vram["cap_mib"] == HEADLESS_CAP_MIB
@@ -526,8 +634,9 @@ def run(a):
         "profile": "Linux-ROCm10.2-headless" if headless else "Linux-ROCm10.2-display",
         "decode_bin_tokens": a.decode_bin_tokens,
         "draft_tokens": draft, "prompt_tokens": len(prompt), "target_vocab": vocab,
-        "inputs": {str(f): {"bytes": n, "mtime_ns": m, "sha256": sha(f) if f == a.binary or n < 128 << 20 else None}
-                   for f, (n, m) in stamps.items()},
+        "inputs": {str(f): {"bytes": n, "mtime_ns": m, "sha256": digests.get(f)
+                           or (sha(f) if f == a.binary or n < 128 << 20 else None)}
+                   for f, (n, m, *_) in stamps.items()},
         "commands": {side: command(a, side) for side in "AB"},
         "env": dict(zip("AB", arm_env(a.arm, vram["cap_mib"]))), "runs": [], "kl_limit": LIMIT,
         "gates": {
@@ -563,8 +672,7 @@ def run(a):
 
     def check_inputs():
         for f, stamp in stamps.items():
-            info = f.stat()
-            require((info.st_size, info.st_mtime_ns) == stamp, f"input changed: {f}")
+            require(input_stamp(f) == stamp, f"input changed: {f}")
 
     def launch(label, side, count, dump=None):
         check_inputs()
@@ -595,10 +703,13 @@ def run(a):
         if power:
             require(compute_profile_plan(a.compute_card) == power, "GPU power profile was not restored")
         require(proc.returncode == 0, f"{label}: engine exited {proc.returncode}; see {err}")
-        require(before == after, f"{label}: swap changed: {before} -> {after}")
+        require(before[:2] == after[:2], f"{label}: swap changed: {before[:2]} -> {after[:2]}")
+        require(after[2] >= before[2], f"{label}: system major-fault counter reset")
         require(swap_used_after <= swap_used_before,
                 f"{label}: SwapUsed grew: {swap_used_before} KiB -> {swap_used_after} KiB")
         diagnostic = err.read_text(errors="replace")
+        require("STRATA_LOGITS_DUMP copy failed" not in diagnostic
+                and "STRATA_LOGITS_DUMP write failed" not in diagnostic, f"{label}: LOGS capture failed")
         require(f"draft head over {draft} tokens " in diagnostic, "draft subset not confirmed")
         if "--mtp-q4" in report["commands"][side]:
             require("tokens as Q4_0" in diagnostic and ("Q4_0 packed Wave32" in diagnostic) ==
@@ -623,6 +734,20 @@ def run(a):
         check_inputs()
         output = log.read_text()
         ids, metrics = parse(output, prompt, count)
+        totals = spec_totals(output, count)
+        require(totals["width"] == 5, "expected --spec 3 with two suffix rows")
+        metrics["speculation"] = totals
+        if not dump and a.arm == "early-ple":
+            mode = counter(diagnostic, r"strata verify: Swift early PLE graph mode=([12])$")
+            require(mode == env["STRATA_VERIFY_EARLY_PLE_FLAG"], "wrong early PLE path")
+            metrics["early_ple_graph_mode"] = int(mode)
+        if not dump and side == "B" and a.arm == "resident-router":
+            stats = _ROUTER_STATS.findall(diagnostic)
+            require(len(stats) == 1, "missing or duplicate Swift decode routing statistics")
+            tail, swaps, misses, remaining = map(int, stats[0])
+            require(0 < swaps <= tail <= misses and remaining == misses - swaps,
+                    "zero or inconsistent Swift decode swaps")
+            metrics["resident_router"] = dict(tail_nonres=tail, swaps=swaps, before=misses, after=remaining)
         if a.arm in STREAMED_KV_ARMS:
             metrics["kv"] = kv_evidence(diagnostic, a.arm, side, a.kv_resident, a.max_context, len(prompt))
         if trace:
@@ -639,11 +764,13 @@ def run(a):
             metrics,
             side=side,
             label=label,
-            swap_before=before,
-            swap_after=after,
+            swap_before=before[:2],
+            swap_after=after[:2],
+            pgmajfault_delta=after[2] - before[2],
             swap_used_kib_before=swap_used_before,
             swap_used_kib_after=swap_used_after,
-            zero_ssd_pass=(before == after and swap_used_before == swap_used_after == 0),
+            zero_ssd_pass=(metrics["expert_prefill_file_bytes"] == 0 and before[:2] == after[:2]
+                           and swap_used_before == swap_used_after == 0),
         )
 
     save()
@@ -659,7 +786,7 @@ def run(a):
         if side == "A":
             reference = ids
         require(ids == reference, "quality pair output mismatch")
-        rows.append(committed(dump, len(prompt) - 1, n, vocab))
+        rows.append(committed(dump, len(prompt) - 1, n, vocab, q_metrics["speculation"]))
     report["quality_runs"] = quality_runs
     report["quality_kl"] = [quality_kl(x, y, a.arm == "lt-warm") for x, y in zip(*rows, strict=True)]
     require(len(report["quality_kl"]) == n, "incomplete verify prefix")
@@ -679,6 +806,8 @@ def run(a):
     report["gates"]["zero_ssd"] = {
         "pass": all(r["zero_ssd_pass"] for r in all_runs),
         "max_swap_used_kib": max(max(r["swap_used_kib_before"], r["swap_used_kib_after"]) for r in all_runs),
+        "prefill_measured": all(r["expert_prefill_file_bytes"] is not None for r in all_runs),
+        "scope": SSD_SCOPE,
     }
     report["summary"] = {}
     for side in "AB":
@@ -690,9 +819,9 @@ def run(a):
             values = [r[metric] for r in report["runs"] if r["side"] == side]
             report["summary"][side][metric] = {
                 "median": statistics.median(values), "min": min(values), "max": max(values)}
-        if a.decode_bin_tokens:
-            # Individual ranges vary by a few tokens at speculative boundaries;
-            # keep exact spans in each run and summarize only the endpoint rates.
+        if a.decode_bin_tokens and a.max_new >= 2 * a.decode_bin_tokens and a.max_new % a.decode_bin_tokens == 0:
+            # Refuse a comparison of a bin with itself, or with a possibly
+            # one-token final remainder. Retain all raw bins and exact spans.
             for key, index in (("first_bin_tok_s", 0), ("last_bin_tok_s", -1)):
                 values = [r["decode_bins"][index]["tok_s"] for r in report["runs"] if r["side"] == side]
                 report["summary"][side][key] = {

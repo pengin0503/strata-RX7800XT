@@ -57,7 +57,7 @@ class Capture(SwiftFiles):
         self.out = p["out"]
         self.published = self.out / "swift.bin"
 
-    def start(self, *args, swap=((3, 4), (3, 4))):
+    def start(self, *args, swap=((3, 4, 0), (3, 4, 0))):
         with patch.object(capture.bench, "swap", side_effect=swap):
             return capture.main(self.args + list(args))
 
@@ -83,6 +83,13 @@ class Capture(SwiftFiles):
         report = json.loads((self.out / "capture.json").read_text())
         self.assertFalse(report["zero_ssd_pass"])
 
+    def test_major_faults_are_reported_as_environment_not_expert_spill(self):
+        with patch.object(capture.bench, "swap_used_kib", return_value=0):
+            self.assertEqual(self.start(swap=((3, 4, 123), (3, 4, 126))), 0, self.stderr.getvalue())
+        report = json.loads((self.out / "capture.json").read_text())
+        self.assertTrue(report["zero_ssd_pass"])
+        self.assertEqual(report["pgmajfault_delta"], 3)
+
     def test_reject_duplicate_ids_before_creating_dir(self):
         self.holdout.write_text("1,  2\n3")
         self.assertNotEqual(self.start(), 0)
@@ -105,7 +112,7 @@ class Capture(SwiftFiles):
                 self.assertNotEqual(self.start("--out", str(out)), 0)
                 self.assertFalse((out / "swift.bin").exists())
         self.paths["binary"].write_text(SERVE)
-        self.assertNotEqual(self.start(swap=((3, 4), (3, 5))), 0)
+        self.assertNotEqual(self.start(swap=((3, 4, 0), (3, 5, 0))), 0)
         self.assertFalse(self.published.exists())
 
     def test_profile_integrity(self):
@@ -135,7 +142,7 @@ class Capture(SwiftFiles):
             self.assertFalse(self.out.exists())
 
         # SwapUsed growth during capture must abort without publishing swift.bin.
-        with patch.object(capture.bench, "swap", return_value=(0, 0)),                 patch.object(capture.bench, "swap_used_kib", side_effect=[0, 128]):
+        with patch.object(capture.bench, "swap", return_value=(0, 0, 0)), patch.object(capture.bench, "swap_used_kib", side_effect=[0, 128]):
             out = self.root / "swap-grow"
             self.assertNotEqual(capture.main(self.args + ["--out", str(out)]), 0)
             self.assertFalse((out / "swift.bin").exists())

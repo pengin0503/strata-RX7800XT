@@ -8,6 +8,7 @@ import { join } from 'node:path';
 
 import { EventHub } from '../server/util.mjs';
 import { createNativeControl } from '../server/native-control.mjs';
+import { createDiskSpaceCache } from '../server/native-control-health.mjs';
 import { NATIVE_FIELDS } from '../server/native-settings.mjs';
 import { createWorkspaceIndexManager } from '../server/workspace-index.mjs';
 import { createCognitiveMemoryStore } from '../server/cognitive-memory.mjs';
@@ -19,6 +20,24 @@ import { createForkTimeskip } from '../server/timeskip-fork.mjs';
 import { clearBrowserCache, findBrowser } from '../server/agent/browser-probe.mjs';
 import { sweepTempDirs } from '../server/visual-browser.mjs';
 import { finishJob } from './helpers/native-fixture.mjs';
+
+test('disk space keeps valid partial observations, including zero, but retries unknown values', () => {
+  let calls = 0, stat = { bsize: 4096, bavail: 0 };
+  const { diskSpace, invalidateDiskSpace } = createDiskSpaceCache(() => { calls++; return stat; });
+  assert.deepEqual(diskSpace('disk'), { free: 0, total: null });
+  assert.deepEqual(diskSpace('disk'), { free: 0, total: null });
+  assert.equal(calls, 1);
+  invalidateDiskSpace();
+  stat = { bsize: 4096, bavail: -1, blocks: 8 };
+  assert.deepEqual(diskSpace('disk'), { free: null, total: 32768 });
+  stat = { bsize: 0, bavail: 1, blocks: 2 };
+  assert.equal(diskSpace('next'), null);
+  stat = { bsize: 4096, bavail: null, blocks: undefined };
+  assert.equal(diskSpace('next'), null);
+  stat = { bsize: 4096n, bavail: 1n, blocks: 2n };
+  assert.deepEqual(diskSpace('next'), { free: 4096, total: 8192 });
+  assert.equal(calls, 5);
+});
 
 test('EventHub.send short-circuits before JSON serialization when 0 clients are connected', () => {
   const hub = new EventHub();

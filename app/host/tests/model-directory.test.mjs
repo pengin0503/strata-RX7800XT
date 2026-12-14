@@ -50,7 +50,9 @@ test('real library reuses a known flat GGUF and deletion preserves other files',
  const result=spawnSync(process.execPath,['--input-type=module','-e',`
   import assert from 'node:assert/strict';import fs from 'node:fs';import {join} from 'node:path';
   const store=await import('./server/store.mjs');const {VARIANTS}=await import('./server/catalog.mjs');const models=await import('./server/models.mjs');
-  const v=VARIANTS[0],bytes=Buffer.from('GGUFsmall-catalog-fixture');v.source.bytes=bytes.length;
+  // The shipped catalog entries are immutable. Replace the fixture row in this child only.
+  const bytes=Buffer.from('GGUFsmall-catalog-fixture'),v={...VARIANTS[0],source:{...VARIANTS[0].source,bytes:bytes.length}};
+  VARIANTS[0]=v;
   const file=join(${JSON.stringify(next)},v.source.file),other=join(${JSON.stringify(next)},'unrelated.gguf');fs.writeFileSync(file,bytes);fs.writeFileSync(other,'keep');
   store.changeModelsDirectory(${JSON.stringify(next)});models.init({send(){}});
   assert.equal(models.isOnDisk(v.id),true);assert.equal(models.pathFor(v),file);assert.equal(models.library().variants[0].state,'installed');

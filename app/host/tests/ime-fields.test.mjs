@@ -57,9 +57,12 @@ test('the web page of strata serve uses the same rule as the app (serve/web/ime.
 /** The text of a JSX onKeyDown handler: inline, or the function a name in the same file points to. */
 function handlerText(sf, expression) {
   if (!ts.isIdentifier(expression)) return expression.getText(sf);
+  return declarationText(sf, expression.text);
+}
+function declarationText(sf, name) {
   let found = '';
   const visit = node => {
-    if ((ts.isVariableDeclaration(node) || ts.isFunctionDeclaration(node)) && node.name?.getText(sf) === expression.text) found = node.getText(sf);
+    if ((ts.isVariableDeclaration(node) || ts.isFunctionDeclaration(node)) && node.name?.getText(sf) === name) found = node.getText(sf);
     ts.forEachChild(node, visit);
   };
   visit(sf);
@@ -77,12 +80,18 @@ test('every text field that acts on Enter asks the IME guard first (a new field 
       const visit = node => {
         if ((ts.isJsxSelfClosingElement(node) || ts.isJsxOpeningElement(node)) && ['input', 'textarea'].includes(node.tagName.getText(sf))) {
           const attrs = node.attributes.properties;
+          // A range slider has no text composition; do not require a composition listener on it.
+          if (attrs.some(a => ts.isJsxAttribute(a) && a.name.getText(sf) === 'type' && a.initializer?.text === 'range')) return;
           const onKeyDown = attrs.find(a => ts.isJsxAttribute(a) && a.name.getText(sf) === 'onKeyDown');
           const handler = onKeyDown?.initializer && ts.isJsxExpression(onKeyDown.initializer) && onKeyDown.initializer.expression ? handlerText(sf, onKeyDown.initializer.expression) : '';
           if (/['"]Enter['"]/.test(handler)) {
             const at = `${relative(root, path).replace(/\\/g, '/')}:${sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1}`;
             fields.push(at);
-            const asks = /\bime\.owns\(|\bime\.current\.keyDown\(/.test(handler);
+            // A delegated check counts only if the helper in this file consults ime.owns,
+            // and if the field returns on that check before handling Enter.
+            const beforeEnter = handler.split(/['"]Enter['"]/)[0];
+            const asks = /\bime\.owns\(|\bime\.current\.keyDown\(/.test(beforeEnter)
+              || (/if\s*\(guardImeKey\(e\)\)\s*return;/.test(beforeEnter) && /\bime\.owns\(e\)/.test(declarationText(sf, 'guardImeKey')));
             const hears = attrs.some(a => (ts.isJsxSpreadAttribute(a) && a.expression.getText(sf) === 'ime.events') || (ts.isJsxAttribute(a) && a.name.getText(sf) === 'onCompositionEnd'));
             if (!asks || !hears) missing.push(`${at}${asks ? '' : ' (onKeyDown does not ask ime.owns(e) first)'}${hears ? '' : ' (no {...ime.events})'}`);
           }

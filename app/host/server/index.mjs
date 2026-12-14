@@ -597,7 +597,7 @@ const handleWorkspaceApi = createWorkspaceApiRoutes({
 
 const { handleAgentApi, openai } = createAgentAndOpenAiRoutes({
   WORKSPACE, store, hub, native, agent, agentTools, modelProviders, models, serving,
-  runtimeState, compactionView, optimizerSettings, helperRecords, chatFolders,
+  runtimeModels, runtimeState, compactionView, optimizerSettings, helperRecords, chatFolders,
   savedChat, chatHelperRow, runTurn, clientName, trialByChat, stopTrial, state,
 });
 

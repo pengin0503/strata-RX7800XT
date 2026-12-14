@@ -30,6 +30,7 @@ export const Sidebar = memo(function Sidebar({ containerRef }: {
     containerRef: RefObject<HTMLElement | null>;
 }) {
     useBindings();
+    useStore(s => s.language);
     const location = useLocation();
     const boardNeed = useBoardNeed();
     const compact = useMedia('(max-width: 1279px)');

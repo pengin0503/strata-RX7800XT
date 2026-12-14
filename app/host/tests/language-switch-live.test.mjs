@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { build } from 'esbuild';
+import ts from 'typescript';
 
 const LANGS = ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
 const built = await build({ stdin: { contents: "export * from './src/lib/i18n'; export * from './src/lib/group-line';", resolveDir: process.cwd() }, bundle: true, write: false, format: 'esm', platform: 'node', loader: { '.json': 'json' } });
@@ -19,9 +20,21 @@ test('every memoised component that draws translated words subscribes to the lan
     const text = readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
     if (!/\bmemo\(/.test(text) || !/\btr\(/.test(text)) continue;
     // each memo() component body (or the one the memo wraps) must read the language from the store, else a live switch changes no prop and nothing redraws
-    const bodies = [...text.matchAll(/memo\((?:function\s+\w+|\w+)/g)].length;
-    const reads = [...text.matchAll(/useStore\(\s*\(?s\)?\s*=>\s*s\.language\s*\)/g)].length;
-    if (reads < bodies) missing.push(`${file}: ${bodies} memo(), ${reads} language reads`);
+    // A subscription in a sibling is not enough. A pure icon or wrapper, on the other hand,
+    // need not subscribe merely because a translated child lives in the same file.
+    const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const declarations = new Map(source.statements.filter(ts.isFunctionDeclaration).map(fn => [fn.name?.text, fn]));
+    const visit = node => {
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'memo') {
+        const arg = node.arguments[0];
+        const fn = ts.isIdentifier(arg) ? declarations.get(arg.text) : arg;
+        const body = fn?.body?.getText(source) ?? '';
+        if (/\btr\(/.test(body) && !/useStore\(\s*\(?s\)?\s*=>\s*s\.language\s*\)/.test(body))
+          missing.push(file + ': ' + (fn.name?.text ?? node.getStart(source)));
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
   }
   assert.deepEqual(missing, []);
 });

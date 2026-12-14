@@ -24,6 +24,10 @@ test('HTTP gateway lists all models, routes both protocols exactly, and isolates
   const b=await call('/api/runtime/load',{variantId:'qwen36-q4_k_m',gpuIds:[],config,executionMode:'multiple'});assert.equal(b.status,200,JSON.stringify(b.body));
   const list=(await call('/v1/models')).body.data;assert.equal(list.length,2);assert.deepEqual(new Set(list.map(i=>i.id)),new Set([a.body.instance.apiModelId,b.body.instance.apiModelId]));
   assert.equal((await call('/v1/chat/completions',{model:'missing',messages:[{role:'user',content:'hello'}]})).status,409);
+  // Do not silently select the first row after the OpenAI/Anthropic route split.
+  const missingId=await call('/v1/chat/completions',{messages:[{role:'user',content:'hello'}]});
+  assert.equal(missingId.status,409,JSON.stringify(missingId.body));
+  assert.equal((await call('/v1/messages',{model:a.body.instance.family,messages:[{role:'user',content:'hello'}]})).status,409,'a family is not an API model ID');
   assert.equal((await call('/v1/messages',{messages:[{role:'user',content:'hello'}]})).status,409);
   assert.equal((await call('/v1/v1/messages',{messages:[{role:'user',content:'hello'}]})).status,409,'an Anthropic client given the /v1 base reaches the same route');
   assert.notEqual((await call('/v1/v1/chat/completions',{model:'missing',messages:[{role:'user',content:'hello'}]})).status,409,'only the messages path is aliased');

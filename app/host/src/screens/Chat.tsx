@@ -765,6 +765,7 @@ function SentQuotes({ quotes, numbered, sources, exists }: SentQuotesProps) {
 }
 
 const ToolCard = memo(function ToolCard({ tool: t }: { tool: ToolCall }) {
+  useStore(s => s.language);
   const pending = t.state === 'proposed';
   if (pending) return <p className="approval-wait small muted" role="status"><Icon name="clock" size={14} />{tr("Waiting for your answer below")}</p>;
   const running = t.state === 'running';

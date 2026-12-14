@@ -115,8 +115,16 @@ export function createDiskSpaceCache(statfsImpl) {
     if (hit && now - hit.at < DISK_SPACE_TTL_MS) return hit.value;
     try {
       const s = statfsImpl(path);
-      const free = Number(s.bavail) * Number(s.bsize), total = Number(s.blocks) * Number(s.bsize);
-      if (!Number.isFinite(free) || !Number.isFinite(total)) return null;
+      const blockSize = Number(s.bsize);
+      if (!Number.isFinite(blockSize) || blockSize <= 0) return null;
+      // Some filesystems report availability but not total capacity (or vice versa).
+      // Never turn a missing or negative count into a full drive with zero bytes free.
+      const bytes = blocks => {
+        const value = blocks == null ? NaN : Number(blocks) * blockSize;
+        return Number.isFinite(value) && value >= 0 ? value : null;
+      };
+      const free = bytes(s.bavail), total = bytes(s.blocks);
+      if (free === null && total === null) return null;
       const value = { free, total };
       cache.set(path, { at: now, value });
       if (cache.size > 16) cache.delete(cache.keys().next().value);

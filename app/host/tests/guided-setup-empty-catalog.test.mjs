@@ -14,7 +14,8 @@ const root=resolve(import.meta.dirname,'..');
 function stubFor(file,overrides){
  const source=readFileSync(resolve(root,'src/lib',file),'utf8');
  const names=new Set([...source.matchAll(/export\s+(?:async\s+)?(?:function\*?|const|let|var|class)\s+([A-Za-z_$][\w$]*)/g)].map(m=>m[1]));
- for(const m of source.matchAll(/export\s*\{([^}]*)\}/g))for(const part of m[1].split(','))names.add(part.split(/\s+as\s+/).pop().trim());
+ // The split store also exposes its controllers via export const { … } = … .
+ for(const m of source.matchAll(/export\s*(?:const\s+)?\{([^}]*)\}/g))for(const part of m[1].split(','))names.add(part.split(/\s+as\s+/).pop().trim());
  names.delete('');
  const lines=[...names].filter(n=>!(n in overrides)).map(n=>`export const ${n}=(...a)=>Promise.resolve({});`);
  for(const [n,v] of Object.entries(overrides))lines.push(`export const ${n}=${v};`);

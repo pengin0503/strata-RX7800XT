@@ -14,6 +14,8 @@ import { continueTaskInNewChat, pushToast, useStore } from '../lib/store';
 import { blankTask as blank, type Task } from '../lib/tasks';
 import { TaskEditor } from '../components/TaskEditor';
 import { scheduleText, TaskDetail } from '../components/TaskDetail';
+import { useImeKeys } from '../lib/ime-keys';
+
 function formatTaskDate(value: string | null | undefined, options?: Intl.DateTimeFormatOptions): string | null {
     if (!value)
         return null;
@@ -71,6 +73,7 @@ function TasksInfoPopover({ label, text }: { label: string; text: string }) {
 }
 
 export function TasksScreen() {
+    const ime = useImeKeys();
     const location = useLocation();
     const library = useStore(s => s.library);
     const nativeReady = useNative(n => !!n?.instances?.some(i => i.status === 'ready'));
@@ -172,8 +175,8 @@ export function TasksScreen() {
       <Btn variant="primary" icon={currentTask.status === 'running' ? 'stop' : 'bolt'} disabled={pending || !canRun && currentTask.status !== 'running'} onClick={() => void action(() => api.post(`/api/tasks/${currentTask.id}/${currentTask.status === 'running' ? 'stop' : 'run'}`))}>{tr(currentTask.status === 'running' ? 'Stop' : 'Run now')}</Btn>
     </div> : null;
     const scheduleInfoText = `${library?.mode === 'simulated' && !nativeReady ? tr('Example model · sample answers. ') : ''}${tr("Runs while Strata’s host is open. Runs saved instructions using the loaded model.")}`;
-    return <Screen width={view === 'board' && !currentTask ? 'full' : 'normal'} title={currentTask ? <span className="sr-only">{currentTask.title}</span> : "Tasks"} titleDetail={currentTask ? undefined : view === 'board' ? <TasksInfoPopover label={tr("How the board works")} text={tr('Cards move on their own as things happen. A card in Needs attention stays there until you deal with it or dismiss it.')}/> : <TasksInfoPopover label={tr("How scheduled tasks work")} text={scheduleInfoText}/>} actions={currentTask ? taskHeader : <div className="tasks-actions"><Seg ariaLabel="View" value={view} onChange={setView} options={[{ value: 'board', label: 'Board', icon: 'panel' }, { value: 'schedule', label: 'Schedule', icon: 'clock' }]}/><input className="st-input tasks-search" type="search" aria-label={tr("Search tasks")} placeholder={tr("Search tasks…")} value={query} onChange={e => setQuery(e.target.value)} onKeyDown={e => {
-        if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.keyCode === 229 || e.key === 'Process') {
+    return <Screen width={view === 'board' && !currentTask ? 'full' : 'normal'} title={currentTask ? <span className="sr-only">{currentTask.title}</span> : "Tasks"} titleDetail={currentTask ? undefined : view === 'board' ? <TasksInfoPopover label={tr("How the board works")} text={tr('Cards move on their own as things happen. A card in Needs attention stays there until you deal with it or dismiss it.')}/> : <TasksInfoPopover label={tr("How scheduled tasks work")} text={scheduleInfoText}/>} actions={currentTask ? taskHeader : <div className="tasks-actions"><Seg ariaLabel="View" value={view} onChange={setView} options={[{ value: 'board', label: 'Board', icon: 'panel' }, { value: 'schedule', label: 'Schedule', icon: 'clock' }]}/><input className="st-input tasks-search" type="search" aria-label={tr("Search tasks")} placeholder={tr("Search tasks…")} value={query} onChange={e => setQuery(e.target.value)} {...ime.events} onKeyDown={e => {
+        if (ime.owns(e) || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.keyCode === 229 || e.key === 'Process') {
             if (e.key === 'Enter' || e.key === 'Escape')
                 e.stopPropagation();
             return;

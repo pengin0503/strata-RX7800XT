@@ -60,6 +60,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     memory_plan_test
     slot_sample_runs_test
     verify_mapped_test
+    verify_commit_words_test
     device_hits_plan_test
     batch_layout_fast_test
     guarded_head_test

@@ -296,6 +296,45 @@ void published_handoff_cases() {
     std::puts("published H2D handoff: 2 redundant runtime calls removed; mixed/retry publication preserved");
 }
 #ifdef __linux__
+void pack_capacity_cases() {
+    const char* prior = std::getenv("STRATA_UNIVERSAL_H2D_PACK");
+    const bool had_prior = prior != nullptr;
+    const std::string old = prior ? prior : "";
+    auto run = [](bool pack, bool oom, bool warm) {
+        CHECK(setenv("STRATA_UNIVERSAL_H2D_PACK", pack ? "1" : "0", 1) == 0);
+        UniversalDoubleBufH2D ring;
+        bool staged = false;
+        std::string err;
+        std::vector<uint8_t> src(512), dst(256), expected(256);
+        BlobPart parts[8];
+        for (size_t i = 0; i < src.size(); ++i) src[i] = uint8_t(i * 13 + 7);
+        for (size_t i = 0; i < 8; ++i) {
+            parts[i] = {src.data() + i * 64, 32, i * 32};
+            std::memcpy(expected.data() + i * 32, parts[i].p, 32);
+        }
+        if (warm) CHECK(ring.ensure_capacity(32, current, err, H2DStagingGrowth::Exact));
+        if (oom) fail_alloc_above = 2 * 64 + 63;
+        const int a = allocations, f = allocation_failures, before = submitted;
+        CHECK(ring.try_submit(dst.data(), parts, 8, 256, 256, staged, err, true,
+                              H2DStagingGrowth::Exact) && staged);
+        const int commands = submitted - before;
+        CHECK(allocations - a == (warm ? 0 : 1));
+        CHECK(allocation_failures - f == (oom ? 1 : 0));
+        CHECK(pinned <= (pack && !oom && !warm ? 2 * 256 + 63 : 2 * 64 + 63));
+        std::fill(src.begin(), src.end(), 0xff);
+        CHECK(ring.sync_and_handoff(err) && dst == expected);
+        fail_alloc_above = (std::numeric_limits<size_t>::max)();
+        return commands;
+    };
+    const int exact = run(false, false, false);
+    const int packed = run(true, false, false);
+    const int fallback = run(true, true, false);
+    const int warm = run(true, false, true);
+    CHECK(exact == 8 && packed == 1 && fallback == 4 && warm == 4);
+    if (had_prior) CHECK(setenv("STRATA_UNIVERSAL_H2D_PACK", old.c_str(), 1) == 0);
+    else CHECK(unsetenv("STRATA_UNIVERSAL_H2D_PACK") == 0);
+    std::printf("fresh H2D pack: %d -> %d copies, OOM fallback=%d, warm reuse=%d\n", exact, packed, fallback, warm);
+}
 void adjacent_pack_cases() {
     const char* prior = std::getenv("STRATA_UNIVERSAL_H2D_PACK");
     const bool had_prior = prior != nullptr;
@@ -389,6 +428,7 @@ int main() {
     CHECK(current == 1 && !pinned && dma.empty());
 #ifdef __linux__
     adjacent_pack_cases();
+    pack_capacity_cases();
     CHECK(current == 1 && !pinned && dma.empty());
 #endif
     growth_cases();

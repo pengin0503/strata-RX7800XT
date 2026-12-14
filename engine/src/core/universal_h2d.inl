@@ -123,7 +123,8 @@ struct UniversalDoubleBufH2D {
     }
 
     bool ensure_capacity(size_t want_bytes, int device, std::string& err,
-                         H2DStagingGrowth growth = H2DStagingGrowth::Environment) {
+                         H2DStagingGrowth growth = H2DStagingGrowth::Environment,
+                         size_t preferred_bytes = 0) {
         if (poisoned_.load(std::memory_order_acquire)) {
             err = "UniversalDoubleBufH2D: ring is poisoned after an unfenced pinned DMA failure";
             return false;
@@ -150,6 +151,9 @@ struct UniversalDoubleBufH2D {
         if (geometric && reserved != 0) {
             target = std::max(exact, align_up_zen5_cl(std::min(
                 reserved + reserved / 2, kMallCapHalfBufferBytes)));
+        }
+        if (preferred_bytes > target) {
+            target = align_up_zen5_cl(std::min(preferred_bytes, kMallCapHalfBufferBytes));
         }
         if (!drain(err)) return false;
         if (raw) {
@@ -215,9 +219,27 @@ struct UniversalDoubleBufH2D {
             direct = direct && is_pinned_host_ptr(parts[i].p);
         }
         direct = direct && largest > 0;
-        // Only pack caller-owned pageable pieces, with no extra pinned memory.
         const bool pack = !direct && count > 1 && universal_h2d_pack_enabled();
-        if (!ensure_capacity(direct ? 0 : largest, device, err, growth)) return false;
+        size_t preferred = 0;
+        if (pack && largest > reserved) {
+            // When an allocation is already necessary, size for a contiguous
+            // run rather than just the largest individual piece. Bound this
+            // optional increase to 256 KiB per slot; never grow a usable ring
+            // solely for packing. Existing OOM retry uses the required size.
+            constexpr size_t kPackPreferredCap = 256u * 1024u;
+            size_t run = 0;
+            uint64_t prev_end = 0;
+            for (int i = 0; i < count; ++i) {
+                const auto& p = parts[i];
+                if (!p.n) continue;
+                if (p.at != prev_end) run = 0;
+                run += static_cast<size_t>(std::min<uint64_t>(p.n, kPackPreferredCap - run));
+                preferred = std::max(preferred, run);
+                prev_end = p.at + p.n;
+                if (preferred == kPackPreferredCap) break;
+            }
+        }
+        if (!ensure_capacity(direct ? 0 : largest, device, err, growth, preferred)) return false;
         if (!active || legacy_published) {
             // Respect earlier legacy-stream writes (e.g. loan boundary scrub) before the batch.
             e = cudaEventRecord(handoff_ev, (cudaStream_t) 0);

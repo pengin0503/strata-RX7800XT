@@ -40,6 +40,7 @@ struct ReaderStats {
     uint64_t keepalive_reads = 0; ///< pages read only to keep the SSD awake (not in `reads`, `bytes` or latencies)
     double keepalive_us_max = 0;  ///< the slowest of them
     std::vector<float> read_us;   ///< last <= 65,536 read latencies, for percentiles
+    uint64_t retired_page_hits = 0; ///< row-cache misses served by completed I/O slots (not included in cache_hits)
     double percentile(double q) const;
 };
 

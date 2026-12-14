@@ -1,6 +1,7 @@
 // src/ngram/ple_reader.cpp - see include/strata/ngram/ple_reader.hpp.
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/ngram/ple_job_order.hpp"
+#include "strata/ngram/ple_retired_pages.hpp"
 #include "strata/ngram/ple_cp2.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/core/progress.hpp"   // #4682: a completed table read is progress for the serve watchdog
@@ -21,6 +22,7 @@
 #include <mutex>
 #include <thread>
 #include <memory>
+#include <new>
 #include <stdexcept>
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
@@ -547,6 +549,7 @@ struct PleReader::Impl {
     bool indexed_job_order = false;
     uint32_t next_ticket = 1;
     RowCache cache;
+    std::unique_ptr<PleRetiredPages> retired_pages;  // indexes only free, completed I/O slots
     ReaderStats stats;
     size_t ring_pos = 0;
     double delay_us = 0;
@@ -606,6 +609,7 @@ struct PleReader::Impl {
             if (queue[queue_head].keepalive) {
                 const uint32_t s = free_slots.back();
                 free_slots.pop_back();
+                if (retired_pages) retired_pages->forget(inflight[s].offset, slot_buf(s));
                 inflight[s] = std::move(queue[queue_head++]);
                 Job& j = inflight[s];
                 j.issued_us = now_us();
@@ -628,6 +632,7 @@ struct PleReader::Impl {
             while (n < (int) avail && !queue[queue_head + (size_t) n].keepalive) {
                 const uint32_t s = free_slots.back();
                 free_slots.pop_back();
+                if (retired_pages) retired_pages->forget(inflight[s].offset, slot_buf(s));
                 slots[n] = s;
                 const Job& qj = queue[queue_head + (size_t) n];
                 batch[n] = strata::platform::ReadReq{qj.offset, slot_buf(s), qj.length, s};
@@ -724,6 +729,7 @@ struct PleReader::Impl {
             free_slots.push_back(s);
             return false;
         }
+        if (retired_pages) retired_pages->publish(j.offset, buf, std::min(c.bytes, j.length));
         uint32_t last_cached = EMPTY;
         if (j.has_inline_use) {
             std::memcpy(j.inline_use.dst, buf + j.inline_use.in_page, row_bytes);
@@ -1131,6 +1137,10 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     impl_->inflight.assign(max_inflight, Job{});
     for (uint32_t s = max_inflight; s-- > 0;) impl_->free_slots.push_back(s);
     impl_->cache.init(cache_rows, row_bytes);
+#if defined(__linux__)
+    if (env_flag_eq1("STRATA_PLE_RETIRED_PAGES"))
+        impl_->retired_pages.reset(new (std::nothrow) PleRetiredPages);
+#endif
     impl_->error.clear();
     impl_->keep_us = 0;
     impl_->last_issue_us = impl_->last_read_us = 0;
@@ -1182,6 +1192,7 @@ void PleReader::close() {
         }
     }
     m.file.close();
+    m.retired_pages.reset();  // discard borrowed pointers before releasing their backing slab
     DirectFile::free_aligned(m.slab);
     m.slab = nullptr;
     free_nopin_ram(m.ram_table);
@@ -1369,6 +1380,11 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
                 continue;
             }
             const uint64_t at = m.table_offset + (uint64_t) rows[i] * rb;
+            if (m.retired_pages && m.retired_pages->copy_row(at, rb, dst)) {
+                ++m.stats.retired_page_hits;
+                m.cache.insert(rows[i], dst);
+                continue;
+            }
             const uint64_t first = at / PAGE * PAGE;
             const uint32_t length = (uint32_t) ((at + rb - 1) / PAGE * PAGE - first + PAGE);
             misses[n_miss++] = Miss{first, length, rows[i], (uint32_t) (at - first), (uint32_t) i, dst};
@@ -1414,6 +1430,11 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
                 continue;
             }
             const uint64_t at = m.table_offset + (uint64_t) rows[i] * rb;
+            if (m.retired_pages && m.retired_pages->copy_row(at, rb, dst)) {
+                ++m.stats.retired_page_hits;
+                m.cache.insert(rows[i], dst);
+                continue;
+            }
             const uint64_t first = at / PAGE * PAGE;
             const uint32_t length = (uint32_t) ((at + rb - 1) / PAGE * PAGE - first + PAGE);
             if (jobs.empty()) {

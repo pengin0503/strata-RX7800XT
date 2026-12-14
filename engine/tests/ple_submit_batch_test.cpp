@@ -71,6 +71,7 @@ double now_us() { return static_cast<double>(clock_us.load()); }
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "%d: %s (%s)\n", __LINE__, #expr, err.c_str()); return 1; } } while (0)
 
 int main() {
+    unsetenv("STRATA_PLE_RETIRED_PAGES");
     unsetenv("STRATA_PLE_RAM_NOPIN");
     unsetenv("STRATA_PLE_CP2_PATH");
     unsetenv("STRATA_PLE_PAIR_PAGES");
@@ -185,6 +186,46 @@ int main() {
         slots.clear();
         reader.close();
     }
+    // Retired slots, deliberately just one so replacement must invalidate
+    // both old pages before submission. No separate row cache.
+    for (bool reuse : {false, true}) for (bool worker : {false, true}) {
+        if (reuse) setenv("STRATA_PLE_RETIRED_PAGES", "1", 1);
+        else unsetenv("STRATA_PLE_RETIRED_PAGES");
+        mode = Mode::Normal;
+        calls = accepted = peak = max_batch = 0;
+        std::string err;
+        strata::ngram::PleReader reader;
+        CHECK(reader.open("mock", kOffset, 160001536, 1, 0, err, worker, kRow));
+        for (uint32_t row : {0u, 1u, 28u, 29u, 0u, 100u, 1u}) {
+            uint8_t raw[kRow];
+            auto ticket = reader.issue(&row, 1, raw);
+            CHECK(reader.collect(ticket, err));
+            for (unsigned j = 0; j < kRow; ++j)
+                CHECK(raw[j] == pattern(kOffset + row * kRow + j));
+        }
+        auto stats = reader.snapshot();
+        CHECK(accepted == (reuse ? 4u : 7u));
+        CHECK(stats.bytes == (reuse ? 5u : 8u) * 4096u);
+        CHECK(stats.retired_page_hits == (reuse ? 3u : 0u));
+        // Large planner must also reuse the completed slot.
+        uint32_t same[65];
+        std::fill_n(same, 65, 2u);
+        uint8_t many[65 * kRow];
+        CHECK(reader.collect(reader.issue(same, 65, many), err));
+        for (unsigned i = 0; i < 65 * kRow; ++i)
+            CHECK(many[i] == pattern(kOffset + 2u * kRow + i % kRow));
+        CHECK(accepted == (reuse ? 4u : 8u));
+        // Closing and reopening the same object must not keep any old index.
+        reader.close();
+        CHECK(reader.open("mock", kOffset, 160001536, 1, 0, err, worker, kRow));
+        uint8_t raw[kRow];
+        uint32_t row = 2;
+        const auto before = accepted;
+        CHECK(reader.collect(reader.issue(&row, 1, raw), err));
+        CHECK(accepted == before + 1);
+        reader.close();
+    }
+    unsetenv("STRATA_PLE_RETIRED_PAGES");
     // Real reader against mocked DirectFile, bounded chunks with a short tail.
     for (bool indexed : {false, true}) for (bool worker : {false, true}) {
         if (indexed) setenv("STRATA_PLE_INDEXED_JOB_ORDER", "1", 1);

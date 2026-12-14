@@ -44,12 +44,20 @@ bool MtpDrafter::make_q4_dense(const std::vector<uint8_t>& blob, std::string& er
 bool MtpDrafter::make_q4_head(std::string& err, bool packed) {
 #ifdef STRATA_MTP_Q4
     const int64_t N = g_->n_embd;
-    if (N % 32 != 0) { err = "mtp: --mtp-q4 cannot read the head's format"; return false; }
+    if (N <= 0 || N % 32 != 0) { err = "mtp: --mtp-q4 cannot read the head's format"; return false; }
     const size_t in_row = head_->row_bytes(), out_row = (size_t) (N / 32) * 18;
     namespace pack = strata::kernels::mtp_q4_packed;
     const int64_t chunk = packed ? pack::gather_rows_per_chunk(n_dvocab_, in_row) : n_dvocab_;
-    if (chunk <= 0) { err = "mtp: invalid draft head shape"; return false; }
-    std::vector<uint8_t> src((size_t) chunk * in_row), dst((size_t) n_dvocab_ * out_row);
+    if (chunk <= 0 || in_row == 0 || (size_t) n_dvocab_ > SIZE_MAX / std::max(in_row, out_row)) {
+        err = "mtp: invalid draft head shape";
+        return false;
+    }
+    // The generic host buffer mirrors the device allocation: one array
+    // with enough room for either representation, not both. The packed
+    // path instead reuses a small scratch buffer for each native gather.
+    std::vector<uint8_t> dst((size_t) n_dvocab_ * (packed ? out_row : std::max(in_row, out_row)));
+    std::vector<uint8_t> scratch(packed ? (size_t) chunk * in_row : 0);
+    auto* src = packed ? scratch.data() : dst.data();
     std::vector<float> row((size_t) N);
     std::vector<uint8_t> q4(packed ? out_row : 0);
     // The distillation format is canonical Q4_0. Optionally repack only
@@ -63,42 +71,34 @@ bool MtpDrafter::make_q4_head(std::string& err, bool packed) {
         if (packed)
             strata::kernels::gather_rows(static_cast<const uint8_t*>(head_->weights()), in_row, dvocab_ + first,
                                          count, dhead_, cs_);
-        if (cudaMemcpyAsync(src.data(), dhead_, (size_t) count * in_row, cudaMemcpyDeviceToHost, cs_) != cudaSuccess ||
+        if (cudaMemcpyAsync(src, dhead_, (size_t) count * in_row, cudaMemcpyDeviceToHost, cs_) != cudaSuccess ||
             cudaStreamSynchronize(cs_) != cudaSuccess) {
             (void) cudaGetLastError();
             err = "mtp: reading the draft head";
             return false;
         }
-        for (int64_t r = 0; r < count; ++r) {
+        // Decode the entire row before overwriting it. Walk backwards when
+        // expanding in place (e.g. IQ4_XS), forwards when shrinking (Q6_K).
+        for (int64_t i = 0; i < count; ++i) {
+            const int64_t r = !packed && out_row > in_row ? count - 1 - i : i;
             auto* target = dst.data() + (size_t) (first + r) * out_row;
-            const auto* source = src.data() + (size_t) r * in_row;
+            const auto* source = src + (size_t) r * in_row;
             if (!mtp_to_float(head_->type(), source, row.data(), N)) { err = "mtp: --mtp-q4 cannot read the head's format"; return false; }
             mtp_quant_q4_0(row.data(), pack_now ? q4.data() : target, N);
             if (pack_now) pack::pack_row(q4.data(), target);
         }
     }
+    dst.resize((size_t) n_dvocab_ * out_row);
     if (distill) {
         const auto h = mtp_distill::header((int) N, (int) n_vocab_, dvocab_host_, dst);
         if (const auto* out = mtp_distill::capture_path()) {
             if (!mtp_distill::capture().open(out, h, dvocab_host_, dst, err)) return false;
             std::fprintf(stderr, "strata mtp: capturing draft input and teacher logits (serial windows only)\n");
         } else {
-            std::vector<uint16_t> base_scales;
-            base_scales.reserve(dst.size() / 18);
-            for (size_t off = 0; off < dst.size(); off += 18) {
-                uint16_t s = 0;
-                std::memcpy(&s, dst.data() + off, 2);
-                base_scales.push_back(s);
-            }
-            if (!mtp_distill::load(mtp_distill::head_path(), h, dst, err)) return false;
             size_t modified = 0;
-            for (size_t bi = 0; bi < base_scales.size(); ++bi) {
-                uint16_t s = 0;
-                std::memcpy(&s, dst.data() + bi * 18, 2);
-                if (s != base_scales[bi]) ++modified;
-            }
+            if (!mtp_distill::load(mtp_distill::head_path(), h, dst, err, &modified)) return false;
             std::fprintf(stderr, "strata mtp: loaded distilled Q4_0 draft head (%zu rows, %zu/%zu scales updated, %s)\n",
-                         dvocab_host_.size(), modified, base_scales.size(), packed ? "packing Wave32" : "canonical Q4_0");
+                         dvocab_host_.size(), modified, dst.size() / 18, packed ? "packing Wave32" : "canonical Q4_0");
         }
         if (packed) {
             for (size_t off = 0; off < dst.size(); off += out_row) {

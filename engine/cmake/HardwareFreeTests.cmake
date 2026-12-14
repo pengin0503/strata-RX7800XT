@@ -44,6 +44,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     sampler_scratch_cache_test
     prompt_wire_test
     batch_graph_key_test
+    native_core_review_test
     slot_sample_runs_test
     verify_mapped_test
     batch_layout_fast_test

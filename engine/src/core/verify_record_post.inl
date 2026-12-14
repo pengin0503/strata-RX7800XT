@@ -70,12 +70,7 @@
             stamp(l, 20, grp);
             if (!l2pf.empty() && !prof_on_ && l + 1 < le_ && l2pf[(size_t) (l + 1)].n > 0 && sh_cs_ != nullptr &&
                 ev_fork_ != nullptr && ev_join_ != nullptr) {
-                note_prio_fork(cs);
-                if (cudaEventRecord(ev_fork_, cs) != cudaSuccess ||
-                    cudaStreamWaitEvent(sh_cs_, ev_fork_, 0) != cudaSuccess) {
-                    err = "verify: L2 prefetch fork failed";
-                    return false;
-                }
+                if (!fork_shared()) return false;
 #if defined(STRATA_USE_HIP)
                 // The GPU's hit count (entries, not groups) remains live until ev_join_.
                 // stage_inputs() resets m_flag_ before each graph launch; sample it on replay.
@@ -85,11 +80,7 @@
                 else
 #endif
                     strata::kernels::l2_prefetch_ranges(l2pf[(size_t) (l + 1)], sh_cs_);
-                note_prio_tail(sh_cs_, -1);
-                if (cudaEventRecord(ev_join_, sh_cs_) != cudaSuccess) {
-                    err = "verify: L2 prefetch join record failed";
-                    return false;
-                }
+                if (!finish_shared()) return false;
                 l2pf_forked = true;
             }
             const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;
@@ -146,18 +137,9 @@
                 ev_fork_ != nullptr && ev_join_ != nullptr) {
                 // BW-5: the wait for the CPU's rows starts here: pull the next layer's dense weights into L2 meanwhile (joined
                 // below the CPU rows via ev_join_, independent of sh_stream_on())
-                note_prio_fork(cs);
-                if (cudaEventRecord(ev_fork_, cs) != cudaSuccess ||
-                    cudaStreamWaitEvent(sh_cs_, ev_fork_, 0) != cudaSuccess) {
-                    err = "verify: L2 prefetch fork failed";
-                    return false;
-                }
+                if (!fork_shared()) return false;
                 strata::kernels::l2_prefetch_ranges(l2pf[(size_t) (l + 1)], sh_cs_);
-                note_prio_tail(sh_cs_, -1);
-                if (cudaEventRecord(ev_join_, sh_cs_) != cudaSuccess) {
-                    err = "verify: L2 prefetch join record failed";
-                    return false;
-                }
+                if (!finish_shared()) return false;
                 l2pf_forked = true;
             }
             const bool fuse_rows = !device_plan_ && fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;   // 143-amdk
@@ -193,7 +175,7 @@
         }
         // Wait when either the shared-expert fork or the L2 prefetch fork ran on sh_cs_ (graph capture requires
         // every forked side stream to join back into cs before cudaStreamEndCapture).
-        if ((sh_stream_on() || l2pf_forked) && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr) {
+        if (sh_fork || l2pf_forked) {
             if (cudaStreamWaitEvent(cs, ev_join_, 0) != cudaSuccess) {
                 err = "verify: side stream join wait failed";
                 return false;
@@ -480,7 +462,7 @@
                                              ? m_nf_ + (size_t) h0 * strata::kernels::kNonfiniteBlocks
                                              : nullptr;
                 if (head_->is_split() && T <= head_->max_split_t()) {
-                    head_->run_verify_split(xq_, xil_, head_logits_, h0, HT, g_mmvq_il(), arg_scratch_, m_out_ + h0,
+                    head_->run_verify_split(xq_, xil_, head_logits_, h0, HT, mmvq_il, arg_scratch_, m_out_ + h0,
                                             nf_dst, cs);
                 } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
                                                                            nf_dst, strata::kernels::kNonfiniteBlocks)) {
@@ -489,7 +471,7 @@
                     }
                     head_bitplane_used_ = true;
                 } else {
-                    if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
+                    if (mmvq_il && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
                         if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs);
                         strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl, (int) N,
                                                         (int) n_vocab_, (int) HT, cs);

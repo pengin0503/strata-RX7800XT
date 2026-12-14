@@ -51,29 +51,37 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
     }
     if ((uint64_t) n_layers > (std::numeric_limits<uint64_t>::max)() / (uint64_t) n_expert ||
         (uint64_t) n_ranked > (uint64_t) n_layers * (uint64_t) n_expert ||
-        (size_t) n_ranked > (std::numeric_limits<size_t>::max)() / 2) {
+        (size_t) n_ranked > (std::numeric_limits<size_t>::max)() / sizeof(std::pair<int32_t, int32_t>)) {
         err = "read_expert_profile: ranked pair count exceeds model expert count";
         return false;
     }
-    ranked.assign(n_ranked, {0, 0});
-    std::vector<uint16_t> raw((size_t) n_ranked * 2);
-    if (n_ranked > 0 && std::fread(raw.data(), 2, (size_t) n_ranked * 2, fc.f) != (size_t) n_ranked * 2) {
+    // Decode into a candidate and commit both outputs together. The pairs
+    // are uint16 LE fields; sorting the packed words after decoding checks
+    // uniqueness without a second map proportional to the model dimensions.
+    std::vector<uint32_t> raw(n_ranked);
+    if (n_ranked > 0 && std::fread(raw.data(), sizeof(uint32_t), n_ranked, fc.f) != n_ranked) {
         err = "read_expert_profile: the ranked list is truncated";
         return false;
     }
-    std::fclose(fc.f);
-    fc.f = nullptr;
+    std::vector<std::pair<int32_t, int32_t>> candidate;
+    candidate.reserve(n_ranked);
     for (uint32_t i = 0; i < n_ranked; ++i) {
-        const int32_t l = (int32_t) raw[(size_t) i * 2], e = (int32_t) raw[(size_t) i * 2 + 1];
-        if (l < 0 || l >= n_layers || e < 0 || e >= n_expert) {
+        const int32_t l = (int32_t) (raw[i] & 0xffffu), e = (int32_t) (raw[i] >> 16);
+        if (l >= n_layers || e >= n_expert) {
             char buf[256];
             std::snprintf(buf, sizeof buf, "read_expert_profile: pair %u is (layer %d, expert %d), out of range",
                           i, l, e);
             err = buf;
             return false;
         }
-        ranked[(size_t) i] = {l, e};
+        candidate.emplace_back(l, e);
     }
+    std::sort(raw.begin(), raw.end());
+    if (std::adjacent_find(raw.begin(), raw.end()) != raw.end()) {
+        err = "read_expert_profile: duplicate ranked pair";
+        return false;
+    }
+    ranked.swap(candidate);
     slots = (int64_t) want;
     return true;
 }
@@ -116,6 +124,7 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
 bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
                           const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err) {
     if (n_layers <= 0 || n_expert <= 0 || n_layers > 65535 || n_expert > 65535 ||
+        ranked.size() > (size_t) (n_layers * n_expert) ||
         ranked.size() > (size_t) (std::numeric_limits<int32_t>::max)()) {
         err = "write_expert_profile: the model's layout does not fit the format";
         return false;
@@ -129,7 +138,12 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
             err = "write_expert_profile: a ranked pair is out of range";
             return false;
         }
-        table[(size_t) (l * n_expert + e)] = (int32_t) r;
+        auto& rank = table[(size_t) (l * n_expert + e)];
+        if (rank != -1) {
+            err = "write_expert_profile: duplicate ranked pair";
+            return false;
+        }
+        rank = (int32_t) r;
         pairs.push_back((uint16_t) l);
         pairs.push_back((uint16_t) e);
     }

@@ -298,7 +298,11 @@ public:
     }
 
     std::size_t trim_to_limits() noexcept {
-        const std::size_t max_shapes = hip_graph_explicitly_disabled() ? 0u : effective_max_shapes();
+        return trim_to_count(hip_graph_explicitly_disabled() ? 0u : effective_max_shapes());
+    }
+
+private:
+    std::size_t trim_to_count(std::size_t max_shapes) noexcept {
         std::size_t evicted = 0u;
         while (!lru_.empty() &&
                (lru_.size() > max_shapes || current_vram_bytes_ > vram_budget_bytes_)) {
@@ -309,12 +313,14 @@ public:
         return evicted;
     }
 
+public:
     Handle* find(const ShapeGraphKey& key) {
-        if (hip_graph_explicitly_disabled() || effective_max_shapes() == 0u) {
+        const std::size_t max_shapes = hip_graph_explicitly_disabled() ? 0u : effective_max_shapes();
+        if (max_shapes == 0u) {
             ++stats_.misses;
             return nullptr;
         }
-        trim_to_limits();
+        trim_to_count(max_shapes);
         const auto it = index_.find(key);
         if (it == index_.end()) {
             ++stats_.misses;
@@ -344,41 +350,23 @@ public:
             ++stats_.fallbacks;
             return false;
         }
-        // Check whether live VRAM can accommodate est_vram_bytes even after evicting cached graphs.
-        const std::uint64_t non_graph_vram = (live_vram_used_bytes > current_vram_bytes_)
-            ? (live_vram_used_bytes - current_vram_bytes_)
-            : 0u;
-        if (live_vram_used_bytes > 0u &&
-            (non_graph_vram > vram_cap_bytes_ ||
-             est_vram_bytes > vram_cap_bytes_ - non_graph_vram)) {
+        // Live usage includes evictable graphs, but may be unavailable (0)
+        // or stale. Always count at least the bytes we know we hold. Separate
+        // out the non-evictable part once, before replacing any existing entry.
+        const std::uint64_t non_graph_vram = live_vram_used_bytes > current_vram_bytes_
+            ? live_vram_used_bytes - current_vram_bytes_ : 0u;
+        if (non_graph_vram > vram_cap_bytes_ - est_vram_bytes) {
             destroy_(handle);
             ++stats_.fallbacks;
             return false;
         }
 
-        // Replace existing entry for the same key if present.
-        std::uint64_t freed_bytes = 0u;
+        const std::uint64_t keep_bytes =
+            std::min(vram_budget_bytes_, vram_cap_bytes_ - non_graph_vram) - est_vram_bytes;
         const auto existing = index_.find(key);
-        if (existing != index_.end()) {
-            freed_bytes += existing->second->vram_bytes;
-            erase_iter(existing->second, false);
-        }
-
-        auto live_after_evict = [&](std::uint64_t freed) noexcept -> std::uint64_t {
-            if (live_vram_used_bytes == 0u) return 0u;
-            return (live_vram_used_bytes > freed) ? (live_vram_used_bytes - freed) : 0u;
-        };
-
-        while (!lru_.empty() &&
-               (lru_.size() >= max_shapes ||
-                current_vram_bytes_ > vram_budget_bytes_ - est_vram_bytes ||
-                (live_vram_used_bytes > 0u &&
-                 (live_after_evict(freed_bytes) > vram_cap_bytes_ ||
-                  est_vram_bytes > vram_cap_bytes_ - live_after_evict(freed_bytes))))) {
-            auto victim = std::prev(lru_.end());
-            freed_bytes += victim->vram_bytes;
-            erase_iter(victim, true);
-        }
+        if (existing != index_.end()) erase_iter(existing->second, false);
+        while (!lru_.empty() && (lru_.size() >= max_shapes || current_vram_bytes_ > keep_bytes))
+            erase_iter(std::prev(lru_.end()), true);
 
         lru_.push_front(Entry{key, std::move(handle), est_vram_bytes});
         index_.emplace(key, lru_.begin());

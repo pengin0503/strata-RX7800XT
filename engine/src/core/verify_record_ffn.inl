@@ -4,26 +4,16 @@
         stamp(l, 32, grp);   // the profile only: the FFN-side read ends here, the router starts
         // with CPU experts in the window the shared expert forks off once the doorbell is published (it no longer
         // competes with it for the GPU's first microseconds); STRATA_SH_FORK_LATE=0 forks at the top as before
-        const bool sh_fork_late_env = [] {
-            const char* e = std::getenv("STRATA_SH_FORK_LATE");
-            return !e || e[0] != '0';
-        }();
-        const bool sh_fork = sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr;
-        const bool sh_fork_late = sh_fork && sh_fork_late_env && !ar_on();
         cudaStream_t sh_stream = sh_fork ? sh_cs_ : cs;
-        if (sh_fork && !sh_fork_late) {
-            note_prio_fork(cs);
-            cudaEventRecord(ev_fork_, cs);
-            cudaStreamWaitEvent(sh_cs_, ev_fork_, 0);
-        }
+        if (sh_fork && !sh_fork_late && !fork_shared()) return false;
         // the window's rows routed in 2 launches (one router GEMV reading the weight once, one
         // top-10) instead of 2 per token; every row's arithmetic is the single-token call's (STRATA_DEC_BATCH=0: old)
         const WeightRef* w_router = v.get("ffn_gate_inp.weight");
         // S26 STRATA_LFUSE=1: the shared expert's gate row rides in the router GEMV launch, its sigmoid + row scale
         // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
-        const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
+        const WeightRef* w_sgi = lfuse_gate && n > 1 && n <= 8 ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
         bool sg_ready = false;
-        const bool native_router_256 = native_router_256_on() && NE == 256 && K == 8 &&
+        const bool native_router_256 = use_router_256 &&
                                        w_router != nullptr && w_router->kind == WeightKind::Bf16InF32 &&
                                        native_router_topk_supported((int) NE, (int) K);
         const bool native_router_batched = dec_batch && n > 1 && w_router != nullptr && native_router_enabled() &&
@@ -58,12 +48,11 @@
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
         }
         stamp(l, 33, grp);   // the routing (projection + top-k) done; what follows in 17 is the plan / doorbell
-        strata::dispatch::notef("router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld", (long) native_router_batched, (long) sg_ready, (long) (g_route_prior() > 0.0f));
+        strata::dispatch::notef("router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld", (long) native_router_batched, (long) sg_ready, (long) (route_prior > 0.0f));
         // STRATA_ROUTE_PRIOR=lambda (changes the output): the top-10 picked again with a logit bonus for the resident
         // experts; the weights stay the router's (route_prior.cu).  g_route_prior() above: off unless STRATA_ROUTE_PRIOR is set
         // (measured on an RTX 3060 12 GB at 2.0: story +37.6%, code +35.2%; on an RTX PRO 5000 72 GB -1.9% / -0.5%, on 2x RTX A4000
         // -4.2% / +11.0%, so it only helps a card that streams most experts).
-        const float route_prior = g_route_prior();
         if (route_prior > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr)
             route_prior_top10(logits_ + tb * NE, hits_.d_res + l * g.n_expert, route_prior, ids_ + tb * K, w_ + tb * K, n, cs);
         const auto& rr_cfg = route_resident_cfg();
@@ -145,11 +134,7 @@
                 doorbell_publish_res(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
                                      m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
             }
-            if (sh_fork_late) {
-                note_prio_fork(cs);
-                cudaEventRecord(ev_fork_, cs);
-                cudaStreamWaitEvent(sh_cs_, ev_fork_, 0);
-            }
+            if (sh_fork_late && !fork_shared()) return false;
         }
         stamp(l, 17, grp);
         const auto& exp_lay = strata::kernels::cpu::expert_layout();
@@ -166,15 +151,14 @@
             nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
             nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
             nsw.q8_1 = sh_fork ? sh_xq_ : xq_;
-            nsw.q8_1_il = (sh_fork || !g_mmvq_il()) ? nullptr : xil_;
+            nsw.q8_1_il = (sh_fork || !mmvq_il) ? nullptr : xil_;
             // STRATA_VERIFY_QDEDUP=1 (not with the forked shared-expert stream, which quantizes into its own buffer): the
             // experts' q8_1 image of xm is made first and the shared expert's gate/up read it (quantize_q8_1_rows and
             // native_quantize_q8_1 write the same bytes)
-            qdedup = g_qdedup() && !sh_fork && exp_lay.native;
+            qdedup = qdedup_enabled && !sh_fork && exp_lay.native;
             // When STRATA_SH_STREAM=1 and STRATA_QFUSE_HC=1 both fire on a non-Hadamard layer, nat_xq_ already
             // holds xm's q8_1 image before ev_fork_ and is read-only for the rest of the layer.
-            const bool sh_q8_reuse = sh_fork && q8_ffn && exp_lay.native && !exp_lay.fmt[(size_t) l].had_gu &&
-                                     ([] { const char* e = std::getenv("STRATA_SH_Q8_REUSE"); return !e || e[0] != '0'; }());
+            const bool sh_q8_reuse = sh_reuse_enabled && q8_ffn && exp_lay.native && !exp_lay.fmt[(size_t) l].had_gu;
             if (qdedup && !q8_ffn) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
             if (!shared_expert_native_bf16_enabled()) {
                 // Rows [tb, te) are contiguous in mixed_ and sh_bf16_; one bulk launch avoids n-1 extra launches
@@ -184,16 +168,13 @@
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
                                     sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
                                     (qdedup || sh_q8_reuse) ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
-                                    (sg_ready ? 1 : 0) | (lfuse_on(n) && g_lfuse_pair() ? 2 : 0));
+                                    (sg_ready ? 1 : 0) | (lfuse_pair && n > 1 && n <= 8 ? 2 : 0));
                 sg_gated_[grp] = sg_ready;
             } catch (const std::exception& e) {
                 err = std::string("verify shared expert: ") + e.what();
                 return false;
             }
-            if (sh_fork) {
-                note_prio_tail(sh_cs_, -1);
-                cudaEventRecord(ev_join_, sh_cs_);
-            }
+            if (sh_fork && !finish_shared()) return false;
         }
         if (exp_lay.native) {
             // APR: Hadamard-folded gate/up take H (s * x); xm itself stays as it is (the shared expert above and the

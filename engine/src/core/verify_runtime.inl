@@ -94,21 +94,14 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
     if (n <= 0) { v->raise_flag_b_ordered(want); return; }   // an empty plan stays behind the copies already queued
     v->copy_used_ = true;
     uint8_t* stage = (uint8_t*) v->sink_.staging;                  // this group's half in a split window
-    // STRATA_DMA_BATCH (midhatn's #807, F12): the group's independent uploads as one cudaMemcpyBatchAsync.  Mode 0 is
-    // the loop the engine always ran, errors unchecked (it never stops the engine).  A batch mode whose uploads
-    // cannot be submitted stops the engine: flag B must not release the consumers to expert weights that were never
-    // copied.
-    const int batch_mode = strata::core::dma_batch_mode();
-    if (batch_mode == 0) {
-        for (int i = 0; i < n; ++i) cudaMemcpyAsync(stage + (size_t) i * bytes, src[i], bytes, cudaMemcpyHostToDevice, v->copy_);
-    } else {
-        const auto copied = strata::core::copy_expert_blobs(stage, src, n, bytes, v->copy_, batch_mode);
-        if (copied != cudaSuccess) {
-            std::fprintf(stderr, "strata DMA: expert upload failed: %s\n", cudaGetErrorString(copied));
-            std::fflush(stderr);
-            v->release_gpu_waits(5000);
-            std::abort();
-        }
+    // A failed submission must not look like a completed upload. Check
+    // the ordinary HIP / mode-0 loop just like the optional CUDA batch.
+    const auto copied = strata::core::copy_expert_blobs(stage, src, n, bytes, v->copy_, strata::core::dma_batch_mode());
+    if (copied != cudaSuccess) {
+        std::fprintf(stderr, "strata DMA: expert upload failed: %s\n", cudaGetErrorString(copied));
+        std::fflush(stderr);
+        v->release_gpu_waits(5000);
+        std::abort();
     }
     v->raise_flag_b_ordered(want);   // copy_used_ is set: the host function runs after this group's uploads
 }
@@ -181,48 +174,10 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
             for (int t = 0; t < T; ++t)
                 for (int64_t v = 0; v < n_vocab_; v += fault.first) h[(size_t) t * (size_t) n_vocab_ + (size_t) v] += fault.second;
     }
-    for (int t = 0; t < T; ++t) {
-        const float* row = h.data() + (size_t) t * (size_t) n_vocab_;
-        const int32_t tgt = targets[t];
-        if (tgt < 0 || (int64_t) tgt >= n_vocab_) continue;
-        int64_t top = 0;
-        for (int64_t v = 1; v < n_vocab_; ++v)
-            if (row[v] > row[top]) top = v;
-        const double maxv = row[top];
-        const bool has_extra = extra_id >= 0 && (int64_t) extra_id < n_vocab_;
-        double sum = 0.0, sum_without = 0.0;   // the second skips extra_id: no cancellation when it holds ~all mass
-        for (int64_t v = 0; v < n_vocab_; ++v) {
-            const double e = std::exp((double) row[v] - maxv);
-            sum += e;
-            if (v != (int64_t) extra_id) sum_without += e;
-        }
-        const double lse = maxv + std::log(sum);
-        const double extra = has_extra ? (double) row[extra_id] - lse : NAN;
-        const double without = has_extra && tgt != extra_id && sum_without > 0.0
-                                   ? (double) row[tgt] - (maxv + std::log(sum_without)) : NAN;
-        std::fprintf(out, "%lld\t%d\t%.9f\t%lld\t%.9f\t%d\t%.9f\t%.9f", (long long) (pos0 + t), (int) tgt,
-                     (double) row[tgt] - lse, (long long) top, maxv - lse, (int) (top == (int64_t) tgt), extra,
-                     without);
-        // STRATA_LOGPOS_TOPK=K: the K most likely tokens and their log-probabilities too (`id:logprob`), for a
-        // top-k comparison with another engine on the same tokens (docs/UNSLOTH_Q4.md)
-        const int topk = [] {
-            const char* v = std::getenv("STRATA_LOGPOS_TOPK");
-            return v != nullptr ? std::max(0, std::min(256, std::atoi(v))) : 0;
-        }();
-        if (topk > 0) {
-            const int k_eff = std::min<int>(topk, (int) n_vocab_);
-            thread_local std::vector<int32_t> order;
-            order.resize((size_t) n_vocab_);
-            for (int64_t v = 0; v < n_vocab_; ++v) order[(size_t) v] = (int32_t) v;
-            std::partial_sort(order.begin(), order.begin() + k_eff, order.end(),
-                              [&](int32_t a, int32_t b) { return row[a] > row[b]; });
-            for (int j = 0; j < k_eff; ++j)
-                std::fprintf(out, "\t%d:%.6f", order[(size_t) j], (double) row[order[(size_t) j]] - lse);
-        }
-        std::fprintf(out, "\n");
-    }
-    std::fflush(out);
-    return true;
+    // Read once per window. K=1 can reuse the argmax without a vocabulary sort.
+    const char* setting = std::getenv("STRATA_LOGPOS_TOPK");
+    const int topk = setting ? std::clamp(std::atoi(setting), 0, 256) : 0;
+    return detail::write_logprob_rows(h.data(), n_vocab_, targets, T, pos0, extra_id, topk, out, err);
 }
 
 namespace { bool g_commit_async = false; }

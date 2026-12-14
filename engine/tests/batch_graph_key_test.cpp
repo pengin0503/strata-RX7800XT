@@ -30,6 +30,7 @@ int test_shape_graph_cache_r6_lane1() {
 
     static_assert(std::is_trivially_copyable_v<ShapeGraphKey>);
 
+    set_env_var("STRATA_HIP_GRAPH", nullptr);
     // 1. Dynamic std::getenv switches (never static-const cached, =0/false/off disables cleanly).
     set_env_var(kShapeGraphCacheEnvVar, nullptr);
     CHECK(!shape_graph_cache_enabled(false));
@@ -151,13 +152,32 @@ int test_shape_graph_cache_r6_lane1() {
     CHECK(cache.size() == 1u);
     CHECK(cache.contains(k_lora2));
 
-    // 5. Bounded 15360 MiB VRAM cap safety -> clean non-graph fallback & handle destroyed (no leak).
+    // Live usage includes k_lora2's evictable 512 KiB. Only 128 KiB is free.
     const int before_destroy = destroyed_count;
     const uint64_t almost_full_vram = kShapeGraphDisplayVramCapBytes - (128ULL * 1024ULL);
-    CHECK(!cache.insert(make_key(4, 2048u, 8u, GraphSpecMode::MtpVerify, 0x2222u, sig1),
-                        401, 512ULL * 1024ULL, almost_full_vram));
+    const auto successor = make_key(4, 2048u, 8u, GraphSpecMode::MtpVerify, 0x2222u, sig1);
+    constexpr uint64_t headroom = (128u + 512u) * 1024u;
+    CHECK(!cache.insert(successor, 401, headroom + 1, almost_full_vram));
+    CHECK(cache.contains(k_lora2));
     CHECK(destroyed_count == before_destroy + 1);
     CHECK(cache.stats().fallbacks == 1u);
+    CHECK(cache.insert(successor, 403, headroom, almost_full_vram));
+    CHECK(destroyed_count == before_destroy + 2);
+    CHECK(cache.stats().evictions == 1u);
+    CHECK(!cache.contains(k_lora2) && cache.contains(successor));
+    CHECK(cache.stats().current_vram_bytes == headroom);
+
+    // A missing or stale sample cannot make known resident graph bytes disappear.
+    for (const uint64_t live : {0ULL, 10ULL}) {
+        ShapeGraphLruCache<int, decltype(destroy_fn)> small(destroy_fn, 8u, 2000u, 1000u);
+        CHECK(small.insert(k_lora1, 501, 600, live));
+        CHECK(small.insert(k_lora2, 502, 400, live));
+        CHECK(small.size() == 2);
+        CHECK(small.insert(k_lora2, 503, 401, live));
+        CHECK(small.size() == 1 && small.contains(k_lora2));
+        CHECK(small.stats().peak_vram_bytes == 1000);
+        CHECK(small.stats().current_vram_bytes == 401);
+    }
 
     // 6. Dynamic STRATA_HIP_GRAPH_MAX_SHAPES=0 disables inserts cleanly with fallback.
     set_env_var(kShapeGraphMaxShapesEnvVar, "0");

@@ -24,6 +24,7 @@
 #include "strata/core/context_fit_rx7800xt.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>

@@ -28,8 +28,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // a batch window is one group; a window past kVerifyMaxT tokens is always two (--lookup-max-t: each group holds
     // at most kVerifyMaxT, what the per-group kernels and the CPU experts take)
     const int G = ((split_ && T >= 2) || T > kVerifyMaxT) && !batch_rec_ ? 2 : 1;
+    // Sample dispatch switches per recorded window (never per process).
+    // This keeps producer/consumer decisions paired and avoids rescanning
+    // the environment for every projection, layer and split group.
+    const bool qfuse = g_qfuse();
+    const bool mmvq_il = g_mmvq_il();
+    const bool qdedup_enabled = g_qdedup();
+    const bool qb_q4 = env_opt_bool("STRATA_DF_QB_Q4") != 0;
+    const bool split_attn = env_nonzero("STRATA_QSA_SPLIT_ATTN");
+    const bool use_router_256 = native_router_256_on() && NE == 256 && K == 8;
+    const float route_prior = g_route_prior();
+    const bool sh_stream_enabled = sh_stream_on();
+    const bool sh_fork = sh_stream_enabled && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr;
+    const bool sh_fork_late = sh_fork && env_default_on("STRATA_SH_FORK_LATE") && !ar_on();
+    const bool sh_reuse_enabled = sh_fork && env_default_on("STRATA_SH_Q8_REUSE");
+    const int dummy = [] { const char* e = std::getenv("STRATA_DUMMY_NODES"); return e ? std::atoi(e) : 0; }();
     // Pipelined windows must wait for the host verdict/snapshot fence before mutating state.
-    const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && !g_qfuse() && one_token_self_commit();   // see Verifier::commit
+    const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && !qfuse && one_token_self_commit();   // see Verifier::commit
     const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     // A batch window's rows that belong to one slot (its token, then its proposals: --batch-mtp, the pipelined groups'
     // drafts) take the solo window's launches over that run: the K/V and indexer appends, the block scores, the top-k,
@@ -64,10 +79,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     };
     const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
     // S26 STRATA_LFUSE=1: where the shared expert's gate / scale fusions apply (the paths they replace are the ones taken)
-    auto lfuse_on = [&](int n) {
-        return g_lfuse() && ar_on() && native_moe_combine_enabled() && dec_batch && n > 1 && n <= 8 &&
-               shared_expert_native_bf16_enabled();
-    };
+    const bool lfuse = g_lfuse() && ar_on() && native_moe_combine_enabled() && dec_batch &&
+                       shared_expert_native_bf16_enabled();
+    const bool lfuse_gate = lfuse && g_lfuse_gate();
+    const bool lfuse_pair = lfuse && g_lfuse_pair();
     bool sg_gated_[2] = {false, false};   // per group: the combine applies the shared gate
     if (!batch_rec_) groups_[T] = G;
     // Programmatic dependent launch (pdl.hpp; sm_90+, opt-in: STRATA_DF_PDL=1): the window's quantizations and dense
@@ -92,7 +107,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     strata::dispatch::Scope dsp_scope(T, batch_rec_ ? 2 : (ar_on() ? 0 : 1));
     strata::dispatch::notef("win groups=%ld all_resident=%ld device_plan=%ld", (long) G, (long) ar_on(), (long) (dev_hits ? 2 : device_plan_));
     strata::dispatch::notef("win pdl=%ld side_mixer=%ld side_proj=%ld", (long) pdl_on, (long) side_mixer_mode, (long) side_proj);
-    strata::dispatch::notef("win df_branch=%ld sh_stream=%ld prof=%ld", (long) (df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !side_mixer), (long) sh_stream_on(), (long) prof_on_);
+    strata::dispatch::notef("win df_branch=%ld sh_stream=%ld prof=%ld", (long) (df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !side_mixer), (long) sh_stream_enabled, (long) prof_on_);
     // STRATA_DF_BRANCH: mixer work that reads only the layer's input runs on a side stream inside the graph.  fork(i)
     // makes side i depend on everything captured on `cs` so far, join(i) makes `cs` depend on everything captured on
     // side i: a branch never races with what came before its fork or after its join.  Not in a split or batch window,
@@ -160,13 +175,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
     }
     const bool br = df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !side_mixer;   // STRATA_SIDE_MIXER wins
-    auto fork = [&](int i) {
-        cudaEventRecord(df_fork_, cs);
-        cudaStreamWaitEvent(df_side_[i], df_fork_, 0);
+    auto fork = [&](int i) { return branch(df_fork_, cs, df_side_[i], "fork"); };
+    auto join = [&](int i) { return branch(df_join_[i], df_side_[i], cs, "join"); };
+    // Both the shared expert and the next-layer L2 prefetch may use this
+    // stream. A missing event would allow reads before their inputs are ready.
+    auto fork_shared = [&] {
+        note_prio_fork(cs);
+        if (cudaEventRecord(ev_fork_, cs) == cudaSuccess &&
+            cudaStreamWaitEvent(sh_cs_, ev_fork_, 0) == cudaSuccess) return true;
+        err = "verify: shared stream fork failed";
+        return false;
     };
-    auto join = [&](int i) {
-        cudaEventRecord(df_join_[i], df_side_[i]);
-        cudaStreamWaitEvent(cs, df_join_[i], 0);
+    auto finish_shared = [&] {
+        note_prio_tail(sh_cs_, -1);
+        if (cudaEventRecord(ev_join_, sh_cs_) == cudaSuccess) return true;
+        err = "verify: shared stream join record failed";
+        return false;
     };
     const int64_t nQall = g.n_qsa_layers();
     // a batch window: row t is slot t, whose state lives in its own session
@@ -182,7 +206,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     bool inputs_pending = false;
     cudaStream_t in_s = cs;
     if (br) {
-        fork(1);
+        if (!fork(1)) return false;
         in_s = df_side_[1];
         inputs_pending = true;
     }
@@ -274,17 +298,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
             }
             float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes());
-            const bool ple_batch_env = [] {
-                const char* e = std::getenv("STRATA_PLE_BATCH");
-                return !e || e[0] != '0';
-            }();
+            const char* ple_setting = std::getenv("STRATA_PLE_BATCH");
+            const bool ple_batch_env = !ple_setting || ple_setting[0] != '0';
+            const bool ple_batch = ple_setting && ple_setting[0] == '1';
             const bool ple_batch_kv = ple_batch_env && dec_batch && n > 1 && ss.ple.w.key_bf16 != nullptr &&
                                       ss.ple.w.value_bf16 != nullptr && ple_native_bf16_enabled() &&
                                       ple_native_postops_enabled();
             // S25 (STRATA_PLE_BATCH=1): the key and value projections depend only on each row's n-gram embedding, so
             // the group's rows run through the multi-row forms of the same kernels (the weights read once); every
             // row's arithmetic is the single-row call's. The history-dependent rest stays row by row.
-            const bool ple_batch = [] { const char* e = std::getenv("STRATA_PLE_BATCH"); return e && e[0] == '1'; }();
             PleWeights pw = ss.ple.w;
             const bool nkey = pw.key_native_data != nullptr && pw.key_bf16 == nullptr;
             const bool batched = !ple_batch_kv && ple_batch && n > 1 && (pw.key_bf16 != nullptr || nkey) && ple_native_bf16_enabled();
@@ -392,11 +414,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         };
         const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // true: xq_ holds mixed's q8_1 (STRATA_QFUSE)
         {   // measurement only: STRATA_DUMMY_NODES=k adds k empty kernel nodes per layer (what one node costs in a window)
-            const int dummy = [] { const char* e = std::getenv("STRATA_DUMMY_NODES"); return e != nullptr ? std::atoi(e) : 0; }();
             for (int d = 0; d < dummy; ++d) gpu_noop(cs);
         }
         if (inputs_pending) {   // the window's steps and positions, before the first mixer reads them
-            join(1);
+            if (!join(1)) return false;
             inputs_pending = false;
         }
         stamp(l, 1, grp);
@@ -412,7 +433,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if !defined(STRATA_USE_HIP)
             const int qil_env = [] { const char* v = std::getenv("STRATA_QIL"); return v != nullptr ? std::atoi(v) : -1; }();
             const bool qil = qil_env >= 0 ? qil_env != 0 : device_is_sm75();
-            if (qil && n >= 2 && n <= 4 && g_mmvq_il()) {
+            if (qil && n >= 2 && n <= 4 && mmvq_il) {
                 strata::kernels::native_quantize_q8_1_il(x, xq_, xil_, n_in, n, cs);
                 il_ready = true;
                 return;
@@ -422,7 +443,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             il_ready = false;
         };
         auto mm = [&](const WeightRef* w, float* out, int n_in, int n_out) {
-            if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(w->native_type, n, n_out)) {
+            if (mmvq_il && strata::kernels::native_mmvq_il_supported(w->native_type, n, n_out)) {
                 if (!il_ready && n >= 2) {   // one column reads the plain q8_1 blocks
                     strata::kernels::native_q8_1_interleave(xq_, xil_, n_in, n, cs);
                     il_ready = true;
@@ -483,7 +504,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     // the branch reads F4's interleaved copy too (written on cs before the fork; bitwise native_mmvq's
                     // output), and qkv is recorded before the branch's launch, so its grid is dispatched first and the
                     // conv / recurrence that wait for it start sooner (z is read only after the recurrence)
-                    const bool g_il = g_mmvq_il() && strata::kernels::native_mmvq_il_supported(wg->native_type, n, (int) ZV);
+                    const bool g_il = mmvq_il && strata::kernels::native_mmvq_il_supported(wg->native_type, n, (int) ZV);
                     if (g_il && !il_ready && n >= 2) {
                         strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, n, cs);
                         il_ready = true;
@@ -496,11 +517,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (cudaEventRecord(pjoin_, side2_) != cudaSuccess) { err = "verify: the gate projection's branch could not join"; return false; }
                 }
                 if (br) {   // STRATA_DF_BRANCH: a/b and z beside q/k/v and the conv; all of them read only this layer's input
-                    fork(0);
+                    if (!fork(0)) return false;
                     gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                                  (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
                                  (int) HV, n, df_side_[0]);
-                    fork(1);
+                    if (!fork(1)) return false;
                     native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n,
                                 df_side_[1]);
                 }
@@ -541,8 +562,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                   self_commit);
                 stamp(l, 3, grp);
                 if (br) {   // gate, beta and z, before the recurrence reads them
-                    join(0);
-                    join(1);
+                    if (!join(0)) return false;
+                    if (!join(1)) return false;
                 } else {
                 if (!fuse_ab && !sidem)   // the gates: the HIP fused conv kernel (143-amdk) or the side mixer's branch, else here
                 gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
@@ -589,11 +610,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 } else
                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
-                                    (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
+                                    (int) HV, te, self_commit ? one_ : nullptr, cs, tb, qfuse ? (void*) xq_ : nullptr);
                 stamp(l, 6, grp);
                 // STRATA_QFUSE: done above by gdn_step_norm_multi - but a batch's per-slot recurrence passes it no q8_1
                 // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it
-                if (!g_qfuse() || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
+                if (!qfuse || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                 else il_ready = false;
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
                 }

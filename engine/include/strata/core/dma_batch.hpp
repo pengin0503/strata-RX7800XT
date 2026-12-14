@@ -6,7 +6,7 @@
 // the same call for the adaptive tier's and the prefetch's copies: under WDDM a copy submitted alone raises an
 // interrupt when it lands, on the processor its GPU's interrupts go to; a batch raises one.
 //
-// Modes (STRATA_DMA_BATCH, read once; `dma_batch_mode()`):
+// Modes (STRATA_DMA_BATCH, read per submission; `dma_batch_mode()`):
 //   0  one cudaMemcpyAsync per blob: exactly the loop the engine always ran
 //   1  cudaMemcpyBatchAsync (CUDA 13+, groups of 2..128), the copies in any order, the batch in the stream's
 //   2  as 1, plus CUDA 13.4's cudaMemcpyFlagPreferOverlapWithCompute (a hint)
@@ -32,6 +32,12 @@ inline int dma_batch_mode(int default_mode = 0) noexcept {
 }
 
 namespace detail {
+
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+inline constexpr bool has_batch_api = true;
+#else
+inline constexpr bool has_batch_api = false;
+#endif
 
 // A registered Windows host pointer may differ from its device-visible alias; the batch API needs the alias
 // (cudaMemcpyAsync(kind=HostToDevice) resolves it itself).  The experts' blobs are fixed, so each is looked up once.
@@ -80,12 +86,11 @@ inline cudaError_t copy_blobs(void* const* dst, const void* const* src, const si
             for (size_t i = 0; i < n; ++i) { dsts[i] = dst[i]; sizes[i] = bytes[i]; }
             const cudaError_t e = cudaMemcpyBatchAsync(dsts.data(), srcs.data(), sizes.data(), n, &attr, &first, 1, stream);
             if (e == cudaSuccess) return cudaSuccess;
-            static bool warned = false;
-            if (!warned) {
-                warned = true;
+            static std::once_flag warning;
+            std::call_once(warning, [e] {
                 std::fprintf(stderr, "strata: cudaMemcpyBatchAsync failed (%s); the uploads go one copy at a time\n",
                              cudaGetErrorString(e));
-            }
+            });
             (void) cudaGetLastError();
         }
     }
@@ -104,7 +109,7 @@ inline cudaError_t copy_expert_blobs(uint8_t* dst, const uint8_t* const* src, in
                                      cudaStream_t stream, int batch_mode) {
     if (n <= 0) return cudaSuccess;
     constexpr size_t cap = 128;
-    if (batch_mode == 0 || (size_t) n > cap) {   // the old loop, with no staging of its own
+    if (!detail::has_batch_api || batch_mode == 0 || n == 1 || (size_t) n > cap) {   // the old loop, with no staging of its own
         for (int i = 0; i < n; ++i) {
             const cudaError_t e = cudaMemcpyAsync(dst + (size_t) i * bytes, src[i], bytes, cudaMemcpyHostToDevice, stream);
             if (e != cudaSuccess) return e;

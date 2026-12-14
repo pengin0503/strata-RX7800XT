@@ -14,6 +14,7 @@
 #include "strata/core/zero_copy_moe_mailbox.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "verify_logprob_rows.hpp"
 #include "strata/core/verify_roctx.hpp"
 #include "strata/core/verify_mapped.hpp"
 #include "strata/core/tap_plan.hpp"

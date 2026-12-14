@@ -51,7 +51,8 @@ inline Header header(int width, int vocab, const std::vector<int32_t>& ids, cons
             crc(q4.data(), q4.size(), crc(ids.data(), ids.size() * sizeof(int32_t))), 0};
 }
 
-inline bool load(const char* path, const Header& expected, std::vector<uint8_t>& q4, std::string& err) {
+inline bool load(const char* path, const Header& expected, std::vector<uint8_t>& q4, std::string& err,
+                 size_t* modified = nullptr) {
     std::unique_ptr<FILE, int (*)(FILE*)> f(std::fopen(path, "rb"), &std::fclose);
     char magic[8];
     Header h;
@@ -60,20 +61,41 @@ inline bool load(const char* path, const Header& expected, std::vector<uint8_t>&
         err = "mtp distill: missing sidecar or incompatible geometry, vocabulary order or base Q4_0 weights";
         return false;
     }
-    std::vector<uint8_t> payload(q4.size());
-    if (std::fread(payload.data(), 1, payload.size(), f.get()) != payload.size() ||
-        std::fgetc(f.get()) != EOF || std::ferror(f.get()) || crc(payload.data(), payload.size()) != h[4]) {
+    // SMTPOUT1 can change only the two scale bytes of each 18-byte
+    // block. Stage just those bytes and stream the rest through CRC and
+    // code validation. Never mutate the base or report a count on failure.
+    std::vector<uint16_t> scales(q4.size() / 18);
+    std::array<uint8_t, 1024 * 18> chunk;
+    uint32_t checksum = 0;
+    for (size_t first = 0; first < q4.size();) {
+        const size_t bytes = std::min(chunk.size(), q4.size() - first);
+        if (std::fread(chunk.data(), 1, bytes, f.get()) != bytes) {
+            err = "mtp distill: invalid sidecar size or CRC";
+            return false;
+        }
+        checksum = crc(chunk.data(), bytes, checksum);
+        for (size_t j = 0; j < bytes; j += 18) {
+            const auto* block = chunk.data() + j;
+            if ((block[1] & 0x7c) == 0x7c || std::memcmp(block + 2, q4.data() + first + j + 2, 16)) {
+                err = "mtp distill: invalid scale or altered 4-bit codes";
+                return false;
+            }
+            std::memcpy(&scales[(first + j) / 18], block, 2);
+        }
+        first += bytes;
+    }
+    if (std::fgetc(f.get()) != EOF || std::ferror(f.get()) || checksum != h[4]) {
         err = "mtp distill: invalid sidecar size or CRC";
         return false;
     }
-    for (size_t off = 0; off < payload.size(); off += 18) {
-        // This version is scale-only; reject changed codes and non-finite FP16 scales.
-        if ((payload[off + 1] & 0x7c) == 0x7c || std::memcmp(payload.data() + off + 2, q4.data() + off + 2, 16)) {
-            err = "mtp distill: invalid scale or altered 4-bit codes";
-            return false;
-        }
+    size_t count = 0;
+    for (size_t i = 0; i < scales.size(); ++i) {
+        auto* scale = q4.data() + i * 18;
+        if (std::memcmp(scale, &scales[i], 2) == 0) continue;
+        std::memcpy(scale, &scales[i], 2);
+        ++count;
     }
-    q4.swap(payload);
+    if (modified) *modified = count;
     return true;
 }
 

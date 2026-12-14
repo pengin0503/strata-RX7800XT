@@ -11,6 +11,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import statistics
 import struct
 import subprocess
@@ -49,6 +50,29 @@ def id_digest(ids):
     return hashlib.sha256(struct.pack(f"<{len(ids)}i", *ids)).hexdigest()
 
 
+def native_diagnostics(text, prompt_tokens, metrics):
+    """Optional generate.cpp stderr. Never infer a GPU or timer from the preset."""
+    devices = re.findall(r"^strata generate: GPU ([-+0-9?].*)$", text, re.M)
+    if devices:
+        require(len(devices) == 1 and re.fullmatch(
+            r"0: (?:AMD )?Radeon RX 7800 XT \(gfx1101(?::[a-z0-9_]+[+-])*\)", devices[0], re.I),
+            "expected a single native HIP GPU 0: Radeon RX 7800 XT (gfx1101)")
+    chunks = re.findall(r"^strata generate: prefill (.*)$", text, re.M)
+    if chunks:
+        row = re.fullmatch(r"([0-9]+) tokens in ([0-9]+) chunks, ([0-9]+\.[0-9]) ms "
+                           r"\(([0-9]+\.[0-9]) tok/s\); experts .*", chunks[0])
+        require(len(chunks) == 1 and row, "duplicate or malformed inner prefill timing")
+        tokens, count, ms, speed = int(row[1]), int(row[2]), float(row[3]), float(row[4])
+        # Both stderr fields round to one decimal. PrefillStats::ms_total
+        # is nested inside the stdout timer, which includes any loan refill.
+        require(tokens == prompt_tokens - 1 and 1 <= count <= tokens
+                and 0 < ms <= metrics["prefill_ms"] and 0 < speed < math.inf
+                and (ms - 0.05) * (speed - 0.05) <= tokens * 1000 <= (ms + 0.05) * (speed + 0.05),
+                "inconsistent inner prefill timing")
+        metrics.update(inner_prefill_ms=ms, inner_prefill_tok_s=speed, prefill_chunks=count)
+    return devices[0] if devices else None
+
+
 def check_times(metrics):
     # Wall time encloses both disjoint engine intervals. TTFT overlaps the
     # first decode round, so check it separately. Each printed ms rounds to 0.1.
@@ -56,6 +80,13 @@ def check_times(metrics):
     ttft, prefill, decode = (metrics[k] for k in ("ttft_ms", "prefill_ms", "decode_ms"))
     require(0 < prefill <= ttft <= wall + 0.05 and 0 < decode and prefill + decode <= wall + 0.1,
             "inconsistent engine and process timings")
+    if "decode_bins" in metrics:
+        # generate.cpp stops TTFT inside round 1. The trace starts at
+        # round 2, so TTFT and these (rounded) times must fit together.
+        bins = metrics["decode_bins"]
+        rounding_us = 50 + 0.5 * sum(b["rounds"] for b in bins)
+        require(round(ttft * 1000) + sum(b["round_us"] for b in bins) <= wall * 1000 + rounding_us,
+                "TTFT plus traced rounds exceeds process duration")
 
 
 def paired(runs, metric):
@@ -69,11 +100,24 @@ def paired(runs, metric):
             v = metric(run)
             require(type(v) in (int, float) and math.isfinite(v) and v > 0, "invalid timing")
             values[side].append(v)
-        values["paired_B_over_A"].append(values["B"][-1] / values["A"][-1])
-    return {k: dict(raw=v, median=statistics.median(v), min=min(v), max=max(v)) for k, v in values.items()}
+        ratio = values["B"][-1] / values["A"][-1]
+        require(math.isfinite(ratio) and ratio > 0, "invalid timing ratio")
+        values["paired_B_over_A"].append(ratio)
+    result = {k: dict(raw=v, median=statistics.median(v), min=min(v), max=max(v)) for k, v in values.items()}
+    # An odd number of pairs gives AB an extra vote. Keep the original
+    # median, but also expose order and complete non-overlapping ABBA blocks.
+    paired_stats = result["paired_B_over_A"]
+    ratios = paired_stats["raw"]
+    paired_stats.update(
+        mad=statistics.median(abs(r - paired_stats["median"]) for r in ratios),
+        order_medians={"AB": statistics.median(ratios[::2]), "BA": statistics.median(ratios[1::2])},
+        abba_geomeans=[statistics.geometric_mean(ratios[i:i + 2]) for i in range(0, len(ratios) - 1, 2)],
+        unblocked_pairs=len(ratios) % 2,
+    )
+    return result
 
 
-def trace_summary(runs, count):
+def trace_summary(runs, count, untraced):
     # decode_bins already checks every window, timing and speculative total
     # against stdout. There is no timestamp at an intra-round boundary.
     for run in runs:
@@ -85,14 +129,28 @@ def trace_summary(runs, count):
     for i in range(count // BIN):
         row = {"target_end": (i + 1) * BIN,
                "tok_s": paired(runs, lambda r: r["decode_bins"][i]["tok_s"])}
+        for field, name, scale in (("tokens", "tokens_per_round", 1), ("round_us", "ms_per_round", 1000)):
+            row[name] = paired(runs, lambda r: r["decode_bins"][i][field] / (scale * r["decode_bins"][i]["rounds"]))
         for side in "AB":
             row[side] = {k: [r["decode_bins"][i][k] for r in runs if r["side"] == side]
                          for k in ("first_token", "last_token", "tokens", "rounds", "round_ms")}
         summary.append(row)
+    # Tracing and plain runs are separate batches, NOT adjacent pairs.
+    # Compare like-for-like aggregate metrics; trace writes occur outside
+    # the round timer and cache state can also change between batches.
+    comparison = {}
+    for metric in ("decode_ms", "process_seconds"):
+        traced = paired(runs, lambda r: r[metric])
+        plain = untraced[metric]
+        comparison[metric] = {
+            "traced": traced,
+            "traced_over_untraced_medians": {k: traced[k]["median"] / plain[k]["median"] for k in traced},
+        }
     return {
         "bins": summary,
-        "post_first_round_tok_s": paired(runs, lambda r: (count - 1) * 1000 /
-                                         sum(b["round_ms"] for b in r["decode_bins"])),
+        "comparison": comparison,
+        "post_first_round_tok_s": paired(runs, lambda r: (count - 1) * 1_000_000 /
+                                         sum(b["round_us"] for b in r["decode_bins"])),
         "last_over_first_bin": paired(runs, lambda r: r["decode_bins"][-1]["tok_s"] /
                                        r["decode_bins"][0]["tok_s"]),
     }
@@ -167,15 +225,45 @@ def screen(cases):
             "incomplete suite: need both controls and traced/untraced long pairs")
     regressions = []
     trace_slowdowns = []
+    mixed, order_disagreement, trace_changed, prefill_changed = [], [], [], []
+
+    def direction(ratio):
+        return (ratio > 1) - (ratio < 1)
+
+    def inspect(label, stat):
+        ratio = stat["paired_B_over_A"]
+        if ratio["min"] < 1 < ratio["max"]:
+            mixed.append(label)
+        order = ratio["order_medians"]
+        if direction(order["AB"]) != direction(order["BA"]):
+            order_disagreement.append(label)
+        return direction(ratio["median"])
+
     for key, case in cases.items():
+        directions = set()
+        if "inner_prefill_ms" in case["untraced"]:
+            directions.add(inspect(f"{key}.inner_prefill_ms", case["untraced"]["inner_prefill_ms"]))
         for metric in ("prefill_ms", "ttft_ms", "decode_ms", "process_seconds"):
-            if case["untraced"][metric]["paired_B_over_A"]["median"] > 1:
-                regressions.append(f"{key}.{metric}")
+            label = f"{key}.{metric}"
+            plain = inspect(label, case["untraced"][metric])
+            if metric in ("prefill_ms", "ttft_ms"):
+                directions.add(plain)
+            if plain > 0:
+                regressions.append(label)
+            if "trace" in case and metric in ("decode_ms", "process_seconds"):
+                traced = case["trace"]["comparison"][metric]["traced"]
+                if inspect(f"{key}.trace.{metric}", traced) != plain:
+                    trace_changed.append(label)
+        if len(directions) > 1:
+            prefill_changed.append(key)
         if "trace" in case:
             for row in case["trace"]["bins"]:
-                if row["tok_s"]["paired_B_over_A"]["median"] < 1:
-                    trace_slowdowns.append(f"{key}@{row['target_end']}")
+                label = f"{key}@{row['target_end']}"
+                if inspect(label, row["tok_s"]) < 0:
+                    trace_slowdowns.append(label)
     return dict(untraced_regressions=regressions, trace_slowdowns=trace_slowdowns,
+                mixed_pairs=mixed, order_disagreement=order_disagreement, trace_direction_changed=trace_changed,
+                prefill_direction_changed=prefill_changed,
                 rule="paired medians; zero tolerance, not statistical significance; traces diagnostic only")
 
 
@@ -200,6 +288,9 @@ def run(a):
     if a.dry_run:
         return result
     a.out.mkdir(parents=True, exist_ok=False)
+    host = os.uname()
+    runtime = result["runtime"] = dict(host_os=host.sysname, kernel_release=host.release,
+                                       machine=host.machine, python=sys.version.split()[0], hip_version=None)
     reference = None
     for (key, case), planned in zip(cases, result["plan"], strict=True):
         unchanged()
@@ -211,6 +302,11 @@ def run(a):
             require(pack == str(a.pack) and ple == str(a.ple), "wrong runtime native pack or PLE table")
             require(metrics["zero_ssd_pass"], "missing or failed swap / spill evidence")
             check_times(metrics)
+            gpu = native_diagnostics(diagnostic, planned["prompt_tokens"], metrics)
+            inner = "inner_prefill_ms" in metrics
+            require(runtime.setdefault("engine_gpu", gpu) == gpu
+                    and runtime.setdefault("inner_prefill_reported", inner) == inner,
+                    f"{planned['name']} {metrics['label']}: native diagnostics changed")
             count = 8 if metrics["label"].startswith("quality-") else case.max_new
             check_ids(ids, count, long and a.workload == "thinking", reference if long else None)
             metrics["binary_sha256"] = result["binary_sha256_by_side"][metrics["side"]]
@@ -233,15 +329,21 @@ def run(a):
         if long:
             reference = ids
         if case.decode_bin_tokens:
-            result["cases"][key]["trace"] = trace_summary(runs, case.max_new)
+            case_result = result["cases"][key]
+            case_result["trace"] = trace_summary(runs, case.max_new, case_result["untraced"])
         else:
+            fields = ("prefill_ms", "prefill", "ttft_ms", "decode_ms", "decode", "process_seconds")
+            if runtime["inner_prefill_reported"]:
+                fields += ("inner_prefill_ms", "inner_prefill_tok_s", "prefill_chunks")
             result["cases"][key] = {
                 "output_sha256_le_i32": id_digest(ids),
-                "untraced": {m: paired(runs, lambda r: r[m]) for m in
-                             ("prefill_ms", "prefill", "ttft_ms", "decode_ms", "decode", "process_seconds")},
+                "untraced": {m: paired(runs, lambda r: r[m]) for m in fields},
             }
     unchanged()
     result["screen"] = screen(result["cases"])
+    result["screen"]["missing_native_diagnostics"] = [
+        key for key, present in (("engine_gpu", runtime["engine_gpu"]),
+                                 ("inner_prefill", runtime["inner_prefill_reported"])) if not present]
     result["status"] = "measured; timing screen only"
     # No partially written suite verdict if interrupted.
     tmp = a.out / ".suite.tmp"

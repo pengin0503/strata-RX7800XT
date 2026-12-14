@@ -198,6 +198,28 @@ if 'STRATA_SPEC_TRACE' in os.environ:
             with self.assertRaises(ValueError):
                 bench.decode_bins(path, text, 8192, 1024, 40980.0)
 
+    def test_equal_printed_trace_totals_cannot_create_a_spurious_slowdown(self):
+        path = self.paths["tokens"]
+        text = "speculation  3 rounds of 3, drafts accepted 0 of 0 (0.000)"
+
+        def two_rounds(first, second):
+            path.write_text(f"1 0 0 {first} 0 0\n1 0 0 {second} 0 0\n")
+            return bench.decode_bins(path, text, 3, 1024, 31.0)[0]
+
+        a, b = two_rounds("10.100", "20.200"), two_rounds("10.000", "20.300")
+        self.assertEqual(a["round_ms"], 30.3)
+        self.assertEqual(b["tok_s"] / a["tok_s"], 1.0)
+        # A real one-microsecond difference still counts.
+        self.assertLess(two_rounds("10.001", "20.300")["tok_s"], a["tok_s"])
+        for invalid in ("1e-1", "0.0001", "0.000", "inf", "-1.000", "9" * 400 + ".000"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                two_rounds(invalid, "20.300")
+        # Only the second round is in this trace. Its 0.5 us rounding
+        # allowance plus stdout's 50 us cannot explain an extra 51 us.
+        path.write_text("1 0 0 1.051 0 0\n")
+        with self.assertRaisesRegex(ValueError, "trace exceeds"):
+            bench.decode_bins(path, text.replace("3 rounds", "2 rounds"), 2, 1024, 1.0)
+
     def test_verify_is_streamed_but_still_checks_the_truncated_last_window(self):
         path = self.paths["tokens"]
         path.write_bytes(struct.pack("<4iq2f", 0x53474F4C, 1, 2, 0, 2, 3, 4)

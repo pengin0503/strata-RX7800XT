@@ -56,6 +56,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     batch_layout_fast_test
     guarded_head_test
     greedy_split_test
+    split_pool_index_test
     mtp_q4_packed_test
     gdn_rolling_test
   )
@@ -84,6 +85,10 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
           "${_strata_hf_repo_root}/engine/tests/core/verify_host_mock")
       elseif(_strata_hf_test STREQUAL "layer_lookup_test")
         target_sources(layer_lookup_test PRIVATE "${_strata_hf_repo_root}/engine/src/core/layout.cpp")
+      elseif(_strata_hf_test STREQUAL "split_pool_index_test")
+        target_include_directories(split_pool_index_test BEFORE PRIVATE
+          "${_strata_hf_repo_root}/engine/tests/weight_staging_mock")
+        target_sources(split_pool_index_test PRIVATE "${_strata_hf_repo_root}/engine/src/core/weights.cpp")
       endif()
       target_include_directories(${_strata_hf_test} PRIVATE
         "${_strata_hf_repo_root}"

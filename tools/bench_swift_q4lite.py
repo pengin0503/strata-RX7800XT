@@ -577,15 +577,22 @@ def decode_bins(path, text, count, step, decode_ms, *, context_left=None):
     width = totals["width"]
     emitted, rounds, accepted, drafts = 1, 1, 0, 0
     bins = []
-    start, boundary, in_bin, ms, elapsed = 2, min(step, count), 0, 0.0, 0.0
+    # generate.cpp prints %.3f milliseconds. Sum integer microseconds:
+    # 10.100 + 20.200 must tie 10.000 + 20.300 even in a zero-tolerance
+    # comparison. Only rounds after the first have trace entries.
+    start, boundary, in_bin, bin_us, elapsed_us = 2, min(step, count), 0, 0, 0
+    require(math.isfinite(decode_ms * 1000) and decode_ms > 0, "invalid reported decode time")
+    max_us = round(decode_ms * 1000) + 50 + (totals["rounds"] - 1) * 0.5
     with path.open() as stream:
         for line in stream:
             t, a, sfx, duration, *probs = line.split()
-            t, a, duration = int(t), int(a), float(duration)
+            t, a = int(t), int(a)
             require(emitted < count and 0 <= a < t <= width and sfx in ("0", "1")
                     and (sfx == "1" or t <= 3), "invalid trace window")
-            require(math.isfinite(duration) and duration > 0 and
-                    len(probs) == width - 1 and all(0 <= float(p) <= 1 for p in probs),
+            stamp = re.fullmatch(r"([0-9]+)(?:\.([0-9]{1,3}))?", duration)
+            require(stamp, "invalid trace timing")
+            us = int(stamp[1]) * 1000 + int((stamp[2] or "").ljust(3, "0"))
+            require(us > 0 and len(probs) == width - 1 and all(0 <= float(p) <= 1 for p in probs),
                     "invalid trace timing/probability")
             # p = prompt_tokens - 1 + emitted. The last burst can exceed
             # --max-new but the entire verification window must fit.
@@ -596,18 +603,18 @@ def decode_bins(path, text, count, step, decode_ms, *, context_left=None):
             drafts += t - 1
             emitted = min(count, emitted + a + 1)  # final window can exceed --max-new
             in_bin += 1
-            ms += duration
-            elapsed += duration
+            bin_us += us
+            elapsed_us += us
+            require(elapsed_us <= max_us, "trace exceeds reported decode time")
             if emitted >= boundary:
                 n = emitted - start + 1
                 bins.append(dict(first_token=start, last_token=emitted, tokens=n,
-                                 rounds=in_bin, round_ms=ms, tok_s=n * 1000 / ms))
-                start, boundary, in_bin, ms = emitted + 1, min(boundary + step, count), 0, 0.0
+                                 rounds=in_bin, round_us=bin_us, round_ms=bin_us / 1000,
+                                 tok_s=n * 1_000_000 / bin_us))
+                start, boundary, in_bin, bin_us = emitted + 1, min(boundary + step, count), 0, 0
     require(emitted == count and (rounds, accepted, drafts) ==
             (totals["rounds"], totals["accepted"], totals["drafts"]),
             "incomplete or inconsistent speculative trace")
-    # stdout rounds total time to 0.1 ms, the trace to 0.001 ms per round.
-    require(elapsed <= decode_ms + 0.05 + rounds * 0.0005, "trace exceeds reported decode time")
     return bins
 
 

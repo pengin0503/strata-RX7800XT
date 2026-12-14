@@ -48,6 +48,10 @@ while emitted < n:
     drafts += width - 1
     rounds += 1
     duration = 0.004 if treatment and trace and emitted > 1024 else 0.003
+    # Same first-bin total: 341 x 3 us vs 170 x 2 + 170 x 4 + 3 us.
+    # Accumulating binary floats in order used to flag a false slowdown.
+    if treatment and trace and emitted < 1024:
+        duration = 0.002 if emitted <= 511 else 0.004
     ms += duration
     lines.append(f'{width} {width-1} 0 {duration:.3f} 0.8 0.5 0.0 0.0\n')
 if trace:
@@ -150,8 +154,14 @@ class SwiftLong(fixtures.SwiftFiles):
         self.assertFalse(result["adoption"])
         self.assertFalse(result["launch_scope"]["storage_cold_measured"])
         self.assertFalse(result["launch_scope"]["warm_process_measured"])
+        self.assertIsNone(result["runtime"]["engine_gpu"])
+        self.assertIsNone(result["runtime"]["hip_version"])
+        self.assertFalse(result["runtime"]["inner_prefill_reported"])
+        self.assertNotIn("inner_prefill_ms", result["cases"]["ja"]["untraced"])
+        self.assertEqual(result["screen"]["missing_native_diagnostics"], ["engine_gpu", "inner_prefill"])
         self.assertIn("ja.decode_ms", result["screen"]["untraced_regressions"])
         self.assertIn("long_8192@8192", result["screen"]["trace_slowdowns"])
+        self.assertNotIn("long_8192@1024", result["screen"]["trace_slowdowns"])
         for path in (a, b, p["native"], p["ple"], p["mtp"] / "experts.bin",
                      p["profile"], p["vocab"], p["pack"] / "experts.bin", p["ja"], p["code"], p["long"]):
             self.assertEqual(sum(call.args[0] == path for call in sha.call_args_list), 1)
@@ -275,6 +285,23 @@ class SwiftLong(fixtures.SwiftFiles):
                 self.assertEqual(suite.main(self.args + ["--out", str(out)]), 1)
                 self.assertFalse((out / "suite.json").exists())
 
+    def test_partial_or_drifting_native_diagnostics_stop_on_quality_pair(self):
+        p = self.paths
+        gpu = "strata generate: GPU 0: AMD Radeon RX 7800 XT (gfx1101)"
+        chunk = "strata generate: prefill 2 tokens in 1 chunks, 0.8 ms (2500.0 tok/s); experts streamed 1"
+        for i, candidate in enumerate(("", gpu.replace("gfx1101", "gfx1101:xnack-"), gpu)):
+            out = p["out"].with_name(f"drift-{i}")
+            control = gpu + ("\n" + chunk if i == 2 else "")
+            p["binary"].write_text(ENGINE + f"\nprint({candidate!r} if treatment else {control!r}, file=sys.stderr)\n")
+            with self.subTest(i=i), patch.object(suite.bench, "swap", return_value=(0, 0, 0)), \
+                    patch.object(suite.bench, "swap_used_kib", return_value=0):
+                self.stderr.seek(0)
+                self.stderr.truncate()
+                self.assertEqual(suite.main(self.args + ["--out", str(out)]), 1)
+                self.assertIn("native diagnostics changed", self.stderr.getvalue())
+                self.assertFalse((out / "ja" / "1-A.log").exists())
+                self.assertFalse((out / "suite.json").exists())
+
     def test_changed_files_cannot_borrow_same_size_cached_digest(self):
         p = self.paths["binary"]
         cache = {}
@@ -288,6 +315,15 @@ class SwiftLong(fixtures.SwiftFiles):
 
     def test_full_cli_keeps_spans_and_untraced_timings_separate(self):
         p = self.paths
+        # Explicitly synthetic stderr. B has a lower inner timer, but the
+        # enclosing prefill and TTFT are tied in the actual stdout.
+        p["binary"].write_text(ENGINE + """
+print('strata generate: GPU 0: AMD Radeon RX 7800 XT (gfx1101)', file=sys.stderr)
+tokens = len(prompt) - 1
+inner = 0.5 if treatment else 0.8
+print(f'strata generate: prefill {tokens} tokens in {(tokens+16383)//16384} chunks, '
+      f'{inner:.1f} ms ({tokens*1000/inner:.1f} tok/s); experts streamed 0', file=sys.stderr)
+""")
         with patch.object(suite.bench, "swap", return_value=(0, 0, 0)), \
                 patch.object(suite.bench, "swap_used_kib", return_value=0), \
                 patch.object(suite.bench, "sha", wraps=suite.bench.sha) as sha:
@@ -297,16 +333,28 @@ class SwiftLong(fixtures.SwiftFiles):
         result = json.loads((p["out"] / "suite.json").read_text())
         self.assertFalse(result["adoption"])
         screen = result["screen"]
+        self.assertEqual(result["runtime"]["engine_gpu"], "0: AMD Radeon RX 7800 XT (gfx1101)")
+        self.assertEqual(result["runtime"]["kernel_release"], os.uname().release)
+        self.assertIsNone(result["runtime"]["hip_version"])
+        self.assertTrue(result["runtime"]["inner_prefill_reported"])
+        self.assertEqual(screen["missing_native_diagnostics"], [])
+        self.assertEqual(set(screen["prefill_direction_changed"]), set(result["cases"]))
         self.assertIn("ja.decode_ms", screen["untraced_regressions"])
         self.assertNotIn("code.decode_ms", screen["untraced_regressions"])
         self.assertNotIn("long_8192.decode_ms", screen["untraced_regressions"])
         self.assertIn("long_8192@8192", screen["trace_slowdowns"])
         self.assertNotIn("long_8192@1024", screen["trace_slowdowns"])
+        # The child injects a tail slowdown *only* in traced B. Do not call
+        # this an untraced regression or assume tracing caused the difference.
+        self.assertIn("long_8192.decode_ms", screen["trace_direction_changed"])
         self.assertEqual(set(result["cases"]), {"ja", "code", "long_2048", "long_8192"})
         for key, n in (("long_2048", 2048), ("long_8192", 8192)):
             case = result["cases"][key]
             self.assertEqual(case["untraced"]["prefill_ms"]["A"]["median"], 1)
             self.assertEqual(case["untraced"]["ttft_ms"]["B"]["median"], 1.6)
+            self.assertEqual(case["untraced"]["inner_prefill_ms"]["paired_B_over_A"]["median"], 0.625)
+            self.assertEqual(case["untraced"]["inner_prefill_tok_s"]["B"]["median"], 65534000)
+            self.assertEqual(case["untraced"]["prefill_chunks"]["A"]["raw"], [2] * 3)
             self.assertGreater(case["untraced"]["process_seconds"]["A"]["median"], 0)
             bins = case["trace"]["bins"]
             self.assertEqual(len(bins), n // 1024)
@@ -315,12 +363,44 @@ class SwiftLong(fixtures.SwiftFiles):
             self.assertEqual(bins[-1]["B"]["last_token"], [n] * 3)
             self.assertEqual(sum(b["A"]["tokens"][0] for b in bins), n - 1)
             self.assertEqual(bins[0]["tok_s"]["paired_B_over_A"]["median"], 1)
+            self.assertEqual(bins[0]["tok_s"]["paired_B_over_A"]["raw"], [1.0] * 3)
             self.assertAlmostEqual(bins[0]["tok_s"]["A"]["median"], 1000000)
+            self.assertAlmostEqual(bins[-1]["ms_per_round"]["paired_B_over_A"]["median"], 4 / 3)
+            self.assertEqual(bins[-1]["tokens_per_round"]["paired_B_over_A"]["median"], 1)
+            report = json.loads((p["out"] / (key + "_trace") / "report.json").read_text())
+            for metric in ("decode_ms", "process_seconds"):
+                comparison = case["trace"]["comparison"][metric]
+                traced = comparison["traced"]
+                for side in "AB":
+                    self.assertEqual(traced[side]["raw"],
+                                     [r[metric] for r in report["runs"] if r["side"] == side])
+                for k in ("A", "B", "paired_B_over_A"):
+                    self.assertEqual(comparison["traced_over_untraced_medians"][k],
+                                     traced[k]["median"] / case["untraced"][metric][k]["median"])
+            change = case["trace"]["comparison"]["decode_ms"]["traced_over_untraced_medians"]
+            self.assertEqual(change["A"], 1)
+            self.assertGreater(change["B"], 1)
         self.assertEqual(len(list(p["out"].rglob("*.trace"))), 12)
         self.assertFalse(list(p["out"].rglob("*.logs.bin")))
 
 
 class TimingChecks(unittest.TestCase):
+    def test_native_diagnostics_reject_mismatched_gpu_and_impossible_inner_timings(self):
+        gpu = "strata generate: GPU 0: AMD Radeon RX 7800 XT (gfx1101:sramecc-:xnack-)"
+        chunks = "strata generate: prefill 2 tokens in 1 chunks, 0.8 ms (2500.0 tok/s); experts streamed 0"
+        metrics = {"prefill_ms": 1.0}
+        self.assertEqual(suite.native_diagnostics(gpu + "\n" + chunks, 3, metrics),
+                         "0: AMD Radeon RX 7800 XT (gfx1101:sramecc-:xnack-)")
+        self.assertEqual(metrics["inner_prefill_ms"], 0.8)
+        for text in (gpu.replace("7800", "7700"), gpu.replace("gfx1101", "gfx11010"),
+                     gpu.replace("0:", "1:"), gpu + "\n" + gpu, chunks + "\n" + chunks,
+                     chunks.replace("2 tokens", "3 tokens"), chunks.replace("1 chunks", "0 chunks"),
+                     chunks.replace("1 chunks", "3 chunks"), chunks.replace("0.8", "nan"),
+                     chunks.replace("0.8", "2.0").replace("2500.0", "1000.0"),
+                     chunks.replace("2500.0", "25000.0"), chunks.replace("2500.0", "9" * 400 + ".0")):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                suite.native_diagnostics(text, 3, {"prefill_ms": 1.0})
+
     def test_no_eos_or_changed_trace_or_silent_thinking_exit(self):
         for ids in ([1, 248044, 3], [1, 248046, 3], [1, 248069, 3], [1, 248068, 3]):
             with self.subTest(ids=ids), self.assertRaises(ValueError):
@@ -338,6 +418,41 @@ class TimingChecks(unittest.TestCase):
         for change in (dict(ttft_ms=101), dict(decode_ms=51), dict(prefill_ms=0)):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 suite.check_times({**metrics, **change})
+        # Only the part of decode *after* the first round is disjoint from
+        # TTFT. Account for 0.05 ms TTFT and 0.0005 ms per trace row.
+        trace = {"round_us": 45051, "rounds": 4}
+        suite.check_times({**metrics, "decode_bins": [trace]})
+        with self.assertRaisesRegex(ValueError, "TTFT"):
+            suite.check_times({**metrics, "decode_bins": [{**trace, "round_us": 45053}]})
+
+    def test_order_reversal_is_visible_even_with_zero_mad_and_an_odd_pair(self):
+        # Constant multiplicative drift with no treatment effect: AB looks
+        # faster for B, BA slower. Do not silently drop the third pair.
+        runs = [dict(side=s, ms=v) for s, v in zip("ABBAABBA", [100, 80, 100, 80, 100, 80, 100, 80])]
+        stat = suite.paired(runs[:6], lambda r: r["ms"])
+        ratio = stat["paired_B_over_A"]
+        self.assertEqual(ratio["raw"], [0.8, 1.25, 0.8])
+        self.assertEqual(ratio["median"], 0.8)
+        self.assertEqual(ratio["mad"], 0)
+        self.assertEqual(ratio["order_medians"], {"AB": 0.8, "BA": 1.25})
+        self.assertEqual(ratio["unblocked_pairs"], 1)
+        self.assertEqual(len(ratio["abba_geomeans"]), 1)
+        self.assertAlmostEqual(ratio["abba_geomeans"][0], 1)
+        even = suite.paired(runs, lambda r: r["ms"])["paired_B_over_A"]
+        self.assertEqual(even["unblocked_pairs"], 0)
+        self.assertEqual(len(even["abba_geomeans"]), 2)
+        self.assertAlmostEqual(even["mad"], 0.225)
+        metrics = dict.fromkeys(("decode_ms", "ttft_ms", "prefill_ms", "process_seconds"), stat)
+        cases = {k: {"untraced": metrics} for k in ("ja", "code", "long_2048", "long_8192")}
+        for key in ("long_2048", "long_8192"):
+            cases[key]["trace"] = {"bins": [{"target_end": 1024, "tok_s": stat}],
+                                   "comparison": {m: {"traced": stat} for m in ("decode_ms", "process_seconds")}}
+        screen = suite.screen(cases)
+        self.assertFalse(screen["untraced_regressions"])
+        self.assertFalse(screen["trace_direction_changed"])
+        for label in ("ja.ttft_ms", "long_2048@1024", "long_8192.trace.decode_ms"):
+            self.assertIn(label, screen["order_disagreement"])
+            self.assertIn(label, screen["mixed_pairs"])
 
     def test_no_masking_regressions_and_no_invalid_times(self):
         # Median of paired ratios, not ratio of two medians.
@@ -352,6 +467,9 @@ class TimingChecks(unittest.TestCase):
         for invalid in (runs[:-1], runs[:2] * 3):
             with self.assertRaises(ValueError):
                 suite.paired(invalid, lambda r: r["value"])
+        for a, b in ((1e-300, 1e300), (1e300, 1e-300)):
+            with self.assertRaises(ValueError):
+                suite.paired([dict(runs[0], value=a), dict(runs[1], value=b), *runs[2:]], lambda r: r["value"])
 
     def test_tail_cannot_overrun_context_even_if_accept_totals_agree(self):
         with tempfile.TemporaryDirectory() as folder:

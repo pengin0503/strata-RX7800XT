@@ -6353,18 +6353,21 @@ int main(int argc, char** argv) {
     // projections, a small card was over-credited and `auto` gave it layers it could not hold: P40 24 GB + RTX 3070
     // 8 GB picked K=2 where K=16 is right (#1238, #880).  Every other run has its weights loaded already, so its
     // `cap` is net of them and this is 0 (nothing about those placements moves); CUDA0's are loaded too.
+    strata::core::SplitPoolIndex split_pool;  // populated only by the auto-trim pass below
     bool carve_ok = true;
     std::map<std::pair<int64_t, int64_t>, uint64_t> carve_memo, carve_dense_memo;   // the second: the projections' share of the first
     auto carve_bytes = [&](int64_t lb, int64_t le) -> uint64_t {
         if (!late_weights) return 0;
         const std::pair<int64_t, int64_t> key(lb, le);
         if (const auto it = carve_memo.find(key); it != carve_memo.end()) return it->second;
-        std::set<std::string> sk = skip_base;
-        add_foreign(lb, le, sk, false);
         uint64_t total = 0;
-        if (!strata::core::WeightTable::pool_bytes(o.pack, total, err, sk.empty() ? nullptr : &sk)) {
-            carve_ok = false;
-            return 0;
+        if (!split_pool.stage_bytes(lb, le, total)) {
+            std::set<std::string> sk = skip_base;
+            add_foreign(lb, le, sk, false);
+            if (!strata::core::WeightTable::pool_bytes(o.pack, total, err, sk.empty() ? nullptr : &sk)) {
+                carve_ok = false;
+                return 0;
+            }
         }
         if (!o.native_dense_gguf.empty()) {
             uint64_t dense = 0;
@@ -6420,23 +6423,29 @@ int main(int argc, char** argv) {
     std::vector<std::vector<std::string>> layer_rows((size_t) g.n_layers);   // the arena's blk.<l>. rows
     std::vector<int64_t> trim_prefix((size_t) g.n_layers + 1, 0);           // the bytes of layers [0, l)
     if (trim) {
-        if (std::FILE* f = std::fopen((o.pack + "/index.txt").c_str(), "rb")) {
-            char line[1024], name[256];
-            while (std::fgets(line, sizeof line, f))
-                if (line[0] != '#' && std::sscanf(line, "%255s", name) == 1 && std::strncmp(name, "blk.", 4) == 0 &&
-                    !skip.count(name) && std::strstr(name, "ple") == nullptr) {   // the PLE rows stay on every card (add_foreign keeps them too)
-                    const long l = std::strtol(name + 4, nullptr, 10);
-                    if (l >= 0 && l < g.n_layers) layer_rows[(size_t) l].push_back(name);
-                }
-            std::fclose(f);
+        // Reuse one parse for all the distinct stage prices AND the primary's
+        // leave-one-layer-out costs. A miss always uses the original scan.
+        if (!(late_weights && split_auto && skip == skip_base && split_pool.prepare(o.pack, skip, layer_rows))) {
+            if (std::FILE* f = std::fopen((o.pack + "/index.txt").c_str(), "rb")) {
+                char line[1024], name[256];
+                while (std::fgets(line, sizeof line, f))
+                    if (line[0] != '#' && std::sscanf(line, "%255s", name) == 1 && std::strncmp(name, "blk.", 4) == 0 &&
+                        !skip.count(name) && std::strstr(name, "ple") == nullptr) {   // the PLE rows stay on every card (add_foreign keeps them too)
+                        const long l = std::strtol(name + 4, nullptr, 10);
+                        if (l >= 0 && l < g.n_layers) layer_rows[(size_t) l].push_back(name);
+                    }
+                std::fclose(f);
+            }
         }
         for (int64_t l = 0; l < g.n_layers; ++l) {
-            std::set<std::string> without = skip;
-            without.insert(layer_rows[(size_t) l].begin(), layer_rows[(size_t) l].end());
             uint64_t rest = pool_bytes;
-            if (!strata::core::WeightTable::pool_bytes(o.pack, rest, err, &without)) {
-                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
-                return 1;
+            if (!split_pool.without_layer(l, rest)) {
+                std::set<std::string> without = skip;
+                without.insert(layer_rows[(size_t) l].begin(), layer_rows[(size_t) l].end());
+                if (!strata::core::WeightTable::pool_bytes(o.pack, rest, err, &without)) {
+                    std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                    return 1;
+                }
             }
             trim_prefix[(size_t) l + 1] = trim_prefix[(size_t) l] + (int64_t) (pool_bytes - rest) +
                                           (int64_t) native_dense.bytes_in(l, l + 1);
@@ -7086,6 +7095,7 @@ int main(int argc, char** argv) {
                          (long long) split_at[i], (long long) (g.n_layers - 1));
             return 2;
         }
+    split_pool = {};  // the snapshot belongs to the search, never to the real loads
     // ---- the trimmed stage weights (see above): each card reloads only its own layers' dense weights.  Nothing
     // holds a pointer into the old copies yet but the PLE's six layer-1 weights, which are wired again.
     if (trim) {

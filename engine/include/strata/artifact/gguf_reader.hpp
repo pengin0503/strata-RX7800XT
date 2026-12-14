@@ -23,6 +23,7 @@
 #include <atomic>
 #include <array>
 #include <ctime>
+#include <functional>
 #include <string_view>
 #include <cmath>
 #include <cstdint>
@@ -249,6 +250,7 @@ inline std::string gguf_input_scale_name(const std::string& weight_name) {
 
 class GgufFile {
 public:
+    using Metadata = std::map<std::string, MetaValue, std::less<>>;
     explicit GgufFile(const std::string& path) : path_(path) {
         try { open(); }
         catch (...) { close(); throw; }
@@ -258,14 +260,14 @@ public:
     GgufFile& operator=(const GgufFile&) = delete;
 
     const std::vector<TensorInfo>& tensors() const { return header_->tensors; }
-    const std::map<std::string, MetaValue>& metadata() const { return header_->meta; }
+    const Metadata& metadata() const { return header_->meta; }
     uint32_t version() const { return header_->version; }
     uint64_t data_start() const { return header_->data_start; }
     uint64_t file_size() const { return size_; }
     uint64_t alignment() const { return header_->alignment; }
     const std::string& path() const { return path_; }
 
-    const TensorInfo* find(const std::string& name) const {
+    const TensorInfo* find(std::string_view name) const {
         const auto it = header_->tensor_index.find(name);
         return it == header_->tensor_index.end() ? nullptr : &header_->tensors[it->second];
     }
@@ -279,7 +281,7 @@ public:
             if (std::strcmp(t.type_name(), tn) == 0) ++n;
         return n;
     }
-    const MetaValue* get(const std::string& key) const {
+    const MetaValue* get(std::string_view key) const {
         auto it = header_->meta.find(key);
         return it == header_->meta.end() ? nullptr : &it->second;
     }
@@ -289,11 +291,16 @@ private:
     // Only owned header values are shared. Payloads always come from the current mapping; no
     // cached string, tensor, or index entry refers into a previously mapped file.
     struct Header {
+        Header() = default;
+        Header(const Header&) = delete;   // tensor_index views must stay bound to this Header's tensors.
+        Header& operator=(const Header&) = delete;
         uint64_t data_start = 0, alignment = 32;
         uint32_t version = 0;
         std::vector<TensorInfo> tensors;
-        std::unordered_map<std::string, size_t> tensor_index;
-        std::map<std::string, MetaValue> meta;
+        // All tensors live at stable addresses (the parser reserves the complete count before
+        // inserting any of them). Names remain owned by the tensors, including their short strings.
+        std::unordered_map<std::string_view, size_t> tensor_index;
+        Metadata meta;
     };
     void open() {
 #ifdef _WIN32
@@ -418,9 +425,9 @@ private:
         // GGUF has no index to arbitrate between two tensors of one name: find() is first-match, so a
         // duplicate would silently win by position.  Refuse the file at open instead, naming both.
         for (uint64_t i = 0; i < n_tensors; ++i) {
-            TensorInfo t;
+            auto& t = h.tensors.emplace_back();
             t.name = c.str();
-            if (!h.tensor_index.emplace(t.name, h.tensors.size()).second)
+            if (!h.tensor_index.emplace(std::string_view(t.name), static_cast<size_t>(i)).second)
                 throw std::runtime_error("GGUF: duplicate tensor name '" + t.name + "' in " + path_);
             const uint32_t nd = c.read<uint32_t>();
             if (nd == 0 || nd > 4) throw std::runtime_error("GGUF: bad n_dims for " + t.name);
@@ -428,7 +435,6 @@ private:
             for (uint32_t d = 0; d < nd; ++d) t.shape[d] = c.read<uint64_t>();
             t.type = c.read<uint32_t>();
             t.offset = c.read<uint64_t>();
-            h.tensors.push_back(std::move(t));
         }
         uint64_t align = 32;
         if (auto it = h.meta.find("general.alignment"); it != h.meta.end()) {
@@ -516,7 +522,7 @@ public:
     /// The metadata shard: general.architecture and the model's keys.
     const GgufFile& meta() const { return *shards_[0]; }
     /// The tensor named `name` (its shard index in `*shard`), or nullptr.
-    const TensorInfo* find(const std::string& name, size_t* shard = nullptr) const {
+    const TensorInfo* find(std::string_view name, size_t* shard = nullptr) const {
         if (shards_.size() == 1) {
             const TensorInfo* t = shards_[0]->find(name);
             if (t && shard) *shard = 0;
@@ -571,7 +577,8 @@ private:
     }
 
     std::vector<std::unique_ptr<GgufFile>> shards_;
-    std::unordered_map<std::string, std::pair<size_t, const TensorInfo*>> index_;
+    // Built from the ordered shard owners above; the views cannot outlive the owned (not mapped) names.
+    std::unordered_map<std::string_view, std::pair<size_t, const TensorInfo*>> index_;
 };
 
 /// The family of the model whose metadata shard is `g` (Unknown when it has no or another architecture).

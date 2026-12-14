@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import struct
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -31,7 +30,7 @@ TAG = "deepseek-v4.1-flash"
 #: the published file names of the DeepSeek sets (unsloth, ISTA-DAS, the Engram table, the DSpark drafter)
 _FILE = re.compile(r"^(?:dspark-)?DeepSeek-V4[._]?1-Flash[-_].*\.gguf$", re.I)
 _DIR_ENTRIES = 200            # entries looked at in one folder: a bounded look, never a walk
-_GGUF_HEAD = 1 << 20          # bytes of a GGUF read to find general.architecture
+_TOKENIZER_PROBE_BYTES = 1 << 20
 
 
 # Every sentence below is the owner's approved wording of 11-11 (par/OWNER-WORDING-1111.md): change none without him.
@@ -80,42 +79,11 @@ def is_file_name(name: Any) -> bool:
 
 
 def gguf_arch(path: Any) -> str | None:
-    """general.architecture of a GGUF file, read from its first megabyte (None: not a GGUF, unreadable, or not found early)."""
-    try:
-        with open(path, "rb") as f:
-            head = f.read(_GGUF_HEAD)
-    except (OSError, TypeError, ValueError):
-        return None
-    if len(head) < 24 or head[:4] != b"GGUF":
-        return None
-    try:
-        pos = 8 + 8                                    # magic, version, tensor count
-        (n_kv,) = struct.unpack_from("<Q", head, pos)
-        pos += 8
-        sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
-        for _ in range(min(n_kv, 64)):
-            (klen,) = struct.unpack_from("<Q", head, pos)
-            pos += 8
-            key = head[pos:pos + klen].decode("utf-8", "replace")
-            pos += klen
-            (vtype,) = struct.unpack_from("<I", head, pos)
-            pos += 4
-            if vtype == 8:                             # a string
-                (slen,) = struct.unpack_from("<Q", head, pos)
-                pos += 8
-                value = head[pos:pos + slen].decode("utf-8", "replace")
-                pos += slen
-                if key == "general.architecture":
-                    return value
-            elif vtype in sizes:
-                pos += sizes[vtype]
-            else:                                      # an array before the architecture: stop looking
-                return None
-            if pos > len(head):
-                return None
-    except (struct.error, ValueError):
-        return None
-    return None
+    """Return the architecture hint if it occurs early in the bounded metadata."""
+    from strata_control.gguf_preflight import model_metadata_hints
+
+    facts = model_metadata_hints(path, architecture_only=True)
+    return facts["arch"] if facts is not None else None
 
 
 def _tokenizer_pre(cfg: Mapping) -> str | None:
@@ -124,7 +92,7 @@ def _tokenizer_pre(cfg: Mapping) -> str | None:
         return None
     try:
         with open(Path(tok) / "tokenizer.json", "rb") as f:
-            data = f.read(_GGUF_HEAD)
+            data = f.read(_TOKENIZER_PROBE_BYTES)
         pre = json.loads(data.decode("utf-8")).get("pre")
     except (OSError, ValueError, AttributeError, TypeError):
         return None

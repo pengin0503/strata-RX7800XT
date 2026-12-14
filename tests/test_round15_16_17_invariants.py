@@ -396,7 +396,8 @@ class TestRound151617Invariants(unittest.TestCase):
         self.assertIn("_mm256_cvtph_ps", q4f_src)
 
         gguf_src = (REPO_ROOT / "engine" / "include" / "strata" / "artifact" / "gguf_reader.hpp").read_text(encoding="utf-8")
-        self.assertIn("std::unordered_map<std::string, std::pair<size_t, const TensorInfo*>> index_;", gguf_src)
+        # Keep the shared O(1)-average hash lookup, now without copying the directory names.
+        self.assertIn("std::unordered_map<std::string_view, std::pair<size_t, const TensorInfo*>> index_;", gguf_src)
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from strata_control import drafting
+from strata_control import drafting, retired
 
 ROOT = Path(__file__).resolve().parents[2]
 REAL_HEADER = ROOT / "tests" / "terminal" / "data" / "flash_next_iq3s_header.gguf"   # the first 2,710 bytes of the Qwen3.8-Flash-Next IQ3_S file: the keys, no weights
@@ -52,6 +52,63 @@ def pack_with(**cfg) -> bytes:
 
 
 class ReadingTheHeader(unittest.TestCase):
+    def test_lightweight_probes_do_not_read_the_megabyte_after_early_metadata(self):
+        # A sparse body makes the amount requested from the file observable without creating a model.
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "metadata-then-body.gguf"
+            with p.open("wb") as output:
+                output.write(gguf_header())
+                output.truncate(16 << 20)
+            open_file = open
+            requests = []
+
+            class CountReader:
+                def __init__(self, stream):
+                    self.stream = stream
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_):
+                    self.stream.close()
+
+                def __getattr__(self, name):
+                    return getattr(self.stream, name)
+
+                def read(self, n=-1):
+                    requests.append(n)
+                    return self.stream.read(n)
+
+            def counted_open(*args, **kwargs):
+                return CountReader(open_file(*args, **kwargs))
+
+            probes = [
+                (retired.gguf_arch, "qwen4exp"),
+                (drafting.gguf_facts, {"arch": "qwen4exp", "layers": 48, "hidden": 2560, "vocab": 248320}),
+            ]
+            for probe, expected in probes:
+                requests.clear()
+                with mock.patch("builtins.open", counted_open):
+                    self.assertEqual(probe(p), expected)
+                self.assertTrue(requests)
+                self.assertTrue(all(n >= 0 for n in requests))
+                self.assertLess(sum(requests), 512, probe.__name__)
+
+    def test_quick_architecture_and_drafting_keep_their_distinct_probe_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "late-but-valid.gguf"
+            tail = gguf_header()[24:]
+            extra = b"".join(_s(f"before.{i}") + struct.pack("<II", 4, i) for i in range(64))
+            path.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, 71) + extra + tail)
+            self.assertIsNone(retired.gguf_arch(path), "quick classification looks at only the first 64 keys")
+            self.assertEqual(drafting.gguf_facts(path)["vocab"], 248320)
+
+            # A pre-architecture array is still deliberately inconclusive for the quick classifier.
+            array = _s("general.tags") + struct.pack("<IIQ", 9, 8, 1) + _s("local")
+            path.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, 8) + array + tail)
+            self.assertIsNone(retired.gguf_arch(path))
+            self.assertEqual(drafting.gguf_facts(path)["arch"], "qwen4exp")
+
     def test_the_real_header_of_the_flash_next_file(self):
         self.assertEqual(drafting.gguf_facts(REAL_HEADER), {"arch": "qwen4exp", "layers": 48, "hidden": 2560, "vocab": 248320})
         self.assertEqual(drafting.file_fit(["--native", str(REAL_HEADER)]), "fits")

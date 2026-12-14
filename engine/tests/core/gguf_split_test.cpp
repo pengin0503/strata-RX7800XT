@@ -118,6 +118,22 @@ int main(int argc, char** argv) {
     {
         TempDir d;
         const auto paths = write_model(d.path, same);
+        strata::GgufModel moved = [&, paths] {
+            strata::GgufModel source(paths);
+            return strata::GgufModel(std::move(source));
+        }();
+        size_t at = 99;
+        const auto* t = moved.find("blk.11.ffn_down_exps.weight", &at);
+        check(t && at == 1 && moved.in_bounds(*t, at) && moved.shard(at).find(t->name) == t,
+              "the moved model owns every tensor name, lookup entry and payload mapping");
+        strata::GgufModel other(paths);
+        other = std::move(moved);
+        check(other.find("blk.11.ffn_down_exps.weight", &at) == t && at == 1,
+              "move assignment retains the original owned tensor and its name");
+    }
+    {
+        TempDir d;
+        const auto paths = write_model(d.path, same);
         // any shard names the family; the list is in split order, metadata shard first
         std::vector<std::string> got;
         try { got = strata::gguf_split_paths(paths[2]); } catch (...) {}
@@ -139,6 +155,18 @@ int main(int argc, char** argv) {
             check(out && s_out == 1 && m.in_bounds(*out, s_out), "output.weight found in shard 2, in bounds");
             check(gate && up && down && s_gate == 2 && s_up == 2 && s_down == 1,
                   "layer 11 per role: gate/up in shard 3, down in shard 2");
+            // Borrow typed substrings, not NUL-terminated strings. This also exercises the shard-local lookup.
+            const std::string decorated = "[blk.11.ffn_gate_exps.weight]";
+            const auto sub = std::string_view(decorated).substr(1, decorated.size() - 2);
+            size_t borrowed_shard = 99;
+            check(m.find(sub, &borrowed_shard) == gate && borrowed_shard == 2 && m.shard(2).find(sub) == gate,
+                  "split and shard-local find accept borrowed non-NUL-terminated names");
+            check(m.find(sub.substr(0, sub.size() - 1), &borrowed_shard) == nullptr && borrowed_shard == 2,
+                  "a prefix is not a name and a miss leaves the output shard alone");
+            const std::string decorated_meta = "[general.architecture]";
+            const auto meta_key = std::string_view(decorated_meta).substr(1, decorated_meta.size() - 2);
+            check(m.meta().get(meta_key) == m.meta().get("general.architecture") && m.meta().get(meta_key) != nullptr,
+                  "metadata may be found by a borrowed non-NUL-terminated key");
             check(m.find("blk.99.ffn_gate_exps.weight") == nullptr, "an absent tensor is nullptr");
             check(strata::check_architecture(m.meta()).find("block_count") != std::string::npos,
                   "the architecture guard reads the metadata shard (and wants its keys)");

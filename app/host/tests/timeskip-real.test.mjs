@@ -104,33 +104,55 @@ test('a run whose host is gone reads as interrupted, not as still working', { sk
   } finally { cleanup(dir); }
 });
 
-test('Stop ends the job and everything it started, deletes the copies, leaves the person\'s files alone, and the run then reads as cancelled', { skip: !hasPython && 'no python on this machine', timeout: 240000 }, async () => {
+const stopOptions = { skip: !hasPython && 'no python on this machine', timeout: 240000 };
+test('Stop ends the job and everything it started, deletes the copies, leaves the person\'s files alone, and the run then reads as cancelled', stopOptions, () => checkStop('revision'));
+test('Stop also ends an isolated baseline check that ignores TERM', stopOptions, () => checkStop('check'));
+
+async function checkStop(step) {
   const dir = mkdtempSync(join(tmpdir(), 'ts-stop-'));
   try {
     const workspace = join(dir, 'work'); mkdirSync(workspace);
     writeFileSync(join(workspace, 'plan.md'), 'first draft\n');
     const pidFile = join(dir, 'revise.pid');
     const script = join(dir, 'slow.mjs');
-    writeFileSync(script, `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); writeFileSync('half-done.md', 'x'); await new Promise(r => setTimeout(r, 120000));`);
+    writeFileSync(script, `
+      import { writeFileSync, renameSync } from 'node:fs';
+      if (${step === 'check'}) process.on('SIGTERM', () => {});
+      const file = ${JSON.stringify(pidFile)};
+      writeFileSync('half-done.md', 'x');
+      writeFileSync(file + '.tmp', String(process.pid));
+      renameSync(file + '.tmp', file);
+      await new Promise(r => setTimeout(r, 120000));`);
+    const command = `"${process.execPath}" "${script}"`;
+    if (step === 'check') {
+      mkdirSync(join(workspace, '.strata'));
+      writeFileSync(join(workspace, '.strata', 'checks.json'), JSON.stringify({ checks: [{ id: 'slow-check', command }] }));
+    }
     const state = join(dir, 'state');
     const ts = createTimeSkip({ repoRoot: REPO, python: PYTHON, env: { ...process.env, STRATA_TIMESKIP_DIR: state } });
-    const started = await ts.startDetached({ workspace, prompt: 'slow one', attempts: 1, reviseCommand: `"${process.execPath}" "${script}"` });
+    const started = await ts.startDetached({ workspace, prompt: 'slow one', attempts: 1, reviseCommand: step === 'revision' ? command : null });
     assert.ok(started.ok, JSON.stringify(started));
     const id = started.run.id;
     for (let i = 0; i < 300 && !existsSync(pidFile); i++) await sleep(200);
-    assert.ok(existsSync(pidFile), 'the revision step is running');
+    assert.ok(existsSync(pidFile), `the ${step} step is running`);
     const pid = Number(readFileSync(pidFile, 'utf8'));
-    assert.equal(ts.status(id).phase, 'generating');
+    assert.ok(Number.isSafeInteger(pid) && pid > 1);
+    assert.equal(process.kill(pid, 0), true, 'the command is live before Stop');
+    assert.equal(ts.status(id).phase, step === 'revision' ? 'generating' : 'checkpointing');
     assert.equal(await ts.stop(id), true);
     assert.equal(existsSync(join(state, id)), false, 'the copies are deleted');
     assert.equal(ts.status(id).phase, 'cancelled');
-    let alive = true; for (let i = 0; i < 200 && alive; i++) { try { process.kill(pid, 0); await sleep(150); } catch { alive = false; } }
-    assert.equal(alive, false, 'the revision command (a grandchild of the job) was ended too');
+    let alive = true;
+    for (let i = 0; i < 200 && alive; i++) {
+      try { process.kill(pid, 0); await sleep(150); }
+      catch (error) { if (error.code !== 'ESRCH') throw error; alive = false; }
+    }
+    assert.equal(alive, false, `the ${step} command must be ended and reaped`);
     assert.equal(readFileSync(join(workspace, 'plan.md'), 'utf8'), 'first draft\n');
     assert.equal(existsSync(join(workspace, 'half-done.md')), false, 'nothing reached the person\'s folder');
     assert.equal(await ts.stop('b'.repeat(32)), false, 'an id that is not a run is not "stopped"');
   } finally { cleanup(dir); }
-});
+}
 
 test('the revision step reads the host\'s stream: a long silent turn is fine, a failure is told in the host\'s words, a vanished host is "could not be reached"', { timeout: 60000 }, async () => {
   const http = await import('node:http');

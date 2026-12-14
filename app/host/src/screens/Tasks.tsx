@@ -6,7 +6,7 @@ import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Btn, Dialog, Icon, IconBtn, Select, Seg, ErrorNotice } from '../components/ui';
 import { TaskBoard } from '../components/TaskBoard';
-import { nativeState, useNative } from '../lib/native';
+import { useNative } from '../lib/native';
 import { Markdown } from '../components/Markdown';
 import { Screen } from '../components/layout';
 import { api } from '../lib/client';
@@ -77,10 +77,9 @@ export function TasksScreen() {
     const location = useLocation();
     const library = useStore(s => s.library);
     const nativeReady = useNative(n => !!n?.instances?.some(i => i.status === 'ready'));
-    const native = nativeReady ? nativeState() : null;
     const loaded = library?.variants?.find(v => v.id === library.loaded);
     // #5383: a model is ready in the native app (its instances), or in the older runtime (library.loaded): Run now needs one of them
-    const canRun = !!loaded || !!native?.instances?.some(i => i.status === 'ready');
+    const canRun = !!loaded || nativeReady;
     const [tasks, setTasks] = useState<Task[]>([]), [query, setQuery] = useState(''), [sort, setSort] = useState('next'), archived = false;
     const [editor, setEditor] = useState<Task | null>(null), [assistant, setAssistant] = useState(false), [pending, setPending] = useState(false), [error, setError] = useState(''), [ready, setReady] = useState(false), [result, setResult] = useState<string | null>(null), [deletingTask, setDeletingTask] = useState<Task | null>(null);
     const mountedRef = useRef(true);

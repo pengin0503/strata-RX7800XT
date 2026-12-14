@@ -7,7 +7,8 @@ import { readFileSync } from 'node:fs';
 const tasks = readFileSync(new URL('../src/screens/Tasks.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 
 test('the list row and the task page decide "Run now" by the same canRun, and a running task can always be stopped', () => {
-  assert.ok(/const canRun = !!loaded \|\| !!native\?\.instances\.some\(i => i\.status === 'ready'\);/.test(tasks));
+  assert.match(tasks, /const nativeReady = useNative\(n => !!n\?\.instances\?\.some\(i => i\.status === 'ready'\)\);/);
+  assert.match(tasks, /const canRun = !!loaded \|\| nativeReady;/);
   const row = tasks.match(/<article key=\{t\.id\} className="task-row">[\s\S]*?<\/article>/)?.[0] ?? '';
   assert.ok(row.includes("disabled={pending || !canRun && t.status !== 'running'}"), 'the row button');
   assert.ok(!/disabled=\{pending \|\| !loaded\}/.test(row), 'the row no longer asks only the older runtime');

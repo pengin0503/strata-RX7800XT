@@ -1772,12 +1772,13 @@ def _timeskip(a: argparse.Namespace) -> int:
         if os.name == "nt":
             revise_argv = [tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] == '"' else tok for tok in revise_argv]
         try:
-            with subprocess.Popen(
+            with time_skip.stop_with_job() as watch, subprocess.Popen(
                 revise_argv, shell=False, cwd=str(candidate), env=env,
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, encoding="utf-8", errors="replace",
                 start_new_session=(os.name != "nt"),
             ) as proc:
+                watch(proc)
                 try:
                     stdout, stderr = proc.communicate(timeout=timeout_s if timeout_s > 0 else None)
                 except subprocess.TimeoutExpired:

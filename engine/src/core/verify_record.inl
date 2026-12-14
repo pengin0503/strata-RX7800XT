@@ -225,13 +225,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
     // ---- the embeddings, broadcast to the hc streams - or, in a later stage of a layer split, the previous stage's
     // residual, pending write and inject (see set_stage)
     const int64_t HB = Verifier::handoff_floats(g);
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+    const bool multi_handoff = !prof_on_ && trace_m_ == nullptr && verify_multi_copy("STRATA_VERIFY_HANDOFF_MULTI");
+#else
+    const bool multi_handoff = false;
+#endif
     if (lb_ > 0) {
         const float* hin = hand_in_ + (size_t) hrow0 * HB;   // the group's rows: [R][bo][inj] contiguous
         // the overlapped split: this graph was launched before the previous stage finished - wait for its hand-off
         if (hflag_in_d_ != nullptr && !batch_rec_) wait_handoff(hflag_in_d_, 1u, herr_d_, g_split_wait_ns, cs);
-        copy_from_mapped(R_, hin, (int64_t) T * HC * N, cs);
-        copy_from_mapped(bo_, hin + (size_t) T * HC * N, (int64_t) T * N, cs);
-        copy_from_mapped(inj2_, hin + (size_t) T * (HC + 1) * N, (int64_t) T * HC, cs);
+        const MappedCopy ranges[3] = {
+            {R_, hin, (int64_t) T * HC * N},
+            {bo_, hin + (size_t) T * HC * N, (int64_t) T * N},
+            {inj2_, hin + (size_t) T * (HC + 1) * N, (int64_t) T * HC}};
+        copy_split_handoff(ranges, cs, multi_handoff);
     } else if (const NativeEmbed* ne = native_embed()) {       // plan v0.3 P6: the GGUF-form table
         ne->gather_dev(tok_, T, emb_, cs);
         broadcast_streams(emb_, R_, N, (int) HC, T, cs);

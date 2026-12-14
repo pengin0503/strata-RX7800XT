@@ -1,0 +1,415 @@
+{
+  "ceiling_exhaustive": 16320,
+  "certificate": {
+    "full_width_rows": 264,
+    "probability_counterexample": [
+      0.999983,
+      0.524979
+    ],
+    "r_only_fails": true,
+    "rows": 6408
+  },
+  "changed_nibbles": {
+    "dense_rank8": 5778,
+    "no_delta": 0
+  },
+  "gate": {
+    "active": [
+      19,
+      2,
+      12,
+      18
+    ],
+    "eligible": 32,
+    "examined": 256,
+    "gained_first_hits": [
+      10,
+      0,
+      0
+    ],
+    "gained_rounds": [
+      8,
+      0,
+      1
+    ]
+  },
+  "grid_indices": [
+    2,
+    1,
+    2,
+    1,
+    0,
+    1,
+    0,
+    1
+  ],
+  "holdout": {
+    "injected": {
+      "arms": {
+        "Q4_stock": {
+          "commit_1_2_3": [
+            161,
+            148,
+            189
+          ],
+          "first_hits": 704,
+          "rounds": 498
+        },
+        "Q6_fp64_proxy": {
+          "commit_1_2_3": [
+            107,
+            133,
+            217
+          ],
+          "first_hits": 793,
+          "rounds": 457
+        },
+        "SeatLoRA": {
+          "commit_1_2_3": [
+            140,
+            145,
+            198
+          ],
+          "first_hits": 735,
+          "rounds": 483
+        },
+        "T4_8": {
+          "commit_1_2_3": [
+            148,
+            144,
+            196
+          ],
+          "first_hits": 729,
+          "rounds": 488
+        },
+        "all_scale_ridge": {
+          "commit_1_2_3": [
+            139,
+            147,
+            197
+          ],
+          "first_hits": 733,
+          "rounds": 483
+        },
+        "dense_rank8_requant": {
+          "commit_1_2_3": [
+            159,
+            143,
+            193
+          ],
+          "first_hits": 713,
+          "rounds": 495
+        },
+        "dense_rank8_unmerged": {
+          "commit_1_2_3": [
+            161,
+            145,
+            191
+          ],
+          "first_hits": 718,
+          "rounds": 497
+        },
+        "drop_gate": {
+          "commit_1_2_3": [
+            158,
+            145,
+            192
+          ],
+          "first_hits": 716,
+          "rounds": 495
+        },
+        "requant_no_delta": {
+          "commit_1_2_3": [
+            161,
+            148,
+            189
+          ],
+          "first_hits": 704,
+          "rounds": 498
+        }
+      },
+      "ceiling": {
+        "blocker_cap": 81,
+        "first_hit_ceiling": 785,
+        "hits": 704,
+        "in_vocab_errors": 150,
+        "winner_or_label_cap": 85
+      },
+      "oov": 170
+    },
+    "inverted": {
+      "arms": {
+        "Q4_stock": {
+          "commit_1_2_3": [
+            168,
+            140,
+            192
+          ],
+          "first_hits": 675,
+          "rounds": 500
+        },
+        "Q6_fp64_proxy": {
+          "commit_1_2_3": [
+            127,
+            141,
+            205
+          ],
+          "first_hits": 766,
+          "rounds": 473
+        },
+        "SeatLoRA": {
+          "commit_1_2_3": [
+            200,
+            151,
+            174
+          ],
+          "first_hits": 641,
+          "rounds": 525
+        },
+        "T4_8": {
+          "commit_1_2_3": [
+            197,
+            154,
+            173
+          ],
+          "first_hits": 622,
+          "rounds": 524
+        },
+        "all_scale_ridge": {
+          "commit_1_2_3": [
+            210,
+            152,
+            170
+          ],
+          "first_hits": 616,
+          "rounds": 532
+        },
+        "dense_rank8_requant": {
+          "commit_1_2_3": [
+            178,
+            144,
+            186
+          ],
+          "first_hits": 664,
+          "rounds": 508
+        },
+        "dense_rank8_unmerged": {
+          "commit_1_2_3": [
+            171,
+            143,
+            189
+          ],
+          "first_hits": 668,
+          "rounds": 503
+        },
+        "drop_gate": {
+          "commit_1_2_3": [
+            179,
+            142,
+            187
+          ],
+          "first_hits": 665,
+          "rounds": 508
+        },
+        "requant_no_delta": {
+          "commit_1_2_3": [
+            168,
+            140,
+            192
+          ],
+          "first_hits": 675,
+          "rounds": 500
+        }
+      },
+      "ceiling": {
+        "blocker_cap": 89,
+        "first_hit_ceiling": 764,
+        "hits": 675,
+        "in_vocab_errors": 169,
+        "winner_or_label_cap": 89
+      },
+      "oov": 180
+    },
+    "no_shift": {
+      "arms": {
+        "Q4_stock": {
+          "commit_1_2_3": [
+            146,
+            133,
+            204
+          ],
+          "first_hits": 722,
+          "rounds": 483
+        },
+        "Q6_fp64_proxy": {
+          "commit_1_2_3": [
+            82,
+            132,
+            226
+          ],
+          "first_hits": 836,
+          "rounds": 440
+        },
+        "SeatLoRA": {
+          "commit_1_2_3": [
+            163,
+            141,
+            193
+          ],
+          "first_hits": 691,
+          "rounds": 497
+        },
+        "T4_8": {
+          "commit_1_2_3": [
+            167,
+            139,
+            193
+          ],
+          "first_hits": 682,
+          "rounds": 499
+        },
+        "all_scale_ridge": {
+          "commit_1_2_3": [
+            165,
+            143,
+            191
+          ],
+          "first_hits": 678,
+          "rounds": 499
+        },
+        "dense_rank8_requant": {
+          "commit_1_2_3": [
+            146,
+            133,
+            204
+          ],
+          "first_hits": 710,
+          "rounds": 483
+        },
+        "dense_rank8_unmerged": {
+          "commit_1_2_3": [
+            147,
+            134,
+            203
+          ],
+          "first_hits": 716,
+          "rounds": 484
+        },
+        "drop_gate": {
+          "commit_1_2_3": [
+            145,
+            138,
+            201
+          ],
+          "first_hits": 722,
+          "rounds": 484
+        },
+        "requant_no_delta": {
+          "commit_1_2_3": [
+            146,
+            133,
+            204
+          ],
+          "first_hits": 722,
+          "rounds": 483
+        }
+      },
+      "ceiling": {
+        "blocker_cap": 45,
+        "first_hit_ceiling": 767,
+        "hits": 722,
+        "in_vocab_errors": 114,
+        "winner_or_label_cap": 45
+      },
+      "oov": 188
+    }
+  },
+  "join": {
+    "corrupt_rejected": 4,
+    "valid": {
+      "oov": 1,
+      "pairs": 3,
+      "step2": 1
+    }
+  },
+  "loader": {
+    "altered_code_rejected": true,
+    "t48_val_kl": [
+      0.00746367,
+      0.00420274
+    ],
+    "touched_rows": 8,
+    "touched_scales": 511,
+    "virtual_width": {
+      "cpu_fixed_state": {
+        "blocker_cap": 0,
+        "first_hit_ceiling": 8,
+        "hits": 8,
+        "in_vocab_errors": 0,
+        "winner_or_label_cap": 0
+      },
+      "oov": 1,
+      "pairs": 9,
+      "step2": 0
+    }
+  },
+  "numpy": "2.3.5",
+  "paradox": {
+    "after": [
+      1,
+      1,
+      0,
+      0
+    ],
+    "before": [
+      0,
+      1,
+      0,
+      0
+    ],
+    "new": {
+      "commit_1_2_3": [
+        2,
+        1,
+        0
+      ],
+      "first_hits": 2,
+      "rounds": 3
+    },
+    "old": {
+      "commit_1_2_3": [
+        1,
+        0,
+        1
+      ],
+      "first_hits": 1,
+      "rounds": 2
+    },
+    "second": [
+      0,
+      0,
+      1,
+      0
+    ]
+  },
+  "pin": "ff07098048e0f4b7184322f382860bcb04ef6644",
+  "proposals": 3756,
+  "q4_sha256": "f2257cc6607f5740739ec4a2dba1f80bd0119b6cff6859785704d4b69e31a027",
+  "sample_ids": [
+    0,
+    124128,
+    248256
+  ],
+  "selected": [
+    7,
+    19,
+    65,
+    90,
+    2,
+    12,
+    18,
+    21
+  ],
+  "selection": 384,
+  "train": 512
+}

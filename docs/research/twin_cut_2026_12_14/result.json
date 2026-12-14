@@ -1,0 +1,864 @@
+{
+  "cases": [
+    {
+      "bound_first_misses": 516,
+      "bound_two_pages": 1540,
+      "candidate_checks": {
+        "ascending": 2840,
+        "price": 2840
+      },
+      "certified_optimal": true,
+      "compulsory": 1540,
+      "controls_pages": {
+        "ascending": 1540,
+        "global_price_three": 1540,
+        "global_price_two": 1540,
+        "one": null,
+        "one_1542_same_initial_hits": 1540,
+        "page_median": 1540,
+        "price": 1540,
+        "row012": 1540,
+        "row_best6": 1540,
+        "whole_two_best6": null
+      },
+      "cut": [
+        0,
+        10,
+        23
+      ],
+      "hard": 0,
+      "initial_hits": 0,
+      "n_kv": [
+        16384,
+        16385,
+        16386
+      ],
+      "name": "cold_interleaved",
+      "observed": {
+        "cell_head_reads": 12306,
+        "empty_sentinels": 0,
+        "jobs": [
+          33,
+          66
+        ],
+        "loads": [
+          528,
+          1012
+        ],
+        "lost_initial_hits": 0,
+        "need": [
+          528,
+          1012
+        ],
+        "operand_sha256": "a80eb7fbe1f89c5831cfa4d0d7723b49b95225d408ff06c95f4bbabb36e98739",
+        "payload_bytes": 6504960,
+        "pinned_ordinary": [
+          528,
+          1012
+        ],
+        "shared": 0,
+        "shared_missing": 0,
+        "transfer_pages": 1540
+      },
+      "physical": 1024,
+      "plan": "ascending",
+      "row_ordinary": [
+        513,
+        514,
+        514
+      ],
+      "slots": 1024,
+      "union": 1540
+    },
+    {
+      "bound_first_misses": 110,
+      "bound_two_pages": 626,
+      "candidate_checks": {
+        "ascending": 2840,
+        "ascending_full": 39304,
+        "price": 2873,
+        "price_full": 39304
+      },
+      "certified_optimal": false,
+      "compulsory": 516,
+      "controls_pages": {
+        "ascending": 673,
+        "global_price_three": 530,
+        "global_price_two": 633,
+        "one": null,
+        "one_1542_same_initial_hits": 516,
+        "page_median": 768,
+        "price": 633,
+        "row012": 686,
+        "row_best6": 677,
+        "whole_two_best6": null
+      },
+      "cut": [
+        8,
+        14,
+        12
+      ],
+      "hard": 0,
+      "initial_hits": 1024,
+      "n_kv": [
+        16384,
+        16385,
+        16386
+      ],
+      "name": "mixed_full",
+      "observed": {
+        "cell_head_reads": 12306,
+        "empty_sentinels": 0,
+        "jobs": [
+          34,
+          65
+        ],
+        "loads": [
+          117,
+          516
+        ],
+        "lost_initial_hits": 117,
+        "need": [
+          542,
+          1023
+        ],
+        "operand_sha256": "a80eb7fbe1f89c5831cfa4d0d7723b49b95225d408ff06c95f4bbabb36e98739",
+        "payload_bytes": 2673792,
+        "pinned_ordinary": [
+          1024,
+          1023
+        ],
+        "shared": 25,
+        "shared_missing": 6,
+        "transfer_pages": 633
+      },
+      "physical": 1024,
+      "plan": "price",
+      "row_ordinary": [
+        513,
+        514,
+        514
+      ],
+      "slots": 1024,
+      "union": 1540
+    },
+    {
+      "bound_first_misses": 0,
+      "bound_two_pages": 516,
+      "candidate_checks": {
+        "ascending": 2840,
+        "ascending_full": 39304,
+        "price": 2840,
+        "price_full": 39304
+      },
+      "certified_optimal": true,
+      "compulsory": 516,
+      "controls_pages": {
+        "ascending": 688,
+        "global_price_three": 516,
+        "global_price_two": 516,
+        "one": null,
+        "one_1542_same_initial_hits": 516,
+        "page_median": 774,
+        "price": 516,
+        "row012": 687,
+        "row_best6": 687,
+        "whole_two_best6": null
+      },
+      "cut": [
+        0,
+        13,
+        20
+      ],
+      "hard": 0,
+      "initial_hits": 1024,
+      "n_kv": [
+        16384,
+        16385,
+        16386
+      ],
+      "name": "warm_center",
+      "observed": {
+        "cell_head_reads": 12306,
+        "empty_sentinels": 0,
+        "jobs": [
+          33,
+          66
+        ],
+        "loads": [
+          0,
+          516
+        ],
+        "lost_initial_hits": 0,
+        "need": [
+          530,
+          1012
+        ],
+        "operand_sha256": "a80eb7fbe1f89c5831cfa4d0d7723b49b95225d408ff06c95f4bbabb36e98739",
+        "payload_bytes": 2179584,
+        "pinned_ordinary": [
+          1024,
+          1012
+        ],
+        "shared": 2,
+        "shared_missing": 0,
+        "transfer_pages": 516
+      },
+      "physical": 1024,
+      "plan": "price",
+      "row_ordinary": [
+        513,
+        514,
+        514
+      ],
+      "slots": 1024,
+      "union": 1540
+    },
+    {
+      "bound_first_misses": 1,
+      "bound_two_pages": 517,
+      "candidate_checks": {
+        "ascending": 2840,
+        "price": 2853
+      },
+      "certified_optimal": false,
+      "compulsory": 516,
+      "controls_pages": {
+        "ascending": 524,
+        "global_price_three": 516,
+        "global_price_two": 520,
+        "one": null,
+        "one_1542_same_initial_hits": 516,
+        "page_median": 781,
+        "price": 520,
+        "row012": 516,
+        "row_best6": 516,
+        "whole_two_best6": null
+      },
+      "cut": [
+        32,
+        1,
+        0
+      ],
+      "hard": 0,
+      "initial_hits": 1024,
+      "n_kv": [
+        16384,
+        16385,
+        16386
+      ],
+      "name": "row0_warm",
+      "observed": {
+        "cell_head_reads": 12306,
+        "empty_sentinels": 0,
+        "jobs": [
+          33,
+          66
+        ],
+        "loads": [
+          4,
+          516
+        ],
+        "lost_initial_hits": 4,
+        "need": [
+          530,
+          1013
+        ],
+        "operand_sha256": "a80eb7fbe1f89c5831cfa4d0d7723b49b95225d408ff06c95f4bbabb36e98739",
+        "payload_bytes": 2196480,
+        "pinned_ordinary": [
+          1024,
+          1013
+        ],
+        "shared": 3,
+        "shared_missing": 1,
+        "transfer_pages": 520
+      },
+      "physical": 1024,
+      "plan": "price",
+      "row_ordinary": [
+        513,
+        514,
+        514
+      ],
+      "slots": 1024,
+      "union": 1540
+    },
+    {
+      "bound_first_misses": 108,
+      "bound_two_pages": 622,
+      "candidate_checks": {
+        "ascending": 2840,
+        "price": 2873
+      },
+      "certified_optimal": false,
+      "compulsory": 515,
+      "controls_pages": {
+        "ascending": 670,
+        "global_price_three": 527,
+        "global_price_two": 630,
+        "one": null,
+        "one_1542_same_initial_hits": 515,
+        "page_median": 765,
+        "price": 630,
+        "row012": 683,
+        "row_best6": 675,
+        "whole_two_best6": null
+      },
+      "cut": [
+        8,
+        14,
+        12
+      ],
+      "hard": 4,
+      "initial_hits": 1023,
+      "n_kv": [
+        16384,
+        16385,
+        16386
+      ],
+      "name": "reserve_tail_sink",
+      "observed": {
+        "cell_head_reads": 12306,
+        "empty_sentinels": 0,
+        "jobs": [
+          34,
+          65
+        ],
+        "loads": [
+          116,
+          514
+        ],
+        "lost_initial_hits": 115,
+        "need": [
+          540,
+          1022
+        ],
+        "operand_sha256": "a80eb7fbe1f89c5831cfa4d0d7723b49b95225d408ff06c95f4bbabb36e98739",
+        "payload_bytes": 2661120,
+        "pinned_ordinary": [
+          1024,
+          1022
+        ],
+        "shared": 24,
+        "shared_missing": 6,
+        "transfer_pages": 630
+      },
+      "physical": 1028,
+      "plan": "price",
+      "row_ordinary": [
+        512,
+        513,
+        513
+      ],
+      "slots": 1024,
+      "union": 1538
+    },
+    {
+      "bound_first_misses": 0,
+      "bound_two_pages": 516,
+      "compulsory": 516,
+      "controls_pages": {
+        "one": 516,
+        "one_1542_same_initial_hits": 516,
+        "row012": 516,
+        "row_best6": 516,
+        "whole_two_best6": 516
+      },
+      "hard": 0,
+      "initial_hits": 1024,
+      "n_kv": [
+        16384,
+        16385,
+        16386
+      ],
+      "name": "extra_capacity",
+      "observed": {
+        "cell_head_reads": 12306,
+        "empty_sentinels": 0,
+        "jobs": [
+          99
+        ],
+        "loads": [
+          516
+        ],
+        "lost_initial_hits": 0,
+        "need": [
+          1540
+        ],
+        "operand_sha256": "a80eb7fbe1f89c5831cfa4d0d7723b49b95225d408ff06c95f4bbabb36e98739",
+        "payload_bytes": 2179584,
+        "pinned_ordinary": [
+          1540
+        ],
+        "shared": 0,
+        "shared_missing": 0,
+        "transfer_pages": 516
+      },
+      "physical": 1542,
+      "plan": "single",
+      "row_ordinary": [
+        513,
+        514,
+        514
+      ],
+      "slots": 1542,
+      "union": 1540
+    },
+    {
+      "bound_first_misses": 25,
+      "bound_two_pages": 370,
+      "candidate_checks": {
+        "ascending": 2728,
+        "ascending_full": 39304,
+        "price": 2771,
+        "price_full": 39304
+      },
+      "certified_optimal": false,
+      "compulsory": 345,
+      "controls_pages": {
+        "ascending": 397,
+        "global_price_three": 349,
+        "global_price_two": 405,
+        "one": null,
+        "one_1542_same_initial_hits": 345,
+        "page_median": 554,
+        "price": 381,
+        "row012": 432,
+        "row_best6": 419,
+        "whole_two_best6": 419
+      },
+      "cut": [
+        5,
+        0,
+        19
+      ],
+      "hard": 0,
+      "initial_hits": 1024,
+      "n_kv": [
+        16384,
+        16385,
+        16386
+      ],
+      "name": "skew_6_3_4",
+      "observed": {
+        "cell_head_reads": 12306,
+        "empty_sentinels": 0,
+        "jobs": [
+          24,
+          75
+        ],
+        "loads": [
+          36,
+          345
+        ],
+        "lost_initial_hits": 36,
+        "need": [
+          369,
+          1021
+        ],
+        "operand_sha256": "06dd65a3dc86d588628f542ba5988a1d5b655fb8794ee7f9d2b627a0473c6ef3",
+        "payload_bytes": 1609344,
+        "pinned_ordinary": [
+          1024,
+          1021
+        ],
+        "shared": 21,
+        "shared_missing": 5,
+        "transfer_pages": 381
+      },
+      "physical": 1024,
+      "plan": "price",
+      "row_ordinary": [
+        513,
+        514,
+        514
+      ],
+      "slots": 1024,
+      "union": 1369
+    },
+    {
+      "bound_first_misses": 33,
+      "bound_two_pages": 356,
+      "candidate_checks": {
+        "ascending": 2797,
+        "price": 2744
+      },
+      "certified_optimal": false,
+      "compulsory": 323,
+      "controls_pages": {
+        "ascending": 377,
+        "global_price_three": 326,
+        "global_price_two": 358,
+        "one": null,
+        "one_1542_same_initial_hits": 323,
+        "page_median": 469,
+        "price": 358,
+        "row012": 442,
+        "row_best6": 440,
+        "whole_two_best6": 440
+      },
+      "cut": [
+        10,
+        9,
+        9
+      ],
+      "hard": 0,
+      "initial_hits": 1024,
+      "n_kv": [
+        16385,
+        16386,
+        16387
+      ],
+      "name": "cross_shared",
+      "observed": {
+        "cell_head_reads": 12306,
+        "empty_sentinels": 0,
+        "jobs": [
+          28,
+          71
+        ],
+        "loads": [
+          35,
+          323
+        ],
+        "lost_initial_hits": 35,
+        "need": [
+          347,
+          1017
+        ],
+        "operand_sha256": "2d0dbdabb6f2a07140f1578fe3aa4f6aeb5c9b234b438f61e493b472f46611db",
+        "payload_bytes": 1512192,
+        "pinned_ordinary": [
+          1024,
+          1017
+        ],
+        "shared": 17,
+        "shared_missing": 1,
+        "transfer_pages": 358
+      },
+      "physical": 1024,
+      "plan": "price",
+      "row_ordinary": [
+        514,
+        514,
+        513
+      ],
+      "slots": 1024,
+      "union": 1347
+    },
+    {
+      "bound_first_misses": 0,
+      "bound_two_pages": 75,
+      "candidate_checks": {
+        "ascending": 2629,
+        "price": 2293
+      },
+      "certified_optimal": true,
+      "compulsory": 75,
+      "controls_pages": {
+        "ascending": 82,
+        "global_price_three": 75,
+        "global_price_two": 75,
+        "one": null,
+        "one_1542_same_initial_hits": 75,
+        "page_median": 109,
+        "price": 75,
+        "row012": 111,
+        "row_best6": 106,
+        "whole_two_best6": 106
+      },
+      "cut": [
+        0,
+        0,
+        5
+      ],
+      "hard": 0,
+      "initial_hits": 1024,
+      "n_kv": [
+        16386,
+        16387,
+        16388
+      ],
+      "name": "narrow_overflow",
+      "observed": {
+        "cell_head_reads": 12306,
+        "empty_sentinels": 0,
+        "jobs": [
+          5,
+          94
+        ],
+        "loads": [
+          0,
+          75
+        ],
+        "lost_initial_hits": 0,
+        "need": [
+          81,
+          1019
+        ],
+        "operand_sha256": "62cf7914cc1946d4a1e0fc9c65f5b042aa63f247e6b56b7df37df95e3338ce41",
+        "payload_bytes": 316800,
+        "pinned_ordinary": [
+          1024,
+          1019
+        ],
+        "shared": 1,
+        "shared_missing": 0,
+        "transfer_pages": 75
+      },
+      "physical": 1024,
+      "plan": "price",
+      "row_ordinary": [
+        514,
+        513,
+        513
+      ],
+      "slots": 1024,
+      "union": 1099
+    },
+    {
+      "bound_first_misses": 0,
+      "bound_two_pages": 0,
+      "compulsory": 0,
+      "controls_pages": {
+        "one": 0,
+        "one_1542_same_initial_hits": 0,
+        "row012": 0,
+        "row_best6": 0,
+        "whole_two_best6": 0
+      },
+      "hard": 0,
+      "initial_hits": 820,
+      "n_kv": [
+        16387,
+        16388,
+        16389
+      ],
+      "name": "fit_shared",
+      "observed": {
+        "cell_head_reads": 12306,
+        "empty_sentinels": 0,
+        "jobs": [
+          99
+        ],
+        "loads": [
+          0
+        ],
+        "lost_initial_hits": 0,
+        "need": [
+          820
+        ],
+        "operand_sha256": "96807445168761c0b23c5d2e4ac1df61dbf9a08216c8d8a2e9c7ae9b8f1e6366",
+        "payload_bytes": 0,
+        "pinned_ordinary": [
+          820
+        ],
+        "shared": 0,
+        "shared_missing": 0,
+        "transfer_pages": 0
+      },
+      "physical": 1024,
+      "plan": "single",
+      "row_ordinary": [
+        513,
+        513,
+        514
+      ],
+      "slots": 1024,
+      "union": 820
+    },
+    {
+      "bound_first_misses": 0,
+      "bound_two_pages": 15,
+      "compulsory": 15,
+      "controls_pages": {
+        "one": 15,
+        "one_1542_same_initial_hits": 15,
+        "row012": 15,
+        "row_best6": 15,
+        "whole_two_best6": 15
+      },
+      "hard": 0,
+      "initial_hits": 2,
+      "n_kv": [
+        63,
+        64,
+        65
+      ],
+      "name": "sentinel_boundary",
+      "observed": {
+        "cell_head_reads": 384,
+        "empty_sentinels": 190,
+        "jobs": [
+          4
+        ],
+        "loads": [
+          15
+        ],
+        "lost_initial_hits": 0,
+        "need": [
+          17
+        ],
+        "operand_sha256": "53cdd50fce91e192d17559319c00acf9a5d1b57f2603ed3edc8c0d62580cf4a4",
+        "payload_bytes": 63360,
+        "pinned_ordinary": [
+          17
+        ],
+        "shared": 0,
+        "shared_missing": 0,
+        "transfer_pages": 15
+      },
+      "physical": 1024,
+      "plan": "single",
+      "row_ordinary": [
+        16,
+        16,
+        17
+      ],
+      "slots": 1024,
+      "union": 17
+    }
+  ],
+  "fp32_counterexample": {
+    "canonical": 1.0,
+    "reorder": 0.0
+  },
+  "geometry": {
+    "attention_scratch_existing_bytes": 1635456,
+    "cells_per_page": 4,
+    "chunk": 64,
+    "map_arrays_delta_10_layers": 103600,
+    "page_bytes": 4224,
+    "pool_only_delta_1542_to_1024_10_layers": 21880320,
+    "rows": 3,
+    "selected_cap": 2051
+  },
+  "parity_shape_proxy": [
+    {
+      "base_n": 8192,
+      "best_row_three_sum": 14191,
+      "best_whole_two_extra_sum": 0,
+      "compulsory_sum": 14191,
+      "count": 16,
+      "ordinary_union_minmax": [
+        1157,
+        1208
+      ],
+      "require_split": 16,
+      "split_certified": 16,
+      "transfers_sum": 14191,
+      "two_whole_infeasible": 0
+    },
+    {
+      "base_n": 16384,
+      "best_row_three_sum": 17941,
+      "best_whole_two_extra_sum": 0,
+      "compulsory_sum": 17941,
+      "count": 16,
+      "ordinary_union_minmax": [
+        1286,
+        1341
+      ],
+      "require_split": 16,
+      "split_certified": 16,
+      "transfers_sum": 17941,
+      "two_whole_infeasible": 0
+    },
+    {
+      "base_n": 39996,
+      "best_row_three_sum": 20166,
+      "best_whole_two_extra_sum": 0,
+      "compulsory_sum": 20166,
+      "count": 16,
+      "ordinary_union_minmax": [
+        1364,
+        1415
+      ],
+      "require_split": 16,
+      "split_certified": 16,
+      "transfers_sum": 20166,
+      "two_whole_infeasible": 0
+    },
+    {
+      "base_n": 131072,
+      "best_row_three_sum": 21449,
+      "best_whole_two_extra_sum": 0,
+      "compulsory_sum": 21449,
+      "count": 16,
+      "ordinary_union_minmax": [
+        1422,
+        1454
+      ],
+      "require_split": 16,
+      "split_certified": 16,
+      "transfers_sum": 21449,
+      "two_whole_infeasible": 0
+    }
+  ],
+  "prefix_2048_sha256": "434010215b25dd7a98171ce44de15e9c4310657b960e44d0d73d42511735f6c7",
+  "rejected_invalid": [
+    "less_than_1024_ordinary",
+    "hard_alias",
+    "cell_dup",
+    "future"
+  ],
+  "skew_grid": {
+    "controls": {
+      "ascending": {
+        "baseline_minus_twin_sum": 3622,
+        "max_twin_penalty": 0,
+        "max_twin_saving": 28,
+        "tie": 3,
+        "twin_less": 291
+      },
+      "global_price_three": {
+        "baseline_minus_twin_sum": -9619,
+        "max_twin_penalty": 76,
+        "max_twin_saving": 0,
+        "twin_more": 294
+      },
+      "global_price_two": {
+        "baseline_minus_twin_sum": 761,
+        "max_twin_penalty": 0,
+        "max_twin_saving": 24,
+        "tie": 90,
+        "twin_less": 204
+      },
+      "page_median": {
+        "baseline_minus_twin_sum": 59482,
+        "max_twin_penalty": 0,
+        "max_twin_saving": 305,
+        "twin_less": 294
+      },
+      "row_best6": {
+        "baseline_minus_twin_sum": 5764,
+        "max_twin_penalty": 1,
+        "max_twin_saving": 58,
+        "tie": 2,
+        "twin_less": 290,
+        "twin_more": 2
+      },
+      "whole_two_best6": {
+        "baseline_minus_twin_sum": 11991,
+        "max_twin_penalty": 0,
+        "max_twin_saving": 118,
+        "twin_less": 294
+      }
+    },
+    "summary": {
+      "cases": 294,
+      "certified": 7,
+      "total_pages": 125288,
+      "two_lower_bound_pages": 123230
+    }
+  },
+  "source": "c5c124c0104c6b6fab636a180cce367660d464c2",
+  "swift_hf_rev": "6e756eda6afacf513878395e435ba72364288f1d",
+  "validations": {
+    "cut_problems": 3993,
+    "feasible_two_phase_formula": 15204,
+    "lower_bound_feasible": 3417,
+    "three_phase_DP": 14641
+  }
+}

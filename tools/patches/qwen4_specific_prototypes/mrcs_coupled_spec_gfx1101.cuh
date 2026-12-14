@@ -1,5 +1,5 @@
-// @strata-tier: B — fixed draft vocabulary and per-model WDDM-era MALL budget
 #pragma once
+// @strata-tier: B — fixed draft vocabulary and per-model WDDM-era MALL budget
 
 // ============================================================================
 // MALL-Resident Coupled Speculation (MRCS) for AMD Radeon RX 7800 XT (gfx1101)

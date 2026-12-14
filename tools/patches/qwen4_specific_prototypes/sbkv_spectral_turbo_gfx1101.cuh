@@ -1,5 +1,5 @@
-// @strata-tier: B — fixed QSA geometry and WDDM-era VRAM budget
 #pragma once
+// @strata-tier: B — fixed QSA geometry and WDDM-era VRAM budget
 
 // =============================================================================
 // Spectral-Bounds Hybrid KV Codec (SB-KV) — RDNA 3 (gfx1101) HIP/C++20 Prototype

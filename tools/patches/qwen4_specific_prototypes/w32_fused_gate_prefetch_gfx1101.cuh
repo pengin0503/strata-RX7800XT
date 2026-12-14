@@ -1,5 +1,5 @@
-// @strata-tier: B — fixed 40x256/top-8 MoE geometry and WDDM SDMA policy
 #pragma once
+// @strata-tier: B — fixed 40x256/top-8 MoE geometry and WDDM SDMA policy
 
 // Wave32 Fused Gate-TopK-Prefetch-Dispatch Kernel (W32-GTPD)
 // Target: AMD Radeon RX 7800 XT (gfx1101, RDNA3, Wave32, 64 MiB MALL)

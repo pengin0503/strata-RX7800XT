@@ -1,5 +1,5 @@
-// @strata-tier: B — fixed Qwen4 GDN layer count and host/device budgets
 #pragma once
+// @strata-tier: B — fixed Qwen4 GDN layer count and host/device budgets
 
 // ============================================================================
 // Zero-Copy Radix-GDN Tiered Checkpoint Fusion (ZR-GDN) for AMD RX 7800 XT

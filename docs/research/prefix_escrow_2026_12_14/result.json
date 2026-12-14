@@ -1,0 +1,557 @@
+{
+  "source": "9fc7b6b60ebbeb4a9f5815909fcdd0b3ef343f67",
+  "kind": "CPU reference, not a timing or a Swift trace",
+  "summary_sha256": "7a36790a280c37ab56fa69ae4db3d118314bd15d19eea08a7115297a55d6f7e8",
+  "H": 3,
+  "initial_credit": 3,
+  "credit_cap": 6,
+  "state_bytes": 62914560,
+  "compact_pending_record_bytes": 744960,
+  "arithmetic": {
+    "logical_state_checks": 5167,
+    "raw_column_scores": 5166,
+    "aborts": 1722,
+    "paths": 4503,
+    "overshoots": 1502,
+    "negative_controls_caught": 3,
+    "unique_column_steps": 121
+  },
+  "dp_crosscheck": {
+    "ordered_paths": 621,
+    "aggregate_bins": 24
+  },
+  "windows_iq3s_conditional_bounds": {
+    "ja": {
+      "rounds": 137,
+      "drafts": 272,
+      "accepted_drafts": 119,
+      "T3_rounds": [
+        135,
+        136
+      ],
+      "T3_accepted_drafts": [
+        117,
+        119
+      ],
+      "extra_updates_saved_by_root_vs_native": [
+        135,
+        136
+      ],
+      "any_short_placement_gain_bounds": [
+        -3,
+        118
+      ],
+      "first_T1_then_T3": {
+        "T3_rounds": 136,
+        "extra_updates_native": 255,
+        "extra_updates_root": 119,
+        "escrow_gain_vs_root_bounds": [
+          -3,
+          118
+        ]
+      }
+    },
+    "code": {
+      "rounds": 102,
+      "drafts": 202,
+      "accepted_drafts": 156,
+      "T3_rounds": [
+        100,
+        101
+      ],
+      "T3_accepted_drafts": [
+        154,
+        156
+      ],
+      "extra_updates_saved_by_root_vs_native": [
+        100,
+        101
+      ],
+      "any_short_placement_gain_bounds": [
+        -3,
+        154
+      ],
+      "first_T1_then_T3": {
+        "T3_rounds": 101,
+        "extra_updates_native": 257,
+        "extra_updates_root": 156,
+        "escrow_gain_vs_root_bounds": [
+          -3,
+          154
+        ]
+      }
+    }
+  },
+  "sequences": {
+    "full": {
+      "rounds": 96,
+      "accepted_rows": 288,
+      "native_matrix_passes": 288,
+      "native_extra_updates": 288,
+      "delayed_p0_extra_updates": 288,
+      "delayed_p0_matrix_passes": 194,
+      "policies": {
+        "root": {
+          "pivots": [
+            96,
+            0,
+            0
+          ],
+          "misses": 0,
+          "peak_pending": 2,
+          "extra_updates_including_drain": 192,
+          "gain_vs_root": 0,
+          "worst_prefix_gain_vs_root": 0,
+          "final_pending": 2,
+          "matrix_passes_including_drain": 194
+        },
+        "fixed3": {
+          "pivots": [
+            0,
+            0,
+            96
+          ],
+          "misses": 0,
+          "peak_pending": 0,
+          "extra_updates_including_drain": 0,
+          "gain_vs_root": 192,
+          "worst_prefix_gain_vs_root": 0,
+          "final_pending": 0,
+          "matrix_passes_including_drain": 192
+        },
+        "last": {
+          "pivots": [
+            1,
+            1,
+            94
+          ],
+          "misses": 0,
+          "peak_pending": 2,
+          "extra_updates_including_drain": 3,
+          "gain_vs_root": 189,
+          "worst_prefix_gain_vs_root": 0,
+          "final_pending": 0,
+          "matrix_passes_including_drain": 192
+        },
+        "escrow": {
+          "pivots": [
+            1,
+            1,
+            94
+          ],
+          "misses": 0,
+          "peak_pending": 2,
+          "extra_updates_including_drain": 3,
+          "gain_vs_root": 189,
+          "worst_prefix_gain_vs_root": 0,
+          "final_pending": 0,
+          "matrix_passes_including_drain": 192
+        },
+        "external": {
+          "pivots": [
+            0,
+            0,
+            96
+          ],
+          "misses": 0,
+          "peak_pending": 0,
+          "extra_updates_including_drain": 0,
+          "gain_vs_root": 192,
+          "worst_prefix_gain_vs_root": 0,
+          "final_pending": 0,
+          "matrix_passes_including_drain": 192
+        },
+        "unsecured": {
+          "pivots": [
+            0,
+            0,
+            96
+          ],
+          "misses": 0,
+          "peak_pending": 0,
+          "extra_updates_including_drain": 0,
+          "gain_vs_root": 192,
+          "worst_prefix_gain_vs_root": 0,
+          "final_pending": 0,
+          "matrix_passes_including_drain": 192
+        }
+      }
+    },
+    "root_only": {
+      "rounds": 96,
+      "accepted_rows": 96,
+      "native_matrix_passes": 288,
+      "native_extra_updates": 96,
+      "delayed_p0_extra_updates": 96,
+      "delayed_p0_matrix_passes": 194,
+      "policies": {
+        "root": {
+          "pivots": [
+            96,
+            0,
+            0
+          ],
+          "misses": 0,
+          "peak_pending": 0,
+          "extra_updates_including_drain": 0,
+          "gain_vs_root": 0,
+          "worst_prefix_gain_vs_root": 0,
+          "final_pending": 0,
+          "matrix_passes_including_drain": 192
+        },
+        "fixed3": {
+          "pivots": [
+            24,
+            24,
+            48
+          ],
+          "misses": 72,
+          "peak_pending": 3,
+          "extra_updates_including_drain": 144,
+          "gain_vs_root": -144,
+          "worst_prefix_gain_vs_root": -144,
+          "final_pending": 0,
+          "matrix_passes_including_drain": 192
+        },
+        "last": {
+          "pivots": [
+            96,
+            0,
+            0
+          ],
+          "misses": 0,
+          "peak_pending": 0,
+          "extra_updates_including_drain": 0,
+          "gain_vs_root": 0,
+          "worst_prefix_gain_vs_root": 0,
+          "final_pending": 0,
+          "matrix_passes_including_drain": 192
+        },
+        "escrow": {
+          "pivots": [
+            96,
+            0,
+            0
+          ],
+          "misses": 0,
+          "peak_pending": 0,
+          "extra_updates_including_drain": 0,
+          "gain_vs_root": 0,
+          "worst_prefix_gain_vs_root": 0,
+          "final_pending": 0,
+          "matrix_passes_including_drain": 192
+        },
+        "external": {
+          "pivots": [
+            94,
+            0,
+            2
+          ],
+          "misses": 2,
+          "peak_pending": 2,
+          "extra_updates_including_drain": 3,
+          "gain_vs_root": -3,
+          "worst_prefix_gain_vs_root": -3,
+          "final_pending": 0,
+          "matrix_passes_including_drain": 192
+        },
+        "unsecured": {
+          "pivots": [
+            24,
+            24,
+            48
+          ],
+          "misses": 72,
+          "peak_pending": 3,
+          "extra_updates_including_drain": 144,
+          "gain_vs_root": -144,
+          "worst_prefix_gain_vs_root": -144,
+          "final_pending": 0,
+          "matrix_passes_including_drain": 192
+        }
+      }
+    },
+    "alternating": {
+      "rounds": 96,
+      "accepted_rows": 192,
+      "native_matrix_passes": 288,
+      "native_extra_updates": 192,
+      "delayed_p0_extra_updates": 192,
+      "delayed_p0_matrix_passes": 194,
+      "policies": {
+        "root": {
+          "pivots": [
+            96,
+            0,
+            0
+          ],
+          "misses": 0,
+          "peak_pending": 2,
+          "extra_updates_including_drain": 96,
+          "gain_vs_root": 0,
+          "worst_prefix_gain_vs_root": 0,
+          "final_pending": 0,
+          "matrix_passes_including_drain": 192
+        },
+        "fixed3": {
+          "pivots": [
+            0,
+            0,
+            96
+          ],
+          "misses": 48,
+          "peak_pending": 1,
+          "extra_updates_including_drain": 48,
+          "gain_vs_root": 48,
+          "worst_prefix_gain_vs_root": 0,
+          "final_pending": 1,
+          "matrix_passes_including_drain": 194
+        },
+        "last": {
+          "pivots": [
+            48,
+            48,
+            0
+          ],
+          "misses": 48,
+          "peak_pending": 3,
+          "extra_updates_including_drain": 240,
+          "gain_vs_root": -144,
+          "worst_prefix_gain_vs_root": -144,
+          "final_pending": 3,
+          "matrix_passes_including_drain": 194
+        },
+        "escrow": {
+          "pivots": [
+            95,
+            1,
+            0
+          ],
+          "misses": 1,
+          "peak_pending": 3,
+          "extra_updates_including_drain": 99,
+          "gain_vs_root": -3,
+          "worst_prefix_gain_vs_root": -3,
+          "final_pending": 0,
+          "matrix_passes_including_drain": 192
+        },
+        "external": {
+          "pivots": [
+            95,
+            1,
+            0
+          ],
+          "misses": 1,
+          "peak_pending": 3,
+          "extra_updates_including_drain": 99,
+          "gain_vs_root": -3,
+          "worst_prefix_gain_vs_root": -3,
+          "final_pending": 0,
+          "matrix_passes_including_drain": 192
+        },
+        "unsecured": {
+          "pivots": [
+            48,
+            48,
+            0
+          ],
+          "misses": 48,
+          "peak_pending": 3,
+          "extra_updates_including_drain": 240,
+          "gain_vs_root": -144,
+          "worst_prefix_gain_vs_root": -144,
+          "final_pending": 3,
+          "matrix_passes_including_drain": 194
+        }
+      }
+    },
+    "clustered": {
+      "rounds": 96,
+      "accepted_rows": 192,
+      "native_matrix_passes": 288,
+      "native_extra_updates": 192,
+      "delayed_p0_extra_updates": 192,
+      "delayed_p0_matrix_passes": 194,
+      "policies": {
+        "root": {
+          "pivots": [
+            96,
+            0,
+            0
+          ],
+          "misses": 0,
+          "peak_pending": 2,
+          "extra_updates_including_drain": 96,
+          "gain_vs_root": 0,
+          "worst_prefix_gain_vs_root": 0,
+          "final_pending": 0,
+          "matrix_passes_including_drain": 192
+        },
+        "fixed3": {
+          "pivots": [
+            12,
+            12,
+            72
+          ],
+          "misses": 36,
+          "peak_pending": 3,
+          "extra_updates_including_drain": 72,
+          "gain_vs_root": 24,
+          "worst_prefix_gain_vs_root": 0,
+          "final_pending": 0,
+          "matrix_passes_including_drain": 192
+        },
+        "last": {
+          "pivots": [
+            48,
+            1,
+            47
+          ],
+          "misses": 1,
+          "peak_pending": 2,
+          "extra_updates_including_drain": 4,
+          "gain_vs_root": 92,
+          "worst_prefix_gain_vs_root": 0,
+          "final_pending": 0,
+          "matrix_passes_including_drain": 192
+        },
+        "escrow": {
+          "pivots": [
+            48,
+            1,
+            47
+          ],
+          "misses": 1,
+          "peak_pending": 2,
+          "extra_updates_including_drain": 4,
+          "gain_vs_root": 92,
+          "worst_prefix_gain_vs_root": 0,
+          "final_pending": 0,
+          "matrix_passes_including_drain": 192
+        },
+        "external": {
+          "pivots": [
+            48,
+            0,
+            48
+          ],
+          "misses": 0,
+          "peak_pending": 0,
+          "extra_updates_including_drain": 0,
+          "gain_vs_root": 96,
+          "worst_prefix_gain_vs_root": 0,
+          "final_pending": 0,
+          "matrix_passes_including_drain": 192
+        },
+        "unsecured": {
+          "pivots": [
+            48,
+            0,
+            48
+          ],
+          "misses": 0,
+          "peak_pending": 0,
+          "extra_updates_including_drain": 0,
+          "gain_vs_root": 96,
+          "worst_prefix_gain_vs_root": 0,
+          "final_pending": 0,
+          "matrix_passes_including_drain": 192
+        }
+      }
+    },
+    "collapse": {
+      "rounds": 96,
+      "accepted_rows": 136,
+      "native_matrix_passes": 288,
+      "native_extra_updates": 136,
+      "delayed_p0_extra_updates": 136,
+      "delayed_p0_matrix_passes": 194,
+      "policies": {
+        "root": {
+          "pivots": [
+            96,
+            0,
+            0
+          ],
+          "misses": 0,
+          "peak_pending": 2,
+          "extra_updates_including_drain": 40,
+          "gain_vs_root": 0,
+          "worst_prefix_gain_vs_root": 0,
+          "final_pending": 0,
+          "matrix_passes_including_drain": 192
+        },
+        "fixed3": {
+          "pivots": [
+            19,
+            19,
+            58
+          ],
+          "misses": 57,
+          "peak_pending": 3,
+          "extra_updates_including_drain": 114,
+          "gain_vs_root": -74,
+          "worst_prefix_gain_vs_root": -74,
+          "final_pending": 0,
+          "matrix_passes_including_drain": 192
+        },
+        "last": {
+          "pivots": [
+            76,
+            1,
+            19
+          ],
+          "misses": 1,
+          "peak_pending": 2,
+          "extra_updates_including_drain": 4,
+          "gain_vs_root": 36,
+          "worst_prefix_gain_vs_root": 0,
+          "final_pending": 0,
+          "matrix_passes_including_drain": 192
+        },
+        "escrow": {
+          "pivots": [
+            76,
+            1,
+            19
+          ],
+          "misses": 1,
+          "peak_pending": 2,
+          "extra_updates_including_drain": 4,
+          "gain_vs_root": 36,
+          "worst_prefix_gain_vs_root": 0,
+          "final_pending": 0,
+          "matrix_passes_including_drain": 192
+        },
+        "external": {
+          "pivots": [
+            73,
+            1,
+            22
+          ],
+          "misses": 3,
+          "peak_pending": 3,
+          "extra_updates_including_drain": 6,
+          "gain_vs_root": 34,
+          "worst_prefix_gain_vs_root": 0,
+          "final_pending": 0,
+          "matrix_passes_including_drain": 192
+        },
+        "unsecured": {
+          "pivots": [
+            19,
+            19,
+            58
+          ],
+          "misses": 57,
+          "peak_pending": 3,
+          "extra_updates_including_drain": 114,
+          "gain_vs_root": -74,
+          "worst_prefix_gain_vs_root": -74,
+          "final_pending": 0,
+          "matrix_passes_including_drain": 192
+        }
+      }
+    }
+  }
+}

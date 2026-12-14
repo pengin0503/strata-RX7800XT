@@ -64,7 +64,8 @@ class MixServeDesktopParityTests(unittest.TestCase):
 
         think_src = TSX_THINK.read_text(encoding="utf-8")
         self.assertIn("Rx7800XtThinkingPanel", think_src)
-        self.assertIn("思考を伸ばして再生成", think_src)
+        self.assertIn("次の回答の思考上限を延長", think_src)
+        self.assertIn("onClick={() => onExtendThinking(nextBudget)}", think_src)
 
         self.assertTrue(TSX_NATIVE_MODELS.is_file())
         native_models_src = TSX_NATIVE_MODELS.read_text(encoding="utf-8")

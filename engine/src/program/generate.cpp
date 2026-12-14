@@ -5958,9 +5958,11 @@ int main(int argc, char** argv) {
 #endif
     bool df2_solo = false;
     std::string df2_vocab_file;
+#if defined(STRATA_HAVE_DFLASH2)
     auto df2_vocab_path = [&]() -> std::string {   // the draft vocabulary file DFlash2 binds its head from
         return df2_solo ? df2_vocab_file : o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab;
     };
+#endif
     if (o.draft == "dflash2" && o.draft_auto && o.draft_fallback == "none") {
         std::fprintf(stderr, "strata generate: --draft auto keeps both drafters (a request picks one); --draft-fallback none is for --draft dflash2\n");
         return 2;
@@ -7876,6 +7878,7 @@ int main(int argc, char** argv) {
     }
     std::vector<float> logits((size_t) n_vocab);
     mem_mark("the native head");
+#if defined(STRATA_HAVE_DFLASH2)
     // what DFlash2's own draft head and logits will take when it binds (the MTP drafter's own bind_bytes when it is loaded; without the MTP
     // (--draft-fallback none) the same formula from the vocabulary file, which that drafter never read)
     // DF-05: with the MTP loaded and the same draft-head subset (the plain gather: no --mtp-q4 head, no repack) the DFlash2 shares the MTP's copy at bind
@@ -7884,14 +7887,12 @@ int main(int argc, char** argv) {
                                   std::getenv("STRATA_MTP_FULL_HEAD") == nullptr && std::getenv("STRATA_Q6_PACKED") == nullptr && std::getenv("STRATA_MTP_Q8_SM60") == nullptr &&
                                   std::filesystem::exists(df2_vocab_path());
     auto df2_offer_head = [&]() {   // after mtp.bind, before df2.bind
-#if defined(STRATA_HAVE_DFLASH2)
         strata::core::MtpDrafter::DraftHeadView hv;
         if (!o.mtp.empty() && mtp.draft_head_view(&native_head, df2_vocab_path(), hv)) {
             strata::core::Dflash2Drafter::SharedHead sh;
             sh.rows = hv.rows; sh.vocab_dev = hv.vocab_dev; sh.vocab_host = hv.vocab_host; sh.n = hv.n; sh.type = hv.type;
             df2.share_head(sh);
         }
-#endif
     };
     auto df2_head_bytes = [&]() -> int64_t {
         if (df2_expect_share) return 0;   // (its logits are in the 48 MiB the callers add)
@@ -7906,6 +7907,7 @@ int main(int argc, char** argv) {
         }
         return bytes;
     };
+#endif
     float* d_logits = nullptr;
     if (cudaMalloc(&d_logits, (size_t) n_vocab * 4) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -8991,7 +8993,6 @@ int main(int argc, char** argv) {
     uint64_t per_layer_bytes = 0;
     if (native_pack && o.expert_cache > 0 && o.expert_cache_per_layer) {
         const size_t free_b = strata::core::device_free_bytes();   // the same reading the shared-cache sizing uses
-        const auto& lay = strata::kernels::cpu::expert_layout();
         const int asked = o.expert_cache;
         const uint64_t budget = (uint64_t) asked * nibble_max_slot_bytes();
         size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
@@ -9017,7 +9018,6 @@ int main(int argc, char** argv) {
     } else if (native_pack && o.expert_cache > 0 && !profile.empty()) {
         size_t free_b = 0, total_b = 0;
         free_b = strata::core::device_free_bytes(); (void) total_b;
-        const auto& lay = strata::kernels::cpu::expert_layout();
         // what the uniform sizing granted, in the 256-byte slots the loop below counts: the blob formats of 1280 / 2560
         // rows are whole multiples of 256 already; an NVFP4 blob's 16-byte scale tail is not, and the unrounded budget
         // held one slot fewer than asked (--expert-cache 1: none)
@@ -9151,7 +9151,6 @@ int main(int argc, char** argv) {
             if (keep_bytes <= 0) { o.expert_cache = 0; sized_slots.clear(); return false; }
             if (per_layer_bytes > 0) {
                 // Cutting the list short would put one layer's blob in the next layer's range.
-                const auto& lay = strata::kernels::cpu::expert_layout();
                 int64_t q = keep_bytes / (int64_t) per_layer_bytes;
                 if (q > g.n_expert) q = g.n_expert;
                 sized_slots.clear();
@@ -15994,7 +15993,9 @@ int main(int argc, char** argv) {
         struct DraftBandit { double tps[2] = {0, 0}; int n[2] = {0, 0}; int64_t reqs = 0; };   // [1] = DFlash2, [0] = MTP: decode tok/s of finished requests (--draft-rule learn)
         std::unordered_map<uint64_t, DraftBandit> bandit;
         const bool draft_log = env_is_set("STRATA_DRAFT_LOG");   // one stderr line per request: drafter, tokens, rounds, ms, upkeep ms
+#if defined(STRATA_HAVE_DFLASH2)
         const bool draft_keep_off = !env_atoi_default_on("STRATA_DRAFT_KEEP");   // diagnostic: do not keep the idle drafter current
+#endif
         int64_t draft_req_count = 0;
         const bool spec_cost = env_cfg::spec_cost_on();   // cost-aware MTP window (A/B arm)
         strata::spec::DraftPolicy::ChainState chain_st;
@@ -17934,7 +17935,7 @@ int main(int argc, char** argv) {
             // every slot done: the last commits have run before anything reads a slot (between windows nothing does)
             if (pmtp && !pipe_inflight() && !batch_on() && !pmtp_settle()) return false;
             if (!pipe_inflight() && !batch_on() && bt_windows > 0) {   // all idle: the timing line, as batch_step
-                const double w = (double) bt_windows, wall = std::chrono::duration<double, std::milli>(Clock::now() - bt_start).count();
+                const double wall = std::chrono::duration<double, std::milli>(Clock::now() - bt_start).count();
                 p4.span_end(wall);
                 pc.flush(wall, pc_ex());
                 char pa_txt[224] = "";
@@ -22182,8 +22183,8 @@ int main(int argc, char** argv) {
             const char* const dump_first_logits_env = std::getenv("STRATA_DUMP_FIRST_LOGITS");
             const char* const phase_adapt_raw = std::getenv("STRATA_PHASE_ADAPT");
             const bool phase_adapt_on = phase_adapt_raw != nullptr && phase_adapt_raw[0] == '1' && phase_adapt_raw[1] == '\0';
-            const bool df2_end_update = env_default_on("STRATA_DF2_END_UPDATE");
 #if defined(STRATA_HAVE_DFLASH2)
+            const bool df2_end_update = env_default_on("STRATA_DF2_END_UPDATE");
 #if defined(STRATA_GPU_METAL)
             const int df2_skip_min = strata::spec::df2_lookup_skip_min(8);
 #else
@@ -24491,6 +24492,7 @@ int main(int argc, char** argv) {
                 }
             }).detach();
         }
+#if defined(STRATA_HAVE_DFLASH2)
         // DFlash2 with a long suffix match: the draft of the next round is deferred (spec/window_rule.hpp)
 #if defined(STRATA_GPU_METAL)
         const int df2_skip_min = strata::spec::df2_lookup_skip_min(8);
@@ -24502,6 +24504,7 @@ int main(int argc, char** argv) {
         int64_t dfr_pos = 0;
         int32_t dfr_anchor = 0;
         const bool wait_commit_first = env_is_set("STRATA_DF2_WAITCOMMIT");   // measurement: no overlap with the async commit
+#endif
         const bool cli_chain_fixed = env_is_set("STRATA_LOOKUP_CHAIN_FIXED");
         const char* const cli_dump_first_logits = std::getenv("STRATA_DUMP_FIRST_LOGITS");
         // the next round's drafts after a commit: the MTP chain, or the DFlash2 block from the committed rows' taps

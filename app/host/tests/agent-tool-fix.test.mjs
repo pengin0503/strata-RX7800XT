@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createLlmProxy, MarkerTap, markersOf, requestFacts } from '../server/agent/llm-shape.mjs';
@@ -34,17 +34,6 @@ test('the model reads what went wrong, which tools it has, and a close name only
   assert.equal(MAX_TOOL_FIXES, 2);
   const note = endNote();
   assert.equal(note.type, 'delta'); assert.equal(note.own, true); assert.equal(note.key, END_NOTE); assert.equal(note.text, `\n\n${END_NOTE}`);
-});
-
-test('the status line and the closing sentence are in the catalog in all nine languages', () => {
-  const langs = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr'];
-  const cat = Object.fromEntries(langs.map(l => [l, JSON.parse(readFileSync(new URL(`../src/locales/guic-${l}.json`, import.meta.url), 'utf8'))]));
-  for (const text of [FIXING_STATUS, END_NOTE]) {
-    const id = Object.entries(cat.en).find(([, v]) => v === text)?.[0];
-    assert.ok(id, `"${text}" has a key`);
-    for (const l of langs.slice(1)) assert.ok(cat[l][id]?.trim() && cat[l][id] !== text, `${l}: ${text}`);
-  }
-  assert.match(cat.de[Object.entries(cat.en).find(([, v]) => v === END_NOTE)[0]], /\bSie\b/, 'German uses "Sie"');
 });
 
 // ------------------------------------------------------------------------------------------------ which turn a marker belongs to

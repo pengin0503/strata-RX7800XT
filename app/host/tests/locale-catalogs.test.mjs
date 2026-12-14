@@ -91,17 +91,6 @@ test('no translation is still the English sentence', () => {
   assert.deepEqual(left, []);
 });
 
-test('every translation keeps the printf markers of its English text', () => {
-  const wrong = [];
-  for (const [fam, cats] of families) {
-    for (const [k, enEntry] of Object.entries(cats.en)) {
-      const want = printfMarkers(typeof enEntry === 'string' ? enEntry : enEntry?.other);
-      for (const lang of LANGS) for (const v of values(cats[lang]?.[k])) if (printfMarkers(v) !== want) wrong.push(`${fam} ${lang} ${k}: [${want}] vs [${printfMarkers(v)}]`);
-    }
-  }
-  assert.deepEqual(wrong, []);
-});
-
 test('the web page has every plural form a language uses for whole numbers, each keeping {n}', () => {
   const web = families.get('web'), wrong = [];
   const categories = new Map(LANGS.map(lang => [lang, integerCategories(lang)]));
@@ -189,19 +178,27 @@ test('the keys of the 0.2.16 translation pass are translated in every language',
   assert.deepEqual(english, []);
 });
 
-test('every translated value keeps the placeholders and tags of its English text', () => {
-  const fams = families;
-  assert.ok(fams.size >= 10, `catalog families found (${fams.size})`);
+test('translations keep printf markers, placeholders and tags in each catalog', () => {
+  assert.ok(families.size >= 10, `catalog families found (${families.size})`);
   const wrong = [];
-  for (const [fam, files] of fams) {
-    assert.ok(files.en, `${fam} has an English catalog`);
-    const en = files.en;
-    for (const lang of LANGS) {
-      if (!files[lang]) continue;
-      const cat = files[lang];
-      for (const [k, v] of strings(cat)) {
-        if (typeof en[k] !== 'string') continue;
-        if (slots(v) !== slots(en[k]) && slots(v) !== slots(withoutPluralSuffix(en[k]))) wrong.push(`${fam} ${lang} ${k}: en [${slots(en[k])}] vs [${slots(v)}]`);
+  for (const [fam, cats] of families) {
+    assert.ok(cats.en, `${fam} has an English catalog`);
+    for (const [key, enEntry] of Object.entries(cats.en)) {
+      const flat = typeof enEntry === 'string';
+      const markers = printfMarkers(flat ? enEntry : enEntry?.other);
+      const wanted = flat ? slots(enEntry) : null;
+      const withoutSuffix = flat ? slots(withoutPluralSuffix(enEntry)) : null;
+      for (const lang of LANGS) {
+        const entry = cats[lang]?.[key];
+        for (const translated of values(entry)) {
+          const found = printfMarkers(translated);
+          if (found !== markers) wrong.push(`${fam} ${lang} ${key}: printf [${markers}] vs [${found}]`);
+        }
+        // The original tag/slot contract applies to flat strings. Object-valued web plurals
+        // still get their separate, category-aware check above, including the singular exception.
+        if (!flat || typeof entry !== 'string') continue;
+        const found = slots(entry);
+        if (found !== wanted && found !== withoutSuffix) wrong.push(`${fam} ${lang} ${key}: slots [${wanted}] vs [${found}]`);
       }
     }
   }

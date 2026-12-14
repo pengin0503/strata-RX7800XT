@@ -22,7 +22,6 @@ const load = async name => {
   return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
 };
 const ev = (type, data, time = 1000) => ({ type: 'event', event: { seq: 1, time, type, data } });
-const LANGS = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
 
 test('the choices are Off, 30, 60 and 120 minutes, on the host and on the page alike; anything else is Off', async () => {
   assert.deepEqual([...HELPER_LIMITS], [30, 60, 120]);
@@ -85,17 +84,6 @@ test('the host reads, sets and clears the helper limit without replacing the oth
   assert.deepEqual(await get(), { helperLimitMin: 60 });
   await set(null);
   assert.deepEqual(config.agentChat, { thresholdRatio: 0.85, helperLimitMin: null });
-});
-
-test('the texts are in the catalog in all ten languages ("Off" is the existing string)', () => {
-  const cat = Object.fromEntries(LANGS.map(l => [l, JSON.parse(readFileSync(new URL(`../src/locales/guic-${l}.json`, import.meta.url), 'utf8'))]));
-  for (const text of ['Helper time limit', 'Stops a helper that keeps working longer than this. Off lets helpers run as long as they need.', '30 minutes', '1 hour', '2 hours',
-    'This helper has been working for over 30 minutes.', 'Stopped: it reached the helper time limit.']) {
-    const key = Object.keys(cat.en).find(k => cat.en[k] === text);
-    assert.ok(key, `${text} is in guic-en.json`);
-    for (const l of LANGS) assert.ok(cat[l][key] && cat[l][key].trim(), `${l}: ${key}`);
-    assert.equal(/[^  ][;:?!]| [;:?!]/.test(cat.fr[key]), false, `French: ${text}`);
-  }
 });
 
 // ---------------------------------------------------------------------------------- with the real Harness

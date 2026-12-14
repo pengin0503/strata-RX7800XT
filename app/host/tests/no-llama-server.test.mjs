@@ -8,11 +8,12 @@ import './helpers/isolate-profile.mjs';   // a test run never writes the owner's
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { delimiter, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { within } from './helpers/within.mjs';
 import { ggufFixture } from './helpers/local-gguf.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -37,8 +38,16 @@ setTimeout(()=>process.exit(0),20000);
 
 async function scenario(t, where) {
   const home = mkdtempSync(join(tmpdir(), `strata-no-llama-${where}-`));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
   const bin = join(home, 'bin'), marker = join(home, 'marker.jsonl');
+  let down = async () => {};
+  const starts = () => existsSync(marker) ? readFileSync(marker, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)) : [];
+  t.after(async () => {
+    try { await down(); }
+    finally {
+      try { for (const s of starts()) { try { process.kill(s.pid); } catch { /* gone */ } } }
+      finally { rmSync(home, { recursive: true, force: true }); }
+    }
+  });
   for (const d of ['bin', 'src', 'ws', 'components']) mkdirSync(join(home, d), { recursive: true });
   const fake = fakeServer(bin, marker);
   const gguf = join(home, 'src', 'Small-Q4_K_M.gguf');
@@ -55,16 +64,23 @@ async function scenario(t, where) {
     const r = await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
     return { status: r.status, body: await r.json().catch(() => null) };
   };
-  const starts = () => existsSync(marker) ? readFileSync(marker, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)) : [];
   let host = null;
   const up = async () => {
     const log = openSync(join(home, 'host.log'), 'a');
-    host = spawn(process.execPath, ['server/index.mjs'], { cwd: root, env, stdio: ['ignore', log, log] });
+    try { host = spawn(process.execPath, ['server/index.mjs'], { cwd: root, env, stdio: ['ignore', log, log] }); }
+    finally { closeSync(log); }
     for (let i = 0; i < 150; i++) { try { if ((await call('/api/health')).status === 200) return; } catch { /* not up yet */ } await delay(100); }
     assert.fail('the host did not start: ' + readFileSync(join(home, 'host.log'), 'utf8').slice(-600));
   };
-  const down = async () => { if (!host) return; const h = host; host = null; h.kill(); await Promise.race([new Promise(r => h.once('exit', r)), delay(8000)]); };
-  t.after(async () => { await down(); for (const s of starts()) { try { process.kill(s.pid); } catch { /* gone */ } } });
+  down = async () => {
+    if (!host || host.exitCode !== null || host.signalCode !== null) { host = null; return; }
+    const h = host;
+    host = null;
+    const exited = new Promise(resolve => h.once('exit', resolve));
+    h.kill();
+    try { await within(exited, 8000, 'the packaged host did not exit'); }
+    catch (error) { h.kill('SIGKILL'); await within(exited, 2000, 'forced host stop'); throw error; }
+  };
 
   await up();
   const imported = await call('/api/local-models', 'POST', { path: gguf });

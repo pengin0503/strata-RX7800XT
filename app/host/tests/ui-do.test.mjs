@@ -39,6 +39,38 @@ test('the ui catalogs have the same keys and placeholders in all nine languages,
   for (const [id, text] of Object.entries(en)) assert.ok(!others.has(text), `already in another catalog: ${id} ${text}`);
 });
 
+test('GUI issue strings resolve through the real translator in every non-English locale', async () => {
+  const { tr, setTranslationLanguage, TUNE_BLOCK_TEXT } = await withI18n('native-tune.ts');
+  const byIssue = [
+    ['#4725', ['Waiting for your answer', 'Waiting for your answer below']],
+    ['#4748', ['Copied']],
+    ['#4804', [...Object.values(TUNE_BLOCK_TEXT), 'Checking for saved tunings…']],
+    ['#4802', ['Stop', 'Stopping…']],
+    ['#4798', ['API base URL on this computer', 'Address for other devices', "Other devices use this address. It has its own port, separate from the one Strata's window uses, because only the model's API is shared on the network, not the app."]],
+    ['#3723', ['INT8 is the standard: good quality and a medium amount of memory.', 'Q4 uses about half the memory of INT8, but is less precise on very long documents.', 'K8 / V4 uses about a quarter less memory than INT8 and is more precise than Q4. Prompts are 2 to 5% slower.', 'The model did not fit in your graphics card’s memory.', 'Lower the conversation context, or set Context memory to Q4 in Expert settings, then try again.']],
+    ['#4749', [['Message this helper'], ['Message to {0}', ['X']], ['Write to {0}…', ['X']], ['Sent to {0}.', ['X']]]],
+    ['#4783', ['While an answer is being written', 'What Enter does when you send a message while the assistant is still answering.', 'Wait for the answer', 'Send after the answer', 'Send a live message', 'Enter sends it when the answer is done.', 'Enter sends it at the next step, or after the answer if needed.', 'Waiting to send', 'Take back']],
+    ['#4785', ['Quote', 'Quoting the assistant', 'Quoting you', 'Remove this quote', 'Go to the quoted message', 'Quoted', 'Show or hide the rest of the quote']],
+    ['#4244', ['The assistant has a question for you', 'Type your own answer', 'Send answer', 'Skip', 'Questions for you', 'Lets the assistant stop and ask you a question, with answers to pick from, when it needs your decision.']],
+  ];
+  const missing = [];
+  try {
+    for (const lang of languages.slice(1)) {
+      setTranslationLanguage(lang);
+      for (const [issue, examples] of byIssue) {
+        for (const entry of examples) {
+          const [text, values] = Array.isArray(entry) ? entry : [entry];
+          const english = values ? text.replace('{0}', 'X') : text;
+          if (tr(text, values) === english) missing.push(`${lang} ${issue}: ${text}`);
+        }
+      }
+    }
+    assert.deepEqual(missing, [], 'strings falling back to English');
+  } finally {
+    setTranslationLanguage('en');
+  }
+});
+
 // ---------------------------------------------------------------------------------------------------------------- #4725
 test('#4725 the pending approvals of a chat are listed oldest first, and nothing else is', async () => {
   const { pendingApprovals } = await load('lib/approvals.ts');
@@ -64,15 +96,6 @@ test('#4725 the Approve and Deny buttons live in the dock above the message box,
   assert.match(dock, /resolveTool\(messageId, t\.id, true\)/);
   assert.match(dock, /resolveTool\(messageId, t\.id, false\)/);
   assert.equal((dock.match(/tr\("Approve"\)/g) ?? []).length, 2, 'one Approve and Deny pair per card style, nowhere else');
-});
-
-test('#4725 the dock and the waiting line are translated', async () => {
-  const { tr, setTranslationLanguage } = await withI18n('approvals.ts');
-  for (const l of languages.slice(1)) {
-    setTranslationLanguage(l);
-    for (const text of ['Waiting for your answer', 'Waiting for your answer below']) assert.notEqual(tr(text), text, `${l}: ${text}`);
-  }
-  setTranslationLanguage('en');
 });
 
 // ---------------------------------------------------------------------------------------------------------------------- #4748
@@ -109,12 +132,6 @@ test('#4748 the shared copy shows its state on the control for about two seconds
   assert.match(css, /\.st-msg__actions:has\(\[data-copied\]\)\s*\{\s*opacity:\s*1/, 'the hover-only action row stays while it says Copied');
 });
 
-test('#4748 Copied is translated in every language', async () => {
-  const { tr, setTranslationLanguage } = await withI18n('approvals.ts');
-  for (const l of languages.slice(1)) { setTranslationLanguage(l); assert.notEqual(tr('Copied'), 'Copied', l); }
-  setTranslationLanguage('en');
-});
-
 // ---------------------------------------------------------------------------------------------------------------------- #4804
 test('#4804 every condition that greys out Start tuning has a name, and the ones that last have a sentence', async () => {
   const { tuneStartBlock, TUNE_BLOCK_TEXT } = await withI18n('native-tune.ts');
@@ -136,12 +153,6 @@ test('#4804 the dialog shows the sentence, and does not say "No saved tuning" wh
   assert.match(dialog, /tune-why/);
   assert.match(dialog, /block === 'loading' \? <p className="small muted">\{tr\("Checking for saved tunings\\u2026"\)\}/);
   assert.doesNotMatch(dialog, /disabled=\{busy \|\| !!other \|\| !status\}/);
-});
-
-test('#4804 the new sentences are translated, and the existing one is reused', async () => {
-  const { tr, setTranslationLanguage, TUNE_BLOCK_TEXT } = await withI18n('native-tune.ts');
-  for (const l of languages.slice(1)) { setTranslationLanguage(l); for (const text of Object.values(TUNE_BLOCK_TEXT)) assert.notEqual(tr(text), text, `${l}: ${text}`); assert.notEqual(tr('Checking for saved tunings\u2026'), 'Checking for saved tunings\u2026', l); }
-  setTranslationLanguage('en');
 });
 
 // ---------------------------------------------------------------------------------------------------------------------- #4721
@@ -231,16 +242,6 @@ test('#4802 the elapsed time is counted from the job start and never goes below 
   assert.equal(listener, null);
 });
 
-test('#4802 the progress card has no new sentence of its own: Stop and Stopping are translated', async () => {
-  const { tr, setTranslationLanguage } = await withI18n('approvals.ts');
-  for (const l of languages.slice(1)) {
-    setTranslationLanguage(l);
-    assert.notEqual(tr('Stop'), 'Stop', l);
-    assert.notEqual(tr('Stopping…'), 'Stopping…', l);
-  }
-  setTranslationLanguage('en');
-});
-
 // ---------------------------------------------------------------------------------------------------------------------- #4798
 test('#4798 while sharing is on, Serving shows the address on this computer and the one for other devices, with one sentence', () => {
   const page = src('screens/Serving.tsx');
@@ -250,15 +251,6 @@ test('#4798 while sharing is on, Serving shows the address on this computer and 
   const host = readFileSync(new URL('../server/serving.mjs', import.meta.url), 'utf8');
   assert.match(host, /localUrl: baseUrl\(\),/);
   assert.match(host, /baseUrl: sharing\.active \? sharing\.url : baseUrl\(\),/, 'the existing field keeps its meaning for the connection guide');
-});
-
-test('#4798 the three new Serving sentences are translated', async () => {
-  const { tr, setTranslationLanguage } = await withI18n('approvals.ts');
-  for (const l of languages.slice(1)) {
-    setTranslationLanguage(l);
-    for (const text of ['API base URL on this computer', 'Address for other devices', "Other devices use this address. It has its own port, separate from the one Strata's window uses, because only the model's API is shared on the network, not the app."]) assert.notEqual(tr(text), text, `${l}: ${text}`);
-  }
-  setTranslationLanguage('en');
 });
 
 // ---------------------------------------------------------------------------------------------------------------------- #4722
@@ -320,14 +312,6 @@ test('#3723 a start that ran out of graphics memory says so, with the engine\'s 
   assert.equal(plainFailure('0xC0000135 DLL not found').kind, 'dll-missing');
 });
 
-test('#3723 the new sentences are translated in every language', async () => {
-  const { tr, setTranslationLanguage, plainFailure } = await withI18n('plain-errors.ts');
-  const lines = ['INT8 is the standard: good quality and a medium amount of memory.', 'Q4 uses about half the memory of INT8, but is less precise on very long documents.', 'K8 / V4 uses about a quarter less memory than INT8 and is more precise than Q4. Prompts are 2 to 5% slower.', 'The model did not fit in your graphics card’s memory.', 'Lower the conversation context, or set Context memory to Q4 in Expert settings, then try again.'];
-  for (const l of languages.slice(1)) { setTranslationLanguage(l); for (const text of lines) assert.notEqual(tr(text), text, `${l}: ${text}`); }
-  setTranslationLanguage('en');
-  void plainFailure;
-});
-
 // ---------------------------------------------------------------------------------------------------------------------- #4749
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -368,15 +352,6 @@ test('#4749 the bridge uses the Harness own subagents/prompt with the documented
   assert.match(row, /const delivery = a\.status === 'working' \? 'steer' : 'queue'/);
   assert.match(row, /sessionId && !archived && a\.status !== 'cancelled'/);
   assert.match(src('components/ChatToolbar.tsx'), /const sessionId = session && !session\.showcase \? session\.id : undefined/, 'the example chat has no real helpers to write to');
-});
-
-test('#4749 the helper strings are translated', async () => {
-  const { tr, setTranslationLanguage } = await withI18n('approvals.ts');
-  for (const l of languages.slice(1)) {
-    setTranslationLanguage(l);
-    for (const [text, values] of [['Message this helper'], ['Message to {0}', ['X']], ['Write to {0}…', ['X']], ['Sent to {0}.', ['X']]]) { const out = tr(text, values); assert.notEqual(out, text.replace('{0}', 'X'), `${l}: ${text}`); }
-  }
-  setTranslationLanguage('en');
 });
 
 test('a native helper window has a bounded scroll surface and opens its work log at the newest step', () => {
@@ -433,13 +408,6 @@ test('live follow-ups split the streamed answer, so later agent text stays below
   assert.match(chat, /session\?\.messages\.slice\(seenMessages\.current\)\.some\(message => message\.role === 'user'\)/, 'sending catches up even though the continuation is now the last row');
 });
 
-test('#4783 the new sentences are translated', async () => {
-  const { tr, setTranslationLanguage } = await withI18n('approvals.ts');
-  const lines = ['While an answer is being written', 'What Enter does when you send a message while the assistant is still answering.', 'Wait for the answer', 'Send after the answer', 'Send a live message', 'Enter sends it when the answer is done.', 'Enter sends it at the next step, or after the answer if needed.', 'Waiting to send', 'Take back'];
-  for (const l of languages.slice(1)) { setTranslationLanguage(l); for (const text of lines) assert.notEqual(tr(text), text, `${l}: ${text}`); }
-  setTranslationLanguage('en');
-});
-
 // ---------------------------------------------------------------------------------------------------------------------- #4785
 test('#4785 a quoted message carries the quotes in one fixed form and reads back the same, apart from the reply', async () => {
   const { composeQuoted, parseQuoted, cleanQuote, addToQuotes, MAX_QUOTES, MAX_QUOTE_CHARS } = await load('lib/quotes.ts');
@@ -477,13 +445,6 @@ test('#4785 quoting is wired: the menu, the selection, the box above the compose
   assert.match(chat, /if \(!numbered\) return composeQuoted\(quotes\.map\(q => q\.text\), text\);/, '#5993: with "Number quotes" off the form is the one of #4785');
   assert.match(chat, /void sendMessage\(session \? quotedMessage\(quotes, text, numberQuotes\) : text\);/);
   assert.match(chat, /const sentQuote = m\.role === 'user' \? parseQuoted\(m\.content\) : null;/);
-});
-
-test('#4785 the new words are translated', async () => {
-  const { tr, setTranslationLanguage } = await withI18n('approvals.ts');
-  const lines = ['Quote', 'Quoting the assistant', 'Quoting you', 'Remove this quote', 'Go to the quoted message', 'Quoted', 'Show or hide the rest of the quote'];
-  for (const l of languages.slice(1)) { setTranslationLanguage(l); for (const text of lines) assert.notEqual(tr(text), text, `${l}: ${text}`); }
-  setTranslationLanguage('en');
 });
 
 // ---------------------------------------------------------------------------------------------------------------------- #4244
@@ -548,13 +509,6 @@ test('#4244 the tool is offered again, as the group "Questions for you", and the
   const gateway = readFileSync(new URL('../server/agent/gateway-client.mjs', import.meta.url), 'utf8');
   assert.match(gateway, /const wire = outcome === 'next' \? \{ kind: 'next' \} : \{ kind: 'result', value: outcome \};/, 'a structured answer travels as the result value');
   assert.match(src('components/ApprovalCard.tsx'), /asks\.map\(a => <QuestionCard key=\{a\.callId\} sessionId=\{sessionId!\} ask=\{a\}\/>\)/);
-});
-
-test('#4244 the new words are translated', async () => {
-  const { tr, setTranslationLanguage } = await withI18n('approvals.ts');
-  const lines = ['The assistant has a question for you', 'Type your own answer', 'Send answer', 'Skip', 'Questions for you', 'Lets the assistant stop and ask you a question, with answers to pick from, when it needs your decision.'];
-  for (const l of languages.slice(1)) { setTranslationLanguage(l); for (const text of lines) assert.notEqual(tr(text), text, `${l}: ${text}`); }
-  setTranslationLanguage('en');
 });
 
 // ---------------------------------------------------------------------------------------------------------------------- #3818

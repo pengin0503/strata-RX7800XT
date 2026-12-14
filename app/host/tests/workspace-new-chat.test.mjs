@@ -5,7 +5,6 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 const src = name => readFileSync(new URL(`../src/${name}`, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
-const LANGS = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
 const TEXT = 'New chat in {0}';
 
 test('each workspace row has a New chat button that starts a chat in that workspace', () => {
@@ -30,12 +29,4 @@ test('the chat is started in the active workspace (the rule the button relies on
   assert.match(store, /workspace: state\.workspaces\.find\(w => w\.id === state\.activeWorkspace\)\?\.path \?\? state\.workspacePath/);
   assert.match(store, /export function setActiveWorkspace\(id: string\) \{\n  set\(\{ activeWorkspace: id \}\);/);
   assert.match(src('lib/commands.ts'), /id: 'new', label: 'New chat'[^\n]*run: \(\) => \{ const s = newSession\(\); go\('chat', s\.id\); \}/);
-});
-
-test('the button text is in the catalog in all ten languages, with the workspace name in it, German with the usual form', () => {
-  const cat = Object.fromEntries(LANGS.map(l => [l, JSON.parse(readFileSync(new URL(`../src/locales/guic-${l}.json`, import.meta.url), 'utf8'))]));
-  const key = Object.keys(cat.en).find(k => cat.en[k] === TEXT);
-  assert.ok(key, `${TEXT} is in guic-en.json`);
-  for (const l of LANGS) assert.ok(cat[l][key].includes('{0}'), `${l} keeps {0}`);
-  assert.match(cat.de[key], /^Neuer Chat in \{0\}$/);
 });

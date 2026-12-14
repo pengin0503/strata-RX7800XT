@@ -13,7 +13,7 @@
 
 namespace cpu = strata::kernels::cpu;
 namespace {
-constexpr int width = 8, hidden = 512;
+constexpr int width = 8;
 size_t checked = 0;
 bool equal(const std::vector<float> &actual, const std::vector<float> &expected) {
     for (size_t i = 0; i < actual.size(); ++i) {
@@ -24,7 +24,7 @@ bool equal(const std::vector<float> &actual, const std::vector<float> &expected)
     return true;
 }
 
-bool check_format(int gu, int down, int ff, bool folded = false) {
+bool check_format(int gu, int down, int ff, bool folded = false, int hidden = 512) {
     cpu::NativeFmt fmt;
     std::string error;
     if (!cpu::native_fmt(gu, down, hidden, ff, fmt, error)) {
@@ -115,6 +115,12 @@ bool check_format(int gu, int down, int ff, bool folded = false) {
 } // namespace
 
 int main() {
+    // Swift q4_lite row geometry. Exercise IQ3 gate/up dispatch and
+    // independent IQ3 / IQ4 down policies across all 1..8 group sizes.
+    for (int gu : {18, 21})
+        for (int down : {18, 21, 20, 23})
+            if (!check_format(gu, down, 512, false, 2048)) return 1;
+
     // 16/17 and IQ4_XS exercise the per-token legacy fallback as well as optimized 18/21/22.
     for (int gu : {16, 17, 18, 21, 22, 23}) {
         if (!check_format(gu, 20, 64) || !check_format(gu, 20, 96) || !check_format(gu, 42, 64))

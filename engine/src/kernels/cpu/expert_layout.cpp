@@ -110,14 +110,16 @@ static void isa_probe(unsigned& ebx, unsigned& ecx) {
     ecx = r[2];
 }
 
-bool cpu_avx512_ok() {
+static bool cpu_avx512_hw_ok() {
     static const bool hw_ok = [] {
         unsigned ebx = 0, ecx = 0;
         isa_probe(ebx, ecx);
         return ((ebx >> 16) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u) && ((ecx >> 11) & 1u) && ((ecx >> 1) & 1u);
     }();
-    return hw_ok && cpu_isa_free();
+    return hw_ok;
 }
+
+bool cpu_avx512_ok() { return cpu_avx512_hw_ok() && cpu_isa_free(); }
 
 bool cpu_vbmi_ok() {                                     // the byte-permute shuffles (VPERMB, VPMULTISHIFTQB)
     // STRATA_NO_VBMI=1 answers no (a test knob: it runs the substitute q2 unpack on a CPU that has VBMI)
@@ -145,7 +147,8 @@ bool cpu_vnni_ok() {                                     // VNNI's dpbusd at all
     // The tier below VBMI is OPT-IN (STRATA_VNNI_TIER=1): on such a CPU the 512-bit i-quant and Q2_0 rows round differently from the
     // AVX-2 rows it runs today (measured under SDE Cascade Lake: every multi-token gate/up line and the Q2_0 rows differ), so turning it on
     // changes that CPU's output.  Every CPU that has VBMI as well answers as before.
-    if (cpu_avx512_ok()) return true;
+    // cpu_isa_free() above already checked the dynamic overrides.
+    if (cpu_avx512_hw_ok()) return true;
     const char* e = std::getenv("STRATA_VNNI_TIER");
     return e != nullptr && e[0] == '1';
 }

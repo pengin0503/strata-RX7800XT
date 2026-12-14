@@ -39,6 +39,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     mix_prefill_workspace_test
     weight_staging_test
     universal_h2d_test
+    pinned_ring_test
     mmvq_fused_plan_test
     sampler_penalty_count_test
     sampler_scratch_cache_test
@@ -74,6 +75,9 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
         target_include_directories(weight_staging_test BEFORE PRIVATE
           "${_strata_hf_repo_root}/engine/tests/weight_staging_mock")
         target_sources(weight_staging_test PRIVATE "${_strata_hf_repo_root}/engine/src/core/weights.cpp")
+      elseif(_strata_hf_test STREQUAL "pinned_ring_test")
+        target_include_directories(pinned_ring_test BEFORE PRIVATE
+          "${_strata_hf_repo_root}/engine/tests/pinned_ring_mock")
       elseif(_strata_hf_test STREQUAL "verify_replay_host_test")
         target_include_directories(verify_replay_host_test BEFORE PRIVATE
           "${_strata_hf_repo_root}/engine/tests/core/verify_host_mock")

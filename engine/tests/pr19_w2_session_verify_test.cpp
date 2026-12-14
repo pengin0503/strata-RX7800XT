@@ -323,13 +323,18 @@ void test_owned_source_regression_guards() {
     check(!mem_src.empty(), "Located engine/src/core/conversation_memory.cpp");
     check(mem_src.find("sat_sub") != std::string::npos, "conversation_memory.cpp uses saturating 64-bit arithmetic");
     check(mem_src.find("read_meminfo_avail_total") != std::string::npos, "conversation_memory.cpp parses meminfo in one pass");
-    check(mem_src.find("STRATA_ZERO_SSD_SPILL") != std::string::npos, "conversation_memory.cpp includes opt-in 0-SSD-wear guard");
+    check(mem_src.find("parse_kb_line(line, \"MemAvailable:\", available)") != std::string::npos &&
+              mem_src.find("parse_kb_line(line, \"SwapFree:") == std::string::npos,
+          "conversation admission must use available RAM, not swap capacity");
 
     const std::string state_src = read_repo_file("engine/src/core/conversation_state.cpp");
     check(!state_src.empty(), "Located engine/src/core/conversation_state.cpp");
-    check(state_src.find("RollbackGuard") != std::string::npos, "conversation_state.cpp uses RAII RollbackGuard");
+    const auto snapshot_src = read_repo_file("engine/src/core/conversation_state_snapshot.inl");
+    check(state_src.find("#include \"conversation_state_snapshot.inl\"") != std::string::npos &&
+              snapshot_src.find("~RollbackGuard()") != std::string::npos,
+          "conversation snapshot uses RAII RollbackGuard");
     check(state_src.find("join_snapshot_transfers") != std::string::npos, "conversation_state.cpp deduplicates snapshot joins");
-    check(state_src.find("if (fresh > bytes)") != std::string::npos, "conversation_state.cpp guards retained KV underflow");
+    check(snapshot_src.find("if (fresh > bytes)") != std::string::npos, "conversation_state.cpp guards retained KV underflow");
 
     const std::string sess_src = read_repo_file("engine/src/core/session.cpp");
     check(!sess_src.empty(), "Located engine/src/core/session.cpp");
@@ -339,7 +344,10 @@ void test_owned_source_regression_guards() {
 
     const std::string ver_src = read_repo_file("engine/src/core/verify.cpp");
     check(!ver_src.empty(), "Located engine/src/core/verify.cpp");
-    check(ver_src.find("nan_guard_on") != std::string::npos, "verify.cpp includes NaN guard check");
+    const auto batch_src = read_repo_file("engine/src/core/verify_batch_run.inl");
+    check(ver_src.find("#include \"verify_batch_run.inl\"") != std::string::npos &&
+              batch_src.find("if (!nan_guard_on() || h_nf_ == nullptr || !last_stage()) return") != std::string::npos,
+          "verifier batch path must guard nonfinite checking on its last stage");
     check(ver_src.find("sample_tokens_spec") != std::string::npos, "verify.cpp includes lossless speculative rejection sampler");
     check(ver_src.find("sample_tokens_proposal") != std::string::npos, "verify.cpp includes proposal measure sampler");
     check(ver_src.find("kProposalSamplerErrorToken") != std::string::npos, "verify.cpp checks proposal sampler error sentinel");

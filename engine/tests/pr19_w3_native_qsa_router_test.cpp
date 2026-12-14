@@ -312,7 +312,9 @@ void test_source_contracts_all_5_files() {
               ("missing 64 KB LDS cap constant in " + f).c_str());
         CHECK(src.find("__AMDGCN_WAVEFRONT_SIZE == 32") != std::string::npos,
               ("missing Wave32 static_assert in " + f).c_str());
-        CHECK(src.find("__gfx1101__") != std::string::npos && src.find("__launch_bounds__") != std::string::npos,
+        const bool arch = src.find("__gfx1101__") != std::string::npos ||
+            (f == files[1] && src.find("#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)") != std::string::npos);
+        CHECK(arch && src.find("__launch_bounds__") != std::string::npos,
               ("missing gfx1101 __launch_bounds__ in " + f).c_str());
         CHECK(src.find("std::atomic<bool> enabled{false};") != std::string::npos,
               ("opt-in default OFF violated in " + f).c_str());
@@ -333,7 +335,9 @@ void test_source_contracts_all_5_files() {
         CHECK(idx.find("rope_pos64") != std::string::npos, "native_qsa_indexer.cu 64-bit rope_pos64");
 
         const std::string score = read_repo_file(files[2]);
-        CHECK(score.find("kHipScoreThreads = 64") != std::string::npos, "native_qsa_score.cu row-parallel 64-thread HIP kernel");
+        CHECK(score.find("kHipScoreThreads = 128") != std::string::npos &&
+                  score.find("STRATA_SCORE_LAUNCH_BOUNDS(kHipScoreThreads, 4)") != std::string::npos,
+              "native_qsa_score 128-thread scalar path uses its explicit launch bounds");
         CHECK(score.find("emit_row_score") != std::string::npos, "native_qsa_score.cu shared emit_row_score");
         CHECK(score.find("relu_nan_safe") != std::string::npos, "native_qsa_score.cu NaN-safe ReLU");
 

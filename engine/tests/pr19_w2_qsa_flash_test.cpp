@@ -234,7 +234,10 @@ void test_kernel_gfx1101_contracts() {
 
     for (const char* rel : files) {
         const std::string full = root + "/" + rel;
-        const std::string src = read_file_text(full);
+        std::string src = read_file_text(full);
+        if (src.find("#include \"qsa_decode_attn_kernels.cuh\"") != std::string::npos) {
+            src += read_file_text(root + "/engine/src/kernels/cuda/qsa_decode_attn_kernels.cuh");
+        }
         CHECK(!src.empty(), (std::string("Unable to open ") + full).c_str());
         if (src.empty()) continue;
 

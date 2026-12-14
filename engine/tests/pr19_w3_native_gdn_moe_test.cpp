@@ -364,7 +364,10 @@ void verify_kernel_source_contract(const std::string& rel_path, int expected_min
     if (src.empty()) return;
 
     // 1. ROCm 10.2 64-bit kWarpFullMask
-    CHECK(src.find("constexpr unsigned long long kWarpFullMask = 0xffffffffull;") != std::string::npos);
+    if (src.find("__shfl_") != std::string::npos)
+        CHECK(src.find("constexpr unsigned long long kWarpFullMask = 0xffffffffull;") != std::string::npos);
+    else
+        CHECK(src.find("strata/core/hip_wave32_primitives.cuh") != std::string::npos);
 
     // 2. <= 65536 B/CU LDS static check
     CHECK(src.find("kGfx1101MaxLdsBytes = 65536u") != std::string::npos);
@@ -428,11 +431,13 @@ void test_source_contracts() {
         CHECK(mmvq.find("StreamBeginCapture") == std::string::npos);
         CHECK(mmvq.find("load_int_b2") != std::string::npos);
         CHECK(mmvq.find("warp_sum") != std::string::npos);
-        CHECK(mmvq.find("warp_max") != std::string::npos);
+        const std::string quant = find_repo_file("engine/src/kernels/cuda/native_mmvq_quant_single.cuh");
+        CHECK(mmvq.find("#include \"native_mmvq_quant_single.cuh\"") != std::string::npos);
+        CHECK(quant.find("float warp_max(float x)") != std::string::npos);
     }
     verify_kernel_source_contract(
         "engine/src/kernels/cuda/native_moe.cu", 3,
-        {"launch_moe_combine_dispatch", "is_vec4_combine_eligible", "check_moe_launch"});
+        {"launch_moe_combine_impl<true, true>", "is_vec4_combine_eligible", "check_moe_launch"});
 }
 
 }  // namespace

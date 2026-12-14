@@ -248,7 +248,7 @@ void test_source_contracts() {
     CHECK(graph_src.find("if (graph_ != nullptr)") != std::string::npos);
     CHECK(graph_src.find("if (done_ != nullptr)") != std::string::npos);
     CHECK(graph_src.find("if (!body)") != std::string::npos);
-    CHECK(graph_src.find("if (n_tokens <= 0)") != std::string::npos);
+    CHECK(graph_src.find("if (key.n_tok <= 0)") != std::string::npos);
     CHECK(graph_src.find("timeout_ms < 0 ? 0 : timeout_ms") != std::string::npos);
 
     // 2. engine/src/core/layout.cpp
@@ -266,10 +266,14 @@ void test_source_contracts() {
     const std::string es_src = read_repo_file("engine/src/core/expert_source.cpp");
     CHECK(!es_src.empty());
     CHECK(es_src.find("STRATA_FSEEK64") != std::string::npos);
-    CHECK(es_src.find("make_cache_complement_plan") != std::string::npos);
-    CHECK(es_src.find("std::numeric_limits<uint64_t>::max() - blob_bytes") != std::string::npos);
-    CHECK(es_src.find("std::numeric_limits<size_t>::max() / (uint64_t) n_expert") != std::string::npos);
-    CHECK(es_src.find("expert_offset > mapped_bytes_ - layer_offset") != std::string::npos);
+    CHECK(es_src.find("#include \"expert_source_helpers.inl\"") != std::string::npos);
+    CHECK(es_src.find("#include \"expert_source_read_warm.inl\"") != std::string::npos);
+    const auto es_helpers = read_repo_file("engine/src/core/expert_source_helpers.inl");
+    const auto es_read_warm = read_repo_file("engine/src/core/expert_source_read_warm.inl");
+    CHECK(es_helpers.find("make_cache_complement_plan") != std::string::npos);
+    CHECK(es_helpers.find("std::numeric_limits<uint64_t>::max() - blob_bytes") != std::string::npos);
+    CHECK(es_helpers.find("std::numeric_limits<size_t>::max() / (uint64_t) n_expert") != std::string::npos);
+    CHECK(es_read_warm.find("expert_offset > mapped_bytes_ - layer_offset") != std::string::npos);
 
     // 4. engine/src/core/remote_experts.cpp
     const std::string re_src = read_repo_file("engine/src/core/remote_experts.cpp");

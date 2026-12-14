@@ -356,7 +356,9 @@ void check_every_global_has_launch_bounds(const std::string& src, const char* fi
         ++global_count;
         const std::size_t line_end = src.find('\n', pos);
         const std::string snippet = src.substr(pos, (line_end == std::string::npos ? src.size() : line_end) - pos);
-        const bool has_lb = contains(snippet, "__launch_bounds__");
+        const bool has_lb = contains(snippet, "__launch_bounds__") ||
+            (contains(snippet, "STRATA_ROUTE_PRIOR_LB") &&
+             contains(src, "#define STRATA_ROUTE_PRIOR_LB __launch_bounds__("));
         if (!has_lb) {
             std::fprintf(stderr, "[FAIL] %s: __global__ missing __launch_bounds__: %s\n", filename, snippet.c_str());
         }
@@ -386,7 +388,9 @@ void check_no_hardcoded_32bit_warp_mask(const std::string& src, const char* file
 void test_source_contracts() {
     const char* files[4] = {"router_top10.cu", "shared_expert.cu", "s2_expert_grouped.cu", "route_prior.cu"};
     for (const char* f : files) {
-        const std::string src = read_kernel_source(f);
+        std::string src = read_kernel_source(f);
+        if (contains(src, "#include \"s2_expert_grouped_kernels.cuh\""))
+            src += read_kernel_source("s2_expert_grouped_kernels.cuh");
         CHECK(!src.empty());
         if (src.empty()) continue;
 
@@ -414,7 +418,9 @@ void test_source_contracts() {
         CHECK(contains(se, "reinterpret_cast<float4*>"));
 
         const std::string sg = read_kernel_source("s2_expert_grouped.cu");
-        CHECK(contains(sg, "reinterpret_cast<const uint4*>"));
+        const std::string sg_kernels = read_kernel_source("s2_expert_grouped_kernels.cuh");
+        CHECK(contains(sg, "#include \"s2_expert_grouped_kernels.cuh\"") &&
+              contains(sg_kernels, "reinterpret_cast<const uint4*>"));
         CHECK(contains(sg, "reinterpret_cast<float4*>"));
     }
 

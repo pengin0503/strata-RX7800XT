@@ -343,8 +343,9 @@ void test_rope_math_and_kernel_contracts() {
     CHECK(rope_src.find("__gfx1101__") != std::string::npos &&
               rope_src.find("__launch_bounds__") != std::string::npos,
           "rope.cu must configure gfx1101 __launch_bounds__");
-    CHECK(ew_src.find("__gfx1101__") != std::string::npos &&
-              ew_src.find("__launch_bounds__") != std::string::npos,
+    CHECK(ew_src.find("#if defined(__HIP_PLATFORM_AMD__)\n#define STRATA_EW_LAUNCH_BOUNDS") != std::string::npos &&
+              ew_src.find("__AMDGCN_WAVEFRONT_SIZE == 32") != std::string::npos &&
+              ew_src.find("__global__ void STRATA_EW_LAUNCH_BOUNDS") != std::string::npos,
           "elementwise.cu must configure gfx1101 __launch_bounds__");
 
     // Vectorized float4 load/store helpers & factored warp reductions

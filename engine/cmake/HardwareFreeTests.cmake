@@ -124,6 +124,20 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     endif()
   endforeach()
 
+  # The normal engine build already registers the same executable with
+  # strata_spec; the standalone HOST tier returns before entering that build.
+  if(STRATA_CHECKS_ONLY STREQUAL "HOST" AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(suffix_drafter_test
+      "${_strata_hf_repo_root}/engine/src/spec/suffix_drafter_test.cpp"
+      "${_strata_hf_repo_root}/engine/src/spec/suffix_drafter.cpp"
+      "${_strata_hf_repo_root}/engine/src/spec/draft_source.cpp")
+    target_include_directories(suffix_drafter_test PRIVATE "${_strata_hf_repo_root}/engine/include")
+    target_compile_features(suffix_drafter_test PRIVATE cxx_std_17)
+    _strata_hardware_free_enable_assertions(suffix_drafter_test)
+    add_test(NAME suffix_drafter_test COMMAND suffix_drafter_test)
+    set_tests_properties(suffix_drafter_test PROPERTIES LABELS hardware_free TIMEOUT 30)
+  endif()
+
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EXISTS "${_strata_hf_repo_root}/engine/tests/ple_lifecycle_test.cpp")
     add_executable(ple_lifecycle_test
       "${_strata_hf_repo_root}/engine/tests/ple_lifecycle_test.cpp"

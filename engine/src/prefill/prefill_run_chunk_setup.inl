@@ -234,6 +234,8 @@
         }
         // ---- the QSA step records of every position in the chunk
         for (int64_t t = 0; t < T; ++t) strata::kernels::qsa_step_fill(m.steps_host.data() + t * strata::kernels::kStepCount, p0 + t, s);
+        [[maybe_unused]] const int64_t dense_qsa_prefix = run_dense_qsa_elide
+                ? strata::kernels::qsa_dense_score_free_prefix(m.steps_host.data(), T, m.cap) : 0;
         if (!m.steps_up.upload(m.steps_dev, m.steps_host.data(), (size_t) T * strata::kernels::kStepCount, m.cs)) {
             err = "prefill: the QSA step records' upload failed";
             return false;

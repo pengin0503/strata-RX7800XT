@@ -16038,7 +16038,8 @@ int main(int argc, char** argv) {
         const bool lookup_enabled = o.suffix_draft > 0 || o.lookup_chain > 0;
         const int auto_sam_min = lookup_enabled ? strata::spec::SuffixDrafter::auto_sam_min_from_env() : 0;
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64,
-                                        lookup_enabled ? (size_t) o.max_context + 4096 : 0, auto_sam_min);
+                                        lookup_enabled ? (size_t) o.max_context + 4096 : 0, auto_sam_min,
+                                        lookup_enabled && strata::spec::SuffixDrafter::shelf_index_from_env());
         if (lookup_enabled) sfx.configure_from_env();
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         strata::spec::DraftPolicy policy_idle(S);   // --draft auto: the other drafter's learned costs; swapped in with it when a request uses the other drafter
@@ -24498,7 +24499,8 @@ int main(int argc, char** argv) {
         const bool lookup_enabled = o.suffix_draft > 0 || o.lookup_chain > 0;
         const int auto_sam_min = lookup_enabled ? strata::spec::SuffixDrafter::auto_sam_min_from_env() : 0;
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64,
-                                        lookup_enabled ? (size_t) o.max_context + 4096 : 0, auto_sam_min);
+                                        lookup_enabled ? (size_t) o.max_context + 4096 : 0, auto_sam_min,
+                                        lookup_enabled && strata::spec::SuffixDrafter::shelf_index_from_env());
         if (lookup_enabled) sfx.configure_from_env();
         strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
         auto source_policy = policy;   // this generation's: committed outcomes only (observe_committed)

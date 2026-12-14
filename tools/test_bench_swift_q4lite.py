@@ -25,6 +25,22 @@ def gguf(tensors):
 
 
 class SwiftFiles(unittest.TestCase):
+    def test_shelf_route_evidence(self):
+        off = "prefill Shelf QSA dense: batches=0 rows=0"
+        on = "prefill Shelf QSA dense: batches=30 rows=1920"
+        self.assertEqual(bench.shelf_qsa_evidence(off, "A"), {"batches": 0, "rows": 0})
+        self.assertEqual(bench.shelf_qsa_evidence(off + "\n" + on, "B"),
+                         {"batches": 30, "rows": 1920})
+        for invalid, side in (("", "A"), (off, "B"), (on, "A"),
+                              ("prefill Shelf QSA dense: batches=33 rows=31", "B")):
+            with self.assertRaises(ValueError):
+                bench.shelf_qsa_evidence(invalid, side)
+        for arm, flag in (("shelf-ngram", "NGRAM"), ("shelf-periodic", "PERIODIC"),
+                          ("shelf-qsa-dense", "QSA_DENSE")):
+            a, b = bench.arm_env(arm)
+            self.assertEqual(dict((k, v) for k, v in b.items() if a.get(k) != v),
+                             {"STRATA_SHELF_" + flag: "1"})
+
     def setUp(self):
         self.stdout, self.stderr = io.StringIO(), io.StringIO()
         capture = contextlib.ExitStack()

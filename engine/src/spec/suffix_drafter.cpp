@@ -8,6 +8,7 @@
 #include <cstring>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
 #include <limits>
 #include <vector>
 
@@ -21,6 +22,8 @@ struct SuffixDrafter::SamHolder {
 namespace {
 constexpr int kNumWindow = 400;
 constexpr int kStackToksCap = 64;
+constexpr int kCandidateCap = 2 * SuffixDrafter::WAYS;
+constexpr int kPeriodicMinMatch = 8;
 
 inline uint64_t mix(uint64_t x) noexcept {
     x ^= x >> 33;
@@ -125,10 +128,11 @@ inline uint64_t quad_key(int32_t a, int32_t b, int32_t c, int32_t d) noexcept {
 
 template <typename TokAt>
 int match_plain(const uint32_t* pos, int n_pos, const TokAt& tok_at, size_t cur,
-                int min_match, int max_match, int max_k, int32_t* out, int& last_match) noexcept {
+                int min_match, int max_match, int max_k, int32_t* out, int& last_match,
+                bool repeat_committed = false, bool* repeated = nullptr) noexcept {
     last_match = 0;
     if (pos == nullptr || out == nullptr || max_k <= 0) return 0;
-    const int ways = std::clamp(n_pos, 0, SuffixDrafter::WAYS);
+    const int ways = std::clamp(n_pos, 0, kCandidateCap);
     size_t best_end = 0;
     int best_len = 0;
     for (int w = 0; w < ways; ++w) {
@@ -149,6 +153,14 @@ int match_plain(const uint32_t* pos, int n_pos, const TokAt& tok_at, size_t cur,
     int k = 0;
     // The continuation may run into the current suffix (periodic text); reading history up to `cur` is valid.
     for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = tok_at(q);
+    // Shelf-style cyclic continuation. Only repeat a fully observed period
+    // following a strong matching suffix, never pending neural tokens.
+    if (repeat_committed && k < max_k && best_len >= kPeriodicMinMatch && k >= 2 &&
+        cur - best_end <= static_cast<size_t>(best_len)) {
+        if (repeated) *repeated = true;
+        const int period = k;
+        for (; k < max_k; ++k) out[k] = out[k - period];
+    }
     return k;
 }
 
@@ -157,9 +169,9 @@ int match_consensus(const uint32_t* pos, int n_pos, const TokAt& tok_at, size_t 
                     int min_match, int max_match, int cons_single, int max_k, int32_t* out, int& last_match) noexcept {
     last_match = 0;
     if (pos == nullptr || out == nullptr || max_k <= 0) return 0;
-    const int ways = std::clamp(n_pos, 0, SuffixDrafter::WAYS);
-    size_t ends[SuffixDrafter::WAYS];
-    int lens[SuffixDrafter::WAYS];
+    const int ways = std::clamp(n_pos, 0, kCandidateCap);
+    size_t ends[kCandidateCap];
+    int lens[kCandidateCap];
     int m = 0;
     for (int w = 0; w < ways; ++w) {
         const size_t p = pos[w];
@@ -387,7 +399,12 @@ int SuffixDrafter::auto_sam_min_from_env() {
     return result.ec == std::errc{} && result.ptr == end && n >= 4 && n <= 64 ? n : 4;
 }
 
-SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens, int auto_sam_min)
+bool SuffixDrafter::shelf_index_from_env() noexcept {
+    const char* s = std::getenv("STRATA_SHELF_NGRAM");
+    return s && std::strcmp(s, "1") == 0;
+}
+
+SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens, int auto_sam_min, bool shelf_index)
     : min_match_(std::max(min_match, auto_sam_min > 0 ? std::clamp(auto_sam_min, 4, 64) : 3)),
       max_match_(std::max(min_match_, max_match)) {
     constexpr size_t kMaxCapTokens = static_cast<size_t>(1) << 24;   // 16M tokens upper bound to guard shift overflow
@@ -398,6 +415,9 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
     if (auto_sam_min > 0) {
         cap = std::clamp<size_t>(cap, 4096, 65536);   // 32..512 KiB; no probing, rehash or second token history
         auto_sam_.resize(cap);
+    } else if (shelf_index) {
+        shelf2_.resize(kShelfBuckets);
+        shelf4_.resize(kShelfBuckets);
     } else {
         table_.assign(cap, Slot{});
     }
@@ -442,6 +462,12 @@ void SuffixDrafter::configure_from_env() {
         const auto r = std::from_chars(s, end, value);
         return r.ec == std::errc{} && r.ptr == end ? value : disabled;
     };
+    const char* repeat = std::getenv("STRATA_SHELF_PERIODIC");
+    periodic_ = repeat && std::strcmp(repeat, "1") == 0;
+    const char* probe = std::getenv("STRATA_SHELF_NGRAM_PROBE");
+    shelf_probe_ = probe && std::strcmp(probe, "1") == 0;
+    if (shelf_probe_)
+        std::fprintf(stderr, "strata Shelf ngram: index=%d periodic=%d\n", !shelf2_.empty(), periodic_);
     cons_single_ = std::max(0, read_int("STRATA_SUFFIX_CONS", cons_single_, 0));
     digit0_ = read_int("STRATA_SUFFIX_DIGIT0", digit0_, -1);
     bool want_sam = false;
@@ -462,9 +488,12 @@ void SuffixDrafter::reset() {
         hist_.clear();
         std::fill(table_.begin(), table_.end(), Slot{});
         std::fill(auto_sam_.begin(), auto_sam_.end(), AutoPair{});
+        std::fill(shelf2_.begin(), shelf2_.end(), ShelfBucket{});
+        std::fill(shelf4_.begin(), shelf4_.end(), ShelfBucket{});
     }
     last_match_ = 0;
     last_source_ = 0;
+    shelf_repeat_noted_ = false;
     sam_synced_ = 0;
     if (sam_holder_) sam_holder_->sam.reset();
 }
@@ -486,16 +515,30 @@ SuffixDrafter::Slot* SuffixDrafter::find_slot(uint64_t key, bool insert) {
     return nullptr;                                         // table full: the history outgrew its capacity
 }
 
-const SuffixDrafter::Slot* SuffixDrafter::candidates(int32_t a, int32_t b, int32_t c, int32_t d, Slot& scratch) {
-    if (auto_sam_.empty()) return find_slot(trigram_key(b, c, d), false);
+SuffixDrafter::CandidateView SuffixDrafter::candidates(int32_t a, int32_t b, int32_t c, int32_t d, uint32_t* pos) {
+    if (!shelf2_.empty()) {
+        constexpr size_t mask = kShelfBuckets - 1;
+        const auto& x = shelf2_[quad_key(0, 0, c, d) & mask];
+        const auto& y = shelf4_[quad_key(a, b, c, d) & mask];
+        // Merge newest-first, de-duplicating shared occurrences. Hash hits
+        // are only candidates: matching always checks real token IDs.
+        int i = 0, j = 0, n = 0;
+        while (i < WAYS || j < WAYS) {
+            const uint32_t p = i < WAYS ? x.pos[i] : 0;
+            const uint32_t q = j < WAYS ? y.pos[j] : 0;
+            if (!p && !q) break;
+            if (p >= q) ++i;
+            if (q >= p) ++j;
+            pos[n++] = std::max(p, q);
+        }
+        return {pos, n};
+    }
+    if (auto_sam_.empty()) {
+        const Slot* slot = find_slot(trigram_key(b, c, d), false);
+        return slot ? CandidateView{slot->pos, slot->n} : CandidateView{nullptr, 0};
+    }
     const AutoPair& pair = auto_sam_[quad_key(a, b, c, d) & mask_];
-    if (!pair.pos[0]) return nullptr;
-    // A hash hit is never trusted. match_plain / match_consensus compare
-    // actual token IDs backwards (at least four), so collisions only evict.
-    scratch.pos[0] = pair.pos[0];
-    scratch.pos[1] = pair.pos[1];
-    scratch.n = pair.pos[1] ? 2 : 1;
-    return &scratch;
+    return {pair.pos, pair.pos[1] ? 2 : pair.pos[0] ? 1 : 0};
 }
 
 void SuffixDrafter::set_prompt(const std::vector<int64_t>& ids) {
@@ -530,6 +573,20 @@ void SuffixDrafter::append_ids(const T* tokens, size_t n) {
             }
             continue;
         }
+        if (!shelf2_.empty()) {
+            // Only index completed ends; reserving a way for the live
+            // suffix would evict an older candidate with a real successor.
+            if (end < 3) continue;
+            const size_t p = end - 1;
+            constexpr size_t mask = kShelfBuckets - 1;
+            const auto publish = [p](ShelfBucket& bucket) {
+                for (int w = WAYS - 1; w > 0; --w) bucket.pos[w] = bucket.pos[w - 1];
+                bucket.pos[0] = static_cast<uint32_t>(p);
+            };
+            publish(shelf2_[quad_key(0, 0, hist_[p - 1], hist_[p]) & mask]);
+            if (p >= 3) publish(shelf4_[quad_key(hist_[p - 3], hist_[p - 2], hist_[p - 1], hist_[p]) & mask]);
+            continue;
+        }
         Slot* s = find_slot(key_at(end), true);
         if (s == nullptr) continue;
         for (int w = WAYS - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
@@ -538,18 +595,18 @@ void SuffixDrafter::append_ids(const T* tokens, size_t n) {
     }
 }
 
-int SuffixDrafter::propose_lookup(int max_k, int32_t* out) {
+int SuffixDrafter::propose_lookup(int max_k, int32_t* out, bool& repeated) {
     last_match_ = 0;
     const size_t n = hist_.size();
     if (n < 4) return 0;
     const size_t cur = n - 1;
-    Slot scratch;
-    const Slot* s = candidates(hist_[cur - 3], hist_[cur - 2], hist_[cur - 1], hist_[cur], scratch);
-    if (s == nullptr) return 0;
+    uint32_t scratch[kCandidateCap];
+    const auto c = candidates(hist_[cur - 3], hist_[cur - 2], hist_[cur - 1], hist_[cur], scratch);
+    if (!c.count) return 0;
     auto tok_at = [this](size_t idx) noexcept { return hist_[idx]; };
     return cons_single_ > 0
-               ? match_consensus(s->pos, s->n, tok_at, cur, min_match_, max_match_, cons_single_, max_k, out, last_match_)
-               : match_plain(s->pos, s->n, tok_at, cur, min_match_, max_match_, max_k, out, last_match_);
+               ? match_consensus(c.pos, c.count, tok_at, cur, min_match_, max_match_, cons_single_, max_k, out, last_match_)
+               : match_plain(c.pos, c.count, tok_at, cur, min_match_, max_match_, max_k, out, last_match_, periodic_, &repeated);
 }
 
 int SuffixDrafter::propose(int max_k, int32_t* out) {
@@ -583,8 +640,9 @@ int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, i
     }
 
     int nl = 0;
+    bool repeated = false;
     if (safe_extra == 0) {
-        nl = propose_lookup(max_k, out);
+        nl = propose_lookup(max_k, out, repeated);
     } else {
         last_match_ = 0;
         if (total >= 4) {
@@ -592,12 +650,12 @@ int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, i
                 return idx < n0 ? hist_[idx] : extra[idx - n0];
             };
             const size_t cur = total - 1;
-            Slot scratch;
-            const Slot* s = candidates(tok_at(cur - 3), tok_at(cur - 2), tok_at(cur - 1), tok_at(cur), scratch);
-            if (s != nullptr) {
+            uint32_t scratch[kCandidateCap];
+            const auto c = candidates(tok_at(cur - 3), tok_at(cur - 2), tok_at(cur - 1), tok_at(cur), scratch);
+            if (c.count) {
                 nl = cons_single_ > 0
-                         ? match_consensus(s->pos, s->n, tok_at, cur, min_match_, max_match_, cons_single_, max_k, out, last_match_)
-                         : match_plain(s->pos, s->n, tok_at, cur, min_match_, max_match_, max_k, out, last_match_);
+                         ? match_consensus(c.pos, c.count, tok_at, cur, min_match_, max_match_, cons_single_, max_k, out, last_match_)
+                         : match_plain(c.pos, c.count, tok_at, cur, min_match_, max_match_, max_k, out, last_match_);
             }
         }
     }
@@ -622,6 +680,10 @@ int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, i
             last_source_ = 3;
             return ns;
         }
+    }
+    if (repeated && shelf_probe_ && !shelf_repeat_noted_) {
+        shelf_repeat_noted_ = true;
+        std::fprintf(stderr, "strata Shelf ngram: periodic proposal produced\n");
     }
     return nl;
 }

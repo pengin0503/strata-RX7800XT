@@ -33,7 +33,7 @@ DEVICE_FILTERS = ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_D
 # Only contrasts that can run on both short and long prompts with common
 # inputs. No privileged wrappers, width changes or streamed-only experiments.
 ARMS = sorted(k for k, (flag, *_) in bench.ARMS.items()
-              if flag and k not in bench.STREAMED_KV_ARMS | {"ple-copy", "ple-q8-transfer", "ple-q8-image", "lt-warm", "nibble-layer"})
+              if flag and k not in bench.STREAMED_KV_ARMS | {"ple-copy", "ple-q8-transfer", "ple-q8-image", "lt-warm", "nibble-layer", "shelf-qsa-dense"})
 
 
 def check_ids(ids, count, thinking, reference):

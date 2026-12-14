@@ -80,6 +80,9 @@ controlled environment settings. Use the same binary containing the relevant por
 | T2 | `q4-head`, `q4-packed` | native → generic Q4_0 head; **separately** generic Q4_0 → packed Wave32 with `--mtp-q4 head` on both (requires MTP Q4 build) |
 | T2-4 | `topk-mid`, `topk-mass` | Fixed K=6 or mass 0.92 on Swift middle layers, only on the partial-residency device-hit plan; both arms use `--pcie-frac 0` |
 | T2-5 | `kv-hot`, `kv-cold-q4` | First compare INT8 CLOCK → 8192 recent + 16 sink cells; separately compare INT8 → Q4_64 cold prompt pages with the same hot policy. Use a longer prompt and an explicit streaming window, e.g. `--max-context 131072 --kv-resident 32768` |
+| Shelf/RDNA3 | [`shelf-qsa-dense`](research/shelf_rdna3_port_2026_12_15.md) | Keep IDs identical; skip scoring full all-visible prefill batches on gfx1101 |
+| Shelf/RDNA3 | [`shelf-ngram`](research/shelf_rdna3_port_2026_12_15.md) | Standard trigram lookup → fixed 2/4-gram index; same verifier |
+| Shelf/RDNA3 | [`shelf-periodic`](research/shelf_rdna3_port_2026_12_15.md) | One witnessed period → bounded repetition; same verifier capacity |
 | T3-2 | [`lt-warm`](research/SWIFT_HIPBLASLT_WARM.md) | `--lt-tuning` calibrated on gfx1101, same file on both sides; lazy → pre-resolved Lt descriptors |
 | T3-2 | `compute-profile` | Supply `--compute-card cardN` explicitly; only B temporarily applies the driver's COMPUTE mode and the runner verifies restoration |
 | T4-1 | `q6k`, `q6k-v2`, `kquant-all` | Q6_K switch, V2 with Q6_K enabled, or KQ_ALL **unset**→1 with Q6_K enabled |

@@ -127,6 +127,36 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
                 (long long) nq, (long long) same_equal, (long long) nq);
     return ok;
 }
+bool check_score_free_dense() {
+    const auto s = k::qsa_real_shapes();
+    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    const int64_t max_blocks = 40960 / s.idx_block + 2;
+    constexpr int64_t rows = 8;
+    std::vector<int32_t> steps(rows * k::kStepCount);
+    for (int64_t row = 0; row < rows; ++row)
+        k::qsa_step_fill(steps.data() + row * k::kStepCount, cap - 5 + row, s);
+    const int64_t dense = k::qsa_dense_score_free_prefix(steps.data(), rows, cap);
+    if (dense != 5) return false;  // 5 rows with n_kv <= cap, followed by 3 sparse ones.
+    int32_t *dt = nullptr, *out = nullptr;
+    std::vector<int32_t> ids((size_t) (cap * rows), -1);
+    ck(cudaMalloc(&dt, steps.size() * sizeof(int32_t)), "dense steps malloc");
+    ck(cudaMalloc(&out, ids.size() * sizeof(int32_t)), "dense ids malloc");
+    ck(cudaMemcpy(dt, steps.data(), steps.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "dense steps upload");
+    ck(cudaMemset(out, 0xff, ids.size() * sizeof(int32_t)), "dense sentinel");
+    // No backing score allocation: a mistaken score read must surface as a device error.
+    k::qsa_block_topk_ref(nullptr, dt, dense, max_blocks, cap, s, out, nullptr);
+    ck(cudaDeviceSynchronize(), "score-free dense top-k");
+    ck(cudaMemcpy(ids.data(), out, ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "dense ids download");
+    ck(cudaFree(dt), "dense steps free");
+    ck(cudaFree(out), "dense ids free");
+    for (int64_t row = 0; row < rows; ++row) {
+        const auto live = row < dense ? steps[(size_t) (row * k::kStepCount + k::kStepWidth)] : 0;
+        for (int64_t i = 0; i < cap; ++i)
+            if (ids[(size_t) (row * cap + i)] != (i < live ? i : -1)) return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -137,7 +167,8 @@ int main(int argc, char** argv) {
         const int64_t cases[][2] = {{9000, 9000},    {135160, 135160}, {135176, 135176}, {2100, 262144},
                                     {9000, 262144},  {32768, 262144},  {262144, 262144}, {300001, 524288},
                                     {524288, 524288}, {2054, 40960}, {32771, 40960}, {40960, 40960}};
-        bool ok = true;
+        bool ok = check_score_free_dense();
+        std::printf("%s score-free dense rows, padding, and sparse rows untouched\n", ok ? "PASS" : "FAIL");
         for (const auto& c : cases) {
             ok = run_case(c[0], 8, 3, c[1], false) && ok;     // a decode window's call
             ok = run_case(c[0], 64, 3, c[1], true) && ok;     // the prompt path's

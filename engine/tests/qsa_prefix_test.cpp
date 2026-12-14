@@ -1,5 +1,6 @@
 // CPU oracle for the gfx1101 register selector's exact early exit. No GPU timing here.
 #include "strata/kernels/qsa_prefix.hpp"
+#include "strata/kernels/qsa.hpp"
 
 #include <algorithm>
 #include <array>
@@ -146,6 +147,26 @@ void sustained() {
 }  // namespace
 
 int main() {
+    {
+        using namespace strata::kernels;
+        std::vector<int32_t> steps(2070 * kStepCount, 0);
+        for (int i = 0; i < 2070; ++i) {
+            auto* row = steps.data() + i * kStepCount;
+            row[kStepNKv] = i + 1;
+            row[kStepWidth] = std::min(i + 1, 2051);
+        }
+        assert(qsa_dense_score_free_prefix(steps.data(), 2070, 2051) == 2051);
+        assert(qsa_dense_score_free_prefix(steps.data() + 2049 * kStepCount, 2, 2051) == 2);
+        assert(qsa_dense_score_free_prefix(steps.data() + 2051 * kStepCount, 1, 2051) == 0);
+        assert(qsa_dense_score_free_prefix(nullptr, 100, 2051) == 0);
+        assert(qsa_dense_score_free_prefix(steps.data(), 100, 0) == 0);
+        steps[122 * kStepCount + kStepWidth] = 1;
+        assert(qsa_dense_score_free_prefix(steps.data(), 300, 2051) == 122);
+        steps[kStepNKv] = -1;
+        assert(qsa_dense_score_free_prefix(steps.data(), 2070, 2051) == 0);
+        assert(qsa_dense_score_free_prefix(steps.data() + 2049 * kStepCount, 2, 2049) == 0);
+    }
+
     boundaries();
     sustained();
 }

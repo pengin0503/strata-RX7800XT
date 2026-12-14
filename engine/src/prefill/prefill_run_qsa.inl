@@ -84,6 +84,17 @@
                     for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
                         const int64_t nb = std::min(m.sel_batch, T - t0);
                         const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
+#if defined(STRATA_USE_HIP)
+                        if (t0 + nb <= dense_qsa_prefix && !tp_on) {
+                            // The guarded reference identity path writes only the live
+                            // cells. It does not even compute a pointer into scores.
+                            strata::kernels::qsa_block_topk_ref(nullptr, steps0, nb, m.max_blocks,
+                                                                m.cap, s, m.sel_ids + t0 * m.cap, m.cs);
+                            ++n_dense_qsa_batches;
+                            n_dense_qsa_rows += (uint64_t) nb;
+                            continue;
+                        }
+#endif
                         // C-1: the grid reaches the batch's last query's n_bid (they rise with the position)
                         const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * strata::kernels::kStepCount +
                                                                                 strata::kernels::kStepNBid)] + 1;

@@ -165,6 +165,19 @@ enum QsaStep : int {
     kStepCount = 4,
 };
 
+/// Whole scorer batches inside this prefix need no scores, because the
+/// reference selector emits [0,n_kv) without reading them. The per-row
+/// guard also excludes malformed widths and never writes beyond the stride.
+inline int64_t qsa_dense_score_free_prefix(const int32_t* steps, int64_t rows, int64_t cap) {
+    if (!steps || rows <= 0 || cap <= 0) return 0;
+    int64_t i = 0;
+    for (; i < rows; ++i, steps += kStepCount) {
+        const int32_t n = steps[kStepNKv], width = steps[kStepWidth];
+        if (n <= 0 || n != width || width > cap) break;
+    }
+    return i;
+}
+
 /// `step` is (kStepCount,) int32 DEVICE memory.  Pointers to it are passed to the entry points below; it is
 /// allocated by the caller (it is per-sequence state, not scratch).
 ///

@@ -16,6 +16,11 @@
 // second token buffer or unverified output. Hash collisions can cost hits, so use --simulate to
 // compare the tradeoff before testing repetitive workloads on the target. Not a default.
 //
+// Shelf-inspired, independently opt-in: STRATA_SHELF_NGRAM=1 replaces the
+// default trigram index with two four-way 2/4-gram tables (512 KiB total);
+// explicit Auto-SAM takes precedence. STRATA_SHELF_PERIODIC=1 may extend a
+// strong, entirely committed plain match by repeating its observed period.
+//
 // Two opt-in extensions (lane Q4-C1, 0.2.27; both off unless asked for, so the default proposals are unchanged):
 //   set_consensus(N)  structured output: with two or more earlier occurrences of the suffix only the continuation they
 //                     AGREE on is proposed (the keys, braces and separators of a repeated record, not its values); a single
@@ -45,11 +50,13 @@ public:
     // draft source. A positive auto_sam_min selects a bounded 2-way index of
     // 4-token contexts. Both indexes share the exact same verifier-facing API.
     explicit SuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19,
-                           int auto_sam_min = 0);
+                           int auto_sam_min = 0, bool shelf_index = false);
     static int auto_sam_min_from_env();
+    static bool shelf_index_from_env() noexcept;
     /// Dynamic check for `STRATA_SWIFT_SAM_HYBRID` (never static-const cached, never presence-only).
     static bool swift_sam_hybrid_from_env() noexcept;
-    size_t index_bytes() const { return table_.capacity() * sizeof(Slot) + auto_sam_.capacity() * sizeof(AutoPair); }
+    size_t index_bytes() const { return table_.capacity() * sizeof(Slot) + auto_sam_.capacity() * sizeof(AutoPair) +
+            (shelf2_.capacity() + shelf4_.capacity()) * sizeof(ShelfBucket); }
 
     void reset();
     /// Begin a new request from validated token IDs. Reuse the index only when the
@@ -99,10 +106,15 @@ private:
     struct AutoPair {
         uint32_t pos[2] = {};   // most recent completed ends, 0 = unused (first possible end is 3)
     };
-    const Slot* candidates(int32_t a, int32_t b, int32_t c, int32_t d, Slot& scratch);
+    struct ShelfBucket {
+        uint32_t pos[WAYS] = {};   // positions < 2 are never stored
+    };
+    static constexpr size_t kShelfBuckets = 1u << 14;
+    struct CandidateView { const uint32_t* pos; int count; };
+    CandidateView candidates(int32_t a, int32_t b, int32_t c, int32_t d, uint32_t* pos);
     Slot* find_slot(uint64_t key, bool insert);
     uint64_t key_at(size_t end) const;
-    int propose_lookup(int max_k, int32_t* out);
+    int propose_lookup(int max_k, int32_t* out, bool& repeated);
     void sync_shadow_sam();
 
     int min_match_, max_match_;
@@ -111,6 +123,10 @@ private:
     std::vector<int32_t> hist_;
     std::vector<Slot> table_;
     std::vector<AutoPair> auto_sam_;
+    std::vector<ShelfBucket> shelf2_, shelf4_;
+    bool periodic_ = false;
+    bool shelf_probe_ = false;
+    bool shelf_repeat_noted_ = false;
     size_t mask_ = 0;
     int last_match_ = 0;
     int last_source_ = 0;

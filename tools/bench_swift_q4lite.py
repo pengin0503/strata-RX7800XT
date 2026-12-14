@@ -57,6 +57,9 @@ ARMS = {
                     {"GDN_SPLIT": "0", "GDN_COMMIT_SPLIT": "1", "COMMIT_BATCH": "1", "GDN_FUSE_HISTORY": "0"}),
     "gdn-history": ("GDN_FUSE_HISTORY", "0", "1",
                     {"GDN_SPLIT": "0", "GDN_COMMIT_SPLIT": "1", "COMMIT_BATCH": "1", "GDN_ROLLING_COMMIT": "1"}),
+    "shelf-qsa-dense": ("SHELF_QSA_DENSE", "0", "1", {"SHELF_QSA_PROBE": "1"}),
+    "shelf-ngram": ("SHELF_NGRAM", "0", "1", {"SHELF_NGRAM_PROBE": "1"}),
+    "shelf-periodic": ("SHELF_PERIODIC", "0", "1", {"SHELF_NGRAM_PROBE": "1"}),
     "qsa-prefix": ("QSA_PREFIX", "0", "1", {}),
     "guard": ("VERIFY_FUSED_GUARD", "0", "1", {"ARGMAX_ROWS": "1", "NAN_GUARD": "1"}),
     "commit-batch": ("COMMIT_BATCH", "0", "1", {"GDN_SPLIT": "0", "GDN_COMMIT_SPLIT": "1"}),
@@ -407,6 +410,29 @@ def _cold_bytes_per_layer(prompt_tokens):
     # 2 x 256 K and V pools save half their INT8 code bytes.
     pages = max(0, (prompt_tokens - 1 - 8192) // 4 - 16 // 4)
     return pages * 2048
+
+
+def shelf_qsa_evidence(text, side):
+    matches = re.findall(r"^prefill Shelf QSA dense: batches=(\d+) rows=(\d+)$", text, re.M)
+    require(matches, "missing Shelf QSA prefill dispatch evidence")
+    batches, rows = 0, 0
+    for raw_b, raw_r in matches:
+        b, r = int(raw_b), int(raw_r)
+        require(0 <= b <= r and bool(b) == bool(r), "inconsistent Shelf QSA dense batch count")
+        batches += b
+        rows += r
+    require(bool(batches) == (side == "B"), "wrong Shelf QSA dense path or no eligible scorer batch")
+    return {"batches": batches, "rows": rows}
+
+
+def shelf_ngram_evidence(text, side, arm):
+    expected = (str(int(side == "B" and arm == "shelf-ngram")),
+                str(int(side == "B" and arm == "shelf-periodic")))
+    configured = re.findall(r"^strata Shelf ngram: index=([01]) periodic=([01])$", text, re.M)
+    require(configured and all(pair == expected for pair in configured), "wrong Shelf n-gram configuration")
+    repeated = bool(re.search(r"^strata Shelf ngram: periodic proposal produced$", text, re.M))
+    require(not repeated or expected[1] == "1", "periodic proposal on disabled Shelf arm")
+    return {"index": expected[0] == "1", "periodic": expected[1] == "1", "periodic_proposed": repeated}
 
 
 def kv_evidence(text, arm, side, resident, context, prompt_tokens):
@@ -852,6 +878,10 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
             require(0 < swaps <= tail <= misses and remaining == misses - swaps,
                     "zero or inconsistent Swift decode swaps")
             metrics["resident_router"] = dict(tail_nonres=tail, swaps=swaps, before=misses, after=remaining)
+        if a.arm == "shelf-qsa-dense":
+            metrics["shelf_qsa_dense"] = shelf_qsa_evidence(diagnostic, side)
+        if a.arm in {"shelf-ngram", "shelf-periodic"}:
+            metrics["shelf_ngram"] = shelf_ngram_evidence(diagnostic, side, a.arm)
         if a.arm in STREAMED_KV_ARMS:
             metrics["kv"] = kv_evidence(diagnostic, a.arm, side, a.kv_resident, a.max_context, len(prompt))
         if trace:
@@ -906,7 +936,7 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
         require(ids == reference, "quality pair output mismatch")
         rows.append(committed(dump, len(prompt) - 1, n, vocab, q_metrics["speculation"]))
     report["quality_runs"] = quality_runs
-    exact = a.arm in {"lt-warm", "ple-q8-transfer", "ple-q8-image"}
+    exact = a.arm in {"lt-warm", "ple-q8-transfer", "ple-q8-image", "shelf-qsa-dense"}
     report["quality_kl"] = [quality_kl(x, y, exact) for x, y in zip(*rows, strict=True)]
     if dump_dir is not None:
         # Reclaim suite tmpfs pages before the measured runs.
@@ -949,6 +979,9 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
                 values = [r["decode_bins"][index]["tok_s"] for r in report["runs"] if r["side"] == side]
                 report["summary"][side][key] = {
                     "median": statistics.median(values), "min": min(values), "max": max(values)}
+    if a.arm == "shelf-periodic":
+        report["gates"]["periodic_exercised"] = {"pass": any(
+            r["shelf_ngram"]["periodic_proposed"] for r in report["runs"] if r["side"] == "B")}
     report["status"] = "measured; not a promotion gate"
     save()
     return report, expected

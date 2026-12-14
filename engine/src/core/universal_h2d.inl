@@ -21,6 +21,11 @@ inline bool universal_h2d_growth_enabled() {
     return v && std::strcmp(v, "1") == 0;
 }
 
+inline bool universal_h2d_pack_enabled() {
+    const char* v = std::getenv("STRATA_UNIVERSAL_H2D_PACK");
+    return v && std::strcmp(v, "1") == 0;
+}
+
 inline size_t align_up_zen5_cl(size_t bytes) {
     if (bytes == 0) return kZen5CacheLineBytes;
     const size_t rem = bytes % kZen5CacheLineBytes;
@@ -210,6 +215,8 @@ struct UniversalDoubleBufH2D {
             direct = direct && is_pinned_host_ptr(parts[i].p);
         }
         direct = direct && largest > 0;
+        // Only pack caller-owned pageable pieces, with no extra pinned memory.
+        const bool pack = !direct && count > 1 && universal_h2d_pack_enabled();
         if (!ensure_capacity(direct ? 0 : largest, device, err, growth)) return false;
         if (!active || legacy_published) {
             // Respect earlier legacy-stream writes (e.g. loan boundary scrub) before the batch.
@@ -249,7 +256,22 @@ struct UniversalDoubleBufH2D {
                     if (e != cudaSuccess) return fail("slot reuse", e, err);
                 }
                 std::memcpy(slot, part.p + off, step);
-                e = cudaMemcpyAsync(dst + part.at + off, slot, step, cudaMemcpyHostToDevice, copy_stream);
+                size_t queued = step;
+                // Consume only whole, immediately adjacent subsequent pieces.
+                // Gaps, overlaps, out-of-order writes and capacity boundaries
+                // preserve the original ordered DMA sequence. The caller has
+                // already checked destination offsets and lengths against cap.
+                if (pack && step == part.n - off) {
+                    while (i + 1 < count && queued < buf_cap) {
+                        const auto& next = parts[i + 1];
+                        if (!next.n) { ++i; continue; }
+                        if (next.at != part.at + off + queued || next.n > buf_cap - queued) break;
+                        std::memcpy(slot + queued, next.p, (size_t) next.n);
+                        queued += (size_t) next.n;
+                        ++i;
+                    }
+                }
+                e = cudaMemcpyAsync(dst + part.at + off, slot, queued, cudaMemcpyHostToDevice, copy_stream);
                 if (e != cudaSuccess) return fail("copy", e, err);
                 active = true; // even a failed event recording now requires a drain
                 e = cudaEventRecord(buf_ready[b], copy_stream);

@@ -1,5 +1,5 @@
 // Exercise the production staging ring with deferred DMA, including failed submissions.
-// No SDK, GPU, model, filesystem access or changes to the process environment.
+// No SDK, GPU, model or filesystem access; the pack test restores its environment.
 #include "strata/core/expert_cache.hpp"
 #include <algorithm>
 #include <atomic>
@@ -295,6 +295,57 @@ void published_handoff_cases() {
     CHECK(forward_waits == failed_forwards + 1);
     std::puts("published H2D handoff: 2 redundant runtime calls removed; mixed/retry publication preserved");
 }
+#ifdef __linux__
+void adjacent_pack_cases() {
+    const char* prior = std::getenv("STRATA_UNIVERSAL_H2D_PACK");
+    const bool had_prior = prior != nullptr;
+    const std::string old = prior ? prior : "";
+    auto run = [](bool pack) {
+        CHECK(setenv("STRATA_UNIVERSAL_H2D_PACK", pack ? "1" : "0", 1) == 0);
+        UniversalDoubleBufH2D ring;
+        bool staged = false;
+        std::string err;
+        CHECK(ring.ensure_capacity(256, current, err));
+        const int alloc_before = allocations;
+        std::vector<uint8_t> src(512), dst(1024, 0xee), expected = dst;
+        for (size_t i = 0; i < src.size(); ++i) src[i] = uint8_t(i * 37 + 11);
+        // Adjacent destination pieces with distinct source offsets; a zero
+        // piece, a gap, an overlap, a capacity boundary and an out-of-order write.
+        const BlobPart parts[] = {{src.data(), 32, 0}, {nullptr, 0, 32},
+            {src.data()+40, 48, 32}, {src.data()+100, 16, 80},
+            {src.data()+120, 32, 128}, {src.data()+160, 16, 144},
+            {src.data()+180, 16, 160}, {src.data()+200, 200, 176},
+            {src.data()+400, 64, 376}, {src.data()+480, 8, 16}};
+        constexpr int n = sizeof(parts) / sizeof(parts[0]);
+        for (const auto& part : parts) if (part.n)
+            std::memcpy(expected.data()+part.at, part.p, part.n);
+        std::memset(expected.data()+440, 0, 512);
+        const int before = submitted;
+        CHECK(ring.try_submit(dst.data(), parts, n, 440, dst.size(), staged, err, true) && staged);
+        const int commands = submitted - before;
+        CHECK(allocations == alloc_before);
+        // Caller-owned pageable memory is safe to overwrite immediately.
+        const auto original = src;
+        std::fill(src.begin(), src.end(), 0xff);
+        CHECK(ring.sync_and_handoff(err) && dst == expected);
+        std::copy(original.begin(), original.end(), src.begin());
+        std::fill(dst.begin(), dst.end(), 0xee);
+        // A failed later DMA must drain the earlier batch, then allow retry.
+        fail_copy = submitted + 1;
+        CHECK(!ring.try_submit(dst.data(), parts, n, 440, dst.size(), staged, err, true));
+        CHECK(dma.empty() && !ring.poisoned());
+        fail_copy = -1;
+        CHECK(ring.try_submit(dst.data(), parts, n, 440, dst.size(), staged, err, true) && staged);
+        CHECK(ring.sync_and_handoff(err) && dst == expected);
+        return commands;
+    };
+    const int exact = run(false), packed = run(true);
+    if (had_prior) CHECK(setenv("STRATA_UNIVERSAL_H2D_PACK", old.c_str(), 1) == 0);
+    else CHECK(unsetenv("STRATA_UNIVERSAL_H2D_PACK") == 0);
+    CHECK(exact == 10 && packed == 6); // nine/five copies, plus one tail clear
+    std::printf("pageable H2D packing: %d -> %d DMA/tail commands; exact bytes and recovery passed\n", exact, packed);
+}
+#endif
 void growth_cases() {
     auto variable_sizes = [](H2DStagingGrowth grow) {
         UniversalDoubleBufH2D ring;
@@ -336,6 +387,10 @@ int main() {
     CHECK(current == 1 && !pinned && dma.empty());
     published_handoff_cases();
     CHECK(current == 1 && !pinned && dma.empty());
+#ifdef __linux__
+    adjacent_pack_cases();
+    CHECK(current == 1 && !pinned && dma.empty());
+#endif
     growth_cases();
     std::puts("universal H2D: mixed parts, reuse, split devices, failures and 52 MiB cap passed");
 }

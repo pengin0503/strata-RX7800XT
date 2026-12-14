@@ -49,4 +49,18 @@ bool stream_ple_gather(Reader& reader, const uint32_t* rows, size_t n, size_t rb
     }
 }
 
+// Decode disjoint contiguous row ranges with the existing persistent team.
+// At least 256 rows per participating worker; partition by the actual team
+// size, without multiplying n by the worker index (overflow-safe).
+template<class Pool, class Decode>
+void parallel_ple_decode(Pool& pool, size_t n, Decode&& decode) {
+    const unsigned threads = static_cast<unsigned>(std::min<size_t>(pool.size(), n / 256));
+    if (threads <= 1) { decode(0, n); return; }
+    const size_t q = n / threads, rem = n % threads;
+    pool.run(threads, [&](unsigned tid) {
+        const size_t lo = q * tid + std::min<size_t>(tid, rem);
+        decode(lo, lo + q + (tid < rem));
+    });
+}
+
 }  // namespace strata::ngram

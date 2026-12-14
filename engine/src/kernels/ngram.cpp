@@ -927,20 +927,38 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             err = "PleTable::gather_batch: raw buffer size overflow";
             return false;
         }
+        // Both Direct gather arms share the same dequantization loop.
+        // Diagnostic check_row mutates check_reports, so never run it in parallel.
+        const bool do_check = Impl::check_on();
+        const char* parallel = std::getenv("STRATA_PLE_DIRECT_PARALLEL_DECODE");
+        const bool use_parallel = parallel && std::strcmp(parallel, "1") == 0 &&
+                                  !do_check && impl_->dequant != Impl::decode_cp2;
+        auto decode_raw_rows = [&](size_t at, size_t count, const uint8_t* raw) {
+            auto range = [&](size_t lo, size_t hi) {
+                for (size_t i = lo; i < hi; ++i) {
+                    if (i + 2 < hi) prefetch_row_l1(raw + (i + 2) * impl_->rb);
+                    float* dst = out + (at + i) * PLE_HEAD_DIM;
+                    const uint8_t* src = raw + i * impl_->rb;
+                    impl_->decode(src, dst);
+                    if (do_check) impl_->check_row("gather_batch", rows[at + i], src, dst);
+                }
+            };
+            if (use_parallel && count >= 2048)
+                strata::ngram::parallel_ple_decode(ple_gather_pool(), count, range);
+            else
+                range(0, count);
+        };
         // Experiment: bounded double-buffered Direct I/O. Leave diagnostic,
         // CP2/RAM, short and oversized-reader-limit requests on the old path.
         constexpr size_t kStreamRows = 4096;
         const char* streamed = std::getenv("STRATA_PLE_STREAM_GATHER");
         if (streamed && std::strcmp(streamed, "1") == 0 && n > kStreamRows &&
-            n <= UINT32_MAX && !Impl::check_on() && !impl_->reader.has_ram_table() &&
+            n <= UINT32_MAX && !do_check && !impl_->reader.has_ram_table() &&
             impl_->dequant != Impl::decode_cp2) {
             const bool ok = strata::ngram::stream_ple_gather(
                 impl_->reader, rows, n, impl_->rb, kStreamRows,
                 [&](size_t at, size_t count, const uint8_t* raw) {
-                    for (size_t i = 0; i < count; ++i) {
-                        if (i + 2 < count) prefetch_row_l1(raw + (i + 2) * impl_->rb);
-                        impl_->decode(raw + i * impl_->rb, out + (at + i) * PLE_HEAD_DIM);
-                    }
+                    decode_raw_rows(at, count, raw);
                     strata::core::progress_beat();
                 }, err);
             if (ok) impl_->bytes_read += (uint64_t) n * impl_->rb;
@@ -956,12 +974,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         }
         const auto ticket = impl_->reader.issue(rows, n, raw);
         if (!impl_->reader.collect(ticket, err)) return false;
-        const bool do_check = Impl::check_on();
-        for (size_t i = 0; i < n; ++i) {
-            if (i + 2 < n) prefetch_row_l1(raw + (i + 2) * impl_->rb);
-            impl_->decode(raw + i * impl_->rb, out + i * PLE_HEAD_DIM);
-            if (do_check) impl_->check_row("gather_batch", rows[i], raw + i * impl_->rb, out + i * PLE_HEAD_DIM);
-        }
+        decode_raw_rows(0, n, raw);
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }

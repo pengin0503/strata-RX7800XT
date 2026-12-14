@@ -102,6 +102,8 @@ Detailed Linux setup guides: [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_
 
 ## 4. Next Action Queue — Swift + PLE Q8_0
 
+The [2026-12-14 Swift review follow-up](research/STRATA_SWIFT_POST_REVIEW_FIXES_2026_12_14.md) records the host-verified fixes and the remaining hardware run order. First compare the unchanged Q8_0 Direct default against the prior binary, then isolate streamed KV and PLE cases. Do not reuse historical throughput as a result for this revision.
+
 1. **Reachable Swift paths, first**: A/B the existing GDN commit, verify/sampler guard, mapped commit/PLE wait and stream overlap options individually. Run the native GGUF executable, not `strata-mix`; reject an arm that produces a flag banner but does not take the expected kernel on the Swift workload.
 2. **Swift-only ports**: Prioritize exact dense projection fusion and draft head execution, then measure suffix-assisted speculation separately. Verify target logits/accepted tokens and measure accepted tokens per second, not just launch or acceptance counts. Keep experiments off by default.
 3. **Quality-sensitive and long-context paths**: Gate adaptive routing and cold KV changes separately against baseline hashes, 32K Needle, memory pressure, and longer contexts before considering adoption. Existing single-format host/GPU paging alone does not prove mixed-format cold KV.

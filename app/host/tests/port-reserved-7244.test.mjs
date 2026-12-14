@@ -12,6 +12,8 @@ test('the host reads the reserved notice and keeps the older ones as they were',
   assert.deepEqual(parsePortNotice('busy:47831:51234'), { wanted: 47831, used: 51234 });
   assert.deepEqual(parsePortNotice('busy:8080:51234:terminal'), { wanted: 8080, used: 51234, terminal: true });
   assert.equal(parsePortNotice('reserved:47831:30159:terminal'), null, 'a Terminal model server is never "reserved"');
+  assert.equal(parsePortNotice('busy:8080:51234:other'), null);
+  assert.equal(parsePortNotice('busy:8080:51234:terminal:x'), null);
   assert.equal(parsePortNotice('reserved:x:1'), null);
   assert.equal(parsePortNotice('reserved:47831'), null);
   assert.equal(parsePortNotice('taken:47831:30159'), null);

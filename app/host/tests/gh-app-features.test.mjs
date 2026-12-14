@@ -98,7 +98,6 @@ test('shell prefs: defaults, a valid port, automatic, a refused port, the tray, 
 });
 
 test('the busy-port notice and the shell notifier come only from the shell', async () => {
-  assert.deepEqual(parsePortNotice('busy:47831:51234'), { wanted: 47831, used: 51234 });
   assert.equal(parsePortNotice('busy:x:1'), null);
   assert.equal(parsePortNotice(undefined), null);
   assert.equal(createShellNotifier({ env: {} }), null, 'a browser or a source checkout has no shell');
@@ -144,23 +143,9 @@ test('approval notifications: shell first, the page second, nothing when off or 
   assert.equal(A.approvalNotice('').body, 'The assistant wants to use a tool. Open Strata to approve or deny.');
 });
 
-test('every new string exists in all eight languages with the same slots, and does not collide with another catalog', async () => {
+test('the approval and port strings resolve through the runtime translator in ten languages', async () => {
   const languages = ['en', 'zh', 'ja', 'de', 'fr', 'es', 'ru', 'pt', 'ko', 'he'];
-  const read = async name => JSON.parse(readFileSync(new URL(`../src/locales/${name}.json`, import.meta.url), 'utf8'));
-  const withFrench = languages;
-  const gh = Object.fromEntries(await Promise.all(withFrench.map(async l => [l, await read(`gh-${l}`)])));
-  const slots = text => [...text.matchAll(/\{\d+\}/g)].map(m => m[0]).sort();
-  const others = new Set();
-  for (const name of ['en', 'tune-en', 'tools-en', 'fix-en']) for (const v of Object.values(await read(name))) others.add(v);
-  for (const l of withFrench) {
-    assert.deepEqual(Object.keys(gh[l]), Object.keys(gh.en), l);
-    for (const [id, source] of Object.entries(gh.en)) {
-      assert.ok(gh[l][id].trim(), `${l}:${id} is empty`);
-      assert.deepEqual(slots(gh[l][id]), slots(source), `${l}:${id}`);
-      if (l !== 'en') assert.notEqual(gh[l][id], source, `${l}:${id} is still English`);
-    }
-  }
-  for (const [id, text] of Object.entries(gh.en)) assert.ok(!others.has(text), `already in another catalog: ${id} ${text}`);
+  const gh = Object.fromEntries(languages.map(lang => [lang, JSON.parse(readFileSync(new URL(`../src/locales/gh-${lang}.json`, import.meta.url), 'utf8'))]));
   const busyId = Object.keys(gh.en).find(id => gh.en[id].startsWith('Port {0} is used by another program'));
   for (const l of languages) {
     A.setTranslationLanguage(l);

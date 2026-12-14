@@ -117,34 +117,6 @@ test('a load fetches the drafter first, never stops for it, and says what ran', 
   assert.match(source, /drafting:cfg\.drafting\?\?'auto'/, 'the installed model reports its saved choice');
 });
 
-test('every sentence of the Drafting choice is in the catalog in all nine languages, with the same slots', () => {
-  const langs = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
-  const catalogs = Object.fromEntries(langs.map(l => [l, { ...JSON.parse(read(`../src/locales/${l}.json`)), ...JSON.parse(read(`../src/locales/df2-${l}.json`)) }]));
-  const idOf = text => Object.entries(catalogs.en).find(([, v]) => v === text)?.[0];
-  const sentences = ['Drafting', 'Auto (recommended)', 'MTP', 'DFlash2',
-    "Drafting: MTP (DFlash2 didn't fit)", "Drafting: MTP (DFlash2 isn't available in this mode)", 'Drafting: none in parallel slots (one token per request and step); a single request still drafts', 'Drafting: MTP (DFlash2 is for Qwen3.8-Flash-Next only)',
-    "Drafting: MTP (the DFlash2 drafter isn't downloaded yet)",
-    'Choosing DFlash2 downloads its drafter: about {0} GB, once.', 'Choosing MTP downloads its drafter: about {0} GB, once.', 'Drafting: off (no drafter is downloaded yet)', "Drafting: DFlash2 (the MTP drafter isn't downloaded yet)",
-    'The DFlash2 drafter could not be downloaded, so the model starts without a drafter. Loading the model…', 'Downloading the MTP drafter…', 'The MTP drafter could not be downloaded.',
-    'Downloading the DFlash2 drafter…', 'Packing the DFlash2 drafter for the engine…', 'The DFlash2 drafter is ready.',
-    'The DFlash2 drafter could not be downloaded. The model starts with the draft layer instead. Loading the model…', 'Loading the model…',
-    // the DFlash2 option (df2-<lang>.json): the paragraph under the dropdown, the lines about the card, the two new notes
-    "Drafting: MTP (DFlash2 isn't available on this graphics card)", "There is no internet connection, so the DFlash2 drafter can't be downloaded now.",
-    'On graphics cards like yours, DFlash2 was faster than MTP on some kinds of text and slower on others in our tests.',
-    'On graphics cards like yours, DFlash2 was slower than MTP in our tests.', 'DFlash2 has not been tested on your graphics card yet.', 'On your Mac, DFlash2 was faster than MTP on this model in our tests.', 'DFlash2 is off by default on this graphics card for now; choose it in Drafting to use it.', 'SSD: not needed'];
-  const slots = t => (t.match(/\{\d+\}/g) ?? []).sort().join();
-  for (const text of sentences) {
-    const id = idOf(text);
-    assert.ok(id, `"${text.slice(0, 60)}" is in the English catalog`);
-    for (const l of langs) {
-      const t = catalogs[l][id];
-      assert.ok(typeof t === 'string' && t.trim(), `${id} in ${l}`);
-      assert.equal(slots(t), slots(text), `${id} in ${l} has the same slots`);
-      if (l !== 'en' && text.length > 25) assert.notEqual(t, text, `${id} is translated in ${l}`);
-    }
-  }
-});
-
 test('the Drafting dropdown exists only where there is something to choose: Qwen3.8-Flash-Next (qwen, gyro, unsloth) on a computer whose engine can run DFlash2', async () => {
   const { transform } = await import('esbuild');
   const code = (await transform(read('../src/lib/drafting.ts'), { loader: 'ts', format: 'esm' })).code;

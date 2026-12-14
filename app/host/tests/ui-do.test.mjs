@@ -22,23 +22,6 @@ const withI18n = async entry => {
 
 const languages = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
 
-test('the ui catalogs have the same keys and placeholders in all nine languages, none still English, none in another catalog', () => {
-  const en = locale('ui-en');
-  const slots = text => [...text.matchAll(/\{\d+\}/g)].map(m => m[0]).sort();
-  const others = new Set();
-  for (const name of ['en', 'tune-en', 'tools-en', 'fix-en', 'gh-en']) for (const v of Object.values(locale(name))) others.add(v);
-  for (const l of languages) {
-    const catalog = locale(`ui-${l}`);
-    assert.deepEqual(Object.keys(catalog), Object.keys(en), l);
-    for (const [id, source] of Object.entries(en)) {
-      assert.ok(catalog[id].trim(), `${l}:${id} is empty`);
-      assert.deepEqual(slots(catalog[id]), slots(source), `${l}:${id}`);
-      if (l !== 'en') assert.notEqual(catalog[id], source, `${l}:${id} is still English`);
-    }
-  }
-  for (const [id, text] of Object.entries(en)) assert.ok(!others.has(text), `already in another catalog: ${id} ${text}`);
-});
-
 test('GUI issue strings resolve through the real translator in every non-English locale', async () => {
   const { tr, setTranslationLanguage, TUNE_BLOCK_TEXT } = await withI18n('native-tune.ts');
   const byIssue = [

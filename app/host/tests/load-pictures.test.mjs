@@ -394,30 +394,3 @@ test('the Models page sends a plain Load, not the installer, when the only gap i
   assert.match(host, /const own=args\.data_dir===undefined\?existing\?\.runDataFolder:undefined;const data=own\?\?nativeDataDirectory\(/);
   assert.match(host, /if\(data&&packaged&&!args\.data_dir&&!own\)rememberDataFolder\(/, 'a model\'s own folder is never written to the settings');
 });
-
-test('every sentence the Load of the picture files can say is in the catalog in all nine languages', async () => {
-  const langs = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
-  const catalogs = Object.fromEntries(langs.map(l => [l, JSON.parse(read(`../src/locales/pic-${l}.json`))]));
-  const english = Object.values(catalogs.en);
-  const host = read('../server/native-control.mjs');
-  const words = host.slice(host.indexOf('const PICTURES_WORDS={'), host.indexOf('const PLAIN_PICTURE_CODES'));
-  const hostSentences = [...words.matchAll(/:'([^']+)'/g)].map(m => m[1]);
-  assert.equal(hostSentences.length, 7, 'download, check, loading, offline, disk, failed, gone');
-  // the sentences Control's pictures module gives the page's button (strata_control/pictures.py WORDS, with the "Try again" the module adds)
-  const python = ["There is no internet connection, so the picture files can't be downloaded now.", 'There is not enough free disk space for the picture files (about 1 GB).',
-    'The picture files could not be downloaded. Try again; it continues where it stopped.', 'The downloaded picture files did not pass the safety check, so they were deleted. Try again.',
-    'The picture files could not be downloaded. Try again.'];
-  for (const sentence of [...hostSentences, ...python, 'Downloading the picture files', 'The picture files are ready.', 'Picture files ready', 'Load the model again to read pictures.', 'Picture reading is ready.', 'Loading the model…']) {
-    if (sentence === 'Loading the model…') continue;   // already in the Drafting catalog
-    assert.ok(english.includes(sentence), `in the catalog: ${sentence}`);
-  }
-  const source = read('../../../terminal/strata_control/pictures.py');
-  for (const sentence of python.slice(0, 2)) assert.ok(source.includes(sentence.replace(' Try again; it continues where it stopped.', '')), `the module says: ${sentence}`);
-  const slots = t => (t.match(/\{\d+\}/g) ?? []).sort().join();
-  for (const [id, text] of Object.entries(catalogs.en)) for (const l of langs) {
-    const t = catalogs[l][id];
-    assert.ok(typeof t === 'string' && t.trim(), `${id} in ${l}`);
-    assert.equal(slots(t), slots(text), `${id} slots in ${l}`);
-    if (l !== 'en' && text.length > 25) assert.notEqual(t, text, `${id} is translated in ${l}`);
-  }
-});

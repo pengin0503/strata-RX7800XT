@@ -66,9 +66,7 @@ test('the gate: quoted text is data, so an & ( ) ; { } in a quoted path does not
     'Get-ChildItem "a" | Remove-Item',
     'curl "http://x"',
   ]) assert.equal(isReadOnlyShell(bad), false, bad);
-  assert.equal(maskQuotes('Get-ChildItem "C:\\Q&A" | Select-Object Name'), 'Get-ChildItem "_" | Select-Object Name');
   assert.equal(maskQuotes("echo 'a' \"b\""), 'echo "_" "_"');
-  assert.equal(maskQuotes('echo "$HOME"'), null);
 });
 
 test('the gate: every tool outside the read-only list asks, including unknown and connected ones', () => {

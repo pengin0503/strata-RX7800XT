@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { FIT_TEXT } from '../server/agent/context-fit.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const APP = join(here, '..', 'src', 'locales');
@@ -66,14 +67,41 @@ test('every catalog family has every language with exactly the keys of its Engli
   const fams = families;
   assert.ok(fams.size >= 10, `catalog families found (${fams.size})`);
   const wrong = [];
+  // These three families previously repeated the same stricter structural guard in feature-specific files.
+  const neighbours = {
+    gh: ['main', 'tune', 'tools', 'fix'],
+    ui: ['main', 'tune', 'tools', 'fix', 'gh'],
+    engine: ['main', 'tune', 'tools', 'fix', 'gh', 'ui'],
+  };
+  const numbered = text => [...text.matchAll(/\{\d+\}/g)].map(m => m[0]).sort().join(' ');
+  for (const family of Object.keys(neighbours)) assert.ok(fams.has(`app:${family}`), `the ${family} catalogs exist`);
   for (const [fam, cats] of fams) {
     assert.ok(cats.en, `${fam} has an English catalog`);
     const en = Object.keys(cats.en);
-    for (const lang of LANGS) {
+    const strict = Object.hasOwn(neighbours, fam.slice(4)) ? neighbours[fam.slice(4)] : null;
+    if (!strict) {
+      for (const lang of LANGS) {
+        if (!cats[lang]) { wrong.push(`${fam} ${lang}: no catalog`); continue; }
+        const have = new Set(Object.keys(cats[lang]));
+        for (const k of en) if (!have.has(k)) wrong.push(`${fam} ${lang}: missing ${k}`);
+        for (const k of have) if (!(k in cats.en)) wrong.push(`${fam} ${lang}: ${k} is not in English`);
+      }
+      continue;
+    }
+    const texts = new Set(strict.flatMap(name => Object.values(fams.get(`app:${name}`).en)));
+    for (const [id, text] of Object.entries(cats.en)) {
+      if (texts.has(text)) wrong.push(`${fam} ${id}: duplicates a neighbour catalog: ${text}`);
+    }
+    for (const lang of ['en', ...LANGS]) {
       if (!cats[lang]) { wrong.push(`${fam} ${lang}: no catalog`); continue; }
-      const have = new Set(Object.keys(cats[lang]));
-      for (const k of en) if (!have.has(k)) wrong.push(`${fam} ${lang}: missing ${k}`);
-      for (const k of have) if (!(k in cats.en)) wrong.push(`${fam} ${lang}: ${k} is not in English`);
+      const keys = Object.keys(cats[lang]);
+      if (keys.length !== en.length || keys.some((key, idx) => key !== en[idx])) wrong.push(`${fam} ${lang}: keys or order differ`);
+      for (const [id, source] of Object.entries(cats.en)) {
+        const value = cats[lang][id], label = `${fam} ${lang} ${id}`;
+        if (typeof value !== 'string' || !value.trim()) { wrong.push(`${label}: missing or empty`); continue; }
+        if (numbered(value) !== numbered(source)) wrong.push(`${label}: numeric slots differ`);
+        if (lang !== 'en' && value === source) wrong.push(`${label}: still English`);
+      }
     }
   }
   assert.deepEqual(wrong, []);
@@ -203,4 +231,72 @@ test('translations keep printf markers, placeholders and tags in each catalog', 
     }
   }
   assert.deepEqual(wrong, []);
+});
+// Feature-specific catalogs previously parsed the same files independently.
+test('context, drafting, picture and agent messages retain keys and each feature’s translation rules', () => {
+  const sourceText = path => readFileSync(new URL(path, import.meta.url), 'utf8');
+  const main = families.get('app:main'), df2 = families.get('app:df2'), pictureCatalog = families.get('app:pic');
+  const combined = Object.fromEntries(['en', ...LANGS].map(lang => [lang, { ...main[lang], ...df2[lang] }]));
+  const context = [...Object.values(FIT_TEXT), 'Attach as a file', 'Send a shortened preview', 'Summarize and continue', 'Start a new chat',
+    'The message could not be prepared. Try a shorter message.', 'The last Strata session is still closing down.', 'Wait a moment and try again. If it keeps happening, restart the computer.'];
+  const drafting = ['Drafting', 'Auto (recommended)', 'MTP', 'DFlash2',
+    "Drafting: MTP (DFlash2 didn't fit)", "Drafting: MTP (DFlash2 isn't available in this mode)", 'Drafting: none in parallel slots (one token per request and step); a single request still drafts', 'Drafting: MTP (DFlash2 is for Qwen3.8-Flash-Next only)',
+    "Drafting: MTP (the DFlash2 drafter isn't downloaded yet)",
+    'Choosing DFlash2 downloads its drafter: about {0} GB, once.', 'Choosing MTP downloads its drafter: about {0} GB, once.', 'Drafting: off (no drafter is downloaded yet)', "Drafting: DFlash2 (the MTP drafter isn't downloaded yet)",
+    'The DFlash2 drafter could not be downloaded, so the model starts without a drafter. Loading the model…', 'Downloading the MTP drafter…', 'The MTP drafter could not be downloaded.',
+    'Downloading the DFlash2 drafter…', 'Packing the DFlash2 drafter for the engine…', 'The DFlash2 drafter is ready.',
+    'The DFlash2 drafter could not be downloaded. The model starts with the draft layer instead. Loading the model…', 'Loading the model…',
+    // the DFlash2 option (df2-<lang>.json): the paragraph under the dropdown, the lines about the card, the two new notes
+    "Drafting: MTP (DFlash2 isn't available on this graphics card)", "There is no internet connection, so the DFlash2 drafter can't be downloaded now.",
+    'On graphics cards like yours, DFlash2 was faster than MTP on some kinds of text and slower on others in our tests.',
+    'On graphics cards like yours, DFlash2 was slower than MTP in our tests.', 'DFlash2 has not been tested on your graphics card yet.', 'On your Mac, DFlash2 was faster than MTP on this model in our tests.', 'DFlash2 is off by default on this graphics card for now; choose it in Drafting to use it.', 'SSD: not needed'];
+  const resume = ['Resume agents', 'Let the paused agents work again', 'Agent work resumed.', 'Could not resume agent work'];
+  const hostSentences = [
+  ['That question is no longer waiting for an answer.', '../server/agent/agent-bridge-controls.mjs', "new AgentUnavailable('That question is no longer waiting for an answer.', 'approval-gone')"],
+  ['That answer was not delivered', '../src/lib/store.ts', "pushToast('error', 'That answer was not delivered',"],
+  ['ctx.length: enter a whole context size from 1K to 1024K.', '../server/engine.mjs', "addError('ctx.length', 'enter a whole context size from 1K to 1024K.')"],
+];
+  const english = Object.values(pictureCatalog.en);
+  const host = sourceText('../server/native-control.mjs');
+  const words = host.slice(host.indexOf('const PICTURES_WORDS={'), host.indexOf('const PLAIN_PICTURE_CODES'));
+  const pictureSentences = [...words.matchAll(/:'([^']+)'/g)].map(m => m[1]);
+  assert.equal(pictureSentences.length, 7, 'download, check, loading, offline, disk, failed, gone');
+  // the sentences Control's pictures module gives the page's button (strata_control/pictures.py WORDS, with the "Try again" the module adds)
+  const python = ["There is no internet connection, so the picture files can't be downloaded now.", 'There is not enough free disk space for the picture files (about 1 GB).',
+    'The picture files could not be downloaded. Try again; it continues where it stopped.', 'The downloaded picture files did not pass the safety check, so they were deleted. Try again.',
+    'The picture files could not be downloaded. Try again.'];
+  for (const sentence of [...pictureSentences, ...python, 'Downloading the picture files', 'The picture files are ready.', 'Picture files ready', 'Load the model again to read pictures.', 'Picture reading is ready.', 'Loading the model…']) {
+    if (sentence === 'Loading the model…') continue;   // already in the Drafting catalog
+    assert.ok(english.includes(sentence), `in the catalog: ${sentence}`);
+  }
+  const source = sourceText('../../../terminal/strata_control/pictures.py');
+  for (const sentence of python.slice(0, 2)) assert.ok(source.includes(sentence.replace(' Try again; it continues where it stopped.', '')), `the module says: ${sentence}`);
+  assert.match(sourceText('../server/agent/agent-bridge.mjs'), /createBridgeControls\(\{/);
+  assert.match(sourceText('../server/engine.mjs'), /const addError = \(key, message\) => issues\.push\(\{ level: 'error', key, message: `\$\{key\}: \$\{message\}` \}\);/, 'the settings error is "<key>: <message>"');
+  for (const [text, file, use] of hostSentences) {
+    assert.ok(sourceText(file).includes(use), `${file} still says it: ${use}`);
+  }
+  const checks = [
+    ['context', main, context, 'long'],
+    ['drafting', combined, drafting, 'long'],
+    ['pictures', pictureCatalog, Object.entries(pictureCatalog.en), 'long'],
+    ['agent resume', main, resume, 'all'],
+    ['host messages', main, hostSentences.map(([text]) => text), 'all'],
+  ];
+  const numbers = value => (value.match(/\{\d+\}/g) ?? []).sort().join();
+  const errors = [];
+  for (const [feature, catalogs, texts, policy] of checks) {
+    const entries = Object.entries(catalogs.en);
+    for (const row of texts) {
+      const [id, text] = Array.isArray(row) ? row : [entries.find(([, value]) => value === row)?.[0], row];
+      if (!id) { errors.push(`${feature}: missing English key: ${text}`); continue; }
+      for (const lang of ['en', ...LANGS]) {
+        const value = catalogs[lang]?.[id], label = `${feature} / ${lang} / ${id}`;
+        if (typeof value !== 'string' || !value.trim()) { errors.push(`${label}: missing or empty`); continue; }
+        if (policy === 'long' && numbers(value) !== numbers(text)) errors.push(`${label}: numeric slots differ`);
+        if (lang !== 'en' && value === text && (policy === 'all' || text.length > 25)) errors.push(`${label}: still English`);
+      }
+    }
+  }
+  assert.deepEqual(errors, []);
 });

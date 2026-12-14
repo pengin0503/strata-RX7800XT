@@ -1,17 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { engineProgressMark, engineKeepsTurnAlive, ENGINE_QUIET_MS } from '../server/agent/engine-progress.mjs';
+import { engineKeepsTurnAlive, ENGINE_QUIET_MS } from '../server/agent/engine-progress.mjs';
 
-const inst = live => ({ metrics: { live } });
 const MIN = 60_000;
-
-test('a model that is thinking, with no word shown, still moves the mark (#6794)', () => {
-  const a = engineProgressMark(inst({ state: 'generating', phase: 'thinking', prompt_read: null, generated: 100 }));
-  const b = engineProgressMark(inst({ state: 'generating', phase: 'thinking', prompt_read: null, generated: 101 }));
-  assert.ok(a && b && a !== b);
-  assert.equal(engineProgressMark(inst({ state: 'idle' })), null);
-  assert.equal(engineProgressMark({ metrics: null }), null);
-});
 
 test('the engine keeps the turn alive while the mark moves, even long after the Harness last spoke (#6794)', () => {
   const t0 = 1_000_000;

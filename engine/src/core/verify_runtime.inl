@@ -75,9 +75,20 @@ void Verifier::raise_flag(uint32_t* flag, uint32_t value) { strata::core::flag_r
 // Flag B for layer `want - 1`, behind every copy queued on the copy stream (PR #5096, @AlanJager).  The counter only
 // rises and the graph waits for "flag B >= layer + 1", so raising it on the spot for a layer with nothing to copy
 // releases an earlier layer (or the other token group of a split window) whose uploads are still in flight.
-void Verifier::raise_flag_b_ordered(uint32_t want) {
+void Verifier::raise_flag_b_ordered(uint32_t want, bool new_upload) {
     FlagSet& fs = flag_sets_[(want - 1) % (sizeof flag_sets_ / sizeof flag_sets_[0])];
-    const cudaError_t e = strata::core::raise_flag_b_ordered(copy_used_, copy_, &fs, h_flagB_, want);
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+    // Process lifetime setting: never mix tracked and untracked submissions.
+    static const bool fast = [] {
+        const char* v = std::getenv("STRATA_FLAG_B_COMPLETION");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    auto* completion = fast ? &flag_completion_ : nullptr;
+#else
+    auto* completion = static_cast<strata::core::FlagCompletion*>(nullptr);
+#endif
+    const cudaError_t e = strata::core::raise_flag_b_ordered(copy_used_, copy_, &fs, h_flagB_, want,
+                                                             completion, new_upload);
     if (e != cudaSuccess) {
         // The flag was not raised: the consumers must not be released to staging that is still being written.
         std::fprintf(stderr, "strata DMA: ordered flag B completion failed: %s\n", cudaGetErrorString(e));
@@ -105,7 +116,7 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
         v->release_gpu_waits(5000);
         std::abort();
     }
-    v->raise_flag_b_ordered(want);   // copy_used_ is set: the host function runs after this group's uploads
+    v->raise_flag_b_ordered(want, true);   // copy_used_ is set: the host function runs after this group's uploads
 }
 
 void Verifier::publish_plan(void* ctx) {

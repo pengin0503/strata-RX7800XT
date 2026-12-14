@@ -51,6 +51,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     generate_adapt_test
     generate_slot_test
     verify_replay_host_test
+    flag_order_host_test
     batch_graph_key_test
     native_core_review_test
     memory_plan_test
@@ -88,6 +89,9 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
       elseif(_strata_hf_test STREQUAL "verify_replay_host_test")
         target_include_directories(verify_replay_host_test BEFORE PRIVATE
           "${_strata_hf_repo_root}/engine/tests/core/verify_host_mock")
+      elseif(_strata_hf_test STREQUAL "flag_order_host_test")
+        target_include_directories(flag_order_host_test BEFORE PRIVATE
+          "${_strata_hf_repo_root}/engine/tests/flag_order_mock")
       elseif(_strata_hf_test STREQUAL "layer_lookup_test")
         target_sources(layer_lookup_test PRIVATE "${_strata_hf_repo_root}/engine/src/core/layout.cpp")
       endif()

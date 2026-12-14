@@ -8,7 +8,7 @@ AGENTS.md is authoritative. This protocol applies to any coding agent, not just 
 2. Identify the limiting resource and estimate the attainable end-to-end improvement. Consider eliminating work, changing data layout, fusion, scheduling, quantization and CPU/GPU partitioning before micro-tuning.
 3. Implement a reversible candidate on an isolated branch. Preserve the baseline executable and historical evidence. Revisit historical failures only with a concrete changed mechanism.
 4. Compare same-host baseline and candidate, alternating order where practical. Separate cold start and warm runs; record at least three repetitions when feasible, median and range. Measure accepted decode tokens/s, prefill tokens/s, latency, peak RAM/VRAM, intentional SSD I/O and unintended spill. Include representative Japanese and code prompts, long context and sustained execution as relevant.
-5. Apply KLD <= 0.006, Needle at least 3/3, stability and zero unintended spill gates. Missing evidence is not a pass. A faster kernel alone is not grounds for adoption. Document tradeoffs and retain rollback.
+5. Apply KLD <= 0.006, Needle at least 3/3, stability and zero unintended spill gates. Missing evidence is not a pass. A faster kernel alone is not grounds for adoption. Resource savings (SSD reads/writes separately, CPU work, PCIe traffic, RAM/VRAM, power) are valid goals even without throughput gains; quantify the saved resource, measure latency/throughput tradeoffs, and distinguish read reduction from SSD write endurance. Document tradeoffs and retain rollback.
 6. Record the result in the existing measured ledger and update NEXT_ACTION with the next highest-value experiment. Avoid creating duplicate status documents.
 
 ## Reusable runtime acceptance

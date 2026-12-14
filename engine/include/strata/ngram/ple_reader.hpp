@@ -84,6 +84,8 @@ public:
     /// (a WD_BLACK SN7100 on Windows 11; the NVMe idle timeouts of the power plan did not change it), which in
     /// decode happens after a few rounds whose rows all came from the row cache. 0 turns it off (the reader's
     /// default; generate turns it on, see STRATA_SSD_KEEPALIVE). A keep-alive read that fails turns it off.
+    /// Linux opt-in STRATA_PLE_KEEPALIVE_DEMAND_ONLY=1 (at open) measures the window from the last request
+    /// that actually needed SSD reads, not cache-only activity. A later real miss may incur wake latency.
     void set_keepalive(double period_ms, double window_s);
 
     /// Fault injection for tests and for the plan's P2 exit check: every read completes no earlier than

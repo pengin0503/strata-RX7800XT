@@ -44,6 +44,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     ple_stream_gather_test
     ple_job_order_test
     ple_retired_pages_test
+    ple_keepalive_test
     hipblaslt_workspace_test
     mmvq_fused_plan_test
     sampler_penalty_count_test

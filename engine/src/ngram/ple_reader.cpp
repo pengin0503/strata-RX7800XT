@@ -2,6 +2,7 @@
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/ngram/ple_job_order.hpp"
 #include "strata/ngram/ple_retired_pages.hpp"
+#include "strata/ngram/ple_keepalive.hpp"
 #include "strata/ngram/ple_cp2.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/core/progress.hpp"   // #4682: a completed table read is progress for the serve watchdog
@@ -557,7 +558,8 @@ struct PleReader::Impl {
     // the keep-alive (`set_keepalive`), steady-clock microseconds; `keep_us` 0 = off
     double keep_us = 0;
     double keep_window_us = 0;
-    double last_issue_us = 0;             // the last `issue`
+    PleKeepaliveActivity keep_activity;
+    bool keep_demand_only = false;
     double last_read_us = 0;              // the last read that went out, rows or keep-alive
     uint64_t rng = 0x9E3779B97F4A7C15ull;
 
@@ -665,10 +667,9 @@ struct PleReader::Impl {
     }
 
     /// When the next keep-alive read is due, or < 0 when none is: it is off, the reader failed, or no rows
-    /// were asked for within the window (then the SSD may sleep; the next `issue` re-arms it).
+    /// were asked for within the window (or a real SSD demand in demand-only mode).
     double keepalive_due(double now) const {
-        if (keep_us <= 0 || !error.empty() || last_issue_us <= 0 || now - last_issue_us > keep_window_us) return -1;
-        return last_read_us + keep_us;
+        return keep_activity.due(now, last_read_us, keep_us, keep_window_us, !error.empty(), keep_demand_only);
     }
 
     /// One page of the table, a different one each time, so the SSD really reads (not its controller's buffer).
@@ -986,7 +987,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
         impl_->n_rows = hdr.n_vocab;
         impl_->error.clear();
         impl_->keep_us = 0;
-        impl_->last_issue_us = impl_->last_read_us = 0;
+        impl_->keep_activity.clear(); impl_->last_read_us = 0;
         impl_->stop = false;
         impl_->threaded = false;
         reset_stats();
@@ -1093,7 +1094,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
                     impl_->ram_table_bytes = static_cast<size_t>(total_bytes);
                     impl_->error.clear();
                     impl_->keep_us = 0;
-                    impl_->last_issue_us = impl_->last_read_us = 0;
+                    impl_->keep_activity.clear(); impl_->last_read_us = 0;
                     impl_->stop = false;
                     impl_->threaded = false;
                     reset_stats();
@@ -1119,6 +1120,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
 #if defined(__linux__)
     impl_->pair_pages = env_flag_eq1("STRATA_PLE_PAIR_PAGES");
     impl_->indexed_job_order = env_flag_eq1("STRATA_PLE_INDEXED_JOB_ORDER");
+    impl_->keep_demand_only = env_flag_eq1("STRATA_PLE_KEEPALIVE_DEMAND_ONLY");
     // DirectFile native AIO accepts up to 128 requests in one syscall.
     // Keep the 32-request baseline until target NVMe latency is measured.
     impl_->submit_batch_limit = env_flag_eq1("STRATA_PLE_WIDE_SUBMIT") ? 128u : 32u;
@@ -1143,7 +1145,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
 #endif
     impl_->error.clear();
     impl_->keep_us = 0;
-    impl_->last_issue_us = impl_->last_read_us = 0;
+    impl_->keep_activity.clear(); impl_->last_read_us = 0;
     impl_->rng = 0x9E3779B97F4A7C15ull ^ (uint64_t) now_us();
     if (impl_->rng == 0) impl_->rng = 1;
     reset_stats();
@@ -1217,7 +1219,8 @@ void PleReader::close() {
     m.stop = false;
     m.worker_waiting_io = false;
     m.keep_us = 0;
-    m.last_issue_us = m.last_read_us = 0;
+    m.keep_activity.clear(); m.last_read_us = 0;
+    m.keep_demand_only = false;
 }
 
 bool PleReader::is_open() const {
@@ -1238,8 +1241,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     const uint32_t id = m.next_ticket++;
     if (m.next_ticket == 0) m.next_ticket = 1;
     const double now = now_us();
-    const bool rearm = m.keep_us > 0 && (m.last_issue_us <= 0 || now - m.last_issue_us > m.keep_window_us);
-    m.last_issue_us = now;
+    const bool rearm = m.keep_activity.issue(now, m.keep_us, m.keep_window_us, m.keep_demand_only);
     m.tickets.push_back(TicketSlot{id, 0});
     // After a failed read the reader stays failed (`collect` reports `error` until the next `open`) and its worker has
     // parked (worker_loop). A ticket queued now would never be read and `collect` would wait for it for ever, so it
@@ -1464,6 +1466,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     }
     m.tickets.back().pending = n_jobs;
     const bool has_jobs = n_jobs > 0;
+    if (has_jobs) m.keep_activity.demand(now);
     const bool wake_io = has_jobs && m.worker_waiting_io;
     if (m.threaded) {
         lk.unlock();

@@ -224,18 +224,19 @@ void quantize_q8_K_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
         __m512 m2 = _mm512_setzero_ps();
         __m512 m3 = _mm512_setzero_ps();
         for (int j = 0; j < QK_K; j += 64) {
-            m0 = _mm512_max_ps(m0, _mm512_and_ps(_mm512_loadu_ps(x + j +  0), absm));
-            m1 = _mm512_max_ps(m1, _mm512_and_ps(_mm512_loadu_ps(x + j + 16), absm));
-            m2 = _mm512_max_ps(m2, _mm512_and_ps(_mm512_loadu_ps(x + j + 32), absm));
-            m3 = _mm512_max_ps(m3, _mm512_and_ps(_mm512_loadu_ps(x + j + 48), absm));
+            m0 = _mm512_max_ps(_mm512_and_ps(_mm512_loadu_ps(x + j +  0), absm), m0);
+            m1 = _mm512_max_ps(_mm512_and_ps(_mm512_loadu_ps(x + j + 16), absm), m1);
+            m2 = _mm512_max_ps(_mm512_and_ps(_mm512_loadu_ps(x + j + 32), absm), m2);
+            m3 = _mm512_max_ps(_mm512_and_ps(_mm512_loadu_ps(x + j + 48), absm), m3);
         }
         const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_max_ps(m0, m1), _mm512_max_ps(m2, m3)));
-        if (!amax) {
+        if (!(amax > 0.0f)) {
             y[i].d = 0;
             _mm512_storeu_si512((__m512i*) (y[i].qs +   0), zero);
             _mm512_storeu_si512((__m512i*) (y[i].qs +  64), zero);
             _mm512_storeu_si512((__m512i*) (y[i].qs + 128), zero);
             _mm512_storeu_si512((__m512i*) (y[i].qs + 192), zero);
+            std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
             continue;
         }
 
@@ -252,6 +253,15 @@ void quantize_q8_K_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
                 mx = x[j + q8k_ctz64_avx512(msk)];
                 break;
             }
+        }
+        if (mx == 0.0f) {
+            y[i].d = 0;
+            _mm512_storeu_si512((__m512i*) (y[i].qs +   0), zero);
+            _mm512_storeu_si512((__m512i*) (y[i].qs +  64), zero);
+            _mm512_storeu_si512((__m512i*) (y[i].qs + 128), zero);
+            _mm512_storeu_si512((__m512i*) (y[i].qs + 192), zero);
+            std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
+            continue;
         }
 
         const float iscale = -127.f / mx;

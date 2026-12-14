@@ -80,7 +80,7 @@ def warn_tight_ram(arena_mib) -> None:
     """The model's experts live in RAM (INFO arena_mib, engine 0.1.10+).  With less than ~6 GB left beside them for the
     system, the engine and this server, Linux ends the engine mid-answer when memory runs out (issue #27) and Windows
     pages to disk; say so at start instead of after a lost answer."""
-    if not isinstance(arena_mib, int) or arena_mib <= 0:
+    if isinstance(arena_mib, bool) or not isinstance(arena_mib, int) or arena_mib <= 0:
         return
     try:
         import psutil
@@ -136,7 +136,7 @@ def desktop_vram_note(backend, vram_free_mib, args: list, desktop: bool) -> str:
     cache, ~24 GB) to system RAM, which the experts already fill - the OOM killer then ends the compositor.  The
     default reserve (700 MiB) is sized for a card without a desktop.  A recommendation, nothing changes: "" when it
     does not apply."""
-    if backend != "hip" or not desktop or not isinstance(vram_free_mib, int) or vram_free_mib >= DESKTOP_FREE_MIB:
+    if backend != "hip" or not desktop or isinstance(vram_free_mib, bool) or not isinstance(vram_free_mib, int) or vram_free_mib >= DESKTOP_FREE_MIB:
         return ""
     try:
         reserve = int(args[args.index("--vram-reserve-mib") + 1]) if "--vram-reserve-mib" in args else 700
@@ -1119,6 +1119,8 @@ _SSE_TERMINAL_MARKERS = (
     b": keep-alive",
     b"event: message_stop",
     b"event: response.completed",
+    b"event: response.failed",
+    b"event: response.incomplete",
     b"event: error",
 )
 _SSE_MARKER_OVERLAP = max(len(m) for m in _SSE_TERMINAL_MARKERS) - 1
@@ -1329,6 +1331,10 @@ def _wrap_lora_routes(handler_cls):
             if path in ("/v1/loras/scale", "/v1/loras/route"):
                 if self._blocked_by_guards(auth_first=True):
                     return
+                if hasattr(self, "_own_page") and callable(self._own_page):
+                    what = "LoRA scales can be changed" if path == "/v1/loras/scale" else "LoRA routing can be changed"
+                    if not self._own_page(what):
+                        return
                 payload, err = _read_lora_json_body(self)
                 if err is not None:
                     _send_lora_json(self, err[0], err[1])
@@ -1361,9 +1367,20 @@ def _wrap_lora_routes(handler_cls):
                         req = None
                     if isinstance(req, dict) and req.get("auto_route_loras") is True:
                         svc, engine, fifo = self._lora_engine_and_fifo()
-                        self._run_with_fifo(
-                            svc, fifo, lambda: (200, _maybe_auto_route_request(engine, req) or {})
-                        )
+                        from serve.server_parts.engines import EngineDied
+
+                        def _do_auto_route():
+                            try:
+                                return 200, _maybe_auto_route_request(engine, req) or {}
+                            except ValueError as exc:
+                                return _error_response(400, str(exc))
+                            except (NotImplementedError, EngineDied, RuntimeError) as exc:
+                                return _error_response(503, str(exc), "server_error")
+
+                        code, body = self._run_with_fifo(svc, fifo, _do_auto_route)
+                        if code != 200:
+                            _send_lora_json(self, code, body)
+                            return
 
             parent_post = getattr(super(), "do_POST", None)
             if callable(parent_post):

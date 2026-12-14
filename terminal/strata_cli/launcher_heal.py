@@ -62,7 +62,8 @@ def heal(path_value: str | None = None, extra: list | None = None, say=None, win
         for ps1 in stale_launchers(path_value, extra):
             target = os.path.join(os.path.dirname(ps1), RENAMED_TO)
             try:
-                os.replace(ps1, target)
+                from strata_control import atomic
+                atomic.replace(ps1, target)
             except OSError:
                 continue
             renamed.append(ps1)

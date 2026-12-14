@@ -27,6 +27,11 @@ import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
+try:
+    from strata_control.atomic import replace as _atomic_replace
+except ImportError:
+    _atomic_replace = os.replace
+
 G = 1 << 30
 SAMPLE_S = 15.0
 FIRST_REPEAT_S = 60.0
@@ -383,7 +388,7 @@ class Watcher:
                 stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(tmp_name, state)
+            _atomic_replace(tmp_name, state)
             tmp_name = None
         except (OSError, ValueError, TypeError):
             pass

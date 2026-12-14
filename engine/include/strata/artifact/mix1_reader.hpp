@@ -132,16 +132,20 @@ public:
         close();
         path_ = path;
 #ifdef _WIN32
-        HANDLE h = CreateFileA(path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        const int wlen = MultiByteToWideChar(CP_UTF8, 0, path_.c_str(), -1, nullptr, 0);
+        if (wlen <= 0) throw std::runtime_error("Mix1Reader: invalid UTF-8 path " + path_);
+        std::wstring wpath(static_cast<size_t>(wlen), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, path_.c_str(), -1, wpath.data(), wlen);
+        HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                                FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("Mix1Reader: cannot open " + path_);
         LARGE_INTEGER li{};
-        if (!GetFileSizeEx(h, &li)) {
+        if (!GetFileSizeEx(h, &li) || li.QuadPart <= 0) {
             CloseHandle(h);
-            throw std::runtime_error("Mix1Reader: GetFileSizeEx failed");
+            throw std::runtime_error("Mix1Reader: GetFileSizeEx failed or empty file");
         }
         size_ = (uint64_t)li.QuadPart;
-        HANDLE m = CreateFileMappingA(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        HANDLE m = CreateFileMappingW(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
         if (!m) {
             CloseHandle(h);
             throw std::runtime_error("Mix1Reader: CreateFileMapping failed");
@@ -156,7 +160,7 @@ public:
         map_ = m;
         base_ = static_cast<const uint8_t*>(p);
 #else
-        int fd = ::open(path_.c_str(), O_RDONLY);
+        int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) throw std::runtime_error("Mix1Reader: cannot open " + path_);
         struct stat st{};
         if (fstat(fd, &st) != 0 || st.st_size <= 0) {
@@ -192,12 +196,25 @@ public:
         if (fd_ >= 0) ::close(fd_);
         fd_ = -1;
 #endif
+        path_.clear();
         base_ = nullptr;
         size_ = 0;
+        str_off_ = 0;
+        str_bytes_ = 0;
+        arch_id_.clear();
+        model_name_.clear();
+        quant_.clear();
+        recipe_.clear();
+        created_by_.clear();
         entries_.clear();
         encodings_.clear();
         profile_.clear();
         by_name_.clear();
+        vocab_tokens_.clear();
+        vocab_bos_ = -1;
+        vocab_eos_ = 248046;
+        vocab_eot_ = 248046;
+        vocab_pad_ = 248044;
     }
 
     const std::string& arch_id() const { return arch_id_; }
@@ -391,6 +408,9 @@ private:
             vocab_eos_ = read_at<int32_t>(voff + 60);
             vocab_eot_ = read_at<int32_t>(voff + 64);
             vocab_pad_ = read_at<int32_t>(voff + 68);
+            if (nt > (1u << 22)) {
+                throw std::runtime_error("Mix1Reader: implausible vocab token count");
+            }
             if (nt > 0 && tok_text_off > 0 && tok_text_off <= size_ &&
                 static_cast<uint64_t>(nt) * 8u <= size_ - tok_text_off) {
                 vocab_tokens_.resize(nt);

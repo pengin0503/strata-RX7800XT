@@ -71,14 +71,19 @@ inline bool flag_default_off_atoi(const char* name) {
 
 // ---- Repeated prefill & MoE flags ----
 
-// STRATA_HC_Q8 (default OFF: preserves STRATA_HC_Q8=0/false; =1/true enables Q8 hyper-connection)
+// STRATA_HC_Q8 (hard-lock invariant: must remain 0/unset; returns true only to detect forbidden =1 requests)
 inline bool hc_q8_enabled() {
     return flag_default_off("STRATA_HC_Q8");
 }
 
-// STRATA_KV_FP8 (default OFF: preserves STRATA_KV_FP8=0/false; =1/true enables FP8 KV cache)
+// STRATA_KV_FP8 (hard-lock invariant: must remain 0/unset; returns true only to detect forbidden =1 requests)
 inline bool kv_fp8_enabled() {
     return flag_default_off("STRATA_KV_FP8");
+}
+
+// Hard-lock check: true if either forbidden flag (STRATA_HC_Q8=1 or STRATA_KV_FP8=1) is requested.
+inline bool hard_locks_violated() {
+    return hc_q8_enabled() || kv_fp8_enabled();
 }
 
 // STRATA_PREFILL_GROUP_GATHER (default ON; =0/false disables grouped gather)

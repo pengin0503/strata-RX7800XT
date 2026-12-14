@@ -192,25 +192,30 @@ struct InkAttnProbe {
     uint8_t* d_masks = nullptr;
     float* d_out = nullptr;
 
+    InkAttnProbe() {
+        if (const char* e = std::getenv("STRATA_INK_ATTN_PROBE"); e && e[0]) {
+            on = true;
+            path = e;
+            if (const char* v = std::getenv("STRATA_INK_ATTN_PROBE_EVERY")) every = std::max(1, std::atoi(v));
+            if (const char* v = std::getenv("STRATA_INK_ATTN_PROBE_MAXREC")) max_rec = std::max(1, std::atoi(v));
+            if (const char* v = std::getenv("STRATA_INK_ATTN_PROBE_MINCTX")) min_ctx = std::max(1, std::atoi(v));
+            if (const char* v = std::getenv("STRATA_INK_ATTN_PROBE_NEEDLE")) std::sscanf(v, "%d:%d", &needle_lo, &needle_hi);
+            if (const char* v = std::getenv("STRATA_INK_ATTN_PROBE_DUMP")) dump_dir = v;
+            if (const char* v = std::getenv("STRATA_INK_ATTN_PROBE_DUMP_VISIT")) dump_visit = std::atoi(v);
+            fp = std::fopen(path.c_str(), "a");
+            if (!fp) { std::fprintf(stderr, "[attn-probe] cannot open %s: probe off\n", path.c_str()); on = false; }
+            else std::fprintf(stderr, "[attn-probe] ON -> %s (every %d, max %d records, min ctx %d, needle %d:%d)\n", path.c_str(), every, max_rec, min_ctx, needle_lo, needle_hi);
+        }
+    }
+    ~InkAttnProbe() {
+        if (fp) { std::fclose(fp); fp = nullptr; }
+        free_all();
+    }
+    InkAttnProbe(const InkAttnProbe&) = delete;
+    InkAttnProbe& operator=(const InkAttnProbe&) = delete;
+
     static InkAttnProbe& get() {
         static InkAttnProbe p;
-        static bool init = false;
-        if (!init) {
-            init = true;
-            if (const char* e = std::getenv("STRATA_INK_ATTN_PROBE"); e && e[0]) {
-                p.on = true;
-                p.path = e;
-                if (const char* v = std::getenv("STRATA_INK_ATTN_PROBE_EVERY")) p.every = std::max(1, std::atoi(v));
-                if (const char* v = std::getenv("STRATA_INK_ATTN_PROBE_MAXREC")) p.max_rec = std::max(1, std::atoi(v));
-                if (const char* v = std::getenv("STRATA_INK_ATTN_PROBE_MINCTX")) p.min_ctx = std::max(1, std::atoi(v));
-                if (const char* v = std::getenv("STRATA_INK_ATTN_PROBE_NEEDLE")) std::sscanf(v, "%d:%d", &p.needle_lo, &p.needle_hi);
-                if (const char* v = std::getenv("STRATA_INK_ATTN_PROBE_DUMP")) p.dump_dir = v;
-                if (const char* v = std::getenv("STRATA_INK_ATTN_PROBE_DUMP_VISIT")) p.dump_visit = std::atoi(v);
-                p.fp = std::fopen(p.path.c_str(), "a");
-                if (!p.fp) { std::fprintf(stderr, "[attn-probe] cannot open %s: probe off\n", p.path.c_str()); p.on = false; }
-                else std::fprintf(stderr, "[attn-probe] ON -> %s (every %d, max %d records, min ctx %d, needle %d:%d)\n", p.path.c_str(), p.every, p.max_rec, p.min_ctx, p.needle_lo, p.needle_hi);
-            }
-        }
         return p;
     }
 

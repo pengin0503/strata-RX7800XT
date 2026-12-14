@@ -48,7 +48,7 @@
     {
       "name": "hip-compile",
       "displayName": "HIP compile-only (the release flags of packaging/build_hip_linux.sh, no tests)",
-      "description": "Builds the strata target for gfx1100 and gfx1201 with ROCm's hipcc. ggml is the vendored third_party/strata-ggml (-DSTRATA_GGML_DIR=<llama.cpp checkout> overrides it); if hipcc is not on PATH pass -DCMAKE_HIP_COMPILER=<rocm>/llvm/bin/clang++.",
+      "description": "Builds the strata target for gfx1100, gfx1101, and gfx1201 with ROCm's hipcc. ggml is the vendored third_party/strata-ggml (-DSTRATA_GGML_DIR=<llama.cpp checkout> overrides it); if hipcc is not on PATH pass -DCMAKE_HIP_COMPILER=<rocm>/llvm/bin/clang++.",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
@@ -57,7 +57,7 @@
         "STRATA_ENABLE_CUDA": "OFF",
         "STRATA_BUILD_TESTS": "OFF",
         "STRATA_PORTABLE": "ON",
-        "CMAKE_HIP_ARCHITECTURES": "gfx1100;gfx1201"
+        "CMAKE_HIP_ARCHITECTURES": "gfx1100;gfx1101;gfx1201"
       }
     },
     {

@@ -330,16 +330,34 @@ pub fn original_environment(record: Option<&str>) -> Option<Vec<(String, String)
 /// runtime's keep-alive pipe and its fd to /tmp/.mount_*, WebKit's /proc and cgroup files. A child that inherits them keeps the old AppImage's runtime and
 /// mount alive until the new app quits (seen in the 0.2.14 gate). They are closed in the child only, between fork and exec: closing them in this process
 /// would end this AppImage's own mount under it (the keep-alive pipe), which is what the first try did.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn close_fds_in_child(cmd: &mut Command) {
-    use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
-    // SAFETY: runs in the forked child before exec; close() is async-signal-safe, and nothing in the child uses these numbers (stdio is 0..=2,
-    // already set to /dev/null). A number that is not open only gives EBADF, which the drop ignores.
+    const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+    // SAFETY: runs in the forked child before exec; `syscall(SYS_close_range)`, `sysconf`, and
+    // `fcntl` are async-signal-safe. Marking fds >= 3 as `FD_CLOEXEC` (rather than calling
+    // `close()` directly) preserves Rust's internal `execve` error pipe until `execve` succeeds
+    // and covers fds >= 4096 as well.
     unsafe {
         cmd.pre_exec(|| {
-            for fd in 3..4096 {
-                drop(OwnedFd::from_raw_fd(fd));
+            let rc = libc::syscall(
+                libc::SYS_close_range,
+                3 as libc::c_uint,
+                libc::c_uint::MAX,
+                CLOSE_RANGE_CLOEXEC,
+            );
+            if rc != 0 {
+                // Fallback for kernels older than Linux 5.11: mark open fds >= 3 as FD_CLOEXEC.
+                let max_fd: libc::c_int = match libc::sysconf(libc::_SC_OPEN_MAX) {
+                    n if n > 3 => n.min(65_536) as libc::c_int,
+                    _ => 4096,
+                };
+                for fd in 3..max_fd {
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
+                        let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                    }
+                }
             }
             Ok(())
         });

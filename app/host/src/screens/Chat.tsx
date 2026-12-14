@@ -75,8 +75,9 @@ const NO_SLASH_MATCHES: SlashCommand[] = [];
 
 export function ChatScreen() {
   const location = useLocation();
-  const sessions = useStore(s => s.sessions);
   const activeId = useStore(s => s.activeSession);
+  const wantedId = location.param ?? activeId;
+  const session: Session | null = useStore(s => s.sessions.find(x => x.id === wantedId) ?? s.sessions[0] ?? null);
   const library = useStore(s => s.library);
   const streaming = useStore(s => s.streaming);
   const whileBusy = useStore(s => s.whileBusy);
@@ -84,10 +85,6 @@ export function ChatScreen() {
   const setup = useStore(s => s.setup);
   const setupFlag = useStore(s => s.setupOpen);
   const setupVisible = location.route === 'setup' || setupFlag || !!setup && !setup.complete && !setup.dismissed;
-  const session: Session | null = useMemo(() => {
-    const wanted = location.param ?? activeId;
-    return sessions.find(s => s.id === wanted) ?? sessions[0] ?? null;
-  }, [sessions, activeId, location.param]);
 
   const mountedRef = useMountedRef();
   const messageCount = session?.messages?.length ?? 0;

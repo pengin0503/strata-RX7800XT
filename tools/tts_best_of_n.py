@@ -440,16 +440,40 @@ def verify_code_candidate(
         code_path = Path(tmpdir) / safe_name
         code_path.write_text(code, encoding="utf-8")
 
-        cmd_str = verify_cmd.replace("{file}", shlex.quote(str(code_path))).replace("{dir}", shlex.quote(tmpdir))
-        env = os.environ.copy()
+        try:
+            argv = [
+                tok.replace("{file}", str(code_path)).replace("{dir}", tmpdir)
+                for tok in shlex.split(verify_cmd)
+            ]
+        except ValueError as exc:
+            return VerifyResult(
+                passed=False,
+                returncode=2,
+                stdout="",
+                stderr=f"invalid verify_cmd syntax: {exc}",
+                extracted_code=code,
+                elapsed_s=time.monotonic() - t0,
+            )
+        if not argv:
+            return VerifyResult(
+                passed=False,
+                returncode=2,
+                stdout="",
+                stderr="empty verify_cmd",
+                extracted_code=code,
+                elapsed_s=time.monotonic() - t0,
+            )
+
+        _env_allowlist = ("PATH", "HOME", "TMP", "TMPDIR", "TEMP", "PYTHONPATH", "SYSTEMROOT")
+        env = {k: os.environ[k] for k in _env_allowlist if k in os.environ}
         env["TTS_CODE_FILE"] = str(code_path)
         env["TTS_WORK_DIR"] = tmpdir
         env["PYTHONPATH"] = tmpdir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
 
         try:
             proc = subprocess.run(
-                cmd_str,
-                shell=True,
+                argv,
+                shell=False,
                 cwd=tmpdir,
                 env=env,
                 capture_output=True,

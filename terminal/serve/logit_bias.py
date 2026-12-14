@@ -1,7 +1,6 @@
 """Request-scoped token biases. Normalize before HTTP streaming starts."""
 import json
 import math
-import re
 import threading
 from collections import OrderedDict
 
@@ -22,9 +21,17 @@ def _normalize(value, vocab_size=None):
         if not isinstance(entry, (list, tuple)) or len(entry) != 2:
             raise ValueError("logit_bias: each entry must be [token_id, bias]")
         token, bias = entry
-        if isinstance(token, bool) or not isinstance(token, (str, int)) or not re.fullmatch(r"[0-9]+", str(token)):
+        if isinstance(token, bool):
             raise ValueError("logit_bias: token IDs must be non-negative integers")
-        token = int(token)
+        if isinstance(token, int):
+            if token < 0:
+                raise ValueError("logit_bias: token IDs must be non-negative integers")
+        elif isinstance(token, str):
+            if not token or not token.isascii() or not token.isdigit():
+                raise ValueError("logit_bias: token IDs must be non-negative integers")
+            token = int(token)
+        else:
+            raise ValueError("logit_bias: token IDs must be non-negative integers")
         if token > 2147483647 or (vocab_size is not None and token >= vocab_size):
             raise ValueError("logit_bias: token ID outside the model vocabulary")
         if token in out:
@@ -57,13 +64,12 @@ def _entry(value, vocab_size):
     global _last
     if not isinstance(value, (dict, list)) or len(value) < _CACHE_MIN:
         return [_normalize(value, vocab_size), None]
-    last = _last
-    if last is not None and last[0] is value and last[1] == len(value):
-        hit = last[2].get(vocab_size)
-        if hit is not None:
-            return hit
-    else:
-        last = None
+    with _lock:
+        last = _last
+        if last is not None and last[0] is value and last[1] == len(value):
+            hit = last[2].get(vocab_size)
+            if hit is not None:
+                return hit
     try:
         key = (vocab_size, json.dumps(value, separators=(",", ":")))
     except (TypeError, ValueError):
@@ -82,10 +88,11 @@ def _entry(value, vocab_size):
                 while len(_cache) > _CACHE_MAX:
                     _cache.popitem(last=False)
     if key is not None:
-        if last is None:
-            last = [value, len(value), {}]
-            _last = last
-        last[2][vocab_size] = entry
+        with _lock:
+            if _last is not None and _last[0] is value and _last[1] == len(value):
+                _last[2][vocab_size] = entry
+            else:
+                _last = [value, len(value), {vocab_size: entry}]
     return entry
 
 
@@ -97,9 +104,15 @@ def engine_key(value):
     entry = _entry(value, None)
     if not entry[0]:
         return ""
-    if entry[1] is None:
-        entry[1] = " logit_bias=" + ",".join(f"{i}:{b:g}" for i, b in sorted(entry[0].items()))
-    return entry[1]
+    with _lock:
+        cached = entry[1]
+    if cached is None:
+        built = " logit_bias=" + ",".join(f"{i}:{b:g}" for i, b in sorted(entry[0].items()))
+        with _lock:
+            if entry[1] is None:
+                entry[1] = built
+            cached = entry[1]
+    return cached
 
 
 def validate_request(req, engine, vocab_size):

@@ -6,6 +6,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -69,9 +70,18 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
     I.embed(parent.mask_token(), I.mask.data());
     Impl* ip = &I;
     auto fn = [ip](const int32_t*, int n, float* out, cudaStream_t cs) {
+        if (n <= 0) return;
+        if (n > kRows) {
+            std::fprintf(stderr, "dflash2: embed request n=%d exceeds kRows=%d; clamping\n", n, kRows);
+            n = kRows;
+        }
         const int lane = ip->lane_of(cs);
         const int L = lane < 0 ? 0 : lane;
-        cudaMemcpyAsync(out, ip->stage[(size_t) L], (size_t) n * (size_t) (ip->mask.size()) * 4, cudaMemcpyDeviceToDevice, cs);
+        if ((size_t) L >= ip->stage.size()) return;
+        const cudaError_t e = cudaMemcpyAsync(out, ip->stage[(size_t) L], (size_t) n * (size_t) (ip->mask.size()) * 4, cudaMemcpyDeviceToDevice, cs);
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "dflash2: stage embed copy failed: %s\n", cudaGetErrorString(e));
+        }
     };
     for (int i = 0; i < lanes; ++i) {
         float* s = nullptr;
@@ -79,7 +89,11 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
         I.extra += (size_t) kRows * (size_t) N * 4;
         std::vector<float> rows((size_t) kRows * (size_t) N);
         for (int r = 0; r < kRows; ++r) std::memcpy(rows.data() + (size_t) r * N, I.mask.data(), (size_t) N * 4);
-        cudaMemcpy(s, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice);
+        if (cudaMemcpy(s, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            (void) cudaFree(s);
+            err = "dflash2: the embedding staging upload";
+            return false;
+        }
         I.stage.push_back(s);
         I.anchor.emplace_back((size_t) N, 0.f);
     }
@@ -114,7 +128,18 @@ bool Bridge::context(int lane, const float* taps_dev, int64_t n, int64_t pos0, s
 
 bool Bridge::launch(int lane, int n_new, int64_t pos0, int anchor, std::string& err) {
     Impl& I = *p_;
-    cudaSetDevice(I.device);
+    if (lane < 0 || (size_t) lane >= I.d.size()) {
+        err = "dflash2: invalid lane";
+        return false;
+    }
+    if (n_new < 0 || n_new > kRows) {
+        err = "dflash2: n_new exceeds kRows";
+        return false;
+    }
+    if (cudaSetDevice(I.device) != cudaSuccess) {
+        err = "dflash2: cannot select the card";
+        return false;
+    }
     std::vector<float>& a = I.anchor[(size_t) lane];
     I.embed(anchor, a.data());
     // row 0 of the lane's block staging (the rest stays the mask row); ordered before the graph on the drafter's own stream

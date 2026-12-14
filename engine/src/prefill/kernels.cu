@@ -298,6 +298,7 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
 static void gdn_recurrence_impl(int variant, float* state, const float* h, const float* gate, const float* beta,
                                 const float* z, const float* gamma, float eps, float* y, uint16_t* y16, int64_t T,
                                 void* stream, int64_t ld16, bool with_out) {
+    if (T <= 0) return;
     if (ld16 <= 0) ld16 = (int64_t) HV * S;
     const GpuStream hs = (GpuStream) stream;
     const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;   // the one-block-per-head kernel (A/B)
@@ -766,7 +767,7 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
 void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w, int64_t T,
                    int64_t heads, int64_t dim, float eps, int64_t pos0, const strata::kernels::RopeScaling& scaling,
                    void* stream) {
-    if (T <= 0) return;
+    if (T <= 0 || heads <= 0) return;
     if (dim < 64 || dim > 256) {
         std::fprintf(stderr, "prefill rms_rope_rows: dim %lld is outside 64..256\n", (long long) dim);
         std::exit(1);

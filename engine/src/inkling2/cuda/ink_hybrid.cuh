@@ -31,6 +31,7 @@
 #include "strata/quant/types.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -160,37 +161,35 @@ inline float f16_to_f32_h(uint16_t h) noexcept {
 }
 
 inline const float* e4m3_lut_h() noexcept {
-    static float t[256];
-    static bool init = false;
-    if (!init) {
+    static const std::array<float, 256> t = []() {
+        std::array<float, 256> a{};
         for (int c = 0; c < 256; ++c) {
             const int s = c >> 7, e = (c >> 3) & 15, m = c & 7;
             float v;
             if (e == 15 && m == 7) v = 0.0f;
             else if (e == 0) v = (float)m * (1.0f / 512.0f);
             else v = (1.0f + (float)m * 0.125f) * std::ldexp(1.0f, e - 7);
-            t[c] = s ? -v : v;
+            a[c] = s ? -v : v;
         }
-        init = true;
-    }
-    return t;
+        return a;
+    }();
+    return t.data();
 }
 
 inline const float* ue8m0_lut_h() noexcept {
-    static float t[256];
-    static bool init = false;
-    if (!init) {
+    static const std::array<float, 256> t = []() {
+        std::array<float, 256> a{};
         for (int e = 0; e < 256; ++e) {
-            if (e == 255) t[e] = 0.0f;
-            else if (e == 0) t[e] = 5.877471754111438e-39f;
+            if (e == 255) a[e] = 0.0f;
+            else if (e == 0) a[e] = 5.877471754111438e-39f;
             else {
                 uint32_t u = (uint32_t)e << 23;
-                std::memcpy(&t[e], &u, 4);
+                std::memcpy(&a[e], &u, 4);
             }
         }
-        init = true;
-    }
-    return t;
+        return a;
+    }();
+    return t.data();
 }
 
 inline float dot_sf4_row_h(const uint8_t* p, const uint8_t* sc, float w_outer, const float* x, int cols) noexcept {
@@ -303,19 +302,19 @@ inline void quant_q8_1_h(const float* x, InkQ8_1_G64* out, int cols) noexcept {
 }
 
 inline const int8_t (*s15_trit_lut_h() noexcept)[5] {
-    static int8_t lut[256][5];
-    static bool init = false;
-    if (!init) {
+    static const std::array<std::array<int8_t, 5>, 256> lut = []() {
+        std::array<std::array<int8_t, 5>, 256> a{};
         for (int b = 0; b < 256; ++b) {
             int v = b;
             for (int k = 0; k < 5; ++k) {
-                lut[b][k] = (int8_t)((v % 3) - 1);
+                a[b][k] = (int8_t)((v % 3) - 1);
                 v /= 3;
             }
         }
-        init = true;
-    }
-    return lut;
+        return a;
+    }();
+    static_assert(sizeof(lut) == 256 * 5 * sizeof(int8_t), "s15_trit_lut_h layout");
+    return reinterpret_cast<const int8_t (*)[5]>(lut.data());
 }
 
 inline void s15_unpack64_h(const uint8_t* pl, int g, int8_t out[64]) noexcept {

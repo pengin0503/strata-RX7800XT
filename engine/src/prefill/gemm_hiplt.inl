@@ -1040,6 +1040,20 @@ bool Gemm::set_dequant_side(uint16_t* scratch2, std::string& err) {
             side_ready_[i] = r;
             side_free_[i] = f;
             if (!made) {
+                for (int j = 0; j < 2; ++j) {
+                    if (side_ready_[j]) {
+                        (void) cudaEventDestroy((cudaEvent_t) side_ready_[j]);
+                        side_ready_[j] = nullptr;
+                    }
+                    if (side_free_[j]) {
+                        (void) cudaEventDestroy((cudaEvent_t) side_free_[j]);
+                        side_free_[j] = nullptr;
+                    }
+                }
+                if (side_stream_) {
+                    (void) cudaStreamDestroy((cudaStream_t) side_stream_);
+                    side_stream_ = nullptr;
+                }
                 err = "prefill gemm: dequant side events";
                 side_scratch_ = nullptr;
                 return false;

@@ -127,6 +127,7 @@ jobs:
     # 2025.3.2 compiler does not have: it stops at "no member named 'entangle'"; the intel/oneapi-basekit images end at 2025.3), so the
     # compiler comes from Intel's apt repository at a pinned version.
     name: SYCL oneAPI 2026.1
+    if: hashFiles('engine/sycl/CMakeLists.txt') != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     container: ubuntu:24.04
@@ -163,6 +164,7 @@ jobs:
   metal:
     name: Metal strata
     # the macOS 26 SDK: engine/metal/src/mtl_rt.mm names MTLGPUFamilyMetal4 behind @available (a run-time check); the names must be in the SDK
+    if: hashFiles('engine/metal/CMakeLists.txt') != ''
     runs-on: macos-26
     timeout-minutes: 60
     env:

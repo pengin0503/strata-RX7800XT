@@ -84,7 +84,7 @@ __device__ __forceinline__ float mla_shfl_xor(float v) {
     defined(__gfx1200__) || defined(__gfx1201__)
         return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xF, 0xF, false));
 #else
-        return __int_as_float(__builtin_amdgcn_ds_swizzle(x, (O << 10) | 0x1F));
+        return __int_as_float(__builtin_amdgcn_ds_swizzle(x, 0x8000 | (O << 10) | 0x1F));
 #endif
     } else {
         return __shfl_xor(v, O);

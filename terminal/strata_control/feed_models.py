@@ -25,7 +25,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from strata_control import feed as feedmod
+from strata_control import atomic, feed as feedmod
 
 _log = logging.getLogger("strata.feed")
 
@@ -76,7 +76,7 @@ def remember(feed: feedmod.Feed, root: str | os.PathLike | None = None) -> None:
         try:
             with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
                 json.dump(doc, stream)
-            os.replace(temp, path)
+            atomic.replace(temp, path)
         finally:
             if os.path.exists(temp):
                 os.unlink(temp)

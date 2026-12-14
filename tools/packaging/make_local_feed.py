@@ -21,12 +21,14 @@ The engine package folders are copied (never changed in place) before they are s
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
+import stat
 import sys
 import tarfile
 import tempfile
 import zipfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 REPO = Path(__file__).resolve().parents[2]
 ROOT = REPO / "terminal"          # the Terminal's source tree: the same layout as the archive
@@ -37,17 +39,68 @@ sys.path.insert(0, str(ROOT))
 import feed_tool as ft  # noqa: E402
 
 
+def _validate_archive_member_path(dest: Path, raw_name: str) -> Path:
+    if not raw_name or "\x00" in raw_name:
+        raise ValueError(f"unsafe archive member path: {raw_name!r}")
+    if raw_name.startswith(("/", "\\")) or PureWindowsPath(raw_name).drive or (len(raw_name) >= 2 and raw_name[1] == ":"):
+        raise ValueError(f"absolute or drive-qualified archive member path: {raw_name!r}")
+    norm = raw_name.replace("\\", "/")
+    parts = [p for p in norm.split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parts):
+        raise ValueError(f"path traversal in archive member: {raw_name!r}")
+    dest_resolved = dest.resolve()
+    target = (dest_resolved.joinpath(*parts) if parts else dest_resolved).resolve()
+    if os.path.commonpath([str(dest_resolved), str(target)]) != str(dest_resolved):
+        raise ValueError(f"archive member escapes destination: {raw_name!r}")
+    return target
+
+
+def _safe_extract_zip(zf: zipfile.ZipFile, dest: Path) -> None:
+    dest_resolved = dest.resolve()
+    for info in zf.infolist():
+        target = _validate_archive_member_path(dest_resolved, info.filename)
+        mode = info.external_attr >> 16
+        if stat.S_ISCHR(mode) or stat.S_ISBLK(mode) or stat.S_ISFIFO(mode):
+            raise ValueError(f"special device/FIFO entry in zip: {info.filename!r}")
+        if stat.S_ISLNK(mode):
+            link_raw = zf.read(info).decode("utf-8", errors="strict")
+            if "\x00" in link_raw or link_raw.startswith(("/", "\\")) or PureWindowsPath(link_raw).drive or (len(link_raw) >= 2 and link_raw[1] == ":"):
+                raise ValueError(f"unsafe symlink target in zip: {info.filename!r} -> {link_raw!r}")
+            link_target = (target.parent / link_raw.replace("\\", "/")).resolve()
+            if os.path.commonpath([str(dest_resolved), str(link_target)]) != str(dest_resolved):
+                raise ValueError(f"symlink escape in zip: {info.filename!r} -> {link_raw!r}")
+    zf.extractall(dest_resolved)
+
+
+def _safe_extract_tar(tf: tarfile.TarFile, dest: Path) -> None:
+    dest_resolved = dest.resolve()
+    members = tf.getmembers()
+    for m in members:
+        target = _validate_archive_member_path(dest_resolved, m.name)
+        if m.isdev() or m.ischr() or m.isblk() or m.isfifo():
+            raise ValueError(f"special device/FIFO entry in tar: {m.name!r}")
+        if m.issym() or m.islnk():
+            link_raw = m.linkname
+            if not link_raw or "\x00" in link_raw or link_raw.startswith(("/", "\\")) or PureWindowsPath(link_raw).drive or (len(link_raw) >= 2 and link_raw[1] == ":"):
+                raise ValueError(f"unsafe link target in tar: {m.name!r} -> {link_raw!r}")
+            base = target.parent if m.issym() else dest_resolved
+            link_target = (base / link_raw.replace("\\", "/")).resolve()
+            if os.path.commonpath([str(dest_resolved), str(link_target)]) != str(dest_resolved):
+                raise ValueError(f"link escape in tar: {m.name!r} -> {link_raw!r}")
+    try:
+        tf.extractall(dest_resolved, members=members, filter="data")
+    except TypeError:
+        tf.extractall(dest_resolved, members=members)
+
+
 def extract_terminal(archive: Path, into: Path) -> Path:
     """Unpack a terminal archive; returns the folder that holds python/ and strata.py."""
     if archive.name.endswith(".zip"):
         with zipfile.ZipFile(archive) as zf:
-            zf.extractall(into)
+            _safe_extract_zip(zf, into)
     else:
         with tarfile.open(archive) as tf:
-            try:
-                tf.extractall(into, filter="data")
-            except TypeError:                       # Python before 3.12 (a Mac's system 3.9): no extraction filters; the archive is our own
-                tf.extractall(into)
+            _safe_extract_tar(tf, into)
     (inner,) = [p for p in into.iterdir() if p.is_dir()]
     return inner
 

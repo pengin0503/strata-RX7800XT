@@ -75,16 +75,21 @@ constexpr size_t kTcTiBytes = (size_t) GTC_NB * HV * 2 * GCH * GCH * 2, kTcTeByt
 static_assert(HV != 48 || HK != 16 || kTcTiBytes + kTcTeBytes + kTcScBytes + kTcKqBytes + kTcPiBytes == 60305408, "gdn_tc.cuh: the scratch plan");
 // allocated on first use and kept, as gdn_chunk_scratch (kernels.cu); ti == nullptr when the card had no room
 GtcScratch gdn_tc_scratch() {
+    static std::mutex mu;
     static unsigned char* bufs[64] = {};
     GtcScratch r = {nullptr, nullptr, nullptr, nullptr, nullptr};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return r; }
-    if (bufs[dev] == nullptr && cudaMalloc((void**) &bufs[dev], kTcTiBytes + kTcTeBytes + kTcScBytes + kTcKqBytes + kTcPiBytes) != cudaSuccess) {
-        cudaGetLastError();
-        bufs[dev] = nullptr;
-        return r;
+    unsigned char* p = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (bufs[dev] == nullptr && cudaMalloc((void**) &bufs[dev], kTcTiBytes + kTcTeBytes + kTcScBytes + kTcKqBytes + kTcPiBytes) != cudaSuccess) {
+            cudaGetLastError();
+            bufs[dev] = nullptr;
+            return r;
+        }
+        p = bufs[dev];
     }
-    unsigned char* p = bufs[dev];
     r.ti = reinterpret_cast<uint16_t*>(p);
     r.te = reinterpret_cast<float*>(p + kTcTiBytes);
     r.sc = reinterpret_cast<float4*>(p + kTcTiBytes + kTcTeBytes);

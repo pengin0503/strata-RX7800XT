@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -475,7 +476,12 @@ def start_tunnel(name: str, port: int, *, wait: float = 45.0) -> tuple[str | Non
         deadline = time.monotonic() + wait
         while time.monotonic() < deadline and url is None and proc.poll() is None:
             try:
-                m = TUNNEL_URL.search(log.read_text(encoding="utf-8", errors="replace"))
+                with log.open("rb") as fh:
+                    fh.seek(0, os.SEEK_END)
+                    size = fh.tell()
+                    fh.seek(max(0, size - 65536))
+                    chunk = fh.read(65536).decode("utf-8", errors="replace")
+                m = TUNNEL_URL.search(chunk)
             except OSError:
                 m = None
             if m:
@@ -497,7 +503,8 @@ def start_tunnel(name: str, port: int, *, wait: float = 45.0) -> tuple[str | Non
                 os.chmod(tmp, 0o600)
             except OSError:
                 pass
-            os.replace(tmp, state_path)
+            from strata_control import atomic
+            atomic.replace(tmp, state_path)
         except BaseException:
             if fd_owned:
                 try:
@@ -510,12 +517,36 @@ def start_tunnel(name: str, port: int, *, wait: float = 45.0) -> tuple[str | Non
                 pass
             raise
     except BaseException:
+        pid = getattr(proc, "pid", None)
         try:
-            proc.terminate()
+            if not WINDOWS and isinstance(pid, int) and pid > 0 and pid != os.getpid():
+                try:
+                    os.killpg(pid, signal.SIGTERM)
+                except OSError:
+                    proc.terminate()
+            else:
+                proc.terminate()
             proc.wait(timeout=5)
         except Exception:                                  # noqa: BLE001
             try:
-                proc.kill()
+                if not WINDOWS and isinstance(pid, int) and pid > 0 and pid != os.getpid():
+                    try:
+                        os.killpg(pid, signal.SIGKILL)
+                    except OSError:
+                        proc.kill()
+                elif WINDOWS and isinstance(pid, int) and pid > 0:
+                    try:
+                        subprocess.run(
+                            ["taskkill", "/T", "/F", "/PID", str(pid)],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        )
+                    except Exception:                      # noqa: BLE001
+                        pass
+                    if proc.poll() is None:
+                        proc.kill()
+                else:
+                    proc.kill()
                 proc.wait(timeout=5)
             except (OSError, subprocess.SubprocessError):
                 pass

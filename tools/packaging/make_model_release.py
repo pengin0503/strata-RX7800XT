@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """A model release, planned: what would be built, signed and uploaded for a new model, from the intake report.  A DRY RUN.
 
-    python packaging/make_model_release.py --intake qwen4_intake.json --id qwen4-x --app-version 0.2.12 --sequence 123 \
+    python tools/packaging/make_model_release.py --intake qwen4_intake.json --id qwen4-x --app-version 0.2.12 --sequence 123 \
         --prev-upload C:/rc214e/FINAL2/UPLOAD [--revision <HF commit>] [--engine-version 0.1.58] [--case A|B] [--write OUTDIR]
 
-What it does: reads tools/qwen4_intake.py's JSON, takes the verdict (case A: the model runs on the engine as it is; case B: the
+What it does: reads terminal/tools/qwen4_intake.py's JSON, takes the verdict (case A: the model runs on the engine as it is; case B: the
 engines have to be rebuilt for its shape; case C is refused) and prints the plan in the order of the 0.2.11 release
 (phaseA-tests/rel0211: final_rc1.py, publish211.sh, PUBLISH-PLAN.md):
 
@@ -137,7 +137,7 @@ def plan(report: dict, set_index: int, a, prev: dict) -> dict:
     v = s.get("verdict", {})
     case = a.case or v.get("case")
     if case not in ("A", "B"):
-        raise SystemExit("case %s: %s. A model release is planned for case A or B only (run tools/qwen4_intake.py)."
+        raise SystemExit("case %s: %s. A model release is planned for case A or B only (run terminal/tools/qwen4_intake.py)."
                          % (case, v.get("reading", "no verdict in the report")))
     with_app = bool(a.with_app)                         # a feed model needs no app rebuild (the app lists it from the feed), case B included: the shape engine is fetched by the Control
     steps: list[dict] = []
@@ -160,9 +160,9 @@ def plan(report: dict, set_index: int, a, prev: dict) -> dict:
 
     n = 1
     step("%d" % n, "Re-read the files at the pinned revision (headers only) and keep the report", "owner PC, python only", 1,
-         ["python tools/qwen4_intake.py --hf %s --rev %s%s --out intake-pinned.json" % (a.hf_repo or "<REPO>", a.revision or "<COMMIT>",
+         ["python terminal/tools/qwen4_intake.py --hf %s --rev %s%s --out intake-pinned.json" % (a.hf_repo or "<REPO>", a.revision or "<COMMIT>",
                                                                                          (" --dir " + a.hf_dir) if a.hf_dir else "")]
-         if (a.hf_repo or not a.revision) else ["python tools/qwen4_intake.py <the folder> --sha256 --out intake-final.json"],
+         if (a.hf_repo or not a.revision) else ["python terminal/tools/qwen4_intake.py <the folder> --sha256 --out intake-final.json"],
          ["intake-pinned.json"])
     n += 1
     if case == "B":
@@ -180,28 +180,28 @@ def plan(report: dict, set_index: int, a, prev: dict) -> dict:
         step("%d" % n, "A geometry header for the model's shape, made from the file", "owner PC (python)", 2,
              ["# the shape fields the intake listed:"] + ["#   %s is %s (kernels built for %s)" % (d["key"], d["got"], d.get("kernels_built_for", d.get("limit")))
                                                           for d in v.get("shape_fields_that_differ", [])]
-             + ["python tools/q4geo_synth.py --from-gguf <first shard> --header <geo.hpp> --label %s" % shape,
+             + ["python terminal/tools/q4geo_synth.py --from-gguf <first shard> --header <geo.hpp> --label %s" % shape,
                 "# every build passes -DSTRATA_GEOMETRY_FILE=<geo.hpp> (Linux packaging scripts: STRATA_CMAKE_EXTRA=\"-DSTRATA_GEOMETRY_FILE=<geo.hpp>\"); give the engines their own version %s" % a.engine_version],
              note="the engine built for this shape refuses Flash-Next files, so it ships as its own component named after the shape (%s) and never in place of the Strata engine (owner, 2026-11-08; RESULTS-SHAPE.md)" % comp)
         n += 1
         for box, es in sorted(by_box.items()):
             step("%d" % n, "Build the %s engine packages on %s" % (shape, box), "%s (%s)" % (box, BOX_NOTE.get(box, "see the 0.2.11 build plan")), 25 if box.startswith("owner") else 15 if box == "l620" else 10,
                  ["# per package, as in phaseA-tests/rel0211/scripts (build_*.sh), with the shape's header; then, instead of the usual package_engine.py call:",
-                  "python packaging/package_engine.py --src <stage> --backend <backend> --version %s --shape %s --min-runtime <the Control that knows shape engines> ...   # the usual --arch/--variant/--tree/--min-driver of that platform" % (a.engine_version, shape),
-                  "python packaging/feed_tool.py sign-package <package-folder> --key <FEED-KEY>   # OWNER'S KEY, not run here",
-                  "python packaging/feed_tool.py pack-engine <package-folder> --out <shape-packs> --url-prefix=   # the archive is %s-<version>-<platform>-<backend>, the entry names the shape" % comp],
+                  "python tools/packaging/package_engine.py --src <stage> --backend <backend> --version %s --shape %s --min-runtime <the Control that knows shape engines> ...   # the usual --arch/--variant/--tree/--min-driver of that platform" % (a.engine_version, shape),
+                  "python tools/packaging/feed_tool.py sign-package <package-folder> --key <FEED-KEY>   # OWNER'S KEY, not run here",
+                  "python tools/packaging/feed_tool.py pack-engine <package-folder> --out <shape-packs> --url-prefix=   # the archive is %s-<version>-<platform>-<backend>, the entry names the shape" % comp],
                  [renamed(e["name"], e["version"], a.engine_version).replace("strata-engine-", comp + "-", 1) + "  (" + gib(e["size"]) + ", estimated)" for e in es])
             n += 1
         step("%d" % n, "Mac: the owner signs and notarises the unsigned %s engine on his Mac, then it is signed into the feed" % shape, "the owner's Mac, about 45 min of his time", 45,
              ["bash sign-and-notarize.sh --engine strata-engine-%s-macos-arm64-metal-unsigned-folder.tar.gz   # the code is generic: the entrypoint comes from the manifest (the package's id is %s)" % (a.engine_version, comp),
-              "python packaging/feed_tool.py sign-package <the signed folder> --key <FEED-KEY>   # OWNER'S KEY, not run here", "python packaging/feed_tool.py pack-engine <the signed folder> --out <shape-packs> --url-prefix="],
+              "python tools/packaging/feed_tool.py sign-package <the signed folder> --key <FEED-KEY>   # OWNER'S KEY, not run here", "python tools/packaging/feed_tool.py pack-engine <the signed folder> --out <shape-packs> --url-prefix="],
              [comp + "-%s-macos-arm64-metal.tar.gz" % a.engine_version], owner=True,
              note="a Mac installs a model of its own shape like every other platform (Terminal and app): the Mac engine of the shape is part of the release; after the Mac package exists and before build-feed")
     else:
         kept += [{"name": e["name"], "size": e["size"], "why": "same file, same name; the feed entry is reused"} for e in prev["engine"] + prev["control"]]
 
     step("%d" % n, "The model's feed entry (a `models` member entry, DRAFT)", "owner PC, python only", 2,
-         ["python packaging/make_model_release.py --intake <report> --id %s ... --write <OUTDIR>   # writes models/%s.entry.json (the feed's schema; build-feed refuses every [FILL: ...] left in it) and models/%s.model.json (the older draft)" % (a.id, a.id, a.id)],
+         ["python tools/packaging/make_model_release.py --intake <report> --id %s ... --write <OUTDIR>   # writes models/%s.entry.json (the feed's schema; build-feed refuses every [FILL: ...] left in it) and models/%s.model.json (the older draft)" % (a.id, a.id, a.id)],
          ["models/%s.entry.json" % a.id], note="the entry follows strata_control/feed.py (packaging/UPDATES.md): fill the [FILL: ...] values (about, licence_url, ram_gb) by hand or with --about/--licence-url/--ram-gb, then `feed_tool.py build-feed --models <OUTDIR>/models`")
     n += 1
     if with_app:
@@ -210,7 +210,7 @@ def plan(report: dict, set_index: int, a, prev: dict) -> dict:
             changed.append({"name": nm, "size": e["size"], "est": True, "why": "app rebuilt with the Models page text"})
         step("%d" % n, "App text for the model (Models page) and the app bundles", "owner PC (Windows installer), a Linux box (AppImage), m1002 (Mac, unsigned; the owner signs)", 40,
              ["# edit app/host/src (the model's name and one line), then the 0.2.11 app recipe: scripts/relwin/win_installer_rc1.ps1, the AppImage and Mac scripts",
-              "python packaging/feed_tool.py set-app-platform --app-json latest.json --target <target> --archive <installer> --sig <installer.sig> --version %s" % a.app_version],
+              "python tools/packaging/feed_tool.py set-app-platform --app-json latest.json --target <target> --archive <installer> --sig <installer.sig> --version %s" % a.app_version],
              [c["name"] for c in changed if APP_RE.match(c["name"])])
         n += 1
         changed.append({"name": "latest.json", "size": None, "est": True, "why": "updater json at %s" % a.app_version})
@@ -222,11 +222,11 @@ def plan(report: dict, set_index: int, a, prev: dict) -> dict:
              ["bash sign-and-notarize.sh Strata-%s-macos-arm64.dmg%s --updater-archive --out signed" % (a.app_version, mac_extra)],
              ["the signed folder (dmg, Strata.app.tar.gz and its .sig)"], owner=True)
         n += 1
-    feed_cmd = ("python packaging/feed_tool.py build-feed --out <RELEASE> --key <FEED-KEY> --sequence %d --engine <engine-entries> --carry-dsv41 <the last strata-feed.json> --carry-dsv41-base https://github.com/Niko1221/Strata/releases/download/<DSV41-TAG>/ "
+    feed_cmd = ("python tools/packaging/feed_tool.py build-feed --out <RELEASE> --key <FEED-KEY> --sequence %d --engine <engine-entries> --carry-dsv41 <the last strata-feed.json> --carry-dsv41-base https://github.com/Niko1221/Strata/releases/download/<DSV41-TAG>/ "
                 "--drafters <drafter-entries> --models <models-folder> --control <control-entries>%s%s   # OWNER'S KEY; `--models` is Q4-PREP-B's change"
                 % (a.sequence, " --shapes <shape-entries>" if case == "B" else "", " --app-json latest.json" if with_app else ""))
     step("%d" % n, "Sign the feeds at sequence %d (the shared one and linux-aarch64)" % a.sequence, "owner PC, with the owner's key at that moment", 3,
-         [feed_cmd, "python packaging/feed_tool.py verify-feed <RELEASE> --pub <FEED-KEY.pub.json>"],
+         [feed_cmd, "python tools/packaging/feed_tool.py verify-feed <RELEASE> --pub <FEED-KEY.pub.json>"],
          list(FEED_NAMES), owner=True)
     for x in FEED_NAMES:
         changed.append({"name": x, "size": None, "est": False, "why": "signed at sequence %d" % a.sequence})
@@ -245,7 +245,7 @@ def plan(report: dict, set_index: int, a, prev: dict) -> dict:
          ["upload: %s in %d files, %s" % (gib(up), len(changed), upload_minutes(up))], owner=True)
     n += 1
     step("%d" % n, "Verify from the public URLs", "any box", 20,
-         ["download every asset back and sha256sum -c SHA256SUMS.txt", "python packaging/feed_tool.py verify-feed <public strata-feed.json> --pub <FEED-KEY.pub.json>",
+         ["download every asset back and sha256sum -c SHA256SUMS.txt", "python tools/packaging/feed_tool.py verify-feed <public strata-feed.json> --pub <FEED-KEY.pub.json>",
           "a clean-home install and `strata update --check` on a Linux box: the sequence is %d and the model is listed" % a.sequence], [])
     return {"id": a.id, "case": case, "set": s["files"][0]["name"], "steps": steps, "changed": changed, "kept": kept, "entry": entry,
             "warnings": warn, "upload_bytes": up}
@@ -268,7 +268,7 @@ def model_entry(s: dict, a) -> dict:
     geo = s.get("geometry") or {}
     ctx = (geo.get("keys") or {}).get("context_length")
     return {
-        "_status": "DRAFT: made from the intake report by packaging/make_model_release.py; field names follow the Q4-PREP-B brief and are to be checked against strata_control/feed.py",
+        "_status": "DRAFT: made from the intake report by tools/packaging/make_model_release.py; field names follow the Q4-PREP-B brief and are to be checked against strata_control/feed.py",
         "id": a.id, "title": a.title or g.get("name") or d.get("title"), "by": d.get("by"),
         "licence": {"name": g.get("license"), "url": g.get("license.link") or "[FILL: licence URL]"},
         "family": entry_family(s, a), "hf": {"repo": a.hf_repo or "[FILL: repository]", "revision": a.revision or "[FILL: pinned commit]"},
@@ -404,7 +404,7 @@ def template_values(s: dict, p: dict, a) -> dict:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--intake", type=Path, required=True, help="the JSON report of tools/qwen4_intake.py")
+    ap.add_argument("--intake", type=Path, required=True, help="the JSON report of terminal/tools/qwen4_intake.py")
     ap.add_argument("--set", type=int, default=0, help="which set of the report (default 0)")
     ap.add_argument("--id", required=True, help="the model's id in the feed")
     ap.add_argument("--app-version", required=True)
@@ -429,7 +429,7 @@ def main(argv=None) -> int:
     ap.add_argument("--no-app", action="store_true", help="case B: no app change in this release (case A has none unless --with-app)")
     ap.add_argument("--with-app", action="store_true", help="plan the app steps (Models page text, installers) too; a case-A feed model needs none")
     ap.add_argument("--templates", type=Path, default=TEMPLATES,
-                    help="the folder with the templates: RELEASE-NOTES.md, MODEL-CARD.md and, if there, CHECKLIST.md (default: packaging/templates/model-release)")
+                    help="the folder with the templates: RELEASE-NOTES.md, MODEL-CARD.md and, if there, CHECKLIST.md (default: tools/packaging/templates/model-release)")
     ap.add_argument("--checklist", type=Path, help="the release checklist template by path (an internal work list, not in the repo); filled as CHECKLIST.md beside the "
                                                     "notes and the model card, and used instead of a CHECKLIST.md in --templates")
     ap.add_argument("--write", type=Path, metavar="OUTDIR", help="also write the plan, the entry and the filled templates into this new folder")

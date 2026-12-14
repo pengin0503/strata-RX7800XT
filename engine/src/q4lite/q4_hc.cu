@@ -41,8 +41,7 @@ inline bool hc_dev_is_warp32(int dev) {
 }
 
 inline bool hc_wave32_fuse_enabled() {
-    static const bool env_on = env_is_one("STRATA_Q4_HC_WAVE32_FUSE");
-    if (!env_on) return false;
+    if (!env_is_one("STRATA_Q4_HC_WAVE32_FUSE")) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
     return hc_dev_is_warp32(dev);

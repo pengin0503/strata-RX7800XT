@@ -21,6 +21,7 @@ import json
 import math
 import os
 import queue
+import signal
 import statistics
 import subprocess
 import sys
@@ -143,8 +144,10 @@ class Engine:
             if rocm_dirs:
                 existing = [p for p in env.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p]
                 env["LD_LIBRARY_PATH"] = os.pathsep.join(existing + [d for d in rocm_dirs if d not in existing])
+        kw = ({"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+              if os.name == "nt" else {"start_new_session": True})
         self.p = subprocess.Popen([exe, "--serve", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                  env=env, cwd=cwd, bufsize=0)
+                                  env=env, cwd=cwd, bufsize=0, **kw)
         self.q: queue.Queue = queue.Queue()
         threading.Thread(target=self._pump, daemon=True).start()
 
@@ -183,12 +186,36 @@ class Engine:
                 try:
                     self.p.wait(timeout=30)
                 except subprocess.TimeoutExpired:
+                    pid = getattr(self.p, "pid", None)
                     try:
-                        self.p.terminate()
+                        if os.name != "nt" and isinstance(pid, int) and pid > 0 and pid != os.getpid():
+                            try:
+                                os.killpg(pid, signal.SIGTERM)
+                            except OSError:
+                                self.p.terminate()
+                        else:
+                            self.p.terminate()
                         self.p.wait(timeout=5)
                     except subprocess.TimeoutExpired:
                         try:
-                            self.p.kill()
+                            if os.name != "nt" and isinstance(pid, int) and pid > 0 and pid != os.getpid():
+                                try:
+                                    os.killpg(pid, signal.SIGKILL)
+                                except OSError:
+                                    self.p.kill()
+                            elif os.name == "nt" and isinstance(pid, int) and pid > 0:
+                                try:
+                                    subprocess.run(
+                                        ["taskkill", "/T", "/F", "/PID", str(pid)],
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                        timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                                    )
+                                except Exception:          # noqa: BLE001
+                                    pass
+                                if self.p.poll() is None:
+                                    self.p.kill()
+                            else:
+                                self.p.kill()
                             self.p.wait(timeout=5)
                         except (OSError, subprocess.TimeoutExpired):
                             pass

@@ -28,6 +28,11 @@ import subprocess
 import sys
 import tempfile
 import time
+
+try:
+    from strata_control.atomic import replace as _atomic_replace
+except ImportError:
+    _atomic_replace = os.replace
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -576,7 +581,7 @@ class Ledger:
                 f.write(json.dumps(state, allow_nan=False))
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp, self.path)
+            _atomic_replace(tmp, self.path)
         except BaseException:
             with contextlib.suppress(OSError):
                 tmp.unlink()

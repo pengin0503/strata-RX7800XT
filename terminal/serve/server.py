@@ -328,6 +328,11 @@ from serve.structured import StructuredOutputError, prepare_format, validated_js
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
+from serve import image_source as image_source_api  # noqa: E402
+try:
+    from strata_control.atomic import replace as _atomic_replace  # noqa: E402
+except ImportError:
+    _atomic_replace = os.replace
 
 _OOM_RE = re.compile(r"out of memory", re.I)
 _GPU_OOM_RE = re.compile(r"cuda|hip|vram|gpu|graphics", re.I)
@@ -3747,6 +3752,9 @@ class Vision:
             if len(data) > IMAGE_URL_MAX:
                 raise ValueError(too_big)
             return data
+        policy = image_source_api.current_sources()
+        if policy is not None and not policy.local:
+            return image_source_api.load_image(source, policy)
         if low.startswith(("http://", "https://")):
             return Vision.download(source)
         is_file_uri = low.startswith("file://")
@@ -3757,15 +3765,19 @@ class Vision:
         if network_path(path) or host and not _LOCAL_HOST_RE.fullmatch(host):
             raise ValueError("an image file must be on this computer: network paths (\\\\host\\share, //host/share, "
                              "file://host/...) are not read")
-        if path and os.path.isfile(path):
+        if os.name == "nt" and path and image_source_api.windows_path_refused(path):
+            raise ValueError(f"the image path is not allowed on Windows: {path}")
+        if path:
             try:
-                if os.path.getsize(path) > IMAGE_URL_MAX:
-                    raise ValueError(too_big)
-                with open(path, "rb") as fh:
-                    data = fh.read(IMAGE_URL_MAX + 1)
-                if len(data) > IMAGE_URL_MAX:
-                    raise ValueError(too_big)
-                return data
+                fd = os.open(path, image_source_api._open_flags() | getattr(os, "O_NOFOLLOW", 0))
+            except FileNotFoundError:
+                raise ValueError("an image must be a data: URL, an http(s) URL or a local file path") from None
+            except OSError as e:
+                raise ValueError(f"the image could not be read from {path} ({e})") from None
+            try:
+                return image_source_api._read_handle(fd, IMAGE_URL_MAX)
+            except OverflowError:
+                raise ValueError(too_big) from None
             except OSError as e:
                 raise ValueError(f"the image could not be read from {path} ({e})") from None
         raise ValueError("an image must be a data: URL, an http(s) URL or a local file path")
@@ -3780,7 +3792,19 @@ class Vision:
         import ssl
         import urllib.parse
 
+        policy = image_source_api.current_sources()
+        if policy is not None and not policy.local:
+            return image_source_api.load_image(url, policy)
         too_big = f"the image URL's file is over {IMAGE_URL_MAX >> 20} MiB"
+        timeout_s = float(image_source_api.READ_TIMEOUT_S)
+        deadline = time.monotonic() + timeout_s
+
+        def _remaining() -> float:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError(f"the image URL did not finish within {timeout_s:.0f} s")
+            return left
+
         host, port, addresses = Vision._validate_public_http_url(url)
         pinned = {"host": host, "port": port, "addrs": addresses, "hops": 0}
 
@@ -3794,10 +3818,11 @@ class Vision:
                 last_err = OSError("no address")
                 sock = None
                 for ip in self._addrs:
+                    left = _remaining()
                     family = socket.AF_INET6 if ":" in ip else socket.AF_INET
                     s = socket.socket(family, socket.SOCK_STREAM)
                     try:
-                        s.settimeout(self.timeout)
+                        s.settimeout(left)
                         s.connect((ip, self.port))
                         sock = s
                         break
@@ -3807,6 +3832,7 @@ class Vision:
                 if sock is None:
                     raise last_err
                 try:
+                    sock.settimeout(_remaining())
                     self.sock = self._tls_ctx.wrap_socket(sock, server_hostname=self.host) if self._tls_ctx else sock
                 except BaseException:
                     sock.close()
@@ -3823,7 +3849,7 @@ class Vision:
                 cur_host, cur_port, cur_addrs = pinned["host"], pinned["port"], list(pinned["addrs"])
 
                 def _factory(_h, **kw):
-                    return _PinnedImageConnection(cur_host, cur_port, cur_addrs, tls_ctx, timeout=kw.get("timeout", 60))
+                    return _PinnedImageConnection(cur_host, cur_port, cur_addrs, tls_ctx, timeout=_remaining())
 
                 return self.do_open(_factory, req)
 
@@ -3838,6 +3864,7 @@ class Vision:
 
         class _SafeImageRedirectHandler(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, req, fp, code, msg, headers, newurl):
+                _remaining()
                 pinned["hops"] += 1
                 if pinned["hops"] > 5:
                     raise ValueError("the image URL redirected too many times")
@@ -3851,11 +3878,25 @@ class Vision:
             _SafeImageRedirectHandler(),
         )
         try:
-            with opener.open(urllib.request.Request(url, headers={"User-Agent": "strata"}), timeout=60) as r:
+            with opener.open(urllib.request.Request(url, headers={"User-Agent": "strata"}), timeout=_remaining()) as r:
                 size = r.headers.get("Content-Length") or ""
                 if size.isdigit() and int(size) > IMAGE_URL_MAX:
                     raise ValueError(too_big)
-                data = r.read(IMAGE_URL_MAX + 1)
+                parts = []
+                total = 0
+                raw_sock = getattr(getattr(getattr(r, "fp", None), "raw", None), "_sock", None)
+                while True:
+                    left = _remaining()
+                    if raw_sock is not None:
+                        raw_sock.settimeout(left)
+                    chunk = r.read(min(65536, IMAGE_URL_MAX + 1 - total))
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > IMAGE_URL_MAX:
+                        raise ValueError(too_big)
+                    parts.append(chunk)
+                data = b"".join(parts)
         except (OSError, HTTPException) as e:
             raise ValueError(f"the image URL could not be read: {e}") from None
         if len(data) > IMAGE_URL_MAX:
@@ -5735,22 +5776,36 @@ class Service:
 
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
-        self.shared = clean_shared_defaults(defaults, hy4=self.hy4)
-        if self.shared_path:
-            try:
-                if self.shared:
-                    target = Path(self.shared_path)
-                    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
-                    try:
-                        tmp.write_text(json.dumps(self.shared, indent=1), encoding="utf-8")
-                        os.replace(tmp, target)
-                    finally:
-                        tmp.unlink(missing_ok=True)
-                else:
-                    Path(self.shared_path).unlink(missing_ok=True)
-            except OSError as e:
-                print(f"[strata] could not save the shared settings: {e}", flush=True)
-        return self.shared
+        cleaned = clean_shared_defaults(defaults, hy4=self.hy4)
+        with self.config_lock:
+            self.shared = cleaned
+            if self.shared_path:
+                try:
+                    if self.shared:
+                        target = Path(self.shared_path)
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+                        fd_owned = True
+                        try:
+                            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                                fd_owned = False
+                                fh.write(json.dumps(self.shared, indent=1))
+                                fh.flush()
+                                os.fsync(fh.fileno())
+                            _atomic_replace(tmp_name, target)
+                            tmp_name = None
+                        finally:
+                            if fd_owned:
+                                with contextlib.suppress(OSError):
+                                    os.close(fd)
+                            if tmp_name is not None:
+                                with contextlib.suppress(OSError):
+                                    os.unlink(tmp_name)
+                    else:
+                        Path(self.shared_path).unlink(missing_ok=True)
+                except OSError as e:
+                    print(f"[strata] could not save the shared settings: {e}", flush=True)
+            return self.shared
 
     def effort_default(self) -> str | None:  # (see also thinking_level_line, the start-up line that says the same)
         """The thinking level of a request that names none: the Chat settings shared with apps first, then the config's
@@ -6132,9 +6187,9 @@ class Service:
                     try:
                         if cancel is not None and cancel.is_set():
                             raise ClientGone()
-                        if self.offline and src.startswith(("http://", "https://")):
+                        if self.offline and src.lower().startswith(("http://", "https://")):
                             raise ValueError("offline mode cannot download an image URL")
-                        if src.startswith(("http://", "https://")):
+                        if src.lower().startswith(("http://", "https://")):
                             src = fetched[item["source"]] = Vision.download(src)   # outside the FIFO, as in prepare()
                         if self.vision is not None:
                             with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
@@ -6194,7 +6249,7 @@ class Service:
             kind_mod = inkling_kind if self.inkling else hy4_kind
             if (getattr(self.engine, "info", None) or {}).get("images") != 1:
                 raise ValueError(kind_mod.NO_IMAGES_REPLY)
-            if self.offline and any(src.startswith(("http://", "https://")) for src in images):
+            if self.offline and any(src.lower().startswith(("http://", "https://")) for src in images):
                 raise ValueError("offline mode cannot download an image URL; send a data: image instead")
             sizes: list[int] = []
 
@@ -6234,7 +6289,7 @@ class Service:
                 self.embeddings.hy4 = written
             images = []
         if images:
-            if self.offline and any(src.startswith(("http://", "https://")) for src in images):
+            if self.offline and any(src.lower().startswith(("http://", "https://")) for src in images):
                 raise ValueError("offline mode cannot download an image URL; send a data: image instead")
             if self.vision is None:
                 raise ValueError("this server was started without the vision encoder (run setup again and choose "
@@ -6245,7 +6300,7 @@ class Service:
                 if cancel is not None and cancel.is_set():
                     raise ClientGone()
                 return fetched[src] if src in fetched else Vision.download(src) \
-                    if src.startswith(("http://", "https://")) else src
+                    if src.lower().startswith(("http://", "https://")) else src
             images = [fetch(src) for src in images]
             if isinstance(self.vision, Hy4FlashPictures):
                 ids, self.embeddings.path = self.vision.build(ids, [Vision.load(src) if isinstance(src, str) else src for src in images])
@@ -8817,24 +8872,35 @@ def make_handler(svc: Service):
         def _foreign_origin(self) -> bool:
             """A web page of another origin sent this.  The Origin must be this server's own address (host and port),
             or an origin the config trusts (trusted_origins: the web app behind a reverse proxy or tunnel); no Origin
-            is a client that is no browser.  Headers a proxy adds (X-Forwarded-*, CF-Ray, CF-Connecting-IP) prove
-            nothing about the page that sent the request, so they open nothing."""
-            origin = (self.headers.get("Origin") or "").rstrip("/")
-            return bool(origin) and origin.split("://", 1)[-1] != self.headers.get("Host", "") and \
-                origin not in svc.trusted_origins
+            is a client that is no browser.  An empty Origin header or a cross-site Sec-Fetch-Site is foreign.
+            Headers a proxy adds (X-Forwarded-*, CF-Ray, CF-Connecting-IP) prove nothing about the page that sent
+            the request, so they open nothing."""
+            raw_origin = self.headers.get("Origin") if self.headers is not None else None
+            if raw_origin is not None:
+                origin = raw_origin.strip().rstrip("/")
+                if not origin:
+                    return True
+                return origin.split("://", 1)[-1] != self.headers.get("Host", "") and \
+                    origin not in svc.trusted_origins
+            sec_fetch_sites = image_source_api._header_get_all(self.headers, "Sec-Fetch-Site") if self.headers is not None else []
+            return any(str(v).strip().lower() not in ("", "none", "same-origin") for v in sec_fetch_sites)
 
         def _no_local_images(self, messages):
-            """A web page of another origin must not have a file on this computer read as an image.  Without an
-            api_key, _foreign_page refuses such a page unless cors_origins lets it in - and a page cors_origins lets
-            in (["*"]: every page) could name any file and, CORS allowing, read what the model says about it.  data:
-            and http(s) images are the page's own to send; files come from Strata's own page, a trusted origin or a
-            client that is no browser.  ValueError (a 400)."""
+            """A web page of another origin or a remote/proxied client must not have a file on this computer read as
+            an image.  Without an api_key, _foreign_page refuses such a page unless cors_origins lets it in - and a
+            page cors_origins lets in (["*"]: every page) could name any file and, CORS allowing, read what the model
+            says about it.  data: and http(s) images are the page's own to send; files come from Strata's own page,
+            a trusted origin or a local non-proxied client that is no browser.  ValueError (a 400)."""
             has_local_img = any(not src.lower().startswith(("data:", "http://", "https://")) for src in images_of(messages))
-            peer_ip = (self.client_address[0] if getattr(self, "client_address", None) else "") or ""
-            is_loopback_peer = peer_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
-            if has_local_img and not is_loopback_peer:
+            if not has_local_img:
+                return
+            peer_ip = image_source_api.peer_of(getattr(self, "client_address", None))
+            if not image_source_api.loopback_peer(peer_ip):
                 raise ValueError("a non-loopback client cannot have a file on this computer read as an image: send it as a data: URL")
-            if self._foreign_origin() and has_local_img:
+            header_names = [str(k).lower().replace("_", "-") for k in (self.headers.keys() if self.headers is not None else ())]
+            if any(n in image_source_api.FORWARDING_HEADERS or n.startswith(image_source_api.FORWARDING_PREFIXES) for n in header_names):
+                raise ValueError("a proxied request cannot have a file on this computer read as an image: send it as a data: URL")
+            if self._foreign_origin():
                 raise ValueError("a web page of another origin cannot have a file on this computer read as an "
                                  "image: send it as a data: URL (or add the page's origin to the config's "
                                  "trusted_origins)")
@@ -9066,9 +9132,10 @@ def make_handler(svc: Service):
             except OSError:
                 self._note(outcome="disconnected")
                 svc.note_client_disconnect(cancel)           # client went away: stop the engine
-                chunks.close()
             except EngineDied as e:                          # mid-stream: say so, then end the stream properly
                 self._chat_failed(died_note(e))
+            except EngineNonFinite as e:                     # #879, twice: not the request's fault
+                self._chat_failed(str(e))
             except QueueWaitExpired as e:
                 self._chat_failed(str(e), "rate_limit_error", "queue_wait_timeout")
             except StructuredOutputError as e:
@@ -9081,6 +9148,8 @@ def make_handler(svc: Service):
                 raise
             except Exception:                                # no silent end: the client would take it for a whole answer
                 self._chat_failed(self._stream_crashed())
+            finally:
+                chunks.close()
 
         def _stream_crashed(self):
             """An unexpected error in a started stream: the traceback for the log, a plain sentence for the client."""
@@ -9211,9 +9280,10 @@ def make_handler(svc: Service):
             except OSError:
                 self._note(outcome="disconnected")
                 svc.note_client_disconnect(cancel)           # client went away: stop the engine
-                items.close()
             except EngineDied as e:                          # mid-stream: response.failed, then the stream ends
                 self._responses_failed(asm, died_note(e), "server_error", send)
+            except EngineNonFinite as e:                     # #879, twice: not the request's fault
+                self._responses_failed(asm, str(e), "server_error", send)
             except ServerStopping as e:                      # server_error: ResponseErrorCode is a closed list
                 self._responses_failed(asm, str(e), "server_error", send)
             except QueueWaitExpired as e:
@@ -9228,6 +9298,8 @@ def make_handler(svc: Service):
                 raise
             except Exception:                                # no silent end: the client would take it for a whole answer
                 self._responses_failed(asm, self._stream_crashed(), "server_error", send)
+            finally:
+                items.close()
 
         def _responses_failed(self, asm, message, code, send):
             e = asm.failed(message, code)
@@ -9370,9 +9442,10 @@ def make_handler(svc: Service):
             except OSError:
                 self._note(outcome="disconnected")
                 svc.note_client_disconnect(cancel)
-                events.close()
             except EngineDied as e:                          # mid-stream: Anthropic's error event
                 self._anthropic_failed(died_note(e), "api_error")
+            except EngineNonFinite as e:                     # #879, twice: not the request's fault
+                self._anthropic_failed(str(e), "api_error")
             except QueueWaitExpired as e:
                 self._anthropic_failed(str(e), "rate_limit_error", code="queue_wait_timeout")
             except ValueError as e:                          # the engine's ERR after the stream started
@@ -9383,6 +9456,8 @@ def make_handler(svc: Service):
                 raise
             except Exception:                                # no silent end: the client would take it for a whole answer
                 self._anthropic_failed(self._stream_crashed(), "api_error")
+            finally:
+                events.close()
 
         def _anthropic_failed(self, message, kind, code=None):
             err = {"type": "error", "error": {"type": kind, **({"code": code} if code else {}), "message": message}}
@@ -9606,7 +9681,7 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
         log = cfg.get("log")
         if log:                                     # the normal engine writes the same log file: keep the split engine's
             try:
-                os.replace(log, str(log) + ".split-engine")
+                _atomic_replace(log, str(log) + ".split-engine")
             except OSError:
                 pass
         print(f"[strata] The all-cards split engine could not start ({why}). Starting the normal layer split instead.", flush=True)

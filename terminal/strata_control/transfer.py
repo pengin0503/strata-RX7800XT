@@ -267,15 +267,37 @@ def hf_auth_headers(url: str, environ=None) -> dict[str, str]:
     return {"Authorization": f"Bearer {tok}"}
 
 
+def _is_local_or_private(host: str) -> bool:
+    h = (host or "").strip().lower()
+    if not h:
+        return False
+    if _is_loopback(h) or h.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return bool(ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_unspecified or ip.is_reserved)
+
+
 class _PolicyRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old_p = urllib.parse.urlparse(req.full_url)
+        new_p = urllib.parse.urlparse(newurl)
+        if old_p.scheme.lower() == "https" and new_p.scheme.lower() == "http":
+            raise TransferError(f"refusing redirect that downgrades https to http ({newurl})")
+        old_host = (old_p.hostname or "").strip().lower()
+        new_host = (new_p.hostname or "").strip().lower()
+        if old_host and not _is_loopback(old_host) and _is_local_or_private(new_host):
+            raise TransferError(
+                f"refusing redirect from remote host {old_host!r} to local/private address {new_host!r}"
+            )
         check_url_policy(newurl)
         out = super().redirect_request(req, fp, code, msg, headers, newurl)
         if out is not None:
-            old_p = urllib.parse.urlparse(req.full_url)
-            new_p = urllib.parse.urlparse(newurl)
-            if (old_p.scheme.lower(), (old_p.hostname or "").lower(), old_p.port) != (
-                    new_p.scheme.lower(), (new_p.hostname or "").lower(), new_p.port):
+            if (old_p.scheme.lower(), old_host, old_p.port) != (
+                    new_p.scheme.lower(), new_host, new_p.port):
                 out.remove_header("Authorization")
                 out.unredirected_hdrs.pop("Authorization", None)
         return out

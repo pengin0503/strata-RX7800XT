@@ -6,6 +6,8 @@
 (function (root) {
   const escape = (s) => String(s).replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
   const escaped = (s, i) => { let n = 0; while (i > 0 && s[--i] === "\\") n++; return n % 2 === 1; };
+  const FENCE_OPEN_RE = / {0,3}(`{3,}|~{3,})[^\n]*\n/y;
+  const TICKS_RE = /`+/y;
 
   // split(text) -> [{raw}, {source, display, raw}, {raw, incomplete: true}, ...]
   // \( \) and $x$ are inline, \[ \] and $$ $$ are display. Code (fences, `spans`), Markdown link targets and prices ($5 and
@@ -15,14 +17,21 @@
     const push = (end, math) => { if (start < i) parts.push({raw: text.slice(start, i)}); parts.push(math); start = i = end; };
     while (i < text.length) {
       // Code takes precedence, including incomplete fences while streaming.
-      const fence = (i === 0 || text[i - 1] === "\n") && text.slice(i).match(/^ {0,3}(`{3,}|~{3,})[^\n]*\n/);
+      let fence = null;
+      if (i === 0 || text[i - 1] === "\n") {
+        FENCE_OPEN_RE.lastIndex = i;
+        fence = FENCE_OPEN_RE.exec(text);
+      }
       if (fence) {
         const marker = fence[1][0], count = fence[1].length;
-        const end = new RegExp("^ {0,3}" + marker + "{" + count + ",}[ \\t]*(?:\\n|$)", "m").exec(text.slice(i + fence[0].length));
-        i = end ? i + fence[0].length + end.index + end[0].length : text.length; continue;
+        const endRe = new RegExp("^ {0,3}" + marker + "{" + count + ",}[ \\t]*(?:\\n|$)", "gm");
+        endRe.lastIndex = i + fence[0].length;
+        const end = endRe.exec(text);
+        i = end ? end.index + end[0].length : text.length; continue;
       }
       if (text[i] === "`" && !escaped(text, i)) {
-        const ticks = text.slice(i).match(/^`+/)[0]; let end = text.indexOf(ticks, i + ticks.length);
+        TICKS_RE.lastIndex = i;
+        const ticks = TICKS_RE.exec(text)[0]; let end = text.indexOf(ticks, i + ticks.length);
         while (end >= 0 && (text[end - 1] === "`" || text[end + ticks.length] === "`")) end = text.indexOf(ticks, end + ticks.length);
         i = end < 0 ? text.length : end + ticks.length; continue;
       }

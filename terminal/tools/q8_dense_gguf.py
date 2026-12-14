@@ -73,15 +73,34 @@ def shards_of(path: Path) -> list[Path]:
 def jobs_of(r) -> list:
     """The shard's convertible tensors and where each one's type/offset fields sit in its tensor-info block."""
     data_start, mm, jobs = r.data_offset, r.data, []
+    mm_len = len(mm)
     for t in r.tensors:
         if not is_target(t.name) or int(t.tensor_type) == int(QT.Q8_0):
             continue
         p = t.field.offset                                   # the tensor-info entry: name, n_dims, dims, type, offset
+        if p < 0 or p + 8 > mm_len:
+            raise ValueError(f"{t.name}: tensor-info name length out of bounds (offset={p}, size={mm_len})")
         nlen = struct.unpack_from("<Q", mm, p)[0]; p += 8
-        assert bytes(mm[p:p + nlen]).decode() == t.name; p += nlen
-        ndim = struct.unpack_from("<I", mm, p)[0]; p += 4 + 8 * ndim
+        if nlen > mm_len - p:
+            raise ValueError(f"{t.name}: tensor-info name bytes out of bounds (offset={p}, nlen={nlen}, size={mm_len})")
+        if bytes(mm[p:p + nlen]).decode() != t.name:
+            raise ValueError(f"{t.name}: tensor-info name mismatch at offset {p}")
+        p += nlen
+        if p + 4 > mm_len:
+            raise ValueError(f"{t.name}: tensor-info ndim out of bounds (offset={p}, size={mm_len})")
+        ndim = struct.unpack_from("<I", mm, p)[0]; p += 4
+        dims_bytes = 8 * ndim
+        if dims_bytes > mm_len - p:
+            raise ValueError(f"{t.name}: tensor-info dims out of bounds (offset={p}, ndim={ndim}, size={mm_len})")
+        p += dims_bytes
+        if p + 12 > mm_len:
+            raise ValueError(f"{t.name}: tensor-info type/offset out of bounds (offset={p}, size={mm_len})")
         ttype, toff = struct.unpack_from("<IQ", mm, p)
-        assert ttype == int(t.tensor_type) and data_start + toff == t.data_offset, t.name
+        if ttype != int(t.tensor_type) or data_start + toff != t.data_offset:
+            raise ValueError(
+                f"{t.name}: tensor-info mismatch (type={ttype} vs {int(t.tensor_type)}, "
+                f"offset={data_start + toff} vs {t.data_offset})"
+            )
         if int(t.shape[0]) % 32:
             print(f"  {t.name}: rows of {int(t.shape[0])} are not whole Q8_0 blocks, kept")
             continue
@@ -96,7 +115,9 @@ def convert(src: Path, dst: Path, r, jobs) -> int:
     for t, p in jobs:
         f = to_f32(t)
         q = np.ascontiguousarray(quantize(f, QT.Q8_0)).view(np.uint8).reshape(-1)
-        assert q.nbytes == int(t.shape[0]) // 32 * 34 * int(t.shape[1]), t.name
+        expected_nbytes = int(t.shape[0]) // 32 * 34 * int(t.shape[1])
+        if q.nbytes != expected_nbytes:
+            raise ValueError(f"{t.name}: quantized byte size {q.nbytes} != expected {expected_nbytes}")
         back = dequantize(q, QT.Q8_0).reshape(f.shape)
         worst = max(worst, float(np.abs(back - f).max() / max(float(np.abs(f).max()), 1e-30)))
         blobs.append((t, p, q))
@@ -119,12 +140,18 @@ def convert(src: Path, dst: Path, r, jobs) -> int:
     v = GGUFReader(dst)                                      # every other tensor where it was, every new one as written
     conv = {t.name: blob for t, _, blob in blobs}
     orig = {t.name: t for t in r.tensors}
-    assert len(v.tensors) == len(r.tensors) and v.data_offset == data_start
+    if len(v.tensors) != len(r.tensors) or v.data_offset != data_start:
+        raise ValueError(
+            f"{dst}: verification failed (tensors={len(v.tensors)} vs {len(r.tensors)}, "
+            f"data_offset={v.data_offset} vs {data_start})"
+        )
     for t in v.tensors:
         if t.name in conv:
-            assert t.tensor_type == QT.Q8_0 and np.array_equal(np.asarray(t.data).view(np.uint8).reshape(-1), conv[t.name]), t.name
+            if t.tensor_type != QT.Q8_0 or not np.array_equal(np.asarray(t.data).view(np.uint8).reshape(-1), conv[t.name]):
+                raise ValueError(f"{t.name}: converted tensor verification failed")
         else:
-            assert t.tensor_type == orig[t.name].tensor_type and t.data_offset == orig[t.name].data_offset, t.name
+            if t.tensor_type != orig[t.name].tensor_type or t.data_offset != orig[t.name].data_offset:
+                raise ValueError(f"{t.name}: untouched tensor metadata changed")
     print(f"  wrote {dst} ({os.path.getsize(dst) / 2**30:.2f} GiB): {len(conv)} converted, {len(v.tensors) - len(conv)} "
           "untouched, offsets checked", flush=True)
     return len(conv)

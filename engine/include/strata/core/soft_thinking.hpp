@@ -214,7 +214,9 @@ public:
         const size_t cap = scratch_.size();
         size_t n = 0;
         for (size_t i = 0; i < count; ++i) {
-            if (probs[i] > 0.0f && token_ids[i] >= 0) insert_topk(n, cap, token_ids[i], probs[i]);
+            if (std::isfinite(probs[i]) && probs[i] > 0.0f && token_ids[i] >= 0) {
+                insert_topk(n, cap, token_ids[i], probs[i]);
+            }
         }
         if (n == 0) return make_discrete(sampled_token);
         return finalize_from_sorted_probs(n, emb_table, dtype, n_embd, out_emb, sampled_token);
@@ -236,10 +238,15 @@ public:
         const size_t cap = scratch_.size();
         size_t n = 0;
         for (size_t i = 0; i < vocab_size; ++i) {
-            insert_topk(n, cap, static_cast<int32_t>(i), logits[i]);
+            if (std::isfinite(logits[i])) {
+                insert_topk(n, cap, static_cast<int32_t>(i), logits[i]);
+            }
+        }
+        if (n == 0) {
+            return make_discrete((sampled_token >= 0) ? sampled_token : argmax_logit(logits, vocab_size));
         }
 
-        const float inv_temp = (temperature > 1e-6f) ? (1.0f / temperature) : 1.0f;
+        const float inv_temp = (std::isfinite(temperature) && temperature > 1e-6f) ? (1.0f / temperature) : 1.0f;
         const float max_l = scratch_[0].value;
         float sum_exp = 0.0f;
         for (size_t i = 0; i < n; ++i) {
@@ -272,6 +279,7 @@ private:
     }
 
     void insert_topk(size_t& n, size_t cap, int32_t tid, float val) noexcept {
+        if (cap == 0 || !std::isfinite(val)) return;
         size_t pos = 0;
         if (n < cap) {
             pos = n++;
@@ -299,11 +307,13 @@ private:
     static int32_t argmax_logit(const float* logits, size_t vocab_size) noexcept {
         if (!logits || vocab_size == 0) return -1;
         size_t best = 0;
-        float best_val = logits[0];
-        for (size_t i = 1; i < vocab_size; ++i) {
-            if (logits[i] > best_val) {
+        float best_val = 0.0f;
+        bool found = false;
+        for (size_t i = 0; i < vocab_size; ++i) {
+            if (std::isfinite(logits[i]) && (!found || logits[i] > best_val)) {
                 best_val = logits[i];
                 best = i;
+                found = true;
             }
         }
         return static_cast<int32_t>(best);
@@ -315,27 +325,52 @@ private:
         SoftStepResult res;
         const int32_t top1_id = scratch_[0].token_id;
         const float p_max = scratch_[0].value;
+        if (!std::isfinite(p_max) || p_max <= 0.0f) {
+            ++stats_.discrete_steps;
+            ++stats_.cold_stop_snaps;
+            res.mode = SoftStepMode::Discrete;
+            res.token_id = (sampled_token >= 0) ? sampled_token : top1_id;
+            res.active_k = 1;
+            res.cold_stop_triggered = true;
+            return res;
+        }
         const float p_thresh = cfg_.min_p * p_max;
 
         size_t kept = 1;
         float p_sum = p_max;
-        for (size_t i = 1; i < n && scratch_[i].value >= p_thresh; ++i) {
+        for (size_t i = 1; i < n && std::isfinite(scratch_[i].value) && scratch_[i].value >= p_thresh; ++i) {
             p_sum += scratch_[i].value;
             ++kept;
         }
 
-        const float inv_sum = (p_sum > 0.0f) ? (1.0f / p_sum) : 1.0f;
+        if (!std::isfinite(p_sum) || p_sum <= 0.0f) {
+            ++stats_.discrete_steps;
+            ++stats_.cold_stop_snaps;
+            res.mode = SoftStepMode::Discrete;
+            res.token_id = (sampled_token >= 0) ? sampled_token : top1_id;
+            res.active_k = 1;
+            res.cold_stop_triggered = true;
+            return res;
+        }
+
+        const float inv_sum = 1.0f / p_sum;
         float entropy = 0.0f;
+        bool weights_finite = std::isfinite(inv_sum);
         for (size_t i = 0; i < kept; ++i) {
             const float p = scratch_[i].value * inv_sum;
             scratch_[i].value = p;
+            if (!std::isfinite(p)) {
+                weights_finite = false;
+                break;
+            }
             if (p > 1e-12f) entropy -= p * std::log(p);
         }
 
-        res.entropy = entropy;
-        res.top1_prob = scratch_[0].value;
+        res.entropy = std::isfinite(entropy) ? entropy : 0.0f;
+        res.top1_prob = std::isfinite(scratch_[0].value) ? scratch_[0].value : 1.0f;
 
-        if (kept <= 1 || res.top1_prob >= (1.0f - cfg_.one_hot_eps) || entropy < cfg_.cold_stop_entropy) {
+        if (!weights_finite || !std::isfinite(entropy) || kept <= 1 ||
+            res.top1_prob >= (1.0f - cfg_.one_hot_eps) || entropy < cfg_.cold_stop_entropy) {
             ++stats_.discrete_steps;
             ++stats_.cold_stop_snaps;
             res.mode = SoftStepMode::Discrete;

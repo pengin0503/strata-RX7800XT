@@ -147,14 +147,14 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
 #if defined(__HIPCC__)
     // STRATA_SCORES_THREAD: 1 = on (gfx1100, gfx12), 0 = off, unset = on for gfx12 only (gfx1100: off, nothing measured here)
-    static const int thread_env = [] {
+    const int thread_env = [] {
         const char* value = std::getenv("STRATA_SCORES_THREAD");
         return value == nullptr ? -1 : (std::atoi(value) == 1 ? 1 : 0);
     }();
     // The bound is the ACTUAL live extent. A reserved 256K context never enables this by itself.
     if (thread_env != 0 && active_blocks >= 16385 && active_blocks <= max_blocks && nq >= 64 &&
         (scores_thread_arch() == 2 || (thread_env == 1 && scores_thread_arch() == 1))) {
-        static const bool trace_env = std::getenv("STRATA_SCORES_THREAD_TRACE") != nullptr;
+        const bool trace_env = std::getenv("STRATA_SCORES_THREAD_TRACE") != nullptr;
         static thread_local bool logged = false;
         if (!logged && (thread_env == -1 || trace_env)) {
             std::fprintf(stderr, "qsa exact thread: the prompt's block scorer runs as the four-lanes-per-query kernel (nq=%lld active_blocks=%lld "
@@ -230,7 +230,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
 #if defined(__HIPCC__)
     // AMD: the gfx12 (RDNA4) WMMA scorer, opt-in (STRATA_SELECT_WMMA=1): it selects slightly differently from the warp
     // kernel (254/256 queries the same), so the default keeps the warp kernel; every other target keeps it too (false)
-    static const bool wmma_on = [] {
+    const bool wmma_on = [] {
         const char* v = std::getenv("STRATA_SELECT_WMMA");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
@@ -240,17 +240,17 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
     // bits as =1), as on CUDA.  RX 6900 XT, 2x, 32K / 128K prompt: +1% over =1 (E457)
     // unset: -1.  The community switch (strata/core/amd_community.hpp, STRATA_AMD_COMMUNITY_TUNING, on by default) makes mode 2
     // the default on gfx103x only (RX 6000, where #3073's contributor measured it: 119K prompt -6.5%); any value of the variable wins.
-    static const int simt_env = [] {
+    const int simt_env = [] {
         const char* v = std::getenv("STRATA_SELECT_SIMT");
         return v == nullptr ? -1 : v[0] == '1' ? 1 : v[0] == '2' ? 2 : 0;
     }();
-    static const bool community_on = strata::amd_community::tuning_on();
+    const bool community_on = strata::amd_community::tuning_on();
     const int simt_v = simt_env >= 0 ? simt_env : (community_on && sel_gfx103_device() ? 2 : 0);
     // STRATA_SELECT_ALT_MIN_TOKENS=N: the simt / WMMA scorer acts only for a read whose reach is at least N tokens (blocks of R = 4);
     // a shorter one keeps the warp kernel.  On the R9700 (p620) neither scorer gains below ~24K tokens and simt2's values move more
     // there, so the gfx12 default sets it (arch_defaults.cpp); the community simt2 default of gfx103x starts at 28,672 tokens, just under the
     // 31K its contributor measured.  Unset: no limit for a scorer the user asked for.
-    static const int64_t alt_min_env = [] {
+    const int64_t alt_min_env = [] {
         const char* v = std::getenv("STRATA_SELECT_ALT_MIN_TOKENS");
         return v != nullptr && v[0] != 0 ? (int64_t) std::atoll(v) : (int64_t) -1;
     }();
@@ -292,24 +292,27 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
     }
 #else
     {   // sm_80 or newer (TF32 MMA); an older card keeps the warp kernel
-        static int cc_major[64] = {};
+        static std::atomic<int> cc_major[64] = {};
         int dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
-        if (cc_major[dev] == 0) {
+        int raw_major = cc_major[dev].load(std::memory_order_acquire);
+        if (raw_major == 0) {
             int major = 0;
             if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
                 cudaGetLastError();
                 return false;
             }
-            // STRATA_QSA_WARP=1|select (an A/B arm): the pre-sm_80 kernels on any card, as RTX 20 runs them
-            const char* w = std::getenv("STRATA_QSA_WARP");
-            cc_major[dev] = w && (!std::strcmp(w, "1") || !std::strcmp(w, "select")) ? 7 : strata::cc_major_of(major);
+            raw_major = major;
+            cc_major[dev].store(raw_major, std::memory_order_release);
         }
-        if (cc_major[dev] < 8) {
+        // STRATA_QSA_WARP=1|select (an A/B arm): the pre-sm_80 kernels on any card, as RTX 20 runs them
+        const char* w = std::getenv("STRATA_QSA_WARP");
+        const int eff_major = (w && (!std::strcmp(w, "1") || !std::strcmp(w, "select"))) ? 7 : strata::cc_major_of(raw_major);
+        if (eff_major < 8) {
             // no TF32 tensor cores: the FP32 tiled kernel, opt-in (STRATA_SELECT_SIMT=1): its sum order differs from the
             // warp kernel's, so the default stays the caller's warp kernel and the output bytes stay the same
             // STRATA_SELECT_SIMT=2: block_scores_simt2_kernel (the same bits as =1, larger tiles)
-            static const int simt = [] {
+            const int simt = [] {
                 const char* v = std::getenv("STRATA_SELECT_SIMT");
                 return v == nullptr ? 0 : v[0] == '1' ? 1 : v[0] == '2' ? 2 : 0;
             }();
@@ -317,7 +320,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
             const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
             if (simt == 2) {
                 // STRATA_SIMT2_TILE=2: 64 x 64 tiles (measured slower: 400K 3.00 vs 2.82 ms)
-                static const int tile = [] { const char* v = std::getenv("STRATA_SIMT2_TILE"); return v ? std::atoi(v) : 1; }();
+                const int tile = [] { const char* v = std::getenv("STRATA_SIMT2_TILE"); return v ? std::atoi(v) : 1; }();
                 if (tile != 2) {
                     const dim3 grid((unsigned) ((reach + 127) / 128), (unsigned) ((nq + 31) / 32));
                     if (grid.y > 65535) return false;
@@ -339,17 +342,20 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
                                      false);
         }
     }
-    static bool attr[64] = {};   // the shared-memory opt-in is per device (a layer split runs it on several)
+    static std::atomic<bool> attr[64] = {};   // the shared-memory opt-in is per device (a layer split runs it on several)
     int adev = 0;
-    cudaGetDevice(&adev);
+    if (cudaGetDevice(&adev) != cudaSuccess || adev < 0 || adev >= 64) {
+        cudaGetLastError();
+        return false;
+    }
     const int bytes = (TC_QT * TC_QS + TC_NB * TC_KS) * (int) sizeof(float);
-    if (!attr[adev]) {
+    if (!attr[adev].load(std::memory_order_acquire)) {
         if (cudaFuncSetAttribute(block_scores_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
             cudaSuccess) {
             cudaGetLastError();
             return false;
         }
-        attr[adev] = true;
+        attr[adev].store(true, std::memory_order_release);
     }
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     const int64_t per = (int64_t) TC_NB * TC_ITER;
@@ -396,11 +402,12 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
     // Per device (a layer split runs on several): 1 the cluster kernel runs here, 2 it does not. It needs sm_90+ (the
     // card's, or STRATA_EMULATE_CC's) AND code built for it: a build with only older code JIT-compiles their PTX, whose
     // copy of this kernel is a trap - the function's PTX version says which. `opt`: the dynamic shared memory opted in.
-    static int ok[64] = {};
-    static size_t opt[64] = {};
+    static std::atomic<int> ok[64] = {};
+    static std::atomic<size_t> opt[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
-    if (ok[dev] == 0) {
+    int ok_val = ok[dev].load(std::memory_order_acquire);
+    if (ok_val == 0) {
         int major = 0;
         cudaFuncAttributes fa{};
         const bool code = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
@@ -408,10 +415,11 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
                           cudaFuncGetAttributes(&fa, block_topk_cluster_kernel) == cudaSuccess && fa.ptxVersion >= 90 &&
                           fa.binaryVersion >= 90;
         cudaGetLastError();
-        ok[dev] = code ? 1 : 2;
+        ok_val = code ? 1 : 2;
+        ok[dev].store(ok_val, std::memory_order_release);
     }
-    if (ok[dev] != 1) return false;
-    if (smem > opt[dev]) {   // a larger capacity: opt in, and check that a cluster of CL_N such CTAs can be resident
+    if (ok_val != 1) return false;
+    if (smem > opt[dev].load(std::memory_order_acquire)) {   // a larger capacity: opt in, and check that a cluster of CL_N such CTAs can be resident
         int clusters = 0;
         cudaLaunchConfig_t q{};
         cudaLaunchAttribute qa[1];
@@ -430,7 +438,9 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
             cudaGetLastError();
             return false;    // this capacity takes the one-CTA kernels; a smaller one may still fit
         }
-        opt[dev] = smem;
+        size_t prev = opt[dev].load(std::memory_order_relaxed);
+        while (prev < smem &&
+               !opt[dev].compare_exchange_weak(prev, smem, std::memory_order_release, std::memory_order_relaxed)) {}
     }
     cudaLaunchConfig_t cfg{};
     cudaLaunchAttribute at[1];
@@ -459,7 +469,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
 #if !defined(__HIPCC__)
     // sm_90+: a cluster of CL_N CTAs per query for the calls of a few queries (decode windows); the same ids.
     // STRATA_QSA_CLUSTER=0: the one-CTA kernels below
-    static const bool cluster = env_default_on("STRATA_QSA_CLUSTER");
+    const bool cluster = env_default_on("STRATA_QSA_CLUSTER");
     if (cluster && !old && nq <= CL_MAXQ && qsa_block_topk_cluster(scores, steps, nq, max_blocks, cap, s, ids, stream))
         return;
 #endif
@@ -482,10 +492,10 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     // TK_T * TK_PER registers. Use the prefill bound on sm_75, keeping max_blocks as the score-row stride.
     // Other CUDA devices keep 0.1.32's capacity rule: #337 was measured on RDNA4, and RTX 5070 64K prompts were
     // 1-3% slower. Decode/captured graphs omit the bound and never query the device here.
-    static const bool capacity_guard = std::getenv("STRATA_TOPK_CAPACITY_GUARD") != nullptr;
+    const bool capacity_guard = std::getenv("STRATA_TOPK_CAPACITY_GUARD") != nullptr;
     // STRATA_TOPK_ACTIVE_ANY=1 (tests): the Turing dispatch on any CUDA card, so qsa_topk_active_parity checks it
     // on whatever card runs the tests (the kernels are the same on every architecture)
-    static const bool any_card = [] { const char* v = std::getenv("STRATA_TOPK_ACTIVE_ANY"); return v && v[0] == '1'; }();
+    const bool any_card = [] { const char* v = std::getenv("STRATA_TOPK_ACTIVE_ANY"); return v && v[0] == '1'; }();
     const bool counted = !capacity_guard && active_blocks > 0 && active_blocks <= max_blocks &&
                          (any_card || topk_active_turing_device());
 #endif
@@ -494,7 +504,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
 #if defined(__HIPCC__)
     // gfx1201: below ~28K cells (7,168 blocks) the 1,024-thread kernel's fixed cost loses to the ref.  STRATA_TOPK_REG_MIN_BLOCKS
     // moves the line (0: the register kernel always); gfx1151's table sets 4096, the crossover with the cooperative scan
-    static const int64_t kRegMinBlocks = [] {
+    const int64_t kRegMinBlocks = [] {
         const char* v = std::getenv("STRATA_TOPK_REG_MIN_BLOCKS");
         return v != nullptr ? (int64_t) std::atoll(v) : (int64_t) 7168;
     }();
@@ -517,7 +527,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     // same ids.  STRATA_TOPK_STREAM=0 restores the register kernel there.
     // campaign3: on HIP too (was CUDA-only; gfx11 has no sm_90 cluster path and fell to the ref radix past the
     // register kernel's reach - the deep-decode top-k cost).  Same ids as the ref kernel.
-    static const bool turing_wide = [] {
+    const bool turing_wide = [] {
         const char* v = std::getenv("STRATA_TOPK_STREAM");
         return v == nullptr || v[0] != '0';
     }();
@@ -542,7 +552,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
 // default-OFF on ROCm/HIP (__HIP_PLATFORM_AMD__ / gfx1101) so default ΔKLD=0.0.
 // `sms`: the device's multiprocessors / CUs (the grid: as many CTAs as fit on each).
 static bool scores_dx_device(int& sms) {
-    static const int env = [] {
+    const int env = [] {
         const char* v = std::getenv("STRATA_SCORES_DX");
         return v == nullptr || *v == '\0' ? -1 : std::atoi(v);
     }();
@@ -573,7 +583,7 @@ static bool scores_dx_device(int& sms) {
 
 // Opt-in (default OFF, ΔKLD=0.0 when unset): PR #8527 NQ=16 single-pass block_scores_dx.
 static bool scores_dx_nq16_on() {
-    static const bool on = env_is_1("STRATA_SCORES_DX_NQ16");
+    const bool on = env_is_1("STRATA_SCORES_DX_NQ16");
     return on;
 }
 
@@ -589,8 +599,11 @@ static bool scores_dx_launch(const float* pooled, const float* q_idx, const int3
 #endif
     static thread_local int per_sm[64][17] = {};          // CTAs per multiprocessor, by device and NQ (1..8, 16)
     int dev = 0;
-    cudaGetDevice(&dev);
-    int& occ = per_sm[dev & 63][NQ];
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        cudaGetLastError();
+        return false;
+    }
+    int& occ = per_sm[dev][NQ];
     if (occ == 0) {
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
         const auto* p = qsa_device_props_for(dev);
@@ -650,7 +663,7 @@ static bool qsa_block_scores_dx(const float* pooled, const float* dead, const fl
 // STRATA_TOPK_MULTI: 0 off, 1 on for any CUDA or ROCm/HIP Wave32 card and capacity; unset: on for CUDA cc 6.x/7.0
 // past the register kernel's reach, default-OFF on ROCm/HIP (__HIP_PLATFORM_AMD__ / gfx1101) so default ΔKLD=0.0.
 static int topk_multi_mode() {
-    static const int env = [] {
+    const int env = [] {
         const char* v = std::getenv("STRATA_TOPK_MULTI");
         return v == nullptr || *v == '\0' ? -1 : std::atoi(v);
     }();
@@ -680,7 +693,7 @@ static bool qsa_block_topk_multi(const float* scores, const int32_t* steps, int6
                                  int32_t* ids, void* stream, int32_t* scratch) {
     // CTAs per query from the capacity (the grid is fixed in a captured graph; each CTA's share follows n_bid): one per
     // 2,048 blocks, at most MT_NMAX. STRATA_TOPK_MULTI_N: a fixed count (tests)
-    static const int n_env = [] { const char* v = std::getenv("STRATA_TOPK_MULTI_N"); return v ? std::atoi(v) : 0; }();
+    const int n_env = [] { const char* v = std::getenv("STRATA_TOPK_MULTI_N"); return v ? std::atoi(v) : 0; }();
     int64_t n = n_env > 0 ? n_env : (max_blocks + 2047) / 2048;
     n = n < 1 ? 1 : n > MT_NMAX ? MT_NMAX : n;
     const dim3 grid((unsigned) n, (unsigned) nq);

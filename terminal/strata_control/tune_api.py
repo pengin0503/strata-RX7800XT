@@ -24,7 +24,9 @@ a configuration that answers faster and wrongly is not an improvement.
 from __future__ import annotations
 
 import json
+import os
 import re
+import signal
 import subprocess
 import time
 import urllib.error
@@ -35,6 +37,12 @@ from typing import Any
 from strata_control import loopback
 from strata_control.childenv import quiet_crash_env
 from strata_control.tune_engine import EngineMeasurement, MeasurementError, process_tree_peak_mib
+
+_LOG_REASON_RE = re.compile(
+    r"unknown argument|unrecognized|invalid value|error|refus|is required|cannot|failed",
+    re.IGNORECASE,
+)
+_LOG_TAIL_READ_BYTES = 64 * 1024
 
 
 class ApiHarness:
@@ -82,9 +90,10 @@ class ApiHarness:
                                                 delete=False)
         try:
             from serve import lifeline       # the worker (and the engine under it) end with this process
+            kw = {"start_new_session": True} if os.name != "nt" else {}
             self._proc = lifeline.popen(self._argv(), "worker", cwd=str(self.serve_dir),
                                         env=None if self.env is None else quiet_crash_env(dict(self.env)),
-                                        stdout=self._log, stderr=subprocess.STDOUT)
+                                        stdout=self._log, stderr=subprocess.STDOUT, **kw)
         except OSError as e:
             self.close()
             raise MeasurementError(f"the worker could not be started: {e}") from e
@@ -110,14 +119,16 @@ class ApiHarness:
         if self._log is None:
             return ""
         try:
-            text = Path(self._log.name).read_text(encoding="utf-8", errors="replace")
+            with Path(self._log.name).open("rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                fh.seek(max(0, size - _LOG_TAIL_READ_BYTES))
+                text = fh.read(_LOG_TAIL_READ_BYTES).decode("utf-8", errors="replace")
             if not text.strip():
                 return ""
             # The engine prints its reason first and a usage dump after it, so the last 500 characters of a
             # rejected flag are the middle of the usage text. Name the reason line(s) before the tail.
-            reasons = [line.strip() for line in text.splitlines()
-                       if re.search(r"unknown argument|unrecognized|invalid value|error|refus|is required|cannot|failed",
-                                    line, re.IGNORECASE)][:3]
+            reasons = [line.strip() for line in text.splitlines() if _LOG_REASON_RE.search(line)][:3]
             lead = f"; reason: {' | '.join(reasons)[:300]}" if reasons else ""
             return f"{lead}; log: {text[-limit:].strip()}"
         except OSError:
@@ -125,12 +136,36 @@ class ApiHarness:
 
     def close(self) -> None:
         if self._proc is not None and self._proc.poll() is None:
+            pid = getattr(self._proc, "pid", None)
             try:
-                self._proc.terminate()
+                if os.name != "nt" and isinstance(pid, int) and pid > 0 and pid != os.getpid():
+                    try:
+                        os.killpg(pid, signal.SIGTERM)
+                    except OSError:
+                        self._proc.terminate()
+                else:
+                    self._proc.terminate()
                 self._proc.wait(timeout=20)
             except subprocess.TimeoutExpired:
                 try:
-                    self._proc.kill()
+                    if os.name != "nt" and isinstance(pid, int) and pid > 0 and pid != os.getpid():
+                        try:
+                            os.killpg(pid, signal.SIGKILL)
+                        except OSError:
+                            self._proc.kill()
+                    elif os.name == "nt" and isinstance(pid, int) and pid > 0:
+                        try:
+                            subprocess.run(
+                                ["taskkill", "/T", "/F", "/PID", str(pid)],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                            )
+                        except Exception:                  # noqa: BLE001
+                            pass
+                        if self._proc.poll() is None:
+                            self._proc.kill()
+                    else:
+                        self._proc.kill()
                     self._proc.wait(timeout=5)
                 except (OSError, subprocess.TimeoutExpired):
                     pass
@@ -249,11 +284,12 @@ class ApiHarness:
                 f"{reasoning[:120]!r}")
 
         out_tokens = usage.get("completion_tokens")
-        if not isinstance(out_tokens, int) or out_tokens <= 0:
+        if isinstance(out_tokens, bool) or not isinstance(out_tokens, int) or out_tokens <= 0:
             # The server reports usage; counting frames here would be an estimate, and reporting an
             # estimate as a token count is how chunk counts get mistaken for tokens.
             raise MeasurementError("the worker reported no completion_tokens, so the rate is unknown")
         prompt_tokens = usage.get("prompt_tokens")
+        prompt_tokens_int = prompt_tokens if isinstance(prompt_tokens, int) and not isinstance(prompt_tokens, bool) else None
         decode_ms = duration_ms - ((first_token_at - started) * 1000.0 if first_token_at else 0.0)
         decode_ms = max(decode_ms, 0.001)
 
@@ -261,13 +297,13 @@ class ApiHarness:
         measurement = EngineMeasurement(
             tokens_per_s=round(out_tokens * 1000.0 / decode_ms, 4),
             decode_tokens_per_s=round(out_tokens * 1000.0 / decode_ms, 4),
-            prompt_tokens_per_s=(round(prompt_tokens * 1000.0 / max(
+            prompt_tokens_per_s=(round(prompt_tokens_int * 1000.0 / max(
                 (first_token_at - started) * 1000.0, 0.001), 4)
-                if isinstance(prompt_tokens, int) and prompt_tokens and first_token_at else None),
+                if prompt_tokens_int is not None and prompt_tokens_int > 0 and first_token_at else None),
             ttft_ms=round((first_token_at - started) * 1000.0, 2) if first_token_at else None,
             client_ttft_ms=round((first_token_at - started) * 1000.0, 2) if first_token_at else None,
             produced=out_tokens,
-            prompt_tokens=prompt_tokens if isinstance(prompt_tokens, int) else 0,
+            prompt_tokens=prompt_tokens_int if prompt_tokens_int is not None else 0,
             finish=finish or "unknown",
             source="worker-http-api",
             mode="api",

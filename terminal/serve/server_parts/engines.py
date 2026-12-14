@@ -398,15 +398,16 @@ def conversation_slots(engine) -> int | None:
         except ValueError:
             pass
     slots = (getattr(engine, "info", None) or {}).get("conversation_cache_slots")
-    return slots if isinstance(slots, int) else None
+    return slots if isinstance(slots, int) and not isinstance(slots, bool) else None
 
 
 def conversation_cache_view(info: dict, hist: list, totals: dict, parked: dict) -> dict:
     """#596: the Monitor's Conversation cache card: the parked conversations (the engine's opt-in
     --conversation-cache-mib: budget, slots, what its log says) and how much of the prompts the cache gave back."""
     mib = info.get("conversation_cache_mib")
+    mib_ok = isinstance(mib, int) and not isinstance(mib, bool)
     last = hist[-1] if hist else None
-    return {"enabled": isinstance(mib, int) and mib > 0, "budget_mib": mib if isinstance(mib, int) else None,
+    return {"enabled": mib_ok and mib > 0, "budget_mib": mib if mib_ok else None,
             "slots": info.get("conversation_cache_slots"), **parked,
             "requests": len(hist), "requests_reused": sum(1 for r in hist if (r.get("reused") or 0) > 0),
             "reused_tokens": totals.get("reused", 0), "prompt_tokens": totals.get("prompt_tokens", 0),

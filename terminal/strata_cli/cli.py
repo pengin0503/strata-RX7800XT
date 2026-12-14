@@ -1498,7 +1498,8 @@ def _bench_standard(a: argparse.Namespace, machine: bool) -> int:
             err_tmp = err_path.with_name(f"{err_path.name}.{os.getpid()}.tmp")
             try:
                 err_tmp.write_text(stop_problem + "\n", encoding="utf-8")
-                os.replace(err_tmp, err_path)
+                from strata_control import atomic
+                atomic.replace(err_tmp, err_path)
             finally:
                 err_tmp.unlink(missing_ok=True)
         except OSError:

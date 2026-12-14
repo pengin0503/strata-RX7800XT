@@ -11,6 +11,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+try:
+    from strata_control.atomic import replace as _atomic_replace
+except ImportError:
+    _atomic_replace = os.replace
+
 TOTALS_KEYS = (
     "requests",
     "prompt_tokens",
@@ -98,7 +103,7 @@ def totals_write_file(path: str | Path, totals: dict[str, Any]) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
-        os.replace(tmp, target)
+        _atomic_replace(tmp, target)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -115,7 +120,7 @@ def totals_reset_file(path: str | Path | None) -> Path | None:
     if not p.is_file():
         return None
     prev = p.with_suffix(".prev.json")
-    p.replace(prev)
+    _atomic_replace(p, prev)
     return prev
 
 

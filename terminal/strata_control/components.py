@@ -337,10 +337,8 @@ def safe_extract(archive: Path, destination: Path, *, fmt: str | None = None) ->
                 with source, target.open("wb") as out:
                     shutil.copyfileobj(source, out)
                 # Preserve the executable bit, which a bundled runtime or engine needs, and nothing
-                # else: the archive's own permission bits are not trusted for setuid or setgid.
-                mode = member.mode & 0o777
-                if mode:
-                    target.chmod(mode | (stat.S_IXUSR if mode & 0o100 else 0))
+                # else: the archive's own permission bits are not trusted for setuid, setgid, or group/world write.
+                target.chmod(0o755 if (member.mode & 0o111) else 0o644)
                 written.append(member.name)
     elif fmt == "zip":
         with zipfile.ZipFile(archive) as zf:
@@ -560,25 +558,46 @@ class ComponentStore:
         if have > artifact.bytes:
             partial.unlink(missing_ok=True)        # a stale file from a different artifact
             have = 0
+        from strata_control import transfer
+        try:
+            transfer.check_url_policy(artifact.url)
+        except transfer.TransferError as e:
+            raise ComponentError(str(e)) from e
         headers = {"Range": f"bytes={have}-"} if have else {}
         request = urllib.request.Request(artifact.url, headers=headers)
         mode = "ab" if have else "wb"
         try:
             from strata_control import netpolicy        # the network rule: 12 s, one retry with 30 s, clear failures at once; reads stall out after 60 s
+            open_fn = (
+                transfer._opener.open
+                if getattr(netpolicy.urlopen, "__module__", "") == netpolicy.__name__
+                and getattr(netpolicy.urlopen, "__name__", "") == "urlopen"
+                else netpolicy.urlopen
+            )
             try:
-                answer = netpolicy.open_url(netpolicy.urlopen, request)
+                answer = netpolicy.open_url(open_fn, request)
             except netpolicy.NetFailure as failure:
                 raise ComponentError(failure.headline("the " + artifact.name) + " " + failure.next_step()) from None
+            except transfer.TransferError as e:
+                raise ComponentError(str(e)) from e
             with answer as response:
                 if have and response.status != 206:
                     # The server ignored the range, so start again rather than appending to a prefix
                     # and producing a corrupt file that would fail verification much later.
                     have, mode = 0, "wb"
+                written = have
                 with partial.open(mode) as out:
                     while True:
                         block = response.read(1 << 20)
                         if not block:
                             break
+                        written += len(block)
+                        if artifact.bytes > 0 and written > artifact.bytes:
+                            out.close()
+                            partial.unlink(missing_ok=True)
+                            raise ComponentError(
+                                f"the download of {artifact.name} exceeded the manifest size of "
+                                f"{artifact.bytes} bytes; aborted")
                         out.write(block)
         except (urllib.error.URLError, OSError) as e:
             if tls.is_certificate_error(e):
@@ -587,11 +606,17 @@ class ComponentStore:
                 f"the download of {artifact.name} was interrupted after "
                 f"{partial.stat().st_size if partial.exists() else 0} of {artifact.bytes} bytes; "
                 f"the partial file is kept and a later attempt resumes it ({e})") from e
-        data = partial.read_bytes()
-        if len(data) != artifact.bytes:
+        actual_size = partial.stat().st_size if partial.exists() else 0
+        if artifact.bytes and actual_size != artifact.bytes:
             raise ComponentError(
-                f"the download of {artifact.name} is {len(data)} bytes but the manifest declares "
+                f"the download of {artifact.name} is {actual_size} bytes but the manifest declares "
                 f"{artifact.bytes}; the partial file is kept so a later attempt can resume it")
+        try:
+            artifact.verify_file(partial)
+        except ComponentError:
+            partial.unlink(missing_ok=True)
+            raise
+        data = partial.read_bytes()
         partial.unlink(missing_ok=True)
         return data
 

@@ -18,7 +18,38 @@ import sys
 import tarfile
 import time
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+
+
+def _safe_extract_tar(tf: tarfile.TarFile, dest: Path) -> None:
+    dest_resolved = dest.resolve()
+    members = tf.getmembers()
+    for m in members:
+        raw_name = m.name
+        if not raw_name or "\x00" in raw_name:
+            raise ValueError(f"unsafe tar member path: {raw_name!r}")
+        if raw_name.startswith(("/", "\\")) or PureWindowsPath(raw_name).drive or (len(raw_name) >= 2 and raw_name[1] == ":"):
+            raise ValueError(f"absolute or drive-qualified tar member path: {raw_name!r}")
+        parts = [p for p in raw_name.replace("\\", "/").split("/") if p not in ("", ".")]
+        if any(p == ".." for p in parts):
+            raise ValueError(f"path traversal in tar member: {raw_name!r}")
+        target = (dest_resolved.joinpath(*parts) if parts else dest_resolved).resolve()
+        if os.path.commonpath([str(dest_resolved), str(target)]) != str(dest_resolved):
+            raise ValueError(f"tar member escapes destination: {raw_name!r}")
+        if m.isdev() or m.ischr() or m.isblk() or m.isfifo():
+            raise ValueError(f"special device/FIFO entry in tar: {raw_name!r}")
+        if m.issym() or m.islnk():
+            link_raw = m.linkname
+            if not link_raw or "\x00" in link_raw or link_raw.startswith(("/", "\\")) or PureWindowsPath(link_raw).drive or (len(link_raw) >= 2 and link_raw[1] == ":"):
+                raise ValueError(f"unsafe link target in tar: {raw_name!r} -> {link_raw!r}")
+            base = target.parent if m.issym() else dest_resolved
+            link_target = (base / link_raw.replace("\\", "/")).resolve()
+            if os.path.commonpath([str(dest_resolved), str(link_target)]) != str(dest_resolved):
+                raise ValueError(f"link escape in tar: {raw_name!r} -> {link_raw!r}")
+    try:
+        tf.extractall(dest_resolved, members=members, filter="data")
+    except TypeError:
+        tf.extractall(dest_resolved, members=members)
 
 
 def free_gb(p: Path) -> float:
@@ -52,7 +83,7 @@ def main() -> int:
     if not (repo / "tools" / "image" / "qimage.py").is_file():
         repo.mkdir(exist_ok=True)
         with tarfile.open(root / "repo.tgz") as t:
-            t.extractall(repo)
+            _safe_extract_tar(t, repo)
     sys.path.insert(0, str(repo / "tools" / "image"))
     import qimage as QI
     src = root / f"sd-{backend}"
@@ -62,7 +93,7 @@ def main() -> int:
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir()
         with tarfile.open(root / "sdsrc.tgz") as t:
-            t.extractall(tmp)
+            _safe_extract_tar(t, tmp)
         shutil.move(str(next(tmp.iterdir())), str(src))
         tmp.rmdir()
     if not QI.source_ok(src):

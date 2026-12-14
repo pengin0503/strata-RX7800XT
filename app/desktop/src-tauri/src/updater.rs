@@ -16,10 +16,14 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(not(feature = "rx7800xt-custom"))]
+use std::sync::Mutex;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use tauri::AppHandle;
+#[cfg(not(feature = "rx7800xt-custom"))]
 use tauri_plugin_updater::UpdaterExt;
 
 /// Where an endpoint other than the one in `tauri.conf.json` may come from: a local test feed. Only loopback or https.
@@ -118,6 +122,7 @@ pub(crate) fn installer_cli_args(target_dir: Option<&Path>, temp_dir: Option<&Pa
 }
 
 /// Directory containing the currently running desktop executable.
+#[cfg(not(feature = "rx7800xt-custom"))]
 fn running_install_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let parent = exe.parent()?;
@@ -125,7 +130,7 @@ fn running_install_dir() -> Option<PathBuf> {
 }
 
 /// Windows: read the registered install folder from HKCU (`Software\Strata\Strata` or `Uninstall\Strata\InstallLocation`).
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "rx7800xt-custom")))]
 fn registered_install_dir() -> Option<PathBuf> {
     use std::ffi::OsString;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -173,11 +178,12 @@ fn registered_install_dir() -> Option<PathBuf> {
         .map(|s| PathBuf::from(strip_win_prefix(&s)))
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(feature = "rx7800xt-custom")))]
 fn registered_install_dir() -> Option<PathBuf> {
     None
 }
 
+#[cfg(not(feature = "rx7800xt-custom"))]
 fn install_location_fields() -> serde_json::Map<String, serde_json::Value> {
     let mut map = serde_json::Map::new();
     let running = running_install_dir();
@@ -198,6 +204,7 @@ fn install_location_fields() -> serde_json::Map<String, serde_json::Value> {
 }
 
 #[derive(Clone, Default)]
+#[cfg_attr(feature = "rx7800xt-custom", allow(dead_code))]
 struct Progress {
     state: &'static str,
     downloaded: u64,
@@ -206,11 +213,13 @@ struct Progress {
     error: Option<String>,
 }
 
+#[cfg(not(feature = "rx7800xt-custom"))]
 struct StagedUpdate {
     update: tauri_plugin_updater::Update,
     bytes: Vec<u8>,
 }
 
+#[cfg_attr(feature = "rx7800xt-custom", allow(dead_code))]
 impl Progress {
     fn json(&self) -> serde_json::Value {
         serde_json::json!({
@@ -226,6 +235,7 @@ pub struct Bridge {
     pub token: String,
 }
 
+#[cfg_attr(feature = "rx7800xt-custom", allow(dead_code))]
 fn endpoint_override() -> Option<String> {
     let url = std::env::var(ENDPOINT_ENV).ok()?;
     if url.starts_with("https://") || url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:") {
@@ -235,6 +245,7 @@ fn endpoint_override() -> Option<String> {
     }
 }
 
+#[cfg(not(feature = "rx7800xt-custom"))]
 fn updater_for(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
     match endpoint_override() {
         Some(url) => {
@@ -245,6 +256,7 @@ fn updater_for(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, String>
     }
 }
 
+#[cfg(not(feature = "rx7800xt-custom"))]
 async fn check(app: &AppHandle) -> Result<serde_json::Value, String> {
     let updater = updater_for(app)?;
     let mut out = match updater.check().await.map_err(|e| e.to_string())? {
@@ -259,16 +271,19 @@ async fn check(app: &AppHandle) -> Result<serde_json::Value, String> {
     Ok(out)
 }
 
+#[cfg(not(feature = "rx7800xt-custom"))]
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(not(feature = "rx7800xt-custom"))]
 fn record_error(progress: &Mutex<Progress>, message: String) {
     let mut p = lock_unpoisoned(progress);
     p.state = "error";
     p.error = Some(message);
 }
 
+#[cfg(not(feature = "rx7800xt-custom"))]
 async fn stage_download(app: &AppHandle, progress: &Arc<Mutex<Progress>>) -> Result<StagedUpdate, String> {
     let updater = updater_for(app)?;
     let update = match updater.check().await.map_err(|e| e.to_string())? {
@@ -291,6 +306,7 @@ async fn stage_download(app: &AppHandle, progress: &Arc<Mutex<Progress>>) -> Res
     Ok(StagedUpdate { update, bytes })
 }
 
+#[cfg(not(feature = "rx7800xt-custom"))]
 async fn apply_bytes(app: AppHandle, staged_update: StagedUpdate, progress: Arc<Mutex<Progress>>) {
     lock_unpoisoned(&progress).state = "installing";
     #[cfg(windows)]
@@ -316,6 +332,7 @@ async fn apply_bytes(app: AppHandle, staged_update: StagedUpdate, progress: Arc<
     }
 }
 
+#[cfg(not(feature = "rx7800xt-custom"))]
 async fn download_only(app: AppHandle, progress: Arc<Mutex<Progress>>, staged: Arc<Mutex<Option<StagedUpdate>>>) {
     match stage_download(&app, &progress).await {
         Ok(ready) => {
@@ -326,6 +343,7 @@ async fn download_only(app: AppHandle, progress: Arc<Mutex<Progress>>, staged: A
     }
 }
 
+#[cfg(not(feature = "rx7800xt-custom"))]
 async fn install(app: AppHandle, progress: Arc<Mutex<Progress>>, staged: Arc<Mutex<Option<StagedUpdate>>>) {
     let existing = lock_unpoisoned(&staged).take();
     let ready = match existing {
@@ -341,24 +359,46 @@ async fn install(app: AppHandle, progress: Arc<Mutex<Progress>>, staged: Arc<Mut
     apply_bytes(app, ready, progress).await;
 }
 
-/// Windows: write the verified installer to a temp folder and start it detached and outside the app's Job Object.
-/// Passes `/D=<running_install_dir>` as the final unquoted NSIS argument (#6573) so a manually relocated installation
-/// updates in place and refreshes Windows's registered install path instead of updating a stale old folder.
-#[cfg(windows)]
-fn launch_installer(version: &str, bytes: &[u8]) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    let temp = std::env::temp_dir();
+/// Create a fresh, per-run randomized update staging directory using `create_dir` so a
+/// pre-existing directory or symlink/reparse point at a predictable path is always refused.
+#[cfg_attr(any(not(windows), feature = "rx7800xt-custom"), allow(dead_code))]
+pub(crate) fn create_unique_update_dir(temp: &Path, version: &str) -> Result<PathBuf, String> {
     let safe_version: String = version
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
         .collect();
     let safe_version = safe_version.trim_matches('.');
-    let dir = temp.join(format!("strata-app-update-{}", if safe_version.is_empty() { "unknown" } else { safe_version }));
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let ver = if safe_version.is_empty() { "unknown" } else { safe_version };
+    let token = crate::random_token();
+    let nonce = token.get(..16).unwrap_or("0");
+    let dir = temp.join(format!("strata-app-update-{ver}-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&dir).map_err(|e| format!("could not create staging directory: {e}"))?;
+    let meta = std::fs::symlink_metadata(&dir).map_err(|e| format!("could not verify staging directory: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        let _ = std::fs::remove_dir(&dir);
+        return Err("refusing unsafe update staging directory".into());
+    }
+    Ok(dir)
+}
+
+/// Windows: write the verified installer to a fresh per-run temp folder and start it detached and outside the app's Job Object.
+/// Passes `/D=<running_install_dir>` as the final unquoted NSIS argument (#6573) so a manually relocated installation
+/// updates in place and refreshes Windows's registered install path instead of updating a stale old folder.
+#[cfg(all(windows, not(feature = "rx7800xt-custom")))]
+fn launch_installer(version: &str, bytes: &[u8]) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    let temp = std::env::temp_dir();
+    let dir = create_unique_update_dir(&temp, version)?;
     let installer = dir.join("installer.exe");
-    std::fs::write(&installer, bytes).map_err(|e| e.to_string())?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&installer)
+        .map_err(|e| e.to_string())?;
+    file.write_all(bytes).map_err(|e| e.to_string())?;
+    drop(file);
     let running = running_install_dir();
     let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let (base_args, d_arg) = installer_cli_args(running.as_deref(), Some(&temp), local_app_data.as_deref());
@@ -375,7 +415,7 @@ fn launch_installer(version: &str, bytes: &[u8]) -> Result<(), String> {
 }
 
 /// Elsewhere the plugin's own install is used (the installer replaces the app in place).
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(feature = "rx7800xt-custom")))]
 fn launch_installer(_version: &str, _bytes: &[u8]) -> Result<(), String> {
     Err("not Windows".into())
 }
@@ -436,7 +476,9 @@ fn handle(
     app: &AppHandle,
     token: &str,
     host_port: u16,
+    #[cfg(not(feature = "rx7800xt-custom"))]
     progress: &Arc<Mutex<Progress>>,
+    #[cfg(not(feature = "rx7800xt-custom"))]
     staged: &Arc<Mutex<Option<StagedUpdate>>>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -468,10 +510,20 @@ fn handle(
     let mut parts = request.split_whitespace();
     let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     match (method, path) {
+        #[cfg(feature = "rx7800xt-custom")]
+        ("GET" | "POST", p) if p.starts_with("/app-update/") => {
+            respond(
+                &mut stream,
+                "403 Forbidden",
+                &serde_json::json!({ "error": "upstream app updater is disabled in rx7800xt-custom builds" }),
+            );
+        }
+        #[cfg(not(feature = "rx7800xt-custom"))]
         ("GET", "/app-update/check") => match tauri::async_runtime::block_on(check(app)) {
             Ok(value) => respond(&mut stream, "200 OK", &value),
             Err(e) => respond(&mut stream, "502 Bad Gateway", &serde_json::json!({ "error": e })),
         },
+        #[cfg(not(feature = "rx7800xt-custom"))]
         ("POST", "/app-update/download") => {
             let snap = {
                 let mut p = lock_unpoisoned(progress);
@@ -487,6 +539,7 @@ fn handle(
             tauri::async_runtime::spawn(download_only(app.clone(), progress.clone(), staged.clone()));
             respond(&mut stream, "202 Accepted", &snap);
         }
+        #[cfg(not(feature = "rx7800xt-custom"))]
         ("POST", "/app-update/apply") => {
             let (ready, snap) = {
                 let mut p = lock_unpoisoned(progress);
@@ -502,6 +555,7 @@ fn handle(
             respond(&mut stream, "202 Accepted", &snap);
             tauri::async_runtime::spawn(apply_bytes(app.clone(), ready, progress.clone()));
         }
+        #[cfg(not(feature = "rx7800xt-custom"))]
         ("POST", "/app-update/install") => {
             let snap = {
                 let mut p = lock_unpoisoned(progress);
@@ -514,6 +568,7 @@ fn handle(
             tauri::async_runtime::spawn(install(app.clone(), progress.clone(), staged.clone()));
             respond(&mut stream, "202 Accepted", &snap);
         }
+        #[cfg(not(feature = "rx7800xt-custom"))]
         ("GET", "/app-update/status") => respond(&mut stream, "200 OK", &lock_unpoisoned(&progress).json()),
         ("POST", p) if p.starts_with("/shell/helper?") => {
             let session = crate::shell::query_value(p, "sessionId").unwrap_or_default();
@@ -581,19 +636,67 @@ pub(crate) fn sweep_stale_temp_updates(temp_dir: &Path, now: std::time::SystemTi
     removed
 }
 
+const MAX_BRIDGE_WORKERS: usize = 16;
+
+struct WorkerGuard(Arc<AtomicUsize>);
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Open the bridge on a free loopback port. Returns None if the listener cannot be bound (the app then simply has no
 /// in-app update; the Terminal's `strata update --app` still works).
 pub fn start(app: &AppHandle, token: String, host_port: u16) -> Option<Bridge> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
     let port = listener.local_addr().ok()?.port();
+    #[cfg(not(feature = "rx7800xt-custom"))]
     let progress = Arc::new(Mutex::new(Progress::default()));
+    #[cfg(not(feature = "rx7800xt-custom"))]
     let staged = Arc::new(Mutex::new(None));
     let app = app.clone();
-    let secret = token.clone();
+    let secret = Arc::new(token.clone());
+    let active_workers = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {
         let _ = sweep_stale_temp_updates(&std::env::temp_dir(), std::time::SystemTime::now(), STALE_TEMP_UPDATE_AGE);
-        for stream in listener.incoming().flatten() {
-            handle(stream, &app, &secret, host_port, &progress, &staged);
+        for mut stream in listener.incoming().flatten() {
+            // Spawn a bounded detached worker per connection so slow network update checks
+            // never block `/shell/*` RPCs.
+            let mut acquired = false;
+            loop {
+                let current = active_workers.load(Ordering::Acquire);
+                if current >= MAX_BRIDGE_WORKERS {
+                    break;
+                }
+                if active_workers
+                    .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    acquired = true;
+                    break;
+                }
+            }
+            if !acquired {
+                respond(&mut stream, "503 Service Unavailable", &serde_json::json!({ "error": "bridge busy" }));
+                continue;
+            }
+            let guard = WorkerGuard(active_workers.clone());
+            let app = app.clone();
+            let secret = secret.clone();
+            #[cfg(not(feature = "rx7800xt-custom"))]
+            let progress = progress.clone();
+            #[cfg(not(feature = "rx7800xt-custom"))]
+            let staged = staged.clone();
+            let _ = std::thread::Builder::new()
+                .name("strata-bridge-req".into())
+                .spawn(move || {
+                    let _guard = guard;
+                    #[cfg(not(feature = "rx7800xt-custom"))]
+                    handle(stream, &app, &secret, host_port, &progress, &staged);
+                    #[cfg(feature = "rx7800xt-custom")]
+                    handle(stream, &app, &secret, host_port);
+                });
         }
     });
     Some(Bridge { url: format!("http://127.0.0.1:{port}"), token })
@@ -707,6 +810,19 @@ mod tests {
         assert!(stale.exists() && fresh.exists());
         assert_eq!(sweep_stale_temp_updates(&root, future, STALE_TEMP_UPDATE_AGE), 2);
         assert!(!stale.exists() && !fresh.exists() && unrelated.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unique_update_dir_creates_distinct_non_predictable_folders() {
+        let root = std::env::temp_dir().join(format!("strata-updater-uniq-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let d1 = create_unique_update_dir(&root, "0.2.24").expect("first staging dir");
+        let d2 = create_unique_update_dir(&root, "0.2.24").expect("second staging dir");
+        assert_ne!(d1, d2);
+        assert!(d1.is_dir() && d2.is_dir());
+        assert!(d1.file_name().and_then(|n| n.to_str()).unwrap_or("").starts_with("strata-app-update-0.2.24-"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

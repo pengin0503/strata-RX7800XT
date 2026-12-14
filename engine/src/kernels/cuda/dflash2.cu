@@ -612,20 +612,23 @@ __global__ void __launch_bounds__(256) tap_gr_kernel(const float* __restrict__ R
 
 void df2_tap_gr(const float* R, int64_t R_stride, const float* bo, int64_t bo_stride, const float* inject, int64_t inj_stride, float* out, int64_t out_stride,
                 int rows, int64_t n_embd, int hc, void* stream) {
-    tap_gr_kernel<<<dim3((unsigned) ((n_embd + 255) / 256), rows), 256, 0, (cudaStream_t) stream>>>(R, R_stride, bo, bo_stride, inject, inj_stride, out,
+    if (rows <= 0 || n_embd <= 0) return;
+    tap_gr_kernel<<<dim3((unsigned) ((n_embd + 255) / 256), (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(R, R_stride, bo, bo_stride, inject, inj_stride, out,
                                                                                                   out_stride, n_embd, hc);
     check("tap_gr");
 }
 
 void df2_conv(const float* x, const float* dyn, int dyn_stride, const float* base, const float* resid, float* out, int rows, int H, int group,
               void* stream) {
-    const int n = rows * H;
-    conv_kernel<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(x, dyn, dyn_stride, base, resid, out, rows, H, group);
+    if (rows <= 0 || H <= 0) return;
+    const int64_t n = (int64_t) rows * (int64_t) H;
+    conv_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, dyn, dyn_stride, base, resid, out, rows, H, group);
     check("conv");
 }
 
 void df2_rope_table(const int32_t* pos, int rows, float theta, float* table, void* stream) {
-    rope_table_kernel<<<rows, 64, 0, (cudaStream_t) stream>>>(pos, rows, theta, table);
+    if (rows <= 0) return;
+    rope_table_kernel<<<(unsigned) rows, 64, 0, (cudaStream_t) stream>>>(pos, rows, theta, table);
     check("rope_table");
 }
 
@@ -633,6 +636,7 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch,
                    int nh, int nkv, bool causal) {
     const int n_qgrp = nh >> 2;
+    if (nh <= 0 || n_qgrp <= 0) return;
 #if defined(__HIP_PLATFORM_AMD__)
     if (g_attn_variant == 0 && df2_attn_wmma_enabled()) {
         attn_part_wmma_gfx11_kernel<<<dim3(n_qgrp, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, tag, epoch, nh, nkv, causal);
@@ -657,20 +661,23 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
 
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,
                         float eps, void* xq, float* xd, void* stream) {
+    if (rows <= 0 || H <= 0) return;
     if (H > 3 * 1024) throw std::invalid_argument("df2_conv_rms_quant: H too large");
-    conv_rms_quant_kernel<<<rows, 1024, 0, (cudaStream_t) stream>>>(x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps, static_cast<int8_t*>(xq), xd);
+    conv_rms_quant_kernel<<<(unsigned) rows, 1024, 0, (cudaStream_t) stream>>>(x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps, static_cast<int8_t*>(xq), xd);
     check("conv_rms_quant");
 }
 
 void df2_norm_rope_qk(const float* q, const float* k, const float* gq, const float* gk, const float* table, float* qo, float* ko, int rows, int q_heads, int k_heads,
                       float eps, void* stream) {
-    norm_rope_qk_kernel<<<dim3(rows, q_heads + k_heads), HD, 0, (cudaStream_t) stream>>>(q, k, gq, gk, table, qo, ko, q_heads, k_heads, eps);
+    if (rows <= 0 || q_heads + k_heads <= 0) return;
+    norm_rope_qk_kernel<<<dim3((unsigned) rows, (unsigned) (q_heads + k_heads)), HD, 0, (cudaStream_t) stream>>>(q, k, gq, gk, table, qo, ko, q_heads, k_heads, eps);
     check("norm_rope_qk");
 }
 
 void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, float* kring, float* vring, int slots, int rows,
                  int heads, float eps, void* stream, int64_t* tag, const int32_t* epoch) {
-    kv_ring_kernel<<<dim3(rows, heads), HD, 0, (cudaStream_t) stream>>>(kin, vin, gk, pos, table, kring, vring, slots, heads, eps, tag, epoch);
+    if (rows <= 0 || heads <= 0) return;
+    kv_ring_kernel<<<dim3((unsigned) rows, (unsigned) heads), HD, 0, (cudaStream_t) stream>>>(kin, vin, gk, pos, table, kring, vring, slots, heads, eps, tag, epoch);
     check("kv_ring");
 }
 
@@ -680,7 +687,8 @@ void df2_rope_inv(float theta, double* inv, void* stream) {
 }
 
 void df2_rope_table_inv(const int32_t* pos, int rows, const double* inv, float* table, void* stream) {
-    rope_table_inv_kernel<<<rows, 64, 0, (cudaStream_t) stream>>>(pos, rows, inv, table);
+    if (rows <= 0) return;
+    rope_table_inv_kernel<<<(unsigned) rows, 64, 0, (cudaStream_t) stream>>>(pos, rows, inv, table);
     check("rope_table_inv");
 }
 
@@ -817,44 +825,54 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
 }
 
 void df2_q4_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t count, void* stream) {
+    if (count <= 0) return;
     q4_tile_kernel<<<(unsigned) ((count + 255) / 256), 256, 0, (cudaStream_t) stream>>>(static_cast<const uint8_t*>(blocks), static_cast<uint8_t*>(qs),
                                                                                          static_cast<__half*>(dpl), n_in, count);
     check("q4_tile");
 }
 
 void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void* stream) {
-    quant_rows_kernel<<<dim3((K / 32 + 7) / 8, ncols), 256, 0, (cudaStream_t) stream>>>(x, K, static_cast<int8_t*>(xq), xd);
+    const int gx = (K / 32 + 7) / 8;
+    if (K <= 0 || ncols <= 0 || gx <= 0) return;
+    quant_rows_kernel<<<dim3((unsigned) gx, (unsigned) ncols), 256, 0, (cudaStream_t) stream>>>(x, K, static_cast<int8_t*>(xq), xd);
     check("quant_rows");
 }
 
 void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int N, float eps, void* xq, float* xd, void* stream) {
-    rms_quant_kernel<<<rows, 256, 0, (cudaStream_t) stream>>>(h, gamma, xn, N, eps, static_cast<int8_t*>(xq), xd);
+    if (rows <= 0 || N <= 0) return;
+    rms_quant_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(h, gamma, xn, N, eps, static_cast<int8_t*>(xq), xd);
     check("rms_quant");
 }
 
 void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream) {
-    conv_quant_kernel<<<dim3((H / 32 + 7) / 8, rows), 256, 0, (cudaStream_t) stream>>>(x, dyn, dyn_stride, base, H, group, static_cast<int8_t*>(xq), xd);
+    const int gx = (H / 32 + 7) / 8;
+    if (rows <= 0 || H <= 0 || gx <= 0) return;
+    conv_quant_kernel<<<dim3((unsigned) gx, (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(x, dyn, dyn_stride, base, H, group, static_cast<int8_t*>(xq), xd);
     check("conv_quant");
 }
 
 void df2_swiglu_quant(const float* gate, const float* up, int rows, int I, void* xq, float* xd, void* stream) {
-    swiglu_quant_kernel<<<dim3((I / 32 + 7) / 8, rows), 256, 0, (cudaStream_t) stream>>>(gate, up, I, static_cast<int8_t*>(xq), xd);
+    const int gx = (I / 32 + 7) / 8;
+    if (rows <= 0 || I <= 0 || gx <= 0) return;
+    swiglu_quant_kernel<<<dim3((unsigned) gx, (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(gate, up, I, static_cast<int8_t*>(xq), xd);
     check("swiglu_quant");
 }
 
 void df2_q8_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t count, void* stream) {
+    if (count <= 0) return;
     q8_tile_kernel<<<(unsigned) ((count + 255) / 256), 256, 0, (cudaStream_t) stream>>>(static_cast<const uint8_t*>(blocks), static_cast<int8_t*>(qs),
                                                                                       static_cast<__half*>(dpl), n_in, count);
     check("q8_tile");
 }
 
 void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream) {
+    if (rows <= 0 || n <= 0) return;
     if ((n + kDf2TopBlocks - 1) / kDf2TopBlocks > TK_CHUNK_MAX) throw std::invalid_argument("df2_topk: too many logits per row");
     float* cval = reinterpret_cast<float*>(scratch);
     int32_t* cidx = reinterpret_cast<int32_t*>(scratch + (size_t) rows * kDf2TopBlocks * kDf2TopK);
-    topk_part_kernel<<<dim3(rows, kDf2TopBlocks), 256, 0, (cudaStream_t) stream>>>(logits, n, cval, cidx);
+    topk_part_kernel<<<dim3((unsigned) rows, kDf2TopBlocks), 256, 0, (cudaStream_t) stream>>>(logits, n, cval, cidx);
     check("topk_part");
-    topk_merge_kernel<<<rows, 256, 0, (cudaStream_t) stream>>>(cval, cidx, idx_map, val, tok);
+    topk_merge_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(cval, cidx, idx_map, val, tok);
     check("topk_merge");
 }
 
@@ -867,7 +885,8 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
 }
 
 void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream) {
-    tap_rows_kernel<<<dim3((unsigned) ((n_embd + 255) / 256), rows), 256, 0, (cudaStream_t) stream>>>(R, out, out_stride, n_embd, hc);
+    if (rows <= 0 || n_embd <= 0) return;
+    tap_rows_kernel<<<dim3((unsigned) ((n_embd + 255) / 256), (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(R, out, out_stride, n_embd, hc);
     check("tap_rows");
 }
 

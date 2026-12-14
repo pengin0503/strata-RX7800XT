@@ -9,6 +9,7 @@ to wait that split second and try again; any other error, and a PermissionError 
 from __future__ import annotations
 
 import os
+import tempfile
 import time
 from pathlib import Path
 from typing import Union
@@ -37,6 +38,22 @@ def replace(src: PathLike, dst: PathLike, *, patience: float = PATIENCE_S, sleep
 def write_text(path: PathLike, text: str, *, encoding: str = "utf-8") -> None:
     """Write `text` to `path` through a neighbouring temporary file, so a reader never sees half a record."""
     target = Path(path)
-    tmp = target.with_suffix(target.suffix + ".tmp") if target.suffix else target.with_name(target.name + ".tmp")
-    tmp.write_text(text, encoding=encoding)
-    replace(tmp, target)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    tmp = Path(tmp_name)
+    fd_owned = True
+    try:
+        with os.fdopen(fd, "w", encoding=encoding) as fh:
+            fd_owned = False
+            fh.write(text)
+        replace(tmp, target)
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise

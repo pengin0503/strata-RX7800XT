@@ -24,8 +24,9 @@ namespace strata::core {
 
 namespace {
 
-constexpr std::uint64_t kGfx1101Win11SafeHipCapMiB = 14848;  // 14.50 GiB of 16 GiB GDDR6 (1536 MiB WDDM reserve)
-constexpr std::uint64_t kGfx1101LinuxSafeHipCapMiB = 15872;  // 15.50 GiB of 16 GiB GDDR6 (512 MiB ROCm KFD reserve)
+constexpr std::uint64_t kGfx1101Win11SafeHipCapMiB = 14848;         // 14.50 GiB of 16 GiB GDDR6 (1536 MiB WDDM reserve)
+constexpr std::uint64_t kGfx1101LinuxDisplaySafeHipCapMiB = 15360;  // 15.00 GiB of 16 GiB GDDR6 (1024 MiB display + ROCm reserve)
+constexpr std::uint64_t kGfx1101LinuxHeadlessSafeHipCapMiB = 15872; // 15.50 GiB of 16 GiB GDDR6 (512 MiB ROCm KFD reserve)
 
 const char* strip_strata_prefix(const std::string& s) noexcept {
     return std::strncmp(s.c_str(), "STRATA_", 7) == 0 ? s.c_str() + 7 : s.c_str();
@@ -137,12 +138,26 @@ void apply_gfx1101_win11_wddm_guard(const char* gcn_arch, bool integrated, bool 
     }
 }
 
+bool linux_display_active() noexcept {
+    return env_is_nonempty("DISPLAY") || env_is_nonempty("WAYLAND_DISPLAY");
+}
+
+std::uint64_t gfx1101_linux_safe_hip_cap_mib() noexcept {
+    return linux_display_active() ? kGfx1101LinuxDisplaySafeHipCapMiB : kGfx1101LinuxHeadlessSafeHipCapMiB;
+}
+
 /// RX 7800 XT (gfx1101) Linux ROCm 10.2 KFD + 0 B SSD write invariant guard (diagnostic-only; never mutates env).
 void apply_gfx1101_linux_rocm_guard(const char* gcn_arch, bool integrated, bool windows) {
     if (windows || integrated || !strata::kernels::gfx_arch_is(gcn_arch, "gfx1101")) {
         return;
     }
-    warn_if_gfx1101_vram_cap_exceeds(kGfx1101LinuxSafeHipCapMiB, "Linux ROCm safe HIP cap (15.50 GiB)", "GTT eviction");
+    const bool display_active = linux_display_active();
+    const std::uint64_t safe_cap_mib = gfx1101_linux_safe_hip_cap_mib();
+    warn_if_gfx1101_vram_cap_exceeds(
+        safe_cap_mib,
+        display_active ? "Linux ROCm display-active safe HIP cap (15.00 GiB)"
+                       : "Linux ROCm headless safe HIP cap (15.50 GiB)",
+        "GTT eviction");
     if (const char* dt = std::getenv("STRATA_DRIVE_TEMP"); dt != nullptr && dt[0] != '\0') {
         std::fprintf(stderr,
                      "strata: WARNING: STRATA_DRIVE_TEMP=%s is set on RX 7800 XT (gfx1101); "

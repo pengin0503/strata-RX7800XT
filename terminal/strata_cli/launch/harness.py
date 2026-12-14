@@ -420,7 +420,8 @@ def write_file(spec: dict, *, backup: bool = True, if_unchanged: bool = False, d
             os.chmod(tmp, 0o600)                    # it can hold the API key
         except OSError:
             pass
-        os.replace(tmp, path)
+        from strata_control import atomic
+        atomic.replace(tmp, path)
     except BaseException:
         if fd_owned:
             try:

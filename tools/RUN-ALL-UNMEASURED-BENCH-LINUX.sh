@@ -442,7 +442,7 @@ run_direct_mix_arm() {
   cmd+=(--ids "$prompt_ids" --max-tokens "$max_tokens" --max-ctx "$max_ctx" --graph "$graph_flag")
 
   run_stage "$stage_id" "Direct strata-mix: ${arm_name}" 1 \
-    env STRATA_HC_Q8=0 STRATA_KV_FP8=0 STRATA_GDN_QUANT_UNSAFE=0 STRATA_HIP_SAFE_CAP_MIB=15360 "$@" "${cmd[@]}"
+    env STRATA_HC_Q8=0 STRATA_KV_FP8=0 STRATA_GDN_QUANT_UNSAFE=0 STRATA_HIP_SAFE_CAP_MIB="${STRATA_HIP_SAFE_CAP_MIB:-15360}" "$@" "${cmd[@]}"
 }
 
 # Smart script invoker for GGUF / Env / HTTP scripts

@@ -204,7 +204,12 @@ struct DirectFile::Impl {
 DirectFile::DirectFile() : impl_(new Impl) {}
 DirectFile::~DirectFile() {
     close();
-    for (Req* r : impl_->all_reqs) delete r;
+    // Only delete Req* pointers already returned to free_reqs; any Req* still
+    // in-flight after a close() timeout must remain alive so the Windows kernel
+    // never writes into freed OVERLAPPED memory.
+    for (Req* r : impl_->free_reqs) delete r;
+    impl_->free_reqs.clear();
+    impl_->all_reqs.clear();
     delete impl_;
 }
 
@@ -412,6 +417,46 @@ struct DirectFile::Impl {
     std::mutex wake_mu;         // only touched on wake() / WAKE_TAG reap / close(), never on read submit/reap
     bool wake_pending = false;
     std::atomic<bool> wake_armed{false};
+    std::mutex aio_reaped_mu;   // only touched on EAGAIN reap / wait drain / close
+    std::deque<Completion> aio_reaped;
+
+    int reap_aio_events_for_eagain() noexcept {
+        constexpr int kReapBatch = 64;
+        struct io_event evs[kReapBatch];
+        struct timespec ts{0, 10000000L};  // 10 ms wait for at least 1 completion to free ring slots
+        long got = 0;
+        do {
+            got = sys_io_getevents(aio_ctx, 1L, kReapBatch, evs, &ts);
+        } while (got < 0 && errno == EINTR);
+        if (got <= 0) return 0;
+        int pushed = 0;
+        for (long i = 0; i < got; ++i) {
+            const uint64_t tag = static_cast<uint64_t>(evs[i].data);
+            if (tag == DirectFile::WAKE_TAG) {
+                {
+                    std::lock_guard<std::mutex> lk(wake_mu);
+                    if (wake_efd >= 0) {
+                        uint64_t v = 0;
+                        ssize_t r = 0;
+                        do {
+                            r = ::read(wake_efd, &v, sizeof(v));
+                        } while (r < 0 && errno == EINTR);
+                        wake_pending = false;
+                        (void) arm_wake_locked();
+                    }
+                }
+                std::lock_guard<std::mutex> rlk(aio_reaped_mu);
+                aio_reaped.push_back(Completion{DirectFile::WAKE_TAG, 0, true});
+                ++pushed;
+                continue;
+            }
+            const int64_t res = static_cast<int64_t>(evs[i].res);
+            std::lock_guard<std::mutex> rlk(aio_reaped_mu);
+            aio_reaped.push_back(Completion{tag, res >= 0 ? static_cast<uint32_t>(res) : 0u, res >= 0});
+            ++pushed;
+        }
+        return pushed;
+    }
 
     bool arm_wake_locked() noexcept {
         if (wake_efd < 0 || aio_ctx == 0) {
@@ -478,6 +523,10 @@ struct DirectFile::Impl {
                 wake_efd = -1;
             }
             wake_pending = false;
+        }
+        {
+            std::lock_guard<std::mutex> rlk(aio_reaped_mu);
+            aio_reaped.clear();
         }
     }
 #endif
@@ -640,13 +689,27 @@ int DirectFile::submit_batch(const ReadReq* reqs, int count, std::string& err) {
                 ptrs[i] = &cb;
             }
             int off = 0;
+            int eagain_retries = 0;
+            constexpr int kMaxEagainRetries = 256;
             while (off < chunk) {
                 const long n = sys_io_submit(impl_->aio_ctx, chunk - off, ptrs + off);
                 if (n > 0) {
                     off += static_cast<int>(n);
                     submitted += static_cast<int>(n);
+                    eagain_retries = 0;
                 } else if (n < 0 && errno == EINTR) {
                     continue;
+                } else if (n < 0 && errno == EAGAIN) {
+                    if (impl_->reap_aio_events_for_eagain() > 0) {
+                        eagain_retries = 0;
+                        continue;
+                    }
+                    if (++eagain_retries <= kMaxEagainRetries) {
+                        std::this_thread::yield();
+                        continue;
+                    }
+                    err = std::string("DirectFile: io_submit failed (") + std::strerror(EAGAIN) + ")";
+                    return submitted;
                 } else {
                     const int e = (n < 0) ? errno : EIO;
                     err = std::string("DirectFile: io_submit failed (") + std::strerror(e) + ")";
@@ -696,6 +759,17 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
 
 #if defined(__linux__)
     if (impl_->use_aio) {
+        {
+            std::lock_guard<std::mutex> rlk(impl_->aio_reaped_mu);
+            if (!impl_->aio_reaped.empty()) {
+                int n = 0;
+                while (n < max && !impl_->aio_reaped.empty()) {
+                    out[n++] = impl_->aio_reaped.front();
+                    impl_->aio_reaped.pop_front();
+                }
+                return n;
+            }
+        }
         if (!impl_->wake_armed.load(std::memory_order_relaxed)) {
             std::lock_guard<std::mutex> lk(impl_->wake_mu);
             if (!impl_->wake_armed.load(std::memory_order_relaxed)) (void) impl_->arm_wake_locked();

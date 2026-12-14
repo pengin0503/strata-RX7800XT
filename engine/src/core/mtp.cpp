@@ -249,29 +249,15 @@ int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
 namespace {
 struct MtpTailSyncEntry {
     cudaEvent_t ev = nullptr;
-    std::atomic<bool> pending{false};
+    bool pending = false;
 };
 std::mutex& mtp_tail_mu() { static std::mutex m; return m; }
 std::unordered_map<const MtpDrafter*, MtpTailSyncEntry>& mtp_tail_map() {
     static std::unordered_map<const MtpDrafter*, MtpTailSyncEntry> mp;
     return mp;
 }
-// Lock-free single-slot fast path for the active drafter; falls back to mutex+map on miss/cleanup.
-std::atomic<const MtpDrafter*> g_mtp_tail_fast_owner{nullptr};
-std::atomic<void*> g_mtp_tail_fast_entry{nullptr};
 
 bool mtp_tail_record(const MtpDrafter* self, cudaStream_t cs) {
-    if (g_mtp_tail_fast_owner.load(std::memory_order_acquire) == self) {
-        auto* e = static_cast<MtpTailSyncEntry*>(g_mtp_tail_fast_entry.load(std::memory_order_relaxed));
-        if (e != nullptr && e->ev != nullptr) {
-            if (cudaEventRecord(e->ev, cs) != cudaSuccess) {
-                (void) cudaGetLastError();
-                return false;
-            }
-            e->pending.store(true, std::memory_order_release);
-            return true;
-        }
-    }
     std::lock_guard<std::mutex> lk(mtp_tail_mu());
     auto& e = mtp_tail_map().try_emplace(self).first->second;
     if (e.ev == nullptr) {
@@ -280,33 +266,21 @@ bool mtp_tail_record(const MtpDrafter* self, cudaStream_t cs) {
             return false;
         }
     }
-    if (g_mtp_tail_fast_owner.load(std::memory_order_relaxed) == nullptr) {
-        g_mtp_tail_fast_entry.store(&e, std::memory_order_relaxed);
-        g_mtp_tail_fast_owner.store(self, std::memory_order_release);
-    }
     if (cudaEventRecord(e.ev, cs) != cudaSuccess) {
         (void) cudaGetLastError();
         return false;
     }
-    e.pending.store(true, std::memory_order_release);
+    e.pending = true;
     return true;
 }
 bool mtp_tail_wait(const MtpDrafter* self, std::string* err) {
-    cudaEvent_t ev = nullptr;
-    if (g_mtp_tail_fast_owner.load(std::memory_order_acquire) == self) {
-        auto* e = static_cast<MtpTailSyncEntry*>(g_mtp_tail_fast_entry.load(std::memory_order_relaxed));
-        if (e == nullptr || e->ev == nullptr || !e->pending.exchange(false, std::memory_order_acq_rel)) return true;
-        ev = e->ev;
-    } else {
-        std::lock_guard<std::mutex> lk(mtp_tail_mu());
-        auto it = mtp_tail_map().find(self);
-        if (it == mtp_tail_map().end() || it->second.ev == nullptr ||
-            !it->second.pending.exchange(false, std::memory_order_acq_rel)) {
-            return true;
-        }
-        ev = it->second.ev;
+    std::lock_guard<std::mutex> lk(mtp_tail_mu());
+    auto it = mtp_tail_map().find(self);
+    if (it == mtp_tail_map().end() || it->second.ev == nullptr || !it->second.pending) {
+        return true;
     }
-    const cudaError_t se = cudaEventSynchronize(ev);
+    it->second.pending = false;
+    const cudaError_t se = cudaEventSynchronize(it->second.ev);
     if (se != cudaSuccess) {
         if (err) *err = std::string("mtp draft tail sync: ") + cudaGetErrorString(se);
         (void) cudaGetLastError();
@@ -315,20 +289,13 @@ bool mtp_tail_wait(const MtpDrafter* self, std::string* err) {
     return true;
 }
 void mtp_tail_destroy(const MtpDrafter* self) {
-    cudaEvent_t ev = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(mtp_tail_mu());
-        if (g_mtp_tail_fast_owner.load(std::memory_order_relaxed) == self) {
-            g_mtp_tail_fast_owner.store(nullptr, std::memory_order_release);
-            g_mtp_tail_fast_entry.store(nullptr, std::memory_order_release);
-        }
-        auto it = mtp_tail_map().find(self);
-        if (it != mtp_tail_map().end()) {
-            ev = it->second.ev;
-            mtp_tail_map().erase(it);
-        }
+    std::lock_guard<std::mutex> lk(mtp_tail_mu());
+    auto it = mtp_tail_map().find(self);
+    if (it != mtp_tail_map().end()) {
+        cudaEvent_t ev = it->second.ev;
+        mtp_tail_map().erase(it);
+        if (ev != nullptr) (void) cudaEventDestroy(ev);
     }
-    if (ev != nullptr) (void) cudaEventDestroy(ev);
 }
 
 #if defined(STRATA_USE_HIP)

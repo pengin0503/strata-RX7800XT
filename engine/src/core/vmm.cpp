@@ -7,6 +7,7 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 
+#include <cstdlib>
 #include <mutex>
 
 namespace strata::core {
@@ -15,7 +16,6 @@ namespace {
 struct Api {
     bool ok = false;
     uint64_t gran = 0;
-    int dev = -1;
     decltype(&cuMemAddressReserve) reserve = nullptr;
     decltype(&cuMemAddressFree) free_va = nullptr;
     decltype(&cuMemCreate) create = nullptr;
@@ -24,6 +24,34 @@ struct Api {
     decltype(&cuMemUnmap) unmap = nullptr;
     decltype(&cuMemSetAccess) access = nullptr;
 };
+
+std::atomic<uint64_t> g_vmm_live_bytes{0};
+
+uint64_t parse_mib_env_bytes(const char* name) {
+    const char* cap_env = std::getenv(name);
+    if (cap_env == nullptr || cap_env[0] == '\0') return 0;
+    char* endp = nullptr;
+    const unsigned long long mib = std::strtoull(cap_env, &endp, 10);
+    if (endp != cap_env && *endp == '\0' && mib > 0 && mib <= ((std::numeric_limits<uint64_t>::max)() >> 20)) {
+        return (uint64_t) mib << 20;
+    }
+    return 0;
+}
+
+uint64_t vmm_opt_in_max_bytes() {
+    const uint64_t vmm_max = parse_mib_env_bytes("STRATA_VMM_MAX_MIB");
+    const uint64_t vram_cap = parse_mib_env_bytes("STRATA_VRAM_CAP_MIB");
+    if (vmm_max > 0 && vram_cap > 0) return vmm_max < vram_cap ? vmm_max : vram_cap;
+    return vmm_max > 0 ? vmm_max : vram_cap;
+}
+
+void release_live_bytes(uint64_t gran) {
+    uint64_t cur = g_vmm_live_bytes.load(std::memory_order_relaxed);
+    while (cur > 0) {
+        const uint64_t next = cur >= gran ? cur - gran : 0;
+        if (g_vmm_live_bytes.compare_exchange_weak(cur, next, std::memory_order_relaxed)) break;
+    }
+}
 
 template <class F> bool resolve(const char* name, F& f) {
     cudaDriverEntryPointQueryResult q{};
@@ -48,7 +76,8 @@ const Api& api() {
     std::call_once(once, [] {
         decltype(&cuDeviceGetAttribute) attr = nullptr;
         decltype(&cuMemGetAllocationGranularity) granularity = nullptr;
-        if (cudaGetDevice(&a.dev) != cudaSuccess) {
+        int init_dev = -1;
+        if (cudaGetDevice(&init_dev) != cudaSuccess || init_dev < 0) {
             (void) cudaGetLastError();
             return;
         }
@@ -58,12 +87,12 @@ const Api& api() {
             !resolve("cuMemUnmap", a.unmap) || !resolve("cuMemSetAccess", a.access))
             return;
         int vmm = 0;
-        if (attr(&vmm, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, (CUdevice) a.dev) != CUDA_SUCCESS || !vmm)
+        if (attr(&vmm, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, (CUdevice) init_dev) != CUDA_SUCCESS || !vmm)
             return;
         CUmemAllocationProp prop{};
         prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
         prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-        prop.location.id = a.dev;
+        prop.location.id = init_dev;
         size_t g = 0;
         if (granularity(&g, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || g == 0) return;
         a.gran = g;
@@ -80,17 +109,41 @@ uint64_t vmm_granularity() { return api().ok ? api().gran : 0; }
 VmmChunk vmm_chunk_new() {
     const Api& a = api();
     if (!a.ok || a.gran == 0) return 0;
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    const uint64_t max_bytes = vmm_opt_in_max_bytes();
+    if (max_bytes > 0) {
+        uint64_t cur = g_vmm_live_bytes.load(std::memory_order_relaxed);
+        for (;;) {
+            if (cur > max_bytes || a.gran > max_bytes - cur) {
+                return 0;
+            }
+            if (g_vmm_live_bytes.compare_exchange_weak(cur, cur + a.gran, std::memory_order_relaxed)) break;
+        }
+    } else {
+        g_vmm_live_bytes.fetch_add(a.gran, std::memory_order_relaxed);
+    }
     CUmemAllocationProp prop{};
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    prop.location.id = a.dev;
+    prop.location.id = dev;
     CUmemGenericAllocationHandle h = 0;
-    if (a.create(&h, (size_t) a.gran, &prop, 0) != CUDA_SUCCESS) return 0;
+    if (a.create(&h, (size_t) a.gran, &prop, 0) != CUDA_SUCCESS) {
+        release_live_bytes(a.gran);
+        return 0;
+    }
     return (VmmChunk) h;
 }
 
 void vmm_chunk_free(VmmChunk h) {
-    if (h != 0 && api().ok) (void) api().release((CUmemGenericAllocationHandle) h);
+    const Api& a = api();
+    if (h != 0 && a.ok) {
+        (void) a.release((CUmemGenericAllocationHandle) h);
+        release_live_bytes(a.gran);
+    }
 }
 
 bool VmmRange::reserve(uint64_t bytes) {
@@ -127,7 +180,7 @@ void VmmRange::release() {
             if (h == 0) continue;
             (void) a.unmap((CUdeviceptr) (base_ + (uint64_t) i * a.gran), (size_t) a.gran);
             h_[i] = 0;
-            (void) a.release((CUmemGenericAllocationHandle) h);
+            vmm_chunk_free(h);
         }
         if (!h_.empty()) {
             (void) a.free_va((CUdeviceptr) base_, (size_t) ((uint64_t) h_.size() * a.gran));
@@ -157,9 +210,14 @@ bool VmmRange::set_access(int64_t lo, int64_t hi) {
     if (hi <= lo) return true;
     const Api& a = api();
     if (!a.ok || base_ == 0 || lo < 0 || hi > chunks()) return false;
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+        (void) cudaGetLastError();
+        return false;
+    }
     CUmemAccessDesc d{};
     d.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    d.location.id = a.dev;
+    d.location.id = dev;
     d.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     return a.access((CUdeviceptr) (base_ + (uint64_t) lo * a.gran), (size_t) ((uint64_t) (hi - lo) * a.gran), &d, 1) ==
            CUDA_SUCCESS;
@@ -201,7 +259,6 @@ namespace {
 struct Api {
     bool ok = false;
     uint64_t gran = 0;
-    int dev = -1;
 };
 
 std::atomic<uint64_t> g_vmm_live_bytes{0};
@@ -211,15 +268,22 @@ bool vmm_env_disabled() {
     return off != nullptr && off[0] == '0';
 }
 
-uint64_t vmm_opt_in_max_bytes() {
-    const char* cap_env = std::getenv("STRATA_VMM_MAX_MIB");
+uint64_t parse_mib_env_bytes(const char* name) {
+    const char* cap_env = std::getenv(name);
     if (cap_env == nullptr || cap_env[0] == '\0') return 0;
     char* endp = nullptr;
     const unsigned long long mib = std::strtoull(cap_env, &endp, 10);
-    if (endp != cap_env && mib > 0 && mib <= ((std::numeric_limits<uint64_t>::max)() >> 20)) {
+    if (endp != cap_env && *endp == '\0' && mib > 0 && mib <= ((std::numeric_limits<uint64_t>::max)() >> 20)) {
         return (uint64_t) mib << 20;
     }
     return 0;
+}
+
+uint64_t vmm_opt_in_max_bytes() {
+    const uint64_t vmm_max = parse_mib_env_bytes("STRATA_VMM_MAX_MIB");
+    const uint64_t vram_cap = parse_mib_env_bytes("STRATA_VRAM_CAP_MIB");
+    if (vmm_max > 0 && vram_cap > 0) return vmm_max < vram_cap ? vmm_max : vram_cap;
+    return vmm_max > 0 ? vmm_max : vram_cap;
 }
 
 void fail(const char* what, hipError_t e) {
@@ -243,13 +307,14 @@ const Api& api() {
     static Api& a = *new Api;   // never destroyed: the K/V pools and the cache release their chunks from static destructors
     static std::once_flag once;
     std::call_once(once, [] {
-        if (hipGetDevice(&a.dev) != hipSuccess) { (void) hipGetLastError(); return; }
+        int init_dev = -1;
+        if (hipGetDevice(&init_dev) != hipSuccess || init_dev < 0) { (void) hipGetLastError(); return; }
         int vmm = 0;
-        if (hipDeviceGetAttribute(&vmm, hipDeviceAttributeVirtualMemoryManagementSupported, a.dev) != hipSuccess || !vmm) {
+        if (hipDeviceGetAttribute(&vmm, hipDeviceAttributeVirtualMemoryManagementSupported, init_dev) != hipSuccess || !vmm) {
             (void) hipGetLastError();
             return;
         }
-        const hipMemAllocationProp prop = alloc_prop(a.dev);
+        const hipMemAllocationProp prop = alloc_prop(init_dev);
         size_t g = 0;
         if (hipMemGetAllocationGranularity(&g, &prop, hipMemAllocationGranularityRecommended) != hipSuccess || g == 0) {
             (void) hipGetLastError();
@@ -294,7 +359,13 @@ VmmChunk vmm_chunk_new() {
     } else {
         g_vmm_live_bytes.fetch_add(a.gran, std::memory_order_relaxed);
     }
-    const hipMemAllocationProp prop = alloc_prop(a.dev);
+    int dev = -1;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0) {
+        release_live_bytes(a.gran);
+        (void) hipGetLastError();
+        return 0;
+    }
+    const hipMemAllocationProp prop = alloc_prop(dev);
     hipMemGenericAllocationHandle_t h = nullptr;
     if (const hipError_t e = hipMemCreate(&h, (size_t) a.gran, &prop, 0); e != hipSuccess || h == nullptr) {
         release_live_bytes(a.gran);
@@ -388,9 +459,14 @@ bool VmmRange::set_access(int64_t lo, int64_t hi) {
     if (hi <= lo) return true;
     const Api& a = api();
     if (!a.ok || base_ == 0 || lo < 0 || hi > chunks()) return false;
+    int dev = -1;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0) {
+        (void) hipGetLastError();
+        return false;
+    }
     hipMemAccessDesc d{};
     d.location.type = hipMemLocationTypeDevice;
-    d.location.id = a.dev;
+    d.location.id = dev;
     d.flags = hipMemAccessFlagsProtReadWrite;
     const hipError_t e = hipMemSetAccess((void*) (uintptr_t) (base_ + (uint64_t) lo * a.gran), (size_t) ((uint64_t) (hi - lo) * a.gran),
                                          &d, 1);

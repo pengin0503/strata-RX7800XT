@@ -9,23 +9,59 @@ const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::s
 // STRATA_COLD_TRACE=1 (diagnostic): the wall time of the first 80 dense projections of the process, each synchronized, to show
 // which first calls pay a one-time cost (library / code object loads).
 struct ColdTrace {
-    int n = 0; std::chrono::steady_clock::time_point t0;
+    std::atomic<int> n{0};
+    std::mutex mu;
+    std::chrono::steady_clock::time_point t0;
     bool begin() {
-        if (n >= 80) return false;
+        if (n.load(std::memory_order_relaxed) >= 80) return false;
         const char* e = std::getenv("STRATA_COLD_TRACE");
         if (e == nullptr || e[0] != '1') return false;
         cudaDeviceSynchronize();
+        std::lock_guard<std::mutex> lk(mu);
+        if (n.load(std::memory_order_relaxed) >= 80) return false;
         t0 = std::chrono::steady_clock::now();
         return true;
     }
     void end(const char* what, const std::string& name, int64_t T, int64_t N, int64_t K) {
         cudaDeviceSynchronize();
-        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        ++n;
-        std::fprintf(stderr, "strata cold-trace: #%d %s %s T=%lld N=%lld K=%lld %.2f ms\n", n, what, name.c_str(), (long long) T,
+        double ms = 0.0;
+        int idx = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            idx = n.fetch_add(1, std::memory_order_relaxed) + 1;
+        }
+        std::fprintf(stderr, "strata cold-trace: #%d %s %s T=%lld N=%lld K=%lld %.2f ms\n", idx, what, name.c_str(), (long long) T,
                      (long long) N, (long long) K, ms);
     }
 };
+struct HcReq8ScratchSlot {
+    std::mutex mu;
+    uint16_t* ptr = nullptr;
+    int64_t cap = 0;
+};
+struct HcReq8ScratchTable {
+    static constexpr int kMaxDevices = 64;
+    HcReq8ScratchSlot slots[kMaxDevices];
+    ~HcReq8ScratchTable() {
+        for (int d = 0; d < kMaxDevices; ++d) {
+            if (slots[d].ptr) {
+                int prev = -1;
+                const bool had_prev = (cudaGetDevice(&prev) == cudaSuccess);
+                if (cudaSetDevice(d) == cudaSuccess) {
+                    (void) cudaFree(slots[d].ptr);
+                }
+                slots[d].ptr = nullptr;
+                slots[d].cap = 0;
+                if (had_prev && prev >= 0 && prev != d) (void) cudaSetDevice(prev);
+            }
+        }
+    }
+};
+HcReq8ScratchTable& hc_req8_scratch_table() {
+    static HcReq8ScratchTable table;
+    return table;
+}
 ColdTrace g_cold;
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                  std::string& err, int64_t ldy = 0, int64_t ldx = 0) {
@@ -40,26 +76,32 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
                void* stream = nullptr, bool x_f16 = false) {
     if (w->kind != core::WeightKind::Bf16InF32 || !w->data) { err = "prefill: " + name + " is not a resident BF16 tensor"; return false; }
     const uint16_t* wb = (const uint16_t*) w->data;
+    std::unique_lock<std::mutex> scratch_lock;
     if (w->q8_scale != nullptr) {
-        // STRATA_HC_REQ8: the GEMM takes bf16, so the int8 codes are expanded into one reused scratch on this stream
+        // STRATA_HC_REQ8: the GEMM takes bf16, so the int8 codes are expanded into a mutex-protected per-device scratch
         if (w->elements <= 0) { err = "prefill: empty STRATA_HC_REQ8 tensor"; return false; }
-        static uint16_t* scratch = nullptr;
-        static int64_t cap = 0;
-        if (w->elements > cap) {
-            if (scratch) {
+        int dev = -1;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= HcReq8ScratchTable::kMaxDevices) {
+            err = "prefill: invalid device for STRATA_HC_REQ8 scratch";
+            return false;
+        }
+        auto& slot = hc_req8_scratch_table().slots[dev];
+        scratch_lock = std::unique_lock<std::mutex>(slot.mu);
+        if (w->elements > slot.cap) {
+            if (slot.ptr) {
                 if (stream) cudaStreamSynchronize((cudaStream_t) stream);
                 else cudaDeviceSynchronize();
-                cudaFree(scratch);
-                scratch = nullptr;
-                cap = 0;
+                cudaFree(slot.ptr);
+                slot.ptr = nullptr;
+                slot.cap = 0;
             }
-            if (cudaMalloc((void**) &scratch, (size_t) w->elements * 2) != cudaSuccess) {
-                scratch = nullptr; cap = 0; err = "prefill: the STRATA_HC_REQ8 scratch"; return false;
+            if (cudaMalloc((void**) &slot.ptr, (size_t) w->elements * 2) != cudaSuccess) {
+                slot.ptr = nullptr; slot.cap = 0; err = "prefill: the STRATA_HC_REQ8 scratch"; return false;
             }
-            cap = w->elements;
+            slot.cap = w->elements;
         }
-        strata::kernels::hc_q8_to_bf16(w->data, w->q8_scale, scratch, (long long) w->elements, stream);
-        wb = scratch;
+        strata::kernels::hc_q8_to_bf16(w->data, w->q8_scale, slot.ptr, (long long) w->elements, stream);
+        wb = slot.ptr;
     }
     const bool ct = g_cold.begin();
     gm.bf16(X, wb, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy, 0.0f, ldx, x_f16);

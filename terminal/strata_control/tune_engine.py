@@ -33,6 +33,7 @@ import math
 import os
 import queue
 import re
+import signal
 import subprocess
 import threading
 import time
@@ -456,10 +457,11 @@ class EngineHarness:
         started = time.monotonic()
         try:
             from serve import lifeline       # the engine ends with this process, however this process ends
+            kw = {"start_new_session": True} if os.name != "nt" else {}
             self._proc = lifeline.popen(
                 self._argv(), "engine", cwd=str(self.cwd), env=self._start_env(),
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, encoding="utf-8", errors="replace", bufsize=1)
+                text=True, encoding="utf-8", errors="replace", bufsize=1, **kw)
         except OSError as e:
             raise MeasurementError(f"the engine could not be started: {e}") from e
 
@@ -612,12 +614,36 @@ class EngineHarness:
                     except (OSError, ValueError, subprocess.TimeoutExpired):
                         pass
                 if self._proc.poll() is None:
+                    pid = getattr(self._proc, "pid", None)
                     try:
-                        self._proc.terminate()
+                        if os.name != "nt" and isinstance(pid, int) and pid > 0 and pid != os.getpid():
+                            try:
+                                os.killpg(pid, signal.SIGTERM)
+                            except OSError:
+                                self._proc.terminate()
+                        else:
+                            self._proc.terminate()
                         self._proc.wait(timeout=5)
                     except subprocess.TimeoutExpired:
                         try:
-                            self._proc.kill()
+                            if os.name != "nt" and isinstance(pid, int) and pid > 0 and pid != os.getpid():
+                                try:
+                                    os.killpg(pid, signal.SIGKILL)
+                                except OSError:
+                                    self._proc.kill()
+                            elif os.name == "nt" and isinstance(pid, int) and pid > 0:
+                                try:
+                                    subprocess.run(
+                                        ["taskkill", "/T", "/F", "/PID", str(pid)],
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                        timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                                    )
+                                except Exception:          # noqa: BLE001
+                                    pass
+                                if self._proc.poll() is None:
+                                    self._proc.kill()
+                            else:
+                                self._proc.kill()
                             self._proc.wait(timeout=5)
                         except (OSError, subprocess.TimeoutExpired):
                             pass

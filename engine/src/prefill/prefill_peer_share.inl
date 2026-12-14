@@ -3,15 +3,13 @@
 namespace {
 // Layer split: STRATA_PREFILL_HELP=1 lends the idle stage's GPU.
 bool split_help_env() {
-    static const bool v = [] { const char* e = std::getenv("STRATA_PREFILL_HELP"); return e != nullptr && std::atoi(e) != 0; }();
-    return v;
+    const char* e = std::getenv("STRATA_PREFILL_HELP");
+    return e != nullptr && std::atoi(e) != 0;
 }
 // STRATA_PREFILL_HELP_FRAC sets the share for every T.
 double split_help_frac(int64_t T) {
-    static const double fixed = [] {
-        const char* e = std::getenv("STRATA_PREFILL_HELP_FRAC");
-        return e ? std::clamp(std::atof(e), 0.0, 1.0) : -1.0;
-    }();
+    const char* e = std::getenv("STRATA_PREFILL_HELP_FRAC");
+    const double fixed = e ? std::clamp(std::atof(e), 0.0, 1.0) : -1.0;
     if (fixed >= 0.0) return fixed;
     const double f = std::min(0.45, 0.5 - (double) T / 16384.0);
     return f >= 0.3 ? f : 0.0;
@@ -209,6 +207,10 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
     bool ok = hipStreamCreateWithFlags(&pp->s, hipStreamNonBlocking) == hipSuccess &&
               hipEventCreateWithFlags(&pp->ev_done, hipEventDisableTiming) == hipSuccess;
     {
+        const char* v = std::getenv("STRATA_PF_PEER_COMPACT");
+        pp->compact = (v == nullptr || std::atoi(v) != 0) || !pp->p2p;
+    }
+    {
         const char* v = std::getenv("STRATA_PF_PEER_OUT_PIPE");
         pp->out_pipe = (v == nullptr || std::atoi(v) != 0) || pp->compact;
     }
@@ -224,10 +226,6 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
         return p;
     };
     pp->mixed = (float*) take((size_t) m.T_max * N * 4);
-    {
-        const char* v = std::getenv("STRATA_PF_PEER_COMPACT");
-        pp->compact = (v == nullptr || std::atoi(v) != 0) || !pp->p2p;
-    }
     if (pp->compact) {
         pp->cap_rows = m.T_max * K;
         pp->G = m.T_max;
@@ -409,20 +407,14 @@ double g_pipe_req = -1.0;   // the `pipe=` request key; < 0: none
 double pipe_value() {
     if (g_pipe_req >= 0.0) return g_pipe_req;
     if (g_pipe >= 0.0) return g_pipe;
-    static const double env = [] {
-        const char* v = std::getenv("STRATA_PREFILL_PIPE");
-        return v != nullptr && v[0] != '\0' ? std::max(0.0, std::atof(v)) : 0.0;
-    }();
-    return env;
+    const char* v = std::getenv("STRATA_PREFILL_PIPE");
+    return (v != nullptr && v[0] != '\0') ? std::max(0.0, std::atof(v)) : 0.0;
 }
 // the smallest chunk the rule picks (STRATA_PREFILL_PIPE_FLOOR, on the 256-token grid, 256..4096; default 512)
 int64_t pipe_floor() {
-    static const int64_t f = [] {
-        const char* v = std::getenv("STRATA_PREFILL_PIPE_FLOOR");
-        const int64_t x = v != nullptr && v[0] != '\0' ? std::atoll(v) : 512;
-        return std::clamp<int64_t>((x + 255) / 256 * 256, 256, 4096);
-    }();
-    return f;
+    const char* v = std::getenv("STRATA_PREFILL_PIPE_FLOOR");
+    const int64_t x = (v != nullptr && v[0] != '\0') ? std::atoll(v) : 512;
+    return std::clamp<int64_t>((x + 255) / 256 * 256, 256, 4096);
 }
 }  // namespace
 void Prefill::set_pipe(double value) { g_pipe = value; }

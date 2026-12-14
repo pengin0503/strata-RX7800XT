@@ -1100,7 +1100,8 @@ class Runner:
         return env
 
     def _spawn(self, argv: list[str], *, env: dict | None = None, cwd: str | None = None) -> subprocess.Popen:
-        kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else {"start_new_session": True}
+        kw = ({"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+              if WINDOWS else {"start_new_session": True})
         p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                              encoding="utf-8", errors="replace", env=env or self._env(), cwd=cwd, bufsize=1, **kw)
         self.children.append(p)
@@ -1112,9 +1113,10 @@ class Runner:
         for p in self.children:
             if p.poll() is None:
                 try:
-                    if not WINDOWS:
+                    pid = getattr(p, "pid", None)
+                    if not WINDOWS and isinstance(pid, int) and pid > 0 and pid != os.getpid():
                         try:
-                            os.killpg(p.pid, signal.SIGTERM)
+                            os.killpg(pid, signal.SIGTERM)
                         except OSError:
                             p.terminate()
                     else:
@@ -1122,10 +1124,22 @@ class Runner:
                     p.wait(timeout=15)
                 except Exception:                            # noqa: BLE001
                     try:
-                        if not WINDOWS:
+                        pid = getattr(p, "pid", None)
+                        if not WINDOWS and isinstance(pid, int) and pid > 0 and pid != os.getpid():
                             try:
-                                os.killpg(p.pid, signal.SIGKILL)
+                                os.killpg(pid, signal.SIGKILL)
                             except OSError:
+                                p.kill()
+                        elif WINDOWS and isinstance(pid, int) and pid > 0:
+                            try:
+                                subprocess.run(
+                                    ["taskkill", "/T", "/F", "/PID", str(pid)],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                                )
+                            except Exception:                # noqa: BLE001
+                                pass
+                            if p.poll() is None:
                                 p.kill()
                         else:
                             p.kill()
@@ -3053,8 +3067,15 @@ class Runner:
         """Say which drafter runs when the engine fell back from the one that was asked for ("Drafting: MTP (DFlash2 didn't fit)"). Best effort."""
         try:
             import urllib.request
+            from strata_control import loopback
             headers = {"Authorization": f"Bearer {self.s.api_key}"} if self.s.api_key else {}
-            with urllib.request.urlopen(urllib.request.Request(acc.local_url(self.s) + "/metrics", headers=headers), timeout=4) as resp:
+            req = urllib.request.Request(acc.local_url(self.s) + "/metrics", headers=headers)
+            open_fn = (
+                loopback.urlopen
+                if getattr(urllib.request.urlopen, "__module__", "") == "urllib.request"
+                else urllib.request.urlopen
+            )
+            with open_fn(req, timeout=4) as resp:
                 payload = json.loads(resp.read().decode("utf-8", "replace"))
                 info = payload.get("engine") if isinstance(payload, dict) and isinstance(payload.get("engine"), dict) else {}
         except Exception:                                    # noqa: BLE001 - the line is a convenience

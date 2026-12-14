@@ -641,9 +641,30 @@ def _extract_with_links(archive: Path, destination: Path, fmt: str) -> None:
                     target.chmod(0o755)
             else:
                 links.append((target, m.linkname))
-        for target, linkname in links:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            os.symlink(linkname, target)
+        created_links: list[Path] = []
+        try:
+            for target, linkname in links:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.symlink(linkname, target)
+                created_links.append(target)
+            for target in created_links:
+                try:
+                    resolved = target.resolve()
+                except (RuntimeError, OSError) as exc:
+                    raise components.UnsafeArchive(
+                        f"the symbolic link {target.name!r} could not be resolved safely ({exc})"
+                    ) from None
+                if resolved != root and root not in resolved.parents:
+                    raise components.UnsafeArchive(
+                        f"the symbolic link {target.name!r} leaves the package"
+                    )
+        except BaseException:
+            for target in reversed(created_links):
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
 
 
 def extract(archive: Path, destination: Path, fmt: str, installed_bytes: int, *, allow_links: bool = False,

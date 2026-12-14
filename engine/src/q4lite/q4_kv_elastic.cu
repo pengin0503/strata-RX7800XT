@@ -133,13 +133,19 @@ bool KvElastic::ensure(int64_t cells, std::string& err) {
         const int64_t need = q->chunks_for(cells, I.gran);
         if (need <= q->mapped) continue;
         if (!q->range.map_range(q->mapped, need, [&] { return k < h.size() ? h[k++] : 0ull; })) {
+            for (int64_t i = q->mapped; i < need; ++i) {
+                if (const unsigned long long uh = q->range.unmap(i)) core::vmm_chunk_free(uh);
+            }
             for (size_t j = k; j < h.size(); ++j) core::vmm_chunk_free(h[j]);   // the chunks not handed to a range yet
+            h.clear();
             I.recompute_stats();
             err = "the KV could not map its chunks";
             return false;
         }
         q->mapped = need;
     }
+    for (size_t j = k; j < h.size(); ++j) core::vmm_chunk_free(h[j]);
+    h.clear();
     I.recompute_stats();
     {
         const cudaError_t se = cudaDeviceSynchronize();

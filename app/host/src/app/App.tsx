@@ -49,7 +49,9 @@ function AppShell() {
     const windowTitle = formatWindowTitle(appVersion, engineVersion);
     useEffect(() => {
         document.title = windowTitle;
-        void api.post('/api/shell/title', { title: windowTitle }).catch(() => undefined);
+        const controller = new AbortController();
+        void api.post('/api/shell/title', { title: windowTitle }, controller.signal).catch(() => undefined);
+        return () => controller.abort();
     }, [windowTitle]);
     const autoUpdateCheck = useStore((s) => s.autoUpdateCheck);
     const lastAutoUpdateCheckAt = useStore((s) => s.lastAutoUpdateCheckAt);

@@ -53,7 +53,10 @@ struct UniversalDoubleBufH2D {
     bool pending[2] = {};
     bool must_drain = false, legacy_published = false;
     std::atomic<bool> active{false};
+    std::atomic<bool> poisoned_{false};
     std::mutex mu;
+
+    bool poisoned() const noexcept { return poisoned_.load(std::memory_order_acquire); }
 
     void reset() {
         if (copy_stream) cudaStreamDestroy(copy_stream);
@@ -72,7 +75,7 @@ struct UniversalDoubleBufH2D {
 
     ~UniversalDoubleBufH2D() {
         std::lock_guard<std::mutex> lock(mu);
-        if (owner < 0) return;
+        if (owner < 0 || poisoned_.load(std::memory_order_acquire)) return;
         // Process exit may run after HIP runtime teardown. Never issue
         // destroy calls without a functioning context on the owning device.
         const OnDevice on(owner);
@@ -108,6 +111,10 @@ struct UniversalDoubleBufH2D {
     }
 
     bool ensure_capacity(size_t want_bytes, int device, std::string& err) {
+        if (poisoned_.load(std::memory_order_acquire)) {
+            err = "UniversalDoubleBufH2D: ring is poisoned after an unfenced pinned DMA failure";
+            return false;
+        }
         const size_t target = want_bytes ? align_up_zen5_cl(std::min(want_bytes, kMallCapHalfBufferBytes)) : 0;
         if (must_drain && !drain(err)) return false;
         if (!copy_stream) {
@@ -149,9 +156,17 @@ struct UniversalDoubleBufH2D {
     bool try_submit(uint8_t* dst, const BlobPart* parts, int count, size_t end, size_t cap,
                     bool& staged, std::string& err, bool enabled = universal_async_prefetch_enabled()) {
         staged = false;
+        if (poisoned_.load(std::memory_order_acquire)) {
+            err = "UniversalDoubleBufH2D: ring is poisoned after an unfenced pinned DMA failure";
+            return false;
+        }
         // Close a pending staged batch before switching back to legacy copies.
         if (!enabled) return sync_and_handoff(err, nullptr, true);
         std::lock_guard<std::mutex> lock(mu);
+        if (poisoned_.load(std::memory_order_acquire)) {
+            err = "UniversalDoubleBufH2D: ring is poisoned after an unfenced pinned DMA failure";
+            return false;
+        }
         int device = -1;
         auto e = cudaGetDevice(&device);
         if (e != cudaSuccess) {
@@ -181,9 +196,10 @@ struct UniversalDoubleBufH2D {
             fail(where, code, err);  // synchronously drain any partial submission
             if (borrowed && active) {
                 // The caller cannot record note_async_read after a rejected
-                // submission. Do not let it recycle an unfenced pinned blob.
-                std::fprintf(stderr, "%s; unsafe to recycle pinned DMA source\n", err.c_str());
-                std::_Exit(EXIT_FAILURE);
+                // submission. Poison the ring so further submissions and buffer
+                // recycling are blocked, and return false cleanly.
+                poisoned_.store(true, std::memory_order_release);
+                std::fprintf(stderr, "%s; ring poisoned to block further submissions/recycling\n", err.c_str());
             }
             return false;
         };
@@ -233,8 +249,16 @@ struct UniversalDoubleBufH2D {
 
     bool sync_and_handoff(std::string& err, bool* legacy_fenced = nullptr, bool drain_owner = false) {
         if (legacy_fenced) *legacy_fenced = false;
+        if (poisoned_.load(std::memory_order_acquire)) {
+            err = "UniversalDoubleBufH2D: ring is poisoned after an unfenced pinned DMA failure";
+            return false;
+        }
         if (!active) return true;
         std::lock_guard<std::mutex> lock(mu);
+        if (poisoned_.load(std::memory_order_acquire)) {
+            err = "UniversalDoubleBufH2D: ring is poisoned after an unfenced pinned DMA failure";
+            return false;
+        }
         if (!active) return true;
         int device = -1;
         auto e = cudaGetDevice(&device);

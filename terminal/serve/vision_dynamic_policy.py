@@ -26,6 +26,11 @@ import contextlib
 import hashlib
 import math
 import os
+
+try:
+    from strata_control.atomic import replace as _atomic_replace
+except ImportError:
+    _atomic_replace = os.replace
 import queue
 import select
 import shutil
@@ -522,7 +527,7 @@ def write_concatenated_sve(target: Path, sources: Sequence[Path]) -> Path:
                     shutil.copyfileobj(src_fh, dst, length=1024 * 1024)
             dst.flush()
             os.fsync(dst.fileno())
-        os.replace(tmp, target)
+        _atomic_replace(tmp, target)
     except BaseException:
         with contextlib.suppress(OSError):
             tmp.unlink(missing_ok=True)
@@ -971,7 +976,7 @@ class DynamicVisionController:
                         raise ValueError(f"CPU vision sidecar returned malformed reply: {reply!r}")
                     n_tok = int(reply_parts[1])
                     final_path = self.dir / f"{stem}.sve"
-                    os.replace(part, final_path)
+                    _atomic_replace(part, final_path)
                     self._cache_put(key, final_path, n_tok, protect=batch_keys)
                     added_keys.append(key)
                     new_tokens += n_tok
@@ -1140,7 +1145,7 @@ class DynamicVisionController:
                                 raise ValueError(f"malformed ENC reply: {line!r}")
                             n = int(parts[1])
                             out = self.dir / f"{stem}.sve"
-                            os.replace(part, out)
+                            _atomic_replace(part, out)
                             self._cache_put(key, out, n, protect=batch_keys)
                             handle = next((w[6:] for w in parts if w.startswith("media=")), None)
                             if register and handle:

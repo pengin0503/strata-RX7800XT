@@ -8,6 +8,8 @@ import re
 import sys
 import time
 
+_DRM_RESIDENT_MEM_RE = re.compile(r"drm-resident-(local|vram)\d+")
+
 
 # ------------------------------------------------------------------------------------------------ Intel Arc
 #: the cards setup names by PCI id (sycl/setup_intel.py INTEL_ARC; the same table as sycl/serve/xe_telemetry.py)
@@ -297,7 +299,7 @@ class _Intel:
             # the client's memory on this card (i915: drm-resident-local0, xe: drm-resident-vram0), "N KiB"; an integrated GPU has
             # no vram region, its clients' memory is in gtt and system (one region per buffer at a time, so the two add up)
             for k, v in kv.items():
-                if re.fullmatch(r"drm-resident-(local|vram)\d+", k) or (self.integrated and k in ("drm-resident-gtt", "drm-resident-system")):
+                if _DRM_RESIDENT_MEM_RE.fullmatch(k) or (self.integrated and k in ("drm-resident-gtt", "drm-resident-system")):
                     parts = v.split()
                     if parts and parts[0].isdigit():
                         unit = {"KiB": 2**10, "MiB": 2**20, "GiB": 2**30}.get(parts[1] if len(parts) > 1 else "", 1)

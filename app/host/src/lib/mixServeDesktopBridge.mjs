@@ -1371,8 +1371,10 @@ export function formatThinkingSpeedSummary({
   decodeTokS = null,
   truncated = false,
 } = {}) {
-  const tokens = Math.max(0, Math.floor(Number(thinkingTokens) || 0));
-  const sec = Math.max(0, (Number(elapsedMs) || 0) / 1000);
+  const rawTokens = Number(thinkingTokens);
+  const tokens = Number.isFinite(rawTokens) ? Math.max(0, Math.floor(rawTokens)) : 0;
+  const rawElapsed = Number(elapsedMs);
+  const sec = Number.isFinite(rawElapsed) ? Math.max(0, rawElapsed / 1000) : 0;
   const secStr = sec >= 10 ? sec.toFixed(1) : sec.toFixed(2);
   const headerLabelJa = truncated
     ? `思考 ${tokens} tok・${secStr}秒（上限到達）`

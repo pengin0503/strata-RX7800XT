@@ -12,7 +12,7 @@ import json
 import os
 from pathlib import Path
 
-from strata_control import hy4_fit
+from strata_control import atomic, hy4_fit
 
 FAMILY = "hy4-flash"
 TAG = "hy4-flash-"                    # run config file: strata-hy4-flash-sq-64.json (the usual strata-<tag><model>.json)
@@ -164,7 +164,7 @@ def join_parts(parts, dst, *, keep_parts: bool = False, chunk: int = 16 << 20) -
                     pass
         out.flush()
         os.fsync(out.fileno())
-    os.replace(tmp, dst)
+    atomic.replace(tmp, dst)
     return dst
 
 

@@ -1306,74 +1306,91 @@ struct InkCudaModel {
         for (size_t i = 0; i < kN; ++i) h_tx[i] = (uint32_t)(0x12345678u ^ (i * 2654435761u));
         uint32_t *d0 = nullptr, *d1 = nullptr, *hp = nullptr;
         cudaStream_t s0 = nullptr, s1 = nullptr;
-        cudaSetDevice(g0);
-        cudaMalloc(&d0, kB);
-        cudaHostAlloc(&hp, kB, cudaHostAllocPortable);
-        cudaStreamCreateWithFlags(&s0, cudaStreamNonBlocking);
-        cudaMemcpy(d0, h_tx.data(), kB, cudaMemcpyHostToDevice);
-        cudaSetDevice(g1);
-        cudaMalloc(&d1, kB);
-        cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking);
-        cudaMemset(d1, 0, kB);
+        bool ok = (cudaSetDevice(g0) == cudaSuccess) &&
+                  (cudaMalloc(&d0, kB) == cudaSuccess) &&
+                  (cudaHostAlloc(&hp, kB, cudaHostAllocPortable) == cudaSuccess) &&
+                  (cudaStreamCreateWithFlags(&s0, cudaStreamNonBlocking) == cudaSuccess) &&
+                  (cudaMemcpy(d0, h_tx.data(), kB, cudaMemcpyHostToDevice) == cudaSuccess) &&
+                  (cudaSetDevice(g1) == cudaSuccess) &&
+                  (cudaMalloc(&d1, kB) == cudaSuccess) &&
+                  (cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking) == cudaSuccess) &&
+                  (cudaMemset(d1, 0, kB) == cudaSuccess);
 
-        bool ok = (cudaMemcpyPeer(d1, g1, d0, g0, kB) == cudaSuccess) &&
-                  (cudaMemcpy(h_rx01.data(), d1, kB, cudaMemcpyDeviceToHost) == cudaSuccess);
-        cudaSetDevice(g0);
-        ok = ok && (cudaMemcpyPeer(d0, g0, d1, g1, kB) == cudaSuccess) &&
-             (cudaMemcpy(h_rx10.data(), d0, kB, cudaMemcpyDeviceToHost) == cudaSuccess);
-        ok = ok && (std::memcmp(h_tx.data(), h_rx01.data(), kB) == 0) &&
-             (std::memcmp(h_tx.data(), h_rx10.data(), kB) == 0);
+        if (ok) {
+            ok = (cudaMemcpyPeer(d1, g1, d0, g0, kB) == cudaSuccess) &&
+                 (cudaMemcpy(h_rx01.data(), d1, kB, cudaMemcpyDeviceToHost) == cudaSuccess) &&
+                 (cudaSetDevice(g0) == cudaSuccess) &&
+                 (cudaMemcpyPeer(d0, g0, d1, g1, kB) == cudaSuccess) &&
+                 (cudaMemcpy(h_rx10.data(), d0, kB, cudaMemcpyDeviceToHost) == cudaSuccess) &&
+                 (std::memcmp(h_tx.data(), h_rx01.data(), kB) == 0) &&
+                 (std::memcmp(h_tx.data(), h_rx10.data(), kB) == 0);
+        }
 
         double t_p2p_us = 1e9, t_pin_us = 1e9;
         if (ok && !force_p2p) {
             // Warmup + up to 8 timed roundtrips via P2P (early-exit if a single roundtrip stalls > 5 ms!)
-            cudaSetDevice(g1);
+            bool p2p_ok = (cudaSetDevice(g1) == cudaSuccess);
             const double tw0 = now_s();
-            cudaMemcpyPeerAsync(d1, g1, d0, g0, kB, s1);
-            cudaMemcpyPeerAsync(d0, g0, d1, g1, kB, s1);
-            cudaStreamSynchronize(s1);
+            if (p2p_ok) {
+                p2p_ok = (cudaMemcpyPeerAsync(d1, g1, d0, g0, kB, s1) == cudaSuccess) &&
+                         (cudaMemcpyPeerAsync(d0, g0, d1, g1, kB, s1) == cudaSuccess) &&
+                         (cudaStreamSynchronize(s1) == cudaSuccess);
+            }
             const double t_warm_us = (now_s() - tw0) * 1e6;
-            if (t_warm_us > 5000.0) {
+            if (!p2p_ok) {
+                ok = false;
+            } else if (t_warm_us > 5000.0) {
                 t_p2p_us = t_warm_us;
             } else {
                 const double tp0 = now_s();
-                for (int it = 0; it < 8; ++it) {
-                    cudaMemcpyPeerAsync(d1, g1, d0, g0, kB, s1);
-                    cudaMemcpyPeerAsync(d0, g0, d1, g1, kB, s1);
-                    cudaStreamSynchronize(s1);
+                for (int it = 0; it < 8 && p2p_ok; ++it) {
+                    p2p_ok = (cudaMemcpyPeerAsync(d1, g1, d0, g0, kB, s1) == cudaSuccess) &&
+                             (cudaMemcpyPeerAsync(d0, g0, d1, g1, kB, s1) == cudaSuccess) &&
+                             (cudaStreamSynchronize(s1) == cudaSuccess);
                 }
-                t_p2p_us = (now_s() - tp0) * 1e6 / 8.0;
+                if (p2p_ok) t_p2p_us = (now_s() - tp0) * 1e6 / 8.0;
+                else ok = false;
             }
 
-            // Warmup + 8 timed roundtrips via portable pinned-host bounce
-            cudaEvent_t ev0 = nullptr, ev1 = nullptr;
-            cudaSetDevice(g0); cudaEventCreateWithFlags(&ev0, cudaEventDisableTiming);
-            cudaSetDevice(g1); cudaEventCreateWithFlags(&ev1, cudaEventDisableTiming);
-            auto do_pin = [&]() {
-                cudaSetDevice(g0);
-                cudaMemcpyAsync(hp, d0, kB, cudaMemcpyDeviceToHost, s0);
-                cudaEventRecord(ev0, s0);
-                cudaSetDevice(g1);
-                cudaStreamWaitEvent(s1, ev0, 0);
-                cudaMemcpyAsync(d1, hp, kB, cudaMemcpyHostToDevice, s1);
-                cudaMemcpyAsync(hp, d1, kB, cudaMemcpyDeviceToHost, s1);
-                cudaEventRecord(ev1, s1);
-                cudaSetDevice(g0);
-                cudaStreamWaitEvent(s0, ev1, 0);
-                cudaMemcpyAsync(d0, hp, kB, cudaMemcpyHostToDevice, s0);
-                cudaStreamSynchronize(s0);
-            };
-            do_pin();
-            const double th0 = now_s();
-            for (int it = 0; it < 8; ++it) do_pin();
-            t_pin_us = (now_s() - th0) * 1e6 / 8.0;
-            cudaSetDevice(g0); cudaEventDestroy(ev0);
-            cudaSetDevice(g1); cudaEventDestroy(ev1);
+            if (ok) {
+                // Warmup + 8 timed roundtrips via portable pinned-host bounce
+                cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+                bool pin_ok = (cudaSetDevice(g0) == cudaSuccess) &&
+                              (cudaEventCreateWithFlags(&ev0, cudaEventDisableTiming) == cudaSuccess) &&
+                              (cudaSetDevice(g1) == cudaSuccess) &&
+                              (cudaEventCreateWithFlags(&ev1, cudaEventDisableTiming) == cudaSuccess);
+                auto do_pin = [&]() -> bool {
+                    return (cudaSetDevice(g0) == cudaSuccess) &&
+                           (cudaMemcpyAsync(hp, d0, kB, cudaMemcpyDeviceToHost, s0) == cudaSuccess) &&
+                           (cudaEventRecord(ev0, s0) == cudaSuccess) &&
+                           (cudaSetDevice(g1) == cudaSuccess) &&
+                           (cudaStreamWaitEvent(s1, ev0, 0) == cudaSuccess) &&
+                           (cudaMemcpyAsync(d1, hp, kB, cudaMemcpyHostToDevice, s1) == cudaSuccess) &&
+                           (cudaMemcpyAsync(hp, d1, kB, cudaMemcpyDeviceToHost, s1) == cudaSuccess) &&
+                           (cudaEventRecord(ev1, s1) == cudaSuccess) &&
+                           (cudaSetDevice(g0) == cudaSuccess) &&
+                           (cudaStreamWaitEvent(s0, ev1, 0) == cudaSuccess) &&
+                           (cudaMemcpyAsync(d0, hp, kB, cudaMemcpyHostToDevice, s0) == cudaSuccess) &&
+                           (cudaStreamSynchronize(s0) == cudaSuccess);
+                };
+                if (pin_ok) pin_ok = do_pin();
+                const double th0 = now_s();
+                for (int it = 0; it < 8 && pin_ok; ++it) pin_ok = do_pin();
+                if (pin_ok) t_pin_us = (now_s() - th0) * 1e6 / 8.0;
+                if (ev0) { cudaSetDevice(g0); cudaEventDestroy(ev0); }
+                if (ev1) { cudaSetDevice(g1); cudaEventDestroy(ev1); }
+            }
         }
 
-        cudaSetDevice(g0); cudaStreamDestroy(s0); cudaFree(d0); cudaFreeHost(hp);
-        cudaSetDevice(g1); cudaStreamDestroy(s1); cudaFree(d1);
         cudaSetDevice(g0);
+        if (s0) cudaStreamDestroy(s0);
+        if (d0) cudaFree(d0);
+        if (hp) cudaFreeHost(hp);
+        cudaSetDevice(g1);
+        if (s1) cudaStreamDestroy(s1);
+        if (d1) cudaFree(d1);
+        cudaSetDevice(g0);
+        cudaGetLastError();
         const bool use_p2p = ok && (force_p2p || (t_p2p_us < t_pin_us * 0.90 && t_p2p_us < 500.0));
         if (!use_p2p) {
             cudaSetDevice(g0); cudaDeviceDisablePeerAccess(g1); cudaGetLastError();
@@ -3571,78 +3588,155 @@ struct InkCudaRunner {
             cudaStreamSynchronize(st);
         }
 
+        struct PendingKv {
+            int dev = 0;
+            cudaStream_t vst = nullptr;
+            bool active = false;
+            __half *nk_f16 = nullptr, *nv_f16 = nullptr;
+            uint8_t *nk_f8 = nullptr, *nv_f8 = nullptr;
+            float *nk_sc = nullptr, *nv_sc = nullptr;
+        };
+        PendingKv pending[kInkVisits];
+        auto rollback_pending = [&]() {
+            for (int v = 0; v < kInkVisits; ++v) {
+                if (!pending[v].active) continue;
+                cudaSetDevice(pending[v].dev);
+                if (pending[v].nk_f16) cudaFree(pending[v].nk_f16);
+                if (pending[v].nv_f16) cudaFree(pending[v].nv_f16);
+                if (pending[v].nk_f8)  cudaFree(pending[v].nk_f8);
+                if (pending[v].nv_f8)  cudaFree(pending[v].nv_f8);
+                if (pending[v].nk_sc)  cudaFree(pending[v].nk_sc);
+                if (pending[v].nv_sc)  cudaFree(pending[v].nv_sc);
+            }
+            cudaGetLastError();
+            cudaSetDevice(m.primary_gpu);
+        };
+
+        const size_t old_slot_el = (size_t)old_cap * kInkKVHeads * kInkHeadDim;
+        const size_t new_slot_el = (size_t)new_cap * kInkKVHeads * kInkHeadDim;
+        const size_t new_tot_el  = (size_t)max_slots * new_slot_el;
+        const bool v4 = (kv_dtype == InkKvDtype::K8V4);
+        const size_t old_v_b = v4 ? (old_slot_el / 2u) : old_slot_el;
+        const size_t new_v_b = v4 ? (new_slot_el / 2u) : new_slot_el;
+        const size_t old_sc  = (size_t)old_cap * kInkKVHeads;
+        const size_t new_sc  = (size_t)new_cap * kInkKVHeads;
+
+        // Phase 1a: allocate all new buffers first; roll back all new allocs on OOM.
         for (int v = 0; v < kInkVisits; ++v) {
             if (kv_desc[v].is_swa) continue;
             const int ip = ink_visit_phys(v);
             const int s  = m.ls_active ? m.layer_owner[ip] : 0;
             const int dev = m.ls_active ? m.stage_gpu[s] : m.primary_gpu;
             cudaStream_t vst = m.ls_active ? ls_stages[s].st : st;
-            cudaSetDevice(dev);
-
-            const size_t old_slot_el = (size_t)old_cap * kInkKVHeads * kInkHeadDim;
-            const size_t new_slot_el = (size_t)new_cap * kInkKVHeads * kInkHeadDim;
-            const size_t new_tot_el  = (size_t)max_slots * new_slot_el;
-
+            if (cudaSetDevice(dev) != cudaSuccess) {
+                rollback_pending();
+                return false;
+            }
+            PendingKv& pv = pending[v];
+            pv.dev = dev;
+            pv.vst = vst;
+            pv.active = true;
             if (kv_dtype == InkKvDtype::FP16) {
-                __half *nk = nullptr, *nv = nullptr;
-                if (cudaMalloc(&nk, new_tot_el * sizeof(__half)) != cudaSuccess ||
-                    cudaMalloc(&nv, new_tot_el * sizeof(__half)) != cudaSuccess) {
-                    if (nk) cudaFree(nk);
-                    if (nv) cudaFree(nv);
-                    cudaGetLastError();
-                    cudaSetDevice(m.primary_gpu);
+                if (cudaMalloc(&pv.nk_f16, new_tot_el * sizeof(__half)) != cudaSuccess ||
+                    cudaMalloc(&pv.nv_f16, new_tot_el * sizeof(__half)) != cudaSuccess) {
+                    rollback_pending();
                     return false;
                 }
-                for (int sl = 0; sl < max_slots; ++sl) {
-                    cudaMemcpyAsync(nk + (size_t)sl * new_slot_el, kv_desc[v].k_f16 + (size_t)sl * old_slot_el,
-                                    old_slot_el * sizeof(__half), cudaMemcpyDeviceToDevice, vst);
-                    cudaMemcpyAsync(nv + (size_t)sl * new_slot_el, kv_desc[v].v_f16 + (size_t)sl * old_slot_el,
-                                    old_slot_el * sizeof(__half), cudaMemcpyDeviceToDevice, vst);
+            } else {
+                if (cudaMalloc(&pv.nk_f8, new_tot_el) != cudaSuccess ||
+                    cudaMalloc(&pv.nv_f8, (size_t)max_slots * new_v_b) != cudaSuccess ||
+                    cudaMalloc(&pv.nk_sc, (size_t)max_slots * new_sc * sizeof(float)) != cudaSuccess ||
+                    cudaMalloc(&pv.nv_sc, (size_t)max_slots * new_sc * sizeof(float)) != cudaSuccess) {
+                    rollback_pending();
+                    return false;
                 }
-                cudaStreamSynchronize(vst);
+            }
+        }
+
+        // Phase 1b: copy existing KV data into new buffers and synchronize every stream.
+        for (int v = 0; v < kInkVisits; ++v) {
+            if (!pending[v].active) continue;
+            const PendingKv& pv = pending[v];
+            if (cudaSetDevice(pv.dev) != cudaSuccess) {
+                rollback_pending();
+                return false;
+            }
+            if (kv_dtype == InkKvDtype::FP16) {
+                for (int sl = 0; sl < max_slots; ++sl) {
+                    if (cudaMemcpyAsync(pv.nk_f16 + (size_t)sl * new_slot_el,
+                                        kv_desc[v].k_f16 + (size_t)sl * old_slot_el,
+                                        old_slot_el * sizeof(__half), cudaMemcpyDeviceToDevice, pv.vst) != cudaSuccess ||
+                        cudaMemcpyAsync(pv.nv_f16 + (size_t)sl * new_slot_el,
+                                        kv_desc[v].v_f16 + (size_t)sl * old_slot_el,
+                                        old_slot_el * sizeof(__half), cudaMemcpyDeviceToDevice, pv.vst) != cudaSuccess) {
+                        cudaStreamSynchronize(pv.vst);
+                        rollback_pending();
+                        return false;
+                    }
+                }
+            } else {
+                for (int sl = 0; sl < max_slots; ++sl) {
+                    if (cudaMemcpyAsync(pv.nk_f8 + (size_t)sl * new_slot_el,
+                                        kv_desc[v].k_f8 + (size_t)sl * old_slot_el,
+                                        old_slot_el, cudaMemcpyDeviceToDevice, pv.vst) != cudaSuccess ||
+                        cudaMemcpyAsync(pv.nv_f8 + (size_t)sl * new_v_b,
+                                        kv_desc[v].v_f8 + (size_t)sl * old_v_b,
+                                        old_v_b, cudaMemcpyDeviceToDevice, pv.vst) != cudaSuccess ||
+                        cudaMemcpyAsync(pv.nk_sc + (size_t)sl * new_sc,
+                                        kv_desc[v].k_sc + (size_t)sl * old_sc,
+                                        old_sc * sizeof(float), cudaMemcpyDeviceToDevice, pv.vst) != cudaSuccess ||
+                        cudaMemcpyAsync(pv.nv_sc + (size_t)sl * new_sc,
+                                        kv_desc[v].v_sc + (size_t)sl * old_sc,
+                                        old_sc * sizeof(float), cudaMemcpyDeviceToDevice, pv.vst) != cudaSuccess) {
+                        cudaStreamSynchronize(pv.vst);
+                        rollback_pending();
+                        return false;
+                    }
+                }
+            }
+            if (cudaStreamSynchronize(pv.vst) != cudaSuccess) {
+                rollback_pending();
+                return false;
+            }
+        }
+
+        // Phase 2: upload updated d_kv_desc_arr first, then commit kv_desc and free old buffers.
+        InkKvVisitDesc new_desc[kInkVisits];
+        std::memcpy(new_desc, kv_desc, sizeof(kv_desc));
+        for (int v = 0; v < kInkVisits; ++v) {
+            if (!pending[v].active) continue;
+            if (kv_dtype == InkKvDtype::FP16) {
+                new_desc[v].k_f16 = pending[v].nk_f16;
+                new_desc[v].v_f16 = pending[v].nv_f16;
+            } else {
+                new_desc[v].k_f8 = pending[v].nk_f8;
+                new_desc[v].v_f8 = pending[v].nv_f8;
+                new_desc[v].k_sc = pending[v].nk_sc;
+                new_desc[v].v_sc = pending[v].nv_sc;
+            }
+            new_desc[v].cap_pos = new_cap;
+            new_desc[v].dev_cap = new_cap;
+        }
+        if (cudaSetDevice(m.primary_gpu) != cudaSuccess ||
+            cudaMemcpy(d_kv_desc_arr, new_desc, sizeof(new_desc), cudaMemcpyHostToDevice) != cudaSuccess) {
+            rollback_pending();
+            return false;
+        }
+        for (int v = 0; v < kInkVisits; ++v) {
+            if (!pending[v].active) continue;
+            cudaSetDevice(pending[v].dev);
+            if (kv_dtype == InkKvDtype::FP16) {
                 cudaFree(kv_desc[v].k_f16);
                 cudaFree(kv_desc[v].v_f16);
-                kv_desc[v].k_f16 = nk;
-                kv_desc[v].v_f16 = nv;
             } else {
-                const bool v4 = (kv_dtype == InkKvDtype::K8V4);
-                const size_t old_v_b = v4 ? (old_slot_el / 2u) : old_slot_el;
-                const size_t new_v_b = v4 ? (new_slot_el / 2u) : new_slot_el;
-                const size_t old_sc  = (size_t)old_cap * kInkKVHeads;
-                const size_t new_sc  = (size_t)new_cap * kInkKVHeads;
-                uint8_t *nk = nullptr, *nv = nullptr;
-                float *nks = nullptr, *nvs = nullptr;
-                if (cudaMalloc(&nk, new_tot_el) != cudaSuccess ||
-                    cudaMalloc(&nv, (size_t)max_slots * new_v_b) != cudaSuccess ||
-                    cudaMalloc(&nks, (size_t)max_slots * new_sc * sizeof(float)) != cudaSuccess ||
-                    cudaMalloc(&nvs, (size_t)max_slots * new_sc * sizeof(float)) != cudaSuccess) {
-                    if (nk) cudaFree(nk); if (nv) cudaFree(nv);
-                    if (nks) cudaFree(nks); if (nvs) cudaFree(nvs);
-                    cudaGetLastError();
-                    cudaSetDevice(m.primary_gpu);
-                    return false;
-                }
-                for (int sl = 0; sl < max_slots; ++sl) {
-                    cudaMemcpyAsync(nk + (size_t)sl * new_slot_el, kv_desc[v].k_f8 + (size_t)sl * old_slot_el,
-                                    old_slot_el, cudaMemcpyDeviceToDevice, vst);
-                    cudaMemcpyAsync(nv + (size_t)sl * new_v_b, kv_desc[v].v_f8 + (size_t)sl * old_v_b,
-                                    old_v_b, cudaMemcpyDeviceToDevice, vst);
-                    cudaMemcpyAsync(nks + (size_t)sl * new_sc, kv_desc[v].k_sc + (size_t)sl * old_sc,
-                                    old_sc * sizeof(float), cudaMemcpyDeviceToDevice, vst);
-                    cudaMemcpyAsync(nvs + (size_t)sl * new_sc, kv_desc[v].v_sc + (size_t)sl * old_sc,
-                                    old_sc * sizeof(float), cudaMemcpyDeviceToDevice, vst);
-                }
-                cudaStreamSynchronize(vst);
-                cudaFree(kv_desc[v].k_f8); cudaFree(kv_desc[v].v_f8);
-                cudaFree(kv_desc[v].k_sc); cudaFree(kv_desc[v].v_sc);
-                kv_desc[v].k_f8 = nk; kv_desc[v].v_f8 = nv;
-                kv_desc[v].k_sc = nks; kv_desc[v].v_sc = nvs;
+                cudaFree(kv_desc[v].k_f8);
+                cudaFree(kv_desc[v].v_f8);
+                cudaFree(kv_desc[v].k_sc);
+                cudaFree(kv_desc[v].v_sc);
             }
-            kv_desc[v].cap_pos = new_cap;
-            kv_desc[v].dev_cap = new_cap;
+            kv_desc[v] = new_desc[v];
         }
         cudaSetDevice(m.primary_gpu);
-        INK_CK(cudaMemcpy(d_kv_desc_arr, kv_desc, sizeof(kv_desc), cudaMemcpyHostToDevice));
         drop_all_graphs();
         kv_dev_ctx = new_cap;
         kv_alloc_ctx = new_cap;

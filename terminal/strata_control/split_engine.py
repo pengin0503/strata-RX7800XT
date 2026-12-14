@@ -696,7 +696,8 @@ def _apply(cfg: dict, *, exe_for_cards, system, allow_untested, probe, ram, scan
     if kv not in (None, "int8"):
         return Decision(False, [f"the conversation memory format is {kv}, the all-cards split engine keeps int8"])
     gpus = cfg.get("gpu")
-    indexes = [int(g) for g in gpus] if isinstance(gpus, list) else ([int(gpus)] if isinstance(gpus, int) else None)
+    indexes = ([int(g) for g in gpus if not isinstance(g, bool)] if isinstance(gpus, list)
+               else ([int(gpus)] if isinstance(gpus, int) and not isinstance(gpus, bool) else None))
     cards = (probe or probe_cards)(indexes) if system in ("linux", "windows", "win32") else []
     total, avail = (ram or ram_gib)()
     try:

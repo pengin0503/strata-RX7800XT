@@ -147,10 +147,8 @@ int current_cc() {
 }
 // 0: cuBLAS's BF16 GEMM, 1: through FP16 (tensor cores), 2: through FP32 (Pascal)
 int bf16_path() {
-    static const int forced = [] {
-        const char* v = std::getenv("STRATA_BF16_TC");
-        return v != nullptr && v[0] != '\0' ? std::atoi(v) : -1;
-    }();
+    const char* v = std::getenv("STRATA_BF16_TC");
+    const int forced = (v != nullptr && v[0] != '\0') ? std::atoi(v) : -1;
     const int cc = current_cc();
     if (forced == 2 && cc > 0) return 1;   // a test mode: the FP16 path on any card (gemm_bf16_parity on sm_80+)
     if (cc <= 0 || cc >= 80) return 0;
@@ -195,10 +193,8 @@ void f16_to_f32(const uint16_t* in, float* out, int64_t n, cudaStream_t st) {
 }
 int g_dense_f32 = -1;   // gemm_set_dense_f32 (the parity test: 0 / 1 on any card); -1 = STRATA_DENSE_F32
 bool dense_f32_on() {
-    static const bool env = [] {
-        const char* v = std::getenv("STRATA_DENSE_F32");
-        return v != nullptr && std::atoi(v) != 0;
-    }();
+    const char* v = std::getenv("STRATA_DENSE_F32");
+    const bool env = (v != nullptr && std::atoi(v) != 0);
     if (g_dense_f32 >= 0) return g_dense_f32 != 0;
     if (!env) return false;
     const int cc = current_cc();
@@ -282,12 +278,9 @@ void rdna2_widen(const uint16_t* in, float* out, int64_t n, bool bf16, cudaStrea
 }
 // whether this GEMM runs as an SGEMM (see above)
 bool rdna2_sgemm_on(int64_t N) {
-    static const int mode = [] {   // 0 off (unset), 1 gfx103x devices, 2 every AMD device
-        const char* v = std::getenv("STRATA_RDNA2_SGEMM");
-        if (v == nullptr || v[0] == '\0') return 0;
-        if (std::strcmp(v, "all") == 0) return 2;
-        return std::atoi(v) > 0 ? 1 : 0;
-    }();
+    const char* v_env = std::getenv("STRATA_RDNA2_SGEMM");
+    const int mode = (v_env == nullptr || v_env[0] == '\0') ? 0
+                   : (std::strcmp(v_env, "all") == 0 ? 2 : (std::atoi(v_env) > 0 ? 1 : 0));
     if (mode == 0 || N < 64) return false;
     if (mode == 2) return true;
     static std::atomic<int> arch[64] = {};   // per device: 0 not known, 1 gfx103x, 2 another architecture
@@ -361,9 +354,9 @@ __global__ void __launch_bounds__(256, 2) hip_gemm_fallback_kernel(const uint16_
                                          float* __restrict__ Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                                          int64_t ldx, float beta) {
     const int64_t n = blockIdx.x;
-    const int64_t t = blockIdx.y;
-    if (n >= N || t >= T) return;
+    if (n >= N) return;
     const uint16_t* __restrict__ w_row = W + n * K;
+    for (int64_t t = blockIdx.y; t < T; t += gridDim.y) {
     const uint16_t* __restrict__ x_row = X + t * ldx;
     float sum = 0.0f;
     if (((K & 7) == 0) && ((((uintptr_t) w_row | (uintptr_t) x_row) & 15u) == 0)) {
@@ -422,6 +415,7 @@ __global__ void __launch_bounds__(256, 2) hip_gemm_fallback_kernel(const uint16_
             *dst = (beta == 0.0f) ? s : fmaf(beta, *dst, s);
         }
     }
+    __syncthreads();
 #undef STRATA_GEMM_DPP
 #else
     __shared__ float smem[256];
@@ -435,7 +429,9 @@ __global__ void __launch_bounds__(256, 2) hip_gemm_fallback_kernel(const uint16_
         float* dst = Y + t * ldy + n;
         *dst = (beta == 0.0f) ? smem[0] : fmaf(beta, *dst, smem[0]);
     }
+    __syncthreads();
 #endif
+    }
 }
 #endif
 namespace {
@@ -471,26 +467,26 @@ PfGemmEnv pf_gemm_env() {
 template <bool kBf16>
 void hip_cublas_gemm_or_fallback(void* handle, void* stream, const uint16_t* X, const uint16_t* W, float* Y,
                                  int64_t T, int64_t N, int64_t K, int64_t ldy, int64_t ldx, float beta) {
-    static bool rocblas_broken = false;
+    static std::atomic<bool> rocblas_broken{false};
     const float alpha = 1.0f;
     const int64_t ldx_eff = ldx ? ldx : K;
     cublasStatus_t st = HIPBLAS_STATUS_INTERNAL_ERROR;
-    if (!rocblas_broken) {
+    if (!rocblas_broken.load(std::memory_order_acquire)) {
         constexpr auto kType = kBf16 ? CUDA_R_16BF : CUDA_R_16F;
         st = cublasGemmEx((cublasHandle_t) handle, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
                           kType, (int) K, X, kType, (int) ldx_eff, &beta, Y, CUDA_R_32F, (int) ldy,
                           CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
     }
     if (st != CUBLAS_STATUS_SUCCESS && K > 0) {
-        if (!rocblas_broken) {
+        if (!rocblas_broken.exchange(true, std::memory_order_acq_rel)) {
             (void) hipGetLastError();
-            rocblas_broken = true;
             std::fprintf(stderr,
                          "prefill gemm: rocBLAS %s cublasGemmEx failed (status %d) for N=%lld T=%lld K=%lld; "
                          "switching fallback to HIP kernel\n",
                          kBf16 ? "BF16" : "F16", (int) st, (long long) N, (long long) T, (long long) K);
         }
-        dim3 grid((unsigned) N, (unsigned) T);
+        const unsigned grid_y = static_cast<unsigned>(std::min<int64_t>(T, 65535));
+        dim3 grid(static_cast<unsigned>(N), grid_y);
         hip_gemm_fallback_kernel<kBf16><<<grid, 256, 0, (cudaStream_t) stream>>>(X, W, Y, T, N, K, ldy, ldx_eff, beta);
         return;
     }
@@ -750,10 +746,8 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
                       int64_t ldy) {
     namespace mmq = strata::prefill::mmq;
     constexpr int64_t kRows = 1024, kMaxK = 8192;
-    static const bool enabled = [] {
-        const char* e = std::getenv("STRATA_DENSE_MMQ");
-        return e && e[0] == '1';
-    }();
+    const char* e_mmq = std::getenv("STRATA_DENSE_MMQ");
+    const bool enabled = (e_mmq != nullptr && e_mmq[0] == '1');
     if (!enabled || mmq_failed_ || !mmq::built() || !mmq::fits(type, N)) return false;
     // K must be a multiple of 256: llama.cpp's MMQ loads the weights in 256-value K chunks, and the
     // chunk past a partial row reads past the row (the next row's bytes - or, for the last weight
@@ -828,7 +822,7 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
            "cublasGemmEx f16 out");
     }
-    static const bool dbg_nan = std::getenv("STRATA_DBG_NAN") != nullptr;
+    const bool dbg_nan = std::getenv("STRATA_DBG_NAN") != nullptr;
     widen_rows_f16<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(Y, N, ldy, dbg_nan ? 1 : 0);
     if (dbg_nan) {   // debug only: a sync per GEMM
         unsigned long long bad = 0, zero_count = 0;

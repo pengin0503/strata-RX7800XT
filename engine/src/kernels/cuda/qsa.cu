@@ -687,13 +687,17 @@ void launch_kv_gather(
 }
 
 int32_t* step_scratch() {
-    static std::atomic<int32_t*> d_step{nullptr};
-    int32_t* ptr = d_step.load(std::memory_order_acquire);
+    static std::atomic<int32_t*> d_step[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        fail("step upload: cudaGetDevice failed");
+    }
+    int32_t* ptr = d_step[dev].load(std::memory_order_acquire);
     if (ptr == nullptr) {
         int32_t* fresh = nullptr;
         if (cudaMalloc(&fresh, qsa_step_bytes()) != cudaSuccess) fail("step upload: cudaMalloc failed");
         int32_t* expected = nullptr;
-        if (d_step.compare_exchange_strong(expected, fresh, std::memory_order_acq_rel)) {
+        if (d_step[dev].compare_exchange_strong(expected, fresh, std::memory_order_acq_rel)) {
             ptr = fresh;
         } else {
             cudaFree(fresh);
@@ -818,8 +822,10 @@ void qsa_attend_step(const float* q, const uint16_t* k_scratch, const uint16_t* 
     static std::atomic<size_t> s_configured_dev[64] = {};
     static std::atomic<int> s_max_shared_dev[64] = {};
     int cur_dev = 0;
-    cudaGetDevice(&cur_dev);
-    const int dev_idx = (cur_dev >= 0 && cur_dev < 64) ? cur_dev : 0;
+    if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev < 0 || cur_dev >= 64) {
+        fail("qsa_attend: cudaGetDevice failed");
+    }
+    const int dev_idx = cur_dev;
     std::atomic<size_t>& s_configured = s_configured_dev[dev_idx];
     if (smem > s_configured.load(std::memory_order_acquire)) {
         int max_shared = s_max_shared_dev[dev_idx].load(std::memory_order_acquire);

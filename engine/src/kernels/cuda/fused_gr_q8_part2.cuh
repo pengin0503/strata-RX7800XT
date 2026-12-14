@@ -785,9 +785,9 @@ static int hc_q8_tc_mode() {
 #if defined(__HIPCC__)
     return 0;
 #else
-    const int env = fgr_env_int("STRATA_HC_Q8_TC", -1);
-    if (env == 0 || !hc_q8_sm80_fast()) return 0;
-    return env > 0 ? env : 1;   // default 1 (exact gr_down_q8_fast + 320-CTA uint4 INT8 TC gr_up_q8_tc) on sm_80+ CUDA (STRATA_HC_Q8_TC=0 disables)
+    const int env = fgr_env_int("STRATA_HC_Q8_TC", 0);
+    if (env <= 0 || !hc_q8_sm80_fast()) return 0;
+    return env;   // opt-in via STRATA_HC_Q8_TC=1 (fast down + INT8 TC up) or =2 (INT8 TC down + up); default 0 so BF16 TC is sm_80+ default
 #endif
 }
 
@@ -798,14 +798,14 @@ static int hc_q8_bf16tc_mode() {
     const int env = fgr_env_int("STRATA_HC_Q8_BF16TC", -1);
     if (env == 0) return 0;
     if (!hc_q8_sm80_fast()) return 0;
-    return env > 0 ? env : 1;   // fallback when STRATA_HC_Q8_TC=0
+    return env > 0 ? env : 1;   // default 1 on sm_80+ CUDA when STRATA_HC_Q8_TC is off
 #endif
 }
 
 template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cudaStream_t st, unsigned long long* stamp_buf,
                                   int stamp_i0) {
-    // High-wave coalesced INT8 TC path (default on sm_80+ CUDA; STRATA_HC_Q8_TC=0 disables, =1 uses fast down + TC up,
-    // =2 uses TC down (336 CTAs, uint2 coalesced) + TC up (320 CTAs, uint4 coalesced)).
+    // High-wave coalesced INT8 TC path (opt-in on sm_80+ CUDA via STRATA_HC_Q8_TC=1|2; default 0 so BF16 TC is default,
+    // =1 uses fast down + TC up, =2 uses TC down (336 CTAs, uint2 coalesced) + TC up (320 CTAs, uint4 coalesced)).
     const int tc_mode = hc_q8_tc_mode();
     if (tc_mode >= 1 && (LR % 32 == 0) && ((Q8_KC / 32) % 2 == 0) && ((LR / 32) % 2 == 0)) {
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);

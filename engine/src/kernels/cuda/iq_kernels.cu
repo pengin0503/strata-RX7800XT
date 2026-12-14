@@ -225,37 +225,43 @@ void hadamard_rows_f16(uint16_t* x, int64_t rows, int64_t width, int block, cons
 
 const float* hadamard_device_signs(const float* host, int width) {
     if (host == nullptr || width <= 0) return nullptr;
-#if defined(__HIP_PLATFORM_AMD__)
-    // Lock-free atomic fast-path for repeated lookups on single-GPU RX 7800 XT (gfx1101)
-    static std::atomic<const float*> last_host{nullptr};
-    static std::atomic<int> last_width{0};
-    static std::atomic<float*> last_dev_ptr{nullptr};
-    if (last_host.load(std::memory_order_acquire) == host &&
-        last_width.load(std::memory_order_relaxed) == width) {
-        float* fast_d = last_dev_ptr.load(std::memory_order_acquire);
-        if (fast_d != nullptr) return fast_d;
+    int dev = 0;
+    const cudaError_t dev_err = cudaGetDevice(&dev);
+    if (dev_err != cudaSuccess) {
+        std::fprintf(stderr, "hadamard_device_signs: cudaGetDevice failed: %s\n", cudaGetErrorString(dev_err));
+        std::exit(1);
     }
-#endif
+    struct LocalEntry {
+        int dev = -1;
+        const float* host = nullptr;
+        int width = 0;
+        float* ptr = nullptr;
+    };
+    static thread_local LocalEntry tl_cache;
+    if (tl_cache.ptr != nullptr && tl_cache.dev == dev && tl_cache.host == host && tl_cache.width == width) {
+        return tl_cache.ptr;
+    }
     static std::mutex mu;
     static std::map<std::tuple<int, const float*, int>, float*> table;   // (device, host vector, width)
-    int dev = 0;
-    cudaGetDevice(&dev);
     std::lock_guard<std::mutex> lock(mu);
     float*& d = table[std::make_tuple(dev, host, width)];
     if (d == nullptr) {
-        if (cudaMalloc((void**) &d, (size_t) width * sizeof(float)) != cudaSuccess ||
-            cudaMemcpy(d, host, (size_t) width * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
-            std::fprintf(stderr, "hadamard_device_signs: %s\n", cudaGetErrorString(cudaGetLastError()));
+        float* fresh = nullptr;
+        cudaError_t err = cudaMalloc((void**) &fresh, (size_t) width * sizeof(float));
+        if (err == cudaSuccess) {
+            err = cudaMemcpy(fresh, host, (size_t) width * sizeof(float), cudaMemcpyHostToDevice);
+            if (err != cudaSuccess) {
+                cudaFree(fresh);
+                fresh = nullptr;
+            }
+        }
+        if (err != cudaSuccess || fresh == nullptr) {
+            std::fprintf(stderr, "hadamard_device_signs: %s\n", cudaGetErrorString(err));
             std::exit(1);
         }
+        d = fresh;
     }
-#if defined(__HIP_PLATFORM_AMD__)
-    if (dev == 0) {
-        last_dev_ptr.store(d, std::memory_order_release);
-        last_width.store(width, std::memory_order_relaxed);
-        last_host.store(host, std::memory_order_release);
-    }
-#endif
+    tl_cache = LocalEntry{dev, host, width, d};
     return d;
 }
 
@@ -482,10 +488,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
     // STRATA_EXPERT_NIBBLE (nib_layout): only the gate/up step below takes another kernel (launch_gu_nib, in place of
     // launch_gu); SwiGLU, the q8_1 quantization and the down rows (GGUF, at L.down_off) are the layout's own
-    static const bool v2 = env_eq1("STRATA_EXPERT_V2");
+    const bool v2 = env_eq1("STRATA_EXPERT_V2");
     if (v2 && !nib_layout(L) && L.had_block == 0 && L.tail_off == 0 && L.gu_type == 21 && L.d_type == 20 && L.n_embd == 2560 && L.n_ff == 640) {   // S26: see s26_gu_l_kernel
         // S26 STRATA_TSUM=1: the sums as one transposed butterfly per warp (s26_tsum.cuh; bitwise the same values)
-        static const bool ts = env_eq1("STRATA_TSUM");
+        const bool ts = env_eq1("STRATA_TSUM");
         // (+ down rows' items spread evenly over the lanes, one load group: bitwise, harness 1.09-1.12x vs 1.03-1.06x;
         // the same for gate / up was 0.6-0.8x)
         if (ts) s26_launch_l<true, true, 4, 4, true, true, true, 1>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h,
@@ -499,7 +505,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     // MODEL-UPDATE: on by default on gfx12 (every output the old kernels' bits; R9700, UD-Q4_K_XL decode, 5 interleaved
     // pairs: story +1.2% 5/5, code +0.8% 5/5, after 6K +0.2% 4/5) and, since round 0215, on Windows gfx1151 (below);
     // STRATA_EXPERT_V2K=0 turns it off, =1 turns it on elsewhere (not measured on other cards)
-    static const bool v2k = [] {
+    const bool v2k = [] {
         const char* v = std::getenv("STRATA_EXPERT_V2K");
         return v != nullptr && v[0] == '1';
     }();
@@ -507,7 +513,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const bool q36geo = L.n_embd == 2048 && L.n_ff == 512 && L.d_type == 13;
     if (v2k && L.had_block == 0 && L.tail_off == 0 && (L.gu_type == 12 || L.gu_type == 13) &&
         (((L.d_type == 7 || L.d_type == 8) && L.n_embd == 2560 && L.n_ff == 640) || q36geo)) {
-        static const bool ts = env_eq1("STRATA_TSUM");
+        const bool ts = env_eq1("STRATA_TSUM");
         const long long nh = (long long) cap_entries * L.n_ff;
 #define STRATA_V2K(G, D) s27_launch_ts<G, D>(ts, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh)
         if (q36geo) {
@@ -544,12 +550,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #if STRATA_EXP_LAYOUTS
     // STRATA_EXP_MODE_DEC (opt-in, default 0): apply an EXP_MODE (e.g. 7) only on decode/verify windows (cap_entries <= 64)
     // so large prefill chunks keep the fast default path.
-    static const int exp_mode_dec = env_int_or("STRATA_EXP_MODE_DEC", 0);
+    const int exp_mode_dec = env_int_or("STRATA_EXP_MODE_DEC", 0);
     const int em_raw = (exp_mode_dec > 0 && cap_entries <= 64) ? exp_mode_dec : exp_mode();
     const int em0 = (grid_groups > 0 && grid_groups < cap_groups) ? 0 : em_raw;
 #endif
 #if STRATA_EXP_LAYOUTS
-    static const bool exp8_dyn_nt = env_eq1("STRATA_EXP8_DYN_LDS_NT");
+    const bool exp8_dyn_nt = env_eq1("STRATA_EXP8_DYN_LDS_NT");
     const int lds_nt = exp8_dyn_nt ? (cap_entries <= 10 ? 1 : (cap_entries <= 24 ? 2 : LDS_NT)) : LDS_NT;
     const bool fused_gu = !nib_layout(L) && L.had_block == 0 && em0 == 8 && L.n_embd <= 4096 &&
                           ((kExpLds16 && L.gu_type == 16) || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 20 ||

@@ -189,9 +189,11 @@ def main():
             rec["work"][item] = outj
             rec["mem"][item] = pss_tree(srv.pid, a.exe)
         if a.post_cmd:
-            r = subprocess.run(a.post_cmd.format(url=url), shell=True, capture_output=True, text=True)
-            open(os.path.join(a.out, f"{a.tag}-post.txt"), "w").write(r.stdout + r.stderr)
-            print(r.stdout[-1500:], flush=True)
+            post_argv = [tok.replace("{url}", url) for tok in shlex.split(a.post_cmd)]
+            if post_argv:
+                r = subprocess.run(post_argv, shell=False, capture_output=True, text=True)
+                open(os.path.join(a.out, f"{a.tag}-post.txt"), "w").write(r.stdout + r.stderr)
+                print(r.stdout[-1500:], flush=True)
         rec["gpu_after_work"] = gpu_mem()
     try:
         os.killpg(srv.pid, signal.SIGTERM)

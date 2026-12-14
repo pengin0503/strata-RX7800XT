@@ -5,6 +5,8 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include "q4_env.hpp"
 
 #if !defined(__HIPCC__)
@@ -73,18 +75,19 @@ bool gdn_tc_scan(float* state, const float* h, const float* gate, const float* b
         return false;
     }
     if (major < 8 || dev < 0 || dev >= 64 || static_cast<size_t>(smem) < kTcScanSmemSplit) return false;   // the split plan (single-buffered v / T / P) runs on every sm_80+ card
-    static const int forced = env_int("STRATA_Q4_GDN_TC_TILES", 0);
+    const int forced = env_int("STRATA_Q4_GDN_TC_TILES", 0);
     // value tiles a head: as many as keep the blocks in one wave on this card (a block of a tile has GTC_CW / NTL warps)
     int ntl = forced == 1 || forced == 2 || forced == 4 ? forced : (sms >= 2 * HV ? 2 : 1);   // measured on a 4090 (128 SMs, 16K prompt): 1 tile 5129 tok/s, 2 tiles 5245, 4 tiles 5159
     const GtcScratch sc = gdn_tc_scratch();
     if (sc.ti == nullptr) return false;
-    static bool attrs[64] = {};
-    if (!attrs[dev]) {
+    static std::atomic<uint64_t> attrs_mask{0};
+    const uint64_t bit = 1ull << static_cast<unsigned>(dev);
+    if ((attrs_mask.load(std::memory_order_acquire) & bit) == 0) {
         tc_set_attr<1>(kTcScanSmemSplit);
         tc_set_attr<2>(kTcScanSmemSplit);
         tc_set_attr<4>(kTcScanSmemSplit);
         cudaGetLastError();
-        attrs[dev] = true;
+        attrs_mask.fetch_or(bit, std::memory_order_release);
     }
     for (int64_t t0 = 0; t0 < T; t0 += GSB) {
         const int nch = static_cast<int>((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);

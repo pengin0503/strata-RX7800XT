@@ -3,10 +3,12 @@ name: RX 7800 XT Hardware-Free Invariants CI
 on:
   push:
     branches:
+      - main
       - rx7800xt-opt
       - docs/reorganize-rx7800xt-blueprint
   pull_request:
     branches:
+      - main
       - rx7800xt-opt
       - docs/reorganize-rx7800xt-blueprint
   workflow_dispatch:

@@ -1,4 +1,4 @@
-﻿"""tools/pack_index.py - emit a flat index of the pack's dense tensors for the engine's loader.
+"""tools/pack_index.py - emit a flat index of the pack's dense tensors for the engine's loader.
 
 WHY AN INDEX AND NOT A JSON PARSER.  The manifest is JSON and the engine is C++.  A JSON parser in the engine
 would be a new, unaudited component whose failure mode is a wrong byte offset - which decodes to a plausible

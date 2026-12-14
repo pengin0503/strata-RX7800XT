@@ -601,7 +601,12 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
             I.track_on = true;
             model.tracker = this;
         }
-        else { (void) cudaGetLastError(); std::fprintf(stderr, "q4lite tier: the usage tracking could not allocate its buffers: off\n"); }
+        else {
+            if (model.d_usage) { cudaFree(model.d_usage); model.d_usage = nullptr; }
+            if (I.swap_stage) { cudaFreeHost(I.swap_stage); I.swap_stage = nullptr; }
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "q4lite tier: the usage tracking could not allocate its buffers: off\n");
+        }
     }
     else if (!opt.quiet) std::printf("q4lite tier: every expert is in VRAM or pinned RAM, nothing is read from the drive (RAM budget %llu MiB)\n", static_cast<unsigned long long>(opt.ram_budget_bytes >> 20));
     if (!opt.quiet)

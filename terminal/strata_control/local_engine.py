@@ -21,7 +21,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from strata_control import engine_component as ec
+from strata_control import atomic, engine_component as ec
 from strata_control.targets import backend_supported, host_platform
 
 ADD_TIMEOUT_S = 10.0
@@ -169,7 +169,13 @@ def add_build(root: Path, folder: Path, *, backend: str | None = None, detected:
         (staging / ec.MANIFEST).write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
         component = ec.read_manifest(staging)
         ec.verify(component, full=True)
-        os.replace(staging, final)
+        try:
+            atomic.replace(staging, final)
+        except OSError:
+            if not final.exists():
+                shutil.move(str(staging), str(final))
+            else:
+                raise
     finally:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)

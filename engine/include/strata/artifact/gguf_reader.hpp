@@ -20,6 +20,7 @@
 //
 // Build: scripts/build_artifact.bat        Run: gguf_reader.exe <file.gguf> [--check]
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -262,7 +263,11 @@ public:
 private:
     void open() {
 #ifdef _WIN32
-        HANDLE h = CreateFileA(path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        const int wlen = MultiByteToWideChar(CP_UTF8, 0, path_.c_str(), -1, nullptr, 0);
+        if (wlen <= 0) throw std::runtime_error("cannot convert UTF-8 path " + path_);
+        std::wstring wpath(static_cast<size_t>(wlen), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, path_.c_str(), -1, wpath.data(), wlen);
+        HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                                FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open " + path_);
         LARGE_INTEGER li{};
@@ -271,7 +276,7 @@ private:
             throw std::runtime_error("GetFileSizeEx failed");
         }
         size_ = (uint64_t)li.QuadPart;
-        HANDLE m = CreateFileMappingA(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        HANDLE m = CreateFileMappingW(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
         if (!m) {
             CloseHandle(h);
             throw std::runtime_error("CreateFileMapping failed");
@@ -285,7 +290,7 @@ private:
         map_ = m;
         file_ = h;
 #else
-        int fd = ::open(path_.c_str(), O_RDONLY);
+        int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) throw std::runtime_error("cannot open " + path_);
         fd_ = fd;
         struct stat st{};
@@ -329,7 +334,11 @@ private:
                 }
             }
             parse();
+            constexpr size_t kMaxHeaderCacheEntries = 64;
             std::lock_guard<std::mutex> lk(cache_mu);
+            if (header_cache.size() >= kMaxHeaderCacheEntries && header_cache.find(path_) == header_cache.end()) {
+                header_cache.clear();
+            }
             header_cache[path_] = CachedHeader{size_, prefix_hash, version_, data_start_, alignment_, tensors_, meta_};
             return;
         }
@@ -754,9 +763,8 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         bool given = false;
         for (int64_t l = 0; l < g.n_layers && !given; ++l) given = v->items[(size_t) l].u != 0;
         if (!given) {
-            static bool said = false;   // the guard runs several times in one process: one line
-            if (!said) {
-                said = true;
+            static std::atomic<bool> said{false};   // the guard runs several times in one process: one line
+            if (!said.exchange(true, std::memory_order_relaxed)) {
                 std::fprintf(stderr, "strata: %sattention.compress_ratios is all zeros (a converter's placeholder): "
                                      "using the compiled pooling block of %lld cells (#2396)\n",
                              p.c_str(), (long long) g.idx_block);

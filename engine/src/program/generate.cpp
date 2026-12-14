@@ -5378,10 +5378,14 @@ int main(int argc, char** argv) {
     // load_hc_q8 below requantizes them to int8 + an fp32 scale per 32 values (~0.56x the bytes), and the freed VRAM
     // goes to the expert cache like any other.  (Upstream's STRATA_HC_Q8 is a different thing: the GGUF's Q8_0 bytes.)
     const bool hc_req8_env = env_atoi_ne0("STRATA_HC_REQ8");
+    const bool native_hc_q8 = !o.native_dense_gguf.empty() && !multi_gpu && strata::core::NativeDense::hc_q8_requested();
     if (hc_req8_env && multi_gpu)
         std::fprintf(stderr, "strata generate: WARNING: STRATA_HC_REQ8 does not support a layer split yet - the BF16 "
                              "projections are used\n");
-    const bool hc_q8 = hc_req8_env && !multi_gpu;
+    if (hc_req8_env && native_hc_q8)
+        std::fprintf(stderr, "strata generate: WARNING: STRATA_HC_REQ8 is ignored because NativeDense owns Q8_0 "
+                             "hyper-connection projections (STRATA_HC_Q8)\n");
+    const bool hc_q8 = hc_req8_env && !multi_gpu && !native_hc_q8;
     if (hc_q8) strata::core::WeightTable::hc_q8_names(g.n_layers, skip);
     uint64_t pool_bytes = 0;
     if (!strata::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
@@ -23911,7 +23915,11 @@ int main(int argc, char** argv) {
             }
         }
         if (final_r != nullptr) {
-            cudaMemcpy(final_r_host.data(), ss.R, final_r_host.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            if (const cudaError_t ce = cudaMemcpy(final_r_host.data(), ss.R, final_r_host.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                ce != cudaSuccess) {
+                std::fprintf(stderr, "strata generate: final_r D2H cudaMemcpy failed: %s\n", cudaGetErrorString(ce));
+                return 1;
+            }
             const int64_t posrec[2] = {pos, tok};
             std::fwrite(posrec, sizeof posrec, 1, final_r);
             std::fwrite(final_r_host.data(), sizeof(float), final_r_host.size(), final_r);
@@ -24720,7 +24728,11 @@ int main(int argc, char** argv) {
             if (hashes != nullptr) {   // FNV-1a over the window's final residual rows (a test path: a plain copy)
                 const size_t n_floats = (size_t) T * (size_t) (g.hc * g.n_embd);
                 hash_rows.resize(n_floats);
-                cudaMemcpy(hash_rows.data(), ver.final_R_all(), n_floats * sizeof(float), cudaMemcpyDeviceToHost);
+                if (const cudaError_t ce = cudaMemcpy(hash_rows.data(), ver.final_R_all(), n_floats * sizeof(float), cudaMemcpyDeviceToHost);
+                    ce != cudaSuccess) {
+                    std::fprintf(stderr, "strata generate: hashes D2H cudaMemcpy failed: %s\n", cudaGetErrorString(ce));
+                    return 1;
+                }
                 uint64_t h = 1469598103934665603ull;
                 const auto* bytes = (const uint8_t*) hash_rows.data();
                 for (size_t i = 0; i < n_floats * sizeof(float); ++i) h = (h ^ bytes[i]) * 1099511628211ull;

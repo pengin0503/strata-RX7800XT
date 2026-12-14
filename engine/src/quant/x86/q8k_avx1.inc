@@ -11,9 +11,10 @@ void quantize_q8_K_avx1(const float* x, void* vy, int64_t k) {
         __m128 h = _mm_max_ps(m, _mm_movehl_ps(m, m));
         h = _mm_max_ss(h, _mm_movehdup_ps(h));
         const float amax = _mm_cvtss_f32(h);
-        if (!amax) {
+        if (!(amax > 0.0f)) {
             y[i].d = 0;
             std::memset(y[i].qs, 0, QK_K);
+            std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
             continue;
         }
         float mx = 0.f;
@@ -26,6 +27,12 @@ void quantize_q8_K_avx1(const float* x, void* vy, int64_t k) {
                 mx = x[j + b];
                 break;
             }
+        }
+        if (mx == 0.0f) {
+            y[i].d = 0;
+            std::memset(y[i].qs, 0, QK_K);
+            std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
+            continue;
         }
         const float iscale = -127.f / mx;
         const __m128 vis = _mm_set1_ps(iscale);

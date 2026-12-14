@@ -333,7 +333,7 @@ __global__ void __launch_bounds__(128) moe_tc_kernel(const uint8_t* __restrict__
 static int tiles_for(const MoeTcWork& w, int P) { return std::min(w.max_tiles, ((P + kTn - 1) >> 4) + w.n_exp); }
 
 bool moe_tc_alloc(MoeTcWork& w, int max_pairs, int n_exp) {
-    w = MoeTcWork{};
+    moe_tc_free(w);
     w.max_tiles = ((max_pairs + kTn - 1) >> 4) + n_exp;
     w.n_exp = n_exp;
     const bool ok =

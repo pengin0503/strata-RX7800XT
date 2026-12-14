@@ -19,6 +19,7 @@ import os
 import random
 import re
 import secrets
+import signal
 import socket
 import statistics
 import subprocess
@@ -629,8 +630,9 @@ class WorkerSession:
             t0 = time.monotonic()
             try:
                 from serve import lifeline
+                kw = {"start_new_session": True} if os.name != "nt" else {}
                 proc = lifeline.popen(argv, "worker", cwd=str(self.serve_dir), env=spawn_env, stdout=wl,
-                                      stderr=subprocess.STDOUT)
+                                      stderr=subprocess.STDOUT, **kw)
             except OSError as e:
                 wl.close()
                 raise StartFailed("FAIL_BOOT", f"the worker could not be started: {e}") from None
@@ -670,13 +672,37 @@ class WorkerSession:
             finally:
                 try:
                     if proc.poll() is None:
+                        pid = getattr(proc, "pid", None)
                         with contextlib.suppress(OSError):
-                            proc.terminate()
+                            if os.name != "nt" and isinstance(pid, int) and pid > 0 and pid != os.getpid():
+                                try:
+                                    os.killpg(pid, signal.SIGTERM)
+                                except OSError:
+                                    proc.terminate()
+                            else:
+                                proc.terminate()
                         try:
                             proc.wait(timeout=60)
                         except subprocess.TimeoutExpired:
                             with contextlib.suppress(OSError):
-                                proc.kill()
+                                if os.name != "nt" and isinstance(pid, int) and pid > 0 and pid != os.getpid():
+                                    try:
+                                        os.killpg(pid, signal.SIGKILL)
+                                    except OSError:
+                                        proc.kill()
+                                elif os.name == "nt" and isinstance(pid, int) and pid > 0:
+                                    try:
+                                        subprocess.run(
+                                            ["taskkill", "/T", "/F", "/PID", str(pid)],
+                                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                            timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                                        )
+                                    except Exception:      # noqa: BLE001
+                                        pass
+                                    if proc.poll() is None:
+                                        proc.kill()
+                                else:
+                                    proc.kill()
                             with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                                 proc.wait(timeout=30)
                 finally:

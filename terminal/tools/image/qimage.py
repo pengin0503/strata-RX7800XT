@@ -18,8 +18,9 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import zipfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 SD_CPP_COMMIT = "2988060a4338a5dcd94721c964a8e87003c1ac8b"     # "add TAEQI2.1 support for Qwen Image 2.1" (#2123)
 SD_GGML_COMMIT = "d25b121ce1d6ae0c7e62ad080460d9fc1e46dd93"    # its ggml submodule (leejet/ggml)
@@ -140,6 +141,34 @@ def cmake_defs(backend: str, arch=None, rocm: Path | None = None, cuda_root: Pat
     return defs
 
 
+def _safe_extract_zip(zf: zipfile.ZipFile, dest: Path) -> None:
+    dest_resolved = dest.resolve()
+    dest_resolved.mkdir(parents=True, exist_ok=True)
+    for info in zf.infolist():
+        raw_name = info.filename
+        if not raw_name or "\x00" in raw_name:
+            raise ValueError(f"unsafe zip member path: {raw_name!r}")
+        if raw_name.startswith(("/", "\\")) or PureWindowsPath(raw_name).drive or (len(raw_name) >= 2 and raw_name[1] == ":"):
+            raise ValueError(f"absolute or drive-qualified zip member path: {raw_name!r}")
+        parts = [p for p in raw_name.replace("\\", "/").split("/") if p not in ("", ".")]
+        if any(p == ".." for p in parts):
+            raise ValueError(f"path traversal in zip member: {raw_name!r}")
+        target = (dest_resolved.joinpath(*parts) if parts else dest_resolved).resolve()
+        if os.path.commonpath([str(dest_resolved), str(target)]) != str(dest_resolved):
+            raise ValueError(f"zip member escapes destination: {raw_name!r}")
+        mode = info.external_attr >> 16
+        if stat.S_ISCHR(mode) or stat.S_ISBLK(mode) or stat.S_ISFIFO(mode):
+            raise ValueError(f"special device/FIFO entry in zip: {raw_name!r}")
+        if stat.S_ISLNK(mode):
+            link_raw = zf.read(info).decode("utf-8", errors="strict")
+            if "\x00" in link_raw or link_raw.startswith(("/", "\\")) or PureWindowsPath(link_raw).drive or (len(link_raw) >= 2 and link_raw[1] == ":"):
+                raise ValueError(f"unsafe symlink target in zip: {raw_name!r} -> {link_raw!r}")
+            link_target = (target.parent / link_raw.replace("\\", "/")).resolve()
+            if os.path.commonpath([str(dest_resolved), str(link_target)]) != str(dest_resolved):
+                raise ValueError(f"symlink escape in zip: {raw_name!r} -> {link_raw!r}")
+    zf.extractall(dest_resolved)
+
+
 def unpack_source(third_party: Path, sd_zip: Path, ggml_zip: Path) -> Path:
     """stable-diffusion.cpp's zip with its ggml submodule's zip inside (GitHub's archives leave submodules out) ->
     third_party/stable-diffusion.cpp, stamped with the two commits."""
@@ -148,7 +177,7 @@ def unpack_source(third_party: Path, sd_zip: Path, ggml_zip: Path) -> Path:
     shutil.rmtree(tmp, ignore_errors=True)
     for z, sub in ((sd_zip, "sd"), (ggml_zip, "ggml")):
         with zipfile.ZipFile(z) as f:
-            f.extractall(tmp / sub)
+            _safe_extract_zip(f, tmp / sub)
     top = next((tmp / "sd").iterdir())
     gtop = next((tmp / "ggml").iterdir())
     shutil.rmtree(top / "ggml", ignore_errors=True)

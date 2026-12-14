@@ -167,7 +167,7 @@ inline Sm120MoeSel sm120_moe_sel(const Sm120Cfg& c, int M) noexcept {
     s.pf_gu = g.pf_bytes;
     s.pf_dn = (c.l2pf || c.moe_opt) ? g.pf_bytes : 0;
     s.row_quant = sm120::sf4_variant_row_quant((int)g.sf4);
-    static const char* force = std::getenv("STRATA_INK_SM120_MOE_FORCE");
+    const char* force = std::getenv("STRATA_INK_SM120_MOE_FORCE");
     if (force && *force) {
         char a[24] = {}, b[24] = {};
         const char* comma = std::strchr(force, ',');

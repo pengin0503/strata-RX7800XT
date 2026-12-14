@@ -6,7 +6,7 @@ import { modelFamilyIcon } from '../lib/model-icons';
 import { chosenRemote } from '../lib/composer-model';
 import { useBoardNeed } from '../lib/use-board';
 /** Quiet navigation, with the same destinations at every window size. */
-import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { FloatingMenu } from '../components/FloatingMenu';
 import { measureFrame } from '../lib/overlay-place';
@@ -23,8 +23,10 @@ import { Btn, Dialog, Icon, IconBtn, Select, type IconName } from '../components
 import { workspaceIdForSession } from '../lib/session-workspace';
 import { Brand } from '../components/Brand';
 import { SidebarUpdateCard } from '../components/SidebarUpdateCard';
-import { addWorkspace, deleteDamagedChat, deleteSession, go, isUnread, liveChatIds, moveSession, pickWorkspace, renameSession, removeWorkspace, renameWorkspace, selectSession, setActiveWorkspace, setNavOpen, togglePin, toggleRail, setTheme, useStore } from '../lib/store';
-export function Sidebar({ containerRef }: {
+import { addWorkspace, deleteDamagedChat, deleteSession, getState, go, isUnread, liveChatIds, moveSession, pickWorkspace, renameSession, removeWorkspace, renameWorkspace, selectSession, setActiveWorkspace, setNavOpen, togglePin, toggleRail, setTheme, useStore } from '../lib/store';
+const sortSessions = (a: Session, b: Session) => Number(!!b.pinned) - Number(!!a.pinned) || (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '');
+
+export const Sidebar = memo(function Sidebar({ containerRef }: {
     containerRef: RefObject<HTMLElement | null>;
 }) {
     useBindings();
@@ -38,7 +40,16 @@ export function Sidebar({ containerRef }: {
     const theme = useStore(s => s.theme);
     const systemDark = useMedia('(prefers-color-scheme: dark)');
     const dark = theme === 'dark' || theme === 'system' && systemDark;
-    const sessions = useStore(s => s.sessions);
+    const [query, setQuery] = useState('');
+    const q = query.trim().toLowerCase();
+    const sessionsKey = useStore(s => {
+        if (q) return s.sessions;
+        return [...s.sessions]
+            .sort(sortSessions)
+            .map(x => `${x.id}\x1f${sessionTitle(x)}\x1f${x.pinned ? 1 : 0}\x1f${x.archived ? 1 : 0}\x1f${x.workspace ?? ''}\x1f${isUnread(x, s.activeSession) ? 1 : 0}\x1f${relTimeShort(x.updatedAt)}\x1f${x.messages?.length ?? 0}`)
+            .join('\x1e');
+    });
+    const sessions = useMemo(() => getState().sessions, [sessionsKey]);
     // Chat files the host has a name for but cannot read: listed at the foot of the chat list so one can be deleted (#5421).
     const damaged = useStore(s => s.damagedChats), newer = useStore(s => s.newerChats);
     const library = useStore(s => s.library);
@@ -52,7 +63,6 @@ export function Sidebar({ containerRef }: {
     const ime = useImeKeys();
     const mountedRef = useRef(true);
     const searchFocusRaf = useRef<number | null>(null);
-    const [query, setQuery] = useState('');
     const [searchOpen, setSearchOpen] = useState(false);
     const searchInput = useRef<HTMLInputElement>(null);
     const searchTrigger = useRef<HTMLButtonElement>(null);
@@ -132,9 +142,7 @@ export function Sidebar({ containerRef }: {
     const awayTitle = awayChats.length === 1 ? sessions.find(s => s.id === awayChats[0]) : undefined;
     const workingLine = awayChats.length === 1 && awayTitle ? tr("Working · {0}", [sessionTitle(awayTitle)]) : awayChats.length > 1 ? tr("{0} chats working", [awayChats.length]) : null;
     const menuSession = sessions.find(s => s.id === menuId);
-    const q = query.trim().toLowerCase();
     const matchesQuery = (s: Session) => !q || `${sessionTitle(s)} ${(s.messages ?? []).map(m => m.content ?? '').join(' ')}`.toLowerCase().includes(q);
-    const sortSessions = (a: Session, b: Session) => Number(!!b.pinned) - Number(!!a.pinned) || (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '');
     const matching = sessions.filter(s => (!s.archived || !!q) && matchesQuery(s)).sort(sortSessions);
     const allMatching = sessions.filter(matchesQuery).sort(sortSessions);
     function openMenu(id: string, trigger: HTMLElement) { menuTrigger.current = trigger; setMenuId(id); }
@@ -245,7 +253,7 @@ export function Sidebar({ containerRef }: {
             }}>{tr("Remove from sidebar")}</Btn></>}><p>{tr("Files stay on your computer. Add this folder again to reopen its chats.")}</p></Dialog>
     <Dialog open={recentOpen} title={tr("All chats")} onClose={() => setRecentOpen(false)}><div className="stack"><input type="search" className="st-input" placeholder={tr("Search chats…")} aria-label={tr("Search all chats")} value={query} onChange={e => setQuery(e.target.value)} {...ime.events} onKeyDown={e => { if (ime.owns(e) || e.nativeEvent.isComposing || e.keyCode === 229) { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); } return; } if (e.key === 'Escape' && query) { e.preventDefault(); setQuery(''); } }}/>{tr(allMatching.map(s => <button className="recent-chat" key={s.id} onClick={() => { selectSession(s.id); go('chat', s.id); setRecentOpen(false); }}><span>{sessionTitle(s)}</span><span className="xs muted">{tr(relTime(s.updatedAt))}{s.archived ? ` · ${tr("Archived")}` : ''}</span></button>))}{tr(!allMatching.length ? <p className="small muted">{tr("No matching chats. Try another search.")}</p> : null)}</div></Dialog>
   </>;
-}
+});
 function RecentChatLink({ session, active, slot, unread }: {
     session: Session;
     active: boolean;

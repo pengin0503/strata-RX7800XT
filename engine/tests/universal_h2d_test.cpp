@@ -232,12 +232,17 @@ void pinned_cases() {
             if (failure == 1) fail_publish = true;
             if (failure == 2) fail_tail = true;
             if (failure == 3) fail_copy = submitted + 1;
-            (void) send();
-            std::_Exit(9);  // returning to a caller would expose the borrowed pointer
+            const bool first_ok = send();
+            if (first_ok || !ring.poisoned()) std::_Exit(9);
+            // Once poisoned, further submissions and handoffs must fail cleanly.
+            fail_sync = fail_record = fail_publish = fail_tail = false;
+            fail_copy = -1;
+            if (send() || ring.sync_and_handoff(err)) std::_Exit(10);
+            std::_Exit(0);
         }
         int status = 0;
         CHECK(waitpid(child, &status, 0) == child);
-        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_FAILURE);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     }
 #endif
 }

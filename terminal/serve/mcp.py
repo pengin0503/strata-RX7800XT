@@ -30,6 +30,11 @@ from pathlib import Path
 import json
 import math
 import os
+
+try:
+    from strata_control.atomic import replace as _atomic_replace
+except ImportError:
+    _atomic_replace = os.replace
 import re
 import shutil
 import signal
@@ -695,7 +700,7 @@ def cache_images(result, directory):
             temporary = directory / (name + "." + os.urandom(8).hex() + ".tmp")
             try:
                 temporary.write_bytes(data)
-                os.replace(temporary, target)
+                _atomic_replace(temporary, target)
             finally:
                 temporary.unlink(missing_ok=True)
         images.append({"url": "tool-media/" + name, "mimeType": mime, "name": "tool-image." + ext})

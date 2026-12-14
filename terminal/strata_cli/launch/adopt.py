@@ -348,7 +348,8 @@ def write(path: Path, cfg: dict) -> None:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temp_name, target)
+        from strata_control import atomic
+        atomic.replace(temp_name, target)
     except BaseException:
         if fd_owned:
             try:

@@ -38,6 +38,9 @@ use std::time::{Duration, Instant};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 mod updater;
+#[cfg(feature = "rx7800xt-custom")]
+#[allow(dead_code)]
+mod rx7800xt;
 mod desktoplog;
 mod identity;
 mod recovery;
@@ -100,10 +103,59 @@ struct HostPort(Mutex<Option<u16>>);
 #[cfg(not(target_os = "linux"))]
 struct ShutdownToken(Mutex<Option<String>>);
 
-/// 256 random bits as hex, from the standard library's per-process random hasher keys (no extra crate).
-fn random_token() -> String {
-    use std::collections::hash_map::RandomState;
+#[cfg(unix)]
+fn fill_os_random(buf: &mut [u8]) -> bool {
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(buf))
+        .is_ok()
+}
+
+#[cfg(windows)]
+fn fill_os_random(buf: &mut [u8]) -> bool {
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut core::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    let Ok(len) = u32::try_from(buf.len()) else {
+        return false;
+    };
+    // SAFETY: `buf` is a valid mutable slice of `len` bytes; NULL algorithm handle with
+    // `BCRYPT_USE_SYSTEM_PREFERRED_RNG` uses the OS system-preferred CSPRNG.
+    unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            len,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        ) == 0
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn fill_os_random(_buf: &mut [u8]) -> bool {
+    false
+}
+
+/// 256 random bits as hex from the OS CSPRNG (`/dev/urandom` on Unix, `BCryptGenRandom` on Windows),
+/// falling back to `RandomState` only if the OS RNG fails.
+pub(crate) fn random_token() -> String {
     use std::fmt::Write as _;
+    let mut bytes = [0u8; 32];
+    if fill_os_random(&mut bytes) {
+        let mut out = String::with_capacity(64);
+        for b in bytes {
+            let _ = write!(out, "{b:02x}");
+        }
+        return out;
+    }
+    use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
     let mut out = String::with_capacity(64);
     for i in 0..4u32 {
@@ -688,14 +740,16 @@ fn run_embedded() {
             if let Ok(url) = url.parse::<tauri::Url>() { let _ = target.navigate(url); }
         });
     });
-    builder
+    let builder = builder
         // First, as the plugin requires: a second launch ends here after telling the running app to show itself.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             shell::show_main(app);
         }))
         .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_notification::init());
+    #[cfg(not(feature = "rx7800xt-custom"))]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    builder
         .manage(HostProcess(Mutex::new(None)))
         .manage(HostPort(Mutex::new(None)))
         .manage(ShutdownToken(Mutex::new(None)))
@@ -781,7 +835,7 @@ fn open_window(app: &tauri::App, port: u16, shell_token: &str) -> Result<(), Box
     );
     #[cfg_attr(windows, allow(unused_variables))]
     let window = builder.build()?;
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
         let target = window.clone();
         let token = shell_token.to_string();
@@ -954,6 +1008,11 @@ fn hook_linux_drops(window: &tauri::WebviewWindow, port: u16, token: &str) {
         {
             let (paths, hovering, target, token) = (paths.clone(), hovering.clone(), target.clone(), token.clone());
             view.connect_drag_leave(move |widget, _, _| {
+                // On Wayland, GTK pointer button masks during drag are unreliable; do not treat
+                // drag_leave as a drop when WAYLAND_DISPLAY is non-empty.
+                if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+                    return;
+                }
                 // WebKit's own handling of a drop never reaches this widget's drop signal, but GTK does say "leave" at the moment of the drop:
                 // a leave with every mouse button already up (and a file drag known) is the drop. A leave with the button still down is the
                 // pointer going out of the window.
@@ -1059,7 +1118,7 @@ fn run_window_process() -> ! {
             std::process::exit(0);
         }
     });
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         // First, as the plugin requires: a second window process ends here after telling the open window to show itself.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = tauri::Manager::get_webview_window(app, "main") {
@@ -1068,8 +1127,10 @@ fn run_window_process() -> ! {
                 let _ = window.set_focus();
             }
         }))
-        .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_shell::init());
+    #[cfg(not(feature = "rx7800xt-custom"))]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    builder
         .setup(move |app| {
             // The signed app updater (Tauri) is reached by the host through a token-protected loopback bridge; tell the host off the GTK main thread.
             let bridge_token = random_token();

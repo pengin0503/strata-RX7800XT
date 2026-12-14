@@ -3200,8 +3200,8 @@ public:
         }
         // Pinned host staging: candidate rows+scores (per visit) and the fetch
         // plan.  Allocated HERE (init), never on the decode thread.
-        kvq2_stage_bytes_ = 2 * static_cast<size_t>(c_.n_kv) * kvq2dev::kCandidateCap * 4 +
-                            2 * static_cast<size_t>(kvq2dev::kResidentSlots) * 4;
+        kvq2_stage_bytes_ = 2 * static_cast<size_t>(c_.n_kv) * kvq2dev::kCandidateCap * sizeof(int32_t) +
+                            static_cast<size_t>(c_.n_kv) * 2 * static_cast<size_t>(kvq2dev::kResidentSlots) * sizeof(int32_t);
         void* hp = nullptr;
         unsigned int flags = hipHostMallocMapped;
 #ifdef hipHostMallocCoherent
@@ -3860,15 +3860,18 @@ public:
             kvq2_res_[static_cast<size_t>(g)].plan(kh, cand.data(), static_cast<int>(cand.size()), fetch);
             const int n = static_cast<int>(fetch.size());
             if (n > 0) {
-                int32_t* fr = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(kvq2_stage_) + 2 * geo.cand_bytes);
+                int32_t* fr = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(kvq2_stage_) + 2 * geo.cand_bytes) +
+                              static_cast<size_t>(kh) * 2 * kvq2dev::kResidentSlots;
                 int32_t* fs = fr + kvq2dev::kResidentSlots;
                 for (int i = 0; i < n; ++i) {
                     fr[i] = fetch[static_cast<size_t>(i)].row;
                     fs[i] = fetch[static_cast<size_t>(i)].slot;
                 }
-                if (!hip_ok(hipMemcpyAsync(kvq2_fetch_rows_.dev_ptr, fr, n * 4, hipMemcpyHostToDevice, stream_),
+                if (!hip_ok(hipMemcpyAsync(kvq2_fetch_rows_.dev_ptr, fr, static_cast<size_t>(n) * sizeof(int32_t),
+                                           hipMemcpyHostToDevice, stream_),
                             "kvq2 fetch rows H2D", err) ||
-                    !hip_ok(hipMemcpyAsync(kvq2_fetch_slots_.dev_ptr, fs, n * 4, hipMemcpyHostToDevice, stream_),
+                    !hip_ok(hipMemcpyAsync(kvq2_fetch_slots_.dev_ptr, fs, static_cast<size_t>(n) * sizeof(int32_t),
+                                           hipMemcpyHostToDevice, stream_),
                             "kvq2 fetch slots H2D", err)) {
                     return false;
                 }
@@ -4732,16 +4735,17 @@ public:
             kvq2_res_[static_cast<size_t>(g)].plan(kh, cand.data(), static_cast<int>(cand.size()), fetch);
             const int n = static_cast<int>(fetch.size());
             if (n > 0) {
-                int32_t* fr = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(kvq2_stage_) + 2 * geo.cand_bytes);
+                int32_t* fr = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(kvq2_stage_) + 2 * geo.cand_bytes) +
+                              static_cast<size_t>(kh) * 2 * kvq2dev::kResidentSlots;
                 int32_t* fs = fr + kvq2dev::kResidentSlots;
                 for (int i = 0; i < n; ++i) {
                     fr[i] = fetch[static_cast<size_t>(i)].row;
                     fs[i] = fetch[static_cast<size_t>(i)].slot;
                 }
-                if (!hip_ok(hipMemcpyAsync(kvq2_fetch_rows_.dev_ptr, fr, static_cast<size_t>(n) * 4,
+                if (!hip_ok(hipMemcpyAsync(kvq2_fetch_rows_.dev_ptr, fr, static_cast<size_t>(n) * sizeof(int32_t),
                                            hipMemcpyHostToDevice, stream_),
                             "kvq4 fetch rows H2D", err) ||
-                    !hip_ok(hipMemcpyAsync(kvq2_fetch_slots_.dev_ptr, fs, static_cast<size_t>(n) * 4,
+                    !hip_ok(hipMemcpyAsync(kvq2_fetch_slots_.dev_ptr, fs, static_cast<size_t>(n) * sizeof(int32_t),
                                            hipMemcpyHostToDevice, stream_),
                             "kvq4 fetch slots H2D", err)) {
                     return false;
@@ -8171,26 +8175,37 @@ private:
 
         // Detect whether all B tokens belong to distinct slots (fast parallel ShortConv) or grouped sequential per slot
         bool all_distinct_slots = true;
-        std::vector<int> slot_seen(max_slots_, 0);
+        h_slot_seen_.assign(static_cast<size_t>(max_slots_), 0);
         for (int b = 0; b < B; ++b) {
-            if (++slot_seen[batch.slot_ids[b]] > 1) all_distinct_slots = false;
+            if (++h_slot_seen_[batch.slot_ids[b]] > 1) all_distinct_slots = false;
         }
         int n_groups = 0;
-        std::vector<int32_t> h_grp_slot, h_grp_off, h_grp_tok;
         if (!all_distinct_slots) {
-            std::vector<std::vector<int32_t>> by_slot(max_slots_);
-            for (int b = 0; b < B; ++b) by_slot[batch.slot_ids[b]].push_back(b);
-            h_grp_off.push_back(0);
+            h_grp_slot_.clear();
+            h_grp_off_.clear();
+            h_grp_tok_.clear();
+            if (h_by_slot_.size() < static_cast<size_t>(max_slots_)) h_by_slot_.resize(static_cast<size_t>(max_slots_));
+            for (int s = 0; s < max_slots_; ++s) h_by_slot_[s].clear();
+            for (int b = 0; b < B; ++b) h_by_slot_[batch.slot_ids[b]].push_back(b);
+            h_grp_off_.push_back(0);
             for (int s = 0; s < max_slots_; ++s) {
-                if (by_slot[s].empty()) continue;
-                h_grp_slot.push_back(s);
-                for (int32_t idx : by_slot[s]) h_grp_tok.push_back(idx);
-                h_grp_off.push_back(static_cast<int32_t>(h_grp_tok.size()));
+                if (h_by_slot_[s].empty()) continue;
+                h_grp_slot_.push_back(s);
+                for (int32_t idx : h_by_slot_[s]) h_grp_tok_.push_back(idx);
+                h_grp_off_.push_back(static_cast<int32_t>(h_grp_tok_.size()));
             }
-            n_groups = static_cast<int>(h_grp_slot.size());
-            (void)hipMemcpyAsync(sc_grp_slot_.dev_ptr, h_grp_slot.data(), h_grp_slot.size() * 4, hipMemcpyHostToDevice, stream_);
-            (void)hipMemcpyAsync(sc_grp_off_.dev_ptr, h_grp_off.data(), h_grp_off.size() * 4, hipMemcpyHostToDevice, stream_);
-            (void)hipMemcpyAsync(sc_grp_tok_.dev_ptr, h_grp_tok.data(), h_grp_tok.size() * 4, hipMemcpyHostToDevice, stream_);
+            n_groups = static_cast<int>(h_grp_slot_.size());
+            if (!hip_ok(hipMemcpyAsync(sc_grp_slot_.dev_ptr, h_grp_slot_.data(), h_grp_slot_.size() * sizeof(int32_t),
+                                       hipMemcpyHostToDevice, stream_),
+                        "sc_grp_slot H2D", err) ||
+                !hip_ok(hipMemcpyAsync(sc_grp_off_.dev_ptr, h_grp_off_.data(), h_grp_off_.size() * sizeof(int32_t),
+                                       hipMemcpyHostToDevice, stream_),
+                        "sc_grp_off H2D", err) ||
+                !hip_ok(hipMemcpyAsync(sc_grp_tok_.dev_ptr, h_grp_tok_.data(), h_grp_tok_.size() * sizeof(int32_t),
+                                       hipMemcpyHostToDevice, stream_),
+                        "sc_grp_tok H2D", err)) {
+                return false;
+            }
         }
 
         // ---- kvq Stage 1 gate decision for this batch (fully inert when kvq_stage1_ is false) ----
@@ -13571,6 +13586,9 @@ private:
     int sc_moe_gu_cap_ = 0;
     GpuBuffer sc_slot_ids_, sc_pos_, sc_tok_ids_, sc_img_idx_, sc_want_idx_;
     GpuBuffer sc_grp_slot_, sc_grp_off_, sc_grp_tok_;
+    std::vector<int> h_slot_seen_;
+    std::vector<int32_t> h_grp_slot_, h_grp_off_, h_grp_tok_;
+    std::vector<std::vector<int32_t>> h_by_slot_;
     GpuBuffer sc_x_bf16_, sc_qkvrg_out_;
     GpuBuffer sc_cur_, sc_res_, sc_in0_, sc_in1_, sc_in2_, sc_mx3_, sc_msgs_, sc_ctrl_tmp_, sc_ctrl_in_, sc_ctrl_gain_, sc_ctrl_forget_;
     GpuBuffer sc_q_, sc_k_raw_, sc_v_raw_, sc_k_conv_, sc_v_conv_, sc_r_raw_, sc_rel_bias_;

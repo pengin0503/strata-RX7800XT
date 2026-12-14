@@ -44,7 +44,7 @@ try:
 except ImportError:  # Windows has no qualified owner transport yet.
     fcntl = None
 
-from strata_control import owner_transport, paths, posix_owner, private_files, procs, profiles, readiness, winproc
+from strata_control import atomic, owner_transport, paths, posix_owner, private_files, procs, profiles, readiness, winproc
 from serve import launch_identity
 from strata_control.profiles import ProfileError
 
@@ -790,7 +790,7 @@ def _rotate_log(path: Path, max_bytes: int = MAX_LOG_BYTES) -> None:
     try:
         st = path.lstat()
         if stat.S_ISREG(st.st_mode) and st.st_size > max_bytes:
-            os.replace(path, path.with_name(path.name + ".1"))
+            atomic.replace(path, path.with_name(path.name + ".1"))
     except OSError:
         pass
 

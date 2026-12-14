@@ -41,21 +41,22 @@ void quantize_q8_K_avx2(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy
         __m256 m2 = _mm256_setzero_ps();
         __m256 m3 = _mm256_setzero_ps();
         for (int j = 0; j < QK_K; j += 32) {
-            m0 = _mm256_max_ps(m0, _mm256_and_ps(_mm256_loadu_ps(x + j +  0), absm));
-            m1 = _mm256_max_ps(m1, _mm256_and_ps(_mm256_loadu_ps(x + j +  8), absm));
-            m2 = _mm256_max_ps(m2, _mm256_and_ps(_mm256_loadu_ps(x + j + 16), absm));
-            m3 = _mm256_max_ps(m3, _mm256_and_ps(_mm256_loadu_ps(x + j + 24), absm));
+            m0 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j +  0), absm), m0);
+            m1 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j +  8), absm), m1);
+            m2 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j + 16), absm), m2);
+            m3 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j + 24), absm), m3);
         }
         const __m256 m = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
         __m128 h = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
         h = _mm_max_ps(h, _mm_movehl_ps(h, h));
         h = _mm_max_ss(h, _mm_movehdup_ps(h));
         const float amax = _mm_cvtss_f32(h);
-        if (!amax) {
+        if (!(amax > 0.0f)) {
             y[i].d = 0;
             for (int j = 0; j < QK_K; j += 32) {
                 _mm256_storeu_si256((__m256i*) (y[i].qs + j), zero);
             }
+            std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
             continue;
         }
 
@@ -72,6 +73,14 @@ void quantize_q8_K_avx2(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy
                 mx = x[j + q8k_ctz32_avx2(msk)];
                 break;
             }
+        }
+        if (mx == 0.0f) {
+            y[i].d = 0;
+            for (int j = 0; j < QK_K; j += 32) {
+                _mm256_storeu_si256((__m256i*) (y[i].qs + j), zero);
+            }
+            std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
+            continue;
         }
 
         const float iscale = -127.f / mx;

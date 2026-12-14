@@ -23,6 +23,7 @@
 #include "mix_l2_pf.hpp"
 #include "mix_prefill_workspace.hpp"
 #include "mix_mtp_drafter.hpp"
+#include "mix_track1_4_runtime_facade.hpp"
 
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
@@ -912,6 +913,16 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(rep.estimated_vram_bytes));
         return 0;
     }
+    // Startup hard-lock validation (STRATA_HC_Q8=0, STRATA_KV_FP8=0, STRATA_DRIVE_TEMP unset,
+    // STRATA_MIX_TREE_VERIFY=0, single-LoRA invariant across STRATA_LORA_ADAPTERS & STRATA_MIX_LORAS).
+    {
+        const auto env_parsed = strata::mix::parse_config_from_process_env();
+        if (!env_parsed.validation.ok) {
+            std::fprintf(stderr, "ERROR: startup runtime hard-lock validation failed: %s\n",
+                         env_parsed.validation.summary().c_str());
+            return 2;
+        }
+    }
     if (!prefill_chunk_explicit) {
         if (const char* env_chunk = std::getenv("STRATA_MIX_PREFILL_CHUNK")) {
             const int v = std::atoi(env_chunk);
@@ -995,9 +1006,29 @@ int main(int argc, char** argv) {
         lora_specs = strata::mix::parse_lora_env_specs(std::getenv("STRATA_MIX_LORAS"));
     }
     if (lora_specs.empty()) {
+        if (const char* env_adapters = std::getenv("STRATA_LORA_ADAPTERS"); env_adapters && env_adapters[0] != '\0') {
+            for (const auto& path : strata::mix::detail::split_comma_list(env_adapters)) {
+                lora_specs.push_back({path, 1.0f});
+            }
+        }
+    }
+    if (lora_specs.empty()) {
         const auto lcfg = strata::kernels::lm_head_lora::config_from_env();
         if (lcfg.enabled) {
             lora_specs.push_back({lcfg.path, lcfg.scale});
+        }
+    }
+    {
+        strata::mix::Track14RuntimeConfig lora_cfg{};
+        lora_cfg.lora_adapters.reserve(lora_specs.size());
+        for (const auto& sp : lora_specs) {
+            lora_cfg.lora_adapters.push_back(sp.path);
+        }
+        const auto lora_val = strata::mix::validate_config(lora_cfg);
+        if (!lora_val.ok) {
+            std::fprintf(stderr, "ERROR: LoRA runtime hard-lock validation failed: %s\n",
+                         lora_val.summary().c_str());
+            return 2;
         }
     }
 

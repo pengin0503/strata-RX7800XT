@@ -257,8 +257,9 @@ __global__ void __launch_bounds__(256, 2) attention_kernel(const float* __restri
             s0 = (j0 + lane < S) ? s0 * scale : -INFINITY;
             s1 = (j0 + lane + 32 < S) ? s1 * scale : -INFINITY;
             const float mn = fmaxf(m, warp_max(fmaxf(s0, s1)));
-            const float corr = __expf(m - mn);   // exp(-inf) = 0 on the first tile
-            const float p0 = expf(s0 - mn), p1 = expf(s1 - mn);
+            const float corr = (isfinite(m) && isfinite(mn)) ? __expf(m - mn) : 0.f;   // exp(-inf) = 0 on the first tile, avoids -Inf - (-Inf) NaN
+            const float p0 = (isfinite(s0) && isfinite(mn)) ? expf(s0 - mn) : 0.f;
+            const float p1 = (isfinite(s1) && isfinite(mn)) ? expf(s1 - mn) : 0.f;
             l = l * corr + warp_sum(p0 + p1);
             m = mn;
             ps[w][lane] = p0;
@@ -276,7 +277,7 @@ __global__ void __launch_bounds__(256, 2) attention_kernel(const float* __restri
         }
     }
     if (q < S) {
-        const float inv = 1.0f / l;
+        const float inv = (l > 0.f && isfinite(l)) ? (1.0f / l) : 0.f;
         float* op = out + static_cast<size_t>(q) * D + hh * AHD;
         op[lane] = o[0] * inv;
         op[lane + 32] = o[1] * inv;
@@ -359,7 +360,15 @@ void VisionGpu::unload_locked() {
     delete d_;
     d_ = nullptr;
     ++unloads_;
-    if (on_unload_) on_unload_();
+    auto cb = on_unload_;
+    if (cb) {
+        mu_.unlock();
+        struct Relock {
+            std::mutex& m;
+            ~Relock() { m.lock(); }
+        } relock{mu_};
+        cb();
+    }
 }
 
 void VisionGpu::idle_loop() {
@@ -406,6 +415,7 @@ bool VisionGpu::load_locked(std::string& err) {
     if (!cuok(cudaMalloc(reinterpret_cast<void**>(&arena), total), "cudaMalloc (vision weights)", err)) { cudaStreamDestroy(stream); return false; }
     for (const Item& it : items)
         if (!cuok(cudaMemcpyAsync(arena + it.off, it.src, it.bytes, cudaMemcpyHostToDevice, stream), "cudaMemcpyAsync (vision weights)", err)) {
+            (void) cudaStreamSynchronize(stream);
             cudaFree(arena);
             cudaStreamDestroy(stream);
             return false;

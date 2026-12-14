@@ -8,6 +8,11 @@ import os
 import sys
 from pathlib import Path
 
+try:
+    from strata_control.atomic import replace as _atomic_replace
+except ImportError:
+    _atomic_replace = os.replace
+
 ARCH = "inkling2_loop"
 EXE_PREFIX = "strata-inkling"
 REFERENCE = "component:strata-inkling"
@@ -558,7 +563,7 @@ def write_images(sources, load, normalize, cancel=None, folder=None) -> list[str
                 with os.fdopen(fd, "wb") as f:
                     fd_owned = False
                     f.write(data)
-                os.replace(tmp_name, p)
+                _atomic_replace(tmp_name, p)
             except BaseException:
                 if fd_owned:
                     try:

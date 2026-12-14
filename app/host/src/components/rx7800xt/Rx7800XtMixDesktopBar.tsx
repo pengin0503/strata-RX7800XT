@@ -75,9 +75,9 @@ export const Rx7800XtMixBarToggleButton: FC<Rx7800XtMixBarToggleButtonProps> = (
       style={{
         ...TOGGLE_BTN_BASE,
         border: active
-          ? "1px solid var(--accent, #38bdf8)"
-          : "1px solid var(--border, rgba(148,163,184,0.3))",
-        background: active ? "rgba(56,189,248,0.16)" : "transparent",
+          ? "1px solid var(--st-accent, #10b981)"
+          : "1px solid var(--st-line, #dee5ee)",
+        background: active ? "var(--st-accent-tint, #ecfdf5)" : "transparent",
       }}
     >
       <span>7800XT</span>
@@ -226,6 +226,11 @@ const ORDERED_LORA_PRESETS: readonly DesktopLoraPreset[] = orderByPreferredIds(
   PREFERRED_LORA_PRESET_ORDER
 );
 
+function shellQuoteArg(arg: string): string {
+  if (/^[A-Za-z0-9_./:@=-]+$/.test(arg)) return arg;
+  return `'${arg.replace(/'/g, "'\\''")}'`;
+}
+
 function buildLoraMergeCommand(
   loras: readonly DesktopMixLoraEntry[],
   method: LoraMergeMethod,
@@ -233,7 +238,7 @@ function buildLoraMergeCommand(
 ): string {
   const activeInputs = loras
     .filter((item) => item.enabled && item.path.trim().length > 0)
-    .map((item) => `${item.path.trim()}@${clampLoraScale(item.scale).toFixed(2)}`);
+    .map((item) => shellQuoteArg(`${item.path.trim()}@${clampLoraScale(item.scale).toFixed(2)}`));
   const inputs = activeInputs.length >= 2 ? activeInputs : FALLBACK_MERGE_INPUTS;
   const dtype = useQ8 ? "q8_0" : "f16";
   return `python3 scripts/mix_lora_merge.py merge ${inputs.join(" ")} --method ${method} --out-dtype ${dtype} -o /models/loras/qwen4-${method}-merged-${dtype}.gguf --json`;
@@ -330,10 +335,13 @@ function resolveTaskRouteScale(routeId: string, key: string, currentScale: numbe
 function useCopyFeedback() {
   const [copiedKeys, setCopiedKeys] = useState<Record<string, boolean>>({});
   const timersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const mountedRef = useRef(true);
 
   useEffect(() => {
+    mountedRef.current = true;
     const timers = timersRef.current;
     return () => {
+      mountedRef.current = false;
       for (const timer of timers.values()) clearTimeout(timer);
       timers.clear();
     };
@@ -343,6 +351,7 @@ function useCopyFeedback() {
     if (!text || typeof navigator === "undefined" || !navigator.clipboard?.writeText) return;
     void Promise.resolve(navigator.clipboard.writeText(text))
       .then(() => {
+        if (!mountedRef.current) return;
         setCopiedKeys((prev) => ({ ...prev, [key]: true }));
         const prevTimer = timersRef.current.get(key);
         if (prevTimer !== undefined) clearTimeout(prevTimer);
@@ -350,6 +359,7 @@ function useCopyFeedback() {
           key,
           setTimeout(() => {
             timersRef.current.delete(key);
+            if (!mountedRef.current) return;
             setCopiedKeys((prev) => (prev[key] ? { ...prev, [key]: false } : prev));
           }, 1800)
         );
@@ -362,12 +372,12 @@ function useCopyFeedback() {
 
 /* ----------------------------------------------------------- hoisted styles */
 
-const LINE_BORDER = "1px solid var(--line, rgba(15, 23, 42, 0.16))";
-const ACCENT_BORDER = "1px solid var(--accent, #2563eb)";
-const SURFACE_BG = "var(--surface, #ffffff)";
-const SUBTLE_BG = "var(--bg-subtle, #f8fafc)";
-const ACCENT_SOFT_BG = "var(--accent-soft, rgba(37, 99, 235, 0.12))";
-const ACCENT_INK = "var(--accent, #1d4ed8)";
+const LINE_BORDER = "1px solid var(--st-line, #dee5ee)";
+const ACCENT_BORDER = "1px solid var(--st-accent, #10b981)";
+const SURFACE_BG = "var(--st-surface, #ffffff)";
+const SUBTLE_BG = "var(--st-surface-2, #f7f7f7)";
+const ACCENT_SOFT_BG = "var(--st-accent-tint, #ecfdf5)";
+const ACCENT_INK = "var(--st-accent-text, #0c8a60)";
 
 const BAR_CONTAINER_STYLE: CSSProperties = {
   display: "flex",
@@ -375,10 +385,10 @@ const BAR_CONTAINER_STYLE: CSSProperties = {
   gap: 10,
   padding: "12px 14px",
   borderRadius: 14,
-  border: "1px solid var(--line, rgba(15, 23, 42, 0.12))",
+  border: LINE_BORDER,
   background: SURFACE_BG,
-  color: "var(--ink, #111827)",
-  boxShadow: "0 12px 32px rgba(15, 23, 42, 0.12)",
+  color: "var(--st-ink, #221e1f)",
+  boxShadow: "var(--st-sh-pop, 0 10px 40px rgba(15, 23, 42, 0.08))",
   fontSize: 12,
 };
 
@@ -393,7 +403,7 @@ const LORA_PANEL_STYLE: CSSProperties = {
   gap: 6,
   padding: "8px 10px",
   borderRadius: 10,
-  border: "1px solid var(--line, rgba(15, 23, 42, 0.12))",
+  border: LINE_BORDER,
   background: SUBTLE_BG,
 };
 const MONO_CODE_STYLE: CSSProperties = {
@@ -418,7 +428,7 @@ const SMALL_SURFACE_BTN: CSSProperties = {
 const EXTEND_BTN_STYLE: CSSProperties = {
   padding: "3px 8px",
   borderRadius: 999,
-  border: "1px solid var(--line, rgba(15, 23, 42, 0.14))",
+  border: LINE_BORDER,
   background: SUBTLE_BG,
   color: "inherit",
   fontSize: 11,
@@ -429,7 +439,7 @@ const KV_SELECT_STYLE: CSSProperties = {
   fontSize: 12,
   padding: "3px 8px",
   borderRadius: 8,
-  border: "1px solid var(--line, rgba(15, 23, 42, 0.14))",
+  border: LINE_BORDER,
   background: SUBTLE_BG,
   color: "inherit",
 };
@@ -451,7 +461,7 @@ const SYNERGY_BADGE_STYLE: CSSProperties = {
   padding: "2px 8px",
   borderRadius: 999,
   border: ACCENT_BORDER,
-  background: "var(--accent-soft, rgba(37, 99, 235, 0.10))",
+  background: ACCENT_SOFT_BG,
   color: ACCENT_INK,
   fontSize: 10.5,
   fontWeight: 600,
@@ -503,8 +513,8 @@ const CliCopyRow: FC<CliCopyRowProps> = ({
       gap: 6,
       padding: "4px 8px",
       borderRadius: 6,
-      border: accent ? ACCENT_BORDER : "1px solid var(--line, rgba(15, 23, 42, 0.16))",
-      background: accent ? "var(--accent-soft, rgba(37, 99, 235, 0.08))" : SURFACE_BG,
+      border: accent ? ACCENT_BORDER : LINE_BORDER,
+      background: accent ? ACCENT_SOFT_BG : SURFACE_BG,
       fontSize: 11,
     }}
   >
@@ -527,9 +537,9 @@ const CliCopyRow: FC<CliCopyRowProps> = ({
         borderRadius: 5,
         border: copied ? ACCENT_BORDER : LINE_BORDER,
         background: copied
-          ? solidCopied ? "var(--accent, #2563eb)" : ACCENT_SOFT_BG
+          ? solidCopied ? "var(--st-accent, #10b981)" : ACCENT_SOFT_BG
           : accent ? SURFACE_BG : SUBTLE_BG,
-        color: copied ? (solidCopied ? "#ffffff" : ACCENT_INK) : "inherit",
+        color: copied ? (solidCopied ? "var(--st-accent-ink, #ffffff)" : ACCENT_INK) : "inherit",
         fontSize: 11,
         fontWeight: solidCopied ? 600 : undefined,
         cursor: "pointer",
@@ -869,8 +879,8 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
                 style={{
                   padding: "4px 10px",
                   borderRadius: 999,
-                  border: active ? ACCENT_BORDER : "1px solid var(--line, rgba(15, 23, 42, 0.12))",
-                  background: active ? "var(--accent-soft, rgba(37, 99, 235, 0.10))" : SUBTLE_BG,
+                  border: active ? ACCENT_BORDER : LINE_BORDER,
+                  background: active ? ACCENT_SOFT_BG : SUBTLE_BG,
                   color: active ? ACCENT_INK : "inherit",
                   cursor: "pointer",
                   fontWeight: active ? 600 : 500,
@@ -906,8 +916,8 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
           style={{
             padding: "3px 9px",
             borderRadius: 999,
-            border: config.loras.length > 0 ? ACCENT_BORDER : "1px solid var(--line, rgba(15, 23, 42, 0.14))",
-            background: config.loras.length > 0 ? "var(--accent-soft, rgba(37, 99, 235, 0.10))" : SUBTLE_BG,
+            border: config.loras.length > 0 ? ACCENT_BORDER : LINE_BORDER,
+            background: config.loras.length > 0 ? ACCENT_SOFT_BG : SUBTLE_BG,
             color: config.loras.length > 0 ? ACCENT_INK : "inherit",
             fontSize: 11,
             cursor: "pointer",
@@ -1077,7 +1087,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
                     padding: "2px 8px",
                     borderRadius: 999,
                     border: active ? ACCENT_BORDER : LINE_BORDER,
-                    background: active ? "var(--accent-soft, rgba(37, 99, 235, 0.14))" : SURFACE_BG,
+                    background: active ? ACCENT_SOFT_BG : SURFACE_BG,
                     color: active ? ACCENT_INK : "inherit",
                     fontSize: 11,
                     fontWeight: active ? 600 : 500,
@@ -1128,9 +1138,9 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
                       gap: 5,
                       padding: "2px 8px",
                       borderRadius: 6,
-                      border: active || highlighted ? ACCENT_BORDER : "1px solid var(--line, rgba(15, 23, 42, 0.18))",
-                      background: active ? "var(--accent, #2563eb)" : highlighted ? ACCENT_SOFT_BG : SURFACE_BG,
-                      color: active ? "#ffffff" : highlighted ? ACCENT_INK : "inherit",
+                      border: active || highlighted ? ACCENT_BORDER : LINE_BORDER,
+                      background: active ? "var(--st-accent, #10b981)" : highlighted ? ACCENT_SOFT_BG : SURFACE_BG,
+                      color: active ? "var(--st-accent-ink, #ffffff)" : highlighted ? ACCENT_INK : "inherit",
                       fontSize: 11,
                       fontWeight: active || highlighted ? 600 : 500,
                       cursor: "pointer",
@@ -1191,7 +1201,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
                     style={{
                       padding: "2px 8px",
                       borderRadius: 999,
-                      border: alreadyAdded ? ACCENT_BORDER : "1px solid var(--line, rgba(15, 23, 42, 0.18))",
+                      border: alreadyAdded ? ACCENT_BORDER : LINE_BORDER,
                       background: alreadyAdded ? ACCENT_SOFT_BG : SURFACE_BG,
                       color: alreadyAdded ? ACCENT_INK : "inherit",
                       fontSize: 11,
@@ -1229,7 +1239,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
                 borderRadius: 6,
                 border: loraWarnings.length > 0
                   ? "1px solid rgba(217, 119, 6, 0.45)"
-                  : "1px solid var(--line, rgba(15, 23, 42, 0.12))",
+                  : LINE_BORDER,
                 background: loraWarnings.length > 0 ? "rgba(245, 158, 11, 0.10)" : SURFACE_BG,
                 fontSize: 11,
               }}
@@ -1441,7 +1451,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
                   gap: 6,
                   padding: "6px 8px",
                   borderRadius: 6,
-                  border: "1px solid var(--line, rgba(15, 23, 42, 0.12))",
+                  border: LINE_BORDER,
                   background: SURFACE_BG,
                   fontSize: 11,
                 }}

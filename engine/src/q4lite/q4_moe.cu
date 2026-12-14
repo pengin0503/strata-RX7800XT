@@ -178,10 +178,11 @@ void moe_experts_fused(const uint8_t* sec4, const ExpertDesc* desc, int layer_ba
         cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
         sms[dev & 63].store(n, std::memory_order_relaxed);
     }
+    n = std::max(1, n);
     const int nw = I / 128, per_unit = nw * kFRB;
     const int units = top_k * ((2 * I + per_unit - 1) / per_unit) + top_k * ((D + per_unit - 1) / per_unit);
-    const int mult = env_int("Q4_FUSED_BLK", 4);
-    const int blocks = std::min(units, mult * n);
+    const int mult = std::max(1, env_int("Q4_FUSED_BLK", 4));
+    const int blocks = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(units, static_cast<int64_t>(mult) * n)));
     k_fused<<<blocks, nw * 32, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, act_in, lim, post_silu ? 1 : 0, gu, ye, ctr, slab_ptrs, e8p_dev());
 }
 

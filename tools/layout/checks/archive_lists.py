@@ -10,6 +10,39 @@ import subprocess
 import sys
 import tarfile
 import zipfile
+from pathlib import Path, PureWindowsPath
+
+
+def _safe_extract_tar(tf, dest):
+    dest_resolved = Path(dest).resolve()
+    members = tf.getmembers()
+    for m in members:
+        raw_name = m.name
+        if not raw_name or "\x00" in raw_name:
+            raise ValueError(f"unsafe tar member path: {raw_name!r}")
+        if raw_name.startswith(("/", "\\")) or PureWindowsPath(raw_name).drive or (len(raw_name) >= 2 and raw_name[1] == ":"):
+            raise ValueError(f"absolute or drive-qualified tar member path: {raw_name!r}")
+        parts = [p for p in raw_name.replace("\\", "/").split("/") if p not in ("", ".")]
+        if any(p == ".." for p in parts):
+            raise ValueError(f"path traversal in tar member: {raw_name!r}")
+        target = (dest_resolved.joinpath(*parts) if parts else dest_resolved).resolve()
+        if os.path.commonpath([str(dest_resolved), str(target)]) != str(dest_resolved):
+            raise ValueError(f"tar member escapes destination: {raw_name!r}")
+        if m.isdev() or m.ischr() or m.isblk() or m.isfifo():
+            raise ValueError(f"special device/FIFO entry in tar: {raw_name!r}")
+        if m.issym() or m.islnk():
+            link_raw = m.linkname
+            if not link_raw or "\x00" in link_raw or link_raw.startswith(("/", "\\")) or PureWindowsPath(link_raw).drive or (len(link_raw) >= 2 and link_raw[1] == ":"):
+                raise ValueError(f"unsafe link target in tar: {raw_name!r} -> {link_raw!r}")
+            base = target.parent if m.issym() else dest_resolved
+            link_target = (base / link_raw.replace("\\", "/")).resolve()
+            if os.path.commonpath([str(dest_resolved), str(link_target)]) != str(dest_resolved):
+                raise ValueError(f"link escape in tar: {raw_name!r} -> {link_raw!r}")
+    try:
+        tf.extractall(dest_resolved, members=members, filter="data")
+    except TypeError:
+        tf.extractall(dest_resolved, members=members)
+
 
 before, after, work, target = sys.argv[1:5]
 cache = sys.argv[5] if len(sys.argv) > 5 else None
@@ -21,7 +54,7 @@ for arm, tar, script in (("before", before, "packaging/package_terminal.py"), ("
     src = os.path.join(work, arm, "src")
     os.makedirs(src)
     with tarfile.open(tar) as tf:
-        tf.extractall(src)
+        _safe_extract_tar(tf, src)
     out = os.path.join(work, arm, "out")
     cmd = [sys.executable, os.path.join(src, script), "--out", out, "--target", target, "--skip-deps", "--version", "0.0.0-map0216",
            "--commit", "0" * 40]

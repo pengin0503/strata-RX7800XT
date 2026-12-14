@@ -20,7 +20,7 @@ import shutil
 import uuid
 from pathlib import Path
 
-from strata_control import engine_component as ec, folder_use, longpath, retired, shape_engine, signing
+from strata_control import atomic, engine_component as ec, folder_use, longpath, retired, shape_engine, signing
 from strata_control import updater
 from strata_control.targets import backend_supported, host_platform
 
@@ -370,7 +370,7 @@ def delete_engine(ctx: "updater.Context", family: str, folder: str, root: str | 
         target = Path(row["path"])
         aside = target.with_name(f".deleting-{uuid.uuid4().hex[:8]}")
         try:
-            os.replace(longpath.long_path(target), longpath.long_path(aside))
+            atomic.replace(longpath.long_path(target), longpath.long_path(aside))
         except OSError as exc:
             if exc.errno == errno.EROFS:
                 raise updater.UpdateError(f"the engine could not be removed because the storage is read-only ({longpath.describe_oserror(exc)}). "

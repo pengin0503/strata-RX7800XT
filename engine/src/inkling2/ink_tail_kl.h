@@ -20,7 +20,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -183,15 +185,19 @@ static inline int cmd_tail_kl(const std::string& model_path, const std::string& 
     if ((int)max_len > bopts.max_ctx) { fprintf(stderr, "tail-kl: a sequence of %zu tokens needs --max-context >= %zu (now %d)\n", max_len, max_len, bopts.max_ctx); return 2; }
     if (!backend->set_tail_skip("off", err)) { fprintf(stderr, "tail-kl: %s\n", err.c_str()); return 1; }
 
-    std::string mk = "mkdir -p \"" + out_dir + "\"";
-    if (std::system(mk.c_str()) != 0) {}
-    FILE* fsum = std::fopen((out_dir + "/summary.jsonl").c_str(), "ab");
-    FILE* frows = std::fopen((out_dir + "/rows.tsv").c_str(), "wb");
+    std::error_code ec;
+    std::filesystem::create_directories(out_dir, ec);
+    if (ec) { fprintf(stderr, "tail-kl: cannot create %s: %s\n", out_dir.c_str(), ec.message().c_str()); return 1; }
+    using FilePtr = std::unique_ptr<FILE, decltype(&std::fclose)>;
+    FilePtr fsum(std::fopen((out_dir + "/summary.jsonl").c_str(), "ab"), &std::fclose);
+    FilePtr frows(std::fopen((out_dir + "/rows.tsv").c_str(), "wb"), &std::fclose);
     if (!fsum || !frows) { fprintf(stderr, "tail-kl: cannot write into %s\n", out_dir.c_str()); return 1; }
-    std::vector<FILE*> fbin(cfgs.size(), nullptr);
+    std::vector<FilePtr> fbin;
+    fbin.reserve(cfgs.size());
     for (size_t c = 0; c < cfgs.size(); ++c) {
-        fbin[c] = std::fopen((out_dir + "/cfg_" + cfgs[c].name + ".bin").c_str(), "ab");
-        if (!fbin[c]) { fprintf(stderr, "tail-kl: cannot write cfg_%s.bin\n", cfgs[c].name.c_str()); return 1; }
+        FilePtr fp(std::fopen((out_dir + "/cfg_" + cfgs[c].name + ".bin").c_str(), "ab"), &std::fclose);
+        if (!fp) { fprintf(stderr, "tail-kl: cannot write cfg_%s.bin\n", cfgs[c].name.c_str()); return 1; }
+        fbin.push_back(std::move(fp));
     }
     // the counters need stats=1 in the spec; every spec of a configuration gets it
     std::vector<float> buf;
@@ -224,8 +230,8 @@ static inline int cmd_tail_kl(const std::string& model_path, const std::string& 
         });
         if (!ok) { fprintf(stderr, "tail-kl: baseline %s: %s\n", s.name.c_str(), err.c_str()); return 1; }
         const double t_base = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        fprintf(frows, "%s\t%d\t%zu\t%zu\n", s.name.c_str(), R, s.ids.size(), row_offset);
-        fflush(frows);
+        fprintf(frows.get(), "%s\t%d\t%zu\t%zu\n", s.name.c_str(), R, s.ids.size(), row_offset);
+        fflush(frows.get());
         fprintf(stderr, "[tail-kl] %s: %zu tokens, %d rows, baseline %.1fs\n", s.name.c_str(), s.ids.size(), R, t_base);
 
         for (size_t c = 0; c < cfgs.size(); ++c) {
@@ -262,9 +268,9 @@ static inline int cmd_tail_kl(const std::string& model_path, const std::string& 
             for (int r = 0; r < R; ++r) {
                 float rec[3] = {kl[r], dn[r], 0.0f};
                 std::memcpy(&rec[2], &t1[r], 4);
-                std::fwrite(rec, 4, 3, fbin[c]);
+                std::fwrite(rec, 4, 3, fbin[c].get());
             }
-            std::fflush(fbin[c]);
+            std::fflush(fbin[c].get());
             double mk = 0, md = 0, t1s = 0;
             for (int r = 0; r < R; ++r) { mk += kl[r]; md += dn[r]; t1s += t1[r]; }
             st.assign((size_t)strata::ink::kInkTailVisits * strata::ink::kInkTailStatW, 0);
@@ -275,16 +281,16 @@ static inline int cmd_tail_kl(const std::string& model_path, const std::string& 
                << ",\"secs\":" << t_c << ",\"stat\":[";
             for (size_t i = 0; i < st.size(); ++i) js << (i ? "," : "") << st[i];
             js << "]}\n";
-            std::fputs(js.str().c_str(), fsum);
-            std::fflush(fsum);
+            std::fputs(js.str().c_str(), fsum.get());
+            std::fflush(fsum.get());
             fprintf(stderr, "[tail-kl]   %-28s mean KL %.6f top1 %.4f dNLL %+.5f (%.1fs)\n", cf.name.c_str(), R ? mk / R : 0.0, R ? t1s / R : 0.0, R ? md / R : 0.0, t_c);
         }
         row_offset += R;
     }
     backend->set_tail_skip("off", err);
-    for (FILE* f : fbin) std::fclose(f);
-    std::fclose(fsum);
-    std::fclose(frows);
+    fbin.clear();
+    fsum.reset();
+    frows.reset();
     printf("[tail-kl] done: %zu sequences, %zu configurations, results in %s\n", seqs.size(), cfgs.size(), out_dir.c_str());
     return 0;
 }
@@ -308,7 +314,7 @@ static inline int cmd_tail_gen(const std::string& model_path, const std::string&
     auto backend = make_default_backend(force_cpu, &bopts);
     if (!backend->init(mf, bopts, err) || !backend->alloc_slot(0, bopts.max_ctx, bopts.kv_dtype, err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
     const int V = mf.m.c.vocab_unpadded;
-    FILE* fo = std::fopen(out_path.c_str(), "wb");
+    std::unique_ptr<FILE, decltype(&std::fclose)> fo(std::fopen(out_path.c_str(), "wb"), &std::fclose);
     if (!fo) { fprintf(stderr, "tail-gen: cannot write %s\n", out_path.c_str()); return 1; }
     std::string line;
     std::vector<std::string> cols;
@@ -347,14 +353,14 @@ static inline int cmd_tail_gen(const std::string& model_path, const std::string&
             if (!backend->forward_batch(batch, one.data(), nullptr, err)) { fprintf(stderr, "tail-gen: %s\n", err.c_str()); return 1; }
         }
         const int n = (int)out.size();
-        fprintf(fo, "%s\t", cols[0].c_str());
-        for (int i = 0; i < n; ++i) fprintf(fo, "%s%d", i ? "," : "", out[i]);
-        fprintf(fo, "\t%d-%d\n", P - 1, n - 2);
-        fflush(fo);
+        fprintf(fo.get(), "%s\t", cols[0].c_str());
+        for (int i = 0; i < n; ++i) fprintf(fo.get(), "%s%d", i ? "," : "", out[i]);
+        fprintf(fo.get(), "\t%d-%d\n", P - 1, n - 2);
+        fflush(fo.get());
         fprintf(stderr, "[tail-gen] %s: prompt %d, generated %d tokens in %.1fs\n", cols[0].c_str(), P, n - P,
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
-    std::fclose(fo);
+    fo.reset();
     return 0;
 }
 
@@ -386,10 +392,10 @@ static inline int cmd_tail_calib(const std::string& model_path, const std::strin
     std::vector<float> comp((size_t)24 * H, 0.0f);
     for (int l = 0; l < 24; ++l)
         if (cnt[l] > 0) for (int d = 0; d < H; ++d) comp[(size_t)l * H + d] = (float)(sum[(size_t)l * H + d] / (double)cnt[l]);
-    FILE* fo = std::fopen(out_path.c_str(), "wb");
+    std::unique_ptr<FILE, decltype(&std::fclose)> fo(std::fopen(out_path.c_str(), "wb"), &std::fclose);
     if (!fo) { fprintf(stderr, "tail-calib: cannot write %s\n", out_path.c_str()); return 1; }
-    std::fwrite(comp.data(), 4, comp.size(), fo);
-    std::fclose(fo);
+    std::fwrite(comp.data(), 4, comp.size(), fo.get());
+    fo.reset();
     printf("[tail-calib] %zu tokens; dropped slots per layer:", ntok);
     for (int l = 0; l < 24; ++l) printf(" %llu", (unsigned long long)cnt[l]);
     printf("\n[tail-calib] mean |bias| per layer:");

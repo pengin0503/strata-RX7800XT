@@ -121,8 +121,22 @@ namespace {
     std::abort();
 }
 
-#if defined(STRATA_USE_HIP) && defined(_WIN32)
-constexpr uint64_t kRx7800XtSafeHipCapBytes = 14848ULL * 1024ULL * 1024ULL;
+#if defined(STRATA_USE_HIP)
+constexpr uint64_t kRx7800XtWin32SafeHipCapBytes = 14848ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kRx7800XtLinuxDisplaySafeHipCapBytes = 15360ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kRx7800XtLinuxHeadlessSafeHipCapBytes = 15872ULL * 1024ULL * 1024ULL;
+
+uint64_t rx7800xt_default_safe_hip_cap_bytes() noexcept {
+#if defined(_WIN32)
+    return kRx7800XtWin32SafeHipCapBytes;
+#else
+    const char* disp = std::getenv("DISPLAY");
+    const char* wayland = std::getenv("WAYLAND_DISPLAY");
+    const bool display_active = (disp != nullptr && disp[0] != '\0') ||
+                                (wayland != nullptr && wayland[0] != '\0');
+    return display_active ? kRx7800XtLinuxDisplaySafeHipCapBytes : kRx7800XtLinuxHeadlessSafeHipCapBytes;
+#endif
+}
 
 bool pr18_pack_active_env() noexcept {
     const char* raw = std::getenv("STRATA_PR18_PACK");
@@ -139,9 +153,11 @@ bool pr18_pack_active_env() noexcept {
 #endif
 
 // Opt-in Safe HIP VRAM cap guard (default OFF => returns 0, zero behavior change).
-// Activates when STRATA_SAFE_HIP_CAP_MIB is set, or (on Windows HIP / WDDM only) when PR18 / elastic VRAM rebalance is opted in.
+// Activates when STRATA_VRAM_CAP_MIB / STRATA_HIP_SAFE_CAP_MIB / STRATA_SAFE_HIP_CAP_MIB is set,
+// or (on HIP: Win32 WDDM and Linux ROCm) when PR18 / elastic VRAM rebalance is opted in.
 uint64_t safe_hip_cap_bytes_if_enabled() noexcept {
-    const char* cap_env = std::getenv("STRATA_HIP_SAFE_CAP_MIB");
+    const char* cap_env = std::getenv("STRATA_VRAM_CAP_MIB");
+    if (cap_env == nullptr || cap_env[0] == '\0') cap_env = std::getenv("STRATA_HIP_SAFE_CAP_MIB");
     if (cap_env == nullptr || cap_env[0] == '\0') cap_env = std::getenv("STRATA_SAFE_HIP_CAP_MIB");
     if (cap_env != nullptr && cap_env[0] != '\0') {
         char* end = nullptr;
@@ -149,16 +165,16 @@ uint64_t safe_hip_cap_bytes_if_enabled() noexcept {
         if (end != cap_env && *end == '\0' && mib > 0 && mib <= 1048576ULL) {
             const uint64_t req = mib * 1024ULL * 1024ULL;
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
-            return req < kRx7800XtSafeHipCapBytes ? req : kRx7800XtSafeHipCapBytes;
+            return req < kRx7800XtWin32SafeHipCapBytes ? req : kRx7800XtWin32SafeHipCapBytes;
 #else
             return req;
 #endif
         }
     }
-#if defined(STRATA_USE_HIP) && defined(_WIN32)
+#if defined(STRATA_USE_HIP)
     const char* elastic = std::getenv("STRATA_ELASTIC_VRAM_REBALANCE");
     if ((elastic != nullptr && std::strcmp(elastic, "1") == 0) || pr18_pack_active_env()) {
-        return kRx7800XtSafeHipCapBytes;
+        return rx7800xt_default_safe_hip_cap_bytes();
     }
 #endif
     return 0ULL;

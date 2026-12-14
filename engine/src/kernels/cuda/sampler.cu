@@ -85,7 +85,7 @@ __device__ __forceinline__ int shfl_xor_i32(int x) {
 #else
         if constexpr (M == 1) return __builtin_amdgcn_mov_dpp(x, 0xB1, 0xF, 0xF, false);
         else if constexpr (M == 2) return __builtin_amdgcn_mov_dpp(x, 0x4E, 0xF, 0xF, false);
-        else return __hip_ds_swizzle(x, (M << 10) | 0x1F);
+        else return __hip_ds_swizzle(x, 0x8000 | (M << 10) | 0x1F);
 #endif
     }
 #else

@@ -5,6 +5,7 @@ Built from the result the tuner already holds (``autotune.TuneResult.to_dict()``
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
@@ -15,14 +16,21 @@ POINTER = "Why each setting was or was not chosen: strata tune report"
 
 
 def _rate(value: Any) -> str | None:
+    if isinstance(value, bool) or not value:
+        return None
     try:
-        return f"{float(value):.1f}" if value else None
+        num = float(value)
     except (TypeError, ValueError):
         return None
+    return f"{num:.1f}" if math.isfinite(num) else None
 
 
 def _runs_text(runs: Any) -> str:
-    vals = [f"{float(x):g}" for x in (runs or []) if isinstance(x, (int, float))]
+    vals = [
+        f"{float(x):g}"
+        for x in (runs or [])
+        if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+    ]
     return f" (measured {len(vals)} times: {', '.join(vals)})" if len(vals) >= 2 else ""
 
 

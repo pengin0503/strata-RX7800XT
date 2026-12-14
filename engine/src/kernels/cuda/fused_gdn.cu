@@ -220,7 +220,7 @@ inline void check_cuda(const char* tag) {
 
 void fused_gdn_conv_l2(float* history, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
                        float eps, void* stream) {
-    if (!history || !qkv || !conv_w || !h || channels % S != 0 || qk_heads < 0 || qk_heads > channels / S) {
+    if (!history || !qkv || !conv_w || !h || channels <= 0 || channels % S != 0 || qk_heads < 0 || qk_heads > channels / S) {
         std::fprintf(stderr, "fused_gdn_conv_l2: invalid arguments\n");
         std::exit(1);
     }

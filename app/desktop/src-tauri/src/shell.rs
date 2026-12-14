@@ -295,10 +295,28 @@ mod native {
 #[cfg(not(target_os = "linux"))]
 pub use native::{hide_to_tray, notify, show_main, tray_exists};
 
+/// Resolve `reg.exe` from `%SystemRoot%\System32\reg.exe` rather than searching `PATH`.
+pub fn windows_reg_exe_path(system_root: Option<&str>) -> PathBuf {
+    let root = system_root
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(r"C:\Windows");
+    PathBuf::from(root).join("System32").join("reg.exe")
+}
+
 /// Pure formatting helpers for OS login autostart entries (tested without touching the host machine).
-pub fn windows_autostart_args(exe: &str, enabled: bool) -> Vec<String> {
+/// Rejects embedded quotes, trailing backslashes, or control characters that could break quoting
+/// in Windows `Run` registry values.
+pub fn windows_autostart_args(exe: &str, enabled: bool) -> Result<Vec<String>, String> {
     if enabled {
-        vec![
+        if exe.is_empty()
+            || exe.contains('"')
+            || exe.ends_with('\\')
+            || exe.chars().any(|c| c.is_control())
+        {
+            return Err("executable path contains unsafe characters for Windows autostart".into());
+        }
+        Ok(vec![
             "add".into(),
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".into(),
             "/v".into(),
@@ -308,15 +326,15 @@ pub fn windows_autostart_args(exe: &str, enabled: bool) -> Vec<String> {
             "/d".into(),
             format!("\"{exe}\""),
             "/f".into(),
-        ]
+        ])
     } else {
-        vec![
+        Ok(vec![
             "delete".into(),
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".into(),
             "/v".into(),
             "Strata".into(),
             "/f".into(),
-        ]
+        ])
     }
 }
 
@@ -362,8 +380,9 @@ pub fn apply_autostart(enabled: bool) -> Result<(), String> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let args = windows_autostart_args(&exe_str, enabled);
-        let status = std::process::Command::new("reg.exe")
+        let args = windows_autostart_args(&exe_str, enabled)?;
+        let reg_exe = windows_reg_exe_path(std::env::var("SystemRoot").ok().as_deref());
+        let status = std::process::Command::new(&reg_exe)
             .args(&args)
             .creation_flags(CREATE_NO_WINDOW)
             .status()
@@ -492,11 +511,16 @@ mod tests {
 
     #[test]
     fn autostart_helpers_format_clean_os_entries() {
-        let add = windows_autostart_args(r"C:\Program Files\Strata\Strata.exe", true);
+        let add = windows_autostart_args(r"C:\Program Files\Strata\Strata.exe", true).unwrap();
         assert_eq!(add[0], "add");
         assert!(add.iter().any(|a| a.contains("Strata.exe")));
-        let del = windows_autostart_args(r"C:\Program Files\Strata\Strata.exe", false);
+        assert!(windows_autostart_args(r#"C:\Bad"Path\Strata.exe"#, true).is_err());
+        assert!(windows_autostart_args(r"C:\Program Files\Strata\", true).is_err());
+        assert!(windows_autostart_args("", true).is_err());
+        let del = windows_autostart_args(r"C:\Program Files\Strata\Strata.exe", false).unwrap();
         assert_eq!(del[0], "delete");
+        let reg = windows_reg_exe_path(Some(r"C:\Windows"));
+        assert!(reg.ends_with("reg.exe"));
         let plist = macos_launchagent_plist("/Applications/Strata.app/Contents/MacOS/Strata");
         assert!(plist.contains("io.strata.desktop") && plist.contains("<true/>"));
         let escaped_plist = macos_launchagent_plist("/Users/a&b/<Strata>\n/app");

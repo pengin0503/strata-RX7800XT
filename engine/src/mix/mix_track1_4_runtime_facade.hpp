@@ -198,18 +198,26 @@ inline bool parse_yarn_target_ctx_str(std::string_view raw, uint32_t& out_ctx) n
   return false;
 }
 
-inline std::vector<std::string> split_comma_list(std::string_view raw) {
+inline std::vector<std::string> split_delim_list(std::string_view raw, char delim) {
   std::vector<std::string> items;
   std::size_t start = 0;
   while (start <= raw.size()) {
-    const std::size_t comma = raw.find(',', start);
+    const std::size_t pos = raw.find(delim, start);
     const std::string_view cleaned = trim_view(
-        (comma == std::string_view::npos) ? raw.substr(start) : raw.substr(start, comma - start));
+        (pos == std::string_view::npos) ? raw.substr(start) : raw.substr(start, pos - start));
     if (!cleaned.empty()) items.emplace_back(cleaned);
-    if (comma == std::string_view::npos) break;
-    start = comma + 1;
+    if (pos == std::string_view::npos) break;
+    start = pos + 1;
   }
   return items;
+}
+
+inline std::vector<std::string> split_comma_list(std::string_view raw) {
+  return split_delim_list(raw, ',');
+}
+
+inline std::vector<std::string> split_semicolon_list(std::string_view raw) {
+  return split_delim_list(raw, ';');
 }
 
 inline bool has_lpfchan_os_software_conflict(const std::vector<std::string>& adapters) noexcept {
@@ -300,7 +308,16 @@ inline EnvParseResult parse_config_from_env(const EnvMap& env) {
 
   if (const auto it = env.find("STRATA_DRIVE_TEMP"); it != env.end()) cfg.drive_temp_path = it->second;
   if (const auto it = env.find("STRATA_LORA_ADAPTERS"); it != env.end()) {
-    cfg.lora_adapters = detail::split_comma_list(it->second);
+    auto items = detail::split_comma_list(it->second);
+    cfg.lora_adapters.insert(cfg.lora_adapters.end(),
+                             std::make_move_iterator(items.begin()),
+                             std::make_move_iterator(items.end()));
+  }
+  if (const auto it = env.find("STRATA_MIX_LORAS"); it != env.end()) {
+    auto items = detail::split_semicolon_list(it->second);
+    cfg.lora_adapters.insert(cfg.lora_adapters.end(),
+                             std::make_move_iterator(items.begin()),
+                             std::make_move_iterator(items.end()));
   }
   if (const auto it = env.find("STRATA_MIX_SAMPLER_PRESET");
       it != env.end() && !detail::trim_view(it->second).empty()) {
@@ -338,7 +355,7 @@ inline EnvMap read_known_process_env() {
       "STRATA_MIX_ENABLE_QUALITY_GUARDS",   "STRATA_MIX_ENABLE_SERVE_SESSION",
       "STRATA_MIX_ENABLE_YARN_LEANSPARSE",  "STRATA_MIX_ENABLE_JSON_MASK",
       "STRATA_HC_Q8", "STRATA_KV_FP8", "STRATA_DRIVE_TEMP", "STRATA_MIX_TREE_VERIFY",
-      "STRATA_LORA_ADAPTERS", "STRATA_MIX_SAMPLER_PRESET", "STRATA_MIX_YARN_TARGET_CTX",
+      "STRATA_LORA_ADAPTERS", "STRATA_MIX_LORAS", "STRATA_MIX_SAMPLER_PRESET", "STRATA_MIX_YARN_TARGET_CTX",
   };
   EnvMap env;
   env.reserve(sizeof(kKnownKeys) / sizeof(kKnownKeys[0]));

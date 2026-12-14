@@ -49,7 +49,8 @@ def run(a) -> int:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(work, f, indent=2)
             f.write("\n")
-        os.replace(tmp, out)
+        from strata_control import atomic
+        atomic.replace(tmp, out)
         wrote = str(out)
     if machine:
         print(json.dumps({"schema_version": 1, "ok": True, "split": bool(decision.use_split), "line": line, "warn": bool(warn), "reasons": list(decision.reasons),

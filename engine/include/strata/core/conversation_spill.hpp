@@ -19,6 +19,7 @@
 #include <thread>
 #include <utility>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <random>
 #include <string>
@@ -123,6 +124,24 @@ inline unsigned long own_pid() { return (unsigned long) ::getpid(); }
 /// The calling thread gives way (the SSD tier's background writer, P2 step 2c): on Linux nice +10 and the lowest best-effort I/O
 /// level (not the idle class, which a steady stream of expert reads could starve - and a starved writer would hold the serve loop
 /// at its next push); on Windows a below-normal thread priority; elsewhere nothing.  Best effort: a refusal changes nothing.
+inline bool zero_ssd_pass_blocks_spill() noexcept {
+    const char* zero_ssd = std::getenv("STRATA_ZERO_SSD_PASS");
+    if (zero_ssd == nullptr || std::strcmp(zero_ssd, "1") != 0) return false;
+    const char* allow = std::getenv("STRATA_ALLOW_SSD_KV_SPILL");
+    if (allow != nullptr && std::strcmp(allow, "1") == 0) return false;
+    return true;
+}
+inline std::FILE* fopen_path(const std::filesystem::path& p, const char* mode) noexcept {
+#if defined(_WIN32)
+    wchar_t wmode[8] = {};
+    for (size_t i = 0; i < 7 && mode[i] != '\0'; ++i) {
+        wmode[i] = static_cast<wchar_t>(static_cast<unsigned char>(mode[i]));
+    }
+    return ::_wfopen(p.c_str(), wmode);
+#else
+    return std::fopen(p.c_str(), mode);
+#endif
+}
 inline void lower_thread_priority() {
 #if defined(_WIN32)
     (void) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -175,6 +194,11 @@ public:
     bool open(const std::filesystem::path& root, std::string& error, size_t* cleaned = nullptr,
               const uint64_t* persist_fp = nullptr) {
         close();
+        if (spill_detail::zero_ssd_pass_blocks_spill()) {
+            if (cleaned) *cleaned = 0;
+            error = "SSD spill namespace blocked by 0-SSD PASS (STRATA_ZERO_SSD_PASS=1; set STRATA_ALLOW_SSD_KV_SPILL=1 to override)";
+            return false;
+        }
         std::error_code ec;
         std::filesystem::create_directories(root, ec);
         if (ec || !std::filesystem::is_directory(root, ec) || std::filesystem::is_symlink(root, ec)) {
@@ -286,6 +310,13 @@ public:
         tick_ = 0;
         next_serial_ = 1;
         if (adopted) *adopted = 0;
+        if (spill_detail::zero_ssd_pass_blocks_spill()) {
+            ns_.close();
+            budget_ = SpillBudget{0, 0, 0};
+            if (cleaned) *cleaned = 0;
+            error = "SSD conversation spill blocked by 0-SSD PASS (STRATA_ZERO_SSD_PASS=1; set STRATA_ALLOW_SSD_KV_SPILL=1 to override)";
+            return false;
+        }
         const bool ok = ns_.open(root, error, cleaned, persist ? &persist->model : nullptr);
         if (ok && ns_.persistent()) {
             const size_t n = adopt_locked(*persist);
@@ -508,7 +539,7 @@ private:
         std::filesystem::path t = m;
         t += ".tmp";
         {
-            std::FILE* fp = std::fopen(t.string().c_str(), "wb");
+            std::FILE* fp = spill_detail::fopen_path(t, "wb");
             if (!fp) return false;
             const bool ok = std::fwrite(b.data(), 1, b.size(), fp) == b.size();
             if (std::fclose(fp) != 0 || !ok) { std::error_code ec; std::filesystem::remove(t, ec); return false; }
@@ -567,7 +598,7 @@ private:
             Found f;
             if (good) {
                 std::string b;
-                if (std::FILE* fp = std::fopen(p.string().c_str(), "rb")) {
+                if (std::FILE* fp = spill_detail::fopen_path(p, "rb")) {
                     char buf[65536];
                     size_t n;
                     while ((n = std::fread(buf, 1, sizeof buf, fp)) > 0) { b.append(buf, n); if (b.size() > (size_t(1) << 28)) break; }

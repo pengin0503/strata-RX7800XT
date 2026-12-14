@@ -178,19 +178,20 @@ void q8_K_ref(const float* STRATA_RESTRICT x, block_q8_K* STRATA_RESTRICT y, int
         __m512 vmax0 = _mm512_setzero_ps();
         __m512 vmax1 = _mm512_setzero_ps();
         for (int j = 0; j < QK_K; j += 32) {
-            vmax0 = _mm512_max_ps(vmax0, _mm512_abs_ps(_mm512_loadu_ps(x + j)));
-            vmax1 = _mm512_max_ps(vmax1, _mm512_abs_ps(_mm512_loadu_ps(x + j + 16)));
+            vmax0 = _mm512_max_ps(_mm512_abs_ps(_mm512_loadu_ps(x + j)), vmax0);
+            vmax1 = _mm512_max_ps(_mm512_abs_ps(_mm512_loadu_ps(x + j + 16)), vmax1);
         }
         const float amax = _mm512_reduce_max_ps(_mm512_max_ps(vmax0, vmax1));
-        if (!amax) {
+        if (!(amax > 0.0f)) {
             y[i].d = 0;
-            memset(y[i].qs, 0, QK_K);
+            std::memset(y[i].qs, 0, QK_K);
+            std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
             x += QK_K;
             continue;
         }
         // Locate the first element achieving `amax` (matches scalar `if (ax > amax) { amax = ax; max = x[j]; }`).
         const __m512 vamax = _mm512_set1_ps(amax);
-        float max = amax;
+        float max = 0.0f;
         for (int j = 0; j < QK_K; j += 16) {
             const __mmask16 eq = _mm512_cmp_ps_mask(_mm512_abs_ps(_mm512_loadu_ps(x + j)), vamax, _CMP_EQ_OQ);
             if (eq != 0) {
@@ -198,6 +199,13 @@ void q8_K_ref(const float* STRATA_RESTRICT x, block_q8_K* STRATA_RESTRICT y, int
                 max = x[j + lane];
                 break;
             }
+        }
+        if (max == 0.0f) {
+            y[i].d = 0;
+            std::memset(y[i].qs, 0, QK_K);
+            std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
+            x += QK_K;
+            continue;
         }
         //const float iscale = -128.f/max;
         // We need this change for IQ2_XXS, else the AVX implementation becomes very awkward
@@ -222,9 +230,10 @@ void q8_K_ref(const float* STRATA_RESTRICT x, block_q8_K* STRATA_RESTRICT y, int
                 amax = ax; max = x[j];
             }
         }
-        if (!amax) {
+        if (!(amax > 0.0f)) {
             y[i].d = 0;
-            memset(y[i].qs, 0, QK_K);
+            std::memset(y[i].qs, 0, QK_K);
+            std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
             x += QK_K;
             continue;
         }

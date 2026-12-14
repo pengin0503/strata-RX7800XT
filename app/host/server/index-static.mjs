@@ -8,6 +8,7 @@
  * - Leak-free file streaming (`streamFileToResponse`) with `error` + `close` FD cleanup
  * - Safe SSE writing (`safeSseWrite`, `safeResEnd`) when clients disconnect mid-stream
  */
+import { randomBytes } from 'node:crypto';
 import { createReadStream, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, extname, join, resolve, sep } from 'node:path';
 import { InvalidJsonError, error, readBody } from './util.mjs';
@@ -238,13 +239,19 @@ export function createStaticHandler({ distDir, guard }) {
       } catch {
         return error(res, 500, 'Could not read file.');
       }
-      const body = Buffer.from(guard.mayHaveToken(req) ? guard.inject(html) : html, 'utf8');
+      const nonce = randomBytes(16).toString('base64');
+      const injectedHtml = guard.mayHaveToken(req) ? guard.inject(html) : html;
+      const renderedHtml = injectedHtml.replace(
+        /<script(?=\s|>)(?![^>]*\b(?:src|nonce)\s*=)/gi,
+        `<script nonce="${nonce}"`,
+      );
+      const body = Buffer.from(renderedHtml, 'utf8');
       res.writeHead(200, {
         'content-type': 'text/html; charset=utf-8',
         'cache-control': 'no-store',
         'content-length': body.length,
         'x-frame-options': 'SAMEORIGIN',
-        'content-security-policy': "frame-ancestors 'self'",
+        'content-security-policy': `default-src 'self'; script-src 'self' 'nonce-${nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'`,
       });
       res.end(req.method === 'HEAD' ? undefined : body);
       return;

@@ -36,6 +36,7 @@ from pathlib import Path
 
 from strata_cli import bench_facts as facts
 from strata_cli.bench import _private_mkdir, _write_new
+from strata_control import atomic
 from strata_control.profiles import ProfileError
 
 FORMAT = "strata-standard-benchmark"
@@ -775,7 +776,7 @@ def engine_log_since(console_log: Path, run_log: Path | None, offset: int) -> Pa
                     with out:
                         out.write(data)
                         out.flush()
-                    os.replace(tmp_name, merged)
+                    atomic.replace(tmp_name, merged)
                 finally:
                     try:
                         if os.path.exists(tmp_name):

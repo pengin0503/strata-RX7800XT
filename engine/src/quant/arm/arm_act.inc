@@ -110,15 +110,16 @@ void quantize_q8_K(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
         float32x4_t m2 = vdupq_n_f32(0.0f);
         float32x4_t m3 = vdupq_n_f32(0.0f);
         for (int j = 0; j < QK_K; j += 16) {
-            m0 = vmaxq_f32(m0, vabsq_f32(vld1q_f32(x + j +  0)));
-            m1 = vmaxq_f32(m1, vabsq_f32(vld1q_f32(x + j +  4)));
-            m2 = vmaxq_f32(m2, vabsq_f32(vld1q_f32(x + j +  8)));
-            m3 = vmaxq_f32(m3, vabsq_f32(vld1q_f32(x + j + 12)));
+            m0 = vmaxnmq_f32(m0, vabsq_f32(vld1q_f32(x + j +  0)));
+            m1 = vmaxnmq_f32(m1, vabsq_f32(vld1q_f32(x + j +  4)));
+            m2 = vmaxnmq_f32(m2, vabsq_f32(vld1q_f32(x + j +  8)));
+            m3 = vmaxnmq_f32(m3, vabsq_f32(vld1q_f32(x + j + 12)));
         }
-        const float amax = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
-        if (!amax) {
+        const float amax = vmaxnmvq_f32(vmaxnmq_f32(vmaxnmq_f32(m0, m1), vmaxnmq_f32(m2, m3)));
+        if (!(amax > 0.0f)) {
             y[i].d = 0.0f;
             std::memset(y[i].qs, 0, QK_K);
+            std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
             continue;
         }
 
@@ -134,6 +135,12 @@ void quantize_q8_K(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
                 else                            mx = x[j + 3];
                 break;
             }
+        }
+        if (mx == 0.0f) {
+            y[i].d = 0.0f;
+            std::memset(y[i].qs, 0, QK_K);
+            std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
+            continue;
         }
 
         const float iscale = -127.f / mx;

@@ -698,6 +698,16 @@ __global__ void __launch_bounds__(MT_T, 4) block_topk_multi_hist_kernel(const fl
             if (lane == leader) atomicAdd(&h[warp][lb], __popc(same) * R);
             else if (bin >= 0 && bin != lb) atomicAdd(&h[warp][bin], R);
         }
+#elif defined(__HIP_PLATFORM_AMD__)
+        // Wave64 half-wave warp-aggregated leader bin via qsa_ballot + qsa_readlane (avoids 64-bit mask truncation & double-counting)
+        const unsigned pend = qsa_ballot(bin >= 0);
+        if (pend) {
+            const int leader = __ffs(pend) - 1;
+            const int lb = qsa_readlane(bin, leader);
+            const unsigned same = qsa_ballot(bin == lb);
+            if (lane == leader) atomicAdd(&h[warp][lb], __popc(same) * R);
+            else if (bin >= 0 && bin != lb) atomicAdd(&h[warp][bin], R);
+        }
 #else
         // the scores share their top bits: the lanes on the first lane's bin in one atomic (no __match_any_sync on 6.x)
         const unsigned pend = __ballot_sync(0xffffffffu, bin >= 0);

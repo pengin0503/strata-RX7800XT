@@ -41,6 +41,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     universal_h2d_test
     pinned_ring_test
     conversation_token_match_test
+    ple_stream_gather_test
     hipblaslt_workspace_test
     mmvq_fused_plan_test
     sampler_penalty_count_test

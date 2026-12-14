@@ -2,6 +2,7 @@
 // Test both the caller and worker loops with the same Swift Q8_0 row geometry.
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/ngram/ple_prefetch_slots.hpp"
+#include "strata/ngram/ple_stream_gather.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -181,6 +182,24 @@ int main() {
         CHECK(accepted == 4);
         CHECK(reader.snapshot().requests == (extend ? 64u : 80u));
         slots.clear();
+        reader.close();
+    }
+    // Real reader against mocked DirectFile, bounded chunks with a short tail.
+    for (bool worker : {false, true}) {
+        mode = Mode::Normal;
+        calls = accepted = peak = max_batch = 0;
+        std::string err;
+        strata::ngram::PleReader reader;
+        CHECK(reader.open("mock", kOffset, 160001536, kDepth, 0, err, worker, kRow));
+        std::vector<uint8_t> actual(kCount * kRow);
+        CHECK(strata::ngram::stream_ple_gather(reader, rows.data(), rows.size(), kRow, 1024,
+            [&](size_t at, size_t n, const uint8_t* raw) {
+                std::memcpy(actual.data() + at * kRow, raw, n * kRow);
+            }, err));
+        CHECK(reader.snapshot().requests == kCount);
+        for (size_t i = 0; i < kCount; ++i)
+            for (size_t j = 0; j < kRow; ++j)
+                CHECK(actual[i * kRow + j] == pattern(kOffset + rows[i] * kRow + j));
         reader.close();
     }
 }

@@ -7,6 +7,7 @@
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/ngram/ple_prefetch_slots.hpp"
+#include "strata/ngram/ple_stream_gather.hpp"
 #include "strata/ngram/ple_cp2.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/platform/memory.hpp"
@@ -925,6 +926,25 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         if (impl_->rb == 0 || n > std::numeric_limits<size_t>::max() / impl_->rb) {
             err = "PleTable::gather_batch: raw buffer size overflow";
             return false;
+        }
+        // Experiment: bounded double-buffered Direct I/O. Leave diagnostic,
+        // CP2/RAM, short and oversized-reader-limit requests on the old path.
+        constexpr size_t kStreamRows = 4096;
+        const char* streamed = std::getenv("STRATA_PLE_STREAM_GATHER");
+        if (streamed && std::strcmp(streamed, "1") == 0 && n > kStreamRows &&
+            n <= UINT32_MAX && !Impl::check_on() && !impl_->reader.has_ram_table() &&
+            impl_->dequant != Impl::decode_cp2) {
+            const bool ok = strata::ngram::stream_ple_gather(
+                impl_->reader, rows, n, impl_->rb, kStreamRows,
+                [&](size_t at, size_t count, const uint8_t* raw) {
+                    for (size_t i = 0; i < count; ++i) {
+                        if (i + 2 < count) prefetch_row_l1(raw + (i + 2) * impl_->rb);
+                        impl_->decode(raw + i * impl_->rb, out + (at + i) * PLE_HEAD_DIM);
+                    }
+                    strata::core::progress_beat();
+                }, err);
+            if (ok) impl_->bytes_read += (uint64_t) n * impl_->rb;
+            return ok;
         }
         std::vector<uint8_t> prompt_raw;
         uint8_t* raw;

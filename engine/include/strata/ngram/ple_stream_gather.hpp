@@ -1,0 +1,52 @@
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace strata::ngram {
+
+// At most two bounded raw chunks; issue the next before decoding the current.
+// Reader::collect must retire the ticket even on I/O failure. Decode is called
+// only with collected data; the other chunk must remain alive through collect.
+// Caller serializes Reader access and keeps the output private until success.
+template<class Reader, class Decode>
+bool stream_ple_gather(Reader& reader, const uint32_t* rows, size_t n, size_t rb,
+                       size_t chunk, Decode&& decode, std::string& err) {
+    if (!n) return true;
+    if (!rows || !rb || !chunk || n > std::numeric_limits<size_t>::max() / rb) {
+        err = "stream_ple_gather: invalid geometry";
+        return false;
+    }
+    const size_t first = std::min(n, chunk);
+    const size_t second = std::min(n - first, chunk);
+    std::vector<uint8_t> storage((first + second) * rb);
+    uint8_t* current = storage.data();
+    uint8_t* spare = current + first * rb;
+    size_t at = 0, count = first;
+    auto ticket = reader.issue(rows, count, current);
+    for (;;) {
+        if (!reader.collect(ticket, err)) return false;
+        const size_t next_at = at + count;
+        const size_t next_count = std::min(n - next_at, chunk);
+        if (next_count) ticket = reader.issue(rows + next_at, next_count, spare);
+        try {
+            decode(at, count, current);
+        } catch (...) {
+            if (next_count) {
+                std::string ignored;
+                (void) reader.collect(ticket, ignored);
+            }
+            throw;
+        }
+        if (!next_count) return true;
+        std::swap(current, spare);
+        at = next_at;
+        count = next_count;
+    }
+}
+
+}  // namespace strata::ngram

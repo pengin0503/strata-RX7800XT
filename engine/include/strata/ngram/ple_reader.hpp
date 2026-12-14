@@ -58,9 +58,12 @@ public:
     /// validated GGUF parse (PleTable::open checks the table exactly fills the file from there).
     /// `io_thread` (default): a worker thread submits and reaps reads, so `issue` costs the caller no ReadFile
     /// calls. false: the caller's thread does it (A/B arm).
-    /// `row_bytes`: one row's size in the file (90 IQ4_NL, 160 FP8), at most one page.
+    /// `row_bytes`: one row's size in the file (136 Swift Q8_0), at most one page.
+    /// Standalone CP2 retains FP32 output. Only PleTable passes a nonzero packed_cp2_dim,
+    /// requesting verified raw CP2 rows for decoding directly into its final FP32 output.
     bool open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
-              uint64_t cache_rows, std::string& err, bool io_thread = true, uint32_t row_bytes = ROW_BYTES);
+              uint64_t cache_rows, std::string& err, bool io_thread = true, uint32_t row_bytes = ROW_BYTES,
+              uint32_t packed_cp2_dim = 0);
     uint32_t row_bytes() const;
     void close();
     bool is_open() const;

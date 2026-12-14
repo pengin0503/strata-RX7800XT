@@ -137,7 +137,7 @@ int main(int argc, char** argv) {
         std::string err;
         const bool ok = reader.open("/nonexistent/ple_table.gguf", 0, 64, 4, 0, err, false, 90);
         CHECK(!ok, "default OFF: nonexistent GGUF should fail");
-        CHECK(!reader.is_cp2_mode(), "default OFF: is_cp2_mode() must be false");
+        CHECK(!reader.is_open(), "default OFF: no reader opened");
     }
     std::printf("[Test 2] Default OFF (STRATA_PLE_CP2_PATH unset): PASS\n");
 
@@ -150,9 +150,7 @@ int main(int argc, char** argv) {
         const bool ok = reader.open("/unused/dummy.gguf", 0, 0, 4, 0, err, false, f32_row_bytes);
         CHECK(ok, "opt-in ON: PleReader::open with STRATA_PLE_CP2_PATH");
         CHECK(reader.is_open(), "reader.is_open()");
-        CHECK(reader.is_cp2_mode(), "reader.is_cp2_mode()");
-        CHECK(reader.cp2_dim() == 160u, "reader.cp2_dim() == 160");
-        CHECK(reader.cp2_n_rows() == 64u, "reader.cp2_n_rows() == 64");
+        CHECK(reader.row_bytes() == f32_row_bytes, "standalone CP2 output is one FP32 row");
 
         // 3a. issue() + collect() path with on-the-fly ple_cp2_dequantize_row into FP32 buffer
         const std::vector<uint32_t> query_rows = {0u, 17u, 63u, 17u, 999999u};
@@ -174,14 +172,14 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 3b. decode_cp2_rows() direct typed FP32 path for all 64 rows
+        // 3b. The public standalone API, including the exact boundary between the final row and OOB.
         std::vector<uint32_t> all_rows(hdr.n_vocab);
         for (uint64_t r = 0; r < hdr.n_vocab; ++r) all_rows[r] = static_cast<uint32_t>(r);
         std::vector<float> out_all(hdr.n_vocab * hdr.dim, -1.0f);
-        CHECK(reader.decode_cp2_rows(all_rows.data(), all_rows.size(), out_all.data()),
-              "reader.decode_cp2_rows()");
+        ticket = reader.issue(all_rows.data(), all_rows.size(), reinterpret_cast<uint8_t*>(out_all.data()));
+        CHECK(reader.collect(ticket, err), "collect all rows");
         CHECK(std::memcmp(out_all.data(), py_dec_f32.data(), py_dec_f32.size() * sizeof(float)) == 0,
-              "decode_cp2_rows() all 64 rows bit-exact match with Python");
+              "all 64 rows bit-exact match with Python");
 
         // 3c. Verify 0 SSD I/O stats
         const auto st = reader.snapshot();
@@ -190,7 +188,7 @@ int main(int argc, char** argv) {
         CHECK(st.requests == query_rows.size() + all_rows.size(), "request count matches");
         CHECK(st.cache_hits == (query_rows.size() - 1u) + all_rows.size(), "in-range rows counted as RAM hits");
 
-        std::printf("[Test 3] PleReader STRATA_PLE_CP2_PATH (issue+collect & decode_cp2_rows): "
+        std::printf("[Test 3] PleReader STRATA_PLE_CP2_PATH (issue+collect): "
                     "64/64 rows bit-exact, requests=%llu, ram_hits=%llu, ssd_reads=%llu, ssd_bytes=%llu -> PASS\n",
                     static_cast<unsigned long long>(st.requests),
                     static_cast<unsigned long long>(st.cache_hits),
@@ -199,7 +197,6 @@ int main(int argc, char** argv) {
 
         reader.close();
         CHECK(!reader.is_open(), "closed: !is_open()");
-        CHECK(!reader.is_cp2_mode(), "closed: !is_cp2_mode()");
     }
     set_env_var("STRATA_PLE_CP2_PATH", nullptr);
 

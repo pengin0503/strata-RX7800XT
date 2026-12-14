@@ -5,6 +5,7 @@
 #include "strata/core/progress.hpp"   // #4682: a completed table read is progress for the serve watchdog
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -253,6 +254,35 @@ bool pread_exact(int fd, uint64_t offset, uint64_t total_bytes, uint8_t* dst) no
         done += static_cast<uint64_t>(n);
     }
     return true;
+}
+
+// tools/convert_ple_to_cp2.py writes this beside a converted per_layer_token_embd.weight.
+// Check *local file identity*, not sampled rows. Full SHA-256 verification is offline
+// (--verify), so opening a resident CP2 table never rereads the entire Q8_0 source.
+using FileStamp = std::array<uint64_t, 5>;
+struct Cp2Binding {
+    char magic[8];
+    FileStamp source, packed;
+    uint64_t offset, rows, dim, type;
+    std::array<uint8_t, 32> source_hash, packed_hash;
+};
+static_assert(sizeof(Cp2Binding) == 184);
+
+FileStamp file_stamp(const struct stat& st) {
+    auto ns = [](timespec ts) { return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec); };
+    return {uint64_t(st.st_dev), uint64_t(st.st_ino), uint64_t(st.st_size), ns(st.st_mtim), ns(st.st_ctim)};
+}
+
+bool cp2_binding_matches(const std::string& source, const char* packed, int fd,
+                         uint64_t offset, const PleCp2FileHeader& hdr) {
+    struct stat src{}, dst{};
+    Cp2Binding b{};
+    std::ifstream sidecar(std::string(packed) + ".src", std::ios::binary);
+    return sidecar.read(reinterpret_cast<char*>(&b), sizeof b) && sidecar.peek() == EOF &&
+           std::memcmp(b.magic, "PLCPsrc1", 8) == 0 && b.type == 8 && b.offset == offset &&
+           b.rows == hdr.n_vocab && b.dim == hdr.dim &&
+           ::stat(source.c_str(), &src) == 0 && ::fstat(fd, &dst) == 0 &&
+           b.source == file_stamp(src) && b.packed == file_stamp(dst);
 }
 
 bool stream_fd_into_ram(int fd, uint64_t offset, uint64_t total_bytes, uint8_t* dst) noexcept {
@@ -662,7 +692,7 @@ struct PleReader::Impl {
             }
             j.keepalive = false;
             free_slots.push_back(s);
-            return error.empty() ? pump() : true;
+            return true;
         }
         if (!c.ok) {
             error = "PleReader: a table read failed";
@@ -706,7 +736,14 @@ struct PleReader::Impl {
         dec_ticket_pending(j.ticket);
         j.clear_uses();
         free_slots.push_back(s);
-        return error.empty() ? pump() : true;
+        return true;
+    }
+
+    // Refill only after retiring a group of completions. Pumping from finish()
+    // offered one slot at a time, reducing Linux io_submit to a syscall per
+    // page on long prompts. Never wait for more completions to form a batch.
+    bool refill() {
+        return !error.empty() || queue_head == queue.size() || pump();
     }
 
     /// Completions (or wake packets) just returned by `file.wait`, applying fault injection.
@@ -727,7 +764,7 @@ struct PleReader::Impl {
             }
             if (!finish(got[i])) ok = false;   // drain the rest of this batch so no completed slot is stranded
         }
-        return ok;
+        return ok && refill();
     }
 
     bool release_delayed() {
@@ -745,7 +782,7 @@ struct PleReader::Impl {
             }
         }
         delayed.resize(keep);
-        return ok;
+        return ok && refill();
     }
 
     /// Caller-thread mode: process whatever has completed; blocks up to `timeout_ms` for the first completion.
@@ -803,7 +840,8 @@ PleReader::~PleReader() {
 }
 
 bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
-                     uint64_t cache_rows, std::string& err, bool io_thread, uint32_t row_bytes) {
+                     uint64_t cache_rows, std::string& err, bool io_thread, uint32_t row_bytes,
+                     uint32_t packed_cp2_dim) {
     close();
     if (max_inflight == 0 || max_inflight > 1024) { err = "PleReader: max_inflight must be 1..1024"; return false; }
     if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
@@ -819,6 +857,10 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     // STRATA_PLE_CP2_PATH=<file.ple2> (opt-in, default OFF): stream the 2-bit CP2 PLE table once into
     // non-pinned RAM (0 B SSD I/O during inference, zero VirtualLock) and decode on-the-fly in `issue`.
     const char* cp2_env = std::getenv("STRATA_PLE_CP2_PATH");
+    if (packed_cp2_dim && (!cp2_env || !*cp2_env)) {
+        err = "PleReader: packed CP2 requires STRATA_PLE_CP2_PATH";
+        return false;
+    }
     if (cp2_env != nullptr && cp2_env[0] != '\0') {
         uint64_t file_sz = 0;
         PleCp2FileHeader hdr{};
@@ -863,7 +905,12 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
             return false;
         }
         const uint32_t f32_row_bytes = hdr.dim * static_cast<uint32_t>(sizeof(float));
-        if (row_bytes != f32_row_bytes) {
+        if (packed_cp2_dim && (packed_cp2_dim != hdr.dim || hdr.n_vocab != n_rows ||
+                               hdr.dim % 32 != 0 || row_bytes != (hdr.dim / 32) * 34)) {
+            err = "PleReader: CP2 geometry does not match the Q8_0 GGUF";
+            return false;
+        }
+        if (!packed_cp2_dim && row_bytes != f32_row_bytes) {
             err = "PleReader: row_bytes (" + std::to_string(row_bytes) +
                   ") does not match .ple2 FP32 output size (" + std::to_string(f32_row_bytes) + ")";
             return false;
@@ -878,6 +925,18 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
             payload_bytes > static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
             err = "PleReader: .ple2 payload extends past EOF";
             return false;
+        }
+        if (packed_cp2_dim) {
+#ifdef __linux__
+            if (payload_bytes != file_sz - sizeof(PleCp2FileHeader) ||
+                !cp2_binding_matches(path, cp2_env, ro_fd.fd, table_offset, hdr)) {
+                err = "PleReader: missing or stale CP2 binding; reconvert or run convert_ple_to_cp2.py --verify";
+                return false;
+            }
+#else
+            err = "PleReader: native CP2 binding requires Linux";
+            return false;
+#endif
         }
         uint8_t* buf = alloc_nopin_ram(static_cast<size_t>(payload_bytes));
         if (buf == nullptr) {
@@ -894,19 +953,34 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
             err = "PleReader: short read while loading .ple2 table into RAM";
             return false;
         }
-        impl_->cp2_table = buf;
-        impl_->cp2_table_bytes = static_cast<size_t>(payload_bytes);
-        impl_->cp2_dim = hdr.dim;
-        impl_->cp2_row_bytes = hdr.row_bytes;
+        if (packed_cp2_dim) {
+#ifdef __linux__
+            if (!cp2_binding_matches(path, cp2_env, ro_fd.fd, table_offset, hdr)) {
+                free_nopin_ram(buf);
+                err = "PleReader: CP2 binding changed during load";
+                return false;
+            }
+#endif
+            // Reuse the existing raw-RAM gather. Never stage FP32 inside PleTable's
+            // smaller quantized row buffers or dequantize a second time as Q8_0.
+            impl_->ram_table = buf;
+            impl_->ram_table_bytes = static_cast<size_t>(payload_bytes);
+            impl_->row_bytes = hdr.row_bytes;
+        } else {
+            impl_->cp2_table = buf;
+            impl_->cp2_table_bytes = static_cast<size_t>(payload_bytes);
+            impl_->cp2_dim = hdr.dim;
+            impl_->cp2_row_bytes = hdr.row_bytes;
+            impl_->row_bytes = f32_row_bytes;
+        }
         impl_->n_rows = hdr.n_vocab;
-        impl_->row_bytes = f32_row_bytes;
         impl_->error.clear();
         impl_->keep_us = 0;
         impl_->last_issue_us = impl_->last_read_us = 0;
         impl_->stop = false;
         impl_->threaded = false;
         reset_stats();
-        std::fprintf(stderr, "PleReader: STRATA_PLE_CP2_PATH loaded %.2f GiB (%llu rows, dim=%u) into non-pinned RAM (SSD I/O = 0 B)\n",
+        std::fprintf(stderr, "PleReader: STRATA_PLE_CP2_PATH loaded %.2f GiB (%llu rows, dim=%u) into non-pinned RAM (no row I/O after load)\n",
                      static_cast<double>(payload_bytes) / (1024.0 * 1024.0 * 1024.0),
                      static_cast<unsigned long long>(hdr.n_vocab), hdr.dim);
         return true;

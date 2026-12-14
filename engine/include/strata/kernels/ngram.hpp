@@ -179,6 +179,8 @@ struct PleIoOptions {
     /// (see PleReader::set_keepalive).
     double keepalive_ms = 0;
     double keepalive_window_s = 60;
+    /// Optional tighter cgroup/operator limit for the opt-in CP2 RAM load; also check MemAvailable.
+    uint64_t cp2_available_bytes = ~uint64_t{0};
 };
 
 /// The PLE table.  Held by pointer-to-impl so this header does not drag `<windows.h>` into every

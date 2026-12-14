@@ -6,6 +6,7 @@
 #include "strata/artifact/dequant.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/ngram/ple_reader.hpp"
+#include "strata/ngram/ple_cp2.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/platform/memory.hpp"
 #if defined(__linux__)
@@ -351,7 +352,11 @@ struct PleTable::Impl {
     }
     float scale = 1.0f;               // the FP8 table's one scale
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
-    void decode(const uint8_t* row, float* out160) const { fmt->dequant(row, scale, out160); }
+    static void decode_cp2(const uint8_t* row, float, float* out) {
+        strata::ngram::ple_cp2_dequantize_row(row, PLE_HEAD_DIM, out);
+    }
+    decltype(PleFormatInfo::dequant) dequant = fmt->dequant;
+    void decode(const uint8_t* row, float* out160) const { dequant(row, scale, out160); }
     void decode_mmap_rows16(const uint32_t* rows16, float* out2560) const {
         if (data == nullptr) {
             std::memset(out2560, 0, (size_t) PLE_N_HEADS * PLE_HEAD_DIM * sizeof(float));
@@ -502,6 +507,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->scale = (float) s->num();
     }
     impl_->fmt = fmt;
+    impl_->dequant = fmt->dequant;
     impl_->rb = fmt->row_bytes;
     // PleReader's row_bytes has been a runtime parameter since the FP8 table (160 B rows) needed it; Q5_0's
     // 110 B rows go through the exact same generic path (ple_reader_test --selftest covers both 90 and 110 B
@@ -541,6 +547,32 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         close();
         return false;
     }
+    // The original Q8_0 GGUF is still the source of truth for shape and offset.
+    // CP2 is a separate, lossy, explicit Direct-only format, never a GGUF type.
+    const char* cp2 = std::getenv("STRATA_PLE_CP2_PATH");
+    const bool use_cp2 = cp2 && *cp2;
+    if (use_cp2) {
+#ifdef __linux__
+        constexpr uint64_t cp2_rb = strata::ngram::ple_cp2_row_bytes(PLE_HEAD_DIM);
+        static_assert(cp2_rb <= PLE_ROW_BYTES_MAX);
+        uint64_t available = 0, total = 0;
+        if (io.mode != PleIo::Direct || fmt->id != PleFormat::Q8_0) {
+            err = "STRATA_PLE_CP2_PATH requires a Q8_0 table and --ple-io direct (not mmap/ram)";
+        } else if (!strata::platform::linux_mem_tune::read_meminfo(available, total)) {
+            err = "CP2: cannot determine available host RAM budget";
+        } else {
+            const uint64_t limit = std::min(available, io.cp2_available_bytes);
+            const uint64_t bytes = impl_->n_rows * cp2_rb;   // Q8_0 byte count validated above
+            const uint64_t headroom = std::min<uint64_t>(2ull << 30, bytes);
+            if (bytes > limit || limit - bytes < headroom)
+                err = "CP2 table plus headroom exceeds the available host RAM budget";
+            else err.clear();
+        }
+#else
+        err = "native STRATA_PLE_CP2_PATH requires Linux";
+#endif
+        if (!err.empty()) { close(); return false; }
+    }
     impl_->data = impl_->file->tensor_data(*t);        // only a table that fits the file is mapped
     if (io.mode == PleIo::Direct) {
         // The parse above is the validated source of the offset; the mapping itself is not kept, so no page of
@@ -553,9 +585,15 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->file = nullptr;
         impl_->data = nullptr;
         if (!impl_->reader.open(gguf_path, table_offset, n_rows, io.max_inflight, io.cache_rows, err, io.io_thread,
-                                impl_->rb)) {
+                                impl_->rb, use_cp2 ? PLE_HEAD_DIM : 0)) {
             close();
             return false;
+        }
+        if (use_cp2) {
+            impl_->rb = impl_->reader.row_bytes();
+            impl_->dequant = Impl::decode_cp2;
+            impl_->path = cp2;
+            impl_->table_offset = sizeof(strata::ngram::PleCp2FileHeader);
         }
         impl_->reader.set_keepalive(io.keepalive_ms, io.keepalive_window_s);
         impl_->n_rows = n_rows;
@@ -709,6 +747,7 @@ void PleTable::close() {
     impl_->n_rows = 0;
     impl_->rb = PLE_ROW_BYTES;
     impl_->fmt = &ple_format_info(PleFormat::IQ4_NL);
+    impl_->dequant = impl_->fmt->dequant;
     impl_->scale = 1.0f;
     impl_->bytes_read = 0;
 }
@@ -731,7 +770,7 @@ bool PleTable::unlock() {
     impl_->locked_linux_tune = false;
     return true;
 }
-const char* PleTable::format() const { return impl_->fmt->name; }
+const char* PleTable::format() const { return impl_->dequant == Impl::decode_cp2 ? "CP2" : impl_->fmt->name; }
 PleIo PleTable::mode() const { return impl_->mode; }
 uint64_t PleTable::rows() const { return impl_->n_rows; }
 uint64_t PleTable::table_bytes() const { return impl_->n_rows * (uint64_t) impl_->rb; }

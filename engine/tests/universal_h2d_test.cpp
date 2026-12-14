@@ -19,6 +19,7 @@ namespace {
 using strata::core::BlobPart;
 using cudaError_t = int;
 constexpr int cudaSuccess = 0, cudaHostAllocDefault = 0, cudaStreamNonBlocking = 1;
+constexpr int cudaErrorMemoryAllocation = 2;
 constexpr int cudaEventDisableTiming = 2, cudaMemcpyHostToDevice = 3;
 struct Stream { int owner; };
 struct Event { int seq = -1; };
@@ -33,6 +34,8 @@ bool fail_publish = false, shutdown_runtime = false;
 int reverse_waits = 0;
 bool fail_record = false, fail_sync = false, fail_wait = false, fail_tail = false;
 size_t pinned = 0;
+size_t fail_alloc_above = (std::numeric_limits<size_t>::max)();
+int allocation_failures = 0;
 struct OnDevice {
     int prev = current;
     explicit OnDevice(int d) { if (d >= 0) current = d; }
@@ -46,6 +49,7 @@ int cudaEventCreateWithFlags(Event** e, int) { *e = new Event; return 0; }
 int cudaEventDestroy(Event* e) { delete e; return 0; }
 int cudaHostAlloc(void** p, size_t n, int) {
     CHECK(!pinned && n <= (52u << 20));
+    if (n > fail_alloc_above) { ++allocation_failures; return cudaErrorMemoryAllocation; }
     pinned = n;
     ++allocations;
     // Deliberately return a misaligned address.
@@ -120,6 +124,7 @@ int hipPointerGetAttributes(hipPointerAttribute_t* a, const void* p) {
     return hipSuccess;
 }
 int hipGetLastError() { return 0; }
+int cudaGetLastError() { return hipGetLastError(); }
 #include "../src/core/universal_h2d.inl"
 
 void exercise() {
@@ -246,11 +251,45 @@ void pinned_cases() {
     }
 #endif
 }
+void growth_cases() {
+    auto variable_sizes = [](H2DStagingGrowth grow) {
+        UniversalDoubleBufH2D ring;
+        bool staged = false;
+        std::string err;
+        std::vector<uint8_t> src(2048), dst(2048);
+        const int before = allocations;
+        for (size_t n = 1024; n <= src.size(); n += 64) {
+            std::fill(src.begin(), src.end(), uint8_t(n / 64));
+            const BlobPart part{src.data(), n, 0};
+            CHECK(ring.try_submit(dst.data(), &part, 1, n, n, staged, err, true, grow) && staged);
+            CHECK(ring.sync_and_handoff(err));
+            CHECK(std::equal(src.begin(), src.begin() + n, dst.begin()));
+        }
+        return allocations - before;
+    };
+    CHECK(variable_sizes(H2DStagingGrowth::Exact) == 17);
+    CHECK(variable_sizes(H2DStagingGrowth::Geometric) == 3);
+    {
+        UniversalDoubleBufH2D ring;
+        std::string err;
+        CHECK(ring.ensure_capacity(1024, current, err, H2DStagingGrowth::Geometric));
+        // Speculative growth would pin 3072+63 bytes. Exact size fits.
+        fail_alloc_above = 2 * 1088 + 63;
+        const int before = allocation_failures;
+        CHECK(ring.ensure_capacity(1088, current, err, H2DStagingGrowth::Geometric));
+        CHECK(ring.reserved == 1088 && allocation_failures == before + 1);
+        fail_alloc_above = (std::numeric_limits<size_t>::max)();
+        CHECK(ring.ensure_capacity(kMallCapHalfBufferBytes + 1, current, err, H2DStagingGrowth::Geometric));
+        CHECK(pinned <= kMallCapTotalStagingBytes && ring.reserved == kMallCapHalfBufferBytes);
+    }
+    CHECK(!pinned && dma.empty());
+}
 } // namespace
 int main() {
     exercise();
     CHECK(current == 1 && !pinned && dma.empty());
     pinned_cases();
     CHECK(current == 1 && !pinned && dma.empty());
+    growth_cases();
     std::puts("universal H2D: mixed parts, reuse, split devices, failures and 52 MiB cap passed");
 }

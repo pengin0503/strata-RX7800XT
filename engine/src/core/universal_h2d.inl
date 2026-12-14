@@ -14,6 +14,13 @@ inline bool universal_async_prefetch_enabled() {
             std::strcmp(v, "ON") == 0);
 }
 
+enum class H2DStagingGrowth { Environment, Exact, Geometric };
+
+inline bool universal_h2d_growth_enabled() {
+    const char* v = std::getenv("STRATA_UNIVERSAL_H2D_GROWTH");
+    return v && std::strcmp(v, "1") == 0;
+}
+
 inline size_t align_up_zen5_cl(size_t bytes) {
     if (bytes == 0) return kZen5CacheLineBytes;
     const size_t rem = bytes % kZen5CacheLineBytes;
@@ -110,12 +117,13 @@ struct UniversalDoubleBufH2D {
         return false;
     }
 
-    bool ensure_capacity(size_t want_bytes, int device, std::string& err) {
+    bool ensure_capacity(size_t want_bytes, int device, std::string& err,
+                         H2DStagingGrowth growth = H2DStagingGrowth::Environment) {
         if (poisoned_.load(std::memory_order_acquire)) {
             err = "UniversalDoubleBufH2D: ring is poisoned after an unfenced pinned DMA failure";
             return false;
         }
-        const size_t target = want_bytes ? align_up_zen5_cl(std::min(want_bytes, kMallCapHalfBufferBytes)) : 0;
+        const size_t exact = want_bytes ? align_up_zen5_cl(std::min(want_bytes, kMallCapHalfBufferBytes)) : 0;
         if (must_drain && !drain(err)) return false;
         if (!copy_stream) {
             auto e = cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking);
@@ -128,7 +136,16 @@ struct UniversalDoubleBufH2D {
             }
             owner = device;
         }
-        if (reserved >= target) return true;
+        if (reserved >= exact) return true;
+        // Amortize reallocations for varying blob sizes. Read the flag only
+        // when growth is needed; keep exact allocation as the default.
+        const bool geometric = growth == H2DStagingGrowth::Geometric ||
+            (growth == H2DStagingGrowth::Environment && universal_h2d_growth_enabled());
+        size_t target = exact;
+        if (geometric && reserved != 0) {
+            target = std::max(exact, align_up_zen5_cl(std::min(
+                reserved + reserved / 2, kMallCapHalfBufferBytes)));
+        }
         if (!drain(err)) return false;
         if (raw) {
             const auto e = cudaFreeHost(raw);
@@ -139,9 +156,18 @@ struct UniversalDoubleBufH2D {
         // A single allocation including alignment slack. Even if the base is misaligned at
         // the limit, reduce stride by one line rather than exceeding the global 52 MiB budget.
         constexpr size_t mask = kZen5CacheLineBytes - 1;
-        const size_t bytes = std::min(2 * target + mask, kMallCapTotalStagingBytes);
+        size_t bytes = std::min(2 * target + mask, kMallCapTotalStagingBytes);
         void* allocation = nullptr;
-        const auto e = cudaHostAlloc(&allocation, bytes, cudaHostAllocDefault);
+        auto e = cudaHostAlloc(&allocation, bytes, cudaHostAllocDefault);
+        if (e == cudaErrorMemoryAllocation && target != exact) {
+            // Extra pinned RAM is optional. Retry the required size only on
+            // OOM, without leaving the recoverable allocation error latched.
+            (void) cudaGetLastError();
+            target = exact;
+            bytes = std::min(2 * target + mask, kMallCapTotalStagingBytes);
+            allocation = nullptr;
+            e = cudaHostAlloc(&allocation, bytes, cudaHostAllocDefault);
+        }
         if (e != cudaSuccess) return fail("pinned alloc", e, err);
         raw = static_cast<uint8_t*>(allocation);
         const size_t skip = (kZen5CacheLineBytes - (reinterpret_cast<uintptr_t>(raw) & mask)) & mask;
@@ -154,7 +180,8 @@ struct UniversalDoubleBufH2D {
     // Inputs already range-checked by ExpertCache. One process-wide ring, not one
     // per device: use the existing legacy-stream path on other split participants.
     bool try_submit(uint8_t* dst, const BlobPart* parts, int count, size_t end, size_t cap,
-                    bool& staged, std::string& err, bool enabled = universal_async_prefetch_enabled()) {
+                    bool& staged, std::string& err, bool enabled = universal_async_prefetch_enabled(),
+                    H2DStagingGrowth growth = H2DStagingGrowth::Environment) {
         staged = false;
         if (poisoned_.load(std::memory_order_acquire)) {
             err = "UniversalDoubleBufH2D: ring is poisoned after an unfenced pinned DMA failure";
@@ -183,7 +210,7 @@ struct UniversalDoubleBufH2D {
             direct = direct && is_pinned_host_ptr(parts[i].p);
         }
         direct = direct && largest > 0;
-        if (!ensure_capacity(direct ? 0 : largest, device, err)) return false;
+        if (!ensure_capacity(direct ? 0 : largest, device, err, growth)) return false;
         if (!active || legacy_published) {
             // Respect earlier legacy-stream writes (e.g. loan boundary scrub) before the batch.
             e = cudaEventRecord(handoff_ev, (cudaStream_t) 0);

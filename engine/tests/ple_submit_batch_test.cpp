@@ -15,7 +15,7 @@ constexpr unsigned kDepth = 256, kRow = 136, kOffset = 192;
 constexpr unsigned kCount = kDepth * 16 + 13;  // final submit is short, not padded
 enum class Mode { Normal, Delayed, ReadFailure, SubmitFailure };
 Mode mode;
-unsigned calls, accepted, peak;
+unsigned calls, accepted, peak, max_batch;
 std::atomic<uint64_t> clock_us{1};
 uint8_t pattern(uint64_t address) { return static_cast<uint8_t>((address / 4096 + address) % 251); }
 }
@@ -34,6 +34,7 @@ uint64_t DirectFile::size() const { return 64000000000ull; }
 uint32_t DirectFile::sector_alignment() const { return 4096; }
 int DirectFile::submit_batch(const ReadReq* req, int count, std::string& err) {
     ++calls;
+    max_batch = std::max(max_batch, static_cast<unsigned>(count));
     if (mode == Mode::SubmitFailure && accepted == kDepth) {
         err = "mock partial batch";
         count /= 2;
@@ -74,33 +75,43 @@ int main() {
     unsetenv("STRATA_STRICT_ZERO_SSD");
     std::vector<uint32_t> rows(kCount);
     for (unsigned i = 0; i < kCount; ++i) rows[i] = (kCount - i) * 113;  // disjoint pages, some straddling
-    for (bool worker : {false, true}) {
-        for (auto m : {Mode::Normal, Mode::Delayed, Mode::ReadFailure, Mode::SubmitFailure}) {
-            mode = m;
-            calls = accepted = peak = 0;
-            std::string err;
-            strata::ngram::PleReader reader;
-            CHECK(reader.open("mock", kOffset, 160001536, kDepth, 0, err, worker, kRow));
-            if (m == Mode::Delayed) reader.set_injected_delay_us(100);
-            std::vector<uint8_t> out(kCount * kRow);
-            auto ticket = reader.issue(rows.data(), rows.size(), out.data());
-            bool ok = reader.collect(ticket, err);
-            auto stats = reader.snapshot();
-            reader.close();
-            std::printf("worker=%d mode=%d reads=%u submit_batch=%u peak=%u\n",
-                        worker, static_cast<int>(m), accepted, calls, peak);
-            CHECK(peak <= kDepth && stats.reads == accepted);
-            if (m == Mode::ReadFailure || m == Mode::SubmitFailure) {
-                CHECK(!ok && !err.empty());
-                CHECK(accepted == (m == Mode::ReadFailure ? kDepth : kDepth + 16));
-                continue;
+    for (bool wide : {false, true}) {
+        if (wide) setenv("STRATA_PLE_WIDE_SUBMIT", "1", 1);
+        else unsetenv("STRATA_PLE_WIDE_SUBMIT");
+        for (bool worker : {false, true}) {
+            for (auto m : {Mode::Normal, Mode::Delayed, Mode::ReadFailure, Mode::SubmitFailure}) {
+                mode = m;
+                calls = accepted = peak = max_batch = 0;
+                std::string err;
+                strata::ngram::PleReader reader;
+                CHECK(reader.open("mock", kOffset, 160001536, kDepth, 0, err, worker, kRow));
+                if (m == Mode::Delayed) reader.set_injected_delay_us(100);
+                std::vector<uint8_t> out(kCount * kRow);
+                auto ticket = reader.issue(rows.data(), rows.size(), out.data());
+                bool ok = reader.collect(ticket, err);
+                auto stats = reader.snapshot();
+                reader.close();
+                std::printf("wide=%d worker=%d mode=%d reads=%u submit_batch=%u peak=%u max_batch=%u\n",
+                            wide, worker, static_cast<int>(m), accepted, calls, peak, max_batch);
+                CHECK(peak <= kDepth && stats.reads == accepted);
+                CHECK(max_batch == (wide ? 128u : 32u));
+                if (m == Mode::ReadFailure || m == Mode::SubmitFailure) {
+                    CHECK(!ok && !err.empty());
+                    // Normal reaping returns at most 64 slots; a partial wide
+                    // refill therefore accepts 32 of those, versus 16 of 32.
+                    CHECK(accepted == (m == Mode::ReadFailure ? kDepth : kDepth + (wide ? 32 : 16)));
+                    continue;
+                }
+                CHECK(ok && accepted == kCount && stats.requests == kCount);
+                for (unsigned i = 0; i < kCount; ++i)
+                    for (unsigned j = 0; j < kRow; ++j)
+                        CHECK(out[i * kRow + j] == pattern(kOffset + rows[i] * kRow + j));
+                if (!wide) CHECK(calls == (kCount + 31) / 32);
+                else if (m == Mode::Normal) CHECK(calls == 63);
+                else CHECK(calls <= 63 && calls >= (kCount + 127) / 128);
+                CHECK(stats.late_injected == (m == Mode::Delayed ? kCount : 0));
             }
-            CHECK(ok && accepted == kCount && stats.requests == kCount);
-            for (unsigned i = 0; i < kCount; ++i)
-                for (unsigned j = 0; j < kRow; ++j)
-                    CHECK(out[i * kRow + j] == pattern(kOffset + rows[i] * kRow + j));
-            CHECK(calls == (kCount + 31) / 32);
-            CHECK(stats.late_injected == (m == Mode::Delayed ? kCount : 0));
         }
     }
+    unsetenv("STRATA_PLE_WIDE_SUBMIT");
 }

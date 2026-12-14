@@ -555,6 +555,7 @@ struct PleReader::Impl {
     double last_read_us = 0;              // the last read that went out, rows or keep-alive
     uint64_t rng = 0x9E3779B97F4A7C15ull;
 
+    unsigned submit_batch_limit = 32; // direct I/O, fixed at open; 128 is opt-in on Linux
     bool pair_pages = false;  // direct reads only; existing slab already holds two pages per slot
     bool threaded = false;
     bool stop = false;
@@ -597,7 +598,7 @@ struct PleReader::Impl {
     }
 
     bool pump() {
-        constexpr int kMaxBatch = 32;
+        constexpr int kMaxBatch = 128;
         while (queue_head < queue.size() && !free_slots.empty()) {
             if (queue[queue_head].keepalive) {
                 const uint32_t s = free_slots.back();
@@ -619,7 +620,7 @@ struct PleReader::Impl {
             strata::platform::ReadReq batch[kMaxBatch];
             uint32_t slots[kMaxBatch];
             const size_t avail = std::min<size_t>(
-                std::min<size_t>((size_t) kMaxBatch, queue.size() - queue_head), free_slots.size());
+                std::min<size_t>((size_t) submit_batch_limit, queue.size() - queue_head), free_slots.size());
             int n = 0;
             while (n < (int) avail && !queue[queue_head + (size_t) n].keepalive) {
                 const uint32_t s = free_slots.back();
@@ -1108,6 +1109,9 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
 
 #if defined(__linux__)
     impl_->pair_pages = env_flag_eq1("STRATA_PLE_PAIR_PAGES");
+    // DirectFile native AIO accepts up to 128 requests in one syscall.
+    // Keep the 32-request baseline until target NVMe latency is measured.
+    impl_->submit_batch_limit = env_flag_eq1("STRATA_PLE_WIDE_SUBMIT") ? 128u : 32u;
 #endif
     if (!impl_->file.open(path, err)) return false;
     const uint64_t fsz = impl_->file.size();

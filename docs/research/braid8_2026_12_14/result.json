@@ -1,0 +1,311 @@
+{
+  "source": "c686991c784846ce76b399b7e17a4d41d4b72a35",
+  "grid_sha256": "46e35f5a997efdee6c99ce57854c8a0d4f0ff8ca57e5e8a60c0793ea580acf5d",
+  "seed": 110103,
+  "device": "CPU reference, NOT GPU time",
+  "witness": {
+    "one_mask": 9,
+    "independent_per_read": 8
+  },
+  "fields": [
+    "sum_peak32",
+    "distinct_words",
+    "sum_peak16",
+    "sum_peak8",
+    "peak32_no_broadcast",
+    "wins32"
+  ],
+  "cases": {
+    "uniform": {
+      "waves": 128,
+      "Z_ineligible_waves": 0,
+      "S_regress16": 11,
+      "S_regress8": 22,
+      "totals": {
+        "base": [
+          3221,
+          30893,
+          4574,
+          6495,
+          3598,
+          0
+        ],
+        "global_rho": [
+          3243,
+          30893,
+          4598,
+          6454,
+          3636,
+          53
+        ],
+        "fixed_odd": [
+          3440,
+          31872,
+          4791,
+          6737,
+          3645,
+          22
+        ],
+        "Z": [
+          2974,
+          31263,
+          4470,
+          6362,
+          3355,
+          95
+        ],
+        "S": [
+          2541,
+          31440,
+          4241,
+          6144,
+          2988,
+          128
+        ],
+        "G": [
+          2834,
+          30893,
+          4357,
+          6216,
+          3331,
+          87
+        ]
+      },
+      "G_proxy_drop_pct": 12.015,
+      "S_proxy_drop_pct": 21.111
+    },
+    "hot": {
+      "waves": 128,
+      "Z_ineligible_waves": 0,
+      "S_regress16": 19,
+      "S_regress8": 24,
+      "totals": {
+        "base": [
+          1966,
+          14088,
+          3067,
+          4864,
+          6338,
+          0
+        ],
+        "global_rho": [
+          1954,
+          14088,
+          3071,
+          4860,
+          6328,
+          50
+        ],
+        "fixed_odd": [
+          2736,
+          19627,
+          4517,
+          7473,
+          6403,
+          0
+        ],
+        "Z": [
+          1876,
+          14088,
+          2979,
+          4806,
+          6306,
+          50
+        ],
+        "S": [
+          1860,
+          14159,
+          3004,
+          4832,
+          6302,
+          61
+        ],
+        "G": [
+          1912,
+          14088,
+          2999,
+          4794,
+          6304,
+          28
+        ]
+      },
+      "G_proxy_drop_pct": 2.747,
+      "S_proxy_drop_pct": 5.392
+    },
+    "hot_bank": {
+      "waves": 1,
+      "Z_ineligible_waves": 0,
+      "S_regress16": 0,
+      "S_regress8": 0,
+      "totals": {
+        "base": [
+          64,
+          64,
+          128,
+          256,
+          256,
+          0
+        ],
+        "global_rho": [
+          8,
+          64,
+          16,
+          32,
+          32,
+          1
+        ],
+        "fixed_odd": [
+          32,
+          64,
+          64,
+          128,
+          128,
+          1
+        ],
+        "Z": [
+          8,
+          64,
+          16,
+          32,
+          32,
+          1
+        ],
+        "S": [
+          8,
+          64,
+          16,
+          32,
+          32,
+          1
+        ],
+        "G": [
+          8,
+          64,
+          16,
+          32,
+          32,
+          1
+        ]
+      },
+      "G_proxy_drop_pct": 87.5,
+      "S_proxy_drop_pct": 87.5
+    },
+    "broadcast": {
+      "waves": 1,
+      "Z_ineligible_waves": 0,
+      "S_regress16": 0,
+      "S_regress8": 0,
+      "totals": {
+        "base": [
+          8,
+          8,
+          16,
+          32,
+          256,
+          0
+        ],
+        "global_rho": [
+          8,
+          8,
+          16,
+          32,
+          256,
+          0
+        ],
+        "fixed_odd": [
+          8,
+          16,
+          16,
+          32,
+          128,
+          0
+        ],
+        "Z": [
+          8,
+          8,
+          16,
+          32,
+          256,
+          0
+        ],
+        "S": [
+          8,
+          8,
+          16,
+          32,
+          256,
+          0
+        ],
+        "G": [
+          8,
+          8,
+          16,
+          32,
+          256,
+          0
+        ]
+      },
+      "G_proxy_drop_pct": 0.0,
+      "S_proxy_drop_pct": 0.0
+    },
+    "striped": {
+      "waves": 1,
+      "Z_ineligible_waves": 0,
+      "S_regress16": 0,
+      "S_regress8": 0,
+      "totals": {
+        "base": [
+          8,
+          256,
+          16,
+          32,
+          8,
+          0
+        ],
+        "global_rho": [
+          8,
+          256,
+          16,
+          32,
+          8,
+          0
+        ],
+        "fixed_odd": [
+          16,
+          256,
+          32,
+          64,
+          16,
+          0
+        ],
+        "Z": [
+          8,
+          256,
+          16,
+          32,
+          8,
+          0
+        ],
+        "S": [
+          8,
+          256,
+          16,
+          32,
+          8,
+          0
+        ],
+        "G": [
+          8,
+          256,
+          16,
+          32,
+          8,
+          0
+        ]
+      },
+      "G_proxy_drop_pct": 0.0,
+      "S_proxy_drop_pct": 0.0
+    }
+  },
+  "lane_decode_and_int_checks": 33152
+}

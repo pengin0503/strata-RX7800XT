@@ -85,6 +85,24 @@ class TestCMakeHardwareFreeTests(unittest.TestCase):
             for row in test_rows:
                 self.assertRegex(row["command"], r"-DNDEBUG\b.* -UNDEBUG\b")
 
+    @unittest.skipUnless(
+        sys.platform.startswith("linux") and all(shutil.which(x) for x in ("cmake", "g++", "make")),
+        "Linux GNU Make/CMake toolchain required",
+    )
+    def test_release_lora_test_targets_do_not_omit_fixture_setup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run([
+                "cmake", "-S", str(self.repo_root / "engine"), "-B", tmp, "-G", "Unix Makefiles",
+                "-DCMAKE_CXX_COMPILER=g++", "-DSTRATA_BUILD_TESTS=ON", "-DSTRATA_BUILD_INKLING=OFF",
+                "-DSTRATA_NATIVE_EXPERTS=OFF", "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+            ], capture_output=True, text=True, check=True)
+            rows = json.loads((pathlib.Path(tmp) / "compile_commands.json").read_text(encoding="utf-8"))
+            tests = {"test_mix_multi_lora.cpp", "test_mix_lora_edge_cases.cpp", "test_mix_lora_q8_inspect.cpp"}
+            test_rows = [row for row in rows if pathlib.Path(row["file"]).name in tests]
+            self.assertEqual(len(test_rows), 3)
+            for row in test_rows:
+                self.assertRegex(row["command"], r"-DNDEBUG\b.* -UNDEBUG\b")
+
     def test_cmake_configure_if_available(self) -> None:
         cmake_bin = shutil.which("cmake")
         if cmake_bin is None:

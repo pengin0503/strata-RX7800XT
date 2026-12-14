@@ -10,15 +10,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
   enable_testing()
   find_package(Threads REQUIRED)
 
-  # These fixtures use runtime assert() as their oracle. Keep it active in
-  # Release/RelWithDebInfo as well as Debug, without changing engine targets.
-  function(_strata_hardware_free_enable_assertions target)
-    if(MSVC)
-      target_compile_options(${target} PRIVATE /UNDEBUG)
-    else()
-      target_compile_options(${target} PRIVATE -UNDEBUG)
-    endif()
-  endfunction()
+  include("${CMAKE_CURRENT_LIST_DIR}/EnableTestAssertions.cmake")
 
   get_filename_component(_strata_hf_repo_root "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
   set(_strata_hf_tests_dir "${_strata_hf_repo_root}/tests")

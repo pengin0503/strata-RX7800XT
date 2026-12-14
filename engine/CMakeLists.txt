@@ -1155,6 +1155,7 @@ if(STRATA_BUILD_TESTS)
     endif()
   endforeach()
   # CPU-only C++17 strata-mix multi-LoRA unit tests (repo-root tests/)
+  include(cmake/EnableTestAssertions.cmake)
   foreach(_strata_mix_lora_test IN ITEMS
     test_mix_multi_lora
     test_mix_lora_edge_cases
@@ -1162,6 +1163,7 @@ if(STRATA_BUILD_TESTS)
   )
     if(EXISTS "${CMAKE_SOURCE_DIR}/../tests/${_strata_mix_lora_test}.cpp" AND NOT TARGET ${_strata_mix_lora_test})
       add_executable(${_strata_mix_lora_test} "${CMAKE_SOURCE_DIR}/../tests/${_strata_mix_lora_test}.cpp")
+      _strata_hardware_free_enable_assertions(${_strata_mix_lora_test})
       target_include_directories(${_strata_mix_lora_test} PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src/mix"
         "${CMAKE_CURRENT_SOURCE_DIR}/include"

@@ -142,6 +142,28 @@ void prelaunch() {
     }
 }
 
+void deferred_ple_order() {
+    for (int mask = 0; mask < 32; ++mask) {
+        const bool enabled = mask & 1, ready = mask & 2, direct = mask & 4;
+        const bool owns = mask & 8, bypass = mask & 16;
+        VerifyDeferredPle p(enabled, ready, direct, owns, bypass);
+        check(p.pending() == (enabled && ready && direct && owns && !bypass), "defer only safe Direct stages");
+    }
+    std::vector<int> trace{1, 2}; // prefetch, then successful graph launch
+    VerifyDeferredPle p(true, true, true, true, false);
+    auto gather = [&] { trace.push_back(3); return true; };
+    auto fence = [&] { trace.push_back(4); };
+    auto abort = [&] { trace.push_back(9); };
+    check(p.complete(gather, fence, abort), "deferred gather complete");
+    trace.push_back(5); // existing doorbell publication
+    check(trace == std::vector<int>{1, 2, 3, 4, 5}, "launch overlaps gather before doorbell");
+    check(!p.pending() && p.complete(gather, fence, abort) && trace.size() == 5, "no repeated gather");
+    VerifyDeferredPle failed(true, true, true, true, false);
+    trace.clear();
+    check(!failed.complete([&] { trace.push_back(3); return false; }, fence, abort), "propagate gather error");
+    check(trace == std::vector<int>{3, 9}, "release live graph without publishing successful data");
+}
+
 void replay() {
     using namespace strata::loop::alesha_v3;
     for (int pass = 1; pass <= 3; ++pass) {
@@ -193,6 +215,7 @@ int main() {
     launch_guard();
     launch_worker_reuse();
     prelaunch();
+    deferred_ple_order();
     replay();
     std::puts("PASS: graph cleanup, streamed windows, PLE readiness, head replay and guard");
 }

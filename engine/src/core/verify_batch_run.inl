@@ -1,6 +1,6 @@
 // Split from verify.cpp: batch staging/execution, slot sampling, NaN guard, and logits helpers.
 bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
-                           std::string& err, bool immediate_commit) {
+                           std::string& err, bool immediate_commit, uint32_t* deferred_ple_rows) {
     using namespace strata::kernels;
     // the row layout: a slot may own a contiguous group of rows (--batch-mtp), also across the stages of a layer split,
     // whose hand-off buffers hold kVerifyNarrowT rows, or set_handoff_rows' (a stage that hands rows on or takes them); a
@@ -49,7 +49,8 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     }
     if (ss_->ple.ready() && ple_stage()) {
         const bool batch_prefetch = env_on("STRATA_PLE_BATCH_PREFETCH");
-        uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)
+        uint32_t local_ple_rows[kVerifyMaxT * PLE_N_HEADS];
+        uint32_t* ple_rows = deferred_ple_rows ? deferred_ple_rows : local_ple_rows;
         for (int t = 0; t < S; ++t) {
             const SessionState& sx = *slots_[(size_t) rows[t]];
             int32_t prev[2] = {sx.ple_prev[0], sx.ple_prev[1]};
@@ -61,7 +62,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             if (!batch_prefetch) ss_->ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
         }
         if (batch_prefetch) ss_->ple.table->prefetch_batch(ple_rows, (size_t) S);
-        if (!ss_->ple.table->gather_batch(ple_rows, (size_t) S, h_ple_, err)) return false;
+        if (!deferred_ple_rows && !ss_->ple.table->gather_batch(ple_rows, (size_t) S, h_ple_, err)) return false;
     }
     // Only batch_launch queues an immediate commit graph. Deferred windows
     // have separate storage, and run_slot_rows stages the accepted prefix
@@ -106,7 +107,13 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     if (out == nullptr || g_ == nullptr || ss_ == nullptr) { err = "verify batch: null output or uninitialized state"; return false; }
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
-    if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
+    const bool ready_ple = ss_->ple.ready() && ple_stage();
+    const bool direct_ple = ready_ple && ss_->ple.table->mode() == PleIo::Direct;
+    VerifyDeferredPle deferred(env_on("STRATA_PLE_BATCH_OVERLAP"), ready_ple, direct_ple,
+                               lb_ == 0 && le_ > 1, device_plan_);
+    uint32_t deferred_rows[kVerifyMaxT * PLE_N_HEADS];
+    if (!stage_batch(rows, S, 0, tokens, pos, err, false,
+                     deferred.pending() ? deferred_rows : nullptr)) return false;
     const auto exec_it = exec_bm_.find(bkey(rows, S, 0));
     if (exec_it == exec_bm_.end() || exec_it->second == nullptr) {
         err = "verify batch: missing captured execution graph";
@@ -116,6 +123,19 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     begin_head_replay(exec_it->second);
     const cudaError_t le = cudaGraphLaunch(exec_it->second, cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
+    auto finish_ple = [&] {
+        return deferred.complete([&] {
+            const auto tp = Clock::now();
+            const bool ok = ss_->ple.table->gather_batch(deferred_rows, (size_t) S, h_ple_, err);
+            ms_host += ms_since(tp);
+            return ok;
+        }, [] {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            strata_store_fence();
+        }, [&] {
+            err += released_note(release_gpu_waits(5000));
+        });
+    };
     (void) cudaStreamQuery(cs_);
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
@@ -130,6 +150,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     // graph waits on host doorbells the skipped service never raises (GPU at 100%, host in the sync below).
     if (ar_on()) {
         if (ss_->ple.ready() && ple_stage()) {
+            if (!finish_ple()) return false;
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
             verify_write_doorbell(flag, 1);
@@ -197,9 +218,14 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
             *(volatile uint32_t*) h_flagA_ = want;
             raise_flag_b_ordered(want);   // behind any copy still queued from an earlier layer
         }
+        // Layer 0's GPU experts can now run; layer 1 still waits for
+        // the existing flag. Charge the storage wait to host, not pool.
+        const bool gather_pending = k == 0 && deferred.pending();
+        const double pool_ms = gather_pending ? ms_since(b) : 0.0;
+        if (gather_pending && !finish_ple()) return false;
         verify_write_doorbell(flag, want);
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
-        ms_pool += ms_since(b);
+        ms_pool += gather_pending ? pool_ms : ms_since(b);
     }
     const cudaError_t se = cudaStreamSynchronize(cs_);
     if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }

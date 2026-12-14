@@ -1,0 +1,165 @@
+{
+  "llvm_probe": {
+    "baseline": {
+      "down_T1_R2": {
+        "bf16": {
+          "dual": 27,
+          "fma": 64,
+          "input_ir_sha256": "447697d0c1106d2860d5e0b2f180cc62af555eb3ea7a99311326d231f359649c",
+          "lds_load128": 8,
+          "mix": 0,
+          "private_bytes": 0,
+          "valu_lines": 113,
+          "vgpr": 45,
+          "waits": 14,
+          "weight_load128": 8
+        },
+        "mix": {
+          "dual": 0,
+          "fma": 64,
+          "input_ir_sha256": "366876b29bed1754e0f360202f4cf9130ad845deec02550264d41dfa8dd5fe23",
+          "lds_load128": 8,
+          "mix": 64,
+          "private_bytes": 0,
+          "valu_lines": 76,
+          "vgpr": 43,
+          "waits": 13,
+          "weight_load128": 8
+        }
+      },
+      "down_T2_R2": {
+        "bf16": {
+          "dual": 38,
+          "fma": 128,
+          "input_ir_sha256": "15492bc0bfaed500b8149a391fa2e8a68283dcf883e42e04673874ebbfb40511",
+          "lds_load128": 16,
+          "mix": 0,
+          "private_bytes": 0,
+          "valu_lines": 168,
+          "vgpr": 100,
+          "waits": 16,
+          "weight_load128": 8
+        },
+        "mix": {
+          "dual": 0,
+          "fma": 128,
+          "input_ir_sha256": "ebf966e4548b4534e43b9594dd8d3dc316226e09a2e9395d27620de815ac5c7e",
+          "lds_load128": 16,
+          "mix": 128,
+          "private_bytes": 0,
+          "valu_lines": 142,
+          "vgpr": 52,
+          "waits": 19,
+          "weight_load128": 8
+        }
+      },
+      "down_T3_R2": {
+        "bf16": {
+          "dual": 75,
+          "fma": 192,
+          "input_ir_sha256": "9e0dda11e435f8c6624faf5830a95e4912fd22a68f8d799a7f587aae1dc79f13",
+          "lds_load128": 24,
+          "mix": 0,
+          "private_bytes": 0,
+          "valu_lines": 197,
+          "vgpr": 101,
+          "waits": 19,
+          "weight_load128": 8
+        },
+        "mix": {
+          "dual": 0,
+          "fma": 192,
+          "input_ir_sha256": "9b87cc13bcd2a1cbd8b65149502e6f9e40d12108f9295094b3607179e71c2219",
+          "lds_load128": 24,
+          "mix": 192,
+          "private_bytes": 0,
+          "valu_lines": 208,
+          "vgpr": 87,
+          "waits": 21,
+          "weight_load128": 8
+        }
+      },
+      "up_T3_R1": {
+        "bf16": {
+          "dual": 51,
+          "fma": 192,
+          "input_ir_sha256": "fdaedb6be74a61960ec09d659a73db7e6da27ca997140eac8a09fc3adb88f3ef",
+          "lds_load128": 48,
+          "mix": 0,
+          "private_bytes": 0,
+          "valu_lines": 214,
+          "vgpr": 64,
+          "waits": 37,
+          "weight_load128": 8
+        },
+        "mix": {
+          "dual": 0,
+          "fma": 192,
+          "input_ir_sha256": "d1ef816b2068bfa2051b4b1d5af3a9de1d9244db3e9d873a57ba1be14128689f",
+          "lds_load128": 48,
+          "mix": 192,
+          "private_bytes": 0,
+          "valu_lines": 201,
+          "vgpr": 59,
+          "waits": 46,
+          "weight_load128": 8
+        }
+      },
+      "up_T3_R2": {
+        "bf16": {
+          "dual": 89,
+          "fma": 384,
+          "input_ir_sha256": "a32a387ee8c3dd18a195829df31a3f60cba5ee5a3101ddd676c70b0b4cc72bec",
+          "lds_load128": 48,
+          "mix": 0,
+          "private_bytes": 0,
+          "valu_lines": 443,
+          "vgpr": 104,
+          "waits": 44,
+          "weight_load128": 16
+        },
+        "mix": {
+          "dual": 0,
+          "fma": 384,
+          "input_ir_sha256": "e318093591af16808f736992be1c06dce80c5bebbd5f97826064dcef380b60a7",
+          "lds_load128": 48,
+          "mix": 384,
+          "private_bytes": 0,
+          "valu_lines": 404,
+          "vgpr": 92,
+          "waits": 43,
+          "weight_load128": 16
+        }
+      }
+    },
+    "encoded": {
+      "32": {
+        "bytes_before_end": 1024,
+        "text_sha256": "ab8fb32b76e924754fb22e9f58aefed3534b029e9aa6e53eb81bd388ec7be842",
+        "verified_valu": 132,
+        "verified_vopd": 124
+      },
+      "64": {
+        "bytes_before_end": 2048,
+        "text_sha256": "eb3d2cc372ab4c73e4c45ff1ba27dfa19e10d4e199905926be13b9e065afa5b8",
+        "verified_valu": 260,
+        "verified_vopd": 252
+      }
+    },
+    "llvm": "19.1.7"
+  },
+  "observed_speed_inputs": [
+    75,
+    51,
+    89
+  ],
+  "public": {
+    "block0_attn": {
+      "canonical_sha256": "bc28660f5e9fcb4cf27b269ef8ebebc944f540082666211234562e29d922713a",
+      "final_chain_checks": 1536,
+      "fma_executions": 73728,
+      "reversed_chain_differences": 1273
+    },
+    "raw_sha256": "cf6527f52203c5fad3a6f2067a9cebb1289e0da7919411ea815ebafe0d1fc850"
+  }
+}

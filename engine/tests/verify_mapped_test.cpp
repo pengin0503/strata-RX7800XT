@@ -10,11 +10,12 @@
 
 #define CHECK(x) do { if (!(x)) { std::cerr << "failed line " << __LINE__ << ": " #x "\n"; std::abort(); } } while (0)
 namespace {
-int launches, words;
+int launches, words, descriptors;
 int stream_id;
 
 void transfer(void* dst, const void* src, int64_t count) {
     CHECK(count > 0);
+    ++descriptors;
     words += count;
     std::memcpy(dst, src, count * sizeof(int32_t));
 }
@@ -35,6 +36,15 @@ void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
 int main() {
     using namespace strata::core;
     std::mt19937 gen(945);
+    {
+        int rows[16];
+        std::iota(rows, rows + 16, 0);
+        std::vector<int32_t> src(16 * 18), dst(src.size(), -1);
+        std::iota(src.begin(), src.end(), 1);
+        launches = words = descriptors = 0;
+        copy_commit_ranges(rows, 16, 18, dst.data(), src.data(), &stream_id, true);
+        CHECK(launches == 1 && descriptors == 1 && words == 16 * 18 && dst == src);
+    }
     for (int i = 0; i < 3000; ++i) {
         const int S = 1 + gen() % 16, stride = 3 + gen() % 78;
         int slots[40], rows[16], groups = 0;
@@ -46,12 +56,16 @@ int main() {
         }
         std::vector<int32_t> src(40 * stride), a(src.size(), -1), b(a);
         std::iota(src.begin(), src.end(), 1);
-        launches = words = 0;
+        launches = words = descriptors = 0;
         copy_commit_ranges(rows, S, stride, a.data(), src.data(), &stream_id, false);
-        CHECK(launches == groups && words == groups * stride);
-        launches = words = 0;
+        CHECK(launches == groups && descriptors == groups && words == groups * stride);
+        int contiguous = 1;
+        for (int j = 1; j < groups; ++j)
+            if (slots[j] != slots[j - 1] + 1) ++contiguous;
+        launches = words = descriptors = 0;
         copy_commit_ranges(rows, S, stride, b.data(), src.data(), &stream_id, true);
-        CHECK(launches == (groups + 7) / 8 && words == groups * stride && a == b);
+        CHECK(launches == (contiguous + 7) / 8 && descriptors == contiguous &&
+              words == groups * stride && a == b);
         for (int t = 0; t < 40; ++t) {
             const bool active = std::find(rows, rows + S, t) != rows + S;
             for (int j = t * stride; j < (t + 1) * stride; ++j) CHECK(b[j] == (active ? src[j] : -1));

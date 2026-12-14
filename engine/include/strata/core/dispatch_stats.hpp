@@ -28,7 +28,9 @@
 namespace strata::dispatch {
 
 struct Key {
-    uint16_t cat = 0, var = 0, scope = 0, t = 0, ncols = 0, pad = 0;
+    uint16_t cat = 0, var = 0, scope = 0, t = 0;
+    uint32_t ncols = 0;
+    uint16_t pad = 0;
     uint32_t n_in = 0, n_out = 0;
     bool operator==(const Key& o) const noexcept {
         return cat == o.cat && var == o.var && scope == o.scope && t == o.t &&
@@ -41,7 +43,7 @@ struct KeyHash {
                            (uint64_t(k.scope) << 32) | (uint64_t(k.t) << 48);
         const uint64_t b = uint64_t(k.n_in) | (uint64_t(k.n_out) << 32);
         uint64_t h = a * 0x9E3779B97F4A7C15ull ^ b * 0xBF58476D1CE4E5B9ull ^
-                     (uint64_t(k.ncols) | (uint64_t(k.pad) << 16)) * 0x94D049BB133111EBull;
+                     (uint64_t(k.ncols) | (uint64_t(k.pad) << 32)) * 0x94D049BB133111EBull;
         h ^= h >> 30;
         h *= 0xBF58476D1CE4E5B9ull;
         h ^= h >> 27;
@@ -169,7 +171,7 @@ struct Scope {
 inline void kernel(Cat cat, int variant, int type, int n_in, int n_out, int ncols) {
     Stats& s = Stats::get();
     if (!s.on()) return;
-    Key k; k.cat = cat; k.var = (uint16_t) variant; k.t = (uint16_t) type; k.ncols = (uint16_t) ncols;
+    Key k; k.cat = cat; k.var = (uint16_t) variant; k.t = (uint16_t) type; k.ncols = (uint32_t) ncols;
     k.n_in = (uint32_t) n_in; k.n_out = (uint32_t) n_out; k.scope = Stats::scope();
     s.count(k);
 }

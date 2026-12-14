@@ -20,6 +20,13 @@ int main(int argc, char** argv) {
         std::cout << stats.fast_count_enabled();
         return 0;
     }
+    if (argc > 1 && std::string(argv[1]) == "wide") {
+        kernel(kDense, 1, 7, 2048, 4096, 1);
+        kernel(kDense, 1, 7, 2048, 4096, 65537);
+        kernel(kDense, 1, 7, 2048, 4096, 131073);
+        std::cout << stats.json();
+        return 0;
+    }
     if (argc > 1 && std::string(argv[1]) == "hash") {
         Key k;
         k.cat = kDense;
@@ -76,6 +83,12 @@ class DispatchStatsCacheTest(unittest.TestCase):
         self.assertEqual(self.run_mode('1', '1', 'mode'), '1')
         for fast, enabled in (('0', '1'), ('10', '1'), ('1', '0')):
             self.assertEqual(self.run_mode(fast, enabled, 'mode'), '0')
+
+    def test_wide_columns_do_not_alias(self):
+        for fast in ('0', '1'):
+            data = json.loads(self.run_mode(fast, '1', 'wide'))
+            self.assertEqual({r['ncols']: r['n'] for r in data['counts']},
+                             {1: 1, 65537: 1, 131073: 1})
 
     def test_hash_uses_output_shape(self):
         self.assertGreaterEqual(int(self.run_mode('0', '1', 'hash')), 250)

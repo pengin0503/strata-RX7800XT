@@ -16,10 +16,10 @@ void Verifier::megakernel_off() {
     mk_in_graph_ = false;
     for (auto& row : exec_)
         for (auto& e : row)
-            if (e != nullptr) { (void) cudaGraphExecDestroy(e); e = nullptr; }
+            if (e != nullptr) { replay_heads_.forget(e); (void) cudaGraphExecDestroy(e); e = nullptr; }
     for (auto& row : exec_nr_)
         for (auto& e : row)
-            if (e != nullptr) { (void) cudaGraphExecDestroy(e); e = nullptr; }
+            if (e != nullptr) { replay_heads_.forget(e); (void) cudaGraphExecDestroy(e); e = nullptr; }
 }
 
 // set_pcie_balance: each stamped step's times into the model's fits (PcieModel::sample), solved once a window.
@@ -114,9 +114,20 @@ void Verifier::publish_plan(void* ctx) {
     *(volatile uint32_t*) v->h_flagA_ = v->cur_layer_ + 1;
 }
 
-void Verifier::ensure_head_logits(int T) {
-    if (!head_bitplane_used_ || head_ == nullptr || !head_->loaded() || head_mixed_ == nullptr || head_logits_ == nullptr)
+// One lazy-materialization path for sampling, copy_logits, logprobs, and LoRA.
+// A prefix-only consumer must not mark the remaining rows as already materialized.
+void Verifier::ensure_full_logits(int T, bool sync) const {
+    if (!head_ || T <= 0) return;
+    T = last_t_;
+    if (!replay_heads_.pending()) {
+        if (split_logits_materialized_ || !head_->is_split() || T > head_->max_split_t()) return;
+        const OnDevice on_device(device_);
+        head_->materialize_logits(head_logits_, T, cs_);
+        if (sync) (void) cudaStreamSynchronize(cs_);
+        split_logits_materialized_ = true;
         return;
+    }
+    const OnDevice on_device(device_);
     const int64_t N = g_->n_embd;
     for (int h0 = 0; h0 < T; h0 += strata::kernels::kFusedGrMaxT) {
         const int HT = std::min(T - h0, strata::kernels::kFusedGrMaxT);
@@ -125,7 +136,8 @@ void Verifier::ensure_head_logits(int T) {
                                      head_logits_ + (size_t) h0 * (size_t) n_vocab_,
                                      (int) N, (int) n_vocab_, HT, cs_);
     }
-    head_bitplane_used_ = false;
+    if (sync) (void) cudaStreamSynchronize(cs_);
+    replay_heads_.materialized();
 }
 
 bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int32_t extra_id, std::FILE* out,
@@ -145,15 +157,12 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
             return false;
         }
 #else
-    if (head_logits_ == nullptr || n_vocab_ <= 0 || T <= 0 || targets == nullptr || out == nullptr) {
+    if (head_logits_ == nullptr || n_vocab_ <= 0 || T <= 0 || T > last_t_ || targets == nullptr || out == nullptr) {
         err = "window_logprobs: no head logits for this window";
         return false;
     }
-    if (head_bitplane_used_) {
-        ensure_head_logits(T);
-    }
     ensure_full_logits(T, false);
-    // Copy on cs_ so it stays ordered behind any ensure_head_logits / ensure_full_logits work without stalling other streams
+    // Copy on cs_ so it stays ordered behind any lazy projection without stalling other streams
     thread_local std::vector<float> h;
     h.resize((size_t) T * (size_t) n_vocab_);
     if (cudaMemcpyAsync(h.data(), head_logits_, h.size() * sizeof(float), cudaMemcpyDeviceToHost, cs_) != cudaSuccess ||

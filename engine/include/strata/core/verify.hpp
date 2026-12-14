@@ -25,6 +25,7 @@
 
 #include "strata/core/batch_graph_key.hpp"
 #include "strata/core/batch_rows.hpp"
+#include "strata/core/verify_replay.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/swift_mid_topk.hpp"
 #include "strata/core/flag_order.hpp"
@@ -611,8 +612,11 @@ private:
     bool swift_mall_ = false;            ///< frozen at init, applies only to eligible partial-resident graphs
     unsigned long long* mall_stats_ = nullptr;   ///< trace-only device counters carved in arena_
     bool no_pcie_share_ = false;          ///< set_no_pcie_share: --pcie-frac 0 without dynamic PCIe staging
-    bool head_bitplane_used_ = false;     ///< captured graph ran vhead_bitplane_argmax directly into m_out_ (head_logits_ lazy)
-    void ensure_head_logits(int T);       ///< materialize full head_logits_ from head_mixed_ on demand when head_bitplane_used_
+    VerifyReplayHeads<cudaGraphExec_t> replay_heads_;
+    void begin_head_replay(cudaGraphExec_t exec) {
+        split_logits_materialized_ = false;
+        replay_heads_.begin(exec);
+    }
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
     unsigned* qcnt_ = nullptr;             ///< S26 STRATA_QFUSE: the HC read's q8_1 group counters (n_embd / 32)
     unsigned long long* slot_off_d_ = nullptr;   ///< E-6: the slot offsets on the device
@@ -633,7 +637,7 @@ private:
     int prelaunched_ = 0;                ///< prelaunch ran for a window of this size: run skips staging + launch
     /// The overlapped split: stage this window's inputs and launch its graph now (the graph waits on the hand-off
     /// flag); `run` then only serves the host side.  Called on a helper thread while the previous stage runs.
-    bool prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string& err);
+    bool prelaunch(int T, const int32_t* tokens, int64_t pos0, VerifyPrelaunchGate& gate, std::string& err);
     bool chain_overlap() const;          ///< this stage hands off through a flag to a next stage that waits on it
     Verifier* next_ = nullptr;
     void* next_user_ = nullptr;
@@ -642,7 +646,7 @@ private:
     bool staged_ = false;
     bool copy_used_ = false;
     bool capture_commit(std::string& err);
-    bool record_window(int T, cudaStream_t cs, std::string& err);
+    bool record_window(int T, cudaStream_t cs, bool& bitplane, std::string& err);
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
     // per layer and token group, written to mapped memory (null when the trace is off)
     void trace_ev(const char* what, int64_t step, int64_t layer, int64_t aux) const;
@@ -728,7 +732,7 @@ private:
     bool tap_split_ = false;                      ///< STRATA_TAP_FILE on a layer split - this (first) stage gathers the chain's taps to the host
     std::vector<float> tap_split_host_;           ///< [max_t][all taps][n_embd]
     void tap_write(int T, const int32_t* tokens, int64_t pos0);
-    uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyMaxT * kNonfiniteBlocks flags
+    uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyLongT * kNonfiniteBlocks flags
     int nf_row_ = -1;                     ///< nonfinite_row()
     int64_t nf_pos_ = -1;                 ///< nonfinite_pos()
     uint32_t nf_mask_ = 0;                ///< nonfinite_in(): bit t = row t

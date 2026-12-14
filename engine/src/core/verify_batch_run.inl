@@ -101,7 +101,6 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
                              void* user, int32_t* out, std::string& err, const SlotPenaltyTail* tails) {
     using namespace strata::kernels;
     const OnDevice on_device(device_);
-    split_logits_materialized_ = false;
     if (out == nullptr || g_ == nullptr || ss_ == nullptr) { err = "verify batch: null output or uninitialized state"; return false; }
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
@@ -112,6 +111,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         return false;
     }
     const VerifyRange window_range("strata.batch.window");
+    begin_head_replay(exec_it->second);
     const cudaError_t le = cudaGraphLaunch(exec_it->second, cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
@@ -308,7 +308,6 @@ bool Verifier::sample_rows(int S, std::string& err, const SlotPenaltyTail* tails
     bool lora_applied = false;
     if (lora_ready) {
         ensure_full_logits(S, false);
-        ensure_head_logits(S);
         if (!lm_head_lora_apply_device(lm_head_lora_runtime(), head_mixed_, head_logits_, S,
                                        g_->n_embd, n_vocab_, cs_, lora_applied, err))
             return false;
@@ -387,7 +386,6 @@ bool Verifier::sample_rows(int S, std::string& err, const SlotPenaltyTail* tails
 
 bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err) {
     const OnDevice on_device(device_);
-    split_logits_materialized_ = false;
     if (b_running_) { err = "verify: batch_launch while this stage is busy"; return false; }
     if (tokens == nullptr || pos == nullptr) { err = "verify: null batch_launch inputs"; return false; }
     int rows[strata::kernels::kVerifyMaxT] = {};
@@ -400,16 +398,22 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
         err = "verify: missing batch execution graph";
         return false;
     }
-    cudaError_t le = cudaGraphLaunch(exec_it->second, cs_);
-    if (le == cudaSuccess && !batch_self_commits(rows, S)) {   // (else the window has kept its rows itself)
+    cudaGraphExec_t commit = nullptr;
+    if (!batch_self_commits(rows, S)) {
         const auto commit_it = commit_bm_.find(key);
         if (commit_it == commit_bm_.end() || commit_it->second == nullptr) {
             err = "verify: missing batch commit graph";
             return false;
         }
-        le = cudaGraphLaunch(commit_it->second, cs_);   // right behind it: every row is kept
+        commit = commit_it->second;
     }
+    begin_head_replay(exec_it->second);
+    cudaError_t le = cudaGraphLaunch(exec_it->second, cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
+    if (commit && (le = cudaGraphLaunch(commit, cs_)) != cudaSuccess) {
+        err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le) + released_note(release_gpu_waits(5000));
+        return false;
+    }
     (void) cudaStreamQuery(cs_);
     if (ple_stage())   // the host's side of the commit (the hash's last two tokens)
         for (int t = 0; t < S; ++t) {
@@ -581,10 +585,8 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
     nf_pos_ = -1;
     nf_mask_ = 0;
     if (!nan_guard_on() || h_nf_ == nullptr || !last_stage()) return;   // (a stage without the head checks nothing)
-    const volatile uint32_t* f = h_nf_;
-    for (int t = 0; t < T && t < strata::kernels::kVerifyMaxT; ++t)
-        for (int b = 0; b < strata::kernels::kNonfiniteBlocks; ++b)
-            if (f[t * strata::kernels::kNonfiniteBlocks + b] != 0) { nf_mask_ |= 1u << t; break; }
+    static_assert(strata::kernels::kVerifyLongT <= 32, "nonfinite mask must cover the complete window");
+    nf_mask_ = verify_nonfinite_mask(h_nf_, T, strata::kernels::kNonfiniteBlocks);
     const std::vector<long long>& inject = nan_inject_list();
     if (!inject.empty()) {
         const long long k = g_nf_windows.fetch_add(1) + 1;
@@ -593,22 +595,14 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
             std::fprintf(stderr, "strata verify: STRATA_NAN_INJECT: window %lld reported as non-finite\n", k);
         }
     }
-    for (int t = 0; t < T && nf_row_ < 0; ++t)
+    for (int t = 0; t < T && t < 32 && nf_row_ < 0; ++t)
         if ((nf_mask_ >> t) & 1u) nf_row_ = t;
     if (nf_row_ >= 0) nf_pos_ = pos_b != nullptr ? pos_b[nf_row_] : last_pos0_ + nf_row_;
 }
 
-void Verifier::ensure_full_logits(int T, bool sync) const {
-    if (split_logits_materialized_ || head_ == nullptr || !head_->is_split() || T <= 0 || T > head_->max_split_t()) return;
-    const OnDevice on_device(device_);
-    head_->materialize_logits(head_logits_, T, cs_);
-    if (sync) (void) cudaStreamSynchronize(cs_);
-    split_logits_materialized_ = true;
-}
-
 bool Verifier::copy_logits(int t, float* host) const {
     if (next_ != nullptr) return next_->copy_logits(t, host);   // a layer split: the head is on the last stage
-    if (head_logits_ == nullptr || host == nullptr || t < 0 || t >= max_t_ || n_vocab_ <= 0) return false;
+    if (head_logits_ == nullptr || host == nullptr || t < 0 || t >= last_t_ || n_vocab_ <= 0) return false;
     ensure_full_logits(last_t_, false);
     return cudaMemcpyAsync(host, head_logits_ + (size_t) t * (size_t) n_vocab_, (size_t) n_vocab_ * sizeof(float),
                            cudaMemcpyDeviceToHost, cs_) == cudaSuccess &&

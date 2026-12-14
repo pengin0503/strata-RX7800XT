@@ -45,9 +45,10 @@ public:
     HostGraphLaunch& operator=(const HostGraphLaunch&) = delete;
 
     ~HostGraphLaunch() {
-        // On an early service failure, release the GPU's mapped waits before
-        // joining a launcher that may be blocked behind those waits.
-        if (worker_.joinable() && !finished_ && release_waits_) release_waits_();
+        // Even an inline launch returns before the graph has consumed its
+        // doorbells. Release on abandoned service, but not for a rejected
+        // submission. A pending worker may itself be blocked on these waits.
+        if (!finished_ && release_waits_ && status() == cudaSuccess) release_waits_();
         if (worker_.joinable()) worker_.join();
     }
 

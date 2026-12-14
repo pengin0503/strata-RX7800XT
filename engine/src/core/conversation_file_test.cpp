@@ -377,6 +377,20 @@ int main() {
         check(differs([](SessionConfig& d) { d.kv_resident = 1; }), "kv residency enters the config");
         check(differs([](SessionConfig& d) { d.mtp_window = 0; }), "mtp window enters the config");
         check(differs([](SessionConfig& d) { d.kv_rot = true; }), "kv rotation enters the config");
+        check(!differs([](SessionConfig& d) { d.kv_v_tq4 = true; }), "TQ4 does not invalidate plain INT8");
+        for (bool rotated : {false, true}) {
+            SessionConfig hybrid = c;
+            hybrid.kv = "k8v4";
+            hybrid.kv_rot = rotated;
+            const auto plain = session_config_fingerprint(hybrid);
+            hybrid.kv_v_tq4 = true;
+            check(plain != session_config_fingerprint(hybrid), "K8V4 V codec enters the config");
+            const int legacy = rotated ? 19 : 3;
+            const int q4 = hybrid_snapshot_format(rotated, false);
+            const int tq4 = hybrid_snapshot_format(rotated, true);
+            check(q4 != tq4 && (q4 & 31) == legacy && (tq4 & 31) == legacy && q4 != legacy && tq4 != legacy,
+                  "explicit Q4_0/TQ4 snapshot tags keep layout/rotation bits but reject ambiguous legacy tags");
+        }
         check(differs([](SessionConfig& d) { d.rope.factor = std::nextafter(1.0, 2.0); }),
               "a one-ulp rope change enters the config");
         check(differs([](SessionConfig& d) { d.rope.type = 2; }), "rope type enters the config");

@@ -1,0 +1,143 @@
+// Host-only regression fixture. Build with -Itests/core/verify_host_mock -Iinclude -pthread.
+#define STRATA_VERIFY_HOST_MOCK 1
+#include "strata/core/host_graph_launch.hpp"
+#include "strata/core/alesha_v3_loop.hpp"
+#include "strata/core/verify_replay.hpp"
+#include <cstdio>
+#include <cstdlib>
+#include <set>
+#include <vector>
+
+namespace {
+void check(bool ok, const char* what) {
+    if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); std::exit(1); }
+}
+
+void launch_guard() {
+    using strata::core::HostGraphLaunch;
+    cudaError_t submit = cudaSuccess;
+    for (bool threaded : {false, true}) {
+        for (bool aborted : {true, false}) {
+            int releases = 0;
+            {
+                HostGraphLaunch launch(&submit, nullptr, 0, threaded, [&] { ++releases; });
+                if (!aborted) check(launch.finish() == cudaSuccess, "submitted graph");
+            }
+            check(releases == (aborted ? 1 : 0), "abandoned graph must release device waits exactly once");
+        }
+    }
+    submit = cudaErrorLaunchFailure;
+    int releases = 0;
+    {
+        HostGraphLaunch invalid(nullptr, nullptr, 0, false, [&] { ++releases; });
+        HostGraphLaunch failed(&submit, nullptr, 0, false, [&] { ++releases; });
+        check(invalid.status() == cudaErrorInvalidValue && failed.status() == submit, "preserve launch error");
+    }
+    check(releases == 0, "no graph submitted");
+}
+
+using namespace strata::core;
+
+// A legal QSA pattern: high-scoring current page, common prefix, different top
+// pages per query. Fill the remaining budget (2051 cells) from those full pages.
+std::set<int> selected_pages(int row, int common) {
+    const int live = 32769 + row;
+    std::set<int> pages{(live - 1) / 4};
+    int used = (live - 1) % 4 + 1;
+    for (int j = 0; j < common; ++j) { pages.insert(j); used += 4; }
+    for (int j = 0; used < 2051; ++j, used += 4) pages.insert(1024 * (row + 1) + j);
+    return pages;
+}
+
+void check_stream(int count, int common, int slots, int expected) {
+    std::set<int> all;
+    std::vector<std::set<int>> rows;
+    for (int t = 0; t < count; ++t) {
+        rows.push_back(selected_pages(t, common));
+        all.insert(rows.back().begin(), rows.back().end());
+    }
+    check((int) all.size() == expected && expected > slots, "full-window resolve would overflow");
+    int seen = 0;
+    const int n = verify_kv_rows(count, 1, slots, 2051, 4, 4);
+    check(n > 0 && n < count, "bounded streamed run");
+    for (int b = 0; b < count; b += n) {
+        std::set<int> pages;
+        for (int t = b; t < b + n && t < count; ++t, ++seen)
+            pages.insert(rows[t].begin(), rows[t].end());
+        check((int) pages.size() <= slots, "each run fits residency");
+    }
+    check(seen == count, "no dropped row");
+}
+
+void prelaunch() {
+    VerifyPrelaunchGate cancelled;
+    check(!cancelled.cancel(), "no release while staging");
+    check(!cancelled.arm(), "aborted parent prevents late submission");
+    VerifyPrelaunchGate active;
+    check(active.arm(), "staged launch can proceed");
+    check(active.cancel(), "release submitted graph before join");
+    check(!active.cancel(), "do not drain the same graph twice");
+
+    for (int i = 0; i < 128; ++i) {
+        VerifyPrelaunchGate race;
+        bool submitted = false;
+        std::thread th([&] { submitted = race.arm(); });
+        const bool drain = race.cancel();
+        th.join();
+        check(drain == submitted, "exactly one submit/cancel order");
+    }
+}
+
+void replay() {
+    using namespace strata::loop::alesha_v3;
+    for (int pass = 1; pass <= 3; ++pass) {
+        const int steps = kNumLayers + (pass - 1) * kCoreNumLayers;
+        check(verify_balance_fits(steps, 2 * kNumLayers) == (pass == 1),
+              "per-layer PCIe timing slots cannot cover repeated steps");
+    }
+    check_stream(3, 128, 1024, 1283);
+    check_stream(5, 128, 2048, 2053);
+    check_stream(5, 64, 2048, 2309);
+    check(verify_kv_rows(3, 1, 2048, 2051, 4, 4) == 3, "already fits");
+    check(verify_kv_rows(5, 0, 1024, 2051, 4, 4) == 5, "resident unchanged");
+    check(verify_kv_rows(5, 1, 1023, 2051, 4, 4) == 0, "invalid resolve geometry");
+    for (int slots = 1024; slots <= 8192; ++slots)
+        for (int width = 1; width <= 16; ++width) {
+            const int n = verify_kv_rows(width, 1, slots, 2051, 4, 4);
+            check(n > 0 && n <= width && n * 514 <= slots, "conservative union bound");
+        }
+    check(verify_ple_wait_needed(true, false), "no host doorbell for resident");
+    check(verify_ple_wait_needed(false, true), "device plan can skip host doorbells");
+    check(!verify_ple_wait_needed(false, false), "host already served layer 0");
+
+    VerifyReplayHeads<int> heads;
+    heads.remember(4, true);
+    heads.remember(5, false);
+    for (int pass = 0; pass < 3; ++pass) {
+        heads.begin(4);
+        check(heads.pending(), "argmax-only replay needs fresh logits");
+        heads.materialized();
+        check(!heads.pending(), "same replay reuses materialization");
+        heads.begin(5);
+        check(!heads.pending(), "full projection graph");
+    }
+    heads.begin(4);
+    heads.forget(4);
+    check(heads.pending(), "eviction does not erase the most recent result");
+    heads.begin(4);
+    check(!heads.pending(), "recycled handle cannot inherit bitplane metadata");
+    unsigned flags[16 * 2]{};
+    flags[11 * 2 + 1] = 1;
+    flags[15 * 2] = 1;
+    check(verify_nonfinite_mask(flags, 8, 2) == 0, "ignore stale tail");
+    check(verify_nonfinite_mask(flags, 12, 2) == (1u << 11), "lookup row past row 8");
+    check(verify_nonfinite_mask(flags, 16, 2) == ((1u << 11) | (1u << 15)), "last row");
+}
+}
+
+int main() {
+    launch_guard();
+    prelaunch();
+    replay();
+    std::puts("PASS: graph cleanup, streamed windows, PLE readiness, head replay and guard");
+}

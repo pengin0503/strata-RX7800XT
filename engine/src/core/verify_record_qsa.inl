@@ -145,7 +145,6 @@
                 strata::kernels::QsaScoreGroups sg{};
                 strata::kernels::KvResolveGroups rg{};
                 if (stream_opt_ok) {
-                    const int64_t max_pages_per_q = (cap_ + s.page_size - 1) / s.page_size + 1;
                     for (int t = tb; t < te && stream_opt_ok;) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
@@ -167,9 +166,9 @@
                         if (sx.kv_mode == 1) {
                             // Never split one slot across two concurrent resolve groups; if ntok*max_pages_per_q
                             // exceeds this slot's resident capacity (or n_slots < 1024), fall back to the default loop.
-                            const int64_t min_slots = std::max<int64_t>((int64_t) ntok * max_pages_per_q, 1024);
                             if (rg.ng >= strata::kernels::kKvResolveMaxGroups ||
-                                sx.n_slots < min_slots || !sx.map.page_table || !sx.map.ctl) {
+                                verify_kv_rows(ntok, sx.kv_mode, sx.n_slots, cap_, s.page_size, s.idx_block) < ntok ||
+                                !sx.map.page_table || !sx.map.ctl) {
                                 stream_opt_ok = false;
                                 break;
                             }
@@ -557,9 +556,11 @@
                     }
                     for (int t = tb; t < te;) {
                         const int first = t;
-                        t = run_end(first, te, slot_runs);
-                        const int m = t - first;
+                        const int run = run_end(first, te, slot_runs) - first;
                         const QsaState& sx = slot_ss(first).qsa_states[qi];
+                        const int m = verify_kv_rows(run, sx.kv_mode, sx.n_slots, cap_, s.page_size, s.idx_block);
+                        if (m < 1) { err = "verify: insufficient streamed KV slots for one batch row"; return false; }
+                        t = first + m;
                         if (!sidem) {
                             qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + first * IQ * ID, step_ + first * kStepCount, m,
                                              max_blocks_, s, scores_ + (size_t) first * max_blocks_, cs);
@@ -584,20 +585,28 @@
                     return false;
                 }
                 stamp(l, 11, grp);
-                // KV streaming: the n selections' blocks resident (device-side, inside the graph)
-                qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, cs);
-                stamp(l, 12, grp);
-                if (qbr && !join(0)) return false;   // the query, for attention
+                // A window can name disjoint high-scoring pages in adjacent rows.
+                // Consume a bounded union on cs before the next resolve may evict it.
+                const int run = verify_kv_rows(n, st.kv_mode, st.n_slots, cap_, s.page_size, s.idx_block);
+                if (run < 1) { err = "verify: insufficient streamed KV slots for one row"; return false; }
                 const QsaAttnPools pools = qsa_attn_pools(st);
-                // STRATA_QSA_SPLIT_ATTN=1: the split tensor-core attention where it applies (int8 KV, sm_80+)
-                if (!(split_attn && qsa_decode_attn_split(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
-                                                          step_ + tb * kStepCount, cap_, s,
-                                                          attn_scratch_ + (size_t) tb * attn_scratch_floats_,
-                                                          (uint64_t) n * (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs)))
-                {
-                strata::dispatch::notef("qsa layer: decode attention batch kernels (split tensor-core attention off or declined) kv_rot=%ld", (long) st.kv_rot);
-                qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_,
-                                      s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
+                for (int first = tb; first < te; first += run) {
+                    const int m = std::min(run, te - first);
+                    auto* ids = sel_ + (size_t) first * cap_;
+                    auto* steps = step_ + first * kStepCount;
+                    auto* scratch = attn_scratch_ + (size_t) first * attn_scratch_floats_;
+                    auto* q = qcur_ + first * NH * HD;
+                    auto* dst = attn_ + first * NH * HD;
+                    qsa_kv_resolve(st, *g_, ids, steps, m, cap_, cs);
+                    if (first == tb) {
+                        stamp(l, 12, grp);
+                        if (qbr && !join(0)) return false;   // all queries
+                    }
+                    if (split_attn && qsa_decode_attn_split(q, pools, ids, steps, cap_, s, scratch,
+                                                             (uint64_t) m * attn_scratch_floats_, dst, m, cs))
+                        continue;
+                    strata::dispatch::notef("qsa layer: decode attention batch kernels (split tensor-core attention off or declined) kv_rot=%ld", (long) st.kv_rot);
+                    qsa_decode_attn_batch(q, pools, ids, steps, cap_, s, scratch, dst, m, cs);
                 }
                 }
                 stamp(l, 13, grp);

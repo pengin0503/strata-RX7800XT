@@ -8,6 +8,7 @@
 #pragma once
 
 #include "strata/core/conversation_cache.hpp"
+#include "strata/core/hybrid_kv_codec.hpp"
 
 #include <array>
 #include <cstddef>
@@ -80,6 +81,7 @@ struct SessionConfig {
     uint64_t cvec = 0;
     // the arithmetic switches that change the computed state (name, value), in a fixed order
     std::vector<std::pair<std::string, int64_t>> switches;
+    bool kv_v_tq4 = false;         // STRATA_KV_V_TQ4, meaningful only with --kv k8v4
 };
 uint64_t session_config_fingerprint(const SessionConfig& config);
 

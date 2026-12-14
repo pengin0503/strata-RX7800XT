@@ -353,7 +353,6 @@
     // kFusedGrMaxT columns a launch: a longer window (--lookup-max-t) runs them in chunks of that many columns (one
     // chunk - the same launches as before - for every window up to kFusedGrMaxT tokens)
     stamp(g.n_layers, 0, 0);
-    head_bitplane_used_ = false;
     {
         const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
                         *hu = wt.find("output_hc_up.weight");
@@ -466,10 +465,10 @@
                                             nf_dst, cs);
                 } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
                                                                            nf_dst, strata::kernels::kNonfiniteBlocks)) {
-                    if (!head_bitplane_used_ && h0 > 0) {
+                    if (!bitplane && h0 > 0) {
                         pick_head(head_logits_, h0, m_out_, nan_guard_on() ? m_nf_ : nullptr);
                     }
-                    head_bitplane_used_ = true;
+                    bitplane = true;
                 } else {
                     if (mmvq_il && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
                         if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs);
@@ -480,7 +479,7 @@
                     }
                     // If an earlier chunk used bitplane argmax directly into m_out_ and this chunk fell back to logits,
                     // finalize argmax/nan-guard for this chunk so m_out_ + h0 is never left unpopulated.
-                    if (head_bitplane_used_) {
+                    if (bitplane) {
                         pick_head(hl, HT, m_out_ + h0, nf_dst);
                     }
                 }
@@ -493,7 +492,7 @@
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
-        if (!head_bitplane_used_ && !(head_ != nullptr && head_->loaded() && head_->is_split() && T <= head_->max_split_t())) {
+        if (!bitplane && !(head_ != nullptr && head_->loaded() && head_->is_split() && T <= head_->max_split_t())) {
             pick_head(head_logits_, T, m_out_, nan_guard_on() ? m_nf_ : nullptr);
         }
     }

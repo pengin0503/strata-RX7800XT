@@ -269,6 +269,13 @@ _WIN_CRASH = {0xC000001D: "illegal instruction (the CPU lacks an instruction the
 
 
 _POSIX_CRASH_SIGNALS = {4: "SIGILL", 7: "SIGBUS", 8: "SIGFPE", 9: "SIGKILL", 11: "SIGSEGV"}
+_CRASH_SIGS = frozenset(
+    {int(getattr(signal, n)) for n in ("SIGILL", "SIGSEGV", "SIGBUS", "SIGFPE", "SIGKILL") if hasattr(signal, n)}
+    | set(_POSIX_CRASH_SIGNALS)
+)
+_STAGE_PART_RE = re.compile(r"([0-9]{1,5})-([0-9]{1,5}) \((?:CUDA|HIP|ROCm|SYCL|GPU)([0-9]{1,2})\)", re.IGNORECASE)
+_BSTAT_RE = re.compile(r"BSTAT ([1-9][0-9]{0,8}) ([1-9][0-9]{0,9}) ([1-9][0-9]{0,9}) ([1-9][0-9]{0,9})\r?\n?")
+_PSTAT_RE = re.compile(r"PSTAT (?:[2-9]|1[0-6]) [1-9][0-9]{0,10}(?: (?:0|[1-9][0-9]{0,10})){2,16}\r?\n?")
 
 
 def engine_exit_words(rc: int | None) -> str:
@@ -299,9 +306,7 @@ def engine_crashed(rc: int | None) -> bool:
     if 0xC0000000 <= (rc & 0xFFFFFFFF) < 0xD0000000:        # an NTSTATUS error code
         return True
     if rc < 0:
-        sigs = {int(getattr(signal, n)) for n in ("SIGILL", "SIGSEGV", "SIGBUS", "SIGFPE", "SIGKILL")
-                if hasattr(signal, n)} | set(_POSIX_CRASH_SIGNALS)
-        return -rc in sigs
+        return -rc in _CRASH_SIGS
     return False
 
 
@@ -312,8 +317,18 @@ def cpu_isa_words() -> tuple:
         text = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return "", []
-    model = next((x.split(":", 1)[1].strip() for x in text.splitlines() if ":" in x and x.lower().startswith("model name")), "")
-    flags = next((x.split(":", 1)[1].split() for x in text.splitlines() if ":" in x and x.lower().startswith("flags")), [])
+    model = ""
+    flags: set[str] = set()
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        low = line.lower()
+        if not model and low.startswith("model name"):
+            model = line.split(":", 1)[1].strip()
+        elif not flags and low.startswith("flags"):
+            flags = set(line.split(":", 1)[1].split())
+        if model and flags:
+            break
     have = ", ".join(f"{f} {'yes' if f in flags else 'NO'}" for f in ("avx", "avx2", "fma", "f16c", "avx512f"))
     missing = [f for f in ("avx", "avx2", "fma", "f16c") if f not in flags]
     return f"{model or 'this CPU'} ({have})", missing
@@ -401,7 +416,7 @@ def conversation_slots(engine) -> int | None:
         except ValueError:
             pass
     slots = (getattr(engine, "info", None) or {}).get("conversation_cache_slots")
-    return slots if isinstance(slots, int) else None
+    return slots if isinstance(slots, int) and not isinstance(slots, bool) else None
 
 
 def conversation_cache_view(info: dict, hist: list, totals: dict, parked: dict) -> dict:
@@ -409,7 +424,8 @@ def conversation_cache_view(info: dict, hist: list, totals: dict, parked: dict) 
     --conversation-cache-mib: budget, slots, what its log says) and how much of the prompts the cache gave back."""
     mib = info.get("conversation_cache_mib")
     last = hist[-1] if hist else None
-    return {"enabled": isinstance(mib, int) and mib > 0, "budget_mib": mib if isinstance(mib, int) else None,
+    is_int_mib = isinstance(mib, int) and not isinstance(mib, bool)
+    return {"enabled": is_int_mib and mib > 0, "budget_mib": mib if is_int_mib else None,
             "slots": info.get("conversation_cache_slots"), **parked,
             "requests": len(hist), "requests_reused": sum(1 for r in hist if (r.get("reused") or 0) > 0),
             "reused_tokens": totals.get("reused", 0), "prompt_tokens": totals.get("prompt_tokens", 0),
@@ -445,7 +461,7 @@ def parse_engine_stage_line(line: str) -> list[dict] | None:
         return None
     stages, next_layer = [], 0
     for i, part in enumerate(parts):
-        match = re.fullmatch(r"([0-9]{1,5})-([0-9]{1,5}) \((?:CUDA|HIP|ROCm|SYCL|GPU)([0-9]{1,2})\)", part, re.IGNORECASE)
+        match = _STAGE_PART_RE.fullmatch(part)
         if match is None:
             return None
         first, last, ordinal = map(int, match.groups())
@@ -481,8 +497,7 @@ def parse_batch_window_sample(line: str) -> dict | None:
     """Read an opt-in engine BSTAT sample; rows are verifier work, not emitted tokens."""
     if len(line) > 80:
         return None
-    match = re.fullmatch(r"BSTAT ([1-9][0-9]{0,8}) ([1-9][0-9]{0,9}) "
-                         r"([1-9][0-9]{0,9}) ([1-9][0-9]{0,9})\r?\n?", line)
+    match = _BSTAT_RE.fullmatch(line)
     if match is None:
         return None
     windows, rows, active, elapsed_ms = map(int, match.groups())
@@ -494,8 +509,7 @@ def parse_batch_window_sample(line: str) -> dict | None:
 
 def parse_stage_in_flight_sample(line: str) -> dict | None:
     """Read bounded PSTAT host scheduling spans; these are not GPU utilization."""
-    if len(line) > 256 or re.fullmatch(
-            r"PSTAT (?:[2-9]|1[0-6]) [1-9][0-9]{0,10}(?: (?:0|[1-9][0-9]{0,10})){2,16}\r?\n?", line) is None:
+    if len(line) > 256 or _PSTAT_RE.fullmatch(line) is None:
         return None
     parts = line.strip().split(" ")
     stages, elapsed_us = int(parts[1]), int(parts[2])
@@ -583,7 +597,8 @@ def vision_start_error(line: str, log=None, code: int | None = None, waited: flo
     its output before it ended that were not an answer (a debugger's, a library's); they are searched for the causes below and named in the message."""
     text = line.strip()
     tail = vision_log_tail(log, since=since)
-    both = (text + chr(10) + chr(10).join(strays) + chr(10) + tail).lower()
+    combined = f"{text}\n" + "\n".join(strays) + f"\n{tail}"
+    both = combined.lower()
     if "busy or unavailable" in both:
         return ("the vision encoder did not start: the GPU refused a second CUDA context (\"CUDA-capable device(s) "
                 "is/are busy or unavailable\"). This is usually the compute mode Exclusive_Process: only one process "
@@ -591,7 +606,7 @@ def vision_start_error(line: str, log=None, code: int | None = None, waited: flo
                 "--format=csv; set it back with: sudo nvidia-smi -c DEFAULT (or run the encoder on another card). "
                 "First line from the encoder: " + (text or "(none)"))
     lines = [x.strip() for x in tail.splitlines() if x.strip()]
-    room = reader_room.find((text + chr(10) + chr(10).join(strays) + chr(10) + tail).splitlines())
+    room = reader_room.find(combined.splitlines())
     if room:                                           # a card another program filled: ggml's cudaMalloc line, then an abort the reader cannot answer for
         asked = (f" (it asked for {room.need_mib:.0f} MiB" + (f" on its card {room.device}" if room.device is not None else "") + ")") if room.need_mib else ""
         said = [text, *strays, *lines]
@@ -643,8 +658,9 @@ def terminate_process_reap(proc: subprocess.Popen, grace_s: float = 2.0) -> int 
         proc.terminate()
     except (ProcessLookupError, OSError):
         pass
+    safe_grace = float(grace_s) if isinstance(grace_s, (int, float)) and not isinstance(grace_s, bool) and math.isfinite(grace_s) else 2.0
     try:
-        return proc.wait(timeout=max(0.05, float(grace_s)))
+        return proc.wait(timeout=max(0.05, safe_grace))
     except subprocess.TimeoutExpired:
         pass
     try:
@@ -652,7 +668,7 @@ def terminate_process_reap(proc: subprocess.Popen, grace_s: float = 2.0) -> int 
     except (ProcessLookupError, OSError):
         pass
     try:
-        return proc.wait(timeout=max(1.0, float(grace_s)))
+        return proc.wait(timeout=max(1.0, safe_grace))
     except subprocess.TimeoutExpired:
         return proc.poll()
 

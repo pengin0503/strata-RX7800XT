@@ -16,6 +16,7 @@ for the cases where nothing gets to run: kill -9, a crash, the console window cl
 from __future__ import annotations
 
 import atexit
+import math
 import concurrent.futures
 import os
 import queue
@@ -180,27 +181,7 @@ def _start_token(pid: int) -> str:
     return "" if not out else "p:" + out
 
 
-def _watch(child: subprocess.Popen) -> None:
-    if not isinstance(child, _REAL_POPEN) or getattr(child, "pid", None) is None:
-        return
-    try:
-        watcher = subprocess.Popen([sys.executable, "-S", "-c", _WATCHER, str(child.pid), _start_token(child.pid)],
-                                   stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   close_fds=True, start_new_session=True)
-    except OSError:
-        return
-    with _watchers_lock:
-        _watchers[child.pid] = watcher
-
-
-def release(child: subprocess.Popen | None) -> None:
-    """The child has been reaped (or ended on purpose): stop watching it. Harmless where nothing is watching."""
-    if child is None:
-        return
-    with _watchers_lock:
-        watcher = _watchers.pop(child.pid, None)
-    if watcher is None:
-        return
+def _stop_watcher(watcher: subprocess.Popen) -> None:
     try:
         if watcher.stdin is not None:
             try:
@@ -217,6 +198,32 @@ def release(child: subprocess.Popen | None) -> None:
             watcher.wait(timeout=2)
         except (OSError, subprocess.TimeoutExpired):
             pass
+
+
+def _watch(child: subprocess.Popen) -> None:
+    if not isinstance(child, _REAL_POPEN) or getattr(child, "pid", None) is None:
+        return
+    try:
+        watcher = subprocess.Popen([sys.executable, "-S", "-c", _WATCHER, str(child.pid), _start_token(child.pid)],
+                                   stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   close_fds=True, start_new_session=True)
+    except OSError:
+        return
+    with _watchers_lock:
+        stale = _watchers.get(child.pid)
+        _watchers[child.pid] = watcher
+    if stale is not None:
+        _stop_watcher(stale)
+
+
+def release(child: subprocess.Popen | None) -> None:
+    """The child has been reaped (or ended on purpose): stop watching it. Harmless where nothing is watching."""
+    if child is None:
+        return
+    with _watchers_lock:
+        watcher = _watchers.pop(child.pid, None)
+    if watcher is not None:
+        _stop_watcher(watcher)
 
 
 # ---------------------------------------------------------------------------------------------------- popen
@@ -239,6 +246,8 @@ def reap(grace: float = 5.0) -> int:
 
     Returns the number of running children that were signaled.
     """
+    if isinstance(grace, bool) or not isinstance(grace, (int, float)) or not math.isfinite(grace) or grace < 0:
+        grace = 0.0
     with _children_lock:
         alive = [c for c in _children if c.poll() is None]
         _children.intersection_update(alive)
@@ -247,7 +256,7 @@ def reap(grace: float = 5.0) -> int:
             child.terminate()
         except OSError:
             pass
-    deadline = time.monotonic() + grace
+    deadline = time.monotonic() + float(grace)
     for child in alive:
         try:
             child.wait(timeout=max(0.0, deadline - time.monotonic()))
@@ -257,10 +266,14 @@ def reap(grace: float = 5.0) -> int:
                 child.wait(timeout=1.0)
             except (OSError, subprocess.TimeoutExpired):
                 pass
+    reaped = []
     with _children_lock:
         for child in alive:
             if child.poll() is not None:
                 _children.discard(child)
+                reaped.append(child)
+    for child in reaped:
+        release(child)
     return len(alive)
 
 
@@ -275,12 +288,14 @@ atexit.register(end_children)
 
 
 def _after_exit(child: subprocess.Popen, token: str | None) -> None:
-    child.wait()
-    with _children_lock:
-        _children.discard(child)
-    release(child)
-    if token is not None:
-        procs.drop_record(child.pid, token)
+    try:
+        child.wait()
+    finally:
+        with _children_lock:
+            _children.discard(child)
+        release(child)
+        if token is not None:
+            procs.drop_record(child.pid, token)
 
 
 ISOLATED_ROLES = ("engine", "vision")      # speak a stdin protocol with us: the server alone decides when they stop

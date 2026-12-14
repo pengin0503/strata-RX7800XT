@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
+from itertools import islice
 import os
 import re
 from typing import Any, Callable, Mapping, NamedTuple
@@ -163,8 +164,8 @@ class LoopDetector:
         count - a run reaches at most 2 x P_MAX before it is a loop.  The runs start from zero: what is kept may end
         in copies that were already sent, and a new loop needs copies of its own."""
         self.n, self.hold = 0, 0
-        self.seen: dict[int, list[int]] = {}
-        self.recent = deque()  # chronological ids, including singletons that never occur again
+        self.seen: dict[int, deque[int]] = {}
+        self.recent: deque[int] = deque()  # chronological ids, including singletons that never occur again
         self.runs: dict[int, int] = {}
         limit = 3 * self.p_max
         tokens = tokens[-limit:] if isinstance(tokens, (list, tuple)) else deque(tokens, maxlen=limit)
@@ -175,11 +176,12 @@ class LoopDetector:
     def push(self, t: int, thinking: bool = False) -> Loop | None:
         i = self.n
         self.n = i + 1
-        q = self.seen.get(t)
+        seen = self.seen
+        q = seen.get(t)
         runs: dict[int, int] = {}
         hold, best = 0, 0
         if q is None:
-            self.seen[t] = [i]
+            seen[t] = deque((i,))
         else:
             old, need, p_min = self.runs, self.need_think if thinking else self.need, self.p_min
             for j in q:                         # (oldest first: the periods from the longest down)
@@ -194,14 +196,15 @@ class LoopDetector:
                     best = p                    # the shortest that is a loop: its fundamental period
             q.append(i)
         # Evict AFTER matching: a token exactly p_max back is still valid.
+        recent = self.recent
         if i >= self.p_max:
-            expired = self.recent.popleft()
-            positions = self.seen[expired]
+            expired = recent.popleft()
+            positions = seen[expired]
             if len(positions) == 1:
-                del self.seen[expired]
+                del seen[expired]
             else:
-                del positions[0]
-        self.recent.append(t)
+                positions.popleft()
+        recent.append(t)
         self.runs, self.hold = runs, hold
         return Loop(best, runs[best]) if best else None
 
@@ -245,7 +248,7 @@ class LoopGuard:
         self.det = detector or LoopDetector()
         self.pieces = pieces
         self.can_close = can_close
-        self.think_penalties = THINK_PENALTIES if think_penalties is None else max(0, int(think_penalties))
+        self.think_penalties = THINK_PENALTIES if (think_penalties is None or isinstance(think_penalties, bool)) else max(0, int(think_penalties))
         self.hits = {"thinking": 0, "answer": 0}
         self.events: list[Action] = []
         self.until = 0                          # the tokens written up to which the temporary penalty applies
@@ -260,13 +263,16 @@ class LoopGuard:
 
     def _scan(self, text: str) -> None:
         """Follow the markers in the text (the thinking's edges here, the tool calls' too in ToolSafeGuard)."""
+        if not text:
+            return
         buf = self.tail + text
-        while True:
-            m = (_THINK_CLOSE if self.in_think else _THINK_OPEN).search(buf)
-            if m is None:
-                break
-            self.in_think = not self.in_think
-            buf = buf[m.end():]
+        if "<" in buf:
+            while True:
+                m = (_THINK_CLOSE if self.in_think else _THINK_OPEN).search(buf)
+                if m is None:
+                    break
+                self.in_think = not self.in_think
+                buf = buf[m.end():]
         self.tail = buf[-_TAIL:]
 
     def follow(self, t: int) -> None:
@@ -358,20 +364,28 @@ class ToolSafeGuard(LoopGuard):
         self.since_tool = 1 << 60               # the tokens written since the last one in a tool call
 
     def _scan(self, text: str) -> None:
+        if not text:
+            return
         buf = self.tail + text
-        while True:                             # the thinking's edges and the calls', in the order they come
-            think = (_THINK_CLOSE if self.in_think else _THINK_OPEN).search(buf)
-            tool = (_TOOL_CLOSE if self.in_tool else _TOOL_OPEN).search(buf)
-            m = min((x for x in (think, tool) if x is not None), key=lambda x: x.start(), default=None)
-            if m is None:
-                break
-            if m is tool:
-                self.in_tool = not self.in_tool
-                if self.in_tool:
-                    self.tool_penalised, self.call_n = False, 0
-            else:
-                self.in_think = not self.in_think
-            buf = buf[m.end():]
+        if "<" in buf or "to=" in buf:
+            while True:                         # the thinking's edges and the calls', in the order they come
+                think = (_THINK_CLOSE if self.in_think else _THINK_OPEN).search(buf)
+                tool = (_TOOL_CLOSE if self.in_tool else _TOOL_OPEN).search(buf)
+                if think is None:
+                    m = tool
+                elif tool is None:
+                    m = think
+                else:
+                    m = think if think.start() <= tool.start() else tool
+                if m is None:
+                    break
+                if m is tool:
+                    self.in_tool = not self.in_tool
+                    if self.in_tool:
+                        self.tool_penalised, self.call_n = False, 0
+                else:
+                    self.in_think = not self.in_think
+                buf = buf[m.end():]
         self.tail = buf[-_TAIL:]
 
     def push(self, t: int, written: int | None = None) -> Action | None:
@@ -408,39 +422,46 @@ class HeldStream:
     def __init__(self, guard: LoopGuard, gen, stop_ids, written: int):
         self.guard, self.gen, self.stop_ids = guard, gen, stop_ids
         self.written = written                  # the reply's tokens before this call (the guard's `at`)
-        self.held: list[int] = []
+        self.held: deque[int] = deque()
         self.act: Action | None = None
         self.finished = False
         self.draining = False
 
     def __iter__(self):
+        held = self.held
+        guard = self.guard
+        stop_ids = self.stop_ids
         for t in self.gen:
             if t is None:
                 yield None
                 continue
-            if t in self.stop_ids:
+            if t in stop_ids:
                 self.draining = True
                 yield from self._flush()
                 yield t
                 continue
-            self.held.append(t)
-            act = self.guard.push(t, self.written + len(self.held))
+            held.append(t)
+            act = guard.push(t, self.written + len(held))
             if act is not None:
                 self.act = act
                 self.draining = True
-                keep, self.held = self.held[:max(0, len(self.held) - act.drop)], []
+                keep_n = max(0, len(held) - act.drop)
+                keep = list(islice(held, keep_n))
+                held.clear()
                 self.written += len(keep)
                 yield from keep
                 self.finished = True
                 return
-            while len(self.held) > self.guard.hold:
+            while len(held) > guard.hold:
                 self.written += 1
-                yield self.held.pop(0)
+                yield held.popleft()
         self.draining = True
         yield from self._flush()
         self.finished = True
 
     def _flush(self):
-        held, self.held = self.held, []
-        self.written += len(held)
-        yield from held
+        if self.held:
+            held = list(self.held)
+            self.held.clear()
+            self.written += len(held)
+            yield from held

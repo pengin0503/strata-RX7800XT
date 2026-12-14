@@ -50,6 +50,19 @@ inline bool next_token(std::string_view& sv, std::string_view& tok) {
     return true;
 }
 
+inline bool next_line(std::string_view& rem, std::string_view& line) {
+    if (rem.empty()) return false;
+    const size_t nl = rem.find('\n');
+    if (nl == std::string_view::npos) {
+        line = rem;
+        rem = {};
+    } else {
+        line = rem.substr(0, nl);
+        rem.remove_prefix(nl + 1);
+    }
+    return true;
+}
+
 inline bool parse_u64(std::string_view sv, uint64_t& out) {
     if (sv.empty()) return false;
     uint64_t n = 0;
@@ -162,12 +175,8 @@ bool read_meminfo_avail_total(const std::string& path, std::optional<uint64_t>& 
     }
     bool avail_bad = false;
     bool total_bad = false;
-    std::string_view rem(text);
-    while (!rem.empty()) {
-        const size_t nl = rem.find('\n');
-        const std::string_view line = nl == std::string_view::npos ? rem : rem.substr(0, nl);
-        if (nl == std::string_view::npos) rem = {};
-        else rem.remove_prefix(nl + 1);
+    std::string_view rem(text), line;
+    while (next_line(rem, line)) {
         if (!avail_bad && !parse_kb_line(line, "MemAvailable:", available)) {
             avail_bad = true;
             available.reset();
@@ -308,17 +317,13 @@ bool group_dirs(const fs::path& root, std::string_view group, std::vector<fs::pa
 }
 
 bool scan_cgroups(const MemoryProbePaths& paths, CgroupScan& out) {
-    std::optional<std::string> v2_group, v1_group;
+    std::optional<std::string_view> v2_group, v1_group;
     std::string groups_text;
     if (!read_proc_file(paths.self_cgroup, groups_text)) {
         v2_group = "/";   // no /proc/self/cgroup: the mount's own top group is still readable
     } else {
-        std::string_view rem_lines(groups_text);
-        while (!rem_lines.empty()) {
-            const size_t nl = rem_lines.find('\n');
-            std::string_view sv = nl == std::string_view::npos ? rem_lines : rem_lines.substr(0, nl);
-            if (nl == std::string_view::npos) rem_lines = {};
-            else rem_lines.remove_prefix(nl + 1);
+        std::string_view rem_lines(groups_text), sv;
+        while (next_line(rem_lines, sv)) {
             if (!sv.empty() && sv.back() == '\r') sv.remove_suffix(1);
             const size_t c1 = sv.find(':');
             const size_t c2 = c1 == std::string_view::npos ? c1 : sv.find(':', c1 + 1);
@@ -326,14 +331,14 @@ bool scan_cgroups(const MemoryProbePaths& paths, CgroupScan& out) {
             const std::string_view controllers = sv.substr(c1 + 1, c2 - c1 - 1);
             const std::string_view group = sv.substr(c2 + 1);
             if (sv.substr(0, c1) == "0" && controllers.empty()) {
-                v2_group = std::string(group);
+                v2_group = group;
                 continue;
             }
             std::string_view rem = controllers;
             while (!rem.empty()) {
                 const size_t comma = rem.find(',');
                 const std::string_view name = comma == std::string_view::npos ? rem : rem.substr(0, comma);
-                if (name == "memory") v1_group = std::string(group);
+                if (name == "memory") v1_group = group;
                 if (comma == std::string_view::npos) break;
                 rem.remove_prefix(comma + 1);
             }
@@ -403,12 +408,8 @@ CacheCredit cache_credit_from_stat(const std::string& stat, uint64_t current, bo
     std::optional<uint64_t> inactive, active;
     bool active_bad = false;
     uint64_t dirty = 0, writeback = 0;
-    std::string_view rem(stat);
-    while (!rem.empty()) {
-        const size_t nl = rem.find('\n');
-        std::string_view line = nl == std::string_view::npos ? rem : rem.substr(0, nl);
-        if (nl == std::string_view::npos) rem = {};
-        else rem.remove_prefix(nl + 1);
+    std::string_view rem(stat), line;
+    while (next_line(rem, line)) {
         std::string_view key, value, extra;
         if (!next_token(line, key) || !next_token(line, value) || next_token(line, extra)) continue;
         uint64_t* target = key == dirty_key ? &dirty : key == writeback_key ? &writeback : nullptr;
@@ -456,12 +457,8 @@ uint64_t locked_own_file_bytes() { return g_locked_own_file_bytes.load(std::memo
 
 std::optional<uint64_t> own_evictable_mapped_bytes(const std::string& status_text, uint64_t locked_file_bytes) {
     std::optional<uint64_t> rss;
-    std::string_view rem(status_text);
-    while (!rem.empty()) {
-        const size_t nl = rem.find('\n');
-        const std::string_view line = nl == std::string_view::npos ? rem : rem.substr(0, nl);
-        if (nl == std::string_view::npos) rem = {};
-        else rem.remove_prefix(nl + 1);
+    std::string_view rem(status_text), line;
+    while (next_line(rem, line)) {
         if (!parse_kb_line(line, "RssFile:", rss)) return {};
     }
     if (!rss) return {};
@@ -478,12 +475,8 @@ const char* memory_source_name(MemorySource source) {
 
 uint64_t zfs_arc_reclaimable_from_text(const std::string& arcstats) {
     std::optional<uint64_t> size, c_min;
-    std::string_view rem(arcstats);
-    while (!rem.empty()) {
-        const size_t nl = rem.find('\n');
-        std::string_view line = nl == std::string_view::npos ? rem : rem.substr(0, nl);
-        if (nl == std::string_view::npos) rem = {};
-        else rem.remove_prefix(nl + 1);
+    std::string_view rem(arcstats), line;
+    while (next_line(rem, line)) {
         std::string_view name, type, data;
         if (!next_token(line, name) || !next_token(line, type) || !next_token(line, data) ||
             (name != "size" && name != "c_min")) continue;

@@ -235,18 +235,37 @@ def report(a: argparse.Namespace) -> int:
     return 0
 
 
+def _atomic_write_json(dest: Path, payload: Any, *, indent: int | None = None, default=None) -> None:
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp",
+            mode="w", encoding="utf-8", delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            json.dump(payload, fh, indent=indent, ensure_ascii=False, default=default)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        _atomic_mod.replace(tmp_path, dest)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def _write_status(path: str | None, payload: dict[str, Any]) -> None:
     if not path:
         return
-    tmp = f"{path}.{os.getpid()}.tmp"
     try:
-        Path(tmp).write_text(json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
-        _atomic_mod.replace(tmp, path)
+        _atomic_write_json(Path(path), payload, default=str)
     except OSError:
-        try:
-            Path(tmp).unlink(missing_ok=True)
-        except OSError:
-            pass
+        pass
 
 
 def minutes_text(seconds: float | None) -> str:
@@ -265,44 +284,33 @@ HY4_NO_TUNING = "Tencent Hy4-Flash needs no tuning: its speed and memory placeme
 INKLING_NO_TUNING = "Inkling-2-Mini needs no tuning: its speed and memory placement are set automatically by strata-inkling."
 
 
-def _is_inkling_target_name(target: str) -> bool:
-    from serve import inkling_kind
+def _is_family_target_name(target: str, family: str, sizes: tuple[str, ...], check_fn) -> bool:
     t = (target or "").strip().lower()
-    if t.startswith("inkling-2-mini") or "/inkling-2-mini" in t or t in ("sq-10", "sq-15", "sq-20"):
+    if t.startswith(family) or f"/{family}" in t or t in sizes:
         return True
     if "/" in t:
         fam, _, size = t.partition("/")
-        if fam.strip() == "inkling-2-mini" or size.strip() in ("sq-10", "sq-15", "sq-20"):
-            return True
-    try:
-        p = Path(target)
-        if p.is_file():
-            raw = json.loads(p.read_text(encoding="utf-8-sig"))
-            if isinstance(raw, dict) and inkling_kind.is_inkling(raw):
-                return True
-    except (OSError, ValueError):
-        pass
-    return False
-
-
-def _is_hy4_target_name(target: str) -> bool:
-    from serve import hy4_kind
-    t = (target or "").strip().lower()
-    if t.startswith("hy4-flash") or "/hy4-flash" in t or t in ("sq-32", "sq-64", "sq-96", "sq-128"):
-        return True
-    if "/" in t:
-        fam, _, size = t.partition("/")
-        if fam.strip() == "hy4-flash" or size.strip() in ("sq-32", "sq-64", "sq-96", "sq-128"):
+        if fam.strip() == family or size.strip() in sizes:
             return True
     try:
         p = Path(target).expanduser()
         if p.is_file():
             raw = json.loads(p.read_text(encoding="utf-8-sig"))
-            if isinstance(raw, dict) and hy4_kind.is_hy4(raw):
+            if isinstance(raw, dict) and check_fn(raw):
                 return True
     except (OSError, ValueError):
         pass
     return False
+
+
+def _is_inkling_target_name(target: str) -> bool:
+    from serve import inkling_kind
+    return _is_family_target_name(target, "inkling-2-mini", ("sq-10", "sq-15", "sq-20"), inkling_kind.is_inkling)
+
+
+def _is_hy4_target_name(target: str) -> bool:
+    from serve import hy4_kind
+    return _is_family_target_name(target, "hy4-flash", ("sq-32", "sq-64", "sq-96", "sq-128"), hy4_kind.is_hy4)
 
 
 # --------------------------------------------------------------------------- tune auto
@@ -345,9 +353,10 @@ def auto(a: argparse.Namespace) -> int:
     if not math.isfinite(a.boot_timeout) or a.boot_timeout <= 0:
         return _fail("--boot-timeout must be a positive finite number of seconds", 2, machine)
     identity = presets.current_identity(cfg, exe=exe)
-    detected = engine_component.detect_backend()
-    detected_backend = detected[0] if isinstance(detected, (list, tuple)) and detected else None
-    backend = (identity.get("engine") or {}).get("backend") or cfg.get("backend") or detected_backend or "cpu"
+    backend = (identity.get("engine") or {}).get("backend") or cfg.get("backend")
+    if not backend:
+        detected = engine_component.detect_backend()
+        backend = (detected[0] if isinstance(detected, (list, tuple)) and detected else None) or "cpu"
     flags = tuning.engine_flag_inventory(Path(exe), wanted=tuning.dimension_flags() | tune_knobs.arm_flags())
     opts = autotune.Options(mode=a.mode, goal=goal, reserve_mib=reserve, ram_wish_pct=a.leave_ram, use=a.use,
                             allow_placement=a.allow_small_differences, allow_nonrepeatable=a.allow_not_repeatable,
@@ -434,10 +443,7 @@ def auto(a: argparse.Namespace) -> int:
     account_saved = tune_report.save(tune_report.build(out, saved["name"] if saved else None))
     state.update({"state": "done", "result": out, "stage": "done"})
     _write_status(a.status_file, state)
-    if machine:
-        print(json.dumps({"schema_version": 1, "ok": True, "result": out}, ensure_ascii=False, default=str))
-    else:
-        print(_human_result(out, saved) + (f"\n  {tune_report.POINTER}" if account_saved else ""))
+    _print({"result": out}, machine, _human_result(out, saved) + (f"\n  {tune_report.POINTER}" if account_saved else ""))
     return {"improved": 0, "default_confirmed": 0, "cancelled": 130}.get(result.outcome, 6)
 
 
@@ -464,14 +470,13 @@ def _human_result(r: dict[str, Any], saved: dict[str, Any] | None) -> str:
         lines.append(f"Done in {r['seconds'] / 60:.0f} min: +{r['gain_pct']:.0f}% faster answers"
                      + (f", saved as '{saved['name']}'." if saved else "."))
         s = r["settings"]
-        shown = {**{k: v for k, v in s["args"].items()}, **s["env"], **{f"per request {k}": v for k, v in s["per_request"].items()}}
+        shown = {**s["args"], **s["env"], **{f"per request {k}": v for k, v in s["per_request"].items()}}
         lines.append("  Changed: " + ", ".join(f"{k} {v}" for k, v in shown.items()))
         if (r.get("concurrency") or 1) > 1:
             lines.append(f"  Measured with {r['concurrency']} requests at once.")
         lines.append(f"  Measured: {r['base'].get('decode_tok_s')} -> {r['chosen'].get('decode_tok_s')} tok/s "
                      f"({r['faster_pairs']} of {r['pairs']} pairs faster)")
-        from strata_control.tune_knobs import ANSWER_NOTICE
-        from strata_control.tune_knobs import ANSWER_NOTICE_UNSTEADY
+        from strata_control.tune_knobs import ANSWER_NOTICE, ANSWER_NOTICE_UNSTEADY
         unsteady = r["answers"].get("default_repeatable") is False and r["answers"]["class"] in ANSWER_NOTICE_UNSTEADY
         lines.append("  " + (ANSWER_NOTICE_UNSTEADY if unsteady else ANSWER_NOTICE).get(r["answers"]["class"], ""))
     else:
@@ -530,17 +535,7 @@ def presets_command(a: argparse.Namespace) -> int:
         if cmd == "export":
             data = presets.export_preset(a.preset)
             if a.file:
-                dest = Path(a.file)
-                tmp = dest.with_name(f"{dest.name}.{os.getpid()}.tmp")
-                try:
-                    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-                    _atomic_mod.replace(tmp, dest)
-                except BaseException:
-                    try:
-                        tmp.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    raise
+                _atomic_write_json(Path(a.file), data, indent=2)
                 return _print({"file": a.file}, machine, f"Wrote {a.file}")
             print(json.dumps(data, indent=2, ensure_ascii=False))
             return 0
@@ -641,6 +636,8 @@ def _status(a: argparse.Namespace, machine: bool) -> int:
 def _recheck(a: argparse.Namespace, machine: bool) -> int:
     from strata_control import autotune, presets, tune_knobs, tuning
     from strata_control.tune_session import WorkerSession
+    if not math.isfinite(a.boot_timeout) or a.boot_timeout <= 0:
+        return _fail("--boot-timeout must be a positive finite number of seconds", 2, machine)
     preset = presets.find(a.preset)
     _path, cfg = _load_target(a.target)
     exe = _engine_exe(cfg)
@@ -679,11 +676,12 @@ def _recheck(a: argparse.Namespace, machine: bool) -> int:
                            progress=progress)
     out["identity"] = ident
     updated = presets.record_recheck(preset["id"], out)
-    state.update({"state": "done", "result": {k: v for k, v in out.items() if k != "identity"}})
+    public_out = {k: v for k, v in out.items() if k != "identity"}
+    state.update({"state": "done", "result": public_out})
     _write_status(a.status_file, state)
     human = {"keep": "Still as fast as when it was saved. Kept.",
              "retune": "Not as fast as before: " + str(out.get("reason")) + "\nYou can tune again with: strata tune auto",
              "inconclusive": "Could not tell (the PC was busy). Kept; try again later."}.get(
                  out.get("verdict"), str(out.get("reason") or out.get("verdict") or "Re-check finished."))
-    return _print({"verdict": out["verdict"], "reason": out.get("reason"), "result": {k: v for k, v in out.items() if k != "identity"},
+    return _print({"verdict": out["verdict"], "reason": out.get("reason"), "result": public_out,
                    "preset": _summary(updated)}, machine, human)

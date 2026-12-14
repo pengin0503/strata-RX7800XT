@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import shutil
 import sys
@@ -72,6 +73,8 @@ def is_enabled(enabled: bool | None = None, env: Mapping[str, str] | None = None
 
 def thresholds(total: int) -> tuple[int, int]:
     """Free-byte thresholds for warn and danger levels (absolute floors + scaled ceilings)."""
+    if isinstance(total, bool) or not isinstance(total, (int, float)) or not math.isfinite(total):
+        total = 0
     total = max(0, int(total))
     warn = min(int(0.25 * total), max(20 * G, int(0.10 * total)))
     danger = min(int(0.10 * total), max(8 * G, int(0.03 * total)))
@@ -367,7 +370,7 @@ class Watcher:
         """Explicit opt-in state writer; never invoked unless persist_state=True."""
         if not self.persist_state or self.state_path is None:
             return
-        state = self.state_path
+        state = Path(self.state_path)
         tmp_name: str | None = None
         fd: int | None = None
         fd_owned = False
@@ -382,7 +385,7 @@ class Watcher:
                 os.fsync(stream.fileno())
             os.replace(tmp_name, state)
             tmp_name = None
-        except (OSError, ValueError):
+        except (OSError, ValueError, TypeError):
             pass
         finally:
             if fd_owned and fd is not None:
@@ -460,6 +463,8 @@ def read_state(state_path: Path | None = None) -> dict[str, object]:
         return dict(_EMPTY)
     try:
         data = json.loads(state_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return dict(_EMPTY)
         return dict(_EMPTY, **{k: v for k, v in data.items() if k in _EMPTY})
     except (OSError, ValueError, TypeError):
         return dict(_EMPTY)

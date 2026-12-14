@@ -92,8 +92,9 @@ inline QsaIndexerInt8Config qsa_indexer_int8_config_from_env() noexcept {
         cfg.use_fp16_scale = false;
     }
     if (const char* v = strata::common::default_env_lookup("STRATA_QSA_INDEXER_INT8_MARGIN"); v != nullptr && v[0] != '\0') {
-        const long long m = std::strtoll(v, nullptr, 10);
-        if (m >= 0 && m <= 65536) {
+        char* end = nullptr;
+        const long long m = std::strtoll(v, &end, 10);
+        if (end != v && *end == '\0' && m >= 0 && m <= 65536) {
             cfg.coarse_margin = static_cast<int64_t>(m);
         }
     }
@@ -121,7 +122,7 @@ static_assert(sizeof(QsaIdxBlockInt8Fp32) == kBlockBytesInt8Fp32,
 // Memory footprint helpers
 inline constexpr int64_t idx_pooled_blocks_for_ctx(int64_t ctx_tokens,
                                                    int64_t idx_block = kIdxBlockCells) noexcept {
-    return (ctx_tokens > 0 && idx_block > 0) ? ((ctx_tokens + idx_block - 1) / idx_block) : 0;
+    return (ctx_tokens > 0 && idx_block > 0) ? ((ctx_tokens - 1) / idx_block + 1) : 0;
 }
 
 inline constexpr uint64_t idx_pooled_fp32_bytes(int64_t n_qsa_layers, int64_t n_blocks) noexcept {
@@ -482,6 +483,32 @@ inline float query_error_coeff(const float* q_idx) noexcept {
     return static_cast<float>(coeff * 1.001);
 }
 
+namespace detail {
+
+struct ExactScoreEntry {
+    uint32_t key;
+    int32_t  id;
+    float    score;
+};
+
+inline void emit_topk_exact(std::vector<ExactScoreEntry>& entries,
+                            int64_t k,
+                            std::vector<int32_t>& out_block_ids,
+                            std::vector<float>* out_scores) {
+    std::partial_sort(entries.begin(), entries.begin() + static_cast<std::ptrdiff_t>(k), entries.end(),
+                      [](const ExactScoreEntry& a, const ExactScoreEntry& b) {
+                          return (a.key != b.key) ? (a.key > b.key) : (a.id < b.id);
+                      });
+    out_block_ids.resize(static_cast<size_t>(k));
+    if (out_scores != nullptr) out_scores->resize(static_cast<size_t>(k));
+    for (int64_t i = 0; i < k; ++i) {
+        out_block_ids[static_cast<size_t>(i)] = entries[static_cast<size_t>(i)].id;
+        if (out_scores != nullptr) (*out_scores)[static_cast<size_t>(i)] = entries[static_cast<size_t>(i)].score;
+    }
+}
+
+}  // namespace detail
+
 // Exact FP32 reference Top-K block selection (descending by `order_key_f32`, ties broken by lowest block ID)
 inline void select_topk_blocks_fp32_ref(const float* pooled_fp32,
                                         const float* q_idx,
@@ -494,31 +521,12 @@ inline void select_topk_blocks_fp32_ref(const float* pooled_fp32,
     if (n_blocks <= 0 || top_k <= 0 || pooled_fp32 == nullptr || q_idx == nullptr) return;
 
     const int64_t k = std::min(top_k, n_blocks);
-    struct Entry {
-        uint32_t key;
-        int32_t  id;
-        float    score;
-    };
-    std::vector<Entry> entries(static_cast<size_t>(n_blocks));
+    std::vector<detail::ExactScoreEntry> entries(static_cast<size_t>(n_blocks));
     for (int64_t b = 0; b < n_blocks; ++b) {
         const float sc = score_idx_block_fp32(q_idx, pooled_fp32 + b * kIdxDim);
         entries[static_cast<size_t>(b)] = {order_key_f32(sc), static_cast<int32_t>(b), sc};
     }
-
-    auto cmp = [](const Entry& a, const Entry& b) {
-        if (a.key != b.key) return a.key > b.key;
-        return a.id < b.id;
-    };
-    std::partial_sort(entries.begin(), entries.begin() + static_cast<std::ptrdiff_t>(k), entries.end(), cmp);
-
-    out_block_ids.resize(static_cast<size_t>(k));
-    if (out_scores != nullptr) out_scores->resize(static_cast<size_t>(k));
-    for (int64_t i = 0; i < k; ++i) {
-        out_block_ids[static_cast<size_t>(i)] = entries[static_cast<size_t>(i)].id;
-        if (out_scores != nullptr) {
-            (*out_scores)[static_cast<size_t>(i)] = entries[static_cast<size_t>(i)].score;
-        }
-    }
+    detail::emit_topk_exact(entries, k, out_block_ids, out_scores);
 }
 
 struct TwoPassStats {
@@ -573,11 +581,11 @@ inline TwoPassSelectResult select_topk_blocks_two_pass_int8(const Int8BlockT* po
 
     struct CoarseEntry {
         uint32_t key;
-        float    score;
-        float    eps;
+        float    ub;
     };
     std::vector<CoarseEntry> coarse(static_cast<size_t>(n_blocks));
-    std::vector<float> lower_bounds(static_cast<size_t>(n_blocks));
+    std::vector<float> lower_bounds;
+    if (exact_bound_closure) lower_bounds.resize(static_cast<size_t>(n_blocks));
 
     const float kInf = std::numeric_limits<float>::infinity();
 
@@ -585,15 +593,19 @@ inline TwoPassSelectResult select_topk_blocks_two_pass_int8(const Int8BlockT* po
     for (int64_t b = 0; b < n_blocks; ++b) {
         const float s = block_scale(pooled_int8[b]);
         if (!std::isfinite(s) || s < 0.0f) {
-            coarse[static_cast<size_t>(b)] = {0u, 0.0f, kInf};
-            lower_bounds[static_cast<size_t>(b)] = -kInf;
+            coarse[static_cast<size_t>(b)] = {0u, kInf};
+            if (exact_bound_closure) lower_bounds[static_cast<size_t>(b)] = -kInf;
             continue;
         }
         const float sc = score_idx_block_int8(q_idx, pooled_int8[b]);
-        const float eps = q_coeff * s + 1e-5f * (1.0f + std::fabs(sc));
-        const float lb = sc - eps;
-        coarse[static_cast<size_t>(b)] = {order_key_f32(sc), sc, eps};
-        lower_bounds[static_cast<size_t>(b)] = std::isnan(lb) ? -kInf : lb;
+        if (exact_bound_closure) {
+            const float eps = q_coeff * s + 1e-5f * (1.0f + std::fabs(sc));
+            const float lb = sc - eps;
+            coarse[static_cast<size_t>(b)] = {order_key_f32(sc), sc + eps};
+            lower_bounds[static_cast<size_t>(b)] = std::isnan(lb) ? -kInf : lb;
+        } else {
+            coarse[static_cast<size_t>(b)] = {order_key_f32(sc), sc};
+        }
     }
 
     // K-th largest guaranteed lower bound T_lb:
@@ -606,7 +618,7 @@ inline TwoPassSelectResult select_topk_blocks_two_pass_int8(const Int8BlockT* po
         t_lb = *kth_it;
     }
 
-    // Select top-(K + margin) by coarse order_key (strict weak ordering even with edge values)
+    // Select top-(K + margin) by coarse order_key in-place in `order`, then compact closure extras
     res.stats.coarse_candidates = base_cand;
 
     std::vector<int32_t> order(static_cast<size_t>(n_blocks));
@@ -614,66 +626,36 @@ inline TwoPassSelectResult select_topk_blocks_two_pass_int8(const Int8BlockT* po
     auto coarse_cmp = [&](int32_t a, int32_t b) {
         const uint32_t ka = coarse[static_cast<size_t>(a)].key;
         const uint32_t kb = coarse[static_cast<size_t>(b)].key;
-        if (ka != kb) return ka > kb;
-        return a < b;
+        return (ka != kb) ? (ka > kb) : (a < b);
     };
     std::nth_element(order.begin(),
                      order.begin() + static_cast<std::ptrdiff_t>(base_cand),
                      order.end(),
                      coarse_cmp);
 
-    std::vector<uint8_t> is_cand(static_cast<size_t>(n_blocks), 0u);
-    std::vector<int32_t> candidates;
-    candidates.reserve(static_cast<size_t>(base_cand));
-    for (int64_t i = 0; i < base_cand; ++i) {
-        const int32_t id = order[static_cast<size_t>(i)];
-        is_cand[static_cast<size_t>(id)] = 1u;
-        candidates.push_back(id);
-    }
-
-    // Rigorous closure: add any remaining block whose upper bound reaches T_lb (or is non-finite)
-    int64_t extra = 0;
+    // Rigorous closure: compact any remaining block whose upper bound reaches T_lb (or is non-finite)
+    int64_t cand_count = base_cand;
     if (exact_bound_closure) {
-        for (int64_t b = 0; b < n_blocks; ++b) {
-            if (is_cand[static_cast<size_t>(b)]) continue;
-            const auto& ce = coarse[static_cast<size_t>(b)];
-            const float ub = ce.score + ce.eps;
+        for (int64_t i = base_cand; i < n_blocks; ++i) {
+            const int32_t id = order[static_cast<size_t>(i)];
+            const float ub = coarse[static_cast<size_t>(id)].ub;
             if (!std::isfinite(ub) || ub >= t_lb) {
-                is_cand[static_cast<size_t>(b)] = 1u;
-                candidates.push_back(static_cast<int32_t>(b));
-                ++extra;
+                order[static_cast<size_t>(cand_count++)] = id;
             }
         }
     }
-    res.stats.bound_extra_added = extra;
-    res.stats.candidates_rescored = static_cast<int64_t>(candidates.size());
-    res.stats.rescore_ratio = static_cast<double>(candidates.size()) / static_cast<double>(n_blocks);
+    res.stats.bound_extra_added = cand_count - base_cand;
+    res.stats.candidates_rescored = cand_count;
+    res.stats.rescore_ratio = static_cast<double>(cand_count) / static_cast<double>(n_blocks);
 
     // Pass 2: Exact FP32 rescore on candidates only
-    struct ExactEntry {
-        uint32_t key;
-        int32_t  id;
-        float    score;
-    };
-    std::vector<ExactEntry> exact(candidates.size());
-    for (size_t i = 0; i < candidates.size(); ++i) {
-        const int32_t id = candidates[i];
+    std::vector<detail::ExactScoreEntry> exact(static_cast<size_t>(cand_count));
+    for (int64_t i = 0; i < cand_count; ++i) {
+        const int32_t id = order[static_cast<size_t>(i)];
         const float sc = score_idx_block_fp32(q_idx, pooled_fp32_exact + static_cast<int64_t>(id) * kIdxDim);
-        exact[i] = {order_key_f32(sc), id, sc};
+        exact[static_cast<size_t>(i)] = {order_key_f32(sc), id, sc};
     }
-
-    auto exact_cmp = [](const ExactEntry& a, const ExactEntry& b) {
-        if (a.key != b.key) return a.key > b.key;
-        return a.id < b.id;
-    };
-    std::partial_sort(exact.begin(), exact.begin() + static_cast<std::ptrdiff_t>(k), exact.end(), exact_cmp);
-
-    res.block_ids.resize(static_cast<size_t>(k));
-    res.scores.resize(static_cast<size_t>(k));
-    for (int64_t i = 0; i < k; ++i) {
-        res.block_ids[static_cast<size_t>(i)] = exact[static_cast<size_t>(i)].id;
-        res.scores[static_cast<size_t>(i)] = exact[static_cast<size_t>(i)].score;
-    }
+    detail::emit_topk_exact(exact, k, res.block_ids, &res.scores);
     return res;
 }
 

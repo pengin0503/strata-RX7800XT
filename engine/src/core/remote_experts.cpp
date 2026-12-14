@@ -102,6 +102,11 @@ bool check(cudaError_t result, const char* what, std::string& err, int device) {
     err = dev_prefix(device) + what + ": " + cudaGetErrorString(result);
     return false;
 }
+
+bool remote_spin_enabled() {
+    const char* spin = std::getenv("STRATA_REMOTE_SPIN");
+    return !(spin != nullptr && spin[0] == '0');
+}
 } // namespace
 
 RemoteExperts::~RemoteExperts() { close(); }
@@ -118,8 +123,7 @@ bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
         return false;
     }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
-    const char* spin = std::getenv("STRATA_REMOTE_SPIN");
-    if (!(spin && spin[0] == '0')) cudaInitDevice(device, cudaDeviceScheduleSpin | cudaDeviceMapHost, 0);
+    if (remote_spin_enabled()) cudaInitDevice(device, cudaDeviceScheduleSpin | cudaDeviceMapHost, 0);
     cudaGetLastError();
 #endif
     DeviceScope scope(device);
@@ -443,9 +447,7 @@ bool RemoteExperts::finish(float* out, std::string& err) {
     if (!scope.ok) { err = scope.error(device_); return false; }
     const auto w0 = std::chrono::steady_clock::now();
 #if defined(STRATA_USE_HIP)
-    const char* spin_env = std::getenv("STRATA_REMOTE_SPIN");
-    const bool spin = !(spin_env != nullptr && spin_env[0] == '0');
-    if (spin) {
+    if (remote_spin_enabled()) {
         cudaError_t e;
         while ((e = cudaStreamQuery(stream_)) == cudaErrorNotReady) {
             strata_cpu_pause();

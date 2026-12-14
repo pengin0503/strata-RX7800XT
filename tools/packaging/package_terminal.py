@@ -43,6 +43,7 @@ only there. `packaging/smoke_terminal.py <archive>` extracts one into a clean en
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -142,6 +143,12 @@ INSTALLER_METAL_TOOLS = ("metal_repack", "stream_experts")
 #: packages the bundle must import after the install (the API server's and the CLI's).
 PROBE = "import jinja2, yaml, regex, psutil, requests, numpy, PIL, tqdm; print('deps ok')"
 
+_LOCK_LINE_RE = re.compile(r"^([A-Za-z0-9_.-]+)==([^\s\\]+)")
+_PKG_NORM_RE = re.compile(r"[-_.]+")
+_PIP_BIN_RE = re.compile(r"pip(3(\.\d+)*)?(\.exe)?", re.IGNORECASE)
+_SHA40_RE = re.compile(r"[0-9a-fA-F]{40}")
+_CMAKE_VER_RE = re.compile(r"^\s*project\([^)]*?VERSION\s+([0-9]+(?:\.[0-9]+)+)", re.MULTILINE)
+
 
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -199,9 +206,10 @@ def fetch_python(target: str, cache: Path) -> Path:
     archive = cache / pin["file"].replace("+", "_")
     if not archive.exists():
         print(f"fetching the pinned CPython from {pin['url']}")
-        part = archive.with_suffix(archive.suffix + ".part")
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{archive.name}.", suffix=".part", dir=str(cache))
+        part = Path(tmp_name)
         try:
-            with urllib.request.urlopen(pin["url"], timeout=120) as resp, part.open("wb") as fh:
+            with urllib.request.urlopen(pin["url"], timeout=120) as resp, os.fdopen(fd, "wb") as fh:
                 shutil.copyfileobj(resp, fh, length=1 << 20)
                 fh.flush()
                 os.fsync(fh.fileno())
@@ -247,10 +255,8 @@ def prune_python_stdlib(root: Path, target: str) -> list[str]:
         else:
             path.unlink()
 
-    if (py_root / "include").exists() or (py_root / "include").is_symlink():
-        remove(py_root / "include")
-    if (py_root / "tcl").exists() or (py_root / "tcl").is_symlink():
-        remove(py_root / "tcl")
+    remove(py_root / "include")
+    remove(py_root / "tcl")
     for mod in ("idlelib", "turtledemo", "tkinter", "ensurepip"):
         remove(lib / mod)
     if windows:
@@ -287,9 +293,9 @@ def lock_for(target: str) -> Path:
 def lock_names(lock: Path) -> dict[str, str]:
     out = {}
     for line in lock.read_text(encoding="utf-8").splitlines():
-        m = re.match(r"^([A-Za-z0-9_.-]+)==([^\s\\]+)", line)
+        m = _LOCK_LINE_RE.match(line)
         if m:
-            out[re.sub(r"[-_.]+", "-", m.group(1)).lower()] = m.group(2)
+            out[_PKG_NORM_RE.sub("-", m.group(1)).lower()] = m.group(2)
     return out
 
 
@@ -309,7 +315,7 @@ def install_locked(py: Path, lock: Path, root: Path, wheelhouse: Path | None = N
     listed = subprocess.run([str(py), "-m", "pip", "list", "--format=json", "--isolated"], check=True,
                             timeout=60, cwd=str(root), env=env, capture_output=True, text=True,
                             encoding="utf-8", errors="replace").stdout
-    have = {re.sub(r"[-_.]+", "-", d["name"]).lower(): d["version"] for d in json.loads(listed)}
+    have = {_PKG_NORM_RE.sub("-", d["name"]).lower(): d["version"] for d in json.loads(listed)}
     want = lock_names(lock)
     extra = {k: v for k, v in have.items() if k not in want and k not in ("pip", "setuptools", "wheel")}
     wrong = {k: (want[k], have.get(k)) for k in want if have.get(k) != want[k]}
@@ -331,6 +337,8 @@ def drop_build_path_launchers(root: Path, staging: Path, target: str) -> list[st
         return gone
     needle = str(staging).encode()
     bindir = root / "python" / "bin"
+    if not bindir.is_dir():
+        return gone
     for f in sorted(bindir.iterdir()):
         if f.is_symlink() or not f.is_file():
             continue
@@ -372,7 +380,7 @@ def drop_pip(root: Path, target: str) -> dict:
     bindir = root / "python" / ("Scripts" if windows else "bin")
     if bindir.is_dir():
         for f in sorted(bindir.iterdir()):
-            if re.fullmatch(r"pip(3(\.\d+)*)?(\.exe)?", f.name, re.IGNORECASE):
+            if _PIP_BIN_RE.fullmatch(f.name):
                 remove(f)
     return {"version": version, "paths": gone}
 
@@ -404,9 +412,18 @@ def add_sitecustomize(root: Path, target: str) -> str:
     return path.relative_to(root).as_posix()
 
 
+def _ast_imported_roots(source: Path) -> set[str]:
+    roots: set[str] = set()
+    for node in ast.walk(ast.parse(source.read_text(encoding="utf-8-sig"))):
+        if isinstance(node, ast.Import):
+            roots.update(a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            roots.add(node.module.split(".")[0])
+    return roots
+
+
 def local_imports(folder: Path, entry: tuple[str, ...]) -> list[str]:
     """The tools/ modules `entry` imports, transitively (static: import and from-import statements)."""
-    import ast
     seen: set[str] = set()
     todo = list(entry)
     while todo:
@@ -418,27 +435,21 @@ def local_imports(folder: Path, entry: tuple[str, ...]) -> list[str]:
         if not source.exists():
             raise SystemExit(f"installer tool missing: tools/{name}.py")
         sub = name.rsplit("/", 1)[0] + "/" if "/" in name else ""     # (a nested tool imports its neighbours first)
-        for node in ast.walk(ast.parse(source.read_text(encoding="utf-8-sig"))):
-            names = [a.name.split(".")[0] for a in node.names] if isinstance(node, ast.Import) else                 [node.module.split(".")[0]] if isinstance(node, ast.ImportFrom) and node.module and node.level == 0 else []
-            for m in names:
-                for rel in ((sub + m,) if sub else ()) + (m,):
-                    if (folder / "tools" / f"{rel}.py").exists():
-                        if rel not in seen:
-                            todo.append(rel)
-                        break
+        for m in _ast_imported_roots(source):
+            for rel in ((sub + m,) if sub else ()) + (m,):
+                if (folder / "tools" / f"{rel}.py").exists():
+                    if rel not in seen:
+                        todo.append(rel)
+                    break
     return sorted(seen)
 
 
 def setup_tool_imports(source: Path = ROOT) -> list[str]:
     """The `tools/<name>.py` modules that the installer files import (any import statement, at any depth: setup.py imports most of them
     inside functions after putting tools/ on sys.path). tools/hip and tools/image hold engine-install code that Control's mode never runs."""
-    import ast
     found: set[str] = set()
     for name in INSTALLER_FILES:
-        for node in ast.walk(ast.parse((source / name).read_text(encoding="utf-8-sig"))):
-            names = [a.name.split(".")[0] for a in node.names] if isinstance(node, ast.Import) else \
-                [node.module.split(".")[0]] if isinstance(node, ast.ImportFrom) and node.module and node.level == 0 else []
-            found.update(m for m in names if (source / "tools" / f"{m}.py").exists())
+        found.update(m for m in _ast_imported_roots(source / name) if (source / "tools" / f"{m}.py").exists())
     return sorted(found)
 
 
@@ -486,6 +497,24 @@ def add_installer(folder: Path, source: Path = ROOT) -> dict:
             "mode": "STRATA_CONTROL_INSTALL=1: downloads the chosen model, prepares it, installs no package and no engine"}
 
 
+def _safe_extract_tar(tf: tarfile.TarFile, dest: Path) -> None:
+    if hasattr(tarfile, "tar_filter"):
+        tf.extractall(dest, filter="tar")
+        return
+    base = dest.resolve()
+    for member in tf.getmembers():
+        if member.isdev() or member.isfifo():
+            raise SystemExit(f"refusing unsafe tar special file: {member.name}")
+        target = (base / member.name).resolve()
+        if target != base and base not in target.parents:
+            raise SystemExit(f"refusing tar path traversal: {member.name}")
+        if member.issym() or member.islnk():
+            link_target = (target.parent / member.linkname).resolve() if member.issym() else (base / member.linkname).resolve()
+            if link_target != base and base not in link_target.parents:
+                raise SystemExit(f"refusing tar link traversal: {member.name} -> {member.linkname}")
+    tf.extractall(dest)
+
+
 def write_archive(root: Path, name: str, out_dir: Path, kind: str) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     ext = ".zip" if kind == "zip" else ".tar.gz"
@@ -515,14 +544,14 @@ def build_commit(explicit: str | None = None) -> str | None:
     copies the files without .git and without git), or `git rev-parse HEAD` of the source tree. None when none of them gives
     40 hex digits (a tree copy without .git)."""
     for candidate in (explicit, os.environ.get("STRATA_COMMIT"), os.environ.get("STRATA_BUILD_COMMIT")):
-        if candidate and re.fullmatch(r"[0-9a-fA-F]{40}", candidate.strip()):
+        if candidate and _SHA40_RE.fullmatch(candidate.strip()):
             return candidate.strip().lower()
     try:
         out = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True,
                              encoding="utf-8", errors="replace", timeout=20).stdout.strip().lower()
     except (OSError, subprocess.SubprocessError):   # no git installed or timeout
         return None
-    return out if re.fullmatch(r"[0-9a-f]{40}", out) else None
+    return out if _SHA40_RE.fullmatch(out) else None
 
 
 def source_commit() -> str:
@@ -578,10 +607,7 @@ def main() -> int:
     try:
         print("unpacking the interpreter")
         with tarfile.open(archive) as tf:
-            if hasattr(tarfile, "tar_filter"):
-                tf.extractall(root, filter="tar")
-            else:
-                tf.extractall(root)
+            _safe_extract_tar(tf, root)
         py = root / pin["python"]
         if not py.exists():
             raise SystemExit(f"the archive did not produce {py}")
@@ -685,13 +711,12 @@ def _source_version() -> str:
     text = (REPO / "engine" / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace")
     # `project(strata VERSION 0.1.44.1 LANGUAGES C CXX ...)` - the version is a dotted run of numbers and must be
     # read as one. Taking "everything after VERSION" yields "0.1.44.1.LANGUAGES.CXX".
-    m = re.search(r"^\s*project\([^)]*?VERSION\s+([0-9]+(?:\.[0-9]+)+)", text, re.MULTILINE)
+    m = _CMAKE_VER_RE.search(text)
     return m.group(1) if m else "0.0.0"
 
 
 def _readme(version: str, target: str) -> str:
     win = target.startswith("windows")
-    ext = "zip" if win else "tar.gz"
     stem = f"strata-terminal-{version}-{target}"
     if win:
         install = f"""    Expand-Archive {stem}.zip .

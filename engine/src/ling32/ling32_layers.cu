@@ -33,6 +33,20 @@ __device__ __forceinline__ void rowdot1(const uint8_t* rowp, int K, const void* 
     acc = a[0];
 }
 
+template <bool Q8>
+__device__ __forceinline__ float rowdot1_dispatch(int code, const uint8_t* rowp, int K, const void* act, int lane) {
+    float acc = 0.0f;
+    switch (code) {
+    case 2: rowdot1<2, Q8>(rowp, K, act, lane, acc); break;
+    case 3: rowdot1<3, Q8>(rowp, K, act, lane, acc); break;
+    case 4: rowdot1<4, Q8>(rowp, K, act, lane, acc); break;
+    case 5: rowdot1<5, Q8>(rowp, K, act, lane, acc); break;
+    case 6: rowdot1<6, Q8>(rowp, K, act, lane, acc); break;
+    default: rowdot1<8, Q8>(rowp, K, act, lane, acc); break;
+    }
+    return acc;
+}
+
 // pair p = token * top_k + slot; DN = false: gu[p][r] = W_gu(row r) . act[token] (rows 2I, K = D);  DN = true: ye[p][r] = W_dn(row r) . act2[p] (rows D, K = I)
 // ------------------------------------------------------------------------------------------------ the routed experts of a single token in ONE kernel
 // gate/up GEMV -> swiglu / S_xd / FWHT-128 -> down GEMV of the 8 experts, bit-identical to moe_gemv_kernel (gu), moe_act_kernel and moe_gemv_kernel (down): a persistent grid takes work units from a queue
@@ -70,16 +84,7 @@ __global__ void __launch_bounds__(192) moe_experts_fused_kernel(const uint8_t* _
                 const int code = d.gu_code;
                 const int sbb = dev::sk_sb_bytes(code);
                 const uint8_t* rowp = slab + 2 * I + static_cast<size_t>(row) * (D >> 8) * sbb;
-                float acc = 0.0f;
-                switch (code) {
-                case 2: rowdot1<2, false>(rowp, D, act_in, lane, acc); break;
-                case 3: rowdot1<3, false>(rowp, D, act_in, lane, acc); break;
-                case 4: rowdot1<4, false>(rowp, D, act_in, lane, acc); break;
-                case 5: rowdot1<5, false>(rowp, D, act_in, lane, acc); break;
-                case 6: rowdot1<6, false>(rowp, D, act_in, lane, acc); break;
-                default: rowdot1<8, false>(rowp, D, act_in, lane, acc); break;
-                }
-                acc = warp_sum(acc);
+                const float acc = warp_sum(rowdot1_dispatch<false>(code, rowp, D, act_in, lane));
                 if (lane == 0) gu[static_cast<size_t>(p) * rows1 + row] = acc;
             }
             __syncthreads();
@@ -123,16 +128,7 @@ __global__ void __launch_bounds__(192) moe_experts_fused_kernel(const uint8_t* _
                 const int code = d.dn_code;
                 const int sbb = dev::sk_sb_bytes(code);
                 const uint8_t* rowp = slab + d.dn_off + static_cast<size_t>(row) * (I >> 8) * sbb;
-                float acc = 0.0f;
-                switch (code) {
-                case 2: rowdot1<2, false>(rowp, I, act_s, lane, acc); break;
-                case 3: rowdot1<3, false>(rowp, I, act_s, lane, acc); break;
-                case 4: rowdot1<4, false>(rowp, I, act_s, lane, acc); break;
-                case 5: rowdot1<5, false>(rowp, I, act_s, lane, acc); break;
-                case 6: rowdot1<6, false>(rowp, I, act_s, lane, acc); break;
-                default: rowdot1<8, false>(rowp, I, act_s, lane, acc); break;
-                }
-                acc = warp_sum(acc);
+                const float acc = warp_sum(rowdot1_dispatch<false>(code, rowp, I, act_s, lane));
                 if (lane == 0) ye[static_cast<size_t>(p) * D + row] = acc;
             }
         }
@@ -162,19 +158,10 @@ __global__ void __launch_bounds__(128, 4) moe_gemv_kernel(const uint8_t* __restr
     if (!slab) return;   // a null entry of the table: this expert belongs to another pass of the layer (tiering)
     const int code = DN ? d.dn_code : d.gu_code;
     const int sbb = dev::sk_sb_bytes(code);
-    const uint8_t* rowp = slab + (DN ? d.dn_off : 0) + (DN ? 0 : 2 * (rows / 2)) /* S_xd: I fp16 = 2I bytes = rows bytes (rows = 2I) */ + static_cast<size_t>(row) * (K >> 8) * sbb;
+    const uint8_t* rowp = slab + (DN ? d.dn_off : 0) + (DN ? 0 : (rows & ~1)) /* S_xd: I fp16 = 2I bytes = rows bytes (rows = 2I) */ + static_cast<size_t>(row) * (K >> 8) * sbb;
     const size_t a_off = static_cast<size_t>(DN ? p : token);
     const void* a = Q8 ? static_cast<const void*>(static_cast<const Q8Blk*>(act) + a_off * (K >> 6)) : static_cast<const void*>(static_cast<const float*>(act) + a_off * K);
-    float acc = 0.0f;
-    switch (code) {
-    case 2: rowdot1<2, Q8>(rowp, K, a, lane, acc); break;
-    case 3: rowdot1<3, Q8>(rowp, K, a, lane, acc); break;
-    case 4: rowdot1<4, Q8>(rowp, K, a, lane, acc); break;
-    case 5: rowdot1<5, Q8>(rowp, K, a, lane, acc); break;
-    case 6: rowdot1<6, Q8>(rowp, K, a, lane, acc); break;
-    default: rowdot1<8, Q8>(rowp, K, a, lane, acc); break;
-    }
-    acc = warp_sum(acc);
+    const float acc = warp_sum(rowdot1_dispatch<Q8>(code, rowp, K, a, lane));
     if (lane == 0) out[static_cast<size_t>(p) * rows + row] = acc;
 }
 
@@ -194,7 +181,7 @@ __global__ void __launch_bounds__(512) moe_act_kernel(const uint8_t* __restrict_
         v[i] = swiglu1(g[e], g[I + e], lim, post_silu) / __half2float(sxd[e]);
     }
     fwht128_warp(v, lane);
-    if (Q8) q8_store_warp(v, lane, static_cast<Q8Blk*>(out) + (static_cast<size_t>(p) * (I / 64) + b * 2));
+    if (Q8) q8_store_warp(v, lane, static_cast<Q8Blk*>(out) + (static_cast<size_t>(p) * (I >> 6) + b * 2));
     else *reinterpret_cast<float4*>(static_cast<float*>(out) + static_cast<size_t>(p) * I + b * 128 + lane * 4) = make_float4(v[0], v[1], v[2], v[3]);
 }
 
@@ -233,7 +220,7 @@ __global__ void __launch_bounds__(256, 2) moe_combine_norm_kernel(float* __restr
     int n = 0;
     for (int d = threadIdx.x; d < D; d += 256, ++n) {
         float s = 0.0f;
-        for (int k = 0; k < top_k; ++k) s += w[t * top_k + k] * ye[(static_cast<size_t>(t) * top_k + k) * D + d];
+        for (int k = 0; k < top_k; ++k) s += w[static_cast<size_t>(t) * top_k + k] * ye[(static_cast<size_t>(t) * top_k + k) * D + d];
         const size_t at = static_cast<size_t>(t) * D + d;
         const float v = (ysh ? x[at] + ysh[at] : x[at]) + s;
         x[at] = v;
@@ -259,7 +246,7 @@ __global__ void __launch_bounds__(256, 4) moe_combine_kernel(float* __restrict__
     const int t = blockIdx.x;
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         float s = 0.0f;
-        for (int k = 0; k < top_k; ++k) s += w[t * top_k + k] * ye[(static_cast<size_t>(t) * top_k + k) * D + d];
+        for (int k = 0; k < top_k; ++k) s += w[static_cast<size_t>(t) * top_k + k] * ye[(static_cast<size_t>(t) * top_k + k) * D + d];
         const size_t at = static_cast<size_t>(t) * D + d;
         x[at] = (ysh ? x[at] + ysh[at] : x[at]) + s;   // (x + shared) + routed, the order of the two accumulating GEMVs
     }
@@ -292,7 +279,7 @@ void kda_prep(const float* proj, int ps, const float* qw, const float* kw, const
               int ext_len) {
     kda_prep_kernel<<<dim3(N, H), hd, 0, s>>>(proj, ps, qw, kw, vw, hist, qn, kn, vc, H, hd);
     const int C = H * hd;
-    kda_hist_kernel<<<dim3((C + 127) / 128, 3), 128, 0, s>>>(proj, ps, hist, N, C, hist_ext, ext_len);
+    kda_hist_kernel<<<dim3((C + 127) >> 7, 3), 128, 0, s>>>(proj, ps, hist, N, C, hist_ext, ext_len);
 }
 
 
@@ -306,15 +293,12 @@ void kda_step_fused(float* S, const float* proj, int ps, const float* qw, const 
 int g_kda_chunk_force = 0;
 // the two-threads-per-column chunk walk (kda_chunk_seq2_kernel): on by default on AMD, where the one-thread form spills; STRATA_L32_KDA_SEQ2=0 / 1 forces it off / on
 static bool kda_seq2_on() {
-    static const int v = [] {
-        if (const char* e = std::getenv("STRATA_L32_KDA_SEQ2")) return std::atoi(e) != 0 ? 1 : 0;
+    if (const char* e = std::getenv("STRATA_L32_KDA_SEQ2")) return std::atoi(e) != 0;
 #if defined(STRATA_USE_HIP)
-        return 1;
+    return true;
 #else
-        return 0;
+    return false;
 #endif
-    }();
-    return v != 0;
 }
 
 void kda_step(float* S, const float* qn, const float* kn, const float* vc, const float* f_raw, int fs, const float* g_raw, int gs, const float* beta_raw, const float* A_log,
@@ -324,7 +308,7 @@ void kda_step(float* S, const float* qn, const float* kn, const float* vc, const
         auto go = [&](auto pre, auto seq, int HDv, int CHv, size_t fl) {
             const int nch = (N + CHv - 1) / CHv;
             const size_t smem1 = (5ull * CHv * (HDv + 1) + 2ull * CHv * CHv + CHv + HDv) * sizeof(float), smem2 = (4ull * CHv * (HDv + 1) + 2ull * CHv * CHv + CHv + HDv) * sizeof(float);
-            const size_t static2 = (static_cast<size_t>(CHv) * (HDv / 32) + CHv) * sizeof(float);
+            const size_t static2 = (static_cast<size_t>(CHv) * (HDv >> 5) + CHv) * sizeof(float);
             if (static_cast<size_t>(nch) * H * fl > scratch_floats) { std::fprintf(stderr, "ling32: KDA chunk scratch too small\n"); std::abort(); }
             set_dyn_smem(pre, smem1, 0, "kda_chunk_pre_kernel");
             set_dyn_smem(seq, smem2, static2, "kda_chunk_seq_kernel");
@@ -334,10 +318,10 @@ void kda_step(float* S, const float* qn, const float* kn, const float* vc, const
         };
         if (hd == 128 && ch == 8 && kda_seq2_on()) {   // two threads per state column (no register spills on AMD), same arithmetic
             const int CHv = 8, HDv = 128;
-            const int nch = (N + CHv - 1) / CHv;
+            const int nch = (N + CHv - 1) >> 3;
             const size_t fl = kda_chunk_scr_floats<128, 8>();
             const size_t smem1 = (5ull * CHv * (HDv + 1) + 2ull * CHv * CHv + CHv + HDv) * sizeof(float), smem2 = (4ull * CHv * (HDv + 4) + 2ull * CHv * CHv + CHv + HDv + 3ull * CHv * HDv) * sizeof(float);   // seq2: tiles with a row stride of HD + 4
-            const size_t static2 = (static_cast<size_t>(CHv) * (HDv / 32) + CHv) * sizeof(float);
+            const size_t static2 = (static_cast<size_t>(CHv) * (HDv >> 5) + CHv) * sizeof(float);
             if (static_cast<size_t>(nch) * H * fl > scratch_floats) { std::fprintf(stderr, "ling32: KDA chunk scratch too small\n"); std::abort(); }
             set_dyn_smem(kda_chunk_pre_kernel<128, 8>, smem1, 0, "kda_chunk_pre_kernel");
             set_dyn_smem(kda_chunk_seq2_kernel<128, 8>, smem2, static2, "kda_chunk_seq2_kernel");
@@ -395,7 +379,7 @@ __global__ void __launch_bounds__(256, 4) embed_override_kernel(float* __restric
 void embed_override(float* x, const float* emb, const uint8_t* flag, int N, int D, cudaStream_t s) { embed_override_kernel<<<N, 256, 0, s>>>(x, emb, flag, D); }
 
 void mla_qabs(const float* q, const uint16_t* wk_b, float* qabs, int N, int H, int nope, int rope, int kv_lora, cudaStream_t s) {
-    mla_qabs_kernel<<<dim3(N * H, (kv_lora + 127) / 128), 128, nope * sizeof(float), s>>>(q, wk_b, qabs, H, nope, rope, kv_lora);
+    mla_qabs_kernel<<<dim3(N * H, (kv_lora + 127) >> 7), 128, nope * sizeof(float), s>>>(q, wk_b, qabs, H, nope, rope, kv_lora);
 }
 
 void mla_attn(const float* qabs, const float* q, const void* cache, const int* d_pos0, float* ctx, int N, int H, int nope, int rope, int kv_lora, float scale, bool cache_f32, cudaStream_t s) {
@@ -420,7 +404,7 @@ static strata::kernels::MlaLatentArgs mla_fast_args(const float* qabs, const flo
     } else if (fmt == LatentFmt::Q8) {   // three planes in one allocation (ling32_latent.hpp): int8 c_lat, fp16 block scales, fp16 k_pe
         const LatentQ8Planes pl = latent_q8_planes(const_cast<void*>(cache), max_ctx, kv_lora, rope);
         a.lat = pl.lat; a.type = sk::MlaCacheType::kQ8_0; a.lat_stride = kv_lora;
-        a.lat_scales = pl.scales; a.scale_stride = kv_lora / 32;
+        a.lat_scales = pl.scales; a.scale_stride = kv_lora >> 5;
         a.pe = pl.pe; a.pe_stride = rope;
     } else {
         a.lat = cache; a.type = fmt == LatentFmt::F32 ? sk::MlaCacheType::kF32 : sk::MlaCacheType::kF16; a.lat_stride = kv_lora + rope;
@@ -463,7 +447,7 @@ bool router_fused_ok(int D, int E, int n_group, int top_n, int topk_group) { ret
 
 void router_fused(const float* x, const float* gamma, float eps, float* cur, const float* gate_w, const float* sel_bias, float* rlog, unsigned int* counter, int topk_group, float scale, int* out_idx,
                   float* out_w, int N, cudaStream_t s) {
-    router_fused_kernel<<<dim3(RF_E / 8, N), 256, 0, s>>>(x, gamma, eps, cur, gate_w, sel_bias, rlog, counter, topk_group, scale, out_idx, out_w);
+    router_fused_kernel<<<dim3(RF_E >> 3, N), 256, 0, s>>>(x, gamma, eps, cur, gate_w, sel_bias, rlog, counter, topk_group, scale, out_idx, out_w);
 }
 
 int g_alflb_ref = 0;   // 1: always the one-warp reference kernel (tests)
@@ -523,18 +507,19 @@ __global__ void __launch_bounds__(32, 8) prune_experts_kernel(int* ridx, float* 
 }
 
 void prune_experts(int* ridx, float* rw, int N, int top_k, float tau, cudaStream_t s) {
-    prune_experts_kernel<<<(N + 31) / 32, 32, 0, s>>>(ridx, rw, N, top_k, tau);
+    prune_experts_kernel<<<(N + 31) >> 5, 32, 0, s>>>(ridx, rw, N, top_k, tau);
 }
 
 void swiglu(const float* g, int gs, const float* u, int us, float lim, bool post_silu, float* out, int os, int N, int I, cudaStream_t s) {
-    swiglu_kernel<<<dim3((I + 255) / 256, N), 256, 0, s>>>(g, gs, u, us, lim, post_silu ? 1 : 0, out, os, I);
+    swiglu_kernel<<<dim3((I + 255) >> 8, N), 256, 0, s>>>(g, gs, u, us, lim, post_silu ? 1 : 0, out, os, I);
 }
 
 
 void gemv2_swiglu_s8(const uint8_t* Wg, const uint8_t* Wu, int rows, int K, const float* act, int N, float lim, bool post_silu, float* out, int out_stride, cudaStream_t s) {
-    if (N <= 1) gemv2_swiglu_kernel<1><<<dim3((rows + 3) / 4, N), 128, 0, s>>>(Wg, Wu, rows, K, act, N, lim, post_silu ? 1 : 0, out, out_stride);
-    else if (N <= 4) gemv2_swiglu_kernel<4><<<dim3((rows + 3) / 4, (N + 3) / 4), 128, 0, s>>>(Wg, Wu, rows, K, act, N, lim, post_silu ? 1 : 0, out, out_stride);
-    else gemv2_swiglu_kernel<8><<<dim3((rows + 3) / 4, (N + 7) / 8), 128, 0, s>>>(Wg, Wu, rows, K, act, N, lim, post_silu ? 1 : 0, out, out_stride);
+    const int gx = (rows + 3) >> 2;
+    if (N <= 1) gemv2_swiglu_kernel<1><<<dim3(gx, N), 128, 0, s>>>(Wg, Wu, rows, K, act, N, lim, post_silu ? 1 : 0, out, out_stride);
+    else if (N <= 4) gemv2_swiglu_kernel<4><<<dim3(gx, (N + 3) >> 2), 128, 0, s>>>(Wg, Wu, rows, K, act, N, lim, post_silu ? 1 : 0, out, out_stride);
+    else gemv2_swiglu_kernel<8><<<dim3(gx, (N + 7) >> 3), 128, 0, s>>>(Wg, Wu, rows, K, act, N, lim, post_silu ? 1 : 0, out, out_stride);
 }
 
 bool moe_experts_fused_ok(int top_k, int D, int I) { return top_k == 8 && I == 768 && (D & 255) == 0 && (I & 255) == 0; }
@@ -543,34 +528,35 @@ void moe_experts_fused(const uint8_t* sec4, const ExpertDesc* desc, int layer_ba
                        const uint8_t* const* slab_ptrs, cudaStream_t s) {
     static std::atomic<int> sms[64];
     int dev = 0;
-    cudaGetDevice(&dev);
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) dev = 0;
     int n = sms[dev & 63].load(std::memory_order_relaxed);
     if (n == 0) {
-        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
+        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || n <= 0) n = 1;
         sms[dev & 63].store(n, std::memory_order_relaxed);
     }
     const int units = top_k * ((2 * I + 6 * L32_FUSED_R - 1) / (6 * L32_FUSED_R)) + top_k * ((D + 6 * L32_FUSED_R - 1) / (6 * L32_FUSED_R));
-    static const int mult = [] { const char* e = std::getenv("L32_FUSED_BLK"); return e ? std::atoi(e) : 4; }();
-    const int blocks = std::min(units, mult * n);
+    const char* e = std::getenv("L32_FUSED_BLK");
+    const int mult = std::max(1, e ? std::atoi(e) : 4);
+    const int blocks = std::max(1, std::min(units, mult * n));
     moe_experts_fused_kernel<<<blocks, 192, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, act_in, lim, post_silu ? 1 : 0, gu, ye, ctr, slab_ptrs);
 }
 
 void moe_gu(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* gu, cudaStream_t s,
             const uint8_t* const* slab_ptrs) {
-    const dim3 grid((2 * I + 3) / 4, N * top_k);
+    const dim3 grid((2 * I + 3) >> 2, N * top_k);
     if (act_q8) moe_gemv_kernel<false, true><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, E, 2 * I, D, act, gu, slab_ptrs);
     else moe_gemv_kernel<false, false><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, E, 2 * I, D, act, gu, slab_ptrs);
 }
 
 void moe_act(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, const float* gu, int N, int top_k, int I, float lim, bool post_silu, void* out, bool out_q8,
              cudaStream_t s, const uint8_t* const* slab_ptrs) {
-    if (out_q8) moe_act_kernel<true><<<N * top_k, (I / 128) * 32, 0, s>>>(sec4, desc, layer_base, idx, gu, I, lim, post_silu ? 1 : 0, out, slab_ptrs);
-    else moe_act_kernel<false><<<N * top_k, (I / 128) * 32, 0, s>>>(sec4, desc, layer_base, idx, gu, I, lim, post_silu ? 1 : 0, out, slab_ptrs);
+    if (out_q8) moe_act_kernel<true><<<N * top_k, (I >> 7) << 5, 0, s>>>(sec4, desc, layer_base, idx, gu, I, lim, post_silu ? 1 : 0, out, slab_ptrs);
+    else moe_act_kernel<false><<<N * top_k, (I >> 7) << 5, 0, s>>>(sec4, desc, layer_base, idx, gu, I, lim, post_silu ? 1 : 0, out, slab_ptrs);
 }
 
 void moe_dn(const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, int N, int top_k, int E, int D, int I, const void* act, bool act_q8, float* ye, cudaStream_t s,
             const uint8_t* const* slab_ptrs) {
-    const dim3 grid((D + 3) / 4, N * top_k);
+    const dim3 grid((D + 3) >> 2, N * top_k);
     if (act_q8) moe_gemv_kernel<true, true><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, E, D, I, act, ye, slab_ptrs);
     else moe_gemv_kernel<true, false><<<grid, 128, 0, s>>>(sec4, desc, layer_base, idx, top_k, E, D, I, act, ye, slab_ptrs);
 }

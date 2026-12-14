@@ -111,7 +111,11 @@ class _EngineFamilies(tuple):
 _ENGINE_FAMILIES = _EngineFamilies(("qwen",))
 
 
-def _emit_factory(a, lines: list | None = None):
+def _emit_json(payload: dict, *, ok: bool = True) -> None:
+    print(json.dumps({"schema_version": 1, "ok": ok, **payload}, ensure_ascii=False))
+
+
+def _emit_factory(a):
     machine = a.output in ("json", "jsonl")
     state = {"pct": -10}
 
@@ -140,8 +144,9 @@ def _feed_source(a, root: Path) -> str:
     from strata_control import updater
     if a.feed:
         return a.feed
-    if os.environ.get(ENV_FEED):
-        return os.environ[ENV_FEED]
+    env_feed = (os.environ.get(ENV_FEED) or "").strip()
+    if env_feed:
+        return env_feed
     remembered = (updater.State(root).data.get("feed") or {}).get("source")
     if remembered == DEFAULT_FEED:                    # the common feed remembered from before: a Linux ARM64 machine reads its own file
         return default_feed()
@@ -307,24 +312,26 @@ def run(a) -> int:
 
     def fail(message: str, code: int) -> int:
         if machine:
-            print(json.dumps({"schema_version": 1, "ok": False, "error": {"code": code, "message": message}}))
+            _emit_json({"error": {"code": code, "message": message}}, ok=False)
         else:
             print(f"strata: {message}", file=sys.stderr)
         return code
 
     root = Path(a.components_dir) if a.components_dir else default_components_dir(ec)
+    wait = a.wait if (a.wait is not None and math.isfinite(a.wait) and a.wait > 0) else 0.0
     try:
         hardware = requested_hardware(a.backend) if a.backend else updater.detect_hardware()
         cancel = threading.Event()
         ctx = updater.Context(components=root, source="", trusted={}, hardware=hardware, emit=_emit_factory(a), cancel=cancel,
-                              force=getattr(a, "force", False), run_config=a.model_config, wait=a.wait or 0.0,
+                              force=getattr(a, "force", False), run_config=a.model_config, wait=wait,
                               app_version=getattr(a, "app_version", None) or os.environ.get(ENV_APP_VERSION))
-        if getattr(a, "components_command", None) == "rollback":
+        comp_cmd = getattr(a, "components_command", None)
+        if comp_cmd == "rollback":
             ctx.serving = updater.serving_now
             _maybe_wait(a, ctx, machine)
             out = updater.rollback_engine(ctx)
             if machine:
-                print(json.dumps({"schema_version": 1, "ok": True, **out}))
+                _emit_json(out)
             else:
                 forward = out["status"] == "rolled-forward"
                 print(f"Engine moved to the newer version: {out['from']} -> {out['to']}." if forward else
@@ -334,30 +341,29 @@ def run(a) -> int:
                 print("Run `strata update --force` to try the newer version again, or `strata components rollback` to return to it." if not forward else
                       "Run `strata components rollback` again to go back to the older one.")
             return 0
-        if getattr(a, "components_command", None) in ("engines", "use", "remove"):
+        if comp_cmd in ("engines", "use", "remove"):
             return _engines_command(a, ctx, machine, fail)
-        if getattr(a, "components_command", None) == "add-build":
+        if comp_cmd == "add-build":
             return _add_build_command(a, ctx, machine, root)
-        if getattr(a, "components_command", None) == "install-file":
+        if comp_cmd == "install-file":
             ctx.trusted = signing.load_trusted_keys()
             ctx.serving = updater.serving_now
             _maybe_wait(a, ctx, machine)
             out = updater.install_engine_file(ctx, Path(a.file))
             if machine:
-                print(json.dumps({"schema_version": 1, "ok": True, **out}, ensure_ascii=False))
+                _emit_json(out)
             else:
                 print(out.get("note") or _line("Engine", out))
             return 0
         acquisition.require("the update", "`strata update` from a terminal")
-        trusted = signing.load_trusted_keys()
-        ctx.trusted = trusted
+        ctx.trusted = signing.load_trusted_keys()
         ctx.source = _feed_source(a, root)
         if signing.extra_keys_in_effect() and not machine:
             print(f"note: trusting the extra keys in {os.environ.get(signing.ENV_EXTRA_KEYS)} (a test setup)", file=sys.stderr)
         if a.check:
             report = updater.check(ctx)
             if machine:
-                print(json.dumps({"schema_version": 1, "ok": True, **report}, ensure_ascii=False))
+                _emit_json(report)
             else:
                 _print_check(report)
             return 0
@@ -367,7 +373,7 @@ def run(a) -> int:
         out = engine_update.update_with_models(ctx, _gate_for(a, ctx, machine), show=None if machine else _show_results,
                                                engine=not a.no_engine, control=not a.no_control, app=a.app)
         if machine:
-            print(json.dumps({"schema_version": 1, "ok": out["exit_code"] == 0, **out}, ensure_ascii=False))
+            _emit_json(out, ok=out["exit_code"] == 0)
         elif out["exit_code"] == engine_update.EXIT_NOT_RESTARTED:
             print("The update is done. A model that was stopped for it did not start again (see above); the new engine is in use.")
         return out["exit_code"]
@@ -434,7 +440,7 @@ def _add_build_command(a, ctx, machine: bool, root: Path) -> int:
         raise updater.UpdateError(str(exc), exc.exit_code) from None
     out = lib.use_engine(ctx, lib.QWEN, added["folder"])
     if machine:
-        print(json.dumps({"schema_version": 1, "ok": True, "added": added, **out}, ensure_ascii=False))
+        _emit_json({"added": added, **out})
         return 0
     print(f"Engine {added['version']} from {Path(a.folder).expanduser()} is added as a local build ({added['folder']}) and is now in use.")
     print("It is not signed by Strata: it runs because you chose it, and Strata never picks it by itself.")
@@ -451,7 +457,7 @@ def _engines_command(a, ctx, machine: bool, fail=None) -> int:
     if command == "engines":
         listing = lib.list_engines(ctx)
         if machine:
-            print(json.dumps({"schema_version": 1, "ok": True, **listing}, ensure_ascii=False))
+            _emit_json(listing)
             return 0
         print(f"Engines on this computer ({_gb(listing['total_bytes'])} in total)")
         for family in listing["families"]:
@@ -471,30 +477,28 @@ def _engines_command(a, ctx, machine: bool, fail=None) -> int:
             raise updater.UpdateError(f"engine {entry['version']} cannot run on this computer: {entry['why_not']}", 5)
         out = lib.use_engine(ctx, entry["family"], entry["folder"], entry.get("root"))
         if machine:
-            print(json.dumps({"schema_version": 1, "ok": True, **out}, ensure_ascii=False))
+            _emit_json(out)
         elif out["status"] == "already" and not out.get("backend_saved"):
             print(f"Engine {out['to']} is already in use. Nothing was changed.")
-        elif out["status"] == "already":                 # the engine of the PC's other card: keeping that make's choice is the switch
-            from strata_control import engine_component as ec
-            print(f"Engine {out['to']} is now in use. Models you start from now on run on it.")
-            make = ec.MAKE_NAMES.get(out["backend_saved"], out["backend_saved"])
-            print(f"The engine for {make} cards is used, now and next time. "
-                  "`strata launch --backend auto` goes back to the PC's own choice.")
         else:
-            print(f"Engine {out['to']} is now in use (was {out.get('from') or 'none'}). Models you start from now on run on it.")
+            if out["status"] == "already":
+                print(f"Engine {out['to']} is now in use. Models you start from now on run on it.")
+            else:
+                print(f"Engine {out['to']} is now in use (was {out.get('from') or 'none'}). Models you start from now on run on it.")
             if out.get("backend_saved"):
                 from strata_control import engine_component as ec
                 make = ec.MAKE_NAMES.get(out["backend_saved"], out["backend_saved"])
                 print(f"The engine for {make} cards is used, now and next time. "
                       "`strata launch --backend auto` goes back to the PC's own choice.")
-            print("Saved tuning presets are marked for the short re-check; none were deleted." if out.get("presets_marked") else
-                  "Saved tuning presets are unchanged.")
-            print("`strata update` makes the newest engine the one in use again." if not out.get("automatic") else
-                  "This is the newest engine, so it follows updates again.")
+            if out["status"] != "already":
+                print("Saved tuning presets are marked for the short re-check; none were deleted." if out.get("presets_marked") else
+                      "Saved tuning presets are unchanged.")
+                print("`strata update` makes the newest engine the one in use again." if not out.get("automatic") else
+                      "This is the newest engine, so it follows updates again.")
         return 0
     out = lib.delete_engine(ctx, entry["family"], entry["folder"], entry.get("root"))
     if machine:
-        print(json.dumps({"schema_version": 1, "ok": True, **out}, ensure_ascii=False))
+        _emit_json(out)
     else:
         print(f"Engine {out['version']} deleted ({_gb(out['freed_bytes'])} freed). Models and settings were not touched.")
     return 0

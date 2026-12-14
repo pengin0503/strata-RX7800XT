@@ -248,7 +248,7 @@ class Computer:
         """(what, what to do) when a usable card is an Intel Arc B-series (Battlemage): allowed, but new to Strata and untested by the maintainers."""
         from strata_control import gpu_fit
         for c in gpu_fit.usable_cards(gpu_fit.for_vendor(self.gpus, self.engine_vendor)[0])[0]:
-            if c.get("vendor") == "intel" and re.search(r"Arc (?:Pro )?B\d", str(c.get("name", ""))):
+            if c.get("vendor") == "intel" and _ARC_B_SERIES_RE.search(str(c.get("name", ""))):
                 return (f"The {str(c['name']).replace('Intel ', '')} is a B-series Arc card. It is new to Strata and we have not tested it ourselves, so pictures or long answers may fail on it.",
                         "If something fails, start again with --vision off to turn pictures off, and tell us at https://github.com/Niko1221/Strata/issues (say it is a B-series card and attach the engine log).")
         return None
@@ -343,6 +343,7 @@ def _arc_entry(did: str) -> tuple[str, float] | None:
 #: (xe: the tile's physical VRAM; i915: the local memory total). A card's PCI BAR is not used: it is a power of two (a 24 GB card has a
 #: 32 GiB BAR) or a 256 MiB window.
 ARC_VRAM_FILES = ("device/tile0/physical_vram_size_bytes", "lmem_total_bytes", "device/lmem_total_bytes")
+_ARC_B_SERIES_RE = re.compile(r"Arc (?:Pro )?B\d")
 _PCI_ADDRESS = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
 _SYSMAN_TOTAL: dict[str, int | None] = {}
 
@@ -482,8 +483,9 @@ class Catalog:
             return gpus
         if any(g.get("usable", True) for g in gpus):
             return gpus
+        old_ids = {id(g) for g in old}
         return [({**g, "usable": True, "problem": None,
-                  "note": "experimental: the CUDA 12 engine (docs/OLDER_GPUS.md)"} if g in old else g) for g in gpus]
+                  "note": "experimental: the CUDA 12 engine (docs/OLDER_GPUS.md)"} if id(g) in old_ids else g) for g in gpus]
 
     def computer(self, fresh: bool = False) -> Computer:
         hw = self.hardware(fresh)
@@ -557,7 +559,7 @@ class Catalog:
                     experimental=bool(size.get("experimental") or fam.get("experimental")), images=bool(size.get("images")),
                     installed=self.installed_with_files(str(size["id"])), mem_total=bool(size.get("mem_total")),
                     memory_gb=_finite_float(size.get("memory_gb"), 0.0),
-                    fit_gb=_finite_float(size.get("fit_gb") if size.get("fit_gb") is not None else size.get("memory_gb"), 0.0),
+                    fit_gb=_finite_float(size.get("fit_gb"), _finite_float(size.get("memory_gb"), 0.0)),
                     recommended=(rec.get("family") == fam["family"] and rec.get("model") == size["model"]),
                     offered=size.get("offered", True) is not False, credit=str(size.get("credit") or ""), update=bool(size.get("update_available"))))
         self.apply_disk(out, hw, own)
@@ -570,10 +572,13 @@ class Catalog:
         """The custom builds installed here (the person's own .strata / .gguf files), one row each, grouped with the family of their base model. Their fit
         figures are the base model's, scaled to the size of the person's files; the verdict is the base model's. They need no download."""
         from strata_cli.launch import custom
+        entries = custom.entries(self)
+        if not entries:
+            return []
         rows: list[ModelRow] = []
         hw_card = Computer(ram_gb=hw.get("ram_gb"), gpus=list(hw.get("gpus") or []), engine_vendor=self.engine_vendor(hw)).main_vram_gb if hw else 0.0
         hw_ram = _finite_float(hw.get("ram_gb"), 0.0) if hw else 0.0
-        for e in custom.entries(self):
+        for e in entries:
             base = next((r for r in official if r.family == e["base_family"] and r.model == e["base_model"]), None)
             if base is None:
                 continue
@@ -587,7 +592,9 @@ class Catalog:
                     from strata_control import custom_models
                     placed = custom_models.fit_placement(e["cfg"], float(hw_card) if hw_card else None, hw_ram)
                     if isinstance(placed, dict) and "vram_gb" in placed and "ram_gb" in placed:
-                        vram, ram, spill = round(float(placed["vram_gb"]), 1), round(float(placed["ram_gb"]), 1), round(float(placed.get("ssd_gb") or 0), 1)
+                        vram = _round1(_finite_float(placed["vram_gb"], vram))
+                        ram = _round1(_finite_float(placed["ram_gb"], ram))
+                        spill = _round1(_finite_float(placed.get("ssd_gb"), 0.0))
                         memory = fit = vram + ram
                 except Exception:                          # noqa: BLE001 - the scaled figures above stand
                     pass
@@ -623,24 +630,32 @@ class Catalog:
             base = Path(self.data_dir())
         except Exception:                                  # noqa: BLE001
             base = None
+        own_key = tuple(own) if own is not None else None
+        hy4_files = None
+        inkling_files = None
         for r in rows:
-            if r.installed or r.verdict in (NO, DISK) or (own is not None and (r.family, r.model) == tuple(own)):
+            if r.installed or r.verdict in (NO, DISK) or (own_key is not None and (r.family, r.model) == own_key):
                 continue
             got = 0.0
             if base is not None:
                 try:
                     folder = self.model_folder(base, r.family, r.model)
                     if r.family == "hy4-flash":
-                        from strata_control import hy4_family
-                        got = sum(f.stat().st_size for f in folder.glob("*.strata")
-                                  if f.name in hy4_family.FILES) / 1e9
+                        if hy4_files is None:
+                            from strata_control import hy4_family
+                            hy4_files = hy4_family.FILES
+                        with os.scandir(folder) as it:
+                            got = sum(e.stat().st_size for e in it if e.name.endswith(".strata") and e.name in hy4_files) / 1e9
                     elif r.family == "inkling-2-mini":
-                        from strata_control import inkling_family
-                        got = sum(f.stat().st_size for f in folder.glob("*.strata")
-                                  if f.name in inkling_family.ALL_FILES) / 1e9
+                        if inkling_files is None:
+                            from strata_control import inkling_family
+                            inkling_files = inkling_family.ALL_FILES
+                        with os.scandir(folder) as it:
+                            got = sum(e.stat().st_size for e in it if e.name.endswith(".strata") and e.name in inkling_files) / 1e9
                     else:
-                        got = sum(f.stat().st_size for f in folder.glob("*.gguf")
-                                  if not f.name.lower().startswith("mmproj")) / 1e9
+                        with os.scandir(folder) as it:
+                            got = sum(e.stat().st_size for e in it
+                                      if e.name.endswith(".gguf") and not e.name.lower().startswith("mmproj")) / 1e9
                 except OSError:
                     got = 0.0
             need = max(_finite_float(r.download_gb, 0.0) - got, 0.0) + DISK_ROOM_GB
@@ -668,7 +683,8 @@ class Catalog:
         models, families, _ctx, _src = self.tables()
         all_families = _merge_families(self, families)
         names = list(dict.fromkeys([*models, *self.strata.own_size_names()]))
-        match = next((n for n in names if n.lower() == model.lower()), None)
+        want = model.lower()
+        match = next((n for n in names if n.lower() == want), None)
         if match is None:
             near = S.closest(model, names)
             raise ValueError(f"There is no model called '{model}'." + (f" Did you mean '{near}'?" if near else "")
@@ -713,11 +729,17 @@ class Catalog:
         _m, families, _c, _s = self.tables()
         all_families = _merge_families(self, families)
         models = Path(base) / "models"
-        if all_families.get(family, {}).get("hy4") or all_families.get(family, {}).get("inkling"):
+        fam_meta = all_families.get(family) or {}
+        if fam_meta.get("hy4") or fam_meta.get("inkling"):
             fam_dir = models / family
-            return {"folder": fam_dir, "rule": "exact" if fam_dir.is_dir() else "fallback", "tried": [{"path": fam_dir, "rule": "exact", "exists": fam_dir.is_dir()}]}
-        own = models / ((all_families.get(family) or {}).get("tag", "") + model)
-        lower = models / self.tag_of(family, model)
+            try:
+                here = fam_dir.is_dir()
+            except OSError:
+                here = False
+            return {"folder": fam_dir, "rule": "exact" if here else "fallback", "tried": [{"path": fam_dir, "rule": "exact", "exists": here}]}
+        tag = fam_meta.get("tag", "") + model
+        own = models / tag
+        lower = models / tag.lower()
         tried = []
         for candidate, rule in ((own, "exact"), (lower, "lower")):
             if any(t["path"] == candidate for t in tried):
@@ -834,10 +856,12 @@ class Catalog:
             d = self.strata.describe_config(path)
             d["path"] = str(path)
             out.append(d)
+        discovery = None
         for place in self.places:
             if place.path == self.root:
                 continue
-            from strata_control import discovery
+            if discovery is None:
+                from strata_control import discovery
             for path in discovery.config_files(place.path):
                 if path.name in seen:
                     continue

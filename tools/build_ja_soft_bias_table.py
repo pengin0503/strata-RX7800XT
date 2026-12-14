@@ -177,24 +177,22 @@ def classify_token(
     include_cyrillic: bool = True,
 ) -> Optional[str]:
     """Returns script category ('non_jis_cjk', 'hangul', 'cyrillic') or None if exempt."""
-    if not raw_token or is_special_control_token(raw_token):
+    # Fast path: empty or pure ASCII (both plain & GPT-2 byte-level BPE stay ASCII)
+    if not raw_token or raw_token.isascii() or is_special_control_token(raw_token):
         return None
 
     text: Optional[str]
     if byte_level:
         text = decode_byte_level_bpe(raw_token)
-        if text is None:
+        if text is None or text.isascii():
             return None
     else:
         if any(0xD800 <= ord(ch) <= 0xDFFF for ch in raw_token):
             return None
         text = raw_token.replace("\u2581", " ")
+        if text.isascii():
+            return None
 
-    # Fast path: pure ASCII (English, Python/C++ code symbols, numbers, whitespace)
-    if text.isascii():
-        return None
-
-    found_cjk = False
     found_hangul = False
     found_cyrillic = False
 
@@ -202,16 +200,14 @@ def classify_token(
         cp = ord(ch)
         if cp < 0x0400:
             continue
-        if include_cyrillic and is_cyrillic(cp):
-            found_cyrillic = True
+        if include_non_jis_cjk and is_cjk_ideograph(cp):
+            if not is_in_jis(cp):
+                return "non_jis_cjk"  # Highest priority; short-circuit immediately
         elif include_hangul and is_hangul(cp):
             found_hangul = True
-        elif include_non_jis_cjk and is_cjk_ideograph(cp):
-            if not is_in_jis(cp):
-                found_cjk = True
+        elif include_cyrillic and is_cyrillic(cp):
+            found_cyrillic = True
 
-    if found_cjk:
-        return "non_jis_cjk"
     if found_hangul:
         return "hangul"
     if found_cyrillic:
@@ -222,32 +218,47 @@ def classify_token(
 # -----------------------------------------------------------------------------
 # Pure-Python GGUF v2/v3 vocabulary reader
 # -----------------------------------------------------------------------------
-def _read_exact(f, n: int, what: str) -> bytes:
+_MAX_GGUF_ARRAY_DEPTH = 8
+_MAX_VOCAB_SIZE = 10_000_000
+
+
+def _read_exact(f, n: int, what: str, file_size: Optional[int] = None) -> bytes:
+    if n < 0 or (file_size is not None and f.tell() + n > file_size):
+        raise ValueError(f"Out-of-bounds read ({n} bytes) while reading {what}")
     buf = f.read(n)
     if len(buf) < n:
         raise ValueError(f"Unexpected EOF reading {what}")
     return buf
 
 
-def _read_gguf_string(f) -> str:
-    (length,) = struct.unpack("<Q", _read_exact(f, 8, "GGUF string length"))
-    data = _read_exact(f, length, "GGUF string payload")
+def _seek_checked(f, offset: int, what: str, file_size: Optional[int] = None) -> None:
+    target = f.tell() + offset
+    if offset < 0 or (file_size is not None and target > file_size):
+        raise ValueError(f"Out-of-bounds seek ({offset} bytes) while skipping {what}")
+    f.seek(offset, os.SEEK_CUR)
+
+
+def _read_gguf_string(f, file_size: Optional[int] = None) -> str:
+    (length,) = struct.unpack("<Q", _read_exact(f, 8, "GGUF string length", file_size))
+    data = _read_exact(f, length, "GGUF string payload", file_size)
     return data.decode("utf-8", errors="surrogateescape")
 
 
-def _skip_gguf_value(f, vtype: int) -> None:
+def _skip_gguf_value(f, vtype: int, file_size: Optional[int] = None, depth: int = 0) -> None:
+    if depth > _MAX_GGUF_ARRAY_DEPTH:
+        raise ValueError(f"GGUF array nesting exceeds limit ({_MAX_GGUF_ARRAY_DEPTH})")
     if vtype in _GGUF_SCALAR_SIZES:
-        f.seek(_GGUF_SCALAR_SIZES[vtype], os.SEEK_CUR)
+        _seek_checked(f, _GGUF_SCALAR_SIZES[vtype], "GGUF scalar", file_size)
     elif vtype == GGUF_TYPE_STRING:
-        (length,) = struct.unpack("<Q", _read_exact(f, 8, "GGUF string length"))
-        f.seek(length, os.SEEK_CUR)
+        (length,) = struct.unpack("<Q", _read_exact(f, 8, "GGUF string length", file_size))
+        _seek_checked(f, length, "GGUF string payload", file_size)
     elif vtype == GGUF_TYPE_ARRAY:
-        elem_type, count = struct.unpack("<IQ", _read_exact(f, 12, "GGUF array header"))
+        elem_type, count = struct.unpack("<IQ", _read_exact(f, 12, "GGUF array header", file_size))
         if elem_type in _GGUF_SCALAR_SIZES:
-            f.seek(_GGUF_SCALAR_SIZES[elem_type] * count, os.SEEK_CUR)
+            _seek_checked(f, _GGUF_SCALAR_SIZES[elem_type] * count, "GGUF scalar array", file_size)
         else:
             for _ in range(count):
-                _skip_gguf_value(f, elem_type)
+                _skip_gguf_value(f, elem_type, file_size, depth + 1)
     else:
         raise ValueError(f"Unsupported GGUF metadata value type: {vtype}")
 
@@ -257,25 +268,28 @@ def load_vocab_from_gguf(path: str) -> Tuple[List[str], bool]:
     tokens: Optional[List[str]] = None
     tok_model: str = ""
     with open(path, "rb") as f:
-        magic = f.read(4)
+        file_size = os.fstat(f.fileno()).st_size
+        magic = _read_exact(f, 4, "GGUF magic", file_size)
         if magic != b"GGUF":
             raise ValueError(f"Not a GGUF file (bad magic {magic!r}): {path}")
-        version, _tensor_count, kv_count = struct.unpack("<IQQ", _read_exact(f, 20, "GGUF header"))
+        version, _tensor_count, kv_count = struct.unpack("<IQQ", _read_exact(f, 20, "GGUF header", file_size))
         if version not in (2, 3):
             raise ValueError(f"Unsupported GGUF version: {version}")
 
         for _ in range(kv_count):
-            key = _read_gguf_string(f)
-            (vtype,) = struct.unpack("<I", _read_exact(f, 4, "GGUF value type"))
+            key = _read_gguf_string(f, file_size)
+            (vtype,) = struct.unpack("<I", _read_exact(f, 4, "GGUF value type", file_size))
             if key == "tokenizer.ggml.model" and vtype == GGUF_TYPE_STRING:
-                tok_model = _read_gguf_string(f)
+                tok_model = _read_gguf_string(f, file_size)
             elif key == "tokenizer.ggml.tokens" and vtype == GGUF_TYPE_ARRAY:
-                elem_type, count = struct.unpack("<IQ", _read_exact(f, 12, "GGUF token array header"))
+                elem_type, count = struct.unpack("<IQ", _read_exact(f, 12, "GGUF token array header", file_size))
                 if elem_type != GGUF_TYPE_STRING:
                     raise ValueError(f"Expected string array for tokenizer.ggml.tokens, got {elem_type}")
-                tokens = [_read_gguf_string(f) for _ in range(count)]
+                if count > _MAX_VOCAB_SIZE:
+                    raise ValueError(f"GGUF token array count {count} exceeds limit {_MAX_VOCAB_SIZE}")
+                tokens = [_read_gguf_string(f, file_size) for _ in range(count)]
             else:
-                _skip_gguf_value(f, vtype)
+                _skip_gguf_value(f, vtype, file_size)
 
             if tokens is not None and tok_model:
                 break
@@ -329,6 +343,8 @@ def load_vocab_from_tokenizer_json(path: str) -> Tuple[List[str], bool]:
         raise ValueError(f"Empty vocabulary in {path}")
 
     max_id = max(id_to_tok.keys())
+    if max_id < 0 or max_id >= _MAX_VOCAB_SIZE:
+        raise ValueError(f"Vocabulary max token ID {max_id} out of valid range [0, {_MAX_VOCAB_SIZE})")
     vocab = [""] * (max_id + 1)
     for idx, tok in id_to_tok.items():
         if idx >= 0:
@@ -410,7 +426,9 @@ def write_json_table(table: Dict[str, object], path: str) -> None:
 def write_binary_table(table: Dict[str, object], path: str) -> None:
     """Writes binary `JASG` v1 format matching strata::core::JaSoftGuard::load_table_binary."""
     token_ids: List[int] = list(table["token_ids"])  # type: ignore[arg-type]
-    default_penalty = float(table["default_penalty"])  # type: ignore[arg-type]
+    default_penalty = sanitize_penalty(table["default_penalty"])  # type: ignore[arg-type]
+    if any(isinstance(tid, bool) or tid < 0 or tid > 0x7FFFFFFF for tid in token_ids):
+        raise ValueError("token_ids must be non-negative 32-bit signed integers")
     chunks = [b"JASG", struct.pack("<IIfI", 1, 0, default_penalty, len(token_ids))]
     if token_ids:
         chunks.append(struct.pack(f"<{len(token_ids)}i", *token_ids))

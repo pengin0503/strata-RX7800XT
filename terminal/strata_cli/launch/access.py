@@ -20,9 +20,15 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from strata_cli.launch.settings import LaunchSettings
+from strata_cli.launch.settings import LaunchSettings, slug
 
 TUNNEL_URL = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+_CF_VER_RE = re.compile(r"(\d{4})\.(\d{1,2})\.(\d{1,3})")
+_WIN_PROC_RE = re.compile(r"(\d+)\t(.*)$")
+_PS_PROC_RE = re.compile(r"\s*(\d+)\s+(\S+)\s*(.*)$")
+_CF_COMM_RE = re.compile(r"(^|/)cloudflared$")
+_IPV4_RE = re.compile(r"\d+\.\d+\.\d+\.\d+")
+_SENSITIVE_WORDS = ("token", "cert", "login", "secret", "authorize", "credential")
 WINDOWS = os.name == "nt"
 
 
@@ -161,7 +167,7 @@ def cloudflared_version(path: str) -> str | None:
     except (OSError, subprocess.SubprocessError):
         _cf_seen[key] = None
         return None
-    m = re.search(r"(\d{4})\.(\d{1,2})\.(\d{1,3})", text)
+    m = _CF_VER_RE.search(text)
     ok = r.returncode == 0 and ("cloudflared" in text.lower() or bool(m))
     _cf_seen[key] = (".".join(m.groups()) if m else "") if ok else None
     return _cf_seen[key]
@@ -201,20 +207,21 @@ def cloudflared_procs(exclude: tuple[int, ...] = ()) -> list[tuple[int, str]]:
             text = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
                                    "Get-CimInstance Win32_Process -Filter \"Name='cloudflared.exe'\" | ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"],
                                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
-                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout or ""
             for line in text.splitlines():
-                m = re.match(r"(\d+)\t(.*)$", line)
+                m = _WIN_PROC_RE.match(line)
                 if m:
                     out.append((int(m.group(1)), m.group(2)))
         else:
-            text = subprocess.run(["ps", "-axo", "pid=,comm=,args="], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5).stdout
+            text = subprocess.run(["ps", "-axo", "pid=,comm=,args="], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5).stdout or ""
             for line in text.splitlines():
-                m = re.match(r"\s*(\d+)\s+(\S+)\s*(.*)$", line)
-                if m and re.search(r"(^|/)cloudflared$", m.group(2)):
+                m = _PS_PROC_RE.match(line)
+                if m and _CF_COMM_RE.search(m.group(2)):
                     out.append((int(m.group(1)), m.group(3)))
     except (OSError, subprocess.SubprocessError):
         return []
-    return [(pid, cmd) for pid, cmd in out if pid not in exclude]
+    excl = set(exclude)
+    return [(pid, cmd) for pid, cmd in out if pid not in excl]
 
 
 def own_tunnel_pids(procs: list[tuple[int, str]], port: int) -> list[int]:
@@ -255,7 +262,7 @@ def tailscale_status() -> dict:
     if not exe:
         return out
     ip = _run([exe, "ip", "-4"]).strip().splitlines()
-    if ip and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ip[0].strip()):
+    if ip and _IPV4_RE.fullmatch(ip[0].strip()):
         out["running"], out["ip"] = True, ip[0].strip()
         try:
             data = json.loads(_run([exe, "status", "--json"]) or "{}")
@@ -324,9 +331,6 @@ def options(port: int, *, tunnel_url: str | None = None, listen: str | None = No
                             "no network address found on this computer", bool(one), warn=not one))
     return out
 
-
-def option_for(kind: str, port: int) -> AccessOption:
-    return next(o for o in options(port) if o.kind == kind)
 
 
 def missing_helper(kind: str) -> str | None:
@@ -436,7 +440,6 @@ def _state_dir() -> Path:
 
 
 def _tunnel_state(name: str) -> Path:
-    from strata_cli.launch.settings import slug
     return _state_dir() / f"{slug(name)}.tunnel.json"
 
 
@@ -458,7 +461,6 @@ def start_tunnel(name: str, port: int, *, wait: float = 45.0) -> tuple[str | Non
                       "second one. Stop it first (or use it as it is), then connect again here.")
     note = other_tunnel_note([pid for pid, _ in running]) if running else ""
     stop_tunnel(name)
-    from strata_cli.launch.settings import slug
     state_dir = _state_dir()
     log = state_dir / f"{slug(name)}.tunnel.log"
     argv = [exe, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"]
@@ -491,6 +493,10 @@ def start_tunnel(name: str, port: int, *, wait: float = 45.0) -> tuple[str | Non
                 f.write(json.dumps(state))
                 f.flush()
                 os.fsync(f.fileno())
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
             os.replace(tmp, state_path)
         except BaseException:
             if fd_owned:
@@ -557,6 +563,6 @@ def stop_tunnel(name: str) -> bool:
 def filter_line(line: str) -> str:
     """For any helper output shown to a person: drop login/certificate/token lines, keep the rest."""
     low = line.lower()
-    if any(w in low for w in ("token", "cert", "login", "secret", "authorize", "credential")):
+    if any(w in low for w in _SENSITIVE_WORDS):
         return ""
     return line

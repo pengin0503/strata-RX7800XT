@@ -52,6 +52,25 @@ DEFAULT_WORKLOAD = {
 }
 
 
+def _is_finite_num(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _descendants(root_pid: int, pairs: Sequence[tuple[int, int]]) -> set[int]:
+    by_parent: dict[int, list[int]] = {}
+    for child, parent in pairs:
+        by_parent.setdefault(parent, []).append(child)
+    wanted = {root_pid}
+    stack = [root_pid]
+    while stack:
+        cur = stack.pop()
+        for child in by_parent.get(cur, ()):
+            if child not in wanted:
+                wanted.add(child)
+                stack.append(child)
+    return wanted
+
+
 class MeasurementError(RuntimeError):
     """The candidate could not be measured. The message is the engine's own reason."""
 
@@ -91,12 +110,10 @@ class EngineMeasurement:
         a zero that a comparison might treat as a very slow result.
         """
         out: dict[str, float] = {}
-        if isinstance(self.tokens_per_s, (int, float)) and not isinstance(self.tokens_per_s, bool) and math.isfinite(float(self.tokens_per_s)):
-            out["tokens_per_s"] = float(self.tokens_per_s)
-        for key in ("prompt_tokens_per_s", "decode_tokens_per_s", "ttft_ms", "client_ttft_ms",
-                    "memory_mib", "peak_memory_mib"):
+        for key in ("tokens_per_s", "prompt_tokens_per_s", "decode_tokens_per_s", "ttft_ms",
+                    "client_ttft_ms", "memory_mib", "peak_memory_mib"):
             value = getattr(self, key)
-            if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)):
+            if _is_finite_num(value):
                 out[key] = float(value)
         return out
 
@@ -203,8 +220,7 @@ def measurement_from_protocol(done: dict[str, Any], *, tokens_seen: int,
     overall = (produced * 1000.0 / total_ms) if total_ms > 0 else (decode_per_s or 0.0)
 
     # The engine's own TTFT: reading the prompt plus the first decode step.
-    per_token_ms = (decode_ms / produced) if produced else None
-    ttft = (prompt_ms + per_token_ms) if per_token_ms is not None else (prompt_ms or None)
+    ttft = prompt_ms + (decode_ms / produced)
 
     return EngineMeasurement(
         tokens_per_s=overall,
@@ -215,7 +231,7 @@ def measurement_from_protocol(done: dict[str, Any], *, tokens_seen: int,
         produced=produced,
         prompt_tokens=prompt_tokens,
         finish=finish,
-        raw={**dict(done), **({"ready_ms": float(ready_ms)} if isinstance(ready_ms, (int, float)) and not isinstance(ready_ms, bool) and math.isfinite(ready_ms) else {})},
+        raw={**dict(done), **({"ready_ms": float(ready_ms)} if _is_finite_num(ready_ms) else {})},
     )
 
 
@@ -329,16 +345,9 @@ def _windows_tree_peak_mib(pid: int) -> float | None:
             more = kernel.Process32NextW(snapshot, ctypes.byref(entry))
     finally:
         kernel.CloseHandle(snapshot)
-    if pid not in {child for child, _ in rows}:
+    if not any(child == pid for child, _ in rows):
         return None
-    wanted = {pid}
-    changed = True
-    while changed:
-        changed = False
-        for child, parent in rows:
-            if parent in wanted and child not in wanted:
-                wanted.add(child)
-                changed = True
+    wanted = _descendants(pid, rows)
     total = 0
     for member in wanted:
         handle = kernel.OpenProcess(0x1000 | 0x0010, False, member)   # QUERY_LIMITED_INFORMATION | VM_READ
@@ -389,50 +398,9 @@ def process_tree_peak_mib(pid: int) -> float | None:
             rows.append((int(parts[1]), int(parts[2]), int(parts[0])))
         except ValueError:
             continue
-    wanted = {pid}
-    changed = True
-    while changed:                      # transitive closure over ppid
-        changed = False
-        for child, parent, _ in rows:
-            if parent in wanted and child not in wanted:
-                wanted.add(child)
-                changed = True
+    wanted = _descendants(pid, [(child, parent) for child, parent, _ in rows])
     total = sum(rss for child, _, rss in rows if child in wanted)
     return round(total / 1024.0, 1) if total else None
-
-
-def device_visibility_env(
-    backend: str | None = None,
-    *,
-    amd_devices: Sequence[int] | None = None,
-    nvidia_devices: Sequence[int] | None = None,
-) -> dict[str, str]:
-    """Build GPU visibility overrides for heterogeneous ROCm + CUDA tuning runs.
-
-    Returns an empty dict when no explicit device filter is requested so single-GPU defaults stay unchanged.
-    """
-    def _fmt_indices(devs: Sequence[int]) -> str:
-        vals: list[str] = []
-        for i in devs:
-            if isinstance(i, bool):
-                raise TypeError(f"GPU device index must be int, not bool ({i!r})")
-            vals.append(str(int(i)))
-        return ",".join(vals)
-
-    out: dict[str, str] = {}
-    if amd_devices is not None:
-        val = _fmt_indices(amd_devices)
-        out["ROCR_VISIBLE_DEVICES"] = val
-        out["HIP_VISIBLE_DEVICES"] = val
-    if nvidia_devices is not None:
-        out["CUDA_VISIBLE_DEVICES"] = _fmt_indices(nvidia_devices)
-    norm_backend = (backend or "").strip().lower()
-    if norm_backend in ("hip", "rocm") and nvidia_devices is None:
-        out.setdefault("CUDA_VISIBLE_DEVICES", "")
-    elif norm_backend == "cuda" and amd_devices is None:
-        out.setdefault("ROCR_VISIBLE_DEVICES", "")
-        out.setdefault("HIP_VISIBLE_DEVICES", "")
-    return out
 
 
 class EngineHarness:
@@ -454,16 +422,8 @@ class EngineHarness:
             from strata_control.tuning import engine_env
             env = engine_env(self.engine)       # an engine package's own folder first on the library path
         self.env = env
-        self.boot_timeout_s = (
-            max(0.1, float(boot_timeout_s))
-            if isinstance(boot_timeout_s, (int, float)) and not isinstance(boot_timeout_s, bool) and math.isfinite(boot_timeout_s)
-            else 600.0
-        )
-        self.request_timeout_s = (
-            max(0.1, float(request_timeout_s))
-            if isinstance(request_timeout_s, (int, float)) and not isinstance(request_timeout_s, bool) and math.isfinite(request_timeout_s)
-            else 600.0
-        )
+        self.boot_timeout_s = max(0.1, float(boot_timeout_s)) if _is_finite_num(boot_timeout_s) else 600.0
+        self.request_timeout_s = max(0.1, float(request_timeout_s)) if _is_finite_num(request_timeout_s) else 600.0
         self._proc: subprocess.Popen | None = None
         self._reader: LineReader | None = None
         self.last_measurement: EngineMeasurement | None = None

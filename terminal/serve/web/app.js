@@ -5,7 +5,9 @@
 const $ = (id) => document.getElementById(id);
 const SPRITE = "web/sprite.svg";
 const icon = (name, cls = "st-icon") => `<svg class="${cls}" aria-hidden="true"><use href="${SPRITE}#i-${name}"/></svg>`;
-const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const ESC_MAP = {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"};
+const ESC_RE = /[&<>"']/g;
+const esc = (s) => String(s).replace(ESC_RE, (c) => ESC_MAP[c]);
 const fmt = (n, d = 0) => (n == null || Number.isNaN(n) ? "–" : Number(n).toLocaleString(undefined, {maximumFractionDigits: d, minimumFractionDigits: d}));
 const kfmt = (n) => (n == null ? "–" : n >= 1000 ? `${fmt(n / 1000, n >= 10000 ? 0 : 1)}k` : fmt(n));
 // a context size: 32768 -> "32K" (powers of two), else like kfmt
@@ -25,17 +27,17 @@ function toast(kind, title, text = "", ms = 3500, action = null) {
   el.innerHTML = `${icon(names[kind] || "info")}<div><div class="st-toast__title"></div><div class="t-text"></div></div>`;
   el.querySelector(".st-toast__title").textContent = title;
   el.querySelector(".t-text").textContent = text;
+  const timer = setTimeout(() => el.remove(), ms);
   if (action) {
     const b = document.createElement("button");
     b.className = "st-btn st-btn--secondary";
     b.style.height = "32px";
     b.style.marginLeft = "auto";
     b.textContent = action.label;
-    b.onclick = () => { action.run(); el.remove(); };
+    b.onclick = () => { clearTimeout(timer); action.run(); el.remove(); };
     el.appendChild(b);
   }
   $("toasts").appendChild(el);
-  setTimeout(() => el.remove(), ms);
 }
 
 async function copyText(text, btn) {
@@ -47,8 +49,10 @@ async function copyText(text, btn) {
   }
   if (btn) {
     const use = btn.querySelector("use");
-    use.setAttribute("href", `${SPRITE}#i-check`);
-    setTimeout(() => use.setAttribute("href", `${SPRITE}#i-copy`), 1500);
+    if (use) {
+      use.setAttribute("href", `${SPRITE}#i-check`);
+      setTimeout(() => use.setAttribute("href", `${SPRITE}#i-copy`), 1500);
+    }
   }
   toast("success", tr("toast.copied", "Copied to clipboard"), "", 1800);
 }
@@ -111,6 +115,7 @@ $("api-key").oninput = () => saveApiKey();
 $("api-key").onchange = () => saveApiKey(true);
 
 let health = {model: "strata", family: null, images: false, max_context: 0};
+let healthTimer = null;
 function thinkingForFamily(v, family = health && health.family) {
   if (family === "hy4") {
     if (v === "none" || v === "no_think" || v === "off") return "none";
@@ -153,7 +158,8 @@ async function loadHealth() {
     StrataExperts.init({headers, timeStr});
     StrataExperts.probe().then((on) => { $("tab-btn-experts").hidden = !on; if (on && bootHash === "#experts" && tab === "chat") showTab("experts"); fitHeader(); });
   } catch (e) {
-    setTimeout(loadHealth, 2000);
+    clearTimeout(healthTimer);
+    healthTimer = setTimeout(loadHealth, 2000);
   }
 }
 
@@ -198,14 +204,17 @@ function spark(id, values, max) {
   svg.querySelector(".area").setAttribute("d", `${line}L100,32L0,32Z`);
 }
 function setMetric(key, value, unit, sub, why) {
-  $(`mv-${key}`).innerHTML = value == null ? "–" : `${esc(value)}${unit ? `<small>${esc(unit)}</small>` : ""}`;
-  $(`ms-${key}`).textContent = sub || "";
+  const mv = $(`mv-${key}`), ms = $(`ms-${key}`);
+  const html = value == null ? "–" : `${esc(value)}${unit ? `<small>${esc(unit)}</small>` : ""}`;
+  if (mv._lastHtml !== html) { mv._lastHtml = html; mv.innerHTML = html; }
+  const subText = sub || "", whyText = why || "";
+  if (ms.textContent !== subText) ms.textContent = subText;
   // why a card has no reading (the server's gpu_note), on its line and as its tooltip (#5457)
-  $(`ms-${key}`).title = why || "";
+  if (ms.title !== whyText) ms.title = whyText;
 }
 
 let lastMetrics = null, metricsFailures = 0, keyWarned = false, mcpTick = 0;
-let metricsEpoch = 0;
+let metricsEpoch = 0, pollTimer = null;
 // After Load or Unload returns, a poll that started earlier can still say the opposite. Hold the POST's state until a later
 // poll agrees, or until the first poll that started after the POST arrives. (PR #3550 by sakuumomo)
 let metricsHold = null;
@@ -227,7 +236,7 @@ async function poll() {
     } else if (r.ok) {
       const m = await r.json();
       if (metricsHold && epoch <= metricsHold.after && !metricsAgree(m.live, metricsHold.state)) {
-        setTimeout(poll, 1000);
+        clearTimeout(pollTimer); pollTimer = setTimeout(poll, 1000);
         return;
       }
       if (metricsHold && (metricsAgree(m.live, metricsHold.state) || epoch > metricsHold.after)) metricsHold = null;
@@ -241,7 +250,7 @@ async function poll() {
     if (++metricsFailures === 3) setPill("error", tr("pill.unreachable", "Server not reachable"));
   }
   if (tab === "monitor" && ++mcpTick % 10 === 0) loadMcp();       // server states change rarely: every 10 s
-  setTimeout(poll, 1000);
+  clearTimeout(pollTimer); pollTimer = setTimeout(poll, 1000);
 }
 
 function setPill(state, text) {
@@ -281,6 +290,7 @@ function turnBlocksUnload(live) {
 }
 function setModelButton(text, title, disabled) {
   const btn = $("unload-btn");
+  if (btn.textContent === text && btn.title === title && btn.disabled === disabled) return;
   btn.textContent = text; btn.title = title; btn.disabled = disabled;
   fitHeader();
 }
@@ -737,9 +747,11 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
     avg.push(["Since", `${t0} · ${fmt(totals.requests)} requests`,
               "When this server began counting, and how many requests it has served. Loading or unloading the model does not reset it."]);
   }
-  $("model-facts").innerHTML = avg.length
+  const mfEl = $("model-facts");
+  const mfHtml = avg.length
     ? avg.map(([k, v, tip]) => `<span class="mf-k" title="${esc(tip)}">${esc(k)}</span><span class="mf-v">${esc(v)}</span>`).join("")
     : `<span class="mf-k mf-k--wide">Averages start with the first request.</span>`;
+  if (mfEl._lastHtml !== mfHtml) { mfEl._lastHtml = mfHtml; mfEl.innerHTML = mfHtml; }
 
   // context fill (#4636): the running request in its parts, else the last one
   renderContext(live, eng, last, on);
@@ -758,13 +770,14 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   // #5484: the VRAM hit rate column only when a request has one (a Mac and a model wholly in VRAM have no expert cache to hit)
   const anyHit = requests.some((r) => r.hit_rate != null);
   $("req-hit").hidden = !anyHit;
+  let reqHtml;
   if (!requests.length) {
-    body.innerHTML = `<tr><td colspan="${anyHit ? 9 : 8}" class="muted">No requests yet</td></tr>`;
+    reqHtml = `<tr><td colspan="${anyHit ? 9 : 8}" class="muted">No requests yet</td></tr>`;
   } else {
     const badge = {stop: ["", "Done"], length: ["", "Max tokens"], cancel: ["st-badge--queued", "Stopped"],
                    disconnect: ["st-badge--queued", "Closed"], error: ["st-badge--error", "Error"],
                    timeout: ["st-badge--queued", "Timeout"]};
-    body.innerHTML = requests.slice(0, reqShowAll ? requests.length : 12).map((r) => {
+    reqHtml = requests.slice(0, reqShowAll ? requests.length : 12).map((r) => {
       const [cls, text] = badge[r.finish] || ["", r.finish || "–"];
       const t = new Date(r.time * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
       const proj = r.projection == null ? "" : ` <span class="st-badge${r.projection ? " st-badge--reading" : ""}" title="experimental speed projection ${r.projection ? "on" : "off"}">${r.projection ? "ESP" : "stock"}</span>`;
@@ -779,6 +792,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
         ${anyHit ? `<td class="num">${hit}</td>` : ""}<td class="num">${fmt(r.duration_s, 1)} s</td></tr>`;
     }).join("");
   }
+  if (body._lastHtml !== reqHtml) { body._lastHtml = reqHtml; body.innerHTML = reqHtml; }
   const all = $("req-all");
   kept = kept == null ? requests.length : kept;
   all.hidden = kept <= 12;
@@ -788,8 +802,9 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
 }
 
 function facts(el, rows) {
-  el.innerHTML = rows.filter((r) => r[1] != null && r[1] !== "").map(([k, v, copy]) =>
+  const html = rows.filter((r) => r[1] != null && r[1] !== "").map(([k, v, copy]) =>
     `<dt>${esc(k)}</dt><dd>${copy ? `<code>${esc(v)}</code><button class="st-btn st-btn--icon" data-copy="${esc(v)}" aria-label="Copy">${icon("copy")}</button>` : esc(v)}</dd>`).join("");
+  if (el._lastHtml !== html) { el._lastHtml = html; el.innerHTML = html; }
 }
 // INFO cvec=project:4-44[:singleL] | add:A-B | 0
 function projectionText(c) {
@@ -924,14 +939,29 @@ $("cfg-save").addEventListener("click", async () => {
 });
 
 // ------------------------------------------------------------------ Markdown (escaped first, then formatted)
+const RE_INLINE_CODE = /`([^`\n]+)`/g;
+const RE_BOLD = /\*\*([^*\n]+)\*\*/g;
+const RE_ITALIC = /(^|[^*\w])\*([^*\n]+)\*(?![*\w])/g;
+const RE_LINK = /\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g;
+const RE_CODE_SLOT = /\u0000(\d+)\u0000/g;
+const RE_HEADING = /^(#{1,6})\s+(.*)$/;
+const RE_HR = /^\s*([-*_])\s*\1\s*\1[\s\1]*$/;
+const RE_QUOTE = /^>\s?(.*)$/;
+const RE_TABLE_ROW = /^\s*\|.*\|\s*$/;
+const RE_TABLE_SEP = /^\s*\|?[\s:-]+\|[\s|:-]*$/;
+const RE_TABLE_TRIM = /^\||\|$/g;
+const RE_LIST = /^\s*(?:[-*+]|(\d+)[.)])\s+(.*)$/;
+const RE_LIST_CONT = /^\s{2,}\S/;
+const RE_FENCE_OPEN = /(^|\n)```([^\n`]*)\n/;
+const RE_FENCE_CLOSE = /(^|\n)```[ \t]*(\n|$)/;
 function inline(s) {
   const codes = [];
-  s = s.replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
+  s = s.replace(RE_INLINE_CODE, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
   s = esc(s)
-    .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
-    .replace(/(^|[^*\w])\*([^*\n]+)\*(?![*\w])/g, "$1<em>$2</em>")
-    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
-  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code class="inline">${esc(codes[+i])}</code>`);
+    .replace(RE_BOLD, "<strong>$1</strong>")
+    .replace(RE_ITALIC, "$1<em>$2</em>")
+    .replace(RE_LINK, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  return s.replace(RE_CODE_SLOT, (_, i) => `<code class="inline">${esc(codes[+i])}</code>`);
 }
 // An ```svg or ```html block that is complete gets a Preview button (serve/web/preview.js): the block's own code in a sandboxed
 // frame, built when it is first opened and again when the theme changes. The state lives on the box (data-preview), so it
@@ -973,27 +1003,27 @@ function blocks(text) {
     const l = lines[i];
     let m;
     if (!l.trim()) { flushPara(); flushList(); continue; }
-    if ((m = l.match(/^(#{1,6})\s+(.*)$/))) { flushPara(); flushList(); out.push(`<${m[1].length <= 2 ? "h3" : "h4"}>${inline(m[2])}</${m[1].length <= 2 ? "h3" : "h4"}>`); continue; }
-    if (/^\s*([-*_])\s*\1\s*\1[\s\1]*$/.test(l)) { flushPara(); flushList(); out.push("<hr>"); continue; }
-    if ((m = l.match(/^>\s?(.*)$/))) { flushPara(); flushList(); out.push(`<blockquote>${inline(m[1])}</blockquote>`); continue; }
-    if (/^\s*\|.*\|\s*$/.test(l) && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+    if ((m = l.match(RE_HEADING))) { flushPara(); flushList(); out.push(`<${m[1].length <= 2 ? "h3" : "h4"}>${inline(m[2])}</${m[1].length <= 2 ? "h3" : "h4"}>`); continue; }
+    if (RE_HR.test(l)) { flushPara(); flushList(); out.push("<hr>"); continue; }
+    if ((m = l.match(RE_QUOTE))) { flushPara(); flushList(); out.push(`<blockquote>${inline(m[1])}</blockquote>`); continue; }
+    if (RE_TABLE_ROW.test(l) && i + 1 < lines.length && RE_TABLE_SEP.test(lines[i + 1])) {
       flushPara(); flushList();
-      const cells = (row) => row.trim().replace(/^\||\|$/g, "").split("|").map((c) => inline(c.trim()));
+      const cells = (row) => row.trim().replace(RE_TABLE_TRIM, "").split("|").map((c) => inline(c.trim()));
       let html = `<table><thead><tr>${cells(l).map((c) => `<th>${c}</th>`).join("")}</tr></thead><tbody>`;
       i += 2;
-      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) html += `<tr>${cells(lines[i++]).map((c) => `<td>${c}</td>`).join("")}</tr>`;
+      while (i < lines.length && RE_TABLE_ROW.test(lines[i])) html += `<tr>${cells(lines[i++]).map((c) => `<td>${c}</td>`).join("")}</tr>`;
       i--;
       out.push(html + "</tbody></table>");
       continue;
     }
-    if ((m = l.match(/^\s*(?:[-*+]|(\d+)[.)])\s+(.*)$/))) {
+    if ((m = l.match(RE_LIST))) {
       flushPara();
       const tag = m[1] ? "ol" : "ul";
       if (!list || list.tag !== tag) { flushList(); list = {tag, items: []}; }
       list.items.push(m[2]);
       continue;
     }
-    if (list && /^\s{2,}\S/.test(l)) { list.items[list.items.length - 1] += " " + l.trim(); continue; }
+    if (list && RE_LIST_CONT.test(l)) { list.items[list.items.length - 1] += " " + l.trim(); continue; }
     flushList();
     para.push(l);
   }
@@ -1003,11 +1033,11 @@ function blocks(text) {
 function markdown(text) {
   let html = "", rest = text;
   for (;;) {
-    const m = rest.match(/(^|\n)```([^\n`]*)\n/);
+    const m = rest.match(RE_FENCE_OPEN);
     if (!m) { html += blocks(rest); break; }
     html += blocks(rest.slice(0, m.index));
     rest = rest.slice(m.index + m[0].length);
-    const end = rest.match(/(^|\n)```[ \t]*(\n|$)/);
+    const end = rest.match(RE_FENCE_CLOSE);
     if (!end) { html += codeBlock(m[2].trim(), rest, false); break; }  // still streaming: no preview of a half-written block
     html += codeBlock(m[2].trim(), rest.slice(0, end.index), true);
     rest = rest.slice(end.index + end[0].length);
@@ -1117,9 +1147,18 @@ function clearToolMedia() {
   for (const pending of mediaBlobs.values()) pending.then((url) => URL.revokeObjectURL(url), () => {});
   mediaBlobs.clear();
 }
-window.addEventListener("pagehide", clearToolMedia);
-window.addEventListener("pageshow", (event) => { if (event.persisted) hydrateToolImages(document); });
-function safeToolMedia(url) { return typeof url === "string" && /^tool-media\/[0-9a-f]{64}\.(png|jpg|webp)$/.test(url); }
+const RE_TOOL_MEDIA = /^tool-media\/[0-9a-f]{64}\.(png|jpg|webp)$/;
+window.addEventListener("pagehide", () => {
+  clearToolMedia();
+  clearTimeout(pollTimer); pollTimer = null;
+  clearTimeout(healthTimer); healthTimer = null;
+  clearTimeout(mcpRetry); mcpRetry = null;
+  if (busy && busy.controller) busy.controller.abort();
+});
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted) { hydrateToolImages(document); if (!pollTimer) poll(); }
+});
+function safeToolMedia(url) { return typeof url === "string" && RE_TOOL_MEDIA.test(url); }
 function toolImages(t) {
   return (t.images || []).filter((im) => safeToolMedia(im.url)).map((im) =>
     `<figure class="tool-image"><img data-tool-image="${esc(im.url)}" alt="Tool image" loading="lazy">` +
@@ -1136,8 +1175,9 @@ function hydrateToolImages(root) {
     mediaBlobs.get(url).then((blob) => {
       if (epoch !== mediaEpoch || !img.isConnected) return;
       img.src = blob;
-      const a = img.closest("figure").querySelector("[data-tool-download]");
-      a.href = blob;
+      const fig = img.closest("figure");
+      const a = fig && fig.querySelector("[data-tool-download]");
+      if (a) a.href = blob;
     }).catch(() => { img.alt = "Image unavailable; try refreshing"; });
   });
 }
@@ -1205,7 +1245,9 @@ function renderChat() {
   const chat = $("chat");
   chat.querySelectorAll(".st-msg").forEach((e) => e.remove());
   $("chat-empty").hidden = messages.length > 0;
-  messages.forEach((m, i) => chat.appendChild(msgEl(m, i)));
+  const frag = document.createDocumentFragment();
+  messages.forEach((m, i) => frag.appendChild(msgEl(m, i)));
+  chat.appendChild(frag);
   renderSidebar();
   renderParent();
   renderUndoBar();
@@ -1495,6 +1537,7 @@ async function generateReply(opts = {}) {
     }
     const reader = r.body.getReader(), dec = new TextDecoder();
     let buf = "";
+    try {
     for (;;) {
       const {value, done} = await reader.read();
       if (done) break;
@@ -1532,6 +1575,7 @@ async function generateReply(opts = {}) {
         if (!frame) frame = requestAnimationFrame(paint);
       }
     }
+    } finally { try { reader.releaseLock(); } catch (_) {} }
   } catch (e) {
     if (e.name === "AbortError") m.stopped = true;
     else { m.error = e.message || String(e); toast("error", tr("toast.requestFailed", "The request failed"), m.error, 6000); }
@@ -1607,9 +1651,11 @@ $("export-btn").onclick = () => {
 // pictures and text files: the attach button, dropping them on the chat, or pasting a picture (issue #30)
 const TEXT_EXT = /\.(txt|md|markdown|rst|tex|py|pyi|ipynb|js|mjs|cjs|ts|tsx|jsx|vue|svelte|json|jsonl|csv|tsv|log|ya?ml|toml|ini|cfg|conf|env|xml|html?|css|scss|less|c|cc|cpp|cxx|h|hh|hpp|cu|cuh|rs|go|java|kt|kts|swift|rb|php|pl|lua|r|jl|scala|sql|sh|bash|zsh|fish|ps1|psm1|bat|cmd|diff|patch|gradle|cmake|mk|dockerfile|gitignore|proto|graphql)$/i;
 const MAX_TEXT_FILE = 512 * 1024;
+const RE_TEXT_MIME = /json|xml|javascript|yaml|toml|x-sh|x-python/;
+const RE_TEXT_SPECIAL = /(^|[\\/])(makefile|dockerfile|readme|license)$/i;
 function isTextFile(f) {
-  return f.type.startsWith("text/") || /json|xml|javascript|yaml|toml|x-sh|x-python/.test(f.type) ||
-         TEXT_EXT.test(f.name) || /(^|[\\/])(makefile|dockerfile|readme|license)$/i.test(f.name);
+  return f.type.startsWith("text/") || RE_TEXT_MIME.test(f.type) ||
+         TEXT_EXT.test(f.name) || RE_TEXT_SPECIAL.test(f.name);
 }
 // a small preview kept next to the name: the full data URL would fill the browser's store, the thumbnail does not. The rule is in
 // history.js (StrataHistory.makeThumb, #5998 review): it never rejects and nothing waits for it, so a picture the browser cannot draw keeps its original.

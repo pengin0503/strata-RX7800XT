@@ -22,6 +22,7 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <type_traits>
 
 namespace strata::kernels::hip_unsloth {
 
@@ -347,36 +348,37 @@ template <typename ElemT>
 bool dispatch_dense_wmma(const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw,
                          float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
                          void* stream) {
-    if (!X || !W || !Y || T <= 0 || N <= 0 || K <= 0) return false;
+    if (!X || !W || !Y || T <= 0 || N <= 0 || K <= 0 ||
+        T > (1LL << 30) || N > (1LL << 30) || K > (1LL << 30)) return false;
     if (!hip_wmma_device_available()) return false;
-    if ((K % 16) != 0) return false;
+    if ((K & 15) != 0) return false;
     if (beta != 0.0f && beta != 1.0f) return false;
     if (ldx <= 0) ldx = K;
     if (ldw <= 0) ldw = K;
     if (ldy <= 0) ldy = N;
-    if (ldx < K || ldw < K || ldy < N || (ldx % 8) != 0 || (ldw % 8) != 0) return false;
+    if (ldx < K || ldw < K || ldy < N || (ldx & 7) != 0 || (ldw & 7) != 0) return false;
     if ((reinterpret_cast<uintptr_t>(X) & 15u) != 0u || (reinterpret_cast<uintptr_t>(W) & 15u) != 0u) return false;
 
     hipStream_t s = static_cast<hipStream_t>(stream);
     const auto* Xe = reinterpret_cast<const ElemT*>(X);
     const auto* We = reinterpret_cast<const ElemT*>(W);
 
-    if (T >= 64 && N >= 128 && (K % 64) == 0 && T <= (1LL << 30) && N <= (1LL << 30) && K <= (1LL << 30)) {
-        const int64_t grid64 = ((T + 127) / 128) * ((N + 127) / 128);
+    if (T >= 64 && N >= 128 && (K & 63) == 0) {
+        const int64_t grid64 = ((T + 127) >> 7) * ((N + 127) >> 7);
         if (grid64 <= 0 || grid64 > static_cast<int64_t>(0x7fffffff)) return false;
         const unsigned grid = static_cast<unsigned>(grid64);
         hip_wmma_gemm_128x128_bk64<ElemT><<<grid, 256, 0, s>>>(
             Xe, ldx, We, ldw, Y, static_cast<int>(T), static_cast<int>(N), static_cast<int>(K),
             ldy, beta == 1.0f ? 1 : 0);
     } else if (T >= 32 && N >= 32) {
-        const int64_t gy = (T + 63) / 64;
+        const int64_t gy = (T + 63) >> 6;
         if (gy > 65535) return false;
-        dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>(gy), 1);
+        dim3 grid(static_cast<unsigned>((N + 63) >> 6), static_cast<unsigned>(gy), 1);
         hip_wmma_gemm_64x64_4w<ElemT><<<grid, 128, 0, s>>>(Xe, ldx, We, ldw, Y, T, N, K, ldy, beta);
     } else {
-        const int64_t gy = (T + 15) / 16;
+        const int64_t gy = (T + 15) >> 4;
         if (gy > 65535) return false;
-        dim3 grid(static_cast<unsigned>((N + 15) / 16), static_cast<unsigned>(gy), 1);
+        dim3 grid(static_cast<unsigned>((N + 15) >> 4), static_cast<unsigned>(gy), 1);
         hip_wmma_gemm_16x16_1w<ElemT><<<grid, 32, 0, s>>>(Xe, ldx, We, ldw, Y, T, N, K, ldy, beta);
     }
     return hipGetLastError() == hipSuccess;
@@ -399,7 +401,7 @@ __global__ void STRATA_WMMA_LAUNCH_BOUNDS(128, 4) hip_wmma_q80_mmvq_kernel(
     const int l16 = lane & 15;
     const int hi = lane >> 4;
     const int row0 = (static_cast<int>(blockIdx.x) * 4 + wave) * 16;
-    const int nb = n_in / 32;
+    const int nb = n_in >> 5;
 
     // +1 int32 stride padding (9 dwords, gcd(9, 32) == 1) eliminates 4-way LDS bank conflicts on Wave32 reads
     constexpr int kSxStride = 9;
@@ -499,6 +501,33 @@ __device__ __forceinline__ uint32_t pack_f32x2_to_f16x2(float a, float b) {
     return __builtin_bit_cast(uint32_t, h2);
 }
 
+__device__ __forceinline__ uint4 pack_f32x8_to_f16x8(const float (&fv)[8]) {
+    return make_uint4(pack_f32x2_to_f16x2(fv[0], fv[1]), pack_f32x2_to_f16x2(fv[2], fv[3]),
+                      pack_f32x2_to_f16x2(fv[4], fv[5]), pack_f32x2_to_f16x2(fv[6], fv[7]));
+}
+
+__device__ __forceinline__ uint2 pack_i8x4_scaled_to_f16x4(int packed, float sc) {
+    const auto* b = reinterpret_cast<const int8_t*>(&packed);
+    return make_uint2(pack_f32x2_to_f16x2(sc * static_cast<float>(b[0]), sc * static_cast<float>(b[1])),
+                      pack_f32x2_to_f16x2(sc * static_cast<float>(b[2]), sc * static_cast<float>(b[3])));
+}
+
+__device__ __forceinline__ uint4 pack_i8x8_scaled_to_f16x8(int p0, int p1, float sc) {
+    const uint2 a = pack_i8x4_scaled_to_f16x4(p0, sc);
+    const uint2 b = pack_i8x4_scaled_to_f16x4(p1, sc);
+    return make_uint4(a.x, a.y, b.x, b.y);
+}
+
+__device__ __forceinline__ void decode_k4_scale_min(const uint8_t* scales, int j, int& sc, int& m) {
+    if (j < 4) {
+        sc = scales[j] & 63;
+        m = scales[j + 4] & 63;
+    } else {
+        sc = (scales[j + 4] & 0xF) | ((scales[j - 4] >> 6) << 4);
+        m = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4);
+    }
+}
+
 template <int TY>
 __device__ __forceinline__ void dequant32_to_f16(
     const uint8_t* __restrict__ row_ptr, int k_stage, int sub_half,
@@ -508,49 +537,13 @@ __device__ __forceinline__ void dequant32_to_f16(
     const int kbx256 = sb32 >> 3;             // 256-element super-block index
     const int j = sb32 & 7;                   // 0..7 sub-block within 256 super-block
 
-    if constexpr (TY == 12) {
-        // Q4_K (144 B / 256)
-        const auto* b = reinterpret_cast<const block_q4_K*>(row_ptr) + kbx256;
+    if constexpr (TY == 12 || TY == 13) {
+        // Q4_K (144 B / 256) or Q5_K (176 B / 256)
+        using BlockT = typename std::conditional<TY == 12, block_q4_K, block_q5_K>::type;
+        const auto* b = reinterpret_cast<const BlockT*>(row_ptr) + kbx256;
         const float2 dm = __half22float2(b->dm);
         int sc, m;
-        if (j < 4) {
-            sc = b->scales[j] & 63;
-            m = b->scales[j + 4] & 63;
-        } else {
-            sc = (b->scales[j + 4] & 0xF) | ((b->scales[j - 4] >> 6) << 4);
-            m = (b->scales[j + 4] >> 4) | ((b->scales[j] >> 6) << 4);
-        }
-        const float d_sc = dm.x * static_cast<float>(sc);
-        const float m_sc = dm.y * static_cast<float>(m);
-        const uint8_t* qs = b->qs + (j >> 1) * 32;
-        const int shift = (j & 1) * 4;
-        uint4* dst4 = reinterpret_cast<uint4*>(dst32);
-#pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            const int b0 = g * 8;
-            uint4 pk;
-            pk.x = pack_f32x2_to_f16x2(fmaf(d_sc, static_cast<float>((qs[b0 + 0] >> shift) & 0xF), -m_sc),
-                                       fmaf(d_sc, static_cast<float>((qs[b0 + 1] >> shift) & 0xF), -m_sc));
-            pk.y = pack_f32x2_to_f16x2(fmaf(d_sc, static_cast<float>((qs[b0 + 2] >> shift) & 0xF), -m_sc),
-                                       fmaf(d_sc, static_cast<float>((qs[b0 + 3] >> shift) & 0xF), -m_sc));
-            pk.z = pack_f32x2_to_f16x2(fmaf(d_sc, static_cast<float>((qs[b0 + 4] >> shift) & 0xF), -m_sc),
-                                       fmaf(d_sc, static_cast<float>((qs[b0 + 5] >> shift) & 0xF), -m_sc));
-            pk.w = pack_f32x2_to_f16x2(fmaf(d_sc, static_cast<float>((qs[b0 + 6] >> shift) & 0xF), -m_sc),
-                                       fmaf(d_sc, static_cast<float>((qs[b0 + 7] >> shift) & 0xF), -m_sc));
-            dst4[g] = pk;
-        }
-    } else if constexpr (TY == 13) {
-        // Q5_K (176 B / 256)
-        const auto* b = reinterpret_cast<const block_q5_K*>(row_ptr) + kbx256;
-        const float2 dm = __half22float2(b->dm);
-        int sc, m;
-        if (j < 4) {
-            sc = b->scales[j] & 63;
-            m = b->scales[j + 4] & 63;
-        } else {
-            sc = (b->scales[j + 4] & 0xF) | ((b->scales[j - 4] >> 6) << 4);
-            m = (b->scales[j + 4] >> 4) | ((b->scales[j] >> 6) << 4);
-        }
+        decode_k4_scale_min(b->scales, j, sc, m);
         const float d_sc = dm.x * static_cast<float>(sc);
         const float m_sc = dm.y * static_cast<float>(m);
         const uint8_t* qs = b->qs + (j >> 1) * 32;
@@ -563,13 +556,11 @@ __device__ __forceinline__ void dequant32_to_f16(
 #pragma unroll
             for (int k = 0; k < 8; ++k) {
                 const int idx = b0 + k;
-                const int q = ((qs[idx] >> shift) & 0xF) | (((b->qh[idx] >> j) & 1) << 4);
+                int q = (qs[idx] >> shift) & 0xF;
+                if constexpr (TY == 13) q |= ((b->qh[idx] >> j) & 1) << 4;
                 fv[k] = fmaf(d_sc, static_cast<float>(q), -m_sc);
             }
-            dst4[g] = make_uint4(pack_f32x2_to_f16x2(fv[0], fv[1]),
-                                 pack_f32x2_to_f16x2(fv[2], fv[3]),
-                                 pack_f32x2_to_f16x2(fv[4], fv[5]),
-                                 pack_f32x2_to_f16x2(fv[6], fv[7]));
+            dst4[g] = pack_f32x8_to_f16x8(fv);
         }
     } else if constexpr (TY == 14) {
         // Q6_K (210 B / 256): n = j >> 2 (0..1), qd = j & 3 (0..3)
@@ -596,14 +587,8 @@ __device__ __forceinline__ void dequant32_to_f16(
                 f0[k] = d0 * static_cast<float>(q0 - 32);
                 f1[k] = d1 * static_cast<float>(q1 - 32);
             }
-            dst4[g] = make_uint4(pack_f32x2_to_f16x2(f0[0], f0[1]),
-                                 pack_f32x2_to_f16x2(f0[2], f0[3]),
-                                 pack_f32x2_to_f16x2(f0[4], f0[5]),
-                                 pack_f32x2_to_f16x2(f0[6], f0[7]));
-            dst4[g + 2] = make_uint4(pack_f32x2_to_f16x2(f1[0], f1[1]),
-                                     pack_f32x2_to_f16x2(f1[2], f1[3]),
-                                     pack_f32x2_to_f16x2(f1[4], f1[5]),
-                                     pack_f32x2_to_f16x2(f1[6], f1[7]));
+            dst4[g] = pack_f32x8_to_f16x8(f0);
+            dst4[g + 2] = pack_f32x8_to_f16x8(f1);
         }
     } else if constexpr (TY == 8) {
         // Q8_0 (34 B / 32)
@@ -631,14 +616,8 @@ __device__ __forceinline__ void dequant32_to_f16(
         for (int i = 0; i < 4; ++i) {
             const uint32_t q4 = static_cast<uint32_t>(hip_ld_b4(qs, i));
             const int2 v = hip_iq4_lut16(q4);
-            const auto* lo = reinterpret_cast<const int8_t*>(&v.x);
-            const auto* hi = reinterpret_cast<const int8_t*>(&v.y);
-            dst2[i] = make_uint2(
-                pack_f32x2_to_f16x2(dl * static_cast<float>(lo[0]), dl * static_cast<float>(lo[1])),
-                pack_f32x2_to_f16x2(dl * static_cast<float>(lo[2]), dl * static_cast<float>(lo[3])));
-            dst2[4 + i] = make_uint2(
-                pack_f32x2_to_f16x2(dl * static_cast<float>(hi[0]), dl * static_cast<float>(hi[1])),
-                pack_f32x2_to_f16x2(dl * static_cast<float>(hi[2]), dl * static_cast<float>(hi[3])));
+            dst2[i] = pack_i8x4_scaled_to_f16x4(v.x, dl);
+            dst2[4 + i] = pack_i8x4_scaled_to_f16x4(v.y, dl);
         }
     } else if constexpr (TY == 18) {
         // IQ3_XXS (98 B / 256)
@@ -656,13 +635,7 @@ __device__ __forceinline__ void dequant32_to_f16(
             const uint32_t s8 = v7 | ((__popc(v7) & 1u) << 7);
             const int w0 = hip_iq_sign_negate(g0, s8 & 0xFu);
             const int w1 = hip_iq_sign_negate(g1, s8 >> 4);
-            const auto* b0 = reinterpret_cast<const int8_t*>(&w0);
-            const auto* b1 = reinterpret_cast<const int8_t*>(&w1);
-            dst4[l0 >> 1] = make_uint4(
-                pack_f32x2_to_f16x2(dl * static_cast<float>(b0[0]), dl * static_cast<float>(b0[1])),
-                pack_f32x2_to_f16x2(dl * static_cast<float>(b0[2]), dl * static_cast<float>(b0[3])),
-                pack_f32x2_to_f16x2(dl * static_cast<float>(b1[0]), dl * static_cast<float>(b1[1])),
-                pack_f32x2_to_f16x2(dl * static_cast<float>(b1[2]), dl * static_cast<float>(b1[3])));
+            dst4[l0 >> 1] = pack_i8x8_scaled_to_f16x8(w0, w1, dl);
         }
     } else if constexpr (TY == 40) {
         // NVFP4 (36 B / 64): k_stage is block_nvfp4 index; sub_half selects sub-blocks (0,1) vs (2,3)
@@ -674,20 +647,8 @@ __device__ __forceinline__ void dequant32_to_f16(
             const float sc = hip_ue4m3_to_f32_half(b->d[is]);
             const int2 v0 = hip_fp4_lut16(static_cast<uint32_t>(hip_ld_b4(b->qs, 2 * is + 0)));
             const int2 v1 = hip_fp4_lut16(static_cast<uint32_t>(hip_ld_b4(b->qs, 2 * is + 1)));
-            const auto* x0 = reinterpret_cast<const int8_t*>(&v0.x);
-            const auto* y0 = reinterpret_cast<const int8_t*>(&v0.y);
-            const auto* x1 = reinterpret_cast<const int8_t*>(&v1.x);
-            const auto* y1 = reinterpret_cast<const int8_t*>(&v1.y);
-            dst4[2 * s + 0] = make_uint4(
-                pack_f32x2_to_f16x2(sc * static_cast<float>(x0[0]), sc * static_cast<float>(x0[1])),
-                pack_f32x2_to_f16x2(sc * static_cast<float>(x0[2]), sc * static_cast<float>(x0[3])),
-                pack_f32x2_to_f16x2(sc * static_cast<float>(x1[0]), sc * static_cast<float>(x1[1])),
-                pack_f32x2_to_f16x2(sc * static_cast<float>(x1[2]), sc * static_cast<float>(x1[3])));
-            dst4[2 * s + 1] = make_uint4(
-                pack_f32x2_to_f16x2(sc * static_cast<float>(y0[0]), sc * static_cast<float>(y0[1])),
-                pack_f32x2_to_f16x2(sc * static_cast<float>(y0[2]), sc * static_cast<float>(y0[3])),
-                pack_f32x2_to_f16x2(sc * static_cast<float>(y1[0]), sc * static_cast<float>(y1[1])),
-                pack_f32x2_to_f16x2(sc * static_cast<float>(y1[2]), sc * static_cast<float>(y1[3])));
+            dst4[2 * s + 0] = pack_i8x8_scaled_to_f16x8(v0.x, v1.x, sc);
+            dst4[2 * s + 1] = pack_i8x8_scaled_to_f16x8(v0.y, v1.y, sc);
         }
     }
     (void) s_iq3xxs;
@@ -750,7 +711,7 @@ __global__ void STRATA_WMMA_LAUNCH_BOUNDS(128, 2) hip_wmma_dequant_prefill_kerne
 
     if constexpr (TY == 18) hip_lds_barrier();
 
-    const int n_stages = K / BK;
+    const int n_stages = K >> 6;
     for (int st = 0; st < n_stages; ++st) {
         // 1. Cooperative dequantize 64 x 64 weight tile into sW
         _Float16* wdst = &sW[w_r][w_h * 32];
@@ -827,30 +788,23 @@ bool hip_wmma_device_available() {
 
 bool hip_exp8_auto_enabled(int dev) {
     if (dev < 0 || dev >= 64) return false;
+    auto env_is = [](const char* name, char ch) {
+        const char* v = std::getenv(name);
+        return v != nullptr && v[0] == ch;
+    };
     const char* v_all = std::getenv("STRATA_HIP_EXP8");
-    const bool global_off = v_all != nullptr && v_all[0] == '0';
-    if (global_off) return false;
-    const bool global_on = v_all != nullptr && v_all[0] == '1';
-    const char* v1151 = std::getenv("STRATA_GFX1151_EXP8");
-    const char* v11 = std::getenv("STRATA_GFX11_EXP8");
-    const char* v12 = std::getenv("STRATA_GFX12_EXP8");
-    const char* off11 = std::getenv("STRATA_GFX11_DEFAULTS");
-    const char* v1030 = std::getenv("STRATA_GFX1030_EXP8");
-    const bool off_1151 = v1151 != nullptr && v1151[0] == '0';
-    const bool off_11 = v11 != nullptr && v11[0] == '0';
-    const bool off_12 = v12 != nullptr && v12[0] == '0';
-    const bool off_defaults_11 = off11 != nullptr && off11[0] == '0';
-    const bool on_1030 = v1030 != nullptr && v1030[0] == '1';
+    if (v_all != nullptr && v_all[0] == '0') return false;
 
     const uint32_t af = hip_device_arch_flags(dev);
     if (af & kArchFlagGfx12) {
-        return !off_12;
-    } else if (af & kArchFlagGfx1151) {
-        return !off_1151 && !off_11;
-    } else if (af & kArchFlagGfx11) {
-        return !off_1151 && !off_11 && !off_defaults_11;
-    } else if (af & kArchFlagRdna2) {
-        return on_1030 || global_on;
+        return !env_is("STRATA_GFX12_EXP8", '0');
+    }
+    if (af & (kArchFlagGfx1151 | kArchFlagGfx11)) {
+        if (env_is("STRATA_GFX1151_EXP8", '0') || env_is("STRATA_GFX11_EXP8", '0')) return false;
+        return (af & kArchFlagGfx1151) != 0u || !env_is("STRATA_GFX11_DEFAULTS", '0');
+    }
+    if (af & kArchFlagRdna2) {
+        return (v_all != nullptr && v_all[0] == '1') || env_is("STRATA_GFX1030_EXP8", '1');
     }
     return false;
 }
@@ -870,10 +824,10 @@ bool hip_unsloth_wmma_gemm_bf16(const uint16_t* X, int64_t ldx, const uint16_t* 
 bool hip_unsloth_wmma_q80_mmvq(const void* W_q8_0, const void* X_q8_1, float* Y,
                                int n_in, int n_out, int ncols, void* stream) {
     if (!W_q8_0 || !X_q8_1 || !Y || n_in <= 0 || n_out <= 0) return false;
-    if ((n_in % 32) != 0 || ncols < 1 || ncols > 16) return false;
+    if ((n_in & 31) != 0 || ncols < 1 || ncols > 16) return false;
     if (!hip_wmma_device_available()) return false;
 
-    const unsigned blocks = static_cast<unsigned>((n_out + 63) / 64);
+    const unsigned blocks = static_cast<unsigned>((n_out + 63) >> 6);
     hip_wmma_q80_mmvq_kernel<<<blocks, 128, 0, static_cast<hipStream_t>(stream)>>>(
         static_cast<const block_q8_0*>(W_q8_0), static_cast<const block_q8_1*>(X_q8_1),
         Y, n_in, n_out, ncols);
@@ -888,50 +842,34 @@ bool hip_unsloth_wmma_dequant_prefill(int ggml_type, const void* W_quant, const 
     if (ldx <= 0) ldx = K;
     if (ldy <= 0) ldy = N;
     const int k_align = (ggml_type == 8 || ggml_type == 40) ? 64 : 256;
-    if (ldx < K || ldy < N || (ldx % 8) != 0 || (K % k_align) != 0) return false;
+    if (ldx < K || ldy < N || (ldx & 7) != 0 || (K & (k_align - 1)) != 0) return false;
     if ((reinterpret_cast<uintptr_t>(X_f16) & 15u) != 0u) return false;
     const std::size_t rb = hip_quant_row_bytes(ggml_type, K);
     if (rb == 0u) return false;
     const uintptr_t w_align = (ggml_type == 12 || ggml_type == 13 || ggml_type == 23 || ggml_type == 40) ? 4u : 2u;
     if ((reinterpret_cast<uintptr_t>(W_quant) & (w_align - 1u)) != 0u) return false;
 
-    dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>((T + 63) / 64), 1);
-    if (grid.y > 65535u) return false;
+    const int64_t gx = (N + 63) >> 6;
+    const int64_t gy = (T + 63) >> 6;
+    if (gy > 65535 || gx * gy > static_cast<int64_t>(0x7fffffff)) return false;
+    dim3 grid(static_cast<unsigned>(gx), static_cast<unsigned>(gy), 1);
     hipStream_t s = static_cast<hipStream_t>(stream);
     const auto* wb = static_cast<const uint8_t*>(W_quant);
     const auto* xf = reinterpret_cast<const _Float16*>(X_f16);
+    auto launch = [&](auto ty_tag) {
+        hip_wmma_dequant_prefill_kernel<decltype(ty_tag)::value><<<grid, 128, 0, s>>>(
+            wb, rb, xf, ldx, Y, static_cast<int>(T), static_cast<int>(N), static_cast<int>(K), ldy, global_scale);
+    };
 
     switch (ggml_type) {
-        case 8:
-            hip_wmma_dequant_prefill_kernel<8><<<grid, 128, 0, s>>>(
-                wb, rb, xf, ldx, Y, static_cast<int>(T), static_cast<int>(N), static_cast<int>(K), ldy, global_scale);
-            break;
-        case 12:
-            hip_wmma_dequant_prefill_kernel<12><<<grid, 128, 0, s>>>(
-                wb, rb, xf, ldx, Y, static_cast<int>(T), static_cast<int>(N), static_cast<int>(K), ldy, global_scale);
-            break;
-        case 13:
-            hip_wmma_dequant_prefill_kernel<13><<<grid, 128, 0, s>>>(
-                wb, rb, xf, ldx, Y, static_cast<int>(T), static_cast<int>(N), static_cast<int>(K), ldy, global_scale);
-            break;
-        case 14:
-            hip_wmma_dequant_prefill_kernel<14><<<grid, 128, 0, s>>>(
-                wb, rb, xf, ldx, Y, static_cast<int>(T), static_cast<int>(N), static_cast<int>(K), ldy, global_scale);
-            break;
-        case 18:
-            hip_wmma_dequant_prefill_kernel<18><<<grid, 128, 0, s>>>(
-                wb, rb, xf, ldx, Y, static_cast<int>(T), static_cast<int>(N), static_cast<int>(K), ldy, global_scale);
-            break;
-        case 23:
-            hip_wmma_dequant_prefill_kernel<23><<<grid, 128, 0, s>>>(
-                wb, rb, xf, ldx, Y, static_cast<int>(T), static_cast<int>(N), static_cast<int>(K), ldy, global_scale);
-            break;
-        case 40:
-            hip_wmma_dequant_prefill_kernel<40><<<grid, 128, 0, s>>>(
-                wb, rb, xf, ldx, Y, static_cast<int>(T), static_cast<int>(N), static_cast<int>(K), ldy, global_scale);
-            break;
-        default:
-            return false;
+        case 8:  launch(std::integral_constant<int, 8>{}); break;
+        case 12: launch(std::integral_constant<int, 12>{}); break;
+        case 13: launch(std::integral_constant<int, 13>{}); break;
+        case 14: launch(std::integral_constant<int, 14>{}); break;
+        case 18: launch(std::integral_constant<int, 18>{}); break;
+        case 23: launch(std::integral_constant<int, 23>{}); break;
+        case 40: launch(std::integral_constant<int, 40>{}); break;
+        default: return false;
     }
     return hipGetLastError() == hipSuccess;
 }

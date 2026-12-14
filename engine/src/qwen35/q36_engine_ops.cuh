@@ -37,17 +37,17 @@
         if (ckpt_n <= 0 || ckpt_bytes == 0) return;
         if (ss.ckpts.empty()) ss.ckpts.resize((size_t) ckpt_n);
         Ckpt& c = ss.ckpts[(size_t) (ss.ckpt_next % ckpt_n)];
-        c.buf.ensure(ckpt_bytes / 4);
+        c.buf.ensure(ckpt_bytes >> 2);
         float* d = c.buf.p;
         size_t off = 0;
         for (size_t l = 0; l < ss.conv.size(); ++l) {
             if (ss.conv[l] == nullptr) continue;
-            CK(cudaMemcpyAsync(d + off / 4, ss.conv[l], ckpt_conv_bytes, cudaMemcpyDeviceToHost, st));
+            CK(cudaMemcpyAsync(d + (off >> 2), ss.conv[l], ckpt_conv_bytes, cudaMemcpyDeviceToHost, st));
             off += ckpt_conv_bytes;
-            CK(cudaMemcpyAsync(d + off / 4, ss.S[l], ckpt_S_bytes, cudaMemcpyDeviceToHost, st));
+            CK(cudaMemcpyAsync(d + (off >> 2), ss.S[l], ckpt_S_bytes, cudaMemcpyDeviceToHost, st));
             off += ckpt_S_bytes;
         }
-        CK(cudaMemcpyAsync(d + off / 4, ss.hlast, ckpt_h_bytes, cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(d + (off >> 2), ss.hlast, ckpt_h_bytes, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));   // the host bytes are complete before the checkpoint is recorded
         c.pos = p;
         c.rdelta = ss.rdelta;
@@ -74,12 +74,12 @@
         size_t off = 0;
         for (size_t l = 0; l < ss.conv.size(); ++l) {
             if (ss.conv[l] == nullptr) continue;
-            CK(cudaMemcpyAsync(ss.conv[l], c->buf.p + off / 4, ckpt_conv_bytes, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(ss.conv[l], c->buf.p + (off >> 2), ckpt_conv_bytes, cudaMemcpyHostToDevice, st));
             off += ckpt_conv_bytes;
-            CK(cudaMemcpyAsync(ss.S[l], c->buf.p + off / 4, ckpt_S_bytes, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(ss.S[l], c->buf.p + (off >> 2), ckpt_S_bytes, cudaMemcpyHostToDevice, st));
             off += ckpt_S_bytes;
         }
-        CK(cudaMemcpyAsync(ss.hlast, c->buf.p + off / 4, ckpt_h_bytes, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(ss.hlast, c->buf.p + (off >> 2), ckpt_h_bytes, cudaMemcpyHostToDevice, st));
         CK(cudaStreamSynchronize(st));
         ss.pos = p;
         rdelta = c->rdelta;
@@ -106,8 +106,7 @@
             k_gemv_f32<<<dim3(rows8(n_out), T), kThreads, 0, st>>>(W, xin, out, n_in, n_out);
             return;
         }
-        const bool blas_f32 = std::getenv("STRATA_Q36_BLAS_F32") != nullptr;   // the hipBLAS / cuBLAS SGEMM (A/B)
-        if (!blas_f32 && n_in % 4 == 0) {
+        if (!blas_f32_k && (n_in & 3) == 0) {
 #if defined(__HIP_PLATFORM_AMD__)
             // RX 7800 XT (60 CUs): target 120 blocks (2 blocks/CU) for balanced split-K occupancy; deterministic fixed-order sum
             constexpr int kTargetBlocks = 120;
@@ -116,11 +115,11 @@
             constexpr int kTargetBlocks = 112;
 #endif
             const int tm = n_out > 64 ? 4 : 1;
-            const int gx = (n_out + 63) / 64, gy = (T + 16 * tm - 1) / (16 * tm);
+            const int gx = (n_out + 63) >> 6, gy = tm == 4 ? ((T + 63) >> 6) : ((T + 15) >> 4);
             const int gxy = std::max(1, gx * gy);
             const bool can_split = sk_part != nullptr && (int64_t) n_out <= m->g.n_expert + 1;
             const int want = can_split ? std::max(1, std::min(kSplitK, (kTargetBlocks + gxy - 1) / gxy)) : 1;
-            const int kz = std::max(16, (((n_in + want - 1) / want) + 15) / 16 * 16);
+            const int kz = std::max(16, (((n_in + want - 1) / want) + 15) & ~15);
             const int splits = (n_in + kz - 1) / kz;
             float* dst = splits > 1 ? sk_part : out;
             if (tm == 4) k_sgemm_nt<4><<<dim3(gx, gy, splits), 256, 0, st>>>(W, xin, dst, n_in, n_out, T, n_out, kz);
@@ -153,6 +152,7 @@
     // ---- decode kernels of this engine (q36_kernels.cuh), each the old kernel's bits (STRATA_Q36_VERIFY=1 compares)
     bool fast_k = !q36_env_old_kernels();
     bool verify_k = q36_env_verify();
+    bool blas_f32_k = q36_env_flag("STRATA_Q36_BLAS_F32");   // hoisted per-Engine instance (dynamic, no static const)
     float* vbuf = nullptr;                       // verify scratch
     size_t vbuf_cap = 0;
     long long v_calls = 0, v_bad = 0;
@@ -189,9 +189,9 @@
     /// rows) for T <= 8 columns: one warp per row (q36k::k_q8_rows) in place of the 4-warp block of
     /// native_small_mmvq_kernel; the same bits.
     bool q8_small(const Mat& w, const void* q, float* out, int T) {
-        if (!fast_k || w.type != 8 || T < 1 || T > 8 || w.n_in % 32 != 0) return false;
+        if (!fast_k || w.type != 8 || T < 1 || T > 8 || (w.n_in & 31) != 0) return false;
         if (K::native_q8_0_packed_eligible(w.n_in, w.n_out) && K::native_q8_0_packed_enabled()) return false;
-        const int nb = w.n_in / 32;
+        const int nb = w.n_in >> 5;
         if (nb > 64) return false;
         const void* wp = w.d;
         const half* dpl = nullptr;
@@ -205,12 +205,7 @@
 #undef Q36_Q8
         if (verify_k) {
             ensure_vbuf((size_t) T * (size_t) w.n_out);
-            const size_t qb = K::native_q8_1_bytes(w.n_in, 1);
-            for (int c0 = 0; c0 < T; c0 += 8) {
-                const int nc = std::min(8, T - c0);
-                K::native_mmvq(w.type, w.d, (const char*) q + (size_t) c0 * qb, vbuf + (size_t) c0 * w.n_out, w.n_in, w.n_out,
-                               nc, st);
-            }
+            mmq_ref(w, q, vbuf, T);
             verify_cmp("q8_small", out, vbuf, (size_t) T * w.n_out,
                        " n_in " + std::to_string(w.n_in) + " n_out " + std::to_string(w.n_out) + " T " + std::to_string(T));
         }
@@ -233,9 +228,8 @@
         ensure_vq(qb * (size_t) std::max(8, T));
         K::native_quantize_q8_1(hsrc, vq, N * T, 1, st);
         const long long before = v_bad;
-        verify_cmp(what, (const float*) xq, (const float*) vq, qb * (size_t) T / 4, tag);
-        const bool vdebug = std::getenv("STRATA_Q36_VDEBUG") != nullptr;
-        if (v_bad != before && vdebug && v_by[what] <= 2) {   // a mismatching block, on the host
+        verify_cmp(what, (const float*) xq, (const float*) vq, (qb * (size_t) T) >> 2, tag);
+        if (v_bad != before && v_by[what] <= 2 && q36_env_flag("STRATA_Q36_VDEBUG")) {   // a mismatching block, on the host
             std::vector<uint8_t> a(qb * (size_t) T), b(qb * (size_t) T);
             std::vector<float> hv((size_t) N * T);
             CK(cudaMemcpy(a.data(), xq, a.size(), cudaMemcpyDeviceToHost));
@@ -296,12 +290,12 @@
     bool shared_gu(const Layer& L, int T) {
         const int FS = (int) m->g.n_ff_shexp;
         const Mat &a = L.sh_gate, &b = L.sh_up;
+        const int nb = a.n_in >> 5;
         if (!fast_k || T < 1 || T > 4 || a.type != 8 || b.type != 8 || a.n_in != b.n_in || a.n_out != FS || b.n_out != FS ||
-            a.n_in % 32 != 0 || a.n_in / 32 > 64 || a.n_in / 32 <= 32 || FS % 32 != 0 ||
+            (a.n_in & 31) != 0 || nb > 64 || nb <= 32 || (FS & 31) != 0 ||
             (K::native_q8_0_packed_eligible(a.n_in, a.n_out) && K::native_q8_0_packed_enabled()))
             return false;
-        const int nb = a.n_in / 32;
-        const dim3 grid((unsigned) (FS / 32));
+        const dim3 grid((unsigned) (FS >> 5));
         const uint8_t* wa = a.d;
         const uint8_t* wb = b.d;
 #define Q36_SH(NCV)                                                                                              \
@@ -319,7 +313,7 @@
             mmq_ref(a, xq, vg, T);
             mmq_ref(b, xq, vu, T);
             K::native_swiglu_quantize_q8_1(vg, vu, vq, FS, T, st);
-            verify_cmp("shared_gu q8", (const float*) q8, (const float*) vq, K::native_q8_1_bytes(FS, 1) * (size_t) T / 4,
+            verify_cmp("shared_gu q8", (const float*) q8, (const float*) vq, (K::native_q8_1_bytes(FS, 1) * (size_t) T) >> 2,
                        " T " + std::to_string(T));
         }
         return true;
@@ -448,7 +442,7 @@
     /// The MoE block's end (k_moe_out) for T rows.
     void moe_end(int T, const int32_t* prow, const float* shared, const float* sgate, const float* wn, float* hout, int sgs = 1) {
         const int N = (int) m->g.n_embd, Kp = (int) m->top_k;
-        const bool small = fast_k && T <= 8 && N <= 2048 && N % 256 == 0 && Kp <= 15;
+        const bool small = fast_k && T <= 8 && N <= 2048 && (N & 255) == 0 && Kp <= 15;
         if (small && verify_k) {
             ensure_vx((size_t) T * (size_t) N);
             CK(cudaMemcpyAsync(vx_, x, (size_t) T * N * 4, cudaMemcpyDeviceToDevice, st));
@@ -472,10 +466,5 @@
     /// y [T][n_out] = W x from x's q8_1 image, 8 columns per launch.
     void mmq(const Mat& w, const void* q, float* out, int T) {
         if (q8_small(w, q, out, T)) return;
-        const size_t qb = K::native_q8_1_bytes(w.n_in, 1);
-        for (int c0 = 0; c0 < T; c0 += 8) {
-            const int nc = std::min(8, T - c0);
-            K::native_mmvq(w.type, w.d, (const char*) q + (size_t) c0 * qb, out + (size_t) c0 * w.n_out, w.n_in,
-                           w.n_out, nc, st);
-        }
+        mmq_ref(w, q, out, T);
     }

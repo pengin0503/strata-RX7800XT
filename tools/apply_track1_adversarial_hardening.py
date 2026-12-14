@@ -129,6 +129,19 @@ _N4_DISPATCH_IF_RE = re.compile(
     r"(?P<prefix>^[ \t]*if\s*\(\s*N\s*==\s*4)(?=[ \t\r\n]*(?:\)|&&))",
     re.MULTILINE,
 )
+_INCLUDE_LINE_RE = re.compile(r"^[ \t]*#include[^\n]*\n", re.MULTILINE)
+_ZNVER5_FLAG_RE = re.compile(r"(?:^|[\s\"'(;:])-march=znver5(?:$|[\s\"');>])", re.MULTILINE)
+_NEW_DTAGS_FLAG_RE = re.compile(r"(?:^|[\s\"'(;])-Wl,--enable-new-dtags(?:$|[\s\"');])", re.MULTILINE)
+
+
+def _insert_after_includes(text: str, snippet: str) -> str:
+    """Insert a C/C++ helper snippet right after the last #include line (or at top)."""
+    last_end = 0
+    for m in _INCLUDE_LINE_RE.finditer(text):
+        last_end = m.end()
+    if last_end:
+        return text[:last_end] + "\n" + snippet + "\n" + text[last_end:]
+    return snippet + "\n" + text
 
 
 def is_n4_guard_applied(text: str) -> bool:
@@ -175,13 +188,7 @@ def patch_mix_mad1_n4_guard(text: str) -> tuple[str, bool, str]:
     if "#include <cstdlib>" not in updated and "#include <stdlib.h>" not in updated:
         updated = "#include <cstdlib>\n" + updated
 
-    # Insert helper right after the last #include line (or at top if none).
-    include_matches = list(re.finditer(r"^[ \t]*#include[^\n]*\n", updated, re.MULTILINE))
-    if include_matches:
-        insert_pos = include_matches[-1].end()
-        updated = updated[:insert_pos] + "\n" + N4_HELPER_SNIPPET + "\n" + updated[insert_pos:]
-    else:
-        updated = N4_HELPER_SNIPPET + "\n" + updated
+    updated = _insert_after_includes(updated, N4_HELPER_SNIPPET)
 
     return (
         updated,
@@ -330,18 +337,7 @@ def patch_mix_main_avalon_guard(text: str) -> tuple[str, bool, str]:
     if "#include <cstddef>" not in updated and "#include <stddef.h>" not in updated:
         updated = "#include <cstddef>\n" + updated
 
-    include_matches = list(re.finditer(r"^[ \t]*#include[^\n]*\n", updated, re.MULTILINE))
-    if include_matches:
-        insert_pos = include_matches[-1].end()
-        updated = (
-            updated[:insert_pos]
-            + "\n"
-            + AVALON_CPP_GUARD_SNIPPET
-            + "\n"
-            + updated[insert_pos:]
-        )
-    else:
-        updated = AVALON_CPP_GUARD_SNIPPET + "\n" + updated
+    updated = _insert_after_includes(updated, AVALON_CPP_GUARD_SNIPPET)
 
     return (
         updated,
@@ -361,16 +357,8 @@ def _strip_hash_comments(text: str) -> str:
 def verify_build_flags(text: str) -> dict[str, object]:
     """Verify required Zen 5 AVX-512 and DT_RUNPATH flags in a build file."""
     active_text = _strip_hash_comments(text)
-    has_znver5 = bool(
-        re.search(r"(?:^|[\s\"'(;:])-march=znver5(?:$|[\s\"');>])", active_text, re.MULTILINE)
-    )
-    has_new_dtags = bool(
-        re.search(
-            r"(?:^|[\s\"'(;])-Wl,--enable-new-dtags(?:$|[\s\"');])",
-            active_text,
-            re.MULTILINE,
-        )
-    )
+    has_znver5 = bool(_ZNVER5_FLAG_RE.search(active_text))
+    has_new_dtags = bool(_NEW_DTAGS_FLAG_RE.search(active_text))
     has_disable_new_dtags = "--disable-new-dtags" in active_text
     missing: list[str] = []
     if not has_znver5:
@@ -409,40 +397,39 @@ def patch_build_flags_text(text: str, filename: str = "CMakeLists.txt") -> tuple
     lower_name = Path(filename).name.lower()
 
     if lower_name == "cmakelists.txt" or lower_name.endswith(".cmake"):
-        match = _CMAKE_ANCHOR_RE.search(updated)
-        if match is None:
-            return text, False, "anchor missing: CMake `project(...)` directive not found"
+        kind, anchor_re, missing_msg = (
+            "CMake",
+            _CMAKE_ANCHOR_RE,
+            "anchor missing: CMake `project(...)` directive not found",
+        )
         lines = [BUILD_FLAGS_MARKER]
         if "-march=znver5" in missing:
             lines.append("add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-march=znver5>)")
         if "-Wl,--enable-new-dtags" in missing:
-            lines.append("if(UNIX AND NOT APPLE)")
-            lines.append("  add_link_options(-Wl,--enable-new-dtags)")
-            lines.append("endif()")
-        block = "\n".join(lines) + "\n"
-        insert_pos = match.end()
-        if insert_pos > 0 and not updated[:insert_pos].endswith("\n"):
-            block = "\n" + block
-        updated = updated[:insert_pos] + block + updated[insert_pos:]
-        return updated, True, f"injected CMake build flags: {', '.join(missing)}"
-
-    if lower_name == "makefile" or lower_name.endswith(".mk"):
-        match = _MAKE_ANCHOR_RE.search(updated)
-        if match is None:
-            return text, False, "anchor missing: Makefile CXXFLAGS/LDFLAGS assignment not found"
+            lines.extend(["if(UNIX AND NOT APPLE)", "  add_link_options(-Wl,--enable-new-dtags)", "endif()"])
+    elif lower_name == "makefile" or lower_name.endswith(".mk"):
+        kind, anchor_re, missing_msg = (
+            "Makefile",
+            _MAKE_ANCHOR_RE,
+            "anchor missing: Makefile CXXFLAGS/LDFLAGS assignment not found",
+        )
         lines = [BUILD_FLAGS_MARKER]
         if "-march=znver5" in missing:
             lines.append("CXXFLAGS += -march=znver5")
         if "-Wl,--enable-new-dtags" in missing:
             lines.append("LDFLAGS += -Wl,--enable-new-dtags")
-        block = "\n".join(lines) + "\n"
-        insert_pos = match.end()
-        if insert_pos > 0 and not updated[:insert_pos].endswith("\n"):
-            block = "\n" + block
-        updated = updated[:insert_pos] + block + updated[insert_pos:]
-        return updated, True, f"injected Makefile build flags: {', '.join(missing)}"
+    else:
+        return text, False, f"unsupported build file type: {filename}"
 
-    return text, False, f"unsupported build file type: {filename}"
+    match = anchor_re.search(updated)
+    if match is None:
+        return text, False, missing_msg
+    block = "\n".join(lines) + "\n"
+    insert_pos = match.end()
+    if insert_pos > 0 and not updated[:insert_pos].endswith("\n"):
+        block = "\n" + block
+    updated = updated[:insert_pos] + block + updated[insert_pos:]
+    return updated, True, f"injected {kind} build flags: {', '.join(missing)}"
 
 
 # ---------------------------------------------------------------------------
@@ -672,14 +659,13 @@ def run_hardening(
             )
 
     # (d) Ledger/snapshot empty KV alloc row tagger
-    ledger_files = _discover_ledger_files(repo_root)
-    for lf in ledger_files:
-        def _ledger_transform(txt: str) -> tuple[str, bool, str]:
-            tagged = tag_empty_kv_alloc_rows(txt)
-            if tagged == txt:
-                return txt, False, "all 512K/1M pos=15 rows already tagged as alloc/smoke (pos=15)"
-            return tagged, True, "tagged 512K/1M pos=15 rows as alloc/smoke (pos=15)"
+    def _ledger_transform(txt: str) -> tuple[str, bool, str]:
+        tagged = tag_empty_kv_alloc_rows(txt)
+        if tagged == txt:
+            return txt, False, "all 512K/1M pos=15 rows already tagged as alloc/smoke (pos=15)"
+        return tagged, True, "tagged 512K/1M pos=15 rows as alloc/smoke (pos=15)"
 
+    for lf in _discover_ledger_files(repo_root):
         results.append(
             _apply_transform_to_file(
                 item="ledger_kv_alloc_tags",

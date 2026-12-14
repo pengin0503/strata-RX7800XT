@@ -150,13 +150,6 @@ __device__ __forceinline__ void gtc_mma_f16(float (&c)[4], const uint32_t (&a)[4
     (void) c; (void) a; (void) b0; (void) b1; __trap();
 #endif
 }
-// the three passes of a split product, small terms first (as qsa_select.cu): lo.hi, hi.lo, hi.hi
-__device__ __forceinline__ void gtc_mma3_f16(float (&c)[4], const uint32_t (&ah)[4], const uint32_t (&al)[4], uint32_t bh0,
-                                             uint32_t bh1, uint32_t bl0, uint32_t bl1) {
-    gtc_mma_f16(c, al, bh0, bh1);
-    gtc_mma_f16(c, ah, bl0, bl1);
-    gtc_mma_f16(c, ah, bh0, bh1);
-}
 // NP (experiment, STRATA_GDN_TC split kernels only): 3 = every product on the three passes above (the default); 2 = only the products
 // that reach the OUTPUT alone (q.S and D.P) on one pass, the state's products (k.S, Y.T, the update) on three; 1 = every product on one pass
 // (hi.hi, plain f16 operands as the gfx11 WMMA path).  A single-pass product does not read its B operand's lo image.
@@ -321,18 +314,19 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restric
     const float b = pv ? beta[(tb + i) * HV + vh] : 0.0f;
     float gam = pv ? gate[(tb + i) * HV + vh] : 0.0f;
     {   // k and q as float4, every load issued before the first store; the images to shared and to global
+        static_assert(S == 128, "gdn_tc_prep_kernel: S must be 128");
         constexpr int NP = GCH * S / 4 / 256;   // float4 a thread, each of k and q
         float4 kv[NP], qv[NP];
 #pragma unroll
         for (int m = 0; m < NP; ++m) {
-            const int p = tid + 256 * m, t = p / (S / 4), r = (p % (S / 4)) * 4;
+            const int p = tid + 256 * m, t = p >> 5, r = (p & 31) << 2;
             kv[m] = t < n ? *reinterpret_cast<const float4*>(h + (tb + t) * C + HK * S + qh * S + r) : make_float4(0.f, 0.f, 0.f, 0.f);
             qv[m] = t < n ? *reinterpret_cast<const float4*>(h + (tb + t) * C + qh * S + r) : make_float4(0.f, 0.f, 0.f, 0.f);
         }
         uint16_t* img = kq + ((size_t) ch * HK + qh) * 4 * GCH * S;
 #pragma unroll
         for (int m = 0; m < NP; ++m) {
-            const int p = tid + 256 * m, t = p / (S / 4), r = (p % (S / 4)) * 4;
+            const int p = tid + 256 * m, t = p >> 5, r = (p & 31) << 2;
             const int o = t * GTC_KP + r;
             gtc_split_store4(im + o, im + GCH * GTC_KP + o, kv[m], 256.0f);
             gtc_split_store4(im + 2 * GCH * GTC_KP + o, im + 3 * GCH * GTC_KP + o, qv[m], 256.0f);
@@ -355,8 +349,8 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restric
             gtc_ldsm_x4(al, ah_ + GCH * GTC_KP + 16 * kk);
             gtc_ldsm_x4(bh, bh_ + 16 * kk);
             gtc_ldsm_x4(bl, bh_ + GCH * GTC_KP + 16 * kk);
-            gtc_mma3_f16(c[0], ah, al, bh[0], bh[1], bl[0], bl[1]);
-            gtc_mma3_f16(c[1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+            gtc_mmaN<3>(c[0], ah, al, bh[0], bh[1], bl[0], bl[1]);
+            gtc_mmaN<3>(c[1], ah, al, bh[2], bh[3], bl[2], bl[3]);
         }
         float* g = pr ? sqk : skk;
         const int gid = lane >> 2, tig = lane & 3;

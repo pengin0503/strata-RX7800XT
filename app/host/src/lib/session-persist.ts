@@ -58,6 +58,15 @@ export function exportSessions(sessions: Session[]): string {
 
 /* ------------------------------------------------------------- the browser's old storage (read only) */
 
+function sessionStorageKeys(storage: StorageLike): string[] {
+  const keys: string[] = [];
+  for (let i = 0; i < storage.length; i++) {
+    const key = storage.key(i);
+    if (key && key.startsWith(SESSION_KEY_PREFIX)) keys.push(key);
+  }
+  return keys;
+}
+
 function readIndex(storage: StorageLike | null | undefined): string[] {
   if (!storage) return [];
   try {
@@ -93,12 +102,7 @@ export function readBrowserSessions(storage: StorageLike | null | undefined): { 
     }
   } catch { damaged.push(LEGACY_SESSIONS_KEY); }
   try {
-    const keys: string[] = [];
-    for (let i = 0; i < storage.length; i++) {
-      const key = storage.key(i);
-      if (key && key.startsWith(SESSION_KEY_PREFIX)) keys.push(key);
-    }
-    for (const key of keys) {
+    for (const key of sessionStorageKeys(storage)) {
       try {
         const parsed = JSON.parse(storage.getItem(key) ?? 'null') as Session | null;
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.id === 'string' && parsed.id.length > 0) found.set(parsed.id, parsed);
@@ -187,6 +191,8 @@ export interface SessionFingerprint {
   chars: number;
 }
 
+const hex32 = (n: number) => (n >>> 0).toString(16).padStart(8, '0');
+
 /** Fast deterministic 128-bit content fingerprint + UTF-16 character length, so multi-MB session JSON strings are never pinned in RAM. */
 export function sessionFingerprint(text: string): SessionFingerprint {
   let h1 = 0xdeadbeef ^ text.length;
@@ -204,8 +210,7 @@ export function sessionFingerprint(text: string): SessionFingerprint {
   h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
   h3 = Math.imul(h3 ^ (h3 >>> 16), 0x85ebca6b);
   h4 = Math.imul(h4 ^ (h4 >>> 15), 0xc2b2ae35);
-  const hex = (n: number) => (n >>> 0).toString(16).padStart(8, '0');
-  return { fp: `${hex(h1)}${hex(h2)}${hex(h3)}${hex(h4)}`, chars: text.length };
+  return { fp: `${hex32(h1)}${hex32(h2)}${hex32(h3)}${hex32(h4)}`, chars: text.length };
 }
 
 function sameFingerprint(a: SessionFingerprint | undefined, b: SessionFingerprint): boolean {
@@ -220,12 +225,12 @@ export function purgeMigratedBrowserSessions(storage: StorageLike | null | undef
     const keys: string[] = [];
     if (storage.getItem(LEGACY_SESSIONS_KEY) !== null) keys.push(LEGACY_SESSIONS_KEY);
     if (storage.getItem(SESSION_INDEX_KEY) !== null) keys.push(SESSION_INDEX_KEY);
-    for (let i = 0; i < storage.length; i++) {
-      const key = storage.key(i);
-      if (key && key.startsWith(SESSION_KEY_PREFIX)) keys.push(key);
+    keys.push(...sessionStorageKeys(storage));
+    let removed = 0;
+    for (const key of keys) {
+      try { storage.removeItem(key); removed++; } catch { /* continue best-effort */ }
     }
-    for (const key of keys) storage.removeItem(key);
-    return keys.length;
+    return removed;
   } catch {
     return 0;
   }
@@ -295,7 +300,7 @@ export function createSessionWriter(options: SessionWriterOptions) {
       text ??= serializeSession(s);
       try {
         const saved = await transport.put(s.id, text, revs.get(s.id) ?? null, durable ? undefined : { durable: false });
-        revs.set(s.id, saved.rev); known.add(s.id); sent.set(s.id, meta); cache.set(s, meta); failedIds.delete(s.id);
+        revs.set(s.id, saved.rev); known.add(s.id); sent.set(s.id, meta); failedIds.delete(s.id);
         written++;
       } catch (error) {
         // The host keeps the last good file of this chat; the chat stays whole in memory and is tried again.

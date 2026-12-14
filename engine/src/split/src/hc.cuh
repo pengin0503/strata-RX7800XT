@@ -23,6 +23,7 @@ constexpr int H_TPRD = 8, H_DT = (H_RPG * H_TPRD + 31) / 32 * 32, H_BLOCKS = H_N
 constexpr int H_UPC = 32, H_TPRU = 16, H_UB = LR / 32;
 static_assert(H_BLOCKS * H_UPC == N, "one up block per down block");
 static_assert(H_UPC * H_TPRU <= H_DT && H_UB <= H_TPRU, "the up lanes");
+static_assert(H_SL == 512 && H_TPRD == 8 && H_UPC == 32 && H_TPRU == 16 && HC == 4, "power-of-2 indexing");
 // the grid barrier's counter runs modulo hc_bar_mod(g), a multiple of the grid size g, so every barrier's g arrivals
 // stay in one generation [k * g, (k + 1) * g) across the wrap
 __host__ __device__ constexpr unsigned hc_bar_mod(unsigned g) { return 0xffffffffu / g * g; }
@@ -57,6 +58,30 @@ __device__ __forceinline__ float rprime(const HcArgs& a, int t, int c, int i) {
 
 // 8 int8 weights (uint2) . 8 int8 activations (two ints)
 __device__ __forceinline__ int dot8i(const uint2 w, const int2 x) { return __dp4a((int) w.y, x.y, __dp4a((int) w.x, x.x, 0)); }
+
+template <int W>
+__device__ __forceinline__ float hc_subwarp_sum(float acc) {
+#pragma unroll
+    for (int o = 1; o < W; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    return acc;
+}
+
+// weighted sum of slice partials for (token k, row r) in exact stream/slice order
+template <int T, typename RsFn>
+__device__ __forceinline__ float hc_sum_slices(const HcArgs& a, int k, int r, RsFn&& get_rs) {
+    float pv[H_NS];
+#pragma unroll
+    for (int q = 0; q < H_NS; ++q) pv[q] = __ldcg(a.part + ((size_t) q * T + k) * H_ROWS + r);
+    float sum = 0.f;
+#pragma unroll
+    for (int cc = 0; cc < HC; ++cc) {
+        float p = 0.f;
+#pragma unroll
+        for (int ss = 0; ss < H_SPS; ++ss) p += pv[cc * H_SPS + ss];
+        sum = fmaf(get_rs(cc), p, sum);
+    }
+    return sum;
+}
 
 // one warp quantizes one 32-value block: lane i's value v -> q[i], the block's scale -> *d (lane 0)
 __device__ __forceinline__ void q8_block(float v, int8_t* q, float* d) {
@@ -160,16 +185,16 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
         for (int w = 0; w < H_DT / 32; ++w) v += red[t][w];
         a.ssp[(size_t) t * H_NS + s] = v;
     }
-    for (int q = warp; q < T * (H_SL / 32); q += H_DT / 32) {
-        const int k = q / (H_SL / 32), blk = q % (H_SL / 32);
-        q8_block(xs[k][blk * 32 + lane], &xq[k][blk * 32], &xd[k][blk]);
+    for (int q = warp; q < T * (H_SL >> 5); q += H_DT >> 5) {
+        const int k = q >> 4, blk = q & 15;
+        q8_block(xs[k][(blk << 5) + lane], &xq[k][blk << 5], &xd[k][blk]);
     }
     __syncthreads();
     {
         constexpr int NQ = H_SL / 8 / H_TPRD;
-        const int j = t % H_TPRD, row = grp * H_RPG + t / H_TPRD;
+        const int j = t & (H_TPRD - 1), row_in_grp = t >> 3, row = grp * H_RPG + row_in_grp;
         const int nrows = a.w_inj ? H_ROWS : LR;
-        const bool live = t / H_TPRD < H_RPG && row < nrows;
+        const bool live = row_in_grp < H_RPG && row < nrows;
         const int rr = live ? row : 0;
         // the thread's weights to registers, then one pass per row t (rolled: unrolled over T the kernel is tens of KB
         // of code, fetched cold at every launch)
@@ -180,18 +205,19 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
             float sc[NQ];
 #pragma unroll
             for (int q = 0; q < NQ; ++q) {
-                u[q] = __ldg(w2 + q * H_TPRD + j);
-                sc[q] = f16(__ldg(wd + (q * H_TPRD + j) / 4));
+                const int ch = (q << 3) + j;
+                u[q] = __ldg(w2 + ch);
+                sc[q] = f16(__ldg(wd + (ch >> 2)));
             }
 #pragma unroll 1
             for (int k = 0; k < T; ++k) {
                 float acc = 0.f;
 #pragma unroll
                 for (int q = 0; q < NQ; ++q) {
-                    const int ch = q * H_TPRD + j;
-                    acc = fmaf(sc[q] * xd[k][ch / 4], (float) dot8i(u[q], *reinterpret_cast<const int2*>(&xq[k][ch * 8])), acc);
+                    const int ch = (q << 3) + j;
+                    acc = fmaf(sc[q] * xd[k][ch >> 2], (float) dot8i(u[q], *reinterpret_cast<const int2*>(&xq[k][ch << 3])), acc);
                 }
-                for (int o = 1; o < H_TPRD; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+                acc = hc_subwarp_sum<H_TPRD>(acc);
                 if (live && j == 0) a.part[((size_t) s * T + k) * H_ROWS + row] = acc;
             }
         } else {
@@ -204,14 +230,14 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
                 float acc = 0.f;
 #pragma unroll
                 for (int q = 0; q < NQ; ++q) {
-                    const int ch = q * H_TPRD + j;
+                    const int ch = (q << 3) + j;
                     const uint16_t* hh = reinterpret_cast<const uint16_t*>(&u[q]);
-                    const float4 x0 = *reinterpret_cast<const float4*>(&xs[k][ch * 8]);
-                    const float4 x1 = *reinterpret_cast<const float4*>(&xs[k][ch * 8 + 4]);
+                    const float4 x0 = *reinterpret_cast<const float4*>(&xs[k][ch << 3]);
+                    const float4 x1 = *reinterpret_cast<const float4*>(&xs[k][(ch << 3) + 4]);
                     acc += bf(hh[0]) * x0.x + bf(hh[1]) * x0.y + bf(hh[2]) * x0.z + bf(hh[3]) * x0.w + bf(hh[4]) * x1.x +
                            bf(hh[5]) * x1.y + bf(hh[6]) * x1.z + bf(hh[7]) * x1.w;
                 }
-                for (int o = 1; o < H_TPRD; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+                acc = hc_subwarp_sum<H_TPRD>(acc);
                 if (live && j == 0) a.part[((size_t) s * T + k) * H_ROWS + row] = acc;
             }
         }
@@ -220,7 +246,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     // the up weights of share vb's 32 columns: lane uj < H_UB of column udd takes block uj of each stream's row. The
     // block's first share's are in flight through the reduction (nothing reads them before the barrier, so nothing
     // waits for them); a later share's load after the last share's up part
-    const int uj = t % H_TPRU, udd = t / H_TPRU;
+    const int uj = t & (H_TPRU - 1), udd = t >> 4;
     const bool ulive = t < H_UPC * H_TPRU && uj < H_UB;
     static_assert(H_UPC * H_TPRU < H_DT, "the block's last thread has no up lane (it runs the grid barrier)");
     uint4 wq[HC][2] = {};
@@ -240,69 +266,38 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     grid_sync(a.bar, a.err, grid);
     if constexpr (ONE) {
         // ---------------- reduce, in every block: rs, then lo per (token k, lo block b) a warp into lq / ld
-        if (t < T * HC) rs[t / HC][t % HC] = rs_of(a, t / HC, t % HC);
+        if (t < T * HC) rs[t >> 2][t & 3] = rs_of(a, t >> 2, t & 3);
         __syncthreads();
-        for (int it = warp; it < T * (LR / 32); it += H_DT / 32) {
-            const int k = it / (LR / 32), r = (it % (LR / 32)) * 32 + lane;
-            float pv[H_NS];
-#pragma unroll
-            for (int q = 0; q < H_NS; ++q) pv[q] = __ldcg(a.part + ((size_t) q * T + k) * H_ROWS + r);
-            float sum = 0.f;
-#pragma unroll
-            for (int cc = 0; cc < HC; ++cc) {
-                float p = 0.f;
-#pragma unroll
-                for (int ss = 0; ss < H_SPS; ++ss) p += pv[cc * H_SPS + ss];
-                sum = fmaf(rs[k][cc], p, sum);
-            }
-            q8_block(silu_(sum / (float) HC), &lq[k][r & ~31], &ld[k][r / 32]);
+        for (int it = warp; it < T * (LR / 32); it += H_DT >> 5) {
+            const int k = it / (LR / 32), r = ((it % (LR / 32)) << 5) + lane;
+            const float sum = hc_sum_slices<T>(a, k, r, [&](int cc) { return rs[k][cc]; });
+            q8_block(silu_(sum / (float) HC), &lq[k][r & ~31], &ld[k][r >> 5]);
         }
         if (blockIdx.x == 0 && a.w_inj && warp < T && lane < HC) {
-            const int k = warp, r = LR + lane;
-            float pv[H_NS];
-#pragma unroll
-            for (int q = 0; q < H_NS; ++q) pv[q] = __ldcg(a.part + ((size_t) q * T + k) * H_ROWS + r);
-            float sum = 0.f;
-#pragma unroll
-            for (int cc = 0; cc < HC; ++cc) {
-                float p = 0.f;
-#pragma unroll
-                for (int ss = 0; ss < H_SPS; ++ss) p += pv[cc * H_SPS + ss];
-                sum = fmaf(rs[k][cc], p, sum);
-            }
-            a.inject[k * HC + lane] = sum;
+            const int k = warp;
+            a.inject[k * HC + lane] = hc_sum_slices<T>(a, k, LR + lane, [&](int cc) { return rs[k][cc]; });
         }
         __syncthreads();
     } else {
     // ---------------- reduce: item (token k, lo block b) per warp, then each token's inject rows
     {
         constexpr int ITEMS = T * (LR / 32) + T;
-        for (int it = blockIdx.x * (H_DT / 32) + warp; it < ITEMS; it += grid * (H_DT / 32)) {
+        for (int it = blockIdx.x * (H_DT >> 5) + warp; it < ITEMS; it += grid * (H_DT >> 5)) {
             const bool inj_item = it >= T * (LR / 32);
             const int k = inj_item ? it - T * (LR / 32) : it / (LR / 32);
             // every lane runs the same path (q8_block shuffles across the warp); only an inject item's first HC lanes
             // have a row
             const bool active = !inj_item || (a.w_inj && lane < HC);
-            const int r = !active ? 0 : inj_item ? LR + lane : (it % (LR / 32)) * 32 + lane;
-            float pv[H_NS];
-#pragma unroll
-            for (int q = 0; q < H_NS; ++q) pv[q] = __ldcg(a.part + ((size_t) q * T + k) * H_ROWS + r);
-            float sum = 0.f;
-#pragma unroll
-            for (int cc = 0; cc < HC; ++cc) {
-                float p = 0.f;
-#pragma unroll
-                for (int ss = 0; ss < H_SPS; ++ss) p += pv[cc * H_SPS + ss];
-                sum = fmaf(rs_of(a, k, cc), p, sum);
-            }
+            const int r = !active ? 0 : inj_item ? LR + lane : ((it % (LR / 32)) << 5) + lane;
+            const float sum = hc_sum_slices<T>(a, k, r, [&](int cc) { return rs_of(a, k, cc); });
             if (inj_item) {
                 if (active) a.inject[k * HC + lane] = sum;
-            } else q8_block(silu_(sum / (float) HC), a.loq + k * LR + (r & ~31), a.lod + k * (LR / 32) + r / 32);
+            } else q8_block(silu_(sum / (float) HC), a.loq + k * LR + (r & ~31), a.lod + k * (LR / 32) + (r >> 5));
         }
     }
     grid_sync(a.bar, a.err, grid);
     // ---------------- up
-    if (t < T * HC) rs[t / HC][t % HC] = rs_of(a, t / HC, t % HC);
+    if (t < T * HC) rs[t >> 2][t & 3] = rs_of(a, t >> 2, t & 3);
     for (int e = t; e < T * LR / 4; e += H_DT) reinterpret_cast<int*>(&lq[0][0])[e] = __ldcg(reinterpret_cast<const int*>(a.loq) + e);
     for (int e = t; e < T * (LR / 32); e += H_DT) ld[e / (LR / 32)][e % (LR / 32)] = __ldcg(a.lod + e);
     __syncthreads();
@@ -339,8 +334,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
         }
 #pragma unroll
         for (int cc = 0; cc < HC; ++cc) {
-#pragma unroll
-            for (int o = 1; o < H_TPRU; o <<= 1) acc[cc] += __shfl_xor_sync(0xffffffffu, acc[cc], o);
+            acc[cc] = hc_subwarp_sum<H_TPRU>(acc[cc]);
             if (t < H_UPC * H_TPRU && uj == 0) gs[k][cc][udd] = acc[cc];   // the sigmoid below, once per element on
         }                                                                      // every lane (here a warp issued it for 2)
     }
@@ -348,16 +342,16 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     // item (k, c, col): this block's 32 columns of stream c, row k, coalesced along the columns
     const int b = vb;
     for (int e = t; e < T * HC * H_UPC; e += H_DT) {
-        const int col = e % H_UPC, cc = (e / H_UPC) % HC, k = e / (H_UPC * HC), dc = b * H_UPC + col;
+        const int col = e & 31, cc = (e >> 5) & 3, k = e >> 7, dc = (b << 5) + col;
         const float rv = rprime(a, k, cc, dc);
         if (a.bo) a.R[(size_t) k * D + cc * N + dc] = rv;
         gs[k][cc][col] = sigm(gs[k][cc][col]) * (rv * a.w_norm[cc * N + dc] * rs[k][cc]);
     }
     __syncthreads();
     for (int e = t; e < T * H_UPC; e += H_DT) {
-        const int col = e % H_UPC, k = e / H_UPC;
+        const int col = e & 31, k = e >> 5;
         const float sum = (gs[k][0][col] + gs[k][1][col] + gs[k][2][col] + gs[k][3][col]) / (float) HC;
-        a.mixed[(size_t) k * N + b * H_UPC + col] = sum;
+        a.mixed[(size_t) k * N + (b << 5) + col] = sum;
         ms[k][col] = sum;
     }
     if (!a.q8) continue;
@@ -372,7 +366,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
         yq.qs[lane] = qv;
         if (lane == 0) yq.ds = make_half2(__float2half(dq), __float2half(sm));
         if (a.tq) {
-            a.tq[(size_t) warp * N + b * 32 + lane] = qv;
+            a.tq[(size_t) warp * N + (b << 5) + lane] = qv;
             if (lane == 0) a.td[(size_t) warp * (N / 32) + b] = __half2float(__float2half(dq));
         }
     }

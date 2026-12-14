@@ -148,16 +148,8 @@ __device__ __forceinline__ void gtc_mma_f16(float (&c)[4], const uint32_t (&a)[4
     (void) c; (void) a; (void) b0; (void) b1; __trap();
 #endif
 }
-// the three passes of a split product, small terms first (as qsa_select.cu): lo.hi, hi.lo, hi.hi
-__device__ __forceinline__ void gtc_mma3_f16(float (&c)[4], const uint32_t (&ah)[4], const uint32_t (&al)[4], uint32_t bh0,
-                                             uint32_t bh1, uint32_t bl0, uint32_t bl1) {
-    gtc_mma_f16(c, al, bh0, bh1);
-    gtc_mma_f16(c, ah, bl0, bl1);
-    gtc_mma_f16(c, ah, bh0, bh1);
-}
-// NP (experiment, STRATA_GDN_TC split kernels only): 3 = every product on the three passes above (the default); 2 = only the products
-// that reach the OUTPUT alone (q.S and D.P) on one pass, the state's products (k.S, Y.T, the update) on three; 1 = every product on one pass
-// (hi.hi, plain f16 operands as the gfx11 WMMA path).  A single-pass product does not read its B operand's lo image.
+// NP (experiment, STRATA_GDN_TC split kernels only): 3 = every product on the three passes (lo.hi, hi.lo, hi.hi, the default);
+// 2 = only the products that reach the OUTPUT alone (q.S and D.P) on one pass, the state's products on three; 1 = every product on one pass.
 template <int NP>
 __device__ __forceinline__ void gtc_mmaN(float (&c)[4], const uint32_t (&ah)[4], const uint32_t (&al)[4], uint32_t bh0,
                                          uint32_t bh1, uint32_t bl0, uint32_t bl1) {
@@ -168,6 +160,18 @@ __device__ __forceinline__ void gtc_mmaN(float (&c)[4], const uint32_t (&ah)[4],
         gtc_mma_f16(c, al, bh0, bh1);
     }
     gtc_mma_f16(c, ah, bh0, bh1);
+}
+__device__ __forceinline__ void gtc_mma3_f16(float (&c)[4], const uint32_t (&ah)[4], const uint32_t (&al)[4], uint32_t bh0,
+                                             uint32_t bh1, uint32_t bl0, uint32_t bl1) {
+    gtc_mmaN<3>(c, ah, al, bh0, bh1, bl0, bl1);
+}
+__device__ __forceinline__ int gtc_tile_scale_exp(const float (&t)[4][4]) {
+    float m4[4] = {};
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) m4[q] = fmaxf(m4[q], fabsf(t[nt][q]));
+    return gtc_scale_exp(gtc_warp_max(fmaxf(fmaxf(m4[0], m4[1]), fmaxf(m4[2], m4[3]))));
 }
 // x0, x1 -> packed f16 hi (x0 in the low half) and lo = f16(x - hi): x - hi is exact in f32 (hi carries x's exponent)
 __device__ __forceinline__ void gtc_split_f16x2(float x0, float x1, uint32_t& hi, uint32_t& lo) {
@@ -323,14 +327,14 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restric
         float4 kv[NP], qv[NP];
 #pragma unroll
         for (int m = 0; m < NP; ++m) {
-            const int p = tid + 256 * m, t = p / (S / 4), r = (p % (S / 4)) * 4;
+            const int p = tid + 256 * m, t = p >> 5, r = (p & 31) << 2;
             kv[m] = t < n ? *reinterpret_cast<const float4*>(h + (tb + t) * C + HK * S + qh * S + r) : make_float4(0.f, 0.f, 0.f, 0.f);
             qv[m] = t < n ? *reinterpret_cast<const float4*>(h + (tb + t) * C + qh * S + r) : make_float4(0.f, 0.f, 0.f, 0.f);
         }
         uint16_t* img = kq + ((size_t) ch * HK + qh) * 4 * GCH * S;
 #pragma unroll
         for (int m = 0; m < NP; ++m) {
-            const int p = tid + 256 * m, t = p / (S / 4), r = (p % (S / 4)) * 4;
+            const int p = tid + 256 * m, t = p >> 5, r = (p & 31) << 2;
             const int o = t * GTC_KP + r;
             gtc_split_store4(im + o, im + GCH * GTC_KP + o, kv[m], 256.0f);
             gtc_split_store4(im + 2 * GCH * GTC_KP + o, im + 3 * GCH * GTC_KP + o, qv[m], 256.0f);
@@ -470,7 +474,7 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
     float4* sc = reinterpret_cast<float4*>(pl + NV * GCH * GTC_PP);     // [2][GCH]  (beta, exp(gamma), exp(gL - gamma), gamma)
     float* ste = reinterpret_cast<float*>(sc + 2 * GCH);                // [2]  2^-et
     float* rss = ste + 2;                                               // NORM: [GTC_CW][GCH]  partial sums of squares
-    const int vh = blockIdx.x / NTL, qhd = vh % HK, cb = (blockIdx.x % NTL) * (S / NTL);   // the tile's first column
+    const int vh = blockIdx.x / NTL, qhd = vh & (HK - 1), cb = (blockIdx.x % NTL) * (S / NTL);   // the tile's first column
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
     const size_t rs = (size_t) HV * S;
     // chunk ch into buffer b, this thread's 16-B pieces (one cp.async group): the four k / q images (4 x GCH rows of
@@ -485,7 +489,7 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
             const uint16_t* img = kqg + ((size_t) ch * HK + qhd) * 4 * GCH * S;
 #pragma unroll
             for (int m = 0; m < 4 * GCH * S / 8 / NT; ++m) {
-                const int pc = tid + NT * m, im = pc / (GCH * S / 8), t = (pc % (GCH * S / 8)) / (S / 8), r = (pc % (S / 8)) * 8;
+                const int pc = tid + NT * m, im = pc >> 9, t = (pc >> 4) & 31, r = (pc & 15) << 3;
                 uint16_t* dst = (im == 0 ? kh : im == 1 ? kl : im == 2 ? qh : ql) + (b * GCH + t) * GTC_KP + r;
                 gdn_cp16(reinterpret_cast<float*>(dst), reinterpret_cast<const float*>(img + (im * GCH + t) * S + r));
             }
@@ -493,16 +497,17 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
             if (tid == 0) gdn_cp4(ste + b, teg + (int64_t) ch * HV + vh);
         }
         if (parts & 2) {
+            constexpr int VP_STRIDE = S / NTL / 4;
 #pragma unroll
-            for (int m = 0; m < GCH * (S / NTL) / 4 / NT; ++m) {
-                const int p = tid + NT * m, t = p / (S / NTL / 4), r = (p % (S / NTL / 4)) * 4;
+            for (int m = 0; m < GCH * VP_STRIDE / NT; ++m) {
+                const int p = tid + NT * m, t = p / VP_STRIDE, r = (p & (VP_STRIDE - 1)) << 2;
                 float* dst = sv + (bv * GCH + t) * GTC_VP + r;
                 if (t < n) gdn_cp16(dst, h + (c_t0 + t) * C + 2 * HK * S + vh * S + cb + r);
                 else *reinterpret_cast<float4*>(dst) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
 #pragma unroll
             for (int m = 0; m < 2 * GCH * GCH / 8 / NT; ++m) {
-                const int pc = tid + NT * m, im = pc / (GCH * GCH / 8), t = (pc % (GCH * GCH / 8)) / (GCH / 8), i = (pc % (GCH / 8)) * 8;
+                const int pc = tid + NT * m, im = pc >> 7, t = (pc >> 2) & 31, i = (pc & 3) << 3;
                 const int64_t src = ((((int64_t) ch * HV + vh) * 2 + im) * GCH + t) * GCH + i;
                 const int dst = (bv * GCH + t) * GTC_PP + i;
                 gdn_cp16(reinterpret_cast<float*>((im ? tl : th) + dst), reinterpret_cast<const float*>(tig_ + src));
@@ -568,12 +573,7 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
         }
         // (c) D^T = Y^T T^T on f16x3: Y^T x 2^ey (its largest entry in [2^14, 2^15)), T's images x 2^et from the prep;
         // the accumulator comes out x 2^(ey + et) (T above its diagonal skipped)
-        float my4[4] = {};
-#pragma unroll
-        for (int nt = 0; nt < 4; ++nt)
-#pragma unroll
-            for (int q = 0; q < 4; ++q) my4[q] = fmaxf(my4[q], fabsf(yt[nt][q]));
-        const int ey = gtc_scale_exp(gtc_warp_max(fmaxf(fmaxf(my4[0], my4[1]), fmaxf(my4[2], my4[3]))));
+        const int ey = gtc_tile_scale_exp(yt);
         float dt[4][4] = {};
         gtc_prod_dt<true, (NP == 1 ? 1 : 3)>(yt, gtc_pow2(ey), bth, btl, dt);
         const float sYT = gtc_pow2(-ey) * ste[b];
@@ -583,12 +583,7 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
             for (int q = 0; q < 4; ++q) dt[nt][q] *= sYT;
         // (d) o^T = e_t QS^T + D^T P^T: the accumulator starts as 2^(ed + 8) e_t QS^T (QS^T came out x 2^(8 + es)),
         // D^T goes in x 2^ed, P x 2^8; the output is the accumulator x 2^-(ed + 8), then rsqrt(S) as gdn_chunk_scan_kernel
-        float md4[4] = {};
-#pragma unroll
-        for (int nt = 0; nt < 4; ++nt)
-#pragma unroll
-            for (int q = 0; q < 4; ++q) md4[q] = fmaxf(md4[q], fabsf(dt[nt][q]));
-        const int ed = gtc_scale_exp(gtc_warp_max(fmaxf(fmaxf(md4[0], md4[1]), fmaxf(md4[2], md4[3]))));
+        const int ed = gtc_tile_scale_exp(dt);
         const float sD = gtc_pow2(ed), sO = gtc_pow2(ed + 8), sOi = gtc_pow2(-(ed + 8)), eO = gtc_pow2(ed - es);
         float ot[4][4];
 #pragma unroll
@@ -646,7 +641,7 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
                     float ss = 0.0f;
 #pragma unroll
                     for (int w = 0; w < GTC_CW; ++w) ss += rss[w * GCH + t];
-                    const float rn = rsqrtf(ss / (float) S + eps);
+                    const float rn = rsqrtf(ss * (1.0f / (float) S) + eps);
 #pragma unroll
                     for (int hc = 0; hc < 2; ++hc) {
                         const int col = c0 + gid + 8 * hc;

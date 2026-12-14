@@ -53,6 +53,7 @@ _JA_CHAR_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff\u4e00-\u9fff]")
 _DEBUG_HARD_RE = re.compile(r"(?:traceback|segfault|deadlock|race condition|assertionerror|stack\s*trace|バグ|原因調査|デバッグ|クラッシュ|例外)", re.IGNORECASE)
 _CODE_SINGLE_RE = re.compile(r"(?:```|def\s+\w+\(|class\s+\w+|function\s+\w+|\b(?:implement|refactor|unit\s*test|python|rust|typescript)\b|実装|リファクタ|コードを書)", re.IGNORECASE)
 _LONG_DOC_QA_RE = re.compile(r"(?:\b(?:summarize|summary|document|paper|report|spec|transcript)\b|要約|ドキュメント|長文|論文|仕様書)", re.IGNORECASE)
+_READONLY_TOOLS = frozenset({"read_file", "grep", "ls", "list_dir", "find"})
 
 
 class GuardAction(str, Enum):
@@ -120,9 +121,7 @@ def _sanitize_json_value(obj: Any) -> Any:
         return obj if math.isfinite(obj) else None
     if isinstance(obj, dict):
         return {k: _sanitize_json_value(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_sanitize_json_value(v) for v in obj]
-    if isinstance(obj, tuple):
+    if isinstance(obj, (list, tuple)):
         return [_sanitize_json_value(v) for v in obj]
     return obj
 
@@ -190,9 +189,11 @@ def coerce_arguments(args: dict[str, Any], schema: dict[str, Any] | None = None)
                     except ValueError:
                         out[k] = fval
                         continue
-            if "boolean" in types and s.lower() in ("true", "false", "1", "0"):
-                out[k] = s.lower() in ("true", "1")
-                continue
+            if "boolean" in types:
+                sl = s.lower()
+                if sl in ("true", "false", "1", "0"):
+                    out[k] = sl in ("true", "1")
+                    continue
         out[k] = v
     return out
 
@@ -419,12 +420,13 @@ class StuckDetector:
         max_tracked_files: int = DEFAULT_MAX_TRACKED_FILES,
         max_hashes_per_file: int = DEFAULT_MAX_HASHES_PER_FILE,
     ) -> None:
-        self.warn_threshold = max(1, int(warn_threshold))
-        self.halt_threshold = max(self.warn_threshold, int(halt_threshold))
+        self.warn_threshold = max(1, int(warn_threshold)) if _is_finite_number(warn_threshold) else 2
+        halt_val = int(halt_threshold) if _is_finite_number(halt_threshold) else 3
+        self.halt_threshold = max(self.warn_threshold, halt_val)
         self.block_effort_toggle = bool(block_effort_toggle)
-        self.max_tracked_calls = max(1, int(max_tracked_calls))
-        self.max_tracked_files = max(1, int(max_tracked_files))
-        self.max_hashes_per_file = max(1, int(max_hashes_per_file))
+        self.max_tracked_calls = max(1, int(max_tracked_calls)) if _is_finite_number(max_tracked_calls) else DEFAULT_MAX_TRACKED_CALLS
+        self.max_tracked_files = max(1, int(max_tracked_files)) if _is_finite_number(max_tracked_files) else DEFAULT_MAX_TRACKED_FILES
+        self.max_hashes_per_file = max(1, int(max_hashes_per_file)) if _is_finite_number(max_hashes_per_file) else DEFAULT_MAX_HASHES_PER_FILE
         self._call_counts: dict[str, int] = {}
         self._file_hashes: dict[str, deque[str]] = {}
         self._locked_effort: str | None = None
@@ -588,8 +590,9 @@ class ThinkingBudgetController:
             else 0
         )
         if is_agent_turn:
-            is_ro = (last_tool_name or "").lower() in {"read_file", "grep", "ls", "list_dir", "find"}
-            if last_tool_exit_code == 0 and is_ro and safe_retry == 0 and not _DEBUG_HARD_RE.search(prompt_text):
+            is_ro = (last_tool_name or "").lower() in _READONLY_TOOLS
+            exit_ok = last_tool_exit_code == 0 and not isinstance(last_tool_exit_code, bool)
+            if exit_ok and is_ro and safe_retry == 0 and not _DEBUG_HARD_RE.search(prompt_text):
                 regime, soft, reason = ThinkingRegime.AGENT_TOOL_ROUTINE, 320, "Read-only exit_code==0 agent turn"
             else:
                 regime, soft, reason = ThinkingRegime.AGENT_DEBUG_HARD, 24576, "Debug/edit/retry/error agent turn"

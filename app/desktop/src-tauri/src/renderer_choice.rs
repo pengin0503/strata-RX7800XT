@@ -20,21 +20,33 @@ pub fn disable_dmabuf(nvidia: bool, drivers: &[String]) -> bool {
     nvidia || drivers.is_empty() || drivers.iter().any(|d| !DMABUF_OK.contains(&d.as_str()))
 }
 
+fn parse_drm_card_index(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("card")?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<u32>().ok()
+}
+
+fn read_driver_name(dev: &Path) -> String {
+    fs::read_link(dev.join("driver"))
+        .ok()
+        .and_then(|t| t.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_default()
+}
+
 /// The DRM cards' kernel drivers under `sys` (`/sys` on a real system): the name the link `class/drm/cardN/device/driver`
 /// points to. Connector entries (`card0-DP-1`) and render nodes are not cards.
 pub fn drm_drivers(sys: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(sys.join("class/drm")) else { return out };
     for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(rest) = name.strip_prefix("card") else { continue };
-        if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+        let name_os = entry.file_name();
+        if parse_drm_card_index(&name_os.to_string_lossy()).is_none() {
             continue;
         }
-        let driver = entry.path().join("device/driver");
-        let target = fs::read_link(&driver).ok().and_then(|t| t.file_name().map(|n| n.to_string_lossy().into_owned()));
         // A card whose driver cannot be read counts as unknown, so the safe renderer stays.
-        out.push(target.unwrap_or_default());
+        out.push(read_driver_name(&entry.path().join("device")));
     }
     out.sort();
     out
@@ -76,25 +88,15 @@ pub fn enumerate_drm_cards(sys: &Path) -> Vec<DrmCardInfo> {
     let Ok(entries) = fs::read_dir(sys.join("class/drm")) else { return Vec::new() };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(rest) = name.strip_prefix("card") else { continue };
-        if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
-            continue;
-        }
-        let Ok(card_idx) = rest.parse::<u32>() else { continue };
+        let Some(card_idx) = parse_drm_card_index(&name) else { continue };
         let dev = entry.path().join("device");
-        let driver = fs::read_link(dev.join("driver"))
-            .ok()
-            .and_then(|t| t.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .unwrap_or_default();
+        let driver = read_driver_name(&dev);
         let vendor_id = fs::read_to_string(dev.join("vendor")).ok().and_then(|s| parse_hex_u16(&s));
         let device_id = fs::read_to_string(dev.join("device")).ok().and_then(|s| parse_hex_u16(&s));
         let vram_total_bytes = fs::read_to_string(dev.join("mem_info_vram_total"))
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok());
-        let boot_vga = fs::read_to_string(dev.join("boot_vga"))
-            .ok()
-            .map(|s| s.trim() == "1")
-            .unwrap_or(false);
+        let boot_vga = fs::read_to_string(dev.join("boot_vga")).is_ok_and(|s| s.trim() == "1");
         indexed.push((
             card_idx,
             DrmCardInfo {
@@ -115,17 +117,22 @@ pub fn enumerate_drm_cards(sys: &Path) -> Vec<DrmCardInfo> {
 /// integrated GPUs such as the Ryzen 7 9700X iGPU. Falls back to the largest-VRAM discrete
 /// `amdgpu` card (>= 4 GiB) if `0x747e` is not present.
 pub fn select_discrete_rx7800xt(sys: &Path) -> Option<DrmCardInfo> {
-    let amd_cards: Vec<DrmCardInfo> = enumerate_drm_cards(sys)
-        .into_iter()
-        .filter(|c| c.driver == "amdgpu" && c.vendor_id == Some(AMD_PCI_VENDOR_ID))
-        .collect();
-    if let Some(exact) = amd_cards.iter().find(|c| c.device_id == Some(RX7800XT_PCI_DEVICE_ID)) {
-        return Some(exact.clone());
+    let mut best_fallback: Option<DrmCardInfo> = None;
+    for card in enumerate_drm_cards(sys) {
+        if card.driver != "amdgpu" || card.vendor_id != Some(AMD_PCI_VENDOR_ID) {
+            continue;
+        }
+        if card.device_id == Some(RX7800XT_PCI_DEVICE_ID) {
+            return Some(card);
+        }
+        let vram = card.vram_total_bytes.unwrap_or(0);
+        if vram >= DISCRETE_VRAM_MIN_BYTES
+            && best_fallback.as_ref().map_or(true, |b| vram >= b.vram_total_bytes.unwrap_or(0))
+        {
+            best_fallback = Some(card);
+        }
     }
-    amd_cards
-        .into_iter()
-        .filter(|c| c.vram_total_bytes.unwrap_or(0) >= DISCRETE_VRAM_MIN_BYTES)
-        .max_by_key(|c| c.vram_total_bytes.unwrap_or(0))
+    best_fallback
 }
 
 /// The whole decision for the system under `sys`.
@@ -143,12 +150,12 @@ pub fn disable_dmabuf_for_session(
     wayland_display: Option<&str>,
     display: Option<&str>,
 ) -> bool {
-    let has_wayland = wayland_display.map(|v| !v.trim().is_empty()).unwrap_or(false);
-    let has_x11 = display.map(|v| !v.trim().is_empty()).unwrap_or(false);
-    let is_tty_or_headless = matches!(
-        session_type.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("tty" | "unspecified")
-    ) || (!has_wayland && !has_x11);
+    let has_wayland = wayland_display.is_some_and(|v| !v.trim().is_empty());
+    let has_x11 = display.is_some_and(|v| !v.trim().is_empty());
+    let is_tty_or_headless = session_type.is_some_and(|v| {
+        let trimmed = v.trim();
+        trimmed.eq_ignore_ascii_case("tty") || trimmed.eq_ignore_ascii_case("unspecified")
+    }) || (!has_wayland && !has_x11);
     if is_tty_or_headless {
         return true;
     }

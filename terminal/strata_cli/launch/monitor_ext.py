@@ -27,6 +27,13 @@ from strata_cli.launch.widgets import DARK, LIGHT, Glyphs
 from strata_cli.monitor import MonitorApp
 
 CONNECT = 6                                   # the index of the Connect view (the seventh)
+_STATE_LABELS = {
+    "connected": "[LIVE]",
+    "stale": "[STALE]",
+    "connecting": "[CONNECTING]",
+    "disconnected": "[DISCONNECTED]",
+    "auth_required": "[AUTH REQUIRED]",
+}
 
 
 def connect_palette(theme: str, color: bool):
@@ -307,13 +314,21 @@ class LaunchMonitor(MonitorApp):
         def work() -> None:
             try:
                 res = check.run_checks(h.id, url, key, model)
-                self.check_results[h.id] = res
-                self.notice = "Checked: " + ("both worked." if all(c.ok for c in res) else "something did not work; see the lines below the setup.")
+                notice = "Checked: " + ("both worked." if all(c.ok for c in res) else "something did not work; see the lines below the setup.")
             except Exception as exc:                         # noqa: BLE001 - never leave check stuck in 'running'
-                self.check_results.pop(h.id, None)
-                self.notice = f"! Check failed: {exc}"
+                res = None
+                notice = f"! Check failed: {exc}"
+
+            def finish() -> None:
+                if res is None:
+                    self.check_results.pop(h.id, None)
+                else:
+                    self.check_results[h.id] = res
+                self.notice = notice
+                self._paint()
+
             try:
-                self.call_from_thread(self._paint)
+                self.call_from_thread(finish)
             except Exception:                                # noqa: BLE001
                 pass
 
@@ -343,8 +358,9 @@ class LaunchMonitor(MonitorApp):
                f"{nav.keys(True)} views  q quit"
         msg = self.notice or idle
         mute = pal.mute if pal else ""
-        self.query_one("#message", Static).update(Text(msg, style=(pal.warn if pal else "") if msg.startswith("!") else mute, no_wrap=False))
-        self.query_one("#message", Static).styles.height = 2 if len(msg) > width else 1
+        msg_w = self.query_one("#message", Static)
+        msg_w.update(Text(msg, style=(pal.warn if pal else "") if msg.startswith("!") else mute, no_wrap=False))
+        msg_w.styles.height = 2 if len(msg) > width else 1
 
     # ---- what each app's row says
     @staticmethod
@@ -379,8 +395,7 @@ class LaunchMonitor(MonitorApp):
         bad_style = pal.bad if pal else "bold"
         sel_bg = f" on {pal.sel}" if pal else " reverse"
         bold_accent = f"bold {accent}".strip()
-        state = {"connected": "[LIVE]", "stale": "[STALE]", "connecting": "[CONNECTING]", "disconnected": "[DISCONNECTED]",
-                 "auth_required": "[AUTH REQUIRED]"}.get(self.connection_state, "[LIVE]")
+        state = _STATE_LABELS.get(self.connection_state, "[LIVE]")
         url = self.info.get("url", "")
         t = Text(no_wrap=True, overflow="crop")
         head = f"STRATA  Connect   {url}"
@@ -411,10 +426,12 @@ class LaunchMonitor(MonitorApp):
         show_speaks, show_tested = width >= 80, width >= 57
         cols = [("App", 17)] + ([("Works with", 18)] if show_speaks else []) + ([("Vendor tested", 24)] if show_tested else []) + [("This server", 0)]
         t.append(("" if compact else "\n") + "   " + "".join(name.ljust(w) if w else name for name, w in cols) + "\n", style="bold")
+        kind_styles = {"run": warn_style, "ok": accent, "bad": bad_style, "none": ""}
+        sel_idx = self.connect_index % len(harness.HARNESSES)
         for i, h in enumerate(harness.HARNESSES):
-            sel = i == self.connect_index % len(harness.HARNESSES)
+            sel = i == sel_idx
             words, kind = self.server_state(h)
-            style = {"run": warn_style, "ok": accent, "bad": bad_style, "none": ""}[kind]
+            style = kind_styles[kind]
             cells = [h.title[:16]] + ([h.speaks] if show_speaks else []) + ([self.vendor_tested(h)[:23]] if show_tested else [])
             row = "  " + (g.cursor + " " if sel else "  ")
             for cell, (_n, w) in zip(cells, cols):
@@ -452,9 +469,10 @@ class LaunchMonitor(MonitorApp):
         want_code = min(len(code), max(3, room - min(len(limit_lines), 6) - len(res_lines) - 1))
         for ln in code[:want_code]:
             t.append(self.fit(ln, width) + "\n")
-        if len(code) > want_code:
+        more = len(code) > want_code
+        if more:
             t.append(f"  ... {len(code) - want_code} more lines (c copies all)\n", style=mute)
-        left = max(0, room - want_code - (1 if len(code) > want_code else 0) - len(res_lines))
+        left = max(0, room - want_code - int(more) - len(res_lines))
         if limit_lines:
             t.append("Good to know\n", style=bold_accent)
             for ln in limit_lines[:max(2, left)]:

@@ -28,6 +28,7 @@ with pictures goes to the decode engine alone).
 """
 from __future__ import annotations
 
+import copy
 import math
 import os
 import shutil
@@ -88,7 +89,7 @@ def split_spec(cfg: dict) -> dict | None:
     out["shared_arena"] = sa
     for k in ("prefill_args", "decode_args"):
         a = raw.get(k, [])
-        if not isinstance(a, list) or not all(isinstance(x, (str, int, float)) and not isinstance(x, bool) for x in a):
+        if not isinstance(a, list) or not all(isinstance(x, (str, int, float)) and not isinstance(x, bool) and (not isinstance(x, float) or math.isfinite(x)) for x in a):
             raise SplitConfigError(f'"split_serve": "{k}" must be a list of engine arguments')
         out[k] = [str(x) for x in a]
     return out
@@ -122,7 +123,6 @@ def role_cfg(cfg: dict, spec: dict, role: str) -> dict:
     """The config of one engine of the split: its own card, log and learned-profile file; its role's extra arguments."""
     if role not in ("prefill", "decode"):
         raise SplitConfigError(f"unknown split role {role!r}")
-    import copy
     c = copy.deepcopy(cfg)
     c.pop("split_serve", None)
     c["gpu"] = spec[f"{role}_gpu"]
@@ -160,7 +160,8 @@ def arena_path(cfg: dict, spec: dict) -> tuple[str | None, str]:
         return None, ("this OS cannot share the expert arena between two engines (Linux only): each engine keeps its own "
                       "copy of the experts in RAM, so the PC needs RAM for two")
     if isinstance(sa, str):
-        return os.path.abspath(sa), f"shared expert arena in {os.path.abspath(sa)}"
+        abs_sa = os.path.abspath(sa)
+        return abs_sa, f"shared expert arena in {abs_sa}"
     pack = _arg_value(args, "--pack")
     experts = os.path.join(pack, "experts.bin") if pack else None
     if not experts or not os.path.isfile(experts):
@@ -199,11 +200,30 @@ def session_dir(spec: dict) -> str:
 
 
 def common_prefix(a, b) -> int:
-    n = min(len(a), len(b))
-    i = 0
-    while i < n and a[i] == b[i]:
-        i += 1
-    return i
+    for i, (x, y) in enumerate(zip(a, b)):
+        if x != y:
+            return i
+    return min(len(a), len(b))
+
+
+def _nonneg_float(v) -> float:
+    if isinstance(v, bool) or v is None:
+        return 0.0
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return 0.0
+    return f if math.isfinite(f) and f >= 0.0 else 0.0
+
+
+def _nonneg_int(v) -> int:
+    if isinstance(v, bool) or v is None:
+        return 0
+    try:
+        n = int(v)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return n if n >= 0 else 0
 
 
 class SplitEngine:
@@ -225,6 +245,7 @@ class SplitEngine:
         d["seq"] = 0
         d["heal_at"] = 0.0
         d["healing"] = False
+        d["closed"] = False
         d["lock"] = threading.Lock()
         d["stats"] = {"requests": 0, "handed_over": 0, "fallbacks": 0, "short": 0, "bytes": 0, "prefill_ms": 0.0,
                       "save_ms": 0.0, "restore_ms": 0.0, "last": None}
@@ -331,6 +352,8 @@ class SplitEngine:
         self.__dict__["held"] = []
 
     def close(self):
+        with self.lock:
+            self.__dict__["closed"] = True
         err = None
         for e in (self.prefill, self.decode):
             try:
@@ -351,7 +374,7 @@ class SplitEngine:
         e = self.prefill
         with self.lock:
             now = time.monotonic()
-            if e.alive() or getattr(e, "unloaded", False) or getattr(e, "starting", False) or self.healing or now < self.heal_at:
+            if self.closed or e.alive() or getattr(e, "unloaded", False) or getattr(e, "starting", False) or self.healing or now < self.heal_at:
                 return
             self.__dict__["heal_at"] = now + HEAL_COOLDOWN_S
             self.__dict__["healing"] = True
@@ -437,12 +460,10 @@ class SplitEngine:
             if not isinstance(saved, dict) or not isinstance(restored, dict):
                 self.say("[strata] split: the session file step returned no metadata; the decode engine reads the prompt itself")
                 return
-            save_ms = float(saved.get("ms") or 0.0)
-            restore_ms = float(restored.get("ms") or 0.0)
-            save_ms = save_ms if math.isfinite(save_ms) and save_ms >= 0.0 else 0.0
-            restore_ms = restore_ms if math.isfinite(restore_ms) and restore_ms >= 0.0 else 0.0
-            saved_bytes = int(saved.get("bytes") or 0)
-            restored_tokens = int(restored.get("tokens") or 0)
+            save_ms = _nonneg_float(saved.get("ms"))
+            restore_ms = _nonneg_float(restored.get("ms"))
+            saved_bytes = _nonneg_int(saved.get("bytes"))
+            restored_tokens = _nonneg_int(restored.get("tokens"))
             rec.update(save_ms=save_ms, restore_ms=restore_ms, bytes=saved_bytes,
                        tokens=restored_tokens, ok=restored_tokens == n - 1)
             if not rec["ok"]:
@@ -468,9 +489,7 @@ class SplitEngine:
                 self.heal()
             else:
                 st["short"] += 1
-        if use:
-            if not self.prefill.alive():
-                self.heal()
+        else:
             yield from self._hand_over(ids, cancel, rec)
             if cancel.is_set():
                 self.__dict__["held"] = []
@@ -506,15 +525,12 @@ class SplitEngine:
         D = self.decode
         last = dict(D.last or {})
         p = rec.get("p_last") or {}
-        base_prompt_ms = float(last.get("prompt_ms") or 0.0)
-        if not math.isfinite(base_prompt_ms):
-            base_prompt_ms = 0.0
+        base_prompt_ms = _nonneg_float(last.get("prompt_ms"))
         total_prompt_ms = rec["prefill_ms"] + rec["save_ms"] + rec["restore_ms"] + base_prompt_ms
-        p_read = p.get("prompt_read")
-        if p_read is None:
-            p_read = len(ids) - int(p.get("reused") or 0)
-        last.update(prompt_ms=total_prompt_ms, reused=int(p.get("reused") or 0),
-                    prompt_read=max(0, min(len(ids), int(p_read) + int(last.get("prompt_read") or 0))),
+        reused = _nonneg_int(p.get("reused"))
+        p_read = _nonneg_int(p.get("prompt_read")) if p.get("prompt_read") is not None else max(0, len(ids) - reused)
+        last.update(prompt_ms=total_prompt_ms, reused=reused,
+                    prompt_read=max(0, min(len(ids), p_read + _nonneg_int(last.get("prompt_read")))),
                     split_prefill_ms=round(rec["prefill_ms"], 1), split_save_ms=round(rec["save_ms"], 1),
                     split_restore_ms=round(rec["restore_ms"], 1), split_bytes=rec["bytes"])
         D.last = last

@@ -67,7 +67,7 @@ template <int TYPE> struct MmTile;
 template <bool Q5>
 __device__ __forceinline__ void mm_put_k(const uint4& hd, const uint4& qv, const uint4& hv, bool live, int k0, __half* sw) {
     const int r = mm_kq_row(), i = mm_kq_part();
-    const int j = (k0 % 256) / 64 + i / 2, l0 = 16 * (i % 2);
+    const int j = ((k0 & 255) >> 6) + (i >> 1), l0 = (i & 1) << 4;
     __half2 lo[8], hi[8];
     if (live) {
         const float d = __half2float(__ushort_as_half((uint16_t) (hd.x & 0xFFFF))), dmin = __half2float(__ushort_as_half((uint16_t) (hd.x >> 16)));
@@ -98,7 +98,7 @@ __device__ __forceinline__ void mm_put_k(const uint4& hd, const uint4& qv, const
 #pragma unroll
         for (int l = 0; l < 8; ++l) lo[l] = hi[l] = __float2half2_rn(0.f);
     }
-    __half* dst = sw + r * MM_LD + (i / 2) * 64 + l0;
+    __half* dst = sw + r * MM_LD + ((i >> 1) << 6) + l0;
     mm_store8(dst, lo);
     mm_store8(dst + 32, hi);
 }
@@ -108,10 +108,10 @@ template <> struct MmTile<T_Q4_K> {
     bool live;
     __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int) {
         const int r = mm_kq_row(), i = mm_kq_part(), row = row0 + r;
-        const int j = (k0 % 256) / 64 + i / 2, l0 = 16 * (i % 2);
+        const int j = ((k0 & 255) >> 6) + (i >> 1), l0 = (i & 1) << 4;
         live = row < nrows;
         if (live) {
-            const uint8_t* b = (const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 256) * 144;
+            const uint8_t* b = (const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 >> 8) * 144;
             hd = *reinterpret_cast<const uint4*>(b);
             qv = *reinterpret_cast<const uint4*>(b + 16 + 32 * j + l0);
         }
@@ -123,10 +123,10 @@ template <> struct MmTile<T_Q5_K> {
     bool live;
     __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int) {
         const int r = mm_kq_row(), i = mm_kq_part(), row = row0 + r;
-        const int j = (k0 % 256) / 64 + i / 2, l0 = 16 * (i % 2);
+        const int j = ((k0 & 255) >> 6) + (i >> 1), l0 = (i & 1) << 4;
         live = row < nrows;
         if (live) {
-            const uint8_t* b = (const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 256) * 176;
+            const uint8_t* b = (const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 >> 8) * 176;
             hd = *reinterpret_cast<const uint4*>(b);
             hv = *reinterpret_cast<const uint4*>(b + 16 + l0);
             qv = *reinterpret_cast<const uint4*>(b + 48 + 32 * j + l0);
@@ -138,11 +138,11 @@ template <> struct MmTile<T_Q5_1> {
     uint2 v[3];
     bool live, item;
     __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
-        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
-        item = u * 32 < kc;
+        const int r = threadIdx.x >> 1, u = threadIdx.x & 1, row = row0 + r;
+        item = (u << 5) < kc;
         live = item && row < nrows;
         if (live) {
-            const uint2* b = reinterpret_cast<const uint2*>((const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 32 + u) * 24);
+            const uint2* b = reinterpret_cast<const uint2*>((const uint8_t*) we + (size_t) row * row_a + (size_t) ((k0 >> 5) + u) * 24);
             v[0] = b[0];
             v[1] = b[1];
             v[2] = b[2];
@@ -151,7 +151,7 @@ template <> struct MmTile<T_Q5_1> {
     // byte l of the 16 quant bytes: value l (low nibble, high bit qh bit l) and value l + 16 (high nibble, qh bit l + 16)
     __device__ __forceinline__ void put(int, int kc, __half* sw) const {
         if (!item) return;
-        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
+        const int r = threadIdx.x >> 1, u = threadIdx.x & 1;
         __half2 lo[8], hi[8];
         if (live) {
             const __half2 d = __half2half2(__ushort_as_half((uint16_t) (v[0].x & 0xFFFF))), m = __half2half2(__ushort_as_half((uint16_t) (v[0].x >> 16)));
@@ -173,19 +173,19 @@ template <> struct MmTile<T_Q5_1> {
 #pragma unroll
             for (int l = 0; l < 8; ++l) lo[l] = hi[l] = __float2half2_rn(0.f);
         }
-        mm_store8(sw + r * MM_LD + u * 32, lo);
-        mm_store8(sw + r * MM_LD + u * 32 + 16, hi);
+        mm_store8(sw + r * MM_LD + (u << 5), lo);
+        mm_store8(sw + r * MM_LD + (u << 5) + 16, hi);
     }
 };
 template <> struct MmTile<T_Q8_0> {
     uint16_t v[17];
     bool live, item;
     __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
-        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
-        item = u * 32 < kc;
+        const int r = threadIdx.x >> 1, u = threadIdx.x & 1, row = row0 + r;
+        item = (u << 5) < kc;
         live = item && row < nrows;
         if (live) {
-            const uint16_t* b = reinterpret_cast<const uint16_t*>((const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 32 + u) * 34);
+            const uint16_t* b = reinterpret_cast<const uint16_t*>((const uint8_t*) we + (size_t) row * row_a + (size_t) ((k0 >> 5) + u) * 34);
 #pragma unroll
             for (int l = 0; l < 17; ++l) v[l] = b[l];
         }
@@ -193,7 +193,7 @@ template <> struct MmTile<T_Q8_0> {
     // the signed quants offset by 128 (bytes 0..255), so the f16 is 1152 + q: minus 1152, times d
     __device__ __forceinline__ void put(int, int kc, __half* sw) const {
         if (!item) return;
-        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
+        const int r = threadIdx.x >> 1, u = threadIdx.x & 1;
         __half2 y[16];
         if (live) {
             const __half2 d = __half2half2(__ushort_as_half(v[0]));
@@ -210,26 +210,27 @@ template <> struct MmTile<T_Q8_0> {
 #pragma unroll
             for (int l = 0; l < 16; ++l) y[l] = __float2half2_rn(0.f);
         }
-        mm_store8(sw + r * MM_LD + u * 32, y);
-        mm_store8(sw + r * MM_LD + u * 32 + 16, y + 8);
+        mm_store8(sw + r * MM_LD + (u << 5), y);
+        mm_store8(sw + r * MM_LD + (u << 5) + 16, y + 8);
     }
 };
 
 // the job's activation rows for one k-step: rows past n (up to the token tiles' 16 * nt) are zeros. A thread's rows and
 // columns are the same at every step (element e = threadIdx.x + i * MM_THREADS is row e / MM_V8, 8 columns e % MM_V8)
 constexpr int MM_V8 = MM_KC / 8;
+static_assert(MM_V8 == 8, "MmX 8-uint4 row layout");
 struct MmX {
     uint4 v[MM_XV];
     int y[MM_XV];   // the row's token, -1 past the job's rows, -2 past its token tiles
     __device__ __forceinline__ void rows(const BigJob& jb, int nt) {
 #pragma unroll
         for (int i = 0; i < MM_XV; ++i) {
-            const int j = (threadIdx.x + i * MM_THREADS) / MM_V8;
-            y[i] = j < jb.n ? jb.y[j] : j < nt * 16 ? -1 : -2;
+            const int j = (threadIdx.x + i * MM_THREADS) >> 3;
+            y[i] = j < jb.n ? jb.y[j] : j < (nt << 4) ? -1 : -2;
         }
     }
     __device__ __forceinline__ void fetch(const __half* x, int ldx, int k0, int kc) {
-        const int c = threadIdx.x % MM_V8 * 8;   // MM_THREADS is a multiple of MM_V8
+        const int c = (threadIdx.x & 7) << 3;   // MM_THREADS is a multiple of MM_V8
 #pragma unroll
         for (int i = 0; i < MM_XV; ++i) {
             v[i] = make_uint4(0, 0, 0, 0);
@@ -237,10 +238,10 @@ struct MmX {
         }
     }
     __device__ __forceinline__ void put(int kc, __half* sx) const {
-        const int c = threadIdx.x % MM_V8 * 8;
+        const int c = (threadIdx.x & 7) << 3;
 #pragma unroll
         for (int i = 0; i < MM_XV; ++i)
-            if (y[i] >= -1 && c < kc) *reinterpret_cast<uint4*>(sx + (threadIdx.x + i * MM_THREADS) / MM_V8 * MM_LD + c) = v[i];
+            if (y[i] >= -1 && c < kc) *reinterpret_cast<uint4*>(sx + ((threadIdx.x + i * MM_THREADS) >> 3) * MM_LD + c) = v[i];
     }
 };
 
@@ -303,7 +304,7 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
     using namespace nvcuda;
     constexpr int MM_NT = PF_JOB / 16;   // token tiles of a job
     constexpr int WR = BM / 32, WT = MM_THREADS / 32 / WR, TT = MM_NT / WT, NP = BM / MM_PASS, LO = 16 * TT;
-    static_assert(WR * WT == MM_THREADS / 32 && TT * WT == MM_NT && NP * MM_PASS == BM, "warp layout");
+    static_assert(WR * WT == MM_THREADS / 32 && TT * WT == MM_NT && NP * MM_PASS == BM && (BM & (BM - 1)) == 0 && (WR & (WR - 1)) == 0, "warp layout");
 #if FNX_ARCH < 80
     static_assert(PF_JOB == 64, "the m8n8k4 path is laid out for 64-row jobs");
 #endif
@@ -314,8 +315,8 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
     __half* sw = smem;
     __half* sx = smem + BM * MM_LD;
     load_bigjob(jb, jobs + ji);
-    const int n = jb.n, nt = (n + 15) / 16, warp = threadIdx.x >> 5, row0 = blockIdx.x * BM;
-    const int rg = warp % WR, tg = warp / WR;
+    const int n = jb.n, nt = (n + 15) >> 4, warp = threadIdx.x >> 5, row0 = blockIdx.x * BM;
+    const int rg = warp & (WR - 1), tg = warp / WR;
     const bool split = WT > 1 && nt <= TT;
     const int tb = split ? 0 : tg * TT;   // the warp's first token tile
 #if FNX_HIP
@@ -385,8 +386,8 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
             const int kt0 = split ? tg : 0, kts = split ? WT : 1;
 #pragma unroll
             for (int i = 0; i < MM_KC / 16; ++i) {
-                const int kt = kt0 + i * kts, kk = kt * 16;
-                if (kt >= kc / 16) break;
+                const int kt = kt0 + i * kts, kk = kt << 4;
+                if (kt >= (kc >> 4)) break;
 #if FNX_HIP
                 mm_h8 a[2], b[TT];
 #pragma unroll
@@ -486,7 +487,7 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
 #endif
     __syncthreads();
     for (int e = threadIdx.x; e < n * BM; e += MM_THREADS) {
-        const int j = e / BM, r = e % BM, row = row0 + r;
+        const int j = e / BM, r = e & (BM - 1), row = row0 + r;
         if (row >= w.nrows) continue;
         float v = so[j * SLD + r];
         if (split) {

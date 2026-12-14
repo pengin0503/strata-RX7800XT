@@ -32,7 +32,6 @@
 #include <map>
 #include <mutex>
 #include <unordered_map>
-#include <set>
 #include <stdexcept>
 #include <algorithm>
 
@@ -58,228 +57,37 @@ namespace strata {
 // ---- ggml type ids we care about. 42 = Q2_0, the PrismML ternary 2-bit encoding this engine targets.
 inline const char* ggml_type_name(uint32_t t) {
     switch (t) {
-    case 0:
-        return "F32";
-    case 1:
-        return "F16";
-    case 2:
-        return "Q4_0";
-    case 3:
-        return "Q4_1";
-    case 6:
-        return "Q5_0";
-    case 7:
-        return "Q5_1";
-    case 8:
-        return "Q8_0";
-    case 9:
-        return "Q8_1";
-    case 10:
-        return "Q2_K";
-    case 11:
-        return "Q3_K";
-    case 12:
-        return "Q4_K";
-    case 13:
-        return "Q5_K";
-    case 14:
-        return "Q6_K";
-    case 15:
-        return "Q8_K";
-    case 16:
-        return "IQ2_XXS";
-    case 17:
-        return "IQ2_XS";
-    case 18:
-        return "IQ3_XXS";
-    case 19:
-        return "IQ1_S";
-    case 20:
-        return "IQ4_NL";
-    case 21:
-        return "IQ3_S";
-    case 22:
-        return "IQ2_S";
-    case 23:
-        return "IQ4_XS";
-    case 24:
-        return "I8";
-    case 30:
-        return "BF16";
-    case 34:
-        return "TQ1_0";
-    case 35:
-        return "TQ2_0";
-    case 39:
-        return "MXFP4";
-    case 40:
-        return "NVFP4";
-    case 41:
-        return "Q1_0";
-    case 42:
-        return "Q2_0";
+    case 0: return "F32";       case 1: return "F16";       case 2: return "Q4_0";      case 3: return "Q4_1";
+    case 6: return "Q5_0";      case 7: return "Q5_1";      case 8: return "Q8_0";      case 9: return "Q8_1";
+    case 10: return "Q2_K";     case 11: return "Q3_K";     case 12: return "Q4_K";     case 13: return "Q5_K";
+    case 14: return "Q6_K";     case 15: return "Q8_K";     case 16: return "IQ2_XXS";  case 17: return "IQ2_XS";
+    case 18: return "IQ3_XXS";  case 19: return "IQ1_S";    case 20: return "IQ4_NL";   case 21: return "IQ3_S";
+    case 22: return "IQ2_S";    case 23: return "IQ4_XS";   case 24: return "I8";       case 30: return "BF16";
+    case 34: return "TQ1_0";    case 35: return "TQ2_0";    case 39: return "MXFP4";    case 40: return "NVFP4";
+    case 41: return "Q1_0";     case 42: return "Q2_0";
     // Agention's llama.cpp fork: the APR trellis expert types (docs/GYRO.md)
-    case 143:
-        return "PTQ1_0";
-    case 144:
-        return "TQ2_T";
-    case 145:
-        return "TQK6";
-    case 146:
-        return "TQK7";
-    case 147:
-        return "TQP5";
-    case 148:
-        return "TQP6";
-    case 149:
-        return "TQP7";
-    default:
-        return "?";
+    case 143: return "PTQ1_0";  case 144: return "TQ2_T";   case 145: return "TQK6";     case 146: return "TQK7";
+    case 147: return "TQP5";    case 148: return "TQP6";    case 149: return "TQP7";
+    default: return "?";
     }
 }
 
 // Block geometry: (elements per block, bytes per block). Q2_0 is 64/18 - proven from this artifact's
 // own offset brackets in P0.S6 and recorded in docs/q2_0-contract.md.
 inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
+    auto set = [&](int e, int b) { elems = e; bytes = b; return true; };
     switch (t) {
-    case 0:
-        elems = 1;
-        bytes = 4;
-        return true;
-    case 1:
-    case 30:
-        elems = 1;
-        bytes = 2;
-        return true;
-    case 2:
-        elems = 32;
-        bytes = 18;
-        return true;
-    case 3:
-        elems = 32;
-        bytes = 20;
-        return true;
-    case 6:
-        elems = 32;
-        bytes = 22;
-        return true;
-    case 7:
-        elems = 32;
-        bytes = 24;
-        return true;
-    case 8:
-        elems = 32;
-        bytes = 34;
-        return true;
-    case 9:
-        elems = 32;
-        bytes = 36;
-        return true;
-    case 10:
-        elems = 256;
-        bytes = 84;
-        return true;
-    case 11:
-        elems = 256;
-        bytes = 110;
-        return true;
-    case 12:
-        elems = 256;
-        bytes = 144;
-        return true;
-    case 13:
-        elems = 256;
-        bytes = 176;
-        return true;
-    case 14:
-        elems = 256;
-        bytes = 210;
-        return true;
-    case 16:
-        elems = 256;
-        bytes = 66;
-        return true;
-    case 17:
-        elems = 256;
-        bytes = 74;
-        return true;
-    case 18:
-        elems = 256;
-        bytes = 98;
-        return true;
-    case 19:   // IQ1_S
-        elems = 256;
-        bytes = 50;
-        return true;
-    case 20:
-        elems = 32;
-        bytes = 18;
-        return true;
-    case 21:   // IQ3_S
-        elems = 256;
-        bytes = 110;
-        return true;
-    case 22:   // IQ2_S
-        elems = 256;
-        bytes = 82;
-        return true;
-    case 23:
-        elems = 256;
-        bytes = 136;
-        return true;
-    case 29:   // IQ1_M
-        elems = 256;
-        bytes = 56;
-        return true;
-    case 24:   // I8: raw bytes (the FP8 PLE table of tools/ple_fp8_pack.py)
-        elems = 1;
-        bytes = 1;
-        return true;
-    case 40:   // NVFP4: 64 values = 4 UE4M3 sub-block scales + 32 bytes of E2M1 codes
-        elems = 64;
-        bytes = 36;
-        return true;
-    case 39:   // MXFP4: one E8M0 scale + 16 bytes of 4-bit values (Qwen3.6's MXFP4_MOE experts)
-        elems = 32;
-        bytes = 17;
-        return true;
-    case 42:
-        elems = 64;
-        bytes = 18;
-        return true;
-    // APR trellis types: 128 values = fp16 scale + 32 steps of K bits (K = 8 TQ2_T, 6 TQK6, 7 TQK7);
-    // PTQ1_0 = 26 B of base-3 digits + fp16 scale
-    case 143:
-        elems = 128;
-        bytes = 28;
-        return true;
-    case 144:
-        elems = 128;
-        bytes = 34;
-        return true;
-    case 145:
-        elems = 128;
-        bytes = 26;
-        return true;
-    case 146:
-        elems = 128;
-        bytes = 30;
-        return true;
-    // Gyro-L pair trellis: 128 values = fp16 scale + 64 steps of K bits, 2 weights per step (8*K bytes)
-    case 147:
-        elems = 128;
-        bytes = 42;
-        return true;
-    case 148:
-        elems = 128;
-        bytes = 50;
-        return true;
-    case 149:
-        elems = 128;
-        bytes = 58;
-        return true;
-    default:
-        return false;
+    case 0: return set(1, 4);     case 1: case 30: return set(1, 2); case 2: return set(32, 18);   case 3: return set(32, 20);
+    case 6: return set(32, 22);   case 7: return set(32, 24);        case 8: return set(32, 34);   case 9: return set(32, 36);
+    case 10: return set(256, 84); case 11: return set(256, 110);     case 12: return set(256, 144); case 13: return set(256, 176);
+    case 14: return set(256, 210); case 16: return set(256, 66);     case 17: return set(256, 74);  case 18: return set(256, 98);
+    case 19: return set(256, 50); case 20: return set(32, 18);       case 21: return set(256, 110); case 22: return set(256, 82);
+    case 23: return set(256, 136); case 24: return set(1, 1);        case 29: return set(256, 56);
+    case 39: return set(32, 17);  case 40: return set(64, 36);       case 42: return set(64, 18);
+    // APR trellis & Gyro-L pair trellis types (128 values/block)
+    case 143: return set(128, 28); case 144: return set(128, 34);    case 145: return set(128, 26); case 146: return set(128, 30);
+    case 147: return set(128, 42); case 148: return set(128, 50);    case 149: return set(128, 58);
+    default: return false;
     }
 }
 
@@ -290,7 +98,10 @@ struct TensorInfo {
     uint64_t offset = 0;
     uint64_t elements() const {
         uint64_t n = 1;
-        for (auto d : shape) n *= d;
+        for (auto d : shape) {
+            if (d == 0 || n > (std::numeric_limits<uint64_t>::max)() / d) return 0;
+            n *= d;
+        }
         return n;
     }
     const char* type_name() const { return ggml_type_name(type); }
@@ -313,7 +124,7 @@ public:
     }
     std::string str() {
         const uint64_t n = read<uint64_t>();
-        if (n > (uint64_t)(size_ - pos_)) throw std::runtime_error("GGUF: truncated string");
+        if (n > (uint64_t)(size_ - pos_)) throw std::runtime_error("GGUF: unexpected end of file in header");
         std::string s(reinterpret_cast<const char*>(base_ + pos_), (size_t)n);
         pos_ += (size_t)n;
         return s;
@@ -402,6 +213,14 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
     return v;
 }
 
+inline std::string gguf_input_scale_name(const std::string& weight_name) {
+    static constexpr const char* kSuf = ".weight";
+    const size_t n = weight_name.size();
+    return (n > 7 && weight_name.compare(n - 7, 7, kSuf) == 0)
+               ? (weight_name.substr(0, n - 7) + ".input_scale")
+               : (weight_name + ".input_scale");
+}
+
 class GgufFile {
 public:
     explicit GgufFile(const std::string& path) : path_(path) {
@@ -421,18 +240,12 @@ public:
     const std::string& path() const { return path_; }
 
     const TensorInfo* find(const std::string& name) const {
-        for (const auto& t : tensors_)
-            if (t.name == name) return &t;
-        return nullptr;
+        const auto it = tensor_index_.find(name);
+        return it == tensor_index_.end() ? nullptr : &tensors_[it->second];
     }
     /// Companion `<stem>.input_scale` lookup for calibrated NVFP4 tensors (strata/quant/nvfp4_recipe.hpp).
     const TensorInfo* find_input_scale_for(const std::string& weight_name) const {
-        static constexpr const char* kSuf = ".weight";
-        const size_t n = weight_name.size();
-        const std::string scale_name = (n > 7 && weight_name.compare(n - 7, 7, kSuf) == 0)
-                                           ? (weight_name.substr(0, n - 7) + ".input_scale")
-                                           : (weight_name + ".input_scale");
-        return find(scale_name);
+        return find(gguf_input_scale_name(weight_name));
     }
     uint64_t count_type(const char* tn) const {
         uint64_t n = 0;
@@ -453,7 +266,10 @@ private:
                                FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open " + path_);
         LARGE_INTEGER li{};
-        GetFileSizeEx(h, &li);
+        if (!GetFileSizeEx(h, &li) || li.QuadPart < 0) {
+            CloseHandle(h);
+            throw std::runtime_error("GetFileSizeEx failed");
+        }
         size_ = (uint64_t)li.QuadPart;
         HANDLE m = CreateFileMappingA(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
         if (!m) {
@@ -473,16 +289,14 @@ private:
         if (fd < 0) throw std::runtime_error("cannot open " + path_);
         fd_ = fd;
         struct stat st{};
-        if (fstat(fd, &st) != 0) throw std::runtime_error("fstat failed");
+        if (fstat(fd, &st) != 0 || st.st_size < 0) throw std::runtime_error("fstat failed");
         size_ = (uint64_t)st.st_size;
         void* p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
         if (p == MAP_FAILED) throw std::runtime_error("mmap failed");
         base_ = (const uint8_t*)p;
 #endif
-        static const bool cache_on = [] {
-            const char* v = std::getenv("STRATA_GGUF_HEADER_CACHE");
-            return v == nullptr || v[0] != '0';
-        }();
+        const char* cache_env = std::getenv("STRATA_GGUF_HEADER_CACHE");
+        const bool cache_on = (cache_env == nullptr || cache_env[0] != '0');
         if (cache_on) {
             struct CachedHeader {
                 uint64_t size = 0;
@@ -510,6 +324,7 @@ private:
                     alignment_ = it->second.alignment;
                     tensors_ = it->second.tensors;
                     meta_ = it->second.meta;
+                    rebuild_tensor_index();
                     return;
                 }
             }
@@ -522,13 +337,18 @@ private:
     }
     void close() {
 #ifdef _WIN32
-        if (base_) UnmapViewOfFile(base_);
-        if (map_) CloseHandle((HANDLE)map_);
-        if (file_) CloseHandle((HANDLE)file_);
+        if (base_) { UnmapViewOfFile(base_); base_ = nullptr; }
+        if (map_) { CloseHandle((HANDLE)map_); map_ = nullptr; }
+        if (file_) { CloseHandle((HANDLE)file_); file_ = nullptr; }
 #else
-        if (base_) munmap((void*)base_, size_);
-        if (fd_ >= 0) ::close(fd_);
+        if (base_) { munmap((void*)base_, size_); base_ = nullptr; }
+        if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
 #endif
+    }
+    void rebuild_tensor_index() {
+        tensor_index_.clear();
+        tensor_index_.reserve(tensors_.size());
+        for (size_t i = 0; i < tensors_.size(); ++i) tensor_index_.emplace(tensors_[i].name, i);
     }
 
     void parse() {
@@ -549,13 +369,14 @@ private:
             meta_.emplace(std::move(key), read_value(c, t));
         }
         tensors_.reserve((size_t)n_tensors);
+        tensor_index_.clear();
+        tensor_index_.reserve((size_t)n_tensors);
         // GGUF has no index to arbitrate between two tensors of one name: find() is first-match, so a
         // duplicate would silently win by position.  Refuse the file at open instead, naming both.
-        std::set<std::string> names;
         for (uint64_t i = 0; i < n_tensors; ++i) {
             TensorInfo t;
             t.name = c.str();
-            if (!names.insert(t.name).second)
+            if (!tensor_index_.emplace(t.name, tensors_.size()).second)
                 throw std::runtime_error("GGUF: duplicate tensor name '" + t.name + "' in " + path_);
             const uint32_t nd = c.read<uint32_t>();
             if (nd == 0 || nd > 4) throw std::runtime_error("GGUF: bad n_dims for " + t.name);
@@ -598,6 +419,7 @@ private:
     int fd_ = -1;
 #endif
     std::vector<TensorInfo> tensors_;
+    std::unordered_map<std::string, size_t> tensor_index_;
     std::map<std::string, MetaValue> meta_;
 };
 
@@ -606,11 +428,8 @@ private:
 inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
     int be = 0, bb = 0;
     if (t.shape.empty() || !block_geometry(t.type, be, bb) || t.shape[0] % (uint64_t) be) return 0;
-    uint64_t elements = 1;
-    for (uint64_t d : t.shape) {
-        if (d == 0 || elements > (std::numeric_limits<uint64_t>::max)() / d) return 0;
-        elements *= d;
-    }
+    const uint64_t elements = t.elements();
+    if (elements == 0) return 0;
     const uint64_t blocks = elements / (uint64_t) be;
     if (blocks > (std::numeric_limits<uint64_t>::max)() / (uint64_t) bb) return 0;
     return blocks * (uint64_t) bb;
@@ -658,11 +477,7 @@ public:
     }
     /// Companion `<stem>.input_scale` lookup across split GGUF shards for calibrated NVFP4 tensors.
     const TensorInfo* find_input_scale_for(const std::string& weight_name, size_t* shard = nullptr) const {
-        const size_t n = weight_name.size();
-        const std::string scale_name = (n > 7 && weight_name.compare(n - 7, 7, ".weight") == 0)
-                                           ? (weight_name.substr(0, n - 7) + ".input_scale")
-                                           : (weight_name + ".input_scale");
-        return find(scale_name, shard);
+        return find(gguf_input_scale_name(weight_name), shard);
     }
     /// Whether `t` (a tensor of shard `s`) has a known byte count that lies inside its file.
     bool in_bounds(const TensorInfo& t, size_t s) const {
@@ -828,7 +643,7 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
             if (required) err = "missing " + p + key;
             return !required;
         }
-        if (!v->is_num() || v->type == MetaType::F32 || v->type == MetaType::F64 || v->type == MetaType::BOOL) {
+        if (!meta_is_int_type(v->type)) {
             err = p + key + " is not an integer";
             return false;
         }
@@ -874,7 +689,7 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     // trunk's.  Read it here so block_count, compress_ratios and the compiled shape are compared on the trunk.
     int64_t n_mtp = 0;
     if (const MetaValue* v = f.get(p + "nextn_predict_layers")) {
-        if (!v->is_num() || v->type == MetaType::F32 || v->type == MetaType::F64 || v->type == MetaType::BOOL)
+        if (!meta_is_int_type(v->type))
             return p + "nextn_predict_layers is not an integer";
         n_mtp = (int64_t) v->u;
         if (n_mtp < 0) return p + "nextn_predict_layers = " + std::to_string(n_mtp) + ", it cannot be negative";
@@ -897,7 +712,7 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
                " and expert_feed_forward_length = " + std::to_string(g.n_ff) +
                ": the shared expert is read with the routed experts' width";
     if (const MetaValue* v = f.get(p + "attention.layer_norm_rms_epsilon")) {
-        if (!v->is_num() || !(v->num() > 0)) return p + "attention.layer_norm_rms_epsilon must be a positive number";
+        if (!v->is_num() || !std::isfinite(v->num()) || !(v->num() > 0)) return p + "attention.layer_norm_rms_epsilon must be a positive number";
         g.rms_eps = v->num();
     }
     if (const MetaValue* v = f.get("tokenizer.ggml.tokens")) {
@@ -909,9 +724,13 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         return p + "attention.head_count = " + std::to_string(g.n_head) + " is not a multiple of head_count_kv = " +
                std::to_string(g.n_head_kv);
     // GDN's value heads are as wide as its key heads (the state is square)
+    if (g.ssm_v_heads > 0 && g.ssm_state_size > (std::numeric_limits<int64_t>::max)() / g.ssm_v_heads)
+        return p + "ssm.state_size x ssm.time_step_rank overflows int64";
     if (g.ssm_value_dim != g.ssm_state_size * g.ssm_v_heads)
         return p + "ssm.inner_size = " + std::to_string(g.ssm_value_dim) + ", but ssm.state_size x ssm.time_step_rank = " +
                std::to_string(g.ssm_state_size * g.ssm_v_heads) + ": the GDN kernels take square heads";
+    if (g.ssm_k_heads > (std::numeric_limits<int64_t>::max)() / 2 || (g.ssm_k_heads > 0 && g.ssm_state_size > ((std::numeric_limits<int64_t>::max)() - g.ssm_value_dim) / (2 * g.ssm_k_heads)))
+        return p + "ssm_conv_channels overflows int64";
     g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_value_dim;
     if (g.n_expert_used > g.n_expert || g.n_expert_used > 64)
         return p + "expert_used_count = " + std::to_string(g.n_expert_used) + ", the router takes 1.." +

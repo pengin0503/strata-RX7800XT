@@ -240,6 +240,18 @@ int history_advance_regression() {
     return bad;
 }
 
+struct DevPool {
+    std::vector<void*> ptrs;
+    ~DevPool() { for (void* p : ptrs) if (p) (void) cudaFree(p); }
+    template <typename T>
+    T* alloc(size_t bytes, const char* tag) {
+        void* p = nullptr;
+        ck(cudaMalloc(&p, bytes), tag);
+        ptrs.push_back(p);
+        return static_cast<T*>(p);
+    }
+};
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -247,8 +259,10 @@ int main(int argc, char** argv) {
     bool check_fixtures = false;
     std::string pack = "pack/full";
     // --gguf, else $STRATA_PLE_GGUF, else the development layout (run from the engine root)
-    std::string gguf = std::getenv("STRATA_PLE_GGUF") ? std::getenv("STRATA_PLE_GGUF")
-                                                      : "../../Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf";
+    const char* env_gguf = std::getenv("STRATA_PLE_GGUF");
+    std::string gguf = (env_gguf != nullptr && env_gguf[0] != '\0')
+                           ? env_gguf
+                           : "../../Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf";
     std::string in_bin = "bench/micro/ple_in.bin", out_bin = "bench/micro/ple_out.bin";
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -469,26 +483,28 @@ int main(int argc, char** argv) {
     // 90 BYTES AT A TIME, not the whole file - see `file_size`'s note.
     {
         int probe_bad = 0;
+        std::vector<float> got(k::PLE_HEAD_DIM), ref(k::PLE_HEAD_DIM);
         for (int p = 0; p < o::kProbeCount; ++p) {
             const uint32_t row = o::kProbeRows[p];
-            std::vector<float> got(k::PLE_HEAD_DIM);
             table.read_row(row, got.data());
             const std::vector<uint8_t> raw =
                 read_at(gguf.c_str(), (long long) o::kTableDataStart + (long long) row * k::PLE_ROW_BYTES,
                         (size_t) k::PLE_ROW_BYTES);
             if (raw.size() != (size_t) k::PLE_ROW_BYTES) { std::printf("  short read at row %u\n", row); ++probe_bad; continue; }
-            std::vector<float> ref(k::PLE_HEAD_DIM);
             k::iq4nl_dequant_row(raw.data(), ref.data());
             // the sampled values from the generator (numpy), which is the oracle proper.
             // NOT `fmax`: it DISCARDS NaN, so a NaN element would leave these at 0 and the row would report
-            // a perfect match.  A plain comparison propagates the NaN into `ok`.
+            // a perfect match.  Propagate NaN explicitly into `head` / `tail`.
             double head = 0, tail = 0, sum = 0;
             for (int i = 0; i < 8; ++i) {
                 const double dh = std::fabs((double) got[i] - (double) o::kProbeHead[p][i]);
                 const double dt = std::fabs((double) got[k::PLE_HEAD_DIM - 8 + i] -
                                             (double) o::kProbeTail[p][i]);
-                if (p == 0 && i == 0) { head = dh; tail = dt; }
-                else { head = (dh > head) ? dh : head; tail = (dt > tail) ? dt : tail; }
+                if (i == 0) { head = dh; tail = dt; }
+                else {
+                    if (std::isnan(dh) || dh > head) head = dh;
+                    if (std::isnan(dt) || dt > tail) tail = dt;
+                }
             }
             for (int i = 0; i < k::PLE_HEAD_DIM; ++i) sum += std::fabs((double) got[i]);
             const long long nfg = nonfinite(got.data(), k::PLE_HEAD_DIM);
@@ -511,15 +527,20 @@ int main(int argc, char** argv) {
             read_at(gguf.c_str(), (long long) o::kTableDataStart +
                                       (long long) o::kProbeRows[0] * k::PLE_ROW_BYTES,
                     (size_t) k::PLE_ROW_BYTES);
-        std::vector<float> want(k::PLE_HEAD_DIM), inter(k::PLE_HEAD_DIM);
-        k::iq4nl_dequant_row(raw.data(), want.data());
-        deq_interleaved(raw.data(), inter.data());
-        const double rel = rel_l1(want.data(), inter.data(), k::PLE_HEAD_DIM);
-        const bool visible = gt(rel, 0.05);
-        std::printf("  %-46s %s (%.2f%% apart; generator says %.4f)\n",
-                    "split-half vs INTERLEAVED nibbles observable",
-                    visible ? "yes" : "*** NO ***", rel * 100, (double) o::kInterleavedSeparation);
-        if (!visible) ++bad;
+        if (raw.size() != (size_t) k::PLE_ROW_BYTES) {
+            std::printf("  %-46s *** NO *** (short read)\n", "split-half vs INTERLEAVED nibbles observable");
+            ++bad;
+        } else {
+            std::vector<float> want(k::PLE_HEAD_DIM), inter(k::PLE_HEAD_DIM);
+            k::iq4nl_dequant_row(raw.data(), want.data());
+            deq_interleaved(raw.data(), inter.data());
+            const double rel = rel_l1(want.data(), inter.data(), k::PLE_HEAD_DIM);
+            const bool visible = gt(rel, 0.05);
+            std::printf("  %-46s %s (%.2f%% apart; generator says %.4f)\n",
+                        "split-half vs INTERLEAVED nibbles observable",
+                        visible ? "yes" : "*** NO ***", rel * 100, (double) o::kInterleavedSeparation);
+            if (!visible) ++bad;
+        }
     }
 
     // ---- and reading at file offset 0 instead of data_start must be observable ----------------------
@@ -527,14 +548,19 @@ int main(int argc, char** argv) {
         const std::vector<uint8_t> at_ds = read_at(gguf.c_str(), (long long) o::kTableDataStart,
                                                    (size_t) k::PLE_ROW_BYTES);
         const std::vector<uint8_t> at_0 = read_at(gguf.c_str(), 0, (size_t) k::PLE_ROW_BYTES);
-        std::vector<float> ok_v(k::PLE_HEAD_DIM), at0(k::PLE_HEAD_DIM);
-        k::iq4nl_dequant_row(at_ds.data(), ok_v.data());
-        k::iq4nl_dequant_row(at_0.data(), at0.data());
-        const double rel = rel_l1(ok_v.data(), at0.data(), k::PLE_HEAD_DIM);
-        const bool visible = gt(rel, 0.05);
-        std::printf("  %-46s %s (%.2f%% apart)\n",
-                    "data_start 192 vs file offset 0 observable", visible ? "yes" : "*** NO ***", rel * 100);
-        if (!visible) ++bad;
+        if (at_ds.size() != (size_t) k::PLE_ROW_BYTES || at_0.size() != (size_t) k::PLE_ROW_BYTES) {
+            std::printf("  %-46s *** NO *** (short read)\n", "data_start 192 vs file offset 0 observable");
+            ++bad;
+        } else {
+            std::vector<float> ok_v(k::PLE_HEAD_DIM), at0(k::PLE_HEAD_DIM);
+            k::iq4nl_dequant_row(at_ds.data(), ok_v.data());
+            k::iq4nl_dequant_row(at_0.data(), at0.data());
+            const double rel = rel_l1(ok_v.data(), at0.data(), k::PLE_HEAD_DIM);
+            const bool visible = gt(rel, 0.05);
+            std::printf("  %-46s %s (%.2f%% apart)\n",
+                        "data_start 192 vs file offset 0 observable", visible ? "yes" : "*** NO ***", rel * 100);
+            if (!visible) ++bad;
+        }
     }
 
     // ---- head-slowest flatten ----------------------------------------------------------------------
@@ -644,17 +670,7 @@ int main(int argc, char** argv) {
     const size_t hcd = (size_t) k::NG_HC_DIM, nd = (size_t) k::NG_N_EMBD;
     std::vector<float> dev_key(hcd), dev_value(nd), dev_gate(k::NG_HC), dev_gated(hcd), dev_norm(hcd),
         dev_conv(hcd), dev_res(hcd);
-    struct DevPool {
-        std::vector<void*> ptrs;
-        ~DevPool() { for (void* p : ptrs) if (p) (void) cudaFree(p); }
-        template <typename T>
-        T* alloc(size_t bytes, const char* tag) {
-            void* p = nullptr;
-            ck(cudaMalloc(&p, bytes), tag);
-            ptrs.push_back(p);
-            return static_cast<T*>(p);
-        }
-    } dev_pool;
+    DevPool dev_pool;
     float* d_emb = dev_pool.alloc<float>(nd * 4, "emb");
     float* d_hid = dev_pool.alloc<float>(hcd * 4, "hid");
     float* d_hist = dev_pool.alloc<float>((size_t) k::NG_HIST * hcd * 4, "hist");
@@ -665,7 +681,6 @@ int main(int argc, char** argv) {
     uint16_t* d_vb = dev_pool.alloc<uint16_t>(value_bf16.size() * 2, "vb");
     uint16_t* d_c1 = dev_pool.alloc<uint16_t>(conv1d_f16.size() * 2, "c1");
     float* d_g = dev_pool.alloc<float>(k::NG_HC * 4, "g");
-    float* d_v = dev_pool.alloc<float>(nd * 4, "v");
     float* d_gd = dev_pool.alloc<float>(hcd * 4, "gd");
     float* d_nm = dev_pool.alloc<float>(hcd * 4, "nm");
     float* d_co = dev_pool.alloc<float>(hcd * 4, "co");
@@ -764,14 +779,11 @@ int main(int argc, char** argv) {
             {"result     (hidden + gated + conv)", &dev_res, &cap.result, ok_, hcd},
         };
         for (const Stage& s : stages) {
-            std::vector<float> want(s.all->begin() + (long long) s.offset,
-                                    s.all->begin() + (long long) (s.offset + s.n));
             double mag = 0;
             long long nf = 0;
-            const double rel = rel_l1(want.data(), s.got->data(), s.n, &mag, &nf);
-            // NaN-SAFE: `rel > worst_all` is false for NaN, so `fmax` here would silently report a perfect
-            // score for a fixture full of NaNs - round 197's exact failure.
-            worst_all = (rel > worst_all) ? rel : worst_all;
+            const double rel = rel_l1(s.all->data() + s.offset, s.got->data(), s.n, &mag, &nf);
+            // NaN-SAFE: propagate NaN explicitly so a NaN in either vector never leaves worst_all finite.
+            if (std::isnan(rel) || rel > worst_all) worst_all = rel;
             if (nf) worst_all = std::nan("");
             const bool last = (std::strncmp(s.name, "result", 6) == 0);
             std::printf("  token %d %-46s rel %.3e   (mean |ref| %.4f, non-finite %lld)%s\n", t, s.name, rel,
@@ -1120,10 +1132,8 @@ int main(int argc, char** argv) {
                 {"result", &rs_ref, &cap.result, ok_, H},
             };
             for (const HCmp& s : cmps) {
-                std::vector<float> want(s.all->begin() + (long long) s.off,
-                                        s.all->begin() + (long long) (s.off + s.n));
                 long long nf = 0;
-                const double rel = rel_l1(want.data(), s.got->data(), s.n, nullptr, &nf);
+                const double rel = rel_l1(s.all->data() + s.off, s.got->data(), s.n, nullptr, &nf);
                 const bool ok = le(rel, 1e-4) && nf == 0;
                 std::printf("  host f32 reference, token %d %-12s rel %.3e (non-finite %lld)%s\n", t, s.name,
                             rel, nf, ok ? "" : "   *** FAIL ***");

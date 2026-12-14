@@ -37,6 +37,13 @@ const SPLIT_CARD_OVERHEAD_GB = 2;
 export const CPU_ONLY_LINE = 'Performance is degraded on CPU only.';
 export const NO_CARD_LINE = 'This engine needs a graphics card to start. Turn one on.';
 
+const BIG_UMA_RE = /gfx1151|strix\s*halo|\b80[456]0s\b/i;
+const VENDOR_PREFIXES = ['NVIDIA GeForce ', 'NVIDIA ', 'GeForce ', 'AMD Radeon ', 'AMD ', 'Intel(R) ', 'Intel '] as const;
+const MULTI_VENDOR_RE = /^(multi|all|heterogeneous)$/i;
+const DIGITS_RE = /^\d+$/;
+const MAIN_WHY_TEXT: Record<MainWhy, string> = { same: 'the cards are alike', memory: 'it has more memory', faster: 'it is faster', only: 'it is the only card', none: '' };
+const DESCRIBE_ROLES = [['main', 'Main'], ['helper', 'Helper'], ['off', 'Off']] as const;
+
 const posNum = (v: unknown) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : 0; };
 const mem = (c: RoleCard) => posNum(c.vram_gb);
 const speed = (c: RoleCard) => (typeof c.speed === 'number' && Number.isFinite(c.speed) && c.speed > 0 ? c.speed : 0);
@@ -49,19 +56,19 @@ export function isBigUma(c: RoleCard): boolean {
   if (!shares(c)) return false;
   const m = Math.max(mem(c), posNum(c.unified_gb));
   if (m >= 48) return true;
-  return /gfx1151|strix\s*halo|\b80[456]0s\b/i.test(`${c.name ?? ''} ${c.arch ?? ''}`) && m >= 32;
+  return BIG_UMA_RE.test(`${c.name ?? ''} ${c.arch ?? ''}`) && m >= 32;
 }
 
 export function shortName(c: RoleCard): string {
   const idx = Number.isFinite(c.index) ? c.index + 1 : 1;
   let n = String(c.name || `GPU ${idx}`);
-  for (const junk of ['NVIDIA GeForce ', 'NVIDIA ', 'GeForce ', 'AMD Radeon ', 'AMD ', 'Intel(R) ', 'Intel ']) if (n.startsWith(junk)) { n = n.slice(junk.length); break; }
+  for (const junk of VENDOR_PREFIXES) if (n.startsWith(junk)) { n = n.slice(junk.length); break; }
   return n.trim();
 }
 /** The number the screens show: GPU 1 is card 0. */
-export const gpuLabel = (c: RoleCard) => `GPU ${c.index + 1}`;
+export const gpuLabel = (c: RoleCard) => `GPU ${Number.isFinite(c.index) ? c.index + 1 : 1}`;
 
-const isMultiVendor = (v?: string | null) => !!v && /^(multi|all|heterogeneous)$/i.test(v.trim());
+const isMultiVendor = (v?: string | null) => !!v && MULTI_VENDOR_RE.test(v.trim());
 /** The cards shown as rows: every card the engine's make can name, in card order. Heterogeneous discrete cards with distinct indices coexist without vendor-only exclusion. */
 export function rows<T extends RoleCard>(cards: T[] | null | undefined, vendor?: string | null): T[] {
   const list = (cards ?? []).filter((c): c is T => !!c && Number.isInteger(c.index) && c.index >= 0);
@@ -126,13 +133,8 @@ export function pickMain(cs: RoleCard[], opts?: RecommendOpts): { main: RoleCard
     const umaMem = umaMemOf(bestUma);
     const discMem = mem(discMain);
     const modelMem = typeof opts?.modelMemoryGb === 'number' && Number.isFinite(opts.modelMemoryGb) && opts.modelMemoryGb > 0 ? opts.modelMemoryGb : null;
-    if (modelMem !== null) {
-      if (modelMem <= discMem) return { main: discMain, why: discretes.length > 1 ? discPick.why : 'faster' };
-      if (umaMem > discMem) return { main: bestUma, why: 'memory' };
-      return discPick;
-    }
-    if (umaMem > discMem) return { main: bestUma, why: 'memory' };
-    return discPick;
+    if (modelMem !== null && modelMem <= discMem) return { main: discMain, why: discretes.length > 1 ? discPick.why : 'faster' };
+    return umaMem > discMem ? { main: bestUma, why: 'memory' } : discPick;
   }
   return pickMainFromPool(eligible(cs));
 }
@@ -208,8 +210,7 @@ export function setRole(roles: Roles, cards: RoleCard[], idx: number, role: Role
     }
   }
   const onList = on(out);
-  if (onList.length === 1) out[onList[0]] = 'main';
-  else if (onList.length && !onList.some(i => out[i] === 'main')) out[onList[0]] = 'main';
+  if (onList.length && (onList.length === 1 || !onList.some(i => out[i] === 'main'))) out[onList[0]] = 'main';
   return { roles: out, note };
 }
 
@@ -276,9 +277,9 @@ export function warnings(roles: Roles, cards: RoleCard[], opts: { spillGb?: numb
     const c = cs.get(i), role = roles[i];
     if (!c || role === 'off') continue;
     if (!canRun(c)) out.push({ code: 'cannot_run', card: i, text: `${shortName(c)} cannot run Strata.`, fix: { card: i, role: 'off' } });
-    else if (role === 'main' && shares(c) && !isBigUma(c) && cards.some(x => !shares(x) && canRun(x))) {
+    else if (role === 'main' && shares(c) && !isBigUma(c)) {
       const real = cards.filter(x => !shares(x) && canRun(x)).sort((a, b) => speed(b) - speed(a) || mem(b) - mem(a) || a.index - b.index)[0];
-      out.push({ code: 'igpu_main', card: i, text: `${shortName(c)} is built-in graphics; it is slow as Main.`, fix: { card: real.index, role: 'main' } });
+      if (real) out.push({ code: 'igpu_main', card: i, text: `${shortName(c)} is built-in graphics; it is slow as Main.`, fix: { card: real.index, role: 'main' } });
     }
   }
   if (!on(roles).length) out.push({ code: 'cpu_only', card: null, text: opts.engineRunsCpuOnly ? CPU_ONLY_LINE : NO_CARD_LINE, fix: null });
@@ -286,17 +287,19 @@ export function warnings(roles: Roles, cards: RoleCard[], opts: { spillGb?: numb
   return out;
 }
 
+function activeDiscreteCards(roles: Roles, cards: RoleCard[]): RoleCard[] {
+  const cs = new Map((cards ?? []).filter(Boolean).map(c => [c.index, c]));
+  return on(roles).map(i => cs.get(i)).filter((c): c is RoleCard => !!c && !shares(c));
+}
+
 /** Raw combined discrete VRAM pool (GiB) across all active cards (e.g. 16 GiB RX 7800 XT + 12 GiB RTX 3060 = 28 GiB). */
 export function rawVramOn(roles: Roles, cards: RoleCard[]): number {
-  const cs = new Map((cards ?? []).filter(Boolean).map(c => [c.index, c]));
-  const onCards = on(roles).map(i => cs.get(i)).filter((c): c is RoleCard => !!c && !shares(c));
-  return onCards.reduce((n, c) => n + mem(c), 0);
+  return activeDiscreteCards(roles, cards).reduce((n, c) => n + mem(c), 0);
 }
 
 /** The graphics memory the cards that are on give for the model (an extra card costs its own dense layers); 0 when all are off. */
 export function vramOn(roles: Roles, cards: RoleCard[]): number {
-  const cs = new Map((cards ?? []).filter(Boolean).map(c => [c.index, c]));
-  const onCards = on(roles).map(i => cs.get(i)).filter((c): c is RoleCard => !!c && !shares(c));
+  const onCards = activeDiscreteCards(roles, cards);
   return Math.max(0, onCards.reduce((n, c) => n + mem(c), 0) - SPLIT_CARD_OVERHEAD_GB * Math.max(0, onCards.length - 1));
 }
 
@@ -319,7 +322,7 @@ export function sentence(cards: RoleCard[] | null | undefined, vendor?: string |
   const m = byi.get(rec.main);
   if (!m) return 'No graphics card that Strata can use was found.';
   if (cs.length === 1) return `Strata will use your ${shortName(m)}.`;
-  const why = { same: 'the cards are alike', memory: 'it has more memory', faster: 'it is faster', only: 'it is the only card', none: '' }[rec.why];
+  const why = MAIN_WHY_TEXT[rec.why];
   const helpers = byNumber(rec.roles).filter(i => rec.roles[i] === 'helper').map(i => shortName(byi.get(i)!));
   let s: string;
   if (helpers.length && rec.why === 'same' && helpers.every(h => h === shortName(m))) {
@@ -341,7 +344,7 @@ export function sentence(cards: RoleCard[] | null | undefined, vendor?: string |
 export function describe(roles: Roles, cards: RoleCard[]): string {
   const cs = new Map(cards.map(c => [c.index, c]));
   const parts: string[] = [];
-  for (const [role, word] of [['main', 'Main'], ['helper', 'Helper'], ['off', 'Off']] as const) {
+  for (const [role, word] of DESCRIBE_ROLES) {
     const names = byNumber(roles).filter(i => roles[i] === role).map(i => (cs.has(i) ? `GPU ${i + 1} ${shortName(cs.get(i)!)}` : `GPU ${i + 1}`));
     if (names.length) parts.push(`${word}: ${names.join(', ')}.`);
   }
@@ -353,7 +356,7 @@ export function parseSaved(value: unknown): Roles | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const out: Roles = {};
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    if (!/^\d+$/.test(k.trim()) || !ROLES.includes(String(v).toLowerCase() as Role)) return null;
+    if (!DIGITS_RE.test(k.trim()) || !ROLES.includes(String(v).toLowerCase() as Role)) return null;
     out[Number(k)] = String(v).toLowerCase() as Role;
   }
   if (!Object.keys(out).length || Object.values(out).filter(r => r === 'main').length > 1) return null;

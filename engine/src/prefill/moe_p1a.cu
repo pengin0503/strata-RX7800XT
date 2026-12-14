@@ -84,6 +84,40 @@ __device__ __forceinline__ void codes_to_halves(uint32_t codes, __half2 magic, _
     lo = __hfma2(__hadd2(__builtin_bit_cast(__half2, p0), magic), scale2, bias2);
     hi = __hfma2(__hadd2(__builtin_bit_cast(__half2, p1), magic), scale2, bias2);
 }
+template <int kTokTiles, bool IL, int MD, typename LoadB>
+__device__ __forceinline__ void p1a_mma_tiles(v8f (&acc)[kTokTiles], v16h a_lo, v16h a_hi, const v8u& own,
+                                              const v8u& peer, const uint4* buf, int kb, int live_tok_tiles,
+                                              LoadB&& load_b) {
+    if constexpr (IL) {
+#pragma unroll
+        for (int j = 0; j < kTokTiles; j += 2) {
+            asm volatile("" ::: "memory");   // two token tiles' fragments live at a time
+            if (j >= live_tok_tiles) continue;
+            v16h b0_lo, b0_hi, b1_lo, b1_hi;
+            load_b(buf, kb, j, b0_lo, b0_hi);
+            load_b(buf, kb, j + 1, b1_lo, b1_hi);
+            acc[j] = wmma(a_lo, b0_lo, acc[j]);
+            acc[j + 1] = wmma(a_lo, b1_lo, acc[j + 1]);
+            acc[j] = wmma(a_hi, b0_hi, acc[j]);
+            acc[j + 1] = wmma(a_hi, b1_hi, acc[j + 1]);
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < kTokTiles; ++j) {
+            asm volatile("" ::: "memory");   // one token tile's fragments live at a time (hoisting all eight spills)
+            if (j >= live_tok_tiles) continue;
+            v16h b_lo, b_hi;
+            load_b(buf, kb, j, b_lo, b_hi);
+            if constexpr (MD == 1) {
+                const v8u bl = __builtin_bit_cast(v8u, b_lo), bh = __builtin_bit_cast(v8u, b_hi);
+                acc[j][0] += __uint_as_float((own[j & 7] ^ peer[(j + 1) & 7] ^ bl[0] ^ bl[5] ^ bh[2] ^ bh[7]) & 0x3F7FFFFFU);
+            } else {
+                acc[j] = wmma(a_lo, b_lo, acc[j]);
+                acc[j] = wmma(a_hi, b_hi, acc[j]);
+            }
+        }
+    }
+}
 #endif
 
 // rows of expert e: [off[e], off[e + 1]); token of row r: src[r]; the outputs go to row r.
@@ -122,12 +156,12 @@ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) _
     const int t_local = 0;
     const int bucket_begin = tl.y;
     const int bucket_rows = min(BN, off[expert + 1] - bucket_begin);
-    const int live_tok_tiles = min(kTokTiles, (bucket_rows - t_local + 15) / 16);
-    const int num_sb = k / 256;
+    const int live_tok_tiles = min(kTokTiles, (bucket_rows - t_local + 15) >> 4);
+    const int num_sb = k >> 8;
 
     const int tid = (int) threadIdx.x, wave_id = tid >> 5, lane_id = tid & 31, sub_lane = lane_id & 15, half_id = lane_id >> 4;
     const int r_block = (int) blockIdx.x * kRows;
-    const int row = r_block + wave_id * 8 + (sub_lane % 8);   // tile rows 0-7 gate, 8-15 the matching up rows
+    const int row = r_block + (wave_id << 3) + (sub_lane & 7);   // tile rows 0-7 gate, 8-15 the matching up rows
     const bool row_live = row < m;
     const int f_c = half_id ^ (sub_lane & 1);
     const uint8_t* w_row = b.blob[expert - b.e0] + (sub_lane < 8 ? 0 : geo.up_off) + (size_t) (row_live ? row : m - 1) * geo.gu_row;
@@ -137,7 +171,7 @@ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) _
     int a_slot[kActFetch];
 #pragma unroll
     for (int i = 0; i < kActFetch; ++i) {
-        const int chunk = tid + i * 256, t = chunk / (BK * 4), sub = chunk % (BK * 4), c_row = t_local + t;
+        const int chunk = tid + i * 256, t = chunk >> 3, sub = chunk & 7, c_row = t_local + t;
         const int32_t s = c_row < bucket_rows ? src[bucket_begin + c_row] : -1;
         a_src[i] = s >= 0 && MD != 3 ? x + (size_t) s * k + sub * 8 : nullptr;
         a_slot[i] = act_slot<kActStride, DB>(sub, t);
@@ -155,7 +189,7 @@ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) _
 #pragma unroll
             for (int g = 0; g < 4; ++g) raw_codes[g] = make_uint4((uint32_t) (sb * g), (uint32_t) tid, (uint32_t) g, (uint32_t) (sb ^ tid));
         } else if constexpr (G == 0) {
-            const auto* chunks = reinterpret_cast<const uint4*>(w_row + sb * kBlockBytes);
+            const auto* chunks = reinterpret_cast<const uint4*>(w_row + (size_t) sb * kBlockBytes);
             constexpr int kCodeChunk = Q5K ? 3 : 1;
             raw_header = chunks[0];
             if constexpr (Q5K) { raw_qh[0] = chunks[1]; raw_qh[1] = chunks[2]; }
@@ -245,35 +279,7 @@ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) _
             }
             const v16h a_lo = __builtin_bit_cast(v16h, own), a_hi = __builtin_bit_cast(v16h, peer);
             const uint4* buf = s_act + (DB ? (G & 1) * kActBuf : 0);
-            if constexpr (IL) {
-#pragma unroll
-                for (int j = 0; j < kTokTiles; j += 2) {
-                    asm volatile("" ::: "memory");   // two token tiles' fragments live at a time
-                    if (j >= live_tok_tiles) continue;
-                    v16h b0_lo, b0_hi, b1_lo, b1_hi;
-                    load_b(buf, kb, j, b0_lo, b0_hi);
-                    load_b(buf, kb, j + 1, b1_lo, b1_hi);
-                    acc[j] = wmma(a_lo, b0_lo, acc[j]);
-                    acc[j + 1] = wmma(a_lo, b1_lo, acc[j + 1]);
-                    acc[j] = wmma(a_hi, b0_hi, acc[j]);
-                    acc[j + 1] = wmma(a_hi, b1_hi, acc[j + 1]);
-                }
-            } else {
-#pragma unroll
-                for (int j = 0; j < kTokTiles; ++j) {
-                    asm volatile("" ::: "memory");   // one token tile's fragments live at a time (hoisting all eight spills)
-                    if (j >= live_tok_tiles) continue;
-                    v16h b_lo, b_hi;
-                    load_b(buf, kb, j, b_lo, b_hi);
-                    if constexpr (MD == 1) {
-                        const v8u bl = __builtin_bit_cast(v8u, b_lo), bh = __builtin_bit_cast(v8u, b_hi);
-                        acc[j][0] += __uint_as_float((own[j & 7] ^ peer[(j + 1) & 7] ^ bl[0] ^ bl[5] ^ bh[2] ^ bh[7]) & 0x3F7FFFFFU);
-                    } else {
-                        acc[j] = wmma(a_lo, b_lo, acc[j]);
-                        acc[j] = wmma(a_hi, b_hi, acc[j]);
-                    }
-                }
-            }
+            p1a_mma_tiles<kTokTiles, IL, MD>(acc, a_lo, a_hi, own, peer, buf, kb, live_tok_tiles, load_b);
         }
     };
     const auto run_stage = [&]<int G>(int sb) {
@@ -309,10 +315,10 @@ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) _
     p1a_lds_barrier();
 #pragma unroll
     for (int unit = 0; unit < BN * kRows / (2 * 256); ++unit) {
-        const int flat = (unit * 256 + tid) * 2, t = t_local + flat / kRows, r = r_block + flat % kRows;
+        const int flat = (unit * 256 + tid) << 1, ft = flat >> 6, fr = flat & 63, t = t_local + ft, r = r_block + fr;
         if (t < bucket_rows && r < m) {
             const size_t o = (size_t) (bucket_begin + t) * m + r;
-            const int s = (flat / kRows) * kPairStride + flat % kRows;
+            const int s = ft * kPairStride + fr;
             *reinterpret_cast<__half2*>(out + o) = *reinterpret_cast<const __half2*>(scratch + s);
         }
     }
@@ -348,8 +354,8 @@ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) _
     const int t_local = 0;
     const int bucket_begin = tl.y;
     const int bucket_rows = min(BN, off[expert + 1] - bucket_begin);
-    const int live_tok_tiles = min(kTokTiles, (bucket_rows - t_local + 15) / 16);
-    const int num_kb = k / 32;
+    const int live_tok_tiles = min(kTokTiles, (bucket_rows - t_local + 15) >> 4);
+    const int num_kb = k >> 5;
 
     const int tid = (int) threadIdx.x, wave_id = tid >> 5, lane_id = tid & 31, sub_lane = lane_id & 15, half_id = lane_id >> 4;
     const int r_block = (int) blockIdx.x * 128;
@@ -382,7 +388,7 @@ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) _
     const auto fetch_stage = [&]<int S>(int kb0) {
 #pragma unroll
         for (int b = 0; b < BK; ++b) {
-            const uint8_t* blk = w_row + (kb0 + b) * kBlockBytes;
+            const uint8_t* blk = w_row + (size_t) (kb0 + b) * kBlockBytes;
             if constexpr (MD == 5) {
                 w_head[S][b] = 0x3C003C00U ^ (uint32_t) kb0;
                 w_high[S][b] = (uint32_t) (tid + b);
@@ -437,35 +443,7 @@ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) _
             }
             const v16h a_lo = __builtin_bit_cast(v16h, own), a_hi = __builtin_bit_cast(v16h, peer);
             const uint4* buf = s_act + (DB ? S * kActBuf : 0);
-            if constexpr (IL) {
-#pragma unroll
-                for (int j = 0; j < kTokTiles; j += 2) {
-                    asm volatile("" ::: "memory");
-                    if (j >= live_tok_tiles) continue;
-                    v16h b0_lo, b0_hi, b1_lo, b1_hi;
-                    load_b(buf, kb, j, b0_lo, b0_hi);
-                    load_b(buf, kb, j + 1, b1_lo, b1_hi);
-                    acc[j] = wmma(a_lo, b0_lo, acc[j]);
-                    acc[j + 1] = wmma(a_lo, b1_lo, acc[j + 1]);
-                    acc[j] = wmma(a_hi, b0_hi, acc[j]);
-                    acc[j + 1] = wmma(a_hi, b1_hi, acc[j + 1]);
-                }
-            } else {
-#pragma unroll
-                for (int j = 0; j < kTokTiles; ++j) {
-                    asm volatile("" ::: "memory");
-                    if (j >= live_tok_tiles) continue;
-                    v16h b_lo, b_hi;
-                    load_b(buf, kb, j, b_lo, b_hi);
-                    if constexpr (MD == 1) {
-                        const v8u bl = __builtin_bit_cast(v8u, b_lo), bh = __builtin_bit_cast(v8u, b_hi);
-                        acc[j][0] += __uint_as_float((own[j & 7] ^ peer[(j + 1) & 7] ^ bl[0] ^ bl[5] ^ bh[2] ^ bh[7]) & 0x3F7FFFFFU);
-                    } else {
-                        acc[j] = wmma(a_lo, b_lo, acc[j]);
-                        acc[j] = wmma(a_hi, b_hi, acc[j]);
-                    }
-                }
-            }
+            p1a_mma_tiles<kTokTiles, IL, MD>(acc, a_lo, a_hi, own, peer, buf, kb, live_tok_tiles, load_b);
         }
     };
     const auto run_stage = [&]<int S>(int kb0) {
@@ -499,7 +477,7 @@ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1))) _
         p1a_lds_barrier();
 #pragma unroll
         for (int unit = 0; unit < kEpiTokens * 16 / 256; ++unit) {
-            const int flat = unit * 256 + tid, tr = flat / 16, chunk = flat % 16;
+            const int flat = unit * 256 + tid, tr = flat >> 4, chunk = flat & 15;
             const int t = t_local + part * kEpiTokens + tr, r = r_block + chunk * 8;
             if (t >= bucket_rows || r >= m) continue;
             *reinterpret_cast<uint4*>(out + (size_t) (bucket_begin + t) * m + r) =
@@ -528,12 +506,16 @@ inline bool p1a_fast_flags() {
     // measured ~2.5% faster with FL=0 (16 KB LDS, 2x wave occupancy) at 0.000000e+00 KL.
     static std::atomic<int> arch_fl3[64]{};
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
     int c = arch_fl3[dev].load(std::memory_order_acquire);
     if (c == 0) {
         cudaDeviceProp prop{};
-        c = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
-             !prop.integrated && strata::kernels::gfx_arch_is_discrete_rdna3(prop.gcnArchName)) ? 2 : 1;
+        const bool ok_prop = cudaGetDeviceProperties(&prop, dev) == cudaSuccess;
+        if (!ok_prop) (void) cudaGetLastError();
+        c = (ok_prop && !prop.integrated && strata::kernels::gfx_arch_is_discrete_rdna3(prop.gcnArchName)) ? 2 : 1;
         arch_fl3[dev].store(c, std::memory_order_release);
     }
     return c == 2;

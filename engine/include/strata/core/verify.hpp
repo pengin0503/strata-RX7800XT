@@ -320,7 +320,11 @@ public:
     /// The slot's reply tail for its penalty window: the `n` tokens its session consumed since the reply began (the last penalty_last_n are used), the
     /// fed-back head not included.  Set before every batch window that holds the slot while it has a penalty; reaches the last stage.
     void set_slot_history(int slot, const int32_t* tail, int64_t n) {
-        if (slot >= 0 && slot < (int) slot_tail_.size()) slot_tail_[(size_t) slot].assign(tail, tail + (n > 0 ? n : 0));
+        if (slot >= 0 && slot < (int) slot_tail_.size()) {
+            auto& dst = slot_tail_[(size_t) slot];
+            if (tail != nullptr && n > 0) dst.assign(tail, tail + n);
+            else dst.clear();
+        }
         if (next_) next_->set_slot_history(slot, tail, n);
     }
     const int32_t* batch_out() const { return b_out_; }

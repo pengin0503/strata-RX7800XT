@@ -36,7 +36,16 @@ type Issue = {
 };
 type RunStage = 'idle' | 'checking' | 'loading' | 'ready';
 const fmtFixed = (value: number | null | undefined, digits: number) => typeof value === 'number' && Number.isFinite(value) ? value.toFixed(digits) : '—';
+const errMsg = (error: unknown) => error instanceof Error ? error.message : String(error);
 const safeUuid = () => typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `p-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+const LOCAL_CONTEXT_STEPS = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024] as const;
+const CONTEXT_PRESETS = [32, 64, 128, 256] as const;
+const INSTALLED_STATES = new Set(['loaded', 'installed', 'loading', 'unloading']);
+const WORKING_STATES = new Set(['downloading', 'loading', 'unloading']);
+const COMPUTER_USE_OPTIONS = [
+    { id: 'shared' as const, icon: 'computer' as const, title: 'Leave room for other apps', hint: 'Work alongside your model' },
+    { id: 'full' as const, icon: 'bolt' as const, title: 'Maximum performance', hint: 'Give your model more resources' },
+] as const;
 export function ModelRunScreen() {
     const native = useNative();
     const settled = useSyncExternalStore(subscribeNative, nativeSettled);
@@ -128,7 +137,7 @@ function LegacyModelRunScreen({ importFirst = false, initialVariant }: {
             return { config: readConfig(text), error: '' };
         }
         catch (error) {
-            return { config: null, error: error instanceof Error ? error.message : String(error) };
+            return { config: null, error: errMsg(error) };
         }
     }, [text]);
     const config = parsed.config;
@@ -141,15 +150,26 @@ function LegacyModelRunScreen({ importFirst = false, initialVariant }: {
     const profileChanged = !!selectedProfile && !!config && (configIdentity(config) !== configIdentity(selectedProfile.config) || imageChoice !== (selectedProfile.imageModel ?? 'off'));
     const use = config?.headroom === 'full' ? 'full' : 'shared';
     const ctx = contextTokens(config?.beginner.contextLength ?? 'recommended');
-    const roleCards: RoleCard[] = (hardware?.gpus ?? []).map((g, i) => ({ index: i, name: g.name, vram_gb: Number.isFinite(g.vramGb) && g.vramGb > 0 ? g.vramGb : 0, integrated: !!g.unified, vendor: g.vendor }));
+    const ctxK = Number.isFinite(ctx) && ctx > 0 ? ctx / 1024 : 0;
+    const roleCards: RoleCard[] = useMemo(() => (hardware?.gpus ?? []).map((g, i) => ({ index: i, name: g.name, vram_gb: Number.isFinite(g.vramGb) && g.vramGb > 0 ? g.vramGb : 0, integrated: !!g.unified, vendor: g.vendor })), [hardware?.gpus]);
     const rolesMode = expert && roleCards.length > 1;
-    const recommendedRoles = recommendRoles(roleCards).roles, effectiveRoles: Roles = runRoles ? normalizeRoles(runRoles, roleCards) : recommendedRoles;
+    const recommendedRoles = useMemo(() => recommendRoles(roleCards).roles, [roleCards]);
+    const effectiveRoles: Roles = useMemo(() => runRoles ? normalizeRoles(runRoles, roleCards) : recommendedRoles, [runRoles, roleCards, recommendedRoles]);
     const effectiveDevice = expert ? deviceChoice : 'auto';
-    const gpuIds = hardware ? (rolesMode ? roleOrder(effectiveRoles, roleCards).map(i => gpuId(hardware.gpus[i])) : effectiveDevice === 'auto' ? hardware.gpus.map(gpuId) : effectiveDevice === 'cpu' ? [] : effectiveDevice === 'custom' ? customGpus : [effectiveDevice]) : [];
-    const executionHardware = hardware ? { ...hardware, gpus: hardware.gpus.filter(g => gpuIds.includes(gpuId(g))), accelerator: { ...hardware.accelerator, backend: gpuIds.length ? hardware.accelerator.backend : 'cpu', unified: gpuIds.length ? hardware.accelerator.unified : false, usableVramGb: hardware.gpus.filter(g => gpuIds.includes(gpuId(g))).reduce((n, g) => n + (Number.isFinite(g.vramGb) && g.vramGb > 0 ? g.vramGb : 0), 0) } } : null;
-    const cfg = execution({ ...config?.expert, ...(!expert ? { 'gpu.layers': gpuIds.length ? 'Automatic' : 'CPU only' } : !gpuIds.length ? { 'gpu.layers': 'CPU only' } : {}) }, ctx);
-    const baseExperience = estimate(model, executionHardware, cfg, 'document', library?.mode === 'simulated' && !model?.local);
-    const baseMemory = planMemory(baseExperience, executionHardware, use, Number(config?.expert['server.parallel'] ?? 1), config?.expert['mem.mmap'] !== false && config?.expert['mem.lock'] !== true);
+    const customGpusKey = customGpus.join(',');
+    const runRolesKey = useMemo(() => JSON.stringify(runRoles), [runRoles]);
+    const gpuIds = useMemo(() => hardware ? (rolesMode ? roleOrder(effectiveRoles, roleCards).map(i => gpuId(hardware.gpus[i])) : effectiveDevice === 'auto' ? hardware.gpus.map(gpuId) : effectiveDevice === 'cpu' ? [] : effectiveDevice === 'custom' ? customGpus : [effectiveDevice]) : [], [hardware, rolesMode, effectiveRoles, roleCards, effectiveDevice, customGpus]);
+    const executionHardware = useMemo(() => {
+        if (!hardware) return null;
+        const idSet = new Set(gpuIds);
+        const activeGpus = hardware.gpus.filter(g => idSet.has(gpuId(g)));
+        return { ...hardware, gpus: activeGpus, accelerator: { ...hardware.accelerator, backend: gpuIds.length ? hardware.accelerator.backend : 'cpu', unified: gpuIds.length ? hardware.accelerator.unified : false, usableVramGb: activeGpus.reduce((n, g) => n + (Number.isFinite(g.vramGb) && g.vramGb > 0 ? g.vramGb : 0), 0) } };
+    }, [hardware, gpuIds]);
+    const cfg = useMemo(() => execution({ ...config?.expert, ...(!expert ? { 'gpu.layers': gpuIds.length ? 'Automatic' : 'CPU only' } : !gpuIds.length ? { 'gpu.layers': 'CPU only' } : {}) }, ctx), [config?.expert, expert, gpuIds.length, ctx]);
+    const rawParallel = Number(config?.expert['server.parallel'] ?? 1);
+    const parallel = Number.isFinite(rawParallel) && rawParallel > 0 ? rawParallel : 1;
+    const baseExperience = useMemo(() => estimate(model, executionHardware, cfg, 'document', library?.mode === 'simulated' && !model?.local), [model, executionHardware, cfg, library?.mode]);
+    const baseMemory = useMemo(() => planMemory(baseExperience, executionHardware, use, parallel, config?.expert['mem.mmap'] !== false && config?.expert['mem.lock'] !== true), [baseExperience, executionHardware, use, parallel, config?.expert]);
     const memory = baseMemory && placementPlan ? { ...baseMemory, total: placementPlan.memory.totalGb, ram: placementPlan.memory.ramGb, gpu: placementPlan.memory.gpuGb, ssd: placementPlan.memory.spillGb } : baseMemory;
     const experience = demoRunExperience(baseExperience, memory, use);
     const contextMax = Math.max(1, Math.floor((Number.isFinite(model?.contextMax) && (model?.contextMax ?? 0) > 0 ? model!.contextMax : 1048576) / 1024));
@@ -210,7 +230,7 @@ function LegacyModelRunScreen({ importFirst = false, initialVariant }: {
                 setIssues(result.issues.filter(i => !i.message.startsWith('Estimated working memory (') && !i.message.includes('is fast memory. Actual fit')));
         }).catch(error => {
             if (active && mountedRef.current)
-                setIssues([{ level: 'error', message: error instanceof Error ? error.message : String(error) }]);
+                setIssues([{ level: 'error', message: errMsg(error) }]);
         }), 180);
         return () => { active = false; clearTimeout(timer); };
     }, [text, model?.id, connected]);
@@ -220,21 +240,22 @@ function LegacyModelRunScreen({ importFirst = false, initialVariant }: {
         if (!config || !model || !hardware || !connected)
             return;
         let active = true;
+        const controller = new AbortController();
         const timer = setTimeout(() => {
             const patch = loadPatch(config);
-            void api.post<NonNullable<typeof placementPlan>>('/api/runtime/plan', { variantId: model.id, gpuIds, config: patch, executionMode }).then(plan => {
-                if (active && mountedRef.current)
+            void api.post<NonNullable<typeof placementPlan>>('/api/runtime/plan', { variantId: model.id, gpuIds, config: patch, executionMode }, controller.signal).then(plan => {
+                if (active && mountedRef.current && !controller.signal.aborted)
                     setPlacementPlan(plan);
             }).catch(error => {
-                if (active && mountedRef.current) {
+                if (active && mountedRef.current && !controller.signal.aborted) {
                     setPlacementPlan(null);
                     if (library?.mode === 'simulated')
-                        setPlacementError(error instanceof Error ? error.message : String(error));
+                        setPlacementError(errMsg(error));
                 }
             });
         }, 180);
-        return () => { active = false; clearTimeout(timer); };
-    }, [text, model?.id, deviceChoice, customGpus.join(','), JSON.stringify(runRoles), runtime?.revision, connected, expert, executionMode]);
+        return () => { active = false; clearTimeout(timer); controller.abort(); };
+    }, [text, model?.id, deviceChoice, customGpusKey, runRolesKey, runtime?.revision, connected, expert, executionMode]);
     function loadPatch(doc: ConfigDocument) {
         const patch = configPatch(doc);
         if (!expert || !gpuIds.length)
@@ -248,7 +269,7 @@ function LegacyModelRunScreen({ importFirst = false, initialVariant }: {
             await selectImageModel(choice);
         }
         catch (error) {
-            if (mountedRef.current) setProfileError(error instanceof Error ? error.message : String(error));
+            if (mountedRef.current) setProfileError(errMsg(error));
         }
     }
     function setContext(k: number) {
@@ -302,7 +323,7 @@ function LegacyModelRunScreen({ importFirst = false, initialVariant }: {
             if (engine && hardware) {
                 const nextConfig = recommendedConfig(engine, hardware);
                 if (next?.local) {
-                    const k = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024].filter(k => k * 1024 <= next.contextMax).at(-1) ?? 1;
+                    const k = LOCAL_CONTEXT_STEPS.filter(k => k * 1024 <= next.contextMax).at(-1) ?? 1;
                     const context = Math.min(32, k);
                     nextConfig.beginner.contextLength = `${context}k`;
                     nextConfig.expert['ctx.length'] = `${context}K`;
@@ -356,7 +377,7 @@ function LegacyModelRunScreen({ importFirst = false, initialVariant }: {
             pushToast('success', 'Settings saved', makeDefault ? 'Selected automatically for this model on this computer.' : 'Ready to restore from Saved settings.');
         }
         catch (error) {
-            if (mountedRef.current) setProfileError(error instanceof Error ? error.message : String(error));
+            if (mountedRef.current) setProfileError(errMsg(error));
         }
         finally {
             if (mountedRef.current) setPending(false);
@@ -383,7 +404,7 @@ function LegacyModelRunScreen({ importFirst = false, initialVariant }: {
         catch (error) {
             if (mountedRef.current) {
                 setStage('idle');
-                setIssues([{ level: 'error', message: error instanceof Error ? error.message : String(error) }]);
+                setIssues([{ level: 'error', message: errMsg(error) }]);
             }
         }
         finally {
@@ -424,7 +445,7 @@ function LegacyModelRunScreen({ importFirst = false, initialVariant }: {
         catch (error) {
             if (mountedRef.current) {
                 setStage('idle');
-                setIssues([{ level: 'error', message: error instanceof Error ? error.message : String(error) }]);
+                setIssues([{ level: 'error', message: errMsg(error) }]);
             }
         }
         finally {
@@ -434,9 +455,9 @@ function LegacyModelRunScreen({ importFirst = false, initialVariant }: {
     if (!engine || !library || !model || !saved)
         return <Screen title={tr("Model")}><p className="small muted">{tr(connected ? 'Loading your models and settings…' : 'Connect the engine to configure a model.')}</p></Screen>;
     const versions = library.variants.filter(v => v.family === model.family || !!v.local);
-    const installed = ['loaded', 'installed', 'loading', 'unloading'].includes(model.state) || !!model.installedAt;
-    const working = ['downloading', 'loading', 'unloading'].includes(model.state);
-    const modelSummary = <><Icon name={model.local ? 'model-file' : modelFamilyIcon(model.family)} size={21}/><span><strong>{tr(model.local ? model.name : model.family)}</strong><small>{tr(model.local ? model.quant : model.name)} · {tr(ctx / 1024)}{tr("K \u00B7 ")}{tr(use === 'full' ? 'Maximum performance' : 'Room for other apps')}{tr(imageChoice !== 'off' ? ` · Image ${imageChoice.toUpperCase()}` : '')}</small></span></>;
+    const installed = INSTALLED_STATES.has(model.state) || !!model.installedAt;
+    const working = WORKING_STATES.has(model.state);
+    const modelSummary = <><Icon name={model.local ? 'model-file' : modelFamilyIcon(model.family)} size={21}/><span><strong>{tr(model.local ? model.name : model.family)}</strong><small>{tr(model.local ? model.quant : model.name)} · {tr(ctxK)}{tr("K \u00B7 ")}{tr(use === 'full' ? 'Maximum performance' : 'Room for other apps')}{tr(imageChoice !== 'off' ? ` · Image ${imageChoice.toUpperCase()}` : '')}</small></span></>;
     return <Screen plainHeader title={tr("Model")} titleDetail={<span className="run-family-switcher"><Select ariaLabel={tr("Model family")} value={model.family} disabled={pending || imagePending} menuWidth={340} menuClassName="model-family-menu" optionIcon={modelFamilyIcon} options={modelFamilies(library).map(family => ({ value: family, label: family }))} onChange={chooseFamily}/></span>} actions={<>{tr(expert ? <><Btn size="sm" disabled={!config || invalid || pending} onClick={() => setTestOpen(true)}><span className="run-header-full">{tr("Benchmark")}</span><span className="run-header-short">{tr("Benchmark")}</span></Btn><Btn size="sm" disabled={!hardware || pending} onClick={() => {
                     if (hardware) {
                         setActiveProfile('recommended');
@@ -461,9 +482,9 @@ function LegacyModelRunScreen({ importFirst = false, initialVariant }: {
             {tr(model.local ? <div className="run-local-model-note"><Icon name="model-file" size={15}/><span>{tr("Local model \u00B7 ")}{tr(model.local.architecture)}{tr(" \u00B7 Compatibility checked on load.")}</span><button className="text-btn" onClick={() => setLocalModelOpen(true)}>{tr("Change file")}</button></div> : null)}
             {IMAGE_GENERATION_VISIBLE ? <RunImageModel library={imageModels} disabled={pending || imagePending || !connected} onChange={() => setStage('idle')}/> : null}
           </section>
-          <section className="run-card run-context"><div className="run-card__head"><span><Icon name="chat" size={19}/><h2>{tr("Conversation context")}</h2></span><strong>{tr(ctx / 1024)}{tr("K ")}<small>{tr("tokens")}</small></strong></div><p>{tr("How much your model can keep in mind.")}</p>
-            <div className="run-context-presets" role="group" aria-label={tr("Context presets")}>{tr([32, 64, 128, 256].map(k => <button key={k} disabled={k > contextMax} aria-pressed={ctx === k * 1024} onClick={() => setContext(k)}><span>{tr(k)}{tr("K")}</span></button>))}</div>
-            <div className="run-context-bottom"><label className="run-context-exact">{tr("Custom ")}<input className="st-input" aria-label={tr("Custom context in K tokens")} type="number" min="1" max={contextMax} step="1" value={Number.isFinite(ctx) ? ctx / 1024 : ''} {...ime.events} onKeyDown={e => {
+          <section className="run-card run-context"><div className="run-card__head"><span><Icon name="chat" size={19}/><h2>{tr("Conversation context")}</h2></span><strong>{tr(ctxK)}{tr("K ")}<small>{tr("tokens")}</small></strong></div><p>{tr("How much your model can keep in mind.")}</p>
+            <div className="run-context-presets" role="group" aria-label={tr("Context presets")}>{tr(CONTEXT_PRESETS.map(k => <button key={k} disabled={k > contextMax} aria-pressed={ctx === k * 1024} onClick={() => setContext(k)}><span>{tr(k)}{tr("K")}</span></button>))}</div>
+            <div className="run-context-bottom"><label className="run-context-exact">{tr("Custom ")}<input className="st-input" aria-label={tr("Custom context in K tokens")} type="number" min="1" max={contextMax} step="1" value={Number.isFinite(ctx) ? ctxK : ''} {...ime.events} onKeyDown={e => {
             if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key === 'Process' || ime.owns(e)) {
                 if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); }
                 return;
@@ -476,7 +497,7 @@ function LegacyModelRunScreen({ importFirst = false, initialVariant }: {
             {tr(unsupportedContext ? <p className="inline-error xs">{tr("This model supports up to ")}{tr(contextMax)}{tr("K. Choose a supported context to run it.")}</p> : null)}
           </section>
           <section className="run-card run-resources"><div className="run-card__head"><span><Icon name="computer" size={19}/><h2>{tr("Computer use")}</h2></span></div>
-            <div className="run-resource-options">{tr([{ id: 'shared' as const, icon: 'computer' as const, title: 'Leave room for other apps', hint: 'Work alongside your model' }, { id: 'full' as const, icon: 'bolt' as const, title: 'Maximum performance', hint: 'Give your model more resources' }].map(option => <button key={option.id} aria-pressed={use === option.id} disabled={!hardware} onClick={() => chooseComputerUse(option.id)}><span><Icon name={option.icon} size={20}/><i>{tr(use === option.id ? <Icon name="check" size={12}/> : null)}</i></span><strong>{tr(option.title)}</strong><small>{tr(option.hint)}</small></button>))}</div>
+            <div className="run-resource-options">{tr(COMPUTER_USE_OPTIONS.map(option => <button key={option.id} aria-pressed={use === option.id} disabled={!hardware} onClick={() => chooseComputerUse(option.id)}><span><Icon name={option.icon} size={20}/><i>{tr(use === option.id ? <Icon name="check" size={12}/> : null)}</i></span><strong>{tr(option.title)}</strong><small>{tr(option.hint)}</small></button>))}</div>
             <p className="run-resources__hint"><Icon name="cpu" size={14}/>{tr(cfg.threads)}{tr(" CPU threads")}{tr(memory && Number.isFinite(memory.reserve) ? ` · ${fmtFixed(memory.reserve, 0)} GB RAM headroom in the estimate` : '')}</p>
           </section>
           </div>
@@ -518,7 +539,7 @@ function LegacyModelRunScreen({ importFirst = false, initialVariant }: {
     </FloatingMenu> : null)}
     <Dialog open={libraryOpen} className="run-library-dialog" title={tr("Manage models")} onClose={() => setLibraryOpen(false)}><ModelsScreen embedded familyOverride={model.family} selectedVariant={model.id} contextOverride={ctx} onChoose={id => { chooseModel(id); setLibraryOpen(false); }}/></Dialog>
     <LocalModelImport open={localModelOpen} directory={library.disk.modelsDir} onClose={() => setLocalModelOpen(false)} onChoose={id => chooseModel(id)}/>
-    <Dialog open={profileOpen} compact title={tr(updateExisting ? 'Update saved settings' : 'Save settings')} onClose={() => !pending && setProfileOpen(false)} actions={<><Btn disabled={pending} onClick={() => setProfileOpen(false)}>{tr("Cancel")}</Btn><Btn variant="primary" disabled={!profileName.trim() || pending || imagePending || invalid} onClick={() => void storeProfile()}>{tr(pending ? 'Saving…' : updateExisting ? 'Update settings' : 'Save settings')}</Btn></>}><div className="run-save-profile"><label className="input-field"><span>{tr("Name")}</span><input className="st-input" aria-label={tr("Settings name")} maxLength={64} value={profileName} onChange={e => setProfileName(e.target.value)} {...ime.events} onKeyDown={e => { if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key === 'Process' || ime.owns(e)) { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); } return; } if (e.key === 'Enter' && profileName.trim() && !pending && !imagePending && !invalid) { e.preventDefault(); void storeProfile(); } }}/></label><p className="small muted">{tr(model.name)} · {tr(ctx / 1024)}{tr("K \u00B7 ")}{tr(use === 'full' ? 'Maximum performance' : 'Room for other apps')}</p><label className="run-default-choice"><input type="checkbox" checked={makeDefault} onChange={e => setMakeDefault(e.target.checked)}/><span>{tr("Use by default for this model")}<small>{tr("On this computer. Restore it whenever you open Models.")}</small></span></label>{tr(profileError ? <ErrorNotice message={profileError}/> : null)}</div></Dialog>
+    <Dialog open={profileOpen} compact title={tr(updateExisting ? 'Update saved settings' : 'Save settings')} onClose={() => !pending && setProfileOpen(false)} actions={<><Btn disabled={pending} onClick={() => setProfileOpen(false)}>{tr("Cancel")}</Btn><Btn variant="primary" disabled={!profileName.trim() || pending || imagePending || invalid} onClick={() => void storeProfile()}>{tr(pending ? 'Saving…' : updateExisting ? 'Update settings' : 'Save settings')}</Btn></>}><div className="run-save-profile"><label className="input-field"><span>{tr("Name")}</span><input className="st-input" aria-label={tr("Settings name")} maxLength={64} value={profileName} onChange={e => setProfileName(e.target.value)} {...ime.events} onKeyDown={e => { if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key === 'Process' || ime.owns(e)) { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); } return; } if (e.key === 'Enter' && profileName.trim() && !pending && !imagePending && !invalid) { e.preventDefault(); void storeProfile(); } }}/></label><p className="small muted">{tr(model.name)} · {tr(ctxK)}{tr("K \u00B7 ")}{tr(use === 'full' ? 'Maximum performance' : 'Room for other apps')}</p><label className="run-default-choice"><input type="checkbox" checked={makeDefault} onChange={e => setMakeDefault(e.target.checked)}/><span>{tr("Use by default for this model")}<small>{tr("On this computer. Restore it whenever you open Models.")}</small></span></label>{tr(profileError ? <ErrorNotice message={profileError}/> : null)}</div></Dialog>
     <DemoTest open={testOpen} onClose={() => setTestOpen(false)} experience={experience}/>
     <Dialog open={discardOpen} compact title={tr("Restore saved settings?")} onClose={() => setDiscardOpen(false)} actions={<><Btn onClick={() => setDiscardOpen(false)}>{tr("Keep editing")}</Btn><Btn onClick={() => { setConfigDraft(null); void chooseImage(imageModels?.applied ?? 'off'); setActiveProfile('current'); setIssues([]); setDiscardOpen(false); }}>{tr("Restore settings")}</Btn></>}><p>{tr("Replace this draft with the settings last saved to the engine.")}</p></Dialog>
   </Screen>;

@@ -24,6 +24,7 @@ mix_gather_rows_kernel(
     const int d4 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (d4 >= dim4) return;
     const int row_in = idx[row_out];
+    if (row_in < 0) return;
     reinterpret_cast<float4*>(dst + static_cast<size_t>(row_out) * (dim4 << 2))[d4] =
         reinterpret_cast<const float4*>(src + static_cast<size_t>(row_in) * (dim4 << 2))[d4];
 }
@@ -98,9 +99,10 @@ mix_mad1_dequant_to_f16_kernel(
     const int blk_k = static_cast<int>(blockIdx.y);
     const int lane = threadIdx.x;
 
-    const int run_base = (chunk_base / kRunRows) * kRunRows;
-    const int chunk_in_run = chunk_base - run_base;
-    const int nkb = K / kBlockK;
+    static_assert((kRunRows & (kRunRows - 1)) == 0 && kBlockK == 128, "kRunRows/kBlockK power-of-2");
+    const int run_base = chunk_base & ~(kRunRows - 1);
+    const int chunk_in_run = chunk_base & (kRunRows - 1);
+    const int nkb = K >> 7;
     const size_t row_bytes = (static_cast<size_t>(K) * B + 7u) / 8u;
     constexpr size_t kBlkBytes = (kBlockK * B) / 8;
     constexpr uint32_t kCodeMask = (1u << B) - 1u;
@@ -145,12 +147,14 @@ mix_mad1_dequant_to_f16_kernel(
 
 __global__ void __launch_bounds__(256, 4)
 mix_f32_to_f16_kernel(const float* __restrict__ in, uint16_t* __restrict__ out, int n) {
-    const int idx = (static_cast<int>(blockIdx.x) * blockDim.x + static_cast<int>(threadIdx.x)) * 16;
-    if (idx >= n) return;
+    if (n <= 0) return;
+    const size_t n_u = static_cast<size_t>(n);
+    const size_t idx = (static_cast<size_t>(blockIdx.x) * blockDim.x + static_cast<size_t>(threadIdx.x)) * 16u;
+    if (idx >= n_u) return;
     const bool aligned16 =
         ((reinterpret_cast<uintptr_t>(in) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u);
-    if (aligned16 && idx + 15 < n) {
+    if (aligned16 && idx + 15u < n_u) {
         const float4* in4 = reinterpret_cast<const float4*>(in + idx);
         uint4* out4 = reinterpret_cast<uint4*>(out + idx);
         const float4 v0 = in4[0];
@@ -165,8 +169,8 @@ mix_f32_to_f16_kernel(const float* __restrict__ in, uint16_t* __restrict__ out, 
             f32x2_to_f16x2(v3.x, v3.y), f32x2_to_f16x2(v3.z, v3.w));
         return;
     }
-    const int end = (idx + 16 < n) ? (idx + 16) : n;
-    for (int j = idx; j < end; ++j) {
+    const size_t end = (idx + 16u < n_u) ? (idx + 16u) : n_u;
+    for (size_t j = idx; j < end; ++j) {
         const __half h = __float2half_rn(in[j]);
         uint16_t u;
         __builtin_memcpy(&u, &h, sizeof(uint16_t));
@@ -353,45 +357,11 @@ mix_f16_wmma_gemm_128x128_kernel(
 
         mix_lds_barrier();
 
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
-#pragma unroll
-        for (int kk = 0; kk < BK; kk += 16) {
-            const mix_h16 a0 = mix_wmma_ld16(&sX[wm * 32 + sub][kk]);
-            const mix_h16 a1 = mix_wmma_ld16(&sX[wm * 32 + 16 + sub][kk]);
-            const mix_h16 b0 = mix_wmma_ld16(&sW[wn * 64 + sub][kk]);
-            const mix_h16 b1 = mix_wmma_ld16(&sW[wn * 64 + 16 + sub][kk]);
-            const mix_h16 b2 = mix_wmma_ld16(&sW[wn * 64 + 32 + sub][kk]);
-            const mix_h16 b3 = mix_wmma_ld16(&sW[wn * 64 + 48 + sub][kk]);
-
-            acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[0][0]);
-            acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b1, acc[0][1]);
-            acc[0][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b2, acc[0][2]);
-            acc[0][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b3, acc[0][3]);
-            acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, acc[1][0]);
-            acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[1][1]);
-            acc[1][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b2, acc[1][2]);
-            acc[1][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b3, acc[1][3]);
-        }
-#endif
+        mix_wmma_accum_2x4<STRIDE, BK>(sX, sW, acc, wm, wn, sub);
         if (k0 + BK < K) mix_lds_barrier();
     }
 
-#pragma unroll
-    for (int mi = 0; mi < 2; ++mi) {
-#pragma unroll
-        for (int ni = 0; ni < 4; ++ni) {
-            const int col = n0 + wn * 64 + ni * 16 + sub;
-            if (col < N) {
-#pragma unroll
-                for (int v = 0; v < 8; ++v) {
-                    const int row = m0 + wm * 32 + mi * 16 + 2 * v + half;
-                    if (row < M) {
-                        Y[static_cast<size_t>(row) * N + col] = acc[mi][ni][v];
-                    }
-                }
-            }
-        }
-    }
+    mix_wmma_store_2x4(Y, acc, M, N, m0, n0, wm, wn, sub, half);
 }
 
 // Software-pipelined 128x128x32 RDNA 3 WMMA FP16 GEMM (Wave 9B, STRATA_MIX_PF_WMMA_V2=1):
@@ -793,6 +763,57 @@ static inline bool env_mix_pf_wmma_v3() {
     return !(v && v[0] == '0' && v[1] == '\0');
 }
 
+__device__ __forceinline__ void mix_wmma_swizzle_2d(int& pid_m, int& pid_n) {
+    const int num_pid_n = static_cast<int>(gridDim.x);
+    const int num_pid_m = static_cast<int>(gridDim.y);
+    const int pid = static_cast<int>(blockIdx.y) * num_pid_n + static_cast<int>(blockIdx.x);
+    constexpr int kGroupM = 8;
+    const int num_pid_in_group = kGroupM * num_pid_n;
+    const int group_id = pid / num_pid_in_group;
+    const int first_pid_m = group_id * kGroupM;
+    const int group_size_m = min(num_pid_m - first_pid_m, kGroupM);
+    const int rem = pid % num_pid_in_group;
+    pid_m = first_pid_m + (rem % group_size_m);
+    pid_n = rem / group_size_m;
+}
+
+template <int STRIDE, int BK>
+__device__ __forceinline__ void mix_wmma_accum_2x4(
+    const uint16_t (&sX)[128][STRIDE],
+    const uint16_t (&sW)[128][STRIDE],
+    mix_f8 (&acc)[2][4],
+    int wm, int wn, int sub) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+#pragma unroll
+    for (int kk = 0; kk < BK; kk += 16) {
+        const mix_h16 a0 = mix_wmma_ld16(&sX[wm * 32 + sub][kk]);
+        const mix_h16 a1 = mix_wmma_ld16(&sX[wm * 32 + 16 + sub][kk]);
+        const mix_h16 b0 = mix_wmma_ld16(&sW[wn * 64 + sub][kk]);
+        const mix_h16 b1 = mix_wmma_ld16(&sW[wn * 64 + 16 + sub][kk]);
+        const mix_h16 b2 = mix_wmma_ld16(&sW[wn * 64 + 32 + sub][kk]);
+        const mix_h16 b3 = mix_wmma_ld16(&sW[wn * 64 + 48 + sub][kk]);
+
+        acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[0][0]);
+        acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b1, acc[0][1]);
+        acc[0][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b2, acc[0][2]);
+        acc[0][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b3, acc[0][3]);
+        acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, acc[1][0]);
+        acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[1][1]);
+        acc[1][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b2, acc[1][2]);
+        acc[1][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b3, acc[1][3]);
+    }
+#else
+    (void)sX; (void)sW; (void)acc; (void)wm; (void)wn; (void)sub;
+#endif
+}
+
+__device__ __forceinline__ void mix_wmma_store_2x4(
+    float* __restrict__ Y,
+    const mix_f8 (&acc)[2][4],
+    int M, int N, int m0, int n0, int wm, int wn, int sub, int half) {
+    mix_wmma_store_2x4(Y, acc, M, N, m0, n0, wm, wn, sub, half);
+}
+
 // Wave 12: Double-buffered LDS 128x128 WMMA GEMM (STRATA_MIX_PF_WMMA_V3, default ON, =0 opt-out).
 // Cuts __syncthreads() in half (1 barrier per BK=32 tile instead of 2) using 40 KiB ping-pong LDS.
 __global__ void __launch_bounds__(256, 1)
@@ -809,16 +830,8 @@ mix_f16_wmma_gemm_128x128_v3_kernel(
     __shared__ __align__(16) uint16_t sW[2][BN][STRIDE];
     static_assert(sizeof(sX) + sizeof(sW) <= 65536u, "WMMA v3 ping-pong LDS exceeds gfx1101 64 KiB/CU");
 
-    const int num_pid_n = static_cast<int>(gridDim.x);
-    const int num_pid_m = static_cast<int>(gridDim.y);
-    const int pid = static_cast<int>(blockIdx.y) * num_pid_n + static_cast<int>(blockIdx.x);
-    constexpr int kGroupM = 8;
-    const int num_pid_in_group = kGroupM * num_pid_n;
-    const int group_id = pid / num_pid_in_group;
-    const int first_pid_m = group_id * kGroupM;
-    const int group_size_m = min(num_pid_m - first_pid_m, kGroupM);
-    const int pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m);
-    const int pid_n = (pid % num_pid_in_group) / group_size_m;
+    int pid_m, pid_n;
+    mix_wmma_swizzle_2d(pid_m, pid_n);
 
     const int m0 = pid_m * BM;
     const int n0 = pid_n * BN;
@@ -874,26 +887,7 @@ mix_f16_wmma_gemm_128x128_v3_kernel(
             if (vn1) nw1 = mix_wmma_load_u4_checked(W, gn1, K, kn + ld_col);
         }
 
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
-#pragma unroll
-        for (int kk = 0; kk < BK; kk += 16) {
-            const mix_h16 a0 = mix_wmma_ld16(&sX[buf][wm * 32 + sub][kk]);
-            const mix_h16 a1 = mix_wmma_ld16(&sX[buf][wm * 32 + 16 + sub][kk]);
-            const mix_h16 b0 = mix_wmma_ld16(&sW[buf][wn * 64 + sub][kk]);
-            const mix_h16 b1 = mix_wmma_ld16(&sW[buf][wn * 64 + 16 + sub][kk]);
-            const mix_h16 b2 = mix_wmma_ld16(&sW[buf][wn * 64 + 32 + sub][kk]);
-            const mix_h16 b3 = mix_wmma_ld16(&sW[buf][wn * 64 + 48 + sub][kk]);
-
-            acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[0][0]);
-            acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b1, acc[0][1]);
-            acc[0][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b2, acc[0][2]);
-            acc[0][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b3, acc[0][3]);
-            acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, acc[1][0]);
-            acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[1][1]);
-            acc[1][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b2, acc[1][2]);
-            acc[1][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b3, acc[1][3]);
-        }
-#endif
+        mix_wmma_accum_2x4<STRIDE, BK>(sX[buf], sW[buf], acc, wm, wn, sub);
         if (kn < K) {
             *reinterpret_cast<uint4*>(&sX[nbuf][ld_row0][ld_col]) = nx0;
             *reinterpret_cast<uint4*>(&sX[nbuf][ld_row1][ld_col]) = nx1;
@@ -937,16 +931,8 @@ mix_f16_wmma_gemm_128x128_v2_kernel(
     static_assert(sizeof(sX) + sizeof(sW) <= 65536u, "WMMA tile LDS exceeds gfx1101 64 KiB/CU");
 
     // L2-aware 2D tile swizzle (GROUP_M = 8): keeps W's 128xK strip hot in gfx1101's 4 MiB L2 across 8 M-tiles
-    const int num_pid_n = static_cast<int>(gridDim.x);
-    const int num_pid_m = static_cast<int>(gridDim.y);
-    const int pid = static_cast<int>(blockIdx.y) * num_pid_n + static_cast<int>(blockIdx.x);
-    constexpr int kGroupM = 8;
-    const int num_pid_in_group = kGroupM * num_pid_n;
-    const int group_id = pid / num_pid_in_group;
-    const int first_pid_m = group_id * kGroupM;
-    const int group_size_m = min(num_pid_m - first_pid_m, kGroupM);
-    const int pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m);
-    const int pid_n = (pid % num_pid_in_group) / group_size_m;
+    int pid_m, pid_n;
+    mix_wmma_swizzle_2d(pid_m, pid_n);
 
     const int m0 = pid_m * BM;
     const int n0 = pid_n * BN;
@@ -1141,6 +1127,19 @@ mix_f16_wmma_gemm_64x32_v2_kernel(
     }
 }
 
+__device__ __forceinline__ float mix_block256_sum_dpp(float v, float (&sh)[8], int warp, int lane) {
+    v = wave32_sum_dpp(v);
+    if (lane == 0) sh[warp] = v;
+    mix_lds_barrier();
+    if (warp == 0) {
+        float ws = (lane < 8) ? sh[lane] : 0.0f;
+        ws = wave32_sum_dpp(ws);
+        if (lane == 0) sh[0] = ws;
+    }
+    mix_lds_barrier();
+    return sh[0];
+}
+
 __global__ void __launch_bounds__(256, 4)
 mix_hc_norm_f32_f16_kernel(
     const float* __restrict__ h,
@@ -1179,16 +1178,8 @@ mix_hc_norm_f32_f16_kernel(
         ss = fmaf(v1.y, v1.y, ss);
         ss = fmaf(v1.z, v1.z, ss);
         ss = fmaf(v1.w, v1.w, ss);
-        ss = wave32_sum_dpp(ss);
-        if (lane == 0) sh[warp] = ss;
-        mix_lds_barrier();
-        if (warp == 0) {
-            float ws = (lane < 8) ? sh[lane] : 0.0f;
-            ws = wave32_sum_dpp(ws);
-            if (lane == 0) sh[0] = ws;
-        }
-        mix_lds_barrier();
-        const float r = rsqrtf(fmaf(sh[0], 1.0f / 2048.0f, eps));
+        const float sum_sq = mix_block256_sum_dpp(ss, sh, warp, lane);
+        const float r = rsqrtf(fmaf(sum_sq, 1.0f / 2048.0f, eps));
         const float4 w0 = w4[tid];
         const float4 w1 = w4[tid + 256];
         const float4 o0 = make_float4(v0.x * r * (1.0f + w0.x), v0.y * r * (1.0f + w0.y),
@@ -1216,16 +1207,8 @@ mix_hc_norm_f32_f16_kernel(
         const float v = hp[i];
         ss = fmaf(v, v, ss);
     }
-    ss = wave32_sum_dpp(ss);
-    if (lane == 0) sh[warp] = ss;
-    mix_lds_barrier();
-    if (warp == 0) {
-        float ws = (lane < 8) ? sh[lane] : 0.0f;
-        ws = wave32_sum_dpp(ws);
-        if (lane == 0) sh[0] = ws;
-    }
-    mix_lds_barrier();
-    const float r = rsqrtf(sh[0] / static_cast<float>(D) + eps);
+    const float sum_sq = mix_block256_sum_dpp(ss, sh, warp, lane);
+    const float r = rsqrtf(sum_sq / static_cast<float>(D) + eps);
     for (int i = tid; i < d4; i += 256) {
         const float4 v = h4[i];
         const float4 wv = w4[i];

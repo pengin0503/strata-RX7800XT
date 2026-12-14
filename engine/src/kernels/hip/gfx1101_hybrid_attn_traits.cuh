@@ -146,8 +146,7 @@ using h2_v  = _Float16 __attribute__((ext_vector_type(2)));
 using f8_v  = float __attribute__((ext_vector_type(8)));
 using f4_v  = float __attribute__((ext_vector_type(4)));
 
-STRATA_HYB_D float pos_inf_f32() noexcept {
-    const uint32_t bits = 0x7f800000u;
+STRATA_HYB_D float bitcast_u32_f32(uint32_t bits) noexcept {
     float f = 0.0f;
 #if defined(__HIP_DEVICE_COMPILE__)
     __builtin_memcpy(&f, &bits, sizeof(float));
@@ -157,16 +156,18 @@ STRATA_HYB_D float pos_inf_f32() noexcept {
     return f;
 }
 
-STRATA_HYB_D float neg_inf_f32() noexcept {
-    const uint32_t bits = 0xff800000u;
-    float f = 0.0f;
+STRATA_HYB_D uint32_t bitcast_f32_u32(float f) noexcept {
+    uint32_t bits = 0;
 #if defined(__HIP_DEVICE_COMPILE__)
-    __builtin_memcpy(&f, &bits, sizeof(float));
+    __builtin_memcpy(&bits, &f, sizeof(float));
 #else
-    std::memcpy(&f, &bits, sizeof(float));
+    std::memcpy(&bits, &f, sizeof(float));
 #endif
-    return f;
+    return bits;
 }
+
+STRATA_HYB_D float pos_inf_f32() noexcept { return bitcast_u32_f32(0x7f800000u); }
+STRATA_HYB_D float neg_inf_f32() noexcept { return bitcast_u32_f32(0xff800000u); }
 
 // ---- LDS-only synchronization (keeps global VMEM prefetches in flight on gfx11) ----
 
@@ -391,24 +392,13 @@ STRATA_HYB_D float wave_inclusive_prefix_sum_f32(float v, int lane) noexcept {
 }
 
 STRATA_HYB_D bool is_finite_f32(float x) noexcept {
-    uint32_t bits = 0;
-#if defined(__HIP_DEVICE_COMPILE__)
-    __builtin_memcpy(&bits, &x, sizeof(float));
-#else
-    std::memcpy(&bits, &x, sizeof(float));
-#endif
-    return (bits & 0x7f800000u) != 0x7f800000u;
+    return (bitcast_f32_u32(x) & 0x7f800000u) != 0x7f800000u;
 }
 
 STRATA_HYB_D uint32_t order_key_f32(float s) noexcept {
     const float v = s + 0.0f;
     if (!(v == v)) return 0u;
-    uint32_t b = 0;
-#if defined(__HIP_DEVICE_COMPILE__)
-    __builtin_memcpy(&b, &v, sizeof(float));
-#else
-    std::memcpy(&b, &v, sizeof(float));
-#endif
+    const uint32_t b = bitcast_f32_u32(v);
     return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
 }
 

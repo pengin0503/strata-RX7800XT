@@ -109,7 +109,7 @@ impl Guard {
 /// `failed` is the address the window was showing; it is used only when it is on `origin`.
 pub fn recovery_url(origin: &str, attempt: usize, failed: Option<&str>) -> String {
     let origin = origin.trim_end_matches('/');
-    let base = format!("{origin}/?recovery={}", attempt.clamp(1, 9));
+    let mut base = format!("{origin}/?recovery={}", attempt.clamp(1, 9));
     if attempt > 1 {
         return base;
     }
@@ -119,15 +119,17 @@ pub fn recovery_url(origin: &str, attempt: usize, failed: Option<&str>) -> Strin
         Some(rest) if rest.is_empty() || rest.starts_with(['/', '?', '#']) => rest,
         _ => return base,
     };
-    match rest.find('#') {
-        Some(at) => {
-            let hash = &rest[at..];
-            // only what a page address holds: no spaces, quotes, angle brackets or control characters
-            let safe = hash.len() < 2048 && hash.starts_with("#/") && hash.chars().all(|c| c.is_ascii_graphic() && !matches!(c, '"' | '<' | '>' | '\\' | '`' | '{' | '}' | '|' | '^'));
-            if safe { format!("{base}{hash}") } else { base }
+    if let Some(at) = rest.find('#') {
+        let hash = &rest[at..];
+        // only what a page address holds: no spaces, quotes, angle brackets or control characters
+        let safe = hash.len() < 2048
+            && hash.starts_with("#/")
+            && hash.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'<' | b'>' | b'\\' | b'`' | b'{' | b'}' | b'|' | b'^'));
+        if safe {
+            base.push_str(hash);
         }
-        None => base,
     }
+    base
 }
 
 /// What the shell does about one failure report.

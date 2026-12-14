@@ -33,7 +33,6 @@ OFFICE_TYPES: dict[str, str] = {
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "Excel (.xlsx)",
 }
 
-FILE_MAX = 64 << 20
 MAX_OFFICE_ENTRIES = 10000
 MAX_OFFICE_PARTS = 1000
 MAX_PART_BYTES = 64 << 20
@@ -65,12 +64,22 @@ _S = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 _PR = "{http://schemas.openxmlformats.org/package/2006/relationships}"
 
+_W_BODY, _W_P, _W_TBL, _W_TR, _W_TC = f"{_W}body", f"{_W}p", f"{_W}tbl", f"{_W}tr", f"{_W}tc"
+_W_T, _W_TAB, _W_BR_CR = f"{_W}t", f"{_W}tab", (f"{_W}br", f"{_W}cr")
+_A_P, _A_T = f"{_A}p", f"{_A}t"
+_S_ROW, _S_C, _S_V, _S_T, _S_SI = f"{_S}row", f"{_S}c", f"{_S}v", f"{_S}t", f"{_S}si"
+_R_ID, _PR_REL = f"{_R}id", f"{_PR}Relationship"
+
+_RE_MULTI_NL = re.compile(r"\n{3,}")
+_RE_PAGE_PIECE = re.compile(r"\s*(\d+)\s*(?:-\s*(\d+)\s*)?")
+_RE_XML_ENTITY = re.compile(rb"<!entity\b", re.IGNORECASE)
+
 
 def clean_text(text: str) -> str:
     """Normalize line endings, strip NULs, trailing whitespace, and excessive blank lines."""
     text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\0", "")
     text = "\n".join(line.rstrip() for line in text.split("\n"))
-    return re.sub(r"\n{3,}", "\n\n", text).strip()
+    return _RE_MULTI_NL.sub("\n\n", text).strip()
 
 
 # ------------------------------------------------------------------------------------------------ PDF helpers
@@ -85,7 +94,7 @@ def parse_page_spec(want: Any, total: int, label: str) -> tuple[list[int], str |
         raise ValueError(usage)
     chosen: set[int] = set()
     for piece in want.split(","):
-        m = re.fullmatch(r"\s*(\d+)\s*(?:-\s*(\d+)\s*)?", piece)
+        m = _RE_PAGE_PIECE.fullmatch(piece)
         if not m:
             raise ValueError(usage)
         first = int(m.group(1))
@@ -206,6 +215,8 @@ def _pdf_poppler(
     ``pdftoppm`` to prevent runaway rasterization.
     """
     side = page_side if page_side is not None else PDF_PAGE_SIDE
+    if isinstance(side, bool) or not isinstance(side, int) or side < 1:
+        raise ValueError(f"{label}: page_side must be a positive integer, not {side!r}")
     with tempfile.TemporaryDirectory() as d:
         src = Path(d) / "in.pdf"
         src.write_bytes(data)
@@ -254,11 +265,13 @@ def _pdf_poppler(
                         str(stem),
                     ],
                     capture_output=True,
-                    timeout=PDF_TOOL_S,
+                            timeout=PDF_TOOL_S,
                 )
                 drawn = sorted(Path(d).glob(f"p_{pno}-*.png"))
                 if rr.returncode == 0 and drawn:
                     picture = "data:image/png;base64," + base64.b64encode(drawn[0].read_bytes()).decode("ascii")
+                for p_png in drawn:
+                    p_png.unlink(missing_ok=True)
             rows.append((k + 1, body, picture))
     return total, read_range, rows
 
@@ -304,13 +317,15 @@ def _xml(z: zipfile.ZipFile, path: str, state: list[int]) -> ElementTree.Element
     if len(raw) > remaining:
         raise ValueError(f"an Office file is larger than {MAX_OFFICE_BYTES >> 20} MiB unpacked")
     state[0] += len(raw)
-    if b"<!entity" in raw.lower():
+    if _RE_XML_ENTITY.search(raw):
         raise ValueError("an Office XML part contains forbidden DTD entity declarations")
     return ElementTree.fromstring(raw)
 
 
 def _resolve_ooxml_target(base: str, target: str) -> str:
     """Resolve an OOXML relationship target against ``base`` safely within the archive."""
+    if "\0" in target:
+        return ""
     target = target.replace("\\", "/")
     raw = target.lstrip("/") if target.startswith("/") else base + target
     norm = posixpath.normpath(raw).lstrip("/")
@@ -333,7 +348,7 @@ def _targets(
     )
     out: list[tuple[str, str]] = []
     for node in container:
-        target = links.get(node.get(f"{_R}id"), "")
+        target = links.get(node.get(_R_ID), "")
         if target:
             resolved = _resolve_ooxml_target(base, target)
             if resolved:
@@ -353,42 +368,46 @@ def _docx(root: ElementTree.Element) -> str:
     def para(p: ElementTree.Element) -> str:
         out: list[str] = []
         for node in p.iter():
-            if node.tag == f"{_W}t":
+            tag = node.tag
+            if tag == _W_T:
                 out.append(node.text or "")
-            elif node.tag == f"{_W}tab":
+            elif tag == _W_TAB:
                 out.append("\t")
-            elif node.tag in (f"{_W}br", f"{_W}cr"):
+            elif tag in _W_BR_CR:
                 out.append("\n")
         return "".join(out)
 
-    body = root.find(f"{_W}body")
+    body = root.find(_W_BODY)
     lines: list[str] = []
     for block in (body if body is not None else ()):
-        if block.tag == f"{_W}p":
+        if block.tag == _W_P:
             lines.append(para(block))
-        elif block.tag == f"{_W}tbl":
-            for row in block.iter(f"{_W}tr"):
+        elif block.tag == _W_TBL:
+            for row in block.iter(_W_TR):
                 lines.append(" | ".join(
-                    " ".join(para(p) for p in cell.iter(f"{_W}p")).strip()
-                    for cell in row.iter(f"{_W}tc")
+                    " ".join(para(p) for p in cell.iter(_W_P)).strip()
+                    for cell in row.iter(_W_TC)
                 ))
     return clean_text("\n".join(lines))
 
 
 def _sheet(root: ElementTree.Element, shared: list[str]) -> str:
+    n_shared = len(shared)
     rows: list[str] = []
-    for row in root.iter(f"{_S}row"):
+    for row in root.iter(_S_ROW):
         cells: list[str] = []
-        for c in row.iter(f"{_S}c"):
-            kind, v = c.get("t"), c.find(f"{_S}v")
-            if kind == "s" and v is not None and (v.text or "").isdigit() and int(v.text or "0") < len(shared):
-                cells.append(shared[int(v.text or "0")])
+        for c in row.iter(_S_C):
+            kind, v = c.get("t"), c.find(_S_V)
+            v_text = (v.text or "") if v is not None else ""
+            if kind == "s" and v_text.isdigit():
+                idx = int(v_text)
+                cells.append(shared[idx] if idx < n_shared else v_text)
             elif kind == "inlineStr":
-                cells.append(_text_of_node(c, f"{_S}t"))
+                cells.append(_text_of_node(c, _S_T))
             elif kind == "b" and v is not None:
-                cells.append("TRUE" if v.text == "1" else "FALSE")
+                cells.append("TRUE" if v_text == "1" else "FALSE")
             else:
-                cells.append((v.text or "") if v is not None else "")
+                cells.append(v_text)
         if any(cells):
             rows.append(" | ".join(cells))
     return "\n".join(rows)
@@ -408,19 +427,19 @@ def read_office(data: bytes, label: str, kind: str) -> tuple[str, str]:
             if kind == "pptx":
                 slides = _targets(
                     z, state, "ppt/presentation.xml", "ppt/_rels/presentation.xml.rels",
-                    "ppt/", f"{_PR}Relationship", "sldIdLst",
+                    "ppt/", _PR_REL, "sldIdLst",
                 )
                 body = "\n\n".join(
-                    f"[slide {k}]\n" + _paragraphs(_xml(z, path, state), f"{_A}p", f"{_A}t")
+                    f"[slide {k}]\n" + _paragraphs(_xml(z, path, state), _A_P, _A_T)
                     for k, (_, path) in enumerate(slides, 1)
                 )
                 return body, f"{len(slides)} slides"
             sheets = _targets(
                 z, state, "xl/workbook.xml", "xl/_rels/workbook.xml.rels",
-                "xl/", f"{_PR}Relationship", "sheets",
+                "xl/", _PR_REL, "sheets",
             )
             shared = (
-                [_text_of_node(si, f"{_S}t") for si in _xml(z, "xl/sharedStrings.xml", state).iter(f"{_S}si")]
+                [_text_of_node(si, _S_T) for si in _xml(z, "xl/sharedStrings.xml", state).iter(_S_SI)]
                 if "xl/sharedStrings.xml" in names else []
             )
             body = "\n\n".join(

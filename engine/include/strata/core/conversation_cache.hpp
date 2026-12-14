@@ -319,7 +319,7 @@ inline bool parse_conversation_cache_swap_block_mib(std::string_view text, int& 
 
 // The parser bounds this value; zero leaves the original switch/retain path alone.
 inline constexpr size_t conversation_cache_swap_block_bytes(int mib) {
-    return (size_t) mib << 20;
+    return mib > 0 ? (static_cast<size_t>(mib) << 20) : 0;
 }
 
 class ConversationCache {
@@ -370,7 +370,7 @@ public:
         reuse_ = {};
         ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids)};
         for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}});
-        if (enabled() && candidate.bytes() <= budget_ - bytes_) reuse_ = std::move(candidate);
+        if (enabled() && bytes_ <= budget_ && candidate.bytes() <= budget_ - bytes_) reuse_ = std::move(candidate);
     }
     void limit_reuse(int64_t first_dirty) {
         reuse_.unchanged_tokens = std::min(reuse_.unchanged_tokens, first_dirty);
@@ -485,23 +485,17 @@ public:
     // with take() but still alive during the exchange; count it against RAM too.
     bool make_room(size_t incoming, size_t held = 0) {
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
-        auto stays = [&](size_t i) { return entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_); };
-        if (guarded_ != 0 && index_of(guarded_) != SIZE_MAX) {
-            // with everything else gone, would it fit beside the entries that stay (the guarded donor and any pinned
-            // shared prefix)?  If not, evict nothing
-            size_t kept = 0, kept_bytes = 0;
-            for (size_t i = 0; i < entries_.size(); ++i)
-                if (stays(i)) { ++kept; kept_bytes += entries_[i].bytes(); }
-            if (kept >= slots_ || kept_bytes > budget_ - held - incoming) { guard_blocked_ = true; return false; }
+        // #5697: decide before anything goes (single pass checks both guarded donor and pinned prefixes).
+        size_t kept = 0, kept_bytes = 0;
+        bool has_guarded = false;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            const bool is_guarded = (guarded_ != 0 && serials_[i] == guarded_);
+            if (is_guarded) has_guarded = true;
+            if (entries_[i].pinned() || is_guarded) { ++kept; kept_bytes += entries_[i].bytes(); }
         }
-        {
-            // #5697: decide before anything goes.  With every entry that may go gone, would the image fit beside the
-            // ones that stay (a pinned shared prefix)?  If not, the park is refused with the cache as it was: before,
-            // the loop below evicted every other conversation (and the retained K/V) and then refused anyway.
-            size_t kept = 0, kept_bytes = 0;
-            for (size_t i = 0; i < entries_.size(); ++i)
-                if (stays(i)) { ++kept; kept_bytes += entries_[i].bytes(); }
-            if (kept >= slots_ || kept_bytes > budget_ - held - incoming) return false;
+        if (kept >= slots_ || kept_bytes > budget_ - held - incoming) {
+            if (has_guarded) guard_blocked_ = true;
+            return false;
         }
         // the pool's idle bytes go first (never an image for them); the decisions below read the images only, so they are
         // the ones the cache makes with no pool
@@ -525,7 +519,7 @@ public:
     /// The bytes the next evict_oldest() frees (0: nothing can go) - for the RAM gate's progress check (evict_for_ram)
     size_t oldest_evictable_bytes() const {
         for (size_t i = 0; i < entries_.size(); ++i)
-            if (!entries_[i].pinned() && !(guarded_ != 0 && serials_[i] == guarded_)) return entries_[i].bytes();
+            if (!is_protected(i)) return entries_[i].bytes();
         return 0;
     }
     /// #2253 (PR by alanthinker, from Arthur031221's #1394): what evict_oldest() could give back in all - every parked entry
@@ -534,7 +528,7 @@ public:
     size_t evictable_bytes() const {
         size_t n = 0;
         for (size_t i = 0; i < entries_.size(); ++i)
-            if (!entries_[i].pinned() && !(guarded_ != 0 && serials_[i] == guarded_)) n += entries_[i].bytes();
+            if (!is_protected(i)) n += entries_[i].bytes();
         return n;
     }
 
@@ -570,20 +564,13 @@ public:
     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
                            std::vector<size_t>* dropped_tokens = nullptr) {
-        auto held = [&](const ConversationCheckpoint& c) {
-            if (c.ids == ids && c.imgs == images) return true;
-            for (const auto& k : checkpoints)
-                if (k.ids == c.ids && k.imgs == c.imgs) return true;
-            return false;
-        };
         size_t dropped = 0;
         for (size_t i = 0; i < entries_.size();) {
             const auto& e = entries_[i];
-            const ConversationCheckpoint* deepest = nullptr;
-            for (const auto& c : e.checkpoints)
-                if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
+            const ConversationCheckpoint* deepest = deepest_checkpoint(e);
             if (e.cvec == cvec && !(guarded_ != 0 && serials_[i] == guarded_) &&
-                ((deepest && !deepest->ids.empty() && held(*deepest)) || live_extended_by(e, ids, images))) {
+                ((deepest && !deepest->ids.empty() && checkpoint_held(*deepest, ids, images, checkpoints)) ||
+                 live_extended_by(e, ids, images))) {
                 if (dropped_tokens) dropped_tokens->push_back(e.live.ids.size());
                 bytes_ -= e.bytes();
                 erase(i);
@@ -598,22 +585,15 @@ public:
     // True when drop_superseded would drop a parked entry carrying a checkpoint absent from `checkpoints`.
     bool supersedes_richer(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
-        auto held = [&](const ConversationCheckpoint& c) {
-            if (c.ids == ids && c.imgs == images) return true;
-            for (const auto& k : checkpoints)
-                if (k.ids == c.ids && k.imgs == c.imgs) return true;
-            return false;
-        };
         for (size_t i = 0; i < entries_.size(); ++i) {
             const auto& e = entries_[i];
-            const ConversationCheckpoint* deepest = nullptr;
-            for (const auto& c : e.checkpoints)
-                if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
-            if (e.cvec != cvec || !deepest || deepest->ids.empty() || !held(*deepest) ||
+            const ConversationCheckpoint* deepest = deepest_checkpoint(e);
+            if (e.cvec != cvec || !deepest || deepest->ids.empty() ||
+                !checkpoint_held(*deepest, ids, images, checkpoints) ||
                 (guarded_ != 0 && serials_[i] == guarded_))
                 continue;
             for (const auto& c : e.checkpoints)
-                if (!held(c)) return true;
+                if (!checkpoint_held(c, ids, images, checkpoints)) return true;
         }
         return false;
     }
@@ -627,14 +607,11 @@ public:
         size_t longest = 0;
         for (const auto& e : entries_) {
             if (e.cvec != cvec) continue;
-            const ConversationCheckpoint* deepest = nullptr;
-            for (const auto& c : e.checkpoints)
-                if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
-            bool holds = deepest && !deepest->ids.empty() && deepest->ids == ids && deepest->imgs == images;
-            for (const auto& k : checkpoints)
-                if (deepest && !deepest->ids.empty() && !holds && k.ids == deepest->ids && k.imgs == deepest->imgs) holds = true;
-            if (holds) longest = std::max(longest, deepest->ids.size());
-            else if (live_extended_by(e, ids, images)) longest = std::max(longest, e.live.ids.size());   // (no checkpoint chain to report)
+            const ConversationCheckpoint* deepest = deepest_checkpoint(e);
+            if (deepest && !deepest->ids.empty() && checkpoint_held(*deepest, ids, images, checkpoints))
+                longest = std::max(longest, deepest->ids.size());
+            else if (live_extended_by(e, ids, images))
+                longest = std::max(longest, e.live.ids.size());   // (no checkpoint chain to report)
         }
         return longest;
     }
@@ -677,6 +654,23 @@ public:
     }
 
 private:
+    bool is_protected(size_t i) const {
+        return entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_);
+    }
+    static const ConversationCheckpoint* deepest_checkpoint(const SavedConversation& e) {
+        const ConversationCheckpoint* deepest = nullptr;
+        for (const auto& c : e.checkpoints)
+            if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
+        return deepest;
+    }
+    static bool checkpoint_held(const ConversationCheckpoint& c, const std::vector<int32_t>& ids,
+                                const std::vector<ConversationImageKey>& images,
+                                const std::vector<ConversationCheckpoint>& checkpoints) {
+        if (c.ids == ids && c.imgs == images) return true;
+        for (const auto& k : checkpoints)
+            if (k.ids == c.ids && k.imgs == c.imgs) return true;
+        return false;
+    }
     // gives the pool's idle bytes back as far as images + idle + `incoming` would pass the budget (images alone never
     // need more than the loop in make_room leaves them)
     void trim_pool(size_t incoming_and_held) {
@@ -688,7 +682,7 @@ private:
     bool drop_oldest() {
         // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor
         for (size_t i = 0; i < entries_.size(); ++i) {
-            if (entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_)) continue;
+            if (is_protected(i)) continue;
             bytes_ -= entries_[i].bytes();
             SavedConversation victim = sink_ ? std::move(entries_[i]) : SavedConversation{};
             erase(i);

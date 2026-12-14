@@ -28,8 +28,7 @@ inline bool mtp_dev_is_warp32(int dev) {
 }
 
 inline bool mtp_wave32_enabled() {
-    static const bool env_on = env_is_one("STRATA_Q4_MTP_WAVE32");
-    if (!env_on) return false;
+    if (!env_is_one("STRATA_Q4_MTP_WAVE32")) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
     return mtp_dev_is_warp32(dev);
@@ -308,11 +307,11 @@ struct Q4Mtp::Impl {
     template <class BodyFn>
     bool run_graph(cudaGraphExec_t& ge, int& state, BodyFn&& body_fn, std::string& err);
 
-    void hc_read(const Hc& w, const float* R, int n, bool inject, float* xout) {
+    void hc_read(const Hc& w, const float* R, int n, bool inject, float* xout, bool w32) {
         gpu::hc_norm(R, w.norm, n, c.hc, c.D, c.eps, hn, s);
         L::gemv_f32(w.down, c.hc_rank, c.hcD(), hn, n, t, s);
-        if (mtp_wave32_enabled() && c.hc_rank <= 256) {
-            hc_up_mix_f32_w32_kernel<<<dim3((c.D + 7) / 8, n), 256, 0, s>>>(w.up, t, hn, c.hc, c.D, c.hc_rank, xout);
+        if (w32 && c.hc_rank <= 256) {
+            hc_up_mix_f32_w32_kernel<<<dim3((c.D + 7) >> 3, n), 256, 0, s>>>(w.up, t, hn, c.hc, c.D, c.hc_rank, xout);
         } else {
             gpu::hc_down_act(t, n, c.hc_rank, c.hc, s);
             L::gemv_f32(w.up, c.hcD(), c.hc_rank, t, n, u, s);
@@ -321,9 +320,9 @@ struct Q4Mtp::Impl {
         if (inject) L::gemv_f32(w.inject, c.hc, c.hcD(), hn, n, raw, s);
     }
     void moe_routed(int n) {
-        static const bool use_fused = strata::core::resolve_fusion_flag("STRATA_Q4_FUSED", /*fallback_mega_fuse=*/true);
         const int P = n * c.top_k;
-        if (use_fused && n == 1 && moe_ctr && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
+        if (n == 1 && moe_ctr && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe) &&
+            strata::core::resolve_fusion_flag("STRATA_Q4_FUSED", /*fallback_mega_fuse=*/true)) {
             gpu::moe_experts_fused(sec4, d_experts, 0, ridx, c.top_k, c.D, c.I_moe, xr, 0.0f, false, gu, ye, moe_ctr, slab_tab, s);
         } else if (n >= 16 && have_gw) {
             gpu::grouped_route(gw, ridx, P, s);
@@ -386,12 +385,13 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
     const size_t gam_n = 2 * c.head_dim + 2 * c.ix_dim;
     total += al(gam_n * 4);
     if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.warena), total), "cudaMalloc (MTP weights)", err)) return false;
+    auto fail_load = [&]() { destroy(); return false; };
     I.warena_bytes = total;
     size_t at = 0;
     std::vector<float> v;
     for (const Item& it : items) {
-        if (!read_vec(f, it.name, it.numel, it.add, v, err)) return false;
-        if (!cu_ok(cudaMemcpy(reinterpret_cast<uint8_t*>(I.warena) + at, v.data(), v.size() * 4, cudaMemcpyHostToDevice), "MTP weights H2D", err)) return false;
+        if (!read_vec(f, it.name, it.numel, it.add, v, err)) return fail_load();
+        if (!cu_ok(cudaMemcpy(reinterpret_cast<uint8_t*>(I.warena) + at, v.data(), v.size() * 4, cudaMemcpyHostToDevice), "MTP weights H2D", err)) return fail_load();
         *it.dst = reinterpret_cast<const float*>(reinterpret_cast<uint8_t*>(I.warena) + at);
         at += al(v.size() * 4);
     }
@@ -400,11 +400,11 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
         const char* names[4] = {"q_norm.weight", "k_norm.weight", "indexer.q_layernorm.weight", "indexer.k_layernorm.weight"};
         const int64_t lens[4] = {c.head_dim, c.head_dim, c.ix_dim, c.ix_dim};
         for (int i = 0; i < 4; ++i) {
-            if (!read_vec(f, sa + names[i], lens[i], 1.0f, v, err)) return false;
+            if (!read_vec(f, sa + names[i], lens[i], 1.0f, v, err)) return fail_load();
             g.insert(g.end(), v.begin(), v.end());
         }
         I.gamma = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(I.warena) + at);
-        if (!cu_ok(cudaMemcpy(I.gamma, g.data(), g.size() * 4, cudaMemcpyHostToDevice), "MTP gammas H2D", err)) return false;
+        if (!cu_ok(cudaMemcpy(I.gamma, g.data(), g.size() * 4, cudaMemcpyHostToDevice), "MTP gammas H2D", err)) return fail_load();
         I.aw = AttnWeights{I.gamma, I.gamma + c.head_dim, I.gamma + 2 * c.head_dim, I.gamma + 2 * c.head_dim + c.ix_dim};
     }
     // ---- experts: Section 4 as one block, the Section 3 directory (layer 0 only)
@@ -417,24 +417,24 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
         constexpr size_t kStage = 64ull << 20;
         for (uint64_t done = 0; done < tot; done += kStage) {
             const size_t n = static_cast<size_t>(std::min<uint64_t>(kStage, tot - done));
-            if (!f.reader().read_at(base + done, raw.data() + done, n, err)) return false;
+            if (!f.reader().read_at(base + done, raw.data() + done, n, err)) return fail_load();
         }
         std::vector<ExpertDesc> desc(c.n_exp);
         std::vector<size_t> at(c.n_exp);
         size_t cur = 0;
         for (int e = 0; e < c.n_exp; ++e) {
             const auto& en = f.expert(0, e);
-            const size_t gu_b = static_cast<size_t>(2) * c.I_moe * c.D / 256 * sk_bytes(en.gu_code_id), dn_b = static_cast<size_t>(c.D) * c.I_moe / 256 * sk_bytes(en.dn_code_id);
+            const size_t gu_b = (static_cast<size_t>(2) * c.I_moe * c.D >> 8) * sk_bytes(en.gu_code_id), dn_b = (static_cast<size_t>(c.D) * c.I_moe >> 8) * sk_bytes(en.dn_code_id);
             if (!sk_bytes(en.gu_code_id) || !sk_bytes(en.dn_code_id) || en.expert_id != static_cast<uint32_t>(e) || en.dn_offset < gu_b || en.dn_offset + dn_b > en.body_bytes ||
                 en.body_offset + en.body_bytes > tot) {
                 err = "MTP expert " + std::to_string(e) + ": unexpected directory entry";
-                return false;
+                return fail_load();
             }
             ExpertDesc d;
             d.gu_code = en.gu_code_id;
             d.dn_code = en.dn_code_id;
             d.dn_off = static_cast<int>(sx + en.dn_offset);
-            d.body_bytes = static_cast<int>((sx + en.dn_offset + dn_b + 255) / 256 * 256);
+            d.body_bytes = static_cast<int>(al(sx + en.dn_offset + dn_b));
             d.off = cur;
             at[e] = cur;
             cur += static_cast<size_t>(d.body_bytes);
@@ -445,14 +445,14 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
             const auto& en = f.expert(0, e);
             uint16_t* sxd = reinterpret_cast<uint16_t*>(packed.data() + at[e]);
             for (int i = 0; i < c.I_moe; ++i) sxd[i] = 0x3C00;   // fp16 1.0
-            const size_t dn_b = static_cast<size_t>(c.D) * c.I_moe / 256 * sk_bytes(en.dn_code_id);
+            const size_t dn_b = (static_cast<size_t>(c.D) * c.I_moe >> 8) * sk_bytes(en.dn_code_id);
             std::memcpy(packed.data() + at[e] + sx, raw.data() + en.body_offset, static_cast<size_t>(en.dn_offset) + dn_b);
         }
         raw.clear();
         raw.shrink_to_fit();
         if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.sec4), cur), "cudaMalloc (MTP experts)", err) ||
             !cu_ok(cudaMemcpy(I.sec4, packed.data(), cur, cudaMemcpyHostToDevice), "MTP experts H2D", err))
-            return false;
+            return fail_load();
         I.expert_bytes = cur;
         std::vector<const uint8_t*> slabs(c.n_exp);
         for (int e = 0; e < c.n_exp; ++e) slabs[e] = I.sec4 + desc[e].off;
@@ -460,7 +460,7 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
             !cu_ok(cudaMemcpy(I.d_experts, desc.data(), desc.size() * sizeof(ExpertDesc), cudaMemcpyHostToDevice), "MTP expert table H2D", err) ||
             !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.slab_tab), slabs.size() * sizeof(void*)), "MTP slab table", err) ||
             !cu_ok(cudaMemcpy(I.slab_tab, slabs.data(), slabs.size() * sizeof(void*), cudaMemcpyHostToDevice), "MTP slab table H2D", err))
-            return false;
+            return fail_load();
     }
     I.load_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return true;
@@ -475,7 +475,7 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     I.tgt = &target;
     I.s = stream;
     I.M = std::max(eo.max_tokens, 16);
-    I.max_ctx = (eo.max_ctx + 3) / 4 * 4;
+    I.max_ctx = (eo.max_ctx + 3) & ~3;
     I.as.nh = c.n_head; I.as.nkv = c.n_kv; I.as.hd = c.head_dim; I.as.n_rot = c.rope_dim;
     I.as.ixh = c.ix_heads; I.as.ixd = c.ix_dim; I.as.ixb = c.ix_group; I.as.ix_budget = c.ix_budget;
     const size_t M = I.M, D = c.D, HD = c.hcD();
@@ -489,8 +489,7 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     size_t total = al(M * 4) * 2 + al(M * c.top_k * 4) + al(32 * sizeof(int));   // d_ids, d_arg, ridx, moe_ctr
     for (size_t n : fl) total += al(n * 4);
     const int kv_fmt_was = attn_kv_format();
-    const char* q4_draft_kv_fp16_env = std::getenv("STRATA_DRAFT_KV_FP16");
-    const bool q4_draft_kv_fp16 = (q4_draft_kv_fp16_env != nullptr && q4_draft_kv_fp16_env[0] == '1');
+    const bool q4_draft_kv_fp16 = env_starts_one("STRATA_DRAFT_KV_FP16");
     struct KvFmtGuard {
         int prev;
         bool active;
@@ -603,11 +602,15 @@ void Q4Mtp::destroy() {
     if (I.d_screen_idx) { cudaFree(I.d_screen_idx); I.d_screen_idx = nullptr; }
     I.use_screen = false;
     I.screen_rows = 0;
+    if (I.use_kv_el) { I.kv_el.release(); I.kv_el.set_source(nullptr); I.use_kv_el = false; }
     if (I.arena) { cudaFree(I.arena); I.arena = nullptr; }
     if (I.warena) { cudaFree(I.warena); I.warena = nullptr; }
     if (I.sec4) { cudaFree(I.sec4); I.sec4 = nullptr; }
     if (I.d_experts) { cudaFree(I.d_experts); I.d_experts = nullptr; }
     if (I.slab_tab) { cudaFree(I.slab_tab); I.slab_tab = nullptr; }
+    I.arena_bytes = 0;
+    I.warena_bytes = 0;
+    I.expert_bytes = 0;
     I.last_n = 0;
 }
 
@@ -689,13 +692,13 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
     }
     L::gemv_f32(fc_hid, D, D, HN, n * c.hc, H2, s);
     if (w32 && (D & 3) == 0 && is_aligned16(H2) && is_aligned16(e2) && is_aligned16(Rm)) {
-        add_bcast_w32_kernel<<<dim3(((D >> 2) + 255) / 256, n), 256, 0, s>>>(H2, e2, c.hc, D, Rm);
+        add_bcast_w32_kernel<<<dim3(((D >> 2) + 255) >> 8, n), 256, 0, s>>>(H2, e2, c.hc, D, Rm);
     } else {
-        add_bcast_kernel<<<dim3((HD + 255) / 256, n), 256, 0, s>>>(H2, e2, c.hc, D, Rm);
+        add_bcast_kernel<<<dim3((HD + 255) >> 8, n), 256, 0, s>>>(H2, e2, c.hc, D, Rm);
     }
     // attention half
     sec("fc_hid");
-    hc_read(ahc, Rm, n, true, x);
+    hc_read(ahc, Rm, n, true, x, w32);
     sec("hc_attn");
     L::gemv_f32(wq, 2 * c.q_dim(), D, x, n, pq, s);
     L::gemv_f32(wk, c.kv_dim(), D, x, n, pk, s);
@@ -714,7 +717,7 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
     gpu::hc_inject(Rm, y, raw, n, c.hc, D, s);
     // MoE half
     sec("o_inject");
-    hc_read(mhc, Rm, n, true, x);
+    hc_read(mhc, Rm, n, true, x, w32);
     sec("hc_mlp");
     L::gemv_f32(router, c.n_exp, D, x, n, rlog, s);
     gpu::route_topk(rlog, n, c.n_exp, c.top_k, c.norm_topk, ridx, rw, s);
@@ -723,9 +726,9 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
     const int n_sh = n * c.I_shared;
     if (w32 && (n_sh & 3) == 0 && is_aligned16(shg) && is_aligned16(shu) && is_aligned16(sha)) {
         const int n_sh4 = n_sh >> 2;
-        swiglu_w32_kernel<<<(n_sh4 + 255) / 256, 256, 0, s>>>(shg, shu, n_sh4, sha);
+        swiglu_w32_kernel<<<(n_sh4 + 255) >> 8, 256, 0, s>>>(shg, shu, n_sh4, sha);
     } else {
-        swiglu_kernel<<<(n_sh + 255) / 256, 256, 0, s>>>(shg, shu, n_sh, sha);
+        swiglu_kernel<<<(n_sh + 255) >> 8, 256, 0, s>>>(shg, shu, n_sh, sha);
     }
     L::gemv_f32(sh_d, D, c.I_shared, sha, n, shy, s);
     L::gemv_f32(sh_gate, 1, D, x, n, sg, s);
@@ -743,7 +746,7 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
     gpu::select_row(Rm, keep_dev, n, HD, Rsel, s);
     if (d_tok_out) {
         // final hyper-connection mixer + the target's lm_head on the selected row
-        hc_read(fhc, Rsel, 1, false, x);
+        hc_read(fhc, Rsel, 1, false, x, w32);
         L::fwht128(x, xlast, 1, D, s);
         if (subset_active && use_screen && screen_rows > 0) {
             gemv_dense(screen, xlast, 1, lg, screen_rows, s);

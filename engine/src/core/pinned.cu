@@ -142,7 +142,7 @@ std::vector<uint64_t> uniform_bounds(uint64_t bytes, uint64_t slice) {
     std::vector<uint64_t> b;
     if (slice == 0) return b;
     b.reserve((size_t) (bytes / slice) + 1u);
-    for (uint64_t off = 0; off + slice <= bytes; off += slice) b.push_back(off);
+    for (uint64_t off = 0; slice <= bytes - off; off += slice) b.push_back(off);
     if (!b.empty()) b.push_back(b.back() + slice);
     return b;
 }
@@ -382,7 +382,9 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
             if (limited && bounds[0] == 0) {
                 uint64_t capped_end = 0;
                 for (size_t i = 0; i + 1 < bounds.size(); ++i) {
-                    const uint64_t off = bounds[i], n = bounds[i + 1] - bounds[i];
+                    const uint64_t off = bounds[i];
+                    if (bounds[i + 1] <= off || bounds[i + 1] > bytes) break;
+                    const uint64_t n = bounds[i + 1] - off;
                     if (off != capped_end || off > limit || n > limit - off) break;
                     capped_end = off + n;
                 }
@@ -400,7 +402,9 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
             if (!coalesced_ok) {
                 slice_starts.reserve(bounds.size() - 1);
                 for (size_t i = 0; i + 1 < bounds.size(); ++i) {
-                    const uint64_t off = bounds[i], n = bounds[i + 1] - bounds[i];
+                    const uint64_t off = bounds[i];
+                    if (bounds[i + 1] <= off || bounds[i + 1] > bytes) break;
+                    const uint64_t n = bounds[i + 1] - off;
                     if (limited && (off > limit || n > limit - off)) break;
                     if (register_range(*this, (uint8_t*) base + off, n) != cudaSuccess) {
                         (void) cudaGetLastError();
@@ -513,7 +517,7 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
         }
         if (it != selected.end() && it->first < b) b = it->first;
         if (a >= b) continue;
-        if (cap > 0 && sel_total + (b - a) > cap) { capped = true; break; }
+        if (cap > 0 && (sel_total > cap || (b - a) > cap - sel_total)) { capped = true; break; }
         selected[a] = b;
         sel_total += b - a;
     }
@@ -602,7 +606,9 @@ void PinnedArena::register_slices(std::atomic<int>& ready) {
     if (n > 0) slice_starts.reserve((size_t) n);
     int i = 0;
     for (; base != nullptr && i < n; ++i) {
-        const uint64_t off = bounds_[(size_t) i], len = bounds_[(size_t) i + 1] - off;
+        const uint64_t off = bounds_[(size_t) i];
+        if (bounds_[(size_t) i + 1] <= off || bounds_[(size_t) i + 1] > capacity) break;
+        const uint64_t len = bounds_[(size_t) i + 1] - off;
         if (register_range(*this, (uint8_t*) base + off, len) != cudaSuccess) {
             (void) cudaGetLastError();
             break;
@@ -628,21 +634,15 @@ void PinnedArena::register_slices(std::atomic<int>& ready) {
 }
 
 PinnedArena::~PinnedArena() {
-    if (base && by_need) {
+    if (!base) return;
+    if (by_need) {
         for (const auto& r : locked_ranges) strata::platform::unlock_resident((uint8_t*) base + r.first, r.second);
         for (const auto& r : pin_ranges) {
             void* rp = (uint8_t*) base + r.first;
             pin_unregister(rp);
             forget_registered_range(rp);
         }
-        release_alias_claims(alias_claims);
-        release(mapping_base ? mapping_base : base, mapping_bytes ? mapping_bytes : capacity);
-        base = nullptr;
-        mapping_base = nullptr;
-        mapping_bytes = 0;
-        return;
-    }
-    if (base) {
+    } else {
         if (locked_bytes) strata::platform::unlock_resident((uint8_t*) base + (slice_bytes ? registered_bytes : 0), locked_bytes);
         if (slice_bytes) {
             for (uint64_t off : slice_starts) {
@@ -654,12 +654,12 @@ PinnedArena::~PinnedArena() {
             pin_unregister(base);
             forget_registered_range(base);
         }
-        release_alias_claims(alias_claims);
-        release(mapping_base ? mapping_base : base, mapping_bytes ? mapping_bytes : capacity);
-        base = nullptr;
-        mapping_base = nullptr;
-        mapping_bytes = 0;
     }
+    release_alias_claims(alias_claims);
+    release(mapping_base ? mapping_base : base, mapping_bytes ? mapping_bytes : capacity);
+    base = nullptr;
+    mapping_base = nullptr;
+    mapping_bytes = 0;
 }
 
 LoadStats load_experts(const std::string& path, uint8_t* dst, uint64_t blob_bytes, uint64_t blobs_per_layer,
@@ -676,11 +676,13 @@ LoadStats load_experts_direct(const std::string& path, uint8_t* dst, const std::
     st.ok = false;
 #ifdef _WIN32
     constexpr uint64_t kAlign = 4096;
-    if (((uintptr_t) dst % kAlign) != 0 || chunk == 0 || chunk % kAlign != 0) return st;
+    if (!dst || layer_off.size() != layer_bytes.size() || ((uintptr_t) dst % kAlign) != 0 ||
+        chunk == 0 || chunk % kAlign != 0) return st;
     struct Piece { uint64_t off, n; int layer; };
     std::vector<Piece> pieces;
     uint64_t total_pieces = 0;
-    for (size_t L = 0; L < layer_bytes.size(); ++L) total_pieces += (layer_bytes[L] + chunk - 1) / chunk;
+    for (size_t L = 0; L < layer_bytes.size(); ++L)
+        total_pieces += layer_bytes[L] / chunk + (layer_bytes[L] % chunk != 0 ? 1ULL : 0ULL);
     pieces.reserve((size_t) total_pieces);
     uint64_t bytes = 0;
     for (size_t L = 0; L < layer_off.size(); ++L) {
@@ -989,10 +991,6 @@ StreamStats stream_bandwidth(const uint8_t* src, uint64_t bytes, uint64_t chunk,
     if (pinned_universal_async_prefetch_enabled()) {
         // Double-buffered async H2D copy-stream overlap, capped at <= 52 MiB total device window
         // (2 x <= 26 MiB) and 64-byte Zen 5 cache-line aligned transfer chunks; format-agnostic byte accounting.
-        if (bytes == 0 || iters <= 0) {
-            st.seconds = 0.0;
-            return st;
-        }
         const uint64_t half_mall = kPinnedMallCapBytes / 2ULL;
         const uint64_t eff_chunk = std::max<uint64_t>(
             kPinnedZen5CacheLine,
@@ -1062,18 +1060,21 @@ StreamStats stream_bandwidth(const uint8_t* src, uint64_t bytes, uint64_t chunk,
 
     // one untimed pass so the first transfer's page-fault and setup cost is not in the measurement
     cudaError_t e = cudaSuccess;
-    for (uint64_t off = 0; off + chunk <= bytes && e == cudaSuccess; off += chunk) {
+    for (uint64_t off = 0; chunk <= bytes - off && e == cudaSuccess; off += chunk) {
         e = cudaMemcpyAsync(dst, src + off, (size_t) chunk, cudaMemcpyHostToDevice, s);
     }
-    if (e == cudaSuccess) e = cudaStreamSynchronize(s);
+    const cudaError_t se_warm = cudaStreamSynchronize(s);
+    if (e == cudaSuccess && se_warm != cudaSuccess) e = se_warm;
 
     const auto t0 = std::chrono::steady_clock::now();
     for (int it = 0; it < iters && e == cudaSuccess; ++it) {
-        for (uint64_t off = 0; off + chunk <= bytes && e == cudaSuccess; off += chunk) {
+        for (uint64_t off = 0; chunk <= bytes - off && e == cudaSuccess; off += chunk) {
             e = cudaMemcpyAsync(dst, src + off, (size_t) chunk, cudaMemcpyHostToDevice, s);
         }
     }
-    if (e == cudaSuccess) e = cudaStreamSynchronize(s);
+    // Always drain stream before freeing dst, even if an earlier async submit failed.
+    const cudaError_t se = cudaStreamSynchronize(s);
+    if (e == cudaSuccess && se != cudaSuccess) e = se;
     st.seconds = (e == cudaSuccess)
         ? std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()
         : -1.0;

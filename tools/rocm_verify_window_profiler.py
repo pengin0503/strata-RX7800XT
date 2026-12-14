@@ -170,9 +170,21 @@ class ScratchReport:
     spill_pass: bool
 
 
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+
 def _normalize_col(name: str) -> str:
     """Normalize a CSV header name by stripping non-alphanumerics and lowercasing."""
-    return re.sub(r"[^a-z0-9]+", "", name.strip().lower())
+    return _NON_ALNUM_RE.sub("", name.strip().lower())
+
+
+def _is_blank_row(row: Mapping[Any, Any]) -> bool:
+    for v in row.values():
+        if isinstance(v, str) and v.strip():
+            return False
+        if isinstance(v, list) and any(isinstance(item, str) and item.strip() for item in v):
+            return False
+    return True
 
 
 def detect_display_mode(
@@ -397,7 +409,7 @@ def parse_scratch_csv(path: str | Path) -> ScratchReport:
         op_col = _find_column(norm_to_orig, _SCRATCH_OP_COL_CANDIDATES)
 
         for row in reader:
-            if not any((v or "").strip() for v in row.values()):
+            if _is_blank_row(row):
                 continue
             events += 1
 
@@ -432,7 +444,7 @@ def parse_kernel_stats_csv(
     scratch_csv: str | Path | None = None,
 ) -> dict[str, Any]:
     """Parse a rocprofv3 *_kernel_stats.csv and bucket hotspots per round."""
-    if rounds < 1:
+    if isinstance(rounds, bool) or not isinstance(rounds, int) or rounds < 1:
         raise ValueError(f"--rounds must be >= 1, got {rounds}")
 
     csv_path = Path(path)
@@ -459,7 +471,7 @@ def parse_kernel_stats_csv(
         calls_col = _find_column(norm_to_orig, _CALLS_COL_CANDIDATES)
 
         for row in reader:
-            if not any((v or "").strip() for v in row.values()):
+            if _is_blank_row(row):
                 continue
             kname = (row.get(name_col) or "").strip()
             if not kname:
@@ -697,13 +709,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             rocprof_bin=args.rocprof_bin,
             output_file=args.output_file,
         )
-        shell_cmd = format_rocprofv3_shell_cmd(
-            out_dir=args.out_dir,
-            command=args.command,
-            hip_cap_mib=cap.effective_mib,
-            rocprof_bin=args.rocprof_bin,
-            output_file=args.output_file,
-        )
+        shell_cmd = f"{HIP_SAFE_CAP_ENV}={cap.effective_mib} {shlex.join(cmd_argv)}"
         if args.as_json:
             payload = {
                 "command": shell_cmd,
@@ -732,7 +738,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_env.setdefault(HIP_SAFE_CAP_ENV, str(cap.effective_mib))
         timeout_s = (
             args.timeout
-            if isinstance(args.timeout, (int, float)) and math.isfinite(args.timeout) and args.timeout > 0
+            if (
+                not isinstance(args.timeout, bool)
+                and isinstance(args.timeout, (int, float))
+                and math.isfinite(args.timeout)
+                and args.timeout > 0
+            )
             else DEFAULT_RUN_TIMEOUT_S
         )
         try:
@@ -760,21 +771,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             rounds=args.rounds,
             scratch_csv=scratch_csv,
         )
-        if args.as_json:
-            print(json.dumps(report, indent=2))
-        else:
-            print(format_markdown_report(report))
-        return 0
-
-    report = parse_kernel_stats_csv(
-        path=args.parse_csv,
-        rounds=args.rounds,
-        scratch_csv=args.scratch_csv,
-    )
-    if args.as_json:
-        print(json.dumps(report, indent=2))
     else:
-        print(format_markdown_report(report))
+        report = parse_kernel_stats_csv(
+            path=args.parse_csv,
+            rounds=args.rounds,
+            scratch_csv=args.scratch_csv,
+        )
+
+    print(json.dumps(report, indent=2) if args.as_json else format_markdown_report(report))
     return 0
 
 

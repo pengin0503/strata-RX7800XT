@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Protocol
 
-from strata_control import loopback, tune_machine
+from strata_control import atomic, loopback, tune_machine
 from strata_control.childenv import quiet_crash_env
 
 # --------------------------------------------------------------------------- the contract
@@ -113,6 +113,22 @@ _FACTS = [
 ]
 
 
+_RESIDENT_RAM_RE = re.compile(r"resident ram mode|resident complement|resident [\d.]+ gib, pinned|low-ram mode")
+_UNKNOWN_ARG_RE = re.compile(r"unknown argument|unrecognized (?:argument|option)")
+_MEM_GUARD_INFO_RE = re.compile(r"memory guard: (?:limit|the available)", re.I)
+_FAILURE_LINE_RE = re.compile(r"unknown argument|unrecognized|invalid value|out of memory|cannot|failed|error|refus|killed", re.I)
+_OOM_RE = re.compile(r"out of memory|memory guard: (?:refus|not enough|too)|cannot allocate|std::bad_alloc|\boom\b|(?:^|\n)killed(?:\r?\n|$)")
+_CUDA_BUSY = re.compile(r"failed to initialize cuda|no cuda-capable device|cuda-capable device\(s\) is/are busy|"
+                        r"cuda driver version is insufficient|hipinit.{0,40}(?:fail|error)|no hip-capable device", re.I)
+_NATIVE_ERROR = re.compile(r"out of memory|cuda(?:malloc|error)|hip(?:malloc|error)|cublas|ze_result|std::bad_alloc|terminate called|assert|abort|"
+                           r"segmentation|fatal|failed|error", re.I)
+_NATIVE_OOM = re.compile(r"out of memory|cudamalloc|hipmalloc|bad_alloc|cannot allocate", re.I)
+
+
+def _is_finite_num(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
 def parse_facts(text: str) -> dict[str, Any]:
     """What the engine's own log says about the setup it chose (the last value of each fact wins)."""
     facts: dict[str, Any] = {}
@@ -120,33 +136,26 @@ def parse_facts(text: str) -> dict[str, Any]:
         found = rx.findall(text)
         if found:
             try:
-                facts[key] = cast(found[-1])
+                val = cast(found[-1])
+                if cast is int or math.isfinite(val):
+                    facts[key] = val
             except ValueError:
                 pass
     if "workers" not in facts and "cpu_threads" in facts:
         facts["workers"] = facts["cpu_threads"]
     low = text.lower()
     # the engine's low-RAM resident mode (--resident-experts) says so in its log; "resident experts" alone is the GPU cache's own wording
-    facts["resident_ram"] = bool(re.search(r"resident ram mode|resident complement|resident [\d.]+ gib, pinned|low-ram mode", low))
+    facts["resident_ram"] = bool(_RESIDENT_RAM_RE.search(low))
     facts["hybrid_experts"] = "hybrid experts" in low or "hybrid:" in low
-    facts["unknown_argument"] = bool(re.search(r"unknown argument|unrecognized (?:argument|option)", low))
+    facts["unknown_argument"] = bool(_UNKNOWN_ARG_RE.search(low))
     return facts
-
-
-_CUDA_BUSY = re.compile(r"failed to initialize cuda|no cuda-capable device|cuda-capable device\(s\) is/are busy|"
-                        r"cuda driver version is insufficient|hipinit.{0,40}(?:fail|error)|no hip-capable device", re.I)
-
-
-_NATIVE_ERROR = re.compile(r"out of memory|cuda(?:malloc|error)|hip(?:malloc|error)|cublas|ze_result|std::bad_alloc|terminate called|assert|abort|"
-                           r"segmentation|fatal|failed|error", re.I)
-_NATIVE_OOM = re.compile(r"out of memory|cudamalloc|hipmalloc|bad_alloc|cannot allocate", re.I)
 
 
 def native_failure(text: str) -> str:
     """The engine's own last error line(s) from its log (the first native failure is what a person needs; a generic 503 from the worker hides it, #5078).
     The engine's informational `memory guard: limit ... available ...` line is not an error. Empty when the log says nothing."""
     lines = [ln.strip() for ln in text.splitlines()
-             if _NATIVE_ERROR.search(ln) and not re.search(r"memory guard: (?:limit|the available)", ln, re.I)]
+             if _NATIVE_ERROR.search(ln) and not _MEM_GUARD_INFO_RE.search(ln)]
     return " | ".join(lines[-2:])[:300]
 
 
@@ -155,15 +164,14 @@ def failure_kind(text: str, returncode: int | None) -> tuple[str, str]:
     `memory guard: limit ... available ...` line is not a failure and never decides the status (#3502)."""
     low = text.lower()
     lines = [ln.strip() for ln in text.splitlines()
-             if re.search(r"unknown argument|unrecognized|invalid value|out of memory|cannot|failed|error|refus|killed", ln, re.I)
-             and not re.search(r"memory guard: (?:limit|the available)", ln, re.I)]
+             if _FAILURE_LINE_RE.search(ln) and not _MEM_GUARD_INFO_RE.search(ln)]
     reason = " | ".join(lines[:3])[:300]
-    if re.search(r"unknown argument|unrecognized (argument|option)", low):
+    if _UNKNOWN_ARG_RE.search(low):
         return "UNSUPPORTED", reason or "the engine does not accept one of the settings"
     if _CUDA_BUSY.search(text):
         return "FAIL_BOOT", ("the graphics card could not be opened by the measuring engine; it is probably in use by the "
                              "loaded model. Unload the model and tune again (" + reason + ")")[:400]
-    if re.search(r"out of memory|memory guard: (?:refus|not enough|too)|cannot allocate|std::bad_alloc|\boom\b|(?:^|\n)killed(?:\r?\n|$)", low) or returncode in (-9, 137, 3221226505):
+    if _OOM_RE.search(low) or returncode in (-9, 137, 3221226505):
         return "OOM", reason or "the engine ran out of memory"
     return "FAIL_BOOT", reason or f"the engine stopped while starting (exit {returncode})"
 
@@ -413,9 +421,7 @@ class WorkerEngine:
             raw_t = data.get("timings")
             t = raw_t if isinstance(raw_t, dict) else {}
             n, rate = t.get("predicted_n"), t.get("predicted_per_second")
-            if (isinstance(n, (int, float)) and not isinstance(n, bool) and n >= max(32, tokens // 2)
-                    and isinstance(rate, (int, float)) and not isinstance(rate, bool)
-                    and math.isfinite(float(rate)) and float(rate) > 0):
+            if _is_finite_num(n) and n >= max(32, tokens // 2) and _is_finite_num(rate) and float(rate) > 0:
                 return float(rate)
         return None
 
@@ -432,7 +438,7 @@ class WorkerEngine:
                 data = self.chat(DECODE_PROMPTS[i % len(DECODE_PROMPTS)], tokens)
                 raw_t = data.get("timings")
                 raw_n = raw_t.get("predicted_n") if isinstance(raw_t, dict) else 0
-                counts[i] = int(raw_n) if isinstance(raw_n, (int, float)) and not isinstance(raw_n, bool) and math.isfinite(raw_n) else 0
+                counts[i] = int(raw_n) if _is_finite_num(raw_n) else 0
             except BaseException as e:  # noqa: BLE001 - re-raised below, in the tuner's thread
                 errors.append(e)
         threads = [threading.Thread(target=one, args=(i,), daemon=True) for i in range(clients)]
@@ -464,13 +470,12 @@ class WorkerEngine:
         rate = t.get("prompt_per_second")
         # a prompt that was partly cached is not a prompt-speed measurement
         cache_n, prompt_n = t.get("cache_n"), t.get("prompt_n")
-        if (isinstance(cache_n, (int, float)) and not isinstance(cache_n, bool)
-                and isinstance(prompt_n, (int, float)) and not isinstance(prompt_n, bool)
+        if (_is_finite_num(cache_n) and _is_finite_num(prompt_n)
                 and cache_n > 0 and prompt_n > 0 and cache_n > 0.1 * (prompt_n + cache_n)):
             rate = None
         ms = t.get("prompt_ms")
-        rate_ok = isinstance(rate, (int, float)) and not isinstance(rate, bool) and math.isfinite(float(rate)) and float(rate) > 0
-        ms_ok = isinstance(ms, (int, float)) and not isinstance(ms, bool) and math.isfinite(float(ms)) and float(ms) > 0
+        rate_ok = _is_finite_num(rate) and float(rate) > 0
+        ms_ok = _is_finite_num(ms) and float(ms) > 0
         return {"rate": float(rate) if rate_ok else None, "ttft_s": float(ms) / 1000.0 if ms_ok else None,
                 "tokens": pt if isinstance(pt, int) and not isinstance(pt, bool) else None}
 
@@ -540,7 +545,7 @@ class WorkerSession:
         self.serve_dir = Path(serve_dir)
         self.workdir = Path(workdir) if workdir else Path(tempfile.mkdtemp(prefix="strata-tune-"))
         self.workdir.mkdir(parents=True, exist_ok=True)
-        self.boot_timeout_s = boot_timeout_s
+        self.boot_timeout_s = max(1.0, float(boot_timeout_s)) if _is_finite_num(boot_timeout_s) else 900.0
         self.lock = lock
         self.log = log
         self.extra_env = dict(extra_env or {})
@@ -597,8 +602,12 @@ class WorkerSession:
             cfg.update({"api_key": key, "port": port, "host": "127.0.0.1", "open_browser": False, "log": str(engine_log)})
             cfg_path = self.workdir / f"run-{n}.json"
             cfg_tmp = self.workdir / f".run-{n}.json.tmp"
-            cfg_tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
-            os.replace(cfg_tmp, cfg_path)
+            try:
+                cfg_tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+                atomic.replace(cfg_tmp, cfg_path)
+            except BaseException:
+                cfg_tmp.unlink(missing_ok=True)
+                raise
             spawn_env = quiet_crash_env(dict(os.environ))      # no debugger on a user's machine (strata_control/childenv.py)
             spawn_env.update(self.extra_env)
             spawn_env.pop("STRATA_API_KEY", None)        # the server reads this variable before the config's "api_key": the worker answers only to the key made for it (#5056)
@@ -608,8 +617,8 @@ class WorkerSession:
             spawn_env["PYTHONUNBUFFERED"] = "1"
             spawn_env["STRATA_NO_PRESET"] = "1"          # measure the configuration as given, not a saved tuning on top
             if sys.platform.startswith("linux"):
-                rocm_root = spawn_env.get("ROCM_PATH") or "/opt/rocm"
-                rocm_dirs = [str(Path(rocm_root) / sub) for sub in ("lib", "lib64") if (Path(rocm_root) / sub).is_dir()]
+                rocm_root = Path(spawn_env.get("ROCM_PATH") or "/opt/rocm")
+                rocm_dirs = [str(d) for sub in ("lib", "lib64") if (d := rocm_root / sub).is_dir()]
                 if rocm_dirs:
                     existing = [p for p in spawn_env.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p]
                     spawn_env["LD_LIBRARY_PATH"] = os.pathsep.join(existing + [d for d in rocm_dirs if d not in existing])
@@ -633,8 +642,13 @@ class WorkerSession:
                 ready = False
                 while time.monotonic() < deadline:
                     if proc.poll() is not None:
-                        text = (engine_log.read_text(encoding="utf-8", errors="replace") if engine_log.exists() else "") + "\n" + \
-                               (worker_log.read_text(encoding="utf-8", errors="replace") if worker_log.exists() else "")
+                        parts_log = []
+                        for lf in (engine_log, worker_log):
+                            try:
+                                parts_log.append(lf.read_text(encoding="utf-8", errors="replace"))
+                            except OSError:
+                                parts_log.append("")
+                        text = "\n".join(parts_log)
                         status, why = failure_kind(text, proc.returncode)
                         raise StartFailed(status, why)
                     try:

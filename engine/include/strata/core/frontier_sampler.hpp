@@ -291,6 +291,8 @@ inline void scale_finite_logits(float* logits, size_t vocab_size, float inv_t) n
 // Shared plausibility-masked CCD contrastive pass. When `rebuild_top_m != nullptr`,
 // maintains the top-M min-heap of post-CCD finite logits in-flight to eliminate a
 // second full-vocab scan when EDT or EES follows in the composed pipeline.
+// When `skip_writeback == true` (fused CCD -> EES), skips writing 248K `upper_logits`
+// entries because EES immediately overwrites the full array via `mask_outside_top_k`.
 inline size_t apply_ccd_contrastive_pass(float* upper_logits,
                                          const float* lower_logits,
                                          size_t vocab_size,
@@ -299,11 +301,15 @@ inline size_t apply_ccd_contrastive_pass(float* upper_logits,
                                          float beta,
                                          std::vector<CandidateLogit>* rebuild_top_m,
                                          size_t top_m_cap,
-                                         size_t* active_m_out) {
+                                         size_t* active_m_out,
+                                         bool skip_writeback = false) {
     const float neg_inf = -std::numeric_limits<float>::infinity();
+    const float safe_alpha = (std::isfinite(alpha) && alpha >= 0.0f) ? alpha : 0.0f;
     const float plaus_logit_thresh =
-        (beta > 0.0f && std::isfinite(beta)) ? (max_logit + std::log(beta)) : neg_inf;
-    const float one_plus_alpha = 1.0f + alpha;
+        (std::isfinite(max_logit) && beta > 0.0f && std::isfinite(beta))
+            ? (max_logit + std::log(beta))
+            : neg_inf;
+    const float one_plus_alpha = 1.0f + safe_alpha;
 
     const bool track_heap = (rebuild_top_m != nullptr && top_m_cap > 0);
     const size_t cap = track_heap ? std::min(vocab_size, top_m_cap) : 0;
@@ -316,29 +322,60 @@ inline size_t apply_ccd_contrastive_pass(float* upper_logits,
     }
 
     size_t plausible_count = 0;
-    for (size_t i = 0; i < vocab_size; ++i) {
-        const float lu = upper_logits[i];
-        if (std::isfinite(lu) && lu >= plaus_logit_thresh) {
-            const float ll = lower_logits[i];
-            const float adj = one_plus_alpha * lu - alpha * (std::isfinite(ll) ? ll : lu);
-            const float safe_adj = std::isfinite(adj) ? adj : neg_inf;
-            upper_logits[i] = safe_adj;
-            ++plausible_count;
-            if (track_heap && std::isfinite(safe_adj)) {
-                if (heap_size < cap) {
-                    heap[heap_size++] = {safe_adj, static_cast<uint32_t>(i)};
-                    if (heap_size == cap) {
-                        for (size_t k = cap >> 1; k > 0; --k) sift_down_min_heap(heap, cap, k - 1);
-                        heap_min = heap[0].logit;
-                    }
-                } else if (safe_adj > heap_min) {
-                    heap[0] = {safe_adj, static_cast<uint32_t>(i)};
-                    sift_down_min_heap(heap, cap, 0);
+    auto handle_plausible = [&](size_t idx, float lu) noexcept {
+        if (!std::isfinite(lu)) {
+            if (!skip_writeback) upper_logits[idx] = neg_inf;
+            return;
+        }
+        const float ll = lower_logits[idx];
+        const float adj = one_plus_alpha * lu - safe_alpha * (std::isfinite(ll) ? ll : lu);
+        const float safe_adj = std::isfinite(adj) ? adj : neg_inf;
+        if (!skip_writeback) upper_logits[idx] = safe_adj;
+        ++plausible_count;
+        if (track_heap && std::isfinite(safe_adj)) {
+            if (heap_size < cap) {
+                heap[heap_size++] = {safe_adj, static_cast<uint32_t>(idx)};
+                if (heap_size == cap) {
+                    for (size_t k = cap >> 1; k > 0; --k) sift_down_min_heap(heap, cap, k - 1);
                     heap_min = heap[0].logit;
                 }
+            } else if (safe_adj > heap_min) {
+                heap[0] = {safe_adj, static_cast<uint32_t>(idx)};
+                sift_down_min_heap(heap, cap, 0);
+                heap_min = heap[0].logit;
             }
-        } else {
-            upper_logits[i] = neg_inf;
+        }
+    };
+
+    if (skip_writeback && std::isfinite(plaus_logit_thresh)) {
+        size_t i = 0;
+        for (; i + 4 <= vocab_size; i += 4) {
+            const float v0 = upper_logits[i];
+            const float v1 = upper_logits[i + 1];
+            const float v2 = upper_logits[i + 2];
+            const float v3 = upper_logits[i + 3];
+            if ((static_cast<unsigned>(v0 >= plaus_logit_thresh) |
+                 static_cast<unsigned>(v1 >= plaus_logit_thresh) |
+                 static_cast<unsigned>(v2 >= plaus_logit_thresh) |
+                 static_cast<unsigned>(v3 >= plaus_logit_thresh)) != 0u) {
+                if (v0 >= plaus_logit_thresh) handle_plausible(i, v0);
+                if (v1 >= plaus_logit_thresh) handle_plausible(i + 1, v1);
+                if (v2 >= plaus_logit_thresh) handle_plausible(i + 2, v2);
+                if (v3 >= plaus_logit_thresh) handle_plausible(i + 3, v3);
+            }
+        }
+        for (; i < vocab_size; ++i) {
+            const float lu = upper_logits[i];
+            if (lu >= plaus_logit_thresh) handle_plausible(i, lu);
+        }
+    } else {
+        for (size_t i = 0; i < vocab_size; ++i) {
+            const float lu = upper_logits[i];
+            if (lu >= plaus_logit_thresh) {
+                handle_plausible(i, lu);
+            } else if (!skip_writeback) {
+                upper_logits[i] = neg_inf;
+            }
         }
     }
 
@@ -442,11 +479,14 @@ inline float compute_edt_temperature(double entropy,
                                      float theta = kDefaultEdtTheta,
                                      float t_min = kDefaultEdtTMin,
                                      float t_max = kDefaultEdtTMax) noexcept {
+    const float s_min = std::isfinite(t_min) ? t_min : kDefaultEdtTMin;
+    const float s_max = std::isfinite(t_max) ? t_max : kDefaultEdtTMax;
+    const float lo = std::min(s_min, s_max);
+    const float hi = std::max(s_min, s_max);
+    if (!std::isfinite(t0) || !std::isfinite(n_base) || !std::isfinite(theta)) return lo;
     const double h_safe = (std::isfinite(entropy) && entropy > kEdtEntropyFloor) ? entropy : kEdtEntropyFloor;
     const double n_safe = std::clamp(static_cast<double>(n_base), 1e-6, 1.0 - 1e-6);
     const double raw = static_cast<double>(t0) * std::pow(n_safe, static_cast<double>(theta) / h_safe);
-    const float lo = std::min(t_min, t_max);
-    const float hi = std::max(t_min, t_max);
     if (!std::isfinite(raw)) return lo;
     return std::clamp(static_cast<float>(raw), lo, hi);
 }
@@ -546,7 +586,8 @@ inline FrontierSamplerResult apply_frontier_sampler(float* logits,
             const float max_logit = scratch.top_m[0].logit;
             res.ccd_plausible_count = detail::apply_ccd_contrastive_pass(
                 logits, lower_logits, vocab_size, max_logit, cfg.ccd_alpha, cfg.ccd_beta,
-                need_followup ? &scratch.top_m : nullptr, top_m, &active_m);
+                need_followup ? &scratch.top_m : nullptr, top_m, &active_m,
+                /*skip_writeback=*/cfg.ees_enabled);
             res.ccd_applied = true;
             if (need_followup) {
                 cached_p_top1 = detail::compute_top_m_probs_and_entropy(
@@ -586,6 +627,8 @@ inline FrontierSamplerResult apply_frontier_sampler(float* logits,
         res.ees_k_star = k_star;
         if (active_m > 0) {
             detail::mask_outside_top_k(logits, vocab_size, scratch.top_m.data(), k_star);
+        } else if (res.ccd_applied) {
+            std::fill_n(logits, vocab_size, -std::numeric_limits<float>::infinity());
         }
     }
 

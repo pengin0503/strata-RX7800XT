@@ -373,6 +373,23 @@ static __device__ __forceinline__ float vec_dot_q8_0_q8_1(
     return fnx::vec_dot_q8_0_q8_1_impl<float, VDR_Q8_0>(v, u, bq8_0->d, __low2half(bq8_1->ds));
 }
 
+// branchless Q4_K / Q5_K scale & min unpacking so nvcc/hipcc can hoist it out of the ncols_dst loop
+static __device__ __forceinline__ void unpack_q4_5_k_scales(
+    const uint8_t * __restrict__ scales_u8, const int bq8_offset, uint16_t (&aux)[2]) {
+    const uint16_t * scales = (const uint16_t *) scales_u8;
+    const int j  = bq8_offset >> 1;
+    const int jm = j & 1;
+
+    const uint32_t s0 = scales[jm + 0];
+    const uint32_t s2 = scales[jm + 2];
+    const uint32_t s4 = scales[jm + 4];
+
+    const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
+
+    aux[0] = (uint16_t) (((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+    aux[1] = (uint16_t) (((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+}
+
 static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -383,34 +400,25 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
     float d8[QR4_K];
 
     // iqs is in 0,2..30. bq8_offset = iqs/4 -> bq8_offset = 0, 2, 4, 6
-    const int bq8_offset = QR4_K * ((iqs/2) / (QI8_1/2));
+    static_assert(QI8_1 == 8, "q4_K q8_1 block size");
+    const int iqs2 = iqs >> 1, lane4 = iqs2 & 3;
+    const int bq8_offset = QR4_K * (iqs2 >> 2);
 
-    const int * q4 = (const int *)(bq4_K->qs + 16 * bq8_offset + 4 * ((iqs/2)%4));
+    const int * q4 = (const int *)(bq4_K->qs + (bq8_offset << 4) + (lane4 << 2));
     v[0] = q4[0];
     v[1] = q4[4];
 
-    // branchless so nvcc can hoist this out of the ncols_dst loop
-    const uint16_t * scales = (const uint16_t *)bq4_K->scales;
-    const int j  = bq8_offset/2;
-    const int jm = j & 1;
-
-    const uint32_t s0 = scales[jm + 0];
-    const uint32_t s2 = scales[jm + 2];
-    const uint32_t s4 = scales[jm + 4];
-
-    const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
-
     uint16_t aux[2];
-    aux[0] = (uint16_t) (((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
-    aux[1] = (uint16_t) (((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+    unpack_q4_5_k_scales(bq4_K->scales, bq8_offset, aux);
     const uint8_t * sc = (const uint8_t *)aux;
     const uint8_t * m  = sc + 2;
 
+#pragma unroll
     for (int i = 0; i < QR4_K; ++i) {
         const block_q8_1 * bq8i = bq8_1 + bq8_offset + i;
         d8[i] = __low2float(bq8i->ds);
 
-        const int * q8 = (const int *)bq8i->qs + ((iqs/2)%4);
+        const int * q8 = (const int *)bq8i->qs + lane4;
         u[2*i+0] = q8[0];
         u[2*i+1] = q8[4];
     }
@@ -428,9 +436,11 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
     int    u[2*QR5_K];
     float d8[QR5_K];
 
-    const int bq8_offset = QR5_K * ((iqs/2) / (QI8_1/2));
-    const int * ql = (const int *)(bq5_K->qs + 16 * bq8_offset + 4 * ((iqs/2)%4));
-    const int * qh = (const int *)(bq5_K->qh + 4 * ((iqs/2)%4));
+    static_assert(QI8_1 == 8, "q5_K q8_1 block size");
+    const int iqs2 = iqs >> 1, lane4 = iqs2 & 3;
+    const int bq8_offset = QR5_K * (iqs2 >> 2);
+    const int * ql = (const int *)(bq5_K->qs + (bq8_offset << 4) + (lane4 << 2));
+    const int * qh = (const int *)(bq5_K->qh + (lane4 << 2));
 
     vl[0] = ql[0];
     vl[1] = ql[4];
@@ -438,21 +448,8 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
     vh[0] = qh[0] >> bq8_offset;
     vh[1] = qh[4] >> bq8_offset;
 
-    // same as q4_K
-    const uint16_t * scales = (const uint16_t *)bq5_K->scales;
-    const int j  = bq8_offset/2;
-    const int jm = j & 1;
-
-    const uint32_t s0 = scales[jm + 0];
-    const uint32_t s2 = scales[jm + 2];
-    const uint32_t s4 = scales[jm + 4];
-
-    const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
-
     uint16_t aux[2];
-    aux[0] = (uint16_t) (((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
-    aux[1] = (uint16_t) (((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
-
+    unpack_q4_5_k_scales(bq5_K->scales, bq8_offset, aux);
     const uint8_t * sc = (const uint8_t *)aux;
     const uint8_t * m  = sc + 2;
 
@@ -461,7 +458,7 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
         const block_q8_1 * bq8i = bq8_1 + bq8_offset + i;
         d8[i] = __low2float(bq8i->ds);
 
-        const int * q8 = (const int *)bq8i->qs + ((iqs/2)%4);
+        const int * q8 = (const int *)bq8i->qs + lane4;
         u[2*i+0] = q8[0];
         u[2*i+1] = q8[4];
     }
@@ -502,31 +499,32 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
 
     const block_iq2_s * bq2 = (const block_iq2_s *) vbq + kbx;
 
-    const int       qs_packed = get_int_b2(bq2->qs, iqs/2);
+    const int iqs2 = iqs >> 1;
+    const int       qs_packed = get_int_b2(bq2->qs, iqs2);
     const uint8_t * qs        = (const uint8_t *) &qs_packed;
 
-    const int qh = bq2->qh[iqs/2];
+    const int qh = bq2->qh[iqs2];
 
-    const int       signs_packed_32 = get_int_b2(bq2->qs, QK_K/32 + iqs/2);
+    const int       signs_packed_32 = get_int_b2(bq2->qs, QK_K/32 + iqs2);
     const uint8_t * signs_packed_8  = (const uint8_t *) &signs_packed_32;
 
-    const int ls0 = bq2->scales[iqs/2] & 0x0F;
-    const int ls1 = bq2->scales[iqs/2] >> 4;
+    const int ls0 = bq2->scales[iqs2] & 0x0F;
+    const int ls1 = bq2->scales[iqs2] >> 4;
 
     int sumi0 = 0;
     int sumi1 = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
-        const int * grid_pos = (const int *)(iq2s_grid + (qs[l0/2] | ((qh << (8-l0)) & 0x300)));
+        const int * grid_pos = (const int *)(iq2s_grid + (qs[l0 >> 1] | ((qh << (8-l0)) & 0x300)));
 
-        const int signs0 = __vcmpne4(((signs_packed_8[l0/2] & 0x03) << 7) | ((signs_packed_8[l0/2] & 0x0C) << 21), 0x00000000);
-        const int signs1 = __vcmpne4(((signs_packed_8[l0/2] & 0x30) << 3) | ((signs_packed_8[l0/2] & 0xC0) << 17), 0x00000000);
+        const int signs0 = __vcmpne4(((signs_packed_8[l0 >> 1] & 0x03) << 7) | ((signs_packed_8[l0 >> 1] & 0x0C) << 21), 0x00000000);
+        const int signs1 = __vcmpne4(((signs_packed_8[l0 >> 1] & 0x30) << 3) | ((signs_packed_8[l0 >> 1] & 0xC0) << 17), 0x00000000);
 
         const int grid_l = __vsub4(grid_pos[0] ^ signs0, signs0);
         const int grid_h = __vsub4(grid_pos[1] ^ signs1, signs1);
 
-        const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
-        const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
+        const int u0 = get_int_b4(bq8_1[iqs2].qs, l0 + 0);
+        const int u1 = get_int_b4(bq8_1[iqs2].qs, l0 + 1);
 
         if (l0 < 4) {
             sumi0 = qd_dp4a(grid_l, u0, sumi0);
@@ -538,7 +536,7 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
     }
     const int sumi = (sumi0*ls0 + sumi1*ls1 + (sumi0 + sumi1)/2)/4;
 
-    const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds);
+    const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs2].ds);
     return d * sumi;
 }
 
@@ -547,25 +545,26 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
 
     const block_iq3_xxs * bq3 = (const block_iq3_xxs *) vbq + kbx;
 
+    const int iqs2 = iqs >> 1;
     const int2 q3_packed = make_int2(get_int_b2(bq3->qs, iqs), get_int_b2(bq3->qs, iqs+1));
     const uint8_t * q3 = (const uint8_t *) &q3_packed;
-    const uint32_t aux32 = get_int_b2(bq3->qs, QK_K/16 + iqs/2);
+    const uint32_t aux32 = get_int_b2(bq3->qs, QK_K/16 + iqs2);
 
     int sumi = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
         const int2 grid_pos = make_int2(iq3xxs_grid[q3[l0 + 0]], iq3xxs_grid[q3[l0 + 1]]);
-        const uint32_t signs = unpack_ksigns(aux32 >> (7*l0/2));
+        const uint32_t signs = unpack_ksigns(aux32 >> (7*(l0 >> 1)));
 
         const int signs0 = __vcmpne4(signs & 0x08040201, 0);
         const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
 
-        const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
+        const int u0 = get_int_b4(bq8_1[iqs2].qs, l0 + 0);
 
         const int signs1 = __vcmpne4(signs & 0x80402010, 0);
         const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
 
-        const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
+        const int u1 = get_int_b4(bq8_1[iqs2].qs, l0 + 1);
 
         sumi = qd_dp4a(grid_l, u0, sumi);
         sumi = qd_dp4a(grid_h, u1, sumi);
@@ -573,7 +572,7 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
 
     const int ls = aux32 >> 28;
     sumi = (ls*sumi + sumi/2)/2;
-    const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs/2].ds);
+    const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs2].ds);
     return d * sumi;
 }
 
@@ -585,9 +584,10 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
     const int2      qs_packed = make_int2(get_int_b2(bq3->qs, iqs + 0), get_int_b2(bq3->qs, iqs + 1));
     const uint8_t * qs        = (const uint8_t *) &qs_packed;
 
-    const int qh = bq3->qh[iqs/2];
+    const int iqs2 = iqs >> 1;
+    const int qh = bq3->qh[iqs2];
 
-    const int       signs_packed_32 = get_int_b2(bq3->signs, iqs/2);
+    const int       signs_packed_32 = get_int_b2(bq3->signs, iqs2);
     const uint8_t * signs_packed_8  = (const uint8_t *) &signs_packed_32;
 
     int sumi = 0;
@@ -597,22 +597,22 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
             iq3s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
             iq3s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
 
-        const int signs0 = __vcmpne4(((signs_packed_8[l0/2] & 0x03) << 7) | ((signs_packed_8[l0/2] & 0x0C) << 21), 0x00000000);
-        const int signs1 = __vcmpne4(((signs_packed_8[l0/2] & 0x30) << 3) | ((signs_packed_8[l0/2] & 0xC0) << 17), 0x00000000);
+        const int signs0 = __vcmpne4(((signs_packed_8[l0 >> 1] & 0x03) << 7) | ((signs_packed_8[l0 >> 1] & 0x0C) << 21), 0x00000000);
+        const int signs1 = __vcmpne4(((signs_packed_8[l0 >> 1] & 0x30) << 3) | ((signs_packed_8[l0 >> 1] & 0xC0) << 17), 0x00000000);
 
         const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
         const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
 
-        const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
-        const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
+        const int u0 = get_int_b4(bq8_1[iqs2].qs, l0 + 0);
+        const int u1 = get_int_b4(bq8_1[iqs2].qs, l0 + 1);
 
         sumi = qd_dp4a(grid_l, u0, sumi);
         sumi = qd_dp4a(grid_h, u1, sumi);
     }
 
-    sumi *= 1 + 2*((bq3->scales[iqs/4] >> ((iqs << 1) & 0x04)) & 0x0F);
+    sumi *= 1 + 2*((bq3->scales[iqs >> 2] >> ((iqs << 1) & 0x04)) & 0x0F);
 
-    const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs/2].ds);
+    const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs2].ds);
     return d * sumi;
 }
 
@@ -642,23 +642,24 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
 
     const block_iq4_xs * bq4 = (const block_iq4_xs *) vbq + kbx;
 
+    const int iqs4 = iqs >> 2;
     int sumi = 0;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int aux_q4 = get_int_b4(bq4->qs, iqs + j);
         const int2 v = get_int_from_table_16(aux_q4, kvalues_iq4nl);
 
-        const int u0 = get_int_b4(bq8_1[iqs/4].qs, j + 0);
-        const int u1 = get_int_b4(bq8_1[iqs/4].qs, j + 4);
+        const int u0 = get_int_b4(bq8_1[iqs4].qs, j + 0);
+        const int u1 = get_int_b4(bq8_1[iqs4].qs, j + 4);
 
         sumi = qd_dp4a(v.x, u0, sumi);
         sumi = qd_dp4a(v.y, u1, sumi);
     }
 
-    const int ls = ((bq4->scales_l[iqs/8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs/2)) & 0x03) << 4);
+    const int ls = ((bq4->scales_l[iqs >> 3] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs >> 1)) & 0x03) << 4);
     sumi *= ls - 32;
 
-    const float d = __half2float(bq4->d) * __low2float(bq8_1[iqs/4].ds);
+    const float d = __half2float(bq4->d) * __low2float(bq8_1[iqs4].ds);
     return d * sumi;
 }
 

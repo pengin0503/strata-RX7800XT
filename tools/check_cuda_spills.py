@@ -283,11 +283,6 @@ _INT3_ALLOWED = {
     # rc1 (l620 sm_120): DFlash2's rope table builder copies its parameter struct to the stack (engine/src/kernels/cuda/dflash2.cu, from the ring / multi-card DFlash2 line); avoidable
     "strata::kernels::{anonymous}::rope_table_inv_kernel": {"sm_120": (32, 0)},
 }
-for _key, _per_sm in _INT3_ALLOWED.items():
-    _merged = ALLOWED.setdefault(_key, {})
-    for _sm, (_stack, _local) in _per_sm.items():
-        _old = _merged.get(_sm, (0, 0))
-        _merged[_sm] = (max(_stack, _old[0]), max(_local, _old[1]))
 
 # sm_89 (Ada: the RTX 40 cards), measured 11-13 on a CUDA 13.2 build of d6f9f68f9 (batch 15, sm_89-real; cuobjdump 13.2 reading libstrata_kernels.a):
 # 432 instances in these 40 kernels use stack, none uses .local.  36 of the keys equal the sm_86 allowance above to the byte, or are below it; gemm4_rows_kernel,
@@ -336,11 +331,6 @@ _SM89_ALLOWED = {
     "strata::kernels::{anonymous}::s27_down_kernel": {"sm_89": (16, 0)},
     "strata::kernels::{anonymous}::s27_gu_kernel": {"sm_89": (32, 0)},
 }
-for _key, _per_sm in _SM89_ALLOWED.items():
-    _merged = ALLOWED.setdefault(_key, {})
-    for _sm, (_stack, _local) in _per_sm.items():
-        _old = _merged.get(_sm, (0, 0))
-        _merged[_sm] = (max(_stack, _old[0]), max(_local, _old[1]))
 
 # sm_89, the other libraries (libstrata_prefill.a, libstrata_qwen35.a, libstrata_mmq.a, libstrata_pf_own.a), from the CTest output of a CUDA 13.2 build
 # of af6226a3c on an RTX 4090 (the pod's cuda_spill_guard run, with MMQ and without): 75 and 68 kernel instances use stack, none uses .local; the 12 keys
@@ -359,11 +349,32 @@ _SM89_OTHER_LIBS_ALLOWED = {
     "strata::prefill::{anonymous}::route_kernel": {"sm_89": (64, 0)},
     "{anonymous}::k_attn_prep": {"sm_89": (32, 0)},
 }
-for _key, _per_sm in _SM89_OTHER_LIBS_ALLOWED.items():
-    _merged = ALLOWED.setdefault(_key, {})
-    for _sm, (_stack, _local) in _per_sm.items():
-        _old = _merged.get(_sm, (0, 0))
-        _merged[_sm] = (max(_stack, _old[0]), max(_local, _old[1]))
+for _extra_allowed in (_INT3_ALLOWED, _SM89_ALLOWED, _SM89_OTHER_LIBS_ALLOWED):
+    for _key, _per_sm in _extra_allowed.items():
+        _merged = ALLOWED.setdefault(_key, {})
+        for _sm, (_stack, _local) in _per_sm.items():
+            _old = _merged.get(_sm, (0, 0))
+            _merged[_sm] = (max(_stack, _old[0]), max(_local, _old[1]))
+
+_MEMBER_RE = re.compile(r"^member .*:([^:]+):$")
+_ARCH_RE = re.compile(r"^arch = (\S+)$")
+_FUNC_RE = re.compile(r"^Function (\S+):$")
+_RES_KV_RE = re.compile(r"([A-Z]+(?:\[\d+\])?):(\d+)")
+_CAST_LITERAL_RE = re.compile(r"\((?:unsigned )?(?:long long|long|int|short|char)\)(-?\d+)")
+_INT_SUFFIX_RE = re.compile(r"(?<=\d)[ul]+(?![\w])")
+_CLOSE_ANGLE_RE = re.compile(r">\s+>")
+
+
+def _strip_param_list(s):
+    depth = 0
+    for i, c in enumerate(s):
+        if c == "<":
+            depth += 1
+        elif c == ">":
+            depth -= 1
+        elif c == "(" and depth == 0:
+            return s[:i]
+    return s
 
 
 
@@ -372,18 +383,9 @@ def kernel_key(demangled):
     """The demangled name without parameter list, template arguments and return type: the ALLOWED key."""
     # c++filt prints an anonymous namespace as "(anonymous namespace)", cu++filt as "<unnamed>": one spelling, so the
     # key is the same whichever demangler is found
-    s = demangled.replace("(anonymous namespace)", "{anonymous}").replace("<unnamed>", "{anonymous}")
-    depth, cut = 0, len(s)
-    for i, c in enumerate(s):                       # the parameter list starts at the first '(' outside <...>
-        if c == "<":
-            depth += 1
-        elif c == ">":
-            depth -= 1
-        elif c == "(" and depth == 0:
-            cut = i
-            break
+    s = _strip_param_list(demangled.replace("(anonymous namespace)", "{anonymous}").replace("<unnamed>", "{anonymous}"))
     out, depth = [], 0
-    for c in s[:cut]:                               # drop every <...> (template arguments, nested ones too)
+    for c in s:                                     # drop every <...> (template arguments, nested ones too)
         if c == "<":
             depth += 1
         elif c == ">":
@@ -438,26 +440,26 @@ def resource_usage(cuobjdump, path, timeout=120):
     rows, obj, sm, elf, func = [], os.path.basename(path), None, False, None
     for line in run.stdout.splitlines():
         s = line.strip()
-        m = re.match(r"^member .*:([^:]+):$", s)      # an archive: "member /path/libx.a:gdn.cu.o:"
+        m = _MEMBER_RE.match(s)                     # an archive: "member /path/libx.a:gdn.cu.o:"
         if m:
             obj, sm, elf, func = m.group(1), None, False, None
             continue
         if s.startswith("Fatbin elf code:"):
             elf = True
             continue
-        if s.startswith("Fatbin ptx code:"):            # the PTX image has an "arch =" line too, and no resources
+        if s.startswith("Fatbin ptx code:"):        # the PTX image has an "arch =" line too, and no resources
             elf = False
             continue
-        m = re.match(r"^arch = (\S+)$", s)
+        m = _ARCH_RE.match(s)
         if m:
             sm = m.group(1)
             continue
-        m = re.match(r"^Function (\S+):$", s)
+        m = _FUNC_RE.match(s)
         if m and elf:
             func = m.group(1)
             continue
         if func is not None and s.startswith("REG:"):
-            cols = {k: int(v) for k, v in re.findall(r"([A-Z]+(?:\[\d+\])?):(\d+)", s)}
+            cols = {k: int(v) for k, v in _RES_KV_RE.findall(s)}
             rows.append((obj, sm or "unknown", func, cols))
             func = None
     return rows
@@ -512,20 +514,11 @@ def instance_key(demangled):
     96u, "> >").  The baseline's key."""
     s = demangled.replace("(anonymous namespace)", "{anonymous}").replace("<unnamed>", "{anonymous}")
     s = s.replace("(bool)1", "true").replace("(bool)0", "false")
-    s = re.sub(r"\((?:unsigned )?(?:long long|long|int|short|char)\)(-?\d+)", r"\1", s)      # cu++filt's cast before a literal
-    s = re.sub(r"(?<=\d)[ul]+(?![\w])", "", s)                                                # c++filt's 96u / 96ul suffixes
-    while re.search(r">\s+>", s):
-        s = re.sub(r">\s+>", ">>", s)
-    depth, cut = 0, len(s)
-    for i, c in enumerate(s):                       # the parameter list starts at the first '(' outside <...>
-        if c == "<":
-            depth += 1
-        elif c == ">":
-            depth -= 1
-        elif c == "(" and depth == 0:
-            cut = i
-            break
-    s = s[:cut].strip()
+    s = _CAST_LITERAL_RE.sub(r"\1", s)             # cu++filt's cast before a literal
+    s = _INT_SUFFIX_RE.sub("", s)                   # c++filt's 96u / 96ul suffixes
+    while _CLOSE_ANGLE_RE.search(s):
+        s = _CLOSE_ANGLE_RE.sub(">>", s)
+    s = _strip_param_list(s).strip()
     depth, start = 0, 0
     for i, c in enumerate(s):                       # a template kernel is printed with its return type: "void ns::k<1, 2>"
         if c == "<":
@@ -578,14 +571,15 @@ def default_baseline():
 def find_violations(rows, names):
     """(gated entries, entries that use stack or local memory, [violation]) for the rows of one library: a violation is an entry over
     ALLOWED (or not in it), as (demangled name, instance key, sm, stack, local, why, object)."""
-    gated = [(obj, sm, func, cols) for obj, sm, func, cols in rows if not vendored(kernel_key(names[func]))]
+    key_cache = {func: kernel_key(demangled) for func, demangled in names.items()}
+    gated = [(obj, sm, func, cols) for obj, sm, func, cols in rows if not vendored(key_cache[func])]
     held, viols = 0, []
     for obj, sm, func, cols in gated:
         stack, local = cols.get("STACK", 0), cols.get("LOCAL", 0)
         if stack == 0 and local == 0:
             continue
         held += 1
-        allow = ALLOWED.get(kernel_key(names[func]), {}).get(sm)
+        allow = ALLOWED.get(key_cache[func], {}).get(sm)
         if allow is None:
             why = "not in ALLOWED"
         elif stack > allow[0] or local > allow[1]:

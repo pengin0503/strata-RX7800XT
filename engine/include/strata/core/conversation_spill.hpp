@@ -6,6 +6,8 @@
 #include "strata/core/conversation_file.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <condition_variable>
 #include <cstddef>
 #include <cstring>
@@ -56,8 +58,13 @@ inline uint64_t spill_default_budget(uint64_t free_bytes, uint64_t floor_bytes) 
 /// What the tier holds and has promised: `used` (written entries) + `reserved` (writes in flight) never pass `cap`.
 struct SpillBudget {
     uint64_t cap = 0, used = 0, reserved = 0;
+    static constexpr uint64_t sat_add(uint64_t a, uint64_t b) noexcept {
+        return a > (std::numeric_limits<uint64_t>::max)() - b
+                   ? (std::numeric_limits<uint64_t>::max)()
+                   : (a + b);
+    }
     bool reserve(uint64_t n) {
-        if (n > cap || used + reserved > cap - n) return false;
+        if (n > cap || sat_add(used, reserved) > cap - n) return false;
         reserved += n;
         return true;
     }
@@ -65,19 +72,21 @@ struct SpillBudget {
     /// the caller's to remove when used would pass the cap (fits_after).
     void finish(uint64_t reserved_n, uint64_t written) {
         reserved -= reserved_n < reserved ? reserved_n : reserved;
-        used += written;
+        used = sat_add(used, written);
     }
-    bool over() const { return used + reserved > cap; }
+    bool over() const { return sat_add(used, reserved) > cap; }
     void drop(uint64_t n) { used -= n < used ? n : used; }
 };
 
 namespace spill_detail {
+inline bool is_hex_lower(char c) noexcept {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
 inline bool is_namespace_name(const std::string& n) {
     const size_t dash = n.find('-');
     if (dash == std::string::npos || dash == 0 || n.size() != dash + 17) return false;
     for (size_t i = 0; i < dash; ++i) if (n[i] < '0' || n[i] > '9') return false;
-    for (size_t i = dash + 1; i < n.size(); ++i)
-        if (!((n[i] >= '0' && n[i] <= '9') || (n[i] >= 'a' && n[i] <= 'f'))) return false;
+    for (size_t i = dash + 1; i < n.size(); ++i) if (!is_hex_lower(n[i])) return false;
     return true;
 }
 /// `fp-<16 hex>`: the stable folder of one model fingerprint (--conversation-spill-persist)
@@ -88,8 +97,7 @@ inline std::string persist_name(uint64_t fingerprint) {
 }
 inline bool is_persist_name(const std::string& n) {
     if (n.size() != 19 || n.compare(0, 3, "fp-") != 0) return false;
-    for (size_t i = 3; i < n.size(); ++i)
-        if (!((n[i] >= '0' && n[i] <= '9') || (n[i] >= 'a' && n[i] <= 'f'))) return false;
+    for (size_t i = 3; i < n.size(); ++i) if (!is_hex_lower(n[i])) return false;
     return true;
 }
 #if defined(_WIN32)
@@ -139,8 +147,16 @@ struct SpillCost {
     void saw_prompt(int64_t tokens, double ms) { if (tokens >= kMinTokens && ms > 0.0) blend(reread_tokens_per_ms, (double) tokens / ms); }
     void saw_write(uint64_t bytes, double ms) { if (bytes > 0 && ms > 0.0) blend(write_bytes_per_ms, (double) bytes / ms); }
     void saw_read(uint64_t bytes, double ms) { if (bytes > 0 && ms > 0.0) blend(read_bytes_per_ms, (double) bytes / ms); }
-    double reread_ms(int64_t tokens) const { return tokens > 0 ? (double) tokens / reread_tokens_per_ms : 0.0; }
-    double round_trip_ms(uint64_t bytes) const { return (double) bytes / write_bytes_per_ms + (double) bytes / read_bytes_per_ms; }
+    double reread_ms(int64_t tokens) const {
+        return (tokens > 0 && std::isfinite(reread_tokens_per_ms) && reread_tokens_per_ms > 0.0)
+                   ? (double) tokens / reread_tokens_per_ms : 0.0;
+    }
+    double round_trip_ms(uint64_t bytes) const {
+        if (!(std::isfinite(write_bytes_per_ms) && write_bytes_per_ms > 0.0 &&
+              std::isfinite(read_bytes_per_ms) && read_bytes_per_ms > 0.0))
+            return std::numeric_limits<double>::infinity();
+        return (double) bytes / write_bytes_per_ms + (double) bytes / read_bytes_per_ms;
+    }
     bool worth(int64_t tokens, uint64_t bytes) const { return reread_ms(tokens) > kMargin * round_trip_ms(bytes); }
 };
 
@@ -295,7 +311,7 @@ public:
     /// than the whole tier, or the write failed; nothing of this call is then left on the disk.  The file is written outside the
     /// lock, under a budget reserved for it.
     bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error, uint64_t* serial_out = nullptr) {
-        const uint64_t need = (uint64_t) image.bytes() + (uint64_t(1) << 20);   // the payload and the file's own tables
+        const uint64_t need = SpillBudget::sat_add((uint64_t) image.bytes(), uint64_t(1) << 20);   // the payload and the file's own tables
         uint64_t serial = 0;
         std::filesystem::path f;
         {
@@ -322,6 +338,7 @@ public:
         if (ok) {
             e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec;
             e.live = stub(image.live);
+            e.checkpoints.reserve(image.checkpoints.size());
             for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
         }
         std::lock_guard<std::mutex> lk(mu_);
@@ -418,14 +435,10 @@ public:
     /// whose live tokens are a prefix of `image_live` (same steering and pictures) - they would never be read again.  Returns the
     /// token counts of the deleted entries.
     std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec) {
-        SavedConversation image_live;   // (tokens and pictures only)
-        image_live.live.ids = ids;
-        image_live.live.imgs = imgs;
-        image_live.cvec = cvec;
         std::lock_guard<std::mutex> lk(mu_);
         std::vector<size_t> out;
         for (size_t i = entries_.size(); i-- > 0;)
-            if (superseded_by(entries_[i], image_live)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
+            if (superseded_by(entries_[i], ids, imgs, cvec)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
         return out;
     }
     /// Drops every entry and keeps the tier open (#879: after non-finite logits no parked conversation is kept).  Returns how many.
@@ -458,18 +471,22 @@ private:
         return b;
     }
     /// `e` is a prefix (equal or shorter) of `image`'s live tokens, same steering and pictures: `image` serves every resume `e` could
-    static bool superseded_by(const Entry& e, const SavedConversation& image) {
+    static bool superseded_by(const Entry& e, const std::vector<int32_t>& ids,
+                              const std::vector<ConversationImageKey>& imgs, bool cvec) {
         const size_t n = e.live.ids.size();
-        if (n == 0 || e.cvec != image.cvec || n > image.live.ids.size() ||
-            !std::equal(e.live.ids.begin(), e.live.ids.end(), image.live.ids.begin())) return false;
+        if (n == 0 || e.cvec != cvec || n > ids.size() ||
+            !std::equal(e.live.ids.begin(), e.live.ids.end(), ids.begin())) return false;
         for (const auto& k : e.live.imgs) {   // its pictures are the first ones of the image's
             bool found = false;
-            for (const auto& m : image.live.imgs) if (m == k) { found = true; break; }
+            for (const auto& m : imgs) if (m == k) { found = true; break; }
             if (!found) return false;
         }
         size_t within = 0;
-        for (const auto& m : image.live.imgs) if (m.start < (int64_t) n) ++within;
+        for (const auto& m : imgs) if (m.start < (int64_t) n) ++within;
         return within == e.live.imgs.size();
+    }
+    static bool superseded_by(const Entry& e, const SavedConversation& image) {
+        return superseded_by(e, image.live.ids, image.live.imgs, image.cvec);
     }
     // The index file beside a persistent entry (`conv-N.meta`): what matching needs, so a restart adopts the entry without reading
     // its session file.  Written after the session file is complete, by a temporary name and a rename.
@@ -503,16 +520,18 @@ private:
     }
     struct Rd {
         const std::string& b; size_t at = 0; bool bad = false;
-        template <class T> T pod() { T v{}; if (bad || at + sizeof v > b.size()) { bad = true; return v; } std::memcpy(&v, b.data() + at, sizeof v); at += sizeof v; return v; }
+        template <class T> T pod() { T v{}; if (bad || sizeof v > b.size() - at) { bad = true; return v; } std::memcpy(&v, b.data() + at, sizeof v); at += sizeof v; return v; }
     };
     static bool get_ckpt(Rd& r, ConversationCheckpoint& c, uint64_t file_bytes) {
         const uint64_t n = r.pod<uint64_t>();
-        if (r.bad || n > file_bytes || r.at + n * sizeof(int32_t) > r.b.size()) return false;
+        if (r.bad || n > file_bytes || n > (r.b.size() - r.at) / sizeof(int32_t)) return false;
         c.ids.resize((size_t) n);
-        std::memcpy(c.ids.data(), r.b.data() + r.at, (size_t) n * sizeof(int32_t));
+        if (n > 0) std::memcpy(c.ids.data(), r.b.data() + r.at, (size_t) n * sizeof(int32_t));
         r.at += (size_t) n * sizeof(int32_t);
         const uint64_t m = r.pod<uint64_t>();
-        if (r.bad || m > r.b.size()) return false;
+        constexpr size_t kImgRecBytes = sizeof(int64_t) + sizeof(uint64_t);
+        if (r.bad || m > (r.b.size() - r.at) / kImgRecBytes) return false;
+        c.imgs.reserve((size_t) m);
         for (uint64_t i = 0; i < m; ++i) { ConversationImageKey k; k.start = r.pod<int64_t>(); k.hash = r.pod<uint64_t>(); c.imgs.push_back(k); }
         return !r.bad;
     }
@@ -530,7 +549,12 @@ private:
             const std::string n = p.stem().string();   // conv-<serial>
             if (n.size() < 6 || n.compare(0, 5, "conv-") != 0) return false;
             out = 0;
-            for (size_t i = 5; i < n.size(); ++i) { if (n[i] < '0' || n[i] > '9') return false; out = out * 10 + (uint64_t)(n[i] - '0'); }
+            for (size_t i = 5; i < n.size(); ++i) {
+                if (n[i] < '0' || n[i] > '9') return false;
+                const uint64_t digit = (uint64_t)(n[i] - '0');
+                if (out > ((std::numeric_limits<uint64_t>::max)() - digit) / 10) return false;
+                out = out * 10 + digit;
+            }
             return true;
         };
         std::vector<uint64_t> seen;

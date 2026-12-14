@@ -50,7 +50,7 @@ __global__ void __launch_bounds__(256) route_kernel(const float* __restrict__ lo
             step(warp_xor_f32<2>(best), warp_xor_i32<2>(ex));
             step(warp_xor_f32<1>(best), warp_xor_i32<1>(ex));
         }
-        if ((ex & 31) == lane) { v[ex / 32] = -INFINITY; selected_sum += best; }
+        if ((ex & 31) == lane) { v[ex >> 5] = -INFINITY; selected_sum += best; }
         if (lane == 0) ids[t * KU + rank] = ex;
         if (rank == lane) selected = best;
     }
@@ -68,28 +68,23 @@ __global__ void __launch_bounds__(256, 4) blob_dequant_kernel(const uint8_t* __r
                      O_D_SC = O_GU_SC + (size_t) BLOB_GU_ROWS * BLOB_SC_GU * 2;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // one thread per 4 weights (one code byte)
     const int64_t n_gu = (int64_t) BLOB_GU_ROWS * BLOB_ROW_GU, n_d = (int64_t) N * BLOB_ROW_D;
+    auto dequant4 = [](uint8_t c, const uint8_t* sp, uint16_t* o) {
+        const float d = __half2float(__ushort_as_half((uint16_t) (sp[0] | (sp[1] << 8))));
+#pragma unroll
+        for (int k = 0; k < 4; ++k) { const float v = (float) (((c >> (2 * k)) & 3) - 1) * d; o[k] = HALF ? hf(v) : bf(v); }
+    };
     if (i < n_gu) {
-        const int64_t row = i / BLOB_ROW_GU, byte = i % BLOB_ROW_GU;
-        const uint8_t c = blob[row * BLOB_ROW_GU + byte];
-        const uint8_t* sp = blob + O_GU_SC + (size_t) (row * BLOB_SC_GU + (byte * 4) / 64) * 2;
-        const float d = __half2float(__ushort_as_half((uint16_t) (sp[0] | (sp[1] << 8))));
-        uint16_t* o = gu16 + row * N + byte * 4;
-#pragma unroll
-        for (int k = 0; k < 4; ++k) { const float v = (float) (((c >> (2 * k)) & 3) - 1) * d; o[k] = HALF ? hf(v) : bf(v); }
+        const int64_t row = i / BLOB_ROW_GU, byte = i - row * BLOB_ROW_GU;
+        dequant4(blob[i], blob + O_GU_SC + (size_t) (row * BLOB_SC_GU + (byte >> 4)) * 2, gu16 + row * N + (byte << 2));
     } else if (i < n_gu + n_d) {
-        const int64_t j = i - n_gu, row = j / BLOB_ROW_D, byte = j % BLOB_ROW_D;
-        const uint8_t c = blob[O_D_CODES + row * BLOB_ROW_D + byte];
-        const uint8_t* sp = blob + O_D_SC + (size_t) (row * BLOB_SC_D + (byte * 4) / 64) * 2;
-        const float d = __half2float(__ushort_as_half((uint16_t) (sp[0] | (sp[1] << 8))));
-        uint16_t* o = d16 + row * FFC + byte * 4;
-#pragma unroll
-        for (int k = 0; k < 4; ++k) { const float v = (float) (((c >> (2 * k)) & 3) - 1) * d; o[k] = HALF ? hf(v) : bf(v); }
+        const int64_t j = i - n_gu, row = j / BLOB_ROW_D, byte = j - row * BLOB_ROW_D;
+        dequant4(blob[O_D_CODES + j], blob + O_D_SC + (size_t) (row * BLOB_SC_D + (byte >> 4)) * 2, d16 + row * FFC + (byte << 2));
     }
 }
 __global__ void __launch_bounds__(256, 4) swiglu_il_kernel(const float* __restrict__ gu, uint16_t* __restrict__ h16, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * FFC) return;
-    const int64_t r = i / FFC, k = i % FFC;
+    const int64_t r = i / FFC, k = i - r * FFC;
     const float g = gu[r * (2 * FFC) + 2 * k], u = gu[r * (2 * FFC) + 2 * k + 1];
     h16[i] = hf_sat(g / (1.0f + __expf(-g)) * u);
 }
@@ -99,7 +94,7 @@ __global__ void __launch_bounds__(256, 4) swiglu_split_f16_kernel(const float* _
                                         bool interleaved) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * n_ff) return;
-    const int64_t r = i / n_ff, k = i % n_ff;
+    const int64_t r = i / n_ff, k = i - r * n_ff;
     const float* row = gu + r * 2 * n_ff;
     const float g = interleaved ? row[2 * k] : row[k], u = interleaved ? row[2 * k + 1] : row[n_ff + k];
     h16[i] = hf_sat(g / (1.0f + __expf(-g)) * u);
@@ -114,9 +109,9 @@ __global__ void __launch_bounds__(256, 4) swiglu_pair_kernel(const float* __rest
 __global__ void __launch_bounds__(256, 4) gather_rows16_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ src,
                                      uint16_t* __restrict__ dst, int64_t n, int64_t width) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // one uint4 (8 bf16)
-    const int64_t per = width / 8;
+    const int64_t per = width >> 3;
     if (i >= n * per) return;
-    const int64_t r = i / per, j = i % per;
+    const int64_t r = i / per, j = i - r * per;
     reinterpret_cast<uint4*>(dst)[r * per + j] = reinterpret_cast<const uint4*>(x)[(int64_t) src[r] * per + j];
 }
 __global__ void __launch_bounds__(256, 4) moe_combine_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
@@ -125,7 +120,7 @@ __global__ void __launch_bounds__(256, 4) moe_combine_kernel(const float* __rest
                                    const float* __restrict__ row_sd) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * N) return;
-    const int64_t t = i / N, d = i % N;
+    const int64_t t = i / N, d = i - t * N;
     float s = 0.0f;
 #pragma unroll
     for (int k = 0; k < KU; ++k) {
@@ -143,8 +138,9 @@ __global__ void __launch_bounds__(256, 4) moe_combine4_kernel(const float* __res
                                     const float* __restrict__ sg, float4* __restrict__ bo, int64_t T,
                                     const float* __restrict__ row_sd) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // float4 index
-    if (i >= T * (N / 4)) return;
-    const int64_t t = i / (N / 4), d = (i % (N / 4)) * 4;
+    constexpr int64_t N4 = N >> 2;
+    if (i >= T * N4) return;
+    const int64_t t = i / N4, d = (i - t * N4) << 2;
     float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float4 v[KU];
     float ww[KU];
@@ -174,8 +170,9 @@ __global__ void __launch_bounds__(256, 4) moe_combine16_kernel(const uint16_t* _
                                      const float* __restrict__ w, const float4* __restrict__ shared,
                                      const float* __restrict__ sg, float4* __restrict__ bo, int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // float4 index
-    if (i >= T * (N / 4)) return;
-    const int64_t t = i / (N / 4), d = (i % (N / 4)) * 4;
+    constexpr int64_t N4 = N >> 2;
+    if (i >= T * N4) return;
+    const int64_t t = i / N4, d = (i - t * N4) << 2;
     uint2 raw[KU];
     float ww[KU];
 #pragma unroll
@@ -229,22 +226,27 @@ __global__ void __launch_bounds__(256, 4) rms_rows_kernel(float* __restrict__ x,
 // no table applies - the default - so the default kernel is 0.1.31's code exactly (the table read is not in it;
 // with it merely skipped at run time, the compiled default path changed its results).
 template <bool TAB>
+__device__ __forceinline__ void rope_pair_cs(strata::kernels::RopeTab rt, const int32_t* mtab, int pos, int pair,
+                                             float theta_scale, float freq_scale, float corr_low, float corr_high,
+                                             float ext_factor, float mscale, float& c, float& s) {
+    const int mp = strata::kernels::mrope_pos(mtab, pos, pair);
+    if (!(TAB && strata::kernels::rope_tab_cs(rt, mp, pair, c, s))) {
+        const float theta_extrap = (float) mp * powf(theta_scale, (float) pair);
+        strata::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
+                                           pair, c, s);
+    }
+}
+template <bool TAB>
 __global__ void __launch_bounds__(32, 8) rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, int64_t ld, int64_t pos0,
                             float theta_scale, float freq_scale, float corr_low, float corr_high,
                             float ext_factor, float mscale, const int32_t* __restrict__ mtab,
                             strata::kernels::RopeTab rt) {
     const int64_t row = blockIdx.x;             // t * heads + h
     const int pair = threadIdx.x;               // 0..31
-    const int64_t t = row / heads, h = row % heads;
+    const int64_t t = row / heads, h = row - t * heads;
     float* p = x + t * ld + h * dim;
     float c, s;
-    if (!(TAB && strata::kernels::rope_tab_cs(rt, strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair, c,
-                                              s))) {
-        const float theta_extrap =
-            (float) strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair) * powf(theta_scale, (float) pair);
-        strata::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
-                                           pair, c, s);
-    }
+    rope_pair_cs<TAB>(rt, mtab, (int) (pos0 + t), pair, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, c, s);
     const float a = p[pair], b = p[pair + 32];
     p[pair] = a * c - b * s;
     p[pair + 32] = a * s + b * c;
@@ -268,7 +270,7 @@ __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int
     __shared__ float sh[32];
     __shared__ float sv[256];
     const int64_t row = blockIdx.x;             // t * heads + h
-    const int64_t t = row / heads, h = row % heads;
+    const int64_t t = row / heads, h = row - t * heads;
     const int tid = threadIdx.x;
     const float x = tid < dim ? in[t * in_ts + h * in_hs + tid] : 0.0f;
     // rms_rows_kernel: ss += r[c] * r[c] from 0, one column a thread (dim <= 256) = the rounded square.  The empty asm makes the
@@ -286,13 +288,7 @@ __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int
     if (tid < 32) {                             // rope_kernel: one thread a (pair, pair + 32)
         const int pair = tid;
         float c, s;
-        if (!(TAB && strata::kernels::rope_tab_cs(rt, strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair, c,
-                                                  s))) {
-            const float theta_extrap =
-                (float) strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair) * powf(theta_scale, (float) pair);
-            strata::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
-                                               pair, c, s);
-        }
+        rope_pair_cs<TAB>(rt, mtab, (int) (pos0 + t), pair, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, c, s);
         const float a = sv[pair], b = sv[pair + 32];
         o[pair] = a * c - b * s;
         o[pair + 32] = a * s + b * c;
@@ -303,14 +299,14 @@ __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int
 __global__ void __launch_bounds__(256, 4) split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * 24 * 256) return;
-    const int64_t t = i / (24 * 256), h = (i / 256) % 24, d = i % 256;
+    const int64_t qh = i >> 8, d = i & 255, t = qh / 24, h = qh - t * 24;
     q[i] = qf[t * 24 * 512 + h * 512 + d];
 }
 __global__ void __launch_bounds__(256, 4) gate_attn_kernel(const float* __restrict__ a, const float* __restrict__ qf, uint16_t* __restrict__ o16,
                                  int64_t T, int64_t ld16) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * 24 * 256) return;
-    const int64_t t = i / (24 * 256), h = (i / 256) % 24, d = i % 256;
+    const int64_t qh = i >> 8, d = i & 255, t = qh / 24, h = qh - t * 24;
     o16[t * ld16 + h * 256 + d] = hf(a[i] * (1.0f / (1.0f + expf(-qf[t * 24 * 512 + h * 512 + 256 + d]))));
 }
 
@@ -326,9 +322,11 @@ __global__ void __launch_bounds__(64, 8) kv_append_kernel(const float* __restric
     const int d = g * 64 + threadIdx.x;
     const float x = (is_v ? V : K)[t * 512 + kvh * 256 + d];
     const int64_t pos = pos0 + t;
-    const int64_t page = table[pos / page_size];
-    const int64_t row = (page * 2 + kvh) * page_size + pos % page_size;
-    const int64_t row_id = ((pos / page_size) * 2 + kvh) * page_size + pos % page_size;
+    const int64_t pg_idx = pos / page_size;
+    const int64_t pg_off = pos - pg_idx * page_size;
+    const int64_t page = table[pg_idx];
+    const int64_t row = (page * 2 + kvh) * page_size + pg_off;
+    const int64_t row_id = (pg_idx * 2 + kvh) * page_size + pg_off;
     if (k_pool != nullptr) {
         const uint16_t h = hf(x);
         if (page >= 0) (is_v ? v_pool : k_pool)[row * 256 + d] = h;
@@ -399,11 +397,13 @@ __device__ __forceinline__ um_f8 um_wmma(um_b16 a, um_b16 b, um_f8 c) {
 #endif
 }
 constexpr int UM_T = 256, UM_D = 16, UM_LD = LR + 8;   // a block: 256 tokens x 16 columns x the 4 streams
-__device__ __forceinline__ um_b16 um_frag(const uint16_t* p) {   // 16 BF16 (32 bytes, 16-byte aligned)
+template <typename Vec>
+__device__ __forceinline__ Vec um_frag_t(const uint16_t* p) {   // 16 x 16-bit (32 bytes, 16-byte aligned)
     const uint4 a = *reinterpret_cast<const uint4*>(p), b = *reinterpret_cast<const uint4*>(p + 8);
     const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-    return __builtin_bit_cast(um_b16, w);
+    return __builtin_bit_cast(Vec, w);
 }
+__device__ __forceinline__ um_b16 um_frag(const uint16_t* p) { return um_frag_t<um_b16>(p); }
 // The FP16 prompt path (g_act_f16, STRATA_HIP_PROMPT_F16=1): lo16 holds FP16 bits, so the same product runs on the FP16 matrix-core
 // builtin; the BF16 w_up rows are converted to FP16 while they are staged (bf_to_hf_conv, the conversion the FP16 GEMM route applies;
 // a BF16 value is exact in FP16 above 6e-5).  FP32 accumulate, same K order as the BF16 kernel.
@@ -415,11 +415,7 @@ __device__ __forceinline__ um_f8 um_wmma_h(um_h16 a, um_h16 b, um_f8 c) {
     (void) a; (void) b; return c;   // not a gfx11 device pass: never launched (runtime gate)
 #endif
 }
-__device__ __forceinline__ um_h16 um_frag_h(const uint16_t* p) {   // 16 FP16 (32 bytes, 16-byte aligned)
-    const uint4 a = *reinterpret_cast<const uint4*>(p), b = *reinterpret_cast<const uint4*>(p + 8);
-    const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-    return __builtin_bit_cast(um_h16, w);
-}
+__device__ __forceinline__ um_h16 um_frag_h(const uint16_t* p) { return um_frag_t<um_h16>(p); }
 // The block's w_up rows (16 columns x 4 streams x all 320 k) are staged in LDS once; each wave streams its own 16
 // tokens' lo16 rows from global memory (every A fragment feeds the 4 streams' WMMAs) - one barrier per block.
 template <bool Swizzle = false>
@@ -439,9 +435,10 @@ __global__ void __launch_bounds__(512) gr_upmix_kernel(const uint16_t* __restric
     const int64_t t0 = (int64_t) t_blk * UM_T + 16 * wave;
     const int d0 = d_blk * UM_D;
     const bool f16 = g_act_f16 != 0;   // uniform: the FP16 prompt path
-    for (int i = tid; i < HC * UM_D * (LR / 8); i += 512) {
-        const int rr = i / (LR / 8), q = i % (LR / 8);
-        const int c = rr / UM_D, dd = rr % UM_D;
+    constexpr int LR8 = LR >> 3;
+    for (int i = tid; i < HC * UM_D * LR8; i += 512) {
+        const int rr = i / LR8, q = i - rr * LR8;
+        const int c = rr >> 4, dd = rr & 15;
         uint4 v = *reinterpret_cast<const uint4*>(wu + (size_t) (c * N + d0 + dd) * LR + 8 * q);
         if (f16) {
             uint32_t* w32 = reinterpret_cast<uint32_t*>(&v);
@@ -532,14 +529,14 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
         if (t < T) uc_pf_l2(R + t * D + (i % HC) * N + d0);
     }
     auto stage = [&](int kc, int buf) {
-        for (int i = tid; i < UC_BM * (UC_KC / 8); i += 256) {
-            const int r = i / (UC_KC / 8), q = i % (UC_KC / 8);
+        for (int i = tid; i < UC_BM * (UC_KC >> 3); i += 256) {
+            const int r = i >> 2, q = i & 3;
             const int64_t t = t0 + r < T ? t0 + r : T - 1;
-            uc_cp16(&sA[buf][r][q * 8], lo16 + t * LR + kc * UC_KC + q * 8);
+            uc_cp16(&sA[buf][r][q << 3], lo16 + t * LR + kc * UC_KC + (q << 3));
         }
-        for (int i = tid; i < HC * UC_BD * (UC_KC / 8); i += 256) {
-            const int r = i / (UC_KC / 8), q = i % (UC_KC / 8);
-            uc_cp16(&sB[buf][r][q * 8], wu + ((int64_t) (r / UC_BD) * N + d0 + r % UC_BD) * LR + kc * UC_KC + q * 8);
+        for (int i = tid; i < HC * UC_BD * (UC_KC >> 3); i += 256) {
+            const int r = i >> 2, q = i & 3;
+            uc_cp16(&sB[buf][r][q << 3], wu + ((int64_t) (r >> 5) * N + d0 + (r & 31)) * LR + kc * UC_KC + (q << 3));
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };

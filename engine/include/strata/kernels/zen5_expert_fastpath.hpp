@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -128,7 +129,12 @@ inline size_t round_up_size(size_t value, size_t alignment) noexcept {
         return value;
     }
     const size_t rem = value % alignment;
-    return rem == 0 ? value : (value + (alignment - rem));
+    if (rem == 0) return value;
+    const size_t pad = alignment - rem;
+    if (value > (std::numeric_limits<size_t>::max)() - pad) {
+        return 0;
+    }
+    return value + pad;
 }
 
 }  // namespace detail
@@ -148,8 +154,8 @@ inline LargePageBuffer alloc_large_page_buffer(
         if (min_large_page > 0) {
             const size_t lp_size = static_cast<size_t>(min_large_page);
             const size_t aligned = detail::round_up_size(bytes, lp_size);
-            void* p = VirtualAlloc(
-                nullptr, aligned, MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES, PAGE_READWRITE);
+            void* p = aligned > 0 ? VirtualAlloc(
+                nullptr, aligned, MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES, PAGE_READWRITE) : nullptr;
             if (p != nullptr) {
                 buf.ptr              = p;
                 buf.allocated_bytes  = aligned;
@@ -164,7 +170,7 @@ inline LargePageBuffer alloc_large_page_buffer(
     GetSystemInfo(&si);
     const size_t page_size = si.dwPageSize > 0 ? static_cast<size_t>(si.dwPageSize) : 4096u;
     const size_t aligned = detail::round_up_size(bytes, page_size);
-    void* p = VirtualAlloc(nullptr, aligned, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    void* p = aligned > 0 ? VirtualAlloc(nullptr, aligned, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) : nullptr;
     if (p != nullptr) {
         buf.ptr             = p;
         buf.allocated_bytes = aligned;
@@ -178,7 +184,7 @@ inline LargePageBuffer alloc_large_page_buffer(
 
     if (allow_large_pages) {
         const size_t aligned = detail::round_up_size(bytes, kLargePageBytes);
-        void* p = mmap(nullptr, aligned, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void* p = aligned > 0 ? mmap(nullptr, aligned, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : MAP_FAILED;
         if (p != MAP_FAILED) {
             bool huge_ok = false;
 #  if defined(MADV_HUGEPAGE)
@@ -198,7 +204,7 @@ inline LargePageBuffer alloc_large_page_buffer(
     const size_t fallback_align = base_page >= 64u ? base_page : 64u;
     const size_t aligned = detail::round_up_size(bytes, fallback_align);
     void* p = nullptr;
-    if (posix_memalign(&p, fallback_align, aligned) == 0 && p != nullptr) {
+    if (aligned > 0 && posix_memalign(&p, fallback_align, aligned) == 0 && p != nullptr) {
         buf.ptr             = p;
         buf.allocated_bytes = aligned;
         buf.page_size_bytes = fallback_align;
@@ -265,7 +271,7 @@ inline void prefetch_row_lines(
         return;
     }
     const auto* base = static_cast<const uint8_t*>(ptr);
-    const size_t n_lines = (bytes + kZen5CacheLineBytes - 1u) / kZen5CacheLineBytes;
+    const size_t n_lines = (bytes - 1u) / kZen5CacheLineBytes + 1u;
     const size_t limit = n_lines < max_lines ? n_lines : max_lines;
     for (size_t i = 0; i < limit; ++i) {
         const uint8_t* addr = base + i * kZen5CacheLineBytes;
@@ -297,10 +303,15 @@ inline constexpr Zen5TilePlan plan_zen5_l2_tile(
         return plan;
     }
     const int eff_tokens = n_tokens > 0 ? n_tokens : 1;
-    const size_t act_bytes = static_cast<size_t>(eff_tokens) * act_bytes_per_token;
+    const size_t eff_tok_sz = static_cast<size_t>(eff_tokens);
+    constexpr size_t kSizeMax = (std::numeric_limits<size_t>::max)();
+    const size_t act_bytes =
+        (act_bytes_per_token == 0 || eff_tok_sz <= kSizeMax / act_bytes_per_token)
+            ? (eff_tok_sz * act_bytes_per_token)
+            : kSizeMax;
     constexpr size_t kMinWeightBudget = 256u * 1024u;
     const size_t avail_weight_bytes =
-        (l2_budget_bytes > act_bytes + kMinWeightBudget)
+        (act_bytes <= kSizeMax - kMinWeightBudget && l2_budget_bytes > act_bytes + kMinWeightBudget)
             ? (l2_budget_bytes - act_bytes)
             : kMinWeightBudget;
 
@@ -327,7 +338,11 @@ inline constexpr Zen5TilePlan plan_zen5_l2_tile(
 
     plan.tile_rows = rows;
     plan.prefetch_distance_bytes = (pf_dist / kZen5CacheLineBytes) * kZen5CacheLineBytes;
-    plan.estimated_l2_bytes = static_cast<size_t>(rows) * row_bytes + act_bytes;
+    const size_t rows_sz = static_cast<size_t>(rows);
+    const size_t weight_bytes =
+        (row_bytes == 0 || rows_sz <= kSizeMax / row_bytes) ? (rows_sz * row_bytes) : kSizeMax;
+    plan.estimated_l2_bytes =
+        (weight_bytes <= kSizeMax - act_bytes) ? (weight_bytes + act_bytes) : kSizeMax;
     plan.fits_l2 = plan.estimated_l2_bytes <= kZen5L2Bytes;
     return plan;
 }
@@ -411,23 +426,33 @@ inline void quantize_row_q8_0(
     const float* src,
     BlockQ8_0* dst,
     int n_in) noexcept {
+    if (src == nullptr || dst == nullptr || n_in <= 0) {
+        return;
+    }
     const int n_blocks = n_in / kQ8_0BlockSize;
     for (int b = 0; b < n_blocks; ++b) {
         const float* x = src + static_cast<size_t>(b) * kQ8_0BlockSize;
         float amax = 0.0f;
         for (int i = 0; i < kQ8_0BlockSize; ++i) {
+            if (!std::isfinite(x[i])) continue;
             const float v = std::fabs(x[i]);
             if (v > amax) {
                 amax = v;
             }
         }
         const float d = amax / 127.0f;
-        const float id = d != 0.0f ? (1.0f / d) : 0.0f;
+        const float id = (d > 0.0f && std::isfinite(d)) ? (1.0f / d) : 0.0f;
         dst[b].d = d;
         for (int i = 0; i < kQ8_0BlockSize; ++i) {
-            const int q = static_cast<int>(std::lrint(x[i] * id));
-            const int clamped = q < -127 ? -127 : (q > 127 ? 127 : q);
-            dst[b].qs[i] = static_cast<int8_t>(clamped);
+            if (!std::isfinite(x[i]) || id == 0.0f) {
+                dst[b].qs[i] = 0;
+                continue;
+            }
+            const float scaled = x[i] * id;
+            const int q = std::isfinite(scaled)
+                              ? static_cast<int>(std::lrint(std::clamp(scaled, -127.0f, 127.0f)))
+                              : 0;
+            dst[b].qs[i] = static_cast<int8_t>(q);
         }
     }
 }
@@ -602,9 +627,10 @@ inline void zen5_gemv_q8_0_multicol_tiled(
     const Zen5TilePlan tile = plan_zen5_l2_tile(row_bytes, n_out, M, act_bytes);
     const int step_rows = tile.tile_rows > 0 ? tile.tile_rows : n_out;
 
-    for (int r0 = 0; r0 < n_out; r0 += step_rows) {
-        const int r1 = (r0 + step_rows < n_out) ? (r0 + step_rows) : n_out;
+    for (int r0 = 0; r0 < n_out; ) {
+        const int r1 = (step_rows < n_out - r0) ? (r0 + step_rows) : n_out;
         detail::gemv_q8_0_multicol_range(weights, x, y, n_in, n_out, M, r0, r1, use_nta_prefetch);
+        r0 = r1;
     }
 }
 

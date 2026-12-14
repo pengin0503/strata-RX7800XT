@@ -444,8 +444,8 @@ inline void dequant_row_q5_0_avx512(const uint8_t* __restrict row, uint32_t dim,
         const __m512i q32 = _mm512_cvtepu8_epi32(qs);
         const __m512i lo4 = _mm512_and_si512(q32, mask_nib);
         const __m512i hi4 = _mm512_srli_epi32(q32, 4);
-        const __m512i xlo = _mm512_sub_epi32(_mm512_mask_or_epi32(lo4, static_cast<__mmask16>(h & 0xFFFFu), lo4, bit4), bit4);
-        const __m512i xhi = _mm512_sub_epi32(_mm512_mask_or_epi32(hi4, static_cast<__mmask16>(h >> 16),      hi4, bit4), bit4);
+        const __m512i xlo = _mm512_mask_sub_epi32(lo4, static_cast<__mmask16>(~(h & 0xFFFFu)), lo4, bit4);
+        const __m512i xhi = _mm512_mask_sub_epi32(hi4, static_cast<__mmask16>(~(h >> 16)),      hi4, bit4);
         float* dst = out + static_cast<size_t>(b) * 32u;
         _mm512_storeu_ps(dst,      _mm512_mul_ps(_mm512_cvtepi32_ps(xlo), vd));
         _mm512_storeu_ps(dst + 16, _mm512_mul_ps(_mm512_cvtepi32_ps(xhi), vd));
@@ -590,14 +590,23 @@ inline void dequant_row_avx512(const uint8_t* __restrict row, uint32_t dim, Tabl
 // 5. Software Prefetch + Direct-from-RAM Gather/Dequant (Zero Intermediate Copy)
 // -----------------------------------------------------------------------------
 
-inline void prefetch_row_t0(const uint8_t* ptr, uint32_t row_bytes) noexcept {
+template <auto Hint>
+inline void prefetch_row_hint(const uint8_t* ptr, uint32_t row_bytes) noexcept {
 #if STRATA_ZEN5_X86
     for (uint32_t off = 0; off < row_bytes; off += 64u) {
-        _mm_prefetch(reinterpret_cast<const char*>(ptr + off), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char*>(ptr + off), Hint);
     }
     if (row_bytes > 0u) {
-        _mm_prefetch(reinterpret_cast<const char*>(ptr + row_bytes - 1u), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char*>(ptr + row_bytes - 1u), Hint);
     }
+#else
+    (void)ptr; (void)row_bytes;
+#endif
+}
+
+inline void prefetch_row_t0(const uint8_t* ptr, uint32_t row_bytes) noexcept {
+#if STRATA_ZEN5_X86
+    prefetch_row_hint<_MM_HINT_T0>(ptr, row_bytes);
 #else
     (void)ptr; (void)row_bytes;
 #endif
@@ -605,12 +614,7 @@ inline void prefetch_row_t0(const uint8_t* ptr, uint32_t row_bytes) noexcept {
 
 inline void prefetch_row_t1(const uint8_t* ptr, uint32_t row_bytes) noexcept {
 #if STRATA_ZEN5_X86
-    for (uint32_t off = 0; off < row_bytes; off += 64u) {
-        _mm_prefetch(reinterpret_cast<const char*>(ptr + off), _MM_HINT_T1);
-    }
-    if (row_bytes > 0u) {
-        _mm_prefetch(reinterpret_cast<const char*>(ptr + row_bytes - 1u), _MM_HINT_T1);
-    }
+    prefetch_row_hint<_MM_HINT_T1>(ptr, row_bytes);
 #else
     (void)ptr; (void)row_bytes;
 #endif
@@ -684,7 +688,7 @@ inline void gather_dequant_ram_table(
         float* const dst = out_f32 + i * static_cast<size_t>(dim);
         const uint64_t rid = static_cast<uint64_t>(row_ids[i]);
         if (rid >= table_rows) {
-            std::memset(dst, 0, static_cast<size_t>(dim) * sizeof(float));
+            std::memset(dst, 0, row_f32_bytes);
             continue;
         }
         const uint8_t* const src = base + rid * static_cast<uint64_t>(rb);
@@ -715,8 +719,8 @@ public:
 #if defined(_WIN32)
         if (try_large_pages) {
             const SIZE_T min_lp = GetLargePageMinimum();
-            if (min_lp > 0u) {
-                const SIZE_T rounded = ((bytes + min_lp - 1u) / min_lp) * min_lp;
+            if (min_lp > 0u && bytes <= (std::numeric_limits<SIZE_T>::max)() - (min_lp - 1u)) {
+                const SIZE_T rounded = ((static_cast<SIZE_T>(bytes) + min_lp - 1u) / min_lp) * min_lp;
                 void* p = VirtualAlloc(nullptr, rounded, MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES, PAGE_READWRITE);
                 if (p != nullptr) {
                     data_ = static_cast<uint8_t*>(p);
@@ -835,11 +839,12 @@ public:
         if (raw_bytes > (std::numeric_limits<size_t>::max)() - (kSlotAlign - 1u)) return false;
         const size_t aligned_bytes = ((raw_bytes + kSlotAlign - 1u) / kSlotAlign) * kSlotAlign;
         slot_floats_ = max_floats_per_slot;
-        bool all_pinned = (ops_.alloc_pinned != nullptr);
+        const bool can_pin = (ops_.alloc_pinned != nullptr && ops_.free_pinned != nullptr);
+        bool all_pinned = can_pin;
         for (size_t s = 0; s < kSlots; ++s) {
             void* p = nullptr;
             bool pinned_this = false;
-            if (ops_.alloc_pinned != nullptr) {
+            if (can_pin) {
                 p = ops_.alloc_pinned(aligned_bytes);
                 pinned_this = (p != nullptr);
             }

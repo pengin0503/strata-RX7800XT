@@ -6,10 +6,11 @@ launch-aware extras: a Connect view (key 7) and a quit question (keep serving in
 
 from __future__ import annotations
 
+import json
 import math
 import sys
 import threading
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -110,15 +111,17 @@ class Ctx:
                     pass
         threading.Thread(target=run, daemon=True, name="offline-check").start()
 
+    def _settings_key(self, extra: Any = None) -> str | None:
+        try:
+            payload = asdict(self.settings) if extra is None else [asdict(self.settings), extra]
+            return json.dumps(payload, sort_keys=True, default=str)
+        except Exception:                                    # noqa: BLE001
+            return None
+
     def download_plan(self) -> dict | None:
         """What this launch would download (Runner.download_plan: the model's missing files, the draft layer, the picture reader, the DFlash2 drafter,
         the engine), worked out once per set of choices. None when it cannot be worked out. The Save screen lists it (T2)."""
-        import dataclasses
-        import json
-        try:
-            key = json.dumps(dataclasses.asdict(self.settings), sort_keys=True, default=str)
-        except Exception:                                    # noqa: BLE001
-            key = None
+        key = self._settings_key()
         cached = getattr(self, "_plan", None)
         if key is not None and cached is not None and cached[0] == key:
             return cached[1]
@@ -137,12 +140,7 @@ class Ctx:
     def drafter_term(self) -> str:
         """What the drafter this launch will use is called in a sentence: "the DFlash2 drafter", "the draft layer" (the MTP) or "" (Off). One term for one case (0217 items 9 and 10: Save and the
         Folder step said "the draft layer" next to "the DFlash2 drafter"). Worked out once per set of choices."""
-        import dataclasses
-        import json
-        try:
-            key = json.dumps(dataclasses.asdict(self.settings), sort_keys=True, default=str)
-        except Exception:                                    # noqa: BLE001
-            key = None
+        key = self._settings_key()
         cached = getattr(self, "_term", None)
         if key is not None and cached is not None and cached[0] == key:
             return cached[1]
@@ -373,12 +371,7 @@ class Ctx:
         cfg = self.base_config()
         if cfg is None:
             return self._runtime_line() + "   (the engine command is shown once the model is installed)"
-        try:
-            import dataclasses
-            import json
-            key = json.dumps([dataclasses.asdict(s), cfg], sort_keys=True, default=str)
-        except Exception:                                    # noqa: BLE001 - not cacheable: work it out every time, as before
-            key = None
+        key = self._settings_key(cfg)
         if key is not None and self._cmd is not None and self._cmd[0] == key:
             command = self._cmd[1]
         else:
@@ -419,7 +412,6 @@ class LaunchApp(App):
     def __init__(self, ctx: Ctx, *, auto_run: bool = False) -> None:
         super().__init__()
         self.ctx = ctx
-        self.history: list[str] = []
         self.result: Result | None = None
         self.stopped_after_save = False
         self.cancel = threading.Event()
@@ -707,9 +699,8 @@ def run_tui(settings: S.LaunchSettings | None, *, catalog: Catalog | None = None
     rows = catalog.rows(computer.raw, own=(settings.family, settings.model) if settings is not None and settings.model_path and settings.family and settings.model else None)
     from strata_cli.launch.cmd import apply_defaults
     s = settings or S.LaunchSettings()
-    notes: list[S.Notice] = []
     if settings is not None:
-        s, notes = apply_defaults(s, catalog)
+        s, _notes = apply_defaults(s, catalog)
         if not s.name:
             s.name = f"{s.model or 'model'} {S.context_label(s.context)}"
         if save:

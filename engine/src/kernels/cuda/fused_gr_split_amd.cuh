@@ -478,13 +478,9 @@ constexpr bool kV70Shape = LR == 320 && HC == 4 && (D / 8) % 32 == 0 && N % V70_
 #define STRATA_GR_V70_DEVICE 1
 #endif
 __device__ __forceinline__ float v70_xor8(float v) {
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    return strata::kernels::s26ts::tplain<4>(v);
-#else
 #pragma unroll
     for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
-#endif
 }
 template <int T>
 __global__ void __launch_bounds__(32 * T) gr_down_ts_kernel(GrMulti m) {
@@ -528,10 +524,11 @@ __global__ void __launch_bounds__(32 * V70_UC * T) gr_up_ts_kernel(GrMulti m) {
 #if STRATA_GR_V70_DEVICE
     if constexpr (kV70Shape) {   // LR 320: chunks 0..31 in 4 steps of 8, the tail chunk 32 + j (as gr_up_fast_kernel)
         constexpr int UC = V70_UC, NT = 32 * UC * T;
+        static_assert(UC == 2, "V70_UC bit-shift geometry");
         __shared__ __align__(16) float lo[T][LR];
         __shared__ float g[T][HC][UC];
         const int t = threadIdx.x, j = t & 7, grp = t >> 3;
-        const int k = grp % T, r = grp / T, c = r / UC, dd = r - c * UC, d0 = blockIdx.x * UC, i = c * N + d0 + dd;
+        const int k = grp % T, r = grp / T, c = r >> 1, dd = r & 1, d0 = blockIdx.x * UC, i = c * N + d0 + dd;
         const FusedGrArgs& a = m.a[k];
         const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
         uint4 w[5];
@@ -565,7 +562,7 @@ __global__ void __launch_bounds__(32 * V70_UC * T) gr_up_ts_kernel(GrMulti m) {
         }
         __syncthreads();
         for (int x = t; x < T * UC; x += NT) {
-            const int kk = x / UC, col = x - kk * UC;
+            const int kk = x >> 1, col = x & 1;
             float s = 0.0f;
 #pragma unroll
             for (int cc = 0; cc < HC; ++cc) s += g[kk][cc][col];
@@ -660,6 +657,18 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
     const size_t per_tok = (staged ? (size_t) 2 * H_TILE : (size_t) tv) * sizeof(float);
     const bool no_multi_gr = fgr_env_bool_tri("STRATA_NO_MULTI_GR") == 1;
     const bool exact_t = !no_multi_gr;
+    const bool down_max4 = gr_down_max4();
+    auto dispatch_exact_t6 = [](int t_val, bool exact, auto&& fn) {
+        switch (exact ? t_val : kFusedGrMaxT) {
+            case 1:  fn(std::integral_constant<int, 1>{}, std::true_type{}); break;
+            case 2:  fn(std::integral_constant<int, 2>{}, std::true_type{}); break;
+            case 3:  fn(std::integral_constant<int, 3>{}, std::true_type{}); break;
+            case 4:  fn(std::integral_constant<int, 4>{}, std::true_type{}); break;
+            case 5:  fn(std::integral_constant<int, 5>{}, std::true_type{}); break;
+            case 6:  fn(std::integral_constant<int, 6>{}, std::true_type{}); break;
+            default: fn(std::integral_constant<int, kFusedGrMaxT>{}, std::false_type{}); break;
+        }
+    };
     for (int c0 = 0; c0 < n_tok; c0 += chunk_tok) {
         const int ct = n_tok - c0 < chunk_tok ? n_tok - c0 : chunk_tok;
         GrMulti c{};
@@ -673,8 +682,7 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
         const size_t smem = (size_t) ct * per_tok;
         // #443, STRATA_GR_DOWN_MAX4: launches of up to 4 tokens hold 4 tokens' sums per thread instead of
         // kFusedGrMaxT - the same tile, block size, accumulation order and plain/split/staged path, so the same bits
-        // (decided once per device: this runs per layer when decode is not captured)
-        const bool max4 = ct <= 4 && gr_down_max4();
+        const bool max4 = ct <= 4 && down_max4;
         if (staged) {
             // #783 PR-g (stuchapin909): a launch of exactly ct <= 6 tokens is its own instantiation, the loop bounds
             // are compile-time (the same sums in the same order); STRATA_NO_MULTI_GR=1 keeps the generic kernels
@@ -685,14 +693,11 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
                 if (tg == 1) gr_down_staged_kernel<1, true><<<grid, THREADS, sm_g, st>>>(c);
                 else if (tg == 2) gr_down_staged_kernel<2, true><<<grid, THREADS, sm_g, st>>>(c);
                 else gr_down_staged_kernel<3, true><<<grid, THREADS, sm_g, st>>>(c);
-            } else
-            if (exact_t && ct == 1) gr_down_staged_kernel<1, true><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c);
-            else if (exact_t && ct == 2) gr_down_staged_kernel<2, true><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c);
-            else if (exact_t && ct == 3) gr_down_staged_kernel<3, true><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c);
-            else if (exact_t && ct == 4) gr_down_staged_kernel<4, true><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c);
-            else if (exact_t && ct == 5) gr_down_staged_kernel<5, true><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c);
-            else if (exact_t && ct == 6) gr_down_staged_kernel<6, true><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c);
-            else if (max4) gr_down_staged_kernel<4><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c);
+            } else if (exact_t && ct >= 1 && ct <= 6) {
+                dispatch_exact_t6(ct, true, [&](auto tk, auto ex) {
+                    gr_down_staged_kernel<decltype(tk)::value, decltype(ex)::value><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c);
+                });
+            } else if (max4) gr_down_staged_kernel<4><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c);
             else gr_down_staged_kernel<><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c);
         } else if (tv == (N / 2)) {
             if (q8w) {   // STRATA_HC_REQ8
@@ -712,15 +717,9 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
     // 149-cuda: the wide up read (test arm; STRATA_GR_UP_WIDE=1).  The q8_1 tail of S26 needs the 16-column
     // blocks, so the wide kernel is only used when no q8_1 image is written.
     if (!q8w && m.a[0].q8_mixed == nullptr && gr_up_wide_on()) {
-        switch (no_multi_gr ? kFusedGrMaxT : n_tok) {
-            case 1: gr_up_wide_kernel<1, true><<<UPW_BLOCKS, THREADS, 0, st>>>(m); break;
-            case 2: gr_up_wide_kernel<2, true><<<UPW_BLOCKS, THREADS, 0, st>>>(m); break;
-            case 3: gr_up_wide_kernel<3, true><<<UPW_BLOCKS, THREADS, 0, st>>>(m); break;
-            case 4: gr_up_wide_kernel<4, true><<<UPW_BLOCKS, THREADS, 0, st>>>(m); break;
-            case 5: gr_up_wide_kernel<5, true><<<UPW_BLOCKS, THREADS, 0, st>>>(m); break;
-            case 6: gr_up_wide_kernel<6, true><<<UPW_BLOCKS, THREADS, 0, st>>>(m); break;
-            default: gr_up_wide_kernel<kFusedGrMaxT, false><<<UPW_BLOCKS, THREADS, 0, st>>>(m); break;
-        }
+        dispatch_exact_t6(n_tok, exact_t, [&](auto tk, auto ex) {
+            gr_up_wide_kernel<decltype(tk)::value, decltype(ex)::value><<<UPW_BLOCKS, THREADS, 0, st>>>(m);
+        });
     } else
 #if STRATA_GR_FAST_BUILD
     if (fast && !q8w) gr_up_fast_kernel<<<UPM_BLOCKS, THREADS, 0, st>>>(m);
@@ -728,45 +727,26 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
 #endif
 #if !STRATA_GR_FAST_BUILD
     if (!q8w && m.a[0].q8_mixed != nullptr && qfuse_hc_local()) {
-        switch (no_multi_gr ? kFusedGrMaxT : n_tok) {
-            case 1: gr_up_q32_kernel<1, true><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m); break;
-            case 2: gr_up_q32_kernel<2, true><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m); break;
-            case 3: gr_up_q32_kernel<3, true><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m); break;
-            case 4: gr_up_q32_kernel<4, true><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m); break;
-            case 5: gr_up_q32_kernel<5, true><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m); break;
-            case 6: gr_up_q32_kernel<6, true><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m); break;
-            default: gr_up_q32_kernel<kFusedGrMaxT, false><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m); break;
-        }
+        dispatch_exact_t6(n_tok, exact_t, [&](auto tk, auto ex) {
+            gr_up_q32_kernel<decltype(tk)::value, decltype(ex)::value><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m);
+        });
         return;
     }
 #endif
     if (q8w) {   // STRATA_HC_REQ8: the up kernel on int8 rows
-        switch (no_multi_gr ? kFusedGrMaxT : n_tok) {
-            case 1: gr_up_multi_kernel<1, true, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-            case 2: gr_up_multi_kernel<2, true, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-            case 3: gr_up_multi_kernel<3, true, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-            case 4: gr_up_multi_kernel<4, true, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-            case 5: gr_up_multi_kernel<5, true, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-            case 6: gr_up_multi_kernel<6, true, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-            default: gr_up_multi_kernel<kFusedGrMaxT, false, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-        }
+        dispatch_exact_t6(n_tok, exact_t, [&](auto tk, auto ex) {
+            gr_up_multi_kernel<decltype(tk)::value, decltype(ex)::value, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m);
+        });
     } else if (n_tok >= 3 && up75_on()) {   // T 1-2: gr_up_multi_kernel is as fast or faster (fused_gr_bench, cold)
-        switch (no_multi_gr ? kFusedGrMaxT : n_tok) {
-            case 3: gr_up75_kernel<3, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-            case 4: gr_up75_kernel<4, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-            case 5: gr_up75_kernel<5, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-            case 6: gr_up75_kernel<6, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-            default: gr_up75_kernel<kFusedGrMaxT, false><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-        }
-    } else
-    switch (no_multi_gr ? kFusedGrMaxT : n_tok) {
-        case 1: gr_up_multi_kernel<1, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-        case 2: gr_up_multi_kernel<2, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-        case 3: gr_up_multi_kernel<3, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-        case 4: gr_up_multi_kernel<4, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-        case 5: gr_up_multi_kernel<5, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-        case 6: gr_up_multi_kernel<6, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-        default: gr_up_multi_kernel<kFusedGrMaxT, false><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+        dispatch_exact_t6(n_tok, exact_t, [&](auto tk, auto ex) {
+            constexpr int TK = decltype(tk)::value;
+            constexpr bool EX = decltype(ex)::value;
+            if constexpr (!EX || TK >= 3) gr_up75_kernel<TK, EX><<<UPM_BLOCKS, THREADS, 0, st>>>(m);
+        });
+    } else {
+        dispatch_exact_t6(n_tok, exact_t, [&](auto tk, auto ex) {
+            gr_up_multi_kernel<decltype(tk)::value, decltype(ex)::value><<<UPM_BLOCKS, THREADS, 0, st>>>(m);
+        });
     }
 }
 
@@ -774,6 +754,9 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
 int env_variant() {
     const char* e = std::getenv("STRATA_HC_SPLIT");
     if (e == nullptr || e[0] == '\0') return kHcStaged;
+    if (e[0] == '0' && e[1] == '\0') return kHcPlain;
+    if (e[0] == '1' && e[1] == '\0') return kHcSplit;
+    if (e[0] == '2' && e[1] == '\0') return kHcStaged;
     if (fgr_env_bool_tri("STRATA_HC_SPLIT") == 0) return kHcPlain;
     if (e[0] == '1') return kHcSplit;
     return kHcStaged;
@@ -868,14 +851,14 @@ __global__ void __launch_bounds__(THREADS, 2) gr_up_fast_kernel(GrMulti m) {
     const int t = threadIdx.x, j = t & 7, grp = t >> 3;
     const int T = m.T;
     const int d0 = blockIdx.x * UPM_COLS;
-    static_assert(LR % 64 == 0 && LR >= 256 && LR <= 512 && HC * UPM_COLS == 64 && THREADS == 256, "geometry");
+    static_assert(LR % 64 == 0 && LR >= 256 && LR <= 512 && UPM_COLS == 16 && HC * UPM_COLS == 64 && THREADS == 256, "geometry");
     constexpr int TM = (LR / 8 - 32) / 8;   // 8-chunk tails past the first 32 chunks: 0 (LR 256), 1 (320, Flash-Next), 2 (384), 4 (512)
     uint4 w[2][4 + TM + (TM == 0)];
     float rv[2] = {0.0f, 0.0f}, wn[2] = {0.0f, 0.0f}, rsc[2] = {0.0f, 0.0f}, bo[2] = {0.0f, 0.0f}, ip[2] = {0.0f, 0.0f};
     const bool apply = j < T && m.a[j < T ? j : 0].apply;
 #pragma unroll
     for (int p = 0; p < 2; ++p) {
-        const int r = grp + 32 * p, c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
+        const int r = grp + 32 * p, c = r >> 4, dd = r & 15, i = c * N + d0 + dd;
         const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
 #pragma unroll
         for (int q = 0; q < 4; ++q) w[p][q] = __ldg(w4 + j + 8 * q);
@@ -893,7 +876,7 @@ __global__ void __launch_bounds__(THREADS, 2) gr_up_fast_kernel(GrMulti m) {
     gr_lds_barrier();
 #pragma unroll
     for (int p = 0; p < 2; ++p) {
-        const int r = grp + 32 * p, c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
+        const int r = grp + 32 * p, c = r >> 4, dd = r & 15, i = c * N + d0 + dd;
         float mine = 0.0f;
 #pragma unroll
         for (int k = 0; k < kFusedGrMaxT; ++k) {
@@ -930,7 +913,7 @@ __global__ void __launch_bounds__(THREADS, 2) gr_up_fast_kernel(GrMulti m) {
     }
     gr_lds_barrier();
     for (int i = t; i < T * UPM_COLS; i += THREADS) {
-        const int k = i / UPM_COLS, col = i - k * UPM_COLS;
+        const int k = i >> 4, col = i & 15;
         float s = 0.0f;
 #pragma unroll
         for (int c = 0; c < HC; ++c) s += g[k][c][col];
@@ -972,8 +955,8 @@ __global__ void __launch_bounds__(GS_WAVES * 64) gr_down_split_kernel(GrMulti m)
     const float4* src4 = reinterpret_cast<const float4*>(m.xn);
     float4* tile4 = reinterpret_cast<float4*>(tile);
     for (int i = t; i < T * (GS_SL / 4); i += GS_WAVES * 64) {
-        const int k = i / (GS_SL / 4), off = i - k * (GS_SL / 4);
-        tile4[i] = src4[((size_t) k * D + (size_t) sl * GS_SL) / 4 + off];
+        const int k = i >> 9, off = i & 511;
+        tile4[i] = src4[(((size_t) k * D + (size_t) sl * GS_SL) >> 2) + off];
     }
     __syncthreads();
     if (!active) return;

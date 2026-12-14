@@ -56,9 +56,9 @@ template <typename T> T* palloc(size_t n) {
                                  ": " + cudaGetErrorString(e) + " (" + std::to_string(fr >> 20) + " MiB free; the prompt path holds " +
                                  std::to_string(pf_card_bytes >> 20) + " MiB there already)");
     }
+    own_dev(p);
     pf_card_bytes += n * sizeof(T);
     ckc(FNX_ZERO_DEV(p, n * sizeof(T)), "cudaMemset");
-    own_dev(p);
     return (T*) p;
 }
 
@@ -79,9 +79,9 @@ template <typename T> T* ppalloc(size_t n) {
     void* p = nullptr;
     if (hipExtMallocWithFlags(&p, n * sizeof(T), hipDeviceMallocFinegrained) != hipSuccess)
         throw std::runtime_error("prefill: fine-grained device allocation of " + std::to_string(n * sizeof(T) >> 10) + " KiB failed");
+    own_dev(p);
     pf_card_bytes += n * sizeof(T);
     ckc(FNX_ZERO_DEV(p, n * sizeof(T)), "peer buffer clear");
-    own_dev(p);
     return (T*) p;
 }
 #endif
@@ -92,7 +92,7 @@ inline unsigned grid_for(size_t n) { return (unsigned) std::min<size_t>(4096, (n
 // the split Q8_0 layout (int8 rows, f16 scale per 32) to f16, d * q as ggml's dequantization to f16 rounds it
 static __global__ void k_q8s_f16(const int8_t* __restrict__ q, const uint16_t* __restrict__ d, size_t n, __half* __restrict__ out) {
     for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x)
-        out[e] = __float2half(__half2float(__ushort_as_half(d[e / 32])) * (float) q[e]);
+        out[e] = __float2half(__half2float(__ushort_as_half(d[e >> 5])) * (float) q[e]);
 }
 static __global__ void k_f32_f16(const float* __restrict__ x, size_t n, __half* __restrict__ y) {
     for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x) y[e] = __float2half(x[e]);
@@ -100,11 +100,14 @@ static __global__ void k_f32_f16(const float* __restrict__ x, size_t n, __half* 
 
 constexpr int PF_RING_STEPS = pf_ring_steps(NCARD);   // flags a set holds
 
+static __device__ __forceinline__ void pfr_check_range(float2 v, unsigned* err) {
+    if (!(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX)) atomicOr(err, 2u);   // past fp16's range (or NaN)
+}
 // out = f16(x) over n values (n even)
 static __global__ void k_pfr_pack(const float2* __restrict__ x, int n2, __half2* __restrict__ out, unsigned* err) {
     for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n2; e += gridDim.x * blockDim.x) {
         const float2 v = x[e];
-        if (!(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX)) atomicOr(err, 2u);   // past fp16's range (or NaN)
+        pfr_check_range(v, err);
         out[e] = __floats2half2_rn(v.x, v.y);
     }
 }
@@ -114,7 +117,7 @@ static __global__ void k_pfr_add(const __half2* __restrict__ in, const float2* _
     for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n2; e += gridDim.x * blockDim.x) {
         const float2 a = __half22float2(in[e]), b = x[e];
         const float2 v = make_float2(a.x + b.x, a.y + b.y);
-        if (!(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX)) atomicOr(err, 2u);
+        pfr_check_range(v, err);
         out[e] = __floats2half2_rn(v.x, v.y);
     }
 }
@@ -136,7 +139,7 @@ static __global__ void k_pfr_add_gather(const __half2* __restrict__ in, const fl
     for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n2; e += gridDim.x * blockDim.x) {
         const float2 a = __half22float2(in[e]), b = x[e];
         const float2 v = make_float2(a.x + b.x, a.y + b.y);
-        if (!(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX)) atomicOr(err, 2u);
+        pfr_check_range(v, err);
         const __half2 h = __floats2half2_rn(v.x, v.y);
 #pragma unroll
         for (int d = 0; d < NCARD; ++d) dst.p[d][e] = h;
@@ -244,7 +247,7 @@ static __global__ void k_pfr_out(const __half2* __restrict__ ag, float2* __restr
 static __global__ void k_pfr_out_chk(const __half2* __restrict__ ag, float2* __restrict__ x, int n2, unsigned* err) {
     for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n2; e += gridDim.x * blockDim.x) {
         const float2 v = __half22float2(ag[e]);
-        if (!(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX)) atomicOr(err, 2u);
+        pfr_check_range(v, err);
         x[e] = v;
     }
 }
@@ -295,16 +298,23 @@ inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned
         k_pfr_add<<<grid_for((size_t) rows(part) * N / 2), 256, 0, s>>>((const __half2*) in, (const float2*) (x + (size_t) r0(part) * N),
                                                                        rows(part) * N / 2, (__half2*) out, err);
     };
+    // the slot that arrived in host memory goes to device memory on the copy engine (asynchronous, beside the next chunk's compute)
+    auto dma_in = [&](int hop, int part, bool check) {
+        const int nr = rows(part);
+        if (nr <= 0 || !r.dma) return;
+        ckc(cudaMemcpyAsync(r.din[hop][set], r.in[hop][set], (size_t) nr * N * sizeof(__half), cudaMemcpyDefault, s), "ring in");
+        dma_fence();
+        if (check && r.dma_check)
+            k_pfr_cmp<<<grid_for((size_t) nr * N / 8), 256, 0, s>>>((const uint4*) r.din[hop][set], (const uint4*) r.in[hop][set],
+                                                                    (size_t) nr * N / 8, g, 0, nr, err);
+    };
     for (const PfRingOp& o : r.plan) {
         if (own_out) {   // only the reduce-scatter half and this card's finished part
             if (o.k == PfRingOp::PASS || o.k == PfRingOp::SIGNALA || o.k == PfRingOp::WAITA) continue;
             if ((o.k == PfRingOp::SIGNAL || o.k == PfRingOp::WAIT) && o.step >= NCARD - 1) continue;
             if (o.k == PfRingOp::GADD) {   // the finishing add into this card's rows alone
                 if (rows(o.part) > 0) {
-                    if (r.dma) {
-                        ckc(cudaMemcpyAsync(r.din[o.hop][set], r.in[o.hop][set], (size_t) rows(o.part) * N * sizeof(__half), cudaMemcpyDefault, s), "ring in");
-                        dma_fence();
-                    }
+                    dma_in(o.hop, o.part, false);
                     add(r.dma ? r.din[o.hop][set] : r.in[o.hop][set], o.part, own_ag + (size_t) r0(o.part) * N);
                 }
                 continue;
@@ -323,16 +333,7 @@ inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned
                                                                                        rows(o.part) * N / 2, (__half2*) r.send, err);
                 break;
             case PfRingOp::ADD:
-                // the slot that arrived in host memory goes to device memory on the copy engine (asynchronous, beside the next chunk's
-                // compute), and the add reads it there: a kernel reading host memory stalls its SMs at PCIe speed (FNX_PF_DMA=0: it reads the host slot)
-                if (rows(o.part) > 0 && r.dma) {
-                    ckc(cudaMemcpyAsync(r.din[o.hop][set], r.in[o.hop][set], (size_t) rows(o.part) * N * sizeof(__half), cudaMemcpyDefault, s),
-                        "ring in");
-                    dma_fence();
-                    if (r.dma_check)
-                        k_pfr_cmp<<<grid_for((size_t) rows(o.part) * N / 8), 256, 0, s>>>((const uint4*) r.din[o.hop][set], (const uint4*) r.in[o.hop][set],
-                                                                                          (size_t) rows(o.part) * N / 8, g, 0, rows(o.part), err);
-                }
+                dma_in(o.hop, o.part, true);
                 add(r.dma ? r.din[o.hop][set] : r.in[o.hop][set], o.part, o.fin ? own_ag + (size_t) r0(o.part) * N : r.send);
                 break;
             case PfRingOp::SEND: copy(r.nin[o.hop][set], r.send, rows(o.part)); break;
@@ -351,14 +352,7 @@ inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned
                 if (rows(o.part) > 0) {
                     // the received slot to device memory by DMA (as ADD), the sum stored into this card's device rows and every other card's
                     // host rows (stores to host memory are posted, they do not stall the SMs as loads do)
-                    if (r.dma) {
-                        ckc(cudaMemcpyAsync(r.din[o.hop][set], r.in[o.hop][set], (size_t) rows(o.part) * N * sizeof(__half), cudaMemcpyDefault, s),
-                            "ring in");
-                        dma_fence();
-                        if (r.dma_check)
-                            k_pfr_cmp<<<grid_for((size_t) rows(o.part) * N / 8), 256, 0, s>>>((const uint4*) r.din[o.hop][set], (const uint4*) r.in[o.hop][set],
-                                                                                              (size_t) rows(o.part) * N / 8, g, 0, rows(o.part), err);
-                    }
+                    dma_in(o.hop, o.part, true);
                     PfGatherDst dst;
                     dst.sysfence = r.dma ? 1 : 0;
                     for (int d = 0; d < NCARD; ++d)

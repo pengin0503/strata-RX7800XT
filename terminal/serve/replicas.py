@@ -52,6 +52,18 @@ class ReplicaConfigError(ValueError):
     pass
 
 
+_BACKEND_ALIASES = {
+    "amd": "hip", "rocm": "hip", "hip": "hip",
+    "nvidia": "cuda", "cuda": "cuda",
+    "intel": "sycl", "sycl": "sycl",
+}
+
+
+def _backend_key(raw) -> str:
+    b = str(raw or "").strip().lower()
+    return _BACKEND_ALIASES.get(b, b)
+
+
 def gpu_groups(cfg: dict) -> list[list[int]]:
     """The cards of each replica, from the config's "replicas" (see the module doc); [] when there are none or one."""
     spec = cfg.get("replicas")
@@ -70,16 +82,6 @@ def gpu_groups(cfg: dict) -> list[list[int]]:
                                      f'groups ("replicas": [{{"gpus": [0, 1]}}, ...]) or change the count')
         n = len(cards) // spec
         return [cards[i * n:(i + 1) * n] for i in range(spec)]
-    def _backend_key(raw) -> str:
-        b = str(raw or "").strip().lower()
-        if b in ("amd", "rocm", "hip"):
-            return "hip"
-        if b in ("nvidia", "cuda"):
-            return "cuda"
-        if b in ("intel", "sycl"):
-            return "sycl"
-        return b
-
     default_backend = _backend_key(cfg.get("backend"))
     groups = []
     tagged = []
@@ -110,6 +112,7 @@ def _cards(g) -> list[int]:
 
 ARENA_PREFIX = "strata-replicas-"
 _MEMFDS: dict = {}                   # the memfds this server created: path (/proc/<pid>/fd/<n>) -> fd
+_MEMFDS_LOCK = threading.Lock()
 ARENA_MIN_RAM = 8 << 30              # a memfd arena: at least this much free RAM to try (the engine reserves the real size)
 ARENA_MIN_FREE = 8 << 30             # /dev/shm must have at least this much free to try (the engine reserves the real size)
 ARENA_INCOMPATIBLE = ("--mmap-experts", "--resident-experts", "--shared-expert-arena", "--resident-budget-gib")
@@ -214,7 +217,8 @@ def shared_arena_plan(cfg: dict, n_replicas: int, *, shm: str = "/dev/shm", plat
             fd = -1
         if fd >= 0:
             path = f"/proc/{os.getpid()}/fd/{fd}"
-            _MEMFDS[path] = fd
+            with _MEMFDS_LOCK:
+                _MEMFDS[path] = fd
             warn = ""
             try:                 # the arena once plus about 7 GB of private RAM per engine (measured); a warning, never a refusal
                 from strata_control import replica_profile as _rp
@@ -245,7 +249,8 @@ def remove_arena(path: str | None) -> None:
     their pages."""
     if not path or path.startswith("win:"):      # (a Windows section goes with its last handle)
         return
-    fd = _MEMFDS.pop(path, None)
+    with _MEMFDS_LOCK:
+        fd = _MEMFDS.pop(path, None)
     if fd is not None:
         try:
             os.close(fd)
@@ -312,8 +317,9 @@ class Router:
     @staticmethod
     def chain(ids) -> list[int]:
         out, h = [], 0
-        for k in range(len(ids) // BLOCK):
-            h = hash((h, tuple(ids[k * BLOCK:(k + 1) * BLOCK])))
+        limit = (len(ids) // BLOCK) * BLOCK
+        for off in range(0, limit, BLOCK):
+            h = hash((h, tuple(ids[off:off + BLOCK])))
             out.append(h)
         return out
 
@@ -321,30 +327,35 @@ class Router:
         """Per replica: how many leading tokens of `ids` it holds (a multiple of BLOCK)."""
         got = [0] * self.n
         alive = (1 << self.n) - 1
+        hashes = self.chain(ids)
         with self.lock:
-            for k, h in enumerate(self.chain(ids)):
+            for k, h in enumerate(hashes):
                 m = self.blocks.get(h, 0) & alive
                 if not m:
                     break
                 alive = m
+                toks = (k + 1) * BLOCK
                 for r in range(self.n):
-                    if m >> r & 1:
-                        got[r] = (k + 1) * BLOCK
+                    if m & (1 << r):
+                        got[r] = toks
         return got
 
     def note(self, r: int, ids) -> None:
+        hashes = self.chain(ids)
+        bit = 1 << r
         with self.lock:
-            for h in self.chain(ids):
-                self.blocks[h] = self.blocks.pop(h, 0) | (1 << r)
+            for h in hashes:
+                self.blocks[h] = self.blocks.pop(h, 0) | bit
             while len(self.blocks) > self.cap:
                 self.blocks.popitem(last=False)
 
     def forget(self, r: int) -> None:
         """Replica r lost its cache (it restarted)."""
+        bit_mask = 1 << r
+        inv_bit = ~bit_mask
         with self.lock:
-            bit = ~(1 << r)
-            for h in [h for h, m in self.blocks.items() if m >> r & 1]:
-                m = self.blocks[h] & bit
+            for h in [h for h, m in self.blocks.items() if m & bit_mask]:
+                m = self.blocks[h] & inv_bit
                 if m:
                     self.blocks[h] = m
                 else:
@@ -421,8 +432,8 @@ class ReplicaEngine:
 
     @property
     def known_ctx(self) -> int:
-        v = [getattr(e, "known_ctx", 0) for e in self.engines]
-        return min(x for x in v if x) if any(v) else 0
+        v = [x for e in self.engines if (x := getattr(e, "known_ctx", 0))]
+        return min(v) if v else 0
 
     @property
     def unloaded(self) -> bool:
@@ -491,11 +502,13 @@ class ReplicaEngine:
         return next((e.death_note() for e in self.engines if not e.alive()), "")
 
     def slots_view(self) -> list[dict]:
+        with self.lock:
+            inflight = list(self.inflight)
         out, base = [], 0
         for k, e in enumerate(self.engines):
             n = int(getattr(e, "batch", 0) or 0)
             view = e.slots_view() if n and hasattr(e, "slots_view") else \
-                [{"slot": 0, "state": "busy" if self.inflight[k] else "idle", "held_tokens": 0}]
+                [{"slot": 0, "state": "busy" if inflight[k] else "idle", "held_tokens": 0}]
             for s in view:
                 out.append({**s, "slot": base + s["slot"], "replica": k})
             base += max(1, n)
@@ -543,7 +556,8 @@ class ReplicaEngine:
                 e.close()
             except BaseException as x:           # noqa: BLE001
                 err = err or x
-        remove_arena(self.__dict__.get("arena_file"))   # (an engine that still maps it keeps its pages)
+        arena = self.__dict__.pop("arena_file", None)
+        remove_arena(arena)   # (an engine that still maps it keeps its pages)
         if err:
             raise err
 

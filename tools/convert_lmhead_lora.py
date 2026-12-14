@@ -72,19 +72,35 @@ GGML_TYPE_F32 = 0
 GGML_TYPE_F16 = 1
 GGML_TYPE_BF16 = 30
 
+_MAX_SAFETENSORS_HEADER_BYTES = 256 * 1024 * 1024
+_MAX_GGUF_STR_BYTES = 16 * 1024 * 1024
+_MAX_GGUF_ARRAY_COUNT = 10_000_000
+_MAX_GGUF_DIMS = 8
+_MAX_GGUF_NESTING = 16
+
+_GGUF_SCALAR_FMTS: Dict[int, Tuple[str, int]] = {
+    GGUF_TYPE_UINT8: ("<B", 1),
+    GGUF_TYPE_INT8: ("<b", 1),
+    GGUF_TYPE_UINT16: ("<H", 2),
+    GGUF_TYPE_INT16: ("<h", 2),
+    GGUF_TYPE_UINT32: ("<I", 4),
+    GGUF_TYPE_INT32: ("<i", 4),
+    GGUF_TYPE_FLOAT32: ("<f", 4),
+    GGUF_TYPE_UINT64: ("<Q", 8),
+    GGUF_TYPE_INT64: ("<q", 8),
+    GGUF_TYPE_FLOAT64: ("<d", 8),
+}
+
 
 # -----------------------------------------------------------------------------
 # Pure-Python IEEE-754 FP16 / BF16 / FP32 helpers (used when NumPy unavailable)
 # -----------------------------------------------------------------------------
 def _bf16_bytes_to_f32_list(raw: bytes) -> List[float]:
     n = len(raw) // 2
-    u16s = struct.unpack(f"<{n}H", raw)
-    out = [0.0] * n
-    pack_u32 = struct.Struct("<I").pack
-    unpack_f32 = struct.Struct("<f").unpack
-    for i, u in enumerate(u16s):
-        out[i] = unpack_f32(pack_u32(u << 16))[0]
-    return out
+    if n == 0:
+        return []
+    u32_bytes = struct.pack(f"<{n}I", *(u << 16 for u in struct.unpack(f"<{n}H", raw)))
+    return list(struct.unpack(f"<{n}f", u32_bytes))
 
 
 def _f16_bytes_to_f32_list(raw: bytes) -> List[float]:
@@ -202,6 +218,23 @@ def _encode_matrix(mat: Any, out_dtype: int) -> bytes:
     return _f32_list_to_f32_bytes(flat)
 
 
+def _align_ab_shapes(mat_a: Any, mat_b: Any, label: str = "") -> Tuple[Any, Any, int]:
+    """Ensure mat_a is [rank, n_embd] and mat_b is [n_vocab, rank], transposing if needed."""
+    ra, ca = _shape_of(mat_a)
+    rb, cb = _shape_of(mat_b)
+    if ra != cb:
+        if ca == cb:
+            mat_a = _transpose_2d(mat_a)
+            ra, ca = _shape_of(mat_a)
+        elif ra == rb:
+            mat_b = _transpose_2d(mat_b)
+            rb, cb = _shape_of(mat_b)
+        else:
+            prefix = f"{label} " if label else ""
+            raise ValueError(f"Incompatible {prefix}A/B shapes: A={_shape_of(mat_a)}, B={_shape_of(mat_b)}")
+    return mat_a, mat_b, ra
+
+
 # -----------------------------------------------------------------------------
 # Safetensors Reader (PEFT adapter_model.safetensors + adapter_config.json)
 # -----------------------------------------------------------------------------
@@ -249,9 +282,12 @@ def load_from_safetensors(
         raise FileNotFoundError(f"Safetensors file not found: {st_path}")
 
     with open(st_path, "rb") as f:
+        file_size = os.fstat(f.fileno()).st_size
         hdr_len = struct.unpack("<Q", _read_exact(f, 8))[0]
         if hdr_len == 0:
             raise ValueError(f"Empty safetensors header in {st_path}")
+        if hdr_len > _MAX_SAFETENSORS_HEADER_BYTES or 8 + hdr_len > file_size:
+            raise ValueError(f"Safetensors header length {hdr_len} out of bounds (file_size={file_size})")
         hdr_json = json.loads(_read_exact(f, hdr_len).decode("utf-8"))
         data_offset = 8 + hdr_len
 
@@ -267,8 +303,8 @@ def load_from_safetensors(
             if len(shape) != 2:
                 raise ValueError(f"Expected 2D tensor for {key}, got shape {shape}")
             start, end = info["data_offsets"]
-            if start < 0 or end < start:
-                raise ValueError(f"Invalid data_offsets for {key}: {(start, end)}")
+            if start < 0 or end < start or data_offset + end > file_size:
+                raise ValueError(f"Invalid data_offsets for {key}: {(start, end)} (file_size={file_size})")
             f.seek(data_offset + start)
             raw = _read_exact(f, end - start)
             return _decode_tensor_to_f32(raw, dtype_name, shape)
@@ -277,29 +313,19 @@ def load_from_safetensors(
         mat_b = _read_one(key_b)
 
     # PEFT convention: A is [rank, n_embd], B is [n_vocab, rank]
-    ra, ca = _shape_of(mat_a)
-    rb, cb = _shape_of(mat_b)
-    if ra != cb:
-        # Handle transposed A if needed
-        if ca == cb:
-            mat_a = _transpose_2d(mat_a)
-            ra, ca = _shape_of(mat_a)
-        elif ra == rb:
-            mat_b = _transpose_2d(mat_b)
-            rb, cb = _shape_of(mat_b)
-        else:
-            raise ValueError(f"Incompatible A/B shapes: A={_shape_of(mat_a)}, B={_shape_of(mat_b)}")
-
-    rank = ra
+    mat_a, mat_b, rank = _align_ab_shapes(mat_a, mat_b)
     alpha: Optional[float] = alpha_override
     if alpha is None and os.path.isfile(cfg_path):
         with open(cfg_path, "r", encoding="utf-8") as cf:
             cfg = json.load(cf)
             if "lora_alpha" in cfg:
-                alpha = float(cfg["lora_alpha"])
+                raw_alpha = cfg["lora_alpha"]
+                if isinstance(raw_alpha, bool):
+                    raise ValueError(f"lora_alpha must be numeric, got {raw_alpha!r}")
+                alpha = float(raw_alpha)
     if alpha is None:
         alpha = float(rank)
-    if not math.isfinite(alpha):
+    if isinstance(alpha, bool) or not math.isfinite(alpha):
         raise ValueError(f"lora_alpha must be finite, got {alpha!r}")
 
     return mat_a, mat_b, alpha
@@ -310,37 +336,27 @@ def load_from_safetensors(
 # -----------------------------------------------------------------------------
 def _gguf_read_str(f: BinaryIO) -> str:
     n = struct.unpack("<Q", _read_exact(f, 8))[0]
+    if n > _MAX_GGUF_STR_BYTES:
+        raise ValueError(f"GGUF string length exceeds limit: {n}")
     return _read_exact(f, n).decode("utf-8", errors="replace")
 
 
-def _gguf_read_val(f: BinaryIO, vtype: int) -> Any:
-    if vtype == GGUF_TYPE_UINT8:
-        return struct.unpack("<B", _read_exact(f, 1))[0]
-    if vtype == GGUF_TYPE_INT8:
-        return struct.unpack("<b", _read_exact(f, 1))[0]
-    if vtype == GGUF_TYPE_UINT16:
-        return struct.unpack("<H", _read_exact(f, 2))[0]
-    if vtype == GGUF_TYPE_INT16:
-        return struct.unpack("<h", _read_exact(f, 2))[0]
-    if vtype == GGUF_TYPE_UINT32:
-        return struct.unpack("<I", _read_exact(f, 4))[0]
-    if vtype == GGUF_TYPE_INT32:
-        return struct.unpack("<i", _read_exact(f, 4))[0]
-    if vtype == GGUF_TYPE_FLOAT32:
-        return struct.unpack("<f", _read_exact(f, 4))[0]
+def _gguf_read_val(f: BinaryIO, vtype: int, _depth: int = 0) -> Any:
+    if _depth > _MAX_GGUF_NESTING:
+        raise ValueError("GGUF metadata array nesting exceeds limit")
+    scalar = _GGUF_SCALAR_FMTS.get(vtype)
+    if scalar is not None:
+        fmt, size = scalar
+        return struct.unpack(fmt, _read_exact(f, size))[0]
     if vtype == GGUF_TYPE_BOOL:
         return bool(struct.unpack("<B", _read_exact(f, 1))[0])
     if vtype == GGUF_TYPE_STRING:
         return _gguf_read_str(f)
-    if vtype == GGUF_TYPE_UINT64:
-        return struct.unpack("<Q", _read_exact(f, 8))[0]
-    if vtype == GGUF_TYPE_INT64:
-        return struct.unpack("<q", _read_exact(f, 8))[0]
-    if vtype == GGUF_TYPE_FLOAT64:
-        return struct.unpack("<d", _read_exact(f, 8))[0]
     if vtype == GGUF_TYPE_ARRAY:
         elem_type, count = struct.unpack("<IQ", _read_exact(f, 12))
-        return [_gguf_read_val(f, elem_type) for _ in range(count)]
+        if count > _MAX_GGUF_ARRAY_COUNT:
+            raise ValueError(f"GGUF array count exceeds limit: {count}")
+        return [_gguf_read_val(f, elem_type, _depth + 1) for _ in range(count)]
     raise ValueError(f"Unsupported GGUF metadata type: {vtype}")
 
 
@@ -351,6 +367,7 @@ def load_from_gguf(
     tensor_b_override: Optional[str] = None,
 ) -> Tuple[Any, Any, float]:
     with open(gguf_path, "rb") as f:
+        file_size = os.fstat(f.fileno()).st_size
         magic = _read_exact(f, 4)
         if magic != GGUF_MAGIC:
             raise ValueError(f"Invalid GGUF magic in {gguf_path}: {magic!r}")
@@ -368,6 +385,8 @@ def load_from_gguf(
         for _ in range(tensor_count):
             name = _gguf_read_str(f)
             n_dims = struct.unpack("<I", _read_exact(f, 4))[0]
+            if n_dims > _MAX_GGUF_DIMS:
+                raise ValueError(f"Invalid GGUF n_dims={n_dims} for tensor {name}")
             dims = list(struct.unpack(f"<{n_dims}Q", _read_exact(f, 8 * n_dims)))
             ggml_type, offset = struct.unpack("<IQ", _read_exact(f, 12))
             tensors[name] = (dims, ggml_type, offset)
@@ -399,6 +418,11 @@ def load_from_gguf(
             # GGUF dims are inner-most first: ne[0] = cols, ne[1] = rows in C row-major
             rows, cols = int(dims[1]), int(dims[0])
             nbytes = rows * cols * elem_bytes
+            if off < 0 or data_base + off + nbytes > file_size:
+                raise IOError(
+                    f"GGUF tensor {name} exceeds file bounds: offset={data_base + off}, "
+                    f"nbytes={nbytes}, file_size={file_size}"
+                )
             f.seek(data_base + off)
             raw = f.read(nbytes)
             if len(raw) != nbytes:
@@ -410,22 +434,7 @@ def load_from_gguf(
         #   output.weight.lora_b: ne=[rank, n_vocab] -> C row-major [n_vocab, rank]
         mat_a = _read_gguf_2d(key_a)
         mat_b = _read_gguf_2d(key_b)
-
-        ra, ca = _shape_of(mat_a)
-        rb, cb = _shape_of(mat_b)
-        if ra != cb:
-            if ca == cb:
-                mat_a = _transpose_2d(mat_a)
-                ra, ca = _shape_of(mat_a)
-            elif ra == rb:
-                mat_b = _transpose_2d(mat_b)
-                rb, cb = _shape_of(mat_b)
-            else:
-                raise ValueError(
-                    f"Incompatible GGUF A/B shapes: A={_shape_of(mat_a)}, B={_shape_of(mat_b)}"
-                )
-
-        rank = ra
+        mat_a, mat_b, rank = _align_ab_shapes(mat_a, mat_b, label="GGUF")
         alpha: Optional[float] = alpha_override
         if alpha is None and "adapter.lora.alpha" in kv:
             alpha = float(kv["adapter.lora.alpha"])
@@ -454,9 +463,9 @@ def write_lhl(
     rank = rank_a
     if rank <= 0 or n_embd <= 0 or n_vocab <= 0:
         raise ValueError(f"Invalid LoRA dimensions: rank={rank}, n_embd={n_embd}, n_vocab={n_vocab}")
-    if not math.isfinite(float(alpha)):
+    if isinstance(alpha, bool) or not math.isfinite(float(alpha)):
         raise ValueError(f"alpha must be finite, got {alpha!r}")
-    if out_dtype not in (LHL_DTYPE_F32, LHL_DTYPE_F16):
+    if isinstance(out_dtype, bool) or out_dtype not in (LHL_DTYPE_F32, LHL_DTYPE_F16):
         raise ValueError(f"Unsupported out_dtype: {out_dtype!r}")
     _validate_finite_matrix(mat_a, "A", out_dtype)
     _validate_finite_matrix(mat_b, "B", out_dtype)
@@ -537,8 +546,16 @@ def read_lhl(lhl_path: str) -> Tuple[Dict[str, Any], Any, Any]:
             raise ValueError(f"Invalid .lhl dimensions: rank={rank}, n_embd={n_embd}, n_vocab={n_vocab}")
         if not math.isfinite(alpha):
             raise ValueError(f"Non-finite .lhl alpha: {alpha!r}")
-        raw_a = _read_exact(f, rank * n_embd * elem_bytes)
-        raw_b = _read_exact(f, n_vocab * rank * elem_bytes)
+        bytes_a = rank * n_embd * elem_bytes
+        bytes_b = n_vocab * rank * elem_bytes
+        file_size = os.fstat(f.fileno()).st_size
+        if LHL_HEADER_SIZE + bytes_a + bytes_b > file_size:
+            raise ValueError(
+                f"Truncated .lhl payload: header requires {LHL_HEADER_SIZE + bytes_a + bytes_b} B, "
+                f"file is {file_size} B"
+            )
+        raw_a = _read_exact(f, bytes_a)
+        raw_b = _read_exact(f, bytes_b)
         mat_a = _decode_tensor_to_f32(raw_a, dtype_name, (rank, n_embd))
         mat_b = _decode_tensor_to_f32(raw_b, dtype_name, (n_vocab, rank))
 

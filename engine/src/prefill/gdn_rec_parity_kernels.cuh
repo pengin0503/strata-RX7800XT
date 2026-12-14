@@ -182,9 +182,11 @@ __global__ void __launch_bounds__(CB * RG, 2) gdn_rec_cols_pipe_kernel(float* __
                                                                       float* __restrict__ oc_out, int64_t T) {
     constexpr int NT = CB * RG, LPT = S / NT;
     __shared__ float sk[S], sq[S], red[RG][CB];
-    const int head = blockIdx.x / NCB, cb = blockIdx.x % NCB;
+    static_assert((NCB & (NCB - 1)) == 0 && (HK & (HK - 1)) == 0, "NCB and HK must be powers of two");
+    const int head = blockIdx.x >> 2, cb = blockIdx.x & (NCB - 1);
     const int c = threadIdx.x, rg = threadIdx.y, tid = rg * CB + c, col = cb * CB + c;
-    const int qh = head % HK;
+    const int qh = head & (HK - 1);
+    const float out_scale = rsqrtf((float) S);
     float s[RPG];
     float* base = state + ((size_t) (rg * RPG) * HV + head) * S + col;
     const size_t rs = (size_t) HV * S;
@@ -227,7 +229,7 @@ __global__ void __launch_bounds__(CB * RG, 2) gdn_rec_cols_pipe_kernel(float* __
         __syncthreads();
         red[rg][c] = o;
         __syncthreads();
-        if (rg == 0) oc_out[t * HV * S + head * S + col] = (red[0][c] + red[1][c] + red[2][c] + red[3][c]) * rsqrtf((float) S);
+        if (rg == 0) oc_out[t * HV * S + head * S + col] = (red[0][c] + red[1][c] + red[2][c] + red[3][c]) * out_scale;
     }
 #pragma unroll
     for (int r = 0; r < RPG; ++r) base[r * rs] = s[r];
@@ -286,10 +288,11 @@ __global__ void __launch_bounds__(CB * RG, 2) gdn_rec_kh_kernel(float* __restric
     __shared__ __align__(16) float sk[2][TB][S];
     __shared__ __align__(16) float sv[2][TB][VPK][CB];
     __shared__ float sg[2][TB][VPK], sb[2][TB][VPK], rkv[VPK][RG][CB], ro[VPK][RG][CB];
-    const int qh = blockIdx.x / NCB, cb = blockIdx.x % NCB;
+    const int qh = blockIdx.x >> 2, cb = blockIdx.x & (NCB - 1);
     const int c = threadIdx.x, rg = threadIdx.y, tid = rg * CB + c, col = cb * CB + c;
     float s[VPK][RPG];
     const size_t rs = (size_t) HV * S;
+    const float out_scale = rsqrtf((float) S);
 #pragma unroll
     for (int j = 0; j < VPK; ++j) {
         const float* base = state + ((size_t) (rg * RPG) * HV + qh + j * HK) * S + col;
@@ -301,12 +304,12 @@ __global__ void __launch_bounds__(CB * RG, 2) gdn_rec_kh_kernel(float* __restric
         const int bb = (int) (k & 1);
         const int64_t t0 = k * TB;
         for (int p = tid; p < TB * 2 * QKP; p += NT) {
-            const int i = p / (2 * QKP), w = p % (2 * QKP), isk = w / QKP, jj = (w % QKP) * 4;
+            const int i = p >> 6, w = p & 63, isk = w >> 5, jj = (w & 31) << 2;
             if (t0 + i < T)
                 gdn_cp16(isk ? &sk[bb][i][jj] : &sq[bb][i][jj], h + (t0 + i) * C + (isk ? HK * S : 0) + qh * S + jj);
         }
         for (int p = tid; p < TB * VPK * VP; p += NT) {
-            const int i = p / (VPK * VP), w = p % (VPK * VP), j = w / VP, jj = (w % VP) * 4;
+            const int i = p / (VPK * VP), w = p - i * (VPK * VP), j = w >> 3, jj = (w & 7) << 2;
             if (t0 + i < T)
                 gdn_cp16(&sv[bb][i][j][jj], h + (t0 + i) * C + 2 * HK * S + (qh + j * HK) * S + cb * CB + jj);
         }
@@ -359,7 +362,7 @@ __global__ void __launch_bounds__(CB * RG, 2) gdn_rec_kh_kernel(float* __restric
             __syncthreads();
             if (rg < VPK)
                 oc_out[t * HV * S + (qh + rg * HK) * S + col] =
-                    (ro[rg][0][c] + ro[rg][1][c] + ro[rg][2][c] + ro[rg][3][c]) * rsqrtf((float) S);
+                    (ro[rg][0][c] + ro[rg][1][c] + ro[rg][2][c] + ro[rg][3][c]) * out_scale;
         }
     }
 #pragma unroll
@@ -398,13 +401,13 @@ __global__ void __launch_bounds__(256, 2) gdn_chunk_prep_kernel(const float* __r
         float4 kv[NP], qv[NP];
 #pragma unroll
         for (int m = 0; m < NP; ++m) {
-            const int p = tid + 256 * m, t = p / (S / 4), r = (p % (S / 4)) * 4;
+            const int p = tid + 256 * m, t = p >> 5, r = (p & 31) << 2;
             kv[m] = t < n ? *reinterpret_cast<const float4*>(h + (tb + t) * C + HK * S + qh * S + r) : make_float4(0.f, 0.f, 0.f, 0.f);
             qv[m] = t < n ? *reinterpret_cast<const float4*>(h + (tb + t) * C + qh * S + r) : make_float4(0.f, 0.f, 0.f, 0.f);
         }
 #pragma unroll
         for (int m = 0; m < NP; ++m) {
-            const int p = tid + 256 * m, t = p / (S / 4), r = (p % (S / 4)) * 4;
+            const int p = tid + 256 * m, t = p >> 5, r = (p & 31) << 2;
             float* dk = sk + t * (S + 1) + r;
             float* dq = sq + t * (S + 1) + r;
             dk[0] = kv[m].x; dk[1] = kv[m].y; dk[2] = kv[m].z; dk[3] = kv[m].w;
@@ -468,7 +471,7 @@ __global__ void __launch_bounds__(128 * VPK, 1) gdn_chunk_scan_kernel(float* __r
     constexpr int NT = 128 * VPK, HEAD = S * GDV + 3 * GCH * GDV;
     float* kbuf = gsm;
     float* sq = kbuf + 2 * GCH * GKP;
-    const int qh = blockIdx.x, c0 = blockIdx.y * GDV, j = threadIdx.x / 128, tid = threadIdx.x % 128;
+    const int qh = blockIdx.x, c0 = blockIdx.y * GDV, j = threadIdx.x >> 7, tid = threadIdx.x & 127;
     const int vh = qh + j * HK;
     float* ss = sq + GCH * GKP + j * HEAD;
     float* sy = ss + S * GDV;
@@ -479,7 +482,7 @@ __global__ void __launch_bounds__(128 * VPK, 1) gdn_chunk_scan_kernel(float* __r
     const size_t rs = (size_t) HV * S;
     auto stage_kq = [&](int64_t c_t0, int n, float* dst, bool isq) {
         for (int p = threadIdx.x; p < GCH * (S / 4); p += NT) {
-            const int t = p / (S / 4), r = (p % (S / 4)) * 4;
+            const int t = p >> 5, r = (p & 31) << 2;
             if (t < n) gdn_cp16(dst + t * GKP + r, h + (c_t0 + t) * C + (isq ? 0 : HK * S) + qh * S + r);
             else *reinterpret_cast<float4*>(dst + t * GKP + r) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
@@ -617,209 +620,126 @@ __global__ void __launch_bounds__(128 * VPK, 1) gdn_chunk_scan_kernel(float* __r
 }
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-float* gdn_chunk_scratch() {
-    static float* bufs[64] = {};
-    int dev = 0;
-    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) { (void) hipGetLastError(); return nullptr; }
-    if (bufs[dev] == nullptr) {
-        const size_t n = (size_t) (GSB / GCH) * HV * (2 * GCH * GCH + GCH);
-        if (hipMalloc((void**) &bufs[dev], n * sizeof(float)) != hipSuccess) {
-            (void) hipGetLastError();
-            bufs[dev] = nullptr;
-        }
-    }
-    return bufs[dev];
-}
-
-hipError_t gdn_rec_chunked(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
-                           hipStream_t s) {
-    if (T <= 0) return hipSuccess;
-    {
-        int dev = 0;
-        if (hipGetDevice(&dev) != hipSuccess) {
-            (void) hipGetLastError();
-            return hipErrorNotSupported;
-        }
-        const GdnDevCaps& caps = gdn_dev_caps(dev);
-        if (!caps.valid) return hipErrorNotSupported;
-        static const bool any_sms = [] { const char* v = std::getenv("STRATA_GDN_CHUNKED"); return v != nullptr && std::atoi(v) >= 2; }();
-        if (caps.major < 8 || (!any_sms && caps.sms < HK * (S / GDV)) || (size_t) caps.optin_smem < kChunkScanSmem)
-            return hipErrorNotSupported;
-    }
-    float* scratch = gdn_chunk_scratch();
-    if (scratch == nullptr) return hipErrorOutOfMemory;
-    const int nb = (int) ((std::min<int64_t>(GSB, T) + GCH - 1) / GCH);
-    const size_t tsz = (size_t) nb * HV * GCH * GCH;
-    float *tm = scratch, *pm = tm + tsz, *gm = pm + tsz;
-    {
-        static std::atomic<bool> attrs[64]{};
-        int dev = 0;
-        (void) hipGetDevice(&dev);
-        if (dev >= 0 && dev < 64 && !attrs[dev].load(std::memory_order_acquire)) {
-            (void) hipFuncSetAttribute(reinterpret_cast<const void*>(gdn_chunk_prep_kernel),
-                                       hipFuncAttributeMaxDynamicSharedMemorySize, (int) kChunkPrepSmem);
-            (void) hipFuncSetAttribute(reinterpret_cast<const void*>(gdn_chunk_scan_kernel),
-                                       hipFuncAttributeMaxDynamicSharedMemorySize, (int) kChunkScanSmem);
-            attrs[dev].store(true, std::memory_order_release);
-        }
-    }
-    for (int64_t t0 = 0; t0 < T; t0 += GSB) {
-        const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
-        gdn_chunk_prep_kernel<<<dim3((unsigned) nch, HK), 256, kChunkPrepSmem, s>>>(h, gate, beta, tm, pm, gm, t0, T);
-        gdn_chunk_scan_kernel<<<dim3(HK, S / GDV), 128 * VPK, kChunkScanSmem, s>>>(state, h, beta, tm, pm, gm, y, t0, nch, T);
-    }
-    return hipSuccess;
-}
-
-#include "gdn_tc.cuh"
-hipError_t gdn_rec_tc(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
-                      hipStream_t s) {
-    if (T <= 0) return hipSuccess;
-    {
-        int dev = 0;
-        if (hipGetDevice(&dev) != hipSuccess) {
-            (void) hipGetLastError();
-            return hipErrorNotSupported;
-        }
-        const GdnDevCaps& caps = gdn_dev_caps(dev);
-        if (!caps.valid || caps.major < 8 || caps.sms < HV || (size_t) caps.optin_smem < kTcScanSmem<false>)
-            return hipErrorNotSupported;
-    }
-    const GtcScratch sc = gdn_tc_scratch();
-    if (sc.ti == nullptr) return hipErrorOutOfMemory;
-    {
-        static std::atomic<bool> attrs[64]{};
-        int dev = 0;
-        (void) hipGetDevice(&dev);
-        if (dev >= 0 && dev < 64 && !attrs[dev].load(std::memory_order_acquire)) {
-            (void) hipFuncSetAttribute(reinterpret_cast<const void*>(gdn_tc_scan_kernel<false>),
-                                       hipFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmem<false>);
-            attrs[dev].store(true, std::memory_order_release);
-        }
-    }
-    for (int64_t t0 = 0; t0 < T; t0 += GSB) {
-        const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
-        gdn_tc_prep_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
-        gdn_tc_scan_kernel<false><<<HV, GTC_CW * 32, kTcScanSmem<false>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
-    }
-    return hipSuccess;
+using GdnGpuErr = hipError_t;
+using GdnGpuStream = hipStream_t;
+constexpr GdnGpuErr kGdnOk = hipSuccess;
+constexpr GdnGpuErr kGdnUnsup = hipErrorNotSupported;
+constexpr GdnGpuErr kGdnOom = hipErrorOutOfMemory;
+inline GdnGpuErr gdn_get_dev(int* d) { return hipGetDevice(d); }
+inline void gdn_clear_err() { (void) hipGetLastError(); }
+inline GdnGpuErr gdn_malloc(void** p, size_t n) { return hipMalloc(p, n); }
+template <typename F> inline void gdn_set_smem_attr(F fn, size_t bytes) {
+    (void) hipFuncSetAttribute(reinterpret_cast<const void*>(fn), hipFuncAttributeMaxDynamicSharedMemorySize, (int) bytes);
 }
 #else
+using GdnGpuErr = cudaError_t;
+using GdnGpuStream = cudaStream_t;
+constexpr GdnGpuErr kGdnOk = cudaSuccess;
+constexpr GdnGpuErr kGdnUnsup = cudaErrorNotSupported;
+constexpr GdnGpuErr kGdnOom = cudaErrorMemoryAllocation;
+inline GdnGpuErr gdn_get_dev(int* d) { return cudaGetDevice(d); }
+inline void gdn_clear_err() { (void) cudaGetLastError(); }
+inline GdnGpuErr gdn_malloc(void** p, size_t n) { return cudaMalloc(p, n); }
+template <typename F> inline void gdn_set_smem_attr(F fn, size_t bytes) {
+    (void) cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes);
+}
+#endif
+
 float* gdn_chunk_scratch() {
     static float* bufs[64] = {};
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return nullptr; }
+    if (gdn_get_dev(&dev) != kGdnOk || dev < 0 || dev >= 64) { gdn_clear_err(); return nullptr; }
     if (bufs[dev] == nullptr) {
         const size_t n = (size_t) (GSB / GCH) * HV * (2 * GCH * GCH + GCH);
-        if (cudaMalloc((void**) &bufs[dev], n * sizeof(float)) != cudaSuccess) {
-            cudaGetLastError();
+        if (gdn_malloc((void**) &bufs[dev], n * sizeof(float)) != kGdnOk) {
+            gdn_clear_err();
             bufs[dev] = nullptr;
         }
     }
     return bufs[dev];
 }
 
-cudaError_t gdn_rec_chunked(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
-                            cudaStream_t s) {
-    if (T <= 0) return cudaSuccess;
-    {
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) {
-            cudaGetLastError();
-            return cudaErrorNotSupported;
-        }
-        const GdnDevCaps& caps = gdn_dev_caps(dev);
-        if (!caps.valid) return cudaErrorNotSupported;
-        static const bool any_sms = [] { const char* v = std::getenv("STRATA_GDN_CHUNKED"); return v != nullptr && std::atoi(v) >= 2; }();
-        if (caps.major < 8 || (!any_sms && caps.sms < HK * (S / GDV)) || (size_t) caps.optin_smem < kChunkScanSmem)
-            return cudaErrorNotSupported;
-    }
+GdnGpuErr gdn_rec_chunked(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
+                          GdnGpuStream s) {
+    if (T <= 0) return kGdnOk;
+    int dev = 0;
+    if (gdn_get_dev(&dev) != kGdnOk || dev < 0 || dev >= 64) { gdn_clear_err(); return kGdnUnsup; }
+    const GdnDevCaps& caps = gdn_dev_caps(dev);
+    if (!caps.valid) return kGdnUnsup;
+    const char* chunked_env = std::getenv("STRATA_GDN_CHUNKED");
+    const bool any_sms = chunked_env != nullptr && std::atoi(chunked_env) >= 2;
+    if (caps.major < 8 || (!any_sms && caps.sms < HK * (S / GDV)) || (size_t) caps.optin_smem < kChunkScanSmem)
+        return kGdnUnsup;
     float* scratch = gdn_chunk_scratch();
-    if (scratch == nullptr) return cudaErrorMemoryAllocation;
-    const int nb = (int) ((std::min<int64_t>(GSB, T) + GCH - 1) / GCH);
+    if (scratch == nullptr) return kGdnOom;
+    const int nb = (int) ((std::min<int64_t>(GSB, T) + GCH - 1) >> 5);
     const size_t tsz = (size_t) nb * HV * GCH * GCH;
     float *tm = scratch, *pm = tm + tsz, *gm = pm + tsz;
     {
         static std::atomic<bool> attrs[64]{};
-        int dev = 0;
-        cudaGetDevice(&dev);
-        if (dev >= 0 && dev < 64 && !attrs[dev].load(std::memory_order_acquire)) {
-            cudaFuncSetAttribute(gdn_chunk_prep_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kChunkPrepSmem);
-            cudaFuncSetAttribute(gdn_chunk_scan_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kChunkScanSmem);
+        if (!attrs[dev].load(std::memory_order_acquire)) {
+            gdn_set_smem_attr(gdn_chunk_prep_kernel, kChunkPrepSmem);
+            gdn_set_smem_attr(gdn_chunk_scan_kernel, kChunkScanSmem);
             attrs[dev].store(true, std::memory_order_release);
         }
     }
     for (int64_t t0 = 0; t0 < T; t0 += GSB) {
-        const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
+        const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) >> 5);
         gdn_chunk_prep_kernel<<<dim3((unsigned) nch, HK), 256, kChunkPrepSmem, s>>>(h, gate, beta, tm, pm, gm, t0, T);
         gdn_chunk_scan_kernel<<<dim3(HK, S / GDV), 128 * VPK, kChunkScanSmem, s>>>(state, h, beta, tm, pm, gm, y, t0, nch, T);
     }
-    return cudaSuccess;
+    return kGdnOk;
 }
 
 #include "gdn_tc.cuh"
-cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
-                       cudaStream_t s) {
-    if (T <= 0) return cudaSuccess;
-    {
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) {
-            cudaGetLastError();
-            return cudaErrorNotSupported;
-        }
-        const GdnDevCaps& caps = gdn_dev_caps(dev);
-        if (!caps.valid || caps.major < 8 || caps.sms < HV || (size_t) caps.optin_smem < kTcScanSmem<false>)
-            return cudaErrorNotSupported;
-    }
+GdnGpuErr gdn_rec_tc(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
+                     GdnGpuStream s) {
+    if (T <= 0) return kGdnOk;
+    int dev = 0;
+    if (gdn_get_dev(&dev) != kGdnOk || dev < 0 || dev >= 64) { gdn_clear_err(); return kGdnUnsup; }
+    const GdnDevCaps& caps = gdn_dev_caps(dev);
+    if (!caps.valid || caps.major < 8 || caps.sms < HV || (size_t) caps.optin_smem < kTcScanSmem<false>)
+        return kGdnUnsup;
     const GtcScratch sc = gdn_tc_scratch();
-    if (sc.ti == nullptr) return cudaErrorMemoryAllocation;
+    if (sc.ti == nullptr) return kGdnOom;
     {
         static std::atomic<bool> attrs[64]{};
-        int dev = 0;
-        cudaGetDevice(&dev);
-        if (dev >= 0 && dev < 64 && !attrs[dev].load(std::memory_order_acquire)) {
-            cudaFuncSetAttribute(gdn_tc_scan_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmem<false>);
+        if (!attrs[dev].load(std::memory_order_acquire)) {
+            gdn_set_smem_attr(gdn_tc_scan_kernel<false>, kTcScanSmem<false>);
             attrs[dev].store(true, std::memory_order_release);
         }
     }
     for (int64_t t0 = 0; t0 < T; t0 += GSB) {
-        const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
+        const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) >> 5);
         gdn_tc_prep_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
         gdn_tc_scan_kernel<false><<<HV, GTC_CW * 32, kTcScanSmem<false>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
     }
-    return cudaSuccess;
+    return kGdnOk;
 }
-#endif
+
+__device__ __forceinline__ float gdn_out_norm_val(const float* __restrict__ z, const float* __restrict__ gamma,
+                                                  float eps, const float* __restrict__ y, size_t at, int col) {
+    __shared__ float wsum[4];
+    const float oc = y[at];
+    const float sp = warp_sum(oc * oc);
+    if ((col & 31) == 0) wsum[col >> 5] = sp;
+    __syncthreads();
+    const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+    return oc * rsqrtf(ss * (1.0f / (float) S) + eps) * gamma[col] * sigm(z[at]);
+}
 
 __global__ void __launch_bounds__(S, 4) gdn_out_norm_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
                                                          float eps, const float* __restrict__ y,
                                                          uint16_t* __restrict__ y16) {
-    __shared__ float wsum[4];
-    const int64_t t = blockIdx.x;
-    const int head = blockIdx.y, col = threadIdx.x;
-    const size_t at = (size_t) t * HV * S + (size_t) head * S + col;
-    const float oc = y[at];
-    float sp = warp_sum(oc * oc);
-    if ((col & 31) == 0) wsum[col >> 5] = sp;
-    __syncthreads();
-    const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
-    const float v = oc * rsqrtf(ss * (1.0f / (float) S) + eps) * gamma[col] * sigm(z[at]);
-    y16[at] = hf(v);
+    const size_t at = (size_t) blockIdx.x * HV * S + (size_t) blockIdx.y * S + threadIdx.x;
+    y16[at] = hf(gdn_out_norm_val(z, gamma, eps, y, at, threadIdx.x));
 }
 
 __global__ void __launch_bounds__(S, 4) gdn_out_norm_old_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
                                                              float eps, float* __restrict__ y,
                                                              uint16_t* __restrict__ y16) {
-    __shared__ float wsum[4];
-    const int64_t t = blockIdx.x;
-    const int head = blockIdx.y, col = threadIdx.x;
-    const size_t at = (size_t) t * HV * S + (size_t) head * S + col;
-    const float oc = y[at];
-    float sp = warp_sum(oc * oc);
-    if ((col & 31) == 0) wsum[col >> 5] = sp;
-    __syncthreads();
-    const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
-    const float v = oc * rsqrtf(ss * (1.0f / (float) S) + eps) * gamma[col] * sigm(z[at]);
+    const size_t at = (size_t) blockIdx.x * HV * S + (size_t) blockIdx.y * S + threadIdx.x;
+    const float v = gdn_out_norm_val(z, gamma, eps, y, at, threadIdx.x);
     y[at] = v;
     y16[at] = hf(v);
 }
@@ -959,7 +879,7 @@ __global__ void __launch_bounds__(256, 4) to_f64(const float* x, double* y, int6
 // ------------------------------------------------------------------ fragment self-test helpers (--selftest-frag)
 __device__ void st_stage_k(uint16_t* kh, uint16_t* kl, const float* k) {
     for (int p = threadIdx.x; p < GCH * S / 4; p += 32) {
-        const int t = p / (S / 4), r = (p % (S / 4)) * 4;
+        const int t = p >> 5, r = (p & 31) << 2;
         gtc_split_store4(kh + t * GTC_KP + r, kl + t * GTC_KP + r, *reinterpret_cast<const float4*>(k + t * S + r), 256.0f);
     }
     wave_sync();
@@ -1024,7 +944,7 @@ __global__ void __launch_bounds__(32) st_update_kernel(const float* s0, const fl
 template <bool SKIP> __global__ void __launch_bounds__(32) st_dt_kernel(const float* d, const float* p, int eb, float* out) {
     __shared__ __align__(16) uint16_t ph[GCH * GTC_PP], pl[GCH * GTC_PP];
     for (int q = threadIdx.x; q < GCH * GCH / 4; q += 32) {
-        const int t = q / (GCH / 4), i = (q % (GCH / 4)) * 4;
+        const int t = q >> 3, i = (q & 7) << 2;
         gtc_split_store4(ph + t * GTC_PP + i, pl + t * GTC_PP + i, *reinterpret_cast<const float4*>(p + t * GCH + i), gtc_pow2(eb));
     }
     wave_sync();

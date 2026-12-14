@@ -12,7 +12,6 @@ ARCH = "inkling2_loop"
 EXE_PREFIX = "strata-inkling"
 REFERENCE = "component:strata-inkling"
 END_TEXTS = ("<|content_model_end_sampling|>", "<|endoftext|>")
-IMAGE_PAD_TOKEN = "<|unused_200054|>"
 REFUSED = {
     "logprobs": "logprobs: not supported by the Inkling-2-Mini engine",
     "logit_bias": "logit_bias: not supported by the Inkling-2-Mini engine",
@@ -44,12 +43,21 @@ NO_IMAGES_REPLY = "this Inkling-2-Mini engine does not read images yet; update S
 _PROBES: dict = {}
 
 
+def _pos_finite(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0
+
+
+def _drafting_choice(cfg: dict, inkling_family) -> tuple[object, str]:
+    raw = cfg.get("drafting")
+    choice = str(raw if raw not in (None, "") else inkling_family.default_drafting(cfg.get("backend"))).strip().lower()
+    return raw, choice
+
+
 def wants_drafter(cfg: dict) -> bool:
     from strata_control import inkling_family
-    raw = cfg.get("drafting")
+    raw, choice = _drafting_choice(cfg, inkling_family)
     if raw is False:
         return False
-    choice = str(raw if raw not in (None, "") else inkling_family.default_drafting(cfg.get("backend"))).strip().lower()
     if choice == "auto":
         # measured at the first start of this placement (strata_control/inkling_probe.py); no valid probe yet = off, and needs_drafting_probe() says so
         from strata_control import inkling_probe
@@ -68,8 +76,7 @@ def needs_drafting_probe(cfg: dict) -> bool:
     has no probe valid for its current placement: the launcher should run strata_control.inkling_probe.probe_run_config before the real start.
     Without the DFlash 2 file beside the model there is no drafter to measure: no probe, and the start is `--draft off`."""
     from strata_control import inkling_family, inkling_probe
-    raw = cfg.get("drafting")
-    choice = str(raw if raw not in (None, "") else inkling_family.default_drafting(cfg.get("backend"))).strip().lower()
+    raw, choice = _drafting_choice(cfg, inkling_family)
     return (raw is not False and choice == "auto"
             and inkling_family.dflash2_sidecar(model_of(cfg)) is not None
             and inkling_probe.is_stale(cfg))
@@ -206,16 +213,25 @@ def _local_gpu_ordinals(n_gpus: int, max_g: int) -> str:
     return ",".join(str(i) for i in [main, *helpers])
 
 
-def _strip_flag(args: list[str], flag: str) -> list[str]:
+def _pop_flag(args: list[str], flag: str) -> tuple[list[str], str | None]:
     out: list[str] = []
+    val: str | None = None
     i = 0
     while i < len(args):
         if args[i] == flag:
-            i += 2 if i + 1 < len(args) and not str(args[i + 1]).startswith("--") else 1
+            if i + 1 < len(args) and not str(args[i + 1]).startswith("--"):
+                val = str(args[i + 1])
+                i += 2
+            else:
+                i += 1
             continue
         out.append(args[i])
         i += 1
-    return out
+    return out, val
+
+
+def _strip_flag(args: list[str], flag: str) -> list[str]:
+    return _pop_flag(args, flag)[0]
 
 
 def fit_dspark(args: list, info: dict | None, announce: bool = True) -> tuple[list, dict | None]:
@@ -254,20 +270,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         args = user_args.merge(args, mine)
     # #6497: honor a configured CPU thread limit (`--pool-workers N`) on Inkling by translating it to `--threads N`.
     if "--pool-workers" in args:
-        pw_val = None
-        out_args: list[str] = []
-        i = 0
-        while i < len(args):
-            if args[i] == "--pool-workers":
-                if i + 1 < len(args) and not str(args[i + 1]).startswith("--"):
-                    pw_val = str(args[i + 1])
-                    i += 2
-                else:
-                    i += 1
-            else:
-                out_args.append(args[i])
-                i += 1
-        args = out_args
+        args, pw_val = _pop_flag(args, "--pool-workers")
         if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--threads" not in args:
             args += ["--threads", pw_val]
     # Propagate top-level cfg["parallel"] (1..64) into `--parallel <N>` when not explicitly in args
@@ -327,8 +330,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         text = inkling_probe.note(cfg)
         _NOTE["text"] = text
     if wants_images and (info or {}).get("images") != "1":
-        at = args.index("--vision")
-        del args[at:at + 2]
+        args = _strip_flag(args, "--vision")
         if announce:
             print(f"[strata] {NO_IMAGES_NOTE}", flush=True)
     args = fit_vision_reader(args, cfg, info, announce)
@@ -357,7 +359,7 @@ def detected_reader(cfg: dict) -> tuple[str | None, float]:
         total = g.read().get("mem_total") if g.ok() else None
     except Exception:                                   # noqa: BLE001 - a card that cannot be read leaves the decision to the engine
         return None, 0.0
-    if not isinstance(total, (int, float)) or isinstance(total, bool) or not math.isfinite(total) or total <= 0:
+    if not _pos_finite(total):
         return None, 0.0
     gib = float(total) / 2**30
     return VR.inkling_reader(None, gib), gib
@@ -450,8 +452,9 @@ def image_cap_pixels(cfg: dict | None, environ=None, info: dict | None = None) -
 def cap_picture(data: bytes, max_pixels: int):
     """(the picture, or a smaller one with the same proportions when it has more than `max_pixels` pixels; a note saying so or None).
     Needs Pillow (the server already uses it for other formats); without it, or for a picture it cannot read, the picture is passed on as it is."""
-    if not max_pixels or max_pixels < 1:
+    if not _pos_finite(max_pixels) or max_pixels < 1:
         return data, None
+    max_pixels = int(max_pixels)
     try:
         import io
         from PIL import Image, ImageOps
@@ -509,7 +512,7 @@ def picture_pixels(data: bytes) -> int:
 
 def picture_read_seconds(pixels: int) -> float:
     """The measured time of the CPU reader for one picture of this many pixels (READ_CURVE)."""
-    if not isinstance(pixels, (int, float)) or isinstance(pixels, bool) or not math.isfinite(pixels) or pixels <= 0:
+    if not _pos_finite(pixels):
         return 0.0
     mp = pixels / 1e6
     pts = READ_CURVE
@@ -527,10 +530,9 @@ def picture_allowance_s(pixel_counts, cap: int = 0) -> float:
     """How long the engine may stay silent while it reads these pictures (the sizes the engine will get).  A picture whose size could not be read
     counts as the cap in pixels, or 4096 x 4096 (the engine's own limit) when there is no cap."""
     total = 0.0
-    fallback_px = cap if (isinstance(cap, (int, float)) and not isinstance(cap, bool) and math.isfinite(cap) and cap > 0) else 4096 * 4096
+    fallback_px = cap if _pos_finite(cap) else 4096 * 4096
     for px in pixel_counts:
-        valid_px = isinstance(px, (int, float)) and not isinstance(px, bool) and math.isfinite(px) and px > 0
-        total += picture_read_seconds(px if valid_px else fallback_px)
+        total += picture_read_seconds(px if _pos_finite(px) else fallback_px)
     return min(ALLOW_MAX_S, ALLOW_MARGIN * total + ALLOW_BASE_S) if total > 0 else 0.0
 
 
@@ -551,11 +553,18 @@ def write_images(sources, load, normalize, cancel=None, folder=None) -> list[str
             ext = ".png" if data[:8] == b"\x89PNG\r\n\x1a\n" else ".jpg" if data[:3] == b"\xff\xd8\xff" else ".bmp" if data[:2] == b"BM" else ".gif" if data[:3] == b"GIF" else ".img"
             p = base / f"{hashlib.sha256(data).hexdigest()[:24]}-{nonce}-{idx}{ext}"
             fd, tmp_name = tempfile.mkstemp(prefix=".img_", suffix=".tmp", dir=str(base))
+            fd_owned = True
             try:
                 with os.fdopen(fd, "wb") as f:
+                    fd_owned = False
                     f.write(data)
                 os.replace(tmp_name, p)
             except BaseException:
+                if fd_owned:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
                 if os.path.exists(tmp_name):
                     try:
                         os.unlink(tmp_name)
@@ -563,7 +572,7 @@ def write_images(sources, load, normalize, cancel=None, folder=None) -> list[str
                         pass
                 raise
             out.append(str(p))
-    except Exception:
+    except BaseException:
         for p in out:
             Path(p).unlink(missing_ok=True)
         raise

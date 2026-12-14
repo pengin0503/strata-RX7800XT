@@ -1,11 +1,13 @@
 // Included by q36_engine.cu inside anonymous namespace (after q36_engine_kernels_attn.cuh).
 // Dual-backend sequence, routing, and GDN kernels: RX 7800 XT (gfx1101, 60 CUs, Wave32, ROCm 10.2 / HIP) + CUDA (sm_86+).
 
-/// The routed entries (T tokens x K picks, entry e = t * K + k) grouped per expert, on the device: one group per
-/// expert used (ascending id), its blob address, its entries in entry order.  One block.
-__global__ void __launch_bounds__(kThreads, 2) k_group(const int32_t* __restrict__ ids, int n_ent, int K_, int n_expert, const uint8_t* __restrict__ blobs, unsigned long long blob,
-                        unsigned long long* __restrict__ grp_ptr, int32_t* __restrict__ grp_start, int32_t* __restrict__ n_groups, int32_t* __restrict__ ent_dst,
-                        int32_t* __restrict__ ent_tok) {
+/// Shared routed-entry grouping implementation (HY = false: all experts; HY = true: VRAM-resident slots only).
+template <bool HY>
+__device__ __forceinline__ void k_group_impl(const int32_t* __restrict__ ids, int n_ent, int K_, int n_expert,
+                                             const int32_t* __restrict__ slot_of, const uint8_t* __restrict__ blobs,
+                                             unsigned long long blob, unsigned long long* __restrict__ grp_ptr,
+                                             int32_t* __restrict__ grp_start, int32_t* __restrict__ n_groups,
+                                             int32_t* __restrict__ ent_dst, int32_t* __restrict__ ent_tok) {
     __shared__ int cnt[512], off[512];
     if (n_expert <= 0 || n_expert > 512 || K_ <= 0) {
         if (threadIdx.x == 0) { grp_start[0] = 0; *n_groups = 0; }
@@ -15,7 +17,7 @@ __global__ void __launch_bounds__(kThreads, 2) k_group(const int32_t* __restrict
     q36_lds_barrier();
     for (int e = threadIdx.x; e < n_ent; e += blockDim.x) {
         const int ex = ids[e];
-        if (ex >= 0 && ex < n_expert) atomicAdd(&cnt[ex], 1);
+        if (ex >= 0 && ex < n_expert && (!HY || slot_of[ex] >= 0)) atomicAdd(&cnt[ex], 1);
     }
     q36_lds_barrier();
     if (threadIdx.x == 0) {
@@ -23,7 +25,7 @@ __global__ void __launch_bounds__(kThreads, 2) k_group(const int32_t* __restrict
         for (int x = 0; x < n_expert; ++x) {
             off[x] = pos;
             if (cnt[x] == 0) continue;
-            grp_ptr[g] = (unsigned long long) (blobs + (size_t) x * blob);
+            grp_ptr[g] = (unsigned long long) (blobs + (size_t) (HY ? slot_of[x] : x) * blob);
             grp_start[g] = pos;
             pos += cnt[x];
             ++g;
@@ -32,57 +34,28 @@ __global__ void __launch_bounds__(kThreads, 2) k_group(const int32_t* __restrict
         *n_groups = g;
         for (int e = 0; e < n_ent; ++e) {
             const int ex = ids[e];
-            if (ex < 0 || ex >= n_expert) continue;
+            if (ex < 0 || ex >= n_expert || (HY && slot_of[ex] < 0)) continue;
             const int p = off[ex]++;
             ent_dst[p] = e;
             ent_tok[p] = e / K_;
         }
     }
+}
+/// The routed entries (T tokens x K picks, entry e = t * K + k) grouped per expert, on the device: one group per
+/// expert used (ascending id), its blob address, its entries in entry order.  One block.
+__global__ void __launch_bounds__(kThreads, 2) k_group(const int32_t* __restrict__ ids, int n_ent, int K_, int n_expert, const uint8_t* __restrict__ blobs, unsigned long long blob,
+                        unsigned long long* __restrict__ grp_ptr, int32_t* __restrict__ grp_start, int32_t* __restrict__ n_groups, int32_t* __restrict__ ent_dst,
+                        int32_t* __restrict__ ent_tok) {
+    k_group_impl<false>(ids, n_ent, K_, n_expert, nullptr, blobs, blob, grp_ptr, grp_start, n_groups, ent_dst, ent_tok);
 }
 /// k_group for the hybrid mode: only the entries whose expert has a VRAM slot (slot_of[x] >= 0) are grouped, each
 /// group's blob at blobs + slot * blob; the others are the CPU pool's (their rows come from k_merge_cpu).  One block.
 __global__ void __launch_bounds__(kThreads, 2) k_group_hy(const int32_t* __restrict__ ids, int n_ent, int K_, int n_expert, const int32_t* __restrict__ slot_of,
                            const uint8_t* __restrict__ blobs, unsigned long long blob, unsigned long long* __restrict__ grp_ptr, int32_t* __restrict__ grp_start,
                            int32_t* __restrict__ n_groups, int32_t* __restrict__ ent_dst, int32_t* __restrict__ ent_tok) {
-    __shared__ int cnt[512], off[512];
-    if (n_expert <= 0 || n_expert > 512 || K_ <= 0) {
-        if (threadIdx.x == 0) { grp_start[0] = 0; *n_groups = 0; }
-        return;
-    }
-    for (int x = threadIdx.x; x < n_expert; x += blockDim.x) cnt[x] = 0;
-    q36_lds_barrier();
-    for (int e = threadIdx.x; e < n_ent; e += blockDim.x) {
-        const int ex = ids[e];
-        if (ex >= 0 && ex < n_expert && slot_of[ex] >= 0) atomicAdd(&cnt[ex], 1);
-    }
-    q36_lds_barrier();
-    if (threadIdx.x == 0) {
-        int g = 0, pos = 0;
-        for (int x = 0; x < n_expert; ++x) {
-            off[x] = pos;
-            if (cnt[x] == 0) continue;
-            grp_ptr[g] = (unsigned long long) (blobs + (size_t) slot_of[x] * blob);
-            grp_start[g] = pos;
-            pos += cnt[x];
-            ++g;
-        }
-        grp_start[g] = pos;
-        *n_groups = g;
-        for (int e = 0; e < n_ent; ++e) {
-            const int ex = ids[e];
-            if (ex < 0 || ex >= n_expert || slot_of[ex] < 0) continue;
-            const int p = off[ex]++;
-            ent_dst[p] = e;
-            ent_tok[p] = e / K_;
-        }
-    }
+    k_group_impl<true>(ids, n_ent, K_, n_expert, slot_of, blobs, blob, grp_ptr, grp_start, n_groups, ent_dst, ent_tok);
 }
-/// The CPU pool's expert rows into the entries' rows: parts[e] = cpu[e] where miss[e].  grid (n_ent), block 256.
-__global__ void __launch_bounds__(kThreads, 4) k_merge_cpu(float* __restrict__ parts, const float* __restrict__ cpu, const int32_t* __restrict__ miss, int n) {
-    const int e = blockIdx.x;
-    if (!miss[e]) return;
-    float* dst = parts + (size_t) e * n;
-    const float* src = cpu + (size_t) e * n;
+__device__ __forceinline__ void copy_row_f32(float* __restrict__ dst, const float* __restrict__ src, int n) {
     if ((n & 3) == 0 && (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15u) == 0u)) {
         float4* dst4 = reinterpret_cast<float4*>(dst);
         const float4* src4 = reinterpret_cast<const float4*>(src);
@@ -91,6 +64,12 @@ __global__ void __launch_bounds__(kThreads, 4) k_merge_cpu(float* __restrict__ p
     } else {
         for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
     }
+}
+/// The CPU pool's expert rows into the entries' rows: parts[e] = cpu[e] where miss[e].  grid (n_ent), block 256.
+__global__ void __launch_bounds__(kThreads, 4) k_merge_cpu(float* __restrict__ parts, const float* __restrict__ cpu, const int32_t* __restrict__ miss, int n) {
+    const int e = blockIdx.x;
+    if (!miss[e]) return;
+    copy_row_f32(parts + (size_t) e * n, cpu + (size_t) e * n, n);
 }
 /// The prompt attention's FP16 operands: cells [0, P) of each KV head's K / V (cache rows ctx apart) into compact
 /// [kvh][P][HD] halves.  grid1(HKV * P * HD).
@@ -126,12 +105,12 @@ __global__ void __launch_bounds__(256, 2) k_kv_q4_f16(const int8_t* __restrict__
     const int cell = (int) (blockIdx.x % P), kvh = (int) (blockIdx.x / P);
     const int d = (int) threadIdx.x;
     const size_t src = ((size_t) kvh * ctx + (size_t) cell) * (size_t) HD;
-    const int kby = (int) (unsigned char) kc[src / 2 + (size_t) (d >> 1)];
-    const int vby = (int) (unsigned char) vc[src / 2 + (size_t) (d >> 1)];
-    int kn = (kby >> ((d & 1) * 4)) & 0xF, vn = (vby >> ((d & 1) * 4)) & 0xF;
+    const int kby = (int) (unsigned char) kc[(src >> 1) + (size_t) (d >> 1)];
+    const int vby = (int) (unsigned char) vc[(src >> 1) + (size_t) (d >> 1)];
+    int kn = (kby >> ((d & 1) << 2)) & 0xF, vn = (vby >> ((d & 1) << 2)) & 0xF;
     if (kn > 7) kn -= 16;
     if (vn > 7) vn -= 16;
-    const size_t sl = ((size_t) kvh * ctx + (size_t) cell) * (size_t) (HD / 32) + (size_t) (d >> 5);
+    const size_t sl = ((size_t) kvh * ctx + (size_t) cell) * (size_t) (HD >> 5) + (size_t) (d >> 5);
     kb[d] = (float) kn * __half2float(ksc[sl]);
     vb[d] = (float) vn * __half2float(vsc[sl]);
     fwht256_row(kb);
@@ -173,16 +152,7 @@ __global__ void __launch_bounds__(kThreads, 4) k_put_rows(float* __restrict__ x,
     const int r = blockIdx.x;
     const int m = map[r];
     if (m < 0) return;
-    float* dst = x + (size_t) r * n;
-    const float* src = img + (size_t) m * n;
-    if ((n & 3) == 0 && (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15u) == 0u)) {
-        float4* dst4 = reinterpret_cast<float4*>(dst);
-        const float4* src4 = reinterpret_cast<const float4*>(src);
-        const int n4 = n >> 2;
-        for (int i = threadIdx.x; i < n4; i += blockDim.x) dst4[i] = src4[i];
-    } else {
-        for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
-    }
+    copy_row_f32(x + (size_t) r * n, img + (size_t) m * n, n);
 }
 
 /// The prompt's routed entries sorted by expert for MMQ: bounds[x] .. bounds[x + 1] are expert x's rows; sorted row r
@@ -214,26 +184,9 @@ __global__ void __launch_bounds__(kThreads, 4) k_route_scatter(const int32_t* id
     inv[e] = r;   // entry e's sorted row: where its down product lands
 }
 
-// Dual-backend argmax butterfly step (preserves lowest-id tie-break): RDNA3 Wave32 DPP/permlanex16 + CUDA __shfl_xor_sync.
+// Dual-backend argmax butterfly step (delegated to q36_kernels.cuh).
 template <int O>
-__device__ __forceinline__ void q36_argmax_xor(float& v, int& id) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    const int vi = __float_as_int(v);
-    float ov;
-    int oi;
-    if constexpr (O == 16) {
-        ov = __int_as_float(__builtin_amdgcn_permlanex16(vi, vi, 0x76543210u, 0xfedcba98u, false, false));
-        oi = __builtin_amdgcn_permlanex16(id, id, 0x76543210u, 0xfedcba98u, false, false);
-    } else {
-        ov = __int_as_float(__builtin_amdgcn_mov_dpp(vi, 0x160 | O, 0xF, 0xF, false));
-        oi = __builtin_amdgcn_mov_dpp(id, 0x160 | O, 0xF, 0xF, false);
-    }
-#else
-    const float ov = __shfl_xor_sync(kQ36WarpMask, v, O);
-    const int oi = __shfl_xor_sync(kQ36WarpMask, id, O);
-#endif
-    if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
-}
+__device__ __forceinline__ void q36_argmax_xor(float& v, int& id) { q36k::wargmax_step<O>(v, id); }
 
 /// The greedy pick of one logits row: out = argmax (lowest id on ties).  Stage 1: `gridDim.x` blocks each write the
 /// best of their stride into (pv, pi); stage 2 (one block, n = the stage-1 block count) reads those.
@@ -297,8 +250,8 @@ __global__ void __launch_bounds__(256, 2) k_sgemm_nt(const float* __restrict__ W
     __shared__ float As[BK][BM + 4], Bs[BK][BN + 4];
     const int tid = threadIdx.x;
     const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
-    const int tm = (tid / 16) * TM, tn = (tid % 16) * 4;
-    const int lr = tid / 4, lk = (tid % 4) * 4;   // this thread's loads: row lr of each tile, k lk .. lk + 3
+    const int tm = (tid >> 4) * TM, tn = (tid & 15) << 2;
+    const int lr = tid >> 2, lk = (tid & 3) << 2;   // this thread's loads: row lr of each tile, k lk .. lk + 3
     float acc[TM][4] = {};
     for (int k0 = kb; k0 < ke; k0 += BK) {
         if (lr < BM) {
@@ -569,7 +522,7 @@ __global__ void __launch_bounds__(128, 4) k_gdn_norm(const float* __restrict__ o
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = sq;
     q36_lds_barrier();
     const float ss = part[0] + part[1] + part[2] + part[3];
-    const float scale = rsqrtf(ss / 128.0f + eps);
+    const float scale = rsqrtf(ss * (1.0f / 128.0f) + eps);
     const float zz = z[i];
     y[i] = oc * scale * gamma[threadIdx.x] * (zz / (1.0f + __expf(-zz)));
 }

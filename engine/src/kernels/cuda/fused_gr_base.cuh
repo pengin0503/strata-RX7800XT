@@ -184,18 +184,12 @@ __device__ __forceinline__ float dotw(const bool q8, const uint4 w, const float*
 // The single-token down kernel keeps the whole normalised hidden row (D floats) in shared memory: static while it fits the
 // 48 KB a static allocation may take (Flash-Next: 40 KB), dynamic (opted in at the launch) beyond (hidden 3072 and up).
 constexpr bool kDownDynXn = (size_t) D * 4 + 512 > 48 * 1024;
-template <bool Q8 = false>
-__global__ void __launch_bounds__(THREADS, 1) gr_down_kernel(FusedGrArgs a) {
-    __shared__ __align__(16) float xn_static[kDownDynXn ? 1 : D];
-    extern __shared__ __align__(16) float xn_dyn[];
-    float* const xn = kDownDynXn ? xn_dyn : xn_static;
-    __shared__ float part[WARPS][HC];
-    __shared__ float s_rs[HC];
-    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+__device__ __forceinline__ void gr_norm_stream_block(
+        const FusedGrArgs& a, float* xn, float (&part)[WARPS][HC], float (&s_rs)[HC],
+        int t, int lane, int warp, bool write_rs) {
     float gw[HC];
 #pragma unroll
     for (int c = 0; c < HC; ++c) gw[c] = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
-    // 1. R' * w_norm into shared memory, and the per-stream sums of squares of R'.
     float ss[HC] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int i = t * 4; i < D; i += THREADS * 4) {
         const int c = i / N, d = i - c * N;
@@ -221,7 +215,7 @@ __global__ void __launch_bounds__(THREADS, 1) gr_down_kernel(FusedGrArgs a) {
         float s = 0.0f;
         for (int w = 0; w < WARPS; ++w) s += part[w][t];
         s_rs[t] = rsqrtf(s / (float) N + a.eps);
-        if (blockIdx.x == 0) a.rs[t] = s_rs[t];
+        if (write_rs) a.rs[t] = s_rs[t];
     }
     gr_lds_barrier();
     for (int i = t * 4; i < D; i += THREADS * 4) {
@@ -230,6 +224,18 @@ __global__ void __launch_bounds__(THREADS, 1) gr_down_kernel(FusedGrArgs a) {
         v.x *= sr; v.y *= sr; v.z *= sr; v.w *= sr;
         *reinterpret_cast<float4*>(xn + i) = v;
     }
+}
+
+template <bool Q8 = false>
+__global__ void __launch_bounds__(THREADS, 1) gr_down_kernel(FusedGrArgs a) {
+    __shared__ __align__(16) float xn_static[kDownDynXn ? 1 : D];
+    extern __shared__ __align__(16) float xn_dyn[];
+    float* const xn = kDownDynXn ? xn_dyn : xn_static;
+    __shared__ float part[WARPS][HC];
+    __shared__ float s_rs[HC];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    // 1. R' * w_norm into shared memory, and the per-stream sums of squares of R'.
+    gr_norm_stream_block(a, xn, part, s_rs, t, lane, warp, blockIdx.x == 0);
     gr_lds_barrier();
     // 2. one warp per output row: 10240 bf16 = 1280 chunks of 8, 40 per lane.
     const bool inject_block = blockIdx.x == DOWN_BLOCKS;
@@ -301,13 +307,21 @@ struct GrMulti {
 // d = amax / 127, roundf(x / d), ds = (d, sum) - the bytes the separate launch writes.
 struct GrQ81 { half2 ds; int8_t qs[32]; };
 static_assert(2 * 16 == 32, "two up blocks per q8_1 group");
+__device__ __forceinline__ void gr_quantize_q8_1_warp(float xi, void* q8_mixed, int blk_idx, int lane) {
+    const float amax = warp_max(fabsf(xi)), sum = warp_sum(xi);
+    const float d = q8_1_finite(q81_div(amax, 127.0f));   // #606: as native_quantize_q8_1_kernel - finite blocks bit for bit
+    const int8_t q = q8_1_quant(xi, d, amax);
+    GrQ81* y = reinterpret_cast<GrQ81*>(q8_mixed) + blk_idx;
+    y->qs[lane] = q;
+    if (lane == 0) y->ds = q8_1_ds(d, sum);   // #606: clamped scale/sum - an unclamped pair NaN-poisons the dot path
+}
 template <int BLOCKS_PER_Q8 = 2>
 __device__ __forceinline__ void gr_q8_tail_n(const GrMulti& m, int d0) {
     __shared__ int last;
     __threadfence();
     __syncthreads();
     if (threadIdx.x == 0) {
-        unsigned* c = m.a[0].q8_cnt + d0 / 32;
+        unsigned* c = m.a[0].q8_cnt + (d0 >> 5);
         last = atomicAdd(c, 1u) == (unsigned) (BLOCKS_PER_Q8 - 1);
         if (last) atomicExch(c, 0u);
     }
@@ -316,14 +330,9 @@ __device__ __forceinline__ void gr_q8_tail_n(const GrMulti& m, int d0) {
     __threadfence();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (warp >= m.T) return;
-    const int c0 = (d0 / 32) * 32;
+    const int c0 = d0 & ~31;
     const float xi = *reinterpret_cast<const volatile float*>(m.a[warp].mixed + c0 + lane);
-    const float amax = warp_max(fabsf(xi)), sum = warp_sum(xi);
-    const float d = q8_1_finite(q81_div(amax, 127.0f));   // #606: as native_quantize_q8_1_kernel - finite blocks bit for bit
-    const int8_t q = q8_1_quant(xi, d, amax);
-    GrQ81* y = reinterpret_cast<GrQ81*>(m.a[warp].q8_mixed) + c0 / 32;
-    y->qs[lane] = q;
-    if (lane == 0) y->ds = q8_1_ds(d, sum);   // #606: clamped scale/sum - an unclamped pair NaN-poisons the dot path
+    gr_quantize_q8_1_warp(xi, m.a[warp].q8_mixed, c0 >> 5, lane);
 }
 __device__ __forceinline__ void gr_q8_tail(const GrMulti& m, int d0) { gr_q8_tail_n<2>(m, d0); }
 // Step 1 of `gr_down_kernel`, one block per token, same threads and reduction order: rs[t] and xn[t] to global.
@@ -333,43 +342,7 @@ __global__ void __launch_bounds__(THREADS, 4) gr_norm_multi_kernel(GrMulti m) {
     const FusedGrArgs& a = m.a[blockIdx.x];
     float* xn = m.xn + (size_t) blockIdx.x * D;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    float gw[HC];
-#pragma unroll
-    for (int c = 0; c < HC; ++c) gw[c] = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
-    float ss[HC] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int i = t * 4; i < D; i += THREADS * 4) {
-        const int c = i / N, d = i - c * N;
-        float4 r = *reinterpret_cast<const float4*>(a.R + i);
-        if (a.apply) {
-            const float4 b = *reinterpret_cast<const float4*>(a.bo_prev + d);
-            r.x = fmaf(b.x, gw[c], r.x); r.y = fmaf(b.y, gw[c], r.y);
-            r.z = fmaf(b.z, gw[c], r.z); r.w = fmaf(b.w, gw[c], r.w);
-        }
-        const float4 g = *reinterpret_cast<const float4*>(a.w_norm + i);
-        float sq = r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
-#pragma unroll
-        for (int cc = 0; cc < HC; ++cc) if (cc == c) ss[cc] += sq;
-        *reinterpret_cast<float4*>(xn + i) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
-    }
-#pragma unroll
-    for (int c = 0; c < HC; ++c) {
-        const float v = warp_sum(ss[c]);
-        if (lane == 0) part[warp][c] = v;
-    }
-    gr_lds_barrier();
-    if (t < HC) {
-        float s = 0.0f;
-        for (int w = 0; w < WARPS; ++w) s += part[w][t];
-        s_rs[t] = rsqrtf(s / (float) N + a.eps);
-        a.rs[t] = s_rs[t];
-    }
-    gr_lds_barrier();
-    for (int i = t * 4; i < D; i += THREADS * 4) {
-        const float sr = s_rs[i / N];
-        float4 v = *reinterpret_cast<const float4*>(xn + i);
-        v.x *= sr; v.y *= sr; v.z *= sr; v.w *= sr;
-        *reinterpret_cast<float4*>(xn + i) = v;
-    }
+    gr_norm_stream_block(a, xn, part, s_rs, t, lane, warp, true);
 }
 
 // Step 2 of `gr_down_kernel` for T tokens.  One warp per row (so each lane accumulates the same chunks in the
@@ -444,6 +417,57 @@ constexpr int UPM_BLOCKS = N / UPM_COLS;          // 160
 
 // `gr_up_kernel` for T tokens: each row of w_up read once; the T dots reduced by xor so every lane holds every
 // sum, and lane k runs token k's epilogue - the T epilogues in parallel instead of one after another.
+template <int MAX_T, bool EXACT_T, bool Q8, int G_STRIDE>
+__device__ __forceinline__ void gr_up_eval_row(
+        const GrMulti& m, const float (&lo)[MAX_T][LR], float (&g)[MAX_T][HC][G_STRIDE],
+        int c, int dd, int d0, int T, int lane) {
+    const int i = c * N + d0 + dd;
+    uint4 qa = make_uint4(0, 0, 0, 0), qb = make_uint4(0, 0, 0, 0);
+    Bf16x8 wa{}, wb{};
+    if constexpr (Q8) {
+        qa = ldw<true>(m.a[0].w_up, m.a[0].s_up, (size_t) i * LR + (size_t) lane * 8);
+        if (lane < LR / 8 - 32) qb = ldw<true>(m.a[0].w_up, m.a[0].s_up, (size_t) i * LR + (size_t) (32 + lane) * 8);
+    } else {
+        const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
+        wa = unpack8(__ldg(w4 + lane));
+        wb = unpack8(lane < LR / 8 - 32 ? __ldg(w4 + 32 + lane) : make_uint4(0, 0, 0, 0));
+    }
+    // the epilogue inputs of this lane's token, fetched while the dots run
+    float rv = 0.0f, wn = 0.0f, rsc = 0.0f, bo = 0.0f, ip = 0.0f;
+    bool apply = false;
+    if (lane < T) {
+        const FusedGrArgs& a = m.a[lane];
+        rv = a.R[i];
+        wn = a.w_norm[i];
+        rsc = a.rs[c];
+        apply = a.apply;
+        if (apply) { bo = a.bo_prev[d0 + dd]; ip = a.inj_prev[c]; }
+    }
+    float mine = 0.0f;
+#pragma unroll
+    for (int k = 0; k < MAX_T; ++k) {
+        if (!EXACT_T && k >= T) break;
+        float acc;
+        if constexpr (Q8) {
+            acc = dotw<true>(true, qa, lo[k] + lane * 8);
+            if (lane < LR / 8 - 32) acc += dotw<true>(true, qb, lo[k] + (32 + lane) * 8);
+        } else {
+            acc = dot8u_ptr(wa, lo[k] + lane * 8);
+            if (lane < LR / 8 - 32) acc += dot8u_ptr(wb, lo[k] + (32 + lane) * 8);
+        }
+        acc = warp_sum(acc);
+        if (lane == k) mine = acc;
+    }
+    if (lane < T) {
+        if (apply) {
+            rv = fmaf(bo, 2.0f * sigmoidf_(ip / (float) HC), rv);
+            m.a[lane].R_out[i] = rv;
+        }
+        const float x = rv * wn * rsc;
+        g[lane][c][dd] = x * sigmoidf_(mine);
+    }
+}
+
 template <int MAX_T = kFusedGrMaxT, bool EXACT_T = false, bool Q8 = false>
 __global__ void __launch_bounds__(THREADS, MAX_T <= 4 ? 4 : 2) gr_up_multi_kernel(GrMulti m) {
     __shared__ __align__(16) float lo[MAX_T][LR];
@@ -453,56 +477,13 @@ __global__ void __launch_bounds__(THREADS, MAX_T <= 4 ? 4 : 2) gr_up_multi_kerne
     const int d0 = blockIdx.x * UPM_COLS;
     for (int i = t; i < T * LR; i += THREADS) lo[i / LR][i % LR] = m.a[i / LR].lo[i % LR];
     gr_lds_barrier();
+    static_assert(UPM_COLS == 16, "UPM_COLS shift assumes 16");
     for (int r = warp; r < HC * UPM_COLS; r += WARPS) {
-        const int c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
-        uint4 qa = make_uint4(0, 0, 0, 0), qb = make_uint4(0, 0, 0, 0);
-        Bf16x8 wa{}, wb{};
-        if constexpr (Q8) {
-            qa = ldw<true>(m.a[0].w_up, m.a[0].s_up, (size_t) i * LR + (size_t) lane * 8);
-            if (lane < LR / 8 - 32) qb = ldw<true>(m.a[0].w_up, m.a[0].s_up, (size_t) i * LR + (size_t) (32 + lane) * 8);
-        } else {
-            const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
-            wa = unpack8(__ldg(w4 + lane));
-            wb = unpack8(lane < LR / 8 - 32 ? __ldg(w4 + 32 + lane) : make_uint4(0, 0, 0, 0));
-        }
-        // the epilogue inputs of this lane's token, fetched while the dots run
-        float rv = 0.0f, wn = 0.0f, rsc = 0.0f, bo = 0.0f, ip = 0.0f;
-        bool apply = false;
-        if (lane < T) {
-            const FusedGrArgs& a = m.a[lane];
-            rv = a.R[i];
-            wn = a.w_norm[i];
-            rsc = a.rs[c];
-            apply = a.apply;
-            if (apply) { bo = a.bo_prev[d0 + dd]; ip = a.inj_prev[c]; }
-        }
-        float mine = 0.0f;
-#pragma unroll
-        for (int k = 0; k < MAX_T; ++k) {
-            if (!EXACT_T && k >= T) break;
-            float acc;
-            if constexpr (Q8) {
-                acc = dotw<true>(true, qa, lo[k] + lane * 8);
-                if (lane < LR / 8 - 32) acc += dotw<true>(true, qb, lo[k] + (32 + lane) * 8);
-            } else {
-                acc = dot8u_ptr(wa, lo[k] + lane * 8);
-                if (lane < LR / 8 - 32) acc += dot8u_ptr(wb, lo[k] + (32 + lane) * 8);
-            }
-            acc = warp_sum(acc);
-            if (lane == k) mine = acc;
-        }
-        if (lane < T) {
-            if (apply) {
-                rv = fmaf(bo, 2.0f * sigmoidf_(ip / (float) HC), rv);
-                m.a[lane].R_out[i] = rv;
-            }
-            const float x = rv * wn * rsc;
-            g[lane][c][dd] = x * sigmoidf_(mine);
-        }
+        gr_up_eval_row<MAX_T, EXACT_T, Q8>(m, lo, g, r >> 4, r & 15, d0, T, lane);
     }
     gr_lds_barrier();
     for (int i = t; i < T * UPM_COLS; i += THREADS) {
-        const int k = i / UPM_COLS, col = i - k * UPM_COLS;
+        const int k = i >> 4, col = i & 15;
         float s = 0.0f;
 #pragma unroll
         for (int c = 0; c < HC; ++c) s += g[k][c][col];
@@ -557,42 +538,13 @@ __global__ void __launch_bounds__(THREADS, MAX_T <= 4 ? 4 : 2) gr_up_wide_kernel
     const int d0 = blockIdx.x * UPW_COLS;
     for (int i = t; i < T * LR; i += THREADS) lo[i / LR][i % LR] = m.a[i / LR].lo[i % LR];
     gr_lds_barrier();
+    static_assert(UPW_COLS == 2, "UPW_COLS shift assumes 2");
     if (warp < HC * UPW_COLS) {
-        const int c = warp / UPW_COLS, dd = warp - c * UPW_COLS, i = c * N + d0 + dd;
-        const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
-        const Bf16x8 wa = unpack8(__ldg(w4 + lane));
-        const Bf16x8 wb = unpack8(lane < LR / 8 - 32 ? __ldg(w4 + 32 + lane) : make_uint4(0, 0, 0, 0));
-        float rv = 0.0f, wn = 0.0f, rsc = 0.0f, bo = 0.0f, ip = 0.0f;
-        bool apply = false;
-        if (lane < T) {
-            const FusedGrArgs& a = m.a[lane];
-            rv = a.R[i];
-            wn = a.w_norm[i];
-            rsc = a.rs[c];
-            apply = a.apply;
-            if (apply) { bo = a.bo_prev[d0 + dd]; ip = a.inj_prev[c]; }
-        }
-        float mine = 0.0f;
-#pragma unroll
-        for (int k = 0; k < MAX_T; ++k) {
-            if (!EXACT_T && k >= T) break;
-            float acc = dot8u_ptr(wa, lo[k] + lane * 8);
-            if (lane < LR / 8 - 32) acc += dot8u_ptr(wb, lo[k] + (32 + lane) * 8);
-            acc = warp_sum(acc);
-            if (lane == k) mine = acc;
-        }
-        if (lane < T) {
-            if (apply) {
-                rv = fmaf(bo, 2.0f * sigmoidf_(ip / (float) HC), rv);
-                m.a[lane].R_out[i] = rv;
-            }
-            const float x = rv * wn * rsc;
-            g[lane][c][dd] = x * sigmoidf_(mine);
-        }
+        gr_up_eval_row<MAX_T, EXACT_T, false>(m, lo, g, warp >> 1, warp & 1, d0, T, lane);
     }
     gr_lds_barrier();
     for (int i = t; i < T * UPW_COLS; i += THREADS) {
-        const int k = i / UPW_COLS, col = i - k * UPW_COLS;
+        const int k = i >> 1, col = i & 1;
         float s = 0.0f;
 #pragma unroll
         for (int c = 0; c < HC; ++c) s += g[k][c][col];
@@ -695,7 +647,7 @@ gr_up75_kernel(GrMulti m) {
     }
     gr_lds_barrier();
     for (int i = t; i < T * UPM_COLS; i += THREADS) {
-        const int k = i / UPM_COLS, col = i - k * UPM_COLS;
+        const int k = i >> 4, col = i & 15;
         float s = 0.0f;
 #pragma unroll
         for (int c = 0; c < HC; ++c) s += g[k][c][col];
@@ -724,43 +676,13 @@ __global__ void __launch_bounds__(Q32_THREADS, MAX_T <= 4 ? 2 : 1) gr_up_q32_ker
     const int d0 = blockIdx.x * Q32_COLS;
     for (int i = t; i < T * LR; i += Q32_THREADS) lo[i / LR][i % LR] = m.a[i / LR].lo[i % LR];
     gr_lds_barrier();
+    static_assert(Q32_COLS == 32, "Q32_COLS shift assumes 32");
     for (int r = warp; r < HC * Q32_COLS; r += Q32_WARPS) {
-        const int c = r / Q32_COLS, dd = r - c * Q32_COLS, i = c * N + d0 + dd;
-        const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
-        const Bf16x8 wa = unpack8(__ldg(w4 + lane));
-        const Bf16x8 wb = unpack8(lane < LR / 8 - 32 ? __ldg(w4 + 32 + lane) : make_uint4(0, 0, 0, 0));
-        // the epilogue inputs of this lane's token, fetched while the dots run
-        float rv = 0.0f, wn = 0.0f, rsc = 0.0f, bo = 0.0f, ip = 0.0f;
-        bool apply = false;
-        if (lane < T) {
-            const FusedGrArgs& a = m.a[lane];
-            rv = a.R[i];
-            wn = a.w_norm[i];
-            rsc = a.rs[c];
-            apply = a.apply;
-            if (apply) { bo = a.bo_prev[d0 + dd]; ip = a.inj_prev[c]; }
-        }
-        float mine = 0.0f;
-#pragma unroll
-        for (int k = 0; k < MAX_T; ++k) {
-            if (!EXACT_T && k >= T) break;
-            float acc = dot8u_ptr(wa, lo[k] + lane * 8);
-            if (lane < LR / 8 - 32) acc += dot8u_ptr(wb, lo[k] + (32 + lane) * 8);
-            acc = warp_sum(acc);
-            if (lane == k) mine = acc;
-        }
-        if (lane < T) {
-            if (apply) {
-                rv = fmaf(bo, 2.0f * sigmoidf_(ip / (float) HC), rv);
-                m.a[lane].R_out[i] = rv;
-            }
-            const float x = rv * wn * rsc;
-            g[lane][c][dd] = x * sigmoidf_(mine);
-        }
+        gr_up_eval_row<MAX_T, EXACT_T, false>(m, lo, g, r >> 5, r & 31, d0, T, lane);
     }
     gr_lds_barrier();
     for (int i = t; i < T * Q32_COLS; i += Q32_THREADS) {
-        const int k = i / Q32_COLS, col = i - k * Q32_COLS;
+        const int k = i >> 5, col = i & 31;
         float s = 0.0f;
 #pragma unroll
         for (int c = 0; c < HC; ++c) s += g[k][c][col];
@@ -772,13 +694,7 @@ __global__ void __launch_bounds__(Q32_THREADS, MAX_T <= 4 ? 2 : 1) gr_up_q32_ker
     // the block owns the whole q8_1 group (32 columns): quantize it here, no counter, no fence.  One warp a token, the
     // quantizer of gr_q8_tail (native_quantize_q8_1's: XOR-tree max and sum, d = amax / 127, roundf(x / d)).
     if (warp < T) {
-        const float xi = mixed_s[warp][lane];
-        const float amax = warp_max(fabsf(xi)), sum = warp_sum(xi);
-        const float d = q8_1_finite(q81_div(amax, 127.0f));
-        const int8_t q = q8_1_quant(xi, d, amax);
-        GrQ81* y = reinterpret_cast<GrQ81*>(m.a[warp].q8_mixed) + d0 / 32;
-        y->qs[lane] = q;
-        if (lane == 0) y->ds = q8_1_ds(d, sum);
+        gr_quantize_q8_1_warp(mixed_s[warp][lane], m.a[warp].q8_mixed, d0 >> 5, lane);
     }
 }
 
@@ -1023,9 +939,6 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_v3_kernel(GrMulti m, float
 // PF (BW-DENSE, bitwise the PF = 0 kernel): bit 0 issues the loads of the partial sums and of every row's R / w_norm / bo / inj before
 // their first use (the in-place store of R in the row loop otherwise ends each row's loads at a full latency); bit 1 loads the
 // warp's w_up rows first. S == 1, EXACT_T only.
-// PF (BW-DENSE, bitwise the PF = 0 kernel): bit 0 issues the loads of the partial sums and of every row's R / w_norm / bo / inj before
-// their first use (the in-place store of R in the row loop otherwise ends each row's loads at a full latency); bit 1 loads the
-// warp's w_up rows first. S == 1, EXACT_T only.
 template <int S, int MAX_T = kFusedGrMaxT, bool EXACT_T = false, int PF = 0>
 __global__ void __launch_bounds__(THREADS, MAX_T <= 4 ? 4 : 2) gr_up_v3_kernel(GrMulti m, const float* __restrict__ part,
                                                            const float* __restrict__ ssg) {
@@ -1191,7 +1104,7 @@ __global__ void __launch_bounds__(THREADS, MAX_T <= 4 ? 4 : 2) gr_up_v3_kernel(G
     }
     gr_lds_barrier();
     for (int i = t; i < T * UPM_COLS; i += THREADS) {
-        const int k = i / UPM_COLS, col = i - k * UPM_COLS;
+        const int k = i >> 4, col = i & 15;
         float sum = 0.0f;
 #pragma unroll
         for (int c = 0; c < HC; ++c) sum += g[k][c][col];

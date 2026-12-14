@@ -116,6 +116,18 @@ double rel_terms(double want, double got, double terms) {
     return std::fabs(want - got) / (terms > 1e-30 ? terms : 1e-30);
 }
 
+/// NaN-propagating maximum: unlike std::max/std::fmax, a NaN in either operand always wins.
+inline double nan_max(double a, double b) {
+    if (std::isnan(a)) return a;
+    if (std::isnan(b)) return b;
+    return a > b ? a : b;
+}
+
+inline double safe_ratio(double num, double den) {
+    if (!std::isfinite(num) || !std::isfinite(den)) return std::numeric_limits<double>::quiet_NaN();
+    return den > 1e-30 ? num / den : 0.0;
+}
+
 double rel_l1(const std::vector<double>& a, const std::vector<double>& b) {
     double d = 0, m = 0;
     for (size_t i = 0; i < a.size(); ++i) {
@@ -609,7 +621,7 @@ int main(int argc, char** argv) {
             for (int64_t d = 0; d < IDXD; ++d) {
                 const double wv = want[(size_t) b * IDXD + d];
                 const double tm = terms[(size_t) b * IDXD + d];
-                worst = std::max(worst, rel_terms(wv, (double) got[(size_t) b * IDXD + d], tm));
+                worst = nan_max(worst, rel_terms(wv, (double) got[(size_t) b * IDXD + d], tm));
             }
         report("pooled block keys vs the reference", worst, "rel/|rope terms|");
         if (!(worst <= 1e-6)) { std::printf("    *** over 1e-6 ***\n"); ++g_bad; }
@@ -626,7 +638,8 @@ int main(int argc, char** argv) {
                 num += std::fabs(tm[(size_t) d] - (double) got_dead[(size_t) d]);
                 den += std::fabs(tm[(size_t) d]);
             }
-            verdict("the incomplete tail is NOT pooled into the spare slot", num / den > 0.5, pct(num / den));
+            const double ratio = safe_ratio(num, den);
+            verdict("the incomplete tail is NOT pooled into the spare slot", ratio > 0.5, pct(ratio));
         }
 
         auto sep = [&](const std::string& name, const Alt& a) {
@@ -661,8 +674,9 @@ int main(int argc, char** argv) {
                     num += std::fabs(alt[(size_t) b * IDXD + d] - want[(size_t) b * IDXD + d]);
                     den += std::fabs(want[(size_t) b * IDXD + d]);
                 }
-            verdict("the rotation's POSITION BASE (pos_base) is observable", num / den > 0.05,
-                    pct(num / den));
+            const double ratio = safe_ratio(num, den);
+            verdict("the rotation's POSITION BASE (pos_base) is observable", ratio > 0.05,
+                    pct(ratio));
         }
 
         // (d) THE TRAP THIS FIXTURE CANNOT SEE, measured and reported rather than hidden.  `rms_norm` divides
@@ -687,8 +701,9 @@ int main(int argc, char** argv) {
                 num += std::fabs(psum[i] - want_raw[i]);
                 den += std::fabs(want_raw[i]);
             }
-            verdict("the 1/r divisor IS observable in the RAW pooled value", num / den > 0.5,
-                    pct(num / den) + " (sum vs mean, before any norm)");
+            const double ratio = safe_ratio(num, den);
+            verdict("the 1/r divisor IS observable in the RAW pooled value", ratio > 0.5,
+                    pct(ratio) + " (sum vs mean, before any norm)");
             std::printf("  %-48s      %.3e  <-- below EVERY score tolerance; the divisor cannot be\n",
                         "the same divisor AFTER the norm", rel_l1(ns, nm));
             std::printf("  %-48s      %s\n", "", "checked downstream at all, which is why the raw value is the");
@@ -732,7 +747,7 @@ int main(int argc, char** argv) {
                 for (int64_t d = 0; d < IDXD; ++d) dot += p64[(size_t) cb * IDXD + d] * q_idx64[(size_t) h * IDXD + d];
                 terms += std::fabs(dot);
             }
-            worst = std::max(worst, rel_terms(want[(size_t) j], (double) got[(size_t) j], terms));
+            worst = nan_max(worst, rel_terms(want[(size_t) j], (double) got[(size_t) j], terms));
         }
         report("indexer cell scores vs the reference", worst, "rel/Sum|terms|");
         if (!(worst <= 1e-6)) { std::printf("    *** over 1e-6 ***\n"); ++g_bad; }
@@ -943,7 +958,7 @@ int main(int argc, char** argv) {
         for (int64_t h = 0; h < NH; ++h) {
             double s = 0;
             for (int64_t j = 0; j < N; ++j) s += wts[(size_t) (h * N + j)];
-            worst_sum = std::max(worst_sum, std::fabs(s - 1.0));
+            worst_sum = nan_max(worst_sum, std::fabs(s - 1.0));
         }
         report("the returned weights sum to 1 per head", worst_sum, "max |1 - sum|");
 

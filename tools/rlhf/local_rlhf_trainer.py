@@ -55,6 +55,7 @@ _CODE_KEYWORD_RE = re.compile(
 _STUB_PENALTY_RE = re.compile(r"\b(TODO|FIXME|NotImplementedError|pass\s*#\s*todo)\b", re.IGNORECASE)
 _LIST_LINE_RE = re.compile(r"^\s*(?:[-*・]|(?:\d+[.)]))\s+", re.MULTILINE)
 _WORD_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{1,}|[0-9]+(?:\.[0-9]+)?")
+_WHITESPACE_RE = re.compile(r"\s+")
 
 
 def is_rlhf_enabled(force_enable: bool = False, env: Optional[Dict[str, str]] = None) -> bool:
@@ -124,7 +125,7 @@ def simpo_margin_loss_and_grad(
 
 
 def fuse_hybrid_reward(rlvr_score: float, rlhf_rm_score: float, alpha_rlvr: float = 0.65) -> float:
-    if not math.isfinite(alpha_rlvr) or not (0.0 <= alpha_rlvr <= 1.0):
+    if isinstance(alpha_rlvr, bool) or not math.isfinite(alpha_rlvr) or not (0.0 <= alpha_rlvr <= 1.0):
         raise ValueError(f"alpha_rlvr must be finite and in [0.0, 1.0], got {alpha_rlvr}")
     r_val = float(rlvr_score)
     rm_val = float(rlhf_rm_score)
@@ -253,7 +254,7 @@ class LightweightRewardModel:
     )
 
     def __init__(self, hash_dim: int = 192) -> None:
-        if hash_dim <= 0:
+        if isinstance(hash_dim, bool) or not isinstance(hash_dim, int) or hash_dim <= 0:
             raise ValueError("hash_dim must be positive")
         self.hash_dim = hash_dim
         self.num_dense = len(self.DENSE_FEATURE_NAMES)
@@ -269,7 +270,6 @@ class LightweightRewardModel:
     ) -> Dict[int, float]:
         feats: Dict[int, float] = {}
         resp_len = max(len(response), 1)
-        prompt_stats = _char_script_stats(prompt)
         stats = _char_script_stats(response)
 
         hiragana = stats["hiragana"]
@@ -291,7 +291,14 @@ class LightweightRewardModel:
         jp_punct_ratio = min(1.0, stats["jp_punct"] / max(resp_len / 20.0, 1.0))
 
         cn_leakage_ratio = min(1.0, stats["cn_leak"] / max(kanji, 1)) if kanji > 0 else 0.0
-        prompt_is_jp = (prompt_stats["hiragana"] + prompt_stats["katakana"]) >= 2
+        prompt_kana = 0
+        for ch in prompt:
+            c = ord(ch)
+            if (0x3040 <= c <= 0x309F) or (0x30A0 <= c <= 0x30FF) or (0xFF65 <= c <= 0xFF9F):
+                prompt_kana += 1
+                if prompt_kana >= 2:
+                    break
+        prompt_is_jp = prompt_kana >= 2
         cn_zero_kana_penalty = 1.0 if (kanji >= 6 and kana == 0) else 0.0
         if prompt_is_jp and kanji >= 4 and kana <= 1:
             cn_zero_kana_penalty = 1.0
@@ -318,7 +325,7 @@ class LightweightRewardModel:
         else:
             length_conciseness = max(0.2, 1.0 - (resp_len - 1200) / 3000.0)
 
-        compact = re.sub(r"\s+", "", response)
+        compact = _WHITESPACE_RE.sub("", response)
         if len(compact) >= 12:
             shingles = [compact[i : i + 4] for i in range(len(compact) - 3)]
             unique_ratio = len(set(shingles)) / len(shingles)
@@ -428,7 +435,7 @@ class LightweightRewardModel:
             raise ValueError(f"Unsupported objective: {objective}")
         if optimizer not in ("adam", "sgd"):
             raise ValueError(f"Unsupported optimizer: {optimizer}")
-        if epochs < 1:
+        if isinstance(epochs, bool) or not isinstance(epochs, int) or epochs < 1:
             raise ValueError(f"epochs must be >= 1, got {epochs}")
         if not math.isfinite(lr) or lr <= 0.0:
             raise ValueError(f"lr must be finite and > 0, got {lr!r}")
@@ -441,7 +448,7 @@ class LightweightRewardModel:
 
         t0 = time.perf_counter()
 
-        diffs: List[Dict[int, float]] = []
+        diffs: List[Tuple[Tuple[int, float], ...]] = []
         for pair in pairs:
             phi_w = self.extract_features(pair.prompt, pair.chosen, rlvr_score=pair.chosen_rlvr)
             phi_l = self.extract_features(pair.prompt, pair.rejected, rlvr_score=pair.rejected_rlvr)
@@ -452,12 +459,13 @@ class LightweightRewardModel:
                     delta.pop(idx, None)
                 else:
                     delta[idx] = new_val
-            diffs.append(delta)
+            diffs.append(tuple(delta.items()))
 
         n_pairs = len(diffs)
         inv_n = 1.0 / n_pairs
         w = self.weights
         dim = self.dim
+        is_bt = objective == "bradley_terry"
 
         m = [0.0] * dim
         v = [0.0] * dim
@@ -470,11 +478,11 @@ class LightweightRewardModel:
         def _compute_loss_and_grad() -> Tuple[float, List[float]]:
             data_loss = 0.0
             grads = [0.0] * dim
-            for delta in diffs:
+            for delta_items in diffs:
                 diff_score = 0.0
-                for idx, dval in delta.items():
+                for idx, dval in delta_items:
                     diff_score += w[idx] * dval
-                if objective == "bradley_terry":
+                if is_bt:
                     pair_loss, grad_diff = bradley_terry_loss_and_grad(diff_score, 0.0)
                 else:
                     pair_loss, grad_diff = simpo_margin_loss_and_grad(
@@ -482,7 +490,7 @@ class LightweightRewardModel:
                     )
                 data_loss += pair_loss
                 scale = grad_diff * inv_n
-                for idx, dval in delta.items():
+                for idx, dval in delta_items:
                     grads[idx] += scale * dval
 
             l2_term = 0.5 * l2_reg * sum(wi * wi for wi in w)
@@ -492,17 +500,11 @@ class LightweightRewardModel:
 
         def _eval_loss_only(cand_w: List[float]) -> float:
             d_loss = 0.0
-            for delta in diffs:
+            for delta_items in diffs:
                 diff_score = 0.0
-                for idx, dval in delta.items():
+                for idx, dval in delta_items:
                     diff_score += cand_w[idx] * dval
-                if objective == "bradley_terry":
-                    p_loss, _ = bradley_terry_loss_and_grad(diff_score, 0.0)
-                else:
-                    p_loss, _ = simpo_margin_loss_and_grad(
-                        diff_score, 0.0, beta=beta, gamma=gamma
-                    )
-                d_loss += p_loss
+                d_loss += _neg_log_sigmoid(diff_score if is_bt else (beta * diff_score - gamma))
             return d_loss * inv_n + 0.5 * l2_reg * sum(wi * wi for wi in cand_w)
 
         for step in range(1, epochs + 1):
@@ -512,16 +514,16 @@ class LightweightRewardModel:
             if optimizer == "sgd":
                 direction = grads
             else:
-                b1_corr = 1.0 - (beta1 ** step)
-                b2_corr = 1.0 - (beta2 ** step)
+                inv_b1 = 1.0 / (1.0 - (beta1 ** step))
+                inv_b2 = 1.0 / (1.0 - (beta2 ** step))
                 direction = [0.0] * dim
                 for i in range(dim):
                     g = grads[i]
-                    m[i] = beta1 * m[i] + (1.0 - beta1) * g
-                    v[i] = beta2 * v[i] + (1.0 - beta2) * (g * g)
-                    m_hat = m[i] / b1_corr
-                    v_hat = v[i] / b2_corr
-                    direction[i] = m_hat / (math.sqrt(v_hat) + eps)
+                    mi = beta1 * m[i] + (1.0 - beta1) * g
+                    vi = beta2 * v[i] + (1.0 - beta2) * (g * g)
+                    m[i] = mi
+                    v[i] = vi
+                    direction[i] = (mi * inv_b1) / (math.sqrt(vi * inv_b2) + eps)
 
             step_lr = lr
             accepted = False
@@ -538,11 +540,14 @@ class LightweightRewardModel:
                 if _eval_loss_only(cand) <= total_loss + 1e-12:
                     w[:] = cand
 
-        final_loss, _ = _compute_loss_and_grad()
-        loss_history.append(final_loss)
+        loss_history.append(_eval_loss_only(w))
 
         elapsed_s = time.perf_counter() - t0
-        train_acc = self.evaluate_accuracy(pairs)
+        correct = sum(
+            1 for delta_items in diffs
+            if sum(w[idx] * dval for idx, dval in delta_items) > 0.0
+        )
+        train_acc = correct * inv_n
         l2_norm = math.sqrt(sum(wi * wi for wi in w))
 
         return {
@@ -626,13 +631,13 @@ def export_lm_head_lora_adapter(
     vocab_size: int = 151936,
     hidden_size: int = 2048,
 ) -> Dict[str, Any]:
-    if rank <= 0:
+    if isinstance(rank, bool) or not isinstance(rank, int) or rank <= 0:
         raise ValueError(f"rank must be > 0, got {rank}")
     if not math.isfinite(lora_alpha) or lora_alpha <= 0.0:
         raise ValueError(f"lora_alpha must be finite and > 0, got {lora_alpha!r}")
-    if vocab_size <= 0 or hidden_size <= 0:
+    if isinstance(vocab_size, bool) or isinstance(hidden_size, bool) or vocab_size <= 0 or hidden_size <= 0:
         raise ValueError(f"vocab_size ({vocab_size}) and hidden_size ({hidden_size}) must be > 0")
-    if not math.isfinite(alpha_rlvr) or not (0.0 <= alpha_rlvr <= 1.0):
+    if isinstance(alpha_rlvr, bool) or not math.isfinite(alpha_rlvr) or not (0.0 <= alpha_rlvr <= 1.0):
         raise ValueError(f"alpha_rlvr must be finite and in [0.0, 1.0], got {alpha_rlvr!r}")
     estimated_vram_bytes = (vocab_size * rank + rank * hidden_size) * 2
     estimated_vram_mib = round(estimated_vram_bytes / (1024 * 1024), 4)
@@ -693,6 +698,8 @@ def rollback_lm_head_lora_adapter(adapter_path: Path) -> Dict[str, Any]:
         }
 
     manifest = json.loads(adapter_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError(f"Expected JSON object in adapter manifest {adapter_path}")
     manifest["attached"] = False
     manifest["effective_scale"] = 0.0
     manifest["delta_kld"] = 0.0

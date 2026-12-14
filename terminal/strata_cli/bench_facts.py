@@ -26,6 +26,21 @@ LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1"})
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 MODEL_SUFFIXES = (".gguf", ".safetensors", ".pack", ".bin")
 SECRET_KEY = re.compile(r"(?i)key|token|secret|password|auth")
+_PATH_USER_RE = re.compile(r"(?i)([A-Za-z]:)?([\\/])(Users|home)([\\/])(?!<)[^\\/\s\"':;,]+")
+_PRIVATE_IP_RE = re.compile(r"\b(?:192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])"
+                            r"|169\.254)\.\d{1,3}\.\d{1,3}\b")
+_BEARER_RE = re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
+_CUDA_VER_RE = re.compile(r"CUDA (?:UMD )?Version:\s*([\d.]+)")
+_ROCM_SERIES_RE = re.compile(r"Card [Ss]eries:\s*(.+)")
+_ROCM_MODEL_RE = re.compile(r"Card [Mm]odel:\s*(.+)")
+_ROCM_DRIVER_RE = re.compile(r"Driver version:\s*(\S+)")
+_ROCM_VER_RE = re.compile(r"ROCm version:\s*([\d.]+)")
+_VENDOR_STUB_RE = re.compile(r"(?i)^(amd radeon|advanced micro devices(,? inc\.?)?|nvidia( corporation)?|intel"
+                             r"( corporation)?)( graphics)?$")
+_BUILD_RT_RE = re.compile(r"\+(cuda|rocm|hip|sycl)([\d.]+)\Z")
+_PATH_SUFFIX_RE = re.compile(r"\.(gguf|bin|json|pack|txt|jinja|so|dll|exe)$", re.I)
+_PATH_SEP_RE = re.compile(r"[\\/]")
+_NUM_TOKEN_RE = re.compile(r"-?\d+(\.\d+)?")
 
 
 class Why(dict):
@@ -78,11 +93,6 @@ def redactor(key: str = ""):
     add(sysinfo.node(), "<host>", True, name=True)
     add(usable_key(key), "<key>", word=True, exact=True)
     subs.sort(key=lambda item: -len(item[0].pattern))
-    path_user = re.compile(r"(?i)([A-Za-z]:)?([\\/])(Users|home)([\\/])(?!<)[^\\/\s\"':;,]+")
-    private_ip = re.compile(r"\b(?:192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])"
-                            r"|169\.254)\.\d{1,3}\.\d{1,3}\b")
-    bearer = re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
-
     def clean(text, names=True):
         """names=False leaves a login or host name that is also an ordinary word ("user", "test", "admin") alone: for fixed
         schema text, where the word is not the machine's name; paths, addresses and the key are still replaced."""
@@ -91,9 +101,9 @@ def redactor(key: str = ""):
         for pattern, label, is_name in subs:
             if names or not is_name:
                 text = pattern.sub(label, text)
-        text = path_user.sub(lambda m: f"{m.group(1) or ''}{m.group(2)}{m.group(3)}{m.group(4)}<user>", text)
-        text = bearer.sub(r"\1<key>", text)
-        return private_ip.sub("<ip>", text)
+        text = _PATH_USER_RE.sub(lambda m: f"{m.group(1) or ''}{m.group(2)}{m.group(3)}{m.group(4)}<user>", text)
+        text = _BEARER_RE.sub(r"\1<key>", text)
+        return _PRIVATE_IP_RE.sub("<ip>", text)
     clean.structural = lambda text: clean(text, names=False)
     return clean
 
@@ -201,6 +211,14 @@ def cpu_name() -> str | None:
     return sysinfo.processor() or None
 
 
+def _parse_finite(text: str) -> float | None:
+    try:
+        v = float(text)
+        return v if math.isfinite(v) else None
+    except ValueError:
+        return None
+
+
 def nvidia_gpus() -> tuple[list[dict], str | None, str | None]:
     """-> (cards, driver version, CUDA version) from nvidia-smi."""
     out = run_cmd(["nvidia-smi", "--query-gpu=index,name,memory.total,power.limit,driver_version",
@@ -210,21 +228,14 @@ def nvidia_gpus() -> tuple[list[dict], str | None, str | None]:
         part = [x.strip() for x in line.split(",")]
         if len(part) < 5 or not part[0].isdigit():
             continue
-
-        def number(text):
-            try:
-                v = float(text)
-                return v if math.isfinite(v) else None
-            except ValueError:
-                return None
-        mib, watts = number(part[2]), number(part[3])
+        mib, watts = _parse_finite(part[2]), _parse_finite(part[3])
         cards.append({"device_index": int(part[0]), "name": part[1],
                       "memory_bytes": int(mib * 1024 * 1024) if mib and mib > 0 else None,
                       "memory_kind": "dedicated", "power_limit_w": watts, "driver": part[4]})
     cuda = None
     if cards:
         # driver 615 prints "CUDA UMD Version: 13.4" where older drivers print "CUDA Version: 13.0"
-        match = re.search(r"CUDA (?:UMD )?Version:\s*([\d.]+)", run_cmd(["nvidia-smi"]))
+        match = _CUDA_VER_RE.search(run_cmd(["nvidia-smi"]))
         cuda = match.group(1) if match else None
     return cards, (cards[0]["driver"] if cards else None), cuda
 
@@ -233,9 +244,9 @@ def other_gpus() -> tuple[list[dict], str | None]:
     """AMD (rocm-smi, or the Windows registry), Apple silicon: -> (cards, driver version)."""
     cards, driver = [], None
     rocm = run_cmd(["rocm-smi", "--showproductname"])
-    names = re.findall(r"Card [Ss]eries:\s*(.+)", rocm) or re.findall(r"Card [Mm]odel:\s*(.+)", rocm)
+    names = _ROCM_SERIES_RE.findall(rocm) or _ROCM_MODEL_RE.findall(rocm)
     if names:
-        match = re.search(r"Driver version:\s*(\S+)", run_cmd(["rocm-smi", "--showdriverversion"]))
+        match = _ROCM_DRIVER_RE.search(run_cmd(["rocm-smi", "--showdriverversion"]))
         driver = match.group(1) if match else None
         cards = [{"device_index": i, "name": n.strip(), "memory_bytes": None, "memory_kind": "dedicated",
                   "power_limit_w": None} for i, n in enumerate(names)]
@@ -267,6 +278,13 @@ def other_gpus() -> tuple[list[dict], str | None]:
         except (ValueError, OSError):
             bdf = {}
         drv = {e.get("gpu"): ((e.get("driver") or {}).get("version") or "") for e in amd_json(["--driver"])}
+        drm_by_bdf: dict[str, str] = {}
+        if bdf:
+            for dev in glob.glob("/sys/class/drm/card[0-9]*/device"):
+                try:
+                    drm_by_bdf[os.path.basename(os.path.realpath(dev)).lower()] = dev
+                except OSError:
+                    pass
         for i, e in enumerate(amd_json(["--asic"])):
             name = ((e.get("asic") or {}).get("market_name") or "").strip()
             if not name:
@@ -275,17 +293,14 @@ def other_gpus() -> tuple[list[dict], str | None]:
             driver = driver or (d if d.upper() not in ("", "N/A") else None)
             vram = None
             gpu_bdf = bdf.get(e.get("gpu"))
-            if gpu_bdf:
-                gpu_bdf_low = gpu_bdf.lower()
-                for dev in glob.glob("/sys/class/drm/card[0-9]*/device"):
-                    try:
-                        if os.path.basename(os.path.realpath(dev)).lower() == gpu_bdf_low:
-                            with open(os.path.join(dev, "mem_info_vram_total"), encoding="utf-8") as f:
-                                total = f.read().strip()
-                            vram = int(total) if total.isdigit() else None
-                            break
-                    except OSError:
-                        pass
+            dev = drm_by_bdf.get(gpu_bdf.lower()) if gpu_bdf else None
+            if dev:
+                try:
+                    with open(os.path.join(dev, "mem_info_vram_total"), encoding="utf-8") as f:
+                        total = f.read().strip()
+                    vram = int(total) if total.isdigit() else None
+                except OSError:
+                    pass
             cards.append({"device_index": i, "name": name, "memory_bytes": vram, "memory_kind": "dedicated",
                           "power_limit_w": None})
     elif sys.platform == "darwin":
@@ -311,7 +326,7 @@ def rocm_version() -> str | None:
                     return found
             except OSError:
                 pass
-    match = re.search(r"ROCm version:\s*([\d.]+)", run_cmd(["amd-smi", "-h"]))
+    match = _ROCM_VER_RE.search(run_cmd(["amd-smi", "-h"]))
     return match.group(1) if match else None
 
 
@@ -379,8 +394,10 @@ def gpu_selection(config: dict | None, argv: list[str] | None) -> list[int]:
         items = value if isinstance(value, (list, tuple)) else str(value).split(",")
         return [int(x) for x in (str(i).strip() for i in items) if x.isdigit()]
     chosen = parse((config or {}).get("gpu"))
-    if not chosen and argv and "--gpu" in argv and argv.index("--gpu") + 1 < len(argv):
-        chosen = parse(argv[argv.index("--gpu") + 1])
+    if not chosen and argv and "--gpu" in argv:
+        idx = argv.index("--gpu")
+        if idx + 1 < len(argv):
+            chosen = parse(argv[idx + 1])
     return chosen
 
 
@@ -398,15 +415,11 @@ def hardware(why: Why, *, selected: list[int], served_gpu: str | None, model_dir
     served = [n for n in (served_gpu or "").split(" + ") if n and n != "?"]
     # the amdgpu driver's product_name is empty on some cards (gfx1201 among them), so the server falls back to a bare
     # "AMD Radeon": that names the vendor, not the card, and the local probe's marketing name is the one to keep
-    stub = re.compile(r"(?i)^(amd radeon|advanced micro devices(,? inc\.?)?|nvidia( corporation)?|intel"
-                      r"( corporation)?)( graphics)?$")
-    if served and cards and not all(stub.match(n) for n in served) \
-            and not all(n in {c["name"] for c in cards} for n in served):
+    if served and (not cards or (not all(_VENDOR_STUB_RE.match(n) for n in served)
+                                 and not all(n in {c["name"] for c in cards} for n in served))):
         # the server reads cards the local tools do not list (another vendor's, or a different numbering)
-        cards = [{"device_index": i, "name": n, "memory_bytes": None, "memory_kind": "dedicated", "power_limit_w": None}
-                 for i, n in enumerate(served)]
-        driver = cuda = None
-    if not cards and served:
+        if cards:
+            driver = cuda = None
         cards = [{"device_index": i, "name": n, "memory_bytes": None, "memory_kind": "dedicated", "power_limit_w": None}
                  for i, n in enumerate(served)]
     gpus = []
@@ -449,6 +462,7 @@ def os_info() -> dict:
         for line in Path("/etc/os-release").read_text(encoding="utf-8", errors="replace").splitlines():
             if line.startswith("PRETTY_NAME="):
                 name = line.split("=", 1)[1].strip().strip('"')
+                break
     except OSError:
         pass
     return {"name": name or sysinfo.system(), "version": sysinfo.release()}
@@ -476,7 +490,7 @@ def engine_build_runtime(exe: str | None) -> dict | None:
         record = json.loads((Path(exe).parent / "engine-component.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    match = re.search(r"\+(cuda|rocm|hip|sycl)([\d.]+)\Z", str(record.get("build_id") or "")) if isinstance(record, dict) else None
+    match = _BUILD_RT_RE.search(str(record.get("build_id") or "")) if isinstance(record, dict) else None
     return {"name": "rocm" if match.group(1) == "hip" else match.group(1), "version": match.group(2)} if match else None
 
 
@@ -586,8 +600,8 @@ GROUPS = (
 
 
 def base_if_path(value):
-    if isinstance(value, str) and (("/" in value or "\\" in value) or re.search(r"\.(gguf|bin|json|pack|txt|jinja|so|dll|exe)$", value, re.I)):
-        return re.split(r"[\\/]", value.rstrip("\\/"))[-1]
+    if isinstance(value, str) and (("/" in value or "\\" in value) or _PATH_SUFFIX_RE.search(value)):
+        return _PATH_SEP_RE.split(value.rstrip("\\/"))[-1]
     return value
 
 
@@ -601,7 +615,7 @@ def parse_options(argv: list[str]) -> dict:
             name, value = (token.split("=", 1) + [None])[:2] if "=" in token else (token, None)
             if value is None:
                 nxt = argv[i + 1] if i + 1 < len(argv) else None
-                if nxt is not None and not (str(nxt).startswith("--") and not re.fullmatch(r"-?\d+(\.\d+)?", str(nxt))):
+                if nxt is not None and not (str(nxt).startswith("--") and not _NUM_TOKEN_RE.fullmatch(str(nxt))):
                     value, i = str(nxt), i + 1
                 else:
                     value = True

@@ -163,9 +163,10 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
     const int ur = dec ? tid >> 1 : 0, uj = tid & 1;
     const int t0 = tb.ts[b.e0], nwork = (tb.ts[b.e1] - t0) * NFB;
     for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
-        const int2 tl = tb.tiles[t0 + w / NFB];
-        const int fb = w % NFB, e = tl.x, row0 = tl.y;
-        if ((row0 - tb.off[e]) % TR != 0) continue;              // a 64-row tile inside an earlier item's TR rows
+        const int ti = w / NFB, fb = w - ti * NFB;
+        const int2 tl = tb.tiles[t0 + ti];
+        const int e = tl.x, row0 = tl.y;
+        if (((row0 - tb.off[e]) & (TR - 1)) != 0) continue;      // a 64-row tile inside an earlier item's TR rows
         const int nrows = min(TR, tb.off[e + 1] - row0);
         const uint8_t* blob = b.blob[e - b.e0];
         const int rbase = fb * WR;
@@ -308,7 +309,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
         auto load_act = [&](int s) {
             uint8_t* st = stages + (s % AST) * ACT_STAGE;
             for (int c = tid; c < TR * 5; c += NT) {
-                const int r = c / 5, q = c % 5;
+                const int r = c / 5, q = c - 5 * r;
                 if (r < nrows) cp16(st + r * AB + q * 16, act + (size_t) srow[r] * ACT_LD + s * AB + q * 16);
             }
         };
@@ -355,14 +356,15 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
         // (the two-pass loads exist for the NT = 256 instances' formats only: no Q5_0 instance takes them)
         auto issue = [&](int s) { if constexpr (TWO_PASS) { LdIssue l{pc, 0}; uint32_t w[5]; load_unit_l<WT>(l, unit(s), sub(s), w); } };
         auto take = [&](int s) { if constexpr (TWO_PASS) { LdTake l{pc, 0}; load_unit_l<WT>(l, unit(s), sub(s), raw); } };
-        if constexpr (SWT) { if (dec) load_sw(0, raw); } else
-        if constexpr (KLEAN) { if (dec) kq_lean_load<WT>(unit(0), sub(0), uj, raw); } else
-        if (dec) load_unit<WT>(unit(0), sub(0), raw);
+        auto load_stage = [&](int st, uint32_t (&dst)[RAW]) {
+            if constexpr (SWT) load_sw(st, dst);
+            else if constexpr (KLEAN) kq_lean_load<WT>(unit(st), sub(st), uj, dst);
+            else load_unit<WT>(unit(st), sub(st), dst);
+        };
+        if (dec) load_stage(0, raw);
         if (dec && TWO_PASS && 2 < NS) issue(2);
         put(raw, 0);
-        if constexpr (SWT) { if (dec) load_sw(1, raw); } else
-        if constexpr (KLEAN) { if (dec) kq_lean_load<WT>(unit(1), sub(1), uj, raw); } else
-        if (dec) load_unit<WT>(unit(1), sub(1), raw);
+        if (dec) load_stage(1, raw);
         // a warp whose rows are all past the tile's end only takes part in the loads
         const bool on0 = nb0 < nrows, on1 = nb0 + 8 < nrows;
         float acc[4][2][4];
@@ -498,9 +500,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                         take(s + 2);
                         if (s + 3 < NS) issue(s + 3);
                     } else {
-                        if constexpr (SWT) load_sw(s + 2, raw); else
-                        if constexpr (KLEAN) kq_lean_load<WT>(unit(s + 2), sub(s + 2), uj, raw); else
-                        load_unit<WT>(unit(s + 2), sub(s + 2), raw);
+                        load_stage(s + 2, raw);
                     }
                 }
             }

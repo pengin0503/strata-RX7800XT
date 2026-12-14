@@ -27,6 +27,7 @@ from strata_control import posix_owner
 
 KINDS = frozenset({"runtime.restart", "engine.calibrate.measure", "components.verify"})
 MAX_BYTES = 64 * 1024
+_REVISION_RE = re.compile(r"[0-9a-f]{16}")
 
 
 def _identity(profile: str, name: str) -> tuple[str, str]:
@@ -35,27 +36,27 @@ def _identity(profile: str, name: str) -> tuple[str, str]:
     return profile, name
 
 
+def _check_dir(path: Path, symlink_msg: str, owner_msg: str) -> None:
+    try:
+        details = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(details.st_mode):
+        raise ProfileError(symlink_msg, 5)
+    if os.name == "posix" and posix_owner.owner_only_wrong(path, details):
+        raise ProfileError(posix_owner.owner_only_text(owner_msg, path), 5)
+
+
 def _directory(profile: str, *, create: bool = False) -> Path:
     profiles.load(profile)
     base = profiles.profile_dir()
     directory = base / ".ops" / profile
     for path in (base, directory.parent):
-        if not path.exists() and not path.is_symlink():
-            continue
-        details = path.lstat()
-        if not stat.S_ISDIR(details.st_mode):
-            raise ProfileError("recipe directory must not be a symlink", 5)
-        if os.name == "posix" and (posix_owner.owner_only_wrong(path, details)):
-            raise ProfileError(posix_owner.owner_only_text("recipe directory must be owner-only (mode 0700)", path), 5)
+        _check_dir(path, "recipe directory must not be a symlink", "recipe directory must be owner-only (mode 0700)")
     if create:
         _private_mkdir(directory.parent, exist_ok=True)
         _private_mkdir(directory, exist_ok=True)
-    if directory.exists() or directory.is_symlink():
-        details = directory.lstat()
-        if not stat.S_ISDIR(details.st_mode):
-            raise ProfileError("recipe directory must not be a symlink", 5)
-        if os.name == "posix" and (posix_owner.owner_only_wrong(directory, details)):
-            raise ProfileError(posix_owner.owner_only_text("recipe directory must be owner-only (mode 0700)", directory), 5)
+    _check_dir(directory, "recipe directory must not be a symlink", "recipe directory must be owner-only (mode 0700)")
     return directory
 
 
@@ -72,17 +73,18 @@ def _history_dir(profile: str, name: str, *, create: bool = False) -> Path:
     root = _path(profile, name).parent / ".history"
     directory = root / name
     for path in (root, directory):
-        if path.is_symlink():
+        try:
+            details = path.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(details.st_mode):
             raise ProfileError("recipe history directory must not be a symlink", 5)
     if create:
         _private_mkdir(root, exist_ok=True)
         _private_mkdir(directory, exist_ok=True)
     for path in (root, directory):
-        if path.exists():
-            details = path.lstat()
-            if not stat.S_ISDIR(details.st_mode) or (os.name == "posix" and
-                    (posix_owner.owner_only_wrong(path, details))):
-                raise ProfileError(posix_owner.owner_only_text("recipe history directory must be owner-only", path), 5)
+        _check_dir(path, posix_owner.owner_only_text("recipe history directory must be owner-only", path),
+                   "recipe history directory must be owner-only")
     return directory
 
 
@@ -157,21 +159,27 @@ def create(profile: str, name: str, kind: str) -> tuple[dict, str]:
     return load(profile, name)
 
 
+def _lstat_exists(path: Path) -> bool:
+    try:
+        path.lstat()
+        return True
+    except FileNotFoundError:
+        return False
+
+
 def initialize(profile: str) -> list[str]:
-    profiles.load(profile)
+    directory = _directory(profile)
     defaults = (("restart", "runtime.restart"),
                 ("calibrate", "engine.calibrate.measure"),
                 ("check", "components.verify"))
     for name, kind in defaults:
-        path = _path(profile, name)
-        if path.exists() or path.is_symlink():
+        if _lstat_exists(directory / f"{name}.json"):
             saved, _ = load(profile, name)
             if saved["kind"] != kind:
                 raise ProfileError(f"recipe {name!r} exists with a different kind; choose another name")
     created = []
     for name, kind in defaults:
-        path = _path(profile, name)
-        if not path.exists() and not path.is_symlink():
+        if not _lstat_exists(directory / f"{name}.json"):
             try:
                 create(profile, name, kind)
                 created.append(name)
@@ -232,14 +240,14 @@ def save(profile: str, name: str, proposed: dict, expected_revision: str) -> tup
             raise ProfileError("recipe changed during edit; reload it before saving", 6)
         history_dir = _history_dir(profile, name, create=True)
         backup = history_dir / f"{revision}.json"
-        if backup.exists() or backup.is_symlink():
+        try:
             details = backup.lstat()
-            if not stat.S_ISREG(details.st_mode) or details.st_size != len(old) or (os.name == "posix" and
-                    (posix_owner.owner_only_wrong(backup, details))) or \
-                    backup.read_bytes() != old:
-                raise ProfileError("recipe history conflicts with the saved revision", 5)
-        else:
+        except FileNotFoundError:
             profiles._atomic(backup, old)
+        else:
+            if not stat.S_ISREG(details.st_mode) or details.st_size != len(old) or (os.name == "posix" and
+                    posix_owner.owner_only_wrong(backup, details)) or backup.read_bytes() != old:
+                raise ProfileError("recipe history conflicts with the saved revision", 5)
         profiles._atomic(path, _bytes(proposed))
     return load(profile, name)
 
@@ -250,7 +258,7 @@ def history(profile: str, name: str) -> list[dict]:
     entries = []
     if directory.exists():
         for path in directory.glob("*.json"):
-            if not re.fullmatch(r"[0-9a-f]{16}", path.stem):
+            if not _REVISION_RE.fullmatch(path.stem):
                 continue
             try:
                 details = path.lstat()
@@ -264,7 +272,7 @@ def history(profile: str, name: str) -> list[dict]:
 
 
 def rollback(profile: str, name: str, target_revision: str) -> tuple[dict, str, str]:
-    if not re.fullmatch(r"[0-9a-f]{16}", target_revision):
+    if not _REVISION_RE.fullmatch(target_revision):
         raise ProfileError("rollback target must be a full 16-character revision")
     _, current_revision = load(profile, name)
     path = _history_dir(profile, name) / f"{target_revision}.json"
@@ -402,7 +410,8 @@ def run(profile: str, name: str, *, exclusive_ack: bool = False,
     recipe, revision = load(profile, name)
     if expected_revision is not None and revision != expected_revision:
         raise ProfileError("recipe changed after preview; plan it again before running", 6)
-    if expected_profile_revision is not None and profiles.load(profile)[1] != expected_profile_revision:
+    profile_revision = profiles.load(profile)[1]
+    if expected_profile_revision is not None and profile_revision != expected_profile_revision:
         raise ProfileError("profile changed after preview; plan it again before running", 6)
     kind = recipe["kind"]
     if kind == "runtime.restart":
@@ -428,7 +437,6 @@ def run(profile: str, name: str, *, exclusive_ack: bool = False,
     if kind == "engine.calibrate.measure" and not exclusive_ack:
         raise ProfileError("calibration recipe requires --exclusive for each run")
     from strata_control import journal
-    profile_revision = profiles.load(profile)[1]
     record = journal.begin(profile, name, kind, revision, profile_revision,
                            intent=dict(recipe["params"]))
     try:

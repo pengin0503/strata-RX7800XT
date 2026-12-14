@@ -333,7 +333,7 @@ __global__ void __launch_bounds__(1024, 1) k_act(const uint8_t* __restrict__ sec
         q4_swiglu(ga.w, gb.w, lim, post_silu) / s1.y,
     };
     dk::fwht128_warp(v, lane);
-    if (Q8) dk::q8_store_warp(v, lane, static_cast<Q8Blk*>(out) + (static_cast<size_t>(p) * (I / 64) + b * 2));
+    if (Q8) dk::q8_store_warp(v, lane, static_cast<Q8Blk*>(out) + (static_cast<size_t>(p) * (I >> 6) + b * 2));
     else *reinterpret_cast<float4*>(static_cast<float*>(out) + static_cast<size_t>(p) * I + b * 128 + lane * 4) = make_float4(v[0], v[1], v[2], v[3]);
 }
 
@@ -467,7 +467,10 @@ __global__ void __launch_bounds__(1024, 1) k_route(const int* __restrict__ idx, 
     int* cur = sm + E;
     for (int e = threadIdx.x; e < 2 * E; e += blockDim.x) sm[e] = 0;
     Q4_MOE_LDS_BARRIER();
-    for (int p = threadIdx.x; p < P; p += blockDim.x) atomicAdd(&cnt[idx[p]], 1);
+    for (int p = threadIdx.x; p < P; p += blockDim.x) {
+        const int e = idx[p];
+        if (static_cast<unsigned>(e) < static_cast<unsigned>(E)) atomicAdd(&cnt[e], 1);
+    }
     Q4_MOE_LDS_BARRIER();
     if (threadIdx.x == 0) {
         int run = 0, nt = 0;
@@ -486,7 +489,7 @@ __global__ void __launch_bounds__(1024, 1) k_route(const int* __restrict__ idx, 
     __syncthreads();
     for (int p = threadIdx.x; p < P; p += blockDim.x) {
         const int e = idx[p];
-        perm[exp_start[e] + atomicAdd(&cur[e], 1)] = p;
+        if (static_cast<unsigned>(e) < static_cast<unsigned>(E)) perm[exp_start[e] + atomicAdd(&cur[e], 1)] = p;
     }
 }
 
@@ -729,8 +732,9 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
 #pragma unroll
         for (int i = 0; i < 8; ++i) Cb[(q * 16 + (lane & 15)) * kTcCl + arow[i]] = tot[q][i];
     Q4_MOE_LDS_BARRIER();
+    static_assert(kTcM == 64, "tc_body: kTcM must be 64");
     for (int i = tid; i < TN * kTcM; i += 128) {
-        const int c = i / kTcM, r = i % kTcM;
+        const int c = i >> 6, r = i & 63;
         if (c < nt && row0 + r < rows) out[static_cast<size_t>(pair_of(c)) * out_stride + row0 + r] = Cb[c * kTcCl + r];
     }
 }
@@ -881,8 +885,9 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
         Cb[(jj * 8 + 2 * tq + 1) * kTcCl + rB] = tot[jj][3];
     }
     __syncthreads();
+    static_assert(kTcM == 64, "tc_body: kTcM must be 64");
     for (int i = tid; i < TN * kTcM; i += 128) {
-        const int c = i / kTcM, r = i % kTcM;
+        const int c = i >> 6, r = i & 63;
         if (c < nt && row0 + r < rows) out[static_cast<size_t>(pair_of(c)) * out_stride + row0 + r] = Cb[c * kTcCl + r];
     }
 }

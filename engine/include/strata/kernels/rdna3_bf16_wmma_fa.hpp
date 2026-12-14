@@ -180,14 +180,14 @@ inline bool bf16_fa_eligible(const char* gcn_arch, int head_dim, int n_kv_heads)
     if (n_kv_heads <= 0) {
         return false;
     }
-    return detail::arch_matches(gcn_arch, "gfx1100") ||
-           detail::arch_matches(gcn_arch, "gfx1101") ||
-           detail::arch_matches(gcn_arch, "gfx1102") ||
-           detail::arch_matches(gcn_arch, "gfx1103") ||
-           detail::arch_matches(gcn_arch, "gfx1150") ||
-           detail::arch_matches(gcn_arch, "gfx1151") ||
-           detail::arch_matches(gcn_arch, "gfx1200") ||
-           detail::arch_matches(gcn_arch, "gfx1201");
+    static constexpr const char* kSupportedArches[] = {
+        "gfx1100", "gfx1101", "gfx1102", "gfx1103",
+        "gfx1150", "gfx1151", "gfx1200", "gfx1201",
+    };
+    for (const char* target : kSupportedArches) {
+        if (detail::arch_matches(gcn_arch, target)) return true;
+    }
+    return false;
 }
 
 /// Combined dispatch predicate: requires BOTH opt-in env flag AND eligible GPU/geometry.
@@ -479,47 +479,46 @@ inline bool flash_attn_bf16_cpu_ref(
     }
 
     const int gqa_ratio = cfg.n_q_heads / cfg.n_kv_heads;
-    const float scale = (cfg.scale > 0.0f)
+    const float scale = (std::isfinite(cfg.scale) && cfg.scale > 0.0f)
         ? cfg.scale
         : (1.0f / std::sqrt(static_cast<float>(cfg.head_dim)));
 
-    // Pre-quantize Q, K, V to BF16 (modeling BF16 tensor/fragment inputs to WMMA).
-    const std::size_t q_total =
-        static_cast<std::size_t>(cfg.n_q_heads) * cfg.seq_q * cfg.head_dim;
-    const std::size_t kv_total =
-        static_cast<std::size_t>(cfg.n_kv_heads) * cfg.seq_kv * cfg.head_dim;
+    // Quantize one KV head at a time and one Q row at a time into BF16-rounded FP32
+    // (bit-identical to storing uint16_t BF16 and widening per MAC, with lower peak memory
+    // and no per-MAC bit-cast overhead).
+    const std::size_t head_dim_sz = static_cast<std::size_t>(cfg.head_dim);
+    const std::size_t kv_head_elems = static_cast<std::size_t>(cfg.seq_kv) * head_dim_sz;
+    const std::size_t q_head_elems = static_cast<std::size_t>(cfg.seq_q) * head_dim_sz;
 
-    std::vector<uint16_t> q_bf16(q_total);
-    std::vector<uint16_t> k_bf16(kv_total);
-    std::vector<uint16_t> v_bf16(kv_total);
-
-    for (std::size_t i = 0; i < q_total; ++i) {
-        q_bf16[i] = f32_to_bf16_rne(Q[i]);
-    }
-    for (std::size_t i = 0; i < kv_total; ++i) {
-        k_bf16[i] = f32_to_bf16_rne(K[i]);
-        v_bf16[i] = f32_to_bf16_rne(V[i]);
-    }
-
+    std::vector<float> q_row_bf16(head_dim_sz);
+    std::vector<float> k_head_bf16(kv_head_elems);
+    std::vector<float> v_head_bf16(kv_head_elems);
     std::vector<float> scores(static_cast<std::size_t>(cfg.tile_kv));
-    std::vector<uint16_t> probs_bf16(static_cast<std::size_t>(cfg.tile_kv));
-    std::vector<float> o_acc(static_cast<std::size_t>(cfg.head_dim));
+    std::vector<float> probs_bf16(static_cast<std::size_t>(cfg.tile_kv));
+    std::vector<float> o_acc(head_dim_sz);
 
     const float neg_inf = -std::numeric_limits<float>::infinity();
+    int cached_hkv = -1;
 
     for (int hq = 0; hq < cfg.n_q_heads; ++hq) {
         const int hkv = hq / gqa_ratio;
-        const uint16_t* q_head_ptr =
-            q_bf16.data() + static_cast<std::size_t>(hq) * cfg.seq_q * cfg.head_dim;
-        const uint16_t* k_head_ptr =
-            k_bf16.data() + static_cast<std::size_t>(hkv) * cfg.seq_kv * cfg.head_dim;
-        const uint16_t* v_head_ptr =
-            v_bf16.data() + static_cast<std::size_t>(hkv) * cfg.seq_kv * cfg.head_dim;
-        float* o_head_ptr =
-            O + static_cast<std::size_t>(hq) * cfg.seq_q * cfg.head_dim;
+        if (hkv != cached_hkv) {
+            const float* k_src = K + static_cast<std::size_t>(hkv) * kv_head_elems;
+            const float* v_src = V + static_cast<std::size_t>(hkv) * kv_head_elems;
+            for (std::size_t i = 0; i < kv_head_elems; ++i) {
+                k_head_bf16[i] = quantize_bf16_f32(k_src[i]);
+                v_head_bf16[i] = quantize_bf16_f32(v_src[i]);
+            }
+            cached_hkv = hkv;
+        }
+        const float* q_head_src = Q + static_cast<std::size_t>(hq) * q_head_elems;
+        float* o_head_ptr = O + static_cast<std::size_t>(hq) * q_head_elems;
 
         for (int qi = 0; qi < cfg.seq_q; ++qi) {
-            const uint16_t* q_row = q_head_ptr + static_cast<std::size_t>(qi) * cfg.head_dim;
+            const float* q_src_row = q_head_src + static_cast<std::size_t>(qi) * head_dim_sz;
+            for (std::size_t d = 0; d < head_dim_sz; ++d) {
+                q_row_bf16[d] = quantize_bf16_f32(q_src_row[d]);
+            }
             const int q_pos = cfg.q_offset + qi;
             const int kv_limit = cfg.causal
                 ? std::min(cfg.seq_kv, q_pos + 1)
@@ -535,11 +534,11 @@ inline bool flash_attn_bf16_cpu_ref(
                 // 1. Q * K^T in FP32 from BF16 operands, tracking tile max.
                 float tile_max = neg_inf;
                 for (int t = 0; t < tile_len; ++t) {
-                    const uint16_t* k_row =
-                        k_head_ptr + static_cast<std::size_t>(kv_start + t) * cfg.head_dim;
+                    const float* k_row =
+                        k_head_bf16.data() + static_cast<std::size_t>(kv_start + t) * head_dim_sz;
                     float dot = 0.0f;
-                    for (int d = 0; d < cfg.head_dim; ++d) {
-                        dot += bf16_to_f32(q_row[d]) * bf16_to_f32(k_row[d]);
+                    for (std::size_t d = 0; d < head_dim_sz; ++d) {
+                        dot += q_row_bf16[d] * k_row[d];
                     }
                     const float s = dot * scale;
                     scores[static_cast<std::size_t>(t)] = s;
@@ -548,20 +547,24 @@ inline bool flash_attn_bf16_cpu_ref(
                     }
                 }
 
-                // 2. Online softmax rescaling.
+                // 2. Online softmax rescaling (guard against all--inf/NaN tiles to avoid (-inf)-(-inf)=NaN).
                 const float m_new = std::max(m_running, tile_max);
+                if (!std::isfinite(m_new)) {
+                    continue;
+                }
                 const float alpha = (m_running == neg_inf) ? 0.0f : std::exp(m_running - m_new);
                 if (alpha != 1.0f) {
-                    for (int d = 0; d < cfg.head_dim; ++d) {
-                        o_acc[static_cast<std::size_t>(d)] *= alpha;
+                    for (std::size_t d = 0; d < head_dim_sz; ++d) {
+                        o_acc[d] *= alpha;
                     }
                 }
 
                 float tile_sum = 0.0f;
                 for (int t = 0; t < tile_len; ++t) {
-                    const float p = std::exp(scores[static_cast<std::size_t>(t)] - m_new);
+                    const float s = scores[static_cast<std::size_t>(t)];
+                    const float p = std::isfinite(s) ? std::exp(s - m_new) : 0.0f;
                     tile_sum += p;
-                    probs_bf16[static_cast<std::size_t>(t)] = f32_to_bf16_rne(p);
+                    probs_bf16[static_cast<std::size_t>(t)] = quantize_bf16_f32(p);
                 }
 
                 l_running = l_running * alpha + tile_sum;
@@ -569,20 +572,20 @@ inline bool flash_attn_bf16_cpu_ref(
 
                 // 3. O += P_bf16 * V_bf16 accumulated in FP32.
                 for (int t = 0; t < tile_len; ++t) {
-                    const float p_q = bf16_to_f32(probs_bf16[static_cast<std::size_t>(t)]);
-                    const uint16_t* v_row =
-                        v_head_ptr + static_cast<std::size_t>(kv_start + t) * cfg.head_dim;
-                    for (int d = 0; d < cfg.head_dim; ++d) {
-                        o_acc[static_cast<std::size_t>(d)] += p_q * bf16_to_f32(v_row[d]);
+                    const float p_q = probs_bf16[static_cast<std::size_t>(t)];
+                    const float* v_row =
+                        v_head_bf16.data() + static_cast<std::size_t>(kv_start + t) * head_dim_sz;
+                    for (std::size_t d = 0; d < head_dim_sz; ++d) {
+                        o_acc[d] += p_q * v_row[d];
                     }
                 }
             }
 
             // 4. Final normalization.
-            float* o_row = o_head_ptr + static_cast<std::size_t>(qi) * cfg.head_dim;
-            const float inv_l = (l_running > 0.0f) ? (1.0f / l_running) : 0.0f;
-            for (int d = 0; d < cfg.head_dim; ++d) {
-                o_row[d] = o_acc[static_cast<std::size_t>(d)] * inv_l;
+            float* o_row = o_head_ptr + static_cast<std::size_t>(qi) * head_dim_sz;
+            const float inv_l = (l_running > 0.0f && std::isfinite(l_running)) ? (1.0f / l_running) : 0.0f;
+            for (std::size_t d = 0; d < head_dim_sz; ++d) {
+                o_row[d] = o_acc[d] * inv_l;
             }
         }
     }

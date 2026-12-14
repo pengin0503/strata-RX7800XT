@@ -6,6 +6,7 @@ import asyncio
 import math
 import os
 import random
+import re
 import sys
 import time
 
@@ -21,6 +22,13 @@ from strata_cli.dashboard import MonitorHistory, render_dashboard
 from strata_cli.detail_dashboard import render_detail_dashboard
 from strata_cli.logs import ActivityContinuity
 from strata_cli.render import VIEWS, render_view, request_rows, safe
+
+_ACCENT_PREFIXES = ("STRATA", "REQUEST FLOW", "GPU SENSORS", "Hardware", "Recent requests", "Slots / groups", "Occupied slots by group")
+_MUTED_PREFIXES = ("---", "Sample age", "1-6 views", "1-7 views", "Read only")
+_RE_LIVE_TAB = re.compile(r"\[LIVE\]|\[\d [^\]]+\]")
+_RE_WARN_BADGE = re.compile(r"\[(?:STALE|FROZEN(?:/[^\]]+)?|CONNECTING)\]")
+_RE_ERR_BADGE = re.compile(r"\[(?:AUTH REQUIRED|INCOMPATIBLE|DISCONNECTED|NO TELEMETRY)\]")
+_RE_GPU_ID = re.compile(r"GPU \d+")
 
 
 def choose_glyphs(requested: str, encoding: str | None, term: str | None) -> str:
@@ -198,57 +206,62 @@ class MonitorApp(App):
         extra = max(0, len(help_lines) - 1)           # the key list wraps over more lines than the one-line message row
         snapshot = {**self.displayed, "recent": (self.displayed.get("recent") or [])[:self.requests]}
         snapshot["activity_continuity"] = self.displayed_activity_continuity
-        snapshot["work"] = {**(self.displayed.get("work") or {}),
-                            "requests": ((self.displayed.get("work") or {}).get("requests") or [])[:self.requests]}
+        work = self.displayed.get("work") or {}
+        snapshot["work"] = {**work, "requests": (work.get("requests") or [])[:self.requests]}
+        connection = getattr(self.endpoint, "base_url", getattr(self.endpoint, "root", ""))
+        render_w = max(30, size.width - self.margin)
+        render_h = max(8, size.height - 2 - extra)
+        use_color = self.color_choice != "never"
         if self.view == 0 and size.width >= 78 and size.height >= 23 and self.metrics_model is not None and self.connection_state in ("connected", "stale", "telemetry_unavailable"):
             from strata_cli import overview
             display = overview.render(
-                self.metrics_model, width=max(30, min(size.width - self.margin, 100 if self.margin > 2 else 1000)), height=max(8, size.height - 2 - extra),
-                connection=getattr(self.endpoint, "base_url", getattr(self.endpoint, "root", "")),
+                self.metrics_model, width=max(30, min(size.width - self.margin, 100 if self.margin > 2 else 1000)), height=render_h,
+                connection=connection,
                 connection_state=self.connection_state, frozen=self.frozen, glyphs=self.glyph_choice,
-                color=self.color_choice != "never", theme=self.theme_choice, connect=self.connect_enabled,
+                color=use_color, theme=self.theme_choice, connect=self.connect_enabled,
                 bullet=(self.classic or {}).get("bullet", "●"))
         elif self.view == 0 and size.width >= 78 and size.height >= 23:
             display = render_dashboard(
-                snapshot, width=max(30, size.width - self.margin), height=max(8, size.height - 2 - extra),
-                history=self.history, connection=getattr(self.endpoint, "base_url", getattr(self.endpoint, "root", "")),
+                snapshot, width=render_w, height=render_h,
+                history=self.history, connection=connection,
                 connection_state=self.connection_state, frozen=self.frozen,
                 filter_text=self.filter_text, glyphs=self.text_glyphs,
-                color=self.color_choice != "never", theme=self.theme_choice, connect=self.connect_enabled)
+                color=use_color, theme=self.theme_choice, connect=self.connect_enabled)
         elif self.view != 0 and size.width >= 128 and size.height >= 36 and self.connection_state not in (
                 "connecting", "disconnected", "auth_required", "incompatible"):
             display = render_detail_dashboard(
-                snapshot, VIEWS[self.view], width=max(30, size.width - self.margin),
-                height=max(8, size.height - 2 - extra), history=self.history,
-                connection=getattr(self.endpoint, "base_url", getattr(self.endpoint, "root", "")),
+                snapshot, VIEWS[self.view], width=render_w,
+                height=render_h, history=self.history,
+                connection=connection,
                 connection_state=self.connection_state, frozen=self.frozen,
                 filter_text=self.filter_text, glyphs=self.text_glyphs,
-                color=self.color_choice != "never", theme=self.theme_choice,
+                color=use_color, theme=self.theme_choice,
                 selected=self.selected, detail=self.detail, serving_pane=self.serving_pane, connect=self.connect_enabled)
         else:
             content = render_view(snapshot, VIEWS[self.view],
-                                  width=max(30, size.width - self.margin), height=max(8, size.height - 2 - extra),
+                                  width=render_w, height=render_h,
                                   selected=self.selected, frozen=self.frozen,
                                   filter_text=self.filter_text, glyphs=self.text_glyphs,
-                                  connection=getattr(self.endpoint, "base_url", getattr(self.endpoint, "root", "")),
+                                  connection=connection,
                                   serving_pane=self.serving_pane,
                                   detail=self.detail, connection_state=self.connection_state, connect=self.connect_enabled)
             display = Text(content, no_wrap=True, overflow="crop")
-            if self.color_choice != "never":
+            if use_color:
                 accent = "#0c8a60" if self.theme_choice == "light" else "#34d399"
                 muted = "#6f6f6f" if self.theme_choice == "light" else "#8e979f"
+                bold_accent = f"bold {accent}"
                 offset = 0
                 for line in content.splitlines(keepends=True):
                     stripped = line.strip()
-                    if stripped.startswith("STRATA") or stripped.startswith(("REQUEST FLOW", "GPU SENSORS", "Hardware", "Recent requests", "Slots / groups", "Occupied slots by group")):
-                        display.stylize(f"bold {accent}", offset, offset + len(line.rstrip("\n")))
-                    elif stripped.startswith(("---", "Sample age", "1-6 views", "1-7 views", "Read only")):
+                    if stripped.startswith(_ACCENT_PREFIXES):
+                        display.stylize(bold_accent, offset, offset + len(line.rstrip("\n")))
+                    elif stripped.startswith(_MUTED_PREFIXES):
                         display.stylize(muted, offset, offset + len(line.rstrip("\n")))
                     offset += len(line)
-                display.highlight_regex(r"\[LIVE\]|\[\d [^\]]+\]", f"bold {accent}")
-                display.highlight_regex(r"\[(?:STALE|FROZEN(?:/[^\]]+)?|CONNECTING)\]", "bold yellow")
-                display.highlight_regex(r"\[(?:AUTH REQUIRED|INCOMPATIBLE|DISCONNECTED|NO TELEMETRY)\]", "bold red")
-                display.highlight_regex(r"GPU \d+", f"bold {accent}")
+                display.highlight_regex(_RE_LIVE_TAB, bold_accent)
+                display.highlight_regex(_RE_WARN_BADGE, "bold yellow")
+                display.highlight_regex(_RE_ERR_BADGE, "bold red")
+                display.highlight_regex(_RE_GPU_ID, bold_accent)
         self.query_one("#content", Static).update(display)
         idle_message = ("Read only  |  q keeps server on" if size.width < 60 else
                         "Read only  |  q detaches without stopping Strata")
@@ -261,8 +274,9 @@ class MonitorApp(App):
                              "Telemetry unavailable; status only" if self.connection_state == "telemetry_unavailable" else
                              "Frozen display; collection continues" if self.frozen else
                              idle_message)
-        self.query_one("#message", Static).styles.height = max(1, len(help_lines))
-        self.query_one("#message", Static).update(msg)
+        msg_widget = self.query_one("#message", Static)
+        msg_widget.styles.height = max(1, len(help_lines))
+        msg_widget.update(msg)
 
     def _schedule_poll(self, force: bool = False) -> None:
         now = time.monotonic()
@@ -293,30 +307,29 @@ class MonitorApp(App):
             self.failures = 0
             self.next_poll_at = 0.0
         except ClientError as e:
-            self.rate_previous = None
-            if not self.frozen:
-                self.history.gap()
-            self.error = str(e)
-            self.failures += 1
-            self.connection_state = ("auth_required" if e.exit_code == 4 else
-                                     "incompatible" if e.exit_code == 5 else
-                                     "stale" if self.has_snapshot and self.failures < 3 else "disconnected")
-            self.next_poll_at = (float("inf") if e.exit_code in (4, 5) else
-                                 time.monotonic() + min(30.0, 2.0 ** min(self.failures, 5) *
-                                                        random.uniform(0.8, 1.2)))
+            self._record_poll_failure(str(e), exit_code=e.exit_code)
         except Exception:
-            self.rate_previous = None
-            if not self.frozen:
-                self.history.gap()
-            self.error = "Telemetry collection failed"
-            self.failures += 1
-            self.connection_state = "stale" if self.has_snapshot and self.failures < 3 else "disconnected"
-            self.next_poll_at = (time.monotonic() + min(30.0, 2.0 ** min(self.failures, 5) *
-                                                        random.uniform(0.8, 1.2)))
+            self._record_poll_failure("Telemetry collection failed")
         finally:
             self.polling = False
             if not self.closing and self.is_mounted:
                 self._paint()
+
+    def _record_poll_failure(self, message: str, *, exit_code: int | None = None) -> None:
+        self.rate_previous = None
+        if not self.frozen:
+            self.history.gap()
+        self.error = message
+        self.failures += 1
+        if exit_code == 4:
+            self.connection_state = "auth_required"
+            self.next_poll_at = float("inf")
+        elif exit_code == 5:
+            self.connection_state = "incompatible"
+            self.next_poll_at = float("inf")
+        else:
+            self.connection_state = "stale" if self.has_snapshot and self.failures < 3 else "disconnected"
+            self.next_poll_at = time.monotonic() + min(30.0, 2.0 ** min(self.failures, 5) * random.uniform(0.8, 1.2))
 
     async def _poll_metrics(self) -> None:
         """The browser Monitor's own data (/metrics: live state, engine facts, hardware with a minute of history, last requests)."""
@@ -362,7 +375,7 @@ class MonitorApp(App):
         if isinstance(identity, str) and identity:
             return ("id", identity)
         boot = instance.get("boot_time")
-        if isinstance(boot, (int, float)) and not isinstance(boot, bool):
+        if isinstance(boot, (int, float)) and not isinstance(boot, bool) and math.isfinite(boot):
             return ("boot", str(boot))
         return None
 

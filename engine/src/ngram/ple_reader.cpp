@@ -52,8 +52,9 @@ using platform::now_us;
 
 double ReaderStats::percentile(double q) const {
     if (read_us.empty()) return 0.0;
+    const double qc = std::isfinite(q) ? std::clamp(q, 0.0, 1.0) : 0.0;
     std::vector<float> v(read_us);
-    const size_t k = std::min(v.size() - 1, (size_t) (q * (double) (v.size() - 1) + 0.5));
+    const size_t k = std::min(v.size() - 1, (size_t) (qc * (double) (v.size() - 1) + 0.5));
     std::nth_element(v.begin(), v.begin() + (ptrdiff_t) k, v.end());
     return v[k];
 }
@@ -64,55 +65,60 @@ constexpr size_t LATENCY_RING = 65536;
 constexpr uint32_t WAYS = 8;
 constexpr uint32_t EMPTY = 0xFFFFFFFFu;
 
+inline bool env_flag_eq1(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+inline uint32_t ctz32(uint32_t mask) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    return static_cast<uint32_t>(__builtin_ctz(mask));
+#else
+    uint32_t w = 0;
+    while (((mask >> w) & 1u) == 0u) ++w;
+    return w;
+#endif
+}
+
 bool ple_prefetch_overlap_on() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_PLE_PREFETCH_OVERLAP");
-        return v != nullptr && v[0] == '1' && v[1] == '\0';
-    }();
-    return on;
+    return env_flag_eq1("STRATA_PLE_PREFETCH_OVERLAP");
 }
 
 size_t ple_prefetch_lookahead() {
-    static const size_t kLookahead = [] {
-        size_t val = 8;
-        if (const char* v = std::getenv("STRATA_PLE_PREFETCH_LOOKAHEAD"); v != nullptr && v[0] != '\0') {
-            char* end = nullptr;
-            const long long parsed = std::strtoll(v, &end, 10);
-            if (end != v && *end == '\0') {
-                if (parsed < 1) val = 1;
-                else if (parsed > 32) val = 32;
-                else val = static_cast<size_t>(parsed);
-            }
+    size_t val = 8;
+    if (const char* v = std::getenv("STRATA_PLE_PREFETCH_LOOKAHEAD"); v != nullptr && v[0] != '\0') {
+        char* end = nullptr;
+        const long long parsed = std::strtoll(v, &end, 10);
+        if (end != v && *end == '\0') {
+            if (parsed < 1) val = 1;
+            else if (parsed > 32) val = 32;
+            else val = static_cast<size_t>(parsed);
         }
-        return val;
-    }();
-    return kLookahead;
+    }
+    return val;
+}
+
+template <int Locality>
+inline void prefetch_row_lines_hint(const uint8_t* p, uint32_t rb) noexcept {
+#if STRATA_PLE_X86
+    constexpr auto hint = (Locality >= 3) ? _MM_HINT_T0 : _MM_HINT_T1;
+    for (uint32_t off = 0; off < rb; off += 64)
+        _mm_prefetch(reinterpret_cast<const char*>(p + off), hint);
+    if (rb > 0) _mm_prefetch(reinterpret_cast<const char*>(p + rb - 1), hint);
+#elif defined(__GNUC__) || defined(__clang__)
+    for (uint32_t off = 0; off < rb; off += 64) __builtin_prefetch(p + off, 0, Locality);
+    if (rb > 0) __builtin_prefetch(p + rb - 1, 0, Locality);
+#else
+    (void) p; (void) rb;
+#endif
 }
 
 inline void prefetch_row_lines(const uint8_t* p, uint32_t rb) noexcept {
-#if STRATA_PLE_X86
-    for (uint32_t off = 0; off < rb; off += 64)
-        _mm_prefetch(reinterpret_cast<const char*>(p + off), _MM_HINT_T0);
-    if (rb > 0) _mm_prefetch(reinterpret_cast<const char*>(p + rb - 1), _MM_HINT_T0);
-#elif defined(__GNUC__) || defined(__clang__)
-    for (uint32_t off = 0; off < rb; off += 64) __builtin_prefetch(p + off, 0, 3);
-    if (rb > 0) __builtin_prefetch(p + rb - 1, 0, 3);
-#else
-    (void) p; (void) rb;
-#endif
+    prefetch_row_lines_hint<3>(p, rb);
 }
 
 inline void prefetch_row_lines_l2(const uint8_t* p, uint32_t rb) noexcept {
-#if STRATA_PLE_X86
-    for (uint32_t off = 0; off < rb; off += 64)
-        _mm_prefetch(reinterpret_cast<const char*>(p + off), _MM_HINT_T1);
-    if (rb > 0) _mm_prefetch(reinterpret_cast<const char*>(p + rb - 1), _MM_HINT_T1);
-#elif defined(__GNUC__) || defined(__clang__)
-    for (uint32_t off = 0; off < rb; off += 64) __builtin_prefetch(p + off, 0, 2);
-    if (rb > 0) __builtin_prefetch(p + rb - 1, 0, 2);
-#else
-    (void) p; (void) rb;
-#endif
+    prefetch_row_lines_hint<2>(p, rb);
 }
 
 #if STRATA_PLE_X86 && (defined(__GNUC__) || defined(__clang__))
@@ -314,8 +320,7 @@ struct RowCache {
         // The complete row is written before its non-EMPTY key is published.
         // Optional first-touch avoids dirtying unused pages; still budget the
         // whole configured cache, since it can fill later in a session.
-        const char* lazy = std::getenv("STRATA_PLE_LAZY_ROW_CACHE");
-        if (!lazy || std::strcmp(lazy, "1") != 0) std::memset(data.get(), 0, capacity);
+        if (!env_flag_eq1("STRATA_PLE_LAZY_ROW_CACHE")) std::memset(data.get(), 0, capacity);
         next.assign(static_cast<size_t>(sets), 0);
         ref_bits.assign(static_cast<size_t>(sets), 0);
         used = 0;
@@ -346,12 +351,7 @@ struct RowCache {
         const size_t base = s * WAYS;
         const uint32_t hit_mask = match_mask_8(&keys[base], row);
         if (hit_mask != 0u) {
-#if defined(__GNUC__) || defined(__clang__)
-            const uint32_t w = static_cast<uint32_t>(__builtin_ctz(hit_mask));
-#else
-            uint32_t w = 0;
-            while (((hit_mask >> w) & 1u) == 0u) ++w;
-#endif
+            const uint32_t w = ctz32(hit_mask);
             ref_bits[s] |= static_cast<uint8_t>(1u << w);
             return &data[(base + w) * rb];
         }
@@ -363,23 +363,14 @@ struct RowCache {
         const size_t base = s * WAYS;
         const uint32_t hit_mask = match_mask_8(&keys[base], row);
         if (hit_mask != 0u) {
-#if defined(__GNUC__) || defined(__clang__)
-            const uint32_t w = static_cast<uint32_t>(__builtin_ctz(hit_mask));
-#else
-            uint32_t w = 0;
-            while (((hit_mask >> w) & 1u) == 0u) ++w;
-#endif
+            const uint32_t w = ctz32(hit_mask);
             ref_bits[s] |= static_cast<uint8_t>(1u << w);
             return;
         }
         const uint32_t empty_mask = match_mask_8(&keys[base], EMPTY);
         uint32_t w = 0;
         if (empty_mask != 0u) {
-#if defined(__GNUC__) || defined(__clang__)
-            w = static_cast<uint32_t>(__builtin_ctz(empty_mask));
-#else
-            while (((empty_mask >> w) & 1u) == 0u) ++w;
-#endif
+            w = ctz32(empty_mask);
             ++used;
         } else {
             uint8_t bits = ref_bits[s];
@@ -390,12 +381,7 @@ struct RowCache {
                 w = hand;
             } else {
                 const uint32_t rot = ((inv >> hand) | (inv << (8u - hand))) & 0xFFu;
-#if defined(__GNUC__) || defined(__clang__)
-                const uint32_t steps = static_cast<uint32_t>(__builtin_ctz(rot));
-#else
-                uint32_t steps = 0;
-                while (((rot >> steps) & 1u) == 0u) ++steps;
-#endif
+                const uint32_t steps = ctz32(rot);
                 const uint32_t clear_rot = (1u << steps) - 1u;
                 const uint32_t clear_mask = ((clear_rot << hand) | (clear_rot >> (8u - hand))) & 0xFFu;
                 bits &= static_cast<uint8_t>(~clear_mask);
@@ -943,7 +929,11 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
             if (const char* hr_env = std::getenv("STRATA_PLE_RAM_NOPIN_HEADROOM_MIB");
                 hr_env != nullptr && hr_env[0] != '\0') {
                 const long long hr_mib = std::atoll(hr_env);
-                if (hr_mib >= 0) headroom_bytes = static_cast<uint64_t>(hr_mib) * 1024ull * 1024ull;
+                if (hr_mib >= 0) {
+                    const uint64_t mib = static_cast<uint64_t>(hr_mib);
+                    constexpr uint64_t kMaxMib = (std::numeric_limits<uint64_t>::max)() >> 20;
+                    headroom_bytes = (mib >= kMaxMib) ? (std::numeric_limits<uint64_t>::max)() : (mib << 20);
+                }
             }
 #endif
 #ifdef _WIN32
@@ -1018,15 +1008,14 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
         }
     }
 
-    if (const char* sz = std::getenv("STRATA_STRICT_ZERO_SSD"); sz != nullptr && sz[0] == '1' && sz[1] == '\0') {
+    if (env_flag_eq1("STRATA_STRICT_ZERO_SSD")) {
         err = "PleReader: STRATA_STRICT_ZERO_SSD=1 forbids DirectFile SSD reads (set STRATA_PLE_CP2_PATH or STRATA_PLE_RAM_NOPIN=1)";
         close();
         return false;
     }
 
 #if defined(__linux__)
-    const char* pair = std::getenv("STRATA_PLE_PAIR_PAGES");
-    impl_->pair_pages = pair && std::strcmp(pair, "1") == 0;
+    impl_->pair_pages = env_flag_eq1("STRATA_PLE_PAIR_PAGES");
 #endif
     if (!impl_->file.open(path, err)) return false;
     const uint64_t fsz = impl_->file.size();
@@ -1368,10 +1357,11 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
 bool PleReader::collect(Ticket t, std::string& err) {
     Impl& m = *impl_;
     const double start = now_us();
+    std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
+    if (m.threaded) lk.lock();
+    TicketSlot* ts = m.find_ticket(t.id);
+    if (ts == nullptr) { err = "PleReader: unknown ticket"; return false; }
     if (m.threaded) {
-        std::unique_lock<std::mutex> lk(m.mu);
-        TicketSlot* ts = m.find_ticket(t.id);
-        if (ts == nullptr) { err = "PleReader: unknown ticket"; return false; }
         if (ts->pending > 0) {
             m.cv_done.wait(lk, [&] {
                 const TicketSlot* cur = m.find_ticket(t.id);
@@ -1380,18 +1370,13 @@ bool PleReader::collect(Ticket t, std::string& err) {
             ts = m.find_ticket(t.id);
             if (ts == nullptr) { err = "PleReader: unknown ticket"; return false; }
         }
-        if (!m.error.empty()) { err = m.error; m.erase_ticket(ts); return false; }
-        m.stats.wait_us += now_us() - start;
-        m.erase_ticket(ts);
-        return true;
-    }
-    TicketSlot* ts = m.find_ticket(t.id);
-    if (ts == nullptr) { err = "PleReader: unknown ticket"; return false; }
-    while (ts->pending > 0) {
-        const bool drained = m.drain(-1);
-        if (!drained && m.error.empty()) m.error = "PleReader: read failed";
-        ts = m.find_ticket(t.id);
-        if (ts == nullptr) { err = "PleReader: unknown ticket"; return false; }
+    } else {
+        while (ts->pending > 0) {
+            const bool drained = m.drain(-1);
+            if (!drained && m.error.empty()) m.error = "PleReader: read failed";
+            ts = m.find_ticket(t.id);
+            if (ts == nullptr) { err = "PleReader: unknown ticket"; return false; }
+        }
     }
     if (!m.error.empty()) { err = m.error; m.erase_ticket(ts); return false; }
     m.stats.wait_us += now_us() - start;
@@ -1403,8 +1388,7 @@ void PleReader::set_keepalive(double period_ms, double window_s) {
     Impl& m = *impl_;
     {
         std::lock_guard<std::mutex> lk(m.mu);
-        const char* sz = std::getenv("STRATA_STRICT_ZERO_SSD");
-        const bool strict_zero_ssd = (sz != nullptr && sz[0] == '1' && sz[1] == '\0');
+        const bool strict_zero_ssd = env_flag_eq1("STRATA_STRICT_ZERO_SSD");
         m.keep_us = (!strict_zero_ssd && m.threaded && period_ms > 0) ? period_ms * 1000.0 : 0.0;
         m.keep_window_us = window_s > 0 ? window_s * 1e6 : 0.0;
     }

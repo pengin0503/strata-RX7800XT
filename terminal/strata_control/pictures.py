@@ -29,15 +29,17 @@ if sys.platform == "win32":
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
+import stat
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from strata_control import acquisition, discovery, transfer, vision_reader
+from strata_control import acquisition, atomic, discovery, transfer, vision_reader
 
 Progress = Callable[[str, int, int], None]    # (step in plain words, bytes done, bytes total)
 
@@ -47,6 +49,8 @@ MAX_TOKENS = {"gpu": 1024, "cpu": 300}
 THREADS_CAP = 16
 #: Room kept beyond the file itself: the download is written next to its final place and then renamed.
 SPARE_BYTES = 256 * 1024 * 1024
+_SPLIT_RE = re.compile(r"[;,\s]+")
+_DIGITS_RE = re.compile(r"\d+")
 
 
 class PicturesError(RuntimeError):
@@ -182,13 +186,24 @@ def renamed_copies(gguf: Path, projector: Projector) -> list[Path]:
     picture file (q38-mmproj-BF16.gguf). Only a candidate: ``whole`` takes it only when its SHA-256 is the pinned one, so a reader of another model
     (other size, or the same size and other bytes) is never used and the pinned file is downloaded as before. Costs a directory listing."""
     out: list[Path] = []
+    want_lower = projector.name.lower()
     for folder in dict.fromkeys((gguf.parent, gguf.parent.parent)):
+        found: list[Path] = []
         try:
-            for p in sorted(folder.iterdir()):
-                if p.suffix.lower() == ".gguf" and p.name.lower() != projector.name.lower() and p.is_file() and p.stat().st_size == projector.size:
-                    out.append(p)
+            with os.scandir(folder) as it:
+                for entry in it:
+                    low = entry.name.lower()
+                    if not low.endswith(".gguf") or low == want_lower:
+                        continue
+                    try:
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(st.st_mode) and st.st_size == projector.size:
+                        found.append(Path(entry.path))
         except OSError:
             continue
+        out.extend(sorted(found))
     return out
 
 
@@ -201,7 +216,7 @@ def _write_mark(path: Path, sha256: str) -> None:
     tmp = mark.with_name(f".{mark.name}.{os.getpid()}.tmp")
     try:
         tmp.write_text(f"sha256 {sha256}", encoding="utf-8")
-        os.replace(tmp, mark)
+        atomic.replace(tmp, mark)
     except OSError:
         try:
             tmp.unlink(missing_ok=True)
@@ -219,7 +234,8 @@ def _marked(path: Path, projector: Projector) -> bool:
 def whole(path: Path, projector: Projector, report: Progress | None = None) -> bool:
     """Is this the pinned file, whole? Size first, then the finish mark setup leaves, else the hash (a few seconds; the file is not changed)."""
     try:
-        if not path.is_file() or path.stat().st_size != projector.size:
+        st = path.stat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size != projector.size:
             return False
         if _marked(path, projector):
             return True
@@ -265,10 +281,10 @@ def _room(folder: Path, need: int) -> None:
 def _numbers(value) -> list[int]:
     if value is None or value == "":
         return []
-    parts = list(value) if isinstance(value, (list, tuple, set)) else re.split(r"[;,\s]+", str(value))
+    parts = list(value) if isinstance(value, (list, tuple, set)) else _SPLIT_RE.split(str(value))
     out = []
     for part in parts:
-        m = re.search(r"\d+", str(part))
+        m = _DIGITS_RE.search(str(part))
         if m:
             out.append(int(m.group(0)))
     return sorted(set(out))
@@ -291,7 +307,7 @@ def _reader_archs(engine_dir: Path) -> list[str]:
         for key in keys:
             if isinstance(data, dict) and data.get(key):
                 value = data[key]
-                parts = list(value) if isinstance(value, (list, tuple, set)) else re.split(r"[;,\s]+", str(value))
+                parts = list(value) if isinstance(value, (list, tuple, set)) else _SPLIT_RE.split(str(value))
                 names = [str(p) for p in parts if str(p)]
                 if names:
                     return names
@@ -325,7 +341,7 @@ def reader_section(engine_dir: Path, mmproj: Path, gguf: Path, asked: str, hardw
             build = _build(engine_dir)
             built = _numbers(build.get("vision_archs", build.get("archs")))
             try:
-                sm = int(arch)
+                sm = None if isinstance(arch, bool) else int(arch)
             except (TypeError, ValueError):
                 sm = None
             if built and sm is not None and sm not in built and not (build.get("ptx") and sm > max(built)):
@@ -390,50 +406,40 @@ def _fetch_strata_vision(fam_mod, config: Path, cfg: dict, foot: "discovery.Foot
             urls = [u for src in fam_mod.sources(cfg=cfg) for u in fam_mod.urls_for(projector.name, src)]
         if not urls:
             raise PicturesError("failed", WORDS["failed"], f"no {fam_mod.TITLE} download source is configured")
-        _room(out.parent, projector.size)
-        probe = online or _online
-        out.parent.mkdir(parents=True, exist_ok=True)
-        partial = out.with_name(out.name + ".part")
-        any_online = False
-        last_err: Exception | None = None
-        for url in urls:
-            if not probe(url):
-                continue
-            any_online = True
-            try:
-                transfer.download(url, partial, size=projector.size, sha256=projector.sha256, cancel=cancel, what="the picture reader",
-                                  progress=lambda d, s: report("Downloading the picture files…", d, s))
-                last_err = None
-                break
-            except transfer.ChecksumMismatch:
-                raise PicturesError("checksum", f"{WORDS['checksum']} Try again.") from None
-            except transfer.Cancelled:
-                raise
-            except (transfer.TransferError, OSError) as exc:
-                last_err = exc
-        if not any_online:
-            raise PicturesError("offline", WORDS["offline"])
-        if last_err is not None:
-            raise PicturesError("failed", f"{WORDS['failed']} Try again; it continues where it stopped.", str(last_err)) from None
-        os.replace(partial, out)
-        _write_mark(out, projector.sha256)
+        _download_projector(urls, out, projector, cancel=cancel, report=report, probe=online or _online)
         found, fetched = out, True
     report("The picture files are ready.", projector.size, projector.size)
     return {"mmproj": str(found), "vision": None, "fetched": fetched, "note": "", "data_dir": str(data) if data else None, "family": fam_mod.FAMILY}
 
 
-def _fetch_hy4(config: Path, cfg: dict, foot: "discovery.Footprint", *, data_dir: str | Path | None = None,
-               progress: Progress | None = None, cancel: threading.Event | None = None,
-               endpoint: str | None = None, online: Callable[[str], bool] | None = None) -> dict:
-    from strata_control import hy4_family
-    return _fetch_strata_vision(hy4_family, config, cfg, foot, data_dir=data_dir, progress=progress, cancel=cancel, endpoint=endpoint, online=online)
-
-
-def _fetch_inkling(config: Path, cfg: dict, foot: "discovery.Footprint", *, data_dir: str | Path | None = None,
-                   progress: Progress | None = None, cancel: threading.Event | None = None,
-                   endpoint: str | None = None, online: Callable[[str], bool] | None = None) -> dict:
-    from strata_control import inkling_family
-    return _fetch_strata_vision(inkling_family, config, cfg, foot, data_dir=data_dir, progress=progress, cancel=cancel, endpoint=endpoint, online=online)
+def _download_projector(urls: list[str], out: Path, projector: Projector, *, cancel: threading.Event | None,
+                        report: Progress, probe: Callable[[str], bool]) -> None:
+    _room(out.parent, projector.size)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    partial = out.with_name(out.name + ".part")
+    any_online = False
+    last_err: Exception | None = None
+    for url in urls:
+        if not probe(url):
+            continue
+        any_online = True
+        try:
+            transfer.download(url, partial, size=projector.size, sha256=projector.sha256, cancel=cancel, what="the picture reader",
+                              progress=lambda d, s: report("Downloading the picture files…", d, s))
+            last_err = None
+            break
+        except transfer.ChecksumMismatch:
+            raise PicturesError("checksum", f"{WORDS['checksum']} Try again.") from None
+        except transfer.Cancelled:
+            raise
+        except (transfer.TransferError, OSError) as exc:
+            last_err = exc
+    if not any_online:
+        raise PicturesError("offline", WORDS["offline"])
+    if last_err is not None:
+        raise PicturesError("failed", f"{WORDS['failed']} Try again; it continues where it stopped.", str(last_err)) from None
+    atomic.replace(partial, out)
+    _write_mark(out, projector.sha256)
 
 
 def fetch(config_path: str | Path, *, engine_dir: str | Path, asked: str = "yes", data_dir: str | Path | None = None, family: str | None = None,
@@ -455,9 +461,11 @@ def fetch(config_path: str | Path, *, engine_dir: str | Path, asked: str = "yes"
     gguf = foot.weights[0] if foot.weights else None
     name = family_of(cfg, gguf, family)
     if name == "hy4-flash":
-        return _fetch_hy4(config, cfg, foot, data_dir=data_dir, progress=progress, cancel=cancel, endpoint=endpoint, online=online)
+        from strata_control import hy4_family
+        return _fetch_strata_vision(hy4_family, config, cfg, foot, data_dir=data_dir, progress=progress, cancel=cancel, endpoint=endpoint, online=online)
     if name == "inkling-2-mini":
-        got = _fetch_inkling(config, cfg, foot, data_dir=data_dir, progress=progress, cancel=cancel, endpoint=endpoint, online=online)
+        from strata_control import inkling_family
+        got = _fetch_strata_vision(inkling_family, config, cfg, foot, data_dir=data_dir, progress=progress, cancel=cancel, endpoint=endpoint, online=online)
         # The reader is built into the engine (no vision section): say which one this card gets, for the caller to write as `--vision-reader gpu|cpu`
         # (the engine decides by itself when it is not there; the server fills it in at start for a config that has none).  Same rule as setup.
         hw = hardware or {}
@@ -480,23 +488,7 @@ def fetch(config_path: str | Path, *, engine_dir: str | Path, asked: str = "yes"
     if found is None:
         out = target_for(data, named, projector)
         acquisition.require("the picture files", "Load in the app, or strata install")
-        url = projector.url(endpoint)
-        _room(out.parent, projector.size)
-        if not (online or _online)(url):
-            raise PicturesError("offline", WORDS["offline"])
-        out.parent.mkdir(parents=True, exist_ok=True)
-        partial = out.with_name(out.name + ".part")
-        try:
-            transfer.download(url, partial, size=projector.size, sha256=projector.sha256, cancel=cancel, what="the picture reader",
-                              progress=lambda d, s: report("Downloading the picture files…", d, s))
-        except transfer.ChecksumMismatch:
-            raise PicturesError("checksum", f"{WORDS['checksum']} Try again.") from None
-        except transfer.Cancelled:
-            raise
-        except (transfer.TransferError, OSError) as exc:
-            raise PicturesError("failed", f"{WORDS['failed']} Try again; it continues where it stopped.", str(exc)) from None
-        os.replace(partial, out)
-        _write_mark(out, projector.sha256)                        # the mark only saves a second hashing
+        _download_projector([projector.url(endpoint)], out, projector, cancel=cancel, report=report, probe=online or _online)
         found, fetched = out, True
     section, note = reader_section(Path(engine_dir), found, gguf, asked, hardware, vision_now)
     if section is None:
@@ -540,7 +532,8 @@ def main(argv: list[str]) -> int:
         last["step"], last["pct"] = step, pct
         emit({"event": "progress", "step": step, "done": done, "total": total})
 
-    hardware = {"vram_gb": a.vram_gb, "make": a.make, "arch": a.arch}
+    vram_gb = a.vram_gb if a.vram_gb is not None and math.isfinite(a.vram_gb) else None
+    hardware = {"vram_gb": vram_gb, "make": a.make, "arch": a.arch}
     try:
         result = fetch(a.config, engine_dir=a.engine_dir, asked=a.vision, data_dir=a.data_dir, family=a.family, hardware=hardware, progress=show, cancel=cancel)
     except PicturesError as exc:

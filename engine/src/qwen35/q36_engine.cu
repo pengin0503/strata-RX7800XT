@@ -107,11 +107,11 @@ inline const char* kv_name(int m) {
 }
 /// Bytes of one KV head's row (one cell) of K or V: 32 / 16 / 8 bits, or 4 bits packed two to a byte.
 inline size_t kv_row_bytes(size_t head_dim, int m) {
-    return m == KV_FP32 ? head_dim * 4 : m == KV_FP16 ? head_dim * 2 : m == KV_INT8 ? head_dim : head_dim / 2;
+    return m == KV_FP32 ? (head_dim << 2) : m == KV_FP16 ? (head_dim << 1) : m == KV_INT8 ? head_dim : (head_dim >> 1);
 }
 /// The extra scale bytes of that row: int8 one float per cell, q4 one fp16 per 32 values, else none.
 inline size_t kv_scale_bytes(size_t head_dim, int m) {
-    return m == KV_INT8 ? 4 : m == KV_Q4 ? (head_dim / 32) * 2 : 0;
+    return m == KV_INT8 ? 4 : m == KV_Q4 ? ((head_dim >> 5) << 1) : 0;
 }
 /// K and V of every attention layer, per token: the number the sizing and the start line both use.
 inline size_t kv_tok_bytes(size_t n_head_kv, size_t head_dim, size_t n_attn, int m) {
@@ -121,47 +121,14 @@ constexpr int kChunkCells = 256;   // attention split-K chunk
 constexpr int kConvTile = 16;     // tokens per block of the prompt conv (k_conv_seq tile mode)
 
 
-// ---- RDNA3 / Wave32 DPP warp-reduction & pair-exchange helpers (CUDA & Wave64 exact fallback)
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
-constexpr unsigned long long kQ36WarpMask = 0xffffffffull;
-#else
-constexpr unsigned int kQ36WarpMask = 0xffffffffu;
-#endif
-
-__device__ __forceinline__ float q36_warp_sum_f32(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
-    return v;
-#else
-#pragma unroll
-    for (int m = 16; m > 0; m >>= 1) v += __shfl_xor_sync(kQ36WarpMask, v, m);
-    return v;
-#endif
-}
-
-__device__ __forceinline__ float q36_warp_max_f32(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false)));
-    return v;
-#else
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(kQ36WarpMask, v, off));
-    return v;
-#endif
-}
-
+// ---- RDNA3 / Wave32 DPP warp-reduction & pair-exchange helpers (delegated to q36_kernels.cuh)
+constexpr auto kQ36WarpMask = q36k::kQ36WarpFullMask;
+__device__ __forceinline__ float q36_warp_sum_f32(float v) { return q36k::wsum(v); }
+__device__ __forceinline__ float q36_warp_max_f32(float v) { return q36k::wmax(v); }
 // Even-lane pair fetch: returns lane+1 for every even lane (lane ^ 1 == lane + 1 within each 16-lane row).
 __device__ __forceinline__ int q36_warp_pair_hi_i32(int v) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    return __builtin_amdgcn_mov_dpp(v, 0x161, 0xF, 0xF, false);
+    return q36k::wshfl_xor_i32<1>(v);
 #else
     return __shfl_down_sync(kQ36WarpMask, v, 1);
 #endif
@@ -222,30 +189,28 @@ __global__ void __launch_bounds__(32) k_q36_set_gcnt(int32_t* __restrict__ d_gcn
     if (i < G) d_gcnt[i] = gcnt.v[i];
 }
 
-// ---- Cached non-dynamic environment flags (verified read-only across tests/ and engine/)
-inline bool q36_env_peer_vs_c0() {
-    static const bool v = std::getenv("STRATA_Q36_PEER_VS_C0") != nullptr;
-    return v;
+// ---- Dynamic environment flag helpers (no static const caching; safe across runtime env changes)
+inline bool q36_env_flag(const char* name) { return std::getenv(name) != nullptr; }
+inline bool q36_env_bool(const char* name) {
+    const char* s = std::getenv(name);
+    return s != nullptr && std::strcmp(s, "0") != 0;
 }
-inline bool q36_env_peer_verify() {
-    static const bool v = std::getenv("STRATA_Q36_PEER_VERIFY") != nullptr;
-    return v;
+inline int q36_env_int(const char* name, int def) {
+    const char* s = std::getenv(name);
+    return s != nullptr ? std::atoi(s) : def;
 }
-inline bool q36_env_mtp_sampled() {
-    static const bool v = [] {
-        const char* s = std::getenv("STRATA_Q36_MTP_SAMPLED");
-        return s != nullptr && std::strcmp(s, "0") != 0;
-    }();
-    return v;
+inline void q36_setenv_opt(const char* k, const char* v, bool overwrite = false) {
+#if !defined(_WIN32)
+    setenv(k, v, overwrite ? 1 : 0);
+#else
+    if (overwrite || std::getenv(k) == nullptr) _putenv_s(k, v);
+#endif
 }
-inline bool q36_env_old_kernels() {
-    static const bool v = std::getenv("STRATA_Q36_OLD_KERNELS") != nullptr;
-    return v;
-}
-inline bool q36_env_verify() {
-    static const bool v = std::getenv("STRATA_Q36_VERIFY") != nullptr;
-    return v;
-}
+inline bool q36_env_peer_vs_c0() { return q36_env_flag("STRATA_Q36_PEER_VS_C0"); }
+inline bool q36_env_peer_verify() { return q36_env_flag("STRATA_Q36_PEER_VERIFY"); }
+inline bool q36_env_mtp_sampled() { return q36_env_bool("STRATA_Q36_MTP_SAMPLED"); }
+inline bool q36_env_old_kernels() { return q36_env_flag("STRATA_Q36_OLD_KERNELS"); }
+inline bool q36_env_verify() { return q36_env_flag("STRATA_Q36_VERIFY"); }
 
 #include "q36_engine_kernels_attn.cuh"
 #include "q36_engine_kernels_seq.cuh"
@@ -348,33 +313,17 @@ int strata::qwen35::run(int argc, char** argv) {
     if (strata::core::apply_default_cuda_module_loading()) {
         std::fprintf(stderr, "strata-q36: volta-forever detected: setting CUDA_MODULE_LOADING=LAZY\n");
     }
-#if !defined(_WIN32)
-    setenv("STRATA_Q8_PACKED", "1", 0);   // the packed Q8_0 decode copy unless STRATA_Q8_PACKED is set otherwise
-    setenv("STRATA_MMQ_KQ", "1", 0);      // the K-quant MMQ prompt kernels (every expert of this family is a K-quant)
-#else
-    if (std::getenv("STRATA_MMQ_KQ") == nullptr) _putenv_s("STRATA_MMQ_KQ", "1");
-    if (std::getenv("STRATA_Q8_PACKED") == nullptr) _putenv_s("STRATA_Q8_PACKED", "1");
-#endif
+    q36_setenv_opt("STRATA_Q8_PACKED", "1");   // the packed Q8_0 decode copy unless STRATA_Q8_PACKED is set otherwise
+    q36_setenv_opt("STRATA_MMQ_KQ", "1");      // the K-quant MMQ prompt kernels (every expert of this family is a K-quant)
     // Strata's fused prompt kernels for this family's formats (moe_fused_iq_q36.cu): the K-quant, Q6_K and Q8_0 gate/up
     // instances are opt-in for Flash-Next's packs; this engine sets them up by default (=0 keeps a format on MMQ), and in a build without MMQ the Turing set-up too
     // (own_only_switches.hpp, q36_entry_switches: the same switches on both entries, strata --model and the standalone strata-q36)
-    for (const char* v : strata::prefill::q36_entry_switches(MMQ::built())) {
-#if !defined(_WIN32)
-        setenv(v, "1", 0);
-#else
-        if (std::getenv(v) == nullptr) _putenv_s(v, "1");
-#endif
-    }
+    for (const char* v : strata::prefill::q36_entry_switches(MMQ::built())) q36_setenv_opt(v, "1");
     // A build without llama.cpp's MMQ (MMQ::built() false: strata_pf_own with mmq_absent.cpp) sets STRATA_PF_FUSED=1 unless explicitly overridden.
     {
         const int pf_now = strata::prefill::fused_tile::pf_env(std::getenv("STRATA_PF_FUSED"));
-        if (pf_now < 0 && strata::prefill::fused_tile::q36_start_env(MMQ::built(), pf_now) == 1) {
-#if !defined(_WIN32)
-            setenv("STRATA_PF_FUSED", "1", 1);
-#else
-            _putenv_s("STRATA_PF_FUSED", "1");
-#endif
-        }
+        if (pf_now < 0 && strata::prefill::fused_tile::q36_start_env(MMQ::built(), pf_now) == 1)
+            q36_setenv_opt("STRATA_PF_FUSED", "1", true);
     }
     if (mtp_d < 0 || mtp_d > 7) { std::fprintf(stderr, "strata-q36: --mtp takes 0 .. 7 drafts\n"); return 2; }
     if (chunk < 0 || chunk > 4096 || ctx < 256) { std::fprintf(stderr, "strata-q36: bad --chunk / --max-context\n"); return 2; }
@@ -423,7 +372,7 @@ int strata::qwen35::run(int argc, char** argv) {
             size_t n_attn = m.has_mtp ? 1 : 0;
             for (const Layer& L : m.layers) if (L.attn) ++n_attn;
             const double kv_one = (double) kv_tok_bytes((size_t) m.g.n_head_kv, (size_t) m.g.head_dim, n_attn, kv_mode);
-            const double kv_shared = (double) (m.g.n_head_kv * m.g.head_dim * 2 * 2);   // fp16 K / V copies for prompt attention
+            const double kv_shared = (double) ((size_t) m.g.n_head_kv * (size_t) m.g.head_dim * 4);   // fp16 K / V copies for prompt attention
             const double sess_extra = std::max(0.0, (double) ctx * (kv_one * ns + kv_shared) - 8192.0 * (kv_one + kv_shared));
             const int cap = ns > 1 ? 1024 : 4096;
             for (int c : {4096, 2048, 1024})
@@ -477,12 +426,9 @@ int strata::qwen35::run(int argc, char** argv) {
     } report{E};
     E.reset();
     E.mtp_d = m.has_mtp ? mtp_d : 0;
-    if (draft_vocab < 0 && std::getenv("STRATA_Q36_DRAFT_VOCAB") != nullptr) draft_vocab = std::atoi(std::getenv("STRATA_Q36_DRAFT_VOCAB"));
+    if (draft_vocab < 0) draft_vocab = q36_env_int("STRATA_Q36_DRAFT_VOCAB", -1);
     E.draft_n = std::max(0, draft_vocab);
-    static const bool env_batch_mtp = [] {
-        const char* s = std::getenv("STRATA_BATCH_MTP");
-        return s != nullptr && std::strcmp(s, "0") != 0;
-    }();
+    const bool env_batch_mtp = q36_env_bool("STRATA_BATCH_MTP");
     E.bmtp = (batch_mtp || env_batch_mtp) && E.n_sess > 1 && E.mtp_d > 0;
     if (batch_mtp && !E.bmtp) std::fprintf(stderr, "strata-q36: --batch-mtp needs --batch N (2 or more) and --mtp N: ignored\n");
     if (warm) E.warmup();
@@ -522,10 +468,6 @@ int strata::qwen35::run(int argc, char** argv) {
     const std::vector<int32_t> prompt = parse_ids(tokens.c_str()), forced = parse_ids(force.c_str());
     if (prompt.empty()) { std::fprintf(stderr, "strata-q36: --tokens, --serve or --bench-pp is required\n"); return 2; }
     if (!forced.empty()) n_gen = (int) forced.size() + 1;
-    FILE* ff = dump_full.empty() ? nullptr : std::fopen(dump_full.c_str(), "wb");
-    std::vector<float> lg;
-    std::vector<int32_t> gen;
-    gen.reserve((size_t) std::max(n_gen, 0));
     if (!emb_file.empty()) {
         if (!vision) { std::fprintf(stderr, "strata-q36: --emb needs --vision\n"); return 2; }
         ImgReq ir;
@@ -535,6 +477,10 @@ int strata::qwen35::run(int argc, char** argv) {
         std::fprintf(stderr, "strata-q36: %zu picture(s), %zu rows, text after them at cell + %d\n", ir.imgs.size(),
                      ir.rows.size() / (size_t) m.g.n_embd, (int) ir.delta);
     }
+    FILE* ff = dump_full.empty() ? nullptr : std::fopen(dump_full.c_str(), "wb");
+    std::vector<float> lg;
+    std::vector<int32_t> gen;
+    gen.reserve((size_t) std::max(n_gen, 0));
     const auto t0 = Clock::now();
     E.process(prompt.data(), (int64_t) prompt.size(), [](int64_t) {});
     const double pp_ms = ms_since(t0);

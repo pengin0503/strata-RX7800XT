@@ -18,6 +18,7 @@ Nothing in this module imports anything outside the standard library and ``strat
 """
 from __future__ import annotations
 
+import math
 import os
 import re
 import shutil
@@ -159,13 +160,16 @@ def installed(shape: str, components: Path | None = None) -> list[ec.EngineCompo
     return sorted(found, key=lambda item: (ec._version_key(item.version), item.root.name))
 
 
-def installed_shapes(components: Path | None = None) -> list[str]:
-    """The shapes that have at least one readable engine package here."""
+def _shape_names(components: Path | None = None) -> list[str]:
     try:
-        names = sorted(d.name for d in shapes_dir(components).iterdir() if d.is_dir() and valid(d.name))
+        return sorted(d.name for d in shapes_dir(components).iterdir() if d.is_dir() and valid(d.name))
     except OSError:
         return []
-    return [name for name in names if installed(name, components)]
+
+
+def installed_shapes(components: Path | None = None) -> list[str]:
+    """The shapes that have at least one readable engine package here."""
+    return [name for name in _shape_names(components) if installed(name, components)]
 
 
 def _norm_backend(backend: str | None) -> str:
@@ -181,12 +185,15 @@ def _norm_backend(backend: str | None) -> str:
     return base
 
 
-def newest_version(shape: str, components: Path | None = None, *, backend: str | None = None) -> str | None:
-    found = installed(shape, components)
+def _newest_in(found: list[ec.EngineComponent], backend: str | None = None) -> str | None:
     if backend:
         want = _norm_backend(backend)
         found = [item for item in found if _norm_backend(item.backend) == want]
     return found[-1].version if found else None
+
+
+def newest_version(shape: str, components: Path | None = None, *, backend: str | None = None) -> str | None:
+    return _newest_in(installed(shape, components), backend=backend)
 
 
 def find(shape: str, components: Path | None = None, *, backend: str | None = None, full: bool = False, title: str | None = None) -> ec.EngineComponent:
@@ -210,8 +217,9 @@ class ShapeEngineMissing(ec.EngineMissing):
         self.root = where
         self.problems = problems or []
         self.plain_notice = None
-        RuntimeError.__init__(self, WORDS["missing"].format(model=shown(shape, title), reason=reason))
-        self.what = f"the engine for {shown(shape, title)}"
+        label = shown(shape, title)
+        RuntimeError.__init__(self, WORDS["missing"].format(model=label, reason=reason))
+        self.what = f"the engine for {label}"
         self.command = "strata launch"
 
 
@@ -219,11 +227,7 @@ def status(components: Path | None = None) -> list[dict]:
     """The shape engines installed here, for `strata components engine` and the app: one row per shape with its packages. Empty when there are none (a PC that
     never had a model of another shape reports exactly what it did before)."""
     rows = []
-    try:
-        names = sorted(d.name for d in shapes_dir(components).iterdir() if d.is_dir() and valid(d.name))
-    except OSError:
-        names = []
-    for shape in names:
+    for shape in _shape_names(components):
         pkgs = installed(shape, components)
         if not pkgs:
             continue
@@ -244,6 +248,7 @@ def _test_start(exe: Path, timeout: float = 120.0, shape: str | None = None) -> 
     library path first, as the start path does. With `shape`, ``strata --geometry`` (engine 0.2.13 and later) must name that shape: an engine compiled for another geometry than
     the signed manifest says is refused here, not at its first load, and so is one that cannot answer the flag (NO_SHAPE_ANSWER, owner 11-09)."""
     import subprocess
+    timeout = float(timeout) if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and math.isfinite(timeout) and timeout > 0 else 120.0
     env = dict(os.environ)
     var = "PATH" if sys.platform == "win32" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
     dirs = [d for d in ec.package_lib_dirs(Path(exe).parent) if Path(d).is_dir()]
@@ -276,6 +281,7 @@ def check_geometry(exe: Path, shape: str, env: dict | None = None, timeout: floa
     """Does ``strata --geometry`` name `shape`? (True, "") when it does; (False, plain reason) when it names another, or names none: every engine of a model shape is built
     after the flag existed (0.2.13, and the Intel engine since 0.2.14), so one that cannot say its shape is refused (owner, 11-09). The Strata engine is never asked."""
     import subprocess
+    timeout = float(timeout) if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and math.isfinite(timeout) and timeout > 0 else 60.0
     try:
         done = subprocess.run([str(exe), "--geometry"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, cwd=str(Path(exe).parent), env=env)
     except (OSError, subprocess.SubprocessError):
@@ -323,7 +329,8 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
     from strata_control import feed as feedmod, longpath, updater
     comp = component_id(shape)
     name = shown(shape, title or title_from_feed(feed, shape))                   # what a person reads; `shape` and `comp` stay the keys
-    have = newest_version(shape, ctx.components)
+    pkgs = installed(shape, ctx.components)
+    have = _newest_in(pkgs)
     result = {"component": comp, "shape": shape, "status": "current" if have else "none-installed", "changed": False, "installed_before": have}
     if not have and not install_missing:
         return result
@@ -331,7 +338,7 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
     if pkg is None:
         result.update(status="none-for-this-pc", note=WORDS["not_in_feed"].format(model=name), reasons=reasons)
         return result
-    have_backend = newest_version(shape, ctx.components, backend=pkg.backend)
+    have_backend = _newest_in(pkgs, backend=pkg.backend)
     result["installed_before"] = have_backend
     if have_backend and feedmod.version_key(pkg.version) <= feedmod.version_key(have_backend):
         result["note"] = WORDS["current"].format(model=name)
@@ -357,7 +364,7 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
         if os.name != "nt" and exe_path.is_file():
             exe_path.chmod(0o755)
         ctx.say("test", f"Test-starting the engine for {name} {pkg.version}", component=comp)
-        ok, why = _test_start(target / exe_name(shape), shape=shape)
+        ok, why = _test_start(exe_path, shape=shape)
         if not ok:
             shutil.rmtree(longpath.long_path(target), ignore_errors=True)         # (never an older one)
             refused = updater.UpdateError(WORDS["start_failed"].format(model=name, version=pkg.version, why=why), 6)
@@ -397,11 +404,12 @@ def hand_install_note(shape: str, components: Path | None = None) -> str:
         except ec.ComponentProblem as exc:
             problem = str(exc)
         deeper = None
-        try:
-            deeper = next((sub for sub in sorted(entry.iterdir()) if sub.is_dir() and (sub / ec.MANIFEST).is_file()), None)
-        except OSError:
-            pass
-        if deeper is not None and not (entry / ec.MANIFEST).is_file():
+        if not (entry / ec.MANIFEST).is_file():
+            try:
+                deeper = next((sub for sub in sorted(entry.iterdir()) if sub.is_dir() and (sub / ec.MANIFEST).is_file()), None)
+            except OSError:
+                pass
+        if deeper is not None:
             notes.append(f"the package in {entry.name} is one folder too deep: move {deeper.name} up so that {ec.MANIFEST} is directly inside a folder of {place}")
         else:
             notes.append(f"the package folder {entry.name} cannot be used ({problem})")
@@ -439,7 +447,8 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
     if backend and isinstance(hw, dict):
         hw = {**hw, "backend": backend}
     want_backend = backend or (hw.get("backend") if isinstance(hw, dict) and isinstance(hw.get("backend"), str) else None)
-    have = newest_version(shape, components, backend=want_backend) or (None if backend else newest_version(shape, components))
+    pkgs_now = installed(shape, components)
+    have = _newest_in(pkgs_now, backend=want_backend) or (None if backend else _newest_in(pkgs_now))
 
     def _find_installed() -> ec.EngineComponent:
         try:
@@ -494,7 +503,8 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
         emit(result["note"])
         return None
     if result.get("changed") or not quiet_when_current:
-        ready_ver = newest_version(shape, components, backend=want_backend) or newest_version(shape, components)
+        pkgs_after = installed(shape, components)
+        ready_ver = _newest_in(pkgs_after, backend=want_backend) or _newest_in(pkgs_after)
         emit(result.get("note") or WORDS["ready"].format(model=name, version=ready_ver, backend=want_backend or ""))
     try:
         return _find_installed().exe

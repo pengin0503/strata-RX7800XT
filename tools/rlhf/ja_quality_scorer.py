@@ -119,10 +119,17 @@ PLAIN_END_RE = re.compile(
 
 CHAR_RUN_RE = re.compile(r"([^\s\-=*_~#`|>])\1{5,}")
 CONSECUTIVE_LOOP_RE = re.compile(r"(.{4,80}?)\1{2,}", re.DOTALL)
+_HORIZ_WS_RE = re.compile(r"[ \t]+")
+_ALL_WS_RE = re.compile(r"\s+")
+_SENT_SPLIT_RE = re.compile(r"[。！？\n]+")
+_LIST_PREFIX_RE = re.compile(r"^(?:[-*+・]|\d+[.)．、])\s*")
+_REG_SPLIT_RE = re.compile(r"[。！？!?]+")
+_TRUNC_END_RE = re.compile(r"(?:[、，,・]|(?:の|を|に|が|は|で|と|て|へ|や|も|けど|けれど|ため|から))$")
+_EXCESS_BLANK_RE = re.compile(r"\n{4,}")
 
 
 def _clamp01(value: float) -> float:
-    if not math.isfinite(value):
+    if isinstance(value, bool) or not math.isfinite(value):
         return 0.0
     return max(0.0, min(1.0, value))
 
@@ -156,7 +163,7 @@ def _score_repetition_loop(text: str, prose: str) -> tuple[float, dict[str, Any]
     if char_runs:
         penalty += min(0.45, 0.20 * len(char_runs))
 
-    normalized_no_ws = re.sub(r"[ \t]+", " ", prose)
+    normalized_no_ws = _HORIZ_WS_RE.sub(" ", prose)
     # Guard against regex backtracking on very large inputs
     loop_scan_text = (
         normalized_no_ws[:8000] + "\n" + normalized_no_ws[-4000:]
@@ -188,9 +195,7 @@ def _score_repetition_loop(text: str, prose: str) -> tuple[float, dict[str, Any]
         penalty += 0.45
 
     raw_sentences = [
-        re.sub(r"\s+", "", s)
-        for s in re.split(r"[。！？\n]+", prose)
-        if len(re.sub(r"\s+", "", s)) >= 8
+        cs for s in _SENT_SPLIT_RE.split(prose) if len(cs := _ALL_WS_RE.sub("", s)) >= 8
     ]
     dup_ratio = 0.0
     if len(raw_sentences) >= 3:
@@ -199,7 +204,7 @@ def _score_repetition_loop(text: str, prose: str) -> tuple[float, dict[str, Any]
         if dup_ratio > 0.20:
             penalty += min(0.60, (dup_ratio - 0.15) * 1.15)
 
-    compact_prose = re.sub(r"\s+", "", prose)
+    compact_prose = _ALL_WS_RE.sub("", prose)
     if len(compact_prose) >= 120:
         grams = [compact_prose[i : i + 12] for i in range(0, len(compact_prose) - 11, 4)]
         if grams:
@@ -217,7 +222,7 @@ def _score_repetition_loop(text: str, prose: str) -> tuple[float, dict[str, Any]
 
 
 def _score_translationese(prose: str) -> tuple[float, dict[str, Any]]:
-    compact_len = len(re.sub(r"\s+", "", prose))
+    compact_len = len(_ALL_WS_RE.sub("", prose))
     if compact_len == 0:
         return 1.0, {"hit_count": 0, "weighted_hits": 0.0}
 
@@ -250,8 +255,8 @@ def _score_register_consistency(prose: str) -> tuple[float, dict[str, Any]]:
         line = raw_line.strip()
         if not line or line.startswith(("#", "|", ">", "---", "===", "***")):
             continue
-        line = re.sub(r"^(?:[-*+・]|\d+[.)．、])\s*", "", line)
-        for seg in re.split(r"[。！？!?]+", line):
+        line = _LIST_PREFIX_RE.sub("", line)
+        for seg in _REG_SPLIT_RE.split(line):
             s = seg.strip(" \t　」』）)】、,：:…・")
             if len(s) < 6 or not (HIRAGANA_RE.search(s) or KANJI_RE.search(s)):
                 continue
@@ -284,10 +289,9 @@ def _score_script_balance(prose: str) -> tuple[float, dict[str, Any]]:
     jp_total = hira + kata + kanji
 
     sc_found: list[str] = [ch for ch in prose if ch in STRICT_SC_CHARS]
-    prose_without_jp_botsu = JAPANESE_BOTSU_COMPOUNDS_RE.sub("", prose)
-    for ch in prose_without_jp_botsu:
-        if ch == "没":
-            sc_found.append(ch)
+    if "没" in prose:
+        prose_without_jp_botsu = JAPANESE_BOTSU_COMPOUNDS_RE.sub("", prose)
+        sc_found.extend("没" for ch in prose_without_jp_botsu if ch == "没")
 
     zh_phrases: list[str] = ZH_PHRASE_LEAK_RE.findall(prose)
     zh_leak_detected = bool(sc_found or zh_phrases)
@@ -368,7 +372,7 @@ def _score_structure_integrity(text: str, prose: str) -> tuple[float, dict[str, 
     if not ends_with_closed_fence and not ends_with_table_or_heading and len(stripped) >= 15:
         valid_end_chars = "。！？!?.」』）)】\"'”’…〜ー:`"
         if stripped[-1] not in valid_end_chars:
-            if re.search(r"(?:[、，,・]|(?:の|を|に|が|は|で|と|て|へ|や|も|けど|けれど|ため|から))$", stripped):
+            if _TRUNC_END_RE.search(stripped):
                 truncated_ending = True
                 penalty += 0.30
             elif len(last_line) >= 30:
@@ -384,7 +388,7 @@ def _score_structure_integrity(text: str, prose: str) -> tuple[float, dict[str, 
 
 
 def _score_conciseness(text: str, prose: str) -> tuple[float, dict[str, Any]]:
-    compact = re.sub(r"\s+", "", text)
+    compact = _ALL_WS_RE.sub("", text)
     if len(compact) < 10:
         return 0.20 if compact else 0.0, {"filler_hits": 0, "excess_blank_lines": 0}
 
@@ -402,7 +406,7 @@ def _score_conciseness(text: str, prose: str) -> tuple[float, dict[str, Any]]:
         short_factor = 1.35 if len(compact) < 140 else 1.0
         penalty += min(0.65, 0.16 * filler_weight * short_factor)
 
-    excess_blanks = len(re.findall(r"\n{4,}", text))
+    excess_blanks = len(_EXCESS_BLANK_RE.findall(text))
     if excess_blanks > 0:
         penalty += min(0.25, 0.08 * excess_blanks)
 
@@ -562,6 +566,8 @@ _METRIC_LABELS_JA: dict[str, str] = {
 
 
 def compare_japanese_pair(response_a: Any, response_b: Any, tie_threshold: float = 0.02) -> dict[str, Any]:
+    if isinstance(tie_threshold, bool):
+        raise ValueError(f"tie_threshold must be finite and >= 0.0, got {tie_threshold!r}")
     raw_thresh = float(tie_threshold)
     if not math.isfinite(raw_thresh) or raw_thresh < 0.0:
         raise ValueError(f"tie_threshold must be finite and >= 0.0, got {tie_threshold!r}")
@@ -719,8 +725,8 @@ def _load_compare_payload(path_arg: str | None) -> dict[str, Any]:
 
 def _dump_json(payload: dict[str, Any], *, json_only: bool = False) -> str:
     if json_only:
-        return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return json.dumps(payload, ensure_ascii=False, indent=2)
+        return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
 
 
 def main(argv: list[str] | None = None) -> int:

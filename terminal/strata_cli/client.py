@@ -14,6 +14,17 @@ from typing import Any
 
 
 MAX_BODY = 2 * 1024 * 1024
+_PREFIX_SEG_RE = re.compile(r"[A-Za-z0-9._~-]+")
+_REQ_ID_RE = re.compile(r"[0-9a-f]{12}")
+_STR_ROW_FIELDS = frozenset(("id", "request_id", "state", "name", "finish"))
+_EMPTY_BATCH: dict[str, Any] = {
+    "effective_rows_window": None, "batch_active_rows_window": None,
+    "batch_sample_windows": None, "batch_sample_rows": None,
+    "batch_sample_active_rows": None, "batch_sample_span_s": None,
+    "batch_sample_age_s": None,
+}
+def _empty_stage() -> dict[str, Any]:
+    return {"stage_in_flight": [], "stage_sample_span_s": None, "stage_sample_age_s": None}
 
 
 def complete_slots(work: dict) -> list[dict] | None:
@@ -84,7 +95,7 @@ def url_prefix(value: str) -> str:
     if value in ("", "/"):
         return ""
     parts = value.split("/")
-    if parts[0] or len(parts) < 2 or any(not re.fullmatch(r"[A-Za-z0-9._~-]+", part) or part in (".", "..")
+    if parts[0] or len(parts) < 2 or any(not _PREFIX_SEG_RE.fullmatch(part) or part in (".", "..")
                                                for part in parts[1:]):
         raise ValueError("connection prefix must use simple /path segments without traversal")
     return value
@@ -184,7 +195,10 @@ def _short(value: Any, limit: int = 120) -> str | None:
     if not isinstance(value, str):
         return None
     # Data is untrusted even if it came from the user's own model/server.
-    return "".join(c if c.isprintable() and c not in "\x1b\x7f" else " " for c in value)[:limit]
+    chunk = value[:limit]
+    if chunk.isprintable() and "\x1b" not in chunk and "\x7f" not in chunk:
+        return chunk
+    return "".join(c if c.isprintable() and c not in "\x1b\x7f" else " " for c in chunk)
 
 
 def _object(value: Any) -> dict:
@@ -198,7 +212,7 @@ def _rows(value: Any, fields: tuple[str, ...], limit: int) -> list[dict]:
     for item in value[:limit]:
         if not isinstance(item, dict):
             continue
-        out.append({key: _short(item.get(key)) if key in ("id", "request_id", "state", "name", "finish")
+        out.append({key: _short(item.get(key)) if key in _STR_ROW_FIELDS
                     else _number(item.get(key)) for key in fields})
     return out
 
@@ -300,7 +314,7 @@ def _activity(value: Any) -> dict:
         if (type(seq) is not int or seq <= previous or seq > last_seq or
                 not isinstance(at, (int, float)) or isinstance(at, bool) or not math.isfinite(at) or
                 not 0 <= at <= 4_102_444_800 or
-                not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-f]{12}", request_id) or
+                not isinstance(request_id, str) or not _REQ_ID_RE.fullmatch(request_id) or
                 not isinstance(event, str) or event not in _ACTIVITY_EVENTS):
             continue
         outcome = row.get("outcome")
@@ -425,13 +439,10 @@ def sanitize_telemetry(raw: dict[str, Any]) -> dict[str, Any]:
     stage_sample = None if replica_mode else _stage_sample(work, len(stages))
     safe_slots = _rows(work.get("slots"), ("slot", "group", "replica", "request_id", "state", "held_tokens",
                                                "prompt_tokens", "prompt_read", "generated", "elapsed_s", "tok_s"), 64)
-    for row in safe_slots:
-        replica = row.get("replica")
-        row["replica"] = replica if type(replica) is int and 0 <= replica < 16 else None
     safe_requests = _rows(work.get("requests"), ("id", "state", "queued_at", "admitted_at", "slot",
                                                      "group", "replica", "prompt_tokens", "prompt_read",
                                                      "generated", "first_engine_token_s"), 50)
-    for row in safe_requests:
+    for row in (*safe_slots, *safe_requests):
         replica = row.get("replica")
         row["replica"] = replica if type(replica) is int and 0 <= replica < 16 else None
     reported_slots = complete_slots({"slots": safe_slots, "slots_effective": _number(work.get("slots_effective"))})
@@ -453,12 +464,8 @@ def sanitize_telemetry(raw: dict[str, Any]) -> dict[str, Any]:
                                                        "admission_reserved", "admission_rejected", "oldest_queue_s",
                                                        "queue_timeout_s", "queue_timeouts",
                                                        "client_disconnect_cancels")},
-                 **(batch or {"effective_rows_window": None, "batch_active_rows_window": None,
-                              "batch_sample_windows": None, "batch_sample_rows": None,
-                              "batch_sample_active_rows": None, "batch_sample_span_s": None,
-                              "batch_sample_age_s": None}),
-                 **(stage_sample or {"stage_in_flight": [], "stage_sample_span_s": None,
-                                    "stage_sample_age_s": None}),
+                 **(batch or _EMPTY_BATCH),
+                 **(stage_sample or _empty_stage()),
                  "occupied_slots": occupied_slots,
                  "replica_batches": replica_batches,
                  "replica_stage_samples": replica_stage_samples,
@@ -486,10 +493,9 @@ def sanitize_telemetry(raw: dict[str, Any]) -> dict[str, Any]:
                     "batch_window_source": "engine_bstat" if batch else None,
                     "stage_in_flight": "measured_host_span" if stage_sample else "unavailable",
                     "stage_in_flight_source": "engine_pstat_host_span" if stage_sample else None,
-                    "replica_stage_in_flight": ("measured_host_span" if any(
-                        row.get("stage_in_flight") for row in replica_stage_samples) else "unavailable"),
-                    "replica_stage_in_flight_source": ("engine_pstat_host_span" if any(
-                        row.get("stage_in_flight") for row in replica_stage_samples) else None),
+                    "replica_stage_in_flight": ("measured_host_span" if (
+                        has_replica_stage := any(row.get("stage_in_flight") for row in replica_stage_samples)) else "unavailable"),
+                    "replica_stage_in_flight_source": ("engine_pstat_host_span" if has_replica_stage else None),
                     "placement": "reported" if placement_resolved else "partial" if stages else "unavailable"},
     }
 
@@ -510,11 +516,9 @@ def normalize_status_only(status: dict[str, Any]) -> dict[str, Any]:
 def normalize_legacy(metrics: dict[str, Any], status: dict[str, Any]) -> dict[str, Any]:
     """Keep null distinct from zero; never infer group/stage work from GPU count."""
     metrics, status = _object(metrics), _object(status)
-    live = metrics.get("live") if isinstance(metrics.get("live"), dict) else {}
-    engine = metrics.get("engine") if isinstance(metrics.get("engine"), dict) else {}
-    hardware = metrics.get("hardware") if isinstance(metrics.get("hardware"), dict) else {}
-    static = metrics.get("hardware_static") if isinstance(metrics.get("hardware_static"), dict) else {}
-    concurrency = status.get("concurrency") if isinstance(status.get("concurrency"), dict) else {}
+    live, engine = _object(metrics.get("live")), _object(metrics.get("engine"))
+    hardware, static = _object(metrics.get("hardware")), _object(metrics.get("hardware_static"))
+    concurrency = _object(status.get("concurrency"))
     slots = live.get("slots") if isinstance(live.get("slots"), list) else []
     devices = hardware.get("gpus") if isinstance(hardware.get("gpus"), list) else []
     safe_slots = []
@@ -567,11 +571,8 @@ def normalize_legacy(metrics: dict[str, Any], status: dict[str, Any]) -> dict[st
                                         if reported_slots is not None else None),
                      "queued": _number(live.get("queued")), "waiting": _number(live.get("waiting")),
                      "outside_slots": _number(live.get("outside_slots")), "slots": safe_slots,
-                     "groups": _number(engine.get("batch_groups")), "effective_rows_window": None,
-                     "batch_active_rows_window": None, "batch_sample_windows": None,
-                     "batch_sample_rows": None, "batch_sample_active_rows": None,
-                     "batch_sample_span_s": None, "batch_sample_age_s": None,
-                     "stage_in_flight": [], "stage_sample_span_s": None, "stage_sample_age_s": None,
+                     "groups": _number(engine.get("batch_groups")),
+                     **_EMPTY_BATCH, **_empty_stage(),
                      "requests": [], "requests_omitted": None, "max_queue": None,
                      "admission_limit": None, "admission_reserved": None,
                      "admission_rejected": None, "oldest_queue_s": None,

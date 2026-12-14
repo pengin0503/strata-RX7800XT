@@ -4,6 +4,7 @@ Split from serve/server_parts/engines.py; re-exported there for 100% symbol comp
 """
 from __future__ import annotations
 
+from itertools import islice
 import math
 import os
 import sys
@@ -70,7 +71,8 @@ def prepare_mix_serve_launch(
 
     model_path = str(cfg.get("model") or cfg.get("mix_model") or "")
     ple_path = str(cfg.get("ple") or cfg.get("ple_path") or "")
-    n_ctx = int(cfg.get("n_ctx") or cfg.get("ctx") or cfg.get("max_context") or 32768)
+    raw_ctx = cfg.get("n_ctx") or cfg.get("ctx") or cfg.get("max_context") or 32768
+    n_ctx = 32768 if isinstance(raw_ctx, bool) else int(raw_ctx)
     kv_format = str(cfg.get("kv_format") or cfg.get("kv") or "auto")
     os_profile = str(
         cfg.get("os_profile")
@@ -79,13 +81,17 @@ def prepare_mix_serve_launch(
     frspec_profile = str(cfg.get("frspec_profile") or "default")
     sampling = cfg.get("sampling") if isinstance(cfg.get("sampling"), dict) else {}
     raw_temp = sampling.get("temperature", cfg.get("temperature", 0.6))
-    try:
-        temperature = float(raw_temp) if raw_temp is not None else 0.6
-        if not math.isfinite(temperature) or temperature < 0.0:
-            temperature = 0.6
-    except (TypeError, ValueError):
+    if isinstance(raw_temp, bool) or raw_temp is None:
         temperature = 0.6
-    requested_chunk = int(cfg.get("prefill_chunk") or 2048)
+    else:
+        try:
+            temperature = float(raw_temp)
+            if not math.isfinite(temperature) or temperature < 0.0:
+                temperature = 0.6
+        except (TypeError, ValueError):
+            temperature = 0.6
+    raw_chunk = cfg.get("prefill_chunk") or 2048
+    requested_chunk = 2048 if isinstance(raw_chunk, bool) else int(raw_chunk)
     use_hip_graph = bool(cfg.get("use_hip_graph", sys.platform != "win32"))
 
     plan = mix_serve_adapter.build_mix_serve_plan(
@@ -150,6 +156,53 @@ def _has_lpfchan_os_software_conflict(adapters: list[str]) -> bool:
     return has_lpfchan and has_os_software
 
 
+def _validate_sampler_preset(raw: object) -> str:
+    preset = str(raw).strip().lower()
+    if preset not in TRACK14_SAMPLER_PRESETS:
+        raise ValueError(
+            f"Invalid sampler preset {raw!r}; expected one of {TRACK14_SAMPLER_PRESETS}."
+        )
+    return preset
+
+
+def _validate_yarn_ctx(raw: object) -> int:
+    if isinstance(raw, bool):
+        raise ValueError("Invalid YaRN target context: boolean is not allowed.")
+    if isinstance(raw, float) and (not math.isfinite(raw) or not raw.is_integer()):
+        raise ValueError(
+            f"Invalid YaRN target context {raw!r}; expected 262144, 524288, or 1048576."
+        )
+    try:
+        ctx_val = int(raw.strip() if isinstance(raw, str) else raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            f"Invalid YaRN target context {raw!r}; expected 262144, 524288, or 1048576."
+        ) from exc
+    if ctx_val not in TRACK14_YARN_TARGET_CTXS:
+        raise ValueError(
+            f"Invalid YaRN target context {raw!r}; expected 262144, 524288, or 1048576."
+        )
+    return ctx_val
+
+
+def _validate_lora_adapters(raw: object) -> list[str]:
+    if isinstance(raw, str):
+        adapters = [a.strip() for a in raw.split(",") if a.strip()]
+    elif isinstance(raw, (list, tuple)):
+        adapters = [str(a).strip() for a in raw if str(a).strip()]
+    else:
+        raise ValueError("lora_adapters must be a comma-separated string or list of names.")
+    if _has_lpfchan_os_software_conflict(adapters):
+        raise ValueError(
+            "Hard lock violation: LoRA stacking of LPFchan + OS-Software is forbidden."
+        )
+    if len(adapters) > 1:
+        raise ValueError(
+            "Hard lock violation: single-LoRA invariant violated (at most 1 adapter allowed)."
+        )
+    return adapters
+
+
 def apply_mix_track1_4_env(cfg: dict, env: dict[str, str]) -> dict[str, str]:
     """Validate Track 1-4 invariants and pass through strictly opt-in Track 1-4 flags."""
     out = dict(env)
@@ -161,36 +214,37 @@ def apply_mix_track1_4_env(cfg: dict, env: dict[str, str]) -> dict[str, str]:
     track_cfg: dict = raw_track or {}
 
     def _lookup(*keys: str) -> tuple[bool, object]:
-        for k in keys:
-            if k in track_cfg:
-                return True, track_cfg[k]
-        for k in keys:
-            if k in cfg:
-                return True, cfg[k]
+        for source in (track_cfg, cfg):
+            for k in keys:
+                if k in source:
+                    return True, source[k]
         return False, None
 
     # 1. Hard-lock rejections for explicit config requests.
-    found, val = _lookup("hc_q8", "hc_q8_requested")
-    if found and _parse_track14_bool(val, "STRATA_HC_Q8"):
-        raise ValueError("Hard lock violation: STRATA_HC_Q8=1 is rejected (must remain 0).")
-
-    found, val = _lookup("kv_fp8", "kv_fp8_requested")
-    if found and _parse_track14_bool(val, "STRATA_KV_FP8"):
-        raise ValueError("Hard lock violation: STRATA_KV_FP8=1 is rejected (must remain 0).")
+    for keys, env_name, msg in (
+        (("hc_q8", "hc_q8_requested"), "STRATA_HC_Q8",
+         "Hard lock violation: STRATA_HC_Q8=1 is rejected (must remain 0)."),
+        (("kv_fp8", "kv_fp8_requested"), "STRATA_KV_FP8",
+         "Hard lock violation: STRATA_KV_FP8=1 is rejected (must remain 0)."),
+        (("tree_verify", "tree_verify_requested", "enable_tree_verify"), "STRATA_MIX_TREE_VERIFY",
+         "Hard lock violation: Tree-Verify is rejected for 30-layer GDN (61.4 MiB state)."),
+    ):
+        found, val = _lookup(*keys)
+        if found and _parse_track14_bool(val, env_name):
+            raise ValueError(msg)
 
     found, val = _lookup("drive_temp", "drive_temp_path")
     if found and val is not None and str(val).strip():
         raise ValueError("Hard lock violation: STRATA_DRIVE_TEMP must be unset/empty (strict 0-SSD on mix-s).")
 
-    found, val = _lookup("tree_verify", "tree_verify_requested", "enable_tree_verify")
-    if found and _parse_track14_bool(val, "STRATA_MIX_TREE_VERIFY"):
-        raise ValueError("Hard lock violation: Tree-Verify is rejected for 30-layer GDN (61.4 MiB state).")
-
     # 2. Validate any Track 1-4 environment variables already present in base_env.
-    if "STRATA_HC_Q8" in out and _parse_track14_bool(out["STRATA_HC_Q8"], "STRATA_HC_Q8"):
-        raise ValueError("Hard lock violation: STRATA_HC_Q8=1 is rejected (must remain 0).")
-    if "STRATA_KV_FP8" in out and _parse_track14_bool(out["STRATA_KV_FP8"], "STRATA_KV_FP8"):
-        raise ValueError("Hard lock violation: STRATA_KV_FP8=1 is rejected (must remain 0).")
+    for env_name, msg in (
+        ("STRATA_HC_Q8", "Hard lock violation: STRATA_HC_Q8=1 is rejected (must remain 0)."),
+        ("STRATA_KV_FP8", "Hard lock violation: STRATA_KV_FP8=1 is rejected (must remain 0)."),
+        ("STRATA_MIX_TREE_VERIFY", "Hard lock violation: STRATA_MIX_TREE_VERIFY=1 is rejected."),
+    ):
+        if env_name in out and _parse_track14_bool(out[env_name], env_name):
+            raise ValueError(msg)
     if out.get("STRATA_DRIVE_TEMP") is not None and str(out.get("STRATA_DRIVE_TEMP")).strip():
         raise ValueError("Hard lock violation: STRATA_DRIVE_TEMP must be unset/empty (strict 0-SSD on mix-s).")
 
@@ -198,99 +252,34 @@ def apply_mix_track1_4_env(cfg: dict, env: dict[str, str]) -> dict[str, str]:
         if env_key in out:
             _parse_track14_bool(out[env_key], env_key)
 
-    if "STRATA_MIX_TREE_VERIFY" in out:
-        if _parse_track14_bool(out["STRATA_MIX_TREE_VERIFY"], "STRATA_MIX_TREE_VERIFY"):
-            raise ValueError("Hard lock violation: STRATA_MIX_TREE_VERIFY=1 is rejected.")
-
-    if "STRATA_MIX_SAMPLER_PRESET" in out and out["STRATA_MIX_SAMPLER_PRESET"].strip():
-        preset = out["STRATA_MIX_SAMPLER_PRESET"].strip().lower()
-        if preset not in TRACK14_SAMPLER_PRESETS:
-            raise ValueError(
-                f"Invalid sampler preset {out['STRATA_MIX_SAMPLER_PRESET']!r}; "
-                f"expected one of {TRACK14_SAMPLER_PRESETS}."
-            )
-        out["STRATA_MIX_SAMPLER_PRESET"] = preset
-
-    if "STRATA_MIX_YARN_TARGET_CTX" in out and out["STRATA_MIX_YARN_TARGET_CTX"].strip():
-        raw_ctx = out["STRATA_MIX_YARN_TARGET_CTX"].strip()
-        try:
-            ctx_val = int(raw_ctx)
-        except ValueError as exc:
-            raise ValueError(
-                f"Invalid YaRN target context {raw_ctx!r}; expected 262144, 524288, or 1048576."
-            ) from exc
-        if ctx_val not in TRACK14_YARN_TARGET_CTXS:
-            raise ValueError(
-                f"Invalid YaRN target context {raw_ctx!r}; expected 262144, 524288, or 1048576."
-            )
-
-    if "STRATA_LORA_ADAPTERS" in out and out["STRATA_LORA_ADAPTERS"].strip():
-        env_adapters = [a.strip() for a in out["STRATA_LORA_ADAPTERS"].split(",") if a.strip()]
-        if _has_lpfchan_os_software_conflict(env_adapters):
-            raise ValueError(
-                "Hard lock violation: LoRA stacking of LPFchan + OS-Software is forbidden."
-            )
-        elif len(env_adapters) > 1:
-            raise ValueError(
-                "Hard lock violation: single-LoRA invariant violated (at most 1 adapter allowed)."
-            )
+    if out.get("STRATA_MIX_SAMPLER_PRESET", "").strip():
+        out["STRATA_MIX_SAMPLER_PRESET"] = _validate_sampler_preset(out["STRATA_MIX_SAMPLER_PRESET"])
+    if out.get("STRATA_MIX_YARN_TARGET_CTX", "").strip():
+        _validate_yarn_ctx(out["STRATA_MIX_YARN_TARGET_CTX"].strip())
+    if out.get("STRATA_LORA_ADAPTERS", "").strip():
+        _validate_lora_adapters(out["STRATA_LORA_ADAPTERS"])
 
     # 3. Opt-in Track 1-4 feature flags (default OFF: leave env untouched unless enabled).
     for cfg_key, env_key in TRACK14_BOOL_FLAG_MAP.items():
         found, raw_bool = _lookup(cfg_key)
         if not found or raw_bool is None:
             continue
-        enabled = _parse_track14_bool(raw_bool, cfg_key)
-        if enabled:
+        if _parse_track14_bool(raw_bool, cfg_key):
             out[env_key] = "1"
         elif env_key in out:
             out[env_key] = "0"
 
     found, raw_preset = _lookup("sampler_preset")
     if found and raw_preset is not None and str(raw_preset).strip():
-        preset = str(raw_preset).strip().lower()
-        if preset not in TRACK14_SAMPLER_PRESETS:
-            raise ValueError(
-                f"Invalid sampler preset {raw_preset!r}; expected one of {TRACK14_SAMPLER_PRESETS}."
-            )
-        out["STRATA_MIX_SAMPLER_PRESET"] = preset
+        out["STRATA_MIX_SAMPLER_PRESET"] = _validate_sampler_preset(raw_preset)
 
     found, raw_yarn_ctx = _lookup("yarn_target_ctx")
     if found and raw_yarn_ctx is not None:
-        if isinstance(raw_yarn_ctx, bool):
-            raise ValueError("Invalid YaRN target context: boolean is not allowed.")
-        if isinstance(raw_yarn_ctx, float) and not math.isfinite(raw_yarn_ctx):
-            raise ValueError(
-                f"Invalid YaRN target context {raw_yarn_ctx!r}; expected 262144, 524288, or 1048576."
-            )
-        try:
-            yarn_ctx = int(raw_yarn_ctx)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError(
-                f"Invalid YaRN target context {raw_yarn_ctx!r}; expected 262144, 524288, or 1048576."
-            ) from exc
-        if yarn_ctx not in TRACK14_YARN_TARGET_CTXS:
-            raise ValueError(
-                f"Invalid YaRN target context {raw_yarn_ctx!r}; expected 262144, 524288, or 1048576."
-            )
-        out["STRATA_MIX_YARN_TARGET_CTX"] = str(yarn_ctx)
+        out["STRATA_MIX_YARN_TARGET_CTX"] = str(_validate_yarn_ctx(raw_yarn_ctx))
 
     found, raw_adapters = _lookup("lora_adapters")
     if found and raw_adapters is not None:
-        if isinstance(raw_adapters, str):
-            adapters = [a.strip() for a in raw_adapters.split(",") if a.strip()]
-        elif isinstance(raw_adapters, (list, tuple)):
-            adapters = [str(a).strip() for a in raw_adapters if str(a).strip()]
-        else:
-            raise ValueError("lora_adapters must be a comma-separated string or list of names.")
-        if _has_lpfchan_os_software_conflict(adapters):
-            raise ValueError(
-                "Hard lock violation: LoRA stacking of LPFchan + OS-Software is forbidden."
-            )
-        elif len(adapters) > 1:
-            raise ValueError(
-                "Hard lock violation: single-LoRA invariant violated (at most 1 adapter allowed)."
-            )
+        adapters = _validate_lora_adapters(raw_adapters)
         if adapters:
             out["STRATA_LORA_ADAPTERS"] = ",".join(adapters)
 
@@ -303,11 +292,11 @@ def validate_resume_prefix_extension(
     reported_reused: int,
 ) -> int:
     """Enforce strict prefix-extension check for ``RESUME n`` before trusting reused count."""
-    if reported_reused <= 0 or not prev_tokens or not prompt_tokens:
+    if isinstance(reported_reused, bool) or reported_reused <= 0 or not prev_tokens or not prompt_tokens:
         return 0
     if reported_reused > len(prev_tokens) or reported_reused > len(prompt_tokens):
         return 0
-    if list(prompt_tokens[:reported_reused]) != list(prev_tokens[:reported_reused]):
+    if any(a != b for a, b in zip(islice(prompt_tokens, reported_reused), islice(prev_tokens, reported_reused))):
         return 0
     return int(reported_reused)
 

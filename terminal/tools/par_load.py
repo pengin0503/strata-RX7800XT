@@ -23,7 +23,7 @@ Labelling for the paired analysis (tools/par_analyze.py): --arm A|B --pair N --l
 `blocks` list holds one entry per (workload, level) with the headline metrics.  See Desktop 30thOctober results/par/HARNESS.md.
 Prompts are deterministic from --seed and carry a unique nonce, so the prompt cache cannot help unless W6 asks for a shared prefix.
 """
-import argparse, collections, http.client, json, math, os, platform, random, statistics, sys, threading, time, urllib.parse, urllib.request
+import argparse, collections, http.client, json, math, os, platform, random, statistics, sys, tempfile, threading, time, urllib.parse, urllib.request
 
 HARNESS_VERSION = "1.0"
 WORDS = ("time year people way day man thing woman life child world school state family student group country problem hand "
@@ -50,7 +50,8 @@ class Prompter:
 
     def __init__(self, url, key, model, seed, think, calib=None):
         self.url, self.key, self.model, self.seed, self.think = url, key, model, seed, think
-        self.tok_per_word = (calib or {}).get("tok_per_word")
+        tpw = (calib or {}).get("tok_per_word")
+        self.tok_per_word = float(tpw) if (isinstance(tpw, (int, float)) and not isinstance(tpw, bool) and math.isfinite(tpw) and tpw > 0) else None
         self.overhead = (calib or {}).get("overhead", 40)
         self.calib = calib or {}
         self._lock = threading.Lock()
@@ -71,7 +72,7 @@ class Prompter:
             text = "[calibration] " + self.body_text("calib", n) + "\nSay ok."
             u = chat_once(self.url, self.key, self.model, text, 1, self.think)
             pt = (u.get("usage") or {}).get("prompt_tokens")
-            if not pt:
+            if not isinstance(pt, (int, float)) or isinstance(pt, bool) or not math.isfinite(pt) or pt <= 0:
                 self.tok_per_word, self.overhead = 1.3, 40        # server gave no usage: a guess, the ledger says so
                 self.calib = {"tok_per_word": 1.3, "overhead": 40, "guess": True}
                 return
@@ -105,8 +106,14 @@ def hash_int(s):
 # ------------------------------------------------------------------------------------------------------------ request
 def _conn(url):
     u = urllib.parse.urlparse(url)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise ValueError(f"unsupported URL: {url!r}")
     cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
     return cls(u.hostname, u.port or (443 if u.scheme == "https" else 80), timeout=1800), u.path.rstrip("/")
+
+
+def _headers(key):
+    return {"Content-Type": "application/json", **({"Authorization": "Bearer " + key} if key else {})}
 
 
 def _body(model, text, max_tokens, think, stream, extra=None):
@@ -124,9 +131,8 @@ def _body(model, text, max_tokens, think, stream, extra=None):
 
 def chat_once(url, key, model, text, max_tokens, think):
     c, base = _conn(url)
-    h = {"Content-Type": "application/json", **({"Authorization": "Bearer " + key} if key else {})}
     try:
-        c.request("POST", base + "/v1/chat/completions", json.dumps(_body(model, text, max_tokens, think, False)), h)
+        c.request("POST", base + "/v1/chat/completions", json.dumps(_body(model, text, max_tokens, think, False)), _headers(key))
         r = c.getresponse()
         raw = r.read() or b"{}"
         try:
@@ -153,8 +159,7 @@ def stream_request(url, key, model, text, max_tokens, think, sched_t0, extra=Non
     c = None
     try:
         c, base = _conn(url)
-        h = {"Content-Type": "application/json", **({"Authorization": "Bearer " + key} if key else {})}
-        c.request("POST", base + "/v1/chat/completions", json.dumps(_body(model, text, max_tokens, think, True, extra)), h)
+        c.request("POST", base + "/v1/chat/completions", json.dumps(_body(model, text, max_tokens, think, True, extra)), _headers(key))
         r = c.getresponse()
         if r.status != 200:
             rec["err"] = f"http {r.status}: {r.read(300).decode('utf-8', 'replace')}"
@@ -242,29 +247,33 @@ def finish_record(rec, t0):
 
 
 # --------------------------------------------------------------------------------------------------------- aggregates
-def pct(v, p):
-    v = sorted(x for x in v if x is not None and math.isfinite(x))
-    if not v:
+def _pct_sorted(sv, p):
+    if not sv:
         return None
     p = min(1.0, max(0.0, p))
-    k = (len(v) - 1) * p
+    k = (len(sv) - 1) * p
     lo = int(k)
-    hi = min(lo + 1, len(v) - 1)
-    return v[lo] + (v[hi] - v[lo]) * (k - lo)
+    hi = min(lo + 1, len(sv) - 1)
+    return sv[lo] + (sv[hi] - sv[lo]) * (k - lo)
+
+
+def pct(v, p):
+    return _pct_sorted(sorted(x for x in v if x is not None and math.isfinite(x)), p)
 
 
 def aggregate(recs, window_s, slo=None):
     """Level metrics.  window_s = one shared wall window for all requests (first submit to last completion)."""
     ok = [r for r in recs if not r["err"]]
     toks = sum(r["completion_tokens"] or 0 for r in ok)
+    valid_win = isinstance(window_s, (int, float)) and math.isfinite(window_s) and window_s > 0
     agg = {"requests": len(recs), "errors": len(recs) - len(ok), "window_s": window_s, "tokens": toks,
-           "agg_tps": toks / window_s if window_s > 0 else None,
+           "agg_tps": toks / window_s if valid_win else None,
            "prompt_tokens": sum(r["prompt_tokens"] or 0 for r in ok),
            "invalid_token_source": sum(1 for r in recs if r["tokens_source"] != "usage"),
            "length_stops": sum(1 for r in ok if r["finish"] == "length"), "early_stops": sum(1 for r in ok if r["finish"] == "stop")}
     for k in ("ttft", "tpot", "max_gap", "latency", "lag"):
-        v = [r[k] for r in ok]
-        agg[k + "_p50"], agg[k + "_p95"], agg[k + "_max"] = pct(v, .5), pct(v, .95), (max(x for x in v if x is not None) if any(x is not None for x in v) else None)
+        sv = sorted(r[k] for r in ok if r[k] is not None and math.isfinite(r[k]))
+        agg[k + "_p50"], agg[k + "_p95"], agg[k + "_max"] = _pct_sorted(sv, .5), _pct_sorted(sv, .95), (sv[-1] if sv else None)
     per = [(r["completion_tokens"] - 1) / (r["t_end"] - r["t_first"]) for r in ok
            if r["t_first"] is not None and (r["completion_tokens"] or 0) > 1 and r["t_end"] > r["t_first"]]
     agg["per_req_tps_p50"] = pct(per, .5)
@@ -273,7 +282,7 @@ def aggregate(recs, window_s, slo=None):
                 and (slo.get("gap") is None or r["max_gap"] <= slo["gap"])]
         agg["slo"] = slo
         agg["slo_pass"] = len(good)
-        agg["goodput_tps"] = sum(r["completion_tokens"] or 0 for r in good) / window_s if window_s > 0 else None
+        agg["goodput_tps"] = sum(r["completion_tokens"] or 0 for r in good) / window_s if valid_win else None
     return agg
 
 
@@ -399,6 +408,8 @@ def run_w6(ctx, levels):
     blocks, allreq = [], []
     for c in levels:
         for share in [float(x) for x in a.share.split(",")]:
+            if not math.isfinite(share) or share < 0.0 or share > 1.0:
+                raise SystemExit(f"--share values must be in [0, 1], got {share!r}")
             tag = f"{a.nonce}-w6-c{c}-s{share}"
             prefix = f"{tag}"
             if a.prime and share > 0:                           # prefix-warm: one priming request, not measured
@@ -425,6 +436,8 @@ def run_open(ctx, wl, rates):
     duration + drain_s are failures (kept in the ledger as unfinished)."""
     a = ctx.a
     blocks, allreq = [], []
+    if not math.isfinite(a.duration) or a.duration <= 0:
+        raise SystemExit(f"--duration must be a positive finite number, got {a.duration!r}")
     for rate in rates:
         if not math.isfinite(rate) or rate <= 0:
             raise SystemExit(f"--open-rates must be positive finite numbers, got {rate!r}")
@@ -480,6 +493,8 @@ def run_open(ctx, wl, rates):
 # ------------------------------------------------------------------------------------------------------------- main
 def get_json(url):
     try:
+        if urllib.parse.urlparse(url).scheme not in ("http", "https"):
+            raise ValueError(f"unsupported URL: {url!r}")
         with urllib.request.urlopen(url, timeout=10) as r:
             return json.loads(r.read())
     except Exception as e:  # noqa: BLE001
@@ -526,6 +541,8 @@ def main(argv=None):
     a.prompt_tokens = a.prompt_tokens or d[0]
     a.max_tokens = a.max_tokens or d[1]
     levels = [1] if a.workload == "w1" else [int(x) for x in a.conc.split(",")]
+    if any(c <= 0 for c in levels):
+        raise SystemExit(f"--conc levels must be positive integers, got {levels!r}")
     calib = None
     if a.calib and os.path.exists(a.calib):
         with open(a.calib, encoding="utf-8") as fh:
@@ -555,13 +572,23 @@ def main(argv=None):
               "invalid_reason": None if invalid == 0 else f"{invalid} requests without server usage: token counts are SSE chunks",
               "status_before": status0, "status_after": status1, "settings": settings, "blocks": blocks, "requests": reqs}
     out_path = os.path.abspath(a.out)
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
-    tmp_path = f"{out_path}.{os.getpid()}.tmp"
+    parent = os.path.dirname(out_path)
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=f".{os.path.basename(out_path)}.", suffix=".tmp", dir=parent)
+    fd_owned = True
     try:
-        with open(tmp_path, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd_owned = False
             json.dump(ledger, fh, indent=1)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp_path, out_path)
     except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp_path)
         except OSError:

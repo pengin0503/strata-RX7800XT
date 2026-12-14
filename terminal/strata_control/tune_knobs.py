@@ -180,15 +180,6 @@ NEVER: tuple[dict[str, Any], ...] = (
     {"flag": "--mtp", "test": "mtp_extreme", "families": ("qwen36",), "reason": "that draft window was 10% to 28% slower"},
 )
 
-#: Which flags change answers by themselves, for the notice on a preset (3.4).
-ANSWER_OF_FLAG: dict[str, str] = {
-    "--expert-cache": "placement", "--vram-reserve-mib": "placement", "--adapt-every": "placement",
-    "--adapt-swaps": "placement", "--adapt-decay": "placement", "--adapt-min-gain": "placement",
-    "--pcie-frac": "placement", "--spec": "placement", "--mtp": "placement", "--lookup-chain": "placement",
-    "--kv": "quality", "--adapt-async": "nonrepeatable",
-}
-
-
 # --------------------------------------------------------------------------- the context rules run in
 
 @dataclass
@@ -220,25 +211,41 @@ def _arch_tokens(arch: str | None) -> list[str]:
     return [tok.strip().split(":")[0].lower() for tok in str(arch).split(",") if tok.strip()]
 
 
+_APU_ARCHES = frozenset({"gfx1151", "gfx1150", "gfx1103"})
+
+
 def condition_holds(name: str, ctx: Context) -> bool:
-    f = ctx.facts
-    arches = _arch_tokens(ctx.arch)
-    return {
-        "resident_ram": bool(f.get("resident_ram")) or "--resident-experts" in ctx.base_args,
-        "one_gpu": ctx.gpu_count <= 1,
-        "two_gpus": ctx.gpu_count == 2,
-        "hybrid_cpu": ctx.hybrid_cpu,
-        "hybrid_experts": bool(f.get("hybrid_experts")),
-        "vram_ge_24g": ctx.vram_mib >= 24000,
-        "discrete_gpu": not arches or any(a not in ("gfx1151", "gfx1150", "gfx1103") for a in arches),   # an APU's pool is shared with the expert cache
-        "vram_le_8g": 0 < ctx.vram_mib <= 8400,
-        "gfx12": any(a.startswith("gfx12") for a in arches),
-        "windows_amd_kv_stream": ctx.backend == "hip" and sys.platform == "win32" and "--kv-resident" in ctx.base_args,
-        "pcie_bound": 0 < ctx.vram_mib < 24000,
-        "ram_bound": bool(ctx.ram_gib and ctx.model_gib and ctx.ram_gib - ctx.model_gib < 30),
-        "ctx_ge_128k": ctx.context_tokens >= 98304,
-        "long_prompts": ctx.context_tokens >= 65536 or ctx.use == "coding",
-    }.get(name, False)
+    if name == "resident_ram":
+        return bool(ctx.facts.get("resident_ram")) or "--resident-experts" in ctx.base_args
+    if name == "one_gpu":
+        return ctx.gpu_count <= 1
+    if name == "two_gpus":
+        return ctx.gpu_count == 2
+    if name == "hybrid_cpu":
+        return ctx.hybrid_cpu
+    if name == "hybrid_experts":
+        return bool(ctx.facts.get("hybrid_experts"))
+    if name == "vram_ge_24g":
+        return ctx.vram_mib >= 24000
+    if name == "discrete_gpu":
+        arches = _arch_tokens(ctx.arch)
+        return not arches or any(a not in _APU_ARCHES for a in arches)   # an APU's pool is shared with the expert cache
+    if name == "vram_le_8g":
+        return 0 < ctx.vram_mib <= 8400
+    if name == "gfx12":
+        return any(a.startswith("gfx12") for a in _arch_tokens(ctx.arch))
+    if name == "windows_amd_kv_stream":
+        return ctx.backend == "hip" and sys.platform == "win32" and "--kv-resident" in ctx.base_args
+    if name == "pcie_bound":
+        return 0 < ctx.vram_mib < 24000
+    if name == "ram_bound":
+        model_gib = _as_number(ctx.model_gib)
+        return bool(ctx.ram_gib and model_gib and ctx.ram_gib - model_gib < 30)
+    if name == "ctx_ge_128k":
+        return ctx.context_tokens >= 98304
+    if name == "long_prompts":
+        return ctx.context_tokens >= 65536 or ctx.use == "coding"
+    return False
 
 
 def machine_classes(ctx: Context) -> list[str]:
@@ -290,7 +297,8 @@ def check_setting_parts(args: dict[str, Any], env: dict[str, str | None], ctx: C
     tuner itself never tries one."""
     problems: list[str] = []
     ctx_tokens = ctx.context_tokens
-    default_workers = ctx.facts.get("workers")
+    default_workers = _as_number(ctx.facts.get("workers"))
+    base_flags: set[str] | None = None
     for rule in NEVER:
         fams = rule.get("families")
         if fams and ctx.family not in fams:
@@ -314,7 +322,7 @@ def check_setting_parts(args: dict[str, Any], env: dict[str, str | None], ctx: C
             hit = True
         elif test == "above_engine_default":
             n = _as_number(value)
-            hit = n is not None and default_workers is not None and n > float(default_workers)
+            hit = n is not None and default_workers is not None and n > default_workers
         elif test == "at_least":
             n = _as_number(value)
             hit = n is not None and n >= rule["limit"]
@@ -327,12 +335,16 @@ def check_setting_parts(args: dict[str, Any], env: dict[str, str | None], ctx: C
             # the config's own value is always fine; at a long context 49152 and 65536 were measured; anything else below the context is not
             hit = n is not None and n < ctx_tokens and n != own and not (ctx_tokens >= 98304 and n in (49152, 65536))
         elif test == "fixed_below_auto":
-            hit = _prefill_below_auto(value) and ctx.family == "flash-next"
-            if ctx.family == "qwen36":
+            if ctx.family == "flash-next":
+                hit = _prefill_below_auto(value)
+            elif ctx.family == "qwen36":
                 n = _as_number(value)
                 hit = n is not None and n <= 512
         elif test == "without_prefill":
-            hit = "--prefill" not in args and "--prefill" not in _flags_of(ctx.base_args)
+            if "--prefill" not in args:
+                if base_flags is None:
+                    base_flags = _flags_of(ctx.base_args)
+                hit = "--prefill" not in base_flags
         elif test == "zero_or_small":
             n = _as_number(value)
             auto_slots = _as_number(ctx.facts.get("auto_slots")) or 1.0
@@ -347,15 +359,18 @@ def check_setting_parts(args: dict[str, Any], env: dict[str, str | None], ctx: C
         bound = BOUNDS.get(flag)
         if not bound or value is None or value is True:
             continue
-        if bound.get("numeric_only") and _as_number(value) is None:
-            continue
-        if "choices" in bound and value not in bound["choices"] and str(value) not in [str(c) for c in bound["choices"]]:
-            bound_problems.append(f"{flag} {value}: outside the safe values {list(bound['choices'])}")
         n = _as_number(value)
-        if n is not None and "min" in bound and n < bound["min"]:
-            bound_problems.append(f"{flag} {value}: below the safe minimum {bound['min']}")
-        if n is not None and "max" in bound and n > bound["max"]:
-            bound_problems.append(f"{flag} {value}: above the safe maximum {bound['max']}")
+        if bound.get("numeric_only") and n is None:
+            continue
+        if "choices" in bound:
+            choices = bound["choices"]
+            if isinstance(value, bool) or (value not in choices and str(value) not in {str(c) for c in choices}):
+                bound_problems.append(f"{flag} {value}: outside the safe values {list(choices)}")
+        if n is not None:
+            if "min" in bound and n < bound["min"]:
+                bound_problems.append(f"{flag} {value}: below the safe minimum {bound['min']}")
+            if "max" in bound and n > bound["max"]:
+                bound_problems.append(f"{flag} {value}: above the safe maximum {bound['max']}")
     return problems, bound_problems
 
 
@@ -366,22 +381,6 @@ def keep_warnings(bound_problems: Sequence[str]) -> list[str]:
 
 def _flags_of(argv: Sequence[str]) -> set[str]:
     return {a.split("=", 1)[0] for a in argv if isinstance(a, str) and a.startswith("--")}
-
-
-def answer_class(args: dict[str, Any], env: dict[str, str | None] | None = None,
-                 base_args: dict[str, Any] | None = None) -> tuple[str, list[str]]:
-    """The worst answer class among the settings that differ from the base, and which flags cause it."""
-    worst, fields = "exact", []
-    base_args = base_args or {}
-    for flag, value in args.items():
-        if base_args.get(flag) == value:
-            continue
-        cls = ANSWER_OF_FLAG.get(flag)
-        if cls:
-            fields.append(flag)
-            if ANSWER_ORDER.index(cls) > ANSWER_ORDER.index(worst):
-                worst = cls
-    return worst, fields
 
 
 def allowed(answer: str, ctx: Context) -> bool:

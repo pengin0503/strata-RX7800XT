@@ -194,9 +194,7 @@ def set_role(roles: dict[int, str], cards: list[dict], idx: int, role: str) -> t
                 out[nxt[0]] = "main"
                 note = f"promoted:{nxt[0]}"
     on = _on(out)
-    if len(on) == 1:
-        out[on[0]] = "main"
-    elif on and not any(out[i] == "main" for i in on):
+    if on and (len(on) == 1 or not any(out[i] == "main" for i in on)):
         out[on[0]] = "main"
     return out, note
 
@@ -310,11 +308,6 @@ def from_legacy(gpu: Any, cards: list[dict], gpu_order: str | None = None, speed
     return roles
 
 
-def is_recommended(roles: dict[int, str], cards: list[dict], vendor: str | None = None) -> bool:
-    rec = recommend(cards, vendor)["roles"]
-    return {i: r for i, r in roles.items() if i in rec} == rec
-
-
 # ---- warnings: only what a person could not know -------------------------------------------------------------------------------------------
 
 def warnings(roles: dict[int, str], cards: list[dict], *, spill_gb: float = 0.0, engine_runs_cpu_only: bool = False) -> list[dict]:
@@ -331,13 +324,15 @@ def warnings(roles: dict[int, str], cards: list[dict], *, spill_gb: float = 0.0,
             continue
         if not _can_run(c):
             out.append({"code": "cannot_run", "card": i, "text": f"{short_name(c)} cannot run Strata.", "fix": {"card": i, "role": "off"}})
-        elif role == "main" and _shares(c) and any(not _shares(x) and _can_run(x) for x in cs.values()):
-            real = sorted([x for x in cs.values() if not _shares(x) and _can_run(x)], key=lambda x: (-_speed(x), -_mem(x), _idx(x)))[0]
-            out.append({"code": "igpu_main", "card": i, "text": f"{short_name(c)} is built-in graphics; it is slow as Main.",
-                        "fix": {"card": _idx(real), "role": "main"}})
+        elif role == "main" and _shares(c):
+            reals = [x for x in cs.values() if not _shares(x) and _can_run(x)]
+            if reals:
+                real = min(reals, key=lambda x: (-_speed(x), -_mem(x), _idx(x)))
+                out.append({"code": "igpu_main", "card": i, "text": f"{short_name(c)} is built-in graphics; it is slow as Main.",
+                            "fix": {"card": _idx(real), "role": "main"}})
     if not _on(roles):
         out.append({"code": "cpu_only", "card": None, "text": CPU_ONLY_LINE if engine_runs_cpu_only else NO_CARD_LINE, "fix": None})
-    elif spill_gb >= 1.0:
+    elif isinstance(spill_gb, (int, float)) and not isinstance(spill_gb, bool) and math.isfinite(spill_gb) and spill_gb >= 1.0:
         out.append({"code": "low_memory", "card": None, "text": f"Not enough memory for this setup: about {spill_gb:.0f} GB is read from the drive.", "fix": None})
     return out
 
@@ -375,7 +370,7 @@ def note_text(code: str | None, cards: list[dict]) -> str:
 def sentence(cards: list[dict], vendor: str | None = None) -> str:
     """One plain line for the recommendation: who is Main and why, who helps, who starts Off."""
     cs = rows(cards, vendor)
-    rec = recommend(cards, vendor)
+    rec = recommend(cs, vendor)
     byi = {_idx(c): c for c in cs}
     if rec["main"] is None:
         return "No graphics card that Strata can use was found."
@@ -420,9 +415,10 @@ def parse_saved(value: Any) -> dict[int, str] | None:
             i = int(str(k).strip())
         except ValueError:
             return None
-        if str(v).lower() not in ROLES:
+        role = str(v).lower()
+        if role not in ROLES:
             return None
-        out[i] = str(v).lower()
+        out[i] = role
     if sum(1 for r in out.values() if r == "main") > 1:
         return None
     return out
@@ -559,6 +555,8 @@ def nvidia_speeds(timeout: float = 20.0) -> dict[int, float]:
     import os
     import subprocess
     import sys
+    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
+        timeout = 20.0
     code = ("import ctypes,sys,os\n"
             "os.environ['CUDA_DEVICE_ORDER']='PCI_BUS_ID'\n"
             "lib=ctypes.CDLL('nvcuda.dll' if os.name=='nt' else 'libcuda.so.1')\n"
@@ -625,15 +623,10 @@ def amd_speeds(root: str = "/sys/class/kfd/kfd/topology/nodes") -> dict[int, flo
 
 def add_speeds(gpus: list[dict]) -> None:
     """Puts "speed" on NVIDIA (CUDA) and AMD (Linux ROCm KFD) cards of a hardware report (in place); a card it cannot measure keeps none."""
-    nv = [g for g in gpus if _canon_vendor(g.get("vendor")) == "nvidia"]
-    if nv:
-        sp = nvidia_speeds()
-        for g in nv:
-            if g.get("index") is not None and _idx(g) in sp:
-                g["speed"] = sp[_idx(g)]
-    amd = [g for g in gpus if _canon_vendor(g.get("vendor")) == "amd"]
-    if amd:
-        sp = amd_speeds()
-        for g in amd:
-            if g.get("index") is not None and _idx(g) in sp:
-                g["speed"] = sp[_idx(g)]
+    for vendor_key, probe in (("nvidia", nvidia_speeds), ("amd", amd_speeds)):
+        subset = [g for g in gpus if _canon_vendor(g.get("vendor")) == vendor_key]
+        if subset:
+            sp = probe()
+            for g in subset:
+                if g.get("index") is not None and _idx(g) in sp:
+                    g["speed"] = sp[_idx(g)]

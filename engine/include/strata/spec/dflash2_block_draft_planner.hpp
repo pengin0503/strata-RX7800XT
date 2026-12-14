@@ -19,8 +19,10 @@
 #include "strata/common/rx7800xt_env_guard.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -30,7 +32,10 @@ namespace strata::spec {
 // Hardware & drafter footprint constants for stock RX 7800 XT (gfx1101)
 inline constexpr double kRx7800XtTotalVramMiB = 16384.0;
 inline constexpr double kRx7800XtSafeHipCapMiB = static_cast<double>(strata::common::kWin11WddmVramCapMiB);
+#ifndef STRATA_SPEC_K_RX7800XT_MALL_MIB_DEFINED
+#define STRATA_SPEC_K_RX7800XT_MALL_MIB_DEFINED
 inline constexpr double kRx7800XtMallMiB = static_cast<double>(strata::common::Gfx1101HardwareSpec::kMallBytes / (1024ULL * 1024ULL));
+#endif
 inline constexpr double kRx7800XtBandwidthGBs = strata::common::Gfx1101HardwareSpec::kGddr6PeakBandwidthGBs;
 
 inline constexpr double kDFlash2DrafterQ4KMiB = 680.0;
@@ -334,6 +339,16 @@ public:
         cfg_.n_max = std::max(0, cfg_.n_max);
         cfg_.ema_up = std::clamp(std::isfinite(cfg_.ema_up) ? cfg_.ema_up : 0.12, 0.01, 1.0);
         cfg_.ema_down = std::clamp(std::isfinite(cfg_.ema_down) ? cfg_.ema_down : 0.30, 0.01, 1.0);
+        cfg_.min_speedup_gain = std::isfinite(cfg_.min_speedup_gain) ? cfg_.min_speedup_gain : 1.04;
+        cfg_.draft_pass_ratio = (std::isfinite(cfg_.draft_pass_ratio) && cfg_.draft_pass_ratio >= 0.0)
+                                    ? cfg_.draft_pass_ratio
+                                    : 0.16;
+        cfg_.verify_base_overhead = (std::isfinite(cfg_.verify_base_overhead) && cfg_.verify_base_overhead >= 1.0)
+                                        ? cfg_.verify_base_overhead
+                                        : 1.03;
+        cfg_.verify_per_tok_slope = (std::isfinite(cfg_.verify_per_tok_slope) && cfg_.verify_per_tok_slope >= 0.0)
+                                        ? cfg_.verify_per_tok_slope
+                                        : 0.015;
         cfg_.widen_cooldown_steps = std::max(0, cfg_.widen_cooldown_steps);
         if (enabled_) {
             current_depth_ = select_optimal_depth(ewma_alpha_);
@@ -358,7 +373,8 @@ public:
         if (eff_proposed <= 0) {
             // Vanilla step (k == 0): slowly probe back toward k=1 after cooldown so we don't lock out forever
             ++vanilla_probe_steps_;
-            if (vanilla_probe_steps_ >= std::max(4, cfg_.widen_cooldown_steps * 2)) {
+            const int64_t probe_thresh = std::max<int64_t>(4, static_cast<int64_t>(cfg_.widen_cooldown_steps) * 2);
+            if (static_cast<int64_t>(vanilla_probe_steps_) >= probe_thresh) {
                 vanilla_probe_steps_ = 0;
                 ewma_alpha_ = std::min(0.55, ewma_alpha_ + 0.10);
                 current_depth_ = std::min(1, cfg_.n_max);
@@ -390,7 +406,7 @@ public:
 
     double expected_tokens_for_depth(int k, double alpha) const noexcept {
         const int ke = std::clamp(k, 0, cfg_.n_max);
-        const double a = std::clamp(alpha, 0.0, 1.0);
+        const double a = std::clamp(std::isfinite(alpha) ? alpha : 0.0, 0.0, 1.0);
         double e = 1.0;
         double run = 1.0;
         for (int i = 0; i < ke; ++i) {
@@ -458,7 +474,10 @@ inline MtpCumWindowPlan plan_mtp_cum_window(int max_t,
     if (max_t < 1 || max_drafts <= 0 || pos < 0 || accepted_row < 0 || max_cells <= 0) {
         return out;
     }
-    const int64_t room = max_cells - (pos + static_cast<int64_t>(accepted_row));
+    if (pos >= max_cells) {
+        return out;
+    }
+    const int64_t room = (max_cells - pos) - static_cast<int64_t>(accepted_row);
     const int64_t lim = std::min<int64_t>(
         static_cast<int64_t>(std::min(max_t - 1, max_drafts)),
         room);
@@ -466,7 +485,8 @@ inline MtpCumWindowPlan plan_mtp_cum_window(int max_t,
     if (out.max_steps == 0 || draft_tokens.empty()) {
         return out;
     }
-    const int avail = std::min<int>(out.max_steps, static_cast<int>(draft_tokens.size()));
+    const int avail = static_cast<int>(std::min<std::size_t>(
+        static_cast<std::size_t>(out.max_steps), draft_tokens.size()));
     for (int i = 0; i < avail; ++i) {
         out.emitted_drafts = i + 1;
         if (eos_token >= 0 && draft_tokens[static_cast<std::size_t>(i)] == eos_token) {
@@ -499,6 +519,67 @@ struct RejectionSamplingResult {
 //   p_out(x) = q(x) * min(1, p(x)/q(x)) + (1 - alpha) * max(0, p(x) - q(x)) / Z
 // where alpha = sum_y min(p(y), q(y)) and Z = sum_y max(0, p(y) - q(y)) = 1 - alpha.
 // Analytically p_out(x) == p(x) identically => Delta-KLD == 0.0.
+namespace detail {
+
+inline double finite_pos_or_zero(double x) noexcept {
+    return (std::isfinite(x) && x > 0.0) ? x : 0.0;
+}
+
+inline void verify_exact_rejection_marginal_span(const double* p,
+                                                 const double* q,
+                                                 std::size_t vocab,
+                                                 double& out_delta_kld,
+                                                 double& out_max_abs_diff) noexcept {
+    out_delta_kld = 0.0;
+    out_max_abs_diff = 0.0;
+    if (p == nullptr || q == nullptr || vocab == 0) {
+        return;
+    }
+    double p_sum = 0.0;
+    double q_sum = 0.0;
+    for (std::size_t i = 0; i < vocab; ++i) {
+        p_sum += finite_pos_or_zero(p[i]);
+        q_sum += finite_pos_or_zero(q[i]);
+    }
+    if (p_sum <= 0.0 || q_sum <= 0.0 || !std::isfinite(p_sum) || !std::isfinite(q_sum)) {
+        return;
+    }
+    const double inv_p = 1.0 / p_sum;
+    const double inv_q = 1.0 / q_sum;
+
+    double alpha = 0.0;
+    double z_residual = 0.0;
+    for (std::size_t i = 0; i < vocab; ++i) {
+        const double pi = finite_pos_or_zero(p[i]) * inv_p;
+        const double qi = finite_pos_or_zero(q[i]) * inv_q;
+        alpha += std::min(pi, qi);
+        z_residual += std::max(0.0, pi - qi);
+    }
+
+    const double inv_z = (z_residual > 0.0) ? ((1.0 - alpha) / z_residual) : 0.0;
+    double kld = 0.0;
+    double max_diff = 0.0;
+    for (std::size_t i = 0; i < vocab; ++i) {
+        const double pi = finite_pos_or_zero(p[i]) * inv_p;
+        const double qi = finite_pos_or_zero(q[i]) * inv_q;
+        const double accept_prob = (qi > 0.0) ? std::min(1.0, pi / qi) : 0.0;
+        const double p_accept = qi * accept_prob;
+        const double p_resample = std::max(0.0, pi - qi) * inv_z;
+        const double p_out = p_accept + p_resample;
+
+        max_diff = std::max(max_diff, std::abs(p_out - pi));
+        if (pi > 0.0 && p_out > 0.0) {
+            kld += pi * std::log(pi / p_out);
+        }
+    }
+
+    // Clamp tiny floating-point rounding below 1e-14 to exact 0.0
+    out_delta_kld = (std::abs(kld) < 1e-14) ? 0.0 : std::max(0.0, kld);
+    out_max_abs_diff = max_diff;
+}
+
+}  // namespace detail
+
 inline void verify_exact_rejection_marginal(const std::vector<double>& p,
                                             const std::vector<double>& q,
                                             double& out_delta_kld,
@@ -508,52 +589,8 @@ inline void verify_exact_rejection_marginal(const std::vector<double>& p,
     if (p.empty() || p.size() != q.size()) {
         return;
     }
-    const std::size_t vocab = p.size();
-    std::vector<double> pn(vocab, 0.0);
-    std::vector<double> qn(vocab, 0.0);
-    double p_sum = 0.0;
-    double q_sum = 0.0;
-    for (std::size_t i = 0; i < vocab; ++i) {
-        pn[i] = (std::isfinite(p[i]) && p[i] > 0.0) ? p[i] : 0.0;
-        qn[i] = (std::isfinite(q[i]) && q[i] > 0.0) ? q[i] : 0.0;
-        p_sum += pn[i];
-        q_sum += qn[i];
-    }
-    if (p_sum <= 0.0 || q_sum <= 0.0) {
-        return;
-    }
-    for (std::size_t i = 0; i < vocab; ++i) {
-        pn[i] /= p_sum;
-        qn[i] /= q_sum;
-    }
-
-    double alpha = 0.0;
-    double z_residual = 0.0;
-    std::vector<double> residual(vocab, 0.0);
-
-    for (std::size_t i = 0; i < vocab; ++i) {
-        alpha += std::min(pn[i], qn[i]);
-        residual[i] = std::max(0.0, pn[i] - qn[i]);
-        z_residual += residual[i];
-    }
-
-    double kld = 0.0;
-    double max_diff = 0.0;
-    for (std::size_t i = 0; i < vocab; ++i) {
-        const double accept_prob = (qn[i] > 0.0) ? std::min(1.0, pn[i] / qn[i]) : 0.0;
-        const double p_accept = qn[i] * accept_prob;
-        const double p_resample = (z_residual > 0.0) ? (1.0 - alpha) * (residual[i] / z_residual) : 0.0;
-        const double p_out = p_accept + p_resample;
-
-        max_diff = std::max(max_diff, std::abs(p_out - pn[i]));
-        if (pn[i] > 0.0 && p_out > 0.0) {
-            kld += pn[i] * std::log(pn[i] / p_out);
-        }
-    }
-
-    // Clamp tiny floating-point rounding below 1e-14 to exact 0.0
-    out_delta_kld = (std::abs(kld) < 1e-14) ? 0.0 : std::max(0.0, kld);
-    out_max_abs_diff = max_diff;
+    detail::verify_exact_rejection_marginal_span(
+        p.data(), q.data(), p.size(), out_delta_kld, out_max_abs_diff);
 }
 
 inline RejectionSamplingResult run_exact_rejection_sampling_sim(
@@ -569,7 +606,7 @@ inline RejectionSamplingResult run_exact_rejection_sampling_sim(
 
     // Construct a realistic peaked target distribution p over vocab size V=16
     constexpr std::size_t kVocab = 16;
-    std::vector<double> p(kVocab, 0.0);
+    std::array<double, kVocab> p{};
     double p_sum = 0.0;
     for (std::size_t i = 0; i < kVocab; ++i) {
         p[i] = std::exp(-0.45 * static_cast<double>(i));
@@ -581,15 +618,11 @@ inline RejectionSamplingResult run_exact_rejection_sampling_sim(
 
     // Construct draft distribution q with controlled overlap (1 - TV(p, q) ~= target_draft_overlap)
     // Mixing p with a shifted distribution keeps exact support and realistic acceptance probability.
-    std::vector<double> shifted(kVocab, 0.0);
-    for (std::size_t i = 0; i < kVocab; ++i) {
-        shifted[i] = p[(i + 5) % kVocab];
-    }
     const double mix = std::clamp(std::isfinite(target_draft_overlap) ? target_draft_overlap : 0.80, 0.1, 0.99);
-    std::vector<double> q(kVocab, 0.0);
+    std::array<double, kVocab> q{};
     double q_sum = 0.0;
     for (std::size_t i = 0; i < kVocab; ++i) {
-        q[i] = mix * p[i] + (1.0 - mix) * shifted[i];
+        q[i] = mix * p[i] + (1.0 - mix) * p[(i + 5) % kVocab];
         q_sum += q[i];
     }
     for (double& x : q) {
@@ -597,7 +630,8 @@ inline RejectionSamplingResult run_exact_rejection_sampling_sim(
     }
 
     // 1. Exact analytical proof: p_out == p => Delta-KLD == 0.0
-    verify_exact_rejection_marginal(p, q, res.exact_analytical_delta_kld, res.max_marginal_abs_diff);
+    detail::verify_exact_rejection_marginal_span(
+        p.data(), q.data(), kVocab, res.exact_analytical_delta_kld, res.max_marginal_abs_diff);
 
     if (num_steps == 0) {
         res.mean_accepted_tokens_per_step = 1.0;
@@ -606,7 +640,7 @@ inline RejectionSamplingResult run_exact_rejection_sampling_sim(
     }
 
     // Precompute residual distribution norm(max(0, p - q))
-    std::vector<double> residual(kVocab, 0.0);
+    std::array<double, kVocab> residual{};
     double z_res = 0.0;
     for (std::size_t i = 0; i < kVocab; ++i) {
         residual[i] = std::max(0.0, p[i] - q[i]);
@@ -627,7 +661,7 @@ inline RejectionSamplingResult run_exact_rejection_sampling_sim(
     std::discrete_distribution<std::size_t> dist_q(q.begin(), q.end());
     std::discrete_distribution<std::size_t> dist_res(residual.begin(), residual.end());
 
-    std::vector<uint64_t> emp_counts(kVocab, 0);
+    std::array<uint64_t, kVocab> emp_counts{};
     uint64_t total_draft_proposed = 0;
     uint64_t total_draft_accepted = 0;
     uint64_t total_emitted = 0;

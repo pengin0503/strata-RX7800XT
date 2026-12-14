@@ -11,6 +11,26 @@
 namespace {
 
 constexpr int GDN_PF_TT = 32;
+static_assert(HS == 128 && GDN_Q == 4 && GDN_QC == 32, "gdn_prompt power-of-2 indexing");
+
+__device__ __forceinline__ float gdn_block_sqsum(float v, int tid) {
+    __shared__ float red[HS / 32];
+    const float ss = wsum(v * v);
+    if ((tid & 31) == 0) red[tid >> 5] = ss;
+    __syncthreads();
+    float sq = 0.f;
+#pragma unroll
+    for (int w = 0; w < HS / 32; ++w) sq += red[w];
+    return sq;
+}
+
+__device__ __forceinline__ float gdn_gate_norm(float v, float inv_rms, float nw_c, float z) {
+#if FNX_27B   // the 27B gates with silu(z), Flash-Next with sigmoid(z)
+    return v * inv_rms * nw_c * z / (1.0f + __expf(-z));
+#else
+    return v * inv_rms * nw_c / (1.0f + __expf(-z));
+#endif
+}
 
 __global__ void __launch_bounds__(HS) k_gdn_pf_conv(const float* __restrict__ qkvz, const float* __restrict__ hist,
                                                     const float* __restrict__ convw, const int* __restrict__ ctl,
@@ -28,14 +48,7 @@ __global__ void __launch_bounds__(HS) k_gdn_pf_conv(const float* __restrict__ qk
     const float x = w0 * win[0] + w1 * win[1] + w2 * win[2] + w3 * win[3];
     float y = x / (1.0f + __expf(-x));
     if (h < 2 * nk) {   // q or k: the L2 norm over the head's HS channels, summed as k_gdn_core sums it
-        __shared__ float red[HS / 32];
-        const float ss = wsum(y * y);
-        if ((i & 31) == 0) red[i >> 5] = ss;
-        __syncthreads();
-        float sq = 0.f;
-#pragma unroll
-        for (int w = 0; w < HS / 32; ++w) sq += red[w];
-        y = y * rsqrtf(sq + 1e-6f);
+        y = y * rsqrtf(gdn_block_sqsum(y, i) + 1e-6f);
     }
     xc[(size_t) t * ch + c] = y;
 }
@@ -61,20 +74,25 @@ __global__ void k_gdn_pf_hist(const float* __restrict__ qkvz, float* __restrict_
 // threads per column: each walks HS / GDN_PF_PARTS rows of the column's state (more threads, a shorter chain per row
 // than k_gdn_core's four)
 constexpr int GDN_PF_PARTS = 8, GDN_PF_RP = HS / GDN_PF_PARTS, GDN_PF_THREADS = GDN_QC * GDN_PF_PARTS;
-static_assert(GDN_PF_RP % 4 == 0, "rows per part in fours");
+static_assert(GDN_PF_PARTS == 8 && GDN_PF_RP == 16 && GDN_PF_RP % 4 == 0, "rows per part in fours");
+__device__ __forceinline__ float gdn_subwarp_sum(float v) {
+#pragma unroll
+    for (int o = 1; o < GDN_PF_PARTS; o <<= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
 
 __global__ void __launch_bounds__(GDN_PF_THREADS) k_gdn_pf_rec(const float* __restrict__ xc, const float* __restrict__ ab,
                                                               const float* __restrict__ dt, const float* __restrict__ a,
                                                               float* __restrict__ S, float* __restrict__ y32, float* __restrict__ sq,
                                                               int nk, int nv, const int* __restrict__ vmap, int C) {
-    const int lv = blockIdx.x / GDN_Q, qq = blockIdx.x % GDN_Q, kh = vmap[lv] & 255, tid = threadIdx.x;
+    const int lv = blockIdx.x >> 2, qq = blockIdx.x & 3, kh = vmap[lv] & 255, tid = threadIdx.x;
     const int ch = (2 * nk + nv) * HS;
     __shared__ float xs[2][GDN_PF_TT][GDN_PF_RP][GDN_PF_PARTS];   // q, k: element i at [i % RP][i / RP]
     __shared__ float vs[GDN_PF_TT][GDN_QC];
     __shared__ float os[GDN_PF_TT][GDN_QC];
     __shared__ float gates[GDN_PF_TT][2];
     __shared__ float red[GDN_PF_THREADS / 32][GDN_PF_TT];
-    const int warp = tid >> 5, lane = tid & 31, cl = tid / GDN_PF_PARTS, part = tid % GDN_PF_PARTS, col = qq * GDN_QC + cl;
+    const int warp = tid >> 5, lane = tid & 31, cl = tid >> 3, part = tid & 7, col = (qq << 5) + cl;
     float* st = S + (size_t) lv * HS * HS + (size_t) part * GDN_PF_RP * HS + col;
     float s[GDN_PF_RP];
 #pragma unroll
@@ -84,14 +102,14 @@ __global__ void __launch_bounds__(GDN_PF_THREADS) k_gdn_pf_rec(const float* __re
         const int n = min(GDN_PF_TT, C - t0);
         __syncthreads();
         for (int e = tid; e < n * HS; e += GDN_PF_THREADS) {
-            const int tt = e / HS, i = e % HS;
+            const int tt = e >> 7, i = e & 127;
             const float* row = xc + (size_t) (t0 + tt) * ch;
-            xs[0][tt][i % GDN_PF_RP][i / GDN_PF_RP] = row[kh * HS + i];
-            xs[1][tt][i % GDN_PF_RP][i / GDN_PF_RP] = row[nk * HS + kh * HS + i];
+            xs[0][tt][i & 15][i >> 4] = row[kh * HS + i];
+            xs[1][tt][i & 15][i >> 4] = row[nk * HS + kh * HS + i];
         }
         for (int e = tid; e < n * GDN_QC; e += GDN_PF_THREADS) {
-            const int tt = e / GDN_QC, j = e % GDN_QC;
-            vs[tt][j] = xc[(size_t) (t0 + tt) * ch + 2 * nk * HS + lv * HS + qq * GDN_QC + j];
+            const int tt = e >> 5, j = e & 31;
+            vs[tt][j] = xc[(size_t) (t0 + tt) * ch + 2 * nk * HS + lv * HS + (qq << 5) + j];
         }
         if (tid < n) {
             const float* abt = ab + (size_t) (t0 + tid) * 2 * nv;
@@ -111,9 +129,7 @@ __global__ void __launch_bounds__(GDN_PF_THREADS) k_gdn_pf_rec(const float* __re
                 kvd2 += s[r + 2] * xs[1][t][r + 2][part];
                 kvd3 += s[r + 3] * xs[1][t][r + 3][part];
             }
-            float kvd = (kvd0 + kvd1) + (kvd2 + kvd3);
-#pragma unroll
-            for (int o = 1; o < GDN_PF_PARTS; o <<= 1) kvd += __shfl_xor_sync(0xffffffffu, kvd, o);
+            const float kvd = gdn_subwarp_sum((kvd0 + kvd1) + (kvd2 + kvd3));
             const float delta = (vs[t][cl] - gv * kvd) * bv;
             float at0 = 0.f, at1 = 0.f, at2 = 0.f, at3 = 0.f;
 #pragma unroll
@@ -127,9 +143,7 @@ __global__ void __launch_bounds__(GDN_PF_THREADS) k_gdn_pf_rec(const float* __re
                 at2 += s[r + 2] * xs[0][t][r + 2][part];
                 at3 += s[r + 3] * xs[0][t][r + 3][part];
             }
-            float at = (at0 + at1) + (at2 + at3);
-#pragma unroll
-            for (int o = 1; o < GDN_PF_PARTS; o <<= 1) at += __shfl_xor_sync(0xffffffffu, at, o);
+            const float at = gdn_subwarp_sum((at0 + at1) + (at2 + at3));
             if (part == 0) os[t][cl] = at * scale;
         }
         __syncthreads();
@@ -171,6 +185,8 @@ constexpr int GCH = 32, GCB = 16, GCH_THREADS = 256, GCR_THREADS = 128, GCH_REC_
 constexpr int GCH = 32, GCB = 32, GCH_THREADS = 256, GCR_THREADS = 256, GCH_REC_BLOCKS_PER_HEAD = HS / GCB;
 #endif
 constexpr int GCR_CG = GCB / 4;   // column groups of 4 in a block's columns
+constexpr int GCB_SHIFT = GCB == 32 ? 5 : 4, GCR_CG_SHIFT = GCR_CG == 8 ? 3 : 2, GCR_HALF_SHIFT = GCR_THREADS == 256 ? 7 : 6;
+static_assert(GCB == (1 << GCB_SHIFT) && GCR_CG == (1 << GCR_CG_SHIFT) && (GCR_THREADS / 2) == (1 << GCR_HALF_SHIFT), "gdn_ch_rec shifts");
 // the decays from sums of up to GCH logs: --use_fast_math makes expf __expf, whose error grows with the argument (2 +
 // 1.16 |x| ulp), so these go through double, which fast math leaves exact
 __device__ __forceinline__ float gch_exp(float x) { return (float) exp((double) x); }
@@ -186,7 +202,7 @@ __global__ void __launch_bounds__(GCH_THREADS) k_gdn_ch_prep(const float* __rest
     __shared__ float ks[GCH][HS + 1], qs[GCH][HS + 1], kk[GCH][GCH + 1], pp[GCH][GCH + 1], tt[GCH][GCH + 1];
     __shared__ float lg[GCH], lgam[GCH], bb[GCH];
     for (int e = tid; e < GCH * HS; e += GCH_THREADS) {
-        const int i = e / HS, r = e % HS;
+        const int i = e >> 7, r = e & 127;
         const float* row = xc + (size_t) (t0 + i) * ch;
         qs[i][r] = i < n ? row[kh * HS + r] : 0.f;
         ks[i][r] = i < n ? row[nk * HS + kh * HS + r] : 0.f;
@@ -208,7 +224,7 @@ __global__ void __launch_bounds__(GCH_THREADS) k_gdn_ch_prep(const float* __rest
     }
     {   // k_i . k_j and q_i . k_j, each thread a 2 x 2 corner of both (the masks below keep j < i and j <= i)
         static_assert(GCH_THREADS == GCH / 2 * (GCH / 2), "a 2 x 2 corner a thread");
-        const int i0 = (tid / (GCH / 2)) * 2, j0 = (tid % (GCH / 2)) * 2;
+        const int i0 = (tid >> 4) << 1, j0 = (tid & 15) << 1;
         float k00 = 0.f, k01 = 0.f, k10 = 0.f, k11 = 0.f, q00 = 0.f, q01 = 0.f, q10 = 0.f, q11 = 0.f;
 #pragma unroll 4
         for (int r = 0; r < HS; ++r) {
@@ -221,7 +237,7 @@ __global__ void __launch_bounds__(GCH_THREADS) k_gdn_ch_prep(const float* __rest
     }
     __syncthreads();
     for (int e = tid; e < GCH * GCH; e += GCH_THREADS) {
-        const int i = e / GCH, j = e % GCH;
+        const int i = e >> 5, j = e & 31;
         const float dec = gch_exp(lgam[i] - lgam[j]);
         kk[i][j] = j < i ? bb[i] * dec * kk[i][j] : 0.f;   // A
         pp[i][j] = j <= i ? dec * pp[i][j] : 0.f;          // P
@@ -240,8 +256,8 @@ __global__ void __launch_bounds__(GCH_THREADS) k_gdn_ch_prep(const float* __rest
     __syncthreads();
     float* o = out + ((size_t) sc * nv + lv) * GCH_PREP_FLOATS;
     for (int e = tid; e < GCH * GCH; e += GCH_THREADS) {
-        o[e] = tt[e / GCH][e % GCH];
-        o[GCH * GCH + e] = pp[e / GCH][e % GCH];
+        o[e] = tt[e >> 5][e & 31];
+        o[GCH * GCH + e] = pp[e >> 5][e & 31];
     }
     if (tid < GCH) {
         o[2 * GCH * GCH + tid] = gch_exp(lgam[tid]);
@@ -260,7 +276,9 @@ static_assert(GCH * HS % GCR_THREADS == 0 && GCH * GCB % GCR_THREADS == 0, "even
 __global__ void __launch_bounds__(GCR_THREADS) k_gdn_ch_rec(const float* __restrict__ xc, const float* __restrict__ prep,
                                                            float* __restrict__ S, float* __restrict__ y32, int nk, int nv,
                                                            const int* __restrict__ vmap, int C) {
-    const int lv = blockIdx.x / GCH_REC_BLOCKS_PER_HEAD, c0 = (blockIdx.x % GCH_REC_BLOCKS_PER_HEAD) * GCB;
+    constexpr int BPH_SHIFT = GCH_REC_BLOCKS_PER_HEAD == 8 ? 3 : 2;
+    static_assert(GCH_REC_BLOCKS_PER_HEAD == (1 << BPH_SHIFT), "blocks per head power of 2");
+    const int lv = blockIdx.x >> BPH_SHIFT, c0 = (blockIdx.x & (GCH_REC_BLOCKS_PER_HEAD - 1)) << GCB_SHIFT;
     const int kh = vmap[lv] & 255, tid = threadIdx.x, ch = (2 * nk + nv) * HS;
     extern __shared__ float gsm[];
     float(*ks)[HS + 1] = reinterpret_cast<float(*)[HS + 1]>(gsm);
@@ -272,7 +290,7 @@ __global__ void __launch_bounds__(GCR_THREADS) k_gdn_ch_rec(const float* __restr
     float* uu = yy + GCH * GCB;
     float* pre = uu + GCH * GCB;            // the sub-chunk's T, P, G, decay to end, b, G_last
     float* sst = S + (size_t) lv * HS * HS;
-    for (int e = tid; e < HS * GCB; e += GCR_THREADS) ss[e] = sst[(size_t) (e / GCB) * HS + c0 + e % GCB];
+    for (int e = tid; e < HS * GCB; e += GCR_THREADS) ss[e] = sst[(size_t) (e >> GCB_SHIFT) * HS + c0 + (e & (GCB - 1))];
     const float scale = rsqrtf((float) HS);
     const int nsub = (C + GCH - 1) / GCH;
     float kq[2][GCH_KQ_PER], vr[GCH_V_PER], pr[GCH_PRE_PER];
@@ -280,14 +298,14 @@ __global__ void __launch_bounds__(GCR_THREADS) k_gdn_ch_rec(const float* __restr
         const int t0 = sc * GCH, n = min(GCH, C - t0);
 #pragma unroll
         for (int j = 0; j < GCH_KQ_PER; ++j) {
-            const int e = tid + j * GCR_THREADS, i = e / HS, r = e % HS;
+            const int e = tid + j * GCR_THREADS, i = e >> 7, r = e & 127;
             const float* row = xc + (size_t) (t0 + i) * ch;
             kq[0][j] = i < n ? row[kh * HS + r] : 0.f;
             kq[1][j] = i < n ? row[nk * HS + kh * HS + r] : 0.f;
         }
 #pragma unroll
         for (int j = 0; j < GCH_V_PER; ++j) {
-            const int e = tid + j * GCR_THREADS, i = e / GCB, c = e % GCB;
+            const int e = tid + j * GCR_THREADS, i = e >> GCB_SHIFT, c = e & (GCB - 1);
             vr[j] = i < n ? xc[(size_t) (t0 + i) * ch + 2 * nk * HS + lv * HS + c0 + c] : 0.f;
         }
         const float* pg = prep + ((size_t) sc * nv + lv) * GCH_PREP_FLOATS;
@@ -304,8 +322,8 @@ __global__ void __launch_bounds__(GCR_THREADS) k_gdn_ch_rec(const float* __restr
 #pragma unroll
         for (int j = 0; j < GCH_KQ_PER; ++j) {
             const int e = tid + j * GCR_THREADS;
-            qs[e / HS][e % HS] = kq[0][j];
-            ks[e / HS][e % HS] = kq[1][j];
+            qs[e >> 7][e & 127] = kq[0][j];
+            ks[e >> 7][e & 127] = kq[1][j];
         }
 #pragma unroll
         for (int j = 0; j < GCH_V_PER; ++j) vv[tid + j * GCR_THREADS] = vr[j];
@@ -323,7 +341,7 @@ __global__ void __launch_bounds__(GCR_THREADS) k_gdn_ch_rec(const float* __restr
         // W = K S, Y = Q S: each thread 2 rows x 4 columns of both over half of the key dimension (half 1's partial
         // sums through rr / yy, half 0 adds them); then R = b (v - G W)
         {
-            const int half = tid / (GCR_THREADS / 2), t7 = tid % (GCR_THREADS / 2), i0 = (t7 / GCR_CG) * 2, cc = (t7 % GCR_CG) * 4;
+            const int half = tid >> GCR_HALF_SHIFT, t7 = tid & ((GCR_THREADS / 2) - 1), i0 = (t7 >> GCR_CG_SHIFT) << 1, cc = (t7 & (GCR_CG - 1)) << 2;
             float w[2][4] = {}, y[2][4] = {};
 #pragma unroll 4
             for (int r = half * (HS / 2); r < (half + 1) * (HS / 2); ++r) {
@@ -357,10 +375,10 @@ __global__ void __launch_bounds__(GCR_THREADS) k_gdn_ch_rec(const float* __restr
         __syncthreads();
         // U = T R (T lower-triangular): each thread column tid % GCB, rows tid / GCB + 8 h
         {
-            const int c = tid % GCB;
+            const int c = tid & (GCB - 1), i_base = tid >> GCB_SHIFT;
 #pragma unroll
             for (int h = 0; h < GCH * GCB / GCR_THREADS; ++h) {
-                const int i = tid / GCB + h * (GCR_THREADS / GCB);
+                const int i = i_base + h * (GCR_THREADS / GCB);
                 float u = 0.f;
                 for (int m = 0; m <= i; ++m) u = fmaf(T[i * GCH + m], rr[m * GCB + c], u);
                 uu[i * GCB + c] = u;
@@ -369,10 +387,10 @@ __global__ void __launch_bounds__(GCR_THREADS) k_gdn_ch_rec(const float* __restr
         __syncthreads();
         // o = scale (G Y + P U)
         {
-            const int c = tid % GCB;
+            const int c = tid & (GCB - 1), t_base = tid >> GCB_SHIFT;
 #pragma unroll
             for (int h = 0; h < GCH * GCB / GCR_THREADS; ++h) {
-                const int t = tid / GCB + h * (GCR_THREADS / GCB);
+                const int t = t_base + h * (GCR_THREADS / GCB);
                 float o = G[t] * yy[t * GCB + c];
                 for (int i = 0; i <= t; ++i) o = fmaf(P[t * GCH + i], uu[i * GCB + c], o);
                 if (t < n) y32[(size_t) (t0 + t) * nv * HS + lv * HS + c0 + c] = o * scale;
@@ -380,7 +398,7 @@ __global__ void __launch_bounds__(GCR_THREADS) k_gdn_ch_rec(const float* __restr
         }
         // S = G_last S + K^T (decay U): each thread 4 rows x 4 columns of the state
         {
-            const int r0 = (tid / GCR_CG) * 4, cc = (tid % GCR_CG) * 4;
+            const int r0 = (tid >> GCR_CG_SHIFT) << 2, cc = (tid & (GCR_CG - 1)) << 2;
             float s[4][4];
 #pragma unroll
             for (int a = 0; a < 4; ++a) {
@@ -404,7 +422,7 @@ __global__ void __launch_bounds__(GCR_THREADS) k_gdn_ch_rec(const float* __restr
         }
     }
     __syncthreads();
-    for (int e = tid; e < HS * GCB; e += GCR_THREADS) sst[(size_t) (e / GCB) * HS + c0 + e % GCB] = ss[e];
+    for (int e = tid; e < HS * GCB; e += GCR_THREADS) sst[(size_t) (e >> GCB_SHIFT) * HS + c0 + (e & (GCB - 1))] = ss[e];
 }
 
 // the gated RMS norm with the row's square sum made here (the sub-chunk path keeps no per-block sums)
@@ -414,19 +432,9 @@ __global__ void __launch_bounds__(HS) k_gdn_pf_norm_own(const float* __restrict_
     const int ch = (2 * nk + nv) * HS, row_stride = ch + nv * HS;
     float* y = y32 + (size_t) t * nv * HS + lv * HS + c;
     const float v = *y;
-    __shared__ float red[HS / 32];
-    const float ss = wsum(v * v);
-    if ((c & 31) == 0) red[c >> 5] = ss;
-    __syncthreads();
-    float sq = 0.f;
-#pragma unroll
-    for (int w = 0; w < HS / 32; ++w) sq += red[w];
+    const float sq = gdn_block_sqsum(v, c);
     const float z = qkvz[(size_t) t * row_stride + ch + lv * HS + c];
-#if FNX_27B   // the 27B gates with silu(z), Flash-Next with sigmoid(z)
-    *y = v * rsqrtf(sq / (float) HS + eps) * nw[c] * z / (1.0f + __expf(-z));
-#else
-    *y = v * rsqrtf(sq / (float) HS + eps) * nw[c] / (1.0f + __expf(-z));
-#endif
+    *y = gdn_gate_norm(v, rsqrtf(sq / (float) HS + eps), nw[c], z);
 }
 
 __global__ void __launch_bounds__(HS) k_gdn_pf_norm(const float* __restrict__ qkvz, const float* __restrict__ nw,
@@ -438,11 +446,7 @@ __global__ void __launch_bounds__(HS) k_gdn_pf_norm(const float* __restrict__ qk
     const float ms = (sqv[0] + sqv[1] + sqv[2] + sqv[3]) / (float) HS;
     float* y = y32 + (size_t) t * nv * HS + lv * HS + c;
     const float z = qkvz[(size_t) t * row_stride + ch + lv * HS + c];
-#if FNX_27B   // the 27B gates with silu(z), Flash-Next with sigmoid(z)
-    *y = *y * rsqrtf(ms + eps) * nw[c] * z / (1.0f + __expf(-z));
-#else
-    *y = *y * rsqrtf(ms + eps) * nw[c] / (1.0f + __expf(-z));
-#endif
+    *y = gdn_gate_norm(*y, rsqrtf(ms + eps), nw[c], z);
 }
 
 }  // namespace

@@ -144,12 +144,19 @@ class Cancelled(TransferError):
 
 
 def _is_loopback(host: str) -> bool:
-    if host in ("localhost",):
+    if host.lower() == "localhost":
         return True
     try:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def _file_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
 
 
 def kind_of(source: str) -> str:
@@ -165,12 +172,18 @@ def kind_of(source: str) -> str:
 
 
 def check_url_policy(url: str, environ=None) -> None:
+    if not isinstance(url, str) or any(c in url for c in ("\r", "\n", "\x00")):
+        raise TransferError(f"{url!r} is not a valid address")
     environ = os.environ if environ is None else environ
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme == "https":
+        if not parsed.hostname:
+            raise TransferError(f"{url} has no host name")
         return
     if parsed.scheme == "http":
-        if _is_loopback(parsed.hostname or "") or environ.get(ENV_ALLOW_HTTP) == "1":
+        if not parsed.hostname:
+            raise TransferError(f"{url} has no host name")
+        if _is_loopback(parsed.hostname) or environ.get(ENV_ALLOW_HTTP) == "1":
             return
         raise TransferError(f"{url} is plain http; updates are fetched over https (a loopback address is the only exception)")
     raise TransferError(f"{url} is not an https address")
@@ -207,10 +220,12 @@ def resolve_ref(base: str, ref: str, environ=None) -> str:
             raise TransferError(f"the local feed refers to a remote address ({ref}); a local feed may only name files inside its own folder")
         check_url_policy(ref, environ)
         return ref
-    if ref.startswith("/") or ".." in ref.split("/"):
+    if ref.startswith("/") or ".." in ref.split("/") or ".." in urllib.parse.urlsplit(ref).path.split("/"):
         raise TransferError(f"the feed reference {ref!r} leaves the feed's own location")
     if kind in ("http", "https"):
-        return urllib.parse.urljoin(base if base.endswith("/") else base + "/", ref)
+        joined = urllib.parse.urljoin(base if base.endswith("/") else base + "/", ref)
+        check_url_policy(joined, environ)
+        return joined
     root = _local_path(base).resolve()
     target = (root / ref).resolve()
     if root != target and root not in target.parents:
@@ -257,9 +272,10 @@ class _PolicyRedirects(urllib.request.HTTPRedirectHandler):
         check_url_policy(newurl)
         out = super().redirect_request(req, fp, code, msg, headers, newurl)
         if out is not None:
-            old_host = (urllib.parse.urlparse(req.full_url).hostname or "").lower()
-            new_host = (urllib.parse.urlparse(newurl).hostname or "").lower()
-            if old_host != new_host:
+            old_p = urllib.parse.urlparse(req.full_url)
+            new_p = urllib.parse.urlparse(newurl)
+            if (old_p.scheme.lower(), (old_p.hostname or "").lower(), old_p.port) != (
+                    new_p.scheme.lower(), (new_p.hostname or "").lower(), new_p.port):
                 out.remove_header("Authorization")
                 out.unredirected_hdrs.pop("Authorization", None)
         return out
@@ -309,6 +325,9 @@ def read_small(location: str, *, limit: int = SMALL_LIMIT, timeout: float = 30, 
     A web address gets one more try when the first one times out or the connection fails: about one request in 25 to github.com hung for the whole
     timeout on a PC whose next 24 answered in half a second (measured on a 3060 PC: the first-run card said "offline" a moment before the install's
     own read worked). The first try therefore waits at most 12 s; the second the full `timeout`."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise TransferError(f"invalid read limit {limit!r}")
+    timeout = float(timeout) if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and math.isfinite(timeout) and timeout > 0 else 30.0
     kind = kind_of(location)
     _clear_server_date()                                 # only the answer of this read counts
     try:
@@ -366,9 +385,11 @@ def download(location: str, partial: Path, *, size: int, sha256: str,
     `say` given a line naming the host after 5 s); once bytes have come, a dropped or stalled connection (no byte for 60 s, `timeout`) is
     resumed from the byte it reached, again and again while bytes keep coming, and the download stops only after 5 minutes in a row without a
     new byte. There is no total time cap. `what` names the file in the messages ("the engine 0.1.59")."""
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+        raise TransferError(f"invalid expected size {size!r}")
     partial = Path(partial)
     partial.parent.mkdir(parents=True, exist_ok=True)
-    have = partial.stat().st_size if partial.exists() else 0
+    have = _file_size(partial)
     if have > size:
         partial.unlink()
         have = 0
@@ -377,11 +398,11 @@ def download(location: str, partial: Path, *, size: int, sha256: str,
         clock = netpolicy.StallClock()
         first = True
         while True:
-            have = partial.stat().st_size if partial.exists() else 0
+            have = _file_size(partial)
             clock.progress(have)
             try:
                 _transfer(location, partial, have, size, progress, cancel, timeout, first=first, what=what, say=say)
-                got = partial.stat().st_size if partial.exists() else 0
+                got = _file_size(partial)
                 if got >= size or kind_of(location) not in ("http", "https") or got <= have:
                     break                                  # complete (or a local copy, or nothing new: the size check below says so)
                 # the answer ended early: resumed below, as a dropped connection is
@@ -391,7 +412,7 @@ def download(location: str, partial: Path, *, size: int, sha256: str,
             except Interrupted:
                 pass                                       # a dropped or stalled connection: resumed below while bytes keep coming
             first = False
-            now = partial.stat().st_size if partial.exists() else 0
+            now = _file_size(partial)
             clock.progress(now)
             if clock.expired():
                 words = clock.words(what, now, size)
@@ -454,7 +475,7 @@ def _transfer(location, partial: Path, have: int, size: int, progress, cancel, t
                 # a local source that cannot be OPENED does not get better by waiting: raised at once as before the network
                 # rule (a plain TransferError, so download() does not retry it), with main's words; a read that fails AFTER
                 # the open is still an Interrupted below, retried while bytes keep coming (a USB or network drive hiccup)
-                got = partial.stat().st_size if partial.exists() else 0
+                got = _file_size(partial)
                 raise TransferError(f"the download of {location} was interrupted after {got} of {size} bytes "
                                     f"({type(exc).__name__}: {exc}); the partial file is kept and the next try resumes it",
                                     resumable=True) from None
@@ -476,7 +497,7 @@ def _transfer(location, partial: Path, have: int, size: int, progress, cancel, t
     except (urllib.error.URLError, OSError, TimeoutError, ConnectionError, http.client.HTTPException) as exc:
         if tls.is_certificate_error(exc):
             raise TransferError(tls.explain(tls.host_of(location)), resumable=True) from None
-        got = partial.stat().st_size if partial.exists() else 0
+        got = _file_size(partial)
         reason = getattr(exc, "reason", exc)
         said = (f"the download of {location} was interrupted after {got} of {size} bytes "
                 f"({type(exc).__name__}: {reason}); the partial file is kept and the next try resumes it")

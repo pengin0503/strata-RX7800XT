@@ -33,6 +33,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -145,6 +146,12 @@ def _final(url):
 _ANY_BYTES = [False]        # an answer has come in this run: from then on a server that stops answering is retried, not given up at once
 
 
+def _check_url_scheme(url):
+    scheme = urllib.parse.urlsplit(url).scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("unsupported URL scheme %r in %r" % (scheme, url))
+
+
 def _say_waiting(line):
     print("  %s ..." % line, file=sys.stderr, flush=True)
 
@@ -153,9 +160,13 @@ def get(url, start=None, end=None, retries=6):
     """One range under the network rule (strata_control/netpolicy.py): each try waits at most 12 s, then 30 s, for the server's answer;
     a server that never answered in this run, or a computer that is offline, stops the fetch at once (NetFailure, with the plain sentence);
     after that a failed range is tried `retries` times."""
+    _check_url_scheme(url)
+    if start is not None and (end is None or start < 0 or end < start):
+        raise ValueError("invalid byte range %r..%r" % (start, end))
     for attempt in range(retries):
         try:
             used = _final(url)
+            _check_url_scheme(used)
             req = urllib.request.Request(used, headers={"User-Agent": "strata-mtp-fetch"})
             if start is not None:
                 req.add_header("Range", "bytes=%d-%d" % (start, end))
@@ -169,8 +180,9 @@ def get(url, start=None, end=None, retries=6):
             if start is not None and len(data) != end - start + 1:
                 raise IOError("short range read: %d of %d" % (len(data), end - start + 1))
             if used == url and landed and landed != url:
-                with _cdn_lock:
-                    _cdn[url] = (landed, time.monotonic() + CDN_TTL)
+                if urllib.parse.urlsplit(landed).scheme.lower() in ("http", "https"):
+                    with _cdn_lock:
+                        _cdn[url] = (landed, time.monotonic() + CDN_TTL)
             _ANY_BYTES[0] = True
             return data
         except Exception as e:  # network errors are retried, then surfaced
@@ -381,6 +393,7 @@ def resolve_repo():
     """REPO.  When the pinned revision is gone from the repository (a 404 on its index) it stops, unless
     STRATA_ALLOW_UNPINNED=1: then the current files are read (their tensors are still checked against the pinned SHA256)."""
     global REPO
+    _check_url_scheme(REPO)
     try:
         req = urllib.request.Request(REPO + "model.safetensors.index.json", method="HEAD",
                                      headers={"User-Agent": "strata-mtp-fetch"})
@@ -418,6 +431,8 @@ def inventory(out):
         for name, meta in header.items():
             if name in mtp and mtp[name] == shard:
                 a, b = meta["data_offsets"]
+                if not (isinstance(a, int) and isinstance(b, int) and 0 <= a < b):
+                    raise IOError("invalid data_offsets %r for %s in %s" % (meta["data_offsets"], name, shard))
                 rows.append(dict(name=name, shard=shard, dtype=meta["dtype"], shape=meta["shape"],
                                  start=base + a, end=base + b - 1, bytes=b - a))
                 total += b - a
@@ -427,7 +442,7 @@ def inventory(out):
     rows.sort(key=lambda r: r["name"])
     os.makedirs(out, exist_ok=True)
     _atomic_write_text(os.path.join(out, "mtp-inventory.json"), json.dumps(dict(repo=REPO, total_bytes=total, tensors=rows), indent=1))
-    lines = ["# MTP block in the BF16 checkpoint", "", "%d tensors, %.3f GB, in %d shards." % (len(rows), total / 1e9, len(set(r["shard"] for r in rows))), "",
+    lines = ["# MTP block in the BF16 checkpoint", "", "%d tensors, %.3f GB, in %d shards." % (len(rows), total / 1e9, len({r["shard"] for r in rows})), "",
              "| tensor | dtype | shape | MB |", "|---|---|---|---:|"]
     for r in rows:
         lines.append("| `%s` | %s | %s | %.1f |" % (r["name"], r["dtype"], "x".join(map(str, r["shape"])), r["bytes"] / 1e6))
@@ -497,13 +512,14 @@ def fetch(out, only):
                 print("%s: %s - continuing with %d connections (try %d)" % (r["name"], e, workers, net_fails + 1), file=sys.stderr, flush=True)
                 time.sleep(min(5 * net_fails, 20))
                 continue
-            if os.path.getsize(path) != r["bytes"]:
-                sys.exit("%s: size %d != %d" % (path, os.path.getsize(path), r["bytes"]))
+            sz = os.path.getsize(path)
+            if sz != r["bytes"]:
+                sys.exit("%s: size %d != %d" % (path, sz, r["bytes"]))
             digest = sha256_of(path)
             if want is None or digest == want:
                 break
             with progress.lock:
-                progress.done = max(0, progress.done - os.path.getsize(path))
+                progress.done = max(0, progress.done - sz)
             os.remove(path)                         # wrong bytes (#327): the whole tensor again, once
             attempt += 1
             if attempt > 1:
@@ -532,10 +548,11 @@ def verify(out):
     bad, good = [], {}
     for name, want in sorted(SHA256.items()):
         path = os.path.join(tdir, name + ".bin")
-        if not os.path.exists(path):
+        try:
+            st = os.stat(path)
+        except OSError:
             bad.append(name)
             continue
-        st = os.stat(path)
         key = [st.st_size, st.st_mtime_ns, want]
         if stamps.get(name) != key and sha256_of(path) != want:
             bad.append(name)
@@ -558,6 +575,7 @@ def main():
                                    "a finetune that keeps them in its own repo, e.g. https://huggingface.co/<user>/<finetune>/resolve/main/ - its tensors are not checked against the pinned SHA256")
     a = ap.parse_args()
     if a.repo:
+        _check_url_scheme(a.repo)
         REPO = a.repo if a.repo.endswith("/") else a.repo + "/"
     if a.cmd == "verify":                           # offline: the hashes are the pinned revision's
         bad = verify(a.out)

@@ -1,6 +1,7 @@
 // Split from engine/src/kernels/cuda/dflash2.cu (Wave 19 modular split: core/attention/warp-GEMM kernels).
 
 constexpr int HD = kDf2Hd;
+static_assert(HD == 128, "dflash2_kernels assumes HD == 128");
 int g_gemm_variant = 0;   // bench only (df2_gemm_variant)
 int g_attn_variant = 0;   // bench only (df2_attention_variant)
 
@@ -169,17 +170,21 @@ __global__ void __launch_bounds__(256) conv_kernel(const float* __restrict__ x, 
     out[i] = resid ? resid[i] + acc : acc;
 }
 
-__global__ void __launch_bounds__(64) rope_table_kernel(const int32_t* __restrict__ pos, int rows, float theta, float* __restrict__ table) {
-    const int r = blockIdx.x, i = threadIdx.x;   // 64 threads
-    if (r >= rows) return;
-    const double inv = pow((double) theta, -(double) (2 * i) / (double) HD);
-    double ang = (double) pos[r] * inv;
+__device__ __forceinline__ void df2_rope_write_cos_sin(double inv, int32_t pos_r, float* __restrict__ table, int r, int i) {
+    double ang = (double) pos_r * inv;
     const double two_pi = 6.283185307179586476925286766559;
     ang -= two_pi * rint(ang / two_pi);   // [-pi, pi]
     float s, c;
     sincosf((float) ang, &s, &c);
     table[(r * 2 + 0) * 64 + i] = c;
     table[(r * 2 + 1) * 64 + i] = s;
+}
+
+__global__ void __launch_bounds__(64) rope_table_kernel(const int32_t* __restrict__ pos, int rows, float theta, float* __restrict__ table) {
+    const int r = blockIdx.x, i = threadIdx.x;   // 64 threads
+    if (r >= rows) return;
+    const double inv = pow((double) theta, -(double) (2 * i) / (double) HD);
+    df2_rope_write_cos_sin(inv, pos[r], table, r, i);
 }
 
 __global__ void __launch_bounds__(64) rope_inv_kernel(float theta, double* __restrict__ inv) {
@@ -195,14 +200,7 @@ __global__ void __launch_bounds__(256) iota_pos_kernel(int32_t* __restrict__ pos
 __global__ void __launch_bounds__(64) rope_table_inv_kernel(const int32_t* __restrict__ pos, int rows, const double* __restrict__ inv_tab, float* __restrict__ table) {
     const int r = blockIdx.x, i = threadIdx.x;   // 64 threads
     if (r >= rows) return;
-    const double inv = inv_tab[i];
-    double ang = (double) pos[r] * inv;
-    const double two_pi = 6.283185307179586476925286766559;
-    ang -= two_pi * rint(ang / two_pi);   // [-pi, pi]
-    float s, c;
-    sincosf((float) ang, &s, &c);
-    table[(r * 2 + 0) * 64 + i] = c;
-    table[(r * 2 + 1) * 64 + i] = s;
+    df2_rope_write_cos_sin(inv_tab[i], pos[r], table, r, i);
 }
 
 // ---- attention.  grid (8 K/V heads, kDf2MaxChunks), 128 threads.  The 32 queries (4 heads x 8 rows) of a K/V head share each key tile;
@@ -238,7 +236,7 @@ __global__ void STRATA_DF2_ATTN_BOUNDS attn_part_kernel(const float* __restrict_
     }
     const float scale = rsqrtf((float) HD);
     for (int i = tid; i < 32 * HD / 4; i += 128) {   // Q: 32 queries x 128, float4
-        const int a = i / (HD / 4), d4 = i % (HD / 4);
+        const int a = i >> 5, d4 = i & 31;
         const int row = a >> 2, g = a & 3;
         float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * nh + qgrp * kDf2Gqa + g) * HD + d4 * 4);
         v.x *= scale; v.y *= scale; v.z *= scale; v.w *= scale;
@@ -256,7 +254,7 @@ __global__ void STRATA_DF2_ATTN_BOUNDS attn_part_kernel(const float* __restrict_
     auto fetch = [&](int k0, float4 (&reg)[8], const float* ring, const float* blk) {
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
-            const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4), k = k0 + t;
+            const int i = tid + u * 128, t = i >> 5, d4 = i & 31, k = k0 + t;
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
             if (k < nctx) v = *reinterpret_cast<const float4*>(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
             else if (k < nkeys) v = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * nkv + kvh) * HD + d4 * 4);
@@ -266,7 +264,7 @@ __global__ void STRATA_DF2_ATTN_BOUNDS attn_part_kernel(const float* __restrict_
     auto put = [&](const float4 (&reg)[8]) {
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
-            const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4);
+            const int i = tid + u * 128, t = i >> 5, d4 = i & 31;
             *reinterpret_cast<float4*>(&Ks[t * AS + d4 * 4]) = reg[u];
         }
     };
@@ -429,7 +427,7 @@ __global__ void __launch_bounds__(128, 2) attn_part_wmma_gfx11_kernel(
     }
     const float scale = rsqrtf((float) HD);
     for (int i = tid; i < 32 * HD / 4; i += 128) {
-        const int a = i / (HD / 4), d4 = i % (HD / 4);
+        const int a = i >> 5, d4 = i & 31;
         const int row = a >> 2, g = a & 3;
         const float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * nh + qgrp * kDf2Gqa + g) * HD + d4 * 4);
         _Float16 h4[4] = {(_Float16) (v.x * scale), (_Float16) (v.y * scale), (_Float16) (v.z * scale), (_Float16) (v.w * scale)};
@@ -449,7 +447,7 @@ __global__ void __launch_bounds__(128, 2) attn_part_wmma_gfx11_kernel(
     auto fetch = [&](int k0, float4 (&reg)[8], const float* ring, const float* blk) {
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
-            const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4), k = k0 + t;
+            const int i = tid + u * 128, t = i >> 5, d4 = i & 31, k = k0 + t;
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
             if (k < nctx) v = *reinterpret_cast<const float4*>(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
             else if (k < nkeys) v = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * nkv + kvh) * HD + d4 * 4);
@@ -462,7 +460,7 @@ __global__ void __launch_bounds__(128, 2) attn_part_wmma_gfx11_kernel(
         __syncthreads();
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
-            const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4);
+            const int i = tid + u * 128, t = i >> 5, d4 = i & 31;
             const float4 v = kreg[u];
             _Float16 h4[4] = {(_Float16) v.x, (_Float16) v.y, (_Float16) v.z, (_Float16) v.w};
             *reinterpret_cast<uint2*>(&KV.Ks[t * AS_H + d4 * 4]) = *reinterpret_cast<const uint2*>(h4);
@@ -524,7 +522,7 @@ __global__ void __launch_bounds__(128, 2) attn_part_wmma_gfx11_kernel(
         // Stage V transposed as Vt[d][t] so both P[q][0..15] and Vt[d][0..15] are contiguous 32B WMMA fragment loads
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
-            const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4);
+            const int i = tid + u * 128, t = i >> 5, d4 = i & 31;
             const float4 v = vreg[u];
             KV.Vt[(d4 * 4 + 0) * VS_H + t] = (_Float16) v.x;
             KV.Vt[(d4 * 4 + 1) * VS_H + t] = (_Float16) v.y;
@@ -571,21 +569,15 @@ __global__ void __launch_bounds__(128, 2) attn_part_wmma_gfx11_kernel(
 }
 
 static bool df2_attn_wmma_enabled() {
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_DFLASH_WMMA");
-        if (v == nullptr || v[0] == '\0') return -1;
-        return v[0] != '0' ? 1 : 0;
-    }();
+    const char* v = std::getenv("STRATA_DFLASH_WMMA");
+    const int env = (v == nullptr || v[0] == '\0') ? -1 : (v[0] != '0' ? 1 : 0);
     if (env == 0) return false;
     const Df2DevicePropsEntry* props = df2_current_device_props();
     if (props == nullptr || !props->is_gfx11_wmma) return false;
     if (env > 0) return true;
-    static const bool defaults_on = [] {
-        const char* off11 = std::getenv("STRATA_GFX11_DEFAULTS");
-        const char* woff11 = std::getenv("STRATA_GFX11_WMMA_DEFAULTS");
-        return !(off11 != nullptr && off11[0] == '0') && !(woff11 != nullptr && woff11[0] == '0');
-    }();
-    return defaults_on;
+    const char* off11 = std::getenv("STRATA_GFX11_DEFAULTS");
+    const char* woff11 = std::getenv("STRATA_GFX11_WMMA_DEFAULTS");
+    return !(off11 != nullptr && off11[0] == '0') && !(woff11 != nullptr && woff11[0] == '0');
 }
 #endif  // __HIP_PLATFORM_AMD__
 
@@ -655,7 +647,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
 
     const float scale = rsqrtf((float) HD);
     for (int i = tid; i < 32 * (HD / 4); i += 128) {
-        const int a = i / (HD / 4), d4 = i % (HD / 4);
+        const int a = i >> 5, d4 = i & 31;
         const int row = a >> 2, gq = a & 3;
         const float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * 32 + kvh * kDf2Gqa + gq) * HD + d4 * 4);
         const uint32_t p0 = f2bf16x2(v.x * scale, v.y * scale);
@@ -672,7 +664,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     auto fetch = [&](int k0, float4 (&reg)[8], const float* ring, const float* blk) {
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
-            const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4), k = k0 + t;
+            const int i = tid + u * 128, t = i >> 5, d4 = i & 31, k = k0 + t;
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
             if (k < nctx) v = *reinterpret_cast<const float4*>(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
             else if (k < nkeys) v = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * kDf2Kv + kvh) * HD + d4 * 4);
@@ -682,7 +674,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     auto put_k = [&](const float4 (&reg)[8]) {
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
-            const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4);
+            const int i = tid + u * 128, t = i >> 5, d4 = i & 31;
             const uint32_t p0 = f2bf16x2(reg[u].x, reg[u].y);
             const uint32_t p1 = f2bf16x2(reg[u].z, reg[u].w);
             *reinterpret_cast<uint2*>(&kv_s.K[t * AS16 + d4 * 4]) = make_uint2(p0, p1);
@@ -691,7 +683,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     auto put_vt = [&](const float4 (&reg)[8]) {
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
-            const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4);
+            const int i = tid + u * 128, t = i >> 5, d4 = i & 31;
             const int d0 = d4 * 4;
             const __nv_bfloat16 b0 = __float2bfloat16_rn(reg[u].x);
             const __nv_bfloat16 b1 = __float2bfloat16_rn(reg[u].y);
@@ -867,17 +859,15 @@ __device__ __forceinline__ Df2Seg df2_pick(const Df2Segs& segs, int row_g) {
     return sg;
 }
 
-template <int WARPS, bool COMPUTE, int UNR = 2>
-__global__ void __launch_bounds__(WARPS * 32) gemm8_kernel(Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd, int n_in, int ncols) {
-    constexpr int R = 8;
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int row_g = (blockIdx.x * WARPS + warp) * R;   // first row of this warp's group, over all the launch's matrices
-    const Df2Seg sg = df2_pick(segs, row_g);
-    const int row0 = row_g - sg.row0;
-    const int nb = n_in / 32, steps = nb / 16;
-    const int4* wq = reinterpret_cast<const int4*>(sg.q + (size_t) row0 * n_in) + lane;
-    const __half* wd = sg.d + (size_t) row0 * nb + (lane >> 1);
+template <int R, bool Q4, bool COMPUTE, int UNR>
+__device__ __forceinline__ void df2_gemm_core(
+        const Df2Seg& sg, int row0, int sub, int lane,
+        const int8_t* __restrict__ xq, const float* __restrict__ xd, int n_in, int ncols) {
+    const int nb = n_in >> 5, steps = nb >> 4;
+    const __half* wd = sg.d + (size_t) row0 * nb + (lane >> 1) + sub * R * 16;
     const int4* xv = reinterpret_cast<const int4*>(xq) + lane;
+    const int4* wq8 = Q4 ? nullptr : (reinterpret_cast<const int4*>(sg.q + (size_t) row0 * n_in) + lane + sub * R * 32);
+    const uint2* wq4 = Q4 ? (reinterpret_cast<const uint2*>(sg.q + (size_t) row0 * (n_in >> 1)) + lane + sub * R * 32) : nullptr;
     float acc[R][8];
 #pragma unroll
     for (int r = 0; r < R; ++r)
@@ -889,10 +879,16 @@ __global__ void __launch_bounds__(WARPS * 32) gemm8_kernel(Df2Segs segs, const i
         float dw[R];
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            w[r] = wq[(size_t) st * 256 + r * 32];
+            if constexpr (Q4) {
+                const uint2 raw = wq4[(size_t) st * 256 + r * 32];   // 8 rows x 32 lanes x 8 bytes = 2 KB a step
+                w[r] = make_int4((int) (raw.x & 0x0F0F0F0Fu), (int) ((raw.x >> 4) & 0x0F0F0F0Fu),
+                                 (int) (raw.y & 0x0F0F0F0Fu), (int) ((raw.y >> 4) & 0x0F0F0F0Fu));
+            } else {
+                w[r] = wq8[(size_t) st * 256 + r * 32];
+            }
             dw[r] = __half2float(wd[(size_t) st * 128 + r * 16]);
         }
-        if (!COMPUTE) {   // bench only: the same loads, almost no arithmetic
+        if constexpr (!COMPUTE) {   // bench only: the same loads, almost no arithmetic
             for (int r = 0; r < R; ++r) acc[r][0] += (float) (w[r].x ^ w[r].y ^ w[r].z ^ w[r].w) * dw[r];
             continue;
         }
@@ -901,175 +897,67 @@ __global__ void __launch_bounds__(WARPS * 32) gemm8_kernel(Df2Segs segs, const i
         for (int c = 0; c < 8; ++c) xs[c] = xd[(size_t) c * nb + st * 16 + (lane >> 1)];
 #pragma unroll
         for (int c = 0; c < 8; ++c) {
-            const int4 x = xv[(size_t) c * (n_in / 16) + st * 32];
+            const int4 x = xv[(size_t) c * (n_in >> 4) + st * 32];
+            int xsum = 0;
+            if constexpr (Q4) {
+                xsum = STRATA_DP4A(0x01010101, x.x, 0);
+                xsum = STRATA_DP4A(0x01010101, x.y, xsum);
+                xsum = STRATA_DP4A(0x01010101, x.z, xsum);
+                xsum = STRATA_DP4A(0x01010101, x.w, xsum);
+            }
 #pragma unroll
             for (int r = 0; r < R; ++r) {
                 int isum = STRATA_DP4A(w[r].x, x.x, 0);
                 isum = STRATA_DP4A(w[r].y, x.y, isum);
                 isum = STRATA_DP4A(w[r].z, x.z, isum);
                 isum = STRATA_DP4A(w[r].w, x.w, isum);
-                acc[r][c] = fmaf(dw[r] * xs[c], (float) isum, acc[r][c]);
+                const float dot = Q4 ? (float) (isum - 8 * xsum) : (float) isum;
+                acc[r][c] = fmaf(dw[r] * xs[c], dot, acc[r][c]);
             }
         }
     }
-    df2_reduce_store_cols<R>(acc, lane, ncols, sg, row0);
+    df2_reduce_store_cols<R>(acc, lane, ncols, sg, row0 + sub * R);
 }
 
-// The same GEMM with R rows a warp instead of 8 (R = 4, 2, 1): a group of 8 rows is shared by 8 / R warps, each reading only its rows' weights.  Every output keeps
-// the arithmetic of gemm8_kernel (lane l's partial sums run over the same steps in the same order, the same shuffle tree), so the result is bitwise the same;
-// what changes is the number of warps in flight: the small matrices (fc 2560 rows = 320 groups, the 640-row convolution kernels) fill only a third of the
-// card with one warp per group, and a warp that waits for its 4 KB step per row stalls the group.
+template <int WARPS, bool COMPUTE, int UNR = 2>
+__global__ void __launch_bounds__(WARPS * 32) gemm8_kernel(Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd, int n_in, int ncols) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row_g = (blockIdx.x * WARPS + warp) << 3;
+    const Df2Seg sg = df2_pick(segs, row_g);
+    df2_gemm_core<8, false, COMPUTE, UNR>(sg, row_g - sg.row0, 0, lane, xq, xd, n_in, ncols);
+}
+
+// The same GEMM with R rows a warp instead of 8 (R = 4, 2, 1): a group of 8 rows is shared by 8 / R warps, bitwise identical to gemm8_kernel.
 template <int WARPS, int R, int UNR>
 __global__ void __launch_bounds__(WARPS * 32) gemm_rows_kernel(Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd, int n_in, int ncols) {
     constexpr int SUBS = 8 / R;
+    static_assert((SUBS & (SUBS - 1)) == 0 && SUBS > 0, "R must divide 8");
+    constexpr int SUB_SHIFT = (SUBS == 1) ? 0 : (SUBS == 2) ? 1 : (SUBS == 4) ? 2 : 3;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int wi = blockIdx.x * WARPS + warp;
-    const int row_g = (wi / SUBS) * 8, sub = wi % SUBS;
+    const int row_g = (wi >> SUB_SHIFT) << 3, sub = wi & (SUBS - 1);
     const Df2Seg sg = df2_pick(segs, row_g);
-    const int row0 = row_g - sg.row0;
-    const int nb = n_in / 32, steps = nb / 16;
-    const int4* wq = reinterpret_cast<const int4*>(sg.q + (size_t) row0 * n_in) + lane + sub * R * 32;
-    const __half* wd = sg.d + (size_t) row0 * nb + (lane >> 1) + sub * R * 16;
-    const int4* xv = reinterpret_cast<const int4*>(xq) + lane;
-    float acc[R][8];
-#pragma unroll
-    for (int r = 0; r < R; ++r)
-#pragma unroll
-        for (int c = 0; c < 8; ++c) acc[r][c] = 0.0f;
-#pragma unroll UNR
-    for (int st = 0; st < steps; ++st) {
-        int4 w[R];
-        float dw[R];
-#pragma unroll
-        for (int r = 0; r < R; ++r) {
-            w[r] = wq[(size_t) st * 256 + r * 32];
-            dw[r] = __half2float(wd[(size_t) st * 128 + r * 16]);
-        }
-        float xs[8];
-#pragma unroll
-        for (int c = 0; c < 8; ++c) xs[c] = xd[(size_t) c * nb + st * 16 + (lane >> 1)];
-#pragma unroll
-        for (int c = 0; c < 8; ++c) {
-            const int4 x = xv[(size_t) c * (n_in / 16) + st * 32];
-#pragma unroll
-            for (int r = 0; r < R; ++r) {
-                int isum = STRATA_DP4A(w[r].x, x.x, 0);
-                isum = STRATA_DP4A(w[r].y, x.y, isum);
-                isum = STRATA_DP4A(w[r].z, x.z, isum);
-                isum = STRATA_DP4A(w[r].w, x.w, isum);
-                acc[r][c] = fmaf(dw[r] * xs[c], (float) isum, acc[r][c]);
-            }
-        }
-    }
-    df2_reduce_store_cols<R>(acc, lane, ncols, sg, row0 + sub * R);
+    df2_gemm_core<R, false, true, UNR>(sg, row_g - sg.row0, sub, lane, xq, xd, n_in, ncols);
 }
 
-// ---- Q4_0 variant of the same GEMM (opt-in drafter pack, dtype "q4_0"; a weight is 4 bits, the activations stay int8)
-//
-// Same tiling as the Q8 plane: a group of 8 rows is a unit and a step is 512 values of the reduction axis.  A row's 512 values are 256 bytes in the
-// step (2 KB for the group), lane = block * 2 + half takes 8 bytes = 16 values as two words.  Word 0 holds values 0-3 in its four low nibbles and
-// 4-7 in its four high nibbles, word 1 holds 8-11 and 12-15, so (w & 0x0F0F0F0F) and ((w >> 4) & 0x0F0F0F0F) are the int8 words dp4a wants, as
-// unsigned q = 0..15 (value = (q - 8) * d, ggml Q4_0).  sum((q - 8) x) = sum(q x) - 8 sum(x): the sum of the lane's 16 activations is one more dp4a
-// per word and column, shared by the 8 rows.  The fp16 block scales follow the nibble plane (n_out * n_in / 2 bytes) in the Q8 plane's order.
+// ---- Q4_0 variant of the same GEMM (opt-in drafter pack, dtype "q4_0"; a weight is 4 bits, the activations stay int8).
 template <int WARPS, int UNR = 2>
 __global__ void __launch_bounds__(WARPS * 32) gemm4_kernel(Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd, int n_in, int ncols) {
-    constexpr int R = 8;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int row_g = (blockIdx.x * WARPS + warp) * R;
+    const int row_g = (blockIdx.x * WARPS + warp) << 3;
     const Df2Seg sg = df2_pick(segs, row_g);
-    const int row0 = row_g - sg.row0;
-    const int nb = n_in / 32, steps = nb / 16;
-    const uint2* wq = reinterpret_cast<const uint2*>(sg.q + (size_t) row0 * (n_in / 2)) + lane;
-    const __half* wd = sg.d + (size_t) row0 * nb + (lane >> 1);
-    const int4* xv = reinterpret_cast<const int4*>(xq) + lane;
-    float acc[R][8];
-#pragma unroll
-    for (int r = 0; r < R; ++r)
-#pragma unroll
-        for (int c = 0; c < 8; ++c) acc[r][c] = 0.0f;
-#pragma unroll UNR
-    for (int st = 0; st < steps; ++st) {
-        int4 w[R];
-        float dw[R];
-#pragma unroll
-        for (int r = 0; r < R; ++r) {
-            const uint2 raw = wq[(size_t) st * 256 + r * 32];   // 8 rows x 32 lanes x 8 bytes = 2 KB a step
-            w[r] = make_int4((int) (raw.x & 0x0F0F0F0Fu), (int) ((raw.x >> 4) & 0x0F0F0F0Fu), (int) (raw.y & 0x0F0F0F0Fu), (int) ((raw.y >> 4) & 0x0F0F0F0Fu));
-            dw[r] = __half2float(wd[(size_t) st * 128 + r * 16]);
-        }
-        float xs[8];
-#pragma unroll
-        for (int c = 0; c < 8; ++c) xs[c] = xd[(size_t) c * nb + st * 16 + (lane >> 1)];
-#pragma unroll
-        for (int c = 0; c < 8; ++c) {
-            const int4 x = xv[(size_t) c * (n_in / 16) + st * 32];
-            int xsum = STRATA_DP4A(0x01010101, x.x, 0);
-            xsum = STRATA_DP4A(0x01010101, x.y, xsum);
-            xsum = STRATA_DP4A(0x01010101, x.z, xsum);
-            xsum = STRATA_DP4A(0x01010101, x.w, xsum);
-#pragma unroll
-            for (int r = 0; r < R; ++r) {
-                int isum = STRATA_DP4A(w[r].x, x.x, 0);
-                isum = STRATA_DP4A(w[r].y, x.y, isum);
-                isum = STRATA_DP4A(w[r].z, x.z, isum);
-                isum = STRATA_DP4A(w[r].w, x.w, isum);
-                acc[r][c] = fmaf(dw[r] * xs[c], (float) (isum - 8 * xsum), acc[r][c]);
-            }
-        }
-    }
-    df2_reduce_store_cols<R>(acc, lane, ncols, sg, row0);
+    df2_gemm_core<8, true, true, UNR>(sg, row_g - sg.row0, 0, lane, xq, xd, n_in, ncols);
 }
 
-// The Q4_0 GEMM with R rows a warp (R = 4, 2, 1) instead of 8, as gemm_rows_kernel is to gemm8_kernel: a group of 8 rows is shared by 8 / R warps, each reading only its
-// rows' nibbles and scales; every output keeps the arithmetic of gemm4_kernel (same steps in the same order per lane, the same xsum and shuffle tree), so the result is bitwise
-// the same.  The activations' per-column sum is recomputed by each of the group's warps (4 dp4a a column and step).
+// The Q4_0 GEMM with R rows a warp (R = 4, 2, 1) instead of 8, bitwise identical to gemm4_kernel.
 template <int WARPS, int R, int UNR>
 __global__ void __launch_bounds__(WARPS * 32) gemm4_rows_kernel(Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd, int n_in, int ncols) {
     constexpr int SUBS = 8 / R;
+    static_assert((SUBS & (SUBS - 1)) == 0 && SUBS > 0, "R must divide 8");
+    constexpr int SUB_SHIFT = (SUBS == 1) ? 0 : (SUBS == 2) ? 1 : (SUBS == 4) ? 2 : 3;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int wi = blockIdx.x * WARPS + warp;
-    const int row_g = (wi / SUBS) * 8, sub = wi % SUBS;
+    const int row_g = (wi >> SUB_SHIFT) << 3, sub = wi & (SUBS - 1);
     const Df2Seg sg = df2_pick(segs, row_g);
-    const int row0 = row_g - sg.row0;
-    const int nb = n_in / 32, steps = nb / 16;
-    const uint2* wq = reinterpret_cast<const uint2*>(sg.q + (size_t) row0 * (n_in / 2)) + lane + sub * R * 32;
-    const __half* wd = sg.d + (size_t) row0 * nb + (lane >> 1) + sub * R * 16;
-    const int4* xv = reinterpret_cast<const int4*>(xq) + lane;
-    float acc[R][8];
-#pragma unroll
-    for (int r = 0; r < R; ++r)
-#pragma unroll
-        for (int c = 0; c < 8; ++c) acc[r][c] = 0.0f;
-#pragma unroll UNR
-    for (int st = 0; st < steps; ++st) {
-        int4 w[R];
-        float dw[R];
-#pragma unroll
-        for (int r = 0; r < R; ++r) {
-            const uint2 raw = wq[(size_t) st * 256 + r * 32];
-            w[r] = make_int4((int) (raw.x & 0x0F0F0F0Fu), (int) ((raw.x >> 4) & 0x0F0F0F0Fu), (int) (raw.y & 0x0F0F0F0Fu), (int) ((raw.y >> 4) & 0x0F0F0F0Fu));
-            dw[r] = __half2float(wd[(size_t) st * 128 + r * 16]);
-        }
-        float xs[8];
-#pragma unroll
-        for (int c = 0; c < 8; ++c) xs[c] = xd[(size_t) c * nb + st * 16 + (lane >> 1)];
-#pragma unroll
-        for (int c = 0; c < 8; ++c) {
-            const int4 x = xv[(size_t) c * (n_in / 16) + st * 32];
-            int xsum = STRATA_DP4A(0x01010101, x.x, 0);
-            xsum = STRATA_DP4A(0x01010101, x.y, xsum);
-            xsum = STRATA_DP4A(0x01010101, x.z, xsum);
-            xsum = STRATA_DP4A(0x01010101, x.w, xsum);
-#pragma unroll
-            for (int r = 0; r < R; ++r) {
-                int isum = STRATA_DP4A(w[r].x, x.x, 0);
-                isum = STRATA_DP4A(w[r].y, x.y, isum);
-                isum = STRATA_DP4A(w[r].z, x.z, isum);
-                isum = STRATA_DP4A(w[r].w, x.w, isum);
-                acc[r][c] = fmaf(dw[r] * xs[c], (float) (isum - 8 * xsum), acc[r][c]);
-            }
-        }
-    }
-    df2_reduce_store_cols<R>(acc, lane, ncols, sg, row0 + sub * R);
+    df2_gemm_core<R, true, true, UNR>(sg, row_g - sg.row0, sub, lane, xq, xd, n_in, ncols);
 }
-

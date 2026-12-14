@@ -29,7 +29,6 @@ constexpr int kTn = 16;      // tokens per tile (one wmma n-fragment)
 constexpr int kTm = 64;      // weight rows per block (4 warps x 16)
 constexpr int kLd = 72;
 constexpr int kCl = kTm + 4;
-constexpr size_t kMoeSmem = 2 * Stage<8>::kBytes + (kTm + 3 * kTn) * kLd * 2 + 16 * 4;   // the largest case: three activation terms   // two S8_K stages (the largest) + the fp16 weight and activation tiles
 static_assert(2 * Stage<4>::kBytes >= kTn * kCl * 4, "epilogue tile fits the staging area");
 // CUDA: tiles of TN pairs of one expert (16, 32 or 64): the decode of a weight tile is amortised over more tokens; the tile width follows the pairs per expert of the batch.
 // The staging area also holds the epilogue tile [TN][kCl] floats: S4 stages give 2 * 8576 B, so TN = 64 needs the S8-sized area (always allocated).
@@ -291,7 +290,7 @@ __device__ __forceinline__ void tile_body(const uint8_t* wbase, int rows, int K,
     }
     __syncthreads();
     for (int i = tid; i < TN * kTm; i += 128) {
-        const int c = i / kTm, r = i % kTm;
+        const int c = i >> 6, r = i & 63;
         if (c < nt && row0 + r < rows) out[static_cast<size_t>(pairs[c]) * rows + row0 + r] = Cb[c * kCl + r];
     }
 }
@@ -331,14 +330,21 @@ __global__ void __launch_bounds__(128) moe_tc_kernel(const uint8_t* __restrict__
 
 }  // namespace
 
-static int tiles_for(const MoeTcWork& w, int P) { return std::min(w.max_tiles, (P + kTn - 1) / kTn + w.n_exp); }
+static int tiles_for(const MoeTcWork& w, int P) { return std::min(w.max_tiles, ((P + kTn - 1) >> 4) + w.n_exp); }
 
 bool moe_tc_alloc(MoeTcWork& w, int max_pairs, int n_exp) {
-    w.max_tiles = (max_pairs + kTn - 1) / kTn + n_exp;
+    w = MoeTcWork{};
+    w.max_tiles = ((max_pairs + kTn - 1) >> 4) + n_exp;
     w.n_exp = n_exp;
-    return cudaMalloc(reinterpret_cast<void**>(&w.perm), size_t(max_pairs) * 4) == cudaSuccess && cudaMalloc(reinterpret_cast<void**>(&w.tile_e), size_t(w.max_tiles) * 4) == cudaSuccess &&
-           cudaMalloc(reinterpret_cast<void**>(&w.tile_j), size_t(w.max_tiles) * 4) == cudaSuccess && cudaMalloc(reinterpret_cast<void**>(&w.exp_start), size_t(n_exp) * 4) == cudaSuccess &&
-           cudaMalloc(reinterpret_cast<void**>(&w.exp_cnt), size_t(n_exp) * 4) == cudaSuccess && cudaMalloc(reinterpret_cast<void**>(&w.ntiles), 4) == cudaSuccess;
+    const bool ok =
+        cudaMalloc(reinterpret_cast<void**>(&w.perm), size_t(max_pairs) * 4) == cudaSuccess &&
+        cudaMalloc(reinterpret_cast<void**>(&w.tile_e), size_t(w.max_tiles) * 4) == cudaSuccess &&
+        cudaMalloc(reinterpret_cast<void**>(&w.tile_j), size_t(w.max_tiles) * 4) == cudaSuccess &&
+        cudaMalloc(reinterpret_cast<void**>(&w.exp_start), size_t(n_exp) * 4) == cudaSuccess &&
+        cudaMalloc(reinterpret_cast<void**>(&w.exp_cnt), size_t(n_exp) * 4) == cudaSuccess &&
+        cudaMalloc(reinterpret_cast<void**>(&w.ntiles), 4) == cudaSuccess;
+    if (!ok) moe_tc_free(w);
+    return ok;
 }
 
 void moe_tc_free(MoeTcWork& w) {
@@ -361,35 +367,20 @@ static void launch_moe_tc(const MoeTcWork& w, const uint8_t* sec4, const ExpertD
         const __half* xh = static_cast<const __half*>(w2_split_acts(x, static_cast<size_t>(DN ? P : P / top_k), K, MODE, s, &dl, &dm));
         const dim3 grid((rows + kW2Rows * kW2Waves - 1) / (kW2Rows * kW2Waves), tiles_for(w, P));
 #define L32_W2_LAUNCH(C, E) moe_w2_kernel<DN, MODE, C, E><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.exp_start, w.exp_cnt, w.tile_e, w.tile_j, w.ntiles, top_k, rows, K, xh, dl, dm, out)
-        if (g_w2_etn >= 2) {   // tiles of 32 pairs: an expert slab is decoded once per 32 pairs instead of once per 16
-            if (low_codes) {   // the MTP layer: its 2 / 3-bit experts (the blocks of the other codes leave at once)
-                L32_W2_LAUNCH(2, 2);
-                L32_W2_LAUNCH(3, 2);
-            }
-            L32_W2_LAUNCH(4, 2);
-            L32_W2_LAUNCH(5, 2);
-            L32_W2_LAUNCH(6, 2);
-            L32_W2_LAUNCH(8, 2);
-        } else {
-            if (low_codes) {
-                L32_W2_LAUNCH(2, 1);
-                L32_W2_LAUNCH(3, 1);
-            }
-            L32_W2_LAUNCH(4, 1);
-            L32_W2_LAUNCH(5, 1);
-            L32_W2_LAUNCH(6, 1);
-            L32_W2_LAUNCH(8, 1);
-        }
+#define L32_W2_ALL(E) do { if (low_codes) { L32_W2_LAUNCH(2, E); L32_W2_LAUNCH(3, E); } L32_W2_LAUNCH(4, E); L32_W2_LAUNCH(5, E); L32_W2_LAUNCH(6, E); L32_W2_LAUNCH(8, E); } while (0)
+        if (g_w2_etn >= 2) L32_W2_ALL(2);   // tiles of 32 pairs: an expert slab is decoded once per 32 pairs instead of once per 16
+        else L32_W2_ALL(1);
+#undef L32_W2_ALL
 #undef L32_W2_LAUNCH
         return;
     }
 #else
-    static std::atomic<unsigned> attr_done[3][2] = {{{0}, {0}}, {{0}, {0}}, {{0}, {0}}};   // one bit per device, tile width and stage variant: the attribute is per device
-    static std::atomic<int> pick[3][16] = {};   // per tile width and device: 0 unknown, 1 two stages, 2 one stage (prefer_one_stage)
+    static std::atomic<unsigned> attr_done[2][2] = {{{0}, {0}}, {{0}, {0}}};   // one bit per device, tile width and stage variant: the attribute is per device
+    static std::atomic<int> pick[2][16] = {};   // per tile width and device: 0 unknown, 1 two stages, 2 one stage (prefer_one_stage)
     int dev = 0;
-    cudaGetDevice(&dev);
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) dev = 0;
     dev &= 15;
-    const int tn = tn_for(P, w.n_exp), ti = tn == 64 ? 2 : tn == 32 ? 1 : 0;
+    const int tn = tn_for(P, w.n_exp), ti = tn == 32 ? 1 : 0;
     const int mc = g_moe_max_code.load();
     // the few S8_K experts (1 % of the matrices of SQ-96) would force the large stages on every block: two passes, the S4..S6 experts with the small shared memory (more blocks per SM), then the S8 ones
     auto go = [&](auto kern2, auto kern1, auto smem_of) {
@@ -400,7 +391,7 @@ static void launch_moe_tc(const MoeTcWork& w, const uint8_t* sec4, const ExpertD
             if (one) set_dyn_smem(kern1, smem_of(8, true), 0, "moe_tc_kernel"); else set_dyn_smem(kern2, smem_of(8, false), 0, "moe_tc_kernel");
             attr_done[ti][one ? 1 : 0].fetch_or(1u << dev);
         }
-        const dim3 grid((rows + kTm - 1) / kTm, tiles_for(w, P));
+        const dim3 grid((rows + kTm - 1) >> 6, tiles_for(w, P));
         auto run = [&](int cls, int code) {
             if (one) kern1<<<grid, 128, smem_of(code, true), s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.exp_start, w.exp_cnt, w.tile_e, w.tile_j, w.ntiles, top_k, rows, K, x, out, cls);
             else kern2<<<grid, 128, smem_of(code, false), s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.exp_start, w.exp_cnt, w.tile_e, w.tile_j, w.ntiles, top_k, rows, K, x, out, cls);
@@ -408,8 +399,7 @@ static void launch_moe_tc(const MoeTcWork& w, const uint8_t* sec4, const ExpertD
         if (mc >= 8) { run(0, 6); run(1, 8); }
         else run(2, mc);
     };
-    if (tn == 64) go(moe_tc_kernel<DN, MODE, 64, false>, moe_tc_kernel<DN, MODE, 64, true>, [](int code, bool one) { return moe_smem_bytes<64>(code, MODE, one); });
-    else if (tn == 32) go(moe_tc_kernel<DN, MODE, 32, false>, moe_tc_kernel<DN, MODE, 32, true>, [](int code, bool one) { return moe_smem_bytes<32>(code, MODE, one); });
+    if (tn == 32) go(moe_tc_kernel<DN, MODE, 32, false>, moe_tc_kernel<DN, MODE, 32, true>, [](int code, bool one) { return moe_smem_bytes<32>(code, MODE, one); });
     else go(moe_tc_kernel<DN, MODE, 16, false>, moe_tc_kernel<DN, MODE, 16, true>, [](int code, bool one) { return moe_smem_bytes<16>(code, MODE, one); });
 #endif
 }

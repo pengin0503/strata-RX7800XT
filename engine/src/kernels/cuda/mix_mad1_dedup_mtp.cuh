@@ -132,12 +132,13 @@ __device__ __forceinline__ void mix_mad1_chunk_multi_device(
     float (&smem)[NUM_WAVES][CHUNK_ROWS][SMEM_C],
     float (&out_vals)[C],
     int tid) {
-    const int run_base = (chunk_base / kRunRows) * kRunRows;
-    const int chunk_in_run = chunk_base - run_base;
+    static_assert((kRunRows & (kRunRows - 1)) == 0 && kBlockK == 128, "kRunRows/kBlockK power-of-2");
+    const int run_base = chunk_base & ~(kRunRows - 1);
+    const int chunk_in_run = chunk_base & (kRunRows - 1);
     const int wave_id = tid >> 5;
     const int lane = tid & 31;
 
-    const int nkb = K / kBlockK;
+    const int nkb = K >> 7;
     const size_t row_bytes = (static_cast<size_t>(K) * B + 7u) / 8u;
     constexpr size_t kBlkBytes = (kBlockK * B) / 8;
     constexpr uint32_t kCodeMask = (1u << B) - 1u;
@@ -277,116 +278,47 @@ __device__ __forceinline__ void dispatch_dedup_bits(
     }
 }
 
-template <int MAX_C, bool USE_DPP = false>
-__global__ void __launch_bounds__(128, 4)
-moe_dedup_gate_up_batch_kernel(
-    const Mix1ExpertDesc* __restrict__ table,
-    const Mix1DedupPlan* __restrict__ plan,
-    const float* __restrict__ x_rot,
-    float* __restrict__ d_gu,
+template <int NUM_WAVES, int C, int SMEM_C, bool USE_DPP, bool USE_TOKS>
+__device__ __forceinline__ void moe_dedup_run_c(
+    const Mix1ExpertDesc& desc,
+    const Mix1DedupGroup& grp,
+    const float* __restrict__ x_base,
+    float* __restrict__ y_base,
     int n_out,
-    int n_embd,
+    int k_in,
+    int chunk_base,
     uint32_t mad_a,
-    uint32_t mad_b) {
-    const int g = static_cast<int>(blockIdx.y);
-    const Mix1DedupGroup grp = plan->groups[g];
-    const int cnt = static_cast<int>(grp.count);
-    if (cnt <= 0 || grp.eid < 0) return;
-
-    __shared__ float smem16[4][16][2];
-    constexpr int kSmem8C = (MAX_C >= 3 ? (MAX_C | 1) : 1);  // odd inner stride reduces LDS bank conflicts at MAX_C=4
-    __shared__ float smem8[4][8][kSmem8C];
-    const int chunk_base = static_cast<int>(blockIdx.x) * 16;
-    const int tid = threadIdx.x;
-    const Mix1ExpertDesc desc = table[grp.eid];
-
-    if (cnt == 1) {
-        const float* x_ptrs[1] = {x_rot + static_cast<size_t>(grp.toks[0]) * n_embd};
-        float out_vals[1];
-        dispatch_dedup_bits<4, 16, 1, 2, USE_DPP>(desc, x_ptrs, chunk_base, n_embd, mad_a, mad_b, smem16, out_vals, tid);
-        if (tid < 16) {
-            d_gu[static_cast<size_t>(grp.slots[0]) * n_out + chunk_base + tid] = out_vals[0];
-        }
-    } else if (cnt == 2 || MAX_C <= 2) {
-        const float* x_ptrs[2] = {
-            x_rot + static_cast<size_t>(grp.toks[0]) * n_embd,
-            x_rot + static_cast<size_t>(grp.toks[1]) * n_embd};
-        for (int sub = 0; sub < 2; ++sub) {
-            float out_vals[2];
-            dispatch_dedup_bits<4, 8, 2, kSmem8C, USE_DPP>(desc, x_ptrs, chunk_base + sub * 8, n_embd, mad_a, mad_b, smem8, out_vals, tid);
-            if (tid < 8) {
-                d_gu[static_cast<size_t>(grp.slots[0]) * n_out + chunk_base + sub * 8 + tid] = out_vals[0];
-                d_gu[static_cast<size_t>(grp.slots[1]) * n_out + chunk_base + sub * 8 + tid] = out_vals[1];
-            }
-            if (sub == 0) mix_dedup_lds_barrier();
-        }
-    } else if constexpr (MAX_C >= 3) {
-        if (cnt == 3 || MAX_C == 3) {
-            const float* x_ptrs[3] = {
-                x_rot + static_cast<size_t>(grp.toks[0]) * n_embd,
-                x_rot + static_cast<size_t>(grp.toks[1]) * n_embd,
-                x_rot + static_cast<size_t>(grp.toks[2]) * n_embd};
-            for (int sub = 0; sub < 2; ++sub) {
-                float out_vals[3];
-                dispatch_dedup_bits<4, 8, 3, kSmem8C, USE_DPP>(desc, x_ptrs, chunk_base + sub * 8, n_embd, mad_a, mad_b, smem8, out_vals, tid);
-                if (tid < 8) {
-                    d_gu[static_cast<size_t>(grp.slots[0]) * n_out + chunk_base + sub * 8 + tid] = out_vals[0];
-                    d_gu[static_cast<size_t>(grp.slots[1]) * n_out + chunk_base + sub * 8 + tid] = out_vals[1];
-                    d_gu[static_cast<size_t>(grp.slots[2]) * n_out + chunk_base + sub * 8 + tid] = out_vals[2];
-                }
-                if (sub == 0) mix_dedup_lds_barrier();
-            }
-        } else if constexpr (MAX_C >= 4) {
-            if (cnt == 4 || MAX_C == 4) {
-                const float* x_ptrs[4] = {
-                    x_rot + static_cast<size_t>(grp.toks[0]) * n_embd,
-                    x_rot + static_cast<size_t>(grp.toks[1]) * n_embd,
-                    x_rot + static_cast<size_t>(grp.toks[2]) * n_embd,
-                    x_rot + static_cast<size_t>(grp.toks[3]) * n_embd};
-                for (int sub = 0; sub < 2; ++sub) {
-                    float out_vals[4];
-                    dispatch_dedup_bits<4, 8, 4, kSmem8C, USE_DPP>(desc, x_ptrs, chunk_base + sub * 8, n_embd, mad_a, mad_b, smem8, out_vals, tid);
-                    if (tid < 8) {
-                        d_gu[static_cast<size_t>(grp.slots[0]) * n_out + chunk_base + sub * 8 + tid] = out_vals[0];
-                        d_gu[static_cast<size_t>(grp.slots[1]) * n_out + chunk_base + sub * 8 + tid] = out_vals[1];
-                        d_gu[static_cast<size_t>(grp.slots[2]) * n_out + chunk_base + sub * 8 + tid] = out_vals[2];
-                        d_gu[static_cast<size_t>(grp.slots[3]) * n_out + chunk_base + sub * 8 + tid] = out_vals[3];
-                    }
-                    if (sub == 0) mix_dedup_lds_barrier();
-                }
-            } else if constexpr (MAX_C >= 5) {
-                const float* x_ptrs[5] = {
-                    x_rot + static_cast<size_t>(grp.toks[0]) * n_embd,
-                    x_rot + static_cast<size_t>(grp.toks[1]) * n_embd,
-                    x_rot + static_cast<size_t>(grp.toks[2]) * n_embd,
-                    x_rot + static_cast<size_t>(grp.toks[3]) * n_embd,
-                    x_rot + static_cast<size_t>(grp.toks[4]) * n_embd};
-                for (int sub = 0; sub < 2; ++sub) {
-                    float out_vals[5];
-                    dispatch_dedup_bits<4, 8, 5, kSmem8C, USE_DPP>(desc, x_ptrs, chunk_base + sub * 8, n_embd, mad_a, mad_b, smem8, out_vals, tid);
-                    if (tid < 8) {
-                        d_gu[static_cast<size_t>(grp.slots[0]) * n_out + chunk_base + sub * 8 + tid] = out_vals[0];
-                        d_gu[static_cast<size_t>(grp.slots[1]) * n_out + chunk_base + sub * 8 + tid] = out_vals[1];
-                        d_gu[static_cast<size_t>(grp.slots[2]) * n_out + chunk_base + sub * 8 + tid] = out_vals[2];
-                        d_gu[static_cast<size_t>(grp.slots[3]) * n_out + chunk_base + sub * 8 + tid] = out_vals[3];
-                        d_gu[static_cast<size_t>(grp.slots[4]) * n_out + chunk_base + sub * 8 + tid] = out_vals[4];
-                    }
-                    if (sub == 0) mix_dedup_lds_barrier();
-                }
+    uint32_t mad_b,
+    float (&smem8)[NUM_WAVES][8][SMEM_C],
+    int tid) {
+    const float* x_ptrs[C];
+#pragma unroll
+    for (int i = 0; i < C; ++i) {
+        const size_t x_row = USE_TOKS ? static_cast<size_t>(grp.toks[i]) : static_cast<size_t>(grp.slots[i]);
+        x_ptrs[i] = x_base + x_row * k_in;
+    }
+    for (int sub = 0; sub < 2; ++sub) {
+        float out_vals[C];
+        dispatch_dedup_bits<NUM_WAVES, 8, C, SMEM_C, USE_DPP>(
+            desc, x_ptrs, chunk_base + sub * 8, k_in, mad_a, mad_b, smem8, out_vals, tid);
+        if (tid < 8) {
+#pragma unroll
+            for (int i = 0; i < C; ++i) {
+                y_base[static_cast<size_t>(grp.slots[i]) * n_out + chunk_base + sub * 8 + tid] = out_vals[i];
             }
         }
+        if (sub == 0) mix_dedup_lds_barrier();
     }
 }
 
-template <int MAX_C, int NUM_WAVES = 4, bool USE_DPP = false>
-__global__ void __launch_bounds__(NUM_WAVES * 32, 4)
-moe_dedup_down_batch_kernel(
+template <int MAX_C, int NUM_WAVES, bool USE_DPP, bool USE_TOKS>
+__device__ __forceinline__ void moe_dedup_dispatch_batch(
     const Mix1ExpertDesc* __restrict__ table,
     const Mix1DedupPlan* __restrict__ plan,
-    const float* __restrict__ d_h_rot,
-    float* __restrict__ d_down_tmp,
-    int n_embd,
-    int n_ff,
+    const float* __restrict__ x_base,
+    float* __restrict__ y_base,
+    int n_out,
+    int k_in,
     uint32_t mad_a,
     uint32_t mad_b) {
     const int g = static_cast<int>(blockIdx.y);
@@ -402,82 +334,60 @@ moe_dedup_down_batch_kernel(
     const Mix1ExpertDesc desc = table[grp.eid];
 
     if (cnt == 1) {
-        const size_t s0 = grp.slots[0];
-        const float* x_ptrs[1] = {d_h_rot + s0 * n_ff};
+        const size_t x_row = USE_TOKS ? static_cast<size_t>(grp.toks[0]) : static_cast<size_t>(grp.slots[0]);
+        const float* x_ptrs[1] = {x_base + x_row * k_in};
         float out_vals[1];
-        dispatch_dedup_bits<NUM_WAVES, 16, 1, 2, USE_DPP>(desc, x_ptrs, chunk_base, n_ff, mad_a, mad_b, smem16, out_vals, tid);
+        dispatch_dedup_bits<NUM_WAVES, 16, 1, 2, USE_DPP>(desc, x_ptrs, chunk_base, k_in, mad_a, mad_b, smem16, out_vals, tid);
         if (tid < 16) {
-            d_down_tmp[s0 * n_embd + chunk_base + tid] = out_vals[0];
+            y_base[static_cast<size_t>(grp.slots[0]) * n_out + chunk_base + tid] = out_vals[0];
         }
     } else if (cnt == 2 || MAX_C <= 2) {
-        const size_t s0 = grp.slots[0];
-        const size_t s1 = grp.slots[1];
-        const float* x_ptrs[2] = {d_h_rot + s0 * n_ff, d_h_rot + s1 * n_ff};
-        for (int sub = 0; sub < 2; ++sub) {
-            float out_vals[2];
-            dispatch_dedup_bits<NUM_WAVES, 8, 2, kSmem8C, USE_DPP>(desc, x_ptrs, chunk_base + sub * 8, n_ff, mad_a, mad_b, smem8, out_vals, tid);
-            if (tid < 8) {
-                d_down_tmp[s0 * n_embd + chunk_base + sub * 8 + tid] = out_vals[0];
-                d_down_tmp[s1 * n_embd + chunk_base + sub * 8 + tid] = out_vals[1];
-            }
-            if (sub == 0) mix_dedup_lds_barrier();
-        }
+        moe_dedup_run_c<NUM_WAVES, 2, kSmem8C, USE_DPP, USE_TOKS>(
+            desc, grp, x_base, y_base, n_out, k_in, chunk_base, mad_a, mad_b, smem8, tid);
     } else if constexpr (MAX_C >= 3) {
         if (cnt == 3 || MAX_C == 3) {
-            const size_t s0 = grp.slots[0];
-            const size_t s1 = grp.slots[1];
-            const size_t s2 = grp.slots[2];
-            const float* x_ptrs[3] = {d_h_rot + s0 * n_ff, d_h_rot + s1 * n_ff, d_h_rot + s2 * n_ff};
-            for (int sub = 0; sub < 2; ++sub) {
-                float out_vals[3];
-                dispatch_dedup_bits<NUM_WAVES, 8, 3, kSmem8C, USE_DPP>(desc, x_ptrs, chunk_base + sub * 8, n_ff, mad_a, mad_b, smem8, out_vals, tid);
-                if (tid < 8) {
-                    d_down_tmp[s0 * n_embd + chunk_base + sub * 8 + tid] = out_vals[0];
-                    d_down_tmp[s1 * n_embd + chunk_base + sub * 8 + tid] = out_vals[1];
-                    d_down_tmp[s2 * n_embd + chunk_base + sub * 8 + tid] = out_vals[2];
-                }
-                if (sub == 0) mix_dedup_lds_barrier();
-            }
+            moe_dedup_run_c<NUM_WAVES, 3, kSmem8C, USE_DPP, USE_TOKS>(
+                desc, grp, x_base, y_base, n_out, k_in, chunk_base, mad_a, mad_b, smem8, tid);
         } else if constexpr (MAX_C >= 4) {
             if (cnt == 4 || MAX_C == 4) {
-                const size_t s0 = grp.slots[0];
-                const size_t s1 = grp.slots[1];
-                const size_t s2 = grp.slots[2];
-                const size_t s3 = grp.slots[3];
-                const float* x_ptrs[4] = {d_h_rot + s0 * n_ff, d_h_rot + s1 * n_ff, d_h_rot + s2 * n_ff, d_h_rot + s3 * n_ff};
-                for (int sub = 0; sub < 2; ++sub) {
-                    float out_vals[4];
-                    dispatch_dedup_bits<NUM_WAVES, 8, 4, kSmem8C, USE_DPP>(desc, x_ptrs, chunk_base + sub * 8, n_ff, mad_a, mad_b, smem8, out_vals, tid);
-                    if (tid < 8) {
-                        d_down_tmp[s0 * n_embd + chunk_base + sub * 8 + tid] = out_vals[0];
-                        d_down_tmp[s1 * n_embd + chunk_base + sub * 8 + tid] = out_vals[1];
-                        d_down_tmp[s2 * n_embd + chunk_base + sub * 8 + tid] = out_vals[2];
-                        d_down_tmp[s3 * n_embd + chunk_base + sub * 8 + tid] = out_vals[3];
-                    }
-                    if (sub == 0) mix_dedup_lds_barrier();
-                }
+                moe_dedup_run_c<NUM_WAVES, 4, kSmem8C, USE_DPP, USE_TOKS>(
+                    desc, grp, x_base, y_base, n_out, k_in, chunk_base, mad_a, mad_b, smem8, tid);
             } else if constexpr (MAX_C >= 5) {
-                const size_t s0 = grp.slots[0];
-                const size_t s1 = grp.slots[1];
-                const size_t s2 = grp.slots[2];
-                const size_t s3 = grp.slots[3];
-                const size_t s4 = grp.slots[4];
-                const float* x_ptrs[5] = {d_h_rot + s0 * n_ff, d_h_rot + s1 * n_ff, d_h_rot + s2 * n_ff, d_h_rot + s3 * n_ff, d_h_rot + s4 * n_ff};
-                for (int sub = 0; sub < 2; ++sub) {
-                    float out_vals[5];
-                    dispatch_dedup_bits<NUM_WAVES, 8, 5, kSmem8C, USE_DPP>(desc, x_ptrs, chunk_base + sub * 8, n_ff, mad_a, mad_b, smem8, out_vals, tid);
-                    if (tid < 8) {
-                        d_down_tmp[s0 * n_embd + chunk_base + sub * 8 + tid] = out_vals[0];
-                        d_down_tmp[s1 * n_embd + chunk_base + sub * 8 + tid] = out_vals[1];
-                        d_down_tmp[s2 * n_embd + chunk_base + sub * 8 + tid] = out_vals[2];
-                        d_down_tmp[s3 * n_embd + chunk_base + sub * 8 + tid] = out_vals[3];
-                        d_down_tmp[s4 * n_embd + chunk_base + sub * 8 + tid] = out_vals[4];
-                    }
-                    if (sub == 0) mix_dedup_lds_barrier();
-                }
+                moe_dedup_run_c<NUM_WAVES, 5, kSmem8C, USE_DPP, USE_TOKS>(
+                    desc, grp, x_base, y_base, n_out, k_in, chunk_base, mad_a, mad_b, smem8, tid);
             }
         }
     }
+}
+
+template <int MAX_C, bool USE_DPP = false>
+__global__ void __launch_bounds__(128, 4)
+moe_dedup_gate_up_batch_kernel(
+    const Mix1ExpertDesc* __restrict__ table,
+    const Mix1DedupPlan* __restrict__ plan,
+    const float* __restrict__ x_rot,
+    float* __restrict__ d_gu,
+    int n_out,
+    int n_embd,
+    uint32_t mad_a,
+    uint32_t mad_b) {
+    moe_dedup_dispatch_batch<MAX_C, 4, USE_DPP, true>(
+        table, plan, x_rot, d_gu, n_out, n_embd, mad_a, mad_b);
+}
+
+template <int MAX_C, int NUM_WAVES = 4, bool USE_DPP = false>
+__global__ void __launch_bounds__(NUM_WAVES * 32, 4)
+moe_dedup_down_batch_kernel(
+    const Mix1ExpertDesc* __restrict__ table,
+    const Mix1DedupPlan* __restrict__ plan,
+    const float* __restrict__ d_h_rot,
+    float* __restrict__ d_down_tmp,
+    int n_embd,
+    int n_ff,
+    uint32_t mad_a,
+    uint32_t mad_b) {
+    moe_dedup_dispatch_batch<MAX_C, NUM_WAVES, USE_DPP, false>(
+        table, plan, d_h_rot, d_down_tmp, n_embd, n_ff, mad_a, mad_b);
 }
 
 __global__ void __launch_bounds__(256, 4)
@@ -755,25 +665,20 @@ __device__ __forceinline__ uint32_t quant_q4_nib(int8_t c, float inv) {
     return static_cast<uint32_t>(q + 8);
 }
 
-__global__ void __launch_bounds__(128, 4)
-mix_quantize_i8_to_q4_kernel(
+__device__ __forceinline__ void mix_quantize_i8_to_q4_row_device(
     const int8_t* __restrict__ i8_codes,
     const uint16_t* __restrict__ i8_scale_bf16,
     uint8_t* __restrict__ q4_codes,
     uint16_t* __restrict__ q4_scale_bf16,
-    int N,
-    int K) {
-    const int tid = threadIdx.x;
-    const int wave_id = tid >> 5;
-    const int lane = tid & 31;
-    const int row = static_cast<int>(blockIdx.x) * 4 + wave_id;
-    if (row >= N) return;
-
-    const int nkb = K / kBlockK;
-    const uint32_t* row_c4 = reinterpret_cast<const uint32_t*>(i8_codes + static_cast<size_t>(row) * K);
-    const uint16_t* row_si = i8_scale_bf16 + static_cast<size_t>(row) * nkb;
-    uint32_t* row_q4_u32 = reinterpret_cast<uint32_t*>(q4_codes + static_cast<size_t>(row) * (K >> 1));
-    uint16_t* row_so = q4_scale_bf16 + static_cast<size_t>(row) * nkb;
+    int src_row,
+    int dst_row,
+    int K,
+    int lane) {
+    const int nkb = K >> 7;
+    const uint32_t* row_c4 = reinterpret_cast<const uint32_t*>(i8_codes + static_cast<size_t>(src_row) * K);
+    const uint16_t* row_si = i8_scale_bf16 + static_cast<size_t>(src_row) * nkb;
+    uint32_t* row_q4_u32 = reinterpret_cast<uint32_t*>(q4_codes + static_cast<size_t>(dst_row) * (K >> 1));
+    uint16_t* row_so = q4_scale_bf16 + static_cast<size_t>(dst_row) * nkb;
 
     auto quant_blk = [&](int blk) -> uint16_t {
         const uint32_t packed = row_c4[blk * 32 + lane];
@@ -782,11 +687,11 @@ mix_quantize_i8_to_q4_kernel(
         const int8_t c2 = static_cast<int8_t>((packed >> 16) & 0xFFu);
         const int8_t c3 = static_cast<int8_t>((packed >> 24) & 0xFFu);
 
-        int a0 = c0 < 0 ? -static_cast<int>(c0) : static_cast<int>(c0);
-        int a1 = c1 < 0 ? -static_cast<int>(c1) : static_cast<int>(c1);
-        int a2 = c2 < 0 ? -static_cast<int>(c2) : static_cast<int>(c2);
-        int a3 = c3 < 0 ? -static_cast<int>(c3) : static_cast<int>(c3);
-        int m = mix_dedup_wave32_max_i32_dpp(max(max(a0, a1), max(a2, a3)));
+        const int a0 = c0 < 0 ? -static_cast<int>(c0) : static_cast<int>(c0);
+        const int a1 = c1 < 0 ? -static_cast<int>(c1) : static_cast<int>(c1);
+        const int a2 = c2 < 0 ? -static_cast<int>(c2) : static_cast<int>(c2);
+        const int a3 = c3 < 0 ? -static_cast<int>(c3) : static_cast<int>(c3);
+        const int m = mix_dedup_wave32_max_i32_dpp(max(max(a0, a1), max(a2, a3)));
 
         const float inv = (m > 0) ? (7.0f / static_cast<float>(m)) : 0.0f;
         if (lane == 0) {
@@ -808,9 +713,31 @@ mix_quantize_i8_to_q4_kernel(
         row_q4_u32[blk2 * 32 + lane] = static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
     }
     if (nkb & 1) {
-        uint16_t* row_q4_u16 = reinterpret_cast<uint16_t*>(q4_codes + static_cast<size_t>(row) * (K >> 1));
+        uint16_t* row_q4_u16 = reinterpret_cast<uint16_t*>(q4_codes + static_cast<size_t>(dst_row) * (K >> 1));
         row_q4_u16[nkb2 * 64 + lane] = quant_blk(nkb - 1);
     }
+}
+
+__global__ void __launch_bounds__(128, 4)
+mix_quantize_i8_to_q4_kernel(
+    const int8_t* __restrict__ i8_codes,
+    const uint16_t* __restrict__ i8_scale_bf16,
+    uint8_t* __restrict__ q4_codes,
+    uint16_t* __restrict__ q4_scale_bf16,
+    int N,
+    int K) {
+    const int tid = threadIdx.x;
+    const int row = static_cast<int>(blockIdx.x) * 4 + (tid >> 5);
+    if (row >= N) return;
+    mix_quantize_i8_to_q4_row_device(i8_codes, i8_scale_bf16, q4_codes, q4_scale_bf16, row, row, K, tid & 31);
+}
+
+__device__ __forceinline__ float q4_nib4_dot(uint32_t nibs, float4 xv) {
+    float acc = static_cast<float>(static_cast<int>(nibs & 0xFu) - 8) * xv.x;
+    acc = fmaf(static_cast<float>(static_cast<int>((nibs >> 4) & 0xFu) - 8), xv.y, acc);
+    acc = fmaf(static_cast<float>(static_cast<int>((nibs >> 8) & 0xFu) - 8), xv.z, acc);
+    acc = fmaf(static_cast<float>(static_cast<int>((nibs >> 12) & 0xFu) - 8), xv.w, acc);
+    return acc;
 }
 
 __global__ void __launch_bounds__(128, 4)
@@ -822,12 +749,11 @@ mix_q4_bf16g_gemv_kernel(
     int N,
     int K) {
     const int tid = threadIdx.x;
-    const int wave_id = tid >> 5;
     const int lane = tid & 31;
-    const int row = static_cast<int>(blockIdx.x) * 4 + wave_id;
+    const int row = static_cast<int>(blockIdx.x) * 4 + (tid >> 5);
     if (row >= N) return;
 
-    const int nkb = K / kBlockK;
+    const int nkb = K >> 7;
     const int nkb2 = nkb >> 1;
     const uint32_t* row_q4_u32 = reinterpret_cast<const uint32_t*>(q4_codes + static_cast<size_t>(row) * (K >> 1));
     const uint16_t* row_s16 = q4_scale_bf16 + static_cast<size_t>(row) * nkb;
@@ -837,31 +763,17 @@ mix_q4_bf16g_gemv_kernel(
         const uint32_t p32 = row_q4_u32[blk2 * 32 + lane];
         const float gs0 = bf16_to_f32(row_s16[blk2 * 2]);
         const float gs1 = bf16_to_f32(row_s16[blk2 * 2 + 1]);
-
         const float4 xv0 = reinterpret_cast<const float4*>(x + (blk2 * 2) * kBlockK)[lane];
-        float acc0 = static_cast<float>(static_cast<int>(p32 & 0xFu) - 8) * xv0.x;
-        acc0 = fmaf(static_cast<float>(static_cast<int>((p32 >> 4) & 0xFu) - 8), xv0.y, acc0);
-        acc0 = fmaf(static_cast<float>(static_cast<int>((p32 >> 8) & 0xFu) - 8), xv0.z, acc0);
-        acc0 = fmaf(static_cast<float>(static_cast<int>((p32 >> 12) & 0xFu) - 8), xv0.w, acc0);
-        sum = fmaf(acc0, gs0, sum);
-
+        sum = fmaf(q4_nib4_dot(p32, xv0), gs0, sum);
         const float4 xv1 = reinterpret_cast<const float4*>(x + (blk2 * 2 + 1) * kBlockK)[lane];
-        float acc1 = static_cast<float>(static_cast<int>((p32 >> 16) & 0xFu) - 8) * xv1.x;
-        acc1 = fmaf(static_cast<float>(static_cast<int>((p32 >> 20) & 0xFu) - 8), xv1.y, acc1);
-        acc1 = fmaf(static_cast<float>(static_cast<int>((p32 >> 24) & 0xFu) - 8), xv1.z, acc1);
-        acc1 = fmaf(static_cast<float>(static_cast<int>((p32 >> 28) & 0xFu) - 8), xv1.w, acc1);
-        sum = fmaf(acc1, gs1, sum);
+        sum = fmaf(q4_nib4_dot(p32 >> 16, xv1), gs1, sum);
     }
     if (nkb & 1) {
         const uint16_t* row_q4_u16 = reinterpret_cast<const uint16_t*>(q4_codes + static_cast<size_t>(row) * (K >> 1));
         const uint32_t p16 = row_q4_u16[nkb2 * 64 + lane];
         const float gs = bf16_to_f32(row_s16[nkb - 1]);
         const float4 xv = reinterpret_cast<const float4*>(x + (nkb - 1) * kBlockK)[lane];
-        float acc = static_cast<float>(static_cast<int>(p16 & 0xFu) - 8) * xv.x;
-        acc = fmaf(static_cast<float>(static_cast<int>((p16 >> 4) & 0xFu) - 8), xv.y, acc);
-        acc = fmaf(static_cast<float>(static_cast<int>((p16 >> 8) & 0xFu) - 8), xv.z, acc);
-        acc = fmaf(static_cast<float>(static_cast<int>((p16 >> 12) & 0xFu) - 8), xv.w, acc);
-        sum = fmaf(acc, gs, sum);
+        sum = fmaf(q4_nib4_dot(p16, xv), gs, sum);
     }
 
     sum = mix_dedup_wave32_sum_dpp(sum);

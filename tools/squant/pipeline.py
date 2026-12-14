@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import argparse
 import gc
-import hashlib
 import json
 import math
 import os
@@ -47,22 +46,19 @@ from squant.codecs import (
     CODE_IDS,
     QK_S,
     SUPERBLOCK_BYTES,
-    decode_sk,
     decode_sk_torch,
     encode_sk,
     expert_body_bytes,
-    fwht64_np,
 )
 from squant.hbm_quant import (
     apply_h64_cols,
     apply_h64_sym,
     compute_macaq_smooth_scale,
-    damped_cholesky_inv,
     damped_cholesky_inv_batch,
+    get_h64,
     gptq_flip_quantize_sk_batch_gpu,
-    gptq_flip_quantize_sk_gpu,
 )
-from squant.hy_v4_flash import ENGRAM_EPS, Hy4FlashStreamedModel, apply_interleaved_rope, rms_norm
+from squant.hy_v4_flash import Hy4FlashStreamedModel, rms_norm
 from squant.pack_engram_vision import (
     ENGRAM_ROW_BYTES,
     ROWS_PER_4K_PAGE,
@@ -144,7 +140,7 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
             f.write(data)
             f.flush()
         os.replace(tmp_name, path)
-    except Exception:
+    except BaseException:
         try:
             os.unlink(tmp_name)
         except OSError:
@@ -163,7 +159,7 @@ def _atomic_torch_save(obj: Any, path: Path) -> None:
     try:
         torch.save(obj, tmp_name)
         os.replace(tmp_name, path)
-    except Exception:
+    except BaseException:
         try:
             os.unlink(tmp_name)
         except OSError:
@@ -294,7 +290,10 @@ def build_section2_hot_engram_seed(
         payload = np.empty((n_rows, ENGRAM_ROW_BYTES), dtype=np.uint8)
         for p in sorted(page_map.keys()):
             f.seek(sec4_off + p * PAGE_SIZE)
-            pg = np.frombuffer(f.read(PAGE_SIZE), dtype=np.uint8)
+            pg_raw = f.read(PAGE_SIZE)
+            if len(pg_raw) < PAGE_SIZE:
+                raise EOFError(f"Short read on Engram page {p}: expected {PAGE_SIZE} B, got {len(pg_raw)} B")
+            pg = np.frombuffer(pg_raw, dtype=np.uint8)
             for slot, in_p in page_map[p]:
                 o = in_p * ENGRAM_ROW_BYTES
                 payload[slot] = pg[o : o + ENGRAM_ROW_BYTES]
@@ -481,9 +480,12 @@ def _macaq_r_compensate_worker(
     for e in torch.unique(topk_idx).tolist():
         cg, cd, _, dn_off, fpath = saved_meta[(build, int(e))]
         body = Path(fpath).read_bytes()
-        sq_xd_dn = torch.from_numpy(np.frombuffer(body[:3072], dtype=np.float16).astype(np.float32).copy()).to(dev)
         gu_len = 18432 * SUPERBLOCK_BYTES[cg]
         dn_len = 9216 * SUPERBLOCK_BYTES[cd]
+        need_bytes = max(3072 + gu_len, dn_off + dn_len)
+        if len(body) < need_bytes:
+            raise ValueError(f"Truncated expert body {fpath}: {len(body)} < {need_bytes}")
+        sq_xd_dn = torch.from_numpy(np.frombuffer(body[:3072], dtype=np.float16).astype(np.float32).copy()).to(dev)
         w_gu = decode_sk_torch(body[3072 : 3072 + gu_len], cg, dev).view(3072, 1536).to(torch.bfloat16)
         w_dn = decode_sk_torch(body[dn_off : dn_off + dn_len], cd, dev).view(1536, 1536).to(torch.bfloat16)
 
@@ -598,10 +600,6 @@ def run_stream_encode(
     macaq_dir.mkdir(parents=True, exist_ok=True)
     all_expert_meta: Dict[str, List[Dict]] = {b: [] for b in builds}
 
-    # Check resume state (completed layers)
-    done_layers_file = work_dir / "done_layers.json"
-    done_layers = json.loads(done_layers_file.read_text(encoding="utf-8")) if done_layers_file.is_file() else {}
-
     for il in range(model.n_layers):
         t_l = time.time()
         print(f"\n[Layer {il:02d}/41] Running BF16 forward + capture across {n_seqs} seqs ({total_tokens:,} tok)...", flush=True)
@@ -660,7 +658,7 @@ def run_stream_encode(
         e_tokens = np.zeros(512, dtype=np.int64)
         # Save 8 sequences (8,192 tokens) for per-build MACaQ-R residual compensation!
         macaq_r_seqs = min(8, n_seqs)
-        res_cur_list, res_z_list, res_idx_list, res_w_list, res_zout_list = [], [], [], [], []
+        res_cur_list, res_idx_list, res_w_list, res_zout_list = [], [], [], []
 
         for idx in range(n_seqs):
             x = X_host[idx].to("cuda:0", non_blocking=True)
@@ -716,7 +714,6 @@ def run_stream_encode(
 
             if idx < macaq_r_seqs:
                 res_cur_list.append(cur.cpu())
-                res_z_list.append(z.cpu())
                 res_idx_list.append(topk_idx.to(torch.int16).cpu())
                 res_w_list.append(topk_w.cpu())
                 res_zout_list.append(z_out.cpu())
@@ -739,7 +736,6 @@ def run_stream_encode(
         latent_scales[il] = s_in.cpu().tolist()
 
         # Folded routed_expert_down_proj': W_rdown' = H64 @ diag(s_in) @ W_rdown  ([1536, 3072])
-        from squant.hbm_quant import get_h64
         H64 = get_h64("cuda:0")
         w_rdown_f = w_rdown.to(torch.float32) * s_in.unsqueeze(1)  # [1536, 3072]
         w_rdown_folded = torch.einsum("ab,nbc->nac", H64, w_rdown_f.reshape(24, 64, 3072)).reshape(1536, 3072)
@@ -887,7 +883,6 @@ def pack_single_build(
     engram_sha = bytes.fromhex((work_dir / "engram_sha.txt").read_text(encoding="utf-8").strip())
     sec2_bytes = (work_dir / "section2_hot_engram.bin").read_bytes()
     expert_meta = json.loads((work_dir / "expert_meta.json").read_text(encoding="utf-8"))[build]
-    rank_maps = json.loads((work_dir / "rank_maps.json").read_text(encoding="utf-8"))
     macaq_dir = work_dir / "macaq_patches"
 
     # Build Section 1 (Contiguous GPU Trunk Arena: Layer 0..41 non-routed + 5-layer DFly2 + embed + head)
@@ -959,7 +954,7 @@ def pack_single_build(
         print(f"[Pack {build}] Section 1 GPU Trunk: {sec1_ent.byte_length/1e9:.2f} GB ({len(trunk_index)} tensors)", flush=True)
 
         # Section 2: 64 MiB Embedded Hot-Engram Seed Cache
-        sec2_ent = writer.write_section_bytes(2, sec2_bytes)
+        writer.write_section_bytes(2, sec2_bytes)
 
         # Section 3 (Rank Map & Expert Directory) + Section 4 (Rank-Ordered Expert Body Arena)
         # Build directory entries with exact sequential offsets inside Section 4
@@ -980,7 +975,7 @@ def pack_single_build(
             cur_off += int(item["body_bytes"])
 
         sec3_bytes = b"".join(e.pack() for e in dir_entries)
-        sec3_ent = writer.write_section_bytes(3, sec3_bytes)
+        writer.write_section_bytes(3, sec3_bytes)
 
         sec4 = writer.begin_streaming_section(section_id=4)
         for item in expert_meta:
@@ -999,7 +994,7 @@ def pack_single_build(
         # Section 5: Golden Self-Check Vectors
         pairs = [(b[2], b[3]) for b in spec["bands"]]
         sec5_bytes = pack_selfcheck_section(pairs)
-        sec5_ent = writer.write_section_bytes(5, sec5_bytes)
+        writer.write_section_bytes(5, sec5_bytes)
 
         # Section 0: ZSTD-compressed Manifest (graph params, engram maps, tokenizer, chat template, trunk index)
         tok_json = (model_dir / "tokenizer.json").read_text(encoding="utf-8") if (model_dir / "tokenizer.json").is_file() else ""
@@ -1026,6 +1021,7 @@ def pack_single_build(
         verify_strata_file(str(tmp_out_path), verify_hashes=False)
         os.replace(tmp_out_path, out_path)
     except BaseException:
+        handles.clear()
         try:
             tmp_out_path.unlink(missing_ok=True)
         except OSError:

@@ -38,9 +38,7 @@ SOLID_ACCENT, SOLID_BLUE, SOLID_AMBER, SOLID_RED, SOLID_TRACK = "bright_green", 
 
 
 def _num(v: Any) -> float | None:
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
-        return None
-    if v != v or v in (float("inf"), float("-inf")):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
         return None
     return float(v)
 
@@ -64,9 +62,10 @@ def _series(history: dict, key: str, scale: float = 1.0) -> list[float | None]:
 
 
 def request_speed(r: dict) -> float | None:
+    tps = _num(r.get("decode_tok_s"))
+    if tps is not None:
+        return tps
     out, ms = _num(r.get("output_tokens")), _num(r.get("decode_ms"))
-    if r.get("decode_tok_s") is not None and _num(r.get("decode_tok_s")) is not None:
-        return _num(r.get("decode_tok_s"))
     return round(out / (ms / 1000.0), 1) if out and out >= 2 and ms and ms > 0 else None   # one token has no decode span (a probe showed 1,250 tok/s)
 
 
@@ -139,16 +138,21 @@ def build(metrics: dict | None) -> dict | None:
         done, total = None, None
     last = recent[0] if recent else None
     max_ctx = _num(engine.get("max_context"))
-    if active and _num(live.get("prompt_tokens")) is not None and generated is not None:
-        used = _num(live.get("prompt_tokens")) + generated
-    elif last and _num(last.get("prompt_tokens")) is not None and _num(last.get("output_tokens")) is not None:
-        used = _num(last["prompt_tokens"]) + _num(last["output_tokens"])
+    live_prompt = _num(live.get("prompt_tokens"))
+    last_prompt = _num(last.get("prompt_tokens")) if last else None
+    last_output = _num(last.get("output_tokens")) if last else None
+    if active and live_prompt is not None and generated is not None:
+        used = live_prompt + generated
+    elif last_prompt is not None and last_output is not None:
+        used = last_prompt + last_output
     else:
         used = None
-    if state == "Generating" and _num(live.get("tok_s")) is not None:
-        speed, speed_note = _num(live.get("tok_s")), "now"
-    elif state == "Reading" and _num(live.get("prefill_tok_s_mean")) is not None:
-        speed, speed_note = _num(live.get("prefill_tok_s_mean")), "reading the prompt"
+    live_tok_s = _num(live.get("tok_s"))
+    prefill_tok_s = _num(live.get("prefill_tok_s_mean"))
+    if state == "Generating" and live_tok_s is not None:
+        speed, speed_note = live_tok_s, "now"
+    elif state == "Reading" and prefill_tok_s is not None:
+        speed, speed_note = prefill_tok_s, "reading the prompt"
     else:
         # Idle: not the last request's speed (one request is noisy) but the run's average, from the server's totals.
         speed, speed_note = run_average_speed(metrics), "average of the run"
@@ -158,17 +162,17 @@ def build(metrics: dict | None) -> dict | None:
     cache_mib = _num(engine.get("expert_cache_mib"))
     gen, genmax, width = _num(hw.get("gpu_pcie_gen")), _num(hw.get("gpu_pcie_gen_max")), _num(hw.get("gpu_pcie_width"))
     width_cap = _num(hw.get("gpu_pcie_width_max"))     # how wide this card could go: x8 under x16 means the slot or the board capped it
+    static_vram_mib = _num(static.get("gpu_vram_total_mib"))
     model = {
         "model": engine.get("model"), "max_context": max_ctx, "state": state, "state_raw": state_raw, "queued": int(queued),
         "progress": (done, total), "phase_text": {"Idle": "Waiting for a request", "Reading": "Reading prompt", "Generating": "Generating a reply",
                                                  "Queued": "Requests are queued", "Error": "Model unavailable"}[state],
         "context": (used, max_ctx),
-        "speed": (speed, speed_note, _series(history, "tok_s") if speed_note == "now" or not _series(history, "prefill_tok_s_mean") else
-                  _series(history, "tok_s")),
+        "speed": (speed, speed_note, _series(history, "tok_s")),
         "gpu": {"cards": _cards(hw, static),
                 "name": static.get("gpu_name"), "util": _num(hw.get("gpu_util")), "util_hist": _series(history, "gpu_util"),
                 "vram_used": _gib(hw.get("gpu_mem_used")), "vram_total": _gib(hw.get("gpu_mem_total")) or
-                (_num(static.get("gpu_vram_total_mib")) / 1024.0 if _num(static.get("gpu_vram_total_mib")) else None),
+                (static_vram_mib / 1024.0 if static_vram_mib else None),
                 "vram_hist": _series(history, "gpu_mem_used", GIB), "temp": _num(hw.get("gpu_temp")), "temp_hist": _series(history, "gpu_temp"),
                 "power": _num(hw.get("gpu_power")), "power_limit": _num(hw.get("gpu_power_limit")), "power_hist": _series(history, "gpu_power"),
                 "pcie_rx": _num(hw.get("gpu_pcie_rx_mb")), "pcie_hist": _series(history, "gpu_pcie_rx_mb"),
@@ -181,8 +185,7 @@ def build(metrics: dict | None) -> dict | None:
         "ram": (_gib(hw.get("ram_used")), _gib(hw.get("ram_total"))),
         "experts": {"slots": slots, "total": total_slots, "gb": (cache_mib / 1024.0 if cache_mib is not None else None)},
         "recent": [{"time": _num(r.get("time")), "state": ("Error" if r.get("error") else
-                                                           {"stop": "Done", "length": "Done", "tool_calls": "Done"}.get(r.get("finish_reason") or r.get("finish"), "Done")
-                                                           if (r.get("finish_reason") or r.get("finish")) not in ("cancelled", "error", "abort") else "Stopped"),
+                                                           "Stopped" if (r.get("finish_reason") or r.get("finish")) in ("cancelled", "error", "abort") else "Done"),
                     "prompt": _num(r.get("prompt_tokens")), "reused": _num(r.get("reused")), "output": _num(r.get("output_tokens")),
                     "tps": request_speed(r), "duration": _num(r.get("duration_s"))} for r in recent[:6]],
         "sampled_at": _num(metrics.get("time")),
@@ -215,26 +218,33 @@ def build(metrics: dict | None) -> dict | None:
 
 # ------------------------------------------------------------------------------------------------ drawing
 
+def _spark_bounds(values: list, width: int, lo: float | None, hi: float | None) -> tuple[list[float | None], float, float] | None:
+    vals = [_num(v) for v in values[-width:]]
+    present = [v for v in vals if v is not None]
+    if not present:
+        return None
+    lo_n, hi_n = _num(lo), _num(hi)
+    low = min(present) if lo_n is None else lo_n
+    high = max(present) if hi_n is None else hi_n
+    span = high - low
+    return vals, low, (1.0 / span if span >= 1e-9 else 1.0)
+
+
 def solid_spark(values: list, width: int, lo: float | None, hi: float | None) -> Text:
     """The classic console's sparkline (glyphs="solid"): only solid blocks, no dithered shades (ClearType fringes those with colour):
     a thin dim ▄ for the lowest quarter, ▄ for the middle, █ for the top."""
     if width <= 0:
         return Text("")
-    vals = [_num(v) for v in values[-width:]]
-    present = [v for v in vals if v is not None]
-    if not present:
+    bounds = _spark_bounds(values, width, lo, hi)
+    if bounds is None:
         return Text(" " * width)
+    vals, low, inv_span = bounds
     out = Text(" " * (width - len(vals)))
-    lo_n, hi_n = _num(lo), _num(hi)
-    low = min(present) if lo_n is None else lo_n
-    high = max(present) if hi_n is None else hi_n
-    if high - low < 1e-9:
-        high = low + 1.0
     for v in vals:
         if v is None:
             out.append(" ")
             continue
-        f = (v - low) / (high - low)
+        f = (v - low) * inv_span
         if f < 0.25:
             out.append("▄", style=SOLID_TRACK)
         elif f < 0.6:
@@ -251,22 +261,13 @@ def spark(values: list[float | None], width: int, glyphs: str, lo: float | None 
         return solid_spark(values, width, lo, hi)
     if width <= 0:
         return ""
-    ramp = ".:-=+*#@" if glyphs == "ascii" else "▁▂▃▄▅▆▇█"
-    vals = [_num(v) for v in values[-width:]]
-    present = [v for v in vals if v is not None]
-    if not present:
+    bounds = _spark_bounds(values, width, lo, hi)
+    if bounds is None:
         return " " * width
-    lo_n, hi_n = _num(lo), _num(hi)
-    low = min(present) if lo_n is None else lo_n
-    high = max(present) if hi_n is None else hi_n
-    if high - low < 1e-9:
-        high = low + 1.0
-    cells = []
-    for v in vals:
-        if v is None:
-            cells.append(" ")
-        else:
-            cells.append(ramp[min(7, max(0, int((v - low) / (high - low) * 7.999)))])
+    ramp = ".:-=+*#@" if glyphs == "ascii" else "▁▂▃▄▅▆▇█"
+    vals, low, inv_span = bounds
+    scale = inv_span * 7.999
+    cells = [" " if v is None else ramp[min(7, max(0, int((v - low) * scale)))] for v in vals]
     return " " * (width - len(cells)) + "".join(cells)
 
 
@@ -330,21 +331,22 @@ def _cards_strip(cards: list[dict], glyphs: str, accent: str, ascii_mode: bool, 
     """One line per card (up to 4): a small load bar, load %, memory, temperature, power and that card's own PCIe link
     (the server reports it per card; the tile above shows only the weakest); "+ N more cards" beyond that."""
     t = Text(no_wrap=True, overflow="crop")
-    t.append("Cards" + chr(10), style=f"bold {accent}")
+    t.append("Cards\n", style=f"bold {accent}")
     shown = cards[:4]
     if not shown:
         return t
     names = [short_gpu(c.get("name")) for c in shown]
+    shared = [shares_memory(c.get("name")) for c in shown]
     pad = min(16, max((len(n) for n in names), default=1))
     heads, tails = [], []
-    for c, name in zip(shown, names):                          # the line's two text runs, the bar goes between them
+    for c, name, is_shared in zip(shown, names, shared):       # the line's two text runs, the bar goes between them
         util, used, total = c["util"], c["mem_used"], c["mem_total"]
         heads.append(f"GPU {c['index'] if c['index'] is not None else '?'}  {name[:pad]:<{pad}}  ")
         mem = (f"{fmt(used, 1)} / {fmt(total, 0)} GB" if used is not None and total is not None else
-               "shared memory" if shares_memory(c.get("name")) else "-- GB")                     # S8: no "-- GB" for a chip that has no memory of its own
+               "shared memory" if is_shared else "-- GB")                                        # S8: no "-- GB" for a chip that has no memory of its own
         temp = f"{fmt(c['temp'])} {'C' if ascii_mode else '°C'}"
         tails.append(f"  {fmt(util):>3} %   {mem:<14}  {temp:>6}   {fmt(c['power']):>4} W")
-    links = ["" if shares_memory(c.get("name")) else card_link(c) for c in shown]          # "" for a card whose link the server does not report (and for a chip whose link means nothing)
+    links = ["" if is_shared else card_link(c) for c, is_shared in zip(shown, shared)]          # "" for a card whose link the server does not report (and for a chip whose link means nothing)
     col = max((len(x) for x in links), default=0)  # no column at all when no server reports one: the line stays as it was
     # the strip's line is cropped, never wrapped, so a link too long for the terminal gets cut mid-word ("Gen5 x8 o"):
     # the column steps down a number at a time - the ceiling, then the generation, then nothing - so whatever is left
@@ -353,14 +355,14 @@ def _cards_strip(cards: list[dict], glyphs: str, accent: str, ascii_mode: bool, 
     for form in ({"gap": False}, {"gap": False, "show_gen": False}, None):
         if not col or col <= room:
             break
-        links = ["" if shares_memory(c.get("name")) else (card_link(c, **form) if form is not None else "") for c in shown]
+        links = ["" if is_shared else (card_link(c, **form) if form is not None else "") for c, is_shared in zip(shown, shared)]
         col = max((len(x) for x in links), default=0)
-    for c, name, head, tail, link in zip(shown, names, heads, tails, links):
+    for c, head, tail, link in zip(shown, heads, tails, links):
         t.append(head)
         t.append_text(bar((c["util"] / 100.0) if c["util"] is not None else None, 10, glyphs, accent))
-        t.append(tail + (f"  {link:>{col}}" if col else "") + chr(10))
+        t.append(tail + (f"  {link:>{col}}" if col else "") + "\n")
     if len(cards) > 4:
-        t.append(f"+ {len(cards) - 4} more cards: press 5" + chr(10), style="dim")
+        t.append(f"+ {len(cards) - 4} more cards: press 5\n", style="dim")
     return t
 
 
@@ -376,10 +378,12 @@ def render(model: dict, *, width: int, height: int, connection: str, connection_
     blue, amber, red = BLUE, AMBER, RED
     if solid and color:
         accent, blue, amber, red = SOLID_ACCENT, SOLID_BLUE, SOLID_AMBER, SOLID_RED
-    plain = (lambda s: "default") if not color else (lambda s: {BLUE: blue, AMBER: amber, RED: red}.get(s, s))
+    color_map = {BLUE: blue, AMBER: amber, RED: red}
+    plain = (lambda s: "default") if not color else (lambda s: color_map.get(s, s))
     state = model["state"]
     state_color = plain({"Idle": "default", "Reading": BLUE, "Generating": accent, "Queued": AMBER, "Error": RED}[state])
-    age = None if model.get("sampled_at") is None else now - model["sampled_at"]
+    sampled_at = _num(model.get("sampled_at"))
+    age = None if sampled_at is None else now - sampled_at
     marker = ("FROZEN" if frozen else {"connected": "LIVE", "stale": "STALE", "connecting": "CONNECTING", "disconnected": "DISCONNECTED",
                                        "auth_required": "AUTH REQUIRED", "incompatible": "INCOMPATIBLE",
                                        "telemetry_unavailable": "LIVE"}.get(connection_state, "STALE"))
@@ -387,15 +391,23 @@ def render(model: dict, *, width: int, height: int, connection: str, connection_
         marker = "STALE"
     ctx_used, ctx_max = model["context"]
     done, total = model["progress"]
-    pct = int(round(100 * done / total)) if done is not None and total else None
+    has_progress = done is not None and total is not None and total > 0
+    pct = int(round(100 * done / total)) if has_progress else None
+    cap_w = min(width, 110)
 
     # ---- heading, tabs, rule
     head = Text(no_wrap=True, overflow="crop")
-    right = Text()
-    right.append((bullet + " " if not ascii_mode else "* ") + model["phase_text"] + (f" {dot} {pct}%" if pct is not None and state in ("Reading", "Generating") else ""),
-                 style=state_color if state != "Idle" else "dim")
-    right.append("   ")
-    right.append(f"[{marker}]", style=f"bold {accent}" if marker == "LIVE" else "bold yellow")
+    pct_tail = f" {dot} {pct}%" if pct is not None and state in ("Reading", "Generating") else ""
+    bullet_str = "* " if ascii_mode else (bullet + " ")
+
+    def _build_right(status_text: str) -> Text:
+        rt = Text()
+        rt.append(bullet_str + status_text + pct_tail, style=state_color if state != "Idle" else "dim")
+        rt.append("   ")
+        rt.append(f"[{marker}]", style=f"bold {accent}" if marker == "LIVE" else "bold yellow")
+        return rt
+
+    right = _build_right(model["phase_text"])
     label = f"{model.get('model') or ''} {k(ctx_max) if ctx_max else ''}".strip()
     # S2: the state and its marker are the part nobody may lose ("... 64K  ● Wai" at 80 columns): the model's name gives way first (it ends with an
     # ellipsis, the context size stays), then the address. Wide windows are as before.
@@ -403,11 +415,7 @@ def render(model: dict, *, width: int, height: int, connection: str, connection_
     room = width - len(right.plain) - 2 - len(prefix)             # what the address and the model name may take
     ellipsis = "." if ascii_mode else "…"
     if len(connection) + 3 + len(label) > room:                   # first the state's long words ("Waiting for a request") become its name ("Idle")
-        right = Text()
-        right.append((bullet + " " if not ascii_mode else "* ") + state + (f" {dot} {pct}%" if pct is not None and state in ("Reading", "Generating") else ""),
-                     style=state_color if state != "Idle" else "dim")
-        right.append("   ")
-        right.append(f"[{marker}]", style=f"bold {accent}" if marker == "LIVE" else "bold yellow")
+        right = _build_right(state)
         room = width - len(right.plain) - 2 - len(prefix)
     if len(connection) + 3 + len(label) > room:
         ctx_tail = k(ctx_max) if ctx_max else ""
@@ -425,34 +433,34 @@ def render(model: dict, *, width: int, height: int, connection: str, connection_
     pad = max(2, width - len(head.plain) - len(right.plain))
     head.append(" " * pad)
     head.append_text(right)
-    tabs = nav.styled(0, min(width, 110), connect, accent=accent, color=color)
-    rule = Text(("-" if ascii_mode else "─") * min(width, 110), style="dim")
+    tabs = nav.styled(0, cap_w, connect, accent=accent, color=color)
+    rule = Text(("-" if ascii_mode else "─") * cap_w, style="dim")
 
     # ---- model state bar
-    bar_w = max(20, min(width, 110) - 2)
+    bar_w = max(20, cap_w - 2)
     st = Text(no_wrap=True, overflow="crop")
     st.append("Model state  ", style=f"bold {accent}")
     for n in STATES:
         txt = f"[{n}]" if n == state else n
         st.append(txt + "  ", style=(state_color if n == state and state != "Idle" else "bold" if n == state else "dim"))
-    if done is not None and total:
+    if has_progress:
         right_txt = f"{tokens(done)} / {tokens(total)} tokens {dot} {pct}%"
     elif model["queued"]:
         right_txt = f"{model['queued']} queued"
     else:
         right_txt = ""
-    if done is not None and total and len(st.plain) + 2 + len(right_txt) > min(width, 110):       # (0217 item 11: the end of the line was cropped at 80 columns) the longer words give way, the figures stay
+    if has_progress and len(st.plain) + 2 + len(right_txt) > cap_w:       # (0217 item 11: the end of the line was cropped at 80 columns) the longer words give way, the figures stay
         right_txt = f"{tokens(done)} / {tokens(total)} {dot} {pct}%"
-        if len(st.plain) + 2 + len(right_txt) > min(width, 110):
+        if len(st.plain) + 2 + len(right_txt) > cap_w:
             right_txt = f"{pct}%"
-    st.append(" " * max(2, min(width, 110) - len(st.plain) - len(right_txt)) + right_txt, style="dim")
-    state_bar = bar((done / total) if done is not None and total else None, bar_w, glyphs, state_color if state != "Idle" else accent)
+    st.append(" " * max(2, cap_w - len(st.plain) - len(right_txt)) + right_txt, style="dim")
+    state_bar = bar((done / total) if has_progress else None, bar_w, glyphs, state_color if state != "Idle" else accent)
 
     # ---- tiles
     g = model["gpu"]
     cards = g.get("cards") or []
     ncards = len(cards)
-    tile_w = max(18, (min(width, 110) - 3) // 4)
+    tile_w = max(18, (cap_w - 3) // 4)
     inner = tile_w - 4
     unified = (all(shares_memory(c.get("name")) for c in cards) if ncards else shares_memory(g.get("name")))   # T19: only when every card shares memory (heterogeneous iGPU+dGPU keeps VRAM & PCIe)
     spd, spd_note, spd_hist = model["speed"]
@@ -513,7 +521,7 @@ def render(model: dict, *, width: int, height: int, connection: str, connection_
         return t
 
     # ---- bars and requests
-    left_w = max(32, min(width, 110) * 2 // 5)
+    left_w = max(32, cap_w * 2 // 5)
     used_ctx = (ctx_used / ctx_max) if ctx_used is not None and ctx_max and ctx_max > 0 else None
     e = model["experts"]
     e_frac = (e["slots"] / e["total"]) if e["slots"] is not None and e["total"] and e["total"] > 0 else None
@@ -535,7 +543,7 @@ def render(model: dict, *, width: int, height: int, connection: str, connection_
 
     # 0217 items 11 and 18: the table has the room that is left of the window beside the bars (44 cells at 80 columns); the full headers need 51, so a narrow window gets the
     # short ones and no REUSED column (every cell whole, none ending in an ellipsis: "STA… PRO… REU…" before)
-    narrow = min(width, 110) - left_w - 3 < 52
+    narrow = cap_w - left_w - 3 < 52
     req = Table(box=None, padding=(0, 1), show_header=True, header_style="dim", pad_edge=False, collapse_padding=narrow)
     cols = ((("TIME", "left"), ("STATE", "left"), ("IN", "right"), ("OUT", "right"), ("TOK/S", "right"), ("TOOK", "right")) if narrow else
             (("TIME", "left"), ("STATUS", "left"), ("PROMPT", "right"), ("REUSED", "right"), ("OUTPUT", "right"), ("TOK/S", "right"), ("DURATION", "right")))

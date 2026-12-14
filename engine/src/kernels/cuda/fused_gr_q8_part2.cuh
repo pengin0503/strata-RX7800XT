@@ -565,15 +565,16 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_tc_kernel(GrMulti m, float
     const uint8_t* w0 = reinterpret_cast<const uint8_t*>(s_w[g]);
     const uint8_t* w1 = reinterpret_cast<const uint8_t*>(s_w[8 + g]);
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    auto smem_ld32 = [](const uint8_t* p) { return q8_smem_ld16(p) | (q8_smem_ld16(p + 2) << 16); };
     for (int b = b_start; b < b_end; ++b) {
         const uint8_t* blk0 = w0 + b * Q8B;
         const uint8_t* blk1 = w1 + b * Q8B;
         const float dw0 = q8_half(q8_smem_ld16(blk0));
         const float dw1 = q8_half(q8_smem_ld16(blk1));
-        const uint32_t a0 = q8_smem_ld16(blk0 + 2 + tig * 4) | (q8_smem_ld16(blk0 + 4 + tig * 4) << 16);
-        const uint32_t a2 = q8_smem_ld16(blk0 + 18 + tig * 4) | (q8_smem_ld16(blk0 + 20 + tig * 4) << 16);
-        const uint32_t a1 = q8_smem_ld16(blk1 + 2 + tig * 4) | (q8_smem_ld16(blk1 + 4 + tig * 4) << 16);
-        const uint32_t a3 = q8_smem_ld16(blk1 + 18 + tig * 4) | (q8_smem_ld16(blk1 + 20 + tig * 4) << 16);
+        const uint32_t a0 = smem_ld32(blk0 + 2 + tig * 4);
+        const uint32_t a2 = smem_ld32(blk0 + 18 + tig * 4);
+        const uint32_t a1 = smem_ld32(blk1 + 2 + tig * 4);
+        const uint32_t a3 = smem_ld32(blk1 + 18 + tig * 4);
         const uint32_t b0 = (g < T) ? *reinterpret_cast<const uint32_t*>(&xs_q[g][b * 32 + tig * 4]) : 0u;
         const uint32_t b1 = (g < T) ? *reinterpret_cast<const uint32_t*>(&xs_q[g][b * 32 + 16 + tig * 4]) : 0u;
         int32_t d[4] = {0, 0, 0, 0};
@@ -698,15 +699,16 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_kernel(GrMulti m, const f
     const int b_end = ((kh + 1) * NB_UP) / 4;
 
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    auto smem_ld32 = [](const uint8_t* p) { return q8_smem_ld16(p) | (q8_smem_ld16(p + 2) << 16); };
     for (int b = b_start; b < b_end; ++b) {
         const uint8_t* blk0 = w0 + b * Q8B;
         const uint8_t* blk1 = w1 + b * Q8B;
         const float dw0 = q8_half(q8_smem_ld16(blk0));
         const float dw1 = q8_half(q8_smem_ld16(blk1));
-        const uint32_t a0 = q8_smem_ld16(blk0 + 2 + tig * 4) | (q8_smem_ld16(blk0 + 4 + tig * 4) << 16);
-        const uint32_t a2 = q8_smem_ld16(blk0 + 18 + tig * 4) | (q8_smem_ld16(blk0 + 20 + tig * 4) << 16);
-        const uint32_t a1 = q8_smem_ld16(blk1 + 2 + tig * 4) | (q8_smem_ld16(blk1 + 4 + tig * 4) << 16);
-        const uint32_t a3 = q8_smem_ld16(blk1 + 18 + tig * 4) | (q8_smem_ld16(blk1 + 20 + tig * 4) << 16);
+        const uint32_t a0 = smem_ld32(blk0 + 2 + tig * 4);
+        const uint32_t a2 = smem_ld32(blk0 + 18 + tig * 4);
+        const uint32_t a1 = smem_ld32(blk1 + 2 + tig * 4);
+        const uint32_t a3 = smem_ld32(blk1 + 18 + tig * 4);
         const uint32_t b0 = (g < T) ? *reinterpret_cast<const uint32_t*>(&lo_q[g][b * 32 + tig * 4]) : 0u;
         const uint32_t b1 = (g < T) ? *reinterpret_cast<const uint32_t*>(&lo_q[g][b * 32 + 16 + tig * 4]) : 0u;
         int32_t d[4] = {0, 0, 0, 0};
@@ -760,40 +762,32 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_kernel(GrMulti m, const f
 #endif
 }
 
+static bool hc_q8_sm80_fast() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    static std::atomic<int8_t> ok[64]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    int8_t st = ok[dev].load(std::memory_order_acquire);
+    if (st == 0) {
+        int ma = 0;
+        const bool good = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && ma >= 8;
+        if (!good) (void) cudaGetLastError();
+        st = good ? 1 : -1;
+        ok[dev].store(st, std::memory_order_release);
+    }
+    return st > 0;
+#endif
+}
+
 static int hc_q8_tc_mode() {
 #if defined(__HIPCC__)
     return 0;
 #else
     const int env = fgr_env_int("STRATA_HC_Q8_TC", -1);
-    if (env == 0) return 0;
-    static int ok[64] = {};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return 0; }
-    if (ok[dev] == 0) {
-        int ma = 0;
-        const bool good = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && ma >= 8;
-        if (!good) (void) cudaGetLastError();
-        ok[dev] = good ? 1 : -1;
-    }
-    if (ok[dev] <= 0) return 0;
+    if (env == 0 || !hc_q8_sm80_fast()) return 0;
     return env > 0 ? env : 1;   // default 1 (exact gr_down_q8_fast + 320-CTA uint4 INT8 TC gr_up_q8_tc) on sm_80+ CUDA (STRATA_HC_Q8_TC=0 disables)
-#endif
-}
-
-static bool hc_q8_sm80_fast() {
-#if defined(__HIPCC__)
-    return false;
-#else
-    static int ok[64] = {};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
-    if (ok[dev] == 0) {
-        int ma = 0;
-        const bool good = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && ma >= 8;
-        if (!good) (void) cudaGetLastError();
-        ok[dev] = good ? 1 : -1;
-    }
-    return ok[dev] > 0;
 #endif
 }
 
@@ -842,17 +836,15 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
     // On CUDA sm_80+, default to the exact-FP32-activation gr_down_q8_fast_kernel<T, 4, true> + gr_up_q8_fast_kernel
     // (transposed butterfly + prefetched Q8_0 weights; beats BF16 HC across T=1..8 with 0 KLD loss on force_check.py).
     const int ts_env = fgr_env_bool_tri("STRATA_TSUM");
-    const int pfs_env = fgr_env_bool_tri("STRATA_GR_Q8_PFS");
-    const int down_mode_raw = fgr_env_int("STRATA_GR_Q8_DOWN_MODE", 0);
-    const int down_mode = (down_mode_raw == 1 || down_mode_raw == 2) ? down_mode_raw : 0;
-    const int up_cols_raw = fgr_env_int("STRATA_GR_Q8_UP_COLS", 0);
-    const int up_cols = (up_cols_raw == 16 || up_cols_raw == 8 || up_cols_raw == 4 || up_cols_raw == 2) ? up_cols_raw : 0;
-    const int up_mode = (fgr_env_int("STRATA_GR_Q8_UP_MODE", 1) == 2) ? 2 : 1;
     const bool ts = (ts_env >= 0) ? (ts_env != 0) : hc_q8_sm80_fast();
-    const bool pfs = (pfs_env >= 0) ? (pfs_env != 0) : hc_q8_sm80_fast();
+    const bool pfs = ts && ([&]() {
+        const int pfs_env = fgr_env_bool_tri("STRATA_GR_Q8_PFS");
+        return (pfs_env >= 0) ? (pfs_env != 0) : hc_q8_sm80_fast();
+    })();
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
     if (ts && pfs) gr_down_q8_fast_kernel<T, 4, true><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
     else if (ts) {
+        const int down_mode = fgr_env_int("STRATA_GR_Q8_DOWN_MODE", 0);
 #if !defined(__HIPCC__)
         if (down_mode == 2) gr_down_q8_sm70_v2_kernel<T, 4><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
         else if (down_mode == 1) gr_down_q8_sm70_kernel<T, 4, true><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
@@ -875,12 +867,14 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
     }
 #endif
     if (ts) {
+        const int up_cols_raw = fgr_env_int("STRATA_GR_Q8_UP_COLS", 0);
+        const int up_cols = (up_cols_raw == 16 || up_cols_raw == 8 || up_cols_raw == 4 || up_cols_raw == 2) ? up_cols_raw : 0;
         if (up_cols != 0 && (up_cols == UPM_COLS || m.a[0].q8_mixed == nullptr)) {
             gr_mid_q8_kernel<T><<<T, THREADS, 0, st>>>(m, part, ssg);
             switch (up_cols) {
                 case 16:
 #if !defined(__HIPCC__)
-                    if (up_mode == 2) gr_up_q8_split_v2_kernel<T, 16><<<N / 16, THREADS, 0, st>>>(m);
+                    if (fgr_env_int("STRATA_GR_Q8_UP_MODE", 1) == 2) gr_up_q8_split_v2_kernel<T, 16><<<N / 16, THREADS, 0, st>>>(m);
                     else gr_up_q8_split_kernel<T, 16><<<N / 16, THREADS, 0, st>>>(m);
 #else
                     gr_up_q8_split_kernel<T, 16><<<N / 16, THREADS, 0, st>>>(m);

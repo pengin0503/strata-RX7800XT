@@ -36,6 +36,15 @@
 
 namespace {
 
+void set_env_var(const char* name, const char* val) {
+#if defined(_WIN32)
+    _putenv_s(name, val ? val : "");
+#else
+    if (val) setenv(name, val, 1);
+    else unsetenv(name);
+#endif
+}
+
 void check(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
         std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e));
@@ -339,7 +348,8 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
     };
     // the split read (STRATA_GR_V3=1) sums in another order than the single-token kernel: equal within float
     // rounding, not to the bit, so it is compared with a relative tolerance; the default kernels bit for bit
-    static const bool v3 = [] { const char* v = std::getenv("STRATA_GR_V3"); return v != nullptr && std::atoi(v) != 0; }();
+    const char* v3_env = std::getenv("STRATA_GR_V3");
+    const bool v3 = (v3_env != nullptr && std::atoi(v3_env) != 0);
     auto close = [](const std::vector<float>& x, const std::vector<float>& y) {
         double worst = 0.0, mag = 1e-30;
         for (size_t i = 0; i < x.size(); ++i) {
@@ -477,14 +487,7 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
         int q8_bad = 0;
         const char* prev_ts = std::getenv("STRATA_TSUM");
         const std::string saved_ts = prev_ts ? prev_ts : "";
-        auto set_ts = [](const char* val) {
-#if defined(_WIN32)
-            _putenv_s("STRATA_TSUM", val ? val : "");
-#else
-            if (val) setenv("STRATA_TSUM", val, 1);
-            else unsetenv("STRATA_TSUM");
-#endif
-        };
+        auto set_ts = [](const char* val) { set_env_var("STRATA_TSUM", val); };
         for (int tt = 1; tt <= T && !q8_bad; ++tt) {
             for (int qinj = 0; qinj < 2 && !q8_bad; ++qinj) {
                 Snapshot snap_ts[2];
@@ -535,11 +538,7 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
             int cf_bad = 0;
             const char* prev_loc = std::getenv("STRATA_QFUSE_HC_LOCAL");
             const std::string saved_loc = prev_loc ? prev_loc : "";
-#if defined(_WIN32)
-            _putenv_s("STRATA_QFUSE_HC_LOCAL", "1");
-#else
-            setenv("STRATA_QFUSE_HC_LOCAL", "1", 1);
-#endif
+            set_env_var("STRATA_QFUSE_HC_LOCAL", "1");
             for (int tt = 1; tt <= T && !cf_bad; ++tt) {
                 std::vector<FusedGrArgs> qa(args.begin(), args.begin() + tt);
                 for (int t = 0; t < tt; ++t) { qa[t].q8_mixed = d_q + (size_t) t * (N / 32) * 36; qa[t].q8_cnt = nullptr; }
@@ -569,11 +568,7 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
                     if (!wrote || std::memcmp(hq.data(), hr.data(), (size_t) tt * (N / 32) * 36) != 0) ++cf_bad;
                 }
             }
-#if defined(_WIN32)
-            _putenv_s("STRATA_QFUSE_HC_LOCAL", "0");
-#else
-            setenv("STRATA_QFUSE_HC_LOCAL", "0", 1);
-#endif
+            set_env_var("STRATA_QFUSE_HC_LOCAL", "0");
             {
                 std::vector<FusedGrArgs> qa(args.begin(), args.begin() + 2);
                 for (int t = 0; t < 2; ++t) { qa[t].q8_mixed = d_q + (size_t) t * (N / 32) * 36; qa[t].q8_cnt = nullptr; }
@@ -585,12 +580,7 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
                 for (size_t i = 0; i < (size_t) 2 * (N / 32) * 36; ++i) untouched = untouched && (hq[i] == 0xa5);
                 if (wrote || !untouched) ++cf_bad;
             }
-#if defined(_WIN32)
-            _putenv_s("STRATA_QFUSE_HC_LOCAL", prev_loc ? saved_loc.c_str() : "");
-#else
-            if (prev_loc) setenv("STRATA_QFUSE_HC_LOCAL", saved_loc.c_str(), 1);
-            else unsetenv("STRATA_QFUSE_HC_LOCAL");
-#endif
+            set_env_var("STRATA_QFUSE_HC_LOCAL", prev_loc ? saved_loc.c_str() : nullptr);
             std::printf("  fused GR counter-free q8_1 (q8_cnt == nullptr), T 1..8, direct/graph + LOCAL=0 guard: %s\n",
                         cf_bad ? "FAIL" : "pass");
             bad += cf_bad;
@@ -607,7 +597,8 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
     // native_quantize_q8_1 makes of `mixed`, nothing outside the written ranges changed, and the counters are back at zero.
     if (!v3) {
         // (STRATA_GRP_REPS=N more repetitions, STRATA_GRP_KEEP_GOING=1 counts every failure instead of stopping at the first: to measure a rare one)
-        const int REPS = std::getenv("STRATA_GRP_REPS") ? std::max(1, std::atoi(std::getenv("STRATA_GRP_REPS"))) : 200;
+        const char* reps_env = std::getenv("STRATA_GRP_REPS");
+        const int REPS = reps_env ? std::max(1, std::atoi(reps_env)) : 200;
         const bool keep_going = std::getenv("STRATA_GRP_KEEP_GOING") != nullptr;
         const size_t B = (size_t) (N / 32) * 36;   // one token's q8_1 image
         uint8_t *d_qa = nullptr, *d_qb = nullptr, *d_qabs = nullptr, *d_ref2 = nullptr;
@@ -744,15 +735,23 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
     return bad;
 }
 
+struct DevPool {
+    std::vector<void*> ptrs;
+    ~DevPool() { for (void* p : ptrs) if (p) (void) cudaFree(p); }
+    template <typename T>
+    T* alloc(size_t bytes, const char* tag) {
+        void* p = nullptr;
+        check(cudaMalloc(&p, bytes), tag);
+        ptrs.push_back(p);
+        return static_cast<T*>(p);
+    }
+};
+
 }  // namespace
 
 int main(int argc, char** argv) {
     // this test compares the default kernels bit for bit; the split read (a default on a 12.0 card since 0.2.7) is STRATA_GR_V3=1 below
-#if defined(_WIN32)
-    if (std::getenv("STRATA_GR_V3") == nullptr) _putenv_s("STRATA_GR_V3", "0");
-#else
-    if (std::getenv("STRATA_GR_V3") == nullptr) setenv("STRATA_GR_V3", "0", 1);
-#endif
+    if (std::getenv("STRATA_GR_V3") == nullptr) set_env_var("STRATA_GR_V3", "0");
     bool selftest = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--selftest") selftest = true;
@@ -800,17 +799,7 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < w_inject.size(); ++i) q_inject[i] = bf16_bits(w_inject[i]);
 
     // ---- device side
-    struct DevPool {
-        std::vector<void*> ptrs;
-        ~DevPool() { for (void* p : ptrs) if (p) (void) cudaFree(p); }
-        template <typename T>
-        T* alloc(size_t bytes, const char* tag) {
-            void* p = nullptr;
-            check(cudaMalloc(&p, bytes), tag);
-            ptrs.push_back(p);
-            return static_cast<T*>(p);
-        }
-    } dev_pool;
+    DevPool dev_pool;
     float* d_R = dev_pool.alloc<float>(R.size() * sizeof(float), "m R");
     float* d_norm = dev_pool.alloc<float>(w_norm.size() * sizeof(float), "m norm");
     uint16_t* d_down = dev_pool.alloc<uint16_t>(q_down.size() * sizeof(uint16_t), "m down");

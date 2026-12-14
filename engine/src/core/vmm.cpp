@@ -99,7 +99,8 @@ bool VmmRange::reserve(uint64_t bytes) {
     if (!a.ok || a.gran == 0 || bytes == 0) return false;
     // Overflow-safe ceiling chunk count and total byte size check.
     const uint64_t n = bytes / a.gran + (bytes % a.gran != 0 ? 1ull : 0ull);
-    if (n == 0 || n > (std::numeric_limits<size_t>::max)() / a.gran) return false;
+    if (n == 0 || n > (std::numeric_limits<size_t>::max)() / a.gran ||
+        n > static_cast<uint64_t>((std::numeric_limits<int64_t>::max)())) return false;
     const size_t total_bytes = (size_t) (n * a.gran);
     CUdeviceptr p = 0;
     if (a.reserve(&p, total_bytes, 0, 0, 0) != CUDA_SUCCESS || p == 0) return false;
@@ -120,9 +121,17 @@ void VmmRange::release() {
         return;
     }
     const Api& a = api();
-    for (int64_t i = 0; i < chunks(); ++i) vmm_chunk_free(unmap(i));
-    if (a.ok && a.gran > 0 && !h_.empty()) {
-        (void) a.free_va((CUdeviceptr) base_, (size_t) ((uint64_t) h_.size() * a.gran));
+    if (a.ok && a.gran > 0) {
+        for (size_t i = 0; i < h_.size(); ++i) {
+            const VmmChunk h = h_[i];
+            if (h == 0) continue;
+            (void) a.unmap((CUdeviceptr) (base_ + (uint64_t) i * a.gran), (size_t) a.gran);
+            h_[i] = 0;
+            (void) a.release((CUmemGenericAllocationHandle) h);
+        }
+        if (!h_.empty()) {
+            (void) a.free_va((CUdeviceptr) base_, (size_t) ((uint64_t) h_.size() * a.gran));
+        }
     }
     base_ = 0;
     h_.clear();
@@ -259,7 +268,9 @@ const Api& api() {
 
 void release_live_bytes(uint64_t gran) {
     uint64_t cur = g_vmm_live_bytes.load(std::memory_order_relaxed);
-    while (cur >= gran && !g_vmm_live_bytes.compare_exchange_weak(cur, cur - gran, std::memory_order_relaxed)) {
+    while (cur > 0) {
+        const uint64_t next = cur >= gran ? cur - gran : 0;
+        if (g_vmm_live_bytes.compare_exchange_weak(cur, next, std::memory_order_relaxed)) break;
     }
 }
 }  // namespace
@@ -309,7 +320,8 @@ bool VmmRange::reserve(uint64_t bytes) {
     if (!a.ok || a.gran == 0 || bytes == 0) return false;
     // Overflow-safe ceiling chunk count and total byte size check.
     const uint64_t n = bytes / a.gran + (bytes % a.gran != 0 ? 1ull : 0ull);
-    if (n == 0 || n > (std::numeric_limits<size_t>::max)() / a.gran) return false;
+    if (n == 0 || n > (std::numeric_limits<size_t>::max)() / a.gran ||
+        n > static_cast<uint64_t>((std::numeric_limits<int64_t>::max)())) return false;
     const size_t total_bytes = (size_t) (n * a.gran);
     void* p = nullptr;
     // Request 2 MiB (granularity) VA alignment on gfx1101 for optimal huge-page TLB coalescing.

@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import os
 import re
 import statistics
@@ -40,6 +41,23 @@ import zlib
 
 PASS, FAIL, SKIP = "pass", "fail", "skip"
 SPEED_PROMPT_P = "Write a long, detailed essay about the history of the printing press, from Gutenberg to the modern day."
+
+_CODE_BLOCK_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.S)
+_DIFF_BLOCK_RE = re.compile(r"```(?:diff|patch)?\s*\n(.*?)```", re.S)
+_VISION_ERR_RE = re.compile(r"image|vision|picture|multimodal|not support", re.I)
+_SCENE_GROUP_RES = tuple(re.compile(g) for g in (r"sun|yellow", r"house|building|home|cottage", r"green|hill|grass|field", r"sky|blue"))
+_BAR_B_RE = re.compile(r"\bB\b")
+
+
+def _finite_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _is_safe_relpath(p):
+    if not p or "\x00" in p or "\\" in p or p.startswith("/") or os.path.isabs(p) or os.path.splitdrive(p)[0]:
+        return False
+    parts = p.split("/")
+    return all(seg not in ("", ".", "..") for seg in parts)
 
 
 # ===================================================================================================== the client
@@ -74,7 +92,7 @@ class Client:
         body.update(extra)
         req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode("utf-8"), headers=self._headers())
         out = {"text": "", "reasoning": "", "tool_calls": [], "finish": None, "ttft": None, "usage": {}, "timings": {}, "error": None}
-        calls = {}
+        text_parts, reasoning_parts, calls = [], [], {}
         t0 = time.monotonic()
         try:
             with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
@@ -97,19 +115,21 @@ class Client:
                         d = ch.get("delta") or {}
                         got = False
                         if d.get("content"):
-                            out["text"] += d["content"]
+                            text_parts.append(d["content"])
                             got = True
                         rc = d.get("reasoning_content") or d.get("reasoning")
                         if rc:
-                            out["reasoning"] += rc
+                            reasoning_parts.append(rc)
                             got = True
                         for tc in d.get("tool_calls") or []:
-                            slot = calls.setdefault(tc.get("index", 0), {"id": None, "name": "", "arguments": ""})
+                            slot = calls.setdefault(tc.get("index", 0), {"id": None, "name": [], "arguments": []})
                             if tc.get("id"):
                                 slot["id"] = tc["id"]
                             fn = tc.get("function") or {}
-                            slot["name"] += fn.get("name") or ""
-                            slot["arguments"] += fn.get("arguments") or ""
+                            if fn.get("name"):
+                                slot["name"].append(fn["name"])
+                            if fn.get("arguments"):
+                                slot["arguments"].append(fn["arguments"])
                             got = True
                         if got and out["ttft"] is None:
                             out["ttft"] = time.monotonic() - t0
@@ -124,7 +144,9 @@ class Client:
         except Exception as e:  # noqa: BLE001 (a dead or stalled server shows up as many exceptions)
             out["error"] = "%s: %s" % (type(e).__name__, str(e)[:200])
         out["wall"] = time.monotonic() - t0
-        out["tool_calls"] = [{"id": c["id"] or "call_%d" % i, "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}}
+        out["text"] = "".join(text_parts)
+        out["reasoning"] = "".join(reasoning_parts)
+        out["tool_calls"] = [{"id": c["id"] or "call_%d" % i, "type": "function", "function": {"name": "".join(c["name"]), "arguments": "".join(c["arguments"])}}
                              for i, c in sorted(calls.items())]
         u, t = out["usage"], out["timings"]
         out["prompt_tokens"] = u.get("prompt_tokens")
@@ -133,7 +155,7 @@ class Client:
         out["cached"] = cached if cached is not None else t.get("cache_n")
         out["prefill_tps"] = t.get("prompt_per_second")
         out["decode_tps"] = t.get("predicted_per_second")
-        if not out["decode_tps"] and out["completion_tokens"] and out["ttft"] is not None and (out["wall"] - out["ttft"]) > 1e-9 and out["completion_tokens"] > 3:
+        if not out["decode_tps"] and _finite_num(out["completion_tokens"]) and out["ttft"] is not None and (out["wall"] - out["ttft"]) > 1e-9 and out["completion_tokens"] > 3:
             out["decode_tps"] = (out["completion_tokens"] - 1) / (out["wall"] - out["ttft"])
         return out
 
@@ -162,12 +184,13 @@ class Recorder:
 
     def summary(self):
         def med(key, cond=lambda r: True):
-            v = [r[key] for r in self.reqs if r.get(key) and not r.get("error") and cond(r)]
+            v = [r[key] for r in self.reqs if _finite_num(r.get(key)) and r[key] and not r.get("error") and cond(r)]
             return round(statistics.median(v), 1) if v else None
-        return {"requests": len(self.reqs), "prefill_tps": med("prefill_tps", lambda r: (r.get("prompt_tokens") or 0) >= 200 and (r.get("cached") or 0) < (r.get("prompt_tokens") or 0) * 0.5),
+        ok_reqs = [r for r in self.reqs if not r.get("error")]
+        return {"requests": len(self.reqs), "prefill_tps": med("prefill_tps", lambda r: _finite_num(r.get("prompt_tokens")) and r["prompt_tokens"] >= 200 and (r.get("cached") if _finite_num(r.get("cached")) else 0) < r["prompt_tokens"] * 0.5),
                 "decode_tps": med("decode_tps"), "ttft_s": med("ttft"),
-                "cached_tokens": sum(r.get("cached") or 0 for r in self.reqs if not r.get("error")),
-                "prompt_tokens": sum(r.get("prompt_tokens") or 0 for r in self.reqs if not r.get("error")),
+                "cached_tokens": sum(r["cached"] for r in ok_reqs if _finite_num(r.get("cached"))),
+                "prompt_tokens": sum(r["prompt_tokens"] for r in ok_reqs if _finite_num(r.get("prompt_tokens"))),
                 "empty": self.empty, "looping": self.loops, "truncated": self.trunc, "errors": self.errors}
 
 
@@ -199,7 +222,7 @@ def case_result(rec, ok, notes, extra=None):
 
 # ===================================================================================================== running code from a model
 def code_blocks(text):
-    blocks = re.findall(r"```(?:python|py)?\s*\n(.*?)```", text, re.S)
+    blocks = _CODE_BLOCK_RE.findall(text)
     return blocks or ([text] if "def " in text else [])
 
 
@@ -297,7 +320,7 @@ def case_coding(c, a):
     src = big_file(100)
     r = ask("Here is a Python file of %d lines.\n\n```python\n%s\n```\n\nChange f057 so that it returns x * 3 instead of adding a number. "
             "Reply with ONLY a unified diff (a ```diff block with @@ hunks and 2 lines of context), nothing else." % (len(src.split("\n")), src), cap=700)
-    diffs = re.findall(r"```(?:diff|patch)?\s*\n(.*?)```", r["text"], re.S) or [r["text"]]
+    diffs = _DIFF_BLOCK_RE.findall(r["text"]) or [r["text"]]
     new, msg = None, "no diff"
     for dtext in diffs:
         new, msg = apply_unified_diff(src, dtext)
@@ -345,8 +368,13 @@ class Repo:
 
     def run_tests(self):
         with tempfile.TemporaryDirectory() as d:
+            root = os.path.realpath(d)
             for p, t in self.files.items():
-                full = os.path.join(d, p)
+                if not _is_safe_relpath(p):
+                    continue
+                full = os.path.realpath(os.path.join(root, p))
+                if not full.startswith(root + os.sep):
+                    continue
                 os.makedirs(os.path.dirname(full), exist_ok=True)
                 with open(full, "w", encoding="utf-8") as f:
                     f.write(t)
@@ -361,7 +389,7 @@ class Repo:
             return self.files.get(str(args.get("path", "")), "error: no such file")
         if name == "write_file":
             p = str(args.get("path", ""))
-            if not p or p.startswith("/") or ".." in p:
+            if not _is_safe_relpath(p):
                 return "error: bad path"
             self.files[p] = str(args.get("content", ""))
             return "wrote %d bytes to %s" % (len(self.files[p]), p)
@@ -455,28 +483,41 @@ FONT = {k: v.replace(" ", "") for k, v in _FONT_ROWS.items()}
 class Img:
     def __init__(self, w, h, bg=(255, 255, 255)):
         self.w, self.h = w, h
-        self.px = [list(bg) for _ in range(w * h)]
+        self.px = bytearray(bg) * (w * h)
 
     def rect(self, x0, y0, x1, y1, col):
+        xa, xb = max(0, x0), min(self.w, x1)
+        if xa >= xb:
+            return
+        span = bytes(col) * (xb - xa)
+        stride, px = self.w * 3, self.px
+        xa3, xb3 = xa * 3, xb * 3
         for y in range(max(0, y0), min(self.h, y1)):
-            row = y * self.w
-            for x in range(max(0, x0), min(self.w, x1)):
-                self.px[row + x] = list(col)
+            off = y * stride
+            px[off + xa3:off + xb3] = span
 
     def circle(self, cx, cy, r, col):
+        cb, r2, stride, px = bytes(col), r * r, self.w * 3, self.px
+        xa, xb = max(0, cx - r), min(self.w, cx + r + 1)
         for y in range(max(0, cy - r), min(self.h, cy + r + 1)):
-            for x in range(max(0, cx - r), min(self.w, cx + r + 1)):
-                if (x - cx) ** 2 + (y - cy) ** 2 <= r * r:
-                    self.px[y * self.w + x] = list(col)
+            dy2, off = (y - cy) ** 2, y * stride
+            for x in range(xa, xb):
+                if (x - cx) ** 2 + dy2 <= r2:
+                    idx = off + x * 3
+                    px[idx:idx + 3] = cb
 
     def tri(self, x0, y0, x1, y1, x2, y2, col):
+        cb, stride, px = bytes(col), self.w * 3, self.px
+        xa, xb = max(0, min(x0, x1, x2)), min(self.w, max(x0, x1, x2) + 1)
         for y in range(max(0, min(y0, y1, y2)), min(self.h, max(y0, y1, y2) + 1)):
-            for x in range(max(0, min(x0, x1, x2)), min(self.w, max(x0, x1, x2) + 1)):
+            off = y * stride
+            for x in range(xa, xb):
                 d1 = (x - x1) * (y0 - y1) - (x0 - x1) * (y - y1)
                 d2 = (x - x2) * (y1 - y2) - (x1 - x2) * (y - y2)
                 d3 = (x - x0) * (y2 - y0) - (x2 - x0) * (y - y0)
                 if not ((d1 < 0 or d2 < 0 or d3 < 0) and (d1 > 0 or d2 > 0 or d3 > 0)):
-                    self.px[y * self.w + x] = list(col)
+                    idx = off + x * 3
+                    px[idx:idx + 3] = cb
 
     def text(self, x, y, s, scale=4, col=(0, 0, 0)):
         for ch in s.upper():
@@ -490,7 +531,8 @@ class Img:
             x += 6 * scale
 
     def png(self):
-        raw = b"".join(b"\x00" + bytes(v for p in self.px[y * self.w:(y + 1) * self.w] for v in p) for y in range(self.h))
+        stride = self.w * 3
+        raw = b"".join(b"\x00" + bytes(self.px[y * stride:(y + 1) * stride]) for y in range(self.h))
 
         def chunk(t, d):
             c = struct.pack(">I", len(d)) + t + d
@@ -554,12 +596,11 @@ def case_vision(c, a):
         return c.chat([{"role": "user", "content": content}], temperature=0, max_tokens=500, reasoning_effort="none")
 
     first = ask([img_scene()], "Describe this picture in two or three sentences.")
-    if first.get("error") and re.search(r"image|vision|picture|multimodal|not support", first["error"], re.I):
+    if first.get("error") and _VISION_ERR_RE.search(first["error"]):
         return {"verdict": SKIP, "notes": ["the server has no picture reader (start it with --vision on): " + first["error"][:120]], "requests": 1}
     rec.add(first)
     t = first["text"].lower()
-    groups = [r"sun|yellow", r"house|building|home|cottage", r"green|hill|grass|field", r"sky|blue"]
-    hit = sum(1 for g in groups if re.search(g, t))
+    hit = sum(1 for g in _SCENE_GROUP_RES if g.search(t))
     notes.append("describe: %d of 4 key facts (sun, house, green ground, sky)" % hit)
     ok &= hit >= 3
     r = ask([img_screenshot()], "Read the text in this screenshot. List the order number, the total and the status.")
@@ -571,7 +612,7 @@ def case_vision(c, a):
     r = ask([img_chart()], "This is a bar chart with three bars A, B and C. Which bar is the tallest and what value is written above it?")
     rec.add(r)
     t = r["text"]
-    good = bool(re.search(r"\bB\b", t)) and "9" in t
+    good = bool(_BAR_B_RE.search(t)) and "9" in t
     notes.append("chart: " + ("B, 9" if good else "FAIL: " + t[:80].replace("\n", " ")))
     ok &= good
     r = ask([img_circle(), img_square()], "Compare the two images. What shape and colour is in each?")
@@ -615,13 +656,15 @@ def case_longdoc(c, a):
         q = "Answer from the report above in two short lines. 1) Who is the harbour master? 2) What is the call sign of the relay station?"
         r = c.chat([{"role": "user", "content": doc + "\n\n" + q}], temperature=0, max_tokens=120, reasoning_effort="none")
         rec.add(r)
-        if r.get("prompt_tokens") and r["prompt_tokens"] > 0:
+        if _finite_num(r.get("prompt_tokens")) and r["prompt_tokens"] > 0:
             cpt = max(0.5, min(20.0, len(doc) / r["prompt_tokens"]))
         t = r["text"].lower()
         good = "moreau" in t and "kelvin" in t and not r.get("error")
+        ptps = r["prefill_tps"] if _finite_num(r.get("prefill_tps")) else None
+        ttft = r["ttft"] if _finite_num(r.get("ttft")) else 0.0
         notes.append("%dK-class: %s (%s tokens, prefill %s tok/s, first token %.0f s)" % (tokens // 1024, "right" if good else "FAIL: " + (r.get("error") or r["text"][:60]).replace("\n", " "),
-                                                                                  r.get("prompt_tokens"), r.get("prefill_tps") and round(r["prefill_tps"]), r.get("ttft") or 0))
-        extra["prefill_%dk_tps" % round(tokens / 1000)] = r.get("prefill_tps") and round(r["prefill_tps"], 1)
+                                                                                  r.get("prompt_tokens"), round(ptps) if ptps is not None else None, ttft))
+        extra["prefill_%dk_tps" % round(tokens / 1000)] = round(ptps, 1) if ptps is not None else None
         ok &= good
     return case_result(rec, ok, notes, extra)
 
@@ -658,6 +701,8 @@ def case_parallel(c, a):
 
         def client(i):
             w = words[i % len(words)] + str(i)
+            suffix = str((i + 1) % 8)
+            other_res = [(o, re.compile(r"\b%s\b" % re.escape(o))) for other in words for o in (other + suffix,) if o != w]
             jobs = [
                 ("Your secret word is %s. Repeat the secret word once, then name the capital of France in one sentence." % w, 160),
                 ("Your secret word is %s. Write a Python function that reverses a string, in a code block, and end the reply with the secret word." % w, 400),
@@ -675,9 +720,8 @@ def case_parallel(c, a):
                 if w not in t:
                     with shared_lock:
                         cross.append("client %d (job %d): its secret word %s is missing; reply starts: %r" % (i, (i + k) % 3, w, r["text"][:80]))
-                for other in words:
-                    o = other + str((i + 1) % 8)
-                    if o != w and re.search(r"\b%s\b" % re.escape(o), t):
+                for o, o_re in other_res:
+                    if o_re.search(t):
                         with shared_lock:
                             cross.append("client %d: the reply names another client's word %s" % (i, o))
         t0 = time.monotonic()
@@ -688,12 +732,12 @@ def case_parallel(c, a):
             t.join()
         wall = time.monotonic() - t0
         allr = [r for rc in recs for r in rc.reqs if not r.get("error")]
-        toks = sum(r.get("completion_tokens") or 0 for r in allr)
-        dec = [r["decode_tps"] for r in allr if r.get("decode_tps")]
-        walls = [r["wall"] for r in allr]
+        toks = sum(r["completion_tokens"] for r in allr if _finite_num(r.get("completion_tokens")))
+        dec = [r["decode_tps"] for r in allr if _finite_num(r.get("decode_tps")) and r["decode_tps"] > 0]
+        walls = [r["wall"] for r in allr if _finite_num(r.get("wall"))]
         stall = bool(walls) and max(walls) > 6 * max(statistics.median(walls), 5.0)
         lvl = {"clients": n, "wall_s": round(wall, 1), "requests": sum(len(rc.reqs) for rc in recs), "completion_tokens": toks,
-               "throughput_tps": round(toks / wall, 1) if wall else None, "decode_tps_median": round(statistics.median(dec), 1) if dec else None,
+               "throughput_tps": round(toks / wall, 1) if wall > 0 else None, "decode_tps_median": round(statistics.median(dec), 1) if dec else None,
                "slowest_request_s": round(max(walls), 1) if walls else None, "errors": len(errors), "cross_talk": len(cross), "stall": stall,
                "empty": sum(rc.empty for rc in recs), "truncated": sum(rc.trunc for rc in recs), "looping": sum(rc.loops for rc in recs)}
         # decode burst: n clients, the same short prompt, 200 tokens each: total decode throughput of the engine at this concurrency
@@ -710,8 +754,8 @@ def case_parallel(c, a):
         for t in bth:
             t.join()
         bwall = time.monotonic() - bt0
-        btoks = sum(r.get("completion_tokens") or 0 for r in bres if not r.get("error"))
-        lvl["burst_tps"] = round(btoks / bwall, 1) if bwall else None
+        btoks = sum(r["completion_tokens"] for r in bres if not r.get("error") and _finite_num(r.get("completion_tokens")))
+        lvl["burst_tps"] = round(btoks / bwall, 1) if bwall > 0 else None
         lvl["burst_errors"] = sum(1 for r in bres if r.get("error"))
         lvl["cross_samples"] = cross[:3]
         results[str(n)] = lvl
@@ -734,7 +778,11 @@ CASES = {"coding": case_coding, "agent": case_agent, "vision": case_vision, "lon
 
 # ===================================================================================================== table
 def fmt(v, d=1):
-    return "-" if v is None else ("%.*f" % (d, v) if isinstance(v, float) else str(v))
+    if v is None:
+        return "-"
+    if isinstance(v, float) and not isinstance(v, bool):
+        return "-" if not math.isfinite(v) else ("%.*f" % (d, v))
+    return str(v)
 
 
 def markdown(res, title="Usage suite"):
@@ -759,12 +807,12 @@ def run_suite(url, model=None, key=None, cases=None, **kw):
     c.find_model()
     res = {"url": url, "model": c.model, "started": time.strftime("%Y-%m-%d %H:%M:%S"), "cases": {}}
     for name in cases or list(CASES):
-        t0 = time.time()
+        t0 = time.monotonic()
         try:
             r = CASES[name](c, a)
         except Exception as e:  # noqa: BLE001 (one broken case must not end the suite)
             r = {"verdict": FAIL, "notes": ["suite error: %s: %s" % (type(e).__name__, e)]}
-        r["seconds"] = round(time.time() - t0)
+        r["seconds"] = round(time.monotonic() - t0)
         res["cases"][name] = r
         print("[%s] %-9s %-5s %4ds  %s" % (time.strftime("%H:%M:%S"), name, r["verdict"].upper(), r["seconds"], "; ".join(r.get("notes") or [])[:200]), flush=True)
     res["verdict"] = FAIL if any(r["verdict"] == FAIL for r in res["cases"].values()) else PASS
@@ -794,6 +842,8 @@ def main(argv=None):
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp_path, path_str)
         except BaseException:
             try:
@@ -803,7 +853,7 @@ def main(argv=None):
             raise
 
     if a.out:
-        _atomic_write(a.out, json.dumps(res, indent=1, sort_keys=True))
+        _atomic_write(a.out, json.dumps(res, indent=1, sort_keys=True, allow_nan=False))
     md = markdown(res)
     if a.md:
         _atomic_write(a.md, md)

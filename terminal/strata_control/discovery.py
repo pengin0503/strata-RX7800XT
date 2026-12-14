@@ -30,6 +30,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from strata_control import atomic
+
 # What setup still has to fetch for an installed model whose helper files are gone (setup.py: tools/mtp_fetch.py reads the 31 MTP tensors of
 # the pinned checkpoint, 5.214 GB, and packs them into a 0.9 GB draft layer; the picture reader is one 0.9 GB file).
 MTP_FETCH_GB = 5.2
@@ -136,13 +138,6 @@ def own_settings_file(environ=None, *, windows: bool | None = None, home: Path |
     return Path(environ.get("XDG_CONFIG_HOME") or str(home / ".config")) / "strata" / "settings.json"
 
 
-def has_configs(directory: Path) -> bool:
-    try:
-        return directory.is_dir() and any(_is_config(p) for p in directory.iterdir())
-    except OSError:
-        return False
-
-
 def _is_config(path: Path) -> bool:
     n = path.name
     return n.startswith("strata-") and n.endswith(".json") and not n.endswith(".shared-settings.json") and len(n) > len("strata-.json")
@@ -208,7 +203,7 @@ def places(*, here: Path | None = None, explicit: str | os.PathLike | None = Non
         seen.add(key)
         n = len(config_files(path))
         if n:
-            out.append(Place(path if source == "here" else (resolved if path.exists() else path), source, n))
+            out.append(Place(path if source == "here" else resolved, source, n))
     return out
 
 
@@ -257,7 +252,7 @@ def _write_data_dir(file: Path, folder: str, at: float) -> bool:
             fh.write(json.dumps(current, indent=1))
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(temp, file)
+        atomic.replace(temp, file)
         temp = None
         return True
     except OSError:
@@ -534,9 +529,11 @@ def prepared_beside(gguf: Path, data_dirs: Iterable[str | os.PathLike[str] | Non
             if (data / "mtp" / "rt" / "experts.bin").is_file():
                 out["mtp"] = data / "mtp" / "rt"
             # the picture reader in any models level of the nest (innermost first, as before), then beside the model
-            for cand in [c for level in levels for c in sorted(level.glob("mmproj*.gguf"))] + sorted(folder.glob("mmproj*.gguf")):
-                out["mmproj"] = cand
-                break
+            for search_dir in (*levels, folder):
+                cands = sorted(search_dir.glob("mmproj*.gguf"))
+                if cands:
+                    out["mmproj"] = cands[0]
+                    break
             break
     others = [Path(d) for d in data_dirs if d]
     if out["mtp"] is None:
@@ -560,37 +557,6 @@ def prepared_beside(gguf: Path, data_dirs: Iterable[str | os.PathLike[str] | Non
                 out["mmproj"] = found
                 break
     return out
-
-
-def config_backends(cfg: dict) -> tuple[str, ...]:
-    """Compute backend(s) referenced by a run config ("hip", "cuda", "sycl", "metal"), for heterogeneous multi-GPU awareness."""
-    if not isinstance(cfg, dict):
-        return ()
-    found: list[str] = []
-    def _add(raw: str | None) -> None:
-        low = str(raw or "").strip().lower()
-        mapped = ("hip" if low.startswith(("hip", "rocm", "amd")) else
-                  "cuda" if low.startswith(("cuda", "nvidia")) else
-                  "sycl" if low.startswith(("sycl", "intel")) else
-                  "metal" if low.startswith(("metal", "apple")) else None)
-        if mapped and mapped not in found:
-            found.append(mapped)
-    def _env_active(mapping: dict, key: str) -> bool:
-        if key not in mapping or mapping[key] is None:
-            return False
-        val = str(mapping[key]).strip().lower()
-        return val not in ("", "-1", "none", "nodevfiles")
-    _add(cfg.get("backend"))
-    _add(cfg.get("engine_backend"))
-    args = [str(a) for a in cfg.get("args") or []]
-    _add(_flag_value(args, "--backend"))
-    env = cfg.get("env")
-    if isinstance(env, dict):
-        if any(_env_active(env, k) for k in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HSA_OVERRIDE_GFX_VERSION")):
-            _add("hip")
-        if _env_active(env, "CUDA_VISIBLE_DEVICES"):
-            _add("cuda")
-    return tuple(found)
 
 
 def run_config_for(gguf: Path, install_places: list[Place]) -> Path | None:

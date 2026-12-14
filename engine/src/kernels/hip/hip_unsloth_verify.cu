@@ -16,7 +16,6 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_bfloat16.h>
 
-#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -95,41 +94,6 @@ constexpr int8_t kHostIq4nl[16] = {
 constexpr int8_t kHostFp4[16] = {
     0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
 };
-
-// Lock-free per-device hipDeviceProp_t cache (0 = empty, 1 = populating, 2 = ready)
-hipError_t cached_hip_device_properties(int ordinal, hipDeviceProp_t& out) {
-    constexpr int kMaxCachedDevices = 16;
-    static hipDeviceProp_t props[kMaxCachedDevices]{};
-    static std::atomic<int> state[kMaxCachedDevices]{};
-    if (ordinal < 0 || ordinal >= kMaxCachedDevices) {
-        return hipGetDeviceProperties(&out, ordinal);
-    }
-    int st = state[ordinal].load(std::memory_order_acquire);
-    if (st == 2) {
-        out = props[ordinal];
-        return hipSuccess;
-    }
-    int expected = 0;
-    if (state[ordinal].compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
-        hipDeviceProp_t tmp{};
-        const hipError_t e = hipGetDeviceProperties(&tmp, ordinal);
-        if (e == hipSuccess) {
-            props[ordinal] = tmp;
-            state[ordinal].store(2, std::memory_order_release);
-            out = tmp;
-        } else {
-            state[ordinal].store(0, std::memory_order_release);
-        }
-        return e;
-    }
-    while ((st = state[ordinal].load(std::memory_order_acquire)) == 1) {
-    }
-    if (st == 2) {
-        out = props[ordinal];
-        return hipSuccess;
-    }
-    return hipGetDeviceProperties(&out, ordinal);
-}
 
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "hip_unsloth_verify requires RDNA3 Wave32 (gfx1101)");
@@ -315,6 +279,16 @@ void fill_random_quant_rows(int ty, uint8_t* dst, int n_rows, int n_cols, std::m
     }
 }
 
+inline void host_k4_scale_min(const uint8_t* scales, int j, int& sc, int& m) {
+    if (j < 4) {
+        sc = scales[j] & 63;
+        m  = scales[j + 4] & 63;
+    } else {
+        sc = (scales[j + 4] & 0xF) | ((scales[j - 4] >> 6) << 4);
+        m  = (scales[j + 4] >> 4)  | ((scales[j] >> 6) << 4);
+    }
+}
+
 // Host FP64 dequantizer for exact reference
 void host_dequant_row(int ty, const uint8_t* row, int K, double* out, const std::vector<uint32_t>& iq3_grid) {
     if (ty == 8) {
@@ -323,40 +297,26 @@ void host_dequant_row(int ty, const uint8_t* row, int K, double* out, const std:
             const double d = __half2float(blks[b].d);
             for (int i = 0; i < 32; ++i) out[b * 32 + i] = d * static_cast<double>(blks[b].qs[i]);
         }
-    } else if (ty == 12) {
-        const auto* blks = reinterpret_cast<const block_q4_K*>(row);
+    } else if (ty == 12 || ty == 13) {
         for (int b = 0; b < K / 256; ++b) {
-            const float2 dm = __half22float2(blks[b].dm);
-            for (int j = 0; j < 8; ++j) {
-                int sc, m;
-                if (j < 4) { sc = blks[b].scales[j] & 63; m = blks[b].scales[j + 4] & 63; }
-                else {
-                    sc = (blks[b].scales[j + 4] & 0xF) | ((blks[b].scales[j - 4] >> 6) << 4);
-                    m  = (blks[b].scales[j + 4] >> 4)  | ((blks[b].scales[j] >> 6) << 4);
-                }
-                const uint8_t* qs = blks[b].qs + (j >> 1) * 32;
-                const int sh = (j & 1) * 4;
-                for (int i = 0; i < 32; ++i) {
-                    const int q = (qs[i] >> sh) & 0xF;
-                    out[b * 256 + j * 32 + i] = static_cast<double>(dm.x) * sc * q - static_cast<double>(dm.y) * m;
-                }
+            const uint8_t* scales = nullptr;
+            const uint8_t* qbase = nullptr;
+            const uint8_t* qh = nullptr;
+            float2 dm{};
+            if (ty == 12) {
+                const auto& blk = reinterpret_cast<const block_q4_K*>(row)[b];
+                dm = __half22float2(blk.dm); scales = blk.scales; qbase = blk.qs;
+            } else {
+                const auto& blk = reinterpret_cast<const block_q5_K*>(row)[b];
+                dm = __half22float2(blk.dm); scales = blk.scales; qbase = blk.qs; qh = blk.qh;
             }
-        }
-    } else if (ty == 13) {
-        const auto* blks = reinterpret_cast<const block_q5_K*>(row);
-        for (int b = 0; b < K / 256; ++b) {
-            const float2 dm = __half22float2(blks[b].dm);
             for (int j = 0; j < 8; ++j) {
                 int sc, m;
-                if (j < 4) { sc = blks[b].scales[j] & 63; m = blks[b].scales[j + 4] & 63; }
-                else {
-                    sc = (blks[b].scales[j + 4] & 0xF) | ((blks[b].scales[j - 4] >> 6) << 4);
-                    m  = (blks[b].scales[j + 4] >> 4)  | ((blks[b].scales[j] >> 6) << 4);
-                }
-                const uint8_t* qs = blks[b].qs + (j >> 1) * 32;
+                host_k4_scale_min(scales, j, sc, m);
+                const uint8_t* qs = qbase + (j >> 1) * 32;
                 const int sh = (j & 1) * 4;
                 for (int i = 0; i < 32; ++i) {
-                    const int q = ((qs[i] >> sh) & 0xF) | (((blks[b].qh[i] >> j) & 1) << 4);
+                    const int q = ((qs[i] >> sh) & 0xF) | (qh ? (((qh[i] >> j) & 1) << 4) : 0);
                     out[b * 256 + j * 32 + i] = static_cast<double>(dm.x) * sc * q - static_cast<double>(dm.y) * m;
                 }
             }
@@ -482,7 +442,7 @@ int main() {
     int dev = 0;
     hipDeviceProp_t prop{};
     HIP_CHECK(hipGetDevice(&dev));
-    HIP_CHECK(cached_hip_device_properties(dev, prop));
+    HIP_CHECK(hipGetDeviceProperties(&prop, dev));
     std::printf("=== HIP Unsloth Parity & Benchmark Harness ===\n");
     std::printf("Device %d: %s | gcnArchName: %s | CUs: %d | WMMA=%d | EXP8_AUTO=%d\n\n",
                 dev, prop.name, prop.gcnArchName, prop.multiProcessorCount,

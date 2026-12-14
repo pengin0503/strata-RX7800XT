@@ -10,6 +10,7 @@ from __future__ import annotations
 import errno
 import os
 import re
+import stat
 from pathlib import Path
 
 WINDOWS = os.name == "nt"
@@ -47,6 +48,12 @@ if WINDOWS:
     _advapi.LookupPrivilegeValueW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p]
     _advapi.AdjustTokenPrivileges.argtypes = [wintypes.HANDLE, wintypes.BOOL, ctypes.c_void_p, wintypes.DWORD,
                                               ctypes.c_void_p, ctypes.c_void_p]
+    _advapi.LookupAccountSidW.argtypes = [
+        wintypes.LPCWSTR, ctypes.c_void_p, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD)]
+    _kernel.GetVolumeInformationW.argtypes = [
+        wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR, wintypes.DWORD]
 
 _SE_FILE_OBJECT = 1
 _DACL = 0x4
@@ -60,6 +67,10 @@ _OWNER = 0x1
 _TOKEN_USER = 1
 _SDDL_REVISION_1 = 1
 _sid_cache: str | None = None
+_SDDL_ENTRY_RE = re.compile(r"\(([^()]*)\)")
+_PRIVILEGED_ADMIN_SID_RE = re.compile(r"S-1-5-21-[0-9-]+-500")
+_PRIVILEGED_SIDS = frozenset({"S-1-5-18", "S-1-5-32-544", "S-1-3-4", "S-1-3-0", "S-1-3-1"})
+_PRIVILEGED_ALIASES = frozenset({"SY", "BA", "OW", "CO", "CG", "LA"})
 
 
 def _winerr(what: str, code: int | None = None) -> OSError:
@@ -114,10 +125,11 @@ def restrict_to_current_user(path: str | os.PathLike, *, directory: bool | None 
     directory) and drop every inherited entry.
     """
     path = os.fspath(path)
-    if os.path.islink(path):
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
         raise OSError(errno.ELOOP, "Refusing to change permissions on symlink", path)
     if directory is None:
-        directory = os.path.isdir(path)
+        directory = stat.S_ISDIR(st.st_mode)
     if not WINDOWS:
         os.chmod(path, 0o700 if directory else 0o600)
         return
@@ -182,7 +194,7 @@ def is_private(path: str | os.PathLike) -> bool:
         return True                                   # FAT / exFAT: there are no permissions to check
     sddl = dacl_sddl(path)
     head = sddl.split("(", 1)[0]
-    entries = re.findall(r"\(([^()]*)\)", sddl)
+    entries = _SDDL_ENTRY_RE.findall(sddl)
     if not head.startswith("D:") or "P" not in head[2:] or len(entries) != 1:
         return False
     fields = entries[0].split(";")
@@ -213,10 +225,7 @@ def volume_has_acls(path: str | os.PathLike) -> bool:
         if not drive:
             return True
         flags = wintypes.DWORD()
-        fn = _kernel.GetVolumeInformationW
-        fn.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p,
-                       ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR, wintypes.DWORD]
-        if not fn(drive.rstrip("\\") + "\\", None, 0, None, None, ctypes.byref(flags), None, 0):
+        if not _kernel.GetVolumeInformationW(drive.rstrip("\\") + "\\", None, 0, None, None, ctypes.byref(flags), None, 0):
             return True
         return bool(flags.value & 0x00000008)         # FILE_PERSISTENT_ACLS
     except (OSError, ValueError):
@@ -250,8 +259,7 @@ def _string_sid(trustee: str) -> str:
 
 def _is_privileged_sid(sid: str) -> bool:
     """SYSTEM, the Administrators group, the built-in Administrator account (RID 500, SDDL "LA"), OWNER RIGHTS / CREATOR OWNER / GROUP."""
-    return sid in ("S-1-5-18", "S-1-5-32-544", "S-1-3-4", "S-1-3-0", "S-1-3-1") or \
-        re.fullmatch(r"S-1-5-21-[0-9-]+-500", sid) is not None
+    return sid in _PRIVILEGED_SIDS or _PRIVILEGED_ADMIN_SID_RE.fullmatch(sid) is not None
 
 
 def unshared_offenders(sddl: str) -> list[str]:
@@ -260,15 +268,21 @@ def unshared_offenders(sddl: str) -> list[str]:
     as LA).  An inherit-only entry (flag IO) is for the children of a folder, not for the folder, and is left out."""
     me = current_user_sid().upper()
     out: list[str] = []
-    for entry in re.findall(r"\(([^()]*)\)", sddl):
+    for entry in _SDDL_ENTRY_RE.findall(sddl):
         fields = entry.split(";")
-        if len(fields) < 6 or fields[0] not in ("A", "OA") or "IO" in re.findall("..", fields[1].upper()):
+        if len(fields) < 6 or fields[0] not in ("A", "OA"):
             continue
-        sid = _string_sid(fields[5])
-        if sid == me or _is_privileged_sid(sid) or fields[5].upper() in ("SY", "BA", "OW", "CO", "CG", "LA"):
+        flags = fields[1].upper()
+        if any(flags[i:i + 2] == "IO" for i in range(0, len(flags) - 1, 2)):
             continue
-        if fields[5] not in out:
-            out.append(fields[5])
+        trustee = fields[5]
+        if trustee.upper() in _PRIVILEGED_ALIASES:
+            continue
+        sid = _string_sid(trustee)
+        if sid == me or _is_privileged_sid(sid):
+            continue
+        if trustee not in out:
+            out.append(trustee)
     return out
 
 
@@ -283,10 +297,7 @@ def account_name(trustee: str) -> str:
     try:
         name, domain = ctypes.create_unicode_buffer(256), ctypes.create_unicode_buffer(256)
         n, d, use = wintypes.DWORD(256), wintypes.DWORD(256), wintypes.DWORD()
-        lookup = _advapi.LookupAccountSidW
-        lookup.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
-                           wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD)]
-        if lookup(None, pointer, name, ctypes.byref(n), domain, ctypes.byref(d), ctypes.byref(use)):
+        if _advapi.LookupAccountSidW(None, pointer, name, ctypes.byref(n), domain, ctypes.byref(d), ctypes.byref(use)):
             return f"{domain.value}\\{name.value}" if domain.value else name.value
         return trustee
     finally:
@@ -330,23 +341,23 @@ def private_mkdir(path: str | os.PathLike, *, parents: bool = False, exist_ok: b
     target = Path(path)
     missing = []
     probe = target
-    while not probe.exists() and not probe.is_symlink() and probe != probe.parent:
-        missing.append(probe)
-        if not parents:
+    while probe != probe.parent:
+        try:
+            probe.lstat()
             break
-        probe = probe.parent
+        except (FileNotFoundError, NotADirectoryError):
+            missing.append(probe)
+            if not parents:
+                break
+            probe = probe.parent
+        except OSError:
+            break
     if not WINDOWS:
         target.mkdir(mode=0o700, parents=parents, exist_ok=exist_ok)
-        for folder in reversed(missing):
+        for folder in (reversed(missing) if missing else (target,)):
             try:
-                if not folder.is_symlink():
+                if not stat.S_ISLNK(folder.lstat().st_mode):
                     os.chmod(folder, 0o700)
-            except OSError as e:
-                if e.errno != errno.EROFS:
-                    raise
-        if not missing and not target.is_symlink():
-            try:
-                os.chmod(target, 0o700)
             except OSError as e:
                 if e.errno != errno.EROFS:
                     raise
@@ -473,28 +484,32 @@ def repair_access(path: str | os.PathLike, *, tree: bool = True) -> bool:
     out by someone else's elevated process cannot do it, and this returns False (the caller shows the plain message).
     Windows only; elsewhere there is nothing to repair. Refuses anything outside the user's own folders.
     """
-    if not WINDOWS or not is_users_own(path):
+    target = Path(path)
+    if not WINDOWS or target.is_symlink() or not is_users_own(target):
         return False
     _enable_privilege("SeTakeOwnershipPrivilege")
     _enable_privilege("SeRestorePrivilege")
     fixed = True
-    target = Path(path)
-    if target.is_symlink():
-        return False
+    is_dir = target.is_dir()
     try:
-        restrict_to_current_user(target, directory=target.is_dir())
+        restrict_to_current_user(target, directory=is_dir)
     except OSError:
         fixed = False
-    if tree and fixed and target.is_dir():
+    if tree and fixed and is_dir:
         try:
             for dirpath, dirnames, filenames in os.walk(target):
                 dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
-                for name in dirnames + filenames:
+                for name in dirnames:
+                    try:
+                        restrict_to_current_user(os.path.join(dirpath, name), directory=True)
+                    except OSError:
+                        fixed = False
+                for name in filenames:
                     child = os.path.join(dirpath, name)
                     if os.path.islink(child):
                         continue
                     try:
-                        restrict_to_current_user(child, directory=os.path.isdir(child))
+                        restrict_to_current_user(child, directory=False)
                     except OSError:
                         fixed = False
         except OSError:
@@ -561,7 +576,7 @@ def repair_known_roots(*, limit: int = 20000) -> dict:
     own token may change; an elevated start repairs everything. Never raises; returns what it did.
     """
     report = {"checked": 0, "repaired": 0, "failed": 0}
-    if not WINDOWS:
+    if not WINDOWS or isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
         return report
     for root in known_roots():
         stack = [root]

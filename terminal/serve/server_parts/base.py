@@ -3,6 +3,7 @@ so every caller and test still reaches them as `serve.server.<name>`."""
 from __future__ import annotations
 
 import collections
+import math
 import os
 import re
 import sys
@@ -66,9 +67,16 @@ def write_temporary(path: Path, parts: list) -> None:
     """#874: write `parts` (files) one after the other into `path`; on Windows with FILE_ATTRIBUTE_TEMPORARY
     (os.O_SHORT_LIVED), so the file normally never reaches the drive before it is deleted."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0) | getattr(os, "O_SHORT_LIVED", 0)
-    with os.fdopen(os.open(path, flags, 0o600), "wb") as f:
-        for part in parts:
-            f.write(Path(part).read_bytes())
+    fd = os.open(path, flags, 0o600)
+    fd_owned = True
+    try:
+        with os.fdopen(fd, "wb") as f:
+            fd_owned = False
+            for part in parts:
+                f.write(Path(part).read_bytes())
+    finally:
+        if fd_owned:
+            os.close(fd)
 
 
 # #458: the trailing effort turn ("effort_position": "end"); low is the template's own sentence, medium (which the
@@ -160,6 +168,7 @@ LOOP_TAIL_CHARS = 2048           # chars at the end of the reasoning also checke
 
 
 LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads as a fully repeated window
+_RE_WORD_OR_PUNCT = re.compile(r"\w+|[^\w\s]")
 
 
 def reasoning_repeat_coverage(text):
@@ -175,7 +184,7 @@ def reasoning_repeat_coverage(text):
     tail = text[-LOOP_TAIL_CHARS:].lower()
     if len(tail) == LOOP_TAIL_CHARS and any(tail[p:] == tail[:-p] for p in range(1, LOOP_TAIL_PERIOD + 1)):
         return 1.0
-    words = re.findall(r"\w+|[^\w\s]", text.lower())[-LOOP_HISTORY_WORDS:]
+    words = _RE_WORD_OR_PUNCT.findall(text.lower())[-LOOP_HISTORY_WORDS:]
     width, window = 12, 2000
     if len(words) < window:
         return 0.0
@@ -213,14 +222,15 @@ def focused_recovery_prompt(tok, ids, generated):
     if not tok.decode(head).startswith("<|im_start|>system\n"):
         return None
     old, new = tok.encode(HIGH_EFFORT, parse_special=False), tok.encode(LOW_EFFORT, parse_special=False)
+    if not old:
+        return None
     limit = len(head) - len(old) + 1
     i = 0
     while i < limit:
-        if old:
-            try:
-                i = head.index(old[0], i, limit)
-            except ValueError:
-                return None
+        try:
+            i = head.index(old[0], i, limit)
+        except ValueError:
+            return None
         if head[i:i + len(old)] == old:
             result = list(ids)
             result[i:i + len(old)] = new
@@ -297,7 +307,19 @@ def _timeout_env(name: str, default: float) -> float | None:
         v = float(os.environ.get(name, default))
     except ValueError:
         v = default
+    if not math.isfinite(v):
+        v = default
     return None if v <= 0 else v
+
+
+def _int_env(name: str, default: int, floor: int) -> int:
+    raw = os.environ.get(name)
+    if not raw:
+        return max(floor, default)
+    try:
+        return max(floor, int(raw))
+    except ValueError:
+        return max(floor, default)
 
 
 PAR_COUNTERS = os.environ.get("STRATA_PAR_COUNTERS") == "1"   # research counters (queue wait for a slot), shown in /v1/status
@@ -307,23 +329,23 @@ PAR_COUNTERS = os.environ.get("STRATA_PAR_COUNTERS") == "1"   # research counter
 # for its admission also sends the prompts of up to N-1 requests still waiting for them (BCO <slot> <ids>, into free slots
 # it reserves for them); the engine reads all the prompts in ONE layer-major pass, so the experts a layer streams are
 # read once for all of them, and each waiting request then finds its prompt in its slot.  0 / unset: off.
-COALESCE_PREFILL = max(0, int(os.environ.get("STRATA_COALESCE_PREFILL") or 0))
+COALESCE_PREFILL = _int_env("STRATA_COALESCE_PREFILL", 0, 0)
 
 
-COALESCE_TOKENS = max(256, int(os.environ.get("STRATA_COALESCE_TOKENS") or 16384))   # prompt tokens read together at most
+COALESCE_TOKENS = _int_env("STRATA_COALESCE_TOKENS", 16384, 256)                     # prompt tokens read together at most
 
 
-COALESCE_WAIT_MS = max(0, int(os.environ.get("STRATA_COALESCE_WAIT_MS") or 0))       # a burst's later requests register within this long
+COALESCE_WAIT_MS = _int_env("STRATA_COALESCE_WAIT_MS", 0, 0)                         # a burst's later requests register within this long
 
 
 # Adaptive: a read is shared (and the leader waits for its followers) only when this engine has seen at least
 # COALESCE_MIN_REQS requests arrive within COALESCE_BURST_MS (the leader's own included).  Fewer than that - one or two
 # requests per engine, as 8 requests on 4 replicas - read plainly, with no wait: nothing to share, and the wait and the
 # longer pass only cost (measured 4 x 1 replicas at 8 requests: 168 against 196 tok/s with an unconditional wait).
-COALESCE_MIN_REQS = max(2, int(os.environ.get("STRATA_COALESCE_MIN_REQS") or 3))
+COALESCE_MIN_REQS = _int_env("STRATA_COALESCE_MIN_REQS", 3, 2)
 
 
-COALESCE_BURST_MS = max(10, int(os.environ.get("STRATA_COALESCE_BURST_MS") or 250))
+COALESCE_BURST_MS = _int_env("STRATA_COALESCE_BURST_MS", 250, 10)
 
 
 STALL_CPU_EPS_S = 0.5       # CPU seconds the engine may use in the whole stall window and still count as frozen

@@ -22,6 +22,8 @@
 #ifndef STRATA_SPEC_EXTERNAL_BLOCK_DRAFTER_RX7800XT_HPP
 #define STRATA_SPEC_EXTERNAL_BLOCK_DRAFTER_RX7800XT_HPP
 
+#include "strata/common/rx7800xt_env_guard.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -49,7 +51,10 @@ inline constexpr double kVramSafetyMarginMiB = 512.0;
 
 // 30-layer GDN recurrent state guard (linear-only; Tree-Verify forbidden)
 inline constexpr int kGdnRecurrentLayers = 30;
+#ifndef STRATA_SPEC_K_GDN_RECURRENT_STATE_MIB_DEFINED
+#define STRATA_SPEC_K_GDN_RECURRENT_STATE_MIB_DEFINED
 inline constexpr double kGdnRecurrentStateMiB = 61.4;
+#endif
 inline constexpr bool kAllowTreeVerifyForGdn = false;
 
 // Strict opt-in environment variable (exact "1" required; default OFF)
@@ -419,56 +424,51 @@ public:
     static constexpr int kProbBuckets = 10;
 
     void observe_block_drafts(const float* sel_conf, int window_t, int accepted) noexcept {
+        observe_buckets(df2_hits_, df2_total_, sel_conf, window_t, accepted);
+    }
+
+    void observe_mtp_drafts(const float* sel_conf, int window_t, int accepted) noexcept {
+        observe_buckets(mtp_hits_, mtp_total_, sel_conf, window_t, accepted);
+    }
+
+    double df2_draft_q(float p) const noexcept {
+        return calibrated_q(df2_hits_, df2_total_, p);
+    }
+
+    double mtp_draft_q(float p) const noexcept {
+        return calibrated_q(mtp_hits_, mtp_total_, p);
+    }
+
+private:
+    static void observe_buckets(std::array<double, kProbBuckets>& hits,
+                                std::array<double, kProbBuckets>& total,
+                                const float* sel_conf,
+                                int window_t,
+                                int accepted) noexcept {
         if (sel_conf == nullptr || window_t <= 1) {
             return;
         }
         const int n_drafts = window_t - 1;
         const int acc_clamped = std::clamp(accepted, 0, n_drafts);
         for (int j = 0; j < n_drafts; ++j) {
-            const int b = bucket_of(sel_conf[j]);
+            const auto b = static_cast<std::size_t>(bucket_of(sel_conf[j]));
             const bool ok = (j < acc_clamped);
-            df2_hits_[static_cast<std::size_t>(b)] += ok ? 1.0 : 0.0;
-            df2_total_[static_cast<std::size_t>(b)] += 1.0;
+            hits[b] += ok ? 1.0 : 0.0;
+            total[b] += 1.0;
             if (!ok) {
                 break;  // First rejected step ends verification chain
             }
         }
     }
 
-    void observe_mtp_drafts(const float* sel_conf, int window_t, int accepted) noexcept {
-        if (sel_conf == nullptr || window_t <= 1) {
-            return;
-        }
-        const int n_drafts = window_t - 1;
-        const int acc_clamped = std::clamp(accepted, 0, n_drafts);
-        for (int j = 0; j < n_drafts; ++j) {
-            const int b = bucket_of(sel_conf[j]);
-            const bool ok = (j < acc_clamped);
-            mtp_hits_[static_cast<std::size_t>(b)] += ok ? 1.0 : 0.0;
-            mtp_total_[static_cast<std::size_t>(b)] += 1.0;
-            if (!ok) {
-                break;
-            }
-        }
-    }
-
-    double df2_draft_q(float p) const noexcept {
-        const int b = bucket_of(p);
+    static double calibrated_q(const std::array<double, kProbBuckets>& hits,
+                               const std::array<double, kProbBuckets>& total,
+                               float p) noexcept {
+        const auto b = static_cast<std::size_t>(bucket_of(p));
         const double prior_hits = 2.0 * clamp_prob(p);
-        const double prior_tot = 2.0;
-        return (df2_hits_[static_cast<std::size_t>(b)] + prior_hits) /
-               (df2_total_[static_cast<std::size_t>(b)] + prior_tot);
+        constexpr double kPriorTot = 2.0;
+        return (hits[b] + prior_hits) / (total[b] + kPriorTot);
     }
-
-    double mtp_draft_q(float p) const noexcept {
-        const int b = bucket_of(p);
-        const double prior_hits = 2.0 * clamp_prob(p);
-        const double prior_tot = 2.0;
-        return (mtp_hits_[static_cast<std::size_t>(b)] + prior_hits) /
-               (mtp_total_[static_cast<std::size_t>(b)] + prior_tot);
-    }
-
-private:
     static double clamp_prob(float p) noexcept {
         if (!std::isfinite(p)) {
             return 0.5;
@@ -492,24 +492,11 @@ private:
 // 5. Strict Opt-In Default-OFF Configuration & Admission Engine
 // ============================================================================
 
-using EnvLookupFn = const char* (*)(const char* name);
-
-inline const char* default_env_lookup(const char* name) noexcept {
-    if (name == nullptr) {
-        return nullptr;
-    }
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4996)
-#endif
-    return std::getenv(name);
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-}
+using strata::common::EnvLookupFn;
+using strata::common::default_env_lookup;
 
 inline bool is_exact_opt_in_one(const char* value) noexcept {
-    return value != nullptr && std::strcmp(value, "1") == 0;
+    return strata::common::is_exact_one(value);
 }
 
 struct ExternalBlockDrafterConfig {
@@ -600,17 +587,21 @@ public:
         plan.tree_verify_allowed = false;
         plan.guaranteed_delta_kld = 0.0;
 
+        auto reject = [&](AdmissionStatus st, bool zero_ssd_ok) noexcept -> ExternalBlockDrafterPlan {
+            plan.admitted = false;
+            plan.status = st;
+            plan.reason = admission_status_name(st);
+            plan.strict_zero_ssd_satisfied = zero_ssd_ok;
+            return plan;
+        };
+
         // 1. Strict opt-in default-OFF gate
         if (!cfg.enabled) {
             plan.enabled = false;
-            plan.admitted = false;
-            plan.status = AdmissionStatus::RejectedDisabledByDefault;
-            plan.reason = admission_status_name(plan.status);
             plan.drafter_vram_mib = 0.0;
             plan.total_vram_mib = 0.0;
             plan.headroom_mib = plan.usable_vram_ceiling_mib;
-            plan.strict_zero_ssd_satisfied = true;
-            return plan;
+            return reject(AdmissionStatus::RejectedDisabledByDefault, true);
         }
         plan.enabled = true;
 
@@ -627,34 +618,23 @@ public:
             !std::isfinite(cfg.drafter_weights_mib_override) ||
             !std::isfinite(cfg.drafter_workspace_mib_override) ||
             !std::isfinite(cfg.optional_head_mib_override)) {
-            plan.admitted = false;
-            plan.status = AdmissionStatus::RejectedInvalidInput;
-            plan.reason = admission_status_name(plan.status);
-            plan.strict_zero_ssd_satisfied = true;
-            return plan;
+            return reject(AdmissionStatus::RejectedInvalidInput, true);
         }
 
         // 3. Strict 0-SSD invariant: never allow SSD/swap spill
         if (cfg.allow_ssd_spill) {
-            plan.admitted = false;
-            plan.status = AdmissionStatus::RejectedSsdSpillForbidden;
-            plan.reason = admission_status_name(plan.status);
-            plan.strict_zero_ssd_satisfied = false;
-            return plan;
+            return reject(AdmissionStatus::RejectedSsdSpillForbidden, false);
         }
 
         // 4. Explicit rejection of Tree-Verify for 30-layer GDN (61.4 MiB state)
         //    and for external block drafters (XeStrata bbaaf28 linear-only constraint)
         if (cfg.requested_topology == VerifyTopology::TreeVerify) {
-            plan.admitted = false;
             plan.tree_verify_allowed = false;
             plan.resolved_topology = VerifyTopology::LinearChain;
-            plan.status = gdn_active
+            return reject(gdn_active
                               ? AdmissionStatus::RejectedTreeVerifyOnGdn
-                              : AdmissionStatus::RejectedTreeVerifyForExternalBlockDrafter;
-            plan.reason = admission_status_name(plan.status);
-            plan.strict_zero_ssd_satisfied = true;
-            return plan;
+                              : AdmissionStatus::RejectedTreeVerifyForExternalBlockDrafter,
+                          true);
         }
 
         // 5. Compute drafter VRAM footprint from descriptor + overrides
@@ -700,11 +680,7 @@ public:
 
         // 6. Dual-OS VRAM budget gate with 512 MiB safety margin (strict 0-SSD)
         if (total_vram > plan.usable_vram_ceiling_mib) {
-            plan.admitted = false;
-            plan.status = AdmissionStatus::RejectedVramBudgetExceeded;
-            plan.reason = admission_status_name(plan.status);
-            plan.strict_zero_ssd_satisfied = false;
-            return plan;
+            return reject(AdmissionStatus::RejectedVramBudgetExceeded, false);
         }
 
         plan.admitted = true;

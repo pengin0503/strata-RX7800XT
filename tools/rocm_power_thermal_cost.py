@@ -145,7 +145,7 @@ def _parse_vram_mb(value: Any) -> float | None:
         num = _parse_float(value.get("value"))
         unit = str(value.get("unit", "")).strip().lower()
     elif isinstance(value, (int, float)):
-        num = float(value)
+        num = _parse_float(value)
     elif isinstance(value, str):
         cleaned = value.strip()
         if cleaned.lower() in _NA_TOKENS:
@@ -190,24 +190,42 @@ def _classify_gpu_role(
     return "dgpu_gfx1101"
 
 
+def _extract_first(
+    entry: dict[str, Any],
+    top_keys: tuple[str, ...],
+    containers: tuple[str, ...],
+    nested_keys: tuple[str, ...],
+    parser: Any = _parse_float,
+) -> float | None:
+    for key in top_keys:
+        if key in entry:
+            val = parser(entry.get(key))
+            if val is not None:
+                return val
+    for container_key in containers:
+        container = entry.get(container_key)
+        if isinstance(container, dict):
+            for key in nested_keys:
+                if key in container:
+                    val = parser(container.get(key))
+                    if val is not None:
+                        return val
+    return None
+
+
 def _extract_amd_smi_power(entry: dict[str, Any]) -> float | None:
     power_obj = entry.get("power")
     if isinstance(power_obj, dict):
-        for key in ("average_socket_power", "current_socket_power", "socket_power", "power", "value"):
-            if key in power_obj:
-                val = _parse_float(power_obj.get(key))
-                if val is not None:
-                    return val
+        val = _extract_first(
+            power_obj, ("average_socket_power", "current_socket_power", "socket_power", "power", "value"), (), ()
+        )
+        if val is not None:
+            return val
     elif power_obj is not None:
         val = _parse_float(power_obj)
         if val is not None:
             return val
-    for key in ("average_socket_power", "current_socket_power", "socket_power", "power_w"):
-        if key in entry:
-            val = _parse_float(entry.get(key))
-            if val is not None:
-                return val
-    return None
+    return _extract_first(entry, ("average_socket_power", "current_socket_power", "socket_power", "power_w"), (), ())
 
 
 def _extract_amd_smi_temps(entry: dict[str, Any]) -> tuple[float | None, float | None, float | None]:
@@ -229,36 +247,22 @@ def _extract_amd_smi_temps(entry: dict[str, Any]) -> tuple[float | None, float |
 
 
 def _extract_amd_smi_vram_mb(entry: dict[str, Any]) -> float | None:
-    for key in ("vram_used", "mem_used", "used_vram"):
-        if key in entry:
-            val = _parse_vram_mb(entry.get(key))
-            if val is not None:
-                return val
-    for container_key in ("mem_usage", "vram", "memory_usage"):
-        container = entry.get(container_key)
-        if isinstance(container, dict):
-            for key in ("used_vram", "vram_used", "mem_used", "used"):
-                if key in container:
-                    val = _parse_vram_mb(container.get(key))
-                    if val is not None:
-                        return val
-    return None
+    return _extract_first(
+        entry,
+        ("vram_used", "mem_used", "used_vram"),
+        ("mem_usage", "vram", "memory_usage"),
+        ("used_vram", "vram_used", "mem_used", "used"),
+        parser=_parse_vram_mb,
+    )
 
 
 def _extract_amd_smi_gfx_activity(entry: dict[str, Any]) -> float | None:
-    if "gfx_activity" in entry:
-        val = _parse_float(entry.get("gfx_activity"))
-        if val is not None:
-            return val
-    for container_key in ("usage", "utilization"):
-        container = entry.get(container_key)
-        if isinstance(container, dict):
-            for key in ("gfx_activity", "gfx", "gpu_activity"):
-                if key in container:
-                    val = _parse_float(container.get(key))
-                    if val is not None:
-                        return val
-    return None
+    return _extract_first(
+        entry,
+        ("gfx_activity",),
+        ("usage", "utilization"),
+        ("gfx_activity", "gfx", "gpu_activity"),
+    )
 
 
 def parse_amd_smi_json(raw_data: Any) -> list[GpuMetric]:
@@ -414,44 +418,44 @@ def evaluate_thermal_gate(gpus: list[GpuMetric], sensors: SensorsSummary) -> tup
     checks: list[ThermalCheck] = []
 
     def _add(component: str, metric: str, actual: float | None, limit: float, source: str) -> None:
-        if actual is None:
+        if actual is None or isinstance(actual, bool) or not math.isfinite(actual):
             return
         checks.append(ThermalCheck(component=component, metric=metric, actual_c=actual, limit_c=limit, passed=actual <= limit, source=source))
+
+    def _add_gpu(
+        label: str,
+        role: str,
+        edge: float | None,
+        junction: float | None,
+        mem: float | None,
+        source: str,
+    ) -> None:
+        if role in ("igpu_gfx1036", "dgpu_nvidia_rtx3060", "dgpu_nvidia"):
+            _add(label, "edge", edge, THERMAL_LIMITS_C[role]["edge"], source)
+        else:
+            limits = THERMAL_LIMITS_C["dgpu_gfx1101"]
+            _add(label, "edge", edge, limits["edge"], source)
+            _add(label, "junction", junction, limits["junction"], source)
+            _add(label, "mem", mem, limits["mem"], source)
 
     for cpu in sensors.cpus:
         _add(f"Ryzen 7 9700X ({cpu.chip})", "Tctl", cpu.tctl_c, THERMAL_LIMITS_C["cpu_9700x"]["tctl"], "sensors")
 
     for gpu in gpus:
-        label = f"{gpu.name} ({gpu.arch})"
-        if gpu.role == "igpu_gfx1036":
-            _add(label, "edge", gpu.temp_edge_c, THERMAL_LIMITS_C["igpu_gfx1036"]["edge"], gpu.source)
-        elif gpu.role in ("dgpu_nvidia_rtx3060", "dgpu_nvidia"):
-            limits = THERMAL_LIMITS_C[gpu.role]
-            _add(label, "edge", gpu.temp_edge_c, limits["edge"], gpu.source)
-        else:
-            limits = THERMAL_LIMITS_C["dgpu_gfx1101"]
-            _add(label, "edge", gpu.temp_edge_c, limits["edge"], gpu.source)
-            _add(label, "junction", gpu.temp_junction_c, limits["junction"], gpu.source)
-            _add(label, "mem", gpu.temp_mem_c, limits["mem"], gpu.source)
+        _add_gpu(f"{gpu.name} ({gpu.arch})", gpu.role, gpu.temp_edge_c, gpu.temp_junction_c, gpu.temp_mem_c, gpu.source)
 
     for sgpu in sensors.gpus:
-        if sgpu.role == "igpu_gfx1036":
-            _add(f"iGPU gfx1036 ({sgpu.chip})", "edge", sgpu.temp_edge_c, THERMAL_LIMITS_C["igpu_gfx1036"]["edge"], "sensors")
-        else:
-            limits = THERMAL_LIMITS_C["dgpu_gfx1101"]
-            label = f"RX 7800 XT gfx1101 ({sgpu.chip})"
-            _add(label, "edge", sgpu.temp_edge_c, limits["edge"], "sensors")
-            _add(label, "junction", sgpu.temp_junction_c, limits["junction"], "sensors")
-            _add(label, "mem", sgpu.temp_mem_c, limits["mem"], "sensors")
+        label = f"iGPU gfx1036 ({sgpu.chip})" if sgpu.role == "igpu_gfx1036" else f"RX 7800 XT gfx1101 ({sgpu.chip})"
+        _add_gpu(label, sgpu.role, sgpu.temp_edge_c, sgpu.temp_junction_c, sgpu.temp_mem_c, "sensors")
 
     return checks, all(c.passed for c in checks)
 
 
 def resolve_gpu_power_w(gpus: list[GpuMetric], sensors: SensorsSummary) -> float:
-    smi_powers = [g.power_w for g in gpus if g.power_w is not None]
+    smi_powers = [g.power_w for g in gpus if g.power_w is not None and not isinstance(g.power_w, bool) and math.isfinite(g.power_w)]
     if smi_powers:
         return sum(smi_powers)
-    sensor_powers = [g.power_w for g in sensors.gpus if g.power_w is not None]
+    sensor_powers = [g.power_w for g in sensors.gpus if g.power_w is not None and not isinstance(g.power_w, bool) and math.isfinite(g.power_w)]
     return sum(sensor_powers) if sensor_powers else 0.0
 
 
@@ -497,12 +501,12 @@ def calculate_electricity_cost(
     jpy_per_kwh: float = DEFAULT_JPY_PER_KWH,
     tok_s: float | None = None,
 ) -> CostReport:
-    if not math.isfinite(gpu_power_w) or not math.isfinite(system_overhead_w) or not math.isfinite(jpy_per_kwh):
+    if any(isinstance(v, bool) or not math.isfinite(v) for v in (gpu_power_w, system_overhead_w, jpy_per_kwh)):
         raise ValueError("Power and electricity rate inputs must be finite numbers.")
     gpu_power_w = max(0.0, float(gpu_power_w))
     system_overhead_w = max(0.0, float(system_overhead_w))
     jpy_per_kwh = max(0.0, float(jpy_per_kwh))
-    if tok_s is not None and not math.isfinite(tok_s):
+    if tok_s is not None and (isinstance(tok_s, bool) or not math.isfinite(tok_s)):
         tok_s = None
     total_wall_w = gpu_power_w + system_overhead_w
     kwh_per_hour = total_wall_w / 1000.0

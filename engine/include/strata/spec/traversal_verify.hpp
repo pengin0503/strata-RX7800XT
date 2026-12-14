@@ -14,6 +14,8 @@
 // - Supports both greedy (T == 0) and stochastic (T > 0) lossless verification.
 #pragma once
 
+#include "strata/common/rx7800xt_env_guard.hpp"
+
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -56,9 +58,15 @@ inline constexpr const char* kRx7800XtMixSProfileName = "rx7800xt-mix-s";
 /// 30-layer GDN recurrent state footprint (~61.4 MiB per snapshot/branch).
 /// Cloning this state across speculative tree branches overflows the 64 MiB MALL and VRAM budget on RX 7800 XT.
 inline constexpr int32_t  kGdnRecurrentLayersDefault = 30;
+#ifndef STRATA_SPEC_K_GDN_RECURRENT_STATE_MIB_DEFINED
+#define STRATA_SPEC_K_GDN_RECURRENT_STATE_MIB_DEFINED
 inline constexpr double   kGdnRecurrentStateMiB = 61.4;
+#endif
 inline constexpr uint64_t kGdnRecurrentStateBytes = 64382566ull;  // round(61.4 * 1024 * 1024)
+#ifndef STRATA_SPEC_K_RX7800XT_MALL_MIB_DEFINED
+#define STRATA_SPEC_K_RX7800XT_MALL_MIB_DEFINED
 inline constexpr double   kRx7800XtMallMiB = 64.0;
+#endif
 
 enum class ExactSpecVerifyMode : int32_t {
     Disabled = 0,         ///< Default OFF: exact baseline preserved
@@ -87,32 +95,20 @@ struct ExactSpecPolicyDecision {
 };
 
 inline bool trav_env_is_exact_one(const char* value) noexcept {
-    return value != nullptr && std::strcmp(value, "1") == 0;
+    return strata::common::is_exact_one(value);
 }
 
 /// Strictly opt-in (default OFF): only exact "1" enables exact speculative sampling.
 inline bool exact_spec_sampling_enabled(const char* env_override = nullptr) noexcept {
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4996)
-#endif
-    const char* v = (env_override != nullptr) ? env_override : std::getenv(kExactSpecSamplingEnvVar);
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
+    const char* v = (env_override != nullptr) ? env_override
+                                              : strata::common::default_env_lookup(kExactSpecSamplingEnvVar);
     return trav_env_is_exact_one(v);
 }
 
 /// Strictly opt-in (default OFF): only exact "1" requests speculative tree verification.
 inline bool exact_spec_tree_verify_enabled(const char* env_override = nullptr) noexcept {
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4996)
-#endif
-    const char* v = (env_override != nullptr) ? env_override : std::getenv(kExactSpecTreeVerifyEnvVar);
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
+    const char* v = (env_override != nullptr) ? env_override
+                                              : strata::common::default_env_lookup(kExactSpecTreeVerifyEnvVar);
     return trav_env_is_exact_one(v);
 }
 
@@ -339,6 +335,7 @@ STRATA_TRAV_HD inline bool draft_dist_binds(const DraftDist& s, uint64_t seed, u
 /// Drops entries whose FP64 weight/probability underflows to 0. Returns false on invalid/empty input.
 STRATA_TRAV_HD inline bool build_draft_dist(const int32_t* ids, const float* val, int n_in, int64_t vocab,
                                             DraftDist* s) {
+    if (s == nullptr) return false;
     s->count = 0;
     s->nkids = 0;
     s->scheme = 0;
@@ -448,15 +445,35 @@ STRATA_TRAV_HD inline bool draft_dist_sample_chain(const int32_t* ids, const flo
 
 // ================================================================== Plackett-Luce / Gumbel-top-k & RheoSampling
 
+STRATA_TRAV_HD inline int trav_clamp_count(int count) {
+    return count < 0 ? 0 : (count < kTravMaxK ? count : kTravMaxK);
+}
+
+STRATA_TRAV_HD inline int trav_sort_q_desc(const DraftDist& s, double* qs) {
+    const int n = trav_clamp_count(s.count);
+    for (int i = 0; i < n; ++i) qs[i] = s.q[i];
+    for (int i = 1; i < n; ++i) {
+        const double v = qs[i];
+        int j = i;
+        while (j > 0 && qs[j - 1] < v) {
+            qs[j] = qs[j - 1];
+            --j;
+        }
+        qs[j] = v;
+    }
+    return n;
+}
+
 /// Gumbel-top-k ordering of Q's support (Plackett-Luce sampling without replacement).
 STRATA_TRAV_HD inline void rrs_gumbel_order(const DraftDist& s, uint64_t node, int* order) {
+    const int n = trav_clamp_count(s.count);
     double key[kTravMaxK];
-    for (int i = 0; i < s.count; ++i) {
+    for (int i = 0; i < n; ++i) {
         const double u = trav_open_uniform(s.seed, s.base, node, i);
         key[i] = std::log(s.q[i]) - std::log(-std::log(u));
         order[i] = i;
     }
-    for (int i = 1; i < s.count; ++i) {
+    for (int i = 1; i < n; ++i) {
         const int o = order[i];
         int j = i;
         while (j > 0 && key[order[j - 1]] < key[o]) {
@@ -469,37 +486,33 @@ STRATA_TRAV_HD inline void rrs_gumbel_order(const DraftDist& s, uint64_t node, i
 
 /// Reorder Q's support into without-replacement draft order and record `nkids` sibling children.
 STRATA_TRAV_HD inline void rrs_draw_siblings(DraftDist* s, uint64_t node, int nkids) {
+    if (s == nullptr) return;
+    const int n = trav_clamp_count(s->count);
+    if (n == 0) {
+        s->nkids = 0;
+        return;
+    }
     int order[kTravMaxK];
     rrs_gumbel_order(*s, node, order);
     int32_t ids[kTravMaxK];
     double q[kTravMaxK];
-    for (int i = 0; i < s->count; ++i) {
+    for (int i = 0; i < n; ++i) {
         ids[i] = s->ids[order[i]];
         q[i] = s->q[order[i]];
     }
-    for (int i = 0; i < s->count; ++i) {
+    for (int i = 0; i < n; ++i) {
         s->ids[i] = ids[i];
         s->q[i] = q[i];
     }
     s->x = s->ids[0];
     s->scheme = 0;
-    s->nkids = nkids < s->count ? nkids : s->count;
+    s->nkids = nkids < 0 ? 0 : (nkids < n ? nkids : n);
 }
 
 /// Slot priorities (log of j-th largest q of Q): independent of which tokens were drawn into which slots.
 STRATA_TRAV_HD inline void rrs_slot_logq(const DraftDist& s, float* ov) {
     double qs[kTravMaxK];
-    const int n = s.count < kTravMaxK ? s.count : kTravMaxK;
-    for (int i = 0; i < n; ++i) qs[i] = s.q[i];
-    for (int i = 1; i < n; ++i) {
-        const double v = qs[i];
-        int j = i;
-        while (j > 0 && qs[j - 1] < v) {
-            qs[j] = qs[j - 1];
-            --j;
-        }
-        qs[j] = v;
-    }
+    const int n = trav_sort_q_desc(s, qs);
     const float neg_inf = -std::numeric_limits<float>::infinity();
     for (int c = 0; c < kTravMaxK; ++c) ov[c] = c < n ? static_cast<float>(std::log(qs[c])) : neg_inf;
 }
@@ -515,18 +528,9 @@ STRATA_TRAV_HD inline int rrs_prefix(const DraftDist& s, const int32_t* kid, int
 /// RheoSampling slot priorities: top-m deterministic log q + tail proxy log min(q_(m-1), z).
 STRATA_TRAV_HD inline void rrs_slot_logq_rheo(const DraftDist& s, int m, float* ov) {
     double qs[kTravMaxK];
-    const int n = s.count < kTravMaxK ? s.count : kTravMaxK;
-    for (int i = 0; i < n; ++i) qs[i] = s.q[i];
-    for (int i = 1; i < n; ++i) {
-        const double v = qs[i];
-        int j = i;
-        while (j > 0 && qs[j - 1] < v) {
-            qs[j] = qs[j - 1];
-            --j;
-        }
-        qs[j] = v;
-    }
-    const int nt = m < n ? m : n;
+    const int n = trav_sort_q_desc(s, qs);
+    const int m_clamped = m < 0 ? 0 : m;
+    const int nt = m_clamped < n ? m_clamped : n;
     const float neg_inf = -std::numeric_limits<float>::infinity();
     for (int c = 0; c < kTravMaxK; ++c) ov[c] = c < nt ? static_cast<float>(std::log(qs[c])) : neg_inf;
     if (n > nt) {
@@ -540,8 +544,14 @@ STRATA_TRAV_HD inline void rrs_slot_logq_rheo(const DraftDist& s, int m, float* 
 
 /// Draw RheoSampling siblings: top-m deterministic tokens + 1 tail sample from Qt with uniform `ut`.
 STRATA_TRAV_HD inline void rrs_draw_rheo_u(DraftDist* s, double ut, int nkids, int m) {
+    if (s == nullptr) return;
+    const int n = trav_clamp_count(s->count);
+    if (n == 0) {
+        s->nkids = 0;
+        return;
+    }
+    const int m_clamped = m < 0 ? 0 : m;
     int ord[kTravMaxK];
-    const int n = s->count;
     for (int i = 0; i < n; ++i) ord[i] = i;
     for (int i = 1; i < n; ++i) {
         const int o = ord[i];
@@ -552,7 +562,7 @@ STRATA_TRAV_HD inline void rrs_draw_rheo_u(DraftDist* s, double ut, int nkids, i
         }
         ord[j] = o;
     }
-    const int nt = m < n ? m : n;
+    const int nt = m_clamped < n ? m_clamped : n;
     if (n > nt) {
         double z = 0.0;
         for (int i = nt; i < n; ++i) z += s->q[ord[i]];
@@ -578,8 +588,8 @@ STRATA_TRAV_HD inline void rrs_draw_rheo_u(DraftDist* s, double ut, int nkids, i
     }
     const int cap = nt + (n > nt ? 1 : 0);
     s->x = s->ids[0];
-    s->scheme = m + 1;
-    s->nkids = nkids < cap ? nkids : cap;
+    s->scheme = m_clamped + 1;
+    s->nkids = nkids < 0 ? 0 : (nkids < cap ? nkids : cap);
 }
 
 STRATA_TRAV_HD inline void rrs_draw_rheo(DraftDist* s, uint64_t node, int nkids, int m) {
@@ -607,10 +617,9 @@ STRATA_TRAV_HD inline double maximal_couple_mass(const DraftDist& s, const doubl
     return std::exp(static_cast<double>(v) - static_cast<double>(top)) / sum;
 }
 
-/// Exact single-draft maximal coupling of target P (FP64 softmax over ids/val) with draft Q.
-/// Accepts with probability min(1, p(x) / q(x)); on rejection draws from residual norm(max(0, p - q)).
-STRATA_TRAV_HD inline bool maximal_couple_decide(const DraftDist& s, const int32_t* ids, const float* val, int64_t n,
-                                                 int64_t vocab, double u_accept, double u_resid, int32_t* out) {
+STRATA_TRAV_HD inline bool trav_row_top(const int32_t* ids, const float* val, int64_t n, int64_t vocab,
+                                        float* top_out) {
+    if (ids == nullptr || val == nullptr || top_out == nullptr || n <= 0) return false;
     const float pos_inf = std::numeric_limits<float>::infinity();
     const float neg_inf = -pos_inf;
     float top = neg_inf;
@@ -619,7 +628,37 @@ STRATA_TRAV_HD inline bool maximal_couple_decide(const DraftDist& s, const int32
         if (ids[j] >= vocab || val[j] != val[j] || val[j] == pos_inf) return false;
         if (val[j] > top) top = val[j];
     }
-    if (top == neg_inf) return false;
+    *top_out = top;
+    return top != neg_inf;
+}
+
+STRATA_TRAV_HD inline bool trav_pick_softmax_fp64(const int32_t* ids, const float* val, int64_t n, float top,
+                                                  double sum, double u, int32_t* out) {
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    double c = u * sum;
+    int32_t last = -1;
+    for (int64_t j = 0; j < n; ++j) {
+        if (ids[j] >= 0 && val[j] != neg_inf) {
+            const double w = std::exp(static_cast<double>(val[j]) - static_cast<double>(top));
+            if (w > 0.0) {
+                last = ids[j];
+                c -= w;
+                if (c < 0.0) { *out = last; return true; }
+            }
+        }
+    }
+    *out = last;
+    return last >= 0;
+}
+
+/// Exact single-draft maximal coupling of target P (FP64 softmax over ids/val) with draft Q.
+/// Accepts with probability min(1, p(x) / q(x)); on rejection draws from residual norm(max(0, p - q)).
+STRATA_TRAV_HD inline bool maximal_couple_decide(const DraftDist& s, const int32_t* ids, const float* val, int64_t n,
+                                                 int64_t vocab, double u_accept, double u_resid, int32_t* out) {
+    if (out == nullptr) return false;
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    float top = neg_inf;
+    if (!trav_row_top(ids, val, n, vocab, &top)) return false;
     double sum = 0.0;
     double pq[kTravMaxK] = {};
     for (int64_t j = 0; j < n; ++j) {
@@ -643,20 +682,7 @@ STRATA_TRAV_HD inline bool maximal_couple_decide(const DraftDist& s, const int32
     double resid = 0.0;
     for (int64_t j = 0; j < n; ++j) resid += maximal_couple_mass(s, pq, ids[j], val[j], top, sum, &seen);
     if (!dominated && !(resid > 0.0 && trav_finite(resid))) {
-        double c = u_resid * sum;
-        int32_t last = -1;
-        for (int64_t j = 0; j < n; ++j) {
-            if (ids[j] >= 0 && val[j] != neg_inf) {
-                const double w = std::exp(static_cast<double>(val[j]) - static_cast<double>(top));
-                if (w > 0.0) {
-                    last = ids[j];
-                    c -= w;
-                    if (c < 0.0) { *out = last; return true; }
-                }
-            }
-        }
-        *out = last;
-        return last >= 0;
+        return trav_pick_softmax_fp64(ids, val, n, top, sum, u_resid, out);
     }
     if (pq[ix] >= s.q[ix] || u_accept * s.q[ix] < pq[ix]) {
         *out = s.x;
@@ -790,15 +816,10 @@ struct RrsHostCands {
 /// RheoSampling single-node verification with explicit uniforms.
 STRATA_TRAV_HD inline bool rrs_decide_rheo_u(const DraftDist& s, const int32_t* ids, const float* val, int64_t n,
                                              int64_t vocab, double u_accept, double u_resid, int32_t* out) {
-    const float pos_inf = std::numeric_limits<float>::infinity();
-    const float neg_inf = -pos_inf;
+    if (out == nullptr) return false;
+    const float neg_inf = -std::numeric_limits<float>::infinity();
     float top = neg_inf;
-    for (int64_t j = 0; j < n; ++j) {
-        if (ids[j] < 0) continue;
-        if (ids[j] >= vocab || val[j] != val[j] || val[j] == pos_inf) return false;
-        if (val[j] > top) top = val[j];
-    }
-    if (top == neg_inf) return false;
+    if (!trav_row_top(ids, val, n, vocab, &top)) return false;
     double sum = 0.0;
     double pq[kTravMaxK] = {};
     for (int64_t j = 0; j < n; ++j) {
@@ -812,7 +833,7 @@ STRATA_TRAV_HD inline bool rrs_decide_rheo_u(const DraftDist& s, const int32_t* 
     if (!(sum > 0.0) || !trav_finite(sum)) return false;
     const int m = s.scheme - 1;
     const int nt = m < s.count ? m : s.count;
-    const bool tail = m >= 0 && s.count > nt && s.nkids > nt;
+    bool tail = m >= 0 && s.count > nt && s.nkids > nt;
     double qt[kTravMaxK] = {};
     double r[kTravMaxK] = {};
     bool dominated = true;
@@ -820,12 +841,16 @@ STRATA_TRAV_HD inline bool rrs_decide_rheo_u(const DraftDist& s, const int32_t* 
     if (tail) {
         double z = 0.0;
         for (int k = nt; k < s.count; ++k) z += s.q[k];
-        for (int k = nt; k < s.count; ++k) {
-            const double v = nt == 0 ? s.q[k] : s.q[k] / z;
-            qt[k] = v > 1.0 ? 1.0 : v;
-            dominated = dominated && (pq[k] >= qt[k]);
+        if (nt > 0 && (!(z > 0.0) || !trav_finite(z))) {
+            tail = false;
+        } else {
+            for (int k = nt; k < s.count; ++k) {
+                const double v = nt == 0 ? s.q[k] : s.q[k] / z;
+                qt[k] = v > 1.0 ? 1.0 : v;
+                dominated = dominated && (pq[k] >= qt[k]);
+            }
+            for (int k = 0; k < s.count; ++k) r[k] = k < nt ? pq[k] : trav_positive(pq[k] - qt[k]);
         }
-        for (int k = 0; k < s.count; ++k) r[k] = k < nt ? pq[k] : trav_positive(pq[k] - qt[k]);
     }
     unsigned seen = 0;
     auto mass = [&](int64_t j) -> double {
@@ -845,20 +870,7 @@ STRATA_TRAV_HD inline bool rrs_decide_rheo_u(const DraftDist& s, const int32_t* 
         seen = 0;
     }
     if (!tail || (!dominated && !(resid > 0.0 && trav_finite(resid)))) {
-        double c = u_resid * sum;
-        int32_t last = -1;
-        for (int64_t j = 0; j < n; ++j) {
-            if (ids[j] >= 0 && val[j] != neg_inf) {
-                const double w = std::exp(static_cast<double>(val[j]) - static_cast<double>(top));
-                if (w > 0.0) {
-                    last = ids[j];
-                    c -= w;
-                    if (c < 0.0) { *out = last; return true; }
-                }
-            }
-        }
-        *out = last;
-        return last >= 0;
+        return trav_pick_softmax_fp64(ids, val, n, top, sum, u_resid, out);
     }
     const int iu = nt;
     if (pq[iu] >= qt[iu] || u_accept * qt[iu] < pq[iu]) {
@@ -894,15 +906,9 @@ STRATA_TRAV_HD inline bool rrs_decide(const DraftDist& s, const int32_t* ids, co
         return maximal_couple_decide(s, ids, val, n, vocab, trav_uniform(seed, pos, kTravKeyAccept),
                                      trav_uniform(seed, pos, kTravKeyResid), out);
     }
-    const float pos_inf = std::numeric_limits<float>::infinity();
-    const float neg_inf = -pos_inf;
-    float top = neg_inf;
-    for (int64_t j = 0; j < n; ++j) {
-        if (ids[j] < 0) continue;
-        if (ids[j] >= vocab || val[j] != val[j] || val[j] == pos_inf) return false;
-        if (val[j] > top) top = val[j];
-    }
-    if (top == neg_inf) return false;
+    if (out == nullptr) return false;
+    float top = -std::numeric_limits<float>::infinity();
+    if (!trav_row_top(ids, val, n, vocab, &top)) return false;
     return rrs_decide_over(s, RrsHostCands{s, ids, val, n, top}, seed, pos, out);
 }
 
@@ -954,29 +960,18 @@ STRATA_TRAV_HD inline double trav_u2d(uint64_t x) {
 }
 
 STRATA_TRAV_HD inline uint64_t trav_d2u(double d) {
+    if (!(d > 0.0) || !trav_finite(d)) return 0;
+    if (d >= 18446744073709551616.0) return std::numeric_limits<uint64_t>::max();
     const uint32_t hi = static_cast<uint32_t>(d * (1.0 / 4294967296.0));
     const double lo = d - static_cast<double>(hi) * 4294967296.0;
-    return (static_cast<uint64_t>(hi) << 32) + static_cast<uint64_t>(static_cast<uint32_t>(lo));
+    const uint32_t lo_u = lo > 0.0 ? static_cast<uint32_t>(lo) : 0u;
+    return (static_cast<uint64_t>(hi) << 32) + static_cast<uint64_t>(lo_u);
 }
 
 STRATA_TRAV_HD inline int trav_slot(const int32_t* sid, int cnt, int32_t id) {
     int k = 0;
     while (k < cnt && id != sid[k]) ++k;
     return k;
-}
-
-STRATA_TRAV_HD inline bool trav_row_top(const int32_t* ids, const float* val, int64_t n, int64_t vocab,
-                                        float* top_out) {
-    const float pos_inf = std::numeric_limits<float>::infinity();
-    const float neg_inf = -pos_inf;
-    float top = neg_inf;
-    for (int64_t j = 0; j < n; ++j) {
-        if (ids[j] < 0) continue;
-        if (ids[j] >= vocab || val[j] != val[j] || val[j] == pos_inf) return false;
-        if (val[j] > top) top = val[j];
-    }
-    *top_out = top;
-    return top != neg_inf;
 }
 
 /// Exact greedy argmax over a target row (T == 0), breaking ties to the earliest candidate index.
@@ -1301,7 +1296,8 @@ STRATA_TRAV_HD inline bool trav_walk_tree(TravTree& t, uint64_t seed, uint64_t p
         --top;
         const int g = t.stack[top];
         const int j = t.ci[g];
-        const double isq = 1.0 / trav_try_norm(t, g);
+        const double sq = trav_try_norm(t, g);
+        const double isq = (sq > 0.0 && trav_finite(sq)) ? (1.0 / sq) : 0.0;
         const double pold = t.p[g];
         const double sc = t.sc[g];
         double d[kTravMaxK];
@@ -1311,11 +1307,11 @@ STRATA_TRAV_HD inline bool trav_walk_tree(TravTree& t, uint64_t seed, uint64_t p
         }
         const double moff = sc * t.moff[g];
         const double S = moff + trav_sum8(d);
-        if (!(S > 0.0) || !trav_finite(S)) {
+        const double den = opt.ctl == 2 ? S : (S + 1.0 - pold);
+        if (!(S > 0.0) || !trav_finite(S) || !(den > 0.0) || !trav_finite(den)) {
             t.p[g] = 0.0;
             t.sc[g] = 0.0;
         } else {
-            const double den = opt.ctl == 2 ? S : (S + 1.0 - pold);
             const double inv = 1.0 / den;
             const double pn = S * inv;
             t.p[g] = pn < 1.0 ? pn : 1.0;
@@ -1357,7 +1353,8 @@ STRATA_TRAV_HD inline TravPick trav_final_pick(const TravTree& t, int v, double 
     if (use_fixed_point) {
         const uint64_t off = t.off_fixed[v];
         if (woff > 0.0 && off > 0) {
-            const double frac = c / woff;
+            double frac = c / woff;
+            if (!(frac > 0.0) || !trav_finite(frac)) frac = 0.0;
             uint64_t tt = frac < 1.0 ? trav_d2u(frac * trav_u2d(off)) : off - 1;
             if (tt >= off) tt = off - 1;
             o.kind = 2;
@@ -1367,7 +1364,8 @@ STRATA_TRAV_HD inline TravPick trav_final_pick(const TravTree& t, int v, double 
     } else {
         const double off = t.off_fp64[v];
         if (woff > 0.0 && off > 0.0) {
-            const double frac = c / woff;
+            double frac = c / woff;
+            if (!(frac > 0.0) || !trav_finite(frac)) frac = 0.0;
             o.kind = 2;
             o.t_fp64 = frac < 1.0 ? (frac * off) : off;
             return o;
@@ -1388,6 +1386,7 @@ STRATA_TRAV_HD inline TravPick trav_final_pick(const TravTree& t, int v, double 
 template <class Tree>
 STRATA_TRAV_HD inline bool trav_walk(const Tree& T, int root, uint64_t seed, uint64_t pos0, TravOut* out,
                                      TravOpt opt = TravOpt{}, TravTree* keep = nullptr, int* ids_out = nullptr) {
+    if (out == nullptr) return false;
     TravTree local;
     TravTree& t = keep != nullptr ? *keep : local;
     int id[kTravMaxRows];
@@ -1528,7 +1527,7 @@ STRATA_TRAV_HD inline bool trav_verify_chain(const int32_t* tokens, int T, const
         if (trav_sample_row_fp64(rows[r].ids, rows[r].val, rows[r].n, vocab, u, &tok)) {
             out[r] = tok;
         } else {
-            out[r] = rows[r].n > 0 && rows[r].ids[0] >= 0 ? rows[r].ids[0] : 0;
+            out[r] = (rows[r].ids != nullptr && rows[r].n > 0 && rows[r].ids[0] >= 0) ? rows[r].ids[0] : 0;
         }
     }
     return true;

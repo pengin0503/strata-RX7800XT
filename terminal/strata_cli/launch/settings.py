@@ -92,13 +92,19 @@ def fit_parallel(vram_gb: float | None) -> int:
     return 1
 
 
+_CONTEXT_RE = re.compile(r"(\d+(?:\.\d+)?)(k|m)?")
+_CONTEXT_UNIT = {"k": 1024, "m": 1024 * 1024, None: 1}
+_SLUG_BAD_RE = re.compile(r"[^a-z0-9_-]+")
+_SLUG_DASH_RE = re.compile(r"-{2,}")
+
+
 def parse_context(text: Any) -> int:
     """`128k`, `128K`, `131072` or `64 K` -> tokens. 1K is 1024 tokens (the engine's and setup's unit)."""
     raw = str(text).strip().lower().replace(" ", "").replace("_", "").replace(",", "")
-    m = re.fullmatch(r"(\d+(?:\.\d+)?)(k|m)?", raw)
+    m = _CONTEXT_RE.fullmatch(raw)
     if not m:
         raise ValueError(f"'{text}' is not a context size. Use a number of tokens or a size such as 32k, 64k, 128k, 256k.")
-    value = float(m.group(1)) * {"k": 1024, "m": 1024 * 1024, None: 1}[m.group(2)]
+    value = float(m.group(1)) * _CONTEXT_UNIT[m.group(2)]
     if not math.isfinite(value):
         raise ValueError(f"'{text}' is not a context size. Use a number of tokens or a size such as 32k, 64k, 128k, 256k.")
     n = int(round(value))
@@ -148,7 +154,7 @@ def is_hy4_gguf(s) -> bool:
             if path.is_dir():
                 if s.model and s.model != "Q4_K_M":
                     return False
-                return any(f for f in path.glob("*.gguf") if not f.name.lower().startswith("mmproj"))
+                return any(not f.name.lower().startswith("mmproj") for f in path.glob("*.gguf"))
         except OSError:
             pass
         return path.suffix.lower() == ".gguf"
@@ -210,8 +216,7 @@ class LaunchSettings:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "LaunchSettings":
-        known = {f.name for f in fields(cls)}
-        clean = {k: v for k, v in (data or {}).items() if k in known}
+        clean = {k: v for k, v in (data or {}).items() if k in _KNOWN_FIELDS}
         if isinstance(clean.get("extra"), dict):
             clean["extra"] = {str(k): str(v) for k, v in clean["extra"].items()}
         else:
@@ -234,6 +239,9 @@ class LaunchSettings:
         d = asdict(self)
         d.update(changes)
         return LaunchSettings.from_dict(d)
+
+
+_KNOWN_FIELDS: frozenset[str] = frozenset(f.name for f in fields(LaunchSettings))
 
 
 # ----------------------------------------------------------------------------------------------------- checks
@@ -261,7 +269,7 @@ def port_in_use(port: int, host: str = "127.0.0.1") -> bool:
     try:
         with socket.create_connection((host, int(port)), timeout=0.5):
             return True
-    except OSError:
+    except (OSError, TypeError, ValueError, OverflowError):
         return False
 
 
@@ -269,8 +277,9 @@ def next_free_port(port: int, host: str = "127.0.0.1", tries: int = 50) -> int |
     """The first port after `port` that nothing answers on (and that a server could take), or None within `tries` ports (T11)."""
     bind_host = host if host not in ("", "0.0.0.0") else "127.0.0.1"
     family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
-    for p in range(int(port) + 1, min(65535, int(port) + tries) + 1):
-        if port_in_use(p, host):
+    start = int(port)
+    for p in range(start + 1, min(65535, start + tries) + 1):
+        if port_in_use(p, bind_host):
             continue
         try:
             with socket.socket(family, socket.SOCK_STREAM) as probe:
@@ -282,11 +291,11 @@ def next_free_port(port: int, host: str = "127.0.0.1", tries: int = 50) -> int |
 
 
 def check_port(port: Any) -> Notice | None:
-    if isinstance(port, bool):
+    if isinstance(port, bool) or (isinstance(port, float) and (not math.isfinite(port) or not port.is_integer())):
         return Notice("error", f"'{port}' is not a port number.", "Use a number from 1 to 65535, for example 8080.")
     try:
         p = int(port)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return Notice("error", f"'{port}' is not a port number.", "Use a number from 1 to 65535, for example 8080.")
     if not 1 <= p <= 65535:
         return Notice("error", f"Port {p} does not exist.", "Use a number from 1 to 65535, for example 8080.")
@@ -379,29 +388,25 @@ def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | No
     if s.parallel is None:
         return out
     max_p = 64                                                # what any engine takes at all; the family's own limit is below
-    if isinstance(s.parallel, bool):
-        out.append(Notice("error", f"{s.parallel} requests at once is outside what the engine can do (1 to {max_p}).",
-                          f"Pick a number from 1 to {max_p}."))
-        return out
-    try:
-        par = int(s.parallel)
-    except (TypeError, ValueError):
-        out.append(Notice("error", f"{s.parallel} requests at once is outside what the engine can do (1 to {max_p}).",
-                          f"Pick a number from 1 to {max_p}."))
-        return out
-    if not 1 <= par <= max_p:
+    par: int | None = None
+    if not isinstance(s.parallel, bool) and not (isinstance(s.parallel, float) and (not math.isfinite(s.parallel) or not s.parallel.is_integer())):
+        try:
+            par = int(s.parallel)
+        except (TypeError, ValueError, OverflowError):
+            par = None
+    if par is None or not 1 <= par <= max_p:
         out.append(Notice("error", f"{s.parallel} requests at once is outside what the engine can do (1 to {max_p}).",
                           f"Pick a number from 1 to {max_p}."))
         return out
     if s.family == "inkling-2-mini":
         return inkling_slots_notices(s, vram_gb=vram_gb, ram_gb=ram_gb, vendor=vendor)
     if s.family == "hy4-flash":
-        if int(s.parallel) > 1:
+        if par > 1:
             out.append(Notice("warn", f"Hy4-Flash answers one request at a time, so --parallel {s.parallel} is not used.",
                               "Other requests wait their turn. Inkling-2-Mini runs up to 64 at once."))
         return out
     cap = max_parallel(s.family, vendor)
-    if int(s.parallel) > cap:
+    if par > cap:
         out.append(Notice("warn", f"{s.parallel} requests at once is more than this engine runs on one card: it keeps {cap} (its batch window holds {cap} requests).",
                           "The others wait their turn. Inkling-2-Mini runs up to 64 at once; two or more cards in a layer split can run more."))
         return out
@@ -560,7 +565,7 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
 
 def slug(name: str) -> str:
     """A name safe for profile ids and file names: lowercase letters, digits, - and _, starting with a letter."""
-    text = re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9_-]+", "-", name.lower())).strip("-_") or "launch"
+    text = _SLUG_DASH_RE.sub("-", _SLUG_BAD_RE.sub("-", name.lower())).strip("-_") or "launch"
     if not text[0].isalpha():
         text = "l" + text
     return text[:48]

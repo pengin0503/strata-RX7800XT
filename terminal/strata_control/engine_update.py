@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 import os
 import tempfile
 import threading
@@ -31,7 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from strata_control import engine_component as ec, updater
+from strata_control import atomic, engine_component as ec, updater
 
 EXIT_BUSY = 7                                                       # a loaded model, nothing was changed (the updater's own code)
 EXIT_NOT_RESTARTED = 8                                              # the update is done (or failed and the old engine is in use) but a model did not start again
@@ -40,21 +41,16 @@ NEXT_STEP = "`strata update`"
 
 # ---------------------------------------------------------------------------------------------------- the notice
 
-def _installed_words(root) -> dict:
-    return {"engine": ec.newest_installed_version(root)}
-
-
 def notice(root=None) -> dict | None:
     """What the last check found newer, as {"engine": v, "have": {...}, "line": plain sentence}, or None.  Local files only."""
     offers = ec.cached_offers(root)
     engine = offers.get("engine")
     if not engine:
         return None
-    have = _installed_words(root)
-    if not have["engine"]:                  # no engine yet: the launch installs the newest one itself, so there is nothing to update first
+    have_engine = ec.newest_installed_version(root)
+    if not have_engine:                     # no engine yet: the launch installs the newest one itself, so there is nothing to update first
         return None
-    head = f"A new engine {engine} (you have {have['engine']}) is available"
-    return {"engine": engine, "have": have, "line": head}
+    return {"engine": engine, "have": {"engine": have_engine}, "line": f"A new engine {engine} (you have {have_engine}) is available"}
 
 
 def notice_line(root=None, how: str = f"Update with {NEXT_STEP}.") -> str | None:
@@ -90,6 +86,8 @@ def refresh_cache(check: Callable[[], object], root=None, *, max_age_hours: floa
     tomorrow.  Nothing is printed or logged, whatever happens.  True when it ran."""
     if os.environ.get(CHECK_ENV, "").strip().lower() in ("0", "off", "no", "false", "never"):
         return False
+    if isinstance(max_age_hours, bool) or not isinstance(max_age_hours, (int, float)) or not math.isfinite(max_age_hours) or max_age_hours < 0:
+        max_age_hours = 24.0
     base = Path(root) if root else ec.components_dir()
     try:
         state_data = json.loads((base / ec.UPDATE_STATE).read_text(encoding="utf-8-sig"))
@@ -113,7 +111,7 @@ def refresh_cache(check: Callable[[], object], root=None, *, max_age_hours: floa
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=folder, prefix=".notice-attempt.", suffix=".tmp", delete=False) as tf:
             tmp_path = tf.name
             tf.write(payload)
-        os.replace(tmp_path, folder / ATTEMPT_FILE)
+        atomic.replace(tmp_path, folder / ATTEMPT_FILE)
         tmp_path = None
     except BaseException as exc:
         if tmp_path is not None:
@@ -220,7 +218,8 @@ def running_models(serving: list[dict] | None = None) -> list[RunningModel]:
         name, port = pid[7:] if pid.startswith("launch-") else pid, None
         try:
             prof, _rev = profiles.load(pid)
-            port = int((prof.get("overrides") or {}).get("port") or 0) or None
+            raw_port = (prof.get("overrides") or {}).get("port")
+            port = None if isinstance(raw_port, bool) or not raw_port else (int(raw_port) or None)
             cfg = json.loads(Path(prof["source_config"]).read_text(encoding="utf-8-sig")) if prof.get("source_config") else {}
             if isinstance(cfg, dict):
                 name = str(cfg.get("model_name") or name)
@@ -247,12 +246,15 @@ def stop_model(model: RunningModel, timeout: float = 180) -> None:
         pass
 
 
-def _start_wait(model: RunningModel) -> float:
+def _start_wait(model: RunningModel, cfg_path: Path | None = None) -> float:
     try:
-        from strata_control import profiles
-        prof, _rev = profiles.load(model.profile)
-        cfg = json.loads(Path(prof["source_config"]).read_text(encoding="utf-8-sig"))
-        return min(1800.0, float(cfg.get("engine_ready_s") or 900) + 60)          # (runtime.start takes 0..1800; a DeepSeek config asks for more)
+        if cfg_path is None:
+            from strata_control import profiles
+            cfg_path = Path(profiles.load(model.profile)[0]["source_config"])
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        raw = cfg.get("engine_ready_s") if isinstance(cfg, dict) else None
+        ready_s = float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw) and raw > 0 else 900.0
+        return min(1800.0, ready_s + 60.0)               # (runtime.start takes 0..1800; a DeepSeek config asks for more)
     except Exception:                                    # noqa: BLE001
         return 960.0
 
@@ -268,7 +270,7 @@ def start_model(model: RunningModel) -> tuple[bool, str]:
         pass
     why = ""
     try:
-        result = runtime.start(model.profile, wait=_start_wait(model))
+        result = runtime.start(model.profile, wait=_start_wait(model, cfg_path))
         if result.get("ok"):
             if (model.choices or {}).get("access") == "cloudflare":
                 try:
@@ -340,17 +342,17 @@ class ModelGate:
         names = _names(models)
         self.emit({"event": "models", "phase": "consent", "models": [m.to_dict() for m in models], "message": f"{names} is running"})
         if not self.allow_stop:
+            one = len(models) == 1
+            be, them = ("is", "it") if one else ("are", "them")
             if self.ask is None:
                 raise updater.UpdateError(
-                    f"{names} {'is' if len(models) == 1 else 'are'} running, and the update needs "
-                    f"{'it' if len(models) == 1 else 'them'} stopped, so nothing was changed. To let the update stop "
-                    f"{'it' if len(models) == 1 else 'them'}: run {NEXT_STEP} again with --stop-model (add --start-again to start "
-                    f"{'it' if len(models) == 1 else 'them'} again afterwards). Or stop {'it' if len(models) == 1 else 'them'} yourself first "
-                    f"(`strata launch --stop`).", EXIT_BUSY)
-            self.say(f"{names} {'is' if len(models) == 1 else 'are'} running. {plan} The new engine is downloaded while "
-                     f"{'it keeps' if len(models) == 1 else 'they keep'} serving; then {'it is' if len(models) == 1 else 'they are'} stopped "
+                    f"{names} {be} running, and the update needs {them} stopped, so nothing was changed. To let the update stop "
+                    f"{them}: run {NEXT_STEP} again with --stop-model (add --start-again to start {them} again afterwards). "
+                    f"Or stop {them} yourself first (`strata launch --stop`).", EXIT_BUSY)
+            self.say(f"{names} {be} running. {plan} The new engine is downloaded while "
+                     f"{'it keeps' if one else 'they keep'} serving; then {'it is' if one else 'they are'} stopped "
                      f"(answers in progress end), the engine is updated, and you choose whether to start "
-                     f"{'it' if len(models) == 1 else 'them'} again with the same settings.")
+                     f"{them} again with the same settings.")
             if not self.ask(f"Stop {names} for the update?", False):
                 raise Declined("Nothing was changed. The model keeps running.")
         for m in models:
@@ -380,6 +382,7 @@ class ModelGate:
                 raise updater.UpdateError(
                     f"{names} started while the update was running, and nobody agreed to stop it, so nothing more was changed. "
                     f"Stop it, then run {NEXT_STEP} again (the download is kept).", EXIT_BUSY)
+        stopped_ids = {s.profile for s in self.stopped}
         for m in models:
             self.emit({"event": "models", "phase": "stopping", "models": [m.to_dict()], "message": f"Stopping {m.label}"})
             self.say(f"Stopping {m.label} (answers in progress end first)...")
@@ -387,7 +390,8 @@ class ModelGate:
                 self._stop(m)
             except Exception as exc:                     # noqa: BLE001
                 raise updater.UpdateError(f"{m.label} could not be stopped ({exc}). Nothing was changed; it may still be running.", EXIT_BUSY) from None
-            if m.profile not in {s.profile for s in self.stopped}:
+            if m.profile not in stopped_ids:
+                stopped_ids.add(m.profile)
                 self.stopped.append(m)
             self.emit({"event": "models", "phase": "stopped", "models": [m.to_dict()], "message": f"{m.label} is stopped"})
         self._settle(serving_now)
@@ -395,7 +399,7 @@ class ModelGate:
     def _settle(self, serving_now: Callable[[], list[dict]]) -> None:
         """A stopped engine lets go of the card and of the shared lease a moment later (a big DeepSeek model takes a while to unload): wait for that,
         up to ``settle_s``, before the update goes on. Found by the real DeepSeek flow, where the very next check still saw "a running Strata server"."""
-        settle = max(0.0, float(self.settle_s))
+        settle = max(0.0, float(self.settle_s)) if isinstance(self.settle_s, (int, float)) and not isinstance(self.settle_s, bool) and math.isfinite(self.settle_s) else 120.0
         deadline = time.monotonic() + settle
         step = max(0.05, min(1.0, settle / 10.0))
         while serving_now():
@@ -481,7 +485,9 @@ def summary(out: dict) -> str:
         name = {"engine": "Engine", "control": "Control"}.get(r.get("component"), str(r.get("component")))
         status = r.get("status")
         if status == "updated":
-            parts.append(f"{name} is now {r.get('installed_after') if isinstance(r.get('installed_after'), str) else (r.get('installed_after') or {}).get('version', 'new')}")
+            after = r.get("installed_after")
+            ver = after if isinstance(after, str) else (after or {}).get("version", "new")
+            parts.append(f"{name} is now {ver}")
         elif status == "failed":
             parts.append(f"{name} was not changed: {str(r.get('error', '')).rstrip('.')}")
     text = "; ".join(parts) or "Nothing needed updating."

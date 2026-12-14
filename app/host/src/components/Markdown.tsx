@@ -29,6 +29,44 @@ const FILE_BADGES: Record<string, string> = {
     strata: 'MDL', gguf: 'MDL', safetensors: 'MDL',
 };
 const NON_FILE_WORDS = /^(node|next|nuxt|vue|react|solid|three|chart|d3|p5|nw|express|bun|deno)\.js$/i;
+const WHITESPACE_RE = /\s/;
+const SCHEME_URI_RE = /^[a-z]{2,}[a-z0-9+.-]*:\/\//i;
+const FILE_LOC_CAPTURE_RE = /^(.*?)(:\d+(?::\d+)?(?:-L?\d+)?|#L\d+(?:-L?\d+)?)$/i;
+const FILE_LOC_SUFFIX_RE = /(:\d+(?::\d+)?(?:-L?\d+)?|#L\d+(?:-L?\d+)?)$/i;
+const SPECIAL_CFG_FILE_RE = /^(Dockerfile|Makefile|CMakeLists\.txt)$/i;
+const FILE_EXT_RE = /^[A-Za-z0-9_.-]+\.([A-Za-z0-9]+)$/;
+const TRAILING_SEP_RE = /[\\/]+$/;
+const SEP_SPLIT_RE = /[\\/]+/;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const MAILTO_RE = /^mailto:/i;
+const HTTP_RE = /^https?:\/\//i;
+const INLINE_SPLIT_RE = /(!\[[^\]]*\]\([^\s)]+\)|`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*|\[[^\]]+\]\([^\s)]+\))/g;
+const INLINE_IMAGE_RE = /^!\[([^\]]*)\]\(([^\s)]+)\)$/;
+const INLINE_LINK_RE = /^\[([^\]]+)\]\(([^)]+)\)$/;
+const FILE_URI_RE = /^file:\/\/\/?/i;
+const CODE_SPAN_SPLIT_RE = /(`[^`]+`)/g;
+const TOOL_CALL_START_RE = /^\s*<tool_call>/;
+const TOOL_CALL_TAG_RE = /<function=|<parameter=/;
+const LINE_SPLIT_RE = /\r\n|\r|\n/;
+const FENCE_RE = /^\s*```/;
+const HEADING_RE = /^(#{1,6})\s+(.+)$/;
+const UL_ITEM_RE = /^\s*[-*+]\s+\S/;
+const OL_ITEM_RE = /^\s*\d+[.)]\s+\S/;
+const UL_CAPTURE_RE = /^\s*[-*+]\s+(.+)$/;
+const OL_CAPTURE_RE = /^\s*\d+[.)]\s+(.+)$/;
+const ANY_LIST_ITEM_RE = /^\s*([-*+]|\d+[.)])\s+\S/;
+const TASK_ITEM_RE = /^\[([ xX])\]\s+(.+)$/;
+const BLOCKQUOTE_RE = /^>\s?/;
+const TABLE_SEP_RE = /^\s*\|?\s*:?-{3,}/;
+const TABLE_EDGE_PIPE_RE = /^\||\|$/g;
+const TABLE_CENTER_RE = /^:-+:$/;
+const TABLE_RIGHT_RE = /^-+:$/;
+const HARD_BREAK_RE = /( {2,}|\\)$/;
+const STEP_LEAD_RE = /^Step\s+\d+\s*[:—–-]\s+\S/i;
+
+function parseTableCells(row: string): string[] {
+    return row.trim().replace(TABLE_EDGE_PIPE_RE, '').split('|').map(s => s.trim());
+}
 export interface InlineFileRef {
     badge: string;
     dir: string;
@@ -36,9 +74,9 @@ export interface InlineFileRef {
     loc: string;
 }
 export function parseInlineFileRef(raw: string): InlineFileRef | null {
-    if (!raw || raw.length > 260 || /\s/.test(raw) || /^[a-z]{2,}[a-z0-9+.-]*:\/\//i.test(raw))
+    if (!raw || raw.length > 260 || WHITESPACE_RE.test(raw) || SCHEME_URI_RE.test(raw))
         return null;
-    const locMatch = raw.match(/^(.*?)(:\d+(?::\d+)?(?:-L?\d+)?|#L\d+(?:-L?\d+)?)$/i);
+    const locMatch = raw.match(FILE_LOC_CAPTURE_RE);
     const pathPart = locMatch ? locMatch[1] : raw;
     const loc = locMatch ? locMatch[2] : '';
     const slash = Math.max(pathPart.lastIndexOf('/'), pathPart.lastIndexOf('\\'));
@@ -46,11 +84,11 @@ export function parseInlineFileRef(raw: string): InlineFileRef | null {
     const name = slash >= 0 ? pathPart.slice(slash + 1) : pathPart;
     if (!name || (!dir && NON_FILE_WORDS.test(name)))
         return null;
-    if (/^(Dockerfile|Makefile|CMakeLists\.txt)$/i.test(name))
+    if (SPECIAL_CFG_FILE_RE.test(name))
         return { badge: 'CFG', dir, name, loc };
     if (name.startsWith('.') && !dir)
         return null;
-    const extMatch = name.match(/^[A-Za-z0-9_.-]+\.([A-Za-z0-9]+)$/);
+    const extMatch = name.match(FILE_EXT_RE);
     if (!extMatch)
         return null;
     const badge = FILE_BADGES[extMatch[1].toLowerCase()];
@@ -63,12 +101,12 @@ interface FileClickHandlers {
     onOpenFolder?: (filePath: string, dirPath: string) => void;
 }
 function stripFileLoc(raw: string): string {
-    return raw.replace(/(:\d+(?::\d+)?(?:-L?\d+)?|#L\d+(?:-L?\d+)?)$/i, '');
+    return raw.replace(FILE_LOC_SUFFIX_RE, '');
 }
 export function compactDirLabel(dir: string, maxLen = 28): string {
     if (!dir || dir.length <= maxLen) return dir;
     const sep = dir.includes('\\') && !dir.includes('/') ? '\\' : '/';
-    const parts = dir.replace(/[\\/]+$/, '').split(/[\\/]+/).filter(Boolean);
+    const parts = dir.replace(TRAILING_SEP_RE, '').split(SEP_SPLIT_RE).filter(Boolean);
     if (parts.length <= 2) return dir;
     const lastTwo = `${parts.at(-2)}${sep}${parts.at(-1)}${sep}`;
     if (lastTwo.length + 2 <= maxLen) return `…${sep}${lastTwo}`;
@@ -97,10 +135,10 @@ function renderFileSpan(info: InlineFileRef, key: number | string, rawPath: stri
 }
 function safeLinkHref(raw: string): { href: string; external: boolean } | null {
     const trimmed = raw.trim();
-    if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+    if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return null;
     if (trimmed.startsWith('#')) return { href: trimmed, external: false };
-    if (/^mailto:/i.test(trimmed)) return { href: trimmed, external: false };
-    if (/^https?:\/\//i.test(trimmed)) {
+    if (MAILTO_RE.test(trimmed)) return { href: trimmed, external: false };
+    if (HTTP_RE.test(trimmed)) {
         try {
             const u = new URL(trimmed);
             if ((u.protocol === 'http:' || u.protocol === 'https:') && u.hostname)
@@ -112,8 +150,8 @@ function safeLinkHref(raw: string): { href: string; external: boolean } | null {
     return null;
 }
 function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSession?: string | null, handlers?: FileClickHandlers): ReactNode {
-    return text.split(/(!\[[^\]]*\]\([^\s)]+\)|`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*|\[[^\]]+\]\([^\s)]+\))/g).map((part, i) => {
-        const image = part.match(/^!\[([^\]]*)\]\(([^\s)]+)\)$/);
+    return text.split(INLINE_SPLIT_RE).map((part, i) => {
+        const image = part.match(INLINE_IMAGE_RE);
         if (image) {
             const plan = imagePlan(image[2], imageSession);
             if (plan.kind === 'img')
@@ -139,13 +177,14 @@ function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSess
             return <strong key={i}>{part.slice(2, -2)}</strong>;
         if (part.startsWith('*') && part.endsWith('*'))
             return <em key={i}>{part.slice(1, -1)}</em>;
-        const link = part.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
-        if (link && /^file:\/\/\/?/i.test(link[2])) {
-            let decoded = link[2].replace(/^file:\/\/\/?/i, '');
+        const link = part.match(INLINE_LINK_RE);
+        if (link && FILE_URI_RE.test(link[2])) {
+            let decoded = link[2].replace(FILE_URI_RE, '');
             try { decoded = decodeURIComponent(decoded); } catch { /* keep raw */ }
-            const labelRef = parseInlineFileRef(link[1]) ?? parseInlineFileRef(decoded);
+            const fromLabel = parseInlineFileRef(link[1]);
+            const labelRef = fromLabel ?? parseInlineFileRef(decoded);
             if (labelRef) {
-                const shown = parseInlineFileRef(link[1]) ?? { ...labelRef, dir: '', name: link[1] };
+                const shown = fromLabel ?? { ...labelRef, dir: '', name: link[1] };
                 return renderFileSpan(shown, i, decoded, decoded, handlers);
             }
             return <code key={i} className="md-code md-code--file" title={decoded}><Icon name="file" size={13} className="md-file__icon"/><span className="md-file__name">{link[1]}</span></code>;
@@ -175,7 +214,7 @@ function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSess
 function inline(text: string, onOpenLink?: (url: string) => void, imageSession?: string | null, handlers?: FileClickHandlers): ReactNode {
     if (!hasMath(text))
         return inlineMarks(text, onOpenLink, imageSession, handlers);
-    return text.split(/(`[^`]+`)/g).map((chunk, c) => {
+    return text.split(CODE_SPAN_SPLIT_RE).map((chunk, c) => {
         if (chunk.length > 1 && chunk.startsWith('`') && chunk.endsWith('`'))
             return <Fragment key={c}>{inlineMarks(chunk, onOpenLink, imageSession, handlers)}</Fragment>;
         return <Fragment key={c}>{splitMath(chunk).map((part, p) => part.kind === 'math'
@@ -191,7 +230,7 @@ function inline(text: string, onOpenLink?: (url: string) => void, imageSession?:
  * yet (the reply is still streaming) runs to the end of the text. `rest` is what follows the closing tag on its line.
  */
 export function failedCall(lines: string[], at: number): { raw: string; end: number; rest: string } | null {
-    const start = lines[at].match(/^\s*<tool_call>/);
+    const start = lines[at].match(TOOL_CALL_START_RE);
     if (!start)
         return null;
     const out: string[] = [];
@@ -208,14 +247,14 @@ export function failedCall(lines: string[], at: number): { raw: string; end: num
         out.push(lines[j]);
     }
     const raw = out.join('\n');
-    return /<function=|<parameter=/.test(raw) ? { raw: raw.trim(), end, rest } : null;
+    return TOOL_CALL_TAG_RE.test(raw) ? { raw: raw.trim(), end, rest } : null;
 }
 /** Does this line continue the paragraph above it, or does it start a block of its own? */
 export function continuesParagraph(lines: string[], at: number): boolean {
     const line = lines[at];
-    if (!line.trim() || /^\s*```/.test(line) || failedCall(lines, at) || /^(#{1,6})\s+(.+)$/.test(line) || /^\s*[-*+]\s+\S/.test(line) || /^\s*\d+[.)]\s+\S/.test(line) || /^>\s?/.test(line))
+    if (!line.trim() || FENCE_RE.test(line) || failedCall(lines, at) || HEADING_RE.test(line) || UL_ITEM_RE.test(line) || OL_ITEM_RE.test(line) || BLOCKQUOTE_RE.test(line))
         return false;
-    if (line.includes('|') && at + 1 < lines.length && /^\s*\|?\s*:?-{3,}/.test(lines[at + 1]))
+    if (line.includes('|') && at + 1 < lines.length && TABLE_SEP_RE.test(lines[at + 1]))
         return false;
     return !displayBlock(lines, at);
 }
@@ -261,8 +300,8 @@ function listIndent(line: string): number {
 function parseList(lines: string[], startAt: number, onOpenLink?: (url: string) => void, imageSession?: string | null, handlers?: FileClickHandlers): { node: ReactNode; next: number } | null {
     const first = lines[startAt];
     const baseIndent = listIndent(first);
-    const ordered = /^\s*\d+[.)]\s+\S/.test(first);
-    const re = ordered ? /^\s*\d+[.)]\s+(.+)$/ : /^\s*[-*+]\s+(.+)$/;
+    const ordered = OL_ITEM_RE.test(first);
+    const re = ordered ? OL_CAPTURE_RE : UL_CAPTURE_RE;
     const items: ReactNode[] = [];
     const key = startAt;
     let i = startAt;
@@ -275,7 +314,7 @@ function parseList(lines: string[], startAt: number, onOpenLink?: (url: string) 
             break;
         const itemKey = i;
         const rawBody = cur.replace(re, '$1');
-        const taskMatch = !ordered ? rawBody.match(/^\[([ xX])\]\s+(.+)$/) : null;
+        const taskMatch = !ordered ? rawBody.match(TASK_ITEM_RE) : null;
         const parts: ReactNode[] = [];
         if (taskMatch) {
             const checked = taskMatch[1].toLowerCase() === 'x';
@@ -290,7 +329,7 @@ function parseList(lines: string[], startAt: number, onOpenLink?: (url: string) 
             const subIndent = listIndent(lines[i]);
             if (subIndent < baseIndent + 2)
                 break;
-            if (/^\s*([-*+]|\d+[.)])\s+\S/.test(lines[i])) {
+            if (ANY_LIST_ITEM_RE.test(lines[i])) {
                 const sub = parseList(lines, i, onOpenLink, imageSession, handlers);
                 if (!sub || sub.next <= i)
                     break;
@@ -312,7 +351,7 @@ function parseList(lines: string[], startAt: number, onOpenLink?: (url: string) 
 }
 /** Split long Markdown into immutable completed top-level segments + active streaming tail so streaming renders in O(L) instead of O(L^2). */
 export function splitMarkdownSegments(text: string): string[] {
-    const lines = (typeof text === 'string' ? text : '').split(/\r\n|\r|\n/);
+    const lines = (typeof text === 'string' ? text : '').split(LINE_SPLIT_RE);
     if (lines.length < 16)
         return [lines.join('\n')];
     let mathHoldFrom = lines.length;
@@ -321,7 +360,7 @@ export function splitMarkdownSegments(text: string): string[] {
     let openMathLine = -1;
     for (let k = 0; k < lines.length; k++) {
         const raw = lines[k];
-        if (/^\s*```/.test(raw)) {
+        if (FENCE_RE.test(raw)) {
             fenceCheck = !fenceCheck;
             continue;
         }
@@ -358,13 +397,13 @@ export function splitMarkdownSegments(text: string): string[] {
     let inToolCall = false;
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
-        if (/^\s*```/.test(line)) {
+        if (FENCE_RE.test(line)) {
             inFence = !inFence;
             segChars += line.length + 1;
             continue;
         }
         if (!inFence) {
-            if (!inToolCall && /^\s*<tool_call>/.test(line)) {
+            if (!inToolCall && TOOL_CALL_START_RE.test(line)) {
                 if (!line.includes('</tool_call>', line.indexOf('<tool_call>') + 11))
                     inToolCall = true;
             }
@@ -405,18 +444,18 @@ const MarkdownSegment = memo(function MarkdownSegment({ text, onOpenLink, previe
     const nodes: ReactNode[] = [];
     // A file written on Windows has \r\n: the \r stays at the end of every line, where `.` does not match it, so a list line was never taken and the
     // list loop below never moved on (an endless loop that filled the page's memory, found in the sidebar preview). Line ends are read as one.
-    const lines = (typeof text === 'string' ? text : '').split(/\r\n|\r|\n/);
+    const lines = (typeof text === 'string' ? text : '').split(LINE_SPLIT_RE);
     for (let i = 0; i < lines.length;) {
         const line = lines[i];
         if (!line.trim()) {
             i++;
             continue;
         }
-        if (/^\s*```/.test(line)) {
+        if (FENCE_RE.test(line)) {
             const language = line.trim().slice(3);
             const body: string[] = [];
             const key = i++;
-            while (i < lines.length && !/^\s*```/.test(lines[i]))
+            while (i < lines.length && !FENCE_RE.test(lines[i]))
                 body.push(lines[i++]);
             i++;
             const code = body.join('\n');
@@ -441,14 +480,14 @@ const MarkdownSegment = memo(function MarkdownSegment({ text, onOpenLink, previe
             i += block.used;
             continue;
         }
-        const heading = line.match(/^(#{1,6})\s+(.+)$/);
+        const heading = line.match(HEADING_RE);
         if (heading) {
             const Tag = heading[1].length <= 2 ? 'h2' : heading[1].length === 3 ? 'h3' : 'h4';
             nodes.push(<Tag key={i}>{tr(inline(heading[2], onOpenLink, imageSession, fileHandlers))}</Tag>);
             i++;
             continue;
         }
-        if (/^\s*[-*+]\s+\S/.test(line) || /^\s*\d+[.)]\s+\S/.test(line)) {
+        if (UL_ITEM_RE.test(line) || OL_ITEM_RE.test(line)) {
             const parsed = parseList(lines, i, onOpenLink, imageSession, fileHandlers);
             if (!parsed) {
                 nodes.push(<p key={i}>{line}</p>);
@@ -459,23 +498,22 @@ const MarkdownSegment = memo(function MarkdownSegment({ text, onOpenLink, previe
             i = parsed.next;
             continue;
         }
-        if (line.includes('|') && i + 1 < lines.length && /^\s*\|?\s*:?-{3,}/.test(lines[i + 1])) {
-            const cells = (row: string) => row.trim().replace(/^\||\|$/g, '').split('|').map(s => s.trim());
-            const header = cells(line);
-            const aligns = cells(lines[i + 1]).map(s => /^:-+:$/.test(s) ? 'center' as const : /^-+:$/.test(s) ? 'right' as const : undefined);
+        if (line.includes('|') && i + 1 < lines.length && TABLE_SEP_RE.test(lines[i + 1])) {
+            const header = parseTableCells(line);
+            const aligns = parseTableCells(lines[i + 1]).map(s => TABLE_CENTER_RE.test(s) ? 'center' as const : TABLE_RIGHT_RE.test(s) ? 'right' as const : undefined);
             const rows: string[][] = [];
             const key = i;
             i += 2;
             while (i < lines.length && lines[i].includes('|'))
-                rows.push(cells(lines[i++]));
+                rows.push(parseTableCells(lines[i++]));
             nodes.push(<div className="md-table-wrap" key={key}><table className="md-table"><thead><tr>{tr(header.map((c, j) => <th key={j} style={aligns[j] ? { textAlign: aligns[j] } : undefined}>{tr(inline(c, onOpenLink, imageSession, fileHandlers))}</th>))}</tr></thead><tbody>{tr(rows.map((r, j) => <tr key={j}>{tr(r.map((c, k) => <td key={k} style={aligns[k] ? { textAlign: aligns[k] } : undefined}>{tr(inline(c, onOpenLink, imageSession, fileHandlers))}</td>))}</tr>))}</tbody></table></div>);
             continue;
         }
-        if (/^>\s?/.test(line)) {
+        if (BLOCKQUOTE_RE.test(line)) {
             const quoteKey = i;
             const quoteLines: ReactNode[] = [];
-            while (i < lines.length && /^>\s?/.test(lines[i])) {
-                const qText = lines[i++].replace(/^>\s?/, '');
+            while (i < lines.length && BLOCKQUOTE_RE.test(lines[i])) {
+                const qText = lines[i++].replace(BLOCKQUOTE_RE, '');
                 if (quoteLines.length) quoteLines.push(<br key={`qb-${i}`}/>);
                 quoteLines.push(<Fragment key={`qt-${i}`}>{tr(inline(qText, onOpenLink, imageSession, fileHandlers))}</Fragment>);
             }
@@ -487,22 +525,22 @@ const MarkdownSegment = memo(function MarkdownSegment({ text, onOpenLink, previe
         let current = line;
         i++;
         while (true) {
-            const hard = /( {2,}|\\)$/.test(current);
-            parts.push(<Fragment key={parts.length}>{tr(inline(current.replace(/( {2,}|\\)$/, ''), onOpenLink, imageSession, fileHandlers))}</Fragment>);
+            const hard = HARD_BREAK_RE.test(current);
+            parts.push(<Fragment key={parts.length}>{tr(inline(current.replace(HARD_BREAK_RE, ''), onOpenLink, imageSession, fileHandlers))}</Fragment>);
             if (i >= lines.length || !continuesParagraph(lines, i))
                 break;
             parts.push(hard ? <br key={`b${parts.length}`}/> : ' ');
             current = lines[i++].trimStart();
         }
-        const isStepLead = parts.length === 1 && /^Step\s+\d+\s*[:—–-]\s+\S/i.test(line.trim());
+        const isStepLead = parts.length === 1 && STEP_LEAD_RE.test(line.trim());
         nodes.push(isStepLead ? <p key={key} className="md-step-lead">{tr(parts)}</p> : <p key={key}>{tr(parts)}</p>);
     }
     return <>{tr(nodes)}</>;
 });
 
-export function Markdown(props: MarkdownProps) {
+export const Markdown = memo(function Markdown(props: MarkdownProps) {
     const segments = useMemo(() => splitMarkdownSegments(props.text), [props.text]);
     if (segments.length === 1)
         return <MarkdownSegment {...props} text={segments[0]}/>;
     return <>{segments.map((seg, idx) => <MarkdownSegment key={idx} {...props} text={seg}/>)}</>;
-}
+});

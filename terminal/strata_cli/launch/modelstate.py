@@ -7,6 +7,7 @@ is downloaded again. Nothing here reads more than a run config and file existenc
 
 from __future__ import annotations
 
+import json
 import math
 import os
 from dataclasses import dataclass, field
@@ -131,13 +132,24 @@ def mtp_choice(mtp: str | None, drafting: str | None = None) -> str | None:
     return mtp
 
 
-def mmproj_name(catalog, family: str | None) -> str:
+def _native_family_module(family: str | None):
     if family == "hy4-flash":
         from strata_control import hy4_family
-        return hy4_family.VISION_FILE
+        return hy4_family
     if family == "inkling-2-mini":
         from strata_control import inkling_family
-        return inkling_family.VISION_FILE
+        return inkling_family
+    return None
+
+
+def _vision_gb(fam_mod) -> float:
+    return round(fam_mod.FILES[fam_mod.VISION_FILE][0] / 1e9, 2)
+
+
+def mmproj_name(catalog, family: str | None) -> str:
+    fam_mod = _native_family_module(family)
+    if fam_mod is not None:
+        return fam_mod.VISION_FILE
     try:
         _m, families, _c, _s = catalog.tables()
         name = (families.get(family or "") or {}).get("mmproj")
@@ -165,18 +177,17 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
     st.total_gb = raw_gb if math.isfinite(raw_gb) and raw_gb >= 0.0 else 0.0
     wants_pictures = vision not in ("off", "no") and (row is None or row.images)
     data = Path(data_dir) if data_dir else None
+    fam_mod = _native_family_module(family)
     if model_path:
         st.own_files = True
-        if family in ("hy4-flash", "inkling-2-mini"):
-            from strata_control import hy4_family, inkling_family
-            fam_mod = inkling_family if family == "inkling-2-mini" else hy4_family
+        if fam_mod is not None:
             p = Path(model_path)
             try:
                 own_dir = p if p.is_dir() else p.parent
             except OSError:
                 own_dir = p.parent
             if wants_pictures and not reader_present(catalog, family, [data, *data_places(catalog, data)], own=own_dir):
-                st.parts.append(Part("mmproj", "the picture reader", round(fam_mod.FILES[fam_mod.VISION_FILE][0] / 1e9, 2)))
+                st.parts.append(Part("mmproj", "the picture reader", _vision_gb(fam_mod)))
             return st
         first = _first_gguf(Path(model_path))
         beside = discovery.prepared_beside(first, data_places(catalog, data)) if first else {}     # the model folder's own layout, then --data-dir and the remembered folder (where setup writes the draft layer)
@@ -192,7 +203,6 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
     cfg = None
     if config is not None:
         try:
-            import json
             loaded = json.loads(Path(config).read_text(encoding="utf-8-sig"))
             cfg = loaded if isinstance(loaded, dict) else None
         except (OSError, ValueError):
@@ -201,19 +211,13 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
         fp = discovery.footprint(cfg, Path(config))
         st.installed = True
         st.folder = fp.data_dir
-        gone = [m for m in fp.missing() if m.kind == "weights"]
-        if gone:
+        missing = fp.missing()
+        if any(m.kind == "weights" for m in missing):
             st.installed = False
             st.parts.append(Part("weights", "the model", max(st.total_gb, 0.0)))
             return st
-        v_gb = MMPROJ_GB
-        if family == "hy4-flash":
-            from strata_control import hy4_family
-            v_gb = round(hy4_family.FILES[hy4_family.VISION_FILE][0] / 1e9, 2)
-        elif family == "inkling-2-mini":
-            from strata_control import inkling_family
-            v_gb = round(inkling_family.FILES[inkling_family.VISION_FILE][0] / 1e9, 2)
-        for m in fp.missing():
+        v_gb = _vision_gb(fam_mod) if fam_mod is not None else MMPROJ_GB
+        for m in missing:
             if m.kind == "mtp" and mtp != "off":
                 st.parts.append(Part("mtp", "the draft layer", MTP_FETCH_GB))
             elif m.kind == "mmproj" and wants_pictures:
@@ -234,9 +238,7 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
     if family and model:
         base = data or Path(catalog.data_dir())
         folder = catalog.model_folder(base, family, model)
-        if family in ("hy4-flash", "inkling-2-mini"):
-            from strata_control import hy4_family, inkling_family
-            fam_mod = inkling_family if family == "inkling-2-mini" else hy4_family
+        if fam_mod is not None:
             weight_names = fam_mod.files_of(model, False)
             got_weights = 0
             missing_weights = 0
@@ -375,6 +377,8 @@ def _reader_present_named(catalog, family: str | None, data_folders, own: Path |
                     return True
         except OSError:
             pass
+    mod = None
+    if own is not None:
         try:                                                 # the same file under another name in their folder (0.2.17: setup.own_reader_by_content, by size and SHA-256)
             mod = catalog.strata.setup_module()
             _m, families, _c, _s = catalog.tables()
@@ -384,7 +388,8 @@ def _reader_present_named(catalog, family: str | None, data_folders, own: Path |
         except Exception:                                    # noqa: BLE001 - the plan must not fail on this
             pass
     try:                                                     # no pinned file: a verified Unsloth mmproj-F16.gguf the person already has counts, as in setup
-        mod = catalog.strata.setup_module()
+        if mod is None:
+            mod = catalog.strata.setup_module()
         alt = (getattr(mod, "ALT_READERS", None) or {}).get(name) if mod is not None else None
         if alt is None:
             return False

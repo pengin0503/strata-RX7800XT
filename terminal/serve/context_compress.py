@@ -102,14 +102,9 @@ def parse(value: Any, where: str = "context_compress") -> dict[str, str] | str |
     """Parse a request, header, shared setting, or config value -> "off" or {"mode": ...}; None if unset."""
     if value is None or value == "":
         return None
-    if isinstance(value, dict) and set(value) <= {"mode"}:
-        mode = _parse_mode_token(value.get("mode"))
-        if mode is not None:
-            return OFF if mode == OFF else {"mode": mode}
-    else:
-        mode = _parse_mode_token(value)
-        if mode is not None:
-            return OFF if mode == OFF else {"mode": mode}
+    mode = _parse_mode_token(value.get("mode")) if (isinstance(value, dict) and set(value) <= {"mode"}) else _parse_mode_token(value)
+    if mode is not None:
+        return OFF if mode == OFF else {"mode": mode}
     raise ValueError(USAGE.replace("context_compress", where, 1))
 
 
@@ -140,7 +135,10 @@ def _is_excluded(tool_name: str | None) -> bool:
 
 
 def _strip_ansi_and_cr(text: str) -> str:
-    cleaned = _ANSI_RE.sub("", text).replace("\r\n", "\n")
+    cleaned = _ANSI_RE.sub("", text) if "\x1b" in text else text
+    if "\r" not in cleaned:
+        return cleaned
+    cleaned = cleaned.replace("\r\n", "\n")
     if "\r" not in cleaned:
         return cleaned
     return "\n".join(line.rsplit("\r", 1)[-1] if "\r" in line else line for line in cleaned.split("\n"))
@@ -195,9 +193,13 @@ def _compact_json(text: str) -> str:
         and len(obj) >= 5
         and all(isinstance(row, dict) for row in obj)
     ):
-        keys = list(obj[0].keys())
-        key_set = set(keys)
-        if len(keys) >= 2 and all(set(row.keys()) == key_set for row in obj):
+        first_keys = obj[0].keys()
+        if (
+            len(first_keys) >= 2
+            and all("\n" not in k and "\t" not in k for k in first_keys)
+            and all(row.keys() == first_keys for row in obj)
+        ):
+            keys = list(first_keys)
             primitive = True
             for row in obj:
                 for k in keys:
@@ -210,8 +212,8 @@ def _compact_json(text: str) -> str:
                         break
                 if not primitive:
                     break
-            if primitive and all("\n" not in str(k) and "\t" not in str(k) for k in keys):
-                header = f"[{len(obj)} items: " + "\t".join(str(k) for k in keys) + "]"
+            if primitive:
+                header = f"[{len(obj)} items: " + "\t".join(keys) + "]"
                 rows = ["\t".join(_cell(row[k]) for k in keys) for row in obj]
                 tsv = header + "\n" + "\n".join(rows)
                 if len(tsv) < len(text):
@@ -374,7 +376,14 @@ def _compress_log(text: str) -> str | None:
     n = len(lines)
     if n < 60:
         return None
-    log_hits = sum(1 for ln in lines if _LOG_LINE_RE.search(ln) or _ERROR_LINE_RE.search(ln))
+    log_hits = 0
+    error_indices: list[int] = []
+    for i, ln in enumerate(lines):
+        if _ERROR_LINE_RE.search(ln):
+            log_hits += 1
+            error_indices.append(i)
+        elif _LOG_LINE_RE.search(ln):
+            log_hits += 1
     if log_hits < max(5, int(n * 0.2)):
         return None
 
@@ -383,10 +392,9 @@ def _compress_log(text: str) -> str | None:
         keep[i] = True
     for i in range(max(0, n - 35), n):
         keep[i] = True
-    for i, ln in enumerate(lines):
-        if _ERROR_LINE_RE.search(ln):
-            for k in range(max(0, i - 3), min(n, i + 4)):
-                keep[k] = True
+    for i in error_indices:
+        for k in range(max(0, i - 3), min(n, i + 4)):
+            keep[k] = True
 
     out: list[str] = []
     i = 0
@@ -422,7 +430,12 @@ def _compress_plain(text: str) -> str | None:
 
     middle = text[head_cut:tail_cut]
     middle_lines = middle.splitlines()
-    highlights = [(ln[:500] + "..." if len(ln) > 500 else ln) for ln in middle_lines if _ERROR_LINE_RE.search(ln)][:15]
+    highlights: list[str] = []
+    for ln in middle_lines:
+        if _ERROR_LINE_RE.search(ln):
+            highlights.append(ln[:500] + "..." if len(ln) > 500 else ln)
+            if len(highlights) == 15:
+                break
     parts = [text[:head_cut].rstrip("\n")]
     parts.append(
         f"[... {len(middle_lines)} lines / {len(middle)} chars omitted (context_compress BETA)]"

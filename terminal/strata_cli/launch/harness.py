@@ -106,6 +106,10 @@ def _is_inkling(t: Target) -> bool:
     return (t.model or "").strip().lower().startswith("inkling-2-mini")
 
 
+def _thinking_level(t: Target) -> str:
+    return "off" if _is_inkling(t) else ("high" if _is_hy4(t) else "medium")
+
+
 def _display_name(t: Target) -> str:
     m = (t.model or "").lower()
     if m.startswith("hy4-flash"):
@@ -171,22 +175,23 @@ def claude_file(t: Target) -> str:
 
 
 def omp_models(t: Target) -> str:
-    if _is_inkling(t):
-        return ("providers:\n  strata:\n    baseUrl: " + t.base + "\n    api: openai-completions\n    auth: none\n    compat:\n"
-                "      supportsDeveloperRole: false\n    models:\n      - id: " + t.model + "\n        name: " + _display_name(t) + "\n"
-                "        reasoning: false\n        input: [text]\n        contextWindow: " + str(t.context) + "\n        maxTokens: " + str(t.output_cap) + "\n"
-                "        cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}\n")
-    efforts = "[high, max]" if _is_hy4(t) else "[minimal, low, medium, high]"
-    default_level = "high" if _is_hy4(t) else "medium"
-    return ("providers:\n  strata:\n    baseUrl: " + t.base + "\n    api: openai-completions\n    auth: none\n    compat:\n"
-            "      supportsDeveloperRole: false\n    models:\n      - id: " + t.model + "\n        name: " + _display_name(t) + "\n"
-            "        reasoning: true\n        input: [text]\n        contextWindow: " + str(t.context) + "\n        maxTokens: " + str(t.output_cap) +
-            f"\n        thinking:\n          mode: effort\n          efforts: {efforts}\n          defaultLevel: {default_level}\n"
-            "        cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}\n")
+    inkling = _is_inkling(t)
+    thinking_block = ""
+    if not inkling:
+        efforts = "[high, max]" if _is_hy4(t) else "[minimal, low, medium, high]"
+        default_level = "high" if _is_hy4(t) else "medium"
+        thinking_block = f"        thinking:\n          mode: effort\n          efforts: {efforts}\n          defaultLevel: {default_level}\n"
+    return (
+        f"providers:\n  strata:\n    baseUrl: {t.base}\n    api: openai-completions\n    auth: none\n    compat:\n"
+        f"      supportsDeveloperRole: false\n    models:\n      - id: {t.model}\n        name: {_display_name(t)}\n"
+        f"        reasoning: {'false' if inkling else 'true'}\n        input: [text]\n        contextWindow: {t.context}\n"
+        f"        maxTokens: {t.output_cap}\n{thinking_block}"
+        "        cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}\n"
+    )
 
 
 def omp_config(t: Target) -> str:
-    level = "off" if _is_inkling(t) else ("high" if _is_hy4(t) else "medium")
+    level = _thinking_level(t)
     return ("modelRoles:\n  default: strata/" + t.model + f"\ndefaultThinkingLevel: {level}\ncompaction:\n  enabled: true\n  thresholdTokens: "
             + str(compact_at(t)) + "\n  keepRecentTokens: 4000\n  methodOrder:\n    - soft\n  idleEnabled: false\nsetupVersion: 2\n")
 
@@ -200,7 +205,7 @@ def pi_models(t: Target) -> str:
 
 
 def pi_settings(t: Target) -> str:
-    level = "off" if _is_inkling(t) else ("high" if _is_hy4(t) else "medium")
+    level = _thinking_level(t)
     return _j({"defaultProvider": "strata", "defaultModel": t.model, "defaultThinkingLevel": level,
                "compaction": {"enabled": True, "reserveTokens": max(1024, t.context - compact_at(t)), "keepRecentTokens": 4000}})
 
@@ -340,7 +345,8 @@ def server_root(url: str) -> str:
 
 
 def target(url: str, key: str | None, model: str, context: int | None = None) -> Target:
-    ctx = int(context) if (context is not None and int(context) > 0) else 32768
+    raw_ctx = int(context) if context is not None else 0
+    ctx = raw_ctx if raw_ctx > 0 else TESTED_CONTEXT
     return Target(url=server_root(url), key=key or PLACEHOLDER_KEY, model=model or "strata", context=ctx)
 
 
@@ -365,7 +371,8 @@ def write_file(spec: dict, *, backup: bool = True, if_unchanged: bool = False, d
     path = expand(spec["path"])
     existed = path.is_file()
     text = spec["text"]
-    if existed and spec.get("merge") and spec["kind"] == "json":
+    is_merge = existed and bool(spec.get("merge")) and spec["kind"] == "json"
+    if is_merge:
         try:
             old = json.loads(path.read_text(encoding="utf-8-sig"))
             merged = _merge(old, json.loads(text))
@@ -389,9 +396,10 @@ def write_file(spec: dict, *, backup: bool = True, if_unchanged: bool = False, d
         except OSError:
             pass                                    # a file we cannot read is not a file we can promise is unchanged
     bak = path.with_name(path.name + ".strata-bak-" + time.strftime("%Y%m%d-%H%M%S")) if existed and backup else None
-    action = "merged" if existed and spec.get("merge") and spec["kind"] == "json" else ("replaced" if existed else "created")
+    action = "merged" if is_merge else ("replaced" if existed else "created")
     if dry_run:
-        return {"path": str(path), "backup": str(bak) if bak else None, "action": "would_" + action.rstrip("d") if action != "merged" else "would_merge"}
+        dry_action = {"merged": "would_merge", "replaced": "would_replace", "created": "would_create"}[action]
+        return {"path": str(path), "backup": str(bak) if bak else None, "action": dry_action}
     path.parent.mkdir(parents=True, exist_ok=True)
     if bak is not None:
         shutil.copy2(path, bak)

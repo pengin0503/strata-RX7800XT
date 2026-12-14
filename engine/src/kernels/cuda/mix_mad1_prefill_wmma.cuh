@@ -35,65 +35,11 @@ mix_quantize_i8_to_q4_indexed_kernel(
     int N_sub,
     int K) {
     const int tid = threadIdx.x;
-    const int wave_id = tid >> 5;
-    const int lane = tid & 31;
-    const int dst_row = static_cast<int>(blockIdx.x) * 4 + wave_id;
+    const int dst_row = static_cast<int>(blockIdx.x) * 4 + (tid >> 5);
     if (dst_row >= N_sub) return;
     const int src_row = row_ids[dst_row];
-
-    const int nkb = K / kBlockK;
-    const uint32_t* row_c4 = reinterpret_cast<const uint32_t*>(i8_codes + static_cast<size_t>(src_row) * K);
-    const uint16_t* row_si = i8_scale_bf16 + static_cast<size_t>(src_row) * nkb;
-    uint32_t* row_q4_u32 = reinterpret_cast<uint32_t*>(q4_codes + static_cast<size_t>(dst_row) * (K >> 1));
-    uint16_t* row_so = q4_scale_bf16 + static_cast<size_t>(dst_row) * nkb;
-
-    auto quant_blk = [&](int blk) -> uint16_t {
-        const uint32_t packed = row_c4[blk * 32 + lane];
-        const int8_t c0 = static_cast<int8_t>(packed & 0xFFu);
-        const int8_t c1 = static_cast<int8_t>((packed >> 8) & 0xFFu);
-        const int8_t c2 = static_cast<int8_t>((packed >> 16) & 0xFFu);
-        const int8_t c3 = static_cast<int8_t>((packed >> 24) & 0xFFu);
-
-        int a0 = c0 < 0 ? -static_cast<int>(c0) : static_cast<int>(c0);
-        int a1 = c1 < 0 ? -static_cast<int>(c1) : static_cast<int>(c1);
-        int a2 = c2 < 0 ? -static_cast<int>(c2) : static_cast<int>(c2);
-        int a3 = c3 < 0 ? -static_cast<int>(c3) : static_cast<int>(c3);
-        int m = max(max(a0, a1), max(a2, a3));
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-        m = max(m, __builtin_amdgcn_permlanex16(m, m, 0x76543210u, 0xfedcba98u, false, false));
-        m = max(m, __builtin_amdgcn_mov_dpp(m, 0x168, 0xF, 0xF, false));
-        m = max(m, __builtin_amdgcn_mov_dpp(m, 0x164, 0xF, 0xF, false));
-        m = max(m, __builtin_amdgcn_mov_dpp(m, 0x162, 0xF, 0xF, false));
-        m = max(m, __builtin_amdgcn_mov_dpp(m, 0x161, 0xF, 0xF, false));
-#else
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            m = max(m, __shfl_xor(m, off, 32));
-        }
-#endif
-
-        const float inv = (m > 0) ? (7.0f / static_cast<float>(m)) : 0.0f;
-        if (lane == 0) {
-            const float ns = bf16_to_f32(row_si[blk]) * (static_cast<float>(m) * (1.0f / 7.0f));
-            row_so[blk] = f32_to_bf16_rn(ns);
-        }
-        const uint32_t n0 = quant_q4_nib(c0, inv);
-        const uint32_t n1 = quant_q4_nib(c1, inv);
-        const uint32_t n2 = quant_q4_nib(c2, inv);
-        const uint32_t n3 = quant_q4_nib(c3, inv);
-        return static_cast<uint16_t>(n0 | (n1 << 4) | (n2 << 8) | (n3 << 12));
-    };
-
-    const int nkb2 = nkb >> 1;
-    for (int blk2 = 0; blk2 < nkb2; ++blk2) {
-        const uint16_t lo = quant_blk(blk2 * 2);
-        const uint16_t hi = quant_blk(blk2 * 2 + 1);
-        row_q4_u32[blk2 * 32 + lane] = static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
-    }
-    if ((nkb & 1) != 0) {
-        uint16_t* row_q4_u16 = reinterpret_cast<uint16_t*>(q4_codes + static_cast<size_t>(dst_row) * (K >> 1));
-        row_q4_u16[nkb2 * 64 + lane] = quant_blk(nkb - 1);
-    }
+    if (src_row < 0) return;
+    mix_quantize_i8_to_q4_row_device(i8_codes, i8_scale_bf16, q4_codes, q4_scale_bf16, src_row, dst_row, K, tid & 31);
 }
 
 __global__ void __launch_bounds__(32)
@@ -482,8 +428,9 @@ __device__ __forceinline__ void dequant_mad1_run16_to_lds(
     constexpr int kSpan = (12 + B - 1) / B;
     const size_t blk_byte_off = static_cast<size_t>(blk_k) * kBlkBytes;
 
-    const int run_base = (row_base / kRunRows) * kRunRows;
-    const int chunk_in_run = row_base - run_base;
+    static_assert((kRunRows & (kRunRows - 1)) == 0 && kBlockK == 128, "kRunRows/kBlockK power-of-2");
+    const int run_base = row_base & ~(kRunRows - 1);
+    const int chunk_in_run = row_base & (kRunRows - 1);
     uint32_t w_warm[kSpan > 1 ? (kSpan - 1) : 1];
 #pragma unroll
     for (int m = kSpan - 1; m >= 1; --m) {
@@ -576,7 +523,7 @@ mix_mad1_moe_prefill_wmma_kernel(
 
     mix_f8 acc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     mix_f8 acc1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    const int nkb = K / kBlockK;
+    const int nkb = K >> 7;
 
     for (int blk_k = 0; blk_k < nkb; ++blk_k) {
         const int k0 = blk_k * kBlockK;
@@ -687,7 +634,7 @@ mix_mad1_moe_prefill_wmma_bm64_kernel(
     mix_f8 acc1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     mix_f8 acc2 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     mix_f8 acc3 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    const int nkb = K / kBlockK;
+    const int nkb = K >> 7;
 
     for (int blk_k = 0; blk_k < nkb; ++blk_k) {
         const int k0 = blk_k * kBlockK;
@@ -844,10 +791,15 @@ mix_router_topk_sg_kernel(
     vmax = fmaxf(vmax, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(vmax), 0x164, 0xF, 0xF, false)));
     vmax = fmaxf(vmax, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(vmax), 0x162, 0xF, 0xF, false)));
     vmax = fmaxf(vmax, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(vmax), 0x161, 0xF, 0xF, false)));
-#else
+#elif defined(__HIP_PLATFORM_AMD__)
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         vmax = fmaxf(vmax, __shfl_xor(vmax, off, 32));
+    }
+#else
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        vmax = fmaxf(vmax, __shfl_xor_sync(0xFFFFFFFFu, vmax, off, 32));
     }
 #endif
     float esum = 0.0f;
@@ -899,11 +851,18 @@ mix_router_topk_sg_kernel(
         STRATA_MIX_DPP_ARGMAX(0x162);
         STRATA_MIX_DPP_ARGMAX(0x161);
 #undef STRATA_MIX_DPP_ARGMAX
-#else
+#elif defined(__HIP_PLATFORM_AMD__)
 #pragma unroll
         for (int off = 16; off >= 1; off >>= 1) {
             const float ov = __shfl_xor(mv, off, 32);
             const int oi = __shfl_xor(mi, off, 32);
+            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
+        }
+#else
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, mv, off, 32);
+            const int oi = __shfl_xor_sync(0xFFFFFFFFu, mi, off, 32);
             if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
         }
 #endif
@@ -1294,7 +1253,7 @@ void mix_dense_lora_add_f16_f32(
     int K_in,
     float scale,
     void* stream) {
-    if (T <= 0 || R <= 0 || N_out <= 0 || K_in <= 0 || scale == 0.0f) return;
+    if (T <= 0 || R <= 0 || N_out <= 0 || K_in <= 0 || scale == 0.0f || !d_A_f16 || !d_B_f16 || !d_x || !d_z || !d_y) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     const dim3 ga(static_cast<unsigned>((R + 3) / 4));
     const dim3 gb(static_cast<unsigned>((N_out + 3) / 4));
@@ -1344,7 +1303,7 @@ void mix_moe_lora_down_r2_add_f16_f32(
     int D,
     float scale,
     void* stream) {
-    if (T <= 0 || top_k <= 0 || n_ff <= 0 || D <= 0 || scale == 0.0f) return;
+    if (T <= 0 || top_k <= 0 || n_ff <= 0 || D <= 0 || scale == 0.0f || !d_A_exps_f16 || !d_B_exps_f16 || !d_gu || !d_top_ids || !d_down_tmp) return;
     const int n_slots = T * top_k;
     hipStream_t s = static_cast<hipStream_t>(stream);
     hipLaunchKernelGGL(

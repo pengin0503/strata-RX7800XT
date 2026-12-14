@@ -37,7 +37,12 @@ from strata_control import atomic as _atomic_mod
 
 WINDOWS = os.name == "nt"
 SCHEMA = 1
-INIT_NAMES = {"systemd", "init", "launchd", "upstart"}     # parents that adopt orphans
+INIT_NAMES = frozenset({"systemd", "init", "launchd", "upstart"})     # parents that adopt orphans
+_LINUX_BTIME_CLK: tuple[int, int] | None = None
+
+
+def _nonneg_finite(value: object, default: float) -> float:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0 else default
 
 try:  # psutil ships in every Strata runtime (requirements.txt, the Control lock files)
     import psutil
@@ -99,16 +104,22 @@ def started_epoch(pid: int) -> float | None:
         ticks = winproc.process_started(pid)
         return None if ticks is None else (ticks - 116444736000000000) / 1e7     # 100 ns ticks since 1601
     if sys.platform.startswith("linux"):
+        global _LINUX_BTIME_CLK
         token = start_token(pid)
+        if not token:
+            return None
         try:
-            boot = next(
-                int(line.split()[1])
-                for line in Path("/proc/stat").read_text(encoding="utf-8", errors="replace").splitlines()
-                if line.startswith("btime ")
-            )
-            clk = os.sysconf("SC_CLK_TCK")
-            if not token or clk <= 0:
-                return None
+            if _LINUX_BTIME_CLK is None:
+                boot = next(
+                    int(line.split()[1])
+                    for line in Path("/proc/stat").read_text(encoding="utf-8", errors="replace").splitlines()
+                    if line.startswith("btime ")
+                )
+                clk = os.sysconf("SC_CLK_TCK")
+                if clk <= 0:
+                    return None
+                _LINUX_BTIME_CLK = (boot, clk)
+            boot, clk = _LINUX_BTIME_CLK
             return boot + int(token[2:]) / clk
         except (OSError, ValueError, StopIteration, ZeroDivisionError):
             return None
@@ -117,6 +128,8 @@ def started_epoch(pid: int) -> float | None:
 
 def command_line(pid: int) -> list[str] | None:
     """The process's argv, or None when it cannot be read (then it is never treated as a match)."""
+    if type(pid) is not int or pid <= 0:
+        return None
     if sys.platform.startswith("linux"):
         try:
             raw = Path(f"/proc/{pid}/cmdline").read_bytes()
@@ -139,6 +152,8 @@ def command_line(pid: int) -> list[str] | None:
 
 
 def parent_of(pid: int) -> int | None:
+    if type(pid) is not int or pid <= 0:
+        return None
     if sys.platform.startswith("linux"):
         try:
             raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
@@ -154,6 +169,8 @@ def parent_of(pid: int) -> int | None:
 
 
 def exe_path(pid: int) -> str | None:
+    if type(pid) is not int or pid <= 0:
+        return None
     if sys.platform.startswith("linux"):
         try:
             return os.readlink(f"/proc/{pid}/exe")
@@ -314,10 +331,11 @@ def leftovers(profile: str | None = None, *, forget_stale: bool = True) -> tuple
         parent = record["parent"]
         if start_token(parent["pid"]) == parent["token"]:
             continue                                  # its starter is still there: not a leftover
-        if is_same(pid, record["token"], record["cmd"]):
-            to_end.append(record)
-        elif command_line(pid) is None:
+        cmd = command_line(pid)
+        if cmd is None:
             unverifiable.append(record)
+        elif cmd == record["cmd"]:
+            to_end.append(record)
         elif forget_stale:
             drop_record(pid)                          # same start time, different command line: not ours
     return to_end, unverifiable
@@ -340,6 +358,8 @@ def end_one(record: dict, *, grace: float = 8.0, settle: float = 10.0, say=None)
     10 s that were enough for a small process; `say` is told every ~10 s while it is waited for).
     Returns 'gone' (already not running), 'ended' or 'stuck'."""
     pid = record["pid"]
+    grace_s = _nonneg_finite(grace, 8.0)
+    settle_s = _nonneg_finite(settle, 10.0)
     if not is_same(pid, record["token"], record["cmd"]):
         drop_record(pid)
         return "gone"
@@ -348,11 +368,10 @@ def end_one(record: dict, *, grace: float = 8.0, settle: float = 10.0, say=None)
         return start_token(pid) == record["token"]
     if not WINDOWS:
         _signal_verified(record, signal.SIGTERM)
-        deadline = time.monotonic() + grace
+        deadline = time.monotonic() + grace_s
         while time.monotonic() < deadline and running():
             time.sleep(0.1)
-        if is_same(pid, record["token"], record["cmd"]):
-            _signal_verified(record, signal.SIGKILL)
+        _signal_verified(record, signal.SIGKILL)
     else:
         if is_same(pid, record["token"], record["cmd"]):
             try:
@@ -360,7 +379,7 @@ def end_one(record: dict, *, grace: float = 8.0, settle: float = 10.0, say=None)
             except (OSError, subprocess.SubprocessError):
                 pass
     started = time.monotonic()
-    deadline = started + settle
+    deadline = started + settle_s
     told = 0
     while time.monotonic() < deadline and running():
         time.sleep(0.1)

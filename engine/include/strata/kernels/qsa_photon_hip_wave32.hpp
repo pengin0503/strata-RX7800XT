@@ -64,12 +64,10 @@ static_assert(kWave32Size == 32 && kGfx1101LdsTotalBytes == 65536u && kGfx1101Ld
 // ---------------------------------------------------------------------------
 
 inline bool qsa_photon_hip_env_enabled(const char* env_override = nullptr) noexcept {
-    if (env_override != nullptr) {
-        return strata::common::is_exact_one(env_override);
-    }
-    static const bool on = strata::common::is_exact_one(
-        strata::common::default_env_lookup("STRATA_QSA_PHOTON_HIP"));
-    return on;
+    return strata::common::is_exact_one(
+        env_override != nullptr
+            ? env_override
+            : strata::common::default_env_lookup("STRATA_QSA_PHOTON_HIP"));
 }
 
 inline bool is_photon_hip_wave32_arch_supported(const char* gcn_arch_name) noexcept {
@@ -191,18 +189,21 @@ inline constexpr PhotonHipLdsPlan compute_photon_hip_lds_plan(
         int wg_waves   = kPhotonWorkgroupWaves,
         int max_chunks = 64) noexcept {
     PhotonHipLdsPlan plan{};
-    const uint32_t hd_pad    = lds_padded_stride(static_cast<uint32_t>(head_dim));
+    const uint32_t u_hd      = head_dim > 0 ? static_cast<uint32_t>(head_dim) : 0u;
+    const uint32_t u_gqa     = gqa_group > 0 ? static_cast<uint32_t>(gqa_group) : 0u;
+    const uint32_t u_blks    = max_blocks > 0 ? static_cast<uint32_t>(max_blocks) : 0u;
+    const uint32_t u_waves   = wg_waves > 0 ? static_cast<uint32_t>(wg_waves) : 0u;
+    const uint32_t u_chunks  = max_chunks > 0 ? static_cast<uint32_t>(max_chunks) : 0u;
+    const uint32_t hd_pad    = lds_padded_stride(u_hd);
     const uint32_t w_stride  = lds_padded_stride(static_cast<uint32_t>(kWave32Size));
     const uint32_t blk_pad   = lds_padded_stride(static_cast<uint32_t>(kPhotonBlockTokens));
-    const uint32_t chunk_pad = lds_padded_stride(static_cast<uint32_t>(max_chunks));
-    const uint32_t w_words   = static_cast<uint32_t>(wg_waves) * w_stride;
+    const uint32_t chunk_pad = lds_padded_stride(u_chunks);
+    const uint32_t w_words   = u_waves * w_stride;
 
     plan.head_dim_padded     = hd_pad;
     plan.wave_scratch_stride = w_stride;
     plan.sync_atoms_bytes    = (6u * hd_pad + 2u * blk_pad + w_words) * sizeof(float);
-    plan.atom_chunks_bytes   = (static_cast<uint32_t>(gqa_group) * hd_pad +
-                                static_cast<uint32_t>(max_blocks) + w_words +
-                                static_cast<uint32_t>(gqa_group) * 2u * static_cast<uint32_t>(wg_waves)) * sizeof(float);
+    plan.atom_chunks_bytes   = (u_gqa * hd_pad + u_blks + w_words + u_gqa * 2u * u_waves) * sizeof(float);
     plan.merge_bytes         = (2u * chunk_pad + w_words) * sizeof(float);
     return plan;
 }
@@ -405,14 +406,19 @@ inline double compute_logits_kld(const std::vector<float>& logits_p,
     double mp = -std::numeric_limits<double>::infinity();
     double mq = -std::numeric_limits<double>::infinity();
     for (size_t i = 0; i < n; ++i) {
-        mp = std::max(mp, static_cast<double>(logits_p[i]));
-        mq = std::max(mq, static_cast<double>(logits_q[i]));
+        const double lp = static_cast<double>(logits_p[i]);
+        const double lq = static_cast<double>(logits_q[i]);
+        if (!std::isfinite(lp) || !std::isfinite(lq)) return 0.0;
+        if (lp > mp) mp = lp;
+        if (lq > mq) mq = lq;
     }
+    if (!std::isfinite(mp) || !std::isfinite(mq)) return 0.0;
     double zp = 0.0, zq = 0.0;
     for (size_t i = 0; i < n; ++i) {
         zp += std::exp(static_cast<double>(logits_p[i]) - mp);
         zq += std::exp(static_cast<double>(logits_q[i]) - mq);
     }
+    if (!(zp > 0.0) || !(zq > 0.0) || !std::isfinite(zp) || !std::isfinite(zq)) return 0.0;
     const double log_zp = std::log(zp), log_zq = std::log(zq);
     double kld = 0.0;
     for (size_t i = 0; i < n; ++i) {
@@ -465,7 +471,19 @@ public:
         if (!k_block || !v_block || n_tokens <= 0 || head_dim_ <= 0) return out;
         const int n = std::min(n_tokens, kPhotonBlockTokens);
 
-        std::vector<float> mu(hd, 0.0f);
+        float mu_stack[kPhotonHeadDim];
+        float axis_stack[kPhotonHeadDim];
+        std::vector<float> mu_heap, axis_heap;
+        float* mu = mu_stack;
+        float* axis = axis_stack;
+        if (hd > static_cast<size_t>(kPhotonHeadDim)) {
+            mu_heap.assign(hd, 0.0f);
+            axis_heap.resize(hd);
+            mu = mu_heap.data();
+            axis = axis_heap.data();
+        } else {
+            std::fill_n(mu, hd, 0.0f);
+        }
         int valid_cnt = 0;
         for (int i = 0; i < n; ++i) {
             if (valid_mask && valid_mask[i] == 0) continue;
@@ -499,19 +517,20 @@ public:
         }
         const int far_idx = wave32_host_butterfly_argmax(wave_best_d2, wave_best_idx, kWave32FullMask)[0].idx;
 
-        std::vector<float> axis(hd, 0.0f);
         const bool far_valid = (!valid_mask || valid_mask[far_idx] != 0);
         const float* k_far   = k_block + static_cast<size_t>(far_idx) * hd;
         for (size_t d = 0; d < hd; ++d) axis[d] = (far_valid ? k_far[d] : 0.0f) - mu[d];
 
         int counts[2] = {0, 0};
-        std::vector<float> centered(hd, 0.0f);
         for (int i = 0; i < n; ++i) {
             const bool is_valid = (!valid_mask || valid_mask[i] != 0);
             const float* ki = k_block + static_cast<size_t>(i) * hd;
             const float* vi = v_block + static_cast<size_t>(i) * hd;
-            for (size_t d = 0; d < hd; ++d) centered[d] = (is_valid ? ki[d] : 0.0f) - mu[d];
-            const int cluster = (wave32_host_dot_f32(centered.data(), axis.data(), head_dim_) >= 0.0f) ? 1 : 0;
+            std::array<float, kWave32Size> dot_lanes{};
+            for (size_t d = 0; d < hd; ++d) {
+                dot_lanes[d & 31u] += ((is_valid ? ki[d] : 0.0f) - mu[d]) * axis[d];
+            }
+            const int cluster = (wave32_host_butterfly_sum(dot_lanes, kWave32FullMask)[0] >= 0.0f) ? 1 : 0;
             ++counts[cluster];
             auto& atom = out.atoms[static_cast<size_t>(cluster)];
             for (size_t d = 0; d < hd; ++d) {
@@ -598,7 +617,7 @@ public:
             }
         }
 
-        const float  log_alpha = std::log(cfg.alpha > 0.0f ? cfg.alpha : strata::core::kQsaPhotonDefaultAlpha);
+        const float  log_alpha = std::log((std::isfinite(cfg.alpha) && cfg.alpha > 0.0f) ? cfg.alpha : strata::core::kQsaPhotonDefaultAlpha);
         const size_t hd        = static_cast<size_t>(head_dim_);
         const size_t hkv       = static_cast<size_t>(n_kv_heads_);
 
@@ -619,6 +638,7 @@ public:
                     if (lw <= strata::core::kQsaPhotonDeadLogWeight) continue;
 
                     const float score = wave32_host_dot_f32(q, atom.k.data(), head_dim_) * scale + lw;
+                    if (!std::isfinite(score)) continue;
                     const float m_new = std::max(out.m, score);
                     const float e_old = (out.m == -FLT_MAX) ? 0.0f : std::exp(out.m - m_new);
                     const float e_new = std::exp(score - m_new);
@@ -671,7 +691,7 @@ public:
             }
         });
         const float L = wave32_host_butterfly_sum(l_lanes, kWave32FullMask)[0];
-        if (L > 0.0f) {
+        if (L > 0.0f && std::isfinite(L)) {
             const float inv_l = 1.0f / L;
             for (size_t d = 0; d < hd; ++d) out[d] *= inv_l;
         }

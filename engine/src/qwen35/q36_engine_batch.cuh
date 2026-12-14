@@ -8,7 +8,7 @@
                     int64_t n_prompt, int32_t delta) {
         const size_t need = rows.size();
         if (need > img_cap) {
-            CK(cudaDeviceSynchronize());
+            CK(cudaStreamSynchronize(st));
             if (d_img) {
                 CK(cudaFree(d_img));
                 d_img = nullptr;
@@ -178,7 +178,7 @@
         rows_G_last = G;
         if (m->hybrid) {
             count_rows(T);
-            if (++win_count % kRebalanceEvery == 0) rebalance(8);
+            if ((++win_count & (kRebalanceEvery - 1)) == 0) rebalance(8);
         }
     }
     /// One window for the next token of each of the rows' sessions (no proposals): the greedy picks in rows_pick.
@@ -212,7 +212,7 @@
             for (size_t l = 0; l < m->layers.size(); ++l) {
                 const Layer& L = m->layers[l];
                 if (L.attn) continue;
-                k_conv_seq<<<dim3((unsigned) ((C + 127) / 128), (unsigned) G), 128, 0, st>>>(nullptr, v_qkv[l], L.conv, hc, C, 2 * HK, m->eps, 1, true,
+                k_conv_seq<<<dim3((unsigned) ((C + 127) >> 7), (unsigned) G), 128, 0, st>>>(nullptr, v_qkv[l], L.conv, hc, C, 2 * HK, m->eps, 1, true,
                                                              d_conv_tab + l * n_sess, d_gslot, d_grow0, d_gcnt);
                 k_gdn_seq<<<dim3(HV, G), dim3(128, 4), 0, st>>>(nullptr, v_hc[l], C, v_alpha[l], v_beta[l], z, L.ssm_norm,
                                                                 m->eps, nullptr, HK, HV, 1, true, d_S_tab + l * n_sess,
@@ -343,7 +343,7 @@
     int spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::vector<int32_t>& drafts, int32_t* picks,
                   const std::atomic<bool>* cancel = nullptr) {
         const int N = (int) m->g.n_embd;
-        if (main_hybrid) D = std::min<int>(D, (int) (kRebalanceEvery - pos % kRebalanceEvery) - 1);
+        if (main_hybrid) D = std::min<int>(D, (int) (kRebalanceEvery - (pos & (kRebalanceEvery - 1))) - 1);
         D = std::max(0, std::min(D, kVerify - 1));
         if (fix.size() >= (size_t) kVerify) {
             std::fprintf(stderr, "strata-q36: spec_step fix.size()=%zu exceeds kVerify-1=%d\n", fix.size(), kVerify - 1);
@@ -441,8 +441,4 @@
         CK(cudaStreamSynchronize(st));
         return hpin[2];
     }
-    void host_logits(std::vector<float>& out) {
-        out.resize((size_t) m->g.n_vocab);
-        CK(cudaMemcpyAsync(out.data(), logits, out.size() * 4, cudaMemcpyDeviceToHost, st));
-        CK(cudaStreamSynchronize(st));
-    }
+    void host_logits(std::vector<float>& out) { host_logits_row(0, out); }

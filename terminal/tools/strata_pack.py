@@ -46,8 +46,7 @@ from canonical_xcheck import (MAPPINGS, KV_IQ4NL, open_shard,             # noqa
 
 FORMAT_VERSION = 1
 ALIGN = 64                       # every plane starts on a 64-byte boundary (P1.S7)
-_HERE = pathlib.Path(__file__).resolve()
-STRATA = _HERE.parents[min(3, len(_HERE.parents) - 1)]   # the development layout; build takes the shard from --gguf
+STRATA = HERE.parents[min(2, len(HERE.parents) - 1)]   # the development layout; build takes the shard from --gguf
 SHARD2 = STRATA / "Q2_0" / "Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf"
 
 EXPERT_RE = ("ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight")
@@ -76,23 +75,29 @@ def pack_codes(codes: np.ndarray, bits: int) -> bytes:
     per = 8 // bits
     if flat.size % per:
         raise ValueError("code count %d is not a multiple of %d per byte" % (flat.size, per))
-    g = flat.reshape(-1, per).astype(np.uint16)
-    out = np.zeros(g.shape[0], dtype=np.uint16)
+    mask = np.uint8((1 << bits) - 1)
+    g = flat.reshape(-1, per)
+    out = np.zeros(g.shape[0], dtype=np.uint8)
     for k in range(per):
-        out |= (g[:, k] & ((1 << bits) - 1)) << (k * bits)
-    return out.astype(np.uint8).tobytes()
+        out |= (g[:, k] & mask) << np.uint8(k * bits)
+    return out.tobytes()
 
 
 def unpack_codes(buf: bytes, bits: int, n: int) -> np.ndarray:
     if bits not in (1, 2, 4, 8):
         raise ValueError("unsupported bit width %r (expected 1, 2, 4 or 8)" % (bits,))
-    if bits == 8:
-        return np.frombuffer(buf, dtype=np.uint8)[:n].copy()
+    if n < 0:
+        raise ValueError("negative element count %d" % n)
     per = 8 // bits
     b = np.frombuffer(buf, dtype=np.uint8)
+    if b.size * per < n:
+        raise ValueError("code buffer too short: %d bytes cannot hold %d %d-bit codes" % (b.size, n, bits))
+    if bits == 8:
+        return b[:n].copy()
+    mask = np.uint8((1 << bits) - 1)
     out = np.empty((b.size, per), dtype=np.uint8)
     for k in range(per):
-        out[:, k] = (b >> (k * bits)) & ((1 << bits) - 1)
+        out[:, k] = (b >> np.uint8(k * bits)) & mask
     return out.reshape(-1)[:n].copy()
 
 
@@ -169,33 +174,48 @@ def tensor_entry(name, meta, tname, raw, seg_offset):
     return bytes(body), ent
 
 
+def _slice_checked(buf, seg: dict, label: str):
+    off, size = int(seg["offset"]), int(seg["bytes"])
+    if off < 0 or size < 0 or off + size > len(buf):
+        raise ValueError("%s: segment [%d:%d] out of bounds for buffer of %d bytes" % (label, off, off + size, len(buf)))
+    return buf[off: off + size]
+
+
 def decode_entry(head: bytes, ent: dict) -> np.ndarray:
     """Decode a tensor from the pack, using ONLY what the manifest says.
 
     Deliberately manifest-driven: if the manifest does not carry enough to decode the tensor, this cannot
     silently fall back on knowledge of the source type, and the omission becomes a failure here.
     """
+    name = ent.get("name", "<tensor>")
     if ent["form"] in ("P16", "P32"):
-        vb = head[ent["values"]["offset"]: ent["values"]["offset"] + ent["values"]["bytes"]]
+        vb = _slice_checked(head, ent["values"], name + ".values")
         return np.frombuffer(vb, dtype="<f2" if ent["values_fp16"] else "<f4").astype(np.float32)
 
-    n = ent["elements"]
-    codes = unpack_codes(head[ent["codes"]["offset"]: ent["codes"]["offset"] + ent["codes"]["bytes"]],
-                         ent["code_bits"], n)
-    sc = head[ent["scales"]["offset"]: ent["scales"]["offset"] + ent["scales"]["bytes"]]
-    sc = np.frombuffer(sc, dtype="<f2" if ent["scales_fp16"] else "<f4").astype(np.float32)
+    n = int(ent["elements"])
+    codes = unpack_codes(_slice_checked(head, ent["codes"], name + ".codes"), ent["code_bits"], n)
+    sc = np.frombuffer(_slice_checked(head, ent["scales"], name + ".scales"),
+                       dtype="<f2" if ent["scales_fp16"] else "<f4").astype(np.float32)
     if "offsets" in ent:
-        ob = head[ent["offsets"]["offset"]: ent["offsets"]["offset"] + ent["offsets"]["bytes"]]
-        off = np.frombuffer(ob, dtype="<f2" if ent.get("offsets_fp16") else "<f4").astype(np.float32)
+        off = np.frombuffer(_slice_checked(head, ent["offsets"], name + ".offsets"),
+                            dtype="<f2" if ent.get("offsets_fp16") else "<f4").astype(np.float32)
     else:
         off = None
     if ent["codebook"] == "IQ4NL":
+        if codes.size and int(codes.max()) >= len(KV_IQ4NL):
+            raise ValueError("%s: IQ4NL code %d out of range" % (name, int(codes.max())))
         v = KV_IQ4NL[codes]
     else:
         v = (codes.astype(np.int32) + ent["code_bias"]).astype(np.float32)
-    g = ent["group_elems"]
+    g = int(ent["group_elems"])
+    if g <= 0:
+        raise ValueError("%s: invalid group_elems %d" % (name, g))
     if g == 1:                       # one scale for the whole tensor
+        if sc.size < 1 or (off is not None and off.size < 1):
+            raise ValueError("%s: missing scale/offset for group_elems=1" % name)
         return (v * sc[0]).reshape(-1) if off is None else (v * sc[0] + off[0]).reshape(-1)
+    if n % g != 0 or sc.size != n // g or (off is not None and off.size != n // g):
+        raise ValueError("%s: group shape mismatch (elements=%d, group_elems=%d, scales=%d)" % (name, n, g, sc.size))
     out = v.reshape(-1, g) * sc[:, None]
     if off is not None:
         out = out + off[:, None]
@@ -328,8 +348,14 @@ def build(gguf: pathlib.Path, out_dir: pathlib.Path, n_layers: int | None, skip_
                             print("  %s: NO MAPPING for %s - refusing to build" % (t.name, t.type_name))
                             failed = True
                             break
-                        raw = head[data_off + t.offset: data_off + t.offset + (t.expected_bytes() or 0)]
-                        if len(raw) != (t.expected_bytes() or 0):
+                        exp_bytes = t.expected_bytes() or 0
+                        t_start = data_off + t.offset
+                        if t.offset < 0 or exp_bytes < 0 or t_start + exp_bytes > flen:
+                            print("  %s: OUT OF BOUNDS - refusing to build" % t.name)
+                            failed = True
+                            break
+                        raw = head[t_start: t_start + exp_bytes]
+                        if len(raw) != exp_bytes:
                             print("  %s: SHORT READ - refusing to build" % t.name)
                             failed = True
                             break
@@ -371,9 +397,8 @@ def build(gguf: pathlib.Path, out_dir: pathlib.Path, n_layers: int | None, skip_
         # shard 2 is NOT copied: the PLE table stays where it is and the manifest records how to find it
         if shard2.exists():
             g2 = G.GGUFFile(shard2)
-            t2_list = [t for t in g2.tensors if t.name == "per_layer_token_embd.weight"]
-            if t2_list:
-                t2 = t2_list[0]
+            t2 = next((t for t in g2.tensors if t.name == "per_layer_token_embd.weight"), None)
+            if t2 is not None:
                 man["shard2_tensor"] = {"name": t2.name, "type": t2.type_name, "shape": list(t2.shape),
                                         "offset": t2.offset, "elements": t2.elements,
                                         "path": str(shard2)}
@@ -392,21 +417,23 @@ def rebuild_role(blob: bytes, role: str) -> bytes:
     the only independent statement about the blob layout in the tree, and if it and `pack_layer` were the
     same code the arena would be unverified by construction.
     """
-    O, out = PL.OFF, bytearray()
-    n_blk = PL.H * PL.FF // PL.QK
-    for blk in range(n_blk):
-        if role == "down":
-            row, b_in = blk // PL.SCALES_D, blk % PL.SCALES_D
-            co = O["down_codes"] + row * PL.ROW_BYTES_D + b_in * 16
-            so = O["down_scales"] + (row * PL.SCALES_D + b_in) * 2
-        else:
-            row, b_in = blk // PL.SCALES_GU, blk % PL.SCALES_GU
-            slot = 2 * row + (0 if role == "gate" else 1)
-            co = O["gate_up_codes"] + slot * PL.ROW_BYTES_GU + b_in * 16
-            so = O["gate_up_scales"] + (slot * PL.SCALES_GU + b_in) * 2
-        out += blob[so:so + 2]          # fp16 d first, as block_q2_0 has it
-        out += blob[co:co + 16]         # then the 16 packed code bytes
-    return bytes(out)
+    if role not in ("gate", "up", "down"):
+        raise ValueError("unknown expert role %r" % (role,))
+    if len(blob) < PL.BLOB_BYTES:
+        raise ValueError("expert blob too short: %d < %d" % (len(blob), PL.BLOB_BYTES))
+    O = PL.OFF
+    buf = np.frombuffer(blob, dtype=np.uint8)
+    if role == "down":
+        codes = buf[O["down_codes"]: O["down_codes"] + PL.H * PL.ROW_BYTES_D].reshape(PL.H, PL.SCALES_D, 16)
+        scales = buf[O["down_scales"]: O["down_scales"] + PL.H * PL.SCALES_D * 2].reshape(PL.H, PL.SCALES_D, 2)
+    else:
+        slot = 0 if role == "gate" else 1
+        codes = buf[O["gate_up_codes"]: O["gate_up_codes"] + 2 * PL.FF * PL.ROW_BYTES_GU].reshape(PL.FF, 2, PL.SCALES_GU, 16)[:, slot]
+        scales = buf[O["gate_up_scales"]: O["gate_up_scales"] + 2 * PL.FF * PL.SCALES_GU * 2].reshape(PL.FF, 2, PL.SCALES_GU, 2)[:, slot]
+    out = np.empty((scales.shape[0], scales.shape[1], 18), dtype=np.uint8)
+    out[:, :, :2] = scales
+    out[:, :, 2:] = codes
+    return out.tobytes()
 
 
 def verify_experts(gguf: pathlib.Path, out_dir: pathlib.Path, man: dict, every: int) -> int:
@@ -419,19 +446,24 @@ def verify_experts(gguf: pathlib.Path, out_dir: pathlib.Path, man: dict, every: 
     try:
         data_off = data_section_offset(g, flen)
         by_name = {t.name: t for t in g.tensors}
-        exp_mm, _ = open_shard(out_dir / "experts.bin")
+        exp_mm, exp_len = open_shard(out_dir / "experts.bin")
         blob = man["experts"]["blob_bytes"]
         n_layers = man["n_layers"]
         checked = bad = 0
         for layer in range(n_layers):
             for e in range(0, PL.NE, every):
                 base = (layer * PL.NE + e) * blob
+                if base < 0 or base + blob > exp_len:
+                    raise ValueError("experts.bin truncated at layer %d expert %d" % (layer, e))
                 b = exp_mm[base:base + blob]
                 for role in ("gate", "up", "down"):
                     t = by_name["blk.%d.ffn_%s_exps.weight" % (layer, role)]
                     per_expert = t.elements // PL.NE
                     nbytes = per_expert * PL.BLOCK_BYTES // PL.QK
-                    src = head[data_off + t.offset + e * nbytes: data_off + t.offset + (e + 1) * nbytes]
+                    src_off = data_off + t.offset + e * nbytes
+                    if src_off < 0 or src_off + nbytes > flen:
+                        raise ValueError("%s expert %d out of bounds in source GGUF" % (t.name, e))
+                    src = head[src_off: src_off + nbytes]
                     ref = reference_values("Q2_0", src)
                     got = MAPPINGS["Q2_0"].dec(canonicalise(t.name, "Q2_0", rebuild_role(b, role))[:2])
                     checked += 1
@@ -475,7 +507,11 @@ def verify(gguf: pathlib.Path, out_dir: pathlib.Path, limit: int | None, expert_
             if ent["file"] not in files:
                 files[ent["file"]] = open_shard(out_dir / ent["file"])[0]
             t = by_name[name]
-            raw = head[data_off + t.offset: data_off + t.offset + (t.expected_bytes() or 0)]
+            exp_bytes = t.expected_bytes() or 0
+            t_start = data_off + t.offset
+            if t.offset < 0 or exp_bytes < 0 or t_start + exp_bytes > flen:
+                raise ValueError("%s: source range [%d:%d] out of bounds (%d)" % (name, t_start, t_start + exp_bytes, flen))
+            raw = head[t_start: t_start + exp_bytes]
             ref = reference_values(t.type_name, raw)
             got = decode_entry(files[ent["file"]], ent)
             n_t += 1

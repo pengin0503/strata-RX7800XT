@@ -49,6 +49,11 @@ SIGCONT = getattr(signal, "SIGCONT", 18)
 OOMD_FULL_SCALE = 4294967295.0    # systemd's percentage property: 100 % = 2**32 - 1 (ManagedOOMMemoryPressureLimit=2147483648 is 50 %)
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 _USER_MANAGER = re.compile(r"/user@(\d+)\.service(?=/|$)")
+_AVG10_RE = re.compile(r"\s*some\s+avg10=([0-9.]+)")
+
+
+def _is_finite_number(val) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
 
 
 def manager_cgroup(cgroup_text: str | None = None) -> str | None:
@@ -91,7 +96,7 @@ def _run(args: list[str]) -> str | None:
 
 def avg10(text: str) -> float | None:
     """'some avg10=12.34 ...' (the first line of a memory.pressure file) as a number."""
-    m = re.match(r"\s*some\s+avg10=([0-9.]+)", text)
+    m = _AVG10_RE.match(text)
     if not m:
         return None
     try:
@@ -174,10 +179,19 @@ def _gguf_split_siblings(path: Path) -> list[Path]:
     return [path]
 
 
+def _file_id(path: Path) -> tuple[int, int] | Path:
+    try:
+        st = os.stat(path)
+        return (st.st_dev, st.st_ino)
+    except OSError:
+        return path
+
+
 def _native_shards(args) -> list[Path]:
     """Existing GGUF shard(s) referenced by `--native` (including split siblings), in split order, deduplicated by file identity."""
     items = [str(a) for a in args]
     out: list[Path] = []
+    seen: set[tuple[int, int] | Path] = set()
     for i, a in enumerate(items):
         if a == "--native" and i + 1 < len(items):
             target = items[i + 1]
@@ -188,7 +202,9 @@ def _native_shards(args) -> list[Path]:
         if not os.path.isabs(target):
             continue
         for shard in _gguf_split_siblings(Path(target)):
-            if not any(_same_file(shard, seen) for seen in out):
+            fid = _file_id(shard)
+            if fid not in seen:
+                seen.add(fid)
                 out.append(shard)
     return out
 
@@ -295,8 +311,11 @@ def _arg_files(args) -> list[Path]:
                 folders.append(p)
         except OSError:
             continue
+    seen_ids = {_file_id(p) for p in found}
     for shard in _native_shards(args):                   # 3+ shard GGUFs only pass shard 1 after --native; the engine reads every sibling shard
-        if not any(_same_file(shard, seen) for seen in found):
+        fid = _file_id(shard)
+        if fid not in seen_ids:
+            seen_ids.add(fid)
             found.append(shard)
     if len(found) >= ROOM_MAX_FILES:
         return found[:ROOM_MAX_FILES]
@@ -439,8 +458,9 @@ def make_room(args, say=None, environ=None, *, found=None, drop=_drop_cache, cac
         if not files or total <= 0 or free is None or free >= fraction * total:
             return why(f"enough room: free {free}, files {len(files)}, bytes {total}")
         kept = ple_table_file(args)
+        kept_id = _file_id(kept) if kept is not None else None
         for p in files:
-            if kept is not None and _same_file(p, kept):
+            if kept is not None and (p == kept or _file_id(p) == kept_id):
                 continue                                   # the engine reads the table through the cache at its start: dropping it costs a cold read of its whole size (GB10, 26.8 GiB: +48 s)
             drop(p)
         after = cache()
@@ -478,10 +498,12 @@ class Pacer:
                  budget: float = PAUSE_BUDGET_S, state=None, trim=None):
         self.trim, self.last_trim, self.trimmed = trim, -TRIM_EVERY_S, False
         self.pid, self.read, self.say, self.alive = pid, read, say, alive
-        self.kill, self.now, self.sleep, self.budget = kill, now, sleep, budget
+        safe_limit = float(limit) if _is_finite_number(limit) and limit > 0 else 60.0
+        safe_budget = float(budget) if _is_finite_number(budget) and budget >= 0 else PAUSE_BUDGET_S
+        self.kill, self.now, self.sleep, self.budget = kill, now, sleep, safe_budget
         self.state = state                       # () -> the process's state letter ("T" = stopped), or None; None: a stop is taken for granted
-        self.stop_at, self.resume_at = limit * STOP_FRACTION, limit * RESUME_FRACTION
-        self.limit = limit
+        self.stop_at, self.resume_at = safe_limit * STOP_FRACTION, safe_limit * RESUME_FRACTION
+        self.limit = safe_limit
         self.pauses = 0
         self.unstoppable = 0
         self.paused_s = 0.0
@@ -490,7 +512,7 @@ class Pacer:
     def _maybe_trim(self, value) -> None:
         """While memory is tight, give back the model file's cache as the load goes (see trim_files): the engine reads the file once, so the pages behind
         it are of no use, and keeping them makes every new page a reclaim stall (measured: pressure 90 % with 10 GB free)."""
-        if self.trim is None or value is None or value < self.limit * TRIM_FRACTION or self.now() - self.last_trim < TRIM_EVERY_S:
+        if self.trim is None or not _is_finite_number(value) or value < self.limit * TRIM_FRACTION or self.now() - self.last_trim < TRIM_EVERY_S:
             return
         self.last_trim = self.now()
         try:
@@ -508,7 +530,7 @@ class Pacer:
             while self.alive() and not loading.is_set():
                 value = self.read()
                 self._maybe_trim(value)
-                if value is not None and value >= self.stop_at and self.now() - last_cont >= RUN_MIN_S:
+                if _is_finite_number(value) and value >= self.stop_at and self.now() - last_cont >= RUN_MIN_S:
                     if self.paused_s >= self.budget:
                         self.say(f"[strata] memory guard: the engine was paused for {self.paused_s:.0f} s in all and is not paused any more; "
                                  "the load goes on (this desktop may still end it)")
@@ -555,9 +577,12 @@ class Pacer:
         self.say(f"[strata] memory guard: this desktop (systemd-oomd) ends a program when memory has been under strain for 20 s "
                  f"(now {value:.0f} %, its limit {self.limit:.0f} %). The engine waits a few seconds while memory settles (pause {self.pauses}).")
         try:
-            while self.alive() and not loading.is_set() and self.now() - start < PAUSE_MAX_S and self.paused_s + (self.now() - start) < self.budget:
+            while self.alive() and not loading.is_set():
+                elapsed = self.now() - start
+                if elapsed >= PAUSE_MAX_S or self.paused_s + elapsed >= self.budget:
+                    break
                 v = self.read()
-                if v is not None and v <= self.resume_at:
+                if _is_finite_number(v) and v <= self.resume_at:
                     break
                 self.sleep(POLL_S)
         finally:

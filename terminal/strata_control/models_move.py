@@ -20,13 +20,17 @@ import json
 import os
 import re
 import shutil
+import stat
 import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from strata_control import atomic
+
 ITEMS = ("models", "packs", "mtp")
+_PINNED_SHA256_RE = re.compile(r"sha256\s+([0-9a-fA-F]{64})")
 STATE_FILE = "models-move.json"
 MARGIN = 1.05                       # room beside the files themselves: 5 %
 CHUNK = 8 * 1024 * 1024
@@ -72,12 +76,13 @@ def inventory(data: Path) -> list[Entry]:
                 if name.endswith(".part"):
                     continue
                 path = Path(root) / name
-                if path.is_symlink():
-                    continue
                 try:
-                    size = path.stat().st_size
+                    st = os.lstat(path)
                 except OSError:
                     continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                size = st.st_size
                 rel = path.relative_to(data).as_posix()
                 parts = rel.split("/")
                 kind = parts[0].lower()
@@ -148,13 +153,7 @@ def _write_test(folder: Path) -> str | None:
 
 # ----------------------------------------------------------------------------------------------- plan
 
-def plan(old: Path, new: Path, *, free=None, write_test: bool = True) -> dict:
-    """What picking ``new`` for the models folder means, without changing anything.
-
-    Returns ``{ok, issue, old, new, same, same_drive, free_bytes, models_bytes, needed_bytes, models, choices}``.  ``issue`` is None or
-    ``{code, message, details}``: not_found (the folder or its drive is gone), not_writable, inside (one folder inside the other),
-    same (nothing to do).  ``choices`` says which of move / keep / empty can be done and why not.
-    """
+def _plan(old: Path, new: Path, *, free=None, write_test: bool = True) -> tuple[dict, list[Entry]]:
     old, new = Path(old), Path(new)
     free = free or (lambda p: shutil.disk_usage(p).free)
     entries = inventory(old) if old.is_dir() else []
@@ -165,7 +164,7 @@ def plan(old: Path, new: Path, *, free=None, write_test: bool = True) -> dict:
     def refuse(code, message, details=""):
         result["issue"] = {"code": code, "message": message, "details": details}
         result["choices"] = {k: {"possible": False, "reason": message} for k in ("move", "keep", "empty")}
-        return result
+        return result, entries
 
     if _same(old, new):
         result["same"] = True
@@ -195,7 +194,17 @@ def plan(old: Path, new: Path, *, free=None, write_test: bool = True) -> dict:
     result["choices"] = {"move": {"possible": can_move, "reason": reason_move}, "keep": {"possible": True, "reason": ""},
                          "empty": {"possible": True, "reason": ""}}
     result["ok"] = True
-    return result
+    return result, entries
+
+
+def plan(old: Path, new: Path, *, free=None, write_test: bool = True) -> dict:
+    """What picking ``new`` for the models folder means, without changing anything.
+
+    Returns ``{ok, issue, old, new, same, same_drive, free_bytes, models_bytes, needed_bytes, models, choices}``.  ``issue`` is None or
+    ``{code, message, details}``: not_found (the folder or its drive is gone), not_writable, inside (one folder inside the other),
+    same (nothing to do).  ``choices`` says which of move / keep / empty can be done and why not.
+    """
+    return _plan(old, new, free=free, write_test=write_test)[0]
 
 
 def _gb(n: int) -> str:
@@ -224,7 +233,7 @@ def _pinned(src: Path) -> str | None:
     """The SHA-256 a finished download wrote in its ``.done`` mark (setup.py: ``sha256 <hex>``), when there is one."""
     mark = src.with_name(src.name + ".done")
     try:
-        m = re.search(r"sha256\s+([0-9a-fA-F]{64})", mark.read_text(encoding="utf-8", errors="replace"))
+        m = _PINNED_SHA256_RE.search(mark.read_text(encoding="utf-8", errors="replace"))
     except OSError:
         return None
     return m.group(1).lower() if m else None
@@ -252,8 +261,9 @@ def _copy_verified(src: Path, dst: Path, size: int, stop: Callable[[], bool], ti
                 tick(len(block))
             fout.flush()
             os.fsync(fout.fileno())
-        if part.stat().st_size != size:
-            raise MoveError("verify", f"The copy of {src.name} has the wrong size.", f"{part.stat().st_size} != {size}")
+        actual_size = part.stat().st_size
+        if actual_size != size:
+            raise MoveError("verify", f"The copy of {src.name} has the wrong size.", f"{actual_size} != {size}")
         want = h.hexdigest()
         pinned = _pinned(src)
         if pinned and pinned != want:
@@ -261,7 +271,7 @@ def _copy_verified(src: Path, dst: Path, size: int, stop: Callable[[], bool], ti
         got = _sha256_of(part, stop)
         if got != want:
             raise MoveError("verify", f"The copy of {src.name} did not match the original.", f"sha256 {got} != {want}")
-        os.replace(part, dst)
+        atomic.replace(part, dst)
     except OSError as e:
         _quiet_remove(part)
         if _disk_full(e):
@@ -299,7 +309,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        atomic.replace(tmp, path)
     except BaseException:
         if fd_owned:
             try:
@@ -369,18 +379,22 @@ def repoint_config(cfg_file: Path, old: Path, new: Path) -> bool:
     except (OSError, ValueError):
         return False
 
+    old_s, new_s = str(old), str(new)
+    no = os.path.normcase(old_s)
+    no_prefixes = (no + os.sep, no + "/")
+
     def fix(v):
         if isinstance(v, list):
             return [fix(x) for x in v]
         if isinstance(v, dict):
             return {k: fix(x) for k, x in v.items()}
         if isinstance(v, str):
-            o = str(old)
-            nv, no = os.path.normcase(v), os.path.normcase(o)
-            if nv.startswith(no + os.sep) or nv.startswith(no + "/"):
-                rest = v[len(o):]
-                if re.split(r"[\\/]", rest.lstrip("\\/"))[0].lower() in ITEMS:
-                    n = str(new) + rest
+            nv = os.path.normcase(v)
+            if nv.startswith(no_prefixes):
+                rest = v[len(old_s):]
+                head = rest.lstrip("\\/").replace("\\", "/").split("/", 1)[0].lower()
+                if head in ITEMS:
+                    n = new_s + rest
                     if Path(n).exists() and not Path(v).exists():
                         return n
         return v
@@ -419,11 +433,10 @@ def move(old: Path, new: Path, *, on_progress: Callable[[dict], None] | None = N
     old, new = Path(old), Path(new)
     emit = on_progress or (lambda _e: None)
     stop = cancelled or (lambda: False)
-    p = plan(old, new, write_test=True)
+    p, entries = _plan(old, new, write_test=True)
     if p["issue"]:
         raise MoveError(p["issue"]["code"], p["issue"]["message"], p["issue"]["details"])
-    entries = inventory(old)
-    total = sum(e.size for e in entries)
+    total = p["models_bytes"]
     if not p["choices"]["move"]["possible"] and entries:
         raise MoveError("disk_full", p["choices"]["move"]["reason"])
     # unfinished copies of an earlier run are never trusted
@@ -465,7 +478,7 @@ def move(old: Path, new: Path, *, on_progress: Callable[[dict], None] | None = N
         last_emit[0] = t
         rate = done_bytes / max(t - started, 0.001)
         emit(base_event(done=done_bytes, file=current, group=group, index=index, count=len(entries),
-                        seconds_left=(int((total - done_bytes) / rate) if rate > 0 and not same else 0)))
+                        seconds_left=(int(max(0, total - done_bytes) / rate) if rate > 0 and not same else 0)))
 
     def repoint():
         for cfg in (configs or []):
@@ -484,28 +497,35 @@ def move(old: Path, new: Path, *, on_progress: Callable[[dict], None] | None = N
                 done_bytes += e.size
                 left[e.group] -= 1
             else:
+                def _copy_with_progress() -> None:
+                    nonlocal done_bytes
+                    def tick(n, group=e.group, rel=e.rel, idx=index):
+                        nonlocal done_bytes
+                        done_bytes += n
+                        progress(rel, group, idx)
+                    prev_bytes = done_bytes
+                    try:
+                        _copy_verified(src, dst, e.size, stop, tick)
+                    except BaseException:
+                        done_bytes = prev_bytes
+                        raise
+
+                def _remove_old() -> None:
+                    try:
+                        os.remove(src)
+                    except OSError as rm_err:
+                        code = "not_writable" if rm_err.errno == errno.EROFS else "io"
+                        raise MoveError(code, f"Strata copied {src.name} but could not remove the old copy.", f"{type(rm_err).__name__}: {rm_err}") from rm_err
+
                 if same:
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     try:
-                        os.replace(src, dst)
+                        atomic.replace(src, dst)
                         done_bytes += e.size
                     except OSError as err:
                         if err.errno == errno.EXDEV:
-                            def tick(n, group=e.group, rel=e.rel, idx=index):
-                                nonlocal done_bytes
-                                done_bytes += n
-                                progress(rel, group, idx)
-                            prev_bytes = done_bytes
-                            try:
-                                _copy_verified(src, dst, e.size, stop, tick)
-                            except BaseException:
-                                done_bytes = prev_bytes
-                                raise
-                            try:
-                                os.remove(src)
-                            except OSError as rm_err:
-                                code = "not_writable" if rm_err.errno == errno.EROFS else "io"
-                                raise MoveError(code, f"Strata copied {src.name} but could not remove the old copy.", f"{type(rm_err).__name__}: {rm_err}") from rm_err
+                            _copy_with_progress()
+                            _remove_old()
                         elif err.errno == errno.EROFS:
                             raise MoveError("not_writable", f"Strata could not move {src.name} (read-only filesystem).", f"{type(err).__name__}: {err}") from err
                         else:
@@ -530,7 +550,8 @@ def move(old: Path, new: Path, *, on_progress: Callable[[dict], None] | None = N
                     else:
                         resumed = False
                         try:
-                            if dst.exists() and not dst.is_symlink() and dst.stat().st_size == e.size:
+                            dst_st = os.lstat(dst)
+                            if stat.S_ISREG(dst_st.st_mode) and dst_st.st_size == e.size:
                                 # a crash between the rename and the delete: the copy may be whole; prove it before the original goes
                                 resumed = _sha256_of(dst, stop) == _sha256_of(src, stop)
                         except OSError:
@@ -538,23 +559,10 @@ def move(old: Path, new: Path, *, on_progress: Callable[[dict], None] | None = N
                         if resumed:
                             done_bytes += e.size
                         else:
-                            def tick(n, group=e.group, rel=e.rel, idx=index):
-                                nonlocal done_bytes
-                                done_bytes += n
-                                progress(rel, group, idx)
-                            prev_bytes = done_bytes
-                            try:
-                                _copy_verified(src, dst, e.size, stop, tick)
-                            except BaseException:
-                                done_bytes = prev_bytes
-                                raise
+                            _copy_with_progress()
                     if ino:
                         seen_inodes[ino] = dst
-                    try:
-                        os.remove(src)
-                    except OSError as err:
-                        code = "not_writable" if err.errno == errno.EROFS else "io"
-                        raise MoveError(code, f"Strata copied {src.name} but could not remove the old copy.", f"{type(err).__name__}: {err}") from err
+                    _remove_old()
                 _prune(src.parent, old)
                 files_moved += 1
                 left[e.group] -= 1
@@ -614,10 +622,14 @@ def leave(old: Path, new: Path, *, configs: list[Path] | None = None) -> dict:
         part = Path(str(dst) + ".part")
         if not part.is_symlink():
             _quiet_remove(part)
-        if dst.is_symlink() or not dst.exists():
+        try:
+            dst_st = os.lstat(dst)
+        except OSError:
+            continue
+        if not stat.S_ISREG(dst_st.st_mode):
             continue
         try:
-            size = dst.stat().st_size
+            size = dst_st.st_size
             if src.exists():
                 os.remove(dst)
                 removed += 1
@@ -626,7 +638,7 @@ def leave(old: Path, new: Path, *, configs: list[Path] | None = None) -> dict:
                 src.parent.mkdir(parents=True, exist_ok=True)
                 if same_drive(old, new):
                     try:
-                        os.replace(dst, src)
+                        atomic.replace(dst, src)
                     except OSError as ex:
                         if ex.errno != errno.EXDEV:
                             raise

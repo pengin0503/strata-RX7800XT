@@ -4,6 +4,58 @@
 namespace strata::kernels {
 
 namespace {
+__device__ __forceinline__ float mix_lora_f16_tile_dot(
+    const uint16_t* __restrict__ a_row,
+    const float* __restrict__ s_x,
+    int tile_len,
+    bool aligned_256,
+    int lane) {
+    float acc = 0.0f;
+    if (tile_len == 256 && aligned_256) {
+        const uint2* a2 = reinterpret_cast<const uint2*>(a_row);
+        const float4* x4 = reinterpret_cast<const float4*>(s_x);
+        for (int i = lane; i < 64; i += 32) {
+            const uint2 w = a2[i];
+            const float2 fa = __half22float2(*reinterpret_cast<const __half2*>(&w.x));
+            const float2 fb = __half22float2(*reinterpret_cast<const __half2*>(&w.y));
+            const float4 xv = x4[i];
+            acc = fmaf(fa.x, xv.x, acc);
+            acc = fmaf(fa.y, xv.y, acc);
+            acc = fmaf(fb.x, xv.z, acc);
+            acc = fmaf(fb.y, xv.w, acc);
+        }
+    } else {
+        for (int j = lane; j < tile_len; j += 32) {
+            const float aw = __half2float(*reinterpret_cast<const __half*>(&a_row[j]));
+            acc = fmaf(aw, s_x[j], acc);
+        }
+    }
+    return acc;
+}
+
+__device__ __forceinline__ float mix_lora_f16_b_dot(
+    const uint16_t* __restrict__ b_row,
+    const float* __restrict__ s_z,
+    int R) {
+    float sum = 0.0f;
+    if ((R & 1) == 0 && (reinterpret_cast<uintptr_t>(b_row) & 3u) == 0u) {
+        const int r2 = R >> 1;
+        const uint32_t* b2 = reinterpret_cast<const uint32_t*>(b_row);
+        for (int i = 0; i < r2; ++i) {
+            const uint32_t bv = b2[i];
+            const float2 bf = __half22float2(*reinterpret_cast<const __half2*>(&bv));
+            sum = fmaf(bf.x, s_z[i * 2], sum);
+            sum = fmaf(bf.y, s_z[i * 2 + 1], sum);
+        }
+    } else {
+        for (int r = 0; r < R; ++r) {
+            const float bw = __half2float(*reinterpret_cast<const __half*>(&b_row[r]));
+            sum = fmaf(bw, s_z[r], sum);
+        }
+    }
+    return sum;
+}
+
 template <int T>
 __global__ void __launch_bounds__(128)
 mix_dense_lora_b_pair_f16_kernel(
@@ -91,27 +143,7 @@ mix_moe_lora_down_general_add_f16_kernel(
 
         for (int r = wid; r < R; r += 8) {
             const uint16_t* a_row = A_e + static_cast<size_t>(r) * n_ff + k_base;
-            float acc = 0.0f;
-            if (tile_len == 256 && nff_aligned4) {
-                const uint2* a2 = reinterpret_cast<const uint2*>(a_row);
-                const float4* h4 = reinterpret_cast<const float4*>(s_h);
-                for (int i = lane; i < 64; i += 32) {
-                    const uint2 w = a2[i];
-                    const float2 fa = __half22float2(*reinterpret_cast<const __half2*>(&w.x));
-                    const float2 fb = __half22float2(*reinterpret_cast<const __half2*>(&w.y));
-                    const float4 hv = h4[i];
-                    acc = fmaf(fa.x, hv.x, acc);
-                    acc = fmaf(fa.y, hv.y, acc);
-                    acc = fmaf(fb.x, hv.z, acc);
-                    acc = fmaf(fb.y, hv.w, acc);
-                }
-            } else {
-                for (int j = lane; j < tile_len; j += 32) {
-                    const float aw = __half2float(*reinterpret_cast<const __half*>(&a_row[j]));
-                    acc = fmaf(aw, s_h[j], acc);
-                }
-            }
-            acc = wave32_sum_dpp(acc);
+            const float acc = wave32_sum_dpp(mix_lora_f16_tile_dot(a_row, s_h, tile_len, nff_aligned4, lane));
             if (lane == 0) s_z[r] += acc;
         }
         __syncthreads();
@@ -123,29 +155,8 @@ mix_moe_lora_down_general_add_f16_kernel(
     // Stage 2: d_down_tmp[slot, d] += dot(B[e, d, :], s_z[:])
     const uint16_t* B_e = B_exps + static_cast<size_t>(e) * D * R;
     float* out = d_down_tmp + static_cast<size_t>(slot) * D;
-    if ((R & 1) == 0 && ((reinterpret_cast<uintptr_t>(B_e) & 3u) == 0u)) {
-        const int r2 = R >> 1;
-        for (int d = tid; d < D; d += 256) {
-            const uint32_t* b2 = reinterpret_cast<const uint32_t*>(B_e + static_cast<size_t>(d) * R);
-            float sum = 0.0f;
-            for (int i = 0; i < r2; ++i) {
-                const uint32_t bv = b2[i];
-                const float2 bf = __half22float2(*reinterpret_cast<const __half2*>(&bv));
-                sum = fmaf(bf.x, s_z[i * 2], sum);
-                sum = fmaf(bf.y, s_z[i * 2 + 1], sum);
-            }
-            out[d] += sum;
-        }
-    } else {
-        for (int d = tid; d < D; d += 256) {
-            const uint16_t* b_row = B_e + static_cast<size_t>(d) * R;
-            float sum = 0.0f;
-            for (int r = 0; r < R; ++r) {
-                const float bw = __half2float(*reinterpret_cast<const __half*>(&b_row[r]));
-                sum = fmaf(bw, s_z[r], sum);
-            }
-            out[d] += sum;
-        }
+    for (int d = tid; d < D; d += 256) {
+        out[d] += mix_lora_f16_b_dot(B_e + static_cast<size_t>(d) * R, s_z, R);
     }
 }
 
@@ -330,30 +341,8 @@ __device__ __forceinline__ void mix_lora_batch_gemv_block_device(
 
                 for (int r = wid; r < R; r += 8) {
                     const uint16_t* a_row = A_base + static_cast<size_t>(r) * K_in + k_base;
-                    float dot = 0.0f;
-                    if (tile_len == kTileK && a_aligned8) {
-                        const uint2* a2 = reinterpret_cast<const uint2*>(a_row);
-                        const float4* x4 = reinterpret_cast<const float4*>(s_x);
-                        for (int i = lane; i < 64; i += 32) {
-                            const uint2 w = a2[i];
-                            const float2 fa = __half22float2(*reinterpret_cast<const __half2*>(&w.x));
-                            const float2 fb = __half22float2(*reinterpret_cast<const __half2*>(&w.y));
-                            const float4 xv = x4[i];
-                            dot = fmaf(fa.x, xv.x, dot);
-                            dot = fmaf(fa.y, xv.y, dot);
-                            dot = fmaf(fb.x, xv.z, dot);
-                            dot = fmaf(fb.y, xv.w, dot);
-                        }
-                    } else {
-                        for (int j = lane; j < tile_len; j += 32) {
-                            const float aw = __half2float(*reinterpret_cast<const __half*>(&a_row[j]));
-                            dot = fmaf(aw, s_x[j], dot);
-                        }
-                    }
-                    dot = wave32_sum_dpp(dot);
-                    if (lane == 0) {
-                        s_z[z0 + r] += dot;
-                    }
+                    const float dot = wave32_sum_dpp(mix_lora_f16_tile_dot(a_row, s_x, tile_len, a_aligned8, lane));
+                    if (lane == 0) s_z[z0 + r] += dot;
                 }
             }
             __syncthreads();
@@ -366,22 +355,7 @@ __device__ __forceinline__ void mix_lora_batch_gemv_block_device(
                 const int R = ranks[si];
                 const int z0 = z_off[si];
                 const uint16_t* b_row = B_ptrs[si] + static_cast<size_t>(n) * R;
-                float slot_acc = 0.0f;
-                if ((R & 1) == 0 && (reinterpret_cast<uintptr_t>(b_row) & 3u) == 0u) {
-                    const int r2 = R >> 1;
-                    const uint32_t* b2 = reinterpret_cast<const uint32_t*>(b_row);
-                    for (int i = 0; i < r2; ++i) {
-                        const uint32_t bv = b2[i];
-                        const float2 bf = __half22float2(*reinterpret_cast<const __half2*>(&bv));
-                        slot_acc = fmaf(bf.x, s_z[z0 + i * 2], slot_acc);
-                        slot_acc = fmaf(bf.y, s_z[z0 + i * 2 + 1], slot_acc);
-                    }
-                } else {
-                    for (int r = 0; r < R; ++r) {
-                        const float bw = __half2float(*reinterpret_cast<const __half*>(&b_row[r]));
-                        slot_acc = fmaf(bw, s_z[z0 + r], slot_acc);
-                    }
-                }
+                const float slot_acc = mix_lora_f16_b_dot(b_row, s_z + z0, R);
                 y_acc = fmaf(scales[si], slot_acc, y_acc);
             }
             y_row[n] += y_acc;
@@ -413,30 +387,8 @@ __device__ __forceinline__ void mix_lora_batch_gemv_block_device(
 
                 for (int r_loc = wid; r_loc < r_len; r_loc += 8) {
                     const uint16_t* a_row = A_base + static_cast<size_t>(r_base + r_loc) * K_in + k_base;
-                    float dot = 0.0f;
-                    if (tile_len == kTileK && a_aligned8) {
-                        const uint2* a2 = reinterpret_cast<const uint2*>(a_row);
-                        const float4* x4 = reinterpret_cast<const float4*>(s_x);
-                        for (int i = lane; i < 64; i += 32) {
-                            const uint2 w = a2[i];
-                            const float2 fa = __half22float2(*reinterpret_cast<const __half2*>(&w.x));
-                            const float2 fb = __half22float2(*reinterpret_cast<const __half2*>(&w.y));
-                            const float4 xv = x4[i];
-                            dot = fmaf(fa.x, xv.x, dot);
-                            dot = fmaf(fa.y, xv.y, dot);
-                            dot = fmaf(fb.x, xv.z, dot);
-                            dot = fmaf(fb.y, xv.w, dot);
-                        }
-                    } else {
-                        for (int j = lane; j < tile_len; j += 32) {
-                            const float aw = __half2float(*reinterpret_cast<const __half*>(&a_row[j]));
-                            dot = fmaf(aw, s_x[j], dot);
-                        }
-                    }
-                    dot = wave32_sum_dpp(dot);
-                    if (lane == 0) {
-                        s_z[r_loc] += dot;
-                    }
+                    const float dot = wave32_sum_dpp(mix_lora_f16_tile_dot(a_row, s_x, tile_len, a_aligned8, lane));
+                    if (lane == 0) s_z[r_loc] += dot;
                 }
                 __syncthreads();
             }
@@ -641,6 +593,70 @@ __device__ __forceinline__ float mix_lora_batch_q8_wave32_sum(float v) {
 // Loads input vector x into __shared__ LDS once per K-tile, skips slots where eff_scale == 0.0f,
 // computes z_i = A_i_q8 @ x in FP32, and accumulates y += eff_scale_i * B_i_q8 @ z_i in FP32 before
 // writing back to y_row once.
+
+__device__ __forceinline__ float mix_lora_q8_tile_dot(
+    const uint8_t* __restrict__ A_base,
+    size_t row_elem_base,
+    const float* __restrict__ s_x,
+    int tile_len,
+    bool aligned32,
+    int lane) {
+    float dot = 0.0f;
+    if (aligned32) {
+        const int tile_blks = tile_len >> 5;
+        const uint8_t* a_tile = A_base + (row_elem_base >> 5) * 34u;
+        for (int b = 0; b < tile_blks; ++b) {
+            const uint8_t* bp = a_tile + static_cast<size_t>(b) * 34u;
+            const float aw = q8_0_load_scale(bp) * static_cast<float>(static_cast<int8_t>(bp[2 + lane]));
+            dot = fmaf(aw, s_x[(b << 5) + lane], dot);
+        }
+    } else {
+        for (int j = lane; j < tile_len; j += 32) {
+            const float aw = q8_0_dequant_elem(A_base, row_elem_base + static_cast<size_t>(j));
+            dot = fmaf(aw, s_x[j], dot);
+        }
+    }
+    return dot;
+}
+
+__device__ __forceinline__ float mix_lora_q8_b_dot(
+    const uint8_t* __restrict__ B_base,
+    size_t row_elem_base,
+    const float* __restrict__ s_z,
+    int R) {
+    float acc = 0.0f;
+    if ((R & 31) == 0 && (row_elem_base & 31u) == 0u) {
+        const int r_blks = R >> 5;
+        const uint8_t* b_row = B_base + (row_elem_base >> 5) * 34u;
+        for (int b = 0; b < r_blks; ++b) {
+            const uint8_t* bp = b_row + static_cast<size_t>(b) * 34u;
+            const float d = q8_0_load_scale(bp);
+            float blk_acc = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 32; ++i) {
+                blk_acc = fmaf(static_cast<float>(static_cast<int8_t>(bp[2 + i])), s_z[(b << 5) + i], blk_acc);
+            }
+            acc = fmaf(d, blk_acc, acc);
+        }
+    } else {
+        size_t cur_blk = ~static_cast<size_t>(0);
+        float cur_d = 0.0f;
+        const uint8_t* cur_bp = nullptr;
+        for (int r = 0; r < R; ++r) {
+            const size_t idx = row_elem_base + static_cast<size_t>(r);
+            const size_t blk = idx >> 5;
+            if (blk != cur_blk) {
+                cur_blk = blk;
+                cur_bp = B_base + blk * 34u;
+                cur_d = q8_0_load_scale(cur_bp);
+            }
+            const float bw = cur_d * static_cast<float>(static_cast<int8_t>(cur_bp[2u + (idx & 31u)]));
+            acc = fmaf(bw, s_z[r], acc);
+        }
+    }
+    return acc;
+}
+
 __device__ __forceinline__ void mix_lora_batch_q8_0_gemv_block_device(
     const uint8_t* const A_ptrs[kMixLoraBatchMaxSlots],
     const uint8_t* const B_ptrs[kMixLoraBatchMaxSlots],
@@ -701,28 +717,11 @@ __device__ __forceinline__ void mix_lora_batch_q8_0_gemv_block_device(
                 const size_t a_elem_off = A_elem_offs[si];
 
                 for (int r = wid; r < R; r += 8) {
-                    float dot = 0.0f;
-                    if (k_aligned32) {
-                        const int tile_blks = tile_len >> 5;
-                        const uint8_t* a_tile = A_base +
-                            ((a_elem_off >> 5) + static_cast<size_t>(r) * k_blks + static_cast<size_t>(k_base >> 5)) * 34u;
-                        for (int b = 0; b < tile_blks; ++b) {
-                            const uint8_t* bp = a_tile + static_cast<size_t>(b) * 34u;
-                            const float aw = q8_0_load_scale(bp) * static_cast<float>(static_cast<int8_t>(bp[2 + lane]));
-                            dot = fmaf(aw, s_x[(b << 5) + lane], dot);
-                        }
-                    } else {
-                        const size_t row_elem_base =
-                            a_elem_off + static_cast<size_t>(r) * static_cast<size_t>(K_in) + static_cast<size_t>(k_base);
-                        for (int j = lane; j < tile_len; j += 32) {
-                            const float aw = q8_0_dequant_elem(A_base, row_elem_base + static_cast<size_t>(j));
-                            dot = fmaf(aw, s_x[j], dot);
-                        }
-                    }
-                    dot = mix_lora_batch_q8_wave32_sum(dot);
-                    if (lane == 0) {
-                        s_z[z0 + r] += dot;
-                    }
+                    const size_t row_elem_base =
+                        a_elem_off + static_cast<size_t>(r) * static_cast<size_t>(K_in) + static_cast<size_t>(k_base);
+                    const float dot = mix_lora_batch_q8_wave32_sum(
+                        mix_lora_q8_tile_dot(A_base, row_elem_base, s_x, tile_len, k_aligned32, lane));
+                    if (lane == 0) s_z[z0 + r] += dot;
                 }
             }
             __syncthreads();
@@ -736,41 +735,8 @@ __device__ __forceinline__ void mix_lora_batch_q8_0_gemv_block_device(
                 const int z0 = z_off[si];
                 const uint8_t* B_base = B_ptrs[si];
                 const size_t b_elem_off = B_elem_offs[si];
-                float slot_acc = 0.0f;
-                if ((R & 31) == 0) {
-                    const int r_blks = R >> 5;
-                    const uint8_t* b_row = B_base +
-                        ((b_elem_off >> 5) + static_cast<size_t>(n) * static_cast<size_t>(r_blks)) * 34u;
-                    for (int b = 0; b < r_blks; ++b) {
-                        const uint8_t* bp = b_row + static_cast<size_t>(b) * 34u;
-                        const float d = q8_0_load_scale(bp);
-                        float blk_acc = 0.0f;
-#pragma unroll
-                        for (int i = 0; i < 32; ++i) {
-                            blk_acc = fmaf(
-                                static_cast<float>(static_cast<int8_t>(bp[2 + i])),
-                                s_z[z0 + (b << 5) + i],
-                                blk_acc);
-                        }
-                        slot_acc = fmaf(d, blk_acc, slot_acc);
-                    }
-                } else {
-                    const size_t row_elem_base = b_elem_off + static_cast<size_t>(n) * static_cast<size_t>(R);
-                    size_t cur_blk = ~static_cast<size_t>(0);
-                    float cur_d = 0.0f;
-                    const uint8_t* cur_bp = nullptr;
-                    for (int r = 0; r < R; ++r) {
-                        const size_t idx = row_elem_base + static_cast<size_t>(r);
-                        const size_t blk = idx >> 5;
-                        if (blk != cur_blk) {
-                            cur_blk = blk;
-                            cur_bp = B_base + blk * 34u;
-                            cur_d = q8_0_load_scale(cur_bp);
-                        }
-                        const float bw = cur_d * static_cast<float>(static_cast<int8_t>(cur_bp[2u + (idx & 31u)]));
-                        slot_acc = fmaf(bw, s_z[z0 + r], slot_acc);
-                    }
-                }
+                const size_t row_elem_base = b_elem_off + static_cast<size_t>(n) * static_cast<size_t>(R);
+                const float slot_acc = mix_lora_q8_b_dot(B_base, row_elem_base, s_z + z0, R);
                 y_acc = fmaf(scales[si], slot_acc, y_acc);
             }
             y_row[n] += y_acc;
@@ -959,6 +925,56 @@ mix_lora_batch_3d_moe_q8_0_kernel(
 }
 
 // Native Q8_0 Dense LoRA Stage 1: z[t, r] = dot(dequant_q8(A[r, :]), x[t, :])
+template <int T, bool ADD_SCALE>
+__device__ __forceinline__ void mix_dense_lora_q8_row_batch_device(
+    const uint8_t* __restrict__ W,
+    const float* __restrict__ in,
+    float* __restrict__ out,
+    int N,
+    int K,
+    int row,
+    int lane,
+    float scale) {
+    float acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) acc[t] = 0.0f;
+
+    if ((K & 31) == 0) {
+        const int n_blk = K >> 5;
+        const uint8_t* w_row = W + static_cast<size_t>(row) * static_cast<size_t>(n_blk) * 34u;
+        for (int b = 0; b < n_blk; ++b) {
+            const uint8_t* bp = w_row + static_cast<size_t>(b) * 34u;
+            const float wv = q8_0_load_scale(bp) * static_cast<float>(static_cast<int8_t>(bp[2 + lane]));
+            const int col = (b << 5) + lane;
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                acc[t] = fmaf(wv, in[static_cast<size_t>(t) * K + col], acc[t]);
+            }
+        }
+    } else {
+        const size_t row_base = static_cast<size_t>(row) * K;
+        for (int k = lane; k < K; k += 32) {
+            const float wv = q8_0_dequant_elem(W, row_base + static_cast<size_t>(k));
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                acc[t] = fmaf(wv, in[static_cast<size_t>(t) * K + k], acc[t]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float s = wave32_sum_dpp(acc[t]);
+        if (lane == 0) {
+            if constexpr (ADD_SCALE) {
+                out[static_cast<size_t>(t) * N + row] += scale * s;
+            } else {
+                out[static_cast<size_t>(t) * N + row] = s;
+            }
+        }
+    }
+}
+
 template <int T>
 __global__ void __launch_bounds__(128)
 mix_dense_lora_a_q8_0_kernel(
@@ -971,39 +987,7 @@ mix_dense_lora_a_q8_0_kernel(
     const int lane = threadIdx.x & 31;
     const int r = static_cast<int>(blockIdx.x) * 4 + warp;
     if (r >= R) return;
-
-    float acc[T];
-#pragma unroll
-    for (int t = 0; t < T; ++t) acc[t] = 0.0f;
-
-    if ((K & 31) == 0) {
-        const int n_blk = K >> 5;
-        const uint8_t* a_row = A + static_cast<size_t>(r) * static_cast<size_t>(n_blk) * 34u;
-        for (int b = 0; b < n_blk; ++b) {
-            const uint8_t* bp = a_row + static_cast<size_t>(b) * 34u;
-            const float aw = q8_0_load_scale(bp) * static_cast<float>(static_cast<int8_t>(bp[2 + lane]));
-            const int col = (b << 5) + lane;
-#pragma unroll
-            for (int t = 0; t < T; ++t) {
-                acc[t] = fmaf(aw, x[static_cast<size_t>(t) * K + col], acc[t]);
-            }
-        }
-    } else {
-        const size_t row_base = static_cast<size_t>(r) * K;
-        for (int k = lane; k < K; k += 32) {
-            const float aw = q8_0_dequant_elem(A, row_base + static_cast<size_t>(k));
-#pragma unroll
-            for (int t = 0; t < T; ++t) {
-                acc[t] = fmaf(aw, x[static_cast<size_t>(t) * K + k], acc[t]);
-            }
-        }
-    }
-
-#pragma unroll
-    for (int t = 0; t < T; ++t) {
-        const float s = wave32_sum_dpp(acc[t]);
-        if (lane == 0) z[static_cast<size_t>(t) * R + r] = s;
-    }
+    mix_dense_lora_q8_row_batch_device<T, false>(A, x, z, R, K, r, lane, 1.0f);
 }
 
 // Native Q8_0 Dense LoRA Stage 2: out[t, n] += scale * dot(dequant_q8(B[n, :]), z[t, :])
@@ -1020,39 +1004,7 @@ mix_dense_lora_b_q8_0_kernel(
     const int lane = threadIdx.x & 31;
     const int n = static_cast<int>(blockIdx.x) * 4 + warp;
     if (n >= N) return;
-
-    float acc[T];
-#pragma unroll
-    for (int t = 0; t < T; ++t) acc[t] = 0.0f;
-
-    if ((R & 31) == 0) {
-        const int n_blk = R >> 5;
-        const uint8_t* b_row = B + static_cast<size_t>(n) * static_cast<size_t>(n_blk) * 34u;
-        for (int b = 0; b < n_blk; ++b) {
-            const uint8_t* bp = b_row + static_cast<size_t>(b) * 34u;
-            const float bw = q8_0_load_scale(bp) * static_cast<float>(static_cast<int8_t>(bp[2 + lane]));
-            const int col = (b << 5) + lane;
-#pragma unroll
-            for (int t = 0; t < T; ++t) {
-                acc[t] = fmaf(bw, z[static_cast<size_t>(t) * R + col], acc[t]);
-            }
-        }
-    } else {
-        const size_t row_base = static_cast<size_t>(n) * R;
-        for (int r = lane; r < R; r += 32) {
-            const float bw = q8_0_dequant_elem(B, row_base + static_cast<size_t>(r));
-#pragma unroll
-            for (int t = 0; t < T; ++t) {
-                acc[t] = fmaf(bw, z[static_cast<size_t>(t) * R + r], acc[t]);
-            }
-        }
-    }
-
-#pragma unroll
-    for (int t = 0; t < T; ++t) {
-        const float s = wave32_sum_dpp(acc[t]);
-        if (lane == 0) out[static_cast<size_t>(t) * N + n] += scale * s;
-    }
+    mix_dense_lora_q8_row_batch_device<T, true>(B, z, out, N, R, n, lane, scale);
 }
 
 // Fused Stage-2 for paired Q8_0 dense LoRAs sharing the same z[T, R]:
@@ -1079,43 +1031,8 @@ mix_dense_lora_b_pair_q8_0_kernel(
     const int n = (is_first ? bx : (bx - blocks1)) * 4 + warp;
     const int N = is_first ? N1 : N2;
     if (n >= N) return;
-
-    const uint8_t* B = is_first ? B1 : B2;
-    float* out = is_first ? out1 : out2;
-    const float scale = is_first ? scale1 : scale2;
-
-    float acc[T];
-#pragma unroll
-    for (int t = 0; t < T; ++t) acc[t] = 0.0f;
-
-    if ((R & 31) == 0) {
-        const int n_blk = R >> 5;
-        const uint8_t* b_row = B + static_cast<size_t>(n) * static_cast<size_t>(n_blk) * 34u;
-        for (int b = 0; b < n_blk; ++b) {
-            const uint8_t* bp = b_row + static_cast<size_t>(b) * 34u;
-            const float bw = q8_0_load_scale(bp) * static_cast<float>(static_cast<int8_t>(bp[2 + lane]));
-            const int col = (b << 5) + lane;
-#pragma unroll
-            for (int t = 0; t < T; ++t) {
-                acc[t] = fmaf(bw, z[static_cast<size_t>(t) * R + col], acc[t]);
-            }
-        }
-    } else {
-        const size_t row_base = static_cast<size_t>(n) * R;
-        for (int r = lane; r < R; r += 32) {
-            const float bw = q8_0_dequant_elem(B, row_base + static_cast<size_t>(r));
-#pragma unroll
-            for (int t = 0; t < T; ++t) {
-                acc[t] = fmaf(bw, z[static_cast<size_t>(t) * R + r], acc[t]);
-            }
-        }
-    }
-
-#pragma unroll
-    for (int t = 0; t < T; ++t) {
-        const float s = wave32_sum_dpp(acc[t]);
-        if (lane == 0) out[static_cast<size_t>(t) * N + n] += scale * s;
-    }
+    mix_dense_lora_q8_row_batch_device<T, true>(
+        is_first ? B1 : B2, z, is_first ? out1 : out2, N, R, n, lane, is_first ? scale1 : scale2);
 }
 
 // Single-launch Fused MoE gate/up FP16 LoRA add (1 <= R <= 64) into d_gu[slot, (is_up ? n_ff : 0) .. +n_ff-1]
@@ -1159,27 +1076,7 @@ mix_moe_lora_gate_up_add_f16_kernel(
 
         for (int r = wid; r < R; r += 8) {
             const uint16_t* a_row = A_e + static_cast<size_t>(r) * D + k_base;
-            float acc = 0.0f;
-            if (tile_len == 256 && a_aligned8) {
-                const uint2* a2 = reinterpret_cast<const uint2*>(a_row);
-                const float4* x4 = reinterpret_cast<const float4*>(s_x);
-                for (int i = lane; i < 64; i += 32) {
-                    const uint2 w = a2[i];
-                    const float2 fa = __half22float2(*reinterpret_cast<const __half2*>(&w.x));
-                    const float2 fb = __half22float2(*reinterpret_cast<const __half2*>(&w.y));
-                    const float4 xv = x4[i];
-                    acc = fmaf(fa.x, xv.x, acc);
-                    acc = fmaf(fa.y, xv.y, acc);
-                    acc = fmaf(fb.x, xv.z, acc);
-                    acc = fmaf(fb.y, xv.w, acc);
-                }
-            } else {
-                for (int j = lane; j < tile_len; j += 32) {
-                    const float aw = __half2float(*reinterpret_cast<const __half*>(&a_row[j]));
-                    acc = fmaf(aw, s_x[j], acc);
-                }
-            }
-            acc = wave32_sum_dpp(acc);
+            const float acc = wave32_sum_dpp(mix_lora_f16_tile_dot(a_row, s_x, tile_len, a_aligned8, lane));
             if (lane == 0) s_z[r] += acc;
         }
         __syncthreads();
@@ -1191,29 +1088,8 @@ mix_moe_lora_gate_up_add_f16_kernel(
     // Stage 2: d_gu[slot, (is_up ? n_ff : 0) + j] += dot(B[e, j, :], s_z[:])
     const uint16_t* B_e = B_exps + static_cast<size_t>(e) * static_cast<size_t>(n_ff) * R;
     float* out = d_gu + static_cast<size_t>(slot) * 2 * n_ff + (is_up ? n_ff : 0);
-    if ((R & 1) == 0 && (reinterpret_cast<uintptr_t>(B_e) & 3u) == 0u) {
-        const int r2 = R >> 1;
-        for (int j = tid; j < n_ff; j += 256) {
-            const uint32_t* b2 = reinterpret_cast<const uint32_t*>(B_e + static_cast<size_t>(j) * R);
-            float sum = 0.0f;
-            for (int i = 0; i < r2; ++i) {
-                const uint32_t bv = b2[i];
-                const float2 bf = __half22float2(*reinterpret_cast<const __half2*>(&bv));
-                sum = fmaf(bf.x, s_z[i * 2], sum);
-                sum = fmaf(bf.y, s_z[i * 2 + 1], sum);
-            }
-            out[j] += sum;
-        }
-    } else {
-        for (int j = tid; j < n_ff; j += 256) {
-            const uint16_t* b_row = B_e + static_cast<size_t>(j) * R;
-            float sum = 0.0f;
-            for (int r = 0; r < R; ++r) {
-                const float bw = __half2float(*reinterpret_cast<const __half*>(&b_row[r]));
-                sum = fmaf(bw, s_z[r], sum);
-            }
-            out[j] += sum;
-        }
+    for (int j = tid; j < n_ff; j += 256) {
+        out[j] += mix_lora_f16_b_dot(B_e + static_cast<size_t>(j) * R, s_z, R);
     }
 }
 
@@ -1246,7 +1122,6 @@ mix_moe_lora_gate_up_add_q8_0_kernel(
     const int t = slot / top_k;
     const float* x_p = d_x + static_cast<size_t>(t) * D;
     const bool d_aligned32 = ((D & 31) == 0);
-    const size_t d_blks = static_cast<size_t>(D >> 5);
 
     // Stage 1: tile x[t, :] into s_x[256] once across all R ranks.
     for (int k_base = 0; k_base < D; k_base += 256) {
@@ -1257,27 +1132,10 @@ mix_moe_lora_gate_up_add_q8_0_kernel(
         __syncthreads();
 
         for (int r = wid; r < R; r += 8) {
-            float acc = 0.0f;
-            if (d_aligned32) {
-                const int tile_blks = tile_len >> 5;
-                const uint8_t* a_tile = A_exps +
-                    ((static_cast<size_t>(e) * static_cast<size_t>(R) + static_cast<size_t>(r)) * d_blks +
-                     static_cast<size_t>(k_base >> 5)) * 34u;
-                for (int b = 0; b < tile_blks; ++b) {
-                    const uint8_t* bp = a_tile + static_cast<size_t>(b) * 34u;
-                    const float aw = q8_0_load_scale(bp) * static_cast<float>(static_cast<int8_t>(bp[2 + lane]));
-                    acc = fmaf(aw, s_x[(b << 5) + lane], acc);
-                }
-            } else {
-                const size_t row_elem_base =
-                    (static_cast<size_t>(e) * static_cast<size_t>(R) + static_cast<size_t>(r)) * D +
-                    static_cast<size_t>(k_base);
-                for (int j = lane; j < tile_len; j += 32) {
-                    const float aw = q8_0_dequant_elem(A_exps, row_elem_base + static_cast<size_t>(j));
-                    acc = fmaf(aw, s_x[j], acc);
-                }
-            }
-            acc = wave32_sum_dpp(acc);
+            const size_t row_elem_base =
+                (static_cast<size_t>(e) * static_cast<size_t>(R) + static_cast<size_t>(r)) * D +
+                static_cast<size_t>(k_base);
+            const float acc = wave32_sum_dpp(mix_lora_q8_tile_dot(A_exps, row_elem_base, s_x, tile_len, d_aligned32, lane));
             if (lane == 0) s_z[r] += acc;
         }
         __syncthreads();
@@ -1288,45 +1146,9 @@ mix_moe_lora_gate_up_add_q8_0_kernel(
 
     // Stage 2: d_gu[slot, (is_up ? n_ff : 0) + j] += dot(dequant_q8(B[e, j, :]), s_z[:])
     float* out = d_gu + static_cast<size_t>(slot) * 2 * n_ff + (is_up ? n_ff : 0);
-    if ((R & 31) == 0) {
-        const int r_blks = R >> 5;
-        const size_t exp_row_base = static_cast<size_t>(e) * n_ff;
-        for (int j = tid; j < n_ff; j += 256) {
-            const uint8_t* b_row = B_exps + (exp_row_base + static_cast<size_t>(j)) * static_cast<size_t>(r_blks) * 34u;
-            float sum = 0.0f;
-            for (int b = 0; b < r_blks; ++b) {
-                const uint8_t* bp = b_row + static_cast<size_t>(b) * 34u;
-                const float d = q8_0_load_scale(bp);
-                float blk_acc = 0.0f;
-#pragma unroll
-                for (int i = 0; i < 32; ++i) {
-                    blk_acc = fmaf(static_cast<float>(static_cast<int8_t>(bp[2 + i])), s_z[(b << 5) + i], blk_acc);
-                }
-                sum = fmaf(d, blk_acc, sum);
-            }
-            out[j] += sum;
-        }
-    } else {
-        const size_t exp_elem_base = static_cast<size_t>(e) * static_cast<size_t>(n_ff) * R;
-        for (int j = tid; j < n_ff; j += 256) {
-            const size_t row_elem_base = exp_elem_base + static_cast<size_t>(j) * R;
-            float sum = 0.0f;
-            size_t cur_blk = ~static_cast<size_t>(0);
-            float cur_d = 0.0f;
-            const uint8_t* cur_bp = nullptr;
-            for (int r = 0; r < R; ++r) {
-                const size_t idx = row_elem_base + static_cast<size_t>(r);
-                const size_t blk = idx >> 5;
-                if (blk != cur_blk) {
-                    cur_blk = blk;
-                    cur_bp = B_exps + blk * 34u;
-                    cur_d = q8_0_load_scale(cur_bp);
-                }
-                const float bw = cur_d * static_cast<float>(static_cast<int8_t>(cur_bp[2u + (idx & 31u)]));
-                sum = fmaf(bw, s_z[r], sum);
-            }
-            out[j] += sum;
-        }
+    const size_t exp_elem_base = static_cast<size_t>(e) * static_cast<size_t>(n_ff) * R;
+    for (int j = tid; j < n_ff; j += 256) {
+        out[j] += mix_lora_q8_b_dot(B_exps, exp_elem_base + static_cast<size_t>(j) * R, s_z, R);
     }
 }
 
@@ -1357,7 +1179,6 @@ mix_moe_lora_down_general_add_q8_0_kernel(
     const float* gate_p = d_gu + static_cast<size_t>(slot) * 2 * n_ff;
     const float* up_p = gate_p + n_ff;
     const bool nff_aligned32 = ((n_ff & 31) == 0);
-    const size_t nff_blks = static_cast<size_t>(n_ff >> 5);
 
     // Stage 1: tile silu(gate)*up into s_h[256] so activation is computed once across all R ranks.
     for (int k_base = 0; k_base < n_ff; k_base += 256) {
@@ -1370,27 +1191,10 @@ mix_moe_lora_down_general_add_q8_0_kernel(
         __syncthreads();
 
         for (int r = wid; r < R; r += 8) {
-            float acc = 0.0f;
-            if (nff_aligned32) {
-                const int tile_blks = tile_len >> 5;
-                const uint8_t* a_tile = A_exps +
-                    ((static_cast<size_t>(e) * static_cast<size_t>(R) + static_cast<size_t>(r)) * nff_blks +
-                     static_cast<size_t>(k_base >> 5)) * 34u;
-                for (int b = 0; b < tile_blks; ++b) {
-                    const uint8_t* bp = a_tile + static_cast<size_t>(b) * 34u;
-                    const float aw = q8_0_load_scale(bp) * static_cast<float>(static_cast<int8_t>(bp[2 + lane]));
-                    acc = fmaf(aw, s_h[(b << 5) + lane], acc);
-                }
-            } else {
-                const size_t row_elem_base =
-                    (static_cast<size_t>(e) * static_cast<size_t>(R) + static_cast<size_t>(r)) * n_ff +
-                    static_cast<size_t>(k_base);
-                for (int j = lane; j < tile_len; j += 32) {
-                    const float aw = q8_0_dequant_elem(A_exps, row_elem_base + static_cast<size_t>(j));
-                    acc = fmaf(aw, s_h[j], acc);
-                }
-            }
-            acc = wave32_sum_dpp(acc);
+            const size_t row_elem_base =
+                (static_cast<size_t>(e) * static_cast<size_t>(R) + static_cast<size_t>(r)) * n_ff +
+                static_cast<size_t>(k_base);
+            const float acc = wave32_sum_dpp(mix_lora_q8_tile_dot(A_exps, row_elem_base, s_h, tile_len, nff_aligned32, lane));
             if (lane == 0) s_z[r] += acc;
         }
         __syncthreads();
@@ -1401,45 +1205,9 @@ mix_moe_lora_down_general_add_q8_0_kernel(
 
     // Stage 2: d_down_tmp[slot, d] += dot(dequant_q8(B[e, d, :]), s_z[:])
     float* out = d_down_tmp + static_cast<size_t>(slot) * D;
-    if ((R & 31) == 0) {
-        const int r_blks = R >> 5;
-        const size_t exp_row_base = static_cast<size_t>(e) * D;
-        for (int d = tid; d < D; d += 256) {
-            const uint8_t* b_row = B_exps + (exp_row_base + static_cast<size_t>(d)) * static_cast<size_t>(r_blks) * 34u;
-            float sum = 0.0f;
-            for (int b = 0; b < r_blks; ++b) {
-                const uint8_t* bp = b_row + static_cast<size_t>(b) * 34u;
-                const float sc = q8_0_load_scale(bp);
-                float blk_acc = 0.0f;
-#pragma unroll
-                for (int i = 0; i < 32; ++i) {
-                    blk_acc = fmaf(static_cast<float>(static_cast<int8_t>(bp[2 + i])), s_z[(b << 5) + i], blk_acc);
-                }
-                sum = fmaf(sc, blk_acc, sum);
-            }
-            out[d] += sum;
-        }
-    } else {
-        const size_t exp_elem_base = static_cast<size_t>(e) * static_cast<size_t>(D) * R;
-        for (int d = tid; d < D; d += 256) {
-            const size_t row_elem_base = exp_elem_base + static_cast<size_t>(d) * R;
-            float sum = 0.0f;
-            size_t cur_blk = ~static_cast<size_t>(0);
-            float cur_d = 0.0f;
-            const uint8_t* cur_bp = nullptr;
-            for (int r = 0; r < R; ++r) {
-                const size_t idx = row_elem_base + static_cast<size_t>(r);
-                const size_t blk = idx >> 5;
-                if (blk != cur_blk) {
-                    cur_blk = blk;
-                    cur_bp = B_exps + blk * 34u;
-                    cur_d = q8_0_load_scale(cur_bp);
-                }
-                const float bw = cur_d * static_cast<float>(static_cast<int8_t>(cur_bp[2u + (idx & 31u)]));
-                sum = fmaf(bw, s_z[r], sum);
-            }
-            out[d] += sum;
-        }
+    const size_t exp_elem_base = static_cast<size_t>(e) * static_cast<size_t>(D) * R;
+    for (int d = tid; d < D; d += 256) {
+        out[d] += mix_lora_q8_b_dot(B_exps, exp_elem_base + static_cast<size_t>(d) * R, s_z, R);
     }
 }
 
@@ -1662,8 +1430,8 @@ void mix_moe_lora_gate_up_add_f16_f32(
     float scale,
     bool is_up,
     void* stream) {
+    if (T <= 0 || top_k <= 0 || n_ff <= 0 || D <= 0 || R <= 0 || R > 64 || scale == 0.0f) return;
     const int n_slots = T * top_k;
-    if (n_slots <= 0 || top_k <= 0 || n_ff <= 0 || D <= 0 || R <= 0 || R > 64 || scale == 0.0f) return;
     if (!d_A_exps_f16 || !d_B_exps_f16 || !d_x || !d_top_ids || !d_gu) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     hipLaunchKernelGGL(
@@ -1688,8 +1456,8 @@ void mix_moe_lora_gate_up_add_q8_0_f32(
     float scale,
     bool is_up,
     void* stream) {
+    if (T <= 0 || top_k <= 0 || n_ff <= 0 || D <= 0 || R <= 0 || R > 64 || scale == 0.0f) return;
     const int n_slots = T * top_k;
-    if (n_slots <= 0 || top_k <= 0 || n_ff <= 0 || D <= 0 || R <= 0 || R > 64 || scale == 0.0f) return;
     if (!d_A_exps_q8 || !d_B_exps_q8 || !d_x || !d_top_ids || !d_gu) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     hipLaunchKernelGGL(
@@ -1713,8 +1481,8 @@ void mix_moe_lora_down_general_add_q8_0_f32(
     int R,
     float scale,
     void* stream) {
+    if (T <= 0 || top_k <= 0 || n_ff <= 0 || D <= 0 || R <= 0 || R > 64 || scale == 0.0f) return;
     const int n_slots = T * top_k;
-    if (n_slots <= 0 || top_k <= 0 || n_ff <= 0 || D <= 0 || R <= 0 || R > 64 || scale == 0.0f) return;
     if (!d_A_exps_q8 || !d_B_exps_q8 || !d_gu || !d_top_ids || !d_down_tmp) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     hipLaunchKernelGGL(

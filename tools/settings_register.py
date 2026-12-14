@@ -23,11 +23,13 @@ from __future__ import annotations
 
 import argparse
 import collections
+import functools
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -88,12 +90,17 @@ def _read_lines(p: Path):
 # ---------------------------------------------------------------- preprocessor reachability (CUDA / HIP / Metal)
 
 _TOKEN = re.compile(r"!|&&|\|\||\(|\)|defined\s*\(\s*(\w+)\s*\)|defined\s+(\w+)|[A-Za-z_]\w*|\d+")
+_PP_OP_STRIP_RE = re.compile(r"&&|\|\||!defined|!\s*\(|!\s*\w")
+_PP_CMP_RE = re.compile(r"[<>=]=?|[+\-*/]")
+_PP_HASH_RE = re.compile(r"^#\s*")
+_PP_DIR_RE = re.compile(r"(ifdef|ifndef|if|elif|else|endif)\b(.*)")
+_PP_COMMENT_RE = re.compile(r"(//.*|/\*.*)$")
 
 
 def _eval(expr: str, cfg: str):
     """Three-valued evaluation of a preprocessor condition for one build flavour; None is unknown (treated as possibly true)."""
     # comparisons (">=", "<") make the whole condition unknown; the tokenizer skips them, so give up on such a line
-    if re.search(r"[<>=]=?|[+\-*/]", re.sub(r"&&|\|\||!defined|!\s*\(|!\s*\w", "", expr)):
+    if _PP_CMP_RE.search(_PP_OP_STRIP_RE.sub("", expr)):
         return None
     toks = list(_TOKEN.finditer(expr))
     pos = 0
@@ -160,10 +167,10 @@ def _pp_states(lines):
     for line in lines:
         s = line.lstrip()
         if s.startswith("#"):
-            d = re.sub(r"^#\s*", "", s)
-            m = re.match(r"(ifdef|ifndef|if|elif|else|endif)\b(.*)", d)
+            d = _PP_HASH_RE.sub("", s)
+            m = _PP_DIR_RE.match(d)
             if m:
-                kw, rest = m.group(1), re.sub(r"(//.*|/\*.*)$", "", m.group(2)).strip()
+                kw, rest = m.group(1), _PP_COMMENT_RE.sub("", m.group(2)).strip()
                 if kw in ("if", "ifdef", "ifndef"):
                     if kw == "ifdef":
                         cond = {c: _eval(f"defined({rest.split()[0]})" if rest.split() else "", c) for c in flavours}
@@ -216,18 +223,40 @@ def _backend_of(path: str, flavours: set[str]) -> list[str]:
     if res == ["cuda-hip"]:
         if "hipblaslt" in base or "rocblas" in base or "/hip" in p or "hip_" in base:
             res = ["hip"]
-        elif re.search(r"sm\d\d|nv_defaults|nvfp4|cublas|/nvidia", p.lower()) and "hip" not in base:
+        elif _CUDA_PATH_RE.search(p.lower()) and "hip" not in base:
             res = ["cuda"]
     return res
 
 
+_CUDA_PATH_RE = re.compile(r"sm\d\d|nv_defaults|nvfp4|cublas|/nvidia")
 _INT_RE = re.compile(r"\b(atoi|stoi|strtol|strtoll|strtoul|strtoull|atol|atoll|stoll|stoul|stoull)\b")
 _FLOAT_RE = re.compile(r"\b(atof|strtod|strtof|stof|stod)\b")
 _NUM = r"-?(?:0x[0-9a-fA-F]+|\d[\d.']*(?:e[+-]?\d+)?)[fFuUlL]*"
+_NUM_SUFFIX_RE = re.compile(r"[fFuUlL]+$")
+_NEXT_GETENV_RE = re.compile(r'getenv\(\s*"STRATA_')
+_FLAG_HINT_RE = re.compile(r"'0'|\"0\"|!=\s*nullptr|==\s*nullptr|!=\s*NULL|==\s*NULL|\[0\]|\*\w+\s*(?:!=|==)|&&|\|\||\bif\s*\(|!\w")
+_WS_RE = re.compile(r"\s+")
+_FLAG_ON_RES = (
+    re.compile(r"(?:==\s*(?:nullptr|NULL)|!\s*\w+)\s*\|\|\s*\(?\w+(?:\[0\]|\s*\[\s*0\s*\])\s*!=\s*'0'"),
+    re.compile(r"!\(\s*\w+\s*&&\s*\w+\[0\]\s*==\s*'0'\s*\)"),
+    re.compile(r"(?:==\s*(?:nullptr|NULL)|!\s*\w+)\s*\|\|\s*std::strcmp\(\s*\w+\s*,\s*\"0\"\s*\)\s*!=\s*0"),
+    re.compile(r"\b\w+\s*&&\s*\w+\[0\]\s*==\s*'0'\s*\)?\s*(?:return|\{)"),
+)
+_FLAG_OFF_RES = (
+    re.compile(r"!=\s*(?:nullptr|NULL)\s*&&\s*\(?\w+\[0\]\s*!=\s*'0'"),
+    re.compile(r"!=\s*(?:nullptr|NULL)\s*&&\s*\*?\w+\s*!=\s*'0'"),
+    re.compile(r"\b\w+\s*&&\s*\w+\[0\]\s*(?:!=\s*'0'|==\s*'1')"),
+    re.compile(r"return\s+\w+\s*&&\s*std::atoi\(\s*\w+\s*\)\s*!=\s*0"),
+    re.compile(r"!=\s*(?:nullptr|NULL)\s*&&\s*std::atoi\("),
+)
+_NUM_TERNARY1_RE = re.compile(r"\)\s*:\s*(" + _NUM + r")")
+_NUM_TERNARY2_RE = re.compile(r"\?\s*[^:;]*:\s*(" + _NUM + r")\s*[;,)]")
+_NUM_PREV_ASSIGN_RE = re.compile(r"=\s*(" + _NUM + r")\s*;\s*$")
+_IF_RE = re.compile(r"\bif\s*\(")
 
 
 def _num_clean(s: str) -> str:
-    return re.sub(r"[fFuUlL]+$", "", s.replace("'", ""))
+    return _NUM_SUFFIX_RE.sub("", s.replace("'", ""))
 
 
 def _analyze(lines, i, name, fn, col):
@@ -260,16 +289,16 @@ def _analyze(lines, i, name, fn, col):
         if i + k < len(lines):
             win.append(lines[i + k])
     text = "\n".join(win)
-    cut = re.search(r'getenv\(\s*"STRATA_', text[len(first.split(name, 1)[0]) + len(name):])
+    name_end = len(first.split(name, 1)[0]) + len(name)
+    cut = _NEXT_GETENV_RE.search(text, name_end)
     if cut:
-        text = text[: len(first.split(name, 1)[0]) + len(name) + cut.start()]
+        text = text[: cut.start()]
     prev = lines[i - 1] if i > 0 else ""
-    kind = None
     if _FLOAT_RE.search(text):
         kind = "float"
     elif _INT_RE.search(text):
         kind = "int"
-    elif re.search(r"'0'|\"0\"|!=\s*nullptr|==\s*nullptr|!=\s*NULL|==\s*NULL|\[0\]|\*\w+\s*(?:!=|==)|&&|\|\||\bif\s*\(|!\w", text):
+    elif _FLAG_HINT_RE.search(text):
         kind = "flag"
     else:
         kind = "string"
@@ -277,16 +306,9 @@ def _analyze(lines, i, name, fn, col):
     code_default = None
     if kind == "flag":
         # Only the exact shapes are read; anything else stays None ("not readable from the call").
-        t = re.sub(r"\s+", " ", text)
-        on = (re.search(r"(?:==\s*(?:nullptr|NULL)|!\s*\w+)\s*\|\|\s*\(?\w+(?:\[0\]|\s*\[\s*0\s*\])\s*!=\s*'0'", t)       # unset or not "0"
-              or re.search(r"!\(\s*\w+\s*&&\s*\w+\[0\]\s*==\s*'0'\s*\)", t)                                               # !(e && e[0]=='0')
-              or re.search(r"(?:==\s*(?:nullptr|NULL)|!\s*\w+)\s*\|\|\s*std::strcmp\(\s*\w+\s*,\s*\"0\"\s*\)\s*!=\s*0", t)
-              or re.search(r"\b\w+\s*&&\s*\w+\[0\]\s*==\s*'0'\s*\)?\s*(?:return|\{)", t))                                # if (e && e[0]=='0') off
-        off = (re.search(r"!=\s*(?:nullptr|NULL)\s*&&\s*\(?\w+\[0\]\s*!=\s*'0'", t)
-               or re.search(r"!=\s*(?:nullptr|NULL)\s*&&\s*\*?\w+\s*!=\s*'0'", t)
-               or re.search(r"\b\w+\s*&&\s*\w+\[0\]\s*(?:!=\s*'0'|==\s*'1')", t)
-               or re.search(r"return\s+\w+\s*&&\s*std::atoi\(\s*\w+\s*\)\s*!=\s*0", t)
-               or re.search(r"!=\s*(?:nullptr|NULL)\s*&&\s*std::atoi\(", t))
+        t = _WS_RE.sub(" ", text)
+        on = any(rx.search(t) for rx in _FLAG_ON_RES)
+        off = any(rx.search(t) for rx in _FLAG_OFF_RES)
         if on and not off:
             default_state = "on"
         elif off and not on:
@@ -297,12 +319,12 @@ def _analyze(lines, i, name, fn, col):
             if pres:
                 default_state = "off" if pres.group(1) == "!=" else "on"
     elif kind in ("int", "float"):
-        m = re.search(r"\)\s*:\s*(" + _NUM + r")", text) or re.search(r"\?\s*[^:;]*:\s*(" + _NUM + r")\s*[;,)]", text)
+        m = _NUM_TERNARY1_RE.search(text) or _NUM_TERNARY2_RE.search(text)
         if m:
             code_default = _num_clean(m.group(1))
         else:
-            m = re.search(r"=\s*(" + _NUM + r")\s*;\s*$", prev)
-            if m and re.search(r"\bif\s*\(", text):
+            m = _NUM_PREV_ASSIGN_RE.search(prev)
+            if m and _IF_RE.search(text):
                 code_default = _num_clean(m.group(1))
     return kind, default_state, code_default
 
@@ -338,15 +360,26 @@ def scan_engine():
 
 # ---------------------------------------------------------------- launch code
 
-_SET_PATTERNS = [
-    re.compile(r"""["'`]NAME["'`]\s*:\s*(?P<v>[^,}\n]+)"""),                      # {"NAME": "1"}
-    re.compile(r"""\(\s*["']NAME["']\s*,\s*(?P<v>[^)\n]+)\)"""),                  # ("NAME", "1")
-    re.compile(r"""\[\s*["']NAME["']\s*\]\s*=(?!=)\s*(?P<v>[^\n]+)"""),           # env["NAME"] = x
-    re.compile(r"""setdefault\(\s*["']NAME["']\s*,\s*(?P<v>[^)\n]+)\)"""),
-    re.compile(r"""\.NAME\s*=(?!=)\s*(?P<v>[^\n;]+)"""),                           # process.env.NAME = x
-    re.compile(r"""(?<![A-Z0-9_])NAME=(?P<v>[^\s"'`,;)\]]+)"""),                   # NAME=1 in a string / command
-    re.compile(r"""["'`]NAME["'`]\s*,\s*(?P<v>["'`][^"'`\n]*["'`])"""),            # ["NAME", "1"] / env.set("NAME","1")
-]
+_SET_PATTERN_TEMPLATES = (
+    r"""["'`]NAME["'`]\s*:\s*(?P<v>[^,}\n]+)""",                      # {"NAME": "1"}
+    r"""\(\s*["']NAME["']\s*,\s*(?P<v>[^)\n]+)\)""",                  # ("NAME", "1")
+    r"""\[\s*["']NAME["']\s*\]\s*=(?!=)\s*(?P<v>[^\n]+)""",           # env["NAME"] = x
+    r"""setdefault\(\s*["']NAME["']\s*,\s*(?P<v>[^)\n]+)\)""",
+    r"""\.NAME\s*=(?!=)\s*(?P<v>[^\n;]+)""",                           # process.env.NAME = x
+    r"""(?<![A-Z0-9_])NAME=(?P<v>[^\s"'`,;)\]]+)""",                   # NAME=1 in a string / command
+    r"""["'`]NAME["'`]\s*,\s*(?P<v>["'`][^"'`\n]*["'`])""",            # ["NAME", "1"] / env.set("NAME","1")
+)
+_LAUNCH_GET_RE = re.compile(r"environ\.get|getenv|\.get\(")
+_LAUNCH_READ_RE = re.compile(r"environ\.get|environ\[|getenv|process\.env|env\.get|env\[")
+_DEF_ENTRY_RE = re.compile(r'\{\s*"(STRATA_[A-Z0-9_]+)"\s*,\s*"([^"]*)"\s*\}')
+_WIN_COND_RE = re.compile(r"\bwin\s*&&|\bwindows\b\s*(?:&&|\))|!windows")
+_TAG_VER_RE = re.compile(r"v\d+\.\d+\.\d+(\.\d+)?")
+
+
+@functools.lru_cache(maxsize=2048)
+def _compiled_set_patterns(name: str) -> tuple[re.Pattern[str], ...]:
+    esc = re.escape(name)
+    return tuple(re.compile(pat.replace("NAME", esc)) for pat in _SET_PATTERN_TEMPLATES)
 
 
 def _is_test(rel: str) -> bool:
@@ -373,22 +406,22 @@ def scan_launch(names):
                 continue
             stripped = l.strip()
             is_comment = stripped.startswith(("#", "//", "*", "/*")) or was_doc
-            for nm in set(re.findall(r"STRATA_[A-Z0-9_]+(?![A-Z0-9_])", l)):
+            for nm in set(NAME_RE.findall(l)):
                 if nm not in names:
                     continue
                 named[nm].add(rel)
                 got = None
                 if not is_comment:
-                    for pat in _SET_PATTERNS:
-                        m = re.search(pat.pattern.replace("NAME", re.escape(nm)), l)
+                    for rx in _compiled_set_patterns(nm):
+                        m = rx.search(l)
                         if m:
                             got = m.group("v").strip().rstrip(",;").strip()
                             break
                 if got is not None and (got.startswith(("\"STRATA_", "'STRATA_")) or "\\d" in got or got.endswith(":") or got in ('"reason"', '"when"', '"value"')):
                     got = None
-                if got is not None and not re.search(r"environ\.get|getenv|\.get\(", l[: l.find(nm)]):
+                if got is not None and not _LAUNCH_GET_RE.search(l[: l.find(nm)]):
                     sets[nm].append({"file": rel, "line": i + 1, "value": got[:80]})
-                elif not is_comment and re.search(r"environ\.get|environ\[|getenv|process\.env|env\.get|env\[", l):
+                elif not is_comment and _LAUNCH_READ_RE.search(l):
                     reads[nm].append({"file": rel, "line": i + 1})
     return sets, reads, named
 
@@ -419,12 +452,12 @@ def scan_engine_defaults(names):
         p = ROOT / rel
         lines = _read_lines(p)
         for i, l in enumerate(lines):
-            for m in re.finditer(r'\{\s*"(STRATA_[A-Z0-9_]+)"\s*,\s*"([^"]*)"\s*\}', l):
+            for m in _DEF_ENTRY_RE.finditer(l):
                 if m.group(1) not in names:
                     continue
                 label, win = "", False
                 for k in range(i, max(-1, i - 80), -1):
-                    if re.search(r"\bwin\s*&&|\bwindows\b\s*(?:&&|\))|!windows", lines[k]) and not label:
+                    if _WIN_COND_RE.search(lines[k]) and not label:
                         win = True
                     hit = next((lab for rx, lab in _ARCH_LABELS if rx.search(lines[k])), None)
                     if hit:
@@ -447,7 +480,7 @@ def scan_docs(names):
         for i, l in enumerate(_read_lines(p)):
             if "STRATA_" not in l:
                 continue
-            for nm in set(re.findall(r"STRATA_[A-Z0-9_]+(?![A-Z0-9_])", l)):
+            for nm in set(NAME_RE.findall(l)):
                 if nm in names:
                     out[nm].append(f"{rel}:{i + 1}")
     return out
@@ -461,7 +494,7 @@ def _git(*args):
 
 def _tag_of_commits():
     """{commit: first release tag that contains it}, from the release tags in date order."""
-    tags = [t for t in _git("tag", "--sort=creatordate").split() if re.fullmatch(r"v\d+\.\d+\.\d+(\.\d+)?", t)]
+    tags = [t for t in _git("tag", "--sort=creatordate").split() if _TAG_VER_RE.fullmatch(t)]
     seen = set()
     first = {}
     for t in tags:
@@ -643,12 +676,18 @@ def build(with_git=True):
 
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
-        tmp.write_text(text, encoding="utf-8", newline="\n")
-        os.replace(tmp, path)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
     except BaseException:
-        tmp.unlink(missing_ok=True)
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
         raise
 
 

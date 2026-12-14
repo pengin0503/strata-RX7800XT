@@ -66,18 +66,18 @@ __device__ __forceinline__ float wmax(float x) {
     x = fmaxf(x, wshfl_xor_f32<1>(x));
     return x;
 }
+template <int O>
+__device__ __forceinline__ void wargmax_step(float& best, int& expert) {
+    const float other = wshfl_xor_f32<O>(best);
+    const int other_id = wshfl_xor_i32<O>(expert);
+    if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+}
 __device__ __forceinline__ void wargmax(float& best, int& expert) {
-    auto step = [&](auto tag) {
-        constexpr int O = decltype(tag)::value;
-        const float other = wshfl_xor_f32<O>(best);
-        const int other_id = wshfl_xor_i32<O>(expert);
-        if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
-    };
-    step(std::integral_constant<int, 16>{});
-    step(std::integral_constant<int, 8>{});
-    step(std::integral_constant<int, 4>{});
-    step(std::integral_constant<int, 2>{});
-    step(std::integral_constant<int, 1>{});
+    wargmax_step<16>(best, expert);
+    wargmax_step<8>(best, expert);
+    wargmax_step<4>(best, expert);
+    wargmax_step<2>(best, expert);
+    wargmax_step<1>(best, expert);
 }
 __device__ __forceinline__ float sigm(float v) { return 1.0f / (1.0f + expf(-v)); }
 
@@ -125,7 +125,7 @@ __device__ __forceinline__ void q8_store(QB* __restrict__ y, int i, float v, int
 template <int NC, int NJ, bool PK>
 __device__ __forceinline__ void q8_row_dot(const uint8_t* __restrict__ w, const half* __restrict__ dpl, const QB* __restrict__ x,
                                            int row, int nb, int lane, float (&res)[NC]) {
-    const int kqs = 2 * (lane & 3);
+    const int kqs = (lane & 3) << 1;
     const int kb0 = lane >> 2;
     int v0[4][NJ], v1[4][NJ];
     float d0[4][NJ];
@@ -134,7 +134,7 @@ __device__ __forceinline__ void q8_row_dot(const uint8_t* __restrict__ w, const 
     for (int p = 0; p < 4; ++p)
 #pragma unroll
         for (int j = 0; j < NJ; ++j) {
-            const int kbx = kb0 + 8 * p + 32 * j;
+            const int kbx = kb0 + (p << 3) + (j << 5);
             ok[p][j] = kbx < nb;
             if (!ok[p][j]) continue;
             const size_t blk = (size_t) row * nb + kbx;
@@ -199,7 +199,7 @@ inline void launch_q8_rows_t(const void* w, const half* dpl, const void* x, floa
                            cudaStream_t s) {
     if (n_out <= 0 || warps <= 0 || max_warps <= 0) return;
     const int rows = n_out < max_warps ? n_out : max_warps;
-    k_q8_rows<NC, NJ, PK><<<(unsigned) ((rows + warps - 1) / warps), warps * 32, 0, s>>>(static_cast<const uint8_t*>(w), dpl,
+    k_q8_rows<NC, NJ, PK><<<(unsigned) ((rows + warps - 1) / warps), warps << 5, 0, s>>>(static_cast<const uint8_t*>(w), dpl,
                                                                                     static_cast<const QB*>(x), y, nb, n_out);
 }
 
@@ -219,7 +219,7 @@ __global__ void __launch_bounds__(1024) k_sh_gu(const uint8_t* __restrict__ wg, 
                                                 int nb, int n_out) {
     __shared__ float g[NC][32], u[NC][32];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int row = blockIdx.x * 32 + warp;
+    const int row = (blockIdx.x << 5) + warp;
     float rg[NC], ru[NC];
     if (row < n_out) {
         q8_row_dot<NC, NJ, PK>(wg, dg, x, row, nb, lane, rg);
@@ -235,12 +235,12 @@ __global__ void __launch_bounds__(1024) k_sh_gu(const uint8_t* __restrict__ wg, 
             u[c][warp] = ru[c];
         }
     __syncthreads();
-    if (warp == 0 && (int) (blockIdx.x * 32) + 32 <= n_out) {
+    if (warp == 0 && (int) (blockIdx.x << 5) + 32 <= n_out) {
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
             const float gi = g[c][lane];
             const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), u[c][lane]);
-            q8_store(hq + (size_t) c * (n_out >> 5), blockIdx.x * 32 + lane, xi, lane);
+            q8_store(hq + (size_t) c * (n_out >> 5), (blockIdx.x << 5) + lane, xi, lane);
         }
     }
 }
@@ -318,22 +318,18 @@ __global__ void __launch_bounds__(1024) k_moe_out_small(float* x, const float* p
     }
 }
 
-/// k_group / k_group_hy for n_ent <= 64 entries: one block of 64 threads ranks each entry by (expert id, entry) in
-/// parallel instead of one thread walking all the experts; the same group / entry arrays.  HY: only the entries whose
-/// expert has a VRAM slot (slot_of >= 0), the group's blob at blobs + slot * blob.
+/// Shared small-batch (<= 64 entries) expert grouping body used by k_group_small and k_route_group.
 template <bool HY>
-__global__ void __launch_bounds__(64) k_group_small(const int32_t* ids, int n_ent, int K_, const int32_t* slot_of, const uint8_t* blobs,
-                              unsigned long long blob, unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups,
-                              int32_t* ent_dst, int32_t* ent_tok) {
-    __shared__ int sid[64];
-    if (n_ent < 0 || n_ent > 64 || K_ <= 0) return;
-    const int e = threadIdx.x;
-    const int id = e < n_ent ? ids[e] : 0;
+__device__ __forceinline__ void group_small_body(const int32_t* ids_src, int n_ent, int K_, int e, const int32_t* slot_of,
+                                                 const uint8_t* blobs, unsigned long long blob, unsigned long long* grp_ptr,
+                                                 int32_t* grp_start, int32_t* n_groups, int32_t* ent_dst, int32_t* ent_tok,
+                                                 int* sid) {
+    const int id = e < n_ent ? ids_src[e] : 0;
     const bool valid = e < n_ent && (!HY || slot_of[id] >= 0);
     int rank = 0;
     if (valid) {
         for (int e2 = 0; e2 < n_ent; ++e2) {
-            const int id2 = ids[e2];
+            const int id2 = ids_src[e2];
             if (HY && slot_of[id2] < 0) continue;
             if (id2 < id || (id2 == id && e2 < e)) ++rank;
         }
@@ -351,12 +347,24 @@ __global__ void __launch_bounds__(64) k_group_small(const int32_t* ids, int n_en
     }
     if (e == 0) {
         int nv = 0;
-        for (int e2 = 0; e2 < n_ent; ++e2) nv += (!HY || slot_of[ids[e2]] >= 0) ? 1 : 0;
+        for (int e2 = 0; e2 < n_ent; ++e2) nv += (!HY || slot_of[ids_src[e2]] >= 0) ? 1 : 0;
         int G = nv > 0 ? 1 : 0;
         for (int q = 1; q < nv; ++q) G += sid[q - 1] != sid[q] ? 1 : 0;
         grp_start[G] = nv;
         *n_groups = G;
     }
+}
+
+/// k_group / k_group_hy for n_ent <= 64 entries: one block of 64 threads ranks each entry by (expert id, entry) in
+/// parallel instead of one thread walking all the experts; the same group / entry arrays.  HY: only the entries whose
+/// expert has a VRAM slot (slot_of >= 0), the group's blob at blobs + slot * blob.
+template <bool HY>
+__global__ void __launch_bounds__(64) k_group_small(const int32_t* ids, int n_ent, int K_, const int32_t* slot_of, const uint8_t* blobs,
+                              unsigned long long blob, unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups,
+                              int32_t* ent_dst, int32_t* ent_tok) {
+    __shared__ int sid[64];
+    if (n_ent < 0 || n_ent > 64 || K_ <= 0) return;
+    group_small_body<HY>(ids, n_ent, K_, threadIdx.x, slot_of, blobs, blob, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, sid);
 }
 
 /// route_topk<256, 8> (native_router.cu, copied: the same expressions) for n_tok <= 8 tokens (one warp each) and, in the same
@@ -403,7 +411,7 @@ __global__ void __launch_bounds__(256) k_route_group(const float* __restrict__ l
             }
             wargmax(best, expert);
             if ((expert & 31) == lane) {
-                values[expert / 32] = -INFINITY;
+                values[expert >> 5] = -INFINITY;
                 ids[(size_t) tk * K + rank] = expert;
                 sids[tk * K + rank] = expert;
                 selected_sum += best;
@@ -415,37 +423,7 @@ __global__ void __launch_bounds__(256) k_route_group(const float* __restrict__ l
         if (lane < K) weights[(size_t) tk * K + lane] = selected * inverse_selected_sum;
     }
     __syncthreads();
-    const int n_ent = n_tok * K;
-    const int e = tk * 32 + lane;   // 0 .. 255: the entries are the first n_ent threads
-    const int id = e < n_ent ? sids[e] : 0;
-    const bool valid = e < n_ent && (!HY || slot_of[id] >= 0);
-    int rank = 0;
-    if (valid) {
-        for (int e2 = 0; e2 < n_ent; ++e2) {
-            const int id2 = sids[e2];
-            if (HY && slot_of[id2] < 0) continue;
-            if (id2 < id || (id2 == id && e2 < e)) ++rank;
-        }
-        ent_dst[rank] = e;
-        ent_tok[rank] = e / K;
-        sid[rank] = id;
-    }
-    __syncthreads();
-    if (valid && (rank == 0 || sid[rank - 1] != sid[rank])) {
-        int g = 0;
-        for (int q = 1; q < rank; ++q) g += sid[q - 1] != sid[q] ? 1 : 0;
-        g += rank > 0 ? 1 : 0;
-        grp_ptr[g] = (unsigned long long) (blobs + (size_t) (HY ? slot_of[id] : id) * blob);
-        grp_start[g] = rank;
-    }
-    if (e == 0) {
-        int nv = 0;
-        for (int e2 = 0; e2 < n_ent; ++e2) nv += (!HY || slot_of[sids[e2]] >= 0) ? 1 : 0;
-        int G = nv > 0 ? 1 : 0;
-        for (int q = 1; q < nv; ++q) G += sid[q - 1] != sid[q] ? 1 : 0;
-        grp_start[G] = nv;
-        *n_groups = G;
-    }
+    group_small_body<HY>(sids, n_tok * K, K, (tk << 5) + lane, slot_of, blobs, blob, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, sid);
 }
 
 }  // namespace q36k

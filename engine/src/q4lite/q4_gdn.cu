@@ -88,7 +88,7 @@ __global__ void __launch_bounds__(S) conv_l2_kernel(const float* __restrict__ hi
     if ((int) blockIdx.y < qk_heads) {
         float sq = y * y;
         sq = gdn_w32_reduce_sum(sq);
-        if ((threadIdx.x & (kWarp - 1)) == 0) part[threadIdx.x / kWarp] = sq;
+        if ((threadIdx.x & (kWarp - 1)) == 0) part[threadIdx.x >> 5] = sq;
         __syncthreads();
         float ss = 0.0f;
 #pragma unroll
@@ -134,7 +134,7 @@ __global__ void __launch_bounds__(S) conv_l2_temporal_tiled_kernel(
         if (do_l2) {
             float sq = y * y;
             sq = gdn_w32_reduce_sum(sq);
-            if ((threadIdx.x & (kWarp - 1)) == 0) part[parity][threadIdx.x / kWarp] = sq;
+            if ((threadIdx.x & (kWarp - 1)) == 0) part[parity][threadIdx.x >> 5] = sq;
             __syncthreads();
             float ss = 0.0f;
 #pragma unroll
@@ -167,7 +167,7 @@ __global__ void __launch_bounds__(S) out_norm_kernel(const float* __restrict__ o
     const float o = oc[row * S + threadIdx.x];
     float sq = o * o;
     sq = gdn_w32_reduce_sum(sq);
-    if ((threadIdx.x & (kWarp - 1)) == 0) part[threadIdx.x / kWarp] = sq;
+    if ((threadIdx.x & (kWarp - 1)) == 0) part[threadIdx.x >> 5] = sq;
     __syncthreads();
     float ss = 0.0f;
 #pragma unroll
@@ -198,8 +198,9 @@ inline size_t al16(size_t x) { return (x + 15) & ~size_t(15); }
 
 void gates(const GdnShape& s, const GdnWeights& w, const float* a, const float* b, float* gate, float* beta, int N, cudaStream_t st) {
     const int total = N * s.hv;
-    gates_kernel<<<(total + 127) / 128, 128, 0, st>>>(a, b, w.dt_bias, w.ssm_a, gate, beta, s.hv, total);
+    gates_kernel<<<(total + 127) >> 7, 128, 0, st>>>(a, b, w.dt_bias, w.ssm_a, gate, beta, s.hv, total);
 }
+inline bool gdn_commit_state_only() { return env_int("STRATA_Q4_GDN_COMMIT_STATE_ONLY", 1) != 0; }
 
 __global__ void __launch_bounds__(1) set_keep_kernel(int32_t* keep, int n) { keep[0] = n; }
 void set_keep(GdnScratch& sc, int n, cudaStream_t st) { set_keep_kernel<<<1, 1, 0, st>>>(sc.keep, n); }   // no host copy: nothing synchronises the stream
@@ -213,7 +214,7 @@ size_t gdn_scratch_bytes(const GdnShape& s, int max_n) {
     return al16((size_t) max_n * s.conv_dim() * 4) + 2 * al16((size_t) max_n * s.hv * 4) + al16((size_t) max_n * s.val_dim() * 4) + 16;
 }
 bool gdn_scratch_assign(const GdnShape& s, int max_n, void* base, GdnScratch& o) {
-    if (!base) return false;
+    if (!base || max_n <= 0) return false;
     uint8_t* p = (uint8_t*) base;
     o.max_n = max_n;
     o.h = (float*) p;    p += al16((size_t) max_n * s.conv_dim() * 4);
@@ -240,7 +241,7 @@ bool gdn_verify_assign(const GdnShape& s, void* base, GdnVerifyBuf& o) {
     return true;
 }
 
-void gdn_ssm_a_from_alog(const float* A_log, float* ssm_a, int hv, cudaStream_t st) { ssm_a_kernel<<<(hv + 127) / 128, 128, 0, st>>>(A_log, ssm_a, hv); }
+void gdn_ssm_a_from_alog(const float* A_log, float* ssm_a, int hv, cudaStream_t st) { ssm_a_kernel<<<(hv + 127) >> 7, 128, 0, st>>>(A_log, ssm_a, hv); }
 
 void gdn_state_reset(const GdnShape& s, const GdnState& st, cudaStream_t stream) {
     cudaMemsetAsync(st.S, 0, gdn_state_bytes(s), stream);
@@ -260,57 +261,53 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
         return launch_ok(err, "gdn_run(decode)");
     }
 #if defined(STRATA_USE_HIP)
+    // HIP (gfx11 / gfx12): hoisted dynamic env checks (zero static const caching); STRATA_Q4_HIP_NO_CHUNK=1 forces window kernels.
+    const bool no_chunk = env_set("STRATA_Q4_HIP_NO_CHUNK");
+    const bool tc_scan = env_int("STRATA_Q4_PF_GDN_TC", 1) != 0;
     // Wave 18 (Muse #5 GDN conv-fold, default ON on HIP; STRATA_Q4_GDN_CONV_FOLD=0 disables):
     // folds conv+SiLU+L2 into compact FP16 hbuf (2x lower h VRAM bandwidth) + H16 WMMA prep/scan for full 64-token chunks.
-    const bool conv_fold = [] {
-        const int v = env_int("STRATA_Q4_GDN_CONV_FOLD", -1);
-        if (v >= 0) return v != 0;
-        return env_int("STRATA_GDN_FUSE_GFX11", 1) != 0;
-    }();
-    static const bool hip_no_chunk_cf = env_set("STRATA_Q4_HIP_NO_CHUNK");
-    static const bool hip_tc_scan_cf = env_int("STRATA_Q4_PF_GDN_TC", 1) != 0;
-    if (conv_fold && hip_tc_scan_cf && !hip_no_chunk_cf && N >= 64 && (N % 64) == 0) {
-        if (gdn_wmma_conv_scan(st.hist, qkv, w.conv, sc.h, st.S, sc.gate, sc.beta, z, w.norm, kEps, kEps, sc.oc, N, y, stream)) {
-            conv_hist_kernel<<<(C + 127) / 128, 128, 0, stream>>>(st.hist, qkv, N, C);
+    if (tc_scan && !no_chunk && N >= 64 && (N & 63) == 0) {
+        const int cf_v = env_int("STRATA_Q4_GDN_CONV_FOLD", -1);
+        const bool conv_fold = cf_v >= 0 ? (cf_v != 0) : (env_int("STRATA_GDN_FUSE_GFX11", 1) != 0);
+        if (conv_fold && gdn_wmma_conv_scan(st.hist, qkv, w.conv, sc.h, st.S, sc.gate, sc.beta, z, w.norm, kEps, kEps, sc.oc, N, y, stream)) {
+            conv_hist_kernel<<<(C + 127) >> 7, 128, 0, stream>>>(st.hist, qkv, N, C);
             return launch_ok(err, "gdn_run(wmma conv-fold)");
         }
     }
 #endif
-    static const int conv_tile = env_int("STRATA_Q4_CONV_TILE", 0);  // opt-in (default 0=OFF); valid: 8, 16, 32, 64
+    const int conv_tile = env_int("STRATA_Q4_CONV_TILE", 0);  // opt-in (default 0=OFF); valid: 8, 16, 32, 64
+    const int c_blocks = C >> 7;
     if (conv_tile == 64) {
-        conv_l2_temporal_tiled_kernel<64><<<dim3((N + 63) / 64, C / S), S, 0, stream>>>(st.hist, qkv, w.conv, sc.h, N, C, qk_heads, kEps);
+        conv_l2_temporal_tiled_kernel<64><<<dim3((N + 63) >> 6, c_blocks), S, 0, stream>>>(st.hist, qkv, w.conv, sc.h, N, C, qk_heads, kEps);
     } else if (conv_tile == 32) {
-        conv_l2_temporal_tiled_kernel<32><<<dim3((N + 31) / 32, C / S), S, 0, stream>>>(st.hist, qkv, w.conv, sc.h, N, C, qk_heads, kEps);
+        conv_l2_temporal_tiled_kernel<32><<<dim3((N + 31) >> 5, c_blocks), S, 0, stream>>>(st.hist, qkv, w.conv, sc.h, N, C, qk_heads, kEps);
     } else if (conv_tile == 16) {
-        conv_l2_temporal_tiled_kernel<16><<<dim3((N + 15) / 16, C / S), S, 0, stream>>>(st.hist, qkv, w.conv, sc.h, N, C, qk_heads, kEps);
+        conv_l2_temporal_tiled_kernel<16><<<dim3((N + 15) >> 4, c_blocks), S, 0, stream>>>(st.hist, qkv, w.conv, sc.h, N, C, qk_heads, kEps);
     } else if (conv_tile == 8) {
-        conv_l2_temporal_tiled_kernel<8><<<dim3((N + 7) / 8, C / S), S, 0, stream>>>(st.hist, qkv, w.conv, sc.h, N, C, qk_heads, kEps);
+        conv_l2_temporal_tiled_kernel<8><<<dim3((N + 7) >> 3, c_blocks), S, 0, stream>>>(st.hist, qkv, w.conv, sc.h, N, C, qk_heads, kEps);
     } else {
-        conv_l2_kernel<<<dim3(N, C / S), S, 0, stream>>>(st.hist, qkv, w.conv, sc.h, C, qk_heads, kEps);
+        conv_l2_kernel<<<dim3(N, c_blocks), S, 0, stream>>>(st.hist, qkv, w.conv, sc.h, C, qk_heads, kEps);
     }
-    conv_hist_kernel<<<(C + 127) / 128, 128, 0, stream>>>(st.hist, qkv, N, C);
+    conv_hist_kernel<<<(C + 127) >> 7, 128, 0, stream>>>(st.hist, qkv, N, C);
     if (!launch_ok(err, "gdn_run(conv)")) return false;
     // the 64-token chunks (FP32 chunk-parallel scan, prefill/gdn_chunk.cu) then the remainder through the window kernels in groups of <= 16
 #if defined(STRATA_USE_HIP)
-    // HIP (gfx11 / gfx12): WMMA chunk scan with fused norm (q4_gdn_wmma.cu); STRATA_Q4_HIP_NO_CHUNK=1 sends every token through the window kernels (A/B)
-    static const bool no_chunk = env_set("STRATA_Q4_HIP_NO_CHUNK");
     const int T64 = no_chunk ? 0 : (N & ~63);
 #else
     // Pascal (sm_60 / sm_61) cannot give prefill/gdn_chunk.cu its dynamic shared memory (> 48 KB per block: "gdn_chunk kkt: invalid argument"): below compute capability 7 every token goes through the
     // window kernels, as on HIP.  STRATA_Q4_NO_CHUNK=1 forces that path on any card (A/B)
-    static const bool no_chunk = [] {
-        if (env_set("STRATA_Q4_NO_CHUNK")) return true;
+    static const bool cc_lt_7 = [] {
         int dev = 0, major = 0;
         if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) return major < 7;
         return false;
     }();
+    const bool no_chunk = cc_lt_7 || env_set("STRATA_Q4_NO_CHUNK");
     const int T64 = no_chunk ? 0 : (N & ~63);
 #endif
     if (T64 > 0) {
         // STRATA_Q4_PF_GDN_TC (0.2.27): the scan on the tensor cores (q4_gdn_tc.cu, sm_80+, f16x3 products); 0 = the FP32 chunk scan below
 #if defined(STRATA_USE_HIP)
         // HIP (gfx11 / gfx12): the WMMA chunk scan with the norm fused (q4_gdn_wmma.cu), default ON (gdn_wmma_scan itself declines on other targets); STRATA_Q4_PF_GDN_TC=0 is the kill switch
-        static const bool tc_scan = env_int("STRATA_Q4_PF_GDN_TC", 1) != 0;
         if (tc_scan && gdn_wmma_scan(st.S, sc.h, sc.gate, sc.beta, z, w.norm, kEps, sc.oc, T64, y, stream)) {
             if (!launch_ok(err, "gdn_run(wmma chunk)")) return false;
         } else {
@@ -319,7 +316,7 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
             if (!launch_ok(err, "gdn_run(chunk)")) return false;
         }
 #else
-        static const bool tc_scan = env_int("STRATA_Q4_PF_GDN_TC", 1) != 0;   // default ON (gdn_tc_scan itself declines below sm_80); STRATA_Q4_PF_GDN_TC=0 is the kill switch
+        const bool tc_scan = env_int("STRATA_Q4_PF_GDN_TC", 1) != 0;   // default ON (gdn_tc_scan itself declines below sm_80); STRATA_Q4_PF_GDN_TC=0 is the kill switch
         if (!(tc_scan && gdn_tc_scan(st.S, sc.h, sc.gate, sc.beta, sc.oc, T64, stream)))
             strata::prefill::gdn_chunk_recurrence(st.S, sc.h, sc.gate, sc.beta, sc.oc, T64, stream);
         out_norm_kernel<<<T64 * s.hv, S, 0, stream>>>(sc.oc, z, w.norm, y, kEps);
@@ -329,7 +326,7 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
     // Single-pass tail recurrence: gdn_step_norm_multi(..., sc.keep, stream, /*t_out_begin=*/0)
     // computes identical y outputs AND commits st.S in 1 pass (eliminates 2x duplicate 60 MB GDN state read).
     // Kill-switch: STRATA_Q4_GDN_LEGACY_DOUBLE_TAIL=1 restores the legacy 2-pass call for A/B debugging.
-    static const bool legacy_double_tail = env_int("STRATA_Q4_GDN_LEGACY_DOUBLE_TAIL", 0) != 0;
+    const bool legacy_double_tail = (T64 < N) && (env_int("STRATA_Q4_GDN_LEGACY_DOUBLE_TAIL", 0) != 0);
     for (int t0 = T64; t0 < N; t0 += kGdnVerifyMax) {
         const int n = std::min(kGdnVerifyMax, N - t0);
         set_keep(sc, n, stream);
@@ -355,8 +352,7 @@ bool gdn_verify(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnS
         cudaMemcpyAsync(vb.qkv, qkv, (size_t) N * C * sizeof(float), cudaMemcpyDeviceToDevice, stream);
     }
     // State-only commit (t_out_begin=n) never reads vb.z; skip 30x per-step D2D copy unless legacy output commit is forced.
-    static const bool commit_state_only = env_int("STRATA_Q4_GDN_COMMIT_STATE_ONLY", 1) != 0;
-    if (!commit_state_only && z != vb.z) {
+    if (!gdn_commit_state_only() && z != vb.z) {
         cudaMemcpyAsync(vb.z, z, (size_t) N * s.val_dim() * sizeof(float), cudaMemcpyDeviceToDevice, stream);
     }
     K::gdn_conv_l2_multi(st.hist, qkv, w.conv, vb.h, C, qk_heads, kEps, N, stream);     // history NOT written
@@ -374,9 +370,8 @@ bool gdn_commit_dev(const GdnShape& s, const GdnWeights& w, const GdnState& st, 
     namespace K = strata::kernels;
     const int C = s.conv_dim();
     K::gdn_conv_commit(st.hist, vb.qkv, C, keep_dev, stream);
-    static const bool commit_state_only = env_int("STRATA_Q4_GDN_COMMIT_STATE_ONLY", 1) != 0;
     K::gdn_step_norm_multi(st.S, vb.h, C, vb.gate, vb.beta, vb.z, w.norm, kEps, sc.oc, s.hk, s.hv, n, keep_dev, stream,
-                           commit_state_only ? n : 0);
+                           gdn_commit_state_only() ? n : 0);
     return launch_ok(err, "gdn_commit_dev");
 }
 
@@ -388,9 +383,8 @@ bool gdn_commit(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnS
     const int C = s.conv_dim();
     if (write_keep) set_keep(sc, n_keep, stream);
     K::gdn_conv_commit(st.hist, vb.qkv, C, sc.keep, stream);
-    static const bool commit_state_only = env_int("STRATA_Q4_GDN_COMMIT_STATE_ONLY", 1) != 0;
     K::gdn_step_norm_multi(st.S, vb.h, C, vb.gate, vb.beta, vb.z, w.norm, kEps, sc.oc, s.hk, s.hv, vb.n, sc.keep, stream,
-                           commit_state_only ? vb.n : 0);
+                           gdn_commit_state_only() ? vb.n : 0);
     vb.n = 0;
     return launch_ok(err, "gdn_commit");
 }

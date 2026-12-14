@@ -385,6 +385,7 @@ std::string session_free_space_dir(const std::string& path, bool windows_rules) 
 
 std::vector<SessionModelFile> session_model_inputs(const SessionInputs& in) {
     std::vector<SessionModelFile> f;
+    f.reserve(in.native_shards.size() + in.native_dense.size() + in.native_head.size() + in.experts.size() + 3);
     for (size_t i = 0; i < in.native_shards.size(); ++i) f.push_back({"native shard " + std::to_string(i), in.native_shards[i]});
     for (size_t i = 0; i < in.native_dense.size(); ++i) f.push_back({"native dense " + std::to_string(i), in.native_dense[i]});
     for (size_t i = 0; i < in.native_head.size(); ++i) f.push_back({"native head " + std::to_string(i), in.native_head[i]});
@@ -415,12 +416,12 @@ std::vector<SessionModelFile> session_mtp_pack_files(const std::string& mtp, con
     // a directory.  The CUDA/HIP loader (mtp.cpp) reads dense.txt + dense.bin + experts.bin from it; when those are
     // absent it is an rt directory (tools/mtp_rt.py, draft_vocab.bin only) and the Metal engine (window.cpp) opens the
     // GGUF beside it instead - STRATA_METAL_MTP_GGUF, else <parent>/mtp-q2_0.gguf.  Hash what is opened, nothing else.
-    const bool pack_dir = std::filesystem::is_regular_file(mtp + "/dense.bin", ec) ||
-                          std::filesystem::is_regular_file(mtp + "/experts.bin", ec);
-    if (pack_dir) {
+    const bool has_dense = std::filesystem::is_regular_file(mtp + "/dense.bin", ec);
+    const bool has_experts = std::filesystem::is_regular_file(mtp + "/experts.bin", ec);
+    if (has_dense || has_experts) {
         f.push_back({"mtp dense.txt", mtp + "/dense.txt"});
-        if (std::filesystem::is_regular_file(mtp + "/dense.bin", ec)) f.push_back({"mtp dense.bin", mtp + "/dense.bin"});
-        if (std::filesystem::is_regular_file(mtp + "/experts.bin", ec)) f.push_back({"mtp experts.bin", mtp + "/experts.bin"});
+        if (has_dense) f.push_back({"mtp dense.bin", mtp + "/dense.bin"});
+        if (has_experts) f.push_back({"mtp experts.bin", mtp + "/experts.bin"});
         // the pack folder's own subset, when it has one
         if (draft_vocab.empty() && std::filesystem::is_regular_file(mtp + "/draft_vocab.bin", ec))
             f.push_back({"mtp draft_vocab.bin", mtp + "/draft_vocab.bin"});
@@ -643,12 +644,16 @@ const ConversationCheckpoint* session_deepest_checkpoint(const std::vector<Conve
     // A pinned shared prefix (pin=N) is the resume point the next queries want, so with one in the chain the file
     // keeps the deepest PINNED checkpoint, not a deeper periodic one a long private suffix made past it.  No pin:
     // the deepest, as before.
-    const ConversationCheckpoint* deepest = nullptr;
-    bool any_pinned = false;
-    for (const auto& c : chain) any_pinned = any_pinned || c.pinned;
-    for (const auto& c : chain)
-        if ((!any_pinned || c.pinned) && (!deepest || c.ids.size() > deepest->ids.size())) deepest = &c;
-    return deepest;
+    const ConversationCheckpoint* deepest_pinned = nullptr;
+    const ConversationCheckpoint* deepest_any = nullptr;
+    for (const auto& c : chain) {
+        if (c.pinned) {
+            if (!deepest_pinned || c.ids.size() > deepest_pinned->ids.size()) deepest_pinned = &c;
+        } else if (!deepest_pinned) {
+            if (!deepest_any || c.ids.size() > deepest_any->ids.size()) deepest_any = &c;
+        }
+    }
+    return deepest_pinned ? deepest_pinned : deepest_any;
 }
 
 uint64_t session_save_peak_bytes(const ConversationCheckpoint* deepest, const SessionSaveLive& live) {

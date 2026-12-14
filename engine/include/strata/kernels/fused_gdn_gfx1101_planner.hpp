@@ -15,6 +15,7 @@
 
 #include "strata/common/rdna3_wave32_primitives.hpp"
 #include "strata/common/rx7800xt_env_guard.hpp"
+#include "strata/core/sota_common_primitives.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -102,12 +103,22 @@ struct GdnSchedulePlan {
 //   - S tile [tile_k x (tile_v + 1)] FP32 (with +1 stride padding to avoid 32-bank conflicts)
 //   - q, k, v, old_v, delta vectors [d_k / d_v] FP32
 //   - Wave32 partial reduction scratch [wave_size * 4] FP32
+namespace detail {
+inline uint32_t clamp_u64_to_u32(uint64_t v) noexcept {
+    constexpr uint64_t kMax = static_cast<uint64_t>(std::numeric_limits<uint32_t>::max());
+    return static_cast<uint32_t>(v > kMax ? kMax : v);
+}
+}  // namespace detail
+
 inline uint32_t compute_decode_lds_bytes(const GdnKernelConfig& cfg) noexcept {
-    const uint32_t padded_v = cfg.decode_tile_v + 1U; // +1 float bank-conflict padding
-    const uint32_t s_tile_bytes = cfg.decode_tile_k * padded_v * 4U;
-    const uint32_t vec_bytes = (2U * cfg.d_k + 3U * cfg.d_v) * 4U;
-    const uint32_t reduce_bytes = cfg.wave_size * 4U * 4U;
-    return s_tile_bytes + vec_bytes + reduce_bytes;
+    using strata::core::sota_common::saturating_add_u64;
+    using strata::core::sota_common::saturating_mul_u64;
+    const uint64_t padded_v = static_cast<uint64_t>(cfg.decode_tile_v) + 1ULL; // +1 float bank-conflict padding
+    const uint64_t s_tile_bytes = saturating_mul_u64(saturating_mul_u64(cfg.decode_tile_k, padded_v), 4ULL);
+    const uint64_t vec_elems = saturating_add_u64(saturating_mul_u64(2ULL, cfg.d_k), saturating_mul_u64(3ULL, cfg.d_v));
+    const uint64_t vec_bytes = saturating_mul_u64(vec_elems, 4ULL);
+    const uint64_t reduce_bytes = saturating_mul_u64(cfg.wave_size, 16ULL);
+    return detail::clamp_u64_to_u32(saturating_add_u64(saturating_add_u64(s_tile_bytes, vec_bytes), reduce_bytes));
 }
 
 // Computes LDS bytes for WY-form chunked prefill kernel on gfx1101 (Wave32).
@@ -116,15 +127,19 @@ inline uint32_t compute_decode_lds_bytes(const GdnKernelConfig& cfg) noexcept {
 //   - K_chunk [C x tile_d] FP32 + V_chunk [C x tile_d] FP32
 //   - Cumulative log-decay G [C] + beta [C] + Wave32 scratch
 inline uint32_t compute_prefill_wy_lds_bytes(const GdnKernelConfig& cfg) noexcept {
-    const uint32_t c = cfg.prefill_chunk_size;
-    const uint32_t a_mat_bytes = c * (c + 1U) * 4U;
-    const uint32_t kv_chunk_bytes = 2U * c * cfg.prefill_tile_d * 4U;
-    const uint32_t aux_bytes = (2U * c + cfg.wave_size * 4U) * 4U;
-    return a_mat_bytes + kv_chunk_bytes + aux_bytes;
+    using strata::core::sota_common::saturating_add_u64;
+    using strata::core::sota_common::saturating_mul_u64;
+    const uint64_t c = cfg.prefill_chunk_size;
+    const uint64_t a_mat_bytes = saturating_mul_u64(saturating_mul_u64(c, c + 1ULL), 4ULL);
+    const uint64_t kv_chunk_bytes = saturating_mul_u64(saturating_mul_u64(c, cfg.prefill_tile_d), 8ULL);
+    const uint64_t aux_elems = saturating_add_u64(saturating_mul_u64(2ULL, c), saturating_mul_u64(cfg.wave_size, 4ULL));
+    const uint64_t aux_bytes = saturating_mul_u64(aux_elems, 4ULL);
+    return detail::clamp_u64_to_u32(saturating_add_u64(saturating_add_u64(a_mat_bytes, kv_chunk_bytes), aux_bytes));
 }
 
 inline GdnSchedulePlan plan_fused_gdn_gfx1101(const GdnKernelConfig& cfg,
                                               const char* env_value_override = nullptr) {
+    using strata::core::sota_common::saturating_mul_u64;
     GdnSchedulePlan plan{};
     plan.wave_size = cfg.wave_size;
     plan.uses_hip_graphs = false; // Explicitly avoids unstable Windows HIP Graphs
@@ -133,7 +148,7 @@ inline GdnSchedulePlan plan_fused_gdn_gfx1101(const GdnKernelConfig& cfg,
     plan.prefill_wy_lds_bytes = compute_prefill_wy_lds_bytes(cfg);
     plan.lds_fit_decode = (plan.decode_lds_bytes <= kGfx1101MaxLdsBytesPerCu);
     plan.lds_fit_prefill = (plan.prefill_wy_lds_bytes <= kGfx1101MaxLdsBytesPerCu);
-    plan.launches_per_tok_before = cfg.num_gdn_layers * cfg.unfused_ops_per_layer;
+    plan.launches_per_tok_before = detail::clamp_u64_to_u32(saturating_mul_u64(cfg.num_gdn_layers, cfg.unfused_ops_per_layer));
     plan.launches_per_tok_after = plan.launches_per_tok_before;
     plan.delta_kld = 0.0;
 
@@ -154,12 +169,16 @@ inline GdnSchedulePlan plan_fused_gdn_gfx1101(const GdnKernelConfig& cfg,
     plan.decode_workgroups_per_cu =
         (plan.decode_lds_bytes > 0U) ? (kGfx1101MaxLdsBytesPerCu / plan.decode_lds_bytes) : 0U;
 
-    plan.launches_per_tok_after = cfg.num_gdn_layers * kFusedLaunchesPerGdnLayer;
-    plan.launches_eliminated = plan.launches_per_tok_before - plan.launches_per_tok_after;
+    plan.launches_per_tok_after = detail::clamp_u64_to_u32(saturating_mul_u64(cfg.num_gdn_layers, kFusedLaunchesPerGdnLayer));
+    plan.launches_eliminated = (plan.launches_per_tok_before > plan.launches_per_tok_after)
+        ? (plan.launches_per_tok_before - plan.launches_per_tok_after)
+        : 0U;
 
     // Windows 11 ROCm launch overhead savings (no HIP Graphs required)
+    const double launch_us = (std::isfinite(cfg.win_rocm_launch_us) && cfg.win_rocm_launch_us > 0.0)
+        ? cfg.win_rocm_launch_us : 0.0;
     plan.launch_overhead_saved_ms =
-        (static_cast<double>(plan.launches_eliminated) * cfg.win_rocm_launch_us) / 1000.0;
+        (static_cast<double>(plan.launches_eliminated) * launch_us) / 1000.0;
 
     // Eliminated intermediate global VRAM round-trips for S_g (read + write) and S' (extra read)
     // across 30 layers x num_heads x d_k x d_v (FP16/BF16 = 2 bytes, 2 extra round-trips = 4 passes)
@@ -176,9 +195,10 @@ inline GdnSchedulePlan plan_fused_gdn_gfx1101(const GdnKernelConfig& cfg,
     plan.bandwidth_time_saved_ms = saved_bytes / eff_bw_bytes_per_ms;
 
     plan.total_decode_ms_saved = plan.launch_overhead_saved_ms + plan.bandwidth_time_saved_ms;
-    const double fused_decode_ms =
-        std::max(1.0, cfg.baseline_decode_ms_per_tok - plan.total_decode_ms_saved);
-    plan.decode_speedup = cfg.baseline_decode_ms_per_tok / fused_decode_ms;
+    const double base_ms = (std::isfinite(cfg.baseline_decode_ms_per_tok) && cfg.baseline_decode_ms_per_tok > 0.0)
+        ? cfg.baseline_decode_ms_per_tok : 1.0;
+    const double fused_decode_ms = std::max(1.0, base_ms - plan.total_decode_ms_saved);
+    plan.decode_speedup = std::max(1.0, base_ms / fused_decode_ms);
 
     // WY-form chunked prefill turns C sequential recurrent steps into GEMM-friendly chunk ops
     // with LDS-resident intra-chunk triangular solve, typically 2.1x-2.6x faster on gfx1101.
@@ -213,11 +233,15 @@ inline void gdn_step_unfused_reference(const std::vector<float>& S_in,
                                        std::vector<float>& S_out,
                                        std::vector<float>& out) {
     const std::size_t state_size = static_cast<std::size_t>(d_k) * d_v;
+    S_out.assign(state_size, 0.0f);
+    out.assign(d_v, 0.0f);
+    if (d_k == 0U || d_v == 0U || S_in.size() < state_size ||
+        q.size() < d_k || k.size() < d_k || v.size() < d_v) {
+        return;
+    }
     std::vector<float> S_g(state_size, 0.0f);
     std::vector<float> old_v(d_v, 0.0f);
     std::vector<float> delta(d_v, 0.0f);
-    S_out.assign(state_size, 0.0f);
-    out.assign(d_v, 0.0f);
 
     // Op 1: S_g = g * S
     for (std::size_t idx = 0; idx < state_size; ++idx) {
@@ -278,33 +302,36 @@ inline void gdn_step_fused_lds_tiled(const std::vector<float>& S_in,
     const std::size_t state_size = static_cast<std::size_t>(d_k) * d_v;
     S_out.assign(state_size, 0.0f);
     out.assign(d_v, 0.0f);
+    if (d_k == 0U || d_v == 0U || tile_k == 0U || tile_v == 0U ||
+        S_in.size() < state_size || q.size() < d_k || k.size() < d_k || v.size() < d_v) {
+        return;
+    }
+
+    const uint32_t max_v_len = std::min(tile_v, d_v);
+    std::vector<float> lds_old_v(max_v_len, 0.0f);
+    std::vector<float> lds_out(max_v_len, 0.0f);
+    std::vector<float> reg_delta(max_v_len, 0.0f);
 
     // Process V-tiles independently (each Wave32 workgroup owns a tile_v slice)
     for (uint32_t v0 = 0; v0 < d_v; v0 += tile_v) {
         const uint32_t v_len = std::min(tile_v, d_v - v0);
+        std::fill_n(lds_old_v.data(), v_len, 0.0f);
+        std::fill_n(lds_out.data(), v_len, 0.0f);
 
-        // LDS-resident buffers for this workgroup
-        std::vector<float> lds_old_v(v_len, 0.0f);
-        std::vector<float> lds_out(v_len, 0.0f);
-        std::vector<float> lds_tile_s(static_cast<std::size_t>(tile_k) * v_len, 0.0f);
-
-        // Phase A: Stream k-tiles into LDS to compute g*S and partial k^T * (g*S)
+        // Phase A: Stream k-tiles to compute g*S and partial k^T * (g*S)
         for (uint32_t k0 = 0; k0 < d_k; k0 += tile_k) {
             const uint32_t k_len = std::min(tile_k, d_k - k0);
             for (uint32_t ti = 0; ti < k_len; ++ti) {
                 const uint32_t i = k0 + ti;
                 const float ki = k[i];
+                const float* s_row = S_in.data() + static_cast<std::size_t>(i) * d_v + v0;
                 for (uint32_t tj = 0; tj < v_len; ++tj) {
-                    const uint32_t j = v0 + tj;
-                    const float sg = g * S_in[static_cast<std::size_t>(i) * d_v + j];
-                    lds_tile_s[static_cast<std::size_t>(ti) * v_len + tj] = sg;
-                    lds_old_v[tj] += ki * sg;
+                    lds_old_v[tj] += ki * (g * s_row[tj]);
                 }
             }
         }
 
         // Phase B: Register-level error correction delta = beta * (v - old_v)
-        std::vector<float> reg_delta(v_len, 0.0f);
         for (uint32_t tj = 0; tj < v_len; ++tj) {
             reg_delta[tj] = beta * (v[v0 + tj] - lds_old_v[tj]);
         }
@@ -316,11 +343,10 @@ inline void gdn_step_fused_lds_tiled(const std::vector<float>& S_in,
                 const uint32_t i = k0 + ti;
                 const float ki = k[i];
                 const float qi = q[i];
+                const std::size_t row_off = static_cast<std::size_t>(i) * d_v + v0;
                 for (uint32_t tj = 0; tj < v_len; ++tj) {
-                    const uint32_t j = v0 + tj;
-                    const std::size_t idx = static_cast<std::size_t>(i) * d_v + j;
-                    const float s_new = g * S_in[idx] + ki * reg_delta[tj];
-                    S_out[idx] = s_new;
+                    const float s_new = g * S_in[row_off + tj] + ki * reg_delta[tj];
+                    S_out[row_off + tj] = s_new;
                     lds_out[tj] += qi * s_new;
                 }
             }
@@ -354,7 +380,10 @@ inline void gdn_prefill_wy_chunk_reference(const std::vector<float>& S_init,
     const std::size_t C = Q_chunk.size();
     O_chunk.assign(C, std::vector<float>(d_v, 0.0f));
     S_end = S_init;
-    if (C == 0) {
+    if (C == 0 || d_k == 0U || d_v == 0U ||
+        K_chunk.size() < C || V_chunk.size() < C ||
+        g_chunk.size() < C || beta_chunk.size() < C ||
+        S_init.size() < static_cast<std::size_t>(d_k) * d_v) {
         return;
     }
 
@@ -365,11 +394,11 @@ inline void gdn_prefill_wy_chunk_reference(const std::vector<float>& S_init,
         G[t] = G[t - 1] * static_cast<double>(g_chunk[t]);
     }
 
-    // Compute U[t] (the effective delta vector at step t) via unit-lower-triangular WY solve
-    std::vector<std::vector<double>> U(C, std::vector<double>(d_v, 0.0));
+    // Contiguous U[t * d_v + j] avoids C separate heap allocations
+    std::vector<double> U(C * static_cast<std::size_t>(d_v), 0.0);
+    std::vector<double> old_v_t(d_v, 0.0);
     for (std::size_t t = 0; t < C; ++t) {
         // Inter-chunk read: k[t]^T * (G[t] * S_init)
-        std::vector<double> old_v_t(d_v, 0.0);
         for (uint32_t j = 0; j < d_v; ++j) {
             double acc = 0.0;
             for (uint32_t i = 0; i < d_k; ++i) {
@@ -387,19 +416,30 @@ inline void gdn_prefill_wy_chunk_reference(const std::vector<float>& S_init,
             }
             const double decay_tr = (std::fabs(G[r]) >= 1e-300) ? (G[t] / G[r]) : 0.0;
             const double weight = decay_tr * kk;
+            const double* u_r = U.data() + r * static_cast<std::size_t>(d_v);
             for (uint32_t j = 0; j < d_v; ++j) {
-                old_v_t[j] += weight * U[r][j];
+                old_v_t[j] += weight * u_r[j];
             }
         }
 
         const double bt = static_cast<double>(beta_chunk[t]);
+        double* u_t = U.data() + t * static_cast<std::size_t>(d_v);
         for (uint32_t j = 0; j < d_v; ++j) {
-            U[t][j] = bt * (static_cast<double>(V_chunk[t][j]) - old_v_t[j]);
+            u_t[j] = bt * (static_cast<double>(V_chunk[t][j]) - old_v_t[j]);
         }
     }
 
-    // Compute chunk outputs O[t] = inter + intra
+    // Compute chunk outputs O[t] = inter + intra (hoist qk dot products out of the d_v loop)
+    std::vector<double> qk_weights(C, 0.0);
     for (std::size_t t = 0; t < C; ++t) {
+        for (std::size_t r = 0; r <= t; ++r) {
+            double qk = 0.0;
+            for (uint32_t i = 0; i < d_k; ++i) {
+                qk += static_cast<double>(Q_chunk[t][i]) * static_cast<double>(K_chunk[r][i]);
+            }
+            const double decay_tr = (std::fabs(G[r]) >= 1e-300) ? (G[t] / G[r]) : 0.0;
+            qk_weights[r] = decay_tr * qk;
+        }
         for (uint32_t j = 0; j < d_v; ++j) {
             double inter = 0.0;
             for (uint32_t i = 0; i < d_k; ++i) {
@@ -407,14 +447,8 @@ inline void gdn_prefill_wy_chunk_reference(const std::vector<float>& S_init,
                          static_cast<double>(S_init[static_cast<std::size_t>(i) * d_v + j]);
             }
             double total = G[t] * inter;
-
             for (std::size_t r = 0; r <= t; ++r) {
-                double qk = 0.0;
-                for (uint32_t i = 0; i < d_k; ++i) {
-                    qk += static_cast<double>(Q_chunk[t][i]) * static_cast<double>(K_chunk[r][i]);
-                }
-                const double decay_tr = (std::fabs(G[r]) >= 1e-300) ? (G[t] / G[r]) : 0.0;
-                total += (decay_tr * qk) * U[r][j];
+                total += qk_weights[r] * U[r * static_cast<std::size_t>(d_v) + j];
             }
             O_chunk[t][j] = static_cast<float>(total);
         }
@@ -423,13 +457,17 @@ inline void gdn_prefill_wy_chunk_reference(const std::vector<float>& S_init,
     // Final cross-chunk state update:
     // S_end = G[C-1] * S_init + sum_{t=0..C-1} (G[C-1] / G[t]) * k[t] * U[t]^T
     const double G_last = G[C - 1];
+    std::vector<double> decay_ends(C, 0.0);
+    for (std::size_t t = 0; t < C; ++t) {
+        decay_ends[t] = (std::fabs(G[t]) >= 1e-300) ? (G_last / G[t]) : 0.0;
+    }
     for (uint32_t i = 0; i < d_k; ++i) {
         for (uint32_t j = 0; j < d_v; ++j) {
             const std::size_t idx = static_cast<std::size_t>(i) * d_v + j;
             double val = G_last * static_cast<double>(S_init[idx]);
             for (std::size_t t = 0; t < C; ++t) {
-                const double decay_end = (std::fabs(G[t]) >= 1e-300) ? (G_last / G[t]) : 0.0;
-                val += decay_end * static_cast<double>(K_chunk[t][i]) * U[t][j];
+                val += decay_ends[t] * static_cast<double>(K_chunk[t][i]) *
+                       U[t * static_cast<std::size_t>(d_v) + j];
             }
             S_end[idx] = static_cast<float>(val);
         }
@@ -449,17 +487,25 @@ inline GdnNumericalAudit audit_vec_diff(const std::vector<float>& a_state,
                                         const std::vector<float>& b_out,
                                         double tol = 1e-6) noexcept {
     GdnNumericalAudit res{};
+    if (a_state.size() != b_state.size() || a_out.size() != b_out.size() || !std::isfinite(tol)) {
+        res.max_state_abs_err = std::numeric_limits<double>::infinity();
+        res.max_out_abs_err = std::numeric_limits<double>::infinity();
+        res.passed = false;
+        res.delta_kld = 1.0;
+        return res;
+    }
+    bool all_finite = true;
     for (std::size_t i = 0; i < a_state.size(); ++i) {
-        res.max_state_abs_err =
-            std::max(res.max_state_abs_err,
-                     static_cast<double>(std::fabs(a_state[i] - b_state[i])));
+        const double d = std::fabs(static_cast<double>(a_state[i]) - static_cast<double>(b_state[i]));
+        if (!std::isfinite(d)) { all_finite = false; res.max_state_abs_err = std::numeric_limits<double>::infinity(); break; }
+        if (d > res.max_state_abs_err) res.max_state_abs_err = d;
     }
     for (std::size_t i = 0; i < a_out.size(); ++i) {
-        res.max_out_abs_err =
-            std::max(res.max_out_abs_err,
-                     static_cast<double>(std::fabs(a_out[i] - b_out[i])));
+        const double d = std::fabs(static_cast<double>(a_out[i]) - static_cast<double>(b_out[i]));
+        if (!std::isfinite(d)) { all_finite = false; res.max_out_abs_err = std::numeric_limits<double>::infinity(); break; }
+        if (d > res.max_out_abs_err) res.max_out_abs_err = d;
     }
-    res.passed = (res.max_state_abs_err < tol) && (res.max_out_abs_err < tol);
+    res.passed = all_finite && (res.max_state_abs_err < tol) && (res.max_out_abs_err < tol);
     res.delta_kld = res.passed ? 0.0 : 1.0;
     return res;
 }
@@ -492,13 +538,7 @@ inline bool is_hip_graph_policy_compliant(const char* hip_graph_env_override = n
 
 // Host-side mirror of device NaN/Inf/subnormal reduction guard (Delta-KLD == 0 on normal finite inputs).
 inline float gdn_sanitize_finite_f32(float v) noexcept {
-    if (!std::isfinite(v)) {
-        return 0.0f;
-    }
-    if (v != 0.0f && std::fabs(v) < kGdnHostSubnormalFloor) {
-        return 0.0f;
-    }
-    return v;
+    return strata::core::sota_common::sanitize_finite_f32(v, 0.0f);
 }
 
 struct GdnWave32DispatchPlan {
@@ -563,10 +603,11 @@ inline GdnWave32DispatchPlan build_gdn_wave32_dispatch_plan(
     // Decode Wave32 geometry: 4 row groups x decode_tile_v (e.g. 64 x 4 = 256 threads = 8 Wave32s)
     dp.decode_block_x = cfg.decode_tile_v;
     dp.decode_block_y = 4U;
-    const uint32_t decode_threads = dp.decode_block_x * dp.decode_block_y;
-    dp.decode_waves_per_wg = (decode_threads + kGfx1101WaveSize - 1U) / kGfx1101WaveSize;
+    const uint64_t decode_threads = static_cast<uint64_t>(dp.decode_block_x) * dp.decode_block_y;
+    dp.decode_waves_per_wg = detail::clamp_u64_to_u32((decode_threads + kGfx1101WaveSize - 1ULL) / kGfx1101WaveSize);
     dp.decode_grid_x = cfg.num_heads;
-    dp.decode_grid_y = (cfg.d_v + cfg.decode_tile_v - 1U) / cfg.decode_tile_v;
+    dp.decode_grid_y = detail::clamp_u64_to_u32(
+        (static_cast<uint64_t>(cfg.d_v) + cfg.decode_tile_v - 1ULL) / cfg.decode_tile_v);
     dp.decode_max_wgs_per_cu_lds =
         (dp.decode_lds_bytes > 0U) ? (kGfx1101MaxLdsBytesPerCu / dp.decode_lds_bytes) : 0U;
     const uint32_t max_wgs_by_waves =
@@ -575,10 +616,12 @@ inline GdnWave32DispatchPlan build_gdn_wave32_dispatch_plan(
     dp.decode_recommended_min_blocks = std::max<uint32_t>(1U, std::min<uint32_t>(occ_cap, 2U));
 
     // Prefill WY-form chunked Wave32 geometry
-    dp.prefill_block_x = std::max<uint32_t>(kGfx1101WaveSize, cfg.prefill_tile_d * 2U);
+    dp.prefill_block_x = detail::clamp_u64_to_u32(
+        std::max<uint64_t>(kGfx1101WaveSize, static_cast<uint64_t>(cfg.prefill_tile_d) * 2ULL));
     dp.prefill_grid_x = cfg.num_heads;
-    const uint32_t eff_seq = std::max<uint32_t>(1U, seq_len);
-    dp.prefill_grid_y = (eff_seq + cfg.prefill_chunk_size - 1U) / cfg.prefill_chunk_size;
+    const uint64_t eff_seq = std::max<uint64_t>(1ULL, seq_len);
+    dp.prefill_grid_y = detail::clamp_u64_to_u32(
+        (eff_seq + cfg.prefill_chunk_size - 1ULL) / cfg.prefill_chunk_size);
     dp.prefill_max_wgs_per_cu_lds =
         (dp.prefill_lds_bytes > 0U) ? (kGfx1101MaxLdsBytesPerCu / dp.prefill_lds_bytes) : 0U;
 

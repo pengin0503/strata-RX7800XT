@@ -52,10 +52,11 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_kh_kernel(float* __restrict__
     __shared__ __align__(16) float sk[2][TB][S];
     __shared__ __align__(16) float sv[2][TB][VPK][CB];
     __shared__ float sg[2][TB][VPK], sb[2][TB][VPK], rkv[VPK][RG][CB], ro[VPK][RG][CB];
-    const int qh = blockIdx.x / NCB, cb = blockIdx.x % NCB;
+    const int qh = blockIdx.x >> 2, cb = blockIdx.x & (NCB - 1);
     const int c = threadIdx.x, rg = threadIdx.y, tid = rg * CB + c, col = cb * CB + c;
     float s[VPK][RPG];
     const size_t rs = (size_t) HV * S;
+    const float out_scale = rsqrtf((float) S);
 #pragma unroll
     for (int j = 0; j < VPK; ++j) {
         const float* base = state + ((size_t) (rg * RPG) * HV + qh + j * HK) * S + col;
@@ -67,12 +68,12 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_kh_kernel(float* __restrict__
         const int bb = (int) (k & 1);
         const int64_t t0 = k * TB;
         for (int p = tid; p < TB * 2 * QKP; p += NT) {
-            const int i = p / (2 * QKP), w = p % (2 * QKP), isk = w / QKP, jj = (w % QKP) * 4;
+            const int i = p >> 6, w = p & 63, isk = w >> 5, jj = (w & 31) << 2;
             if (t0 + i < T)
                 gdn_cp16(isk ? &sk[bb][i][jj] : &sq[bb][i][jj], h + (t0 + i) * C + (isk ? HK * S : 0) + qh * S + jj);
         }
         for (int p = tid; p < TB * VPK * VP; p += NT) {
-            const int i = p / (VPK * VP), w = p % (VPK * VP), j = w / VP, jj = (w % VP) * 4;
+            const int i = p / (VPK * VP), w = p - i * (VPK * VP), j = w >> 3, jj = (w & 7) << 2;
             if (t0 + i < T)
                 gdn_cp16(&sv[bb][i][j][jj], h + (t0 + i) * C + 2 * HK * S + (qh + j * HK) * S + cb * CB + jj);
         }
@@ -126,7 +127,7 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_kh_kernel(float* __restrict__
             __syncthreads();
             if (rg < VPK)   // row group j writes head j's output
                 oc_out[t * HV * S + (qh + rg * HK) * S + col] =
-                    (ro[rg][0][c] + ro[rg][1][c] + ro[rg][2][c] + ro[rg][3][c]) * rsqrtf((float) S);
+                    (ro[rg][0][c] + ro[rg][1][c] + ro[rg][2][c] + ro[rg][3][c]) * out_scale;
         }
     }
 #pragma unroll
@@ -144,8 +145,8 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_kh_kernel(float* __restrict__
 // 1.28-1.31x / 1.28-1.30x at 39 to 47, 1.53-1.57x / 1.54-1.55x at 32 to 38.  Per call, from the current device (a
 // layer split can mix cards).
 bool gdn_keyhead_ok() {
-    static const bool off = [] { const char* v = std::getenv("STRATA_GDN_KEYHEAD"); return v != nullptr && std::atoi(v) == 0; }();
-    if (off) return false;
+    const char* v = std::getenv("STRATA_GDN_KEYHEAD");
+    if (v != nullptr && std::atoi(v) == 0) return false;
     static std::atomic<int> known[64]{};   // per device: 0 not asked yet, 1 yes, 2 no
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
@@ -209,13 +210,13 @@ __global__ void __launch_bounds__(256) gdn_chunk_prep_kernel(const float* __rest
         float4 kv[NP], qv[NP];
 #pragma unroll
         for (int m = 0; m < NP; ++m) {
-            const int p = tid + 256 * m, t = p / (S / 4), r = (p % (S / 4)) * 4;
+            const int p = tid + 256 * m, t = p >> 5, r = (p & 31) << 2;
             kv[m] = t < n ? *reinterpret_cast<const float4*>(h + (tb + t) * C + HK * S + qh * S + r) : make_float4(0.f, 0.f, 0.f, 0.f);
             qv[m] = t < n ? *reinterpret_cast<const float4*>(h + (tb + t) * C + qh * S + r) : make_float4(0.f, 0.f, 0.f, 0.f);
         }
 #pragma unroll
         for (int m = 0; m < NP; ++m) {
-            const int p = tid + 256 * m, t = p / (S / 4), r = (p % (S / 4)) * 4;
+            const int p = tid + 256 * m, t = p >> 5, r = (p & 31) << 2;
             float* dk = sk + t * (S + 1) + r;
             float* dq = sq + t * (S + 1) + r;
             dk[0] = kv[m].x; dk[1] = kv[m].y; dk[2] = kv[m].z; dk[3] = kv[m].w;
@@ -297,7 +298,7 @@ __global__ void __launch_bounds__(128 * VPK) gdn_chunk_scan_kernel(float* __rest
     constexpr int NT = 128 * VPK, HEAD = S * GDV + 3 * GCH * GDV;   // threads; a head's shared floats
     float* kbuf = gsm;                     // [2][GCH][GKP]  k, double-buffered
     float* sq = kbuf + 2 * GCH * GKP;      // [GCH][GKP]
-    const int qh = blockIdx.x, c0 = blockIdx.y * GDV, j = threadIdx.x / 128, tid = threadIdx.x % 128;
+    const int qh = blockIdx.x, c0 = blockIdx.y * GDV, j = threadIdx.x >> 7, tid = threadIdx.x & 127;
     const int vh = qh + j * HK;
     float* ss = sq + GCH * GKP + j * HEAD; // [S][GDV]  the state slice at the chunk's start
     float* sy = ss + S * GDV;              // [GCH][GDV]  Y
@@ -308,7 +309,7 @@ __global__ void __launch_bounds__(128 * VPK) gdn_chunk_scan_kernel(float* __rest
     const size_t rs = (size_t) HV * S;
     auto stage_kq = [&](int64_t c_t0, int n, float* dst, bool isq) {   // k or q rows of a chunk, cp.async
         for (int p = threadIdx.x; p < GCH * (S / 4); p += NT) {
-            const int t = p / (S / 4), r = (p % (S / 4)) * 4;
+            const int t = p >> 5, r = (p & 31) << 2;
             if (t < n) gdn_cp16(dst + t * GKP + r, h + (c_t0 + t) * C + (isq ? 0 : HK * S) + qh * S + r);
             else *reinterpret_cast<float4*>(dst + t * GKP + r) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
@@ -478,10 +479,11 @@ float* gdn_chunk_scratch() {
 cudaError_t gdn_rec_chunked(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
                             cudaStream_t s) {
     if (T <= 0) return cudaSuccess;
+    int dev = 0;
     {   // sm_80+ (cp.async), the scan's 128 blocks one an SM in one wave, and its 93.7 KB of shared memory (else:
         // another kernel)
-        int dev = 0, major = 0, sms = 0, smem = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess ||
+        int major = 0, sms = 0, smem = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 ||
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
@@ -491,7 +493,8 @@ cudaError_t gdn_rec_chunked(float* state, const float* h, const float* gate, con
         // STRATA_GDN_CHUNKED=2 skips the SM-count test (measurement on a card under 128 SMs: the scan then runs in
         // several waves and is expected to be slower than the default kernel; the architecture and shared-memory
         // tests stay)
-        static const bool any_sms_env = [] { const char* v = std::getenv("STRATA_GDN_CHUNKED"); return v != nullptr && std::atoi(v) >= 2; }();
+        const char* chunked_v = std::getenv("STRATA_GDN_CHUNKED");
+        const bool any_sms_env = chunked_v != nullptr && std::atoi(chunked_v) >= 2;
         const GdnProbe* pr = gdn_probe_get();   // tests only: the same as =2, per call
         const bool any_sms = any_sms_env || (pr != nullptr && pr->any_sms);
         if (strata::cc_major_of(major) < 8 || (!any_sms && sms < HK * (S / GDV)) || (size_t) strata::smem_optin_of(smem) < kChunkScanSmem)
@@ -502,22 +505,20 @@ cudaError_t gdn_rec_chunked(float* state, const float* h, const float* gate, con
     // the scratch segment: a test may ask for a smaller one than GSB (a multiple of GCH); production always GSB
     int64_t gsb = GSB;
     if (const GdnProbe* pr = gdn_probe_get())
-        if (pr->gsb >= GCH && pr->gsb < GSB) gsb = (pr->gsb / GCH) * GCH;
-    const int nb = (int) ((std::min<int64_t>(gsb, T) + GCH - 1) / GCH);
+        if (pr->gsb >= GCH && pr->gsb < GSB) gsb = pr->gsb & ~(int64_t) (GCH - 1);
+    const int nb = (int) ((std::min<int64_t>(gsb, T) + GCH - 1) >> 5);
     const size_t tsz = (size_t) nb * HV * GCH * GCH;
     float *tm = scratch, *pm = tm + tsz, *gm = pm + tsz;
     {   // once a device
         static std::atomic<bool> attrs[64]{};
-        int dev = 0;
-        cudaGetDevice(&dev);
-        if (dev >= 0 && dev < 64 && !attrs[dev].load(std::memory_order_acquire)) {
+        if (!attrs[dev].load(std::memory_order_acquire)) {
             cudaFuncSetAttribute(gdn_chunk_prep_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kChunkPrepSmem);
             cudaFuncSetAttribute(gdn_chunk_scan_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kChunkScanSmem);
             attrs[dev].store(true, std::memory_order_release);
         }
     }
     for (int64_t t0 = 0; t0 < T; t0 += gsb) {
-        const int nch = (int) ((std::min<int64_t>(gsb, T - t0) + GCH - 1) / GCH);
+        const int nch = (int) ((std::min<int64_t>(gsb, T - t0) + GCH - 1) >> 5);
         gdn_chunk_prep_kernel<<<dim3((unsigned) nch, HK), 256, kChunkPrepSmem, s>>>(h, gate, beta, tm, pm, gm, t0, T);
         gdn_chunk_scan_kernel<<<dim3(HK, S / GDV), 128 * VPK, kChunkScanSmem, s>>>(state, h, beta, tm, pm, gm, y, t0, nch, T);
     }
@@ -530,7 +531,8 @@ cudaError_t gdn_rec_chunked(float* state, const float* h, const float* gate, con
 int gdn_tc_tiles() {
     const GdnProbe* pr = gdn_probe_get();
     if (pr != nullptr && pr->tc_tiles > 0) return pr->tc_tiles >= 2 ? 2 : 1;
-    static const int e = [] { const char* v = std::getenv("STRATA_GDN_TC_TILES"); return v ? std::atoi(v) : 0; }();
+    const char* v = std::getenv("STRATA_GDN_TC_TILES");
+    const int e = v ? std::atoi(v) : 0;
     if (e > 0) return e >= 2 ? 2 : 1;
     // automatic: two tiles when all 2 x 48 blocks fit the card in one wave (measured: PRO 5000 / 110 SMs rec 1.47x; A6000 / 84 SMs
     // is 1.25x SLOWER with two tiles, its 96 blocks need a second wave)
@@ -555,9 +557,10 @@ struct GdnTcNorm {
 cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
                        cudaStream_t s, bool split = false, int np = 3, const GdnTcNorm* nm = nullptr, int tiles = 1) {
     if (T <= 0) return cudaSuccess;
+    int dev = 0;
     {
-        int dev = 0, major = 0, sms = 0, smem = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess ||
+        int major = 0, sms = 0, smem = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 ||
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
@@ -575,9 +578,7 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
     {   // once a device
         static std::atomic<bool> attrs[3][64]{};
         const int ai = nm && split ? 2 : (split ? 1 : 0);
-        int dev = 0;
-        cudaGetDevice(&dev);
-        if (dev >= 0 && dev < 64 && !attrs[ai][dev].load(std::memory_order_acquire)) {
+        if (!attrs[ai][dev].load(std::memory_order_acquire)) {
             if (split) cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
             if (ai == 2) {
                 cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
@@ -593,7 +594,7 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
         }
     }
     for (int64_t t0 = 0; t0 < T; t0 += GSB) {
-        const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
+        const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) >> 5);
         gdn_tc_prep_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
         if (tiles == 2 && split && !nm && np == 3) {
             gdn_tc_scan_kernel<false, true, 3, 2><<<HV * 2, GTC_CW * 16, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);

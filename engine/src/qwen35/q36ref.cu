@@ -130,7 +130,7 @@ template <int T> __device__ void deq32(const uint8_t* row, int c, float* out) {
         const int8_t* sc = (const int8_t*) (b + 192) + 8 * n;
         const float d = h2f(ld16(b + 208));
         for (int l = 0; l < 32; ++l) {
-            const int is = l / 16;
+            const int is = l >> 4;
             int q;
             if (r == 0) q = (ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4);
             else if (r == 1) q = (ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4);
@@ -159,42 +159,33 @@ __device__ __forceinline__ void q36ref_lds_barrier() {
 }
 
 // Wave32 DPP reductions for RX 7800 XT (gfx1101), Wave64 HIP & CUDA __shfl_xor_sync fallbacks.
-__device__ __forceinline__ float warp_reduce_sum(float v) {
+template <int O>
+__device__ __forceinline__ float q36ref_shfl_xor_f32(float v) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
-    return v;
+    const int x = __float_as_int(v);
+    if constexpr (O == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
+    else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xF, 0xF, false));
 #elif defined(__HIP_PLATFORM_AMD__)
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
-    return v;
+    return __shfl_xor(v, O, 32);
 #else
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
-    return v;
+    return __shfl_xor_sync(0xFFFFFFFFu, v, O);
 #endif
 }
-
+__device__ __forceinline__ float warp_reduce_sum(float v) {
+    v += q36ref_shfl_xor_f32<16>(v);
+    v += q36ref_shfl_xor_f32<8>(v);
+    v += q36ref_shfl_xor_f32<4>(v);
+    v += q36ref_shfl_xor_f32<2>(v);
+    v += q36ref_shfl_xor_f32<1>(v);
+    return v;
+}
 __device__ __forceinline__ float warp_reduce_max(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false)));
+    v = fmaxf(v, q36ref_shfl_xor_f32<16>(v));
+    v = fmaxf(v, q36ref_shfl_xor_f32<8>(v));
+    v = fmaxf(v, q36ref_shfl_xor_f32<4>(v));
+    v = fmaxf(v, q36ref_shfl_xor_f32<2>(v));
+    v = fmaxf(v, q36ref_shfl_xor_f32<1>(v));
     return v;
-#elif defined(__HIP_PLATFORM_AMD__)
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor(v, off, 32));
-    return v;
-#else
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
-    return v;
-#endif
 }
 
 template <bool SyncAfter = false>
@@ -234,7 +225,7 @@ __global__ void __launch_bounds__(kThreads, 4) k_gemv(const uint8_t* W, size_t r
     const uint8_t* row = W + (size_t) e * expert_bytes + (size_t) o * row_bytes;
     const float* xs = x + (size_t) sel * x_stride;
     float acc = 0.f, v[32];
-    for (int c = threadIdx.x; c < n_in / 32; c += blockDim.x) {
+    for (int c = threadIdx.x; c < (n_in >> 5); c += blockDim.x) {
         deq32<T>(row, c, v);
         const float* xc = xs + 32 * c;
         for (int l = 0; l < 32; ++l) acc += v[l] * xc[l];
@@ -245,7 +236,7 @@ __global__ void __launch_bounds__(kThreads, 4) k_gemv(const uint8_t* W, size_t r
 
 template <int T> __global__ void __launch_bounds__(kThreads, 4) k_row(const uint8_t* W, size_t row_bytes, int row, int n, float* out) {
     const uint8_t* r = W + (size_t) row * row_bytes;
-    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < n / 32; c += gridDim.x * blockDim.x) deq32<T>(r, c, out + 32 * c);
+    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < (n >> 5); c += gridDim.x * blockDim.x) deq32<T>(r, c, out + (c << 5));
 }
 
 /// y = x / sqrt(mean(x^2) + eps) * w, per group of n (grid = groups); w (length n) may be null.
@@ -340,7 +331,7 @@ __global__ void __launch_bounds__(kThreads, 4) k_attn_prep(const float* qg, cons
     for (int i = threadIdx.x; i < D; i += blockDim.x) buf[i] = src[i] * r * (isq ? qw[i] : kw[i]);
     q36ref_lds_barrier();
     float* dst = isq ? q + (size_t) head * D : kc + ((size_t) (head - H) * ctx + pos) * D;
-    const int half = n_rot / 2;
+    const int half = n_rot >> 1;
     for (int i = threadIdx.x; i < D; i += blockDim.x) {
         float v = buf[i];
         if (i < n_rot) {
@@ -438,13 +429,13 @@ void gemv_t(const Tensor& w, size_t expert_bytes, const int* ids, int n_sel, con
 /// its numbers follow llama.cpp's instead of drifting from them by the activation rounding; --act f32 reads them as
 /// they are.  `x` (n_sel vectors of n, `stride` apart) -> `out` (packed, n apart).
 __global__ void __launch_bounds__(kThreads, 4) k_act_q8(const float* x, size_t stride, int n, float* out) {
-    const int sel = blockIdx.y, blk = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, l = threadIdx.x % 32;
-    if (blk * 32 >= n) return;
-    const float v = x[(size_t) sel * stride + blk * 32 + l];
+    const int sel = blockIdx.y, blk = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), l = threadIdx.x & 31;
+    if ((blk << 5) >= n) return;
+    const float v = x[(size_t) sel * stride + (blk << 5) + l];
     const float amax = warp_reduce_max(fabsf(v));
     const float d = amax / 127.0f;
     const float q = amax == 0.0f ? 0.0f : roundf(v / d);
-    out[(size_t) sel * n + blk * 32 + l] = q * d;
+    out[(size_t) sel * n + (blk << 5) + l] = q * d;
 }
 
 bool g_act_q8 = true;
@@ -484,7 +475,7 @@ void gemv(const Tensor& w, const float* x, float* y, const int* ids = nullptr, i
             std::fprintf(stderr, "q36ref: activation scratch too small\n");
             std::exit(1);
         }
-        k_act_q8<<<dim3((n / 32 + kThreads / 32 - 1) / (kThreads / 32), sel), kThreads, 0, g_st>>>(x, x_stride, n, g_act_buf);
+        k_act_q8<<<dim3(((n >> 5) + kWarps - 1) / kWarps, sel), kThreads, 0, g_st>>>(x, x_stride, n, g_act_buf);
         x = g_act_buf;
         x_stride = x_stride ? (size_t) n : 0;
     }
@@ -575,6 +566,10 @@ bool load(const std::string& path, Model& m, std::string& err) {
                     for (size_t i = 0; i < h.size(); ++i) h[i] = h2f_host((uint16_t) (src[2 * i] | (src[2 * i + 1] << 8)));
                 else {
                     err = ti.name + ": a 1-D tensor of type " + ti.type_name();
+                    for (auto& kv : m.f32) cudaFree(kv.second);
+                    for (auto& kv : m.t) cudaFree(const_cast<uint8_t*>(kv.second.d));
+                    m.f32.clear();
+                    m.t.clear();
                     return false;
                 }
                 float* d = nullptr;
@@ -860,6 +855,11 @@ int main(int argc, char** argv) {
     s.ctx = ctx;
     init_state(m, s);
     const int N = (int) m.g.n_embd, NL = (int) m.g.n_layers, V = (int) m.g.n_vocab;
+    const int total = (int) prompt.size() + n_gen - 1;
+    if (total > ctx) {
+        std::fprintf(stderr, "q36ref: %d positions do not fit --ctx %d\n", total, ctx);
+        return 2;
+    }
     FILE* fl = dump_layers.empty() ? nullptr : std::fopen(dump_layers.c_str(), "wb");
     FILE* fg = dump_logits.empty() ? nullptr : std::fopen(dump_logits.c_str(), "wb");
     FILE* ff = dump_full.empty() ? nullptr : std::fopen(dump_full.c_str(), "wb");
@@ -867,11 +867,6 @@ int main(int argc, char** argv) {
     const auto t0 = std::chrono::steady_clock::now();
     int next = -1;
     std::vector<int> gen;
-    const int total = (int) prompt.size() + n_gen - 1;
-    if (total > ctx) {
-        std::fprintf(stderr, "q36ref: %d positions do not fit --ctx %d\n", total, ctx);
-        return 2;
-    }
     for (int i = 0; i < total; ++i) {
         const int tok = i < (int) prompt.size() ? prompt[i] : next;
         forward(m, s, tok, fl ? layers.data() : nullptr);

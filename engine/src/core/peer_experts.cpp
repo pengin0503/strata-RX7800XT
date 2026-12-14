@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 #if defined(__linux__)
@@ -161,6 +162,16 @@ bool ck(cudaError_t e, const char* what, std::string& err) {
     return false;
 }
 
+template <typename T>
+void free_dev(T*& p) {
+    if (p != nullptr) { cudaFree(p); p = nullptr; }
+}
+
+template <typename T>
+void free_host(T*& p) {
+    if (p != nullptr) { cudaFreeHost((void*) p); p = nullptr; }
+}
+
 }  // namespace
 
 PeerExperts::~PeerExperts() { close(); }
@@ -172,28 +183,21 @@ void PeerExperts::close() {
         if (stream_) cudaStreamSynchronize(stream_);
         if (refill_) cudaStreamSynchronize(refill_);
         cache_.close();
-        if (d_x_) cudaFree(d_x_);
-        if (d_out_) cudaFree(d_out_);
-        if (d_meta_) cudaFree(d_meta_);
-        if (d_q8_) cudaFree(d_q8_);
-        if (d_scratch_) cudaFree(d_scratch_);
-        if (h_x_) cudaFreeHost(h_x_);
-        if (h_out_) cudaFreeHost(h_out_);
-        if (h_meta_) cudaFreeHost(h_meta_);
-        if (d_gate_vals_) cudaFree(d_gate_vals_);
-        if (h_gate_) cudaFreeHost((void*) h_gate_);
-        if (refill_ev_) cudaEventDestroy(refill_ev_);
-        if (stream_) cudaStreamDestroy(stream_);
-        if (refill_) cudaStreamDestroy(refill_);
+        free_dev(d_x_);
+        free_dev(d_out_);
+        free_dev(d_meta_);
+        free_dev(d_q8_);
+        free_dev(d_scratch_);
+        free_host(h_x_);
+        free_host(h_out_);
+        free_host(h_meta_);
+        free_dev(d_gate_vals_);
+        free_host(h_gate_);
+        if (refill_ev_) { cudaEventDestroy(refill_ev_); refill_ev_ = nullptr; }
+        if (stream_) { cudaStreamDestroy(stream_); stream_ = nullptr; }
+        if (refill_) { cudaStreamDestroy(refill_); refill_ = nullptr; }
     }
-    d_x_ = d_out_ = h_x_ = h_out_ = nullptr;
-    d_meta_ = h_meta_ = d_scratch_ = nullptr;
-    d_q8_ = nullptr;
     d_sx_ = d_sh_ = nullptr;
-    d_gate_vals_ = nullptr;
-    h_gate_ = nullptr;
-    stream_ = refill_ = nullptr;
-    refill_ev_ = nullptr;
     p2p_ = false;
     resident_ = 0;
     launched_rows_ = 0;
@@ -225,7 +229,8 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
               std::to_string(count) + " devices, primary=" + std::to_string(primary_device()) + "; set " + vis_env + ")";
         return false;
     }
-    if (n_layers <= 0 || n_expert <= 0) {
+    if (n_layers <= 0 || n_expert <= 0 ||
+        (uint64_t) n_layers > (uint64_t) (std::numeric_limits<size_t>::max)() / (uint64_t) n_expert) {
         err = "peer experts: invalid layer/expert dimensions";
         return false;
     }
@@ -310,14 +315,18 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     const size_t est_slots = max_slots > 0 ? std::min<size_t>((size_t) max_slots, ranked.size()) : ranked.size();
     pick.reserve(est_slots);
     sizes.reserve(est_slots);
+    std::vector<uint8_t> picked(res_.size(), 0);
     uint64_t used = 0;
     for (const auto& pr : ranked) {
         if (pr.first < 0 || pr.first >= n_layers || pr.second < 0 || pr.second >= n_expert) continue;
-        if (primary.slot_of(pr.first, pr.second) >= 0) continue;
+        const size_t idx = (size_t) pr.first * (size_t) n_expert + (size_t) pr.second;
+        if (picked[idx] || primary.slot_of(pr.first, pr.second) >= 0) continue;
         const uint64_t b = lay.blob_bytes(pr.first);
+        if (lay.native && b > (std::numeric_limits<uint64_t>::max)() - 255ull) break;
         const uint64_t b256 = lay.native ? ((b + 255ull) & ~255ull) : lay.max_blob;
         if (b256 > budget || used > budget - b256) break;
         if (max_slots > 0 && (int64_t) pick.size() >= max_slots) break;
+        picked[idx] = 1;
         used += b256;
         pick.push_back(pr);
         sizes.push_back((int64_t) b);
@@ -379,6 +388,10 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
     }
     const int64_t n = n_tok * k;
     if (n == 0) return true;
+    if (x == nullptr || ids == nullptr || kind == nullptr) {
+        err = "peer experts: null launch inputs";
+        return false;
+    }
     Meta& m = *(Meta*) h_meta_;
     int groups = 0, rows = 0;
     uint8_t visited[CAP];
@@ -398,7 +411,7 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
                 m.dst[rows] = rows;
                 m.tok[rows] = (int32_t) (j / k);
                 m.out_row[rows] = (int32_t) j;
-                row_of_.push_back((int32_t) j);
+                if (!direct) row_of_.push_back((int32_t) j);
                 ++rows;
             }
         }
@@ -536,8 +549,15 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         if (slot < 0 || b == nullptr) continue;
         if (gated && issued_layer >= 0 && issued_layer != s.layer) tick(issued_layer);
         if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(s.layer), cudaMemcpyHostToDevice,
-                                refill_), "refill", err))
+                                refill_), "refill", err)) {
+            (void) cudaStreamSynchronize(refill_);
+            if (gated) {
+                if (h_gate_ != nullptr) *h_gate_ = (int32_t) n_layers_;
+                gate_landed_->store((int32_t) n_layers_, std::memory_order_release);
+            }
+            if (!pending_.empty()) (void) cudaEventRecord(refill_ev_, refill_);
             return false;
+        }
         if (gated) {
             (*gate_has_)[(size_t) s.layer] = 1;
             *gate_last_ = std::max(*gate_last_, s.layer);

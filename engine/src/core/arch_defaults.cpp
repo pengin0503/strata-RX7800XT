@@ -37,21 +37,38 @@ constexpr bool kWinHost = true;
 constexpr bool kWinHost = false;
 #endif
 
-void set_default(const std::pair<std::string, std::string>& kv) {
+bool env_is_zero(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] == '0';
+}
+
+bool env_is_nonempty(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0';
+}
+
+void set_default_cstr(const char* key, const char* val) {
 #if defined(_WIN32)
-    _putenv_s(kv.first.c_str(), kv.second.c_str());
+    _putenv_s(key, val);
 #else
-    setenv(kv.first.c_str(), kv.second.c_str(), 0);
+    setenv(key, val, 0);
 #endif
 }
 
-std::vector<std::string> apply_env_table(const std::vector<std::pair<std::string, std::string>>& table) {
+void set_default(const std::pair<std::string, std::string>& kv) {
+    set_default_cstr(kv.first.c_str(), kv.second.c_str());
+}
+
+template <typename PairVec>
+std::vector<std::string> apply_env_table(const PairVec& table) {
     std::vector<std::string> set;
     set.reserve(table.size());
     for (const auto& kv : table) {
-        if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, =0 included
-        set_default(kv);
-        set.push_back(kv.first);
+        const std::string key(kv.first);
+        if (std::getenv(key.c_str()) != nullptr) continue;   // the user's setting wins, =0 included
+        const std::string val(kv.second);
+        set_default_cstr(key.c_str(), val.c_str());
+        set.push_back(key);
     }
     return set;
 }
@@ -164,8 +181,7 @@ void apply_sota_profile_defaults(std::vector<std::string>& set) {
                                        : SotaHardwareProfile::rx7800xt_single_gpu();
     const SotaRuntimeOrchestrator pre_orch(hw);
     const SotaHardInvariantReport pre_inv = pre_orch.verify_hard_invariants();
-    const char* dt = std::getenv("STRATA_DRIVE_TEMP");
-    const bool drive_temp_set = (dt != nullptr && dt[0] != '\0');
+    const bool drive_temp_set = env_is_nonempty("STRATA_DRIVE_TEMP");
     const char* zssd = std::getenv("STRATA_ZERO_SSD_PASS");
     const bool zero_ssd_disabled = (zssd != nullptr && zssd[0] != '\0' && std::strcmp(zssd, "1") != 0);
     const char* gdn_lin = std::getenv("STRATA_GDN_LINEAR_ONLY");
@@ -181,14 +197,7 @@ void apply_sota_profile_defaults(std::vector<std::string>& set) {
         return;
     }
 
-    const auto raw_pairs = to_env_pairs(spec);
-    std::vector<std::pair<std::string, std::string>> env_table;
-    env_table.reserve(raw_pairs.size());
-    for (const auto& kv : raw_pairs) {
-        env_table.emplace_back(std::string(kv.first), std::string(kv.second));
-    }
-
-    const std::vector<std::string> sota_set = apply_env_table(env_table);
+    const std::vector<std::string> sota_set = apply_env_table(to_env_pairs(spec));
     set.insert(set.end(), sota_set.begin(), sota_set.end());
 
     const SotaRuntimeOrchestrator orch(hw);
@@ -237,8 +246,7 @@ void apply_sota_universal_profile_defaults(std::vector<std::string>& set) {
         return;
     }
 
-    const char* dt = std::getenv("STRATA_DRIVE_TEMP");
-    const bool drive_temp_set = (dt != nullptr && dt[0] != '\0');
+    const bool drive_temp_set = env_is_nonempty("STRATA_DRIVE_TEMP");
     const char* gdn_unsafe = std::getenv("STRATA_GDN_QUANT_UNSAFE");
     const bool gdn_quant_unsafe =
         (gdn_unsafe != nullptr && !detail_universal_profile_bridge::trim_ascii(gdn_unsafe).empty() &&
@@ -269,14 +277,7 @@ void apply_sota_universal_profile_defaults(std::vector<std::string>& set) {
         return;
     }
 
-    const auto raw_pairs = universal_profile_to_env_pairs(res.spec);
-    std::vector<std::pair<std::string, std::string>> env_table;
-    env_table.reserve(raw_pairs.size());
-    for (const auto& kv : raw_pairs) {
-        env_table.emplace_back(std::string(kv.first), std::string(kv.second));
-    }
-
-    const std::vector<std::string> univ_set = apply_env_table(env_table);
+    const std::vector<std::string> univ_set = apply_env_table(universal_profile_to_env_pairs(res.spec));
     set.insert(set.end(), univ_set.begin(), univ_set.end());
 
     std::fprintf(stderr,
@@ -313,8 +314,7 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
         // and does nothing (measured: with and without it identical, 0.0 to +0.1%).
         // STRATA_GDN_CONVL2 is AMD-only on purpose: it is not bitwise on CUDA 13.3 sm_120 (#1522), and this table is never
         // consulted by a CUDA build.
-        const char* off12 = std::getenv("STRATA_GFX12_DEFAULTS");
-        if (off12 != nullptr && off12[0] == '0') return t;
+        if (env_is_zero("STRATA_GFX12_DEFAULTS")) return t;
         t.reserve(defaults026 ? 5 : 12);
         t.emplace_back("STRATA_GDN_HEAD", "1");
         t.emplace_back("STRATA_GDN_PP", "2");
@@ -336,8 +336,7 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
         return t;
     }
     if (!strata::kernels::gfx_arch_is_gfx1151(gcn_arch)) return t;
-    const char* off = std::getenv("STRATA_GFX1151_DEFAULTS");
-    if (off != nullptr && off[0] == '0') return t;
+    if (env_is_zero("STRATA_GFX1151_DEFAULTS")) return t;
     // Exact (bitwise) on Aurora, each with its measured gain in aurora_s23.md:
     const bool win_modern = windows && !defaults026;
     t.reserve(win_modern ? 20 : 19);
@@ -380,8 +379,7 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
 
 bool gfx12_prefill_share_default(const char* gcn_arch, bool defaults026) {
     if (defaults026 || !strata::kernels::gfx_arch_is_gfx12(gcn_arch)) return false;
-    const char* off12 = std::getenv("STRATA_GFX12_DEFAULTS");
-    return !(off12 != nullptr && off12[0] == '0');
+    return !env_is_zero("STRATA_GFX12_DEFAULTS");
 }
 
 bool gfx12_prefill_share_default(const char* gcn_arch) {
@@ -394,8 +392,7 @@ bool igpu_prompt_defaults_arch(const char* gcn_arch) {
 }
 
 bool igpu_prompt_set_enabled(const char* gcn_arch, bool windows) {
-    const char* off = std::getenv("STRATA_IGPU_DEFAULTS");
-    if (off != nullptr && off[0] == '0') return false;
+    if (env_is_zero("STRATA_IGPU_DEFAULTS")) return false;
     const char* e = std::getenv("STRATA_IGPU_PROMPT_SET");
     if (e != nullptr && e[0] == '1') return true;
     if (e != nullptr && e[0] == '0') return false;
@@ -505,8 +502,7 @@ static std::vector<std::pair<std::string, std::string>> parallel_stack_table() {
 std::vector<std::pair<std::string, std::string>> parallel_default_env(const char* gcn_arch, bool windows, int batch_slots) {
     std::vector<std::pair<std::string, std::string>> t;
     if (!windows || batch_slots < 2 || !strata::kernels::gfx_arch_is_gfx1151(gcn_arch)) return t;
-    const char* off = std::getenv("STRATA_GFX1151_DEFAULTS");
-    if (off != nullptr && off[0] == '0') return t;
+    if (env_is_zero("STRATA_GFX1151_DEFAULTS")) return t;
     return parallel_stack_table();
 }
 
@@ -540,8 +536,7 @@ std::vector<std::string> apply_gdn_chunked_default(bool linux_host, bool all_gfx
 std::vector<std::pair<std::string, std::string>> launch_default_env(const char* gcn_arch, bool windows) {
     std::vector<std::pair<std::string, std::string>> t;
     if (!windows || !strata::kernels::gfx_arch_is_gfx1151(gcn_arch)) return t;
-    const char* off = std::getenv("STRATA_GFX1151_DEFAULTS");
-    if (off != nullptr && off[0] == '0') return t;
+    if (env_is_zero("STRATA_GFX1151_DEFAULTS")) return t;
     t = {{"STRATA_VERIFY_ASYNC_LAUNCH", "1"}};
     return t;
 }
@@ -612,15 +607,13 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
         else if (kq)   // the engine says nothing more on a pack without K-quant experts: the variable is never read there
             std::fprintf(stderr, "strata: gfx12 (RDNA4): a model with K-quant experts (Unsloth UD-Q4/Q5/Q6_K_XL) reads its prompt on llama.cpp's MMQ kernels (+10..17%% prompt speed on an R9700, "
                                  "first-token KL against the FP16 path about 0.03; STRATA_MMQ_KQ=0 or STRATA_GFX12_DEFAULTS=0 turns it off)\n");
-        const char* wm = std::getenv("STRATA_SELECT_WMMA");   // the line is only true while the scorer switch is not set to 0
-        if (any && !(wm != nullptr && wm[0] == '0'))
+        if (any && !env_is_zero("STRATA_SELECT_WMMA"))
             std::fprintf(stderr, "strata: gfx12 (RDNA4): the matrix-core QSA block scorer is on once a prompt is past 28,672 tokens (+5.7%% prompt speed at 98K on an R9700, shorter prompts unchanged; "
                                  "the first-token KL against the warp kernel is 0.002 on average above 30K; STRATA_SELECT_WMMA=0 or STRATA_GFX12_DEFAULTS=0 turns it off)\n");
     }
     const bool is_gfx12 = strata::kernels::gfx_arch_is_gfx12(gcn_arch);
     if (is_gfx12 && std::getenv("STRATA_GDN_CHUNKED") == nullptr) {   // the length-gated chunked GDN scan (prefill/kernels.cu: gdn_chunked_auto)
-        const char* off12 = std::getenv("STRATA_GFX12_DEFAULTS");
-        if (!(off12 != nullptr && off12[0] == '0'))
+        if (!env_is_zero("STRATA_GFX12_DEFAULTS"))
             std::fprintf(stderr, "strata: RDNA4 (gfx12): prompt chunks of 30,000+ tokens use the chunked GDN scan (STRATA_GDN_CHUNKED=0 turns it off)\n");
     }
     if (!set.empty()) {

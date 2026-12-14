@@ -59,6 +59,17 @@ bool copy(void* dst, const void* src, size_t bytes, std::string& error, bool que
     return false;
 }
 
+// Ensures any queued copies on the private stream finish before releasing locks or returning on error paths.
+struct PrivateStreamGuard {
+    bool armed = false;
+    ~PrivateStreamGuard() {
+        if (!armed) return;
+        cudaStream_t s = nullptr;
+        if (conversation_detail::private_stream(s) == cudaSuccess) (void) cudaStreamSynchronize(s);
+        (void) cudaGetLastError();
+    }
+};
+
 // The session's carve (#216): `qsa_states` keeps global ordinals and holds the owned ones
 // [qsa_ord0, qsa_ord0 + qsa_alloc); `gdn_state` holds `gdn_alloc` rows. A whole-model session owns every layer.
 size_t owned_qsa(const SessionState& ss) { return (size_t) std::max<int64_t>(ss.qsa_alloc, 0); }
@@ -228,7 +239,8 @@ VramSlot* vram_slot_for(size_t n, int dev) {
         if (x.dev == dev && x.n == n && (best == nullptr || x.used < best->used)) best = &x;
     if ((int) v.s.size() < vram_slots_n()) {
         size_t fr = 0, tot = 0;
-        if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr > n + ((size_t) 3 << 29)) {
+        constexpr size_t kHeadroom = (size_t) 3 << 29;
+        if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr > kHeadroom && fr - kHeadroom > n) {
             VramSlot x;
             if (cudaMalloc(&x.p, n) == cudaSuccess) { x.n = n; x.dev = dev; v.s.push_back(x); return &v.s.back(); }
         }
@@ -276,16 +288,7 @@ int ckpt_gather_small(ConversationCheckpoint& c, const SessionState& ss, const C
         (void) cudaGetLastError();
         if (a.stage == nullptr) return 0;
     }
-    // Ensure any queued D2D copies into a.stage finish before releasing a.mu on an error path.
-    struct GatherStreamGuard {
-        bool armed = false;
-        ~GatherStreamGuard() {
-            if (!armed) return;
-            cudaStream_t s = nullptr;
-            if (conversation_detail::private_stream(s) == cudaSuccess) (void) cudaStreamSynchronize(s);
-            (void) cudaGetLastError();
-        }
-    } gguard;
+    PrivateStreamGuard gguard;
     auto gcopy = [&](void* dst, const void* src, size_t bytes) {
         if (!bytes) return true;
         gguard.armed = true;
@@ -345,7 +348,7 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
     c.gdn.resize(z.gdn); c.ple.resize(ss.ple_hist ? z.ple : 0);
     c.tails.resize(layers * z.tail); c.dead.resize(layers * z.dead); c.block_pos.resize(layers * z.block_pos);
     if (atr) std::fprintf(stderr, "strata parktrace: save vectors %s, resize %.2f ms, %ld faults, gdn %zu MB at %p (%s)\n", ready ? "ready" : "fresh",
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count(),
+        elapsed_ms(r0, std::chrono::steady_clock::now()),
         conversation_trace::thread_minflt() - rf0, c.gdn.size() >> 20, (const void*) c.gdn.data(), conversation_trace::where(c.gdn.data()));
     if (ckpt_async_on() && c.gdn.size() >= ((size_t) 1 << 20)) {
         CkptAsync& a = ckpt_async();
@@ -397,8 +400,7 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
             void* host = a.host;
             const uint8_t* stage = (const uint8_t*) dsrc;
             cudaStream_t st = a.stream;
-            if (atr) std::fprintf(stderr, "strata parktrace: async ckpt d2d %.2f ms\n",
-                std::chrono::duration<double, std::milli>(q1 - q0).count());
+            if (atr) std::fprintf(stderr, "strata parktrace: async ckpt d2d %.2f ms\n", elapsed_ms(q0, q1));
             ckpt_test_point(3);
             // the DMA in 4 MiB pieces, one in flight: a D2H copy queues behind the one before it on the copy engine, and
             // the decode's own small reads would otherwise wait for the whole 100+ MB at the link's ~1.6 GB/s
@@ -449,15 +451,7 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
             if (r != 0) return r > 0;
         }
         // Queue all small D2H copies on the private stream and sync once to avoid 1 + 3 * layers stream stalls.
-        struct QueuedSaveGuard {
-            bool armed = false;
-            ~QueuedSaveGuard() {
-                if (!armed) return;
-                cudaStream_t s = nullptr;
-                if (conversation_detail::private_stream(s) == cudaSuccess) (void) cudaStreamSynchronize(s);
-                (void) cudaGetLastError();
-            }
-        } sguard;
+        PrivateStreamGuard sguard;
         auto scopy = [&](void* dst, const void* src, size_t bytes) {
             if (!bytes) return true;
             sguard.armed = true;
@@ -475,7 +469,7 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
         return sync_private_stream(error);
     }();
     if (atr) std::fprintf(stderr, "strata parktrace: save small copies %.2f ms\n",
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s0).count());
+        elapsed_ms(s0, std::chrono::steady_clock::now()));
     if (!ok && staged) {
         // Ensure background GDN DMA completes before returning failure so caller never frees c.gdn while in flight.
         conversation_checkpoint_join(c.gdn.data());
@@ -515,15 +509,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     }
     // Queue all host->device checkpoint copies on the private non-blocking stream and synchronize once at the end
     // (avoids 1 + 4 * layers redundant per-copy stream syncs; guard ensures queued reads finish on early error exit).
-    struct QueuedRestoreGuard {
-        bool armed = false;
-        ~QueuedRestoreGuard() {
-            if (!armed) return;
-            cudaStream_t s = nullptr;
-            if (conversation_detail::private_stream(s) == cudaSuccess) (void) cudaStreamSynchronize(s);
-            (void) cudaGetLastError();
-        }
-    } qguard;
+    PrivateStreamGuard qguard;
     auto qcopy = [&](void* dst, const void* src, size_t bytes) {
         if (!bytes) return true;
         qguard.armed = true;
@@ -534,15 +520,14 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
         if (!qcopy(ss.gdn_state, c.gdn.data(), c.gdn.size())) return false;
     }
     if (!qcopy(ss.ple_hist, c.ple.data(), c.ple.size())) return false;
+    const size_t pooled_row = c.ids.empty() ? 0 : c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
     for (size_t j = 0; j < owned_qsa(ss); ++j) {
         const auto& st = owned(ss, j);
         if (!qcopy(st.idx_tail, c.tails.data() + j * z.tail, z.tail) ||
             !qcopy(st.idx_dead, c.dead.data() + j * z.dead, z.dead) ||
             !qcopy(st.idx_block_pos, c.block_pos.data() + j * z.block_pos, z.block_pos)) return false;
-        if (!c.ids.empty()) {
-            const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-            if (!qcopy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead)) return false;
-        }
+        if (!c.ids.empty() && !qcopy(st.idx_pooled + pooled_row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead))
+            return false;
     }
     set_ple_prev_from_ids(ss, c.ids);
     qguard.armed = false;
@@ -564,15 +549,13 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
     auto acopy = [&](void* dst, const void* src, size_t bytes) { return copy(dst, src, bytes, error, queued); };
     if (!acopy(to.gdn_state, from.gdn_state, zf.gdn) ||
         !acopy(to.ple_hist, from.ple_hist, from.ple_hist ? zf.ple : 0)) return false;
+    const size_t pooled_row = ids.empty() ? 0 : ids.size() / strata::kernels::qsa_real_shapes().idx_block;
     for (size_t j = 0; j < owned_qsa(from); ++j) {
         const auto& a = owned(from, j);
         const auto& b = owned(to, j);
         if (!acopy(b.idx_tail, a.idx_tail, zf.tail) || !acopy(b.idx_dead, a.idx_dead, zf.dead) ||
             !acopy(b.idx_block_pos, a.idx_block_pos, zf.block_pos)) return false;
-        if (!ids.empty()) {   // restore writes the saved `dead` row into the pooled row the next token fills
-            const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-            if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
-        }
+        if (!ids.empty() && !acopy(b.idx_pooled + pooled_row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
     }
     set_ple_prev_from_ids(to, ids);
     return true;

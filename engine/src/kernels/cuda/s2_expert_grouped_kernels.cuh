@@ -435,7 +435,7 @@ cpu_order_projection_kernel(const uint8_t* blob_base, const int32_t* slots,
                             const uint8_t* xq, const float* xs, const float* hx,
                             float* out, int n_hits) {
     constexpr int rows_per_hit = DOWN ? H : 2 * FF;
-    const int row = blockIdx.x * (blockDim.x / 8) + threadIdx.x / 8;
+    const int row = blockIdx.x * (blockDim.x >> 3) + (threadIdx.x >> 3);
     if (row >= n_hits * rows_per_hit) return;
     const int h = row / rows_per_hit;
     const int r = row % rows_per_hit;
@@ -465,7 +465,7 @@ __global__ void __launch_bounds__(THREADS, 4)
 cpu_order_quantize_kernel(const float* x, uint8_t* blocks, float* scales, float* hx, int chunks) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= chunks) return;
-    const float* xb = x + c * 32;
+    const float* xb = x + (size_t) c * 32;
     uint8_t* out = blocks + (size_t) c * 34;
     float amax = 0.0f;
     for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(xb[j]));
@@ -609,7 +609,7 @@ gu_grouped_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t*
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int e0 = grp_start[g] + SKIP, ne = min(grp_start[g + 1] - e0, GMAX);
-    if (SKIP > 0 && ne <= 0) return;
+    if (ne <= 0) return;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     for (int i = t; i < ne * (H / 32); i += blockDim.x) {
         const int k = i / (H / 32), c = i - k * (H / 32);
@@ -664,7 +664,7 @@ down_grouped_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int e0 = grp_start[g] + SKIP, ne = min(grp_start[g + 1] - e0, GMAX);
-    if (SKIP > 0 && ne <= 0) return;
+    if (ne <= 0) return;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     for (int i = t; i < ne * (FF / 32); i += blockDim.x) {
         const int k = i / (FF / 32), c = i - k * (FF / 32);
@@ -705,6 +705,17 @@ __device__ __forceinline__ void stage_chunk(const uint8_t* __restrict__ xb, floa
     xs_dh[i] = make_int2(__float_as_int(dx), hx);
 }
 
+__device__ __forceinline__ void accum_staged_pair(const int* __restrict__ xs_w, const int2* __restrict__ xs_dh,
+                                                  int stride, int at, const int m0[8], const int m1[8],
+                                                  float dw0, float dw1, float& acc0, float& acc1) {
+    int X[8];
+    load_staged_x(xs_w, stride, at, X);
+    const int2 dh = xs_dh[at];
+    const float dx = __int_as_float(dh.x);
+    acc0 += dw0 * dx * (float) (chunk_s(m0, X) - dh.y);
+    acc1 += dw1 * dx * (float) (chunk_s(m1, X) - dh.y);
+}
+
 template <int SKIP, int MAX_E = GMAX>
 __global__ void __launch_bounds__(THREADS, 2)
 gu_grouped_t_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
@@ -741,16 +752,12 @@ gu_grouped_t_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_
                 for (int q = 0; q < GU_CHUNKS; ++q) {
                     const int c = lane + 32 * q;
                     if (c < NC) {
-                        int m0[8], m1[8], X[8];
+                        int m0[8], m1[8];
                         expand_codes(*(const uint2*) (codes + (size_t) c * 8), m0);
                         expand_codes(*(const uint2*) (codes + ROW_GU + (size_t) c * 8), m1);
                         const float dw0 = f16_ld(scales + (size_t) (c >> 1) * 2);
                         const float dw1 = f16_ld(scales + SC_GU * 2 + (size_t) (c >> 1) * 2);
-                        load_staged_x(xs_w, NC, c, X);
-                        const int2 dh = xs_dh[c];
-                        const float dx = __int_as_float(dh.x);
-                        acc0 += dw0 * dx * (float) (chunk_s(m0, X) - dh.y);
-                        acc1 += dw1 * dx * (float) (chunk_s(m1, X) - dh.y);
+                        accum_staged_pair(xs_w, xs_dh, NC, c, m0, m1, dw0, dw1, acc0, acc1);
                     }
                 }
                 const float s0 = warp_sum(acc0);
@@ -793,13 +800,7 @@ gu_grouped_t_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_
                 for (int q = 0; q < GU_CHUNKS; ++q) {
                     const int c = lane + 32 * q;
                     if (c >= NC) break;
-                    const int at = k * NC + c;
-                    int X[8];
-                    load_staged_x(xs_w, MAX_E * NC, at, X);
-                    const int2 dh = xs_dh[at];
-                    const float dx = __int_as_float(dh.x);
-                    acc0 += dw0[q] * dx * (float) (chunk_s(m0[q], X) - dh.y);
-                    acc1 += dw1[q] * dx * (float) (chunk_s(m1[q], X) - dh.y);
+                    accum_staged_pair(xs_w, xs_dh, MAX_E * NC, k * NC + c, m0[q], m1[q], dw0[q], dw1[q], acc0, acc1);
                 }
                 const float s0 = warp_sum(acc0);
                 const float s1 = warp_sum(acc1);
@@ -845,16 +846,12 @@ down_grouped_t_kernel(const unsigned long long* __restrict__ grp_ptr, const int3
                 const int c = lane;
                 float acc0 = 0.0f, acc1 = 0.0f;
                 if (c < NC) {
-                    int m0[8], m1[8], X[8];
+                    int m0[8], m1[8];
                     expand_codes(*(const uint2*) (codes + (size_t) c * 8), m0);
                     expand_codes(*(const uint2*) (codes + ROW_D + (size_t) c * 8), m1);
                     const float dw0 = f16_ld(scales + (size_t) (c >> 1) * 2);
                     const float dw1 = f16_ld(scales + SC_D * 2 + (size_t) (c >> 1) * 2);
-                    load_staged_x(hs_w, NC, c, X);
-                    const int2 dh = hs_dh[c];
-                    const float dx = __int_as_float(dh.x);
-                    acc0 += dw0 * dx * (float) (chunk_s(m0, X) - dh.y);
-                    acc1 += dw1 * dx * (float) (chunk_s(m1, X) - dh.y);
+                    accum_staged_pair(hs_w, hs_dh, NC, c, m0, m1, dw0, dw1, acc0, acc1);
                 }
                 const float s0 = warp_sum(acc0);
                 const float s1 = warp_sum(acc1);
@@ -889,13 +886,7 @@ down_grouped_t_kernel(const unsigned long long* __restrict__ grp_ptr, const int3
             for (int k = 0; k < ne; ++k) {
                 float acc0 = 0.0f, acc1 = 0.0f;
                 if (c < NC) {
-                    const int at = k * NC + c;
-                    int X[8];
-                    load_staged_x(hs_w, MAX_E * NC, at, X);
-                    const int2 dh = hs_dh[at];
-                    const float dx = __int_as_float(dh.x);
-                    acc0 += dw0 * dx * (float) (chunk_s(m0, X) - dh.y);
-                    acc1 += dw1 * dx * (float) (chunk_s(m1, X) - dh.y);
+                    accum_staged_pair(hs_w, hs_dh, MAX_E * NC, k * NC + c, m0, m1, dw0, dw1, acc0, acc1);
                 }
                 const float s0 = warp_sum(acc0);
                 const float s1 = warp_sum(acc1);

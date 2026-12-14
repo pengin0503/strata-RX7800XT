@@ -51,7 +51,7 @@ Rules (paper):  mismatch = the scorer's argmax is not the forced token; margin =
               mismatch with margin > 2 delta.  REJECT if the candidate has more events than stock by an exact one-sided binomial test (p < 0.05,
               exposure-weighted).  (The paper also audits events stock reproduces on its own paths; that audit is not done here, events are counted raw.)
 """
-import argparse, json, math, os, random, signal, subprocess, sys, pathlib
+import argparse, json, math, os, pathlib, random, shlex, shutil, signal, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 
 SCORER_DROP_VALUE = {"--draft", "--draft-model", "--draft-fallback", "--mtp-draft-vocab", "--spec", "--draft-conf", "--draft-cap", "--mtp", "--spec-min-p",
                      "--prompt-cache", "--max-context", "--prefill", "--short-read", "--prompt-cache-every", "--conversation-cache-mib", "--suffix-draft"}
@@ -60,13 +60,23 @@ SCORER_DROP_FLAG = {"--serve", "--vision"}
 
 def _write_json_atomic(path, obj, *, indent=None):
     out_path = os.path.abspath(str(path))
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
-    tmp_path = f"{out_path}.{os.getpid()}.tmp"
+    parent = os.path.dirname(out_path)
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=f".{os.path.basename(out_path)}.", suffix=".tmp", dir=parent)
+    fd_owned = True
     try:
-        with open(tmp_path, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd_owned = False
             json.dump(obj, fh, indent=indent)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp_path, out_path)
     except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp_path)
         except OSError:
@@ -83,6 +93,23 @@ def mem_available_gb():
     except (OSError, ValueError, IndexError):
         pass
     return float("inf")
+
+
+def _check_mem(min_free_gb):
+    avail = mem_available_gb()
+    if avail < min_free_gb:
+        raise SystemExit("only %.0f GB available (< %d): not starting an engine" % (avail, min_free_gb))
+
+
+def _select_corpus(corpus_path, kinds_arg, offset, per_kind):
+    with open(corpus_path, encoding="utf-8") as fh:
+        rows = [json.loads(l) for l in fh if l.strip()]
+    rows = [r for r in rows if r.get("split", "held") == "held"]
+    kinds = kinds_arg.split(",") if kinds_arg else sorted({r["kind"] for r in rows})
+    sel = []
+    for k in kinds:
+        sel += [r for r in rows if r["kind"] == k][offset:offset + per_kind]
+    return sel
 
 
 # ------------------------------------------------------------------------------------------------ engine
@@ -152,7 +179,6 @@ def fresh_profile(cfg, args, tag):
     src = cfg.get("profile_src")
     if not src or "--expert-profile" not in args:
         return args
-    import shutil
     dst = os.path.abspath(tag) + ".profile.bin"
     shutil.copyfile(src, dst)
     args = list(args)
@@ -187,15 +213,8 @@ def kv_env(lst):
 def cmd_gen(a):
     with open(a.config, encoding="utf-8-sig") as fh:
         cfg = json.load(fh)
-    with open(a.corpus, encoding="utf-8") as fh:
-        rows = [json.loads(l) for l in fh if l.strip()]
-    rows = [r for r in rows if r.get("split", "held") == "held"]
-    kinds = a.kinds.split(",") if a.kinds else sorted({r["kind"] for r in rows})
-    sel = []
-    for k in kinds:
-        sel += [r for r in rows if r["kind"] == k][a.offset:a.offset + a.per_kind]
-    if mem_available_gb() < a.min_free_gb:
-        raise SystemExit("only %.0f GB available (< %d): not starting an engine" % (mem_available_gb(), a.min_free_gb))
+    sel = _select_corpus(a.corpus, a.kinds, a.offset, a.per_kind)
+    _check_mem(a.min_free_gb)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     eng = Engine(cfg, fresh_profile(cfg, list(cfg["args"]), a.out), kv_env(a.env), a.out + ".engine.log")
     items = []
@@ -203,7 +222,7 @@ def cmd_gen(a):
         if not eng.ready():
             raise SystemExit("the engine ended before READY, see %s.engine.log" % a.out)
         for r in sel:
-            toks, f = eng.gen(r["ids"], a.new)
+            toks, _ = eng.gen(r["ids"], a.new)
             items.append({"id": r["id"], "kind": r["kind"], "prompt": r["ids"], "cont": toks})
             print("%s: %d prompt, %d forced tokens" % (r["id"], len(r["ids"]), len(toks)), flush=True)
     finally:
@@ -247,16 +266,22 @@ def cmd_score(a):
     else:
         env.update({"STRATA_LOGPOS": str(out), "STRATA_LOGPOS_TOPK": "2", "STRATA_ROUTE_TAIL_SKIP": env.get("STRATA_ROUTE_TAIL_SKIP", "0")})
         args = scorer_args(cfg, total, extra)
-    if mem_available_gb() < a.min_free_gb:
-        raise SystemExit("only %.0f GB available (< %d): not starting an engine" % (mem_available_gb(), a.min_free_gb))
+    _check_mem(a.min_free_gb)
     args = fresh_profile(cfg, args, str(out))
     eng = Engine(cfg, args, env, str(out) + ".engine.log")
+
+    line_state = [0, 0]  # [byte_offset, line_count]
 
     def nlines():
         if not out.exists():
             return 0
-        with open(out, encoding="utf-8", errors="replace") as fh:
-            return sum(1 for _ in fh)
+        with open(out, "rb") as fh:
+            fh.seek(line_state[0])
+            chunk = fh.read()
+            if chunk:
+                line_state[0] += len(chunk)
+                line_state[1] += chunk.count(b"\n")
+        return line_state[1]
     meta = []
     try:
         if not eng.ready():
@@ -265,12 +290,12 @@ def cmd_score(a):
             ids = it["prompt"] + it["cont"]
             n0 = nlines()
             if a.path == "decode":
-                toks, f = eng.gen(it["prompt"], len(it["cont"]))
+                toks, _ = eng.gen(it["prompt"], len(it["cont"]))
                 if toks != it["cont"]:
                     print("%s: WARNING the engine emitted %d tokens, %d differ from the forced continuation" % (
                         it["id"], len(toks), sum(1 for x, y in zip(toks, it["cont"]) if x != y) + abs(len(toks) - len(it["cont"]))), flush=True)
             else:
-                toks, f = eng.gen(ids, 1)
+                toks, _ = eng.gen(ids, 1)
             n1 = nlines()
             if n1 - n0 < len(it["cont"]) // 2:
                 raise SystemExit("%s: only %d positions scored (the prompt took the batched path? raise --short-read; decode path: STRATA_FOLLOW not in this build?)" % (it["id"], n1 - n0))
@@ -295,6 +320,8 @@ def load_arm(tsv):
         rows = []
         for ln in lines[it["first_line"]:it["end_line"]]:
             f = ln.split("\t")
+            if len(f) < 5:
+                continue
             pos, tgt = int(f[0]), int(f[1])
             if pos < P - 1 or pos + 1 >= len(ids):
                 continue
@@ -304,10 +331,12 @@ def load_arm(tsv):
             lp2 = None
             for x in f[8:10]:
                 i, _, v = x.partition(":")
-                if int(i) != am:
+                if i and int(i) != am:
                     lp2 = float(v)
                     break
-            rows.append((am != tgt, max(0.0, lp_am - lp_t), (lp_am - lp2) if lp2 is not None else float("nan")))
+            raw_margin = lp_am - lp_t
+            margin = max(0.0, raw_margin) if math.isfinite(raw_margin) else 0.0
+            rows.append((am != tgt, margin, (lp_am - lp2) if lp2 is not None else float("nan")))
         out[it["id"]] = rows
     return out
 
@@ -319,6 +348,8 @@ def ceil8(x):
 
 
 def binom_tail_ge(k, n, p):
+    if not math.isfinite(p):
+        return 1.0
     if k <= 0:
         return 1.0
     if k > n or n <= 0:
@@ -338,6 +369,10 @@ def check(stock, cand, delta=None, seed=1, boots=4000):
     """stock: list of arms, cand: one arm (each {request: rows}); the requests are the same. -> dict"""
     if not stock:
         raise ValueError("check() requires at least one stock arm")
+    if boots <= 0:
+        raise ValueError("check() requires boots > 0")
+    if delta is not None and not math.isfinite(delta):
+        raise ValueError("check() requires finite delta")
     ids = [i for i in cand if all(i in s for s in stock)]
     if not ids:
         raise ValueError("check() found no shared request ids between stock and candidate arms")
@@ -365,13 +400,28 @@ def check(stock, cand, delta=None, seed=1, boots=4000):
     r_cand = rate(cc)
     r_s = sum(r_stock) / len(r_stock)
     rng = random.Random(seed)
+    n_ids = len(ids)
+    n_sc = len(sc)
+    cc0 = [c[0] for c in cc]
+    cc1 = [c[1] for c in cc]
+    sc_pairs = [([c[0] for c in a], [c[1] for c in a]) for a in sc]
+    randrange = rng.randrange
     diffs = []
     for _ in range(boots):
-        pick = [rng.randrange(len(ids)) for _ in ids]
-        dn = sum(cc[j][0] for j in pick)
-        dc = 100.0 * sum(cc[j][1] for j in pick) / max(1, dn)
-        ds = sum(100.0 * sum(a[j][1] for j in pick) / max(1, sum(a[j][0] for j in pick)) for a in sc) / len(sc)
-        diffs.append(dc - ds)
+        pick = [randrange(n_ids) for _ in range(n_ids)]
+        dn = dm = 0
+        for j in pick:
+            dn += cc0[j]
+            dm += cc1[j]
+        dc = 100.0 * dm / (dn if dn > 1 else 1)
+        ds_sum = 0.0
+        for a0, a1 in sc_pairs:
+            sn = sm = 0
+            for j in pick:
+                sn += a0[j]
+                sm += a1[j]
+            ds_sum += 100.0 * sm / (sn if sn > 1 else 1)
+        diffs.append(dc - ds_sum / n_sc)
     diffs.sort()
     lo, hi = diffs[int(0.05 * boots)], diffs[max(0, int(0.95 * boots) - 1)]
     if lo > 0.5:
@@ -442,7 +492,7 @@ def cmd_cut(a):
     n = 0
     with open(a.out, "w", encoding="utf-8") as f:
         for size in [int(s) for s in a.sizes.split(",") if s]:
-            if size >= len(big):
+            if size <= 0 or size >= len(big):
                 raise SystemExit("cut: the id file has %d ids, a cut of %d does not fit" % (len(big), size))
             for i in range(a.n):
                 off = (i * 7919 + size) % max(1, len(big) - size - 1)
@@ -453,7 +503,8 @@ def cmd_cut(a):
 
 
 def http_json(url, obj=None, timeout=60.0):
-    import urllib.request
+    if urllib.parse.urlsplit(url).scheme.lower() not in ("http", "https"):
+        raise ValueError("unsupported URL scheme: %r" % (url,))
     data = None if obj is None else json.dumps(obj).encode()
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"} if data else {})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -463,14 +514,7 @@ def http_json(url, obj=None, timeout=60.0):
 def cmd_gen_neutral(a):
     """greedy continuations written by a NEUTRAL program (neither arm): llama.cpp's llama-server on the same GGUF.  The prompt goes in as token
     ids (the ids `score` feeds the engine), temperature 0 / top_k 1, no prompt cache, the generated ids back with return_tokens."""
-    import shlex, time
-    with open(a.corpus, encoding="utf-8") as fh:
-        rows = [json.loads(l) for l in fh if l.strip()]
-    rows = [r for r in rows if r.get("split", "held") == "held"]
-    kinds = a.kinds.split(",") if a.kinds else sorted({r["kind"] for r in rows})
-    sel = []
-    for k in kinds:
-        sel += [r for r in rows if r["kind"] == k][a.offset:a.offset + a.per_kind]
+    sel = _select_corpus(a.corpus, a.kinds, a.offset, a.per_kind)
     def split(s):   # (Windows: shlex's non-POSIX mode keeps the quotes around a token)
         return [x[1:-1] if len(x) > 1 and x[0] == x[-1] == '"' else x for x in shlex.split(s, posix=os.name != "nt")]
     cmd = split(a.writer) + ["-m", a.writer_model, "--port", str(a.writer_port), "--host", "127.0.0.1",

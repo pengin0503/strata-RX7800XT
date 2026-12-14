@@ -34,25 +34,28 @@ void check(cudaError_t e, const char* what) {
 
 // The host reference for the specified order: top_k -> top_p -> temperature -> argmax.
 // `temp_first` swaps the first and last stages, which is the intuitive-but-wrong order.
-int reference_pick(const std::vector<float>& l, const strata::kernels::SamplerParams& p, bool temp_first) {
+std::vector<int> reference_survivors(const std::vector<float>& l, const strata::kernels::SamplerParams& p, bool temp_first) {
     const int nv = (int) l.size();
+    if (nv <= 0) return {};
     const float inv_t = p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f;
     auto val = [&](int v) { return temp_first ? l[(size_t) v] * inv_t : l[(size_t) v]; };
 
     std::vector<int> ids;
-    const int k = p.top_k > 0 ? p.top_k : nv;
+    const int k = std::min(nv, p.top_k > 0 ? p.top_k : nv);
+    ids.reserve((size_t) k);
     std::vector<char> taken((size_t) nv, 0);
     for (int i = 0; i < k; ++i) {
         int best = -1;
         float bv = 0;
         for (int v = 0; v < nv; ++v) {
             if (taken[(size_t) v]) continue;
-            if (best < 0 || val(v) > bv) { best = v; bv = val(v); }
+            const float x = val(v);
+            if (best < 0 || x > bv) { best = v; bv = x; }
         }
         taken[(size_t) best] = 1;
         ids.push_back(best);
     }
-    if (p.top_p < 1.0f) {
+    if (p.top_p < 1.0f && !ids.empty()) {
         float mx = val(ids[0]);
         for (int v : ids) mx = std::fmax(mx, val(v));
         double sum = 0;
@@ -66,40 +69,17 @@ int reference_pick(const std::vector<float>& l, const strata::kernels::SamplerPa
         if (cut < p.min_keep) cut = p.min_keep < (int) ids.size() ? p.min_keep : (int) ids.size();
         ids.resize((size_t) cut);
     }
-    return ids[0];      // greedy: the largest SURVIVING logit, and `ids` is in descending order
+    return ids;
+}
+
+int reference_pick(const std::vector<float>& l, const strata::kernels::SamplerParams& p, bool temp_first) {
+    const std::vector<int> ids = reference_survivors(l, p, temp_first);
+    return ids.empty() ? 0 : ids[0];      // greedy: the largest SURVIVING logit, and `ids` is in descending order
 }
 
 // The number of survivors AFTER top_p, in the given order - the quantity the order actually changes.
 int reference_cut(const std::vector<float>& l, const strata::kernels::SamplerParams& p, bool temp_first) {
-    const int nv = (int) l.size();
-    const float inv_t = p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f;
-    auto val = [&](int v) { return temp_first ? l[(size_t) v] * inv_t : l[(size_t) v]; };
-    const int k = p.top_k > 0 ? p.top_k : nv;
-    std::vector<int> ids;
-    std::vector<char> taken((size_t) nv, 0);
-    for (int i = 0; i < k; ++i) {
-        int best = -1; float bv = 0;
-        for (int v = 0; v < nv; ++v) {
-            if (taken[(size_t) v]) continue;
-            if (best < 0 || val(v) > bv) { best = v; bv = val(v); }
-        }
-        taken[(size_t) best] = 1; ids.push_back(best);
-    }
-    if (p.top_p < 1.0f) {
-        float mx = val(ids[0]);
-        for (int v : ids) mx = std::fmax(mx, val(v));
-        double sum = 0;
-        for (int v : ids) sum += std::exp((double) val(v) - (double) mx);
-        double cum = 0;
-        int cut = (int) ids.size();
-        for (size_t i = 0; i < ids.size(); ++i) {
-            cum += std::exp((double) val(ids[i]) - (double) mx) / sum;
-            if (cum >= (double) p.top_p) { cut = (int) i + 1; break; }
-        }
-        if (cut < p.min_keep) cut = p.min_keep < (int) ids.size() ? p.min_keep : (int) ids.size();
-        return cut;
-    }
-    return (int) ids.size();
+    return (int) reference_survivors(l, p, temp_first).size();
 }
 
 int run(const char* name, const std::vector<float>& logits, int n_tokens, const strata::kernels::SamplerParams& p,
@@ -177,24 +157,38 @@ double host_gumbel_exp(uint64_t seed, uint64_t counter, uint32_t token) {
 // (seed, counter + row).  One penalties stage (issue #53: this reference used to repeat the kernel's second one).
 int sampled_reference(const std::vector<float>& l, const std::vector<int>& hist,
                       const strata::kernels::SamplerParams& p, int row) {
-    auto penal = [&](float logit, int count) {
-        if (count <= 0) return logit;
-        if (logit <= 0.0f) logit *= p.penalty_repeat; else logit /= p.penalty_repeat;
-        logit -= (float) count * p.penalty_freq + (count > 0 ? 1.0f : 0.0f) * p.penalty_present;
-        return logit;
+    auto build_penalized = [](const float* logits, int nv, const std::vector<int>& h,
+                              const strata::kernels::SamplerParams& sp) {
+        std::vector<int> counts((size_t) nv, 0);
+        for (int tok : h)
+            if (tok >= 0 && tok < nv) ++counts[(size_t) tok];
+        std::vector<float> out((size_t) nv);
+        for (int v = 0; v < nv; ++v) {
+            float x = logits[v];
+            const int c = counts[(size_t) v];
+            if (c > 0) {
+                if (x <= 0.0f) x *= sp.penalty_repeat; else x /= sp.penalty_repeat;
+                x -= (float) c * sp.penalty_freq + sp.penalty_present;
+            }
+            out[(size_t) v] = x;
+        }
+        return out;
     };
-    auto count = [&](int v) { int c = 0; for (int h : hist) if (h == v) ++c; return c; };
     const int nv = (int) l.size();
+    if (nv <= 0) return 0;
+    const std::vector<float> scores = build_penalized(l.data(), nv, hist, p);
     const int KMAX = 64;                       // 1..64 as given; 0 (off) and wider keep the widest list, 64
     const int k = std::min(nv, (p.top_k > 0 && p.top_k < KMAX) ? p.top_k : KMAX);
     std::vector<int> sel_ids;
     std::vector<float> sel_logit;
+    sel_ids.reserve((size_t) k);
+    sel_logit.reserve((size_t) k);
     std::vector<char> taken((size_t) nv, 0);
     for (int i = 0; i < k; ++i) {
         int best = -1; float bv = 0;
         for (int v = 0; v < nv; ++v) {
             if (taken[(size_t) v]) continue;
-            const float s = penal(l[(size_t) v], count(v));
+            const float s = scores[(size_t) v];
             if (best < 0 || s > bv) { best = v; bv = s; }
         }
         taken[(size_t) best] = 1;
@@ -226,7 +220,7 @@ int sampled_reference(const std::vector<float>& l, const std::vector<int>& hist,
     for (int i = 1; i < n_keep; ++i) smx = std::fmax(smx, scaled(i));
     double sum = 0.0;
     for (int i = 0; i < n_keep; ++i) sum += std::exp((double) scaled(i) - (double) smx);
-    int pick = sel_ids[(size_t) (n_keep - 1)];
+    int pick = sel_ids[(size_t) (n_keep > 0 ? n_keep - 1 : 0)];
     if (p.gumbel) {
         double best = -1.0;
         for (int i = 0; i < n_keep; ++i) {
@@ -248,23 +242,31 @@ int sampled_reference(const std::vector<float>& l, const std::vector<int>& hist,
 // Survivors after the min_p + top_p cuts, in the sampled chain - the quantity an order or a threshold
 // actually changes, used to assert a fixture can SEE the feature before asserting the kernel matches.
 int sampled_cut(const std::vector<float>& l, const std::vector<int>& hist, const strata::kernels::SamplerParams& p) {
-    auto penal = [&](float logit, int count) {
-        if (count <= 0) return logit;
-        if (logit <= 0.0f) logit *= p.penalty_repeat; else logit /= p.penalty_repeat;
-        logit -= (float) count * p.penalty_freq + (count > 0 ? 1.0f : 0.0f) * p.penalty_present;
-        return logit;
-    };
-    auto count = [&](int v) { int c = 0; for (int h : hist) if (h == v) ++c; return c; };
     const int nv = (int) l.size();
+    if (nv <= 0) return 0;
+    std::vector<int> counts((size_t) nv, 0);
+    for (int h : hist)
+        if (h >= 0 && h < nv) ++counts[(size_t) h];
+    std::vector<float> scores((size_t) nv);
+    for (int v = 0; v < nv; ++v) {
+        float x = l[(size_t) v];
+        const int c = counts[(size_t) v];
+        if (c > 0) {
+            if (x <= 0.0f) x *= p.penalty_repeat; else x /= p.penalty_repeat;
+            x -= (float) c * p.penalty_freq + p.penalty_present;
+        }
+        scores[(size_t) v] = x;
+    }
     const int KMAX = 64;
     const int k = std::min(nv, (p.top_k > 0 && p.top_k < KMAX) ? p.top_k : KMAX);
     std::vector<float> sel;
+    sel.reserve((size_t) k);
     std::vector<char> taken((size_t) nv, 0);
     for (int i = 0; i < k; ++i) {
         int best = -1; float bv = 0;
         for (int v = 0; v < nv; ++v) {
             if (taken[(size_t) v]) continue;
-            const float s = penal(l[(size_t) v], count(v));
+            const float s = scores[(size_t) v];
             if (best < 0 || s > bv) { best = v; bv = s; }
         }
         taken[(size_t) best] = 1; sel.push_back(bv);
@@ -302,14 +304,16 @@ struct SelList {
 // The top_k list of `sampler_kernel` for one row: `window` is the counted history (the row's last penalty_last_n).
 SelList mirror_select(const float* l, int nv, const std::vector<int>& window, const strata::kernels::SamplerParams& p,
                       int k) {
+    std::vector<int> counts((size_t) nv, 0);
+    for (int h : window)
+        if (h >= 0 && h < nv) ++counts[(size_t) h];
     std::vector<float> s((size_t) nv);
     for (int v = 0; v < nv; ++v) {
-        int c = 0;
-        for (int h : window) c += h == v;
         float x = l[v];
+        const int c = counts[(size_t) v];
         if (c > 0) {
             if (x <= 0.0f) x *= p.penalty_repeat; else x /= p.penalty_repeat;
-            x -= (float) c * p.penalty_freq + (c > 0 ? 1.0f : 0.0f) * p.penalty_present;
+            x -= (float) c * p.penalty_freq + p.penalty_present;
         }
         s[(size_t) v] = x;
     }
@@ -330,6 +334,7 @@ SelList mirror_select(const float* l, int nv, const std::vector<int>& window, co
 
 // The tail of `sampler_kernel` over a list (its first `k` entries): top_p, min_p, temperature, the Philox draw.
 int mirror_pick(const SelList& sel, int k, const strata::kernels::SamplerParams& p, int row) {
+    if (k <= 0 || sel.ids.empty() || sel.logit.empty()) return 0;
     int n_keep = k;
     float mx = sel.logit[0];
     for (int i = 1; i < k; ++i) mx = std::fmax(mx, sel.logit[(size_t) i]);
@@ -1457,15 +1462,19 @@ int main(int argc, char** argv) {
         g.top_k = 0; g.top_p = 1.0f; g.temperature = 1.0f; g.seed = 5; g.gumbel = true;
         std::vector<double> freq((size_t) nv2, 0.0);
         DeviceRows rr(lr, R, {}, 0);
+        int oob_draws = 0;
         for (int k2 = 0; k2 < launches; ++k2) {
             g.counter = (uint64_t) k2 * R;
-            for (int id : rr.sample(g, nullptr)) freq[(size_t) id] += 1.0;
+            for (int id : rr.sample(g, nullptr)) {
+                if (id >= 0 && id < nv2) freq[(size_t) id] += 1.0;
+                else ++oob_draws;
+            }
         }
         double z = 0.0, tv = 0.0;
         for (float v : row) z += std::exp((double) v);
         for (int i = 0; i < nv2; ++i) tv += std::fabs(freq[(size_t) i] / (R * launches) - std::exp((double) row[(size_t) i]) / z);
         tv *= 0.5;
-        const bool freq_bad = !(tv <= 0.02);                 // 10,240 draws: total variation ~0.01 by chance (NaN-safe)
+        const bool freq_bad = oob_draws > 0 || !(tv <= 0.02); // 10,240 draws: total variation ~0.01 by chance (NaN-safe)
         std::printf("  %-34s %s (total variation %.4f over %d draws)\n", "gumbel: frequencies = softmax",
                     freq_bad ? "*** WRONG ***" : "matches", tv, R * launches);
         bad += freq_bad;

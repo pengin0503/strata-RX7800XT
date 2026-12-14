@@ -15,6 +15,7 @@
 //! This file is plain std so its decisions are unit-tested on every platform; only the window process on Linux uses it.
 //! The idea is that of community PR #4485; the code is written for this tree.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 /// File name patterns of the COLRv1 faces (fontconfig globs, case sensitive, so both spellings). Bitmap (`CBDT`) and outline faces are not
@@ -36,24 +37,28 @@ const FILE_NAME: &str = "fonts-no-colrv1.conf";
 /// Folders fontconfig scans by default, where a colour emoji font is found: the system ones, the person's own, and the XDG data folders.
 pub fn font_dirs(env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
     let mut dirs = vec![PathBuf::from("/usr/share/fonts"), PathBuf::from("/usr/local/share/fonts")];
+    let push_unique = |dirs: &mut Vec<PathBuf>, candidate: PathBuf| {
+        if !dirs.contains(&candidate) {
+            dirs.push(candidate);
+        }
+    };
     let home = env("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
     match env("XDG_DATA_HOME").filter(|d| !d.is_empty()) {
-        Some(data) => dirs.push(PathBuf::from(data).join("fonts")),
+        Some(data) => push_unique(&mut dirs, PathBuf::from(data).join("fonts")),
         None => {
             if let Some(h) = &home {
-                dirs.push(h.join(".local/share/fonts"));
+                push_unique(&mut dirs, h.join(".local/share/fonts"));
             }
         }
     }
     if let Some(h) = &home {
-        dirs.push(h.join(".fonts"));
+        push_unique(&mut dirs, h.join(".fonts"));
     }
     if let Some(list) = env("XDG_DATA_DIRS") {
         for d in list.split(':').filter(|d| !d.is_empty()) {
-            dirs.push(PathBuf::from(d).join("fonts"));
+            push_unique(&mut dirs, PathBuf::from(d).join("fonts"));
         }
     }
-    dirs.dedup();
     dirs
 }
 
@@ -70,7 +75,9 @@ pub fn colrv1_font_present(dirs: &[PathBuf]) -> Option<PathBuf> {
             if path.is_dir() {
                 scan(&path, depth - 1, found);
             }
-            else if path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase().contains("colrv1")).unwrap_or(false) {
+            else if path.file_name().is_some_and(|n| {
+                n.to_string_lossy().as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"colrv1"))
+            }) {
                 *found = Some(path);
                 return;
             }
@@ -107,27 +114,25 @@ fn xml_escape(text: &str) -> String {
 /// The configuration file's text: the system's own rules, then the rejection of the COLRv1 faces, then the outline family preferred.
 pub fn config_text(system_config: &str) -> String {
     let escaped_system_config = xml_escape(system_config);
-    let mut lines: Vec<String> = vec![
-        "<?xml version=\"1.0\"?>".into(),
-        "<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">".into(),
-        "<!-- Written by Strata for its own window only. The WebKitGTK inside the AppImage aborts while it draws a COLRv1 colour font,".into(),
-        "     so those faces are hidden from the window; every other font is the system's own setup, included first.".into(),
-        "     Off: STRATA_FONT_CONFIG=off. Your own file: set FONTCONFIG_FILE yourself. -->".into(),
-        "<fontconfig>".into(),
-        format!("  <include ignore_missing=\"yes\">{escaped_system_config}</include>"),
-        "  <selectfont>".into(),
-    ];
+    let mut out = String::with_capacity(640 + escaped_system_config.len());
+    out.push_str(concat!(
+        "<?xml version=\"1.0\"?>\n",
+        "<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">\n",
+        "<!-- Written by Strata for its own window only. The WebKitGTK inside the AppImage aborts while it draws a COLRv1 colour font,\n",
+        "     so those faces are hidden from the window; every other font is the system's own setup, included first.\n",
+        "     Off: STRATA_FONT_CONFIG=off. Your own file: set FONTCONFIG_FILE yourself. -->\n",
+        "<fontconfig>\n",
+    ));
+    let _ = writeln!(out, "  <include ignore_missing=\"yes\">{escaped_system_config}</include>");
+    out.push_str("  <selectfont>\n");
     // fontconfig rejects a font only inside <selectfont>
     for glob in COLRV1_GLOBS {
-        lines.push(format!("    <rejectfont><glob>{glob}</glob></rejectfont>"));
+        let _ = writeln!(out, "    <rejectfont><glob>{glob}</glob></rejectfont>");
     }
-    lines.push("  </selectfont>".into());
-    lines.push("  <alias binding=\"strong\">".into());
-    lines.push("    <family>Noto Color Emoji</family>".into());
-    lines.push(format!("    <prefer><family>{OUTLINE_EMOJI}</family></prefer>"));
-    lines.push("  </alias>".into());
-    lines.push("</fontconfig>".into());
-    lines.join("\n") + "\n"
+    out.push_str("  </selectfont>\n  <alias binding=\"strong\">\n    <family>Noto Color Emoji</family>\n");
+    let _ = writeln!(out, "    <prefer><family>{OUTLINE_EMOJI}</family></prefer>");
+    out.push_str("  </alias>\n</fontconfig>\n");
+    out
 }
 
 /// Write the file under `dir` and return its path, or None when it cannot be written or there is no system configuration to include

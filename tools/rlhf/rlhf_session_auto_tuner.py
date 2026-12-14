@@ -71,7 +71,7 @@ class PreferencePair:
             raise ValueError(f"Invalid vote {self.vote!r}; expected 'A', 'B', or 'tie'.")
         for field_name in ("rlvr_score_a", "rlvr_score_b", "ja_score_a", "ja_score_b"):
             val = getattr(self, field_name)
-            if val is not None and not math.isfinite(val):
+            if val is not None and (isinstance(val, bool) or not math.isfinite(val)):
                 raise ValueError(f"{field_name} must be finite, got {val!r}.")
 
     @classmethod
@@ -153,7 +153,7 @@ class FixedBaseline:
         if self.reference_probs is not None:
             if len(self.reference_probs) == 0:
                 raise ValueError("reference_probs must be non-empty if provided.")
-            if any(p < 0.0 or not math.isfinite(p) for p in self.reference_probs):
+            if any(isinstance(p, bool) or p < 0.0 or not math.isfinite(p) for p in self.reference_probs):
                 raise ValueError("reference_probs must contain finite non-negative values.")
             total = sum(self.reference_probs)
             if total <= 0.0:
@@ -236,7 +236,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 
 def analyze_verbosity_bias(pairs: Sequence[PreferencePair], threshold: float = LENGTH_BIAS_RATIO_THRESHOLD) -> VerbosityReport:
-    if not math.isfinite(threshold) or threshold <= 0.0:
+    if isinstance(threshold, bool) or not math.isfinite(threshold) or threshold <= 0.0:
         raise ValueError(f"threshold must be finite and > 0, got {threshold!r}.")
     chosen_lens: list[int] = []
     rejected_lens: list[int] = []
@@ -294,7 +294,7 @@ def _clamp(value: float, low: float, high: float) -> float:
 
 
 def tune_hybrid_alpha(pairs: Sequence[PreferencePair], base_alpha: float = ALPHA_DEFAULT) -> AlphaTuningResult:
-    if not math.isfinite(base_alpha):
+    if isinstance(base_alpha, bool) or not math.isfinite(base_alpha):
         raise ValueError(f"base_alpha must be finite, got {base_alpha!r}.")
     total = len(pairs)
     if total == 0:
@@ -307,7 +307,11 @@ def tune_hybrid_alpha(pairs: Sequence[PreferencePair], base_alpha: float = ALPHA
     for pair in pairs:
         if pair.is_code_turn():
             code_turns += 1
-        elif pair.is_japanese_only_turn():
+        elif (
+            pair.ja_score_a is not None
+            or pair.ja_score_b is not None
+            or _JA_CHAR_RE.search(f"{pair.prompt}\n{pair.response_a}\n{pair.response_b}")
+        ):
             ja_only_turns += 1
         else:
             other_turns += 1
@@ -355,10 +359,10 @@ def tune_hybrid_alpha(pairs: Sequence[PreferencePair], base_alpha: float = ALPHA
 def compute_kl_divergence(baseline_probs: Sequence[float], candidate_probs: Sequence[float], eps: float = 1e-12) -> float:
     if len(baseline_probs) != len(candidate_probs) or len(baseline_probs) == 0:
         raise ValueError("baseline_probs and candidate_probs must be non-empty and same length.")
-    if not math.isfinite(eps) or eps <= 0.0:
+    if isinstance(eps, bool) or not math.isfinite(eps) or eps <= 0.0:
         raise ValueError(f"eps must be finite and > 0, got {eps!r}.")
     for p_raw, q_raw in zip(baseline_probs, candidate_probs):
-        if not math.isfinite(p_raw) or not math.isfinite(q_raw) or p_raw < 0.0 or q_raw < 0.0:
+        if isinstance(p_raw, bool) or isinstance(q_raw, bool) or not math.isfinite(p_raw) or not math.isfinite(q_raw) or p_raw < 0.0 or q_raw < 0.0:
             raise ValueError("Probability values must be finite and non-negative.")
     p_sum, q_sum = math.fsum(baseline_probs), math.fsum(candidate_probs)
     if p_sum <= 0.0 or q_sum <= 0.0:
@@ -373,7 +377,7 @@ def compute_kl_divergence(baseline_probs: Sequence[float], candidate_probs: Sequ
 
 
 def classify_kld_tier(kld_value: float) -> tuple[str, bool]:
-    if not math.isfinite(kld_value) or kld_value < 0.0:
+    if isinstance(kld_value, bool) or not math.isfinite(kld_value) or kld_value < 0.0:
         raise ValueError(f"kld_value must be finite and >= 0, got {kld_value!r}.")
     if kld_value <= KLD_GOLD_MAX:
         return "Gold", True
@@ -529,6 +533,20 @@ def analyze_session(
     )
 
 
+def _build_recommended_params(diag: SessionDiagnostics) -> dict[str, Any]:
+    return {
+        "simpo_length_normalization": True,
+        "gamma_length_penalty": diag.verbosity.gamma_length_penalty,
+        "hybrid_rlvr_alpha": diag.alpha_tuning.recommended_alpha,
+        "hybrid_ja_human_weight": diag.alpha_tuning.human_ja_weight,
+        "fixed_baseline_id": diag.fixed_baseline.baseline_id if diag.fixed_baseline else None,
+        "kld_gold_threshold": KLD_GOLD_MAX,
+        "kld_silver_threshold": KLD_SILVER_MAX,
+        "allow_baseline_rebase": False,
+        "iq2_blocked": True,
+    }
+
+
 def diagnostics_to_dict(diag: SessionDiagnostics) -> dict[str, Any]:
     """Convert SessionDiagnostics into a deterministic, JSON-serializable dictionary."""
     guard = diag.promotion_guard or PromotionGuardSummary(
@@ -561,17 +579,7 @@ def diagnostics_to_dict(diag: SessionDiagnostics) -> dict[str, Any]:
             ),
         }
 
-    recommended_params = {
-        "simpo_length_normalization": True,
-        "gamma_length_penalty": diag.verbosity.gamma_length_penalty,
-        "hybrid_rlvr_alpha": diag.alpha_tuning.recommended_alpha,
-        "hybrid_ja_human_weight": diag.alpha_tuning.human_ja_weight,
-        "fixed_baseline_id": diag.fixed_baseline.baseline_id if diag.fixed_baseline else None,
-        "kld_gold_threshold": KLD_GOLD_MAX,
-        "kld_silver_threshold": KLD_SILVER_MAX,
-        "allow_baseline_rebase": False,
-        "iq2_blocked": True,
-    }
+    recommended_params = _build_recommended_params(diag)
 
     return {
         "schema_version": "strata.rlhf_auto_tuner.v1",
@@ -654,17 +662,7 @@ def render_session_report_md(diag: SessionDiagnostics) -> str:
         "## 4. 次回 `lm_head` LoRA 学習向け推奨パラメータ",
         "",
         "```json",
-        json.dumps({
-            "simpo_length_normalization": True,
-            "gamma_length_penalty": v.gamma_length_penalty,
-            "hybrid_rlvr_alpha": a.recommended_alpha,
-            "hybrid_ja_human_weight": a.human_ja_weight,
-            "fixed_baseline_id": diag.fixed_baseline.baseline_id if diag.fixed_baseline else None,
-            "kld_gold_threshold": KLD_GOLD_MAX,
-            "kld_silver_threshold": KLD_SILVER_MAX,
-            "allow_baseline_rebase": False,
-            "iq2_blocked": True,
-        }, ensure_ascii=False, indent=2),
+        json.dumps(_build_recommended_params(diag), ensure_ascii=False, indent=2),
         "```",
         "",
     ])
@@ -815,14 +813,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.out_json is not None:
         _atomic_write_text(args.out_json, render_session_json(diag, compact=False) + "\n")
 
-    md = render_session_report_md(diag)
-    if args.out_md is not None:
-        _atomic_write_text(args.out_md, md)
+    if args.out_md is not None or (not args.json_only and args.out_json is None):
+        md = render_session_report_md(diag)
+        if args.out_md is not None:
+            _atomic_write_text(args.out_md, md)
+        if not args.json_only and args.out_md is None and args.out_json is None:
+            print(md)
 
     if args.json_only:
         print(render_session_json(diag, compact=True))
-    elif args.out_md is None and args.out_json is None:
-        print(md)
 
     if args.strict and diag.promotion_guard is not None and not diag.promotion_guard.all_checkpoints_accepted:
         return 2

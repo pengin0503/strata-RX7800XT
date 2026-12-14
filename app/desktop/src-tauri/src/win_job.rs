@@ -95,6 +95,9 @@ pub(crate) mod job {
 
         /// Put a process (by handle) in the job; everything it starts later joins too.
         pub fn assign_raw(&self, process: *mut c_void) -> bool {
+            if process.is_null() {
+                return false;
+            }
             unsafe { AssignProcessToJobObject(self.0, process) != 0 }
         }
 
@@ -106,8 +109,10 @@ pub(crate) mod job {
 
     impl Drop for Job {
         fn drop(&mut self) {
-            unsafe {
-                CloseHandle(self.0);
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
             }
         }
     }
@@ -134,9 +139,16 @@ pub(crate) fn app_is_contained() -> bool {
 pub(crate) fn contain_app() -> bool {
     #[cfg(windows)]
     {
+        if APP_JOB.get().is_some() {
+            return true;
+        }
         if let Some(job) = job::Job::kill_on_close() {
             if job.assign_current() {
-                let _ = APP_JOB.set(job);
+                // Never drop an assigned KILL_ON_JOB_CLOSE handle if another thread raced into APP_JOB.set;
+                // closing it would immediately terminate this process.
+                if let Err(raced) = APP_JOB.set(job) {
+                    std::mem::forget(raced);
+                }
                 return true;
             }
         }

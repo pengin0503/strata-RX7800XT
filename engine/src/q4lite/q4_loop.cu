@@ -199,14 +199,17 @@ __global__ void __launch_bounds__(256) k_set_flag_transition(float* __restrict__
     if (t < N) flag[t] = (t >= split) ? 1.0f : 0.0f;
 }
 
-// tmp[t, :] *= cd where flag[t] > 0.5     (the coda LoRA after </think>; the LoRA is linear in tmp)
-__global__ void __launch_bounds__(256) k_scale_flag(float* __restrict__ tmp, int rank, int rows, const float* __restrict__ flag, float cd) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < rows * rank && flag[i / rank] > 0.5f) tmp[i] *= cd;
+// tmp[t, :] *= cd where flag[t] > 0.5     (grid N, block kMaxRank: zero integer division and early-out per row)
+__global__ void __launch_bounds__(kMaxRank) k_scale_flag(float* __restrict__ tmp, int rank, const float* __restrict__ flag, float cd) {
+    const int t = blockIdx.x;
+    if (flag[t] <= 0.5f) return;
+    const int r = threadIdx.x;
+    if (r < rank) tmp[static_cast<size_t>(t) * rank + r] *= cd;
 }
 
-// y[t, o] += sum_r tmp[t, r] * B[o, r]     grid (ceil(out / 256), N), LDS-cached tmp[t, :] + float4 weights
-__global__ void __launch_bounds__(256) k_proj_b_add(const float* __restrict__ tmp, const float* __restrict__ b, float* __restrict__ y, int out_dim, int rank) {
+// y[t, o] += (HAS_GATE ? g[o] : 1) * sum_r tmp[t, r] * B[o, r]     grid (ceil(out / 256), N), LDS-cached tmp[t, :] + float4 weights
+template <bool HAS_GATE>
+__global__ void __launch_bounds__(256) k_proj_b_add(const float* __restrict__ tmp, const float* __restrict__ b, const float* __restrict__ g, float* __restrict__ y, int out_dim, int rank) {
     __shared__ float sh_tr[kMaxRank];
     const int t = blockIdx.y;
     const float* tr = tmp + static_cast<size_t>(t) * rank;
@@ -227,32 +230,8 @@ __global__ void __launch_bounds__(256) k_proj_b_add(const float* __restrict__ tm
     } else {
         for (int r = 0; r < rank; ++r) acc += sh_tr[r] * br[r];
     }
+    if constexpr (HAS_GATE) acc *= g[o];
     y[static_cast<size_t>(t) * out_dim + o] += acc;
-}
-
-// h[t, j] += g[j] * sum_r tmp[t, r] * B[j, r]     grid (ceil(hd / 256), N), LDS-cached tmp[t, :] + float4 weights
-__global__ void __launch_bounds__(256) k_mix_add(const float* __restrict__ tmp, const float* __restrict__ b, const float* __restrict__ g, float* __restrict__ h, int hd, int rank) {
-    __shared__ float sh_tr[kMaxRank];
-    const int t = blockIdx.y;
-    const float* tr = tmp + static_cast<size_t>(t) * rank;
-    if (threadIdx.x < rank) sh_tr[threadIdx.x] = tr[threadIdx.x];
-    __syncthreads();
-    const int j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= hd) return;
-    const float* br = b + static_cast<size_t>(j) * rank;
-    float acc = 0.0f;
-    if ((rank & 3) == 0) {
-        const int r4 = rank >> 2;
-        const float4* b4 = reinterpret_cast<const float4*>(br);
-        const float4* t4 = reinterpret_cast<const float4*>(sh_tr);
-        for (int r = 0; r < r4; ++r) {
-            const float4 bv = b4[r], tv = t4[r];
-            acc += tv.x * bv.x + tv.y * bv.y + tv.z * bv.z + tv.w * bv.w;
-        }
-    } else {
-        for (int r = 0; r < rank; ++r) acc += sh_tr[r] * br[r];
-    }
-    h[static_cast<size_t>(t) * hd + j] += g[j] * acc;
 }
 
 }  // namespace
@@ -290,13 +269,14 @@ bool LoopAdapter::load(const std::string& path, const std::string& coda, int pas
     if (!read_header(f, T, meta, data0, err)) return false;
     if (meta.count("format") == 0 || meta["format"] != "strata_dual_coda_loop_v1") { err = "loop: " + path + " is not a strata_dual_coda_loop_v1 file"; return false; }
     int c0 = 0, c1 = 0, d0 = 0, d1 = 0;
-    if (std::sscanf(meta["core_layers"].c_str(), "%d..%d", &c0, &c1) != 2 || std::sscanf(meta["coda_layers"].c_str(), "%d..%d", &d0, &d1) != 2 || d0 != c1 + 1) {
+    if (std::sscanf(meta["core_layers"].c_str(), "%d..%d", &c0, &c1) != 2 || std::sscanf(meta["coda_layers"].c_str(), "%d..%d", &d0, &d1) != 2 || c0 < 0 || c1 < c0 || d1 < d0 || d0 != c1 + 1) {
         err = "loop: the file's core_layers / coda_layers are missing or not adjacent";
         return false;
     }
     core_start_ = c0; core_end_ = c1 + 1; coda_n_ = d1 - d0 + 1;
     if (core_end_ + coda_n_ != n_layers) { err = "loop: the file's layer ranges do not fit this model's " + std::to_string(n_layers) + " layers"; return false; }
-    passes_ = passes; D_ = D; hc_ = hc; n_layers_ = n_layers; max_tokens_ = max_tokens; device_ = device;
+    D_ = D; hc_ = hc; n_layers_ = n_layers; max_tokens_ = max_tokens; device_ = device;
+    auto fail_load = [&]() { destroy(); return false; };
     LP_CK(cudaSetDevice(device), err);
     const int hd = hc * D;
     auto get = [&](const std::string& name, std::vector<float>& out, std::vector<int64_t>* shape = nullptr) -> bool {
@@ -304,8 +284,11 @@ bool LoopAdapter::load(const std::string& path, const std::string& coda, int pas
         if (it == T.end()) { err = "loop: missing tensor " + name; return false; }
         const TInfo& t = it->second;
         uint64_t n = 1;
-        for (int64_t d : t.shape) n *= static_cast<uint64_t>(d);
-        if (t.dtype != "BF16" || t.b - t.a != n * 2) { err = "loop: tensor " + name + " is not BF16 of the expected size"; return false; }
+        for (int64_t d : t.shape) {
+            if (d <= 0) { err = "loop: invalid tensor shape for " + name; return false; }
+            n *= static_cast<uint64_t>(d);
+        }
+        if (t.dtype != "BF16" || t.b < t.a || t.b - t.a != n * 2) { err = "loop: tensor " + name + " is not BF16 of the expected size"; return false; }
         std::vector<uint16_t> raw(n);
         f.seekg(static_cast<std::streamoff>(data0 + t.a));
         f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(n * 2));
@@ -321,20 +304,20 @@ bool LoopAdapter::load(const std::string& path, const std::string& coda, int pas
         const std::string p = "mixers." + std::to_string(core_start_ + i) + ".";
         std::vector<float> w1, a, b, g;
         std::vector<int64_t> sa;
-        if (!get(p + "norm.weight", w1) || !get(p + "mix_a.weight", a, &sa) || !get(p + "mix_b.weight", b) || !get(p + "gate.weight", g)) return false;
-        if (static_cast<int>(w1.size()) != hd || sa.size() != 2 || sa[1] != hd || static_cast<int>(g.size()) != hd) { err = "loop: mixer shape mismatch at layer " + std::to_string(core_start_ + i); return false; }
+        if (!get(p + "norm.weight", w1) || !get(p + "mix_a.weight", a, &sa) || !get(p + "mix_b.weight", b) || !get(p + "gate.weight", g)) return fail_load();
+        if (static_cast<int>(w1.size()) != hd || sa.size() != 2 || sa[1] != hd || static_cast<int>(g.size()) != hd) { err = "loop: mixer shape mismatch at layer " + std::to_string(core_start_ + i); return fail_load(); }
         rank_mix_ = static_cast<int>(sa[0]);
-        if (rank_mix_ > kMaxRank) { err = "loop: mixer rank too large"; return false; }
+        if (rank_mix_ <= 0 || rank_mix_ > kMaxRank) { err = "loop: mixer rank out of range"; return fail_load(); }
         for (float& v : w1) v += 1.0f;                           // rms_norm_f32(delta, 1 + norm)
         for (float& v : g) v = 1.0f / (1.0f + std::exp(-v));     // g = sigmoid(gate)
         mix_[i].norm1 = up(w1, err); mix_[i].a = up(a, err); mix_[i].b = up(b, err); mix_[i].gate = up(g, err);
-        if (!mix_[i].norm1 || !mix_[i].a || !mix_[i].b || !mix_[i].gate) return false;
+        if (!mix_[i].norm1 || !mix_[i].a || !mix_[i].b || !mix_[i].gate) return fail_load();
     }
     auto pair = [&](const std::string& base, Lora& dst) -> bool {
         std::vector<float> a, b;
         std::vector<int64_t> sa, sb;
         if (!get(base + "_a.weight", a, &sa) || !get(base + "_b.weight", b, &sb)) return false;
-        if (sa.size() != 2 || sb.size() != 2 || sa[0] != sb[1] || sa[0] > kMaxRank || sa[1] != D || sb[0] != D) { err = "loop: bad LoRA shapes for " + base; return false; }
+        if (sa.size() != 2 || sb.size() != 2 || sa[0] != sb[1] || sa[0] <= 0 || sa[0] > kMaxRank || sa[1] != D || sb[0] != D) { err = "loop: bad LoRA shapes for " + base; return false; }
         for (float& v : b) v *= kLoraScale;
         dst.a = up(a, err); dst.b = up(b, err);
         dst.in = static_cast<int>(sa[1]); dst.out = static_cast<int>(sb[0]); dst.rank = static_cast<int>(sa[0]);
@@ -345,24 +328,31 @@ bool LoopAdapter::load(const std::string& path, const std::string& coda, int pas
     for (int p = 1; p < passes; ++p)
         for (int i = 0; i < core_len; ++i)
             for (int k = 0; k < 2; ++k)
-                if (!pair("core_lora.pass_" + std::to_string(p) + "." + std::to_string(core_start_ + i) + "." + kinds[k], core_[(static_cast<size_t>(p - 1) * core_len + i) * 2 + k])) return false;
+                if (!pair("core_lora.pass_" + std::to_string(p) + "." + std::to_string(core_start_ + i) + "." + kinds[k], core_[(static_cast<size_t>(p - 1) * core_len + i) * 2 + k])) return fail_load();
     coda_.resize(static_cast<size_t>(coda_n_) * 2);
     for (int j = 0; j < coda_n_; ++j)
         for (int k = 0; k < 2; ++k)
-            if (!pair("coda_lora." + coda + "." + std::to_string(core_end_ + j) + "." + kinds[k], coda_[static_cast<size_t>(j) * 2 + k])) return false;
-    if (!get("meta.cd_omega", cd_)) return false;
-    if (static_cast<int>(cd_.size()) < coda_n_) { err = "loop: meta.cd_omega is shorter than the coda"; return false; }
+            if (!pair("coda_lora." + coda + "." + std::to_string(core_end_ + j) + "." + kinds[k], coda_[static_cast<size_t>(j) * 2 + k])) return fail_load();
+    if (!get("meta.cd_omega", cd_)) return fail_load();
+    if (static_cast<int>(cd_.size()) < coda_n_) { err = "loop: meta.cd_omega is shorter than the coda"; return fail_load(); }
     for (float& v : cd_) v = std::min(1.0f, std::max(0.0f, v));
-    LP_CK(cudaMalloc(reinterpret_cast<void**>(&d_ns_), static_cast<size_t>(max_tokens) * hd * sizeof(float)), err);
-    allocs_.push_back(d_ns_);
-    LP_CK(cudaMalloc(reinterpret_cast<void**>(&d_tmp_), static_cast<size_t>(max_tokens) * kMaxRank * sizeof(float)), err);
-    allocs_.push_back(d_tmp_);
-    LP_CK(cudaMalloc(reinterpret_cast<void**>(&d_flag_), static_cast<size_t>(max_tokens) * sizeof(float)), err);
-    allocs_.push_back(d_flag_);
-    LP_CK(cudaMemset(d_flag_, 0, static_cast<size_t>(max_tokens) * sizeof(float)), err);
+    auto alloc_dev = [&](float** p, size_t count) -> bool {
+        cudaError_t e = cudaMalloc(reinterpret_cast<void**>(p), count * sizeof(float));
+        if (e != cudaSuccess) { err = std::string("loop: cudaMalloc failed: ") + cudaGetErrorString(e); return false; }
+        allocs_.push_back(*p);
+        return true;
+    };
+    if (!alloc_dev(&d_ns_, static_cast<size_t>(max_tokens) * hd) ||
+        !alloc_dev(&d_tmp_, static_cast<size_t>(max_tokens) * kMaxRank) ||
+        !alloc_dev(&d_flag_, static_cast<size_t>(max_tokens))) return fail_load();
+    if (cudaError_t e = cudaMemset(d_flag_, 0, static_cast<size_t>(max_tokens) * sizeof(float)); e != cudaSuccess) {
+        err = std::string("loop: cudaMemset failed: ") + cudaGetErrorString(e);
+        return fail_load();
+    }
     std::vector<float> ones(static_cast<size_t>(max_tokens), 1.0f);
     d_ones_ = up(ones, err);
-    if (!d_ones_) return false;
+    if (!d_ones_) return fail_load();
+    passes_ = passes;
     flag_state_ = kFlagZero;
     flag_valid_n_ = max_tokens;
     h_flag_.assign(max_tokens, 0.0f);
@@ -398,7 +388,7 @@ void LoopAdapter::set_flags(const int* ids, int N, int pos0, cudaStream_t s) {
         return;
     }
     const int split = static_cast<int>(close_pos_ - static_cast<int64_t>(pos0));
-    k_set_flag_transition<<<(N + 255) / 256, 256, 0, s>>>(d_flag_, N, split);
+    k_set_flag_transition<<<(N + 255) >> 8, 256, 0, s>>>(d_flag_, N, split);
     flag_state_ = kFlagMixed;
     flag_valid_n_ = 0;
 }
@@ -408,7 +398,7 @@ void LoopAdapter::mixer(int il, float* h, const float* mprev, int N, cudaStream_
     const int hd = hc_ * D_;
     k_dual_norm<<<N, kTG, 0, s>>>(h, mprev, m.norm1, d_ns_, hd, 1e-6f);
     k_proj_a<true><<<dim3(rank_mix_, N), kTG, 0, s>>>(d_ns_, m.a, d_tmp_, hd, rank_mix_);
-    k_mix_add<<<dim3((hd + 255) / 256, N), 256, 0, s>>>(d_tmp_, m.b, m.gate, h, hd, rank_mix_);
+    k_proj_b_add<true><<<dim3((hd + 255) >> 8, N), 256, 0, s>>>(d_tmp_, m.b, m.gate, h, hd, rank_mix_);
 }
 
 void LoopAdapter::lora_add(int kind, int pass, int il, const float* x, float* y, int N, cudaStream_t s) {
@@ -419,8 +409,8 @@ void LoopAdapter::lora_add(int kind, int pass, int il, const float* x, float* y,
     else if (pass == 0 && il >= core_end_ && il < core_end_ + coda_n_) { l = &coda_[static_cast<size_t>(il - core_end_) * 2 + kind]; coda = true; cd = cd_[il - core_end_]; }
     if (!l || !l->a) return;
     k_proj_a<false><<<dim3(l->rank, N), kTG, 0, s>>>(x, l->a, d_tmp_, l->in, l->rank);
-    if (coda && cd != 1.0f) k_scale_flag<<<(N * l->rank + 255) / 256, 256, 0, s>>>(d_tmp_, l->rank, N, d_flag_, cd);
-    k_proj_b_add<<<dim3((l->out + 255) / 256, N), 256, 0, s>>>(d_tmp_, l->b, y, l->out, l->rank);
+    if (coda && cd != 1.0f) k_scale_flag<<<N, kMaxRank, 0, s>>>(d_tmp_, l->rank, d_flag_, cd);
+    k_proj_b_add<false><<<dim3((l->out + 255) >> 8, N), 256, 0, s>>>(d_tmp_, l->b, nullptr, y, l->out, l->rank);
 }
 
 }  // namespace strata::q4lite

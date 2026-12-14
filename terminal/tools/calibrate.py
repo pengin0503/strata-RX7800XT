@@ -106,7 +106,7 @@ def arg_value(args: list[str], flag: str) -> str | None:
 def with_arg(args: list[str], flag: str, value: str | None) -> list[str]:
     """`args` with `flag value` set (replaced if present), or removed when value is None."""
     out = list(args)
-    if flag in out:
+    while flag in out:
         i = out.index(flag)
         del out[i:i + 2]
     if value is not None:
@@ -216,13 +216,13 @@ class Session:
 
     def rate(self, tune: dict | None = None, max_new: int | None = None) -> float:
         rates = []
+        cancel = self.cancel_event or threading.Event()
         for ids in self.ids_list:
             _check_cancel(self.cancel_event)
             sampling = {"temperature": 0}
             if tune:
                 sampling["strata_tune"] = tune
-            n = sum(1 for t in self.engine.generate(ids, max_new or MAX_NEW, sampling,
-                                                   self.cancel_event or threading.Event())
+            n = sum(1 for t in self.engine.generate(ids, max_new or MAX_NEW, sampling, cancel)
                     if t is not None)
             _check_cancel(self.cancel_event)
             ms = (self.engine.last or {}).get("decode_ms") or 0.0
@@ -291,8 +291,10 @@ def engine_error(log: str | None, since: int = 0) -> str | None:
         return None
     try:
         with open(log, "rb") as f:
-            f.seek(since)
-            lines = [x.strip() for x in f.read()[-16384:].decode("utf-8", "replace").splitlines() if x.strip()]
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(since, size - 16384))
+            lines = [x.strip() for x in f.read().decode("utf-8", "replace").splitlines() if x.strip()]
     except OSError:
         return None
     return next((x for x in reversed(lines) if x.startswith(("strata", "ERR"))), lines[-1] if lines else None)
@@ -342,7 +344,11 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, extra_worke
     try:
         info = dict(getattr(eng, "info", {}) or {})
         d_pcie = float(info.get("pcie_frac", 0.55))
+        if not math.isfinite(d_pcie):
+            d_pcie = 0.55
         d_minp = float(info.get("spec_min_p", 0.5))
+        if not math.isfinite(d_minp):
+            d_minp = 0.5
         d_workers = int(info.get("pool_workers", 0)) or None
         s = Session(eng, ids_list, cancel_event)
         s.warm_up()
@@ -468,7 +474,8 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, extra_worke
 
 
 def first_line(exc: Exception) -> str:
-    return str(exc).strip().splitlines()[0][:300] if str(exc).strip() else type(exc).__name__
+    s = str(exc).strip()
+    return s.splitlines()[0][:300] if s else type(exc).__name__
 
 def fork_is_unsafe(args) -> bool:
     """The shared-expert fork (STRATA_SH_STREAM) with KV streaming on Windows: the one combination that has made an engine fail on its first
@@ -519,14 +526,20 @@ def close(eng):
     if proc is None:
         return
     try:
-        proc.stdin.write("QUIT\n")
-        proc.stdin.flush()
-        proc.stdin.close()
+        if proc.stdin is not None:
+            proc.stdin.write("QUIT\n")
+            proc.stdin.flush()
+            proc.stdin.close()
         proc.wait(60)
     except Exception:
         with contextlib.suppress(Exception):
             proc.kill()
             proc.wait(5)
+    finally:
+        for stream in (getattr(proc, "stdin", None), getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+            if stream is not None:
+                with contextlib.suppress(Exception):
+                    stream.close()
 
 
 DEFAULTS = {"--pcie-frac": None, "--spec-min-p": "0.5", "--pool-workers": None,   # None: the engine's own choice

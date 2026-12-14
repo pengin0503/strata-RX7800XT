@@ -3,20 +3,22 @@
     // ---- the hybrid mode
     const Layer& layer_at(int li) const { return li < (int) m->layers.size() ? m->layers[(size_t) li] : m->mtp; }
 
+    bool stream_all = false;
     /// A streamed forward over the state indices `seq`: the first two layers' experts start copying now.
     void stream_begin(const std::vector<int>& seq) {
         stream_seq = seq;
         stream_pos = 0;
+        stream_all = q36_env_flag("STRATA_Q36_STREAM_ALL");   // hoisted per forward pass (dynamic, zero static const)
         for (int i = 0; i < 2 && i < (int) seq.size(); ++i) stream_kick(i);
     }
-    void stream_kick(int i) {   // the i-th layer of the sequence into staging buffer i % 2, after its last reader
-        const int b = i % 2;
+    void stream_kick(int i) {   // the i-th layer of the sequence into staging buffer i & 1, after its last reader
+        const int b = i & 1;
         const Layer& L = layer_at(stream_seq[(size_t) i]);
         CK(cudaStreamWaitEvent(cst, ev_used[b], 0));
         // the experts with a VRAM slot come from it (device to device, at VRAM speed), only the others over PCIe; runs
         // of consecutive experts from the same source in one copy each.  STRATA_Q36_STREAM_ALL=1: the whole layer from
         // host memory (the first version: PCIe-bound)
-        static const bool all = std::getenv("STRATA_Q36_STREAM_ALL") != nullptr;
+        const bool all = stream_all;
         const int ne = (int) m->g.n_expert;
         const Hy& H = hy[(size_t) stream_seq[(size_t) i]];
         // fewer than half the experts resident: one whole-layer H2D copy beats many small fragmented transfers
@@ -47,12 +49,12 @@
             std::fprintf(stderr, "strata-q36: the expert stream is out of step (layer %d)\n", li);
             std::exit(1);
         }
-        const int b = stream_pos % 2;
+        const int b = stream_pos & 1;
         CK(cudaStreamWaitEvent(st, ev_copy[b], 0));
         return stage[b];
     }
     void stream_done() {
-        const int b = stream_pos % 2;
+        const int b = stream_pos & 1;
         CK(cudaEventRecord(ev_used[b], st));
         if (stream_pos + 2 < (int) stream_seq.size()) stream_kick(stream_pos + 2);
         ++stream_pos;
@@ -257,33 +259,21 @@
         k_merge_cpu<<<n_ent, kThreads, 0, st>>>(eparts, ecpu, d_miss, N);
         if (n_peer > 0 && cpu_chk != nullptr) {
             const bool vs_c0 = q36_env_peer_vs_c0();
-            CK(cudaEventSynchronize(peer.ev_done));
-            int bad = 0, n_cmp = n_peer;
+            int bad = 0, n_cmp = 0;
             if (vs_c0) {
                 // STRATA_Q36_PEER_VS_C0: the rows both cards computed, the peer's against card 0's, bit for bit
                 CK(cudaMemcpyAsync(cpu_chk, eparts, (size_t) n_ent * N * 4, cudaMemcpyDeviceToHost, st));
                 CK(cudaStreamSynchronize(st));
-                n_cmp = 0;
-                for (int e = 0; e < n_ent; ++e) {
-                    if (h_kind[(size_t) e] != 2 || H.slot_of[(size_t) h_ids[e]] < 0) continue;   // not on both cards
-                    ++n_cmp;
-                    const float* pa = cpu_out + (size_t) e * N;   // the second card's row
-                    const float* pb = cpu_chk + (size_t) e * N;   // card 0's row
-                    bool diff = false;
-                    for (int i = 0; i < N; ++i)
-                        if (pa[i] != pb[i]) { diff = true; chk_max = std::max(chk_max, (double) std::fabs(pa[i] - pb[i])); }
-                    if (diff) ++bad;
-                }
-            } else {
-                for (int e = 0; e < n_ent; ++e) {
-                    if (h_kind[(size_t) e] != 2) continue;
-                    const float* a = cpu_chk + (size_t) e * N;
-                    const float* b = cpu_out + (size_t) e * N;
-                    bool diff = false;
-                    for (int i = 0; i < N; ++i)
-                        if (a[i] != b[i]) { diff = true; chk_max = std::max(chk_max, (double) std::fabs(a[i] - b[i])); }
-                    if (diff) ++bad;
-                }
+            }
+            for (int e = 0; e < n_ent; ++e) {
+                if (h_kind[(size_t) e] != 2 || (vs_c0 && H.slot_of[(size_t) h_ids[e]] < 0)) continue;
+                ++n_cmp;
+                const float* pa = cpu_out + (size_t) e * N;
+                const float* pb = cpu_chk + (size_t) e * N;
+                bool diff = false;
+                for (int i = 0; i < N; ++i)
+                    if (pa[i] != pb[i]) { diff = true; chk_max = std::max(chk_max, (double) std::fabs(pa[i] - pb[i])); }
+                if (diff) ++bad;
             }
             chk_rows += n_cmp;
             chk_bad += bad;
@@ -337,7 +327,7 @@
     }
 
     void rebalance(int max_swaps) {
-        static const bool off = std::getenv("STRATA_Q36_FIXED_SLOTS") != nullptr;   // the slots as placed (tests)
+        const bool off = q36_env_flag("STRATA_Q36_FIXED_SLOTS");   // the slots as placed (tests)
         if (!m->hybrid || off || warming) return;
         const int64_t ne = m->g.n_expert;
         int left = max_swaps;
@@ -402,21 +392,13 @@
         PeerTier& P = peer;
         if (m == nullptr || !m->hybrid) return;
         if (P.comp == nullptr || P.arena == nullptr || P.slots <= 0 || P.slot_of.size() < m->layers.size()) return;
-        static const bool fixed = std::getenv("STRATA_Q36_PEER_FIXED") != nullptr;
-        if (fixed || warming || rows_deferred) return;
-        static const int per_layer = [] {
-            const char* s = std::getenv("STRATA_Q36_PEER_SWAPS");   // swaps per layer, per rebalance
-            const int v = s ? std::atoi(s) : 4;
-            return v < 0 ? 0 : v;
-        }();
-        static const long long mib_cap = [] {
-            const char* s = std::getenv("STRATA_Q36_PEER_SWAP_MIB");   // the copies one rebalance may cost
-            return (long long) (s ? std::atoi(s) : 512) << 20;
-        }();
+        if (q36_env_flag("STRATA_Q36_PEER_FIXED") || warming || rows_deferred) return;
+        const int per_layer = std::max(0, q36_env_int("STRATA_Q36_PEER_SWAPS", 4));
+        const long long mib_cap = (long long) std::max(0, q36_env_int("STRATA_Q36_PEER_SWAP_MIB", 512)) << 20;
         const int per = std::min(max_swaps, per_layer);
         if (per <= 0) return;
         long long budget = mib_cap;
-        static const bool show = std::getenv("STRATA_Q36_PEER_SWAP_QUIET") == nullptr;   // one line per swap
+        const bool show = !q36_env_flag("STRATA_Q36_PEER_SWAP_QUIET");   // one line per swap
         const int64_t ne = m->g.n_expert;
         int prev = 0;
         if (cudaGetDevice(&prev) != cudaSuccess) { (void) cudaGetLastError(); prev = 0; }

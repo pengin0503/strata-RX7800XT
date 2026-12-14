@@ -25,6 +25,9 @@ from strata_control.profiles import ProfileError
 
 
 MAX_REQUEST_BYTES = 64 * 1024
+_HEX16_RE = re.compile(r"[0-9a-f]{16}")
+_HEX32_RE = re.compile(r"[0-9a-f]{32}")
+_HEX64_RE = re.compile(r"[0-9a-f]{64}")
 _ACTIONS = {
     "bench.run.plan": {"path", "suite", "concurrency", "repeat", "request_timeout", "condition"},
     "bench.run": {"path", "suite", "concurrency", "repeat", "request_timeout", "condition",
@@ -133,7 +136,7 @@ def _boolean(value: object, label: str) -> bool:
 def _optional_revision(value: object, label: str) -> str | None:
     if value is None:
         return None
-    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+    if not isinstance(value, str) or not _HEX64_RE.fullmatch(value):
         raise ProfileError(f"{label} must be a 64-character lowercase SHA-256")
     return value
 
@@ -141,7 +144,7 @@ def _optional_revision(value: object, label: str) -> str | None:
 def _profile_revision(value: object) -> str | None:
     if value is None:
         return None
-    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{16}", value):
+    if not isinstance(value, str) or not _HEX16_RE.fullmatch(value):
         raise ProfileError("if_profile_revision must be a 16-character lowercase revision")
     return value
 
@@ -149,7 +152,7 @@ def _profile_revision(value: object) -> str | None:
 def _optional_identity(value: object, label: str) -> str | None:
     if value is None:
         return None
-    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{32}", value):
+    if not isinstance(value, str) or not _HEX32_RE.fullmatch(value):
         raise ProfileError(f"{label} must be a 32-character lowercase ID")
     return value
 
@@ -184,6 +187,15 @@ def _calibration_expected_source(profile: str, params: dict) -> tuple[str, str]:
     if (revision, digest) != _calibration_source(profile):
         raise ProfileError("calibration source changed after review; review again", 6)
     return revision, digest
+
+
+def _check_owner_instance(profile: str, action: str, if_owner_id: str | None, if_instance_id: str | None) -> None:
+    if if_owner_id is not None:
+        current = runtime.status(profile)
+        if current.get("owner_id") != if_owner_id:
+            raise ProfileError(f"owner_changed_after_{action}_plan", 6)
+        if current.get("instance_id") != if_instance_id:
+            raise ProfileError(f"instance_changed_after_{action}_plan", 6)
 
 
 def _calibration_report(profile: str, value: object, label: str) -> tuple[Path, dict]:
@@ -266,12 +278,7 @@ def runtime_action(action: str, profile: str, *, plan: bool = False,
         wait = _seconds(wait, 1, 600, "verify wait")
         if (if_owner_id is None) != (if_instance_id is None):
             raise ProfileError("verify requires both reviewed owner and instance IDs")
-        if if_owner_id is not None:
-            current = runtime.status(profile)
-            if current.get("owner_id") != if_owner_id:
-                raise ProfileError("owner_changed_after_verify_plan", 6)
-            if current.get("instance_id") != if_instance_id:
-                raise ProfileError("instance_changed_after_verify_plan", 6)
+        _check_owner_instance(profile, "verify", if_owner_id, if_instance_id)
         revision = profiles.load(profile)[1]
         operation_id, result = journal.run_direct(profile, "runtime.verify", revision,
             {"wait_s": wait, "load": load,
@@ -287,12 +294,7 @@ def runtime_action(action: str, profile: str, *, plan: bool = False,
             if if_owner_id is not None or if_instance_id is not None:
                 raise ProfileError("stop plan cannot include execution preconditions")
             return runtime.plan_stop(profile)
-        if if_owner_id is not None:
-            current = runtime.status(profile)
-            if current.get("owner_id") != if_owner_id:
-                raise ProfileError("owner_changed_after_stop_plan", 6)
-            if current.get("instance_id") != if_instance_id:
-                raise ProfileError("instance_changed_after_stop_plan", 6)
+        _check_owner_instance(profile, "stop", if_owner_id, if_instance_id)
         revision = profiles.load(profile)[1]
         operation_id, result = journal.run_direct(profile, "runtime.stop", revision,
             {"wait_s": wait, "expected_owner_id": if_owner_id,
@@ -320,12 +322,7 @@ def runtime_action(action: str, profile: str, *, plan: bool = False,
             raise ProfileError("restart requires both reviewed owner and instance IDs")
         if (allow_source_switch or allow_source_migration) and not if_source_sha256:
             raise ProfileError("source change needs --if-source-sha256 from --plan")
-        if if_owner_id is not None:
-            current = runtime.status(profile)
-            if current.get("owner_id") != if_owner_id:
-                raise ProfileError("owner_changed_after_restart_plan", 6)
-            if current.get("instance_id") != if_instance_id:
-                raise ProfileError("instance_changed_after_restart_plan", 6)
+        _check_owner_instance(profile, "restart", if_owner_id, if_instance_id)
         revision = profiles.load(profile)[1]
         expected = if_profile_revision or revision
         operation_id, result = journal.run_direct(profile, "runtime.restart", revision,
@@ -476,17 +473,15 @@ def dispatch(request: object) -> dict:
         expected_report = _optional_revision(params["if_report_sha256"], "if_report_sha256")
         if expected_report is None or report["body_sha256"] != expected_report:
             raise ProfileError("calibration report changed after review; review again", 6)
-        kind = "engine.calibrate.apply" if action == "calibration.apply" else "engine.calibrate.rollback"
+        is_apply = action == "calibration.apply"
+        kind = "engine.calibrate.apply" if is_apply else "engine.calibrate.rollback"
+        field = "application" if is_apply else "rollback"
+        fn = calibration.apply_result if is_apply else calibration.rollback_result
         operation_id, outcome = journal.run_direct(profile, kind, revision,
             {"report_path": str(path), "exclusive_ack": True},
-            lambda: {"ok": True, ("application" if action == "calibration.apply" else "rollback"):
-                calibration.apply_result(profile, path, exclusive_ack=True,
-                    expected_report_sha256=expected_report) if action == "calibration.apply" else
-                calibration.rollback_result(profile, path, exclusive_ack=True,
-                    expected_report_sha256=expected_report)})
-        result = {"ok": True, "operation_id": operation_id,
-                  "application" if action == "calibration.apply" else "rollback":
-                  outcome["application" if action == "calibration.apply" else "rollback"]}
+            lambda: {"ok": True, field: fn(profile, path, exclusive_ack=True,
+                                           expected_report_sha256=expected_report)})
+        result = {"ok": True, "operation_id": operation_id, field: outcome[field]}
     elif action == "components.inspect":
         live = _boolean(params["live"], "live")
         source, _, _ = profiles.resolve(profile)
@@ -599,9 +594,7 @@ def _sanitize_json(obj: Any) -> Any:
         return obj if math.isfinite(obj) else None
     if isinstance(obj, dict):
         return {k: _sanitize_json(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_sanitize_json(v) for v in obj]
-    if isinstance(obj, tuple):
+    if isinstance(obj, (list, tuple)):
         return [_sanitize_json(v) for v in obj]
     return obj
 

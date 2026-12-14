@@ -55,6 +55,9 @@ from strata_control.targets import BACKEND_MATRIX, ComponentError, backend_suppo
 from strata_control import atomic as _atomic_mod
 #: Component kinds, so a manifest cannot claim a role the architecture does not have.
 KINDS = ("application", "runtime", "agent-runtime", "tuning", "engine", "prepared-data")
+_COMPONENT_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 
 
 class UnsafeArchive(ComponentError):
@@ -160,7 +163,7 @@ def parse_manifest(payload: str | bytes | dict) -> Component:
     if data["kind"] not in KINDS:
         raise ComponentError(
             f"unknown component kind {data['kind']!r}; expected one of {', '.join(KINDS)}")
-    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", str(data["id"])):
+    if not _COMPONENT_ID_RE.fullmatch(str(data["id"])):
         raise ComponentError(f"the component id {data['id']!r} is not a plain lowercase name")
 
     if not isinstance(data["artifacts"], list):
@@ -173,7 +176,7 @@ def parse_manifest(payload: str | bytes | dict) -> Component:
             if raw.get(required) in (None, ""):
                 raise ComponentError(f"an artifact has no {required!r}: {raw.get('name')!r}")
         digest = str(raw["sha256"]).lower()
-        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        if not _SHA256_RE.fullmatch(digest):
             raise ComponentError(
                 f"an artifact's sha256 is not a 64-character hex digest: {raw['sha256']!r}")
         if isinstance(raw["bytes"], bool):
@@ -250,7 +253,7 @@ def _is_unsafe_member(name: str) -> str | None:
     normalised = name.replace("\\", "/")
     if normalised.startswith("/"):
         return "an absolute path"
-    if re.match(r"^[A-Za-z]:", normalised):
+    if _DRIVE_PREFIX_RE.match(normalised):
         return "a drive-letter path"
     parts = PurePosixPath(normalised).parts
     if any(part == ".." for part in parts):
@@ -258,7 +261,7 @@ def _is_unsafe_member(name: str) -> str | None:
     return None
 
 
-def _check_member_within(destination: Path, member_name: str) -> Path:
+def _check_member_within(destination: Path, member_name: str, *, _resolved_root: Path | None = None) -> Path:
     """The member's resolved destination, refusing anything outside `destination`.
 
     Both the lexical check above and this resolved check are performed: the lexical one catches the
@@ -267,11 +270,38 @@ def _check_member_within(destination: Path, member_name: str) -> Path:
     unsafe = _is_unsafe_member(member_name)
     if unsafe:
         raise UnsafeArchive(f"the archive contains {unsafe}: {member_name!r}")
-    target = (destination / member_name.replace("\\", "/")).resolve()
-    root = destination.resolve()
+    root = destination.resolve() if _resolved_root is None else _resolved_root
+    target = (root / member_name.replace("\\", "/")).resolve()
     if target != root and root not in target.parents:
         raise UnsafeArchive(f"the archive member {member_name!r} would land outside the destination")
     return target
+
+
+def _tar_member_kind(member: tarfile.TarInfo) -> str:
+    if member.isdir():
+        return "dir"
+    if member.isfile():
+        return "file"
+    if member.issym():
+        return "symlink"
+    if member.islnk():
+        return "hardlink"
+    if member.ischr() or member.isblk():
+        return "device"
+    if member.isfifo():
+        return "fifo"
+    return "other"
+
+
+def _validate_member_kind(name: str, kind: str) -> None:
+    if kind in ("symlink", "hardlink", "device", "fifo"):
+        # A link inside the archive can point anywhere, including outside; verifying where each
+        # one points is more permissive than this product needs, so links are refused outright.
+        raise UnsafeArchive(
+            f"the archive contains a {kind} member ({name!r}); links are not accepted because a "
+            "link can point outside the destination")
+    if kind == "other":
+        raise UnsafeArchive(f"the archive contains an unsupported member type ({name!r})")
 
 
 def safe_extract(archive: Path, destination: Path, *, fmt: str | None = None) -> list[str]:
@@ -283,26 +313,20 @@ def safe_extract(archive: Path, destination: Path, *, fmt: str | None = None) ->
     archive = Path(archive)
     destination = Path(destination)
     fmt = fmt or _format_of(archive)
-    members = _members(archive, fmt)
-
-    # Validate everything first: a refusal must not leave a partial extraction behind.
-    for name, kind in members:
-        _check_member_within(destination, name)
-        if kind in ("symlink", "hardlink", "device", "fifo"):
-            # A link inside the archive can point anywhere, including outside; verifying where each
-            # one points is more permissive than this product needs, so links are refused outright.
-            raise UnsafeArchive(
-                f"the archive contains a {kind} member ({name!r}); links are not accepted because a "
-                "link can point outside the destination")
-        if kind == "other":
-            raise UnsafeArchive(f"the archive contains an unsupported member type ({name!r})")
-
-    destination.mkdir(parents=True, exist_ok=True)
+    root = destination.resolve()
     written: list[str] = []
+
     if fmt in ("tar.gz", "tar.xz", "tar.bz2", "tar"):
         with tarfile.open(archive, _tar_mode(fmt)) as tar:
-            for member in tar.getmembers():
-                target = _check_member_within(destination, member.name)
+            members = tar.getmembers()
+            # Validate everything first: a refusal must not leave a partial extraction behind.
+            targets = []
+            for member in members:
+                target = _check_member_within(destination, member.name, _resolved_root=root)
+                _validate_member_kind(member.name, _tar_member_kind(member))
+                targets.append((member, target))
+            destination.mkdir(parents=True, exist_ok=True)
+            for member, target in targets:
                 if member.isdir():
                     target.mkdir(parents=True, exist_ok=True)
                     continue
@@ -320,8 +344,15 @@ def safe_extract(archive: Path, destination: Path, *, fmt: str | None = None) ->
                 written.append(member.name)
     elif fmt == "zip":
         with zipfile.ZipFile(archive) as zf:
-            for info in zf.infolist():
-                target = _check_member_within(destination, info.filename)
+            infos = zf.infolist()
+            targets = []
+            for info in infos:
+                target = _check_member_within(destination, info.filename, _resolved_root=root)
+                if stat.S_ISLNK(info.external_attr >> 16):
+                    _validate_member_kind(info.filename, "symlink")
+                targets.append((info, target))
+            destination.mkdir(parents=True, exist_ok=True)
+            for info, target in targets:
                 if info.is_dir():
                     target.mkdir(parents=True, exist_ok=True)
                     continue
@@ -348,32 +379,7 @@ def _tar_mode(fmt: str) -> str:
     return {"tar.gz": "r:gz", "tar.xz": "r:xz", "tar.bz2": "r:bz2", "tar": "r:"}[fmt]
 
 
-def _members(archive: Path, fmt: str) -> list[tuple[str, str]]:
-    """Every member as (name, kind), used for validation before extraction."""
-    out: list[tuple[str, str]] = []
-    if fmt == "zip":
-        with zipfile.ZipFile(archive) as zf:
-            for info in zf.infolist():
-                out.append((info.filename, "dir" if info.is_dir() else "file"))
-        return out
-    with tarfile.open(archive, _tar_mode(fmt)) as tar:
-        for member in tar.getmembers():
-            if member.isdir():
-                kind = "dir"
-            elif member.isfile():
-                kind = "file"
-            elif member.issym():
-                kind = "symlink"
-            elif member.islnk():
-                kind = "hardlink"
-            elif member.ischr() or member.isblk():
-                kind = "device"
-            elif member.isfifo():
-                kind = "fifo"
-            else:
-                kind = "other"
-            out.append((member.name, kind))
-    return out
+
 
 
 # --------------------------------------------------------------------------- the store
@@ -464,12 +470,10 @@ class ComponentStore:
             raise ComponentError("; ".join(reasons), 2)
 
         existing = self.cached(component)
-        if existing is not None and source is None and payloads is None:
+        if existing is not None:
             return existing
 
         destination = self.root / "cache" / component.cache_key
-        if destination.exists() and (destination / ".complete").exists():
-            return destination
 
         # A staging directory named for the cache key, so a crash leaves an incomplete directory that
         # is never mistaken for a complete one (the `.complete` marker is written last).
@@ -549,7 +553,8 @@ class ComponentStore:
         tls.install()
         partial = self.root / "partial" / artifact.name
         try:
-            have = partial.stat().st_size if partial.is_file() else 0
+            st = partial.stat()
+            have = st.st_size if stat.S_ISREG(st.st_mode) else 0
         except OSError:
             have = 0
         if have > artifact.bytes:
@@ -636,11 +641,13 @@ class ComponentStore:
         incoming = active.parent / f".{component.id}.incoming"
         if incoming.exists():
             shutil.rmtree(incoming, ignore_errors=True)
-        shutil.copytree(source, incoming, symlinks=False)
-        _atomic_mod.replace(incoming, active)
+        try:
+            shutil.copytree(source, incoming, symlinks=False)
+            _atomic_mod.replace(incoming, active)
+        except BaseException:
+            shutil.rmtree(incoming, ignore_errors=True)
+            raise
 
-        state = self.state()
-        entry = state["components"].setdefault(component.id, {})
         entry["active"] = {"version": component.version, "cache_key": component.cache_key,
                            "activated_at": time.time(), "from": str(source)}
         self._save_state(state)
@@ -700,10 +707,14 @@ class ComponentStore:
                     keep_keys.add(key["cache_key"])
         removed: list[str] = []
         cache = self.root / "cache"
-        for path in cache.iterdir() if cache.exists() else []:
-            if not path.is_dir() or path.name.startswith("."):
-                continue
-            if path.name not in keep_keys:
-                shutil.rmtree(path, ignore_errors=True)
-                removed.append(path.name)
+        try:
+            with os.scandir(cache) as it:
+                for entry in it:
+                    if entry.name.startswith(".") or not entry.is_dir(follow_symlinks=False):
+                        continue
+                    if entry.name not in keep_keys:
+                        shutil.rmtree(entry.path, ignore_errors=True)
+                        removed.append(entry.name)
+        except FileNotFoundError:
+            pass
         return removed

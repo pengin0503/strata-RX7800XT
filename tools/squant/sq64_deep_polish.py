@@ -24,7 +24,6 @@ import math
 import mmap
 import os
 import sys
-import tempfile
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -40,14 +39,13 @@ from tokenizers import Tokenizer
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from squant.codecs import ID_TO_NAME, SUPERBLOCK_BYTES, decode_sk_torch
 from squant.hy_v4_flash import ENGRAM_EPS, EngramTableReader, Hy4FlashStreamedModel, apply_interleaved_rope, rms_norm
-from squant.pipeline import BUILD_SPECS, encode_trunk_tensor
+from squant.pipeline import BUILD_SPECS, _atomic_torch_save, _atomic_write_text, encode_trunk_tensor
 from squant.pilot_parity import kl_divergence
-from squant.scale_qat_eval import StrataHy4Runner, decode_trunk_tensor, evaluate_strata
+from squant.scale_qat_eval import decode_trunk_tensor, evaluate_strata
 from squant.scale_qat_train import topk_tail_kl_loss
 from squant.strata_format import (
     EXPERT_ENTRY_SIZE,
     PAGE_SIZE,
-    PROFILE_TIERED,
     StrataExpertEntry,
     StrataWriter,
     parse_header_frame,
@@ -85,38 +83,7 @@ CHAT_TRAIN_SAMPLES = [
 
 def _empty_gpu_cache(device: str = "cuda:0") -> None:
     if str(device).startswith("cuda") and torch.cuda.is_available():
-        torch.cuda.empty_cache()
-
-
-def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-            f.flush()
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-
-
-def _atomic_torch_save(obj, path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-    os.close(fd)
-    try:
-        torch.save(obj, tmp_name)
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+        _empty_gpu_cache(device)
 
 
 def format_chat_prompt(user_msg: str, assistant_msg: Optional[str] = None) -> str:
@@ -337,6 +304,7 @@ class DeepScaleQATModule(nn.Module):
         self.routed_scale = float(self.tc["routed_scaling_factor"])
         self.top_k = int(self.tc["num_experts_per_tok"])
         self.layer_types = list(self.tc["layer_types"])
+        self._seq_cache: Dict[int, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
         # Pre-decode ALL Section 1 trunk tensors ONCE into CPU RAM (~11 GB out of 252 GB RAM -> instant H2D copy!)
         print("[DeepQAT] Pre-decoding Section 1 GPU trunk (~11 GB) into host RAM...", flush=True)
@@ -431,11 +399,14 @@ class DeepScaleQATModule(nn.Module):
         ent = self.expert_dir[(moe_layer, expert_id)]
         base = self.sec4_off + ent.body_offset
         body = self.mm[base : base + ent.body_bytes]
-        sq_xd_dn = torch.from_numpy(np.frombuffer(body[:3072], dtype=np.float16).astype(np.float32).copy()).to(self.device)
         gu_code = ID_TO_NAME[ent.gu_code_id]
         dn_code = ID_TO_NAME[ent.dn_code_id]
         gu_len = 18432 * SUPERBLOCK_BYTES[gu_code]
         dn_len = 9216 * SUPERBLOCK_BYTES[dn_code]
+        need_bytes = max(3072 + gu_len, ent.dn_offset + dn_len)
+        if len(body) < need_bytes:
+            raise ValueError(f"Truncated expert ({moe_layer}, {expert_id}): {len(body)} < {need_bytes}")
+        sq_xd_dn = torch.from_numpy(np.frombuffer(body[:3072], dtype=np.float16).astype(np.float32).copy()).to(self.device)
         w_gu = decode_sk_torch(body[3072 : 3072 + gu_len], gu_code, self.device).view(3072, 1536).to(torch.bfloat16)
         w_dn = decode_sk_torch(body[ent.dn_offset : ent.dn_offset + dn_len], dn_code, self.device).view(1536, 1536).to(torch.bfloat16)
         return w_gu, w_dn, sq_xd_dn
@@ -497,9 +468,21 @@ class DeepScaleQATModule(nn.Module):
         delta = signal * (gate + hc_scale.unsqueeze(0)) * (valid.sum(dim=-1) > 0).to(torch.float32).view(T, 1, 1)
         return (x.to(torch.float32) + delta).to(torch.bfloat16)
 
+    def _get_pos_and_masks(self, T: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        cached = self._seq_cache.get(T)
+        if cached is None:
+            pos = torch.arange(T, device=self.device, dtype=torch.int64)
+            i_idx = pos[:, None]
+            j_idx = pos[None, :]
+            causal = torch.where(j_idx <= i_idx, 0.0, float("-inf")).unsqueeze(0)
+            swa = torch.where((j_idx <= i_idx) & ((i_idx - j_idx) < self.swa_window), 0.0, float("-inf")).unsqueeze(0)
+            cached = (pos, causal, swa)
+            self._seq_cache[T] = cached
+        return cached
+
     def _run_layer(self, x: torch.Tensor, il: int, eng_cache: Dict[int, Tuple[torch.Tensor, torch.Tensor]]) -> torch.Tensor:
         T = x.shape[0]
-        pos = torch.arange(T, device=self.device, dtype=torch.int64)
+        pos, causal_mask, swa_mask = self._get_pos_and_masks(T)
         if il in self.engram_layers:
             rows_c, valid_c = eng_cache[il]
             x = self._apply_engram_cached(x, il, rows_c, valid_c)
@@ -525,10 +508,7 @@ class DeepScaleQATModule(nn.Module):
         q_full = torch.cat([q_nope, q_pe], dim=-1).transpose(0, 1)
         k_full = torch.cat([k_nope, k_pe.expand(T, n_head, self.qk_rope_dim)], dim=-1).transpose(0, 1)
         scores = torch.matmul(q_full.to(torch.float32), k_full.to(torch.float32).transpose(-2, -1)) / math.sqrt(self.qk_head_dim)
-        i_idx = torch.arange(T, device=self.device)[:, None]
-        j_idx = torch.arange(T, device=self.device)[None, :]
-        mask = torch.where((j_idx <= i_idx) & ((i_idx - j_idx) < self.swa_window), 0.0, float("-inf")) if is_swa else torch.where(j_idx <= i_idx, 0.0, float("-inf"))
-        scores = scores + mask.unsqueeze(0)
+        scores = scores + (swa_mask if is_swa else causal_mask)
         sinks = self.p(f"{pa}.learnable_sink_param", torch.float32).view(n_head, 1, 1).expand(n_head, T, 1)
         probs = torch.softmax(torch.cat([scores, sinks], dim=-1), dim=-1)[..., :-1].to(torch.bfloat16)
         attn = torch.matmul(probs, v.transpose(0, 1)).transpose(0, 1).reshape(T, n_head * self.v_head_dim)
@@ -651,6 +631,8 @@ def repack_section1_fast(orig_strata: Path, out_strata: Path, overrides: Dict[st
                 else:
                     fin.seek(s1_off + meta["offset"])
                     raw = fin.read(meta["bytes"])
+                    if len(raw) != meta["bytes"]:
+                        raise EOFError(f"Short read on trunk tensor {name}: expected {meta['bytes']} B, got {len(raw)} B")
                     fmt = meta["format"]
                 rem = sec1.length % 64
                 if rem:
@@ -788,6 +770,7 @@ def run_polish(
             perm = np.random.default_rng(100 + ep).permutation(len(teacher_recs))
             opt.zero_grad()
             ep_kls = []
+            valid_in_accum = 0
             for step_i, idx in enumerate(perm.tolist()):
                 rec = teacher_recs[idx]
                 logits = mod.forward_seq(train_seqs_np[idx], train_eng[idx], use_ckpt=True)
@@ -802,14 +785,17 @@ def run_polish(
                 if torch.isfinite(loss):
                     loss.backward()
                     ep_kls.append(float(kl.item()))
+                    valid_in_accum += 1
                 else:
                     print(f"  [DeepQAT WARN] Non-finite loss at epoch {ep+1} step {step_i+1}; skipping backward", flush=True)
 
                 if (step_i + 1) % accum_steps == 0 or (step_i + 1) == len(perm):
-                    torch.nn.utils.clip_grad_norm_(mod.tuned.parameters(), 1.0)
-                    opt.step()
-                    sched.step()
+                    if valid_in_accum > 0:
+                        torch.nn.utils.clip_grad_norm_(mod.tuned.parameters(), 1.0)
+                        opt.step()
+                        sched.step()
                     opt.zero_grad()
+                    valid_in_accum = 0
 
                 if (step_i + 1) % 12 == 0 or (step_i + 1) == len(perm):
                     run_kl = float(np.mean(ep_kls[-12:])) if ep_kls else float("nan")

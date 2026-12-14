@@ -85,7 +85,7 @@ inline LaunchDims compute_wave32_launch_dims(int64_t n_items,
     if (n_items <= 0) return dims;
     const int wpb = (waves_per_block > 0 && waves_per_block <= 16) ? waves_per_block : kDefaultWavesPerBlock;
     dims.block_x = static_cast<uint32_t>(wpb * kWave32Size);
-    const int64_t blocks = (n_items + wpb - 1) / wpb;
+    const int64_t blocks = (n_items - 1) / wpb + 1;
     dims.grid_x = (blocks > static_cast<int64_t>(max_grid_x)) ? max_grid_x : static_cast<uint32_t>(blocks);
     return dims;
 }
@@ -147,72 +147,47 @@ inline void prepare_query_int8_host(const float* q_idx, QsaIdxQueryInt8& dst) no
 
 namespace device {
 
+template <typename Dst, typename Src>
+__device__ __forceinline__ Dst load_bits(const Src* src) noexcept {
+    Dst v{};
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_memcpy(&v, src, sizeof(Dst));
+#else
+    std::memcpy(&v, src, sizeof(Dst));
+#endif
+    return v;
+}
+
 __device__ __forceinline__ float pos_inf_f32() noexcept {
     const uint32_t bits = 0x7f800000u;
-    float f = 0.0f;
-#if defined(__HIP_DEVICE_COMPILE__)
-    __builtin_memcpy(&f, &bits, sizeof(float));
-#else
-    std::memcpy(&f, &bits, sizeof(float));
-#endif
-    return f;
+    return load_bits<float>(&bits);
 }
 
 __device__ __forceinline__ float neg_inf_f32() noexcept {
     const uint32_t bits = 0xff800000u;
-    float f = 0.0f;
-#if defined(__HIP_DEVICE_COMPILE__)
-    __builtin_memcpy(&f, &bits, sizeof(float));
-#else
-    std::memcpy(&f, &bits, sizeof(float));
-#endif
-    return f;
+    return load_bits<float>(&bits);
 }
 
 __device__ __forceinline__ bool is_finite_f32(float x) noexcept {
-    uint32_t bits = 0;
-#if defined(__HIP_DEVICE_COMPILE__)
-    __builtin_memcpy(&bits, &x, sizeof(float));
-#else
-    std::memcpy(&bits, &x, sizeof(float));
-#endif
-    return (bits & 0x7f800000u) != 0x7f800000u;
+    return (load_bits<uint32_t>(&x) & 0x7f800000u) != 0x7f800000u;
 }
 
 // Align-2-safe packed 4-byte INT8 load (required because `QsaIdxBlockInt8Fp16` is 130 bytes).
 __device__ __forceinline__ int32_t load_i8x4_unaligned(const int8_t* ptr) noexcept {
-    int32_t v = 0;
-#if defined(__HIP_DEVICE_COMPILE__)
-    __builtin_memcpy(&v, ptr, sizeof(int32_t));
-#else
-    std::memcpy(&v, ptr, sizeof(int32_t));
-#endif
-    return v;
+    return load_bits<int32_t>(ptr);
 }
 
 // Signed 4-byte dot product: `c + sum_{i=0..3} int8(a[i]) * int8(b[i])`.
 // On RDNA3 `gfx1101` (and gfx11/12), uses native `v_dot4_i32_iu8` (`__builtin_amdgcn_sudot4`);
 // on AMDGCN targets exposing `v_dot4_i32_i8`, uses `__builtin_amdgcn_sdot4`.
 __device__ __forceinline__ int32_t dp4a_s8(int32_t a, int32_t b, int32_t c) noexcept {
-#if defined(__HIP_DEVICE_COMPILE__)
-#if (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+#if defined(__HIP_DEVICE_COMPILE__) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
      defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)) && \
     __has_builtin(__builtin_amdgcn_sudot4)
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
-#elif __has_builtin(__builtin_amdgcn_sdot4)
+#elif defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_sdot4)
     return __builtin_amdgcn_sdot4(a, b, c, false);
-#else
-    const uint32_t ua = static_cast<uint32_t>(a);
-    const uint32_t ub = static_cast<uint32_t>(b);
-    int32_t sum = c;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int32_t sa = static_cast<int32_t>(static_cast<int8_t>((ua >> (i * 8)) & 0xffu));
-        const int32_t sb = static_cast<int32_t>(static_cast<int8_t>((ub >> (i * 8)) & 0xffu));
-        sum += sa * sb;
-    }
-    return sum;
-#endif
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
     return __dp4a(a, b, c);
 #else
@@ -242,38 +217,31 @@ __device__ __forceinline__ int32_t abs_sum_i8x4(int32_t packed) noexcept {
 }
 
 // Wave32 XOR-butterfly reductions using `__shfl_xor_sync(0xffffffffu, ...)`.
+template <typename T>
+__device__ __forceinline__ T shfl_xor_w32(T v, int off) noexcept {
+#if defined(__CUDACC__) || defined(__shfl_xor_sync)
+    return __shfl_xor_sync(0xffffffffu, v, off);
+#else
+    return __shfl_xor(v, off, kWave32Size);
+#endif
+}
+
 __device__ __forceinline__ int32_t wave32_sum_i32(int32_t v) noexcept {
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-#if defined(__CUDACC__) || defined(__shfl_xor_sync)
-        v += __shfl_xor_sync(0xffffffffu, v, off);
-#else
-        v += __shfl_xor(v, off, kWave32Size);
-#endif
-    }
+    for (int off = 16; off > 0; off >>= 1) v += shfl_xor_w32(v, off);
     return v;
 }
 
 __device__ __forceinline__ float wave32_sum_f32(float v) noexcept {
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-#if defined(__CUDACC__) || defined(__shfl_xor_sync)
-        v += __shfl_xor_sync(0xffffffffu, v, off);
-#else
-        v += __shfl_xor(v, off, kWave32Size);
-#endif
-    }
+    for (int off = 16; off > 0; off >>= 1) v += shfl_xor_w32(v, off);
     return v;
 }
 
 __device__ __forceinline__ float wave32_max_f32(float v) noexcept {
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-#if defined(__CUDACC__) || defined(__shfl_xor_sync)
-        const float other = __shfl_xor_sync(0xffffffffu, v, off);
-#else
-        const float other = __shfl_xor(v, off, kWave32Size);
-#endif
+        const float other = shfl_xor_w32(v, off);
         v = (other > v) ? other : v;
     }
     return v;
@@ -281,13 +249,7 @@ __device__ __forceinline__ float wave32_max_f32(float v) noexcept {
 
 __device__ __forceinline__ uint32_t wave32_or_u32(uint32_t v) noexcept {
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-#if defined(__CUDACC__) || defined(__shfl_xor_sync)
-        v |= __shfl_xor_sync(0xffffffffu, v, off);
-#else
-        v |= __shfl_xor(v, off, kWave32Size);
-#endif
-    }
+    for (int off = 16; off > 0; off >>= 1) v |= shfl_xor_w32(v, off);
     return v;
 }
 
@@ -649,7 +611,7 @@ inline bool launch_qsa_idx8_filter_candidates(const QsaIndexerInt8Config& cfg,
         return false;
     }
     constexpr uint32_t kThreads = 256u;
-    const int64_t blocks = (n_blocks + kThreads - 1) / kThreads;
+    const int64_t blocks = (n_blocks - 1) / kThreads + 1;
     const uint32_t grid_x = (blocks > 65535) ? 65535u : static_cast<uint32_t>(blocks);
     qsa_idx8_filter_candidates_kernel<<<dim3(grid_x), dim3(kThreads), 0, stream>>>(
         d_upper_bounds, n_blocks, t_lb, d_already_selected,

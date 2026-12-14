@@ -67,23 +67,28 @@ __device__ __forceinline__ void split_scale_ue8m0(float scale, uint8_t& ue8m0, f
     m_d = __uint_as_float(sign_bit | (u & 0x007FFFFFu) | 0x3F800000u);
 }
 
+__device__ __forceinline__ bool mxfp8_tile_coords(int rows, int rows_pad, int nb, int kb_pad,
+                                                  uint8_t* __restrict__ out_sf, int& r, int& kb, int& lane) {
+    const int64_t w = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
+    lane = threadIdx.x & 31;
+    if (w >= (int64_t) rows_pad * kb_pad) return false;
+    r = (int) (w / kb_pad);
+    kb = (int) (w - (int64_t) r * kb_pad);
+    if (r >= rows || kb >= nb) {
+        if (lane == 0) out_sf[sf_swizzle_off(r, kb, kb_pad)] = 0x7Fu;
+        return false;
+    }
+    return true;
+}
+
 // One warp per 32-element block along K for rows [0..rows_pad):
 template <bool IS_BF16>
 __global__ void __launch_bounds__(256) quant_16_to_mxfp8_kernel(const uint16_t* __restrict__ in, int rows, int rows_pad,
                                                                 int K, int nb, int kb_pad,
                                                                 uint8_t* __restrict__ out_fp8,
                                                                 uint8_t* __restrict__ out_sf) {
-    const int64_t w = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
-    const int lane = threadIdx.x & 31;
-    const int64_t total_blocks = (int64_t) rows_pad * kb_pad;
-    if (w >= total_blocks) return;
-    const int r = (int) (w / kb_pad);
-    const int kb = (int) (w - (int64_t) r * kb_pad);
-
-    if (r >= rows || kb >= nb) {
-        if (lane == 0) out_sf[sf_swizzle_off(r, kb, kb_pad)] = 0x7Fu;
-        return;
-    }
+    int r, kb, lane;
+    if (!mxfp8_tile_coords(rows, rows_pad, nb, kb_pad, out_sf, r, kb, lane)) return;
 
     const size_t idx = (size_t) r * (size_t) K + (size_t) kb * 32u + (size_t) lane;
     const uint16_t raw = __ldg(in + idx);
@@ -107,17 +112,8 @@ __global__ void __launch_bounds__(256) dequant_q8_0_to_mxfp8_kernel(const uint8_
                                                                     int K, int nb, int kb_pad,
                                                                     uint8_t* __restrict__ out_fp8,
                                                                     uint8_t* __restrict__ out_sf) {
-    const int64_t wi = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
-    const int lane = threadIdx.x & 31;
-    const int64_t total_blocks = (int64_t) rows_pad * kb_pad;
-    if (wi >= total_blocks) return;
-    const int r = (int) (wi / kb_pad);
-    const int kb = (int) (wi - (int64_t) r * kb_pad);
-
-    if (r >= rows || kb >= nb) {
-        if (lane == 0) out_sf[sf_swizzle_off(r, kb, kb_pad)] = 0x7Fu;
-        return;
-    }
+    int r, kb, lane;
+    if (!mxfp8_tile_coords(rows, rows_pad, nb, kb_pad, out_sf, r, kb, lane)) return;
 
     const uint8_t* blk = w + ((size_t) r * (size_t) nb + (size_t) kb) * 34u;
     const uint16_t dh = __ldg(reinterpret_cast<const uint16_t*>(blk));
@@ -136,17 +132,8 @@ __global__ void __launch_bounds__(256) dequant_q6_k_to_mxfp8_kernel(const uint8_
                                                                     int K, int nb, int kb_pad,
                                                                     uint8_t* __restrict__ out_fp8,
                                                                     uint8_t* __restrict__ out_sf) {
-    const int64_t wi = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
-    const int lane = threadIdx.x & 31;
-    const int64_t total_blocks = (int64_t) rows_pad * kb_pad;
-    if (wi >= total_blocks) return;
-    const int r = (int) (wi / kb_pad);
-    const int kb = (int) (wi - (int64_t) r * kb_pad);
-
-    if (r >= rows || kb >= nb) {
-        if (lane == 0) out_sf[sf_swizzle_off(r, kb, kb_pad)] = 0x7Fu;
-        return;
-    }
+    int r, kb, lane;
+    if (!mxfp8_tile_coords(rows, rows_pad, nb, kb_pad, out_sf, r, kb, lane)) return;
 
     const int nsb = nb >> 3;
     const int sb = kb >> 3;
@@ -267,7 +254,8 @@ struct State {
     }
 
     bool init(void* workspace, size_t workspace_bytes) {
-        if (lt != nullptr) return !failed;
+        if (failed) return false;
+        if (lt != nullptr) return true;
         if (cublasLtCreate(&lt) != CUBLAS_STATUS_SUCCESS) {
             failed = true;
             return false;
@@ -320,16 +308,22 @@ struct State {
         }
     }
 
+    static bool calc_mxfp8_grid(int rows, int K, int& nb, int& kb_pad, int& rows_pad, unsigned& grid) {
+        if (rows <= 0 || K < 32) return false;
+        nb = K >> 5;
+        kb_pad = (nb + 3) & ~3;
+        rows_pad = (rows + 127) & ~127;
+        const int64_t grid_blocks = ((int64_t) rows_pad * kb_pad + 7) >> 3;
+        if (grid_blocks <= 0 || grid_blocks > 0x7fffffffLL) return false;
+        grid = (unsigned) grid_blocks;
+        return true;
+    }
+
     bool quantize_16(const uint16_t* src, bool is_bf16, int rows, int K, uint8_t* dst_fp8, uint8_t* dst_sf,
                      cudaStream_t s) {
-        if (rows <= 0 || K < 32) return false;
-        const int nb = K >> 5;
-        const int kb_pad = (nb + 3) & ~3;
-        const int rows_pad = (rows + 127) & ~127;
-        const int64_t total_blocks = (int64_t) rows_pad * kb_pad;
-        const int64_t grid_blocks = (total_blocks + 7) / 8;
-        if (grid_blocks <= 0 || grid_blocks > 0x7fffffffLL) return false;
-        const unsigned grid = (unsigned) grid_blocks;
+        int nb, kb_pad, rows_pad;
+        unsigned grid;
+        if (!calc_mxfp8_grid(rows, K, nb, kb_pad, rows_pad, grid)) return false;
         if (is_bf16) {
             quant_16_to_mxfp8_kernel<true><<<grid, 256, 0, s>>>(src, rows, rows_pad, K, nb, kb_pad, dst_fp8, dst_sf);
         } else {
@@ -341,15 +335,10 @@ struct State {
     bool direct_dequant_to_mxfp8(int ggml_type, const void* w_blocks, int rows, int K, uint8_t* dst_fp8,
                                  uint8_t* dst_sf, cudaStream_t s) {
         if (ggml_type != 8 && ggml_type != 14) return false;
-        if (rows <= 0 || K < 32) return false;
         if (ggml_type == 14 && (K & 255) != 0) return false;
-        const int nb = K >> 5;
-        const int kb_pad = (nb + 3) & ~3;
-        const int rows_pad = (rows + 127) & ~127;
-        const int64_t total_blocks = (int64_t) rows_pad * kb_pad;
-        const int64_t grid_blocks = (total_blocks + 7) / 8;
-        if (grid_blocks <= 0 || grid_blocks > 0x7fffffffLL) return false;
-        const unsigned grid = (unsigned) grid_blocks;
+        int nb, kb_pad, rows_pad;
+        unsigned grid;
+        if (!calc_mxfp8_grid(rows, K, nb, kb_pad, rows_pad, grid)) return false;
         if (ggml_type == 8) {
             dequant_q8_0_to_mxfp8_kernel<<<grid, 256, 0, s>>>(static_cast<const uint8_t*>(w_blocks), rows, rows_pad, K,
                                                               nb, kb_pad, dst_fp8, dst_sf);

@@ -2,6 +2,7 @@
 // Optimized for AMD RX 7800 XT (gfx1101, ROCm 10.2 HIP) + CUDA dual-GPU compatibility: O(1) cached capacity queries,
 // zero per-growth/per-shrink heap allocations, and live dynamic STRATA_Q4_ELASTIC_KEEP env toggle.
 #include "q4_kv_elastic.hpp"
+#include "q4_env.hpp"
 
 #include "strata/core/vmm.hpp"
 
@@ -68,6 +69,7 @@ bool KvElastic::init(const std::vector<Pool>& pools, int64_t init_cells, std::st
     Impl& I = *p_;
     if (!core::vmm_available()) { err = "elastic KV needs the driver's virtual memory API: not available"; return false; }
     I.gran = core::vmm_granularity();
+    if (I.gran == 0) { err = "elastic KV: invalid VMM granularity"; return false; }
     I.pools.reserve(pools.size());
     for (const Pool& sp : pools) {
         auto q = std::make_unique<Impl::P>();
@@ -82,7 +84,10 @@ bool KvElastic::init(const std::vector<Pool>& pools, int64_t init_cells, std::st
     return ensure(init_cells, err);
 }
 
-uint8_t* KvElastic::pool(int i) const { return p_->pools[static_cast<size_t>(i)]->range.base(); }
+uint8_t* KvElastic::pool(int i) const {
+    if (!p_ || i < 0 || static_cast<size_t>(i) >= p_->pools.size()) return nullptr;
+    return p_->pools[static_cast<size_t>(i)]->range.base();
+}
 
 int64_t KvElastic::cells_mapped() const { return p_->cached_cells; }
 uint64_t KvElastic::mapped_bytes() const { return p_->cached_mapped_bytes; }
@@ -152,11 +157,7 @@ void KvElastic::shrink_to_initial() {
     // (also 7.10 and 7.12 on gfx103x) the first device operation after that remap faults (illegal memory access, the next request dies).  The chunks now STAY mapped as KV: nothing is handed back and nothing is
     // remapped under the experts, the next growth reuses them, and the experts the KV took stay in pinned RAM (bounded by the largest context used, not by the number of requests).
     // STRATA_Q4_ELASTIC_KEEP=0 restores the hand-back dynamically (a runtime without the fault, e.g. ROCm 10.2).
-    if (src_) {
-        const char* e = std::getenv("STRATA_Q4_ELASTIC_KEEP");
-        const bool keep = !(e != nullptr && e[0] == '0');
-        if (keep) return;
-    }
+    if (src_ && env_default_on("STRATA_Q4_ELASTIC_KEEP")) return;
 #endif
     bool any = false;
     for (const auto& q : I.pools) any = any || q->mapped > q->init_chunks;

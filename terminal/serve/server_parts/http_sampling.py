@@ -13,6 +13,16 @@ from pathlib import Path
 
 SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "top_p", "top_k", "seed", "max_tokens",
                "experimental_speed_projection")
+_EFFORT_STD = frozenset(("none", "low", "medium", "high"))
+_EFFORT_HY4 = _EFFORT_STD | {"max"}
+
+
+def _is_finite_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _is_finite_int(value) -> bool:
+    return _is_finite_number(value) and value == int(value)
 
 
 def load_shared_settings(path, warn=print, *, hy4: bool = False) -> dict:
@@ -56,13 +66,13 @@ def clean_shared_defaults(d, hy4: bool = False) -> dict:
     for key, value in d.items():
         if value is None or value == "":
             continue
-        number = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+        number = _is_finite_number(value)
         if key == "reasoning_effort":
             if hy4 and value == "xhigh":
                 value = "max"
             elif hy4 and value == "no_think":
                 value = "none"
-            if value not in ("none", "low", "medium", "high") + (("max",) if hy4 else ()):    # Hy4's template also has max
+            if value not in (_EFFORT_HY4 if hy4 else _EFFORT_STD):    # Hy4's template also has max
                 raise ValueError("reasoning_effort: none, low, medium, high or max" if hy4
                                  else "reasoning_effort: none, low, medium or high")
         elif key == "temperature":
@@ -72,15 +82,15 @@ def clean_shared_defaults(d, hy4: bool = False) -> dict:
             if not number or not 0 < value <= 1:
                 raise ValueError("top_p: 0 < top_p <= 1")
         elif key == "top_k":
-            if not number or value != int(value) or not 1 <= value <= 64:
+            if not _is_finite_int(value) or not 1 <= value <= 64:
                 raise ValueError("top_k: an integer 1..64")
             value = int(value)
         elif key in ("seed", "max_tokens"):
-            if not number or value != int(value) or value <= 0:
+            if not _is_finite_int(value) or value <= 0:
                 raise ValueError(f"{key}: a positive integer")
             value = int(value)
         elif key == "reasoning_budget_tokens":                 # #123: 0 means no budget, so 0 is allowed here
-            if not number or value != int(value) or value < 0:
+            if not _is_finite_int(value) or value < 0:
                 raise ValueError("reasoning_budget_tokens: a whole number of tokens (0: no budget)")
             value = int(value)
         elif key == "experimental_speed_projection":
@@ -231,7 +241,7 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
     for key, value in block.items():
         if value is None:
             continue
-        number = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+        number = _is_finite_number(value)
         if key == "temperature":
             if not number or value < 0:
                 raise SystemExit(f"[strata] config sampling.temperature={value!r}: expected a number >= 0 (0 = greedy)")
@@ -245,27 +255,23 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                 raise SystemExit(f"[strata] config sampling.min_p={value!r}: expected 0 <= min_p <= 1")
             out[key] = float(value)
         elif key == "top_k":
-            if not number or value != int(value) or not 1 <= value <= 64:
+            if not _is_finite_int(value) or not 1 <= value <= 64:
                 raise SystemExit(f"[strata] config sampling.top_k={value!r}: the sampled path takes an integer 1..64")
             out[key] = int(value)
-        elif key == "presence_penalty":
+        elif key in ("presence_penalty", "frequency_penalty"):
             if not number or value < 0:
-                raise SystemExit(f"[strata] config sampling.presence_penalty={value!r}: expected a number >= 0")
-            out[key] = float(value)
-        elif key == "frequency_penalty":
-            if not number or value < 0:
-                raise SystemExit(f"[strata] config sampling.frequency_penalty={value!r}: expected a number >= 0")
+                raise SystemExit(f"[strata] config sampling.{key}={value!r}: expected a number >= 0")
             out[key] = float(value)
         elif key == "repetition_penalty":
             if not number or value <= 0:
                 raise SystemExit(f"[strata] config sampling.repetition_penalty={value!r}: expected a number > 0 (1 = off)")
             out[key] = float(value)
         elif key == "penalty_last_n":
-            if not number or value != int(value) or value < 0:
+            if not _is_finite_int(value) or value < 0:
                 raise SystemExit(f"[strata] config sampling.penalty_last_n={value!r}: expected a non-negative integer")
             out[key] = int(value)
         elif key == "seed":
-            if not number or value != int(value) or value <= 0:
+            if not _is_finite_int(value) or value <= 0:
                 raise SystemExit(f"[strata] config sampling.seed={value!r}: expected a positive integer")
             out[key] = int(value)
         elif key == "strata_tune":           # a saved tuning's per-request settings (strata_control/presets.py)
@@ -400,7 +406,7 @@ def asks_greedy(*layers) -> bool:
     for layer in layers:
         t = (layer or {}).get("temperature")
         if t is not None:
-            return isinstance(t, (int, float)) and not isinstance(t, bool) and math.isfinite(float(t)) and float(t) <= 0.0
+            return _is_finite_number(t) and float(t) <= 0.0
     return False
 
 
@@ -423,19 +429,23 @@ def _history_call_names(req) -> list:
             continue
         if message.get("role") == "tool":
             results[message.get("tool_call_id")] = _result_text(message.get("content"))
+        role = message.get("role")
         content = message.get("content")
-        for block in content if isinstance(content, list) else []:
-            if isinstance(block, dict) and block.get("type") == "tool_result":
-                results[block.get("tool_use_id")] = _result_text(block.get("content"))
-        if message.get("role") != "assistant":
+        if isinstance(content, list):
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                if btype == "tool_result":
+                    results[block.get("tool_use_id")] = _result_text(block.get("content"))
+                elif role == "assistant" and btype == "tool_use":
+                    calls.append((block.get("name"), block.get("id")))
+        if role != "assistant":
             continue
         for call in message.get("tool_calls") or []:
             fn = call.get("function") if isinstance(call, dict) else None
             calls.append((fn.get("name") if isinstance(fn, dict) else None,
                           call.get("id") if isinstance(call, dict) else None))
-        for block in content if isinstance(content, list) else []:
-            if isinstance(block, dict) and block.get("type") == "tool_use":
-                calls.append((block.get("name"), block.get("id")))
     items = req.get("input")
     for item in items if isinstance(items, list) else []:
         if isinstance(item, dict) and item.get("type") in ("function_call_output", "custom_tool_call_output"):
@@ -508,6 +518,16 @@ _TRACK14_BOOL_KEYS = (
 )
 
 
+def _parse_sampler_preset(container: dict) -> str | None:
+    raw_preset = container.get("sampler_preset") if "sampler_preset" in container else container.get("samplerPreset")
+    if raw_preset is None or not str(raw_preset).strip():
+        return None
+    preset = str(raw_preset).strip().lower()
+    if preset not in _TRACK14_SAMPLER_PRESETS:
+        raise ValueError(f"Invalid sampler preset {raw_preset!r}; expected one of {_TRACK14_SAMPLER_PRESETS}.")
+    return preset
+
+
 def apply_rx7800xt_autotune_request_overrides(req: dict, sampling: dict) -> dict:
     """Apply bounded Desktop ``rx7800xtAutoTune`` request hints without overriding explicit caller fields."""
     out = dict(sampling or {})
@@ -518,16 +538,11 @@ def apply_rx7800xt_autotune_request_overrides(req: dict, sampling: dict) -> dict
         return out
     if "temperature" not in out and req.get("temperature") is None:
         raw_temp = hint.get("temperature")
-        if isinstance(raw_temp, (int, float)) and not isinstance(raw_temp, bool) and math.isfinite(raw_temp):
+        if _is_finite_number(raw_temp):
             out["temperature"] = max(0.0, min(2.0, float(raw_temp)))
     if "sampler_preset" not in out and req.get("sampler_preset") is None:
-        raw_preset = hint.get("sampler_preset") if "sampler_preset" in hint else hint.get("samplerPreset")
-        if raw_preset is not None and str(raw_preset).strip():
-            preset = str(raw_preset).strip().lower()
-            if preset not in _TRACK14_SAMPLER_PRESETS:
-                raise ValueError(
-                    f"Invalid sampler preset {raw_preset!r}; expected one of {_TRACK14_SAMPLER_PRESETS}."
-                )
+        preset = _parse_sampler_preset(hint)
+        if preset is not None:
             out["sampler_preset"] = preset
     return out
 
@@ -584,13 +599,8 @@ def extract_mix_track1_4_request_options(req: dict) -> dict:
             if val:
                 out[bkey] = True
 
-    raw_preset = merged.get("sampler_preset") if "sampler_preset" in merged else merged.get("samplerPreset")
-    if raw_preset is not None and str(raw_preset).strip():
-        preset = str(raw_preset).strip().lower()
-        if preset not in _TRACK14_SAMPLER_PRESETS:
-            raise ValueError(
-                f"Invalid sampler preset {raw_preset!r}; expected one of {_TRACK14_SAMPLER_PRESETS}."
-            )
+    preset = _parse_sampler_preset(merged)
+    if preset is not None:
         out["sampler_preset"] = preset
 
     raw_ctx = merged.get("yarn_target_ctx") if "yarn_target_ctx" in merged else merged.get("yarnTargetCtx")

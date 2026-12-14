@@ -51,6 +51,19 @@ static_assert(kGfx1101WaveSize == 32, "RX 7800 XT (gfx1101) Wave32 exclusive");
 #include "kernels_gdn_hip_quad.cuh"
 #include "kernels_gdn_hip_wmma.cuh"
 #include "kernels_moe_qsa.cuh"
+
+inline int pf_env_int(const char* name, int def = 0) {
+    const char* v = std::getenv(name);
+    return v != nullptr ? std::atoi(v) : def;
+}
+inline bool pf_env_flag(const char* name, bool def = false) {
+    const char* v = std::getenv(name);
+    return v != nullptr ? (std::atoi(v) != 0) : def;
+}
+inline unsigned blocks_capped(int64_t n, int64_t cap) {
+    const int64_t b = (n + 255) >> 8;
+    return (unsigned) (b < cap ? b : cap);
+}
 }  // namespace
 
 void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
@@ -122,30 +135,32 @@ bool f16_range_read(float& max_abs, unsigned long long& over, bool reset) {
 
 void to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
     if (n <= 0) return;
-    to_f16_kernel<<<(unsigned) ((n + 255) / 256 < 4096 ? (n + 255) / 256 : 4096), 256, 0, (GpuStream) stream>>>(x, y, n);
+    to_f16_kernel<<<blocks_capped(n, 4096), 256, 0, (GpuStream) stream>>>(x, y, n);
     check("to_f16");
 }
 
 void round_f16(const float* x, float* y, int64_t n, void* stream) {
     if (n <= 0) return;
-    round_f16_kernel<<<(unsigned) ((n + 255) / 256 < 4096 ? (n + 255) / 256 : 4096), 256, 0, (GpuStream) stream>>>(x, y, n);
+    round_f16_kernel<<<blocks_capped(n, 4096), 256, 0, (GpuStream) stream>>>(x, y, n);
     check("round_f16");
 }
 
 void to_bf16(const float* x, uint16_t* y, int64_t n, void* stream, uint16_t* ylo) {
     if (n <= 0) return;
-    to_bf16_kernel<<<(unsigned) ((n + 255) / 256 < 4096 ? (n + 255) / 256 : 4096), 256, 0, (GpuStream) stream>>>(x, y, ylo, n);
+    to_bf16_kernel<<<blocks_capped(n, 4096), 256, 0, (GpuStream) stream>>>(x, y, ylo, n);
     check("to_bf16");
 }
 
 void gr_norm(const float* R, const float* w_norm, float eps, float* xn, uint16_t* xn16, int64_t T, void* stream,
              uint16_t* xn16_lo, bool f16img) {
+    if (T <= 0) return;
     gr_norm_kernel<<<(unsigned) (T * HC), 256, 0, (GpuStream) stream>>>(R, w_norm, eps, xn, xn16, xn16_lo, f16img ? 1 : 0);
     check("gr_norm");
 }
 
 void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
                 uint16_t* xn16_lo, int64_t ldx, bool f16img) {
+    if (T <= 0) return;
     gr_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (GpuStream) stream>>>(R, w_norm, eps, rs, xn16, xn16_lo,
                                                                              ldx > 0 ? ldx : D, f16img ? 1 : 0);
     check("gr_norm_rs");
@@ -153,6 +168,7 @@ void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint1
 
 void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
               int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
+    if (T <= 0) return;
     gr_mix_r_kernel<<<blocks_for(T * N), 256, 0, (GpuStream) stream>>>(R, rs, w_norm, gated, mixed, mixed16, T,
                                                                          mixed_h, mixed16_lo);
     check("gr_mix_r");
@@ -200,6 +216,7 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
 
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img) {
+    if (T <= 0) return;
     gr_write_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (GpuStream) stream>>>(R, bo, inj, inj_ld, w_norm_next, eps,
                                                                                     rs, xn16, xn16_lo,
                                                                                     ldx > 0 ? ldx : D, f16img ? 1 : 0);
@@ -209,44 +226,51 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
 void gr_write_cvec_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* v_l,
                            const float* s_l, const int* on, int mode, const float* w_norm_next, float eps, float* rs,
                            uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img) {
+    if (T <= 0) return;
     gr_write_cvec_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (GpuStream) stream>>>(
         R, bo, inj, inj_ld, v_l, s_l, on, mode, w_norm_next, eps, rs, xn16, xn16_lo, ldx > 0 ? ldx : D, f16img ? 1 : 0);
     check("gr_write_cvec_norm_rs");
 }
 
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo) {
+    if (T <= 0) return;
     gr_silu_kernel<<<blocks_for(T * LR), 256, 0, (GpuStream) stream>>>(lo, lo16, lo16_lo, T * LR);
     check("gr_silu");
 }
 
 void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream,
             uint16_t* mixed_h, uint16_t* mixed16_lo) {
+    if (T <= 0) return;
     gr_mix_kernel<<<blocks_for(T * N), 256, 0, (GpuStream) stream>>>(xn, gated, mixed, mixed16, T, mixed_h, mixed16_lo);
     check("gr_mix");
 }
 
 void gr_write(float* R, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream) {
+    if (T <= 0) return;
     gr_write_kernel<<<blocks_for(T * D), 256, 0, (GpuStream) stream>>>(R, bo, inj, inj_ld, T);
     check("gr_write");
 }
 
 void gr_broadcast(const float* e, float* R, int64_t T, void* stream) {
+    if (T <= 0) return;
     gr_broadcast_kernel<<<blocks_for(T * D), 256, 0, (GpuStream) stream>>>(e, R, T);
     check("gr_broadcast");
 }
 
 void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream) {
+    if (T <= 0) return;
     gdn_gates_kernel<<<blocks_for(T * HV), 256, 0, (GpuStream) stream>>>(ab, dt, ssm_a, gate, beta, T);
     check("gdn_gates");
 }
 
 void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream) {
-    static const bool serial = std::getenv("STRATA_GDN_CONV_SERIAL") != nullptr;   // the old walk (A/B)
+    if (T <= 0) return;
+    const bool serial = std::getenv("STRATA_GDN_CONV_SERIAL") != nullptr;   // the old walk (A/B)
     const GpuStream hs = (GpuStream) stream;
     if (serial || T <= CONV_TILE) {
         gdn_conv_kernel<<<C / 128, 128, 0, hs>>>(history, qkv, conv_w, h, T);
     } else {
-        static const int fused_mode = [] { const char* v = std::getenv("STRATA_GDN_CONVL2"); return v ? std::atoi(v) : 0; }();
+        const int fused_mode = pf_env_int("STRATA_GDN_CONVL2", 0);
         const bool fused = fused_mode != 0;
         if (fused_mode >= 2) {
             gdn_conv_w_kernel<<<dim3(C / 128, (unsigned) ((T + 4 * CONVW_TOK - 1) / (4 * CONVW_TOK))), 128, 0, hs>>>(
@@ -276,13 +300,13 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
                                 void* stream, int64_t ld16, bool with_out) {
     if (ld16 <= 0) ld16 = (int64_t) HV * S;
     const GpuStream hs = (GpuStream) stream;
-    static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;   // the one-block-per-head kernel (A/B)
+    const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;   // the one-block-per-head kernel (A/B)
 #if defined(__HIPCC__)
     if (variant == 0 || variant == 1) {
         // STRATA_GDN_CHUNKED=1 (opt-in, FP16) or STRATA_GDN_MMA=1 / STRATA_GDN_MMA_DEFAULT=1 (opt-in, BF16->FP32):
         // the chunked recurrence on gfx11 matrix cores (requires `with_out` because the scan fuses output norm).
-        static const bool chunked = gdn_chunked_env() != 0;
-        static const bool mma_bf16 = gdn_mma_bf16_on();
+        const bool chunked = gdn_chunked_env() != 0;
+        const bool mma_bf16 = gdn_mma_bf16_on();
         if ((chunked || mma_bf16) && !serial && with_out &&
             gdn_rec_wmma(state, h, gate, beta, z, gamma, eps, y, y16, T, hs, ld16)) {
             check(mma_bf16 ? "gdn_recurrence (chunked, BF16 WMMA)" : "gdn_recurrence (chunked, WMMA)");
@@ -312,14 +336,14 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
     }
     if (variant == 1) {
         if (T > 0) {
-            static const int pp = [] { const char* v = std::getenv("STRATA_GDN_PP"); return v ? std::atoi(v) : 0; }();
+            const int pp = pf_env_int("STRATA_GDN_PP", 0);
             if (pp == 2)
                 gdn_rec_quad2c_kernel<<<HV * (S / C2CB), QTH, 0, hs>>>(state, h, gate, beta, y, T);
             else if (pp)
                 gdn_rec_quad_pp_kernel<<<HV * (S / QCB), QTH, 0, hs>>>(state, h, gate, beta, y, T);
             else
                 gdn_rec_quad_kernel<<<HV * (S / QCB), QTH, 0, hs>>>(state, h, gate, beta, y, T);
-            static const bool noy = [] { const char* v = std::getenv("STRATA_GDN_NOY"); return v && std::atoi(v) != 0; }();
+            const bool noy = pf_env_flag("STRATA_GDN_NOY", false);
             if (with_out && noy)
                 gdn_out_norm_loop_kernel<false><<<(unsigned) std::min<int64_t>(T * HV, 4096), S, 0, hs>>>(
                     z, gamma, eps, y, y16, T * HV, ld16);
@@ -361,18 +385,18 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
     if ((serial && with_out) || T <= 0 || variant == 2) {
         gdn_rec_kernel<<<HV, dim3(S, RG), 0, hs>>>(state, h, gate, beta, z, gamma, eps, y, y16, T, ld16);
     } else {
-        static const bool pipe = [] { const char* v = std::getenv("STRATA_GDN_PIPELINE"); return v == nullptr || std::atoi(v) != 0; }();
+        const bool pipe = pf_env_flag("STRATA_GDN_PIPELINE", true);
         bool normed_any = false;   // the tensor-core scan wrote y16 (the norm kernel below is skipped)
 #if !defined(__HIPCC__)
-        static const bool chunked = [] { const char* v = std::getenv("STRATA_GDN_CHUNKED"); return v != nullptr && std::atoi(v) != 0; }();
-        static const bool tc = [] { const char* v = std::getenv("STRATA_GDN_TC"); return v != nullptr && std::atoi(v) != 0; }();
+        const bool chunked = pf_env_flag("STRATA_GDN_CHUNKED", false);
+        const bool tc = pf_env_flag("STRATA_GDN_TC", false);
         GdnProbe* pr = gdn_probe_get();
         const int force = pr ? pr->force : (int) kGdnAuto;
         int sel = kGdnNone, wanted = force;
         bool normed = false;   // the scan wrote y16 itself
         const char* why = "";
         const cudaStream_t cs = (cudaStream_t) stream;
-        static const bool tc_fuse = [] { const char* v = std::getenv("STRATA_GDN_TC_FUSE"); return v == nullptr || std::atoi(v) != 0; }();
+        const bool tc_fuse = pf_env_flag("STRATA_GDN_TC_FUSE", true);
         const GdnTcNorm tcn = {z, gamma, eps, y16, ld16};
         const int tcl = gdn_tc_tiles();
         const GdnTcNorm* tcnp = with_out && tc_fuse && tcl == 1 ? &tcn : nullptr;
@@ -406,7 +430,8 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
                 if (e == cudaSuccess) sel = kGdnTc;
                 else {   // the 99-KB cards (sm_86 / 89 / 120): the single-buffered v / T / P plan
                     if (pr) why = gdn_chunk_why(true, e, false);
-                    static const int tc_np = [] { const char* v = std::getenv("STRATA_GDN_TC_NP"); const int x = v ? std::atoi(v) : 3; return x == 1 || x == 2 ? x : 3; }();
+                    const int tc_np_raw = pf_env_int("STRATA_GDN_TC_NP", 3);
+                    const int tc_np = (tc_np_raw == 1 || tc_np_raw == 2) ? tc_np_raw : 3;
                     e = gdn_rec_tc(state, h, gate, beta, y, T, cs, true, tc_np, tcnp, tcl);
                     if (e == cudaSuccess) { sel = kGdnTcSplit; why = ""; normed = tcnp != nullptr; }
                 }
@@ -452,11 +477,15 @@ void gdn_recurrence_variant(int variant, float* state, const float* h, const flo
     gdn_recurrence_impl(variant, state, h, gate, beta, z, gamma, eps, y, y16, T, stream, ld16, /*with_out=*/true);
 }
 
+static int gdn_default_variant() {
+    const bool head = pf_env_flag("STRATA_GDN_HEAD", false);
+    const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;
+    return head && !serial ? 1 : 0;
+}
+
 void gdn_recurrence(float* state, const float* h, const float* gate, const float* beta, const float* z,
                     const float* gamma, float eps, float* y, uint16_t* y16, int64_t T, void* stream, int64_t ld16) {
-    static const bool head = [] { const char* v = std::getenv("STRATA_GDN_HEAD"); return v != nullptr && std::atoi(v) != 0; }();
-    static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;
-    gdn_recurrence_impl(head && !serial ? 1 : 0, state, h, gate, beta, z, gamma, eps, y, y16, T, stream, ld16, true);
+    gdn_recurrence_impl(gdn_default_variant(), state, h, gate, beta, z, gamma, eps, y, y16, T, stream, ld16, true);
 }
 
 bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state, const float* gate,
@@ -473,17 +502,16 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
 
 void gdn_recurrence_state_only(float* state, const float* h, const float* gate, const float* beta, float* y,
                                int64_t T, void* stream) {
-    static const bool head = [] { const char* v = std::getenv("STRATA_GDN_HEAD"); return v != nullptr && std::atoi(v) != 0; }();
-    static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;
-    gdn_recurrence_impl(head && !serial ? 1 : 0, state, h, gate, beta, nullptr, nullptr, 0.0f, y, nullptr, T,
+    gdn_recurrence_impl(gdn_default_variant(), state, h, gate, beta, nullptr, nullptr, 0.0f, y, nullptr, T,
                         stream, 0, /*with_out=*/false);
 }
 
 void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream) {
+    if (T <= 0) return;
     if (n_expert == 512)
-        route_kernel<16><<<(unsigned) ((T + 7) / 8), 256, 0, (GpuStream) stream>>>(logits, ids, weights, T);
+        route_kernel<16><<<(unsigned) ((T + 7) >> 3), 256, 0, (GpuStream) stream>>>(logits, ids, weights, T);
     else if (n_expert == 256)
-        route_kernel<8><<<(unsigned) ((T + 7) / 8), 256, 0, (GpuStream) stream>>>(logits, ids, weights, T);
+        route_kernel<8><<<(unsigned) ((T + 7) >> 3), 256, 0, (GpuStream) stream>>>(logits, ids, weights, T);
     else
         strata::kernels::router_top10(logits, (int) T, (int) n_expert, KU, ids, weights, stream);
     check("route");
@@ -530,6 +558,7 @@ void swiglu_split_f16(const float* gu, uint16_t* h16, int64_t rows, int n_ff, bo
 }
 
 void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream) {
+    if (n <= 0) return;
     swiglu_pair_kernel<<<blocks_for(n * FFC), 256, 0, (GpuStream) stream>>>(g, u, h16, n);
     check("swiglu_pair");
 }
@@ -547,66 +576,51 @@ __global__ void __launch_bounds__(256, 4) copy_f4_kernel(float4* __restrict__ ds
 
 void copy_f32_wide(float* dst, const float* src, int64_t n, void* stream) {
     if (n <= 0) return;
-    const int64_t n4 = n / 4, b = std::min<int64_t>((n4 + 255) / 256, 4096);
-    if (n4 > 0) copy_f4_kernel<<<(unsigned) b, 256, 0, (GpuStream) stream>>>((float4*) dst, (const float4*) src, n4);
-    if (n % 4) copy_i32((int32_t*) dst + n4 * 4, (const int32_t*) src + n4 * 4, n % 4, stream);
+    const int64_t n4 = n >> 2;
+    if (n4 > 0) copy_f4_kernel<<<blocks_capped(n4, 4096), 256, 0, (GpuStream) stream>>>((float4*) dst, (const float4*) src, n4);
+    if (n & 3) copy_i32((int32_t*) dst + (n4 << 2), (const int32_t*) src + (n4 << 2), n & 3, stream);
     check("copy_f32_wide");
 }
 
 void copy_i32(int32_t* dst, const int32_t* src, int64_t n, void* stream) {
     if (n <= 0) return;
-    const int64_t b = (n + 255) / 256;
-    copy_i32_kernel<<<(unsigned) (b < 256 ? b : 256), 256, 0, (GpuStream) stream>>>(dst, src, n);
+    copy_i32_kernel<<<blocks_capped(n, 256), 256, 0, (GpuStream) stream>>>(dst, src, n);
     check("copy_i32");
 }
 
 void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int64_t n, int64_t width, void* stream) {
-    if (n <= 0) return;
-    gather_rows16_kernel<<<blocks_for(n * (width / 8)), 256, 0, (GpuStream) stream>>>(x16, src, dst16, n, width);
+    if (n <= 0 || width < 8) return;
+    gather_rows16_kernel<<<blocks_for(n * (width >> 3)), 256, 0, (GpuStream) stream>>>(x16, src, dst16, n, width);
     check("gather_rows16");
 }
 
 namespace {
-__global__ void __launch_bounds__(256, 4) moe_combine_peer_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
-                                        const float* __restrict__ w, const float* __restrict__ shared,
-                                        const float* __restrict__ sg, const float* __restrict__ peer, int64_t rows_local,
-                                        float* __restrict__ bo, int64_t T) {
+template <typename PeerT>
+__global__ void __launch_bounds__(256, 4) moe_combine_peer_t_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
+                                          const float* __restrict__ w, const float* __restrict__ shared,
+                                          const float* __restrict__ sg, const PeerT* __restrict__ peer,
+                                          int64_t rows_local, float* __restrict__ bo, int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * N) return;
-    const int64_t t = i / N, d = i % N;
+    const int64_t t = i / N, d = i - t * N;
     float s = 0.0f;
 #pragma unroll
     for (int k = 0; k < KU; ++k) {
         const int32_t r = slot[t * KU + k];
         if (r < rows_local) s = fmaf(w[t * KU + k], Dm[(int64_t) r * N + d], s);
     }
-    bo[i] = (s + peer[i]) + shared[i] * sigm(sg[t]);
+    const float pv = std::is_same_v<PeerT, uint16_t> ? __half2float(__ushort_as_half((uint16_t) peer[i])) : (float) peer[i];
+    bo[i] = (s + pv) + shared[i] * sigm(sg[t]);
 }
 
 __global__ void __launch_bounds__(256, 4) peer_scatter_add_kernel(float* __restrict__ sum, const float* __restrict__ rows,
                                         const float* __restrict__ wk, const int32_t* __restrict__ pair, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * N) return;
-    const int64_t r = i / N, d = i % N;
+    const int64_t r = i / N, d = i - r * N;
     const int32_t p = pair[r];
     float* o = sum + (int64_t) (p / KU) * N + d;
     *o = fmaf(wk[p], rows[i], *o);
-}
-
-__global__ void __launch_bounds__(256, 4) moe_combine_peer16_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
-                                          const float* __restrict__ w, const float* __restrict__ shared,
-                                          const float* __restrict__ sg, const uint16_t* __restrict__ peer16,
-                                          int64_t rows_local, float* __restrict__ bo, int64_t T) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= T * N) return;
-    const int64_t t = i / N, d = i % N;
-    float s = 0.0f;
-#pragma unroll
-    for (int k = 0; k < KU; ++k) {
-        const int32_t r = slot[t * KU + k];
-        if (r < rows_local) s = fmaf(w[t * KU + k], Dm[(int64_t) r * N + d], s);
-    }
-    bo[i] = (s + __half2float(__ushort_as_half(peer16[i]))) + shared[i] * sigm(sg[t]);
 }
 
 __global__ void __launch_bounds__(256, 4) peer_gather_add_kernel(float* __restrict__ sum, const float* __restrict__ rows, int64_t r0,
@@ -643,8 +657,9 @@ __global__ void __launch_bounds__(256, 4) f16_to_f32_wide_kernel(float4* __restr
 
 void moe_combine_peer16(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg,
                         const uint16_t* peer16, int64_t rows_local, float* bo, int64_t T, void* stream) {
-    moe_combine_peer16_kernel<<<blocks_for(T * N), 256, 0, (GpuStream) stream>>>(Dm, slot, w, shared, sg, peer16,
-                                                                                    rows_local, bo, T);
+    if (T <= 0) return;
+    moe_combine_peer_t_kernel<uint16_t><<<blocks_for(T * N), 256, 0, (GpuStream) stream>>>(Dm, slot, w, shared, sg, peer16,
+                                                                                           rows_local, bo, T);
     check("moe_combine_peer16");
 }
 
@@ -663,16 +678,18 @@ void sums_to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
 }
 
 void f16_to_f32_wide(float* dst, const uint16_t* src, int64_t n, void* stream) {
-    if (n <= 0) return;
-    f16_to_f32_wide_kernel<<<blocks_for(n / 8), 256, 0, (GpuStream) stream>>>(reinterpret_cast<float4*>(dst),
-                                                                                 reinterpret_cast<const uint4*>(src), n / 8);
+    const int64_t n8 = n >> 3;
+    if (n8 <= 0) return;
+    f16_to_f32_wide_kernel<<<blocks_for(n8), 256, 0, (GpuStream) stream>>>(reinterpret_cast<float4*>(dst),
+                                                                           reinterpret_cast<const uint4*>(src), n8);
     check("f16_to_f32_wide");
 }
 
 void moe_combine_peer(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg,
                       const float* peer, int64_t rows_local, float* bo, int64_t T, void* stream) {
-    moe_combine_peer_kernel<<<blocks_for(T * N), 256, 0, (GpuStream) stream>>>(Dm, slot, w, shared, sg, peer, rows_local,
-                                                                                  bo, T);
+    if (T <= 0) return;
+    moe_combine_peer_t_kernel<float><<<blocks_for(T * N), 256, 0, (GpuStream) stream>>>(Dm, slot, w, shared, sg, peer,
+                                                                                        rows_local, bo, T);
     check("moe_combine_peer");
 }
 
@@ -684,6 +701,7 @@ void peer_scatter_add(float* sum, const float* rows, const float* wk, const int3
 
 void moe_combine(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
                  int64_t T, void* stream, const float* row_sd) {
+    if (T <= 0) return;
 #ifndef STRATA_W_NO_COMB
     if (((reinterpret_cast<uintptr_t>(Dm) | reinterpret_cast<uintptr_t>(shared) | reinterpret_cast<uintptr_t>(bo)) & 15) == 0) {
         moe_combine4_kernel<<<blocks_for(T * (N / 4)), 256, 0, (GpuStream) stream>>>(
@@ -726,6 +744,7 @@ void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, 
 
 void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t pos0,
           const strata::kernels::RopeScaling& scaling, void* stream) {
+    if (T <= 0 || heads <= 0) return;
     if (const char* why = strata::kernels::rope_scaling_invalid(scaling)) {
         std::fprintf(stderr, "prefill rope: invalid rope scaling: %s\n", why);
         std::exit(1);
@@ -771,11 +790,13 @@ void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, in
 }
 
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {
+    if (T <= 0) return;
     split_q_kernel<<<blocks_for(T * 24 * 256), 256, 0, (GpuStream) stream>>>(q_full, q, T);
     check("split_q");
 }
 
 void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t ld16) {
+    if (T <= 0) return;
     gate_attn_kernel<<<blocks_for(T * 24 * 256), 256, 0, (GpuStream) stream>>>(attn, q_full, out16, T,
                                                                                  ld16 > 0 ? ld16 : 24 * 256);
     check("gate_attn");

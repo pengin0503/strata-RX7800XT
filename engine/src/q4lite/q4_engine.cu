@@ -55,8 +55,9 @@ void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, in
     const Q4Cfg& c = m.cfg;
     const int lb = il * c.n_exp;
     const int P = N * c.top_k;
-    static const bool use_fused = strata::core::resolve_fusion_flag("STRATA_Q4_FUSED", /*fallback_mega_fuse=*/true);   // the three-kernel chain is faster at N = 1 (KEXP: 33-43 us vs 52-58 us)
-    if (use_fused && N == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
+    // Dynamic fusion toggle (zero static const caching; only checked on N == 1 decode)
+    if (N == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe) &&
+        strata::core::resolve_fusion_flag("STRATA_Q4_FUSED", /*fallback_mega_fuse=*/true)) {
         gpu::moe_experts_fused(m.d_sec4, m.d_experts, lb, d_idx, c.top_k, c.D, c.I_moe, d_xr, 0.0f, false, d_gu, d_ye, ms.ctr, m.d_slab_ptrs, s);
     } else if (ms.tc && N >= ms.tc_min_n && ms.gw.perm && tc_codes_ok(m, ms)) {
         gpu::grouped_tc_route(ms.gw, d_idx, P, s);
@@ -210,18 +211,16 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     if (!cu_ok(cudaSetDevice(opt.device), "cudaSetDevice", err)) return false;
 #if !defined(STRATA_USE_HIP)
     {   // STRATA_Q4_D_PDL=1: programmatic dependent launch (sm_90+) for the kernels that use launch_pdl (Ling's single-token GEMVs, the hc up/mix kernel)
-        const char* pd = std::getenv("STRATA_Q4_D_PDL");
         int ccmaj = 0;
         cudaDeviceGetAttribute(&ccmaj, cudaDevAttrComputeCapabilityMajor, opt.device);
-        if (pd && pd[0] == '1' && ccmaj >= 9) strata::ling32::gpu::g_pdl_on = true;
+        if (env_starts_one("STRATA_Q4_D_PDL") && ccmaj >= 9) strata::ling32::gpu::g_pdl_on = true;
     }
 #endif
 #if defined(STRATA_USE_HIP)
     {   // AMD wave32 WMMA (gfx11 / gfx12): the trunk projections of prompt batches go through Ling's WMMA GEMM (exact integer weights, group-scaled hi/lo activations, tc mode 2), as the Ling engine's defaults do;
         // other AMD targets (RDNA2) keep the dp4a / float GEMV.  STRATA_Q4_TC_MIN_N=0 turns it off, n > 0 sets the batch size from which it is used.
         if (hip_gfx11_or_12) {
-            const char* e = std::getenv("STRATA_Q4_TC_MIN_N");
-            ling32::gpu::g_tc_min_n = e ? std::atoi(e) : 16;
+            ling32::gpu::g_tc_min_n = env_int("STRATA_Q4_TC_MIN_N", 16);
             ling32::gpu::g_tc_mode = 2;
             if (hip_gfx12) {
                 if (ling32::gpu::g_w2_nt == 0) ling32::gpu::g_w2_nt = 4;
@@ -261,12 +260,11 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     bool has_ple = false;
     for (const Layer& l : model.layers) has_ple = has_ple || l.ple.present;
     I.has_ple = has_ple;
-    const char* graph_env = std::getenv("STRATA_Q4_GRAPH");
 #if defined(STRATA_USE_HIP)
     // HIP graphs cost more than they save on RDNA3 (gfx1101): off unless STRATA_Q4_GRAPH=1
-    I.graphs = graph_env != nullptr && graph_env[0] == '1';
+    I.graphs = env_starts_one("STRATA_Q4_GRAPH");
 #else
-    I.graphs = graph_env == nullptr || graph_env[0] != '0';
+    I.graphs = env_default_on("STRATA_Q4_GRAPH");
 #endif
     if (has_ple) {
         const size_t pe = static_cast<size_t>(c.ple_dim);
@@ -287,7 +285,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     if (!dalloc(&I.rctr, 32, "router ctr", err)) return fail_init();
     if (!cu_ok(cudaMemsetAsync(I.rctr, 0, 32 * sizeof(unsigned int), I.s), "router ctr memset", err)) return fail_init();
     if (!gpu::grouped_alloc(I.moe.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed"; return fail_init(); }
-    if (const char* gm = std::getenv("STRATA_Q4_D_GRP")) opt.moe_tc_min_n = std::atoi(gm);   // routed experts of windows with at least this many tokens: the grouped kernels (each selected expert read once for all its tokens); default 16
+    opt.moe_tc_min_n = env_int("STRATA_Q4_D_GRP", opt.moe_tc_min_n);   // routed experts of windows with at least this many tokens: the grouped kernels (each selected expert read once for all its tokens); default 16
     if (opt.moe_tc_min_tokens < 0) opt.moe_tc_min_tokens = env_int("STRATA_Q4_MOE_TC_MIN_N", 64);
     if (opt.moe_tc_mode < 0) opt.moe_tc_mode = env_int("STRATA_Q4_MOE_TC_MODE", 0);
     I.moe.tc_min_n = opt.moe_tc_min_tokens;
@@ -364,10 +362,10 @@ bool Q4Engine::select_slot(int k) {
 void Q4Engine::destroy() {
     if (!p_) return;
     Impl& I = *p_;
-    if (g_ple_calls > 0 && std::getenv("STRATA_Q4_TIMING")) { std::fprintf(stderr, "q4lite timing: PLE gather (host) %.1f us per single-token forward over %ld calls\n", 1000.0 * g_ple_ms / g_ple_calls, g_ple_calls); g_ple_calls = 0; g_ple_ms = 0; }
+    if (g_ple_calls > 0 && env_set("STRATA_Q4_TIMING")) { std::fprintf(stderr, "q4lite timing: PLE gather (host) %.1f us per single-token forward over %ld calls\n", 1000.0 * g_ple_ms / g_ple_calls, g_ple_calls); g_ple_calls = 0; g_ple_ms = 0; }
     for (cudaGraphExec_t g : I.gexec) if (g) cudaGraphExecDestroy(g);
     I.gexec.clear();
-    for (size_t k = 1; k < I.slots.size(); ++k) {
+    for (size_t k = 0; k < I.slots.size(); ++k) {
         for (cudaGraphExec_t g : I.slots[k].gexec) if (g) cudaGraphExecDestroy(g);
         I.slots[k].gexec.clear();
         if (I.slots[k].hist && I.slots[k].hist != I.ple_hist) cudaFree(I.slots[k].hist);
@@ -482,6 +480,7 @@ std::string Q4Engine::profile_report(bool reset) {
 }
 
 bool Q4Engine::last_streams(std::vector<float>& out, int rows, std::string& err) {
+    if (!p_ || !m_ || rows < 0) { err = "last_streams: invalid engine state or rows"; return false; }
     const size_t HD = m_->cfg.hcD();
     out.resize(static_cast<size_t>(rows) * HD);
     if (!cu_ok(cudaMemcpyAsync(out.data(), p_->h, out.size() * sizeof(float), cudaMemcpyDeviceToHost, p_->s), "streams D2H", err)) return false;
@@ -515,7 +514,7 @@ bool Q4Engine::forward_batch(const int* slots, const int* ids, int B, std::vecto
     I.hint.clear();
     // the routed experts of a batched step: the tensor-core grouped kernels from 8 rows (the scalar grouped ones are slow for 16..63 rows: 16 slots 141 -> 206 tok/s, 32 slots 226 -> 380);
     // an explicit STRATA_Q4_MOE_TC_MIN_N keeps the user's value
-    const bool tc_env = std::getenv("STRATA_Q4_MOE_TC_MIN_N") != nullptr;
+    const bool tc_env = env_set("STRATA_Q4_MOE_TC_MIN_N");
     const int tc_saved = I.moe.tc_min_n;
     if (!tc_env && B >= 8) I.moe.tc_min_n = std::min(tc_saved, 8);
     I.batch = true;
@@ -547,8 +546,9 @@ bool Q4Engine::forward_segments(const int* slots, const int* lens, const int* wa
         if (lens[j] < 1) { err = "forward_segments: an empty segment"; return false; }
         I.sg_row0[j] = N;
         I.sg_pos[j] = slot_pos(k);
+        if (lens[j] > opt.max_tokens - N) { err = "forward_segments: too many tokens in one pass (at most " + std::to_string(opt.max_tokens) + ")"; return false; }
         N += lens[j];
-        if (I.sg_pos[j] + lens[j] > opt.max_ctx) { err = "forward_segments: context full in slot " + std::to_string(k); return false; }
+        if (lens[j] > opt.max_ctx - I.sg_pos[j]) { err = "forward_segments: context full in slot " + std::to_string(k); return false; }
         if (want[j]) I.sg_lrow.push_back(N - 1);
     }
     nl = static_cast<int>(I.sg_lrow.size());

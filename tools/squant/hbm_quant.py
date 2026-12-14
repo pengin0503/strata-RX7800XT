@@ -20,9 +20,31 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import torch
 
-from .codecs import QK_S, S125_CODEBOOK, SUB_G, SUPERBLOCK_BYTES, encode_sk
+from .codecs import QK_S, S125_CODEBOOK, SUPERBLOCK_BYTES, decode_sk, encode_sk
 
 _H64_CACHE: Dict[str, torch.Tensor] = {}
+_S125_CB_CACHE: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_s125_codebook(device: torch.device | str) -> Tuple[torch.Tensor, torch.Tensor]:
+    key = str(device)
+    if key not in _S125_CB_CACHE:
+        cb = torch.from_numpy(S125_CODEBOOK.astype(np.float32)).to(device)
+        cb_n2 = (cb * cb).sum(dim=1)
+        _S125_CB_CACHE[key] = (cb, cb_n2)
+    return _S125_CB_CACHE[key]
+
+
+def _s8_subscales_gpu(W_sb: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    amax_sub = W_sb.abs().amax(dim=2)
+    amax_sb = amax_sub.amax(dim=1)
+    D_f16 = (amax_sb / 127.0).clamp(max=65504.0).to(torch.float16)
+    D_eff = D_f16.to(torch.float32)
+    denom = torch.where(amax_sb > 0.0, amax_sb, torch.ones_like(amax_sb)).unsqueeze(-1)
+    u = torch.clamp(torch.round(amax_sub / denom * 255.0), 0, 255).to(torch.uint8)
+    u = torch.where((amax_sub > 0.0) & (u == 0), torch.ones_like(u), u)
+    eff = D_eff.unsqueeze(-1) * (u.to(torch.float32) / 255.0)
+    return D_f16, u, eff
 
 
 def get_h64(device: torch.device | str) -> torch.Tensor:
@@ -159,17 +181,19 @@ def gptq_flip_quantize_sk_gpu(
     """
     M, K = W_in.shape
     assert K % QK_S == 0
+    if block_size <= 0:
+        raise ValueError(f"block_size must be positive, got {block_size}")
     W = W_in.to(torch.float32).clone()
+    if not torch.isfinite(W).all():
+        W = torch.nan_to_num(W, nan=0.0, posinf=0.0, neginf=0.0)
     Hd, Hinv_U = precomputed_H if precomputed_H is not None else damped_cholesky_inv(H, damp_frac=0.01)
     H_diag = torch.diag(Hd).clamp(min=1e-8)
 
     if code_name in ("S1.25", "S1.5"):
         # For 1.25-bit and 1.5-bit codes: run Block-LDL propagation on columns with ternary/4D-lattice projection,
         # then pack via exact codecs.encode_sk (guaranteed wire-format bit-exact!).
-        # Compute per-256 super-block target scales upfront, then propagate GPTQ error block-by-block
         Q_out = torch.zeros_like(W)
-        cb = torch.from_numpy(S125_CODEBOOK.astype(np.float32)).to(W.device)  # [32, 4]
-        cb_n2 = (cb * cb).sum(dim=1)  # [32]
+        cb, cb_n2 = _get_s125_codebook(W.device)
         for i1 in range(0, K, QK_S):
             i2 = i1 + QK_S
             W_blk = W[:, i1:i2].clone()  # [M, 256]
@@ -225,7 +249,6 @@ def gptq_flip_quantize_sk_gpu(
                 W[:, i2:] -= Err @ Hinv_U[i1:i2, i2:]
 
         raw = encode_sk(Q_out.cpu().numpy(), code_name)
-        from .codecs import decode_sk
         deq = torch.from_numpy(decode_sk(raw, code_name).reshape(M, K)).to(W.device)
         return deq, raw
 
@@ -240,14 +263,7 @@ def gptq_flip_quantize_sk_gpu(
     W_sb = W.reshape(M * n_sb_row, 4, 64)
     h_sb = H_diag.reshape(n_sb_row, 4, 64).unsqueeze(0).expand(M, -1, -1, -1).reshape(M * n_sb_row, 4, 64)
     if is_s8:
-        amax_sub = W_sb.abs().amax(dim=2)
-        amax_sb = amax_sub.amax(dim=1)
-        D_f16 = (amax_sb / 127.0).clamp(max=65504.0).to(torch.float16)
-        D_eff = D_f16.to(torch.float32)
-        denom = torch.where(amax_sb > 0.0, amax_sb, torch.ones_like(amax_sb)).unsqueeze(-1)
-        u = torch.clamp(torch.round(amax_sub / denom * 255.0), 0, 255).to(torch.uint8)
-        u = torch.where((amax_sub > 0.0) & (u == 0), torch.ones_like(u), u)
-        eff = D_eff.unsqueeze(-1) * (u.to(torch.float32) / 255.0)
+        D_f16, u, eff = _s8_subscales_gpu(W_sb)
     else:
         D_f16, u, eff = _optimal_subscales_gpu(W_sb, bits, h_diag_sb=h_sb)
 
@@ -293,24 +309,24 @@ def gptq_flip_quantize_sk_gpu(
     # Pick best improving flip per row in parallel across all M rows simultaneously!
     if max_flips > 0 and not is_s8:
         Q_deq = (Q_int.to(torch.float32) - half) * S_col
-        g = (Q_deq - W_in.to(torch.float32)) @ Hd  # [M, K]
+        g = (Q_deq - W) @ Hd  # [M, K]
         step2_Hjj = (S_col * S_col) * H_diag.unsqueeze(0)  # [M, K]
         row_idx = torch.arange(M, device=W.device)
+        zero_g = torch.zeros(1, device=W.device, dtype=g.dtype)
         for _ in range(max_flips):
             can_up = Q_int < (levels - 1)
             can_dn = Q_int > 0
             two_sg = 2.0 * S_col * g
-            dL_up = torch.where(can_up, step2_Hjj + two_sg, torch.zeros_like(g))
-            dL_dn = torch.where(can_dn, step2_Hjj - two_sg, torch.zeros_like(g))
-            best_dL_per_col = torch.minimum(dL_up, dL_dn)
-            min_dL, best_j = best_dL_per_col.min(dim=1)  # [M]
+            dL_up = torch.where(can_up, step2_Hjj + two_sg, zero_g)
+            dL_dn = torch.where(can_dn, step2_Hjj - two_sg, zero_g)
+            min_dL, best_j = torch.minimum(dL_up, dL_dn).min(dim=1)  # [M]
             improve = min_dL < -1e-9
             if not improve.any():
                 break
             active_rows = row_idx[improve]
             active_j = best_j[improve]
             go_up = dL_up[active_rows, active_j] <= dL_dn[active_rows, active_j]
-            dq = torch.where(go_up, torch.ones_like(active_j, dtype=torch.int16), -torch.ones_like(active_j, dtype=torch.int16))
+            dq = torch.where(go_up, 1, -1).to(torch.int16)
             Q_int[active_rows, active_j] += dq
             delta_w = dq.to(torch.float32) * S_col[active_rows, active_j]  # [A]
             # Rank-1 update to gradient g[active_rows] += delta_w[:, None] * Hd[active_j, :]
@@ -319,48 +335,9 @@ def gptq_flip_quantize_sk_gpu(
     else:
         Q_deq = Q_int.to(torch.float32) * S_col if is_s8 else (Q_int.to(torch.float32) - half) * S_col
 
-    # Step D: Pack exact .strata v1.0 wire bytes matching codecs.py bit-for-bit!
+    # Step D: Pack exact .strata v1.0 wire bytes via pure-GPU batch packer
     n_sb = M * n_sb_row
-    hdr = np.empty((n_sb, 6), dtype=np.uint8)
-    hdr[:, :2] = D_f16.cpu().numpy().view(np.uint8).reshape(n_sb, 2)
-    hdr[:, 2:6] = u.cpu().numpy().reshape(n_sb, 4)
-
-    if is_s8:
-        pl = Q_int.to(torch.int8).cpu().numpy().reshape(n_sb, QK_S).view(np.uint8)
-    else:
-        q_np = Q_int.to(torch.uint8).cpu().numpy().reshape(n_sb, QK_S)
-        if bits == 2:
-            q4 = q_np.reshape(n_sb, 64, 4)
-            pl = q4[:, :, 0] | (q4[:, :, 1] << 2) | (q4[:, :, 2] << 4) | (q4[:, :, 3] << 6)
-        elif bits == 3:
-            lo_b = (q_np & 0x03).reshape(n_sb, 64, 4)
-            p_lo = lo_b[:, :, 0] | (lo_b[:, :, 1] << 2) | (lo_b[:, :, 2] << 4) | (lo_b[:, :, 3] << 6)
-            hi_b = ((q_np >> 2) & 0x01).reshape(n_sb, 32, 8)
-            p_hi = np.zeros((n_sb, 32), dtype=np.uint8)
-            for b in range(8):
-                p_hi |= hi_b[:, :, b] << b
-            pl = np.concatenate([p_lo, p_hi], axis=1)
-        elif bits == 4:
-            q2 = q_np.reshape(n_sb, 128, 2)
-            pl = q2[:, :, 0] | (q2[:, :, 1] << 4)
-        elif bits == 5:
-            lo_b = (q_np & 0x0F).reshape(n_sb, 128, 2)
-            p_lo = lo_b[:, :, 0] | (lo_b[:, :, 1] << 4)
-            hi_b = ((q_np >> 4) & 0x01).reshape(n_sb, 32, 8)
-            p_hi = np.zeros((n_sb, 32), dtype=np.uint8)
-            for b in range(8):
-                p_hi |= hi_b[:, :, b] << b
-            pl = np.concatenate([p_lo, p_hi], axis=1)
-        elif bits == 6:
-            lo_b = (q_np & 0x0F).reshape(n_sb, 128, 2)
-            p_lo = lo_b[:, :, 0] | (lo_b[:, :, 1] << 4)
-            hi_b = ((q_np >> 4) & 0x03).reshape(n_sb, 64, 4)
-            p_hi = hi_b[:, :, 0] | (hi_b[:, :, 1] << 2) | (hi_b[:, :, 2] << 4) | (hi_b[:, :, 3] << 6)
-            pl = np.concatenate([p_lo, p_hi], axis=1)
-        else:
-            raise ValueError(code_name)
-
-    raw_bytes = np.concatenate([hdr, pl], axis=1).tobytes()
+    raw_bytes = _pack_sk_gpu_batch(D_f16.view(1, n_sb), u.view(1, n_sb, 4), Q_int.unsqueeze(0), code_name)[0]
     assert len(raw_bytes) == n_sb * SUPERBLOCK_BYTES[code_name]
     return Q_deq, raw_bytes
 
@@ -420,36 +397,32 @@ def _pack_sk_gpu_batch(
     elif code_name in ("S2_K", "S3_K", "S4_K", "S5_K", "S6_K"):
         bits = int(code_name[1])
         q_u8 = Q_int.to(torch.uint8).reshape(B, n_sb, QK_S)
+
+        def _pack2(t: torch.Tensor) -> torch.Tensor:
+            v = t.view(B, n_sb, 64, 4)
+            return v[..., 0] | (v[..., 1] << 2) | (v[..., 2] << 4) | (v[..., 3] << 6)
+
+        def _pack4(t: torch.Tensor) -> torch.Tensor:
+            v = t.view(B, n_sb, 128, 2)
+            return v[..., 0] | (v[..., 1] << 4)
+
+        def _pack1(t: torch.Tensor) -> torch.Tensor:
+            v = t.view(B, n_sb, 32, 8)
+            return (
+                v[..., 0] | (v[..., 1] << 1) | (v[..., 2] << 2) | (v[..., 3] << 3)
+                | (v[..., 4] << 4) | (v[..., 5] << 5) | (v[..., 6] << 6) | (v[..., 7] << 7)
+            )
+
         if bits == 2:
-            q4 = q_u8.view(B, n_sb, 64, 4)
-            pl = q4[..., 0] | (q4[..., 1] << 2) | (q4[..., 2] << 4) | (q4[..., 3] << 6)
+            pl = _pack2(q_u8)
         elif bits == 3:
-            lo_b = (q_u8 & 0x03).view(B, n_sb, 64, 4)
-            p_lo = lo_b[..., 0] | (lo_b[..., 1] << 2) | (lo_b[..., 2] << 4) | (lo_b[..., 3] << 6)
-            hi_b = ((q_u8 >> 2) & 0x01).view(B, n_sb, 32, 8)
-            p_hi = (
-                hi_b[..., 0] | (hi_b[..., 1] << 1) | (hi_b[..., 2] << 2) | (hi_b[..., 3] << 3)
-                | (hi_b[..., 4] << 4) | (hi_b[..., 5] << 5) | (hi_b[..., 6] << 6) | (hi_b[..., 7] << 7)
-            )
-            pl = torch.cat([p_lo, p_hi], dim=2)
+            pl = torch.cat([_pack2(q_u8 & 0x03), _pack1((q_u8 >> 2) & 0x01)], dim=2)
         elif bits == 4:
-            q2 = q_u8.view(B, n_sb, 128, 2)
-            pl = q2[..., 0] | (q2[..., 1] << 4)
+            pl = _pack4(q_u8)
         elif bits == 5:
-            lo_b = (q_u8 & 0x0F).view(B, n_sb, 128, 2)
-            p_lo = lo_b[..., 0] | (lo_b[..., 1] << 4)
-            hi_b = ((q_u8 >> 4) & 0x01).view(B, n_sb, 32, 8)
-            p_hi = (
-                hi_b[..., 0] | (hi_b[..., 1] << 1) | (hi_b[..., 2] << 2) | (hi_b[..., 3] << 3)
-                | (hi_b[..., 4] << 4) | (hi_b[..., 5] << 5) | (hi_b[..., 6] << 6) | (hi_b[..., 7] << 7)
-            )
-            pl = torch.cat([p_lo, p_hi], dim=2)
+            pl = torch.cat([_pack4(q_u8 & 0x0F), _pack1((q_u8 >> 4) & 0x01)], dim=2)
         elif bits == 6:
-            lo_b = (q_u8 & 0x0F).view(B, n_sb, 128, 2)
-            p_lo = lo_b[..., 0] | (lo_b[..., 1] << 4)
-            hi_b = ((q_u8 >> 4) & 0x03).view(B, n_sb, 64, 4)
-            p_hi = hi_b[..., 0] | (hi_b[..., 1] << 2) | (hi_b[..., 2] << 4) | (hi_b[..., 3] << 6)
-            pl = torch.cat([p_lo, p_hi], dim=2)
+            pl = torch.cat([_pack4(q_u8 & 0x0F), _pack2((q_u8 >> 4) & 0x03)], dim=2)
     elif code_name == "S1.5":
         # Q_int in {-1, 0, +1} -> shift +1 into {0, 1, 2}, pad 256 -> 260 with 1s
         q_pad = torch.ones((B, n_sb, 260), device=dev, dtype=torch.int32)
@@ -496,6 +469,8 @@ def gptq_flip_quantize_sk_batch_gpu(
     """
     B, M, K = W_in.shape
     assert K % QK_S == 0
+    if block_size <= 0:
+        raise ValueError(f"block_size must be positive, got {block_size}")
     dev = W_in.device
     n_sb_row = K // QK_S
     n_sb = M * n_sb_row
@@ -544,8 +519,9 @@ def gptq_flip_quantize_sk_batch_gpu(
 
     if code_name == "S1.25":
         W = W_in.to(torch.float32).clone()
-        cb = torch.from_numpy(S125_CODEBOOK.astype(np.float32)).to(dev)  # [32, 4]
-        cb_n2 = (cb * cb).sum(dim=1)  # [32]
+        if not torch.isfinite(W).all():
+            W = torch.nan_to_num(W, nan=0.0, posinf=0.0, neginf=0.0)
+        cb, cb_n2 = _get_s125_codebook(dev)
         idx_all = torch.zeros((B, M, K // 4), device=dev, dtype=torch.int16)
         D_list, u_list, fq_list = [], [], []
         for i1 in range(0, K, QK_S):
@@ -607,17 +583,13 @@ def gptq_flip_quantize_sk_batch_gpu(
     half = 127.0 if is_s8 else (levels - 1) / 2.0
 
     W = W_in.to(torch.float32).clone()
+    if not torch.isfinite(W).all():
+        W = torch.nan_to_num(W, nan=0.0, posinf=0.0, neginf=0.0)
+    W_orig = W.clone() if (max_flips > 0 and not is_s8) else None
     W_sb = W.reshape(B * n_sb, 4, 64)
     h_sb = H_diag.reshape(B, 1, n_sb_row, 4, 64).expand(B, M, n_sb_row, 4, 64).reshape(B * n_sb, 4, 64)
     if is_s8:
-        amax_sub = W_sb.abs().amax(dim=2)
-        amax_sb = amax_sub.amax(dim=1)
-        D_f16 = (amax_sb / 127.0).clamp(max=65504.0).to(torch.float16)
-        D_eff = D_f16.to(torch.float32)
-        denom = torch.where(amax_sb > 0.0, amax_sb, torch.ones_like(amax_sb)).unsqueeze(-1)
-        u = torch.clamp(torch.round(amax_sub / denom * 255.0), 0, 255).to(torch.uint8)
-        u = torch.where((amax_sub > 0.0) & (u == 0), torch.ones_like(u), u)
-        eff = D_eff.unsqueeze(-1) * (u.to(torch.float32) / 255.0)
+        D_f16, u, eff = _s8_subscales_gpu(W_sb)
     else:
         D_f16, u, eff = _optimal_subscales_gpu(W_sb, bits, h_diag_sb=h_sb)
 
@@ -654,18 +626,19 @@ def gptq_flip_quantize_sk_batch_gpu(
     # Batched MACaQ Analytical Hessian Flip Refinement across all B*M rows simultaneously!
     if max_flips > 0 and not is_s8:
         Q_deq = (Q_int.to(torch.float32) - half) * S_col
-        g = torch.bmm(Q_deq - W_in.to(torch.float32), Hd).reshape(B * M, K)
+        g = torch.bmm(Q_deq - W_orig, Hd).reshape(B * M, K)
         Q_flat = Q_int.reshape(B * M, K)
         S_flat = S_col.reshape(B * M, K)
         step2_Hjj = (S_col * S_col * H_diag.unsqueeze(1)).reshape(B * M, K)
         row_idx = torch.arange(B * M, device=dev)
         row_b = torch.arange(B, device=dev).repeat_interleave(M)
+        zero_g = torch.zeros(1, device=dev, dtype=g.dtype)
         for _ in range(max_flips):
             can_up = Q_flat < (levels - 1)
             can_dn = Q_flat > 0
             two_sg = 2.0 * S_flat * g
-            dL_up = torch.where(can_up, step2_Hjj + two_sg, torch.zeros_like(g))
-            dL_dn = torch.where(can_dn, step2_Hjj - two_sg, torch.zeros_like(g))
+            dL_up = torch.where(can_up, step2_Hjj + two_sg, zero_g)
+            dL_dn = torch.where(can_dn, step2_Hjj - two_sg, zero_g)
             min_dL, best_j = torch.minimum(dL_up, dL_dn).min(dim=1)
             improve = min_dL < -1e-9
             if not improve.any():
@@ -674,7 +647,7 @@ def gptq_flip_quantize_sk_batch_gpu(
             aj = best_j[improve]
             ab = row_b[ar]
             go_up = dL_up[ar, aj] <= dL_dn[ar, aj]
-            dq = torch.where(go_up, torch.ones_like(aj, dtype=torch.int16), -torch.ones_like(aj, dtype=torch.int16))
+            dq = torch.where(go_up, 1, -1).to(torch.int16)
             Q_flat[ar, aj] += dq
             delta_w = dq.to(torch.float32) * S_flat[ar, aj]
             g[ar] += delta_w.unsqueeze(1) * Hd[ab, aj]

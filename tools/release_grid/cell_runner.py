@@ -21,7 +21,9 @@ from __future__ import annotations
 
 import argparse
 import ast
+from collections import deque
 import glob
+import operator
 import http.server
 import json
 import math
@@ -103,6 +105,12 @@ CAUSES = [
     (r"tokenizer is missing|tokenizer.*not found", "the model's tokenizer files are missing (they are downloaded beside the model; a box without DNS cannot)"),
 ]
 
+_COMPILED_CAUSES = [(re.compile(pat, re.I), name) for pat, name in CAUSES]
+_CALC_EXPR_RE = re.compile(r"[0-9+\-*/(). %]+")
+_SWAP_MACOS_RE = re.compile(r"used = ([\d.]+)([MG])")
+_STATUS_KEY_RE = re.compile(r"expert|hit|cache|vram|resident|offload|slots", re.I)
+_HTTP_URL_RE = re.compile(r"^https?://")
+
 
 # --------------------------------------------------------------------------------------------------------------------
 # small helpers
@@ -132,7 +140,7 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
             f.write(data)
             f.flush()
         os.replace(tmp_name, path)
-    except Exception:
+    except BaseException:
         try:
             os.unlink(tmp_name)
         except OSError:
@@ -147,21 +155,16 @@ def atomic_write_text(path: Path, text: str) -> None:
 def tail(path, n=40):
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
-            return "".join(f.readlines()[-n:])
+            return "".join(deque(f, maxlen=n))
     except OSError:
         return ""
 
 
 def find_cause(*texts) -> str:
     blob = "\n".join(t for t in texts if t)
-    for pat, name in CAUSES:
-        m = re.search(pat, blob, re.I)
-        if m:
-            line = ""
-            for ln in blob.splitlines():
-                if re.search(pat, ln, re.I):
-                    line = ln.strip()
-                    break
+    for rx, name in _COMPILED_CAUSES:
+        if rx.search(blob):
+            line = next((ln.strip() for ln in blob.splitlines() if rx.search(ln)), "")
             return "%s [%s]" % (name, clip(line, 160))
     return ""
 
@@ -262,6 +265,27 @@ def has_repetition(text: str, n=12, times=5) -> bool:
     return False
 
 
+_BIN_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+}
+_UNARY_OPS = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+
+
+def _eval_arith(node):
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return node.value
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
+        return _UNARY_OPS[type(node.op)](_eval_arith(node.operand))
+    if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
+        return _BIN_OPS[type(node.op)](_eval_arith(node.left), _eval_arith(node.right))
+    raise ValueError("unsupported arithmetic expression")
+
+
 def run_tool(name, args):
     try:
         if name == "list_notes":
@@ -275,10 +299,9 @@ def run_tool(name, args):
             return ", ".join(hits) or "no note contains '%s'" % w
         if name == "calculator":
             expr = str(args.get("expression", ""))
-            if not re.fullmatch(r"[0-9+\-*/(). %]+", expr):
+            if not _CALC_EXPR_RE.fullmatch(expr):
                 return "error: only numbers and + - * / ( ) are allowed"
-            tree = ast.parse(expr, mode="eval")
-            return str(eval(compile(tree, "<calc>", "eval"), {"__builtins__": {}}, {}))  # noqa: S307 (only digits and operators got through the regex)
+            return str(_eval_arith(ast.parse(expr, mode="eval").body))
     except Exception as e:  # noqa: BLE001
         return "error: %s" % e
     return "error: unknown tool %s" % name
@@ -296,7 +319,7 @@ def step(status, reason=None, **kw):
 
 
 def check_first_chat(api: Api, profile: dict):
-    answers, texts, wrong, empty = [], [], 0, 0
+    answers, texts, empty = [], [], 0
     for q, pats in QUESTIONS:
         r = api.chat([{"role": "user", "content": q}], temperature=0, max_tokens=int(profile.get("answer_tokens", 200)),
                      timeout=float(profile.get("request_timeout_s", 900)))
@@ -307,8 +330,6 @@ def check_first_chat(api: Api, profile: dict):
         ok = all(re.search(p, text.lower()) for p in pats)
         if not text.strip():
             empty += 1
-        elif not ok:
-            wrong += 1
         answers.append({"q": q, "a": clip(text, 160), "ok": ok, "finish": r.get("finish")})
     right = sum(1 for a in answers if a["ok"])
     need = int(profile.get("min_correct", 5))
@@ -458,7 +479,7 @@ def run_checks(api: Api, profile: dict, steps: dict, deadline: float):
     else:
         s4, cpt, rate4 = check_needle(api, int(profile.get("small_tokens", 4000)), profile, "4K", cpt, "4k-%d" % int(now()))
         steps["prompt_4k"] = s4
-        if rate4:
+        if isinstance(rate4, (int, float)) and not isinstance(rate4, bool) and math.isfinite(rate4) and rate4 > 0:
             numbers["prefill_4k_tps"] = round(rate4, 1)
         # 32K only when the projected time fits the step budget
         big = int(profile.get("big_tokens", 30000))
@@ -476,7 +497,7 @@ def run_checks(api: Api, profile: dict, steps: dict, deadline: float):
             else:
                 s32, cpt, rate32 = check_needle(api, big, profile, "32K", cpt, "32k-%d" % int(now()))
                 steps["prompt_32k"] = s32
-                if rate32:
+                if isinstance(rate32, (int, float)) and not isinstance(rate32, bool) and math.isfinite(rate32) and rate32 > 0:
                     numbers["prefill_32k_tps"] = round(rate32, 1)
     # agent
     if time_left() < 120:
@@ -546,13 +567,13 @@ def meminfo() -> dict:
     return out
 
 
-def swap_used_gib() -> float:
-    mi = meminfo()
+def swap_used_gib(mi: dict | None = None) -> float:
+    mi = meminfo() if mi is None else mi
     if mi:
         return max(0.0, mi.get("SwapTotal", 0.0) - mi.get("SwapFree", 0.0))
     try:                                                      # macOS
         out = subprocess.run(["sysctl", "-n", "vm.swapusage"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10).stdout
-        m = re.search(r"used = ([\d.]+)([MG])", out)
+        m = _SWAP_MACOS_RE.search(out)
         if m:
             return float(m.group(1)) / (1024.0 if m.group(2) == "M" else 1.0)
     except Exception:  # noqa: BLE001
@@ -597,7 +618,8 @@ class Guard(threading.Thread):
 
     def run(self):
         while not self._halt.wait(3.0):
-            avail = meminfo().get("MemAvailable")
+            mi = meminfo()
+            avail = mi.get("MemAvailable")
             if avail is not None:
                 self.min_seen = avail if self.min_seen is None else min(self.min_seen, avail)
                 if self.min_free and avail < self.min_free:
@@ -609,7 +631,7 @@ class Guard(threading.Thread):
                 if rss > self.rss_cap:
                     self.trip("memory cap: the engine holds %.1f GiB of anonymous RAM (cap %.1f GiB)" % (rss, self.rss_cap))
                     return
-            grown = swap_used_gib() - self.base_swap
+            grown = swap_used_gib(mi) - self.base_swap
             if self.max_swap is not None and grown > self.max_swap:
                 self.trip("memory guard: swap grew by %.2f GiB (limit %.2f)" % (grown, self.max_swap))
                 return
@@ -727,7 +749,7 @@ class Hog:
                     raise RuntimeError("the VRAM hog stopped: " + clip(tail(log, 3), 200))
                 time.sleep(1)
             self.held_mib = hold
-        except Exception:
+        except BaseException:
             self.stop()
             raise
 
@@ -778,7 +800,7 @@ def engine_facts(elog: str, api: "Api"):
             if isinstance(v, dict):
                 for k, x in v.items():
                     walk(prefix + "." + str(k) if prefix else str(k), x, depth + 1)
-            elif isinstance(v, (int, float, str)) and re.search(r"expert|hit|cache|vram|resident|offload|slots", prefix, re.I):
+            elif isinstance(v, (int, float, str)) and _STATUS_KEY_RE.search(prefix):
                 flat[prefix] = v
         walk("", data)
         status[path] = dict(list(flat.items())[:30])
@@ -826,7 +848,7 @@ def run_cell(spec: dict, out_root: Path) -> dict:
     try:
         # ---- feed
         feed = spec["feed"]
-        if not re.match(r"^https?://", feed):
+        if not _HTTP_URL_RE.match(feed):
             feed_server = FeedServer(os.path.expanduser(feed))
             feed = feed_server.url
         env["STRATA_UPDATE_FEED"] = feed
@@ -838,7 +860,6 @@ def run_cell(spec: dict, out_root: Path) -> dict:
         if mark.exists() and os.path.exists(strata):
             steps["install"] = step(PASS, note="already installed by an earlier cell of this pass", version=mark.read_text(encoding="utf-8", errors="replace").strip())
         else:
-            t0 = now()
             inst = grid_dir / ("install-%s.sh" % label)
             try:
                 with urllib.request.urlopen(feed + "/install.sh", timeout=120) as r:
@@ -958,7 +979,6 @@ def run_cell(spec: dict, out_root: Path) -> dict:
                                        agent_turns=profile.get("usage_agent_turns", 20), parallel_levels=profile.get("usage_parallel", "1,2,4,8"))
             res["usage"] = ur
             steps["usage"] = step(PASS if ur["verdict"] == PASS else FAIL, None if ur["verdict"] == PASS else "usage cases failed: " + ", ".join(k for k, v in ur["cases"].items() if v["verdict"] == FAIL))
-        stop_server()
     except StopCell:
         pass
     except Exception as e:  # noqa: BLE001 (a bug in the cell must not end the whole pass)
@@ -995,7 +1015,6 @@ def main(argv=None) -> int:
     plan = json.loads(Path(a.plan).read_text(encoding="utf-8"))
     out = Path(os.path.expanduser(a.out))
     only = set(a.only.split(",")) if a.only else None
-    worst = 0
     for spec in plan["cells"]:
         if only and spec["cell"] not in only:
             continue
@@ -1004,7 +1023,6 @@ def main(argv=None) -> int:
         say("== %s -> %s (%s s)%s" % (spec["cell"], r.get("verdict"), r.get("seconds"),
                                       "" if r.get("verdict") != FAIL else ": " + "; ".join(
                                           "%s: %s" % (k, v.get("reason")) for k, v in r["steps"].items() if v.get("status") == FAIL)[:300]))
-        worst = max(worst, 1 if r.get("verdict") == FAIL else 0)
     say("PLAN-DONE")
     return 0                                   # a failed cell is a result, not a failed job
 

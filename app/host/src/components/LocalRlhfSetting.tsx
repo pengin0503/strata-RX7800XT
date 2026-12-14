@@ -112,18 +112,56 @@ function clampAlpha(value: number): number {
   return Math.min(1, Math.max(0, Math.round(value * 100) / 100));
 }
 
-function kldTierTone(tier: KldTierCode): { color: string; background: string } {
-  switch (tier) {
-    case 'GOLD_AUTO_ACCEPT':
-      return { color: '#14532d', background: '#dcfce7' };
-    case 'SILVER_ACCEPTABLE':
-      return { color: '#78350f', background: '#fef3c7' };
-    case 'REJECT':
-      return { color: '#7f1d1d', background: '#fee2e2' };
-    case 'OFF':
-    default:
-      return { color: '#334155', background: '#e2e8f0' };
-  }
+const KLD_TIER_TONES: Record<KldTierCode, { color: string; background: string }> = {
+  GOLD_AUTO_ACCEPT: { color: '#14532d', background: '#dcfce7' },
+  SILVER_ACCEPTABLE: { color: '#78350f', background: '#fef3c7' },
+  REJECT: { color: '#7f1d1d', background: '#fee2e2' },
+  OFF: { color: '#334155', background: '#e2e8f0' },
+};
+
+const ROW_BETWEEN = { justifyContent: 'space-between' } as const;
+
+function clampPct(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.min(100, Math.max(0, Math.round(value * 100)))
+    : 0;
+}
+
+function mergeStatus(prev: LocalRlhfStatus, data?: Partial<LocalRlhfStatus> | null): LocalRlhfStatus {
+  const enabled = data?.enabled === true;
+  const legacy = data as { alphaRlvr?: number; autoTest?: boolean } | null | undefined;
+  const rawAlpha =
+    typeof data?.hybridAlpha === 'number'
+      ? data.hybridAlpha
+      : typeof legacy?.alphaRlvr === 'number'
+        ? legacy.alphaRlvr
+        : prev.hybridAlpha;
+  const rawRlvr =
+    typeof data?.rlvrEnabled === 'boolean'
+      ? data.rlvrEnabled
+      : typeof legacy?.autoTest === 'boolean'
+        ? legacy.autoTest
+        : prev.rlvrEnabled;
+  const nextPairCount =
+    typeof data?.pairCount === 'number' && Number.isFinite(data.pairCount) && data.pairCount >= 0
+      ? Math.floor(data.pairCount)
+      : prev.pairCount;
+  return {
+    ...prev,
+    ...data,
+    enabled,
+    rlvrEnabled: enabled && rawRlvr === true,
+    hybridAlpha: clampAlpha(rawAlpha),
+    pairCount: nextPairCount,
+    rewardModelStatus: typeof data?.rewardModelStatus === 'string' && data.rewardModelStatus ? data.rewardModelStatus : prev.rewardModelStatus,
+    activeAdapter: data?.activeAdapter ?? null,
+    abMode: data?.abMode ?? prev.abMode ?? 'all_turns',
+    deltaKld: enabled ? (typeof data?.deltaKld === 'number' && Number.isFinite(data.deltaKld) ? data.deltaKld : prev.deltaKld ?? 0) : 0,
+    kldTier: data?.kldTier ?? (enabled ? prev.kldTier : DEFAULT_STATUS.kldTier),
+    adaptiveBon: data?.adaptiveBon ?? prev.adaptiveBon,
+    rsd: data?.rsd ?? prev.rsd,
+    vram: data?.vram ?? prev.vram,
+  };
 }
 
 /**
@@ -144,42 +182,6 @@ export function LocalRlhfSetting() {
   const refreshController = useRef<AbortController | null>(null);
 
   const isEnabled = status.enabled === true;
-
-  const mergeStatus = (prev: LocalRlhfStatus, data?: Partial<LocalRlhfStatus> | null): LocalRlhfStatus => {
-    const enabled = data?.enabled === true;
-    const rawAlpha =
-      typeof data?.hybridAlpha === 'number'
-        ? data.hybridAlpha
-        : typeof (data as { alphaRlvr?: number } | null | undefined)?.alphaRlvr === 'number'
-          ? (data as { alphaRlvr: number }).alphaRlvr
-          : prev.hybridAlpha;
-    const rawRlvr =
-      typeof data?.rlvrEnabled === 'boolean'
-        ? data.rlvrEnabled
-        : typeof (data as { autoTest?: boolean } | null | undefined)?.autoTest === 'boolean'
-          ? (data as { autoTest: boolean }).autoTest
-          : prev.rlvrEnabled;
-    const nextPairCount =
-      typeof data?.pairCount === 'number' && Number.isFinite(data.pairCount) && data.pairCount >= 0
-        ? Math.floor(data.pairCount)
-        : prev.pairCount;
-    return {
-      ...prev,
-      ...data,
-      enabled,
-      rlvrEnabled: enabled && rawRlvr === true,
-      hybridAlpha: clampAlpha(rawAlpha),
-      pairCount: nextPairCount,
-      rewardModelStatus: typeof data?.rewardModelStatus === 'string' && data.rewardModelStatus ? data.rewardModelStatus : prev.rewardModelStatus,
-      activeAdapter: data?.activeAdapter ?? null,
-      abMode: data?.abMode ?? prev.abMode ?? 'all_turns',
-      deltaKld: enabled ? (typeof data?.deltaKld === 'number' && Number.isFinite(data.deltaKld) ? data.deltaKld : prev.deltaKld ?? 0) : 0,
-      kldTier: data?.kldTier ?? (enabled ? prev.kldTier : DEFAULT_STATUS.kldTier),
-      adaptiveBon: data?.adaptiveBon ?? prev.adaptiveBon,
-      rsd: data?.rsd ?? prev.rsd,
-      vram: data?.vram ?? prev.vram,
-    };
-  };
 
   const refreshStatus = async (signal?: AbortSignal, expectedSeq?: number) => {
     const data = await api.get<Partial<LocalRlhfStatus>>(ROUTES.status, signal);
@@ -320,13 +322,11 @@ export function LocalRlhfSetting() {
   const alphaPercent = Math.round(safeAlpha * 100);
   const abPercent = 100 - alphaPercent;
   const kldTier = status.kldTier ?? DEFAULT_STATUS.kldTier!;
-  const tierTone = kldTierTone(isEnabled ? kldTier.tier : 'OFF');
+  const tierTone = KLD_TIER_TONES[isEnabled ? kldTier.tier : 'OFF'] ?? KLD_TIER_TONES.OFF;
   const rawBonN = status.adaptiveBon?.scheduledN;
   const bonScheduledN = isEnabled ? (typeof rawBonN === 'number' && Number.isFinite(rawBonN) && rawBonN >= 1 ? Math.floor(rawBonN) : 4) : 1;
-  const rawAccept = status.rsd?.acceptRate;
-  const rsdAcceptPct = typeof rawAccept === 'number' && Number.isFinite(rawAccept) ? Math.min(100, Math.max(0, Math.round(rawAccept * 100))) : 0;
-  const rawSavings = status.rsd?.estimatedFlopsSavingsRatio;
-  const rsdSavingsPct = typeof rawSavings === 'number' && Number.isFinite(rawSavings) ? Math.min(100, Math.max(0, Math.round(rawSavings * 100))) : 0;
+  const rsdAcceptPct = clampPct(status.rsd?.acceptRate);
+  const rsdSavingsPct = clampPct(status.rsd?.estimatedFlopsSavingsRatio);
   const rawCap = status.vram?.safeCapMiB;
   const safeCapMiB = typeof rawCap === 'number' && Number.isFinite(rawCap) && rawCap > 0 ? Math.round(rawCap) : 14848;
   const rawHeadroom = status.vram?.headroom?.headroomMiB;
@@ -413,11 +413,11 @@ export function LocalRlhfSetting() {
         </label>
 
         <div className="stack xs" role="region" aria-label="ローカル RLHF 状態">
-          <div className="row" style={{ justifyContent: 'space-between' }}>
+          <div className="row" style={ROW_BETWEEN}>
             <span className="muted">A/B 比較モード</span>
             <strong>{isEnabled ? `全ターン比較 (${status.abMode ?? 'all_turns'})` : '無効 (OFF)'}</strong>
           </div>
-          <div className="row" style={{ justifyContent: 'space-between' }}>
+          <div className="row" style={ROW_BETWEEN}>
             <span className="muted">Adaptive BoN / RSD 状態</span>
             <strong>
               {isEnabled
@@ -425,7 +425,7 @@ export function LocalRlhfSetting() {
                 : '待機中 (OFF・N=1)'}
             </strong>
           </div>
-          <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+          <div className="row" style={{ ...ROW_BETWEEN, alignItems: 'center' }}>
             <span className="muted">Fixed-Baseline ΔKLD ゲート</span>
             <span
               style={{
@@ -439,7 +439,7 @@ export function LocalRlhfSetting() {
               {isEnabled ? (kldTier.label || 'OFF (ΔKLD = 0)') : 'OFF (ΔKLD = 0)'}
             </span>
           </div>
-          <div className="row" style={{ justifyContent: 'space-between' }}>
+          <div className="row" style={ROW_BETWEEN}>
             <span className="muted">RX 7800 XT 安全 VRAM 上限</span>
             <strong>
               {typeof headroomMiB === 'number'
@@ -447,15 +447,15 @@ export function LocalRlhfSetting() {
                 : `${safeCapMiB} MiB Safe HIP Cap`}
             </strong>
           </div>
-          <div className="row" style={{ justifyContent: 'space-between' }}>
+          <div className="row" style={ROW_BETWEEN}>
             <span className="muted">蓄積ペア数</span>
             <strong>{safePairCount} ペア</strong>
           </div>
-          <div className="row" style={{ justifyContent: 'space-between' }}>
+          <div className="row" style={ROW_BETWEEN}>
             <span className="muted">報酬モデル状態</span>
             <strong>{status.rewardModelStatus}</strong>
           </div>
-          <div className="row" style={{ justifyContent: 'space-between' }}>
+          <div className="row" style={ROW_BETWEEN}>
             <span className="muted">適用中 lm_head LoRA アダプタ</span>
             <strong>{status.activeAdapter ? status.activeAdapter : 'なし（ΔKLD = 0）'}</strong>
           </div>

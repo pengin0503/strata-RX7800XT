@@ -44,6 +44,17 @@ _THINK_TAGS = (END_MSG, CONTENT_TEXT, CONTENT_TOOL_ERROR, END_SAMPLING, ENDOFTEX
 _TEXT_TAGS = (END_MSG, END_SAMPLING, ENDOFTEXT)
 _MAX_TAG = max(len(t) for t in _HEADER_TAGS)
 _MAX_HEADER_CHARS = 128
+_STATE_TAGS = {
+    "idle": _IDLE_TAGS,
+    "think_end": _IDLE_TAGS,
+    "text_end": _IDLE_TAGS,
+    "think": _THINK_TAGS,
+    "header": _HEADER_TAGS,
+}
+_RE_JSON_OBJ = re.compile(r"\{.*\}", re.S)
+_RE_XML_CALL = re.compile(r'<(?:tool_call|invoke)\b[^>]*\bname=["\']([^"\']+)["\'][^>]*>(.*?)</(?:tool_call|invoke)>', re.S)
+_RE_XML_PARAM = re.compile(r'<(?:param|parameter)\b[^>]*\bname=["\']([^"\']+)["\'][^>]*>(.*?)</(?:param|parameter)>', re.S)
+_RE_FORCE_CALL = re.compile(r"<tool_call>\n(?:<function=([^>\n]+)>\n)?")
 
 
 def _safe_json_call(name: str, arguments) -> str:
@@ -61,7 +72,7 @@ def _parse_tool_body(header_name: str, body: str, kind: str, *, truncated: bool 
         except ValueError:
             # Recover common trailing garbage / unclosed brace if cut
             obj = None
-            m = re.search(r"\{.*\}", raw, re.S)
+            m = _RE_JSON_OBJ.search(raw)
             if m:
                 try:
                     obj = json.loads(m.group(0))
@@ -102,13 +113,13 @@ def _parse_tool_body(header_name: str, body: str, kind: str, *, truncated: bool 
     if "<function=" in raw:
         return f"<tool_call>\n{raw}\n</tool_call>"
     if "<tool_call" in raw or "<invoke" in raw:
-        m_call = re.search(r'<(?:tool_call|invoke)\b[^>]*\bname=["\']([^"\']+)["\'][^>]*>(.*?)</(?:tool_call|invoke)>', raw, re.S)
+        m_call = _RE_XML_CALL.search(raw)
         if m_call:
             xname = m_call.group(1).strip()
             xbody = m_call.group(2)
             xargs = {
                 pm.group(1).strip(): pm.group(2)
-                for pm in re.finditer(r'<(?:param|parameter)\b[^>]*\bname=["\']([^"\']+)["\'][^>]*>(.*?)</(?:param|parameter)>', xbody, re.S)
+                for pm in _RE_XML_PARAM.finditer(xbody)
             }
             if xname:
                 return _safe_json_call(xname, xargs)
@@ -130,31 +141,33 @@ class InklingDialect:
         self._in_think = False
 
     def _tags_for(self):
-        if self.state in ("idle", "think_end", "text_end"):
-            return _IDLE_TAGS
-        if self.state == "think":
-            return _THINK_TAGS
-        if self.state == "header":
-            return _HEADER_TAGS
-        return _TEXT_TAGS
+        return _STATE_TAGS.get(self.state, _TEXT_TAGS)
 
     def _split(self, tags):
+        buf = self.buf
+        first_open = buf.find("<|")
+        if first_open < 0:
+            if buf.endswith("<"):
+                return -1, None, len(buf) - 1
+            return -1, None, -1
         best, which = -1, None
         for t in tags:
-            i = self.buf.find(t)
+            i = buf.find(t, first_open) if best < 0 else buf.find(t, first_open, best + len(t) - 1)
             if i >= 0 and (best < 0 or i < best):
                 best, which = i, t
+                if best == first_open:
+                    break
         if best >= 0:
             return best, which, -1
-        start = max(0, len(self.buf) - _MAX_TAG + 1)
-        j = self.buf.find("<|", start)
+        start = max(first_open, len(buf) - _MAX_TAG + 1)
+        j = buf.find("<|", start)
         while j >= 0:
-            tail = self.buf[j:]
+            tail = buf[j:]
             if any(t.startswith(tail) for t in tags):
                 return -1, None, j
-            j = self.buf.find("<|", j + 1)
-        if self.buf.endswith("<") and any(t.startswith("<") for t in tags):
-            return -1, None, len(self.buf) - 1
+            j = buf.find("<|", j + 1)
+        if buf.endswith("<"):
+            return -1, None, len(buf) - 1
         return -1, None, -1
 
     def feed_channels(self, text: str = "", final: bool = False, reason: str | None = None) -> list[tuple[str, str]]:
@@ -360,7 +373,7 @@ def force_text(force):
     """Translate Qwen-style forced tool call opener into Inkling-2-Mini's native invocation prefix."""
     if not isinstance(force, str):
         return force
-    m = re.fullmatch(r"<tool_call>\n(?:<function=([^>\n]+)>\n)?", force)
+    m = _RE_FORCE_CALL.fullmatch(force)
     if not m:
         return force
     name = m.group(1) or ""
@@ -455,7 +468,7 @@ def ckpt_position(ids: list[int], tail_role_token: int = -1) -> int:
     with the level turn; the next request's history does not)."""
     n = len(ids)
     at = n - 1
-    if tail_role_token is None or tail_role_token < 0:
+    if tail_role_token is None or isinstance(tail_role_token, bool) or tail_role_token < 0:
         return at
     i = n - 1
     while i > TAIL_TURN_AFTER and n - i <= TAIL_TURN_MAX_TOKENS:
@@ -547,6 +560,8 @@ def _mark_forced_thinking(messages: list[dict]) -> list[dict]:
     (a prefilled reply), a named assistant, an assistant turn with neither text nor tool calls, and everything when
     a message already contains the marker."""
     def _has_mark(obj) -> bool:
+        if obj is None or isinstance(obj, (bool, int, float)):
+            return False
         if isinstance(obj, str):
             return _EMPTY_THINK_MARK in obj
         if isinstance(obj, dict):

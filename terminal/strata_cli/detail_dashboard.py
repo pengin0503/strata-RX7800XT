@@ -24,14 +24,31 @@ from strata_cli.render import (VIEWS, _device_stage, _queue_wait, _recent_detail
                                request_rows, safe)
 
 
+_PALETTE_NONE = {"cyan": "default", "green": "default", "amber": "default", "violet": "default", "red": "default"}
+_PALETTE_LIGHT = {"cyan": "#087b9a", "green": "#0c8a60", "amber": "#946000", "violet": "#7842af", "red": "#b01a2e"}
+_PALETTE_DARK = {"cyan": "#22d3ee", "green": "#34d399", "amber": "#fbbf24", "violet": "#a78bfa", "red": "#ff8a98"}
+
+
 def _palette(color: bool, theme: str) -> dict[str, str]:
     if not color:
-        return {key: "default" for key in ("cyan", "green", "amber", "violet", "red")}
-    if theme == "light":
-        return {"cyan": "#087b9a", "green": "#0c8a60", "amber": "#946000",
-                "violet": "#7842af", "red": "#b01a2e"}
-    return {"cyan": "#22d3ee", "green": "#34d399", "amber": "#fbbf24",
-            "violet": "#a78bfa", "red": "#ff8a98"}
+        return _PALETTE_NONE
+    return _PALETTE_LIGHT if theme == "light" else _PALETTE_DARK
+
+
+def _slot_rate_map(slots: list[dict] | None) -> dict[tuple[Any, Any], Any]:
+    return {(s.get("slot"), s.get("request_id")): s.get("tok_s") for s in slots} if slots else {}
+
+
+def _sum_all_finite(rows: list[dict], key: str) -> float | None:
+    if not rows:
+        return None
+    total = 0.0
+    for row in rows:
+        val = row.get(key)
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            return None
+        total += float(val)
+    return total
 
 
 def _txt(value: str, style: str = "") -> Text:
@@ -57,13 +74,12 @@ def _route(row: dict) -> str:
     return replica + slot
 
 
-def _request_line(row: dict, snapshot: dict, slots: list[dict] | None,
+def _request_line(row: dict, snapshot: dict, slot_rates: dict[tuple[Any, Any], Any],
                   *, selected: bool, live: bool, color: bool, palette: dict[str, str]) -> Text:
     state = safe(row.get("state"), 10)
     prompt = (f"{number(row.get('prompt_read'))}/{number(row.get('prompt_tokens'))}"
               if state == "reading" else number(row.get("prompt_tokens")))
-    rate = next((slot.get("tok_s") for slot in slots or []
-                 if slot.get("slot") == row.get("slot") and slot.get("request_id") == row.get("id")), None)
+    rate = slot_rates.get((row.get("slot"), row.get("id")))
     wait = number(_queue_wait(row, snapshot.get("sampled_at")), "s", 1)
     first = number(row.get("first_engine_token_s"), "s", 2)
     line = (f"{'▸' if selected else ' '} {field(row.get('id'), 12)} {state:<10} "
@@ -117,7 +133,7 @@ def _detail_lines(kind: str, row: dict, snapshot: dict, width: int,
                     if live and row.get("power_limit") is not None else "")
                  # the link this card trained, not one card's link for the whole run (an x4 card was hidden behind
                  # an x8 card's "Gen5 x8"); "" when the server reports no link for this card
-                 + (f"  Link {card_link(row)}" if card_link(row) else ""),
+                 + (f"  Link {link}" if (link := card_link(row)) else ""),
                  _device_stage(topology, row.get("index"), width)]
     elif kind == "slot":
         lines = _slot_detail(row if live else {**row, "tok_s": None}, width)[1:]
@@ -172,9 +188,10 @@ def _serving(snapshot: dict, history: MonitorHistory, *, heights: tuple[int, int
     requests, _ = request_rows(snapshot, filter_text)
     request_start, request_shown = _window(requests, selected if pane == "requests" else 0,
                                            max(1, mid_h - 5))
+    slot_rates = _slot_rate_map(slots)
     flow = [_request_heading()]
     for i, row in enumerate(request_shown, request_start):
-        flow.append(_request_line(row, snapshot, slots, selected=pane == "requests" and i == selected,
+        flow.append(_request_line(row, snapshot, slot_rates, selected=pane == "requests" and i == selected,
                                   live=live, color=color, palette=palette))
     if not requests:
         flow.append(_txt("Request identities unavailable" if work.get("requests") is None else
@@ -192,12 +209,19 @@ def _serving(snapshot: dict, history: MonitorHistory, *, heights: tuple[int, int
                   f"timed out {number(work.get('queue_timeouts'))}   "
                   f"disconnect cancels {number(work.get('client_disconnect_cancels'))}"),
              _txt("", ""), _txt("ENGINE SLOT FLOW", "dim")]
+    slot_counts = {"reading": 0, "decoding": 0, "idle": 0}
+    if slots:
+        for row in slots:
+            st = row.get("state")
+            if st in slot_counts:
+                slot_counts[st] += 1
+    total_slots = len(slots) if slots else None
     for state, label, shade in (("reading", "PREFILL", palette["amber"]),
                                 ("decoding", "DECODE", palette["green"]),
                                 ("idle", "IDLE", "dim")):
-        count = sum(row.get("state") == state for row in slots or [])
+        count = slot_counts[state]
         queue.append(_txt(f"{label:<8} {number(count) if slots is not None else '--':>3}  "
-                          f"{_meter(count if slots is not None else None, len(slots) if slots else None, 20, glyphs)}",
+                          f"{_meter(count if slots is not None else None, total_slots, 20, glyphs)}",
                           shade if color else ""))
     queue.append(_txt("Groups are pipeline batch groups, not GPU assignments.", "dim"))
     slot_rows = work.get("slots") or []
@@ -275,9 +299,10 @@ def _requests(snapshot: dict, *, heights: tuple[int, int, int], selected: int,
                  _txt("Up/Down selects · Enter opens detail · / filters", "dim")]
     live_start, live_shown = _window(active, selected if selected < len(active) else 0,
                                      max(1, mid_h - 5))
+    slot_rates = _slot_rate_map(slots)
     live_lines = [_request_heading()]
     for i, row in enumerate(live_shown, live_start):
-        live_lines.append(_request_line(row, snapshot, slots, selected=i == selected,
+        live_lines.append(_request_line(row, snapshot, slot_rates, selected=i == selected,
                                         live=live, color=color, palette=palette))
     if not active:
         live_lines.append(_txt("No live request summaries" if not filter_text else
@@ -436,18 +461,9 @@ def _hardware(snapshot: dict, history: MonitorHistory, *, heights: tuple[int, in
     top_h, mid_h, low_h = heights
     count = len(devices)
     sel = min(max(0, selected), max(0, count - 1))
-    watts = [row.get("power") for row in devices]
-    total_watts = (sum(float(w) for w in watts)
-                   if watts and all(isinstance(w, (int, float)) and not isinstance(w, bool) and math.isfinite(float(w)) for w in watts)
-                   else None)
-    vram_used_vals = [row.get("mem_used") for row in devices]
-    vram_total_vals = [row.get("mem_total") for row in devices]
-    fleet_vram_used = (sum(float(v) for v in vram_used_vals)
-                       if vram_used_vals and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in vram_used_vals)
-                       else None)
-    fleet_vram_total = (sum(float(v) for v in vram_total_vals)
-                        if vram_total_vals and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in vram_total_vals)
-                        else None)
+    total_watts = _sum_all_finite(devices, "power")
+    fleet_vram_used = _sum_all_finite(devices, "mem_used")
+    fleet_vram_total = _sum_all_finite(devices, "mem_total")
     vram_summary = (f"   VRAM {_gib(fleet_vram_used if live else None)}/{_gib(fleet_vram_total if live else None)} GiB"
                     if fleet_vram_total else "")
     top_left = [_txt(f"{count} GPU DEVICES     "
@@ -604,16 +620,13 @@ def render_detail_dashboard(snapshot: dict, view: str, *, width: int, height: in
                         pane=serving_pane, filter_text=filter_text, width=width, **shared)
     elif view == "requests":
         body = _requests(snapshot, selected=selected, detail=detail,
-                         filter_text=filter_text, width=width, **{k: v for k, v in shared.items() if k != "heights"},
-                         heights=shared["heights"])
+                         filter_text=filter_text, width=width, **shared)
     elif view == "engine":
         body = _engine(snapshot, history, **shared)
     elif view == "hardware":
         body = _hardware(snapshot, history, selected=selected, detail=detail,
                          width=width, **shared)
-    elif view == "logs":
+    else:
         body = _logs(snapshot, heights=shared["heights"], filter_text=filter_text,
                      color=color, palette=palette)
-    else:
-        raise ValueError("visual detail view must be serving, requests, engine, hardware or logs")
     return Group(header, body, footer)

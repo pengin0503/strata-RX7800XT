@@ -25,10 +25,14 @@
 #ifndef STRATA_SPEC_COPY_DRAFT_PACK_RX7800XT_HPP
 #define STRATA_SPEC_COPY_DRAFT_PACK_RX7800XT_HPP
 
+#include "strata/common/rx7800xt_env_guard.hpp"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
+#include <limits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -50,18 +54,8 @@ inline constexpr bool kCopyDraftPackZeroGpuDep = true;
 inline constexpr int kCopyDraftPackGdnLayers = 30;
 inline constexpr const char* kCopyDraftPackEnvVar = "STRATA_COPY_DRAFT_PACK";
 
-using EnvLookupFn = const char* (*)(const char*);
-
-inline const char* default_env_lookup(const char* name) noexcept {
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4996)
-#endif
-    return (name != nullptr) ? std::getenv(name) : nullptr;
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-}
+using strata::common::EnvLookupFn;
+using strata::common::default_env_lookup;
 
 /// Strict opt-in parser: returns true ONLY when the environment variable is
 /// explicitly set to exact "1". Unset, empty, "0", "auto", or any other value
@@ -69,9 +63,7 @@ inline const char* default_env_lookup(const char* name) noexcept {
 inline bool parse_strict_optin_env(
     const char* env_name, EnvLookupFn lookup = &default_env_lookup) noexcept {
     if (env_name == nullptr || lookup == nullptr) return false;
-    const char* val = lookup(env_name);
-    if (val == nullptr) return false;
-    return std::strcmp(val, "1") == 0;
+    return strata::common::is_exact_one(lookup(env_name));
 }
 
 /// Strict opt-in check for the Copy Draft Pack (`STRATA_COPY_DRAFT_PACK=1`).
@@ -430,8 +422,9 @@ public:
 
     void reset(int capacity_tokens) {
         const size_t cap = static_cast<size_t>((std::max)(capacity_tokens, 64));
+        constexpr size_t kMaxBuckets = size_t{1} << 26;
         size_t want = 1024;
-        while (want < cap * 2) want <<= 1;
+        while (want < kMaxBuckets && want < cap * 2) want <<= 1;
         if (head_.size() != want) {
             head_.assign(want, -1);
             mask_ = static_cast<uint32_t>(want - 1);
@@ -445,7 +438,10 @@ public:
     void index_upto(const int32_t* tokens, int end) {
         if (tokens == nullptr || end <= upto_) return;
         if (static_cast<size_t>(end) > prev_.size()) {
-            reset((std::max)(end, static_cast<int>(prev_.size()) * 2));
+            const size_t doubled = (prev_.size() <= static_cast<size_t>(std::numeric_limits<int>::max() / 2))
+                                       ? (prev_.size() * 2)
+                                       : static_cast<size_t>(std::numeric_limits<int>::max());
+            reset((std::max)(end, static_cast<int>(doubled)));
         }
         for (; upto_ < end; ++upto_) {
             if (upto_ < kGram - 1) {
@@ -464,7 +460,8 @@ public:
     int find(const int32_t* tokens, int frontier, int after, int max_cand,
              int max_back, int* out_len) const noexcept {
         if (out_len != nullptr) *out_len = 0;
-        if (tokens == nullptr || frontier < kGram - 1 || head_.empty()) {
+        if (tokens == nullptr || frontier < kGram - 1 || max_cand <= 0 ||
+            max_back < kGram || head_.empty()) {
             return -1;
         }
         const uint32_t h = hash4(tokens + frontier - kGram + 1) & mask_;
@@ -473,8 +470,9 @@ public:
         int cand = -1;
         int cand_len = 0;
         int c = 0;
-        int steps = 0;
-        for (int p = head_[h]; p >= 0 && c < max_cand && steps < 4 * max_cand;
+        int64_t steps = 0;
+        const int64_t max_steps = static_cast<int64_t>(max_cand) * 4;
+        for (int p = head_[h]; p >= 0 && c < max_cand && steps < max_steps;
              p = prev_[static_cast<size_t>(p)], ++steps) {
             if (p >= frontier) continue;
             int l = 0;
@@ -545,6 +543,11 @@ public:
     }
 
     void advance(const std::vector<int32_t>& ids, int end, int raw_next) {
+        const int n_ids = static_cast<int>(ids.size());
+        if (end < 0) return;
+        if (end > n_ids) end = n_ids;
+        if (input_end_ > n_ids) input_end_ = n_ids;
+        if (input_end_ < 0) input_end_ = 0;
         if (source_ >= 0) {
             while (source_ < input_end_ && output_ < end) {
                 if (ids[static_cast<size_t>(source_)] ==
@@ -624,6 +627,10 @@ public:
                 std::vector<int32_t>& out) const {
         out.clear();
         prop_rule_ = -1;
+        const int n_ids = static_cast<int>(ids.size());
+        if (end < 0) return -1;
+        if (end > n_ids) end = n_ids;
+        const int eff_in = (std::min)(input_end_, n_ids);
         if (source_ < 0 || limit <= 0 ||
             std::none_of(rules_.begin(), rules_.begin() + used_,
                          [](const Rule& r) { return r.usable(); })) {
@@ -633,7 +640,7 @@ public:
         int o = output_;
         int first_edit = -1;
         std::array<int32_t, kGap + 1> rendered{};
-        while (s < input_end_ && static_cast<int>(out.size()) < limit) {
+        while (s < eff_in && static_cast<int>(out.size()) < limit) {
             int32_t caps[kMaxSlots]{};
             const int ri = match(ids, s, caps);
             const Rule* rule =
@@ -1108,6 +1115,7 @@ private:
             p = index_.find(ids_.data(), frontier, after, 256, 64, &len);
         }
         if (p < 0 || len < CopyIndex::kGram) return 0;
+        if (max_k > 0) chain.reserve(static_cast<size_t>(max_k));
         for (int q = p + 1;
              q <= frontier && static_cast<int>(chain.size()) < max_k; ++q) {
             chain.push_back(ids_[static_cast<size_t>(q)]);
@@ -1177,7 +1185,7 @@ inline WideCalibResult calibrate_wide_copy(
 
     using Clock = std::chrono::steady_clock;
     constexpr int kProbeLen = kWideCopyMaxTokens;
-    std::vector<int32_t> probe(kProbeLen);
+    std::array<int32_t, kProbeLen> probe{};
     const int32_t span =
         (std::max<int32_t>)(1, (std::min<int32_t>)(vocab_size - 2, 1024));
     uint32_t rng = 0x13579BDFu;
@@ -1188,7 +1196,8 @@ inline WideCalibResult calibrate_wide_copy(
     }
 
     // 1. Reference pass at width 1 (ground-truth greedy argmax).
-    std::vector<int32_t> ref_out(kProbeLen, -1);
+    std::array<int32_t, kProbeLen> ref_out{};
+    ref_out.fill(-1);
     if (!reset_fn(err)) return res;
     for (int i = 0; i < kProbeLen; ++i) {
         if (!run_chunk(&probe[static_cast<size_t>(i)], 1, i,
@@ -1204,19 +1213,19 @@ inline WideCalibResult calibrate_wide_copy(
     }
 
     // 2. Check candidate sub-window widths for 100% bitwise argmax identity.
-    std::vector<int> cand_widths;
-    if (max_t >= 4) cand_widths.push_back(4);
-    if (max_t >= 8) cand_widths.push_back(8);
-    if (max_t > 8) cand_widths.push_back(max_t);
-    std::sort(cand_widths.begin(), cand_widths.end());
-    cand_widths.erase(std::unique(cand_widths.begin(), cand_widths.end()),
-                      cand_widths.end());
+    std::array<int, 3> cand_widths{};
+    size_t n_cand_widths = 0;
+    if (max_t >= 4) cand_widths[n_cand_widths++] = 4;
+    if (max_t >= 8) cand_widths[n_cand_widths++] = 8;
+    if (max_t > 8) cand_widths[n_cand_widths++] = max_t;
 
     int best_exact = 1;
     double base_chunk_ms = 0.0;
-    std::vector<int32_t> got(kProbeLen, -1);
+    std::array<int32_t, kProbeLen> got{};
+    got.fill(-1);
 
-    for (int w : cand_widths) {
+    for (size_t wi = 0; wi < n_cand_widths; ++wi) {
+        const int w = cand_widths[wi];
         if (!reset_fn(err)) return res;
         const auto t0 = Clock::now();
         for (int p = 0; p < kProbeLen; p += w) {
@@ -1320,7 +1329,12 @@ public:
                    calib.width_mask != 0 && base_width >= 4;
         width_mask_ = enabled_ ? calib.width_mask : 0u;
         base_width_ = (std::max)(2, base_width);
-        if (calib.t_ms[0] > 0.0) t_ms_ = calib.t_ms;
+        if (std::isfinite(calib.t_ms[0]) && calib.t_ms[0] > 0.0 &&
+            std::isfinite(calib.t_ms[1]) && calib.t_ms[1] > 0.0 &&
+            std::isfinite(calib.t_ms[2]) && calib.t_ms[2] > 0.0 &&
+            std::isfinite(calib.t_ms[3]) && calib.t_ms[3] > 0.0) {
+            t_ms_ = calib.t_ms;
+        }
         reset_request();
     }
 
@@ -1376,7 +1390,7 @@ public:
     /// Observe outcome of a copy or edit pass (`rows_used` includes frontier).
     void observe(int rows_used, int accepted, int drafted, bool is_edit,
                  double pass_ms) {
-        if (!enabled_) return;
+        if (!enabled_ || !std::isfinite(pass_ms) || pass_ms < 0.0) return;
         const bool full = drafted > 0 && accepted == drafted;
         if (rows_used > base_width_) {
             const int slot = width_slot(rows_used);
@@ -1448,16 +1462,17 @@ private:
 
     bool edit_width_pays(int W, int first_edit, double edit_hit_rate,
                          bool edit_last_hit) const noexcept {
-        if (!edit_last_hit) return false;
+        if (!edit_last_hit || !std::isfinite(edit_hit_rate)) return false;
+        const double hr = std::clamp(edit_hit_rate, 0.0, 1.0);
         const double e1 = static_cast<double>(first_edit + 1);
         const double base = static_cast<double>(base_width_);
         const double tw = t_ms_[static_cast<size_t>(width_slot(W))];
         const double tb = t_ms_[0];
-        if (tw <= 0.0 || tb <= 0.0) return false;
-        const double exp_w =
-            edit_hit_rate * static_cast<double>(W) + (1.0 - edit_hit_rate) * e1;
-        const double exp_b =
-            edit_hit_rate * base + (1.0 - edit_hit_rate) * (std::min)(base, e1);
+        if (!(tw > 0.0) || !(tb > 0.0) || !std::isfinite(tw) || !std::isfinite(tb)) {
+            return false;
+        }
+        const double exp_w = hr * static_cast<double>(W) + (1.0 - hr) * e1;
+        const double exp_b = hr * base + (1.0 - hr) * (std::min)(base, e1);
         return exp_w * tb >= exp_b * tw;
     }
 
@@ -1492,11 +1507,13 @@ public:
 
     explicit GuessGate(double theta = 0.5,
                        bool enabled = kCopyDraftPackDefaultEnabled) noexcept
-        : enabled_(enabled), theta_(theta) {}
+        : enabled_(enabled), theta_(std::isfinite(theta) ? theta : 0.5) {}
 
     void set_enabled(bool enabled) noexcept { enabled_ = enabled; }
     bool enabled() const noexcept { return enabled_; }
-    void set_theta(double theta) noexcept { theta_ = theta; }
+    void set_theta(double theta) noexcept {
+        theta_ = std::isfinite(theta) ? theta : 0.5;
+    }
     double theta() const noexcept { return theta_; }
 
     void reset() noexcept {
@@ -1517,14 +1534,14 @@ public:
 
     /// Whether to draft on past this window to a guess estimated at `p`.
     bool extend(float p) const noexcept {
-        if (!enabled_) return false;
+        if (!enabled_ || !std::isfinite(p)) return false;
         return static_cast<double>(p) >= threshold(true) ||
                (static_cast<double>(p) >= theta_ && refused_ >= kExplore - 1);
     }
 
     /// Whether to start that guess (counts refusals for periodic exploration).
     bool start(float p) noexcept {
-        if (!enabled_) return false;
+        if (!enabled_ || !std::isfinite(p)) return false;
         if (static_cast<double>(p) >= threshold(false)) return true;
         if (static_cast<double>(p) < theta_) return false;
         if (++refused_ < kExplore) return false;
@@ -1540,20 +1557,25 @@ public:
     }
 
     void observe_guess(float p, bool held) noexcept {
+        if (!std::isfinite(p)) return;
         ++started_;
         held_n_ += held ? 1 : 0;
         held_ = held_ * kDecay + (held ? 1.0 : 0.0);
-        est_ = est_ * kDecay + static_cast<double>(p);
+        const double p_nonneg = p > 0.0f ? static_cast<double>(p) : 0.0;
+        est_ = est_ * kDecay + p_nonneg;
     }
 
     /// `s * p * F > C (+ E)` expressed as a threshold on `p`, or `theta_`
     /// before costs are measured.
     double threshold(bool with_extend) const noexcept {
         if (!measured(with_extend)) return theta_;
-        const double s = (held_ + kPriorN) / (est_ + kPriorN);
+        const double est_den = est_ + kPriorN;
+        if (!(est_den > 0.0) || !std::isfinite(est_den)) return 1e30;
+        const double s = (held_ + kPriorN) / est_den;
         const double cost = (std::max)(0.0, back_[1] - back_[0]) +
                             (with_extend ? ext_ : 0.0);
-        return front_ > 0.0 ? cost / (s * front_) : 1e30;
+        const double denom = s * front_;
+        return (denom > 0.0 && std::isfinite(denom)) ? (cost / denom) : 1e30;
     }
 
     bool is_measured(bool with_extend) const noexcept {
@@ -1569,6 +1591,7 @@ private:
     static constexpr double kPriorN = 4.0;
 
     static void ema(double& v, int& n, double x) noexcept {
+        if (!std::isfinite(x)) return;
         v = (n == 0) ? x : v + kAlpha * (x - v);
         n = (std::min)(n + 1, 1 << 20);
     }
@@ -1665,22 +1688,8 @@ class CopyDraftPack {
 public:
     explicit CopyDraftPack(CopyDraftPackConfig cfg = {},
                            const WideCalibResult& wide_calib = {})
-        : cfg_(cfg),
-          copy_edit_(CopyEditConfig{
-              cfg.enabled && validate_rx7800xt_pack_config(cfg),
-              cfg.enable_copy_index, cfg.enable_edit_copy}),
-          wide_(wide_calib, cfg.base_verify_width,
-                cfg.enabled && cfg.enable_wide_copy &&
-                    validate_rx7800xt_pack_config(cfg)),
-          ngram_(cfg.ngram_min_order, cfg.ngram_table_size,
-                 cfg.ngram_ring_capacity),
-          guess_gate_(cfg.guess_gate_theta,
-                      cfg.enabled && cfg.enable_guess_gate &&
-                          validate_rx7800xt_pack_config(cfg)) {
-        if (!validate_rx7800xt_pack_config(cfg_)) {
-            cfg_.enabled = false;
-        }
-    }
+        : CopyDraftPack(cfg, wide_calib,
+                        cfg.enabled && validate_rx7800xt_pack_config(cfg)) {}
 
     bool enabled() const noexcept { return cfg_.enabled; }
     bool linear_only() const noexcept {
@@ -1716,7 +1725,7 @@ public:
         LinearDraftProposal out;
         if (!cfg_.enabled || !linear_only() || max_k <= 0) return out;
 
-        const auto ce = copy_edit_.propose(max_k, kWideCopyMaxTokens);
+        auto ce = copy_edit_.propose(max_k, kWideCopyMaxTokens);
         if (!ce.tokens.empty()) {
             const int avail = static_cast<int>(ce.tokens.size());
             int chosen_w = 0;
@@ -1731,7 +1740,8 @@ public:
             const int keep =
                 chosen_w > 0 ? (std::min)(avail, chosen_w - 1)
                              : (std::min)(avail, max_k);
-            out.tokens.assign(ce.tokens.begin(), ce.tokens.begin() + keep);
+            ce.tokens.resize(static_cast<size_t>(keep));
+            out.tokens = std::move(ce.tokens);
             out.source = ce.is_edit ? ProposalSource::EditCopy
                                     : ProposalSource::CopyIndex;
             out.match_len = ce.match_len;
@@ -1746,13 +1756,12 @@ public:
         }
 
         if (cfg_.enable_ngram_chain) {
-            std::vector<int32_t> ng_buf(static_cast<size_t>(max_k));
+            out.tokens.resize(static_cast<size_t>(max_k));
             int mlen = 0;
             const int got = ngram_.propose_after(pending_base, n_pending, max_k,
-                                                 ng_buf.data(), &mlen);
+                                                 out.tokens.data(), &mlen);
             if (got > 0) {
-                ng_buf.resize(static_cast<size_t>(got));
-                out.tokens = std::move(ng_buf);
+                out.tokens.resize(static_cast<size_t>(got));
                 out.source = ProposalSource::NgramChain;
                 out.match_len = mlen;
                 out.first_edit = -1;
@@ -1761,6 +1770,8 @@ public:
                 out.is_edit = false;
                 out.linear_only = true;
                 out.branch_factor = 1;
+            } else {
+                out.tokens.clear();
             }
         }
         return out;
@@ -1797,6 +1808,20 @@ public:
     const GuessGate& guess_gate() const noexcept { return guess_gate_; }
 
 private:
+    CopyDraftPack(CopyDraftPackConfig cfg, const WideCalibResult& wide_calib,
+                  bool active_cfg)
+        : cfg_(cfg),
+          copy_edit_(CopyEditConfig{
+              active_cfg, cfg.enable_copy_index, cfg.enable_edit_copy}),
+          wide_(wide_calib, cfg.base_verify_width,
+                active_cfg && cfg.enable_wide_copy),
+          ngram_(cfg.ngram_min_order, cfg.ngram_table_size,
+                 cfg.ngram_ring_capacity),
+          guess_gate_(cfg.guess_gate_theta,
+                      active_cfg && cfg.enable_guess_gate) {
+        cfg_.enabled = active_cfg;
+    }
+
     CopyDraftPackConfig cfg_{};
     CopyEditDrafter copy_edit_;
     WideCopyController wide_;

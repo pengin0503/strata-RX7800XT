@@ -7,7 +7,7 @@ import { tr } from '../lib/i18n';
  * the same system. Anything added here is a documented extension that only uses
  * kit tokens — see src/styles/app.css.
  */
-import { createContext, useContext, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type AriaAttributes, type CSSProperties, type ReactNode } from 'react';
+import { createContext, memo, useContext, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type AriaAttributes, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { cx, userError } from '../lib/format';
 import { plainFailure } from '../lib/plain-errors';
@@ -18,16 +18,23 @@ import { measureFrame, placeAnchored } from '../lib/overlay-place';
 export type IconName = 'pause' | 'play' | 'activity' | 'arrow-up' | 'plus' | 'shield' | 'computer'
 // Authored for the shell: see docs/design-system-notes.md.
  | 'panel' | 'search' | 'sliders' | 'folder' | 'folder-plus' | 'file' | 'ellipsis' | 'pencil' | 'pin' | 'quote' | 'x' | 'attach' | 'bolt' | 'branch' | 'chat' | 'check' | 'chevron' | 'clock' | 'copy' | 'cpu' | 'disk' | 'download' | 'error' | 'experts' | 'gauge' | 'gpu' | 'image' | 'info' | 'expand' | 'contract' | 'layers' | 'models' | 'skills' | 'engine' | 'family-qwen' | 'model-file' | 'link' | 'memory' | 'mic' | 'moon' | 'new-chat' | 'refresh' | 'send' | 'settings' | 'stop' | 'sun' | 'thermometer' | 'thinking' | 'tool' | 'trash' | 'warning';
-export function Icon({ name, size, className, style, }: {
+const PILL_TONE_CLASS = { plain: undefined, accent: 'st-pill--accent', info: 'st-pill--info', warn: 'st-pill--warn', danger: 'st-pill--danger' } as const;
+const BADGE_TONE_CLASS = { plain: undefined, accent: 'st-badge--generating', info: 'st-badge--reading', warn: 'st-badge--queued', danger: 'st-badge--error' } as const;
+const SEG_NAV_KEYS = new Set(['ArrowRight', 'ArrowLeft', 'ArrowDown', 'ArrowUp', 'Home', 'End']);
+const NON_SPACE_RE = /\S/;
+const TOAST_ICON = { success: 'check', info: 'info', warn: 'warning', error: 'error' } as const;
+
+export const Icon = memo(function Icon({ name, size, className, style, }: {
     name: IconName;
     size?: number;
     className?: string;
     style?: CSSProperties;
 }) {
-    return (<svg className={cx('st-icon', className)} style={{ width: size, height: size, ...style }} aria-hidden="true" focusable="false">
+    const svgStyle = size !== undefined ? (style ? { width: size, height: size, ...style } : { width: size, height: size }) : style;
+    return (<svg className={cx('st-icon', className)} style={svgStyle} aria-hidden="true" focusable="false">
       <use href={`/icons/sprite.svg?v=2#i-${name}`}/>
     </svg>);
-}
+});
 /* ------------------------------------------------------------------ button */
 type BtnProps = AriaAttributes & {
     children?: ReactNode;
@@ -98,13 +105,7 @@ export function Pill({ children, tone = 'plain', dot, badge, className, }: {
     badge?: boolean;
     className?: string;
 }) {
-    const toneClass = {
-        plain: undefined,
-        accent: badge ? 'st-badge--generating' : 'st-pill--accent',
-        info: badge ? 'st-badge--reading' : 'st-pill--info',
-        warn: badge ? 'st-badge--queued' : 'st-pill--warn',
-        danger: badge ? 'st-badge--error' : 'st-pill--danger',
-    }[tone];
+    const toneClass = (badge ? BADGE_TONE_CLASS : PILL_TONE_CLASS)[tone];
     return (<span className={cx(badge ? 'st-badge' : 'st-pill', toneClass, className)}>
       {tr(dot && !badge ? <span className="st-pill__dot"/> : null)}
       {tr(children)}
@@ -143,7 +144,7 @@ export function Seg<T extends string>({ value, options, onChange, ariaLabel, pan
       {tr(options.map((o) => (<button key={o.value} type="button" role={panelId ? 'tab' : 'radio'} id={panelId ? `${panelId}-tab-${o.value}` : undefined} className="st-tab" aria-checked={panelId ? undefined : value === o.value} aria-selected={panelId ? value === o.value : undefined} aria-controls={panelId} disabled={o.disabled} tabIndex={value === o.value ? 0 : -1} onKeyDown={e => {
                 if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key === 'Process')
                     return;
-                if (!['ArrowRight', 'ArrowLeft', 'ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key))
+                if (!SEG_NAV_KEYS.has(e.key))
                     return;
                 e.preventDefault();
                 const available = options.map((item, index) => ({ item, index })).filter(({ item }) => !item.disabled);
@@ -189,15 +190,20 @@ export function Slider({ value, steps, min = 0, max = 100, step = 1, onChange, f
 }) {
     const field = useContext(FieldContext);
     const detentSteps = steps && steps.length ? steps : undefined;
-    const lo = detentSteps ? 0 : min;
-    const hi = detentSteps ? detentSteps.length - 1 : Math.max(min, max);
+    const safeMin = Number.isFinite(min) ? min : 0;
+    const safeMax = Number.isFinite(max) ? max : safeMin;
+    const lo = detentSteps ? 0 : safeMin;
+    const hi = detentSteps ? detentSteps.length - 1 : Math.max(safeMin, safeMax);
+    const safeValue = Number.isFinite(value) ? value : (detentSteps ? detentSteps[0] : lo);
     const position = detentSteps
-        ? detentSteps.reduce((best, s, i) => (Math.abs(s - value) < Math.abs(detentSteps[best] - value) ? i : best), 0)
-        : Math.min(hi, Math.max(lo, value));
-    const label = formatValue ? formatValue(value) : String(value);
+        ? detentSteps.reduce((best, s, i) => (Math.abs(s - safeValue) < Math.abs(detentSteps[best] - safeValue) ? i : best), 0)
+        : Math.min(hi, Math.max(lo, safeValue));
+    const label = formatValue ? formatValue(safeValue) : String(safeValue);
     return (<div className={cx('st-slider-field', className)}>
       <input type="range" className="st-slider" disabled={disabled} aria-label={tr(ariaLabel)} aria-labelledby={ariaLabel ? undefined : field?.label} aria-describedby={field?.description} aria-valuetext={label} min={lo} max={hi} step={detentSteps ? 1 : step} value={position} onChange={e => {
             const n = Number(e.target.value);
+            if (!Number.isFinite(n))
+                return;
             onChange(detentSteps ? detentSteps[Math.min(detentSteps.length - 1, Math.max(0, Math.round(n)))] : n);
         }}/>
       <output className="st-slider__readout" aria-hidden="true">{tr(label)}</output>
@@ -241,7 +247,9 @@ export function Field({ label, hint, impact, children, wide, }: {
     wide?: boolean;
 }) {
     const id = useId();
-    return (<FieldContext.Provider value={{ label: `${id}-label`, description: hint || impact ? `${id}-description` : undefined }}>
+    const hasDescription = Boolean(hint || impact);
+    const fieldCtx = useMemo(() => ({ label: `${id}-label`, description: hasDescription ? `${id}-description` : undefined }), [id, hasDescription]);
+    return (<FieldContext.Provider value={fieldCtx}>
     <div className="field" role="group" aria-labelledby={`${id}-label`}>
       <div className="field__main">
         <div className="field__label" id={`${id}-label`}>{tr(label)}</div>
@@ -319,7 +327,7 @@ export function Select<T extends string>({ value, valueSuffix, options, onChange
         const { scale, viewport } = measureFrame();
         const safeScale = Number.isFinite(scale) && scale > 0 ? scale : 1;
         const r = el.getBoundingClientRect();
-        const width = Math.min((menuWidth ?? Math.max(r.width / safeScale, menuMinWidth ?? (menuSize === 'comfortable' ? 340 : 180))) * safeScale, viewport.width - 24);
+        const width = Math.min((menuWidth ?? Math.max(r.width / safeScale, menuMinWidth ?? (menuSize === 'comfortable' ? 340 : 180))) * safeScale, Math.max(120, viewport.width - 24));
         const natural = measured
             ? measured.scrollHeight * safeScale + (measured.getBoundingClientRect().height - measured.clientHeight * safeScale)
             : (options.length * (menuSize === 'comfortable' ? 52 : 38) + 12) * safeScale;
@@ -364,6 +372,10 @@ export function Select<T extends string>({ value, valueSuffix, options, onChange
             document.removeEventListener('pointerdown', onDocDown, true);
         };
     }, [open, close, placeList]);
+    useEffect(() => {
+        if (disabled && open)
+            setOpen(false);
+    }, [disabled, open]);
     useEffect(() => {
         if (open)
             document.getElementById(`${listId}-${cursor}`)?.scrollIntoView({ block: 'nearest' });
@@ -416,7 +428,7 @@ export function Select<T extends string>({ value, valueSuffix, options, onChange
                 break;
             default: {
                 // Typeahead: consecutive letters narrow the match, as a native select does.
-                if (e.key.length !== 1 || !/\S/.test(e.key))
+                if (e.key.length !== 1 || !NON_SPACE_RE.test(e.key))
                     return;
                 const next = typed + e.key.toLowerCase();
                 const from = next.length === 1 ? cursor + 1 : cursor;
@@ -529,11 +541,10 @@ export function Toasts() {
     const toasts = useStore((s) => s.toasts);
     if (!toasts.length)
         return null;
-    const iconFor = { success: 'check', info: 'info', warn: 'warning', error: 'error' } as const;
     return (<div className="st-toasts" aria-live="polite">
       {tr(toasts.map((t) => (<div key={t.id} className="st-toast st-toast--toned" data-tone={t.tone} data-leaving={t.leaving || undefined} onMouseEnter={() => holdToast(t.id)} onMouseLeave={() => releaseToast(t.id)} onFocusCapture={() => holdToast(t.id)} onBlurCapture={() => releaseToast(t.id)}>
           <span className="st-toast__icon">
-            <Icon name={iconFor[t.tone]} size={15}/>
+            <Icon name={TOAST_ICON[t.tone]} size={15}/>
           </span>
           <div className="st-toast__main">
             <div className="st-toast__title">{tr(t.title)}</div>

@@ -36,11 +36,13 @@ import contextlib
 import json
 import math
 import os
-import random
 import re
 import secrets
+import shutil
+import struct
 import subprocess
 import sys
+import zlib
 import tempfile
 import threading
 import time
@@ -71,7 +73,8 @@ VAE_BACKEND = ("Image generation is set to use Strata's own picture decoder (\"v
 SIZE_STEP = 32                     # sd.cpp's Qwen-Image-2.1 docs: dimensions divisible by 32
 MIN_SIDE = 256
 FILE_NAME = re.compile(r"^[0-9a-f]{32}\.png$")
-STEP_LINE = re.compile(r"\|\s*(\d+)/(\d+)\s*-")      # sd.cpp's progress bar: "|====    | 3/8 - 14.1s/it"
+STEP_LINE = re.compile(r"\|\s*(\d+)/(\d+)\s*-")
+_SIZE_RE = re.compile(r"\s*(\d{2,5})\s*[xX×]\s*(\d{2,5})\s*")      # sd.cpp's progress bar: "|====    | 3/8 - 14.1s/it"
 
 
 class ImageRequestError(ValueError):
@@ -89,7 +92,7 @@ def parse_size(value, max_side: int) -> tuple[int, int]:
         return 1024, 1024
     if not isinstance(value, str):
         raise ImageRequestError("size: a string WIDTHxHEIGHT, e.g. \"1024x1024\"")
-    m = re.fullmatch(r"\s*(\d{2,5})\s*[xX×]\s*(\d{2,5})\s*", value)
+    m = _SIZE_RE.fullmatch(value)
     if not m:
         raise ImageRequestError(f"size: WIDTHxHEIGHT, e.g. \"1024x1024\", not {value!r}")
     w, h = int(m.group(1)), int(m.group(2))
@@ -135,7 +138,7 @@ def parse_request(req: dict, cfg: dict) -> dict:
     steps = _int_field(req, "steps", 1, 100, int(cfg.get("steps") or TURBO_STEPS))
     seed = _int_field(req, "seed", 0, 2**62, None)
     if seed is None:
-        seed = random.SystemRandom().randrange(0, 2**31)
+        seed = secrets.randbelow(2**31)
     return {"prompt": prompt, "width": w, "height": h, "n": n, "steps": steps, "seed": seed, "response_format": fmt,
             "background": background}
 
@@ -229,8 +232,6 @@ FLATTEN_ZLIB_LEVEL = 6      # 1024x1024: 0.03 s, 1536x1024: 0.14 s to encode, th
 
 def _png_chunks(data: bytes) -> list[tuple[bytes, bytes]]:
     """[(type, the whole chunk's bytes)] of a PNG; ValueError on anything malformed."""
-    import struct
-    import zlib
     if data[:8] != PNG_SIG:
         raise ValueError("not a PNG")
     out, i = [], 8
@@ -267,7 +268,6 @@ def _rgba_pixels(data: bytes, w: int, h: int, cs):
                     return a
     except Exception:  # noqa: BLE001 - a missing or broken Pillow: the fallback below
         pass
-    import zlib
     raw = zlib.decompress(b"".join(c[8:-4] for t, c in cs if t == b"IDAT"))
     stride = w * 4
     if len(raw) != h * (1 + stride):
@@ -313,9 +313,6 @@ def flatten_png(data: bytes) -> bytes:
     """An 8-bit RGBA PNG -> the same picture on white as an 8-bit RGB PNG (round(rgb * a + 255 * (1 - a)), a in
     [0, 1]), every chunk other than IHDR / IDAT copied byte for byte.  Any other PNG comes back unchanged.
     Raises on a malformed PNG (the caller then keeps the original)."""
-    import struct
-    import zlib
-
     import numpy as np
     cs = _png_chunks(data)
     w, h, depth, ctype, comp, filt, inter = struct.unpack(">IIBBBBB", cs[0][1][8:21])
@@ -364,9 +361,10 @@ def need_mib(cfg: dict, width: int, height: int) -> int:
     """The GPU memory an image job is planned with: the three model files plus the working buffers (about 2 GiB plus
     4 GiB per megapixel at Turbo's settings; the 780M baseline peaked 7.4 GB over the weights at 1024x1024 on HIP);
     the config's "need_mib" overrides it."""
-    if cfg.get("need_mib") is not None:
+    raw_need = cfg.get("need_mib")
+    if raw_need is not None and not isinstance(raw_need, bool):
         try:
-            val = float(cfg["need_mib"])
+            val = float(raw_need)
             if math.isfinite(val) and val > 0:
                 return int(val)
         except (TypeError, ValueError):
@@ -379,6 +377,18 @@ def need_mib(cfg: dict, width: int, height: int) -> int:
             pass
     work = (2 << 30) + int(4 * (1 << 30) * max(0, int(width)) * max(0, int(height)) / (1024 * 1024))
     return (files + work) >> 20
+
+
+def _terminate_proc(proc: subprocess.Popen) -> None:
+    with contextlib.suppress(OSError):
+        proc.terminate()
+    try:
+        proc.wait(timeout=3.0)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=5.0)
 
 
 class ImageGen:
@@ -408,6 +418,7 @@ class ImageGen:
         self.dir.mkdir(parents=True, exist_ok=True)
         self.keep_files = max(1, int(self.cfg.get("keep_files") or 64))
         self.lock = threading.Lock()              # one sd-cli at a time even when the service's turn is not taken
+        self._state_lock = threading.Lock()        # guards totals/last/progress for concurrent status() reads
         self.totals = {"images": 0, "jobs": 0, "seconds": 0.0, "failed": 0}
         self.last = None                           # the last job's figures (/v1/status)
         self.progress = None                       # (step, steps) of the running job
@@ -415,17 +426,20 @@ class ImageGen:
     def missing(self) -> list[str]:
         return [self.cfg[k] for k in ("exe", "diffusion_model", "vae", "llm") if not Path(self.cfg[k]).exists()]
 
+    def _build_meta_flag(self, key: str) -> bool:
+        try:
+            meta = json.loads(Path(self.cfg["exe"]).with_name("BUILD.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return bool(isinstance(meta, dict) and meta.get(key))
+
     def noise_problem(self) -> str | None:
         """NOISE_MISSING when the config says "noise": "strata" and the sd-cli it runs was not built with Strata's noise
         generator (its BUILD.json, written by setup, has no "noise" stamp); else None.  Without this the arg would be
         ignored and the picture would quietly get stable-diffusion.cpp's noise."""
         if self.cfg.get("noise") != "strata":
             return None
-        try:
-            meta = json.loads(Path(self.cfg["exe"]).with_name("BUILD.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return NOISE_MISSING
-        return None if isinstance(meta, dict) and meta.get("noise") else NOISE_MISSING
+        return None if self._build_meta_flag("noise") else NOISE_MISSING
 
     def vae_problem(self) -> str | None:
         """VAE_BACKEND when the config says "vae_decoder": "strata" for a backend that has no such decoder (Vulkan,
@@ -435,11 +449,7 @@ class ImageGen:
             return None
         if self.cfg.get("backend") not in VAE_DECODER_BACKENDS:
             return VAE_BACKEND.format(backend=self.cfg.get("backend") or "another backend")
-        try:
-            meta = json.loads(Path(self.cfg["exe"]).with_name("BUILD.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return VAE_MISSING
-        return None if isinstance(meta, dict) and meta.get("vae_decoder") else VAE_MISSING
+        return None if self._build_meta_flag("vae_decoder") else VAE_MISSING
 
     def _say(self, text: str) -> None:
         print(f"[strata] {text}", flush=True)
@@ -474,22 +484,19 @@ class ImageGen:
         the GPU turn.  ImageJobFailed when sd-cli fails, times out or is cancelled."""
         problem = self.noise_problem() or self.vae_problem()
         if problem:
-            self.totals["failed"] += 1
+            with self._state_lock:
+                self.totals["failed"] += 1
             raise ImageJobFailed(problem)
         work = Path(tempfile.mkdtemp(prefix="job-", dir=self.dir))
         pattern = str(work / "img_%d.png")
         try:
             cmd = sd_cli_args(self.cfg, job, pattern, str(write_prompt(work, job["prompt"])))
         except BaseException:                       # the prompt file was not made: nothing else is in the folder yet
-            for p in work.iterdir():
-                with contextlib.suppress(OSError):
-                    p.unlink()
-            with contextlib.suppress(OSError):
-                work.rmdir()
+            shutil.rmtree(work, ignore_errors=True)
             raise
         raw_timeout = self.cfg.get("timeout_s")
         try:
-            timeout = float(raw_timeout) if raw_timeout is not None else 3600.0
+            timeout = float(raw_timeout) if (raw_timeout is not None and not isinstance(raw_timeout, bool)) else 3600.0
             if not math.isfinite(timeout) or timeout <= 0:
                 timeout = 3600.0
         except (TypeError, ValueError):
@@ -506,7 +513,8 @@ class ImageGen:
                                               stdin=subprocess.DEVNULL, env=image_env(self.cfg),
                                               cwd=str(work), text=True, encoding="utf-8", errors="replace", bufsize=1)
                     except OSError as e:
-                        self.totals["failed"] += 1
+                        with self._state_lock:
+                            self.totals["failed"] += 1
                         raise ImageJobFailed(f"sd-cli did not start ({cmd[0]}): {e}") from e
                     why = None
 
@@ -528,15 +536,7 @@ class ImageGen:
                             elif time.monotonic() - t0 > timeout:
                                 why = f"it ran past timeout_s ({timeout:g} s)"
                             if why:
-                                with contextlib.suppress(OSError):
-                                    proc.terminate()
-                                try:
-                                    proc.wait(timeout=3.0)
-                                except subprocess.TimeoutExpired:
-                                    with contextlib.suppress(OSError):
-                                        proc.kill()
-                                    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                                        proc.wait(timeout=5.0)
+                                _terminate_proc(proc)
                                 break
                             time.sleep(0.2)
                         if proc.poll() is None:
@@ -549,15 +549,7 @@ class ImageGen:
                                     proc.wait(timeout=5.0)
                     finally:
                         if proc.poll() is None:
-                            with contextlib.suppress(OSError):
-                                proc.terminate()
-                            try:
-                                proc.wait(timeout=3.0)
-                            except subprocess.TimeoutExpired:
-                                with contextlib.suppress(OSError):
-                                    proc.kill()
-                                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                                    proc.wait(timeout=5.0)
+                            _terminate_proc(proc)
                         lifeline.release(proc)
                         if proc.stdout is not None:
                             with contextlib.suppress(OSError):
@@ -568,7 +560,8 @@ class ImageGen:
             log = logf.read_text(encoding="utf-8", errors="replace")
             outs = [work / f"img_{i}.png" for i in range(job["n"])]
             if why or proc.returncode != 0 or not all(p.is_file() for p in outs):
-                self.totals["failed"] += 1
+                with self._state_lock:
+                    self.totals["failed"] += 1
                 tail = "\n".join(log.strip().splitlines()[-12:])
                 what = why or (f"sd-cli exited with code {proc.returncode}" if proc.returncode
                                else "sd-cli wrote no image")
@@ -577,11 +570,7 @@ class ImageGen:
             images = [p.read_bytes() for p in outs]
         finally:
             self.progress = None
-            for p in work.iterdir():
-                with contextlib.suppress(OSError):
-                    p.unlink()
-            with contextlib.suppress(OSError):
-                work.rmdir()
+            shutil.rmtree(work, ignore_errors=True)
         figures = {"seconds": round(secs, 2), "steps": job["steps"], "n": job["n"],
                    "size": f"{job['width']}x{job['height']}", "seed": job["seed"],
                    "backend": self.cfg.get("backend"), "quant": self.cfg.get("quant")}
@@ -592,10 +581,11 @@ class ImageGen:
             images = [png for png, _ in flat]
             job["alpha_kept"] = any(kept for _, kept in flat)     # a picture went out with its alpha after all
             figures["flatten_s"] = round(time.monotonic() - t1, 3)
-        self.totals["jobs"] += 1
-        self.totals["images"] += job["n"]
-        self.totals["seconds"] += secs
-        self.last = figures
+        with self._state_lock:
+            self.totals["jobs"] += 1
+            self.totals["images"] += job["n"]
+            self.totals["seconds"] += secs
+            self.last = figures
         return images, figures
 
     def _flatten(self, png: bytes) -> tuple[bytes, bool]:
@@ -638,12 +628,14 @@ class ImageGen:
                 else "opaque"}
 
     def status(self) -> dict:
-        out = {"enabled": True, "model": self.model, "backend": self.cfg.get("backend"),
-               "quant": self.cfg.get("quant"), "gpu_policy": self.policy, **self.totals}
-        if self.progress:
-            out["step"], out["steps"] = self.progress
-        if self.last:
-            out["last"] = self.last
+        with self._state_lock:
+            out = {"enabled": True, "model": self.model, "backend": self.cfg.get("backend"),
+                   "quant": self.cfg.get("quant"), "gpu_policy": self.policy, **self.totals}
+            progress, last = self.progress, self.last
+        if progress:
+            out["step"], out["steps"] = progress
+        if last:
+            out["last"] = last
         return out
 
 
@@ -680,7 +672,6 @@ def engine_elastic(eng) -> bool:
 
 def _client_gone(svc) -> Exception:
     """The server module's ClientGone (it may run as __main__, so not imported by name)."""
-    import sys
     return getattr(sys.modules.get(type(svc).__module__), "ClientGone", RuntimeError)()
 
 

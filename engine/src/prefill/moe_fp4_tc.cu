@@ -152,6 +152,28 @@ template <int O>
 __device__ __forceinline__ float warp_xor_f32(float v) {
     return __shfl_xor_sync(0xffffffffu, v, O);
 }
+
+__device__ __forceinline__ float warp_max_stride4(float v) {
+    v = fmaxf(v, warp_xor_f32<4>(v));
+    v = fmaxf(v, warp_xor_f32<8>(v));
+    return fmaxf(v, warp_xor_f32<16>(v));
+}
+
+__device__ __forceinline__ float nvfp4_g_blk(float am_64) {
+    return (am_64 > 0.0f && isfinite(am_64)) ? (am_64 * (1.0f / (6.0f * 448.0f))) : 0.0f;
+}
+
+__device__ __forceinline__ float nvfp4_sub_inv(float am_sub, float g_blk, uint8_t& d_code) {
+    float s_sub = 0.0f;
+    const float ratio = (g_blk > 0.0f && isfinite(g_blk)) ? (am_sub / (g_blk * 6.0f)) : 0.0f;
+    d_code = encode_ue4m3(isfinite(ratio) ? ratio : 0.0f, s_sub);
+    const float denom = g_blk * s_sub;
+    return (denom > 0.0f && isfinite(denom)) ? (1.0f / denom) : 0.0f;
+}
+
+__device__ __forceinline__ uint8_t pack_e2m1x2_safe(float a, float b) {
+    return pack_e2m1x2(isfinite(a) ? a : 0.0f, isfinite(b) ? b : 0.0f);
+}
 #endif
 
 __global__ void __launch_bounds__(256) quant_act_fp4_kernel(const float* __restrict__ x, int64_t nblk, uint8_t* __restrict__ xa) {
@@ -176,17 +198,12 @@ __global__ void __launch_bounds__(256) quant_act_fp4_kernel(const float* __restr
         float am_64 = fmaxf(am_sub, warp_xor_f32<8>(am_sub));
         am_64 = fmaxf(am_64, warp_xor_f32<16>(am_64));
 
-        const float g_blk = (am_64 > 0.0f && isfinite(am_64)) ? (am_64 * (1.0f / (6.0f * 448.0f))) : 0.0f;
-        float s_sub = 0.0f;
-        const float ratio = (g_blk > 0.0f && isfinite(g_blk)) ? (am_sub / (g_blk * 6.0f)) : 0.0f;
-        const uint8_t d_code = encode_ue4m3(isfinite(ratio) ? ratio : 0.0f, s_sub);
-        const float denom = g_blk * s_sub;
-        const float inv = (denom > 0.0f && isfinite(denom)) ? (1.0f / denom) : 0.0f;
-        const float q0 = v0 * inv;
-        const float q1 = v1 * inv;
+        const float g_blk = nvfp4_g_blk(am_64);
+        uint8_t d_code = 0;
+        const float inv = nvfp4_sub_inv(am_sub, g_blk, d_code);
 
         uint8_t* out = xa + w * AB;
-        out[lane] = pack_e2m1x2(isfinite(q0) ? q0 : 0.0f, isfinite(q1) ? q1 : 0.0f);
+        out[lane] = pack_e2m1x2_safe(v0 * inv, v1 * inv);
         if (j == 0) out[32 + sub] = d_code;
         if (lane == 0) *(float*) (out + 36) = g_blk;
     }
@@ -240,8 +257,9 @@ __global__ void __launch_bounds__(NT, 1) fp4_tc_kernel(Batch b, NativeGeom geo, 
     const int nwork = (tb.ts[b.e1] - t0) * NFB;
 
     for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
-        const int2 tl = tb.tiles[t0 + w / NFB];
-        const int fb = w % NFB;
+        const int ti = w / NFB;
+        const int fb = w - ti * NFB;
+        const int2 tl = tb.tiles[t0 + ti];
         const int e = tl.x;
         const int row0 = tl.y;
         const int nrows = min(TR, tb.off[e + 1] - row0);
@@ -420,14 +438,8 @@ __global__ void __launch_bounds__(NT, 1) fp4_tc_kernel(Batch b, NativeGeom geo, 
                             const float hv = (gt / (1.0f + __expf(-gt))) * up;
                             h_val[n][c][i] = isfinite(hv) ? hv : 0.0f;
                         }
-                        float a0 = fmaxf(fabsf(h_val[n][c][0]), fabsf(h_val[n][c][1]));
-                        float a1 = fmaxf(fabsf(h_val[n][c][2]), fabsf(h_val[n][c][3]));
-                        a0 = fmaxf(a0, warp_xor_f32<4>(a0));
-                        a1 = fmaxf(a1, warp_xor_f32<4>(a1));
-                        a0 = fmaxf(a0, warp_xor_f32<8>(a0));
-                        a1 = fmaxf(a1, warp_xor_f32<8>(a1));
-                        a0 = fmaxf(a0, warp_xor_f32<16>(a0));
-                        a1 = fmaxf(a1, warp_xor_f32<16>(a1));
+                        const float a0 = warp_max_stride4(fmaxf(fabsf(h_val[n][c][0]), fabsf(h_val[n][c][1])));
+                        const float a1 = warp_max_stride4(fmaxf(fabsf(h_val[n][c][2]), fabsf(h_val[n][c][3])));
                         am_sub0[n][c] = a0;
                         am_sub1[n][c] = a1;
                         const int r = nb0 + 8 * n + 2 * tig + c;
@@ -447,24 +459,14 @@ __global__ void __launch_bounds__(NT, 1) fp4_tc_kernel(Batch b, NativeGeom geo, 
                         const int r = nb0 + 8 * n + 2 * tig + c;
                         if (r < nrows) {
                             const float am_64 = fmaxf(s_am32[2 * wf_pair + 0][r], s_am32[2 * wf_pair + 1][r]);
-                            const float g_blk = (am_64 > 0.0f && isfinite(am_64)) ? (am_64 * (1.0f / (6.0f * 448.0f))) : 0.0f;
-                            float s0 = 0.0f, s1 = 0.0f;
-                            const float r0 = (g_blk > 0.0f && isfinite(g_blk)) ? (am_sub0[n][c] / (g_blk * 6.0f)) : 0.0f;
-                            const float r1 = (g_blk > 0.0f && isfinite(g_blk)) ? (am_sub1[n][c] / (g_blk * 6.0f)) : 0.0f;
-                            const uint8_t d0 = encode_ue4m3(isfinite(r0) ? r0 : 0.0f, s0);
-                            const uint8_t d1 = encode_ue4m3(isfinite(r1) ? r1 : 0.0f, s1);
-                            const float den0 = g_blk * s0;
-                            const float den1 = g_blk * s1;
-                            const float inv0 = (den0 > 0.0f && isfinite(den0)) ? (1.0f / den0) : 0.0f;
-                            const float inv1 = (den1 > 0.0f && isfinite(den1)) ? (1.0f / den1) : 0.0f;
-                            const float q00 = h_val[n][c][0] * inv0;
-                            const float q01 = h_val[n][c][1] * inv0;
-                            const float q10 = h_val[n][c][2] * inv1;
-                            const float q11 = h_val[n][c][3] * inv1;
+                            const float g_blk = nvfp4_g_blk(am_64);
+                            uint8_t d0 = 0, d1 = 0;
+                            const float inv0 = nvfp4_sub_inv(am_sub0[n][c], g_blk, d0);
+                            const float inv1 = nvfp4_sub_inv(am_sub1[n][c], g_blk, d1);
 
                             uint8_t* dst_slot = out + (size_t) (row0 + r) * H_ROW_BYTES + (size_t) (2 * fb + wf_pair) * AB;
-                            dst_slot[16 * wf_half + 0 + g] = pack_e2m1x2(isfinite(q00) ? q00 : 0.0f, isfinite(q01) ? q01 : 0.0f);
-                            dst_slot[16 * wf_half + 8 + g] = pack_e2m1x2(isfinite(q10) ? q10 : 0.0f, isfinite(q11) ? q11 : 0.0f);
+                            dst_slot[16 * wf_half + 0 + g] = pack_e2m1x2_safe(h_val[n][c][0] * inv0, h_val[n][c][1] * inv0);
+                            dst_slot[16 * wf_half + 8 + g] = pack_e2m1x2_safe(h_val[n][c][2] * inv1, h_val[n][c][3] * inv1);
                             if (g == 0) {
                                 dst_slot[32 + 2 * wf_half + 0] = d0;
                                 dst_slot[32 + 2 * wf_half + 1] = d1;
@@ -510,10 +512,11 @@ const DevState& dev_state() {
     return none;
 #else
     static std::mutex mu;
-    static DevState per[32];
-    static std::atomic<bool> done[32]{};
+    static DevState per[64];
+    static std::atomic<bool> done[64]{};
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
         static const DevState none{};
         return none;
     }
@@ -595,7 +598,7 @@ void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* st
         std::fprintf(stderr, "fp4_tc::quantize_act: null input/output pointer\n");
         std::exit(1);
     }
-    const int64_t blocks_per_row = cols / K_STEP;
+    const int64_t blocks_per_row = cols >> 6;
     static constexpr int64_t kMaxGridX = 0x7fffffffLL;
     if (rows > (kMaxGridX * 8) / blocks_per_row) {
         std::fprintf(stderr, "fp4_tc::quantize_act: rows=%lld cols=%lld exceeds CUDA grid.x limit\n",
@@ -604,7 +607,7 @@ void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* st
     }
     const int64_t nblk = rows * blocks_per_row;
     // Each warp handles one 64-value block. Large prefill chunks need more than 65535 CTAs in grid.x.
-    const unsigned grid = (unsigned) ((nblk + 7) / 8);
+    const unsigned grid = (unsigned) ((nblk + 7) >> 3);
     quant_act_fp4_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(x, nblk, (uint8_t*) xa);
     ck(cudaGetLastError(), "fp4_tc::quantize_act");
 }
@@ -624,7 +627,7 @@ void experts(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const
     }
     const cudaStream_t s = (cudaStream_t) stream;
     const Tables tb = tables_of(scratch, n_expert);
-    const int64_t tiles = (n + TR - 1) / TR + (b.e1 - b.e0);
+    const int64_t tiles = ((n + TR - 1) >> 6) + (b.e1 - b.e0);
     const unsigned grid_gu = (unsigned) std::max<int64_t>(1, std::min<int64_t>(tiles * (GU_ROWS_N / WR), (int64_t) d.sms * d.occ_gu));
     const unsigned grid_d = (unsigned) std::max<int64_t>(1, std::min<int64_t>(tiles * (D_ROWS_N / WR), (int64_t) d.sms * d.occ_d));
     fp4_tc_kernel<true><<<grid_gu, NT, 0, s>>>(b, g, tb, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr);

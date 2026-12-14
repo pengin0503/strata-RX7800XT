@@ -12,7 +12,9 @@ SHA-256, and the download is then removed. A Q8 pack from an earlier Strata is u
 from __future__ import annotations
 
 import importlib.util
+import math
 import os
+import stat
 import sys
 import threading
 import time
@@ -21,7 +23,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable
 
-from strata_control import acquisition, drafting, transfer
+from strata_control import acquisition, atomic, drafting, transfer
 from strata_control import feed as feedmod
 
 Progress = Callable[[str, int, int], None]    # (step in plain words, bytes done, bytes total)
@@ -110,17 +112,21 @@ def _packer():
     return module
 
 
+def _unlink_quiet(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         tmp.write_bytes(data)
-        os.replace(tmp, path)
+        atomic.replace(tmp, path)
     except BaseException:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        _unlink_quiet(tmp)
         raise
 
 
@@ -130,12 +136,17 @@ REACH_SECONDS = 6.0
 def online(url: str, timeout: float = REACH_SECONDS) -> bool:
     """Does the download address answer at all? One short HEAD request, no retry: with no internet (or a connection that hangs) the person gets a plain
     sentence in a few seconds instead of a stalled progress bar. Any answer from the server counts, even an error page."""
+    timeout = float(timeout) if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and math.isfinite(timeout) and timeout > 0 else REACH_SECONDS
     try:
         transfer.check_url_policy(url)
         request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "strata-drafting/1"})
         with transfer._opener.open(request, timeout=timeout):     # the download's own opener: same certificates, same redirect policy, same proxy settings
             return True
-    except urllib.error.HTTPError:
+    except urllib.error.HTTPError as exc:
+        try:
+            exc.close()
+        except Exception:                                # noqa: BLE001
+            pass
         return True
     except (urllib.error.URLError, OSError, TimeoutError, ValueError, transfer.TransferError) as exc:
         from strata_control import tls
@@ -161,7 +172,8 @@ def _present(folders: list[Path], spec) -> dict[str, Path]:
         for folder in folders:
             candidate = folder / name
             try:
-                if candidate.is_file() and candidate.stat().st_size == size and transfer.sha256_file(candidate) == sha:
+                st = candidate.stat()
+                if stat.S_ISREG(st.st_mode) and st.st_size == size and transfer.sha256_file(candidate) == sha:
                     found[name] = candidate
                     break
             except OSError:
@@ -187,46 +199,36 @@ def convert_selector(data_dir: str | Path, *, progress: Progress | None = None, 
     ) if prune_source is None else prune_source
     if drafting.converted_ok(data_dir, size=want_size, sha256=want_sha):
         if do_prune and drafting.pack_complete(out, want_size):
-            try:
-                src.unlink(missing_ok=True)
-            except OSError:
-                pass
+            _unlink_quiet(src)
         return out
     tmp = out.with_name(f"{out.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
-        if not src.is_file():
+        try:
+            st = src.stat()
+        except OSError:
             return None
         pinned_bytes = drafting.PACK_BYTES if source_bytes is None else source_bytes
         pinned_sha = drafting.PACK_SHA256 if source_sha256 is None else source_sha256
-        if src.stat().st_size != pinned_bytes or transfer.sha256_file(src) != pinned_sha:
+        if not stat.S_ISREG(st.st_mode) or st.st_size != pinned_bytes or transfer.sha256_file(src) != pinned_sha:
             return None                                  # not the pack we measured: leave it as it is
         report("Preparing the DFlash2 drafter's smaller selector…", 0, 1)
         _packer().convert_selector_q4(str(src), str(tmp), say=lambda *_: None)
         if tmp.stat().st_size != want_size or transfer.sha256_file(tmp) != want_sha:
-            tmp.unlink(missing_ok=True)
+            _unlink_quiet(tmp)
             return None
-        os.replace(tmp, out)
+        atomic.replace(tmp, out)
         out.with_name(out.name + ".ok").unlink(missing_ok=True)
         if not drafting.converted_ok(data_dir, size=want_size, sha256=want_sha):        # writes the marker
             return None
         if do_prune and drafting.pack_complete(out, want_size):
-            try:
-                src.unlink(missing_ok=True)
-            except OSError:
-                pass
+            _unlink_quiet(src)
         report("The DFlash2 drafter's smaller selector is ready.", 1, 1)
         return out
     except Exception:                                    # noqa: BLE001 - never a reason to stop a setup or a launch: the bf16-selector pack runs
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        _unlink_quiet(tmp)
         return None
     except BaseException:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        _unlink_quiet(tmp)
         raise
 
 
@@ -378,7 +380,7 @@ def ensure_tuned(data_dir: str | Path, *, progress: Progress | None = None, canc
         if exc.resumable:
             raise DraftingError(f"The tuned DFlash2 download did not finish: {exc}. Try again; it continues where it stopped.") from None
         return None                                      # an error page from the host (not published yet, moved): nothing to report, the standard drafter runs
-    os.replace(partial, out)
+    atomic.replace(partial, out)
     out.with_name(out.name + ".ok").unlink(missing_ok=True)
     if not drafting.converted_ok(data_dir, size=want_size, sha256=want_sha, name=file_name):       # writes the marker
         out.unlink(missing_ok=True)
@@ -433,7 +435,8 @@ def ensure(data_dir: str | Path, *, progress: Progress | None = None, cancel: th
     src = folder / "src"
     spec = tuple(files if files is not None else drafting.FILES)
     have = _present([src, *(_hub_snapshots() if files is None else [])], spec)       # already here and checked: used where it is, never fetched again
-    if len(have) < len(spec) and not online(base_url or drafting.base_url()):
+    base_addr = base_url or drafting.base_url()
+    if len(have) < len(spec) and not online(base_addr):
         offline = OfflineError("There is no internet connection, so the DFlash2 drafter can't be downloaded now.")
         offline.files_note = offline_files_note(data_dir)
         raise offline
@@ -445,7 +448,7 @@ def ensure(data_dir: str | Path, *, progress: Progress | None = None, cancel: th
             base = done_before
             partial = src / (name + ".part")
             try:
-                transfer.download((base_url or drafting.base_url()) + name, partial, size=size, sha256=sha, cancel=cancel, what="the DFlash2 drafter",
+                transfer.download(base_addr + name, partial, size=size, sha256=sha, cancel=cancel, what="the DFlash2 drafter",
                                   progress=lambda d, _s, base=base: report("Downloading the DFlash2 drafter…", base + d, total))
             except transfer.Unreachable as exc:
                 raise DraftingError(str(exc)) from None  # the network rule's sentence: the host, what to check, what still works
@@ -456,7 +459,7 @@ def ensure(data_dir: str | Path, *, progress: Progress | None = None, cancel: th
                 raise
             except transfer.TransferError as exc:
                 raise DraftingError(f"The DFlash2 download did not finish: {exc}. Try again; it continues where it stopped.") from None
-            os.replace(partial, src / name)
+            atomic.replace(partial, src / name)
             have[name] = src / name
         done_before += size
     report("Packing the DFlash2 drafter for the engine…", total, total)
@@ -465,27 +468,18 @@ def ensure(data_dir: str | Path, *, progress: Progress | None = None, cancel: th
         _packer().pack(str(have["model.safetensors"]), str(have["config.json"]), str(tmp), say=lambda *_: None, q4=True)
         if files is None:                                # the real pinned files: the pack must be the exact bytes we measured (tests pack a small synthetic file)
             if tmp.stat().st_size != drafting.PACK_BYTES or transfer.sha256_file(tmp) != drafting.PACK_SHA256:
-                tmp.unlink(missing_ok=True)
+                _unlink_quiet(tmp)
                 raise DraftingError("The DFlash2 drafter was prepared but did not pass the safety check, so it was deleted. The model keeps using the MTP. "
                                     "Try again; if it keeps happening, update Strata.")
-        os.replace(tmp, out)
+        atomic.replace(tmp, out)
     except DraftingError:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        _unlink_quiet(tmp)
         raise
     except Exception as exc:                         # noqa: BLE001 - a plain sentence for any packing failure; the cause stays in the chain
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        _unlink_quiet(tmp)
         raise DraftingError("The DFlash2 drafter could not be prepared on this computer. The model keeps using the MTP.") from exc
     except BaseException:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        _unlink_quiet(tmp)
         raise
     for name, _size, _sha in spec:                   # the source files are 1.2 GB of nothing the engine reads (a copy kept by the Hugging Face tools is theirs: left alone)
         if have[name].parent == src:

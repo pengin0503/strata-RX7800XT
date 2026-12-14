@@ -267,18 +267,23 @@ public:
         const float min_prob = config_.min_cum_prob;
         const float min_log_prob = (min_prob > 0.0f) ? std::log(min_prob) : -std::numeric_limits<float>::infinity();
         std::vector<std::int32_t> frontier = {0};
+        std::vector<std::int32_t> next_frontier;
+        std::vector<DraftTreeNode> level_candidates;
+        std::vector<DraftCandidate> valid_dedup;
+        frontier.reserve(effective_top_b);
+        next_frontier.reserve(effective_top_b);
+        level_candidates.reserve(effective_top_b * 2u);
 
         for (std::uint32_t next_depth = 1u; next_depth <= static_cast<std::uint32_t>(effective_max_depth); ++next_depth) {
             if (frontier.empty()) break;
 
-            std::vector<DraftTreeNode> level_candidates;
+            level_candidates.clear();
             for (const std::int32_t p_idx : frontier) {
                 const DraftTreeNode parent_copy = all_nodes[static_cast<std::size_t>(p_idx)];
                 std::vector<DraftCandidate> raw = proposer(parent_copy, next_depth);
                 if (raw.empty()) continue;
 
-                std::vector<DraftCandidate> valid_dedup;
-                valid_dedup.reserve(raw.size());
+                valid_dedup.clear();
                 for (const DraftCandidate& cand : raw) {
                     ++result.stats.candidates_evaluated;
                     if (!std::isfinite(cand.log_prob)) {
@@ -331,13 +336,12 @@ public:
                 std::sort(level_candidates.begin(), level_candidates.end(), level_cmp);
             }
 
-            std::vector<std::int32_t> next_frontier;
-            next_frontier.reserve(level_candidates.size());
+            next_frontier.clear();
             for (const DraftTreeNode& child : level_candidates) {
                 next_frontier.push_back(static_cast<std::int32_t>(all_nodes.size()));
                 all_nodes.push_back(child);
             }
-            frontier = std::move(next_frontier);
+            frontier.swap(next_frontier);
         }
 
         if (all_nodes.size() <= config_.max_nodes) {
@@ -503,9 +507,12 @@ inline TreeVerifyResult verify_tree_lossless(
     }
 
     std::size_t curr = 0;
+    result.accepted_node_indices.reserve(std::min<std::size_t>(n, 16u));
+    result.accepted_tokens.reserve(std::min<std::size_t>(n, 16u));
     result.accepted_node_indices.push_back(0);
     std::vector<double> residual;
     std::vector<std::pair<std::size_t, double>> saved_deltas;
+    std::vector<std::pair<std::int32_t, double>> child_alphas;
 
     for (std::size_t guard = 0; curr < n && curr < target_probs.size() && guard <= n; ++guard) {
         const std::vector<float>& raw_p = target_probs[curr];
@@ -528,8 +535,7 @@ inline TreeVerifyResult verify_tree_lossless(
         }
 
         saved_deltas.clear();
-        std::vector<std::pair<std::int32_t, double>> child_alphas;
-        child_alphas.reserve(topology.children[curr].size());
+        child_alphas.clear();
         double total_alpha = 0.0;
 
         for (const std::int32_t child_idx : topology.children[curr]) {

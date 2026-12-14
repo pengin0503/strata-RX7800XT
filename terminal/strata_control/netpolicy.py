@@ -61,6 +61,7 @@ HOST_MEMORY_S = 600.0
 REFUSED_NOTE_S = 6 * 3600.0     # rule 4b: a refused host is not asked again by an automatic read for this long
 REFUSED_NOTE_NAME = "refused-hosts.json"
 RETRY_HTTP = (408, 429, 500, 502, 503, 504)
+_OFFLINE_ERRNOS = frozenset({errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN})
 
 # The words. {host} is a host name, {seconds} a whole number, {what} what was being fetched ("the picture reader").
 WORDS = {
@@ -124,9 +125,9 @@ def kind(exc: BaseException | None) -> str:
         seen += 1
     if isinstance(exc, urllib.error.URLError):          # a reason that is only text: "timed out" is a timeout, other text is unclear
         return "no_answer" if "timed out" in str(exc.reason).lower() else "other"
-    if isinstance(exc, socket.gaierror) or isinstance(exc, ConnectionRefusedError):
+    if isinstance(exc, (socket.gaierror, ConnectionRefusedError)):
         return "offline"
-    if isinstance(exc, OSError) and exc.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN):
+    if isinstance(exc, OSError) and exc.errno in _OFFLINE_ERRNOS:
         return "offline"
     if isinstance(exc, TimeoutError):
         return "no_answer"
@@ -147,7 +148,8 @@ class NetFailure(OSError):
 
     def headline(self, what: str) -> str:
         key = {"offline": "offline", "again": "again"}.get(self.kind, "no_answer")
-        return WORDS[key].format(host=self.host, what=what, seconds=max(1, int(round(self.seconds))))
+        secs = self.seconds if isinstance(self.seconds, (int, float)) and not isinstance(self.seconds, bool) and math.isfinite(self.seconds) else 0.0
+        return WORDS[key].format(host=self.host, what=what, seconds=max(1, int(round(secs))))
 
     def next_step(self) -> str:
         return WORDS["next"].format(host=self.host)
@@ -277,8 +279,8 @@ class WaitLine:
     def __init__(self, host: str, say: Callable[[str], None] | None, after: float | None = None, every: float | None = None,
                  clock: Callable[[], float] = time.monotonic):
         self.host, self.say, self.clock = host, say, clock
-        self.after = WAIT_LINE_AFTER_S if after is None else after
-        self.every = WAIT_LINE_EVERY_S if every is None else every
+        self.after = WAIT_LINE_AFTER_S if after is None else (float(after) if isinstance(after, (int, float)) and not isinstance(after, bool) and math.isfinite(after) and after >= 0 else WAIT_LINE_AFTER_S)
+        self.every = WAIT_LINE_EVERY_S if every is None else (float(every) if isinstance(every, (int, float)) and not isinstance(every, bool) and math.isfinite(every) and every > 0 else WAIT_LINE_EVERY_S)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.said = 0
@@ -457,12 +459,13 @@ def open_url(open_fn: Callable, request, *, host: str | None = None, say: Callab
     cannot be reached, HTTPError for an HTTP answer (after the one retry of 408/429/5xx), and anything else (a certificate problem, a
     refusal of the acquisition rule) unchanged.  `automatic`: a read nobody asked for by name; only such a read consults the refusal note
     (rule 4b, `refusals`, default REFUSALS); every read writes a refusal into it and removes its host after an answer."""
-    url = getattr(request, "full_url", request)
-    host = host or host_of(str(url))
-    try:                                                         # remembered per host and port (a test server on 127.0.0.1 is not github.com)
-        key = (urllib.parse.urlsplit(str(url)).netloc or host).lower()
+    url_str = str(getattr(request, "full_url", request))
+    try:
+        split = urllib.parse.urlsplit(url_str)
     except ValueError:
-        key = host
+        split = None
+    host = host or ((split.hostname or "").lower() if split else "") or url_str
+    key = ((split.netloc if split else "") or host).lower()
     memory = HOSTS if memory is None else memory
     if check_memory and memory.failed_recently(key):
         raise NetFailure(host, "again")
@@ -516,7 +519,7 @@ class StallClock:
     """`progress(have)` with the bytes so far after every try; `expired()` is True once no new byte came for GIVE_UP_S."""
 
     def __init__(self, give_up: float | None = None, clock: Callable[[], float] = time.monotonic):
-        self.give_up = GIVE_UP_S if give_up is None else give_up
+        self.give_up = GIVE_UP_S if give_up is None else (_numeric(give_up) or GIVE_UP_S)
         self.clock = clock
         self.have = -1
         self.since = clock()

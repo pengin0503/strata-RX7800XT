@@ -66,6 +66,11 @@ WHY_REMOTE = {
 _SCHEME = re.compile(r"[a-z][a-z0-9+.-]+://")
 _ENTRY = re.compile(r"(\[[0-9a-f:.]+\]|[a-z0-9._-]+)(?::([0-9]{1,5}))?")
 _UNSAFE_URL = re.compile(r"[^\x21-\x7e]|\\")
+_WIN_DRIVE_RE = re.compile(r"[A-Za-z]:[\\/]")
+_WIN_SLASH_DRIVE_RE = re.compile(r"/[A-Za-z]:[\\/]")
+_PATH_SEP_RE = re.compile(r"[\\/]")
+_WIN_BAD_CHAR_RE = re.compile(r'[:*?"<>|\x00-\x1f]')
+_FILE_HOST_RE = re.compile(r"[A-Za-z]:|localhost", re.IGNORECASE)
 _WS = {ord(c): None for c in " \t\r\n\f\v"}
 
 _V4_NOT_PUBLIC = tuple(ipaddress.ip_network(n) for n in (
@@ -343,25 +348,25 @@ def file_url_path(source: str, windows: bool = os.name == "nt", relative: bool =
     rest = source[len("file:"):]
     if rest.startswith("//"):
         rest = rest[2:]
-        drive = re.match(r"[A-Za-z]:[\\/]", rest)
+        drive = _WIN_DRIVE_RE.match(rest)
         if rest[:10].lower() == "localhost/":
             rest = rest[9:]
         elif not rest.startswith("/") and not (windows and drive) and not relative:
             raise ValueError("a file: URL may not name another host")
     path = urllib.parse.unquote(rest) if decode else rest
-    if windows and re.match(r"/[A-Za-z]:[\\/]", path):
+    if windows and _WIN_SLASH_DRIVE_RE.match(path):
         path = path[1:]
     return path
 
 
 def windows_path_refused(path: str) -> bool:
     """True for unsafe Windows paths: UNC/device, drive-relative, ADS, reserved device names, trailing dots/spaces."""
-    if not re.match(r"[A-Za-z]:[\\/]", path) or ntpath.splitdrive(path)[0][1:] != ":":
+    if not _WIN_DRIVE_RE.match(path) or ntpath.splitdrive(path)[0][1:] != ":":
         return True
-    for part in re.split(r"[\\/]", path[3:]):
+    for part in _PATH_SEP_RE.split(path[3:]):
         if part in ("", ".", ".."):
             continue
-        if re.search(r'[:*?"<>|\x00-\x1f]', part) or part != part.rstrip(". "):
+        if _WIN_BAD_CHAR_RE.search(part) or part != part.rstrip(". "):
             return True
         if part.split(".")[0].rstrip(" ").upper() in _NT_RESERVED:
             return True
@@ -399,16 +404,16 @@ def _read_handle(fd: int, limit: int) -> bytes:
 
 def _read_local_file(source: str, allowed: ImageSources, kind: Kind = IMAGE, windows: bool = os.name == "nt") -> bytes:
     path = source
+    net_err = (
+        f"a {kind.noun} file must be on this computer: network paths (\\\\host\\share, "
+        "//host/share, file://host/...) are not read"
+    )
     if source[:6].lower() == "file:/":
         # Reject file://host/... before touching the filesystem (prevents NTLM/UNC lookups on Windows).
         if source[:7].lower() == "file://":
-            rest = source[7:]
-            host = re.split(r"[/\\]", rest, maxsplit=1)[0]
-            if host and not re.fullmatch(r"[A-Za-z]:|localhost", host, re.IGNORECASE):
-                raise ValueError(
-                    f"a {kind.noun} file must be on this computer: network paths (\\\\host\\share, "
-                    "//host/share, file://host/...) are not read"
-                )
+            host = _PATH_SEP_RE.split(source[7:], maxsplit=1)[0]
+            if host and not _FILE_HOST_RE.fullmatch(host):
+                raise ValueError(net_err)
         path = file_url_path(source, windows=windows, relative=True)
         if "%" in source:
             literal = file_url_path(source, windows=windows, relative=True, decode=False)
@@ -416,10 +421,7 @@ def _read_local_file(source: str, allowed: ImageSources, kind: Kind = IMAGE, win
     if not path:
         raise ValueError(kind.usage)
     if network_path(path):
-        raise ValueError(
-            f"a {kind.noun} file must be on this computer: network paths (\\\\host\\share, "
-            "//host/share, file://host/...) are not read"
-        )
+        raise ValueError(net_err)
     if windows and windows_path_refused(path):
         raise _local_failed(allowed, f"the {kind.noun} path is not allowed on Windows", path)
     try:
@@ -609,6 +611,12 @@ def _tls_context() -> ssl.SSLContext:
     return ssl.create_default_context()
 
 
+def _valid_timeout(raw: Any) -> float:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw) and raw > 0:
+        return float(raw)
+    return READ_TIMEOUT_S
+
+
 class _PinnedConnection(http.client.HTTPConnection):
     """Connect directly to pre-validated IP addresses while keeping original Host and TLS SNI."""
 
@@ -623,12 +631,7 @@ class _PinnedConnection(http.client.HTTPConnection):
 
     def connect(self) -> None:
         last: OSError = OSError("no address")
-        raw_t = self.timeout
-        timeout = (
-            float(raw_t)
-            if isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool) and math.isfinite(raw_t) and raw_t > 0
-            else READ_TIMEOUT_S
-        )
+        timeout = _valid_timeout(self.timeout)
         deadline = time.monotonic() + timeout
         sock: socket.socket | None = None
         for ip in self.addresses:
@@ -659,12 +662,7 @@ class _PinnedHandler(urllib.request.AbstractHTTPHandler):
         host, port, addresses, watch = self.target
 
         def factory(_host: str, **args: Any) -> _PinnedConnection:
-            raw_t = args.get("timeout", READ_TIMEOUT_S)
-            timeout = (
-                float(raw_t)
-                if isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool) and math.isfinite(raw_t) and raw_t > 0
-                else READ_TIMEOUT_S
-            )
+            timeout = _valid_timeout(args.get("timeout", READ_TIMEOUT_S))
             return _PinnedConnection(host, port, addresses, tls, timeout, watch)
 
         return self.do_open(factory, req)  # type: ignore[arg-type]

@@ -41,6 +41,7 @@ function setMessages(next) {
 }
 function saveChat() {
   if (!listOn) { store.set("chat", H.cleanMessages(messages)); return; }   // off: one chat, as before
+  if (!chat) return;
   chat.time = Date.now();
   chatStore.put(H.cleanChat(chat));
   renderSidebar();
@@ -102,17 +103,19 @@ function renderSidebar() {
   // the search reads every chat's message text, so the whole store is in memory after the first load
   const list = H.filterChats(chats, sidebarQuery, untitled());
   const box = $("sidebar-list");
-  box.innerHTML = "";
+  const frag = document.createDocumentFragment();
   if (!list.length) {
-    box.appendChild(node("p", "muted small sidebar-empty", sidebarQuery.trim() ? tr("sidebar.noMatch", "No chat matches") : tr("sidebar.none", "No chats yet")));
+    frag.appendChild(node("p", "muted small sidebar-empty", sidebarQuery.trim() ? tr("sidebar.noMatch", "No chat matches") : tr("sidebar.none", "No chats yet")));
   } else {
     let group = "";
     for (const c of list) {
       const g = H.groupKey(c.time);
-      if (g !== group) { group = g; box.appendChild(node("p", "sidebar-group", groupName(g))); }
-      box.appendChild(chatItem(c));
+      if (g !== group) { group = g; frag.appendChild(node("p", "sidebar-group", groupName(g))); }
+      frag.appendChild(chatItem(c));
     }
   }
+  box.textContent = "";
+  box.appendChild(frag);
   $("sidebar-foot").textContent = tr("sidebar.foot", {one: "{n} chat · kept in this browser", other: "{n} chats · kept in this browser"}, {n: chats.length});
 }
 
@@ -133,7 +136,7 @@ function openChat(id) {
 }
 function startChat() {
   if (busy) { stillWriting(); return; }
-  if (!messages.length && !chat.parent) { $("input").focus(); return; }          // already a fresh chat
+  if (!messages.length && (!chat || !chat.parent)) { $("input").focus(); return; }          // already a fresh chat
   releasePending();
   closePanel();
   const prev = chatId, c = H.newChat();
@@ -148,6 +151,8 @@ function importChats(files) {
   for (const file of files || []) {
     if (busy) { stillWriting(); return; }
     file.text().then((text) => {
+      if (!listOn) return;
+      if (busy) { stillWriting(); return; }
       const c = H.parseChatMarkdown(text);
       if (!c) { toast("warn", tr("sidebar.importFailed", "Nothing to bring back"), tr("sidebar.importFailedText", "This file has no chat turns in it. Choose a file saved with “Save this chat as Markdown”."), 6000); return; }
       c.title = file.name.replace(/\.(md|markdown|txt)$/i, "");
@@ -179,6 +184,7 @@ function deleteChat(c) {
 // rename: the row turns into a field; Enter or a click outside keeps the name, Escape gives it up
 function renameChat(row, c) {
   const title = row.querySelector(".chat-item__title");
+  if (!title) return;
   const input = node("input", "st-input chat-item__input");
   input.value = H.chatTitle(c, untitled());
   input.setAttribute("aria-label", tr("sidebar.nameFor", "Name for this chat"));
@@ -203,8 +209,9 @@ function setSidebar(open, save) {
   sidebarOpen = open;
   $("sidebar").dataset.open = String(open);
   const t = open ? tr("sidebar.collapse", "Collapse the chat list") : tr("sidebar.expand", "Open the chat list");
-  $("sidebar-toggle").title = t; $("sidebar-toggle").setAttribute("aria-label", t);
-  $("sidebar-toggle").setAttribute("aria-expanded", String(open));
+  const toggle = $("sidebar-toggle");
+  toggle.title = t; toggle.setAttribute("aria-label", t);
+  toggle.setAttribute("aria-expanded", String(open));
   if (save) store.set("sidebar", open);
 }
 
@@ -241,9 +248,10 @@ function renderUndoBar() {
     el.querySelector("button").onclick = undoHistory;
     $("composer").before(el);
   }
+  const btn = el.querySelector("button");
   el.querySelector("span").textContent = undoState.text;
-  el.querySelector("button").textContent = tr("undo", "Undo");
-  el.querySelector("button").disabled = historyLocked();
+  btn.textContent = tr("undo", "Undo");
+  btn.disabled = historyLocked();
 }
 // replace the messages with `next`; text says what happened, for the Undo bar
 function commit(next, text) {
@@ -331,6 +339,7 @@ function regenerateAt(i) {
 function editAnswerAt(i) {
   if (!historyReady() || !messages[i]) return false;
   const m = messages[i], el = $("chat").querySelector(`[data-i="${i}"]`);
+  if (!el) return false;
   const later = messages.length - i - 1;
   const box = node("div", "history-editor");
   box.innerHTML = "<label></label><textarea class=\"st-input\" rows=\"6\"></textarea><p class=\"muted small\"></p>" +
@@ -377,6 +386,7 @@ function saveAnswerEdit(i, text) {
 function openRewind(i) {
   if (!historyReady() || !messages[i]) return false;
   const m = messages[i], el = $("chat").querySelector(`[data-i="${i}"]`);
+  if (!el) return false;
   const user = m.role === "user";
   const box = node("div", "history-panel");
   box.setAttribute("role", "group");

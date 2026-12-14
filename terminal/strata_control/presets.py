@@ -35,6 +35,12 @@ from strata_control import atomic as _atomic_mod
 SCHEMA = "strata.preset/1"
 RECHECK_SET = "recheck/1"
 DEFAULT_LAST_OK_DAYS = 90
+_PRESET_ID_RE = re.compile(r"[0-9a-f]{32}")
+_INVALID_NAME_RE = re.compile(r"[\r\n\0]")
+
+
+def _is_finite_num(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
 
 
 class PresetError(ValueError):
@@ -70,11 +76,10 @@ def _atomic(path: Path, payload: bytes) -> None:
             os.fsync(fh.fileno())
         _atomic_mod.replace(tmp, path)
     finally:
-        if os.path.exists(tmp):
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 
 
 def _write_json(path: Path, obj: Any) -> None:
@@ -89,7 +94,7 @@ def _read_json(path: Path, default: Any) -> Any:
 
 
 def _path(pid: str) -> Path:
-    if not re.fullmatch(r"[0-9a-f]{32}", pid):
+    if not _PRESET_ID_RE.fullmatch(pid):
         raise PresetError("that is not a preset id")
     return preset_dir() / f"{pid}.json"
 
@@ -124,7 +129,7 @@ def choices_from_config(cfg: dict[str, Any], *, use: str = "chat") -> dict[str, 
         "kv": val("--kv") or "int8",
         "vision": bool(cfg.get("ui_vision_enabled")) or "--vision" in args,
         "goal": "room" if room else "speed",
-        "reserve_mib": int(reserve) if isinstance(reserve, (int, float)) and not isinstance(reserve, bool) and math.isfinite(reserve) else 0,
+        "reserve_mib": int(reserve) if _is_finite_num(reserve) else 0,
         "use": use,
         "family": "qwen36" if (val("--mtp") or "").isdigit() else "flash-next",
     }
@@ -220,11 +225,7 @@ def staleness(preset: dict[str, Any], now: dict[str, Any], *, today: float | Non
         if oh.get("cpu") != nh.get("cpu") or oh.get("logical") != nh.get("logical"):
             hard.append("the processor changed")
         a, b = oh.get("ram_gib"), nh.get("ram_gib")
-        if (
-            isinstance(a, (int, float)) and not isinstance(a, bool) and math.isfinite(a) and a > 0
-            and isinstance(b, (int, float)) and not isinstance(b, bool) and math.isfinite(b) and b > 0
-            and abs(a - b) / max(a, b) > 0.10
-        ):
+        if _is_finite_num(a) and a > 0 and _is_finite_num(b) and b > 0 and abs(a - b) / max(a, b) > 0.10:
             hard.append("the amount of memory changed")
         if oh.get("pcie") and nh.get("pcie") and oh["pcie"] != nh["pcie"]:
             hard.append("the PCIe link changed")
@@ -243,7 +244,7 @@ def staleness(preset: dict[str, Any], now: dict[str, Any], *, today: float | Non
         soft.append("the graphics driver changed")
     last_ok = ((preset.get("recheck") or {}).get("last_ok_epoch")) or preset.get("created_epoch")
     now_ts = today if today is not None else time.time()
-    if isinstance(last_ok, (int, float)) and not isinstance(last_ok, bool) and math.isfinite(last_ok) and now_ts - last_ok > DEFAULT_LAST_OK_DAYS * 86400:
+    if _is_finite_num(last_ok) and now_ts - last_ok > DEFAULT_LAST_OK_DAYS * 86400:
         soft.append("it has not been checked for a while")
     if hard:
         return {"state": "hard", "reasons": hard + soft}
@@ -272,6 +273,13 @@ def load(pid: str) -> dict[str, Any]:
 
 def find(ref: str) -> dict[str, Any]:
     """A preset by id, id prefix or exact name (case-insensitive); an ambiguous name is refused."""
+    if isinstance(ref, str) and _PRESET_ID_RE.fullmatch(ref):
+        data = _read_json(preset_dir() / f"{ref}.json", None)
+        if isinstance(data, dict) and data.get("schema") == SCHEMA and data.get("id") == ref:
+            idx = _index()
+            active_ids = {v.get("active") for v in idx.values() if isinstance(v, dict)}
+            data["active"] = ref in active_ids
+            return data
     items = list_presets()
     exact = [p for p in items if p["id"] == ref]
     if exact:
@@ -312,10 +320,11 @@ def _name_taken(name: str, exclude: str | None = None) -> bool:
 
 
 def _unique_name(name: str) -> str:
-    if not _name_taken(name):
+    taken = {p["name"].lower() for p in list_presets()}
+    if name.lower() not in taken:
         return name
     n = 2
-    while _name_taken(f"{name} ({n})"):
+    while f"{name} ({n})".lower() in taken:
         n += 1
     return f"{name} ({n})"
 
@@ -410,14 +419,14 @@ def undo(slot_or_ref: str) -> dict[str, Any] | None:
         return None
     prev = hist.pop()
     entry["history"] = hist
-    entry["active"] = prev if (isinstance(prev, str) and re.fullmatch(r"[0-9a-f]{32}", prev) and _path(prev).exists()) else None
+    entry["active"] = prev if (isinstance(prev, str) and _PRESET_ID_RE.fullmatch(prev) and _path(prev).exists()) else None
     _save_index(idx)
     return load(entry["active"]) if entry["active"] else None
 
 
 def rename(ref: str, name: str) -> dict[str, Any]:
     name = name.strip()
-    if not name or len(name) > 80 or re.search(r"[\r\n\0]", name):
+    if not name or len(name) > 80 or _INVALID_NAME_RE.search(name):
         raise PresetError("choose a name of 1 to 80 characters")
     p = find(ref)
     if _name_taken(name, p["id"]):
@@ -482,11 +491,7 @@ def record_recheck(ref: str, outcome: dict[str, Any]) -> dict[str, Any]:
         better = outcome.get("measured")
         old_dec = p.get("measured", {}).get("decode_tok_s")
         new_dec = better.get("decode_tok_s") if isinstance(better, dict) else None
-        if (
-            isinstance(old_dec, (int, float)) and not isinstance(old_dec, bool) and math.isfinite(old_dec) and old_dec > 0
-            and isinstance(new_dec, (int, float)) and not isinstance(new_dec, bool) and math.isfinite(new_dec)
-            and new_dec > 1.03 * old_dec
-        ):
+        if _is_finite_num(old_dec) and old_dec > 0 and _is_finite_num(new_dec) and new_dec > 1.03 * old_dec:
             p["measured"].update({k: v for k, v in better.items() if v is not None})
     p["recheck"] = rc
     _write_json(_path(p["id"]), p)
@@ -509,8 +514,12 @@ def start_requests(cfg: dict[str, Any]) -> int:
         return n
     args = [str(a) for a in cfg.get("args") or []]
     for flag in ("--batch", "--slots"):
-        if flag in args and args.index(flag) + 1 < len(args) and args[args.index(flag) + 1].isdigit():
-            return int(args[args.index(flag) + 1])
+        try:
+            idx = args.index(flag)
+        except ValueError:
+            continue
+        if idx + 1 < len(args) and args[idx + 1].isdigit():
+            return int(args[idx + 1])
     return 1
 
 
@@ -611,19 +620,19 @@ def bad_signatures(*, hw_hash: str, model_digest: str | None, engine_sha: str | 
     bad: set[str] = set()
     passed: set[str] = set()
     try:
-        lines = history_path().read_text(encoding="utf-8").splitlines()
+        with history_path().open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(r, dict) and r.get("hw") == hw_hash and r.get("model") == model_digest and r.get("engine") == engine_sha:
+                    if r.get("status") in ("UNSUPPORTED", "OOM"):
+                        bad.add(r.get("label") or "")
+                    elif r.get("status") == "PASS":
+                        passed.add(r.get("label") or "")
     except OSError:
         return set()
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            r = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(r, dict) and r.get("hw") == hw_hash and r.get("model") == model_digest and r.get("engine") == engine_sha:
-            if r.get("status") in ("UNSUPPORTED", "OOM"):
-                bad.add(r.get("label") or "")
-            elif r.get("status") == "PASS":
-                passed.add(r.get("label") or "")
     return bad - passed

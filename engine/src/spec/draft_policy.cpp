@@ -80,13 +80,22 @@ struct ScopedStateEffectHint {
     ~ScopedStateEffectHint() { tls_se_hint = prev; }
 };
 
-double trimmed_mean(const float* data, size_t n) {
-    if (data == nullptr || n == 0) return 0.0;
+size_t fill_finite_scratch(const float* data, size_t n) {
+    if (data == nullptr || n == 0) return 0;
     tls_scratch.clear();
     tls_scratch.reserve(n);
     for (size_t i = 0; i < n; ++i)
         if (std::isfinite(data[i])) tls_scratch.push_back(data[i]);
-    const size_t m = tls_scratch.size();
+    return tls_scratch.size();
+}
+
+inline void ema_step(double& avg, double& n, double alpha, double sample) {
+    avg = n > 0.0 ? (1.0 - alpha) * avg + alpha * sample : sample;
+    n += 1.0;
+}
+
+double trimmed_mean(const float* data, size_t n) {
+    const size_t m = fill_finite_scratch(data, n);
     if (m == 0) return 0.0;
     const size_t k = (size_t) ((double) m * CostLearner::kTrim);
     if (2 * k >= m) {
@@ -107,12 +116,7 @@ double trimmed_mean(const float* data, size_t n) {
 double trimmed_mean(const std::vector<float>& v) { return trimmed_mean(v.data(), v.size()); }
 
 double median_of(const float* data, size_t n) {
-    if (data == nullptr || n == 0) return 0.0;
-    tls_scratch.clear();
-    tls_scratch.reserve(n);
-    for (size_t i = 0; i < n; ++i)
-        if (std::isfinite(data[i])) tls_scratch.push_back(data[i]);
-    const size_t m = tls_scratch.size();
+    const size_t m = fill_finite_scratch(data, n);
     if (m == 0) return 0.0;
     const auto mid = tls_scratch.begin() + (std::ptrdiff_t) (m / 2);
     std::nth_element(tls_scratch.begin(), mid, tls_scratch.end());
@@ -120,12 +124,7 @@ double median_of(const float* data, size_t n) {
 }
 
 double exact_median(const float* data, size_t n) {
-    if (data == nullptr || n == 0) return 0.0;
-    tls_scratch.clear();
-    tls_scratch.reserve(n);
-    for (size_t i = 0; i < n; ++i)
-        if (std::isfinite(data[i])) tls_scratch.push_back(data[i]);
-    const size_t m = tls_scratch.size();
+    const size_t m = fill_finite_scratch(data, n);
     if (m == 0) return 0.0;
     const auto mid = tls_scratch.begin() + (std::ptrdiff_t) (m / 2);
     std::nth_element(tls_scratch.begin(), mid, tls_scratch.end());
@@ -514,7 +513,7 @@ bool write_cost_file(const std::string& path, const CostFile& c, std::string& wh
         }
         f << "end\n";
         f.flush();
-        if (!f) { why = "could not write the file"; fs::remove(tmp, ec); return false; }
+        if (!f) { f.close(); why = "could not write the file"; fs::remove(tmp, ec); return false; }
     }
     fs::rename(tmp, p, ec);   // replaces an older file whole (MoveFileEx with REPLACE_EXISTING on Windows)
     if (ec) { why = "could not replace the file (" + ec.message() + ")"; fs::remove(tmp, ec); return false; }
@@ -813,8 +812,7 @@ void DraftPolicy::observe_forced(int t, double round_ms) {
     if (valid_ms && !fixed_) {
         round_ms = clamp_sample(t, round_ms);
         const double alpha = robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;
-        cost_[bk_][t] = cost_n_[bk_][t] > 0 ? (1.0 - alpha) * cost_[bk_][t] + alpha * round_ms : round_ms;
-        cost_n_[bk_][t] += 1.0;
+        ema_step(cost_[bk_][t], cost_n_[bk_][t], alpha, round_ms);
         last_[bk_][t] = rounds_;
     }
     rounds_ += 1.0;
@@ -835,8 +833,7 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
     if (valid_ms && !fixed_) {
         round_ms = clamp_sample(t, round_ms);
         const double alpha = robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;   // a running mean for the first samples
-        cost_[bk_][t] = cost_n_[bk_][t] > 0 ? (1.0 - alpha) * cost_[bk_][t] + alpha * round_ms : round_ms;
-        cost_n_[bk_][t] += 1.0;
+        ema_step(cost_[bk_][t], cost_n_[bk_][t], alpha, round_ms);
         last_[bk_][t] = rounds_;
     }
     rounds_ += 1.0;
@@ -845,9 +842,7 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
         ok_[b] = kDecay * ok_[b] + accepted;
         bad_[b] = kDecay * bad_[b] + (accepted < t - 1 ? 1.0 : 0.0);
     } else {
-        const double got = accepted + 1.0;
-        mtp_tok_[t] = mtp_n_[t] > 0 ? (1.0 - kTokAlpha) * mtp_tok_[t] + kTokAlpha * got : got;
-        mtp_n_[t] += 1.0;
+        ema_step(mtp_tok_[t], mtp_n_[t], kTokAlpha, accepted + 1.0);
     }
 }
 
@@ -1093,9 +1088,7 @@ void DraftPolicy::observe_committed(bool lookup, int t, int accepted, int match)
         ok_[b] = kDecay * ok_[b] + accepted;
         bad_[b] = kDecay * bad_[b] + (accepted < t - 1 ? 1.0 : 0.0);
     } else {
-        const double got = accepted + 1.0;
-        mtp_tok_[t] = mtp_n_[t] > 0 ? (1.0 - kTokAlpha) * mtp_tok_[t] + kTokAlpha * got : got;
-        mtp_n_[t] += 1.0;
+        ema_step(mtp_tok_[t], mtp_n_[t], kTokAlpha, accepted + 1.0);
     }
 }
 
@@ -1114,8 +1107,7 @@ void DraftPolicy::apply_costs(int64_t committed) {
         bk_ = h.bucket;   // observe()'s update, in the bucket the round ran in
         const double ms = clamp_sample(h.t, h.ms);
         const double alpha = robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][h.t] + 1.0)) : kCostAlpha;
-        cost_[bk_][h.t] = cost_n_[bk_][h.t] > 0 ? (1.0 - alpha) * cost_[bk_][h.t] + alpha * ms : ms;
-        cost_n_[bk_][h.t] += 1.0;
+        ema_step(cost_[bk_][h.t], cost_n_[bk_][h.t], alpha, ms);
         delayed_n_[bk_][h.t] += 1.0;   // a round already counted by observe_committed
         last_[bk_][h.t] = rounds_;
     }
@@ -1233,16 +1225,13 @@ void DraftPolicy::observe_chain(int t_mtp, int k, int accepted, int match, doubl
     if (valid_ms && !fixed_) {
         round_ms = clamp_sample(t, round_ms);
         const double alpha = robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;   // a running mean for the first samples
-        cost_[bk_][t] = cost_n_[bk_][t] > 0 ? (1.0 - alpha) * cost_[bk_][t] + alpha * round_ms : round_ms;
-        cost_n_[bk_][t] += 1.0;
+        ema_step(cost_[bk_][t], cost_n_[bk_][t], alpha, round_ms);
         last_[bk_][t] = rounds_;
     }
     rounds_ += 1.0;
     // the MTP part is an ordinary MTP window as far as its own drafts go
     const int mtp_acc = std::min(accepted, t_mtp - 1);
-    const double got = mtp_acc + 1.0;
-    mtp_tok_[t_mtp] = mtp_n_[t_mtp] > 0 ? (1.0 - kTokAlpha) * mtp_tok_[t_mtp] + kTokAlpha * got : got;
-    mtp_n_[t_mtp] += 1.0;
+    ema_step(mtp_tok_[t_mtp], mtp_n_[t_mtp], kTokAlpha, mtp_acc + 1.0);
     if (accepted < t_mtp - 1) return;   // the chain was never reached: it says nothing about the lookup
     const int b = bucket(match), ok = accepted - (t_mtp - 1);
     cok_[b] = kDecay * cok_[b] + ok;

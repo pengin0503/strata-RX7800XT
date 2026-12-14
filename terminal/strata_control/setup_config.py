@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from strata_control import atomic
+
 #: The reserve a Windows Strix Halo config gets when nothing else gives one: the engine's own default (--vram-reserve-mib 700), written down so the engine's
 #: Windows floor of 2560 MiB does not replace it (G16).  The app's own reserve and the one pictures on write are 700 or more already, so this is one rule for
 #: every size on a single-card Windows Strix Halo (no size threshold: a new model of unknown size could hang the same way).
@@ -89,7 +91,8 @@ def neutral_profile_if_other_shape(shipped, first_shard, pack, GGUFFile, say=pri
         meta = GGUFFile(first_shard).metadata
         n_layer = next(int(v) for k, v in meta.items() if k.endswith(".block_count"))
         n_expert = next(int(v) for k, v in meta.items() if k.endswith(".expert_count"))
-        blob = Path(shipped).read_bytes()[:24]
+        with Path(shipped).open("rb") as fh:
+            blob = fh.read(24)
         _ver, have_l, have_e, _slots, _n = struct.unpack_from("<5I", blob, 4)
         if blob[:4] == b"STRP" and (have_l, have_e) == (n_layer, n_expert):
             return Path(shipped)
@@ -107,7 +110,7 @@ def neutral_profile_if_other_shape(shipped, first_shard, pack, GGUFFile, say=pri
                         f.write(struct.pack("<HH", layer, e))
                     for layer in range(n_layer):
                         f.write(struct.pack("<%di" % n_expert, *table[layer]))
-                os.replace(tmp, out)
+                atomic.replace(tmp, out)
             except BaseException:
                 try:
                     tmp.unlink(missing_ok=True)
@@ -272,14 +275,17 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
         # decode on English prompts here (16 samples a cell, 90% interval [1.018, 1.049])
         say("  Tip: for English or code only, --draft-vocab en measured +3.1% decode on this part (the default keeps Chinese, Japanese "
             "and Korean drafts).")
-    disk = None if is_wsl() else rotational_disk(ple)  # #605 (WSL's virtual disk says rotational)
-    if disk:
+    def _ple_table_gb() -> float:
         try:
             tensor = None if ready else next((t for t in GGUFFile(ple).tensors if t.name == "per_layer_token_embd.weight"), None)
             size = ple.stat().st_size if ready else getattr(tensor, "expected_bytes", lambda: None)()
         except Exception:
             size = None
-        table_gb = size / 1e9 if size else 28.8
+        return size / 1e9 if size else 28.8
+
+    disk = None if is_wsl() else rotational_disk(ple)  # #605 (WSL's virtual disk says rotational)
+    if disk:
+        table_gb = _ple_table_gb()
         if ram >= MODELS[model]["ram_gb"] + table_gb + 4:
             args += ["--ple-io", "ram"]
             ok(f"the model is on a rotational disk ({disk}): its {table_gb:.0f} GB n-gram table is kept in RAM "
@@ -295,12 +301,7 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
         # 20027 ms (-2%), decode +0.8%.  On a card whose prompt is slow (R9700) the read hides behind layer 0 and nothing
         # changes.  It costs the table's size in RAM, so only with 16 GB to spare beyond the model's own need; a smaller PC
         # keeps reading from the SSD as before.
-        try:
-            tensor = None if ready else next((t for t in GGUFFile(ple).tensors if t.name == "per_layer_token_embd.weight"), None)
-            size = ple.stat().st_size if ready else getattr(tensor, "expected_bytes", lambda: None)()
-        except Exception:
-            size = None
-        table_gb = size / 1e9 if size else 28.8
+        table_gb = _ple_table_gb()
         if ram >= MODELS[model]["ram_gb"] + table_gb + 16:
             args += ["--ple-io", "ram"]
             ok(f"{ram:.0f} GB of RAM: the {table_gb:.0f} GB n-gram table is kept in RAM (--ple-io ram), so a new prompt does "
@@ -333,9 +334,9 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
         elif budget is not None and a.resident_budget_gib is None:   # its RAM comes out of the experts' budget
             budget = resident_budget_gib(model, ram, kv_ram_gb, gpu_uma)
             ok(f"RAM budget: {budget} GiB (less the KV cache's RAM)")
-        elif budget is not None and budget > resident_budget_gib(model, ram, kv_ram_gb, gpu_uma):
+        elif budget is not None and budget > (kv_budget := resident_budget_gib(model, ram, kv_ram_gb, gpu_uma)):
             warn(f"the KV cache's {kv_ram_gb:.1f} GB of RAM come on top of your {budget:g} GiB RAM budget (setup "
-                 f"would take them out of it: {resident_budget_gib(model, ram, kv_ram_gb, gpu_uma)} GiB); kept as you chose")
+                 f"would take them out of it: {kv_budget} GiB); kept as you chose")
     elif ctx >= 65536:   # #620: say why, so a regenerated config that lost --kv-resident is not a surprise
         ok(f"KV streaming off: it needs ~{stream_need:.0f} GB of RAM for {model} (its experts, the room beside them "
            f"and the {kv_ram_gb:.1f} GB cache), and this PC has {ram:.0f}; the KV cache stays in VRAM (fewer cached experts). --kv-streaming on "
@@ -583,9 +584,9 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
         else:
             cfg["parallel"] = 1
             ok("parallel requests: one at a time (--parallel 1)")
+    cfg_path = home() / f"strata-{tag.lower()}.json"
     if vision != "none":
-        old_cfg = home() / f"strata-{tag.lower()}.json"
-        vt = vision_tokens(a.vision_tokens, vision, old_cfg if old_cfg.is_file() else adopted)
+        vt = vision_tokens(a.vision_tokens, vision, cfg_path if cfg_path.is_file() else adopted)
         cfg["vision"] = {"exe": str(eng / VEXE), "mmproj": str(mmproj),     # the text model, opened vocab-only:
                          "model": str(ready_paths(model, models_dir)["dense"] if ready else shards[0]),
                          "gpu": vision == "gpu", "max_tokens": vt}
@@ -598,7 +599,6 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
         warn("--vision-tokens: images are off for this model, so it is not used")
     if a.images:                                       # only when given: else an earlier "images" is carried over
         cfg["images"] = setup_images(a, gpu, hip, Path(a.models_dir))
-    cfg_path = home() / f"strata-{tag.lower()}.json"
     cal = setup_calibration(cfg, hip)                  # #566: Linux HIP too; the tuning is offered on NVIDIA only
     if cal is not None:
         tools_dir = str(ROOT / "tools")

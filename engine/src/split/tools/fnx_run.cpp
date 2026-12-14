@@ -47,11 +47,31 @@
 #define MTP_RT FNX_DIR "/data/mtp-rt"
 #endif
 
+struct FilePtr {
+    std::FILE* f = nullptr;
+    explicit FilePtr(std::FILE* p = nullptr) : f(p) {}
+    ~FilePtr() { if (f) std::fclose(f); }
+    FilePtr(const FilePtr&) = delete;
+    FilePtr& operator=(const FilePtr&) = delete;
+    explicit operator bool() const { return f != nullptr; }
+    int close() {
+        std::FILE* p = f;
+        f = nullptr;
+        return p ? std::fclose(p) : 0;
+    }
+};
+static double safe_div(double num, double den) { return den > 0.0 && std::isfinite(den) ? num / den : 0.0; }
+static bool write_u32_file(const char* path, const std::vector<unsigned>& v) {
+    if (v.empty()) return false;
+    FilePtr f(std::fopen(path, "wb"));
+    return f && std::fwrite(v.data(), 4, v.size(), f.f) == v.size() && f.close() == 0;
+}
 // timings: the middle value, and the p-quantile at index p * (n - 1)
 static double pct(std::vector<double> v, double p) {
     if (v.empty()) throw std::runtime_error("pct: no values");
     std::sort(v.begin(), v.end());
-    return v[(size_t) (p * (v.size() - 1))];
+    const double q = std::clamp(p, 0.0, 1.0);
+    return v[(size_t) (q * (v.size() - 1))];
 }
 static double median(std::vector<double> v) {
     if (v.empty()) throw std::runtime_error("median: no values");
@@ -68,77 +88,79 @@ static int run_logits(fnx::Model& m, fnx::Engine& e, const char* prompt_path, co
     // the continuation's tokens (fnx_logref's records)
     std::vector<int> cont;
     {
-        std::FILE* f = std::fopen(ref_path, "rb");
+        FilePtr f(std::fopen(ref_path, "rb"));
         char magic[4];
         uint32_t k = 0;
         int32_t np = 0, ns = 0;
-        if (!f || std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "LGR1", 4) || std::fread(&k, 4, 1, f) != 1 ||
-            std::fread(&np, 4, 1, f) != 1) { std::fprintf(stderr, "%s: not an .lgr file\n", ref_path); return 1; }
+        if (!f || std::fread(magic, 1, 4, f.f) != 4 || std::memcmp(magic, "LGR1", 4) || std::fread(&k, 4, 1, f.f) != 1 ||
+            std::fread(&np, 4, 1, f.f) != 1 || np < 0) { std::fprintf(stderr, "%s: not an .lgr file\n", ref_path); return 1; }
         std::vector<int32_t> pr((size_t) np);
-        if (std::fread(pr.data(), 4, pr.size(), f) != pr.size() || std::fread(&ns, 4, 1, f) != 1) return 1;
+        if (std::fread(pr.data(), 4, pr.size(), f.f) != pr.size() || std::fread(&ns, 4, 1, f.f) != 1 || ns < 0) return 1;
         if (std::vector<int>(pr.begin(), pr.end()) != prompt) { std::fprintf(stderr, "the .lgr file has another prompt\n"); return 1; }
+        cont.reserve((size_t) ns);
         for (int i = 0; i < ns; ++i) {
             int32_t tok;
-            if (std::fread(&tok, 4, 1, f) != 1) return 1;
+            if (std::fread(&tok, 4, 1, f.f) != 1) return 1;
             cont.push_back(tok);
-            std::fseek(f, 4 + (long) k * 8, SEEK_CUR);
+            std::fseek(f.f, 4 + (long) k * 8, SEEK_CUR);
         }
-        std::fclose(f);
     }
     constexpr uint32_t K = 64;
-    std::FILE* out = std::fopen(out_path, "wb");
+    FilePtr out(std::fopen(out_path, "wb"));
     if (!out) { std::perror(out_path); return 1; }
     const int32_t np = (int32_t) prompt.size(), ns = (int32_t) cont.size();
-    std::fwrite("LGR1", 1, 4, out);
-    std::fwrite(&K, 4, 1, out);
-    std::fwrite(&np, 4, 1, out);
+    std::fwrite("LGR1", 1, 4, out.f);
+    std::fwrite(&K, 4, 1, out.f);
+    std::fwrite(&np, 4, 1, out.f);
     for (int t : prompt) {
         const int32_t v = t;
-        std::fwrite(&v, 4, 1, out);
+        std::fwrite(&v, 4, 1, out.f);
     }
-    std::fwrite(&ns, 4, 1, out);
+    std::fwrite(&ns, 4, 1, out.f);
+    const int vocab = m.cards[fnx::NCARD - 1].v1;
+    std::vector<int> idx((size_t) vocab);
     int written = 0;
-    auto put_rows = [&](const std::vector<float>& lg, int vocab, int r0, int r1) {
+    auto put_rows = [&](const std::vector<float>& lg, int vlen, int r0, int r1) {
+        if ((int) idx.size() != vlen) idx.resize((size_t) vlen);
+        const uint32_t topk = std::min<uint32_t>(K, (uint32_t) vlen);
         for (int r = r0; r < r1 && written < ns; ++r, ++written) {
-            const float* row = lg.data() + (size_t) r * vocab;
+            const float* row = lg.data() + (size_t) r * vlen;
             float mx = -INFINITY;
-            for (int i = 0; i < vocab; ++i) mx = std::max(mx, row[i]);
+            for (int i = 0; i < vlen; ++i) mx = std::max(mx, row[i]);
             double s = 0;
-            for (int i = 0; i < vocab; ++i) s += std::exp((double) row[i] - mx);
+            for (int i = 0; i < vlen; ++i) s += std::exp((double) row[i] - mx);
             const float lse = (float) (mx + std::log(s));
-            std::vector<int> idx((size_t) vocab);
             std::iota(idx.begin(), idx.end(), 0);
-            std::partial_sort(idx.begin(), idx.begin() + K, idx.end(),
+            std::partial_sort(idx.begin(), idx.begin() + topk, idx.end(),
                               [&](int a, int b) { return row[a] > row[b] || (row[a] == row[b] && a < b); });
             const int32_t taken = cont[(size_t) written];
-            std::fwrite(&taken, 4, 1, out);
-            std::fwrite(&lse, 4, 1, out);
-            for (uint32_t k = 0; k < K; ++k) {
+            std::fwrite(&taken, 4, 1, out.f);
+            std::fwrite(&lse, 4, 1, out.f);
+            for (uint32_t k = 0; k < topk; ++k) {
                 const int32_t id = idx[k];
-                std::fwrite(&id, 4, 1, out);
-                std::fwrite(&row[id], 4, 1, out);
+                std::fwrite(&id, 4, 1, out.f);
+                std::fwrite(&row[id], 4, 1, out.f);
             }
         }
     };
-    const int vocab = m.cards[fnx::NCARD - 1].v1;
     // FNX_IMAGES=FILE.sve (img_logref's): each run of image-pad tokens takes the file's next picture (its cells get
     // ids of their own, its rows and grid go to set_images)
     std::vector<int> feed = prompt;
+    if (feed.empty()) { std::fprintf(stderr, "%s: empty prompt\n", prompt_path); return 1; }
     std::vector<float> img_rows;
     std::vector<fnx::Engine::Image> imgs;
     if (const char* sv = std::getenv("FNX_IMAGES")) {
-        std::FILE* f = std::fopen(sv, "rb");
+        FilePtr f(std::fopen(sv, "rb"));
         if (!f) { std::perror(sv); return 1; }
         std::vector<std::array<int, 4>> recs;   // n, nx, ny, first row
         int32_t h[5];
-        while (std::fread(h, 4, 5, f) == 5) {
-            if (h[0] != 0x31455653 || h[4] != fnx::N) { std::fprintf(stderr, "%s: not strata-vision records of width %d\n", sv, fnx::N); return 1; }
+        while (std::fread(h, 4, 5, f.f) == 5) {
+            if (h[0] != 0x31455653 || h[1] < 1 || h[4] != fnx::N) { std::fprintf(stderr, "%s: not strata-vision records of width %d\n", sv, fnx::N); return 1; }
             const size_t off = img_rows.size();
             img_rows.resize(off + (size_t) h[1] * fnx::N);
-            if (std::fread(img_rows.data() + off, 4, (size_t) h[1] * fnx::N, f) != (size_t) h[1] * fnx::N) return 1;
+            if (std::fread(img_rows.data() + off, 4, (size_t) h[1] * fnx::N, f.f) != (size_t) h[1] * fnx::N) return 1;
             recs.push_back({h[1], h[2], h[3], (int) (off / fnx::N)});
         }
-        std::fclose(f);
         size_t k = 0;
         for (size_t i = 0; i < feed.size();) {
             if (feed[i] != (int) m.ple_image) { ++i; continue; }
@@ -153,31 +175,31 @@ static int run_logits(fnx::Model& m, fnx::Engine& e, const char* prompt_path, co
         std::fprintf(stderr, "logits: %zu image(s)\n", imgs.size());
     }
     // the prompt: its last window's last row is step 0. FNX_PREFILL=1: all but its last token through the batched path
+    std::vector<int> w;
     if (prefill) {
         const auto t0 = std::chrono::steady_clock::now();
-        e.prefill(std::vector<int>(feed.begin(), feed.end() - 1));
+        if (feed.size() > 1) e.prefill(std::vector<int>(feed.begin(), feed.end() - 1));
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        std::fprintf(stderr, "prefill: %zu tokens in %.2f s (%.0f tok/s)\n", feed.size() - 1, s, (feed.size() - 1) / s);
+        std::fprintf(stderr, "prefill: %zu tokens in %.2f s (%.0f tok/s)\n", feed.size() - 1, s, safe_div((double) (feed.size() - 1), s));
         e.window({feed.back()});
         put_rows(e.last_logits(1), vocab, 0, 1);
     } else
         for (size_t i = 0; i < feed.size(); i += fnx::MAXT) {
-            std::vector<int> w(feed.begin() + i, feed.begin() + std::min(feed.size(), i + fnx::MAXT));
+            w.assign(feed.begin() + i, feed.begin() + std::min(feed.size(), i + fnx::MAXT));
             e.window(w);
             if (i + w.size() == feed.size()) put_rows(e.last_logits((int) w.size()), vocab, (int) w.size() - 1, (int) w.size());
         }
     // the continuation in windows of T: row r of a window starting at step j gives step j + r + 1
     for (int j = 0; j + 1 < ns; j += T) {
-        std::vector<int> w(cont.begin() + j, cont.begin() + std::min(ns - 1, j + T));
+        w.assign(cont.begin() + j, cont.begin() + std::min(ns - 1, j + T));
         e.window(w);
         put_rows(e.last_logits((int) w.size()), vocab, 0, (int) w.size());
     }
-    if (std::ferror(out)) {
-        std::fclose(out);
+    if (std::ferror(out.f)) {
         std::fprintf(stderr, "logits: %s: a write failed\n", out_path);
         return 1;
     }
-    if (std::fclose(out) != 0) {
+    if (out.close() != 0) {
         std::fprintf(stderr, "logits: %s: close failed (a buffered write did not reach the disk)\n", out_path);
         return 1;
     }
@@ -205,25 +227,25 @@ struct Lgr {
     std::vector<Step> steps;
 };
 static bool load_lgr(const std::string& path, Lgr& g) {
-    std::FILE* f = std::fopen(path.c_str(), "rb");
+    FilePtr f(std::fopen(path.c_str(), "rb"));
     if (!f) return false;
     char magic[4];
     int32_t np = 0, ns = 0;
-    bool ok = std::fread(magic, 1, 4, f) == 4 && !std::memcmp(magic, "LGR1", 4) && std::fread(&g.k, 4, 1, f) == 1 &&
-              std::fread(&np, 4, 1, f) == 1;
+    bool ok = std::fread(magic, 1, 4, f.f) == 4 && !std::memcmp(magic, "LGR1", 4) && std::fread(&g.k, 4, 1, f.f) == 1 &&
+              std::fread(&np, 4, 1, f.f) == 1 && g.k > 0 && np >= 0;
     if (ok) {
         g.prompt.resize((size_t) np);
-        ok = std::fread(g.prompt.data(), 4, g.prompt.size(), f) == g.prompt.size() && std::fread(&ns, 4, 1, f) == 1;
+        ok = std::fread(g.prompt.data(), 4, g.prompt.size(), f.f) == g.prompt.size() && std::fread(&ns, 4, 1, f.f) == 1 && ns >= 0;
     }
+    if (ok) g.steps.reserve((size_t) ns);
     for (int i = 0; ok && i < ns; ++i) {
         Lgr::Step s;
         s.id.resize(g.k);
         s.v.resize(g.k);
-        ok = std::fread(&s.tok, 4, 1, f) == 1 && std::fread(&s.lse, 4, 1, f) == 1;
-        for (uint32_t j = 0; ok && j < g.k; ++j) ok = std::fread(&s.id[j], 4, 1, f) == 1 && std::fread(&s.v[j], 4, 1, f) == 1;
+        ok = std::fread(&s.tok, 4, 1, f.f) == 1 && std::fread(&s.lse, 4, 1, f.f) == 1;
+        for (uint32_t j = 0; ok && j < g.k; ++j) ok = std::fread(&s.id[j], 4, 1, f.f) == 1 && std::fread(&s.v[j], 4, 1, f.f) == 1;
         g.steps.push_back(std::move(s));
     }
-    std::fclose(f);
     if (!ok) throw std::runtime_error(path + ": a short or malformed .lgr file");
     return true;
 }
@@ -233,7 +255,7 @@ struct LgrCmp {
     int agree = 0, run = 0;
     size_t n = 0;
     double kl_mean = 0, kl_median = 0, kl_p99 = 0, kl_max = 0, top10 = 0;
-    double top1_pct() const { return 100.0 * agree / (double) n; }
+    double top1_pct() const { return safe_div(100.0 * agree, (double) n); }
     std::string str() const {
         char buf[256];
         std::snprintf(buf, sizeof buf, "top-1 %d/%zu (first %d in a row), KL mean %.2e median %.2e p99 %.2e max %.2e, top-10 overlap %.2f",
@@ -249,9 +271,12 @@ static LgrCmp lgr_compare(const Lgr& r, const Lgr& o) {
     bool open = true;
     double ov = 0;
     std::vector<double> kls;
+    kls.reserve(n);
+    std::vector<int32_t> u;
     for (size_t i = 0; i < n; ++i) {
         const Lgr::Step &a = r.steps[i], &b = o.steps[i];
         if (a.tok != b.tok) throw std::runtime_error("lgr_compare: step " + std::to_string(i) + " took different tokens");
+        if (a.id.empty() || b.id.empty()) throw std::runtime_error("lgr_compare: empty top-k at step " + std::to_string(i));
         if (a.id[0] == b.id[0]) {
             ++agree;
             run += open;
@@ -263,7 +288,7 @@ static LgrCmp lgr_compare(const Lgr& r, const Lgr& o) {
                 if (s.id[j] == t) return s.v[j];
             return s.v.back();
         };
-        std::vector<int32_t> u(a.id);
+        u.assign(a.id.begin(), a.id.end());
         u.insert(u.end(), b.id.begin(), b.id.end());
         std::sort(u.begin(), u.end());
         u.erase(std::unique(u.begin(), u.end()), u.end());
@@ -453,7 +478,7 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
             e.prefill(std::vector<int>(toks.begin(), toks.begin() + n));
             sync_cards();
             const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            std::printf("read %d tokens: %.0f ms, %.0f tok/s (engine made in %.1f s, its graphs warmed in %.1f s)\n", n, s * 1000, n / s,
+            std::printf("read %d tokens: %.0f ms, %.0f tok/s (engine made in %.1f s, its graphs warmed in %.1f s)\n", n, s * 1000, safe_div(n, s),
                         std::chrono::duration<double>(tg - te).count(), std::chrono::duration<double>(t0 - tg).count());
         }
         return 0;
@@ -493,13 +518,13 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
         };
         auto report = [](const std::string& p, const fnx::GenStats& st) {
             std::printf("decode %s: %d tokens in %.0f ms, %.1f tok/s, %.2f tokens a round, %.2f ms a round (%d rounds, %d with lookup drafts; drafts %ld of %ld)\n",
-                        p.c_str(), st.generated, st.decode_ms, st.generated * 1000.0 / st.decode_ms, (double) st.generated / st.rounds,
-                        st.decode_ms / st.rounds, st.rounds, st.lookup_rounds, st.drafts_accepted, st.drafts_offered);
+                        p.c_str(), st.generated, st.decode_ms, safe_div(st.generated * 1000.0, st.decode_ms), safe_div((double) st.generated, st.rounds),
+                        safe_div(st.decode_ms, st.rounds), st.rounds, st.lookup_rounds, st.drafts_accepted, st.drafts_offered);
             std::printf("  a round: verify %.2f ms (GPU %.2f, launch %.2f), drafts %.2f ms in %.1f calls (GPU %.2f), commit %.2f, "
                         "the session's own %.2f\n",
-                        st.verify_ms / st.rounds, st.verify_gpu_ms / st.rounds, st.launch_ms / st.rounds, st.draft_ms / st.rounds,
-                        (double) st.draft_calls / st.rounds, st.draft_gpu_ms / st.rounds, st.commit_ms / st.rounds,
-                        (st.decode_ms - st.verify_ms - st.draft_ms - st.commit_ms) / st.rounds);
+                        safe_div(st.verify_ms, st.rounds), safe_div(st.verify_gpu_ms, st.rounds), safe_div(st.launch_ms, st.rounds), safe_div(st.draft_ms, st.rounds),
+                        safe_div((double) st.draft_calls, st.rounds), safe_div(st.draft_gpu_ms, st.rounds), safe_div(st.commit_ms, st.rounds),
+                        safe_div(st.decode_ms - st.verify_ms - st.draft_ms - st.commit_ms, st.rounds));
         };
         bool warm = false;
         for (const char* p : {"edit1", "code1"}) {
@@ -685,9 +710,11 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
             long lane_windows = 0, full_tokens = 0;   // the windows each lane was in, summed; the tokens of windows with every lane
             double ms = 0, verify_ms = 0, full_ms = 0, full_verify = 0, full_draft = 0, full_capture = 0;
             long full_calls = 0, full_captures = 0;
+            std::vector<fnx::BatchLane*> ls;
+            std::vector<int> idx, limit;
+            ls.reserve((size_t) nl); idx.reserve((size_t) nl); limit.reserve((size_t) nl);
             for (;;) {
-                std::vector<fnx::BatchLane*> ls;
-                std::vector<int> idx, limit;
+                ls.clear(); idx.clear(); limit.clear();
                 for (int r = 0; r < nl; ++r)
                     if (!ended[(size_t) r] && got[(size_t) r] < n) {
                         ls.push_back(&bl[(size_t) r]);
@@ -716,14 +743,14 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
             for (int r = 0; r < nl; ++r) tokens += got[(size_t) r], offered += bl[(size_t) r].offered, accepted += bl[(size_t) r].accepted;
             std::printf("bdecode %d lanes: every lane in: %.1f tok/s, %.2f rows and %.2f ms a window (%d windows); overall %ld tokens, "
                         "%.1f tok/s, %d windows, %.2f ms a window (verify %.2f), %.2f tokens a lane a window, drafts %ld of %ld\n",
-                        nl, full ? full_tokens * 1000.0 / full_ms : 0.0, full ? (double) full_rows / full : 0.0, full ? full_ms / full : 0.0,
-                        full, tokens, tokens * 1000.0 / ms, windows, ms / windows, verify_ms / windows, (double) tokens / lane_windows,
+                        nl, full ? safe_div(full_tokens * 1000.0, full_ms) : 0.0, safe_div((double) full_rows, full), safe_div(full_ms, full),
+                        full, tokens, safe_div(tokens * 1000.0, ms), windows, safe_div(ms, windows), safe_div(verify_ms, windows), safe_div((double) tokens, (double) lane_windows),
                         accepted, offered);
             if (full)
                 std::printf("bdecode %d lanes: every lane in, a window: verify %.2f ms, drafting %.2f ms (%.2f draft-layer calls), the "
                             "rest %.2f ms; graph captures in %ld of %d windows, %.2f ms each\n",
-                            nl, full_verify / full, full_draft / full, (double) full_calls / full, (full_ms - full_verify - full_draft) / full,
-                            full_captures, full, full_captures ? full_capture / full_captures : 0.0);
+                            nl, safe_div(full_verify, full), safe_div(full_draft, full), safe_div((double) full_calls, full), safe_div(full_ms - full_verify - full_draft, full),
+                            full_captures, full, safe_div(full_capture, (double) full_captures));
         }
         return 0;
     }
@@ -809,15 +836,30 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
         std::printf("  FAIL: %s\n", what.c_str());
         rc = 1;
     };
+    const char* exact_ref = std::getenv("FNX_EXACT_REF");
+    const char* yarn_orig = std::getenv("FNX_YARN_ORIG_CTX");
+    const double scale = fnx::rope_scale();
+    std::string scaled_env, yarn_tag;
+    if (scale) {
+        char s[64];
+        std::snprintf(s, sizeof s, "%.9g", scale);
+        scaled_env = std::string("FNX_ROPE_SCALE=") + s + " ";
+        yarn_tag = std::string("llama_yarn_") + s;
+        if (yarn_orig) {
+            scaled_env += std::string("FNX_YARN_ORIG_CTX=") + yarn_orig + " ";
+            yarn_tag += std::string("_orig") + yarn_orig;
+        }
+        if (!q4) yarn_tag += "_" + stem;
+    }
     for (const char* p : {"long64", "code1", "edit1", "picture"}) {
-        const bool pic = std::string(p) == "picture", long64 = std::string(p) == "long64";
+        const bool pic = std::strcmp(p, "picture") == 0, long64 = std::strcmp(p, "long64") == 0;
 #if !FNX_27B   // the 27B has its own picture reference
         if (pic && !q4) {
             std::printf("exact %s picture: not run (llama.cpp's picture reference is Q4's only)\n", name.c_str());
             continue;
         }
 #endif
-        if (long64 && q8 && !std::getenv("FNX_EXACT_REF")) {
+        if (long64 && q8 && !exact_ref) {
             std::printf("exact %s long64: not run (no llama.cpp reference on Q8_0 at 62k; FNX_EXACT_REF=FILE.lgr gives one)\n",
                         name.c_str());
             continue;
@@ -828,23 +870,7 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
         const std::string prompt = pic ? "ref/img/sphinx.bin" : std::string("ref/") + p + ".bin",
 #endif
                           tag = long64 ? "" : std::string("-") + p;
-        // a scaled build is held to llama.cpp run with the same scaling (ref/fnx_logref and ref/img_logref read the same
-        // settings), else the comparison measures the rope change itself; the file names the scale, the trained length
-        // it scales from when set, and the model unless it is Q4's
-        const double scale = fnx::rope_scale();
-        std::string scaled_env, yarn_tag;
-        if (scale) {
-            char s[64];
-            std::snprintf(s, sizeof s, "%.9g", scale);
-            scaled_env = std::string("FNX_ROPE_SCALE=") + s + " ";
-            yarn_tag = std::string("llama_yarn_") + s;
-            if (const char* oc = std::getenv("FNX_YARN_ORIG_CTX")) {
-                scaled_env += std::string("FNX_YARN_ORIG_CTX=") + oc + " ";
-                yarn_tag += std::string("_orig") + oc;
-            }
-            if (!q4) yarn_tag += "_" + stem;
-        }
-        std::string llama_s = long64 && std::getenv("FNX_EXACT_REF") ? std::getenv("FNX_EXACT_REF")
+        std::string llama_s = long64 && exact_ref ? exact_ref
                               : scale                                ? "ref/lgr/" + yarn_tag + "_" + p + ".lgr"
 #if FNX_27B
                               : pic                                  ? pic_stem + ".lgr"
@@ -944,11 +970,11 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
         for (const auto& [cand, base] : made)
             if (std::rename(cand.c_str(), base.c_str()) != 0) throw std::runtime_error("exact base: cannot move " + cand + " to " + base);
         const std::string tmp = id_path + ".new";
-        std::FILE* f = std::fopen(tmp.c_str(), "w");
+        FilePtr f(std::fopen(tmp.c_str(), "w"));
         if (!f) throw std::runtime_error("exact base: cannot write " + tmp);
         const std::string rec = me + verdicts;
-        const bool ok = std::fwrite(rec.data(), 1, rec.size(), f) == rec.size();
-        if (std::fclose(f) != 0 || !ok || std::rename(tmp.c_str(), id_path.c_str()) != 0)
+        const bool ok = std::fwrite(rec.data(), 1, rec.size(), f.f) == rec.size();
+        if (f.close() != 0 || !ok || std::rename(tmp.c_str(), id_path.c_str()) != 0)
             throw std::runtime_error("exact base: cannot write " + id_path);
         std::printf("exact base: written for %zu prompt(s), identity in %s:\n%s", made.size(), id_path.c_str(), me.c_str());
     }
@@ -996,6 +1022,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         const fnx::Mtp& mtp = *mtp_mode;
         e.mtp_attach(mtp);
         const std::vector<int> prompt = ref_tokens(argv[4]);
+        if (prompt.empty()) { std::fprintf(stderr, "mtp: empty prompt\n"); return 2; }
         const int n_gen = std::atoi(argv[5]), K = std::atoi(argv[6]);
         if (K < 1 || K + 1 > fnx::MAXT) { std::fprintf(stderr, "K: 1..%d\n", fnx::MAXT - 1); return 2; }
         const int LK = argc > 8 ? std::atoi(argv[8]) : 0, LNG = 3;   // lookup drafts (0: off), n-gram length
@@ -1025,7 +1052,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         }
         {
             const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_read).count();
-            std::fprintf(stderr, "prompt: %zu tokens in %.2f s (%.0f tok/s, %s)\n", prompt.size(), s, prompt.size() / s,
+            std::fprintf(stderr, "prompt: %zu tokens in %.2f s (%.0f tok/s, %s)\n", prompt.size(), s, safe_div((double) prompt.size(), s),
                          batched ? "prompt path" : "windows");
         }
         // the chain from the last row: K drafts in all
@@ -1042,10 +1069,11 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
             return drafts;
         };
         std::vector<int> got{out.back()};
+        std::vector<int> ctx(prompt);
+        ctx.reserve(prompt.size() + (size_t) std::max(0, n_gen) + (size_t) fnx::MAXT + 1);
+        ctx.push_back(out.back());
         // the LK tokens after the latest earlier place of the last LNG tokens of prompt + got, if its first is d1
         auto lookup = [&](int d1) {
-            std::vector<int> ctx(prompt);
-            ctx.insert(ctx.end(), got.begin(), got.end());
             std::vector<int> r;
             if (LK == 0 || (int) ctx.size() <= LNG) return r;
             const size_t n0 = ctx.size() - LNG;
@@ -1067,9 +1095,13 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         std::vector<long> tried(K, 0), hit(K, 0);   // draft j: rounds that reached it, rounds that accepted it
         double verify_ms = 0, verify_gpu = 0, draft_ms = 0, head_ms = 0;
         std::vector<int> rows_hist(fnx::MAXT + 1, 0);   // verify windows by their rows
+        std::vector<int> rows, draft_next;
+        rows.reserve((size_t) fnx::MAXT);
+        draft_next.reserve((size_t) fnx::MAXT);
         const auto t0 = std::chrono::steady_clock::now();
         while ((int) got.size() <= n_gen) {
-            std::vector<int> rows{got.back()};
+            rows.clear();
+            rows.push_back(got.back());
             rows.insert(rows.end(), drafts.begin(), drafts.end());
             p = e.pos();
             const auto r0 = std::chrono::steady_clock::now();
@@ -1088,8 +1120,10 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
                     if (j < n - 1) ++hit[j];
                 }
             got.insert(got.end(), o.begin(), o.begin() + n);
+            ctx.insert(ctx.end(), o.begin(), o.begin() + n);
             const auto d0 = std::chrono::steady_clock::now();
-            const int d1 = e.draft(n, true, 0, std::vector<int>(o.begin(), o.begin() + n), p);
+            draft_next.assign(o.begin(), o.begin() + n);
+            const int d1 = e.draft(n, true, 0, draft_next, p);
             head_ms += e.last_draft_ms;
             drafts = lookup(d1);
             if (!drafts.empty()) ++lookups;
@@ -1103,14 +1137,14 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         std::printf("generated:");
         for (int t : got) std::printf(" %d", t);
         std::printf("\nmtp K=%d: %d rounds, %zu tokens, %.2f per round (drafts accepted %.1f%%), verify %.2f ms + drafts %.2f ms per round, "
-                    "%.1f tok/s\n", K, rounds, got.size() - 1, (got.size() - 1.0) / rounds, 100.0 * accepted / ((double) rounds * K),
-                    verify_ms / rounds, draft_ms / rounds, (got.size() - 1.0) * 1000.0 / ms);
-        std::printf("draft step (one row): %.3f ms wall, %.3f ms GPU\n", dwall / (dcalls ? dcalls : 1), dgpu / (dcalls ? dcalls : 1));
+                    "%.1f tok/s\n", K, rounds, got.size() - 1, safe_div(got.size() - 1.0, rounds), safe_div(100.0 * accepted, (double) rounds * K),
+                    safe_div(verify_ms, rounds), safe_div(draft_ms, rounds), safe_div((got.size() - 1.0) * 1000.0, ms));
+        std::printf("draft step (one row): %.3f ms wall, %.3f ms GPU\n", safe_div(dwall, (double) dcalls), safe_div(dgpu, (double) dcalls));
         // a round: the verify window, then the draft layer over its accepted rows (the first draft), then the chain's
         // further drafts (or a lookup); the rest is the host between them
         std::printf("per round: verify %.2f ms wall (%.2f GPU), first draft %.2f ms, chain %.2f ms (%.2f steps), host %.2f ms; "
-                    "verify windows by rows:", verify_ms / rounds, verify_gpu / rounds, head_ms / rounds, dwall / rounds,
-                    (double) dcalls / rounds, (ms - verify_ms - draft_ms) / rounds);
+                    "verify windows by rows:", safe_div(verify_ms, rounds), safe_div(verify_gpu, rounds), safe_div(head_ms, rounds), safe_div(dwall, rounds),
+                    safe_div((double) dcalls, rounds), safe_div(ms - verify_ms - draft_ms, rounds));
         for (int t = 1; t <= fnx::MAXT; ++t)
             if (rows_hist[(size_t) t]) std::printf(" %d:%d", t, rows_hist[(size_t) t]);
         std::printf("\n");
@@ -1123,7 +1157,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
                     ms_ += round_ms[b];
                     tk += round_tok[b];
                     if (tk >= 64) {
-                        best = std::max(best, tk * 1000.0 / ms_);
+                        best = std::max(best, safe_div(tk * 1000.0, ms_));
                         break;
                     }
                 }
@@ -1136,62 +1170,55 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         if (const std::vector<unsigned long long> pc = e.probe_counts(); !pc.empty() && pc[3] > 0) {
             std::printf("prefetch probe: %llu layer-windows, distinct experts a layer-window: picked %.2f, guessed %.2f, both %.2f "
                         "(%.1f%% of the picked guessed)\n",
-                        pc[3], (double) pc[0] / pc[3], (double) pc[1] / pc[3], (double) pc[2] / pc[3], 100.0 * pc[2] / pc[0]);
+                        pc[3], (double) pc[0] / pc[3], (double) pc[1] / pc[3], (double) pc[2] / pc[3], safe_div(100.0 * pc[2], (double) pc[0]));
             if (pc[4] > 0)
                 std::printf("prefetch probe, experts in RAM: picked and not in a slot %.2f a layer-window, %.1f%% of them guessed; "
                             "guessed, not picked, not in a slot (wasted copies) %.2f\n",
                             (double) pc[4] / pc[3], 100.0 * pc[5] / pc[4], (double) pc[6] / pc[3]);
         }
         // FNX_ROUTE_COUNT=1 with FNX_ROUTE_FILE=path: the run's expert tallies (sfnx's format)
-        if (const char* rf = std::getenv("FNX_ROUTE_FILE")) {
-            const std::vector<unsigned> v = e.route_counts();
-            std::FILE* f = std::fopen(rf, "wb");
-            if (v.empty() || !f || std::fwrite(v.data(), 4, v.size(), f) != v.size() || std::fclose(f) != 0) {
-                std::fprintf(stderr, "FNX_ROUTE_FILE %s: no tallies (FNX_ROUTE_COUNT=1?) or not written\n", rf);
-                return 1;
-            }
+        if (const char* rf = std::getenv("FNX_ROUTE_FILE"); rf && !write_u32_file(rf, e.route_counts())) {
+            std::fprintf(stderr, "FNX_ROUTE_FILE %s: no tallies (FNX_ROUTE_COUNT=1?) or not written\n", rf);
+            return 1;
         }
         // FNX_ROUTE_TRACE=M with FNX_ROUTE_TRACE_FILE=path: decode's picks in order
-        if (const char* tf = std::getenv("FNX_ROUTE_TRACE_FILE")) {
-            const std::vector<unsigned> v = e.route_trace();
-            std::FILE* f = std::fopen(tf, "wb");
-            if (v.empty() || !f || std::fwrite(v.data(), 4, v.size(), f) != v.size() || std::fclose(f) != 0) {
-                std::fprintf(stderr, "FNX_ROUTE_TRACE_FILE %s: no trace (FNX_ROUTE_TRACE=M?) or not written\n", tf);
-                return 1;
-            }
+        if (const char* tf = std::getenv("FNX_ROUTE_TRACE_FILE"); tf && !write_u32_file(tf, e.route_trace())) {
+            std::fprintf(stderr, "FNX_ROUTE_TRACE_FILE %s: no trace (FNX_ROUTE_TRACE=M?) or not written\n", tf);
+            return 1;
         }
         std::printf("rounds %d\n", rounds);
         return 0;
     }
     const std::vector<int> toks = ref_tokens(argv[3]);
+    if (toks.empty()) { std::fprintf(stderr, "%s: empty reference tokens\n", argv[3]); return 2; }
     if (mode == "check") {
         if (argc < 5) { std::fprintf(stderr, "check needs REF.bin OUT.bin [W]\n"); return 2; }
         long long w_in = 5;
         if (argc > 5 && (!fnx::parse_whole(argv[5], w_in) || w_in < 1 || w_in > fnx::MAXT))
             throw std::runtime_error("check: window: want a whole number of rows 1.." + std::to_string(fnx::MAXT) + ", got '" + std::string(argv[5]) + "'");
         const int W = (int) w_in;
-        std::FILE* out = std::fopen(argv[4], "wb");
+        FilePtr out(std::fopen(argv[4], "wb"));
         if (!out) { std::perror(argv[4]); return 1; }
         const std::string out_path = argv[4];
         e.dump = [&](const std::string& name, int layer, int T, int n, const std::vector<float>& v) {
             const std::string full = layer >= 0 ? name + "-" + std::to_string(layer) : name;
             const uint32_t nl = (uint32_t) full.size(), nd = 2;
             const int64_t ne[2] = {n, T};
-            std::fwrite(&nl, 4, 1, out);
-            std::fwrite(full.data(), 1, nl, out);
-            std::fwrite(&nd, 4, 1, out);
-            std::fwrite(ne, 8, 2, out);
-            std::fwrite(v.data(), 4, v.size(), out);
-            if (std::ferror(out)) throw std::runtime_error("check: " + out_path + " write failed");
+            std::fwrite(&nl, 4, 1, out.f);
+            std::fwrite(full.data(), 1, nl, out.f);
+            std::fwrite(&nd, 4, 1, out.f);
+            std::fwrite(ne, 8, 2, out.f);
+            std::fwrite(v.data(), 4, v.size(), out.f);
+            if (std::ferror(out.f)) throw std::runtime_error("check: " + out_path + " write failed");
         };
-        std::vector<int> next;
+        std::vector<int> next, w;
         for (size_t i = 0; i < toks.size(); i += W) {
-            std::vector<int> w(toks.begin() + i, toks.begin() + std::min(toks.size(), i + W));
+            w.assign(toks.begin() + i, toks.begin() + std::min(toks.size(), i + W));
             const std::vector<int> o = e.window(w);
             next.insert(next.end(), o.begin(), o.end());
             std::printf("window at %zu: %zu rows in %.1f ms\n", i, w.size(), e.last_ms);
         }
-        if (std::fclose(out) != 0) throw std::runtime_error("check: " + out_path + ": close failed (a buffered write did not reach the disk)");
+        if (out.close() != 0) throw std::runtime_error("check: " + out_path + ": close failed (a buffered write did not reach the disk)");
         std::printf("greedy next token per row:");
         for (int t : next) std::printf(" %d", t);
         std::printf("\n");
@@ -1207,19 +1234,21 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         const int K = std::atoi(argv[5]);
         const double bad = argc > 6 ? std::atof(argv[6]) / 100.0 : 0.0;
         if (K < 0 || K + 1 > fnx::MAXT) { std::fprintf(stderr, "K: 0..%d\n", fnx::MAXT - 1); return 2; }
-        std::vector<int> o;
+        std::vector<int> o, w;
         for (size_t i = 0; i < toks.size(); i += fnx::MAXT) {
-            std::vector<int> w(toks.begin() + i, toks.begin() + std::min(toks.size(), i + fnx::MAXT));
+            w.assign(toks.begin() + i, toks.begin() + std::min(toks.size(), i + fnx::MAXT));
             o = e.window(w);
         }
-        std::vector<int> got{o.back()};
+        std::vector<int> got{o.back()}, rows;
+        rows.reserve((size_t) K + 1);
         std::mt19937 rng(7);
         std::uniform_real_distribution<double> u(0.0, 1.0);
         int windows = 0;
         double ms = 0;
         while (got.size() + K + 1 <= ref.size()) {
             const size_t i = got.size() - 1;   // got[i] = ref[i]: this window's row 0
-            std::vector<int> rows{got.back()};
+            rows.clear();
+            rows.push_back(got.back());
             for (int j = 1; j <= K; ++j) rows.push_back(ref[i + j]);
             if (K > 0 && u(rng) < bad) rows[1 + (int) (u(rng) * K)] ^= 1;
             const std::vector<int> out = e.verify(rows);
@@ -1234,7 +1263,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         while (same < got.size() && same < ref.size() && got[same] == ref[same]) ++same;
         std::printf("spec K=%d bad=%.0f%%: %d windows, %zu tokens (%.2f per window), %.2f ms per window, %.1f tok/s; "
                     "%zu of %zu tokens match the reference\n", K, bad * 100, windows, got.size() - 1,
-                    (got.size() - 1.0) / windows, ms / windows, (got.size() - 1.0) * 1000.0 / ms, same, got.size());
+                    safe_div(got.size() - 1.0, windows), safe_div(ms, windows), safe_div((got.size() - 1.0) * 1000.0, ms), same, got.size());
         return same == got.size() ? 0 : 1;
     } else if (mode == "bench_step") {
         // what a window costs by its rows, at a context of C tokens of the prompt (read through the prompt path) on every
@@ -1243,6 +1272,8 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         if (argc < 7) { std::fprintf(stderr, "bench_step needs L N C [step]\n"); return 2; }
         const bool step_only = argc > 7 && std::string(argv[7]) == "step";   // only batched windows of all L lanes
         const int L = std::atoi(argv[4]), n = std::atoi(argv[5]), nc = std::atoi(argv[6]);
+        if (L < 1 || nc < 0) { std::fprintf(stderr, "bench_step: L >= 1, C >= 0\n"); return 2; }
+        if (n < 2) { std::fprintf(stderr, "bench_step: N 2 or more (the first window captures the graph and is not timed)\n"); return 2; }
         std::vector<int> lanes{0};
         while ((int) lanes.size() < L) lanes.push_back(e.add_lane());
         e.warm_graphs();   // every lane's rotary table, as sfnx does after adding its lanes
@@ -1251,16 +1282,17 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
             e.use_lane(lanes[r]);
             std::vector<int> ctx(nc);
             for (int i = 0; i < nc; ++i) ctx[i] = toks[(i + 97 * r) % toks.size()];
-            e.prefill(ctx);
+            if (nc > 0) e.prefill(ctx);
             x[r] = toks[(nc + 97 * r) % toks.size()];
         }
-        if (n < 2) { std::fprintf(stderr, "bench_step: N 2 or more (the first window captures the graph and is not timed)\n"); return 2; }
         e.use_lane(0);
+        std::vector<int> w;
         for (int T = 1; T <= (step_only ? 0 : fnx::MAXT); ++T) {
             std::vector<double> wall, gpu;
+            wall.reserve((size_t) (n - 1)); gpu.reserve((size_t) (n - 1));
+            w.resize((size_t) T);
             for (int i = 0; i < n; ++i) {
-                std::vector<int> w;
-                for (int t = 0; t < T; ++t) w.push_back(toks[(i + t) % toks.size()]);
+                for (int t = 0; t < T; ++t) w[(size_t) t] = toks[(i + t) % toks.size()];
                 e.verify(w);
                 if (i > 0) wall.push_back(e.last_ms), gpu.push_back(e.last_gpu_ms);   // the first captures the graph
                 e.commit(1);
@@ -1271,6 +1303,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
             const std::vector<int> use(lanes.begin(), lanes.begin() + k);
             std::vector<int> xk(x.begin(), x.begin() + k);
             std::vector<double> wall, gpu;
+            wall.reserve((size_t) (n - 1)); gpu.reserve((size_t) (n - 1));
             for (int i = 0; i < n; ++i) {
                 xk = e.step(use, xk);
                 if (i > 0) wall.push_back(e.last_ms), gpu.push_back(e.last_gpu_ms);
@@ -1280,17 +1313,21 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
     } else if (mode == "bench") {
         if (argc < 6) { std::fprintf(stderr, "bench needs T N\n"); return 2; }
         const int T = std::atoi(argv[4]), n = std::atoi(argv[5]);
+        if (T < 1 || T > fnx::MAXT || n < 2) { std::fprintf(stderr, "bench: T in 1..%d, N >= 2\n", fnx::MAXT); return 2; }
         // FNX_BENCH_CTX=N: the windows at a context of N tokens (the prompt repeated, read through the prompt path)
         if (std::getenv("FNX_BENCH_CTX")) {
             const int nc = (int) fnx::env_int("FNX_BENCH_CTX", 0);
-            std::vector<int> ctx(nc);
-            for (int i = 0; i < nc; ++i) ctx[i] = toks[i % toks.size()];
-            e.prefill(ctx);
+            if (nc > 0) {
+                std::vector<int> ctx(nc);
+                for (int i = 0; i < nc; ++i) ctx[i] = toks[i % toks.size()];
+                e.prefill(ctx);
+            }
         }
         std::vector<double> wall, gpu;
+        wall.reserve((size_t) (n - 1)); gpu.reserve((size_t) (n - 1));
+        std::vector<int> w((size_t) T);
         for (int i = 0; i < n; ++i) {
-            std::vector<int> w;
-            for (int t = 0; t < T; ++t) w.push_back(toks[(i + t) % toks.size()]);
+            for (int t = 0; t < T; ++t) w[(size_t) t] = toks[(i + t) % toks.size()];
             e.verify(w);
             if (i > 0) {   // the first window of a T captures its graph
                 wall.push_back(e.last_ms);
@@ -1299,12 +1336,13 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
             e.commit(1);
         }
         auto stats = [](std::vector<double> v, double& med, double& trim) {
-            med = median(v);
+            if (v.empty()) throw std::runtime_error("bench: no values");
             std::sort(v.begin(), v.end());
+            med = v[v.size() / 2];
             const size_t a = v.size() / 10, b = v.size() - a;
             trim = 0;
             for (size_t i = a; i < b; ++i) trim += v[i];
-            trim /= (double) (b - a);
+            trim = safe_div(trim, (double) (b - a));
         };
         double wm, wt, gm, gt;
         stats(wall, wm, wt);
@@ -1314,12 +1352,14 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
     } else if (mode == "rows") {
         if (argc < 6) { std::fprintf(stderr, "rows needs T N\n"); return 2; }
         const int T = std::atoi(argv[4]), n = std::atoi(argv[5]);
-        if (n < 2) { std::fprintf(stderr, "rows: N 2 or more (the first window captures the graph and is not timed)\n"); return 2; }
+        if (T < 1 || T > fnx::MAXT || n < 2) { std::fprintf(stderr, "rows: T in 1..%d, N >= 2 (the first window captures the graph and is not timed)\n", fnx::MAXT); return 2; }
         std::vector<double> wall, gpu, launch, card[fnx::NCARD];
+        wall.reserve((size_t) (n - 1)); gpu.reserve((size_t) (n - 1)); launch.reserve((size_t) (n - 1));
+        for (int c = 0; c < fnx::NCARD; ++c) card[c].reserve((size_t) (n - 1));
+        std::vector<int> w((size_t) T);
         size_t k = 0;
         for (int i = 0; i < n; ++i) {
-            std::vector<int> w;
-            for (int t = 0; t < T; ++t) w.push_back(toks[k++ % toks.size()]);
+            for (int t = 0; t < T; ++t) w[(size_t) t] = toks[k++ % toks.size()];
             e.window(w);
             if (i > 0) {   // the first window of a T captures its graph
                 wall.push_back(e.last_ms);
@@ -1329,22 +1369,28 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
             }
         }
         std::printf("%d windows of %d rows: median wall %.2f ms, gpu %.2f ms (p90 wall %.2f), graph launches %.3f ms; "
-                    "each card's gpu %.2f / %.2f / %.2f ms\n",
-                    n - 1, T, median(wall), median(gpu), pct(wall, 0.9), median(launch), median(card[0]), median(card[1]), median(card[2]));
+                    "each card's gpu",
+                    n - 1, T, median(wall), median(gpu), pct(wall, 0.9), median(launch));
+        for (int c = 0; c < fnx::NCARD; ++c) std::printf("%s %.2f", c ? " /" : "", median(card[c]));
+        std::printf(" ms\n");
     } else {   // gen
+        if (argc < 5) { std::fprintf(stderr, "gen needs REF.bin N\n"); return 2; }
         const int n = std::atoi(argv[4]);
         if (n < 2) { std::fprintf(stderr, "gen: N 2 or more\n"); return 2; }
-        std::vector<int> o;
+        std::vector<int> o, w;
         for (size_t i = 0; i < toks.size(); i += fnx::MAXT) {
-            std::vector<int> w(toks.begin() + i, toks.begin() + std::min(toks.size(), i + fnx::MAXT));
+            w.assign(toks.begin() + i, toks.begin() + std::min(toks.size(), i + fnx::MAXT));
             o = e.window(w);
         }
         int cur = o.back();
-        std::vector<int> gen{cur};
+        std::vector<int> gen{cur}, one(1);
+        gen.reserve((size_t) n);
         double ms = 0;
         std::vector<double> wall, emb, gpu;
+        wall.reserve((size_t) (n - 1)); emb.reserve((size_t) (n - 1)); gpu.reserve((size_t) (n - 1));
         for (int i = 1; i < n; ++i) {
-            cur = e.window({cur})[0];
+            one[0] = cur;
+            cur = e.window(one)[0];
             ms += e.last_ms;
             wall.push_back(e.last_ms);
             emb.push_back(e.last_embed_ms);
@@ -1353,7 +1399,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         }
         std::printf("generated:");
         for (int t : gen) std::printf(" %d", t);
-        std::printf("\n%d single-row windows: %.2f ms each, %.1f tok/s\n", n - 1, ms / (n - 1), (n - 1) * 1000.0 / ms);
+        std::printf("\n%d single-row windows: %.2f ms each, %.1f tok/s\n", n - 1, safe_div(ms, n - 1), safe_div((n - 1) * 1000.0, ms));
         std::printf("  p10/p50/p90 ms: wall %.2f/%.2f/%.2f  embed %.2f/%.2f/%.2f  gpu %.2f/%.2f/%.2f\n", pct(wall, .1),
                     pct(wall, .5), pct(wall, .9), pct(emb, .1), pct(emb, .5), pct(emb, .9), pct(gpu, .1), pct(gpu, .5),
                     pct(gpu, .9));

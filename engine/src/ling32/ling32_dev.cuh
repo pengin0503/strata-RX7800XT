@@ -16,16 +16,6 @@ constexpr float kNorm128 = 0.08838834764831845f;
 
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
 template <int MASK>
-__device__ __forceinline__ float wave32_xor_f32(float v) {
-    const int x = __float_as_int(v);
-    if constexpr (MASK == 16)
-        return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    else if constexpr (MASK == 1 || MASK == 2 || MASK == 4 || MASK == 8)
-        return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | MASK, 0xF, 0xF, false));
-    else
-        return __shfl_xor(v, MASK);
-}
-template <int MASK>
 __device__ __forceinline__ int wave32_xor_i32(int v) {
     if constexpr (MASK == 16)
         return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
@@ -33,6 +23,10 @@ __device__ __forceinline__ int wave32_xor_i32(int v) {
         return __builtin_amdgcn_mov_dpp(v, 0x160 | MASK, 0xF, 0xF, false);
     else
         return __shfl_xor(v, MASK);
+}
+template <int MASK>
+__device__ __forceinline__ float wave32_xor_f32(float v) {
+    return __int_as_float(wave32_xor_i32<MASK>(__float_as_int(v)));
 }
 #elif defined(__HIP_DEVICE_COMPILE__)
 template <int MASK>
@@ -249,28 +243,13 @@ __device__ __forceinline__ uint32_t pack_h2(float a, float b) {
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
-// 8 decoded weights (two words of 4 bytes, see load_w8) times the group scale -> 8 fp16 in one 16-byte word
-template <int CODE>
-__device__ __forceinline__ uint4 decode8_h(const uint32_t w[2], float eff) {
-    float q[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const uint32_t byte = (w[j >> 2] >> (8 * (j & 3))) & 0xFFu;
-        q[j] = ((CODE == 8) ? static_cast<float>(static_cast<int8_t>(byte)) : static_cast<float>(byte) - Sk<CODE>::kHalf) * eff;
-    }
-    return make_uint4(pack_h2(q[0], q[1]), pack_h2(q[2], q[3]), pack_h2(q[4], q[5]), pack_h2(q[6], q[7]));
-}
-
-__device__ __forceinline__ uint4 pack_x8(const float4& a, const float4& b) { return make_uint4(pack_h2(a.x, a.y), pack_h2(a.z, a.w), pack_h2(b.x, b.y), pack_h2(b.z, b.w)); }
-
-
 // Weight staging for the tensor-core kernels: the S_K superblock `sb` of 64 consecutive rows is copied into shared memory with 4-byte cp.async, consecutive lanes on consecutive
 // words of one row (a row is contiguous in memory).  A superblock is not 4-byte aligned in general, so the aligned words covering it are copied and the decoder starts at `off`.
 template <int CODE>
 struct Stage {
     static constexpr int kB = Sk<CODE>::kBytes;
-    static constexpr int kNw = (kB + 3 + 3) / 4;                          // words that cover a span of kB bytes starting at any byte offset
-    static constexpr int kBytes = ((64 * kNw * 4) + 127) / 128 * 128;     // one stage (64 rows), padded to 128 B
+    static constexpr int kNw = (kB + 6) >> 2;                             // words that cover a span of kB bytes starting at any byte offset
+    static constexpr int kBytes = ((64 * kNw * 4) + 127) & ~127;          // one stage (64 rows), padded to 128 B
 #if defined(STRATA_USE_HIP)
     static constexpr int kStages = 1;    // no async copy on AMD: one stage (the LDS is 64 KiB per workgroup)
     static_assert(kBytes <= 65536, "gfx1101 LDS <= 64 KiB");
@@ -335,10 +314,8 @@ __device__ __forceinline__ const uint8_t* stage_row(const uint8_t* stage, const 
 // accumulator element i of lane l is (row 8 (l / 16) + i, column l % 16).  Here A = the decoded weight tile (rows), B = the activation tile (tokens), so rows = M and tokens = N.
 #if defined(__GFX12__)
 typedef _Float16 wfrag_t __attribute__((ext_vector_type(8)));
-constexpr int kWfragHalves = 8;
 #else
 typedef _Float16 wfrag_t __attribute__((ext_vector_type(16)));
-constexpr int kWfragHalves = 16;
 #endif
 typedef float wacc_t __attribute__((ext_vector_type(8)));
 
@@ -586,20 +563,5 @@ __device__ __forceinline__ void split_x4(const float4& a, uint2& hi, uint2& mid,
     lo = make_uint2(pk(l[0], l[1]), pk(l[2], l[3]));
 }
 
-// 8 floats -> hi and lo halves (8 fp16 each)
-__device__ __forceinline__ void split_x8(const float4& a, const float4& b, uint4& hi, uint4& lo) {
-    const float v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-    uint32_t h[4], l[4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const __half h0 = __float2half_rn(v[2 * j]), h1 = __float2half_rn(v[2 * j + 1]);
-        const __half2 hh = __halves2half2(h0, h1);
-        const __half2 ll = __floats2half2_rn(v[2 * j] - __half2float(h0), v[2 * j + 1] - __half2float(h1));
-        h[j] = *reinterpret_cast<const uint32_t*>(&hh);
-        l[j] = *reinterpret_cast<const uint32_t*>(&ll);
-    }
-    hi = make_uint4(h[0], h[1], h[2], h[3]);
-    lo = make_uint4(l[0], l[1], l[2], l[3]);
-}
 }  // namespace dev
 }  // namespace strata::ling32::gpu

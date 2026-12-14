@@ -31,7 +31,7 @@ int legacy_wait = -1, legacy_sync = 0;
 int current = 0, submitted = 0, completed = 0, waits = 0, drains = 0, allocations = 0;
 int fail_copy = -1;
 bool fail_publish = false, shutdown_runtime = false;
-int reverse_waits = 0;
+int reverse_waits = 0, forward_waits = 0, event_records = 0;
 bool fail_record = false, fail_sync = false, fail_wait = false, fail_tail = false;
 size_t pinned = 0;
 size_t fail_alloc_above = (std::numeric_limits<size_t>::max)();
@@ -90,6 +90,7 @@ int cudaMemsetAsync(void* d, int v, size_t n, Stream* s) {
 int cudaEventRecord(Event* e, Stream* s) {
     CHECK(!s || s->owner == current);
     if (fail_record && s) return 1;
+    ++event_records;
     e->seq = submitted;
     return 0;
 }
@@ -111,7 +112,7 @@ int cudaStreamWaitEvent(Stream* s, Event* e, int) {
     CHECK(e->seq >= 0 && (!s || s->owner == current));
     if (fail_wait || (!s && fail_publish)) return 1;
     if (s) ++reverse_waits;
-    if (!s) legacy_wait = e->seq;
+    if (!s) { ++forward_waits; legacy_wait = e->seq; }
     return 0;
 }
 #define STRATA_USE_HIP 1
@@ -251,6 +252,49 @@ void pinned_cases() {
     }
 #endif
 }
+void published_handoff_cases() {
+    UniversalDoubleBufH2D ring;
+    bool staged = false, fenced = false;
+    std::string err;
+    uint8_t dst[256]{}, pageable[64]{};
+    const BlobPart direct[] = {{pinned_src, 64, 0}, {pinned_src + 64, 64, 64}};
+    auto send = [&] { return ring.try_submit(dst, direct, 2, 128, 256, staged, err, true); };
+    std::memset(pinned_src, 37, sizeof pinned_src);
+    std::memset(dst, 99, sizeof dst);
+    CHECK(send() && staged && !dma.empty());
+    const int records = event_records, forwards = forward_waits, fences = legacy_sync;
+    CHECK(ring.sync_and_handoff(err, &fenced) && fenced && dma.empty());
+    CHECK(event_records == records && forward_waits == forwards && legacy_sync == fences + 1);
+    CHECK(std::all_of(dst, dst + 128, [](uint8_t b) { return b == 37; }));
+    CHECK(std::all_of(dst + 128, dst + 256, [](uint8_t b) { return b == 0; }));
+    CHECK(ring.sync_and_handoff(err, &fenced) && !fenced && legacy_sync == fences + 1);
+
+    // Preallocate the staging buffers to exercise a direct-to-pageable
+    // transition without a capacity-growth drain masking an unpublished copy.
+    CHECK(ring.ensure_capacity(64, current, err));
+    CHECK(send());
+    std::memset(pageable, 59, sizeof pageable);
+    const BlobPart mixed[] = {{pageable, 64, 0}, {pinned_src, 64, 64}};
+    CHECK(ring.try_submit(dst, mixed, 2, 128, 256, staged, err, true) && staged);
+    const int mixed_records = event_records, mixed_forwards = forward_waits;
+    CHECK(legacy_wait < submitted);
+    CHECK(ring.sync_and_handoff(err, &fenced) && fenced && dma.empty());
+    CHECK(event_records == mixed_records + 1 && forward_waits == mixed_forwards + 1);
+    CHECK(std::all_of(dst, dst + 64, [](uint8_t b) { return b == 59; }));
+    CHECK(std::all_of(dst + 64, dst + 128, [](uint8_t b) { return b == 37; }));
+
+    // After a failed legacy fence AND failed recovery drain, do not trust
+    // the cached handoff. A later successful retry must publish again.
+    CHECK(send());
+    fail_sync = true;
+    const int failed_forwards = forward_waits;
+    CHECK(!ring.sync_and_handoff(err, &fenced) && !fenced && !dma.empty());
+    CHECK(forward_waits == failed_forwards);
+    fail_sync = false;
+    CHECK(ring.sync_and_handoff(err, &fenced) && fenced && dma.empty());
+    CHECK(forward_waits == failed_forwards + 1);
+    std::puts("published H2D handoff: 2 redundant runtime calls removed; mixed/retry publication preserved");
+}
 void growth_cases() {
     auto variable_sizes = [](H2DStagingGrowth grow) {
         UniversalDoubleBufH2D ring;
@@ -289,6 +333,8 @@ int main() {
     exercise();
     CHECK(current == 1 && !pinned && dma.empty());
     pinned_cases();
+    CHECK(current == 1 && !pinned && dma.empty());
+    published_handoff_cases();
     CHECK(current == 1 && !pinned && dma.empty());
     growth_cases();
     std::puts("universal H2D: mixed parts, reuse, split devices, failures and 52 MiB cap passed");

@@ -302,9 +302,14 @@ struct UniversalDoubleBufH2D {
                 return false;
             }
         }
-        e = cudaEventRecord(handoff_ev, copy_stream);
-        if (e == cudaSuccess) e = cudaStreamWaitEvent((cudaStream_t) 0, handoff_ev, 0);
-        if (e != cudaSuccess) return fail("handoff", e, err);
+        // A successful direct pinned submission already published all prior
+        // copy-stream work to the legacy stream. New submissions invalidate
+        // that publication; failed drains require a fresh handoff as well.
+        if (!legacy_published || must_drain) {
+            e = cudaEventRecord(handoff_ev, copy_stream);
+            if (e == cudaSuccess) e = cudaStreamWaitEvent((cudaStream_t) 0, handoff_ev, 0);
+            if (e != cudaSuccess) return fail("handoff", e, err);
+        }
         // The legacy fence includes the handoff event and hence every staged
         // copy. Holding mu through it prevents new submissions between the
         // event and clearing pending[]. A separate copy-stream fence is redundant.

@@ -50,7 +50,9 @@ int main() {
         std::vector<int32_t> slot((size_t) routes, -1), src((size_t) routes, -1);
         const size_t span = d::mmq_resident_sort_span(order.size(), 4, true);
         CHECK(span == 4);
-        d::mmq_resident_sort_rows(ids.data(), routes, K, count, off, order, slot.data(), src.data(), span, res, pin);
+        std::vector<int32_t> fill;
+        d::mmq_resident_sort_order(routes, count, off, order, span, res, pin);
+        d::mmq_scatter_rows(ids.data(), routes / K, K, off, fill, slot.data(), src.data());
 
         // Expected order[0..4): Tier 0 sorted by count (e3:1, e2:4), then Tier 1 (e1:3), then Tier 2 (e0:5)
         // Expected tail order[4..6): unchanged (e4, e5)
@@ -99,6 +101,44 @@ int main() {
         // Tier 2 also sorted by count: 3(2), 0(8)
         CHECK(uniq_nopf[4] == 3 && uniq_nopf[5] == 0);
         CHECK(off_nopf[3] == 19 && off_nopf[0] == 21 && off_nopf[6] == 29);
+    }
+
+    // 4. Compare every row against the old route-indexed definition. Keep two non-local experts
+    // at the end: their order is an input to the scatter, not a property of the local sort.
+    for (const int n : {32, 256, 512, 640}) {
+        std::vector<int32_t> fill;
+        fill.reserve((size_t)n);
+        const auto capacity = fill.capacity();
+        for (const int k : {1, 2, 8, 10, 64}) {
+            if (k > n) continue;
+            for (const int tokens : {0, 1, 31, 129, 2048}) {
+                std::vector<int32_t> ids((size_t)tokens * k), count(n);
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    ids[i] = (int32_t)((i * 31 + (i / k) * 7 + n - 1) % n);
+                    ++count[ids[i]];
+                }
+                for (const bool sort : {false, true}) {
+                    std::vector<int32_t> off(n + 1), order;
+                    for (int e = 0; e < n; ++e) {
+                        off[e + 1] = off[e] + count[e];
+                        if (count[e] && e < n - 2) order.push_back(e);
+                    }
+                    const auto before = off;
+                    if (sort) d::mmq_resident_sort_order((int64_t)ids.size(), count, off, order);
+                    if (count[n - 2]) CHECK(off[n - 2] == before[n - 2]);
+                    if (count[n - 1]) CHECK(off[n - 1] == before[n - 1]);
+                    std::vector<int32_t> slot(ids.size(), -1), src(ids.size(), -1), ref(ids.size()), from(ids.size());
+                    auto cursor = off;
+                    for (size_t i = 0; i < ids.size(); ++i) {
+                        ref[i] = cursor[ids[i]]++;
+                        from[ref[i]] = (int32_t)(i / k);
+                    }
+                    d::mmq_scatter_rows(ids.data(), tokens, k, off, fill, slot.data(), src.data());
+                    CHECK(slot == ref && src == from);
+                    CHECK(fill.capacity() == capacity);
+                }
+            }
+        }
     }
 
     if (failed == 0) std::printf("mmq_resident_sort_test: ok\n");

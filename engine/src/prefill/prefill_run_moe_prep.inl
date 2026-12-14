@@ -251,13 +251,6 @@
                         }
                         cpu_at = cpu_mid ? rows_local : T * K - rows_cpu;              // the CPU's first row
                         const int64_t peer_at = cpu_mid ? rows_local + rows_cpu : rows_local;       // the peer's first row
-                        fill.assign(m.off.begin(), m.off.end() - 1);
-                        for (int64_t i = 0; i < T * K; ++i) {
-                            const int32_t e = ids_h[(size_t) i];
-                            const int32_t p = fill[(size_t) e]++;
-                            slot_h[(size_t) i] = p;
-                            src_h[(size_t) p] = (int32_t) (i / K);
-                        }
                         // the experts, in id order: resident ones from VRAM, the others through the staging ring
                         order.clear();
                         order_peer.clear();
@@ -296,11 +289,12 @@
                                     if (!layer_res || layer_res[(size_t) e] < 0)
                                         layer_pin[(size_t) e] = m.src->pinned(l, e) ? 1 : 0;
                             }
-                            detail::mmq_resident_sort_rows(ids_h, T * K, (int32_t) K, m.cnt, m.off, order, slot_h, src_h,
-                                                           detail::mmq_resident_sort_span(order.size(), MMQ_GROUP, sort_full),
-                                                           tier_sort ? layer_res : nullptr,
-                                                           layer_pin.empty() ? nullptr : layer_pin.data());
+                            detail::mmq_resident_sort_order(T * K, m.cnt, m.off, order,
+                                                            detail::mmq_resident_sort_span(order.size(), MMQ_GROUP, sort_full),
+                                                            tier_sort ? layer_res : nullptr,
+                                                            layer_pin.empty() ? nullptr : layer_pin.data());
                         }
+                        detail::mmq_scatter_rows(ids_h, T, (int32_t) K, m.off, fill, slot_h, src_h);
                         if (grp_mapped) {
                             copy_i32(m.slot_dev, m.grp_dev + m.grp_tk, T * K, m.cs);
                             copy_i32(m.src_dev, m.grp_dev + 2 * m.grp_tk, T * K, m.cs);

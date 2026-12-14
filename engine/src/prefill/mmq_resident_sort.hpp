@@ -79,16 +79,15 @@ inline bool mmq_resident_sort_eligible(bool requested, bool use_mmq, bool native
 
 // Preconditions are established by the existing caller: IDs were range-checked and counted;
 // order contains each positive-count GPU-local expert once in ID order; off has count.size()+1 entries;
-// routes fits its original int32 offsets, and slot/src each have routes writable entries.
+// routes fits its original int32 offsets.
 // After sorting, off[e] is an expert-indexed START, not an ID-prefix end at off[e+1].
 // Only order[0, span) is sorted (span >= order.size(): all of it); the entries after it keep their positions.
 // When `layer_resident` or `layer_pinned` is supplied, experts in order[0, span) are partitioned by readiness tier
 // (Tier 0 VRAM resident, Tier 1 pinned host RAM, Tier 2 unpinned/file stager) and sorted by ascending row count
 // within each tier. On a fully resident layer every expert has tier 0, reducing identically to row-count sort.
 // Experts outside `order` (e.g. CPU-shared `on_cpu` or peer `on_peer` blocks) keep their existing `off[e]` starts.
-inline void mmq_resident_sort_rows(const int32_t* ids, int64_t routes, int32_t k,
-                                   const std::vector<int32_t>& count, std::vector<int32_t>& off,
-                                   std::vector<int32_t>& order, int32_t* slot, int32_t* src,
+inline void mmq_resident_sort_order(int64_t routes, const std::vector<int32_t>& count,
+                                   std::vector<int32_t>& off, std::vector<int32_t>& order,
                                    size_t span = SIZE_MAX,
                                    const int32_t* layer_resident = nullptr,
                                    const char* layer_pinned = nullptr) {
@@ -112,24 +111,22 @@ inline void mmq_resident_sort_rows(const int32_t* ids, int64_t routes, int32_t k
         cursor += count[(size_t) e];
     }
     if (!off.empty() && (int64_t) cursor == routes) off.back() = cursor;
-    // Zero per-step heap allocation: stack buffer covers up to 512 experts (Flash-Next / Qwen3.6 / Ling32),
-    // with reusable thread_local fallback for larger expert tables.
-    constexpr size_t kStackExperts = 512;
-    const size_t n_exp = off.size() > 0 ? off.size() - 1 : 0;
-    int32_t stack_fill[kStackExperts];
-    int32_t* fill = stack_fill;
-    if (n_exp > kStackExperts) {
-        thread_local std::vector<int32_t> tls_fill;
-        tls_fill.resize(n_exp);
-        fill = tls_fill.data();
-    }
-    if (n_exp > 0) std::memcpy(fill, off.data(), n_exp * sizeof(int32_t));
-    // Preserve token-major/rank-major traversal, hence the original within-expert row order.
-    for (int64_t i = 0; i < routes; ++i) {
-        const int32_t e = ids[(size_t) i];
-        const int32_t p = fill[(size_t) e]++;
-        slot[(size_t) i] = p;
-        src[(size_t) p] = (int32_t) (i / k);
+}
+
+// Build slot/src exactly once after the final order is known. The caller has checked the IDs
+// and reserved fill for all experts. Token-major traversal preserves rank and within-expert
+// order without a runtime division for each of the tokens * k routes.
+inline void mmq_scatter_rows(const int32_t* ids, int64_t tokens, int32_t k,
+                             const std::vector<int32_t>& off, std::vector<int32_t>& fill,
+                             int32_t* slot, int32_t* src) {
+    fill.assign(off.begin(), off.end() - 1);
+    size_t i = 0;
+    for (int64_t token = 0; token < tokens; ++token) {
+        for (int32_t rank = 0; rank < k; ++rank, ++i) {
+            const int32_t p = fill[(size_t)ids[i]]++;
+            slot[i] = p;
+            src[(size_t)p] = (int32_t)token;
+        }
     }
 }
 

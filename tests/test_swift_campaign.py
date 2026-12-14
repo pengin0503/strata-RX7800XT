@@ -10,7 +10,8 @@ def report(case, a=100, b=80):
     prompt = {'ja': 29, 'code': 29, 'needle': 32511}[case]
     runs = [dict(side=side, prefill_ms=ms/2, decode_ms=ms/2, ttft_ms=ms/3,
                  zero_ssd_pass=True, swap_used_kib_before=0, swap_used_kib_after=0)
-            for pair in range(3) for side, ms in [('A', a), ('B', b)]]
+            for pair in range(3) for side, ms in ([('A', a), ('B', b)] if pair % 2 == 0
+                                                    else [('B', b), ('A', a)])]
     return dict(arm='guard', status='measured; not a promotion gate', repeats=3,
                 prompt_tokens=prompt, draft_tokens=95324, target_vocab=248320,
                 vram={'cap_mib':15360}, profile='Linux-ROCm10.2-display',
@@ -60,6 +61,19 @@ class CampaignTest(unittest.TestCase):
         data=self.data(); data['code']=copy.deepcopy(data['ja'])
         self.assertEqual(evaluate(data)['verdict'], 'blocked')
         data=self.data(); data['ja']['runs'].pop()
+        self.assertEqual(evaluate(data)['verdict'], 'blocked')
+
+    def test_missing_binary_digest_and_short_quality(self):
+        data=self.data(); data['ja']['inputs']['/binary']['sha256']=None
+        self.assertEqual(evaluate(data)['verdict'], 'blocked')
+        data=self.data(); data['ja']['quality_kl']=[0]
+        self.assertEqual(evaluate(data)['verdict'], 'blocked')
+
+    def test_unbalanced_order_and_overflow(self):
+        data=self.data(); data['ja']['runs'][2:4]=reversed(data['ja']['runs'][2:4])
+        self.assertEqual(evaluate(data)['verdict'], 'blocked')
+        data=self.data(); data['ja']['runs'][0]['prefill_ms']=1e-300
+        data['ja']['runs'][1]['prefill_ms']=1e300
         self.assertEqual(evaluate(data)['verdict'], 'blocked')
 
     def test_kld_and_quality_runs(self):

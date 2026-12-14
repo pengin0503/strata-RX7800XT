@@ -26,6 +26,11 @@ def number(x, minimum=0):
     return x
 
 
+def digest_ok(digest):
+    return (isinstance(digest, str) and len(digest) == 64 and
+            all(c in '0123456789abcdef' for c in digest))
+
+
 def inspect(report, case):
     require(report['status'] == 'measured; not a promotion gate', 'incomplete report')
     repeats = report['repeats']
@@ -39,8 +44,8 @@ def inspect(report, case):
     gates = report['gates']
     kld = gates['kld']
     values = report['quality_kl']
-    require(kld['pass'] is True and 0 < len(values) <= 8 and
-            max(number(x) for x in values) == number(kld['max']) <= KLD_LIMIT and
+    require(kld['pass'] is True and len(values) == 8 and
+            max(number(x) for x in values) == number(kld['max']) <=
             number(kld['limit']) <= KLD_LIMIT, 'KLD gate failed')
     require(gates['zero_ssd']['pass'] is True and
             number(gates['zero_ssd']['max_swap_used_kib']) == 0, 'swap gate failed')
@@ -57,6 +62,8 @@ def inspect(report, case):
         for metric in METRICS:
             require(number(run[metric]) > 0, 'nonpositive timing')
     inputs = dict(report['inputs'])
+    require(digest_ok(inputs[report['commands']['A'][0]]['sha256']),
+            'missing binary digest')
     normalized = {}
     hashes = []
     for side in 'AB':
@@ -65,8 +72,7 @@ def inspect(report, case):
         i = cmd.index('--tokens-file') + 1
         path = cmd[i]
         digest = inputs[path]['sha256']
-        require(isinstance(digest, str) and len(digest) == 64 and
-                all(c in '0123456789abcdef' for c in digest), 'missing prompt digest')
+        require(digest_ok(digest), 'missing prompt digest')
         hashes.append((path, digest))
         cmd[i] = '<prompt>'
         require(cmd[cmd.index('--max-new') + 1] == '256', 'expected 256 output tokens')
@@ -77,15 +83,20 @@ def inspect(report, case):
     # The existing runner hashes the binary and small files, but only records
     # size/mtime for large weights. This is screening, not cryptographic provenance.
     identity = {k: report[k] for k in ('arm', 'vram', 'profile', 'env', 'draft_tokens', 'target_vocab')}
-    identity.update(inputs=inputs, commands=normalized)
+    identity.update(inputs=inputs, commands=normalized,
+                    gpu_power_profile=report.get('gpu_power_profile'),
+                    decode_bin_tokens=report.get('decode_bin_tokens'))
     ratios = {m: [] for m in (*METRICS, 'total_ms')}
     for i in range(0, len(runs), 2):
-        pair = {r['side']: r for r in runs[i:i+2]}
-        require(set(pair) == {'A', 'B'}, 'invalid A/B pair')
+        pair_runs = runs[i:i+2]
+        require([r['side'] for r in pair_runs] == list('AB' if i % 4 == 0 else 'BA'),
+                'invalid alternating A/B order')
+        pair = {r['side']: r for r in pair_runs}
         for metric in METRICS:
-            ratios[metric].append(pair['B'][metric] / pair['A'][metric])
-        ratios['total_ms'].append((pair['B']['prefill_ms'] + pair['B']['decode_ms']) /
-                                  (pair['A']['prefill_ms'] + pair['A']['decode_ms']))
+            ratios[metric].append(number(pair['B'][metric] / pair['A'][metric]))
+        ratios['total_ms'].append(number(
+            number(pair['B']['prefill_ms'] + pair['B']['decode_ms']) /
+            number(pair['A']['prefill_ms'] + pair['A']['decode_ms'])))
     stats = {m: {'median_ratio': statistics.median(v), 'worst_ratio': max(v)} for m, v in ratios.items()}
     return identity, hashes[0][1], stats
 

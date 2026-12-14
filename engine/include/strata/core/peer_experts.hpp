@@ -72,7 +72,8 @@ public:
     /// or -1) nor the peer holds into the peer's least-used slots.  Copies run on the peer's refill stream; a
     /// swapped-in expert becomes resident at `apply_pending`.  Call only between verify windows.
     bool adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err);
-    void apply_pending(bool wait);
+    /// False on a failed fence; a non-blocking poll may succeed with swaps still pending.
+    bool apply_pending(bool wait);
     /// STRATA_ADAPT_OVERLAP=1 with a peer: adapt() then issues its copies in layer order and raises `*landed` to each
     /// layer as that layer's copies land (host functions on the refill stream), marking `(*has)[layer]` and `*last`
     /// first; the verify window holds such a layer's plan back until then (AdaptGate).  Call once after open().

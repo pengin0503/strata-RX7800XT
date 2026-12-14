@@ -26,7 +26,7 @@ struct ReadReq {
     uint64_t offset = 0;   ///< byte offset in file (multiple of `sector_alignment()`)
     void* buffer = nullptr;///< aligned destination buffer
     uint32_t length = 0;   ///< byte length (non-zero multiple of `sector_alignment()`)
-    uint64_t tag = 0;      ///< caller tag echoed in `Completion::tag`
+    uint64_t tag = 0;      ///< caller tag echoed in `Completion::tag`; WAKE_TAG is reserved
 };
 
 /// Pure helper: computes a power-of-two unbuffered I/O alignment >= 4096 from Windows FileStorageInfo / Linux STATX_DIOALIGN.

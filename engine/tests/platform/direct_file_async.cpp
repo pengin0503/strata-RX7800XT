@@ -11,7 +11,9 @@
 using strata::platform::DirectFile;
 using strata::platform::Completion;
 static void check(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--pool") == 0)
+        setenv("STRATA_AIO_DISABLE", "1", 1);
     char name[] = "/tmp/strata-direct-test-XXXXXX";
     int fd = mkstemp(name);
     if (fd < 0) return 1;
@@ -30,6 +32,13 @@ int main() {
         check(f.sector_alignment() >= DirectFile::alignment() && (f.sector_alignment() & (f.sector_alignment() - 1)) == 0,
               "sector_alignment must be power-of-two >= 4096");
         check(!f.submit(1, memory, 4096, 0, error), "unaligned request accepted");
+        check(!f.submit(0, memory, 4096, DirectFile::WAKE_TAG, error), "reserved wake tag accepted");
+        check(error.find("tag") != std::string::npos, "missing reserved-tag diagnostic");
+        const strata::platform::ReadReq batch[] = {
+            {0, memory, 4096, 500},
+            {4096, static_cast<char*>(memory) + 4096, 4096, DirectFile::WAKE_TAG},
+        };
+        check(f.submit_batch(batch, 2, error) == 0, "bad tag did not reject the entire batch");
         for (unsigned i = 0; i < 17; ++i)
             check(f.submit(i * 4096, static_cast<char*>(memory) + i * 4096, 4096, i, error), error.c_str());
         std::vector<bool> seen(17);

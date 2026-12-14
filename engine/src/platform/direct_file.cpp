@@ -110,6 +110,15 @@ inline bool valid_read_req(uint64_t offset, const void* buffer, uint32_t length,
     return (offset % align) == 0 && (length % align) == 0 &&
            (reinterpret_cast<uintptr_t>(buffer) % align) == 0;
 }
+const char* batch_error(const ReadReq* reqs, int count, uint32_t align) noexcept {
+    if (reqs == nullptr) return "DirectFile: null batch";
+    for (int i = 0; i < count; ++i) {
+        const ReadReq& req = reqs[i];
+        if (req.tag == DirectFile::WAKE_TAG) return "DirectFile: reserved wake tag";
+        if (!valid_read_req(req.offset, req.buffer, req.length, align)) return "DirectFile: unaligned request";
+    }
+    return nullptr;
+}
 }  // namespace
 
 #if defined(_WIN32)
@@ -312,13 +321,9 @@ uint32_t DirectFile::sector_alignment() const { return impl_->sector_align; }
 int DirectFile::submit_batch(const ReadReq* reqs, int count, std::string& err) {
     if (count <= 0) return 0;
     if (!is_open()) { err = "DirectFile: not open"; return 0; }
-    if (reqs == nullptr) { err = "DirectFile: null batch"; return 0; }
-    const uint32_t align = impl_->sector_align;
-    for (int i = 0; i < count; ++i) {
-        if (!valid_read_req(reqs[i].offset, reqs[i].buffer, reqs[i].length, align)) {
-            err = "DirectFile: unaligned request";
-            return 0;
-        }
+    if (const char* reason = batch_error(reqs, count, impl_->sector_align)) {
+        err = reason;
+        return 0;
     }
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
@@ -569,12 +574,11 @@ struct DirectFile::Impl {
                     break;
                 }
             }
-            {
-                std::lock_guard<std::mutex> dlk(mu);
-                done.push_back(Completion{p.tag, ok ? total : 0u, ok});
-            }
-            cv_done.notify_one();
+            // Use the lock needed for the next dequeue to publish this
+            // completion too, instead of acquiring the same mutex twice.
             lk.lock();
+            done.push_back(Completion{p.tag, ok ? total : 0u, ok});
+            cv_done.notify_one();
         }
     }
 
@@ -656,13 +660,9 @@ uint32_t DirectFile::sector_alignment() const { return impl_->sector_align; }
 int DirectFile::submit_batch(const ReadReq* reqs, int count, std::string& err) {
     if (count <= 0) return 0;
     if (!is_open()) { err = "DirectFile: not open"; return 0; }
-    if (reqs == nullptr) { err = "DirectFile: null batch"; return 0; }
-    const uint32_t align = impl_->sector_align;
-    for (int i = 0; i < count; ++i) {
-        if (!valid_read_req(reqs[i].offset, reqs[i].buffer, reqs[i].length, align)) {
-            err = "DirectFile: unaligned request";
-            return 0;
-        }
+    if (const char* reason = batch_error(reqs, count, impl_->sector_align)) {
+        err = reason;
+        return 0;
     }
 
 #if defined(__linux__)

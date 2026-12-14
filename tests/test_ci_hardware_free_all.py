@@ -217,6 +217,27 @@ class TestCiHardwareFreeAll(unittest.TestCase):
         for pattern in globs:
             self.assertIn(root / "terminal/requirements.txt", set(root.glob(pattern)))
 
+    @unittest.skipUnless(shutil.which("git"), "git required for committed-scope check")
+    def test_committed_split_maintenance_is_not_an_xestrata_overlay(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            def git(*args: str) -> None:
+                subprocess.run(
+                    ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                     "-c", "commit.gpgsign=false", *args], cwd=repo, capture_output=True, check=True,
+                )
+            git("init", "-q")
+            git("commit", "--allow-empty", "-qm", "baseline")
+            git("update-ref", "refs/remotes/origin/rx7800xt-opt", "HEAD")
+            for module, expected in (("split", "PASS"), ("inkling2", "FAIL")):
+                path = repo / "engine" / "src" / module / "fixture.txt"
+                path.parent.mkdir(parents=True)
+                path.write_text("standalone maintenance", encoding="utf-8")
+                git("add", ".")
+                git("commit", "-qm", module)
+                result = self.mod.run_untouched_dirs_gate(repo)
+                self.assertEqual(result.status, expected, result.message)
+
     def _assert_valid_schema(self, payload: dict) -> None:
         self.assertTrue(REQUIRED_TOP_LEVEL_KEYS.issubset(payload.keys()))
         self.assertEqual(payload["schema_version"], "1.0")

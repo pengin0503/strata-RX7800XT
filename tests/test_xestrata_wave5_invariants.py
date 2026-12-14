@@ -371,7 +371,7 @@ class TestXeStrataWave5Invariants(unittest.TestCase):
     # 3. Repository invariants: zero-touch dirs & zero forbidden flag defaults
     # ---------------------------------------------------------------------------
 
-    def test_split_and_inkling2_have_zero_untracked_or_modified_files(self) -> None:
+    def test_overlay_paths_are_clean_and_inkling_is_frozen(self) -> None:
         dirty = _git_status_porcelain(*PROTECTED_ZERO_TOUCH_DIRS)
         self.assertEqual(
             dirty,
@@ -379,11 +379,13 @@ class TestXeStrataWave5Invariants(unittest.TestCase):
             f"Protected directories {PROTECTED_ZERO_TOUCH_DIRS} must have zero untracked/modified files; "
             f"found: {dirty}",
         )
-        committed = _git_committed_diff_from_base(*PROTECTED_ZERO_TOUCH_DIRS)
+        # Split is protected from XeStrata overlay edits, not independent
+        # Strata maintenance on a branch rebased on upstream.
+        committed = _git_committed_diff_from_base("engine/src/inkling2")
         self.assertEqual(
             committed,
             [],
-            f"Protected directories {PROTECTED_ZERO_TOUCH_DIRS} must have zero committed changes vs "
+            f"Frozen engine/src/inkling2 must have zero committed changes vs "
             f"origin/rx7800xt-opt; found: {committed}",
         )
 

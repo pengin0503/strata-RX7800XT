@@ -7,7 +7,7 @@ Single-command hardware-free CI runner orchestrating:
   3. 512K 0-SSD VRAM/RAM packer invariant check (`tools/vram_ram_packer_512k.py`)
   4. Sub-200B Frontier Pareto quality gate (`tools/frontier_200b_benchmark_gate.py`)
   5. Speculative CurveK/SAM invariant check (`tools/spec_curvek_sam.py`)
-  6. Untouched directory check (`engine/src/split/`, `engine/src/inkling2/`)
+  6. Overlay isolation (split and Inkling), plus committed Inkling freeze
   7. Universal RX 7800 XT packer unittests (`tools/test_universal_rx7800xt_packer.py`)
   8. Day-0 universal eval harness unittests (`tools/test_day0_universal_eval_harness.py`)
   9. Optional full Python unittest suite (`tests/test_*.py`, skipped with `--quick`)
@@ -41,6 +41,10 @@ FORBIDDEN_UNTOUCHED_DIRS: tuple[str, ...] = (
     "engine/src/split/",
     "engine/src/inkling2/",
 )
+# Do not apply the legacy XeStrata overlay restriction to deliberate native
+# Split maintenance in ordinary Strata commits. Keep overlay and dirty-tree
+# checks intact, and keep the currently frozen Inkling subtree checked.
+FROZEN_COMMITTED_DIRS = ("engine/src/inkling2",)
 
 WDDM_VRAM_CAP_MIB: float = 14848.0
 HEAVY_PROFILE_MIN_FREE_RAM_GIB: float = 8.5
@@ -712,9 +716,9 @@ def _extract_patch_touched_paths(patch_text: str) -> list[str]:
 def run_untouched_dirs_gate(
     repo_root: Path, *, strict: bool = False, timeout_sec: int = 30
 ) -> GateResult:
-    """Verify `engine/src/split/` and `engine/src/inkling2/` remain untouched."""
+    """Check overlay/worktree isolation, and the committed Inkling freeze."""
     gate_id = "untouched_dirs"
-    name = "Untouched Directory Check (engine/src/split/, engine/src/inkling2/)"
+    name = "Overlay Isolation and Inkling Freeze"
     t0 = time.perf_counter()
     errors: list[str] = []
     git_checked = False
@@ -739,7 +743,7 @@ def run_untouched_dirs_gate(
         )
         if ref_err is None and ref_rc == 0:
             d_rc, d_out, d_err, _, d_code = _run_subprocess(
-                ["git", "diff", "--name-only", "origin/rx7800xt-opt...HEAD", "--", *targets],
+                ["git", "diff", "--name-only", "origin/rx7800xt-opt...HEAD", "--", *FROZEN_COMMITTED_DIRS],
                 cwd=repo_root, timeout_sec=timeout_sec,
             )
             if d_code is None and d_rc == 0:

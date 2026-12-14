@@ -36,4 +36,4 @@
 - [x] Keep wait_flag_ge before direct combine, keep shared-stream joins; skip CPU row copy only in direct arm.
 - [ ] A/B same binary STRATA_MOE_RANK_DIRECT=0/1 with STRATA_VERIFY_DEVICE_HITS=1, --pcie-frac 0, STRATA_FUSE_HITS=1, native combine enabled, eligible windows, verify dispatch trace.
 - [ ] Measure actual CPU misses, kernel counts, gfx1101 timeline, VRAM traffic, KLD/Needle and spill, then repeat other model/quantization.
-- [ ] Expand to staged PCIe path or reclaim slab only with producer/lifetime proof and measured win.
+- [x] Inspect host plan P.dst: VRAM and staged PCIe groups append rank entries, count includes both; preserve flagA/B/CPU ordering. Extend opt-in to eligible whole-stage host-plan path, excluding peer scatter and split/batch/device-plan/adaptive paths.\n- [ ] Reclaim slab only with producer/lifetime proof and measured win; GPU parity and target performance remain required.

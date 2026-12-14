@@ -5,6 +5,10 @@
         strata::core::resolve_fusion_flag("STRATA_DECODE_HC_WRITE_NORM_FUSE", /*fallback_mega_fuse=*/true);
     const bool fuse_head_gr = fuse_head_gr_env && (le_ == g.n_layers) && (head_ != nullptr && head_->loaded()) &&
                               !cvec().covers(g.n_layers - 1);
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    // Capture-time policy, independent of the model/quantization name.
+    const bool rank_direct_env = env_opt_bool("STRATA_MOE_RANK_DIRECT") == 1;
+#endif
     auto post = [&](int64_t l, int grp, int64_t step_idx) -> bool {
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
         const uint32_t ring = (uint32_t) (step_idx * G + grp + 1);
@@ -59,6 +63,23 @@
         bool hits_in_combine = false;
         bool rank_direct = false;
         bool l2pf_forked = false;
+        const auto can_rank_direct = [&] {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+            // Both device-hit and host plans list local GPU-written ranks
+            // in p_dst[0, counts[1]). The host plan appends PCIe ranks after
+            // resident ranks. Only the existing fused-hit arithmetic is
+            // eligible; leave split, bypass, adaptive and peer scatter alone.
+            return rank_direct_env && hits_in_combine && G == 1 && !batch_rec_ &&
+                   lb_ == 0 && le_ == g.n_layers && next_ == nullptr &&
+                   !device_plan_ && !always_publish_ && !adapt_gate_ && !p2p_scatter_ &&
+                   !env_nonzero("STRATA_P2P_DECODE_SCATTER") && m_bal_ == nullptr &&
+                   m_ymiss_ && hit_out && ((uintptr_t) hit_out & 15u) == 0 &&
+                   native_moe_combine_hits_supported(m_ymiss_ + (size_t) tb * K * N,
+                                                    shared_ + tb * N, bo_ + tb * N, N, K, n);
+#else
+            return false;
+#endif
+        };
         if (ar_on()) {
             strata::dispatch::note("experts layer: all-resident device plan, grouped experts straight into the parts (no doorbell, no CPU rows)");
             stamp(l, 19, grp);
@@ -87,17 +108,7 @@
             hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
                               native_moe_combine_enabled() && n <= 8 &&
                               native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
-#if defined(STRATA_USE_HIP) && defined(__linux__)
-            // Device hit planning guarantees exclusive GPU ownership of p_dst
-            // ranks and no staged PCIe share. The remaining mapped rows are
-            // precisely the CPU rows the old copy consumed. Keep the same
-            // ordered wait and reduction, but do not materialize parts_out.
-            rank_direct = hits_in_combine && G == 1 && !device_plan_ && m_bal_ == nullptr &&
-                          m_ymiss_ && hit_out && ((uintptr_t) hit_out & 15u) == 0 &&
-                          env_opt_bool("STRATA_MOE_RANK_DIRECT") == 1 &&
-                          native_moe_combine_hits_supported(m_ymiss_ + (size_t) tb * K * N,
-                                                           shared_ + tb * N, bo_ + tb * N, N, K, n);
-#endif
+            rank_direct = can_rank_direct();
             if (rank_direct) {
                 wait_flag_ge(m_flag_, ring, cs);
                 stamp(l, 23, grp);
@@ -160,8 +171,18 @@
                 if (!finish_shared()) return false;
                 l2pf_forked = true;
             }
-            const bool fuse_rows = !device_plan_ && fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;   // 143-amdk
-            if (device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
+            hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
+                              native_moe_combine_enabled() && n <= 8 &&
+                              native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
+            rank_direct = can_rank_direct();
+            const bool fuse_rows = !rank_direct && !device_plan_ && fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;   // 143-amdk
+            if (rank_direct) {
+                // GPU resident and staged groups above are stream-ordered.
+                // Keep the CPU release/acquire boundary, omit the row copy.
+                wait_flag_ge(m_flag_, ring, cs);
+                stamp(l, 23, grp);
+                strata::dispatch::note("experts layer: rank-owned direct combine (host plan, no CPU parts copy)");
+            } else if (device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
                 wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
                 copy_or_zero_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (long long) n * K * N,
                                          skip_ + grp, ring, cs);
@@ -184,11 +205,9 @@
                 else
                     copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
             }
-            // 143-amdk: the add of the GPU's hit rows is done by the combine that follows (one launch fewer)
-            hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
-                              native_moe_combine_enabled() && n <= 8 &&
-                              native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
-            strata::dispatch::notef("experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld", (long) fuse_rows, (long) hits_in_combine);
+            // The direct or fused combine consumes the hit rows without a
+            // separate add. The baseline still materializes parts first.
+            strata::dispatch::notef("experts layer: cpu rows via %ld (2 = direct, 1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld", (long) (rank_direct ? 2 : fuse_rows ? 1 : 0), (long) hits_in_combine);
             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
         }
         // Wait when either the shared-expert fork or the L2 prefetch fork ran on sh_cs_ (graph capture requires
@@ -199,7 +218,7 @@
                 return false;
             }
         }
-        strata::dispatch::notef("combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated)", (long) (sg_gated_[grp] ? 3 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_moe_combine_enabled()) ? 1 : 0));
+        strata::dispatch::notef("combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated, 4 rank-direct)", (long) (sg_gated_[grp] ? 3 : rank_direct ? 4 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_moe_combine_enabled()) ? 1 : 0));
         if (sg_gated_[grp]) {   // STRATA_LFUSE: the shared expert's gate was not applied: the combine applies it (all rows are hits)
             try {
                 native_moe_combine_multi_hits_gated(parts_out, w_ + tb * K, shared_ + tb * N, sh_g_ + tb, bo_ + tb * N, N, K, n, cs);

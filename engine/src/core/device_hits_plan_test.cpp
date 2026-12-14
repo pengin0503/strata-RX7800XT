@@ -3,12 +3,14 @@
 // MIT License
 // Copyright (c) 2026 Niko1221 and the Strata contributors
 #include "strata/core/device_hits_plan.hpp"
+#include "strata/kernels/moe_rank_source.hpp"
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <limits>
 #include <vector>
 
 static int fails = 0;
@@ -110,6 +112,45 @@ int main() {
         // Token 1: ranks 7, 8, 9 (experts 11, 12, 13) are all non-resident with min_rank >= 7 -> zeroed, sum preserved at 1.0f!
         CHECK(w[17] == 0.0f && w[18] == 0.0f && w[19] == 0.0f);
         CHECK(std::fabs(sum1 - 1.0f) < 1e-6f);
+    }
+
+    // Rank-direct source selection must ignore an unowned row entirely,
+    // and GPU ownership must retain the old zero-plus-hit rounding.
+    {
+        struct V { float x, y, z, w; };
+        using strata::kernels::moe_rank_source;
+        V cpu{-0.0f, 1.0f, -std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()};
+        V gpu{-0.0f, -1.0f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()};
+        const V a = moe_rank_source(true, static_cast<const V*>(nullptr), &gpu, 0);
+        const V b = moe_rank_source(false, &cpu, static_cast<const V*>(nullptr), 0);
+        CHECK(a.x == 0.0f && !std::signbit(a.x) && a.y == -1.0f && std::isinf(a.z) && std::isnan(a.w));
+        CHECK(std::memcmp(&b, &cpu, sizeof(V)) == 0);
+        std::uniform_real_distribution<float> v(-10.0f, 10.0f);
+        for (int k : {1, 8, 10, 15, 16}) for (int n = 1; n <= 8; ++n) for (int mode = 0; mode < 3; ++mode) {
+            constexpr int width = 17;
+            std::vector<V> c(n*k*width), h(c.size());
+            std::vector<float> weights(n*k);
+            std::vector<bool> owned(n*k);
+            for (auto* a : {&c, &h}) for (auto& x : *a) x = {v(rng), v(rng), v(rng), v(rng)};
+            for (int i = 0; i < n*k; ++i) {
+                weights[i] = v(rng);
+                owned[i] = mode == 0 ? false : mode == 1 ? true : (rng()%2 != 0);
+            }
+            for (int t = 0; t < n; ++t) for (int col = 0; col < width; ++col) {
+                float old[4]{}, next[4]{};
+                for (int r = 0; r < k; ++r) {
+                    const int rank = t*k+r, at = rank*width+col;
+                    const V legacy = owned[rank] ? V{0.0f+h[at].x,0.0f+h[at].y,0.0f+h[at].z,0.0f+h[at].w} : c[at];
+                    const V direct = moe_rank_source(owned[rank], c.data(), h.data(), at);
+                    const float l[4]{legacy.x,legacy.y,legacy.z,legacy.w}, d[4]{direct.x,direct.y,direct.z,direct.w};
+                    for (int j = 0; j < 4; ++j) {
+                        old[j] = r ? std::fma(l[j], weights[rank], old[j]) : l[j]*weights[rank];
+                        next[j] = r ? std::fma(d[j], weights[rank], next[j]) : d[j]*weights[rank];
+                    }
+                }
+                CHECK(std::memcmp(old, next, sizeof old) == 0);
+            }
+        }
     }
 
     if (fails == 0) std::printf("device_hits_plan_test: ok\n");

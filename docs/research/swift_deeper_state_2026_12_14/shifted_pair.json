@@ -1,0 +1,12 @@
+{
+  "pairing_maps": 2,
+  "layers_per_map": 30,
+  "raw_shifted_scratch_B": 990720,
+  "optional_root_factors_B": 495360,
+  "first_row_elements": 31457280,
+  "explicit_exit_elements": 31457280,
+  "three_route_current_pre_norm_elements": 2211840,
+  "three_route_committed_elements": 283115520,
+  "conv_history_elements": 4423680,
+  "negative_controls": 180
+}

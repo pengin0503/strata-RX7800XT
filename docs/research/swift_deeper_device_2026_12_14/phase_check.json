@@ -1,0 +1,14 @@
+{
+  "mode": "finite CPU data, independent synthetic inputs before and after dot",
+  "seed": 110103,
+  "lo_checked": 768,
+  "inject_checked": 12,
+  "apply_masks": 8,
+  "alias_R_out_checked": 196608,
+  "reference_beta_calls": 98304,
+  "shared_beta_calls": 3072,
+  "wrong_channel_mismatches": 98304,
+  "mixed_checked": 49152,
+  "q81_blocks": 1536,
+  "q81_bytes": 55296
+}

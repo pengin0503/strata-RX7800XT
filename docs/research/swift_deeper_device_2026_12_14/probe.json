@@ -1,0 +1,3454 @@
+{
+  "pin": "099eee80e9d3d002dfaac272265cd6d15d55a1ab",
+  "clang": "Debian clang version 19.1.7 (3+b1)",
+  "scope": "static full up HIP surrogate; no GPU execution or speed result",
+  "main": {
+    "stock": {
+      "vgpr_count": 68,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 3940,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "91f365e768a38a4b26e137c0cc3915b7313882daee168c2c0ea48884246c3023",
+      "code_bytes": 6216,
+      "all_static": 1085,
+      "global_b128": 8,
+      "dpp": 14,
+      "vopd": 57,
+      "valu": 580,
+      "exp": 7,
+      "barriers": 5,
+      "early_b128": [
+        8,
+        8
+      ],
+      "vm0_before_barriers": [
+        true,
+        false
+      ],
+      "waitcnt": 76,
+      "vm0": 17,
+      "moves": 27,
+      "wave_budget": 16,
+      "grid_wave32": 1024,
+      "vgpr_alloc_est": 72
+    },
+    "stream": {
+      "vgpr_count": 72,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 3940,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "93486feef04a0b3543073ff248feda94e87d954b4139e0b5881cc19edea5e5fb",
+      "code_bytes": 6196,
+      "all_static": 1092,
+      "global_b128": 8,
+      "dpp": 14,
+      "vopd": 45,
+      "valu": 592,
+      "exp": 7,
+      "barriers": 5,
+      "early_b128": [
+        1,
+        1
+      ],
+      "vm0_before_barriers": [
+        true,
+        false
+      ],
+      "waitcnt": 82,
+      "vm0": 18,
+      "moves": 27,
+      "wave_budget": 16,
+      "grid_wave32": 1024,
+      "vgpr_alloc_est": 72
+    },
+    "fine": {
+      "vgpr_count": 72,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 3556,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 128,
+      "code_sha256": "4b60f8ed00313343f4b455b5ecff24902b83b177fc41ff63eb3be49c42ad2db1",
+      "code_bytes": 6192,
+      "all_static": 1092,
+      "global_b128": 8,
+      "dpp": 14,
+      "vopd": 45,
+      "valu": 591,
+      "exp": 7,
+      "barriers": 5,
+      "early_b128": [
+        1,
+        1
+      ],
+      "vm0_before_barriers": [
+        true,
+        false
+      ],
+      "waitcnt": 82,
+      "vm0": 18,
+      "moves": 27,
+      "wave_budget": 16,
+      "grid_wave32": 1024,
+      "vgpr_alloc_est": 72
+    },
+    "cpp_early": {
+      "vgpr_count": 100,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4704,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "358e07daa26fb835095859940a7620e08cec9006fbb75a6f777b9505ebb0ae11",
+      "code_bytes": 9596,
+      "all_static": 1600,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 152,
+      "valu": 939,
+      "exp": 15,
+      "barriers": 3,
+      "early_b128": [
+        16,
+        16
+      ],
+      "vm0_before_barriers": [
+        true,
+        false
+      ],
+      "waitcnt": 98,
+      "vm0": 21,
+      "moves": 27,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120
+    },
+    "cpp_late": {
+      "vgpr_count": 110,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4704,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "e3cd80d40c00b7a604525ccdfa587646645be578394fb580611f6012a7b980a4",
+      "code_bytes": 9648,
+      "all_static": 1632,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 134,
+      "valu": 957,
+      "exp": 15,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        0
+      ],
+      "vm0_before_barriers": [
+        false,
+        false
+      ],
+      "waitcnt": 112,
+      "vm0": 21,
+      "moves": 27,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120
+    },
+    "cpp_mid_split": {
+      "vgpr_count": 100,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "e158c195e35dde8bc58a58ee9b800cc9141b93ae5f36b069cc1d9931da88aab2",
+      "code_bytes": 8700,
+      "all_static": 1411,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 189,
+      "valu": 814,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        16
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 97,
+      "vm0": 21,
+      "moves": 27,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 8,
+        "batch": 16,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 97,
+        "inst_range": [
+          88,
+          97
+        ],
+        "valu_range": [
+          57,
+          57
+        ],
+        "vmcnt_bounds": [
+          13
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      }
+    },
+    "late2": {
+      "vgpr_count": 99,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4704,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "ec3bb65e14535f175ca850cebbdab3ac444120512eec6bf4d227deefa005fd49",
+      "code_bytes": 8888,
+      "all_static": 1382,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 266,
+      "valu": 827,
+      "exp": 15,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        0
+      ],
+      "vm0_before_barriers": [
+        false,
+        false
+      ],
+      "waitcnt": 82,
+      "vm0": 27,
+      "moves": 34,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 1,
+        "batch": 4,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 18,
+        "inst_range": [
+          18,
+          18
+        ],
+        "valu_range": [
+          6,
+          6
+        ],
+        "vmcnt_bounds": [
+          2
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 0
+      },
+      "inner_weight_to_wait_valu": [
+        0,
+        30,
+        26,
+        26,
+        26,
+        26,
+        26,
+        26
+      ]
+    },
+    "open2_split": {
+      "vgpr_count": 86,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "6b8164484b29a798bfdcc4d6d98782f5375fd7f613a4ee7c7982404f1b723710",
+      "code_bytes": 8068,
+      "all_static": 1247,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 263,
+      "valu": 749,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        4
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 73,
+      "vm0": 28,
+      "moves": 34,
+      "wave_budget": 16,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 96,
+      "runway": {
+        "paths": 8,
+        "batch": 4,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 99,
+        "inst_range": [
+          90,
+          99
+        ],
+        "valu_range": [
+          59,
+          59
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 4
+      },
+      "inner_weight_to_wait_valu": [
+        26,
+        26,
+        26,
+        26,
+        26,
+        26
+      ]
+    },
+    "mid2_split": {
+      "vgpr_count": 94,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "4fadca1214db153ef0fda0344ee0cdd54b2785f9fb6275011458b3dd4b302131",
+      "code_bytes": 8060,
+      "all_static": 1238,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 270,
+      "valu": 742,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        4
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 69,
+      "vm0": 28,
+      "moves": 34,
+      "wave_budget": 16,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 96,
+      "runway": {
+        "paths": 8,
+        "batch": 4,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 99,
+        "inst_range": [
+          90,
+          99
+        ],
+        "valu_range": [
+          59,
+          59
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 4
+      },
+      "inner_weight_to_wait_valu": [
+        26,
+        26,
+        26,
+        26,
+        26,
+        26
+      ]
+    },
+    "open3_split": {
+      "vgpr_count": 94,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "1918109ea456c8ff023cd2579f89924560d94ec54228f7d17b6cd015328cbc82",
+      "code_bytes": 8064,
+      "all_static": 1246,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 263,
+      "valu": 749,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        6
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 72,
+      "vm0": 23,
+      "moves": 34,
+      "wave_budget": 16,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 96,
+      "runway": {
+        "paths": 8,
+        "batch": 6,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 99,
+        "inst_range": [
+          90,
+          99
+        ],
+        "valu_range": [
+          59,
+          59
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 6
+      },
+      "inner_weight_to_wait_valu": [
+        58,
+        58,
+        58,
+        58,
+        58
+      ]
+    },
+    "mid3_split": {
+      "vgpr_count": 102,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "abb9686ca91b7fa2e91308f6e01062c04ed0ae363a2b2d69cc7b882d0567dd82",
+      "code_bytes": 8056,
+      "all_static": 1237,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 270,
+      "valu": 742,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        6
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 68,
+      "vm0": 23,
+      "moves": 34,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 8,
+        "batch": 6,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 99,
+        "inst_range": [
+          90,
+          99
+        ],
+        "valu_range": [
+          59,
+          59
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 6
+      },
+      "inner_weight_to_wait_valu": [
+        58,
+        58,
+        58,
+        58,
+        58
+      ]
+    },
+    "late4": {
+      "vgpr_count": 115,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4704,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "a8f5dd8668346f601e4dc94d46bd1a2a64176ef337f88a21e2bab1a7e9ac964c",
+      "code_bytes": 8888,
+      "all_static": 1382,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 266,
+      "valu": 827,
+      "exp": 15,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        0
+      ],
+      "vm0_before_barriers": [
+        false,
+        false
+      ],
+      "waitcnt": 82,
+      "vm0": 21,
+      "moves": 34,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 1,
+        "batch": 8,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 18,
+        "inst_range": [
+          18,
+          18
+        ],
+        "valu_range": [
+          6,
+          6
+        ],
+        "vmcnt_bounds": [
+          6
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 0
+      },
+      "inner_weight_to_wait_valu": [
+        0,
+        30,
+        62,
+        94,
+        90,
+        90,
+        90,
+        90
+      ]
+    },
+    "open4_split": {
+      "vgpr_count": 102,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "9b86c1d6eb9501f9d759a177baea6fd1f40df231a23615f72cc0ed1c1b8baa00",
+      "code_bytes": 8060,
+      "all_static": 1245,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 263,
+      "valu": 749,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        8
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 71,
+      "vm0": 23,
+      "moves": 34,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 8,
+        "batch": 8,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 99,
+        "inst_range": [
+          90,
+          99
+        ],
+        "valu_range": [
+          59,
+          59
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 8
+      },
+      "inner_weight_to_wait_valu": [
+        90,
+        90,
+        90,
+        90
+      ]
+    },
+    "mid4_split": {
+      "vgpr_count": 110,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "02b383c19c7cd0131c1925403d9963a051c4334b1baf47be3cb5b3feb33e1093",
+      "code_bytes": 8052,
+      "all_static": 1236,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 270,
+      "valu": 742,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        8
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 67,
+      "vm0": 23,
+      "moves": 34,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 8,
+        "batch": 8,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 99,
+        "inst_range": [
+          90,
+          99
+        ],
+        "valu_range": [
+          59,
+          59
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 8
+      },
+      "inner_weight_to_wait_valu": [
+        90,
+        90,
+        90,
+        90
+      ],
+      "negative_checks": {
+        "lds": 1,
+        "vmem": 1,
+        "token": 1
+      }
+    },
+    "open5_split": {
+      "vgpr_count": 110,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "1fab3687f4db790e2fcf402a347aebfe0067076532089de819e1967a8013cf8d",
+      "code_bytes": 8056,
+      "all_static": 1244,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 263,
+      "valu": 749,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        10
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 70,
+      "vm0": 23,
+      "moves": 34,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 8,
+        "batch": 10,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 99,
+        "inst_range": [
+          90,
+          99
+        ],
+        "valu_range": [
+          59,
+          59
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 10
+      },
+      "inner_weight_to_wait_valu": [
+        122,
+        122,
+        122
+      ]
+    },
+    "mid5_split": {
+      "vgpr_count": 118,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "7a5389407750018b278a84fc3db3e7999814ded5517003b6525a08dc81f6356c",
+      "code_bytes": 8048,
+      "all_static": 1235,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 270,
+      "valu": 742,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        10
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 66,
+      "vm0": 23,
+      "moves": 34,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 8,
+        "batch": 10,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 99,
+        "inst_range": [
+          90,
+          99
+        ],
+        "valu_range": [
+          59,
+          59
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 10
+      },
+      "inner_weight_to_wait_valu": [
+        122,
+        122,
+        122
+      ]
+    },
+    "open6_split": {
+      "vgpr_count": 118,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "b2373934ae2360921d3d39fd2bf9b6fc8c24f593dfc873ac12d93bafaf39e476",
+      "code_bytes": 8052,
+      "all_static": 1243,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 263,
+      "valu": 749,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        12
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 69,
+      "vm0": 23,
+      "moves": 34,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 8,
+        "batch": 12,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 99,
+        "inst_range": [
+          90,
+          99
+        ],
+        "valu_range": [
+          59,
+          59
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 12
+      },
+      "inner_weight_to_wait_valu": [
+        154,
+        154
+      ]
+    },
+    "mid6_split": {
+      "vgpr_count": 126,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "c92a772cba5034056b7265d39ea5d9f7dc2533e2a60e5dd698411e2e19885b41",
+      "code_bytes": 8044,
+      "all_static": 1234,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 270,
+      "valu": 742,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        12
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 65,
+      "vm0": 23,
+      "moves": 34,
+      "wave_budget": 10,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 144,
+      "runway": {
+        "paths": 8,
+        "batch": 12,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 99,
+        "inst_range": [
+          90,
+          99
+        ],
+        "valu_range": [
+          59,
+          59
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 12
+      },
+      "inner_weight_to_wait_valu": [
+        154,
+        154
+      ]
+    },
+    "open7_split": {
+      "vgpr_count": 126,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "5bf0f198d1e9b0d1f35b413e91151ae9fa237e46fb943ab70c781935e1d7bd92",
+      "code_bytes": 8048,
+      "all_static": 1242,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 263,
+      "valu": 749,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        14
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 68,
+      "vm0": 23,
+      "moves": 34,
+      "wave_budget": 10,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 144,
+      "runway": {
+        "paths": 8,
+        "batch": 14,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 99,
+        "inst_range": [
+          90,
+          99
+        ],
+        "valu_range": [
+          59,
+          59
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 14
+      },
+      "inner_weight_to_wait_valu": [
+        186
+      ]
+    },
+    "mid7_split": {
+      "vgpr_count": 134,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "5808d7c162b904997490b6f54b1be07175ae35317d2aa68be7d74d827ea30bb1",
+      "code_bytes": 8040,
+      "all_static": 1233,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 270,
+      "valu": 742,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        14
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 64,
+      "vm0": 23,
+      "moves": 34,
+      "wave_budget": 10,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 144,
+      "runway": {
+        "paths": 8,
+        "batch": 14,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 99,
+        "inst_range": [
+          90,
+          99
+        ],
+        "valu_range": [
+          59,
+          59
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 14
+      },
+      "inner_weight_to_wait_valu": [
+        186
+      ]
+    },
+    "late8": {
+      "vgpr_count": 147,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4704,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "69c3cd0b831e6dc48054021fd76d182f7df27c309003a9b54e696c0d59c0808f",
+      "code_bytes": 8888,
+      "all_static": 1382,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 266,
+      "valu": 827,
+      "exp": 15,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        0
+      ],
+      "vm0_before_barriers": [
+        false,
+        false
+      ],
+      "waitcnt": 82,
+      "vm0": 21,
+      "moves": 34,
+      "wave_budget": 9,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 168,
+      "runway": {
+        "paths": 1,
+        "batch": 16,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 18,
+        "inst_range": [
+          18,
+          18
+        ],
+        "valu_range": [
+          6,
+          6
+        ],
+        "vmcnt_bounds": [
+          14
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 0
+      },
+      "inner_weight_to_wait_valu": [
+        0,
+        30,
+        62,
+        94,
+        126,
+        158,
+        190,
+        222
+      ]
+    },
+    "open8_split": {
+      "vgpr_count": 134,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "0a21d30e5cc1cd6c2e3c0214b157e9bde9fb73aea676212e9ef8258553ec58c6",
+      "code_bytes": 8044,
+      "all_static": 1241,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 263,
+      "valu": 749,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        16
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 67,
+      "vm0": 22,
+      "moves": 34,
+      "wave_budget": 10,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 144,
+      "runway": {
+        "paths": 8,
+        "batch": 16,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 99,
+        "inst_range": [
+          90,
+          99
+        ],
+        "valu_range": [
+          59,
+          59
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 16
+      },
+      "inner_weight_to_wait_valu": []
+    },
+    "mid8_split": {
+      "vgpr_count": 142,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "08cacc86f6fa0ef986e32024d12f319e132586a00347a70f620ef9e40056099b",
+      "code_bytes": 8036,
+      "all_static": 1232,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 270,
+      "valu": 742,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        16
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 63,
+      "vm0": 22,
+      "moves": 34,
+      "wave_budget": 10,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 144,
+      "runway": {
+        "paths": 8,
+        "batch": 16,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 99,
+        "inst_range": [
+          90,
+          99
+        ],
+        "valu_range": [
+          59,
+          59
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 16
+      },
+      "inner_weight_to_wait_valu": []
+    },
+    "prologue4_none": {
+      "vgpr_count": 110,
+      "sgpr_count": 18,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4704,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "6f0f60cc3371ce06396508a4129e55fffa6546a5db029ac12dcf99f29d5fbe03",
+      "code_bytes": 8932,
+      "all_static": 1386,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 267,
+      "valu": 833,
+      "exp": 15,
+      "barriers": 3,
+      "early_b128": [
+        8,
+        8
+      ],
+      "vm0_before_barriers": [
+        true,
+        false
+      ],
+      "waitcnt": 74,
+      "vm0": 22,
+      "moves": 34,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 2,
+        "batch": 8,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 13,
+        "inst_range": [
+          9,
+          13
+        ],
+        "valu_range": [
+          4,
+          5
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 8
+      },
+      "inner_weight_to_wait_valu": [
+        90,
+        90,
+        90,
+        90
+      ]
+    },
+    "prologue4_split": {
+      "vgpr_count": 110,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "9ab6c35cf32a591c4d2a141378bc48b27d13ef2e42cb1ca25364dc6e42be04ad",
+      "code_bytes": 8096,
+      "all_static": 1249,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 267,
+      "valu": 743,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        8,
+        8
+      ],
+      "vm0_before_barriers": [
+        true,
+        false
+      ],
+      "waitcnt": 71,
+      "vm0": 25,
+      "moves": 35,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 3,
+        "batch": 8,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 13,
+        "inst_range": [
+          13,
+          16
+        ],
+        "valu_range": [
+          5,
+          7
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 8
+      },
+      "inner_weight_to_wait_valu": [
+        90,
+        90,
+        90,
+        90
+      ]
+    },
+    "mid4_none": {
+      "vgpr_count": 110,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4704,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "ca7a66f3546b3692f8a722a18c35ef4a2edd13fd4290cd940cef9214cf59a001",
+      "code_bytes": 8928,
+      "all_static": 1377,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 269,
+      "valu": 833,
+      "exp": 15,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        8
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 75,
+      "vm0": 20,
+      "moves": 33,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 8,
+        "batch": 8,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 99,
+        "inst_range": [
+          90,
+          99
+        ],
+        "valu_range": [
+          59,
+          59
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 8
+      },
+      "inner_weight_to_wait_valu": [
+        90,
+        90,
+        90,
+        90
+      ]
+    },
+    "mid4_same": {
+      "vgpr_count": 110,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "4e55d9dabca41d91695d8b4542b7036e9de3f392eafbe65443a2aaebaf458c07",
+      "code_bytes": 8004,
+      "all_static": 1227,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 270,
+      "valu": 737,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        8
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 67,
+      "vm0": 23,
+      "moves": 34,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 8,
+        "batch": 8,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 99,
+        "inst_range": [
+          90,
+          99
+        ],
+        "valu_range": [
+          59,
+          59
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 8
+      },
+      "inner_weight_to_wait_valu": [
+        90,
+        90,
+        90,
+        90
+      ]
+    },
+    "delayed4_split": {
+      "vgpr_count": 116,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "c1f7d7e9f98871518ddbb6ea017deaf6d97d86f55583f6a492e6c5e31f831cf6",
+      "code_bytes": 8068,
+      "all_static": 1239,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 270,
+      "valu": 742,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        8
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 68,
+      "vm0": 23,
+      "moves": 34,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 1,
+        "batch": 8,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 0,
+        "inst_range": [
+          0,
+          0
+        ],
+        "valu_range": [
+          0,
+          0
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 8
+      },
+      "inner_weight_to_wait_valu": [
+        90,
+        90,
+        90,
+        90
+      ]
+    },
+    "free4_split": {
+      "vgpr_count": 110,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "5940280e14b5122625bd8471ea1c378cd35c3b0af81f48060f57d8eeaa24376f",
+      "code_bytes": 8100,
+      "all_static": 1250,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 267,
+      "valu": 745,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        8
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 71,
+      "vm0": 22,
+      "moves": 34,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 8,
+        "batch": 8,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 0,
+        "inst_range": [
+          128,
+          137
+        ],
+        "valu_range": [
+          78,
+          78
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 8
+      },
+      "inner_weight_to_wait_valu": [
+        90,
+        90,
+        90,
+        90
+      ]
+    },
+    "reordered4_split": {
+      "vgpr_count": 110,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "891723690f4b2f1e324a20ba6b5f9f8db4759702e1e684c3dd077f8c83a73a86",
+      "code_bytes": 8088,
+      "all_static": 1246,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 268,
+      "valu": 744,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        8
+      ],
+      "vm0_before_barriers": [
+        false,
+        false
+      ],
+      "waitcnt": 71,
+      "vm0": 22,
+      "moves": 34,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 5,
+        "batch": 8,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 78,
+        "inst_range": [
+          78,
+          141
+        ],
+        "valu_range": [
+          25,
+          63
+        ],
+        "vmcnt_bounds": [
+          4,
+          7
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 8
+      },
+      "inner_weight_to_wait_valu": [
+        90,
+        90,
+        90,
+        90
+      ]
+    },
+    "trim3_split": {
+      "vgpr_count": 96,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "341667826f9bf8fd31bca52956dcf587ade099b39843a6cfaf8503a4ed63009d",
+      "code_bytes": 8056,
+      "all_static": 1237,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 270,
+      "valu": 742,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        6
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 68,
+      "vm0": 23,
+      "moves": 34,
+      "wave_budget": 16,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 96,
+      "runway": {
+        "paths": 8,
+        "batch": 6,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 99,
+        "inst_range": [
+          90,
+          99
+        ],
+        "valu_range": [
+          59,
+          59
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 6
+      },
+      "inner_weight_to_wait_valu": [
+        58,
+        58,
+        58,
+        58,
+        58
+      ]
+    },
+    "trim6_split": {
+      "vgpr_count": 120,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "d7f104f7449ff294e0963ada8a347d62fb2bbb4c48f82e96ae2e595baab87619",
+      "code_bytes": 8044,
+      "all_static": 1234,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 270,
+      "valu": 742,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        12
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 65,
+      "vm0": 23,
+      "moves": 34,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 8,
+        "batch": 12,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 99,
+        "inst_range": [
+          90,
+          99
+        ],
+        "valu_range": [
+          59,
+          59
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 12
+      },
+      "inner_weight_to_wait_valu": [
+        154,
+        154
+      ]
+    },
+    "trim6_fullwait": {
+      "vgpr_count": 120,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "84645115826f17bd38508265f3cf277403f051610c65c43e1401ce3095bc23cf",
+      "code_bytes": 8044,
+      "all_static": 1234,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 270,
+      "valu": 742,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        12
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 65,
+      "vm0": 24,
+      "moves": 34,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 8,
+        "batch": 12,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 99,
+        "inst_range": [
+          90,
+          99
+        ],
+        "valu_range": [
+          59,
+          59
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 12
+      },
+      "inner_weight_to_wait_valu": [
+        154,
+        154
+      ]
+    },
+    "open6_none": {
+      "vgpr_count": 118,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4704,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "89e0a5348d0d1fa02e43b38e4310649dd9d7047cf390b691fb75fc14b843ffe2",
+      "code_bytes": 8920,
+      "all_static": 1380,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 263,
+      "valu": 839,
+      "exp": 15,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        12
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 73,
+      "vm0": 20,
+      "moves": 33,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 8,
+        "batch": 12,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 99,
+        "inst_range": [
+          90,
+          99
+        ],
+        "valu_range": [
+          59,
+          59
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 12
+      },
+      "inner_weight_to_wait_valu": [
+        154,
+        154
+      ]
+    },
+    "open6_free": {
+      "vgpr_count": 118,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "e64d4c45e995dc193d85cc1a2dfd1264d6536e21f34ef74b30faa60e2e30b631",
+      "code_bytes": 8092,
+      "all_static": 1252,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 263,
+      "valu": 749,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        12
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 71,
+      "vm0": 22,
+      "moves": 34,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 8,
+        "batch": 12,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 2,
+        "inst_range": [
+          131,
+          140
+        ],
+        "valu_range": [
+          79,
+          79
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 12
+      },
+      "inner_weight_to_wait_valu": [
+        154,
+        154
+      ]
+    },
+    "open6_fullwait": {
+      "vgpr_count": 118,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "37623bca0f5116036115f047457b611ef054f8f231f93ad8e51c209f750e1b5d",
+      "code_bytes": 8052,
+      "all_static": 1243,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 263,
+      "valu": 749,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        12
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 69,
+      "vm0": 24,
+      "moves": 34,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 8,
+        "batch": 12,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 99,
+        "inst_range": [
+          90,
+          99
+        ],
+        "valu_range": [
+          59,
+          59
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 12
+      },
+      "inner_weight_to_wait_valu": [
+        154,
+        154
+      ]
+    },
+    "mid4_fullwait": {
+      "vgpr_count": 110,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "9759eef4c17cd6dbfdf1c3ebd8fce7cd7b0f63ae9d3388d26f753a5a4c38a59e",
+      "code_bytes": 8052,
+      "all_static": 1236,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 270,
+      "valu": 742,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        8
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 67,
+      "vm0": 26,
+      "moves": 34,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 8,
+        "batch": 8,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 99,
+        "inst_range": [
+          90,
+          99
+        ],
+        "valu_range": [
+          59,
+          59
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 8
+      },
+      "inner_weight_to_wait_valu": [
+        90,
+        90,
+        90,
+        90
+      ]
+    },
+    "late4_split": {
+      "vgpr_count": 115,
+      "sgpr_count": 13,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "8787c78507b67feca87a2c0660990bd15b4ae43ae665b128ecd137ddea2f41b2",
+      "code_bytes": 8052,
+      "all_static": 1243,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 267,
+      "valu": 738,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        0
+      ],
+      "vm0_before_barriers": [
+        false,
+        false
+      ],
+      "waitcnt": 75,
+      "vm0": 22,
+      "moves": 34,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 1,
+        "batch": 8,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 18,
+        "inst_range": [
+          18,
+          18
+        ],
+        "valu_range": [
+          6,
+          6
+        ],
+        "vmcnt_bounds": [
+          6
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 0
+      },
+      "inner_weight_to_wait_valu": [
+        0,
+        30,
+        62,
+        94,
+        90,
+        90,
+        90,
+        90
+      ]
+    }
+  },
+  "contract_off": {
+    "stock": {
+      "vgpr_count": 68,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 3940,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "74474cb587f6c40b33e37d75065dea196331cb73684ed77812dc6f397ca1e6f1",
+      "code_bytes": 6208,
+      "all_static": 1097,
+      "global_b128": 8,
+      "dpp": 14,
+      "vopd": 57,
+      "valu": 588,
+      "exp": 7,
+      "barriers": 5,
+      "early_b128": [
+        8,
+        8
+      ],
+      "vm0_before_barriers": [
+        true,
+        false
+      ],
+      "waitcnt": 76,
+      "vm0": 17,
+      "moves": 27,
+      "wave_budget": 16,
+      "grid_wave32": 1024,
+      "vgpr_alloc_est": 72
+    },
+    "mid4_split": {
+      "vgpr_count": 110,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "d891200d76dde84ca29fa79b426968c984ce339ccf5199cab07ed54e5a1936b3",
+      "code_bytes": 8048,
+      "all_static": 1256,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 269,
+      "valu": 754,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        8
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 67,
+      "vm0": 23,
+      "moves": 34,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 8,
+        "batch": 8,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 105,
+        "inst_range": [
+          96,
+          105
+        ],
+        "valu_range": [
+          62,
+          62
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 8
+      },
+      "inner_weight_to_wait_valu": [
+        90,
+        90,
+        90,
+        90
+      ],
+      "negative_checks": {
+        "lds": 1,
+        "vmem": 1,
+        "token": 1
+      }
+    },
+    "open6_split": {
+      "vgpr_count": 118,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "94375791e5c15b007aef787b94aba37663429aca39a7d89eeae404888a47578b",
+      "code_bytes": 8048,
+      "all_static": 1262,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 263,
+      "valu": 760,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        12
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 69,
+      "vm0": 23,
+      "moves": 34,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 8,
+        "batch": 12,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 105,
+        "inst_range": [
+          96,
+          105
+        ],
+        "valu_range": [
+          62,
+          62
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 12
+      },
+      "inner_weight_to_wait_valu": [
+        154,
+        154
+      ]
+    },
+    "mid8_split": {
+      "vgpr_count": 142,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "89446a4e74d184a7539723a7261c2a9c9bd3a62e42ab9c1dc34ab01bdc3ed703",
+      "code_bytes": 8032,
+      "all_static": 1252,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 269,
+      "valu": 754,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        16
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 63,
+      "vm0": 22,
+      "moves": 34,
+      "wave_budget": 10,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 144,
+      "runway": {
+        "paths": 8,
+        "batch": 16,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 105,
+        "inst_range": [
+          96,
+          105
+        ],
+        "valu_range": [
+          62,
+          62
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 16
+      },
+      "inner_weight_to_wait_valu": []
+    },
+    "prologue4_split": {
+      "vgpr_count": 110,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "7ee75e3c33282af58705585e04c5d2e404511cc7ba80853640eb7a170bda7a27",
+      "code_bytes": 8084,
+      "all_static": 1267,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 266,
+      "valu": 755,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        8,
+        8
+      ],
+      "vm0_before_barriers": [
+        true,
+        false
+      ],
+      "waitcnt": 71,
+      "vm0": 25,
+      "moves": 35,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 3,
+        "batch": 8,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 13,
+        "inst_range": [
+          13,
+          16
+        ],
+        "valu_range": [
+          5,
+          7
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 8
+      },
+      "inner_weight_to_wait_valu": [
+        90,
+        90,
+        90,
+        90
+      ]
+    },
+    "trim6_split": {
+      "vgpr_count": 120,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "4634a98757a61d01211c21a553c5491159c00056ce28f8df065a792399282043",
+      "code_bytes": 8040,
+      "all_static": 1254,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 269,
+      "valu": 754,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        12
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 65,
+      "vm0": 23,
+      "moves": 34,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 8,
+        "batch": 12,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 105,
+        "inst_range": [
+          96,
+          105
+        ],
+        "valu_range": [
+          62,
+          62
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 12
+      },
+      "inner_weight_to_wait_valu": [
+        154,
+        154
+      ]
+    }
+  },
+  "strong_sync": {
+    "stock": {
+      "vgpr_count": 68,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 3940,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "b56b1a765fd5502684b0d1a1cb55290f7911666f2eecf7d5505acb992de984a2",
+      "code_bytes": 6248,
+      "all_static": 1089,
+      "global_b128": 8,
+      "dpp": 14,
+      "vopd": 57,
+      "valu": 580,
+      "exp": 7,
+      "barriers": 5,
+      "early_b128": [
+        8,
+        8
+      ],
+      "vm0_before_barriers": [
+        true,
+        false
+      ],
+      "waitcnt": 76,
+      "vm0": 17,
+      "moves": 27,
+      "wave_budget": 16,
+      "grid_wave32": 1024,
+      "vgpr_alloc_est": 72
+    },
+    "mid4_split": {
+      "vgpr_count": 110,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "d8af038fa5c2a118672cb4830549d874ef40fe4ef42b1ee07fd0808ade9e3df8",
+      "code_bytes": 8076,
+      "all_static": 1239,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 270,
+      "valu": 742,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        8
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 67,
+      "vm0": 23,
+      "moves": 34,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 8,
+        "batch": 8,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 99,
+        "inst_range": [
+          90,
+          99
+        ],
+        "valu_range": [
+          59,
+          59
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 8
+      },
+      "inner_weight_to_wait_valu": [
+        90,
+        90,
+        90,
+        90
+      ],
+      "negative_checks": {
+        "lds": 1,
+        "vmem": 1,
+        "token": 1
+      }
+    },
+    "open6_split": {
+      "vgpr_count": 118,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "5376ed2182d5d6cfcb93ee2229f0dbc4f1664d96718d553bced3bb42f90eeaa4",
+      "code_bytes": 8076,
+      "all_static": 1246,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 263,
+      "valu": 749,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        12
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 69,
+      "vm0": 23,
+      "moves": 34,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 8,
+        "batch": 12,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 99,
+        "inst_range": [
+          90,
+          99
+        ],
+        "valu_range": [
+          59,
+          59
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 12
+      },
+      "inner_weight_to_wait_valu": [
+        154,
+        154
+      ]
+    },
+    "mid8_split": {
+      "vgpr_count": 142,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "de9f22a90c697e7e5bbf329759be8a83f05a5f3a96290a6003f5be7aeeac6095",
+      "code_bytes": 8060,
+      "all_static": 1235,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 270,
+      "valu": 742,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        16
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 63,
+      "vm0": 22,
+      "moves": 34,
+      "wave_budget": 10,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 144,
+      "runway": {
+        "paths": 8,
+        "batch": 16,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 99,
+        "inst_range": [
+          90,
+          99
+        ],
+        "valu_range": [
+          59,
+          59
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 16
+      },
+      "inner_weight_to_wait_valu": []
+    },
+    "prologue4_split": {
+      "vgpr_count": 110,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "8a17c2a3f6134332691838b9cfa09fd251b82439cb7512a01351f861b4a688a4",
+      "code_bytes": 8116,
+      "all_static": 1251,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 267,
+      "valu": 743,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        8,
+        8
+      ],
+      "vm0_before_barriers": [
+        true,
+        false
+      ],
+      "waitcnt": 70,
+      "vm0": 25,
+      "moves": 35,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 3,
+        "batch": 8,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 13,
+        "inst_range": [
+          13,
+          16
+        ],
+        "valu_range": [
+          5,
+          7
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 8
+      },
+      "inner_weight_to_wait_valu": [
+        90,
+        90,
+        90,
+        90
+      ]
+    },
+    "trim6_split": {
+      "vgpr_count": 120,
+      "sgpr_count": 14,
+      "sgpr_spill_count": 0,
+      "vgpr_spill_count": 0,
+      "private_segment_fixed_size": 0,
+      "group_segment_fixed_size": 4752,
+      "wavefront_size": 32,
+      "workgroup_processor_mode": 1,
+      "max_flat_workgroup_size": 256,
+      "code_sha256": "3fee0b242b62b079b4b02e839622e3bb8ba42ce41d788c594daf4b4b2edad59b",
+      "code_bytes": 8068,
+      "all_static": 1237,
+      "global_b128": 16,
+      "dpp": 20,
+      "vopd": 270,
+      "valu": 742,
+      "exp": 10,
+      "barriers": 3,
+      "early_b128": [
+        0,
+        12
+      ],
+      "vm0_before_barriers": [
+        false,
+        true
+      ],
+      "waitcnt": 65,
+      "vm0": 23,
+      "moves": 34,
+      "wave_budget": 12,
+      "grid_wave32": 512,
+      "vgpr_alloc_est": 120,
+      "runway": {
+        "paths": 8,
+        "batch": 12,
+        "vmwait_within_batch": 0,
+        "linear_instructions_to_next_vmwait": 99,
+        "inst_range": [
+          90,
+          99
+        ],
+        "valu_range": [
+          59,
+          59
+        ],
+        "vmcnt_bounds": [
+          0
+        ],
+        "barriers_before_forcing": [
+          0
+        ]
+      },
+      "replay": {
+        "decoded_fmac": 384,
+        "decoded_dual": 252,
+        "initial_weight_loads": 12
+      },
+      "inner_weight_to_wait_valu": [
+        154,
+        154
+      ]
+    }
+  },
+  "trim_sweep": {
+    "columns": [
+      "vgpr",
+      "waitcnt",
+      "valu",
+      "bytes",
+      "released",
+      "text_hash"
+    ],
+    "rows": [
+      [
+        120,
+        65,
+        742,
+        8044,
+        [
+          38,
+          39,
+          52,
+          53,
+          66,
+          67
+        ],
+        "d7f104f7449ff294e0963ada8a347d62fb2bbb4c48f82e96ae2e595baab87619"
+      ],
+      [
+        120,
+        67,
+        744,
+        8060,
+        [
+          24,
+          38,
+          52,
+          53,
+          66,
+          67
+        ],
+        "050f4ddbed17cca3f445d87e1b9fa19caac1dd07a2be02b0dbce83f72bcfd29a"
+      ],
+      [
+        120,
+        67,
+        744,
+        8060,
+        [
+          24,
+          39,
+          52,
+          53,
+          66,
+          67
+        ],
+        "06dbf649d070e7da40ee1c6c924ea96dae2847e199b9dbe997d06aab49ba2c76"
+      ],
+      [
+        120,
+        67,
+        745,
+        8056,
+        [
+          24,
+          38,
+          39,
+          52,
+          53,
+          67
+        ],
+        "cb013f5ab2c25a1966da51e7c7d44bdd642e742280cb15c4440b497d28bf951d"
+      ],
+      [
+        120,
+        67,
+        745,
+        8056,
+        [
+          24,
+          38,
+          39,
+          52,
+          66,
+          67
+        ],
+        "846fba1a47a40f361ac51400f5042feb03925b993582884965809a023f950fe9"
+      ],
+      [
+        120,
+        67,
+        745,
+        8056,
+        [
+          24,
+          38,
+          39,
+          53,
+          66,
+          67
+        ],
+        "7f58d06f4089727b043ed4aba657a1f65ed75c70084ff955fef448e8bf385753"
+      ],
+      [
+        120,
+        67,
+        745,
+        8060,
+        [
+          25,
+          38,
+          52,
+          53,
+          66,
+          67
+        ],
+        "77eeaa27f6b85211b3f7d569245948dd34e6884cf87a46a6e05582c93682d6a7"
+      ],
+      [
+        120,
+        67,
+        745,
+        8060,
+        [
+          25,
+          39,
+          52,
+          53,
+          66,
+          67
+        ],
+        "82dd4c7332363f1e26c3eac078cdadb4dba1b2d84733b58673fd7b20915a62d6"
+      ],
+      [
+        120,
+        67,
+        746,
+        8056,
+        [
+          25,
+          38,
+          39,
+          52,
+          53,
+          67
+        ],
+        "55fa997cceda7f7fc91ba88493a83fbc203af998744c81e036fd495bb228a76c"
+      ],
+      [
+        120,
+        67,
+        746,
+        8056,
+        [
+          25,
+          38,
+          39,
+          52,
+          66,
+          67
+        ],
+        "813a3b2a77c0c6578115b63d80f89c1ba896699551b3df124d71f3af48f77675"
+      ],
+      [
+        120,
+        67,
+        746,
+        8056,
+        [
+          25,
+          38,
+          39,
+          53,
+          66,
+          67
+        ],
+        "bf7eaa32b2483d7490e24229aeb2fe2675146533d6a1611cb8fc404c7a595a2c"
+      ],
+      [
+        120,
+        68,
+        746,
+        8068,
+        [
+          24,
+          38,
+          39,
+          52,
+          53,
+          66
+        ],
+        "6ca425eeaef4b9dd093b422a73448f21027956af97904e58460f75478c1ce627"
+      ],
+      [
+        120,
+        68,
+        747,
+        8068,
+        [
+          25,
+          38,
+          39,
+          52,
+          53,
+          66
+        ],
+        "21ffc72f3b468ac90a2005dd5c20cd9b128e3346b6837004ed9735c8b0c11b42"
+      ],
+      [
+        120,
+        69,
+        748,
+        8056,
+        [
+          24,
+          25,
+          38,
+          52,
+          53,
+          67
+        ],
+        "c67c0af840ba65bba06ae1577faa19c1c475bd699f4c5d468578d62d2a3242e5"
+      ],
+      [
+        120,
+        69,
+        748,
+        8056,
+        [
+          24,
+          25,
+          39,
+          52,
+          53,
+          67
+        ],
+        "11d8ec781576daf15c3679f40583d5c7577b10a7946fa2f03c760b10cc6c228b"
+      ],
+      [
+        120,
+        69,
+        748,
+        8056,
+        [
+          24,
+          25,
+          52,
+          53,
+          66,
+          67
+        ],
+        "46a9216f8686f769fd790182ceaac520128cc4f135b16ad6cb6dfb22911d6751"
+      ],
+      [
+        120,
+        69,
+        748,
+        8068,
+        [
+          24,
+          25,
+          38,
+          52,
+          53,
+          66
+        ],
+        "cb8bce7e64f9aca55bd2b1aca36396c267c54fa2525e391018b86d2f8934cfa6"
+      ],
+      [
+        120,
+        69,
+        748,
+        8068,
+        [
+          24,
+          25,
+          39,
+          52,
+          53,
+          66
+        ],
+        "663391844f75e761877546b3be801680adff6ecc82425344dc29ae92b113ec96"
+      ],
+      [
+        120,
+        69,
+        749,
+        8052,
+        [
+          24,
+          25,
+          38,
+          39,
+          52,
+          53
+        ],
+        "2da6d725b91f3d9b3b32109b3603da3640c87fd663a8ab79374b54019c558e13"
+      ],
+      [
+        120,
+        69,
+        749,
+        8052,
+        [
+          24,
+          25,
+          38,
+          39,
+          52,
+          67
+        ],
+        "f2baffab1ec584fd8c44b56b7c27ffd3b3cffc372f736b7b6ce941fd6a5a027a"
+      ],
+      [
+        120,
+        69,
+        749,
+        8052,
+        [
+          24,
+          25,
+          38,
+          39,
+          66,
+          67
+        ],
+        "eb16206147bd1fd055cae05a582690b899a38b098ea0f19d8c1b5096bc93a4b1"
+      ],
+      [
+        120,
+        69,
+        749,
+        8052,
+        [
+          24,
+          25,
+          38,
+          53,
+          66,
+          67
+        ],
+        "282661c0730a0dcb4d5d2bb8a690fa6324f59d7136431ec5810b059d479295c2"
+      ],
+      [
+        120,
+        69,
+        749,
+        8052,
+        [
+          24,
+          25,
+          39,
+          53,
+          66,
+          67
+        ],
+        "48b5ea33dfeca20b555c05e18afd1999a2ffb172c607a653004d1f5e07e7e459"
+      ],
+      [
+        120,
+        69,
+        749,
+        8064,
+        [
+          24,
+          25,
+          38,
+          39,
+          52,
+          66
+        ],
+        "d164e347979a951e5a6b7e3f94c0a96383847acb225abde9885049518183d850"
+      ],
+      [
+        120,
+        69,
+        749,
+        8064,
+        [
+          24,
+          25,
+          38,
+          52,
+          66,
+          67
+        ],
+        "1f352cd907bbe8ca7cf7d1c52e298c952ef9fe394611c63da70aff2b35b9d805"
+      ],
+      [
+        120,
+        69,
+        749,
+        8064,
+        [
+          24,
+          25,
+          39,
+          52,
+          66,
+          67
+        ],
+        "c21a98881f4000c1397ae3d13413a74e24a60162446fdb220c0c0ecbd12fa965"
+      ],
+      [
+        120,
+        69,
+        750,
+        8052,
+        [
+          24,
+          25,
+          38,
+          39,
+          53,
+          67
+        ],
+        "dd909d836bf4c3bf2fb4646db617c9f43c5266f20531e237086bbedec2dad809"
+      ],
+      [
+        120,
+        69,
+        750,
+        8064,
+        [
+          24,
+          25,
+          38,
+          39,
+          53,
+          66
+        ],
+        "4ffd06dedaa9931ff0ecd9201d5dec3762f6fbffb1c2a1196ec6a06dbd8da70a"
+      ]
+    ]
+  }
+}

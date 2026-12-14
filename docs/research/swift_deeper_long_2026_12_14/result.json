@@ -1,0 +1,1553 @@
+{
+  "edge": {
+    "digits": {
+      "aliased_rails": {
+        "dualW": 4,
+        "early": 4,
+        "fork": 4,
+        "fork9": 4,
+        "hinge1": 4,
+        "reg4": 4,
+        "skipF": 4,
+        "skipH": 4,
+        "wide512": 4,
+        "zoom1": 4
+      },
+      "all_ties": {
+        "dualW": 4,
+        "early": 4,
+        "fork": 4,
+        "fork9": 4,
+        "hinge1": 4,
+        "reg4": 4,
+        "skipF": 4,
+        "skipH": 4,
+        "wide512": 4,
+        "zoom1": 4
+      },
+      "cold_ulp": {
+        "dualW": 4,
+        "early": 4,
+        "fork": 4,
+        "fork9": 4,
+        "hinge1": 4,
+        "reg4": 4,
+        "skipF": 4,
+        "skipH": 4,
+        "wide512": 4,
+        "zoom1": 4
+      },
+      "max_hot": {
+        "dualW": 3,
+        "early": 4,
+        "fork": 3,
+        "fork9": 3,
+        "hinge1": 4,
+        "reg4": 4,
+        "skipF": 3,
+        "skipH": 4,
+        "wide512": 3,
+        "zoom1": 4
+      },
+      "negative": {
+        "dualW": 4,
+        "early": 4,
+        "fork": 4,
+        "fork9": 4,
+        "hinge1": 5,
+        "reg4": 4,
+        "skipF": 4,
+        "skipH": 5,
+        "wide512": 4,
+        "zoom1": 5
+      },
+      "omitted_only": {
+        "dualW": 4,
+        "early": 4,
+        "fork": 4,
+        "fork9": 4,
+        "hinge1": 4,
+        "reg4": 4,
+        "skipF": 4,
+        "skipH": 4,
+        "wide512": 4,
+        "zoom1": 4
+      },
+      "wide_weight_carry": {
+        "dualW": 4,
+        "early": 4,
+        "fork": 4,
+        "fork9": 4,
+        "hinge1": 4,
+        "reg4": 4,
+        "skipF": 4,
+        "skipH": 4,
+        "wide512": 4,
+        "zoom1": 4
+      }
+    },
+    "invalid_weighted_word_example": {
+      "actual": [
+        65536,
+        1
+      ],
+      "decoded": [
+        0,
+        2
+      ]
+    },
+    "rows": 350,
+    "witnesses_mode_t_pivot_cells_tail_cells": [
+      [
+        "below",
+        1,
+        3,
+        0
+      ],
+      [
+        "below",
+        2,
+        3,
+        0
+      ],
+      [
+        "below",
+        3,
+        3,
+        0
+      ],
+      [
+        "tie",
+        1,
+        3,
+        0
+      ],
+      [
+        "tie",
+        2,
+        3,
+        0
+      ],
+      [
+        "tie",
+        3,
+        3,
+        0
+      ],
+      [
+        "above",
+        1,
+        2,
+        1
+      ],
+      [
+        "above",
+        2,
+        1,
+        2
+      ],
+      [
+        "above",
+        3,
+        0,
+        3
+      ]
+    ]
+  },
+  "source": "099eee80e9d3d002dfaac272265cd6d15d55a1ab",
+  "study": {
+    "arms": [
+      "reg4",
+      "early",
+      "zoom1",
+      "hinge1",
+      "wide512",
+      "dualW",
+      "fork",
+      "fork9",
+      "skipH",
+      "skipF"
+    ],
+    "by_prompt": {
+      "16384": {
+        "bins_digits": [
+          [
+            16,
+            11,
+            8,
+            8,
+            7,
+            7,
+            7,
+            7,
+            8,
+            7
+          ],
+          [
+            16,
+            12,
+            9,
+            9,
+            8,
+            8,
+            8,
+            8,
+            9,
+            8
+          ],
+          [
+            16,
+            12,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8
+          ],
+          [
+            16,
+            12,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8
+          ],
+          [
+            16,
+            12,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8
+          ],
+          [
+            16,
+            13,
+            10,
+            9,
+            9,
+            9,
+            9,
+            9,
+            9,
+            9
+          ],
+          [
+            16,
+            12,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8
+          ],
+          [
+            16,
+            13,
+            10,
+            9,
+            9,
+            9,
+            9,
+            9,
+            9,
+            9
+          ]
+        ],
+        "sum": {
+          "dualW": {
+            "atomics": 164257,
+            "checks": 334976,
+            "cta_barriers": 421,
+            "digits": 65,
+            "histogram_words": 532480,
+            "output_scans": 32,
+            "rows": 32,
+            "wave_atomic_sites": 5597
+          },
+          "early": {
+            "atomics": 201701,
+            "checks": 498816,
+            "cta_barriers": 581,
+            "digits": 97,
+            "histogram_words": 794624,
+            "output_scans": 32,
+            "rows": 32,
+            "wave_atomic_sites": 10789
+          },
+          "fork": {
+            "atomics": 164233,
+            "checks": 334927,
+            "cta_barriers": 421,
+            "digits": 65,
+            "first_atomics": 163816,
+            "first_sites": 5196,
+            "first_word_peak_sum": 91203,
+            "histogram_words": 532480,
+            "output_scans": 32,
+            "rows": 32,
+            "wave_atomic_sites": 5597
+          },
+          "fork9": {
+            "atomics": 164233,
+            "checks": 334927,
+            "cta_barriers": 421,
+            "digits": 65,
+            "histogram_words": 524288,
+            "output_scans": 32,
+            "rows": 32,
+            "wave_atomic_sites": 5597
+          },
+          "hinge1": {
+            "atomics": 164635,
+            "checks": 343680,
+            "cta_barriers": 431,
+            "digits": 67,
+            "first_atomics": 163840,
+            "first_sites": 5196,
+            "first_word_peak_sum": 91203,
+            "histogram_words": 548864,
+            "output_scans": 32,
+            "residue_finishes": 2,
+            "rows": 32,
+            "wave_atomic_sites": 5935
+          },
+          "reg4": {
+            "atomics": 201739,
+            "checks": 655360,
+            "cta_barriers": 832,
+            "digits": 128,
+            "histogram_words": 1048576,
+            "output_scans": 64,
+            "rows": 32,
+            "wave_atomic_sites": 10826
+          },
+          "skipF": {
+            "atomics": 73033,
+            "checks": 334927,
+            "cta_barriers": 421,
+            "digits": 65,
+            "first_atomics": 72616,
+            "first_sites": 5196,
+            "first_word_peak_sum": 21200,
+            "histogram_words": 532480,
+            "output_scans": 32,
+            "rows": 32,
+            "wave_atomic_sites": 5597
+          },
+          "skipH": {
+            "atomics": 73435,
+            "checks": 343680,
+            "cta_barriers": 431,
+            "digits": 67,
+            "first_atomics": 72640,
+            "first_sites": 5196,
+            "first_word_peak_sum": 21221,
+            "histogram_words": 548864,
+            "output_scans": 32,
+            "residue_finishes": 2,
+            "rows": 32,
+            "wave_atomic_sites": 5935
+          },
+          "wide512": {
+            "atomics": 164257,
+            "checks": 334976,
+            "cta_barriers": 453,
+            "digits": 65,
+            "histogram_words": 532480,
+            "output_scans": 32,
+            "rows": 32,
+            "wave_atomic_sites": 5597
+          },
+          "zoom1": {
+            "atomics": 164639,
+            "checks": 355200,
+            "cta_barriers": 441,
+            "digits": 69,
+            "histogram_words": 550912,
+            "output_scans": 32,
+            "rows": 32,
+            "wave_atomic_sites": 5939
+          }
+        }
+      },
+      "29": {
+        "bins_digits": [
+          [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            16,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8
+          ],
+          [
+            16,
+            13,
+            13,
+            13,
+            13,
+            13,
+            13,
+            13,
+            13,
+            13
+          ],
+          [
+            16,
+            11,
+            11,
+            11,
+            11,
+            11,
+            11,
+            11,
+            11,
+            11
+          ],
+          [
+            16,
+            11,
+            11,
+            11,
+            11,
+            11,
+            11,
+            10,
+            11,
+            11
+          ],
+          [
+            16,
+            12,
+            12,
+            12,
+            12,
+            12,
+            12,
+            11,
+            12,
+            12
+          ],
+          [
+            16,
+            12,
+            12,
+            12,
+            12,
+            12,
+            12,
+            12,
+            12,
+            12
+          ]
+        ],
+        "sum": {
+          "dualW": {
+            "atomics": 47466,
+            "bypass": 8,
+            "checks": 88422,
+            "cta_barriers": 407,
+            "digits": 67,
+            "histogram_words": 548864,
+            "output_scans": 24,
+            "rows": 32,
+            "wave_atomic_sites": 2101
+          },
+          "early": {
+            "atomics": 47466,
+            "bypass": 8,
+            "checks": 88422,
+            "cta_barriers": 407,
+            "digits": 67,
+            "histogram_words": 548864,
+            "output_scans": 24,
+            "rows": 32,
+            "wave_atomic_sites": 2101
+          },
+          "fork": {
+            "atomics": 47448,
+            "bypass": 8,
+            "checks": 88373,
+            "cta_barriers": 407,
+            "digits": 67,
+            "first_atomics": 30876,
+            "first_sites": 1000,
+            "first_word_peak_sum": 17291,
+            "histogram_words": 548864,
+            "output_scans": 24,
+            "rows": 32,
+            "wave_atomic_sites": 2101
+          },
+          "fork9": {
+            "atomics": 47400,
+            "bypass": 8,
+            "checks": 85288,
+            "cta_barriers": 397,
+            "digits": 65,
+            "histogram_words": 526336,
+            "output_scans": 24,
+            "rows": 32,
+            "wave_atomic_sites": 2059
+          },
+          "hinge1": {
+            "atomics": 47466,
+            "bypass": 8,
+            "checks": 88422,
+            "cta_barriers": 407,
+            "digits": 67,
+            "first_atomics": 30894,
+            "first_sites": 1000,
+            "first_word_peak_sum": 17291,
+            "histogram_words": 548864,
+            "output_scans": 24,
+            "rows": 32,
+            "wave_atomic_sites": 2101
+          },
+          "reg4": {
+            "atomics": 47498,
+            "bypass": 8,
+            "checks": 123576,
+            "cta_barriers": 624,
+            "digits": 96,
+            "histogram_words": 786432,
+            "output_scans": 48,
+            "rows": 32,
+            "wave_atomic_sites": 2132
+          },
+          "skipF": {
+            "atomics": 30160,
+            "bypass": 8,
+            "checks": 88373,
+            "cta_barriers": 407,
+            "digits": 67,
+            "first_atomics": 13588,
+            "first_sites": 993,
+            "first_word_peak_sum": 4000,
+            "histogram_words": 548864,
+            "output_scans": 24,
+            "rows": 32,
+            "wave_atomic_sites": 2094
+          },
+          "skipH": {
+            "atomics": 30178,
+            "bypass": 8,
+            "checks": 88422,
+            "cta_barriers": 407,
+            "digits": 67,
+            "first_atomics": 13606,
+            "first_sites": 997,
+            "first_word_peak_sum": 4008,
+            "histogram_words": 548864,
+            "output_scans": 24,
+            "rows": 32,
+            "wave_atomic_sites": 2098
+          },
+          "wide512": {
+            "atomics": 47466,
+            "bypass": 8,
+            "checks": 88422,
+            "cta_barriers": 431,
+            "digits": 67,
+            "histogram_words": 548864,
+            "output_scans": 24,
+            "rows": 32,
+            "wave_atomic_sites": 2101
+          },
+          "zoom1": {
+            "atomics": 47466,
+            "bypass": 8,
+            "checks": 88422,
+            "cta_barriers": 407,
+            "digits": 67,
+            "histogram_words": 548864,
+            "output_scans": 24,
+            "rows": 32,
+            "wave_atomic_sites": 2101
+          }
+        }
+      },
+      "32768": {
+        "bins_digits": [
+          [
+            16,
+            12,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8
+          ],
+          [
+            16,
+            12,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8
+          ],
+          [
+            16,
+            12,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8
+          ],
+          [
+            16,
+            13,
+            10,
+            9,
+            9,
+            9,
+            9,
+            9,
+            9,
+            9
+          ],
+          [
+            16,
+            13,
+            11,
+            10,
+            9,
+            9,
+            9,
+            8,
+            10,
+            9
+          ],
+          [
+            16,
+            13,
+            10,
+            9,
+            9,
+            9,
+            9,
+            9,
+            9,
+            9
+          ],
+          [
+            16,
+            11,
+            8,
+            8,
+            7,
+            7,
+            7,
+            7,
+            8,
+            7
+          ],
+          [
+            16,
+            12,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8
+          ]
+        ],
+        "sum": {
+          "dualW": {
+            "atomics": 295346,
+            "checks": 608000,
+            "cta_barriers": 426,
+            "digits": 66,
+            "histogram_words": 540672,
+            "output_scans": 32,
+            "rows": 32,
+            "wave_atomic_sites": 9731
+          },
+          "early": {
+            "atomics": 362921,
+            "checks": 902912,
+            "cta_barriers": 586,
+            "digits": 98,
+            "histogram_words": 802816,
+            "output_scans": 32,
+            "rows": 32,
+            "wave_atomic_sites": 19037
+          },
+          "fork": {
+            "atomics": 295322,
+            "checks": 607952,
+            "cta_barriers": 426,
+            "digits": 66,
+            "first_atomics": 294888,
+            "first_sites": 9312,
+            "first_word_peak_sum": 163745,
+            "histogram_words": 540672,
+            "output_scans": 32,
+            "rows": 32,
+            "wave_atomic_sites": 9731
+          },
+          "fork9": {
+            "atomics": 295320,
+            "checks": 598609,
+            "cta_barriers": 421,
+            "digits": 65,
+            "histogram_words": 520192,
+            "output_scans": 32,
+            "rows": 32,
+            "wave_atomic_sites": 9729
+          },
+          "hinge1": {
+            "atomics": 295788,
+            "checks": 627200,
+            "cta_barriers": 436,
+            "digits": 68,
+            "first_atomics": 294912,
+            "first_sites": 9312,
+            "first_word_peak_sum": 163745,
+            "histogram_words": 557056,
+            "output_scans": 32,
+            "residue_finishes": 3,
+            "rows": 32,
+            "wave_atomic_sites": 10146
+          },
+          "reg4": {
+            "atomics": 362974,
+            "checks": 1179648,
+            "cta_barriers": 832,
+            "digits": 128,
+            "histogram_words": 1048576,
+            "output_scans": 64,
+            "rows": 32,
+            "wave_atomic_sites": 19090
+          },
+          "skipF": {
+            "atomics": 131588,
+            "checks": 607952,
+            "cta_barriers": 426,
+            "digits": 66,
+            "first_atomics": 131154,
+            "first_sites": 9312,
+            "first_word_peak_sum": 38507,
+            "histogram_words": 540672,
+            "output_scans": 32,
+            "rows": 32,
+            "wave_atomic_sites": 9731
+          },
+          "skipH": {
+            "atomics": 132054,
+            "checks": 627200,
+            "cta_barriers": 436,
+            "digits": 68,
+            "first_atomics": 131178,
+            "first_sites": 9312,
+            "first_word_peak_sum": 38535,
+            "histogram_words": 557056,
+            "output_scans": 32,
+            "residue_finishes": 3,
+            "rows": 32,
+            "wave_atomic_sites": 10146
+          },
+          "wide512": {
+            "atomics": 295346,
+            "checks": 608000,
+            "cta_barriers": 458,
+            "digits": 66,
+            "histogram_words": 540672,
+            "output_scans": 32,
+            "rows": 32,
+            "wave_atomic_sites": 9731
+          },
+          "zoom1": {
+            "atomics": 295794,
+            "checks": 655232,
+            "cta_barriers": 451,
+            "digits": 71,
+            "histogram_words": 560128,
+            "output_scans": 32,
+            "rows": 32,
+            "wave_atomic_sites": 10152
+          }
+        }
+      },
+      "65536": {
+        "bins_digits": [
+          [
+            16,
+            12,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8
+          ],
+          [
+            16,
+            12,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8
+          ],
+          [
+            16,
+            13,
+            10,
+            9,
+            9,
+            9,
+            9,
+            9,
+            9,
+            9
+          ],
+          [
+            16,
+            13,
+            9,
+            9,
+            9,
+            9,
+            9,
+            8,
+            9,
+            9
+          ],
+          [
+            16,
+            12,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8
+          ],
+          [
+            16,
+            12,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8
+          ],
+          [
+            16,
+            12,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8
+          ],
+          [
+            16,
+            12,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8,
+            8
+          ]
+        ],
+        "sum": {
+          "dualW": {
+            "atomics": 557559,
+            "checks": 1148416,
+            "cta_barriers": 426,
+            "digits": 66,
+            "histogram_words": 540672,
+            "output_scans": 32,
+            "rows": 32,
+            "split_folds": 32,
+            "wave_atomic_sites": 18134
+          },
+          "early": {
+            "atomics": 684471,
+            "checks": 1705472,
+            "cta_barriers": 586,
+            "digits": 98,
+            "histogram_words": 802816,
+            "output_scans": 32,
+            "rows": 32,
+            "wave_atomic_sites": 35754
+          },
+          "fork": {
+            "atomics": 557535,
+            "checks": 1148366,
+            "cta_barriers": 426,
+            "digits": 66,
+            "first_atomics": 557032,
+            "first_sites": 17640,
+            "first_word_peak_sum": 310088,
+            "histogram_words": 540672,
+            "output_scans": 32,
+            "rows": 32,
+            "wave_atomic_sites": 18134
+          },
+          "fork9": {
+            "atomics": 557533,
+            "checks": 1131087,
+            "cta_barriers": 421,
+            "digits": 65,
+            "histogram_words": 528384,
+            "output_scans": 32,
+            "rows": 32,
+            "wave_atomic_sites": 18132
+          },
+          "hinge1": {
+            "atomics": 558039,
+            "checks": 1148416,
+            "cta_barriers": 426,
+            "digits": 66,
+            "first_atomics": 557056,
+            "first_sites": 17640,
+            "first_word_peak_sum": 310087,
+            "histogram_words": 540672,
+            "output_scans": 32,
+            "residue_finishes": 1,
+            "rows": 32,
+            "wave_atomic_sites": 18592
+          },
+          "reg4": {
+            "atomics": 684501,
+            "checks": 2228224,
+            "cta_barriers": 832,
+            "digits": 128,
+            "histogram_words": 1048576,
+            "output_scans": 64,
+            "rows": 32,
+            "wave_atomic_sites": 35784
+          },
+          "skipF": {
+            "atomics": 247464,
+            "checks": 1148366,
+            "cta_barriers": 426,
+            "digits": 66,
+            "first_atomics": 246961,
+            "first_sites": 17639,
+            "first_word_peak_sum": 72575,
+            "histogram_words": 540672,
+            "output_scans": 32,
+            "rows": 32,
+            "wave_atomic_sites": 18133
+          },
+          "skipH": {
+            "atomics": 247968,
+            "checks": 1148416,
+            "cta_barriers": 426,
+            "digits": 66,
+            "first_atomics": 246985,
+            "first_sites": 17639,
+            "first_word_peak_sum": 72639,
+            "histogram_words": 540672,
+            "output_scans": 32,
+            "residue_finishes": 1,
+            "rows": 32,
+            "wave_atomic_sites": 18591
+          },
+          "wide512": {
+            "atomics": 557559,
+            "checks": 1148416,
+            "cta_barriers": 458,
+            "digits": 66,
+            "histogram_words": 540672,
+            "output_scans": 32,
+            "rows": 32,
+            "wave_atomic_sites": 18134
+          },
+          "zoom1": {
+            "atomics": 558041,
+            "checks": 1165440,
+            "cta_barriers": 431,
+            "digits": 67,
+            "histogram_words": 541696,
+            "output_scans": 32,
+            "rows": 32,
+            "wave_atomic_sites": 18594
+          }
+        }
+      }
+    },
+    "proxies": {
+      "cold": {
+        "dualW": {
+          "atomics": 1296559,
+          "bypass": 8,
+          "checks": 3195622,
+          "cta_barriers": 2160,
+          "digits": 360,
+          "histogram_words": 2949120,
+          "output_scans": 120,
+          "rows": 128,
+          "split_folds": 32,
+          "wave_atomic_sites": 67681
+        },
+        "early": {
+          "atomics": 1296559,
+          "bypass": 8,
+          "checks": 3195622,
+          "cta_barriers": 2160,
+          "digits": 360,
+          "histogram_words": 2949120,
+          "output_scans": 120,
+          "rows": 128,
+          "wave_atomic_sites": 67681
+        },
+        "fork": {
+          "atomics": 1296469,
+          "bypass": 8,
+          "checks": 3195354,
+          "cta_barriers": 2160,
+          "digits": 360,
+          "first_atomics": 1046612,
+          "first_sites": 33148,
+          "first_word_peak_sum": 583296,
+          "histogram_words": 2949120,
+          "output_scans": 120,
+          "rows": 128,
+          "wave_atomic_sites": 67681
+        },
+        "fork9": {
+          "atomics": 1295778,
+          "bypass": 8,
+          "checks": 3149136,
+          "cta_barriers": 2135,
+          "digits": 355,
+          "histogram_words": 2865152,
+          "output_scans": 120,
+          "rows": 128,
+          "wave_atomic_sites": 67028
+        },
+        "hinge1": {
+          "atomics": 1296559,
+          "bypass": 8,
+          "checks": 3195622,
+          "cta_barriers": 2160,
+          "digits": 360,
+          "first_atomics": 1046702,
+          "first_sites": 33148,
+          "first_word_peak_sum": 583263,
+          "histogram_words": 2949120,
+          "output_scans": 120,
+          "rows": 128,
+          "wave_atomic_sites": 67681
+        },
+        "reg4": {
+          "atomics": 1296712,
+          "bypass": 8,
+          "checks": 4186808,
+          "cta_barriers": 3120,
+          "digits": 480,
+          "histogram_words": 3932160,
+          "output_scans": 240,
+          "rows": 128,
+          "wave_atomic_sites": 67832
+        },
+        "skipF": {
+          "atomics": 1294960,
+          "bypass": 8,
+          "checks": 3195354,
+          "cta_barriers": 2160,
+          "digits": 360,
+          "first_atomics": 1045103,
+          "first_sites": 33148,
+          "first_word_peak_sum": 583296,
+          "histogram_words": 2949120,
+          "output_scans": 120,
+          "rows": 128,
+          "wave_atomic_sites": 67681
+        },
+        "skipH": {
+          "atomics": 1295050,
+          "bypass": 8,
+          "checks": 3195622,
+          "cta_barriers": 2160,
+          "digits": 360,
+          "first_atomics": 1045193,
+          "first_sites": 33148,
+          "first_word_peak_sum": 583263,
+          "histogram_words": 2949120,
+          "output_scans": 120,
+          "rows": 128,
+          "wave_atomic_sites": 67681
+        },
+        "wide512": {
+          "atomics": 1296559,
+          "bypass": 8,
+          "checks": 3195622,
+          "cta_barriers": 2280,
+          "digits": 360,
+          "histogram_words": 2949120,
+          "output_scans": 120,
+          "rows": 128,
+          "wave_atomic_sites": 67681
+        },
+        "zoom1": {
+          "atomics": 1296559,
+          "bypass": 8,
+          "checks": 3195622,
+          "cta_barriers": 2160,
+          "digits": 360,
+          "histogram_words": 2949120,
+          "output_scans": 120,
+          "rows": 128,
+          "wave_atomic_sites": 67681
+        }
+      },
+      "continuous_proxy": {
+        "dualW": {
+          "atomics": 1064628,
+          "bypass": 8,
+          "checks": 2179814,
+          "cta_barriers": 1680,
+          "digits": 264,
+          "histogram_words": 2162688,
+          "output_scans": 120,
+          "rows": 128,
+          "split_folds": 32,
+          "wave_atomic_sites": 35563
+        },
+        "early": {
+          "atomics": 1296559,
+          "bypass": 8,
+          "checks": 3195622,
+          "cta_barriers": 2160,
+          "digits": 360,
+          "histogram_words": 2949120,
+          "output_scans": 120,
+          "rows": 128,
+          "wave_atomic_sites": 67681
+        },
+        "fork": {
+          "atomics": 1064538,
+          "bypass": 8,
+          "checks": 2179618,
+          "cta_barriers": 1680,
+          "digits": 264,
+          "first_atomics": 1046612,
+          "first_sites": 33148,
+          "first_word_peak_sum": 582327,
+          "histogram_words": 2162688,
+          "output_scans": 120,
+          "rows": 128,
+          "wave_atomic_sites": 35563
+        },
+        "fork9": {
+          "atomics": 1064486,
+          "bypass": 8,
+          "checks": 2149911,
+          "cta_barriers": 1660,
+          "digits": 260,
+          "histogram_words": 2099200,
+          "output_scans": 120,
+          "rows": 128,
+          "wave_atomic_sites": 35517
+        },
+        "hinge1": {
+          "atomics": 1065928,
+          "bypass": 8,
+          "checks": 2207718,
+          "cta_barriers": 1700,
+          "digits": 268,
+          "first_atomics": 1046702,
+          "first_sites": 33148,
+          "first_word_peak_sum": 582326,
+          "histogram_words": 2195456,
+          "output_scans": 120,
+          "residue_finishes": 6,
+          "rows": 128,
+          "wave_atomic_sites": 36774
+        },
+        "reg4": {
+          "atomics": 1296712,
+          "bypass": 8,
+          "checks": 4186808,
+          "cta_barriers": 3120,
+          "digits": 480,
+          "histogram_words": 3932160,
+          "output_scans": 240,
+          "rows": 128,
+          "wave_atomic_sites": 67832
+        },
+        "skipF": {
+          "atomics": 482245,
+          "bypass": 8,
+          "checks": 2179618,
+          "cta_barriers": 1680,
+          "digits": 264,
+          "first_atomics": 464319,
+          "first_sites": 33140,
+          "first_word_peak_sum": 136282,
+          "histogram_words": 2162688,
+          "output_scans": 120,
+          "rows": 128,
+          "wave_atomic_sites": 35555
+        },
+        "skipH": {
+          "atomics": 483635,
+          "bypass": 8,
+          "checks": 2207718,
+          "cta_barriers": 1700,
+          "digits": 268,
+          "first_atomics": 464409,
+          "first_sites": 33144,
+          "first_word_peak_sum": 136403,
+          "histogram_words": 2195456,
+          "output_scans": 120,
+          "residue_finishes": 6,
+          "rows": 128,
+          "wave_atomic_sites": 36770
+        },
+        "wide512": {
+          "atomics": 1064628,
+          "bypass": 8,
+          "checks": 2179814,
+          "cta_barriers": 1800,
+          "digits": 264,
+          "histogram_words": 2162688,
+          "output_scans": 120,
+          "rows": 128,
+          "wave_atomic_sites": 35563
+        },
+        "zoom1": {
+          "atomics": 1065940,
+          "bypass": 8,
+          "checks": 2264294,
+          "cta_barriers": 1730,
+          "digits": 274,
+          "histogram_words": 2201600,
+          "output_scans": 120,
+          "rows": 128,
+          "wave_atomic_sites": 36786
+        }
+      },
+      "eighths": {
+        "dualW": {
+          "atomics": 1086674,
+          "bypass": 8,
+          "checks": 3171000,
+          "cta_barriers": 2280,
+          "digits": 384,
+          "histogram_words": 3145728,
+          "output_scans": 120,
+          "rows": 128,
+          "split_folds": 32,
+          "wave_atomic_sites": 52882
+        },
+        "early": {
+          "atomics": 1318605,
+          "bypass": 8,
+          "checks": 4186808,
+          "cta_barriers": 2760,
+          "digits": 480,
+          "histogram_words": 3932160,
+          "output_scans": 120,
+          "rows": 128,
+          "wave_atomic_sites": 85000
+        },
+        "fork": {
+          "atomics": 1086584,
+          "bypass": 8,
+          "checks": 3170712,
+          "cta_barriers": 2280,
+          "digits": 384,
+          "first_atomics": 1046612,
+          "first_sites": 33148,
+          "first_word_peak_sum": 582333,
+          "histogram_words": 3145728,
+          "output_scans": 120,
+          "rows": 128,
+          "wave_atomic_sites": 52882
+        },
+        "fork9": {
+          "atomics": 1086584,
+          "bypass": 8,
+          "checks": 3170712,
+          "cta_barriers": 2280,
+          "digits": 384,
+          "histogram_words": 2605056,
+          "output_scans": 120,
+          "rows": 128,
+          "wave_atomic_sites": 52882
+        },
+        "hinge1": {
+          "atomics": 1086674,
+          "bypass": 8,
+          "checks": 3171000,
+          "cta_barriers": 2280,
+          "digits": 384,
+          "first_atomics": 1046702,
+          "first_sites": 33148,
+          "first_word_peak_sum": 582332,
+          "histogram_words": 3145728,
+          "output_scans": 120,
+          "residue_finishes": 96,
+          "rows": 128,
+          "wave_atomic_sites": 52882
+        },
+        "reg4": {
+          "atomics": 1318605,
+          "bypass": 8,
+          "checks": 4186808,
+          "cta_barriers": 3120,
+          "digits": 480,
+          "histogram_words": 3932160,
+          "output_scans": 240,
+          "rows": 128,
+          "wave_atomic_sites": 85000
+        },
+        "skipF": {
+          "atomics": 504291,
+          "bypass": 8,
+          "checks": 3170712,
+          "cta_barriers": 2280,
+          "digits": 384,
+          "first_atomics": 464319,
+          "first_sites": 33140,
+          "first_word_peak_sum": 151398,
+          "histogram_words": 3145728,
+          "output_scans": 120,
+          "rows": 128,
+          "wave_atomic_sites": 52874
+        },
+        "skipH": {
+          "atomics": 504381,
+          "bypass": 8,
+          "checks": 3171000,
+          "cta_barriers": 2280,
+          "digits": 384,
+          "first_atomics": 464409,
+          "first_sites": 33144,
+          "first_word_peak_sum": 150472,
+          "histogram_words": 3145728,
+          "output_scans": 120,
+          "residue_finishes": 96,
+          "rows": 128,
+          "wave_atomic_sites": 52878
+        },
+        "wide512": {
+          "atomics": 1086674,
+          "bypass": 8,
+          "checks": 3171000,
+          "cta_barriers": 2400,
+          "digits": 384,
+          "histogram_words": 3145728,
+          "output_scans": 120,
+          "rows": 128,
+          "wave_atomic_sites": 52882
+        },
+        "zoom1": {
+          "atomics": 1097037,
+          "bypass": 8,
+          "checks": 4186808,
+          "cta_barriers": 2760,
+          "digits": 480,
+          "histogram_words": 3244032,
+          "output_scans": 120,
+          "rows": 128,
+          "wave_atomic_sites": 61516
+        }
+      },
+      "equal": {
+        "dualW": {
+          "atomics": 4186538,
+          "bypass": 8,
+          "checks": 4186808,
+          "cta_barriers": 2760,
+          "digits": 480,
+          "histogram_words": 3932160,
+          "output_scans": 120,
+          "rows": 128,
+          "split_folds": 32,
+          "wave_atomic_sites": 132592
+        },
+        "early": {
+          "atomics": 4186538,
+          "bypass": 8,
+          "checks": 4186808,
+          "cta_barriers": 2760,
+          "digits": 480,
+          "histogram_words": 3932160,
+          "output_scans": 120,
+          "rows": 128,
+          "wave_atomic_sites": 132592
+        },
+        "fork": {
+          "atomics": 4186448,
+          "bypass": 8,
+          "checks": 4186448,
+          "cta_barriers": 2760,
+          "digits": 480,
+          "first_atomics": 1046612,
+          "first_sites": 33148,
+          "first_word_peak_sum": 1046612,
+          "histogram_words": 3932160,
+          "output_scans": 120,
+          "rows": 128,
+          "wave_atomic_sites": 132592
+        },
+        "fork9": {
+          "atomics": 4186448,
+          "bypass": 8,
+          "checks": 4186448,
+          "cta_barriers": 2760,
+          "digits": 480,
+          "histogram_words": 3194880,
+          "output_scans": 120,
+          "rows": 128,
+          "wave_atomic_sites": 132592
+        },
+        "hinge1": {
+          "atomics": 4186538,
+          "bypass": 8,
+          "checks": 4186808,
+          "cta_barriers": 2760,
+          "digits": 480,
+          "first_atomics": 1046702,
+          "first_sites": 33148,
+          "first_word_peak_sum": 1046612,
+          "histogram_words": 3932160,
+          "output_scans": 120,
+          "rows": 128,
+          "wave_atomic_sites": 132592
+        },
+        "reg4": {
+          "atomics": 4186538,
+          "bypass": 8,
+          "checks": 4186808,
+          "cta_barriers": 3120,
+          "digits": 480,
+          "histogram_words": 3932160,
+          "output_scans": 240,
+          "rows": 128,
+          "wave_atomic_sites": 132592
+        },
+        "skipF": {
+          "atomics": 4186448,
+          "bypass": 8,
+          "checks": 4186448,
+          "cta_barriers": 2760,
+          "digits": 480,
+          "first_atomics": 1046612,
+          "first_sites": 33148,
+          "first_word_peak_sum": 1046612,
+          "histogram_words": 3932160,
+          "output_scans": 120,
+          "rows": 128,
+          "wave_atomic_sites": 132592
+        },
+        "skipH": {
+          "atomics": 4186538,
+          "bypass": 8,
+          "checks": 4186808,
+          "cta_barriers": 2760,
+          "digits": 480,
+          "first_atomics": 1046702,
+          "first_sites": 33148,
+          "first_word_peak_sum": 1046612,
+          "histogram_words": 3932160,
+          "output_scans": 120,
+          "rows": 128,
+          "wave_atomic_sites": 132592
+        },
+        "wide512": {
+          "atomics": 4186538,
+          "bypass": 8,
+          "checks": 4186808,
+          "cta_barriers": 2880,
+          "digits": 480,
+          "histogram_words": 3932160,
+          "output_scans": 120,
+          "rows": 128,
+          "wave_atomic_sites": 132592
+        },
+        "zoom1": {
+          "atomics": 4186538,
+          "bypass": 8,
+          "checks": 4186808,
+          "cta_barriers": 2760,
+          "digits": 480,
+          "histogram_words": 3932160,
+          "output_scans": 120,
+          "rows": 128,
+          "wave_atomic_sites": 132592
+        }
+      }
+    }
+  }
+}

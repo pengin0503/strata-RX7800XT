@@ -1,0 +1,838 @@
+{
+  "exhaustive": {
+    "bins": 45,
+    "lookahead_counterexample": {
+      "A": [
+        1,
+        1,
+        3
+      ],
+      "earliest": 3,
+      "offline": 9
+    },
+    "unweighted": 6561,
+    "weighted": 2187
+  },
+  "fsm": {
+    "invalidated": 48,
+    "materialized": 48,
+    "stale_generation_rejected": 96,
+    "stale_without_materialization": 96
+  },
+  "synthetic_only": {
+    "exposed": {
+      "example_table": {
+        "kind": "synthetic",
+        "late": [
+          [
+            220,
+            244
+          ],
+          [
+            220,
+            244
+          ],
+          [
+            220,
+            244
+          ]
+        ],
+        "max_boundary_loss": 120,
+        "paired_same_inputs": true,
+        "raw": [
+          [
+            204,
+            228
+          ],
+          [
+            204,
+            228
+          ],
+          [
+            204,
+            228
+          ]
+        ],
+        "regime_id": "exposed",
+        "setup_upper": 240,
+        "solo_gap_upper": 0,
+        "units": "us"
+      },
+      "fixtures": {
+        "mostly_accepted": {
+          "accepted": 288,
+          "assumptions": "one homogeneous regime; disjoint additive gain envelopes; terminal debt once",
+          "baseline_only_screen": "no-go even for offline oracle",
+          "best_warm_mode": "skip_root",
+          "extra_raw_replayed_rows": 24,
+          "kind": "synthetic",
+          "matrix_MiB_after": 31680,
+          "matrix_MiB_before": 34560,
+          "n": 192,
+          "need_average_saving_us_per_pair_for_1pct": 765.6,
+          "net_uniform_lower_us": 4920,
+          "observed_B_lower_before_reserve_us": 5280,
+          "paired": 24,
+          "policy_for_short": "force native for short; first 256 generated tokens native",
+          "route_if_active": "late",
+          "scheduled": 24,
+          "table": "exposed",
+          "time_us": 1837440,
+          "upper_oracle_us": 5856,
+          "warm_us": {
+            "anchor": 1800926,
+            "early": 1832208,
+            "g01": 1831488,
+            "late": 1831872,
+            "native": 1837440,
+            "raw": 1832256,
+            "skip_root": 1798310
+          },
+          "worst_pair_us": 220
+        },
+        "no_eligible": {
+          "accepted": 288,
+          "assumptions": "one homogeneous regime; disjoint additive gain envelopes; terminal debt once",
+          "baseline_only_screen": "no-go even for offline oracle",
+          "best_warm_mode": "anchor",
+          "extra_raw_replayed_rows": 0,
+          "kind": "synthetic",
+          "matrix_MiB_after": 34560,
+          "matrix_MiB_before": 34560,
+          "n": 192,
+          "need_average_saving_us_per_pair_for_1pct": null,
+          "net_uniform_lower_us": 0,
+          "observed_B_lower_before_reserve_us": 0,
+          "paired": 0,
+          "policy_for_short": "force native for short; first 256 generated tokens native",
+          "route_if_active": "native",
+          "scheduled": 0,
+          "table": "exposed",
+          "time_us": 1837440,
+          "upper_oracle_us": 0,
+          "warm_us": {
+            "anchor": 1800926,
+            "early": 1838976,
+            "g01": 1831488,
+            "late": 1837440,
+            "native": 1837440,
+            "raw": 1837440,
+            "skip_root": 1800926
+          },
+          "worst_pair_us": 220
+        },
+        "rejection_rich": {
+          "accepted": 192,
+          "assumptions": "one homogeneous regime; disjoint additive gain envelopes; terminal debt once",
+          "baseline_only_screen": "candidate, full controls required",
+          "best_warm_mode": "skip_root",
+          "extra_raw_replayed_rows": 96,
+          "kind": "synthetic",
+          "matrix_MiB_after": 23040,
+          "matrix_MiB_before": 34560,
+          "n": 192,
+          "need_average_saving_us_per_pair_for_1pct": 191.0,
+          "net_uniform_lower_us": 20760,
+          "observed_B_lower_before_reserve_us": 21120,
+          "paired": 96,
+          "policy_for_short": "force native for short; first 256 generated tokens native",
+          "route_if_active": "late",
+          "scheduled": 96,
+          "table": "exposed",
+          "time_us": 1833600,
+          "upper_oracle_us": 23424,
+          "warm_us": {
+            "anchor": 1799198,
+            "early": 1808064,
+            "g01": 1829760,
+            "late": 1811328,
+            "native": 1833600,
+            "raw": 1812864,
+            "skip_root": 1788843
+          },
+          "worst_pair_us": 220
+        },
+        "same_counts": {
+          "accepted": 192,
+          "assumptions": "one homogeneous regime; disjoint additive gain envelopes; terminal debt once",
+          "baseline_only_screen": "no-go even for offline oracle",
+          "best_warm_mode": "skip_root",
+          "extra_raw_replayed_rows": 48,
+          "kind": "synthetic",
+          "matrix_MiB_after": 28800,
+          "matrix_MiB_before": 34560,
+          "n": 192,
+          "need_average_saving_us_per_pair_for_1pct": 382.0,
+          "net_uniform_lower_us": 10200,
+          "observed_B_lower_before_reserve_us": 10560,
+          "paired": 48,
+          "policy_for_short": "force native for short; first 256 generated tokens native",
+          "route_if_active": "late",
+          "scheduled": 48,
+          "table": "exposed",
+          "time_us": 1833600,
+          "upper_oracle_us": 11712,
+          "warm_us": {
+            "anchor": 1799198,
+            "early": 1821600,
+            "g01": 1829760,
+            "late": 1822464,
+            "native": 1833600,
+            "raw": 1823232,
+            "skip_root": 1793966
+          },
+          "worst_pair_us": 220
+        },
+        "short": {
+          "accepted": 48,
+          "assumptions": "one homogeneous regime; disjoint additive gain envelopes; terminal debt once",
+          "baseline_only_screen": "candidate, full controls required",
+          "best_warm_mode": "skip_root",
+          "extra_raw_replayed_rows": 24,
+          "kind": "synthetic",
+          "matrix_MiB_after": 5760,
+          "matrix_MiB_before": 8640,
+          "n": 48,
+          "need_average_saving_us_per_pair_for_1pct": 191.0,
+          "net_uniform_lower_us": 4920,
+          "observed_B_lower_before_reserve_us": 5280,
+          "paired": 24,
+          "policy_for_short": "force native for short; first 256 generated tokens native",
+          "route_if_active": "late",
+          "scheduled": 24,
+          "table": "exposed",
+          "time_us": 458400,
+          "upper_oracle_us": 5856,
+          "warm_us": {
+            "anchor": 450062,
+            "early": 452016,
+            "g01": 457440,
+            "late": 452832,
+            "native": 458400,
+            "raw": 453216,
+            "skip_root": 447555
+          },
+          "worst_pair_us": 220
+        }
+      }
+    },
+    "hidden": {
+      "example_table": {
+        "kind": "synthetic",
+        "late": [
+          [
+            -60,
+            -36
+          ],
+          [
+            -60,
+            -36
+          ],
+          [
+            -60,
+            -36
+          ]
+        ],
+        "max_boundary_loss": 120,
+        "paired_same_inputs": true,
+        "raw": [
+          [
+            -60,
+            -36
+          ],
+          [
+            -60,
+            -36
+          ],
+          [
+            -60,
+            -36
+          ]
+        ],
+        "regime_id": "hidden",
+        "setup_upper": 240,
+        "solo_gap_upper": 0,
+        "units": "us"
+      },
+      "fixtures": {
+        "mostly_accepted": {
+          "accepted": 288,
+          "assumptions": "one homogeneous regime; disjoint additive gain envelopes; terminal debt once",
+          "baseline_only_screen": "no-go even for offline oracle",
+          "best_warm_mode": "native",
+          "extra_raw_replayed_rows": 24,
+          "kind": "synthetic",
+          "matrix_MiB_after": 31680,
+          "matrix_MiB_before": 34560,
+          "n": 192,
+          "need_average_saving_us_per_pair_for_1pct": 737.68,
+          "net_uniform_lower_us": 0,
+          "observed_B_lower_before_reserve_us": 0,
+          "paired": 24,
+          "policy_for_short": "force native for short; first 256 generated tokens native",
+          "route_if_active": "native",
+          "scheduled": 0,
+          "table": "hidden",
+          "time_us": 1770432,
+          "upper_oracle_us": 0,
+          "warm_us": {
+            "anchor": 1800594,
+            "early": 1771920,
+            "g01": 1772160,
+            "late": 1771584,
+            "native": 1770432,
+            "raw": 1771584,
+            "skip_root": 1797978
+          },
+          "worst_pair_us": -60
+        },
+        "no_eligible": {
+          "accepted": 288,
+          "assumptions": "one homogeneous regime; disjoint additive gain envelopes; terminal debt once",
+          "baseline_only_screen": "no-go even for offline oracle",
+          "best_warm_mode": "native",
+          "extra_raw_replayed_rows": 0,
+          "kind": "synthetic",
+          "matrix_MiB_after": 34560,
+          "matrix_MiB_before": 34560,
+          "n": 192,
+          "need_average_saving_us_per_pair_for_1pct": null,
+          "net_uniform_lower_us": 0,
+          "observed_B_lower_before_reserve_us": 0,
+          "paired": 0,
+          "policy_for_short": "force native for short; first 256 generated tokens native",
+          "route_if_active": "native",
+          "scheduled": 0,
+          "table": "hidden",
+          "time_us": 1770432,
+          "upper_oracle_us": 0,
+          "warm_us": {
+            "anchor": 1800594,
+            "early": 1771968,
+            "g01": 1772160,
+            "late": 1770432,
+            "native": 1770432,
+            "raw": 1770432,
+            "skip_root": 1800594
+          },
+          "worst_pair_us": -60
+        },
+        "rejection_rich": {
+          "accepted": 192,
+          "assumptions": "one homogeneous regime; disjoint additive gain envelopes; terminal debt once",
+          "baseline_only_screen": "no-go even for offline oracle",
+          "best_warm_mode": "native",
+          "extra_raw_replayed_rows": 96,
+          "kind": "synthetic",
+          "matrix_MiB_after": 23040,
+          "matrix_MiB_before": 34560,
+          "n": 192,
+          "need_average_saving_us_per_pair_for_1pct": 184.36,
+          "net_uniform_lower_us": 0,
+          "observed_B_lower_before_reserve_us": 0,
+          "paired": 96,
+          "policy_for_short": "force native for short; first 256 generated tokens native",
+          "route_if_active": "native",
+          "scheduled": 0,
+          "table": "hidden",
+          "time_us": 1769856,
+          "upper_oracle_us": 0,
+          "warm_us": {
+            "anchor": 1798866,
+            "early": 1771200,
+            "g01": 1772160,
+            "late": 1774464,
+            "native": 1769856,
+            "raw": 1774464,
+            "skip_root": 1788511
+          },
+          "worst_pair_us": -60
+        },
+        "same_counts": {
+          "accepted": 192,
+          "assumptions": "one homogeneous regime; disjoint additive gain envelopes; terminal debt once",
+          "baseline_only_screen": "no-go even for offline oracle",
+          "best_warm_mode": "native",
+          "extra_raw_replayed_rows": 48,
+          "kind": "synthetic",
+          "matrix_MiB_after": 28800,
+          "matrix_MiB_before": 34560,
+          "n": 192,
+          "need_average_saving_us_per_pair_for_1pct": 368.72,
+          "net_uniform_lower_us": 0,
+          "observed_B_lower_before_reserve_us": 0,
+          "paired": 48,
+          "policy_for_short": "force native for short; first 256 generated tokens native",
+          "route_if_active": "native",
+          "scheduled": 0,
+          "table": "hidden",
+          "time_us": 1769856,
+          "upper_oracle_us": 0,
+          "warm_us": {
+            "anchor": 1798866,
+            "early": 1771296,
+            "g01": 1772160,
+            "late": 1772160,
+            "native": 1769856,
+            "raw": 1772160,
+            "skip_root": 1793634
+          },
+          "worst_pair_us": -60
+        },
+        "short": {
+          "accepted": 48,
+          "assumptions": "one homogeneous regime; disjoint additive gain envelopes; terminal debt once",
+          "baseline_only_screen": "no-go even for offline oracle",
+          "best_warm_mode": "native",
+          "extra_raw_replayed_rows": 24,
+          "kind": "synthetic",
+          "matrix_MiB_after": 5760,
+          "matrix_MiB_before": 8640,
+          "n": 48,
+          "need_average_saving_us_per_pair_for_1pct": 184.36,
+          "net_uniform_lower_us": 0,
+          "observed_B_lower_before_reserve_us": 0,
+          "paired": 24,
+          "policy_for_short": "force native for short; first 256 generated tokens native",
+          "route_if_active": "native",
+          "scheduled": 0,
+          "table": "hidden",
+          "time_us": 442464,
+          "upper_oracle_us": 0,
+          "warm_us": {
+            "anchor": 449730,
+            "early": 442800,
+            "g01": 443040,
+            "late": 443616,
+            "native": 442464,
+            "raw": 443616,
+            "skip_root": 447223
+          },
+          "worst_pair_us": -60
+        }
+      }
+    },
+    "mixed": {
+      "example_table": {
+        "kind": "synthetic",
+        "late": [
+          [
+            65,
+            89
+          ],
+          [
+            20,
+            44
+          ],
+          [
+            65,
+            89
+          ]
+        ],
+        "max_boundary_loss": 120,
+        "paired_same_inputs": true,
+        "raw": [
+          [
+            58,
+            82
+          ],
+          [
+            13,
+            37
+          ],
+          [
+            58,
+            82
+          ]
+        ],
+        "regime_id": "mixed",
+        "setup_upper": 240,
+        "solo_gap_upper": 0,
+        "units": "us"
+      },
+      "fixtures": {
+        "mostly_accepted": {
+          "accepted": 288,
+          "assumptions": "one homogeneous regime; disjoint additive gain envelopes; terminal debt once",
+          "baseline_only_screen": "no-go even for offline oracle",
+          "best_warm_mode": "skip_root",
+          "extra_raw_replayed_rows": 24,
+          "kind": "synthetic",
+          "matrix_MiB_after": 31680,
+          "matrix_MiB_before": 34560,
+          "n": 192,
+          "need_average_saving_us_per_pair_for_1pct": 754.65,
+          "net_uniform_lower_us": 120,
+          "observed_B_lower_before_reserve_us": 1560,
+          "paired": 24,
+          "policy_for_short": "force native for short; first 256 generated tokens native",
+          "route_if_active": "late",
+          "scheduled": 24,
+          "table": "mixed",
+          "time_us": 1811160,
+          "upper_oracle_us": 2136,
+          "warm_us": {
+            "anchor": 1795486,
+            "early": 1809576,
+            "g01": 1808568,
+            "late": 1809312,
+            "native": 1811160,
+            "raw": 1809480,
+            "skip_root": 1793830
+          },
+          "worst_pair_us": 20
+        },
+        "no_eligible": {
+          "accepted": 288,
+          "assumptions": "one homogeneous regime; disjoint additive gain envelopes; terminal debt once",
+          "baseline_only_screen": "no-go even for offline oracle",
+          "best_warm_mode": "anchor",
+          "extra_raw_replayed_rows": 0,
+          "kind": "synthetic",
+          "matrix_MiB_after": 34560,
+          "matrix_MiB_before": 34560,
+          "n": 192,
+          "need_average_saving_us_per_pair_for_1pct": null,
+          "net_uniform_lower_us": 0,
+          "observed_B_lower_before_reserve_us": 0,
+          "paired": 0,
+          "policy_for_short": "force native for short; first 256 generated tokens native",
+          "route_if_active": "native",
+          "scheduled": 0,
+          "table": "mixed",
+          "time_us": 1810080,
+          "upper_oracle_us": 0,
+          "warm_us": {
+            "anchor": 1795486,
+            "early": 1811616,
+            "g01": 1807488,
+            "late": 1810080,
+            "native": 1810080,
+            "raw": 1810080,
+            "skip_root": 1795486
+          },
+          "worst_pair_us": 20
+        },
+        "rejection_rich": {
+          "accepted": 192,
+          "assumptions": "one homogeneous regime; disjoint additive gain envelopes; terminal debt once",
+          "baseline_only_screen": "no-go even for offline oracle",
+          "best_warm_mode": "skip_root",
+          "extra_raw_replayed_rows": 96,
+          "kind": "synthetic",
+          "matrix_MiB_after": 23040,
+          "matrix_MiB_before": 34560,
+          "n": 192,
+          "need_average_saving_us_per_pair_for_1pct": 188.25,
+          "net_uniform_lower_us": 1560,
+          "observed_B_lower_before_reserve_us": 6240,
+          "paired": 96,
+          "policy_for_short": "force native for short; first 256 generated tokens native",
+          "route_if_active": "late",
+          "scheduled": 96,
+          "table": "mixed",
+          "time_us": 1807200,
+          "upper_oracle_us": 8544,
+          "warm_us": {
+            "anchor": 1793278,
+            "early": 1796256,
+            "g01": 1806048,
+            "late": 1799808,
+            "native": 1807200,
+            "raw": 1800480,
+            "skip_root": 1786723
+          },
+          "worst_pair_us": 20
+        },
+        "same_counts": {
+          "accepted": 192,
+          "assumptions": "one homogeneous regime; disjoint additive gain envelopes; terminal debt once",
+          "baseline_only_screen": "no-go even for offline oracle",
+          "best_warm_mode": "skip_root",
+          "extra_raw_replayed_rows": 48,
+          "kind": "synthetic",
+          "matrix_MiB_after": 28800,
+          "matrix_MiB_before": 34560,
+          "n": 192,
+          "need_average_saving_us_per_pair_for_1pct": 376.5,
+          "net_uniform_lower_us": 600,
+          "observed_B_lower_before_reserve_us": 3120,
+          "paired": 48,
+          "policy_for_short": "force native for short; first 256 generated tokens native",
+          "route_if_active": "late",
+          "scheduled": 48,
+          "table": "mixed",
+          "time_us": 1807200,
+          "upper_oracle_us": 4272,
+          "warm_us": {
+            "anchor": 1793278,
+            "early": 1802496,
+            "g01": 1806048,
+            "late": 1803504,
+            "native": 1807200,
+            "raw": 1803840,
+            "skip_root": 1789966
+          },
+          "worst_pair_us": 20
+        },
+        "short": {
+          "accepted": 48,
+          "assumptions": "one homogeneous regime; disjoint additive gain envelopes; terminal debt once",
+          "baseline_only_screen": "no-go even for offline oracle",
+          "best_warm_mode": "skip_root",
+          "extra_raw_replayed_rows": 24,
+          "kind": "synthetic",
+          "matrix_MiB_after": 5760,
+          "matrix_MiB_before": 8640,
+          "n": 48,
+          "need_average_saving_us_per_pair_for_1pct": 188.25,
+          "net_uniform_lower_us": 120,
+          "observed_B_lower_before_reserve_us": 1560,
+          "paired": 24,
+          "policy_for_short": "force native for short; first 256 generated tokens native",
+          "route_if_active": "late",
+          "scheduled": 24,
+          "table": "mixed",
+          "time_us": 451800,
+          "upper_oracle_us": 2136,
+          "warm_us": {
+            "anchor": 448462,
+            "early": 449064,
+            "g01": 451512,
+            "late": 449952,
+            "native": 451800,
+            "raw": 450120,
+            "skip_root": 446875
+          },
+          "worst_pair_us": 20
+        }
+      }
+    },
+    "slow_verify": {
+      "example_table": {
+        "kind": "synthetic",
+        "late": [
+          [
+            -73,
+            -49
+          ],
+          [
+            -73,
+            -49
+          ],
+          [
+            -73,
+            -49
+          ]
+        ],
+        "max_boundary_loss": 120,
+        "paired_same_inputs": true,
+        "raw": [
+          [
+            -77,
+            -53
+          ],
+          [
+            -77,
+            -53
+          ],
+          [
+            -77,
+            -53
+          ]
+        ],
+        "regime_id": "slow_verify",
+        "setup_upper": 240,
+        "solo_gap_upper": 0,
+        "units": "us"
+      },
+      "fixtures": {
+        "mostly_accepted": {
+          "accepted": 288,
+          "assumptions": "one homogeneous regime; disjoint additive gain envelopes; terminal debt once",
+          "baseline_only_screen": "no-go even for offline oracle",
+          "best_warm_mode": "g01",
+          "extra_raw_replayed_rows": 24,
+          "kind": "synthetic",
+          "matrix_MiB_after": 31680,
+          "matrix_MiB_before": 34560,
+          "n": 192,
+          "need_average_saving_us_per_pair_for_1pct": 756.6,
+          "net_uniform_lower_us": 0,
+          "observed_B_lower_before_reserve_us": 0,
+          "paired": 24,
+          "policy_for_short": "force native for short; first 256 generated tokens native",
+          "route_if_active": "native",
+          "scheduled": 0,
+          "table": "slow_verify",
+          "time_us": 1815840,
+          "upper_oracle_us": 0,
+          "warm_us": {
+            "anchor": 1822613,
+            "early": 1814208,
+            "g01": 1812192,
+            "late": 1817304,
+            "native": 1815840,
+            "raw": 1817400,
+            "skip_root": 1820381
+          },
+          "worst_pair_us": -73
+        },
+        "no_eligible": {
+          "accepted": 288,
+          "assumptions": "one homogeneous regime; disjoint additive gain envelopes; terminal debt once",
+          "baseline_only_screen": "no-go even for offline oracle",
+          "best_warm_mode": "g01",
+          "extra_raw_replayed_rows": 0,
+          "kind": "synthetic",
+          "matrix_MiB_after": 34560,
+          "matrix_MiB_before": 34560,
+          "n": 192,
+          "need_average_saving_us_per_pair_for_1pct": null,
+          "net_uniform_lower_us": 0,
+          "observed_B_lower_before_reserve_us": 0,
+          "paired": 0,
+          "policy_for_short": "force native for short; first 256 generated tokens native",
+          "route_if_active": "native",
+          "scheduled": 0,
+          "table": "slow_verify",
+          "time_us": 1815840,
+          "upper_oracle_us": 0,
+          "warm_us": {
+            "anchor": 1822613,
+            "early": 1818144,
+            "g01": 1812192,
+            "late": 1815840,
+            "native": 1815840,
+            "raw": 1815840,
+            "skip_root": 1822613
+          },
+          "worst_pair_us": -73
+        },
+        "rejection_rich": {
+          "accepted": 192,
+          "assumptions": "one homogeneous regime; disjoint additive gain envelopes; terminal debt once",
+          "baseline_only_screen": "no-go even for offline oracle",
+          "best_warm_mode": "early",
+          "extra_raw_replayed_rows": 96,
+          "kind": "synthetic",
+          "matrix_MiB_after": 23040,
+          "matrix_MiB_before": 34560,
+          "n": 192,
+          "need_average_saving_us_per_pair_for_1pct": 188.9,
+          "net_uniform_lower_us": 0,
+          "observed_B_lower_before_reserve_us": 0,
+          "paired": 96,
+          "policy_for_short": "force native for short; first 256 generated tokens native",
+          "route_if_active": "native",
+          "scheduled": 0,
+          "table": "slow_verify",
+          "time_us": 1813440,
+          "upper_oracle_us": 0,
+          "warm_us": {
+            "anchor": 1816373,
+            "early": 1800000,
+            "g01": 1811904,
+            "late": 1819296,
+            "native": 1813440,
+            "raw": 1819680,
+            "skip_root": 1807538
+          },
+          "worst_pair_us": -73
+        },
+        "same_counts": {
+          "accepted": 192,
+          "assumptions": "one homogeneous regime; disjoint additive gain envelopes; terminal debt once",
+          "baseline_only_screen": "no-go even for offline oracle",
+          "best_warm_mode": "early",
+          "extra_raw_replayed_rows": 48,
+          "kind": "synthetic",
+          "matrix_MiB_after": 28800,
+          "matrix_MiB_before": 34560,
+          "n": 192,
+          "need_average_saving_us_per_pair_for_1pct": 377.8,
+          "net_uniform_lower_us": 0,
+          "observed_B_lower_before_reserve_us": 0,
+          "paired": 48,
+          "policy_for_short": "force native for short; first 256 generated tokens native",
+          "route_if_active": "native",
+          "scheduled": 0,
+          "table": "slow_verify",
+          "time_us": 1813440,
+          "upper_oracle_us": 0,
+          "warm_us": {
+            "anchor": 1816373,
+            "early": 1807872,
+            "g01": 1811904,
+            "late": 1816368,
+            "native": 1813440,
+            "raw": 1816560,
+            "skip_root": 1811909
+          },
+          "worst_pair_us": -73
+        },
+        "short": {
+          "accepted": 48,
+          "assumptions": "one homogeneous regime; disjoint additive gain envelopes; terminal debt once",
+          "baseline_only_screen": "no-go even for offline oracle",
+          "best_warm_mode": "early",
+          "extra_raw_replayed_rows": 24,
+          "kind": "synthetic",
+          "matrix_MiB_after": 5760,
+          "matrix_MiB_before": 8640,
+          "n": 48,
+          "need_average_saving_us_per_pair_for_1pct": 188.9,
+          "net_uniform_lower_us": 0,
+          "observed_B_lower_before_reserve_us": 0,
+          "paired": 24,
+          "policy_for_short": "force native for short; first 256 generated tokens native",
+          "route_if_active": "native",
+          "scheduled": 0,
+          "table": "slow_verify",
+          "time_us": 453360,
+          "upper_oracle_us": 0,
+          "warm_us": {
+            "anchor": 454277,
+            "early": 450000,
+            "g01": 452976,
+            "late": 454824,
+            "native": 453360,
+            "raw": 454920,
+            "skip_root": 452138
+          },
+          "worst_pair_us": -73
+        }
+      }
+    }
+  },
+  "windows_IQ3S_aggregate_only": {
+    "Code": {
+      "rows1": [
+        0,
+        23
+      ],
+      "rows2": [
+        11,
+        46
+      ],
+      "rows3": [
+        50,
+        50
+      ]
+    },
+    "JA": {
+      "rows1": [
+        8,
+        68
+      ],
+      "rows2": [
+        38,
+        68
+      ],
+      "rows3": [
+        68,
+        68
+      ]
+    }
+  }
+}

@@ -8,9 +8,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <type_traits>
+#include <unistd.h>
+#ifdef __linux__
+#include <dirent.h>
+#endif
 #include <vector>
 
 #include "../src/gguf.hpp"
+#include "../src/tensor_convert.hpp"
 
 namespace {
 
@@ -70,13 +76,46 @@ Spec raw(const std::string& name, uint32_t type, uint64_t cols, uint64_t rows, s
     return s;
 }
 
+// Compare to a single full FP32 decode, including conversion boundaries inside a row and a short last chunk.
+void check_conversion(const Spec& s, uint32_t target) {
+    fnx::Tensor t;
+    t.name = s.name;
+    t.type = s.type;
+    t.ne[0] = (int64_t) s.ne[0];
+    t.ne[1] = (int64_t) s.ne[1];
+    t.data = s.data.data();
+    t.nbytes = s.data.size();
+    t.shard = 1;
+    t.offset = 32;
+    const size_t n = (size_t) (t.ne[0] * t.ne[1]);
+    std::vector<float> full(n);
+    fnx::conv::dequantize(t.type, t.data, n, full.data());
+    std::vector<uint8_t> expected(target == fnx::T_F32 ? n * 4 : n / 32 * 34), out;
+    if (target == fnx::T_F32) std::memcpy(expected.data(), full.data(), expected.size());
+    else fnx::conv::quantize_q8_0(full.data(), n, expected.data());
+    fnx::conv::convert(t, target, out);
+    check(out == expected && t.type == target && t.data == out.data() && t.nbytes == out.size() &&
+          t.shard == -1 && t.offset == 0, s.name + ": same bytes and ownership as whole-tensor conversion");
+}
+
+#ifdef __linux__
+int fd_count() {
+    DIR* dir = opendir("/proc/self/fd");
+    if (!dir) return -1;
+    int n = 0;
+    while (readdir(dir)) ++n;
+    closedir(dir);
+    return n;
+}
+#endif
+
 void put32(std::vector<uint8_t>& o, uint32_t v) { o.insert(o.end(), (uint8_t*) &v, (uint8_t*) &v + 4); }
 void put64(std::vector<uint8_t>& o, uint64_t v) { o.insert(o.end(), (uint8_t*) &v, (uint8_t*) &v + 8); }
 
-bool write_gguf(const std::string& path, const std::vector<Spec>& ts) {
+bool write_gguf(const std::string& path, const std::vector<Spec>& ts, uint32_t version = 3) {
     std::vector<uint8_t> o;
     put32(o, 0x46554747u);
-    put32(o, 3);
+    put32(o, version);
     put64(o, ts.size());
     put64(o, 0);   // no metadata
     uint64_t off = 0;
@@ -104,8 +143,22 @@ bool write_gguf(const std::string& path, const std::vector<Spec>& ts) {
 }  // namespace
 
 int main() {
+    check(!std::is_copy_constructible<fnx::Gguf>::value && !std::is_copy_assignable<fnx::Gguf>::value,
+          "one owner per mapping");
+    for (auto type : {fnx::T_Q8_0, fnx::T_F32}) {
+        check_conversion(bf16_matrix("bf16", 768, 51), type);
+        check_conversion(q6k_matrix("q6_k", 768, 51), type);
+    }
+    bool rounding = true;
+    for (unsigned i = 0; i < 1024; ++i) {
+        const float half = std::ldexp(float(i) + 0.5f, -24);
+        const float up = std::nextafter(half, 1.0f);
+        rounding &= fnx::conv::f2h(std::nextafter(half, 0.0f)) == i && fnx::conv::f2h(half) == i + (i & 1) &&
+                    fnx::conv::f2h(up) == i + 1 && fnx::conv::f2h(-up) == (0x8000u | (i + 1));
+    }
+    check(rounding, "FP16 subnormal scales: nearest-even at and around all 1024 half-way points");
     const char* tmp = std::getenv("TMPDIR");
-    const std::string path = std::string(tmp ? tmp : "/tmp") + "/convert_parallel_test_" + std::to_string((long long) std::rand()) + ".gguf";
+    const std::string path = std::string(tmp ? tmp : "/tmp") + "/convert_parallel_test_" + std::to_string((long long) getpid()) + ".gguf";
     std::vector<Spec> ts;
     ts.push_back(raw("blk.0.ffn_gate_exps.weight", fnx::T_IQ3_S, 256, 8, 256, 110));   // the routed experts: IQ3_S, left as they are
     for (int l = 0; l < 24; ++l) {
@@ -148,20 +201,93 @@ int main() {
     check(parallel.t("blk.3.ffn_down_exps.weight").type == fnx::T_Q4_0, "the routed Q2_0 tensor is Q4_0 blocks");
     check(parallel.t("blk.4.attn_v.weight").shard == 0, "a tensor already in the wanted type stays in the file");
 
+    {
+        const std::string converted = "token_embd.weight", file = "blk.4.attn_v.weight";
+        fnx::Stager stage(parallel, {{{converted}, false}, {{file, converted}, true}, {{file}, false}}, 2, 1);
+        const auto same = [&](int group, const std::string& name) {
+            const auto& ref = parallel.t(name);
+            const auto& got = stage.t(group, name);
+            check(got.nbytes == ref.nbytes && std::memcmp(got.data, ref.data, ref.nbytes) == 0,
+                  "staged bytes: group " + std::to_string(group) + ", " + name);
+        };
+        for (int i = 0; i < 3; ++i) {
+            if (i != 2) same(i, converted);
+            stage.done(i);
+            if (i != 0) same(i, file);
+            if (i == 0) check(stage.disk_bytes() == 0 && stage.cache_bytes() == 0, "in-memory group: no reads");
+            stage.done(i);
+            bool threw = false;
+            try { stage.t(i, i == 0 ? converted : file); } catch (const std::runtime_error&) { threw = true; }
+            check(threw, "released stage is no longer readable");
+        }
+        check(stage.cache_bytes() + stage.disk_bytes() > 0, "file-backed groups were read");
+    }
+    {
+#ifdef __linux__
+        const int mapped = fd_count();
+#endif
+        const std::string name = "token_embd.weight";
+        fnx::Stager stage(parallel, {{{name}, false}}, 1);
+        check(stage.t(0, name).data == parallel.t(name).data, "converted bytes are not copied for the stager");
+#ifdef __linux__
+        if (mapped >= 0) check(fd_count() == mapped, "pure in-memory staging opens no input files");
+#endif
+        stage.abort("");
+        bool threw = false;
+        try { stage.t(0, name); } catch (const std::runtime_error&) { threw = true; }
+        check(threw, "abort without a reason still stops staging");
+    }
     // a tensor that cannot be converted ends the load with the error, on one thread and on eight
     ts.push_back(bf16_matrix("blk.9.attn_output.weight", 30, 4));   // 30 columns: not a whole number of Q8_0 blocks
-    check(write_gguf(path, ts), "the second test file is written");
+    const std::string bad = path + ".bad";
+    check(write_gguf(bad, ts), "the second test file is written");
+#ifdef __linux__
+    const int before = fd_count();
+#endif
     for (const char* n : {"1", "8"}) {
         setenv("STRATA_CONVERT_THREADS", n, 1);
         bool threw = false;
         try {
-            fnx::Gguf g(path);
+            fnx::Gguf g(bad);
         } catch (const std::exception& e) {
             threw = std::string(e.what()).find("blk.9.attn_output.weight") != std::string::npos;
         }
         check(threw, std::string("a bad tensor ends the load with its name, STRATA_CONVERT_THREADS=") + n);
     }
+#ifdef __linux__
+    if (before >= 0) check(fd_count() == before, "failed serial and parallel conversion leave no open shard files");
+#endif
+    auto reject = [&](const std::vector<Spec>& tensors, uint32_t version, const std::string& reason) {
+        check(write_gguf(bad, tensors, version), "write " + reason);
+        bool threw = false;
+        try { fnx::Gguf g(bad); } catch (const std::runtime_error&) { threw = true; }
+        check(threw, reason);
+    };
+    reject({ts.back()}, 1, "unsupported GGUF version");
+    reject({ts.front(), ts.front()}, 3, "duplicate tensor names");
+    reject({raw("short_row", fnx::T_Q8_0, 16, 2, 32, 34)}, 3, "two partial rows cannot form one quantization block");
+    // One group spans two shards, a skipped >1 MiB gap and two adjacent file tensors. The stage
+    // offsets must still match each source byte even with out-of-order requests and several readers.
+    const std::string part1 = path + "-00001-of-00002.gguf", part2 = path + "-00002-of-00002.gguf";
+    auto block = [](const char* name) { return raw(name, fnx::T_Q8_0, 32, 5, 32, 34); };
+    check(write_gguf(part1, {block("a"), raw("gap", fnx::T_BF16, 1024, 544, 1, 2), block("b")}) &&
+          write_gguf(part2, {block("c"), block("d")}), "two shards written");
+    {
+        fnx::Gguf shards(part2);
+        fnx::Stager stage(shards, {{{"d", "b", "a", "c"}, true}}, 1);
+        for (const char* name : {"a", "b", "c", "d"}) {
+            const auto& expected = shards.t(name);
+            const auto& got = stage.t(0, name);
+            check(expected.nbytes == got.nbytes && expected.shard == got.shard &&
+                  std::memcmp(got.data, expected.data, expected.nbytes) == 0, std::string("staged shard bytes: ") + name);
+        }
+        check(stage.cache_bytes() + stage.disk_bytes() < (1u << 20), "unrequested gap was not staged");
+        stage.done(0);
+    }
+    std::remove(part1.c_str());
+    std::remove(part2.c_str());
     std::remove(path.c_str());
+    std::remove(bad.c_str());
     std::printf("convert_parallel_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

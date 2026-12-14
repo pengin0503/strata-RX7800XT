@@ -8,7 +8,9 @@
 // ggml's CPU library; tests/split/ check them against gguf-py on real tensors.
 #pragma once
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
@@ -37,10 +39,12 @@ inline uint16_t f2h(float x) {   // round to nearest even, as ggml's GGML_FP32_T
     if (ne >= 31) return (uint16_t) (s | 0x7C00);
     if (ne <= 0) {
         if (ne < -10) return (uint16_t) s;
-        const uint32_t mm = (m | 0x800000) >> (1 - ne);
-        uint32_t r = mm >> 13;
-        const uint32_t rem = mm & 0x1FFF;
-        if (rem > 0x1000 || (rem == 0x1000 && (r & 1))) ++r;
+        // Keep the low bits until rounding: shifting in two steps can turn just above a tie into a tie.
+        const unsigned shift = 14 - ne;
+        const uint32_t mm = m | 0x800000, half = 1u << (shift - 1);
+        uint32_t r = mm >> shift;
+        const uint32_t rem = mm & ((1u << shift) - 1);
+        if (rem > half || (rem == half && (r & 1))) ++r;
         return (uint16_t) (s | r);
     }
     uint32_t r = ((uint32_t) ne << 10) | (m >> 13);
@@ -261,18 +265,25 @@ inline void convert(Tensor& t, uint32_t target, std::vector<uint8_t>& out) {
     size_t n = 1;
     for (int d = 0; d < 4; ++d) n *= (size_t) t.ne[d];
     const TypeInfo from = type_info(t.type);
-    if (n % (size_t) from.block) throw std::runtime_error(t.name + ": not a whole number of blocks");
+    if (t.ne[0] % from.block) throw std::runtime_error(t.name + ": rows are not a whole number of blocks");
     if (target == T_Q8_0 && t.ne[0] % 32) throw std::runtime_error(t.name + ": rows are not a whole number of Q8_0 blocks");
-    std::vector<float> f(n);
-    dequantize(t.type, t.data, n, f.data());
-    if (target == T_F32) {
-        out.resize(n * 4);
-        std::memcpy(out.data(), f.data(), n * 4);
-    } else if (target == T_Q8_0) {
-        out.resize(n / 32 * 34);
-        quantize_q8_0(f.data(), n, out.data());
-    } else {
+    if (target != T_F32 && target != T_Q8_0)
         throw std::runtime_error("tensor_convert: target type " + std::to_string(target));
+    const TypeInfo to = type_info(target);
+    if (n / to.block > std::numeric_limits<size_t>::max() / to.bytes)
+        throw std::runtime_error(t.name + ": converted tensor is too large");
+    out.resize(n / to.block * to.bytes);
+
+    // All supported input blocks divide 256, and the Q8_0 scale is local to each group of 32.
+    // Keep at most 64 KiB of FP32 scratch per worker, not a second full copy of the embedding table.
+    constexpr size_t chunk = 16 * 1024;
+    std::vector<float> f(std::min(n, chunk));
+    for (size_t off = 0; off < n; off += chunk) {
+        const size_t count = std::min(chunk, n - off);
+        dequantize(t.type, t.data + off / from.block * from.bytes, count, f.data());
+        uint8_t* dst = out.data() + off / to.block * to.bytes;
+        if (target == T_F32) std::memcpy(dst, f.data(), count * sizeof(float));
+        else quantize_q8_0(f.data(), count, dst);
     }
     t.type = target;
     t.data = out.data();

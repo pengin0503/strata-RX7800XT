@@ -71,6 +71,7 @@ void StrataFileReader::close() {
         fp_ = nullptr;
     }
     file_size_ = 0;
+    hdr_ = {};
     manifest_json_.clear();
     experts_.clear();
     vram_load_order_.clear();
@@ -142,13 +143,13 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
         return false;
     }
 
-    // Decompress ZSTD Section 0 manifest
-    std::vector<uint8_t> s0;
-    if (!read_section(0, s0, err)) {
-        close();
-        return false;
-    }
-    if (!s0.empty()) {
+    // Release compressed Section 0 before sizing the expert directory.
+    if (hdr_.sections[0].byte_length) {
+        std::vector<uint8_t> s0;
+        if (!read_section(0, s0, err)) {
+            close();
+            return false;
+        }
         // 16 KiB-layout Section 0 may have a trailing skippable alignment frame; decode only the first frame.
         size_t first_frame = ZSTD_findFrameCompressedSize(s0.data(), s0.size());
         if (ZSTD_isError(first_frame) || first_frame == 0 || first_frame > s0.size()) first_frame = s0.size();
@@ -190,39 +191,35 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
         }
     }
 
-    // Load Section 3 expert directory (and optional v1.1 vram_load_order priority table when section[3].flags & 1)
-    if (hdr_.sections[3].byte_length > 0) {
-        std::vector<uint8_t> s3;
-        if (!read_section(3, s3, err)) {
+    // Section 3 stores the directory, optional v1.1 priority table and alignment padding.
+    // Read the two arrays into their final storage, never a second full section-sized staging vector.
+    const auto& sec = hdr_.sections[3];
+    if (sec.byte_length) {
+        if (sec.file_offset > file_size_ || sec.byte_length > file_size_ - sec.file_offset ||
+            sec.byte_length > (std::numeric_limits<size_t>::max)())
+            return fail("Section 3 extends past the file or addressable memory");
+        const bool has_vram_order = (sec.flags & 1u) != 0;
+        const uint64_t manifest_n = hdr_.layout == StrataLayout::Page16K ? strata_manifest_expert_count(manifest_json_) : 0;
+        size_t n = 0;
+        if (!strata_section3_entry_count(hdr_, sec.byte_length, has_vram_order, manifest_n, n, err)) {
             close();
             return false;
         }
-        const bool has_vram_order = ((hdr_.sections[3].flags & 1u) != 0);
-        const uint64_t manifest_n = (hdr_.layout == StrataLayout::Page16K) ? strata_manifest_expert_count(manifest_json_) : 0;
-        size_t n = 0;
-        if (!strata_section3_entry_count(hdr_, s3.size(), has_vram_order, manifest_n, n, err)) {
+        const size_t dir_bytes = n * sizeof(StrataExpertEntry);
+        experts_.resize(n);
+        if (!read_at(sec.file_offset, experts_.data(), dir_bytes, err)) {
             close();
             return false;
         }
         if (has_vram_order) {
-            constexpr size_t kEntryPlusOrder = sizeof(StrataExpertEntry) + sizeof(uint16_t);
-            if (n > s3.size() / kEntryPlusOrder) {
-                return fail("Section 3 vram_load_order entry count exceeds section size");
-            }
-            experts_.resize(n);
             vram_load_order_.resize(n);
-            if (n > 0) {
-                const size_t dir_bytes = n * sizeof(StrataExpertEntry);
-                std::memcpy(experts_.data(), s3.data(), dir_bytes);
-                std::memcpy(vram_load_order_.data(), s3.data() + dir_bytes, n * sizeof(uint16_t));
+            if (!read_at(sec.file_offset + dir_bytes, vram_load_order_.data(), n * sizeof(uint16_t), err)) {
+                close();
+                return false;
             }
-        } else {
-            if (hdr_.layout == StrataLayout::Page16K && manifest_n == 0) {
-                static const uint8_t kZero[sizeof(StrataExpertEntry)] = {};
-                while (n > 0 && std::memcmp(s3.data() + (n - 1) * sizeof(StrataExpertEntry), kZero, sizeof(kZero)) == 0) --n;
-            }
-            experts_.resize(n);
-            if (n > 0) std::memcpy(experts_.data(), s3.data(), n * sizeof(StrataExpertEntry));
+        } else if (hdr_.layout == StrataLayout::Page16K && !manifest_n) {
+            const StrataExpertEntry zero{};
+            while (!experts_.empty() && std::memcmp(&experts_.back(), &zero, sizeof(zero)) == 0) experts_.pop_back();
         }
     }
 
@@ -232,6 +229,10 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
 bool StrataFileReader::read_at(uint64_t abs_offset, void* dst, size_t bytes, std::string& err) const {
     if (!fp_) {
         err = "File not open";
+        return false;
+    }
+    if (abs_offset > file_size_ || bytes > file_size_ - abs_offset) {
+        err = "Short read at offset " + std::to_string(abs_offset);
         return false;
     }
     if (bytes == 0) return true;
@@ -264,6 +265,10 @@ bool StrataFileReader::read_at(uint64_t abs_offset, void* dst, size_t bytes, std
 }
 
 bool StrataFileReader::read_section(uint32_t section_id, std::vector<uint8_t>& out, std::string& err) const {
+    if (!fp_) {
+        err = "File not open";
+        return false;
+    }
     if (section_id >= STRATA_NUM_SECTIONS) {
         err = "Invalid section_id";
         return false;

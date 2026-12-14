@@ -65,16 +65,19 @@ inline Probe probe_table(const uint8_t* frame, size_t table_off, uint64_t page, 
             fail(p.ranges, "Section " + std::to_string(i) + " ends past the end of the file (truncated file?)");
     }
     if (p.ranges) {
-        const StrataSectionEntry* v[STRATA_NUM_SECTIONS];
-        size_t n = 0;
-        for (int i = 0; i < STRATA_NUM_SECTIONS; ++i)
-            if (p.sec[i].byte_length != 0) v[n++] = &p.sec[i];
-        std::sort(v, v + n, [](const StrataSectionEntry* a, const StrataSectionEntry* b) { return a->file_offset < b->file_offset; });
-        for (size_t k = 1; k < n; ++k)
-            if (v[k]->file_offset < v[k - 1]->file_offset + v[k - 1]->byte_length) {
-                fail(p.ranges, "Sections " + std::to_string(v[k - 1]->section_id) + " and " + std::to_string(v[k]->section_id) + " overlap");
-                break;
+        // At most 15 pairs. No sort or temporary pointer array needed, and the first failure names
+        // the two section ids directly even when the file stores them out of order.
+        for (int i = 0; i < STRATA_NUM_SECTIONS && p.ranges; ++i) {
+            const auto& a = p.sec[i];
+            if (!a.byte_length) continue;
+            for (int j = 0; j < i; ++j) {
+                const auto& b = p.sec[j];
+                if (b.byte_length && a.file_offset < b.file_offset + b.byte_length && b.file_offset < a.file_offset + a.byte_length) {
+                    fail(p.ranges, "Sections " + std::to_string(b.section_id) + " and " + std::to_string(a.section_id) + " overlap");
+                    break;
+                }
             }
+        }
     }
     return p;
 }
@@ -185,19 +188,23 @@ inline bool strata_manifest_top_value(const std::string& json, const char* key, 
     size_t i = 0;
     const size_t n = json.size();
     int depth = 0;
-    auto skip_string = [&](size_t& p, std::string* out) {  // p at the opening quote; ends after the closing one
+    const size_t key_length = std::strlen(key);
+    auto skip_string = [&](size_t& p, std::string* out, size_t limit) {  // p at the opening quote; ends after the closing one
         ++p;
         while (p < n && json[p] != '"') {
             if (json[p] == '\\' && p + 1 < n) {
-                if (out) out->push_back(json[p + 1]);
+                if (out && out->size() < limit) out->push_back(json[p + 1]);
                 p += 2;
             } else {
-                if (out) out->push_back(json[p]);
+                if (out && out->size() < limit) out->push_back(json[p]);
                 ++p;
             }
         }
-        if (p < n) ++p;
+        if (p == n) return false;
+        ++p;
+        return true;
     };
+    std::string s;
     while (i < n) {
         const char c = json[i];
         if (c == '{' || c == '[') {
@@ -207,8 +214,10 @@ inline bool strata_manifest_top_value(const std::string& json, const char* key, 
             --depth;
             ++i;
         } else if (c == '"') {
-            std::string s;
-            skip_string(i, depth == 1 ? &s : nullptr);
+            // A top-level value (e.g. a long chat template) is not a key. Keep at most enough
+            // characters to rule it out, and reuse the candidate buffer across the scan.
+            s.clear();
+            if (!skip_string(i, depth == 1 ? &s : nullptr, key_length + 1)) return false;
             if (depth != 1 || s != key) continue;
             size_t j = i;
             while (j < n && (json[j] == ' ' || json[j] == '\t' || json[j] == '\r' || json[j] == '\n')) ++j;
@@ -219,13 +228,15 @@ inline bool strata_manifest_top_value(const std::string& json, const char* key, 
             text.clear();
             if (want_string) {
                 if (json[j] != '"') return false;
-                skip_string(j, &text);
-                return true;
+                return skip_string(j, &text, n);
             }
             size_t e = j;
             while (e < n && json[e] >= '0' && json[e] <= '9') ++e;
             if (e == j) return false;
-            if (e - j > 19) text.assign(19, '9');  // more digits than a u64 holds: some huge value, not an absent key
+            size_t next = e;
+            while (next < n && (json[next] == ' ' || json[next] == '\t' || json[next] == '\r' || json[next] == '\n')) ++next;
+            if (next == n || (json[next] != ',' && json[next] != '}')) return false;
+            if (e - j > 20) text.assign(20, '9'); // guaranteed uint64 overflow, not an absent key
             else text.assign(json, j, e - j);
             return true;
         } else {

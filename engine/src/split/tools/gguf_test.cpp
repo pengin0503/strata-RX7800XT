@@ -113,7 +113,7 @@ int main(int argc, char** argv) {
         const std::string path = write(dir, "keys", make(2, {8, 3}, 8 * 3 * 4, 0, kv));
         try {
             fnx::Gguf g(path);
-            const bool ok = g.has_key("a.rope.scaling.type") && g.s("a.rope.scaling.type") == "yarn" && g.num("a.rope.scaling.factor") == 4.0 &&
+            const bool ok = g.has_key("a.rope.scaling.type") && g.has("a.rope.scaling.type") && g.s("a.rope.scaling.type") == "yarn" && g.num("a.rope.scaling.factor") == 4.0 &&
                             g.num("a.rope.scaling.original_context_length") == 32768.0 && g.i("a.rope.scaling.original_context_length") == 32768 &&
                             !g.has_key("a.rope.scaling.alpha");
             std::printf("%s keys: string, float and integer metadata read back\n", ok ? "ok  " : "FAIL");

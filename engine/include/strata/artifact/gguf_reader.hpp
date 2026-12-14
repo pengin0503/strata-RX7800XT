@@ -21,6 +21,9 @@
 // Build: scripts/build_artifact.bat        Run: gguf_reader.exe <file.gguf> [--check]
 
 #include <atomic>
+#include <array>
+#include <ctime>
+#include <string_view>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -63,7 +66,8 @@ inline const char* ggml_type_name(uint32_t t) {
     case 10: return "Q2_K";     case 11: return "Q3_K";     case 12: return "Q4_K";     case 13: return "Q5_K";
     case 14: return "Q6_K";     case 15: return "Q8_K";     case 16: return "IQ2_XXS";  case 17: return "IQ2_XS";
     case 18: return "IQ3_XXS";  case 19: return "IQ1_S";    case 20: return "IQ4_NL";   case 21: return "IQ3_S";
-    case 22: return "IQ2_S";    case 23: return "IQ4_XS";   case 24: return "I8";       case 30: return "BF16";
+    case 22: return "IQ2_S";    case 23: return "IQ4_XS";   case 24: return "I8";       case 29: return "IQ1_M";
+    case 30: return "BF16";
     case 34: return "TQ1_0";    case 35: return "TQ2_0";    case 39: return "MXFP4";    case 40: return "NVFP4";
     case 41: return "Q1_0";     case 42: return "Q2_0";
     // Agention's llama.cpp fork: the APR trellis expert types (docs/GYRO.md)
@@ -123,13 +127,15 @@ public:
         pos_ += sizeof(T);
         return v;
     }
-    std::string str() {
+    std::string_view view() {
         const uint64_t n = read<uint64_t>();
         if (n > (uint64_t)(size_ - pos_)) throw std::runtime_error("GGUF: unexpected end of file in header");
-        std::string s(reinterpret_cast<const char*>(base_ + pos_), (size_t)n);
+        std::string_view s(reinterpret_cast<const char*>(base_ + pos_), (size_t)n);
         pos_ += (size_t)n;
         return s;
     }
+    std::string str() { return std::string(view()); }
+    void skip(size_t n) { need(n); pos_ += n; }
     size_t pos() const { return pos_; }
 
 private:
@@ -149,7 +155,12 @@ struct MetaValue {
     uint64_t count = 0;
     std::vector<MetaValue> items;
     bool is_num() const { return type != MetaType::STRING && type != MetaType::ARRAY; }
-    double num() const { return (type == MetaType::F32 || type == MetaType::F64) ? f : (double)u; }
+    double num() const {
+        if (type == MetaType::F32 || type == MetaType::F64) return f;
+        if (type == MetaType::I8 || type == MetaType::I16 || type == MetaType::I32 || type == MetaType::I64)
+            return (double)(int64_t)u;
+        return (double)u;
+    }
 };
 
 inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
@@ -200,11 +211,25 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
         v.elem = (MetaType)c.read<uint32_t>();
         v.count = c.read<uint64_t>();
         if (v.count > (1u << 24)) throw std::runtime_error("GGUF: implausible array length");
-        const uint64_t keep = (v.elem != MetaType::STRING && v.elem != MetaType::ARRAY && v.count <= 1024) ? v.count : 64;
-        v.items.reserve((size_t)std::min<uint64_t>(v.count, keep));
-        for (uint64_t i = 0; i < v.count; ++i) {
-            MetaValue e = read_value(c, v.elem, depth + 1);
-            if (i < keep) v.items.push_back(std::move(e)); // keep full per-layer numeric arrays; sample huge arrays
+        // Keep full per-layer numeric arrays. Validate but don't allocate or decode the discarded
+        // tail of a vocabulary, merge table, token-type array, etc.
+        const uint64_t keep = (v.elem != MetaType::STRING && v.elem != MetaType::ARRAY && v.count <= 1024)
+                                  ? v.count : std::min<uint64_t>(v.count, 64);
+        v.items.reserve((size_t)keep);
+        for (uint64_t i = 0; i < keep; ++i) v.items.push_back(read_value(c, v.elem, depth + 1));
+        const size_t tail = (size_t)(v.count - keep);
+        if (!tail) break;
+        switch (v.elem) {
+        case MetaType::U8: case MetaType::I8: case MetaType::BOOL: c.skip(tail); break;
+        case MetaType::U16: case MetaType::I16: c.skip(2 * tail); break;
+        case MetaType::U32: case MetaType::I32: case MetaType::F32: c.skip(4 * tail); break;
+        case MetaType::U64: case MetaType::I64: case MetaType::F64: c.skip(8 * tail); break;
+        case MetaType::STRING:
+            for (size_t i = 0; i < tail; ++i) c.view();
+            break;
+        case MetaType::ARRAY:
+            for (size_t i = 0; i < tail; ++i) read_value(c, v.elem, depth + 1);
+            break;
         }
         break;
     }
@@ -232,17 +257,17 @@ public:
     GgufFile(const GgufFile&) = delete;
     GgufFile& operator=(const GgufFile&) = delete;
 
-    const std::vector<TensorInfo>& tensors() const { return tensors_; }
-    const std::map<std::string, MetaValue>& metadata() const { return meta_; }
-    uint32_t version() const { return version_; }
-    uint64_t data_start() const { return data_start_; }
+    const std::vector<TensorInfo>& tensors() const { return header_->tensors; }
+    const std::map<std::string, MetaValue>& metadata() const { return header_->meta; }
+    uint32_t version() const { return header_->version; }
+    uint64_t data_start() const { return header_->data_start; }
     uint64_t file_size() const { return size_; }
-    uint64_t alignment() const { return alignment_; }
+    uint64_t alignment() const { return header_->alignment; }
     const std::string& path() const { return path_; }
 
     const TensorInfo* find(const std::string& name) const {
-        const auto it = tensor_index_.find(name);
-        return it == tensor_index_.end() ? nullptr : &tensors_[it->second];
+        const auto it = header_->tensor_index.find(name);
+        return it == header_->tensor_index.end() ? nullptr : &header_->tensors[it->second];
     }
     /// Companion `<stem>.input_scale` lookup for calibrated NVFP4 tensors (strata/quant/nvfp4_recipe.hpp).
     const TensorInfo* find_input_scale_for(const std::string& weight_name) const {
@@ -250,17 +275,26 @@ public:
     }
     uint64_t count_type(const char* tn) const {
         uint64_t n = 0;
-        for (const auto& t : tensors_)
+        for (const auto& t : header_->tensors)
             if (std::strcmp(t.type_name(), tn) == 0) ++n;
         return n;
     }
     const MetaValue* get(const std::string& key) const {
-        auto it = meta_.find(key);
-        return it == meta_.end() ? nullptr : &it->second;
+        auto it = header_->meta.find(key);
+        return it == header_->meta.end() ? nullptr : &it->second;
     }
-    const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
+    const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + header_->data_start + t.offset; }
 
 private:
+    // Only owned header values are shared. Payloads always come from the current mapping; no
+    // cached string, tensor, or index entry refers into a previously mapped file.
+    struct Header {
+        uint64_t data_start = 0, alignment = 32;
+        uint32_t version = 0;
+        std::vector<TensorInfo> tensors;
+        std::unordered_map<std::string, size_t> tensor_index;
+        std::map<std::string, MetaValue> meta;
+    };
     void open() {
 #ifdef _WIN32
         const int wlen = MultiByteToWideChar(CP_UTF8, 0, path_.c_str(), -1, nullptr, 0);
@@ -301,48 +335,53 @@ private:
         base_ = (const uint8_t*)p;
 #endif
         const char* cache_env = std::getenv("STRATA_GGUF_HEADER_CACHE");
-        const bool cache_on = (cache_env == nullptr || cache_env[0] != '0');
+        bool cache_on = cache_env == nullptr || cache_env[0] != '0';
+        // A path + size + a 4 KiB prefix is not a model identity: changing a late entry (e.g.
+        // after the tokenizer) could reuse a stale tensor directory. Stamp the *open file*, not
+        // a later path lookup. Don't cache active writes in the filesystem's timestamp tick.
+        using Stamp = std::array<uint64_t, 7>;
+        Stamp stamp{};
+#ifdef _WIN32
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (cache_on && GetFileInformationByHandle(h, &info)) {
+            FILETIME now{};
+            GetSystemTimeAsFileTime(&now);
+            const auto ticks = [](FILETIME t) { return ((uint64_t)t.dwHighDateTime << 32) | t.dwLowDateTime; };
+            const uint64_t written = ticks(info.ftLastWriteTime);
+            cache_on = ticks(now) > written && ticks(now) - written > 20000000;
+            stamp = {size_, info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow, written};
+        } else cache_on = false;
+#else
+        cache_on = cache_on && std::difftime(std::time(nullptr), st.st_ctime) > 2;
+        stamp = {size_, (uint64_t)st.st_dev, (uint64_t)st.st_ino, (uint64_t)st.st_mtime, (uint64_t)st.st_ctime};
+#if defined(__linux__)
+        stamp[5] = (uint64_t)st.st_mtim.tv_nsec;
+        stamp[6] = (uint64_t)st.st_ctim.tv_nsec;
+#endif
+#endif
+        struct Entry {
+            Stamp stamp;
+            std::shared_ptr<const Header> header;
+        };
+        static std::mutex cache_mu;
+        static std::unordered_map<std::string, Entry> cache;
         if (cache_on) {
-            struct CachedHeader {
-                uint64_t size = 0;
-                uint64_t prefix_hash = 0;
-                uint32_t version = 0;
-                uint64_t data_start = 0;
-                uint64_t alignment = 32;
-                std::vector<TensorInfo> tensors;
-                std::map<std::string, MetaValue> meta;
-            };
-            const uint64_t prefix_len = size_ < 4096 ? size_ : 4096;
-            uint64_t prefix_hash = 14695981039346656037ULL;
-            for (uint64_t i = 0; i < prefix_len; ++i) {
-                prefix_hash ^= (uint64_t)base_[i];
-                prefix_hash *= 1099511628211ULL;
+            std::lock_guard<std::mutex> lk(cache_mu);
+            const auto it = cache.find(path_);
+            if (it != cache.end() && it->second.stamp == stamp) {
+                header_ = it->second.header;
+                return;
             }
-            static std::mutex cache_mu;
-            static std::unordered_map<std::string, CachedHeader> header_cache;
-            {
-                std::lock_guard<std::mutex> lk(cache_mu);
-                auto it = header_cache.find(path_);
-                if (it != header_cache.end() && it->second.size == size_ && it->second.prefix_hash == prefix_hash) {
-                    version_ = it->second.version;
-                    data_start_ = it->second.data_start;
-                    alignment_ = it->second.alignment;
-                    tensors_ = it->second.tensors;
-                    meta_ = it->second.meta;
-                    rebuild_tensor_index();
-                    return;
-                }
-            }
-            parse();
+        }
+        auto hnew = std::make_shared<Header>();
+        parse(*hnew);
+        header_ = std::move(hnew);
+        if (cache_on) {
             constexpr size_t kMaxHeaderCacheEntries = 64;
             std::lock_guard<std::mutex> lk(cache_mu);
-            if (header_cache.size() >= kMaxHeaderCacheEntries && header_cache.find(path_) == header_cache.end()) {
-                header_cache.clear();
-            }
-            header_cache[path_] = CachedHeader{size_, prefix_hash, version_, data_start_, alignment_, tensors_, meta_};
-            return;
+            if (cache.size() >= kMaxHeaderCacheEntries && !cache.count(path_)) cache.erase(cache.begin());
+            cache.insert_or_assign(path_, Entry{stamp, header_});
         }
-        parse();
     }
     void close() {
 #ifdef _WIN32
@@ -354,19 +393,13 @@ private:
         if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
 #endif
     }
-    void rebuild_tensor_index() {
-        tensor_index_.clear();
-        tensor_index_.reserve(tensors_.size());
-        for (size_t i = 0; i < tensors_.size(); ++i) tensor_index_.emplace(tensors_[i].name, i);
-    }
-
-    void parse() {
+    void parse(Header& h) const {
         Cursor c(base_, size_);
         const uint32_t magic = c.read<uint32_t>();
         if (magic != 0x46554747u) throw std::runtime_error("not a GGUF file (bad magic)");
-        version_ = c.read<uint32_t>();
-        if (version_ != 3)
-            throw std::runtime_error("GGUF v" + std::to_string(version_) + ", this reader handles v3");
+        h.version = c.read<uint32_t>();
+        if (h.version != 3)
+            throw std::runtime_error("GGUF v" + std::to_string(h.version) + ", this reader handles v3");
         const uint64_t n_tensors = c.read<uint64_t>();
         const uint64_t n_kv = c.read<uint64_t>();
         if (n_tensors > (1u << 24) || n_kv > (1u << 24))
@@ -375,17 +408,16 @@ private:
         for (uint64_t i = 0; i < n_kv; ++i) {
             std::string key = c.str();
             MetaType t = (MetaType)c.read<uint32_t>();
-            meta_.emplace(std::move(key), read_value(c, t));
+            h.meta.emplace(std::move(key), read_value(c, t));
         }
-        tensors_.reserve((size_t)n_tensors);
-        tensor_index_.clear();
-        tensor_index_.reserve((size_t)n_tensors);
+        h.tensors.reserve((size_t)n_tensors);
+        h.tensor_index.reserve((size_t)n_tensors);
         // GGUF has no index to arbitrate between two tensors of one name: find() is first-match, so a
         // duplicate would silently win by position.  Refuse the file at open instead, naming both.
         for (uint64_t i = 0; i < n_tensors; ++i) {
             TensorInfo t;
             t.name = c.str();
-            if (!tensor_index_.emplace(t.name, tensors_.size()).second)
+            if (!h.tensor_index.emplace(t.name, h.tensors.size()).second)
                 throw std::runtime_error("GGUF: duplicate tensor name '" + t.name + "' in " + path_);
             const uint32_t nd = c.read<uint32_t>();
             if (nd == 0 || nd > 4) throw std::runtime_error("GGUF: bad n_dims for " + t.name);
@@ -393,43 +425,41 @@ private:
             for (uint32_t d = 0; d < nd; ++d) t.shape[d] = c.read<uint64_t>();
             t.type = c.read<uint32_t>();
             t.offset = c.read<uint64_t>();
-            tensors_.push_back(std::move(t));
+            h.tensors.push_back(std::move(t));
         }
         uint64_t align = 32;
-        if (const MetaValue* a = get("general.alignment")) {
+        if (auto it = h.meta.find("general.alignment"); it != h.meta.end()) {
+            const MetaValue* a = &it->second;
             if (a->u != 0) {
                 if ((a->u & (a->u - 1)) != 0 || a->u > (1ULL << 30))
                     throw std::runtime_error("GGUF: invalid general.alignment");
                 align = a->u;
             }
         }
-        alignment_ = align;
+        h.alignment = align;
         if (c.pos() > (std::numeric_limits<uint64_t>::max)() - (align - 1))
             throw std::runtime_error("GGUF: data_start alignment overflow");
-        data_start_ = (c.pos() + align - 1) / align * align;
-        if (data_start_ > size_) {
+        h.data_start = (c.pos() + align - 1) / align * align;
+        if (h.data_start > size_) {
             // A file with tensors needs its data section.  One without (a split model's metadata-only first
             // shard) may end at its header, before the aligned start - unsloth's UD-Q5_K_XL shard 1 ends 6 bytes
             // short, and llama.cpp's gguf-py reads it.  Nothing is read there; the clamp keeps
             // `file_size() - data_start()` (the payload checks downstream) at 0 instead of wrapping.
             if (n_tensors != 0) throw std::runtime_error("GGUF: data section starts past EOF");
-            data_start_ = size_;
+            h.data_start = size_;
         }
     }
 
     std::string path_;
     const uint8_t* base_ = nullptr;
-    uint64_t size_ = 0, data_start_ = 0, alignment_ = 32;
-    uint32_t version_ = 0;
+    uint64_t size_ = 0;
+    std::shared_ptr<const Header> header_;
 #ifdef _WIN32
     void* file_ = nullptr;
     void* map_ = nullptr;
 #else
     int fd_ = -1;
 #endif
-    std::vector<TensorInfo> tensors_;
-    std::unordered_map<std::string, size_t> tensor_index_;
-    std::map<std::string, MetaValue> meta_;
 };
 
 // Bytes of a tensor's payload from its shape and block geometry; 0 when the type is unknown, a row is not whole
@@ -459,8 +489,10 @@ class GgufModel {
 public:
     explicit GgufModel(const std::vector<std::string>& paths) {
         if (paths.empty()) throw std::runtime_error("GGUF: a model needs at least one shard");
+        shards_.reserve(paths.size());
         for (const auto& p : paths) shards_.push_back(std::make_unique<GgufFile>(p));
         validate_split();
+        if (shards_.size() == 1) return; // already indexed by GgufFile
         for (size_t i = 0; i < shards_.size(); ++i)
             for (const auto& t : shards_[i]->tensors()) {
                 const auto ins = index_.emplace(t.name, std::make_pair(i, &t));
@@ -479,6 +511,11 @@ public:
     const GgufFile& meta() const { return *shards_[0]; }
     /// The tensor named `name` (its shard index in `*shard`), or nullptr.
     const TensorInfo* find(const std::string& name, size_t* shard = nullptr) const {
+        if (shards_.size() == 1) {
+            const TensorInfo* t = shards_[0]->find(name);
+            if (t && shard) *shard = 0;
+            return t;
+        }
         const auto it = index_.find(name);
         if (it == index_.end()) return nullptr;
         if (shard) *shard = it->second.first;

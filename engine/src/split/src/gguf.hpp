@@ -48,7 +48,8 @@ struct Tensor {
 class Gguf {
 public:
     explicit Gguf(const std::string& first_shard);   // finds the other "-0000N-of-0000M" shards beside it
-    ~Gguf();
+    Gguf(const Gguf&) = delete;
+    Gguf& operator=(const Gguf&) = delete;
     const Tensor& t(const std::string& name) const;          // throws when missing
     const Tensor* find(const std::string& name) const;
     // metadata of the first shard: integers, floats, strings, and integer arrays
@@ -74,6 +75,10 @@ public:
 
 private:
     struct Map {
+        Map() = default;
+        Map(const Map&) = delete;
+        Map& operator=(const Map&) = delete;
+        ~Map();   // unmap even when a later shard or conversion fails during construction
         void* base = nullptr;
         size_t size = 0;
         int fd = -1;
@@ -83,7 +88,7 @@ private:
 #endif
         std::string path;
     };
-    std::vector<Map> maps_;
+    std::deque<Map> maps_;
     std::map<std::string, Tensor> tensors_;
     std::map<std::string, int64_t> ints_;
     std::map<std::string, double> floats_;
@@ -128,12 +133,15 @@ public:
 
 private:
     struct Span { int shard; uint64_t off, len; size_t at; };   // file range [off, off + len) -> buffer + at
+    struct StagedTensor {
+        Tensor tensor;
+        size_t at = 0; // byte offset in the staging buffer for file-backed tensors
+    };
     struct G {
-        Group spec;
+        bool cached = false;
         std::vector<Span> spans;
         size_t bytes = 0;
-        std::map<std::string, Tensor> t;
-        std::set<std::string> fixed;   // converted tensors: their bytes are already in memory (data is a pointer, not an offset into buf)
+        std::map<std::string, StagedTensor> t;
         uint8_t* buf = nullptr;
         int left = 0;          // consumers not through with it yet
         bool ready = false;
@@ -147,12 +155,12 @@ private:
 #endif
     std::vector<uint8_t*> free_;   // buffers given back, for the next groups
     size_t buf_bytes_ = 0;
-    int consumers_, ahead_, held_ = 0;
+    int ahead_, held_ = 0;
     std::mutex mu_;
     std::condition_variable cv_;
     std::string error_;
     std::atomic<size_t> disk_bytes_{0}, cache_bytes_{0};
-    double read_s_ = 0;
+    std::atomic<double> read_s_{0};
     std::thread reader_;
     void run();
     void read_group(G& gr);

@@ -148,6 +148,65 @@ int main() {
               "a name length near 2^64: refused as a truncated header");
         if (err.find("unexpected end of file in header") == std::string::npos) std::printf("  (%s)\n", err.c_str());
     }
+    {
+        std::vector<std::string> names;
+        for (int i = 0; i < 120; ++i) names.push_back("blk." + std::to_string(i) + ".attn_q.weight");
+        const auto path = write_gguf(names);
+        const auto old = names.back();
+        {
+            const strata::GgufFile first(path.string()), second(path.string());
+            check(first.data_start() > 4096 && first.find(old) && second.find(old),
+                  "unchanged GGUF reopens with its complete tensor index");
+        }
+        names.back() = "blk.119.attn_v.weight";
+        write_gguf(names);   // same path, size, first 4096 bytes and tensor count
+        {
+            const strata::GgufFile replaced(path.string());
+            check(replaced.find(names.back()) && !replaced.find(old),
+                  "replacing a late directory entry invalidates the header cache");
+        }
+        std::filesystem::remove(path);
+    }
+    {
+        using strata::MetaType;
+        std::vector<uint8_t> b;
+        put<int8_t>(b, -1);
+        put<int16_t>(b, -2);
+        put<int32_t>(b, -3);
+        put<int64_t>(b, -4);
+        put<uint64_t>(b, UINT64_MAX);
+        strata::Cursor c(b.data(), b.size());
+        check(read_value(c, MetaType::I8).num() == -1 && read_value(c, MetaType::I16).num() == -2 &&
+              read_value(c, MetaType::I32).num() == -3 && read_value(c, MetaType::I64).num() == -4 &&
+              read_value(c, MetaType::U64).num() > 0, "integer metadata keeps its sign at all widths");
+    }
+    {
+        using strata::MetaType;
+        for (const auto type : {MetaType::U8, MetaType::I16, MetaType::F32, MetaType::U64, MetaType::STRING}) {
+            std::vector<uint8_t> b;
+            put<uint32_t>(b, (uint32_t) type);
+            put<uint64_t>(b, 1025);
+            for (int i = 0; i < 1025; ++i) {
+                if (type == MetaType::STRING) put_str(b, "token-longer-than-SSO-" + std::to_string(i));
+                else if (type == MetaType::U8) put<uint8_t>(b, (uint8_t) i);
+                else if (type == MetaType::I16) put<int16_t>(b, (int16_t) i);
+                else if (type == MetaType::F32) put<float>(b, (float) i);
+                else put<uint64_t>(b, (uint64_t) i);
+            }
+            const size_t end = b.size();
+            put<uint32_t>(b, 0x12345678u);
+            strata::Cursor c(b.data(), b.size());
+            const auto sample = read_value(c, MetaType::ARRAY);
+            check(sample.count == 1025 && sample.items.size() == 64 &&
+                  (type == MetaType::STRING ? sample.items.back().s == "token-longer-than-SSO-63" : sample.items.back().num() == 63) &&
+                  c.pos() == end && c.read<uint32_t>() == 0x12345678u,
+                  "large metadata array keeps the sample and positions the next key");
+            strata::Cursor cut(b.data(), end - 1);
+            bool refused = false;
+            try { read_value(cut, MetaType::ARRAY); } catch (const std::runtime_error&) { refused = true; }
+            check(refused, "the discarded tail is still checked for truncation");
+        }
+    }
     std::printf(g_fail ? "gguf_reader_test: %d FAILED\n" : "gguf_reader_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

@@ -3,69 +3,16 @@
 // from the library it exercises.
 #include "strata/artifact/gguf_reader.hpp"
 
-#include <limits>
-
-#if defined(__linux__)
-#include <sys/mman.h>
-#include <unistd.h>
-#endif
-
 #ifndef STRATA_GGUF_MAIN_DISABLED
-namespace {
-
-#if defined(__linux__)
-void advise_mapped_payload(const strata::GgufFile& g, bool sequential) noexcept {
-    const auto& tensors = g.tensors();
-    if (tensors.empty() || g.file_size() <= g.data_start()) return;
-    const uint64_t payload = g.file_size() - g.data_start();
-    if (payload < (2ULL << 20)) return;
-    const uint8_t* p0 = g.tensor_data(tensors.front());
-    if (p0 == nullptr || tensors.front().offset > payload) return;
-    const uintptr_t p0_addr = reinterpret_cast<uintptr_t>(p0);
-    if (tensors.front().offset > static_cast<uint64_t>(p0_addr)) return;
-    const uintptr_t data_base = p0_addr - static_cast<uintptr_t>(tensors.front().offset);
-    if (payload > static_cast<uint64_t>((std::numeric_limits<uintptr_t>::max)() - data_base)) return;
-    const long ps = ::sysconf(_SC_PAGESIZE);
-    const uintptr_t page_mask = (ps > 0 && (ps & (ps - 1)) == 0) ? (static_cast<uintptr_t>(ps) - 1u) : uintptr_t{4095u};
-    const uintptr_t a0 = data_base & ~page_mask;
-    const size_t len = static_cast<size_t>((data_base + static_cast<uintptr_t>(payload)) - a0);
-#if defined(MADV_HUGEPAGE)
-    (void) ::madvise(reinterpret_cast<void*>(a0), len, MADV_HUGEPAGE);
-#endif
-    if (sequential) {
-        (void) ::madvise(reinterpret_cast<void*>(a0), len, MADV_SEQUENTIAL);
-    }
-}
-#endif
-
-// Overflow-safe tensor payload byte count using block geometry (el elements per by-byte block).
-bool safe_tensor_bytes(const strata::TensorInfo& t, int el, int by, uint64_t& out_bytes) noexcept {
-    if (el <= 0 || by <= 0 || t.shape.empty()) return false;
-    uint64_t elems = 1;
-    for (uint64_t d : t.shape) {
-        if (d == 0 || elems > (std::numeric_limits<uint64_t>::max)() / d) return false;
-        elems *= d;
-    }
-    if (elems % static_cast<uint64_t>(el) != 0) return false;
-    const uint64_t blocks = elems / static_cast<uint64_t>(el);
-    if (blocks > (std::numeric_limits<uint64_t>::max)() / static_cast<uint64_t>(by)) return false;
-    out_bytes = blocks * static_cast<uint64_t>(by);
-    return true;
-}
-
-}  // namespace
-
+// The inspector reads only the header, never payload pages. No mapping hints or payload pointers are needed.
 int main(int argc, char** argv) {
-    if (argc < 2) {
+    if (argc < 2 || argc > 3 || (argc == 3 && std::strcmp(argv[2], "--check") != 0)) {
         std::printf("usage: gguf_reader <file.gguf> [--check]\n");
         return 2;
     }
-    const bool check = (argc > 2 && std::strcmp(argv[2], "--check") == 0);
+    const bool check = argc == 3;
     try {
         strata::GgufFile g(argv[1]);
-#if defined(__linux__)
-        advise_mapped_payload(g, check);
-#endif
         const auto& tensors = g.tensors();
         std::printf("%s\n", argv[1]);
         std::printf("  version %u   tensors %zu   metadata %zu   data_start %llu   size %llu\n", g.version(),
@@ -105,8 +52,8 @@ int main(int argc, char** argv) {
                     ++unknown;
                     continue;
                 }
-                uint64_t nb = 0;
-                if (!safe_tensor_bytes(*t, el, by, nb) || t->offset > payload_bytes || nb > payload_bytes - t->offset) {
+                const uint64_t nb = strata::tensor_payload_bytes(*t);
+                if (!nb || t->offset % align || t->offset > payload_bytes || nb > payload_bytes - t->offset) {
                     ++bad;
                     continue;
                 }
@@ -117,13 +64,17 @@ int main(int argc, char** argv) {
                 if (end < nb || (end - nb) >= align) ++bad;
             }
             std::printf("  geometry bracket: %zu out of range, %zu types unknown\n", bad, unknown);
-            const std::string err = strata::check_architecture(g);
-            if (err.empty()) {
-                std::printf("  architecture guard: PASS\n");
-            } else {
+            const auto* no = g.get("split.no");
+            const auto* count = g.get("split.count");
+            if (!g.get("general.architecture") && no && count && no->u > 0 && no->u < count->u) {
+                std::printf("  architecture guard: skipped (check the first shard)\n");
+            } else if (const auto err = strata::check_architecture(g); !err.empty()) {
                 std::printf("  architecture guard: FAIL - %s\n", err.c_str());
+                return 1;
+            } else {
+                std::printf("  architecture guard: PASS\n");
             }
-            if (bad) return 1;
+            if (bad || unknown) return 1;
         }
         return 0;
     } catch (const std::exception& e) {

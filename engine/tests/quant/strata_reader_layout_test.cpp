@@ -525,6 +525,11 @@ int main() {
         check(!strata_manifest_top_value("{\"k\":\"text\"}", "k", false, t), "a string where a number is wanted: absent");
         check(strata_manifest_top_value("{\"k\" : \"te\\\"xt\" }", "k", true, t) && t == "te\"xt", "string value with an escaped quote");
         check(!strata_manifest_top_value("{\"k\":", "k", false, t), "cut off in the middle: absent, no crash");
+        check(!strata_manifest_top_value(R"({"k":"part)", "k", true, t), "unterminated string is not returned as a value");
+        check(!strata_manifest_top_value(R"({"k":1.5})", "k", false, t), "a fraction is not an unsigned integer");
+        check(!strata_manifest_top_value(R"({"k":1e3})", "k", false, t), "exponent notation is not an integer prefix");
+        check(strata_manifest_top_value(R"({"k":18446744073709551615})", "k", false, t) &&
+              t == "18446744073709551615", "preserve all 20 digits of a valid uint64");
         check(!strata_manifest_top_value("", "k", false, t), "empty text: absent");
         check(strata_manifest_expert_count(manifest_text("x")) == 12, "expert count = 4 layers x 3 experts, from the top level");
         check(strata_manifest_expert_count("{\"num_physical_layers\":4}") == 0, "one key only: 0");
@@ -539,7 +544,14 @@ int main() {
         StrataFileReader rd;
         std::string err;
         check(rd.open(b.path.string(), err) && rd.header().profile == StrataProfile::VisionShard && rd.is_vision_shard(), "16 KiB Vision shard, header profile 3");
+        uint8_t probe[2] = {0x5a, 0x5a};
+        check(!rd.read_at(rd.file_size() - 1, probe, sizeof(probe), err) && probe[0] == 0x5a,
+              "known short read rejected before overwriting the destination");
         rd.close();
+        check(!rd.is_vision_shard() && rd.header().num_sections == 0 && rd.format_minor() == 0,
+              "closing a Vision shard clears the old header and format");
+        std::vector<uint8_t> empty;
+        check(!rd.read_section(2, empty, err), "empty section still requires an open file");
         std::filesystem::remove(b.path);
 
         sp.profile = 0;  // the header profile of the shard says nothing, the manifest says what it is

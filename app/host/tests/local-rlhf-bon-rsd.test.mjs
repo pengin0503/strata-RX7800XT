@@ -52,7 +52,7 @@ test('1) Default OFF guard enforces N=1, mode=single, deltaKld=0.0, and zero rer
   assert.equal(jaCalls, 0);
 
   // Explicit enabled: false in computeAdaptiveN also returns 1
-  assert.equal(computeAdaptiveN(5, { enabled: false }), 1);
+  for (const count of [0, 5]) assert.equal(computeAdaptiveN(count, { enabled: false }), 1);
 
   // RSD default OFF guard: zero rewardModel or refineWithTarget calls
   let rsdRewardCalls = 0;
@@ -84,17 +84,21 @@ test('2) Adaptive N schedule maps early/mid/mature pair counts and respects maxN
   assert.equal(computeAdaptiveN(0, { enabled: true }), 4);
   assert.equal(computeAdaptiveN(5, { enabled: true }), 4);
   assert.equal(computeAdaptiveN(19, { enabled: true }), 4);
+  assert.equal(computeAdaptiveN(NaN, { enabled: true }), 4);
 
   // Mid phase: 20 <= pairCount < 50 -> N = 3
   assert.equal(computeAdaptiveN(20, { enabled: true }), 3);
+  assert.equal(computeAdaptiveN(25, { enabled: true }), 3);
   assert.equal(computeAdaptiveN(30, { enabled: true }), 3);
   assert.equal(computeAdaptiveN(49, { enabled: true }), 3);
 
   // Mature phase: pairCount >= 50 -> N = 2
   assert.equal(computeAdaptiveN(50, { enabled: true }), 2);
+  assert.equal(computeAdaptiveN(75, { enabled: true }), 2);
   assert.equal(computeAdaptiveN(80, { enabled: true }), 2);
 
   // Explicit maxN cap
+  assert.equal(computeAdaptiveN(-10, { enabled: true, maxN: 2 }), 2);
   assert.equal(computeAdaptiveN(5, { enabled: true, maxN: 2 }), 2);
   assert.equal(computeAdaptiveN(30, { enabled: true, maxN: 2 }), 2);
 });
@@ -157,13 +161,17 @@ test('4) RSD gate accepts high-reward segments without target calls, refines low
   ];
 
   const rewardsByIndex = [0.88, 0.42, 0.70, 0.91]; // >= 0.70 accepted (3 of 4), index 1 refined
+  const scoredSegments = [];
   const refinedIndices = [];
 
   const result = await runRewardGuidedSpeculativeStep({
     enabled: true,
     draftSegments,
     acceptThreshold: DEFAULT_ACCEPT_THRESHOLD, // 0.70
-    rewardModel: async (_segment, { index }) => rewardsByIndex[index],
+    rewardModel: async (segment, { index }) => {
+      scoredSegments[index] = segment;
+      return rewardsByIndex[index];
+    },
     refineWithTarget: async (segment, { index }) => {
       refinedIndices.push(index);
       return `Step 2 (target-refined): Use verified tile stride from ${segment.slice(0, 6)}.`;
@@ -174,6 +182,7 @@ test('4) RSD gate accepts high-reward segments without target calls, refines low
   assert.equal(result.mode, 'rsd');
   assert.equal(result.acceptedCount, 3);
   assert.equal(result.refinedCount, 1);
+  assert.deepEqual(scoredSegments, draftSegments);
   assert.deepEqual(refinedIndices, [1]);
 
   // Exact acceptRate = 3 / 4 = 0.75
@@ -184,7 +193,7 @@ test('4) RSD gate accepts high-reward segments without target calls, refines low
 
   assert.equal(result.outputSegments.length, 4);
   assert.equal(result.outputSegments[0], draftSegments[0]);
-  assert.match(result.outputSegments[1], /^Step 2 \(target-refined\):/);
+  assert.equal(result.outputSegments[1], `Step 2 (target-refined): Use verified tile stride from ${draftSegments[1].slice(0, 6)}.`);
   assert.equal(result.outputSegments[2], draftSegments[2]);
   assert.equal(result.outputSegments[3], draftSegments[3]);
 });

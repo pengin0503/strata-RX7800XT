@@ -11,13 +11,3 @@ test('canRun still checks for a locally loaded model while omitting the inline b
   assert.ok(tasks.includes("const nativeReady = useNative(n => !!n?.instances?.some(i => i.status === 'ready'));"));
   assert.ok(tasks.includes('const canRun = !!loaded || nativeReady;'), 'canRun is still the local-model question (a task cannot run on an API model)');
 });
-
-test('the line exists in all ten languages', () => {
-  const en = JSON.parse(readFileSync(new URL('../src/locales/guic-en.json', import.meta.url), 'utf8'));
-  const key = Object.keys(en).find(k => en[k] === LINE);
-  assert.ok(key, 'the English key');
-  for (const l of ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he']) {
-    const text = JSON.parse(readFileSync(new URL(`../src/locales/guic-${l}.json`, import.meta.url), 'utf8'))[key];
-    assert.ok(text && text !== LINE, l);
-  }
-});

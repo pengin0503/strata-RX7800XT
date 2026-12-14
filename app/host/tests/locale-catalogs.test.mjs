@@ -1,7 +1,4 @@
-// 0.2.16 languages check (LANG-0216): every catalog of the app and of the engine's web page is complete in all nine languages.
-// locale-reviewed.test.mjs checks [DRAFT] markers and the {0} / <b> slots of plain values; this file adds what it leaves out:
-// the key set of every catalog family, English sentences left in a translation, printf markers (%s, %d), and the plural forms of the
-// web page (each form the language uses for whole numbers is there and keeps the {n} of its English text).
+// Catalog integrity for App Host and the engine web UI. Parse each file once per run, then check independent invariants.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
@@ -15,7 +12,7 @@ const LANGS = ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
 const load = file => JSON.parse(readFileSync(file, 'utf8'));
 
 /** family -> { lang -> parsed catalog }: app:main (en.json ...), app:<fam> (<fam>-en.json ...), web (serve/web/locales). */
-export function catalogs(appDir = APP, webDir = WEB) {
+function catalogs(appDir = APP, webDir = WEB) {
   const out = new Map();
   for (const f of readdirSync(appDir)) {
     const m = /^(?:(.+)-)?([a-z]{2})\.json$/.exec(f);
@@ -32,22 +29,23 @@ export function catalogs(appDir = APP, webDir = WEB) {
 
 /** English running text: three words in a row, written as words of a sentence ("Delete chat file"). Product names ("OpenAI Chat
  * Completions"), paths, commands, units and single words may stay as they are. */
-export function isSentence(text) {
+function isSentence(text) {
   return /(?:^|[^A-Za-z])[A-Za-z][a-z]+(?:['’][a-z]+)? [a-z]{2,} [a-z]{2,}/.test(String(text).replace(/\{[A-Za-z0-9_.]+\}/g, ' '));
 }
 
 /** The printf markers of a value (%s, %d, %1$s, %%), sorted. */
-export function printfMarkers(text) {
+function printfMarkers(text) {
   return [...String(text).matchAll(/%(?:\d+\$)?[sdif%]/g)].map(m => m[0]).sort().join(' ');
 }
 
 /** The plural categories a language uses for the whole numbers 0..10000 (the web page counts chats, messages, tool calls). */
-export function integerCategories(lang) {
+function integerCategories(lang) {
   const rules = new Intl.PluralRules(lang), seen = new Map();
   for (let n = 0; n <= 10000; n++) { const c = rules.select(n); if (!seen.has(c)) seen.set(c, new Set()); if (seen.get(c).size < 3) seen.get(c).add(n); }
   return seen; // category -> a few numbers it covers
 }
 
+const families = catalogs();
 const values = entry => typeof entry === 'string' ? [entry] : Object.values(entry ?? {}).filter(v => typeof v === 'string');
 
 test('the helpers', () => {
@@ -65,7 +63,7 @@ test('the helpers', () => {
 });
 
 test('every catalog family has every language with exactly the keys of its English catalog', () => {
-  const fams = catalogs();
+  const fams = families;
   assert.ok(fams.size >= 10, `catalog families found (${fams.size})`);
   const wrong = [];
   for (const [fam, cats] of fams) {
@@ -83,7 +81,7 @@ test('every catalog family has every language with exactly the keys of its Engli
 
 test('no translation is still the English sentence', () => {
   const left = [];
-  for (const [fam, cats] of catalogs()) {
+  for (const [fam, cats] of families) {
     for (const [k, enEntry] of Object.entries(cats.en)) {
       const enText = typeof enEntry === 'string' ? enEntry : enEntry?.other;
       if (!isSentence(enText)) continue;
@@ -95,7 +93,7 @@ test('no translation is still the English sentence', () => {
 
 test('every translation keeps the printf markers of its English text', () => {
   const wrong = [];
-  for (const [fam, cats] of catalogs()) {
+  for (const [fam, cats] of families) {
     for (const [k, enEntry] of Object.entries(cats.en)) {
       const want = printfMarkers(typeof enEntry === 'string' ? enEntry : enEntry?.other);
       for (const lang of LANGS) for (const v of values(cats[lang]?.[k])) if (printfMarkers(v) !== want) wrong.push(`${fam} ${lang} ${k}: [${want}] vs [${printfMarkers(v)}]`);
@@ -105,7 +103,8 @@ test('every translation keeps the printf markers of its English text', () => {
 });
 
 test('the web page has every plural form a language uses for whole numbers, each keeping {n}', () => {
-  const web = catalogs().get('web'), wrong = [];
+  const web = families.get('web'), wrong = [];
+  const categories = new Map(LANGS.map(lang => [lang, integerCategories(lang)]));
   for (const [k, enEntry] of Object.entries(web.en)) {
     if (typeof enEntry === 'string') continue;
     const slotsOf = t => [...String(t).matchAll(/\{[A-Za-z0-9_]+\}/g)].map(m => m[0]).sort().join(' ');
@@ -113,12 +112,96 @@ test('the web page has every plural form a language uses for whole numbers, each
     for (const lang of LANGS) {
       const entry = web[lang]?.[k];
       if (!entry || typeof entry !== 'object') { wrong.push(`${lang} ${k}: not a plural`); continue; }
-      for (const [cat, numbers] of integerCategories(lang)) {
+      for (const [cat, numbers] of categories.get(lang)) {
         const text = entry[cat];
         if (typeof text !== 'string') { wrong.push(`${lang} ${k}: no '${cat}' form (used for ${[...numbers].join(', ')})`); continue; }
         // a form for 1 alone ("one" in English, French, ...) may say the number in words ("le message"); any other form shows the count
         const onlyOne = [...numbers].every(n => n <= 1);
         if (slotsOf(text) !== want && !(onlyOne && want.split(' ').filter(s => s !== '{n}').join(' ') === slotsOf(text))) wrong.push(`${lang} ${k} ${cat}: [${want}] vs [${slotsOf(text)}]`);
+      }
+    }
+  }
+  assert.deepEqual(wrong, []);
+});
+
+const strings = obj => Object.entries(obj).filter(([, v]) => typeof v === 'string');
+
+/** The placeholders and markup tags in a value, sorted, as one comparable string. */
+function slots(text) {
+  return [...String(text).matchAll(/\{[A-Za-z0-9_.]+\}|<\/?[A-Za-z][A-Za-z0-9-]*[^>]*>/g)].map(m => m[0].replace(/\s+/g, ' ')).sort().join(' ');
+}
+
+/** English plural endings are filled in as a placeholder glued to a word ("{0} file{1} skipped", {1} = "s" or ""); a language that
+ * says the plural its own way leaves that one out. Only such a glued placeholder may be missing; nothing may be added. */
+function withoutPluralSuffix(text) {
+  return String(text).replace(/(?<=[A-Za-z])\{\d+\}(?![A-Za-z0-9])/g, '');
+}
+
+test('the slot reader finds placeholders and tags, in any order', () => {
+  assert.equal(slots('Delete {0}.json'), '{0}');
+  assert.equal(slots('{1} von {0}'), slots('{0} of {1}'));
+  assert.equal(slots('Branch of {title}'), '{title}');
+  assert.equal(slots('Press <b>Run</b>'), '</b> <b>');
+  assert.notEqual(slots('{0}{1} tok/s'), slots('{0} tok/s'));
+  assert.equal(slots(withoutPluralSuffix('{0} file{1} skipped.')), '{0}', 'an English plural ending may be left out');
+  assert.equal(slots(withoutPluralSuffix('{0}{1} tok/s')), '{0} {1}', 'a value placeholder is never a plural ending');
+});
+
+test('no catalog value still carries a [DRAFT] marker', () => {
+  const left = [];
+  for (const [fam, catalogsByLang] of families) {
+    for (const [lang, catalog] of Object.entries(catalogsByLang)) {
+      for (const [k, v] of strings(catalog)) if (/\[DRAFT\]/i.test(v)) left.push(`${fam} ${lang} ${k}`);
+    }
+  }
+  assert.deepEqual(left, []);
+});
+
+// The keys of the 0.2.16 pass (GUI-1116 and GUI-B-1116): each language has a real translation, not the English text, unless the English
+// is only placeholders and a unit the catalog keeps as is ("tok/s", as at "at {0} tok/s").
+const PASS = {
+  'app:main': ['s9039', 's9040', 's9041', 's9042', 's9043', 's9044', 's9045', 's9046', 's9047', 's9048', 's9049', 's9050', 's9051', 's9101'],
+  'app:dmg': ['dmg01', 'dmg02', 'dmg03', 'dmg04', 'dmg05', 'dmg06', 'dmg07', 'dmg08', 'dmg09', 'dmg10', 'dmg11'],
+  'app:fix': ['fx86'],
+  web: ['header.github'],
+};
+const wordsOf = text => String(text).replace(/\{[A-Za-z0-9_.]+\}/g, '').replace(/\btok\/s\b/g, '').replace(/[^\p{L}]+/gu, '');
+
+test('the keys of the 0.2.16 translation pass are translated in every language', () => {
+  const fams = families;
+  const english = [];
+  let seen = 0;
+  for (const [fam, keys] of Object.entries(PASS)) {
+    const files = fams.get(fam);
+    if (!files) continue;
+    const en = files.en;
+    for (const k of keys) {
+      if (typeof en[k] !== 'string') continue; // a key of the other lane's branch, until the branches meet
+      for (const lang of LANGS) {
+        const v = files[lang][k];
+        assert.equal(typeof v, 'string', `${fam} ${lang} ${k} exists`);
+        seen++;
+        if (v === en[k] && wordsOf(en[k]) !== '') english.push(`${fam} ${lang} ${k}`);
+      }
+    }
+  }
+  assert.ok(seen >= 25 * LANGS.length, `the pass keys were found (${seen} values)`);
+  assert.deepEqual(english, []);
+});
+
+test('every translated value keeps the placeholders and tags of its English text', () => {
+  const fams = families;
+  assert.ok(fams.size >= 10, `catalog families found (${fams.size})`);
+  const wrong = [];
+  for (const [fam, files] of fams) {
+    assert.ok(files.en, `${fam} has an English catalog`);
+    const en = files.en;
+    for (const lang of LANGS) {
+      if (!files[lang]) continue;
+      const cat = files[lang];
+      for (const [k, v] of strings(cat)) {
+        if (typeof en[k] !== 'string') continue;
+        if (slots(v) !== slots(en[k]) && slots(v) !== slots(withoutPluralSuffix(en[k]))) wrong.push(`${fam} ${lang} ${k}: en [${slots(en[k])}] vs [${slots(v)}]`);
       }
     }
   }

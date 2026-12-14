@@ -58,9 +58,11 @@ test('exit 7 from the update lock is "an update is already running", not "a mode
 test('createControl tells the lock from a serving engine by the text, for both failure shapes', async () => {
   const lockedStep = createControl({ control: { dir: '/c', python: 'p', cli: 'c' }, run: async () => ({ code: 7, json: { ok: false, results: [{ component: 'engine', status: 'failed', error: LOCK, exit_code: 7 }] }, stderr: '' }) });
   await assert.rejects(lockedStep.update({}), e => e.code === 'update_busy' && e.exitCode === 7);
-  const lockedWhole = createControl({ control: { dir: '/c', python: 'p', cli: 'c' }, run: async () => ({ code: 7, json: { ok: false, error: { message: LOCK } }, stderr: '' }) });
+  const waits = [];
+  const lockedWhole = createControl({ sleep: async ms => { waits.push(ms); }, control: { dir: '/c', python: 'p', cli: 'c' }, run: async () => ({ code: 7, json: { ok: false, error: { message: LOCK } }, stderr: '' }) });
   await assert.rejects(lockedWhole.update({}), e => e.code === 'update_busy');
   await assert.rejects(lockedWhole.updateCheck({}), e => e.code === 'update_busy');
+  assert.deepEqual(waits, Array(30).fill(1_000), 'default update-check retry budget');
   const serving = createControl({ control: { dir: '/c', python: 'p', cli: 'c' }, run: async () => ({ code: 7, json: { ok: false, results: [{ component: 'engine', status: 'failed', error: 'app-1 is serving.', exit_code: 7 }] }, stderr: '' }) });
   await assert.rejects(serving.update({}), e => e.code === 'engine_serving');
 });

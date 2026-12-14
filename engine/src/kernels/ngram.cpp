@@ -865,20 +865,16 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     if (impl_->mode == PleIo::Direct) {
         // Speculation can change the chosen window after read-ahead.
         // Keep exact hits even when some other tokens were not prefetched.
-        const size_t prefetched = impl_->prefetches.size();
-        if (prefetched && n_tokens <= Impl::kMaxPrefetch) {
+        if (impl_->prefetches.size() && n_tokens <= Impl::kMaxPrefetch) {
             size_t matched[Impl::kMaxPrefetch];
             bool used[Impl::kMaxPrefetch] = {};
-            size_t misses = 0;
-            for (size_t t = 0; t < n_tokens; ++t) {
-                size_t i = 0;
-                while (i < prefetched &&
-                       std::memcmp(impl_->prefetches.key(i), rows + t * PLE_N_HEADS,
-                                   sizeof(uint32_t) * PLE_N_HEADS) != 0) ++i;
-                matched[t] = i;   // duplicate requests may share one immutable prefetch slot
-                if (i < prefetched) used[i] = true;
-                else ++misses;
-            }
+            // Keep old and new I/O outstanding together for a partial hit.
+            // A full store falls back to the existing miss-buffer path.
+            const char* extend = std::getenv("STRATA_PLE_PARTIAL_PREFETCH");
+            const size_t misses = impl_->prefetches.match_window(
+                impl_->reader, rows, n_tokens, impl_->rb,
+                extend && std::strcmp(extend, "1") == 0, matched, used);
+            const size_t prefetched = impl_->prefetches.size();
             if (misses < n_tokens) {
                 bool collect_ok = true;
                 for (size_t i = 0; i < prefetched; ++i) {

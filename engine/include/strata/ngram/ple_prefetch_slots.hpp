@@ -55,6 +55,32 @@ public:
         return true;
     }
 
+    // Match a bounded window against existing immutable slots. With extend
+    // enabled, issue all missing exact keys before collecting any old ticket,
+    // but only for a partial hit and only when they fit in the same store.
+    // Caller provides tokens <= Capacity, matched[tokens], used[Capacity].
+    template <class Reader>
+    size_t match_window(Reader& reader, const uint32_t* rows, size_t tokens, size_t rb,
+                        bool extend, size_t* matched, bool* used) {
+        const auto match = [&] {
+            for (size_t i = 0; i < count_; ++i) used[i] = false;
+            size_t misses = 0;
+            for (size_t t = 0; t < tokens; ++t) {
+                size_t i = 0;
+                while (i < count_ && std::memcmp(key(i), rows + t * Heads,
+                                                  Heads * sizeof(uint32_t)) != 0) ++i;
+                matched[t] = i;
+                if (i < count_) used[i] = true;
+                else ++misses;
+            }
+            return misses;
+        };
+        size_t misses = match();
+        if (extend && misses && misses < tokens && append(reader, rows, tokens, rb))
+            misses = match();
+        return misses;
+    }
+
     // Every group is collected exactly once, even if the caller asks for
     // its slots out of order. Failed groups never expose a successful hit.
     template <class Reader>

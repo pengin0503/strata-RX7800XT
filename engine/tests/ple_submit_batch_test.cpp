@@ -140,4 +140,47 @@ int main() {
         slots.clear();
         reader.close();
     }
+    // Partial speculation: two earlier keys, then a changed window
+    // including a duplicate new key. New pages can be outstanding before
+    // any previous ticket is collected, without a second raw buffer.
+    for (bool extend : {false, true}) {
+        mode = Mode::Normal;
+        calls = accepted = peak = max_batch = 0;
+        std::string err;
+        strata::ngram::PleReader reader;
+        CHECK(reader.open("mock", kOffset, 160001536, kDepth, 0, err, false, kRow));
+        using Slots = strata::ngram::PlePrefetchSlots<16,16,320,strata::ngram::PleReader::Ticket>;
+        Slots slots;
+        uint32_t old[32], want[64];
+        std::fill_n(old, 16, 0u);
+        std::fill_n(old + 16, 16, 100u);
+        std::fill_n(want, 16, 100u);
+        std::fill_n(want + 16, 16, 200u);
+        std::fill_n(want + 32, 16, 300u);
+        std::fill_n(want + 48, 16, 200u);
+        CHECK(slots.append(reader, old, 2, kRow));
+        size_t matched[16];
+        bool used[16] = {};
+        CHECK(slots.match_window(reader, want, 4, kRow, extend, matched, used) == (extend ? 0u : 3u));
+        CHECK(accepted == (extend ? 4u : 2u));
+        CHECK(peak == (extend ? 4u : 2u));
+        CHECK(slots.size() == (extend ? 4u : 2u));
+        for (size_t i = 0; i < slots.size(); ++i) CHECK(slots.collect(reader, i, err));
+        std::vector<uint8_t> miss_raw(3 * 16 * kRow);
+        if (!extend) {
+            auto ticket = reader.issue(want + 16, 48, miss_raw.data());
+            CHECK(reader.collect(ticket, err));
+        }
+        for (size_t t = 0; t < 4; ++t) {
+            const uint8_t* raw = matched[t] < slots.size() ? slots.raw(matched[t], kRow)
+                : miss_raw.data() + (t - 1) * 16 * kRow;
+            for (size_t h = 0; h < 16; ++h)
+                for (size_t j = 0; j < kRow; ++j)
+                    CHECK(raw[h * kRow + j] == pattern(kOffset + want[t * 16 + h] * kRow + j));
+        }
+        CHECK(accepted == 4);
+        CHECK(reader.snapshot().requests == (extend ? 64u : 80u));
+        slots.clear();
+        reader.close();
+    }
 }

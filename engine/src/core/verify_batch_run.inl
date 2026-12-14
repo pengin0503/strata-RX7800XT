@@ -107,9 +107,10 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     if (out == nullptr || g_ == nullptr || ss_ == nullptr) { err = "verify batch: null output or uninitialized state"; return false; }
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
-    const bool ready_ple = ss_->ple.ready() && ple_stage();
+    const bool overlap_ple = env_on("STRATA_PLE_BATCH_OVERLAP");
+    const bool ready_ple = overlap_ple && ss_->ple.ready() && ple_stage();
     const bool direct_ple = ready_ple && ss_->ple.table->mode() == PleIo::Direct;
-    VerifyDeferredPle deferred(env_on("STRATA_PLE_BATCH_OVERLAP"), ready_ple, direct_ple,
+    VerifyDeferredPle deferred(overlap_ple, ready_ple, direct_ple,
                                lb_ == 0 && le_ > 1, device_plan_);
     uint32_t deferred_rows[kVerifyMaxT * PLE_N_HEADS];
     if (!stage_batch(rows, S, 0, tokens, pos, err, false,
@@ -150,9 +151,12 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     // graph waits on host doorbells the skipped service never raises (GPU at 100%, host in the sync below).
     if (ar_on()) {
         if (ss_->ple.ready() && ple_stage()) {
-            if (!finish_ple()) return false;
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-            strata_store_fence();
+            if (deferred.pending()) {
+                if (!finish_ple()) return false;
+            } else {
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                strata_store_fence();
+            }
             verify_write_doorbell(flag, 1);
         }
         const cudaError_t se = cudaStreamSynchronize(cs_);

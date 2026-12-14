@@ -14,6 +14,9 @@ namespace strata::ngram {
 template <size_t Heads, size_t Capacity, size_t MaxRowBytes, class Ticket>
 class PlePrefetchSlots {
 public:
+    PlePrefetchSlots() = default;
+    PlePrefetchSlots(const PlePrefetchSlots&) = delete;
+    PlePrefetchSlots& operator=(const PlePrefetchSlots&) = delete;
     size_t size() const noexcept { return count_; }
     const uint32_t* key(size_t slot) const noexcept { return keys_.data() + slot * Heads; }
     const uint8_t* raw(size_t slot, size_t rb) const noexcept { return raw_.data() + slot * Heads * rb; }

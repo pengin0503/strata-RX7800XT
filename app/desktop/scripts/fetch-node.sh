@@ -18,7 +18,8 @@
 # The Node version must satisfy the App Host's own `engines.node` (>= 24.12.0).
 set -euo pipefail
 
-NODE_VERSION="${STRATA_NODE_VERSION:-24.12.0}"
+PINNED_NODE_VERSION="24.12.0"
+NODE_VERSION="${STRATA_NODE_VERSION:-$PINNED_NODE_VERSION}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEST="$HERE/../src-tauri/resources/node"
 
@@ -60,6 +61,17 @@ if [ "${1:-}" = "--check" ]; then
   case "$got" in "v$NODE_VERSION") exit 0 ;; *) echo "fetch-node: expected v$NODE_VERSION" >&2; exit 1 ;; esac
 fi
 
+# The checked-in digests only authorize this release and the listed targets.
+if [ "$NODE_VERSION" != "$PINNED_NODE_VERSION" ]; then
+  echo "fetch-node: REFUSING — no digest pins for v$NODE_VERSION (pinned: v$PINNED_NODE_VERSION)" >&2
+  exit 2
+fi
+EXPECTED="$(digest_for "$TARGET")"
+if [ -z "$EXPECTED" ]; then
+  echo "fetch-node: REFUSING — no digest pin for $TARGET" >&2
+  exit 2
+fi
+
 # The official archive for this target.
 case "$TARGET" in
   darwin-arm64) ARCHIVE="node-v$NODE_VERSION-darwin-arm64.tar.gz" ;;
@@ -71,7 +83,6 @@ case "$TARGET" in
 esac
 URL="https://nodejs.org/dist/v$NODE_VERSION/$ARCHIVE"
 
-EXPECTED="$(digest_for "$TARGET")"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/strata-node.XXXXXX")"     # GNU mktemp needs the X template; BSD accepts it too
 trap 'rm -rf "$WORK"' EXIT
 
@@ -79,18 +90,11 @@ echo "fetch-node: $URL"
 curl -fsSL -o "$WORK/$ARCHIVE" "$URL"
 
 ACTUAL="$(shasum -a 256 "$WORK/$ARCHIVE" 2>/dev/null | cut -d' ' -f1 || sha256sum "$WORK/$ARCHIVE" | cut -d' ' -f1)"
-if [ -n "$EXPECTED" ]; then
-  if [ "$ACTUAL" != "$EXPECTED" ]; then
-    echo "fetch-node: REFUSING — $ARCHIVE hashes $ACTUAL, expected $EXPECTED" >&2
-    exit 1
-  fi
-  echo "fetch-node: sha256 verified against the recorded digest"
-else
-  # Without a recorded digest the download cannot be authenticated. Say so loudly and keep the
-  # computed value so it can be recorded, rather than implying a verification that did not happen.
-  echo "fetch-node: WARNING — no recorded digest for $TARGET; this download is NOT authenticated." >&2
-  echo "fetch-node: computed sha256 $ACTUAL — record it in $(basename "${BASH_SOURCE[0]}") to enable verification." >&2
+if [ "$ACTUAL" != "$EXPECTED" ]; then
+  echo "fetch-node: REFUSING — $ARCHIVE hashes $ACTUAL, expected $EXPECTED" >&2
+  exit 1
 fi
+echo "fetch-node: sha256 verified against the recorded digest"
 
 mkdir -p "$DEST"
 case "$ARCHIVE" in

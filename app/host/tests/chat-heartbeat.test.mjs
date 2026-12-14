@@ -9,6 +9,7 @@
  * test pins that.
  */
 import test from 'node:test';
+import { build } from 'esbuild';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
@@ -215,7 +216,7 @@ test('route: a normal answer is unchanged (beats only fill silence) and the stre
   assert.equal(frames.at(-1).type, 'done');
 });
 
-test('the desktop consumer ignores a frame type it does not know (so beat changes nothing there)', () => {
+test('the desktop consumer ignores a frame type it does not know (so beat changes nothing there)', async t => {
   const store = readFileSync(resolve(import.meta.dirname, '..', 'src', 'lib', 'store.ts'), 'utf8');
   const start = store.indexOf("if (type === 'delta' || type === 'reasoning') { queueText");
   const doneAt = store.indexOf("} else if (type === 'done') {", start);
@@ -223,6 +224,13 @@ test('the desktop consumer ignores a frame type it does not know (so beat change
   // the chain is if / else if only and its last branch is `done`: no final `else` follows it, so an unknown type falls through silently
   assert.match(store.slice(doneAt, doneAt + 2500), /flushSessions\(\);\s*\}\s*\},/);
   assert.ok(!store.slice(start, doneAt).includes("type === 'beat'"), 'no special case is needed');
-  const client = readFileSync(resolve(import.meta.dirname, '..', 'src', 'lib', 'client.ts'), 'utf8');
-  assert.match(client, /onFrame\(JSON\.parse\(line\)/);
+  const result = await build({
+    entryPoints: [resolve(import.meta.dirname, '..', 'src', 'lib', 'client.ts')],
+    bundle: true, write: false, platform: 'node', format: 'esm',
+  });
+  const { streamPost } = await import('data:text/javascript;base64,' + Buffer.from(result.outputFiles[0].text).toString('base64'));
+  t.mock.method(globalThis, 'fetch', async () => new Response('{"type":"beat"}\nnull\n[]\n{"type":"delta","text":"ok"}'));
+  const frames = [];
+  await streamPost('/api/chat/stream', {}, frame => frames.push(frame));
+  assert.deepEqual(frames, [{ type: 'beat' }, { type: 'delta', text: 'ok' }]);
 });

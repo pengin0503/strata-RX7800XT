@@ -2,13 +2,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { transform } from 'esbuild';
+import { build } from 'esbuild';
+import { fileURLToPath } from 'node:url';
 async function loadTs(path) {
-  const { code } = await transform(await readFile(new URL(path, import.meta.url), 'utf8'), { loader: 'ts', format: 'esm' });
+  const result = await build({
+    entryPoints: [fileURLToPath(new URL(path, import.meta.url))], bundle: true,
+    write: false, platform: 'node', format: 'esm',
+  });
+  const code = result.outputFiles[0].text;
   return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
 }
 const { tidyAnswer } = await loadTs('../src/lib/answer-text.ts');
-const { appendText } = await loadTs('../src/lib/deliverables.ts').catch(() => ({}));
+const { appendText } = await loadTs('../src/lib/deliverables.ts');
 
 test('a literal <analysis> or <think> wrapper is removed, the words stay', () => {
   assert.equal(tidyAnswer('<analysis>The answer is 4.'), 'The answer is 4.');
@@ -37,7 +42,9 @@ test('streaming: a tag that arrives in pieces is removed once it is complete', (
 
 test('the store applies it to the answer, the ordered pieces and the Markdown export', async () => {
   const store = await readFile(new URL('../src/lib/store.ts', import.meta.url), 'utf8');
-  assert.match(store, /tidyAnswer\(m\.content\+text\)/);   // applyDelta, which the queued pieces go through
+  assert.match(store, /tidyAnswer\(m\.content\s*\+\s*text\)/);   // applyDelta, which the queued pieces go through
   assert.match(store, /m\.role === 'assistant' \? tidyAnswer\(m\.content\) : m\.content\)/);
-  assert.match(await readFile(new URL('../src/lib/deliverables.ts', import.meta.url), 'utf8'), /tidyAnswer\(last\.text \+ text\)/);
+  const split = appendText(undefined, '<ana');
+  assert.deepEqual(appendText(split, 'lysis>回答'), [{ kind: 'text', text: '回答' }]);
+  assert.deepEqual(appendText(undefined, '<think>done'), [{ kind: 'text', text: 'done' }]);
 });

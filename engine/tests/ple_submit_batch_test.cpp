@@ -1,6 +1,7 @@
 // Deterministic mock of the DirectFile boundary: count submissions, not SSD timings.
 // Test both the caller and worker loops with the same Swift Q8_0 row geometry.
 #include "strata/ngram/ple_reader.hpp"
+#include "strata/ngram/ple_prefetch_slots.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -114,4 +115,29 @@ int main() {
         }
     }
     unsetenv("STRATA_PLE_WIDE_SUBMIT");
+    // Real PleReader planning against the same mocked DirectFile boundary:
+    // multiple token keys in one page are deduplicated before I/O submission.
+    for (bool grouped : {false, true}) {
+        mode = Mode::Normal;
+        calls = accepted = peak = max_batch = 0;
+        std::string err;
+        strata::ngram::PleReader reader;
+        CHECK(reader.open("mock", kOffset, 160001536, kDepth, 0, err, false, kRow));
+        using Slots = strata::ngram::PlePrefetchSlots<16,16,320,strata::ngram::PleReader::Ticket>;
+        Slots slots;
+        uint32_t keys[4 * 16];
+        for (unsigned i = 0; i < 4 * 16; ++i) keys[i] = (i % 4) + (i / 16) * 4;
+        if (grouped) CHECK(slots.append(reader, keys, 4, kRow));
+        else for (unsigned t = 0; t < 4; ++t) CHECK(slots.append(reader, keys + t * 16, 1, kRow));
+        CHECK(slots.size() == 4);
+        for (unsigned t : {3u, 1u, 0u, 2u}) {
+            CHECK(slots.collect(reader, t, err));
+            for (unsigned h = 0; h < 16; ++h)
+                for (unsigned j = 0; j < kRow; ++j)
+                    CHECK(slots.raw(t, kRow)[h * kRow + j] == pattern(kOffset + keys[t * 16 + h] * kRow + j));
+        }
+        CHECK(accepted == (grouped ? 1u : 4u));
+        slots.clear();
+        reader.close();
+    }
 }

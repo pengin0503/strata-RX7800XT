@@ -201,6 +201,9 @@ public:
     bool collect(float* out2560, std::string& err);
     /// Non-blocking prefetch of 16 rows for one token into the reader's row cache while the GPU is busy.
     void prefetch_rows(const uint32_t* rows16);
+    /// Coalesce the missing keys of a bounded token window into one Direct reader ticket.
+    /// Existing exact prefetches remain valid; larger/full windows use the per-token fallback.
+    void prefetch_batch(const uint32_t* rows, size_t n_tokens);
     void wait_prefetches();
     /// Plan v0.3 P5: the rows of `n_tokens` tokens (16 each, `rows` token-major) into `out` (2560 floats per token),
     /// as ONE reader request - page dedupe and sort across the whole batch, the reader's full queue depth.  Not

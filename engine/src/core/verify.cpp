@@ -184,13 +184,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (do_ple && T > kVerifyLongT) { err = "verify: PLE window exceeds kVerifyLongT"; return false; }
     uint32_t ple_rows[kVerifyLongT * PLE_N_HEADS];
     if (do_ple) {
+        const bool batch_prefetch = env_on("STRATA_PLE_BATCH_PREFETCH");
         int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
         for (int t = 0; t < T; ++t) {
             ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
             prev[0] = prev[1];
             prev[1] = tokens[t];
-            ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
+            if (!batch_prefetch) ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
         }
+        if (batch_prefetch) ss.ple.table->prefetch_batch(ple_rows, (size_t) T);
         if (strata::core::is_mtp_expert_prefetch_enabled()) {
             static std::atomic<bool> logged_mtp_pf{false};
             if (!logged_mtp_pf.exchange(true, std::memory_order_relaxed)) {

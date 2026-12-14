@@ -48,6 +48,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         std::fill_n(pi + (size_t) t * (size_t) g.idx_q_heads, (size_t) g.idx_q_heads, pos_t);
     }
     if (ss_->ple.ready() && ple_stage()) {
+        const bool batch_prefetch = env_on("STRATA_PLE_BATCH_PREFETCH");
         uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)
         for (int t = 0; t < S; ++t) {
             const SessionState& sx = *slots_[(size_t) rows[t]];
@@ -57,8 +58,9 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
                 prev[1] = tokens[t - 1];
             }
             ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, ple_rows + t * PLE_N_HEADS);
-            ss_->ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
+            if (!batch_prefetch) ss_->ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
         }
+        if (batch_prefetch) ss_->ple.table->prefetch_batch(ple_rows, (size_t) S);
         if (!ss_->ple.table->gather_batch(ple_rows, (size_t) S, h_ple_, err)) return false;
     }
     // Only batch_launch queues an immediate commit graph. Deferred windows

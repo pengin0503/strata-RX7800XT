@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { build, transform } from 'esbuild';
+import { runInNewContext } from 'node:vm';
 
 // a Windows checkout with core.autocrlf (GitHub's runners) has CRLF line ends: the source checks below match LF
 const src = name => readFileSync(new URL(`../src/${name}`, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
@@ -55,7 +56,7 @@ test('#4725 the pending approvals of a chat are listed oldest first, and nothing
 
 test('#4725 the Approve and Deny buttons live in the dock above the message box, and the reply only says that it waits', () => {
   const chat = src('screens/Chat.tsx');
-  assert.match(chat, /<ApprovalDock sessionId=\{session\?\.id\}\/>/);
+  assert.match(chat, /<ApprovalDock sessionId=\{session\?\.id\}\s*\/>/);
   const toolCard = chat.slice(chat.indexOf('function ToolCard'));
   assert.doesNotMatch(toolCard, /\{tr\("(Approve|Deny)"\)\}|resolveTool/,'the card in the reply no longer carries the buttons');
   assert.match(toolCard, /Waiting for your answer below/);
@@ -96,7 +97,9 @@ test('#4748 the shared copy shows its state on the control for about two seconds
   const hook = src('lib/use-copy.ts');
   assert.match(hook, /COPIED_MS = 1800/);
   assert.match(hook, /COPIED_MENU_MS = 900/);
-  assert.match(hook, /if \(ok\) \{\s*setCopied\(true\);/, 'only a copy that worked is shown');
+  assert.match(hook, /if \(ok && mounted\.current\) \{\s*setCopied\(true\);/, 'only a copy that worked is shown');
+  assert.match(hook, /mounted\.current = false; clearTimeout\(timer\.current\)/, 'unmount cancels the pending reset');
+  assert.match(hook, /setTimeout\(\(\) => \{ if \(mounted\.current\) setCopied\(false\); \}, hold\)/);
   const btn = src('components/CopyBtn.tsx');
   assert.match(btn, /data-copied=\{copied \|\| undefined\}/);
   assert.match(btn, /name=\{copied \? 'check' : 'copy'\}/);
@@ -191,10 +194,41 @@ test('#4802 / GUI-FB2 item 3: the progress card shows the step and the numbers o
 });
 
 test('#4802 the elapsed time is counted from the job start and never goes below zero', async () => {
-  const hook = src('lib/use-elapsed.ts');
-  assert.match(hook, /Math\.max\(0, now - start\)/);
-  assert.match(hook, /setInterval\(\(\) => setNow\(Date\.now\(\)\), 1000\)/);
-  assert.match(hook, /return \(\) => clearInterval\(timer\)/);
+  // Drive the real hook without sleeping or changing the process clock.
+  const { code } = await transform(src('lib/use-elapsed.ts'), { loader: 'ts', format: 'cjs' });
+  let now = 1000, cleanup, tick, listener;
+  const updates = [];
+  const hooks = {
+    useEffect(fn) { cleanup = fn(); },
+    useState(init) { return [init(), t => updates.push(t)]; },
+  };
+  const document = {
+    visibilityState: 'visible',
+    addEventListener(name, fn) { assert.equal(name, 'visibilitychange'); listener = fn; },
+    removeEventListener(name, fn) { assert.equal(name, 'visibilitychange'); assert.equal(fn, listener); listener = null; },
+  };
+  const module = { exports: {} };
+  runInNewContext(code, {
+    module, document, require(id) { assert.equal(id, 'react'); return hooks; },
+    Date: { now: () => now, parse: Date.parse },
+    setInterval(fn, ms) { assert.equal(ms, 1000); tick = fn; return 17; },
+    clearInterval(id) { assert.equal(id, 17); tick = null; },
+  });
+  const { useElapsed } = module.exports;
+  assert.equal(useElapsed(undefined), null);
+  assert.equal(useElapsed(new Date(2000).toISOString(), false), 0);
+  assert.equal(tick, undefined);
+  assert.equal(useElapsed(new Date(100).toISOString()), 900);
+  now = 2000; tick();
+  document.visibilityState = 'hidden';
+  now = 3000; tick();
+  assert.deepEqual(updates, [1000, 2000], 'hidden tabs do not update');
+  document.visibilityState = 'visible';
+  now = 4100; listener();
+  assert.deepEqual(updates, [1000, 2000, 4100], 'resume catches up without waiting another second');
+  cleanup();
+  assert.equal(tick, null);
+  assert.equal(listener, null);
 });
 
 test('#4802 the progress card has no new sentence of its own: Stop and Stopping are translated', async () => {
@@ -298,6 +332,7 @@ test('#3723 the new sentences are translated in every language', async () => {
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createAgentBridge } from '../server/agent/agent-bridge.mjs';
+import { createBridgeControls } from '../server/agent/agent-bridge-controls.mjs';
 
 test('#4749 a message for a helper is checked before anything is sent, and an agent that is not running says so', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'strata-helper-msg-'));
@@ -311,10 +346,23 @@ test('#4749 a message for a helper is checked before anything is sent, and an ag
   } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
 });
 
-test('#4749 the bridge uses the Harness own subagents/prompt with the documented request, steer for a working helper, queue for a finished one', () => {
-  const bridge = readFileSync(new URL('../server/agent/agent-bridge.mjs', import.meta.url), 'utf8');
-  assert.match(bridge, /rt\.gw\.rpc\('subagents\/prompt', \{ request: \{ requestId: `helper-\$\{randomUUID\(\)\}`, parentSessionId: parent, childSessionId: String\(helperId\), mode: 'continuable', delivery: delivery === 'steer' \? 'steer' : 'queue', content: \[\{ type: 'text', text: clean \}\] \} \}\)/);
-  const index = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
+test('#4749 the bridge uses the Harness own subagents/prompt with the documented request, steer for a working helper, queue for a finished one', async () => {
+  const sent = [];
+  const rt = { hp: { running: true }, gw: { async rpc(method, args) { sent.push({ method, args }); return { messageId: 'receipt' }; } } };
+  const controls = createBridgeControls({ allowWork() {}, getRt: () => rt, sessionMap: { c: { sessionId: 'parent' } }, chat: () => ({}), log() {} });
+  for (const delivery of ['steer', 'queue']) {
+    const result = await controls.messageHelper({ chatId: 'c', helperId: 'child', text: '  use ISO dates ', delivery });
+    assert.deepEqual(result, { ok: true, messageId: 'receipt', delivery });
+    const { method, args } = sent.at(-1);
+    assert.equal(method, 'subagents/prompt');
+    const { requestId } = args.request;
+    assert.match(requestId, /^helper-[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i);
+    assert.deepEqual(args, { request: { requestId, parentSessionId: 'parent', childSessionId: 'child',
+      mode: 'continuable', delivery, content: [{ type: 'text', text: 'use ISO dates' }] } });
+  }
+  assert.equal(sent.length, 2);
+  assert.notEqual(sent[0].args.request.requestId, sent[1].args.request.requestId);
+  const index = readFileSync(new URL('../server/index-routes-agent.mjs', import.meta.url), 'utf8');
   assert.match(index, /path === '\/api\/chat\/helper' && method === 'POST'/);
   const row = src('components/SubagentRow.tsx');
   assert.match(row, /const delivery = a\.status === 'working' \? 'steer' : 'queue'/);
@@ -339,7 +387,7 @@ test('a native helper window has a bounded scroll surface and opens its work log
   assert.match(css, /\.helper-window \{ height: 100%; min-height: 0; \}/);
   assert.match(css, /\.helper-window \.main__body \{ min-height: 0; overflow-y: auto; overscroll-behavior: contain; \}/);
   assert.match(css, /\.subagent-row\[data-panel\] \.subagent-log \{ max-height: min\(52dvh, 36rem\); overflow-y: auto; overscroll-behavior: contain; \}/);
-  assert.match(row, /const logRevision = JSON\.stringify\(a\.steps \?\? \[\]\);/, 'a merged live text step still changes the scroll dependency');
+  assert.match(row, /const logRevision = \(\(\) => \{\s*try \{ return JSON\.stringify\(a\.steps \?\? \[\]\); \}\s*catch \{ return String\(a\.steps\?\.length \?\? 0\); \}/, 'a merged live text step still changes the scroll dependency');
   assert.match(row, /useLayoutEffect\(\(\) => \{[\s\S]*?if \(seenLog\.current === null \|\| followLog\.current\)\s*log\.scrollTop = log\.scrollHeight;[\s\S]*?\}, \[log, logRevision, panel\]\);/, 'the first paint and every visible log revision follow the current work');
   assert.match(row, /followLog\.current = log\.scrollHeight - log\.scrollTop - log\.clientHeight < 24;/, 'manual review of older output disables follow mode');
 });
@@ -473,15 +521,30 @@ test('#4244 the page side: the card needs every question answered, and sends the
   assert.deepEqual(toAnswers(ask.questions, { q1: { selected: [], custom: ' mine ' }, q2: { selected: ['A'], custom: '' } }), [{ id: 'q1', selected: [], custom: 'mine' }, { id: 'q2', selected: ['A'] }]);
 });
 
-test('#4244 the tool is offered again, as the group "Questions for you", and the bridge answers through the Harness result', () => {
+test('#4244 the tool is offered again, as the group "Questions for you", and the bridge answers through the Harness result', async () => {
   const preset = readFileSync(new URL('../server/agent/preset.mjs', import.meta.url), 'utf8');
   assert.match(preset, /export const REMOVED_PLUGIN_IDS = \['tool-schedule', 'planning'\];/);
   assert.match(preset, /\{ id: 'tool-ask-user', name: '@deepseek-ai\/dsh-tool-ask-user' \}/);
   const catalog = readFileSync(new URL('../server/agent/tools-catalog.mjs', import.meta.url), 'utf8');
   assert.match(catalog, /id: 'questions'[^\n]*plugins: \['tool-ask-user'\]/);
-  const bridge = readFileSync(new URL('../server/agent/agent-bridge.mjs', import.meta.url), 'utf8');
-  assert.match(bridge, /await rt\.gw\.answerEvent\(\{ clientId: entry\.clientId \?\? rt\.clientId, eventId: entry\.eventId, outcome \}\);/);
-  assert.match(bridge, /if \(!turn \|\| turn\.finished \|\| turn\.stopping \|\| turn\.plan \|\| !turn\.announceQuestion \|\| !items\.length\) \{\s*void runtime\.gw\.answerEvent\(\{ clientId: runtime\.clientId, eventId: value\.eventId, outcome: 'next' \}\)/, 'a stopping or unattended chat or an empty request is still declared unanswerable');
+  const sent = [], questions = new Map();
+  const rt = { clientId: 'current', hp: { running: true }, gw: { async answerEvent(event) { sent.push(event); } } };
+  const controls = createBridgeControls({ allowWork() {}, getRt: () => rt, questions, pending: new Map(), chats: new Map(), scheduleIdleReap() {} });
+  const answers = [{ id: 'q', selected: ['Red'] }];
+  questions.set('c:first', { clientId: 'sender', eventId: 'event1', items: [{ id: 'q', options: [{ label: 'Red' }] }] });
+  questions.set('c:second', { eventId: 'event2' });
+  const send = rt.gw.answerEvent;
+  rt.gw.answerEvent = async () => { throw new Error('gateway offline'); };
+  await assert.rejects(controls.answerQuestion({ chatId: 'c', callId: 'first', answers }), /gateway offline/);
+  assert.ok(questions.has('c:first'), 'do not consume a question until the gateway accepts its answer');
+  rt.gw.answerEvent = send;
+  await controls.answerQuestion({ chatId: 'c', callId: 'first', answers });
+  await controls.answerQuestion({ chatId: 'c', callId: 'second', skip: true });
+  assert.deepEqual(sent, [
+    { eventId: 'event1', clientId: 'sender', outcome: { answers } },
+    { eventId: 'event2', clientId: 'current', outcome: 'next' },
+  ]);
+  assert.equal(questions.size, 0);
   const gateway = readFileSync(new URL('../server/agent/gateway-client.mjs', import.meta.url), 'utf8');
   assert.match(gateway, /const wire = outcome === 'next' \? \{ kind: 'next' \} : \{ kind: 'result', value: outcome \};/, 'a structured answer travels as the result value');
   assert.match(src('components/ApprovalCard.tsx'), /asks\.map\(a => <QuestionCard key=\{a\.callId\} sessionId=\{sessionId!\} ask=\{a\}\/>\)/);
@@ -503,7 +566,7 @@ test('#3818 the transcript lets go of the newest token while the reader has word
 });
 
 test('#4244/#7265 an unattended plan step or loop still declines questions while an interactive goal routes them to the user', () => {
-  const bridge = readFileSync(new URL('../server/agent/agent-bridge.mjs', import.meta.url), 'utf8');
+  const bridge = readFileSync(new URL('../server/agent/agent-bridge-runtime.mjs', import.meta.url), 'utf8');
   assert.match(bridge, /if \(!turn \|\| turn\.finished \|\| turn\.stopping \|\| turn\.plan \|\| !turn\.announceQuestion \|\| !items\.length\) \{\s*void runtime\.gw\.answerEvent\(\{ clientId: runtime\.clientId, eventId: value\.eventId, outcome: 'next' \}\)/);
   assert.match(src('lib/store.ts'), /if \(ask && loopScheduler\.isRunning\(sessionId\)\) \{ void answerAgentAsk\(sessionId, ask\.callId, null\)\.catch\(\(\) => \{\}\); return; \}/);
 });

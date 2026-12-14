@@ -188,7 +188,7 @@ test('the tune dialog also runs without pictures and saves nothing when the engi
   assert.match(models, /vision=\{selectedSize\.images \? vision : 'no'\} visionUnavailable=\{noReader\}/);
   assert.match(read('src/components/NativeTune.tsx'), /\.\.\.\(visionUnavailable \? \{ visionUnavailable: true \} : \{\}\)/);
   const host = read('server/native-control.mjs');
-  assert.match(host, /vision:\(isHy4\(current\.config\)\|\|isInkling\(current\.config\)\|\|current\.config\.vision\)\?args\.vision:'no',\.\.\.\(args\.visionUnavailable===true\?\{visionUnavailable:true\}:\{\}\)/);
+  assert.match(host, /vision:\(isHy4\(current\.config\)\|\|isInkling\(current\.config\)\|\|current\.config\.vision\)\?args\.vision:'no',\s*\.\.\.\(args\.visionUnavailable\s*===\s*true\s*\?\s*\{\s*visionUnavailable:\s*true\s*\}\s*:\s*\{\}\)/);
   assert.match(host, /args\.contextChosen===true\|\|JSON\.stringify\(cfg\[USER_KEY\]/, 'a load that carries the context marker writes it to the saved settings');
 });
 
@@ -199,7 +199,8 @@ test('owner 11-01 (second decision): 128K on every card and in first-run setup',
   assert.equal(openingContext(8192, [8192, 32768, 131072]), 8192, 'an 8K is a choice (Terminal setups for small cards write it)');
   const guided = read('src/components/GuidedSetup.tsx');
   assert.ok(!/fixedContext/.test(guided) && !/\[8192\]/.test(guided), 'no model is fixed at 8K in first-run setup');
-  assert.match(guided, /options=\{contextList\.map\(n =>/);
+  assert.match(guided, /const context = pickedContext \?\? defaultContext\(contextList\);/);
+  assert.match(guided, /options=\{contextList\.filter\(n => Number\.isFinite\(n\) && n > 0\)\.map\(n =>/);
 });
 
 test('10 (live file write): message.drafts is drawn through the open activity line: file, growing size, the tail only if it reads well, no jumps', async () => {

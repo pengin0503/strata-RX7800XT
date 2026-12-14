@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { createAgentAndOpenAiRoutes } from '../server/index-routes-agent.mjs';
 import { createAgentBridge } from '../server/agent/agent-bridge.mjs';
 
 /**
@@ -38,11 +39,27 @@ test('a second resume has nothing to lift', async () => {
   } finally { await b.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('the host route resumes only when no "Update Strata" job is running; the page offers it as a button and as /resume-agents', () => {
-  const index = src('../server/index.mjs');
-  const route = index.slice(index.indexOf("path === '/api/chat/resume-after-update'"));
-  assert.match(route.slice(0, 600), /j\.kind === 'update-strata' && j\.state === 'running'\)\) return error\(res, 409/);
-  assert.match(route.slice(0, 700), /agent\.resumeAfterUpdate\(\)/);
+test('the host route resumes only when no "Update Strata" job is running; the page offers it as a button and as /resume-agents', async () => {
+  const jobs = [{ kind: 'other', state: 'running' }, { kind: 'update-strata', state: 'running' }];
+  let calls = 0;
+  const { handleAgentApi } = createAgentAndOpenAiRoutes({
+    shellNotifier: null, llmProxy: {}, native: { state: () => ({ jobs }) },
+    agent: { async resumeAfterUpdate() { calls++; return { resumed: true }; } },
+  });
+  async function resume() {
+    const res = { writeHead(status) { this.status = status; }, end(text) { this.body = JSON.parse(text); } };
+    await handleAgentApi({}, res, '/api/chat/resume-after-update', 'POST');
+    return res;
+  }
+  const blocked = await resume();
+  assert.equal(blocked.status, 409);
+  assert.match(blocked.body.error, /update is running/i);
+  assert.equal(calls, 0, 'do not resume under an active update');
+  jobs[1].state = 'done';
+  const allowed = await resume();
+  assert.equal(allowed.status, 200);
+  assert.deepEqual(allowed.body, { resumed: true });
+  assert.equal(calls, 1, 'an unrelated running job does not block resume');
   const chat = src('../src/screens/Chat.tsx'), pauseLib = src('../src/lib/agent-pause.ts'), card = src('../src/components/SidebarUpdateCard.tsx');
   assert.match(pauseLib, /api\.post\('\/api\/chat\/resume-after-update'/);
   assert.match(chat, /text === '\/resume-agents'/);

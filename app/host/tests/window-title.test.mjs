@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync, readdirSync, statSync} from 'node:fs';
 import {resolve, join} from 'node:path';
+import { createStaticHandler } from '../server/index-static.mjs';
 import { formatWindowTitle } from '../src/lib/app-version.ts';
 
 const root = resolve(import.meta.dirname, '..');
@@ -14,9 +15,14 @@ test('formatWindowTitle shows app and engine versions cleanly', () => {
   assert.equal(formatWindowTitle('0.2.23', '0.1.70'), 'Strata v0.2.23 · Engine 0.1.70');
 });
 
-test('the static HTML shell starts with Strata and only App.tsx syncs document.title', () => {
+test('the static HTML shell starts with Strata and only App.tsx syncs document.title', async () => {
   assert.match(read('index.html'), /<title>Strata<\/title>/);
-  assert.match(read('server/index.mjs'), /<title>Strata<\/title>/);
+  assert.match(read('server/index.mjs'), /const staticFile = createStaticHandler\(\{ distDir: DIST, guard \}\)/);
+  const staticFile = createStaticHandler({ distDir: join(root, 'tests', 'missing-dist-window-title') });
+  const res = { writeHead(status) { this.status = status; }, end(html) { this.html = html; } };
+  await staticFile({}, res, '/');
+  assert.equal(res.status, 200);
+  assert.match(res.html, /<title>Strata<\/title>/);
   assert.match(read('../desktop/src-tauri/src/main.rs'), /WebviewWindowBuilder::new\(app, "main"[^\n]*\.title\("Strata"\)/);
   const hits = [];
   const walk = (dir) => {

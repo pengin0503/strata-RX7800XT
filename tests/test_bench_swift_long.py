@@ -1,8 +1,11 @@
 """Native Swift long suite: synthetic GGUF headers and a real child, no GPU."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -88,6 +91,150 @@ class SwiftLong(fixtures.SwiftFiles):
             path.write_text(json.dumps(obj))
         self.args = [arg for k, v in p.items() for arg in ("--" + k, str(v))]
         self.args += ["--arm", "guard"]
+
+    def binary_pair(self):
+        a = self.paths["binary"]
+        b = a.with_name("candidate strata")
+        for binary, treatment in ((a, False), (b, True)):
+            binary.write_text(ENGINE.replace(
+                "treatment = os.environ['STRATA_VERIFY_FUSED_GUARD'] == '1'",
+                "assert 'STRATA_VERIFY_FUSED_GUARD' not in os.environ\n"
+                "assert os.environ['STRATA_HC_Q8'] == os.environ['STRATA_KV_FP8'] == '0'\n"
+                f"treatment = {treatment}"))
+            binary.chmod(0o700)
+        return a, b, self.args[:-2] + ["--candidate-binary", str(b)]
+
+    def test_binary_mode_rejects_aliases_and_mixed_contrasts_before_launch(self):
+        a, b, args = self.binary_pair()
+        with patch.object(suite.bench.subprocess, "run", side_effect=AssertionError("launched")):
+            with self.assertRaises(SystemExit):
+                suite.main(args + ["--arm", "guard"])
+            hidden_mix = b.with_name("strata-mix")
+            b.rename(hidden_mix)
+            b.symlink_to(hidden_mix)
+            self.assertEqual(suite.main(args), 1)
+            b.unlink()
+            b.write_bytes(hidden_mix.read_bytes())
+            self.assertEqual(suite.main(args), 1)  # non-executable candidate
+            b.chmod(0o700)
+            b.write_bytes(a.read_bytes())
+            for path in (a, b):
+                with self.subTest(path=path):
+                    self.assertEqual(suite.main(args[:-1] + [str(path)]), 1)
+            self.assertFalse(self.paths["out"].exists())
+
+    def test_binary_suite_launches_distinct_executables_under_identical_conditions(self):
+        a, b, args = self.binary_pair()
+        p = self.paths
+        # At the ordinary report's hashing cutoff, the binary contrast still
+        # pins all MTP bytes. The fixture is a sparse file.
+        with (p["mtp"] / "experts.bin").open("r+b") as f:
+            f.truncate(128 << 20)
+        preview = subprocess.run([sys.executable, "-B", suite.__file__, *args, "--dry-run"],
+                                 capture_output=True, check=True)
+        plan = p["out"].with_name("preview.json")
+        plan.write_bytes(preview.stdout)
+        self.assertFalse(p["out"].exists())
+        expected = {side: hashlib.sha256(path.read_bytes()).hexdigest()
+                    for side, path in (("A", a), ("B", b))}
+        with patch.dict(os.environ, {"STRATA_VERIFY_FUSED_GUARD": "1"}), \
+                patch.object(suite.bench, "swap", return_value=(0, 0, 0)), \
+                patch.object(suite.bench, "swap_used_kib", return_value=0), \
+                patch.object(suite.bench, "sha", wraps=suite.bench.sha) as sha:
+            self.assertEqual(suite.main(args + ["--require-plan", str(plan)]), 0, self.stderr.getvalue())
+        result = json.loads((p["out"] / "suite.json").read_text())
+        self.assertEqual(result["verified_dry_run_sha256"], hashlib.sha256(preview.stdout).hexdigest())
+        self.assertEqual(result["arm"], "binary")
+        self.assertEqual(result["binary_sha256_by_side"], expected)
+        self.assertEqual(result["env"]["A"], result["env"]["B"])
+        self.assertFalse(result["adoption"])
+        self.assertFalse(result["launch_scope"]["storage_cold_measured"])
+        self.assertFalse(result["launch_scope"]["warm_process_measured"])
+        self.assertIn("ja.decode_ms", result["screen"]["untraced_regressions"])
+        self.assertIn("long_8192@8192", result["screen"]["trace_slowdowns"])
+        for path in (a, b, p["native"], p["ple"], p["mtp"] / "experts.bin",
+                     p["profile"], p["vocab"], p["pack"] / "experts.bin", p["ja"], p["code"], p["long"]):
+            self.assertEqual(sum(call.args[0] == path for call in sha.call_args_list), 1)
+            self.assertEqual(result["input_sha256"][str(path)], suite.bench.sha(path))
+        for item in result["plan"]:
+            first, second = (item["commands"][side] for side in "AB")
+            self.assertEqual((first[0], second[0]), (str(a), str(b)))
+            self.assertEqual(first[1:], second[1:])
+            report = json.loads((p["out"] / item["name"] / "report.json").read_text())
+            self.assertEqual(report["commands"], item["commands"])
+            self.assertEqual(report["quality_kl"], [0] * 8)
+            self.assertEqual(result["quality_kl"][item["name"]], report["quality_kl"])
+            self.assertEqual(report["gates"]["kld"]["limit"], 0.006)
+            self.assertTrue(report["gates"]["zero_ssd"]["pass"])
+            self.assertEqual("".join(r["side"] for r in report["runs"]), "ABBAAB")
+            case = result["cases"][item["name"].removesuffix("_trace")]
+            for run in report["quality_runs"] + report["runs"]:
+                self.assertEqual(run["binary_sha256"], expected[run["side"]])
+            for run in report["runs"]:
+                self.assertEqual(run["output_sha256_le_i32"], case["output_sha256_le_i32"])
+
+    def test_dry_run_pin_rejects_changed_inputs_builds_or_settings_before_launch(self):
+        a, b, args = self.binary_pair()
+        p = self.paths
+        plan = a.with_name("preview.json")
+        with patch.object(suite.bench.subprocess, "run", side_effect=AssertionError("launched")):
+            self.assertEqual(suite.main(args + ["--dry-run"]), 0)
+            plan.write_text(self.stdout.getvalue())
+            pinned = args + ["--require-plan", str(plan)]
+            for path in (a, b, p["ple"], p["code"], p["mtp"] / "dense.bin"):
+                data = path.read_bytes()
+                with self.subTest(path=path):
+                    path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+                    self.assertEqual(suite.main(pinned), 1)
+                    self.assertIn("dry-run plan", self.stderr.getvalue())
+                    self.stderr.seek(0)
+                    self.stderr.truncate()
+                path.write_bytes(data)
+            self.assertEqual(suite.main(pinned + ["--repeats", "4"]), 1)
+            with patch.dict(os.environ, {"ROCR_VISIBLE_DEVICES": "other"}):
+                self.assertEqual(suite.main(pinned), 1)
+            self.assertFalse(p["out"].exists())
+
+    def test_binary_drift_and_same_size_input_edits_are_fatal(self):
+        a, b, args = self.binary_pair()
+        source = a.read_text()
+        for name in ("binary", "ple", "long"):
+            path = b if name == "binary" else self.paths[name]
+            original = path.read_bytes()
+            out = self.paths["out"].with_name("drift-" + name)
+            a.write_text(source + f"\np=Path({str(path)!r})\n"
+                         "s=p.stat()\np.write_bytes(b'X'+p.read_bytes()[1:])\n"
+                         "os.utime(p, ns=(s.st_atime_ns,s.st_mtime_ns))\n")
+            with self.subTest(name=name), patch.object(suite.bench, "swap", return_value=(0, 0, 0)), \
+                    patch.object(suite.bench, "swap_used_kib", return_value=0):
+                self.stderr.seek(0)
+                self.stderr.truncate()
+                self.assertEqual(suite.main(args + ["--out", str(out)]), 1)
+                self.assertIn("input changed", self.stderr.getvalue())
+                self.assertFalse((out / "ja" / "quality-B.log").exists())
+                self.assertFalse((out / "suite.json").exists())
+            path.write_bytes(original)
+
+    def test_binary_kld_repeated_and_traced_output_divergence_abort(self):
+        _, b, args = self.binary_pair()
+        original = b.read_text()
+        for i, (old, new, reason) in enumerate((
+            ("bytes(248320 * 4)", "struct.pack('<f', 20) + bytes(248319 * 4)", "KL"),
+            ("str(i % 23)", "str(42 if i == 255 and Path(__file__).with_suffix('.seen').exists() else i % 23)",
+             "greedy output"),
+            ("str(i % 23)", "str(42 if trace and i == 2047 else i % 23)", "tracing modes"),
+        )):
+            out = self.paths["out"].with_name(f"diverged{i}")
+            b.write_text(original.replace(old, new) + "\nif not quality: Path(__file__).with_suffix('.seen').touch()\n")
+            with self.subTest(reason=reason), patch.object(suite.bench, "swap", return_value=(0, 0, 0)), \
+                    patch.object(suite.bench, "swap_used_kib", return_value=0):
+                self.stderr.seek(0)
+                self.stderr.truncate()
+                self.assertEqual(suite.main(args + ["--out", str(out)]), 1)
+                self.assertIn(reason, self.stderr.getvalue())
+                if reason == "greedy output":
+                    self.assertTrue((out / "ja" / "2-B.log").exists())
+                self.assertFalse((out / "suite.json").exists())
 
     def test_preview_preserves_full_prompts_budgets_and_untraced_controls(self):
         with patch.object(suite.bench.subprocess, "run", side_effect=AssertionError("engine launched")):

@@ -189,6 +189,24 @@ struct Pending {
     DevicePtr packed;   // STRATA_Q8_PACKED=1 copy, or null
     bool inplace_packed = false;
 };
+// Scope ends before the source mapping goes away. Stream creation can fail:
+// nullptr then denotes a real (default) stream, not the absence of copies.
+struct ShardUploads {
+    cudaStream_t stream;
+    bool dirty = false;
+    cudaError_t copy(void* dst, const void* src, size_t bytes) {
+        const auto status = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream);
+        if (status == cudaSuccess) dirty = true;
+        return status;
+    }
+    cudaError_t sync() {
+        if (!dirty) return cudaSuccess;
+        const auto status = cudaStreamSynchronize(stream);
+        if (status == cudaSuccess) dirty = false;
+        return status;
+    }
+    ~ShardUploads() { (void) sync(); }
+};
 }
 
 bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key,
@@ -220,7 +238,8 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
         const bool hc_q8 = hc_q8_env();
         const bool hc_q8_inject = hc_q8 && hc_q8_inject_env();
         const bool hc_stage_local = hc_q8 && hc_q8_stage_local();
-        std::set<std::string> seen, hc_seen;
+        std::set<const WeightRef*> seen;
+        std::set<std::string> hc_seen;
         uint64_t total = 0;
         auto in_stage = [&](const std::string& name) {
             const int64_t l = blk_layer_index(name);
@@ -242,13 +261,15 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
                 }
                 if (!eligible(tensor, include_ple_key)) continue;
                 if (tensor.name.find("ple") == std::string::npos && !in_stage(tensor.name)) continue;
-                if (!seen.insert(tensor.name).second) continue;
                 auto found = table.table_.find(tensor.name);
                 if (found == table.table_.end()) {
                     err = "native dense: tensor absent from canonical table: " + tensor.name;
                     return false;
                 }
                 const auto& ref = found->second;
+                // GgufFile already rejects duplicate names within one directory.
+                // The canonical map owns one stable entry per name across shards.
+                if (shards.size() > 1 && !seen.insert(&ref).second) continue;
                 if (bf16_as_q8_0(tensor, ref)) {   // #4741
                     total += alloc_bytes(q8_0_matrix_bytes(ref.ne0, ref.ne1));
                     continue;
@@ -395,7 +416,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         std::vector<uint8_t> pack_host;
         std::vector<uint8_t> q8_buf;
         std::vector<uint16_t> bf16_host;
-        std::set<std::string> seen;
+        std::set<const WeightRef*> seen;
         int max_in = 0;
         uint64_t total = 0, hc_q8_bytes = 0, allocated = 0, hc_q8_skipped_bytes = 0, hc_q8_skipped = 0;
         const bool dense_27b_guard = qwen4_27b_dense_vram_guard_enabled();
@@ -424,11 +445,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         std::set<uint64_t> split_numbers;
         bool have_architecture = false;
         for (const auto& path : shards) {
-            strata::GgufFile gguf(path);
-            struct StreamSyncGuard {
-                cudaStream_t s = nullptr;
-                ~StreamSyncGuard() { if (s != nullptr) (void) cudaStreamSynchronize(s); }
-            } gguf_sync{up_stream.s};
+            strata::GgufFile gguf(path, strata::GgufFile::Mapping::OnPayload);
+            ShardUploads uploads{up_stream.s};
             const auto* count = gguf.get("split.count");
             const auto* number = gguf.get("split.no");
             const auto* tensors = gguf.get("split.tensors.count");
@@ -450,12 +468,20 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             if (number && !split_numbers.insert(number->u).second) {
                 err = "native dense: duplicate split shard number"; return false;
             }
+            const auto& directory = gguf.tensors();
+            // Ordered directories already give the next higher offset in O(1).
+            // Fall back for arbitrary order, including ties: diagnose duplicates
+            // before issuing any hints, just as in the original sorted walk.
             std::vector<uint64_t> offsets;
-            offsets.reserve(gguf.tensors().size());
-            for (const auto& tensor : gguf.tensors()) offsets.push_back(tensor.offset);
-            std::sort(offsets.begin(), offsets.end());
-            if (std::adjacent_find(offsets.begin(), offsets.end()) != offsets.end()) {
-                err = "native dense: tensor payload offsets overlap"; return false;
+            if (std::adjacent_find(directory.begin(), directory.end(), [](const auto& a, const auto& b) {
+                    return a.offset >= b.offset;
+                }) != directory.end()) {
+                offsets.reserve(directory.size());
+                for (const auto& tensor : directory) offsets.push_back(tensor.offset);
+                std::sort(offsets.begin(), offsets.end());
+                if (std::adjacent_find(offsets.begin(), offsets.end()) != offsets.end()) {
+                    err = "native dense: tensor payload offsets overlap"; return false;
+                }
             }
             // Validate every directory span, including tensors we do not upload:
             // an ignored tensor must not overlap the native matrix that follows it.
@@ -463,7 +489,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 err = "native dense: truncated GGUF header"; return false;
             }
             const uint64_t payload = gguf.file_size() - gguf.data_start();
-            for (const auto& tensor : gguf.tensors()) {
+            // Borrow only for this open shard, never across a reload. Keep order
+            // and defer canonical-table errors until all payload spans validate.
+            struct Projection { const TensorInfo* tensor; WeightRef* ref; };
+            std::vector<Projection> projections;
+            projections.reserve(std::min<size_t>(directory.size(), 256));
+            for (size_t i = 0; i < directory.size(); ++i) {
+                const auto& tensor = directory[i];
                 int block_elements = 0, block_bytes = 0;
                 uint64_t elements = 1;
                 if (tensor.shape.empty() || !strata::block_geometry(tensor.type, block_elements, block_bytes) ||
@@ -484,26 +516,35 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (tensor.offset > payload || bytes > payload - tensor.offset) {
                     err = "native dense: truncated payload " + tensor.name; return false;
                 }
-                const auto next = std::upper_bound(offsets.begin(), offsets.end(), tensor.offset);
-                if (next != offsets.end() && bytes > *next - tensor.offset) {
+                uint64_t limit = payload;
+                if (offsets.empty()) {
+                    if (i + 1 < directory.size()) limit = directory[i + 1].offset;
+                } else {
+                    const auto next = std::upper_bound(offsets.begin(), offsets.end(), tensor.offset);
+                    if (next != offsets.end()) limit = *next;
+                }
+                if (bytes > limit - tensor.offset) {
                     err = "native dense: overlapping payload " + tensor.name; return false;
                 }
-                // the uploads below read these: ask for them now so the reads overlap
-                if (eligible(tensor, include_ple_key) && !outside(tensor.name) &&
-                    strata::kernels::native_mmvq_supported(tensor.type))
-                    strata::platform::advise_willneed(gguf.tensor_data(tensor), bytes);
-            }
-            for (const auto& tensor : gguf.tensors()) {
                 if (!eligible(tensor, include_ple_key) || outside(tensor.name)) continue;
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
-                if (!seen.insert(tensor.name).second) {
-                    err = "native dense: duplicate tensor " + tensor.name; return false;
-                }
                 auto found = table.table_.find(tensor.name);
-                if (found == table.table_.end()) {
+                auto* ref = found == table.table_.end() ? nullptr : &found->second;
+                projections.push_back({&tensor, ref});
+                // Do not fault another stage's matrices or the GGUF key when
+                // --compat-bf16 keeps the canonical PLE key in the arena.
+                if (ref && ref->quantized() && strata::kernels::native_mmvq_supported(tensor.type))
+                    strata::platform::advise_willneed(gguf.tensor_data(tensor), bytes);
+            }
+            for (const auto& projection : projections) {
+                const auto& tensor = *projection.tensor;
+                if (!projection.ref) {
                     err = "native dense: tensor absent from canonical table: " + tensor.name; return false;
                 }
-                auto& ref = found->second;
+                auto& ref = *projection.ref;
+                if (shards.size() > 1 && !seen.insert(&ref).second) {
+                    err = "native dense: duplicate tensor " + tensor.name; return false;
+                }
                 if (ref.native_data) { err = "native dense: override already attached"; return false; }
                 if (bf16_as_q8_0(tensor, ref)) {   // #4741: a BF16 projection of the pack, served as Q8_0
                     const uint64_t n = (uint64_t) ref.ne0 * (uint64_t) ref.ne1;
@@ -513,8 +554,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     auto status = cudaMalloc(&allocation, q8_buf.size());
                     DevicePtr data(allocation);
                     if (status == cudaSuccess) {
-                        status = cudaMemcpyAsync(data.get(), q8_buf.data(), q8_buf.size(), cudaMemcpyHostToDevice, up_stream.s);
-                        if (status == cudaSuccess) status = cudaStreamSynchronize(up_stream.s);
+                        status = uploads.copy(data.get(), q8_buf.data(), q8_buf.size());
+                        if (status == cudaSuccess) status = uploads.sync();
                     }
                     if (status != cudaSuccess) {
                         err = "native dense upload " + tensor.name + ": " + cudaGetErrorString(status); return false;
@@ -553,10 +594,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         pack_host.resize(bytes);
                         strata::kernels::native_q8_0_pack_host(gguf.tensor_data(tensor), pack_host.data(), (int) ref.ne0,
                                                                (int) ref.ne1);
-                        status = cudaMemcpyAsync(data.get(), pack_host.data(), bytes, cudaMemcpyHostToDevice, up_stream.s);
-                        if (status == cudaSuccess) status = cudaStreamSynchronize(up_stream.s);
+                        status = uploads.copy(data.get(), pack_host.data(), bytes);
+                        if (status == cudaSuccess) status = uploads.sync();
                     } else {
-                        status = cudaMemcpyAsync(data.get(), gguf.tensor_data(tensor), bytes, cudaMemcpyHostToDevice, up_stream.s);
+                        status = uploads.copy(data.get(), gguf.tensor_data(tensor), bytes);
                     }
                 }
                 if (status != cudaSuccess) {
@@ -584,8 +625,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     auto packed_status = cudaMalloc(&packed_allocation, bytes);
                     packed.reset(packed_allocation);
                     if (packed_status == cudaSuccess) {
-                        packed_status = cudaMemcpyAsync(packed.get(), pack_host.data(), bytes, cudaMemcpyHostToDevice, up_stream.s);
-                        if (packed_status == cudaSuccess) packed_status = cudaStreamSynchronize(up_stream.s);
+                        packed_status = uploads.copy(packed.get(), pack_host.data(), bytes);
+                        if (packed_status == cudaSuccess) packed_status = uploads.sync();
                     }
                     if (packed_status != cudaSuccess) {
                         err = "native dense packed upload " + tensor.name + ": " + cudaGetErrorString(packed_status);
@@ -624,12 +665,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     const uint64_t bytes = q8_0_matrix_bytes(ref.ne0, ref.ne1);
                     if (bytes == 0) { err = "native dense (STRATA_HC_Q8): size overflow " + tensor.name; return false; }
                     void* p = nullptr;
-                    if (f32_inject) q8_0_of_into((const float*) gguf.tensor_data(tensor), (uint64_t) ref.ne0 * (uint64_t) ref.ne1, q8_buf);
+                    // A deferred mmap may throw; resolve it before the raw device allocation.
+                    const auto* source = gguf.tensor_data(tensor);
+                    if (f32_inject) q8_0_of_into((const float*) source, (uint64_t) ref.ne0 * (uint64_t) ref.ne1, q8_buf);
                     auto hc_st = cudaMalloc(&p, bytes);
                     if (hc_st == cudaSuccess) {
-                        hc_st = cudaMemcpyAsync(p, f32_inject ? (const void*) q8_buf.data() : gguf.tensor_data(tensor), bytes,
-                                                cudaMemcpyHostToDevice, up_stream.s);
-                        if (hc_st == cudaSuccess && f32_inject) hc_st = cudaStreamSynchronize(up_stream.s);
+                        hc_st = uploads.copy(p, f32_inject ? q8_buf.data() : source, bytes);
+                        if (hc_st == cudaSuccess && f32_inject) hc_st = uploads.sync();
                     }
                     if (hc_st != cudaSuccess) {
                         if (p) cudaFree(p);
@@ -642,7 +684,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     allocated += alloc_bytes(bytes);
                     strata::core::manifest::instance().tensors("dense_hc_q8_copy", f32_inject ? "F32->Q8_0" : "Q8_0", 1, bytes);
                 }
-            if (cudaStreamSynchronize(up_stream.s) != cudaSuccess) {
+            if (uploads.sync() != cudaSuccess) {
                 err = "native dense: shard async upload sync failed";
                 return false;
             }

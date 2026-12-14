@@ -143,6 +143,19 @@ class TestCiHardwareFreeAll(unittest.TestCase):
             {"tests_ran": 6, "failures": 0, "errors": 0, "skipped": 2},
         )
 
+    def test_expected_failures_never_overwrite_actual_unittest_failures(self) -> None:
+        for footer, failures, errors, skipped in (
+            ("FAILED (failures=4, skipped=18, expected failures=9)", 4, 0, 18),
+            ("FAILED (errors=2, expected failures=9, unexpected successes=1)", 0, 2, 0),
+            ("OK (skipped=18, expected failures=9)", 0, 0, 18),
+            ("OK (expected failures=9)", 0, 0, 0),
+            ("OK", 0, 0, 0),
+        ):
+            with self.subTest(footer=footer):
+                counts = self.mod._parse_unittest_counts(f"Ran 50 tests in 1.0s\n\n{footer}\n")
+                self.assertEqual(counts, {"tests_ran": 50, "failures": failures,
+                                          "errors": errors, "skipped": skipped})
+
     def test_empty_or_all_skipped_unittest_does_not_pass(self) -> None:
         for footer in ("Ran 0 tests in 0.000s\n\nOK\n",
                        "Ran 1 test in 0.000s\n\nOK (skipped=1)\n", ""):

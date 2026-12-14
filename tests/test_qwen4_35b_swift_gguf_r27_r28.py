@@ -74,7 +74,17 @@ class TestQwen435BSwiftGgufR27R28(unittest.TestCase):
         self.assertIn("load_v4_prescaled<KV_MODE, NT_KV>", qsa_dec)
         qsa_wmma = (ROOT / "engine/src/kernels/cuda/qsa_prompt_attn_wmma.cuh").read_text()
         self.assertIn("const float ksc_other = __int_as_float(__builtin_amdgcn_permlanex16(", qsa_wmma)
-        self.assertIn("S.vs[warp][lane] = cd.vsc * vup;", qsa_wmma)
+        # R35 defers half conversion until after softmax. A missing row and a
+        # non-finite scale must still contribute zero, in both BF16 and FP16.
+        fetch, chunk = qsa_wmma.split("auto chunk = [&](const Chunk& cd,", 1)
+        self.assertLess(fetch.index("d.vsc_bits = 0u;"), fetch.index("if (row >= 0)"))
+        self.assertIn("d.vsc_bits = kv_load_u16<NT_KV>(v_scale_base + row_scale_off);", fetch)
+        self.assertIn("const float vs_raw = __half2float(__ushort_as_half(cd.vsc_bits)); "
+                      "const float vsc = isfinite(vs_raw) ? vs_raw : 0.0f; "
+                      "float vmax = qsa_pa_warp_max_desc(vsc);", " ".join(chunk.split()))
+        self.assertIn("const float vup = vmax_ok ? 16384.0f / vmax : 0.0f;", chunk)
+        staged = chunk.split("S.vs[warp][lane] = vsc * vup;", 1)[1]
+        self.assertEqual(staged.split("hip_lds_barrier();", 1)[1].count("* S.vs[warp][cb + i]"), 2)
 
     def test_r28_moe_prefill_h11p_and_zen5_avx512(self):
         dec = (ROOT / "engine/src/prefill/moe_fused_iq_decode.cuh").read_text()

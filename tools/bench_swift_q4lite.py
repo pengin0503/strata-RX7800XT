@@ -133,7 +133,9 @@ def clean_env():
 def arm_env(arm, cap_mib=DISPLAY_CAP_MIB):
     require(not isinstance(cap_mib, bool) and cap_mib in VALID_CAP_MIBS,
             f"invalid VRAM cap: {cap_mib} (expected {DISPLAY_CAP_MIB} display or {HEADLESS_CAP_MIB} headless)")
-    flag, a, b, extra = ARMS[arm]
+    # Only the long suite accepts a binary contrast. No switch or other
+    # prerequisite may differ when the executable itself is the treatment.
+    flag, a, b, extra = (None, None, None, {}) if arm == "binary" else ARMS[arm]
     if flag in PRESENCE_ONLY_FLAGS:
         require(a is None, f"presence-only flag {flag} must be unset (None) in baseline arm A, not {a!r}")
     for key, val in extra.items():
@@ -231,7 +233,10 @@ def input_hash(path, stamp, cache):
 
 def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None):
     pack, mtp = a.pack, a.mtp
-    files = [a.binary, a.native, a.ple, a.profile, *prompts, a.vocab,
+    candidate_binary = getattr(a, "candidate_binary", None)
+    require((arm == "binary") == bool(candidate_binary), "binary comparison requires exactly two executables")
+    binaries = [a.binary, candidate_binary] if candidate_binary else [a.binary]
+    files = [*binaries, a.native, a.ple, a.profile, *prompts, a.vocab,
              *(pack / f for f in ("index.txt", "dense.bin", "native_experts.txt",
                                    "experts.bin", "experts.bin.src.json", "conversions.json")),
              *(mtp / f for f in ("dense.txt", "dense.bin", "experts.txt", "experts.bin"))]
@@ -258,10 +263,14 @@ def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None):
         require(any(len(row) >= 6 and row[0] in ("bf16", "f16") and row[1] == row[3]
                     and row[1] in ("8192", "4096", "2048", "512") and row[2] == "2048"
                     for row in rows[1:]), "missing calibrated Swift N x 2048 projections")
-    require(os.access(a.binary, os.X_OK), "binary is not executable")
-    bin_names = (a.binary.name, a.binary.resolve().name)
-    require(not any(_STRATA_MIX_RE.search(name) for name in bin_names),
-            "use the native Swift strata executable, not strata-mix")
+    for binary in binaries:
+        require(os.access(binary, os.X_OK), f"binary is not executable: {binary}")
+        require(not any(_STRATA_MIX_RE.search(name) for name in (binary.name, binary.resolve().name)),
+                "use the native Swift strata executable, not strata-mix")
+    binary_hashes = {}
+    if candidate_binary:
+        binary_hashes = {b: input_hash(b, stamps[b], hash_cache) for b in binaries}
+        require(len(set(binary_hashes.values())) == 2, "need two distinct executable SHA-256 digests")
     require(a.native.resolve() != a.ple.resolve(), "need separate native and PLE assets")
     require("swift" in str(a.native).lower(), "use an explicitly Swift-named native path")
     require(_PLE_Q8_RE.search(a.ple.name), "expected PLE-Q8_0.gguf")
@@ -329,6 +338,13 @@ def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None):
     }
     for path, expected in digests.items():
         require(input_hash(path, stamps[path], hash_cache) == expected, f"stale or mismatched iq_pack digest: {path}")
+    if candidate_binary:
+        # Pin even large PLE/MTP files to the exact bytes in this comparison.
+        # These hashes identify inputs, not proof of upstream provenance.
+        digests.update(binary_hashes)
+        for path in stamps:
+            if path not in digests:
+                digests[path] = input_hash(path, stamps[path], hash_cache)
     require(all(input_stamp(path) == stamp for path, stamp in stamps.items()), "input changed during preflight")
     return stamps, vocab, len(ids), digests
 
@@ -421,6 +437,8 @@ def command(a, side):
                 "timeout", "--signal=TERM", "--kill-after=10s", "1800s", *cmd]
     if getattr(a, "stop_eos", False):
         cmd.insert(-2, "--stop-eos")  # keep --max-new COUNT last for the quality launch
+    if a.arm == "binary" and side == "B":
+        cmd[0] = str(a.candidate_binary)
     return cmd
 
 
@@ -644,9 +662,11 @@ def quality_kl(x, y, exact):
     return compute_row_kl(x, y)
 
 
-def run(a, *, hash_cache=None, dump_dir=None, check_run=None):
+def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None):
     """Return the report and verified output IDs. Suite-only scratch is caller-owned."""
     stamps, prompt, vocab, draft, digests = validate(a, hash_cache=hash_cache)
+    if pinned_inputs is not None:
+        require(stamps.items() <= pinned_inputs.items(), "input changed during suite preflight")
     vram = detect_vram() if a.vram_profile == "auto" else {"cap_mib": DISPLAY_CAP_MIB, "reason": "display default"}
     require(vram["cap_mib"] in VALID_CAP_MIBS, f"invalid detected VRAM cap: {vram['cap_mib']}")
     headless = vram["cap_mib"] == HEADLESS_CAP_MIB
@@ -691,7 +711,8 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None):
             raise
 
     def check_inputs():
-        for f, stamp in stamps.items():
+        # A multi-case suite also pins the other prompts across every launch.
+        for f, stamp in (pinned_inputs or stamps).items():
             require(input_stamp(f) == stamp, f"input changed: {f}")
 
     def launch(label, side, count, dump=None):

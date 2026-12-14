@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Matched Swift long reasoning/continuation with independent JA and code controls.
 
-Run once per contrast. See docs/SWIFT_LONG_AB.md. This is a timing screen,
+Use --candidate-binary for build B, or --arm for a single-build flag contrast.
+See docs/SWIFT_LONG_AB.md. This is a timing screen,
 never an adoption verdict. Only the standard native --spec 3 + suffix path.
 """
 import argparse
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import statistics
 import struct
@@ -26,6 +28,7 @@ LONG = 32768
 # Qwen4 IDs in terminal/tools/qwen4_intake.py and engine/src/program/generate_cli.hpp.
 EOS = {248044, 248046}
 THINK = (248045, 74455, 198, 248068)  # <|im_start|>assistant\n<think>
+DEVICE_FILTERS = ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL")
 # Only contrasts that can run on both short and long prompts with common
 # inputs. No privileged wrappers, width changes or streamed-only experiments.
 ARMS = sorted(k for k, (flag, *_) in bench.ARMS.items()
@@ -40,6 +43,10 @@ def check_ids(ids, count, thinking, reference):
     if reference is not None:
         n = min(count, len(reference))
         require(ids[:n] == reference[:n], "output differs across budgets or tracing modes")
+
+
+def id_digest(ids):
+    return hashlib.sha256(struct.pack(f"<{len(ids)}i", *ids)).hexdigest()
 
 
 def check_times(metrics):
@@ -97,8 +104,12 @@ def prepare(a, cache):
     # "strata" as argv[0] would search PATH, not necessarily launch the
     # executable whose bytes were validated in this working directory.
     a.binary = a.binary.absolute()
+    if a.arm == "binary":
+        a.candidate_binary = a.candidate_binary.absolute()
     paths = {"ja": a.ja, "code": a.code, "long": a.long}
     stamps, vocab, draft, digests = bench.validate_assets(a, paths.values(), a.arm, hash_cache=cache)
+    binaries = {"A": a.binary, "B": a.candidate_binary if a.arm == "binary" else a.binary}
+    hashes = {side: bench.input_hash(path, stamps[path], cache) for side, path in binaries.items()}
     require(vocab == 248320 and draft == 95324, "expected Swift Qwen4 and 95,324 draft IDs")
     prompts = {k: bench.read_prompt(p, vocab, 8192 if k == "long" else 256, a.max_context)
                for k, p in paths.items()}
@@ -111,6 +122,7 @@ def prepare(a, cache):
                 "thinking needs a final Qwen4 assistant turn opening <think>")
     vram = bench.detect_vram() if a.vram_profile == "auto" else {
         "cap_mib": bench.DISPLAY_CAP_MIB, "reason": "display default"}
+    env = dict(zip("AB", bench.arm_env(a.arm, vram["cap_mib"])))
     plan = []
     cases = []
     for role, count, step in (("ja", 256, 0), ("code", 256, 0),
@@ -124,16 +136,26 @@ def prepare(a, cache):
         case.stop_eos, case.kv_resident = True, 0
         case.lt_tuning = case.candidate_profile = case.nibble_layer = case.compute_card = None
         cases.append((key, case))
+        commands = {s: bench.command(case, s) for s in "AB"}
+        if a.arm == "binary":
+            require(env["A"] == env["B"] and commands["A"][1:] == commands["B"][1:]
+                    and all(commands[s][0] == str(binaries[s]) for s in "AB"),
+                    "binary comparison must change only the executable")
         plan.append(dict(name=name, prompt_tokens=len(prompts[role]), max_new=count,
-                         decode_bin_tokens=step, commands={s: bench.command(case, s) for s in "AB"}))
+                         decode_bin_tokens=step, commands=commands))
     return stamps, cases, {
         "status": "dry-run" if a.dry_run else "incomplete", "adoption": False,
-        "binary_sha256": bench.input_hash(a.binary, stamps[a.binary], cache),
+        "binary_sha256": hashes["A"], "binary_sha256_by_side": hashes,
+        "input_sha256": {str(f): digests[f] for f in stamps if f in digests},
         "native_sha256": digests[a.native],
         "arm": a.arm, "workload": a.workload, "repeats": a.repeats, "plan": plan,
-        "vram": vram, "env": dict(zip("AB", bench.arm_env(a.arm, vram["cap_mib"]))),
+        "vram": vram, "env": env,
+        "device_filters": {key: os.environ.get(key) for key in DEVICE_FILTERS},
+        "launch_scope": {"process": "fresh exec per sample after separate quality pair",
+                         "cpu_page_cache": "uncontrolled after input hashing and quality launches",
+                         "storage_cold_measured": False, "warm_process_measured": False},
         "quality_scope": "8 generated positions only; full greedy IDs checked separately, no corpus KLD or Needle",
-        "cases": {},
+        "quality_kl_limit": bench.LIMIT, "quality_kl": {}, "cases": {},
     }
 
 
@@ -158,8 +180,17 @@ def screen(cases):
 
 
 def run(a):
+    require(not a.require_plan or (not a.dry_run and a.arm == "binary"),
+            "--require-plan is for live binary comparisons only")
     cache = {}
     stamps, cases, result = prepare(a, cache)
+    if a.require_plan:
+        # Never execute commands or accept thresholds from a preview. Rebuild
+        # the plan locally and compare even the large asset hashes afresh.
+        preview = a.require_plan.read_bytes()
+        require(json.loads(preview) == {**result, "status": "dry-run"},
+                "inputs, binaries or settings differ from the dry-run plan")
+        result["verified_dry_run_sha256"] = hashlib.sha256(preview).hexdigest()
 
     def unchanged():
         for path, stamp in stamps.items():
@@ -182,10 +213,13 @@ def run(a):
             check_times(metrics)
             count = 8 if metrics["label"].startswith("quality-") else case.max_new
             check_ids(ids, count, long and a.workload == "thinking", reference if long else None)
+            metrics["binary_sha256"] = result["binary_sha256_by_side"][metrics["side"]]
+            metrics["output_sha256_le_i32"] = id_digest(ids)
 
         # Private Linux tmpfs; never persist synchronized multi-MiB LOGS.
         with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="swift-long-") as tmp:
-            report, ids = bench.run(case, hash_cache=cache, dump_dir=Path(tmp), check_run=check_run)
+            report, ids = bench.run(case, hash_cache=cache, dump_dir=Path(tmp), check_run=check_run,
+                                    pinned_inputs=stamps)
         unchanged()
         require(report["status"] == "measured; not a promotion gate"
                 and report["vram"] == result["vram"] and report["env"] == result["env"]
@@ -193,6 +227,7 @@ def run(a):
         require(report["gates"]["zero_ssd"]["pass"] is True, "missing or failed swap / spill evidence")
         require(len(report["quality_kl"]) == 8 and report["gates"]["kld"]["pass"] is True,
                 "missing eight-token quality evidence")
+        result["quality_kl"][planned["name"]] = report["quality_kl"]
         runs = report["runs"]
         require(len(runs) == 2 * a.repeats, "missing timed pairs")
         if long:
@@ -201,10 +236,11 @@ def run(a):
             result["cases"][key]["trace"] = trace_summary(runs, case.max_new)
         else:
             result["cases"][key] = {
-                "output_sha256_le_i32": hashlib.sha256(struct.pack(f"<{len(ids)}i", *ids)).hexdigest(),
+                "output_sha256_le_i32": id_digest(ids),
                 "untraced": {m: paired(runs, lambda r: r[m]) for m in
                              ("prefill_ms", "prefill", "ttft_ms", "decode_ms", "decode", "process_seconds")},
             }
+    unchanged()
     result["screen"] = screen(result["cases"])
     result["status"] = "measured; timing screen only"
     # No partially written suite verdict if interrupted.
@@ -218,13 +254,20 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("binary", "pack", "native", "ple", "profile", "mtp", "vocab", "ja", "code", "long", "out"):
         parser.add_argument("--" + arg, type=Path, required=True)
-    parser.add_argument("--arm", choices=ARMS, required=True)
+    contrast = parser.add_mutually_exclusive_group(required=True)
+    contrast.add_argument("--arm", choices=ARMS)
+    contrast.add_argument("--candidate-binary", type=Path,
+                          help="compare --binary (A) with this executable (B), no flag contrast")
+    parser.add_argument("--require-plan", type=Path,
+                        help="live binary comparison: require an exact --dry-run JSON match before launch")
     parser.add_argument("--max-context", type=int, default=40960)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--vram-profile", choices=("display", "auto"), default="display")
     parser.add_argument("--workload", choices=("thinking", "generation"), default="thinking")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
+    if args.candidate_binary:
+        args.arm = "binary"
     try:
         result = run(args)
         print(json.dumps(result if args.dry_run else result["screen"], indent=2, allow_nan=False))

@@ -447,15 +447,20 @@ export function createHealthController({
           const hadMetrics = !!instance.metrics;
           const full = !hadMetrics || instance.metrics.totals?.requests !== instance.lastFullRequestsTotal;
           const mSig = createFetchSignal(1500);
-          let response;
+          let fresh;
           try {
-            response = await fetcher(`http://127.0.0.1:${instance.port}/metrics${full ? '?requests=all' : ''}`, {
+            const response = await fetcher(`http://127.0.0.1:${instance.port}/metrics${full ? '?requests=all' : ''}`, {
               headers: { authorization: `Bearer ${instance.key}` },
               signal: mSig.signal,
             });
+            if (!response.ok) {
+              response.body?.cancel().catch(() => {});
+              throw new Error('Metrics unavailable');
+            }
+            // Headers alone are not a successful poll: a stalled body would
+            // otherwise hold the shared polling flag for every instance.
+            fresh = await safeJsonResponse(response);
           } finally { mSig.cleanup(); }
-          if (!response.ok) throw new Error('Metrics unavailable');
-          const fresh = await safeJsonResponse(response);
           if (!fresh || typeof fresh !== 'object' || Array.isArray(fresh)) throw new Error('Metrics malformed');
           if (full) instance.lastFullRequestsTotal = fresh.totals?.requests;
           const older = instance.metrics?.requests, recent = fresh.requests;

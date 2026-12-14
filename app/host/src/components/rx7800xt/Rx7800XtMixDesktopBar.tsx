@@ -86,7 +86,11 @@ export const Rx7800XtMixBarToggleButton: FC<Rx7800XtMixBarToggleButtonProps> = (
   );
 };
 
+export type MixConfigChange = "preset" | "thinkBudget" | "temperature";
+
 export interface Rx7800XtMixDesktopBarProps {
+  sessionThinkBudget?: number;
+  sessionTemperature?: number;
   osProfile?: DesktopOsProfileId;
   initialPreset?: DesktopMixPresetId;
   isOpen?: boolean;
@@ -96,7 +100,7 @@ export interface Rx7800XtMixDesktopBarProps {
   rememberedModelRev?: number;
   onReloadRememberedModel?: (model: RememberedModelRecord) => void;
   onClearRememberedModel?: () => void;
-  onApplyConfig?: (config: DesktopMixRuntimeConfig) => void;
+  onApplyConfig?: (config: DesktopMixRuntimeConfig, changed: MixConfigChange) => void;
   onLoraScaleChange?: (index: number, scale: number) => void;
   loraAutoRoute?: boolean;
   onLoraAutoRouteChange?: (enabled: boolean) => void;
@@ -184,7 +188,6 @@ type LoraMergeMethod = "knots" | "orthogonal" | "ties";
 const LORA_SUFFIX_RE = /\s*LoRA$/i;
 const PATH_SEP_RE = /[\\/]/;
 const BACKSLASH_RE = /\\/g;
-const THINK_BADGE_RE = /思考:\d+/;
 
 const FALLBACK_MERGE_INPUTS = [
   "/models/loras/Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf@1.00",
@@ -562,6 +565,8 @@ const CliCopyRow: FC<CliCopyRowProps> = ({
 export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
   osProfile = "ubuntu_2404_display",
   initialPreset,
+  sessionThinkBudget,
+  sessionTemperature,
   isOpen = true,
   alwaysShow: controlledAlwaysShow,
   onAlwaysShowChange,
@@ -666,19 +671,29 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
     } catch { /* restricted WebKitGTK storage */ }
   }, [alwaysShow, presetId, thinkBudget, temperature, kvFormat, loras, loraAutoRoute, mergeMethod]);
 
-  const onApplyConfigRef = useRef(onApplyConfig);
-  onApplyConfigRef.current = onApplyConfig;
-
-  useEffect(() => {
-    onApplyConfigRef.current?.(config);
-  }, [config]);
-
-  const handlePresetClick = useCallback((id: DesktopMixPresetId) => {
+  // Opening this panel or editing a launch-only setting (KV/LoRA) must
+  // never write the stored MIX preset over a chat's sampling preferences.
+  const applyBudget = (next: number) => {
+    setThinkBudget(next);
+    onApplyConfig?.(buildDesktopMixRuntimeConfig({
+      presetId, osProfile, thinkBudget: next, temperature, kvFormat, loras,
+    }), "thinkBudget");
+  };
+  const applyTemperature = (next: number) => {
+    setTemperature(next);
+    onApplyConfig?.(buildDesktopMixRuntimeConfig({
+      presetId, osProfile, thinkBudget, temperature: next, kvFormat, loras,
+    }), "temperature");
+  };
+  const handlePresetClick = (id: DesktopMixPresetId) => {
     setPresetId(id);
     setThinkBudget(undefined);
     setTemperature(undefined);
     setKvFormat("auto");
-  }, []);
+    onApplyConfig?.(buildDesktopMixRuntimeConfig({
+      presetId: id, osProfile, kvFormat: "auto", loras,
+    }), "preset");
+  };
 
   const handleAlwaysShowToggle = useCallback(
     (checked: boolean) => {
@@ -837,10 +852,9 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
   const interferenceRiskPct = safeRound(
     Number.isFinite(loraSynergy.interferenceRisk) ? loraSynergy.interferenceRisk * 100 : 0
   );
-  const safeTemperature = Number.isFinite(config.temperature)
-    ? config.temperature
-    : DESKTOP_TEMPERATURE_SLIDER.min;
-  const safeThinkBudget = Number.isFinite(config.thinkBudget) ? config.thinkBudget : 512;
+  const safeTemperature = Number.isFinite(sessionTemperature) ? sessionTemperature! : config.temperature;
+  const safeThinkBudget = Number.isFinite(sessionThinkBudget) ? sessionThinkBudget! : config.thinkBudget;
+  const canExtend = safeThinkBudget > 0 && safeThinkBudget < DESKTOP_THINK_BUDGET_SLIDER.max;
 
   const isRememberedCurrentlyLoaded =
     Boolean(rememberedModel) &&
@@ -886,7 +900,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
         </div>
 
         <label style={INLINE_ROW_4}>
-          <span>KV</span>
+          <span>KV（起動案）</span>
           <select
             aria-label="KVキャッシュ形式"
             value={kvFormat}
@@ -941,16 +955,16 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
             min={0}
             max={DESKTOP_THINK_BUDGET_SLIDER.max}
             step={DESKTOP_THINK_BUDGET_SLIDER.step}
-            value={thinkBudget === 0 ? 0 : safeThinkBudget}
+            value={Math.min(safeThinkBudget, DESKTOP_THINK_BUDGET_SLIDER.max)}
             onChange={(e) => {
               const v = Number(e.target.value);
               if (!Number.isFinite(v)) return;
-              setThinkBudget(v <= 0 ? 0 : clampThinkBudget(v));
+              applyBudget(v <= 0 ? 0 : clampThinkBudget(v));
             }}
             style={{ width: 120 }}
           />
           <span style={{ minWidth: 58, fontVariantNumeric: "tabular-nums" }}>
-            {thinkBudget === 0 ? "上限なし" : `${safeThinkBudget} tok`}
+            {safeThinkBudget === 0 ? "上限なし" : `${safeThinkBudget} tok`}
           </span>
         </label>
 
@@ -958,7 +972,8 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
           <button
             type="button"
             data-testid="rx7800xt-extend-think-step"
-            onClick={() => setThinkBudget(extendThinkingBudget(thinkBudget === 0 ? 512 : safeThinkBudget, "step"))}
+            disabled={!canExtend}
+            onClick={() => applyBudget(extendThinkingBudget(safeThinkBudget, "step"))}
             style={EXTEND_BTN_STYLE}
           >
             +512
@@ -966,7 +981,8 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
           <button
             type="button"
             data-testid="rx7800xt-extend-think-double"
-            onClick={() => setThinkBudget(extendThinkingBudget(thinkBudget === 0 ? 512 : safeThinkBudget, "double"))}
+            disabled={!canExtend}
+            onClick={() => applyBudget(extendThinkingBudget(safeThinkBudget, "double"))}
             style={EXTEND_BTN_STYLE}
           >
             2倍
@@ -974,7 +990,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
         </div>
 
         <label style={INLINE_ROW_6}>
-          <span>Temp</span>
+          <span title="温度はローカルの通常チャットで適用。エージェントには適用されません。">Temp（通常チャット）</span>
           <input
             type="range"
             aria-label="Temperature"
@@ -985,7 +1001,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
             value={safeTemperature}
             onChange={(e) => {
               const v = Number(e.target.value);
-              if (Number.isFinite(v)) setTemperature(clampTemperature(v));
+              if (Number.isFinite(v)) applyTemperature(clampTemperature(v));
             }}
             style={{ width: 96 }}
           />
@@ -1000,7 +1016,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
         <div data-testid="rx7800xt-lora-panel" style={LORA_PANEL_STYLE}>
           <div style={{ ...ROW_WRAP_8, justifyContent: "space-between" }}>
             <div style={{ display: "inline-flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-              <span style={{ fontWeight: 600 }}>マルチLoRAスタック（GGUF / .lhl 複数同時適用）</span>
+              <span style={{ fontWeight: 600 }}>LoRA 起動設定案（読み込み中のモデルには反映されません）</span>
               <span
                 data-testid="rx7800xt-lora-synergy-badge"
                 title={`有効LoRA ${loraSummary.activeCount}/${loras.length}件 / VRAM ~${loraVramMib}MiB (Q8_0: ~${q8_0VramMib}MiB) / 余剰VRAM ${vramHeadroomMib >= 0 ? `+${vramHeadroomMib}` : vramHeadroomMib}MiB / 干渉リスク ${interferenceRiskPct}% / 推奨 ${loraSynergy.recommendedMethod}/${loraSynergy.recommendedOutDtype}`}
@@ -1036,7 +1052,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
                   checked={loraAutoRoute}
                   onChange={(e) => handleLoraAutoRouteToggle(e.target.checked)}
                 />
-                <span>Auto-Router</span>
+                <span>{onLoraAutoRouteChange ? "Auto-Router" : "Auto-Router（設定案）"}</span>
               </label>
               <button
                 type="button"
@@ -1545,9 +1561,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
           title={`ピーク予測 ${projectedPeakWithLoraMib} / ${safeCapMib} MiB (MTP: ${config.mtpMode})`}
           style={{ opacity: 0.85, marginLeft: "auto" }}
         >
-          {thinkBudget === 0
-            ? config.summaryBadgeJa.replace(THINK_BADGE_RE, "思考:上限なし")
-            : config.summaryBadgeJa}
+          起動案: {config.summaryBadgeJa}
         </span>
       </div>
     </div>

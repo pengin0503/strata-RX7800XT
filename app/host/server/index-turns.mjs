@@ -10,7 +10,7 @@ import { tuningDir } from './platform-paths.mjs';
 import { resolvePython } from './python-resolver.mjs';
 import { materializeSkills, parseSkillFile } from './skill-files.mjs';
 import { selectSkills, withSkills, historyWithSkills } from './skill-selection.mjs';
-import { streamChat, proxyCompletion } from './inference.mjs';
+import { streamChat, proxyCompletion, strataChatOptions } from './inference.mjs';
 import { variant } from './catalog.mjs';
 import { plainNoModel } from './no-model-text.mjs';
 import { plainTurnFailure } from './agent/agent-bridge.mjs';
@@ -447,12 +447,14 @@ async function runAgentTurn({ res, controller, chatId, body, message, workspaceI
   }
 }
 
-async function runTurn({ message, history = [], onFrame, signal, client, workspaceId = null, sessionId = null, remoteModel = null, runtimeModelId = undefined, nativeModelId, images=[], useTools=false, thinking='medium', thinkingBudget=0, rx7800xtAutoTune=null }) {
+async function runTurn({ message, history = [], onFrame, signal, client, workspaceId = null, sessionId = null, remoteModel = null, runtimeModelId = undefined, nativeModelId, images=[], useTools=false, thinking='medium', thinkingBudget, rx7800xtAutoTune=null }) {
   if (remoteModel) return runRemoteTurn({ selection: remoteModel, message, history, images, thinking, onFrame, signal, workspaceId });
   if(native.hasLive()||nativeModelId){
     let instance;try{instance=native.resolveInstance(nativeModelId??native.state().defaultId);}catch(e){const message=plainNoModel(e.message);onFrame({type:'error',message});return {error:message};}const started=Date.now(),cancel=new AbortController(),nativeCombined=combineAbortSignals(signal?[signal,cancel.signal]:[cancel.signal]);
     const entry=serving.open({client:client??'Strata chat',endpoint:'/chat/completions',model:instance.apiModelId,instanceId:instance.id,gpuIds:(Array.isArray(instance.gpus)?instance.gpus:[]).map(String),cancel:()=>cancel.abort()});
-    try{serving.mark(entry.id,{state:'generating'});const applied=selectSkills(state.skillState,message,workspaceId);const hy4Local=instance.arch==='hy4flash'||/^hy4-flash/i.test(String(instance.model??instance.apiModelId??''));const inklingLocal=instance.arch==='inkling2_loop'||/^inkling-2-mini/i.test(String(instance.model??instance.apiModelId??''));const thinkKey=String(thinking).toLowerCase();const effortWord=hy4Local?(thinkKey==='xhigh'?'max':({off:'none',minimal:'high',low:'high',medium:'high',high:'high',max:'max'}[thinkKey]??'high')):inklingLocal?({off:'none',xhigh:'max',minimal:'minimal'}[thinkKey]??thinkKey):({off:'none',max:'high'}[thinkKey]??(thinkKey==='xhigh'?'high':thinkKey));const safeBudget=Number.isFinite(thinkingBudget)&&thinkingBudget>0?Math.floor(thinkingBudget):0;const result=await proxyCompletion({baseUrl:`http://127.0.0.1:${instance.port}/v1`,modelId:instance.apiModelId,authorization:instance.key,message:withSkills(state.skillState,message,workspaceId),history:historyWithSkills(state.skillState,history,workspaceId),images,extra:{strata_mcp:useTools===true,...(safeBudget>0&&thinkKey!=='off'?{reasoning_budget_tokens:safeBudget}:{}),reasoning_effort:effortWord,...(rx7800xtAutoTune&&typeof rx7800xtAutoTune==='object'&&!Array.isArray(rx7800xtAutoTune)?{rx7800xtAutoTune}:{})},systemPrompt:[SYSTEM_PROMPT,userRules.promptBlock()].filter(Boolean).join('\n\n'),signal:nativeCombined.signal,onFrame:frame=>onFrame({...frame,requestId:entry.id,model:instance.label,contextMax:instance.metrics?.engine?.max_context??instance.context,skills:applied.map(s=>s.name)})});serving.mark(entry.id,{...result,usageSource:result.usageSource});serving.finish(entry.id,{tokensOut:result.tokensOut,durationMs:Date.now()-started});return result;}catch(e){const msg=e?.message??String(e);serving.finish(entry.id,{durationMs:Date.now()-started,error:msg});onFrame({type:'error',message:msg,requestId:entry.id});return {error:msg};}finally{nativeCombined.cleanup();}
+    try{serving.mark(entry.id,{state:'generating'});const applied=selectSkills(state.skillState,message,workspaceId);
+      const options = strataChatOptions({ model: instance.model ?? instance.apiModelId, arch: instance.arch, thinking, thinkingBudget, rx7800xtAutoTune });
+      const result=await proxyCompletion({baseUrl:`http://127.0.0.1:${instance.port}/v1`,modelId:instance.apiModelId,authorization:instance.key,message:withSkills(state.skillState,message,workspaceId),history:historyWithSkills(state.skillState,history,workspaceId),images,extra:{strata_mcp:useTools===true,...options},systemPrompt:[SYSTEM_PROMPT,userRules.promptBlock()].filter(Boolean).join('\n\n'),signal:nativeCombined.signal,onFrame:frame=>onFrame({...frame,requestId:entry.id,model:instance.label,contextMax:instance.metrics?.engine?.max_context??instance.context,skills:applied.map(s=>s.name)})});serving.mark(entry.id,{...result,usageSource:result.usageSource});serving.finish(entry.id,{tokensOut:result.tokensOut,durationMs:Date.now()-started});return result;}catch(e){const msg=e?.message??String(e);serving.finish(entry.id,{durationMs:Date.now()-started,error:msg});onFrame({type:'error',message:msg,requestId:entry.id});return {error:msg};}finally{nativeCombined.cleanup();}
   }
   runtimeState();
   let instance;
@@ -495,6 +497,7 @@ async function runTurn({ message, history = [], onFrame, signal, client, workspa
       };
       try {
         result = await streamChat({
+          thinking, thinkingBudget, rx7800xtAutoTune,
           message: withSkills(state.skillState, message, workspaceId),
           history: historyWithSkills(state.skillState, history, workspaceId),
           systemPrompt,

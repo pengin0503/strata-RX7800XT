@@ -36,11 +36,11 @@ async function load(seed = {}) {
           const reject = async () => { throw new Error('offline'); };
           export const api = { get: reject, post: async () => ({}), put: reject, patch: reject, del: reject, delete: reject };
           export function onEvent() { return () => {}; }
-          export async function streamPost() {}`,
+          export const sent = []; export async function streamPost(path, body) { sent.push({ path, body }); }`,
       }));
     },
   };
-  const result = await build({ entryPoints: [here('../src/lib/store.ts')], bundle: true, format: 'esm', platform: 'node', write: false, logLevel: 'silent', alias: { react: here('./helpers/react-stub.mjs') }, loader: { '.json': 'json' }, plugins: [mockClient] });
+  const result = await build({ stdin: { resolveDir: here('../src/lib/'), contents: "export * from './store'; export {applyNativeEvent} from './native'; export {sent} from './client';" }, bundle: true, format: 'esm', platform: 'node', write: false, logLevel: 'silent', alias: { react: here('./helpers/react-stub.mjs') }, loader: { '.json': 'json' }, plugins: [mockClient] });
   const salted = `${result.outputFiles[0].text}\n/* strata-store-copy ${++loads} */\n`;
   const store = await import(`data:text/javascript;base64,${Buffer.from(salted).toString('base64')}`);
   return { store, memory };
@@ -103,4 +103,45 @@ test('a restart retains the increased contrast choice and migrates the old high 
     const { store } = await load({ [PREFS_KEY]: JSON.stringify({ contrast }) });
     assert.equal(store.getState().contrast, contrast === 'unknown' ? 'standard' : 'increased');
   }
+});
+
+test('native chat preserves a long sequence of short turns, without replaying local and time-skip rows', async () => {
+  const { store } = await load();
+  const session = store.newSession();
+  store.applyNativeEvent({ available: true, jobs: [], defaultId: 's', instances: [
+    { id: 's', apiModelId: 'qwen4-swift-iq3-xxs', status: 'ready', context: 32768 },
+  ] });
+  session.messages = Array.from({ length: 48 }, (_, i) => ({
+    role: i % 2 === 0 ? 'user' : 'assistant', content: 'short ' + i, id: String(i),
+  }));
+  session.messages.splice(8, 0, { role: 'user', local: true, content: 'private' },
+    { role: 'assistant', timeSkipId: 'test', content: 'example' });
+  store.setChatPreferences(session.id, { mode: 'chat', thinkingBudget: 8192, rx7800xtOverrides: { temperature: 0.12 } });
+  await store.sendMessage('Which number came first?');
+  const payload = store.sent.at(-1).body;
+  assert.equal(payload.thinkingBudget, 8192);
+  assert.equal(payload.rx7800xtAutoTune.temperature, 0.12);
+  assert.equal(payload.history.length, 48);
+  assert.equal(payload.history[0].content, 'short 0');
+  assert.equal(payload.history.at(-1).content, 'short 47');
+  assert.ok(!payload.history.some(m => ['private', 'example'].includes(m.content)));
+});
+
+test('a budget-only event leaves the current chat’s temperature and context plan untouched', async t => {
+  const previousWindow = globalThis.window;
+  globalThis.window = Object.assign(new EventTarget(), { location: { hash: '' } });
+  t.after(() => { globalThis.window = previousWindow; });
+  const { store } = await load();
+  const session = store.newSession();
+  const overrides = { nCtx: 65536, temperature: 0.15 };
+  store.setChatPreferences(session.id, { rx7800xtOverrides: overrides, thinkingBudget: 8192 });
+  window.dispatchEvent(new CustomEvent('strata:rx7800xt-mix-config', { detail: { thinkBudget: 0 } }));
+  const prefs = store.getState().sessions.find(s => s.id === session.id).preferences;
+  assert.equal(prefs.thinkingBudget, 0);
+  assert.deepEqual(prefs.rx7800xtOverrides, overrides);
+  store.setChatPreferences(session.id, { rx7800xtOverrides: null });
+  await store.sendMessage('Debug this script');
+  const request = store.sent.at(-1).body;
+  assert.equal(request.thinkingBudget, 0);
+  assert.equal(request.rx7800xtAutoTune.temperature, undefined, 'a preview alone cannot change sampling defaults');
 });

@@ -69,7 +69,14 @@ async function setup(t, { harness = HARNESS, reuse } = {}) {
   const worker = reuse?.worker ?? await startScriptedWorker({ model: 'cloud-model' });
   const home = reuse?.home ?? mkdtempSync(join(tmpdir(), 'strata-host-'));
   const ws = join(home, 'workspace'); mkdirSync(ws, { recursive: true });
-  const host = await startHost(t, { home, ws, harness });
+  let host;
+  try {
+    host = await startHost(t, { home, ws, harness });
+  } catch (err) {
+    // A boot failure must fail the test, not leave the fixture holding the suite open.
+    if (!reuse) { await worker.close(); cleanup(home); }
+    throw err;
+  }
   let connectionId = reuse?.connectionId;
   if (!connectionId) {
     const saved = await host.post('/api/model-providers', { kind: 'custom', name: 'Scripted API', baseUrl: worker.url, protocol: 'openai-chat', apiKey: 'sk-host-test-0123456789', models: [{ id: 'cloud-model', name: 'Cloud model', contextMax: 64000 }] });
@@ -250,5 +257,17 @@ test('item 9: a chat that asks for no tools never runs one (agent:false and tool
     assert.ok(!frames.some(f => f.type === 'notice' && f.code === 'agent-skipped'), `${chatId}: asking for plain chat is not a surprise to explain`);
     assert.equal(existsSync(join(s.ws, 'plain-never.txt')), false);
     assert.ok(s.worker.requests.length >= 1 && s.worker.requests.every(r => r.toolNames.length === 0), `${chatId}: the model was offered no tool`);
+  }
+});
+
+test('a fresh host starts with Local RLHF off and answers even the route without a suffix', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'strata-startup-'));
+  const host = await startHost(t, { home, ws: home, harness: null });
+  t.after(() => cleanup(home));
+  for (const [path, status] of [['/api/local-rlhf/status', 200], ['/api/local-rlhf', 404]]) {
+    const res = await fetch(host.base + path, { signal: AbortSignal.timeout(3000) });
+    assert.equal(res.status, status);
+    const data = await res.json();
+    if (status === 200) assert.equal(data.enabled, false);
   }
 });

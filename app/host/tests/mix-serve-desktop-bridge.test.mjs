@@ -1262,3 +1262,19 @@ test("estimated reasoning tokens are not marked as a confirmed engine truncation
   assert.match(summary.headerLabelJa, /推定/);
   assert.doesNotMatch(summary.headerLabelJa, /上限到達/);
 });
+
+test("the desktop no-cap sentinel survives preferences, runtime configuration and launch hints", () => {
+  const storage = makeMockStorage();
+  const saved = saveDesktopMixUiPrefs({ presetId: "deep", thinkBudget: 0 }, storage);
+  assert.equal(saved.thinkBudget, 0);
+  const prefs = loadDesktopMixUiPrefs(storage);
+  assert.equal(prefs.thinkBudget, 0);
+  const cfg = buildDesktopMixRuntimeConfig(prefs);
+  assert.equal(cfg.thinkBudget, 0);
+  assert.equal(cfg.env.STRATA_THINK_DEFAULT_BUDGET, "0");
+  assert.equal(cfg.budget.zeroSsdGuaranteed, false);
+  assert.match(cfg.summaryBadgeJa, /思考:上限なし/);
+  assert.doesNotMatch(cfg.summaryBadgeJa, /0-SSD/);
+  assert.equal(extendThinkingBudget(0), 0, "an unlimited budget cannot be extended");
+  assert.equal(buildDesktopMixRuntimeConfig({ thinkBudget: 100 }).thinkBudget, 256);
+});

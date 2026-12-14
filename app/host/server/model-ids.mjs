@@ -1,7 +1,7 @@
 /** #6778 / #6621: which model names a client sends are Strata's own catalog ids. The same rule as `strata serve` (terminal/serve/server.py check_model):
  *  a request that names one of these but not the loaded model gets a clear "not loaded" answer, while a placeholder another app sends ("gpt-4o", "claude-5-5-sonnet") is still
  *  served by the one loaded model (#5312). */
-const PREFIXES = ['inkling-2-mini', 'hy4-flash', 'qwen3.8-flash-next', 'qwen3.6-', 'qwen3.5-', 'ornith-1.5-'];
+const PREFIXES = ['qwen4-', 'swift-', 'qwen36-', 'coder-', 'unsloth-', 'nvfp4-', 'inkling-2-mini', 'hy4-flash', 'qwen3.8-flash-next', 'qwen3.6-', 'qwen3.5-', 'ornith-1.5-'];
 const SIZE_NAME = /^(?:(?:ud-)?i?q\d_[0-9a-z_]+(?:-v\d+)?|sq-\d+|gyro-[a-z])$/;
 const FAMILY_PREFIX = /^(?:qwen3\.8-flash-next|qwen3\.6-35b-a3b|ornith-1\.5-35b-a3b|hy4-flash|inkling-2-mini)-/;
 
@@ -13,8 +13,11 @@ export const looksLikeStrataModelId = name => {
 
 /** True when `asked` is the loaded model's name with or without its family prefix ("qwen3.8-flash-next-iq3_s" and "iq3_s"). */
 export const sameModelName = (asked, loaded) => {
-  const bare = s => String(s ?? '').trim().toLowerCase().replace(FAMILY_PREFIX, '');
-  return !!asked && bare(asked) === bare(loaded);
+  const left = String(asked ?? '').trim().toLowerCase();
+  const right = String(loaded ?? '').trim().toLowerCase();
+  // Strip at most one side. Identical quant suffixes on two differently
+  // qualified names do not identify the same weights.
+  return !!left && !!right && (left === right || left.replace(FAMILY_PREFIX, '') === right || right.replace(FAMILY_PREFIX, '') === left);
 };
 
 export const notLoadedMessage = (asked, loadedIds) => {

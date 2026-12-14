@@ -607,17 +607,14 @@ const { handleAgentApi, openai } = createAgentAndOpenAiRoutes({
 });
 
 const handleRx7800xtApi = createRx7800xtRouter({ workspaceRoot: WORKSPACE });
-const localRlhf = mountLocalRlhfMiddleware();
+const localRlhf = mountLocalRlhfMiddleware({ dataDir: store.DATA_DIR });
 
 async function api(req, res, path, method, url) {
   if (path === '/api/rx7800xt' || path.startsWith('/api/rx7800xt/')) {
     await handleRx7800xtApi(req, res);
     return undefined;
   }
-  if (path === '/api/local-rlhf' || path.startsWith('/api/local-rlhf/')) {
-    await localRlhf.handler(req, res, path, method);
-    return undefined;
-  }
+  if (path.startsWith('/api/local-rlhf/') && await localRlhf.handler(req, res)) return undefined;
   if ((await handleCoreApi(req, res, path, method, url)) !== false) return undefined;
   if ((await handleWorkspaceApi(req, res, path, method, url)) !== false) return undefined;
   if ((await handleAgentApi(req, res, path, method, url)) !== false) return undefined;
@@ -813,7 +810,7 @@ async function api(req, res, path, method, url) {
         sessionId: typeof body.sessionId === 'string' ? body.sessionId : null,
         remoteModel: body.remoteModel ?? null,
         nativeModelId:body.nativeModelId,
-        images,useTools:body.useTools===true,thinking:body.thinking??'high',thinkingBudget:Number.isInteger(body.thinkingBudget)&&body.thinkingBudget>0?Math.min(body.thinkingBudget,262144):0,rx7800xtAutoTune:(body.rx7800xtAutoTune&&typeof body.rx7800xtAutoTune==='object'&&!Array.isArray(body.rx7800xtAutoTune))?body.rx7800xtAutoTune:null,
+        images,useTools:body.useTools===true,thinking:body.thinking??'high',thinkingBudget:Number.isInteger(body.thinkingBudget)&&body.thinkingBudget>=0?Math.min(body.thinkingBudget,262144):undefined,rx7800xtAutoTune:(body.rx7800xtAutoTune&&typeof body.rx7800xtAutoTune==='object'&&!Array.isArray(body.rx7800xtAutoTune))?body.rx7800xtAutoTune:null,
       });
     } finally {
       res.off('close', onPlainClose);
@@ -857,7 +854,7 @@ const shutdown = async () => {
   // #6661: drain any in-flight or queued chat saves to disk before tearing down sockets and exiting.
   await drainChatStore(chatStore, { inFlight: inFlightChatSaves, timeoutMs: CHAT_DRAIN_MS });
   server.closeAllConnections?.();
-  await Promise.allSettled([localShare.stop(),cloudflare.stop(),native.close(),agent.close(),visualBrowser.close()]);
+  await Promise.allSettled([localShare.stop(),cloudflare.stop(),native.close(),agent.close(),visualBrowser.close(),localRlhf.shutdown()]);
   cognitiveMemoryStore.close();
   workspaceIndexManager.close();
   await drainChatStore(chatStore, { timeoutMs: 1000 });

@@ -536,6 +536,8 @@ function resolveStorage(storage) {
 }
 
 export function clampThinkBudget(value) {
+  // Zero is the explicit no-cap sentinel, not an undersized finite budget.
+  if (optionalSetting(value) === 0) return 0;
   const num = Number(value);
   if (!Number.isFinite(num)) {
     return DESKTOP_THINK_BUDGET_SLIDER.default;
@@ -556,6 +558,7 @@ export function clampTemperature(value) {
 
 export function extendThinkingBudget(current, mode = "step") {
   const base = clampThinkBudget(current);
+  if (base === 0) return 0;
   const next = mode === "double" ? base * 2 : base + 512;
   return clampThinkBudget(next);
 }
@@ -1444,7 +1447,8 @@ export function computeDesktopMixVramBudget({
     residentMib: Number(residentMib.toFixed(2)),
     estimatedPeakMib: Number(estimatedPeakMib.toFixed(2)),
     fitsWithMargin,
-    zeroSsdGuaranteed: true,
+    // A MIX-S VRAM estimate cannot prove model placement or OS swap state.
+    zeroSsdGuaranteed: false,
   };
 }
 
@@ -1518,6 +1522,6 @@ export function buildDesktopMixRuntimeConfig({
     budget,
     env,
     unsetEnv: ["STRATA_DRIVE_TEMP"],
-    summaryBadgeJa: `${preset.labelJa} | KV:${budget.kvFormat.toUpperCase()} | 思考:${targetThink} | Temp:${targetTemp.toFixed(2)} | Chunk:${budget.prefillChunk}${loraBadge} | 0-SSD`,
+    summaryBadgeJa: `${preset.labelJa} | KV:${budget.kvFormat.toUpperCase()} | 思考:${targetThink === 0 ? '上限なし' : targetThink} | Temp:${targetTemp.toFixed(2)} | Chunk:${budget.prefillChunk}${loraBadge} | MIX-S予測`,
   };
 }

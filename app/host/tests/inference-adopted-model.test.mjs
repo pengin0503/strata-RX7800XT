@@ -41,9 +41,14 @@ test('an adopted Ollama is asked for a model it listed, never "local"', async t 
   const be = await detectBackend({ force: true });
   assert.equal(be.kind, 'openai-compatible');
   assert.equal(be.name, 'Ollama');
-  await streamChat({ message: 'Say hi in one word.', onFrame() {} });
+  await streamChat({ message: 'Say hi in one word.', onFrame() {}, thinking: 'High', thinkingBudget: 100,
+    rx7800xtAutoTune: { temperature: 0.17 } });
   assert.equal(f.sent.length, 1);
   assert.equal(f.sent[0].model, 'nimble-v3:latest');
+  for (const name of ['rx7800xtAutoTune', 'reasoning_effort', 'reasoning_budget_tokens']) {
+    assert.equal(name in f.sent[0], false, 'no native-only options for Ollama');
+  }
+  assert.notEqual(f.sent[0].temperature, 0.17);
 });
 
 test('a server that lists no model is not adopted', async t => {

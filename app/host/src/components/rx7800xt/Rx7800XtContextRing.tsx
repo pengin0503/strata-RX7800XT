@@ -32,6 +32,7 @@ import {
 import {
   Rx7800XtMixBarToggleButton,
   Rx7800XtMixDesktopBar,
+  type MixConfigChange,
 } from "./Rx7800XtMixDesktopBar";
 
 export type { OsProfileId };
@@ -41,6 +42,7 @@ export interface Rx7800XtContextRingProps {
   promptText?: string;
   promptTokens?: number;
   currentCtx?: number;
+  sessionThinkBudget?: number;
   osProfile?: OsProfileId;
   observedAcceptanceRate?: number;
   previousEwma?: number | null;
@@ -171,7 +173,8 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
   usedTokens,
   promptText = "",
   promptTokens = 0,
-  currentCtx = DEFAULT_INITIAL_CTX,
+  currentCtx,
+  sessionThinkBudget,
   osProfile = "ubuntu_2404_display",
   observedAcceptanceRate = 0.72,
   previousEwma = null,
@@ -241,16 +244,17 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
   );
 
   const handleMixConfigApply = useCallback(
-    (config: DesktopMixRuntimeConfig) => {
-      updateOverrides({
-        ...activeOverrides,
-        temperature: config.temperature,
-        nCtx: config.budget.nCtx,
-        osProfile: config.budget.osProfile,
-      });
-      if (typeof window !== "undefined" && typeof CustomEvent !== "undefined") {
+    (config: DesktopMixRuntimeConfig, changed: MixConfigChange) => {
+      if (changed !== "thinkBudget") {
+        updateOverrides({
+          ...activeOverrides,
+          temperature: config.temperature,
+          ...(changed === "preset" ? { nCtx: config.budget.nCtx, osProfile: config.budget.osProfile } : {}),
+        });
+      }
+      if (changed !== "temperature" && typeof window !== "undefined" && typeof CustomEvent !== "undefined") {
         window.dispatchEvent(
-          new CustomEvent("strata:rx7800xt-mix-config", { detail: config })
+          new CustomEvent("strata:rx7800xt-mix-config", { detail: { thinkBudget: config.thinkBudget } })
         );
       }
     },
@@ -280,6 +284,7 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
   const safeUsedTokens = finNonNeg(usedTokens);
   const safePromptTokens = finNonNeg(promptTokens);
   const safeCurrentCtx = finPos(currentCtx, DEFAULT_INITIAL_CTX);
+  const ctxKnown = typeof currentCtx === 'number' && Number.isFinite(currentCtx) && currentCtx > 0;
   const safeAcceptance = clampUnit(observedAcceptanceRate, 0.72);
   const safePreviousEwma =
     typeof previousEwma === "number" && Number.isFinite(previousEwma)
@@ -360,10 +365,10 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
         data-testid="rx7800xt-context-ring"
         data-tone={ring.tone}
         data-intent={effectiveTune.intent}
-        data-ctx={effectiveTune.nCtx}
+        data-ctx={ctxKnown ? ring.activeCtx : undefined}
         data-overridden={effectiveTune.isOverridden ? "true" : "false"}
-        title={ring.tooltipText}
-        aria-label={ring.ariaLabel}
+        title={ctxKnown ? ring.tooltipText : "Context size unknown"}
+        aria-label={ctxKnown ? ring.ariaLabel : "Context size unknown"}
         aria-expanded={popoverOpen}
         aria-controls={popoverOpen ? popoverId : undefined}
         onClick={() => {
@@ -400,7 +405,9 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
       {showMixBar && (
         <div id={mixBarId} data-testid="rx7800xt-mix-bar-dock" style={MIX_BAR_DOCK_STYLE}>
           <Rx7800XtMixDesktopBar
-            osProfile={osProfile}
+            osProfile={effectiveTune.osProfile}
+            sessionThinkBudget={sessionThinkBudget}
+            sessionTemperature={activeOverrides?.temperature ?? undefined}
             isOpen={mixBarOpen}
             alwaysShow={alwaysShowMixBar}
             onAlwaysShowChange={setAlwaysShowMixBar}
@@ -428,13 +435,13 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
                 : `Auto (${effectiveTune.intentLabel})`}
             </span>
             <span style={TABULAR_MUTED_STYLE}>
-              {safePercent}% · {ring.tierLabel}
+              {ctxKnown ? `${safePercent}% · ${ring.tierLabel}` : "Context size unknown"}
             </span>
           </div>
 
           <label style={FIELD_LABEL_STYLE}>
             <div style={FIELD_ROW_STYLE}>
-              <span>Temperature</span>
+              <span>Temperature（通常チャット）</span>
               <span style={TABULAR_INK_STYLE}>{safeTemp.toFixed(2)}</span>
             </div>
             <input
@@ -453,7 +460,7 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
           </label>
 
           <label style={FIELD_LABEL_STYLE}>
-            <div>Context Window (0-SSD)</div>
+            <div>Context Window（起動案）</div>
             <select
               value={safeNCtx}
               onChange={(e) => {
@@ -473,7 +480,7 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
 
           <label style={FIELD_LABEL_STYLE}>
             <div style={FIELD_ROW_STYLE}>
-              <span>MTP Draft n</span>
+              <span>MTP Draft n（起動案）</span>
               <span style={TABULAR_INK_STYLE}>{safeDraftN}</span>
             </div>
             <input
@@ -492,7 +499,7 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
           </label>
 
           <label style={{ ...FIELD_LABEL_STYLE, marginBottom: 10 }}>
-            <div>OS VRAM Profile</div>
+            <div>OS VRAM Profile（試算用）</div>
             <select
               value={effectiveTune.osProfile}
               onChange={(e) =>
@@ -510,7 +517,7 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
 
           <div style={FOOTER_STYLE}>
             <span style={TABULAR_MUTED_STYLE}>
-              Batch {safeNBatch}/{safeNUbatch} · 0-SSD
+              Batch案 {safeNBatch}/{safeNUbatch} · SSD未計測
             </span>
             <button
               type="button"

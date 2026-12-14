@@ -20,7 +20,7 @@ test("classifyPromptIntent routes code, analysis, creative, and default chat at 
   assert.equal(classifyPromptIntent("").id, "chat");
 });
 
-test("resolveDynamicContext expands silently across 0-SSD tiers and fails safe on unknown OS profile", () => {
+test("resolveDynamicContext proposes larger tiers without claiming measured SSD use and fails safe on unknown OS profile", () => {
   assert.equal(DEFAULT_INITIAL_CTX, 32768);
 
   const stay = resolveDynamicContext({
@@ -31,7 +31,7 @@ test("resolveDynamicContext expands silently across 0-SSD tiers and fails safe o
   assert.equal(stay.activeCtx, 8192);
   assert.equal(stay.autoExpanded, false);
   assert.equal(stay.vramBudgetMib, OS_PROFILES.ubuntu_2404_headless.vramBudgetMib);
-  assert.equal(stay.zeroSsdGuaranteed, true);
+  assert.equal(stay.zeroSsdGuaranteed, false);
 
   const grow = resolveDynamicContext({
     usedTokens: 7000,
@@ -123,16 +123,16 @@ test("computeContextRingState builds agy-style silent ring geometry and hover to
   assert.equal(autoTune.draftN, 5);
 
   const ring = computeContextRingState({ usedTokens: 7000, autoTune, radius: 8 });
-  assert.equal(ring.percent, 21);
-  assert.equal(ring.tierLabel, "32K/256K");
-  assert.equal(ring.tone, "growing");
+  assert.equal(ring.percent, 85);
+  assert.equal(ring.tierLabel, "8K");
+  assert.equal(ring.tone, "near-cap");
   assert.ok(ring.circumference > 50);
   assert.ok(ring.strokeDashoffset < ring.circumference);
   assert.match(ring.tooltipText, /Auto: Code/);
   assert.match(ring.tooltipText, /T=0\.15/);
-  assert.match(ring.tooltipText, /32K\/256K/);
+  assert.match(ring.tooltipText, /Launch plan: 32K/);
   assert.match(ring.tooltipText, /MTP n=5/);
-  assert.match(ring.tooltipText, /0-SSD/);
+  assert.doesNotMatch(ring.tooltipText, /0-SSD/);
 });
 
 test("applyManualAutoTuneOverrides clamps Dual-OS bounds and resists NaN/Infinity inputs", () => {
@@ -229,4 +229,21 @@ test("context planning includes the incoming prompt without counting it as resid
   assert.equal(computeContextRingState({ usedTokens: 8000, autoTune: tuned }).usedTokens, 8000);
   assert.equal(computeZeroConfigAutoTune({ usedTokens: 3000, promptTokens: 0, currentCtx: 8192 }).nCtx, 8192);
   assert.equal(computeZeroConfigAutoTune({ usedTokens: 3000, promptTokens: 190000, osProfile: "windows_11_wddm" }).nCtx, 131072);
+});
+
+test("planned context and manual tiers never inflate the running engine window", () => {
+  const base = computeZeroConfigAutoTune({
+    usedTokens: 30000, currentCtx: 32768, osProfile: "ubuntu_2404_display",
+  });
+  assert.equal(base.nCtx, 65536);
+  for (const autoTune of [base, applyManualAutoTuneOverrides(base, { nCtx: 196608 })]) {
+    const ring = computeContextRingState({ usedTokens: 30000, autoTune });
+    assert.equal(ring.activeCtx, 32768);
+    assert.equal(ring.percent, 92);
+    assert.equal(ring.tone, "near-cap");
+    assert.equal(autoTune.zeroSsdGuaranteed, false);
+    assert.doesNotMatch(ring.tooltipText, /0-SSD/);
+  }
+  const small = computeZeroConfigAutoTune({ currentCtx: 4096, usedTokens: 3500 });
+  assert.equal(computeContextRingState({ usedTokens: 3500, autoTune: small }).percent, 85);
 });

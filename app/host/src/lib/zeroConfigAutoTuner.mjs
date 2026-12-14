@@ -114,7 +114,7 @@ export function classifyPromptIntent(promptText = "") {
 
 /**
  * Pillar 2: Dynamic 0-SSD context window auto-growth (8K -> 32K -> 64K -> 96K -> 192K -> 256K).
- * Expands silently before hitting 75% occupancy while honoring the active OS VRAM/0-SSD ceiling.
+ * Plan the next launch before 75% occupancy; this does not change the live window or measure SSD use.
  */
 export function resolveDynamicContext({
   usedTokens = 0,
@@ -148,7 +148,7 @@ export function resolveDynamicContext({
     activeCtx: targetCtx,
     maxCtx,
     autoExpanded: targetCtx > safeCurrent,
-    zeroSsdGuaranteed: true,
+    zeroSsdGuaranteed: false,
   };
 }
 
@@ -235,6 +235,8 @@ export function computeZeroConfigAutoTune({
     minP: intent.minP,
     topP: intent.topP,
     repeatPenalty: intent.repeatPenalty,
+    // A launch proposal cannot resize the already-running engine.
+    currentCtx: Math.max(1, Math.floor(finiteNumber(currentCtx, DEFAULT_INITIAL_CTX))),
     nCtx: ctx.activeCtx,
     maxCtx: ctx.maxCtx,
     autoExpanded: ctx.autoExpanded,
@@ -302,7 +304,7 @@ export function computeContextRingState({
   autoTune,
   radius = 8,
 } = {}) {
-  const activeCtx = Math.max(1, finiteNumber(autoTune?.nCtx, 8192));
+  const activeCtx = Math.max(1, finiteNumber(autoTune?.currentCtx, finiteNumber(autoTune?.nCtx, 8192)));
   const maxCtx = Math.max(activeCtx, finiteNumber(autoTune?.maxCtx, 262144));
   const safeUsed = Math.max(0, Math.floor(finiteNumber(usedTokens, 0)));
   const safeRadius = Math.max(2, finiteNumber(radius, 8));
@@ -321,14 +323,14 @@ export function computeContextRingState({
     tone = "growing";
   }
 
-  const tierLabel = `${formatCtxK(activeCtx)}/${formatCtxK(maxCtx)}`;
+  const tierLabel = formatCtxK(activeCtx);
   const intentLabel = autoTune?.intentLabel ?? "Chat";
   const temp = finiteNumber(autoTune?.temperature, 0.6).toFixed(2);
   const draftN = Math.min(6, Math.max(0, Math.round(finiteNumber(autoTune?.draftN, 4))));
-  const zeroSsdTag = autoTune?.zeroSsdGuaranteed === false ? "SSD-Guard" : "0-SSD";
+  const planned = formatCtxK(finiteNumber(autoTune?.nCtx, activeCtx));
   const modePrefix = autoTune?.isOverridden ? "Manual" : "Auto";
 
-  const tooltipText = `${modePrefix}: ${intentLabel} | T=${temp} | ${percent}% (${tierLabel}) | MTP n=${draftN} | ${zeroSsdTag}`;
+  const tooltipText = `${modePrefix}: ${intentLabel} | T=${temp} | ${percent}% (${tierLabel}) | Launch plan: ${planned}, MTP n=${draftN} | SSD未計測`;
   const ariaLabel = `Context usage ${percent} percent, window ${tierLabel}, ${intentLabel} profile`;
 
   return {

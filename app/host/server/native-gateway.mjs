@@ -15,36 +15,114 @@ export function unknownModelMessage(error,asked,control){
 /* #5661: mcpAllowed(model) says whether this request may use the model's MCP tools (serving.mjs mcpToolsAllowed); without it they stay off. */
 export async function nativeGateway({req,res,path,body,control,serving,fetcher=fetch,mcpAllowed=()=>false}){
  const reqBody=body&&typeof body==='object'?body:{};
- let instance;try{instance=control.resolveInstance(reqBody.model);}catch(e){/* #5312: an Anthropic client sends a model name of its own (Claude Desktop: claude-5-5-sonnet) and cannot change it: with exactly one model loaded the route answers with it.
-   FIX-APP A4 (0.2.16 test round): the same for chat completions and responses, as `strata serve` has always done ("Other names are still served"): an app that sends "gpt-4o" or "x" to the one
-   loaded model got HTTP 400 here but works against the Terminal's server. With two or more loaded, an unknown name stays a 400, and it names the loaded IDs. */
-  /* #6778 / #6621: but a name that is one of Strata's own catalog ids (another size, "iq3_s" while "iq2_xs" is loaded) is a request for THAT model: the loaded one does not answer it, the error says what is loaded
-     (the same rule as `strata serve`, model-ids.mjs). A placeholder from another app still gets the loaded model. */
-  const errMsg=e?.message??'';
-  const notFound=errMsg==='Choose a loaded model ID.'||errMsg.startsWith('This alias matches');
-  if(reqBody.model&&notFound&&looksLikeStrataModelId(reqBody.model)){
-   let ready=[];try{ready=(control.readyInstances?.()??control.state?.().instances?.filter(i=>i.status==='ready')??[]);}catch{ready=[];}
-   const same=ready.find(i=>[i.apiModelId,...(i.aliases??[])].some(n=>sameModelName(reqBody.model,n)));
-   if(same){try{instance=control.resolveInstance(same.id);}catch{}}
-   if(!instance){if(!res.destroyed&&!res.writableEnded){res.writeHead(404,{'content-type':'application/json'});res.end(JSON.stringify({error:{message:notLoadedMessage(reqBody.model,ready.map(i=>i.apiModelId)),type:'invalid_request_error',param:'model',code:'model_not_found'}}));}return;}
-  }
-  if(!instance&&reqBody.model){try{instance=control.resolveInstance(undefined);}catch{}}
-  if(!instance){if(!res.destroyed&&!res.writableEnded){res.writeHead(400,{'content-type':'application/json'});res.end(JSON.stringify({error:{message:unknownModelMessage(e,reqBody.model,control),type:'invalid_request_error',param:'model',code:null}}));}return;}}
+ const refuse = (message, status = 400) => {
+   if (res.destroyed || res.writableEnded) return;
+   res.writeHead(status, { 'content-type': 'application/json' });
+   res.end(JSON.stringify({ error: {
+     message, type: 'invalid_request_error', param: 'model',
+     code: status === 404 ? 'model_not_found' : null,
+   } }));
+ };
+ if (reqBody.model != null && (typeof reqBody.model !== 'string' || !reqBody.model.trim())) {
+   return refuse('The model must be a non-empty string.');
+ }
+ const asked = reqBody.model?.trim();
+ let instance;
+ try {
+   instance = control.resolveInstance(asked);
+ } catch (error) {
+   // Ambiguity, loading and engine errors must not be retried as an unnamed
+   // request. The one-model fallback is for unknown vendor placeholders only.
+   if (error?.message !== 'Choose a loaded model ID.' || !asked) {
+     return refuse(unknownModelMessage(error, asked, control));
+   }
+   if (looksLikeStrataModelId(asked)) {
+     let ready = [];
+     try {
+       ready = control.readyInstances?.() ?? control.state?.().instances?.filter(i => i.status === 'ready') ?? [];
+     } catch {}
+     const matches = ready.filter(i => [i.apiModelId, ...(i.aliases ?? [])].some(n => sameModelName(asked, n)));
+     if (matches.length > 1) return refuse('This alias matches more than one instance. Choose its exact model ID.');
+     if (!matches.length) return refuse(notLoadedMessage(asked, ready.map(i => i.apiModelId)), 404);
+     try { instance = control.resolveInstance(matches[0].id); }
+     catch (e) { return refuse(unknownModelMessage(e, asked, control)); }
+   } else {
+     // #5312 / FIX-APP A4: Claude Desktop, gpt-4o, x, etc.
+     try { instance = control.resolveInstance(undefined); }
+     catch { return refuse(unknownModelMessage(error, asked, control)); }
+   }
+ }
  const abort=new AbortController(),started=Date.now();let sawDone=false;
  /* #4690: a client that hangs up after `data: [DONE]` (the OpenAI SDK does) has the whole answer: that is not a cancel. */
- const onClose=()=>{if(!res.writableEnded&&!sawDone)abort.abort();};
+ const onClose=()=>{if(!res.writableEnded)abort.abort();};
  res.on('close',onClose);
  const entry=serving.open({client:req.headers['user-agent']?.slice(0,100)??'API client',endpoint:String(path??'').slice(3),model:instance.apiModelId,instanceId:instance.id,gpuIds:(instance.gpus??[]).map(String),cancel:()=>abort.abort()});
  let tokensIn=null,tokensOut=null,tps=null,promptTps=null;
  const observe=value=>{if(!value||typeof value!=='object')return;/* Anthropic's stream carries the prompt count in message_start (message.usage) and only the output count in message_delta (usage): both are read (#4678). */for(const usage of [value.message?.usage,value.usage??value.response?.usage])if(usage){tokensIn=usage.prompt_tokens??usage.input_tokens??tokensIn;tokensOut=usage.completion_tokens??usage.output_tokens??tokensOut;}if(value.timings){tps=value.timings.predicted_per_second??tps;promptTps=value.timings.prompt_per_second??promptTps;}};
- const inspectLine=raw=>{const line=raw.trimStart();if(!line.startsWith('data:'))return;const payload=line.slice(5).trim();if(payload==='[DONE]')sawDone=true;else try{observe(JSON.parse(payload));}catch{}};
+ let endEvent = false;
+ const inspectLine = raw => {
+   if (sawDone && (raw === '' || raw === '\r')) endEvent = true;
+   const line = raw.trimStart();
+   if (!line.startsWith('data:')) return;
+   const payload = line.slice(5).trim();
+   if (payload === '[DONE]') sawDone = true;
+   else try { observe(JSON.parse(payload)); } catch {}
+ };
  try{
   const response=await fetcher(`http://127.0.0.1:${instance.port}${path}`,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${instance.key}`},signal:abort.signal,body:JSON.stringify({...reqBody,model:instance.apiModelId,strata_mcp:reqBody.strata_mcp===true&&mcpAllowed(instance.apiModelId)===true})});
   if(!response.ok){const content=await response.text();serving.finish(entry.id,{durationMs:Date.now()-started,error:`Engine returned ${response.status}`});if(!res.destroyed&&!res.writableEnded){res.writeHead(response.status,{'content-type':response.headers.get('content-type')??'application/json'});res.end(content);}return;}
   if(reqBody.stream===true&&!response.body)throw new Error('Engine returned an empty stream body.');
   serving.mark(entry.id,{state:'generating'});
   if(!res.destroyed&&!res.writableEnded)res.writeHead(response.status,{'content-type':response.headers.get('content-type')??'application/json','cache-control':'no-cache','x-strata-request-id':entry.id,'x-accel-buffering':'no'});
-  if(reqBody.stream===true){let buffer='',skipLine=false,streamDone=false;const decoder=new TextDecoder();const reader=response.body.getReader();const stopListening=cancelOnAbort(reader,abort.signal);/* the engine's request ends when the client leaves, even if fetch's own abort is not heard (stream-abort.mjs) */try{for(;;){const{done,value:chunk}=await reader.read();if(done){streamDone=true;if(!skipLine){buffer+=decoder.decode();if(buffer)inspectLine(buffer);}break;}const decoded=decoder.decode(chunk,{stream:true});let pos=0,nl;while((nl=decoded.indexOf('\n',pos))>=0){if(!skipLine){const piece=decoded.slice(pos,nl);if(buffer.length+piece.length<=MAX_INSPECT_LINE)inspectLine(buffer+piece);}buffer='';skipLine=false;pos=nl+1;}if(pos<decoded.length&&!skipLine){const rem=decoded.slice(pos);if(buffer.length+rem.length>MAX_INSPECT_LINE){buffer='';skipLine=true;}else buffer+=rem;}if(!res.destroyed&&!res.writableEnded&&!res.write(chunk))await once(res,'drain',{signal:abort.signal});}}finally{stopListening();if(!streamDone){try{void Promise.resolve(reader.cancel()).catch(()=>{});}catch{}}try{reader.releaseLock();}catch{}}abort.signal.throwIfAborted();}
+  if (reqBody.stream === true) {
+    let buffer = '', skipLine = false, streamDone = false;
+    const decoder = new TextDecoder();
+    const reader = response.body.getReader();
+    const stopListening = cancelOnAbort(reader, abort.signal);
+    try {
+      while (!endEvent) {
+        const { done, value: chunk } = await reader.read();
+        if (done) {
+          streamDone = true;
+          if (!skipLine) {
+            buffer += decoder.decode();
+            if (buffer) inspectLine(buffer);
+          }
+          break;
+        }
+        const decoded = decoder.decode(chunk, { stream: true });
+        let pos = 0, nl;
+        while ((nl = decoded.indexOf('\n', pos)) >= 0) {
+          if (!skipLine && buffer.length + nl - pos <= MAX_INSPECT_LINE) inspectLine(buffer + decoded.slice(pos, nl));
+          buffer = '';
+          skipLine = false;
+          pos = nl + 1;
+        }
+        if (pos < decoded.length && !skipLine) {
+          if (buffer.length + decoded.length - pos > MAX_INSPECT_LINE) {
+            buffer = '';
+            skipLine = true;
+          } else buffer += decoded.slice(pos);
+        }
+        // Forward the complete event delimiter (possibly a separate chunk).
+        // res.end flushes the final write; do not wait for upstream EOF or drain.
+        if (!res.destroyed && !res.writableEnded && !res.write(chunk) && !endEvent) {
+          await once(res, 'drain', { signal: abort.signal });
+        }
+      }
+      abort.signal.throwIfAborted();
+    } catch (error) {
+      // #4690: still release the transport after a post-DONE client hangup,
+      // without turning the completed request into an error in the monitor.
+      if (!sawDone || !abort.signal.aborted) throw error;
+    } finally {
+      stopListening();
+      if (!streamDone) {
+        try { void Promise.resolve(reader.cancel()).catch(() => {}); } catch {}
+      }
+      try { reader.releaseLock(); } catch {}
+    }
+  }
   else{const text=await response.text();try{observe(JSON.parse(text));}catch{}if(!res.destroyed&&!res.writableEnded)res.write(text);}
   serving.mark(entry.id,{tokensIn,tokensOut,tps,promptTps,usageSource:tokensIn===null||tokensOut===null?'unavailable':'reported'});serving.finish(entry.id,{tokensOut,durationMs:Date.now()-started});if(!res.destroyed&&!res.writableEnded)res.end();
  }catch(e){const errMsg=e?.message??String(e??'Internal error');serving.finish(entry.id,{tokensOut,durationMs:Date.now()-started,error:abort.signal.aborted?'Request cancelled.':errMsg});if(!res.destroyed&&!res.writableEnded){if(!res.headersSent){res.writeHead(502,{'content-type':'application/json'});res.end(JSON.stringify({error:{message:errMsg,type:'server_error'}}));}else res.end();}}

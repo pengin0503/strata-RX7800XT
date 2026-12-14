@@ -234,7 +234,30 @@ const sleep = (ms, signal) => new Promise((resolve) => {
 
 /* -------------------------------------------------------------- the stream --- */
 
-export async function streamChat({ message, history = [], systemPrompt = '', modelLabel, onFrame, signal, engine, candidates = [] }) {
+// Same wire contract for an app-managed worker and an already-running
+// Strata engine identified by /status. Never send these to arbitrary providers.
+export function strataChatOptions({ model, arch, thinking = 'medium', thinkingBudget, rx7800xtAutoTune }) {
+  const key = String(thinking).toLowerCase();
+  let effort;
+  if (arch === 'hy4flash' || /^hy4-flash/i.test(model)) {
+    effort = key === 'off' ? 'none' : key === 'max' || key === 'xhigh' ? 'max' : 'high';
+  } else if (arch === 'inkling2_loop' || /^inkling-2-mini/i.test(model)) {
+    effort = key === 'off' ? 'none' : key === 'xhigh' ? 'max' : key;
+  } else {
+    effort = key === 'off' ? 'none' : key === 'max' || key === 'xhigh' ? 'high' : key;
+  }
+  const extra = { reasoning_effort: effort };
+  // Zero explicitly disables the engine's configured cap; omission preserves it.
+  if (key !== 'off' && Number.isInteger(thinkingBudget) && thinkingBudget >= 0) {
+    extra.reasoning_budget_tokens = Math.min(thinkingBudget, 262144);
+  }
+  if (rx7800xtAutoTune && typeof rx7800xtAutoTune === 'object' && !Array.isArray(rx7800xtAutoTune)) {
+    extra.rx7800xtAutoTune = rx7800xtAutoTune;
+  }
+  return extra;
+}
+
+export async function streamChat({ message, history = [], systemPrompt = '', modelLabel, onFrame, signal, engine, candidates = [], thinking, thinkingBudget, rx7800xtAutoTune }) {
   const be = await detectBackend();
 
   if (be.kind === 'strata') {
@@ -248,6 +271,7 @@ export async function streamChat({ message, history = [], systemPrompt = '', mod
       supervised: false,
       engine,
       modelId: be.modelId || 'strata',
+      extra: strataChatOptions({ model: be.modelId, thinking, thinkingBudget, rx7800xtAutoTune }),
     });
   }
 
@@ -291,8 +315,13 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
 
   const defaults = getStore()?.expert ?? {};
   const finiteOr = (val, fallback) => (typeof val === 'number' && Number.isFinite(val) ? val : fallback);
+  // An explicit chat override beats the global Expert setting, but the
+  // caller's top-level temperature still wins via ...safeExtra below.
+  const hint = safeExtra.rx7800xtAutoTune?.temperature;
+  const temperature = Number.isFinite(hint)
+    ? Math.min(2, Math.max(0, hint)) : finiteOr(defaults['sample.temp'], 0.6);
   const maxTok = Number(defaults['sample.maxTokens']);
-  const sampling = { temperature: finiteOr(defaults['sample.temp'], 0.6), top_p: finiteOr(defaults['sample.topP'], 0.95), top_k: finiteOr(defaults['sample.topK'], 40), repeat_penalty: finiteOr(defaults['sample.repeat'], 1.05), seed: finiteOr(defaults['sample.seed'], -1), experimental_speed_projection: defaults['sample.speedProjection'] ?? true, ...(Number.isFinite(maxTok) && maxTok > 0 ? {max_tokens: Math.floor(maxTok)} : {}) };
+  const sampling = { temperature, top_p: finiteOr(defaults['sample.topP'], 0.95), top_k: finiteOr(defaults['sample.topK'], 40), repeat_penalty: finiteOr(defaults['sample.repeat'], 1.05), seed: finiteOr(defaults['sample.seed'], -1), experimental_speed_projection: defaults['sample.speedProjection'] ?? true, ...(Number.isFinite(maxTok) && maxTok > 0 ? {max_tokens: Math.floor(maxTok)} : {}) };
   const res = await fetch(`${baseUrl}/chat/completions`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...(authorization?{authorization:`Bearer ${authorization}`} :supervised && getStore().serving?.apiKey ? { authorization: `Bearer ${getStore().serving.apiKey}` } : {}) },

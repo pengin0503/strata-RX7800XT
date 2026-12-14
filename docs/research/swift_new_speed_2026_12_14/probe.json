@@ -1,0 +1,63 @@
+{
+  "C12": {
+    "elf_hash": "d406efa6b53515c98aaa5ff37fa715ed9a58c1b2e845bf680c1cfd1dee64dada",
+    "keys_per_wave": 16,
+    "lines": 231,
+    "load128": 28,
+    "scratch": 0,
+    "vgpr": 92,
+    "wait": 21,
+    "wmma": 24
+  },
+  "C16": {
+    "elf_hash": "bd5c404685cb4c99f8febdc70a51d2bb27327be6036af517b7551cd5f104db8b",
+    "keys_per_wave": 16,
+    "lines": 194,
+    "load128": 32,
+    "scratch": 0,
+    "vgpr": 91,
+    "wait": 24,
+    "wmma": 24
+  },
+  "HH": {
+    "elf_hash": "8f0f70996fbe388a02f19df570c53aef64504e4f6c61f13135356045fb829989",
+    "keys_per_wave": 16,
+    "lines": 140,
+    "load128": 16,
+    "scratch": 0,
+    "vgpr": 75,
+    "wait": 9,
+    "wmma": 8
+  },
+  "HQ": {
+    "elf_hash": "be902b0134744be29ab399bf45097bcbc5b74b37cd000d79373a20438120e1d1",
+    "keys_per_wave": 16,
+    "lines": 172,
+    "load128": 24,
+    "scratch": 0,
+    "vgpr": 91,
+    "wait": 21,
+    "wmma": 16
+  },
+  "compiler": "Debian clang version 19.1.7 (3+b1)",
+  "direct": {
+    "elf_hash": "af8af99ee50f5367b45f09170d70185e048616c15905f95cf5e76238c4b50b55",
+    "keys_per_wave": 1,
+    "lines": 295,
+    "load128": 13,
+    "scratch": 0,
+    "vgpr": 23,
+    "wait": 12,
+    "wmma": 0
+  },
+  "rows": {
+    "elf_hash": "c0a81f47f2d7c6a3811e2148c1b3b5f350733f56398b96108cd033f25217168f",
+    "keys_per_wave": 1,
+    "lines": 241,
+    "load128": 13,
+    "scratch": 0,
+    "vgpr": 23,
+    "wait": 13,
+    "wmma": 0
+  }
+}

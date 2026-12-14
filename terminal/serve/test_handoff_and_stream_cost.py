@@ -97,6 +97,132 @@ class NativeAccounting(unittest.TestCase):
 
 
 class StreamCost(unittest.TestCase):
+    def service(self, engine, tok):
+        return Service(engine, tok, ChatTemplate(Path(__file__).with_name("chat_template.jinja")))
+
+    def test_fast_live_window_and_stall_are_not_the_whole_request_mean(self):
+        tok = ByteTokenizer()
+        svc = self.service(MockEngine(tok, "abc"), tok)
+        svc.status.update(busy=True, started=99, first_token=None)
+        with mock.patch("serve.server.time.time", return_value=100) as clock:
+            for n in range(1, 1651):
+                clock.return_value = 100 + n / 100 if n <= 1200 else 112 + (n - 1200) / 150
+                svc._note(n, [])
+            live = svc.metrics()["live"]
+            self.assertAlmostEqual(live["tok_s"], 150, delta=1)
+            self.assertAlmostEqual(live["tok_s_mean"], 110, delta=1)
+            self.assertLessEqual(len(svc.rate), 32)
+            # Another request can be reading while this one is still decoding.
+            svc.live_reqs = {1: (dict(svc.status), svc.rate), 2: (dict(svc.status, first_token=None), [])}
+            self.assertAlmostEqual(svc.metrics()["live"]["tok_s"], 150, delta=1)
+            clock.return_value += 3
+            self.assertEqual(svc._tok_s(), 0)
+
+    def test_cancelled_before_admission_does_not_count_a_prompt_read(self):
+        tok, cancel = ByteTokenizer(), threading.Event()
+        engine = StrataEngine("strata", [], lazy=True)
+        engine.unloaded = False
+        engine.alive = lambda: True
+        engine.gen = engine.batch = 2
+        engine.slot_cv = threading.Condition()
+        engine.waiting, engine.wait_lens, engine.arrivals = 0, [], []
+        engine.ctl = mock.Mock()
+        engine.ctl.acquire.side_effect = lambda timeout: cancel.set() or False
+        engine._send = mock.Mock()
+        svc = self.service(engine, tok)
+        with mock.patch("serve.server.ADMIT_SHORT_FIRST", 0):
+            done = list(svc.run([2] * 32768, False, [], 1024, {}, cancel))[-1][1]
+        self.assertEqual(done["finish"], "cancel")
+        engine._send.assert_not_called()
+        self.assertEqual((svc.totals["prompt_tokens"], svc.totals["requests"]), (0, 0))
+        self.assertEqual((svc.history[-1]["prompt_total"], svc.history[-1]["prompt_tokens"]), (32768, 0))
+
+    def timed(self, script, cap=256, thinking=True, sampling=None):
+        tok = ByteTokenizer()
+
+        class Engine(MockEngine):
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                n = 0
+                try:
+                    for n, token in enumerate(super().generate(ids, max_new, sampling, cancel, embeddings), 1):
+                        clock.return_value = 100 + 0.04 + n * 0.01
+                        yield token
+                finally:
+                    self.last = dict(prompt_tokens=len(ids), prompt_read=len(ids), generated=n,
+                                     reused=0, prompt_ms=40., decode_ms=n * 10., finish="length")
+
+        svc = self.service(Engine(tok, script), tok)
+        with mock.patch("serve.server.time.perf_counter", return_value=100) as clock:
+            done = list(svc.run([1], thinking, [], cap, sampling or {}, threading.Event()))[-1][1]
+        self.assertEqual(svc.last_timings["ttfa_ms"], done["timings"]["ttfa_ms"])
+        return done["timings"]
+
+    def test_only_hidden_thinking_has_no_answer_clock(self):
+        timings = self.timed("abcde" * 200, 1000)
+        self.assertEqual(timings["decode_tok_s"], 100.)
+        self.assertEqual(timings["think_tok_s"], 100.)
+        self.assertIsNone(timings["ttfa_ms"])
+        self.assertIsNone(timings["answer_tok_s"])
+        self.assertEqual(timings["effective_answer_tok_s"], 0.)
+
+    def test_visible_clock_excludes_thinking_separator_stop_and_eos(self):
+        hidden = "abcde" * 20 + "</think>\n\n"
+        for suffix, sampling in (("", {}), ("<stop>more", {"stop": "<stop>"})):
+            timings = self.timed(hidden + "answer" * 10 + suffix, sampling=sampling)
+            self.assertEqual(timings["ttfa_ms"], 40 + (len(hidden) + 1) * 10)
+            self.assertEqual(timings["answer_tok_s"], 100.)
+            self.assertEqual(timings["effective_answer_tok_s"], round(60000 / timings["predicted_ms"], 1))
+
+    def test_partial_stop_is_visible_only_when_flushed(self):
+        timings = self.timed("<s", thinking=False, sampling={"stop": "<stop>"})
+        self.assertEqual(timings["ttfa_ms"], 70.)
+        self.assertIsNone(timings["answer_tok_s"])
+        self.assertAlmostEqual(timings["effective_answer_tok_s"], 66.7)
+
+    def test_utf8_visible_tokens_are_not_unicode_character_counts(self):
+        timings = self.timed("abc</think>\n\n東京")
+        self.assertEqual(timings["ttfa_ms"], 200.)  # first whole UTF-8 character
+        self.assertEqual(timings["effective_answer_tok_s"], 30.)  # six byte-token IDs, 200 ms of decode
+
+    def test_mixed_token_marks_the_first_visible_answer_once(self):
+        from serve.server import Event, StreamTimings
+        clock = StreamTimings(10.)
+        with mock.patch("serve.server.time.perf_counter", return_value=11.):
+            clock.token([Event("reasoning", "hidden"), Event("content", "visible")],
+                        "hidden</think>visible", SimpleNamespace(state="content"))
+        self.assertEqual(clock.fields({"decode_ms": 500})["ttfa_ms"], 1000.)
+        self.assertEqual(clock.answer.count, 1)
+
+    def test_coalesced_waiter_releases_its_reservation_on_timeout_or_close(self):
+        from serve.server import QueueWaitExpired
+        for mode in ("timeout", "close", "restart"):
+            engine = StrataEngine("strata", [], lazy=True)
+            engine.gen, engine.batch = 7, 2
+            engine.slot_busy, engine.slot_claims = [True, False], {0}
+            engine.slot_cv, engine.alive = threading.Condition(), lambda: True
+            cancel = threading.Event()
+
+            def waiting(*args, **kwargs):
+                cancel._strata_preslot = 0
+                cancel._strata_preslot_gen = engine.gen
+                if mode == "timeout":
+                    raise QueueWaitExpired("expired")
+                if mode == "restart":
+                    engine.gen += 1  # slot zero now belongs to someone else
+                yield None
+
+            engine._take_control = waiting
+            gen = engine.generate_batched([2] * 64, 100, {}, cancel)
+            if mode == "timeout":
+                with self.assertRaises(QueueWaitExpired):
+                    next(gen)
+            else:
+                self.assertIsNone(next(gen))
+                gen.close()
+            self.assertIsNone(cancel._strata_preslot)
+            self.assertEqual(engine.slot_busy[0], mode == "restart")
+            self.assertEqual(0 in engine.slot_claims, mode == "restart")
+
     def test_tool_free_stream_does_not_keep_a_second_copy_of_its_answer(self):
         tok = ByteTokenizer()
         text = "日本語 abc " * 128 + "<st"

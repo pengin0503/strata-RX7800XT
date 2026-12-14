@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import stat
 import sys
 from collections import deque
@@ -307,6 +308,48 @@ def _candidate_selection(shards: list[Path]) -> dict | None:
             "expected_expert_types": sorted(expected_experts) if isinstance(expected_experts, dict) else [],
             "expected_tensor_count": row.get("tensors") if type(row.get("tensors")) is int else None,
             "setup_args_hint": ["--family", family, "--model", model, "--gguf-dir", str(shards[0].parent)]}
+
+
+def _swift_native(shards: list[Path], tensors: int, experts: set[str]) -> dict | None:
+    """Recognize the split Qwen4 Swift trunk, not Swift 1.5 (Qwen3.8).
+
+    This is a read-only handoff, not a new catalog row. The native profile
+    needs independently prepared sidecars; catalog setup searches the parent
+    directory for an embedded PLE and can select different weights.
+    """
+    # qwen4_split_gguf: 911 directory entries - 30 MTP + 140 split rows.
+    if len(shards) != 1 or tensors != 1021 or "IQ3_XXS" not in experts:
+        return None
+    path = shards[0]
+    if (gguf_preflight.general_name(path) or "").casefold() != "swift":
+        return None
+    shapes = {}
+    types = gguf_preflight.tensor_types(path, shapes=shapes)
+    if (len(types) != tensors or "per_layer_token_embd.weight" in types or
+            any(name.startswith("blk.40.") for name in types) or
+            shapes.get("output.weight") != (2048, 248320) or shapes.get("token_embd.weight") != (2048, 248320)):
+        return None
+    for i in range(40):
+        prefix = f"blk.{i}.ffn_"
+        for role in ("gate", "up", "down"):
+            name = prefix + role + "_exps.weight"
+            expected = (512, 2048, 256) if role == "down" else (2048, 512, 256)
+            if shapes.get(name) != expected or types[name] not in (16, 17, 18, 21, 22, 29):
+                return None
+        if types[prefix + "gate_exps.weight"] != types[prefix + "up_exps.weight"]:
+            return None
+    native = ["--native", str(path), "--pack", "PACK_DIR", "--ple-gguf", "PLE-Q8_0.gguf", "--ple-io", "direct",
+              "--mtp", "MTP_Q4_DIR", "--mtp-draft-vocab", "DRAFT_VOCAB.bin", "--expert-profile", "PROFILE.bin"]
+    check = ["python3", "tools/bench_swift_q4lite.py", "--binary", "Q4_LITE_BINARY", "--native", str(path),
+             "--pack", "PACK_DIR", "--ple", "PLE-Q8_0.gguf", "--mtp", "MTP_Q4_DIR", "--vocab", "DRAFT_VOCAB.bin",
+             "--profile", "PROFILE.bin", "--tokens", "PROMPT.ids", "--out", "RESULTS_DIR", "--arm", "guard", "--dry-run"]
+    return {"family": "qwen4exp_q4_lite", "model": "IQ3_XXS", "model_id": "qwen4-swift-iq3-xxs",
+            "basis": "swift_native_trunk", "launch_only": True, "expected_expert_types": sorted(experts),
+            "expected_tensor_count": tensors, "native_args_hint": native, "preflight_args_hint": check,
+            "handoff": "Swift Qwen4 (q4_lite) uses the native strata binary and separate Q8_0 PLE, not the "
+                       "Swift 1.5 catalog installer. No sidecars have been checked. Replace the placeholders "
+                       "with the matching files (docs/SWIFT_Q4LITE_AB.md).\nNative flags: " + shlex.join(native) +
+                       "\nCheck from the repository root: " + shlex.join(check)}
 
 
 def _candidate_by_header(shards: list[Path], tensors: int, payload: int, experts: set[str]) -> dict | None:
@@ -1209,7 +1252,11 @@ def plan_import(raw_path: str) -> dict:
         messages.append(UNSUPPORTED_MODEL_TYPE)
     elif projectors:
         messages.extend(p["plain"] for p in projectors)
-    candidate = q36_candidate or inkling_candidate or (_candidate_selection(shards) if not (metadata and metadata["architecture"] in ("qwen35moe", *INKLING_ARCHS)) else None)
+    native = (_swift_native(shards, observed_tensor_count, observed_experts)
+              if metadata and metadata["architecture"] == "qwen4exp" and not issues else None)
+    if native:
+        messages.append(native["handoff"])
+    candidate = native or q36_candidate or inkling_candidate or (_candidate_selection(shards) if not (metadata and metadata["architecture"] in ("qwen35moe", *INKLING_ARCHS)) else None)
     if metadata is not None and metadata["architecture"] == "hy_v4_flash":
         candidate = None
         if observed_experts and observed_experts <= {"Q4_K", "Q6_K", "Q8_0", "BF16"} and "Q4_K" in observed_experts:
@@ -1249,7 +1296,7 @@ def plan_import(raw_path: str) -> dict:
         expected = set(candidate["expected_expert_types"])
         if not observed_experts or observed_experts - expected:
             issues.append("missing_or_unexpected_expert_quantization")
-    if candidate is not None:
+    if candidate is not None and not native:
         basis = candidate.get("basis")
         official = basis in ("known_shard_names_only", "header_size_and_tensors", "published_file_name") or \
             (basis == "inkling2_gguf" and len(shards) == 1 and _official_inkling_gguf(shards[0].name, total_bytes))
@@ -1264,7 +1311,7 @@ def plan_import(raw_path: str) -> dict:
             "observed_expert_types": sorted(observed_experts),
             "observed_tensor_count": observed_tensor_count,
             "ignored_auxiliary_files": sorted(ignored_auxiliary),
-            "projectors": projectors, "messages": messages, "already_set_up": _already_set_up(shards, candidate),
+            "projectors": projectors, "messages": messages, "already_set_up": None if native else _already_set_up(shards, candidate),
             "reads_pictures": any(p["status"] in ("ok", "other_name") for p in projectors) and
             not any(i.endswith("unsupported_architecture") for i in issues),
             "folder_holds": folder_holds, "missing_shards": missing_shards,

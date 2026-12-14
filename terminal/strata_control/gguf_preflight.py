@@ -146,7 +146,7 @@ def general_name(path: Path) -> str | None:
     return None
 
 
-def tensor_types(path: Path) -> dict[str, int]:
+def tensor_types(path: Path, *, shapes: dict[str, tuple[int, ...]] | None = None) -> dict[str, int]:
     """name -> GGML type of every tensor in one GGUF v3 shard's directory (a link to one is followed), read within the same bounds as
     inspect_metadata; the metadata values are skipped. For the Qwen3.6 loader check (strata_control/q36_types.py)."""
     try:
@@ -176,7 +176,10 @@ def tensor_types(path: Path) -> dict[str, int]:
                 dimensions = reader.u32()
                 if not 1 <= dimensions <= 8:
                     raise ProfileError("GGUF tensor dimension count is invalid", 5)
-                reader.skip(8 * dimensions)
+                if shapes is None:
+                    reader.skip(8 * dimensions)
+                else:
+                    shapes[name] = tuple(reader.u64() for _ in range(dimensions))
                 out[name] = reader.u32()
                 reader.skip(8)
             return out

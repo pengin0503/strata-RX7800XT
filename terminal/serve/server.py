@@ -121,6 +121,7 @@ from serve.server_parts.core import (  # noqa: F401  (moved unchanged, file spli
     Detokenizer,
     NO_LINE,
     StopMatcher,
+    StreamTimings,
     TOOL_RETRY_MIN_ROOM,
     ToolMarkupHold,
     add_carry,
@@ -2040,6 +2041,8 @@ class StrataEngine:
         beat = time.monotonic()
         try:
             while True:
+                if cancel.is_set():
+                    return False
                 deadline = getattr(cancel, "_strata_queue_deadline", None)
                 if deadline is not None and time.monotonic() >= deadline:
                     raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
@@ -2054,6 +2057,10 @@ class StrataEngine:
                         turn = self._admit_next() is entry
                 left = deadline - time.monotonic() if deadline is not None else 0.5
                 if turn and left > 0 and self.ctl.acquire(timeout=min(0.5, left)):
+                    # The client can leave during acquire(), even when it succeeds.
+                    if cancel.is_set():
+                        self.ctl.release()
+                        return False
                     if new and ADMIT_SHORT_FIRST > 0:
                         with self.slot_cv:              # a shorter one came while this one waited in acquire()
                             first = self._admit_next() is entry
@@ -2105,8 +2112,11 @@ class StrataEngine:
             return
         cancel._strata_preslot = None
         with self.slot_cv:
-            self.slot_busy[slot] = False
-            self.slot_claims.discard(slot)
+            busy, claims = self.slot_busy, self.slot_claims
+            if getattr(cancel, "_strata_preslot_gen", self.gen) != self.gen:
+                return  # a restart gave this index to a different request
+            busy[slot] = False
+            claims.discard(slot)
             self.slot_cv.notify_all()
 
     def _coalesce(self, cancel, lead_prompt):
@@ -2133,7 +2143,7 @@ class StrataEngine:
                     break
                 prompt = e[3] if len(e) > 4 else None
                 rq = e[4] if len(e) > 4 else None
-                if prompt is None or rq is None or rq is cancel or getattr(rq, "_strata_preslot", None) is not None:
+                if prompt is None or rq is None or rq is cancel or rq.is_set() or getattr(rq, "_strata_preslot", None) is not None:
                     continue
                 if getattr(rq, "_strata_co", False) or len(prompt) < 32 or total + len(prompt) > COALESCE_TOKENS:
                     continue
@@ -2144,6 +2154,7 @@ class StrataEngine:
                 self.slot_claims.add(slot)
                 self.slot_held[slot] = []
                 rq._strata_preslot = slot
+                rq._strata_preslot_gen = self.gen
                 rq._strata_co = True
                 total += len(prompt)
                 picked.append((slot, prompt))
@@ -2314,10 +2325,14 @@ class StrataEngine:
         carried_done = None
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         yielded_legs = []    # prompt reads that gave way before producing output
-        ok = yield from self._take_control(cancel, len(prompt), new=True,
-                                           prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings) else None)
+        ok = False
+        try:
+            ok = yield from self._take_control(cancel, len(prompt), new=True,
+                                               prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings) else None)
+        finally:
+            if not ok:  # cancellation, a queue deadline, or close() at a heartbeat
+                self._release_preslot(cancel)
         if not ok:
-            self._release_preslot(cancel)
             return
         holding, born = True, self.gen                  # (the engine it now has the control lines of)
         lines_q, sq = self.lines, self.slot_q           # #4451: ... and its queues; a restart makes new ones, and a request
@@ -2326,7 +2341,9 @@ class StrataEngine:
         slot, gen0, reserved = None, None, None
         pre = getattr(cancel, "_strata_preslot", None)
         if pre is not None:                             # STRATA_COALESCE_PREFILL: a request before this one read the prompt into this slot
-            slot, cancel._strata_preslot = pre, None
+            if getattr(cancel, "_strata_preslot_gen", born) == born:
+                slot = pre
+            cancel._strata_preslot = None
         phase = "none"            # solo -> (admit -> slot) ; "done" once the engine has finished with this request
         stop_sent = False
         admission_pending, admission_before = False, None   # the admission's DONE is partial until BADM 0 or BDONE
@@ -2348,6 +2365,8 @@ class StrataEngine:
                 else:
                     solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
                 if solo:
+                    if cancel.is_set():
+                        return
                     if getattr(self, "inkling_engine", False) and self.batch:
                         if (self.batch == 1 and not self._side_note_said and len(self.slot_held[0]) >= self.SIDE_REQUEST_MIN
                                 and len(prompt) < self.SIDE_REQUEST_MIN and self._slot_prefix(0, prompt, {}) < self.INKLING_ROUTE_MIN):
@@ -2506,6 +2525,8 @@ class StrataEngine:
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                    if cancel.is_set():
+                        return
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     if COALESCE_PREFILL > 1 and not embeddings:
@@ -4824,7 +4845,7 @@ class Service:
         self.allowed_hosts: list[str] = []
         self.host_names: set[str] = set(LOOPBACK_NAMES)
         self.status = {"busy": False, "queued": 0}      # GET /status: what the model is doing right now
-        self.rate = collections.deque(maxlen=32)        # (time, generated) samples for the live tok/s window
+        self.rate = collections.deque(maxlen=32)        # (time, generated) samples spaced by _note
         # "parallel" (the engine's batch slots): every running request's own status and rate window; self.status
         # then says busy while any runs and shows the newest one
         self.live_reqs: dict[int, tuple[dict, collections.deque]] = {}
@@ -5889,14 +5910,21 @@ class Service:
 
     @staticmethod
     def _rate_of(s, rate):
-        if not s.get("busy") or not s.get("first_token"):
+        if not s.get("busy") or s.get("first_token") is None:
             return 0.0
         now = time.time()
-        newest = rate[-1] if rate else None
-        oldest = next(((t, g) for t, g in rate if now - t <= RATE_WINDOW_S), None)
-        if newest and oldest and newest[0] - oldest[0] >= RATE_MIN_SPAN_S:
-            return max(0.0, (newest[1] - oldest[1]) / (newest[0] - oldest[0]))
-        return s["generated"] / max(RATE_MIN_SPAN_S, now - s["first_token"])
+        if now - s["first_token"] < RATE_WINDOW_S:
+            return s["generated"] / max(RATE_MIN_SPAN_S, now - s["first_token"])
+        # Include the silence after the newest sample: a stalled decoder decays
+        # to zero rather than displaying its old burst (or its lifetime average).
+        for i, (t, count) in enumerate(rate):
+            if now - t <= RATE_WINDOW_S:
+                if now - t >= RATE_MIN_SPAN_S:
+                    return max(0.0, (s["generated"] - count) / (now - t))
+                # The entire burst is very young after a long pause.
+                prior = rate[i - 1][1] if i else 0
+                return max(0.0, (s["generated"] - prior) / RATE_WINDOW_S)
+        return 0.0
 
     def _tok_s_mean(self):
         """The whole-request mean since the first token (the old formula), kept so the two can be compared."""
@@ -5966,6 +5994,7 @@ class Service:
         the hardware (with a minute of history per series)."""
         with self.status_lock:
             s = dict(self.status)
+            decoding = any(st.get("busy") and st.get("first_token") is not None for st, _ in self.live_reqs.values())
             if self.live_reqs:                          # parallel requests: the newest one's status
                 s = {**s, **dict(list(self.live_reqs.values())[-1][0]), "queued": s.get("queued", 0)}
             hist = list(self.history)
@@ -5980,17 +6009,18 @@ class Service:
             state = "unloaded"
         else:
             state = "idle"
+        decoding = decoding or state == "generating"  # aggregate speed even when newest request is reading
         live = {"state": state, "queued": s.get("queued", 0), "phase": s.get("phase") if s.get("busy") else None,
                 "prompt_tokens": s.get("prompt_tokens") if s.get("busy") else None,
                 "prompt_read": None, "prompt_total": None, "generated": s.get("generated") if s.get("busy") else None,
                 "max_tokens": s.get("max_tokens") if s.get("busy") else None,
                 "elapsed_s": round(now - s["started"], 1) if s.get("busy") and s.get("started") else None,
-                "tok_s": round(self._tok_s(), 1) if state == "generating" else None,
-                "tok_s_mean": round(self._tok_s_mean(), 1) if state == "generating" else None,
+                "tok_s": round(self._tok_s(), 1) if decoding else None,
+                "tok_s_mean": round(self._tok_s_mean(), 1) if decoding else None,
                 "prefill_tok_s_mean": getattr(self.engine, "prefill_tok_s_mean", None) if s.get("busy") else None,
                 # #4636: prompt tokens the prefix cache already held for the running request (RESUME): the Context gauge's Cached share
                 "reused": int(getattr(self.engine, "reused", 0) or 0) if s.get("busy") else None,
-                "tok_s_window_s": RATE_WINDOW_S if state == "generating" else None}
+                "tok_s_window_s": RATE_WINDOW_S if decoding else None}
         if state == "reading" and progress:
             live["prompt_read"], live["prompt_total"] = progress
         par = int(getattr(self.engine, "batch", 0) or 0)
@@ -6565,7 +6595,13 @@ class Service:
             now = time.time()
             if s.get("first_token") is None:
                 s["first_token"] = now
-            (self.rate if rate is None else rate).append((now, n))   # the live rate's window (RATE_WINDOW_S)
+            # Preserve a two-second baseline at any decode speed, plus the
+            # newest token. The 32 entries used to cover only 207 ms at 150 t/s.
+            samples = self.rate if rate is None else rate
+            if len(samples) >= 2 and now - samples[-2][0] < RATE_WINDOW_S / 30:
+                samples[-1] = (now, n)
+            else:
+                samples.append((now, n))
             for ev in evs:
                 if ev.kind == "reasoning":
                     s["phase"] = "thinking"
@@ -6758,6 +6794,8 @@ class Service:
         trace = getattr(self.request_trace, "record", None)
         waiting = time.perf_counter()
         first_engine_token_s = None  # this request, from entering the engine queue; includes queue/prefill
+        stream_clock = StreamTimings(waiting)
+        published_timings = None
         # #465: with "parallel" (the engine's batch slots) requests run at once: each keeps its own status and rate
         # window (self.status says busy while any runs); one at a time they are self.status / self.rate, as before
         par = bool(getattr(self.engine, "batch", 0))
@@ -6934,6 +6972,7 @@ class Service:
                                     evs = cut(parser.feed_token(piece, is_special=(t in inkling_special_ids)))
                                 else:
                                     evs = cut(parser.feed(piece))
+                                stream_clock.token(evs, piece, parser)
                                 self._note(n, evs, st, rate)
                                 last_print = self._progress(last_print, st=st)
                                 for ev in evs:
@@ -7111,6 +7150,7 @@ class Service:
                             # end would: a call that is whole there goes out as one; when the reply ends in tool-call
                             # markup that is no call (held back, not sent), it is written again once
                             for ev in cut(parser.finish("stop")):
+                                stream_clock.release((ev,))
                                 yield "event", ev
                             parser_done = True
                             dead = dead_markup_tail(hold.text) if hold.held and not hold.calls else None
@@ -7154,6 +7194,7 @@ class Service:
                                                              declared_only=declared_only,
                                                              deferred=deferred or self.undeclared_tool_calls == "call")
                                     detok, tail, parser_done, force, budget = Detokenizer(self.tok), "", False, None, None
+                                    stream_clock.pending = 0  # the rejected markup is not part of the next output
                                     if forced_text:     # a forced call (tool_choice): its opening again, read as
                                         for ev in cut(parser.feed(forced_text)):     # if the model had written it
                                             yield "event", ev
@@ -7236,6 +7277,13 @@ class Service:
                     with self.status_lock:
                         if st.get("busy") and not timed_out:
                             last = request_stats(segments)          # only this request's own DONEs count
+                            # A batch waiter can leave without a native command.
+                            # No DONE in this case is not a legacy engine that read
+                            # the entire prompt. A coalesced read did do work.
+                            if (par and finish in ("cancel", "disconnect") and not n and not segments
+                                    and self.terminal_requests[request_id]["state"] == "waiting"
+                                    and not getattr(cancel, "_strata_co", False)):
+                                admission_rejected = True
                             started = st.get("started", time.time())
                             cvec = (getattr(self.engine, "info", {}) or {}).get("cvec", 0)
                             loaded = str(cvec) not in ("0", "", "None")
@@ -7287,7 +7335,9 @@ class Service:
                                 fresh = getattr(self.engine, "last", None)
                                 if fresh is not None and fresh is not before:      # the engine's clock for THIS request
                                     timings = request_timings(seen, n, last)
-                                    self.last_timings = dict(timings, at=int(time.time())) if timings else None
+                                    if timings:
+                                        timings.update(stream_clock.fields(last))
+                                    self.last_timings = published_timings = dict(timings, at=int(time.time())) if timings else None
                             self.last_request_at = time.time()
                             now = time.time()
                             el = now - st.get("started", now)
@@ -7317,6 +7367,10 @@ class Service:
                                 self.status.update(busy=False)
                                 self.status.pop("tail", None)
                                 self.status.pop("tool", None)
+        except GeneratorExit:
+            # Closing at a FIFO heartbeat never reached the admitted handler.
+            finish = "disconnect"
+            raise
         except QueueCancelled:
             finish = "cancel"
             yield "done", {"finish": "cancel", "completion_tokens": 0, "reused": 0, "timings": None,
@@ -7340,11 +7394,14 @@ class Service:
                 self._terminal_event_locked(request_id, event, finish)
             if emb:
                 Path(emb).unlink(missing_ok=True)
+        pending_at_finish = stream_clock.pending
         if not parser_done:
             for ev in cut(parser.finish(finish)):
+                stream_clock.release((ev,))
                 answered = answered or ev.kind in ("content", "tool_start", "tool_call") and bool((ev.text or "").strip() or ev.kind != "content")
                 yield "event", ev
         for ev in hold.release():                   # no retry (or its reply): the held text goes out as it is
+            stream_clock.release((ev,))
             answered = answered or ev.kind in ("content", "tool_start", "tool_call") and bool((ev.text or "").strip() or ev.kind != "content")
             yield "event", ev
         hold.armed = False
@@ -7391,7 +7448,16 @@ class Service:
             # the held tail was not a stop string after all
             tail = [Event("content", stops.flush())]
             for ev in (hold.push(tail) if declared else tail):
+                stream_clock.release((ev,))
                 yield "event", ev
+        if timings and pending_at_finish and not stream_clock.pending:
+            # The FIFO has been released. Update only our snapshot, not a
+            # newer request that may have finished during the final flush.
+            fields = stream_clock.fields(last)
+            timings.update(fields)
+            with self.status_lock:
+                if self.last_timings is published_timings:
+                    self.last_timings.update(fields)
         if image_prompt_tokens > len(ids):
             prompt_total = image_prompt_tokens
         else:

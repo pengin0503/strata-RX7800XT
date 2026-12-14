@@ -853,7 +853,9 @@ def _import_words(plan: dict) -> str:
     cand = plan.get("candidate_selection") or {}
     kind = {"strata": ".strata", "mix": ".mix"}.get(plan.get("file_kind"), "GGUF")
     lines = [f"{plan['file_count']} {kind} file(s): {plan['file_set_status']}"]
-    if cand.get("custom"):
+    if cand.get("handoff"):
+        lines.append(cand["handoff"])
+    elif cand.get("custom"):
         lines.append(f"These files are your own build of {cand.get('family_title') or cand['family']}: Strata runs them with the settings of {cand['model']} "
                      f"and lists them as '{cand.get('suggested_label') or 'Custom build'}' (change it with --custom-label NAME in `strata launch --model-path`). "
                      "They are used where they are, never copied; the official build is not replaced.")

@@ -2149,7 +2149,8 @@ class Runner:
     def resolve_own_files(self) -> None:
         """"Use model files I already have": the fingerprint table says which catalog model the files are, and which folder holds them (the
         person may have named the folder above it). When the person also named the model (--model), the files are never refused here: setup
-        takes the files of that model out of the folder by name, as it always did (0.1.45), and says what is wrong when it cannot."""
+        takes the files of that model out of the folder by name, as it always did (0.1.45), and says what is wrong when it cannot.
+        Exception: a native-only trunk must not be replaced with legacy shards from the same folder."""
         from strata_control import models
         s = self.s
         problem = models.own_path_problem(s.model_path)
@@ -2174,8 +2175,12 @@ class Runner:
             if given and not S.is_hy4_gguf(s):
                 return
             raise LaunchError(f"These model files cannot be used: {e}.", "Pick the folder with every shard of one model, or a .gguf file of it.", 5) from None
+        sel = plan.get("candidate_selection") or {}
+        if sel.get("handoff"):
+            # Explicit --family swift is the legacy Qwen3.8 preset; it must
+            # never substitute another file from the selected trunk's folder.
+            raise LaunchError(sel["handoff"], code=5)
         if given:
-            sel = plan.get("candidate_selection") or {}
             if S.is_hy4_gguf(s):
                 if s.model != "Q4_K_M":
                     raise LaunchError(f"--model {s.model} selects a native SQ build, but --model-path selects a GGUF.", code=2)
@@ -2200,7 +2205,6 @@ class Runner:
             if s.custom_label and not plan.get("issues"):     # --custom-label names these files as a custom build of the model that was named
                 self.name_custom_build(s.custom_label)
             return
-        sel = plan.get("candidate_selection") or {}
         fam, model = sel.get("family"), sel.get("model")
         if not (fam and model) or plan.get("issues"):
             issues = models.problem_words(plan.get("issues") or [], missing=plan.get("missing_shards")) or "they are not a model Strata knows"

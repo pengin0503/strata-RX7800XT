@@ -130,7 +130,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                            (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) &&
                            m.region_bytes / ((uint64_t) (3 * strata::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
     const int32_t prev0[2] = {prev[0], prev[1]};
-    auto ple_gather = [&m, &ss, tokens, n, prev0](int64_t c0, int64_t T, int buf, std::string& e) -> bool {
+    const bool ple_probe = ple_on && env_cfg::is_true_token(std::getenv("STRATA_PLE_TRANSFER_PROBE"));
+#if defined(STRATA_USE_HIP)
+    const bool ple_q8_transfer = ple_batch && N == 2048 && LB == 0 && LE == g.n_layers && !m.pp &&
+                                 ple_copy_generic && m.ple_copy && m.ple_raw_free &&
+                                 env_cfg::is_true_token(std::getenv("STRATA_PLE_Q8_TRANSFER"));
+#else
+    constexpr bool ple_q8_transfer = false;
+#endif
+    const bool ple_direct_q8 = (ple_probe || ple_q8_transfer) && ss.ple.table->mode() == strata::kernels::PleIo::Direct &&
+                               std::strcmp(ss.ple.table->format(), "Q8_0") == 0;
+    bool ple_packed[2] = {};  // Each slot is published by its own future, exactly like m.ple_compact.
+    auto ple_gather = [&m, &ss, tokens, prev0, &ple_packed, pack = ple_q8_transfer && ple_direct_q8]
+                      (int64_t c0, int64_t T, int buf, std::string& e) -> bool {
+        ple_packed[buf] = false;
         auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };
         int32_t pv[2] = {at(c0), at(c0 + 1)};
         for (int64_t t = 0; t < T; ++t) {
@@ -146,7 +159,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             return true;
         }
         m.ple_compact[buf] = false;
-        return ss.ple.table->gather_batch(m.ple_rows[buf].data(), (size_t) T, m.ple_emb_host[buf], e);
+        const bool request_q8 = pack && T >= 4096 && m.ple_pageable[buf].empty();
+        return ss.ple.table->gather_batch(m.ple_rows[buf].data(), (size_t) T, m.ple_emb_host[buf], e,
+                                           request_q8 ? &ple_packed[buf] : nullptr);
     };
     std::string ple_next_err;
     std::future<bool> ple_next;
@@ -296,7 +311,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (!ple_land()) return false;
             }
             if (l == 1 && ple_on) {
-                if (!run_ple_block(m, ss.ple.hist, ss.ple.w, ss.ple.scratch, T, ple_batch, cs, pt, stats_.ms_ple, err))
+                // If a later subbatch fails after an earlier one queued reads, the previous free event
+                // cannot protect the next run. Drain cs only on error (including a failed release).
+                struct PleReadGuard {
+                    cudaStream_t stream;
+                    bool active;
+                    ~PleReadGuard() { if (active) (void) cudaStreamSynchronize(stream); }
+                } ple_read_guard{cs, ple_used_side_generic};
+                if (!run_ple_block(m, ss.ple.hist, ss.ple.w, ss.ple.scratch, T, ple_batch, cs, pt, stats_.ms_ple, err, ple_q8_chunk))
                     return false;
                 // T4-4: m.ple_emb is read only by run_ple_block at layer 1; release it immediately on m.cs so the
                 // next chunk's async H2D upload on m.ple_copy overlaps with layers 1..LE-1 and next chunk's layer 0.
@@ -308,6 +330,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     ple_used_side_generic = false;
                 }
+                ple_read_guard.active = false;
+                if (ple_probe)
+                    std::fprintf(stderr, "strata PLE transfer: offset=%lld tokens=%lld direct_q8=%d batch=%d side=%d "
+                                         "packed=%d bytes=%zu early=%d host_wait_us=%lld\n",
+                                 (long long) c0, (long long) T, int(ple_direct_q8), int(ple_batch), int(ple_used_side),
+                                 int(ple_q8_chunk), ple_upload_bytes, int(ple_early), ple_host_wait_us);
             }
             if (kva_cap_layer && !kva_capture.write(l, m.R, T, p0, D, cs)) { err = kva_capture.err; return false; }
             if (kva_subst) {

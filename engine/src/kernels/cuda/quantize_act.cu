@@ -698,13 +698,23 @@ void quantize_q8_0_scaled(const float* x, uint8_t* blocks, float* scales, int64_
     check_launch("quantize_q8_0_scaled", stream);
 }
 
-void dequant_q8_0(const uint8_t* blocks, float* x, int64_t n, void* stream) {
-    if (n <= 0) return;
-    require_multiple("dequant_q8_0", n, QK8_0);
+static void launch_dequant_q8_0(const uint8_t* blocks, float* x, int64_t n, void* stream) {
     const long long nb = n / QK8_0;
     const int threads = 128;
     const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
     dequant_q8_0_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(blocks, x, nb);
+}
+
+bool enqueue_dequant_q8_0(const uint8_t* blocks, float* x, int64_t n, void* stream) {
+    if (!blocks || !x || n <= 0 || n % QK8_0 || n / QK8_0 > INT32_MAX * 128LL) return false;
+    launch_dequant_q8_0(blocks, x, n, stream);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+void dequant_q8_0(const uint8_t* blocks, float* x, int64_t n, void* stream) {
+    if (n <= 0) return;
+    require_multiple("dequant_q8_0", n, QK8_0);
+    launch_dequant_q8_0(blocks, x, n, stream);
     check_launch("dequant_q8_0", stream);
 }
 

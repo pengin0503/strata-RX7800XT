@@ -843,7 +843,8 @@ bool PleTable::collect(float* out2560, std::string& err) {
     return true;
 }
 
-bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
+bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err, bool* packed_q8) {
+    if (packed_q8) *packed_q8 = false;
     if (n_tokens == 0) return true;
     if (rows == nullptr || out == nullptr) { err = "PleTable::gather_batch: null buffer"; return false; }
     if (n_tokens > std::numeric_limits<size_t>::max() / PLE_N_HEADS / PLE_HEAD_DIM / sizeof(float)) {
@@ -921,9 +922,14 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             err = "PleTable::gather_batch: raw buffer size overflow";
             return false;
         }
+        // CP2 may identify its source as Q8_0 but replaces the decoder and physical rows.
+        const bool direct_q8 = packed_q8 && n_tokens > Impl::kMaxPrefetch && impl_->fmt->id == PleFormat::Q8_0 &&
+                               impl_->rb == PLE_ROW_BYTES_Q8_0 && impl_->dequant == impl_->fmt->dequant && !Impl::check_on();
         std::vector<uint8_t> prompt_raw;
         uint8_t* raw;
-        if (n_tokens <= Impl::kMaxPrefetch) {
+        if (direct_q8) {
+            raw = reinterpret_cast<uint8_t*>(out);
+        } else if (n_tokens <= Impl::kMaxPrefetch) {
             raw = impl_->decode_buffer(n);
         } else {
             prompt_raw.resize(n * impl_->rb);
@@ -931,6 +937,11 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         }
         const auto ticket = impl_->reader.issue(rows, n, raw);
         if (!impl_->reader.collect(ticket, err)) return false;
+        if (direct_q8) {
+            impl_->bytes_read += (uint64_t) n * impl_->rb;
+            *packed_q8 = true;
+            return true;
+        }
         const bool do_check = Impl::check_on();
         for (size_t i = 0; i < n; ++i) {
             if (i + 2 < n) prefetch_row_l1(raw + (i + 2) * impl_->rb);

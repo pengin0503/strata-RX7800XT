@@ -85,6 +85,7 @@ controlled environment settings. Use the same binary containing the relevant por
 | T4-1 | `q6k`, `q6k-v2`, `kquant-all` | Q6_K switch, V2 with Q6_K enabled, or KQ_ALL **unset**→1 with Q6_K enabled |
 | T4-2/3 | `swiglu`, `dpp` | fused shared SwiGLU or attention DPP 0→1 |
 | T4-4/5 | `ple-copy`, `swizzle` | generic PLE copy (Q8_0, not compact IQ4_NL; >16,385 prompt IDs) or WMMA swizzle |
+| M01 | `ple-q8-transfer` | Keep the generic copy stream on. Transfer host-expanded FP32 → original Q8_0, then expand each subbatch on the GPU. Needs a ≥4,096-token prefill chunk. |
 | T4-6 | `mall-cold` | Compare baseline off against the **changed** cold-wait-only 128-byte path. B needs actual touched CTAs and zero invalid evidence. The earlier unrestricted mode is not retried. |
 | T4-7 | `profile` | `--profile` → `--candidate-profile` with distinct contents; no training in measured runs |
 
@@ -143,6 +144,66 @@ Check the plan first with `--dry-run`. It does not permanently apply a power pol
   probability columns, charges whole rounds to actual token spans, and excludes
   token 1 from bins. Endpoint summaries require at least two whole bins and no
   partial remainder. Compare against a separate untraced run for absolute speed.
+
+## M01: direct Q8_0 PLE transfer (off by default)
+
+This targets the wait before layer 1 of a long prompt, **not decode speed**. Swift has
+16 heads × 128 columns. A GGUF Q8_0 block stores one FP16 scale and 32 signed codes.
+For 16,384 tokens the A/B H2D payloads are 128 MiB (8,192 B/token) and 34 MiB
+(2,176 B/token). B writes the reader's rows directly into the existing host slot,
+skipping a 34 MiB temporary and host expansion. **Pinned and device capacities
+do not shrink.** Disk requests still use the same GGUF table, offsets and reader.
+
+Both arms use preissued double buffering and the generic side stream. The upload waits
+for the previous layer-1 release; the producer may refill a host slot only after its
+copy completes. B keeps the packed chunk in `m.ple_emb`. It borrows the *current*
+subbatch's value output for FP32 expansion on the compute stream. Both key paths
+finish the FP16/BF16 conversions before the value GEMM overwrites that output;
+the optional low term reads its own BF16 image. Postops and history order are unchanged.
+This adds a device launch per subbatch. If host work was hidden already, B may lose.
+
+Use the Swift build above, with `-DSTRATA_BUILD_TESTS=ON` for the parity targets.
+From the repo root, with `common` as above and fresh output directories:
+
+```bash
+b=build-swift-gfx1101
+cmake --build "$b" --target strata ple_reader_test ple_iq4nl_dequant_test
+tmp=$(mktemp -d)
+"$b/ple_reader_test" --selftest --dir "$tmp"
+"$b/ple_reader_test" --make-table "$tmp/synthetic.gguf" Q8_0 --rows 2048
+"$b/ple_reader_test" --q8-transfer-time "$tmp/synthetic.gguf"
+"$b/ple_iq4nl_dequant_test"  # includes Q8_0; exit 77 is NOT a pass
+for n in 16384 32768; do
+  python3 tools/bench_swift_q4lite.py "${common[@]}" --arm ple-q8-transfer \
+    --tokens "$swift/$n.ids" --max-context 40960 --max-new 256 --out "results/ple-q8-$n"
+done
+```
+
+The last prompt ID belongs to decode. `--prefill 16384` is a cap; the planner can
+choose smaller chunks. Inspect `ple_chunk_tokens` and `ple_transfer` in the report.
+Every quality/timed launch must prove full contiguous coverage, identical chunk
+shapes, direct Q8_0, batch projections, side copy and exact payload bytes. Only B
+packs chunks of ≥4,096 tokens; shorter chunks on both sides remain FP32. No eligible
+chunk, silent fallback, different greedy IDs or even a signed-zero change in a
+sampled committed logit invalidates the comparison. `early` means the copy was
+submitted before layer 0; `host_wait_us` measures the host future wait only, not DMA
+or GPU stall. Neither is a substitute for paired TTFT and prefill timings.
+
+`STRATA_PLE_Q8_TRANSFER=1` is limited to HIP, Swift width, single-stage/no peer
+helper, chunk-major, batched, pinned direct Q8_0 with the generic stream. CP2,
+`STRATA_PLE_CHECK=1`, mapped tables, pageable slots, layer-major and decode retain
+their previous formats. `STRATA_PLE_TRANSFER_PROBE=1` enables the counters separately.
+For short JA/code regression controls, compare the same engine commands with
+the transfer flag off/on and verify no packing; do not call this a treatment in
+`bench_swift_long.py`. Also check long decode, full quality, Needle, memory peaks,
+evictions and swap before considering a default.
+
+**Host-only screen:** the synthetic 2,048-row fixture above (q4_lite, GCC
+`-O3 -march=native`, tmpfs, one warm-up pair then ten alternating pairs) took
+60.49 ms → 8.81 ms median to prepare one 16K chunk on the test host. All 262,144
+rows matched after host expansion. This deliberately hot working set excludes
+hashing, H2D, projection and device execution. It is not SSD, RX 7800 XT or TTFT
+evidence.
 
 ## T4-7: collect a Swift candidate before measuring
 

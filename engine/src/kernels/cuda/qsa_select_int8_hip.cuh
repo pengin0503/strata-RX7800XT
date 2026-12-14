@@ -6,7 +6,8 @@
 #if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
 namespace {
 
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+// Clang may predefine a default Wave64 on the host pass, even for a Wave32 target.
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "qsa_select_int8_hip.cuh requires gfx1101 Wave32");
 #endif
 

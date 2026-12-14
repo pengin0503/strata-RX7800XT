@@ -57,6 +57,7 @@ ARMS = {
                     {"GDN_SPLIT": "0", "GDN_COMMIT_SPLIT": "1", "COMMIT_BATCH": "1", "GDN_FUSE_HISTORY": "0"}),
     "gdn-history": ("GDN_FUSE_HISTORY", "0", "1",
                     {"GDN_SPLIT": "0", "GDN_COMMIT_SPLIT": "1", "COMMIT_BATCH": "1", "GDN_ROLLING_COMMIT": "1"}),
+    "qsa-prefix": ("QSA_PREFIX", "0", "1", {}),
     "guard": ("VERIFY_FUSED_GUARD", "0", "1", {"ARGMAX_ROWS": "1", "NAN_GUARD": "1"}),
     "commit-batch": ("COMMIT_BATCH", "0", "1", {"GDN_SPLIT": "0", "GDN_COMMIT_SPLIT": "1"}),
     "mtp-copy": ("MTP_MULTI_COPY", "0", "1", {}),
@@ -75,6 +76,8 @@ ARMS = {
     "dpp": ("ATTN_RDNA3_DPP", "0", "1", {}),
     # The Q8_0 PLE uses the generic upload branch, not the IQ4_NL compact layout.
     "ple-copy": ("PLE_COPY_STREAM_GENERIC", "0", "1", {"PLE_COMPACT": "0"}),
+    "ple-q8-transfer": ("PLE_Q8_TRANSFER", "0", "1", {"PLE_TRANSFER_PROBE": "1", "PLE_BATCH": "1",
+                                                      "PLE_COPY_STREAM_GENERIC": "1", "PLE_COMPACT": "0"}),
     "swizzle": ("RDNA3_WMMA_SWIZZLE", "0", "1", {}),
     "dense-fusion": ("FUSE_DENSE_PROJ", "0", "1", {}),
     "autosam": ("MTP_AUTOSAM", "0", "1", {"MTP_AUTOSAM_MIN_MATCH": "4"}),
@@ -189,6 +192,29 @@ def lt_launches(text, side):
     return sorted({f"{dtype} {t} {n} {k} {solution}" for _, dtype, t, n, k, solution in found})
 
 
+def ple_transfer(text, side, tokens):
+    """Verify the actual layouts submitted to the batched consumer, including short FP32 tails."""
+    chunks = []
+    offset = 0
+    for line in text.splitlines():
+        if "strata PLE transfer:" not in line:
+            continue
+        match = re.fullmatch(
+            r"strata PLE transfer: offset=(\d+) tokens=(\d+) direct_q8=1 batch=1 side=1 "
+            r"packed=([01]) bytes=(\d+) early=([01]) host_wait_us=(\d+)", line)
+        require(match, "malformed or inactive Swift PLE transfer")
+        start, count, packed, size, early, wait = map(int, match.groups())
+        require(start == offset and 0 < count <= 16384 and offset + count <= tokens,
+                "invalid PLE transfer chunk coverage")
+        require(packed == (side == "B" and count >= 4096) and size == count * (2176 if packed else 8192),
+                "wrong PLE transfer layout or payload")
+        chunks.append(dict(offset=start, tokens=count, packed=packed, bytes=size, early=early, host_wait_us=wait))
+        offset += count
+    require(offset == tokens and any(c["tokens"] >= 4096 for c in chunks),
+            "missing or incomplete eligible PLE transfer")
+    return chunks
+
+
 def ranking(path, *, learned=False):
     """Check the STRP v1 pairs and inverse table written by write_expert_profile."""
     N = 40 * 256
@@ -232,6 +258,8 @@ def input_hash(path, stamp, cache):
 
 
 def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None):
+    if arm == "qsa-prefix":
+        require(8192 <= a.max_context // 4 + 2 <= 11264, "qsa-prefix needs register<11> stride 8192..11264")
     pack, mtp = a.pack, a.mtp
     candidate_binary = getattr(a, "candidate_binary", None)
     require((arm == "binary") == bool(candidate_binary), "binary comparison requires exactly two executables")
@@ -406,6 +434,7 @@ def validate(a, *, hash_cache=None):
     require(a.arm != "kv-cold-q4" or _cold_bytes_per_layer(len(prompt)) > 0,
             "cold KV needs a whole page between the sink and recent window")
     require(a.arm != "ple-copy" or len(prompt) - 1 > 16384, "PLE overlap needs multiple prefill chunks")
+    require(a.arm != "ple-q8-transfer" or len(prompt) - 1 >= 4096, "PLE transfer requires >=4096 prefill tokens")
     require(a.decode_bin_tokens == 0 or a.decode_bin_tokens >= 8, "--decode-bin-tokens must be 0 or >= 8")
     require(a.repeats >= 3, "at least three timed pairs required")
     return stamps, prompt, vocab, draft, digests
@@ -665,7 +694,7 @@ def quality_kl(x, y, exact):
     if memoryview(x).cast("B") == memoryview(y).cast("B"):
         require(all(map(math.isfinite, x)), "non-finite committed logits")
         return 0.0
-    require(not exact, "warming changed committed logits")
+    require(not exact, "exact-path comparison changed committed logits")
     return compute_row_kl(x, y)
 
 
@@ -770,6 +799,14 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
         if side == "B" and a.arm == "resident-router":
             require("experimental Swift resident routing ranks 7..8" in diagnostic,
                     "Swift resident routing not active (requires partial residency and device-hit plan)")
+        if a.arm == "qsa-prefix":
+            # Host-side selection (including graph capture), not a count of
+            # executed kernels or of rows which terminated early.
+            marker = "qsa topk: gfx1101 prefix register<11> selected stride="
+            lines = [line for line in diagnostic.splitlines() if line.startswith(marker)]
+            expected = marker + str(a.max_context // 4 + 2)
+            require(not lines if side == "A" else bool(lines) and all(line == expected for line in lines),
+                    "qsa-prefix: missing or unexpected register<11> dispatch")
         if side == "B" and a.arm == "nibble-layer":
             require(f"Swift mirror layer {a.nibble_layer}: 276 MiB, 256 GGUF round trips" in diagnostic,
                     "Swift one-layer nibble mirror not initialized (requires the optional HIP build)")
@@ -805,6 +842,11 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
         # Process wall time includes init and shutdown, unlike engine TTFT.
         require(math.isfinite(elapsed) and elapsed > 0, "invalid process elapsed seconds")
         metrics["process_seconds"] = elapsed
+        if a.arm == "ple-q8-transfer":
+            chunks = ple_transfer(diagnostic, side, len(prompt) - 1)
+            shape = [c["tokens"] for c in chunks]
+            require(report.setdefault("ple_chunk_tokens", shape) == shape, "PLE transfer chunk sizes changed")
+            metrics["ple_transfer"] = chunks
         if a.arm == "lt-warm":
             keys = lt_launches(diagnostic, side)
             require(report.setdefault("lt_keys", keys) == keys, "Swift hipBLASLt shapes or solutions changed")
@@ -840,7 +882,8 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
         require(ids == reference, "quality pair output mismatch")
         rows.append(committed(dump, len(prompt) - 1, n, vocab, q_metrics["speculation"]))
     report["quality_runs"] = quality_runs
-    report["quality_kl"] = [quality_kl(x, y, a.arm == "lt-warm") for x, y in zip(*rows, strict=True)]
+    exact = a.arm in {"lt-warm", "ple-q8-transfer"}
+    report["quality_kl"] = [quality_kl(x, y, exact) for x, y in zip(*rows, strict=True)]
     if dump_dir is not None:
         # Reclaim suite tmpfs pages before the measured runs.
         for side in "AB":

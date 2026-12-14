@@ -3,6 +3,7 @@
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/qsa_prefix.hpp"
 #include "strata/kernels/qsa_two_pass.hpp"
 #include "strata/kernels/qsa_two_pass_status.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -23,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
 namespace strata::kernels {
 
@@ -531,7 +533,24 @@ static void qsa_block_topk_impl(const float* scores, const int32_t* steps, int64
 #endif
         block_topk_wide_kernel<false><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
     } else if (reach <= (int64_t) TK_T * 11) {
-        block_topk_reg_kernel<11><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+#if defined(__HIPCC__) && defined(STRATA_USE_HIP)
+        // Gate on the graph's fixed capacity, never its live length. The device
+        // reads each replay's true n_bid, n_kv and width from the step record.
+        const auto* p = !counted && nq <= 8 && max_blocks >= 8192 && s.idx_top_k == 2048 && cap == 2051 &&
+                         env_is_1("STRATA_QSA_PREFIX") ? qsa_current_device_props() : nullptr;
+        if (p && p->warp_size == 32 && gfx_arch_is(p->gcn_arch_name, "gfx1101")) {
+            block_topk_reg_kernel<11, true><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(
+                scores, steps, max_blocks, cap, ids);
+            static thread_local bool reported = false;
+            if (!reported) {
+                std::fprintf(stderr, "qsa topk: gfx1101 prefix register<11> selected stride=%lld\n", (long long) max_blocks);
+                reported = true;
+            }
+        } else
+#endif
+        {
+            block_topk_reg_kernel<11><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        }
     } else if (reach <= (int64_t) TK_T * 19) {
         block_topk_reg_kernel<19><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
     } else if (reach <= (int64_t) TK_T * TK_PER) {

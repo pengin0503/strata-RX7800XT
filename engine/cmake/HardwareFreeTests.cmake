@@ -30,9 +30,11 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     kv_mall_dispatch_test
     kv_hot_window_test
     kv_pool_grow_test
+    qsa_prefix_test
     kv_cold_q4_test
     expert_activation_test
     swift_mid_topk_test
+    ple_q8_transfer_test
     swift_resident_test
     swift_mall_cold_test
     layer_lookup_test

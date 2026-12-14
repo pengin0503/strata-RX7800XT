@@ -28,6 +28,10 @@ python3 tools/bench_swift_long.py "${args[@]}" --dry-run
 python3 tools/bench_swift_long.py "${args[@]}"
 ```
 
+For gfx1101 at the same 40,960-cell cap, [`--arm qsa-prefix`](research/swift_qsa_prefix_2026_12_14.md)
+compares the normal register selector with exact early exit. A matching host
+dispatch marker is required in B only; confirm device execution separately.
+
 ### Comparing two revisions instead of two settings
 
 Build the two native `q4_lite` executables separately using matching CMake

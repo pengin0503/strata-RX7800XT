@@ -10,6 +10,7 @@
 // Exit 77 without a CUDA device.
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
+#include "strata/kernels/quantize_act.hpp"
 
 #include <cuda_runtime.h>
 
@@ -23,7 +24,7 @@
 namespace {
 using namespace strata::kernels;
 
-int check(const std::vector<uint8_t>& raw, int64_t rows, const char* what) {
+int check(const std::vector<uint8_t>& raw, int64_t rows, const char* what, bool q8 = false) {
     float* dout = nullptr;
     uint8_t* draw = nullptr;
     if (cudaMalloc((void**) &dout, (size_t) rows * PLE_HEAD_DIM * 4) != cudaSuccess ||
@@ -33,13 +34,21 @@ int check(const std::vector<uint8_t>& raw, int64_t rows, const char* what) {
         return 1;
     }
     cudaMemset(dout, 0xff, (size_t) rows * PLE_HEAD_DIM * 4);
-    ple_iq4nl_dequant(draw, rows, dout, nullptr);
+    if (q8) {
+        if (enqueue_dequant_q8_0(draw, dout, rows * PLE_HEAD_DIM - 1, nullptr) ||
+            !enqueue_dequant_q8_0(draw, dout, rows * PLE_HEAD_DIM, nullptr)) {
+            std::printf("bad Q8_0 launch status\n");
+            return 1;
+        }
+    } else ple_iq4nl_dequant(draw, rows, dout, nullptr);
     if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("CUDA error for %s: %s\n", what, cudaGetErrorString(cudaGetLastError())); return 1; }
     std::vector<float> got((size_t) rows * PLE_HEAD_DIM), want(got.size());
-    cudaMemcpy(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost);
+    if (cudaMemcpy(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return 1;
     cudaFree(dout);
     cudaFree(draw);
-    for (int64_t r = 0; r < rows; ++r) iq4nl_dequant_row(raw.data() + (size_t) r * PLE_ROW_BYTES, want.data() + (size_t) r * PLE_HEAD_DIM);
+    const auto& fmt = ple_format_info(q8 ? PleFormat::Q8_0 : PleFormat::IQ4_NL);
+    for (int64_t r = 0; r < rows; ++r)
+        fmt.dequant(raw.data() + (size_t) r * fmt.row_bytes, 1.0f, want.data() + (size_t) r * PLE_HEAD_DIM);
     long long diff = 0, first = -1;
     for (size_t i = 0; i < got.size(); ++i) {
         uint32_t a, b;
@@ -59,8 +68,10 @@ int main() {
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) { std::printf("no CUDA device (skipped)\n"); return 77; }
     int bad = 0;
     std::mt19937 rng(20261026u);
-    {   // all fp16 patterns: 65,536 scales over 5 blocks a row = 13,108 rows (the last row pads with 0)
-        const int64_t rows = (65536 + 4) / 5;
+    constexpr int blocks = PLE_HEAD_DIM / 32;  // Swift: 4, not 5
+    constexpr int scale_rows = (65536 + blocks - 1) / blocks;
+    {
+        const int64_t rows = scale_rows;
         std::vector<uint8_t> raw((size_t) rows * PLE_ROW_BYTES);
         for (auto& b : raw) b = (uint8_t) (rng() & 0xff);
         uint32_t d = 0;
@@ -70,6 +81,17 @@ int main() {
                 std::memcpy(&raw[(size_t) r * PLE_ROW_BYTES + (size_t) b * 18], &h, 2);
             }
         bad += check(raw, rows, "every fp16 scale pattern, random codes");
+    }
+    {   // Every scale including signed zero, subnormals and NaNs. Tail is a zero-filled out-of-table row.
+        const int64_t rows = scale_rows + 1;
+        std::vector<uint8_t> raw((size_t) rows * PLE_ROW_BYTES_Q8_0);
+        for (int d = 0; d < 65536; ++d) {
+            auto* b = raw.data() + d * 34;
+            b[0] = uint8_t(d); b[1] = uint8_t(d >> 8);
+            b[2] = 0; b[3] = 128; b[4] = 127;
+            for (int i = 5; i < 34; ++i) b[i] = uint8_t(rng());
+        }
+        bad += check(raw, rows, "Q8_0 signed codes, all scales, zero row", true);
     }
     {   // random rows
         const int64_t rows = 4096 + 37;

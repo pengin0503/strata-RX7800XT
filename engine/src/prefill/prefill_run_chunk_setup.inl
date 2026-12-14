@@ -136,6 +136,9 @@
         bool ple_uploaded = false;
         bool ple_used_side = false;
         bool ple_used_side_generic = false;
+        bool ple_q8_chunk = false, ple_early = false;
+        size_t ple_upload_bytes = 0;
+        long long ple_host_wait_us = 0;
         // T4-4: two-phase async PLE H2D upload. When the gather thread has already finished before layer 0 (always
         // true for chunks >= 1 in multi-chunk 16K-192K prefills, and for chunk 0 when STRATA_PLE_PREISSUE finishes
         // during setup), kick the pinned H2D DMA on m.ple_copy BEFORE layer 0 without blocking m.cs; then ple_land()
@@ -150,11 +153,19 @@
                     ple_next.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
                     return true;
             }
+            const auto wait_start = ple_probe ? Clock::now() : Clock::time_point{};
             if (!ple_next.get()) {
                 err = ple_next_err;
                 return false;
             }
-            const size_t raw_bytes = (size_t) T * strata::kernels::PLE_N_HEADS * strata::kernels::PLE_ROW_BYTES;
+            if (ple_probe)
+                ple_host_wait_us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - wait_start).count();
+            ple_early = !wait_gather;
+            // Snapshot the layout now: ple_land starts the next gather and rotates ple_buf before projection.
+            ple_q8_chunk = ple_packed[ple_buf];
+            ple_upload_bytes = (size_t) T * (ple_q8_chunk ? strata::kernels::PLE_N_HEADS * strata::kernels::PLE_ROW_BYTES_Q8_0
+                                             : m.ple_compact[ple_buf] ? strata::kernels::PLE_N_HEADS * strata::kernels::PLE_ROW_BYTES
+                                                                      : N * sizeof(float));
             const bool ple_side_compact = m.ple_compact[ple_buf] && m.ple_copy != nullptr && m.ple_raw_free != nullptr;
             const bool ple_side_generic = !m.ple_compact[ple_buf] && ple_copy_generic &&
                                           m.ple_copy != nullptr && m.ple_raw_free != nullptr &&
@@ -163,10 +174,10 @@
             const cudaStream_t ple_up = ple_side ? m.ple_copy : m.cs;
             if ((ple_side && cudaStreamWaitEvent(m.ple_copy, m.ple_raw_free, 0) != cudaSuccess) ||
                 (m.ple_compact[ple_buf]
-                     ? cudaMemcpyAsync(m.ple_raw_dev, m.ple_emb_host[ple_buf], raw_bytes, cudaMemcpyHostToDevice, ple_up)
+                     ? cudaMemcpyAsync(m.ple_raw_dev, m.ple_emb_host[ple_buf], ple_upload_bytes, cudaMemcpyHostToDevice, ple_up)
                      : m.ple_pageable[ple_buf].empty()
-                     ? cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, ple_up)
-                     : m.up_ring.h2d(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, m.cs)) !=
+                     ? cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], ple_upload_bytes, cudaMemcpyHostToDevice, ple_up)
+                     : m.up_ring.h2d(m.ple_emb, m.ple_emb_host[ple_buf], ple_upload_bytes, m.cs)) !=
                     cudaSuccess ||
                 cudaEventRecord(m.ple_copied[ple_buf], ple_up) != cudaSuccess) {
                 err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());

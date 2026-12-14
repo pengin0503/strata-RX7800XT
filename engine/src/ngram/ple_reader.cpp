@@ -1,5 +1,6 @@
 // src/ngram/ple_reader.cpp - see include/strata/ngram/ple_reader.hpp.
 #include "strata/ngram/ple_reader.hpp"
+#include "strata/ngram/ple_job_order.hpp"
 #include "strata/ngram/ple_cp2.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/core/progress.hpp"   // #4682: a completed table read is progress for the serve watchdog
@@ -542,6 +543,8 @@ struct PleReader::Impl {
     std::vector<TicketSlot> tickets;      // flat active tickets (pre-reserved; zero heap alloc on issue/collect)
     PageIndex scratch_by_page;
     std::vector<Job> scratch_jobs;        // reusable batch job buffer (zero-alloc steady state)
+    std::vector<PleJobOrderEntry> scratch_order;
+    bool indexed_job_order = false;
     uint32_t next_ticket = 1;
     RowCache cache;
     ReaderStats stats;
@@ -1109,6 +1112,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
 
 #if defined(__linux__)
     impl_->pair_pages = env_flag_eq1("STRATA_PLE_PAIR_PAGES");
+    impl_->indexed_job_order = env_flag_eq1("STRATA_PLE_INDEXED_JOB_ORDER");
     // DirectFile native AIO accepts up to 128 requests in one syscall.
     // Keep the 32-request baseline until target NVMe latency is measured.
     impl_->submit_batch_limit = env_flag_eq1("STRATA_PLE_WIDE_SUBMIT") ? 128u : 32u;
@@ -1193,6 +1197,7 @@ void PleReader::close() {
     m.tickets.clear();
     m.scratch_by_page.clear();
     std::vector<Job>().swap(m.scratch_jobs);
+    std::vector<PleJobOrderEntry>().swap(m.scratch_order);
     m.delayed.clear();
     m.inflight.clear();
     m.free_slots.clear();
@@ -1434,8 +1439,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             jobs.push_back(std::move(j));
         }
         // Sorted by offset: prefill chunks then read the SSD in near-sequential order.
-        std::sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) { return a.offset < b.offset; });
-        for (Job& j : jobs) queue_page(std::move(j));
+        emit_sorted_ple_jobs(jobs, m.scratch_order, m.indexed_job_order, queue_page);
     }
     m.tickets.back().pending = n_jobs;
     const bool has_jobs = n_jobs > 0;

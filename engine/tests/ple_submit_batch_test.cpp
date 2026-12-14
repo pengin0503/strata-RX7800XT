@@ -74,6 +74,7 @@ int main() {
     unsetenv("STRATA_PLE_RAM_NOPIN");
     unsetenv("STRATA_PLE_CP2_PATH");
     unsetenv("STRATA_PLE_PAIR_PAGES");
+    unsetenv("STRATA_PLE_INDEXED_JOB_ORDER");
     unsetenv("STRATA_STRICT_ZERO_SSD");
     std::vector<uint32_t> rows(kCount);
     for (unsigned i = 0; i < kCount; ++i) rows[i] = (kCount - i) * 113;  // disjoint pages, some straddling
@@ -185,7 +186,9 @@ int main() {
         reader.close();
     }
     // Real reader against mocked DirectFile, bounded chunks with a short tail.
-    for (bool worker : {false, true}) {
+    for (bool indexed : {false, true}) for (bool worker : {false, true}) {
+        if (indexed) setenv("STRATA_PLE_INDEXED_JOB_ORDER", "1", 1);
+        else unsetenv("STRATA_PLE_INDEXED_JOB_ORDER");
         mode = Mode::Normal;
         calls = accepted = peak = max_batch = 0;
         std::string err;
@@ -202,4 +205,5 @@ int main() {
                 CHECK(actual[i * kRow + j] == pattern(kOffset + rows[i] * kRow + j));
         reader.close();
     }
+    unsetenv("STRATA_PLE_INDEXED_JOB_ORDER");
 }

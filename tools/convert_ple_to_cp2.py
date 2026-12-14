@@ -21,6 +21,8 @@ For per_layer_token_embd.weight, conversion also writes <output>.src. The opt-in
 Linux Direct Q8_0 reader checks both local file identities and geometry, not a
 full source scan on every launch. After copying the files, run this tool with
 the same input and -o arguments plus --verify to rehash both and rebind them.
+Existing same-size output is compared byte-for-byte during conversion; identical
+output and binding are retained without writing a temporary file or fsync.
 """
 
 from __future__ import annotations
@@ -33,11 +35,15 @@ import struct
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import BinaryIO, Dict, Iterator, List, Optional, Tuple
+from typing import BinaryIO, Dict, List, Optional, Tuple
 
 import numpy as np
+
+if __package__:
+    from .atomic_unchanged_writer import atomic_unchanged_writer as _atomic_binary_writer
+else:
+    from atomic_unchanged_writer import atomic_unchanged_writer as _atomic_binary_writer
 
 PLCP_MAGIC = b"PLCP"
 PLCP_VERSION = 1
@@ -99,35 +105,6 @@ def ple_cp2_row_bytes(dim: int) -> int:
     if isinstance(dim, bool) or dim < 0:
         raise ValueError(f"dim must be a non-negative integer, got {dim!r}")
     return 16 + (dim + 3) // 4
-
-
-@contextmanager
-def _atomic_binary_writer(path: str) -> Iterator[BinaryIO]:
-    abs_out = os.path.abspath(path)
-    out_dir = os.path.dirname(abs_out)
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
-    tmp_path: Optional[str] = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=out_dir or ".",
-            prefix=f".{os.path.basename(abs_out)}.",
-            suffix=".tmp",
-            delete=False,
-        ) as fout:
-            tmp_path = fout.name
-            yield fout
-            fout.flush()
-            os.fsync(fout.fileno())
-        os.replace(tmp_path, abs_out)
-    except BaseException:
-        if tmp_path is not None:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-        raise
 
 
 def quantize_rows_cp2(rows_f32: np.ndarray) -> np.ndarray:
@@ -495,7 +472,7 @@ def _stamp(stat):
 def _write_binding(src, dst, src_stat, dst_stat, geometry, src_digest, dst_digest):
     if _stamp(os.stat(src)) != src_stat or _stamp(os.stat(dst)) != dst_stat:
         raise ValueError("PLE input or output changed while binding; refusing stale identity")
-    with _atomic_binary_writer(os.fspath(dst) + ".src") as f:
+    with _atomic_binary_writer(os.fspath(dst) + ".src", _BINDING.size) as f:
         f.write(_BINDING.pack(_BINDING_MAGIC, *src_stat, *dst_stat, *geometry, src_digest, dst_digest))
 
 
@@ -579,7 +556,7 @@ def convert_gguf_to_ple2(
         if binding and os.path.exists(sidecar) and os.path.samefile(input_gguf, sidecar):
             raise ValueError("the CP2 binding cannot overwrite the input GGUF")
         src_hash, dst_hash = hashlib.sha256(), hashlib.sha256()
-        with _atomic_binary_writer(output_ple2) as fout:
+        with _atomic_binary_writer(output_ple2, PLCP_HEADER_SIZE + n_vocab * dst_row_bytes) as fout:
             prefix = struct.pack(PLCP_HEADER_FMT, PLCP_MAGIC, PLCP_VERSION, n_vocab, dim, dst_row_bytes)
             fout.write(prefix)
             dst_hash.update(prefix)
@@ -639,7 +616,7 @@ def write_ple2_file(path: str, rows_f32: np.ndarray) -> Tuple[np.ndarray, np.nda
     n_vocab, dim = rows.shape
     rb = ple_cp2_row_bytes(dim)
     packed = quantize_rows_cp2(rows)
-    with _atomic_binary_writer(path) as fout:
+    with _atomic_binary_writer(path, PLCP_HEADER_SIZE + n_vocab * rb) as fout:
         fout.write(struct.pack(PLCP_HEADER_FMT, PLCP_MAGIC, PLCP_VERSION, n_vocab, dim, rb))
         fout.write(memoryview(packed).cast("B"))
     decoded = dequantize_rows_cp2(packed, dim)

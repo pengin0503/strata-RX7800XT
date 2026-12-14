@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
 import { build } from 'esbuild';
+import { createRequire } from 'node:module';
 import { pickTemperatures, readLinuxTemperatures, parseSsdLine, createWindowsSsdReader } from '../server/temperature-telemetry.mjs';
 import { addEnergy, energyWh } from '../server/energy-meter.mjs';
 import { cleanPrefs, readShellPrefs, writeShellPrefs, parsePortNotice, createShellNotifier, validPort, DEFAULTS } from '../server/shell-prefs.mjs';
@@ -170,11 +171,31 @@ test('every new string exists in all eight languages with the same slots, and do
   A.setTranslationLanguage('en');
 });
 
-test('the interface size scales the whole page, up to 200 percent, and a saved value is checked (#3970)', () => {
+test('the interface size scales the whole page, up to 200 percent, and a saved value is checked (#3970)', async () => {
   const store = readFileSync(new URL('../src/lib/store.ts', import.meta.url), 'utf8');
-  assert.match(store, /setProperty\('zoom', state\.uiScale === 1 \? '' : String\(state\.uiScale\)\)/);
-  assert.match(store, /setProperty\('--st-ui-scale', '1'\)/, 'the token stays at 1 so nothing is scaled twice');
-  assert.match(store, /UI_SCALES = \[0\.9, 1, 1\.1, 1\.25, 1\.5, 1\.75, 2\]/);
+  const bundle = await build({
+    entryPoints: [join(import.meta.dirname, '../src/lib/store.ts')], bundle: true, format: 'cjs', platform: 'node', write: false,
+    alias: { react: join(import.meta.dirname, 'helpers/react-stub.mjs') },
+  });
+  const props = new Map();
+  const style = { setProperty: (key, value) => props.set(key, value), removeProperty: key => props.delete(key) };
+  const doc = { documentElement: { style, dataset: {} }, querySelector: () => null };
+  const key = 'strata.prefs.v2';
+  const saved = new Map([[key, JSON.stringify({ uiScale: 7 })]]);
+  const storage = { getItem: k => saved.get(k) ?? null, setItem: (k, v) => saved.set(k, v), removeItem: k => saved.delete(k) };
+  const mod = { exports: {} };
+  const run = new Function('require', 'module', 'exports', 'document', 'localStorage', bundle.outputFiles[0].text);
+  run(createRequire(import.meta.url), mod, mod.exports, doc, storage);
+  const { UI_SCALES, setUiScale, getState } = mod.exports;
+  assert.equal(getState().uiScale, 0.9, 'an invalid saved zoom falls back to the default');
+  assert.deepEqual(UI_SCALES, [0.9, 1, 1.1, 1.25, 1.5, 1.75, 2]);
+  for (const scale of [...UI_SCALES, 1]) {
+    setUiScale(scale);
+    assert.equal(getState().uiScale, scale);
+    assert.equal(JSON.parse(saved.get(key)).uiScale, scale, 'the chosen size is persisted');
+    assert.equal(props.get('zoom'), scale === 1 ? undefined : String(scale), '100% clears an earlier page zoom');
+    assert.equal(props.get('--st-ui-scale'), '1', 'the token stays at 1 so nothing is scaled twice');
+  }
   assert.match(readFileSync(new URL('../src/lib/default-sizes.ts', import.meta.url), 'utf8'), /UI_SCALE_CHOICES = \[0\.9, 1, 1\.1, 1\.25, 1\.5, 1\.75, 2\]/);
   assert.match(store, /savedSizes\(parsed, CONTENT_FS_MIN, CONTENT_FS_MAX\)/, 'a saved value is checked');
   const settings = readFileSync(new URL('../src/screens/Settings.tsx', import.meta.url), 'utf8');

@@ -11,12 +11,13 @@ const catalogs = Object.fromEntries(langs.map(l => [l, JSON.parse(readFileSync(n
 const src = p => readFileSync(new URL(p, import.meta.url), 'utf8');
 
 const sentences = [
-  ['That question is no longer waiting for an answer.', '../server/agent/agent-bridge.mjs', "new AgentUnavailable('That question is no longer waiting for an answer.', 'approval-gone')"],
+  ['That question is no longer waiting for an answer.', '../server/agent/agent-bridge-controls.mjs', "new AgentUnavailable('That question is no longer waiting for an answer.', 'approval-gone')"],
   ['That answer was not delivered', '../src/lib/store.ts', "pushToast('error', 'That answer was not delivered',"],
   ['ctx.length: enter a whole context size from 1K to 1024K.', '../server/engine.mjs', "addError('ctx.length', 'enter a whole context size from 1K to 1024K.')"],
 ];
 
-test('each sentence is the one the code produces, has a key, and is translated in all eight other languages', () => {
+test('each sentence is the one the code produces, has a key, and is translated in all nine other languages', () => {
+  assert.match(src('../server/agent/agent-bridge.mjs'), /createBridgeControls\(\{/);
   assert.match(src('../server/engine.mjs'), /const addError = \(key, message\) => issues\.push\(\{ level: 'error', key, message: `\$\{key\}: \$\{message\}` \}\);/, 'the settings error is "<key>: <message>"');
   for (const [text, file, use] of sentences) {
     assert.ok(src(file).includes(use), `${file} still says it: ${use}`);

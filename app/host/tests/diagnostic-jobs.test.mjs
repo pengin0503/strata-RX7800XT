@@ -48,6 +48,8 @@ test('at most three, newest last; running and cancelled jobs settle nothing; ord
 
 test('the Diagnostics card lists openFailures, not every failed job', () => {
   const src = readFileSync(fileURLToPath(new URL('../src/components/NativeOperations.tsx', import.meta.url)), 'utf8');
-  assert.match(src, /openFailures\(native\?\.jobs\)\.map\(j => <ErrorNotice key=\{j\.id\}/);
+  const card = src.slice(src.indexOf('export function NativeOperations()'));
+  assert.match(card, /const jobs = Array\.isArray\(native\?\.jobs\) \? native\.jobs : \[\];/, 'only the native jobs array or an empty list');
+  assert.match(card, /openFailures\(jobs\)\.map\(j => <ErrorNotice key=\{j\.id\} message=\{jobErrorText\(j, jobs\)\} detail=\{j\.details\}/);
   assert.doesNotMatch(src, /jobs\.filter\(j => j\.state === 'error'\)\.slice\(-3\)/);
 });

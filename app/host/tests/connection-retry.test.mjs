@@ -23,7 +23,8 @@ test('the line appears after two failed Retries, not after one, and a live conne
 
 test('the banner counts each finished Retry against the connection it ends with, shows the line only when offline, and clears the count when live', () => {
   const app = src('app/App.tsx');
-  assert.ok(app.includes("void bootstrap().finally(() => { setRetrying(false); setFailedRetries(n => failedRetriesAfter(n, getState().connection)); });"));
+  assert.match(app, /return \(\) => \{ mountedRef\.current = false; \};/);
+  assert.match(app, /void bootstrap\(\)\.finally\(\(\) => \{\s*if \(!mountedRef\.current\) return;\s*setRetrying\(false\);\s*setFailedRetries\(n => failedRetriesAfter\(n, getState\(\)\.connection\)\);\s*\}\);/);
   assert.ok(app.includes("useEffect(() => { if (connection === 'live') setFailedRetries(0); }, [connection]);"));
   assert.ok(app.includes('offline && hostSeemsStopped(failedRetries) ? <p className="connbar__stopped" role="alert">'));
 });

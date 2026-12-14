@@ -11,7 +11,9 @@ const source = readFileSync(fileURLToPath(new URL('../src/components/EngineFirst
 test('the first-run screen takes its card from firstRunCard', () => {
   assert.match(source, /import \{ firstRunCard \} from '\.\.\/lib\/first-run-card';/);
   const line = source.slice(source.indexOf('function gpuLine('), source.indexOf('\n}\n', source.indexOf('function gpuLine(')));
-  assert.match(line, /const first = firstRunCard\(info\.gpus\);/);
+  assert.match(line, /const first = firstRunCard\(info\.gpus \?\? \[\]\);/, 'missing probe data is an empty list, not a crash');
+  assert.match(line, /if \(!first\) return '';/);
+  assert.match(line, /return `\$\{first\.name\}\$\{vram\}\$\{driver\}`;/, 'the name comes from the chosen card');
 });
 
 const built = await build({ entryPoints: [fileURLToPath(new URL('../src/lib/first-run-card.ts', import.meta.url))], bundle: true, write: false, platform: 'node', format: 'esm' });

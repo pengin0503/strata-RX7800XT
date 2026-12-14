@@ -2,8 +2,8 @@
  * Finds a browser already installed on this computer (Chrome, then Edge, then Chromium) for the assistant's browser tool, so nothing
  * big has to be downloaded. Returns the program's path and the name the screen shows.
  */
-import { existsSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { accessSync, constants, existsSync, readdirSync, statSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 /** @returns {Array<{name: string, path: string}>} candidate programs for a platform, best first */
@@ -46,8 +46,21 @@ export function clearBrowserCache() {
 /** @returns {{found: boolean, name: string|null, path: string|null}} */
 export function findBrowser({ platform = process.platform, env = process.env, exists = existsSync, whichImpl = spawnSync, cache = exists === existsSync, now = Date.now } = {}) {
   const e = env && typeof env === 'object' ? env : {};
+  // A pinned executable is an explicit choice. Never launch a different browser
+  // when the pin is broken. Check it on each probe so replacing/installing it
+  // takes effect without waiting for the automatic discovery cache.
+  if (e.STRATA_BROWSER_PATH) {
+    const path = e.STRATA_BROWSER_PATH;
+    try {
+      if (isAbsolute(path) && statSync(path).isFile()) {
+        accessSync(path, constants.X_OK);
+        return { found: true, name: 'Configured browser', path };
+      }
+    } catch { /* inaccessible or missing */ }
+    return { found: false, name: null, path: null };
+  }
   const cacheKey = cache
-    ? `${platform}|${e.STRATA_BROWSER_PATH ?? ''}|${e.PROGRAMFILES ?? e.ProgramFiles ?? ''}|${e['PROGRAMFILES(X86)'] ?? e['ProgramFiles(x86)'] ?? ''}|${e.LOCALAPPDATA ?? e.LocalAppData ?? ''}|${e.PATH ?? ''}`
+    ? `${platform}|${e.PROGRAMFILES ?? e.ProgramFiles ?? ''}|${e['PROGRAMFILES(X86)'] ?? e['ProgramFiles(x86)'] ?? ''}|${e.LOCALAPPDATA ?? e.LocalAppData ?? ''}|${e.PATH ?? ''}`
     : null;
   if (cacheKey) {
     const cached = browserCache.get(cacheKey);

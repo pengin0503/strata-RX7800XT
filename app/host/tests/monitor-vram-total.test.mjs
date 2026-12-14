@@ -2,7 +2,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { transform } from 'esbuild';
+import { build, transform } from 'esbuild';
+import { fileURLToPath } from 'node:url';
 
 const src = name => readFileSync(new URL(`../src/${name}`, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const { code } = await transform(src('lib/monitor-hardware.ts'), { loader: 'ts', format: 'esm' });
@@ -36,8 +37,23 @@ test('nothing used yet still shows the total', () => {
   assert.equal(gpuTotalShown(strix, [{ id: 'amd:0', memoryUsedGb: null }], null), 64);
 });
 
-test('the Monitor and the engine reading are wired to it', () => {
+test('the Monitor and the engine reading are wired to it', async () => {
   assert.ok(src('screens/Monitor.tsx').includes('gpuTotalShown(report(\'memoryUsedGb\').partial ? report(\'memoryUsedGb\').devices : selectedGpus, readings, vram)'));
-  assert.ok(src('lib/native-monitor.ts').includes('memoryTotalGb:bytes(r?.mem_total)'));
-  assert.ok(src('lib/native-monitor.ts').includes('mem_total:h.gpu_mem_total'));
+  const { outputFiles } = await build({
+    entryPoints: [fileURLToPath(new URL('../src/lib/native-monitor.ts', import.meta.url))],
+    platform: 'node', bundle: true, write: false, format: 'esm',
+  });
+  const { nativeMonitorData } = await import('data:text/javascript;base64,' + Buffer.from(outputFiles[0].text).toString('base64'));
+  const fromEngine = hardware => nativeMonitorData({
+    instances: [{ id: 'example', gpus: [0], metrics: { hardware } }],
+  }, { gpus: strix }).hardware.gpus;
+  for (const bytes of [96 * 2 ** 30, 0, -1, null]) {
+    for (const sensor of [{ gpu_mem_total: bytes }, { gpus: [{ index: 0, mem_total: bytes }] }]) {
+      const readings = fromEngine(sensor);
+      assert.equal(readings[0].memoryTotalGb, bytes > 0 ? 96 : null);
+      const total = gpuTotalShown(strix, readings, 88.1);
+      if (bytes > 0) assert.equal(total, 96);
+      else assert.ok(Number.isNaN(total), 'an invalid total must not show 88.1 / 64');
+    }
+  }
 });

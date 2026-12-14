@@ -116,7 +116,10 @@ test('the sidebar lists the damaged chat files under the workspaces, each with a
   assert.match(sidebar, /\{tr\("Unreadable chats"\)\}/);
   assert.match(sidebar, /damaged\.map\(id => <div className="ws__session row" key=\{id\}>/, 'one row per damaged id');
   assert.match(sidebar, /\{id\}\.json/, 'the row names the file, not a chat title');
-  assert.match(sidebar, /void deleteDamagedChat\(deleteDamagedId\);/, 'the confirm deletes the file on the host');
+  const dialog = sidebar.match(/<Dialog open=\{!!deleteDamagedId\}[\s\S]*?<\/Dialog>/)?.[0];
+  assert.ok(dialog, 'the dialog opens only for a selected damaged file');
+  assert.match(dialog, /onClick=\{\(\) => setDeleteDamagedId\(null\)\}>\{tr\("Keep file"\)\}/, 'cancel only dismisses');
+  assert.match(dialog, /variant="danger" onClick=\{\(\) => \{\s*if \(deleteDamagedId\)\s*void deleteDamagedChat\(deleteDamagedId\)\.catch\(\(\) => \{\}\);\s*setDeleteDamagedId\(null\);/, 'confirm requests deletion, handles rejected promises and clears the selection');
   assert.match(sidebar, /tr\("Strata could not read these chat files\. You can delete them here\."\)/, 'one line says what the list is (coordinator wording 11-16)');
   assert.match(sidebar, /<p>\{tr\("Strata could not read this chat file, so its messages are not shown\."\)\}<\/p><\/Dialog>/, 'the question before a delete says what the file is');
 });

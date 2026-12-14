@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createControl } from '../server/control-runtime.mjs';
 import { createNativeControl } from '../server/native-control.mjs';
+import { createCoreApiRoutes } from '../server/index-routes-core.mjs';
+import { requestJson } from './helpers/host-json-request.mjs';
 
 const src = name => read(new URL(`../${name}`, import.meta.url), 'utf8');
 
@@ -152,7 +154,14 @@ test('"Not now" forgets the offer; with nothing stopped there is nothing to star
     await loaded(f);
     await finish(f.native, f.native.operation('update-engine', { stopModel: true }).id);
     assert.ok(f.native.state().stoppedForUpdate);
-    f.native.dismissRestart();
+    const state = { storageChanging: true };
+    const handle = createCoreApiRoutes({ native: f.native, state });
+    const path = '/api/native/engine-restart/dismiss';
+    await requestJson(handle, path, 'POST', {}, 409);
+    assert.ok(f.native.state().stoppedForUpdate, 'a blocked request leaves the offer in place');
+    state.storageChanging = false;
+    const result = await requestJson(handle, path, 'POST');
+    assert.equal(result.stoppedForUpdate, null, 'the route returns the cleared offer');
     assert.equal(f.native.state().stoppedForUpdate, null);
     const none = await finish(f.native, f.native.operation('restart-models', {}).id);
     assert.equal(none.state, 'error');
@@ -188,7 +197,8 @@ test('the dialog: warns naming the model, progress in plain words, the offer, th
   assert.match(src('src/components/SettingsUpdates.tsx'), /<EngineUpdateDialog open=\{confirm === 'update-engine' && withModel\}/);
   assert.match(src('src/components/SettingsUpdates.tsx'), /<Dialog open=\{!!confirm && !\(confirm === 'update-engine' && withModel\)\}/, 'with no model loaded the older dialog is the one shown');
   assert.equal((src('src/components/NativeModels.tsx').match(/<EngineUpdateDialog /g) ?? []).length, 1);
-  assert.match(src('server/index.mjs'), /\/api\/native\/engine-restart\/dismiss/);
+  assert.match(dialog, /await nativeAction\('engine-restart\/dismiss'\)/, 'Not now calls the tested host action');
+  assert.match(src('server/index.mjs'), /await handleCoreApi\(req, res, path, method, url\)/, 'the host dispatches the core routes');
 });
 
 test('the notice for a newer engine stays an ordinary quiet card: no toast, no banner, no timer, no network', () => {

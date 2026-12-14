@@ -52,9 +52,9 @@ test('other schemes, no host, and plain words are never links', () => {
 
 test('rendered: a plain address is an <a>; code spans and blocks, and existing links, are as before', () => {
   const out = html('Read https://example.com/guide, then `curl https://example.com/api` and [the docs](https://example.com/docs).\n\n```\nhttps://example.com/in-a-block\n```');
-  assert.match(out, /<a href="https:\/\/example\.com\/guide" target="_blank" rel="noreferrer">https:\/\/example\.com\/guide<\/a>,/);
+  assert.match(out, /<a href="https:\/\/example\.com\/guide" target="_blank" rel="noopener noreferrer">https:\/\/example\.com\/guide<\/a>,/);
   assert.match(out, /<code class="md-code">curl https:\/\/example\.com\/api<\/code>/);
-  assert.match(out, /<a href="https:\/\/example\.com\/docs" target="_blank" rel="noreferrer">the docs<\/a>/);
+  assert.match(out, /<a href="https:\/\/example\.com\/docs" target="_blank" rel="noopener noreferrer">the docs<\/a>/);
   assert.ok(!/href="https:\/\/example\.com\/in-a-block"/.test(out), 'nothing inside a code block is linked');
   assert.ok(!/href="https:\/\/example\.com\/api"/.test(out), 'nothing inside a code span is linked');
 });

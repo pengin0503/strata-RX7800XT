@@ -72,5 +72,10 @@
  "fx85": "Unter „Details“ steht der Grund.",
  "fxec1": "Für diesen Computer gibt es eine neuere Engine. Ihre Modelle und Einstellungen bleiben unverändert.",
  "fxec2": "Beenden Sie zuerst Ihre laufenden Modelle.",
-  "fx86": "Ältere Nachrichten zusammenfassen, damit die Unterhaltung wieder schneller ist und Platz hat"
+  "fx86": "Ältere Nachrichten zusammenfassen, damit die Unterhaltung wieder schneller ist und Platz hat",
+  "fx87": "Das Protokoll wurde nicht heruntergeladen",
+  "fx88": "Speichergröße unbekannt",
+  "fx89": "VRAM gesamt",
+  "fx90": "Lokales Feedback zu bevorzugten Antworten und Adapterstatus anhand des KLD-Grenzwerts. Standardmäßig deaktiviert.",
+  "fx91": "Lokales RLHF (optional)"
 }

@@ -39,7 +39,25 @@ test('every tr("...") literal and every command hint has a key in the English ca
   assert.deepEqual(missing, []);
 });
 
-test('the fix catalogs have the same keys and placeholders in all nine languages', async () => {
+test('new GPU, log and local feedback strings resolve through each language, including the dynamic Settings label', () => {
+  const strings = [
+    'The log was not downloaded', 'Memory unknown', 'Total VRAM', 'Local RLHF (opt-in)',
+    'Optional local preference feedback and KLD-gated adapter status. Off by default.',
+  ];
+  try {
+    for (const language of languages.slice(1)) {
+      setTranslationLanguage(language);
+      for (const text of strings) {
+        assert.ok(tr(text).trim());
+        assert.notEqual(tr(text), text, language + ': ' + text);
+      }
+    }
+  } finally {
+    setTranslationLanguage('en');
+  }
+});
+
+test('the fix catalogs have the same keys and placeholders in all ten languages', async () => {
   const en = await read('fix-en');
   for (const language of languages) {
     const catalog = await read(`fix-${language}`);

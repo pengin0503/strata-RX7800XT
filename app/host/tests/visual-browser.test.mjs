@@ -12,6 +12,19 @@ import {
 } from '../server/visual-browser-tools.mjs';
 import { findBrowser } from '../server/agent/browser-probe.mjs';
 
+test('an explicit browser executable takes precedence over system launchers and stays distinct in cache', () => {
+  const env = { STRATA_BROWSER_PATH: process.execPath };
+  const found = findBrowser({ env });
+  assert.equal(found.found, true);
+  assert.equal(found.path, process.execPath);
+  for (const badPath of ['relative/path', tmpdir(), join(tmpdir(), 'strata-test-missing-browser')]) {
+    const invalid = findBrowser({ env: { STRATA_BROWSER_PATH: badPath } });
+    assert.equal(invalid.found, false, 'do not silently launch another browser when explicitly pinned');
+    assert.equal(invalid.path, null);
+  }
+  assert.deepEqual(findBrowser({ env }), found);
+});
+
 test('a browser that hands its start to a new process (pending update) is found through DevToolsActivePort', () => {
   const dir = mkdtempSync(join(tmpdir(), 'strata-vb-port-'));
   try {
@@ -67,7 +80,10 @@ test('shouldUseVisualBrowser detects search, URL browsing, and visual HTML desig
 
 test('headless CDP visual browser opens staged HTML, snapshots @eN refs, glides cursor, clicks, and audits contrast/overflow', async (t) => {
   const probe = findBrowser();
-  if (!probe.found) {
+  if (process.env.STRATA_BROWSER_PATH) {
+    assert.ok(probe.found, 'STRATA_BROWSER_PATH must name an absolute, executable browser file');
+    assert.equal(probe.path, process.env.STRATA_BROWSER_PATH);
+  } else if (!probe.found) {
     t.skip('No Chrome/Edge/Chromium installed on test host');
     return;
   }

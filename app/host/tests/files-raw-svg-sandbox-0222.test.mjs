@@ -1,3 +1,4 @@
+import './helpers/isolate-profile.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -7,6 +8,8 @@ import { join } from 'node:path';
 import net from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { fileResponseHeaders } from '../server/chat-files.mjs';
+import { createWorkspaceApiRoutes } from '../server/index-routes-workspace.mjs';
+import { createCoreApiRoutes } from '../server/index-routes-core.mjs';
 
 /**
  * The follow-up of #7130: /api/files/raw serves a chat folder's pictures from the app's own address, and an SVG opened as a page there would run
@@ -33,12 +36,33 @@ test('only the types a browser can run script from get the sandbox policy', () =
   }
 });
 
-test('both routes that hand a person\'s file to the browser use it', async () => {
+test('both routes that hand a person\'s file to the browser use it', async t => {
   const index = await readFile(new URL('../server/index.mjs', import.meta.url), 'utf8');
-  const raw = index.slice(index.indexOf("path === '/api/files/raw'"), index.indexOf("path === '/api/files/raw'") + 500);
-  assert.match(raw, /res\.writeHead\(200, fileResponseHeaders\(f\.mime, f\.bytes\.length\)\)/);
-  const drop = index.slice(index.indexOf('const dropGet ='), index.indexOf('const dropGet =') + 700);
-  assert.match(drop, /res\.writeHead\(200, fileResponseHeaders\(file\.type, file\.bytes\.length\)\)/);
+  assert.match(index, /await handleCoreApi\(req, res, path, method, url\)/);
+  assert.match(index, /await handleWorkspaceApi\(req, res, path, method, url\)/);
+  const dir = await mkdtemp(join(tmpdir(), 'strata-file-routes-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const id = '00000000-0000-4000-8000-000000000001';
+  const raw = createWorkspaceApiRoutes({ chatRoot: sid => sid === 'probe' ? dir : null });
+  for (const [name, type, text] of [
+    ['plain.svg', 'image/svg+xml', '<svg xmlns="http://www.w3.org/2000/svg"/>'],
+    ['doc.pdf', 'application/pdf', '%PDF-1.4\n%%EOF\n'],
+  ]) {
+    const bytes = Buffer.from(text);
+    await writeFile(join(dir, name), bytes);
+    const drop = createCoreApiRoutes({ state: { storageChanging: false }, nativeDrops: { take: key => key === id ? { type, bytes } : null } });
+    for (const [handle, path] of [[raw, `/api/files/raw?sessionId=probe&path=${name}`], [drop, `/api/app/drop/${id}`]]) {
+      const url = new URL(path, 'http://localhost');
+      const response = {
+        writeHead(status, headers) { this.status = status; this.headers = headers; },
+        end(body) { this.body = body; },
+      };
+      await handle({ headers: {} }, response, url.pathname, 'GET', url);
+      assert.equal(response.status, 200, path);
+      assert.deepEqual(response.headers, fileResponseHeaders(type, bytes.length), path);
+      assert.deepEqual(response.body, bytes, path);
+    }
+  }
 });
 
 test('a real host: an SVG from the chat folder comes with the sandbox policy, a PNG and a PDF do not', async () => {

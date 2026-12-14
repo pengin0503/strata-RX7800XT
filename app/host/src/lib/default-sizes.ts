@@ -12,9 +12,18 @@ const OLD_UI_SCALE = 1;
 export function savedSizes(saved: { contentFontSize?: unknown; uiScale?: unknown; sizeDefaults?: unknown } | null | undefined, min: number, max: number) {
   const fs = Number(saved?.contentFontSize), scale = Number(saved?.uiScale);
   const marked = saved?.sizeDefaults === SIZE_DEFAULTS_VERSION;
-  const fsOk = Number.isFinite(fs) && fs > 0, scaleOk = (UI_SCALE_CHOICES as readonly number[]).includes(scale);
+  return currentSizes(
+    !marked && fs === OLD_CONTENT_FS ? DEFAULT_CONTENT_FS : fs,
+    !marked && scale === OLD_UI_SCALE ? DEFAULT_UI_SCALE : scale,
+    min, max,
+  );
+}
+
+/** The live controls share validation with saved preferences, but must never
+ *  migrate a deliberate 14px / 100% choice a second time. */
+export function currentSizes(fs: number, scale: number, min: number, max: number) {
   return {
-    contentFontSize: !fsOk || (!marked && fs === OLD_CONTENT_FS) ? DEFAULT_CONTENT_FS : Math.min(max, Math.max(min, fs)),
-    uiScale: !scaleOk || (!marked && scale === OLD_UI_SCALE) ? DEFAULT_UI_SCALE : scale,
+    contentFontSize: Number.isFinite(fs) && fs > 0 ? Math.min(max, Math.max(min, fs)) : DEFAULT_CONTENT_FS,
+    uiScale: (UI_SCALE_CHOICES as readonly number[]).includes(scale) ? scale : DEFAULT_UI_SCALE,
   };
 }

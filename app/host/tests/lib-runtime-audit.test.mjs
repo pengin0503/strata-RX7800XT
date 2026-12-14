@@ -131,7 +131,8 @@ test('native.ts and engine-setup.ts abort in-flight requests with AbortControlle
 test('use-board.ts avoids Math.min(...[]) === Infinity and pauses hidden minute ticks', () => {
   const src = readLib('use-board.ts');
   assert.match(src, /const times = c\.pending\.map\(p => p\.at\)\.filter\(Number\.isFinite\);/);
-  assert.match(src, /times\.length \? Math\.min\(\.\.\.times\) : Date\.now\(\)/);
+  assert.match(src, /const prevAt = shared\.pending\?\.find\(p => p\.chatId === c\.chatId\)\?\.at;/);
+  assert.match(src, /times\.length \? Math\.min\(\.\.\.times\) : \(prevAt \?\? Date\.now\(\)\)/);
   assert.equal((src.match(/if \(!isHidden\(\)\) setMinute/g) ?? []).length, 2);
 });
 

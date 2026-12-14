@@ -1,14 +1,50 @@
 // The Drafting choice in the app (MTP / DFlash2 / Off / Auto): the Models screen row, the setting the host saves, what the host asks Control before
 // a load, the download plan line, and the words in all nine languages. The table of which card gets which drafter lives in Python
 // (strata_control/drafting.py, tests/terminal/test_drafting.py); the app never reads it.
+import './helpers/isolate-profile.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createNativeControl } from '../server/native-control.mjs';
 import { fileURLToPath } from 'node:url';
 import { NATIVE_FIELDS, APP_OWNED_FIELDS, validateNativeSettings, withoutDraftLayer } from '../server/native-settings.mjs';
 import { createControl } from '../server/control-runtime.mjs';
 
 const read = rel => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
+
+// Drive the real packaged host from 'Control has not answered' through two
+// refreshes. A changed optional chain must not make this a text-only test.
+async function probe(plan) {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-drafting-'));
+  const previous = process.env.STRATA_INSTALL_DIR;
+  process.env.STRATA_INSTALL_DIR = dir;
+  const calls = [];
+  const { promise, resolve } = Promise.withResolvers();
+  const control = {
+    control: { dir },
+    async installedModels() { return { install_dir: dir, models: [] }; },
+    async engine() { return { usable: false }; },
+    draftingPlan(args) { calls.push(args); return promise; },
+  };
+  const native = createNativeControl({ control, directory: dir, spawnProcess: () => { throw new Error('offline fixture'); } });
+  try {
+    const before = await native.refresh(true);
+    assert.equal(before.available, true, before.error);
+    assert.equal(before.capabilities.dflash2, false, 'the dropdown is hidden until Control answers');
+    resolve(plan);
+    await promise;
+    const { capabilities } = await native.refresh(true);
+    assert.deepEqual(calls, [{ mode: 'auto' }], 'the host probes only once');
+    return capabilities;
+  } finally {
+    if (previous == null) delete process.env.STRATA_INSTALL_DIR;
+    else process.env.STRATA_INSTALL_DIR = previous;
+    await native.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 test('Drafting is a setting of the model with four choices, saved by the app itself', () => {
   const field = NATIVE_FIELDS.find(f => f.id === 'drafting');
@@ -126,10 +162,15 @@ test('the Drafting dropdown exists only where there is something to choose: Qwen
   assert.deepEqual(draftingChoices('unsloth', true), all, "Unsloth's quantizations are the same weights (DFlash2 measured on UD-Q4_K_XL)");
   for (const family of ['coder', 'swift', 'nvfp4', 'qwen36', undefined]) assert.equal(draftingChoices(family, true), null, `${family}, served`);
   // the app learns it from Control, once, and false until Control answers
-  const host = read('../server/native-control.mjs');
-  assert.match(host, /dflash2:dflash2Served===true,dflash2Support,dflash2Selq4,dflash2Split\}/);
-  assert.match(host, /dflash2Served=p\.serves===true/);
-  assert.match(host, /function probeDrafting\(\)\{if\(!packaged\|\|dflash2Served!==null/);
+  const enabled = await probe({ serves: true, support: 'tested', support_line: 'Tested' });
+  assert.deepEqual(draftingChoices('qwen', enabled.dflash2), all);
+  assert.deepEqual(enabled.dflash2Support, { level: 'tested', line: 'Tested' });
+  for (const plan of [null, { serves: false }, { serves: 'true' }]) {
+    const caps = await probe(plan);
+    assert.equal(caps.dflash2, false);
+    assert.equal(caps.dflash2Support, null);
+    assert.equal(draftingChoices('qwen', caps.dflash2), null);
+  }
   const screen = read('../src/components/NativeModels.tsx');
   assert.match(screen, /\{tr\(draftingChoices \? <div className="native-choice__col">/, 'no choices: no column');
 });
@@ -222,9 +263,10 @@ test('the drafter memory figures in the app are the ones strata_control/drafting
   assert.equal(num('DFLASH2_SELQ4_VRAM_GB'), gb(table.dflash2_selq4));
   assert.match(fit, /DRAFTER_VRAM_GB: Record<string, number> = \{ mtp: MTP_VRAM_GB, dflash2: DFLASH2_VRAM_GB, dflash2_selq4: DFLASH2_SELQ4_VRAM_GB, off: 0 \}/);
   // Control's word reaches the page, and the page hands the fit the drafter it really loads
-  const control = read('../server/native-control.mjs');
-  assert.match(control, /dflash2Selq4=p\.serves===true&&p\.selq4===true/);
-  assert.match(control, /dflash2Support,dflash2Selq4,dflash2Split\}/);
+  assert.equal((await probe({ serves: true, selq4: true })).dflash2Selq4, true);
+  for (const plan of [{ serves: false, selq4: true }, { serves: true }, { serves: true, selq4: 'true' }]) {
+    assert.equal((await probe(plan)).dflash2Selq4, false);
+  }
   assert.match(read('../src/lib/native.ts'), /dflash2Selq4\?:boolean/);
   const page = read('../src/components/NativeModels.tsx');
   assert.match(page, /const fitDrafter = nowDrafter === 'dflash2' && native\?\.capabilities\?\.dflash2Selq4 === true \? 'dflash2_selq4' : nowDrafter;/);
@@ -247,7 +289,9 @@ test('where the all-cards split engine takes the start, Auto is the MTP in the l
     assert.equal(host.resolveDrafter(choice, family, served, split), want, `host ${choice} ${family} ${served} ${split}`);
   }
   const source = read('../server/native-control.mjs');
-  assert.match(source, /dflash2Split=p\.split===true/, 'the probe reads the plan word');
+  const caps = await probe({ serves: true, split: true });
+  assert.equal(caps.dflash2Split, true, 'the probe reads the plan word');
+  assert.equal(ts.resolveDrafter('auto', 'qwen', caps.dflash2, caps.dflash2Split), 'mtp');
   assert.match(source, /drafts\?\.mtp_needed===true&&\(args\.values\?\.drafting!==undefined\|\|\(drafts\.split===true\|\|args\.firstLoad===true\)&&\(config\.drafting==null\|\|String\(config\.drafting\)\.toLowerCase\(\)==='auto'\)\)/,
     'a plain Auto load fetches the draft layer when the plan says split (or it is the first load after a setup); a saved explicit choice is left alone');
   assert.match(read('../src/lib/native.ts'), /dflash2Split\?:boolean/);
@@ -280,6 +324,10 @@ test('0.2.10.1: the app plans and fetches like the Terminal (no --no-split), and
   assert.equal(ts.resolveDrafter('dflash2', 'unsloth', true, true), 'dflash2');
   assert.equal(host.resolveDrafter('dflash2', 'unsloth', true, true), 'dflash2');
   assert.equal(ts.resolveDrafter('off', 'unsloth', true, true), 'off');
-  assert.match(read('../server/native-control.mjs'), /dflash2Split=p\.split===true/, 'the probe reads the split word of Control');
+  for (const split of [true, false, undefined, 'true']) {
+    const caps = await probe({ serves: true, split });
+    assert.equal(caps.dflash2Split, split === true);
+    assert.equal(host.resolveDrafter('auto', 'unsloth', caps.dflash2, caps.dflash2Split), split === true ? 'mtp' : 'dflash2');
+  }
   assert.doesNotMatch(read('../server/control-runtime.mjs'), /'--no-split', '--output', 'json'\]|'--no-split', '--if-needed'/);
 });

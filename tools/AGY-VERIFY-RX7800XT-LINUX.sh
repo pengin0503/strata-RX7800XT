@@ -32,6 +32,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TUNE_SCRIPT="${SCRIPT_DIR}/TUNE-HIPBLASLT-GFX1101-LINUX.sh"
 BENCH_SCRIPT="${SCRIPT_DIR}/BENCH-LONGCTX-RX7800XT-LINUX.sh"
 KLD_GATE_SCRIPT="${SCRIPT_DIR}/verify_kld_gate.py"
+source "${SCRIPT_DIR}/agy_verify_stage_guard.sh"
 
 # --- Defaults ---
 ROCM_PATH="${ROCM_PATH:-/opt/rocm}"
@@ -87,6 +88,9 @@ SKIP_BENCH=0
 SKIP_KLD_GATE=0
 STRICT_PREFLIGHT=0
 CONTINUE_ON_ERROR=0
+SSD_WRITE_DEVICE="${STRATA_SSD_WRITE_DEVICE:-}"
+SSD_WRITE_BUDGET_GIB="${STRATA_SSD_WRITE_BUDGET_GIB:-}"
+SSD_WRITE_BASELINE=""
 DRY_RUN=0
 WRITE_REPORT=0
 
@@ -117,6 +121,10 @@ Build & Pipeline Options:
   --skip-bench                 Skip Stage 5 (BENCH-LONGCTX-RX7800XT-LINUX.sh)
   --skip-kld-gate              Skip Stage 5b (python3 tools/verify_kld_gate.py vs base_w9)
   --continue-on-error          Continue remaining stages even if an earlier stage fails
+  --ssd-write-device NAME      Monitor whole Linux block device (e.g. nvme0n1)
+  --ssd-write-budget-gib N      Stop before/after stages at N GiB host writes; not a hard cap
+                               Both options required together (or STRATA_SSD_WRITE_DEVICE /
+                               STRATA_SSD_WRITE_BUDGET_GIB); never overridden by --continue-on-error
 
 Preflight Threshold Options:
   --min-mem-avail-gib N        Minimum MemAvailable in GiB (default: 18)
@@ -180,6 +188,8 @@ while [[ $# -gt 0 ]]; do
     --skip-bench)             SKIP_BENCH=1; shift ;;
     --skip-kld-gate)          SKIP_KLD_GATE=1; shift ;;
     --continue-on-error)      CONTINUE_ON_ERROR=1; shift ;;
+    --ssd-write-device)       require_arg "$1" "$#"; SSD_WRITE_DEVICE="$2"; shift 2 ;;
+    --ssd-write-budget-gib)   require_arg "$1" "$#"; SSD_WRITE_BUDGET_GIB="$2"; shift 2 ;;
     --min-mem-avail-gib)      require_arg "$1" "$#"; MIN_MEM_AVAIL_GIB="$2"; shift 2 ;;
     --min-memlock-kib)        require_arg "$1" "$#"; MIN_MEMLOCK_KIB="$2"; shift 2 ;;
     --strict-preflight)       STRICT_PREFLIGHT=1; shift ;;
@@ -217,6 +227,13 @@ for num_opt in "${BUILD_JOBS}" "${CTEST_JOBS}" "${CTEST_TIMEOUT}" "${MIN_MEM_AVA
     exit 2
   fi
 done
+
+if [[ -n "${SSD_WRITE_DEVICE}" || -n "${SSD_WRITE_BUDGET_GIB}" ]]; then
+  if ! [[ "${SSD_WRITE_DEVICE}" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ && "${SSD_WRITE_BUDGET_GIB}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Error: specify a whole block device name and a positive integer SSD write budget in GiB together." >&2
+    exit 2
+  fi
+fi
 
 case "${TUNE_MODE}" in
   auto|batch|isolated) ;;
@@ -1410,19 +1427,7 @@ PYEOF
 # ==============================================================================
 # Main Execution Orchestrator
 # ==============================================================================
-run_stage_guarded() {
-  local fn="$1"
-  if "${fn}"; then
-    return 0
-  else
-    local rc=$?
-    if [[ ${CONTINUE_ON_ERROR} -eq 1 ]]; then
-      echo -e "  ${C_YELLOW}[WARN]${C_RESET} ${fn} failed (rc=${rc}); continuing due to --continue-on-error." >&2
-      return 0
-    fi
-    return "${rc}"
-  fi
-}
+# Stage wrapper and optional SSD budget are in agy_verify_stage_guard.sh.
 
 main() {
   echo -e "${C_CYAN}==============================================================================${C_RESET}"
@@ -1432,7 +1437,8 @@ main() {
   [[ ${DRY_RUN} -eq 1 ]] && echo -e "${C_YELLOW}[MODE] --dry-run active (no builds, no GPU kernels executed)${C_RESET}"
 
   local halted=0
-  run_stage_guarded stage_1_preflight      || halted=1
+  ssd_budget_start || halted=1
+  [[ ${halted} -eq 0 ]] && { run_stage_guarded stage_1_preflight || halted=1; }
   [[ ${halted} -eq 0 ]] && { run_stage_guarded stage_2_cmake_build    || halted=1; }
   [[ ${halted} -eq 0 ]] && { run_stage_guarded stage_3_ctest          || halted=1; }
   [[ ${halted} -eq 0 ]] && { run_stage_guarded stage_4_tune_hipblaslt || halted=1; }

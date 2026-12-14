@@ -12,6 +12,7 @@
 - Prefer model/quantization-independent runtime optimization; specialize by operation, layout, shape and device, not model name. Keep validated fallbacks; see experiment protocol.
 - Work autonomously within scope: profile, implement, build, measure, analyze and iterate without routine confirmation. Reversible breaking code changes within the optimization mission need no approval. Escalate irreversible data loss, hardware safety risks or changes outside the mission.
 - Minimize owner burden. Track priorities in NEXT_ACTION and evidence in the ledger. Reuse tooling; expand only with demonstrated benefit.
+- Minimize development SSD writes as well as inference I/O. Reuse the existing compatible build directory and incrementally build only needed targets; avoid routine clean builds, model copies/repacking, repeated baseline generation, and unbounded profiling/logging. On the target host, identify the actual SSD with `lsblk` before heavy AGY verification, then set `STRATA_SSD_WRITE_DEVICE` and `STRATA_SSD_WRITE_BUDGET_GIB` (e.g. 50 GiB as an initial stage-boundary threshold). Treat a budget stop or invalid counter as a failed/incomplete verification; do not bypass it or retry automatically. This guard counts whole-device host writes, including other processes, and cannot prevent a single stage or external AGY operation from overshooting.
 - Slash commands are optional for all agents.
 - Retire Windows/WDDM/DXGI; keep history, Linux CUDA (`sm_86`), Multi-GPU/Split-Engine, AVX2 and portable CPU paths. Prioritize gfx1101.
 

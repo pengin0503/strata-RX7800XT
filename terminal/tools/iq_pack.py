@@ -62,6 +62,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import gguf_reader as G  # noqa: E402
 
+EXPERT_CHUNK_BYTES = 8 << 20  # one expert minimum; never materialize entire layers for large packs
 FLOAT = {"BF16", "F32", "F16"}
 NOT_IN_PACK = {"per_layer_token_embd.weight"}      # the 28.8 GB PLE table: read from its GGUF by the engine
 _BLK_PREFIX = re.compile(r"^blk\.\d+\.")
@@ -123,14 +124,20 @@ def dequantize(raw: np.ndarray, type_name: str) -> np.ndarray:
 
 
 def bf16_bytes(raw: np.ndarray, type_name: str) -> bytes:
+    return _quantize_bf16(dequantize(raw, type_name))
+
+
+def _quantize_bf16(values: np.ndarray) -> bytes:
     from _paths import gguf_lib
     gguf = gguf_lib()
     Q, quants = gguf.GGMLQuantizationType, gguf.quants
-    values = quants.dequantize(raw, Q[type_name])
     if not np.isfinite(values).all():
         raise ValueError("cannot convert non-finite weights to BF16")
     # ggml's round-to-nearest-even conversion, including correct halfway rounding.
-    return quants.quantize(values, Q.BF16).tobytes()
+    rounded = quants.quantize(values, Q.BF16)
+    if np.any((rounded.view("<u2") & 0x7F80) == 0x7F80):
+        raise ValueError("finite input rounded to non-finite BF16")
+    return rounded.tobytes()
 
 
 def f16_values(values: np.ndarray, name: str) -> np.ndarray:
@@ -269,12 +276,18 @@ def _close_memmap(mm) -> None:
 
 
 def _atomic_write_bytes(path: pathlib.Path, data: bytes) -> None:
+    _atomic_write_chunks(path, (data,))
+
+
+def _atomic_write_chunks(path, chunks):
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     fd_owned = True
     try:
         with os.fdopen(fd, "wb") as fh:
             fd_owned = False
-            fh.write(data)
+            for chunk in chunks:
+                if fh.write(chunk) != len(chunk):
+                    raise OSError("short write to %s" % path.name)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_name, path)
@@ -318,7 +331,7 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
     record or None), or an error string.  `record` describes a conversion for conversions.json."""
     form = form_of(name)
     if form is None or form == type_name:
-        return KIND[type_name], raw.tobytes(), raw.nbytes, None
+        return KIND[type_name], memoryview(raw).cast("B"), raw.nbytes, None
     values = dequantize(raw, type_name)
     rec = {"src_type": type_name, "dst_type": form}
     if form == "BF16":
@@ -332,7 +345,7 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
         if not compat_bf16:
             what = "F32 with values that are not BF16" if type_name == "F32" else type_name
             return f"{name} is {what}, but the engine requires BF16; use --compat-bf16 (rounds to nearest-even)"
-        data = bf16_bytes(raw, type_name)
+        data = _quantize_bf16(values)
         got = (np.frombuffer(data, dtype="<u2").astype(np.uint32) << 16).view(np.float32)
         rec.update(method="dequantize->bf16 round-to-nearest-even (--compat-bf16)" if type_name not in FLOAT else
                    "%s->bf16 round-to-nearest-even (--compat-bf16)" % type_name.lower())
@@ -351,7 +364,7 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
             # The F32 bytes go into dense.bin as index kind 3 and the loader narrows them to F16 (nearest-even), the
             # form the PLE conv kernel reads (#255, gopinath87607): 4 B/elem in, 2 B/elem out.
             rec.update(method="f32->f16 by the loader (index kind 3, round-to-nearest-even)")
-            return "3", raw.tobytes(), raw.nbytes // 2, rec
+            return "3", memoryview(raw).cast("B"), raw.nbytes // 2, rec
         rec.update(method="%s->f16 round-to-nearest-even (--compat-bf16)" % type_name.lower())
         data = h.astype("<f2").tobytes()
         return "5", data, len(data), rec
@@ -421,7 +434,7 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
                 kind, data, dst_bytes, rec = got
                 if rec is not None:
                     rec = {"name": name, "shard": p.name, **rec,
-                           "source_sha256": hashlib.sha256(raw.tobytes()).hexdigest()}
+                           "source_sha256": hashlib.sha256(raw).hexdigest()}
                     records.append(rec)
                     if "--compat-bf16" in rec["method"]:          # the rounding the flag allowed
                         converted.append({"name": name, "source_type": t.type_name, "bytes": len(data)})
@@ -538,9 +551,8 @@ def index_from_base(a, src, base, out, g, T, mm) -> int:
                     return 1
                 nbytes = t.expected_bytes()
                 off = extra_off
-                blob = tensor_bytes(mm, g, t).tobytes()
-                extra.append(blob)
-                extra_off += len(blob) + (-len(blob)) % ALIGN
+                extra.append(tensor_bytes(mm, g, t))
+                extra_off += nbytes + (-nbytes) % ALIGN
                 # file 3 = extra.bin, raw BF16 (index kind 4)
                 new_rows.append([name, "3", "4", str(off), str(nbytes), "0", str(nbytes), f[7], f[8]] + ["0"] * 10)
             else:
@@ -548,18 +560,30 @@ def index_from_base(a, src, base, out, g, T, mm) -> int:
                 new_rows.append([name, f[1], "0", "0", "0", "0", "0", f[7], f[8], "8", "0", "32"] + ["0"] * 7)
     finally:
         _close_memmap(bmm)
-    extra_buf = bytearray()
-    for b in extra:
-        extra_buf += b
-        extra_buf += b"\0" * ((-len(b)) % ALIGN)
-    _atomic_write_bytes(out / "extra.bin", bytes(extra_buf))
-    write_index(out, new_rows, src, served, len(extra))
-    dense = out / "dense.bin"
-    if not dense.exists():
-        try:
-            os.link(base / "dense.bin", dense)
-        except OSError:
-            shutil.copyfile(base / "dense.bin", dense)
+    def padded_blobs():
+        for blob in extra:
+            yield blob
+            yield bytes((-len(blob)) % ALIGN)
+
+    # The old output can be a *different* base's dense.bin. Stage this base
+    # explicitly and never copy into a file possibly hardlinked to that base.
+    source, dense = base / "dense.bin", out / "dense.bin"
+    if not source.is_file():
+        print("missing base dense.bin")
+        return 1
+    with tempfile.TemporaryDirectory(dir=out, prefix=".reuse-") as staging:
+        staged = pathlib.Path(staging) / "dense.bin"
+        replace = not dense.exists() or not dense.samefile(source)
+        if replace:
+            try:
+                os.link(source, staged)
+            except OSError:
+                shutil.copyfile(source, staged)
+        (out / "native_experts.txt").unlink(missing_ok=True)
+        _atomic_write_chunks(out / "extra.bin", padded_blobs())
+        if replace:
+            staged.replace(dense)
+        write_index(out, new_rows, src, served, len(extra))
     if (base / "tokenizer").exists() and not (out / "tokenizer").exists():
         shutil.copytree(base / "tokenizer", out / "tokenizer")
     return 0
@@ -843,7 +867,8 @@ def _run_pack(a, src: pathlib.Path, base: pathlib.Path | None, out: pathlib.Path
         print(got)
         return 1
     layout, text, n_expert, offset = got
-    if any(t.type_name == "NVFP4" for *_, ts in layout for t in ts):
+    needs_bin = any(t.type_name == "NVFP4" for *_, ts in layout for t in ts)
+    if needs_bin:
         a.experts_bin = True   # the GGUF holds the weights without the scale tails: the engine must read experts.bin
     # ---- prism.hadamard: rotated experts need hadamard.txt beside native_experts.txt, which becomes v5 so an engine
     # that cannot rotate refuses the pack (instead of running the folded experts on unrotated activations)
@@ -869,8 +894,9 @@ def _run_pack(a, src: pathlib.Path, base: pathlib.Path | None, out: pathlib.Path
     def nvfp4_tails(l, ts):
         """(n_expert, NVFP4_TAIL) bytes {s_gate, s_up, s_down, 0} of a layer with an NVFP4 projection; a projection in
         another format gets exactly 1.0 (the engine multiplies by the tail unconditionally). None for a bad scale."""
-        s = [np.frombuffer(model.bytes("blk.%d.ffn_%s_exps.scale" % (l, r)).tobytes(), dtype=np.float32)
-             if t.type_name == "NVFP4" else np.ones(n_expert, dtype=np.float32) for t, r in zip(ts, ROLES)]
+        # l is the routing ordinal, not the block number when the model has a dense prefix.
+        s = [np.frombuffer(model.bytes(t.name.removesuffix(".weight") + ".scale"), dtype="<f4")
+             if t.type_name == "NVFP4" else np.ones(n_expert, dtype=np.float32) for t in ts]
         if any(len(arr) != n_expert for arr in s):
             print("layer %d: NVFP4 scale length does not match n_expert (%d)" % (l, n_expert))
             return None
@@ -881,17 +907,26 @@ def _run_pack(a, src: pathlib.Path, base: pathlib.Path | None, out: pathlib.Path
             return None
         return tail.view(np.uint8)
 
-    def layer_blobs(l, blob, ts):
-        """(n_expert, blob): gate | up | down [| the NVFP4 scale tail] per expert; None for a bad NVFP4 scale."""
+    def layer_parts(l, ts):
+        """Views of gate | up | down [| the NVFP4 scale tail]; None for a bad NVFP4 scale."""
         parts = [model.bytes(t.name).reshape(n_expert, -1) for t in ts]
         if any(t.type_name == "NVFP4" for t in ts):
             tail = nvfp4_tails(l, ts)
             if tail is None:
                 return None
             parts.append(tail)
-        chunk = np.concatenate(parts, axis=1)
-        assert chunk.shape == (n_expert, blob)
-        return chunk
+        return parts
+
+    def batches(parts, blob):
+        # Keep an expert intact, including any scale tail. Both resume verification and the
+        # writer consume the same interleaving. A memoryview avoids a second tobytes() copy.
+        step = max(1, EXPERT_CHUNK_BYTES // blob)
+        for begin in range(0, n_expert, step):
+            stop = min(begin + step, n_expert)
+            chunk = np.concatenate([p[begin:stop] for p in parts], axis=1)
+            if chunk.shape != (stop - begin, blob):
+                raise ValueError("expert blob size does not match its layout")
+            yield memoryview(chunk).cast("B")
 
     if reuse:
         # the sidecar names the shards by name and size, which a re-quantized or fine-tuned checkpoint of the same
@@ -901,29 +936,32 @@ def _run_pack(a, src: pathlib.Path, base: pathlib.Path | None, out: pathlib.Path
             for l, gt, dt, off, blob, ts in (layout[0], layout[len(layout) // 2], layout[-1]):
                 if not reuse:
                     break
-                tail = nvfp4_tails(l, ts) if any(t.type_name == "NVFP4" for t in ts) else None
+                parts = layer_parts(l, ts)
+                if parts is None:
+                    return 1
                 for e in (0, n_expert - 1):
                     f.seek(off + e * blob)
-                    want_blob = b"".join(model.bytes(t.name).reshape(n_expert, -1)[e].tobytes() for t in ts)
-                    if tail is not None:
-                        want_blob += tail[e].tobytes()
-                    if f.read(blob) != want_blob:
+                    if any(f.read(p.shape[1]) != memoryview(p[e]) for p in parts):
                         reuse = False
                         break
         if not reuse:
             print("%s matches %s but not this GGUF's expert blobs" % (path, sidecar.name))
-    if path.exists() and not reuse and not a.experts_bin:
-        if sidecar.exists():
-            print("%s was cut from another source than this model (%s): the engine would read it instead of "
-                  "the GGUF.  Delete it, or rerun with --experts-bin to rewrite it." % (path, sidecar.name))
+    if not reuse and (a.skip_experts or not a.experts_bin):
+        if path.exists():
+            detail = "was cut from another source" if sidecar.exists() else "has no " + sidecar.name
+            print("%s %s: the engine would read it instead of the GGUF. "
+                  "Delete it, or rerun with --experts-bin (without --skip-experts) to rewrite it." % (path, detail))
             return 1
-        print("warning: %s has no %s, so nothing says it belongs to this model; the engine reads it instead of "
-              "the GGUF (rerun with --experts-bin to rewrite it)" % (path, sidecar.name))
+        if needs_bin:
+            print("NVFP4 requires experts.bin with scale tails; rerun without --skip-experts")
+            return 1
     if a.base:
         if any(w[3] != src for w in model.where.values() if w[1].name not in NOT_IN_PACK):
             print("--base needs a model whose tensors are all in shard 1")
             return 1
-        (out / "native_experts.txt").unlink(missing_ok=True)
+        if out.resolve() == base.resolve():
+            print("--base must be separate from --out")
+            return 1
         rc = index_from_base(a, src, base, out, g, {t.name: t for t in g.tensors}, mm)
     else:
         rc = index_standalone(src, out, model, a.compat_bf16)
@@ -947,14 +985,18 @@ def _run_pack(a, src: pathlib.Path, base: pathlib.Path | None, out: pathlib.Path
         _atomic_write_bytes(out / "hadamard.txt", had.replace("\r\n", "\n").encode("utf-8"))
     else:
         (out / "hadamard.txt").unlink(missing_ok=True)      # a previous Hadamard model's, packed into this folder
-    _atomic_write_bytes(out / "native_experts.txt", text.replace("\r\n", "\n").encode("utf-8"))
+
+    def complete():
+        _atomic_write_bytes(out / "native_experts.txt", text.replace("\r\n", "\n").encode("utf-8"))
+        return 0
+
     if a.skip_experts or not a.experts_bin:
         if path.exists() and not a.experts_bin:
             print("note: %s/experts.bin exists; the engine reads it instead of the GGUF" % out)
-        return 0
+        return complete()
     if reuse:
         print("experts.bin was cut from this model's shards (%s); not rewritten" % sidecar.name)
-        return 0
+        return complete()
     # written under a temporary name and renamed when complete, then the sidecar: an interrupted write leaves no
     # experts.bin, and an experts.bin without its sidecar is never reused
     sidecar.unlink(missing_ok=True)
@@ -969,12 +1011,12 @@ def _run_pack(a, src: pathlib.Path, base: pathlib.Path | None, out: pathlib.Path
         k = done.get("layers") if isinstance(done, dict) and done.get("want") == want else None
         if isinstance(k, int) and 0 < k <= len(layout) and part.stat().st_size >= (layout[k][3] if k < len(layout) else offset):
             l, gt, dt, off, blob, ts = layout[k - 1]
-            last = layer_blobs(l, blob, ts)
-            if last is not None:
-                with open(part, "rb") as f:
-                    f.seek(off)
-                    kept = f.read(n_expert * blob)
-                if kept == last.tobytes():
+            parts = layer_parts(l, ts)
+            if parts is None:
+                return 1
+            with open(part, "rb") as f:
+                f.seek(off)
+                if all(f.read(len(batch)) == batch for batch in batches(parts, blob)):
                     start = k
         if start:
             print("the earlier packing was interrupted: keeping its first %d of %d layers and continuing with layer %d"
@@ -987,10 +1029,12 @@ def _run_pack(a, src: pathlib.Path, base: pathlib.Path | None, out: pathlib.Path
             fo.truncate(resume_at)       # whatever followed the last recorded layer is a partial write
             fo.seek(resume_at)
         for l, gt, dt, off, blob, ts in layout[start:]:
-            chunk = layer_blobs(l, blob, ts)
-            if chunk is None:
+            parts = layer_parts(l, ts)
+            if parts is None:
                 return 1
-            fo.write(chunk.tobytes())
+            for batch in batches(parts, blob):
+                if fo.write(batch) != len(batch):
+                    raise OSError("short write while packing experts.bin")
             fo.flush()
             os.fsync(fo.fileno())
             _atomic_write_bytes(progress, json.dumps({"want": want, "layers": l + 1}, allow_nan=False).encode("utf-8"))
@@ -1001,7 +1045,7 @@ def _run_pack(a, src: pathlib.Path, base: pathlib.Path | None, out: pathlib.Path
     progress.unlink(missing_ok=True)
     _atomic_write_bytes(sidecar, (json.dumps(want, indent=2, allow_nan=False) + "\n").encode("utf-8"))
     print("experts.bin: %d layers, %.2f GiB" % (len(layout), offset / 2**30))
-    return 0
+    return complete()
 
 
 if __name__ == "__main__":

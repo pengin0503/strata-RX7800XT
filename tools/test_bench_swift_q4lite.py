@@ -109,6 +109,76 @@ class SwiftBench(SwiftFiles):
         self.assertIn("direct", report["commands"]["A"])
         self.assertNotEqual(self.run_bench(), 0)  # no clobber
 
+    def test_time_evidence_and_duplicate_or_contradictory_counters(self):
+        text = "\n".join(line[7:-2] for line in self.paths["binary"].read_text().splitlines()
+                         if line.startswith("print('") and line.endswith("')"))
+        for bad in (text.replace("0.0 MB", "1.5 MB"),
+                    text.replace("4.4 ms", "nan ms"),
+                    text + "\nresident RAM   0.00 GiB, 2 blob reads from the file",
+                    text + "\noutput  : 1 3",
+                    text + "\ndecode  3 tokens in 2 ms  ->  1500 tok/s"):
+            with self.subTest(log=bad), self.assertRaises(ValueError):
+                bench.parse(bad, [1, 2, 3], 2)
+        _, metrics = bench.parse(text, [1, 2, 3], 2)
+        self.assertEqual((metrics["ttft_ms"], metrics["prefill_ms"], metrics["decode_ms"]),
+                         (4.4, 0.5, 33.1))
+
+    def test_swap_already_in_use_cannot_be_marked_clean_when_it_drops(self):
+        with patch.object(bench, "swap_used_kib", side_effect=[512, 0] + [0] * 14):
+            self.assertEqual(self.run_bench(), 0)
+        report = json.loads((self.paths["out"] / "report.json").read_text())
+        self.assertEqual(report["gates"]["zero_ssd"], {"pass": False, "max_swap_used_kib": 512})
+        meminfo = self.paths["tokens"]
+        meminfo.write_text("SwapTotal: 128 kB\nSwapFree: 129 kB\n")
+        with self.assertRaises(ValueError):
+            bench.swap_used_kib(meminfo)
+
+    def test_timed_trace_only_and_first_token_is_not_double_counted(self):
+        path = self.paths["binary"]
+        path.write_text(path.read_text() + """
+if 'STRATA_SPEC_TRACE' in os.environ:
+    assert 'STRATA_LOGITS_DUMP' not in os.environ
+    with open(os.environ['STRATA_SPEC_TRACE'], 'w') as f:
+        print("3 2 0 12.000 0.10 0.20", file=f)
+print("speculation  2 rounds of 3, drafts accepted 2 of 2 (1.000), 2.00 tokens per round")
+""")
+        self.assertEqual(self.run_bench("--decode-bin-tokens", "1024"), 0, self.stderr.getvalue())
+        report = json.loads((self.paths["out"] / "report.json").read_text())
+        self.assertEqual(report["summary"]["B"]["ttft_ms"]["median"], 4.4)
+        self.assertEqual(report["summary"]["A"]["prefill_ms"]["median"], 0.5)
+        self.assertEqual(report["summary"]["A"]["decode_ms"]["median"], 33.1)
+        self.assertEqual(len(list(self.paths["out"].glob("*.trace"))), 6)
+        for run in report["runs"]:
+            # The final verification window can accept beyond --max-new. Count emitted tokens only.
+            self.assertEqual(run["decode_bins"][0]["tokens"], 1)
+            self.assertAlmostEqual(run["decode_bins"][0]["tok_s"], 1000 / 12)
+
+    def test_long_decode_whole_round_bins_reject_partial_or_malformed_trace(self):
+        path = self.paths["tokens"]
+        line = "3 2 0 15.000 0.3 0.4\n"
+        rounds = 2731  # 8191 after TTFT, with two surplus accepted drafts in the last window
+        text = f"speculation  {rounds + 1} rounds of 3, drafts accepted 5462 of 5462 (1.000)"
+        path.write_text(line * rounds)
+        bins = bench.decode_bins(path, text, 8192, 1024, 40980.0)
+        self.assertEqual(len(bins), 8)
+        self.assertEqual(sum(b["tokens"] for b in bins), 8191)
+        self.assertEqual(sum(b["rounds"] for b in bins), rounds)
+        self.assertEqual((bins[0]["first_token"], bins[-1]["last_token"]), (2, 8192))
+        self.assertAlmostEqual(bins[0]["tok_s"], 200)
+        for bad in (line * (rounds - 1), line.replace("15.000", "nan"), "3 3 0 15.0 0.3 0.4\n"):
+            path.write_text(bad)
+            with self.assertRaises(ValueError):
+                bench.decode_bins(path, text, 8192, 1024, 40980.0)
+
+    def test_verify_is_streamed_but_still_checks_the_truncated_last_window(self):
+        path = self.paths["tokens"]
+        path.write_bytes(struct.pack("<4iq2f", 0x53474F4C, 1, 2, 0, 2, 3, 4)
+                         + struct.pack("<4iq2f", 0x53474F4C, 2, 2, 1, 3, 5, 6))
+        rows = bench.committed(path, 2, 2, 2)
+        self.assertEqual(list(next(rows)), [3, 4])
+        with self.assertRaises((ValueError, EOFError)):
+            list(rows)
+
     def test_auto_vram_is_identical_for_both_sides(self):
         evidence = {"cap_mib": 15872, "reason": "fixture", "pci": "0000:03:00.0"}
         with patch.object(bench, "detect_vram", return_value=evidence):
@@ -168,6 +238,27 @@ class SwiftBench(SwiftFiles):
             self.assertEqual(command[command.index("--max-context") + 1], "65536")
             self.assertEqual(command[command.index("--kv-resident") + 1], "16384")
         self.assertNotEqual(self.run_bench(*args, "--kv-resident", "65536"), 0)
+
+    def test_kv_cold_requires_complete_pages_and_real_matching_host_evidence(self):
+        args = ("--dry-run", "--arm", "kv-cold-q4", "--kv-resident", "8192")
+        # Last token is a verification input; a partial page is not cold.
+        self.paths["tokens"].write_text("2 " * (8192 + 16 + 4))
+        self.assertNotEqual(self.run_bench(*args), 0)
+        self.paths["tokens"].write_text("2 " * (8192 + 16 + 4 + 1))
+        self.assertEqual(self.run_bench(*args), 0)
+        stream = "strata generate: KV streaming: 8192 of 32768 cells per QSA layer in VRAM"
+        cold = "strata: KV cold Q4_64: 2048 bytes saved in this host layer, 12345 bytes pinned\n"
+
+        def check(text, side="B"):
+            return bench.kv_evidence(text, "kv-cold-q4", side, 8192, 32768, 8213)
+        self.assertEqual(check(cold + stream)["cold_bytes_per_layer"], 2048)
+        self.assertEqual(check(stream, "A")["cold_bytes_per_layer"], 0)
+        for invalid in (stream, cold + stream.replace("8192", "4096"),
+                        cold.replace("2048", "1024") + stream, cold + stream + "\n" + stream):
+            with self.subTest(log=invalid), self.assertRaises(ValueError):
+                check(invalid)
+        with self.assertRaises(ValueError):
+            check(cold + stream, "A")
 
     def test_compute_profile_wraps_only_explicit_treatment(self):
         self.assertNotEqual(self.run_bench("--dry-run", "--arm", "compute-profile"), 0)

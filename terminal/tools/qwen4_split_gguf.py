@@ -22,7 +22,10 @@ The output is a normal single-shard GGUF.  Use it as `--native` (and `--native-d
 from __future__ import annotations
 
 import argparse
+import re
 import sys
+import tempfile
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 import numpy as np
@@ -45,6 +48,8 @@ def merged_splits(meta: dict) -> dict:
     inner = int(meta[p + "ssm.inner_size"])
     hc = int(meta[p + "hyper_connection.count"])
     lr = int(meta[p + "hyper_connection.low_rank"])
+    if n_mtp < 0 or min(trunk, n_embd, state, group, inner, hc, lr) <= 0 or inner % state:
+        raise ValueError("invalid trunk, SSM or hyper-connection dimensions")
     qkv_w = 2 * state * group + inner
     gate_w = inner
     beta_w = inner // state
@@ -70,31 +75,53 @@ def merged_splits(meta: dict) -> dict:
     return out
 
 
-STREAM_CHUNK_BYTES = 64 * 1024 * 1024  # 64 MiB streaming copy buffer
+STREAM_CHUNK_BYTES = 8 << 20  # one reusable buffer even for multi-GiB tensors
 
 
 def _stream_write_gguf(w, src_path: Path, plan: list[tuple[int, int]]) -> None:
-    """Write header, KV, tensor-info table, then stream each (src_offset, nbytes) in 64 MiB chunks."""
+    """Write header, KV and tensor-info table, then stream each (src_offset, nbytes)."""
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_ti_data_to_file()
     w._pad(w.fout.tell())
+    buf = memoryview(bytearray(min(STREAM_CHUNK_BYTES, max((size for _, size in plan), default=0))))
     with open(src_path, "rb") as fin:
         for src_off, nbytes in plan:
             fin.seek(src_off)
             start = w.fout.tell()
             rem = nbytes
             while rem > 0:
-                chunk = fin.read(min(STREAM_CHUNK_BYTES, rem))
-                if not chunk:
+                count = fin.readinto(buf[:rem])
+                if not count:
                     raise IOError(f"{src_path}: unexpected EOF at offset {fin.tell()} ({rem} bytes remaining)")
-                w.fout.write(chunk)
-                rem -= len(chunk)
+                if w.fout.write(buf[:count]) != count:
+                    raise OSError("short GGUF tensor write")
+                rem -= count
             if w.fout.tell() - start != nbytes:
                 raise ValueError(f"short write: wrote {w.fout.tell() - start}, expected {nbytes}")
             w._pad(nbytes)
     w.state = "weights"
-    w.close()
+
+
+def _aliases(a: Path, b: Path) -> bool:
+    return a.resolve() == b.resolve() or (a.exists() and b.exists() and a.samefile(b))
+
+
+def _write_outputs(src, outputs):
+    # Stage beside each destination, even across filesystems. A short read, disk-full or
+    # interruption during either copy must not replace an existing trunk with a partial GGUF.
+    with ExitStack() as temps:
+        staged = []
+        for writer, plan in outputs:
+            dest = Path(writer.path)
+            folder = temps.enter_context(tempfile.TemporaryDirectory(dir=dest.parent, prefix=".split-"))
+            temp = Path(folder) / dest.name
+            writer.path = str(temp)
+            with closing(writer):
+                _stream_write_gguf(writer, src, plan)
+            staged.append((temp, dest))
+        for temp, dest in reversed(staged):  # publish trunk last
+            temp.replace(dest)
 
 
 def main() -> int:
@@ -104,6 +131,18 @@ def main() -> int:
     ap.add_argument("--mtp-out", default=None, help="optional path to write the in-file MTP block (blk.<trunk>.*) as a separate GGUF")
     a = ap.parse_args()
     src = Path(a.gguf)
+    paths = [src, Path(a.out)] + ([Path(a.mtp_out)] if a.mtp_out else [])
+    if any(_aliases(path, other) for i, path in enumerate(paths) for other in paths[:i]):
+        print("--gguf, --out and --mtp-out must be different files")
+        return 1
+    # The other original shard may hold the only copy of the PLE table.
+    family = re.fullmatch(r"(.*)-\d{5}-of-(\d{5})\.gguf", src.name)
+    if family:
+        prefix, total = family.groups()
+        siblings = (src.with_name(f"{prefix}-{i:05d}-of-{total}.gguf") for i in range(1, int(total) + 1))
+        if any(_aliases(sibling, dest) for sibling in siblings if sibling.exists() for dest in paths[1:]):
+            print("output aliases a source GGUF shard")
+            return 1
     r = gguf.GGUFReader(str(src))
     meta = {k: f.contents() for k, f in r.fields.items() if not k.startswith("GGUF.")}
     arch = meta.get("general.architecture")
@@ -111,13 +150,21 @@ def main() -> int:
         print("this is %r, not a qwen4exp file" % (arch,))
         return 1
     p = "qwen4exp."
-    block_count = int(meta[p + "block_count"])
-    n_mtp = int(meta.get(p + "nextn_predict_layers", 0) or 0)
-    trunk = block_count - n_mtp
-    if n_mtp <= 0:
-        print("the file has no in-file MTP block (block_count %d); nothing to cut" % block_count)
-    splits = merged_splits(meta)
-    drop_prefix = "blk.%d." % trunk
+    try:
+        block_count = int(meta[p + "block_count"])
+        n_mtp = int(meta.get(p + "nextn_predict_layers", 0) or 0)
+        trunk = block_count - n_mtp
+        if a.mtp_out and n_mtp <= 0:
+            print("the file has no in-file MTP block (block_count %d); nothing to cut" % block_count)
+            return 1
+        if trunk > len(r.tensors):
+            print("not enough tensors for %d trunk blocks" % trunk)
+            return 1
+        splits = merged_splits(meta)
+    except (KeyError, ValueError, TypeError) as exc:
+        print("cannot determine merged tensor geometry:", exc)
+        return 1
+    trunk_blocks, mtp_blocks = set(), set()
 
     w = gguf.GGUFWriter(a.out, arch="qwen4exp")
     w.data_alignment = r.alignment
@@ -133,11 +180,11 @@ def main() -> int:
             continue
         vtype = gguf.GGUFValueType(f.types[0])
         subtype = gguf.GGUFValueType(f.types[1]) if len(f.types) > 1 else None
-        val = f.contents()
+        val = meta[key]
         if w_mtp is not None:
             mval = val
             if key == p + "block_count":
-                mval = max(1, n_mtp)
+                mval = n_mtp
             elif key in (p + "attention.compress_ratios", p + "attention.recurrent_layers"):
                 mval = list(val)[trunk:]
             w_mtp.add_key_value(key, mval, vtype, subtype)
@@ -158,16 +205,26 @@ def main() -> int:
         nbytes = int(t.n_bytes)
         if t.name == "per_layer_token_embd.weight":
             continue
-        if t.name.startswith(drop_prefix):
-            if w_mtp is not None:
+        if t.name.startswith("blk."):
+            block = t.name.split(".", 2)[1]
+            if not block.isdigit() or int(block) >= block_count:
+                print("%s: invalid block index" % t.name)
+                return 1
+            if int(block) >= trunk:
+                mtp_blocks.add(int(block))
+                if w_mtp is None:
+                    continue
                 w_mtp.add_tensor_info(t.name, t.data.shape, t.data.dtype, nbytes, raw_dtype=t.tensor_type)
                 mtp_plan.append((src_off, nbytes))
                 mtp_written += 1
-            continue
+                continue
+            trunk_blocks.add(int(block))
         if t.name in splits:
-            rows = int(t.shape[1]) if len(t.shape) > 1 else 1
-            if rows <= 0:
-                print("%s: no output rows" % t.name)
+            rows = int(t.shape[1]) if len(t.shape) == 2 else 0
+            expected = splits[t.name][-1][2]
+            if rows != expected or nbytes <= 0 or nbytes % rows:
+                print("%s: expected a 2-D tensor with %d whole output rows, got %s"
+                      % (t.name, expected, tuple(t.shape)))
                 return 1
             # row_bytes counts BYTES: a quantized tensor's view is already uint8, an F32/BF16 one is not.
             row_bytes = nbytes // rows
@@ -185,9 +242,17 @@ def main() -> int:
             print("%d tensors" % written, flush=True)
 
     del r
-    _stream_write_gguf(w, src, trunk_plan)
+    if len(trunk_blocks) != trunk:
+        print("partial trunk: found %d of %d blocks in the input shard" % (len(trunk_blocks), trunk))
+        return 1
+    outputs = [(w, trunk_plan)]
     if w_mtp is not None:
-        _stream_write_gguf(w_mtp, src, mtp_plan)
+        if len(mtp_blocks) != n_mtp:
+            print("missing in-file MTP tensors: found %d of %d blocks" % (len(mtp_blocks), n_mtp))
+            return 1
+        outputs.append((w_mtp, mtp_plan))
+    _write_outputs(src, outputs)
+    if w_mtp is not None:
         print("wrote MTP %s: %d tensors" % (a.mtp_out, mtp_written))
     print("wrote %s: %d tensors, trunk %d (+%d MTP left out), %d splits"
           % (a.out, written, trunk, n_mtp, sum(len(v) for v in splits.values())))

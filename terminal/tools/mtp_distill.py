@@ -8,6 +8,8 @@ block scales. Score the rounded model and export only a validation improvement.
 from __future__ import annotations
 
 import argparse
+import os
+import tempfile
 from pathlib import Path
 import struct
 import zlib
@@ -15,6 +17,7 @@ import zlib
 import numpy as np
 
 HEADER = struct.Struct("<8s5I")
+EXPORT_CHUNK_BYTES = 8 << 20
 
 
 class Capture:
@@ -53,13 +56,39 @@ class Capture:
         self.identity = (width, rows, vocab, base_crc)
 
     def export(self, path: Path, scales: np.ndarray):
-        if scales.shape != self.scales.shape or not np.isfinite(scales).all() or np.max(np.abs(scales)) > 65504:
+        if scales.shape != self.scales.shape:
             raise ValueError("invalid FP16 scales")
-        q4 = np.array(self.base)
-        q4[:, :, :2] = scales.astype("<f2").view("u1").reshape(q4.shape[:2] + (2,))
-        with path.open("xb") as f:
-            f.write(HEADER.pack(b"SMTPOUT1", *self.identity, zlib.crc32(q4)))
-            q4.tofile(f)
+        if path.exists():
+            raise FileExistsError(path)
+        # A Swift export is ~110 MB. Patch scales in row slices, keeping the
+        # original nibble bytes read-only, and accumulate the on-disk CRC.
+        step = max(1, EXPORT_CHUNK_BYTES // self.base.strides[0])
+        with tempfile.TemporaryDirectory(dir=path.parent, prefix=".mtp-") as tmp:
+            staged = Path(tmp) / "draft.q4"
+            crc = 0
+            with staged.open("xb") as f:
+                f.write(bytes(HEADER.size))
+                for start in range(0, len(scales), step):
+                    batch = scales[start:start + step]
+                    if not np.isfinite(batch).all() or np.max(np.abs(batch)) > 65504:
+                        raise ValueError("invalid FP16 scales")
+                    q4 = np.array(self.base[start:start + step])
+                    half = np.ascontiguousarray(batch, dtype="<f2")
+                    q4[:, :, :2] = half.view("u1").reshape(q4.shape[:2] + (2,))
+                    crc = zlib.crc32(q4, crc)
+                    f.write(memoryview(q4).cast("B"))
+                    del q4
+                f.seek(0)
+                f.write(HEADER.pack(b"SMTPOUT1", *self.identity, crc))
+            os.link(staged, path)  # publish atomically, never overwrite a concurrent export
+
+
+def identical_examples(a, b):
+    if len(a) != len(b):
+        return False
+    step = max(1, EXPORT_CHUNK_BYTES // a.dtype.itemsize)
+    return all(np.array_equal(a[i:i + step].view("u1"), b[i:i + step].view("u1"))
+               for i in range(0, len(a), step))
 
 
 def log_softmax(x):
@@ -67,41 +96,66 @@ def log_softmax(x):
     if not np.isfinite(x).all():
         raise ValueError("nonfinite training inputs/logits")
     x -= x.max(axis=1, keepdims=True)
-    return x - np.log(np.exp(x).sum(axis=1, keepdims=True))
+    x -= np.log(np.exp(x).sum(axis=1, keepdims=True))
+    return x
 
 
-def features(xq, q4):
-    """[examples, rows, blocks]. Q8_1 stores its own FP16 sum, not d*sum(qs)."""
+def _activations(xq):
+    """Q8_1 stores its own FP16 sum, not d*sum(qs). Unpack once per batch."""
     ds = xq[:, :, :4].copy().view("<f2").astype("f")
     if not np.isfinite(ds).all():
         raise ValueError("nonfinite Q8_1 activation")
     x = xq[:, :, 4:].view("i1").astype("f")
+    return x, ds[:, None, :, 0], 8 * ds[:, None, :, 1]
+
+
+def features(xq, q4):
+    return _features(_activations(xq), q4)
+
+
+def _features(activations, q4):
+    x, scale, correction = activations
     packed = q4[:, :, 2:]
-    codes = np.concatenate((packed & 15, packed >> 4), axis=2).astype("f")
+    codes = np.empty(packed.shape[:2] + (32,), dtype="f")
+    np.bitwise_and(packed, 15, out=codes[:, :, :16])
+    np.right_shift(packed, 4, out=codes[:, :, 16:])
     # Each integer dot fits exactly in float32. Equivalent to both VDR=2
     # contributions except for FP32 reduction order (not a bitwise GPU oracle).
     dots = np.einsum("ebk,rbk->erb", x, codes)
-    return dots * ds[:, None, :, 0] - 8 * ds[:, None, :, 1]
+    dots *= scale
+    dots -= correction
+    return dots
 
 
 def objective(base, scales, examples, temperature, tile, gradient=False):
+    activations = _activations(examples["xq"])
     scores = np.empty((len(examples), len(base)), dtype="f")
     for r in range(0, len(base), tile):
         sl = slice(r, r + tile)
-        feats = features(examples["xq"], base[sl])
+        feats = _features(activations, base[sl])
         scores[:, sl] = np.einsum("erb,rb->er", feats, scales[sl])
+        del feats
     student = log_softmax(scores / temperature)
+    del scores
     teacher = log_softmax(examples["teacher"] / temperature)
     p = np.exp(teacher)
-    loss = float(np.sum(p * (teacher - student)) / len(examples))
+    teacher -= student
+    teacher *= p
+    loss = float(np.sum(teacher) / len(examples))
     if not gradient:
         return loss
-    residual = ((np.exp(student) - p) / (temperature * len(examples))).astype("f")
+    del teacher
+    np.exp(student, out=student)
+    student -= p
+    student /= temperature * len(examples)
+    residual = student.astype("f")
+    del student, p
     grad = np.empty_like(scales)
     for r in range(0, len(base), tile):
         sl = slice(r, r + tile)
-        feats = features(examples["xq"], base[sl])
+        feats = _features(activations, base[sl])
         grad[sl] = np.einsum("er,erb->rb", residual[:, sl], feats)
+        del feats
     return loss, grad
 
 
@@ -115,8 +169,9 @@ def train(data, output, epochs=5, batch=16, tile=1024, lr=0.01, temperature=1., 
         split = 4 * len(examples) // 5
         train_set, val = examples[:split], examples[split:]
     else:
-        if validation.identity != data.identity or validation.path.samefile(data.path):
-            raise ValueError("validation must be a separate capture with the identical base")
+        if (validation.identity != data.identity or validation.path.samefile(data.path)
+                or identical_examples(examples, validation.examples)):
+            raise ValueError("validation must be a separate capture with different examples and the identical base")
         train_set, val = examples, validation.examples
 
     def evaluate(scales):

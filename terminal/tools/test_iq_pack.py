@@ -62,6 +62,53 @@ class CompatibilityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "non-finite"):
             iq_pack.bf16_bytes(np.array([np.nan], dtype=np.float32).view(np.uint8), "F32")
 
+    def test_compat_conversion_decodes_once_and_rejects_bf16_overflow(self):
+        source = np.arange(64, dtype=np.float32).reshape(2, 32)
+        raw = quants.quantize(source, Q.Q8_0).view(np.uint8).reshape(-1)
+        with patch.object(quants, "dequantize", wraps=quants.dequantize) as decoder:
+            iq_pack.convert("blk.0.ssm_beta.weight", "Q8_0", raw, True)
+        self.assertEqual(decoder.call_count, 1)
+        too_large = np.array([np.finfo(np.float32).max], dtype=np.float32).view(np.uint8)
+        with self.assertRaisesRegex(ValueError, "BF16"):
+            iq_pack.convert("blk.0.ssm_beta.weight", "F32", too_large, True)
+
+    def test_base_dense_is_not_silently_reused_from_an_older_pack(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base, out = root / "base", root / "out"
+            base.mkdir()
+            out.mkdir()
+            first = root / "model.gguf"
+            write_gguf(first, [("blk.0.ffn_gate_inp.weight", np.ones((4, 32), np.float32), Q.BF16)] +
+                       [("blk.0.ffn_%s_exps.weight" % role, np.ones((4, 2, 32), np.float32), Q.Q8_0)
+                        for role in ("gate", "up", "down")])
+            self.assertEqual(run_pack(first, base)[0], 0)
+            (base / "manifest.json").write_text(json.dumps({"source": {"shard1": str(first)}}))
+            (out / "dense.bin").write_bytes(b"unrelated old pack")
+            self.assertEqual(run_pack(first, out, "--base", str(base))[0], 0)
+            self.assertEqual((out / "dense.bin").read_bytes(), (base / "dense.bin").read_bytes())
+
+    def test_nvfp4_dense_prefix_scales_belong_to_block_not_routing_ordinal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = root / "model.gguf"
+            writer = GGUFWriter(first, "qwen4exp")
+            writer.add_tensor("blk.2.ffn_gate_inp.weight", np.ones((4, 64), np.float32))
+            for i, role in enumerate(("gate", "up", "down"), 1):
+                prefix = f"blk.2.ffn_{role}_exps"
+                writer.add_tensor(prefix + ".weight", np.zeros((4, 4, 36), np.uint8), raw_dtype=Q.NVFP4)
+                writer.add_tensor(prefix + ".scale", np.full(4, i, dtype=np.float32))
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.write_tensors_to_file()
+            writer.close()
+            out = root / "pack"
+            self.assertEqual(run_pack(first, out, "--skip-experts")[0], 1)
+            self.assertFalse((out / "native_experts.txt").exists())
+            self.assertEqual(run_pack(first, out)[0], 0)
+            blobs = np.frombuffer((out / "experts.bin").read_bytes(), dtype=np.uint8).reshape(4, -1)
+            np.testing.assert_array_equal(blobs[:, -16:].view("<f4"), [[1, 2, 3, 0]] * 4)
+
     def test_projection_conversion_and_native_bytes(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             root = Path(tmp)
@@ -507,6 +554,64 @@ class SplitArtifactTests(unittest.TestCase):
             self.assertEqual((pack / "native_experts.txt").read_text(), "previous pack")
             self.assertFalse((pack / "dense.bin").exists())
 
+    def test_small_batches_preserve_split_shards_and_last_short_batch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = split_model(root)[0]
+            model = iq_pack.Model(first)
+            try:
+                want = expected_experts(model)
+                layout = iq_pack.expert_layout(model, first)[0]
+            finally:
+                model.close()
+            limit = 3 * min(row[4] for row in layout)
+            sizes = []
+            real = np.concatenate
+
+            def bounded(parts, axis):
+                batch = real(parts, axis=axis)
+                sizes.append(batch.nbytes)
+                return batch
+            with patch.object(iq_pack, "EXPERT_CHUNK_BYTES", limit, create=True), \
+                    patch.object(iq_pack.np, "concatenate", bounded):
+                rc, log = run_pack(first, root / "pack", "--experts-bin")
+            self.assertEqual(rc, 0, log)
+            self.assertEqual((root / "pack/experts.bin").read_bytes(), want)
+            self.assertLessEqual(max(sizes), limit)
+            self.assertEqual(sum(sizes), len(want))
+
+    def test_sidecar_failure_cannot_mark_pack_complete_or_reuse_untracked_bin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = split_model(root)[0]
+            pack = root / "pack"
+            write = iq_pack._atomic_write_bytes
+
+            def fail_sidecar(path, data):
+                if path.name == "experts.bin.src.json":
+                    raise OSError("disk full")
+                write(path, data)
+            with patch.object(iq_pack, "_atomic_write_bytes", fail_sidecar):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    run_pack(first, pack, "--experts-bin")
+            self.assertFalse((pack / "native_experts.txt").exists())
+            self.assertTrue((pack / "experts.bin").exists())
+            self.assertEqual(run_pack(first, pack)[0], 1)
+            self.assertFalse((pack / "native_experts.txt").exists())
+            self.assertEqual(run_pack(first, pack, "--experts-bin")[0], 0)
+            self.assertTrue((pack / "native_experts.txt").is_file())
+
+    def test_skip_experts_cannot_bypass_stale_bin_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = split_model(root)[0]
+            other = split_model(root, name="other", seed=50)[0]
+            pack = root / "pack"
+            self.assertEqual(run_pack(first, pack, "--experts-bin")[0], 0)
+            marker = (pack / "native_experts.txt").read_bytes()
+            self.assertEqual(run_pack(other, pack, "--skip-experts", "--experts-bin")[0], 1)
+            self.assertEqual((pack / "native_experts.txt").read_bytes(), marker)
+
     def test_interrupted_pack(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             root = Path(tmp)
@@ -525,12 +630,14 @@ class SplitArtifactTests(unittest.TestCase):
                     run_pack(paths[0], pack, "--experts-bin")
             self.assertFalse((pack / "experts.bin").exists())
             self.assertFalse((pack / "experts.bin.src.json").exists())
-            # the index stops part-way too: the old pack's files stay as they were
-            before = {n: (pack / n).read_bytes() for n in ("index.txt", "dense.bin", "native_experts.txt")}
+            # Neither interrupted write can publish the completion marker.
+            self.assertFalse((pack / "native_experts.txt").exists())
+            before = {n: (pack / n).read_bytes() for n in ("index.txt", "dense.bin")}
             with patch.object(iq_pack, "write_index", side_effect=KeyboardInterrupt("stopped")):
                 with self.assertRaises(KeyboardInterrupt):
                     run_pack(paths[0], pack)
             self.assertEqual(before, {n: (pack / n).read_bytes() for n in before})
+            self.assertFalse((pack / "native_experts.txt").exists())
             rc, log = run_pack(paths[0], pack, "--experts-bin")
             self.assertEqual(rc, 0, log)
             self.assertEqual((pack / "experts.bin").read_bytes(), expected_experts(iq_pack.Model(paths[0])))
@@ -552,8 +659,8 @@ class SplitArtifactTests(unittest.TestCase):
                 with self.assertRaises(KeyboardInterrupt):
                     run_pack(paths[0], pack, "--experts-bin")
             want = expected_experts(iq_pack.Model(paths[0]))
-            lines = [ln.split() for ln in (pack / "native_experts.txt").read_text().splitlines() if ln and not ln.startswith("#")]
-            one_layer = int(lines[1][3])                                                  # where layer 1 starts
+            self.assertFalse((pack / "native_experts.txt").exists())
+            one_layer = iq_pack.expert_layout(iq_pack.Model(paths[0]), paths[0])[0][1][3]
             self.assertFalse((pack / "experts.bin").exists())
             self.assertEqual((pack / "experts.bin.tmp").stat().st_size, one_layer)       # layer 0 is on disk
             self.assertEqual(json.loads((pack / "experts.bin.tmp.json").read_text())["layers"], 1)

@@ -146,6 +146,36 @@ FLASH_NEXT = ["fn_unsloth_ud_q4_k_xl", "fn_unsloth_ud_iq4_xs", "fn_unsloth_ud_q2
 QWEN36 = ["q36_ud_q4_k_xl", "q36_q8_0"]
 
 
+class GeometryParity(unittest.TestCase):
+    def test_swift_41_blocks_are_40_trunk_and_one_drafter(self):
+        compiled = Q.Geometry()
+        md = {"qwen4exp." + key: getattr(compiled, field) for key, field, required in Q.QWEN4_KEYS if required}
+        md["qwen4exp.block_count"] = 41
+        md["qwen4exp.nextn_predict_layers"] = 1
+        ratios = [0, 0, 0, 4] * 10
+        for values in (ratios, ratios + [1], [0] * 40 + [4]):
+            md["qwen4exp.attention.compress_ratios"] = values
+            g, problems = Q.geometry_qwen4(md, "qwen4exp", None)
+            self.assertEqual(problems, [])
+            self.assertEqual((g.n_layers, g.n_mtp_layers, g.idx_block), (40, 1, 4))
+        for invalid in (-1, 41, True, 1.5):
+            md["qwen4exp.nextn_predict_layers"] = invalid
+            self.assertTrue(Q.geometry_qwen4(md, "qwen4exp", None)[1])
+
+    def test_qwen35_optional_mtp_and_head_arrays(self):
+        md = load_fixture("q36_ud_q4_k_xl")["files"][0]["metadata"].copy()
+        md.pop("qwen35moe.nextn_predict_layers", None)
+        md["qwen35moe.block_count"] = 40
+        md["qwen35moe.attention.head_count"] = [0, 0, 0, 16] * 10
+        md["qwen35moe.attention.head_count_kv"] = [0, 0, 0, 2] * 10
+        g, problems = Q.geometry_qwen35(md, "qwen35moe", None)
+        self.assertEqual(problems, [])
+        self.assertEqual((g.n_layers, g.n_mtp_layers, g.n_head, g.n_head_kv), (40, 0, 16, 2))
+        for invalid in ([2] * 39, [2] * 39 + [0], [2] * 39 + [3], [2] * 39 + [True], 0, 2.5):
+            md["qwen35moe.attention.head_count_kv"] = invalid
+            self.assertTrue(Q.geometry_qwen35(md, "qwen35moe", None)[1])
+
+
 class RealSets(unittest.TestCase):
     def test_every_flash_next_set_is_case_a_on_qwen4exp(self):
         for name in FLASH_NEXT:
@@ -339,12 +369,15 @@ class SyntheticSets(unittest.TestCase):
         self.assertEqual(v["case"], "C")
         self.assertTrue(any("Q2_K" in b for b in v["blockers"]), v["blockers"])
 
+    def test_swift_pre_tokenizer_is_supported(self):
+        self.assertEqual(ST.pre_tokenizer_kind("qwen4"), "qwen35")
+
     def test_an_unknown_pre_tokenizer_is_case_c(self):
-        r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "pre", lambda fs: fs[0]["metadata"].__setitem__("tokenizer.ggml.pre", "qwen4")),
+        r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "pre", lambda fs: fs[0]["metadata"].__setitem__("tokenizer.ggml.pre", "not-a-tokenizer")),
                     build_tokenizer=True)
         v = r["verdict"]
         self.assertEqual(v["case"], "C")
-        self.assertTrue(any("'qwen4'" in b and "pre" in b for b in v["blockers"]), v["blockers"])
+        self.assertTrue(any("'not-a-tokenizer'" in b and "pre" in b for b in v["blockers"]), v["blockers"])
 
     def test_known_layers_under_a_new_architecture_name_are_case_b(self):
         def rename(files):
@@ -444,7 +477,11 @@ class LiveHuggingFace(unittest.TestCase):
 
 # ================================================================================================ the tables against the sources
 def _read(rel: str) -> str:
-    return (ROOT.parent / "engine" / rel).read_text(encoding="utf-8")
+    engine = ROOT.parent / "engine"
+    backend = rel.split("/")[0]
+    if backend in {"sycl", "metal"} and not (engine / backend).is_dir():
+        raise unittest.SkipTest(f"this fork does not ship the {backend} backend")
+    return (engine / rel).read_text(encoding="utf-8")
 
 
 def _ints(text: str, pat: str) -> set[int]:
@@ -506,11 +543,13 @@ class TablesMatchTheSources(unittest.TestCase):
         self.assertIn("model_family_runs(ModelFamily f) { return f == ModelFamily::Qwen4Exp; }", text)
 
     def test_qwen35_limits_and_required_keys(self):
-        text = _read("src/qwen35/q36_engine.cu")
+        text = _read("src/qwen35/q36_engine_model.cuh")
         self.assertIn("g.head_dim != 256 || g.ssm_state_size != 128 || g.ssm_d_conv != 4 || g.n_expert > 512 || m.top_k > 15", text)
         hpp = _read("include/strata/artifact/gguf_reader.hpp")
         body = _func(hpp, "inline std::string check_architecture_qwen35moe")
-        self.assertEqual(set(re.findall(r'"qwen35moe\.([a-z_.]+)"', body)), set(Q.QWEN35_REQUIRED))
+        keys = set(re.findall(r'"qwen35moe\.([a-z_.]+)"', body))
+        self.assertEqual(keys, set(Q.QWEN35_REQUIRED) | {"nextn_predict_layers"})
+        self.assertNotIn("nextn_predict_layers", Q.QWEN35_REQUIRED)
 
     def test_qwen4_geometry_keys(self):
         hpp = _read("include/strata/artifact/gguf_reader.hpp")
@@ -522,7 +561,8 @@ class TablesMatchTheSources(unittest.TestCase):
                          {k for k, _ in Q.PINNED} - {"expert_shared_feed_forward_length"})
 
     def test_cuda_and_hip_lists(self):
-        iq = _read("src/kernels/cuda/iq_kernels.cu")
+        iq = "\n".join(_read("src/kernels/cuda/" + name) for name in
+                       ("iq_kernels.cu", "iq_kernels_split.cuh", "iq_kernels_dequant.cuh"))
         L = Q.BACKEND_LISTS["cuda"]
         self.assertEqual(_define(iq, "STRATA_GU_FMTS"), L["gu"])
         self.assertEqual(_define(iq, "STRATA_D_FMTS"), L["down"])

@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zlib
 
 import numpy as np
@@ -76,6 +77,44 @@ class TestDistill(unittest.TestCase):
                 loss = lambda v: m.objective(data.base, v, ex, 1.2, 3)
                 fd = (loss(data.scales + delta) - loss(data.scales - delta)) / .001
                 self.assertAlmostEqual(float(grad[i, b]), fd, delta=.0001)
+
+    def test_export_is_chunked_checksummed_and_never_publishes_partial_files(self):
+        data = m.Capture(self.path)
+        out = self.work / "chunked.q4"
+        scales = data.scales * 1.125
+        original_crc = zlib.crc32
+        chunks = []
+
+        def crc(buf, previous=0):
+            chunks.append(memoryview(buf).nbytes)
+            return original_crc(buf, previous)
+        with patch.object(m, "EXPORT_CHUNK_BYTES", 36, create=True), patch.object(m.zlib, "crc32", crc):
+            data.export(out, scales)
+        self.assertEqual(chunks, [36, 36, 36])
+        subprocess.run([self.fixture, "load", out], check=True)
+        self.assertEqual(data.scales[0, 0], 0.125)
+        failed = self.work / "interrupted.q4"
+        with patch.object(m, "EXPORT_CHUNK_BYTES", 36, create=True), \
+                patch.object(m.zlib, "crc32", side_effect=[0, OSError("interrupted")]):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                data.export(failed, scales)
+        self.assertFalse(failed.exists())
+
+    def test_reject_byte_identical_validation_copy(self):
+        val = self.work / "copy.cap"
+        val.write_bytes(self.path.read_bytes())
+        out = self.work / "leaky.q4"
+        with self.assertRaisesRegex(ValueError, "validation"):
+            m.train(m.Capture(self.path), out, validation=m.Capture(val))
+        self.assertFalse(out.exists())
+
+    def test_objective_gradient_independent_of_tile_boundaries(self):
+        data = m.Capture(self.path)
+        losses = [m.objective(data.base, data.scales, data.examples, 0.8, tile, True)
+                  for tile in (1, 2, 3, 8)]
+        for value, gradient in losses[1:]:
+            self.assertEqual(value, losses[0][0])
+            np.testing.assert_array_equal(gradient, losses[0][1])
 
     def test_reject_bad_inputs(self):
         raw = self.path.read_bytes()

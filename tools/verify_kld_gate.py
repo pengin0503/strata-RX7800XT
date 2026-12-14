@@ -73,7 +73,7 @@ class LogitDump:
     fmt: str  # "headered" or "raw"
     rows: int
     vocab_size: int
-    values: array.array  # float32 ('f')
+    values: memoryview  # native float32 view ('f')
     raw_bytes: bytes
 
 
@@ -167,10 +167,15 @@ def load_logit_dump(
         detected_fmt = "raw"
         payload = memoryview(raw)
 
-    vals = array.array("f")
-    vals.frombytes(payload)
-    if sys.byteorder != "little":
-        vals.byteswap()
+    if sys.byteorder == "little":
+        # Keep one immutable backing buffer per cached baseline, not both
+        # raw bytes and an equally large array of decoded floats.
+        vals = payload.cast("f")
+    else:
+        native = array.array("f")
+        native.frombytes(payload)
+        native.byteswap()
+        vals = memoryview(native).toreadonly()
 
     return LogitDump(
         path=str(path),
@@ -187,8 +192,8 @@ def load_logit_dump(
 # ---------------------------------------------------------------------------
 
 
-def _log_sum_exp(row: Sequence[float]) -> Tuple[float, int]:
-    """Compute (log_sum_exp, argmax_index) in a numerically stable way.
+def _log_normalizer(row: Sequence[float]) -> Tuple[float, float, int]:
+    """Return (maximum, log of shifted exp sum, argmax_index) without adding unlike scales.
 
     Validates finiteness of every logit and shifts by max(row) before exp().
     """
@@ -208,7 +213,7 @@ def _log_sum_exp(row: Sequence[float]) -> Tuple[float, int]:
             max_idx = idx
 
     exp_sum = math.fsum(_exp(v - max_val) for v in row)
-    return max_val + math.log(exp_sum), max_idx
+    return max_val, math.log(exp_sum), max_idx
 
 
 def _topk_indices(row: Sequence[float], k: int) -> List[int]:
@@ -220,11 +225,11 @@ def _topk_indices(row: Sequence[float], k: int) -> List[int]:
     return [-neg_i for _, neg_i in heapq.nlargest(k, ((v, -i) for i, v in enumerate(row)))]
 
 
-def compute_row_metrics(
+def _row_divergence(
     base_row: Sequence[float],
     cand_row: Sequence[float],
-) -> Tuple[float, bool, float, float]:
-    """Compute (kl, top1_match, top5_overlap, max_abs_diff) for one vocab row.
+) -> Tuple[float, bool, float]:
+    """Compute (kl, top1_match, max_abs_diff) for one vocab row.
 
     KL(P_base || P_cand) = sum_i P_base(i) * (log P_base(i) - log P_cand(i))
     computed directly in log-probability space to avoid log(0) or exp overflow.
@@ -235,28 +240,41 @@ def compute_row_metrics(
     if n == 0:
         raise ValueError("Logit vector is empty")
 
-    lse_base, top1_base = _log_sum_exp(base_row)
-    lse_cand, top1_cand = _log_sum_exp(cand_row)
-
-    _exp = math.exp
-    kl_terms: List[float] = []
-    append_term = kl_terms.append
+    max_base, log_z_base, top1_base = _log_normalizer(base_row)
+    max_cand, log_z_cand, top1_cand = _log_normalizer(cand_row)
     max_abs_diff = 0.0
 
-    for a, b in zip(base_row, cand_row):
-        diff = abs(a - b)
-        if diff > max_abs_diff:
-            max_abs_diff = diff
+    def terms():
+        nonlocal max_abs_diff
+        for a, b in zip(base_row, cand_row):
+            diff = abs(a - b)
+            if diff > max_abs_diff:
+                max_abs_diff = diff
+            # Subtract the row maximum first: max + log_z can round to max.
+            log_pa = (a - max_base) - log_z_base
+            pa = math.exp(log_pa)
+            if pa > 0.0:
+                yield pa * (log_pa - ((b - max_cand) - log_z_cand))
 
-        log_pa = a - lse_base
-        pa = _exp(log_pa)
-        if pa > 0.0:
-            append_term(pa * (log_pa - (b - lse_cand)))
+    kl = math.fsum(terms())  # do not retain one Python float per vocab item
+    if not math.isfinite(kl):
+        raise ValueError("Non-finite KL divergence")
+    kl = max(0.0, kl)
+    return kl, top1_base == top1_cand, max_abs_diff
 
-    kl = max(0.0, math.fsum(kl_terms))
-    top1_match = top1_base == top1_cand
 
-    k = min(5, n)
+def compute_row_kl(base_row: Sequence[float], cand_row: Sequence[float]) -> float:
+    """KL-only gate: no need for two full-vocabulary top-k searches."""
+    return _row_divergence(base_row, cand_row)[0]
+
+
+def compute_row_metrics(
+    base_row: Sequence[float],
+    cand_row: Sequence[float],
+) -> Tuple[float, bool, float, float]:
+    """Compute (kl, top1_match, top5_overlap, max_abs_diff) for one vocab row."""
+    kl, top1_match, max_abs_diff = _row_divergence(base_row, cand_row)
+    k = min(5, len(base_row))
     top5_base = set(_topk_indices(base_row, k))
     top5_cand = set(_topk_indices(cand_row, k))
     top5_overlap = len(top5_base & top5_cand) / float(k)
@@ -307,7 +325,7 @@ def grade_kld(
             f"Thresholds must be finite with 0 <= gold_max <= silver_max: "
             f"gold_max={gold_max}, silver_max={silver_max}"
         )
-    if isinstance(kl, bool) or not math.isfinite(kl):
+    if isinstance(kl, bool) or not math.isfinite(kl) or kl < 0.0:
         return GRADE_REJECT
     if kl <= gold_max:
         return GRADE_GOLD
@@ -658,6 +676,8 @@ def run_self_test() -> int:
 
         d_base = load_logit_dump(p_base_raw)
         d_exact = load_logit_dump(p_exact_raw)
+        _record("one_copy_per_dump",
+                sys.byteorder != "little" or getattr(d_base.values, "obj", None) is d_base.raw_bytes)
         res_exact = compare_dumps("exact", "case1", d_base, d_exact)
         _record(
             "exact_raw_f32_gold",
@@ -747,6 +767,12 @@ def run_self_test() -> int:
             f"kl_pos={kl_pos:.3e}, kl_neg={kl_neg:.3e}",
         )
 
+        # Tied logits at fp32-scale magnitudes must keep their log(2) normalization.
+        huge_kl = compute_row_metrics([1e30, 1e30], [0.0, 0.0])[0]
+        _record("large_common_shift", huge_kl == 0.0, f"kl={huge_kl}")
+        _record("kl_only_matches_full_report",
+                compute_row_kl(row0, base_logits[:8]) == compute_row_metrics(row0, base_logits[:8])[0])
+
         # 4. Exact threshold boundary checks (including NaN / +Inf / -Inf -> REJECT)
         _record(
             "threshold_boundaries",
@@ -755,6 +781,7 @@ def run_self_test() -> int:
             and grade_kld(0.0010001) == GRADE_SILVER
             and grade_kld(0.005) == GRADE_SILVER
             and grade_kld(0.0050001) == GRADE_REJECT
+            and grade_kld(-0.01) == GRADE_REJECT
             and grade_kld(float("nan")) == GRADE_REJECT
             and grade_kld(float("inf")) == GRADE_REJECT
             and grade_kld(float("-inf")) == GRADE_REJECT,

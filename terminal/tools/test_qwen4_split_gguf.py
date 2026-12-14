@@ -15,6 +15,7 @@ import io
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import numpy as np
@@ -40,7 +41,7 @@ META = {
 }
 
 
-def write_fixture(path: Path) -> dict[str, np.ndarray]:
+def write_fixture(path: Path, *, second_head=False, omit_block=False) -> dict[str, np.ndarray]:
     w = gguf.GGUFWriter(str(path), arch="qwen4exp")
     for key, val in META.items():
         w.add_key_value(key, val, gguf.GGUFValueType.UINT32)
@@ -61,6 +62,10 @@ def write_fixture(path: Path) -> dict[str, np.ndarray]:
         "blk.2.mtp.weight": np.arange(N * 2, dtype=np.float32).reshape(2, N),
         "per_layer_token_embd.weight": np.arange(4 * 2, dtype=np.float32).reshape(2, 4),
     }
+    if second_head:
+        vals["blk.1.mtp.weight"] = np.zeros((2, N), dtype=np.float32)
+    elif not omit_block:
+        vals["blk.1.plain.weight"] = np.zeros((2, N), dtype=np.float32)
     for name, arr in vals.items():
         w.add_tensor(name, arr)
     w.write_header_to_file()
@@ -71,6 +76,84 @@ def write_fixture(path: Path) -> dict[str, np.ndarray]:
 
 
 class TrunkView(unittest.TestCase):
+    def run_split(self, src, out, *args):
+        argv = ["split", "--gguf", str(src), "--out", str(out), *map(str, args)]
+        with patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()):
+            return SPLIT.main()
+
+    def test_rejects_inconsistent_row_plan_before_writing(self):
+        with tempfile.TemporaryDirectory() as td:
+            src, out = Path(td) / "src", Path(td) / "trunk"
+            with patch.dict(META, {"qwen4exp.ssm.inner_size": INNER + STATE}):
+                write_fixture(src)
+            out.write_bytes(b"original")
+            self.assertEqual(self.run_split(src, out), 1)
+            self.assertEqual(out.read_bytes(), b"original")
+
+    def test_rejects_outputs_aliasing_each_other_or_source(self):
+        with tempfile.TemporaryDirectory() as td:
+            src, alias, out = (Path(td) / n for n in ("src", "alias", "out"))
+            write_fixture(src)
+            alias.hardlink_to(src)
+            with patch.object(SPLIT, "_stream_write_gguf") as write:
+                for trunk, mtp in ((out, out), (alias, out), (out, src)):
+                    with self.subTest(trunk=trunk, mtp=mtp):
+                        self.assertEqual(self.run_split(src, trunk, "--mtp-out", mtp), 1)
+                write.assert_not_called()
+
+    def test_split_cannot_overwrite_another_source_shard(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "model-00001-of-00002.gguf"
+            sibling = Path(td) / "model-00002-of-00002.gguf"
+            write_fixture(src)
+            sibling.write_bytes(b"PLE data")
+            self.assertEqual(self.run_split(src, sibling), 1)
+            self.assertEqual(sibling.read_bytes(), b"PLE data")
+
+    def test_partial_trunk_cannot_be_published_as_standalone(self):
+        with tempfile.TemporaryDirectory() as td:
+            src, out = Path(td) / "src", Path(td) / "trunk"
+            write_fixture(src, omit_block=True)
+            self.assertEqual(self.run_split(src, out), 1)
+            self.assertFalse(out.exists())
+
+    def test_missing_mtp_never_produces_placeholder(self):
+        with tempfile.TemporaryDirectory() as td:
+            src, out, mtp = (Path(td) / n for n in ("src", "trunk", "mtp"))
+            with patch.dict(META, {"qwen4exp.nextn_predict_layers": 0}):
+                write_fixture(src)
+            self.assertEqual(self.run_split(src, out, "--mtp-out", mtp), 1)
+            self.assertFalse(mtp.exists())
+            self.assertFalse(out.exists())
+
+    def test_all_tail_blocks_are_excluded_from_trunk(self):
+        with tempfile.TemporaryDirectory() as td:
+            src, out, mtp = (Path(td) / n for n in ("src", "trunk", "mtp"))
+            with patch.dict(META, {"qwen4exp.nextn_predict_layers": 2}):
+                write_fixture(src, second_head=True)
+            self.assertEqual(self.run_split(src, out, "--mtp-out", mtp), 0)
+            self.assertFalse(any(t.name.startswith(("blk.1.", "blk.2.")) for t in gguf.GGUFReader(out).tensors))
+            self.assertEqual({t.name for t in gguf.GGUFReader(mtp).tensors},
+                             {"blk.1.mtp.weight", "blk.2.mtp.weight"})
+
+    def test_failure_while_writing_mtp_keeps_both_previous_outputs(self):
+        with tempfile.TemporaryDirectory() as td:
+            src, out, mtp = (Path(td) / n for n in ("src", "trunk", "mtp"))
+            write_fixture(src)
+            out.write_bytes(b"old trunk")
+            mtp.write_bytes(b"old mtp")
+            original_write = SPLIT._stream_write_gguf
+
+            def fail_last(w, src, plan):
+                if len(plan) == 1:
+                    raise OSError("disk full")
+                return original_write(w, src, plan)
+            with patch.object(SPLIT, "_stream_write_gguf", fail_last):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    self.run_split(src, out, "--mtp-out", mtp)
+            self.assertEqual(out.read_bytes(), b"old trunk")
+            self.assertEqual(mtp.read_bytes(), b"old mtp")
+
     def test_trunk_metadata_and_splits(self):
         with tempfile.TemporaryDirectory() as td:
             src, out = Path(td) / "model-00001-of-00002.gguf", Path(td) / "trunk.gguf"

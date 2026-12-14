@@ -210,7 +210,7 @@ def run(a):
         report.update(info=info, requests=requests, changed_prior_ranks=changes,
                       candidate_sha256=bench.sha(scratch), swap_before=before, swap_after=after,
                       swap_used_kib_before=swap_used_before, swap_used_kib_after=swap_used_after,
-                      zero_ssd_pass=(before == after and swap_used_after == 0))
+                      zero_ssd_pass=(before == after and swap_used_before == swap_used_after == 0))
         with (a.out / "capture.json").open("x") as stream:
             json.dump(report, stream, indent=2)
         os.link(scratch, dest)  # atomic publication, refuses any pre-existing target

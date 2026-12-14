@@ -25,7 +25,7 @@ if __package__:
         STRIPPED_ENV_KEYS,
         detect as detect_vram,
     )
-    from .verify_kld_gate import compute_row_metrics
+    from .verify_kld_gate import compute_row_kl
 else:
     from swift_vram_profile import (
         DISPLAY_CAP_MIB,
@@ -33,7 +33,7 @@ else:
         STRIPPED_ENV_KEYS,
         detect as detect_vram,
     )
-    from verify_kld_gate import compute_row_metrics
+    from verify_kld_gate import compute_row_kl
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "terminal" / "tools"))
 from gguf_reader import GGUFFile  # noqa: E402
 
@@ -113,7 +113,8 @@ _PROMPT_SPLIT_RE = re.compile(r"[\s,]+")
 _CARD_RE = re.compile(r"card\d+")
 _GPU_PROFILE_RE = re.compile(r"^GPU profile (\d+) -> (\d+) -> \1", re.M)
 _MALL_CTA_RE = re.compile(r"Swift MALL 128B CTAs: touched=(\d+) all_hits=(\d+) ready=(\d+) invalid=(\d+)")
-_KV_STREAM_RE = re.compile(r"KV streaming: [\d]+ of [\d]+ cells per QSA layer in VRAM")
+_KV_STREAM_RE = re.compile(r"KV streaming: (\d+) of (\d+) cells per QSA layer in VRAM")
+_KV_COLD_RE = re.compile(r"KV cold Q4_64: (\d+) bytes saved in this host layer, (\d+) bytes pinned")
 
 
 def clean_env():
@@ -259,6 +260,29 @@ def read_prompt(path, vocab, max_new, max_context=32768):
     return prompt
 
 
+def _cold_bytes_per_layer(prompt_tokens):
+    # kv_cold_q4.hpp: exclude the verification token, 16 sink cells and
+    # 8192 recent cells. Round inward to whole four-cell pages. Both
+    # 2 x 256 K and V pools save half their INT8 code bytes.
+    pages = max(0, (prompt_tokens - 1 - 8192) // 4 - 16 // 4)
+    return pages * 2048
+
+
+def kv_evidence(text, arm, side, resident, context, prompt_tokens):
+    actual = _KV_STREAM_RE.findall(text)
+    rounded = (resident + 3) // 4 * 4
+    require(actual == [(str(rounded), str(context))], "missing or different streamed Swift KV window")
+    cold = _KV_COLD_RE.findall(text)
+    saved = 0
+    if arm == "kv-cold-q4" and side == "B":
+        saved = _cold_bytes_per_layer(prompt_tokens)
+        require(cold and saved > 0 and all(int(n) == saved and int(pinned) > 0 for n, pinned in cold),
+                "missing or inconsistent Swift cold Q4_64 host evidence")
+    else:
+        require(not cold, "unexpected cold Q4_64 host storage")
+    return {"resident": rounded, "context": context, "cold_bytes_per_layer": saved}
+
+
 def validate(a):
     require((a.arm == "lt-warm") == bool(a.lt_tuning), "--lt-tuning is required only for --arm lt-warm")
     require((a.arm == "compute-profile") == bool(a.compute_card),
@@ -282,7 +306,10 @@ def validate(a):
     prompt = read_prompt(a.tokens, vocab, a.max_new, a.max_context)
     require(a.arm not in STREAMED_KV_ARMS or (a.kv_resident >= 8192 and len(prompt) > a.kv_resident + 16),
             "streamed KV arm needs --kv-resident >=8192 and a longer prompt")
+    require(a.arm != "kv-cold-q4" or _cold_bytes_per_layer(len(prompt)) > 0,
+            "cold KV needs a whole page between the sink and recent window")
     require(a.arm != "ple-copy" or len(prompt) - 1 > 16384, "PLE overlap needs multiple prefill chunks")
+    require(a.decode_bin_tokens == 0 or a.decode_bin_tokens >= 8, "--decode-bin-tokens must be 0 or >= 8")
     require(a.repeats >= 3, "at least three timed pairs required")
     return files, prompt, vocab, draft
 
@@ -330,7 +357,9 @@ def swap(vmstat=Path("/proc/vmstat")):
         parts = line.split()
         if len(parts) >= 2:
             fields[parts[0]] = parts[1]
-    return int(fields["pswpin"]), int(fields["pswpout"])
+    counters = int(fields["pswpin"]), int(fields["pswpout"])
+    require(min(counters) >= 0, "negative swap counters in /proc/vmstat")
+    return counters
 
 
 def swap_used_kib(meminfo=Path("/proc/meminfo")):
@@ -342,7 +371,8 @@ def swap_used_kib(meminfo=Path("/proc/meminfo")):
                 values[parts[0].rstrip(":")] = int(parts[1])
     require("SwapTotal" in values and "SwapFree" in values, "missing SwapTotal/SwapFree in /proc/meminfo")
     require(values["SwapTotal"] >= 0 and values["SwapFree"] >= 0, "negative SwapTotal/SwapFree in /proc/meminfo")
-    return max(0, values["SwapTotal"] - values["SwapFree"])
+    require(values["SwapFree"] <= values["SwapTotal"], "SwapFree exceeds SwapTotal in /proc/meminfo")
+    return values["SwapTotal"] - values["SwapFree"]
 
 
 def check_kld_gate(kl_values, limit=LIMIT):
@@ -380,44 +410,109 @@ def needle_gate_report(passed, total):
     }
 
 
-def parse(text, prompt, count):
-    def match(pattern):
-        result = re.search("^" + pattern, text, re.M)
-        require(result, "missing or invalid engine counter: " + pattern)
-        return result.group(1)
+def counter(text, pattern):
+    matches = re.findall("^" + pattern, text, re.M)
+    require(len(matches) == 1, "missing, duplicate or invalid engine counter: " + pattern)
+    return matches[0]
 
-    require(list(map(int, match(r"prompt +: (.+)").split())) == prompt, "prompt changed")
-    ids = list(map(int, match(r"output +: (.+)").split()))
+
+def parse(text, prompt, count):
+    require(list(map(int, counter(text, r"prompt +: (.+)").split())) == prompt, "prompt changed")
+    ids = list(map(int, counter(text, r"output +: (.+)").split()))
     require(len(ids) == count, "short output")
-    require(int(match(r"resident RAM +.*?, (\d+) blob reads from the file")) == 0 and
-            int(match(r"expert tiers +decode: RAM \d+ blobs, files (\d+) blobs")) == 0,
-            "expert spill (file reads)")
+    resident = counter(text, r"resident RAM +.*?, (\d+) blob reads from the file")
+    reads, mb = counter(text, r"expert tiers +decode: RAM \d+ blobs, files (\d+) blobs, ([\d.]+) MB read from the files")
+    require(int(resident) == int(reads) == 0 and float(mb) == 0, "expert spill (file reads)")
     metrics = {}
     for name, n in (("decode", count), ("prefill", len(prompt) - 1)):
-        rate = float(match(rf"{name} +{n} tokens in [\d.]+ ms +-> +([\d.]+) tok/s"))
-        require(math.isfinite(rate) and rate > 0, f"invalid {name} rate")
-        metrics[name] = rate
+        pattern = rf"{name} +(\d+) tokens in ([\d.]+) ms +-> +([\d.]+) tok/s"
+        if name == "prefill":
+            pattern += r" +\(time to first token ([\d.]+) ms\)"
+        tokens, ms, rate, *ttft = counter(text, pattern + "$")
+        require(int(tokens) == n, f"wrong {name} token count")
+        require(math.isfinite(float(rate)) and float(rate) > 0, f"invalid {name} rate")
+        require(math.isfinite(float(ms)), f"invalid {name} duration")
+        metrics[name] = float(rate)
+        metrics[name + "_ms"] = float(ms)
+        if ttft:
+            require(math.isfinite(float(ttft[0])), "invalid time to first token")
+            metrics["ttft_ms"] = float(ttft[0])
     return ids, metrics
 
 
+def decode_bins(path, text, count, step, decode_ms):
+    """Single-run native STRATA_SPEC_TRACE, not --serve. Keep each round's full cost
+    and emitted burst together, reporting actual 1-based boundaries instead of
+    interpolating across them. Token 1 belongs to TTFT and has no trace record.
+    """
+    totals = counter(text, r"speculation +(\d+) rounds of 3, drafts accepted (\d+) of (\d+) ")
+    emitted, rounds, accepted, drafts = 1, 1, 0, 0
+    bins = []
+    start, boundary, in_bin, ms, elapsed = 2, min(step, count), 0, 0.0, 0.0
+    with path.open() as stream:
+        for line in stream:
+            t, a, sfx, duration, p1, p2 = line.split()
+            t, a, duration = int(t), int(a), float(duration)
+            require(emitted < count and 0 <= a < t <= 5 and sfx in ("0", "1"), "invalid trace window")
+            require(math.isfinite(duration) and duration > 0 and
+                    all(math.isfinite(float(p)) for p in (p1, p2)), "invalid trace timing/probability")
+            rounds += 1
+            accepted += a
+            drafts += t - 1
+            emitted = min(count, emitted + a + 1)  # final window can exceed --max-new
+            in_bin += 1
+            ms += duration
+            elapsed += duration
+            if emitted >= boundary:
+                n = emitted - start + 1
+                bins.append(dict(first_token=start, last_token=emitted, tokens=n,
+                                 rounds=in_bin, round_ms=ms, tok_s=n * 1000 / ms))
+                start, boundary, in_bin, ms = emitted + 1, min(boundary + step, count), 0, 0.0
+    require(emitted == count and (rounds, accepted, drafts) == tuple(map(int, totals)),
+            "incomplete or inconsistent speculative trace")
+    # stdout rounds total time to 0.1 ms, the trace to 0.001 ms per round.
+    require(elapsed <= decode_ms + 0.05 + rounds * 0.0005, "trace exceeds reported decode time")
+    return bins
+
+
 def committed(path, pos, count, vocab):
-    # verify.cpp LOGS: position advances by the accepted prefix + 1. Discard
-    # rejected speculative rows, never compare them as if they were committed.
-    end = pos + count
-    records = []  # spec 3 + up to two suffix lookup rows
+    # verify.cpp LOGS: the next header gives the accepted prefix + 1. Look
+    # ahead by seeking over speculative rows instead of keeping all windows
+    # in RAM. Even the discarded suffix must be complete on disk.
+    end, record = pos + count, 0
     with path.open("rb") as stream:
-        while header := stream.read(24):
+        size = os.fstat(stream.fileno()).st_size
+        header = stream.read(24)
+        require(header, "missing first verify record")
+        while header:
             magic, t, v, seq, p = struct.unpack("<4iq", header)
-            require(magic == 0x53474F4C and 1 <= t <= 5 and v == vocab and seq == len(records)
-                    and pos <= p < end, "invalid LOGS header")
-            data = array.array("f")
-            data.fromfile(stream, t * v)
-            records.append((p, t, data))
-    require(records and records[0][0] == pos, "missing first verify record")
-    for (p, t, data), (next_pos, _, _) in zip(records, records[1:] + [(end, 0, None)]):
-        require(0 < next_pos - p <= t, "gap or overlap in verify dump")
-        for i in range(next_pos - p):
-            yield data[i * vocab:(i + 1) * vocab]
+            require(magic == 0x53474F4C and 1 <= t <= 5 and v == vocab and seq == record
+                    and pos <= p < end and (record or p == pos), "invalid LOGS header")
+            offset = stream.tell()
+            next_offset = offset + t * vocab * 4
+            require(next_offset <= size, "incomplete verify window")
+            stream.seek(next_offset)
+            header = stream.read(24)
+            next_pos = struct.unpack("<4iq", header)[-1] if header else end
+            require(0 < next_pos - p <= t and next_pos <= end, "gap or overlap in verify dump")
+            stream.seek(offset)
+            for _ in range(next_pos - p):
+                row = array.array("f")
+                row.fromfile(stream, vocab)
+                if sys.byteorder != "little":
+                    row.byteswap()
+                yield row
+            stream.seek(next_offset + len(header))
+            record += 1
+
+
+def quality_kl(x, y, exact):
+    # Compare bytes, not floats: an exact path must even preserve signed zeros.
+    if memoryview(x).cast("B") == memoryview(y).cast("B"):
+        require(all(map(math.isfinite, x)), "non-finite committed logits")
+        return 0.0
+    require(not exact, "warming changed committed logits")
+    return compute_row_kl(x, y)
 
 
 def run(a):
@@ -429,6 +524,7 @@ def run(a):
     report = {
         "arm": a.arm, "repeats": a.repeats, "vram": vram,
         "profile": "Linux-ROCm10.2-headless" if headless else "Linux-ROCm10.2-display",
+        "decode_bin_tokens": a.decode_bin_tokens,
         "draft_tokens": draft, "prompt_tokens": len(prompt), "target_vocab": vocab,
         "inputs": {str(f): {"bytes": n, "mtime_ns": m, "sha256": sha(f) if f == a.binary or n < 128 << 20 else None}
                    for f, (n, m) in stamps.items()},
@@ -457,15 +553,25 @@ def run(a):
     dest = a.out / "report.json"
 
     def save():
-        dest.write_text(json.dumps(report, indent=2) + "\n")
+        tmp = dest.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+        tmp.replace(dest)
+
+    def check_inputs():
+        for f, stamp in stamps.items():
+            info = f.stat()
+            require((info.st_size, info.st_mtime_ns) == stamp, f"input changed: {f}")
 
     def launch(label, side, count, dump=None):
-        for f, stamp in stamps.items():
-            require((f.stat().st_size, f.stat().st_mtime_ns) == stamp, f"input changed: {f}")
+        check_inputs()
         env = {**clean_env(), **report["env"][side]}
         require("STRATA_DRIVE_TEMP" not in env, "0-SSD violation: STRATA_DRIVE_TEMP must remain unset")
+        trace = None
         if dump:
             env["STRATA_LOGITS_DUMP"] = str(dump)
+        elif a.decode_bin_tokens:
+            trace = a.out / (label + ".trace")
+            env["STRATA_SPEC_TRACE"] = str(trace)
         log = a.out / (label + ".log")
         err = a.out / (label + ".stderr")
         if headless:
@@ -509,11 +615,14 @@ def run(a):
             require(counters and any(int(t) > 0 for t, _, _, _ in counters)
                     and all(int(i) == 0 for _, _, _, i in counters),
                     "no successful cold-wait MALL prefetch evidence")
-        if a.arm in STREAMED_KV_ARMS:
-            require(_KV_STREAM_RE.search(diagnostic),
-                    "not a streamed Swift KV run")
         require("upload stream could not be created" not in diagnostic, "PLE stream unavailable")
-        ids, metrics = parse(log.read_text(), prompt, count)
+        check_inputs()
+        output = log.read_text()
+        ids, metrics = parse(output, prompt, count)
+        if a.arm in STREAMED_KV_ARMS:
+            metrics["kv"] = kv_evidence(diagnostic, a.arm, side, a.kv_resident, a.max_context, len(prompt))
+        if trace:
+            metrics["decode_bins"] = decode_bins(trace, output, count, a.decode_bin_tokens, metrics["decode_ms"])
         if a.arm == "lt-warm":
             # Pre-resolving descriptors shifts some work into init. Report
             # process wall time as well as the engine's timed token rates.
@@ -530,7 +639,7 @@ def run(a):
             swap_after=after,
             swap_used_kib_before=swap_used_before,
             swap_used_kib_after=swap_used_after,
-            zero_ssd_pass=(before == after and swap_used_after == 0),
+            zero_ssd_pass=(before == after and swap_used_before == swap_used_after == 0),
         )
 
     save()
@@ -546,11 +655,10 @@ def run(a):
         if side == "A":
             reference = ids
         require(ids == reference, "quality pair output mismatch")
-        rows.append(list(committed(dump, len(prompt) - 1, n, vocab)))
-    require(len(rows[0]) == len(rows[1]) == n, "incomplete verify prefix")
-    if a.arm == "lt-warm":
-        require(all(x.tobytes() == y.tobytes() for x, y in zip(*rows)), "warming changed committed logits")
-    report["quality_kl"] = [compute_row_metrics(x, y)[0] for x, y in zip(*rows)]
+        rows.append(committed(dump, len(prompt) - 1, n, vocab))
+    report["quality_runs"] = quality_runs
+    report["quality_kl"] = [quality_kl(x, y, a.arm == "lt-warm") for x, y in zip(*rows, strict=True)]
+    require(len(report["quality_kl"]) == n, "incomplete verify prefix")
     save()
     max_kl = check_kld_gate(report["quality_kl"], LIMIT)
     report["gates"]["kld"] = {"max": max_kl, "limit": LIMIT, "pass": True}
@@ -566,16 +674,25 @@ def run(a):
     all_runs = quality_runs + report["runs"]
     report["gates"]["zero_ssd"] = {
         "pass": all(r["zero_ssd_pass"] for r in all_runs),
-        "max_swap_used_kib": max(r["swap_used_kib_after"] for r in all_runs),
+        "max_swap_used_kib": max(max(r["swap_used_kib_before"], r["swap_used_kib_after"]) for r in all_runs),
     }
     report["summary"] = {}
     for side in "AB":
         report["summary"][side] = {}
-        metrics = ("prefill", "decode", "process_seconds") if a.arm == "lt-warm" else ("prefill", "decode")
+        metrics = ("prefill", "decode", "ttft_ms", "prefill_ms", "decode_ms")
+        if a.arm == "lt-warm":
+            metrics += ("process_seconds",)
         for metric in metrics:
             values = [r[metric] for r in report["runs"] if r["side"] == side]
             report["summary"][side][metric] = {
                 "median": statistics.median(values), "min": min(values), "max": max(values)}
+        if a.decode_bin_tokens:
+            # Individual ranges vary by a few tokens at speculative boundaries;
+            # keep exact spans in each run and summarize only the endpoint rates.
+            for key, index in (("first_bin_tok_s", 0), ("last_bin_tok_s", -1)):
+                values = [r["decode_bins"][index]["tok_s"] for r in report["runs"] if r["side"] == side]
+                report["summary"][side][key] = {
+                    "median": statistics.median(values), "min": min(values), "max": max(values)}
     report["status"] = "measured; not a promotion gate"
     save()
     print(json.dumps(report["summary"], indent=2))
@@ -586,6 +703,9 @@ def main(argv=None):
     for arg in ("binary", "pack", "native", "ple", "profile", "mtp", "vocab", "tokens", "out"):
         parser.add_argument("--" + arg, type=Path, required=True)
     parser.add_argument("--candidate-profile", type=Path)
+    parser.add_argument("--decode-bin-tokens", type=int, default=0,
+                        help="optional STRATA_SPEC_TRACE bins (e.g. 1024): timed runs only, excluding "
+                             "token 1, whole rounds with actual boundaries; compare untraced speed separately")
     parser.add_argument("--max-new", type=int, default=256)
     parser.add_argument("--max-context", type=int, default=32768)
     parser.add_argument("--kv-resident", type=int, default=0, help="explicit K/V streaming window, in cells")

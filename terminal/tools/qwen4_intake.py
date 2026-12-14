@@ -146,9 +146,9 @@ QWEN35_REQUIRED = [
     "block_count", "embedding_length", "attention.head_count", "attention.head_count_kv", "attention.key_length",
     "attention.value_length", "expert_count", "expert_used_count", "expert_feed_forward_length",
     "expert_shared_feed_forward_length", "ssm.conv_kernel", "ssm.state_size", "ssm.group_count", "ssm.time_step_rank",
-    "ssm.inner_size", "full_attention_interval", "nextn_predict_layers",
+    "ssm.inner_size", "full_attention_interval",
 ]
-# src/qwen35/q36_engine.cu load(): "a geometry this driver's kernels do not take"
+# src/qwen35/q36_engine_model.cuh load(): "a geometry this driver's kernels do not take"
 QWEN35_LIMITS = [("attention.key_length", "head_dim", "==", 256), ("ssm.state_size", "ssm_state_size", "==", 128),
                  ("ssm.conv_kernel", "ssm_d_conv", "==", 4), ("expert_count", "n_expert", "<=", 512),
                  ("expert_used_count", "n_expert_used", "<=", 15)]
@@ -182,6 +182,13 @@ def geometry_qwen4(md: dict, arch: str, ntokens: int | None) -> tuple[Geometry, 
     shexp = _int_key(md, p + "expert_shared_feed_forward_length", False, g.n_ff, problems)
     if problems:
         return g, problems
+    # read_geometry() counts the in-file MTP tail separately. Only the
+    # trunk is pinned to the engine's compiled layer count and QSA pattern.
+    mtp = md.get(p + "nextn_predict_layers", 0)
+    if type(mtp) is not int or not 0 <= mtp < g.n_layers:
+        return g, [p + "nextn_predict_layers must leave a non-empty trunk"]
+    g.n_mtp_layers = mtp
+    g.n_layers -= mtp
     if vlen != g.head_dim:
         problems.append("%sattention.value_length = %d and attention.key_length = %d: the attention kernels use one head width for both"
                         % (p, vlen, g.head_dim))
@@ -210,11 +217,11 @@ def geometry_qwen4(md: dict, arch: str, ntokens: int | None) -> tuple[Geometry, 
         problems.append("%srope.dimension_count = %d is not an even slice of the head widths" % (p, g.n_rot))
     ratios = md.get(p + "attention.compress_ratios")
     if ratios is not None:
-        if not isinstance(ratios, list) or len(ratios) != g.n_layers:
+        if not isinstance(ratios, list) or len(ratios) not in (g.n_layers, g.n_layers + mtp):
             problems.append("%sattention.compress_ratios must list one entry for each of the %d layers" % (p, g.n_layers))
-        elif any(ratios):                       # an all-zero list is a converter's placeholder (#2396): treated as absent
+        elif any(ratios[:g.n_layers]):                       # an all-zero list is a converter's placeholder (#2396): treated as absent
             block = 0
-            for l, r in enumerate(ratios):
+            for l, r in enumerate(ratios[:g.n_layers]):
                 if not isinstance(r, int) or isinstance(r, bool):
                     problems.append("%sattention.compress_ratios[%d] = %r is not an integer" % (p, l, r))
                     break
@@ -232,7 +239,10 @@ def geometry_qwen4(md: dict, arch: str, ntokens: int | None) -> tuple[Geometry, 
 def geometry_qwen35(md: dict, arch: str, ntokens: int | None) -> tuple[Geometry, list]:
     """family_layout.hpp geometry_from_gguf() after check_architecture_qwen35moe()."""
     p, problems = arch + ".", []
+    heads = ("attention.head_count", "attention.head_count_kv")
     for k in QWEN35_REQUIRED:
+        if k in heads:
+            continue
         v = md.get(p + k)
         if v is None:
             problems.append("missing " + p + k)
@@ -241,12 +251,27 @@ def geometry_qwen35(md: dict, arch: str, ntokens: int | None) -> tuple[Geometry,
     g = Geometry(family="qwen35moe")
     if problems:
         return g, problems
-    mtp, nl = int(md[p + "nextn_predict_layers"]), int(md[p + "block_count"])
-    if mtp >= nl:
-        problems.append(p + "nextn_predict_layers is not smaller than " + p + "block_count")
-    if int(md[p + "full_attention_interval"]) < 2:
-        problems.append(p + "full_attention_interval must be at least 2 (the GDN / attention pattern)")
-    g.n_embd, g.n_head, g.n_head_kv = int(md[p + "embedding_length"]), int(md[p + "attention.head_count"]), int(md[p + "attention.head_count_kv"])
+    mtp, nl = md.get(p + "nextn_predict_layers", 0), int(md[p + "block_count"])
+    if type(mtp) is not int or not 0 <= mtp < nl:
+        return g, [p + "nextn_predict_layers must leave a non-empty trunk"]
+    interval = int(md[p + "full_attention_interval"])
+    if interval < 2:
+        return g, [p + "full_attention_interval must be at least 2 (the GDN / attention pattern)"]
+
+    # Mirror read_qwen35moe_layer_int: an array can start with zeros on GDN
+    # layers. All positive values must agree, including any MTP entries.
+    for key, field in zip(heads, ("n_head", "n_head_kv")):
+        value = md.get(p + key)
+        if isinstance(value, list):
+            if (len(value) != nl or any(type(v) is not int or v < 0 for v in value)
+                    or any(v == 0 for v in value[interval - 1:nl - mtp:interval])
+                    or len(set(value) - {0}) != 1):
+                return g, [p + key + " has inconsistent per-layer head counts"]
+            value = max(value)
+        if type(value) is not int or value <= 0:
+            return g, [p + key + " must be a positive integer or a per-layer array"]
+        setattr(g, field, value)
+    g.n_embd = int(md[p + "embedding_length"])
     g.head_dim, g.n_expert, g.n_expert_used = int(md[p + "attention.key_length"]), int(md[p + "expert_count"]), int(md[p + "expert_used_count"])
     g.n_ff, g.n_ff_shexp = int(md[p + "expert_feed_forward_length"]), int(md[p + "expert_shared_feed_forward_length"])
     g.ssm_d_conv, g.ssm_state_size, g.ssm_k_heads = int(md[p + "ssm.conv_kernel"]), int(md[p + "ssm.state_size"]), int(md[p + "ssm.group_count"])
@@ -593,7 +618,7 @@ def tokenizer_report(md: dict, build: bool, text_probe: bool = True) -> dict:
     if r["model"] != "gpt2":
         problems.append("tokenizer.ggml.model is %r; tools/strata_tokenizer.py builds the byte-level BPE ('gpt2') only" % (r["model"],))
     if r["pre_rule"] is None:
-        problems.append("tokenizer.ggml.pre is %r: no splitting rule for it in tools/strata_tokenizer.py (knows qwen35, deepseek*)" % (pre,))
+        problems.append("tokenizer.ggml.pre is %r: no splitting rule for it in tools/strata_tokenizer.py" % (pre,))
     if not isinstance(merges, list):
         problems.append("the file carries no tokenizer.ggml.merges")
     r["problems"] = problems

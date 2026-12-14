@@ -80,7 +80,7 @@ IQ4_NL_LUT = np.array(
     [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113],
     dtype=np.float32,
 )
-_CP2_INIT_FRAC = ((np.arange(4, dtype=np.float32) + np.float32(0.5)) * np.float32(0.25))[None, :]
+_CP2_INIT = (np.arange(4, dtype=np.float32) + np.float32(0.5))[None, :]
 _Q5_0_SHIFTS_LO = np.arange(16, dtype=np.uint32)[None, :]
 _Q5_0_SHIFTS_HI = (np.arange(16, dtype=np.uint32) + np.uint32(16))[None, :]
 _MAX_GGUF_ARRAY_DEPTH = 8
@@ -139,7 +139,7 @@ def quantize_rows_cp2(rows_f32: np.ndarray) -> np.ndarray:
 
     mn = rows.min(axis=1, keepdims=True)
     mx = rows.max(axis=1, keepdims=True)
-    centroids = mn + (mx - mn) * _CP2_INIT_FRAC  # [N, 4] float32
+    centroids = mn + (mx - mn) * _CP2_INIT * np.float32(0.25)  # [N, 4] float32
 
     # 4 fast Lloyd-Max refinement iterations (exact match to ple_cp2.hpp)
     half = np.float32(0.5)
@@ -148,18 +148,26 @@ def quantize_rows_cp2(rows_f32: np.ndarray) -> np.ndarray:
         t0 = half * (c[:, 0:1] + c[:, 1:2])
         t1 = half * (c[:, 1:2] + c[:, 2:3])
         t2 = half * (c[:, 2:3] + c[:, 3:4])
-        return np.where(rows >= t1, np.where(rows >= t2, 3, 2), np.where(rows >= t0, 1, 0))
+        # Both branches fit in a byte. No int64 [rows, dim] temporaries.
+        return np.where(rows >= t1, np.uint8(2) + (rows >= t2), rows >= t0)
 
+    # One ordered traversal for all four buckets. A masked np.sum uses a
+    # different reduction order; even a 1-ulp center change can flip a code
+    # in the next iteration. add.at updates repeated indices in source order,
+    # matching the scalar FP32 loop in ple_cp2_quantize_row.
+    offsets = np.arange(n_rows, dtype=np.intp)[:, None] * 4
+    sums = np.empty_like(centroids)
     for _ in range(4):
-        b = _assign_buckets(centroids)
-        for c in range(4):
-            mask = b == c
-            cnt = mask.sum(axis=1)
-            s = np.sum(rows, axis=1, where=mask, dtype=np.float32)
-            upd = cnt > 0
-            centroids[upd, c] = s[upd] / cnt[upd].astype(np.float32)
+        indices = (offsets + _assign_buckets(centroids)).ravel()
+        counts = np.bincount(indices, minlength=n_rows * 4).reshape(n_rows, 4)
+        sums.fill(0)
+        np.add.at(sums.ravel(), indices, rows.ravel())
+        np.divide(sums, counts.astype(np.float32), out=centroids, where=counts != 0)
+        del indices
 
-    codes_idx = _assign_buckets(centroids).astype(np.uint8)
+    if not np.isfinite(centroids).all():
+        raise ValueError("CP2 quantization overflow")
+    codes_idx = _assign_buckets(centroids)
 
     n_code_bytes = (dim + 3) // 4
     pad = n_code_bytes * 4 - dim
@@ -171,7 +179,7 @@ def quantize_rows_cp2(rows_f32: np.ndarray) -> np.ndarray:
         | (codes_4[:, :, 1] << np.uint8(2))
         | (codes_4[:, :, 2] << np.uint8(4))
         | (codes_4[:, :, 3] << np.uint8(6))
-    ).astype(np.uint8)
+    )
 
     out = np.empty((n_rows, rb), dtype=np.uint8)
     out[:, :16] = np.ascontiguousarray(centroids, dtype="<f4").view(np.uint8).reshape(n_rows, 16)
@@ -196,7 +204,7 @@ def dequantize_rows_cp2(packed_rows: np.ndarray, dim: int) -> np.ndarray:
     codes = packed_rows[:, 16:]  # [N, n_code_bytes]
     n_code_bytes = codes.shape[1]
 
-    idx = np.empty((n_rows, n_code_bytes * 4), dtype=np.intp)
+    idx = np.empty((n_rows, n_code_bytes * 4), dtype=np.uint8)
     idx[:, 0::4] = codes & 0x03
     idx[:, 1::4] = (codes >> 2) & 0x03
     idx[:, 2::4] = (codes >> 4) & 0x03
@@ -289,8 +297,11 @@ def _read_gguf_value(
             _, sz = GGUF_VAL_SCALAR_FMTS[elem_type]
             _seek_checked(fp, sz * count, file_size)
             return None
-        vals = [_read_gguf_value(fp, elem_type, keep, file_size, depth + 1) for _ in range(count)]
-        return vals if keep else None
+        if keep:
+            return [_read_gguf_value(fp, elem_type, True, file_size, depth + 1) for _ in range(count)]
+        for _ in range(count):
+            _read_gguf_value(fp, elem_type, False, file_size, depth + 1)
+        return None
     raise ValueError(f"Unsupported GGUF metadata value type: {vtype}")
 
 
@@ -412,8 +423,8 @@ def dequantize_chunk_to_f32(raw_bytes: bytes, n_rows: int, dim: int, ggml_type: 
         n_blocks = n_rows * (dim // 32)
         arr = np.frombuffer(raw_bytes, dtype=np.uint8).reshape(n_blocks, 34)
         d = arr[:, :2].copy().view("<f2").astype(np.float32)
-        qs = arr[:, 2:].view(np.int8).astype(np.float32)
-        return (qs * d).reshape(n_rows, dim)
+        qs = arr[:, 2:].view(np.int8)
+        return np.multiply(qs, d, dtype=np.float32).reshape(n_rows, dim)
 
     if ggml_type == GGML_TYPE_Q4_K:
         n_sb = n_rows * (dim // 256)
@@ -453,18 +464,18 @@ def select_ple_tensor(header: GgufHeader, tensor_name: Optional[str]) -> GgufTen
         avail = ", ".join(t.name for t in header.tensors[:10])
         raise KeyError(f"Tensor '{tensor_name}' not found in GGUF (available: {avail})")
 
-    for preferred in ("per_layer_token_embd.weight", "token_embd.weight"):
-        for t in header.tensors:
-            if t.name == preferred:
-                return t
+    for t in header.tensors:
+        if t.name == "per_layer_token_embd.weight":
+            return t
+
+    # The ordinary tokenizer embedding in a full/trunk GGUF is NOT PLE.
+    # Single-tensor exports and explicit --tensor overrides remain supported.
 
     if len(header.tensors) == 1:
         return header.tensors[0]
 
-    for t in header.tensors:
-        if len(t.dims) == 2 and "ple" in t.name.lower():
-            return t
-
+    # A substring match also selects blk.N.ple_key/ple_value projections.
+    # Nonstandard multi-tensor layouts must name their table explicitly.
     avail = ", ".join(t.name for t in header.tensors[:10])
     raise KeyError(f"Could not auto-detect PLE tensor; specify --tensor (available: {avail})")
 
@@ -478,6 +489,8 @@ def convert_gguf_to_ple2(
 ) -> Dict[str, object]:
     if isinstance(chunk_rows, bool) or not isinstance(chunk_rows, int) or chunk_rows <= 0:
         raise ValueError(f"chunk_rows must be a positive integer, got {chunk_rows!r}")
+    if os.path.exists(output_ple2) and os.path.samefile(input_gguf, output_ple2):
+        raise ValueError("the .ple2 destination cannot be the input GGUF")
     t0 = time.perf_counter()
     with open(input_gguf, "rb") as fin:
         header = parse_gguf_header(fin)
@@ -489,6 +502,8 @@ def convert_gguf_to_ple2(
 
         dim = int(tensor.dims[0])       # ne0 = fast contiguous axis
         n_vocab = int(tensor.dims[1])   # ne1 = row count
+        if dim <= 0 or n_vocab <= 0:
+            raise ValueError(f"Empty PLE table: {tensor.dims}")
         blk_elems, blk_bytes = GGML_BLOCK_INFO[tensor.ggml_type]
         if dim % blk_elems != 0:
             raise ValueError(f"dim={dim} not divisible by block size {blk_elems}")
@@ -513,7 +528,7 @@ def convert_gguf_to_ple2(
                 raw = _read_exact(fin, batch * src_row_bytes, file_size)
                 f32_rows = dequantize_chunk_to_f32(raw, batch, dim, tensor.ggml_type)
                 cp2_rows = quantize_rows_cp2(f32_rows)
-                fout.write(cp2_rows.tobytes())
+                fout.write(memoryview(cp2_rows).cast("B"))
                 done += batch
 
     elapsed = time.perf_counter() - t0
@@ -552,7 +567,7 @@ def write_ple2_file(path: str, rows_f32: np.ndarray) -> Tuple[np.ndarray, np.nda
     packed = quantize_rows_cp2(rows)
     with _atomic_binary_writer(path) as fout:
         fout.write(struct.pack(PLCP_HEADER_FMT, PLCP_MAGIC, PLCP_VERSION, n_vocab, dim, rb))
-        fout.write(packed.tobytes())
+        fout.write(memoryview(packed).cast("B"))
     decoded = dequantize_rows_cp2(packed, dim)
     return packed, decoded
 

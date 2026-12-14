@@ -77,6 +77,12 @@ class Capture(SwiftFiles):
         self.assertNotEqual(self.start(), 0)  # refuse reused output
         self.assertEqual(self.paths["profile"].read_bytes(), prior)
 
+    def test_swap_used_before_capture_counts_even_if_freed(self):
+        with patch.object(capture.bench, "swap_used_kib", side_effect=[128, 0]):
+            self.assertEqual(self.start(), 0, self.stderr.getvalue())
+        report = json.loads((self.out / "capture.json").read_text())
+        self.assertFalse(report["zero_ssd_pass"])
+
     def test_reject_duplicate_ids_before_creating_dir(self):
         self.holdout.write_text("1,  2\n3")
         self.assertNotEqual(self.start(), 0)

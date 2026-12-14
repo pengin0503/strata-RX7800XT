@@ -27,7 +27,7 @@ class PairTrellisTypes(unittest.TestCase):
         text = (ROOT.parent / "engine" / "include" / "strata" / "artifact" / "gguf_reader.hpp").read_text(encoding="utf-8")
         for t, name, k in ((147, "TQP5", 5), (148, "TQP6", 6), (149, "TQP7", 7)):
             self.assertRegex(text, r"case %d:\s*return \"%s\";" % (t, name))
-            self.assertRegex(text, r"case %d:\s*elems = 128;\s*bytes = %d;" % (t, 2 + 8 * k))
+            self.assertRegex(text, r"case %d:\s*return set\(128,\s*%d\);" % (t, 2 + 8 * k))
 
 
 if __name__ == "__main__":

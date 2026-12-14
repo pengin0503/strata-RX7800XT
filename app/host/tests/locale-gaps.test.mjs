@@ -11,8 +11,8 @@ import { draftingHint } from '../server/native-settings.mjs';
 const languages = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
 const LANGS = languages.slice(1);
 const read = async name => JSON.parse(await readFile(new URL(`../src/locales/${name}.json`, import.meta.url), 'utf8'));
-const [en, damaged, tools, tune, fix] = await Promise.all([
-  read('en'),
+const [mainCatalog, damaged, tools, tune, fix] = await Promise.all([
+  Object.fromEntries(await Promise.all(languages.map(async lang => [lang, await read(lang)]))),
   ...['dmg', 'tools', 'tune', 'fix'].map(async family =>
     Object.fromEntries(await Promise.all(languages.map(async lang => [lang, await read(`${family}-${lang}`)])))),
 ]);
@@ -20,6 +20,7 @@ const built = await build({ stdin: { contents: "export * from './src/lib/i18n';"
 const { tr, setTranslationLanguage, loadCatalog } = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
 for (const lang of LANGS) await loadCatalog(lang);
 const slots = text => [...text.matchAll(/\{\d+\}/g)].map(m => m[0]).sort();
+const en = mainCatalog.en;
 const main = en;
 const neighbours = await Promise.all(['fix-en', 'gui-en', 'sav-en', 'ui-en'].map(read));
 const merged = Object.assign({}, main, tune.en, ...neighbours);
@@ -27,14 +28,19 @@ const settings = await readFile(new URL('../server/native-settings.mjs', import.
 const fieldTexts = [...settings.matchAll(/(?:label|group|hint):'([^']{4,})'/g)].map(m => m[1]);
 const mention = t => /Draft layer|MTP per request|Recovery|GPU & memory|draft layer/.test(t);
 
-test('Tune, Tools, damaged-chat and Fix keep ordered keys and exact numbered slots in every locale', () => {
-  for (const [family, catalogs] of Object.entries({ tune, tools, damaged, fix })) {
+test('Main, Tune, Tools, damaged-chat and Fix keep ordered keys and numbered slots in every locale', () => {
+  for (const [family, catalogs] of Object.entries({ main: mainCatalog, tune, tools, damaged, fix })) {
     for (const lang of languages) {
       assert.deepEqual(Object.keys(catalogs[lang]), Object.keys(catalogs.en), `${family}:${lang}`);
       for (const [id, source] of Object.entries(catalogs.en)) {
         const text = catalogs[lang][id];
-        if (family !== 'fix') assert.ok(text.trim(), `${family}:${lang}:${id} is empty`);
-        assert.deepEqual(slots(text), slots(source), `${family}:${lang}:${id}`);
+        const label = `${family}:${lang}:${id}`;
+        assert.equal(typeof text, 'string', label);
+        const emptyAllowed = family === 'main' && lang === 'zh' && ['s2376', 's2440'].includes(id);
+        if (family !== 'fix') assert.ok(text.trim() || emptyAllowed, `${label} is empty`);
+        const expected = slots(source).filter(slot =>
+          !(family === 'main' && lang !== 'en' && id === 's2463' && slot === '{1}'));
+        assert.deepEqual(slots(text), expected, label);
       }
     }
   }

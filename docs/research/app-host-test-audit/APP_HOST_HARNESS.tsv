@@ -1,0 +1,142 @@
+file	case	staged_harness	unchanged_base_if_failed
+agent-blocked-live.test.mjs	real Harness: a block added in Settings refuses the next message in every chat (read, write, list, command), a removed block allows them again, and nothing is restarted by hand	PASS	not rerun
+agent-bridge.test.mjs	A01/A02 a turn streams reasoning and text, then finishes with usage	PASS	not rerun
+agent-bridge.test.mjs	A03 a tool runs exactly once, in the Harness, after the user approves	PASS	not rerun
+agent-bridge.test.mjs	A04 a denied tool never runs, and the agent is told	PASS	not rerun
+agent-bridge.test.mjs	A05 Stop cancels exactly that chat, waits for the turn to end, and leaves other chats running	PASS	not rerun
+agent-bridge.test.mjs	A05b Stop while an approval is pending denies it and ends the turn	PASS	not rerun
+agent-bridge.test.mjs	A06 reopening a chat resumes its Harness session without replaying a tool	PASS	not rerun
+agent-bridge.test.mjs	A08 two chats run independently, each with its own session and approval	PASS	not rerun
+agent-bridge.test.mjs	a second send to a chat that is mid-turn is refused	PASS	not rerun
+agent-bridge.test.mjs	an API connection becomes a route; its key reaches the model by reference and nowhere else	PASS	not rerun
+agent-bridge.test.mjs	a missing or removed connection is a typed error, never another model	PASS	not rerun
+agent-bridge.test.mjs	A05c Stop pressed while the agent is still starting cancels the start, and nothing reaches the model	PASS	not rerun
+agent-bridge.test.mjs	a leftover agent from a host that died is stopped at the next start, and an unrelated PID is never touched	PASS	not rerun
+agent-bridge.test.mjs	a question the agent asks the person waits for the person (#4244); a skip lets the model carry on and the turn does not hang	PASS	not rerun
+agent-bridge.test.mjs	an answer to the question of the agent reaches the model as the tool result (#4244)	PASS	not rerun
+agent-children.test.mjs	two helpers run at the same time as two rows, the run ends when both have reported, and the delegation tool shows no raw card	PASS	not rerun
+agent-children.test.mjs	update preparation checkpoints two active helpers, confirms exit and fences new turns	PASS	not rerun
+agent-children.test.mjs	after an update the parent discovers and resumes its paused helper on the same session	PASS	not rerun
+agent-children.test.mjs	the packaged Harness accepts a browser message addressed to a single working helper	PASS	not rerun
+agent-children.test.mjs	a live message reaches the parent while both helpers finish on their original sessions	PASS	not rerun
+agent-children.test.mjs	helpers are limited to the Harness cap (4, or the slot count if larger); the fifth is refused with a message the model reads	PASS	not rerun
+agent-children.test.mjs	Manual: a helper that wants to change a file reaches the person as the same single Approve card, and the answer is honoured	PASS	not rerun
+agent-children.test.mjs	a chat cannot answer another chat's helper question	PASS	not rerun
+agent-children.test.mjs	a helper can ask the person through its own chat and receive the answer	PASS	not rerun
+agent-children.test.mjs	Stop on the chat stops its helpers, ends the run quickly and starts no further turn	PASS	not rerun
+agent-children.test.mjs	Stop on one helper leaves its sibling and the parent running	PASS	not rerun
+agent-children.test.mjs	/goal: sets a goal, runs its rounds in the chat, says how it ended, refuses a second unfinished goal, and Stop pauses it	PASS	not rerun
+agent-children.test.mjs	one request slot: the second helper shows as waiting for its turn, then works, and the run still ends cleanly	PASS	not rerun
+agent-children.test.mjs	goal bar: the state, pause, edit and remove work from outside a turn, and every change is announced	PASS	not rerun
+agent-children.test.mjs	mode change mid-run: Manual to Bypass settles the question already waiting and the very next tool call does not ask again	PASS	not rerun
+agent-compaction.test.mjs	a long chat on a small window compacts before it overflows, and the conversation goes on	PASS	not rerun
+agent-context-optimizer.test.mjs	the real Harness lands the selected evidence through /compact and reuses it on the next turn	FAIL	fail
+agent-context.test.mjs	model switching in the real Harness preserves tool evidence without replaying foreign reasoning	PASS	not rerun
+agent-context.test.mjs	the plugin loads in the real Harness (a plugin that fails to import would leave compaction as it was, silently)	PASS	not rerun
+agent-context.test.mjs	the packaged Harness skips a tiny compaction source between tool steps at 512K	PASS	not rerun
+agent-context.test.mjs	dense text compacts in time: no request is refused, and every message is answered	PASS	not rerun
+agent-context.test.mjs	a chat the model server refused once is not stuck: the next message compacts (the summary itself fits the window) and goes through	FAIL	fail
+agent-context.test.mjs	a message that cannot fit even after the summary ends in a plain sentence, no loop, and the chat takes the next message	PASS	not rerun
+agent-context.test.mjs	a message too large for the window is not sent: the person is told plainly and nothing reaches the model	PASS	not rerun
+agent-context.test.mjs	a message that fits only after a summary is sent after one, and the chat says so	PASS	not rerun
+agent-context.test.mjs	/compact summarises the older messages with the real figures, and says so plainly when there is nothing to summarise	PASS	not rerun
+agent-context.test.mjs	"/compact leaves the chat free: the next message goes through at once, and a /compact right after another is answered, not ""still working"""	PASS	not rerun
+agent-deliverables.test.mjs	a turn sends deliverable and activity-group frames in order, before the end	PASS	not rerun
+agent-host.test.mjs	status names the component and the routes, and carries no secret	PASS	not rerun
+agent-host.test.mjs	A03 over HTTP: the card waits for Approve, the answer reaches the Harness, the tool runs once	PASS	not rerun
+agent-host.test.mjs	A04 over HTTP: Deny means the tool never runs	PASS	not rerun
+agent-host.test.mjs	A05 over HTTP: /api/chat/stop ends that chat only and answers after the turn ended	PASS	not rerun
+agent-host.test.mjs	a client that disconnects does not stop the turn; the tool still waits for its approval	PASS	not rerun
+agent-host.test.mjs	A06 over HTTP: after the host restarts, the same chat resumes its session and nothing is replayed	PASS	not rerun
+agent-host.test.mjs	A08 over HTTP: two chats stream at the same time without mixing	PASS	not rerun
+agent-host.test.mjs	/goal over HTTP: shown, set with rounds that stream into the chat, and refused when one is unfinished	PASS	not rerun
+agent-host.test.mjs	Mode over HTTP: the chat body carries the Mode menu choice; Plan refuses a write, Bypass writes, Manual asks	PASS	not rerun
+agent-host.test.mjs	item 9: a chat that asks for no tools never runs one (agent:false and tools:false answer directly)	PASS	not rerun
+agent-lost.test.mjs	a reasoning-only length cutoff reports the limit without repeating the same decode	PASS	not rerun
+agent-lost.test.mjs	every model request may produce half the window, not the 30 percent the Harness reserves for compaction	PASS	not rerun
+agent-lost.test.mjs	a small window still gets a request that fits it (the Harness clamps to the room left)	PASS	not rerun
+agent-lost.test.mjs	a reply cut inside a file write: the chat says so, the agent is asked to go on in smaller parts, and the file gets written	PASS	not rerun
+agent-lost.test.mjs	a model that is cut every time is asked 2 times, then the turn ends with a plain sentence, never silently	PASS	not rerun
+agent-model-name-real.test.mjs	the prompt says the chosen model by name, on a local model and after a switch to an API model	PASS	not rerun
+agent-modes.test.mjs	MODE Manual: an in-workspace write is held for the person, and runs once after Approve	PASS	not rerun
+agent-modes.test.mjs	MODE Manual: Deny leaves the file absent, and a shell command that writes is held too	PASS	not rerun
+agent-modes.test.mjs	MODE Manual: reading needs no question	PASS	not rerun
+agent-modes.test.mjs	MODE Plan: a write is refused with no question, the file never appears, reading still works	PASS	not rerun
+agent-modes.test.mjs	MODE Bypass is full access: in-workspace and outside writes run without asking	PASS	not rerun
+agent-modes.test.mjs	MODE the choice follows the chat: it changes on the next turn, keeps the session, and an unknown value is Manual	PASS	not rerun
+agent-modes.test.mjs	MODE changing the mode while a turn runs does not touch that turn	PASS	not rerun
+agent-modes.test.mjs	MODE the mode survives a restart of the agent process: the chat resumes in the mode it is asked for	PASS	not rerun
+agent-plan-run.test.mjs	/plan: the assistant looks (Plan mode), the host sends the plan, and the person can edit, approve or reject it	PASS	not rerun
+agent-plan-run.test.mjs	Start as goal: each plan step is a goal step, reported one by one, queued messages are delivered between steps, and the plan ends done	PASS	not rerun
+agent-plan-run.test.mjs	a goal with numbered points runs point by point and reports each one	PASS	not rerun
+agent-plan-run.test.mjs	a message typed while a goal without points runs is queued, can be taken back, and is handed back when the goal is stopped	PASS	not rerun
+agent-plan-run.test.mjs	Stop in the middle of a plan pauses it with the finished steps kept; Resume goes on from the unfinished step	PASS	not rerun
+agent-plan-run.test.mjs	/research: gathering is not shown, a run that opened no pages is sent back once, and the answer is written in a second step with its sources listed	PASS	not rerun
+agent-plan-run.test.mjs	an opted-in plan pauses and can retry when the model claims completion without its Read receipt	PASS	not rerun
+agent-shape.test.mjs	native agent requests carry the selected response settings and output cap at 512K	PASS	not rerun
+agent-skills.test.mjs	real Harness: a skill saved in the app is in the catalog, loads by name, and one added later is seen without a restart	PASS	not rerun
+agent-status.test.mjs	real Harness: a turn that writes a file says what it is doing, in order, and ends with the status cleared before done	PASS	not rerun
+agent-subagent-models.test.mjs	the real Harness: the model sees guidance and the discovery list, and a name starts the helper on that model	PASS	not rerun
+agent-subagent-models.test.mjs	the real Harness: a close guess and an unknown model are answered in plain words and start nothing	PASS	not rerun
+agent-subagent-models.test.mjs	the real Harness: naming the local model, and naming no model, both work	PASS	not rerun
+agent-subagent-models.test.mjs	"the real Harness: a helper that finishes while the chat model is still answering does not end the run early (""interrupted before it finished"")"	PASS	not rerun
+agent-tasks.test.mjs	a task runs as the agent in each mode: Plan changes nothing, Manual stops at the first change and says so, Bypass does it	PASS	not rerun
+agent-tasks.test.mjs	every run of a task starts a session of its own, and a model that is not ready falls back to the caller	PASS	not rerun
+agent-tasks.test.mjs	Stop on the task ends its agent run	PASS	not rerun
+agent-tool-fix.test.mjs	the same recovery budget covers malformed tool calls and length cutoffs	PASS	not rerun
+agent-tool-fix.test.mjs	an undeclared name: the turn goes on, the next request carries the tool error, the corrected call runs	PASS	not rerun
+agent-tool-fix.test.mjs	an undeclared name with a close declared one: the turn goes on, the next request carries the tool error, the corrected call runs	PASS	not rerun
+agent-tool-fix.test.mjs	a call cut off inside its markup: the turn goes on, the next request carries the tool error, the corrected call runs	PASS	not rerun
+agent-tool-fix.test.mjs	a closed block that reads as no call: the turn goes on, the next request carries the tool error, the corrected call runs	PASS	not rerun
+agent-tool-fix.test.mjs	after two corrections in a row the third bad reply ends the turn with the plain sentence; nothing was run	PASS	not rerun
+agent-tool-fix.test.mjs	a successful tool call does not renew the turn recovery budget or get replayed	PASS	not rerun
+agent-tool-fix.test.mjs	parallel chats: a marker in one chat does not continue the other	PASS	not rerun
+agent-tool-fix.test.mjs	no markers: one request through the forwarder and the turn ends as before	PASS	not rerun
+agent-tool-fix.test.mjs	Stop during a forwarded reply frees the model server's request	PASS	not rerun
+agent-tool-fix.test.mjs	the rollback (STRATA_AGENT_FORWARD=0) goes straight to the model at the defaults, and nothing is corrected	PASS	not rerun
+agent-tools-settings.test.mjs	real Harness: the person's own tools are offered; an instruction tool never asks, a command asks in Manual and is refused in Plan	PASS	not rerun
+agent-tools-settings.test.mjs	real Harness: switching a tool off in Settings takes it away from the next message; web search is there with no key	PASS	not rerun
+agent-tools-settings.test.mjs	real browser: the assistant opens a local page in the person's Chrome or Edge and reads it; Manual asks before opening it, Plan refuses	FAIL	fail
+agent-tools.test.mjs	the agent is offered exactly these tools: everything useful including web search (no key needed), no scheduler, and the question tool the app can answer	FAIL	fail
+agent-tools.test.mjs	a tool from each family runs and shows a card the page can render	FAIL	fail
+agent-tools.test.mjs	Manual: one change is one card. Nothing ran when it appeared, and no sandbox or PowerShell error was ever shown	FAIL	fail
+agent-tools.test.mjs	Plan stays read-only and Bypass asks nothing	PASS	not rerun
+agent-tools.test.mjs	Manual refuses to start when the gate is not loaded (it would be an open sandbox that nobody asks about)	PASS	not rerun
+agent-tools.test.mjs	a tool server set up for the model is connected to the agent: its tools are offered, Manual asks before using them, and its secret never reaches a file	PASS	not rerun
+agent-tools.test.mjs	the output budget is not the old 8192, and the Reasoning menu reaches the request (off sends enable_thinking false)	PASS	not rerun
+agent-turn-guard.test.mjs	the real Harness stops repeated reads, while 14 distinct reads finish and report	PASS	not rerun
+agent-turn-guard.test.mjs	an empty completion after a real tool result is reported without repeating the empty request	PASS	not rerun
+agent-turn-guard.test.mjs	the real Harness aborts a repeated reasoning stream and reports why	PASS	not rerun
+agent-turn-guard.test.mjs	a looping helper stops while an independent helper finishes its work	PASS	not rerun
+agent-turn-guard.test.mjs	a search-heavy /plan on a web that keeps refusing stops after 3 failed searches, proposes the plan it has, and says why	PASS	not rerun
+agent-turn-guard.test.mjs	an ordinary turn whose searches keep failing ends with the plain sentence as its last words	PASS	not rerun
+agent-turn-guard.test.mjs	large reported usage preserves a completed reply and does not start post-turn compaction	PASS	not rerun
+agent-watchdog.test.mjs	a silent model ends the turn with a plain message, and the chat works again afterwards	PASS	not rerun
+agent-watchdog.test.mjs	engine progress keeps a long prompt read alive past the stall limit, then the normal limit applies (#3623)	PASS	not rerun
+agent-working-memory.test.mjs	the packaged Harness recalls work across restarts and requires a fresh Read after a stale edit	PASS	not rerun
+chat-files.test.mjs	a chat that moves to another folder gets a session there: the agent writes into the new folder	PASS	not rerun
+fixapp-0216-attach-live.test.mjs	real Harness: pages that join a running turn all get the live frames; the page that started it keeps them; a page that leaves drops out alone	PASS	not rerun
+functional-fixes.test.mjs	items 3, 7, 10: what the agent sends the model is small, plain, and carries Thinking Off	FAIL	fail
+functional-fixes.test.mjs	agent Reasoning Off: the request carries chat_template_kwargs enable_thinking false and no effort	PASS	not rerun
+functional-fixes.test.mjs	agent Reasoning Low: the request carries chat_template_kwargs enable_thinking true, reasoning_effort low	PASS	not rerun
+functional-fixes.test.mjs	agent Reasoning Medium: the request carries chat_template_kwargs enable_thinking true, reasoning_effort medium	PASS	not rerun
+functional-fixes.test.mjs	agent Reasoning High: the request carries chat_template_kwargs enable_thinking true, reasoning_effort high	PASS	not rerun
+functional-fixes.test.mjs	agent Reasoning unset (Medium): the request carries chat_template_kwargs enable_thinking true, reasoning_effort medium	PASS	not rerun
+harness-p0-p1.test.mjs	P1.4: real Harness executes strata-memory & workspace_search MCP tools end-to-end	PASS	not rerun
+harness-staging.test.mjs	a staged Harness (STRATA_HARNESS_DIR) has every package its plugins import	PASS	not rerun
+helper-limit.test.mjs	a helper that works past the limit is stopped, the chat goes on	PASS	not rerun
+helper-limit.test.mjs	with no limit a helper is left alone	PASS	not rerun
+openrouter-reasoning.test.mjs	the real Harness: the chosen effort is sent to OpenRouter as reasoning.effort	PASS	not rerun
+openrouter-reasoning.test.mjs	the real Harness sends DeepSeek controls and returns reasoning with the tool result	PASS	not rerun
+skills-used.test.mjs	real Harness: loading two saved skills in a turn sends one skills-used frame per skill, then both are listed	PASS	not rerun
+skills-used.test.mjs	real Harness: two skills in one answer are listed together, in the order they were loaded	PASS	not rerun
+timeskip-fork.test.mjs	plan -> lever (with its why) -> A runs every step -> B forks after step 1 with an improvement plan -> A and B are compared, and Keep B changes the folder	PASS	not rerun
+timeskip-fork.test.mjs	with one model slot B waits for A, says so, and still finishes	PASS	not rerun
+timeskip-fork.test.mjs	Stop ends both agents, removes the copies and leaves the folder alone	PASS	not rerun
+timeskip-fork.test.mjs	a step that never finishes is stopped after the time limit and left as it is with a plain note; the version still completes	PASS	not rerun
+user-rules.test.mjs	the real Harness puts the saved rules into the request it sends to the model (agent mode)	PASS	not rerun
+web-ask.test.mjs	real Harness, Manual: the first search shows the Approve/Deny card with the plain question, and Approve lets it run	PASS	not rerun
+web-ask.test.mjs	real Harness, Manual: Deny gives a readable refusal and the search does not run	PASS	not rerun
+web-ask.test.mjs	real Harness: Bypass and Plan do not ask, and the Settings switch skips the question in Manual	PASS	not rerun
+web-ask.test.mjs	"real Harness: a scheduled task in Manual is answered ""no"" at once, so it cannot search unless the switch is on"	PASS	not rerun
+web-offline.test.mjs	real Harness: the model gets the plain sentence when the search cannot reach the internet	PASS	not rerun

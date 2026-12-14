@@ -14,11 +14,8 @@ const files = [...readdirSync(APP).filter(f => /(^|-)fr\.json$/.test(f)).map(f =
 
 const PLAIN = /(?<=\S) [;:?!]|« (?=\S)|(?<=\S) »/;
 
-test('there are French catalogs to check', () => {
-  assert.ok(files.length >= 15, `French catalogs found (${files.length})`);
-});
-
 test('no French string keeps a plain space before ; : ? ! or inside « »', () => {
+  assert.ok(files.length >= 15, `French catalogs found (${files.length})`);
   const wrong = [];
   for (const file of files) {
     const catalog = JSON.parse(readFileSync(file, 'utf8'));

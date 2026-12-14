@@ -295,8 +295,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
         bool pending = !clear_pending && l > 0 && !cvec().covers(l - 1);
         if (l == 1 && ple_on) {
             if (grp == 0) {
-                if (verify_ple_wait_needed(ar_on(), device_plan_)) wait_flag_ge(m_flag_, 1, cs);
+                const bool needs_wait = verify_ple_wait_needed(ar_on(), device_plan_);
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+                const bool fuse_ple = !prof_on_ && !batch_rec_ && trace_m_ == nullptr &&
+                                      env_opt_bool("STRATA_PLE_FUSED_WAIT_COPY") == 1;
+                copy_ple_window_input(needs_wait, fuse_ple, T, N,
+                    [&] { wait_flag_ge(m_flag_, 1, cs); },
+                    [&] { copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs); },
+                    [&] { copy_unmasked_rows_from_mapped_after(m_flag_, 1, ple_, m_ple_, T, N, cs); });
+#else
+                if (needs_wait) wait_flag_ge(m_flag_, 1, cs);
                 copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
+#endif
             }
             float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes());
             const char* ple_setting = std::getenv("STRATA_PLE_BATCH");

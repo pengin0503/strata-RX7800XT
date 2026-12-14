@@ -375,6 +375,7 @@ copy_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* src, in
         dst[i] = const_cast<const float4*>(src)[i];
 }
 
+template <bool MaskHits>
 __global__ void STRATA_EW_LAUNCH_BOUNDS(128, 4)
 copy_rows_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t row4,
                              const int32_t* __restrict__ hit_rows, const int32_t* __restrict__ count,
@@ -395,8 +396,10 @@ copy_rows_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* sr
             __threadfence_system();
         }
         int h = 0;
-        const int c = *count;
-        for (int i = 0; i < c; ++i) h |= hit_rows[i] == row;
+        if constexpr (MaskHits) {
+            const int c = *count;
+            for (int i = 0; i < c; ++i) h |= hit_rows[i] == row;
+        }
         hit = h;
     }
     __syncthreads();  // Full VMEM/system-fence visibility required before reading host-mapped src
@@ -585,7 +588,7 @@ void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t w
                            const int32_t* count, void* stream) {
     if (rows <= 0 || width <= 0) return;
     require_aligned_f4("copy_rows_from_mapped", dst, src, width);
-    copy_rows_from_mapped_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
+    copy_rows_from_mapped_kernel<true><<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
         (float4*) dst, (const volatile float4*) src, width >> 2, hit_rows, count);
     check_launch("copy_rows_from_mapped");
 }
@@ -594,9 +597,19 @@ void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* ds
                                  int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream) {
     if (rows <= 0 || width <= 0) return;
     require_aligned_f4("copy_rows_from_mapped_after", dst, src, width);
-    copy_rows_from_mapped_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
+    copy_rows_from_mapped_kernel<true><<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
         (float4*) dst, (const volatile float4*) src, width >> 2, hit_rows, count, (const volatile uint32_t*) flag, value);
     check_launch("copy_rows_from_mapped_after");
+}
+
+void copy_unmasked_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* dst, const float* src,
+                                         int64_t rows, int64_t width, void* stream) {
+    if (rows <= 0 || width <= 0) return;
+    require_aligned_f4("copy_unmasked_rows_from_mapped_after", dst, src, width);
+    copy_rows_from_mapped_kernel<false><<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
+        (float4*) dst, (const volatile float4*) src, width >> 2, nullptr, nullptr,
+        (const volatile uint32_t*) flag, value);
+    check_launch("copy_unmasked_rows_from_mapped_after");
 }
 
 void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {

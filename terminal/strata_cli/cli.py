@@ -850,7 +850,7 @@ def _models_remove(a: argparse.Namespace) -> int:
 def _import_words(plan: dict) -> str:
     """The plain-words result of `strata models import --plan`: what the files are, what is already set up, what changes (nothing)."""
     cand = plan.get("candidate_selection") or {}
-    kind = ".strata" if plan.get("file_kind") == "strata" else "GGUF"
+    kind = {"strata": ".strata", "mix": ".mix"}.get(plan.get("file_kind"), "GGUF")
     lines = [f"{plan['file_count']} {kind} file(s): {plan['file_set_status']}"]
     if cand.get("custom"):
         lines.append(f"These files are your own build of {cand.get('family_title') or cand['family']}: Strata runs them with the settings of {cand['model']} "

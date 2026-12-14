@@ -129,12 +129,15 @@ class StopMatcher:
     back (only that tail, never more), so a stop string split across tokens or chunks is still found and never sent."""
 
     def __init__(self, stops: list[str]):
-        self.stops, self.held, self.hit = stops, "", None
+        self.stops, self.held, self.hit = tuple(dict.fromkeys(stops)), "", None
+        self._initials = frozenset(s[0] for s in self.stops if s)
 
     def push(self, text: str) -> str:
         """-> the text that is safe to send now; after a match, self.hit is the stop string and nothing more comes."""
         if self.hit is not None:
             return ""
+        if not self.held and len(text) == 1 and text not in self._initials:
+            return text                             # frequent single-character output, no search or prefix slices
         buf = self.held + text
         first = None
         for s in self.stops:
@@ -376,53 +379,61 @@ def prompt_tokens_seen(prompt_tokens: int, last: dict) -> int:
     read = last.get("prompt_read")
     if read is None or last.get("finish") != "cancel":
         return prompt_tokens
-    return min(prompt_tokens, int(last.get("reused") or 0) + int(read))
-
-
-def carry_leg(carry: dict, leg: dict) -> None:
-    """#1869: a request that decoded in a batch slot and went back to the solo path ends with the solo path's DONE, which
-    replaces the engine's figures: keep the slot leg's decode time, tokens and prompt figures to add to it."""
-    for key in ("decode_ms", "generated"):
-        previous, value = carry.get(key, 0), leg.get(key)
-        if (_finite_nonneg(previous) is not None and _finite_nonneg(value) is not None):
-            carry[key] = previous + value
-        else:
-            carry[key] = None
-    pms = _finite_nonneg(leg.get("prompt_ms"))
-    carry.setdefault("prompt_ms", pms if pms is not None else 0.0)
-    if leg.get("prompt_read") is not None:
-        carry.setdefault("prompt_read", int(leg["prompt_read"]))
-
-
-def add_carry(carry: dict, last: dict) -> dict:
-    """The request's totals: the earlier legs' decode time and tokens plus the final one's; the prompt figures of the leg
-    that read the prompt (the solo continuation reads next to nothing)."""
-    last_pms = _finite_nonneg(last.get("prompt_ms")) or 0.0
-    carry_pms = _finite_nonneg(carry.get("prompt_ms")) or 0.0
-    out = {**last, "prompt_ms": max(last_pms, carry_pms)}
-    for key in ("decode_ms", "generated"):
-        previous, value = carry.get(key, 0), last.get(key)
-        if (_finite_nonneg(previous) is not None and _finite_nonneg(value) is not None):
-            out[key] = previous + value
-        else:
-            out[key] = None
-    if "prompt_read" in carry:
-        out["prompt_read"] = carry["prompt_read"]
-    return out
-
-
-def _finite_pos(value) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    f = float(value)
-    return f if math.isfinite(f) and f > 0 else None
+    return min(prompt_tokens, _count(last.get("reused")) + _count(read))
 
 
 def _finite_nonneg(value) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    f = float(value)
+    try:
+        f = float(value)
+    except OverflowError:
+        return None
     return f if math.isfinite(f) and f >= 0 else None
+
+
+def _finite_pos(value) -> float | None:
+    return _finite_nonneg(value) or None
+
+
+def _count(value) -> int:
+    return int(_finite_nonneg(value) or 0)
+
+
+_REQUIRED_WORK = ("decode_ms", "generated")
+_OPTIONAL_WORK = ("drafts_offered", "drafts_accepted", "hits", "lookups", "offloaded",
+                  "ram_blobs", "file_blobs", "file_mb", "experts_streamed")
+
+
+def _accumulate(out: dict, leg: dict, keys: tuple[str, ...]) -> None:
+    """Sum engine work without silently presenting a partial duration or token count as a complete one."""
+    for key in keys:
+        value = leg.get(key)
+        if value is None and key not in _REQUIRED_WORK:
+            continue                                # older engines can omit optional counters entirely
+        previous = out.get(key, 0)
+        if _finite_nonneg(previous) is None or _finite_nonneg(value) is None:
+            out[key] = None
+            continue
+        total = previous + value
+        out[key] = total if _finite_nonneg(total) is not None else None
+
+
+def carry_leg(carry: dict, leg: dict) -> None:
+    """#1869: retain each completed native leg before another admission or solo DONE replaces it."""
+    _accumulate(carry, leg, _REQUIRED_WORK + _OPTIONAL_WORK)
+    carry.setdefault("prompt_ms", _finite_nonneg(leg.get("prompt_ms")) or 0.0)
+    for key in ("prompt_read", "chunk", "reused"):
+        if leg.get(key) is not None:
+            carry.setdefault(key, _count(leg[key]))
+
+
+def add_carry(carry: dict, last: dict) -> dict:
+    """BDONE already includes its admission. Add each leg once; keep the original prompt and final finish reason."""
+    work = dict(carry)
+    _accumulate(work, last, _REQUIRED_WORK + _OPTIONAL_WORK)
+    work["prompt_ms"] = max(_finite_nonneg(last.get("prompt_ms")) or 0.0, work.get("prompt_ms") or 0.0)
+    return {**last, **work}
 
 
 def answer_speed(last: dict, generated: int, wall_s: float | None = None) -> float | None:
@@ -431,13 +442,12 @@ def answer_speed(last: dict, generated: int, wall_s: float | None = None) -> flo
     numbers; /metrics (`decode_tok_s`), the timings (`predicted_per_second`), the Terminal monitor and the app all use them.
     Only an engine that sent no DONE falls back to the server's own clock from the first token, and a clock younger than
     RATE_MIN_SPAN_S says nothing (it printed 1000000 tok/s for a one-token reply).  Prompt reading is never in it."""
-    produced, decode_ms = _finite_nonneg(last.get("generated")), _finite_pos(last.get("decode_ms"))
-    if produced is not None and produced >= 2 and decode_ms is not None:       # one token has no first-to-last span (a 1-token probe printed 1,250 tok/s)
-        return round(produced / (decode_ms / 1000), 1)
+    if "generated" in last or "decode_ms" in last:
+        return _tok_s(last.get("generated"), last.get("decode_ms"), min_tokens=2)
     generated_f = _finite_pos(generated)
     wall_f = _finite_pos(wall_s)
-    if generated_f is not None and wall_f is not None and wall_f >= RATE_MIN_SPAN_S:
-        return round(generated_f / wall_f, 1)
+    if generated_f is not None and generated_f >= 2 and wall_f is not None and wall_f >= RATE_MIN_SPAN_S:
+        return _finite_nonneg(round(generated_f / wall_f, 1))
     return None
 
 
@@ -446,7 +456,8 @@ def _tok_s(tokens: int | None, ms: float | None, min_tokens: int = 1) -> float |
     ms_f = _finite_pos(ms)
     if tokens_f is None or ms_f is None or tokens_f < min_tokens:
         return None
-    return round(tokens_f / (ms_f / 1000.0), 1)
+    span = ms_f / 1000.0
+    return _finite_nonneg(round(tokens_f / span, 1)) if span else None
 
 
 # ---------------------------------------------------------------------------
@@ -942,16 +953,18 @@ def think_split_metrics(
     else:
         think_tokens, think_ms = 0, 0.0
         answer_tokens, answer_ms = total_tokens, total_decode_ms
+        if "generated" in last and produced_f is None:
+            answer_tokens = None                    # API output count is not the missing native count
 
     decode_tok_s = answer_speed(last, total_tokens, wall_s)
-    if decode_tok_s is None and produced is None and total_decode_ms is not None:
+    if decode_tok_s is None and "generated" not in last and total_decode_ms is not None:
         decode_tok_s = _tok_s(total_tokens, total_decode_ms, min_tokens=2)
 
     min_answer = 1 if has_split else 2
     think_tok_s = _tok_s(think_tokens, think_ms, min_tokens=1)
     answer_tok_s = _tok_s(answer_tokens, answer_ms, min_tokens=min_answer)
     wall_s_f = _finite_pos(wall_s)
-    if answer_tok_s is None and not has_split and total_decode_ms is None and answer_tokens and wall_s_f is not None and wall_s_f >= RATE_MIN_SPAN_S:
+    if answer_tok_s is None and not has_split and total_decode_ms is None and (answer_tokens or 0) >= min_answer and wall_s_f is not None and wall_s_f >= RATE_MIN_SPAN_S:
         answer_tok_s = round(answer_tokens / wall_s_f, 1)
 
     if answer_tokens is not None and answer_tokens >= 0 and total_decode_ms is not None and total_decode_ms > 0:
@@ -960,8 +973,8 @@ def think_split_metrics(
         elif answer_tokens < min_answer:
             effective_answer_tok_s = None
         else:
-            effective_answer_tok_s = round(answer_tokens / (total_decode_ms / 1000.0), 1)
-    elif answer_tokens is not None and answer_tokens > 0 and total_decode_ms is None and wall_s_f is not None and wall_s_f >= RATE_MIN_SPAN_S:
+            effective_answer_tok_s = _tok_s(answer_tokens, total_decode_ms, min_tokens=min_answer)
+    elif answer_tokens is not None and answer_tokens >= min_answer and total_decode_ms is None and wall_s_f is not None and wall_s_f >= RATE_MIN_SPAN_S:
         effective_answer_tok_s = round(answer_tokens / wall_s_f, 1)
     else:
         effective_answer_tok_s = None
@@ -1004,8 +1017,8 @@ def request_timings(
     engine keeps no clock (MockEngine)."""
     if last.get("prompt_ms") is None:
         return None
-    cache_n = int(last.get("reused") or 0)
-    if last.get("prompt_read") is not None and last.get("finish") != "cancel":
+    cache_n = min(prompt_tokens, _count(last.get("reused")))
+    if _finite_nonneg(last.get("prompt_read")) is not None and last.get("finish") != "cancel":
         # #1870: the engine says how many prompt tokens it read: the slot's own session may have held the rest
         # (not the conversation cache), so the rate is not made of tokens it never read
         cache_n = max(cache_n, max(0, prompt_tokens - int(last["prompt_read"])))
@@ -1014,16 +1027,17 @@ def request_timings(
         return None
     prompt_n, prompt_ms, decode_ms = max(0, prompt_tokens - cache_n), prompt_ms_f, _finite_nonneg(last.get("decode_ms"))
     decoded = _finite_pos(last.get("generated"))  # explicit zero and missing native work are not the API's output count
+    offered, accepted = _finite_nonneg(last.get("drafts_offered")), _finite_nonneg(last.get("drafts_accepted"))
     return {"cache_n": cache_n, "prompt_n": prompt_n, "prompt_ms": round(prompt_ms, 1),
             "prompt_per_token_ms": round(prompt_ms / prompt_n, 3) if prompt_n else None,
-            "prompt_per_second": round(prompt_n / (prompt_ms / 1000), 1) if prompt_n and prompt_ms > 0 else None,
+            "prompt_per_second": _tok_s(prompt_n, prompt_ms),
             "predicted_n": generated, "predicted_ms": round(decode_ms, 1) if decode_ms is not None else None,
             "predicted_per_token_ms": round(decode_ms / decoded, 3) if decoded is not None and decode_ms is not None else None,
-            "predicted_per_second": round(decoded / (decode_ms / 1000), 1) if decoded is not None and decode_ms is not None and decode_ms > 0 else None,
+            "predicted_per_second": _tok_s(decoded, decode_ms, min_tokens=2),
             **think_split_metrics(last, generated, budget_v2=budget_v2),
             # the speculative drafts, as llama.cpp names them (from PR #83, @mikicvi): only when the engine reported them
-            **({"draft_n": int(last["drafts_offered"]), "draft_n_accepted": int(last["drafts_accepted"])}
-               if last.get("drafts_offered") is not None else {})}
+            **({"draft_n": int(offered), "draft_n_accepted": int(accepted)}
+               if offered is not None and accepted is not None and accepted <= offered else {})}
 
 
 def request_stats(segments: list[dict]) -> dict:
@@ -1036,19 +1050,13 @@ def request_stats(segments: list[dict]) -> dict:
             result[key] = segments[0][key]
         else:
             result.pop(key, None)
-    for key in ("prompt_ms", "decode_ms", "generated", "think_tokens", "answer_tokens", "think_ms", "answer_ms",
-                "drafts_offered", "drafts_accepted",
-                "hits", "lookups", "offloaded", "ram_blobs", "file_blobs", "file_mb", "experts_streamed"):
-        if key in ("decode_ms", "generated") and any(segment.get(key) is None for segment in segments):
-            result[key] = None
-        elif any(segment.get(key) is not None for segment in segments):
-            result[key] = sum(
-                v for segment in segments
-                if isinstance((v := segment.get(key)), (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-            )
-    ttfas = [segment["ttfa_ms"] for segment in segments if segment.get("ttfa_ms") is not None]
-    if ttfas:
-        result["ttfa_ms"] = ttfas[0]
+    work = {}
+    keys = _REQUIRED_WORK + _OPTIONAL_WORK + ("prompt_ms", "think_tokens", "answer_tokens", "think_ms", "answer_ms")
+    for segment in segments:
+        _accumulate(work, segment, keys)
+        if "ttfa_ms" not in work and _finite_nonneg(segment.get("ttfa_ms")) is not None:
+            work["ttfa_ms"] = segment["ttfa_ms"]
+    result.update(work)
     return result
 
 
@@ -1057,6 +1065,6 @@ def prefill_leg_stats(earlier: list[dict], last: dict, prompt_tokens: int) -> di
     legs = [*earlier, last]
     total = request_stats(legs)
     if all(leg.get("prompt_read") is not None for leg in legs):
-        fresh = max(0, prompt_tokens - int(total.get("reused") or 0))
-        total["prompt_read"] = min(fresh, sum(int(leg["prompt_read"]) for leg in legs))
+        fresh = max(0, prompt_tokens - _count(total.get("reused")))
+        total["prompt_read"] = min(fresh, sum(_count(leg["prompt_read"]) for leg in legs))
     return total

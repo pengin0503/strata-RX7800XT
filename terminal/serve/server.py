@@ -2287,7 +2287,7 @@ class StrataEngine:
         if want_lp:
             cancel._strata_lp_lines = LPLines(cancel)
         out: list[int] = []
-        pending: list[int] = []
+        pending = collections.deque()
         began, first_at = time.time(), None     # the request's own clocks: a slot's live view shows them in every leg
                                                 # (a leg after another one starts with the reply so far)
         def arrived(t):
@@ -2308,6 +2308,7 @@ class StrataEngine:
             return keys0
         orig_len = len(prompt)  # a leg that continues (prompt + what it generated) names where the reply began: pen_from, the penalty window's start
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
+        carried_done = None
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         yielded_legs = []    # prompt reads that gave way before producing output
         ok = yield from self._take_control(cancel, len(prompt), new=True,
@@ -2388,7 +2389,7 @@ class StrataEngine:
                     for x in self._control(cancel, arrived, stop_when=others, on_quiet=give_way,
                                            want_lp=want_lp, lines_q=lines_q):
                         while pending:
-                            t = pending.pop(0)
+                            t = pending.popleft()
                             out.append(t)
                             yield t
                         if x is None:                       # a heartbeat (False: a token, flushed above)
@@ -2396,7 +2397,7 @@ class StrataEngine:
                             yield None
                     phase = "none"                          # its DONE is read
                     while pending:
-                        t = pending.pop(0)
+                        t = pending.popleft()
                         out.append(t)
                         yield t
                     if self._done_finish() == "nonfinite":    # #879 (never promoted to a slot)
@@ -2417,6 +2418,7 @@ class StrataEngine:
                             return                          # ("hold": the budget's cut: the caller wraps up or asks for more)
                         if reused0 is None:
                             reused0 = (self.last or {}).get("reused")
+                        carried_done = self.last
                         carry_leg(carry, self.last)         # #1869: the solo leg's figures; the slot's admission (a copy of
                                                             # the held prefix: prompt_read 1) and BDONE replace them
                         prompt = original + out            # promoted: it continues in a batch slot from here
@@ -2537,7 +2539,7 @@ class StrataEngine:
                         for x in self._control(cancel, arrived, on_quiet=lambda: (ask(), note_progress()),
                                                want_lp=want_lp, lines_q=lines_q):
                             while pending:
-                                t = pending.pop(0)
+                                t = pending.popleft()
                                 out.append(t)
                                 yield t
                             if x is None:
@@ -2567,7 +2569,7 @@ class StrataEngine:
                     admission_pending = cont
                     phase = "slot" if cont else "none"
                     while pending:
-                        t = pending.pop(0)
+                        t = pending.popleft()
                         out.append(t)
                         yield t
                     if not cont and self._done_finish() == "nonfinite":   # #879
@@ -2634,6 +2636,7 @@ class StrataEngine:
                                 and not (out and out[-1] in self.batch_eos_ids)):
                             # the solo path continues it: the engine copies the slot's sessions back (all but the
                             # last token are in them) and decodes with MTP drafts again
+                            carried_done = self.last
                             carry_leg(carry, self.last)         # #1869: the solo path's DONE replaces these figures
                             self.slot_live[slot] = None
                             self.slot_used[slot] = time.time()
@@ -2688,6 +2691,10 @@ class StrataEngine:
                     admission_pending = False
                     bdone_in = True
             ended_on_yield = bool(yielded_legs and self.last is yielded_legs[-1])
+            # A cancelled wait may end before a new DONE: the preceding one is already in carry.
+            if carry and self.last is carried_done:
+                self.last = {**carried_done, **carry}
+                carry.clear()
             if admission_pending and isinstance(self.last, dict) and (self.last is not admission_before or carry):
                 # A background drain owns the rest. The admission's one token and time are not this request's totals.
                 self.last = {**self.last, "generated": None, "decode_ms": None}
@@ -2894,7 +2901,8 @@ class StrataEngine:
             view.append({"slot": b, "state": r["state"], "prompt_tokens": r["prompt_tokens"],
                          "prompt_read": r.get("prompt_read") if r["state"] == "reading" else None,
                          "generated": r["generated"], "elapsed_s": round(now - r["started"], 1),
-                         "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
+                         "tok_s": round(r["generated"] / (now - ft), 1)
+                         if ft and r["generated"] >= 2 and now - ft >= RATE_MIN_SPAN_S else None})
         return view
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
@@ -3885,7 +3893,9 @@ class Vision:
                 parts = []
                 total = 0
                 raw_sock = getattr(getattr(getattr(r, "fp", None), "raw", None), "_sock", None)
-                while True:
+                # HTTPResponse closes the underlying socket on the final Content-Length byte.
+                # Never set a second timeout on that closed descriptor; unframed bodies still read to EOF.
+                while getattr(r, "length", None) != 0:
                     left = _remaining()
                     if raw_sock is not None:
                         raw_sock.settimeout(left)
@@ -5882,8 +5892,9 @@ class Service:
         """The whole-request mean since the first token (the old formula), kept so the two can be compared."""
         with self.status_lock:
             many = [dict(st) for st, _ in self.live_reqs.values()] or [dict(self.status)]
-        return sum(s["generated"] / max(1e-6, time.time() - s["first_token"]) for s in many
-                   if s.get("busy") and s.get("first_token"))
+        now = time.time()
+        return sum(s["generated"] / (now - s["first_token"]) for s in many
+                   if s.get("busy") and s.get("first_token") and s["generated"] >= 2 and now - s["first_token"] >= RATE_MIN_SPAN_S)
 
     def _prefill_tok_s_mean(self):
         """Engine-reported mean over newly read tokens, excluding the cached prefix."""
@@ -6534,9 +6545,10 @@ class Service:
         with self.status_lock:
             s = self.status if st is None else st
             s["generated"] = n
+            now = time.time()
             if s.get("first_token") is None:
-                s["first_token"] = time.time()
-            (self.rate if rate is None else rate).append((time.time(), n))   # the live rate's window (RATE_WINDOW_S)
+                s["first_token"] = now
+            (self.rate if rate is None else rate).append((now, n))   # the live rate's window (RATE_WINDOW_S)
             for ev in evs:
                 if ev.kind == "reasoning":
                     s["phase"] = "thinking"
@@ -6546,7 +6558,8 @@ class Service:
                     s["phase"], s["tool"] = f"writing a tool call: {ev.call.name}", ev.call.name
                 elif ev.kind == "tool_call":
                     s["phase"] = "tool call complete"
-                s["tail"] = ((s.get("tail") or "") + (ev.text or ""))[-600:]
+                if ev.text:
+                    s["tail"] = ((s.get("tail") or "") + ev.text)[-600:]
 
     def _progress(self, last_print, every=1.0, st=None):
         """A progress line in the server window every `every` seconds while a request runs."""
@@ -6671,7 +6684,10 @@ class Service:
         def cut(evs):
             """The events with the answer's text cut at a stop string (OpenAI stop, Anthropic stop_sequences), then
             through the tool-markup hold (a)."""
-            return hold.push(_cut(evs))
+            # Only requests with declared/history tools inspect reply_text(). Do not retain an
+            # additional Python string per output event across a long, tool-free generation.
+            events = _cut(evs)
+            return hold.push(events) if declared else events
 
         def _cut(evs):
             if stops is None:
@@ -7206,7 +7222,7 @@ class Service:
                             started = st.get("started", time.time())
                             cvec = (getattr(self.engine, "info", {}) or {}).get("cvec", 0)
                             loaded = str(cvec) not in ("0", "", "None")
-                            hit_rate = round(last["hits"] / last["lookups"], 3) if last.get("lookups") else None
+                            hit_rate = round(last["hits"] / last["lookups"], 3) if last.get("lookups") and last.get("hits") is not None else None
                             # #588: the share the GPU read over PCIe (--pcie-frac) or another GPU computed - not in
                             # the hit rate's lookups, which is the VRAM share of the rest (None: an older engine)
                             routed = (last.get("lookups") or 0) + (last.get("offloaded") or 0)
@@ -7356,7 +7372,8 @@ class Service:
                 rejected.append(entry)
         if stops is not None and stops.hit is None and stops.held:
             # the held tail was not a stop string after all
-            for ev in hold.push([Event("content", stops.flush())]):
+            tail = [Event("content", stops.flush())]
+            for ev in (hold.push(tail) if declared else tail):
                 yield "event", ev
         if image_prompt_tokens > len(ids):
             prompt_total = image_prompt_tokens

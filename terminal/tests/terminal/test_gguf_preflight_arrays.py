@@ -1,0 +1,72 @@
+"""A tokenizer's string arrays can dominate GGUF preview even though no string is needed."""
+import io
+import random
+import struct
+import unittest
+from unittest import mock
+
+from strata_control import gguf_preflight as gp
+from strata_control.profiles import ProfileError
+
+
+class Counted(io.BytesIO):
+    reads = seeks = 0
+
+    def read(self, *args):
+        self.reads += 1
+        return super().read(*args)
+
+    def seek(self, *args):
+        self.seeks += 1
+        return super().seek(*args)
+
+
+def packed(values):
+    return struct.pack("<IQ", 8, len(values)) + b"".join(struct.pack("<Q", len(v)) + v for v in values)
+
+
+class TokenizerArray(unittest.TestCase):
+    def check(self, data, count):
+        stream = Counted(data + b"next")
+        reader = gp._Reader(stream, len(data) + 4)
+        self.assertEqual(reader.value(9), (8, count))
+        self.assertEqual(reader.used, len(data))
+        self.assertEqual(stream.tell(), len(data))
+        self.assertEqual(stream.read(4), b"next")
+        return stream
+
+    def test_large_array_has_bounded_buffered_io(self):
+        count = 131072
+        data = struct.pack("<IQ", 8, count) + (struct.pack("<Q", 6) + b"abcdef") * count
+        stream = self.check(data, count)
+        self.assertLess(stream.reads, 128)
+        self.assertLess(stream.seeks, 128)
+
+    def test_length_split_at_all_alignment_offsets_and_large_skips(self):
+        for n in range(8):
+            with self.subTest(alignment=n):
+                values = [b"a" * n] + [b""] * 8191 + [b"x" * 100000, b"b", b""]
+                self.check(packed(values), len(values))
+
+    def test_some_strings_are_empty_or_non_utf8_or_all_are_empty(self):
+        randoms = random.Random(419)
+        self.check(packed([]), 0)
+        for n in (1, 2, 3, 4, 33, 129, 8191, 8192, 8193, 39817):
+            lengths = [randoms.randrange(80) for _ in range(n)]
+            self.check(packed([b"\xff" * k for k in lengths]), n)
+            self.check(packed([b""] * n), n)
+
+    def test_rejections_still_apply_inside_and_across_windows(self):
+        valid = packed([b"ab"] * 10000)
+        bad = [
+            valid[:-1],
+            valid[:-10],
+            struct.pack("<IQ", 8, gp.MAX_ARRAY_ITEMS + 1),
+            struct.pack("<IQQ", 8, 1, gp.MAX_STRING_BYTES + 1),
+            struct.pack("<IQ", 8, 8193) + struct.pack("<Q", 0) * 8192 + struct.pack("<Q", gp.MAX_STRING_BYTES + 1),
+        ]
+        for data in bad:
+            with self.assertRaises(ProfileError):
+                gp._Reader(io.BytesIO(data), len(data)).value(9)
+        with mock.patch.object(gp, "MAX_HEADER_BYTES", len(valid) - 1), self.assertRaises(ProfileError):
+            gp._Reader(io.BytesIO(valid), len(valid)).value(9)

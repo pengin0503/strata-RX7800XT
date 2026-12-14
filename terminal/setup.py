@@ -3804,7 +3804,17 @@ def mark_whole_unless_pinned(shards, hf: str | None, own: bool) -> None:
             warn(f"{s.name} is whole but its finish mark cannot be written ({e})")
 
 
-SHARD_NAME = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
+SHARD_NAME = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.I)
+
+
+def _picked_model_file(path: Path) -> Path:
+    """Keep a selected file intact; a split model starts at its first shard, preserving case on Linux."""
+    match = SHARD_NAME.search(path.name)
+    if match:
+        first = path.with_name(path.name[:match.start(1)] + "00001" + path.name[match.end(1):])
+        if first.is_file():
+            return first
+    return path
 
 
 def gguf_dir_shards(folder: Path, fam: dict, model: str) -> list[Path]:
@@ -3828,8 +3838,8 @@ def gguf_dir_shards(folder: Path, fam: dict, model: str) -> list[Path]:
     total = int(m.group(2)) if m else 1
     if not m or total < 1:
         return [first]
-    stem = first.name[:m.start()]
-    return [first.with_name("%s-%05d-of-%05d.gguf" % (stem, i, total)) for i in range(1, total + 1)]
+    stem, suffix = first.name[:m.start(1)], first.name[m.end(1):]
+    return [first.with_name(f"{stem}{i:05d}{suffix}") for i in range(1, total + 1)]
 
 
 # #444: the quantization in a GGUF's name (Unsloth's UD-IQ3_XXS, a K-quant's Q2_K_XL, a GSQ-RCO IQ3_S, ...)
@@ -10112,11 +10122,32 @@ def own_path_gguf_in(folder: Path) -> Path | None:
     """--gguf-dir for a family with an engine path of its own (one GGUF file): the folder's one model file when it is not under the
     published name (a renamed copy, another maker's build of the same model; #5869). The picture reader (mmproj*) and unfinished
     downloads (.part) do not count. None when there is not exactly one."""
+    from strata_control.models import is_primary_gguf
     try:
-        found = [p for p in sorted(Path(folder).glob("*.gguf")) if p.is_file() and not p.name.lower().startswith("mmproj")]
+        found = [p for p in Path(folder).iterdir() if is_primary_gguf(p.name) and p.is_file()]
     except OSError:
         return None
     return found[0] if len(found) == 1 else None
+
+
+def _own_model_file(folder: Path, published: str, local: bool) -> tuple[Path, Path | None]:
+    """Resolve the actual file before deciding whether to use the legacy .mix engine."""
+    from strata_control.models import _list_mix, ple_tables
+    gguf = folder / published
+    if _OWN_FIRST is not None and _OWN_FIRST.parent == folder and _OWN_FIRST.is_file():
+        gguf = _OWN_FIRST
+    elif not gguf.is_file() and folder.is_dir():
+        mixes = _list_mix(folder)
+        if len(mixes) > 1:
+            fail("more than one .mix model file; choose a single file with --model-path")
+        if mixes:
+            gguf = mixes[0]
+        elif local:
+            gguf = own_path_gguf_in(folder) or gguf
+    if gguf.suffix.lower() == ".mix":
+        tables = ple_tables(folder)
+        return gguf, tables[0] if tables else None
+    return gguf, None
 
 
 def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
@@ -10202,20 +10233,8 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
         warn(f"--kv {a.kv} is a Flash-Next memory format: {fam['title']} takes fp32, fp16, fp8 or fp4 - kept at its default (fp32)")
     folder = Path(a.gguf_dir) if a.gguf_dir else Path(a.models_dir) / tag
     published = fam["file"].format(q=model)           # the published file's name: its pinned size and SHA-256
-    gguf = folder / published
-    mix_files = sorted(folder.glob("*.mix")) if folder.is_dir() else []
-    is_mix = False
-    ple_file = None
-    if mix_files:
-        gguf = mix_files[0]
-        is_mix = True
-        ple_candidates = sorted(p for p in folder.glob("*.gguf") if "ple" in p.name.lower())
-        if ple_candidates:
-            ple_file = ple_candidates[0]
-    elif _OWN_FIRST is not None and _OWN_FIRST.parent == folder and _OWN_FIRST.is_file():
-        gguf = _OWN_FIRST                              # a custom build: the file the person picked, though the published one may be in the same folder
-    elif a.gguf_dir and not gguf.exists():
-        gguf = own_path_gguf_in(folder) or gguf        # #5869: the person's own file under another name (the importer checked its types)
+    gguf, ple_file = _own_model_file(folder, published, bool(a.gguf_dir))
+    is_mix = gguf.suffix.lower() == ".mix"
     size = fam["sha256"][published][0]
     part = gguf.with_name(gguf.name + ".part")
     def have(p: Path) -> bool:                         # --gguf-dir: the person's own file has no finish mark; verify_sha256 checks and writes it
@@ -12074,12 +12093,11 @@ def main() -> int:
             ap.error(f"--custom-label is for the model families Strata's engines run, not {a.family}: " + ", ".join(sorted(custom_models.SUPPORTED_FAMILIES)))
         a.custom_label = custom_models.clean_label(a.custom_label)
         a.custom_source = os.path.abspath(os.path.expanduser(str(a.gguf_dir)))
-        if Path(a.gguf_dir).is_file() and Path(a.gguf_dir).suffix.lower() == ".gguf" and a.family not in INKLING_FAMILIES:
-            global _OWN_FIRST                          # the picked GGUF file itself (its first shard): the file set is this one, not the one under a published name
-            _OWN_FIRST = Path(a.custom_source)
-            _shard = re.match(r"^(.+)-\d{5}-of-(\d{5})\.gguf$", _OWN_FIRST.name, re.I)
-            if _shard and (_OWN_FIRST.with_name(f"{_shard.group(1)}-00001-of-{_shard.group(2)}.gguf")).is_file():
-                _OWN_FIRST = _OWN_FIRST.with_name(f"{_shard.group(1)}-00001-of-{_shard.group(2)}.gguf")
+        chosen = Path(a.custom_source)
+        if chosen.is_file() and ((chosen.suffix.lower() == ".gguf" and a.family not in INKLING_FAMILIES) or
+                                 (chosen.suffix.lower() == ".mix" and a.family == "qwen36")):
+            global _OWN_FIRST
+            _OWN_FIRST = _picked_model_file(chosen)
             a.gguf_dir = str(_OWN_FIRST.parent)
     if getattr(a, "gguf_dir", None):                   # the person's own files: their finish marks go to Strata's marks/, never beside them
         own_files_in(a.gguf_dir)

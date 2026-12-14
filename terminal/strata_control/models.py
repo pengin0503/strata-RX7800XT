@@ -20,6 +20,8 @@ import os
 import re
 import stat
 import sys
+from collections import deque
+from functools import lru_cache
 from pathlib import Path
 
 from strata_control import custom_models, discovery, strata_manifest
@@ -75,11 +77,10 @@ def resolve_install(override: str | None = None) -> tuple[Path, str]:
 
 def all_installs(override: str | None = None) -> list[tuple[Path, str]]:
     """Every folder with run configs, main one first: what `strata models list` shows and what the launch screens read."""
-    directory, source = resolve_install(override)
-    if source == "explicit":
-        return [(directory, source)]
+    if override or os.environ.get("STRATA_INSTALL_DIR") is not None:
+        return [resolve_install(override)]
     found = [(p.path, p.source) for p in discovery.places(here=ROOT)]
-    return found or [(directory, source)]
+    return found or [(discovery.app_install_dir(), "default")]
 
 
 def install_dir(override: str | None = None) -> Path:
@@ -197,9 +198,10 @@ def _inspect_one(model_id: str, path: Path) -> tuple[dict, dict]:
 
 
 def list_installed(override: str | None = None) -> dict:
-    directory, source = resolve_install(override)
     places = all_installs(override)
+    directory, source = places[0]
     models = []
+    seen_ids: set[str] = set()
     for place, place_source in places:
         try:
             entries = _paths(place) if place.is_dir() else []
@@ -208,8 +210,9 @@ def list_installed(override: str | None = None) -> dict:
                            "execution_compatibility": "unverified"})
             continue
         for model_id, path in entries:
-            if any(m.get("id") == model_id for m in models):
+            if model_id in seen_ids:
                 continue                                   # the same model in a later place: the main one wins
+            seen_ids.add(model_id)
             try:
                 summary, _ = _inspect_one(model_id, path)
             except ProfileError as exc:
@@ -264,35 +267,54 @@ def _gguf_header(path: Path) -> dict:
             "gguf_version": version}
 
 
-def _candidate_selection(shards: list[Path]) -> dict | None:
-    fingerprint_file = ROOT / "data" / "gguf_fingerprints.json"
+@lru_cache(maxsize=1)
+def _fingerprint_index(path: Path, identity: tuple[int, ...]) -> tuple[dict, dict]:
+    """A preview can check hundreds of file sets. Rebuild on catalog replacement or edit, never cache a mutable selection."""
+    catalog = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(catalog, dict):
+        return {}, {}
+    by_names = {}
+    for selection in sorted(SUPPORTED_SELECTIONS):
+        row = catalog.get(selection)
+        expected = row.get("files") if isinstance(row, dict) else None
+        if isinstance(expected, list) and expected:
+            by_names.setdefault(frozenset(Path(name).name for name in expected), selection)
+    return catalog, by_names
+
+
+def _fingerprints() -> tuple[dict, dict]:
+    path = ROOT / "data" / "gguf_fingerprints.json"
     try:
-        if fingerprint_file.stat().st_size > 128 * 1024:
+        info = path.stat()
+        if info.st_size > 128 * 1024:
             raise ProfileError("model fingerprint catalog exceeds 128 KiB", 5)
-        catalog = json.loads(fingerprint_file.read_text(encoding="utf-8"))
+        return _fingerprint_index(path, (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    except ProfileError:
+        raise
     except (OSError, UnicodeError, ValueError):
         raise ProfileError("model fingerprint catalog is unavailable", 5) from None
-    names = {item.name for item in shards}
-    for selection in sorted(SUPPORTED_SELECTIONS):
-        row = catalog.get(selection) if isinstance(catalog, dict) else None
-        expected = row.get("files") if isinstance(row, dict) else None
-        if isinstance(expected, list) and expected and names == {Path(name).name for name in expected}:
-            family, model = selection.split("/", 1)
-            expected_experts = row.get("expert_bytes")
-            return {"family": family, "model": model, "basis": "known_shard_names_only",
-                    "expected_expert_types": sorted(expected_experts) if isinstance(expected_experts, dict) else [],
-                    "expected_tensor_count": row.get("tensors") if type(row.get("tensors")) is int else None,
-                    "setup_args_hint": ["--family", family, "--model", model,
-                                        "--gguf-dir", str(shards[0].parent)]}
-    return None
+
+
+def _candidate_selection(shards: list[Path]) -> dict | None:
+    catalog, by_names = _fingerprints()
+    selection = by_names.get(frozenset(item.name for item in shards))
+    if selection is None:
+        return None
+    family, model = selection.split("/", 1)
+    row = catalog[selection]
+    expected_experts = row.get("expert_bytes")
+    return {"family": family, "model": model, "basis": "known_shard_names_only",
+            "expected_expert_types": sorted(expected_experts) if isinstance(expected_experts, dict) else [],
+            "expected_tensor_count": row.get("tensors") if type(row.get("tensors")) is int else None,
+            "setup_args_hint": ["--family", family, "--model", model, "--gguf-dir", str(shards[0].parent)]}
 
 
 def _candidate_by_header(shards: list[Path], tensors: int, payload: int, experts: set[str]) -> dict | None:
     """A file set whose NAME setup does not know (renamed, or downloaded elsewhere) but whose header is exactly a known one: the same tensor
     count, the same payload size and the same expert formats as a row of the fingerprint table."""
     try:
-        catalog = json.loads((ROOT / "data" / "gguf_fingerprints.json").read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError):
+        catalog, _ = _fingerprints()
+    except ProfileError:
         return None
     for selection in sorted(SUPPORTED_SELECTIONS):
         row = catalog.get(selection) if isinstance(catalog, dict) else None
@@ -406,7 +428,7 @@ def _list_strata(folder: Path) -> tuple[list[Path], list[str]]:
                 if not low.endswith(".strata"):
                     continue
                 try:
-                    is_file = entry.is_file() or entry.is_symlink()
+                    is_file = entry.is_file()
                 except OSError:
                     is_file = False
                 if not is_file:
@@ -565,9 +587,9 @@ def known_set_by_header(first_shard: Any) -> str | None:
         match = SHARD.match(path.name)
         if match:
             total = int(match.group(3))
-            if not 1 <= total <= MAX_IMPORT_SHARDS:
+            if not 1 <= int(match.group(2)) <= total <= MAX_IMPORT_SHARDS:
                 return None
-            shards = [path.with_name(f"{match.group(1)}-{i:05d}-of-{total:05d}.gguf") for i in range(1, total + 1)]
+            shards = [path.with_name(f"{match.group(1)}-{i:05d}{path.name[match.end(2):]}") for i in range(1, total + 1)]
             if not all(p.is_file() for p in shards):
                 return None
         else:
@@ -593,8 +615,8 @@ def _candidate_by_layout(shards: list[Path], tensors: int, payload: int, experts
     (#3651 #3777): the closest row by expert formats, then by size. Strata uses the files as that model and says so; it never refuses a
     working file for not being on the list (recommend, never force)."""
     try:
-        catalog = json.loads((ROOT / "data" / "gguf_fingerprints.json").read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError):
+        catalog, _ = _fingerprints()
+    except ProfileError:
         return None
     best = None
     for selection in sorted(SUPPORTED_SELECTIONS):
@@ -787,6 +809,16 @@ DRAFT_LAYER = re.compile(r"mtp[-_][a-z0-9_.-]*\.gguf")
 INKLING_AUX_GGUF = re.compile(r"(?:dspark|imatrix)[a-z0-9_.-]*\.gguf")
 
 
+# Match a PLE table by token and suffix, not a substring such as "ple" in Apple.gguf.
+PLE_TABLE = re.compile(r"(?:.*[-_.])?ple(?:[-_.](?:i?q[0-9][a-z0-9_.-]*|bf16|f16|f32|fp8))?\.gguf", re.I)
+
+
+def is_primary_gguf(name: str) -> bool:
+    low = name.lower()
+    return (low.endswith(".gguf") and not low.startswith("mmproj") and not DRAFT_LAYER.fullmatch(low)
+            and not INKLING_AUX_GGUF.fullmatch(low) and not PLE_TABLE.fullmatch(low))
+
+
 def _list_gguf(folder: Path) -> tuple[list[Path], list[str], bool]:
     """(model files, picture-reader file names, cut) of one folder. A link to a file counts (it is followed when read); a name that
     only ends in .gguf but is a folder does not."""
@@ -800,7 +832,7 @@ def _list_gguf(folder: Path) -> tuple[list[Path], list[str], bool]:
                 if not low.endswith(".gguf"):
                     continue
                 try:
-                    is_file = entry.is_file() or entry.is_symlink()
+                    is_file = entry.is_file()
                 except OSError:
                     is_file = False
                 if not is_file:
@@ -808,8 +840,8 @@ def _list_gguf(folder: Path) -> tuple[list[Path], list[str], bool]:
                 if low.startswith("mmproj"):
                     readers.append(entry.name)
                     continue
-                if DRAFT_LAYER.fullmatch(low) or INKLING_AUX_GGUF.fullmatch(low):
-                    continue                          # Strata's own draft layer (mtp-q2_0.gguf) or Inkling dspark/imatrix is not a second model (#4693)
+                if not is_primary_gguf(low):
+                    continue                          # A PLE table, drafter or imatrix is not a second model (#4693)
                 if len(shards) >= MAX_LISTED:
                     cut = True
                     break
@@ -824,9 +856,9 @@ def _folders_with_models(root: Path) -> list[Path]:
     breadth first, `TREE_DEPTH` levels deep. A folder with models is not searched further."""
     found: list[Path] = []
     seen: set[str] = set()
-    queue = [(root, 0)]
+    queue = deque([(root, 0)])
     while queue and len(seen) < MAX_TREE_DIRS:
-        folder, depth = queue.pop(0)
+        folder, depth = queue.popleft()
         try:
             key = os.path.normcase(os.path.realpath(folder))
         except OSError:
@@ -834,25 +866,26 @@ def _folders_with_models(root: Path) -> list[Path]:
         if key in seen:
             continue
         seen.add(key)
+        children = []
         try:
             with os.scandir(folder) as scan:
-                entries = sorted(scan, key=lambda e: e.name.lower())
+                for entry in scan:
+                    low = entry.name.lower()
+                    try:
+                        if ((is_primary_gguf(low) or low.endswith(".mix") or
+                             (low.endswith(".strata") and "vision" not in low and "engram" not in low))
+                                and entry.is_file()):
+                            found.append(folder)
+                            break
+                        if depth < TREE_DEPTH and not low.startswith(".") and low not in SKIP_DIRS and entry.is_dir():
+                            children.append(entry)
+                    except OSError:
+                        continue
+                else:
+                    # Sort directories only. A large folder of weights need not be buffered or sorted.
+                    queue.extend((Path(e.path), depth + 1) for e in sorted(children, key=lambda e: e.name.lower()))
         except OSError:
             continue
-        if any((e.name.lower().endswith(".gguf") and not e.name.lower().startswith("mmproj")
-                and not DRAFT_LAYER.fullmatch(e.name.lower()) and not INKLING_AUX_GGUF.fullmatch(e.name.lower()))
-               or (e.name.lower().endswith(".strata") and "vision" not in e.name.lower() and "engram" not in e.name.lower())
-               for e in entries):
-            found.append(folder)
-            continue
-        if depth >= TREE_DEPTH:
-            continue
-        for e in entries:
-            try:
-                if e.is_dir() and not e.name.startswith(".") and e.name.lower() not in SKIP_DIRS:
-                    queue.append((Path(e.path), depth + 1))
-            except OSError:
-                continue
     return found
 
 
@@ -915,12 +948,10 @@ def own_path_problem(picked: str) -> tuple[str, str] | None:
             return (f"This {kind} does not exist: {path}.",
                     "Check the spelling, and that the drive or folder is connected (in Docker or a virtual machine it has to be shared with it). "
                     "Nothing was downloaded or changed.")
-        if path.is_dir():
-            has_files = any(entry.name.lower().endswith((".gguf", ".strata", ".mix")) for entry in os.scandir(path))
-            if not has_files and not _folders_with_models(path):
-                return (f"There are no .gguf or .strata model files in {path}, nor in the folders inside it.",
-                        "Point it at the folder that holds the model's .gguf or .strata files (names like ...-00001-of-00002.gguf), or at one of the files. "
-                        "Nothing was downloaded or changed.")
+        if path.is_dir() and not _folders_with_models(path):
+            return (f"There are no .gguf or .strata model files in {path}, nor in the folders inside it.",
+                    "Point it at the folder that holds the model's .gguf or .strata files (names like ...-00001-of-00002.gguf), or at one of the files. "
+                    "Nothing was downloaded or changed.")
     except OSError:
         return None
     return None
@@ -928,19 +959,34 @@ def own_path_problem(picked: str) -> tuple[str, str] | None:
 
 def _list_mix(folder: Path) -> list[Path]:
     try:
-        return sorted([p for p in folder.iterdir() if p.is_file() and p.name.lower().endswith(".mix")], key=lambda p: p.name.lower())
+        with os.scandir(folder) as scan:
+            return sorted((Path(e.path) for e in scan if e.name.lower().endswith(".mix") and e.is_file()),
+                          key=lambda p: p.name.lower())
     except OSError:
         return []
 
 
-def _plan_import_mix(path: Path, is_dir: bool) -> dict:
-    folder = path if is_dir else path.parent
-    mix_files = _list_mix(folder) if is_dir else [path]
-    if not mix_files:
-        raise ProfileError("no .mix files found at the model import path", 5)
+def ple_tables(folder: Path) -> list[Path]:
+    return sorted((p for p in folder.iterdir() if PLE_TABLE.fullmatch(p.name) and p.is_file()), key=lambda p: p.name.lower())
+
+
+def _plan_import_mix(path: Path, mix_files: list[Path], alternatives: list[dict] | None = None) -> dict:
     primary = mix_files[0]
-    total_bytes = sum(p.stat().st_size for p in mix_files)
-    ple_files = sorted([p.name for p in folder.iterdir() if p.is_file() and "ple" in p.name.lower() and p.name.lower().endswith(".gguf")]) if folder.is_dir() else []
+    folder = primary.parent
+    try:
+        total_bytes = sum(p.stat().st_size for p in mix_files)
+        ple_files = [p.name for p in ple_tables(folder)]
+    except OSError:
+        raise ProfileError("cannot inspect .mix model files", 5) from None
+    ambiguous = len(mix_files) > 1 or bool(alternatives)
+    holds = []
+    if ambiguous:
+        holds = [{"file": p.name, "files": 1, "folder": str(p.parent), "family": "qwen36", "model": "UD-Q4_K_XL"}
+                 for p in mix_files] + (alternatives or [])
+        messages = [f"The folder holds {len(holds)} models: " + "; ".join(h["file"] for h in holds[:8]) +
+                    ". Choose the .mix or .gguf file you want."]
+    else:
+        messages = [f"Detected .mix model: {primary.name}" + (f" (PLE: {ple_files[0]})" if ple_files else "")]
     candidate = {
         "family": "qwen36",
         "family_title": "Qwen4-35B-A3B (mix-s)",
@@ -949,24 +995,25 @@ def _plan_import_mix(path: Path, is_dir: bool) -> dict:
         "suggested_label": primary.stem,
     }
     return {
+        "source": str(path), "scope": "local_mix_candidate", "file_kind": "mix", "custom": not ambiguous,
         "model_dir": str(folder),
         "file_count": len(mix_files),
         "total_bytes": total_bytes,
         "files": [p.name for p in mix_files],
         "metadata": {},
-        "candidate_selection": candidate,
-        "plain_issues": [],
+        "candidate_selection": None if ambiguous else candidate,
+        "plain_issues": [plain_issue("multiple_model_groups")] if ambiguous else [],
         "observed_expert_types": [],
         "observed_tensor_count": 0,
         "ignored_auxiliary_files": ple_files,
         "projectors": [],
-        "messages": [f"Detected .mix model: {primary.name}" + (f" (PLE: {ple_files[0]})" if ple_files else "")],
+        "messages": messages,
         "already_set_up": None,
         "reads_pictures": False,
-        "folder_holds": [],
+        "folder_holds": holds,
         "missing_shards": [],
-        "file_set_status": "plausible",
-        "issues": [],
+        "file_set_status": "invalid_or_incomplete" if ambiguous else "plausible",
+        "issues": ["multiple_model_groups"] if ambiguous else [],
         "adoption_status": "requires_architecture_quantization_tokenizer_and_engine_checks",
         "execution_compatibility": "unverified",
         "would_write": False,
@@ -996,10 +1043,10 @@ def plan_import(raw_path: str) -> dict:
     issues: list[str] = []
     missing_shards: list[str] = []
     if stat.S_ISDIR(details.st_mode):
+        shards, ignored_auxiliary, cut = _list_gguf(path)
         mix_here = _list_mix(path)
         if mix_here:
-            return _plan_import_mix(path, is_dir=True)
-        shards, ignored_auxiliary, cut = _list_gguf(path)
+            return _plan_import_mix(path, mix_here, _holds([(path, _split_groups(shards))]))
         if cut:
             notes.append(f"This folder holds more than {MAX_LISTED} GGUF files; only the first {MAX_LISTED} were looked at.")
         if not shards:
@@ -1009,10 +1056,17 @@ def plan_import(raw_path: str) -> dict:
             places = _folders_with_models(path)
             if not places:
                 raise ProfileError("no GGUF files found at the model import path (or in the folders inside it)", 5)
-            if all(not _list_gguf(place)[0] for place in places):
-                if len(places) == 1:
-                    return _plan_import_strata(places[0], is_dir=True)
-            scanned = [(place, *_list_gguf(place)[:2]) for place in places if _list_gguf(place)[0]]
+            scanned = []
+            mixes = []
+            for place in places:
+                files, readers, truncated = _list_gguf(place)
+                if files:
+                    scanned.append((place, files, readers))
+                    if truncated:
+                        notes.append(f"Only the first {MAX_LISTED} GGUF files in {place} were looked at.")
+                mixes.extend(_list_mix(place))
+            if mixes:
+                return _plan_import_mix(path, mixes, _holds([(p, _split_groups(f)) for p, f, _ in scanned]))
             if not scanned:
                 return _plan_import_strata(places[0], is_dir=True)
             usable = [(place, files, readers, members) for place, files, readers in scanned
@@ -1028,7 +1082,7 @@ def plan_import(raw_path: str) -> dict:
                 else:
                     notes.append(f"The model files are in {place}.")
     elif stat.S_ISREG(details.st_mode) and path.name.lower().endswith(".mix"):
-        return _plan_import_mix(path, is_dir=False)
+        return _plan_import_mix(path, [path])
     elif stat.S_ISREG(details.st_mode) and path.name.lower().endswith(".strata"):
         return _plan_import_strata(path, is_dir=False)
     elif stat.S_ISREG(details.st_mode) and path.name.lower().endswith(".gguf"):
@@ -1041,6 +1095,8 @@ def plan_import(raw_path: str) -> dict:
         if path.name.lower().startswith("mmproj"):
             raise ProfileError("this is a picture reader (mmproj), not a model. Choose the model's own "
                                ".gguf file; Strata finds the reader next to it", 5)
+        if PLE_TABLE.fullmatch(path.name):
+            raise ProfileError("this is a PLE table, not a model. Choose the model's own .gguf or .mix file", 5)
         if INKLING_AUX_GGUF.fullmatch(path.name.lower()) or DRAFT_LAYER.fullmatch(path.name.lower()):
             raise ProfileError("this is a drafter or calibration file, not a model. Choose the model's own "
                                ".gguf file; Strata finds helper files next to it", 5)
@@ -1049,8 +1105,11 @@ def plan_import(raw_path: str) -> dict:
             total = int(match.group(3))
             if not 1 <= total <= MAX_IMPORT_SHARDS:
                 raise ProfileError("GGUF shard count must be in 1..128", 5)
-            shards = [path.with_name(f"{match.group(1)}-{i:05d}-of-{total:05d}.gguf")
-                      for i in range(1, total + 1)]
+            if not 1 <= int(match.group(2)) <= total:
+                raise ProfileError("GGUF shard number is outside the declared set", 5)
+            # The set of *observed* shards must not include generated names of absent siblings.
+            siblings = (path.with_name(f"{match.group(1)}-{i:05d}{path.name[match.end(2):]}") for i in range(1, total + 1))
+            shards = [p for p in siblings if p == path or p.is_file()]
         else:
             shards = [path]
     else:
@@ -1075,15 +1134,13 @@ def plan_import(raw_path: str) -> dict:
     if len(groups) == 1 and "multiple_model_groups" not in issues:
         (_, total), members = next(iter(groups.items()))
         found = {int(m.group(2)) for m in (SHARD.fullmatch(item.name) for item in members) if m} or {1}
-        if total > MAX_IMPORT_SHARDS or found != set(range(1, total + 1)):
+        if total > MAX_IMPORT_SHARDS or len(members) != total or found != set(range(1, total + 1)):
             issues.append("incomplete_or_invalid_shard_set")
             sample = next((SHARD.fullmatch(item.name) for item in members if SHARD.fullmatch(item.name)), None)
             if sample and total <= MAX_IMPORT_SHARDS:        # #3478: name the files that are not there
-                missing_shards = [f"{sample.group(1)}-{i:05d}-of-{total:05d}.gguf" for i in range(1, total + 1) if i not in found]
+                missing_shards = [f"{sample.group(1)}-{i:05d}{sample.string[sample.end(2):]}" for i in range(1, total + 1) if i not in found]
     files = []
     for item in shards:
-        if missing_shards and not item.exists():
-            continue                                         # a shard that is named only to be reported missing has no header to read
         try:
             files.append(_gguf_header(item))
         except ProfileError as exc:
@@ -1092,12 +1149,15 @@ def plan_import(raw_path: str) -> dict:
     observed_experts: set[str] = set()
     observed_tensor_count = 0
     observed_payload = 0
-    if files and not issues:
+    # A missing sibling must not hide a damaged header on the shard the user did supply.
+    if files and (not issues or (missing_shards and issues == ["incomplete_or_invalid_shard_set"])):
         for item in shards:
             try:
                 inspected = inspect_metadata(item)
             except ProfileError as exc:
                 issues.append(f"{item.name}: {exc}")
+                continue
+            if missing_shards:
                 continue
             if metadata is None:
                 metadata = inspected

@@ -63,6 +63,27 @@ class _Reader:
         except UnicodeError:
             raise ProfileError("GGUF metadata has invalid UTF-8", 5) from None
 
+    def skip_strings(self, count: int) -> None:
+        """Skip GGUF tokenizer strings in bounded windows; never prefetch past the end of a valid array.
+
+        Each remaining string occupies at least its eight-byte length. A window of at most
+        8 * count bytes (including a split length from the last window) therefore stays inside
+        the array. A body spanning a window is skipped, not allocated or decoded.
+        """
+        tail = b""
+        while count:
+            window = tail + self.take(min(65536, count * 8) - len(tail))
+            pos = 0
+            while pos + 8 <= len(window):
+                size = struct.unpack_from("<Q", window, pos)[0]
+                if size > MAX_STRING_BYTES:
+                    raise ProfileError("GGUF metadata string is too large to inspect", 5)
+                count -= 1
+                pos += 8 + size
+            if pos > len(window):
+                self.skip(pos - len(window))
+            tail = window[pos:]                        # 0..7 bytes of the next length
+
     def value(self, kind: int, *, capture: bool = False) -> object:
         if kind == 8:
             return self.string(capture=capture)
@@ -71,8 +92,7 @@ class _Reader:
             if count > MAX_ARRAY_ITEMS:
                 raise ProfileError("GGUF metadata array exceeds the inspection limit", 5)
             if element_type == 8:
-                for _ in range(count):
-                    self.string()
+                self.skip_strings(count)
             elif element_type in SCALAR_BYTES:
                 self.skip(count * SCALAR_BYTES[element_type])
             else:

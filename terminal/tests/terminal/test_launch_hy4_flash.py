@@ -174,7 +174,14 @@ def test_import_without_a_known_backend_says_nvidia_too(tmp_path, monkeypatch):
     assert "hy4_flash_gguf_needs_nvidia" in models.plan_import(str(path))["issues"]
 
 
-def test_local_runner_writes_real_config_and_plan_is_read_only():
+@pytest.fixture
+def cuda_gguf_host(monkeypatch):
+    # These launch fixtures emulate an NVIDIA build independently of the actual host GPU.
+    monkeypatch.setenv("STRATA_ENGINE_BACKEND", "cuda")
+    monkeypatch.setattr(hy4_flash, "installed_engine", lambda: None)
+
+
+def test_local_runner_writes_real_config_and_plan_is_read_only(cuda_gguf_host):
     with Home() as home:
         cat = catalog()
         assert cat.resolve("q4_k_m", "hy4-flash") == ("hy4-flash", "Q4_K_M")
@@ -217,7 +224,7 @@ def test_local_runner_writes_real_config_and_plan_is_read_only():
         assert "--engine-path" in S.flags_text(s)
 
 
-def test_native_sq_and_local_gguf_route_to_their_own_engines():
+def test_native_sq_and_local_gguf_route_to_their_own_engines(cuda_gguf_host):
     with Home() as home:
         cat = catalog()
         native = home.base / "Hy4-Flash-SQ-64.strata"
@@ -452,7 +459,7 @@ def test_feature_detection_does_not_execute_engine(tmp_path):
     assert hy4_flash.runtime_capabilities(str(tmp_path / "missing")) == set()
 
 
-def test_runner_default_config_matches_plan_and_keeps_overrides():
+def test_runner_default_config_matches_plan_and_keeps_overrides(cuda_gguf_host):
     with Home() as home:
         cat = catalog()
         model = home.base / "model.gguf"
@@ -800,8 +807,12 @@ def test_the_launch_catalog_starts_hy4_flash_gguf_at_128k_like_every_model():
 
 def test_hy4_flash_uses_free_memory_without_changing_physical_gpu_identity():
     card = dict(index=0, vendor="nvidia", name="NVIDIA GeForce RTX 4090", vram_gb=48, driver="580")
-    with mock.patch.object(hy4_flash.subprocess, "check_output", return_value="12280\n"):
+    with mock.patch.object(hy4_flash.subprocess, "Popen") as popen:
+        process = popen.return_value.__enter__.return_value
+        process.returncode = 0
+        process.communicate.return_value = ("12280\n", None)
         assert hy4_flash.available_vram_gib(card) == 12280 / 1024
+        process.communicate.assert_called_once_with(timeout=3)
     assert hy4_flash.is_48g_4090(card)
 
 

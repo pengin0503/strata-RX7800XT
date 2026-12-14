@@ -6086,12 +6086,12 @@ class MacTelemetry(unittest.TestCase):
         g = self._reader()
         self.assertTrue(g.ok())
         self.assertEqual(g.name(), "Apple M1 Max")
-        with mock.patch("serve.telemetry.metal_working_set", lambda: WORKING_SET):
+        with mock.patch("serve.telemetry_apple.metal_working_set", lambda: WORKING_SET):
             self.assertEqual(g.read(), {"util": 76, "mem_used": 13384105984, "mem_total": WORKING_SET})
         # the second accelerator is index 1: the older chips' renderer/tiler-only utilization is the fallback
         g1 = self._reader(1)
         self.assertTrue(g1.ok())
-        with mock.patch("serve.telemetry.metal_working_set", lambda: WORKING_SET):
+        with mock.patch("serve.telemetry_apple.metal_working_set", lambda: WORKING_SET):
             self.assertEqual(g1.read()["util"], 3)          # the renderer, the higher of the two
             self.assertEqual(g1.name(), "Apple M2 Ultra")
         self.assertFalse(self._reader(5).ok())
@@ -6117,7 +6117,7 @@ class MacTelemetry(unittest.TestCase):
                 try:
                     self.assertEqual(t2.static["gpu_name"], "Apple M1 Max")
                     self.assertIn("powermetrics", t2.static["gpu_note"])
-                    with mock.patch("serve.telemetry.metal_working_set", lambda: WORKING_SET):
+                    with mock.patch("serve.telemetry_apple.metal_working_set", lambda: WORKING_SET):
                         s = t2.sample()
                     self.assertEqual(s["gpu_util"], 76)
                     self.assertEqual(s["gpu_mem_used"], 13384105984)
@@ -6530,7 +6530,8 @@ class ImageSources(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "x.png"
             f.write_bytes(b"x")
-            with mock.patch.object(Path, "read_bytes", side_effect=PermissionError("denied")),                     self.assertRaisesRegex(ValueError, "could not be read from"):
+            with mock.patch("serve.server.os.open", side_effect=PermissionError("denied")), \
+                    self.assertRaisesRegex(ValueError, "could not be read from"):
                 Vision.load(str(f))
 
     def test_a_url_is_read_up_to_the_cap(self):
@@ -6559,7 +6560,12 @@ class ImageSources(unittest.TestCase):
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         try:
-            with mock.patch.object(server, "IMAGE_URL_MAX", 1000):
+            # Loopback is now refused. Pin this test fixture only while exercising the independent byte cap.
+            with self.assertRaisesRegex(ValueError, "loopback"):
+                server.Vision.load(base + "/small")
+            route = ("127.0.0.1", httpd.server_address[1], ["127.0.0.1"])
+            with mock.patch.object(server, "IMAGE_URL_MAX", 1000), \
+                    mock.patch.object(server.Vision, "_validate_public_http_url", return_value=route):
                 for q in ("", "?length"):
                     with self.subTest(q=q):
                         self.assertEqual(server.Vision.load(base + "/small" + q), b"x" * 100)
@@ -7059,6 +7065,7 @@ class LazyVision(unittest.TestCase):
 
         class Proc:
             def __init__(self):
+                self.pid = -1  # lifeline.release looks up a watcher by process id
                 self.stdin = io.StringIO()
                 self.stdout = io.StringIO("READY 1" + chr(10) if ready else "oops" + chr(10))
                 self.killed = False
@@ -7103,7 +7110,11 @@ class LazyVision(unittest.TestCase):
 
         def popen(what, args, **kw):
             class P:
+                pid = -1
                 stdin, stdout, killed = io.StringIO(), io.StringIO("oops" + chr(10)), False
+
+                def poll(self):
+                    return None
 
                 def kill(self):
                     P.killed = True
@@ -7132,6 +7143,7 @@ class VisionShutdown(unittest.TestCase):
             v.dir = d
 
             class Proc:
+                pid = -1
                 stdin = io.StringIO()
                 stdout = None
 
@@ -7297,13 +7309,16 @@ class UntimedReads(unittest.TestCase):
             self.killed = True
             self.release.set()
 
+        def close(self):
+            self.release.set()
+
     def test_vision_encode_read_times_out(self):
         import serve.server as server
         silent = self.Silent()
         v = server.Vision.__new__(server.Vision)
         v.dir, v.lock, v.cache = Path(tempfile.mkdtemp(prefix="strata-vision-test-")), threading.Lock(), {}
         v.stopped = False
-        v.proc = SimpleNamespace(stdin=io.StringIO(), stdout=silent, kill=silent.kill, poll=lambda: 1 if silent.killed else None)
+        v.proc = SimpleNamespace(pid=-1, stdin=io.StringIO(), stdout=silent, kill=silent.kill, poll=lambda: 1 if silent.killed else None)
         try:
             with mock.patch.object(server, "VISION_ENCODE_S", 0.3), \
                     mock.patch.object(server.Vision, "load", return_value=b""),                     mock.patch.object(server.Vision, "normalize", return_value=b"png"):
@@ -7319,7 +7334,7 @@ class UntimedReads(unittest.TestCase):
     def test_vision_ready_read_times_out(self):
         import serve.server as server
         silent = self.Silent()
-        proc = SimpleNamespace(stdin=io.StringIO(), stdout=silent, kill=silent.kill, poll=lambda: None)
+        proc = SimpleNamespace(pid=-1, stdin=io.StringIO(), stdout=silent, kill=silent.kill, poll=lambda: None)
         v = server.Vision.__new__(server.Vision)
         v.spawn = (["strata-vision"], None, None)
         v.dir = Path(tempfile.mkdtemp(prefix="strata-vision-test-"))

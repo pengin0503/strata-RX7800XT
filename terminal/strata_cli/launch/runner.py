@@ -304,24 +304,30 @@ def _inside(path: Path, folder: Path) -> bool:
     return a == b or a.startswith(b.rstrip("\\/") + os.sep)
 
 
+def _mix_inputs(cfg: dict) -> tuple[str, str]:
+    """Legacy MIX uses top-level paths instead of the native argv. Keep these aliases in sync with prepare_mix_serve_launch."""
+    model = str(cfg.get("model") or cfg.get("mix_model") or "")
+    if model.lower().endswith(".mix") or cfg.get("engine_kind") == "strata-mix" or str(cfg.get("arch")).endswith("_mix1"):
+        return model, str(cfg.get("ple") or cfg.get("ple_path") or "")
+    return "", ""
+
+
 def files_present(cfg: dict) -> list[str]:
-    """The model files a run config names that are missing (empty list: all there)."""
-    missing = []
-    for tok in cfg.get("args") or []:
-        if isinstance(tok, str) and tok.lower().endswith((".gguf", ".strata")) and not Path(tok).exists():
-            missing.append(tok)                               # (.strata: Hy4-Flash's build and its Engram shard)
-    for flag in ("--pack", "--mtp"):
-        args = [str(a) for a in cfg.get("args") or []]
-        if flag == "--mtp" and cfg.get("arch") == "hy4-flash":
-            continue  # hy4-flash takes a boolean flag; the next token is not a draft pack path.
-        if flag == "--mtp" and flag in args and args.index(flag) + 1 < len(args) and args[args.index(flag) + 1].isdigit():
-            continue                                      # Qwen3.6: a number is the draft depth, not a folder (#3298)
-        if flag in args and args.index(flag) + 1 < len(args) and not Path(args[args.index(flag) + 1]).exists():
-            missing.append(args[args.index(flag) + 1])
+    """The model files a run config names that are missing, each checked once (Swift can reuse shard 1 as PLE)."""
+    args = [str(a) for a in cfg.get("args") or []]
+    files = [arg for arg in args if arg.lower().endswith((".gguf", ".strata", ".mix"))]
+    files.extend(path for path in _mix_inputs(cfg) if path)
+    for i, flag in enumerate(args[:-1]):
+        if flag not in ("--pack", "--mtp"):
+            continue
+        value = args[i + 1]
+        if flag == "--mtp" and (cfg.get("arch") == "hy4-flash" or value.isdigit()):
+            continue                             # a boolean or draft depth, not a folder (#3298)
+        files.append(value)
     vision = cfg.get("vision")
-    if isinstance(vision, dict) and vision.get("mmproj") and not Path(str(vision["mmproj"])).exists():
-        missing.append(str(vision["mmproj"]))                 # the picture reader's file: setup fetches it again
-    return missing
+    if isinstance(vision, dict) and vision.get("mmproj"):
+        files.append(str(vision["mmproj"]))
+    return [name for name in dict.fromkeys(files) if not Path(name).exists()]
 
 
 def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
@@ -1618,11 +1624,24 @@ class Runner:
             if s.model_path:
                 want = Path(s.model_path).expanduser().resolve()
                 folder = want if want.is_dir() else want.parent
-                model_files = [Path(a) for a in args if a.lower().endswith((".gguf", ".strata"))]
-                if not model_files or not all(_inside(g.resolve(), folder) for g in model_files):
+                # A helper (PLE, projector, MTP) is never proof the requested file is the loaded model.
+                # Conversely a helper on another volume need not force setup on every launch.
+                mix, _ = _mix_inputs(cfg)
+                primary = [mix] if mix else [args[i + 1] for i, arg in enumerate(args[:-1]) if arg == "--native"]
+                if not primary:
+                    primary = [a for a in args if a.lower().endswith((".gguf", ".strata", ".mix"))]
+                model_files = [Path(a).expanduser().resolve() for a in dict.fromkeys(primary)]
+                if not model_files or not all(_inside(g, folder) for g in model_files):
                     return False
-                if want.is_file() and not any(g.resolve() == want for g in model_files):
-                    return False
+                if want.is_file() and want not in model_files:
+                    # A split set can be picked via any of its shards; --native names the first one.
+                    from strata_control.models import SHARD
+                    match = SHARD.fullmatch(want.name)
+                    if not match or not 1 <= int(match.group(2)) <= int(match.group(3)):
+                        return False
+                    first = want.with_name(f"{match.group(1)}-00001{want.name[match.end(2):]}")
+                    if first not in model_files:
+                        return False
                 if s.data_dir:
                     packs = [Path(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--pack"]
                     return all(_inside(pk.resolve(), Path(s.data_dir).expanduser().resolve()) for pk in packs)
@@ -1663,7 +1682,10 @@ class Runner:
             return None
         try:
             p = Path(s.model_path)
-            return next(iter(sorted(p.glob("*.gguf"))), None) if p.is_dir() else p
+            if not p.is_dir():
+                return p
+            from strata_control.models import is_primary_gguf
+            return min((f for f in p.iterdir() if (is_primary_gguf(f.name) or f.suffix.lower() == ".mix") and f.is_file()), default=None)
         except OSError:
             return None
 
@@ -3024,7 +3046,9 @@ class Runner:
         marks = {}
         paths = [self.server_log_path()]
         try:
-            paths.append(Path(read_config(self.config_path).get("log"))) if self.config_path else None
+            log = read_config(self.config_path).get("log") if self.config_path else None
+            if log:
+                paths.extend((Path(log), Path(str(log) + ".split-engine")))
         except (OSError, ValueError, TypeError):
             pass
         for path in paths:
@@ -3103,7 +3127,9 @@ class Runner:
         why = ""
         try:
             log = read_config(self.config_path).get("log") if self.config_path else None
-            lines = Path(str(log) + ".split-engine").read_text(encoding="utf-8", errors="replace").splitlines() if log else []
+            split_log = str(log) + ".split-engine" if log else None
+            marks = getattr(self, "_marks", None) or {}
+            lines = _lines_since(split_log, marks.get(split_log))
             why = next((ln.strip() for ln in reversed(lines) if ln.lstrip().startswith("sfnx:")), "")
         except Exception:                                    # noqa: BLE001 - the reason is a convenience
             why = ""
@@ -3668,8 +3694,9 @@ def _lines_since(path: str | os.PathLike | None, mark: int | None, limit: int = 
             stream.seek(0, os.SEEK_END)
             size = stream.tell()
             start = 0 if (mark is None or mark > size) else mark
-            stream.seek(max(start, size - limit))
-            data = stream.read().decode("utf-8", "replace")
+            start = max(start, size - max(0, limit))
+            stream.seek(start)
+            data = stream.read(size - start).decode("utf-8", "replace")
     except OSError:
         return []
     return [x.rstrip() for x in data.splitlines() if x.strip()]

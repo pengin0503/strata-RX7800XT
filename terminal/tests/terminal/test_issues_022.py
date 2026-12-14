@@ -72,8 +72,6 @@ class Issue3403MacBuildTools(unittest.TestCase):
     def test_missing_build_tools_are_installed_before_the_mac_compile(self):
         from unittest import mock
         import setup
-        sys.path.insert(0, str(Path(__file__).resolve().parents[2].parent / "engine" / "metal"))
-        import setup_mac as M
         installed = {"cmake": None, "ninja": None}
 
         def find(name):
@@ -92,7 +90,11 @@ class Issue3403MacBuildTools(unittest.TestCase):
 
     def test_both_mac_builds_ask_for_the_tools_first(self):
         import inspect
-        sys.path.insert(0, str(Path(__file__).resolve().parents[2].parent / "engine" / "metal"))
+        metal = Path(__file__).resolve().parents[3] / "engine" / "metal"
+        if not (metal / "setup_mac.py").is_file():
+            self.skipTest("this fork does not ship the Metal installer")
+        sys.path.insert(0, str(metal))
+        self.addCleanup(sys.path.remove, str(metal))
         import setup_mac as M
         for fn in (M.build_engine, M.build_vision):
             self.assertIn("S.ensure_build_tools()", inspect.getsource(fn), fn.__name__)

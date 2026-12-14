@@ -1,3 +1,4 @@
+// @strata-tier: B — fixed QSA layer count, head layout and retention plan
 // SPDX-License-Identifier: MIT
 // Hardware-free HIP/C++20 prototype: DuoAttention + KVzip + LOCKS for QSA Layers
 // Target: AMD RX 7800 XT (gfx1101, Wave32) | Qwen4-35B-A3B (10 QSA layers, 512K ctx)

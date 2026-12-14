@@ -1,3 +1,4 @@
+// @strata-tier: B — fixed 40x256/top-8 MoE geometry and WDDM SDMA policy
 #pragma once
 
 // Wave32 Fused Gate-TopK-Prefetch-Dispatch Kernel (W32-GTPD)

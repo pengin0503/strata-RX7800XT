@@ -39,7 +39,10 @@ jobs:
           node-version: "22"
 
       - name: Verify HIP prototypes
-        run: python3 tools/verify_hip_prototypes.py
+        run: |
+          python3 tools/verify_hip_prototypes.py --enforce-tiers --forbid-new-tier-b
+          python3 tools/verify_hip_prototypes.py --dir tools/patches/qwen4_specific_prototypes \
+            --enforce-tiers --check-syntax
 
       - name: Run RX 7800 XT unit tests
         run: python3 -m unittest tools/test_universal_rx7800xt_packer.py tools/test_day0_universal_eval_harness.py tools/test_rx7800xt_invariants.py

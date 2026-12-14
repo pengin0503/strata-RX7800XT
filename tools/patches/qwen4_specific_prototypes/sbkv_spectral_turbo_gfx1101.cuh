@@ -1,3 +1,4 @@
+// @strata-tier: B — fixed QSA geometry and WDDM-era VRAM budget
 #pragma once
 
 // =============================================================================

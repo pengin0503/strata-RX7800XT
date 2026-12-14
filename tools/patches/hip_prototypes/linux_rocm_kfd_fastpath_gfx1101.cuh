@@ -1,3 +1,4 @@
+// @strata-tier: S — model-independent Linux gfx1101 transfer and staging policy
 #pragma once
 
 // ============================================================================

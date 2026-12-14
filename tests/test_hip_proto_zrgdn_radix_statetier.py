@@ -21,7 +21,7 @@ HEADER_PATH = (
     ROOT_DIR
     / "tools"
     / "patches"
-    / "hip_prototypes"
+    / "qwen4_specific_prototypes"
     / "zrgdn_radix_statetier_gfx1101.cuh"
 )
 

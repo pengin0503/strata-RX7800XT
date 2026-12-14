@@ -12,7 +12,7 @@ import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PROTO_HEADER = (
-    REPO_ROOT / "tools" / "patches" / "hip_prototypes" / "duo_kvzip_locks_gfx1101.cuh"
+    REPO_ROOT / "tools" / "patches" / "qwen4_specific_prototypes" / "duo_kvzip_locks_gfx1101.cuh"
 )
 
 

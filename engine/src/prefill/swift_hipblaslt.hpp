@@ -37,7 +37,7 @@ struct SwiftWarm {
     bool probe = false;
     // Bound speculative rows even for a long-lived server receiving arbitrary
     // prompt lengths. Repeated 16K/32K chunks of 16K-192K prompts already reuse
-    // the ordinary exact-key cache; slot 1 covers an irregular tail width.
+    // the ordinary exact-key cache; spare slots cover irregular tail widths.
     static constexpr int kMaxWarmLengths = 8;
     int lengths[kMaxWarmLengths]{};
     int n_lengths = 0;

@@ -1,3 +1,4 @@
+// @strata-tier: B — fixed Qwen4 GDN layer count and host/device budgets
 #pragma once
 
 // ============================================================================

@@ -50,13 +50,11 @@ class TestQwen435BSwiftGgufR25R26(unittest.TestCase):
         self.assertIn("fused::h11p_takes_pair(mmq_gt, mmq_dt)", prep)
 
     def test_swift_core_gguf_and_iq_pack(self):
-        res = self._read("engine/include/strata/core/swift_resident.hpp")
         nib = self._read("engine/include/strata/core/swift_nibble_mirror.hpp")
         lt = self._read("engine/src/prefill/swift_hipblaslt.hpp")
         gguf = self._read("engine/include/strata/artifact/gguf_reader.hpp")
         pack = self._read("terminal/tools/iq_pack.py")
         ple = self._read("engine/src/core/layer_qsa_block_ple.inl")
-        self.assertIn("Single-pass top-2 resident scan", res)
         self.assertIn("kMaxBudgetMib = 15872", nib)
         self.assertIn("codes_for(", nib)
         self.assertIn("kMaxWarmLengths = 8", lt)

@@ -51,42 +51,41 @@ struct SwiftResident {
         if (!need6 && !need7) return 0;
         int changes = 0;
         if (need6 && need7) {
-            // Single-pass top-2 resident scan across 256 experts (halves global logit traffic & reductions).
+            // In one scan, keep the best rank-6 candidate and the best
+            // two rank-7 candidates under their respective ceilings. After
+            // selecting rank 6 we need at most one exclusion for rank 7.
             const float cap6 = logits[picked[6]];
-            const float cap7 = logits[picked[7]];
-            const float max_cap = (cap6 > cap7) ? cap6 : cap7;
-            float best1 = -INFINITY, best2 = -INFINITY;
-            int ch1 = -1, ch2 = -1;
+            const float cap7 = logits[picked[7]];  // <= cap6 by the input checks
+            float best6 = -INFINITY, best7 = -INFINITY, next7 = -INFINITY;
+            int c6 = -1, c7 = -1, n7 = -1;
             for (int e = lane; e < 256; e += Width) {
                 if (res[e] < 0) continue;
                 const float score = logits[e];
-                if (!std::isfinite(score) || score > max_cap) continue;
+                if (!std::isfinite(score) || score > cap6) continue;
                 bool used = false;
                 for (int q = 0; q < 8; ++q) used |= (picked[q] == e);
                 if (used) continue;
-                if (score > best1) {
-                    best2 = best1; ch2 = ch1;
-                    best1 = score; ch1 = e;
-                } else if (score > best2) {
-                    best2 = score; ch2 = e;
+                if (score > best6) { best6 = score; c6 = e; }
+                if (score <= cap7) {
+                    if (score > best7) {
+                        next7 = best7; n7 = c7;
+                        best7 = score; c7 = e;
+                    } else if (score > next7) {
+                        next7 = score; n7 = e;
+                    }
                 }
             }
-            // Reduce top-1 across the wave, then mask out ch1 and reduce top-2.
-            float r1 = best1; int c1 = ch1;
-            reduce(r1, c1);
-            float r2 = (ch1 == c1) ? best2 : best1;
-            int   c2 = (ch1 == c1) ? ch2   : ch1;
-            reduce(r2, c2);
-            // Match sequential r=6 then r=7 greedy semantics: rank 6 takes highest resident <= cap6.
-            if (c1 >= 0 && c1 < 256 && std::isfinite(r1) && r1 <= cap6 && (cap6 - r1 <= margin)) {
-                picked[6] = c1;
+            reduce(best6, c6);
+            if (c6 >= 0 && c6 < 256 && std::isfinite(best6) &&
+                best6 <= cap6 && cap6 - best6 <= margin) {
+                picked[6] = c6;
                 ++changes;
-                if (c2 >= 0 && c2 < 256 && std::isfinite(r2) && r2 <= cap7 && (cap7 - r2 <= margin)) {
-                    picked[7] = c2;
-                    ++changes;
-                }
-            } else if (c1 >= 0 && c1 < 256 && std::isfinite(r1) && r1 <= cap7 && (cap7 - r1 <= margin)) {
-                picked[7] = c1;
+                if (c7 == c6) { best7 = next7; c7 = n7; }
+            }
+            reduce(best7, c7);
+            if (c7 >= 0 && c7 < 256 && std::isfinite(best7) &&
+                !(changes && c7 == picked[6]) && best7 <= cap7 && cap7 - best7 <= margin) {
+                picked[7] = c7;
                 ++changes;
             }
         } else {

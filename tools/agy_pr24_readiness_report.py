@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PR #24 Readiness Dashboard verifying AGENTS.md, rules, 14 skills, Wave 1-6 tools, and core doc link hygiene."""
+"""PR #24 Readiness Dashboard verifying AGENTS.md, rules, active Linux skills, Wave 1-6 tools, and doc hygiene."""
 
 from __future__ import annotations
 
@@ -23,8 +23,7 @@ REQUIRED_SKILLS = (
     "zero-config-autotune",
     "dead-end-audit",
     "log-result",
-    "win11-build",
-    "win11-bench",
+    "rx7800xt-real-hw-autofix",
 )
 
 REQUIRED_TOOLS = (
@@ -99,7 +98,7 @@ def evaluate_repo(repo_root: Path) -> dict[str, Any]:
     else:
         _record("dual_os_invariants", False, "dual-os-invariants.md missing")
 
-    # 3. All 14 skills with valid YAML frontmatter
+    # 3. Active Linux skills with valid YAML frontmatter. Windows measurements remain historical.
     bad_skills: list[str] = []
     for sk in REQUIRED_SKILLS:
         p = repo_root / ".agents" / "skills" / sk / "SKILL.md"
@@ -110,7 +109,7 @@ def evaluate_repo(repo_root: Path) -> dict[str, Any]:
         if not fm or "name:" not in fm.group(1) or "description:" not in fm.group(1):
             bad_skills.append(f"{sk} (invalid frontmatter)")
     _record(
-        "agy_skills_14",
+        "agy_active_skills",
         not bad_skills,
         f"All {len(REQUIRED_SKILLS)} skills valid" if not bad_skills else f"Issues: {bad_skills}",
     )

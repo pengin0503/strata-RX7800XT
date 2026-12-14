@@ -135,6 +135,18 @@ int main() {
     b.l[7] = -.02f;
     CHECK(b.apply(.015f) == 1 && b.id[6] == 6 && b.id[7] == 9);
     for (int r = 0; r < 6; ++r) CHECK(b.id[r] == r);
+    // Two resident candidates can fall between the tail caps. Rank 7
+    // still needs the best candidate at or below its own cap.
+    Row staggered;
+    staggered.l[7] = -.10f;
+    staggered.w[7] = .055f;
+    staggered.l[8] = -.01f;
+    staggered.l[9] = -.02f;
+    staggered.l[10] = -.11f;
+    Row staggered32 = staggered;
+    CHECK(staggered.apply(.125f) == 2 && staggered.id[6] == 8 && staggered.id[7] == 10);
+    CHECK(staggered32.apply_wave32(.125f) == 2 && staggered32.id == staggered.id &&
+          staggered32.w == staggered.w);
     for (int bad : {-1, 256, 0}) {
         Row z = copy;
         z.id[7] = bad;
@@ -154,6 +166,7 @@ int main() {
             z.l[i] = i < 8 ? 0.f : -float(rng() % 256) / 128.f;
             z.res[i] = rng() % 3 ? i : -1;
         }
+        z.l[7] = -float(rng() % 32) / 128.f;
         const Row orig = z;
         Row z32 = z;
         const int swaps = z.apply(.125f);
@@ -167,10 +180,21 @@ int main() {
             int best = -1;
             for (int i = 8; i < 256; ++i)
                 if (z.res[i] >= 0 && std::find(expected.begin(), expected.end(), i) == expected.end() &&
-                    z.l[i] >= -.125f && (best < 0 || z.l[i] > z.l[best])) best = i;
+                    z.l[i] <= z.l[r] && z.l[r] - z.l[i] <= .125f &&
+                    (best < 0 || z.l[i] > z.l[best])) best = i;
             if (best >= 0) { expected[r] = best; ++n; }
         }
+        auto expected_w = orig.w;
+        for (int r : {6, 7}) {
+            expected_w[r] *= std::exp(z.l[expected[r]] - z.l[orig.id[r]]);
+        }
+        if (expected_w[7] > expected_w[6] && n > 0) {
+            std::swap(expected[6], expected[7]);
+            std::swap(expected_w[6], expected_w[7]);
+        }
+        const float scale = .5f / std::accumulate(expected_w.begin(), expected_w.end(), 0.f);
         CHECK(z.id == expected && swaps == n);
+        for (int r = 0; r < 8; ++r) CHECK(std::abs(z.w[r] - expected_w[r] * scale) < 1e-7f);
         CHECK(std::abs(std::accumulate(z.w.begin(), z.w.end(), 0.f) - .5f) < 1e-6f);
         if (!swaps) CHECK(z.w == orig.w);
     }

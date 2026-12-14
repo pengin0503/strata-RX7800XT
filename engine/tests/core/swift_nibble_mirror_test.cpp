@@ -91,9 +91,11 @@ int main() {
         CHECK(!m::plan_budget(0, nullptr, "0", nullptr, nullptr).ok);
         CHECK(!m::plan_budget(0, nullptr, "96", "300", nullptr).ok);
         CHECK(!m::plan_budget(0, nullptr, "96", nullptr, "999").ok);
-        // 15360 MiB display-active VRAM cap boundary
+        // Parser supports display and headless budgets. Actual free VRAM
+        // and the runtime reserve are checked before allocation.
         CHECK(m::plan_budget(0, nullptr, "15360", nullptr, nullptr).ok);
-        CHECK(!m::plan_budget(0, nullptr, "15361", nullptr, nullptr).ok);
+        CHECK(m::plan_budget(0, nullptr, "15872", nullptr, nullptr).ok);
+        CHECK(!m::plan_budget(0, nullptr, "15873", nullptr, nullptr).ok);
     }
 
     // MirrorHeader & resolve_slot checks (including 256-byte slot alignment and magic guard)

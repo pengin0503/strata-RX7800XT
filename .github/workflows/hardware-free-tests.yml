@@ -37,6 +37,13 @@ jobs:
       - name: Run Python hardware-free unit tests
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v
 
+      - name: Build and test Swift q4_lite host checks
+        run: |
+          cmake -S engine -B "$RUNNER_TEMP/strata-swift-host" -DSTRATA_CHECKS_ONLY=HOST \
+            -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_KV_FP8=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/strata-swift-host" --parallel 2
+          ctest --test-dir "$RUNNER_TEMP/strata-swift-host" --output-on-failure
+
       - name: Compile and run C++ unit tests (ASan + UBSan)
         run: |
           set -euo pipefail

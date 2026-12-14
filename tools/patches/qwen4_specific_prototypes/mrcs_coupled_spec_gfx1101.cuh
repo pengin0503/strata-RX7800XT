@@ -1,3 +1,4 @@
+// @strata-tier: B — fixed draft vocabulary and per-model WDDM-era MALL budget
 #pragma once
 
 // ============================================================================

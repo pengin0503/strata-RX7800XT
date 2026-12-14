@@ -7,7 +7,7 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-HEADER_PATH = REPO_ROOT / "tools" / "patches" / "hip_prototypes" / "mrcs_coupled_spec_gfx1101.cuh"
+HEADER_PATH = REPO_ROOT / "tools" / "patches" / "qwen4_specific_prototypes" / "mrcs_coupled_spec_gfx1101.cuh"
 REPO_GATE_SCRIPT = REPO_ROOT / "tools" / "verify_hip_prototypes.py"
 
 

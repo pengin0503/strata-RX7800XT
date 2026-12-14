@@ -1,0 +1,488 @@
+{
+  "aggregate_test_6_round_bins": 13,
+  "extra_max_B": 67361280,
+  "inputs": {
+    "Code": [
+      101,
+      156
+    ],
+    "JA": [
+      136,
+      119
+    ]
+  },
+  "matrix_B": 62914560,
+  "numeric": {
+    "abort_checks": 2754,
+    "column_outputs": 2928,
+    "leaves": 7287,
+    "miss": 2101,
+    "negative_controls": 3,
+    "no_snapshot": 873,
+    "state_checks": 8263,
+    "unique_baseline_steps": 121
+  },
+  "record_B": 741120,
+  "sensitivity": [
+    {
+      "aggregate_min_max_lower_certificate_and_nonroot_count": {
+        "Code": [
+          -65.706787109375,
+          1248.743896484375,
+          0,
+          23
+        ],
+        "JA": [
+          368.638916015625,
+          3637.645263671875,
+          8,
+          68
+        ]
+      },
+      "name": "lambda=5",
+      "pair_tail_LB": {
+        "0,0": [
+          54.293212890625,
+          -65.706787109375
+        ],
+        "0,2": [
+          -5.706787109375,
+          -125.706787109375
+        ],
+        "0,3": [
+          -5.706787109375,
+          -125.706787109375
+        ],
+        "1,2": [
+          -10.706787109375,
+          -130.706787109375
+        ],
+        "1,3": [
+          -10.706787109375,
+          -130.706787109375
+        ],
+        "2,2": [
+          -15.706787109375,
+          -135.706787109375
+        ]
+      },
+      "policy_by_h": [
+        0,
+        1,
+        1,
+        1
+      ],
+      "synthetic": {
+        "alternating": {
+          "accepted_drafts": 96,
+          "actions": {
+            "0": 48,
+            "1": 48
+          },
+          "baseline_lower": 12255.703125,
+          "candidate_upper": 9649.62890625,
+          "extra_updates_vs_root": 48,
+          "flush_h": 3,
+          "lower_certificate": 2486.07421875,
+          "rounds": 96
+        },
+        "always_1": {
+          "accepted_drafts": 0,
+          "actions": {
+            "0": 48,
+            "1": 48
+          },
+          "baseline_lower": 11655.703125,
+          "candidate_upper": 9169.62890625,
+          "extra_updates_vs_root": 48,
+          "flush_h": 1,
+          "lower_certificate": 2486.07421875,
+          "rounds": 96
+        },
+        "always_3": {
+          "accepted_drafts": 192,
+          "actions": {
+            "1": 96
+          },
+          "baseline_lower": 12735.703125,
+          "candidate_upper": 12735.703125,
+          "extra_updates_vs_root": 0,
+          "flush_h": 2,
+          "lower_certificate": 0.0,
+          "rounds": 96
+        },
+        "last_action_eos": {
+          "accepted_drafts": 0,
+          "actions": {
+            "0": 1,
+            "1": 1
+          },
+          "baseline_lower": 242.8271484375,
+          "candidate_upper": 308.533935546875,
+          "extra_updates_vs_root": 1,
+          "flush_h": 1,
+          "lower_certificate": -65.706787109375,
+          "rounds": 2
+        },
+        "same_histogram": {
+          "accepted_drafts": 96,
+          "actions": {
+            "0": 24,
+            "1": 72
+          },
+          "baseline_lower": 12255.703125,
+          "candidate_upper": 10952.666015625,
+          "extra_updates_vs_root": 24,
+          "flush_h": 2,
+          "lower_certificate": 1303.037109375,
+          "rounds": 96
+        }
+      },
+      "units": "hypothetical_MiB_equivalent"
+    },
+    {
+      "aggregate_min_max_lower_certificate_and_nonroot_count": {
+        "Code": [
+          -80.706787109375,
+          903.743896484375,
+          0,
+          23
+        ],
+        "JA": [
+          233.638916015625,
+          2632.645263671875,
+          8,
+          68
+        ]
+      },
+      "name": "lambda=20",
+      "pair_tail_LB": {
+        "0,0": [
+          39.293212890625,
+          -80.706787109375
+        ],
+        "0,2": [
+          -20.706787109375,
+          -140.706787109375
+        ],
+        "0,3": [
+          -20.706787109375,
+          -140.706787109375
+        ],
+        "1,2": [
+          -40.706787109375,
+          -160.706787109375
+        ],
+        "1,3": [
+          -40.706787109375,
+          -160.706787109375
+        ],
+        "2,2": [
+          -60.706787109375,
+          -180.706787109375
+        ]
+      },
+      "policy_by_h": [
+        0,
+        1,
+        1,
+        1
+      ],
+      "synthetic": {
+        "alternating": {
+          "accepted_drafts": 96,
+          "actions": {
+            "0": 48,
+            "1": 48
+          },
+          "baseline_lower": 13695.703125,
+          "candidate_upper": 11809.62890625,
+          "extra_updates_vs_root": 48,
+          "flush_h": 3,
+          "lower_certificate": 1766.07421875,
+          "rounds": 96
+        },
+        "always_1": {
+          "accepted_drafts": 0,
+          "actions": {
+            "0": 48,
+            "1": 48
+          },
+          "baseline_lower": 11655.703125,
+          "candidate_upper": 9889.62890625,
+          "extra_updates_vs_root": 48,
+          "flush_h": 1,
+          "lower_certificate": 1766.07421875,
+          "rounds": 96
+        },
+        "always_3": {
+          "accepted_drafts": 192,
+          "actions": {
+            "1": 96
+          },
+          "baseline_lower": 15615.703125,
+          "candidate_upper": 15615.703125,
+          "extra_updates_vs_root": 0,
+          "flush_h": 2,
+          "lower_certificate": 0.0,
+          "rounds": 96
+        },
+        "last_action_eos": {
+          "accepted_drafts": 0,
+          "actions": {
+            "0": 1,
+            "1": 1
+          },
+          "baseline_lower": 242.8271484375,
+          "candidate_upper": 323.533935546875,
+          "extra_updates_vs_root": 1,
+          "flush_h": 1,
+          "lower_certificate": -80.706787109375,
+          "rounds": 2
+        },
+        "same_histogram": {
+          "accepted_drafts": 96,
+          "actions": {
+            "0": 24,
+            "1": 72
+          },
+          "baseline_lower": 13695.703125,
+          "candidate_upper": 12752.666015625,
+          "extra_updates_vs_root": 24,
+          "flush_h": 2,
+          "lower_certificate": 943.037109375,
+          "rounds": 96
+        }
+      },
+      "units": "hypothetical_MiB_equivalent"
+    },
+    {
+      "aggregate_min_max_lower_certificate_and_nonroot_count": {
+        "Code": [
+          -115.706787109375,
+          98.743896484375,
+          0,
+          23
+        ],
+        "JA": [
+          -81.361083984375,
+          287.645263671875,
+          8,
+          68
+        ]
+      },
+      "name": "lambda=55",
+      "pair_tail_LB": {
+        "0,0": [
+          4.293212890625,
+          -115.706787109375
+        ],
+        "0,2": [
+          -55.706787109375,
+          -175.706787109375
+        ],
+        "0,3": [
+          -55.706787109375,
+          -175.706787109375
+        ],
+        "1,2": [
+          -110.706787109375,
+          -230.706787109375
+        ],
+        "1,3": [
+          -110.706787109375,
+          -230.706787109375
+        ],
+        "2,2": [
+          -165.706787109375,
+          -285.706787109375
+        ]
+      },
+      "policy_by_h": [
+        0,
+        1,
+        1,
+        1
+      ],
+      "synthetic": {
+        "alternating": {
+          "accepted_drafts": 96,
+          "actions": {
+            "0": 48,
+            "1": 48
+          },
+          "baseline_lower": 17055.703125,
+          "candidate_upper": 16849.62890625,
+          "extra_updates_vs_root": 48,
+          "flush_h": 3,
+          "lower_certificate": 86.07421875,
+          "rounds": 96
+        },
+        "always_1": {
+          "accepted_drafts": 0,
+          "actions": {
+            "0": 48,
+            "1": 48
+          },
+          "baseline_lower": 11655.703125,
+          "candidate_upper": 11569.62890625,
+          "extra_updates_vs_root": 48,
+          "flush_h": 1,
+          "lower_certificate": 86.07421875,
+          "rounds": 96
+        },
+        "always_3": {
+          "accepted_drafts": 192,
+          "actions": {
+            "1": 96
+          },
+          "baseline_lower": 22335.703125,
+          "candidate_upper": 22335.703125,
+          "extra_updates_vs_root": 0,
+          "flush_h": 2,
+          "lower_certificate": 0.0,
+          "rounds": 96
+        },
+        "last_action_eos": {
+          "accepted_drafts": 0,
+          "actions": {
+            "0": 1,
+            "1": 1
+          },
+          "baseline_lower": 242.8271484375,
+          "candidate_upper": 358.533935546875,
+          "extra_updates_vs_root": 1,
+          "flush_h": 1,
+          "lower_certificate": -115.706787109375,
+          "rounds": 2
+        },
+        "same_histogram": {
+          "accepted_drafts": 96,
+          "actions": {
+            "0": 24,
+            "1": 72
+          },
+          "baseline_lower": 17055.703125,
+          "candidate_upper": 16952.666015625,
+          "extra_updates_vs_root": 24,
+          "flush_h": 2,
+          "lower_certificate": 103.037109375,
+          "rounds": 96
+        }
+      },
+      "units": "hypothetical_MiB_equivalent"
+    },
+    {
+      "aggregate_min_max_lower_certificate_and_nonroot_count": {
+        "Code": [
+          0.0,
+          0.0,
+          0,
+          0
+        ],
+        "JA": [
+          0.0,
+          0.0,
+          0,
+          0
+        ]
+      },
+      "name": "lambda=60",
+      "pair_tail_LB": {
+        "0,0": [
+          -0.706787109375,
+          -120.706787109375
+        ],
+        "0,2": [
+          -60.706787109375,
+          -180.706787109375
+        ],
+        "0,3": [
+          -60.706787109375,
+          -180.706787109375
+        ],
+        "1,2": [
+          -120.706787109375,
+          -240.706787109375
+        ],
+        "1,3": [
+          -120.706787109375,
+          -240.706787109375
+        ],
+        "2,2": [
+          -180.706787109375,
+          -300.706787109375
+        ]
+      },
+      "policy_by_h": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "synthetic": {
+        "alternating": {
+          "accepted_drafts": 96,
+          "actions": {
+            "1": 96
+          },
+          "baseline_lower": 17535.703125,
+          "candidate_upper": 17535.703125,
+          "extra_updates_vs_root": 0,
+          "flush_h": 2,
+          "lower_certificate": 0.0,
+          "rounds": 96
+        },
+        "always_1": {
+          "accepted_drafts": 0,
+          "actions": {
+            "1": 96
+          },
+          "baseline_lower": 11655.703125,
+          "candidate_upper": 11655.703125,
+          "extra_updates_vs_root": 0,
+          "flush_h": 0,
+          "lower_certificate": 0.0,
+          "rounds": 96
+        },
+        "always_3": {
+          "accepted_drafts": 192,
+          "actions": {
+            "1": 96
+          },
+          "baseline_lower": 23295.703125,
+          "candidate_upper": 23295.703125,
+          "extra_updates_vs_root": 0,
+          "flush_h": 2,
+          "lower_certificate": 0.0,
+          "rounds": 96
+        },
+        "last_action_eos": {
+          "accepted_drafts": 0,
+          "actions": {
+            "1": 2
+          },
+          "baseline_lower": 242.8271484375,
+          "candidate_upper": 242.8271484375,
+          "extra_updates_vs_root": 0,
+          "flush_h": 0,
+          "lower_certificate": 0.0,
+          "rounds": 2
+        },
+        "same_histogram": {
+          "accepted_drafts": 96,
+          "actions": {
+            "1": 96
+          },
+          "baseline_lower": 17535.703125,
+          "candidate_upper": 17535.703125,
+          "extra_updates_vs_root": 0,
+          "flush_h": 2,
+          "lower_certificate": 0.0,
+          "rounds": 96
+        }
+      },
+      "units": "hypothetical_MiB_equivalent"
+    }
+  ]
+}

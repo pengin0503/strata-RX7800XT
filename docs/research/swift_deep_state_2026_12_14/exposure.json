@@ -1,0 +1,465 @@
+{
+  "derivation_only": true,
+  "directory_B": 1986816,
+  "enumeration": {
+    "exhaustive_monotone_cases": 32,
+    "forced_nonmonotone_counterexample": {
+      "nonprefix": 3.8,
+      "prefix": 0
+    },
+    "subsets_each": 256
+  },
+  "held": {
+    "orig": {
+      "max_fraction_LUT_bytes_uncached_for_gain_if_2176_per_row": 0.0,
+      "mean_lower_read_B": 0.0,
+      "mean_z64_lower_read_B": 0.0,
+      "overhead_reduction_pct": 0.0,
+      "reduction_pct_whole_selected_target": 0.0
+    },
+    "p3": {
+      "max_fraction_LUT_bytes_uncached_for_gain_if_2176_per_row": 0.00146484375,
+      "mean_lower_read_B": 3.1875,
+      "mean_z64_lower_read_B": 1.75,
+      "overhead_reduction_pct": 1.0330160016204173,
+      "reduction_pct_whole_selected_target": 0.16029166797623912
+    },
+    "p4": {
+      "max_fraction_LUT_bytes_uncached_for_gain_if_2176_per_row": 0.022058823529411766,
+      "mean_lower_read_B": 48.0,
+      "mean_z64_lower_read_B": 27.875,
+      "overhead_reduction_pct": 15.556005671460401,
+      "reduction_pct_whole_selected_target": 2.413803941289248
+    },
+    "p5": {
+      "max_fraction_LUT_bytes_uncached_for_gain_if_2176_per_row": 0.023552389705882353,
+      "mean_lower_read_B": 51.25,
+      "mean_z64_lower_read_B": 34.875,
+      "overhead_reduction_pct": 16.609276888798867,
+      "reduction_pct_whole_selected_target": 2.577238583147374
+    },
+    "p6": {
+      "max_fraction_LUT_bytes_uncached_for_gain_if_2176_per_row": 0.018123851102941176,
+      "mean_lower_read_B": 39.4375,
+      "mean_z64_lower_read_B": 23.125,
+      "overhead_reduction_pct": 12.781041118087908,
+      "reduction_pct_whole_selected_target": 1.9832165194707232
+    }
+  },
+  "hypothetical": [
+    {
+      "curve": [
+        {
+          "gross_MiB": 0.0,
+          "incremental_read_MiB": 0.0,
+          "net_with_state_MiB": -64.24072265625,
+          "rows": 0
+        },
+        {
+          "gross_MiB": 22.60467529296875,
+          "incremental_read_MiB": 9.39532470703125,
+          "net_with_state_MiB": -41.63604736328125,
+          "rows": 32768
+        },
+        {
+          "gross_MiB": 47.10467529296875,
+          "incremental_read_MiB": 16.89532470703125,
+          "net_with_state_MiB": -17.13604736328125,
+          "rows": 65536
+        },
+        {
+          "gross_MiB": 69.3765869140625,
+          "incremental_read_MiB": 23.7132568359375,
+          "net_with_state_MiB": 5.1358642578125,
+          "rows": 95324
+        }
+      ],
+      "read_penalty_at_J": {
+        "LUT_64_uncached_B_per_row": {
+          "bandwidth_only_us_400": 77.41472,
+          "extra_read_MiB": 29.5313720703125,
+          "plus50us": {
+            "added_us": 127.41472,
+            "need_exposed_transfer_MiB": 2.4302429199218754
+          },
+          "plus50us_and_goal_1pct_of_18ms": {
+            "added_us": 127.41472,
+            "need_exposed_transfer_MiB": 5.8634704589843745
+          }
+        },
+        "ideal": {
+          "bandwidth_only_us_400": 62.16288,
+          "extra_read_MiB": 23.7132568359375,
+          "plus50us": {
+            "added_us": 112.16288,
+            "need_exposed_transfer_MiB": 2.139337158203125
+          },
+          "plus50us_and_goal_1pct_of_18ms": {
+            "added_us": 112.16288,
+            "need_exposed_transfer_MiB": 5.572564697265624
+          }
+        },
+        "packed_Q4_independent_tiles": {
+          "bandwidth_only_us_400": 306.19232,
+          "extra_read_MiB": 116.8031005859375,
+          "plus50us": {
+            "added_us": 356.19232,
+            "need_exposed_transfer_MiB": 6.793829345703125
+          },
+          "plus50us_and_goal_1pct_of_18ms": {
+            "added_us": 356.19232,
+            "need_exposed_transfer_MiB": 10.227056884765625
+          }
+        },
+        "z_64B_round": {
+          "bandwidth_only_us_400": 62.16288,
+          "extra_read_MiB": 23.7132568359375,
+          "plus50us": {
+            "added_us": 112.16288,
+            "need_exposed_transfer_MiB": 2.139337158203125
+          },
+          "plus50us_and_goal_1pct_of_18ms": {
+            "added_us": 112.16288,
+            "need_exposed_transfer_MiB": 5.572564697265624
+          }
+        }
+      },
+      "rows_to_fund_W_only": 88455,
+      "z_B": 896
+    },
+    {
+      "curve": [
+        {
+          "gross_MiB": 0.0,
+          "incremental_read_MiB": 0.0,
+          "net_with_state_MiB": -64.24072265625,
+          "rows": 0
+        },
+        {
+          "gross_MiB": 22.10467529296875,
+          "incremental_read_MiB": 9.89532470703125,
+          "net_with_state_MiB": -42.13604736328125,
+          "rows": 32768
+        },
+        {
+          "gross_MiB": 46.10467529296875,
+          "incremental_read_MiB": 17.89532470703125,
+          "net_with_state_MiB": -18.13604736328125,
+          "rows": 65536
+        },
+        {
+          "gross_MiB": 67.92205810546875,
+          "incremental_read_MiB": 25.16778564453125,
+          "net_with_state_MiB": 3.68133544921875,
+          "rows": 95324
+        }
+      ],
+      "read_penalty_at_J": {
+        "LUT_64_uncached_B_per_row": {
+          "bandwidth_only_us_400": 81.22768,
+          "extra_read_MiB": 30.98590087890625,
+          "plus50us": {
+            "added_us": 131.22768000000002,
+            "need_exposed_transfer_MiB": 2.5029693603515626
+          },
+          "plus50us_and_goal_1pct_of_18ms": {
+            "added_us": 131.22768000000002,
+            "need_exposed_transfer_MiB": 5.936196899414063
+          }
+        },
+        "ideal": {
+          "bandwidth_only_us_400": 65.97584,
+          "extra_read_MiB": 25.16778564453125,
+          "plus50us": {
+            "added_us": 115.97584,
+            "need_exposed_transfer_MiB": 2.2120635986328128
+          },
+          "plus50us_and_goal_1pct_of_18ms": {
+            "added_us": 115.97584,
+            "need_exposed_transfer_MiB": 5.645291137695313
+          }
+        },
+        "packed_Q4_independent_tiles": {
+          "bandwidth_only_us_400": 310.00528,
+          "extra_read_MiB": 118.25762939453125,
+          "plus50us": {
+            "added_us": 360.00528,
+            "need_exposed_transfer_MiB": 6.866555786132813
+          },
+          "plus50us_and_goal_1pct_of_18ms": {
+            "added_us": 360.00528,
+            "need_exposed_transfer_MiB": 10.299783325195316
+          }
+        },
+        "z_64B_round": {
+          "bandwidth_only_us_400": 77.41472,
+          "extra_read_MiB": 29.5313720703125,
+          "plus50us": {
+            "added_us": 127.41472,
+            "need_exposed_transfer_MiB": 2.4302429199218754
+          },
+          "plus50us_and_goal_1pct_of_18ms": {
+            "added_us": 127.41472,
+            "need_exposed_transfer_MiB": 5.8634704589843745
+          }
+        }
+      },
+      "rows_to_fund_W_only": 90298,
+      "z_B": 912
+    },
+    {
+      "curve": [
+        {
+          "gross_MiB": 0.0,
+          "incremental_read_MiB": 0.0,
+          "net_with_state_MiB": -64.24072265625,
+          "rows": 0
+        },
+        {
+          "gross_MiB": 21.60467529296875,
+          "incremental_read_MiB": 10.39532470703125,
+          "net_with_state_MiB": -42.63604736328125,
+          "rows": 32768
+        },
+        {
+          "gross_MiB": 45.10467529296875,
+          "incremental_read_MiB": 18.89532470703125,
+          "net_with_state_MiB": -19.13604736328125,
+          "rows": 65536
+        },
+        {
+          "gross_MiB": 66.467529296875,
+          "incremental_read_MiB": 26.622314453125,
+          "net_with_state_MiB": 2.226806640625,
+          "rows": 95324
+        }
+      ],
+      "read_penalty_at_J": {
+        "LUT_64_uncached_B_per_row": {
+          "bandwidth_only_us_400": 85.04064,
+          "extra_read_MiB": 32.4404296875,
+          "plus50us": {
+            "added_us": 135.04064,
+            "need_exposed_transfer_MiB": 2.57569580078125
+          },
+          "plus50us_and_goal_1pct_of_18ms": {
+            "added_us": 135.04064,
+            "need_exposed_transfer_MiB": 6.00892333984375
+          }
+        },
+        "ideal": {
+          "bandwidth_only_us_400": 69.7888,
+          "extra_read_MiB": 26.622314453125,
+          "plus50us": {
+            "added_us": 119.7888,
+            "need_exposed_transfer_MiB": 2.2847900390625
+          },
+          "plus50us_and_goal_1pct_of_18ms": {
+            "added_us": 119.7888,
+            "need_exposed_transfer_MiB": 5.718017578125
+          }
+        },
+        "packed_Q4_independent_tiles": {
+          "bandwidth_only_us_400": 313.81824,
+          "extra_read_MiB": 119.712158203125,
+          "plus50us": {
+            "added_us": 363.81824,
+            "need_exposed_transfer_MiB": 6.939282226562501
+          },
+          "plus50us_and_goal_1pct_of_18ms": {
+            "added_us": 363.81824,
+            "need_exposed_transfer_MiB": 10.372509765625
+          }
+        },
+        "z_64B_round": {
+          "bandwidth_only_us_400": 77.41472,
+          "extra_read_MiB": 29.5313720703125,
+          "plus50us": {
+            "added_us": 127.41472,
+            "need_exposed_transfer_MiB": 2.4302429199218754
+          },
+          "plus50us_and_goal_1pct_of_18ms": {
+            "added_us": 127.41472,
+            "need_exposed_transfer_MiB": 5.8634704589843745
+          }
+        }
+      },
+      "rows_to_fund_W_only": 92219,
+      "z_B": 928
+    },
+    {
+      "curve": [
+        {
+          "gross_MiB": 0.0,
+          "incremental_read_MiB": 0.0,
+          "net_with_state_MiB": -64.24072265625,
+          "rows": 0
+        },
+        {
+          "gross_MiB": 20.60467529296875,
+          "incremental_read_MiB": 11.39532470703125,
+          "net_with_state_MiB": -43.63604736328125,
+          "rows": 32768
+        },
+        {
+          "gross_MiB": 43.10467529296875,
+          "incremental_read_MiB": 20.89532470703125,
+          "net_with_state_MiB": -21.13604736328125,
+          "rows": 65536
+        },
+        {
+          "gross_MiB": 63.5584716796875,
+          "incremental_read_MiB": 29.5313720703125,
+          "net_with_state_MiB": -0.6822509765625,
+          "rows": 95324
+        }
+      ],
+      "read_penalty_at_J": {
+        "LUT_64_uncached_B_per_row": {
+          "bandwidth_only_us_400": 92.66656,
+          "extra_read_MiB": 35.3494873046875,
+          "plus50us": {
+            "added_us": 142.66656,
+            "need_exposed_transfer_MiB": 2.721148681640625
+          },
+          "plus50us_and_goal_1pct_of_18ms": {
+            "added_us": 142.66656,
+            "need_exposed_transfer_MiB": 6.154376220703125
+          }
+        },
+        "ideal": {
+          "bandwidth_only_us_400": 77.41472,
+          "extra_read_MiB": 29.5313720703125,
+          "plus50us": {
+            "added_us": 127.41472,
+            "need_exposed_transfer_MiB": 2.4302429199218754
+          },
+          "plus50us_and_goal_1pct_of_18ms": {
+            "added_us": 127.41472,
+            "need_exposed_transfer_MiB": 5.8634704589843745
+          }
+        },
+        "packed_Q4_independent_tiles": {
+          "bandwidth_only_us_400": 321.44416,
+          "extra_read_MiB": 122.6212158203125,
+          "plus50us": {
+            "added_us": 371.44416,
+            "need_exposed_transfer_MiB": 7.084735107421875
+          },
+          "plus50us_and_goal_1pct_of_18ms": {
+            "added_us": 371.44416,
+            "need_exposed_transfer_MiB": 10.517962646484376
+          }
+        },
+        "z_64B_round": {
+          "bandwidth_only_us_400": 77.41472,
+          "extra_read_MiB": 29.5313720703125,
+          "plus50us": {
+            "added_us": 127.41472,
+            "need_exposed_transfer_MiB": 2.4302429199218754
+          },
+          "plus50us_and_goal_1pct_of_18ms": {
+            "added_us": 127.41472,
+            "need_exposed_transfer_MiB": 5.8634704589843745
+          }
+        }
+      },
+      "rows_to_fund_W_only": 96318,
+      "z_B": 960
+    },
+    {
+      "curve": [
+        {
+          "gross_MiB": 0.0,
+          "incremental_read_MiB": 0.0,
+          "net_with_state_MiB": -64.24072265625,
+          "rows": 0
+        },
+        {
+          "gross_MiB": 20.10467529296875,
+          "incremental_read_MiB": 11.89532470703125,
+          "net_with_state_MiB": -44.13604736328125,
+          "rows": 32768
+        },
+        {
+          "gross_MiB": 42.10467529296875,
+          "incremental_read_MiB": 21.89532470703125,
+          "net_with_state_MiB": -22.13604736328125,
+          "rows": 65536
+        },
+        {
+          "gross_MiB": 62.10394287109375,
+          "incremental_read_MiB": 30.98590087890625,
+          "net_with_state_MiB": -2.13677978515625,
+          "rows": 95324
+        }
+      ],
+      "read_penalty_at_J": {
+        "LUT_64_uncached_B_per_row": {
+          "bandwidth_only_us_400": 96.47952,
+          "extra_read_MiB": 36.80401611328125,
+          "plus50us": {
+            "added_us": 146.47951999999998,
+            "need_exposed_transfer_MiB": 2.793875122070312
+          },
+          "plus50us_and_goal_1pct_of_18ms": {
+            "added_us": 146.47951999999998,
+            "need_exposed_transfer_MiB": 6.227102661132812
+          }
+        },
+        "ideal": {
+          "bandwidth_only_us_400": 81.22768,
+          "extra_read_MiB": 30.98590087890625,
+          "plus50us": {
+            "added_us": 131.22768000000002,
+            "need_exposed_transfer_MiB": 2.5029693603515626
+          },
+          "plus50us_and_goal_1pct_of_18ms": {
+            "added_us": 131.22768000000002,
+            "need_exposed_transfer_MiB": 5.936196899414063
+          }
+        },
+        "packed_Q4_independent_tiles": {
+          "bandwidth_only_us_400": 325.25712,
+          "extra_read_MiB": 124.07574462890625,
+          "plus50us": {
+            "added_us": 375.25712,
+            "need_exposed_transfer_MiB": 7.157461547851562
+          },
+          "plus50us_and_goal_1pct_of_18ms": {
+            "added_us": 375.25712,
+            "need_exposed_transfer_MiB": 10.590689086914063
+          }
+        },
+        "z_64B_round": {
+          "bandwidth_only_us_400": 92.66656,
+          "extra_read_MiB": 35.3494873046875,
+          "plus50us": {
+            "added_us": 142.66656,
+            "need_exposed_transfer_MiB": 2.721148681640625
+          },
+          "plus50us_and_goal_1pct_of_18ms": {
+            "added_us": 142.66656,
+            "need_exposed_transfer_MiB": 6.154376220703125
+          }
+        }
+      },
+      "rows_to_fund_W_only": 98507,
+      "z_B": 976
+    }
+  ],
+  "j": 95324,
+  "native_vs_q4": {
+    "Q4_two_draft_one_verify_B": 636804096,
+    "Q6_extra_for_two_draft_passes_B": 100662144,
+    "Q6_extra_per_draft_pass_B": 50331072,
+    "Q6_shared_saved_vs_copied_Q6_B": 160144320,
+    "Q6_shared_saved_vs_independent_Q4_B": 109813248,
+    "shared_Q6_two_draft_one_verify_B": 737466240
+  },
+  "q4": {
+    "independent_256_tiles_64B_lines": 32,
+    "unique_64B_lines": 16
+  },
+  "table_B": 576
+}

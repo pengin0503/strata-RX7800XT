@@ -1,0 +1,13 @@
+{
+  "cpu": "libm fmaf, NumPy expf; synthetic lo and residual, not GPU",
+  "input_seed": 314159,
+  "fma_per_layout": 6291456,
+  "partial_match": 98304,
+  "reduced_match": 24576,
+  "mixed_match": 6144,
+  "changed_by_wrong_reduction_order": 9424,
+  "weights_bf16_fp32_sha": "46d15b7de40bb6c955fc1bd7bc2d6d6d49f0bf356e5b18a9ba4b737a43d5cf06",
+  "partial_sha": "f78285d4835f7413202168596416038204b23157de210bc0fa3d7caae580d3f1",
+  "reduced_sha": "59606a272d4d61631e46f800ca8a874026b97b094bb9cb0b59836380a1184610",
+  "mixed_sha": "ff7f66948d8885843ab111f6d57d3e1f146e0ac42bab36b8f84c8f422bb68c8e"
+}

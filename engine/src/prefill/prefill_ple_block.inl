@@ -17,7 +17,7 @@ bool run_ple_block(ImplT& m, float* ple_hist, const strata::kernels::PleWeights&
     const auto tp = Clock::now();
     if (ple_batch) {
         constexpr int64_t HD = strata::kernels::NG_HC_DIM;
-        const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * (bf16x2(m.f16_io) ? 4 : 2) + 4096;
+        const uint64_t per_token = (uint64_t) (2 * HD + N + 4) * 4 + (uint64_t) N * (bf16x2(m.f16_io) ? 4 : 2) + 4096;
         const int64_t SB = std::min<int64_t>(T, (int64_t) (m.region_bytes / per_token));
         if (T > 0 && SB <= 0) {
             err = "prefill PLE: scratch region too small for batched PLE";
@@ -29,7 +29,6 @@ bool run_ple_block(ImplT& m, float* ple_hist, const strata::kernels::PleWeights&
             auto carve_f = [&](size_t nn) { float* p = (float*) q; q += (nn * 4 + 255) & ~(size_t) 255; return p; };
             float* key = carve_f((size_t) nb * HD);
             float* qn = carve_f((size_t) nb * HD);
-            float* gated = carve_f((size_t) nb * HD);
             float* val = carve_f((size_t) nb * N);
             float* gate = carve_f((size_t) nb * 4);
             uint16_t* e16 = (uint16_t*) carve_f(((size_t) nb * N + 1) / 2);
@@ -79,8 +78,8 @@ bool run_ple_block(ImplT& m, float* ple_hist, const strata::kernels::PleWeights&
             m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
             if (e16_lo) m.gemm.bf16(e16_lo, pw.value_bf16, val, nb, N, N, 0, 1.0f);
             try {
-                strata::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ple_hist, pw, qn, gated,
-                                                          gate, (int) nb, cs);
+                strata::kernels::native_ple_postops_batch_recompute(key, m.R + s0 * D, val, ple_hist, pw, qn, gate,
+                                                                    (int) nb, cs);
             } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
         }
     } else {

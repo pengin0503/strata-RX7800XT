@@ -222,7 +222,7 @@ __global__ void __launch_bounds__(1024, 1) rms_rep_pair_kernel(
 }
 
 // R29: Fuse broadcast (value * gate -> gated) + weighted RMSNorm (gated -> normalized) in registers (-1 launch, -32 KiB readback).
-template <bool RuntimeDiv>
+template <bool RuntimeDiv, bool StoreGated>
 __global__ void __launch_bounds__(1024, 1) broadcast_rms_kernel(
     const float* __restrict__ value, const float* __restrict__ gate,
     const float* __restrict__ gamma, float* __restrict__ gated,
@@ -235,7 +235,8 @@ __global__ void __launch_bounds__(1024, 1) broadcast_rms_kernel(
     const int h = row % H;
     const float g = __ldg(gate + row);
     const float* val_row = value + size_t(tok) * N;
-    float* gated_row = gated + size_t(row) * N;
+    float* gated_row = nullptr;
+    if constexpr (StoreGated) gated_row = gated + size_t(row) * N;
     float* norm_row = normalized + size_t(row) * N;
     const float* gam_row = gamma + size_t(h) * N;
     float vals[kRegs];
@@ -246,7 +247,7 @@ __global__ void __launch_bounds__(1024, 1) broadcast_rms_kernel(
         float v = 0.0f;
         if (col < N) {
             v = __fmul_rn(val_row[col], g);
-            gated_row[col] = v;
+            if constexpr (StoreGated) gated_row[col] = v;
         }
         vals[r] = v;
         partial += v * v;
@@ -351,6 +352,31 @@ __global__ void __launch_bounds__(256, 4) conv_residual_batch_kernel(const float
     hidden[i] = __fadd_rn(hidden[i], __fadd_rn(gated[i], activation));
 }
 
+// Same as conv_residual_batch_kernel, but reconstructs gated = value * gate in registers instead of
+// reading the full T x hc*n_embd scratch. The multiply is the same __fmul_rn, so the output bits match.
+template<bool FastAct>
+__global__ void __launch_bounds__(256, 4) conv_residual_batch_recompute_kernel(
+    const float* __restrict__ history, const float* __restrict__ normalized, const uint16_t* __restrict__ weights,
+    float* __restrict__ hidden, const float* __restrict__ value, const float* __restrict__ gate, int T) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= size_t(T) * D) return;
+    const int t = int(i / D), c = int(i - size_t(t) * D);
+    uint16_t w_taps[4];
+    load_conv_taps(weights, c, w_taps);
+    float sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int p = t - 9 + 3 * k;
+        const float x = p >= 0 ? normalized[size_t(p) * D + c] : history[size_t(c) * HISTORY + (9 + p)];
+        const float term = __fmul_rn(x, __half2float(__ushort_as_half(w_taps[k])));
+        sum = k == 0 ? term : __fadd_rn(sum, term);
+    }
+    const int h = c / N;
+    const float g = __fmul_rn(value[size_t(t) * N + (c - h * N)], __ldg(gate + size_t(t) * H + h));
+    const float activation = silu_ple_op<FastAct>(sum);
+    hidden[i] = __fadd_rn(hidden[i], __fadd_rn(g, activation));
+}
+
 __global__ void __launch_bounds__(256, 4) history_batch_kernel(float* __restrict__ history, const float* __restrict__ normalized, int T) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= D) return;
@@ -444,7 +470,7 @@ void native_ple_postops_batch_impl(float* key, float* hidden, const float* value
     rms_rep_pair_kernel<Snap><<<dim3(rows, 2), 1024, 0, st>>>(
         key, w.norm_key, key, hidden, w.norm_query, query_norm, N, NG_RMS_EPS);
     gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
-    broadcast_rms_kernel<Snap><<<rows, 1024, 0, st>>>(
+    broadcast_rms_kernel<Snap, true><<<rows, 1024, 0, st>>>(
         value, gate, w.norm_conv, gated, query_norm, N, NG_RMS_EPS);
     if (universal_fused_act_enabled())
         conv_residual_batch_kernel<true><<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
@@ -481,7 +507,7 @@ void native_ple_postops(const float* projected_key, const float* hidden,
     rms_rep_pair_kernel<true><<<dim3(H, 2), 1024, 0, st>>>(
         projected_key, w.norm_key, b.key, hidden, w.norm_query, b.query, N, NG_RMS_EPS);
     gate_kernel<<<H, 512, 0, st>>>(b.key, b.query, b.gate, 1.0f / std::sqrt(float(N)));
-    broadcast_rms_kernel<true><<<H, 1024, 0, st>>>(
+    broadcast_rms_kernel<true, true><<<H, 1024, 0, st>>>(
         value, b.gate, w.norm_conv, b.gated, b.normalized, N, NG_RMS_EPS);
     launch_check();
     if (universal_fused_act_enabled())
@@ -494,6 +520,32 @@ void native_ple_postops(const float* projected_key, const float* hidden,
 void native_ple_postops_batch(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
                               float* query_norm, float* gated, float* gate, int T, void* stream) {
     native_ple_postops_batch_impl<false>(key, hidden, value, history, w, query_norm, gated, gate, T, nullptr, stream);
+}
+
+void native_ple_postops_batch_recompute(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
+                                        float* query_norm, float* gate, int T, void* stream) {
+    if (!stream || T <= 0 || !key || !hidden || !value || !history || !query_norm || !gate ||
+        !w.norm_key || !w.norm_query || !w.norm_conv || !w.conv1d_f16)
+        throw std::invalid_argument("native PLE postops batch (recomputed gate): null input or empty batch");
+    if (size_t(T) * H > std::numeric_limits<unsigned>::max() ||
+        (size_t(T) * D + 255) / 256 > std::numeric_limits<unsigned>::max())
+        throw std::invalid_argument("native PLE postops batch (recomputed gate): batch size overflows grid dimensions");
+    auto st = static_cast<cudaStream_t>(stream);
+    const unsigned rows = unsigned(size_t(T) * H);
+    const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
+    rms_rep_pair_kernel<false><<<dim3(rows, 2), 1024, 0, st>>>(
+        key, w.norm_key, key, hidden, w.norm_query, query_norm, N, NG_RMS_EPS);
+    gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
+    broadcast_rms_kernel<false, false><<<rows, 1024, 0, st>>>(
+        value, gate, w.norm_conv, nullptr, query_norm, N, NG_RMS_EPS);
+    if (universal_fused_act_enabled())
+        conv_residual_batch_recompute_kernel<true><<<blocks, 256, 0, st>>>(
+            history, query_norm, w.conv1d_f16, hidden, value, gate, T);
+    else
+        conv_residual_batch_recompute_kernel<false><<<blocks, 256, 0, st>>>(
+            history, query_norm, w.conv1d_f16, hidden, value, gate, T);
+    history_batch_kernel<<<unsigned((D + 255) / 256), 256, 0, st>>>(history, query_norm, T);
+    launch_check();
 }
 
 void native_ple_postops_batch_snap(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
@@ -516,7 +568,7 @@ void native_ple_postops_batch_evict(float* key, float* hidden, const float* valu
     rms_rep_pair_kernel<true><<<dim3(rows, 2), 1024, 0, st>>>(
         key, w.norm_key, key, hidden, w.norm_query, query_norm, N, NG_RMS_EPS);
     gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
-    broadcast_rms_kernel<true><<<rows, 1024, 0, st>>>(
+    broadcast_rms_kernel<true, true><<<rows, 1024, 0, st>>>(
         value, gate, w.norm_conv, gated, query_norm, N, NG_RMS_EPS);
     if (universal_fused_act_enabled())
         conv_residual_batch_kernel<true><<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);

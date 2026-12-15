@@ -19,6 +19,15 @@ AGENTS.md is authoritative. This protocol applies to any coding agent, not just 
 - Within each A/B pair keep identical model bytes, quantization, context, sampling/draft policy, workload and device placement. Do not compare cross-model tok/s as the gain of an optimization. Report results per combination (including regressions and unsupported cases).
 - Keep caches keyed by all relevant layout/shape/device/state identities. Test eviction, rehash, invalidation, concurrency and errors when applicable. Extra RAM/VRAM consumption and transfer synchronization are part of the cost. Never weaken the no-unintended-spill or quality gate.
 
+## Quality improvement experiments
+
+Quality improvement is a coequal primary objective, not merely a regression check. Follow the [quality specification, §3.6](research/RX7800XT_DECODE_200_ARCHITECTURE_REDESIGN_2026_12_15.md). Keep the existing experiment loop and gates for runtime changes.
+
+- Separate identical-target execution A/B from deliberate changes to the target model, quantization, adapters or sampling. For an intentional target change, compare engine fidelity to the candidate's own reference with the existing KLD/needle/stability/spill gates, then independently compare the candidate to the fixed old target on task quality. Quantization comparisons also use the same high-precision source. Do not silently redefine a reference to pass an existing runtime regression gate.
+- Hold evaluation prompts, task definitions, evaluator, inference budget, hardware and relevant sampling settings constant where possible. Freeze held-out cases before tuning; record hashes, seeds, sample size, dispersion, confidence intervals where applicable, quality per domain and regressions. Test code execution, reasoning, Japanese, multilingual, agent success and long-context retrieval plus integration, not merely one token or one needle.
+- Measure both committed tokens/s and time-to-correct-solution, resources, power, and any additional thinking tokens. A change in draft acceptance is not an improvement in target intelligence when exact verification is preserved.
+- A demonstrated quality gain at matched speed/resource/stability is a valid candidate even without speed improvement. If there is a tradeoff, report it and keep it experimental until justified; do not lower any primary performance goal or accept unmeasured claims. No arbitrary intermediate quality scores or invented theoretical capability ceilings.
+
 ## Handoff
 
 Record baseline and candidate SHA, exact commands, artifact paths, measured results or explicit UNMEASURED status, failure mechanism, and the next executable action. Remote agents may implement and test hardware-free changes but must not fabricate hardware results. Continue independent work while hardware validation is pending.

@@ -32,8 +32,9 @@ bool q6k_hip_requested();
 #endif
 
 bool gu_covered(int t) {
+    if (t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS) return true;
     const DevInfo& d = dev_info();
-    return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS
+    return false
 #if !defined(__HIPCC__)
            || (t == T_Q2_0 && (d.t75 || d.q2n))
            || ((t == T_Q4_K || t == T_Q5_K) && d.kq)
@@ -128,17 +129,22 @@ constexpr bool kTqWin = false;
 static int tq_g11_switch() {
     return strata::prefill::fused_tq_hip::parse_switch(std::getenv("STRATA_PF_TQ_G11"));
 }
-static bool tq_g11(const DevInfo& d) {
-    return strata::prefill::fused_tq_hip::g11_on(d.g11, tq_hip_requested(), tq_g11_switch(), strata::prefill::fused_tq_hip::kG11DefaultOn) ||
-           strata::prefill::fused_tq_hip::g1103_on(d.g1103, tq_hip_requested(), tq_g11_switch());
+static bool tq_g11_with(const DevInfo& d, bool tq_req) {
+    if (!d.g11 && !d.g1103) return false;
+    const int g11_sw = tq_g11_switch();
+    return strata::prefill::fused_tq_hip::g11_on(d.g11, tq_req, g11_sw, strata::prefill::fused_tq_hip::kG11DefaultOn) ||
+           strata::prefill::fused_tq_hip::g1103_on(d.g1103, tq_req, g11_sw);
 }
 bool tq_hip_device(const DevInfo& d) {
-    return strata::prefill::fused_tq_hip::device_on(d.w12, d.g1151, kTqWin, tq_hip_requested(), tq_g1151_switch(), tq_g1151_defaults_off(),
-                                                   strata::prefill::fused_tq_hip::kG1151DefaultOn) || tq_g11(d);
+    const bool tq_req = tq_hip_requested();
+    return strata::prefill::fused_tq_hip::device_on(d.w12, d.g1151, kTqWin, tq_req, tq_g1151_switch(), tq_g1151_defaults_off(),
+                                                   strata::prefill::fused_tq_hip::kG1151DefaultOn) || tq_g11_with(d, tq_req);
 }
 static bool tq_hip_pair(const DevInfo& d, bool gyro_s, bool gyro_m) {
-    return strata::prefill::fused_tq_hip::pair_on(d.w12, d.g1151, kTqWin, tq_hip_requested(), tq_g1151_switch(), tq_g1151_defaults_off(),
-                                                 strata::prefill::fused_tq_hip::kG1151DefaultOn, gyro_s, gyro_m) || (tq_g11(d) && (gyro_s || gyro_m));
+    const bool tq_req = tq_hip_requested();
+    return strata::prefill::fused_tq_hip::pair_on(d.w12, d.g1151, kTqWin, tq_req, tq_g1151_switch(), tq_g1151_defaults_off(),
+                                                 strata::prefill::fused_tq_hip::kG1151DefaultOn, gyro_s, gyro_m) ||
+           ((gyro_s || gyro_m) && tq_g11_with(d, tq_req));
 }
 
 bool q8gu_hip_requested() {
@@ -160,14 +166,11 @@ bool d_covered_on(int t, const DevInfo& d) {
     if (t == T_TQK7 || t == T_TQ2_T) return tq_hip_device(d);
     if (t == T_NVFP4) return d.g11_wmma && !d.w12 && h11p_wanted();
     if constexpr (D_ROWS_K % 256 == 0) {
-        const bool fd_on = [] {
-            const char* v = std::getenv("STRATA_PF_MOE_FUSED_DEQUANT");
-            return v != nullptr && v[0] == '1';
-        }();
-        if (fd_on && d.g11_wmma && !d.w12 &&
+        if (d.g11_wmma && !d.w12 &&
             (t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS ||
              t == T_IQ3_S || t == T_IQ4_XS || t == T_Q4_K || t == T_Q5_K)) {
-            return true;
+            const char* v = std::getenv("STRATA_PF_MOE_FUSED_DEQUANT");
+            if (v != nullptr && v[0] == '1') return true;
         }
     }
 #else

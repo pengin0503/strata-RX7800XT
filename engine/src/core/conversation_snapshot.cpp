@@ -60,13 +60,15 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
     // Include the moving spare row, not only completed blocks. The checkpoint
     // restore reconstructs that row when rewinding to an earlier prefix.
     const int64_t pooled = index && upto > 0 ? upto / s.idx_block + 1 : 0;
-    // Format 3 identifies snapshot K8V4 only; never pass it to the block movers.  Rotated INT8 K/V (#293,
+    // Snapshot tags include the hybrid V codec; never pass them to the block movers. Rotated INT8 K/V (#293,
     // STRATA_KV_ROT=1) and rotated K8V4 K (STRATA_KV_ROT=1) are distinct formats (+16): their bytes mean nothing
     // to a state that does not rotate, so a snapshot or prompt checkpoint taken with the rotation never restores
     // into one without it, nor the reverse.
     // (Q4_0 is always rotated: nothing to tell apart; without the rotation the format is the one it always was.)
     const int rotated = st.kv_rot && !st.kv_q4 ? 16 : 0;
-    l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
+    const int format = st.kv_hybrid ? hybrid_snapshot_format(st.kv_rot, hybrid_v_tq4_enabled())
+                                    : qsa_kv_format(st) + rotated;
+    l = {format, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
     using conversation_detail::product;
     if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per}) ||
         !product(l.scales, {(uint64_t) cells, (uint64_t) g.n_head_kv,
@@ -628,6 +630,10 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
     if (!valid(st, l, upto, error)) return false;
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    if (st.kv_hybrid && (image.format == 3 || image.format == 19)) {
+        error = "conversation snapshot: legacy K8V4 has no V codec tag; re-prefill the prompt";
+        return false;
+    }
     if (image.format != l.format || image.cells != l.cells || image.heads != g.n_head_kv ||
         image.head_dim != g.head_dim || image.page_size != l.page_size || image.pooled_rows != l.pooled_rows ||
         image.idx_dim != g.idx_key_dim) {

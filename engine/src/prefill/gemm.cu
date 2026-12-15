@@ -47,6 +47,7 @@
 
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
 #include "hipblaslt_tuning.hpp"
+#include "strata/core/hipblaslt_workspace.hpp"
 #include "swift_hipblaslt.hpp"
 #include <filesystem>
 #if defined(_WIN32)

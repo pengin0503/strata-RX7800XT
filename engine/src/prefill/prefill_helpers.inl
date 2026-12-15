@@ -261,61 +261,7 @@ bool try_batched_embed_gather(ImplT& m, const core::ModelGeometry& g, const int6
     return true;
 }
 
-template <typename ImplT>
-bool run_ple_block(ImplT& m, float* ple_hist, const strata::kernels::PleWeights& pw, void* ple_scratch, int64_t T,
-                   bool ple_batch, cudaStream_t cs, PfTimer& pt, double& ms_ple, std::string& err) {
-    pt.mark(kPfPle, cs);
-    const auto tp = Clock::now();
-    if (ple_batch) {
-        constexpr int64_t HD = strata::kernels::NG_HC_DIM;
-        const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * (bf16x2(m.f16_io) ? 4 : 2) + 4096;
-        const int64_t SB = std::min<int64_t>(T, (int64_t) (m.region_bytes / per_token));
-        if (T > 0 && SB <= 0) {
-            err = "prefill PLE: scratch region too small for batched PLE";
-            return false;
-        }
-        for (int64_t s0 = 0; s0 < T; s0 += SB) {
-            const int64_t nb = std::min(SB, T - s0);
-            uint8_t* q = m.region;
-            auto carve_f = [&](size_t nn) { float* p = (float*) q; q += (nn * 4 + 255) & ~(size_t) 255; return p; };
-            float* key = carve_f((size_t) nb * HD);
-            float* qn = carve_f((size_t) nb * HD);
-            float* gated = carve_f((size_t) nb * HD);
-            float* val = carve_f((size_t) nb * N);
-            float* gate = carve_f((size_t) nb * 4);
-            uint16_t* e16 = (uint16_t*) carve_f(((size_t) nb * N + 1) / 2);
-            uint16_t* e16_lo = bf16x2(m.f16_io) ? (uint16_t*) carve_f(((size_t) nb * N + 1) / 2) : nullptr;
-            const float* emb = m.ple_emb + s0 * N;
-            if (pw.key_bf16 != nullptr) {
-                to_bf16(emb, e16, nb * N, cs, e16_lo);
-                m.gemm.bf16(e16, pw.key_bf16, key, nb, HD, N);
-                if (e16_lo) m.gemm.bf16(e16_lo, pw.key_bf16, key, nb, HD, N, 0, 1.0f);
-            } else {
-                to_f16(emb, e16, nb * N, cs);
-                m.gemm.native(e16, pw.key_native_type, pw.key_native_data, key, nb, HD, N);
-                to_bf16(emb, e16, nb * N, cs, e16_lo);
-            }
-            m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
-            if (e16_lo) m.gemm.bf16(e16_lo, pw.value_bf16, val, nb, N, N, 0, 1.0f);
-            try {
-                strata::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ple_hist, pw, qn, gated,
-                                                          gate, (int) nb, cs);
-            } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
-        }
-    } else {
-        for (int64_t t = 0; t < T; ++t) {
-            strata::kernels::PleOut po;
-            po.normalized = m.ple_norm;
-            po.result = m.R + t * D;
-            try {
-                strata::kernels::ple_block(m.ple_emb + t * N, m.R + t * D, ple_hist, pw, po, ple_scratch, cs);
-            } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
-            strata::kernels::ple_history_advance(ple_hist, m.ple_norm, cs);
-        }
-    }
-    ms_ple += ms_since(tp);
-    return true;
-}
+#include "prefill_ple_block.inl"
 
 inline bool hc_acquire_q8_views(const core::WeightRef*& wd, const core::WeightRef*& wu,
                                 core::WeightRef& wd_q8, core::WeightRef& wu_q8,

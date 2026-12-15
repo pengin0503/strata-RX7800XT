@@ -14,13 +14,13 @@ inline int fgr_env_bool_tri(const char* name) {
     };
     if (eq_ci(v, "0") || eq_ci(v, "false") || eq_ci(v, "off") || eq_ci(v, "no")) return 0;
     if (eq_ci(v, "1") || eq_ci(v, "true") || eq_ci(v, "on") || eq_ci(v, "yes")) return 1;
-    return std::atoi(v) != 0 ? 1 : 0;
+    return std::strtol(v, nullptr, 10) != 0 ? 1 : 0;
 }
 
 inline int fgr_env_int(const char* name, int default_val) {
     const char* v = std::getenv(name);
     if (v == nullptr || v[0] == '\0') return default_val;
-    return std::atoi(v);
+    return static_cast<int>(std::strtol(v, nullptr, 10));
 }
 
 namespace {
@@ -51,25 +51,11 @@ __device__ __forceinline__ void gr_lds_barrier() {
     STRATA_HIP_LDS_BARRIER();
 }
 
-// RDNA3 Wave32 DPP butterfly XOR: v_permlanex16_b32 for O=16, in-register v_mov_b32_dpp row_xmask:O for O<16.
+// RDNA3 Wave32 DPP butterfly XOR via canonical hip_wave32_primitives (safe zero-fill DPP for sums).
 template <int O>
 __device__ __forceinline__ float gr_shfl_xor(float v) {
     static_assert(O == 1 || O == 2 || O == 4 || O == 8 || O == 16, "invalid Wave32 XOR mask");
-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && \
-    (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
-     defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
-    const int x = __float_as_int(v);
-    if constexpr (O == 16) {
-        return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    } else {
-        return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 | O, 0xF, 0xF, false));
-    }
-#elif defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
-    return __shfl_xor(v, O, 32);
-#else
-    return __shfl_xor_sync(0xffffffffu, v, O);
-#endif
+    return strata::core::wave32_shfl_xor_f32<O>(v);
 }
 
 __device__ __forceinline__ float gr_shfl_idx(float v, int src) {
@@ -81,19 +67,16 @@ __device__ __forceinline__ float gr_shfl_idx(float v, int src) {
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
-    v += gr_shfl_xor<16>(v); v += gr_shfl_xor<8>(v); v += gr_shfl_xor<4>(v);
-    v += gr_shfl_xor<2>(v);  v += gr_shfl_xor<1>(v);
-    return v;
+    return strata::core::wave32_reduce_sum_f32(v);
 }
 __device__ __forceinline__ float warp_max(float v) {
-    v = fmaxf(v, gr_shfl_xor<16>(v)); v = fmaxf(v, gr_shfl_xor<8>(v)); v = fmaxf(v, gr_shfl_xor<4>(v));
-    v = fmaxf(v, gr_shfl_xor<2>(v));  return fmaxf(v, gr_shfl_xor<1>(v));
+    return strata::core::wave32_reduce_max_f32(v);
 }
 template <int O = 16>
 __device__ __forceinline__ void warp_sum4(float (&p)[4]) {
     if constexpr (O >= 1) {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) p[i] += gr_shfl_xor<O>(p[i]);
+        for (int i = 0; i < 4; ++i) p[i] += strata::core::wave32_shfl_xor_f32_sum<O>(p[i]);
         warp_sum4<O / 2>(p);
     }
 }
@@ -102,12 +85,12 @@ __device__ __forceinline__ float warp_sum8(const float (&a)[8], int lane) {
     const bool h4 = (lane & 16) != 0, h3 = (lane & 8) != 0, h2 = (lane & 4) != 0;
     float b[4], c[2];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) b[j] = (h4 ? a[j + 4] : a[j]) + gr_shfl_xor<16>(h4 ? a[j] : a[j + 4]);
+    for (int j = 0; j < 4; ++j) b[j] = (h4 ? a[j + 4] : a[j]) + strata::core::wave32_shfl_xor_f32_sum<16>(h4 ? a[j] : a[j + 4]);
 #pragma unroll
-    for (int j = 0; j < 2; ++j) c[j] = (h3 ? b[j + 2] : b[j]) + gr_shfl_xor<8>(h3 ? b[j] : b[j + 2]);
-    float d = (h2 ? c[1] : c[0]) + gr_shfl_xor<4>(h2 ? c[0] : c[1]);
-    d += gr_shfl_xor<2>(d);
-    return d + gr_shfl_xor<1>(d);
+    for (int j = 0; j < 2; ++j) c[j] = (h3 ? b[j + 2] : b[j]) + strata::core::wave32_shfl_xor_f32_sum<8>(h3 ? b[j] : b[j + 2]);
+    float d = (h2 ? c[1] : c[0]) + strata::core::wave32_shfl_xor_f32_sum<4>(h2 ? c[0] : c[1]);
+    d += strata::core::wave32_shfl_xor_f32_sum<2>(d);
+    return d + strata::core::wave32_shfl_xor_f32_sum<1>(d);
 }
 __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + __expf(-x)); }
 
@@ -156,15 +139,40 @@ __device__ __forceinline__ float dot8q(const uint32_t a, const uint32_t b, const
 /// STRATA_HC_REQ8: the chunk at element `e` (a multiple of 8) of a matrix - bf16 `wb`, or (Q8 and `sq` non-null)
 /// int8 codes with scales `sq`, packed into the same uint4 register as 8 int8 codes in .x/.y and the 32-value block's
 /// scale in .z.  Q8 is a template parameter: the BF16 instantiations compile exactly as before.
+#if defined(__HIP_DEVICE_COMPILE__) && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
+using fgr_u32x4 = unsigned int __attribute__((ext_vector_type(4)));
+using fgr_u32x2 = unsigned int __attribute__((ext_vector_type(2)));
+#endif
+
+// Non-temporal 128-bit/64-bit cold weight loaders on RDNA3/4 (gfx11/gfx12) to keep 64 MiB MALL clean
+// for activations, residual streams, and small scale tensors; falls back to __ldg on CUDA/other targets.
+__device__ __forceinline__ uint4 gr_ldw_nt_u4(const uint4* p) {
+#if defined(__HIP_DEVICE_COMPILE__) && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
+    const fgr_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const fgr_u32x4*>(p));
+    return make_uint4(v.x, v.y, v.z, v.w);
+#else
+    return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ uint2 gr_ldw_nt_u2(const uint2* p) {
+#if defined(__HIP_DEVICE_COMPILE__) && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
+    const fgr_u32x2 v = __builtin_nontemporal_load(reinterpret_cast<const fgr_u32x2*>(p));
+    return make_uint2(v.x, v.y);
+#else
+    return __ldg(p);
+#endif
+}
+
 template <bool Q8>
 __device__ __forceinline__ uint4 ldw(const uint16_t* wb, const float* sq, size_t e) {
     if constexpr (Q8) {
         if (sq != nullptr) {
-            const uint2 v = __ldg(reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(wb) + e));
+            const uint2 v = gr_ldw_nt_u2(reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(wb) + e));
             return make_uint4(v.x, v.y, __float_as_uint(__ldg(sq + e / 32)), 0u);
         }
     }
-    return __ldg(reinterpret_cast<const uint4*>(wb + e));
+    return gr_ldw_nt_u4(reinterpret_cast<const uint4*>(wb + e));
 }
 template <bool Q8>
 __device__ __forceinline__ float dotw(const bool q8, const uint4 w, const float* x) {
@@ -307,6 +315,17 @@ struct GrMulti {
     int T;
 };
 
+template <int NT_THREADS, int MAX_T_ROWS>
+__device__ __forceinline__ void gr_stage_lo_vec4(const GrMulti& m, float (&lo)[MAX_T_ROWS][LR], int T, int t) {
+    static_assert(LR % 4 == 0, "LR must be a multiple of 4 for float4 LDS staging");
+    constexpr int LR4 = LR / 4;
+    for (int i = t; i < T * LR4; i += NT_THREADS) {
+        const int k = i / LR4;
+        const int off = i - k * LR4;
+        reinterpret_cast<float4*>(lo[k])[off] = reinterpret_cast<const float4*>(m.a[k].lo)[off];
+    }
+}
+
 
 // S26 STRATA_QFUSE=1: the q8_1 image of `mixed`, written by the up kernels below. A q8_1 block is 32 columns and an
 // up block owns UPM_COLS = 16, so the second of the two blocks that own a 32-column group (a per-group counter,
@@ -333,7 +352,7 @@ __device__ __forceinline__ void gr_q8_tail_n(const GrMulti& m, int d0) {
         last = atomicAdd(c, 1u) == (unsigned) (BLOCKS_PER_Q8 - 1);
         if (last) atomicExch(c, 0u);
     }
-    __syncthreads();
+    gr_lds_barrier();
     if (!last) return;
     __threadfence();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -437,8 +456,8 @@ __device__ __forceinline__ void gr_up_eval_row(
         if (lane < LR / 8 - 32) qb = ldw<true>(m.a[0].w_up, m.a[0].s_up, (size_t) i * LR + (size_t) (32 + lane) * 8);
     } else {
         const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
-        wa = unpack8(__ldg(w4 + lane));
-        wb = unpack8(lane < LR / 8 - 32 ? __ldg(w4 + 32 + lane) : make_uint4(0, 0, 0, 0));
+        wa = unpack8(gr_ldw_nt_u4(w4 + lane));
+        wb = unpack8(lane < LR / 8 - 32 ? gr_ldw_nt_u4(w4 + 32 + lane) : make_uint4(0, 0, 0, 0));
     }
     // the epilogue inputs of this lane's token, fetched while the dots run
     float rv = 0.0f, wn = 0.0f, rsc = 0.0f, bo = 0.0f, ip = 0.0f;
@@ -483,7 +502,7 @@ __global__ void __launch_bounds__(THREADS, MAX_T <= 4 ? 4 : 2) gr_up_multi_kerne
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int T = EXACT_T ? MAX_T : m.T;
     const int d0 = blockIdx.x * UPM_COLS;
-    for (int i = t; i < T * LR; i += THREADS) lo[i / LR][i % LR] = m.a[i / LR].lo[i % LR];
+    gr_stage_lo_vec4<THREADS>(m, lo, T, t);
     gr_lds_barrier();
     static_assert(UPM_COLS == 16, "UPM_COLS shift assumes 16");
     for (int r = warp; r < HC * UPM_COLS; r += WARPS) {
@@ -519,7 +538,12 @@ bool gr_up_wide_on() {
     // CUDA-measured kernel on there (unmeasured on AMD).  The persistent HC read is the HIP card's own opt-in.
     return false;
 #else
-    const int env = fgr_env_bool_tri("STRATA_GR_UP_WIDE");
+    static std::atomic<int> env_cache{-2};
+    int env = env_cache.load(std::memory_order_relaxed);
+    if (env == -2) {
+        env = fgr_env_bool_tri("STRATA_GR_UP_WIDE");
+        env_cache.store(env, std::memory_order_relaxed);
+    }
     if (env >= 0) return env != 0;
     static std::atomic<int8_t> per_dev[64]{};   // 0 unknown, 1 no, 2 yes
     int dev = 0;
@@ -544,7 +568,7 @@ __global__ void __launch_bounds__(THREADS, MAX_T <= 4 ? 4 : 2) gr_up_wide_kernel
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int T = EXACT_T ? MAX_T : m.T;
     const int d0 = blockIdx.x * UPW_COLS;
-    for (int i = t; i < T * LR; i += THREADS) lo[i / LR][i % LR] = m.a[i / LR].lo[i % LR];
+    gr_stage_lo_vec4<THREADS>(m, lo, T, t);
     gr_lds_barrier();
     static_assert(UPW_COLS == 2, "UPW_COLS shift assumes 2");
     if (warp < HC * UPW_COLS) {
@@ -594,14 +618,14 @@ gr_up75_kernel(GrMulti m) {
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int r = 4 * bt + i, c = r >> 1, dd = warp + WARPS * (r & 1), row = c * N + d0 + dd;
-            wa[i] = __ldg(reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) row * LR) + lane);
+            wa[i] = gr_ldw_nt_u4(reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) row * LR) + lane);
         }
         if constexpr (HAS_TAIL) {
             const int r = 4 * bt + ti, c = r >> 1, dd = warp + WARPS * (r & 1), row = c * N + d0 + dd;
-            wt = __ldg(reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) row * LR) + 32 + tj);
+            wt = gr_ldw_nt_u4(reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) row * LR) + 32 + tj);
         }
         if (bt == 0) {
-            for (int i = t; i < T * LR; i += THREADS) lo[i / LR][i % LR] = m.a[i / LR].lo[i % LR];
+            gr_stage_lo_vec4<THREADS>(m, lo, T, t);
             gr_lds_barrier();
         }
 #pragma unroll 1
@@ -682,7 +706,7 @@ __global__ void __launch_bounds__(Q32_THREADS, MAX_T <= 4 ? 2 : 1) gr_up_q32_ker
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int T = EXACT_T ? MAX_T : m.T;
     const int d0 = blockIdx.x * Q32_COLS;
-    for (int i = t; i < T * LR; i += Q32_THREADS) lo[i / LR][i % LR] = m.a[i / LR].lo[i % LR];
+    gr_stage_lo_vec4<Q32_THREADS>(m, lo, T, t);
     gr_lds_barrier();
     static_assert(Q32_COLS == 32, "Q32_COLS shift assumes 32");
     for (int r = warp; r < HC * Q32_COLS; r += Q32_WARPS) {
@@ -725,7 +749,7 @@ constexpr int PR = LR + HC;                        // partial rows per (token, s
 // ld.global.nc as a volatile asm so the compiler cannot sink the load back to its first use, behind the barrier.
 __device__ __forceinline__ uint4 ldg_v4(const uint4* p) {
 #if defined(__HIPCC__)
-    return __ldg(p);
+    return gr_ldw_nt_u4(p);
 #else
     uint4 v;
     asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
@@ -871,7 +895,7 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_v3_kernel(GrMulti m, float
 #pragma unroll
         for (int q = 0; q < TQS; ++q)
 #pragma unroll
-            for (int r = 0; r < R2; ++r) wch[r][q] = __ldg(w4r[r] + lane + 32 * q);
+            for (int r = 0; r < R2; ++r) wch[r][q] = gr_ldw_nt_u4(w4r[r] + lane + 32 * q);
 #pragma unroll
         for (int q = 0; q < TQS; ++q) {
             const int j = lane + 32 * q;
@@ -919,7 +943,7 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_v3_kernel(GrMulti m, float
             const int j = lane + 32 * q;
             Bf16x8 wvq;
             if constexpr ((PF & 2) != 0) wvq = unpack8(wq[q]);
-            else wvq = unpack8(__ldg(w4 + j));
+            else wvq = unpack8(gr_ldw_nt_u4(w4 + j));
 #pragma unroll
             for (int k = 0; k < MAX_T; ++k)
                 if (EXACT_T || k < T) acc[k] += dot8u_ptr(wvq, xs + (size_t) k * SL + j * 8);
@@ -1064,8 +1088,8 @@ __global__ void __launch_bounds__(THREADS, MAX_T <= 4 ? 4 : 2) gr_up_v3_kernel(G
             wb = unpack8(pwb[q]);
         } else {
             const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
-            wa = unpack8(__ldg(w4 + lane));
-            wb = unpack8(lane < LR / 8 - 32 ? __ldg(w4 + 32 + lane) : make_uint4(0, 0, 0, 0));
+            wa = unpack8(gr_ldw_nt_u4(w4 + lane));
+            wb = unpack8(lane < LR / 8 - 32 ? gr_ldw_nt_u4(w4 + 32 + lane) : make_uint4(0, 0, 0, 0));
         }
         float rv = 0.0f, wn = 0.0f, bo = 0.0f, ip = 0.0f;
         bool apply = false;

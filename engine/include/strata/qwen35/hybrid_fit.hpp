@@ -14,8 +14,20 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace strata::qwen35 {
+
+inline constexpr size_t hy_add_sat(size_t a, size_t b) noexcept {
+    const size_t mx = (std::numeric_limits<size_t>::max)();
+    return b > mx - a ? mx : a + b;
+}
+
+inline constexpr size_t hy_mul_sat(size_t a, size_t b) noexcept {
+    if (a == 0 || b == 0) return 0;
+    const size_t mx = (std::numeric_limits<size_t>::max)();
+    return a > mx / b ? mx : a * b;
+}
 
 struct HybridIn {
     size_t fr = 0;           // free VRAM now
@@ -33,6 +45,7 @@ struct HybridIn {
     size_t total_main = 0;   // the main layers' experts with tails (mtp_only)
     size_t mtp_stride = 0;   // the MTP block's stride (mtp_only)
     size_t headroom = 0;     // driver / slot-table / portable-pinned page-table headroom on card 0
+    size_t outputs_streamed = 0;  // optional tighter hybrid_t outputs size when streamed prompt staging stays active
 };
 
 struct HybridPlan {
@@ -46,20 +59,53 @@ struct HybridPlan {
 inline HybridPlan hybrid_plan_with(const HybridIn& in, size_t staging) {
     HybridPlan p;
     p.staging = staging;
+    const size_t outputs_eff = (staging > 0 && in.outputs_streamed > 0) ? in.outputs_streamed : in.outputs;
     size_t slot_bytes = in.budget2 > staging ? in.budget2 - staging : 0;
-    if (slot_bytes + staging + ((size_t) 256 << 20) > in.fr)
-        slot_bytes = in.fr > staging + ((size_t) 512 << 20) ? in.fr - staging - ((size_t) 512 << 20) : 0;
+    if (hy_add_sat(hy_add_sat(slot_bytes, staging), (size_t) 256 << 20) > in.fr) {
+        const size_t min_keep = hy_add_sat(staging, (size_t) 512 << 20);
+        slot_bytes = in.fr > min_keep ? in.fr - min_keep : 0;
+    }
     int64_t S = in.slots_forced > 0 ? std::min<int64_t>(in.ne, in.slots_forced)
                                     : (int64_t) std::min<size_t>((size_t) in.ne, in.per_slot ? slot_bytes / in.per_slot : 0);
     if (in.mtp_only) {
         const size_t left = in.budget2 > in.total_main ? in.budget2 - in.total_main : 0;
         S = (int64_t) std::min<size_t>((size_t) in.ne, in.mtp_stride ? left / in.mtp_stride : 0);
     }
+    auto compute_need = [&](int64_t slots) -> size_t {
+        size_t need = hy_add_sat(staging, outputs_eff);
+        if (in.mtp_only) {
+            need = hy_add_sat(need, in.total_main);
+            if (slots > 0) need = hy_add_sat(need, hy_add_sat(hy_mul_sat((size_t) slots, in.mtp_stride), in.tail));
+        } else if (slots > 0) {
+            need = hy_add_sat(need, hy_add_sat(hy_mul_sat((size_t) slots, in.per_slot),
+                                               hy_mul_sat(in.n_layers, in.tail)));
+        }
+        return need;
+    };
+    p.need = compute_need(S);
+    // When automatic slot sizing overshoots free VRAM (e.g. tight reserve, large outputs/headroom, or mtp_only),
+    // trim S to the exact largest slot count that fits instead of triggering a spurious OOM or staging drop.
+    if (in.slots_forced <= 0 && S > 0 && hy_add_sat(p.need, in.headroom) > in.fr) {
+        const size_t fixed = hy_add_sat(hy_add_sat(staging, outputs_eff), in.headroom);
+        if (in.mtp_only) {
+            const size_t base = hy_add_sat(fixed, in.total_main);
+            if (in.fr >= hy_add_sat(base, in.tail) && in.mtp_stride > 0) {
+                S = std::min<int64_t>(S, (int64_t) ((in.fr - base - in.tail) / in.mtp_stride));
+            } else if (in.fr >= base) {
+                S = 0;
+            }
+        } else {
+            const size_t tails = hy_mul_sat(in.n_layers, in.tail);
+            if (in.fr >= hy_add_sat(fixed, tails) && in.per_slot > 0) {
+                S = std::min<int64_t>(S, (int64_t) ((in.fr - fixed - tails) / in.per_slot));
+            } else if (in.fr >= fixed) {
+                S = 0;
+            }
+        }
+        p.need = compute_need(S);
+    }
     p.S = (int) S;
-    p.need = staging + in.outputs;
-    if (in.mtp_only) p.need += in.total_main + (S > 0 ? (size_t) S * in.mtp_stride + in.tail : 0);
-    else p.need += S > 0 ? (size_t) S * in.per_slot + in.n_layers * in.tail : 0;
-    p.fits = p.need + in.headroom <= in.fr;
+    p.fits = hy_add_sat(p.need, in.headroom) <= in.fr;
     return p;
 }
 

@@ -1,4 +1,5 @@
 #pragma once
+// @strata-tier: S — model-independent Linux gfx1101 transfer and staging policy
 
 // ============================================================================
 // Strata RX 7800 XT (gfx1101) - Linux Native ROCm 10.2 KFD/amdgpu Fastpath

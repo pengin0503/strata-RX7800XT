@@ -78,7 +78,8 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     for (int t = 0; t < S; ++t) brow_[t] = rows[t];
     std::string rerr;
     sel_long_ = 0;   // batch rows: the one-CTA select
-    const bool ok = record_window(S, cs_, rerr);
+    bool bitplane = false;
+    const bool ok = record_window(S, cs_, bitplane, rerr);
     batch_rec_ = false;
     row_base_ = 0;
     cudaGraph_t graph = nullptr;
@@ -91,6 +92,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     const bool made = instantiate_evicting(ex, graph, key, "verify: batch instantiate: ", err);
     cudaGraphDestroy(graph);
     if (!made) return false;
+    replay_heads_.remember(ex, bitplane);
     if (cudaGraphUpload(ex, cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess)
         (void) cudaGetLastError();   // only a warm-up: the first launch uploads it (see capture)
     char list[128] = "";
@@ -426,9 +428,15 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     staging_deferred_ = false;
     if (!staged || !capture_deferred(rows, S, hbase, err)) return false;
     const auto key = bkey(rows, S, hbase);
-    cudaError_t le = cudaGraphLaunch(exec_bm_[key], cs_);
-    if (le == cudaSuccess) le = cudaGraphLaunch(save_bm_[key], cs_);   // the rows the commit replays, kept for it
+    const auto exec = exec_bm_[key];
+    begin_head_replay(exec);
+    cudaError_t le = cudaGraphLaunch(exec, cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
+    le = cudaGraphLaunch(save_bm_[key], cs_);   // the rows the commit replays, kept for it
+    if (le != cudaSuccess) {
+        err = std::string("verify: batch save launch: ") + cudaGetErrorString(le) + released_note(release_gpu_waits(5000));
+        return false;
+    }
     (void) cudaStreamQuery(cs_);
     b_k_ = 0;
     b_steps_ = le_ - lb_;
@@ -488,6 +496,7 @@ bool Verifier::evict_batch_graph(const BatchGraphKey& keep, bool& evicted, std::
         return false;
     }
     const auto old_key = old->first;
+    replay_heads_.forget(old->second);
     if (old->second) cudaGraphExecDestroy(old->second);
     exec_bm_.erase(old);
     bm_used_.erase(old_key);
@@ -527,6 +536,7 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
         for (int t = 0; t <= strata::kernels::kVerifyLongT; ++t) {
             for (cudaGraphExec_t* e : {&exec_[s][t], &exec_nr_[s][t]})
                 if (*e != nullptr) {
+                    replay_heads_.forget(*e);
                     (void) cudaGraphExecDestroy(*e);
                     *e = nullptr;
                     ++dropped;
@@ -549,6 +559,7 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
         return false;
     }
     cudaGraphExec_t& e = ar_off_ ? exec_nr_[sel_long_][victim] : exec_[sel_long_][victim];
+    replay_heads_.forget(e);
     cudaGraphExecDestroy(e);
     e = nullptr;
     (ar_off_ ? launched_nr_ : launched_)[sel_long_][victim] = false;   // the next graph of that size is a cold first launch again

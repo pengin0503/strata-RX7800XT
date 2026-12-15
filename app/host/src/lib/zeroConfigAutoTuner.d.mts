@@ -48,6 +48,7 @@ export interface ZeroConfigAutoTuneResult {
   minP: number;
   topP: number;
   repeatPenalty: number;
+  currentCtx: number;
   nCtx: number;
   maxCtx: number;
   autoExpanded: boolean;

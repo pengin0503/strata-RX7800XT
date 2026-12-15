@@ -1,41 +1,61 @@
 // Split from engine/src/kernels/cpu/pool.cpp (Wave 19 modular split, <=55 KB per file).
+// Zen 5 progressive PAUSE backoff for short spin-waits (preserves low-latency 1x pause for hot waits,
+// lowers L2/CCX coherency traffic on Ryzen 7 9700X during longer waits; portable fallback via strata_cpu_pause()).
+static inline void pool_dispatch_spin_pause(uint32_t& spins) noexcept {
+    strata_cpu_pause();
+    if (spins >= 64u) {
+        strata_cpu_pause();
+        strata_cpu_pause();
+        strata_cpu_pause();
+        if (spins >= 256u) {
+            strata_cpu_pause();
+            strata_cpu_pause();
+            strata_cpu_pause();
+            strata_cpu_pause();
+        }
+    }
+    ++spins;
+}
+
 void ExpertPool::native_rows(int e, int r0, int r1) {
     // the native row phases' work for expert `e` of the batch, rows [r0, r1) of its gate/up (mode 5) or down (mode 6)
-    if (mjobs_[e].nt <= 0 || r1 <= r0) return;
+    const ExpertJobMulti& job = mjobs_[e];
+    const int nt = job.nt;
+    if (nt <= 0 || r1 <= r0) return;
     SplitBufMulti& sb = split_multi_[(size_t) e];
-    const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;   // 149-cold: same types and rows
+    const NativeFmt* const nfmt = job.fmt != nullptr ? job.fmt : nfmt_;   // 149-cold: same types and rows
     if (mode_ == 5 && q2_native_kernels(nfmt->gu_type)) {
         // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then SwiGLU
         alignas(64) thread_local float gbuf[MAXT][FF], ubuf[MAXT][FF];
-        float* gp[MAXT];
-        float* up[MAXT];
-        for (int t = 0; t < mjobs_[e].nt; ++t) { gp[t] = gbuf[t]; up[t] = ubuf[t]; }
+        alignas(64) float* gp[MAXT];
+        alignas(64) float* up[MAXT];
+        for (int t = 0; t < nt; ++t) { gp[t] = gbuf[t]; up[t] = ubuf[t]; }
         const int nbk = (int) (nfmt->n_embd / 64);
-        q2_rows_any(mjobs_[e].blob, nfmt->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, gp, r0, r1);
-        q2_rows_any(mjobs_[e].blob + nfmt->up_off, nfmt->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, up, r0, r1);
-        for (int t = 0; t < mjobs_[e].nt; ++t)
+        q2_rows_any(job.blob, nfmt->gu_row, nbk, job.act, nt, gp, r0, r1);
+        q2_rows_any(job.blob + nfmt->up_off, nfmt->gu_row, nbk, job.act, nt, up, r0, r1);
+        for (int t = 0; t < nt; ++t)
             for (int r = r0; r < r1; ++r)
                 sb.ff[t][r] = (gbuf[t][r] / (1.f + std::exp(-gbuf[t][r]))) * ubuf[t][r];
     } else if (mode_ == 5) {
-        float* ff[MAXT];
-        for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
+        alignas(64) float* ff[MAXT];
+        for (int t = 0; t < nt; ++t) ff[t] = sb.ff[t];
         if (narithmetic_ == NativeArithmetic::WindowInvariant)
-            native_gu_rows_invariant(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
+            native_gu_rows_invariant(*nfmt, job.blob, job.nact, nt, ff, r0, r1);
         else
-            native_gu_rows(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
+            native_gu_rows(*nfmt, job.blob, job.nact, nt, ff, r0, r1);
     } else if (q2_native_kernels(nfmt->d_type)) {
         // Q2_0 down (most IQ layers): the AVX-512 kernel, ggml-cpu has only a scalar one on x86
-        const ActQ* a2[MAXT];
-        for (int t = 0; t < mjobs_[e].nt; ++t) a2[t] = &sb.a2[t];
-        q2_rows_any(mjobs_[e].blob + nfmt->down_off, nfmt->d_row, (int) (nfmt->n_ff / 64), a2,
-                    mjobs_[e].nt, mjobs_[e].out, r0, r1);
+        alignas(64) const ActQ* a2[MAXT];
+        for (int t = 0; t < nt; ++t) a2[t] = &sb.a2[t];
+        q2_rows_any(job.blob + nfmt->down_off, nfmt->d_row, (int) (nfmt->n_ff / 64), a2,
+                    nt, job.out, r0, r1);
     } else {
-        const void* hq[MAXT];
-        for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
+        alignas(64) const void* hq[MAXT];
+        for (int t = 0; t < nt; ++t) hq[t] = sb.hq[t];
         if (narithmetic_ == NativeArithmetic::WindowInvariant)
-            native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+            native_down_rows_invariant(*nfmt, job.blob, hq, nt, job.out, r0, r1);
         else
-            native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+            native_down_rows(*nfmt, job.blob, hq, nt, job.out, r0, r1);
     }
 }
 
@@ -64,6 +84,10 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
     }
     const int s = numa_n_ == 0 ? 0 : id >= 0 ? wslice_[(size_t) id] : hslice_;
     const bool dg = diag_pool_on();
+    uint32_t local_done = 0;
+    uint32_t local_sliced = 0;
+    int64_t dg_busy_local = 0;
+    int64_t dg_tasks_local = 0;
     for (;;) {
         // STRATA_NUMA_SPLIT: a mode-5/6 batch lives on the slice heads, any other on `head_`; the epoch tag makes the
         // other family's claim fail, so `mode_` is never read before a claim has succeeded (pool.hpp)
@@ -135,19 +159,26 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             }
         }
         if (dg_task) {
-            DiagW& w = dg_w_[(size_t) (id >= 0 ? id : n_)];
-            w.busy.fetch_add(now_ns() - dg_t0, std::memory_order_relaxed);
-            w.tasks.fetch_add(1, std::memory_order_relaxed);
+            dg_busy_local += now_ns() - dg_t0;
+            ++dg_tasks_local;
         }
-        if (sliced) {
-            NodeSync& ns = nsync_[(size_t) s];
-            const uint32_t t = (uint32_t) ns.tasks;
-            // the slice's last task stamps its drain time; read by the host once this thread has parked again
-            if (ns.done.fetch_add(1, std::memory_order_release) + 1 == t)
-                ns.drained_ns.store(now_ns(), std::memory_order_relaxed);
-        } else {
-            done_.fetch_add(1, std::memory_order_release);
-        }
+        if (sliced) ++local_sliced;
+        else ++local_done;
+    }
+    if (dg_tasks_local > 0) {
+        DiagW& w = dg_w_[(size_t) (id >= 0 ? id : n_)];
+        w.busy.fetch_add(dg_busy_local, std::memory_order_relaxed);
+        w.tasks.fetch_add(dg_tasks_local, std::memory_order_relaxed);
+    }
+    if (local_sliced > 0) {
+        NodeSync& ns = nsync_[(size_t) s];
+        const uint32_t t = (uint32_t) ns.tasks;
+        // the slice's last task stamps its drain time; read by the host once this thread has parked again
+        if (ns.done.fetch_add(local_sliced, std::memory_order_release) + local_sliced == t)
+            ns.drained_ns.store(now_ns(), std::memory_order_relaxed);
+    }
+    if (local_done > 0) {
+        done_.fetch_add(local_done, std::memory_order_release);
     }
 }
 
@@ -156,40 +187,50 @@ void ExpertPool::dep_task(int i) {
     const int ngu = dep_nb_ * dep_k_gu_;
     if (i < ngu) {
         const int e = i / dep_k_gu_, p = i % dep_k_gu_;
+        const ExpertJobMulti& job = mjobs_[e];
+        const int nt = job.nt;
         SplitBufMulti& sb = split_multi_[(size_t) e];
-        const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
+        const NativeFmt* const nfmt = job.fmt != nullptr ? job.fmt : nfmt_;
         const int h = (int) nfmt->n_ff;
         const int r0 = (int) ((int64_t) h * p / dep_k_gu_), r1 = (int) ((int64_t) h * (p + 1) / dep_k_gu_);
-        float* ff[MAXT];
-        for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
+        alignas(64) float* ff[MAXT];
+        for (int t = 0; t < nt; ++t) ff[t] = sb.ff[t];
         if (narithmetic_ == NativeArithmetic::WindowInvariant)
-            native_gu_rows_invariant(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
+            native_gu_rows_invariant(*nfmt, job.blob, job.nact, nt, ff, r0, r1);
         else
-            native_gu_rows(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
+            native_gu_rows(*nfmt, job.blob, job.nact, nt, ff, r0, r1);
         dep_[(size_t) e].gu_left.fetch_sub(1, std::memory_order_release);   // the rows above are visible to whoever sees the count reach 0
         return;
     }
     const int j = i - ngu;
     const int e = j / dep_k_dn_, p = j % dep_k_dn_;
+    const ExpertJobMulti& job = mjobs_[e];
+    const int nt = job.nt;
     DepExpert& d = dep_[(size_t) e];
-    while (d.gu_left.load(std::memory_order_acquire) > 0) strata_cpu_pause();   // this expert's gate/up tasks all claimed earlier: one of them is running
-    int expect = 0;
+    uint32_t gu_spins = 0;
+    while (d.gu_left.load(std::memory_order_acquire) > 0) pool_dispatch_spin_pause(gu_spins);   // this expert's gate/up tasks all claimed earlier: one of them is running
     SplitBufMulti& sb = split_multi_[(size_t) e];
-    const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
-    if (d.quant.compare_exchange_strong(expect, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
-        for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(*nfmt, sb.ff[t], sb.hq[t]);
-        d.quant.store(2, std::memory_order_release);
-    } else {
-        while (d.quant.load(std::memory_order_acquire) != 2) strata_cpu_pause();
+    const NativeFmt* const nfmt = job.fmt != nullptr ? job.fmt : nfmt_;
+    // Test-and-test-and-set (TTAS): workers arriving after quant completes avoid exclusive RFO CAS contention.
+    int qstate = d.quant.load(std::memory_order_acquire);
+    if (qstate != 2) {
+        int expect = 0;
+        if (qstate == 0 && d.quant.compare_exchange_strong(expect, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            for (int t = 0; t < nt; ++t) native_quant_h(*nfmt, sb.ff[t], sb.hq[t]);
+            d.quant.store(2, std::memory_order_release);
+        } else {
+            uint32_t q_spins = 0;
+            while (d.quant.load(std::memory_order_acquire) != 2) pool_dispatch_spin_pause(q_spins);
+        }
     }
     const int h = (int) nfmt->n_embd;
     const int r0 = (int) ((int64_t) h * p / dep_k_dn_), r1 = (int) ((int64_t) h * (p + 1) / dep_k_dn_);
-    const void* hq[MAXT];
-    for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
+    alignas(64) const void* hq[MAXT];
+    for (int t = 0; t < nt; ++t) hq[t] = sb.hq[t];
     if (narithmetic_ == NativeArithmetic::WindowInvariant)
-        native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+        native_down_rows_invariant(*nfmt, job.blob, hq, nt, job.out, r0, r1);
     else
-        native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+        native_down_rows(*nfmt, job.blob, hq, nt, job.out, r0, r1);
 }
 
 void ExpertPool::run_range(int n_tasks, void (*fn)(void*, int), void* ctx) {
@@ -204,7 +245,8 @@ void ExpertPool::run_range(int n_tasks, void (*fn)(void*, int), void* ctx) {
 }
 
 void ExpertPool::run_phase(int mode, int n_tasks, bool per_worker) {
-    const bool dg = diag_pool_on() && (mode == 5 || mode == 6 || mode == 7);
+    const bool dg_any = diag_pool_on();
+    const bool dg = dg_any && (mode == 5 || mode == 6 || mode == 7);
     const int64_t dg_a = dg ? now_ns() : 0;
     wait_parked("before a phase");
     const int64_t dg_b = dg ? now_ns() : 0;
@@ -235,7 +277,7 @@ void ExpertPool::run_phase(int mode, int n_tasks, bool per_worker) {
             if (t != 0) slice_ms_[k] += (double) (t - pub_ns_) / 1e6;
         }
     hstate_.store(kIdle, std::memory_order_relaxed);
-    if (diag_pool_on()) hstate_ms_.store(now_ms(), std::memory_order_relaxed);
+    if (dg_any) hstate_ms_.store(now_ms(), std::memory_order_relaxed);
 }
 
 void ExpertPool::run_split(ExpertJob* jobs, int n) {
@@ -446,9 +488,10 @@ void ExpertPool::prefetch_task(int j) {
     }
     // 2. every worker's logits are in
     pf_arrive_.fetch_add(1, std::memory_order_acq_rel);
+    uint32_t pf_spins = 0;
     while (pf_arrive_.load(std::memory_order_acquire) < W) {
         if (stop()) return;
-        strata_cpu_pause();
+        pool_dispatch_spin_pause(pf_spins);
     }
     // 3. the same picks on every worker: votes (k - rank) of the tokens' top k, experts not in VRAM, the best `top`
     alignas(64) int32_t stack_order[512];
@@ -480,7 +523,7 @@ void ExpertPool::prefetch_task(int j) {
             if (pf_res_[(size_t) ex] < 0) votes_ptr[ex] += k - r;
         }
     }
-    int picks[16];
+    alignas(64) int picks[16];
     int np = 0;
     const int top = (std::min)(q.top, 16);
     for (int p = 0; p < top; ++p) {
@@ -556,6 +599,7 @@ void ExpertPool::run(ExpertJob* jobs, int n) {
     // The host's `done_.fetch_add` is a release for the same reason a worker's is: `j.out` is read by the
     // device after `run()` returns, so the write must be published, not merely performed.
     if (host_works_) {
+        uint32_t host_done = 0;
         for (;;) {
             const int ci = claim(e);
             if (ci < 0) break;
@@ -563,8 +607,9 @@ void ExpertPool::run(ExpertJob* jobs, int n) {
             if (dg) hstate_ms_.store(now_ms(), std::memory_order_relaxed);
             const ExpertJob& j = jobs_[ci];
             s2_expert_vnni_q(j.blob, *j.act, j.out, host_scratch_);
-            done_.fetch_add(1, std::memory_order_release);
+            ++host_done;
         }
+        if (host_done > 0) done_.fetch_add(host_done, std::memory_order_release);
     }
 
     wait_done(n);

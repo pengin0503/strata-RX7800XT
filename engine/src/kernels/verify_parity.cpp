@@ -5,6 +5,8 @@
 // one it stands in for, on random inputs that include -0.0, denormals, NaN, -inf and large values.  The tests
 // follow eddoursul's fork (MIT; verify_parity.cpp), ported to this tree's kernels.
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/sampler.hpp"
@@ -94,6 +96,28 @@ int test_argmax(std::mt19937& rng, cudaStream_t s) {
                         ++bad;
                     }
             }
+            // Mapped IDs deliberately exceed the local vocabulary. The probability
+            // must still use the original index, including on repeated scratch reuse.
+            std::vector<int32_t> table(n);
+            for (int i = 0; i < n; ++i) table[i] = 2 * n - i;
+            auto* d_table = dev<int32_t>(n);
+            up(d_table, table);
+            const auto local = down(d_ref, rows);
+            const auto expected = down(d_p1, rows);
+            for (int rep = 0; rep < 3; ++rep) {
+                up(d_out, local);
+                draft_top_prob(d_l, rows, n, d_out, d_table, d_p2, st, s);
+                check(cudaStreamSynchronize(s), "draft_top_prob");
+                const auto mapped = down(d_out, rows);
+                const auto probs = down(d_p2, rows);
+                for (int r = 0; r < rows; ++r) {
+                    if (mapped[r] != table.at(local[r]) || std::memcmp(&expected[r], &probs[r], sizeof(float))) {
+                        if (bad < 5) std::printf("  draft_top_prob mismatch n=%d row=%d\n", n, r);
+                        ++bad;
+                    }
+                }
+            }
+            (void) cudaFree(d_table);
             (void) cudaFree(d_l); (void) cudaFree(d_ref); (void) cudaFree(d_out); (void) cudaFree(d_p1); (void) cudaFree(d_p2);
         }
     }
@@ -159,6 +183,89 @@ int test_mapped_multi(std::mt19937& rng, cudaStream_t s) {
     }
     std::printf("copy_from_mapped_multi: %s\n",
                 bad ? "MISMATCH" : "bitwise equal to individual mapped copies (multi=1 and fallback=0, aligned + 1025w + 4B-aligned)");
+    return bad;
+}
+
+int test_gate_q8(std::mt19937& rng, cudaStream_t s, bool required) {
+    using namespace strata::kernels;
+    int bad = 0, ran = 0;
+    for (int hd : {128, 256}) for (int rows : {1, 3, 8}) {
+        constexpr int heads = 17;
+        const int n = heads * hd, count = rows * n;
+        std::vector<float> a(count), q(2 * count);
+        for (float& x : a) x = (int(rng() % 4097) - 2048) / 513.0f;
+        for (float& x : q) x = (int(rng() % 4097) - 2048) / 256.0f;
+        for (int h = 0; h < rows * heads; ++h) {
+            float* gate = q.data() + (2 * h + 1) * hd;
+            gate[0] = NAN; gate[1] = INFINITY; gate[2] = -INFINITY;
+            gate[hd - 1] = -100.0f;
+        }
+        std::fill_n(a.begin(), 32, 0.0f);
+        const auto bytes = native_q8_1_bytes(n, rows);
+        auto* attn = dev<float>(count);
+        auto* full = dev<float>(2 * count);
+        auto* tmp = dev<float>(count);
+        auto* ref = dev<uint8_t>(bytes);
+        auto* out = dev<uint8_t>(bytes);
+        up(attn, a); up(full, q);
+        native_qsa_gate_apply(attn, full, tmp, rows * heads, hd, s);
+        native_quantize_q8_1(tmp, ref, n, rows, s);
+        check(cudaMemsetAsync(out, 0xa5, bytes, s), "gate poison");
+        const bool fused = try_qsa_gate_q8_1(attn, full, tmp, out, heads, hd, rows, s);
+        check(cudaStreamSynchronize(s), "gate parity");
+        if (fused) {
+            ++ran;
+            if (down(ref, bytes) != down(out, bytes)) {
+                std::printf("gate Q8_1 mismatch head_dim=%d rows=%d\n", hd, rows);
+                ++bad;
+            }
+        }
+        (void) cudaFree(attn); (void) cudaFree(full); (void) cudaFree(tmp);
+        (void) cudaFree(ref); (void) cudaFree(out);
+    }
+    std::printf("gate Q8_1: %d/6 fused cases exercised\n", ran);
+    return bad + (required && ran != 6);
+}
+
+// Compare the catch-up row with the original single-row quantization.
+// Include non-vector-aligned Q8_1 row strides and a residual larger than one grid pass.
+int test_mtp_catchup(std::mt19937& rng, cudaStream_t s) {
+    using namespace strata::kernels;
+    constexpr int rows = 8, hc = 5;
+    int bad = 0;
+    auto* selected = dev<int32_t>(1);
+    for (int n : {32, 96, 2048, 4096}) {
+        const size_t bytes = native_q8_1_bytes(n);
+        std::vector<float> mixed(rows * n), residual(rows * hc * n), inject(rows * hc);
+        for (auto* buf : {&mixed, &residual, &inject})
+            for (float& v : *buf) v = (static_cast<int>(rng() % 2049) - 1024) / 128.0f;
+        auto* x = dev<float>(mixed.size());
+        auto* r = dev<float>(residual.size());
+        auto* b = dev<float>(inject.size());
+        auto* q = dev<uint8_t>(rows * bytes);
+        auto* ref = dev<uint8_t>(bytes);
+        up(x, mixed);
+        for (int row = 0; row < rows; ++row) {
+            up(r, residual);
+            up(b, inject);
+            up(selected, std::vector<int32_t>{row});
+            native_quantize_q8_1(x, q, n, rows, s);
+            native_quantize_q8_1(x + row * n, ref, n, 1, s);
+            copy_mtp_row_to_first(selected, r, hc * n, b, hc, q, bytes, s);
+            check(cudaStreamSynchronize(s), "mtp catch-up");
+            const auto got_r = down(r, hc * n);
+            const auto got_b = down(b, hc);
+            if (down(q, bytes) != down(ref, bytes) ||
+                !std::equal(got_r.begin(), got_r.end(), residual.begin() + row * hc * n) ||
+                !std::equal(got_b.begin(), got_b.end(), inject.begin() + row * hc)) {
+                std::printf("mtp catch-up mismatch n=%d row=%d\n", n, row);
+                ++bad;
+            }
+        }
+        (void) cudaFree(x); (void) cudaFree(r); (void) cudaFree(b);
+        (void) cudaFree(q); (void) cudaFree(ref);
+    }
+    (void) cudaFree(selected);
     return bad;
 }
 
@@ -230,6 +337,28 @@ void bench_head_ops(cudaStream_t s) {
         check(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
         return ms * 1000.0 / ITERS;
     };
+    for (int hd : {128, 256}) for (int rows : {1, 4, 8}) {
+        constexpr int heads = 24;
+        const int n = heads * hd;
+        auto* a = dev<float>(rows * n);
+        auto* q = dev<float>(2 * rows * n);
+        auto* tmp = dev<float>(rows * n);
+        auto* packed = dev<uint8_t>(native_q8_1_bytes(n, rows));
+        up(a, std::vector<float>(rows * n, 0.375f));
+        up(q, std::vector<float>(2 * rows * n, -0.75f));
+        auto fused = [&] { return try_qsa_gate_q8_1(a, q, tmp, packed, heads, hd, rows, s); };
+        auto separate = [&] {
+            native_qsa_gate_apply(a, q, tmp, rows * heads, hd, s);
+            native_quantize_q8_1(tmp, packed, n, rows, s);
+        };
+        if (fused()) {
+            const double a1 = time_fn(separate), b1 = time_fn(fused);
+            const double b2 = time_fn(fused), a2 = time_fn(separate);
+            std::printf("  QSA HD=%d rows=%d: gate + Q8_1 %.3f us, fused %.3f us\n",
+                        hd, rows, (a1 + a2) / 2, (b1 + b2) / 2);
+        }
+        (void) cudaFree(a); (void) cudaFree(q); (void) cudaFree(tmp); (void) cudaFree(packed);
+    }
     for (const int n : {106299, 248320}) {
         for (const int rows : {1, 4, 5}) {
             if (n == 106299 && rows > 1) continue;
@@ -248,6 +377,20 @@ void bench_head_ops(cudaStream_t s) {
             const double us_pm = time_fn([&] { row_top_prob_split(d_l, rows, n, d_out, d_p, st, s); });
             std::printf("  V=%6d rows=%d: greedy 1-blk %6.2f us -> argmax_rows %6.2f us (x%.2f) | top_prob 1-blk %6.2f us -> split %6.2f us (x%.2f)\n",
                         n, rows, us_g1, us_gm, us_g1 / us_gm, us_p1, us_pm, us_p1 / us_pm);
+            if (multi_block_head_ops()) {
+                // Keep IDs valid across iterations without an extra reset kernel.
+                std::vector<int32_t> identity(n);
+                for (int i = 0; i < n; ++i) identity[i] = i;
+                auto* table = dev<int32_t>(n);
+                up(table, identity);
+                const double separate = time_fn([&] {
+                    row_top_prob_split(d_l, rows, n, d_out, d_p, st, s);
+                    map_ids(d_out, table, rows, s);
+                });
+                const double draft = time_fn([&] { draft_top_prob(d_l, rows, n, d_out, table, d_p, st, s); });
+                std::printf("  V=%6d rows=%d: split + map %.3f us, draft_top_prob %.3f us\n", n, rows, separate, draft);
+                (void) cudaFree(table);
+            }
             (void) cudaFree(d_l); (void) cudaFree(d_out); (void) cudaFree(d_p);
         }
     }
@@ -260,11 +403,12 @@ void bench_head_ops(cudaStream_t s) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool do_bench = false;
+    bool do_bench = false, require_gate = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--bench") do_bench = true;
+        else if (std::string(argv[i]) == "--require-gate") require_gate = true;
         else if (std::string(argv[i]) != "--selftest") {
-            std::fprintf(stderr, "usage: verify_parity [--selftest] [--bench]\n");
+            std::fprintf(stderr, "usage: verify_parity [--selftest] [--bench] [--require-gate]\n");
             return 2;
         }
     }
@@ -275,6 +419,8 @@ int main(int argc, char** argv) {
     bad += test_argmax(rng, s);
     bad += test_mapped_multi(rng, s);
     bad += test_quantize_q8_0_scaled(rng, s);
+    bad += test_mtp_catchup(rng, s);
+    bad += test_gate_q8(rng, s, require_gate);
     if (do_bench && bad == 0) bench_head_ops(s);
     (void) cudaStreamDestroy(s);
     std::printf("verify_parity: %s\n", bad ? "FAIL" : "PASS");

@@ -9,6 +9,20 @@
 
 > **Cold-Start Entry Point**: Starting a fresh coding-agent session on Ubuntu (`~/Strata`) with zero prior chat history? Start with [`AGENTS.md`](../AGENTS.md), run `python3 tools/agy_context_pack.py --compact` (or `bash tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh`), and follow this runbook. For copy-paste Japanese prompts, see [`AGY_LINUX_COLDSTART_PLAYBOOK.md`](AGY_LINUX_COLDSTART_PLAYBOOK.md). For **ASUS TUF GAMING B650-PLUS WIFI** BIOS & permanent DP 1.4 swap steps, see [`ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md`](ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md). For Wave 5 `~/Strata` bring-up & Priority 1→5 auto-pipeline, see [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md). For 5-pillar Zero-Config Auto-Tuner ("おまかせ / Auto" mode), see [`STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md`](STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md).
 
+## Pending gfx1101 validation for QSA and MTP
+
+Use the full HIP build directory in `$BUILD`. These changes have no RX 7800 XT measurements yet.
+
+```bash
+cmake --build "$BUILD" --target verify_parity gr_parity rope_parity mmvq_fused_parity
+STRATA_Q81_VEC4=1 STRATA_QSA_GATE_Q8=1 "$BUILD/verify_parity" --selftest --require-gate --bench
+STRATA_QSA_GATE_Q8=0 "$BUILD/verify_parity" --selftest
+STRATA_Q81_VEC4=0 "$BUILD/verify_parity" --selftest
+STRATA_NORM_ROPE=1 ctest --test-dir "$BUILD" -R '^(gr_parity|rope_parity|mmvq_fused_off|mmvq_fused_parity_ts[01])$' --output-on-failure
+```
+
+The required gate check compares all six packed Q8_1 outputs with two separate launches. The benchmark times both orders for 24 heads. `STRATA_QSA_GATE_Q8=0` restores the two-stage gate on gfx1101. The single-token norm/RoPE path respects `STRATA_NO_NORM_ROPE=1`. Neither switch reverts the staging layout or MTP row reuse. Compare the complete branch against its base with the same Swift weights, 95K draft vocabulary, context, seed and power limits. Compare generated IDs and acceptance counts with graph replay both on and off before interpreting throughput. Include short JA, code and the 32K needle workload.
+
 ## Current Records — Swift, Linux display, 2026-12-13
 
 The [measured ledger](RX7800XT_MEASURED_LEDGER.md) records the Swift baseline at `ee5cd1799`: stock `auto` power, `15360 MiB` display cap, `--spec 3 --kv int8 --resident-experts`, direct PLE Q8_0, no OS swap or unintended spill. Use the same model artifacts, prompts and settings in both arms.
@@ -101,6 +115,8 @@ python3 tools/agy_pr24_readiness_report.py
 Detailed Linux setup guides: [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md), [`STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md`](STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md), [`ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md`](ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md), [`WIN11_TO_LINUX_TOOL_MATRIX.md`](WIN11_TO_LINUX_TOOL_MATRIX.md), [`RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md`](RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md), [`RX7800XT_WAVE3_OPERATIONS_GUIDE.md`](RX7800XT_WAVE3_OPERATIONS_GUIDE.md), and [`RX7800XT_LINUX_ROCM102_DUAL_OS_GUIDE_R34.md`](RX7800XT_LINUX_ROCM102_DUAL_OS_GUIDE_R34.md).
 
 ## 4. Next Action Queue — Swift + PLE Q8_0
+
+The [2026-12-14 Swift review follow-up](research/STRATA_SWIFT_POST_REVIEW_FIXES_2026_12_14.md) records the host-verified fixes and the remaining hardware run order. First compare the unchanged Q8_0 Direct default against the prior binary, then isolate streamed KV and PLE cases. Do not reuse historical throughput as a result for this revision.
 
 1. **Reachable Swift paths, first**: A/B the existing GDN commit, verify/sampler guard, mapped commit/PLE wait and stream overlap options individually. Run the native GGUF executable, not `strata-mix`; reject an arm that produces a flag banner but does not take the expected kernel on the Swift workload.
 2. **Swift-only ports**: Prioritize exact dense projection fusion and draft head execution, then measure suffix-assisted speculation separately. Verify target logits/accepted tokens and measure accepted tokens per second, not just launch or acceptance counts. Keep experiments off by default.

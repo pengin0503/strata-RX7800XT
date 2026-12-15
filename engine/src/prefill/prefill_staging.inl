@@ -1,4 +1,59 @@
 // engine/src/prefill/prefill_staging.inl - Stager, PeerPrefill, PinnedUpload, PrefillWarmer, and Prefill::Impl state.
+namespace pf_env {
+inline int parse_int(const char* v, int fallback) {
+    if (v == nullptr || v[0] == '\0') return fallback;
+    char* end = nullptr;
+    const long x = std::strtol(v, &end, 10);
+    if (end == v) return fallback;
+    if (x < (long) std::numeric_limits<int>::min()) return std::numeric_limits<int>::min();
+    if (x > (long) std::numeric_limits<int>::max()) return std::numeric_limits<int>::max();
+    return (int) x;
+}
+inline int64_t parse_i64(const char* v, int64_t fallback) {
+    if (v == nullptr || v[0] == '\0') return fallback;
+    char* end = nullptr;
+    const long long x = std::strtoll(v, &end, 10);
+    return end == v ? fallback : (int64_t) x;
+}
+inline double parse_double(const char* v, double fallback) {
+    if (v == nullptr || v[0] == '\0') return fallback;
+    char* end = nullptr;
+    const double x = std::strtod(v, &end);
+    return (end == v || !std::isfinite(x)) ? fallback : x;
+}
+inline bool cached_bool(std::atomic<int>& cache, const char* name, bool default_val) {
+    const int v = cache.load(std::memory_order_acquire);
+    if (v >= 0) return v != 0;
+    const char* e = std::getenv(name);
+    const bool res = (e == nullptr || e[0] == '\0') ? default_val : (parse_int(e, default_val ? 1 : 0) != 0);
+    cache.store(res ? 1 : 0, std::memory_order_release);
+    return res;
+}
+inline bool cached_set(std::atomic<int>& cache, const char* name) {
+    const int v = cache.load(std::memory_order_acquire);
+    if (v >= 0) return v != 0;
+    const bool res = std::getenv(name) != nullptr;
+    cache.store(res ? 1 : 0, std::memory_order_release);
+    return res;
+}
+inline bool cached_eq1(std::atomic<int>& cache, const char* name) {
+    const int v = cache.load(std::memory_order_acquire);
+    if (v >= 0) return v != 0;
+    const char* e = std::getenv(name);
+    const bool res = (e != nullptr && e[0] == '1');
+    cache.store(res ? 1 : 0, std::memory_order_release);
+    return res;
+}
+inline bool cached_not0(std::atomic<int>& cache, const char* name, bool default_val) {
+    const int v = cache.load(std::memory_order_acquire);
+    if (v >= 0) return v != 0;
+    const char* e = std::getenv(name);
+    const bool res = (e == nullptr || e[0] == '\0') ? default_val : (e[0] != '0');
+    cache.store(res ? 1 : 0, std::memory_order_release);
+    return res;
+}
+}  // namespace pf_env
+
 struct Stager {
     // D-5: the pinned ring's depth (STRATA_STAGER_RING, default 16) - how far the host copies can run ahead of the
     // DMAs of the unpinned experts' blobs
@@ -28,35 +83,50 @@ struct Stager {
     std::condition_variable cv;
     std::vector<std::thread> threads;
     int device = 0;
+    bool initialized = false;
+    size_t deferred_blob_bytes = 0;
+    int deferred_nthreads = 1;
 
-    bool init(size_t blob_bytes, int nthreads) {
-        if (const char* v = env_cfg::stager_ring_raw()) kRing = std::clamp(std::atoi(v), 2, 256);
+    bool init(size_t blob_bytes, int nthreads, bool defer = false) {
+        if (const char* v = env_cfg::stager_ring_raw()) kRing = std::clamp(pf_env::parse_int(v, kRing), 2, 256);
+        deferred_blob_bytes = blob_bytes;
+        deferred_nthreads = std::max(1, nthreads);
+        if (defer) return true;
+        return ensure_init();
+    }
+    bool ensure_init() {
+        if (initialized) return true;
         buf.assign((size_t) kRing, nullptr);
         pinned.assign((size_t) kRing, 0);
         dma_done.assign((size_t) kRing, nullptr);
-        pageable.resize(kRing);
+        pageable.resize((size_t) kRing);
+        const bool sleep_ev = stager_sleep();
+        const bool force_pg = force_pageable();
         for (int i = 0; i < kRing; ++i) {
-            pinned[i] = !force_pageable() && cudaHostAlloc((void**) &buf[i], blob_bytes, cudaHostAllocDefault) == cudaSuccess;
-            if (!pinned[i]) {
+            pinned[(size_t) i] = !force_pg && cudaHostAlloc((void**) &buf[(size_t) i], deferred_blob_bytes, cudaHostAllocDefault) == cudaSuccess;
+            if (!pinned[(size_t) i]) {
                 cudaGetLastError();
-                pageable[(size_t) i].resize(blob_bytes);
-                buf[i] = pageable[(size_t) i].data();
+                pageable[(size_t) i].resize(deferred_blob_bytes);
+                buf[(size_t) i] = pageable[(size_t) i].data();
             }
-            if (cudaEventCreateWithFlags(&dma_done[i], stager_sleep() ? (cudaEventDisableTiming | cudaEventBlockingSync)
-                                                                      : cudaEventDisableTiming) != cudaSuccess) return false;
+            if (cudaEventCreateWithFlags(&dma_done[(size_t) i], sleep_ev ? (cudaEventDisableTiming | cudaEventBlockingSync)
+                                                                         : cudaEventDisableTiming) != cudaSuccess) return false;
         }
         cudaGetDevice(&device);
-        const int n_workers = std::max(1, nthreads);
+        static std::atomic<int> aux_stager_cache{-1};
+        const bool keep = !pf_env::cached_bool(aux_stager_cache, "STRATA_AUX_STAGER", true);
+        const int n_workers = std::max(1, deferred_nthreads);
+        threads.reserve((size_t) n_workers);
         for (int t = 0; t < n_workers; ++t)
-            threads.emplace_back([this] {
+            threads.emplace_back([this, keep] {
                 // --aux-cpus: the copy threads go to the spare CPUs with the other helpers; STRATA_AUX_STAGER=0 leaves them where
                 // they were created (a small spare set would then hold all of them: it limits the copy rate of a long read)
                 strata::platform::name_this_thread("strata-stage");
-                const bool keep = [] { const char* v = std::getenv("STRATA_AUX_STAGER"); return v != nullptr && std::atoi(v) == 0; }();
                 if (keep) strata::aux_cpus::note_owned_thread();
                 else strata::aux_cpus::pin_current_thread();
                 work();
             });
+        initialized = true;
         return true;
     }
     ~Stager() {
@@ -64,9 +134,11 @@ struct Stager {
         { std::lock_guard<std::mutex> lk(mu); quit = true; }
         cv.notify_all();
         for (auto& t : threads) t.join();
-        for (int i = 0; i < kRing; ++i) {
+        for (size_t i = 0; i < dma_done.size(); ++i) {
             if (dma_done[i]) cudaEventDestroy(dma_done[i]);
-            if (buf[i] && pinned[i]) cudaFreeHost(buf[i]);
+        }
+        for (size_t i = 0; i < buf.size(); ++i) {
+            if (buf[i] && i < pinned.size() && pinned[i]) cudaFreeHost(buf[i]);
         }
     }
     void work() {
@@ -152,6 +224,10 @@ struct Stager {
         if (js.empty()) return;
         if (js.size() > 0xffffu) {
             std::fprintf(stderr, "prefill: stager job count %zu exceeds 65535\n", js.size());
+            std::abort();
+        }
+        if (!initialized && !ensure_init()) {
+            std::fprintf(stderr, "prefill: deferred stager init failed\n");
             std::abort();
         }
         std::lock_guard<std::mutex> lk(mu);
@@ -386,7 +462,7 @@ struct PinnedUpload {
 struct PrefillWarmer {
     core::ExpertSource* src = nullptr;
     struct Job { int64_t layer; std::vector<int64_t> experts; };
-    std::vector<Job> queue;
+    std::deque<Job> queue;
     bool quit = false;
     std::mutex mu;
     std::condition_variable cv;
@@ -403,7 +479,7 @@ struct PrefillWarmer {
                     cv.wait(lk, [&] { return quit || !queue.empty(); });
                     if (quit) return;
                     j = std::move(queue.front());
-                    queue.erase(queue.begin());
+                    queue.pop_front();
                 }
                 if (src) src->warm(j.layer, j.experts.data(), (int64_t) j.experts.size());
                 warmed.fetch_add((int64_t) j.experts.size(), std::memory_order_relaxed);
@@ -424,7 +500,7 @@ struct PrefillWarmer {
             std::lock_guard<std::mutex> lk(mu);
             while (queue.size() >= 4) {   // behind: the oldest layer is done or nearly so
                 dropped.fetch_add((int64_t) queue.front().experts.size(), std::memory_order_relaxed);
-                queue.erase(queue.begin());
+                queue.pop_front();
             }
             queue.push_back({layer, std::move(experts)});
         }
@@ -469,9 +545,13 @@ struct Prefill::Impl {
     int32_t* tp_ref_ids = nullptr;
     size_t tp_ref_sc_n = 0, tp_ref_ids_n = 0;
     int64_t sel_batch = [] {
-        const char* v = std::getenv("STRATA_QSA_SEL_BATCH");
-        const int b = v ? std::atoi(v) : 256;
-        return (b >= 16 && b <= 256) ? (int64_t) b : (int64_t) 256;
+        static std::atomic<int64_t> cached{0};
+        int64_t v = cached.load(std::memory_order_acquire);
+        if (v > 0) return v;
+        const int b = pf_env::parse_int(std::getenv("STRATA_QSA_SEL_BATCH"), 256);
+        v = (b >= 16 && b <= 256) ? (int64_t) b : (int64_t) 256;
+        cached.store(v, std::memory_order_release);
+        return v;
     }(), max_blocks = 0;
     float* attn_scratch = nullptr;
     int64_t attn_batch = 32, cap = 0;

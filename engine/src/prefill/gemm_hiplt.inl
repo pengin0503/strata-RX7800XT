@@ -323,15 +323,38 @@ struct HipLtSolutionEntry {
     std::string kernel_name;
 };
 
+struct HipLtWorkspaceOps {
+    hipStream_t stream;
+    bool device_fence = false;
+    bool sync() {
+        const auto e = device_fence ? hipDeviceSynchronize() : hipStreamSynchronize(stream);
+        if (e != hipSuccess) { (void) hipGetLastError(); return false; }
+        return true;
+    }
+    bool release(void* p) {
+        const auto e = hipFree(p);
+        if (e != hipSuccess) { (void) hipGetLastError(); return false; }
+        return true;
+    }
+    strata::core::WorkspaceAllocation allocate(void*& p, size_t n) {
+        const auto e = hipMalloc(&p, n);
+        if (e == hipSuccess) return strata::core::WorkspaceAllocation::Success;
+        (void) hipGetLastError();
+        return e == hipErrorOutOfMemory ? strata::core::WorkspaceAllocation::OutOfMemory
+                                       : strata::core::WorkspaceAllocation::Error;
+    }
+};
+
 struct HipLtState {
     // Cap reusable overflow workspace to 128 MiB on 16 GiB RX 7800 XT (and always <= UINT32_MAX per ROCm 10.2 hipBLASLt 1.5.0).
-    static constexpr size_t kMaxOwnedWorkspace = 128ull << 20;
+    static constexpr size_t kMaxOwnedWorkspace = strata::core::HipblasLtWorkspace::kCap;
 
     hipblasLtHandle_t handle = nullptr;
     void* workspace = nullptr;
     size_t workspace_bytes = 0;
-    void* owned_workspace = nullptr;
-    size_t owned_workspace_bytes = 0;
+    strata::core::HipblasLtWorkspace owned_workspace;
+    bool geometric_workspace = false;
+    int workspace_device = -1;
     strata::prefill::hipblaslt::TuningTable table;
     strata::prefill::hipblaslt::SwiftWarm swift;
     std::unordered_map<HipLtCallKey, HipLtCachedAlgo, HipLtCallKeyHash> cache;
@@ -343,36 +366,9 @@ struct HipLtState {
     // Reuse pre-allocated external workspace when sufficient; otherwise grow and reuse owned_workspace
     // once without per-call hipMalloc/hipFree overhead.
     bool select_workspace(size_t need, hipStream_t stream, void*& out_ptr, size_t& out_bytes) {
-        if (need <= workspace_bytes) {
-            out_ptr = workspace;
-            out_bytes = workspace_bytes;
-            return true;
-        }
-        if (need <= owned_workspace_bytes && owned_workspace != nullptr) {
-            out_ptr = owned_workspace;
-            out_bytes = owned_workspace_bytes;
-            return true;
-        }
-        const size_t cap = std::min<size_t>(kMaxOwnedWorkspace, static_cast<size_t>(UINT32_MAX));
-        if (need > cap) return false;
-        // Round up to 4 MiB boundary to minimize reallocations across shapes.
-        const size_t want = std::min<size_t>(cap, (need + ((4ull << 20) - 1ull)) & ~((4ull << 20) - 1ull));
-        if (owned_workspace != nullptr) {
-            (void) hipStreamSynchronize(stream);
-            (void) hipFree(owned_workspace);
-            owned_workspace = nullptr;
-            owned_workspace_bytes = 0;
-        }
-        void* p = nullptr;
-        if (hipMalloc(&p, want) != hipSuccess) {
-            (void) hipGetLastError();
-            return false;
-        }
-        owned_workspace = p;
-        owned_workspace_bytes = want;
-        out_ptr = owned_workspace;
-        out_bytes = owned_workspace_bytes;
-        return true;
+        HipLtWorkspaceOps ops{stream};
+        return owned_workspace.select(need, workspace, workspace_bytes, geometric_workspace,
+                                      ops, out_ptr, out_bytes);
     }
 
     ~HipLtState() {
@@ -388,7 +384,15 @@ struct HipLtState {
         }
         cache.clear();
         solution_cache.clear();
-        if (owned_workspace) { (void) hipFree(owned_workspace); owned_workspace = nullptr; owned_workspace_bytes = 0; }
+        if (owned_workspace.ptr) {
+            int current = -1;
+            if (hipGetDevice(&current) == hipSuccess &&
+                (current == workspace_device || hipSetDevice(workspace_device) == hipSuccess)) {
+                HipLtWorkspaceOps ops{nullptr, true};
+                (void) owned_workspace.release(ops);
+                if (current != workspace_device) (void) hipSetDevice(current);
+            }
+        }
         if (handle) hipblasLtDestroy(handle);
     }
 };
@@ -460,6 +464,9 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
         return nullptr;
     }
 
+    state->workspace_device = device;
+    const char* growth = std::getenv("STRATA_HIPBLASLT_WORKSPACE_GROWTH");
+    state->geometric_workspace = arch == "gfx1101" && growth && std::strcmp(growth, "1") == 0;
     bool cwsr_safe = true;
 #if defined(__linux__)
     if (arch == "gfx1103") {
@@ -631,7 +638,7 @@ int hipblaslt_solution_for(void* opaque_state, strata::prefill::hipblaslt::Input
     auto* state = static_cast<HipLtState*>(opaque_state);
     if (!state || t <= 0 || n <= 0 || k <= 0 || t > INT_MAX || n > INT_MAX || k > INT_MAX || ldy > INT_MAX || ldy < n) return -1;
     const HipLtCachedAlgo& resolved = resolve_hipblaslt_algo(*state, type, (int) t, (int) n, (int) k, (int) ldy, beta, (int) k);
-    const size_t avail = std::max(state->workspace_bytes, std::max(state->owned_workspace_bytes, HipLtState::kMaxOwnedWorkspace));
+    const size_t avail = std::max(state->workspace_bytes, std::max(state->owned_workspace.capacity, HipLtState::kMaxOwnedWorkspace));
     if (!resolved.supported || resolved.workspace_bytes > avail) return -1;
     auto algo = resolved.algo;
     return hipblaslt_ext::getIndexFromAlgo(algo);

@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 HEADER_PATH = pathlib.Path(
-    str(Path(__file__).resolve().parents[1] / "tools" / "patches" / "hip_prototypes" / "w32_fused_gate_prefetch_gfx1101.cuh")
+    str(Path(__file__).resolve().parents[1] / "tools" / "patches" / "qwen4_specific_prototypes" / "w32_fused_gate_prefetch_gfx1101.cuh")
 )
 
 CPP_TEST_HARNESS = r"""

@@ -9,6 +9,8 @@ import { join } from 'node:path';
 
 if (!process.env.STRATA_TEST_KEEP_PROFILE) {
   const scratch = mkdtempSync(join(tmpdir(), 'strata-host-test-profile-'));
+  // store.mjs creates its data/models folders during import, including in standalone route tests.
+  process.env.STRATA_HOME = join(scratch, 'home');
   process.env.STRATA_SETTINGS_FILE = join(scratch, 'app-settings.json');
   process.env.STRATA_COMPONENTS_DIR = join(scratch, 'components');
   process.env.LOCALAPPDATA = join(scratch, 'Local');

@@ -10,6 +10,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -40,11 +41,40 @@ bool fill_and_check(const QsaState& st, const strata::kernels::QsaShapes& s, int
     }
     return true;
 }
+
+// Fresh driver allocations can already be zero. Recycle nonzero backing in
+// array/chunk order and read BEFORE writing: an old cell must survive while
+// every remapped chunk must start clean (including K/V scales when grown).
+bool recycle_and_check(const QsaState& st, const strata::kernels::QsaShapes& s, int64_t keep, int64_t cells, uint8_t v) {
+    const size_t gran = vmm_granularity();
+    if (!gran) return false;
+    std::vector<VmmChunk> chunks;
+    const int64_t count = qsa_kv_elastic_shrink(keep, [&](VmmChunk h) { chunks.push_back(h); });
+    size_t used = 0;
+    const bool ok = count > 0 && count == (int64_t) chunks.size() && qsa_kv_elastic_need(cells) == count &&
+                    qsa_kv_elastic_grow(cells, [&] { return used < chunks.size() ? chunks[used++] : VmmChunk{0}; });
+    for (size_t i = used; i < chunks.size(); ++i) vmm_chunk_free(chunks[i]);
+    if (!ok || used != chunks.size() || qsa_kv_elastic_cells() < cells) return false;
+    const int64_t scb = (s.head_dim / 64) * 2;
+    const std::pair<void*, int64_t> arrays[] = {{st.k_q, s.head_dim}, {st.v_q, s.head_dim}, {st.k_scale, scb}, {st.v_scale, scb}};
+    for (const auto& [p, w] : arrays) {
+        const size_t prefix = pool_bytes(keep, s.page_size, s.n_head_kv, w);
+        const size_t n = pool_bytes(cells, s.page_size, s.n_head_kv, w);
+        for (size_t offset = 0; offset < n; offset += gran) {
+            uint8_t sample[64];
+            const size_t bytes = std::min({sizeof sample, gran, n - offset});
+            if (cudaMemcpy(sample, (const uint8_t*) p + offset, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+            for (size_t j = 0; j < bytes; ++j)
+                if (sample[j] != (offset < prefix ? v : 0)) return false;
+        }
+    }
+    return true;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     if (cudaFree(nullptr) != cudaSuccess || !vmm_available()) {
-        std::printf("kv_grow_refused_test: no CUDA device with virtual memory - skipped\n");
+        std::printf("kv_grow_refused_test: no GPU with virtual memory - skipped\n");
         return 77;
     }
     const ModelGeometry g;   // the model's QSA shapes
@@ -109,6 +139,7 @@ int main(int argc, char** argv) {
     CHECK(qsa_kv_elastic_grow(max_cells, [] { return (VmmChunk) 0; }));
     CHECK(qsa_kv_elastic_cells() >= max_cells && qsa_kv_elastic_need(max_cells) == 0);
     CHECK(fill_and_check(st, s, max_cells, 0x33));
+    if (!failed) CHECK(recycle_and_check(st, s, cells0, max_cells, 0x33));
     std::printf("kv_grow_refused_test: grown from new VRAM to %lld then %lld cells (%lld new chunks for the first grow)\n",
                 (long long) cells1, (long long) qsa_kv_elastic_cells(), (long long) fresh);
     CHECK(cudaGetLastError() == cudaSuccess);

@@ -16,6 +16,7 @@ import * as supervisor from './supervisor.mjs';
 import { get as getStore } from './store.mjs';
 import { which } from './util.mjs';
 import { cancelOnAbort } from './stream-abort.mjs';
+import { samplingFromExpert } from './agent/llm-shape.mjs';
 
 /** Where Strata's own API worker listens by default (`serve/server.py`, `--port 8095`). */
 const STRATA_DEFAULT_URL = 'http://127.0.0.1:8095/v1';
@@ -234,7 +235,30 @@ const sleep = (ms, signal) => new Promise((resolve) => {
 
 /* -------------------------------------------------------------- the stream --- */
 
-export async function streamChat({ message, history = [], systemPrompt = '', modelLabel, onFrame, signal, engine, candidates = [] }) {
+// Same wire contract for an app-managed worker and an already-running
+// Strata engine identified by /status. Never send these to arbitrary providers.
+export function strataChatOptions({ model, arch, thinking = 'medium', thinkingBudget, rx7800xtAutoTune }) {
+  const key = String(thinking).toLowerCase();
+  let effort;
+  if (arch === 'hy4flash' || /^hy4-flash/i.test(model)) {
+    effort = key === 'off' ? 'none' : key === 'max' || key === 'xhigh' ? 'max' : 'high';
+  } else if (arch === 'inkling2_loop' || /^inkling-2-mini/i.test(model)) {
+    effort = key === 'off' ? 'none' : key === 'xhigh' ? 'max' : key;
+  } else {
+    effort = key === 'off' ? 'none' : key === 'max' || key === 'xhigh' ? 'high' : key;
+  }
+  const extra = { reasoning_effort: effort };
+  // Zero explicitly disables the engine's configured cap; omission preserves it.
+  if (key !== 'off' && Number.isInteger(thinkingBudget) && thinkingBudget >= 0) {
+    extra.reasoning_budget_tokens = Math.min(thinkingBudget, 262144);
+  }
+  if (rx7800xtAutoTune && typeof rx7800xtAutoTune === 'object' && !Array.isArray(rx7800xtAutoTune)) {
+    extra.rx7800xtAutoTune = rx7800xtAutoTune;
+  }
+  return extra;
+}
+
+export async function streamChat({ message, history = [], systemPrompt = '', modelLabel, onFrame, signal, engine, candidates = [], thinking, thinkingBudget, rx7800xtAutoTune }) {
   const be = await detectBackend();
 
   if (be.kind === 'strata') {
@@ -248,6 +272,7 @@ export async function streamChat({ message, history = [], systemPrompt = '', mod
       supervised: false,
       engine,
       modelId: be.modelId || 'strata',
+      extra: strataChatOptions({ model: be.modelId, thinking, thinkingBudget, rx7800xtAutoTune }),
     });
   }
 
@@ -289,10 +314,15 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
     { role: 'user', content:safeImages.length?[{type:'text',text:message},...safeImages.map(i=>({type:'image_url',image_url:{url:i?.url}}))]:message },
   ];
 
-  const defaults = getStore()?.expert ?? {};
-  const finiteOr = (val, fallback) => (typeof val === 'number' && Number.isFinite(val) ? val : fallback);
-  const maxTok = Number(defaults['sample.maxTokens']);
-  const sampling = { temperature: finiteOr(defaults['sample.temp'], 0.6), top_p: finiteOr(defaults['sample.topP'], 0.95), top_k: finiteOr(defaults['sample.topK'], 40), repeat_penalty: finiteOr(defaults['sample.repeat'], 1.05), seed: finiteOr(defaults['sample.seed'], -1), experimental_speed_projection: defaults['sample.speedProjection'] ?? true, ...(Number.isFinite(maxTok) && maxTok > 0 ? {max_tokens: Math.floor(maxTok)} : {}) };
+  const sampling = samplingFromExpert(getStore()?.expert) ?? {};
+  // A desktop override (including greedy 0) beats Expert. Preserve the
+  // existing desktop fallback for an explicit but invalid hint only.
+  // Top-level request fields still win via ...safeExtra below.
+  const tune = safeExtra.rx7800xtAutoTune;
+  if (tune && Object.hasOwn(tune, 'temperature')) {
+    sampling.temperature = Number.isFinite(tune.temperature)
+      ? Math.min(2, Math.max(0, tune.temperature)) : sampling.temperature ?? 0.6;
+  }
   const res = await fetch(`${baseUrl}/chat/completions`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...(authorization?{authorization:`Bearer ${authorization}`} :supervised && getStore().serving?.apiKey ? { authorization: `Bearer ${getStore().serving.apiKey}` } : {}) },

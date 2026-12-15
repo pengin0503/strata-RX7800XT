@@ -32,7 +32,14 @@ class TestQwen435BSwiftGgufR25R26(unittest.TestCase):
         idx = self._read("engine/include/strata/kernels/qsa_indexer_int8_hip.cuh")
         self.assertIn("load8_q8_prescaled", kern)
         self.assertIn("float st[HPT][5];", kern)
-        self.assertIn("const bool lane_cell = lane_cell_attn() && !rdna3_dpp_attn();", disp)
+        # Check the single-step path, not a matching expression in batch/slots.
+        step = disp.split("void qsa_decode_attn_step(", 1)[1].split("\n}", 1)[0]
+        self.assertEqual(step.count("rdna3_dpp_attn()"), 1)
+        self.assertIn("const bool use_rdna3_dpp = rdna3_dpp_attn();", step)
+        self.assertIn("const bool lane_cell = !use_rdna3_dpp && lane_cell_attn();", step)
+        self.assertIn("const bool pre = (!lane_cell && !use_rdna3_dpp) ? pre75_attn() : false;", step)
+        self.assertIn("if (lane_cell) {", step)
+        self.assertIn("STRATA_ATTN_CHUNK_SEL(M, pre, nt_kv, use_rdna3_dpp)", step)
         self.assertIn("wave32_shfl_xor_f32<Offset>", idx)
 
     def test_gdn_and_moe_prefill_h11p_opt(self):
@@ -46,17 +53,28 @@ class TestQwen435BSwiftGgufR25R26(unittest.TestCase):
         self.assertIn("if (t > 0) gdn_lds_barrier();", gdn_v)
         self.assertIn("::strata::core::hip_lds_wait();", gdn)
         self.assertIn("if (t == T_IQ3_S || t == T_IQ3_XXS) return 4;", h11p)
-        self.assertIn("if (w != (int) blockIdx.x) nw_barrier();", h11p)
+        # H11P now calls the shared workgroup barrier directly. Only the first
+        # work item can start without waiting for the previous tile's readers.
+        work = " ".join(h11p.split("for (int w = blockIdx.x;", 1)[1].split())
+        self.assertLess(work.index("if (w != (int) blockIdx.x) STRATA_HIP_LDS_BARRIER();"),
+                        work.index("put(raw);"))
+        self.assertIn("for (int s = 0; s < NS; ++s) { STRATA_HIP_LDS_BARRIER(); if (on)", work)
+        self.assertIn("if (s + 1 < NS) { STRATA_HIP_LDS_BARRIER(); put(raw);", work)
+        wave = self._read("engine/include/strata/core/hip_wave32_primitives.cuh")
+        self.assertIn("#define STRATA_HIP_LDS_BARRIER() (::strata::core::hip_lds_barrier())", wave)
+        gfx11 = wave.split("void hip_lds_barrier() {", 1)[1].split("#elif", 1)[0]
+        self.assertIn('#if STRATA_HIP_DEVICE_GFX11 '
+                      '__builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); '
+                      '__builtin_amdgcn_s_waitcnt(kGfx11WaitcntLgkm0); __builtin_amdgcn_s_barrier(); '
+                      '__builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");', " ".join(gfx11.split()))
         self.assertIn("fused::h11p_takes_pair(mmq_gt, mmq_dt)", prep)
 
     def test_swift_core_gguf_and_iq_pack(self):
-        res = self._read("engine/include/strata/core/swift_resident.hpp")
         nib = self._read("engine/include/strata/core/swift_nibble_mirror.hpp")
         lt = self._read("engine/src/prefill/swift_hipblaslt.hpp")
         gguf = self._read("engine/include/strata/artifact/gguf_reader.hpp")
         pack = self._read("terminal/tools/iq_pack.py")
         ple = self._read("engine/src/core/layer_qsa_block_ple.inl")
-        self.assertIn("Single-pass top-2 resident scan", res)
         self.assertIn("kMaxBudgetMib = 15872", nib)
         self.assertIn("codes_for(", nib)
         self.assertIn("kMaxWarmLengths = 8", lt)

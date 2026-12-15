@@ -18,7 +18,7 @@ process.env.STRATA_MODELS_DIR = join(home, 'models');
 process.env.STRATA_FORCE_DEMO = '0';
 process.env.STRATA_REAL_ENGINE = '1';
 process.env.STRATA_SERVER_URL = 'http://127.0.0.1:8095';
-const { detectBackend, proxyCompletion } = await import('../server/inference.mjs');
+const { detectBackend, proxyCompletion, streamChat } = await import('../server/inference.mjs');
 
 async function moduleAt(path) {
   const result = await build({
@@ -291,4 +291,61 @@ test('a remembered native model uses its exact id even when labels collide', () 
   const files = [{ id: 'mix-s', name: 'Qwen' }, { id: 'swift-q4', name: 'Qwen' }];
   assert.deepEqual(native.rememberedTarget({ ...saved, format: 'Q4' }, index, files), { variant: 'swift-q4' });
   assert.equal(native.rememberedTarget({ ...saved, format: 'auto', path: 'unknown' }, null, files), null);
+});
+
+test('native desktop temperature, including greedy zero, beats proxy defaults but not an explicit request', async t => {
+  const sent = [];
+  t.mock.method(globalThis, 'fetch', async (_, init) => {
+    sent.push(JSON.parse(init.body));
+    return new Response('data: [DONE]\n\n');
+  });
+  for (const [hint, value] of [[0.12, 0.12], [0, 0], [10, 2], [-2, 0], [null, 0.6], ['0', 0.6]]) {
+    await proxyCompletion({ ...streamOptions, extra: { rx7800xtAutoTune: { temperature: hint } } });
+    assert.equal(sent.at(-1).temperature, value);
+  }
+  await proxyCompletion({ ...streamOptions, extra: { rx7800xtAutoTune: { temperature: 0.2 }, temperature: 0.94 } });
+  assert.equal(sent.at(-1).temperature, 0.94);
+});
+
+test('native turn can explicitly opt out of a configured reasoning cap; missing and off stay distinct', async t => {
+  const { createTurnSubsystem } = await import('../server/index-turns.mjs');
+  const sent = [];
+  t.mock.method(globalThis, 'fetch', async (_, init) => {
+    sent.push(JSON.parse(init.body));
+    return new Response('data: [DONE]\n\n');
+  });
+  const { runTurn } = createTurnSubsystem({
+    HERE: join(import.meta.dirname, '..', 'server'), WORKSPACE: home, store: { DATA_DIR: home, get: () => ({}) },
+    native: { hasLive: () => true, resolveInstance: () => ({ id: 's', apiModelId: 'qwen4-swift-iq3-xxs', port: 8080 }) },
+    serving: { open: () => ({ id: 'e' }), finish() {}, mark() {} },
+    state: { skillState: [] }, userRules: { promptBlock: () => '' },
+  });
+  for (const [thinking, thinkingBudget, expected] of [
+    ['Medium', 0, 0], ['High', 768, 768], ['Max', 8192, 8192], ['Off', 768, undefined],
+    ['Medium', undefined, undefined], ['Medium', -1, undefined],
+  ]) {
+    const result = await runTurn({ message: 'hi', nativeModelId: 's', thinking, thinkingBudget,
+      rx7800xtAutoTune: { temperature: 0.12 }, onFrame() {} });
+    assert.equal(result.error, undefined);
+    assert.equal(sent.at(-1).reasoning_budget_tokens, expected);
+    assert.equal(sent.at(-1).temperature, 0.12);
+  }
+});
+
+test('an externally launched Strata keeps native request controls, including no-cap and greedy zero', async t => {
+  const sent = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (!url.endsWith('/chat/completions')) return probe(url);
+    sent.push(JSON.parse(init.body));
+    return new Response('data: [DONE]\n\n');
+  });
+  for (const [thinking, thinkingBudget, effort, budget] of [
+    ['Max', 0, 'high', 0], ['Off', 100, 'none', undefined], ['Medium', 8192, 'medium', 8192],
+  ]) {
+    await streamChat({ message: 'hi', thinking, thinkingBudget, rx7800xtAutoTune: { temperature: 0 } });
+    assert.equal(sent.at(-1).model, 'Swift');
+    assert.equal(sent.at(-1).temperature, 0);
+    assert.equal(sent.at(-1).reasoning_budget_tokens, budget);
+    assert.equal(sent.at(-1).reasoning_effort, effort);
+  }
 });

@@ -26,6 +26,8 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "../../include/strata/core/hip_wave32_primitives.cuh"
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -307,6 +309,10 @@ double st_max_rel(const std::vector<float>& got, const std::vector<double>& ref)
     return mv > 0.0 ? md / mv : md;
 }
 int selftest_frag() {
+#if defined(__HIPCC__)
+    std::printf("--selftest-frag: CUDA tensor-core fragment helpers are not built under HIP (skipped)\n");
+    return 0;
+#else
     std::printf("--selftest-frag: the tensor-core scan's fragment helpers, one warp each\n");
     int fails = 0;
     StRng rng(0x5e1f7e57ULL);
@@ -424,6 +430,7 @@ int selftest_frag() {
     }
     std::printf("--selftest-frag: %d failures\n", fails);
     return fails;
+#endif
 }
 
 float median(std::vector<float> v) {
@@ -919,10 +926,15 @@ int main(int argc, char** argv) {
 #endif
     int fails = 0;
     if (do_self) {   // the tensor-core helpers alone (one warp each, any sm_80+ card; the device code below sm_80 traps)
+#if defined(__HIPCC__)
+        std::printf("--selftest-frag: CUDA tensor-core helpers are not built under HIP (skipped)\n");
+        return 77;
+#else
         if (caps.major < 8) { std::printf("--selftest-frag: the tensor-core helpers need sm_80 or newer (skipped)\n"); return 77; }
         fails = selftest_frag();
         std::printf("gdn_rec_parity: %d failures\n", fails);
         return fails ? 1 : 0;
+#endif
     }
     if (do_bench_tc) {   // the tensor-core timings alone
         for (const int64_t T : {(int64_t) 2048, (int64_t) 8192, (int64_t) 32768}) bench(T, true);

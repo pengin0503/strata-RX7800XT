@@ -8,6 +8,32 @@ __global__ void __launch_bounds__(64) map_ids_kernel(int32_t* ids, const int32_t
     if (i < n) ids[i] = table[ids[i]];
 }
 
+__device__ __forceinline__ float row_top_prob_accum(const float* __restrict__ l, int n_vocab, int vt, float m) {
+    float s = 0.0f;
+    if (((reinterpret_cast<uintptr_t>(l) & 15u) == 0u) && n_vocab >= 4) {
+        const int n4 = n_vocab >> 2;
+        const float4* l4 = reinterpret_cast<const float4*>(l);
+#if defined(__HIPCC__)
+#pragma unroll 4
+#endif
+        for (int v4 = vt; v4 < n4; v4 += 1024) {
+            const float4 q = __ldg(l4 + v4);
+            s += __expf(q.x - m);
+            s += __expf(q.y - m);
+            s += __expf(q.z - m);
+            s += __expf(q.w - m);
+        }
+        const int tail = (n4 << 2) + vt;
+        if (tail < n_vocab) s += __expf(l[tail] - m);
+    } else {
+#if defined(__HIPCC__)
+#pragma unroll 8
+#endif
+        for (int i = vt; i < n_vocab; i += 1024) s += __expf(l[i] - m);
+    }
+    return s;
+}
+
 __global__ void __launch_bounds__(1024) row_top_prob_kernel(const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ ids,
                                     float* __restrict__ probs) {
     __shared__ __align__(16) float part[32];
@@ -19,11 +45,7 @@ __global__ void __launch_bounds__(1024) row_top_prob_kernel(const float* __restr
     }
     const float* l = logits + (size_t) t * n_vocab;
     const float m = l[id];
-    float s = 0.0f;
-#if defined(__HIPCC__)
-#pragma unroll 8
-#endif
-    for (int i = threadIdx.x; i < n_vocab; i += blockDim.x) s += __expf(l[i] - m);
+    float s = row_top_prob_accum(l, n_vocab, (int) threadIdx.x, m);
     s = vk_warp_sum_f32(s);
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = s;
     STRATA_HIP_LDS_BARRIER();
@@ -43,13 +65,23 @@ __global__ void __launch_bounds__(1024) row_top_prob_kernel(const float* __restr
 #endif
 }
 
-__global__ void __launch_bounds__(256) mtp_select_kernel(const float* __restrict__ R_src, int64_t stride, const int32_t* __restrict__ ids,
+__global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) mtp_select_kernel(const float* __restrict__ R_src, int64_t stride, const int32_t* __restrict__ ids,
                                   const int32_t* __restrict__ row_dev, float* __restrict__ R_dst,
                                   int32_t* __restrict__ tok_dst, int32_t* out, int j, const float* probs, float* out_p) {
     const int row = *row_dev;
     if (row < 0) return;
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < stride; i += (int64_t) gridDim.x * blockDim.x)
-        R_dst[i] = R_src[(size_t) row * stride + i];
+    const float* s = R_src + (size_t) row * stride;
+    const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t step = (int64_t) gridDim.x * blockDim.x;
+    if (((reinterpret_cast<uintptr_t>(R_dst) | reinterpret_cast<uintptr_t>(s)) & 15u) == 0u && stride >= 4) {
+        const int64_t n4 = stride >> 2;
+        float4* d4 = reinterpret_cast<float4*>(R_dst);
+        const float4* s4 = reinterpret_cast<const float4*>(s);
+        for (int64_t i = i0; i < n4; i += step) d4[i] = __ldg(s4 + i);
+        for (int64_t i = (n4 << 2) + i0; i < stride; i += step) R_dst[i] = s[i];
+    } else {
+        for (int64_t i = i0; i < stride; i += step) R_dst[i] = s[i];
+    }
     __syncthreads();
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         const int32_t tok = ids[row];
@@ -70,21 +102,37 @@ __global__ void __launch_bounds__(1) force_token_kernel(int32_t* tok, const int3
 }  // namespace
 
 namespace {
-__global__ void __launch_bounds__(256) copy_row_to_first_kernel(const int32_t* __restrict__ row_dev, float* a, int64_t a_n, float* b,
-                                         int64_t b_n, float* c, int64_t c_n) {
+__device__ __forceinline__ void copy_row_to_first_buf(float* buf, int64_t n, int64_t row, int64_t i0, int64_t st) {
+    float* src = buf + row * n;
+    if (((reinterpret_cast<uintptr_t>(buf) | reinterpret_cast<uintptr_t>(src)) & 15u) == 0u && n >= 4) {
+        const int64_t n4 = n >> 2;
+        float4* d4 = reinterpret_cast<float4*>(buf);
+        const float4* s4 = reinterpret_cast<const float4*>(src);
+        for (int64_t i = i0; i < n4; i += st) d4[i] = __ldg(s4 + i);
+        for (int64_t i = (n4 << 2) + i0; i < n; i += st) buf[i] = src[i];
+    } else {
+        for (int64_t i = i0; i < n; i += st) buf[i] = src[i];
+    }
+}
+
+__global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) copy_row_to_first_kernel(const int32_t* __restrict__ row_dev, float* a, int64_t a_n, float* b,
+                                         int64_t b_n, uint32_t* q, int64_t q_words) {
     const int64_t row = *row_dev;
     if (row <= 0) return;
     const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x, st = (int64_t) gridDim.x * blockDim.x;
-    for (int64_t i = i0; i < a_n; i += st) a[i] = a[row * a_n + i];
-    for (int64_t i = i0; i < b_n; i += st) b[i] = b[row * b_n + i];
-    for (int64_t i = i0; i < c_n; i += st) c[i] = c[row * c_n + i];
+    copy_row_to_first_buf(a, a_n, row, i0, st);
+    copy_row_to_first_buf(b, b_n, row, i0, st);
+    // Q8_1 blocks are 36 bytes. Even odd block counts have aligned
+    // 32-bit words, but a float4 load could be misaligned.
+    for (int64_t i = i0; i < q_words; i += st) q[i] = q[row * q_words + i];
 }
 }  // namespace
 
-void copy_row_to_first(const int32_t* row_dev, float* a, int64_t a_n, float* b, int64_t b_n, float* c, int64_t c_n,
-                       void* stream) {
-    copy_row_to_first_kernel<<<16, 256, 0, (cudaStream_t) stream>>>(row_dev, a, a_n, b, b_n, c, c_n);
-    check("copy_row_to_first");
+void copy_mtp_row_to_first(const int32_t* row_dev, float* a, int64_t a_n, float* b, int64_t b_n,
+                           uint8_t* q, int64_t q_bytes, void* stream) {
+    copy_row_to_first_kernel<<<16, 256, 0, (cudaStream_t) stream>>>(
+        row_dev, a, a_n, b, b_n, reinterpret_cast<uint32_t*>(q), q_bytes / 4);
+    check("copy_mtp_row_to_first");
 }
 
 void mtp_select(const float* R_src, int64_t R_stride, const int32_t* ids, const int32_t* row_dev, float* R_dst,
@@ -310,8 +358,10 @@ struct TopRow {
 };
 
 // grid (kTopBlocks, rows), 1024 / kTopBlocks threads: thread j of block b is row_top_prob's thread b * blockDim + j
-__global__ void __launch_bounds__(1024 / kTopBlocks) row_top_prob_split_kernel(const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ ids,
-                                          float* __restrict__ probs, TopRow* __restrict__ rows) {
+template <bool Map, typename Id>
+__global__ void STRATA_VK_LAUNCH_BOUNDS(1024 / kTopBlocks, 4) row_top_prob_split_kernel(const float* __restrict__ logits, int n_vocab, Id* __restrict__ ids,
+                                          float* __restrict__ probs, TopRow* __restrict__ rows,
+                                          const int32_t* __restrict__ dvocab) {
     const int row = (int) blockIdx.y;
     const int32_t id = ids[row];
     if (id < 0 || id >= n_vocab) {
@@ -322,22 +372,34 @@ __global__ void __launch_bounds__(1024 / kTopBlocks) row_top_prob_split_kernel(c
     const float* l = logits + (size_t) row * n_vocab;
     const float m = l[id];
     const int vt = (int) (blockIdx.x * blockDim.x + threadIdx.x);
-    float s = 0.0f;
-#if defined(__HIPCC__)
-#pragma unroll 8
-#endif
-    for (int i = vt; i < n_vocab; i += 1024) s += __expf(l[i] - m);
+    float s = row_top_prob_accum(l, n_vocab, vt, m);
     s = vk_warp_sum_f32(s);
     if ((threadIdx.x & 31) == 0) parts[vt >> 5] = s;
     __threadfence();
     if (blockDim.x > 32) __syncthreads();
-    if (threadIdx.x != 0) return;
-    if (atomicAdd(&rows[row].counter, 1u) != (unsigned) (gridDim.x - 1)) return;
+    if (threadIdx.x >= 32) return;
+    int is_last = 0;
+    if (threadIdx.x == 0) {
+        is_last = (atomicAdd(&rows[row].counter, 1u) == (unsigned) (gridDim.x - 1)) ? 1 : 0;
+    }
+#if STRATA_VK_DPP_W32
+    is_last = __builtin_amdgcn_readfirstlane(is_last);
+#elif defined(__HIPCC__)
+    is_last = __shfl(is_last, 0, 32);
+#else
+    is_last = __shfl_sync(0xffffffffu, is_last, 0);
+#endif
+    if (!is_last) return;
     __threadfence();
-    float tot = 0.0f;
-    for (int w = 0; w < 32; ++w) tot += ((volatile const float*) parts)[w];
-    probs[row] = (tot > 0.0f && isfinite(tot)) ? (1.0f / tot) : 0.0f;
-    rows[row].counter = 0;
+    float tot = ((volatile const float*) parts)[threadIdx.x];
+    tot = vk_warp_sum_f32(tot);
+    if (threadIdx.x == 0) {
+        probs[row] = (tot > 0.0f && isfinite(tot)) ? (1.0f / tot) : 0.0f;
+        // Every block consumed the local ID before publishing its partials.
+        // Only the last block can safely replace it with the full-vocabulary ID.
+        if constexpr (Map) ids[row] = dvocab[id];
+        rows[row].counter = 0;
+    }
 }
 
 // Wave S2 (STRATA_QWEN4_DRAFT_HEAD2=1, opt-in, default OFF, Delta-KLD=0.0):
@@ -390,7 +452,20 @@ __device__ __forceinline__ void draft_head2_warp_reduce(float& bv, int32_t& bi, 
         draft_head2_combine(bv, bi, bs, vk_shfl_xor_f32<1>(bv), vk_shfl_xor_i32<1>(bi), vk_shfl_xor_f32<1>(bs), none);
 }
 
-__global__ void __launch_bounds__(kDraftHead2Threads)
+__device__ __forceinline__ void draft_head2_push(float x, int32_t v, float& bv, int32_t& bi, float& bs, int n_vocab) {
+    if (x > bv) {
+        bs = (bi < n_vocab) ? (bs * __expf(bv - x) + 1.0f) : 1.0f;
+        bv = x;
+        bi = v;
+    } else if (x < bv) {
+        bs += __expf(x - bv);
+    } else if (x == bv && bi < n_vocab) {
+        if (v < bi) bi = v;
+        bs += 1.0f;
+    }
+}
+
+__global__ void STRATA_VK_LAUNCH_BOUNDS(kDraftHead2Threads, 2)
 draft_head2_pass1_kernel(const float* __restrict__ logits, int n_vocab, int per_block,
                          DraftHead2Row* __restrict__ rows) {
     constexpr int kWarps = kDraftHead2Threads / 32;
@@ -408,17 +483,28 @@ draft_head2_pass1_kernel(const float* __restrict__ logits, int n_vocab, int per_
     int32_t bi = n_vocab;
     float bs = 0.0f;
 
-    for (int v = lo + (int) threadIdx.x; v < hi; v += kDraftHead2Threads) {
-        const float x = l[v];
-        if (x > bv) {
-            bs = (bi < n_vocab) ? (bs * __expf(bv - x) + 1.0f) : 1.0f;
-            bv = x;
-            bi = v;
-        } else if (x < bv) {
-            bs += __expf(x - bv);
-        } else if (x == bv && bi < n_vocab) {
-            if (v < bi) bi = v;
-            bs += 1.0f;
+    if (((reinterpret_cast<uintptr_t>(l) & 15u) == 0u) && ((hi - lo) >= 4)) {
+        const int lo4 = (lo + 3) & ~3;
+        const int hi4 = hi & ~3;
+        for (int v = lo + (int) threadIdx.x; v < lo4; v += kDraftHead2Threads) {
+            draft_head2_push(l[v], v, bv, bi, bs, n_vocab);
+        }
+        const float4* l4 = reinterpret_cast<const float4*>(l);
+        const int v4_hi = hi4 >> 2;
+        for (int v4 = (lo4 >> 2) + (int) threadIdx.x; v4 < v4_hi; v4 += kDraftHead2Threads) {
+            const float4 q = __ldg(l4 + v4);
+            const int32_t base = v4 << 2;
+            draft_head2_push(q.x, base, bv, bi, bs, n_vocab);
+            draft_head2_push(q.y, base + 1, bv, bi, bs, n_vocab);
+            draft_head2_push(q.z, base + 2, bv, bi, bs, n_vocab);
+            draft_head2_push(q.w, base + 3, bv, bi, bs, n_vocab);
+        }
+        for (int v = hi4 + (int) threadIdx.x; v < hi; v += kDraftHead2Threads) {
+            draft_head2_push(l[v], v, bv, bi, bs, n_vocab);
+        }
+    } else {
+        for (int v = lo + (int) threadIdx.x; v < hi; v += kDraftHead2Threads) {
+            draft_head2_push(l[v], v, bv, bi, bs, n_vocab);
         }
     }
 
@@ -451,7 +537,7 @@ draft_head2_pass1_kernel(const float* __restrict__ logits, int n_vocab, int per_
     }
 }
 
-__global__ void __launch_bounds__(32)
+__global__ void STRATA_VK_LAUNCH_BOUNDS(32, 4)
 draft_head2_pass2_kernel(const DraftHead2Row* __restrict__ rows, int n_blocks, int n_vocab,
                          const int32_t* __restrict__ dvocab, int32_t* __restrict__ out_ids,
                          float* __restrict__ out_probs) {
@@ -506,13 +592,15 @@ bool try_guarded_argmax_rows(const float* logits, int n_rows, int n, void* scrat
     static_assert(kArgMaxBlocks >= guarded_head::stripes * guarded_head::max_parts);
     static_assert(kArgThreads >= kArgMaxBlocks);
     const auto layout = guarded_head::plan(n);
+    if (!layout.parts || !flags || !out || !scratch || !logits || n_rows <= 0)
+        return false;
     const int env = env_tristate("STRATA_VERIFY_FUSED_GUARD");
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     const bool enabled = env >= 0 ? (env != 0) : is_rdna3_or_gfx12_head_device();
 #else
     const bool enabled = env > 0;
 #endif
-    if (!enabled || !layout.parts || !flags || !out || !scratch || !logits || n_rows <= 0)
+    if (!enabled)
         return false;
     guarded_argmax_rows_kernel<<<dim3((unsigned) layout.blocks(), (unsigned) n_rows), kArgThreads, 0,
                                  (cudaStream_t) stream>>>(logits, n, layout.span, (ArgRow*) scratch, out, flags);
@@ -535,8 +623,8 @@ uint64_t row_top_prob_scratch_bytes(int n_rows) { return (uint64_t) n_rows * siz
 void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* scratch,
                         void* stream) {
     if (n_rows <= 0 || n_vocab <= 0) return;
-    row_top_prob_split_kernel<<<dim3(kTopBlocks, (unsigned) n_rows), 1024 / kTopBlocks, 0, (cudaStream_t) stream>>>(
-        logits, n_vocab, ids, probs, (TopRow*) scratch);
+    row_top_prob_split_kernel<false><<<dim3(kTopBlocks, (unsigned) n_rows), 1024 / kTopBlocks, 0, (cudaStream_t) stream>>>(
+        logits, n_vocab, ids, probs, (TopRow*) scratch, nullptr);
     check("row_top_prob_split");
 }
 
@@ -584,10 +672,27 @@ void draft_head2_argmax_prob(const float*, int, int, const int32_t*, void*, int3
 }
 #endif
 
+void draft_top_prob(const float* logits, int n_rows, int n_vocab, int32_t* ids, const int32_t* dvocab,
+                    float* probs, void* scratch, void* stream) {
+    if (n_rows <= 0 || n_vocab <= 0) return;
+    const bool split = multi_block_head_ops();
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (split && dvocab) {
+        row_top_prob_split_kernel<true><<<dim3(kTopBlocks, (unsigned) n_rows), 1024 / kTopBlocks, 0,
+                                          (cudaStream_t) stream>>>(logits, n_vocab, ids, probs, (TopRow*) scratch, dvocab);
+        check("draft_top_prob");
+        return;
+    }
+#endif
+    if (split) row_top_prob_split(logits, n_rows, n_vocab, ids, probs, scratch, stream);
+    else row_top_prob(logits, n_rows, n_vocab, ids, probs, stream);
+    if (dvocab) map_ids(ids, dvocab, n_rows, stream);
+}
+
 namespace {
 // grid (kNonfiniteBlocks, rows): block b of row t scans [b * per_block, +per_block) and writes its own word.  The
 // test is on the bits (exponent all ones), so --use_fast_math cannot fold it away.
-__global__ void __launch_bounds__(256) logits_nonfinite_kernel(const float* __restrict__ logits, int n, int per_block, uint32_t* flags) {
+__global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2) logits_nonfinite_kernel(const float* __restrict__ logits, int n, int per_block, uint32_t* flags) {
     const int row = (int) blockIdx.y, b = (int) blockIdx.x;
     const float* l = logits + (size_t) row * n;
     const int lo = b * per_block, hi = min(n, lo + per_block);
@@ -701,7 +806,7 @@ bool argmax_rows_wanted() {
 namespace {
 
 template <bool IsF16>
-__global__ void __launch_bounds__(256)
+__global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2)
 lm_head_lora_proj_a_kernel(const float* __restrict__ mixed, const void* __restrict__ a_ptr,
                            float* __restrict__ z, int rank, int n_embd) {
     const int r = (int) blockIdx.x;
@@ -711,12 +816,12 @@ lm_head_lora_proj_a_kernel(const float* __restrict__ mixed, const void* __restri
     if constexpr (IsF16) {
         const __half* a = reinterpret_cast<const __half*>(a_ptr) + (size_t) r * (size_t) n_embd;
         for (int d = (int) threadIdx.x; d < n_embd; d += 256) {
-            acc = fmaf(__half2float(a[d]), x[d], acc);
+            acc = fmaf(vk_nt_load_half_f32(a + d), x[d], acc);
         }
     } else {
         const float* a = reinterpret_cast<const float*>(a_ptr) + (size_t) r * (size_t) n_embd;
         for (int d = (int) threadIdx.x; d < n_embd; d += 256) {
-            acc = fmaf(a[d], x[d], acc);
+            acc = fmaf(vk_nt_load(a + d), x[d], acc);
         }
     }
     acc = vk_warp_sum_f32(acc);
@@ -739,7 +844,7 @@ lm_head_lora_proj_a_kernel(const float* __restrict__ mixed, const void* __restri
 }
 
 template <bool IsF16>
-__global__ void __launch_bounds__(256)
+__global__ void STRATA_VK_LAUNCH_BOUNDS(256, 2)
 lm_head_lora_proj_b_kernel(float* __restrict__ logits, const void* __restrict__ b_ptr,
                            const float* __restrict__ z, int rank, int n_vocab, float eff_scale) {
     extern __shared__ __align__(16) float s_z[];
@@ -755,12 +860,12 @@ lm_head_lora_proj_b_kernel(float* __restrict__ logits, const void* __restrict__ 
     if constexpr (IsF16) {
         const __half* b = reinterpret_cast<const __half*>(b_ptr) + (size_t) v * (size_t) rank;
         for (int r = 0; r < rank; ++r) {
-            acc = fmaf(__half2float(b[r]), s_z[r], acc);
+            acc = fmaf(vk_nt_load_half_f32(b + r), s_z[r], acc);
         }
     } else {
         const float* b = reinterpret_cast<const float*>(b_ptr) + (size_t) v * (size_t) rank;
         for (int r = 0; r < rank; ++r) {
-            acc = fmaf(b[r], s_z[r], acc);
+            acc = fmaf(vk_nt_load(b + r), s_z[r], acc);
         }
     }
     logits[(size_t) t * (size_t) n_vocab + (size_t) v] = fmaf(eff_scale, acc, logits[(size_t) t * (size_t) n_vocab + (size_t) v]);

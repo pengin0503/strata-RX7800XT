@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { build } from 'esbuild';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const src = f => fileURLToPath(new URL(`../src/${f}`, import.meta.url));
@@ -42,13 +43,40 @@ test('item 5: during a goal the chat follows the Monitor even though the engine 
 });
 
 test('item 10 / GUI-FB2 item 7: the status line is a wrapping flex row with no fixed widths, so a long time or count never runs into its neighbour', async () => {
-  const css = await read('styles/app.css'), line = await read('components/StatusLine.tsx');
+  const css = await read('styles/app.css');
   assert.match(css, /\.live-status \{ display: flex; flex-wrap: wrap;/);
-  assert.doesNotMatch(css, /\.live-status \{[^}]*grid-template-columns/);
+  const rules = css.split('\n').filter(rule => rule.startsWith('.live-status'));
+  assert.ok(rules.length >= 4);
+  for (const rule of rules) assert.doesNotMatch(rule, /grid-template-columns/);
   assert.doesNotMatch(css, /\.live-status[^{]*\{[^}]*\b6ch\b/, 'no fixed column for the time');
   assert.match(css, /\.live-status__verb \{ flex: 0 1 24ch; min-width: 0;/, 'the word gives way first');
   assert.match(css, /\.live-status__time, \.live-status__tokens \{ flex: none; font-variant-numeric: tabular-nums/);
-  assert.match(line, /live-status__verb/); assert.match(line, /live-status__time/); assert.match(line, /live-status__tokens/);
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const status = src('lib/live-status.ts');
+  const { outputFiles } = await build({
+    stdin: { contents: [
+      "import React from 'react'; import { renderToStaticMarkup } from 'react-dom/server';",
+      "import { StatusLine } from './src/components/StatusLine.tsx';",
+      "import { applyStatusFrame } from './src/lib/live-status.ts';",
+      "export function render() { applyStatusFrame('a', { phase: 'answering', tokens: 321 }); return renderToStaticMarkup(React.createElement(StatusLine, { sessionId: 'a', startedAt: Date.now() - 123456 })); }",
+    ].join('\n'), resolveDir: root, loader: 'ts' },
+    bundle: true, write: false, platform: 'node', format: 'cjs', jsx: 'automatic',
+    plugins: [{ name: 'server-render-live-status', setup(b) {
+      // Server rendering normally gets the empty server snapshot. Use the same production client store
+      // for the seeded frame so the actual component HTML can be observed without requiring a browser.
+      b.onResolve({ filter: /^\.\.\/lib\/live-status$/ }, () => ({ path: 'client-snapshot', namespace: 'status-fixture' }));
+      b.onLoad({ filter: /.*/, namespace: 'status-fixture' }, () => ({ contents:
+        `export * from ${JSON.stringify(status)}; import { statusOf } from ${JSON.stringify(status)}; export const useLiveStatus = statusOf;`,
+        resolveDir: root,
+      }));
+    } }],
+  });
+  const module = { exports: {} };
+  new Function('require', 'module', 'exports', outputFiles[0].text)(createRequire(import.meta.url), module, module.exports);
+  const html = module.exports.render();
+  assert.match(html, /class="live-status__verb"[^>]*>[^<]+<\/span>/);
+  assert.match(html, /class="live-status__time"[^>]*>2m 0[34]s<\/span>/);
+  assert.match(html, /class="live-status__tokens"[^>]*>321 tokens<\/span>/);
 });
 
 test('items 15, 16, 17: counts on the Subagents title row, Privacy as plain text, a round arrow', async () => {

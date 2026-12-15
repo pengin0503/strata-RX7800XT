@@ -4,7 +4,7 @@
 Unified single-command orchestrator for Day-0 evaluation of any model drop combining:
   1. Fixed-Baseline KLD Gate (`tools/verify_kld_gate.py`): GOLD <= 0.001 | SILVER <= 0.005 | REJECT > 0.005
   2. Model-Agnostic RX 7800 XT Physical Roofline (`tools/audit_rdna3_roofline.py`): 624 GB/s BW, 74.6 TFLOPS WMMA
-  3. HWiNFO64 / ADLX Power Telemetry (`tools/win11_hwinfo_telemetry.py`): 31 JPY/kWh, tok/J, JPY / 1M out tok
+  3. Offline Power Telemetry (`tools/power_trace_summary.py`): 31 JPY/kWh, tok/J, JPY / 1M out tok
   4. Win11 WDDM 0-SSD & Memory Compliance: VRAM <= 14.50 GiB (14,848 MiB), RAM <= 25.50 GiB (26,112 MiB), 0-SSD
 
 Pure Python 3.11+ standard library only; Windows 11 native compatible; CI-mockable.
@@ -36,7 +36,7 @@ if str(_TOOLS_DIR) not in sys.path:
 
 import audit_rdna3_roofline as roofline_mod
 import verify_kld_gate as kld_mod
-import win11_hwinfo_telemetry as telem_mod
+import power_trace_summary as telem_mod
 
 SCHEMA_VERSION = "1.0.0"
 
@@ -306,7 +306,7 @@ def _first_float(row: Mapping[str, Any], *keys: str) -> Optional[float]:
 
 
 def load_adlx_json(json_path: Path) -> List[telem_mod.PowerSample]:
-    """Load AMD ADLX JSON telemetry samples into win11_hwinfo_telemetry.PowerSample list."""
+    """Load AMD ADLX JSON telemetry samples into power_trace_summary.PowerSample list."""
     raw = json.loads(json_path.read_text(encoding="utf-8", errors="replace"))
     if isinstance(raw, dict):
         rows = raw.get("samples") or raw.get("telemetry") or raw.get("metrics") or []
@@ -1022,7 +1022,7 @@ def build_parser() -> argparse.ArgumentParser:
     pg.add_argument("--hwinfo-csv", type=Path, help="HWiNFO64 CSV log file.")
     pg.add_argument("--adlx-json", type=Path, help="AMD ADLX JSON telemetry log file.")
     pg.add_argument("--adlx-csv", type=Path, help="AMD ADLX / Adrenalin CSV telemetry log file.")
-    pg.add_argument("--live-hwinfo-sm2", action="store_true", help="Sample live HWiNFO64 SM2 during --bench-cmd on Win11.")
+    pg.add_argument("--live-hwinfo-sm2", action="store_true", help="Legacy live sampling (requires an injected reader; use --hwinfo-csv for offline data).")
     pg.add_argument("--interval-ms", type=int, default=200)
     pg.add_argument("--fallback-gpu-w", type=float, default=212.0, help="Fallback GPU power [W] if no log/SM2 provided.")
     pg.add_argument("--fallback-cpu-w", type=float, default=45.0)
@@ -1078,7 +1078,7 @@ def main(
     argv: Optional[Sequence[str]] = None,
     *,
     bench_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
-    hwinfo_reader_factory: Callable[[], Any] = telem_mod.HWiNFOSharedMemoryReader,
+    hwinfo_reader_factory: Optional[Callable[[], Any]] = None,
     memory_probe: Optional[Win11SystemMemoryProbe] = None,
 ) -> int:
     parser = build_parser()
@@ -1092,7 +1092,11 @@ def main(
         sampler: Optional[telem_mod.PowerSamplerThread] = None
         reader: Optional[Any] = None
         try:
-            if args.live_hwinfo_sm2 and args.bench_cmd:
+            if args.live_hwinfo_sm2:
+                if not args.bench_cmd:
+                    raise ValueError("--live-hwinfo-sm2 requires --bench-cmd")
+                if hwinfo_reader_factory is None:
+                    raise ValueError("live HWiNFO was retired; use --hwinfo-csv, --adlx-json, or --adlx-csv")
                 reader = hwinfo_reader_factory()
                 sampler = telem_mod.PowerSamplerThread(reader, interval_s=max(0.05, args.interval_ms / 1000.0))
                 sampler.start()
@@ -1112,10 +1116,14 @@ def main(
                     duration_s=dur, raw_source="direct_cli",
                 )
         finally:
-            if sampler is not None:
-                live_samples = sampler.stop()
-            if reader is not None:
-                reader.close()
+            try:
+                if sampler is not None:
+                    live_samples = sampler.stop()
+            finally:
+                if reader is not None:
+                    reader.close()
+        if sampler is not None and (sampler.error is not None or not live_samples):
+            raise ValueError(f"live power sampling failed: {sampler.error or 'no samples'}")
 
         kld_result = evaluate_kld_pillar(
             baseline=args.kld_baseline,

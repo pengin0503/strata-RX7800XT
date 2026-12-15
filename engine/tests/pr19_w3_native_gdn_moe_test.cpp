@@ -429,10 +429,10 @@ void test_source_contracts() {
         CHECK(mmvq.find("hipGraph") == std::string::npos);
         CHECK(mmvq.find("cudaGraph") == std::string::npos);
         CHECK(mmvq.find("StreamBeginCapture") == std::string::npos);
-        CHECK(mmvq.find("load_int_b2") != std::string::npos);
-        CHECK(mmvq.find("warp_sum") != std::string::npos);
         const std::string quant = find_repo_file("engine/src/kernels/cuda/native_mmvq_quant_single.cuh");
         CHECK(mmvq.find("#include \"native_mmvq_quant_single.cuh\"") != std::string::npos);
+        CHECK(quant.find("int load_int_b2(") != std::string::npos);
+        CHECK(quant.find("float warp_sum(float x)") != std::string::npos);
         CHECK(quant.find("float warp_max(float x)") != std::string::npos);
     }
     verify_kernel_source_contract(

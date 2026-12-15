@@ -21,6 +21,7 @@
 #include "strata/kernels/rope_scaling.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -64,10 +65,27 @@ K::QsaShapes qshapes(const AttnShape& s) {
     return q;
 }
 
+__device__ __forceinline__ int div_pos_fast(int num, int den) {
+    return ((den & (den - 1)) == 0) ? (num >> (__ffs(den) - 1)) : (num / den);
+}
+
+inline int pow2_shift(int v) {
+    int s = 0;
+    while ((v >> s) > 1) ++s;
+    return s;
+}
+
 // identity page table init on device (avoids host std::vector allocation + synchronous H2D copy)
 __global__ void __launch_bounds__(256, 4) init_page_table_kernel(int32_t* __restrict__ tab, int pages) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < pages) tab[i] = i;
+}
+
+__global__ void __launch_bounds__(256, 4) init_page_table_vec4_kernel(int32_t* __restrict__ tab, int pages4) {
+    const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i4 >= pages4) return;
+    const int b = i4 << 2;
+    reinterpret_cast<int4*>(tab)[i4] = make_int4(b, b + 1, b + 2, b + 3);
 }
 
 // positions of the rows of a [N][per] row-major block: pos0 + row / per
@@ -76,7 +94,31 @@ __global__ void __launch_bounds__(256, 4) fill_pos_kernel(int32_t* pos, int rows
     if (i < rows) pos[i] = pos0 + i / per;
 }
 
+__global__ void __launch_bounds__(256, 4) fill_pos_pow2_kernel(int32_t* __restrict__ pos, int rows, int per_shift, int pos0) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < rows) pos[i] = pos0 + (i >> per_shift);
+}
+
+__global__ void __launch_bounds__(256, 4) fill_pos_pow2_vec4_kernel(int32_t* __restrict__ pos, int rows4, int shift_m2, int pos0) {
+    const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i4 >= rows4) return;
+    const int v = pos0 + (i4 >> shift_m2);
+    reinterpret_cast<int4*>(pos)[i4] = make_int4(v, v, v, v);
+}
+
 inline void launch_fill_pos(int32_t* pos, int rows, int per, int pos0, cudaStream_t st) {
+    if (per > 0 && (per & (per - 1)) == 0) {
+        const int sh = pow2_shift(per);
+        if (per >= 4 && (rows & 3) == 0 && is_aligned16(pos)) {
+            const int rows4 = rows >> 2;
+            const int blk = rows4 <= 32 ? 32 : (rows4 <= 128 ? 128 : 256);
+            fill_pos_pow2_vec4_kernel<<<(rows4 + blk - 1) / blk, blk, 0, st>>>(pos, rows4, sh - 2, pos0);
+            return;
+        }
+        const int blk = rows <= 32 ? 32 : (rows <= 128 ? 128 : 256);
+        fill_pos_pow2_kernel<<<(rows + blk - 1) / blk, blk, 0, st>>>(pos, rows, sh, pos0);
+        return;
+    }
     const int blk = rows <= 32 ? 32 : (rows <= 128 ? 128 : 256);
     fill_pos_kernel<<<(rows + blk - 1) / blk, blk, 0, st>>>(pos, rows, per, pos0);
 }
@@ -111,9 +153,10 @@ inline void launch_split_idx(const float* idx, float* qi, float* raw, int N, int
     if (((qw | kw) & 3) == 0 && is_aligned16(idx) && is_aligned16(qi) && is_aligned16(raw)) {
         const int qw4 = qw >> 2, kw4 = kw >> 2;
         const int row_w4 = qw4 + kw4;
-        const int gx = (row_w4 + 127) >> 7;
+        const int blk = ((qw4 & 31) == 0 && (kw4 & 31) == 0) ? 32 : 128;
+        const int gx = (row_w4 + blk - 1) / blk;
         const int gy = N < 65535 ? N : 65535;
-        split_idx_vec4_kernel<<<dim3((unsigned) gx, (unsigned) gy), 128, 0, st>>>(idx, qi, raw, N, qw4, kw4);
+        split_idx_vec4_kernel<<<dim3((unsigned) gx, (unsigned) gy), (unsigned) blk, 0, st>>>(idx, qi, raw, N, qw4, kw4);
         return;
     }
     split_idx_kernel<<<(unsigned) (((size_t) N * (qw + kw) + 255) / 256), 256, 0, st>>>(idx, qi, raw, N, qw, kw);
@@ -170,6 +213,12 @@ __global__ void __launch_bounds__(128, 4) gamma_kernel(const float* __restrict__
     if (i < n) out[i] = 1.0f + w[i];
 }
 
+__global__ void __launch_bounds__(128, 4) gamma_vec4_kernel(const float* __restrict__ w, float* __restrict__ out, int n4) {
+    const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i4 >= n4) return;
+    const float4 v = reinterpret_cast<const float4*>(w)[i4];
+    reinterpret_cast<float4*>(out)[i4] = make_float4(1.0f + v.x, 1.0f + v.y, 1.0f + v.z, 1.0f + v.w);
+}
 
 // step records {pos, n_kv, n_bid, width} of N queries, written on the device (no host copy: nothing synchronises the stream).
 // HF width: 512 complete groups + the unfinished group's tokens (NOT the GGUF engine's min(n_kv, budget + r - 1) cells).
@@ -180,7 +229,7 @@ __global__ void __launch_bounds__(128, 4) steps_kernel(int32_t* steps, int N, in
     int32_t* r = steps + (size_t) t * K::kStepCount;
     r[K::kStepPos] = pos0 + t;
     r[K::kStepNKv] = n_kv;
-    const int n_bid = n_kv / ixb;
+    const int n_bid = div_pos_fast(n_kv, ixb);
     r[K::kStepNBid] = n_bid;
     r[K::kStepWidth] = min(n_kv, budget + (n_kv - n_bid * ixb));
 }
@@ -252,27 +301,30 @@ void kv_append_fmt(const AttnShape& s, const AttnState& st, AttnScratch& sc, con
     }
 }
 
-// Hoisted env flags (refreshed at init/assign/reset; zero per-layer std::getenv no static-const caching).
-struct AttnEnvCfg {
-    bool initialized = false;
-    bool tail_legacy_copy = false;
-    bool raw_legacy_copy = false;
-};
-AttnEnvCfg g_attn_env;
+// Lock-free atomic env cache (refreshed at init/assign/reset; zero per-layer std::getenv, zero static-const caching).
+constexpr uint32_t kAttnEnvInit = 1u << 0;
+constexpr uint32_t kAttnEnvTailLegacy = 1u << 1;
+constexpr uint32_t kAttnEnvRawLegacy = 1u << 2;
+std::atomic<uint32_t> g_attn_env_bits{0u};
 
 void attn_refresh_env() {
-    g_attn_env.tail_legacy_copy = env_is_one("STRATA_Q4_ATTN_TAIL_LEGACY_COPY");
-    g_attn_env.raw_legacy_copy = env_is_one("STRATA_Q4_ATTN_RAW_LEGACY_COPY");
-    g_attn_env.initialized = true;
+    uint32_t bits = kAttnEnvInit;
+    if (env_is_one("STRATA_Q4_ATTN_TAIL_LEGACY_COPY")) bits |= kAttnEnvTailLegacy;
+    if (env_is_one("STRATA_Q4_ATTN_RAW_LEGACY_COPY")) bits |= kAttnEnvRawLegacy;
+    g_attn_env_bits.store(bits, std::memory_order_relaxed);
 }
 
-inline const AttnEnvCfg& attn_env() {
-    if (!g_attn_env.initialized) attn_refresh_env();
-    return g_attn_env;
+inline uint32_t attn_env_bits() {
+    uint32_t bits = g_attn_env_bits.load(std::memory_order_relaxed);
+    if ((bits & kAttnEnvInit) == 0u) {
+        attn_refresh_env();
+        bits = g_attn_env_bits.load(std::memory_order_relaxed);
+    }
+    return bits;
 }
 
-inline bool attn_tail_legacy_copy_enabled() { return attn_env().tail_legacy_copy; }
-inline bool attn_raw_legacy_copy_enabled() { return attn_env().raw_legacy_copy; }
+inline bool attn_tail_legacy_copy_enabled() { return (attn_env_bits() & kAttnEnvTailLegacy) != 0u; }
+inline bool attn_raw_legacy_copy_enabled() { return (attn_env_bits() & kAttnEnvRawLegacy) != 0u; }
 
 bool assign_indexer_state(const AttnShape& s, size_t pages, uint8_t* p, AttnState& o) {
     o.page_table = (int32_t*) p; p += al16(pages * 4);
@@ -281,7 +333,12 @@ bool assign_indexer_state(const AttnShape& s, size_t pages, uint8_t* p, AttnStat
     o.ix_pooled = (float*) p;    p += al16((pages + 1) * s.ixd * 4);
     o.ix_block_pos = (int32_t*) p;
     const int np = static_cast<int>(pages);
-    init_page_table_kernel<<<(np + 255) / 256, 256>>>(o.page_table, np);
+    if ((np & 3) == 0 && is_aligned16(o.page_table)) {
+        const int np4 = np >> 2;
+        init_page_table_vec4_kernel<<<(np4 + 255) / 256, 256>>>(o.page_table, np4);
+    } else {
+        init_page_table_kernel<<<(np + 255) / 256, 256>>>(o.page_table, np);
+    }
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -448,6 +505,12 @@ bool attn_scratch_assign(const AttnShape& s, int max_n, int max_ctx, void* base,
 
 void attn_gamma_1pw(const float* w, float* out, int n, cudaStream_t st) {
     if (!w || !out || n <= 0) return;
+    if ((n & 3) == 0 && is_aligned16(w) && is_aligned16(out)) {
+        const int n4 = n >> 2;
+        const int blk = n4 <= 32 ? 32 : 128;
+        gamma_vec4_kernel<<<(n4 + blk - 1) / blk, blk, 0, st>>>(w, out, n4);
+        return;
+    }
     gamma_kernel<<<(n + 127) / 128, 128, 0, st>>>(w, out, n);
 }
 
@@ -604,7 +667,7 @@ __global__ void __launch_bounds__(32, 1) decode_pos_kernel(int32_t* pos, int32_t
         const int n_kv = p + 1;
         steps[K::kStepPos] = p;
         steps[K::kStepNKv] = n_kv;
-        const int n_bid = n_kv / ixb;
+        const int n_bid = div_pos_fast(n_kv, ixb);
         steps[K::kStepNBid] = n_bid;
         steps[K::kStepWidth] = min(n_kv, budget + (n_kv - n_bid * ixb));
     }
@@ -660,13 +723,13 @@ namespace {
 __device__ __forceinline__ void fill_win_pos_impl(const AttnShape& s, int32_t* pos_q, int32_t* pos_k, int32_t* pos_i, int32_t* steps, int pos0, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < 16 * 16) {
-        pos_q[i] = pos0 + min(i / s.nh, n - 1);
-        pos_k[i] = pos0 + min(i / s.nkv, n - 1);
-        pos_i[i] = pos0 + min(i / s.ixh, n - 1);
+        pos_q[i] = pos0 + min(div_pos_fast(i, s.nh), n - 1);
+        pos_k[i] = pos0 + min(div_pos_fast(i, s.nkv), n - 1);
+        pos_i[i] = pos0 + min(div_pos_fast(i, s.ixh), n - 1);
     }
     if (i < n) {
         const int n_kv = pos0 + i + 1;
-        const int n_bid = n_kv / s.ixb;
+        const int n_bid = div_pos_fast(n_kv, s.ixb);
         int32_t* r = steps + (size_t) i * K::kStepCount;
         r[K::kStepPos] = pos0 + i;
         r[K::kStepNKv] = n_kv;

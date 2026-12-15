@@ -249,7 +249,7 @@ test('browser: Chrome, then Edge, then Chromium; nothing found says so', () => {
   assert.equal(browserCandidates('win32', win)[0].name, 'Google Chrome');
   assert.deepEqual(findBrowser({ platform: 'win32', env: win, exists: p => /msedge\.exe$/.test(p) }).name, 'Microsoft Edge');
   assert.equal(findBrowser({ platform: 'win32', env: win, exists: () => false }).found, false);
-  assert.equal(findBrowser({ platform: 'darwin', exists: p => p.includes('Google Chrome') }).found, true);
+  assert.equal(findBrowser({ platform: 'darwin', env: {}, exists: p => p.includes('Google Chrome') }).found, true);
 });
 
 // ------------------------------------------------------------------------------------ the app's own tool server (MCP)

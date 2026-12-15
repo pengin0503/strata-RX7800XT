@@ -841,7 +841,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     foreach(ts IN ITEMS 0 1)
       add_test(NAME mmvq_fused_parity_ts${ts} COMMAND mmvq_fused_parity)
       set_tests_properties(mmvq_fused_parity_ts${ts} PROPERTIES SKIP_RETURN_CODE 77
-        ENVIRONMENT "STRATA_FUSE_DENSE_PROJ=1;STRATA_TSUM=${ts};STRATA_Q8_WAVE=0;STRATA_RDNA_Q6K=0;STRATA_NO_MMVQ_ROWS2=0;STRATA_B6_MMVQ_ROWS=0;STRATA_DENSE_I8_TC_MIN_T=9")
+        ENVIRONMENT "STRATA_FUSE_DENSE_PROJ=1;STRATA_RDNA3_Q6K_HEAD_W32=0;STRATA_TSUM=${ts};STRATA_Q8_WAVE=0;STRATA_RDNA_Q6K=0;STRATA_NO_MMVQ_ROWS2=0;STRATA_B6_MMVQ_ROWS=0;STRATA_DENSE_I8_TC_MIN_T=9")
     endforeach()
   endif()
   if(STRATA_ENABLE_CUDA)
@@ -1256,6 +1256,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # the register kernel from the smallest prompt batch (the line gfx1151 moves to 4096 blocks): same ids at every case
   add_test(NAME qsa_topk_parity_reg_always COMMAND qsa_topk_parity --selftest)
   set_tests_properties(qsa_topk_parity_reg_always PROPERTIES ENVIRONMENT "STRATA_TOPK_REG_MIN_BLOCKS=0")
+  if(STRATA_ENABLE_HIP)
+    # Also exercise the optional uncounted Swift-window selector on gfx1101.
+    set_property(TEST qsa_topk_parity_reg_always APPEND PROPERTY ENVIRONMENT "STRATA_QSA_PREFIX=1")
+    add_test(NAME qsa_topk_shelf_wave COMMAND qsa_topk_parity 40960 8 3 40960 0)
+    set_tests_properties(qsa_topk_shelf_wave PROPERTIES ENVIRONMENT "STRATA_QSA_PREFIX=1;STRATA_SHELF_QSA_WAVE=1")
+  endif()
 
   # ---- P2.S4: the PLE n-gram hash, the IQ4_NL table read, and the PLE block ----
   # `ngram.cpp` is host-only but lives in `strata_kernels` because `ple.cu` shares its geometry constants, and
@@ -1277,6 +1283,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(ple_iq4nl_dequant_test src/kernels/ple_iq4nl_dequant_test.cpp)
   target_include_directories(ple_iq4nl_dequant_test PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(ple_iq4nl_dequant_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  if(STRATA_ENABLE_HIP)
+    target_link_libraries(ple_iq4nl_dequant_test PRIVATE strata_prefill)
+  endif()
   add_test(NAME ple_iq4nl_dequant_test COMMAND ple_iq4nl_dequant_test)
   set_tests_properties(ple_iq4nl_dequant_test PROPERTIES SKIP_RETURN_CODE 77)
 

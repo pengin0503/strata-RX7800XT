@@ -1,3 +1,109 @@
+namespace {
+#if defined(_WIN32)
+inline uint64_t pin_complement_wddm_reserve_bytes() noexcept {
+    static std::atomic<uint64_t> cached{std::numeric_limits<uint64_t>::max()};
+    uint64_t val = cached.load(std::memory_order_relaxed);
+    if (val != std::numeric_limits<uint64_t>::max()) return val;
+    const char* r = std::getenv("STRATA_WDDM_SHARED_RESERVE_MIB");
+    uint64_t mib = 2048ull;
+    if (r != nullptr && *r != '\0') {
+        char* end = nullptr;
+        const unsigned long long parsed = std::strtoull(r, &end, 10);
+        if (end != r) mib = (uint64_t) parsed;
+    }
+    val = mib << 20;
+    cached.store(val, std::memory_order_relaxed);
+    return val;
+}
+#endif
+
+inline uint64_t pin_complement_reserve_bytes(uint64_t headroom_bytes) noexcept {
+    static std::atomic<int> state{-1};   // -1: uninit, 0: unset/default, 1: override ready
+    static std::atomic<uint64_t> cached_bytes{0};
+    int st = state.load(std::memory_order_acquire);
+    if (st < 0) {
+        const char* v = std::getenv("STRATA_PIN_RESERVE_GIB");
+        int next_st = 0;
+        if (v != nullptr && v[0] != '\0') {
+            char* end = nullptr;
+            const double gib = std::strtod(v, &end);
+            if (end != v && std::isfinite(gib) && gib > 0.0) {
+                constexpr double kMaxGib = 17179869183.0;
+                const uint64_t b = gib >= kMaxGib ? (std::numeric_limits<uint64_t>::max)()
+                                                  : (uint64_t) (gib * 1073741824.0);
+                cached_bytes.store(b, std::memory_order_relaxed);
+                next_st = 1;
+            }
+        }
+        state.store(next_st, std::memory_order_release);
+        st = next_st;
+    }
+    return st == 1 ? cached_bytes.load(std::memory_order_relaxed)
+                   : std::max<uint64_t>(headroom_bytes, 2ull << 30);
+}
+
+#if defined(__linux__)
+inline int pin_complement_guard_from_env() noexcept {
+    static std::atomic<int> cached{std::numeric_limits<int>::min()};
+    int val = cached.load(std::memory_order_relaxed);
+    if (val != std::numeric_limits<int>::min()) return val;
+    const char* v = std::getenv("STRATA_PIN_GUARD");
+    if (v == nullptr) {
+        val = 1;
+    } else {
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        val = (end == v) ? 0 : (int) parsed;
+    }
+    cached.store(val, std::memory_order_relaxed);
+    return val;
+}
+#endif
+
+inline bool pin_complement_partial_on_from_env() noexcept {
+    static std::atomic<int> cached{-1};
+    int val = cached.load(std::memory_order_relaxed);
+    if (val >= 0) return val != 0;
+    const char* v = std::getenv("STRATA_PARTIAL_PIN");
+    if (v == nullptr) {
+        val = 0;
+    } else {
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        val = (end != v && parsed != 0) ? 1 : 0;
+    }
+    cached.store(val, std::memory_order_relaxed);
+    return val != 0;
+}
+
+inline uint64_t pin_complement_partial_cap_bytes() noexcept {
+    static std::atomic<uint64_t> cached{0};
+    uint64_t val = cached.load(std::memory_order_relaxed);
+    if (val != 0) return val;
+    const char* v = std::getenv("STRATA_PARTIAL_PIN_GIB");
+    double gib = 24.0;
+    if (v != nullptr && v[0] != '\0') {
+        char* end = nullptr;
+        const double parsed = std::strtod(v, &end);
+        if (end != v && std::isfinite(parsed) && parsed > 0.0) gib = parsed;
+    }
+    constexpr double kMaxGib = 17179869183.0;
+    val = gib >= kMaxGib ? (std::numeric_limits<uint64_t>::max)() : (uint64_t) (gib * 1073741824.0);
+    if (val == 0) val = 1;
+    cached.store(val, std::memory_order_relaxed);
+    return val;
+}
+
+inline bool pin_complement_verify_from_env() noexcept {
+    static std::atomic<int> cached{-1};
+    int val = cached.load(std::memory_order_relaxed);
+    if (val >= 0) return val != 0;
+    val = (std::getenv("STRATA_VERIFY_COMPLEMENT") != nullptr) ? 1 : 0;
+    cached.store(val, std::memory_order_relaxed);
+    return val != 0;
+}
+}  // namespace
+
 bool FileExpertSource::pin_cache_complement(
     const ExpertCache& cache, std::string& err, bool pin,
     const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
@@ -20,18 +126,20 @@ bool FileExpertSource::pin_cache_complement(
 
     // The GPU cache's experts, and the bytes each slot's expert takes here (for the lend region below).
     const int64_t n_slots = cache.slots();
+    const bool need_lend_slots = lend_from_slot >= 0 && lend_from_slot < n_slots && additional_gpu_pairs.empty();
+    const bool need_slot_bytes = need_lend_slots && budget_bytes == 0;
     std::vector<std::pair<int32_t, int32_t>> primary_gpu_pairs;
     std::vector<int32_t> pair_slot;
-    std::vector<uint64_t> slot_bytes((size_t) std::max<int64_t>(n_slots, 0), 0);
+    std::vector<uint64_t> slot_bytes(need_slot_bytes ? (size_t) std::max<int64_t>(n_slots, 0) : 0, 0);
     primary_gpu_pairs.reserve((size_t) cache.resident());
-    pair_slot.reserve((size_t) cache.resident());
+    if (need_lend_slots) pair_slot.reserve((size_t) cache.resident());
     for (int64_t layer = 0; layer < n_layers_; ++layer) {
         for (int64_t expert = 0; expert < n_expert_; ++expert) {
             const int32_t slot = cache.slot_of(layer, expert);
             if (slot == kNotResident) continue;
             primary_gpu_pairs.emplace_back((int32_t) layer, (int32_t) expert);
-            pair_slot.push_back(slot);
-            if (slot >= 0 && slot < n_slots) slot_bytes[(size_t) slot] = layer_blob_bytes_[(size_t) layer];
+            if (need_lend_slots) pair_slot.push_back(slot);
+            if (need_slot_bytes && slot >= 0 && slot < n_slots) slot_bytes[(size_t) slot] = layer_blob_bytes_[(size_t) layer];
         }
     }
     std::vector<uint64_t> offsets;
@@ -109,8 +217,7 @@ bool FileExpertSource::pin_cache_complement(
             }
             (void) cudaGetLastError();
             if (left != std::numeric_limits<uint64_t>::max()) {
-                const char* r = std::getenv("STRATA_WDDM_SHARED_RESERVE_MIB");
-                const uint64_t reserve = (r != nullptr && *r != '\0' ? std::strtoull(r, nullptr, 10) : 2048ull) << 20;
+                const uint64_t reserve = pin_complement_wddm_reserve_bytes();
                 const uint64_t cut = detail::clamp_budget_to_shared_segment(budget_bytes, left, reserve);
                 std::fprintf(stderr, "FileExpertSource: WDDM shared segment: %.2f GiB left on the tightest GPU, %.2f GiB kept "
                                      "for the engine's later mapped buffers\n",
@@ -192,7 +299,7 @@ bool FileExpertSource::pin_cache_complement(
                 // Latency-weighted utility (hit_prob * miss_latency_us / expert_bytes) with per-layer residency floor
                 // so high-miss-cost layers do not starve under 15360 MiB partial residency.
                 std::vector<ExpertPlacementCandidate> candidates;
-                candidates.reserve(rank->size());
+                candidates.reserve(std::min<size_t>(rank->size(), (size_t) total_complement_experts));
                 const double inv_n = rank->empty() ? 1.0 : (1.0 / static_cast<double>(rank->size()));
                 for (size_t r_idx = 0; r_idx < rank->size(); ++r_idx) {
                     const auto& pr = (*rank)[r_idx];
@@ -235,6 +342,7 @@ bool FileExpertSource::pin_cache_complement(
         if (lend_from_slot >= 0 && lend_from_slot < n_slots && additional_gpu_pairs.empty()) {
             budget_lendable = n_slots - lend_from_slot;
             std::vector<size_t> order;   // the pairs in the lend region, highest slot first
+            order.reserve((size_t) budget_lendable);
             for (size_t i = 0; i < primary_gpu_pairs.size(); ++i)
                 if (pair_slot[i] >= lend_from_slot && pair_slot[i] < n_slots) order.push_back(i);
             std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return pair_slot[a] > pair_slot[b]; });
@@ -242,10 +350,10 @@ bool FileExpertSource::pin_cache_complement(
             for (size_t i : order) {
                 const auto& pr = primary_gpu_pairs[i];
                 const size_t idx = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
+                if (ranked[idx] != kNoComplement) continue;
                 const uint64_t b = layer_blob_bytes_[(size_t) pr.first];
                 const uint64_t aligned_at = align_up_cacheline_64(at);
                 if (aligned_at < at || aligned_at > budget_bytes || b > budget_bytes - aligned_at) break;   // a contiguous tail of the region: a short prompt lends only the last few
-                if (ranked[idx] != kNoComplement) continue;
                 ranked[idx] = aligned_at;
                 at = aligned_at + b;
                 ++budget_lent;
@@ -413,24 +521,10 @@ bool FileExpertSource::pin_cache_complement(
         // STRATA_PIN_GUARD=0 pages-locks in one go as before, =2 always registers in steps (a test); STRATA_PIN_RESERVE_GIB
         // is the RAM that must stay above every step (default: the resident headroom, at least 2 GiB)
         // STRATA_NUMA_SPLIT placement forces the drop and the paced path whatever the guard (STRATA_PIN_GUARD=0 included)
-        const uint64_t pace_reserve = [&] {
-            const char* v = std::getenv("STRATA_PIN_RESERVE_GIB");
-            if (v != nullptr && v[0] != '\0') {
-                char* end = nullptr;
-                const double gib = std::strtod(v, &end);
-                if (end != v && std::isfinite(gib) && gib > 0.0) {
-                    constexpr double kMaxGib = 17179869183.0;
-                    return gib >= kMaxGib ? (std::numeric_limits<uint64_t>::max)() : (uint64_t) (gib * 1073741824.0);
-                }
-            }
-            return std::max<uint64_t>(headroom_bytes, 2ull << 30);
-        }();
+        const uint64_t pace_reserve = pin_complement_reserve_bytes(headroom_bytes);
 #if defined(__linux__)
         if (pin) {
-            const int guard = [] {
-                const char* v = std::getenv("STRATA_PIN_GUARD");
-                return v == nullptr ? 1 : std::atoi(v);
-            }();
+            const int guard = pin_complement_guard_from_env();
             uint64_t free_now = 0;
             numa.init(offsets, n_expert_, layer_blob_bytes_, role_bytes_);   // STRATA_NUMA_SPLIT: placed by the paced loop
             if (numa.place) {
@@ -573,23 +667,10 @@ bool FileExpertSource::pin_cache_complement(
                 // opt-in (STRATA_PARTIAL_PIN=1): on the RTX 5070 PC the GPU's PCIe share of the misses measured no
                 // faster than the CPU computing them (7.30 / 7.44 tok/s with 24 / 16 GiB registered against 7.05-7.74
                 // unpinned at a 40 GiB budget), and registering adds startup time and driver memory pressure
-                const bool partial_on = [] {
-                    const char* v = std::getenv("STRATA_PARTIAL_PIN");
-                    return v != nullptr && std::atoi(v) != 0;
-                }();
+                const bool partial_on = pin_complement_partial_on_from_env();
                 // at most STRATA_PARTIAL_PIN_GIB (default 24): registering 30 GiB of a 40 GiB arena left the driver
                 // unable to page-lock the prompt path's small buffers afterwards (RTX 5070, WDDM)
-                const uint64_t pin_cap = [] {
-                    const char* v = std::getenv("STRATA_PARTIAL_PIN_GIB");
-                    double gib = 24.0;
-                    if (v != nullptr && v[0] != '\0') {
-                        char* end = nullptr;
-                        const double parsed = std::strtod(v, &end);
-                        if (end != v && std::isfinite(parsed) && parsed > 0.0) gib = parsed;
-                    }
-                    constexpr double kMaxGib = 17179869183.0;
-                    return gib >= kMaxGib ? (std::numeric_limits<uint64_t>::max)() : (uint64_t) (gib * 1073741824.0);
-                }();
+                const uint64_t pin_cap = pin_complement_partial_cap_bytes();
                 auto trim_to_expert_boundary = [&](uint64_t limit) -> uint64_t {
                     if (limit >= bytes) return limit;
                     for (size_t i = 0; i < offsets.size(); ++i) {
@@ -657,12 +738,11 @@ bool FileExpertSource::pin_cache_complement(
                                 const uint64_t hi = std::min<uint64_t>(got + step, lo + part);
                                 for (uint64_t at = lo; at < hi; at += kPage) ((volatile uint8_t*) arena)[at] = 0;
                             };
-                            std::vector<std::thread> tpool;
-                            tpool.reserve(kTouchThreads - 1);
+                            std::thread tpool[kTouchThreads - 1];
                             int spawned = 1;
                             for (int tid = 1; tid < kTouchThreads; ++tid) {
                                 try {
-                                    tpool.emplace_back(touch_part, tid);
+                                    tpool[tid - 1] = std::thread(touch_part, tid);
                                     ++spawned;
                                 } catch (const std::exception&) {
                                     break;
@@ -670,7 +750,7 @@ bool FileExpertSource::pin_cache_complement(
                             }
                             touch_part(0);
                             for (int tid = spawned; tid < kTouchThreads; ++tid) touch_part(tid);
-                            for (auto& t : tpool) t.join();
+                            for (int i = 0; i < spawned - 1; ++i) tpool[i].join();
                         } else {
                             for (uint64_t at = got; at < got + step; at += kPage) ((volatile uint8_t*) arena)[at] = 0;
                         }
@@ -734,8 +814,8 @@ bool FileExpertSource::pin_cache_complement(
         failed.store(true);
     };
     auto worker = [&]() {
-        std::vector<Fill> batch;   // #286, unbuffered: 32 blobs' reads in flight at once, merged where near
-        batch.reserve(32);
+        Fill batch[32];   // #286, unbuffered: 32 blobs' reads in flight at once, merged where near
+        size_t batch_n = 0;
         std::vector<std::pair<int32_t, int32_t>> ahead;
         if (direct_.empty()) ahead.reserve((size_t) n_expert_);
         for (;;) {
@@ -743,14 +823,14 @@ bool FileExpertSource::pin_cache_complement(
             if (layer >= n_layers_ || failed.load(std::memory_order_acquire)) return;
             const uint64_t blob_bytes = layer_blob_bytes_[(size_t) layer];
             uint64_t layer_copied = 0;
-            batch.clear();
+            batch_n = 0;
             auto flush = [&]() {
-                if (batch.empty()) return true;
-                bool ok = read_direct(batch.data(), batch.size());
-                for (size_t i = 0; !ok && i < batch.size(); ++i)
+                if (batch_n == 0) return true;
+                bool ok = read_direct(batch, batch_n);
+                for (size_t i = 0; !ok && i < batch_n; ++i)
                     if (!copy_from_files(batch[i].layer, batch[i].e, batch[i].dst)) return false;
-                layer_copied += blob_bytes * (uint64_t) batch.size();
-                batch.clear();
+                layer_copied += blob_bytes * (uint64_t) batch_n;
+                batch_n = 0;
                 return true;
             };
             if (direct_.empty()) {   // mapped reads: ask for the layer's blobs before copying them
@@ -770,8 +850,8 @@ bool FileExpertSource::pin_cache_complement(
                 }
                 uint8_t* dst = (uint8_t*) host + (size_t) offset;
                 if (!direct_.empty()) {
-                    batch.push_back({0, layer, expert, dst});
-                    if (batch.size() == 32 && !flush()) {
+                    batch[batch_n++] = {0, layer, expert, dst};
+                    if (batch_n == 32 && !flush()) {
                         fail("FileExpertSource: an expert could not be read while building the cache complement");
                         return;
                     }
@@ -830,14 +910,14 @@ bool FileExpertSource::pin_cache_complement(
     };
     {
         const int threads = (int) std::max<int64_t>(1, std::min<int64_t>(6, n_layers_));
-        std::vector<std::thread> pool;
-        pool.reserve((size_t) (threads - 1));
+        std::thread pool[5];
+        int spawned = 0;
         for (int i = 1; i < threads; ++i) {
-            try { pool.emplace_back(worker); }
+            try { pool[spawned] = std::thread(worker); ++spawned; }
             catch (const std::exception&) { break; }
         }
         worker();
-        for (auto& t : pool) t.join();
+        for (int i = 0; i < spawned; ++i) pool[i].join();
     }
     std::fflush(stderr);
     if (failed.load()) {
@@ -852,7 +932,7 @@ bool FileExpertSource::pin_cache_complement(
     if (maps_.empty() && !unmapped_) (void) VirtualUnlock((LPVOID) base_, (SIZE_T) mapped_bytes_);
     for (const Map& m : maps_) if (!m.closed) (void) VirtualUnlock((LPVOID) m.base, (SIZE_T) m.bytes);
 #endif
-    if (std::getenv("STRATA_VERIFY_COMPLEMENT") != nullptr && host != nullptr && bytes > 0) {
+    if (pin_complement_verify_from_env() && host != nullptr && bytes > 0) {
         // tests: the copy's checksum (FNV-1a of each 1 GiB piece on its own thread, then of those), any reader
         constexpr uint64_t kPiece = 1ull << 30;
         const size_t pieces = (size_t) ((bytes + kPiece - 1) / kPiece);
@@ -862,10 +942,14 @@ bool FileExpertSource::pin_cache_complement(
             for (size_t i; (i = next_piece.fetch_add(1)) < pieces;)
                 ph[i] = fnv1a64(host + (size_t) (i * kPiece), std::min<uint64_t>(kPiece, bytes - i * kPiece));
         };
-        std::vector<std::thread> hth;
-        for (int t = 1; t < 8; ++t) hth.emplace_back(hash_work);
+        std::thread hth[7];
+        int hspawned = 0;
+        for (int t = 1; t < 8; ++t) {
+            try { hth[hspawned] = std::thread(hash_work); ++hspawned; }
+            catch (const std::exception&) { break; }
+        }
         hash_work();
-        for (auto& t : hth) t.join();
+        for (int t = 0; t < hspawned; ++t) hth[t].join();
         uint64_t h = fnv1a64((const uint8_t*) offsets.data(), (uint64_t) (offsets.size() * sizeof(uint64_t)));
         h = fnv1a64((const uint8_t*) ph.data(), (uint64_t) (ph.size() * sizeof(uint64_t)), h);
         std::fprintf(stderr, "FileExpertSource: cache complement checksum %016llx (%.2f GiB, its offsets included)\n",

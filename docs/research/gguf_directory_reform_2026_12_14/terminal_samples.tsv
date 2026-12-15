@@ -1,0 +1,12 @@
+old
+gguf_arch	1048576	1048576	37.52
+gguf_facts	1048576	1048576	39.35
+new
+gguf_arch	60	4096	9.32
+gguf_facts	214	4096	16.64
+new
+gguf_arch	60	4096	8.90
+gguf_facts	214	4096	15.63
+old
+gguf_arch	1048576	1048576	42.81
+gguf_facts	1048576	1048576	44.52

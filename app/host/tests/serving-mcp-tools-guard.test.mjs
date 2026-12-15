@@ -110,7 +110,12 @@ test('the host passes the listener a request came in on', () => {
   assert.match(src, /return await openai\(req, res, apiPath\(path\), method, 'app'\);/);
   assert.match(src, /const localShare = createLocalShare\(\{ handle: \(req, res, path, method\) => openai\(req, res, path, method, 'share'\),/);
   assert.match(src, /const tunnelOrigin = createLocalShare\(\{ handle: \(req, res, path, method\) => openai\(req, res, path, method, 'tunnel'\),/);
-  assert.match(src, /nativeGateway\(\{req,res,path,body:await readBody\(req,12\*1024\*1024\),control:native,serving,mcpAllowed:model=>serving\.mcpToolsAllowed\(req,via,model\)\}\)/);
-  assert.equal((src.match(/[^.\w]openai\(req, res/g) ?? []).length, 4, 'the definition and three callers: no caller without a listener');
-  assert.equal((src.match(/openai\(req, res, [^\n]*?, '(?:app|share|tunnel)'\)/g) ?? []).length, 3);
+  assert.match(src, /const \{ handleAgentApi, openai \} = createAgentAndOpenAiRoutes\(/);
+  const routes = readFileSync(new URL('../server/index-routes-agent.mjs', import.meta.url), 'utf8');
+  assert.match(routes, /async function openai\(req, res, path, method, via\) \{[\s\S]*?return await routeInference\(req, res, path, method, via\);/);
+  assert.match(routes, /async function routeInference\(req, res, path, method, via\)/);
+  assert.match(routes, /return nativeGateway\(\{\s*req, res, path, body: await readJsonObject\(req, 12 \* 1024 \* 1024\), control: native, serving,\s*mcpAllowed: model => serving\.mcpToolsAllowed\(req, via, model\),\s*\}\)/);
+  const host = src + '\n' + routes;
+  assert.equal((host.match(/[^.\w]openai\(req, res/g) ?? []).length, 4, 'the definition and three callers: no caller without a listener');
+  assert.equal((host.match(/openai\(req, res, [^\n]*?, '(?:app|share|tunnel)'\)/g) ?? []).length, 3);
 });

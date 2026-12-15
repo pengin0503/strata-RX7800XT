@@ -3,6 +3,7 @@
 // (the warp kernel and the fast one: tensor cores, or the FP32 tiled kernel on CUDA below sm_80) and top-k, for a batch of consecutive queries at a given context, and
 // the two scorers compared: score difference and how many selections differ (GPU, synthetic, no model).
 // Usage: qsa_select_bench [context=131072] [queries=256] [reps=10] [capacity_cells]
+// QSA_BENCH_DECODE=check: verify 1..8 decode queries (both key layouts) without timing.
 // capacity_cells (the engine's --max-context): the score buffers and the top-k dispatch follow the CAPACITY
 // (max_blocks = capacity / 4 + 2), the work follows the context. Default: capacity = context (max_blocks = ctx / 4 + 1).
 #include "strata/kernels/qsa.hpp"
@@ -38,6 +39,12 @@ int main(int argc, char** argv) {
     const int reps = argc > 3 ? std::atoi(argv[3]) : 10;
     const k::QsaShapes s = k::qsa_real_shapes();
     const int64_t capacity = argc > 4 ? std::atoll(argv[4]) : 0;
+    const char* decode = std::getenv("QSA_BENCH_DECODE");
+    const bool check_decode = decode && std::strcmp(decode, "check") == 0;
+    if (check_decode && (nq < 1 || nq > 8 || ctx < nq || ctx > INT32_MAX || (capacity && capacity < ctx))) {
+        std::fprintf(stderr, "check requires 1..8 queries <= context <= capacity\n");
+        return 2;
+    }
     const int64_t max_blocks = capacity > 0 ? capacity / 4 + 2 : ctx / 4 + 1, cap = k::qsa_selection_width(k::kTopkMaxCells, s);
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -71,7 +78,57 @@ int main(int argc, char** argv) {
     ck(cudaMalloc(&ids_old, (size_t) (nq * cap) * 4), "malloc");
     ck(cudaMalloc(&ids_new, (size_t) (nq * cap) * 4), "malloc");
     const int64_t active = steps[(size_t) ((nq - 1) * k::kStepCount + k::kStepNBid)] + 1;
-    if (std::getenv("QSA_BENCH_DECODE")) {   // a decode window's call: no block count (block_scores_multi_kernel)
+    if (check_decode) {
+        // Compare both ways the multi kernel sees keys to the independent active-count warp scorer.
+        // Different rows use different slices (including a distinct dead key), not aliases of row 0.
+        pooled.insert(pooled.end(), q.begin(), q.end());
+        const float* shifted = up(pooled);
+        k::QsaScoreRows rows{};
+        rows.n = (int) nq;
+        for (int64_t i = 0; i < nq; ++i) {
+            rows.pooled[i] = shifted + (i + 1) * 128;
+            rows.dead[i] = shifted + (max_blocks + nq + i) * 128;
+        }
+        std::vector<uint32_t> a(nq * max_blocks), b(a.size());
+        std::vector<int32_t> ia(nq * cap), ib(ia.size());
+        for (bool own : {false, true}) {
+            for (auto sc : {sc_old, sc_new}) ck(cudaMemset(sc, 0xff, a.size() * 4), "score sentinel");
+            for (auto ids : {ids_old, ids_new}) ck(cudaMemset(ids, 0xff, ia.size() * 4), "id sentinel");
+            if (own) k::qsa_block_scores_rows(rows, d_q, d_steps, nq, max_blocks, s, sc_new, nullptr);
+            else k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, nq, max_blocks, s, sc_new, nullptr);
+            for (int64_t i = 0; i < nq; ++i)
+                k::qsa_block_scores(own ? rows.pooled[i] : d_pooled, own ? rows.dead[i] : d_dead, d_q + i * 512,
+                                    d_steps + i * k::kStepCount, 1, max_blocks, s, sc_old + i * max_blocks, nullptr, active);
+            k::qsa_block_topk_ref(sc_old, d_steps, nq, max_blocks, cap, s, ids_old, nullptr);
+            k::qsa_block_topk(sc_new, d_steps, nq, max_blocks, cap, s, ids_new, nullptr);
+            ck(cudaMemcpy(a.data(), sc_old, a.size() * 4, cudaMemcpyDeviceToHost), "warp scores");
+            ck(cudaMemcpy(b.data(), sc_new, b.size() * 4, cudaMemcpyDeviceToHost), "decode scores");
+            ck(cudaMemcpy(ia.data(), ids_old, ia.size() * 4, cudaMemcpyDeviceToHost), "reference ids");
+            ck(cudaMemcpy(ib.data(), ids_new, ib.size() * 4, cudaMemcpyDeviceToHost), "decode ids");
+            for (int64_t i = 0; i < nq; ++i) {
+                const auto* st = steps.data() + i * k::kStepCount;
+                for (int64_t j = 0; j < max_blocks; ++j) {
+                    const auto at = i * max_blocks + j;
+                    if (a[at] != b[at] || (a[at] == UINT32_MAX) != (j > st[k::kStepNBid])) {
+                        std::fprintf(stderr, "FAIL own=%d row=%d block=%d: %08x vs %08x\n", own, (int)i, (int)j, a[at], b[at]);
+                        return 1;
+                    }
+                }
+                for (int64_t j = 0; j < cap; ++j) {
+                    const auto at = i * cap + j;
+                    const int id = ib[at];
+                    if (ia[at] != id || (j >= st[k::kStepWidth] ? id != -1 :
+                                         id < 0 || id >= st[k::kStepNKv] || (j && id <= ib[at - 1]))) {
+                        std::fprintf(stderr, "FAIL own=%d row=%d id[%d]: %d vs %d\n", own, (int)i, (int)j, ia[at], id);
+                        return 1;
+                    }
+                }
+            }
+        }
+        std::puts("PASS: decode scores, chronological ids and padding match for shared and per-row keys");
+        return 0;
+    }
+    if (decode) {   // a decode window's call: no block count (block_scores_multi_kernel)
         auto run_dec = [&] { k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, nq, max_blocks, s, sc_old, nullptr, -1); };
         run_dec();
         ck(cudaDeviceSynchronize(), "sync");

@@ -16,7 +16,7 @@ if str(_TOOLS_DIR) not in sys.path:
 
 import day0_universal_eval_harness as harness
 import verify_kld_gate as kld_mod
-import win11_hwinfo_telemetry as telem_mod
+import power_trace_summary as telem_mod
 
 
 class _FakeMemoryProbe(harness.Win11SystemMemoryProbe):
@@ -103,6 +103,29 @@ class TestPowerTelemetryAnd31JpyCost(unittest.TestCase):
         self.assertAlmostEqual(eff["gpu_yen_per_1m_out_tok"], (2.12 / 3.6) * 31.0, places=1)
         self.assertAlmostEqual(eff["sys_ac_tok_per_j"], 1000.0 / ((292.0 / 0.90) * 10.0), places=3)
         self.assertGreater(eff["sys_ac_yen_per_1m_out_tok"], eff["gpu_yen_per_1m_out_tok"])
+
+    def test_retired_live_sampler_does_not_run_benchmark(self) -> None:
+        def unexpected_benchmark(*_args, **_kwargs):
+            self.fail("benchmark must not run when live telemetry is unavailable")
+
+        rc = harness.main(
+            ["--preset", "qwen4-35b-a3b-iq3xxs", "--live-hwinfo-sm2", "--bench-cmd", "unused"],
+            bench_runner=unexpected_benchmark,
+        )
+        self.assertEqual(rc, 2)
+
+    def test_archived_hwinfo_csv_still_integrates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "historic.csv"
+            path.write_text(
+                "Date,Time,GPU Total Board Power [W],CPU Package Power [W]\n"
+                "07.12.2026,12:00:00,100,30\n"
+                "07.12.2026,12:00:02,200,30\n",
+                encoding="ascii",
+            )
+            rows = telem_mod.load_hwinfo_csv(path)
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(telem_mod.integrate_trapezoid_j(rows, lambda row: row.gpu_effective_w), 300)
 
     def test_adlx_json_and_csv_loaders(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

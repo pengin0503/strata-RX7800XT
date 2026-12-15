@@ -340,6 +340,9 @@ uint64_t session_config_fingerprint(const SessionConfig& c) {
     b.i64("kv_resident", c.kv_resident);
     b.i64("mtp_window", c.mtp_window);
     b.i64("kv_rot", c.kv_rot ? 1 : 0);
+    // Keep non-hybrid fingerprints byte-identical. Legacy K8V4 omitted the
+    // V codebook; reject it before allocating or restoring any payload.
+    if (c.kv == "k8v4") b.i64("kv.hybrid_format", hybrid_snapshot_format(c.kv_rot, c.kv_v_tq4));
     b.i64("rope.type", c.rope.type);
     b.f64("rope.freq_base", c.rope.freq_base);
     b.f64("rope.factor", c.rope.factor);

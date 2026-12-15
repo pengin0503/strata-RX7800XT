@@ -19,6 +19,9 @@
 #include "verify_logprob_rows.hpp"
 #include "strata/core/verify_roctx.hpp"
 #include "strata/core/verify_mapped.hpp"
+#include "strata/core/verify_commit_words.hpp"
+#include "strata/core/ple_window_copy.hpp"
+#include "strata/core/split_handoff_copy.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "strata/core/alesha_v3_loop.hpp"
 #include "strata/kernels/alesha_v3_kernels.hpp"
@@ -128,7 +131,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     using namespace strata::kernels;
     const OnDevice on_device(device_);
     last_batch_ = false;
-    split_logits_materialized_ = false;
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
     if (tokens == nullptr || out == nullptr || g_ == nullptr || ss_ == nullptr) { err = "verify: null input or uninitialized state"; return false; }
     // a layer split's hand-off buffers hold kVerifyMaxT rows
@@ -146,8 +148,31 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (!pre) refresh_ar();
     // STRATA_SELECT_LONG: the select kernels this window's context pays off with (the same on every stage)
     sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;
+    const bool alesha_active =
+        ss.alesha_loop != nullptr && ss.alesha_loop->is_active() &&
+        ss.alesha_gpu != nullptr && ss.alesha_gpu->base != nullptr &&
+        lb_ == 0 && le_ == g.n_layers &&
+        g.n_layers == strata::loop::alesha_v3::kNumLayers &&
+        g.hc == strata::loop::alesha_v3::kNumStreams &&
+        g.n_embd == strata::loop::alesha_v3::kHiddenDim;
+    const int alesha_passes = alesha_active ? ss.alesha_loop->passes() : 1;
+    const int64_t alesha_prelude = strata::loop::alesha_v3::kCoreStartLayer;
+    const int64_t alesha_core_len = strata::loop::alesha_v3::kCoreNumLayers;
+    const int64_t alesha_coda = strata::loop::alesha_v3::kNumLayers - strata::loop::alesha_v3::kCoreEndLayer;
+    const int64_t layer_steps = alesha_active ? alesha_prelude + (int64_t) alesha_passes * alesha_core_len + alesha_coda
+                                              : le_ - lb_;
+    if (h_bal_ != nullptr && !verify_balance_fits(layer_steps, bal_ok_.size())) {
+        err = "verify: STRATA_PCIE_BALANCE cannot fit repeated Alesha layer steps; disable PCIe balance";
+        return false;
+    }
     if (!capture(T, err) || !capture_commit(err)) return false;
-    const bool chain = chain_overlap();
+    begin_head_replay(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
+    const char* async_launch_env = std::getenv("STRATA_VERIFY_ASYNC_LAUNCH");
+    const bool threaded_launch = async_launch_env != nullptr && async_launch_env[0] == '1';
+    // The instrumented launch itself can wait for service. A split's helper
+    // must not be joined before serving it, so in that mode use serial stages
+    // with each stage's own HostGraphLaunch. Ordinary splits still overlap.
+    const bool chain = !threaded_launch && chain_overlap();
     if (chain) {   // capture the next stage's window here, on this thread, so the helper only stages and launches
         const OnDevice on_next(next_->device_);
         next_->refresh_ar();                     // #871: the variant its prelaunch and its run() will both use
@@ -162,13 +187,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (do_ple && T > kVerifyLongT) { err = "verify: PLE window exceeds kVerifyLongT"; return false; }
     uint32_t ple_rows[kVerifyLongT * PLE_N_HEADS];
     if (do_ple) {
+        const bool batch_prefetch = env_on("STRATA_PLE_BATCH_PREFETCH");
         int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
         for (int t = 0; t < T; ++t) {
             ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
             prev[0] = prev[1];
             prev[1] = tokens[t];
-            ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
+            if (!batch_prefetch) ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
         }
+        if (batch_prefetch) ss.ple.table->prefetch_batch(ple_rows, (size_t) T);
         if (strata::core::is_mtp_expert_prefetch_enabled()) {
             static std::atomic<bool> logged_mtp_pf{false};
             if (!logged_mtp_pf.exchange(true, std::memory_order_relaxed)) {
@@ -184,11 +211,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const int ple_flag_mode = (!pre && ar_on() && !test_stall) ? early_ple_flag_mode() : 0;
     if (ple_flag_mode == 1 || (ple_flag_mode == 2 && !graph_launched)) {
         if (do_ple) {
-            const Clock::time_point tp = Clock::now();
+            // Already charged to ms_host by the full staging interval below.
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
-            ms_host += ms_since(tp);
         }
         verify_write_doorbell((volatile uint32_t*) h_flag_, 1);
         flag_raised = true;
@@ -210,8 +236,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
         // A blocking instrumented launch cannot also serve the graph's CPU doorbells.
-        const char* async_launch_env = std::getenv("STRATA_VERIFY_ASYNC_LAUNCH");
-        const bool threaded_launch = (async_launch_env != nullptr && async_launch_env[0] == '1');
         strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
         // STRATA_LAUNCH_PROBE=1 (diagnostic, the first 12 windows): how long the launch call takes, whether the GPU has rung a layer
         // before the call returns, and what a call that has not returned looks like after 50 ms ... 10 s (STRIX-TDR).
@@ -245,8 +269,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 }
             });
         }
+        HostGraphLaunchWorker* reuse_worker = threaded_launch && env_on("STRATA_VERIFY_REUSE_LAUNCH_THREAD")
+            ? &launch_worker_ : nullptr;
         launch_o.emplace(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_, device_, threaded_launch,
-                         [this] { (void) release_gpu_waits(5000); });
+                         [this] { if (!released_.load()) (void) release_gpu_waits(5000); }, reuse_worker);
         const cudaError_t le = launch_o->status();
         if (probe_this) {
             probe_done.store(true, std::memory_order_release);
@@ -256,7 +282,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                          h_seq_ ? *(volatile uint32_t*) h_seq_ : 0u, h_flag_ ? *(volatile uint32_t*) h_flag_ : 0u);
         }
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
-        graph_launched = true;
         if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
         (void) launch_o->query();
         VDBG("launched\n");
@@ -270,37 +295,31 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         std::thread th;
         bool ok = true;
         bool handed = false;
+        VerifyPrelaunchGate gate;
         std::string err;
         bool join(std::string& e) {
             if (th.joinable()) th.join();
             if (!ok) e = err;
             return ok;
         }
+        void cancel() {
+            if (next && !handed && gate.cancel() && !next->released_.load())
+                (void) next->release_gpu_waits(5000);
+        }
         ~NextLaunch() {
+            cancel();
             if (th.joinable()) th.join();
-            if (next != nullptr && !handed) (void) next->release_gpu_waits(5000);
         }
     } nl;
     if (chain) {
         nl.next = next_;
-        nl.th = std::thread([&nl, T, tokens, pos0] { nl.ok = nl.next->prelaunch(T, tokens, pos0, nl.err); });
+        nl.th = std::thread([&nl, T, tokens, pos0] { nl.ok = nl.next->prelaunch(T, tokens, pos0, nl.gate, nl.err); });
     }
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
     const int G = groups_[T] > 0 ? groups_[T] : 1;
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
-    const bool alesha_active =
-        ss.alesha_loop != nullptr && ss.alesha_loop->is_active() &&
-        ss.alesha_gpu != nullptr && ss.alesha_gpu->base != nullptr &&
-        lb_ == 0 && le_ == g.n_layers &&
-        g.n_layers == strata::loop::alesha_v3::kNumLayers &&
-        g.hc == strata::loop::alesha_v3::kNumStreams &&
-        g.n_embd == strata::loop::alesha_v3::kHiddenDim;
-    const int alesha_passes = alesha_active ? ss.alesha_loop->passes() : 1;
-    const int64_t alesha_prelude = strata::loop::alesha_v3::kCoreStartLayer;
-    const int64_t alesha_core_len = strata::loop::alesha_v3::kCoreNumLayers;
-    const int64_t alesha_coda = strata::loop::alesha_v3::kNumLayers - strata::loop::alesha_v3::kCoreEndLayer;
-    const int64_t steps = alesha_active ? (alesha_prelude + (int64_t) alesha_passes * alesha_core_len + alesha_coda) * G : (le_ - lb_) * G;
+    const int64_t steps = layer_steps * G;
     if (ar_on() && !test_stall) {
         if (flag_raised) {
             // up before the launch (early_ple_flag_mode)
@@ -428,7 +447,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // By collecting PLE here at k == 0 (after publishing flagA/flagB for Layer 0 so the GPU can run
         // Layer 0's VRAM experts, and before raising *flag = 1), the NVMe PLE reads overlap with both
         // MtpDrafter::draft and Layer 0's attention + router + expert execution!
+        double pool_ms = 0;
         if (k == 0 && do_ple) {
+            // The storage wait is host staging, not expert throughput. Keep
+            // it out of both ms_pool and the PCIe balancer's CPU fit.
+            pool_ms = ms_since(b);
             const Clock::time_point tp = Clock::now();
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
             std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -436,22 +459,43 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             ms_host += ms_since(tp);
         }
         if (!(test_stall && k + 1 == steps)) verify_write_doorbell(flag, want);
+        if (k != 0 || !do_ple) pool_ms = ms_since(b);
         if (h_bal_ != nullptr) {
             const size_t bi = (size_t) ((k / G) * 2 + grp);
-            if (bi < bal_p_.size()) bal_p_[bi] = ms_since(b);
+            if (bi < bal_p_.size()) bal_p_[bi] = pool_ms;
         }
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
-        ms_pool += ms_since(b);
+        ms_pool += pool_ms;
     }
     }
     // (#646 staged the next stage's inputs here; 0.1.39b keeps the layer split's order: each stage stages its own)
+    // Host service is complete on both paths. A successful overlapped
+    // split must also disarm the launch guard before leaving this scope.
+    const cudaError_t launch_result = launch_o ? launch_o->finish() : cudaSuccess;
+    if (launch_result != cudaSuccess) {
+        err = std::string("verify: launch: ") + cudaGetErrorString(launch_result);
+        return false;
+    }
+    if (!pre) {
+        if (do_ple && ple_flag_mode != 0 && graph_launched) {
+            static const bool trace_early = [] {
+                const char* v = std::getenv("STRATA_AB_TRACE_EARLY_PLE");
+                return v && std::strcmp(v, "1") == 0;
+            }();
+            static std::atomic<bool> traced{false};
+            if (trace_early && !traced.exchange(true, std::memory_order_relaxed))
+                std::fprintf(stderr, "strata verify: Swift early PLE graph mode=%d\n", ple_flag_mode);
+        }
+        graph_launched = true;
+    }
     if (chain) {
         // The overlapped split: no host sync between the stages.  The next stage's GPU starts on this stage's flag;
         // this thread goes straight to serving the next stage's layers, and syncs this stage once the chain is done.
         if (!nl.join(err)) return false;
-        nl.handed = true;
         ++windows;
         const bool ok = next_->run(T, tokens, pos0, pool, next_user_, out, err);
+        nl.handed = ok;
+        if (!ok) nl.cancel();   // release downstream before any dependent sync
         const OnDevice back(device_);
         const cudaError_t se = cudaStreamSynchronize(cs_);
         if (copy_used_) {
@@ -477,11 +521,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // spin kernel outlives the process - the case that left Windows GPUs "lost" until a power cycle.  The wait
     // itself stays a blocking sync: a cudaStreamQuery poll here cost IQ3_S ~3% decode (a core calling the driver
     // beside the expert workers).
-    const cudaError_t launch_result = launch_o ? launch_o->finish() : cudaSuccess;
-    if (launch_result != cudaSuccess) {
-        err = std::string("verify: launch: ") + cudaGetErrorString(launch_result);
-        return false;
-    }
     trace_ev("SYNC", -1, -1, 0);
     const cudaError_t se = cudaStreamSynchronize(cs_);
     trace_ev("SYNCED", -1, -1, (int64_t) se);
@@ -515,14 +554,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     bool lora_applied = false;
     if (lm_head_lora_runtime().ready) {
         ensure_full_logits(T, false);
-        ensure_head_logits(T);
         if (!lm_head_lora_apply_device(lm_head_lora_runtime(), head_mixed_, head_logits_, T,
                                        g.n_embd, n_vocab_, cs_, lora_applied, err))
             return false;
     }
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr || lora_applied)) {
         ensure_full_logits(T, false);
-        ensure_head_logits(T);
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
         // STRATA_SPEC_PROB: the drafter's q lists for this window, judged by rejection sampling (spec_prob.hpp)
@@ -581,7 +618,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             err = "mtp distill: expected a serial, single-device verifier";
             return false;
         }
-        ensure_head_logits(T);
         if (!copy_logits(0, c.target.data())) { err = "mtp distill: teacher copy failed"; return false; }
         if (!c.commit(pos0, tokens[0], err)) return false;
     }

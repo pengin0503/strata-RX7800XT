@@ -29,29 +29,49 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     swift_hipblaslt_test
     kv_mall_dispatch_test
     kv_hot_window_test
+    kv_pool_grow_test
+    qsa_prefix_test
     kv_cold_q4_test
     expert_activation_test
     swift_mid_topk_test
+    ple_q8_transfer_test
     swift_resident_test
     swift_mall_cold_test
     layer_lookup_test
     fused_gr_device_test
     mix_prefill_workspace_test
     weight_staging_test
+    native_dense_staging_test
     universal_h2d_test
+    pinned_ring_test
+    conversation_token_match_test
+    ple_stream_gather_test
+    ple_job_order_test
+    ple_retired_pages_test
+    ple_keepalive_test
+    hipblaslt_workspace_test
     mmvq_fused_plan_test
     sampler_penalty_count_test
     sampler_scratch_cache_test
     prompt_wire_test
     generate_numeric_test
+    generate_adapt_test
+    generate_slot_test
+    verify_replay_host_test
+    flag_order_host_test
     batch_graph_key_test
     native_core_review_test
     memory_plan_test
     slot_sample_runs_test
     verify_mapped_test
+    verify_commit_words_test
+    ple_window_copy_test
+    split_handoff_copy_test
+    device_hits_plan_test
     batch_layout_fast_test
     guarded_head_test
     greedy_split_test
+    split_pool_index_test
     mtp_q4_packed_test
     gdn_rolling_test
   )
@@ -61,15 +81,38 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     if(NOT EXISTS "${_strata_hf_src}")
       set(_strata_hf_src "${_strata_hf_repo_root}/engine/tests/${_strata_hf_test}.cpp")
     endif()
+    if(NOT EXISTS "${_strata_hf_src}" AND _strata_hf_test STREQUAL "verify_replay_host_test")
+      set(_strata_hf_src "${_strata_hf_repo_root}/engine/tests/core/verify_replay_host_test.cpp")
+    endif()
+    if(NOT EXISTS "${_strata_hf_src}" AND _strata_hf_test STREQUAL "device_hits_plan_test")
+      set(_strata_hf_src "${_strata_hf_repo_root}/engine/src/core/device_hits_plan_test.cpp")
+    endif()
     if(EXISTS "${_strata_hf_src}" AND NOT TARGET ${_strata_hf_test})
       add_executable(${_strata_hf_test} "${_strata_hf_src}")
       _strata_hardware_free_enable_assertions(${_strata_hf_test})
-      if(_strata_hf_test STREQUAL "weight_staging_test")
-        target_include_directories(weight_staging_test BEFORE PRIVATE
+      if(_strata_hf_test STREQUAL "weight_staging_test" OR _strata_hf_test STREQUAL "native_dense_staging_test")
+        target_include_directories(${_strata_hf_test} BEFORE PRIVATE
           "${_strata_hf_repo_root}/engine/tests/weight_staging_mock")
-        target_sources(weight_staging_test PRIVATE "${_strata_hf_repo_root}/engine/src/core/weights.cpp")
+        target_sources(${_strata_hf_test} PRIVATE "${_strata_hf_repo_root}/engine/src/core/weights.cpp")
+        if(_strata_hf_test STREQUAL "native_dense_staging_test")
+          target_sources(native_dense_staging_test PRIVATE "${_strata_hf_repo_root}/engine/src/core/native_dense.cpp")
+          target_compile_features(native_dense_staging_test PRIVATE cxx_std_20)
+        endif()
+      elseif(_strata_hf_test STREQUAL "pinned_ring_test")
+        target_include_directories(pinned_ring_test BEFORE PRIVATE
+          "${_strata_hf_repo_root}/engine/tests/pinned_ring_mock")
+      elseif(_strata_hf_test STREQUAL "verify_replay_host_test")
+        target_include_directories(verify_replay_host_test BEFORE PRIVATE
+          "${_strata_hf_repo_root}/engine/tests/core/verify_host_mock")
+      elseif(_strata_hf_test STREQUAL "flag_order_host_test")
+        target_include_directories(flag_order_host_test BEFORE PRIVATE
+          "${_strata_hf_repo_root}/engine/tests/flag_order_mock")
       elseif(_strata_hf_test STREQUAL "layer_lookup_test")
         target_sources(layer_lookup_test PRIVATE "${_strata_hf_repo_root}/engine/src/core/layout.cpp")
+      elseif(_strata_hf_test STREQUAL "split_pool_index_test")
+        target_include_directories(split_pool_index_test BEFORE PRIVATE
+          "${_strata_hf_repo_root}/engine/tests/weight_staging_mock")
+        target_sources(split_pool_index_test PRIVATE "${_strata_hf_repo_root}/engine/src/core/weights.cpp")
       endif()
       target_include_directories(${_strata_hf_test} PRIVATE
         "${_strata_hf_repo_root}"
@@ -102,6 +145,20 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     endif()
   endforeach()
 
+  # The normal engine build already registers the same executable with
+  # strata_spec; the standalone HOST tier returns before entering that build.
+  if(STRATA_CHECKS_ONLY STREQUAL "HOST" AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(suffix_drafter_test
+      "${_strata_hf_repo_root}/engine/src/spec/suffix_drafter_test.cpp"
+      "${_strata_hf_repo_root}/engine/src/spec/suffix_drafter.cpp"
+      "${_strata_hf_repo_root}/engine/src/spec/draft_source.cpp")
+    target_include_directories(suffix_drafter_test PRIVATE "${_strata_hf_repo_root}/engine/include")
+    target_compile_features(suffix_drafter_test PRIVATE cxx_std_17)
+    _strata_hardware_free_enable_assertions(suffix_drafter_test)
+    add_test(NAME suffix_drafter_test COMMAND suffix_drafter_test)
+    set_tests_properties(suffix_drafter_test PROPERTIES LABELS hardware_free TIMEOUT 30)
+  endif()
+
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EXISTS "${_strata_hf_repo_root}/engine/tests/ple_lifecycle_test.cpp")
     add_executable(ple_lifecycle_test
       "${_strata_hf_repo_root}/engine/tests/ple_lifecycle_test.cpp"
@@ -115,6 +172,27 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
       add_test(NAME ple_lifecycle_${_case} COMMAND ple_lifecycle_test ${_case})
       set_tests_properties(ple_lifecycle_${_case} PROPERTIES LABELS hardware_free TIMEOUT 15)
     endforeach()
+  endif()
+
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EXISTS "${_strata_hf_repo_root}/engine/tests/ple_submit_batch_test.cpp")
+    add_executable(ple_submit_batch_test
+      "${_strata_hf_repo_root}/engine/tests/ple_submit_batch_test.cpp"
+      "${_strata_hf_repo_root}/engine/src/ngram/ple_reader.cpp")
+    target_compile_features(ple_submit_batch_test PRIVATE cxx_std_17)
+    _strata_hardware_free_enable_assertions(ple_submit_batch_test)
+    target_include_directories(ple_submit_batch_test PRIVATE "${_strata_hf_repo_root}/engine/include")
+    target_link_libraries(ple_submit_batch_test PRIVATE Threads::Threads)
+    add_test(NAME ple_submit_batch_test COMMAND ple_submit_batch_test)
+    set_tests_properties(ple_submit_batch_test PROPERTIES LABELS hardware_free TIMEOUT 15)
+  endif()
+
+  if(STRATA_GEOMETRY STREQUAL "q4_lite" AND NOT STRATA_GEOMETRY_FILE)
+    add_executable(swift_host_geometry_test "${_strata_hf_repo_root}/engine/tests/swift_host_geometry_test.cpp")
+    target_compile_features(swift_host_geometry_test PRIVATE cxx_std_17)
+    target_include_directories(swift_host_geometry_test PRIVATE "${_strata_hf_repo_root}/engine/include")
+    target_compile_definitions(swift_host_geometry_test PRIVATE STRATA_EXPECT_KV_FP8=$<BOOL:${STRATA_ENABLE_KV_FP8}>)
+    add_test(NAME swift_host_geometry_test COMMAND swift_host_geometry_test)
+    set_tests_properties(swift_host_geometry_test PROPERTIES LABELS hardware_free)
   endif()
 
   if(NOT TARGET swift_nibble_mirror_test AND EXISTS "${_strata_hf_repo_root}/engine/tests/core/swift_nibble_mirror_test.cpp")

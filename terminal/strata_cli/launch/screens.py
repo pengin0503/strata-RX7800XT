@@ -714,6 +714,9 @@ class ModelScreen(Base):
             self.say(f"These files cannot be used: {e}. Pick the folder with every shard of one model, or a .gguf file of it.", True)
             return
         sel = plan.get("candidate_selection") or {}
+        if sel.get("handoff"):
+            self.say(sel["handoff"], True)
+            return
         if sel.get("family") and sel.get("model") and not plan.get("issues"):
             s = self.ctx.settings
             s.model_path, s.family, s.model = models.import_target(path, plan), sel["family"], sel["model"]

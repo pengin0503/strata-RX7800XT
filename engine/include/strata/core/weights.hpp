@@ -111,6 +111,28 @@ struct LoadReport {
     double upload_ms = 0.0;
 };
 
+/// A single auto-split search's compact arena costs. Each lookup first checks the
+/// current index against the snapshot; false means use the original scan, not an error.
+/// Only prices later stages (no router exemption) and the primary's trim credit.
+/// Never used to size an actual allocation or in place of WeightTable::load.
+class SplitPoolIndex {
+public:
+    /// rows.size() is the model layer count. On success, supplies the original
+    /// trim pass's unskipped, non-PLE row names, in index order, for each layer.
+    bool prepare(const std::string& pack_dir, const std::set<std::string>& skip,
+                 std::vector<std::vector<std::string>>& rows);
+    bool stage_bytes(int64_t lb, int64_t le, uint64_t& out) const;
+    bool without_layer(int64_t layer, uint64_t& out) const;
+
+private:
+    bool unchanged() const;
+    std::string path_, snapshot_;
+    std::vector<uint64_t> prefix_;
+    uint64_t pool_ = 0, compact_ = 0;
+    int64_t first_ = 0, last_ = -1;
+    bool no_base_skip_ = false;
+};
+
 class WeightTable {
 public:
     /// The arena size the index asks for, readable WITHOUT loading anything - so a caller can size its

@@ -1,0 +1,140 @@
+// Exercise the production PLE subbatch loop on CPU. The projections below deliberately overwrite
+// their outputs immediately; an early write to the loaned value buffer would corrupt the conversion.
+#include "strata/kernels/ngram.hpp"
+#include "strata/kernels/ple.hpp"
+#include "strata/kernels/native_ple_postops.hpp"
+#include "strata/kernels/quantize_act.hpp"
+
+#include <algorithm>
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <vector>
+
+namespace {
+using Clock = std::chrono::steady_clock;
+using cudaStream_t = void*;
+namespace k = strata::kernels;
+constexpr int64_t N = k::NG_N_EMBD, D = k::NG_HC_DIM, T = 7;
+constexpr int kPfPle = 1;
+struct PfTimer { void mark(int, void*) {} };
+double ms_since(Clock::time_point) { return 0; }
+bool bf16x2(bool lo) { return lo; }
+uint16_t wk, wv;
+struct Audit {
+    const uint8_t* raw;
+    const float* reference;
+    float* residual;
+    float* loan;
+    int consumed, keys, values, calls, fail;
+    bool packed, native, lo, image;
+    uint16_t* key_image = nullptr;
+} a;
+
+void to_f16(const float* x, uint16_t* hi, int64_t n, void* cs) {
+    assert(!a.image && cs == &a && (a.packed ? a.loan : a.reference + a.consumed * N) == x);
+    for (int64_t i = 0; i < n; ++i) {
+        assert(x[i] == float((a.consumed * N + i) % 251));
+        hi[i] = uint16_t(x[i]);
+    }
+}
+void to_bf16(const float* x, uint16_t* hi, int64_t n, void* cs, uint16_t* lo) {
+    to_f16(x, hi, n, cs);
+    assert((lo != nullptr) == a.lo);
+    if (lo) std::fill_n(lo, n, 999);
+}
+bool enqueue_ple_q8_image(const uint8_t* raw, uint16_t* hi, uint16_t* lo, uint16_t* key, int64_t n, void* cs) {
+    assert(a.image && a.packed && cs == &a && raw == a.raw + a.consumed * (N / 32) * 34);
+    assert(n == std::min<int64_t>(3, T - a.consumed) * N);
+    assert(hi && bool(lo) == a.lo && bool(key) == a.native && (!key || (key != hi && key != lo)));
+    if (++a.calls == a.fail) return false;
+    a.key_image = key;
+    for (int64_t i = 0; i < n; ++i) {
+        hi[i] = uint16_t((a.consumed * N + i) % 251);
+        if (lo) lo[i] = 999;
+        if (key) key[i] = hi[i] + 500;   // deliberately different from the value image
+    }
+    return true;
+}
+struct Gemm {
+    void bf16(const uint16_t* x, const uint16_t* w, float* y, int64_t nb,
+              int64_t out, int64_t in, int = 0, float beta = 0) {
+        const bool value = w == &wv;
+        assert(in == N && out == (value ? N : D));
+        if (a.packed && !a.image) assert((y == a.loan) == value);
+        assert(!value || a.keys == (1 + int(!a.native && a.lo)));
+        for (int64_t i = 0; i < nb * N; ++i)
+            assert(x[i] == (beta ? 999 : (a.consumed * N + i) % 251 + (a.image && a.native && !value ? 500 : 0)));
+        std::fill_n(y, nb * out, -100.0f);
+        ++(value ? a.values : a.keys);
+    }
+    void native(const uint16_t* x, int, const void*, float* y, int64_t nb, int64_t out, int64_t in) {
+        assert(a.native && (!a.image || x == a.key_image));
+        bf16(x, &wk, y, nb, out, in);
+    }
+};
+struct Model {
+    uint8_t* region;
+    size_t region_bytes;
+    float* ple_emb;
+    float* R;
+    bool f16_io;
+    Gemm gemm{};
+    float* ple_norm = nullptr;
+};
+#define STRATA_USE_HIP 1
+#include "engine/src/prefill/prefill_ple_block.inl"
+}  // namespace
+
+namespace strata::kernels {
+bool enqueue_dequant_q8_0(const uint8_t* raw, float* dst, int64_t n, void* cs) {
+    assert(!a.image && cs == &a && a.packed && raw == a.raw + a.consumed * (N / 32) * 34);
+    assert(n == std::min<int64_t>(3, T - a.consumed) * N);
+    if (++a.calls == a.fail) return false;
+    a.loan = dst;
+    std::copy_n(a.reference + a.consumed * N, n, dst);
+    return true;
+}
+void native_ple_postops_batch(float*, float* r, const float* val, float*, const PleWeights&,
+                              float* qn, float*, float*, int nb, void* cs) {
+    assert(cs == &a && r == a.residual + a.consumed * D && a.values == 1 + int(a.lo));
+    assert(val[0] == -100.0f && val[nb * N - 1] == -100.0f);
+    if (a.image && a.native) {
+        assert(reinterpret_cast<uint16_t*>(qn) == a.key_image);
+        std::fill_n(qn, nb * D, -27.0f);
+    }
+    a.consumed += nb;
+    a.keys = a.values = 0;
+}
+void ple_block(const float*, const float*, const float*, const PleWeights&, PleOut&, void*, void*) { assert(false); }
+void ple_history_advance(float*, const float*, void*) { assert(false); }
+}
+
+int main() {
+    std::vector<float> emb(T * N), raw(T * N, -1), residual(T * D);
+    for (size_t i = 0; i < emb.size(); ++i) emb[i] = float(i % 251);
+    for (bool lo : {false, true}) for (bool native : {false, true}) for (int trial : {0, 1, 2, 3, 4}) {
+        const bool packed = trial != 0, image = trial >= 3, fail = trial == 2 || trial == 4;
+        const size_t bytes = 3 * ((3 * D + N + 4) * 4 + N * (lo ? 4 : 2) + 4096);
+        std::vector<float> scratch(bytes / 4);
+        Model m{reinterpret_cast<uint8_t*>(scratch.data()), bytes, packed ? raw.data() : emb.data(), residual.data(), lo};
+        a = {reinterpret_cast<const uint8_t*>(raw.data()), emb.data(), residual.data(), nullptr,
+             0, 0, 0, 0, fail ? 2 : 0, packed, native, lo, image};
+        k::PleWeights pw{};
+        pw.value_bf16 = &wv;
+        if (native) pw.key_native_data = &wk;
+        else pw.key_bf16 = &wk;
+        PfTimer pt;
+        double ms = 0;
+        std::string err;
+        PleImageStats stats;
+        bool ok = run_ple_block(m, nullptr, pw, nullptr, T, true, &a, pt, ms, err, packed, image || !packed, &stats);
+        assert(ok == !fail && ok == err.empty());
+        assert(a.calls == (!packed ? 0 : fail ? 2 : 3));
+        assert(stats.expanded == (packed && !image ? (fail ? 1 : 3) : 0));
+        assert(stats.fused == (image ? (fail ? 1 : 3) : 0));
+        assert(stats.tokens == (!packed ? 0 : fail ? 3 : T));
+        assert(a.consumed == (ok ? T : 3) && a.keys == 0 && a.values == 0);
+        assert(std::all_of(raw.begin(), raw.end(), [](float f) { return f == -1; }));
+    }
+}

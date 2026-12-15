@@ -1,7 +1,99 @@
 // src/q4lite/q4_engine_spec.inl - Q4Engine::forward and speculative window/commit methods split from q4_engine.cu.
 #pragma once
 
+#include <atomic>
+#include <cstdlib>
+
 namespace strata::q4lite {
+
+namespace {
+
+struct SpecEnvCfg {
+    bool no_fuse = false;
+    bool fused_ple = true;
+    bool one_stream = false;
+    bool sh_fwht_fuse = true;
+    bool mi_n = true;
+    bool q4_fused = true;
+    bool mi_graph = true;
+    bool mi_eager = true;
+    bool d_router = true;
+    bool router_n = true;
+    bool seg_gather_legacy_copy = false;
+    bool ple_overlap = true;
+    bool ple_eager = true;
+    bool spec_scalar_legacy_h2d = false;
+    bool attn_eager = false;
+    bool eager_verify_opt = true;
+    bool spec_commit_legacy_ple = false;
+    int q4_fused_blk = 4;
+};
+
+inline bool spec_env_nonzero(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+inline int spec_env_strtol_clamped(const char* name, int dflt, int min_v) {
+    const char* v = std::getenv(name);
+    if (!v || v[0] == '\0') return dflt;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v) return dflt;
+    return parsed < static_cast<long>(min_v) ? min_v : static_cast<int>(parsed);
+}
+
+inline SpecEnvCfg spec_env_load() {
+    static std::atomic<uint32_t> g_bits{0u};
+    static std::atomic<int> g_q4_fused_blk{4};
+    uint32_t bits = g_bits.load(std::memory_order_acquire);
+    if ((bits & 1u) == 0u) {
+        uint32_t b = 1u;
+        if (spec_env_nonzero("STRATA_Q4_NOFUSE")) b |= (1u << 1);
+        if (env_default_on("STRATA_Q4_FUSED_PLE")) b |= (1u << 2);
+        if (spec_env_nonzero("STRATA_Q4_ONE_STREAM")) b |= (1u << 3);
+        if (env_default_on("STRATA_Q4_D_SH_FWHT")) b |= (1u << 4);
+        if (env_default_on("STRATA_Q4_D_MI_N")) b |= (1u << 5);
+        if (strata::core::resolve_fusion_flag("STRATA_Q4_FUSED", /*fallback_mega_fuse=*/true)) b |= (1u << 6);
+        if (env_default_on("STRATA_Q4_D_MI")) b |= (1u << 7);
+        if (strata::core::resolve_fusion_flag("STRATA_Q4_D_MI", /*fallback_mega_fuse=*/true)) b |= (1u << 8);
+        if (env_default_on("STRATA_Q4_D_ROUTER")) b |= (1u << 9);
+        if (env_default_on("STRATA_Q4_ROUTER_N")) b |= (1u << 10);
+        if (env_starts_one("STRATA_Q4_SEG_GATHER_LEGACY_COPY")) b |= (1u << 11);
+        if (env_default_on("STRATA_Q4_D_PLE")) b |= (1u << 12);
+        if (strata::core::resolve_fusion_flag("STRATA_Q4_D_PLE_EAGER", /*fallback_mega_fuse=*/true)) b |= (1u << 13);
+        if (env_starts_one("STRATA_Q4_SPEC_SCALAR_LEGACY_H2D")) b |= (1u << 14);
+        if (spec_env_nonzero("STRATA_Q4_ATTN_EAGER")) b |= (1u << 15);
+        if (env_default_on("STRATA_Q4_EAGER_VERIFY_OPT")) b |= (1u << 16);
+        if (env_starts_one("STRATA_Q4_SPEC_COMMIT_LEGACY_PLE")) b |= (1u << 17);
+        const int blk = spec_env_strtol_clamped("Q4_FUSED_BLK", 4, 1);
+        g_q4_fused_blk.store(blk, std::memory_order_relaxed);
+        g_bits.store(b, std::memory_order_release);
+        bits = b;
+    }
+    SpecEnvCfg cfg;
+    cfg.no_fuse = (bits & (1u << 1)) != 0u;
+    cfg.fused_ple = (bits & (1u << 2)) != 0u;
+    cfg.one_stream = (bits & (1u << 3)) != 0u;
+    cfg.sh_fwht_fuse = (bits & (1u << 4)) != 0u;
+    cfg.mi_n = (bits & (1u << 5)) != 0u;
+    cfg.q4_fused = (bits & (1u << 6)) != 0u;
+    cfg.mi_graph = (bits & (1u << 7)) != 0u;
+    cfg.mi_eager = (bits & (1u << 8)) != 0u;
+    cfg.d_router = (bits & (1u << 9)) != 0u;
+    cfg.router_n = (bits & (1u << 10)) != 0u;
+    cfg.seg_gather_legacy_copy = (bits & (1u << 11)) != 0u;
+    cfg.ple_overlap = (bits & (1u << 12)) != 0u;
+    cfg.ple_eager = (bits & (1u << 13)) != 0u;
+    cfg.spec_scalar_legacy_h2d = (bits & (1u << 14)) != 0u;
+    cfg.attn_eager = (bits & (1u << 15)) != 0u;
+    cfg.eager_verify_opt = (bits & (1u << 16)) != 0u;
+    cfg.spec_commit_legacy_ple = (bits & (1u << 17)) != 0u;
+    cfg.q4_fused_blk = g_q4_fused_blk.load(std::memory_order_relaxed);
+    return cfg;
+}
+
+}  // namespace
 
 bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out) {
     if (!p_ || !m_ || !p_->mix) { err = "forward: engine not initialized"; return false; }
@@ -14,10 +106,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     if (m_->tracker && !m_->tracker->tick(N, I.s, err)) return false;   // Q4-ELASTIC: the usage counts are read, hot experts swapped in between two forward() calls (also in batched steps: the counts cover the rows of every slot)
     if (n_logits < 0 || n_logits > N || n_logits > opt.logits_rows) { err = "forward: n_logits out of range"; return false; }
     if (I.seg && n_logits > static_cast<int>(I.sg_lrow.size())) { err = "forward: n_logits exceeds segment row table"; return false; }
-    const auto t0 = std::chrono::steady_clock::now();
+    const auto t0 = I.win_req ? std::chrono::steady_clock::time_point{} : std::chrono::steady_clock::now();
     const int D = c.D, HD = c.hcD();
     cudaStream_t s = I.s;
-    cap_.clear();
+    if (!cap_.empty()) cap_.clear();
     auto capture = [&](int il, const char* tag, const float* d, int width) {
         if (!opt.capture) return;
         std::vector<float> v(static_cast<size_t>(N) * width);
@@ -25,7 +117,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         cudaStreamSynchronize(s);
         cap_["L" + std::to_string(il) + "." + tag] = std::move(v);
     };
-    auto tprev = std::chrono::steady_clock::now();
+    auto tprev = opt.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto sec = [&](const char* name) {
         if (!opt.profile) return;
         cudaStreamSynchronize(s);
@@ -74,22 +166,21 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         gpu::hc_repeat(I.xr, N, c.hc, D, I.h, st);
     };
     // hyper-connection read: h -> x (the mixed input of the sub-layer) and raw (the inject weights); optionally xr = fwht128(x)
-    // Hoist per-forward dynamic env switches once (zero per-layer getenv() calls, zero stale static const caches).
-    const char* no_fuse_val = std::getenv("STRATA_Q4_NOFUSE");
-    const bool no_fuse = no_fuse_val != nullptr && no_fuse_val[0] != '\0' && no_fuse_val[0] != '0';
-    const bool fused_ple_env = env_default_on("STRATA_Q4_FUSED_PLE");
+    // Lock-free atomic env cache (zero per-forward/per-layer getenv() calls, zero static-const caching).
+    const SpecEnvCfg senv = spec_env_load();
+    const bool no_fuse = senv.no_fuse;
+    const bool fused_ple_env = senv.fused_ple;
     const bool s8f_on = d_s8f_on();
-    const char* one_stream_val = std::getenv("STRATA_Q4_ONE_STREAM");
-    const bool one_stream_env = one_stream_val != nullptr && one_stream_val[0] != '\0' && one_stream_val[0] != '0';
-    const bool sh_fwht_fuse = env_default_on("STRATA_Q4_D_SH_FWHT");
-    const bool mi_n_env = env_default_on("STRATA_Q4_D_MI_N");
-    const bool q4_fused_env = strata::core::resolve_fusion_flag("STRATA_Q4_FUSED", /*fallback_mega_fuse=*/true);
-    const int q4_fused_blk = std::max(1, env_int("Q4_FUSED_BLK", 4));
-    const bool mi_graph_env = env_default_on("STRATA_Q4_D_MI");
-    const bool mi_eager_env = strata::core::resolve_fusion_flag("STRATA_Q4_D_MI", /*fallback_mega_fuse=*/true);
+    const bool one_stream_env = senv.one_stream;
+    const bool sh_fwht_fuse = senv.sh_fwht_fuse;
+    const bool mi_n_env = senv.mi_n;
+    const bool q4_fused_env = senv.q4_fused;
+    const int q4_fused_blk = senv.q4_fused_blk;
+    const bool mi_graph_env = senv.mi_graph;
+    const bool mi_eager_env = senv.mi_eager;
     const uint32_t hc_env = gpu::hc_resolve_env_flags();
-    const int d_router_env = env_default_on("STRATA_Q4_D_ROUTER") ? 1 : 0;
-    const int router_n_env = env_default_on("STRATA_Q4_ROUTER_N") ? 1 : 0;
+    const int d_router_env = senv.d_router ? 1 : 0;
+    const int router_n_env = senv.router_n ? 1 : 0;
     auto f_hc_read = [&](const HcWeights& hw, bool want_xr, cudaStream_t st) {
         float* xr_fused = (want_xr && (D & 127) == 0) ? I.xr : nullptr;
         bool did_xr = false;
@@ -157,8 +248,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     auto f_final = [&](cudaStream_t st) {
         f_hc_read(m_->mixer, false, st);
         if (n_logits > 0 && I.seg) {   // the last row of each segment that wants logits
-            const char* seg_gather_env = std::getenv("STRATA_Q4_SEG_GATHER_LEGACY_COPY");
-            const bool legacy_seg_gather = seg_gather_env && seg_gather_env[0] == '1';
+            const bool legacy_seg_gather = senv.seg_gather_legacy_copy;
             if (!legacy_seg_gather) {
                 // Wave 8: zero-copy when segment rows are contiguous (including n_logits == 1), else single batched gather kernel
                 bool contig = true;
@@ -243,8 +333,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
 
     // STRATA_Q4_D_PLE (default on, =0 off) (decode graph, one token): the PLE rows are only ISSUED here (the SSD reads run on the reader's thread) and collected just before the segment that holds the PLE layer, so the
     // GPU runs embed + the layers before it meanwhile (PleTable::issue / collect; the rows and their decode are the ones gather_batch returns)
-    const bool ple_overlap = env_default_on("STRATA_Q4_D_PLE");
-    const bool ple_eager_flag = strata::core::resolve_fusion_flag("STRATA_Q4_D_PLE_EAGER", /*fallback_mega_fuse=*/true);
+    const bool ple_overlap = senv.ple_overlap;
+    const bool ple_eager_flag = senv.ple_eager;
     const bool ple_eager_ok = I.graphs || ple_eager_flag;
     const bool ple_split = ple_overlap && I.ple && I.has_ple && N == 1 && n_logits <= 1 && !embd_in && ple_eager_ok && !I.batch && !I.seg && !opt.capture && !opt.profile && !m_->stager && !I.win_req && !I.loop;
     bool ple_collected = !ple_split;
@@ -268,8 +358,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (!I.mix->window_graph_ok(N)) { err = "window graphs are not available for N = " + std::to_string(N); return false; }
         if (N < 2 || N > 16 || n_logits != N) { err = "window: N must be 2..16 with logits for every row"; return false; }
         I.h_p0 = pos_;
-        const char* p0_h2d_env = std::getenv("STRATA_Q4_SPEC_SCALAR_LEGACY_H2D");
-        const bool legacy_p0_h2d = p0_h2d_env != nullptr && p0_h2d_env[0] == '1';
+        const bool legacy_p0_h2d = senv.spec_scalar_legacy_h2d;
         if (!legacy_p0_h2d) {
             // Wave 11: write pos_ via kernarg launch instead of tiny 4B H2D DMA copy (bit-identical)
             gpu::write_scalar_i32(I.d_p0, pos_, s);
@@ -353,10 +442,16 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             if (ok && I.graphs) I.win_state[N] = 1;
         } else {
             if (I.win_state[N] == 1) {
-                ok = capture_graph(I.gwin[N], body_verify) && capture_graph(I.gcom[N], body_commit);
-                if (ok) I.win_state[N] = 2;
+                auto body_verify_commit = [&](cudaStream_t st) -> bool {
+                    return body_verify(st) && body_commit(st);
+                };
+                ok = capture_graph(I.gwin[N], body_verify_commit);
+                if (ok) {
+                    if (I.gcom[N]) { cudaGraphExecDestroy(I.gcom[N]); I.gcom[N] = nullptr; }
+                    I.win_state[N] = 2;
+                }
             }
-            ok = ok && cu_ok(cudaGraphLaunch(I.gwin[N], s), "window graph launch", err) && cu_ok(cudaGraphLaunch(I.gcom[N], s), "commit graph launch", err);
+            ok = ok && cu_ok(cudaGraphLaunch(I.gwin[N], s), "window graph launch", err);
         }
         I.win_mode = false; g_win_gemv = false;
         return ok;
@@ -366,8 +461,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         // ---- decode with CUDA graphs: the GDN / MoE / hyper-connection work between two eager points (the PLE gather, an attention mixer) is one captured graph
         if (I.gdn_pos_dirty || !I.graph_ready) { I.mix->sync_gdn_pos(pos_); I.gdn_pos_dirty = false; }
         // attention layers inside the graph (device-side position, constant-grid kernels) when the mixers support it: the only eager point left is the PLE gather
-        const char* attn_eager_val = std::getenv("STRATA_Q4_ATTN_EAGER");
-        const bool attn_eager_env = attn_eager_val != nullptr && attn_eager_val[0] != '\0' && attn_eager_val[0] != '0';
+        const bool attn_eager_env = senv.attn_eager;
         const bool attn_in_graph = I.mix->decode_graph_ok() && !attn_eager_env;
         const uint32_t cur_dec_sig =
             (no_fuse ? 1u : 0u) | (s8f_on ? 2u : 0u) | (one_stream_env ? 4u : 0u) |
@@ -699,8 +793,7 @@ bool Q4Engine::spec_commit_keep(int keep, int next_tok, std::string& err) {
     const Q4Cfg& c = m_->cfg;
     if (N < 2 || N > 16 || keep < 1 || keep > N) { err = "spec_commit_keep: keep out of range"; return false; }
     cudaStream_t s = I.s;
-    const char* scalar_h2d_env = std::getenv("STRATA_Q4_SPEC_SCALAR_LEGACY_H2D");
-    const bool legacy_scalar_h2d = scalar_h2d_env && scalar_h2d_env[0] == '1';
+    const bool legacy_scalar_h2d = spec_env_load().spec_scalar_legacy_h2d;
     if (!legacy_scalar_h2d) {
         // Wave 8: coalesce 2 tiny 4B H2D DMA copies into 1 kernarg launch (no pinned host staging needed)
         gpu::spec_commit_init(I.d_keep, I.d_argmax + (keep - 1), keep, next_tok, s);
@@ -767,7 +860,7 @@ bool Q4Engine::forward_spec(const int* ids, int N, int* argmax_out, std::string&
     I.mix->checkpoint();
     // STRATA_Q4_EAGER_VERIFY_OPT (default ON, Delta-KLD=0, =0 disables): enable fused window GEMV/HC/router
     // paths on eager forward_spec (STRATA_HIP_GRAPH=0) for N=2..16, saving up to 514 launches at N=5..8.
-    const bool eager_verify_opt = env_default_on("STRATA_Q4_EAGER_VERIFY_OPT");
+    const bool eager_verify_opt = spec_env_load().eager_verify_opt;
     if (eager_verify_opt) { I.win_mode = true; g_win_gemv = true; }
     const bool fwd_ok = forward(ids, N, N, nullptr, err, argmax_out);
     if (eager_verify_opt) { I.win_mode = false; g_win_gemv = false; }
@@ -792,7 +885,8 @@ bool Q4Engine::spec_commit(int n_keep, std::string& err) {
     const Q4Cfg& c = m_->cfg;
     if (!I.spec_open) { err = "spec_commit: no open window"; return false; }
     if (n_keep < 1 || n_keep > I.spec_n) { err = "spec_commit: n_keep out of range"; return false; }
-    const bool eager_verify_opt = env_default_on("STRATA_Q4_EAGER_VERIFY_OPT");
+    const SpecEnvCfg senv = spec_env_load();
+    const bool eager_verify_opt = senv.eager_verify_opt;
     const bool rb_ok = eager_verify_opt ? I.mix->rollback_async(I.spec_pos0, n_keep, I.s, err)
                                         : I.mix->rollback(I.spec_pos0, n_keep, err);
     if (!rb_ok) return false;
@@ -800,7 +894,7 @@ bool Q4Engine::spec_commit(int n_keep, std::string& err) {
     if ((n_keep < I.spec_n || eager_verify_opt) && I.ple_hist) {
         // PLE: advance history by n_keep directly from pre-window snapshot (I.ple_snap -> I.ple_hist) on stream I.s.
         // Eliminates redundant D2D restore memcpy, discarded ple_conv_add compute into I.hn, and host pipeline stall.
-        const bool legacy_ple_commit = env_starts_one("STRATA_Q4_SPEC_COMMIT_LEGACY_PLE");
+        const bool legacy_ple_commit = senv.spec_commit_legacy_ple;
         if (legacy_ple_commit) {
             const size_t hist_bytes = (c.ple_conv_k > 1 && c.ngram > 0) ? sizeof(float) * static_cast<size_t>(c.hcD()) * static_cast<size_t>(c.ple_conv_k - 1) * static_cast<size_t>(c.ngram) : 0;
             if (hist_bytes && !cu_ok(cudaMemcpyAsync(I.ple_hist, I.ple_snap, hist_bytes, cudaMemcpyDeviceToDevice, I.s), "ple restore", err)) return false;

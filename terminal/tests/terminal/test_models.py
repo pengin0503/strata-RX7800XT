@@ -38,6 +38,68 @@ def gguf_fixture(*, architecture="qwen4exp", tokenizer=True, expert_type=42,
 
 
 class ModelInventoryTests(unittest.TestCase):
+    def test_swift_native_is_a_file_handoff_not_legacy_swift_setup(self):
+        from types import SimpleNamespace
+        from strata_control import models
+        from strata_cli.launch.runner import LaunchError, Runner
+
+        # Real directory reader and CLI, synthetic offsets. Stub only the 14 GiB
+        # payload preflight; malformed/extents tests below still exercise it.
+        def string(text):
+            raw = text.encode()
+            return struct.pack("<Q", len(raw)) + raw
+
+        source = self.root / "Swift Heretic"
+        source.mkdir()
+        path = source / "trunk40.gguf"
+        tensors = {"output.weight": ((2048, 248320), 14), "token_embd.weight": ((2048, 248320), 30)}
+        for i in range(40):
+            for role in ("gate", "up", "down"):
+                dims = (512, 2048, 256) if role == "down" else (2048, 512, 256)
+                tensors[f"blk.{i}.ffn_{role}_exps.weight"] = (dims, 18 if i == 13 else 21)
+        tensors.update({f"dense.{i}": ((256,), 0) for i in range(1021 - len(tensors))})
+
+        def write():
+            data = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), 1)
+            data += string("general.name") + struct.pack("<I", 8) + string("Swift")
+            data += b"".join(string(name) + struct.pack(f"<I{len(dims)}QIQ", len(dims), *dims, kind, 0)
+                             for name, (dims, kind) in tensors.items())
+            path.write_bytes(data)
+
+        write()
+        metadata = dict(architecture="qwen4exp", tokenizer_model="gpt2",
+                        tokenizer_tokens_present=True, tokenizer_merges_present=True,
+                        tensor_count_scanned=len(tensors), expert_tensor_types={"IQ3_XXS": 3, "IQ3_S": 117})
+        with mock.patch.object(models, "inspect_metadata", return_value=metadata):
+            before = path.read_bytes()
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = main(["models", "import", str(path), "--plan", "--output", "json"])
+            plan = json.loads(output.getvalue())["plan"]
+            self.assertEqual((code, plan["issues"]), (0, []))
+            candidate = plan["candidate_selection"]
+            self.assertTrue(candidate["launch_only"])
+            self.assertEqual(candidate["family"], "qwen4exp_q4_lite")
+            self.assertNotIn("setup_args_hint", candidate)
+            self.assertEqual(plan["execution_compatibility"], "unverified")
+            self.assertFalse(plan["would_write"])
+            human = io.StringIO()
+            with redirect_stdout(human):
+                self.assertEqual(main(["models", "import", str(path), "--plan"]), 0)
+            for fragment in (str(path), "q4_lite", "--native", "--ple-gguf", "--ple-io direct",
+                             "--pack", "--mtp", "--mtp-draft-vocab", "--expert-profile", "--dry-run"):
+                self.assertIn(fragment, human.getvalue())
+            for family in (None, "swift"):
+                s = SimpleNamespace(model_path=str(path), family=family, model="IQ3_XXS" if family else None)
+                with self.assertRaisesRegex(LaunchError, "q4_lite"):
+                    Runner.resolve_own_files(SimpleNamespace(s=s))
+                self.assertEqual(s.model_path, str(path))
+            self.assertEqual(before, path.read_bytes())
+            # Neither the filename nor count nor the producer name suffices.
+            tensors["blk.39.ffn_down_exps.weight"] = ((640, 2560, 256), 21)
+            write()
+            self.assertIsNone(models.plan_import(str(path))["candidate_selection"])
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

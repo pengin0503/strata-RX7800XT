@@ -760,7 +760,9 @@ def _download(ctx: Context, state_name: str, url_ref: str, size: int, sha256: st
     ctx.say("download", f"Downloading {label} ({megabytes(size)} MB)", component=state_name)
     try:
         what = label if label.lower().startswith("the ") else "the " + label          # "the engine 0.1.59 (cuda)", in the network rule's sentences
+        parallel = not ctx.automatic and ctx.environ.get("STRATA_PARALLEL_ENGINE_DOWNLOAD") == "1"
         return transfer.download(feed.url(url_ref), partial, size=size, sha256=sha256, progress=progress, cancel=ctx.cancel, what=what,
+                                 parallel_engine=parallel if state_name == "engine" else None,
                                  say=lambda line: ctx.say("download", line, component=state_name))
     except transfer.Cancelled:
         raise UpdateError("the update was stopped; the partial download is kept and the next update resumes it", 130) from None

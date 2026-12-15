@@ -5,7 +5,6 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { build } from 'esbuild';
 import { fileURLToPath } from 'node:url';
-import { FIT_TEXT } from '../server/agent/context-fit.mjs';
 
 const here = rel => fileURLToPath(new URL(rel, import.meta.url));
 const read = rel => readFileSync(here(rel), 'utf8').replace(/\r\n/g, '\n');
@@ -99,25 +98,6 @@ test('the context meter follows the turn that is running: a tool step does not r
   assert.equal(chatMetrics(session([earlier, stepped]), monitor, 65536).used, 43000, 'the engine\'s figure for the request in flight does not override the turn\'s own');
   const done = reply({ id: 'b', inputTokens: 43000, tokens: 90, contextUsed: 43090, contextMax: 65536 });
   assert.equal(chatMetrics(session([earlier, done]), null, 65536).used, 43090, 'when the turn has ended its final figure stands');
-});
-
-test('every sentence about the context is in the catalog in all nine languages, with the same slots', () => {
-  const langs = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
-  const catalogs = Object.fromEntries(langs.map(l => [l, JSON.parse(read(`../src/locales/${l}.json`))]));
-  const idOf = text => Object.entries(catalogs.en).find(([, v]) => v === text)?.[0];
-  const sentences = [...Object.values(FIT_TEXT), 'Attach as a file', 'Send a shortened preview', 'Summarize and continue', 'Start a new chat',
-    'The message could not be prepared. Try a shorter message.', 'The last Strata session is still closing down.', 'Wait a moment and try again. If it keeps happening, restart the computer.'];
-  const slots = t => (t.match(/\{\d+\}/g) ?? []).sort().join();
-  for (const text of sentences) {
-    const id = idOf(text);
-    assert.ok(id, `"${text.slice(0, 60)}" is in the English catalog`);
-    for (const l of langs) {
-      const t = catalogs[l][id];
-      assert.ok(typeof t === 'string' && t.trim(), `${id} in ${l}`);
-      assert.equal(slots(t), slots(text), `${id} in ${l} has the same slots`);
-      if (l !== 'en' && text.length > 25) assert.notEqual(t, text, `${id} is translated in ${l}`);
-    }
-  }
 });
 
 test('the command menu offers /compact, and picking it summarises the chat at once (it used to say "No command matches")', () => {

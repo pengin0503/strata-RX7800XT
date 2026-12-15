@@ -7,6 +7,9 @@
 //   * outside a capture (the draft head, the prompt path): every call, bin "eager".
 // Nothing is read back from the device and nothing runs inside a timed device region.  A call costs one mutex and one hash lookup
 // (tens of ns, against a kernel launch of microseconds); STRATA_DISPATCH_STATS=0 turns it off.
+// STRATA_DISPATCH_FAST_COUNT=1 opts into a bounded thread-local cache of stable
+// atomic counters: repeated keys need no map lock; report snapshots remain
+// exact after producer threads join, but are not globally atomic during updates.
 //
 // The report is JSON, written at exit when STRATA_DISPATCH_REPORT=<path> is set (and by the CLI's --stats to stdout as "dispatch").
 // Header only, standard C++17, no CUDA / HIP / SYCL / Metal types: every backend compiles it.
@@ -17,26 +20,37 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace strata::dispatch {
 
 struct Key {
-    uint16_t cat = 0, var = 0, scope = 0, t = 0, ncols = 0, pad = 0;
+    uint16_t cat = 0, var = 0, scope = 0, t = 0;
+    uint32_t ncols = 0;
+    uint16_t pad = 0;
     uint32_t n_in = 0, n_out = 0;
-    bool operator==(const Key& o) const { return std::memcmp(this, &o, sizeof(Key)) == 0; }
+    bool operator==(const Key& o) const noexcept {
+        return cat == o.cat && var == o.var && scope == o.scope && t == o.t &&
+               ncols == o.ncols && pad == o.pad && n_in == o.n_in && n_out == o.n_out;
+    }
 };
 struct KeyHash {
-    size_t operator()(const Key& k) const {
-        uint64_t a, b;
-        std::memcpy(&a, reinterpret_cast<const char*>(&k), 8);
-        std::memcpy(&b, reinterpret_cast<const char*>(&k) + 8, 8);
-        uint64_t h = a * 0x9E3779B97F4A7C15ull ^ (b + 0x7F4A7C159E3779B9ull + (a << 6) + (a >> 2));
-        h ^= h >> 29;
-        return (size_t) h;
+    size_t operator()(const Key& k) const noexcept {
+        const uint64_t a = uint64_t(k.cat) | (uint64_t(k.var) << 16) |
+                           (uint64_t(k.scope) << 32) | (uint64_t(k.t) << 48);
+        const uint64_t b = uint64_t(k.n_in) | (uint64_t(k.n_out) << 32);
+        uint64_t h = a * 0x9E3779B97F4A7C15ull ^ b * 0xBF58476D1CE4E5B9ull ^
+                     (uint64_t(k.ncols) | (uint64_t(k.pad) << 32)) * 0x94D049BB133111EBull;
+        h ^= h >> 30;
+        h *= 0xBF58476D1CE4E5B9ull;
+        h ^= h >> 27;
+        return static_cast<size_t>(h ^ (h >> 31));
     }
 };
 
@@ -47,25 +61,57 @@ public:
     // leaked on purpose: the atexit report must not run after the maps are destroyed
     static Stats& get() { static Stats* s = new Stats(); return *s; }
     bool on() const { return on_; }
+    bool fast_count_enabled() const { return fast_count_; }
 
     // the current thread's bin: 0 = eager, else 1 + (T * 4 + kind) of the graph being captured
     static uint16_t& scope() { thread_local uint16_t s = 0; return s; }
 
     void count(const Key& k, uint64_t n = 1) {
         if (!on_) return;
+        if (fast_count_) {
+            // No erasure: unordered_map references survive rehash. Stats is
+            // process-lifetime, so cached counter addresses remain valid.
+            thread_local CacheEntry cache[128]{};
+            auto& entry = cache[KeyHash{}(k) & 127u];
+            if (entry.counter == nullptr || !(entry.key == k)) {
+                std::lock_guard<std::mutex> lk(m_);
+                auto* counter = &map_.try_emplace(k, 0).first->second;
+                entry.key = k;
+                entry.counter = counter;
+            }
+            entry.counter->fetch_add(n, std::memory_order_relaxed);
+            return;
+        }
         std::lock_guard<std::mutex> lk(m_);
-        map_[k] += n;
+        map_.try_emplace(k, 0).first->second.fetch_add(n, std::memory_order_relaxed);
     }
-    // a free-text path / reason; interned once per distinct text
+    // a free-text path / reason; owned once per distinct text, looked up without allocating
     void note(const char* text, uint64_t n = 1) {
         if (!on_) return;
+        const std::string_view name(text);
+        const uint16_t sc = scope();
+        NoteCacheEntry* cached = nullptr;
+        if (fast_count_) {
+            // Cache by content and capture scope, never by caller address.
+            // Owned names and atomic map counters survive every insertion.
+            thread_local NoteCacheEntry cache[64]{};
+            cached = &cache[(std::hash<std::string_view>{}(name) ^ (size_t(sc) * 0x9E3779B9u)) & 63u];
+            if (cached->counter && cached->scope == sc && cached->name == name) {
+                cached->counter->fetch_add(n, std::memory_order_relaxed);
+                return;
+            }
+        }
         std::lock_guard<std::mutex> lk(m_);
-        auto it = intern_.find(text);
-        uint16_t id;
-        if (it == intern_.end()) { id = (uint16_t) names_.size(); names_.push_back(text); intern_.emplace(text, id); }
-        else id = it->second;
-        Key k; k.cat = kStr; k.var = id; k.scope = scope();
-        map_[k] += n;
+        auto it = intern_.find(name);
+        if (it == intern_.end()) {
+            const auto id = (uint16_t) names_.size();
+            names_.emplace_back(name);
+            it = intern_.emplace(names_.back(), id).first;
+        }
+        Key k; k.cat = kStr; k.var = it->second; k.scope = sc;
+        auto* counter = &map_.try_emplace(k, 0).first->second;
+        if (cached) *cached = NoteCacheEntry{it->first, sc, counter};
+        counter->fetch_add(n, std::memory_order_relaxed);
     }
     void graph_launch(int T, int kind) {   // kind: 0 all-resident graph, 1 doorbell (partial) graph, 2 other
         if (!on_) return;
@@ -94,11 +140,11 @@ public:
             const int sc = k.scope == 0 ? -1 : (k.scope - 1) / 4, kd = k.scope == 0 ? -1 : (k.scope - 1) % 4;
             if (k.cat == kStr)
                 std::snprintf(b, sizeof b, "%s  {\"scope\": [%d, %d], \"cat\": \"str\", \"key\": \"%s\", \"n\": %llu}", first ? "" : ",\n",
-                              sc, kd, k.var < names_.size() ? names_[k.var].c_str() : "?", (unsigned long long) kv.second);
+                              sc, kd, k.var < names_.size() ? names_[k.var].c_str() : "?", (unsigned long long) kv.second.load(std::memory_order_relaxed));
             else
                 std::snprintf(b, sizeof b,
                               "%s  {\"scope\": [%d, %d], \"cat\": %u, \"var\": %u, \"type\": %u, \"ncols\": %u, \"n_in\": %u, \"n_out\": %u, \"n\": %llu}",
-                              first ? "" : ",\n", sc, kd, k.cat, k.var, k.t, k.ncols, k.n_in, k.n_out, (unsigned long long) kv.second);
+                              first ? "" : ",\n", sc, kd, k.cat, k.var, k.t, k.ncols, k.n_in, k.n_out, (unsigned long long) kv.second.load(std::memory_order_relaxed));
             o += b; first = false;
         }
         o += "\n ]\n}\n";
@@ -115,15 +161,29 @@ private:
     Stats() {
         const char* e = std::getenv("STRATA_DISPATCH_STATS");
         on_ = e == nullptr || e[0] != '0';
+        const char* fast = std::getenv("STRATA_DISPATCH_FAST_COUNT");
+        fast_count_ = on_ && fast != nullptr && std::strcmp(fast, "1") == 0;
         for (auto& r : launches_) for (auto& c : r) c.store(0);
         if (on_) std::atexit([] { Stats::get().write_report(); });
     }
     void note_capture_(int T, int kind) { note(("capture T" + std::to_string(T) + "/k" + std::to_string(kind)).c_str()); }
+    struct CacheEntry {
+        Key key{};
+        std::atomic<uint64_t>* counter = nullptr;
+    };
+    struct NoteCacheEntry {
+        std::string_view name{};
+        uint16_t scope = 0;
+        std::atomic<uint64_t>* counter = nullptr;
+    };
     bool on_ = true;
+    bool fast_count_ = false;
     std::mutex m_;
-    std::unordered_map<Key, uint64_t, KeyHash> map_;
-    std::unordered_map<std::string, uint16_t> intern_;
-    std::vector<std::string> names_;
+    std::unordered_map<Key, std::atomic<uint64_t>, KeyHash> map_;
+    // End insertion into deque preserves references, including SSO strings.
+    // The views refer only to owned, immutable names, never caller buffers.
+    std::deque<std::string> names_;
+    std::unordered_map<std::string_view, uint16_t> intern_;
     std::atomic<uint64_t> launches_[64][4];
 };
 
@@ -138,7 +198,7 @@ struct Scope {
 inline void kernel(Cat cat, int variant, int type, int n_in, int n_out, int ncols) {
     Stats& s = Stats::get();
     if (!s.on()) return;
-    Key k; k.cat = cat; k.var = (uint16_t) variant; k.t = (uint16_t) type; k.ncols = (uint16_t) ncols;
+    Key k; k.cat = cat; k.var = (uint16_t) variant; k.t = (uint16_t) type; k.ncols = (uint32_t) ncols;
     k.n_in = (uint32_t) n_in; k.n_out = (uint32_t) n_out; k.scope = Stats::scope();
     s.count(k);
 }

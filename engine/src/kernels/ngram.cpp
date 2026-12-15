@@ -6,6 +6,9 @@
 #include "strata/artifact/dequant.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/ngram/ple_reader.hpp"
+#include "strata/ngram/ple_prefetch_slots.hpp"
+#include "strata/ngram/ple_stream_gather.hpp"
+#include "strata/ngram/ple_cp2.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/platform/memory.hpp"
 #if defined(__linux__)
@@ -324,10 +327,8 @@ struct PleTable::Impl {
     uint32_t rows[PLE_N_HEADS] = {};
     uint8_t raw[PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
     static constexpr size_t kMaxPrefetch = 16;
-    size_t n_prefetch = 0;
-    strata::ngram::PleReader::Ticket prefetch_tickets[kMaxPrefetch] = {};
-    uint32_t prefetch_keys[kMaxPrefetch][PLE_N_HEADS] = {};
-    uint8_t prefetch_raw[kMaxPrefetch][PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
+    strata::ngram::PlePrefetchSlots<PLE_N_HEADS, kMaxPrefetch, PLE_ROW_BYTES_MAX,
+                                    strata::ngram::PleReader::Ticket> prefetches;
     // Caller holds mu. Keep the small decode scratch, never a large prompt.
     std::vector<uint8_t> decode_raw;
     uint8_t* decode_buffer(size_t n) {
@@ -338,20 +339,24 @@ struct PleTable::Impl {
     bool drain_prefetches(const uint32_t* wanted = nullptr) {
         bool ready = false;
         std::string ignored;
-        for (size_t i = 0; i < n_prefetch; ++i) {
-            if (reader.collect(prefetch_tickets[i], ignored) && wanted &&
-                !std::memcmp(prefetch_keys[i], wanted, sizeof rows)) {
+        for (size_t i = 0; i < prefetches.size(); ++i) {
+            if (prefetches.collect(reader, i, ignored) && wanted &&
+                !std::memcmp(prefetches.key(i), wanted, sizeof rows)) {
                 // A subsequent prefetch may reuse this slot before collect().
-                std::memcpy(raw, prefetch_raw[i], (size_t) PLE_N_HEADS * rb);
+                std::memcpy(raw, prefetches.raw(i, rb), (size_t) PLE_N_HEADS * rb);
                 ready = true;
             }
         }
-        n_prefetch = 0;
+        prefetches.clear();
         return ready;
     }
     float scale = 1.0f;               // the FP8 table's one scale
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
-    void decode(const uint8_t* row, float* out160) const { fmt->dequant(row, scale, out160); }
+    static void decode_cp2(const uint8_t* row, float, float* out) {
+        strata::ngram::ple_cp2_dequantize_row(row, PLE_HEAD_DIM, out);
+    }
+    decltype(PleFormatInfo::dequant) dequant = fmt->dequant;
+    void decode(const uint8_t* row, float* out160) const { dequant(row, scale, out160); }
     void decode_mmap_rows16(const uint32_t* rows16, float* out2560) const {
         if (data == nullptr) {
             std::memset(out2560, 0, (size_t) PLE_N_HEADS * PLE_HEAD_DIM * sizeof(float));
@@ -502,6 +507,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->scale = (float) s->num();
     }
     impl_->fmt = fmt;
+    impl_->dequant = fmt->dequant;
     impl_->rb = fmt->row_bytes;
     // PleReader's row_bytes has been a runtime parameter since the FP8 table (160 B rows) needed it; Q5_0's
     // 110 B rows go through the exact same generic path (ple_reader_test --selftest covers both 90 and 110 B
@@ -541,6 +547,32 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         close();
         return false;
     }
+    // The original Q8_0 GGUF is still the source of truth for shape and offset.
+    // CP2 is a separate, lossy, explicit Direct-only format, never a GGUF type.
+    const char* cp2 = std::getenv("STRATA_PLE_CP2_PATH");
+    const bool use_cp2 = cp2 && *cp2;
+    if (use_cp2) {
+#ifdef __linux__
+        constexpr uint64_t cp2_rb = strata::ngram::ple_cp2_row_bytes(PLE_HEAD_DIM);
+        static_assert(cp2_rb <= PLE_ROW_BYTES_MAX);
+        uint64_t available = 0, total = 0;
+        if (io.mode != PleIo::Direct || fmt->id != PleFormat::Q8_0) {
+            err = "STRATA_PLE_CP2_PATH requires a Q8_0 table and --ple-io direct (not mmap/ram)";
+        } else if (!strata::platform::linux_mem_tune::read_meminfo(available, total)) {
+            err = "CP2: cannot determine available host RAM budget";
+        } else {
+            const uint64_t limit = std::min(available, io.cp2_available_bytes);
+            const uint64_t bytes = impl_->n_rows * cp2_rb;   // Q8_0 byte count validated above
+            const uint64_t headroom = std::min<uint64_t>(2ull << 30, bytes);
+            if (bytes > limit || limit - bytes < headroom)
+                err = "CP2 table plus headroom exceeds the available host RAM budget";
+            else err.clear();
+        }
+#else
+        err = "native STRATA_PLE_CP2_PATH requires Linux";
+#endif
+        if (!err.empty()) { close(); return false; }
+    }
     impl_->data = impl_->file->tensor_data(*t);        // only a table that fits the file is mapped
     if (io.mode == PleIo::Direct) {
         // The parse above is the validated source of the offset; the mapping itself is not kept, so no page of
@@ -553,9 +585,15 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->file = nullptr;
         impl_->data = nullptr;
         if (!impl_->reader.open(gguf_path, table_offset, n_rows, io.max_inflight, io.cache_rows, err, io.io_thread,
-                                impl_->rb)) {
+                                impl_->rb, use_cp2 ? PLE_HEAD_DIM : 0)) {
             close();
             return false;
+        }
+        if (use_cp2) {
+            impl_->rb = impl_->reader.row_bytes();
+            impl_->dequant = Impl::decode_cp2;
+            impl_->path = cp2;
+            impl_->table_offset = sizeof(strata::ngram::PleCp2FileHeader);
         }
         impl_->reader.set_keepalive(io.keepalive_ms, io.keepalive_window_s);
         impl_->n_rows = n_rows;
@@ -681,15 +719,25 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
     if (rows16 == nullptr) return;
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->mode == PleIo::Direct && impl_->reader.is_open()) {
-        for (size_t i = 0; i < impl_->n_prefetch; ++i)
-            if (std::memcmp(impl_->prefetch_keys[i], rows16, sizeof(uint32_t) * PLE_N_HEADS) == 0) return;
-        if (impl_->n_prefetch >= Impl::kMaxPrefetch) impl_->drain_prefetches();
-        const size_t slot = impl_->n_prefetch++;
-        std::memcpy(impl_->prefetch_keys[slot], rows16, sizeof(uint32_t) * PLE_N_HEADS);
-        impl_->prefetch_tickets[slot] = impl_->reader.issue(impl_->prefetch_keys[slot], PLE_N_HEADS, impl_->prefetch_raw[slot]);
+        if (!impl_->prefetches.append(impl_->reader, rows16, 1, impl_->rb)) {
+            impl_->drain_prefetches();
+            (void) impl_->prefetches.append(impl_->reader, rows16, 1, impl_->rb);
+        }
         return;
     }
     impl_->prefetch_mmap_rows16(rows16);
+}
+
+void PleTable::prefetch_batch(const uint32_t* rows, size_t n_tokens) {
+    if (!rows || !n_tokens || n_tokens > std::numeric_limits<size_t>::max() / PLE_N_HEADS) return;
+    {
+        std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+        if (impl_->mode == PleIo::Direct && impl_->reader.is_open() &&
+            impl_->prefetches.append(impl_->reader, rows, n_tokens, impl_->rb))
+            return;
+    }
+    // Keep the original mmap, oversized window and full-store behavior.
+    for (size_t t = 0; t < n_tokens; ++t) prefetch_rows(rows + t * PLE_N_HEADS);
 }
 
 void PleTable::close() {
@@ -709,6 +757,7 @@ void PleTable::close() {
     impl_->n_rows = 0;
     impl_->rb = PLE_ROW_BYTES;
     impl_->fmt = &ple_format_info(PleFormat::IQ4_NL);
+    impl_->dequant = impl_->fmt->dequant;
     impl_->scale = 1.0f;
     impl_->bytes_read = 0;
 }
@@ -731,7 +780,7 @@ bool PleTable::unlock() {
     impl_->locked_linux_tune = false;
     return true;
 }
-const char* PleTable::format() const { return impl_->fmt->name; }
+const char* PleTable::format() const { return impl_->dequant == Impl::decode_cp2 ? "CP2" : impl_->fmt->name; }
 PleIo PleTable::mode() const { return impl_->mode; }
 uint64_t PleTable::rows() const { return impl_->n_rows; }
 uint64_t PleTable::table_bytes() const { return impl_->n_rows * (uint64_t) impl_->rb; }
@@ -771,7 +820,7 @@ bool PleTable::issue(const uint32_t* rows16) {
     if (impl_->pending) return false;
     std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
     if (impl_->mode == PleIo::Direct) {
-        impl_->pending_ready = impl_->n_prefetch && impl_->drain_prefetches(rows16);
+        impl_->pending_ready = impl_->prefetches.size() && impl_->drain_prefetches(rows16);
         if (!impl_->pending_ready)
             impl_->ticket = impl_->reader.issue(impl_->rows, PLE_N_HEADS, impl_->raw);
         impl_->pending = true;
@@ -804,7 +853,8 @@ bool PleTable::collect(float* out2560, std::string& err) {
     return true;
 }
 
-bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
+bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err, bool* packed_q8) {
+    if (packed_q8) *packed_q8 = false;
     if (n_tokens == 0) return true;
     if (rows == nullptr || out == nullptr) { err = "PleTable::gather_batch: null buffer"; return false; }
     if (n_tokens > std::numeric_limits<size_t>::max() / PLE_N_HEADS / PLE_HEAD_DIM / sizeof(float)) {
@@ -817,31 +867,27 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     if (impl_->mode == PleIo::Direct) {
         // Speculation can change the chosen window after read-ahead.
         // Keep exact hits even when some other tokens were not prefetched.
-        const size_t prefetched = impl_->n_prefetch;
-        if (prefetched && n_tokens <= Impl::kMaxPrefetch) {
+        if (impl_->prefetches.size() && n_tokens <= Impl::kMaxPrefetch) {
             size_t matched[Impl::kMaxPrefetch];
             bool used[Impl::kMaxPrefetch] = {};
-            size_t misses = 0;
-            for (size_t t = 0; t < n_tokens; ++t) {
-                size_t i = 0;
-                while (i < prefetched &&
-                       std::memcmp(impl_->prefetch_keys[i], rows + t * PLE_N_HEADS,
-                                   sizeof(uint32_t) * PLE_N_HEADS) != 0) ++i;
-                matched[t] = i;   // duplicate requests may share one immutable prefetch slot
-                if (i < prefetched) used[i] = true;
-                else ++misses;
-            }
+            // Keep old and new I/O outstanding together for a partial hit.
+            // A full store falls back to the existing miss-buffer path.
+            const char* extend = std::getenv("STRATA_PLE_PARTIAL_PREFETCH");
+            const size_t misses = impl_->prefetches.match_window(
+                impl_->reader, rows, n_tokens, impl_->rb,
+                extend && std::strcmp(extend, "1") == 0, matched, used);
+            const size_t prefetched = impl_->prefetches.size();
             if (misses < n_tokens) {
                 bool collect_ok = true;
                 for (size_t i = 0; i < prefetched; ++i) {
                     std::string ignored;
                     // An all-hit batch retains the original error policy. A
                     // partial batch can retry through the ordinary gather.
-                    if (!impl_->reader.collect(impl_->prefetch_tickets[i], !misses && collect_ok ? err : ignored) &&
+                    if (!impl_->prefetches.collect(impl_->reader, i, !misses && collect_ok ? err : ignored) &&
                         (!misses || used[i]))
                         collect_ok = false;
                 }
-                impl_->n_prefetch = 0;
+                impl_->prefetches.clear();
                 if (!collect_ok && !misses) return false;
                 if (collect_ok) {
                     uint8_t* missing_raw = nullptr;
@@ -860,7 +906,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                     const bool do_check = Impl::check_on();
                     size_t new_slot = 0;
                     for (size_t t = 0; t < n_tokens; ++t) {
-                        const uint8_t* slot_raw = matched[t] < prefetched ? impl_->prefetch_raw[matched[t]]
+                        const uint8_t* slot_raw = matched[t] < prefetched ? impl_->prefetches.raw(matched[t], impl_->rb)
                             : missing_raw + new_slot++ * PLE_N_HEADS * impl_->rb;
                         for (int h = 0; h < PLE_N_HEADS; ++h) {
                             if (h + 2 < PLE_N_HEADS) prefetch_row_l1(slot_raw + (size_t) (h + 2) * impl_->rb);
@@ -877,14 +923,56 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                 }
             }
         }
-        if (impl_->n_prefetch) impl_->drain_prefetches();
+        if (impl_->prefetches.size()) impl_->drain_prefetches();
         if (impl_->rb == 0 || n > std::numeric_limits<size_t>::max() / impl_->rb) {
             err = "PleTable::gather_batch: raw buffer size overflow";
             return false;
         }
+        // Both Direct gather arms share the same dequantization loop.
+        // Diagnostic check_row mutates check_reports, so never run it in parallel.
+        const bool do_check = Impl::check_on();
+        const char* parallel = std::getenv("STRATA_PLE_DIRECT_PARALLEL_DECODE");
+        const bool use_parallel = parallel && std::strcmp(parallel, "1") == 0 &&
+                                  !do_check && impl_->dequant != Impl::decode_cp2;
+        auto decode_raw_rows = [&](size_t at, size_t count, const uint8_t* raw) {
+            auto range = [&](size_t lo, size_t hi) {
+                for (size_t i = lo; i < hi; ++i) {
+                    if (i + 2 < hi) prefetch_row_l1(raw + (i + 2) * impl_->rb);
+                    float* dst = out + (at + i) * PLE_HEAD_DIM;
+                    const uint8_t* src = raw + i * impl_->rb;
+                    impl_->decode(src, dst);
+                    if (do_check) impl_->check_row("gather_batch", rows[at + i], src, dst);
+                }
+            };
+            if (use_parallel && count >= 2048)
+                strata::ngram::parallel_ple_decode(ple_gather_pool(), count, range);
+            else
+                range(0, count);
+        };
+        // Experiment: bounded double-buffered Direct I/O. Leave diagnostic,
+        // CP2/RAM, short and oversized-reader-limit requests on the old path.
+        constexpr size_t kStreamRows = 4096;
+        const char* streamed = std::getenv("STRATA_PLE_STREAM_GATHER");
+        if (streamed && std::strcmp(streamed, "1") == 0 && n > kStreamRows &&
+            n <= UINT32_MAX && !do_check && !impl_->reader.has_ram_table() &&
+            impl_->dequant != Impl::decode_cp2) {
+            const bool ok = strata::ngram::stream_ple_gather(
+                impl_->reader, rows, n, impl_->rb, kStreamRows,
+                [&](size_t at, size_t count, const uint8_t* raw) {
+                    decode_raw_rows(at, count, raw);
+                    strata::core::progress_beat();
+                }, err);
+            if (ok) impl_->bytes_read += (uint64_t) n * impl_->rb;
+            return ok;
+        }
+        // CP2 may identify its source as Q8_0 but replaces the decoder and physical rows.
+        const bool direct_q8 = packed_q8 && n_tokens > Impl::kMaxPrefetch && impl_->fmt->id == PleFormat::Q8_0 &&
+                               impl_->rb == PLE_ROW_BYTES_Q8_0 && impl_->dequant == impl_->fmt->dequant && !Impl::check_on();
         std::vector<uint8_t> prompt_raw;
         uint8_t* raw;
-        if (n_tokens <= Impl::kMaxPrefetch) {
+        if (direct_q8) {
+            raw = reinterpret_cast<uint8_t*>(out);
+        } else if (n_tokens <= Impl::kMaxPrefetch) {
             raw = impl_->decode_buffer(n);
         } else {
             prompt_raw.resize(n * impl_->rb);
@@ -892,12 +980,12 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         }
         const auto ticket = impl_->reader.issue(rows, n, raw);
         if (!impl_->reader.collect(ticket, err)) return false;
-        const bool do_check = Impl::check_on();
-        for (size_t i = 0; i < n; ++i) {
-            if (i + 2 < n) prefetch_row_l1(raw + (i + 2) * impl_->rb);
-            impl_->decode(raw + i * impl_->rb, out + i * PLE_HEAD_DIM);
-            if (do_check) impl_->check_row("gather_batch", rows[i], raw + i * impl_->rb, out + i * PLE_HEAD_DIM);
+        if (direct_q8) {
+            impl_->bytes_read += (uint64_t) n * impl_->rb;
+            *packed_q8 = true;
+            return true;
         }
+        decode_raw_rows(0, n, raw);
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }
@@ -1070,6 +1158,11 @@ std::string PleTable::io_report() const {
                   (unsigned long long) s.reads, (double) s.bytes / 1e6, s.percentile(0.5), s.percentile(0.99),
                   s.wait_us / 1000.0, s.submit_us / 1000.0, (unsigned long long) impl_->reader.cache_size(),
                   (unsigned long long) impl_->reader.cache_capacity());
+    if (s.retired_page_hits > 0 && n > 0 && n < (int) sizeof buf) {
+        const int added = std::snprintf(buf + n, sizeof buf - (size_t) n, ", %llu rows reused from completed I/O slots",
+                                        (unsigned long long) s.retired_page_hits);
+        if (added > 0) n += added;
+    }
     if (s.keepalive_reads > 0 && n > 0 && n < (int) sizeof buf)
         std::snprintf(buf + n, sizeof buf - (size_t) n, ", SSD kept awake by %llu reads (slowest %.1f ms)",
                       (unsigned long long) s.keepalive_reads, s.keepalive_us_max / 1000.0);

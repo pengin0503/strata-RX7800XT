@@ -134,11 +134,12 @@ __global__ void __launch_bounds__(CH, 4) gdn_chunk_cumsum_kernel(
 //   P[t][s] = exp(c_t - c_s) (q_t . k_s)          for s <= t  (the output sum)
 #if defined(__HIPCC__)
 // RDNA 3 (gfx1101) has a 64 KiB (65,536 B) LDS ceiling: SP = S (128) keeps 2 * 64 * 128 * 4 == 65,536 B exact,
-// and XOR bank swizzle (col ^ (row & 31)) eliminates 32-bank conflicts on both staging and row-strided reads.
+// and 16-byte-aligned 4-float XOR bank swizzle (col ^ ((row << 2) & 28)) preserves float4 alignment for
+// ds_write_b128/ds_read_b128 while eliminating 32-bank conflicts across all 8 quarter-wave lanes.
 constexpr int kKktSp = S;
-constexpr int kKktSwizzleMask = ((S & -S) >= 32) ? 31 : ((S & -S) - 1);
+constexpr int kKktSwizzleMask = (((S & -S) >= 32) ? 31 : ((S & -S) - 1)) & ~3;
 static_assert(S % 4 == 0 && C % 4 == 0 && NS % 4 == 0, "gdn_chunk float4 staging requires S, C, NS divisible by 4");
-__device__ __forceinline__ int kkt_swizzle(int row, int col) { return col ^ (row & kKktSwizzleMask); }
+__device__ __forceinline__ int kkt_swizzle(int row, int col) { return col ^ ((row << 2) & kKktSwizzleMask); }
 #else
 constexpr int kKktSp = S + 1;
 __device__ __forceinline__ int kkt_swizzle(int /*row*/, int col) { return col; }
@@ -156,6 +157,14 @@ __device__ __forceinline__ float kkt_dot_swizzled(const float* __restrict__ a, i
     const int base_b = row_b * kKktSp;
 #pragma unroll 4
     for (int i = 0; i < S; i += 4) {
+#if defined(__HIPCC__)
+        const float4 a4 = *reinterpret_cast<const float4*>(&a[base_a + kkt_swizzle(row_a, i)]);
+        const float4 b4 = *reinterpret_cast<const float4*>(&b[base_b + kkt_swizzle(row_b, i)]);
+        p0 = fmaf(a4.x, b4.x, p0);
+        p1 = fmaf(a4.y, b4.y, p1);
+        p0 = fmaf(a4.z, b4.z, p0);
+        p1 = fmaf(a4.w, b4.w, p1);
+#else
         const float a0 = a[base_a + kkt_swizzle(row_a, i + 0)];
         const float b0 = b[base_b + kkt_swizzle(row_b, i + 0)];
         const float a1 = a[base_a + kkt_swizzle(row_a, i + 1)];
@@ -168,8 +177,49 @@ __device__ __forceinline__ float kkt_dot_swizzled(const float* __restrict__ a, i
         p1 = fmaf(a1, b1, p1);
         p0 = fmaf(a2, b2, p0);
         p1 = fmaf(a3, b3, p1);
+#endif
     }
     return p0 + p1;
+}
+
+// Fused (qs[t] . ks[s], ks[t] . ks[s]) dot-product: reuses ks[s] LDS loads once instead of twice (bit-exact FMA parity).
+__device__ __forceinline__ void kkt_dot_qk_kk_swizzled(const float* __restrict__ qs, const float* __restrict__ ks,
+                                                       int row_t, int row_s, float& qk_out, float& kk_out) {
+    float qp0 = 0.0f, qp1 = 0.0f, kp0 = 0.0f, kp1 = 0.0f;
+    const int base_t = row_t * kKktSp;
+    const int base_s = row_s * kKktSp;
+#pragma unroll 4
+    for (int i = 0; i < S; i += 4) {
+#if defined(__HIPCC__)
+        const int off_t = base_t + kkt_swizzle(row_t, i);
+        const float4 qt4 = *reinterpret_cast<const float4*>(&qs[off_t]);
+        const float4 kt4 = *reinterpret_cast<const float4*>(&ks[off_t]);
+        const float4 ks4 = *reinterpret_cast<const float4*>(&ks[base_s + kkt_swizzle(row_s, i)]);
+        qp0 = fmaf(qt4.x, ks4.x, qp0);
+        qp1 = fmaf(qt4.y, ks4.y, qp1);
+        qp0 = fmaf(qt4.z, ks4.z, qp0);
+        qp1 = fmaf(qt4.w, ks4.w, qp1);
+        kp0 = fmaf(kt4.x, ks4.x, kp0);
+        kp1 = fmaf(kt4.y, ks4.y, kp1);
+        kp0 = fmaf(kt4.z, ks4.z, kp0);
+        kp1 = fmaf(kt4.w, ks4.w, kp1);
+#else
+        const float ks0 = ks[base_s + kkt_swizzle(row_s, i + 0)];
+        const float ks1 = ks[base_s + kkt_swizzle(row_s, i + 1)];
+        const float ks2 = ks[base_s + kkt_swizzle(row_s, i + 2)];
+        const float ks3 = ks[base_s + kkt_swizzle(row_s, i + 3)];
+        qp0 = fmaf(qs[base_t + kkt_swizzle(row_t, i + 0)], ks0, qp0);
+        qp1 = fmaf(qs[base_t + kkt_swizzle(row_t, i + 1)], ks1, qp1);
+        qp0 = fmaf(qs[base_t + kkt_swizzle(row_t, i + 2)], ks2, qp0);
+        qp1 = fmaf(qs[base_t + kkt_swizzle(row_t, i + 3)], ks3, qp1);
+        kp0 = fmaf(ks[base_t + kkt_swizzle(row_t, i + 0)], ks0, kp0);
+        kp1 = fmaf(ks[base_t + kkt_swizzle(row_t, i + 1)], ks1, kp1);
+        kp0 = fmaf(ks[base_t + kkt_swizzle(row_t, i + 2)], ks2, kp0);
+        kp1 = fmaf(ks[base_t + kkt_swizzle(row_t, i + 3)], ks3, kp1);
+#endif
+    }
+    qk_out = qp0 + qp1;
+    kk_out = kp0 + kp1;
 }
 
 #if defined(__HIPCC__)
@@ -201,6 +251,11 @@ __global__ void __launch_bounds__(kKktThreads, kKktMinBlocks) gdn_chunk_kkt_kern
         const int t = i4 / (S / 4), j = (i4 % (S / 4)) * 4;
         const float4 kv = strata::kernels::kv_load_f4<NT_STREAM>(reinterpret_cast<const float4*>(kh + (size_t) t * C + j));
         const float4 qv = strata::kernels::kv_load_f4<NT_STREAM>(reinterpret_cast<const float4*>(qh_ + (size_t) t * C + j));
+#if defined(__HIPCC__)
+        const int off = t * SP + kkt_swizzle(t, j);
+        *reinterpret_cast<float4*>(&ks[off]) = kv;
+        *reinterpret_cast<float4*>(&qs[off]) = qv;
+#else
         ks[t * SP + kkt_swizzle(t, j + 0)] = kv.x;
         ks[t * SP + kkt_swizzle(t, j + 1)] = kv.y;
         ks[t * SP + kkt_swizzle(t, j + 2)] = kv.z;
@@ -209,6 +264,7 @@ __global__ void __launch_bounds__(kKktThreads, kKktMinBlocks) gdn_chunk_kkt_kern
         qs[t * SP + kkt_swizzle(t, j + 1)] = qv.y;
         qs[t * SP + kkt_swizzle(t, j + 2)] = qv.z;
         qs[t * SP + kkt_swizzle(t, j + 3)] = qv.w;
+#endif
     }
     STRATA_HIP_LDS_BARRIER();
     float* Ap = A + ((size_t) ch * HV + hh) * CH * CH;
@@ -221,9 +277,13 @@ __global__ void __launch_bounds__(kKktThreads, kKktMinBlocks) gdn_chunk_kkt_kern
         const int t = (c <= r) ? r : (CH - 1 - r);
         const int s = (c <= r) ? c : (CH - 1 - c);
         const float dec = gdn_safe_exp(__ldg(gcum + (base + t) * HV + hh) - __ldg(gcum + (base + s) * HV + hh));
-        Pp[t * CH + s] = gdn_sanitize_finite(kkt_dot_swizzled(qs, t, ks, s) * dec);
         if (s < t) {
-            Ap[t * CH + s] = gdn_sanitize_finite(kkt_dot_swizzled(ks, t, ks, s) * dec * __ldg(beta + (base + t) * HV + hh));
+            float qk_dot = 0.0f, kk_dot = 0.0f;
+            kkt_dot_qk_kk_swizzled(qs, ks, t, s, qk_dot, kk_dot);
+            Pp[t * CH + s] = gdn_sanitize_finite(qk_dot * dec);
+            Ap[t * CH + s] = gdn_sanitize_finite(kk_dot * dec * __ldg(beta + (base + t) * HV + hh));
+        } else {
+            Pp[t * CH + s] = gdn_sanitize_finite(kkt_dot_swizzled(qs, t, ks, s) * dec);
         }
     }
     if (threadIdx.x < (CH / 2)) {
@@ -609,13 +669,8 @@ struct Ws {
     }
 };
 
-Ws& ws() {
+Ws& ws(int dev) {
     static thread_local Ws w[8];
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) {
-        cudaGetLastError();
-        dev = 0;
-    }
     if (dev < 0 || dev >= 8) dev = 0;
     return w[dev];
 }
@@ -707,7 +762,7 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
     }
     const bool use_wmma = wmma_ok && forced != 2 && dev >= 0 && dev < 64 &&
                           wmma_attr[dev].load(std::memory_order_relaxed);
-    Ws& w = ws();
+    Ws& w = ws(dev);
     const size_t chunks_total = (size_t) (T64 / CH);
     w.ensure(chunks_total < SEG ? (chunks_total ? chunks_total : 1) : SEG, cs);
     const char* prof_env = std::getenv("STRATA_GDN_CHUNK_PROF"); bool prof = prof_env != nullptr && prof_env[0] != '\0' && prof_env[0] != '0';

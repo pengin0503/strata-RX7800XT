@@ -45,7 +45,13 @@ class QueueKeepAlive(unittest.TestCase):
         self.svc.fifo.release()
         rest = r.read()
         self.assertIn(b"[DONE]", rest)
-        self.assertIn(b'"finish_reason": "stop"', rest)     # the answer ran once the turn was free
+        # Both compact and spaced JSON are valid SSE. Verify the terminal
+        # choice, not a substring that may be part of an earlier text delta.
+        data = [line[5:].strip() for line in rest.splitlines() if line.startswith(b"data:")]
+        self.assertEqual(data[-1], b"[DONE]")
+        finishes = [choice["finish_reason"] for frame in data[:-1]
+                    for choice in json.loads(frame)["choices"] if choice.get("finish_reason") is not None]
+        self.assertEqual(finishes, ["stop"])
         self.assertEqual(self.svc.status["queued"], 0)
 
     def test_a_request_cancelled_while_queued_never_takes_the_turn(self):
@@ -71,6 +77,9 @@ class QueueKeepAlive(unittest.TestCase):
         next(run)
         run.close()
         self.assertEqual(self.svc.status["queued"], 0)
+        self.assertEqual(self.svc.terminal_events[-1]["event"], "disconnected")
+        self.assertTrue(self.svc.fifo.locked())
+        self.assertEqual(self.svc.totals["requests"], 0)
 
 
 if __name__ == "__main__":

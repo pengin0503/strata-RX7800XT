@@ -1,6 +1,7 @@
 // src/ngram/ple_reader_test.cpp - plan v0.3 P2: the direct SSD row reader against ground truth.
 //
 //   ple_reader_test --selftest [--dir D]        synthetic table file; CPU and disk only, no model, no GPU
+//   ple_reader_test --q8-transfer-time FILE   warm direct Q8 host staging only; see docs/SWIFT_Q4LITE_AB.md
 //   ple_reader_test --gguf SHARD2 [--rows N]    the real table: Direct vs Mmap bytes for N random rows (+ the
 //                                               16 rows of every token in --tokens FILE), with read latencies
 //
@@ -12,6 +13,7 @@
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/platform/direct_file.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -261,9 +263,110 @@ void format_round_trip(const std::string& dir, const k::PleFormatInfo& f, uint32
                 bad += std::memcmp(bo.data() + i * k::PLE_HEAD_DIM, ref, sizeof ref) != 0;
             }
             CHECK(bad == 0, "%s: %s: gather_batch differs in %zu rows", f.name, name, bad);
+            // The transfer opt-in must report the actual layout, not the requested one.
+            // The preceding ticket, out-of-range row and final straddling rows all use the same reader.
+            const char* checking = std::getenv("STRATA_PLE_CHECK");
+            const bool direct_q8 = mode == k::PleIo::Direct && f.id == k::PleFormat::Q8_0 &&
+                                   !(checking && std::atoi(checking));
+            std::vector<float> dest(bo.size() + 2, -987.5f);
+            bool packed = !direct_q8;
+            if (direct_q8) {
+                CHECK(t.issue(rows16), "Q8 pending issue");
+                packed = true;
+                CHECK(!t.gather_batch(br.data(), nt, dest.data() + 1, e2, &packed) && !packed, "pending row accepted or marked packed");
+                CHECK(t.collect(dest.data() + 1, e2) && !std::memcmp(dest.data() + 1, tok, sizeof tok), "pending row lost");
+                t.prefetch_rows(br.data());
+                CHECK(t.gather_batch(br.data(), 1, dest.data() + 1, e2, &packed) && !packed &&
+                      !std::memcmp(dest.data() + 1, bo.data(), sizeof tok), "short prefetch layout");
+                t.prefetch_rows(br.data() + 16);
+                br[5000] = rows + 7;
+            }
+            const auto before = t.bytes_read();
+            CHECK(t.gather_batch(br.data(), nt, dest.data() + 1, e2, &packed), "%s: transfer: %s", f.name, e2.c_str());
+            CHECK(packed == direct_q8, "%s: %s: wrong transfer layout", f.name, name);
+            if (packed) {
+                CHECK(t.bytes_read() - before == nr * f.row_bytes, "Q8 bytes_read mismatch");
+                const auto* bytes = reinterpret_cast<const uint8_t*>(dest.data() + 1);
+                for (size_t i = 0; i < nr && !g_fail; ++i) {
+                    if (br[i] >= rows) std::memset(raw.data(), 0, f.row_bytes);
+                    else expected_row(br[i], f.row_bytes, raw.data());
+                    CHECK(!std::memcmp(bytes + i * f.row_bytes, raw.data(), f.row_bytes), "Q8 row %zu changed", i);
+                }
+                CHECK(dest[1 + nr * f.row_bytes / sizeof(float)] == -987.5f, "Q8 wrote past packed end");
+            } else if (!direct_q8) {
+                CHECK(!std::memcmp(dest.data() + 1, bo.data(), bo.size() * sizeof(float)), "%s: FP32 fallback differs", f.name);
+            }
+            CHECK(dest.front() == -987.5f && dest.back() == -987.5f, "transfer guard overwritten");
         }
     }
+#if defined(__linux__)
+    // Lose the last byte *after* opening a valid table. A failed ticket must not publish even
+    // some valid rows or leave the preceding slot's packed flag set for the next gather.
+    if (f.id == k::PleFormat::Q8_0 && !std::getenv("STRATA_PLE_RAM_NOPIN")) {
+        k::PleTable t;
+        std::string err;
+        k::PleIoOptions io;
+        io.cache_rows = 0;
+        CHECK(t.open(path, err, io), "Q8 short-read fixture: %s", err.c_str());
+        if (t.is_open()) {
+            std::filesystem::resize_file(path, std::filesystem::file_size(path) - 1);
+            std::vector<uint32_t> ids(32 * k::PLE_N_HEADS, 0);
+            ids.back() = rows - 1;
+            std::vector<float> dst(ids.size() * k::PLE_HEAD_DIM);
+            const auto before = t.bytes_read();
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                bool packed = true;
+                err.clear();
+                CHECK(!t.gather_batch(ids.data(), 32, dst.data(), err, &packed) && !packed &&
+                      !err.empty() && t.bytes_read() == before, "published a failed direct Q8 batch");
+            }
+        }
+    }
+#endif
     std::filesystem::remove(path);
+}
+
+// Time the exact reader-to-host-buffer path on a deliberately warm, bounded working set.
+// This is not disk throughput or GPU speed. Recheck every raw row against the FP32 control.
+int q8_transfer_time(const std::string& path) {
+    k::PleTable t;
+    k::PleIoOptions io;
+    io.cache_rows = 4096;
+    std::string err;
+    if (!t.open(path, err, io) || std::strcmp(t.format(), "Q8_0") != 0 || t.rows() < 2048) {
+        std::fprintf(stderr, "expected a Q8_0 table with >=2048 rows: %s\n", err.c_str());
+        return 1;
+    }
+    constexpr size_t nr = 16384 * k::PLE_N_HEADS;
+    std::mt19937 rng(19);
+    std::vector<uint32_t> ids(nr);
+    for (auto& id : ids) id = rng() % 2048;
+    std::vector<float> out[2] = {std::vector<float>(nr * k::PLE_HEAD_DIM), std::vector<float>(nr * k::PLE_HEAD_DIM)};
+    std::vector<double> us[2];
+    for (int pair = 0; pair <= 10; ++pair) for (int run = 0; run < 2; ++run) {
+        const int arm = (pair + run) % 2;
+        bool packed = false;
+        const double start = now_us();
+        if (!t.gather_batch(ids.data(), 16384, out[arm].data(), err, arm ? &packed : nullptr) || packed != bool(arm)) {
+            std::fprintf(stderr, "unexpected Q8 layout or gather failure: %s\n", err.c_str());
+            return 1;
+        }
+        if (pair) us[arm].push_back(now_us() - start);
+    }
+    const auto& fmt = k::ple_format_info(k::PleFormat::Q8_0);
+    const auto* bytes = reinterpret_cast<const uint8_t*>(out[1].data());
+    for (size_t i = 0; i < nr; ++i) {
+        float row[k::PLE_HEAD_DIM];
+        fmt.dequant(bytes + i * fmt.row_bytes, 1.0f, row);
+        if (std::memcmp(row, out[0].data() + i * k::PLE_HEAD_DIM, sizeof row)) {
+            std::fprintf(stderr, "Q8 row %zu mismatch\n", i);
+            return 1;
+        }
+    }
+    for (auto& times : us) std::sort(times.begin(), times.end());
+    std::printf("host only, warm 10 pairs, %zu rows checked; medians: FP32 %zu B %.1f us, Q8_0 %zu B %.1f us\n",
+                nr, out[0].size() * sizeof(float), (us[0][4] + us[0][5]) / 2, nr * fmt.row_bytes, (us[1][4] + us[1][5]) / 2);
+    return 0;
 }
 
 /// A table whose header does not match the file is refused with a message, never read past its end (#865): one row
@@ -375,7 +478,10 @@ void prefetched_keys_are_reused(const std::string& dir) {
             std::string err;
             if (!t.open(path, err, io)) { CHECK(false, "direct open: %s", err.c_str()); return; }
             const auto pr = keys(cases[c].pre), wr = keys(cases[c].want);
-            for (size_t i = 0; i < cases[c].pre.size(); ++i) t.prefetch_rows(pr.data() + i * k::PLE_N_HEADS);
+            // Exercise individual prefetches and grouped tickets without
+            // doubling the existing cache/worker matrix.
+            if (worker) t.prefetch_batch(pr.data(), cases[c].pre.size());
+            else for (size_t i = 0; i < cases[c].pre.size(); ++i) t.prefetch_rows(pr.data() + i * k::PLE_N_HEADS);
             const uint64_t rq = requests(t), by = t.bytes_read();
             const float sentinel = -12345.5f;
             std::vector<float> out(refs[c].size() + 2, sentinel);
@@ -390,6 +496,30 @@ void prefetched_keys_are_reused(const std::string& dir) {
             CHECK(out.front() == sentinel && out.back() == sentinel, "%s: wrote outside the output", cases[c].name);
         }
     }
+    // Four distinct 16-row keys all start inside the same 4 KiB page.
+    // With cache off, separate tickets cannot deduplicate across tokens.
+    // A group should fetch that page only once and preserve exact decoded values.
+    std::vector<uint32_t> clustered(4 * k::PLE_N_HEADS);
+    for (size_t i = 0; i < clustered.size(); ++i) clustered[i] = (uint32_t) (i % 4 + i / k::PLE_N_HEADS * 4);
+    std::vector<float> separate(4 * tok), grouped(4 * tok);
+    for (bool batch : {false, true}) {
+        k::PleTable t;
+        k::PleIoOptions io;
+        io.mode = k::PleIo::Direct;
+        io.cache_rows = 0;
+        io.io_thread = false;
+        io.keepalive_ms = 0;
+        std::string err;
+        if (!t.open(path, err, io)) { CHECK(false, "clustered direct open: %s", err.c_str()); return; }
+        if (batch) t.prefetch_batch(clustered.data(), 4);
+        else for (size_t i = 0; i < 4; ++i) t.prefetch_rows(clustered.data() + i * k::PLE_N_HEADS);
+        CHECK(t.gather_batch(clustered.data(), 4, batch ? grouped.data() : separate.data(), err), "clustered gather: %s", err.c_str());
+        unsigned long long read_count = 0;
+        const auto report = t.io_report();
+        CHECK(std::sscanf(report.c_str(), "ple io: %*u rows, %*f%% row-cache hits, %llu SSD reads", &read_count) == 1 &&
+              read_count == (batch ? 1u : 4u), "clustered read count %llu (%s)", read_count, report.c_str());
+    }
+    CHECK(std::memcmp(separate.data(), grouped.data(), grouped.size() * sizeof(float)) == 0, "grouped prefetch changed decoded output");
     if (g_fail == 0) std::printf("ple prefetched-key reuse (reordered, duplicated, subset), Direct vs Mmap bytes: OK\n");
 }
 
@@ -869,10 +999,12 @@ int main(int argc, char** argv) {
     bool direct_only = false;
     bool sync_submit = false;
     bool self = false;
+    std::string transfer_path;
     std::string make_path, make_fmt, ram_path;   // --make-table PATH FORMAT (uses --rows), --ram-time PATH
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--selftest") self = true;
+        else if (a == "--q8-transfer-time" && i + 1 < argc) transfer_path = argv[++i];
         else if (a == "--make-table" && i + 2 < argc) { make_path = argv[i + 1]; make_fmt = argv[i + 2]; i += 2; }
         else if (a == "--ram-time" && i + 1 < argc) ram_path = argv[++i];
         else if (a == "--dir" && i + 1 < argc) dir = argv[++i];
@@ -883,8 +1015,9 @@ int main(int argc, char** argv) {
         else if (a == "--direct-first") direct_first = true;
         else if (a == "--direct-only") direct_only = true;
         else if (a == "--sync") sync_submit = true;
-        else { std::fprintf(stderr, "usage: ple_reader_test --selftest [--dir D] | --gguf SHARD2 [--rows N] [--tokens F]\n"); return 2; }
+        else { std::fprintf(stderr, "usage: ple_reader_test --selftest [--dir D] | --q8-transfer-time FILE | --gguf SHARD2 [--rows N] [--tokens F]\n"); return 2; }
     }
+    if (!transfer_path.empty()) return q8_transfer_time(transfer_path);
     if (self) {
         // ng::ROW_BYTES (90, IQ4_NL, production default) and 110 (#296, OrcaRouter's Q5_0 PLE rows) through the
         // same generic row_bytes path -- see the comment on selftest().

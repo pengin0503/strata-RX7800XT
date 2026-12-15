@@ -3,13 +3,18 @@
 namespace {
 // Layer split: STRATA_PREFILL_HELP=1 lends the idle stage's GPU.
 bool split_help_env() {
-    const char* e = std::getenv("STRATA_PREFILL_HELP");
-    return e != nullptr && std::atoi(e) != 0;
+    static std::atomic<int> cached{-1};
+    return pf_env::cached_bool(cached, "STRATA_PREFILL_HELP", false);
 }
 // STRATA_PREFILL_HELP_FRAC sets the share for every T.
 double split_help_frac(int64_t T) {
-    const char* e = std::getenv("STRATA_PREFILL_HELP_FRAC");
-    const double fixed = e ? std::clamp(std::atof(e), 0.0, 1.0) : -1.0;
+    static std::atomic<double> cached{-2.0};
+    double fixed = cached.load(std::memory_order_acquire);
+    if (fixed < -1.5) {
+        const char* e = std::getenv("STRATA_PREFILL_HELP_FRAC");
+        fixed = (e != nullptr && e[0] != '\0') ? std::clamp(pf_env::parse_double(e, 0.0), 0.0, 1.0) : -1.0;
+        cached.store(fixed, std::memory_order_release);
+    }
     if (fixed >= 0.0) return fixed;
     const double f = std::min(0.45, 0.5 - (double) T / 16384.0);
     return f >= 0.3 ? f : 0.0;
@@ -149,7 +154,8 @@ bool peer_layer_i8_ok(int64_t l) {
 bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& err) {
     Impl& m = *impl_;
     if (peer == nullptr || !peer->valid()) { m.pp.reset(); return true; }
-    const bool host_route_ok = [] { const char* v = std::getenv("STRATA_PF_PEER_HOST"); return v == nullptr || std::atoi(v) != 0; }();
+    static std::atomic<int> peer_host_cache{-1};
+    const bool host_route_ok = pf_env::cached_bool(peer_host_cache, "STRATA_PF_PEER_HOST", true);
     if (!peer->p2p() && !host_route_ok) { err = "prefill peer: the two GPUs cannot access each other (no P2P)"; return false; }
     const MmqPlan& mp = mmq_plan();
     const auto& lay = strata::kernels::cpu::expert_layout();
@@ -192,8 +198,8 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
     const int64_t R = pp->cap_rows;
     if (hipEventCreateWithFlags(&pp->ev_in, hipEventDisableTiming) != hipSuccess) { err = "prefill peer: event"; return false; }
     if (!pp->p2p) {
-        const char* xv = std::getenv("STRATA_PF_PEER_XSTREAM");
-        if ((xv == nullptr || std::atoi(xv) != 0) &&
+        static std::atomic<int> peer_xs_cache{-1};
+        if (pf_env::cached_bool(peer_xs_cache, "STRATA_PF_PEER_XSTREAM", true) &&
             (hipStreamCreateWithFlags(&pp->x_stream, hipStreamNonBlocking) != hipSuccess ||
              hipEventCreateWithFlags(&pp->ev_x, hipEventDisableTiming) != hipSuccess)) {
             err = "prefill peer: copy stream";
@@ -207,12 +213,12 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
     bool ok = hipStreamCreateWithFlags(&pp->s, hipStreamNonBlocking) == hipSuccess &&
               hipEventCreateWithFlags(&pp->ev_done, hipEventDisableTiming) == hipSuccess;
     {
-        const char* v = std::getenv("STRATA_PF_PEER_COMPACT");
-        pp->compact = (v == nullptr || std::atoi(v) != 0) || !pp->p2p;
+        static std::atomic<int> peer_compact_cache{-1};
+        pp->compact = pf_env::cached_bool(peer_compact_cache, "STRATA_PF_PEER_COMPACT", true) || !pp->p2p;
     }
     {
-        const char* v = std::getenv("STRATA_PF_PEER_OUT_PIPE");
-        pp->out_pipe = (v == nullptr || std::atoi(v) != 0) || pp->compact;
+        static std::atomic<int> peer_out_pipe_cache{-1};
+        pp->out_pipe = pf_env::cached_bool(peer_out_pipe_cache, "STRATA_PF_PEER_OUT_PIPE", true) || pp->compact;
     }
     if (ok && pp->out_pipe) {
         ok = hipStreamCreateWithFlags(&pp->s_out, hipStreamNonBlocking) == hipSuccess;
@@ -250,18 +256,19 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
         for (int b = 0; b < 2 && ok; ++b) ok = hipEventCreateWithFlags(&pp->ev_dm[b], hipEventDisableTiming) == hipSuccess;
         const char* fs = std::getenv("STRATA_PF_PEER_STREAM");
         const double ps_default = (kPfOwnOnlyBuild && any_peer_i8) ? 0.0 : 0.35;
-        const double ps_raw = fs ? std::atof(fs) : ps_default;
+        const double ps_raw = fs ? pf_env::parse_double(fs, 0.0) : ps_default;
         pp->ps_frac = std::isfinite(ps_raw) ? std::clamp(ps_raw, 0.0, 1.0) : 0.0;
         if (pp->ps_frac > 0.0 && all_peer_layers && m.T_max >= stream_all_min()) {
             pp->RP = 48;
-            if (const char* pr = std::getenv("STRATA_PF_PEER_RING"); pr != nullptr) pp->RP = std::clamp(std::atoi(pr), 1, 256);
+            if (const char* pr = std::getenv("STRATA_PF_PEER_RING"); pr != nullptr) pp->RP = std::clamp(pf_env::parse_int(pr, 48), 1, 256);
             pp->pstage.assign((size_t) pp->RP, nullptr);
             pp->pcopied.assign((size_t) pp->RP, nullptr);
             pp->pused.assign((size_t) pp->RP, nullptr);
             pp->plive.assign((size_t) pp->RP, 0);
             ok = ok && hipStreamCreateWithFlags(&pp->s_cp, hipStreamNonBlocking) == hipSuccess;
+            uint8_t* pstage_base = ok ? (uint8_t*) take((size_t) pp->RP * (size_t) MAXBLOB()) : nullptr;
             for (int i = 0; ok && i < pp->RP; ++i) {
-                pp->pstage[(size_t) i] = (uint8_t*) take((size_t) MAXBLOB());
+                pp->pstage[(size_t) i] = pstage_base + (size_t) i * (size_t) MAXBLOB();
                 ok = ok && hipEventCreateWithFlags(&pp->pcopied[(size_t) i], hipEventDisableTiming) == hipSuccess &&
                      hipEventCreateWithFlags(&pp->pused[(size_t) i], hipEventDisableTiming) == hipSuccess;
             }
@@ -277,15 +284,15 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
     }
     const int64_t Rt = pp->cap_rows;
     if (!pp->p2p && pp->compact) {
-        const char* v = std::getenv("STRATA_PF_PEER_SUMS");
-        pp->sums = v == nullptr || std::atoi(v) != 0;
+        static std::atomic<int> peer_sums_cache{-1};
+        pp->sums = pf_env::cached_bool(peer_sums_cache, "STRATA_PF_PEER_SUMS", true);
     }
     if (pp->sums) {
-        const char* v = std::getenv("STRATA_PF_PEER_F16");
-        pp->f16 = (v == nullptr || std::atoi(v) != 0) && N % 8 == 0;
+        static std::atomic<int> peer_f16_cache{-1};
+        pp->f16 = pf_env::cached_bool(peer_f16_cache, "STRATA_PF_PEER_F16", true) && N % 8 == 0;
         if (pp->f16) pp->sum16 = (uint16_t*) take((size_t) m.T_max * N * 2);
-        const char* gv = std::getenv("STRATA_PF_PEER_GATHER");
-        pp->gather = gv == nullptr || std::atoi(gv) != 0;
+        static std::atomic<int> peer_gather_cache{-1};
+        pp->gather = pf_env::cached_bool(peer_gather_cache, "STRATA_PF_PEER_GATHER", true);
         if (pp->gather) {
             pp->adds_cap = 3 * (size_t) Rt + 2 * NE + 64;
             pp->adds = (int32_t*) take(pp->adds_cap * 4);
@@ -408,14 +415,26 @@ double g_pipe_req = -1.0;   // the `pipe=` request key; < 0: none
 double pipe_value() {
     if (g_pipe_req >= 0.0) return g_pipe_req;
     if (g_pipe >= 0.0) return g_pipe;
-    const char* v = std::getenv("STRATA_PREFILL_PIPE");
-    return (v != nullptr && v[0] != '\0') ? std::max(0.0, std::atof(v)) : 0.0;
+    static std::atomic<double> cached{-1.0};
+    double env_val = cached.load(std::memory_order_acquire);
+    if (env_val < 0.0) {
+        const char* v = std::getenv("STRATA_PREFILL_PIPE");
+        env_val = (v != nullptr && v[0] != '\0') ? std::max(0.0, pf_env::parse_double(v, 0.0)) : 0.0;
+        cached.store(env_val, std::memory_order_release);
+    }
+    return env_val;
 }
 // the smallest chunk the rule picks (STRATA_PREFILL_PIPE_FLOOR, on the 256-token grid, 256..4096; default 512)
 int64_t pipe_floor() {
-    const char* v = std::getenv("STRATA_PREFILL_PIPE_FLOOR");
-    const int64_t x = (v != nullptr && v[0] != '\0') ? std::atoll(v) : 512;
-    return std::clamp<int64_t>((x + 255) / 256 * 256, 256, 4096);
+    static std::atomic<int64_t> cached{0};
+    int64_t res = cached.load(std::memory_order_acquire);
+    if (res <= 0) {
+        const char* v = std::getenv("STRATA_PREFILL_PIPE_FLOOR");
+        const int64_t x = (v != nullptr && v[0] != '\0') ? pf_env::parse_i64(v, 512) : 512;
+        res = std::clamp<int64_t>((x + 255) / 256 * 256, 256, 4096);
+        cached.store(res, std::memory_order_release);
+    }
+    return res;
 }
 }  // namespace
 void Prefill::set_pipe(double value) { g_pipe = value; }
@@ -524,7 +543,9 @@ static uint64_t bytes_needed_raw(const core::ModelGeometry& g, const core::Sessi
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, src), tail),
                                        hcr ? hc_set_bytes(T, f16_io) : (uint64_t) 0}), ok);
-    for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(kFF2 * kEmbd, ok); o.take<uint16_t>(kEmbd * kFF, ok); }
+    if (fp16_bufs(mmq_plan())) {
+        for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(kFF2 * kEmbd, ok); o.take<uint16_t>(kEmbd * kFF, ok); }
+    }
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
         const size_t ids_rows = mmq_ids_rows(T);
@@ -542,13 +563,17 @@ static uint64_t bytes_needed_raw(const core::ModelGeometry& g, const core::Sessi
         if (ids_rows == 0) ok = false;
         o.take<int32_t>(ids_rows, ok);
     }
-    if (owned_pages) {
-        if (stage_slots(T) > 0) o.take<uint8_t>((size_t) stage_slots(T) * (size_t) MAXBLOB(), ok);
-    } else {
-        for (int i = 0; i < stage_slots(T); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
+    if (src) {
+        if (owned_pages) {
+            if (stage_slots(T) > 0) o.take<uint8_t>((size_t) stage_slots(T) * (size_t) MAXBLOB(), ok);
+        } else {
+            for (int i = 0; i < stage_slots(T); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
+        }
     }
-    f(T * N);
-    f((size_t) strata::kernels::NG_HC_DIM);
+    if (ss.ple.ready()) {
+        f(T * N);
+        f((size_t) strata::kernels::NG_HC_DIM);
+    }
     strata::kernels::KvHostPools stage;
     take_stage(o, ss, s, stage, ok);
     return o.used + (8u << 20);
@@ -565,7 +590,7 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
 uint64_t Prefill::bytes_needed_no_ring(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
                                         bool src) {
     const uint64_t raw = bytes_needed_raw(g, ss, chunk, false, src, -1);
-    const uint64_t ring = (uint64_t) stage_slots((size_t) chunk) * (uint64_t) MAXBLOB();
+    const uint64_t ring = src ? (uint64_t) stage_slots((size_t) chunk) * (uint64_t) MAXBLOB() : 0ull;
     return raw > ring ? raw - ring : 0;
 }
 
@@ -725,7 +750,9 @@ bool Prefill::nibble_prompt_check(std::string& why) {
 #undef hipHostMallocMapped
 #undef hipHostMallocPortable
 #undef hipMemcpyHostToDevice
+#undef hipMemcpyDeviceToHost
 #undef hipMemcpyDeviceToDevice
+#undef hipDeviceSynchronize
 #undef hipGetLastError
 #undef hipGetErrorString
 #undef hipGetDevice
@@ -741,6 +768,8 @@ bool Prefill::nibble_prompt_check(std::string& why) {
 #undef hipStreamCreateWithFlags
 #undef hipStreamSynchronize
 #undef hipStreamDestroy
+#undef hipStreamWaitEvent
 #undef hipEventCreateWithFlags
+#undef hipEventRecord
 #undef hipEventDestroy
 #endif

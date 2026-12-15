@@ -497,9 +497,28 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < href.size(); ++i) {
                     if (std::memcmp(&href[i], &hfus[i], 4) != 0) ++fbad;
                 }
+                // (c) MTP K: six K heads per token, but the position array has
+                // 24 Q-head slots per token. Poison the unused columns.
+                constexpr int kv_heads = 6, pitch = 24;
+                std::vector<int> padded(rows6 / kv_heads * pitch, 0);
+                for (int i = 0; i < rows6; ++i)
+                    padded[(i / kv_heads) * pitch + i % kv_heads] = pos6[i];
+                int* d_padded = nullptr;
+                check(cudaMalloc(&d_padded, padded.size() * sizeof(int)), "malloc strided positions");
+                check(cudaMemcpy(d_padded, padded.data(), padded.size() * sizeof(int), cudaMemcpyHostToDevice),
+                      "copy strided positions");
+                check(cudaMemcpy2DAsync(d_fus6, hd6 * sizeof(float), d_xs6, 2 * hd6 * sizeof(float),
+                                        hd6 * sizeof(float), rows6, cudaMemcpyDeviceToDevice, cs5), "reset K");
+                strata::kernels::native_qsa_rms_norm_rope(d_fus6, hd6, d_g6, d_fus6, rows6, hd6, nr6, 1e-6f,
+                                                          sc6, d_padded, cs5, {kv_heads, pitch});
+                check(cudaStreamSynchronize(cs5), "sync6c");
+                check(cudaMemcpy(hfus.data(), d_fus6, hfus.size() * sizeof(float), cudaMemcpyDeviceToHost), "back fus6c");
+                for (size_t i = 0; i < href.size(); ++i)
+                    if (std::memcmp(&href[i], &hfus[i], sizeof(float)) != 0) ++fbad;
+                cudaFree(d_padded);
             }
             std::printf("  native_qsa_rms_norm_rope hd=%3d nr=%2d      %s (%lld of %d elements differ)\n",
-                        hd6, nr6, fbad ? "*** WRONG ***" : "bit-identical", fbad, rows6 * hd6 * 4);
+                        hd6, nr6, fbad ? "*** WRONG ***" : "bit-identical", fbad, rows6 * hd6 * 6);
             bad += (int) fbad;
             cudaFree(d_xs6);
             cudaFree(d_g6);

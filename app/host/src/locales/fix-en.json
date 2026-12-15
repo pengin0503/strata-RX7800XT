@@ -72,5 +72,10 @@
  "fx85": "Open Details to see why.",
  "fxec1": "A newer engine is available for this computer. Your models and settings stay as they are.",
  "fxec2": "Unload your running models first.",
-  "fx86": "Summarize the older messages so the chat is faster and has room again"
+  "fx86": "Summarize the older messages so the chat is faster and has room again",
+  "fx87": "The log was not downloaded",
+  "fx88": "Memory unknown",
+  "fx89": "Total VRAM",
+  "fx90": "Optional local preference feedback and KLD-gated adapter status. Off by default.",
+  "fx91": "Local RLHF (opt-in)"
 }

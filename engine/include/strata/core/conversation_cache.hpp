@@ -4,6 +4,7 @@
 // CPU-only ownership and matching policy for parked conversations (token, image, and steering match required).
 
 #include "strata/core/conversation_buffer.hpp"
+#include "strata/core/conversation_token_match.hpp"
 
 #include <algorithm>
 #include <array>
@@ -245,8 +246,7 @@ bool conversation_covers(const ConversationCheckpoint& c, const std::vector<Toke
                          const std::vector<ConversationImageKey>& images) {
     const size_t n = ids.size();
     if (n == 0 || c.ids.size() < n) return false;
-    for (size_t i = 0; i < n; ++i)
-        if ((int64_t) c.ids[i] != (int64_t) ids[i]) return false;
+    if (token_prefix_length(c.ids, ids, n) != n) return false;
     size_t j = 0;
     for (const auto& image : c.imgs) {
         if (image.start >= (int64_t) n) continue;
@@ -268,7 +268,7 @@ int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<T
                             const std::vector<ConversationImageKey>& images) {
     const size_t n = c.ids.size();
     // The last prompt token always starts the next verify window.
-    if (!conversation_prefix_possible(c, prompt) || !std::equal(c.ids.begin(), c.ids.end(), prompt.begin())) return 0;
+    if (!conversation_prefix_possible(c, prompt) || !token_prefix_equal(c.ids, prompt, n)) return 0;
     size_t j = 0;
     for (const auto& image : images) {
         if (image.start >= (int64_t) n) continue;
@@ -386,8 +386,7 @@ public:
     ConversationKvReuse take_reuse_for(const std::vector<Token>& live) {
         ConversationKvReuse r = std::exchange(reuse_, {});
         const int64_t n = std::min<int64_t>((int64_t) r.ids.size(), (int64_t) live.size());
-        int64_t same = 0;
-        while (same < n && (int64_t) r.ids[(size_t) same] == (int64_t) live[(size_t) same]) ++same;
+        const int64_t same = n > 0 ? (int64_t) token_prefix_length(r.ids, live, (size_t) n) : 0;
         r.unchanged_tokens = std::min(r.unchanged_tokens, same);
         for (auto& st : r.stages) st.unchanged_tokens = std::min(st.unchanged_tokens, same);
         if (r.unchanged_tokens <= 0) return {};

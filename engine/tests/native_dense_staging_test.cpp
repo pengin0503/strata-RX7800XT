@@ -1,0 +1,170 @@
+// Production NativeDense + WeightTable, deferred host copies and recorded GGUF read-ahead.
+#include "core/gguf_fixture.hpp"
+#include "strata/core/native_dense.hpp"
+#include "strata/core/weights.hpp"
+#include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/native_mmvq.hpp"
+#include "strata/platform/memory.hpp"
+#include <cuda_runtime.h>
+#include <chrono>
+#include <cstdio>
+
+namespace fs = std::filesystem;
+using strata::core::NativeDense;
+using strata::core::WeightTable;
+static std::vector<int> hints;
+
+namespace strata::platform {
+uint64_t total_physical_memory() { return 0; }
+void advise_willneed(int, uint64_t, uint64_t) {}
+void advise_willneed(const void* ptr, uint64_t bytes) {
+    if (bytes != 1088) std::abort();
+    hints.push_back(*static_cast<const uint8_t*>(ptr));
+}
+} // namespace strata::platform
+
+namespace strata::kernels {
+bool native_mmvq_supported(int type) noexcept { return type == 8; }
+size_t native_mmvq_weight_bytes(int, int x, int y) { return size_t(x / 32) * y * 34; }
+size_t native_q8_1_bytes(int x, int y) { return size_t(x / 32) * y * 36; }
+bool native_q8_0_packed_enabled() { return false; }
+bool native_q8_0_inplace_enabled() { return false; }
+bool native_q8_0_packed_eligible(int, int) { std::abort(); }
+bool native_q8_0_inplace_eligible(int, int) { std::abort(); }
+void native_q8_0_pack_host(const void*, void*, int, int) { std::abort(); }
+void native_q8_0_packed_register(const void*, const void*, int, int) { std::abort(); }
+void native_q8_0_packed_unregister(const void*) { std::abort(); }
+void fused_gr_quantize_q8_0(const uint16_t*, uint8_t*, int64_t, void*) { std::abort(); }
+void fused_gr_dequant_q8_0(const uint8_t*, uint16_t*, int64_t, void*) { std::abort(); }
+} // namespace strata::kernels
+
+#define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "line %d: %s (%s)\n", __LINE__, #x, err.c_str()); return 1; } } while (0)
+
+int main() {
+    std::string err;
+    const fs::path dir = fs::temp_directory_path() / ("strata-native-staging-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    CHECK(fs::create_directory(dir));
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { std::error_code ec; fs::remove_all(path, ec); }
+    } cleanup{dir};
+    const auto& g = strata::core::kCompiledGeometry;
+    const std::vector<fixture::Kv> arch{
+        fixture::str("general.architecture", "qwen4exp"), fixture::u32("qwen4exp.block_count", g.n_layers),
+        fixture::u32("qwen4exp.embedding_length", g.n_embd), fixture::u32("qwen4exp.expert_count", g.n_expert),
+        fixture::u32("qwen4exp.expert_used_count", g.n_expert_used), fixture::u32("qwen4exp.attention.head_count", g.n_head),
+        fixture::u32("qwen4exp.attention.head_count_kv", g.n_head_kv)};
+    const std::string q = "blk.0.attn_qkv.weight", key = "blk.1.ple_key.weight", k = "blk.2.attn_k.weight";
+    const std::vector<fixture::Tensor> ts{{q, {256,4}, 8, 1}, {key, {256,4}, 8, 2}, {k, {256,4}, 8, 3}};
+    const auto path = (dir / "model.gguf").string();
+    const std::vector<std::string> shards{path};
+    const auto written = fixture::write(path, arch, ts);
+    std::ofstream(dir / "dense.bin", std::ios::binary) << std::string(2048, 'a');
+    const std::string shape = " 0 0 0 0 0 0 256 4 8 0 32 0 0 0 0 0 0 0\n";
+    std::vector<uint8_t> arena(2048);
+    NativeDense dense;
+    WeightTable table;
+    auto prepare = [&](bool bf16) {
+        std::ofstream(dir / "index.txt") << "# align 256 pool 2048 tensors 3\n" << q << shape << k << shape
+            << key << (bf16 ? " 0 4 0 2048 0 2048 256 4 0 0 0 0 0 0 0 0 0 0\n" : shape);
+        hints.clear();
+        dense.release();
+        std::set<std::string> skip;
+        uint64_t pool = 0;
+        return NativeDense::served_names(shards, true, skip, err) && skip.size() == 3 &&
+            NativeDense::keep_unquantized_ple_key(dir.string(), skip, err) && skip.count(key) == !bf16 &&
+            WeightTable::pool_bytes(dir.string(), pool, err, &skip) && pool == (bf16 ? 2048u : 0u) &&
+            table.load(dir.string(), arena.data(), pool, err, &skip);
+    };
+    auto exact = [&](const std::string& name, int seed) {
+        const auto* ref = table.find(name);
+        if (!ref || !ref->native_data || ref->native_bytes != 1088) return false;
+        const auto* p = static_cast<const uint8_t*>(ref->native_data);
+        for (size_t i = 0; i < ref->native_bytes; ++i) if (p[i] != fixture::pattern(seed, i)) return false;
+        return true;
+    };
+    NativeDense::set_layer_range(0, 1);
+    for (bool bf16 : {true, false}) {
+        CHECK(prepare(bf16));
+        uint64_t price = 0;
+        CHECK(NativeDense::weight_bytes_for(shards, table, true, 0, 1, price, err));
+        CHECK(dense.load(shards, table, err, true));
+        CHECK(price == dense.allocated_bytes() && price == (bf16 ? 1 : 2) * 1088u);
+        CHECK(staging_mock::queue.empty() && exact(q, 1) && !table.find(k)->native_data);
+        CHECK(bf16 ? table.find(key)->data == arena.data() && !table.find(key)->native_data : exact(key, 2));
+        std::vector<int> expected{fixture::pattern(1, 0)};
+        if (!bf16) expected.push_back(fixture::pattern(2, 0));
+        std::printf("BF16 pack key=%d: %zu hints, %zu uploads\n", bf16, hints.size(), dense.tensor_count());
+        CHECK(hints == expected);
+    }
+    // Explicit reload applies its own range even to the otherwise replicated PLE key.
+    CHECK(prepare(false));
+    CHECK(dense.load(shards, table, err, true, 0, 1));
+    CHECK(!table.find(key)->native_data && exact(q, 1) && hints.size() == 1);
+
+    // The last tensor is out-of-stage, but a bad payload must still fail before any upload.
+    CHECK(prepare(false));
+    fixture::write(path, arch, ts, 1);
+    const auto copies = staging_mock::copies;
+    CHECK(!dense.load(shards, table, err, true) && err == "native dense: truncated payload " + k);
+    CHECK(staging_mock::copies == copies && !table.find(q)->native_data);
+    fixture::write(path, arch, ts);
+    // Keep tensor names and sizes unchanged. Exercise both the strictly
+    // increasing fast path and the unsorted-offset fallback.
+    auto offset = [&](size_t index, uint64_t value) {
+        const auto bytes = fs::file_size(path);
+        std::string raw(bytes, '\0');
+        std::fstream f(path, std::ios::binary | std::ios::in | std::ios::out);
+        f.read(raw.data(), raw.size());
+        auto at = raw.find(ts[index].name) + ts[index].name.size() + 4 + 2 * 8 + 4;
+        f.seekp(at);
+        f.write(reinterpret_cast<const char*>(&value), 8);
+    };
+    offset(1, 32);
+    CHECK(!dense.load(shards, table, err, true) && err == "native dense: overlapping payload " + q);
+    offset(1, written.offsets[1]);
+    offset(0, written.offsets[2]);
+    offset(2, written.offsets[0]);
+    CHECK(prepare(false));
+    CHECK(dense.load(shards, table, err, true) && exact(q, 3) && exact(key, 2));
+    CHECK(prepare(false));
+    offset(1, 32);
+    CHECK(!dense.load(shards, table, err, true) && err == "native dense: overlapping payload " + k);
+    offset(1, 0);
+    CHECK(!dense.load(shards, table, err, true) && err == "native dense: tensor payload offsets overlap");
+    // Two valid split shards with a duplicate projection. Pricing counts it
+    // once, but upload rejects it and rolls back the first shard.
+    auto first = arch;
+    for (const auto& kv : fixture::split_keys(0, 2, 4)) first.push_back(kv);
+    const auto second = (dir / "second.gguf").string();
+    fixture::write(path, first, ts);
+    fixture::write(second, fixture::split_keys(1, 2, 4), {ts.front()});
+    CHECK(prepare(false));
+    const std::vector<std::string> split{path, second};
+    uint64_t split_price = 0;
+    CHECK(NativeDense::weight_bytes_for(split, table, true, 0, 1, split_price, err) && split_price == 2176);
+    CHECK(!dense.load(split, table, err, true) && err == "native dense: duplicate tensor " + q);
+    CHECK(!table.find(q)->native_data && staging_mock::queue.empty());
+
+    // A later error in the SAME shard must drain earlier DMA before unmapping.
+    fixture::write(path, arch, {ts.front(), {"blk.0.attn_k.weight", {256,4}, 8, 3}});
+    staging_mock::fail_stream = true;
+    const auto syncs = staging_mock::syncs;
+    // Nothing of ours enqueued: a foreign-only shard on the default stream
+    // must neither synchronize unrelated work nor suppress validation.
+    NativeDense::set_layer_range(3, 4);
+    CHECK(!dense.load(shards, table, err, true));
+    CHECK(err == "native dense: no supported GDN/QSA matrices in supplied shards");
+    CHECK(staging_mock::syncs == syncs);
+    NativeDense::set_layer_range(0, 1);
+    CHECK(!dense.load(shards, table, err, true));
+    CHECK(err == "native dense: tensor absent from canonical table: blk.0.attn_k.weight");
+    CHECK(!table.find(q)->native_data && staging_mock::queue.empty());
+    CHECK(staging_mock::syncs == syncs + 1);
+    staging_mock::fail_stream = false;
+    NativeDense::set_layer_range(-1, -1);
+    fixture::write(path, arch, ts);
+    CHECK(dense.load(shards, table, err, true) && exact(q, 1) && exact(key, 2) && exact(k, 3));
+    std::puts("native_dense_staging_test: PASS");
+}

@@ -38,8 +38,7 @@ REQUIRED_SKILLS = (
     "zero-config-autotune",
     "dead-end-audit",
     "log-result",
-    "win11-build",
-    "win11-bench",
+    "rx7800xt-real-hw-autofix",
 )
 
 SUPPORTING_FILES = (
@@ -215,8 +214,10 @@ class TestAgyWorkspaceIntegrity(unittest.TestCase):
         _, invariants_text = _read_utf8_bytes_and_text(REPO_ROOT / ".agents" / "rules" / "dual-os-invariants.md")
         for cap in ("14848", "15360", "15872"):
             self.assertIn(cap, invariants_text)
-        _, win11_text = _read_utf8_bytes_and_text(REPO_ROOT / ".agents" / "skills" / "win11-bench" / "SKILL.md")
-        self.assertEqual(_has_active_env_assignment(win11_text, "STRATA_HIP_SAFE_CAP_MIB", "15872"), [])
+        # The Win11 live skill was retired. Check the remaining Windows
+        # launcher rather than requiring the removed file on the Linux branch.
+        _, win11_text = _read_utf8_bytes_and_text(REPO_ROOT / "tools" / "launch-strata-desktop-qwen4.bat")
+        self.assertNotRegex(win11_text, re.compile(r'(?im)^\s*set\s+"?STRATA_HIP_SAFE_CAP_MIB=15872\b'))
         _, linux_text = _read_utf8_bytes_and_text(REPO_ROOT / ".agents" / "skills" / "linux-bench" / "SKILL.md")
         self.assertEqual(_has_active_env_assignment(linux_text, "STRATA_HIP_SAFE_CAP_MIB", "14848"), [])
 

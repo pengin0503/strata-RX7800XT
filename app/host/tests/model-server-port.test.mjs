@@ -1,5 +1,8 @@
 // #6475: Configurable model server port in GUI Settings and stopping blind port 8080 probes.
+import './helpers/isolate-profile.mjs';
 import test from 'node:test';
+import { createCoreApiRoutes } from '../server/index-routes-core.mjs';
+import { requestJson } from './helpers/host-json-request.mjs';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -107,9 +110,22 @@ test('#6475 native-control persists modelPort, rejects bad ports, and passes por
   assert.equal(JSON.parse(readFileSync(join(dataDir, 'native-host.json'), 'utf8')).modelPort, null);
 });
 
-test('#6475 Settings screen and host API expose Model server port', () => {
-  assert.match(read('server/index.mjs'), /path==='\/api\/native\/model-port'&&method==='GET'/);
-  assert.match(read('server/index.mjs'), /path==='\/api\/native\/model-port'&&method==='POST'/);
+test('#6475 Settings screen and host API expose Model server port', async () => {
+  assert.match(read('server/index.mjs'), /const handleCoreApi = createCoreApiRoutes\(\{/);
+  let port = 18500;
+  const state = { storageChanging: false };
+  const handle = createCoreApiRoutes({ state, native: {
+    modelPort: () => ({ port }),
+    saveModelPort(next) { port = next; return { port }; },
+  } });
+  const path = '/api/native/model-port';
+  assert.deepEqual(await requestJson(handle, path, 'GET'), { port: 18500 });
+  assert.deepEqual(await requestJson(handle, path, 'POST', { port: 20480 }), { port: 20480 });
+  state.storageChanging = true;
+  await requestJson(handle, path, 'POST', { port: 20500 }, 409);
+  assert.deepEqual(await requestJson(handle, path, 'GET'), { port: 20480 });
+  state.storageChanging = false;
+  assert.deepEqual(await requestJson(handle, path, 'POST', { port: null }), { port: null });
   assert.match(read('src/screens/Settings.tsx'), /label: 'Model server port'[\s\S]*?<ModelPortSetting \/>/);
   assert.match(read('src/components/ModelPortSetting.tsx'), /\/api\/native\/model-port/);
 });

@@ -9,6 +9,40 @@
 /// are taken in layer order.  q36 keeps its own blob layout (every geometry is refused against the layout the CPU
 /// pool registers), so this is a direct loader: one arena on the peer device, expert_blob() bytes by cudaMemcpy, and
 /// a slot table per layer for the tier.  Card 0 is untouched, and with the flag off nothing here runs at all.
+inline bool q36_placement_env_flag(std::atomic<int8_t>& cache, const char* name) {
+    int8_t v = cache.load(std::memory_order_relaxed);
+    if (v < 0) {
+        v = std::getenv(name) != nullptr ? 1 : 0;
+        cache.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+inline bool q36_layer_blob_dense(const Layer& L) {
+    return L.L.up_off == L.src_gsz && L.L.down_off == L.L.up_off + L.src_gsz &&
+           L.L.bytes == L.L.down_off + L.src_dsz && L.stride == L.L.bytes;
+}
+
+inline size_t q36_host_avail_ram_bytes() {
+#if defined(__linux__)
+    if (std::FILE* f = std::fopen("/proc/meminfo", "rb")) {
+        char line[256];
+        size_t kb = 0;
+        while (std::fgets(line, sizeof line, f)) {
+            if (std::strncmp(line, "MemAvailable:", 13) == 0) {
+                char* e = nullptr;
+                const unsigned long long v = std::strtoull(line + 13, &e, 10);
+                if (e != line + 13) kb = (size_t) v;
+                break;
+            }
+        }
+        std::fclose(f);
+        if (kb > 0) return kb << 10;
+    }
+#endif
+    return 0;
+}
+
 static bool open_peer_tier(Model& m, Engine& E, int64_t keep0, std::string& err) {
     if (E.peer_device < 1) return true;   // off: no second-device allocation, the logs unchanged
     const int64_t ne = (int64_t) m.g.n_expert, nl = (int64_t) m.layers.size();
@@ -152,11 +186,12 @@ static bool open_peer_tier(Model& m, Engine& E, int64_t keep0, std::string& err)
         E.peer.off_gp = ((E.peer.off_et + 4 * ent + 15) / 8) * 8;   // uint64 grp_ptr[cap_groups]
         E.peer.tab_bytes = E.peer.off_gp + 8 * grp;
         E.peer.escr_bytes = K::native_expert_scratch_bytes(E.peer.cap_ent, FFh);
-        bool ok = cudaMalloc(&E.peer.xq, E.peer.xq_bytes * (size_t) std::max(1, E.tmax)) == cudaSuccess;
+        const size_t peer_toks = (size_t) std::max(1, E.hybrid_t);
+        bool ok = cudaMalloc(&E.peer.xq, E.peer.xq_bytes * peer_toks) == cudaSuccess;
         ok = ok && cudaMalloc(&E.peer.escr, E.peer.escr_bytes) == cudaSuccess;
         ok = ok && cudaMalloc(&E.peer.tab, E.peer.tab_bytes) == cudaSuccess;
         ok = ok && cudaHostAlloc(&E.peer.tab_h, E.peer.tab_bytes, cudaHostAllocDefault) == cudaSuccess;
-        ok = ok && cudaHostAlloc(&E.peer.xq_stage, E.peer.xq_bytes * (size_t) std::max(1, E.tmax),
+        ok = ok && cudaHostAlloc(&E.peer.xq_stage, E.peer.xq_bytes * peer_toks,
                                  cudaHostAllocPortable) == cudaSuccess;
         ok = ok && cudaStreamCreateWithFlags(&E.peer.comp, cudaStreamNonBlocking) == cudaSuccess;
         ok = ok && cudaEventCreateWithFlags(&E.peer.ev_done, cudaEventDisableTiming) == cudaSuccess;
@@ -204,7 +239,8 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     }
     size_t fr = 0, tot = 0;
     CK(cudaMemGetInfo(&fr, &tot));
-    const size_t reserve = (size_t) 768 << 20;
+    const size_t reserve = (tot > 0 && tot <= ((size_t) 16 << 30) + ((size_t) 512 << 20))
+                               ? ((size_t) 512 << 20) : ((size_t) 768 << 20);
     const bool has_vram_budget = std::isfinite(vram_gib) && vram_gib >= 0.0;
     const double budget_bytes_d = has_vram_budget ? (vram_gib * (double) (1ull << 30)) : 0.0;
     const size_t budget = has_vram_budget
@@ -219,12 +255,14 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     size_t main_need = 0;   // the main layers' experts (the MTP block's can go to the CPU, see below)
     for (Layer& L : m.layers) main_need += L.stride * (size_t) ne + kMmqTail;
     const size_t att_extra = E.kAttScoreFloats > ((size_t) 16 << 20) ? (E.kAttScoreFloats - ((size_t) 16 << 20)) * 6 : 0;
-    const size_t slack = ((size_t) 512 << 20) + att_extra;   // reserve + scores
-    const bool no_mtp_cpu = std::getenv("STRATA_Q36_NO_MTP_CPU") != nullptr;
+    const size_t slack = (reserve > ((size_t) 256 << 20) ? reserve - ((size_t) 256 << 20) : 0) + att_extra;   // reserve + scores
+    static std::atomic<int8_t> s_no_mtp_cpu{-1};
+    static std::atomic<int8_t> s_keep_packed{-1};
+    const bool no_mtp_cpu = q36_placement_env_flag(s_no_mtp_cpu, "STRATA_Q36_NO_MTP_CPU");
     const bool mtp_cpu_ok = m.has_mtp && !no_mtp_cpu;
     if (slots <= 0 && !has_vram_budget && total > budget && packed_bytes > 0 &&
         (total <= budget + packed_bytes || (mtp_cpu_ok && main_need <= budget + packed_bytes + slack)) &&
-        std::getenv("STRATA_Q36_KEEP_PACKED") == nullptr) {
+        !q36_placement_env_flag(s_keep_packed, "STRATA_Q36_KEEP_PACKED")) {
         CK(cudaDeviceSynchronize());
         for (const auto& pk : m.packed) {
             K::native_q8_0_packed_unregister(std::get<0>(pk));
@@ -265,9 +303,15 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     if (slots <= 0 && total <= budget2 && total + ((size_t) 256 << 20) <= fr) {
         std::vector<uint8_t> blob;
         for (Layer* L : all) {
-            CK(cudaMalloc(&L->blobs, L->stride * (size_t) ne + kMmqTail));
-            CK(cudaMemset(L->blobs, 0, L->stride * (size_t) ne + kMmqTail));
-            blob.assign(L->L.bytes, 0);
+            const size_t layer_bytes = L->stride * (size_t) ne;
+            CK(cudaMalloc(&L->blobs, layer_bytes + kMmqTail));
+            if (q36_layer_blob_dense(*L)) {
+                CK(cudaMemset(L->blobs + layer_bytes, 0, kMmqTail));
+                blob.resize(L->L.bytes);
+            } else {
+                CK(cudaMemset(L->blobs, 0, layer_bytes + kMmqTail));
+                blob.assign(L->L.bytes, 0);
+            }
             for (int64_t e = 0; e < ne; ++e) {
                 expert_blob(*L, e, blob.data());
                 CK(cudaMemcpy(L->blobs + (size_t) e * L->stride, blob.data(), L->L.bytes, cudaMemcpyHostToDevice));
@@ -303,9 +347,12 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     hin.n_layers = all.size();
     hin.tail = kMmqTail;
     hin.outputs = (size_t) E.tmax * (size_t) m.top_k * (size_t) g.n_embd * 4 + (size_t) E.tmax * (size_t) m.top_k * 4;
+    hin.outputs_streamed = (size_t) E.hybrid_t * (size_t) m.top_k * (size_t) g.n_embd * 4 +
+                           (size_t) E.hybrid_t * (size_t) m.top_k * 4;
     hin.staging_full = 2 * (max_layer + kMmqTail);
     hin.streamed = E.use_pf && E.main_hybrid;
-    const bool keep_staging = std::getenv("STRATA_Q36_KEEP_STAGING") != nullptr;
+    static std::atomic<int8_t> s_keep_staging{-1};
+    const bool keep_staging = q36_placement_env_flag(s_keep_staging, "STRATA_Q36_KEEP_STAGING");
     hin.allow_drop = !keep_staging;   // =1: the old plan, no fallback
     hin.ne = ne;
     hin.slots_forced = slots;
@@ -314,7 +361,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     hin.mtp_stride = m.has_mtp ? m.mtp.stride : 0;
     // Account for H.slot_of_d tables, streams/events, allocator granularity, and pinned-host page-table overhead on
     // card 0 (which increases when --peer-device enables portable pinned mappings, #6425).
-    hin.headroom = E.peer_device >= 1 ? ((size_t) 192 << 20) : ((size_t) 96 << 20);
+    hin.headroom = strata::qwen35::one_session_headroom_bytes(E.peer_device >= 1, all.size(), (size_t) ne);
     strata::qwen35::HybridPlan plan = strata::qwen35::hybrid_plan(hin);
     if (plan.dropped_staging) {
         E.use_pf = false;                 // no streamed prompt path: every batch on slots + the pool, as for a layer set with no fast prompt route
@@ -347,10 +394,17 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     for (Layer* L : all)
         if (!mtp_only || L == &m.mtp) host += L->stride * (size_t) ne + kMmqTail;
     uint8_t* arena = nullptr;
-    bool pinned = host > 0 && cudaHostAlloc((void**) &arena, host, cudaHostAllocDefault) == cudaSuccess;
+    const size_t avail_ram = q36_host_avail_ram_bytes();
+    const bool pin_safe = (avail_ram == 0) || (host + ((size_t) 4 << 30) <= avail_ram);
+    bool pinned = host > 0 && pin_safe && cudaHostAlloc((void**) &arena, host, cudaHostAllocDefault) == cudaSuccess;
     if (host > 0 && !pinned) {
-        (void) cudaGetLastError();
+        if (pin_safe) (void) cudaGetLastError();
+#if defined(_WIN32)
         arena = (uint8_t*) std::malloc(host);
+#else
+        void* aligned_arena = nullptr;
+        if (posix_memalign(&aligned_arena, 64, host) == 0) arena = (uint8_t*) aligned_arena;
+#endif
         if (!arena) {
             err = "no host memory for the experts (" + std::to_string(host >> 20) + " MiB)";
             return false;
@@ -393,8 +447,10 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             continue;
         }
         L.hblobs = arena + off;
-        off += L.stride * (size_t) ne + kMmqTail;
-        std::memset(L.hblobs, 0, L.stride * (size_t) ne + kMmqTail);
+        const size_t hlayer_bytes = L.stride * (size_t) ne;
+        off += hlayer_bytes + kMmqTail;
+        if (q36_layer_blob_dense(L)) std::memset(L.hblobs + hlayer_bytes, 0, kMmqTail);
+        else std::memset(L.hblobs, 0, hlayer_bytes + kMmqTail);
         for (int64_t e = 0; e < ne; ++e) expert_blob(L, e, L.hblobs + (size_t) e * L.stride);
         L.n_slots = S;
         if (S > 0) {
@@ -419,30 +475,6 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             err = "the CPU and GPU expert layouts differ";
             return false;
         }
-    }
-    CK(cudaHostAlloc((void**) &E.h_h, T * N * 4, cudaHostAllocDefault));
-    CK(cudaHostAlloc((void**) &E.cpu_out, T * Kp * N * 4,
-                     E.peer.comp != nullptr ? cudaHostAllocPortable : cudaHostAllocDefault));
-    CK(cudaHostAlloc((void**) &E.h_ids, T * Kp * 4, cudaHostAllocDefault));
-    CK(cudaHostAlloc((void**) &E.h_miss, T * Kp * 4, cudaHostAllocDefault));
-    CK(cudaHostAlloc((void**) &E.h_cnt, all.size() * (size_t) ne * 4, cudaHostAllocDefault));
-    if (q36_env_peer_verify() || q36_env_peer_vs_c0())
-        CK(cudaHostAlloc((void**) &E.cpu_chk, T * Kp * N * 4, cudaHostAllocDefault));   // rows to compare bit for bit
-    if (!alloc_vram((void**) &E.ecpu, T * Kp * N * 4, "expert scratch (E.ecpu)")) return false;
-    if (!alloc_vram((void**) &E.d_miss, T * Kp * 4, "expert misses (E.d_miss)")) return false;
-#if defined(_WIN32)
-    E.acts = (uint8_t*) std::malloc(T * C::kNativeActBytes + 64);
-#else
-    void* aligned_acts = nullptr;
-    if (posix_memalign(&aligned_acts, 64, (size_t) T * C::kNativeActBytes + 64) == 0) {
-        E.acts = (uint8_t*) aligned_acts;
-    } else {
-        E.acts = nullptr;
-    }
-#endif
-    if (!E.acts) {
-        err = "no host memory for native expert activations";
-        return false;
     }
     CK(cudaEventCreateWithFlags(&E.ev_route, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&E.ev_route_ready, cudaEventDisableTiming));
@@ -485,6 +517,32 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             CK(cudaStreamSynchronize(E.cst));
         }
     }
+    // When streamed prompt staging is active for main hybrid layers, moe_hybrid_cpu only ever runs for T <= hybrid_t.
+    const size_t T_hy = (E.main_hybrid && E.use_pf && staging > 0) ? (size_t) E.hybrid_t : T;
+    CK(cudaHostAlloc((void**) &E.h_h, T_hy * N * 4, cudaHostAllocDefault));
+    CK(cudaHostAlloc((void**) &E.cpu_out, T_hy * Kp * N * 4,
+                     E.peer.comp != nullptr ? cudaHostAllocPortable : cudaHostAllocDefault));
+    CK(cudaHostAlloc((void**) &E.h_ids, T_hy * Kp * 4, cudaHostAllocDefault));
+    CK(cudaHostAlloc((void**) &E.h_miss, T_hy * Kp * 4, cudaHostAllocDefault));
+    CK(cudaHostAlloc((void**) &E.h_cnt, all.size() * (size_t) ne * 4, cudaHostAllocDefault));
+    if (q36_env_peer_verify() || q36_env_peer_vs_c0())
+        CK(cudaHostAlloc((void**) &E.cpu_chk, T_hy * Kp * N * 4, cudaHostAllocDefault));   // rows to compare bit for bit
+    if (!alloc_vram((void**) &E.ecpu, T_hy * Kp * N * 4, "expert scratch (E.ecpu)")) return false;
+    if (!alloc_vram((void**) &E.d_miss, T_hy * Kp * 4, "expert misses (E.d_miss)")) return false;
+#if defined(_WIN32)
+    E.acts = (uint8_t*) std::malloc(T_hy * C::kNativeActBytes + 64);
+#else
+    void* aligned_acts = nullptr;
+    if (posix_memalign(&aligned_acts, 64, (size_t) T_hy * C::kNativeActBytes + 64) == 0) {
+        E.acts = (uint8_t*) aligned_acts;
+    } else {
+        E.acts = nullptr;
+    }
+#endif
+    if (!E.acts) {
+        err = "no host memory for native expert activations";
+        return false;
+    }
     E.pool = std::make_unique<C::ExpertPool>(threads);
     CK(cudaDeviceSynchronize());
     if (mtp_only)
@@ -521,7 +579,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         if (E.peer.comp != nullptr)
             std::fprintf(stderr, "strata-q36: CUDA%d: the batch's peer share is live (%lld entries per layer at most, "
                          "%.2f MiB of tables, scratch and activations)\n", E.peer.device, (long long) E.peer.cap_ent,
-                         (double) (E.peer.tab_bytes + E.peer.escr_bytes + E.peer.xq_bytes * (size_t) E.tmax) /
+                         (double) (E.peer.tab_bytes + E.peer.escr_bytes + E.peer.xq_bytes * (size_t) std::max(1, E.hybrid_t)) /
                              (1 << 20));
     }
     return true;
@@ -613,9 +671,9 @@ int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>
     return idx[keep - 1];
 }
 
-std::vector<int32_t> parse_ids(const char* s) {
-    std::vector<int32_t> v;
-    if (!s) return v;
+void parse_ids_into(const char* s, std::vector<int32_t>& v) {
+    v.clear();
+    if (!s) return;
     while (*s) {
         while (*s == ',' || *s == ' ') ++s;
         if (!*s) break;
@@ -625,6 +683,11 @@ std::vector<int32_t> parse_ids(const char* s) {
         v.push_back((int32_t) x);
         s = e;
     }
+}
+
+std::vector<int32_t> parse_ids(const char* s) {
+    std::vector<int32_t> v;
+    parse_ids_into(s, v);
     return v;
 }
 
@@ -654,6 +717,7 @@ struct ImgReq {
 /// the error.  `keys`: the server's key for each picture (img_keys=), else the embeddings' hash.
 std::string build_images(const std::string& path, const std::vector<int32_t>& ids, int64_t n_embd,
                          const std::vector<uint64_t>& keys, ImgReq& r) {
+    r.rows.clear(); r.imgs.clear(); r.cell_row.clear(); r.mrope.clear(); r.delta = 0;
     if (n_embd <= 0) return "invalid n_embd";
     struct Img { int64_t n, nx, ny; size_t off; };
     std::vector<Img> imgs;

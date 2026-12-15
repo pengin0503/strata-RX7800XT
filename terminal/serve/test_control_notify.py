@@ -235,6 +235,20 @@ class OrderedControlNotify(unittest.TestCase):
         self.assertFalse(e.ctl.held)
         self.assertEqual(e.slot_cv.waits, [])
 
+    def test_cancel_during_successful_acquire_releases_control(self):
+        e, cancel = owner(), threading.Event()
+
+        def acquire():
+            e.ctl.held = True
+            cancel.set()
+            return True
+
+        e.ctl.on_acquire = acquire
+        self.assertFalse(finish(StrataEngine._take_control(e, cancel, 100, new=True)))
+        self.assertFalse(e.ctl.held)
+        self.assertEqual((e.ctl_epoch, e.wait_lens), (0, []))
+        self.assertEqual(e.slot_cv.waits, [])
+
     def test_queue_deadline_after_acquire_releases_control(self):
         e, cancel = owner(), threading.Event()
         cancel._strata_queue_deadline = 1

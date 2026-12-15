@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <utility>
 
 #if !defined(_WIN32)
 #include <fcntl.h>
@@ -271,6 +272,27 @@ bool read_at(std::FILE* f, uint64_t off, void* dst, size_t n, std::string& err, 
     return true;
 }
 
+// The price walk needs only the first seven fields. Keep its permissive parser
+// separate from load's strict 19-field validation.
+bool pool_header(const char* line, int& align, uint64_t& pool, int* count = nullptr) {
+    unsigned long long p = 0;
+    int a = 0, tensors = 0;
+    if (std::sscanf(line, "# align %d pool %llu tensors %d", &a, &p, &tensors) != 3) return false;
+    pool = p;
+    align = a;
+    if (count) *count = tensors;
+    return true;
+}
+
+bool pool_row(const char* line, char (&name)[256], uint64_t& bytes) {
+    unsigned long long dst_bytes = 0, dummy = 0;
+    int i1 = 0, i2 = 0;
+    if (std::sscanf(line, "%255s %d %d %llu %llu %llu %llu", name, &i1, &i2, &dummy, &dummy, &dummy, &dst_bytes) != 7)
+        return false;
+    bytes = dst_bytes;
+    return true;
+}
+
 }  // namespace
 
 bool WeightTable::pool_bytes(const std::string& pack_dir, uint64_t& out, std::string& err,
@@ -285,27 +307,115 @@ bool WeightTable::pool_bytes(const std::string& pack_dir, uint64_t& out, std::st
     int align = 0;
     while (std::fgets(line, sizeof line, f.f)) {
         if (line[0] == '#') {
-            unsigned long long p = 0;
-            int a = 0, tensors = 0;
-            if (std::sscanf(line, "# align %d pool %llu tensors %d", &a, &p, &tensors) == 3) { pool = p; align = a; }
+            pool_header(line, align, pool);
             continue;
         }
         if (skip == nullptr) continue;
         char name[256] = {0};
-        unsigned long long dst_bytes = 0, dummy = 0;
-        int i1 = 0, i2 = 0;
-        if (std::sscanf(line, "%255s %d %d %llu %llu %llu %llu", name, &i1, &i2, &dummy, &dummy, &dummy, &dst_bytes) != 7)
-            continue;
-        if (skip->count(name)) continue;
+        uint64_t dst_bytes = 0;
+        if (!pool_row(line, name, dst_bytes) || skip->count(name)) continue;
         const uint64_t a = align > 0 ? (uint64_t) align : 256;
         uint64_t aligned = 0;
-        if (align_up_u64((uint64_t) dst_bytes, a, aligned) || add_overflow_u64(compact, aligned, compact)) {
+        if (align_up_u64(dst_bytes, a, aligned) || add_overflow_u64(compact, aligned, compact)) {
             err = "index.txt: compacted pool size overflow in " + path;
             return false;
         }
     }
     if (pool == 0) { err = "no '# align ... pool ...' header in " + path; return false; }
     out = skip ? compact : pool;
+    return true;
+}
+
+bool SplitPoolIndex::prepare(const std::string& pack_dir, const std::set<std::string>& skip,
+                             std::vector<std::vector<std::string>>& rows) {
+    *this = {};
+    SplitPoolIndex next;
+    next.path_ = pack_dir + "/index.txt";
+    FileGuard f;
+    f.reset(std::fopen(next.path_.c_str(), "rb"));
+    if (!f.f || std::fseek(f.f, 0, SEEK_END)) return false;
+    const long size = std::ftell(f.f);
+    if (size <= 0 || size > (1 << 20) || std::fseek(f.f, 0, SEEK_SET)) return false;
+    next.snapshot_.reserve((size_t) size);
+    next.prefix_.resize(rows.size() + 1);
+    next.no_base_skip_ = skip.empty();
+    next.first_ = (int64_t) rows.size();
+    std::vector<std::vector<std::string>> layers(rows.size());
+    std::set<std::string> seen;
+    int align = 0, count = 0;
+    char line[1024], name[256];
+    while (std::fgets(line, sizeof line, f.f)) {
+        const size_t len = std::strlen(line);
+        if (len == 0 || (len == sizeof line - 1 && line[len - 1] != '\n') ||
+            next.snapshot_.size() + len > (size_t) size) return false;
+        next.snapshot_.append(line, len);
+        if (*line == '#') {
+            int a = 0;
+            uint64_t p = 0;
+            errno = 0;
+            if (pool_header(line, a, p, &count)) {
+                if (next.pool_ || !p || a <= 0 || count <= 0 || errno == ERANGE ||
+                    p == (std::numeric_limits<uint64_t>::max)()) return false;
+                next.pool_ = p;
+                align = a;
+            }
+            continue;
+        }
+        uint64_t bytes = 0, aligned = 0;
+        errno = 0;
+        if (!next.pool_ || !pool_row(line, name, bytes) || errno == ERANGE) return false;
+        const auto [it, unique] = seen.emplace(name);
+        if (!unique) return false;
+        if (skip.count(*it)) continue;
+        // Align each row independently, just as pool_bytes does. If even the whole
+        // compact sum fits, every subset and every prefix sum fits as well.
+        if (align_up_u64(bytes, (uint64_t) align, aligned) ||
+            add_overflow_u64(next.compact_, aligned, next.compact_)) return false;
+        if (std::strncmp(name, "blk.", 4) || std::strstr(name, "ple")) continue;
+        char* end = nullptr;
+        const int64_t l = std::strtoll(name + 4, &end, 10);
+        if (end == name + 4 || *end != '.' || l < 0 || l >= (int64_t) rows.size()) return false;
+        layers[(size_t) l].emplace_back(name);
+        next.prefix_[(size_t) l + 1] += aligned;
+        next.first_ = std::min(next.first_, l);
+        next.last_ = std::max(next.last_, l);
+    }
+    if (std::ferror(f.f) || !next.pool_ || seen.size() != (size_t) count ||
+        next.snapshot_.size() != (size_t) size || std::ftell(f.f) != size) return false;
+    for (size_t i = 1; i < next.prefix_.size(); ++i) next.prefix_[i] += next.prefix_[i - 1];
+    *this = std::move(next);
+    rows = std::move(layers);
+    return true;
+}
+
+bool SplitPoolIndex::unchanged() const {
+    // Packs can be freshly generated. Even size + mtime can collide; compare
+    // the bytes from a fresh open instead of admitting stale prices.
+    FileGuard f;
+    f.reset(std::fopen(path_.c_str(), "rb"));
+    if (!f.f) return false;
+    char buf[16384];
+    for (size_t pos = 0; pos < snapshot_.size();) {
+        const size_t count = std::min(sizeof buf, snapshot_.size() - pos);
+        if (std::fread(buf, 1, count, f.f) != count || std::memcmp(buf, snapshot_.data() + pos, count)) return false;
+        pos += count;
+    }
+    return std::fgetc(f.f) == EOF && !std::ferror(f.f);
+}
+
+bool SplitPoolIndex::stage_bytes(int64_t lb, int64_t le, uint64_t& out) const {
+    if (lb < 0 || lb > le || le >= (int64_t) prefix_.size() || !unchanged()) return false;
+    // carve_bytes passes nullptr when the base and foreign sets are BOTH
+    // empty. Count even a zero-byte foreign tensor as a reason to compact.
+    if (no_base_skip_ && lb <= first_ && le > last_) out = pool_;
+    else out = compact_ - prefix_.back() + (prefix_[(size_t) le] - prefix_[(size_t) lb]);
+    return true;
+}
+
+bool SplitPoolIndex::without_layer(int64_t layer, uint64_t& out) const {
+    if (layer < 0 || layer >= (int64_t) prefix_.size() - 1 || !unchanged()) return false;
+    // trim_prefix always passes a set, even if the omitted layer has no rows.
+    out = compact_ - (prefix_[(size_t) layer + 1] - prefix_[(size_t) layer]);
     return true;
 }
 

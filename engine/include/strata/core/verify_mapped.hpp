@@ -23,24 +23,55 @@ inline bool verify_multi_copy(const char* name) {
 }
 
 // Rows of one slot are contiguous by batch_rows_error. Each active slot
-// therefore contributes exactly one disjoint range; never copy inactive slots.
+// therefore contributes one disjoint range; adjacent active slots can share
+// a descriptor. Never copy inactive slots.
 inline void copy_commit_ranges(const int* rows, int S, int64_t stride, int32_t* dst, const int32_t* src,
                                void* stream, bool multi) {
     using namespace strata::kernels;
     MappedCopy batch[8];
     int n = 0;
+    int64_t last_slot = -1;
     auto flush = [&] {
         if (n == 1)
             copy_i32_from_mapped(static_cast<int32_t*>(batch[0].dst), static_cast<const int32_t*>(batch[0].src),
-                                 stride, stream);
+                                 batch[0].words, stream);
         else if (n > 1) copy_from_mapped_multi(batch, n, stream);
         n = 0;
     };
     for (int t = 0; t < S; ++t) {
         if (t && rows[t] == rows[t - 1]) continue;
-        const size_t at = static_cast<size_t>(rows[t]) * stride;
-        batch[n++] = {dst + at, src + at, stride};
-        if (!multi || n == 8) flush();
+        if (multi && n && static_cast<int64_t>(rows[t]) == last_slot + 1) {
+            batch[n - 1].words += stride;
+        } else {
+            if (n == 8) flush();
+            const size_t at = static_cast<size_t>(rows[t]) * stride;
+            batch[n++] = {dst + at, src + at, stride};
+        }
+        last_slot = rows[t];
+        if (!multi) flush();
+    }
+    flush();
+}
+
+// Capture each active slot's tail before the index append on the same
+// stream. batch_rows_error guarantees disjoint runs within the group.
+template <typename Source>
+inline void copy_tail_snapshots(const int* rows, int first, int end, int64_t layers, int64_t layer,
+                                int64_t width, float* dst, Source source, void* stream) {
+    using namespace strata::kernels;
+    if (width <= 0) return;
+    MappedCopy batch[8];
+    int n = 0;
+    auto flush = [&] {
+        if (n == 1)
+            copy_from_mapped(static_cast<float*>(batch[0].dst), static_cast<const float*>(batch[0].src), width, stream);
+        else if (n) copy_from_mapped_multi(batch, n, stream);
+        n = 0;
+    };
+    for (int t = first; t < end; ++t) {
+        if (t != first && rows[t] == rows[t - 1]) continue;
+        batch[n++] = {dst + (static_cast<size_t>(rows[t]) * layers + layer) * width, source(t), width};
+        if (n == 8) flush();
     }
     flush();
 }

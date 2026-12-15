@@ -8,8 +8,8 @@ its GGUF form:
 
   experts.bin          optional (--experts-bin): per layer, 512 blobs of [gate rows | up rows | down rows], the
                        raw GGUF slices.  Blob size is per layer (the files mix IQ1_M ... IQ3_S gate/up and Q2_0 /
-                       IQ4_NL down).  experts.bin.src.json says which source it was cut from (the shards' names and
-                       sizes, the hash of native_experts.txt); an experts.bin is reused only when that matches.
+                       IQ4_NL down).  experts.bin.src.json v2 binds every GGUF shard, native_experts.txt and the
+                       packed bytes by SHA-256. A v1 pack is upgraded only after full byte-for-byte verification.
   native_experts.txt   one line per layer: layer gu_type d_type offset blob_bytes gate_off up_off down_off [shard];
                        written last, so a pack without it is not finished
   index.txt            the table the engine loads.  Quantized dense tensors, token_embd and output are served
@@ -152,6 +152,11 @@ def f16_values(values: np.ndarray, name: str) -> np.ndarray:
     return h
 
 
+def _file_stamp(path):
+    st = path.stat()
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
 class Model:
     """All shards of one model: name -> (GGUFFile, TensorInfo, memmap, shard path)."""
 
@@ -166,6 +171,7 @@ class Model:
         if missing:
             raise FileNotFoundError("missing model shards (wait for the download): " + ", ".join(missing))
         self.paths = paths
+        self._stamps = [_file_stamp(p) for p in paths]
         self.files = [first_gguf if (first_gguf is not None and p == first) else G.GGUFFile(p) for p in paths]
         self.sizes = [p.stat().st_size for p in paths]
         check_split(self.files)
@@ -189,6 +195,12 @@ class Model:
     def bytes(self, name) -> np.ndarray:
         g, t, mm, _ = self.where[name]
         return tensor_bytes(mm, g, t)
+
+    def require_unchanged(self):
+        # Detection of changes DURING a pack, never a substitute for content hashes on reuse.
+        for p, original in zip(self.paths, self._stamps):
+            if _file_stamp(p) != original:
+                raise OSError(f"{p}: GGUF changed during packing; retry with a stable source")
 
     def close(self) -> None:
         for mm in self.mmaps:
@@ -376,7 +388,7 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
     return "2", data, len(data), rec
 
 
-def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
+def index_standalone(src, out, model: Model, compat_bf16: bool = False, source_sha256=None) -> int:
     """Every non-expert tensor of the model: the floats the engine reads from the pack into dense.bin in the form it
     reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF."""
     if any(n.endswith(".attn_qkv_gate.weight") for n in model.where):
@@ -409,6 +421,7 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     served = 0
     converted, records = [], []
     dense_tmp = out / "dense.bin.tmp"
+    dense_sha = hashlib.sha256() if source_sha256 is not None else None
     try:
         with open(dense_tmp, "wb") as fo:
             for name, g, t, mm, p, native in todo:
@@ -440,9 +453,12 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
                         converted.append({"name": name, "source_type": t.type_name, "bytes": len(data)})
                 rows.append([t.name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1),
                              str(ne2), "0", "0", "1"] + ["0"] * 7)
-                fo.write(data)
                 pad = (-len(data)) % ALIGN
-                fo.write(b"\0" * pad)
+                for chunk in (data, bytes(pad)):
+                    if fo.write(chunk) != len(chunk):
+                        raise OSError("short write while packing dense.bin")
+                    if dense_sha is not None:
+                        dense_sha.update(chunk)
                 at += len(data) + pad
             fo.flush()
             os.fsync(fo.fileno())
@@ -450,9 +466,14 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
         dense_tmp.unlink(missing_ok=True)
         raise
     write_index(out, rows, src, served, 0, publish=False)
+    identity = {} if dense_sha is None else {
+        "source_sha256": source_sha256, "dense_sha256": dense_sha.hexdigest(),
+        "index_sha256": _file_sha256(out / "index.txt.tmp"),
+    }
     conv_bytes = (json.dumps({
         "schema": 1, "tool": "tools/iq_pack.py", "compat_bf16": compat_bf16,
         "source_shards": [{"name": q.name, "size": s} for q, s in zip(model.paths, model.sizes)],
+        **identity,
         "tensors": records,
     }, indent=1, allow_nan=False) + "\n").encode("utf-8")
     # published together, and the completion marker (native_experts.txt, written last by main) goes first: a stop
@@ -792,12 +813,21 @@ def hadamard_spec(meta: dict, layout, n_embd: int, n_ff: int):
     return "\n".join(lines) + "\n"
 
 
+def _file_sha256(path: pathlib.Path) -> str:
+    """Bounded streaming; no additional mapping or model-sized allocation."""
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        buf = memoryview(bytearray(1 << 20))
+        while n := f.readinto(buf):
+            digest.update(buf[:n])
+    return digest.hexdigest()
+
+
 def experts_source(model: Model, text: str, total: int) -> dict:
-    """What experts.bin is cut from: the shards (names and sizes) and the hash of native_experts.txt (every
-    per-role file and offset, the formats and the blob sizes).  A same-size experts.bin of another model or
-    another packing is not this one."""
-    return {"schema": 1,
+    """Bind all shard contents, including scale tails and non-expert tensors, to the exact expert layout."""
+    return {"schema": 2,
             "shards": [{"name": p.name, "size": s} for p, s in zip(model.paths, model.sizes)],
+            "source_sha256": [_file_sha256(p) for p in model.paths],
             "native_experts_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
             "bytes": total}
 
@@ -890,8 +920,9 @@ def _run_pack(a, src: pathlib.Path, base: pathlib.Path | None, out: pathlib.Path
                                          g.metadata["prism.hadamard.sign_mode"]))
     path = out / "experts.bin"
     sidecar = out / "experts.bin.src.json"
-    want = experts_source(model, text, offset)
-    reuse = path.exists() and path.stat().st_size == offset and read_json(sidecar) == want
+    # A GGUF-only pack without a bin need not scan all the weights.
+    want = experts_source(model, text, offset) if path.exists() or (a.experts_bin and not a.skip_experts) else None
+    model.require_unchanged()
 
     def nvfp4_tails(l, ts):
         """(n_expert, NVFP4_TAIL) bytes {s_gate, s_up, s_down, 0} of a layer with an NVFP4 projection; a projection in
@@ -930,24 +961,47 @@ def _run_pack(a, src: pathlib.Path, base: pathlib.Path | None, out: pathlib.Path
                 raise ValueError("expert blob size does not match its layout")
             yield memoryview(chunk).cast("B")
 
-    if reuse:
-        # the sidecar names the shards by name and size, which a re-quantized or fine-tuned checkpoint of the same
-        # geometry packed into the same folder can share: compare the first and last blobs of the first, middle and
-        # last layers with the GGUF too (six blobs, so an unchanged pack is still reused at once)
-        with open(path, "rb") as f:
-            for l, gt, dt, off, blob, ts in (layout[0], layout[len(layout) // 2], layout[-1]):
-                if not reuse:
-                    break
+    def verify_prefix(file_path, layers):
+        # Old manifests have no content hashes. Also verify ALL retained bytes before a resume,
+        # not only its final complete layer. Keep the running digest for the writer.
+        digest = hashlib.sha256()
+        with file_path.open("rb") as f:
+            for l, gt, dt, off, blob, ts in layout[:layers]:
                 parts = layer_parts(l, ts)
                 if parts is None:
-                    return 1
-                for e in (0, n_expert - 1):
-                    f.seek(off + e * blob)
-                    if any(f.read(p.shape[1]) != memoryview(p[e]) for p in parts):
-                        reuse = False
-                        break
+                    return None
+                for batch in batches(parts, blob):
+                    raw = f.read(len(batch))
+                    if not np.array_equal(np.frombuffer(raw, np.uint8), np.frombuffer(batch, np.uint8)):
+                        return None
+                    digest.update(raw)
+        return digest
+
+    def publish_source(digest):
+        model.require_unchanged()
+        content = {**want, "experts_sha256": digest}
+        _atomic_write_bytes(sidecar, (json.dumps(content, indent=2, allow_nan=False) + "\n").encode("utf-8"))
+
+    reuse = False
+    upgrade = None
+    if want and path.exists() and path.stat().st_size == offset:
+        stored = read_json(sidecar)
+        legacy = {k: v for k, v in want.items() if k != "source_sha256"}
+        legacy["schema"] = 1
+        if stored == legacy:
+            upgrade = verify_prefix(path, len(layout))
+            reuse = upgrade is not None
+        elif isinstance(stored, dict):
+            digest = stored.pop("experts_sha256", None)
+            if stored == want:
+                reuse = isinstance(digest, str) and _file_sha256(path) == digest
+            elif {**stored, "source_sha256": want["source_sha256"]} == want:
+                # A dense-only fine-tune may change the input hash without changing any expert.
+                # Prove equality before upgrading rather than rewriting tens of GiB for that case.
+                upgrade = verify_prefix(path, len(layout))
+                reuse = upgrade is not None
         if not reuse:
-            print("%s matches %s but not this GGUF's expert blobs" % (path, sidecar.name))
+            print("%s: not this GGUF's expert blobs or missing content identity" % path)
     if not reuse and (a.skip_experts or not a.experts_bin):
         if path.exists():
             detail = "was cut from another source" if sidecar.exists() else "has no " + sidecar.name
@@ -966,7 +1020,7 @@ def _run_pack(a, src: pathlib.Path, base: pathlib.Path | None, out: pathlib.Path
             return 1
         rc = index_from_base(a, src, base, out, g, {t.name: t for t in g.tensors}, mm)
     else:
-        rc = index_standalone(src, out, model, a.compat_bf16)
+        rc = index_standalone(src, out, model, a.compat_bf16, want["source_sha256"] if want else None)
     if rc:
         return rc
     if not (out / "tokenizer" / "vocab.json").exists() or not (out / "tokenizer" / "chat_template.jinja").exists():
@@ -989,6 +1043,9 @@ def _run_pack(a, src: pathlib.Path, base: pathlib.Path | None, out: pathlib.Path
         (out / "hadamard.txt").unlink(missing_ok=True)      # a previous Hadamard model's, packed into this folder
 
     def complete():
+        model.require_unchanged()
+        if upgrade is not None:
+            publish_source(upgrade.hexdigest())
         _atomic_write_bytes(out / "native_experts.txt", text.replace("\r\n", "\n").encode("utf-8"))
         return 0
 
@@ -1006,20 +1063,16 @@ def _run_pack(a, src: pathlib.Path, base: pathlib.Path | None, out: pathlib.Path
     progress = out / "experts.bin.tmp.json"
     # A stop part-way (a kill, a power cut) used to cost the whole write again (40 GB, minutes).  The finished layers are kept:
     # after every layer the file is flushed to disk and experts.bin.tmp.json says how many layers are in it and which source they were
-    # cut from.  The next run continues at that layer when the source is the same and the last kept layer still matches the GGUF.
+    # cut from. Resume only when the source and every kept layer still match the GGUF.
     start = 0
+    packed_sha = hashlib.sha256()
     if part.exists():
         done = read_json(progress)
         k = done.get("layers") if isinstance(done, dict) and done.get("want") == want else None
-        if isinstance(k, int) and 0 < k <= len(layout) and part.stat().st_size >= (layout[k][3] if k < len(layout) else offset):
-            l, gt, dt, off, blob, ts = layout[k - 1]
-            parts = layer_parts(l, ts)
-            if parts is None:
-                return 1
-            with open(part, "rb") as f:
-                f.seek(off)
-                if all(f.read(len(batch)) == batch for batch in batches(parts, blob)):
-                    start = k
+        if type(k) is int and 0 < k <= len(layout) and part.stat().st_size >= (layout[k][3] if k < len(layout) else offset):
+            checked = verify_prefix(part, k)
+            if checked is not None:
+                start, packed_sha = k, checked
         if start:
             print("the earlier packing was interrupted: keeping its first %d of %d layers and continuing with layer %d"
                   % (start, len(layout), start), flush=True)
@@ -1037,15 +1090,17 @@ def _run_pack(a, src: pathlib.Path, base: pathlib.Path | None, out: pathlib.Path
             for batch in batches(parts, blob):
                 if fo.write(batch) != len(batch):
                     raise OSError("short write while packing experts.bin")
+                packed_sha.update(batch)
             fo.flush()
             os.fsync(fo.fileno())
             _atomic_write_bytes(progress, json.dumps({"want": want, "layers": l + 1}, allow_nan=False).encode("utf-8"))
             if l % 8 == 0:
                 print("  layer %2d  %-8s/%-7s blob %8d  at %.2f GiB" % (l, ts[0].type_name, ts[2].type_name, blob,
                                                                         off / 2**30), flush=True)
+    model.require_unchanged()
     part.replace(path)
     progress.unlink(missing_ok=True)
-    _atomic_write_bytes(sidecar, (json.dumps(want, indent=2, allow_nan=False) + "\n").encode("utf-8"))
+    publish_source(packed_sha.hexdigest())
     print("experts.bin: %d layers, %.2f GiB" % (len(layout), offset / 2**30))
     return complete()
 

@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { transform } from 'esbuild';
 import { TurnProjector, callSignature } from '../server/agent/events.mjs';
+import { load } from './helpers/chat-store-fixture.mjs';
 
 const ev = (type, data, seq = 1, time = 1000) => ({ type: 'event', event: { type, seq, time, data } });
 const call = (p, callId, name, args, time) => p.consume(ev('tool/call', { callId, name, arguments: JSON.stringify(args) }, 1, time));
@@ -81,10 +82,17 @@ test('the page: a superseded failure is never drawn; "Hide failed steps" hides e
 test('the setting: default "show" is one constant; the choice is saved only once made; a toggle and its words exist in every language', async () => {
   const features = await readFile(new URL('../src/lib/features.ts', import.meta.url), 'utf8');
   assert.match(features, /export const HIDE_FAILED_TOOLS_BY_DEFAULT = false;/);
-  const store = await readFile(new URL('../src/lib/store.ts', import.meta.url), 'utf8');
-  assert.match(store, /hideFailedTools: prefs\.hideFailedTools \?\? HIDE_FAILED_TOOLS_BY_DEFAULT,/);
-  assert.match(store, /hideFailedTools: hideFailedToolsChosen \? state\.hideFailedTools : undefined,/);
-  assert.match(store, /export function setHideFailedTools\(hideFailedTools: boolean\) \{\r?\n  hideFailedToolsChosen = true;/);
+  const key = 'strata.prefs.v2';
+  const { store, memory } = await load();
+  assert.equal(store.getState().hideFailedTools, false, 'default is show');
+  store.setNumberQuotes(true); // saving another preference must not materialize the default
+  assert.equal(Object.hasOwn(JSON.parse(memory.get(key)), 'hideFailedTools'), false);
+  store.setHideFailedTools(true);
+  assert.equal(JSON.parse(memory.get(key)).hideFailedTools, true);
+  const reopened = await load({ [key]: memory.get(key) });
+  assert.equal(reopened.store.getState().hideFailedTools, true);
+  reopened.store.setHideFailedTools(false);
+  assert.equal(JSON.parse(reopened.memory.get(key)).hideFailedTools, false, 'an explicit Show survives future default changes');
   const chat = await readFile(new URL('../src/screens/Chat.tsx', import.meta.url), 'utf8');
   assert.match(chat, /shownToolCard\(t, grouped, hideFailedTools\)/);
   const settings = await readFile(new URL('../src/screens/Settings.tsx', import.meta.url), 'utf8');

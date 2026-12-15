@@ -46,7 +46,9 @@ __device__ __forceinline__ void block_scores_multi_body(const float* __restrict_
         for (int qi = 0; qi < nq; ++qi) {
             const int64_t n_bid = s_nbid[qi];
             if (b > n_bid) continue;
-            const float4 k4 = !own ? ((b == n_bid) ? kd : kp)
+            // Select values, not lvalues: HIP Clang can otherwise take the addresses of kd/kp,
+            // materializing both in scratch and reloading through a generic pointer per query.
+            const float4 k4 = !own ? ((b == n_bid) ? float4(kd) : float4(kp))
                             : (b == n_bid) ? *reinterpret_cast<const float4*>(srow.dead[qi] + lane * 4)
                                            : *reinterpret_cast<const float4*>(srow.pooled[qi] + b * IDX_DIM + lane * 4);
             const float* q = qs + qi * IDX_HEADS * IDX_DIM + lane * 4;

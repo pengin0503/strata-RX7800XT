@@ -1,5 +1,5 @@
 // Exercise the production staging ring with deferred DMA, including failed submissions.
-// No SDK, GPU, model, filesystem access or changes to the process environment.
+// No SDK, GPU, model or filesystem access; the pack test restores its environment.
 #include "strata/core/expert_cache.hpp"
 #include <algorithm>
 #include <atomic>
@@ -19,6 +19,7 @@ namespace {
 using strata::core::BlobPart;
 using cudaError_t = int;
 constexpr int cudaSuccess = 0, cudaHostAllocDefault = 0, cudaStreamNonBlocking = 1;
+constexpr int cudaErrorMemoryAllocation = 2;
 constexpr int cudaEventDisableTiming = 2, cudaMemcpyHostToDevice = 3;
 struct Stream { int owner; };
 struct Event { int seq = -1; };
@@ -30,9 +31,11 @@ int legacy_wait = -1, legacy_sync = 0;
 int current = 0, submitted = 0, completed = 0, waits = 0, drains = 0, allocations = 0;
 int fail_copy = -1;
 bool fail_publish = false, shutdown_runtime = false;
-int reverse_waits = 0;
+int reverse_waits = 0, forward_waits = 0, event_records = 0;
 bool fail_record = false, fail_sync = false, fail_wait = false, fail_tail = false;
 size_t pinned = 0;
+size_t fail_alloc_above = (std::numeric_limits<size_t>::max)();
+int allocation_failures = 0;
 struct OnDevice {
     int prev = current;
     explicit OnDevice(int d) { if (d >= 0) current = d; }
@@ -46,6 +49,7 @@ int cudaEventCreateWithFlags(Event** e, int) { *e = new Event; return 0; }
 int cudaEventDestroy(Event* e) { delete e; return 0; }
 int cudaHostAlloc(void** p, size_t n, int) {
     CHECK(!pinned && n <= (52u << 20));
+    if (n > fail_alloc_above) { ++allocation_failures; return cudaErrorMemoryAllocation; }
     pinned = n;
     ++allocations;
     // Deliberately return a misaligned address.
@@ -86,6 +90,7 @@ int cudaMemsetAsync(void* d, int v, size_t n, Stream* s) {
 int cudaEventRecord(Event* e, Stream* s) {
     CHECK(!s || s->owner == current);
     if (fail_record && s) return 1;
+    ++event_records;
     e->seq = submitted;
     return 0;
 }
@@ -107,7 +112,7 @@ int cudaStreamWaitEvent(Stream* s, Event* e, int) {
     CHECK(e->seq >= 0 && (!s || s->owner == current));
     if (fail_wait || (!s && fail_publish)) return 1;
     if (s) ++reverse_waits;
-    if (!s) legacy_wait = e->seq;
+    if (!s) { ++forward_waits; legacy_wait = e->seq; }
     return 0;
 }
 #define STRATA_USE_HIP 1
@@ -120,6 +125,7 @@ int hipPointerGetAttributes(hipPointerAttribute_t* a, const void* p) {
     return hipSuccess;
 }
 int hipGetLastError() { return 0; }
+int cudaGetLastError() { return hipGetLastError(); }
 #include "../src/core/universal_h2d.inl"
 
 void exercise() {
@@ -246,11 +252,202 @@ void pinned_cases() {
     }
 #endif
 }
+void published_handoff_cases() {
+    UniversalDoubleBufH2D ring;
+    bool staged = false, fenced = false;
+    std::string err;
+    uint8_t dst[256]{}, pageable[64]{};
+    const BlobPart direct[] = {{pinned_src, 64, 0}, {pinned_src + 64, 64, 64}};
+    auto send = [&] { return ring.try_submit(dst, direct, 2, 128, 256, staged, err, true); };
+    std::memset(pinned_src, 37, sizeof pinned_src);
+    std::memset(dst, 99, sizeof dst);
+    CHECK(send() && staged && !dma.empty());
+    const int records = event_records, forwards = forward_waits, fences = legacy_sync;
+    CHECK(ring.sync_and_handoff(err, &fenced) && fenced && dma.empty());
+    CHECK(event_records == records && forward_waits == forwards && legacy_sync == fences + 1);
+    CHECK(std::all_of(dst, dst + 128, [](uint8_t b) { return b == 37; }));
+    CHECK(std::all_of(dst + 128, dst + 256, [](uint8_t b) { return b == 0; }));
+    CHECK(ring.sync_and_handoff(err, &fenced) && !fenced && legacy_sync == fences + 1);
+
+    // Preallocate the staging buffers to exercise a direct-to-pageable
+    // transition without a capacity-growth drain masking an unpublished copy.
+    CHECK(ring.ensure_capacity(64, current, err));
+    CHECK(send());
+    std::memset(pageable, 59, sizeof pageable);
+    const BlobPart mixed[] = {{pageable, 64, 0}, {pinned_src, 64, 64}};
+    CHECK(ring.try_submit(dst, mixed, 2, 128, 256, staged, err, true) && staged);
+    const int mixed_records = event_records, mixed_forwards = forward_waits;
+    CHECK(legacy_wait < submitted);
+    CHECK(ring.sync_and_handoff(err, &fenced) && fenced && dma.empty());
+    CHECK(event_records == mixed_records + 1 && forward_waits == mixed_forwards + 1);
+    CHECK(std::all_of(dst, dst + 64, [](uint8_t b) { return b == 59; }));
+    CHECK(std::all_of(dst + 64, dst + 128, [](uint8_t b) { return b == 37; }));
+
+    // After a failed legacy fence AND failed recovery drain, do not trust
+    // the cached handoff. A later successful retry must publish again.
+    CHECK(send());
+    fail_sync = true;
+    const int failed_forwards = forward_waits;
+    CHECK(!ring.sync_and_handoff(err, &fenced) && !fenced && !dma.empty());
+    CHECK(forward_waits == failed_forwards);
+    fail_sync = false;
+    CHECK(ring.sync_and_handoff(err, &fenced) && fenced && dma.empty());
+    CHECK(forward_waits == failed_forwards + 1);
+    std::puts("published H2D handoff: 2 redundant runtime calls removed; mixed/retry publication preserved");
+}
+#ifdef __linux__
+void pack_capacity_cases() {
+    const char* prior = std::getenv("STRATA_UNIVERSAL_H2D_PACK");
+    const bool had_prior = prior != nullptr;
+    const std::string old = prior ? prior : "";
+    auto run = [](bool pack, bool oom, bool warm) {
+        CHECK(setenv("STRATA_UNIVERSAL_H2D_PACK", pack ? "1" : "0", 1) == 0);
+        UniversalDoubleBufH2D ring;
+        bool staged = false;
+        std::string err;
+        std::vector<uint8_t> src(512), dst(256), expected(256);
+        BlobPart parts[8];
+        for (size_t i = 0; i < src.size(); ++i) src[i] = uint8_t(i * 13 + 7);
+        for (size_t i = 0; i < 8; ++i) {
+            parts[i] = {src.data() + i * 64, 32, i * 32};
+            std::memcpy(expected.data() + i * 32, parts[i].p, 32);
+        }
+        if (warm) CHECK(ring.ensure_capacity(32, current, err, H2DStagingGrowth::Exact));
+        if (oom) fail_alloc_above = 2 * 64 + 63;
+        const int a = allocations, f = allocation_failures, before = submitted;
+        CHECK(ring.try_submit(dst.data(), parts, 8, 256, 256, staged, err, true,
+                              H2DStagingGrowth::Exact) && staged);
+        const int commands = submitted - before;
+        CHECK(allocations - a == (warm ? 0 : 1));
+        CHECK(allocation_failures - f == (oom ? 1 : 0));
+        CHECK(pinned <= (pack && !oom && !warm ? 2 * 256 + 63 : 2 * 64 + 63));
+        std::fill(src.begin(), src.end(), 0xff);
+        CHECK(ring.sync_and_handoff(err) && dst == expected);
+        fail_alloc_above = (std::numeric_limits<size_t>::max)();
+        return commands;
+    };
+    // A long run must not reserve more than 256 KiB per slot solely for packing.
+    {
+        CHECK(setenv("STRATA_UNIVERSAL_H2D_PACK", "1", 1) == 0);
+        UniversalDoubleBufH2D ring;
+        bool staged = false;
+        std::string err;
+        constexpr size_t piece = 4096, count = 128;
+        std::vector<uint8_t> src(piece * count), dst(src.size(), 0);
+        BlobPart parts[count];
+        for (size_t i = 0; i < src.size(); ++i) src[i] = uint8_t(i * 17 + i / piece);
+        for (size_t i = 0; i < count; ++i) parts[i] = {src.data() + i * piece, piece, i * piece};
+        const int before = submitted;
+        CHECK(ring.try_submit(dst.data(), parts, count, src.size(), dst.size(), staged, err, true,
+                              H2DStagingGrowth::Exact) && staged);
+        CHECK(pinned <= 2 * 256 * 1024 + 63 && submitted - before == 2);
+        CHECK(ring.sync_and_handoff(err) && dst == src);
+    }
+    const int exact = run(false, false, false);
+    const int packed = run(true, false, false);
+    const int fallback = run(true, true, false);
+    const int warm = run(true, false, true);
+    CHECK(exact == 8 && packed == 1 && fallback == 4 && warm == 4);
+    if (had_prior) CHECK(setenv("STRATA_UNIVERSAL_H2D_PACK", old.c_str(), 1) == 0);
+    else CHECK(unsetenv("STRATA_UNIVERSAL_H2D_PACK") == 0);
+    std::printf("fresh H2D pack: %d -> %d copies, OOM fallback=%d, warm reuse=%d\n", exact, packed, fallback, warm);
+}
+void adjacent_pack_cases() {
+    const char* prior = std::getenv("STRATA_UNIVERSAL_H2D_PACK");
+    const bool had_prior = prior != nullptr;
+    const std::string old = prior ? prior : "";
+    auto run = [](bool pack) {
+        CHECK(setenv("STRATA_UNIVERSAL_H2D_PACK", pack ? "1" : "0", 1) == 0);
+        UniversalDoubleBufH2D ring;
+        bool staged = false;
+        std::string err;
+        CHECK(ring.ensure_capacity(256, current, err));
+        const int alloc_before = allocations;
+        std::vector<uint8_t> src(512), dst(1024, 0xee), expected = dst;
+        for (size_t i = 0; i < src.size(); ++i) src[i] = uint8_t(i * 37 + 11);
+        // Adjacent destination pieces with distinct source offsets; a zero
+        // piece, a gap, an overlap, a capacity boundary and an out-of-order write.
+        const BlobPart parts[] = {{src.data(), 32, 0}, {nullptr, 0, 32},
+            {src.data()+40, 48, 32}, {src.data()+100, 16, 80},
+            {src.data()+120, 32, 128}, {src.data()+160, 16, 144},
+            {src.data()+180, 16, 160}, {src.data()+200, 200, 176},
+            {src.data()+400, 64, 376}, {src.data()+480, 8, 16}};
+        constexpr int n = sizeof(parts) / sizeof(parts[0]);
+        for (const auto& part : parts) if (part.n)
+            std::memcpy(expected.data()+part.at, part.p, part.n);
+        std::memset(expected.data()+440, 0, 512);
+        const int before = submitted;
+        CHECK(ring.try_submit(dst.data(), parts, n, 440, dst.size(), staged, err, true) && staged);
+        const int commands = submitted - before;
+        CHECK(allocations == alloc_before);
+        // Caller-owned pageable memory is safe to overwrite immediately.
+        const auto original = src;
+        std::fill(src.begin(), src.end(), 0xff);
+        CHECK(ring.sync_and_handoff(err) && dst == expected);
+        std::copy(original.begin(), original.end(), src.begin());
+        std::fill(dst.begin(), dst.end(), 0xee);
+        // A failed later DMA must drain the earlier batch, then allow retry.
+        fail_copy = submitted + 1;
+        CHECK(!ring.try_submit(dst.data(), parts, n, 440, dst.size(), staged, err, true));
+        CHECK(dma.empty() && !ring.poisoned());
+        fail_copy = -1;
+        CHECK(ring.try_submit(dst.data(), parts, n, 440, dst.size(), staged, err, true) && staged);
+        CHECK(ring.sync_and_handoff(err) && dst == expected);
+        return commands;
+    };
+    const int exact = run(false), packed = run(true);
+    if (had_prior) CHECK(setenv("STRATA_UNIVERSAL_H2D_PACK", old.c_str(), 1) == 0);
+    else CHECK(unsetenv("STRATA_UNIVERSAL_H2D_PACK") == 0);
+    CHECK(exact == 10 && packed == 6); // nine/five copies, plus one tail clear
+    std::printf("pageable H2D packing: %d -> %d DMA/tail commands; exact bytes and recovery passed\n", exact, packed);
+}
+#endif
+void growth_cases() {
+    auto variable_sizes = [](H2DStagingGrowth grow) {
+        UniversalDoubleBufH2D ring;
+        bool staged = false;
+        std::string err;
+        std::vector<uint8_t> src(2048), dst(2048);
+        const int before = allocations;
+        for (size_t n = 1024; n <= src.size(); n += 64) {
+            std::fill(src.begin(), src.end(), uint8_t(n / 64));
+            const BlobPart part{src.data(), n, 0};
+            CHECK(ring.try_submit(dst.data(), &part, 1, n, n, staged, err, true, grow) && staged);
+            CHECK(ring.sync_and_handoff(err));
+            CHECK(std::equal(src.begin(), src.begin() + n, dst.begin()));
+        }
+        return allocations - before;
+    };
+    CHECK(variable_sizes(H2DStagingGrowth::Exact) == 17);
+    CHECK(variable_sizes(H2DStagingGrowth::Geometric) == 3);
+    {
+        UniversalDoubleBufH2D ring;
+        std::string err;
+        CHECK(ring.ensure_capacity(1024, current, err, H2DStagingGrowth::Geometric));
+        // Speculative growth would pin 3072+63 bytes. Exact size fits.
+        fail_alloc_above = 2 * 1088 + 63;
+        const int before = allocation_failures;
+        CHECK(ring.ensure_capacity(1088, current, err, H2DStagingGrowth::Geometric));
+        CHECK(ring.reserved == 1088 && allocation_failures == before + 1);
+        fail_alloc_above = (std::numeric_limits<size_t>::max)();
+        CHECK(ring.ensure_capacity(kMallCapHalfBufferBytes + 1, current, err, H2DStagingGrowth::Geometric));
+        CHECK(pinned <= kMallCapTotalStagingBytes && ring.reserved == kMallCapHalfBufferBytes);
+    }
+    CHECK(!pinned && dma.empty());
+}
 } // namespace
 int main() {
     exercise();
     CHECK(current == 1 && !pinned && dma.empty());
     pinned_cases();
     CHECK(current == 1 && !pinned && dma.empty());
+    published_handoff_cases();
+    CHECK(current == 1 && !pinned && dma.empty());
+#ifdef __linux__
+    adjacent_pack_cases();
+    pack_capacity_cases();
+    CHECK(current == 1 && !pinned && dma.empty());
+#endif
+    growth_cases();
     std::puts("universal H2D: mixed parts, reuse, split devices, failures and 52 MiB cap passed");
 }

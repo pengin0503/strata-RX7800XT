@@ -4,6 +4,7 @@
 // the abort is heard by nobody. The code that reads the answer now cancels its reader itself when the signal aborts, which closes the connection (stream-abort.mjs).
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { within } from './helpers/within.mjs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,8 +12,6 @@ import { createModelProviders } from '../server/model-providers.mjs';
 
 const streamAbort = await import('../server/stream-abort.mjs').catch(() => null);   // (so that a host without it fails the tests below, not the loading of the file)
 const cancelOnAbort = (...args) => { assert.ok(streamAbort?.cancelOnAbort, 'server/stream-abort.mjs exists'); return streamAbort.cancelOnAbort(...args); };
-
-const within = (promise, ms, what) => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(`${what}: still waiting after ${ms} ms`)), ms))]);
 
 test('cancelOnAbort: a reader that waits for the next piece ends, and the connection behind it is cancelled, when the signal aborts', async () => {
   let cancelled = null;

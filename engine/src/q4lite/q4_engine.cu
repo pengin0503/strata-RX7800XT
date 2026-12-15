@@ -169,6 +169,8 @@ struct Q4Engine::Impl {
     gpu::FilteredLogitsRow* h_filt = nullptr;
     int* h_commit_stage = nullptr;
     float *rot = nullptr, *trot = nullptr, *shr = nullptr, *ple_embr = nullptr;   // FWHT-128 domain copies (all dense S_K weights live in that domain)
+    bool rot_owned = false, u_owned = false, act_owned = false, ple_embr_owned = false;
+    bool moe_tc_min_n_from_env = false;
     // embed_tokens on the host (12 GB cards): the S8_K rows of the N tokens are copied to d_embrows, embed_s8k then reads them with the ids 0..N-1 (d_iota)
     uint8_t *d_embrows = nullptr, *h_embstage = nullptr;
     int* d_iota = nullptr;
@@ -300,18 +302,32 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     I.ple = ple;
     auto fail_init = [&]() { destroy(); return false; };
     if (!cu_ok(cudaStreamCreateWithFlags(&I.s, cudaStreamNonBlocking), "stream", err)) return fail_init();
-    if (!cu_ok(cudaStreamCreateWithFlags(&I.s2, cudaStreamNonBlocking), "stream 2", err) || !cu_ok(cudaEventCreateWithFlags(&I.ev_fork, cudaEventDisableTiming), "event", err) ||
-        !cu_ok(cudaEventCreateWithFlags(&I.ev_join, cudaEventDisableTiming), "event", err))
-        return fail_init();
+    const char* one_stream_v = std::getenv("STRATA_Q4_ONE_STREAM");
+    const bool one_stream_init = one_stream_v != nullptr && one_stream_v[0] != '\0' && one_stream_v[0] != '0';
+    if (!opt.profile && !one_stream_init) {
+        if (!cu_ok(cudaStreamCreateWithFlags(&I.s2, cudaStreamNonBlocking), "stream 2", err) || !cu_ok(cudaEventCreateWithFlags(&I.ev_fork, cudaEventDisableTiming), "event", err) ||
+            !cu_ok(cudaEventCreateWithFlags(&I.ev_join, cudaEventDisableTiming), "event", err))
+            return fail_init();
+    }
     const size_t M = opt.max_tokens, D = c.D, HD = c.hcD();
-    bool ok = dalloc(&I.d_ids, M, "ids", err) && dalloc(&I.h, M * HD, "h", err) && dalloc(&I.hn, M * HD, "hn", err) && dalloc(&I.u, M * HD, "u", err) &&
+    const size_t gu_elems = static_cast<size_t>(c.top_k) * 2 * c.I_moe;
+    const size_t act_elems = static_cast<size_t>(c.top_k) * c.I_moe;
+    const size_t ye_elems = static_cast<size_t>(c.top_k) * D;
+    bool ok = dalloc(&I.d_ids, M, "ids", err) && dalloc(&I.h, M * HD, "h", err) && dalloc(&I.hn, M * HD, "hn", err) &&
               dalloc(&I.x, M * D, "x", err) && dalloc(&I.y, M * D, "y", err) && dalloc(&I.t, M * c.hc_rank, "t", err) && dalloc(&I.raw, M * c.hc, "raw", err) &&
               dalloc(&I.xr, M * D, "xr", err) && dalloc(&I.rlog, M * c.n_exp, "rlog", err) && dalloc(&I.rw, M * c.top_k, "rw", err) && dalloc(&I.ridx, M * c.top_k, "ridx", err) &&
               dalloc(&I.sh_a, M * c.I_shared, "sh_a", err) && dalloc(&I.sh_y, M * D, "sh_y", err) && dalloc(&I.sg, M, "sg", err) &&
-              dalloc(&I.gu, M * c.top_k * 2 * c.I_moe, "gu", err) && dalloc(&I.act, M * c.top_k * c.I_moe, "act", err) && dalloc(&I.ye, M * c.top_k * D, "ye", err) &&
+              dalloc(&I.gu, M * gu_elems, "gu", err) && dalloc(&I.ye, M * ye_elems, "ye", err) &&
               dalloc(&I.lg, static_cast<size_t>(opt.logits_rows) * c.V, "logits", err) && dalloc(&I.xlast, static_cast<size_t>(opt.logits_rows) * D, "xlast", err) &&
-              dalloc(&I.rot, M * HD, "rot", err) && dalloc(&I.trot, M * c.hc_rank, "trot", err) && dalloc(&I.shr, M * c.I_shared, "shr", err);
+              dalloc(&I.trot, M * c.hc_rank, "trot", err) && dalloc(&I.shr, M * c.I_shared, "shr", err);
     if (!ok) return fail_init();
+    // Non-overlapping lifetime aliasing between f_hc_read (hn/rot/u) and f_moe routed path (gu/act/ye), all serialized on stream s.
+    if (gu_elems >= HD) { I.rot = I.gu; I.rot_owned = false; }
+    else { if (!dalloc(&I.rot, M * HD, "rot", err)) return fail_init(); I.rot_owned = true; }
+    if (ye_elems >= HD) { I.u = I.ye; I.u_owned = false; }
+    else { if (!dalloc(&I.u, M * HD, "u", err)) return fail_init(); I.u_owned = true; }
+    if (HD >= act_elems) { I.act = I.hn; I.act_owned = false; }
+    else { if (!dalloc(&I.act, M * act_elems, "act", err)) return fail_init(); I.act_owned = true; }
     if (model.h_embed) {
         I.embrow_bytes = static_cast<size_t>(D / 256) * 262;
         std::vector<int> iota(M);
@@ -321,7 +337,9 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         if (!ok) return fail_init();
     }
     bool has_ple = false;
-    for (const Layer& l : model.layers) has_ple = has_ple || l.ple.present;
+    if (ple != nullptr) {
+        for (const Layer& l : model.layers) has_ple = has_ple || l.ple.present;
+    }
     I.has_ple = has_ple;
 #if defined(STRATA_USE_HIP)
     // HIP graphs cost more than they save on RDNA3 (gfx1101): off unless STRATA_Q4_GRAPH=1
@@ -331,8 +349,15 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
 #endif
     if (has_ple) {
         const size_t pe = static_cast<size_t>(c.ple_dim);
-        ok = dalloc(&I.ple_emb, M * pe, "ple_emb", err) && dalloc(&I.ple_embr, M * pe, "ple_embr", err) && dalloc(&I.ple_key, M * HD, "ple_key", err) && dalloc(&I.ple_kn, M * HD, "ple_kn", err) && dalloc(&I.ple_qn, M * HD, "ple_qn", err) &&
-             dalloc(&I.ple_val, M * D, "ple_val", err) && dalloc(&I.ple_gv, M * HD, "ple_gv", err) && dalloc(&I.ple_gvn, M * HD, "ple_gvn", err) &&
+        // Non-overlapping lifetime aliasing with f_hc_read / mixer scratch (all serialized on stream s before f_hc_read).
+        I.ple_key = I.rot;
+        I.ple_kn = I.hn;
+        I.ple_qn = I.u;
+        I.ple_val = I.y;
+        if (pe <= HD) { I.ple_embr = I.hn; I.ple_embr_owned = false; }
+        else { if (!dalloc(&I.ple_embr, M * pe, "ple_embr", err)) return fail_init(); I.ple_embr_owned = true; }
+        ok = dalloc(&I.ple_emb, M * pe, "ple_emb", err) &&
+             dalloc(&I.ple_gv, M * HD, "ple_gv", err) && dalloc(&I.ple_gvn, M * HD, "ple_gvn", err) &&
              dalloc(&I.ple_hist, HD * (c.ple_conv_k - 1) * c.ngram, "ple_hist", err) && dalloc(&I.ple_tmp, HD * (c.ple_conv_k - 1) * c.ngram, "ple_tmp", err) &&
              dalloc(&I.ple_snap, HD * (c.ple_conv_k - 1) * c.ngram, "ple_snap", err);
         if (!ok) return fail_init();
@@ -349,13 +374,16 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     if (!cu_ok(cudaMemsetAsync(I.moe.ctr, 0, 32 * sizeof(int), I.s), "moe ctr memset", err)) return fail_init();
     if (!dalloc(&I.rctr, 32, "router ctr", err)) return fail_init();
     if (!cu_ok(cudaMemsetAsync(I.rctr, 0, 32 * sizeof(unsigned int), I.s), "router ctr memset", err)) return fail_init();
-    if (!gpu::grouped_alloc(I.moe.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed"; return fail_init(); }
     opt.moe_tc_min_n = env_int("STRATA_Q4_D_GRP", opt.moe_tc_min_n);   // routed experts of windows with at least this many tokens: the grouped kernels (each selected expert read once for all its tokens); default 16
+    I.moe_tc_min_n_from_env = env_set("STRATA_Q4_MOE_TC_MIN_N");
     if (opt.moe_tc_min_tokens < 0) opt.moe_tc_min_tokens = env_int("STRATA_Q4_MOE_TC_MIN_N", 64);
     if (opt.moe_tc_mode < 0) opt.moe_tc_mode = env_int("STRATA_Q4_MOE_TC_MODE", 0);
     I.moe.tc_min_n = opt.moe_tc_min_tokens;
     I.moe.tc_mode = opt.moe_tc_mode;
     I.moe.tc = opt.moe_tc > 0 && gpu::grouped_tc_available(opt.device);   // the expert codes are read per call (the experts may be loaded after init)
+    if ((opt.moe_tc_min_n > 0 && opt.moe_tc_min_n <= static_cast<int>(M)) || I.moe.tc) {
+        if (!gpu::grouped_alloc(I.moe.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed"; return fail_init(); }
+    }
     if (opt.loop_passes >= 2) {   // the owner's Loop: loaded before the mixers so that they know the core range
         I.loop.reset(new LoopAdapter);
         if (!I.loop->load(opt.loop_file, opt.loop_coda, opt.loop_passes, c.D, c.hc, c.n_layers, opt.max_tokens, opt.device, err)) return fail_init();
@@ -373,13 +401,15 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     I.nslots = std::max(1, I.mix->slots());
     I.cur = 0;
     I.slots.assign(I.nslots, {});
-    I.bslot.reserve(static_cast<size_t>(I.nslots));
-    I.bpos.reserve(static_cast<size_t>(I.nslots));
-    I.sg_slot.reserve(static_cast<size_t>(I.nslots));
-    I.sg_row0.reserve(static_cast<size_t>(I.nslots));
-    I.sg_n.reserve(static_cast<size_t>(I.nslots));
-    I.sg_pos.reserve(static_cast<size_t>(I.nslots));
-    I.sg_lrow.reserve(static_cast<size_t>(I.nslots));
+    if (I.nslots > 1) {
+        I.bslot.reserve(static_cast<size_t>(I.nslots));
+        I.bpos.reserve(static_cast<size_t>(I.nslots));
+        I.sg_slot.reserve(static_cast<size_t>(I.nslots));
+        I.sg_row0.reserve(static_cast<size_t>(I.nslots));
+        I.sg_n.reserve(static_cast<size_t>(I.nslots));
+        I.sg_pos.reserve(static_cast<size_t>(I.nslots));
+        I.sg_lrow.reserve(static_cast<size_t>(I.nslots));
+    }
     for (int k = 1; k < I.nslots; ++k)
         if (I.ple_hist && !dalloc(&I.slots[k].hist, HD * (c.ple_conv_k - 1) * c.ngram, "ple_hist (slot)", err)) return fail_init();
     I.slots[0].hist = I.ple_hist;
@@ -458,8 +488,16 @@ void Q4Engine::destroy() {
     gpu::dense_release();
     if (I.moe.ctr) { cudaFree(I.moe.ctr); I.moe.ctr = nullptr; }
     if (I.rctr) { cudaFree(I.rctr); I.rctr = nullptr; }
-    float** fp[] = {&I.h, &I.hn, &I.u, &I.x, &I.y, &I.t, &I.raw, &I.xr, &I.rlog, &I.rw, &I.sh_a, &I.sh_y, &I.sg, &I.gu, &I.act, &I.ye, &I.ple_emb, &I.ple_key, &I.ple_kn, &I.ple_qn, &I.ple_val,
-                    &I.ple_gv, &I.ple_gvn, &I.ple_hist, &I.ple_tmp, &I.lg, &I.xlast, &I.rot, &I.trot, &I.shr, &I.ple_embr, &I.ple_snap};
+    if (I.rot && I.rot_owned) cudaFree(I.rot);
+    if (I.u && I.u_owned) cudaFree(I.u);
+    if (I.act && I.act_owned) cudaFree(I.act);
+    if (I.ple_embr && I.ple_embr_owned) cudaFree(I.ple_embr);
+    I.rot = I.u = I.act = I.ple_embr = nullptr;
+    I.ple_key = I.ple_kn = I.ple_qn = I.ple_val = nullptr;
+    I.rot_owned = I.u_owned = I.act_owned = I.ple_embr_owned = false;
+    I.moe_tc_min_n_from_env = false;
+    float** fp[] = {&I.h, &I.hn, &I.x, &I.y, &I.t, &I.raw, &I.xr, &I.rlog, &I.rw, &I.sh_a, &I.sh_y, &I.sg, &I.gu, &I.ye, &I.ple_emb,
+                    &I.ple_gv, &I.ple_gvn, &I.ple_hist, &I.ple_tmp, &I.lg, &I.xlast, &I.trot, &I.shr, &I.ple_snap};
     for (float** p : fp) if (*p) { cudaFree(*p); *p = nullptr; }
     if (I.d_ids) { cudaFree(I.d_ids); I.d_ids = nullptr; }
     if (I.d_embrows) { cudaFree(I.d_embrows); I.d_embrows = nullptr; }
@@ -476,6 +514,13 @@ void Q4Engine::destroy() {
     I.h_argmax_stage.free();
     I.h_logits_stage.free();
     I.logits_pin_failed = false;
+    I.mrope_host.clear(); I.mrope_host.shrink_to_fit();
+    I.ple_rows.clear(); I.ple_rows.shrink_to_fit();
+    I.pre_rows.clear(); I.pre_rows.shrink_to_fit();
+    I.hint.clear(); I.hint.shrink_to_fit();
+    I.pre_ids.clear(); I.pre_ids.shrink_to_fit();
+    I.spec_ids.clear(); I.spec_ids.shrink_to_fit();
+    I.ids_hist.clear(); I.ids_hist.shrink_to_fit();
     I.spec_open = false;
     if (I.ridx) { cudaFree(I.ridx); I.ridx = nullptr; }
     if (I.s) { cudaStreamDestroy(I.s); I.s = nullptr; }
@@ -586,10 +631,9 @@ bool Q4Engine::forward_batch(const int* slots, const int* ids, int B, std::vecto
     I.pre_valid = false;
     I.hint.clear();
     // the routed experts of a batched step: the tensor-core grouped kernels from 8 rows (the scalar grouped ones are slow for 16..63 rows: 16 slots 141 -> 206 tok/s, 32 slots 226 -> 380);
-    // an explicit STRATA_Q4_MOE_TC_MIN_N keeps the user's value
-    const bool tc_env = env_set("STRATA_Q4_MOE_TC_MIN_N");
+    // an explicit STRATA_Q4_MOE_TC_MIN_N keeps the user's value (cached at init to avoid per-token getenv())
     const int tc_saved = I.moe.tc_min_n;
-    if (!tc_env && B >= 8) I.moe.tc_min_n = std::min(tc_saved, 8);
+    if (!I.moe_tc_min_n_from_env && B >= 8) I.moe.tc_min_n = std::min(tc_saved, 8);
     I.batch = true;
     const bool ok = forward(ids, B, B, logits, err, argmax_out);
     I.batch = false;

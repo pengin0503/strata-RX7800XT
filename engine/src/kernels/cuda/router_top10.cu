@@ -1,16 +1,18 @@
 // src/kernels/cuda/router_top10.cu - P2.S2: the MoE router.
 //
-// RX 7800 XT (gfx1101, 60 CUs, Wave32, ROCm 10.2 HIP) exclusive:
-//   - Dead CUDA and Wave64 (STRATA_HIP_GFX906) paths stripped.
-//   - Pure Wave32 DPP (v_permlanex16_b32 + row_xmask) warp max, argmax, and bit-exact FP64 sum reductions.
+// RX 7800 XT (gfx1101, 60 CUs, Wave32, ROCm 10.2 HIP) + full Linux CUDA (sm_86) compatibility:
+//   - Unified strata::core::wave32_* DPP (v_permlanex16_b32 + row_xmask) warp max, argmax, and FP64 sum reductions.
+//   - float4 (128-bit) vectorized logit loads on the 1-wave register-only n_expert <= 256 Wave32 router.
 //   - STRATA_HIP_LDS_BARRIER() for intra-block LDS sync, __ldg read-only cache hints, Wave32 __launch_bounds__.
-//   - Dynamic std::getenv for all runtime toggles; zero redundant cudaDeviceSynchronize() stalls (Delta-KLD = 0).
+//   - Lock-free atomic-cached env config (zero hot-path std::getenv, lock-free atomic one-time init); Delta-KLD = 0.0.
 #include "strata/kernels/router_top10.hpp"
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -48,27 +50,37 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "router_top10 gfx1101 path requires
 #define STRATA_ROUTER_DPP_W32 0
 #endif
 
+struct RouterEnvConfig {
+    int dec_k1 = 0;
+    int dec_k2 = 0;
+    bool hip_router_old = false;
+};
+
+RouterEnvConfig load_router_env_config() noexcept {
+    static std::atomic<uint32_t> s_state{0u};
+    static RouterEnvConfig s_cfg{};
+    if (s_state.load(std::memory_order_acquire) == 2u) {
+        return s_cfg;
+    }
+    RouterEnvConfig cfg{};
+    if (const char* v_k1 = std::getenv("STRATA_MOE_DECOUPLED_K1")) cfg.dec_k1 = static_cast<int>(std::strtol(v_k1, nullptr, 10));
+    if (const char* v_k2 = std::getenv("STRATA_MOE_DECOUPLED_K2")) cfg.dec_k2 = static_cast<int>(std::strtol(v_k2, nullptr, 10));
+    cfg.hip_router_old = (std::getenv("STRATA_HIP_ROUTER_OLD") != nullptr);
+    uint32_t expected = 0u;
+    if (s_state.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel)) {
+        s_cfg = cfg;
+        s_state.store(2u, std::memory_order_release);
+    }
+    return cfg;
+}
+
 template <int O>
 __device__ __forceinline__ int router_shfl_xor_i32(int v) { return strata::core::wave32_shfl_xor_i32<O>(v); }
 template <int O>
 __device__ __forceinline__ float router_shfl_xor_f32(float v) { return strata::core::wave32_shfl_xor_f32<O>(v); }
-template <int O>
-__device__ __forceinline__ double router_shfl_xor_f64(double v) { return strata::core::wave32_shfl_xor_f64<O>(v); }
 
 __device__ __forceinline__ float warp_max_f(float v) {
-#if STRATA_ROUTER_DPP_W32
-    v = fmaxf(v, router_shfl_xor_f32<16>(v));
-    v = fmaxf(v, router_shfl_xor_f32<8>(v));
-    v = fmaxf(v, router_shfl_xor_f32<4>(v));
-    v = fmaxf(v, router_shfl_xor_f32<2>(v));
-    v = fmaxf(v, router_shfl_xor_f32<1>(v));
-#else
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        v = fmaxf(v, __shfl_xor_sync(kWarpFullMask, v, off));
-    }
-#endif
-    return v;
+    return strata::core::wave32_reduce_max_f32(v);
 }
 
 __device__ __forceinline__ float block_max_f(float v, float* s_red, int tid, int nt) {
@@ -242,6 +254,8 @@ router_top10_kernel(const float* __restrict__ logits, int n_tokens, int n_expert
 #if defined(__HIPCC__)
 // 1-wave (32-thread) register-only bit-identical router for n_expert <= 256 on Wave32 (gfx1101).
 // Eliminates all LDS traffic, barriers, and 7 idle waves from router_top10_fast_kernel.
+// When VEC4=true (n_expert % 4 == 0 and 16B-aligned logits), uses 2x float4 (128-bit) loads per lane.
+template <bool VEC4>
 __global__ void __launch_bounds__(32, 16)
 router_top10_w32_256_kernel(const float* __restrict__ logits, int n_tokens, int n_expert, int k,
                             int* __restrict__ ids, float* __restrict__ weights) {
@@ -253,25 +267,55 @@ router_top10_w32_256_kernel(const float* __restrict__ logits, int n_tokens, int 
     constexpr int PER = 8;
     float lv[PER];
     float mx = -INFINITY;
-#pragma unroll
-    for (int j = 0; j < PER; ++j) {
-        const int e = lane + 32 * j;
-        if (e < n_expert) {
-            const float v = __ldg(l + e);
-            lv[j] = v;
-            if (isfinite(v)) mx = fmaxf(mx, v);
+    if constexpr (VEC4) {
+        const int b0 = lane << 2;
+        if (b0 < n_expert) {
+            const float4 v0 = __ldg(reinterpret_cast<const float4*>(l + b0));
+            lv[0] = v0.x; lv[1] = v0.y; lv[2] = v0.z; lv[3] = v0.w;
+            if (isfinite(v0.x)) mx = fmaxf(mx, v0.x);
+            if (isfinite(v0.y)) mx = fmaxf(mx, v0.y);
+            if (isfinite(v0.z)) mx = fmaxf(mx, v0.z);
+            if (isfinite(v0.w)) mx = fmaxf(mx, v0.w);
         } else {
-            lv[j] = -INFINITY;
+            lv[0] = lv[1] = lv[2] = lv[3] = -INFINITY;
+        }
+        const int b1 = 128 + b0;
+        if (b1 < n_expert) {
+            const float4 v1 = __ldg(reinterpret_cast<const float4*>(l + b1));
+            lv[4] = v1.x; lv[5] = v1.y; lv[6] = v1.z; lv[7] = v1.w;
+            if (isfinite(v1.x)) mx = fmaxf(mx, v1.x);
+            if (isfinite(v1.y)) mx = fmaxf(mx, v1.y);
+            if (isfinite(v1.z)) mx = fmaxf(mx, v1.z);
+            if (isfinite(v1.w)) mx = fmaxf(mx, v1.w);
+        } else {
+            lv[4] = lv[5] = lv[6] = lv[7] = -INFINITY;
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < PER; ++j) {
+            const int e = lane + 32 * j;
+            if (e < n_expert) {
+                const float v = __ldg(l + e);
+                lv[j] = v;
+                if (isfinite(v)) mx = fmaxf(mx, v);
+            } else {
+                lv[j] = -INFINITY;
+            }
         }
     }
     mx = warp_max_f(mx);
+
+    auto expert_id = [lane](int j) -> int {
+        if constexpr (VEC4) return ((j >> 2) << 7) + (lane << 2) + (j & 3);
+        else return lane + 32 * j;
+    };
 
     double ex[PER];
     double part = 0.0;
     unsigned live = 0;
 #pragma unroll
     for (int j = 0; j < PER; ++j) {
-        const int e = lane + 32 * j;
+        const int e = expert_id(j);
         if (e < n_expert) {
             const double x = safe_exp_shifted(lv[j], mx);
             ex[j] = x;
@@ -281,12 +325,7 @@ router_top10_w32_256_kernel(const float* __restrict__ logits, int n_tokens, int 
             ex[j] = 0.0;
         }
     }
-    double tot = part;
-    tot += router_shfl_xor_f64<16>(tot);
-    tot += router_shfl_xor_f64<8>(tot);
-    tot += router_shfl_xor_f64<4>(tot);
-    tot += router_shfl_xor_f64<2>(tot);
-    tot += router_shfl_xor_f64<1>(tot);
+    const double tot = strata::core::wave32_reduce_sum_f64(part);
     const double lo = tot * (1.0 - 0x1p-40), hi = tot * (1.0 + 0x1p-40);
     const float f_lo = (float) (1.0 / hi), f_hi = (float) (1.0 / lo);
     float inv;
@@ -295,13 +334,30 @@ router_top10_w32_256_kernel(const float* __restrict__ logits, int n_tokens, int 
     } else {
         // Rare borderline/non-finite fallback: exact ascending-order serial sum via Wave32 shuffle.
         double sum = 0.0;
-        for (int j = 0; j < PER; ++j) {
-            for (int r = 0; r < 32; ++r) {
-                const int e = r + 32 * j;
-                const uint32_t lo32 = __shfl_sync(kWarpFullMask, (uint32_t) (__double_as_longlong(ex[j]) & 0xffffffffull), r);
-                const uint32_t hi32 = __shfl_sync(kWarpFullMask, (uint32_t) ((uint64_t) __double_as_longlong(ex[j]) >> 32), r);
-                const double v = __longlong_as_double((long long) (((uint64_t) hi32 << 32) | lo32));
-                if (e < n_expert) sum += v;
+        if constexpr (VEC4) {
+#pragma unroll
+            for (int blk = 0; blk < 2; ++blk) {
+                for (int r = 0; r < 32; ++r) {
+#pragma unroll
+                    for (int s = 0; s < 4; ++s) {
+                        const int e = (blk << 7) + (r << 2) + s;
+                        const long long bits = __double_as_longlong(ex[blk * 4 + s]);
+                        const uint32_t lo32 = __shfl_sync(kWarpFullMask, (uint32_t) (bits & 0xffffffffull), r);
+                        const uint32_t hi32 = __shfl_sync(kWarpFullMask, (uint32_t) ((uint64_t) bits >> 32), r);
+                        const double v = __longlong_as_double((long long) (((uint64_t) hi32 << 32) | lo32));
+                        if (e < n_expert) sum += v;
+                    }
+                }
+            }
+        } else {
+            for (int j = 0; j < PER; ++j) {
+                for (int r = 0; r < 32; ++r) {
+                    const int e = r + 32 * j;
+                    const uint32_t lo32 = __shfl_sync(kWarpFullMask, (uint32_t) (__double_as_longlong(ex[j]) & 0xffffffffull), r);
+                    const uint32_t hi32 = __shfl_sync(kWarpFullMask, (uint32_t) ((uint64_t) __double_as_longlong(ex[j]) >> 32), r);
+                    const double v = __longlong_as_double((long long) (((uint64_t) hi32 << 32) | lo32));
+                    if (e < n_expert) sum += v;
+                }
             }
         }
         inv = safe_inv_sum(sum);
@@ -310,7 +366,7 @@ router_top10_w32_256_kernel(const float* __restrict__ logits, int n_tokens, int 
     float pv[PER];
 #pragma unroll
     for (int j = 0; j < PER; ++j) {
-        const int e = lane + 32 * j;
+        const int e = expert_id(j);
         pv[j] = (e < n_expert) ? (float) (ex[j] * inv) : -INFINITY;
     }
 
@@ -321,7 +377,7 @@ router_top10_w32_256_kernel(const float* __restrict__ logits, int n_tokens, int 
         int bi = n_expert;
 #pragma unroll
         for (int j = 0; j < PER; ++j) {
-            const int e = lane + 32 * j;
+            const int e = expert_id(j);
             if (((live >> j) & 1u) && (pv[j] > bv || (pv[j] == bv && e < bi))) {
                 bv = pv[j];
                 bi = e;
@@ -329,7 +385,11 @@ router_top10_w32_256_kernel(const float* __restrict__ logits, int n_tokens, int 
         }
         warp_argmax_xor(bv, bi);
         if (bi >= n_expert) break;
-        if ((bi & 31) == lane) live &= ~(1u << (bi >> 5));
+        if constexpr (VEC4) {
+            if (((bi & 127) >> 2) == lane) live &= ~(1u << (((bi >> 7) << 2) | (bi & 3)));
+        } else {
+            if ((bi & 31) == lane) live &= ~(1u << (bi >> 5));
+        }
         if (lane == i) { my_w = bv; my_id = bi; }
         nsel = i + 1;
     }
@@ -394,11 +454,7 @@ router_top10_fast_kernel(const float* __restrict__ logits, int n_tokens, int n_e
         s_ex[e] = x;
         part += x;
     }
-    part += router_shfl_xor_f64<16>(part);
-    part += router_shfl_xor_f64<8>(part);
-    part += router_shfl_xor_f64<4>(part);
-    part += router_shfl_xor_f64<2>(part);
-    part += router_shfl_xor_f64<1>(part);
+    part = strata::core::wave32_reduce_sum_f64(part);
     if (lane == 0) s_dred[warp] = part;
     STRATA_HIP_LDS_BARRIER();
     if (warp != 0) return;
@@ -591,8 +647,14 @@ void launch_generic(const float* logits, int n_tokens, int n_expert, int k, int*
     const size_t fast_smem = (size_t) n_expert * sizeof(double);
     if (mode == 1) {
         if (n_expert <= 256) {
-            router_top10_w32_256_kernel<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
-                logits, n_tokens, n_expert, k, ids, weights);
+            const bool vec4_ok = ((n_expert & 3) == 0) && ((reinterpret_cast<uintptr_t>(logits) & 15u) == 0u);
+            if (vec4_ok) {
+                router_top10_w32_256_kernel<true><<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
+                    logits, n_tokens, n_expert, k, ids, weights);
+            } else {
+                router_top10_w32_256_kernel<false><<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
+                    logits, n_tokens, n_expert, k, ids, weights);
+            }
             return;
         }
         router_top10_fast_kernel<false><<<(unsigned) n_tokens, threads, fast_smem, (cudaStream_t) stream>>>(
@@ -628,11 +690,10 @@ bool router_top10_variant(const float* logits, int n_tokens, int n_expert, int k
 
 void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
                   void* stream) {
+    const RouterEnvConfig env = load_router_env_config();
     // Opt-in Decoupled Reference-Set Renormalization (arXiv:2609.04575), strictly default OFF.
-    const char* v_k1 = std::getenv("STRATA_MOE_DECOUPLED_K1");
-    const char* v_k2 = std::getenv("STRATA_MOE_DECOUPLED_K2");
-    const int dec_k1_env = v_k1 ? std::atoi(v_k1) : 0;
-    const int dec_k2_env = v_k2 ? std::atoi(v_k2) : 0;
+    const int dec_k1_env = env.dec_k1;
+    const int dec_k2_env = env.dec_k2;
     if ((dec_k1_env > 0 || dec_k2_env > 0) && n_tokens > 0 && n_expert > 0 && k > 0 && k <= 64) {
         if (!logits || !ids || !weights) {
             std::fprintf(stderr, "router_decoupled: null pointer\n");
@@ -655,8 +716,7 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
         return;
     }
 #if defined(__HIPCC__)
-    const bool old = std::getenv("STRATA_HIP_ROUTER_OLD") != nullptr;
-    if (!old && n_tokens > 0 && n_expert > 64 && n_expert <= 512 && k > 0 && k <= 32) {
+    if (!env.hip_router_old && n_tokens > 0 && n_expert > 64 && n_expert <= 512 && k > 0 && k <= 32) {
         launch_generic(logits, n_tokens, n_expert, k, ids, weights, stream, 1);
         check_launch("router_top10", stream);
         return;

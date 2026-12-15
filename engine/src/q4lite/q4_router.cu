@@ -4,6 +4,7 @@
 #include "q4_router.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
 
+#include <atomic>
 #include <cstdint>
 #include "q4_env.hpp"
 
@@ -19,6 +20,30 @@ struct alignas(16) RouterDedupGroup {
 static_assert(sizeof(RouterDedupGroup) == 16, "RouterDedupGroup must match Mix1DedupGroup");
 
 namespace {
+
+// Lock-free atomic env caches (zero per-layer std::getenv, zero static-const caching).
+inline bool q4_router_env_cached(std::atomic<int>& slot, const char* name, bool default_on) {
+    const int c = slot.load(std::memory_order_relaxed);
+    if (c != 0) return c == 2;
+    const bool v = default_on ? env_default_on(name) : env_is_one(name);
+    slot.store(v ? 2 : 1, std::memory_order_relaxed);
+    return v;
+}
+
+inline bool q4_router_env_d_router() {
+    static std::atomic<int> cache{0};
+    return q4_router_env_cached(cache, "STRATA_Q4_D_ROUTER", true);
+}
+
+inline bool q4_router_env_router_n() {
+    static std::atomic<int> cache{0};
+    return q4_router_env_cached(cache, "STRATA_Q4_ROUTER_N", true);
+}
+
+inline bool q4_router_env_bf16() {
+    static std::atomic<int> cache{0};
+    return q4_router_env_cached(cache, "STRATA_Q4_BF16_ROUTER", false);
+}
 
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
 static __device__ __forceinline__ float q4_router_ldcg(const float* p) { return __builtin_nontemporal_load(p); }   // HIP has no __ldcg: a cache-global load
@@ -72,7 +97,9 @@ __device__ __forceinline__ int router_shfl_xor_i32(int v) {
 }
 
 __device__ __forceinline__ int router_shfl_bcast0_i32(int v) {
-#if defined(__HIP_DEVICE_COMPILE__)
+#if STRATA_HIP_DEVICE_WAVE32
+    return __builtin_amdgcn_readlane(v, 0);
+#elif defined(__HIP_DEVICE_COMPILE__)
     return __shfl(v, 0, 32);
 #else
     return __shfl_sync(0xFFFFFFFFu, v, 0);
@@ -219,6 +246,53 @@ __device__ __forceinline__ void router_build_dedup_plan(
     const int M = min(NT * top_k, 40);
     if (tid < 64 && tid >= M) s_ids[tid] = -1;
     router_lds_barrier();
+#if STRATA_HIP_DEVICE_WAVE32 || (!defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__))
+    if (M <= 32) {
+        if (tid < 32) {
+            const int32_t my_eid = (tid < M) ? s_ids[tid] : -1;
+            bool is_rep = (tid < M && my_eid >= 0);
+            if (is_rep) {
+                for (int j = 0; j < tid; ++j) {
+                    if (s_ids[j] == my_eid) {
+                        is_rep = false;
+                        break;
+                    }
+                }
+            }
+#if STRATA_HIP_DEVICE_WAVE32
+            const uint32_t rep_mask = static_cast<uint32_t>(__ballot(is_rep));
+#else
+            const uint32_t rep_mask = __ballot_sync(0xFFFFFFFFu, is_rep);
+#endif
+            if (tid < M) {
+                const int n_uniq = __popc(rep_mask);
+                const int g = __popc(rep_mask & ((1u << tid) - 1u));
+                RouterDedupGroup* groups = reinterpret_cast<RouterDedupGroup*>(dedup_plan);
+                if (is_rep) {
+                    RouterDedupGroup grp{};
+                    grp.eid = my_eid;
+                    uint8_t cnt = 0;
+                    for (int j = tid; j < M; ++j) {
+                        if (s_ids[j] == my_eid && cnt < 5) {
+                            grp.slots[cnt] = static_cast<uint8_t>(j);
+                            grp.toks[cnt] = static_cast<uint8_t>(j / top_k);
+                            ++cnt;
+                        }
+                    }
+                    grp.count = cnt;
+                    groups[g] = grp;
+                }
+                if (tid >= n_uniq) {
+                    RouterDedupGroup empty{};
+                    empty.eid = -1;
+                    empty.count = 0;
+                    groups[tid] = empty;
+                }
+            }
+        }
+        return;
+    }
+#endif
     if (tid < 64) {
         const int32_t my_eid = (tid < M) ? s_ids[tid] : -1;
         bool is_rep = (tid < M && my_eid >= 0);
@@ -362,13 +436,34 @@ __device__ __forceinline__ float row_dot(const uint16_t* __restrict__ w, const f
 template <int NT>
 __device__ __forceinline__ void row_dot_router_n(const float* __restrict__ w, const float* __restrict__ x, int D, int lane, float (&acc)[NT]) {
     const float4* wp = reinterpret_cast<const float4*>(w);
+    const float4* xp[NT];
 #pragma unroll
-    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
-    for (int i = lane; i < (D >> 2); i += 32) {
+    for (int t = 0; t < NT; ++t) {
+        acc[t] = 0.0f;
+        xp[t] = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * D);
+    }
+    const int d4 = D >> 2;
+#if defined(__HIP_DEVICE_COMPILE__)
+    if ((D & 255) == 0) {
+        for (int i = lane; i < d4; i += 64) {
+            const float4 a0 = q4_router_nt_f4(wp + i);
+            const float4 a1 = q4_router_nt_f4(wp + i + 32);
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float4 b0 = xp[t][i];
+                const float4 b1 = xp[t][i + 32];
+                acc[t] += a0.x * b0.x + a0.y * b0.y + a0.z * b0.z + a0.w * b0.w;
+                acc[t] += a1.x * b1.x + a1.y * b1.y + a1.z * b1.z + a1.w * b1.w;
+            }
+        }
+        return;
+    }
+#endif
+    for (int i = lane; i < d4; i += 32) {
         const float4 a = q4_router_nt_f4(wp + i);
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
-            const float4 b = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * D)[i];
+            const float4 b = xp[t][i];
             acc[t] += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
         }
     }
@@ -408,13 +503,36 @@ __device__ __forceinline__ void row_dot_pair_n(const float* __restrict__ w, cons
 template <int NT>
 __device__ __forceinline__ void row_dot_pair_n(const uint16_t* __restrict__ w, const float* __restrict__ x, int D, int lane, float (&acc)[NT]) {
     const uint2* wp = reinterpret_cast<const uint2*>(w);
+    const float4* xp[NT];
 #pragma unroll
-    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
-    for (int i = lane; i < (D >> 2); i += 32) {
+    for (int t = 0; t < NT; ++t) {
+        acc[t] = 0.0f;
+        xp[t] = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * D);
+    }
+    const int d4 = D >> 2;
+#if defined(__HIP_DEVICE_COMPILE__)
+    if ((D & 255) == 0) {
+        for (int i = lane; i < d4; i += 64) {
+            const uint2 a0 = q4_router_nt_u2(wp + i);
+            const uint2 a1 = q4_router_nt_u2(wp + i + 32);
+            const float4 wf0 = unpack_bf16x4(a0);
+            const float4 wf1 = unpack_bf16x4(a1);
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float4 b0 = xp[t][i];
+                const float4 b1 = xp[t][i + 32];
+                acc[t] += wf0.x * b0.x + wf0.y * b0.y + wf0.z * b0.z + wf0.w * b0.w;
+                acc[t] += wf1.x * b1.x + wf1.y * b1.y + wf1.z * b1.z + wf1.w * b1.w;
+            }
+        }
+        return;
+    }
+#endif
+    for (int i = lane; i < d4; i += 32) {
         const float4 wf = unpack_bf16x4(q4_router_nt_u2(wp + i));
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
-            const float4 b = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * D)[i];
+            const float4 b = xp[t][i];
             acc[t] += wf.x * b.x + wf.y * b.y + wf.z * b.z + wf.w * b.w;
         }
     }
@@ -622,11 +740,11 @@ void launch_router_fused(
     const WType* gate, const float* x, const WType* sgw, int E, int D, int top_k, bool norm_topk, int N,
     float* logits, float* sg, int* idx, float* w, unsigned int* ctr, cudaStream_t s, void* dedup_plan,
     int fast_router, int router_n) {
-    const bool fast = (fast_router >= 0) ? (fast_router != 0) : env_default_on("STRATA_Q4_D_ROUTER");
+    const bool fast = (fast_router >= 0) ? (fast_router != 0) : q4_router_env_d_router();
     const int ntk = norm_topk ? 1 : 0;
     const int gx = (E >> 3) + 1;
     void* dp = (dedup_plan != nullptr && N * top_k <= 40) ? dedup_plan : nullptr;
-    if (fast && N >= 2 && N <= 8 && ((router_n >= 0) ? (router_n != 0) : env_default_on("STRATA_Q4_ROUTER_N"))) {
+    if (fast && N >= 2 && N <= 8 && ((router_n >= 0) ? (router_n != 0) : q4_router_env_router_n())) {
         switch (N) {
         case 2: k_router_n<WType, 2><<<gx, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, dp); return;
         case 3: k_router_n<WType, 3><<<gx, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, dp); return;
@@ -646,9 +764,9 @@ void launch_gemv_pair(
     const WType* A, const WType* B, int rows_each, int D, const float* x, int N,
     float* out_a, float* out_b, cudaStream_t s, int fast_router, int router_n) {
     if (rows_each <= 0 || N <= 0) return;
-    const bool fast = (fast_router >= 0) ? (fast_router != 0) : env_default_on("STRATA_Q4_D_ROUTER");
+    const bool fast = (fast_router >= 0) ? (fast_router != 0) : q4_router_env_d_router();
     const int gx = (2 * rows_each + 7) >> 3;
-    if (fast && N >= 2 && N <= 8 && ((router_n >= 0) ? (router_n != 0) : env_default_on("STRATA_Q4_ROUTER_N"))) {
+    if (fast && N >= 2 && N <= 8 && ((router_n >= 0) ? (router_n != 0) : q4_router_env_router_n())) {
         switch (N) {
         case 2: k_gemv_pair_n<WType, 2><<<gx, 256, 0, s>>>(A, B, rows_each, D, x, out_a, out_b); return;
         case 3: k_gemv_pair_n<WType, 3><<<gx, 256, 0, s>>>(A, B, rows_each, D, x, out_a, out_b); return;
@@ -669,8 +787,8 @@ bool router_fused_ok(int E, int D, int top_k, int N) { return E > 0 && E % 8 == 
 
 bool router_fused_builds_dedup_plan(int N, int top_k, int fast_router, int router_n) {
     if (N < 2 || N > 8 || top_k <= 0 || N * top_k > 40) return false;
-    const bool fast = (fast_router >= 0) ? (fast_router != 0) : env_default_on("STRATA_Q4_D_ROUTER");
-    const bool rn = (router_n >= 0) ? (router_n != 0) : env_default_on("STRATA_Q4_ROUTER_N");
+    const bool fast = (fast_router >= 0) ? (fast_router != 0) : q4_router_env_d_router();
+    const bool rn = (router_n >= 0) ? (router_n != 0) : q4_router_env_router_n();
     return fast && rn;
 }
 
@@ -682,7 +800,7 @@ void gemv_f32_pair(const float* A, const float* B, int rows_each, int D, const f
     launch_gemv_pair(A, B, rows_each, D, x, N, out_a, out_b, s, fast_router, router_n);
 }
 
-bool router_bf16_enabled() { return env_is_one("STRATA_Q4_BF16_ROUTER"); }
+bool router_bf16_enabled() { return q4_router_env_bf16(); }
 
 void router_fused_bf16(const uint16_t* gate, const float* x, const uint16_t* sgw, int E, int D, int top_k, bool norm_topk, int N, float* logits, float* sg, int* idx, float* w, unsigned int* ctr, cudaStream_t s, void* dedup_plan, int fast_router, int router_n) {
     launch_router_fused(gate, x, sgw, E, D, top_k, norm_topk, N, logits, sg, idx, w, ctr, s, dedup_plan, fast_router, router_n);

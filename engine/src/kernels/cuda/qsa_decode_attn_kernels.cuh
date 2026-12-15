@@ -27,16 +27,15 @@ template <bool DPP, int M> __device__ __forceinline__ float shfl_x(float v) {
     return shfl_wave32_xor<M>(v);
 }
 template <bool DPP = false> __device__ __forceinline__ float warp_sum_x(float v) {
-    v += shfl_x<DPP, 16>(v); v += shfl_x<DPP, 8>(v); v += shfl_x<DPP, 4>(v); v += shfl_x<DPP, 2>(v); v += shfl_x<DPP, 1>(v);
-    return v;
+    (void) DPP;
+    return strata::core::wave32_reduce_sum_f32(v);
 }
 template <bool DPP = false> __device__ __forceinline__ float warp_max_x(float v) {
-    v = fmaxf(v, shfl_x<DPP, 16>(v)); v = fmaxf(v, shfl_x<DPP, 8>(v)); v = fmaxf(v, shfl_x<DPP, 4>(v));
-    v = fmaxf(v, shfl_x<DPP, 2>(v)); v = fmaxf(v, shfl_x<DPP, 1>(v));
-    return v;
+    (void) DPP;
+    return strata::core::wave32_reduce_max_f32(v);
 }
-__device__ __forceinline__ float warp_sum(float v) { return warp_sum_x<false>(v); }
-__device__ __forceinline__ float warp_max(float v) { return warp_max_x<false>(v); }
+__device__ __forceinline__ float warp_sum(float v) { return strata::core::wave32_reduce_sum_f32(v); }
+__device__ __forceinline__ float warp_max(float v) { return strata::core::wave32_reduce_max_f32(v); }
 
 // STRATA_QSA_DECODE_PERMLANE used to compile two identical butterflies:
 // shfl_x already performs the Wave32 cross-half permutation at M=16.
@@ -299,6 +298,16 @@ __device__ __forceinline__ void load_v4_prescaled(const QsaAttnPools& p, long lo
         v1 = (float) static_cast<int8_t>((vals >> 8) & 0xFFu) * ds.y;
         v2 = (float) static_cast<int8_t>((vals >> 16) & 0xFFu) * ds.z;
         v3 = (float) static_cast<int8_t>((vals >> 24) & 0xFFu) * ds.w;
+    } else if constexpr (KV_MODE == 1) {
+        // Issue all 4 INT8 V loads together (coalesced 32B/wave across d=t) before dequant multiply.
+        const int8_t q0 = kv_load_i8<NT_KV>(p.v_q + r0 * HD + d);
+        const int8_t q1 = kv_load_i8<NT_KV>(p.v_q + r1 * HD + d);
+        const int8_t q2 = kv_load_i8<NT_KV>(p.v_q + r2 * HD + d);
+        const int8_t q3 = kv_load_i8<NT_KV>(p.v_q + r3 * HD + d);
+        v0 = (float) q0 * ds.x;
+        v1 = (float) q1 * ds.y;
+        v2 = (float) q2 * ds.z;
+        v3 = (float) q3 * ds.w;
     } else {
         v0 = load_v1_prescaled<KV_MODE, NT_KV>(p, r0, d, ds.x);
         v1 = load_v1_prescaled<KV_MODE, NT_KV>(p, r1, d, ds.y);

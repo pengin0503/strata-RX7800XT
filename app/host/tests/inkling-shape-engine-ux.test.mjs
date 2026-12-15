@@ -8,9 +8,14 @@
  *     forward shape engines and allow `.gguf` / `.strata` local Inkling-2-Mini imports without
  *     triggering a Qwen engine download.
  */
+import './helpers/isolate-profile.mjs';
 import test from 'node:test';
+import { createCoreApiRoutes } from '../server/index-routes-core.mjs';
+import { requestJson } from './helpers/host-json-request.mjs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
@@ -129,11 +134,27 @@ test('engineMissing hides yellow banner for installed shape engine family and ke
   assert.equal(warning.engineMissing(mainUsable, 'inkling-2-mini'), false);
 });
 
-test('host server wires shapeEngines, allows .strata local preview, and skips Qwen engineStep for Inkling', () => {
+test('host server wires shapeEngines, allows .strata local preview, and skips Qwen engineStep for Inkling', async t => {
   const indexSrc = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
-  assert.match(indexSrc, /fileType:\/\\\.\(gguf\|strata\)\$\/i/, '/api/native/local/preview accepts .gguf and .strata');
-  assert.match(indexSrc, /anyUsableEngine/, '/api/control/status exposes anyUsableEngine');
-  assert.match(indexSrc, /shapeEngines/, '/api/control/status exposes shapeEngines');
+  assert.match(indexSrc, /await handleCoreApi\(req, res, path, method, url\)/);
+  const dir = mkdtempSync(join(tmpdir(), 'strata-local-preview-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const shape = { shape: 'inkling2', component: 'strata-inkling', usable: true };
+  const control = { control: {}, engine: async () => ({ usable: false, shapes: [{ ...shape, engine: { version: '1.0', backend: 'hip' } }] }) };
+  const handle = createCoreApiRoutes({
+    control, state: { bundledEngineSettled: true }, native: { localPreview: file => ({ file }) },
+  });
+  for (const ext of ['gguf', 'strata', 'STRATA']) {
+    const path = join(dir, 'model.' + ext);
+    writeFileSync(path, '');
+    const response = await requestJson(handle, '/api/native/local/preview', 'POST', { path });
+    assert.deepEqual(response, { path, preview: { file: path } });
+  }
+  const status = await requestJson(handle, '/api/control/status', 'GET');
+  assert.deepEqual(status.shapeEngines, [{ ...shape, version: '1.0', backend: 'hip' }]);
+  assert.equal(status.anyUsableEngine, true, 'a usable shape engine is enough without the default engine');
+  shape.usable = false;
+  assert.equal((await requestJson(handle, '/api/control/status', 'GET')).anyUsableEngine, false);
 
   const nativeSrc = readFileSync(new URL('../server/native-control.mjs', import.meta.url), 'utf8');
   assert.match(nativeSrc, /!isHy4Family\(args\.family\)&&!isInklingFamily\(args\.family\)/, 'Inkling install skips Qwen engineStep and keeps default vision');

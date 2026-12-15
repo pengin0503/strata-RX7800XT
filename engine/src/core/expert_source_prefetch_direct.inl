@@ -44,6 +44,19 @@ public:
     static void wait(const std::shared_ptr<Batch>& b) {
         if (!b) return;
         if (b->remaining.load(std::memory_order_acquire) == 0) return;
+        // Brief Zen 5 pause-spin avoids futex sleep/wake overhead when workers finish right after caller work().
+        for (int spin = 0; spin < 64; ++spin) {
+            if (b->remaining.load(std::memory_order_acquire) == 0) return;
+#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__GNUC__) || defined(__clang__)
+            __builtin_ia32_pause();
+#elif defined(_MSC_VER)
+            _mm_pause();
+#endif
+#elif defined(__aarch64__)
+            __asm__ __volatile__("yield");
+#endif
+        }
         std::unique_lock<std::mutex> lk(b->done_mu);
         b->done_cv.wait(lk, [&] { return b->remaining.load(std::memory_order_acquire) == 0; });
     }
@@ -108,20 +121,46 @@ private:
         }
     }
 
-    std::mutex mu_;
+    alignas(64) std::mutex mu_;
     std::condition_variable cv_;
     std::deque<std::shared_ptr<Batch>> queue_;
     std::vector<std::thread> workers_;
     bool quit_ = false;
 
-    std::mutex async_mu_;
+    alignas(64) std::mutex async_mu_;
     std::vector<std::pair<const FileExpertSource*, std::shared_ptr<Batch>>> active_async_;
-    std::atomic<bool> has_async_{false};
+    alignas(64) std::atomic<bool> has_async_{false};
 };
 
 FetchWorkerPool& fetch_worker_pool() {
     static FetchWorkerPool pool;
     return pool;
+}
+
+inline int cached_cold_overlap_env() noexcept {
+    static std::atomic<int> cached{-2};   // -2 = uninitialized, -1 = unset/empty, >= 0 = parsed value
+    int val = cached.load(std::memory_order_relaxed);
+    if (val != -2) return val;
+    const char* v = std::getenv("STRATA_COLD_OVERLAP");
+    if (v == nullptr || v[0] == '\0') {
+        val = -1;
+    } else {
+        long parsed = 0;
+        val = parse_env_long(v, parsed) ? (int) parsed : 0;
+    }
+    cached.store(val, std::memory_order_relaxed);
+    return val;
+}
+
+inline bool cached_fetch_pvm_enabled() noexcept {
+    static std::atomic<int8_t> cached{-1};   // -1 = uninitialized, 0 = disabled, 1 = enabled
+    int8_t val = cached.load(std::memory_order_relaxed);
+    if (val >= 0) return val != 0;
+    const char* v = std::getenv("STRATA_FETCH_PVM");
+    long parsed = 1;
+    val = (v == nullptr || (parse_env_long(v, parsed) ? parsed != 0 : false)) ? 1 : 0;
+    cached.store(val, std::memory_order_relaxed);
+    return val != 0;
 }
 
 }  // namespace
@@ -148,7 +187,7 @@ void FileExpertSource::prefetch(int64_t layer, const int64_t* experts, int64_t n
     }
     thread_local std::vector<Fill> todo;
     todo.clear();
-    const auto t0 = std::chrono::steady_clock::now();
+    const auto t0 = io_pf_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     claim_todo(layer, experts, n, todo, nullptr);
     fill_many(todo);
     if (io_pf_ && !todo.empty()) {
@@ -193,32 +232,37 @@ void FileExpertSource::claim_todo(int64_t layer, const int64_t* experts, int64_t
             cold[(size_t) i] = cached_bytes(layer, e, total, false) < total ? 1 : 0;
         }
     }
+    if (todo.capacity() < todo.size() + (size_t) n) todo.reserve(todo.size() + (size_t) n);
+    const bool has_override = !override_.empty();
+    const bool has_zc = !zc_ok.empty();
+    const int64_t layer_base = layer * n_expert_;
     {
         std::lock_guard<std::mutex> lk(stage_mu_);
         for (int64_t i = 0; i < n; ++i) {
             const int64_t e = experts[i];
             if (e < 0 || e >= n_expert_) continue;
-            const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) e;
+            const int64_t key = layer_base + e;
+            const size_t index = (size_t) key;
             if (complement_ready_ && resident_blob(index) != nullptr)
                 continue;                                     // in the RAM copy
-            if (!override_.empty() && override_[index] != nullptr) continue;
-            if (only_uncached && !cold[(size_t) i] && stage_of_.find(layer * n_expert_ + e) == stage_of_.end()) continue;
-            if (!zc_ok.empty() && zc_ok[(size_t) i] && stage_of_.find(layer * n_expert_ + e) == stage_of_.end()) {
-                zc_keys_.push_back(layer * n_expert_ + e);   // read from the mapping by the kernels themselves
+            if (has_override && override_[index] != nullptr) continue;
+            if (only_uncached && !cold[(size_t) i] && stage_of_.find(key) == stage_of_.end()) continue;
+            if (has_zc && zc_ok[(size_t) i] && stage_of_.find(key) == stage_of_.end()) {
+                zc_keys_.push_back(key);   // read from the mapping by the kernels themselves
                 continue;
             }
             size_t v = 0;
             bool fill = false;
-            if (!claim_stage(layer * n_expert_ + e, v, fill) && fill) {
+            if (!claim_stage(key, v, fill) && fill) {
                 todo.push_back({v, layer, e, stage_buf_[v].get()});
                 if (pending != nullptr) pending[i] = 1;
                 if (warm_stamp_) {
                     const uint32_t s = warm_stamp_[index].load(std::memory_order_relaxed);
                     if (s != 0 && (uint64_t) s + 3 >= epoch_ + 1) warm_hits_.fetch_add(1, std::memory_order_relaxed);
                 }
-            } else if (pending != nullptr && fill == false) {
+            } else if (pending != nullptr && !fill) {
                 // being filled by another thread (a read ahead, the adaptive tier): not ready yet either
-                const auto it = stage_of_.find(layer * n_expert_ + e);
+                const auto it = stage_of_.find(key);
                 if (it != stage_of_.end() && stage_busy_[it->second]) pending[i] = 1;
             }
         }
@@ -228,7 +272,7 @@ void FileExpertSource::claim_todo(int64_t layer, const int64_t* experts, int64_t
 // 149-cold STRATA_COLD_OVERLAP=1: the claimed blobs are read on background threads (the decode thread computes the
 // ready experts meanwhile); the same reads as fill_many, on as many threads, each blob published as it lands.
 int64_t FileExpertSource::prefetch_begin(int64_t layer, const int64_t* experts, int64_t n, uint8_t* pending) {
-    for (int64_t i = 0; i < n; ++i) pending[i] = 0;
+    if (n > 0 && pending != nullptr) std::memset(pending, 0, (size_t) n);
     if (!staged() || n <= 0 || layer < 0 || layer >= n_layers_) return 0;
     if (io_fill_ && io_pf_ && direct_.empty()) {   // the page-fill mode: nothing is staged here, the kernels wait on pages
         prefetch(layer, experts, n);
@@ -237,15 +281,12 @@ int64_t FileExpertSource::prefetch_begin(int64_t layer, const int64_t* experts, 
     prefetch_end();
     async_todo_.clear();
     async_fill_us_ = 0;
-    const int mode_env = [] {   // as the dispatch reads it (0.2.0: unset = 4 for the GGUF read in place on Linux)
-        const char* v = std::getenv("STRATA_COLD_OVERLAP");
-        return v == nullptr || v[0] == '\0' ? -1 : std::atoi(v);
-    }();
+    const int mode_env = cached_cold_overlap_env();
     const int mode = mode_env >= 0 ? mode_env : (linux_file_defaults() ? 4 : 0);
     claim_todo(layer, experts, n, async_todo_, pending, mode >= 3);
     if (mode == 4) {   // zero-copy only: the blobs that must be read are read here, as `prefetch` reads them
         if (!async_todo_.empty()) {
-            const auto t0 = std::chrono::steady_clock::now();
+            const auto t0 = io_pf_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             fill_many(async_todo_);
             if (io_pf_) {
                 io_crit_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
@@ -254,7 +295,7 @@ int64_t FileExpertSource::prefetch_begin(int64_t layer, const int64_t* experts, 
             }
             async_todo_.clear();
         }
-        for (int64_t i = 0; i < n; ++i) pending[i] = 0;   // one another thread still fills: `blob` waits for it
+        if (pending != nullptr) std::memset(pending, 0, (size_t) n);   // one another thread still fills: `blob` waits for it
         return 0;
     }
     int64_t np = 0;
@@ -269,7 +310,7 @@ int64_t FileExpertSource::prefetch_begin(int64_t layer, const int64_t* experts, 
         tl_decode = dec;
         const std::vector<Fill>& todo = async_todo_;
         if (direct) {
-            for (size_t at; (at = async_next_.fetch_add(16)) < todo.size();) {
+            for (size_t at; (at = async_next_.fetch_add(16, std::memory_order_relaxed)) < todo.size();) {
                 const size_t k = std::min<size_t>(16, todo.size() - at);
                 const auto t0 = std::chrono::steady_clock::now();
                 const bool ok = read_direct(todo.data() + at, k);
@@ -283,7 +324,7 @@ int64_t FileExpertSource::prefetch_begin(int64_t layer, const int64_t* experts, 
                 }
             }
         } else {
-            for (size_t i; (i = async_next_.fetch_add(1)) < todo.size();)
+            for (size_t i; (i = async_next_.fetch_add(1, std::memory_order_relaxed)) < todo.size();)
                 (void) fill_stage(todo[i].v, todo[i].layer, todo[i].e, todo[i].dst);
         }
         const int64_t ns = (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -320,7 +361,11 @@ bool FileExpertSource::zc_roles(int64_t layer, int64_t expert, const uint8_t** p
     if (std::find(zc_keys_.begin(), zc_keys_.end(), key) == zc_keys_.end()) return false;
     for (int r = 0; r < 3; ++r) {
         const size_t i = (size_t) (3 * layer + r);
-        p[r] = role_ptr_[i] + (size_t) ((uint64_t) expert * role_bytes_[i]);
+        const uint8_t* rp = role_ptr_[i] + (size_t) ((uint64_t) expert * role_bytes_[i]);
+        p[r] = rp;
+#if defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch(rp, 0, 1);
+#endif
     }
     file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
     if (complement_ready_) file_reads_.fetch_add(1, std::memory_order_relaxed);
@@ -359,14 +404,6 @@ void FileExpertSource::prefetch_pairs(const std::pair<int32_t, int32_t>* pairs, 
 
 namespace {
 #if !defined(_WIN32)
-inline uintptr_t posix_page_size() noexcept {
-    static const uintptr_t pg = [] {
-        const long s = sysconf(_SC_PAGESIZE);
-        return s > 0 ? (uintptr_t) s : (uintptr_t) 4096;
-    }();
-    return pg;
-}
-
 inline void append_page_span(std::vector<std::pair<uintptr_t, uintptr_t>>& spans,
                              const uint8_t* ptr, uint64_t len, uintptr_t pg) {
     if (ptr == nullptr || len == 0) return;
@@ -380,6 +417,10 @@ inline void append_page_span(std::vector<std::pair<uintptr_t, uintptr_t>>& spans
 
 inline void madvise_coalesced_willneed(std::vector<std::pair<uintptr_t, uintptr_t>>& spans) {
     if (spans.empty()) return;
+    if (spans.size() == 1) {
+        (void) madvise((void*) spans[0].first, (size_t) (spans[0].second - spans[0].first), MADV_WILLNEED);
+        return;
+    }
     constexpr uintptr_t kMergeGap = 64ull << 10;
     std::sort(spans.begin(), spans.end());
     uintptr_t cur_a0 = spans[0].first;
@@ -402,7 +443,7 @@ bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, in
     if (base_ == nullptr || unmapped_ || !direct_.empty() || !strata::platform::read_ahead_enabled()) return false;
 #if defined(__linux__)
     if (pairs == nullptr || n <= 0) return true;
-    const uintptr_t pg = posix_page_size();
+    const uintptr_t pg = (uintptr_t) os_page_size();
     thread_local std::vector<std::pair<uintptr_t, uintptr_t>> spans;
     spans.clear();
     spans.reserve((size_t) n * (role_ptr_.empty() ? 1u : 3u));
@@ -442,9 +483,9 @@ void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
     if (!direct_.empty()) {
         // #286: overlapped batches - every role window of 16 blobs in flight at once; a big batch (the profile
         // fill) on up to 4 threads, a decode layer's few misses on this one
-        std::atomic<size_t> next{0};
+        alignas(64) std::atomic<size_t> next{0};
         auto work = [&] {
-            for (size_t at; (at = next.fetch_add(16)) < todo.size();) {
+            for (size_t at; (at = next.fetch_add(16, std::memory_order_relaxed)) < todo.size();) {
                 const size_t k = std::min<size_t>(16, todo.size() - at);
                 const auto t0 = std::chrono::steady_clock::now();
                 const bool ok = read_direct(todo.data() + at, k);
@@ -473,15 +514,18 @@ void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
     // One PrefetchVirtualMemory call for every slice about to be copied: the memory manager reads them in large
     // requests, all queued at once, where the copies' page faults would read a few clusters each.  The copies below
     // then find the pages resident (or in flight).  STRATA_FETCH_PVM=0 is the A/B arm.
-    {
+    if (cached_fetch_pvm_enabled()) {
         using Pvm = BOOL(WINAPI*)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
-        static const Pvm pvm = [] {
-            const char* v = std::getenv("STRATA_FETCH_PVM");
-            if (v != nullptr && std::atoi(v) == 0) return (Pvm) nullptr;
-            return (Pvm) (void*) GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory");
-        }();
+        static std::atomic<uintptr_t> cached_pvm{1};   // 1 = uninitialized sentinel
+        uintptr_t fn_raw = cached_pvm.load(std::memory_order_relaxed);
+        if (fn_raw == 1) {
+            fn_raw = (uintptr_t) (void*) GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory");
+            cached_pvm.store(fn_raw, std::memory_order_relaxed);
+        }
+        const Pvm pvm = (Pvm) (void*) fn_raw;
         if (pvm != nullptr) {
-            std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
+            thread_local std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
+            ranges.clear();
             ranges.reserve(todo.size() * 3);
             for (const Fill& f : todo)
                 for (int r = 0; r < 3; ++r) {
@@ -496,12 +540,8 @@ void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
     // Linux/POSIX parity with Windows PrefetchVirtualMemory: coalesce page-aligned slices and advise MADV_WILLNEED
     // so the kernel queues large contiguous readahead before the worker threads touch the mapped pages.
     if (!unmapped_) {
-        const bool madv_on = [] {
-            const char* v = std::getenv("STRATA_FETCH_PVM");
-            return v == nullptr || std::atoi(v) != 0;
-        }();
-        if (madv_on) {
-            const uintptr_t pg = posix_page_size();
+        if (cached_fetch_pvm_enabled()) {
+            const uintptr_t pg = (uintptr_t) os_page_size();
             thread_local std::vector<std::pair<uintptr_t, uintptr_t>> slices;
             slices.clear();
             if (!role_ptr_.empty()) {
@@ -521,11 +561,11 @@ void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
     }
 #endif
     // the page faults of a mapped read are one outstanding request each: several threads keep the SSD's queue full
-    std::atomic<size_t> next{0};
+    alignas(64) std::atomic<size_t> next{0};
     const bool dec = tl_decode;
     auto work = [&] {
         tl_decode = dec;
-        for (size_t i; (i = next.fetch_add(1)) < todo.size();)
+        for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < todo.size();)
             (void) fill_stage(todo[i].v, todo[i].layer, todo[i].e, todo[i].dst);
     };
     const size_t nt = std::min<size_t>(todo.size(), (size_t) std::max(1, fetch_threads_));
@@ -765,7 +805,8 @@ bool FileExpertSource::drop_mapping(std::string& why) {
     // Linux's page cache has no such lock: only the tests close the GGUF views (STRATA_TEST_UNMAP_GGUF=1), to run the
     // unmapped path the Windows file tier takes
     const char* t = std::getenv("STRATA_TEST_UNMAP_GGUF");
-    if (t == nullptr || t[0] == '\0' || std::atoi(t) == 0 || role_ptr_.empty()) { why = "not Windows"; return false; }
+    long unmap_val = 0;
+    if (!parse_env_long(t, unmap_val) || unmap_val == 0 || role_ptr_.empty()) { why = "not Windows"; return false; }
     if (direct_.empty()) { why = "the reads are not unbuffered"; return false; }
     if (unmapped_) { why = "already closed"; return true; }
     for (Map& m : maps_) {
@@ -784,8 +825,7 @@ bool FileExpertSource::drop_mapping(std::string& why) {
 uint64_t FileExpertSource::drop_cached_pages(const std::function<bool(int64_t, int64_t)>& keep) {
 #if defined(__linux__)
     if (unmapped_) return 0;
-    const long ps = sysconf(_SC_PAGESIZE);
-    const uint64_t page = ps > 0 ? (uint64_t) ps : 4096ull;
+    const uint64_t page = os_page_size();
     struct DropSpan {
         int fd;
         uint64_t a;
@@ -884,7 +924,8 @@ bool FileExpertSource::drop_mapping_verified(std::string& why) {
 
 bool FileExpertSource::begin_startup_unbuffered(std::string& why) {
 #if defined(_WIN32)
-    if (const char* v = std::getenv("STRATA_STARTUP_UNBUFFERED"); v != nullptr && v[0] != '\0' && std::atoi(v) == 0) {
+    long startup_ub_val = 1;
+    if (parse_env_long(std::getenv("STRATA_STARTUP_UNBUFFERED"), startup_ub_val) && startup_ub_val == 0) {
         why = "STRATA_STARTUP_UNBUFFERED=0";
         return false;
     }

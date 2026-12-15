@@ -112,6 +112,10 @@ void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t w
 /// wait_flag_ge launch it replaces is one dependent kernel node, ~2.4 us on a gfx1201 graph).
 void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* dst, const float* src, int64_t rows,
                                  int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream);
+/// Same per-row system-fenced wait, but all rows are copied (no hit mask).
+/// For short PLE decode windows only; retain the separate wait/copy for long windows.
+void copy_unmasked_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* dst, const float* src,
+                                         int64_t rows, int64_t width, void* stream);
 
 /// Plan v0.3 P3: the doorbell's payload and its ring in ONE kernel.  Copies `x` (n floats), `ids` and `weights`
 /// (k each) into the mapped host regions, fences, and increments the mapped sequence number - replacing three
@@ -146,6 +150,33 @@ bool doorbell_wait_payload(const uint32_t* h_seq, const float* h_x, int64_t n, c
 /// Plan v0.3 P3: copy `n` int32 from mapped pinned host memory into device memory with a kernel (the QSA
 /// per-token step and positions), instead of a host-to-device memcpy node in the middle of a layer.
 void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* stream);
+// One 256-thread block per 1024 words, up to 32 blocks per copy. Scalar
+// tails use the same grid-stride loop as the rectangular launch. The last
+// exclusive end can reach 256, so byte-sized offsets are insufficient.
+struct MappedGrid {
+    struct Slice { int copy, local, width; };
+    uint16_t ends[8] = {256, 256, 256, 256, 256, 256, 256, 256};
+    int total = 0;
+
+    void add(int index, int64_t words) {
+        const int64_t count = words > 0 ? 1 + (words - 1) / 1024 : 0;
+        total += count > 32 ? 32 : static_cast<int>(count);
+        ends[index] = static_cast<uint16_t>(total);
+    }
+
+#if defined(__HIPCC__) || defined(__CUDACC__)
+    __host__ __device__
+#endif
+    Slice locate(int block) const {
+        // All lanes in a workgroup follow the same three comparisons.
+        int i = block >= ends[3] ? 4 : 0;
+        if (block >= ends[i + 1]) i += 2;
+        if (block >= ends[i]) ++i;
+        const int start = i ? ends[i - 1] : 0;
+        return {i, block - start, ends[i] - start};
+    }
+};
+
 /// Up to 8 copies from mapped host memory in one launch: `words` 4-byte words each (16 bytes a load where both
 /// ends are 16-byte aligned and the count a multiple of 4).  Graph-capturable.
 struct MappedCopy {

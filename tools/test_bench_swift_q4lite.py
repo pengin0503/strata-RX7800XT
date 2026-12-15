@@ -18,11 +18,29 @@ else:
 def gguf(tensors):
     data = struct.pack("<4sIQQ", b"GGUF", 3, len(tensors), 0)
     for name, kind in tensors.items():
-        data += struct.pack("<Q", len(name)) + name.encode() + struct.pack("<IQQIQ", 2, 32, 4, kind, 0)
+        data += struct.pack("<Q", len(name)) + name.encode() + struct.pack("<IQQIQ", 2, 128, 4, kind, 0)
+    if "per_layer_token_embd.weight" in tensors:
+        return data + bytes(-len(data) % 32 + 4 * 136)
     return data
 
 
 class SwiftFiles(unittest.TestCase):
+    def test_shelf_route_evidence(self):
+        off = "prefill Shelf QSA dense: batches=0 rows=0"
+        on = "prefill Shelf QSA dense: batches=30 rows=1920"
+        self.assertEqual(bench.shelf_qsa_evidence(off, "A"), {"batches": 0, "rows": 0})
+        self.assertEqual(bench.shelf_qsa_evidence(off + "\n" + on, "B"),
+                         {"batches": 30, "rows": 1920})
+        for invalid, side in (("", "A"), (off, "B"), (on, "A"),
+                              ("prefill Shelf QSA dense: batches=33 rows=31", "B")):
+            with self.assertRaises(ValueError):
+                bench.shelf_qsa_evidence(invalid, side)
+        for arm, flag in (("shelf-ngram", "NGRAM"), ("shelf-periodic", "PERIODIC"),
+                          ("shelf-qsa-dense", "QSA_DENSE")):
+            a, b = bench.arm_env(arm)
+            self.assertEqual(dict((k, v) for k, v in b.items() if a.get(k) != v),
+                             {"STRATA_SHELF_" + flag: "1"})
+
     def setUp(self):
         self.stdout, self.stderr = io.StringIO(), io.StringIO()
         capture = contextlib.ExitStack()
@@ -52,8 +70,10 @@ if 'STRATA_LOGITS_DUMP' in os.environ:
             dump.write(struct.pack('<4f', 2, 0, 1, 0))
 print('prompt  : 1 2 3')
 print('output  : 3 1')
+print('speculation  2 rounds of 5, drafts accepted 0 of 0 (0.000), 1.00 tokens per round')
 print('resident RAM   1.00 GiB of experts in RAM, 0 exchanged with the VRAM tier, 0 blob reads from the file')
-print('expert tiers   decode: RAM 2 blobs, files 0 blobs, 0.0 MB read from the files')
+print('expert tiers   decode: RAM 2 blobs, files 0 blobs, 0.0 MB read from the files (0.00 MB/round, 0.0 ms/round of reading, 0.00 GB/s per reading thread); prompt copies 127.5 MB')
+print('prefill expert file bytes: 0')
 print('decode  2 tokens in 33.1 ms  ->  60.42 tok/s')
 print('prefill  2 tokens in 0.5 ms  ->  4221.60 tok/s  (time to first token 4.4 ms)')
 """)
@@ -66,7 +86,7 @@ print('prefill  2 tokens in 0.5 ms  ->  4221.60 tok/s  (time to first token 4.4 
         p["ple"].write_bytes(gguf({"per_layer_token_embd.weight": 8}))
         p["tokens"].write_text("1,2,3")
         p["vocab"].write_bytes(struct.pack("<4i", 0, 2, 3, 1))
-        p["profile"].write_bytes(b"profile")
+        p["profile"].write_bytes(struct.pack("<4s5IHH", b"STRP", 1, 40, 256, 1, 1, 0, 0))
         for file in (pack / "dense.bin", pack / "experts.bin", mtp / "experts.bin",
                      mtp / "dense.bin", mtp / "dense.txt"):
             file.write_bytes(b"x")
@@ -74,11 +94,17 @@ print('prefill  2 tokens in 0.5 ms  ->  4221.60 tok/s  (time to first token 4.4 
         (pack / "index.txt").write_text("output.weight 0 0 0 0 0 0 1024 4 0 8 0 32\n")
         index = "".join(f"{i} 18 18 0 1 0 0 0\n" for i in range(40))
         (pack / "native_experts.txt").write_text(index)
+        def sha(path):
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+
         (pack / "conversions.json").write_text(json.dumps({
+            "source_sha256": [sha(p["native"])], "dense_sha256": sha(pack / "dense.bin"),
+            "index_sha256": sha(pack / "index.txt"),
             "compat_bf16": True, "source_shards": [{"name": p["native"].name, "size": p["native"].stat().st_size}],
         }))
         (pack / "experts.bin.src.json").write_text(json.dumps({
-            "schema": 1, "bytes": 1, "shards": [{"name": p["native"].name, "size": p["native"].stat().st_size}],
+            "schema": 2, "bytes": 1, "shards": [{"name": p["native"].name, "size": p["native"].stat().st_size}],
+            "source_sha256": [sha(p["native"])], "experts_sha256": sha(pack / "experts.bin"),
             "native_experts_sha256": hashlib.sha256(index.encode()).hexdigest(),
         }))
         self.args = [arg for k, v in p.items() for arg in ("--" + k, str(v))]
@@ -87,8 +113,49 @@ print('prefill  2 tokens in 0.5 ms  ->  4221.60 tok/s  (time to first token 4.4 
 
 class SwiftBench(SwiftFiles):
     def run_bench(self, *args):
-        with patch.object(bench, "swap", return_value=(0, 0)):
+        with patch.object(bench, "swap", return_value=(0, 0, 0)):
             return bench.main(self.args + list(args))
+
+    def test_qsa_prefix_needs_matching_uncounted_dispatch_and_stride(self):
+        # Controlled child process: a switch is not evidence the kernel was selected.
+        path = self.paths["binary"]
+        marker = "qsa topk: gfx1101 prefix register<11> selected stride=10242"
+        original = path.read_text()
+        args = ("--arm", "qsa-prefix", "--max-context", "40960")
+        with patch.object(bench, "swap_used_kib", return_value=0):
+            for name, condition, line in (
+                ("silent", "False", marker),
+                ("both", "True", marker),
+                ("wrong", "os.environ['STRATA_QSA_PREFIX']=='1'", marker.replace("10242", "8194")),
+                ("good", "os.environ['STRATA_QSA_PREFIX']=='1'", marker),
+            ):
+                path.write_text(original + f"\nif {condition}: print({line!r}, file=sys.stderr)\n")
+                out = path.parent / name
+                self.assertEqual(self.run_bench(*args, "--out", str(out)), int(name != "good"))
+        report = json.loads((path.parent / "good" / "report.json").read_text())
+        self.assertEqual(report["env"]["A"]["STRATA_QSA_PREFIX"], "0")
+        self.assertEqual(report["env"]["B"]["STRATA_QSA_PREFIX"], "1")
+        for n in (16384, 45052):
+            self.assertEqual(self.run_bench("--arm", "qsa-prefix", "--dry-run", "--max-context", str(n)), 1)
+
+    def test_shelf_wave_isolated_from_prefix_and_requires_both_dispatches(self):
+        path = self.paths["binary"]
+        original = path.read_text()
+        args = ("--arm", "shelf-qsa-wave", "--max-context", "40960")
+        with patch.object(bench, "swap_used_kib", return_value=0):
+            for mode in ("silent", "both-prefix", "good"):
+                path.write_text(original + f"""
+assert os.environ['STRATA_QSA_PREFIX'] == '1'
+wave = os.environ['STRATA_SHELF_QSA_WAVE'] == '1'
+kind = "shelf-wave" if wave and {mode!r} != 'both-prefix' else "prefix"
+if wave or {mode!r} != 'silent':
+    print("qsa topk: gfx1101", kind, "register<11> selected stride=10242", file=sys.stderr)
+""")
+                out = path.parent / mode
+                self.assertEqual(self.run_bench(*args, "--out", str(out)), int(mode != "good"))
+        a, b = bench.arm_env("shelf-qsa-wave")
+        self.assertEqual(a | {"STRATA_SHELF_QSA_WAVE": "1"}, b)
+        self.assertEqual(a["STRATA_SHELF_QSA_WAVE"], "0")
 
     def test_real_subprocess_and_alternating_order(self):
         blocked = {"STRATA_SH_STREAM": "1", "GPU_MAX_HW_QUEUES": "2", "HSA_OVERRIDE_GFX_VERSION": "11.0.0"}
@@ -133,6 +200,8 @@ class SwiftBench(SwiftFiles):
                          if line.startswith("print('") and line.endswith("')"))
         for bad in (text.replace("0.0 MB", "1.5 MB"),
                     text.replace("4.4 ms", "nan ms"),
+                    text.replace("4.4 ms", "0.1 ms"),
+                    text.replace("60.42 tok/s", "300.42 tok/s"),
                     text + "\nresident RAM   0.00 GiB, 2 blob reads from the file",
                     text + "\noutput  : 1 3",
                     text + "\ndecode  3 tokens in 2 ms  ->  1500 tok/s"):
@@ -146,20 +215,35 @@ class SwiftBench(SwiftFiles):
         with patch.object(bench, "swap_used_kib", side_effect=[512, 0] + [0] * 14):
             self.assertEqual(self.run_bench(), 0)
         report = json.loads((self.paths["out"] / "report.json").read_text())
-        self.assertEqual(report["gates"]["zero_ssd"], {"pass": False, "max_swap_used_kib": 512})
+        self.assertFalse(report["gates"]["zero_ssd"]["pass"])
+        self.assertEqual(report["gates"]["zero_ssd"]["max_swap_used_kib"], 512)
         meminfo = self.paths["tokens"]
         meminfo.write_text("SwapTotal: 128 kB\nSwapFree: 129 kB\n")
         with self.assertRaises(ValueError):
             bench.swap_used_kib(meminfo)
 
+    def test_scoped_prefill_bytes_exclude_startup_and_no_pass_on_older_engine(self):
+        path = self.paths["binary"]
+        original = path.read_text()
+        marker = "prefill expert file bytes: 0"
+        path.write_text(original.replace(marker, "prefill expert file bytes: 1"))
+        self.assertEqual(self.run_bench("--out", str(path.parent / "spill")), 1)
+        path.write_text(original.replace(marker, ""))
+        self.assertEqual(self.run_bench(), 0)
+        report = json.loads((self.paths["out"] / "report.json").read_text())
+        self.assertFalse(report["gates"]["zero_ssd"]["pass"])
+        self.assertFalse(report["gates"]["zero_ssd"]["prefill_measured"])
+        self.assertIsNone(report["runs"][0]["expert_prefill_file_bytes"])
+
     def test_timed_trace_only_and_first_token_is_not_double_counted(self):
         path = self.paths["binary"]
-        path.write_text(path.read_text() + """
+        base = path.read_text().replace("print('speculation", "if 'STRATA_SPEC_TRACE' not in os.environ: print('speculation")
+        path.write_text(base + """
 if 'STRATA_SPEC_TRACE' in os.environ:
     assert 'STRATA_LOGITS_DUMP' not in os.environ
     with open(os.environ['STRATA_SPEC_TRACE'], 'w') as f:
-        print("3 2 0 12.000 0.10 0.20", file=f)
-print("speculation  2 rounds of 3, drafts accepted 2 of 2 (1.000), 2.00 tokens per round")
+        print("5 4 1 12.000 0.10 0.20 1.00 1.00", file=f)
+    print('speculation  2 rounds of 5, drafts accepted 4 of 4 (1.000), 3.00 tokens per round')
 """)
         self.assertEqual(self.run_bench("--decode-bin-tokens", "1024"), 0, self.stderr.getvalue())
         report = json.loads((self.paths["out"] / "report.json").read_text())
@@ -167,6 +251,7 @@ print("speculation  2 rounds of 3, drafts accepted 2 of 2 (1.000), 2.00 tokens p
         self.assertEqual(report["summary"]["A"]["prefill_ms"]["median"], 0.5)
         self.assertEqual(report["summary"]["A"]["decode_ms"]["median"], 33.1)
         self.assertEqual(len(list(self.paths["out"].glob("*.trace"))), 6)
+        self.assertNotIn("last_bin_tok_s", report["summary"]["A"])
         for run in report["runs"]:
             # The final verification window can accept beyond --max-new. Count emitted tokens only.
             self.assertEqual(run["decode_bins"][0]["tokens"], 1)
@@ -189,14 +274,155 @@ print("speculation  2 rounds of 3, drafts accepted 2 of 2 (1.000), 2.00 tokens p
             with self.assertRaises(ValueError):
                 bench.decode_bins(path, text, 8192, 1024, 40980.0)
 
+    def test_equal_printed_trace_totals_cannot_create_a_spurious_slowdown(self):
+        path = self.paths["tokens"]
+        text = "speculation  3 rounds of 3, drafts accepted 0 of 0 (0.000)"
+
+        def two_rounds(first, second):
+            path.write_text(f"1 0 0 {first} 0 0\n1 0 0 {second} 0 0\n")
+            return bench.decode_bins(path, text, 3, 1024, 31.0)[0]
+
+        a, b = two_rounds("10.100", "20.200"), two_rounds("10.000", "20.300")
+        self.assertEqual(a["round_ms"], 30.3)
+        self.assertEqual(b["tok_s"] / a["tok_s"], 1.0)
+        # A real one-microsecond difference still counts.
+        self.assertLess(two_rounds("10.001", "20.300")["tok_s"], a["tok_s"])
+        for invalid in ("1e-1", "0.0001", "0.000", "inf", "-1.000", "9" * 400 + ".000"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                two_rounds(invalid, "20.300")
+        # Only the second round is in this trace. Its 0.5 us rounding
+        # allowance plus stdout's 50 us cannot explain an extra 51 us.
+        path.write_text("1 0 0 1.051 0 0\n")
+        with self.assertRaisesRegex(ValueError, "trace exceeds"):
+            bench.decode_bins(path, text.replace("3 rounds", "2 rounds"), 2, 1024, 1.0)
+
     def test_verify_is_streamed_but_still_checks_the_truncated_last_window(self):
         path = self.paths["tokens"]
         path.write_bytes(struct.pack("<4iq2f", 0x53474F4C, 1, 2, 0, 2, 3, 4)
                          + struct.pack("<4iq2f", 0x53474F4C, 2, 2, 1, 3, 5, 6))
-        rows = bench.committed(path, 2, 2, 2)
+        rows = bench.committed(path, 2, 2, 2, dict(rounds=2, width=5, accepted=0, drafts=1))
         self.assertEqual(list(next(rows)), [3, 4])
         with self.assertRaises((ValueError, EOFError)):
             list(rows)
+
+    def test_log_copy_warning_or_missing_terminal_record_is_fatal(self):
+        binary = self.paths["binary"]
+        source = binary.read_text()
+        for i, failure in enumerate(("copy failed: unknown error", "write failed")):
+            binary.write_text(source + f"print('strata verify: STRATA_LOGITS_DUMP {failure}', file=sys.stderr)\n")
+            self.assertEqual(self.run_bench("--out", str(binary.parent / f"warning{i}")), 1)
+        # Second window verified three rows but accepted zero drafts. The third
+        # window should start at position four. Without it the bytes still
+        # appear sufficient to fill all four logits rows.
+        source = (source.replace("0x53474F4C, 1", "0x53474F4C, 1+2*seq")
+                  .replace("2, 0, 1, 0))", "0, 2, 1, 0)*(1+2*seq))")
+                  .replace("output  : 3 1", "output  : 1 1 1 1")
+                  .replace("2 tokens in 33.1", "4 tokens in 66.2")
+                  .replace("2 rounds of 5, drafts accepted 0 of 0 (0.000), 1.00",
+                           "3 rounds of 5, drafts accepted 1 of 3 (0.333), 1.33"))
+        binary.write_text(source)
+        self.assertEqual(self.run_bench("--max-new", "4"), 1)
+        report = json.loads((self.paths["out"] / "report.json").read_text())
+        self.assertFalse(report["gates"]["kld"]["pass"])
+        binary.write_text(source.replace("print('prompt", """        dump.write(struct.pack('<4iq8f', 0x53474F4C, 2, 4, 2, 4, *([0, 2, 1, 0]*2)))
+print('prompt"""))
+        self.assertEqual(self.run_bench("--max-new", "4", "--out", str(binary.parent / "full")), 0,
+                         self.stderr.getvalue())
+
+    def test_width_is_bound_to_totals_and_invalid_trace_probabilities_are_not_timing(self):
+        path = self.paths["tokens"]
+        text = "speculation  2 rounds of 3, drafts accepted 2 of 2 (1.000)"
+        for bad in ("3 2 0 12.0 -0.1 0", "3 2 0 12.0 0 1.2", "3 2 0 12.0 1 1 1 1"):
+            path.write_text(bad)
+            with self.assertRaises(ValueError):
+                bench.decode_bins(path, text, 4, 8, 14.1)
+        path.write_text("5 4 1 12.0 0 0\n")
+        with self.assertRaises(ValueError):
+            bench.decode_bins(path, text.replace("2 of 2", "4 of 4"), 6, 8, 14.1)
+
+    def test_semantic_profile_identity_and_invalid_rankings(self):
+        profile = self.paths["profile"]
+        candidate = profile.with_name("duplicate.bin")
+        for raw in (profile.read_bytes() + struct.pack("<10240i", 0, *([-1] * 10239)), b"not a profile"):
+            candidate.write_bytes(raw)
+            self.assertEqual(self.run_bench("--dry-run", "--arm", "profile", "--candidate-profile", str(candidate)), 1)
+
+    def test_early_ple_needs_proof_of_distinct_active_graph_paths(self):
+        binary = self.paths["binary"]
+        self.assertEqual(self.run_bench("--arm", "early-ple"), 1)
+        binary.write_text(binary.read_text() + """
+assert os.environ["STRATA_AB_TRACE_EARLY_PLE"] == "1"
+print("strata verify: Swift early PLE graph mode=" + os.environ["STRATA_VERIFY_EARLY_PLE_FLAG"], file=sys.stderr)
+""")
+        self.assertEqual(self.run_bench("--arm", "early-ple", "--out", str(binary.parent / "proof")), 0)
+
+    def test_router_requires_actual_consistent_swaps_on_timed_launches(self):
+        binary = self.paths["binary"]
+        source = binary.read_text() + """
+if 'STRATA_SWIFT_RESIDENT_MARGIN' in os.environ:
+    print('strata verify: experimental Swift resident routing ranks 7..8, margin=0.125 T=1, changes output', file=sys.stderr)
+    print('route-resident: margin=0.125 ranks=7-8 windows T<=8 (decode): tail_nonres=10 swaps=1 (10.0%) nonres_entries before=11 after=10', file=sys.stderr)
+"""
+        for i, bad in enumerate((source.replace("swaps=1", "swaps=0").replace("after=10", "after=11"),
+                                 source.replace("after=10", "after=9"), source.split("    print('route-resident:")[0])):
+            binary.write_text(bad)
+            self.assertEqual(self.run_bench("--arm", "resident-router", "--out", str(binary.parent / str(i))), 1)
+        binary.write_text(source)
+        self.assertEqual(self.run_bench("--arm", "resident-router"), 0, self.stderr.getvalue())
+
+    def test_same_size_source_or_pack_replacement_requires_new_provenance(self):
+        pack = self.paths["pack"]
+        for file in (self.paths["native"], pack / "dense.bin", pack / "index.txt", pack / "experts.bin"):
+            original = file.read_bytes()
+            new = original.replace(b"ssm_in", b"ssm_oz") if file == self.paths["native"] else b"z" + original[1:]
+            if file.name == "index.txt":
+                new = original.replace(b"1024", b"1025")
+            self.assertNotEqual(new, original)
+            file.write_bytes(new)
+            self.assertEqual(self.run_bench("--dry-run"), 1, file.name)
+            file.write_bytes(original)
+        sidecar = pack / "experts.bin.src.json"
+        sidecar.write_text(json.dumps(dict(json.loads(sidecar.read_text()), schema=1)))
+        self.assertEqual(self.run_bench("--dry-run"), 1)
+
+    def test_ple_row_width_and_payload_must_match_native_q4_lite(self):
+        ple = self.paths["ple"]
+        good = ple.read_bytes()
+        for value in (good[:-1], good + b"x", good.replace(struct.pack("<Q", 128), struct.pack("<Q", 160))):
+            ple.write_bytes(value)
+            self.assertEqual(self.run_bench("--dry-run"), 1)
+
+    def test_system_faults_are_diagnostic_not_attributed_to_expert_reads(self):
+        proc = self.paths["out"].with_name("vmstat")
+        proc.write_text("pswpin 10\npswpout 20\npgmajfault 123\n")
+        self.assertEqual(bench.swap(proc), (10, 20, 123))
+        before, after = (10, 20, 123), (10, 20, 125)
+        with patch.object(bench, "swap", side_effect=[before] + [after] * 15), \
+                patch.object(bench, "swap_used_kib", return_value=0):
+            self.assertEqual(bench.main(self.args), 0)
+        report = json.loads((self.paths["out"] / "report.json").read_text())
+        self.assertTrue(report["gates"]["zero_ssd"]["pass"])
+        self.assertEqual(report["quality_runs"][0]["pgmajfault_delta"], 2)
+        self.assertEqual(report["quality_runs"][0]["expert_file_reads"], 0)
+
+    def test_hash_once_then_verify_identity_on_every_launch(self):
+        with patch.object(bench, "sha", wraps=bench.sha) as hashed:
+            self.assertEqual(self.run_bench(), 0, self.stderr.getvalue())
+        paths = [call.args[0] for call in hashed.call_args_list]
+        for f in (self.paths["native"], self.paths["pack"] / "experts.bin", self.paths["pack"] / "dense.bin"):
+            self.assertEqual(paths.count(f), 1)
+        # An atomic replacement can preserve the length and last write time.
+        binary = self.paths["binary"]
+        binary.write_text(binary.read_text() + """
+from pathlib import Path
+import shutil
+src = Path(sys.argv[sys.argv.index('--pack') + 1]) / "experts.bin"
+new = src.with_suffix(".new")
+shutil.copy2(src, new)
+new.replace(src)
+""")
+        self.assertEqual(self.run_bench("--out", str(binary.parent / "changed")), 1)
+        self.assertIn("input changed", self.stderr.getvalue())
 
     def test_auto_vram_is_identical_for_both_sides(self):
         evidence = {"cap_mib": 15872, "reason": "fixture", "pci": "0000:03:00.0"}
@@ -328,7 +554,7 @@ print("speculation  2 rounds of 3, drafts accepted 2 of 2 (1.000), 2.00 tokens p
                 path.write_text(script.replace(needle, bad))
                 self.assertNotEqual(self.run_bench("--out", str(path.parent / str(i))), 0)
         path.write_text(script)
-        with patch.object(bench, "swap", side_effect=[(1, 1), (1, 2)]):
+        with patch.object(bench, "swap", side_effect=[(1, 1, 0), (1, 2, 0)]):
             self.assertNotEqual(bench.main(self.args), 0)
 
     def test_swift_lt_requires_actual_warmed_dispatch(self):
@@ -357,14 +583,106 @@ print("speculation  2 rounds of 3, drafts accepted 2 of 2 (1.000), 2.00 tokens p
         path.write_text(path.read_text().replace('solution=42"', 'solution=42" + os.environ["STRATA_SWIFT_HIPBLASLT_WARM"]'))
         self.assertNotEqual(self.run_bench(*args, "--out", str(path.parent / "mismatch")), 0)
 
+    def ple_stub(self):
+        p = self.paths
+        p["tokens"].write_text("2 " * 4097)
+        stub = (p["binary"].read_text().replace("2 + seq", "4096 + seq")
+                .replace("prompt  : 1 2 3", "prompt  : ' + '2 ' * 4097 + '")
+                .replace("2 tokens in 0.5 ms  ->  4221.60", "4096 tokens in 1000 ms  ->  4096")
+                .replace("token 4.4 ms", "token 1004 ms"))
+        stub += """
+mode = int(os.environ["STRATA_PLE_Q8_TRANSFER"])
+assert all(os.environ["STRATA_" + k] == "1" for k in ("PLE_TRANSFER_PROBE", "PLE_COPY_STREAM_GENERIC", "PLE_BATCH"))
+print(f"strata PLE transfer: offset=0 tokens=4096 direct_q8=1 batch=1 side=1 packed={mode} bytes={4096*(2176 if mode else 8192)} early=0 host_wait_us=371", file=sys.stderr)
+"""
+        return stub
+
+    def test_ple_q8_image_requires_packed_control_and_dispatch(self):
+        opts = ["--arm", "ple-q8-image"]
+        self.assertIn(opts[-1], bench.ARMS)
+        self.assertNotEqual(self.run_bench(*opts, "--dry-run"), 0)
+        p = self.paths
+        stub = self.ple_stub() + """
+assert mode == 1
+fused = int(os.environ["STRATA_PLE_Q8_IMAGE"])
+print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*(1-fused)} fused={3*fused}", file=sys.stderr)
+"""
+        p["binary"].write_text(stub)
+        self.assertEqual(self.run_bench(*opts), 0, self.stderr.getvalue())
+        report = json.loads((p["out"] / "report.json").read_text())
+        for r in report["runs"] + report["quality_runs"]:
+            event = r["ple_transfer"][0]
+            self.assertEqual(event["bytes"], 4096 * 2176)
+            self.assertEqual((event["expanded"], event["fused"]), (3, 0) if r["side"] == "A" else (0, 3))
+        for i, (old, new) in enumerate((("fused = int(", "fused = 0 if 'STRATA_LOGITS_DUMP' not in os.environ else int("),
+                                        ("native=1", "native={1-fused}"), ("3*fused", "4*fused"),
+                                        ("2, 0, 1, 0", "2, -0.0 if os.environ['STRATA_PLE_Q8_IMAGE']=='1' else 0, 1, 0"))):
+            p["binary"].write_text(stub.replace(old, new))
+            self.assertNotEqual(self.run_bench(*opts, "--out", str(p["out"].parent / f"bad-image-{i}")), 0)
+
+    def test_ple_q8_transfer_requires_real_contrast(self):
+        opts = ["--arm", "ple-q8-transfer"]
+        self.assertIn(opts[-1], bench.ARMS)
+        self.assertNotEqual(self.run_bench(*opts, "--dry-run"), 0)
+        p = self.paths
+        stub = self.ple_stub()
+        p["binary"].write_text(stub)
+        self.assertEqual(self.run_bench(*opts), 0, self.stderr.getvalue())
+        report = json.loads((p["out"] / "report.json").read_text())
+        for r in report["runs"]:
+            self.assertEqual(r["ple_transfer"][0]["bytes"], 4096 * (2176 if r["side"] == "B" else 8192))
+        p["binary"].write_text(stub.replace("mode = int(", "mode = 0 if 'STRATA_LOGITS_DUMP' in os.environ else int("))
+        self.assertNotEqual(self.run_bench(*opts, "--out", str(p["out"].parent / "quality-fallback")), 0)
+        self.assertIn("PLE transfer", self.stderr.getvalue())
+        p["binary"].write_text(stub.replace("2, 0, 1, 0", "2, -0.0 if os.environ['STRATA_PLE_Q8_TRANSFER'] == '1' else 0, 1, 0"))
+        self.assertNotEqual(self.run_bench(*opts, "--out", str(p["out"].parent / "negative-zero")), 0)
+        self.assertIn("changed committed logits", self.stderr.getvalue())
+
+    def test_ple_q8_transfer_mixed_tail_and_invalid_evidence(self):
+        chunk = "strata PLE transfer: offset=0 tokens=16384 direct_q8=1 batch=1 side=1 packed=1 bytes=35651584 early=1 host_wait_us=0"
+        tail = "strata PLE transfer: offset=16384 tokens=4095 direct_q8=1 batch=1 side=1 packed=0 bytes=33546240 early=0 host_wait_us=21"
+        good = chunk + "\n" + tail
+        self.assertEqual([r["packed"] for r in bench.ple_transfer(good, "B", 20479)], [1, 0])
+        image = "\nstrata PLE image: offset=0 tokens=16384 native=0 f16=0 low=1 expanded=0 fused=7"
+        self.assertEqual(bench.ple_transfer(good + image, "B", 20479, image=True)[0]["fused"], 7)
+        for bad in ("", image * 2, image.replace("offset=0", "offset=4"), image.replace("16384", "16383"),
+                    image.replace("f16=0", "f16=1"), image.replace("fused=7", "fused=0"),
+                    image.replace("expanded=0", "expanded=1"), image.replace("fused=7", "fused=16385")):
+            with self.subTest(marker=bad), self.assertRaisesRegex(ValueError, "PLE image"):
+                bench.ple_transfer(good + bad, "B", 20479, image=True)
+        for bad in ("", chunk, tail, good + "\n" + tail, good + "\nstrata PLE transfer: invalid",
+                    good.replace("side=1", "side=0"), good.replace("direct_q8=1", "direct_q8=0"),
+                    good.replace("batch=1", "batch=0"), good.replace("offset=16384", "offset=16383"),
+                    good.replace("35651584", "134217728"), good.replace("packed=0", "packed=1")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "PLE transfer"):
+                bench.ple_transfer(bad, "B", 20479)
+        with self.assertRaisesRegex(ValueError, "PLE transfer"):
+            bench.ple_transfer(good, "A", 20479)
+
     def test_verify_positions_exclude_rejected_rows(self):
         file = self.paths["out"]
-        file.write_bytes(struct.pack("<4iq6f", 0x53474F4C, 3, 2, 0, 2, 1, 2, 3, 4, 55, 66)
-                         + struct.pack("<4iq2f", 0x53474F4C, 1, 2, 1, 4, 5, 6))
-        self.assertEqual([list(row) for row in bench.committed(file, 2, 3, 2)],
-                         [[1, 2], [3, 4], [5, 6]])
+        file.write_bytes(struct.pack("<4iq2f", 0x53474F4C, 1, 2, 0, 1, 0, 0)
+                         + struct.pack("<4iq6f", 0x53474F4C, 3, 2, 1, 2, 1, 2, 3, 4, 55, 66)
+                         + struct.pack("<4iq2f", 0x53474F4C, 1, 2, 2, 4, 5, 6))
+        totals = dict(rounds=3, width=5, accepted=1, drafts=2)
+        self.assertEqual([list(row) for row in bench.committed(file, 1, 4, 2, totals)],
+                         [[0, 0], [1, 2], [3, 4], [5, 6]])
         with self.assertRaises(ValueError):
-            list(bench.committed(file, 2, 4, 2))
+            list(bench.committed(file, 1, 5, 2, totals))
+        for change in (dict(rounds=4), dict(accepted=2), dict(drafts=3)):
+            with self.assertRaises(ValueError):
+                list(bench.committed(file, 1, 4, 2, {**totals, **change}))
+
+    def test_final_log_window_may_overshoot_but_only_with_matching_counters(self):
+        file = self.paths["out"]
+        file.write_bytes(struct.pack("<4iq2f", 0x53474F4C, 1, 2, 0, 1, 0, 0)
+                         + struct.pack("<4iq10f", 0x53474F4C, 5, 2, 1, 2, *range(10)))
+        totals = dict(rounds=2, width=5, accepted=4, drafts=4)
+        self.assertEqual([list(row) for row in bench.committed(file, 1, 3, 2, totals)],
+                         [[0, 0], [0, 1], [2, 3]])
+        for accepted in (0, 5):
+            with self.assertRaises(ValueError):
+                list(bench.committed(file, 1, 3, 2, dict(totals, accepted=accepted)))
 
     def test_arm_contracts(self):
         for arm in bench.ARMS:
@@ -373,7 +691,7 @@ print("speculation  2 rounds of 3, drafts accepted 2 of 2 (1.000), 2.00 tokens p
             opts = ["--dry-run", "--arm", arm]
             if arm == "profile":
                 candidate = self.paths["profile"].with_name("swift.bin")
-                candidate.write_bytes(b"candidate")
+                candidate.write_bytes(struct.pack("<4s5IHH", b"STRP", 1, 40, 256, 1, 1, 0, 1))
                 opts.extend(["--candidate-profile", str(candidate)])
             if arm == "lt-warm":
                 table = self.paths["profile"].with_name("lt.txt")
@@ -383,7 +701,7 @@ print("speculation  2 rounds of 3, drafts accepted 2 of 2 (1.000), 2.00 tokens p
                 opts.extend(["--compute-card", "card2"])
             if arm == "nibble-layer":
                 opts.extend(["--nibble-layer", "4"])
-            if arm == "ple-copy":
+            if arm in ("ple-copy", "ple-q8-transfer", "ple-q8-image"):
                 self.paths["tokens"].write_text("2 " * 16386)
             if arm in bench.STREAMED_KV_ARMS:
                 self.paths["tokens"].write_text("2 " * 16386)
@@ -425,12 +743,12 @@ print("speculation  2 rounds of 3, drafts accepted 2 of 2 (1.000), 2.00 tokens p
         self.assertEqual(a["STRATA_L2_PF"], "0")
 
         # SwapUsed growth during a launch must abort the run.
-        with patch.object(bench, "swap", return_value=(0, 0)),                 patch.object(bench, "swap_used_kib", side_effect=[0, 256]):
+        with patch.object(bench, "swap", return_value=(0, 0, 0)), patch.object(bench, "swap_used_kib", side_effect=[0, 256]):
             self.assertEqual(bench.main(self.args + ["--out", str(self.paths["out"].with_name("swap-grow"))]), 1)
         self.assertIn("SwapUsed grew", self.stderr.getvalue())
 
         # Structured gates reporting including Needle 3/3.
-        with patch.object(bench, "swap", return_value=(0, 0)),                 patch.object(bench, "swap_used_kib", return_value=0):
+        with patch.object(bench, "swap", return_value=(0, 0, 0)), patch.object(bench, "swap_used_kib", return_value=0):
             self.assertEqual(bench.main(self.args + [
                 "--out", str(self.paths["out"].with_name("gated")),
                 "--needle-passed", "3", "--needle-total", "3",

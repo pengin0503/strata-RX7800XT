@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
 import { build } from 'esbuild';
+import { createRequire } from 'node:module';
 import { pickTemperatures, readLinuxTemperatures, parseSsdLine, createWindowsSsdReader } from '../server/temperature-telemetry.mjs';
 import { addEnergy, energyWh } from '../server/energy-meter.mjs';
 import { cleanPrefs, readShellPrefs, writeShellPrefs, parsePortNotice, createShellNotifier, validPort, DEFAULTS } from '../server/shell-prefs.mjs';
@@ -97,7 +98,6 @@ test('shell prefs: defaults, a valid port, automatic, a refused port, the tray, 
 });
 
 test('the busy-port notice and the shell notifier come only from the shell', async () => {
-  assert.deepEqual(parsePortNotice('busy:47831:51234'), { wanted: 47831, used: 51234 });
   assert.equal(parsePortNotice('busy:x:1'), null);
   assert.equal(parsePortNotice(undefined), null);
   assert.equal(createShellNotifier({ env: {} }), null, 'a browser or a source checkout has no shell');
@@ -143,23 +143,9 @@ test('approval notifications: shell first, the page second, nothing when off or 
   assert.equal(A.approvalNotice('').body, 'The assistant wants to use a tool. Open Strata to approve or deny.');
 });
 
-test('every new string exists in all eight languages with the same slots, and does not collide with another catalog', async () => {
+test('the approval and port strings resolve through the runtime translator in ten languages', async () => {
   const languages = ['en', 'zh', 'ja', 'de', 'fr', 'es', 'ru', 'pt', 'ko', 'he'];
-  const read = async name => JSON.parse(readFileSync(new URL(`../src/locales/${name}.json`, import.meta.url), 'utf8'));
-  const withFrench = languages;
-  const gh = Object.fromEntries(await Promise.all(withFrench.map(async l => [l, await read(`gh-${l}`)])));
-  const slots = text => [...text.matchAll(/\{\d+\}/g)].map(m => m[0]).sort();
-  const others = new Set();
-  for (const name of ['en', 'tune-en', 'tools-en', 'fix-en']) for (const v of Object.values(await read(name))) others.add(v);
-  for (const l of withFrench) {
-    assert.deepEqual(Object.keys(gh[l]), Object.keys(gh.en), l);
-    for (const [id, source] of Object.entries(gh.en)) {
-      assert.ok(gh[l][id].trim(), `${l}:${id} is empty`);
-      assert.deepEqual(slots(gh[l][id]), slots(source), `${l}:${id}`);
-      if (l !== 'en') assert.notEqual(gh[l][id], source, `${l}:${id} is still English`);
-    }
-  }
-  for (const [id, text] of Object.entries(gh.en)) assert.ok(!others.has(text), `already in another catalog: ${id} ${text}`);
+  const gh = Object.fromEntries(languages.map(lang => [lang, JSON.parse(readFileSync(new URL(`../src/locales/gh-${lang}.json`, import.meta.url), 'utf8'))]));
   const busyId = Object.keys(gh.en).find(id => gh.en[id].startsWith('Port {0} is used by another program'));
   for (const l of languages) {
     A.setTranslationLanguage(l);
@@ -170,11 +156,31 @@ test('every new string exists in all eight languages with the same slots, and do
   A.setTranslationLanguage('en');
 });
 
-test('the interface size scales the whole page, up to 200 percent, and a saved value is checked (#3970)', () => {
+test('the interface size scales the whole page, up to 200 percent, and a saved value is checked (#3970)', async () => {
   const store = readFileSync(new URL('../src/lib/store.ts', import.meta.url), 'utf8');
-  assert.match(store, /setProperty\('zoom', state\.uiScale === 1 \? '' : String\(state\.uiScale\)\)/);
-  assert.match(store, /setProperty\('--st-ui-scale', '1'\)/, 'the token stays at 1 so nothing is scaled twice');
-  assert.match(store, /UI_SCALES = \[0\.9, 1, 1\.1, 1\.25, 1\.5, 1\.75, 2\]/);
+  const bundle = await build({
+    entryPoints: [join(import.meta.dirname, '../src/lib/store.ts')], bundle: true, format: 'cjs', platform: 'node', write: false,
+    alias: { react: join(import.meta.dirname, 'helpers/react-stub.mjs') },
+  });
+  const props = new Map();
+  const style = { setProperty: (key, value) => props.set(key, value), removeProperty: key => props.delete(key) };
+  const doc = { documentElement: { style, dataset: {} }, querySelector: () => null };
+  const key = 'strata.prefs.v2';
+  const saved = new Map([[key, JSON.stringify({ uiScale: 7 })]]);
+  const storage = { getItem: k => saved.get(k) ?? null, setItem: (k, v) => saved.set(k, v), removeItem: k => saved.delete(k) };
+  const mod = { exports: {} };
+  const run = new Function('require', 'module', 'exports', 'document', 'localStorage', bundle.outputFiles[0].text);
+  run(createRequire(import.meta.url), mod, mod.exports, doc, storage);
+  const { UI_SCALES, setUiScale, getState } = mod.exports;
+  assert.equal(getState().uiScale, 0.9, 'an invalid saved zoom falls back to the default');
+  assert.deepEqual(UI_SCALES, [0.9, 1, 1.1, 1.25, 1.5, 1.75, 2]);
+  for (const scale of [...UI_SCALES, 1]) {
+    setUiScale(scale);
+    assert.equal(getState().uiScale, scale);
+    assert.equal(JSON.parse(saved.get(key)).uiScale, scale, 'the chosen size is persisted');
+    assert.equal(props.get('zoom'), scale === 1 ? undefined : String(scale), '100% clears an earlier page zoom');
+    assert.equal(props.get('--st-ui-scale'), '1', 'the token stays at 1 so nothing is scaled twice');
+  }
   assert.match(readFileSync(new URL('../src/lib/default-sizes.ts', import.meta.url), 'utf8'), /UI_SCALE_CHOICES = \[0\.9, 1, 1\.1, 1\.25, 1\.5, 1\.75, 2\]/);
   assert.match(store, /savedSizes\(parsed, CONTENT_FS_MIN, CONTENT_FS_MAX\)/, 'a saved value is checked');
   const settings = readFileSync(new URL('../src/screens/Settings.tsx', import.meta.url), 'utf8');

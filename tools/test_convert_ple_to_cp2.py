@@ -1,5 +1,8 @@
 """CPU-only numerical and streaming tests for the opt-in PLE CP2 converter."""
+import shutil
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -64,6 +67,85 @@ class Cp2Tests(unittest.TestCase):
             src.write_bytes(header + b"\0" * (-len(header) % 32) + blocks.tobytes())
             cp.convert_gguf_to_ple2(src, dst, chunk_rows=4, quiet=True)
             self.assertEqual(dst.read_bytes()[24:], b"".join(scalar_row(row) for row in rows))
+
+    @staticmethod
+    def swift_pair(td):
+        rng = np.random.default_rng(71)
+        blocks = rng.integers(0, 256, size=(41, 4, 34), dtype=np.uint8)
+        blocks[:, :, :2] = np.array([0, 56], dtype=np.uint8)  # fp16 0.5
+        name = b"per_layer_token_embd.weight"
+        header = struct.pack("<4sIQQQ", b"GGUF", 3, 1, 0, len(name)) + name
+        header += struct.pack("<IQQIQ", 2, 128, len(blocks), cp.GGML_TYPE_Q8_0, 0)
+        src, dst = Path(td) / "ple.gguf", Path(td) / "ple.ple2"
+        src.write_bytes(header + b"\0" * (-len(header) % 32) + blocks.tobytes())
+        cp.convert_gguf_to_ple2(src, dst, chunk_rows=9, quiet=True)
+        return src, dst
+
+    def test_repeated_conversion_keeps_payload_and_binding_inode(self):
+        with tempfile.TemporaryDirectory() as td:
+            src, dst = self.swift_pair(td)
+            binding = Path(str(dst) + ".src")
+            before = [(p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes()) for p in (dst, binding)]
+            cp.convert_gguf_to_ple2(src, dst, chunk_rows=7, quiet=True)
+            cp.verify_binding(src, dst)
+            self.assertEqual(before, [(p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes()) for p in (dst, binding)])
+            # A corrupted output is repaired, not trusted on size alone.
+            data = dst.read_bytes()
+            dst.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+            cp.convert_gguf_to_ple2(src, dst, chunk_rows=5, quiet=True)
+            self.assertEqual(dst.read_bytes(), data)
+            cp.verify_binding(src, dst)
+
+    def test_swift_binding_verify_both_hashes_before_refreshing_file_identity(self):
+        with tempfile.TemporaryDirectory() as td:
+            src, dst = self.swift_pair(td)
+            binding = Path(str(dst) + ".src")
+            self.assertTrue(binding.is_file())
+            for file in (src, dst):
+                before = binding.read_bytes()
+                data = file.read_bytes()
+                file.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+                with self.assertRaisesRegex(ValueError, "SHA-256"):
+                    cp.verify_binding(src, dst)
+                self.assertEqual(binding.read_bytes(), before)
+                file.write_bytes(data)
+                cp.verify_binding(src, dst)
+                self.assertEqual(dst.stat().st_size, 24 + 41 * 48)
+
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("g++"), "Linux host compiler required")
+    def test_swift_pletable_packed_cp2_and_stale_pair_rejection(self):
+        engine = Path(__file__).resolve().parents[1] / "engine"
+        with tempfile.TemporaryDirectory() as td:
+            src, dst = self.swift_pair(td)
+            exe = Path(td) / "ple_cp2_table"
+            include = Path(td) / "strata/core"
+            include.mkdir(parents=True)
+            (include / "geometry_selected.hpp").write_text('#include "strata/core/geometries/q4_lite.hpp"\n')
+            subprocess.run(["g++", "-std=c++20", "-pthread", "-I" + td, "-Iinclude",
+                            "tests/ngram/ple_cp2_table_test.cpp", "src/kernels/ngram.cpp",
+                            "src/ngram/ple_reader.cpp", "src/artifact/dequant.cpp",
+                            "src/platform/direct_file.cpp", "src/platform/memory.cpp", "-o", exe],
+                           cwd=engine, check=True, timeout=120)
+
+            def run(mode):
+                subprocess.run([exe, src, dst, mode], check=True, timeout=10)
+
+            run("ok")
+            run("mmap")
+            run("budget")
+            for target in (src, dst):
+                original = target.read_bytes()
+                target.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+                run("binding")
+                target.write_bytes(original)
+                cp.verify_binding(src, dst)
+            run("ok")
+            Path(str(dst) + ".src").unlink()
+            run("binding")
+            cp.write_ple2_file(dst, np.zeros((40, 128), np.float32))
+            run("geometry")
+            cp.write_ple2_file(dst, np.zeros((41, 160), np.float32))
+            run("geometry")
 
     def test_never_overwrite_source_or_publish_empty_table(self):
         with tempfile.TemporaryDirectory() as td:

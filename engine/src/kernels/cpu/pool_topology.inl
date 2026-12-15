@@ -23,6 +23,60 @@ inline long read_cpu_topo_long(int cpu, const char* what) noexcept {
     if (n < 0 || (size_t) n >= sizeof path) return -1;
     return read_sysfs_long(path);
 }
+
+constexpr int kSysfsTopoCacheMaxCpus = 256;
+
+// Constant-initialized, lock-free sysfs topology cache (zero static constructors, 64B-aligned).
+// Immutable per-CPU hardware attributes (package, core, NUMA node, hybrid PMU presence, cgroup quota)
+// are read once instead of re-opening 64+ /sys and /proc files on every pool/topology query.
+struct alignas(64) LinuxSysfsTopoCache {
+    // Bit 63: populated; bits 31..61: (core_id + 1) or 0 if unknown; bits 0..30: (pkg_id + 1) or 0 if unknown.
+    std::atomic<uint64_t> pkg_core[kSysfsTopoCacheMaxCpus]{};
+    alignas(64) std::atomic<int> has_cpu_capacity{-1};   // -1 = unknown, 0 = absent, 1 = present
+    std::atomic<int> has_hybrid_pmu{-1};                 // -1 = unknown, 0 = absent, 1 = present
+    std::atomic<int> real_numa_nodes{0};                 // 0 = unknown, >= 1 = cached real /sys node count
+    std::atomic<int> cgroup_quota_state{0};              // 0 = uninit, 1 = ready
+    std::atomic<double> cgroup_quota_val{0.0};
+    // 0 = uninit, 1 = unknown (-1), (node + 2) for real NUMA node >= 0 (only when STRATA_TEST_SYSFS_ROOT unset).
+    alignas(64) std::atomic<int16_t> cpu_numa[kSysfsTopoCacheMaxCpus]{};
+};
+LinuxSysfsTopoCache g_sysfs_cache{};
+
+inline void read_cpu_pkg_core_cached(int cpu, long& pkg_out, long& core_out) noexcept {
+    if (cpu < 0 || cpu >= 4096) {
+        pkg_out = -1;
+        core_out = -1;
+        return;
+    }
+    if (cpu < kSysfsTopoCacheMaxCpus) {
+        const uint64_t cached = g_sysfs_cache.pkg_core[(size_t) cpu].load(std::memory_order_relaxed);
+        if ((cached & (1ULL << 63)) != 0) {
+            const uint64_t p_enc = cached & 0x7fffffffULL;
+            const uint64_t c_enc = (cached >> 31) & 0x7fffffffULL;
+            pkg_out = p_enc ? static_cast<long>(p_enc - 1ULL) : -1L;
+            core_out = c_enc ? static_cast<long>(c_enc - 1ULL) : -1L;
+            return;
+        }
+    }
+    const long pkg = read_cpu_topo_long(cpu, "physical_package_id");
+    const long core = read_cpu_topo_long(cpu, "core_id");
+    if (cpu < kSysfsTopoCacheMaxCpus) {
+        const uint64_t p_enc = (pkg >= 0 && pkg < 0x3fffffffL) ? static_cast<uint64_t>(pkg + 1) : 0ULL;
+        const uint64_t c_enc = (core >= 0 && core < 0x3fffffffL) ? static_cast<uint64_t>(core + 1) : 0ULL;
+        const uint64_t packed = (1ULL << 63) | (c_enc << 31) | p_enc;
+        g_sysfs_cache.pkg_core[(size_t) cpu].store(packed, std::memory_order_relaxed);
+    }
+    pkg_out = pkg;
+    core_out = core;
+}
+
+inline int real_numa_node_count() noexcept {
+    const int cached = g_sysfs_cache.real_numa_nodes.load(std::memory_order_relaxed);
+    if (cached > 0) return cached;
+    const int n = (std::max)(1, numa_cpu_node_count_at("/sys/devices/system/node"));
+    g_sysfs_cache.real_numa_nodes.store(n, std::memory_order_relaxed);
+    return n;
+}
 }  // namespace
 #endif
 
@@ -61,8 +115,8 @@ std::vector<LogicalCpuInfo> logical_cpu_layout() {
     out.reserve(allowed.size());
     for (int cpu : allowed) {
         if (cpu < 0 || cpu >= 4096) continue;
-        const long pkg = read_cpu_topo_long(cpu, "physical_package_id");
-        const long core = read_cpu_topo_long(cpu, "core_id");
+        long pkg = -1, core = -1;
+        read_cpu_pkg_core_cached(cpu, pkg, core);
         out.push_back({cpu, pkg >= 0 && core >= 0 ? pkg * 1000000 + core : -1});
     }
 #else
@@ -147,8 +201,8 @@ static void fill_plan_fields(CpuTopology& topo, bool skip_first) {
                                                                      : (int) std::thread::hardware_concurrency();
     bool known = !topo.worker_cores.empty() || topo.host_core >= 0;
     auto pkg_of = [&](int cpu) {
-        const long pkg = read_cpu_topo_long(cpu, "physical_package_id");
-        const long core = read_cpu_topo_long(cpu, "core_id");
+        long pkg = -1, core = -1;
+        read_cpu_pkg_core_cached(cpu, pkg, core);
         if (pkg < 0 || core < 0) known = false;
         return (int) pkg;
     };
@@ -200,6 +254,9 @@ CpuTopology detect_cpu_topology(bool skip_first, PoolAffinity affinity) {
 
 double container_cpu_quota() {
 #if defined(__linux__)
+    if (g_sysfs_cache.cgroup_quota_state.load(std::memory_order_acquire) == 1) {
+        return g_sysfs_cache.cgroup_quota_val.load(std::memory_order_relaxed);
+    }
     // the smallest cgroup CPU quota from this process's group up to the mount's root (cgroup v2 cpu.max, v1 cfs quota); see cgroup_cpu.hpp
     std::string self;
     if (std::FILE* f = std::fopen("/proc/self/cgroup", "r")) {
@@ -208,7 +265,10 @@ double container_cpu_quota() {
         while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) self.append(buf, n);
         std::fclose(f);
     }
-    return cgroup_cpu_quota_at("/sys/fs/cgroup", self);
+    const double quota = cgroup_cpu_quota_at("/sys/fs/cgroup", self);
+    g_sysfs_cache.cgroup_quota_val.store(quota, std::memory_order_relaxed);
+    g_sysfs_cache.cgroup_quota_state.store(1, std::memory_order_release);
+    return quota;
 #else
     return 0.0;
 #endif
@@ -375,14 +435,19 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
     // load/store bandwidth, so a worker on each would put two workers on one core, as the Windows branch above
     // explains.  sysfs names each CPU's (package, core); the first allowed CPU of each pair is kept, so a taskset
     // that leaves out the first sibling still gets its core.  Without sysfs every allowed CPU counts, as before.
-    bool probe_capacity = true;
+    bool probe_capacity = g_sysfs_cache.has_cpu_capacity.load(std::memory_order_relaxed) != 0;
     auto cap_read = [&](int cpu) -> long {
         if (!probe_capacity || cpu < 0 || cpu >= 4096) return -1;
         char path[96];
         const int n = std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
         if (n < 0 || (size_t) n >= sizeof path) return -1;
         const long v = read_sysfs_long(path);
-        if (v < 0) probe_capacity = false;   // x86_64 AMD Zen 5 has no cpu_capacity sysfs file
+        if (v < 0) {
+            probe_capacity = false;   // x86_64 AMD Zen 5 has no cpu_capacity sysfs file
+            g_sysfs_cache.has_cpu_capacity.store(0, std::memory_order_relaxed);
+        } else {
+            g_sysfs_cache.has_cpu_capacity.store(1, std::memory_order_relaxed);
+        }
         return v;
     };
 
@@ -442,8 +507,7 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
         if (cpu < 0 || cpu >= 4096) continue;
         CoreLinux cl;
         cl.cpu = cpu;
-        cl.pkg = read_cpu_topo_long(cpu, "physical_package_id");
-        cl.core = read_cpu_topo_long(cpu, "core_id");
+        read_cpu_pkg_core_cached(cpu, cl.pkg, cl.core);
         cl.cap = cap_read(cpu);
         if (cl.cap > 0) {
             max_cap = (std::max)(max_cap, cl.cap);
@@ -466,7 +530,12 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
     // #3262: Meteor Lake and Arrow Lake-H list their LP-E cores (SoC tile, no L3, ~2.5 GHz) in a third set,
     // /sys/devices/cpu_lowpower/cpus, that is in neither of the other two; they are E-cores too (and sort last).
     std::vector<int> pmu_core, pmu_atom, pmu_lowpower;
-    const bool has_hybrid_pmu = access("/sys/devices/cpu_core/cpus", F_OK) == 0;
+    int pmu_cached = g_sysfs_cache.has_hybrid_pmu.load(std::memory_order_relaxed);
+    if (pmu_cached < 0) {
+        pmu_cached = access("/sys/devices/cpu_core/cpus", F_OK) == 0 ? 1 : 0;
+        g_sysfs_cache.has_hybrid_pmu.store(pmu_cached, std::memory_order_relaxed);
+    }
+    const bool has_hybrid_pmu = pmu_cached != 0;
     const bool pmu = has_hybrid_pmu &&
                      cpulist_read("/sys/devices/cpu_core/cpus", pmu_core) &&
                      cpulist_read("/sys/devices/cpu_atom/cpus", pmu_atom);
@@ -568,17 +637,6 @@ bool pin_this_thread(int core, [[maybe_unused]] int worker = -1) {
 }
 
 #if defined(__linux__)
-// Where the NUMA topology is read from: /sys. STRATA_TEST_SYSFS_ROOT=<dir> reads <dir>/devices/system/{node,cpu} instead,
-// so a test can give the pool a made-up two-node machine (pool_tasks_test); nobody sets it for real.
-const char* sysfs_root_cstr() noexcept {
-    const char* e = std::getenv("STRATA_TEST_SYSFS_ROOT");
-    return e != nullptr && *e != '\0' ? e : "/sys";
-}
-
-std::string sysfs_root() {
-    return std::string(sysfs_root_cstr());
-}
-
 // The NUMA node of a logical CPU (sysfs), or -1.
 // Single-NUMA fast path (Ryzen 7 9700X): when STRATA_TEST_SYSFS_ROOT is unset and only node0 exists,
 // avoid up to 64 access() syscalls per logical CPU.
@@ -587,20 +645,27 @@ int cpu_numa_node(int cpu) {
     const char* test_root = std::getenv("STRATA_TEST_SYSFS_ROOT");
     const bool has_test_root = test_root != nullptr && *test_root != '\0';
     if (!has_test_root) {
-        static const int single_node = [] {
-            const int n = numa_cpu_node_count_at("/sys/devices/system/node");
-            return n == 1 ? 0 : -1;
-        }();
-        if (single_node == 0) return 0;
+        if (real_numa_node_count() == 1) return 0;
+        if (cpu < kSysfsTopoCacheMaxCpus) {
+            const int16_t cached = g_sysfs_cache.cpu_numa[(size_t) cpu].load(std::memory_order_relaxed);
+            if (cached != 0) return static_cast<int>(cached) - 2;
+        }
     }
     const char* root = has_test_root ? test_root : "/sys";
     char path[512];
+    int found = -1;
     for (int node = 0; node < 64; ++node) {
         const int n = std::snprintf(path, sizeof path, "%s/devices/system/cpu/cpu%d/node%d", root, cpu, node);
         if (n < 0 || (size_t) n >= sizeof path) return -1;
-        if (access(path, F_OK) == 0) return node;
+        if (access(path, F_OK) == 0) {
+            found = node;
+            break;
+        }
     }
-    return -1;
+    if (!has_test_root && cpu < kSysfsTopoCacheMaxCpus) {
+        g_sysfs_cache.cpu_numa[(size_t) cpu].store(static_cast<int16_t>(found + 2), std::memory_order_relaxed);
+    }
+    return found;
 }
 #endif
 
@@ -608,7 +673,9 @@ int cpu_numa_node(int cpu) {
 // (numa_pool.hpp); Windows: GetNumaHighestNodeNumber; any other system, or a sandbox that hides the folder: 1.
 int numa_node_count() {
 #if defined(__linux__)
-    return (std::max)(1, numa_cpu_node_count_at(sysfs_root() + "/devices/system/node"));
+    const char* test_root = std::getenv("STRATA_TEST_SYSFS_ROOT");
+    if (test_root == nullptr || *test_root == '\0') return real_numa_node_count();
+    return (std::max)(1, numa_cpu_node_count_at(std::string(test_root) + "/devices/system/node"));
 #elif defined(_WIN32)
     ULONG highest = 0;
     return GetNumaHighestNodeNumber(&highest) ? (int) highest + 1 : 1;
@@ -689,8 +756,9 @@ void restore_thread_affinity(const ThreadAffinity& previous) {
 
 namespace {
 alignas(64) std::atomic<const ExpertPool*> g_diag_pool{nullptr};
+alignas(64) std::atomic<int> g_diag_pool_enabled{-1};
 void diag_active_pool(std::FILE* f) {
-    if (const ExpertPool* p = g_diag_pool.load()) p->diag(f);
+    if (const ExpertPool* p = g_diag_pool.load(std::memory_order_acquire)) p->diag(f);
 }
 int64_t now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -700,14 +768,18 @@ int64_t now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
-// STRATA_DIAG_POOL=1: time the parts of run_split_multi_native (measuring build only)
-bool diag_pool_on() {
+// STRATA_DIAG_POOL=1: time the parts of run_split_multi_native (measuring build only); cached lock-free.
+bool diag_pool_on() noexcept {
+    const int cached = g_diag_pool_enabled.load(std::memory_order_relaxed);
+    if (cached >= 0) return cached != 0;
     const char* v = std::getenv("STRATA_DIAG_POOL");
-    return v != nullptr && v[0] == '1' && v[1] == '\0';
+    const int resolved = (v != nullptr && v[0] == '1' && v[1] == '\0') ? 1 : 0;
+    g_diag_pool_enabled.store(resolved, std::memory_order_relaxed);
+    return resolved != 0;
 }
 // CBA: one plain global, written by the constructor and destructor of the pool that owns it; fine while pools are
 // built and destroyed on one thread (generate's measure pools, then the main one), an atomic owner if that changes.
-NumaSplitPlan g_numa_plan;
+alignas(64) NumaSplitPlan g_numa_plan;
 const ExpertPool* g_numa_owner = nullptr;
 }  // namespace
 

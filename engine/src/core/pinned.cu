@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -71,13 +72,17 @@ uint64_t fnv1a64(const uint8_t* p, uint64_t n, uint64_t seed) {
 namespace {
 bool clear_error() { (void) cudaGetLastError(); return true; }
 
-std::atomic<uint64_t> g_idle_stack_lo{0}, g_idle_stack_hi{0};
+struct alignas(64) IdleStackBounds {
+    std::atomic<uint64_t> lo{0};
+    std::atomic<uint64_t> hi{0};
+};
+IdleStackBounds g_idle_stack;
 std::vector<uint64_t> g_held;   // sorted; set once by main() before any thread that pins exists
 }  // namespace
 
 void set_idle_thread_stack(uint64_t lo, uint64_t hi) {
-    g_idle_stack_lo.store(lo);
-    g_idle_stack_hi.store(hi);
+    g_idle_stack.lo.store(lo, std::memory_order_relaxed);
+    g_idle_stack.hi.store(hi, std::memory_order_relaxed);
 }
 
 void set_held_address_space(std::vector<uint64_t> bases) {
@@ -91,19 +96,17 @@ bool arena_no_register() {
     return strata::core::kfd_quiet::arena_unregistered(env_arena_pin_gib(),
                                                        arena_uma_no_register_flag().load(std::memory_order_relaxed));
 #else
-    const char* e = env_arena_pin_gib();
-    if (e != nullptr && *e != '\0') return std::strcmp(e, "none") == 0;   // an explicit setting wins over the engine's flag
+    const int s = env_arena_pin_gib_state();
+    if (s != kPinEnvUnset) return s == kPinEnvNone;   // an explicit setting wins over the engine's flag
     return arena_uma_no_register_flag().load(std::memory_order_relaxed);
 #endif
 }
 
 int arena_pin_cap_gib() {
-    const char* e = env_arena_pin_gib();
-    if (e == nullptr || *e == '\0') return -1;
-    if (std::strcmp(e, "none") == 0) return -1;   // 153-igpu: handled by arena_no_register(); no cap otherwise
-    if (std::strcmp(e, "auto") == 0) return -2;   // #243: the Windows shared-memory budget sets the sliced pin's cap
-    const int v = std::atoi(e);
-    return v < 0 ? -1 : v;
+    const int s = env_arena_pin_gib_state();
+    if (s == kPinEnvUnset || s == kPinEnvNone) return -1;   // 153-igpu: handled by arena_no_register(); no cap otherwise
+    if (s == kPinEnvAuto) return -2;                        // #243: the Windows shared-memory budget sets the sliced pin's cap
+    return s < 0 ? -1 : s;
 }
 
 namespace {
@@ -183,7 +186,7 @@ bool claim_alias(void* host, uint64_t n, std::vector<void*>& claims, std::string
             break;
         }
         const uint64_t re = std::min<uint64_t>((uint64_t) mbi.BaseAddress + mbi.RegionSize, end);
-        const uint64_t idle_lo = g_idle_stack_lo.load(), idle_hi = g_idle_stack_hi.load();
+        const uint64_t idle_lo = g_idle_stack.lo.load(std::memory_order_relaxed), idle_hi = g_idle_stack.hi.load(std::memory_order_relaxed);
         const bool held = mbi.State == MEM_RESERVE && std::binary_search(g_held.begin(), g_held.end(), (uint64_t) mbi.AllocationBase);
         const bool idle = mbi.State != MEM_FREE && idle_lo < idle_hi && (uint64_t) mbi.AllocationBase == idle_lo && re <= idle_hi;
         if (held || idle) {
@@ -237,15 +240,43 @@ void release_alias_claims(std::vector<void*>& claims) {
 // reported as refused, so the caller's "the driver refused it" path applies to it (#3431).
 #if defined(__linux__)
 // every range start registered here, for unregister_arena_ranges (kfd_quiet.hpp, EXIT); bookkeeping only
-std::mutex g_reg_mu;
+alignas(64) std::mutex g_reg_mu;
 std::vector<void*> g_reg_starts;
+
+// Unordered O(1) LIFO removal: caller holds g_reg_mu.
+void erase_registered_locked(void* p) noexcept {
+    for (size_t i = g_reg_starts.size(); i > 0; --i) {
+        if (g_reg_starts[i - 1] == p) {
+            g_reg_starts[i - 1] = g_reg_starts.back();
+            g_reg_starts.pop_back();
+            return;
+        }
+    }
+}
+
 void forget_registered_range(void* p) {
     if (!p) return;
     std::lock_guard<std::mutex> lk(g_reg_mu);
-    g_reg_starts.erase(std::remove(g_reg_starts.begin(), g_reg_starts.end(), p), g_reg_starts.end());
+    erase_registered_locked(p);
+}
+
+void forget_registered_ranges(void* base_ptr, const std::vector<std::pair<uint64_t, uint64_t>>& ranges) {
+    if (!base_ptr || ranges.empty()) return;
+    std::lock_guard<std::mutex> lk(g_reg_mu);
+    auto* b = static_cast<uint8_t*>(base_ptr);
+    for (const auto& r : ranges) erase_registered_locked(b + r.first);
+}
+
+void forget_registered_offsets(void* base_ptr, const std::vector<uint64_t>& offsets) {
+    if (!base_ptr || offsets.empty()) return;
+    std::lock_guard<std::mutex> lk(g_reg_mu);
+    auto* b = static_cast<uint8_t*>(base_ptr);
+    for (uint64_t off : offsets) erase_registered_locked(b + off);
 }
 #else
 void forget_registered_range(void*) {}
+void forget_registered_ranges(void*, const std::vector<std::pair<uint64_t, uint64_t>>&) {}
+void forget_registered_offsets(void*, const std::vector<uint64_t>&) {}
 #endif
 
 cudaError_t register_range(PinnedArena& arena, void* p, uint64_t n) {
@@ -274,12 +305,16 @@ cudaError_t register_range(PinnedArena& arena, void* p, uint64_t n) {
 
 int unregister_arena_ranges() {
 #if defined(__linux__)
-    std::lock_guard<std::mutex> lk(g_reg_mu);
+    // Swap out the pointer list under the lock so driver/KFD pin_unregister ioctls run lock-free.
+    std::vector<void*> pending;
+    {
+        std::lock_guard<std::mutex> lk(g_reg_mu);
+        pending.swap(g_reg_starts);
+    }
     int n = 0;
-    for (void* p : g_reg_starts)
+    for (void* p : pending)
         if (pin_unregister(p) == cudaSuccess) ++n;
     (void) cudaGetLastError();
-    g_reg_starts.clear();
     return n;
 #else
     return 0;
@@ -496,49 +531,52 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
     }
 #endif
     constexpr uint64_t kPage = 4096;
-    std::map<uint64_t, uint64_t> selected;   // priority-selected [start, end), non-overlapping
-    std::map<uint64_t, uint64_t> done;       // actually registered [start, end), coalesced
-    uint64_t sel_total = 0, total = 0;
+    uint64_t total = 0;
     int refused = 0;
     bool capped = false;
     const bool none = arena_no_register();   // 153-igpu UMA mode: register no range at all; every byte is a locked "hole" below
-    for (const auto& rg : ranges) {
-        if (none) break;
-        if (rg.second == 0 || rg.first >= bytes) continue;
-        // INWARD: a registered page holds no byte of an unpinned neighbour blob; the boundary pages stay unregistered
-        const uint64_t rg_end = (rg.second > bytes - rg.first) ? bytes : (rg.first + rg.second);
-        uint64_t a = (rg.first + kPage - 1) & ~(kPage - 1);
-        if (a < rg.first) continue;
-        uint64_t b = rg_end & ~(kPage - 1);
-        auto it = selected.upper_bound(a);
-        if (it != selected.begin()) {
-            auto p = std::prev(it);
-            if (p->second > a) a = p->second;
+    if (!none && !ranges.empty()) {
+        std::map<uint64_t, uint64_t> selected;   // priority-selected [start, end), non-overlapping
+        uint64_t sel_total = 0;
+        for (const auto& rg : ranges) {
+            if (rg.second == 0 || rg.first >= bytes) continue;
+            // INWARD: a registered page holds no byte of an unpinned neighbour blob; the boundary pages stay unregistered
+            const uint64_t rg_end = (rg.second > bytes - rg.first) ? bytes : (rg.first + rg.second);
+            uint64_t a = (rg.first + kPage - 1) & ~(kPage - 1);
+            if (a < rg.first) continue;
+            uint64_t b = rg_end & ~(kPage - 1);
+            auto it = selected.upper_bound(a);
+            if (it != selected.begin()) {
+                auto p = std::prev(it);
+                if (p->second > a) a = p->second;
+            }
+            if (it != selected.end() && it->first < b) b = it->first;
+            if (a >= b) continue;
+            if (cap > 0 && (sel_total > cap || (b - a) > cap - sel_total)) { capped = true; break; }
+            selected[a] = b;
+            sel_total += b - a;
         }
-        if (it != selected.end() && it->first < b) b = it->first;
-        if (a >= b) continue;
-        if (cap > 0 && (sel_total > cap || (b - a) > cap - sel_total)) { capped = true; break; }
-        selected[a] = b;
-        sel_total += b - a;
-    }
-    // Coalesce contiguous intervals before hipHostRegister to minimize KFD/IOMMU mapping count and ioctl overhead.
-    std::vector<std::pair<uint64_t, uint64_t>> spans;
-    spans.reserve(selected.size());
-    for (const auto& kv : selected) {
-        if (!spans.empty() && spans.back().second == kv.first) spans.back().second = kv.second;
-        else spans.emplace_back(kv.first, kv.second);
-    }
-    for (const auto& sp : spans) {
-        if (register_range(*this, (uint8_t*) base + sp.first, sp.second - sp.first) != cudaSuccess) {
-            (void) cudaGetLastError();
-            refused = 1;
-            break;
+        // Coalesce contiguous intervals before hipHostRegister to minimize KFD/IOMMU mapping count and ioctl overhead.
+        // `selected` is already sorted by start offset, so `spans` is sorted and non-overlapping; populate
+        // `pin_ranges` directly without a second std::map tree.
+        std::vector<std::pair<uint64_t, uint64_t>> spans;
+        spans.reserve(selected.size());
+        for (const auto& kv : selected) {
+            if (!spans.empty() && spans.back().second == kv.first) spans.back().second = kv.second;
+            else spans.emplace_back(kv.first, kv.second);
         }
-        done[sp.first] = sp.second;
-        total += sp.second - sp.first;
+        pin_ranges.reserve(spans.size());
+        for (const auto& sp : spans) {
+            const uint64_t len = sp.second - sp.first;
+            if (register_range(*this, (uint8_t*) base + sp.first, len) != cudaSuccess) {
+                (void) cudaGetLastError();
+                refused = 1;
+                break;
+            }
+            pin_ranges.emplace_back(sp.first, len);
+            total += len;
+        }
     }
-    pin_ranges.reserve(done.size());
-    for (const auto& d : done) pin_ranges.emplace_back(d.first, d.second - d.first);
     registered_bytes = total;
     registered_slices = (int) pin_ranges.size();
     // the holes stay resident through the working-set lock, as the sliced fallback does for its tail
@@ -630,6 +668,8 @@ void PinnedArena::register_slices(std::atomic<int>& ready) {
             note = lr.note + "; " + note;
         }
     }
+    bounds_.clear();
+    bounds_.shrink_to_fit();
     ready.store(INT_MAX, std::memory_order_release);   // every slice done (or given up on)
 }
 
@@ -640,16 +680,16 @@ PinnedArena::~PinnedArena() {
         for (const auto& r : pin_ranges) {
             void* rp = (uint8_t*) base + r.first;
             pin_unregister(rp);
-            forget_registered_range(rp);
         }
+        forget_registered_ranges(base, pin_ranges);
     } else {
         if (locked_bytes) strata::platform::unlock_resident((uint8_t*) base + (slice_bytes ? registered_bytes : 0), locked_bytes);
         if (slice_bytes) {
             for (uint64_t off : slice_starts) {
                 void* sp = (uint8_t*) base + off;
                 pin_unregister(sp);
-                forget_registered_range(sp);
             }
+            forget_registered_offsets(base, slice_starts);
         } else if (registered_bytes > 0) {
             pin_unregister(base);
             forget_registered_range(base);
@@ -692,9 +732,10 @@ LoadStats load_experts_direct(const std::string& path, uint8_t* dst, const std::
         bytes += layer_bytes[L];
     }
     if (threads < 1) threads = 1;
+    const int eff_threads = pieces.empty() ? 0 : (int) std::min<size_t>((size_t) threads, pieces.size());
     const auto t0 = std::chrono::steady_clock::now();
-    std::atomic<size_t> next{0};
-    std::mutex err_mu;
+    alignas(64) std::atomic<size_t> next{0};
+    alignas(64) std::mutex err_mu;
     std::string err;
     const int wide = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
     std::vector<wchar_t> wpath((size_t) (std::max)(wide, 1), L'\0');
@@ -710,7 +751,7 @@ LoadStats load_experts_direct(const std::string& path, uint8_t* dst, const std::
             return;
         }
         for (;;) {
-            const size_t i = next.fetch_add(1);
+            const size_t i = next.fetch_add(1, std::memory_order_relaxed);
             if (i >= pieces.size()) break;
             if (ready != nullptr)      // the slice must be registered before its pages are touched
                 while (ready->load(std::memory_order_acquire) <= pieces[i].layer + 1) std::this_thread::yield();
@@ -730,10 +771,13 @@ LoadStats load_experts_direct(const std::string& path, uint8_t* dst, const std::
         }
         CloseHandle(h);
     };
-    std::vector<std::thread> pool;
-    for (int i = 1; i < threads; ++i) pool.emplace_back(worker);
-    worker();
-    for (auto& t : pool) t.join();
+    if (eff_threads > 0) {
+        std::vector<std::thread> pool;
+        pool.reserve((size_t) (eff_threads - 1));
+        for (int i = 1; i < eff_threads; ++i) pool.emplace_back(worker);
+        worker();
+        for (auto& t : pool) t.join();
+    }
     st.layers = layer_off.size();
     if (!err.empty()) {
         st.seconds = -1.0;
@@ -762,13 +806,14 @@ bool experts_unbuffered(const std::vector<std::string>& files, uint64_t arena_by
     QueryPerformanceFrequency(&freq);
     constexpr DWORD kRead = 64 << 10;
     constexpr int kSamples = 16;
-    std::vector<uint8_t> buf(kRead);
+    std::unique_ptr<uint8_t[]> buf(new uint8_t[kRead]);
+    std::vector<wchar_t> w;
     uint64_t total_bytes = 0;
     int fast = 0, n = 0;
     uint64_t seed = (uint64_t) GetTickCount64() * 6364136223846793005ull + 1442695040888963407ull;
     for (const std::string& f : files) {
         const int wide = MultiByteToWideChar(CP_UTF8, 0, f.c_str(), -1, nullptr, 0);
-        std::vector<wchar_t> w((size_t) (std::max)(wide, 1), L'\0');
+        w.assign((size_t) (std::max)(wide, 1), L'\0');
         if (wide > 0) MultiByteToWideChar(CP_UTF8, 0, f.c_str(), -1, w.data(), wide);
         HANDLE h = CreateFileW(w.data(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS,
                                nullptr);
@@ -785,7 +830,7 @@ bool experts_unbuffered(const std::vector<std::string>& files, uint64_t arena_by
             ov.OffsetHigh = (DWORD) (off >> 32);
             DWORD got = 0;
             QueryPerformanceCounter(&a);
-            const BOOL ok = ReadFile(h, buf.data(), kRead, &got, &ov);
+            const BOOL ok = ReadFile(h, buf.get(), kRead, &got, &ov);
             QueryPerformanceCounter(&b);
             if (!ok) continue;
             ++n;
@@ -840,21 +885,47 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
     st.bytes = 0;
     for (uint64_t b : layer_bytes) st.bytes += b;
     if (threads < 1) threads = 1;
+    const int eff_threads = (layers == 0) ? 0 : (int) std::min<uint64_t>((uint64_t) threads, layers);
 
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<uint64_t> layer_hash((size_t) layers, 1469598103934665603ull);
     alignas(64) std::atomic<uint64_t> next_layer{0};
     alignas(64) std::atomic<uint64_t> read_ns_sum{0};   // summed over the threads: see LoadStats::read_seconds
     alignas(64) std::atomic<uint64_t> copy_ns_sum{0};
-    std::mutex err_mu;
+    alignas(64) std::atomic<bool> failed{false};
+    alignas(64) std::mutex err_mu;
     std::string err;
+
+    auto record_error = [&](std::string msg) {
+        failed.store(true, std::memory_order_relaxed);
+        next_layer.store(layers, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> g(err_mu);
+        if (err.empty()) err = std::move(msg);
+    };
+
+#ifndef _WIN32
+    // POSIX/Linux: one shared read-only fd with lock-free pread() eliminates per-thread open/close,
+    // fseeko syscalls, and per-thread glibc FILE* stdio buffers across all worker threads.
+    int shared_fd = -1;
+    if (eff_threads > 0) {
+        shared_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (shared_fd < 0) {
+            record_error("cannot open " + path);
+        }
+    }
+    struct FdCloser {
+        int fd;
+        ~FdCloser() { if (fd >= 0) ::close(fd); }
+    } fd_closer{shared_fd};
+#endif
 
     auto worker = [&]() {
         // Only allocate a per-thread staging buffer when scattering into a padded layout (`pad != nullptr`).
-        // For the common packed arena (`pad == nullptr`), fread lands directly in `dst + off + pos`, saving
+        // Use default-initialized `new uint8_t[chunk]` (no zero-fill) since pread/fread overwrites every byte.
+        // For the common packed arena (`pad == nullptr`), reads land directly in `dst + off + pos`, saving
         // `threads * chunk` heap allocation and a full-arena DDR5 memcpy pass.
-        std::vector<uint8_t> buf;
-        if (pad != nullptr) buf.resize((size_t) chunk);
+        std::unique_ptr<uint8_t[]> buf(pad != nullptr ? new uint8_t[(size_t) chunk] : nullptr);
+#ifdef _WIN32
         // One handle per thread, seeked once per layer: a shared handle would need a lock around the seek and
         // would serialise the very thing the threads are here to parallelise.  `fread` on a `FILE*` rather than
         // `std::ifstream`: see the header - MSVC's `basic_filebuf::xsgetn` splits any request larger than
@@ -864,8 +935,7 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
         // the cache should still hold what it can.
         FILE* f = std::fopen(path.c_str(), "rb");
         if (f == nullptr) {
-            std::lock_guard<std::mutex> g(err_mu);
-            err = "cannot open " + path;
+            record_error("cannot open " + path);
             return;
         }
         // A `FILE*` has no destructor that closes it, and this function has early returns below (open, seek and
@@ -874,9 +944,11 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
             FILE* f;
             ~Closer() { if (f != nullptr) std::fclose(f); }
         } closer{f};
+#endif
         uint64_t read_ns = 0, copy_ns = 0;
         for (;;) {
-            const uint64_t L = next_layer.fetch_add(1);
+            if (failed.load(std::memory_order_relaxed)) break;
+            const uint64_t L = next_layer.fetch_add(1, std::memory_order_relaxed);
             if (L >= layers) break;
             if (ready != nullptr)      // the slice must be registered before its pages are touched
                 while (ready->load(std::memory_order_acquire) <= (int) L + 1) std::this_thread::yield();
@@ -884,43 +956,48 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
             uint64_t remaining = layer_bytes[(size_t) L];
             uint64_t pos = 0;
             uint64_t h = 1469598103934665603ull;
+#ifdef _WIN32
             // 64-bit seek: the pack is 42.9 GB, so the 32-bit `fseek` would wrap past 4 GiB
             if (STRATA_FSEEK64(f, off) != 0) {
-                std::lock_guard<std::mutex> g(err_mu);
-                err = "seek to " + std::to_string(off) + " B failed in layer " + std::to_string(L);
+                record_error("seek to " + std::to_string(off) + " B failed in layer " + std::to_string(L));
                 return;
             }
-#if defined(__linux__)
-            if (remaining > 0) (void) posix_fadvise(::fileno(f), (off_t) off, (off_t) remaining, POSIX_FADV_SEQUENTIAL);
+#elif defined(__linux__)
+            if (remaining > 0) (void) posix_fadvise(shared_fd, (off_t) off, (off_t) remaining, POSIX_FADV_SEQUENTIAL);
 #endif
             while (remaining > 0) {
+                if (failed.load(std::memory_order_relaxed)) return;
                 const uint64_t n = remaining < chunk ? remaining : chunk;
-                uint8_t* const read_dst = (pad == nullptr) ? (dst + off + pos) : buf.data();
+                uint8_t* const read_dst = (pad == nullptr) ? (dst + off + pos) : buf.get();
                 const auto t_read = std::chrono::steady_clock::now();
+#ifdef _WIN32
                 const size_t got = std::fread(read_dst, 1, (size_t) n, f);
+                const bool io_err = (got != (size_t) n) && (std::ferror(f) != 0);
+#else
+                bool io_err = false;
+                const size_t got = pread_some(shared_fd, read_dst, (size_t) n, (off_t) (off + pos), io_err);
+#endif
                 read_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
                                std::chrono::steady_clock::now() - t_read).count();
                 // A short read is EOF or an I/O error, never a silent zero fill: say WHERE and HOW SHORT, and
                 // keep going no further - the caller turns this into a refused load, not a wrong answer.
                 if (got != (size_t) n) {
-                    std::lock_guard<std::mutex> g(err_mu);
-                    err = "short read in layer " + std::to_string(L) + ": got " + std::to_string(got) + " of "
-                          + std::to_string(n) + " B at offset " + std::to_string(off + pos)
-                          + (std::ferror(f) != 0 ? " (ferror set)" : "");
+                    record_error("short read in layer " + std::to_string(L) + ": got " + std::to_string(got) + " of "
+                                 + std::to_string(n) + " B at offset " + std::to_string(off + pos)
+                                 + (io_err ? " (ferror set)" : ""));
                     return;
                 }
                 const auto t_copy = std::chrono::steady_clock::now();
                 if (pad != nullptr) {   // the padded layout: a chunk may span blobs, each lands at its own page-aligned start
                     const uint64_t B = pad->blob[(size_t) L], S = pad->stride[(size_t) L];
                     if (B == 0) {
-                        std::lock_guard<std::mutex> g(err_mu);
-                        err = "zero pad blob size in layer " + std::to_string(L);
+                        record_error("zero pad blob size in layer " + std::to_string(L));
                         return;
                     }
                     for (uint64_t q = 0; q < n;) {
                         const uint64_t p = pos + q, bi = p / B, in = p % B;
                         const uint64_t m = std::min<uint64_t>(n - q, B - in);
-                        std::memcpy(dst + pad->dst_off[(size_t) L] + bi * S + in, buf.data() + q, (size_t) m);
+                        std::memcpy(dst + pad->dst_off[(size_t) L] + bi * S + in, buf.get() + q, (size_t) m);
                         q += m;
                     }
                 }
@@ -929,21 +1006,24 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
                                std::chrono::steady_clock::now() - t_copy).count();
 #if defined(__linux__)
                 // this chunk is in the arena now: its file-cache pages are only a second copy.  Advice; a failure is ignored.
-                if (drop_behind) (void) strata::core::page_cache_drop::drop_range(::fileno(f), off + pos, n);
+                if (drop_behind) (void) strata::core::page_cache_drop::drop_range(shared_fd, off + pos, n);
 #endif
                 pos += n;
                 remaining -= n;
             }
             layer_hash[(size_t) L] = h;
         }
-        read_ns_sum.fetch_add(read_ns);
-        copy_ns_sum.fetch_add(copy_ns);
+        read_ns_sum.fetch_add(read_ns, std::memory_order_relaxed);
+        copy_ns_sum.fetch_add(copy_ns, std::memory_order_relaxed);
     };
 
-    std::vector<std::thread> pool;
-    for (int i = 1; i < threads; ++i) pool.emplace_back(worker);
-    worker();
-    for (auto& t : pool) t.join();
+    if (eff_threads > 0 && !failed.load(std::memory_order_relaxed)) {
+        std::vector<std::thread> pool;
+        pool.reserve((size_t) (eff_threads - 1));
+        for (int i = 1; i < eff_threads; ++i) pool.emplace_back(worker);
+        worker();
+        for (auto& t : pool) t.join();
+    }
 
     if (!err.empty()) {
         std::fprintf(stderr, "load_experts: %s\n", err.c_str());
@@ -966,12 +1046,18 @@ namespace {
 constexpr uint64_t kPinnedZen5CacheLine = 64ULL;
 constexpr uint64_t kPinnedMallCapBytes = 52ULL * 1024ULL * 1024ULL;
 
-inline bool pinned_universal_async_prefetch_enabled() {
-    const char* v = std::getenv("STRATA_UNIVERSAL_ASYNC_PREFETCH");
-    if (!v || !*v) return false;
-    return (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
-            std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0 ||
-            std::strcmp(v, "ON") == 0);
+inline bool pinned_universal_async_prefetch_enabled() noexcept {
+    static std::atomic<int> cached{-1};
+    int val = cached.load(std::memory_order_relaxed);
+    if (val < 0) {
+        const char* v = std::getenv("STRATA_UNIVERSAL_ASYNC_PREFETCH");
+        val = (v && *v &&
+               (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
+                std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0 ||
+                std::strcmp(v, "ON") == 0)) ? 1 : 0;
+        cached.store(val, std::memory_order_relaxed);
+    }
+    return val != 0;
 }
 
 inline uint64_t align_down_zen5_cl(uint64_t n) {
@@ -991,25 +1077,27 @@ StreamStats stream_bandwidth(const uint8_t* src, uint64_t bytes, uint64_t chunk,
     if (pinned_universal_async_prefetch_enabled()) {
         // Double-buffered async H2D copy-stream overlap, capped at <= 52 MiB total device window
         // (2 x <= 26 MiB) and 64-byte Zen 5 cache-line aligned transfer chunks; format-agnostic byte accounting.
+        // Single coalesced cudaMalloc halves VRAM allocation & GPUVM page-table overhead.
         const uint64_t half_mall = kPinnedMallCapBytes / 2ULL;
         const uint64_t eff_chunk = std::max<uint64_t>(
             kPinnedZen5CacheLine,
             align_down_zen5_cl(std::min<uint64_t>(chunk, half_mall)));
-        uint8_t* dst[2] = {nullptr, nullptr};
+        const uint64_t slot_stride = (eff_chunk + 255ULL) & ~255ULL;
+        uint8_t* dst_buf = nullptr;
         cudaStream_t streams[2] = {nullptr, nullptr};
-        cudaError_t e = cudaSuccess;
+        cudaError_t e = cudaMalloc(&dst_buf, (size_t) (2ULL * slot_stride));
         for (int i = 0; i < 2 && e == cudaSuccess; ++i) {
-            e = cudaMalloc(&dst[i], (size_t) eff_chunk);
-            if (e == cudaSuccess) e = cudaStreamCreateWithFlags(&streams[i], cudaStreamNonBlocking);
+            e = cudaStreamCreateWithFlags(&streams[i], cudaStreamNonBlocking);
         }
         if (e != cudaSuccess) {
             for (int i = 0; i < 2; ++i) {
                 if (streams[i]) (void) cudaStreamDestroy(streams[i]);
-                if (dst[i]) (void) cudaFree(dst[i]);
             }
+            if (dst_buf) (void) cudaFree(dst_buf);
             st.seconds = -1.0;
             return st;
         }
+        uint8_t* const dst[2] = {dst_buf, dst_buf + slot_stride};
         // Warmup pass: each stream exclusively targets dst[idx], so per-stream FIFO order serializes dst[idx] reuse.
         int idx = 0;
         for (uint64_t off = 0; off < bytes && e == cudaSuccess; off += eff_chunk) {
@@ -1030,7 +1118,7 @@ StreamStats stream_bandwidth(const uint8_t* src, uint64_t bytes, uint64_t chunk,
                 idx ^= 1;
             }
         }
-        // Always drain BOTH streams before freeing dst[i], even if an earlier async submit failed.
+        // Always drain BOTH streams before freeing dst_buf, even if an earlier async submit failed.
         for (int i = 0; i < 2; ++i) {
             const cudaError_t se = cudaStreamSynchronize(streams[i]);
             if (e == cudaSuccess && se != cudaSuccess) e = se;
@@ -1040,8 +1128,8 @@ StreamStats stream_bandwidth(const uint8_t* src, uint64_t bytes, uint64_t chunk,
             : -1.0;
         for (int i = 0; i < 2; ++i) {
             (void) cudaStreamDestroy(streams[i]);
-            (void) cudaFree(dst[i]);
         }
+        (void) cudaFree(dst_buf);
         return st;
     }
     uint8_t* dst = nullptr;

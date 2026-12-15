@@ -7,6 +7,7 @@ import math
 from collections.abc import Mapping, Sequence
 import os
 import re
+import time
 from serve.frontend import CALL_END, CALL_START, FUNC_END, FUNC_START, Event
 
 from serve.server_parts.base import RATE_MIN_SPAN_S
@@ -936,6 +937,73 @@ class ThinkSplit:
             preserve_thinking=self.preserve_thinking,
             reasoning_effort=self.locked_reasoning_effort,
         )
+
+
+class _StreamSpan:
+    """Arrival rate between the first and last observed token groups."""
+
+    def __init__(self):
+        self.first = self.last = None
+        self.initial = self.count = 0
+
+    def add(self, n):
+        self.last = time.perf_counter()
+        if self.first is None:
+            self.first, self.initial = self.last, n
+        self.count += n
+
+    def rate(self):
+        # The first group has no preceding interval. Never extrapolate a
+        # buffered burst into a sustained rate.
+        if self.first is None or self.last - self.first < RATE_MIN_SPAN_S:
+            return None
+        return round((self.count - self.initial) / (self.last - self.first), 1)
+
+
+class StreamTimings:
+    """Track visible output at the parser boundary, without retaining or re-tokenizing the reply.
+
+    Only native tokens feed this counter: EOS, forced separators and retries'
+    injected text are not answer tokens. A split UTF-8 character or a held stop
+    prefix counts when released, not each time the parser is polled.
+    """
+
+    def __init__(self, started):
+        self.started = started
+        self.answer, self.think = _StreamSpan(), _StreamSpan()
+        self.pending = 0
+
+    def token(self, events, piece, parser):
+        self.pending += 1
+        if events:
+            self.release(events)
+        elif piece and (parser.state != "content" or getattr(parser, "lead", False)):
+            self.pending = 0  # hidden control bytes or newlines immediately after </think>
+
+    def release(self, events):
+        if not self.pending:
+            return
+        # One token can end reasoning and begin a reply; count it once,
+        # on the visible side of the boundary.
+        span = None
+        for ev in events:
+            if ev.kind == "content" and ev.text:
+                span = self.answer
+                break
+            if ev.kind == "reasoning" and ev.text:
+                span = self.think
+        if span is not None:
+            span.add(self.pending)
+        self.pending = 0
+
+    def fields(self, last):
+        # Keep native decode/per-token clocks intact. The channel rates are
+        # observed delivery, TTFA includes the queue, and effective answer
+        # speed uses *all* native decode time including the hidden work.
+        decode = _finite_pos(last.get("decode_ms"))
+        return {"ttfa_ms": None if self.answer.first is None else round((self.answer.first - self.started) * 1000, 1),
+                "answer_tok_s": self.answer.rate(), "think_tok_s": self.think.rate(),
+                "effective_answer_tok_s": _tok_s(self.answer.count, decode, min_tokens=0)}
 
 
 def think_split_metrics(

@@ -66,13 +66,15 @@ void Verifier::pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_
     SessionState& ss = *ss_;
     fl_ple_ = ss.ple.ready() && ple_stage();
     if (fl_ple_) {
+        const bool batch_prefetch = env_on("STRATA_PLE_BATCH_PREFETCH");
         int32_t prev[2] = {ple_prev[0], ple_prev[1]};
         for (int t = 0; t < T; ++t) {
             ngram_rows(&tokens[t], prev, 1, ss.ple.consts, pl_ple_rows_.data() + t * PLE_N_HEADS);
             prev[0] = prev[1];
             prev[1] = tokens[t];
-            ss.ple.table->prefetch_rows(pl_ple_rows_.data() + t * PLE_N_HEADS);
+            if (!batch_prefetch) ss.ple.table->prefetch_rows(pl_ple_rows_.data() + t * PLE_N_HEADS);
         }
+        if (batch_prefetch) ss.ple.table->prefetch_batch(pl_ple_rows_.data(), (size_t) T);
     }
     pl_prev_[0] = ple_prev[0];
     pl_prev_[1] = ple_prev[1];
@@ -111,7 +113,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     const Clock::time_point t0 = Clock::now();
     last_batch_ = false;
-    split_logits_materialized_ = false;
+    begin_head_replay(exec_[sl][T]);
     bool staged = pl_prestaged_ && last_t_ == T && last_pos0_ == pos0;
     for (int t = 0; staged && t < T; ++t) staged = last_tokens_[t] == tokens[t];
     if (staged && ss.ple.ready() && ple_stage())
@@ -134,7 +136,10 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
     if (fl_prof_ && !prof_h_.empty()) (void) cudaMemcpyAsync(prof_pin_, prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost, cs_);
-    if (cudaEventRecord(ev_done_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }
+    if (cudaEventRecord(ev_done_, cs_) != cudaSuccess) {
+        err = "verify: event record failed" + released_note(release_gpu_waits(5000));
+        return false;
+    }
     fl_active_ = true;
     fl_since_ms_ = fl_flush_ms_ = fl_launch_ms_ = now_ms();
     return true;
@@ -164,7 +169,10 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
     auto gather_ple = [&]() -> bool {
         if (!fl_ple_) return true;
         const Clock::time_point tp = Clock::now();
-        if (!ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, err)) return false;
+        if (!ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, err)) {
+            err += released_note(release_gpu_waits(5000));
+            return false;
+        }
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
         ms_host += ms_since(tp);
@@ -229,10 +237,12 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
             *(volatile uint32_t*) h_flagA_ = want;
             raise_flag_b_ordered(want);   // behind any copy still queued from an earlier layer
         }
-        if (fl_k_ == 0 && !gather_ple()) return -1;
+        const bool stage_ple = fl_k_ == 0 && fl_ple_;
+        const double pool_ms = stage_ple ? ms_since(b) : 0.0;
+        if (stage_ple && !gather_ple()) return -1;
         verify_write_doorbell((volatile uint32_t*) h_flag_, want);
         ++fl_k_;
-        ms_pool += ms_since(b);
+        ms_pool += stage_ple ? pool_ms : ms_since(b);
         fl_since_ms_ = fl_flush_ms_ = now_ms();
     }
     return 1;
@@ -277,7 +287,6 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     bool lora_applied = false;
     if (lm_head_lora_runtime().ready) {
         ensure_full_logits(T, false);
-        ensure_head_logits(T);
         if (!lm_head_lora_apply_device(lm_head_lora_runtime(), head_mixed_, head_logits_, T,
                                        g.n_embd, n_vocab_, cs_, lora_applied, err))
             return false;
@@ -312,9 +321,7 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
         while ((q = cudaEventQuery(ev_commit_)) == cudaErrorNotReady) strata_cpu_pause();
         if (q != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(q); return false; }
     }
-    h_commit_[0] = n_keep;
-    h_commit_[1] = n_keep - 1;
-    for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
+    prepare_verify_commit_words(h_commit_, max_t_, n_keep, last_pos0_, false);
     std::atomic_thread_fence(std::memory_order_seq_cst);
 #if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
     strata_store_fence();
@@ -324,10 +331,7 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
     if (cudaEventRecord(ev_commit_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }
     commit_live_ = true;
     if (ple_stage())
-        for (int t = 0; t < n_keep; ++t) {
-            ss_->ple_prev[0] = ss_->ple_prev[1];
-            ss_->ple_prev[1] = last_tokens_[t];
-        }
+        advance_verify_ple_history(ss_->ple_prev, last_tokens_, n_keep);
     ms_commit += ms_since(t0);
     return true;
 }

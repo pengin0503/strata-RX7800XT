@@ -395,10 +395,59 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _setup_module():
+    """Only this installation's setup.py, never an unrelated 'setup' from the working directory."""
+    import importlib.util
+    import sys
+    path = Path(__file__).resolve().parents[1] / "setup.py"
+    module = sys.modules.get("setup")
+    try:
+        if not getattr(module, "__file__", None) or Path(module.__file__).resolve() != path:
+            spec = importlib.util.spec_from_file_location("strata_setup_for_transfer", path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+    except (Exception, SystemExit):                       # a package without setup.py uses one stream
+        return None
+    return module if hasattr(module, "DownloadCancelled") and hasattr(module, "parallel_download") else None
+
+
+def _engine_ranges(location: str, partial: Path, size: int, progress, cancel, what: str, enabled: bool) -> bool:
+    """Fill in place, or leave a contiguous prefix for the serial downloader.
+
+    A stopped range transfer may have holes even when stat reports the full size.
+    Handle its piece list before *any* size check, including after an opt-out.
+    """
+    pieces = partial.with_name(partial.name + ".chunks")
+    if not pieces.is_file() and (not enabled or partial.exists()):
+        return False                                    # in particular, keep an older one-stream resume
+    setup = _setup_module()
+    if setup is None:
+        if pieces.is_file():                            # cannot interpret an incomplete piece map safely
+            partial.unlink(missing_ok=True)
+            pieces.unlink()
+            partial.with_name(partial.name + ".src").unlink(missing_ok=True)
+        return False
+    whole = False
+    conns = setup.dl_connections()
+    if enabled and conns > 1 and size >= setup.DL_MIN_PARALLEL and kind_of(location) in ("http", "https"):
+        check_url_policy(location)
+        try:
+            whole = setup.parallel_download(location, partial, size, what, conns, partial.name,
+                                              progress=progress, cancel=cancel, quiet=True)
+        except setup.DownloadCancelled:
+            raise Cancelled() from None
+        except setup.DownloadFailed as exc:
+            raise Interrupted(str(exc), resumable=pieces.is_file()) from None
+    if not whole:
+        setup._single_ready(partial)
+    partial.with_name(partial.name + ".src").unlink(missing_ok=True)
+    return whole
+
+
 def download(location: str, partial: Path, *, size: int, sha256: str,
              progress: Callable[[int, int], None] | None = None,
              cancel: threading.Event | None = None, timeout: float = 60, what: str | None = None,
-             say: Callable[[str], None] | None = None) -> Path:
+             say: Callable[[str], None] | None = None, parallel_engine: bool | None = None) -> Path:
     """Fetch `location` into `partial` (resuming what is there) and return it once it has exactly `size` bytes and the
     SHA-256 `sha256`. An interrupted transfer keeps the partial file (`TransferError.resumable`); a complete file with the
     wrong hash is deleted, because resuming cannot repair it.
@@ -411,11 +460,17 @@ def download(location: str, partial: Path, *, size: int, sha256: str,
         raise TransferError(f"invalid expected size {size!r}")
     partial = Path(partial)
     partial.parent.mkdir(parents=True, exist_ok=True)
+    whole = False
+    if parallel_engine is not None:                      # False: an engine may resume after an opt-out; None: other callers
+        try:
+            whole = _engine_ranges(location, partial, size, progress, cancel, what or "the engine", parallel_engine)
+        except (OSError, http.client.HTTPException) as exc:
+            raise Interrupted(f"the download of {partial.name} was interrupted ({exc})", resumable=partial.exists()) from None
     have = _file_size(partial)
-    if have > size:
+    if not whole and have > size:
         partial.unlink()
         have = 0
-    if have < size:
+    if not whole and have < size:
         what = what or "the download"
         clock = netpolicy.StallClock()
         first = True
@@ -444,7 +499,7 @@ def download(location: str, partial: Path, *, size: int, sha256: str,
                     raise Cancelled()
             else:
                 time.sleep(netpolicy.RETRY_GAP_S)
-    elif progress:
+    elif progress and not whole:
         progress(size, size)
     final = partial.stat().st_size
     if final != size:

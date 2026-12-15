@@ -17,6 +17,7 @@
 #include "../src/quant/sk_tiers.hpp"
 #include "../src/kernels/cpu/tq_states.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -420,13 +421,15 @@ void test_tq_avx512_parity(std::mt19937& rng) {
             }
         }
 
-        // Edge case: n == 0 zeros outputs safely
+        // Invalid pointers are rejected; valid empty products overwrite with zero.
         {
             std::vector<float> zbuf(kRows, 9.9f);
             float* op[1] = {zbuf.data()};
             tq::tq_detail::tq_rows_avx512(kb, table.data(), nullptr, row_bytes, 0, aptrs, 1, op, 0, kRows);
-            bool all_zero = true;
-            for (float v : zbuf) all_zero = all_zero && (v == 0.0f);
+            const bool untouched = std::all_of(zbuf.begin(), zbuf.end(), [](float v) { return v == 9.9f; });
+            CHECK(untouched, "tq_rows_avx512 kb=%d null weights modified outputs", kb);
+            tq::tq_detail::tq_rows_avx512(kb, table.data(), w.data(), row_bytes, 0, aptrs, 1, op, 0, kRows);
+            const bool all_zero = std::all_of(zbuf.begin(), zbuf.end(), [](float v) { return v == 0.0f; });
             CHECK(all_zero, "tq_rows_avx512 kb=%d n=0 did not zero outputs", kb);
         }
 

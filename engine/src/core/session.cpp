@@ -17,6 +17,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -182,7 +183,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // owns the RoPE table that the others - and the prefill staging identity, and the MTP drafter - borrow.
     const uint64_t first = qsa_state_bytes(g, max_cells, true), rest = qsa_state_bytes(g, max_cells, false);
     s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
-    s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
+    s.qsa_states = g.n_qsa_layers() > 0 ? new QsaState[(size_t) g.n_qsa_layers()]() : nullptr;
     s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
 
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
@@ -251,7 +252,8 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
         cudaMemsetAsync(s.block.R, 0, (size_t) g.hc * g.n_embd * 4, cs);
     }
     // every owned GDN layer's recurrence and conv history
-    cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
+    if (s.gdn_alloc > 0)
+        cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
     // and every owned QSA layer's cache and indexer
     for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);
     // **AND THE PLE'S CONV HISTORY AND TOKEN WINDOW.**  A sequence that started with a warm history would
@@ -278,11 +280,17 @@ void gdn_point_at(const ModelGeometry& g, int64_t layer, SessionState& s) {
 /// The per-token staging every QSA layer's captured H2D reads FROM.  Must run before each replay: the graphs
 /// captured the SOURCE POINTER, not the value, and that is exactly why the buffers are pinned and fixed.
 void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s) {
+    if (s.qsa_alloc <= 0) return;
     const strata::kernels::QsaShapes sh = qsa_shapes(g);
-    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+    const int32_t p = (int32_t) (pos_base + pos);
+    const size_t n_head = (size_t) g.n_head;
+    QsaState& q0 = s.qsa_states[s.qsa_ord0];
+    qsa_step_fill(q0.host_step, pos, sh);
+    std::fill_n(q0.host_pos, n_head, p);
+    const strata::kernels::QsaTokenLayout token(g.n_head);
+    for (int64_t j = 1; j < s.qsa_alloc; ++j) {
         QsaState& q = s.qsa_states[s.qsa_ord0 + j];
-        qsa_step_fill(q.host_step, pos, sh);
-        for (int64_t h = 0; h < g.n_head; ++h) q.host_pos[h] = (int32_t) (pos_base + pos);
+        std::memcpy(q.host_pos, q0.host_pos, token.words * sizeof(int32_t));
     }
 }
 
@@ -311,6 +319,17 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
         gr.captured = false;
     };
 
+    // Reuse one non-blocking capture stream across all layers (avoids 2*L..9*L stream/HSA queue churn).
+    struct CaptureStreamGuard {
+        cudaStream_t s = nullptr;
+        ~CaptureStreamGuard() { if (s != nullptr) cudaStreamDestroy(s); }
+    } cap_stream;
+    if (layer_lo < layer_hi && cudaStreamCreateWithFlags(&cap_stream.s, cudaStreamNonBlocking) != cudaSuccess) {
+        cleanup_capture();
+        err = "session_capture: stream create failed";
+        return false;
+    }
+
     int64_t qsa_index = s.qsa_ord0;
     for (int64_t l = layer_lo; l < layer_hi; ++l) {
         gdn_point_at(g, l, s);
@@ -323,13 +342,8 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
         // `moe_combine` needs the pool's answer and the pool needs the router's.
         auto capture = [&](bool post, cudaGraphExec_t* out, const char* what, int half = 0,
                            int stage_prefix = 0) -> bool {
-            cudaStream_t cs = nullptr;
-            if (cudaStreamCreate(&cs) != cudaSuccess) {
-                err = std::string("session_capture: stream create failed");
-                return false;
-            }
+            cudaStream_t cs = cap_stream.s;
             if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
-                cudaStreamDestroy(cs);
                 err = "session_capture: begin failed at layer " + std::to_string(l);
                 return false;
             }
@@ -343,7 +357,6 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
                                                   half, stage_prefix);
             cudaGraph_t graph = nullptr;
             const cudaError_t ce = cudaStreamEndCapture(cs, &graph);
-            cudaStreamDestroy(cs);
             if (!ok) {
                 if (graph != nullptr) cudaGraphDestroy(graph);
                 err = "session_capture: " + std::string(what) + " layer " + std::to_string(l) + ": " + err;
@@ -630,8 +643,8 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
     constexpr const char* kLoopTag = "session_loop: ";
     if (!launch_pre(0, kLoopTag, err)) return false;
 
+    auto t_launch = std::chrono::steady_clock::now();
     for (int64_t l = 0; l < g.n_layers; ++l) {
-        const auto t_launch = std::chrono::steady_clock::now();
         bool mid_graph = false;
         if (!poll_doorbell(s.db, probe, ++expected, l, kLoopTag, err, &mid_graph)) return false;
         if (mid_graph) ++gr.rings_mid_graph;
@@ -655,7 +668,9 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
             return false;
         }
         if (l + 1 < g.n_layers && !launch_pre(l + 1, kLoopTag, err)) return false;
-        gr.ms_host += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ring).count();
+        const auto t_end = std::chrono::steady_clock::now();
+        gr.ms_host += std::chrono::duration<double, std::milli>(t_end - t_ring).count();
+        t_launch = t_end;
     }
     if ((!overlap || dump_layers != nullptr) && cudaStreamSynchronize(cs) != cudaSuccess) {
         err = "session_loop: final sync";

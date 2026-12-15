@@ -5,11 +5,11 @@ description: Strictly separated Dual-OS (Ubuntu 24.04.5 LTS vs Windows 11) ROCm 
 
 # Dual-OS & Shared Hard Invariants (`pengin0503/strata-RX7800XT`)
 
-## 1. Strict OS Separation Rule
+## 1. Linux-only development; strict historical OS separation
 
 **NEVER merge, unify, average, or cross-apply numeric caps, runtime flags, or benchmark baselines between Windows 11 and Ubuntu 24.04.5 LTS.**
 
-- Identify the active OS before running any build, benchmark, or config change.
+- Windows support is retired. Prioritize Ubuntu gfx1101 for builds, benchmarks and validation. Preserve Linux CUDA (RTX 3060 `sm_86`), Multi-GPU / Split-Engine, CPU AVX2 and portable fallbacks; Windows values below are historical records, not current requirements.
 - Tag every measurement, ledger row, and commit/PR note with the exact OS (and display topology on Ubuntu).
 
 ## 2. Stock-Clocked Hardware Baseline
@@ -31,7 +31,7 @@ description: Strictly separated Dual-OS (Ubuntu 24.04.5 LTS vs Windows 11) ROCm 
 - **Host Memory Policy**: `vm.swappiness=0`, Swap=`0`, 2 MiB HugePages / `mlock`.
 - **Model Storage**: Windows NTFS `K:\Models` (`nvme1n1`) mounted **read-only** at `/mnt/win-k-models`. Never write to `/mnt/win-k-models`.
 
-## 4. Windows 11 + TheRock ROCm 10.2 Profile
+## 4. Historical Windows 11 + TheRock ROCm 10.2 Profile (not supported)
 
 - **Toolchain**: TheRock ROCm 10.2 at `K:\Strata\.rocm-win`.
 - **Driver Stack**: WDDM (subject to 2s TDR).
@@ -55,6 +55,6 @@ description: Strictly separated Dual-OS (Ubuntu 24.04.5 LTS vs Windows 11) ROCm 
     - Hard cap (reject above): `0.006`
 - **Repository & Scope Guards**:
   - Primary branch: `rx7800xt-opt`; use the current task branch for experiments.
-  - No GitHub Releases or git tags. Do not build CUDA, SYCL, or Metal backends.
-  - **Engine scope**: No protected source paths. Inkling is frozen and low priority, not prohibited. Linux-only redesign is permitted; Windows is a historical/fallback reference, not a compatibility gate. Ubuntu VRAM caps are reference settings and may be safely retuned using measured headroom.
+  - No GitHub Releases or git tags. Default gfx1101 build keeps CUDA, SYCL and Metal off; Linux CUDA compatibility checks are allowed when relevant. Do not remove Linux CUDA or split-engine paths as part of Windows retirement.
+  - **Engine scope**: No protected source paths. Inkling is frozen and low priority, not prohibited. Linux-only redesign is permitted; Windows is a historical reference only, not a fallback or compatibility gate. Ubuntu VRAM caps are reference settings and may be safely retuned using measured headroom.
   - **Protected history & evidence**: Never delete `docs/bench-results/`, `docs/history/`, `docs/research/`, or `PROGRESS.md`.

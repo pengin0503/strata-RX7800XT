@@ -26,7 +26,9 @@ test('nothing lost: no note; lost pictures are named for the model', () => {
 
 test('the chat send reads earlier pictures through readHistoryPictures and no longer throws for a missing one', () => {
   const store = src('lib/store.ts');
-  assert.match(store, /readHistoryPictures\(included,photoData\)/);
-  assert.doesNotMatch(store, /image_url:\{url:\(await photoData\(photo\)\)\.url\}/, 'the history must not read a picture with a call that throws and ends the send');
-  assert.match(store, /Some earlier pictures are missing/);
+  assert.match(store, /const \{\s*found,\s*lost\s*\} = await readHistoryPictures\(included,\s*photoData\)/);
+  assert.match(store, /found\.map\(f => \(\{ type: 'image_url', image_url: \{ url: f\.url \}/);
+  assert.doesNotMatch(store, /image_url:\s*\{\s*url:\s*\(await photoData\(photo\)\)\.url\s*\}/, 'a missing picture must not end the send');
+  assert.match(store, /lostPicturesNote\(lost\)/);
+  assert.match(store, /if \(missing\) pushToast\('warn', 'Some earlier pictures are missing'/);
 });

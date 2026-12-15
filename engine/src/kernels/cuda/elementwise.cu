@@ -1,5 +1,6 @@
 // src/kernels/cuda/elementwise.cu - P2.S5 + PR #19 W2-04: Wave32-tuned glue kernels.
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/mapped_copy_grid.hpp"
 #include "strata/kernels/dp4a.hpp"
 
 #include "strata/kernels/bf16_bits.hpp"
@@ -374,6 +375,7 @@ copy_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* src, in
         dst[i] = const_cast<const float4*>(src)[i];
 }
 
+template <bool MaskHits>
 __global__ void STRATA_EW_LAUNCH_BOUNDS(128, 4)
 copy_rows_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t row4,
                              const int32_t* __restrict__ hit_rows, const int32_t* __restrict__ count,
@@ -394,8 +396,10 @@ copy_rows_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* sr
             __threadfence_system();
         }
         int h = 0;
-        const int c = *count;
-        for (int i = 0; i < c; ++i) h |= hit_rows[i] == row;
+        if constexpr (MaskHits) {
+            const int c = *count;
+            for (int i = 0; i < c; ++i) h |= hit_rows[i] == row;
+        }
         hit = h;
     }
     __syncthreads();  // Full VMEM/system-fence visibility required before reading host-mapped src
@@ -458,11 +462,7 @@ copy_i32_from_mapped_kernel(int32_t* __restrict__ dst, const volatile int32_t* s
 
 struct MappedCopies { MappedCopy c[8]; };
 
-__global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 4)
-copy_from_mapped_multi_kernel(MappedCopies a) {
-    const MappedCopy c = a.c[blockIdx.y];
-    const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t st = (int64_t) gridDim.x * blockDim.x;
+__device__ __forceinline__ void copy_mapped_range(MappedCopy c, int64_t i0, int64_t st) {
     if ((c.words & 3) == 0 && ((uintptr_t) c.dst & 15u) == 0u && ((uintptr_t) c.src & 15u) == 0u) {
         const volatile float4* s = (const volatile float4*) c.src;
         for (int64_t i = i0; i < (c.words >> 2); i += st) ((float4*) c.dst)[i] = const_cast<const float4*>(s)[i];
@@ -470,6 +470,26 @@ copy_from_mapped_multi_kernel(MappedCopies a) {
         const volatile int32_t* s = (const volatile int32_t*) c.src;
         for (int64_t i = i0; i < c.words; i += st) ((int32_t*) c.dst)[i] = s[i];
     }
+}
+
+__global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 4)
+copy_from_mapped_packed_kernel(MappedCopies a, MappedCopyGrid g) {
+    unsigned slot = 0;
+    while (slot < 7 && blockIdx.x >= g.end[slot]) ++slot;
+    const unsigned first = slot ? g.end[slot - 1] : 0;
+    const int64_t i0 = (int64_t) (blockIdx.x - first) * blockDim.x + threadIdx.x;
+    const int64_t st = (int64_t) (g.end[slot] - first) * blockDim.x;
+    copy_mapped_range(a.c[slot], i0, st);
+}
+
+template <bool Compact>
+__global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 4)
+copy_from_mapped_multi_kernel(MappedCopies a, MappedGrid grid) {
+    MappedGrid::Slice slice{(int) blockIdx.y, (int) blockIdx.x, (int) gridDim.x};
+    if constexpr (Compact) slice = grid.locate((int) blockIdx.x);
+    const MappedCopy c = a.c[slice.copy];
+    copy_mapped_range(c, (int64_t) slice.local * blockDim.x + threadIdx.x,
+                      (int64_t) slice.width * blockDim.x);
 }
 
 template <bool Bf16>
@@ -571,7 +591,7 @@ void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t w
                            const int32_t* count, void* stream) {
     if (rows <= 0 || width <= 0) return;
     require_aligned_f4("copy_rows_from_mapped", dst, src, width);
-    copy_rows_from_mapped_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
+    copy_rows_from_mapped_kernel<true><<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
         (float4*) dst, (const volatile float4*) src, width >> 2, hit_rows, count);
     check_launch("copy_rows_from_mapped");
 }
@@ -580,9 +600,19 @@ void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* ds
                                  int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream) {
     if (rows <= 0 || width <= 0) return;
     require_aligned_f4("copy_rows_from_mapped_after", dst, src, width);
-    copy_rows_from_mapped_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
+    copy_rows_from_mapped_kernel<true><<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
         (float4*) dst, (const volatile float4*) src, width >> 2, hit_rows, count, (const volatile uint32_t*) flag, value);
     check_launch("copy_rows_from_mapped_after");
+}
+
+void copy_unmasked_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* dst, const float* src,
+                                         int64_t rows, int64_t width, void* stream) {
+    if (rows <= 0 || width <= 0) return;
+    require_aligned_f4("copy_unmasked_rows_from_mapped_after", dst, src, width);
+    copy_rows_from_mapped_kernel<false><<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
+        (float4*) dst, (const volatile float4*) src, width >> 2, nullptr, nullptr,
+        (const volatile uint32_t*) flag, value);
+    check_launch("copy_unmasked_rows_from_mapped_after");
 }
 
 void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
@@ -642,14 +672,35 @@ void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
         return;
     }
     MappedCopies a{};
-    int64_t most = 0;
+    MappedGrid grid{};
+    int widest = 0;
     for (int i = 0; i < n; ++i) {
         a.c[i] = copies[i];
-        if (copies[i].words > most) most = copies[i].words;
+        const int start = grid.total;
+        grid.add(i, copies[i].words);
+        if (grid.total - start > widest) widest = grid.total - start;
     }
-    const int64_t units = (most + 3) / 4;
-    const unsigned bx = (unsigned) ((units + 255) / 256 < 32 ? (units + 255) / 256 : 32);
-    copy_from_mapped_multi_kernel<<<dim3(bx < 1 ? 1 : bx, (unsigned) n), THREADS, 0, (cudaStream_t) stream>>>(a);
+    if (!grid.total) return;
+    const char* packed = std::getenv("STRATA_MTP_MULTI_COPY_PACK_GRID");
+    if (packed && packed[0] == '1' && packed[1] == '\0') {
+        int64_t most = 0;
+        for (int i = 0; i < n; ++i)
+            if (copies[i].words > most) most = copies[i].words;
+        const int64_t units = (most + 3) / 4;
+        const unsigned bx = (unsigned) ((units + 255) / 256 < 32 ? (units + 255) / 256 : 32);
+        const unsigned legacy_blocks = (bx < 1 ? 1 : bx) * (unsigned) n;
+        const MappedCopyGrid g = mapped_copy_grid(copies, n, THREADS);
+        if (g.blocks && g.blocks < legacy_blocks) {
+            copy_from_mapped_packed_kernel<<<g.blocks, THREADS, 0, (cudaStream_t) stream>>>(a, g);
+            check_launch("copy_from_mapped_packed");
+            return;
+        }
+    }
+    // Keep the direct 2-D dispatch for equal sizes, especially tiny inputs.
+    if (grid.total == widest * n)
+        copy_from_mapped_multi_kernel<false><<<dim3(widest, n), THREADS, 0, (cudaStream_t) stream>>>(a, grid);
+    else
+        copy_from_mapped_multi_kernel<true><<<grid.total, THREADS, 0, (cudaStream_t) stream>>>(a, grid);
     check_launch("copy_from_mapped_multi");
 }
 

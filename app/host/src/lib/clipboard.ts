@@ -25,9 +25,12 @@ function legacyCopy(text: string): boolean {
 }
 
 export async function copyText(text: string, label: string, deps: ClipboardDeps): Promise<boolean> {
-  const clipboard = deps.clipboard === undefined ? (typeof navigator === 'undefined' ? null : navigator.clipboard) : deps.clipboard;
   let done = false;
-  try { if (clipboard && typeof clipboard.writeText === 'function') { await clipboard.writeText(text); done = true; } } catch { /* the fallback is next */ }
+  try {
+    // Some embedded views deny access to the clipboard property itself.
+    const clipboard = deps.clipboard === undefined ? (typeof navigator === 'undefined' ? null : navigator.clipboard) : deps.clipboard;
+    if (clipboard && typeof clipboard.writeText === 'function') { await clipboard.writeText(text); done = true; }
+  } catch { /* the fallback is next */ }
   if (!done) { try { done = (deps.legacyCopy ?? legacyCopy)(text); } catch { done = false; } }
   if (done) deps.toast('success', 'Copied', label);
   else deps.toast('warn', 'Couldn’t copy', 'Select the text and copy it with Ctrl+C.');

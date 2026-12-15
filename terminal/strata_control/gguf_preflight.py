@@ -17,6 +17,7 @@ from tools.gguf_reader import BLOCK_GEOMETRY, GGML_TYPES
 
 MAX_HEADER_BYTES = 64 * 1024 * 1024
 MAX_METADATA_KEYS = 4096
+HINT_HEADER_BYTES = 1024 * 1024
 MAX_STRING_BYTES = 1024 * 1024
 MAX_ARRAY_ITEMS = 500_000
 MAX_TENSORS = 100_000
@@ -27,11 +28,16 @@ PRESENCE_KEYS = {"tokenizer.ggml.tokens", "tokenizer.ggml.merges"}
 
 
 class _Reader:
-    def __init__(self, stream, size: int):
+    def __init__(self, stream, size: int, *, limit: int | None = None):
         self.stream, self.size, self.used = stream, size, 0
+        self.limit = min(size, MAX_HEADER_BYTES if limit is None else limit)
+
+    @property
+    def remaining(self) -> int:
+        return self.limit - self.used
 
     def take(self, count: int) -> bytes:
-        if count < 0 or self.used + count > min(self.size, MAX_HEADER_BYTES):
+        if count < 0 or count > self.remaining:
             raise ProfileError("GGUF metadata exceeds the bounded inspection limit", 5)
         data = self.stream.read(count)
         if len(data) != count:
@@ -40,7 +46,7 @@ class _Reader:
         return data
 
     def skip(self, count: int) -> None:
-        if count < 0 or self.used + count > min(self.size, MAX_HEADER_BYTES):
+        if count < 0 or count > self.remaining:
             raise ProfileError("GGUF metadata exceeds the bounded inspection limit", 5)
         self.stream.seek(count, os.SEEK_CUR)
         self.used += count
@@ -51,7 +57,7 @@ class _Reader:
     def u64(self) -> int:
         return struct.unpack("<Q", self.take(8))[0]
 
-    def string(self, *, capture: bool = False) -> str | None:
+    def string(self, *, capture: bool = False, errors: str = "strict") -> str | None:
         size = self.u64()
         if size > MAX_STRING_BYTES:
             raise ProfileError("GGUF metadata string is too large to inspect", 5)
@@ -59,7 +65,7 @@ class _Reader:
             self.skip(size)
             return None
         try:
-            return self.take(size).decode("utf-8")
+            return self.take(size).decode("utf-8", errors)
         except UnicodeError:
             raise ProfileError("GGUF metadata has invalid UTF-8", 5) from None
 
@@ -106,6 +112,65 @@ class _Reader:
         return None
 
 
+def model_metadata_hints(path, *, architecture_only: bool = False) -> dict | None:
+    """Read local identification hints without copying a fixed MiB or reading tokenizer words.
+
+    Both existing lightweight users keep their limits and interpretation. The retired-model
+    check stops at 64 keys or an array; drafting looks at up to 4096 keys and can skip array
+    bodies. This is not a payload/import validation and deliberately stops at the vocabulary count.
+    """
+    facts = {"arch": None, "layers": None, "hidden": None, "vocab": None}
+    try:
+        with open(path, "rb") as stream:
+            details = os.fstat(stream.fileno())
+            if not stat.S_ISREG(details.st_mode):
+                return None
+            reader = _Reader(stream, details.st_size, limit=HINT_HEADER_BYTES)
+            if reader.take(4) != b"GGUF":
+                return None
+            reader.skip(12)  # version and tensor count are not prerequisites for these hints
+            keys = reader.u64()
+            for _ in range(min(keys, 64 if architecture_only else MAX_METADATA_KEYS)):
+                key = reader.string(capture=True, errors="replace")
+                kind = reader.u32()
+                if kind == 8:
+                    wanted = key == "general.architecture"
+                    value = reader.string(capture=wanted, errors="replace")
+                    if wanted:
+                        facts["arch"] = value
+                        if architecture_only:
+                            return facts
+                elif kind in (4, 5) and not architecture_only and key.endswith((".block_count", ".embedding_length")):
+                    value = struct.unpack("<I" if kind == 4 else "<i", reader.take(4))[0]
+                    facts["layers" if key.endswith(".block_count") else "hidden"] = value
+                elif kind in SCALAR_BYTES:
+                    size = SCALAR_BYTES[kind]
+                    if size > reader.remaining:
+                        break
+                    reader.skip(size)
+                elif kind == 9 and not architecture_only:
+                    element_type, count = reader.u32(), reader.u64()
+                    if key == "tokenizer.ggml.tokens":
+                        facts["vocab"] = count
+                        break
+                    if element_type in SCALAR_BYTES:
+                        size = count * SCALAR_BYTES[element_type]
+                        if size > reader.remaining:
+                            break
+                        reader.skip(size)
+                    elif element_type == 8:
+                        if count > reader.remaining // 8:
+                            break
+                        reader.skip_strings(count)
+                    else:
+                        break
+                else:
+                    break
+    except (ProfileError, OSError, TypeError, ValueError, OverflowError, MemoryError, struct.error):
+        return None
+    return facts
+
+
 def real_model_file(path: Path) -> Path:
     """The regular file a model path stands for. A model file the person picked can be a link (a Hugging Face cache snapshot, an
     Ollama blob, a shortcut to a bigger drive): it is followed here, once, and the target is what gets opened. Strata's own state files
@@ -146,7 +211,7 @@ def general_name(path: Path) -> str | None:
     return None
 
 
-def tensor_types(path: Path) -> dict[str, int]:
+def tensor_types(path: Path, *, shapes: dict[str, tuple[int, ...]] | None = None) -> dict[str, int]:
     """name -> GGML type of every tensor in one GGUF v3 shard's directory (a link to one is followed), read within the same bounds as
     inspect_metadata; the metadata values are skipped. For the Qwen3.6 loader check (strata_control/q36_types.py)."""
     try:
@@ -176,7 +241,10 @@ def tensor_types(path: Path) -> dict[str, int]:
                 dimensions = reader.u32()
                 if not 1 <= dimensions <= 8:
                     raise ProfileError("GGUF tensor dimension count is invalid", 5)
-                reader.skip(8 * dimensions)
+                if shapes is None:
+                    reader.skip(8 * dimensions)
+                else:
+                    shapes[name] = tuple(reader.u64() for _ in range(dimensions))
                 out[name] = reader.u32()
                 reader.skip(8)
             return out

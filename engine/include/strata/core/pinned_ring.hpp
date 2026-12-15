@@ -51,27 +51,10 @@ public:
         if (cudaGetDevice(&cur) != cudaSuccess) { cudaGetLastError(); return nullptr; }
         if (dev_ < 0) dev_ = cur;
         if (cur != dev_) return nullptr;   // a ring is for one device
-        Slot& sl = slots_[next_];
-        next_ = (next_ + 1) % kSlots;
-        if (sl.pending) {                  // the copy that last read this slot is done before it is refilled
-            sl.pending = false;
-            if (cudaEventSynchronize(sl.ev) != cudaSuccess) { cudaGetLastError(); return nullptr; }
-        }
-        if (sl.cap < bytes) {
-            if (sl.p) { cudaFreeHost(sl.p); sl.p = nullptr; sl.cap = 0; }   // idle: its last copy was waited for above
-            const size_t cap = bytes < kMinCap ? kMinCap : bytes;
-            if (cudaHostAlloc(&sl.p, cap, cudaHostAllocPortable) != cudaSuccess) {
-                cudaGetLastError();
-                sl.p = nullptr;
-                return nullptr;
-            }
-            sl.cap = cap;
-        }
-        if (sl.ev == nullptr && cudaEventCreateWithFlags(&sl.ev, cudaEventDisableTiming) != cudaSuccess) {
-            cudaGetLastError();
-            sl.ev = nullptr;
-            return nullptr;
-        }
+        const int chosen = choose_slot(bytes);
+        Slot& sl = slots_[chosen];
+        next_ = (chosen + 1) % kSlots;
+        if (!wait_slot(sl) || !ensure_slot(sl, bytes)) return nullptr;
         acquired_ = &sl;
         return sl.p;
     }
@@ -81,15 +64,21 @@ public:
         acquired_ = nullptr;
         cudaError_t e = cudaMemcpyAsync(dst, stage, bytes, cudaMemcpyHostToDevice, s);
         if (e != cudaSuccess) {
+            // A failed runtime call can surface earlier asynchronous errors.
+            // Retain the staging allocation until its device can be fenced.
+            if (sl != nullptr) sl->pending = Pending::Device;
             std::fprintf(stderr, "strata: pinned upload of %zu bytes failed: %s\n", bytes, cudaGetErrorString(e));
             return e;
         }
         if (sl != nullptr && cudaEventRecord(sl->ev, s) == cudaSuccess) {
-            sl->pending = true;
+            sl->pending = Pending::Event;
             return cudaSuccess;
         }
-        cudaGetLastError();                // no event: the copy is waited for here instead
-        return cudaStreamSynchronize(s);
+        cudaGetLastError();
+        if (sl != nullptr) sl->pending = Pending::Device;
+        e = cudaStreamSynchronize(s);
+        if (e == cudaSuccess && sl != nullptr) sl->pending = Pending::None;
+        return e;
     }
 
     // the same copy without a pinned slot: from the caller's memory, the stream waited for
@@ -105,10 +94,17 @@ public:
     cudaError_t d2h_sync(void* dst, const void* src, size_t bytes, cudaStream_t s) {
         if (bytes == 0) return cudaSuccess;
         void* stage = acquire(bytes);
+        Slot* sl = stage != nullptr ? acquired_ : nullptr;
+        if (sl != nullptr) {
+            acquired_ = nullptr;
+            sl->pending = Pending::Device;
+        }
         cudaError_t e = cudaMemcpyAsync(stage != nullptr ? stage : dst, src, bytes, cudaMemcpyDeviceToHost, s);
         if (e == cudaSuccess) e = cudaStreamSynchronize(s);
-        if (e == cudaSuccess && stage != nullptr) std::memcpy(dst, stage, bytes);
-        if (stage != nullptr) acquired_ = nullptr;   // no event: the stream was drained
+        if (e == cudaSuccess && sl != nullptr) {
+            sl->pending = Pending::None;
+            std::memcpy(dst, stage, bytes);
+        }
         if (e != cudaSuccess) std::fprintf(stderr, "strata: download of %zu bytes failed: %s\n", bytes, cudaGetErrorString(e));
         return e;
     }
@@ -125,50 +121,98 @@ public:
         if (cur != dev_) return false;
         for (Slot& sl : slots_) {
             if (sl.cap >= bytes && sl.ev != nullptr) continue;
-            if (sl.pending) {
-                sl.pending = false;
-                if (cudaEventSynchronize(sl.ev) != cudaSuccess) { cudaGetLastError(); return false; }
-            }
-            if (sl.cap < bytes) {
-                if (sl.p) { cudaFreeHost(sl.p); sl.p = nullptr; sl.cap = 0; }
-                const size_t cap = bytes < kMinCap ? kMinCap : bytes;
-                if (cudaHostAlloc(&sl.p, cap, cudaHostAllocPortable) != cudaSuccess) {
-                    cudaGetLastError();
-                    sl.p = nullptr;
-                    return false;
-                }
-                sl.cap = cap;
-            }
-            if (sl.ev == nullptr && cudaEventCreateWithFlags(&sl.ev, cudaEventDisableTiming) != cudaSuccess) {
-                cudaGetLastError();
-                sl.ev = nullptr;
-                return false;
-            }
+            if (!wait_slot(sl) || !ensure_slot(sl, bytes)) return false;
         }
         return true;
     }
 
     void release() {
+        if (dev_ < 0) return;
+        int cur = -1;
+        if (cudaGetDevice(&cur) != cudaSuccess) { cudaGetLastError(); return; }
+        if (cur != dev_ && cudaSetDevice(dev_) != cudaSuccess) { cudaGetLastError(); return; }
+        acquired_ = nullptr;
+        bool complete = true;
         for (Slot& sl : slots_) {
-            if (sl.pending && sl.ev) cudaEventSynchronize(sl.ev);
-            if (sl.ev) cudaEventDestroy(sl.ev);
-            if (sl.p) cudaFreeHost(sl.p);
+            // A failed fence is not evidence that the DMA is done. Keep the
+            // resources for a later release; destruction may leak rather than
+            // free memory that the GPU can still access.
+            if (!wait_slot(sl)) { complete = false; continue; }
+            if (sl.ev && cudaEventDestroy(sl.ev) != cudaSuccess) {
+                cudaGetLastError(); complete = false; continue;
+            }
+            sl.ev = nullptr;
+            if (!free_slot(sl)) { complete = false; continue; }
             sl = Slot{};
         }
-        cudaGetLastError();
-        acquired_ = nullptr;
-        dev_ = -1;
-        next_ = 0;
+        if (cur != dev_) (void) cudaSetDevice(cur);
+        if (complete) { dev_ = -1; next_ = 0; }
     }
 
 private:
     static constexpr size_t kMinCap = 64 * 1024;
+    enum class Pending { None, Event, Device };
     struct Slot {
         void* p = nullptr;
         size_t cap = 0;
         cudaEvent_t ev = nullptr;
-        bool pending = false;
+        Pending pending = Pending::None;
     };
+    static bool wait_slot(Slot& sl) {
+        if (sl.pending == Pending::None) return true;
+        // Without a recorded event, the original stream may already be
+        // destroyed. Recover only with a device-wide fence on the owner.
+        const auto e = sl.pending == Pending::Event ? cudaEventSynchronize(sl.ev)
+                                                    : cudaDeviceSynchronize();
+        if (e != cudaSuccess) { cudaGetLastError(); return false; }
+        sl.pending = Pending::None;
+        return true;
+    }
+    static bool free_slot(Slot& sl) {
+        if (!sl.p) return true;
+        sl.cap = 0;
+        if (cudaFreeHost(sl.p) != cudaSuccess) { cudaGetLastError(); return false; }
+        sl.p = nullptr;
+        return true;
+    }
+    static bool ensure_slot(Slot& sl, size_t bytes) {
+        if (sl.cap < bytes) {
+            if (!free_slot(sl)) return false;
+            const size_t cap = bytes < kMinCap ? kMinCap : bytes;
+            if (cudaHostAlloc(&sl.p, cap, cudaHostAllocPortable) != cudaSuccess) {
+                cudaGetLastError(); sl.p = nullptr; return false;
+            }
+            sl.cap = cap;
+        }
+        if (sl.ev == nullptr && cudaEventCreateWithFlags(&sl.ev, cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError(); sl.ev = nullptr; return false;
+        }
+        return true;
+    }
+    static bool ready(Slot& sl, size_t bytes) {
+        if (sl.cap < bytes || !sl.ev) return false;
+        if (sl.pending == Pending::None) return true;
+        if (sl.pending != Pending::Event) return false;
+        const auto e = cudaEventQuery(sl.ev);
+        if (e == cudaSuccess) { sl.pending = Pending::None; return true; }
+        // HIP can latch NotReady; do not leak a polling status into a
+        // later kernel launch check. No non-success status clears pending.
+        cudaGetLastError();
+        return false;
+    }
+    int choose_slot(size_t bytes) {
+        const auto& nominal = slots_[next_];
+        if (nominal.pending == Pending::None && nominal.cap >= bytes) return next_;
+        const char* e = std::getenv("STRATA_PINNED_RING_READY_SLOT");
+        if (e == nullptr || std::strcmp(e, "1") != 0) return next_;
+        // Reuse an already allocated, completed slot before blocking or
+        // growing memory. No added allocation, no forced wait on this search.
+        for (int i = 0; i < kSlots; ++i) {
+            const int at = (next_ + i) % kSlots;
+            if (ready(slots_[at], bytes)) return at;
+        }
+        return next_;
+    }
     static bool pageable_forced() noexcept {
         const char* e = std::getenv("STRATA_TEST_PAGEABLE");
         return e != nullptr && e[0] == '1';

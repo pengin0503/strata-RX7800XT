@@ -1,0 +1,206 @@
+"""Public rocprofv3 CSV shapes, synthetic clocks/dispatches only."""
+import csv
+from pathlib import Path
+import tempfile
+import unittest
+
+from tools import profile_swift_qsa as prof
+
+PID = 717
+TAG = "0123456789abcdef"
+AGENT = "Agent 4"
+MARKER = "Domain Function Process_Id Thread_Id Correlation_Id Start_Timestamp End_Timestamp".split()
+KERNEL = ("Kind Agent_Id Queue_Id Stream_Id Thread_Id Dispatch_Id Kernel_Id Kernel_Name Correlation_Id "
+          "Start_Timestamp End_Timestamp LDS_Block_Size Scratch_Size VGPR_Count Accum_VGPR_Count SGPR_Count "
+          "Workgroup_Size_X Workgroup_Size_Y Workgroup_Size_Z Grid_Size_X Grid_Size_Y Grid_Size_Z").split()
+COPY = "Kind Direction Stream_Id Source_Agent_Id Destination_Agent_Id Correlation_Id Start_Timestamp End_Timestamp".split()
+
+
+def emit(folder, name, rows):
+    with (folder / f"{PID}_{name}_trace.csv").open("w", newline="") as f:
+        csv.writer(f).writerows(rows)
+
+
+def kernel(index, name, start, end, grid, wg=256):
+    name = "void strata::kernels::(anonymous namespace)::" + name + "(float*, int)"
+    return ["KERNEL_DISPATCH", AGENT, 2, 1, PID, index, 35, name, index, start, end, 0, 0, 32, 0, 58,
+            wg, 1, 1, grid[0] * wg, grid[1], grid[2]]
+
+
+def records(rows, side):
+    markers, kernels = [MARKER.copy()], [KERNEL.copy()]
+    copies = [COPY.copy(), ["MEMORY_COPY", "MEMORY_COPY_HOST_TO_DEVICE", 0, "Agent 0", AGENT, 1, 1, 3]]
+    dispatch = 0
+    for i, (first, t, _, suffix) in enumerate(rows, 1):
+        when = i * 10000
+        if i == 1 or first >= 1024 * ((rows[i-2][0] // 1024) + 1):
+            phase = ["MARKER_CORE_API", f"strata.swift.{TAG}.phase.{first+1}", PID, PID, i, when, None]
+            markers.append(phase)
+        phase[-1] = when + 9000
+        markers.append(["MARKER_CORE_API", f"strata.swift.{TAG}.verify.{i}.{first}.{t}.{suffix}",
+                        PID, PID, i + 9000, when + 100, when + 7000])
+        for layer in range(10):
+            stamp = when + 200 + 400 * layer
+            for name, lo, hi, grid, wg in [
+                ("block_scores_multi_kernel", 0, 70, (256, 1, 1), 256),
+                ("kv_append_q8_x4_kernel<true>", 20, 80, (2, 2, 2*t), 32),
+                (f"block_topk_reg_kernel<11, {'true' if side == 'B' else 'false'}>", 80, 140, (t, 1, 1), 1024),
+                ("attn_chunk_kernel<1, false>", 140, 230, (33, 2, t), 256),
+                ("attn_merge_v2_kernel<4>", 230, 260, (16, t, 1), 64),
+            ]:
+                dispatch += 1
+                kernels.append(kernel(dispatch, name, stamp + lo, stamp + hi, grid, wg))
+        # Same attention symbol as the verifier, but launched during draft.
+        dispatch += 1
+        kernels.append(kernel(dispatch, "attn_chunk_kernel<1, false>", when + 7300, when + 7400, (32, 2, 1)))
+        copies.append(["MEMORY_COPY", "MEMORY_COPY_HOST_TO_DEVICE", 0, "Agent 0", AGENT,
+                       i, when + 210, when + 235])
+    return markers, kernels, copies
+
+
+class Profile(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name)
+        self.rows = [(1, 3, 2, 0), (4, 5, 1, 1)]
+        self.bins = [dict(first_token=2, last_token=6, tokens=5, rounds=2, round_us=2)]
+
+    def analyze(self, edit=lambda m, k, c: None):
+        markers, kernels, copies = records(self.rows, "B")
+        edit(markers, kernels, copies)
+        # ROCm may flush trace entries out of timestamp order.
+        for name, rows in zip(("marker_api", "kernel", "memory_copy"), (markers, kernels, copies)):
+            emit(self.path, name, [rows[0], *rows[:0:-1]])
+        return prof.analyze(self.path, PID, TAG, "B", self.rows, self.bins)[0]
+
+    def test_exact_union_including_out_of_order_simultaneous_events(self):
+        result = self.analyze()
+        self.assertEqual(result["observed_union_ns"], 5400)
+        self.assertEqual(result["dispatch_resources"]["qsa_score"], {"Scratch_Size": 0, "VGPR_Count": 32})
+        self.assertEqual(result["categories"]["qsa_score"]["union_ns"], 1400)
+        self.assertEqual(result["categories"]["qsa_score"]["solo_ns"], 380)
+        self.assertEqual(result["categories"]["qsa_topk"]["events"], 20)
+        self.assertEqual(result["categories"]["qsa_attn"]["union_ns"], 2400)
+        self.assertEqual(result["categories"]["other"]["union_ns"], 200)
+        self.assertEqual(result["categories"]["copy_h2d"]["union_ns"], 50)
+        self.assertEqual(result["mtp"]["accepted"], 2)
+        self.assertEqual(result["suffix"]["accepted"], 1)
+        self.assertEqual(result["verified_rows"], 8)
+
+    def test_no_evidence_without_matching_anchors_shapes_and_domains(self):
+        for change in (
+            lambda m,k,c: m[1].__setitem__(2, 5),
+            lambda m,k,c: m[2].__setitem__(3, 3),
+            lambda m,k,c: m[1].__setitem__(1, f"strata.swift.{TAG}.phase.1"),
+            lambda m,k,c: m[2].__setitem__(-1, 21000),
+            lambda m,k,c: m.pop(),
+            lambda m,k,c: m.append(m[1]),
+            lambda m,k,c: k[0].__setitem__(-1, "Kernel_Name"),
+            lambda m,k,c: k.pop(1),
+            lambda m,k,c: k.pop(3),
+            lambda m,k,c: k[2].__setitem__(5, k[1][5]),
+            lambda m,k,c: k[2].__setitem__(7, "moe_topk_kernel"),
+            lambda m,k,c: k[4].__setitem__(9, 10001),
+            lambda m,k,c: k[3].__setitem__(7, "block_topk_reg_kernel<11, false>"),
+            lambda m,k,c: k[3].__setitem__(-3, 1024),
+            lambda m,k,c: k[4].__setitem__(1, "Agent 9"),
+            lambda m,k,c: k[1].__setitem__(12, "48"),  # no mixing unlike scorer metadata
+            lambda m,k,c: k[1].__setitem__(13, "unavailable"),
+            lambda m,k,c: k[5].__setitem__(9, "10000.5"),
+            lambda m,k,c: k[5].__setitem__(10, "40000"),
+            lambda m,k,c: c[2].__setitem__(4, "Agent 9"),
+            lambda m,k,c: c.clear() or c.append(COPY),
+            lambda m,k,c: c[1].append(3),
+        ):
+            with self.subTest(line=change.__code__.co_firstlineno), self.assertRaises(ValueError):
+                self.analyze(change)
+
+    def test_missing_copy_observations_not_proof_of_zero(self):
+        result = self.analyze(lambda m,k,c: c.__delitem__(slice(2, None)))
+        self.assertNotIn("copy_h2d", result["categories"])
+
+    def test_bursts_stay_whole_across_tick_rollover_and_repeated_symbols(self):
+        t = prof.Timeline()
+        center = 3_000_000 << 26
+        # One class overlaps itself, two different classes share part of the phase.
+        t.add("other", center + 1, center + 5)
+        t.add("qsa_score", center - 10, center)
+        t.add("qsa_score", center - 5, center + 3)
+        report = t.report()
+        self.assertEqual(report["observed_union_ns"], 15)
+        self.assertEqual(report["categories"]["qsa_score"], {"events": 2, "union_ns": 13, "solo_ns": 11})
+        self.assertEqual(prof.classify("void unrelated(int, block_scores_multi_kernel*)", "A"), "other")
+        for side, word in (("A", "false"), ("B", "true")):
+            self.assertEqual(prof.classify(f"void strata::kernels::block_topk_reg_kernel<11, {word}>()", side), "topk")
+
+    def test_wave_profile_rejects_baseline_and_wrong_side(self):
+        wave = "void strata::kernels::block_topk_shelf_wave_kernel(float*, int*)"
+        prefix = "void strata::kernels::block_topk_reg_kernel<11, true>()"
+        self.assertEqual(prof.classify(prefix, "A", "shelf-qsa-wave"), "topk")
+        self.assertEqual(prof.classify(wave, "B", "shelf-qsa-wave"), "topk")
+        for fn, side, arm in ((wave, "A", "shelf-qsa-wave"), (wave, "B", "qsa-prefix"),
+                              (prefix, "B", "shelf-qsa-wave")):
+            with self.assertRaises(ValueError):
+                prof.classify(fn, side, arm)
+
+    def test_matched_profile_separate_from_suite(self):
+        import json
+        import subprocess
+        from unittest.mock import patch
+        if __package__:
+            from . import test_bench_swift_long as fixtures
+        else:
+            import test_bench_swift_long as fixtures
+
+        f = fixtures.SwiftLong()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        p = f.paths
+        p["binary"].write_text(fixtures.ENGINE.replace("STRATA_VERIFY_FUSED_GUARD", "STRATA_QSA_PREFIX") + """
+print('strata generate: GPU 0: AMD Radeon RX 7800 XT (gfx1101)', file=sys.stderr)
+print('strata: Swift phases', os.environ['STRATA_SWIFT_PHASE_ID'], 'pid=717 (synchronized diagnostic only)', file=sys.stderr)
+print('suffix drafts    0 windows, drafts accepted 0 of 0')
+""")
+        args = f.args[:-2] + ["--arm", "qsa-prefix"]
+        suite = prof.suite
+        _, _, plan = suite.prepare(suite.argument_parser().parse_args(args), {})
+        ref = self.path / "suite.json"
+        plan.update(status="measured; timing screen only", runtime={"engine_gpu": "0: AMD Radeon RX 7800 XT (gfx1101)"},
+                    quality_kl={c["name"]: [0.0]*8 for c in plan["plan"]})
+        digest = suite.id_digest([i % 23 for i in range(2048)])
+        plan["cases"]["long_2048"] = {"output_sha256_le_i32": digest}
+        ref.write_text(json.dumps(plan))
+        args += ["--side", "B", "--reference-suite", str(ref), "--max-new", "2048"]
+        real_run = subprocess.run
+
+        def run(argv, **kwargs):
+            self.assertEqual(argv[0], "rocprofv3")
+            self.assertIn("--memory-copy-trace", argv)
+            self.assertEqual(argv[argv.index("--")+1:], plan["plan"][3]["commands"]["B"])
+            self.assertEqual(kwargs["env"]["STRATA_VERIFY_ROCTX"], "1")
+            self.assertEqual(kwargs["env"]["STRATA_QSA_PREFIX"], "1")
+            folder = Path(argv[argv.index("-d")+1])
+            folder.mkdir(exist_ok=True)
+            result = real_run(argv[argv.index("--")+1:], **kwargs)
+            rows = [(i, min(3, 2049 - i), min(2, 2048 - i), 0) for i in range(1, 2048, 3)]
+            for name, data in zip(("marker_api", "kernel", "memory_copy"), records(rows, "B")):
+                emit(folder, name, data)
+            return result
+
+        with patch.object(prof.bench, "swap", return_value=(0, 0, 0)), \
+                patch.object(prof.bench, "swap_used_kib", return_value=0), \
+                patch.object(prof.secrets, "token_hex", return_value=TAG), \
+                patch.object(prof.subprocess, "run", side_effect=run) as launch:
+            self.assertEqual(prof.main(args + ["--dry-run"]), 0, f.stderr.getvalue())
+            self.assertFalse(p["out"].exists())
+            self.assertEqual(prof.main(args), 0, f.stderr.getvalue())
+            report = json.loads((p["out"] / "phases.json").read_text())
+            self.assertFalse(report["adoption"])
+            self.assertEqual([b["first_token"] for b in report["phases"]], [2, 1025])
+            self.assertEqual(report["output_sha256_le_i32"], digest)
+            self.assertNotIn("decode_ms", report)
+            self.assertEqual(json.loads(ref.read_text()), plan)
+            (p["mtp"] / "experts.bin").write_bytes(b"z")
+            self.assertNotEqual(prof.main(args + ["--out", str(self.path / "different")]), 0)
+            self.assertEqual(launch.call_count, 1)

@@ -562,71 +562,15 @@ PACK_TARGET = {"hidden": 2560, "vocab": 248320, "taps": (5, 15, 25, 35, 45)}
 FILE_FITS_AS = "qwen3.8-flash-next"
 #: Names the DFlash2 exclusions above stand for (Coder, NVFP4, Swift): a file under such a name stays out whatever its header says.
 _EXCLUDED_NAME = re.compile(r"coder|nvfp4|swift", re.IGNORECASE)
-_GGUF_HEAD = 1 << 20                                        # bytes of a GGUF read for its header (the keys are in the first few KB; the vocabulary's words are never read)
 _PACK_HEAD = 1 << 16
-_GGUF_SCALAR = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
 
 
 def gguf_facts(path: Any) -> dict[str, Any] | None:
-    """What a GGUF file says about itself, from its first megabyte: ``arch`` (general.architecture), ``layers`` (<arch>.block_count), ``hidden`` (<arch>.embedding_length) and
-    ``vocab`` (the number of tokenizer.ggml.tokens, read from the array's header: the words are not read). A part that is not there is None; None when the file is not a GGUF
-    or cannot be read."""
-    try:
-        with open(path, "rb") as f:
-            head = f.read(_GGUF_HEAD)
-    except (OSError, TypeError, ValueError):
-        return None
-    if len(head) < 24 or head[:4] != b"GGUF":
-        return None
-    facts: dict[str, Any] = {"arch": None, "layers": None, "hidden": None, "vocab": None}
-    try:
-        pos = 16
-        (n_kv,) = struct.unpack_from("<Q", head, pos)
-        pos += 8
-        for _ in range(min(n_kv, 4096)):
-            (klen,) = struct.unpack_from("<Q", head, pos)
-            pos += 8
-            key = head[pos:pos + klen].decode("utf-8", "replace")
-            pos += klen
-            (vtype,) = struct.unpack_from("<I", head, pos)
-            pos += 4
-            if vtype == 8:                                  # a string
-                (slen,) = struct.unpack_from("<Q", head, pos)
-                pos += 8
-                if key == "general.architecture":
-                    facts["arch"] = head[pos:pos + slen].decode("utf-8", "replace")
-                pos += slen
-            elif vtype in (4, 5) and (key.endswith(".block_count") or key.endswith(".embedding_length")):
-                (value,) = struct.unpack_from("<I" if vtype == 4 else "<i", head, pos)
-                facts["layers" if key.endswith(".block_count") else "hidden"] = value
-                pos += 4
-            elif vtype in _GGUF_SCALAR:
-                pos += _GGUF_SCALAR[vtype]
-            elif vtype == 9:                                # an array: element type, count
-                etype, count = struct.unpack_from("<IQ", head, pos)
-                pos += 12
-                if key == "tokenizer.ggml.tokens":
-                    facts["vocab"] = count
-                    break                                   # the words follow: everything wanted comes before them
-                if etype in _GGUF_SCALAR:
-                    pos += count * _GGUF_SCALAR[etype]
-                elif etype == 8:                            # #6695: string arrays (general.tags, general.languages) before <arch>.block_count
-                    if count > (len(head) - pos) // 8:
-                        break
-                    for _ in range(count):
-                        (slen,) = struct.unpack_from("<Q", head, pos)
-                        pos += 8 + slen
-                        if pos > len(head):
-                            break
-                else:
-                    break                                   # nested arrays before the tokens: not looked into
-            else:
-                break
-            if pos > len(head):
-                break
-    except (struct.error, ValueError, OverflowError, MemoryError):        # a damaged header: no answer
-        return None
-    return facts if facts["arch"] else None
+    """Architecture, layer count, hidden width and vocabulary count from the bounded GGUF header."""
+    from strata_control.gguf_preflight import model_metadata_hints
+
+    facts = model_metadata_hints(path)
+    return facts if facts and facts["arch"] else None
 
 
 #: The model_name setup writes for a set of each family (setup.py's family names): f"{name}-{model.lower()}". Coder, Swift and NVFP4 are left out on purpose (no DFlash2 numbers).
@@ -1145,9 +1089,8 @@ def expected_slots(vram_mib: float, args: list[Any]) -> int:
     runtime's gap, the dense weights, the KV session of ``--max-context`` / ``--kv``, the prompt buffers, the reserve; the draft layer's allowance in the base
     is the DFlash2's own now, it is the only drafter), over one slot of the pack (pack_slot_mib). An estimate good to about 10% (two engine starts); the steps
     of CONF_STEPS are wider."""
-    from strata_control import vram_fit
-    ctx = _flag_value(args, "--max-context")
-    ctx = int(ctx) if ctx and ctx.isdigit() else DEFAULT_CONTEXT
+    from strata_control import run_context, vram_fit
+    ctx = run_context.context_tokens({"args": args}) or DEFAULT_CONTEXT
     kv = _flag_value(args, "--kv") or "int8"
     reserve = _flag_value(args, "--vram-reserve-mib")
     reserve = int(reserve) if reserve and reserve.isdigit() else SLOT_RESERVE_MIB

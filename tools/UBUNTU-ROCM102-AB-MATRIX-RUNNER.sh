@@ -241,6 +241,7 @@ _, _, case, binary, swap_in, swap_out, major, log, model, ids_file = sys.argv
 metrics = parse_mix_metrics(pathlib.Path(log).read_text(encoding="utf-8", errors="replace"))
 deltas = list(map(int, (swap_in, swap_out, major)))
 print(json.dumps(dict(metrics, case=case, binary=binary, model=model, ids_file=ids_file, pswpin_delta=deltas[0],
+                      ids_inline="" if ids_file else (os.environ.get("STRATA_BENCH_IDS") or "1,2,3"),
                       pswpout_delta=deltas[1], pgmajfault_delta=deltas[2],
                       zero_ssd_ok=not any(deltas),
                       flags={k: os.environ.get(k) for k in ("STRATA_HIPBLASLT_ALGO_CACHE",

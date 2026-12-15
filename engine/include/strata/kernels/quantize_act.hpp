@@ -63,6 +63,9 @@ void quantize_act_images(const float* x, int64_t n, uint8_t* q8_0_blocks, uint8_
 
 // The inverse, for round-trip checks: each element becomes `q * d16`.
 void dequant_q8_0(const uint8_t* blocks, float* x, int64_t n, void* stream);
+// Same kernel, but no synchronization (even on the default stream) and no fatal launch handler.
+// False on invalid arguments or enqueue failure. Completion is still the caller's responsibility.
+bool enqueue_dequant_q8_0(const uint8_t* blocks, float* x, int64_t n, void* stream);
 
 // x (n floats) -> ggml's block_q8_K layout: 292 bytes per 256 elements
 //   { float d ; int8_t qs[256] ; int16_t bsums[16] }

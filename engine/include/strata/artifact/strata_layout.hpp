@@ -185,6 +185,7 @@ inline uint64_t strata_file_size(std::FILE* fp) noexcept {
 // False when the key is absent or not that kind of value.  Not a general JSON parser: the manifest is already known to be
 // a JSON object; this only reads two scalars before the full parse is available.
 inline bool strata_manifest_top_value(const std::string& json, const char* key, bool want_string, std::string& text) {
+    if (key == nullptr) return false;
     size_t i = 0;
     const size_t n = json.size();
     int depth = 0;

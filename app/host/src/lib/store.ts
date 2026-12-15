@@ -699,10 +699,14 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
   let assistantId = resumedReply?.id ?? uid('m');
   const assistantMsg: ChatMessage = { id: assistantId, role: 'assistant', content: '', at: nowIso, streaming: true };
 
-  const prior = currentMsgs
-    .filter(m => !m.timeSkipId && !m.local && (m.role === 'user' || m.role === 'assistant') && m.content.trim())
-    .map((m) => ({ role: m.role, content: m.content, photos: m.photos }))
-    .slice(-40);
+  // Local native chat has a tokenizer and reports an explicit context overflow.
+  // A fixed message count silently discarded even very short earlier turns.
+  // Keep the remote provider's existing history policy and skip reattach work.
+  const eligible = reattach ? [] : currentMsgs.filter(m =>
+    !m.timeSkipId && !m.local && (m.role === 'user' || m.role === 'assistant') && m.content.trim()
+  );
+  const localNative = !state.remoteModel && native?.instances?.some(i => i.status === 'ready');
+  const prior = localNative ? eligible : eligible.slice(-40);
   const provisionalTitle = shortTitle(body);
   const shouldAutoTitle = !reattach && !resume && !planStart && !options.title && prior.length === 0 && currentMsgs.length === 0;
   let turnFinished = false;
@@ -1015,19 +1019,24 @@ export function extendActiveSessionThinkingBudget(nextBudget: number) {
 let rxReloadInFlight = false;
 if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
   window.addEventListener('strata:rx7800xt-mix-config', (ev: Event) => {
-    const detail = (ev as CustomEvent<DesktopMixRuntimeConfig | undefined>).detail;
-    if (!detail || !detail.budget || !state.activeSession) return;
-    const cur = state.sessions.find(s => s.id === state.activeSession);
-    const patch: NonNullable<Session['preferences']> = {
-      rx7800xtOverrides: {
+    const detail = (ev as CustomEvent<Partial<DesktopMixRuntimeConfig> | undefined>).detail;
+    if (!detail) return;
+    const patch: NonNullable<Session['preferences']> = {};
+    // Legacy callers may send the full config. The bar sends budget only:
+    // changing it should not reset a separate temperature or context choice.
+    if (detail.budget) {
+      const cur = state.sessions.find(s => s.id === state.activeSession);
+      patch.rx7800xtOverrides = {
         ...(cur?.preferences?.rx7800xtOverrides ?? {}),
         ...(Number.isFinite(detail.temperature) ? { temperature: detail.temperature } : {}),
         ...(Number.isFinite(detail.budget.nCtx) && detail.budget.nCtx > 0 ? { nCtx: detail.budget.nCtx } : {}),
         ...(typeof detail.budget.osProfile === 'string' && detail.budget.osProfile ? { osProfile: detail.budget.osProfile } : {}),
-      },
-    };
-    if (Number.isFinite(detail.thinkBudget) && detail.thinkBudget >= 0) patch.thinkingBudget = detail.thinkBudget;
-    setChatPreferences(state.activeSession, patch);
+      };
+    }
+    if (typeof detail.thinkBudget === 'number' && Number.isFinite(detail.thinkBudget) && detail.thinkBudget >= 0) {
+      patch.thinkingBudget = detail.thinkBudget;
+    }
+    if (Object.keys(patch).length) setChatPreferences(state.activeSession ?? undefined, patch);
   });
 
   window.addEventListener('strata:rx7800xt-reload-model', (ev: Event) => {

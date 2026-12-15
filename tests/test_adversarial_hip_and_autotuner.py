@@ -263,11 +263,16 @@ class TestHipPrototypesAndTreeVerify614MiBGuard(unittest.TestCase):
     """HIP prototype gate hygiene, opt-in guards, and Tree-Verify 61.4 MiB GDN guard."""
 
     def test_all_shipped_hip_prototypes_pass_gate(self) -> None:
-        proto_dir = TOOLS_DIR / "patches" / "hip_prototypes"
-        report = hip_gate.verify_directory(proto_dir, require_all_9=True)
-        self.assertEqual(report["status"], "PASS")
-        self.assertEqual(report["p0_findings"], 0)
-        self.assertEqual(report["files_checked"], 16)
+        patches = TOOLS_DIR / "patches"
+        universal = hip_gate.verify_directory(
+            patches / "hip_prototypes", require_all_9=True, enforce_tiers=True, forbid_new_tier_b=True
+        )
+        specific = hip_gate.verify_directory(patches / "qwen4_specific_prototypes", enforce_tiers=True)
+        for report in (universal, specific):
+            self.assertEqual(report["status"], "PASS")
+            self.assertEqual(report["p0_findings"], 0)
+        self.assertEqual(universal["files_checked"] + specific["files_checked"], 16)
+        self.assertEqual(specific["tier_counts"]["B"], 5)
 
     def test_tier_s_round32_qwen4_leak_is_rejected(self) -> None:
         auditor = hip_gate.load_roofline_auditor()

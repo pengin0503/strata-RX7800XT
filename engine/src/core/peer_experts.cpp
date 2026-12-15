@@ -537,17 +537,19 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
             }, &ticks_[(size_t) layer])) == cudaSuccess)
             return true;
         (void) cudaGetLastError();
-        cudaStreamSynchronize(refill_);   // no callback: wait here, the gate opens at once
-        if (h_gate_ != nullptr) *h_gate_ = (int32_t) n_layers_;
-        gate_landed_->store((int32_t) n_layers_, std::memory_order_release);
-        return false;
+        // A failed callback can be replaced by a wait for this layer, not
+        // a blanket signal for the later layers we have not submitted yet.
+        if (!ck(cudaStreamSynchronize(refill_), "refill gate wait", err)) return false;
+        if (h_gate_ != nullptr) *h_gate_ = layer;
+        gate_landed_->store(layer, std::memory_order_release);
+        return true;
     };
     for (const Swap& s : swaps) {
         const size_t in = (size_t) (s.layer * n_expert_ + s.in), out = (size_t) (s.layer * n_expert_ + s.out);
         const int32_t slot = res_[out];
         const uint8_t* b = src_->blob(s.layer, s.in);
         if (slot < 0 || b == nullptr) continue;
-        if (gated && issued_layer >= 0 && issued_layer != s.layer) tick(issued_layer);
+        if (gated && issued_layer >= 0 && issued_layer != s.layer && !tick(issued_layer)) return false;
         if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(s.layer), cudaMemcpyHostToDevice,
                                 refill_), "refill", err)) {
             (void) cudaStreamSynchronize(refill_);
@@ -567,7 +569,7 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         pending_.emplace_back((int32_t) in, slot);
         ++swaps_;
     }
-    if (gated && issued_layer >= 0) tick(issued_layer);
+    if (gated && issued_layer >= 0 && !tick(issued_layer)) return false;
     if (!ck(cudaEventRecord(refill_ev_, refill_), "refill event", err)) return false;
 #if defined(_WIN32)
     // #2188: hand the copies and their landing signals to the GPU now (WDDM batches a stream's work until a driver
@@ -609,16 +611,21 @@ void PeerExperts::flip_pending() {
     for (const auto& [i, slot] : pending_) res_[(size_t) i] = slot;
 }
 
-void PeerExperts::apply_pending(bool wait) {
-    if (pending_.empty()) return;
-    if (device_ < 0) { pending_.clear(); return; }
+bool PeerExperts::apply_pending(bool wait) {
+    if (pending_.empty()) return true;
+    if (device_ < 0) return false;
     {
         On on(device_);
-        if (wait) cudaEventSynchronize(refill_ev_);
-        else if (cudaEventQuery(refill_ev_) != cudaSuccess) return;
+        const cudaError_t result = wait ? cudaEventSynchronize(refill_ev_) : cudaEventQuery(refill_ev_);
+        if (!wait && result == cudaErrorNotReady) return true;
+        if (result != cudaSuccess) {
+            std::fprintf(stderr, "strata: peer refill event failed: %s\n", cudaGetErrorString(result));
+            return false;
+        }
     }
-    for (const auto& [i, slot] : pending_) res_[(size_t) i] = slot;
+    flip_pending();
     pending_.clear();
+    return true;
 }
 
 }  // namespace strata::core

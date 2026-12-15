@@ -40,6 +40,7 @@ struct ReaderStats {
     uint64_t keepalive_reads = 0; ///< pages read only to keep the SSD awake (not in `reads`, `bytes` or latencies)
     double keepalive_us_max = 0;  ///< the slowest of them
     std::vector<float> read_us;   ///< last <= 65,536 read latencies, for percentiles
+    uint64_t retired_page_hits = 0; ///< row-cache misses served by completed I/O slots (not included in cache_hits)
     double percentile(double q) const;
 };
 
@@ -58,9 +59,12 @@ public:
     /// validated GGUF parse (PleTable::open checks the table exactly fills the file from there).
     /// `io_thread` (default): a worker thread submits and reaps reads, so `issue` costs the caller no ReadFile
     /// calls. false: the caller's thread does it (A/B arm).
-    /// `row_bytes`: one row's size in the file (90 IQ4_NL, 160 FP8), at most one page.
+    /// `row_bytes`: one row's size in the file (136 Swift Q8_0), at most one page.
+    /// Standalone CP2 retains FP32 output. Only PleTable passes a nonzero packed_cp2_dim,
+    /// requesting verified raw CP2 rows for decoding directly into its final FP32 output.
     bool open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
-              uint64_t cache_rows, std::string& err, bool io_thread = true, uint32_t row_bytes = ROW_BYTES);
+              uint64_t cache_rows, std::string& err, bool io_thread = true, uint32_t row_bytes = ROW_BYTES,
+              uint32_t packed_cp2_dim = 0);
     uint32_t row_bytes() const;
     void close();
     bool is_open() const;
@@ -80,6 +84,8 @@ public:
     /// (a WD_BLACK SN7100 on Windows 11; the NVMe idle timeouts of the power plan did not change it), which in
     /// decode happens after a few rounds whose rows all came from the row cache. 0 turns it off (the reader's
     /// default; generate turns it on, see STRATA_SSD_KEEPALIVE). A keep-alive read that fails turns it off.
+    /// Linux opt-in STRATA_PLE_KEEPALIVE_DEMAND_ONLY=1 (at open) measures the window from the last request
+    /// that actually needed SSD reads, not cache-only activity. A later real miss may incur wake latency.
     void set_keepalive(double period_ms, double window_s);
 
     /// Fault injection for tests and for the plan's P2 exit check: every read completes no earlier than

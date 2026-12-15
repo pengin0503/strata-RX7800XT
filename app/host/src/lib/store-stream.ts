@@ -174,7 +174,9 @@ export function buildAutoTunePayload(state: AppState, sessionId: string, body: s
   );
   return {
     rx7800xtAutoTune: {
-      temperature: tuned.temperature,
+      // Do not turn an automatic preview into a new sampling default.
+      ...(Number.isFinite(cur?.preferences?.rx7800xtOverrides?.temperature)
+        ? { temperature: tuned.temperature } : {}),
       n_ctx: tuned.nCtx,
       n_batch: tuned.nBatch,
       n_ubatch: tuned.nUbatch,

@@ -69,8 +69,15 @@ int main() {
     s.prepare(table, 6153, resolve);  // irregular tail: do not round the actual T
     CHECK(kept.size() == 8 && kept.count({6153, 1}) && !kept.count({8192, 1}));
     CHECK(kept.count({6153, 4}) && kept.count({6153, 5}) && !kept.count({6153, 6}));
-    s.prepare(table, 8033, resolve);  // cap: subsequent widths use ordinary resolution
-    CHECK(kept.size() == 8);
+    // Each distinct width has four matching descriptors. The ninth width
+    // falls through to normal resolution; it cannot grow the warm cache.
+    for (int i = 2; i < SwiftWarm::kMaxWarmLengths; ++i) {
+        s.prepare(table, 8000 + i, resolve);
+        CHECK(kept.size() == static_cast<size_t>(4 * (i + 1)));
+    }
+    const size_t at_cap = kept.size();
+    s.prepare(table, 8033, resolve);
+    CHECK(kept.size() == at_cap);
 
     // V2 table cross-version compatibility on ROCm 10.2+ (>= 100500) + 32K chunk & MoE/GDN shapes
     const auto v2_path = dir / "shapes_v2.txt";

@@ -73,6 +73,66 @@ __device__ __forceinline__ int q4_dp4a(int a, int b, int c) {
 __device__ __forceinline__ float warp_sum(float v) { return strata::core::wave32_reduce_sum_f32(v); }
 __device__ __forceinline__ float warp_max(float v) { return strata::core::wave32_reduce_max_f32(v); }
 __device__ __forceinline__ uint32_t ld16(const uint8_t* p) { return *reinterpret_cast<const uint16_t*>(p); }
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+// Non-temporal streaming loads for cold expert weight payloads on gfx1101 (preserves 64 MiB MALL for activations/scales/KV).
+__device__ __forceinline__ uint32_t q4_nt_u8(const uint8_t* p) {
+    return static_cast<uint32_t>(__builtin_nontemporal_load(p));
+}
+__device__ __forceinline__ uint32_t q4_nt_u16(const uint8_t* p) {
+    return static_cast<uint32_t>(__builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(p)));
+}
+__device__ __forceinline__ uint32_t q4_nt_u32(const uint8_t* p) {
+    return __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p));
+}
+template <int C>
+__device__ __forceinline__ void q4_nt_load_w8(const uint8_t* pl, int idx0, uint32_t& w0, uint32_t& w1) {
+    if constexpr (C == 8) {
+        const uintptr_t a = reinterpret_cast<uintptr_t>(pl + idx0);
+        if (a & 2u) {
+            const uint32_t lo16 = q4_nt_u16(pl + idx0);
+            const uint32_t mid32 = q4_nt_u32(pl + idx0 + 2);
+            const uint32_t hi16 = q4_nt_u16(pl + idx0 + 6);
+            w0 = lo16 | (mid32 << 16);
+            w1 = (mid32 >> 16) | (hi16 << 16);
+        } else {
+            w0 = q4_nt_u32(pl + idx0);
+            w1 = q4_nt_u32(pl + idx0 + 4);
+        }
+    } else if constexpr (C == 2 || C == 3) {
+        const int nb2 = idx0 >> 2;
+        const uint32_t c01 = q4_nt_u16(pl + nb2);
+        const uint32_t c0 = c01 & 0xFFu, c1 = c01 >> 8;
+        uint32_t a = (c0 & 3u) | (((c0 >> 2) & 3u) << 8) | (((c0 >> 4) & 3u) << 16) | (((c0 >> 6) & 3u) << 24);
+        uint32_t b = (c1 & 3u) | (((c1 >> 2) & 3u) << 8) | (((c1 >> 4) & 3u) << 16) | (((c1 >> 6) & 3u) << 24);
+        if constexpr (C == 3) {
+            const uint32_t hb = q4_nt_u8(pl + 64 + (idx0 >> 3));
+            a |= ((hb & 1u) << 2) | (((hb >> 1) & 1u) << 10) | (((hb >> 2) & 1u) << 18) | (((hb >> 3) & 1u) << 26);
+            b |= (((hb >> 4) & 1u) << 2) | (((hb >> 5) & 1u) << 10) | (((hb >> 6) & 1u) << 18) | (((hb >> 7) & 1u) << 26);
+        }
+        w0 = a;
+        w1 = b;
+    } else {
+        const int nb = idx0 >> 1;
+        const uint32_t b01 = q4_nt_u16(pl + nb);
+        const uint32_t b23 = q4_nt_u16(pl + nb + 2);
+        const uint32_t b0 = b01 & 0xFFu, b1 = b01 >> 8, b2 = b23 & 0xFFu, b3 = b23 >> 8;
+        uint32_t a = (b0 & 0xFu) | ((b0 >> 4) << 8) | ((b1 & 0xFu) << 16) | ((b1 >> 4) << 24);
+        uint32_t b = (b2 & 0xFu) | ((b2 >> 4) << 8) | ((b3 & 0xFu) << 16) | ((b3 >> 4) << 24);
+        if constexpr (C == 5) {
+            const uint32_t hb = q4_nt_u8(pl + 128 + (idx0 >> 3));
+            a |= ((hb & 1u) << 4) | (((hb >> 1) & 1u) << 12) | (((hb >> 2) & 1u) << 20) | (((hb >> 3) & 1u) << 28);
+            b |= (((hb >> 4) & 1u) << 4) | (((hb >> 5) & 1u) << 12) | (((hb >> 6) & 1u) << 20) | (((hb >> 7) & 1u) << 28);
+        } else if constexpr (C == 6) {
+            const uint32_t h01 = q4_nt_u16(pl + 128 + (idx0 >> 2));
+            const uint32_t h0 = h01 & 0xFFu, h1 = h01 >> 8;
+            a |= ((h0 & 3u) << 4) | (((h0 >> 2) & 3u) << 12) | (((h0 >> 4) & 3u) << 20) | (((h0 >> 6) & 3u) << 28);
+            b |= ((h1 & 3u) << 4) | (((h1 >> 2) & 3u) << 12) | (((h1 >> 4) & 3u) << 20) | (((h1 >> 6) & 3u) << 28);
+        }
+        w0 = a;
+        w1 = b;
+    }
+}
+#endif
 __device__ __forceinline__ uint32_t swar_sub4(uint32_t x, uint32_t y) {   // per-byte x - y modulo 256
     return ((x | 0x80808080u) - (y & 0x7F7F7F7Fu)) ^ ((x ^ ~y) & 0x80808080u);
 }
@@ -135,7 +195,11 @@ __device__ __forceinline__ void fill_tab(uint32_t* s_tab, const uint32_t* e8p, i
 template <int C>
 __device__ __forceinline__ void unpack8(const uint8_t* blk, int lane, const uint32_t* tab, uint32_t& w0, uint32_t& w1) {
     if constexpr (C == 7) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+        const uint32_t v = q4_nt_u16(blk + 6 + 2 * lane);
+#else
         const uint32_t v = ld16(blk + 6 + 2 * lane);
+#endif
         const uint32_t idx = v & 0xFFu, sg = v >> 8;
         const uint32_t m0 = tab[idx * 2], m1 = tab[idx * 2 + 1];
         const uint32_t n0 = (((sg & 15u) * 0x00204081u) & 0x01010101u) * 255u;
@@ -145,7 +209,13 @@ __device__ __forceinline__ void unpack8(const uint8_t* blk, int lane, const uint
     } else if constexpr (C == 1) {
         const uint8_t* pl = blk + 6;
         const int p = 8 * lane, k0 = p / 5, o = p - 5 * k0;   // weights p .. p+7 sit in payload bytes k0 .. k0+2, starting at trit o of byte k0
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+        const int b0 = static_cast<int>(q4_nt_u8(pl + k0));
+        const int b1 = static_cast<int>(q4_nt_u8(pl + k0 + 1));
+        const int b2 = static_cast<int>(q4_nt_u8(pl + k0 + 2));
+#else
         const int b0 = pl[k0], b1 = pl[k0 + 1], b2 = pl[k0 + 2];
+#endif
         const uint64_t u0 = static_cast<uint64_t>(tab[2 * b0]) | (static_cast<uint64_t>(tab[2 * b0 + 1]) << 32);
         const uint64_t u1 = static_cast<uint64_t>(tab[2 * b1]) | (static_cast<uint64_t>(tab[2 * b1 + 1]) << 32);
         const uint64_t u2 = static_cast<uint64_t>(tab[2 * b2]) | (static_cast<uint64_t>(tab[2 * b2 + 1]) << 32);
@@ -155,10 +225,14 @@ __device__ __forceinline__ void unpack8(const uint8_t* blk, int lane, const uint
         w0 = static_cast<uint32_t>(win);
         w1 = static_cast<uint32_t>(win >> 32);
     } else {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+        q4_nt_load_w8<C>(blk + 6, 8 * lane, w0, w1);
+#else
         uint32_t w[2];
         dk::load_w8<C>(blk + 6, 8 * lane, w);
         w0 = w[0];
         w1 = w[1];
+#endif
     }
 }
 
@@ -779,10 +853,21 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
 #pragma unroll
         for (int i = 0; i < 8; ++i) Cb[(q * 16 + (lane & 15)) * kTcCl + arow[i]] = tot[q][i];
     Q4_MOE_LDS_BARRIER();
-    static_assert(kTcM == 64, "tc_body: kTcM must be 64");
-    for (int i = tid; i < TN * kTcM; i += 128) {
-        const int c = i >> 6, r = i & 63;
-        if (c < nt && row0 + r < rows) out[static_cast<size_t>(pair_of(c)) * out_stride + row0 + r] = Cb[c * kTcCl + r];
+    static_assert(kTcM == 64 && (kTcCl & 3) == 0, "tc_body: kTcM must be 64 and kTcCl a multiple of 4");
+    const bool vec4_ok = ((out_stride & 3) == 0) && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u);
+    for (int i4 = tid; i4 < TN * (kTcM >> 2); i4 += 128) {
+        const int c = i4 >> 4, r = (i4 & 15) << 2;
+        if (c < nt) {
+            float* dst = out + static_cast<size_t>(pair_of(c)) * out_stride + row0 + r;
+            const float* src = Cb + c * kTcCl + r;
+            if (vec4_ok && row0 + r + 3 < rows) {
+                *reinterpret_cast<float4*>(dst) = *reinterpret_cast<const float4*>(src);
+            } else {
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    if (row0 + r + j < rows) dst[j] = src[j];
+            }
+        }
     }
 }
 #else
@@ -932,10 +1017,21 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
         Cb[(jj * 8 + 2 * tq + 1) * kTcCl + rB] = tot[jj][3];
     }
     Q4_MOE_LDS_BARRIER();
-    static_assert(kTcM == 64, "tc_body: kTcM must be 64");
-    for (int i = tid; i < TN * kTcM; i += 128) {
-        const int c = i >> 6, r = i & 63;
-        if (c < nt && row0 + r < rows) out[static_cast<size_t>(pair_of(c)) * out_stride + row0 + r] = Cb[c * kTcCl + r];
+    static_assert(kTcM == 64 && (kTcCl & 3) == 0, "tc_body: kTcM must be 64 and kTcCl a multiple of 4");
+    const bool vec4_ok = ((out_stride & 3) == 0) && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u);
+    for (int i4 = tid; i4 < TN * (kTcM >> 2); i4 += 128) {
+        const int c = i4 >> 4, r = (i4 & 15) << 2;
+        if (c < nt) {
+            float* dst = out + static_cast<size_t>(pair_of(c)) * out_stride + row0 + r;
+            const float* src = Cb + c * kTcCl + r;
+            if (vec4_ok && row0 + r + 3 < rows) {
+                *reinterpret_cast<float4*>(dst) = *reinterpret_cast<const float4*>(src);
+            } else {
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    if (row0 + r + j < rows) dst[j] = src[j];
+            }
+        }
     }
 }
 

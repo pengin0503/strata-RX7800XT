@@ -39,14 +39,17 @@ test('a newer engine alone is not one: it does not end the app, so the agents ha
   assert.equal(strataUpdateWaiting(check('current'), { engine: { updateAvailable: { engine: '0.1.68', app: null } } }), false);
 });
 
-test('the sidebar update card renders the button only while an update waits or the agents are paused, keeping the chat header clean', () => {
+test('local sidebar hides official offers, keeps active progress and always resumes paused agents when idle', () => {
   const card = src('../src/components/SidebarUpdateCard.tsx');
   const sidebar = src('../src/app/Sidebar.tsx');
   const bar = src('../src/components/ChatToolbar.tsx');
   assert.match(sidebar, /<SidebarUpdateCard collapsed=\{collapsed\}\/>/);
   assert.doesNotMatch(bar, /'Pause for update'/, 'moved out of top-right chat header into sidebar');
-  assert.match(card, /const updateWaiting = useStrataUpdateWaiting\(\);/);
-  assert.match(card, /if \(!paused && !updateWaiting && !runningJob && !starting\) return null;/);
+  assert.match(card, /if \(!paused && !runningJob && !starting\) return null;/);
+  assert.match(card, /const busy = starting \|\| !!runningJob;/);
+  assert.match(card, /const isResumeOnly = paused && !busy;/, 'a stale cached update cannot take the place of Resume');
+  assert.match(card, /disabled=\{busy \|\| pausing\}/);
+  assert.match(card, /onClick=\{isResumeOnly \? \(\) => void handleResume\(\) : \(\) => void startUpdate\(\)\}/);
   assert.match(card, /tr\(isResumeOnly \? 'Resume agents' : 'Update available'\)/);
 });
 

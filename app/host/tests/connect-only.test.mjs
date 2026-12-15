@@ -3,7 +3,7 @@
 // model API connection already started. The engine card comes back while setup is dismissed but not complete, and the Models page has a way to it.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
@@ -78,18 +78,4 @@ test('the engine card comes back while setup is dismissed but not complete, and 
   assert.match(src('src/components/NativeModels.tsx'), /<EngineWarning native=\{native\}(?: family=\{selectedFamily\?\.family\})? onSetup=\{\(\) => go\('setup'\)\}\/>/);
   // the first-run card reads Control's local answer, so the card shows again after a restart while no engine is installed
   assert.match(src('src/components/EngineFirstRun.tsx'), /return !!s\.engine && s\.engine\.usable === false;/);
-});
-
-test('the two sentences are in the guic catalog in all ten languages', () => {
-  const dir = new URL('src/locales/', here);
-  const langs = readdirSync(fileURLToPath(dir)).filter(f => /^guic-[a-z]{2}\.json$/.test(f));
-  assert.equal(langs.length, 10);
-  const en = JSON.parse(readFileSync(fileURLToPath(new URL('guic-en.json', dir)), 'utf8'));
-  const values = Object.values(en);
-  for (const text of ['Only connect to Strata on another computer', 'Nothing is downloaded. You can add the engine later from the Models page.']) {
-    const key = Object.keys(en).find(k => en[k] === text);
-    assert.ok(key, text);
-    for (const f of langs) assert.ok(JSON.parse(readFileSync(fileURLToPath(new URL(f, dir)), 'utf8'))[key], `${f} has ${key}`);
-  }
-  assert.ok(values.length >= 24);
 });

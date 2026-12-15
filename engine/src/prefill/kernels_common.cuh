@@ -113,11 +113,14 @@ __device__ __forceinline__ void f16_range_note(float f) {
     if (a > 65504.0f || isnan(f)) atomicAdd(&g_f16_range_over, 1ull);
 }
 #endif
+__device__ __forceinline__ uint16_t hf_sat_value(float f) {
+    return hf(isnan(f) ? f : fminf(fmaxf(f, -65504.0f), 65504.0f));
+}
 __device__ __forceinline__ uint16_t hf_sat(float f) {
 #if defined(__HIPCC__)
     if (g_f16_range_on) f16_range_note(f);
 #endif
-    return hf(isnan(f) ? f : fminf(fmaxf(f, -65504.0f), 65504.0f));
+    return hf_sat_value(f);
 }
 
 // Turing's FP16 image of the hyper-connection's xn16 (gemm.cu's bf16_to_f16_kernel applied to a BF16 value): the

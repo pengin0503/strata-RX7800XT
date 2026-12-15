@@ -1,6 +1,8 @@
 // src/kernels/cuda/kv_stream.cu - see include/strata/kernels/kv_stream.hpp.
 // PR #19 Lane 02: hardened async H2D/D2H ring invariants without HIP Graphs, 64-bit byte-offset safety
 // for 1M context (Qwen4-35B-A3B & Qwen4-27B Dense), miss-list OOB protection, and Wave32 mask portability.
+// R37 Lane 08: non-temporal 128-bit/64-bit streaming loads for cold host KV pages (zero 64 MiB MALL pollution),
+// Wave32 DPP lookup aggregation (32x fewer LDS atomics), and vectorized int4 reset stores.
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
 #include "strata/kernels/kv_q4.hpp"
@@ -28,6 +30,66 @@ constexpr unsigned int kWarpFullMask = 0xffffffffu;
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "kv_stream.cu requires Wave32 (gfx1101)");
 #endif
+
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_nontemporal_load)
+#define STRATA_KVS_HAS_NT_LOAD 1
+#endif
+#endif
+#endif
+#ifndef STRATA_KVS_HAS_NT_LOAD
+#define STRATA_KVS_HAS_NT_LOAD 0
+#endif
+
+#if STRATA_KVS_HAS_NT_LOAD
+using kvs_u32x4 = uint32_t __attribute__((ext_vector_type(4)));
+using kvs_u32x2 = uint32_t __attribute__((ext_vector_type(2)));
+#endif
+
+// Non-temporal streaming loads for read-once cold host KV pages over PCIe so long-context
+// page streaming never allocates or evicts hot weights in gfx1101's 64 MiB MALL.
+__device__ __forceinline__ uint4 kvs_nt_load_u4(const uint4* ptr) {
+#if STRATA_KVS_HAS_NT_LOAD
+    const kvs_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const kvs_u32x4*>(ptr));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
+    return __ldcs(ptr);
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ uint2 kvs_nt_load_u2(const uint2* ptr) {
+#if STRATA_KVS_HAS_NT_LOAD
+    const kvs_u32x2 v = __builtin_nontemporal_load(reinterpret_cast<const kvs_u32x2*>(ptr));
+    return make_uint2(v[0], v[1]);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
+    return __ldcs(ptr);
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ uint32_t kvs_nt_load_u32(const uint32_t* ptr) {
+#if STRATA_KVS_HAS_NT_LOAD
+    return __builtin_nontemporal_load(ptr);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
+    return __ldcs(ptr);
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ uint8_t kvs_nt_load_u8(const uint8_t* ptr) {
+#if STRATA_KVS_HAS_NT_LOAD
+    return __builtin_nontemporal_load(ptr);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
+    return __ldcs(ptr);
+#else
+    return *ptr;
+#endif
+}
 
 __device__ __forceinline__ void kv_stream_lds_barrier() {
     STRATA_HIP_LDS_BARRIER();
@@ -181,7 +243,12 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
             }
         }
     }
-    if (lookups > 0) atomicAdd(&s_lookups, lookups);   // (#783, stuchapin909) most threads see none: skip the shared atomic
+    // Wave32 DPP reduction cuts shared atomicAdd contention by 32x across the 1024-thread resolve block.
+    {
+        const int lane = threadIdx.x & 31;
+        const int w_lookups = wave32_inclusive_scan_i32(lookups, lane);
+        if (lane == 31 && w_lookups > 0) atomicAdd(&s_lookups, w_lookups);
+    }
     __syncthreads();
     // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp == epoch) is never taken;
     //    a referenced one loses its bit as the hand passes it and is taken on the next pass.
@@ -297,6 +364,7 @@ __device__ __forceinline__ uint32_t kv_q4_expand4_u32(uint32_t nib4) {
 
 // All runs remain aligned at page boundaries. A packed K or V page reads half the original
 // bytes; expand directly to the INT8 reader layout. Scale runs have no packing or displacement.
+// All host source reads use non-temporal streaming loads to avoid polluting 64 MiB MALL on gfx1101.
 __device__ __forceinline__ void copy_page(const Runs& r, long long b, long long sl) {
     for (int a = 0; a < r.n; ++a) {
         if (r.src[a] == nullptr || r.dst[a] == nullptr || r.len[a] <= 0) continue;
@@ -310,11 +378,11 @@ __device__ __forceinline__ void copy_page(const Runs& r, long long b, long long 
                 const uint8_t* src_p = r.src[a] + offset;
                 if ((len & 15u) == 0 && (reinterpret_cast<uintptr_t>(src_p) & 7u) == 0 &&
                     (reinterpret_cast<uintptr_t>(out) & 15u) == 0) {
-                    // Widened 8B PCIe read -> 16B coalesced VRAM store (1 iteration/thread for 2048B pages @ 128T).
+                    // Widened 8B NT PCIe read -> 16B coalesced VRAM store (1 iteration/thread for 2048B pages @ 128T).
                     const auto* src = reinterpret_cast<const uint2*>(src_p);
                     auto* dst = reinterpret_cast<uint4*>(out);
                     for (unsigned i = threadIdx.x; i < len / 16; i += blockDim.x) {
-                        const uint2 w = src[i];
+                        const uint2 w = kvs_nt_load_u2(src + i);
                         uint4 v;
                         v.x = kv_q4_expand4_u32(w.x);
                         v.y = kv_q4_expand4_u32(w.x >> 16);
@@ -326,7 +394,7 @@ __device__ __forceinline__ void copy_page(const Runs& r, long long b, long long 
                     const auto* src = reinterpret_cast<const uint32_t*>(src_p);
                     auto* dst = reinterpret_cast<uint64_t*>(out);
                     for (unsigned i = threadIdx.x; i < len / 8; i += blockDim.x) {
-                        const uint32_t word = src[i];
+                        const uint32_t word = kvs_nt_load_u32(src + i);
                         const uint32_t lo = kv_q4_expand4_u32(word);
                         const uint32_t hi = kv_q4_expand4_u32(word >> 16);
                         dst[i] = uint64_t(lo) | (uint64_t(hi) << 32);
@@ -342,18 +410,18 @@ __device__ __forceinline__ void copy_page(const Runs& r, long long b, long long 
             auto* dst = reinterpret_cast<uint4*>(out);
             const unsigned n16 = len >> 4;
 #pragma unroll 4
-            for (unsigned i = threadIdx.x; i < n16; i += blockDim.x) dst[i] = src[i];
+            for (unsigned i = threadIdx.x; i < n16; i += blockDim.x) dst[i] = kvs_nt_load_u4(src + i);
             const unsigned tail_off = n16 << 4;
-            for (unsigned i = tail_off + threadIdx.x; i < len; i += blockDim.x) out[i] = src_b[i];
+            for (unsigned i = tail_off + threadIdx.x; i < len; i += blockDim.x) out[i] = kvs_nt_load_u8(src_b + i);
         } else if ((align_bits & 3u) == 0u) {
             const auto* src = reinterpret_cast<const uint32_t*>(src_b);
             auto* dst = reinterpret_cast<uint32_t*>(out);
             const unsigned n4 = len >> 2;
-            for (unsigned i = threadIdx.x; i < n4; i += blockDim.x) dst[i] = src[i];
+            for (unsigned i = threadIdx.x; i < n4; i += blockDim.x) dst[i] = kvs_nt_load_u32(src + i);
             const unsigned tail_off = n4 << 2;
-            for (unsigned i = tail_off + threadIdx.x; i < len; i += blockDim.x) out[i] = src_b[i];
+            for (unsigned i = tail_off + threadIdx.x; i < len; i += blockDim.x) out[i] = kvs_nt_load_u8(src_b + i);
         } else {
-            for (unsigned i = threadIdx.x; i < len; i += blockDim.x) out[i] = src_b[i];
+            for (unsigned i = threadIdx.x; i < len; i += blockDim.x) out[i] = kvs_nt_load_u8(src_b + i);
         }
     }
 }
@@ -390,14 +458,25 @@ __global__ void STRATA_KVS_LB(128, 4) copy_kernel(KvStreamMap m, Runs r) {
     }
 }
 
+__device__ __forceinline__ void fill_i32_vec4(int32_t* __restrict__ ptr, long long n, int32_t val,
+                                              long long i0, long long st) {
+    if ((reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u) {
+        const long long n4 = n >> 2;
+        const int4 v4 = make_int4(val, val, val, val);
+        auto* p4 = reinterpret_cast<int4*>(ptr);
+        for (long long i = i0; i < n4; i += st) p4[i] = v4;
+        for (long long i = (n4 << 2) + i0; i < n; i += st) ptr[i] = val;
+    } else {
+        for (long long i = i0; i < n; i += st) ptr[i] = val;
+    }
+}
+
 __global__ void STRATA_KVS_LB(256, 4) reset_kernel(KvStreamMap m) {
     const long long i0 = (long long) blockIdx.x * blockDim.x + threadIdx.x, st = (long long) gridDim.x * blockDim.x;
-    for (long long i = i0; i < m.n_blocks; i += st) m.page_table[i] = -1;
-    for (long long i = i0; i < m.n_slots; i += st) {
-        m.slot_block[i] = -1;
-        m.slot_stamp[i] = -1;
-        m.slot_ref[i] = 0;
-    }
+    fill_i32_vec4(m.page_table, m.n_blocks, -1, i0, st);
+    fill_i32_vec4(m.slot_block, m.n_slots, -1, i0, st);
+    fill_i32_vec4(m.slot_stamp, m.n_slots, -1, i0, st);
+    fill_i32_vec4(m.slot_ref, m.n_slots, 0, i0, st);
     if (i0 < kKvCtlInts) m.ctl[i0] = 0;
 }
 

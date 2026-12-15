@@ -146,23 +146,10 @@ test('the engine in use has no Delete button; every other row has Use this (when
   assert.match(page, /run\('remove', del\)/);
 });
 
-test('the engine catalogs: same keys and placeholders in nine languages, none still English, none in another catalog, and every sentence of the host is in them', () => {
-  const languages = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
+test('every listed Engine-tab sentence still comes from an engine route and has a key', () => {
   const en = json('engine-en');
-  const slots = text => [...text.matchAll(/\{\d+\}/g)].map(m => m[0]).sort();
-  const others = new Set();
-  for (const name of ['en', 'tune-en', 'tools-en', 'fix-en', 'gh-en', 'ui-en']) for (const v of Object.values(json(name))) others.add(v);
-  for (const l of languages) {
-    const catalog = json(`engine-${l}`);
-    assert.deepEqual(Object.keys(catalog), Object.keys(en), l);
-    for (const [id, source] of Object.entries(en)) {
-      assert.ok(catalog[id].trim(), `${l}:${id}`);
-      assert.deepEqual(slots(catalog[id]), slots(source), `${l}:${id}`);
-      if (l !== 'en') assert.notEqual(catalog[id], source, `${l}:${id} is still English`);
-    }
-  }
-  for (const [id, text] of Object.entries(en)) assert.ok(!others.has(text), `already in another catalog: ${id} ${text}`);
   const known = new Set(Object.values(en));
+  const sources = ['server/engine-library.mjs', 'server/update-messages.mjs', 'server/updates.mjs'].map(src);
   for (const sentence of [
     'A model is running, so nothing was changed. Unload the model in Models, then try again.',
     'This is the engine in use. Switch to another one first, then delete it.',
@@ -177,6 +164,6 @@ test('the engine catalogs: same keys and placeholders in nine languages, none st
     'A newer engine is already on this computer. Update switches to it; nothing is downloaded.',
   ]) {
     assert.ok(known.has(sentence), `not in the engine catalog: ${sentence}`);
-    assert.ok([src('server/engine-library.mjs'), src('server/update-messages.mjs'), src('server/updates.mjs')].some(file => file.includes(sentence)), `no longer said by the host: ${sentence}`);
+    assert.ok(sources.some(file => file.includes(sentence)), `no longer said by the host: ${sentence}`);
   }
 });

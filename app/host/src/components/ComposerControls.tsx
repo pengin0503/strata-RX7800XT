@@ -251,6 +251,7 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
     {!remoteModel && (
       <Rx7800XtContextRing
         usedTokens={usedTokens}
+        sessionThinkBudget={budget}
         currentCtx={nativeModel?.status === 'ready' ? nativeModel.metrics?.engine?.max_context ?? nativeModel.context : undefined}
         promptText={draft}
         promptTokens={promptTokens}

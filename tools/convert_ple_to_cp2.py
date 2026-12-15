@@ -16,28 +16,42 @@ Binary format (.ple2, little-endian):
     Per row:
       float32  centroids[4]          (16 bytes, sorted 4-level Lloyd-Max codebook)
       uint8_t  codes[(dim + 3) // 4] (packed 2-bit indices, LSB-first: elem i at (i&3)*2)
+
+For per_layer_token_embd.weight, conversion also writes <output>.src. The opt-in
+Linux Direct Q8_0 reader checks both local file identities and geometry, not a
+full source scan on every launch. After copying the files, run this tool with
+the same input and -o arguments plus --verify to rehash both and rebind them.
+Existing same-size output is compared byte-for-byte during conversion; identical
+output and binding are retained without writing a temporary file or fsync.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import os
 import struct
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import BinaryIO, Dict, Iterator, List, Optional, Tuple
+from typing import BinaryIO, Dict, List, Optional, Tuple
 
 import numpy as np
+
+if __package__:
+    from .atomic_unchanged_writer import atomic_unchanged_writer as _atomic_binary_writer
+else:
+    from atomic_unchanged_writer import atomic_unchanged_writer as _atomic_binary_writer
 
 PLCP_MAGIC = b"PLCP"
 PLCP_VERSION = 1
 PLCP_HEADER_FMT = "<4sIQII"
 PLCP_HEADER_SIZE = struct.calcsize(PLCP_HEADER_FMT)
 assert PLCP_HEADER_SIZE == 24
+_BINDING = struct.Struct("<8s14Q32s32s")  # mirrors Cp2Binding in ple_reader.cpp
+_BINDING_MAGIC = b"PLCPsrc1"
 
 # GGML tensor type IDs (subset relevant to PLE GGUF tables)
 GGML_TYPE_F32 = 0
@@ -91,35 +105,6 @@ def ple_cp2_row_bytes(dim: int) -> int:
     if isinstance(dim, bool) or dim < 0:
         raise ValueError(f"dim must be a non-negative integer, got {dim!r}")
     return 16 + (dim + 3) // 4
-
-
-@contextmanager
-def _atomic_binary_writer(path: str) -> Iterator[BinaryIO]:
-    abs_out = os.path.abspath(path)
-    out_dir = os.path.dirname(abs_out)
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
-    tmp_path: Optional[str] = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=out_dir or ".",
-            prefix=f".{os.path.basename(abs_out)}.",
-            suffix=".tmp",
-            delete=False,
-        ) as fout:
-            tmp_path = fout.name
-            yield fout
-            fout.flush()
-            os.fsync(fout.fileno())
-        os.replace(tmp_path, abs_out)
-    except BaseException:
-        if tmp_path is not None:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-        raise
 
 
 def quantize_rows_cp2(rows_f32: np.ndarray) -> np.ndarray:
@@ -480,6 +465,53 @@ def select_ple_tensor(header: GgufHeader, tensor_name: Optional[str]) -> GgufTen
     raise KeyError(f"Could not auto-detect PLE tensor; specify --tensor (available: {avail})")
 
 
+def _stamp(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _write_binding(src, dst, src_stat, dst_stat, geometry, src_digest, dst_digest):
+    if _stamp(os.stat(src)) != src_stat or _stamp(os.stat(dst)) != dst_stat:
+        raise ValueError("PLE input or output changed while binding; refusing stale identity")
+    with _atomic_binary_writer(os.fspath(dst) + ".src", _BINDING.size) as f:
+        f.write(_BINDING.pack(_BINDING_MAGIC, *src_stat, *dst_stat, *geometry, src_digest, dst_digest))
+
+
+def _digest_stream(f, size):
+    digest = hashlib.sha256()
+    while size:
+        chunk = f.read(min(1 << 20, size))
+        if not chunk:
+            raise EOFError("short read during PLE verification")
+        digest.update(chunk)
+        size -= len(chunk)
+    return digest.digest()
+
+
+def verify_binding(src, dst):
+    """Verify the GGUF tensor + full PLCP by content and refresh their local identity only on success."""
+    with open(os.fspath(dst) + ".src", "rb") as f:
+        raw = f.read(_BINDING.size + 1)
+    if len(raw) != _BINDING.size or not raw.startswith(_BINDING_MAGIC):
+        raise ValueError("invalid PLE binding; reconvert the original GGUF")
+    values = _BINDING.unpack(raw)
+    with open(src, "rb") as fin, open(dst, "rb") as fout:
+        src_stat, dst_stat = _stamp(os.fstat(fin.fileno())), _stamp(os.fstat(fout.fileno()))
+        header = parse_gguf_header(fin)
+        tensor = select_ple_tensor(header, "per_layer_token_embd.weight")
+        dim, n_rows = tensor.dims
+        offset = header.data_start + tensor.offset
+        geometry = offset, n_rows, dim, tensor.ggml_type
+        if geometry != values[11:15]:
+            raise ValueError("PLE source geometry changed")
+        block, width = GGML_BLOCK_INFO[tensor.ggml_type]
+        fin.seek(offset)
+        a = _digest_stream(fin, n_rows * (dim // block) * width)
+        b = _digest_stream(fout, dst_stat[2])
+        if (a, b) != values[-2:]:
+            raise ValueError("PLE source or CP2 output SHA-256 mismatch; reconvert the original GGUF")
+    _write_binding(src, dst, src_stat, dst_stat, geometry, a, b)
+
+
 def convert_gguf_to_ple2(
     input_gguf: str,
     output_ple2: str,
@@ -493,6 +525,7 @@ def convert_gguf_to_ple2(
         raise ValueError("the .ple2 destination cannot be the input GGUF")
     t0 = time.perf_counter()
     with open(input_gguf, "rb") as fin:
+        src_stat = _stamp(os.fstat(fin.fileno()))
         header = parse_gguf_header(fin)
         tensor = select_ple_tensor(header, tensor_name)
         if len(tensor.dims) != 2:
@@ -518,18 +551,36 @@ def convert_gguf_to_ple2(
                 f"Tensor '{tensor.name}' extends past EOF ({tensor_start + src_total} > {file_size})"
             )
         fin.seek(tensor_start, os.SEEK_SET)
-        with _atomic_binary_writer(output_ple2) as fout:
-            fout.write(
-                struct.pack(PLCP_HEADER_FMT, PLCP_MAGIC, PLCP_VERSION, n_vocab, dim, dst_row_bytes)
-            )
+        binding = tensor.name == "per_layer_token_embd.weight"
+        sidecar = os.fspath(output_ple2) + ".src"
+        if binding and os.path.exists(sidecar) and os.path.samefile(input_gguf, sidecar):
+            raise ValueError("the CP2 binding cannot overwrite the input GGUF")
+        src_hash, dst_hash = hashlib.sha256(), hashlib.sha256()
+        with _atomic_binary_writer(output_ple2, PLCP_HEADER_SIZE + n_vocab * dst_row_bytes) as fout:
+            prefix = struct.pack(PLCP_HEADER_FMT, PLCP_MAGIC, PLCP_VERSION, n_vocab, dim, dst_row_bytes)
+            fout.write(prefix)
+            dst_hash.update(prefix)
             done = 0
             while done < n_vocab:
                 batch = min(chunk_rows, n_vocab - done)
                 raw = _read_exact(fin, batch * src_row_bytes, file_size)
                 f32_rows = dequantize_chunk_to_f32(raw, batch, dim, tensor.ggml_type)
                 cp2_rows = quantize_rows_cp2(f32_rows)
-                fout.write(memoryview(cp2_rows).cast("B"))
+                chunk = memoryview(cp2_rows).cast("B")
+                fout.write(chunk)
+                src_hash.update(raw)
+                dst_hash.update(chunk)
                 done += batch
+            if _stamp(os.stat(input_gguf)) != src_stat:
+                raise ValueError("PLE GGUF changed during conversion")
+            fout.flush()
+            written = _stamp(os.fstat(fout.fileno()))
+        if binding:
+            dst_stat = _stamp(os.stat(output_ple2))
+            if written[:4] != dst_stat[:4]:   # atomic rename may change ctime
+                raise ValueError("PLE output changed during conversion")
+            geometry = tensor_start, n_vocab, dim, tensor.ggml_type
+            _write_binding(input_gguf, output_ple2, src_stat, dst_stat, geometry, src_hash.digest(), dst_hash.digest())
 
     elapsed = time.perf_counter() - t0
     src_bytes = n_vocab * src_row_bytes
@@ -565,7 +616,7 @@ def write_ple2_file(path: str, rows_f32: np.ndarray) -> Tuple[np.ndarray, np.nda
     n_vocab, dim = rows.shape
     rb = ple_cp2_row_bytes(dim)
     packed = quantize_rows_cp2(rows)
-    with _atomic_binary_writer(path) as fout:
+    with _atomic_binary_writer(path, PLCP_HEADER_SIZE + n_vocab * rb) as fout:
         fout.write(struct.pack(PLCP_HEADER_FMT, PLCP_MAGIC, PLCP_VERSION, n_vocab, dim, rb))
         fout.write(memoryview(packed).cast("B"))
     decoded = dequantize_rows_cp2(packed, dim)
@@ -697,6 +748,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--tensor", default=None, help="Explicit GGUF tensor name (auto-detected if omitted)")
     parser.add_argument("--chunk-rows", type=int, default=4096, help="Rows per streaming chunk (default: 4096)")
     parser.add_argument("--self-test", action="store_true", help="Run synthetic Gaussian roundtrip self-test")
+    parser.add_argument("--verify", action="store_true", help="Check both SHA-256 hashes and refresh .src after copying")
     parser.add_argument("--dump-test-dir", default=None, help="With --self-test, emit fixture files for C++ test")
     args = parser.parse_args(argv)
 
@@ -706,6 +758,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not args.input_gguf or not args.output:
         parser.error("Provide both input_gguf and -o/--output, or pass --self-test")
 
+    if args.verify:
+        verify_binding(args.input_gguf, args.output)
+        print("Verified PLE tensor and CP2 SHA-256; local file binding refreshed")
+        return 0
     convert_gguf_to_ple2(
         input_gguf=args.input_gguf,
         output_ple2=args.output,

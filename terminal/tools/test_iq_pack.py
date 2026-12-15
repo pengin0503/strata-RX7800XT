@@ -731,6 +731,114 @@ class SplitArtifactTests(unittest.TestCase):
             self.assertIn("cannot be continued", log)
             self.assertEqual((pack / "experts.bin").read_bytes(), expected_experts(iq_pack.Model(paths[0])))
 
+    def test_hashes_cover_whole_shards_index_dense_and_experts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, pack = Path(tmp), Path(tmp) / "pack"
+            paths = split_model(root)
+            self.assertEqual(run_pack(paths[0], pack, "--experts-bin", "--compat-bf16")[0], 0)
+
+            def sha(path):
+                return hashlib.sha256(path.read_bytes()).hexdigest()
+
+            side = json.loads((pack / "experts.bin.src.json").read_text())
+            dense = json.loads((pack / "conversions.json").read_text())
+            self.assertEqual(side["schema"], 2)
+            self.assertEqual(side["source_sha256"], [sha(path) for path in paths])
+            self.assertEqual(side["source_sha256"], dense["source_sha256"])
+            self.assertEqual(side["experts_sha256"], sha(pack / "experts.bin"))
+            self.assertEqual(dense["dense_sha256"], sha(pack / "dense.bin"))
+            self.assertEqual(dense["index_sha256"], sha(pack / "index.txt"))
+
+    @staticmethod
+    def change_middle_expert(first):
+        model = iq_pack.Model(first)
+        try:
+            g, t, _, path = model.where["blk.0.ffn_down_exps.weight"]
+            at = g.data_start + t.offset + t.expected_bytes() // N_EXPERT + 5
+        finally:
+            model.close()
+        with path.open("r+b") as f:
+            f.seek(at)
+            before = f.read(1)
+            f.seek(at)
+            f.write(bytes([before[0] ^ 1]))
+
+    def test_same_size_middle_expert_edit_is_not_reused_or_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, pack = Path(tmp), Path(tmp) / "pack"
+            first = split_model(root)[0]
+            self.assertEqual(run_pack(first, pack, "--experts-bin")[0], 0)
+            old = (pack / "experts.bin").read_bytes()
+            self.change_middle_expert(first)
+            for flags in ((), ("--skip-experts",), ("--skip-experts", "--experts-bin")):
+                self.assertEqual(run_pack(first, pack, *flags)[0], 1)
+            self.assertEqual((pack / "experts.bin").read_bytes(), old)
+            self.assertEqual(run_pack(first, pack, "--experts-bin")[0], 0)
+            current = (pack / "experts.bin").read_bytes()
+            self.assertNotEqual(current, old)
+            self.assertEqual(current, expected_experts(iq_pack.Model(first)))
+            self.assertIn("not rewritten", run_pack(first, pack, "--experts-bin")[1])
+
+    def test_same_size_damage_to_packed_bytes_is_not_reused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, pack = Path(tmp), Path(tmp) / "pack"
+            first = split_model(root)[0]
+            self.assertEqual(run_pack(first, pack, "--experts-bin")[0], 0)
+            packed = pack / "experts.bin"
+            before = packed.read_bytes()
+            data = bytearray(before)
+            data[4000] ^= 1  # layer 0, expert 1, not a sampled endpoint
+            packed.write_bytes(data)
+            self.assertEqual(run_pack(first, pack, "--skip-experts")[0], 1)
+            self.assertEqual(run_pack(first, pack, "--experts-bin")[0], 0)
+            self.assertEqual(packed.read_bytes(), before)
+
+    def test_legacy_sidecar_upgrade_compares_every_expert_before_reuse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, pack = Path(tmp), Path(tmp) / "pack"
+            first = split_model(root)[0]
+            self.assertEqual(run_pack(first, pack, "--experts-bin")[0], 0)
+            sidecar = pack / "experts.bin.src.json"
+            side = json.loads(sidecar.read_text())
+            legacy = {key: side[key] for key in ("shards", "bytes", "native_experts_sha256")}
+            legacy["schema"] = 1
+            sidecar.write_text(json.dumps(legacy))
+            self.assertIn("not rewritten", run_pack(first, pack, "--experts-bin")[1])
+            self.assertEqual(json.loads(sidecar.read_text())["schema"], 2)
+            sidecar.write_text(json.dumps(legacy))
+            self.change_middle_expert(first)
+            self.assertEqual(run_pack(first, pack)[0], 1)
+
+    def test_resume_verifies_all_retained_layers_not_just_the_last(self):
+        for changed_source in (False, True):
+            with self.subTest(changed_source=changed_source), tempfile.TemporaryDirectory() as tmp:
+                root, pack = Path(tmp), Path(tmp) / "pack"
+                first = split_model(root)[0]
+                write = iq_pack._atomic_write_bytes
+
+                def stop_after_last_layer(path, data):
+                    write(path, data)
+                    if path.name == "experts.bin.tmp.json" and json.loads(data)["layers"] == 2:
+                        raise KeyboardInterrupt("after last layer, before publish")
+
+                with patch.object(iq_pack, "_atomic_write_bytes", stop_after_last_layer):
+                    with self.assertRaises(KeyboardInterrupt):
+                        run_pack(first, pack, "--experts-bin")
+                if changed_source:
+                    self.change_middle_expert(first)
+                else:
+                    part = pack / "experts.bin.tmp"
+                    data = bytearray(part.read_bytes())
+                    data[4000] ^= 1  # retained layer 0, NOT the last layer checked
+                    part.write_bytes(data)
+                rc, log = run_pack(first, pack, "--experts-bin")
+                self.assertEqual(rc, 0, log)
+                self.assertIn("cannot be continued", log)
+                packed = (pack / "experts.bin").read_bytes()
+                self.assertEqual(packed, expected_experts(iq_pack.Model(first)))
+                side = json.loads((pack / "experts.bin.src.json").read_text())
+                self.assertEqual(side["experts_sha256"], hashlib.sha256(packed).hexdigest())
+
     def test_stale_same_size_experts_bin(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             root = Path(tmp)

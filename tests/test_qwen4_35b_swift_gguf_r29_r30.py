@@ -8,11 +8,26 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 class TestQwen435BSwiftGgufR29R30(unittest.TestCase):
     def test_r29_r27_r28_bug_fixes(self):
-        # 1. router_top10.cu: warp_max_f #else uses __shfl_xor_sync + early wave exit
+        # 1. The shared max must broadcast to all lanes, including the fallback.
         router = (ROOT / "engine/src/kernels/cuda/router_top10.cu").read_text()
-        self.assertNotIn("__shfl_down_sync(0xFFFFFFFFu, v, o)", router)
-        self.assertIn("__shfl_xor_sync(kWarpFullMask, v, off)", router)
-        self.assertIn("if (warp != 0) return;", router)
+        wave = (ROOT / "engine/include/strata/core/hip_wave32_primitives.cuh").read_text()
+        self.assertIn("float warp_max_f(float v) { return strata::core::wave32_reduce_max_f32(v); }",
+                      " ".join(router.split()))
+        reduce_max = wave.split("float wave32_reduce_max_f32(float v) {", 1)[1].split("}", 1)[0]
+        self.assertEqual(" ".join(reduce_max.split()), "".join(
+            f"v = fmaxf(v, wave32_shfl_xor_f32<{offset}>(v)); " for offset in (16, 8, 4, 2, 1)
+        ) + "return v;")
+        exchange = wave.split("float wave32_shfl_xor_f32(float v) {", 1)[1].split("}", 1)[0]
+        self.assertIn("wave32_shfl_xor_i32<Offset>(__float_as_int(v))", exchange)
+        self.assertIn("return __shfl_xor(v, Offset, 32);", exchange)
+        self.assertIn("return __shfl_xor_sync(0xffffffffu, v, Offset, 32);", exchange)
+        self.assertNotIn("__shfl_down", exchange)
+        dpp = wave.split("int wave32_shfl_xor_i32(int v) {", 1)[1].split("\n}", 1)[0]
+        self.assertIn("if constexpr (Offset == 16)", dpp)
+        self.assertIn("__builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false)", dpp)
+        self.assertIn("__builtin_amdgcn_update_dpp(v, v, 0x160 | Offset, 0xF, 0xF, false)", dpp)
+        self.assertIn("if (lane == 0) s_dred[warp] = part; STRATA_HIP_LDS_BARRIER(); if (warp != 0) return;",
+                      " ".join(router.split()))
 
         # 2. kernels_gdn_base.cuh: Wave64/gfx906 guard on kWave32Readlane
         gdn_base = (ROOT / "engine/src/prefill/kernels_gdn_base.cuh").read_text()

@@ -71,6 +71,8 @@ class TestIntegrationFixes(unittest.TestCase):
         self.assertIn("if temp >= 90.0", rs)
         self.assertIn("if temp >= 86.0", rs)
 
+    @unittest.skipUnless((STAGE_ROOT / "tools/SYNC-UPSTREAM-RX7800XT.ps1").is_file(),
+                         "legacy Win11 sync script is not shipped")
     def test_sync_upstream_ps1_guards_audit_spills_stdin(self) -> None:
         ps1 = (STAGE_ROOT / "tools/SYNC-UPSTREAM-RX7800XT.ps1").read_text(encoding="utf-8")
         self.assertIn("llvm-readelf", ps1)

@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-HEADER_PATH = Path(__file__).resolve().parents[1] / "tools" / "patches" / "hip_prototypes" / "sbkv_spectral_turbo_gfx1101.cuh"
+HEADER_PATH = Path(__file__).resolve().parents[1] / "tools" / "patches" / "qwen4_specific_prototypes" / "sbkv_spectral_turbo_gfx1101.cuh"
 
 CPP_HARNESS = r'''
 #include <cmath>

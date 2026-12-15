@@ -74,19 +74,21 @@ static_assert(HV != 48 || HK != 16 || kTcTiBytes + kTcTeBytes + kTcScBytes + kTc
 // allocated on first use and kept, as gdn_chunk_scratch (kernels.cu); ti == nullptr when the card had no room
 GtcScratch gdn_tc_scratch() {
     static std::mutex mu;
-    static unsigned char* bufs[64] = {};
+    static std::atomic<unsigned char*> bufs[64]{};
     GtcScratch r = {nullptr, nullptr, nullptr, nullptr, nullptr};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return r; }
-    unsigned char* p = nullptr;
-    {
+    unsigned char* p = bufs[dev].load(std::memory_order_acquire);
+    if (p == nullptr) {
         std::lock_guard<std::mutex> lk(mu);
-        if (bufs[dev] == nullptr && cudaMalloc((void**) &bufs[dev], kTcTiBytes + kTcTeBytes + kTcScBytes + kTcKqBytes + kTcPiBytes) != cudaSuccess) {
-            cudaGetLastError();
-            bufs[dev] = nullptr;
-            return r;
+        p = bufs[dev].load(std::memory_order_relaxed);
+        if (p == nullptr) {
+            if (cudaMalloc((void**) &p, kTcTiBytes + kTcTeBytes + kTcScBytes + kTcKqBytes + kTcPiBytes) != cudaSuccess) {
+                cudaGetLastError();
+                return r;
+            }
+            bufs[dev].store(p, std::memory_order_release);
         }
-        p = bufs[dev];
     }
     r.ti = reinterpret_cast<uint16_t*>(p);
     r.te = reinterpret_cast<float*>(p + kTcTiBytes);
@@ -258,7 +260,7 @@ __device__ __forceinline__ void gtc_prod_dt(const float (&dt)[4][4], float sD, c
         gtc_split_f16x2(dt[2 * ks + 1][2] * sD, dt[2 * ks + 1][3] * sD, ah[3], al[3]);
 #pragma unroll
         for (int hf = 0; hf < 2; ++hf) {
-            if (SKIP && ks == 1 && hf == 0) continue;
+            if constexpr (SKIP) { if (ks == 1 && hf == 0) continue; }
             const int o = off + 16 * hf * GTC_PP + 16 * ks;
             uint32_t bh[4], bl[4] = {0u, 0u, 0u, 0u};
             gtc_ldsm_x4(bh, ph + o);
@@ -605,9 +607,9 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
                     const int t = 8 * nt + 2 * tig + (q & 1);
-                    if (t < n) zr[nt][q] = zg[(c_t0 + t) * rs + (size_t) vh * S + c0 + gid + 8 * (q >> 1)];
+                    if (t < n) zr[nt][q] = __ldg(&zg[(c_t0 + t) * rs + (size_t) vh * S + c0 + gid + 8 * (q >> 1)]);
                 }
-            gm2[0] = gamma[c0 + gid]; gm2[1] = gamma[c0 + gid + 8];
+            gm2[0] = __ldg(&gamma[c0 + gid]); gm2[1] = __ldg(&gamma[c0 + gid + 8]);
             // this lane's two columns of each of its 8 tokens -> partial sums over the warp's 16 columns (the 8 gid lanes), 8 warps in rss
 #pragma unroll
             for (int nt = 0; nt < 4; ++nt)
@@ -632,7 +634,7 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
                     if (t < n) oc_out[(c_t0 + t) * rs + (size_t) vh * S + ca + gid + 8 * (q >> 1)] = (ot[nt][q] * sOi) * out_scale;
                 }
         }
-        if (SPLIT) {   // v, T and P of this chunk are dead: every warp is past (d); the next chunk's land during (e)
+        if constexpr (SPLIT) {   // v, T and P of this chunk are dead: every warp is past (d); the next chunk's land during (e)
             __syncthreads();
             if (ch + 1 < nch) stage(ch + 1, 0, 2);
         }

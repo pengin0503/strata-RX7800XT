@@ -33,8 +33,9 @@ class TestRound33SwiftQ4LiteAndAstraMerge(unittest.TestCase):
         ne = (ROOT / "engine/src/kernels/cpu/native_expert.cpp").read_text(encoding="utf-8")
         self.assertIn("NativeExpertCfg(Part part, int type, int nt)", ne)
         self.assertIn("native_env_batch_begin", ne)
-        self.assertIn("native_cfg(NativeExpertCfg::Part::GateUp", ne)
-        self.assertIn("native_cfg(NativeExpertCfg::Part::Down", ne)
+        self.assertIn("native_batch_cfg_ptr()", ne)
+        self.assertIn("NativeExpertCfg(NativeExpertCfg::Part::GateUp", ne)
+        self.assertIn("NativeExpertCfg(NativeExpertCfg::Part::Down", ne)
 
         vr = (ROOT / "engine/src/core/verify_runtime.inl").read_text(encoding="utf-8")
         self.assertIn("detail::write_logprob_rows(", vr)

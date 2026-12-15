@@ -1,4 +1,5 @@
 #pragma once
+// @strata-tier: S — fixed D=256 codec primitive, no per-model layer map or budget
 // Hardware-free HIP/C++20 prototype for Google Research TurboQuant
 // (ICLR 2026, arXiv:2504.19874: PolarQuant + 1-bit QJL error sketch)
 // Target: AMD Radeon RX 7800 XT (gfx1101, RDNA 3, Wave32)

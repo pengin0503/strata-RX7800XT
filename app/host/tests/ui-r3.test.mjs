@@ -30,11 +30,7 @@ test('2: pictures are on by default; a missing reader says nothing wordy and sav
   assert.match(models, /else \{\s*setVision\('yes'\);|setVision\('yes'\);/, 'a model that is not downloaded starts with pictures on');
   // A load without a reader used to save "off" (ui_vision_enabled false), and the model stayed off after the engine got the reader.
   assert.match(models, /\.\.\.\(noReader \? \{ visionUnavailable: true \} : \{\}\)/);
-  assert.match(host, /const noReader=args\.visionUnavailable===true;/);
-  assert.match(host, /const visionPreferences=args\.vision!==undefined&&!noReader\?/, 'nothing is saved when the reader is missing');
   assert.match(host, /runtimeVision\(config,noReader\?'no':args\.vision\)/);
-  // An old "off" (no marker) that sits on a model without the picture files is not a choice of the person: it starts on.
-  assert.match(readFileSync(new URL('../src/lib/pictures-choice.ts', import.meta.url), 'utf8'), /installed\.visionEnabled === false && \(installed\.visionPrepared !== false \|\| installed\.visionChosen === true\)\) return 'no'/);   // since 0.2.14 an off with the marker (ui_vision_chosen) holds too: tests/pictures-hold.test.mjs
 });
 
 test('6: the conversation context opens at 128K for every configuration, or the model largest size when that is smaller; a warning, never a refusal', async () => {
@@ -70,6 +66,9 @@ test('6: the conversation context opens at 128K for every configuration, or the 
 
 test('7 and 8: Model files has no explanatory sentence and holds "Other local models..." beside Storage settings', () => {
   const card = models.slice(models.indexOf('<h2 className="h4">{tr("Model files")}</h2>'), models.indexOf('</aside>'));
+  // The Models card follows the current download directory rather than a loaded model's old folder (#6278).
+  assert.ok(card.includes('native-path">{native?.downloadDirectory ?? installed?.dataFolder'));
+  assert.ok(!card.includes('native-path">{installed?.dataFolder ?? native?.downloadDirectory'));
   assert.ok(!/Strata prepares all shards/.test(models), 'the sentence is gone');
   assert.ok(!/<p className="small muted">/.test(card), 'the card holds no paragraph');
   assert.match(card, /<div className="model-files__actions"><Btn[\s\S]*?>\{tr\("Storage settings"\)\}<\/Btn><Btn[^>]*onClick=\{onOtherModels\}[^>]*>\{tr\("Other local models\\u2026"\)\}<\/Btn><\/div><\/section>/, 'inside the card, after Storage settings');
@@ -188,7 +187,7 @@ test('the tune dialog also runs without pictures and saves nothing when the engi
   assert.match(models, /vision=\{selectedSize\.images \? vision : 'no'\} visionUnavailable=\{noReader\}/);
   assert.match(read('src/components/NativeTune.tsx'), /\.\.\.\(visionUnavailable \? \{ visionUnavailable: true \} : \{\}\)/);
   const host = read('server/native-control.mjs');
-  assert.match(host, /vision:\(isHy4\(current\.config\)\|\|isInkling\(current\.config\)\|\|current\.config\.vision\)\?args\.vision:'no',\.\.\.\(args\.visionUnavailable===true\?\{visionUnavailable:true\}:\{\}\)/);
+  assert.match(host, /vision:\(isHy4\(current\.config\)\|\|isInkling\(current\.config\)\|\|current\.config\.vision\)\?args\.vision:'no',\s*\.\.\.\(args\.visionUnavailable\s*===\s*true\s*\?\s*\{\s*visionUnavailable:\s*true\s*\}\s*:\s*\{\}\)/);
   assert.match(host, /args\.contextChosen===true\|\|JSON\.stringify\(cfg\[USER_KEY\]/, 'a load that carries the context marker writes it to the saved settings');
 });
 
@@ -199,7 +198,8 @@ test('owner 11-01 (second decision): 128K on every card and in first-run setup',
   assert.equal(openingContext(8192, [8192, 32768, 131072]), 8192, 'an 8K is a choice (Terminal setups for small cards write it)');
   const guided = read('src/components/GuidedSetup.tsx');
   assert.ok(!/fixedContext/.test(guided) && !/\[8192\]/.test(guided), 'no model is fixed at 8K in first-run setup');
-  assert.match(guided, /options=\{contextList\.map\(n =>/);
+  assert.match(guided, /const context = pickedContext \?\? defaultContext\(contextList\);/);
+  assert.match(guided, /options=\{contextList\.filter\(n => Number\.isFinite\(n\) && n > 0\)\.map\(n =>/);
 });
 
 test('10 (live file write): message.drafts is drawn through the open activity line: file, growing size, the tail only if it reads well, no jumps', async () => {

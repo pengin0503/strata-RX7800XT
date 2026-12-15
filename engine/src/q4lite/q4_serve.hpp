@@ -128,20 +128,32 @@ inline double now_s() { return std::chrono::duration<double>(std::chrono::steady
 
 // stdin on its own thread: STOP is seen while a request runs
 class LineInput {
+    static constexpr size_t kMaxSpareBytes = 4ULL * 1024 * 1024;
     struct State {
         std::atomic<bool> stop{false};
+        std::atomic<bool> has_lines{false};
+        std::atomic<bool> eof_flag{false};
         std::mutex mutex;
         std::condition_variable ready;
         std::deque<std::string> lines;
+        std::string spare;   // 1-slot recycled line buffer to avoid per-request prompt string reallocations
         bool eof = false;
     };
     std::shared_ptr<State> state_ = std::make_shared<State>();
+
+    static void recycle_locked(State& st, std::string& out) noexcept {
+        out.clear();
+        if (out.capacity() > st.spare.capacity() && out.capacity() <= kMaxSpareBytes) {
+            st.spare.swap(out);
+        }
+    }
 
 public:
     std::atomic<bool>& stop = state_->stop;
     void start() {
         std::thread([state = state_] {
             std::string line;
+            line.reserve(4096);
             while (std::getline(std::cin, line)) {
                 while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
                 if (line == "STOP") {
@@ -149,24 +161,40 @@ public:
                     continue;
                 }
                 const bool quit = line == "QUIT";
-                std::lock_guard<std::mutex> lk(state->mutex);
-                state->lines.push_back(std::move(line));
-                state->ready.notify_one();
+                {
+                    std::lock_guard<std::mutex> lk(state->mutex);
+                    state->lines.push_back(std::move(line));
+                    state->has_lines.store(true, std::memory_order_release);
+                    line.clear();
+                    if (state->spare.capacity() > 0) {
+                        line.swap(state->spare);
+                        line.clear();
+                    }
+                    state->ready.notify_one();
+                }
                 if (quit) break;
             }
             std::lock_guard<std::mutex> lk(state->mutex);
             state->eof = true;
+            state->eof_flag.store(true, std::memory_order_release);
             state->ready.notify_all();
         }).detach();
     }
-    bool try_next(std::string& out) {   // a line if one is waiting (never blocks)
+    bool try_next(std::string& out) {   // a line if one is waiting (never blocks; lock-free when queue is empty)
+        if (!state_->has_lines.load(std::memory_order_acquire)) return false;
         std::lock_guard<std::mutex> lk(state_->mutex);
-        if (state_->lines.empty()) return false;
+        if (state_->lines.empty()) {
+            state_->has_lines.store(false, std::memory_order_release);
+            return false;
+        }
+        recycle_locked(*state_, out);
         out = std::move(state_->lines.front());
         state_->lines.pop_front();
+        state_->has_lines.store(!state_->lines.empty(), std::memory_order_release);
         return true;
     }
-    bool at_eof() {   // stdin is closed and every line was taken
+    bool at_eof() {   // stdin is closed and every line was taken (lock-free while stdin is open)
+        if (!state_->eof_flag.load(std::memory_order_acquire)) return false;
         std::lock_guard<std::mutex> lk(state_->mutex);
         return state_->eof && state_->lines.empty();
     }
@@ -174,8 +202,10 @@ public:
         std::unique_lock<std::mutex> lk(state_->mutex);
         state_->ready.wait(lk, [this] { return !state_->lines.empty() || state_->eof; });
         if (state_->lines.empty()) return false;
+        recycle_locked(*state_, out);
         out = std::move(state_->lines.front());
         state_->lines.pop_front();
+        state_->has_lines.store(!state_->lines.empty(), std::memory_order_release);
         return true;
     }
 };
@@ -237,29 +267,45 @@ inline std::string pct_decode(std::string_view s) {
 
 // Zero-copy string_view parser for "GEN <max_new> [k=v ...] <ids>" (and BGEN/BCO tails).
 inline bool parse_gen_sv(std::string_view sv, bool expect_gen, bool has_max_new, GenReq& r, std::string& err) {
-    std::vector<std::string_view> w;
-    w.reserve(16);
+    // Stack-backed token view buffer avoids per-request heap allocation for standard requests (<= 32 fields).
+    constexpr size_t kStackWords = 32;
+    std::string_view w_stack[kStackWords];
+    std::vector<std::string_view> w_heap;
+    size_t wn = 0;
     size_t i = 0;
     while (i < sv.size()) {
         while (i < sv.size() && sv[i] == ' ') ++i;
         const size_t start = i;
         while (i < sv.size() && sv[i] != ' ') ++i;
-        if (i > start) w.push_back(sv.substr(start, i - start));
+        if (i > start) {
+            const std::string_view tok = sv.substr(start, i - start);
+            if (w_heap.empty() && wn < kStackWords) {
+                w_stack[wn++] = tok;
+            } else {
+                if (w_heap.empty()) {
+                    w_heap.reserve(64);
+                    w_heap.insert(w_heap.end(), w_stack, w_stack + wn);
+                }
+                w_heap.push_back(tok);
+                wn = w_heap.size();
+            }
+        }
     }
+    const std::string_view* const w = w_heap.empty() ? w_stack : w_heap.data();
     size_t idx = 0;
     if (expect_gen) {
-        if (w.size() < 3 || w[0] != "GEN") {
+        if (wn < 3 || w[0] != "GEN") {
             err = "expected: GEN <max_new> [key=value ...] <ids>";
             return false;
         }
         idx = 1;
     } else if (has_max_new) {
-        if (w.size() < 2) {
+        if (wn < 2) {
             err = "expected: GEN <max_new> [key=value ...] <ids>";
             return false;
         }
     } else {
-        if (w.empty()) {
+        if (wn == 0) {
             err = "expected: GEN <max_new> [key=value ...] <ids>";
             return false;
         }
@@ -287,7 +333,7 @@ inline bool parse_gen_sv(std::string_view sv, bool expect_gen, bool has_max_new,
         ++idx;
     }
 
-    for (size_t k = idx; k + 1 < w.size(); ++k) {
+    for (size_t k = idx; k + 1 < wn; ++k) {
         const size_t eq = w[k].find('=');
         if (eq == std::string_view::npos) {
             err = "bad key " + std::string(w[k]);
@@ -354,7 +400,7 @@ inline bool parse_gen_sv(std::string_view sv, bool expect_gen, bool has_max_new,
             return false;
         }
     }
-    const std::string_view ids = w.back();
+    const std::string_view ids = w[wn - 1];
     r.ids.clear();
     r.ids.reserve(ids.size() / 4 + 1);
     const char* p = ids.data();
@@ -587,10 +633,15 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     std::vector<float> lg;
     std::vector<int> cnt;
     std::vector<const float*> crow;
-    tok.reserve(static_cast<size_t>(max_ctx));
+    tok.reserve(static_cast<size_t>(std::min(max_ctx, 4096)));
     lg.reserve(static_cast<size_t>(V));
     cnt.reserve(256);
-    crow.reserve(static_cast<size_t>(cfg.chunk));
+    if (cfg.vision && E.mm_enabled()) crow.reserve(static_cast<size_t>(cfg.chunk));
+    const bool serve_dev_argmax = dev_argmax_enabled();
+    const strata::core::PhaseSamplingState serve_env_phase = env_phase_sampling();
+    std::random_device rd;
+    std::mt19937_64 rng(rd());
+    bool rng_explicit_seed = false;
     std::unique_ptr<SpecDecoder> spec;
     if (cfg.mtp) spec.reset(new SpecDecoder(E, *cfg.mtp, cfg.spec_k));
     if (spec && cfg.lookup.enabled()) {
@@ -633,7 +684,13 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         }
         if (!validate_prompt(q.ids, max_ctx, V)) continue;
         const int T0 = static_cast<int>(q.ids.size());
-        std::mt19937_64 rng(q.seed ? q.seed : std::random_device{}());
+        if (q.seed) {
+            rng.seed(q.seed);
+            rng_explicit_seed = true;
+        } else if (rng_explicit_seed) {
+            rng.seed(rd());
+            rng_explicit_seed = false;
+        }
         const int room = max_ctx - T0 - 1;
         const int limit = std::min(q.max_new, std::max(0, room));
         // ---- the M-RoPE table: a picture request has its own; the first text request after one puts the identity back and starts from an empty context (the resident cells were rotated by the picture's positions)
@@ -695,9 +752,9 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         bool have_stats = false;
         strata::core::PhaseSamplingState phase = (q.think_temp >= 0.0f || q.answer_temp >= 0.0f)
             ? strata::core::PhaseSamplingState::from_params(q.think_temp, q.answer_temp, q.temperature, q.think_start_id, q.think_end_id)
-            : env_phase_sampling();
+            : serve_env_phase;
         if (phase.enabled) phase.init_from_prompt(tok);
-        const bool dev_greedy = dev_argmax_enabled() &&
+        const bool dev_greedy = serve_dev_argmax &&
                                 !q.has_penalty() && !phase.may_sample_stochastic(q.temperature);
         int dev_next = -1;
         const char* finish = "length";

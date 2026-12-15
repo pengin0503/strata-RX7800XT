@@ -104,43 +104,23 @@ const TUNED_PLAN = { ok: true, split: false, choice: 'dflash2', drafter: 'dflash
 const READY_PLAN = { ...TUNED_PLAN, needed: false, tuned_needed: false, gb: 0 };
 const planAfterFetch = (_o, state) => (state.fetchCalls.length ? READY_PLAN : TUNED_PLAN);
 
-test('a plain load fetches the tuned drafter with the 12 hour rule, then plans again', async () => {
-  const f = fixture({ plan: planAfterFetch });
-  try {
-    await f.native.refresh(true);
-    const job = await finish(f.native, load(f).id);
-    assert.equal(job.state, 'done', job.error);
-    assert.equal(f.state.fetchCalls.length, 1);
-    assert.equal(f.state.fetchCalls[0].mode, 'auto');
-    assert.equal(f.state.fetchCalls[0].throttle, true, 'nobody asked for it: the Terminal 12 hour rule');
-    assert.ok(f.state.planCalls.length >= 2, 'planned again after the fetch');
-  } finally { await f.native.close(); f.cleanup(); }
-});
-
 /* CLEAN-1A (owner 11-07): the plain Load follows Auto everywhere. Where Auto's drafter is the standard DFlash2 pack (Intel Arc, UD-Q4_K_XL on NVIDIA 72 GB / 12 GB and the Spark), Control says `needed` without `tuned_needed`; the app fetches it just the same, asking Control. */
 const STOCK_PLAN = { ...TUNED_PLAN, tuned_needed: false, tuned: false, gb: 1.2, drafter_gb: 1.2 };
 const stockAfterFetch = (_o, state) => (state.fetchCalls.length ? { ...STOCK_PLAN, needed: false, gb: 0 } : STOCK_PLAN);
 
-test('a plain load fetches the standard DFlash2 drafter too when that is what Auto runs', async () => {
-  const f = fixture({ plan: stockAfterFetch });
-  try {
-    await f.native.refresh(true);
-    const job = await finish(f.native, load(f).id);
-    assert.equal(job.state, 'done', job.error);
-    assert.equal(f.state.fetchCalls.length, 1);
-    assert.equal(f.state.fetchCalls[0].mode, 'auto');
-    assert.equal(f.state.fetchCalls[0].throttle, true);
-  } finally { await f.native.close(); f.cleanup(); }
-});
-
-test('a plain load fetches nothing when Auto needs no download', async () => {
-  const f = fixture({ plan: () => ({ ...STOCK_PLAN, needed: false, gb: 0 }) });
-  try {
-    await f.native.refresh(true);
-    const job = await finish(f.native, load(f).id);
-    assert.equal(job.state, 'done', job.error);
-    assert.equal(f.state.fetchCalls.length, 0);
-  } finally { await f.native.close(); f.cleanup(); }
+test('plain Auto load fetches tuned and standard DFlash2 once under the 12-hour rule', async () => {
+  for (const [name, plan] of [['tuned', planAfterFetch], ['standard', stockAfterFetch]]) {
+    const f = fixture({ plan });
+    try {
+      await f.native.refresh(true);
+      const job = await finish(f.native, load(f).id);
+      assert.equal(job.state, 'done', `${name}: ${job.error ?? ''}`);
+      assert.equal(f.state.fetchCalls.length, 1, name);
+      assert.equal(f.state.fetchCalls[0].mode, 'auto', name);
+      assert.equal(f.state.fetchCalls[0].throttle, true, `${name}: the Terminal 12-hour rule`);
+      if (name === 'tuned') assert.ok(f.state.planCalls.length >= 2, 'planned again after the fetch');
+    } finally { await f.native.close(); f.cleanup(); }
+  }
 });
 
 test('the Models screen own Load keeps its un-throttled fetch and does not fetch twice', async () => {
@@ -166,14 +146,16 @@ test('a drafter the person saved wins: MTP, off and DFlash2 are never fetched by
   }
 });
 
-test('nothing needed (the tuned drafter is here, or Control says MTP): a plain load fetches nothing', async () => {
-  const f = fixture({ plan: READY_PLAN });
-  try {
-    await f.native.refresh(true);
-    const job = await finish(f.native, load(f).id);
-    assert.equal(job.state, 'done', job.error);
-    assert.equal(f.state.fetchCalls.length, 0);
-  } finally { await f.native.close(); f.cleanup(); }
+test('plain Auto load skips downloads when either DFlash2 pack is already available', async () => {
+  for (const [name, plan] of [['standard', { ...STOCK_PLAN, needed: false, gb: 0 }], ['tuned', READY_PLAN]]) {
+    const f = fixture({ plan });
+    try {
+      await f.native.refresh(true);
+      const job = await finish(f.native, load(f).id);
+      assert.equal(job.state, 'done', `${name}: ${job.error ?? ''}`);
+      assert.equal(f.state.fetchCalls.length, 0, name);
+    } finally { await f.native.close(); f.cleanup(); }
+  }
 });
 
 test('the feed has nothing (skipped): the load goes on exactly as before, no note', async () => {

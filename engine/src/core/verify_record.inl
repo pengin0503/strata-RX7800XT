@@ -611,27 +611,29 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
             strata::kernels::df2_tap_rows(xm, tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N, nt * N, N, 1, n, cs);
         }
 #endif
-        bool il_ready = false;   // xil_ holds xq_'s interleaved copy (reset whenever xq_ is rewritten)
+        // Group-local scratch starts at row zero. Only persistent inputs/outputs use tb.
+        auto* const group_q8 = xq_;
+        bool il_ready = false;   // xil_ holds group_q8's interleaved copy (reset whenever group_q8 is rewritten)
         auto quant_in = [&](const float* x, int n_in) {
 #if !defined(STRATA_USE_HIP)
             if (qil_enabled && n >= 2 && n <= 4) {
-                strata::kernels::native_quantize_q8_1_il(x, xq_, xil_, n_in, n, cs);
+                strata::kernels::native_quantize_q8_1_il(x, group_q8, xil_, n_in, n, cs);
                 il_ready = true;
                 return;
             }
 #endif
-            native_quantize_q8_1(x, xq_, n_in, n, cs);
+            native_quantize_q8_1(x, group_q8, n_in, n, cs);
             il_ready = false;
         };
         auto mm = [&](const WeightRef* w, float* out, int n_in, int n_out) {
             if (mmvq_il && strata::kernels::native_mmvq_il_supported(w->native_type, n, n_out)) {
                 if (!il_ready && n >= 2) {   // one column reads the plain q8_1 blocks
-                    strata::kernels::native_q8_1_interleave(xq_, xil_, n_in, n, cs);
+                    strata::kernels::native_q8_1_interleave(group_q8, xil_, n_in, n, cs);
                     il_ready = true;
                 }
-                strata::kernels::native_mmvq_il(w->native_type, w->native_data, xq_, xil_, out, n_in, n_out, n, cs);
+                strata::kernels::native_mmvq_il(w->native_type, w->native_data, group_q8, xil_, out, n_in, n_out, n, cs);
             } else {
-                native_mmvq(w->native_type, w->native_data, xq_, out, n_in, n_out, n, cs);
+                native_mmvq(w->native_type, w->native_data, group_q8, out, n_in, n_out, n, cs);
             }
         };
         try {

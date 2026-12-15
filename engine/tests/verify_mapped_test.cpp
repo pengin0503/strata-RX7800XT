@@ -2,13 +2,21 @@
 #include "strata/core/verify_mapped.hpp"
 
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/native_rope.hpp"
 #include <algorithm>
+#include <cstring>
 #include <iostream>
 #include <numeric>
 #include <random>
 #include <vector>
 
 #define CHECK(x) do { if (!(x)) { std::cerr << "failed line " << __LINE__ << ": " #x "\n"; std::abort(); } } while (0)
+using strata::kernels::RopePositionLayout;
+static_assert(RopePositionLayout{}.valid(12));
+static_assert(RopePositionLayout{6,24}.valid(12));
+static_assert(!RopePositionLayout{6,24}.valid(13));
+static_assert(!RopePositionLayout{6,5}.valid(12));
+static_assert(!RopePositionLayout{0,24}.valid(12));
 namespace {
 int launches, words;
 int stream_id;

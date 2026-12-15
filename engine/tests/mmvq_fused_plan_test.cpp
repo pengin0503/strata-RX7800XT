@@ -40,8 +40,8 @@ static void check(int cols, std::array<int, 3> types, std::array<int, 3> rows, u
 }
 
 int main() {
-    for (int c : {2, 3, 4}) {
-        for (int t : {8, 12, 13}) {
+    for (int c : {2, 3, 4, 5, 6, 7, 8}) {
+        for (int t : {2, 6, 8, 12, 13, 14}) {
             check(c, {t,t,t}, {512,512,8192}, 7);
             check(c, {t,t,t}, {8192,4096,0}, 3);
             check(c, {t,t,t}, {512,512,0}, 3);
@@ -55,13 +55,20 @@ int main() {
         check(c, {13,8,8}, {3,5,7}, 6);
         check(c, {13,8,12}, {3,5,7}, 0);
         check(c, {13,8,0}, {3,5,0}, 0);
-        check(c, {14,14,8}, {3,5,7}, 0);
+        check(c, {14,14,8}, {3,5,7}, 3);
+        check(c, {11,11,8}, {3,5,7}, 0);
     }
     int w[2]; float y[2];
     NativeMmvqProjection p[] = {{12, 1, &w[0], &y[0]}, {12, 1, &w[1], &y[1]}};
     const auto ok = [&](int n, int k, int c) { return mmvq_fusion::plan(p, n, k, c).mask != 0; };
-    CHECK(!ok(1,2048,2) && !ok(4,2048,2) && !ok(2,2048,1) && !ok(2,2048,5));
+    CHECK(!ok(1,2048,2) && !ok(4,2048,2) && !ok(2,2048,1) && !ok(2,2048,9));
     CHECK(!ok(2,0,4) && !ok(2,32,4) && !ok(2,INT_MAX - 255,4) && ok(2,256,4));
+    p[1].rows = INT_MAX / 8 + 1; CHECK(!ok(2,2048,8));
+    p[1].rows = 1;
+    for (int type : {2,6,8}) {
+        p[0].type = p[1].type = type;
+        CHECK(ok(2,32,8) && !ok(2,33,8));
+    }
     p[1].rows = INT_MAX; CHECK(!ok(2,2048,4));
     p[1].rows = -1; CHECK(!ok(2,2048,4));
     p[1].rows = 1; p[1].weights = nullptr; CHECK(!ok(2,2048,4));

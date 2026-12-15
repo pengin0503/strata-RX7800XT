@@ -120,11 +120,9 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
     const ModelGeometry& g = *g_;
     const int64_t N = g.n_embd, HC = g.hc, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
     const QsaShapes s = shapes_of(g);
-    int wt_fc_embedding, wt_fc_hidden, wt_k_proj, wt_v_proj;
+    int wt_fc_embedding, wt_fc_hidden;
     const void* wp_fc_embedding = wq("fc_embedding.weight", wt_fc_embedding);
     const void* wp_fc_hidden = wq("fc_hidden.weight", wt_fc_hidden);
-    const void* wp_k_proj = wq("self_attn.k_proj.weight", wt_k_proj);
-    const void* wp_v_proj = wq("self_attn.v_proj.weight", wt_v_proj);
     try {
         const WeightRef* we = wt_->find("token_embd.weight");
         if (!we) { err = "mtp batch: token_embd.weight is missing"; return false; }
@@ -175,27 +173,8 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
             q8_attn = fused_gr_read_multi(fa, T, xn_, cs);
         }
         if (!q8_attn) native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
-        native_mmvq(wt_k_proj, wp_k_proj, xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
-        native_mmvq(wt_v_proj, wp_v_proj, xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
-        const bool fuse_nr = native_rope_enabled() && native_norm_rope_usable((int) HD, (int) s.n_rot);
-        if (T == 1 && fuse_nr) {
-            native_qsa_rms_norm_rope(kcur_, (int) HD, f32("self_attn.k_norm.weight"), kcur_, (int) NKV, (int) HD,
-                                     (int) s.n_rot, EPS, rope_scaling(), pos_d, cs);
-        } else {
-            native_qsa_rms_norm_weighted(kcur_, f32("self_attn.k_norm.weight"), kcur_, (int) HD, (int) (T * NKV), EPS, cs);
-            for (int t = 0; t < T; ++t) {
-                float* kc = kcur_ + (size_t) t * NKV * HD;
-                if (native_rope_enabled())
-                    native_rope_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, rope_scaling(), pos_d + t * NH, cs);
-                else
-                    rope_neox_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, states[t]->cos_tab, states[t]->sin_tab,
-                                    pos_d + t * NH, cs);
-            }
-        }
-        if (st_.kv_rot) {
-            fwht256_inplace_cuda(kcur_, (int64_t) T * NKV, cs);
-            fwht256_inplace_cuda(vcur_, (int64_t) T * NKV, cs);
-        }
+        project_kv(T, cs);
+        prepare_heads(HeadKind::Key, T, pos_d, states, cs);
         // Each row appends into its own slot's QsaState
         for (int t = 0; t < T; ++t) {
             QsaState& st = *states[t];
@@ -229,32 +208,12 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
     const int64_t N = g.n_embd, HC = g.hc, K = ss.k, NH = g.n_head, HD = g.head_dim;
     const QsaShapes s = shapes_of(g);
     const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
-    int wt_q_proj, wt_o_proj;
+    int wt_q_proj;
     const void* wp_q_proj = wq("self_attn.q_proj.weight", wt_q_proj);
-    const void* wp_o_proj = wq("self_attn.o_proj.weight", wt_o_proj);
-    const bool fuse_nr = native_rope_enabled() && native_norm_rope_usable((int) HD, (int) s.n_rot);
     try {
         // ---- batched Q projection + Q norm + RoPE (xq_ already holds mixed_[0..T-1] from Pass 2 record_front_slots)
         native_mmvq(wt_q_proj, wp_q_proj, xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
-        if (fuse_nr) {
-            native_qsa_rms_norm_rope(qfull_, (int) (2 * HD), f32("self_attn.q_norm.weight"), qcur_, (int) (T * NH),
-                                     (int) HD, (int) s.n_rot, EPS, rope_scaling(), pos_d, cs);
-        } else {
-            if (cudaMemcpy2DAsync(qcur_, (size_t) HD * 4, qfull_, (size_t) HD * 2 * 4, (size_t) HD * 4,
-                                  (size_t) (T * NH), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
-                err = "mtp batch: q split failed";
-                return false;
-            }
-            native_qsa_rms_norm_weighted(qcur_, f32("self_attn.q_norm.weight"), qcur_, (int) HD, (int) (T * NH), EPS, cs);
-            if (native_rope_enabled()) {
-                native_rope_apply(qcur_, qcur_, (int) (T * NH), (int) HD, (int) s.n_rot, rope_scaling(), pos_d, cs);
-            } else {
-                for (int t = 0; t < T; ++t)
-                    rope_neox_apply(qcur_ + (size_t) t * NH * HD, qcur_ + (size_t) t * NH * HD, (int) NH, (int) HD,
-                                    (int) s.n_rot, states[t]->cos_tab, states[t]->sin_tab, pos_d + t * NH, cs);
-            }
-        }
-        if (st_.kv_rot) fwht256_inplace_cuda(qcur_, (int64_t) T * NH, cs);
+        prepare_heads(HeadKind::Query, T, pos_d, states, cs);
 
         // ---- per-slot dense attention (dual-track: fused qsa_decode_attn_slots when available, else sequential per-row on attn_scratch_)
         if (window_ > 0) window_ids(step_d, T, (int) window_, ident_, cap_, cs);
@@ -275,11 +234,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
             }
         }
         if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
-        if (!try_qsa_gate_q8_1(attn_, qfull_, attn32_, xq_, (int) NH, (int) HD, T, cs)) {
-            native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
-            native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
-        }
-        native_mmvq(wt_o_proj, wp_o_proj, xq_, bo_, (int) (NH * HD), (int) N, T, cs);
+        project_attention_output(T, cs);
 
         // ---- MLP hyper-connection (attention residual write folded in)
         const bool qfuse_hc = mtp_qfuse_hc_on();

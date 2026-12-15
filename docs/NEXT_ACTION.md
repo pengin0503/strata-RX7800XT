@@ -14,11 +14,11 @@
 Use the full HIP build directory in `$BUILD`. These changes have no RX 7800 XT measurements yet.
 
 ```bash
-cmake --build "$BUILD" --target verify_parity gr_parity rope_parity
+cmake --build "$BUILD" --target verify_parity gr_parity rope_parity mmvq_fused_parity
 STRATA_Q81_VEC4=1 STRATA_QSA_GATE_Q8=1 "$BUILD/verify_parity" --selftest --require-gate --bench
 STRATA_QSA_GATE_Q8=0 "$BUILD/verify_parity" --selftest
 STRATA_Q81_VEC4=0 "$BUILD/verify_parity" --selftest
-STRATA_NORM_ROPE=1 ctest --test-dir "$BUILD" -R '^(gr_parity|rope_parity)$' --output-on-failure
+STRATA_NORM_ROPE=1 ctest --test-dir "$BUILD" -R '^(gr_parity|rope_parity|mmvq_fused_off|mmvq_fused_parity_ts[01])$' --output-on-failure
 ```
 
 The required gate check compares all six packed Q8_1 outputs with two separate launches. The benchmark times both orders for 24 heads. `STRATA_QSA_GATE_Q8=0` restores the two-stage gate on gfx1101. The single-token norm/RoPE path respects `STRATA_NO_NORM_ROPE=1`. Neither switch reverts the staging layout or MTP row reuse. Compare the complete branch against its base with the same Swift weights, 95K draft vocabulary, context, seed and power limits. Compare generated IDs and acceptance counts with graph replay both on and off before interpreting throughput. Include short JA, code and the 32K needle workload.

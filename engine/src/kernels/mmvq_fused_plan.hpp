@@ -24,7 +24,7 @@ struct Plan {
 };
 
 inline Plan plan(const NativeMmvqProjection* p, int count, int n_in, int ncols) {
-    if (!p || (count != 2 && count != 3) || ncols < 2 || ncols > 4 || n_in <= 0 || n_in > INT_MAX / ncols)
+    if (!p || (count != 2 && count != 3) || ncols < 2 || ncols > 8 || n_in <= 0 || n_in > INT_MAX / ncols)
         return {};
     // K,V,Q may not all share a quant. Pick the matching pair, including K+Q or V+Q.
     int i = 0, j = 1;
@@ -35,14 +35,15 @@ inline Plan plan(const NativeMmvqProjection* p, int count, int n_in, int ncols) 
         if (p[i].type != p[j].type) return {};
     }
     const int type = p[i].type;
-    if ((type != 8 && type != 12 && type != 13) || n_in % (type == 8 ? 32 : 256)) return {};
+    const bool small = type == 2 || type == 6 || type == 8;
+    if ((!small && type != 12 && type != 13 && type != 14) || n_in % (small ? 32 : 256)) return {};
     const bool triple = j == 1 && count == 3 && type == p[2].type;
     const unsigned mask = triple ? 7u : (1u << i) | (1u << j);
     int total = 0;
     for (int k = 0; k < count; ++k) {
         if (!(mask & (1u << k))) continue;
         const auto& q = p[k];
-        if (q.rows <= 0 || q.rows > INT_MAX - total || !q.weights || !q.y ||
+        if (q.rows <= 0 || q.rows > INT_MAX / ncols || q.rows > INT_MAX - total || !q.weights || !q.y ||
             (reinterpret_cast<std::uintptr_t>(q.weights) & 3) || (reinterpret_cast<std::uintptr_t>(q.y) & 3))
             return {};
         total += q.rows;

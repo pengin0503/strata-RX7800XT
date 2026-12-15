@@ -39,7 +39,6 @@
                 };
                 // #783 PR-f (stuchapin909): the per-head RMSNorm and the rope in one launch, bit-identical to the pair
                 // (rope_parity check 6); STRATA_NO_NORM_ROPE=1 keeps the two; off on HIP until its parity check passes
-                const bool fuse_nr = fuse_nr_hd;
                 auto norm_rope_s = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos, cudaStream_t ns) {
                     const bool can_fuse = (cols == (int) HD) ? fuse_nr_hd
                                         : (cols == (int) ID) ? fuse_nr_id
@@ -64,6 +63,32 @@
                 // the first verify graph launch with --kv q4_0 + KV streaming + MTP; whether the graph size is the cause is
                 // not confirmed)
                 const bool qb = dec_batch && n > 1 && nat_qsa && nat_rope && (!st.kv_q4 || qb_q4);
+                // The main, side-projection and parallel query streams must use
+                // the same Q|gate layout and norm/RoPE dispatch. Only the caller
+                // owns projection scheduling and stream joins.
+                auto prepare_queries = [&](cudaStream_t ns) -> bool {
+                    const int group = qb ? n : 1;
+                    for (int t = tb; t < te; t += group) {
+                        float* qc = qcur_ + t * NH * HD;
+                        const float* qg = qfull_ + t * NH * 2 * HD;
+                        const int rows = (int) (group * NH);
+                        if (fuse_nr_hd) {
+                            native_qsa_rms_norm_rope(qg, (int) (2 * HD), (const float*) wqn->data, qc,
+                                                     rows, (int) HD, (int) s.n_rot, EPS, rscale, pos_ + t * NH, ns);
+                        } else {
+                            if (qb) {
+                                copy_rows_strided(qc, qg, rows, HD, 2 * HD, ns);
+                            } else if (cudaMemcpy2DAsync(qc, HD * sizeof(float), qg, 2 * HD * sizeof(float),
+                                                         HD * sizeof(float), rows, cudaMemcpyDeviceToDevice, ns) != cudaSuccess) {
+                                err = "verify: the q/gate split failed";
+                                return false;
+                            }
+                            norm_rope_on(qc, wqn, rows, (int) HD, pos_ + t * NH, ns);
+                        }
+                        if (st.kv_rot) fwht256_inplace_cuda(qc, rows, ns);
+                    }
+                    return true;
+                };
                 if (!q8_attn) quant_in(xm, (int) N);
                 // STRATA_DF_BRANCH: the query side (q and its norm/RoPE/rotation on side 0, the indexer query on side 1)
                 // beside the K/V side; the indexer query joins before the block scores, the query before attention
@@ -72,14 +97,11 @@
                     if (!fork(0)) return false;
                     native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
                                 (int) (NH * 2 * HD), n, df_side_[0]);
-                    copy_rows_strided(qcur_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, (int64_t) n * NH, HD, 2 * HD,
-                                      df_side_[0]);
-                    norm_rope_on(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, df_side_[0]);
-                    if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, df_side_[0]);   // <Hq, Hk> = <q, k>
+                    if (!prepare_queries(df_side_[0])) return false;
                     if (!fork(1)) return false;
                     bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
                                               IQ * ID, N, IQ * ID, n, df_side_[1]);
-                    norm_rope_on(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ, df_side_[1]);
+                    norm_rope_s(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ, df_side_[1]);
                 }
                 // STRATA_SIDE_MIXER=1 / =2 (fork Eddoursul 34a35db + b063c13): the indexer's key projection,
                 // the tail's snapshot, its keys appended, its query projection, norm and RoPE, the block scores and the
@@ -300,34 +322,7 @@
                                                                    qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), n, ns);
                     else native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
                                      (int) (NH * 2 * HD), n, ns);
-                    if (qb) {
-                        if (fuse_nr) {   // the q/gate split reads q straight out of the q|gate rows (stride 2 * HD)
-                            native_qsa_rms_norm_rope(qfull_ + tb * NH * 2 * HD, (int) (2 * HD), (const float*) wqn->data,
-                                                     qcur_ + tb * NH * HD, (int) (n * NH), (int) HD, (int) s.n_rot, EPS,
-                                                     rscale, pos_ + tb * NH, ns);
-                        } else {
-                            copy_rows_strided(qcur_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, (int64_t) n * NH, HD, 2 * HD, ns);
-                            norm_rope_s(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, ns);
-                        }
-                        if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, ns);   // <Hq, Hk> = <q, k>
-                    } else {
-                        for (int t = tb; t < te; ++t) {
-                            float* qc = qcur_ + t * NH * HD;
-                            if (fuse_nr) {
-                                native_qsa_rms_norm_rope(qfull_ + t * NH * 2 * HD, (int) (2 * HD), (const float*) wqn->data, qc,
-                                                         (int) NH, (int) HD, (int) s.n_rot, EPS, rscale, pos_ + t * NH, ns);
-                            } else {
-                                if (cudaMemcpy2DAsync(qc, (size_t) HD * 4, qfull_ + t * NH * 2 * HD, (size_t) HD * 2 * 4,
-                                                      (size_t) HD * 4, (size_t) NH, cudaMemcpyDeviceToDevice, ns) != cudaSuccess) {
-                                    err = "verify: the q/gate split failed";
-                                    return false;
-                                }
-                                norm_rope_s(qc, wqn, (int) NH, (int) HD, pos_ + t * NH, ns);
-                            }
-                            if (st.kv_rot) fwht256_inplace_cuda(qc, NH, ns);   // <Hq, Hk> = <q, k>
-                        }
-                    }
-                    return true;
+                    return prepare_queries(ns);
                 };
                 if (sidem) {
                     if (!branch(mfork_, cs, side_, "fork")) return false;
@@ -622,7 +617,7 @@
                 stamp(l, 13, grp);
                 if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
                 if (nat_qsa && try_qsa_gate_q8_1(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD,
-                                                  attn32_ + tb * NH * HD, xq_, (int) NH, (int) HD, n, cs)) {
+                                                  attn32_ + tb * NH * HD, group_q8, (int) NH, (int) HD, n, cs)) {
                     il_ready = false;
                     stamp(l, 14, grp);
                 } else {

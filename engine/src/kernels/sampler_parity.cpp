@@ -469,6 +469,97 @@ void bench_sampled() {
 }
 
 #if defined(STRATA_USE_HIP)
+int check_same_stream_tail() {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) {
+        std::fprintf(stderr, "sample tail: UNMEASURED (no HIP device)\n");
+        return 2;
+    }
+    using namespace strata::kernels;
+    constexpr int MaxT = kWindowMaxT, NV = 248320, H = 37;
+    cudaStream_t cs = nullptr;
+    check(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "tail stream");
+    std::vector<float> stale((size_t) MaxT * NV, -8.0f);
+    std::vector<int> history(MaxT * H);
+    for (int t = 0; t < MaxT; ++t) {
+        stale[(size_t) t * NV + 5] = 1000.0f;
+        for (int h = 0; h < H; ++h) history[t * H + h] = NV - 1 - (h * 3 + t) % 23;
+    }
+    DeviceRows rows(stale, MaxT, history, H);
+    float* stage = nullptr;
+    check(cudaHostAlloc(&stage, stale.size() * sizeof(float), cudaHostAllocDefault), "tail producer source");
+    int *h_out = nullptr, *m_out = nullptr;
+    check(cudaHostAlloc(&h_out, MaxT * sizeof(int), cudaHostAllocMapped), "tail host output");
+    check(cudaHostGetDevicePointer((void**) &m_out, h_out, 0), "tail map output");
+    float* d_bias = nullptr;
+    check(cudaMalloc(&d_bias, NV * sizeof(float)), "tail alloc bias");
+    std::vector<float> bias(NV, 0.0f);
+    bias.back() = -std::numeric_limits<float>::infinity();
+    for (int v = NV - 2; v > NV - 14; --v) bias[v] = 0.25f;
+    check(cudaMemcpy(d_bias, bias.data(), bias.size() * sizeof(float), cudaMemcpyHostToDevice), "tail copy bias");
+
+    // The first window may not allocate or launch down this early path.
+    SamplerParams p;
+    std::fill_n(h_out, MaxT, -1);
+    const auto cold = try_enqueue_sample_tail(rows.l, 1, NV, nullptr, 0, p, m_out, cs);
+    check(cudaStreamSynchronize(cs), "tail cold sync");
+    if (cold != SampleTailSubmit::Deferred || h_out[0] != -1) {
+        std::fprintf(stderr, "sample tail: cold path was not deferred without a write\n");
+        return 1;
+    }
+    int checked = 0, bad = 0;
+    for (int T : {1, 3, 5, 8, MaxT}) for (int arm = 0; arm < 4; ++arm) {
+        p = SamplerParams{};
+        p.seed = 13u + (uint64_t) arm * 41u;
+        p.counter = arm < 2 ? 32768 + arm : 4294967294ULL + arm;
+        p.temperature = arm & 1 ? 0.55f : 0.91f;
+        p.top_k = arm & 1 ? 64 : 24;
+        p.min_p = arm & 1 ? 0.10f : 0.0f;
+        p.gumbel = (arm & 2) != 0;
+        p.penalty_last_n = arm & 1 ? 11 : 0;
+        p.penalty_repeat = 1.1f;
+        p.penalty_freq = 0.07f;
+        p.logit_bias = arm & 1 ? d_bias : nullptr;
+        const int* hist = p.penalty_last_n ? rows.h : nullptr;
+        const int stride = hist ? H : 0;
+        // Every row is a different distribution, none has the stale token #5.
+        const size_t bytes = (size_t) T * NV * sizeof(float);
+        std::fill_n(stage, (size_t) T * NV, -8.0f);
+        for (int t = 0; t < T; ++t) {
+            for (int j = 0; j < 60; ++j)
+                stage[(size_t) t * NV + NV - 1 - j] =
+                    4.0f + float((j * 37 + t * (j + 11) + arm * 13) % 127) / 96.0f;
+        }
+        std::vector<int> two_fences(T);
+        check(cudaMemcpyAsync(rows.l, stage, bytes, cudaMemcpyHostToDevice, cs), "tail control producer");
+        check(cudaStreamSynchronize(cs), "tail control producer fence");
+        sample_tokens(rows.l, T, NV, hist, stride, p, rows.o, cs);  // also warms existing split scratch
+        check(cudaStreamSynchronize(cs), "tail control sampler fence");
+        check(cudaMemcpy(two_fences.data(), rows.o, (size_t) T * sizeof(int), cudaMemcpyDeviceToHost), "tail control read");
+
+        check(cudaMemcpyAsync(rows.l, stale.data(), bytes, cudaMemcpyHostToDevice, cs), "tail restore stale");
+        check(cudaStreamSynchronize(cs), "tail restore fence");
+        std::fill_n(h_out, MaxT, -1);
+        check(cudaMemcpyAsync(rows.l, stage, bytes, cudaMemcpyHostToDevice, cs), "tail candidate producer");
+        const auto result = try_enqueue_sample_tail(rows.l, T, NV, hist, stride, p, m_out, cs);
+        check(cudaStreamSynchronize(cs), "tail candidate single fence");
+        if (result != SampleTailSubmit::Queued) {
+            std::fprintf(stderr, "sample tail: width %d arm %d did not reach the fast path\n", T, arm);
+            return 1;
+        }
+        for (int t = 0; t < T; ++t) {
+            ++checked;
+            if (h_out[t] < NV - 60 || h_out[t] >= NV || two_fences[t] != h_out[t]) ++bad;
+        }
+    }
+    check(cudaFree(d_bias), "tail free bias");
+    check(cudaFreeHost(h_out), "tail free mapped output");
+    check(cudaFreeHost(stage), "tail free producer source");
+    check(cudaStreamDestroy(cs), "tail stream destroy");
+    std::printf("sample tail: %d IDs checked, %d mismatches, same-stream warm arm reached\n", checked, bad);
+    return bad ? 1 : 0;
+}
+
 // Focused hardware check; never silently compare the one-row fallback with itself.
 int check_slot_runs() {
     int devices = 0;
@@ -531,6 +622,7 @@ int check_slot_runs() {
 int main(int argc, char** argv) {
 #if defined(STRATA_USE_HIP)
     if (argc == 2 && std::string(argv[1]) == "--slot-runs") return check_slot_runs();
+    if (argc == 2 && std::string(argv[1]) == "--same-stream-tail") return check_same_stream_tail();
 #endif
     bool selftest = false, bench = false;
     for (int i = 1; i < argc; ++i) {

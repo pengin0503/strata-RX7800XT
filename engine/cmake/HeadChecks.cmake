@@ -28,7 +28,18 @@ foreach(_plain 0 1)
   add_test(NAME slot_run_plain_${_plain} COMMAND sampler_parity --slot-runs)
   set_tests_properties(slot_run_plain_${_plain} PROPERTIES LABELS head_device SKIP_RETURN_CODE 2
     ENVIRONMENT "STRATA_OLD_SAMPLER=0;STRATA_SAMPLER_ONE_BLOCK=0;STRATA_SAMPLER_PLAIN=${_plain}")
+  add_test(NAME sample_tail_plain_${_plain} COMMAND sampler_parity --same-stream-tail)
+  set_tests_properties(sample_tail_plain_${_plain} PROPERTIES LABELS head_device SKIP_RETURN_CODE 2
+    ENVIRONMENT "STRATA_OLD_SAMPLER=0;STRATA_SAMPLER_ONE_BLOCK=0;STRATA_SAMPLER_PLAIN=${_plain};STRATA_SPEC_GUMBEL=${_plain}")
 endforeach()
+
+add_executable(spec_proposal_parity src/kernels/spec_proposal_parity.cpp)
+target_link_libraries(spec_proposal_parity PRIVATE strata_head_kernels)
+target_compile_features(spec_proposal_parity PRIVATE cxx_std_17)
+set_target_properties(spec_proposal_parity PROPERTIES LINKER_LANGUAGE HIP)
+add_test(NAME spec_proposal_parity COMMAND spec_proposal_parity)
+set_tests_properties(spec_proposal_parity PROPERTIES LABELS head_device SKIP_RETURN_CODE 2
+  ENVIRONMENT "STRATA_OLD_SAMPLER=0;STRATA_SAMPLER_ONE_BLOCK=0" TIMEOUT 120)
 
 # GDN commit shares verify_kernels.cu; no new HIP translation unit.
 add_executable(gdn_rolling_parity tests/hip/gdn_rolling_parity.cpp)

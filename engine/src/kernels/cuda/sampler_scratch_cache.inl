@@ -1,5 +1,5 @@
 template<class Mutex = std::mutex>
-int2* split_scratch(void* stream, size_t entries) {
+int2* split_scratch(void* stream, size_t entries, bool may_allocate = true) {
     struct Slot {
         int device;
         void* stream;
@@ -30,6 +30,9 @@ int2* split_scratch(void* stream, size_t entries) {
             break;
         }
     }
+    // A queued verify cannot cross an implicit allocation fence here.
+    // Cold/growth cases retain the original synchronous-call sequence.
+    if (!may_allocate) return nullptr;
     auto publish_fast = [&](int2* p, size_t e) {
         if (!match) match = &recent[next++ % 4];
         *match = {device, stream, p, e};

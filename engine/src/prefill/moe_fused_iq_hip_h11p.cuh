@@ -216,7 +216,7 @@ __host__ __device__ constexpr int nh_wpe(int t, bool gu) {
     return 1;
 }
 
-template <int WT, bool GU, bool D16 = false>
+template <int WT, bool GU, bool D16 = false, bool BSHORT = false>
 __global__ void __launch_bounds__(NW_THREADS) __attribute__((amdgpu_waves_per_eu(nh_wpe(WT, GU))))
 native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _Float16* __restrict__ act,
                    const int32_t* __restrict__ src, _Float16* __restrict__ out, float* __restrict__ dm) {
@@ -343,14 +343,23 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
         const uint4* bsrc = reinterpret_cast<const uint4*>(act + (size_t) sr * KD + 32 * uj);
         uint32_t raw[raw_words(WT)] = {};
         nh_load_unit<WT>(unit(0), sub(0), raw);
-        uint4 b0{}, b1{}, b2{}, b3{};
-        if (b_on) { b0 = bsrc[0]; b1 = bsrc[1]; b2 = bsrc[2]; b3 = bsrc[3]; }
         uint4* bdst = reinterpret_cast<uint4*>(&bt[ur][32 * uj]);
-        put(raw);
-        if (b_on) { bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3; }
-        if (NS > 1) {
-            nh_load_unit<WT>(unit(1), sub(1), raw);
-            if (b_on) { b0 = bsrc[8]; b1 = bsrc[9]; b2 = bsrc[10]; b3 = bsrc[11]; }
+        uint4 b0{}, b1{}, b2{}, b3{};
+        if constexpr (BSHORT) {
+            // Put the same B vectors directly into LDS for the upcoming
+            // stage. Keeping four uint4s across the WMMA body can turn
+            // the legacy prefetch into compiler private scratch accesses.
+            put(raw);
+            if (b_on) h11p_copy_b_stage(bdst, bsrc, 0);
+            if (NS > 1) nh_load_unit<WT>(unit(1), sub(1), raw);
+        } else {
+            if (b_on) { b0 = bsrc[0]; b1 = bsrc[1]; b2 = bsrc[2]; b3 = bsrc[3]; }
+            put(raw);
+            if (b_on) { bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3; }
+            if (NS > 1) {
+                nh_load_unit<WT>(unit(1), sub(1), raw);
+                if (b_on) { b0 = bsrc[8]; b1 = bsrc[9]; b2 = bsrc[10]; b3 = bsrc[11]; }
+            }
         }
         const bool on = 64 * wn < nrows;
         nh_f8 acc[2][4];
@@ -399,11 +408,17 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
             }
             if (s + 1 < NS) {
                 STRATA_HIP_LDS_BARRIER();
-                put(raw);
-                if (b_on) { bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3; }
-                if (s + 2 < NS) {
-                    nh_load_unit<WT>(unit(s + 2), sub(s + 2), raw);
-                    if (b_on) { b0 = bsrc[8 * (s + 2)]; b1 = bsrc[8 * (s + 2) + 1]; b2 = bsrc[8 * (s + 2) + 2]; b3 = bsrc[8 * (s + 2) + 3]; }
+                if constexpr (BSHORT) {
+                    if (b_on) h11p_copy_b_stage(bdst, bsrc, s + 1);
+                    put(raw);
+                    if (s + 2 < NS) nh_load_unit<WT>(unit(s + 2), sub(s + 2), raw);
+                } else {
+                    put(raw);
+                    if (b_on) { bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3; }
+                    if (s + 2 < NS) {
+                        nh_load_unit<WT>(unit(s + 2), sub(s + 2), raw);
+                        if (b_on) { b0 = bsrc[8 * (s + 2)]; b1 = bsrc[8 * (s + 2) + 1]; b2 = bsrc[8 * (s + 2) + 2]; b3 = bsrc[8 * (s + 2) + 3]; }
+                    }
                 }
             }
         }
@@ -472,7 +487,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
 }
 
 // Resident blocks per WGP on RX 7800 XT (gfx1101: 30 WGPs, 128 KiB LDS/WGP, 1536 VGPRs/SIMD, 24-VGPR granularity).
-template <int T, bool GU, bool D16 = false>
+template <int T, bool GU, bool D16 = false, bool BSHORT = false>
 int nh_blocks_wgp() {
     static std::atomic<int> cache[32]{};
     int dev = 0;
@@ -483,7 +498,7 @@ int nh_blocks_wgp() {
     const int cached = cache[dev].load(std::memory_order_acquire);
     if (cached > 0) return cached;
     hipFuncAttributes fa{};
-    if (hipFuncGetAttributes(&fa, reinterpret_cast<const void*>(native_h11p_kernel<T, GU, D16>)) != hipSuccess || fa.numRegs <= 0) {
+    if (hipFuncGetAttributes(&fa, reinterpret_cast<const void*>(native_h11p_kernel<T, GU, D16, BSHORT>)) != hipSuccess || fa.numRegs <= 0) {
         (void) hipGetLastError();
         cache[dev].store(2, std::memory_order_release);
         return 2;

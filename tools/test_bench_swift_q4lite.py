@@ -560,6 +560,30 @@ new.replace(src)
             with self.subTest(log=invalid, side=side), self.assertRaises(ValueError):
                 evidence(invalid, side)
 
+    def test_page_candidate_prefill_requires_both_exact_routes(self):
+        a, b = bench.arm_env("kv-page-candidates")
+        for env in (a, b):
+            self.assertEqual(env["STRATA_PF_KV_PAGED"], "1")
+            self.assertEqual(env["STRATA_KV_HOST_DMA"], "1")
+        self.assertEqual(a["STRATA_PF_KV_PAGE_CANDIDATES"], "0")
+        self.assertEqual(b["STRATA_PF_KV_PAGE_CANDIDATES"], "1")
+        stream = "strata generate: KV streaming: 8192 of 32768 cells per QSA layer in VRAM\n"
+        paged = ("strata prefill: paged KV (no full-prefix staging), "
+                 "resident-map cumulative misses=512 lookups=2048 calls=8\n")
+        page = "strata prefill: exact QSA page candidates (paged resolve)\n"
+        grouping = "strata prefill: exact QSA page candidates expanded causal group 3->32\n"
+
+        def evidence(log, side):
+            return bench.kv_evidence(log, "kv-page-candidates", side, 8192, 32768, 16400)
+
+        self.assertIsNone(evidence(stream + paged, "A")["page_candidates"])
+        self.assertEqual(evidence(stream + page + grouping + paged, "B")["page_candidates"], (3, 32))
+        for log, side in ((stream, "A"), (stream + page + paged, "B"),
+                          (stream + page + grouping + paged, "A"), (stream + grouping + paged, "B"),
+                          (stream + page + grouping.replace("3->32", "3->3") + paged, "B")):
+            with self.subTest(side=side, log=log), self.assertRaises(ValueError):
+                evidence(log, side)
+
     def test_compact_prompt_scorer_requires_real_tiled_execution(self):
         log = ("strata prefill: compact QSA score slab cells=16777344 reference=67109376 "
                "tiles=96 peak_pitch=262146\n")
@@ -602,6 +626,24 @@ new.replace(src)
         for text, side in ((log, "A"), ("", "B"), (no_hit, "B"), (log + log, "B")):
             with self.assertRaises(ValueError):
                 bench.mtp_handoff_evidence(text, side, True)
+
+    def test_flight_join_requires_actual_inflight_work(self):
+        log = "  ple io: 160 rows, 0.0% row-cache hits, 52 SSD reads, in-flight joined rows=8\n"
+        absent = log.replace(", in-flight joined rows=8", "")
+        self.assertEqual(bench.ple_flight_join_evidence(log, "B", timed=True), 8)
+        self.assertEqual(bench.ple_flight_join_evidence(absent, "A", timed=True), 0)
+        self.assertEqual(bench.ple_flight_join_evidence(absent, "B", timed=False), 0)
+        for text, side in ((log, "A"), (absent, "B"), (log + log, "B"),
+                           (log.replace("rows=8", "rows=0"), "B"),
+                           (log.replace("rows=8", "rows=161"), "B")):
+            with self.assertRaises(ValueError):
+                bench.ple_flight_join_evidence(text, side, timed=True)
+        a, b = bench.arm_env("ple-flight-join")
+        self.assertEqual(a["STRATA_PLE_JOIN_INFLIGHT"], "0")
+        self.assertEqual(b["STRATA_PLE_JOIN_INFLIGHT"], "1")
+        for key in ("STRATA_PLE_BATCH_PREFETCH", "STRATA_PLE_PARTIAL_PREFETCH", "STRATA_PLE_RETIRED_PAGES"):
+            self.assertEqual(a[key], "1")
+            self.assertEqual(b[key], a[key])
 
     def test_compute_profile_wraps_only_explicit_treatment(self):
         self.assertNotEqual(self.run_bench("--dry-run", "--arm", "compute-profile"), 0)
@@ -804,7 +846,7 @@ print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*
             if arm in bench.STREAMED_KV_ARMS:
                 self.paths["tokens"].write_text("2 " * 16386)
                 opts.extend(["--kv-resident", "8192"])
-            if arm == "kv-paged-prefill":
+            if arm in ("kv-paged-prefill", "kv-page-candidates"):
                 opts.extend(["--expert-cache-slots", "4000"])
             if arm == "qsa-score-slab":
                 opts.extend(["--expert-cache-slots", "4000", "--max-context", "131072"])

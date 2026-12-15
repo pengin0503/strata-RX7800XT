@@ -33,6 +33,7 @@
 #include "strata/core/gfx12_platform_defaults.hpp"
 
 #if defined(__HIPCC__)
+#include "strata/prefill/h11p_act_stage.hpp"
 #include "moe_f16_common.cuh"
 #include "moe_f16_kq.hpp"
 #include "moe_p1a.hpp"

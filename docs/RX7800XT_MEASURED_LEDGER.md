@@ -667,3 +667,22 @@ for the isolated H09 and MTP dense startup contributions. The bounded dense
 transfer is optional; the range validation is independent. Its R09 `pread`
 approach was not adopted because the tested packed controls increased the
 number of actual read syscalls.
+
+### Follow-through from `30e5bd8` — host and offline gfx1101 evidence
+
+The unchanged [first objective](research/RX7800XT_DECODE_200_ARCHITECTURE_REDESIGN_2026_12_15.md)
+still requires physical native Swift testing. No new target rates, physical
+1M context result, Needle/KLD, task-quality score or stability result was
+measured. Experimental GPU/Scheduling paths remain off by default.
+
+| Path | Verified cut and measurement boundary |
+|---|---|
+| [Native prompt stream](research/native_prompt_stream_2026_12_15/README.md) | The same native file IDs are read in 64 KiB blocks without whole-text staging. 1M-ID parser alone: 39.91→24.76 ms, 16,600→10,088 KiB process peak in the warm CPU fixture. Not prefill or TTFT. |
+| [Context-ceiling output receipts](SWIFT_LONG_AB.md) | Full prompt echo remains checked ID for ID. From 32 long synthetic child launches, 218,479,481 raw stdout bytes were captured in tmpfs and 333,049 bytes retained in result logs. This is not a physical SSD-write test or 1M GPU run. |
+| [Q6 head DPP fetch](research/RX7800XT_Q6_HEAD_DPP_2026_12_15.md) | The eligible raw Q6_K T1 head on gfx1101 uses the same representation and arithmetic. Logical per-lane QL/QH requests 256→224 B per block; observed compiler VGPR74→50, zero scratch, 48 stock Q6 kernel texts unchanged. This is not a DRAM byte or throughput measurement. |
+| [Warm sampled verify join](research/SWIFT_VERIFY_SAMPLE_TAIL_2026_12_15.md) | When the exact legacy split sampler has warm scratch and full logits on the same stream, enqueue before the mandatory fence: two host waits become one. Greedy, lazy logits, proposal, split and other nonmatching paths retain the previous ordering. No GPU timing inferred. |
+| [Proposal ID reuse](research/SWIFT_VERIFY_SAMPLE_TAIL_2026_12_15.md#independently-remove-the-probabilistic-draft-id-reupload) | Exact probabilistic verification reuses the graph's own candidate IDs on the opt-in solo route; one redundant H2D call removed, 60 bytes at T=16. The proposal values and unsupported/staged paths are unchanged. |
+| [Exact QSA page candidates](research/SWIFT_KV_HOT_WINDOW.md#exact-page-candidate-resolve-on-the-paged-path) | A 2,051-ID sparse row uses 1,026 instead of 4,101 logical ID reads. First 8K chunk with 8K resident cells: 2,048→193 planned resolves including the dense prefix. Nine stock gfx1101 machine-code sections byte-match; physical transfer and latency stay unmeasured. |
+| [Short B lifetime in MoE prefill](research/SWIFT_GFX1101_H11P_SHORT_B.md) | Eligible gfx1101 h11p MoE paths stage the same activation tiles just before use. Across 10 GU/Down variants, up to 80 B/thread of prior private scratch falls to 0, with 4–8 fewer VGPRs and identical WMMA order. The 130 old GPU functions are byte-identical. Prefetch latency and physical prefill rate remain unmeasured. |
+| [Join pending Direct PLE reads](research/swift_ple_compact_2026_12_15/README.md) | A later overlapping small window can wait on the already-submitted extent, without changing decoded rows. Linux DirectFile tmpfs AIO and pread-pool replay: 64→56 requests and 270,336→233,472 requested bytes. Completion, partial submit and exception rollback are tested. No benefit established for standalone cold 8K or for physical NVMe. |
+| [Six-guard Q8 refinement, rejected](research/swift_ple_projection_refine_2026_12_15/README.md) | At fixed bytes and frozen settings, 384 held-out rows showed only 0.08–0.49% K/V aggregate SSE reduction, below the declared gate, with individual regressions. Keep the prior fitted artifact and do not tune on this holdout. |

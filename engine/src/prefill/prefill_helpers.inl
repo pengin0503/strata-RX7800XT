@@ -404,16 +404,33 @@ bool run_qsa_paged_attn(ImplT& m, const core::QsaState& st, const strata::kernel
     const bool rotate = st.kv_rot;
     const int64_t ld16 = ld > 0 ? ld : ZV;
     const uint64_t scratch = uint64_t(m.attn_batch) * qsa_decode_attn_scratch_floats(m.cap, s);
+    // WMMA's arithmetic policy uses the original logical T, not a resolve
+    // group. The MALL override, however, chooses a kernel from the batch
+    // working set. Preserve the old boundaries if that override is enabled.
+    const bool causal_groups = m.kv_strict_pages && !universal_kv_mall_hint_enabled();
     for (int64_t at = 0; at < T;) {
         const PagedKvSpan span = paged_kv_span(m.steps_host.data() + at * kStepCount, T - at,
-                                              st.n_slots, m.cap, s.page_size);
+                                              st.n_slots, m.cap, s.page_size, causal_groups);
         if (span.rows <= 0) {
             err = "prefill: cannot cover the requested QSA pages in the resident KV pool";
             return false;
         }
         const int64_t begin = at + span.resolve_first;
-        core::qsa_kv_resolve(st, *m.g, m.sel_ids + begin * m.cap, m.steps_dev + begin * kStepCount,
-                              span.resolve_rows, m.cap, cs);
+        kv_stream_resolve(st.map, pools, st.host, core::qsa_kv_format(st),
+                          m.sel_ids + begin * m.cap, m.steps_dev + begin * kStepCount,
+                          span.resolve_rows, m.cap, s, cs, m.kv_strict_pages);
+        if (m.kv_strict_pages && !m.kv_strict_pages_reported) {
+            std::fprintf(stderr, "strata prefill: exact QSA page candidates (paged resolve)\n");
+            m.kv_strict_pages_reported = true;
+        }
+        if (causal_groups && !m.kv_causal_group_reported) {
+            const int64_t disjoint = st.n_slots / paged_kv_pages_per_sparse_row(m.cap, s.page_size);
+            if (span.resolve_rows > disjoint) {
+                std::fprintf(stderr, "strata prefill: exact QSA page candidates expanded causal group %lld->%lld\n",
+                             (long long) disjoint, (long long) span.resolve_rows);
+                m.kv_causal_group_reported = true;
+            }
+        }
         auto* q = m.q + at * kQW;
         auto* out = m.attn + at * kQW;
         auto* qf = m.Qf + at * kQFull;

@@ -44,6 +44,17 @@ struct SamplerParams {
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p, int* out, void* stream);
 
+enum class SampleTailSubmit { Deferred, Queued, Failed };
+
+#if defined(STRATA_USE_HIP)
+// Try the ordinary split sampler without allocating or growing scratch
+// while a verifier graph is queued ahead of it. Deferred means no work
+// queued. Failed can leave work in flight; the caller must drain.
+SampleTailSubmit try_enqueue_sample_tail(const float* logits, int rows, int vocab,
+                                         const int* history, int stride, const SamplerParams& p,
+                                         int* out, void* stream);
+#endif
+
 // The greedy pick (no penalties) on a thread-block cluster of 8 CTAs per row (sm_90+, CUDA; S19): the same token as
 // sample_tokens' one-block argmax, which takes it unless STRATA_ARGMAX_MULTI=0.  False (nothing launched) where it
 // cannot run: HIP, a card or a build below sm_90.  Device pointers; capturable.

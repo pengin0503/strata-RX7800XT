@@ -3257,12 +3257,10 @@ int main(int argc, char** argv) {
         }
         else if (a == "--tokens-file") {
             if (have_tokens) { std::fprintf(stderr, "supply one token input only\n"); return 2; }
-            std::ifstream input(next("--tokens-file"));
+            std::ifstream input(next("--tokens-file"), std::ios::binary);
             if (!input) { std::fprintf(stderr, "cannot open token file\n"); return 2; }
-            std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-            if (input.bad()) { std::fprintf(stderr, "cannot read token file\n"); return 2; }
             std::string error;
-            if (text.find('\0') != std::string::npos || !parse_i64_list(text.c_str(), o.tokens, error)) {
+            if (!strata::program::parse_i64_stream(input, o.tokens, error)) {
                 std::fprintf(stderr, "malformed token file: %s\n", error.c_str()); return 2;
             }
             have_tokens = true;
@@ -24317,10 +24315,9 @@ int main(int argc, char** argv) {
                        std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) produced.back()) != o.eos_ids.end();
     if (strata::spec::spec_loop_runs(spec_pos, (int64_t) produced.size(), o.max_new, ended)) {
         auto read_ids = [](const std::string& path, std::vector<int64_t>& ids) {
-            std::ifstream in(path);
-            std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            std::ifstream in(path, std::ios::binary);
             std::string e;
-            return (bool) in && parse_i64_list(text.c_str(), ids, e);
+            return in && strata::program::parse_i64_stream(in, ids, e);
         };
         std::vector<int64_t> oracle, follow;
         if (!o.spec_oracle.empty() && !read_ids(o.spec_oracle, oracle)) {

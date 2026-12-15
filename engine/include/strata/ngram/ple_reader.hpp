@@ -46,6 +46,7 @@ struct ReaderStats {
     uint64_t subpage_plans = 0;         ///< number of narrower compact demand extents planned
     uint64_t subpage_bytes_trimmed = 0; ///< request bytes removed relative to the same full-page extents
     uint64_t compact_streamed_plans = 0; ///< compact tickets that emit jobs as real I/O slots become free
+    uint64_t joined_rows = 0;   ///< attached to a different ticket's already submitted read
     double percentile(double q) const;
 };
 

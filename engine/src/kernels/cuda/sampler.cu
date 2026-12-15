@@ -1237,13 +1237,14 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
 // same floor for a single row and a complete verify window: a grouped
 // submission does not grow staging or change the fallback threshold.
 static bool launch_split(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
-                         const SamplerParams& p, int* out, void* stream, SampledPath path) {
+                         const SamplerParams& p, int* out, void* stream, SampledPath path,
+                         SampleTailSubmit* tail = nullptr) {
     const int n_blocks = coupled_blocks(n_vocab);
     if (path != SampledPath::Split || n_blocks > kSplitMaxBlocks || n_tokens > kSplitMaxRows ||
         stream_capturing(stream)) return false;
     static_assert(kWindowMaxT <= kSlotRunMax && kSlotRunMax <= kSplitMaxRows);
     const size_t rows = (size_t) (n_tokens > kSlotRunMax ? n_tokens : kSlotRunMax);
-    int2* scratch = split_scratch(stream, rows * n_blocks * kSelMax);
+    int2* scratch = split_scratch(stream, rows * n_blocks * kSelMax, tail == nullptr);
     if (!scratch) return false;
     const int k = sampled_k(p.top_k, n_vocab);
 #if defined(STRATA_USE_HIP)
@@ -1261,12 +1262,33 @@ static bool launch_split(const float* logits, int n_tokens, int n_vocab, const i
         sampler_split_part_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * kWarpSize, 0,
                                     (cudaStream_t) stream>>>(logits, n_vocab, history, history_len, p, k, n_blocks, scratch);
     }
+    // Check the part submission before launching merge for the new tail.
+    // Otherwise a successful merge launch can mask a failed part and let
+    // it consume scratch from an earlier window. Old callers are unchanged.
+    if (tail && cudaGetLastError() != cudaSuccess) {
+        *tail = SampleTailSubmit::Failed;
+        return true;
+    }
     sampler_split_merge_kernel<<<(unsigned) n_tokens, kWarpSize, 0, (cudaStream_t) stream>>>(
         scratch, n_blocks, n_vocab, p, k, out);
+    if (tail) *tail = cudaGetLastError() == cudaSuccess ? SampleTailSubmit::Queued : SampleTailSubmit::Failed;
     return true;
 }
 
 #if defined(STRATA_USE_HIP)
+SampleTailSubmit try_enqueue_sample_tail(const float* logits, int rows, int vocab,
+                                         const int* history, int stride, const SamplerParams& params,
+                                         int* out, void* stream) {
+    if (!logits || !out || !stream || rows <= 0 || vocab <= 0 || params.greedy ||
+        !(params.temperature > 0.0f) || !std::isfinite(params.temperature) ||
+        (params.penalty_last_n > 0 && (!history || stride <= 0))) return SampleTailSubmit::Deferred;
+    SamplerParams p = params;
+    if (!p.gumbel) p.gumbel = gumbel_env();
+    auto result = SampleTailSubmit::Deferred;
+    (void) launch_split(logits, rows, vocab, history, stride, p, out, stream, sampled_path(), &result);
+    return result;
+}
+
 bool try_sample_slot_run(const float* logits, int rows, int vocab, const int* history, int stride,
                          const SamplerParams& params, int* out, void* stream) {
     if (!stream || rows < 2 || rows > kSlotRunMax || vocab <= 0 || params.greedy ||

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
+#include <istream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -77,6 +78,10 @@ inline bool append_allowed_ids(std::string_view csv, std::vector<int32_t>& out) 
     }
 }
 
+inline constexpr bool prompt_id_delimiter(unsigned char c) {
+    return c == ',' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
 // The caller owns allocation and clears the output if this append fails.
 inline bool append_i64_range(const char* s, size_t slen, std::vector<int64_t>& out, std::string& err,
                              size_t limit = SIZE_MAX) {
@@ -84,16 +89,13 @@ inline bool append_i64_range(const char* s, size_t slen, std::vector<int64_t>& o
     // Scan in place without duplicating a multi-MiB CSV on the heap.
     const char* p = s;
     const char* const end = s + slen;
-    auto is_delim = [](unsigned char c) {
-        return c == ',' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
-    };
     while (p < end) {
-        while (p < end && is_delim((unsigned char) *p)) ++p;
+        while (p < end && prompt_id_delimiter((unsigned char) *p)) ++p;
         if (p >= end) break;
         int32_t id = 0;
         const auto parsed = std::from_chars(p, end, id);
         if (out.size() - start >= limit || parsed.ec != std::errc{} || id < 0 ||
-            (parsed.ptr != end && !is_delim((unsigned char) *parsed.ptr))) {
+            (parsed.ptr != end && !prompt_id_delimiter((unsigned char) *parsed.ptr))) {
             err = "invalid token id: expected an integer in [0, 2147483647]";
             return false;
         }
@@ -112,6 +114,65 @@ inline bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string
     if (append_i64_range(s, bytes, out, err)) return true;
     out.clear();
     return false;
+}
+
+// Native text files can have a million IDs. Keep the original grammar without
+// staging the entire source (or an unbounded partially read numeral) in RAM.
+inline bool parse_i64_stream(std::istream& in, std::vector<int64_t>& out, std::string& err) {
+    out.clear();
+    const auto fail = [&](const char* message) {
+        err = message;
+        out.clear();
+        return false;
+    };
+    constexpr const char* invalid = "invalid token id: expected an integer in [0, 2147483647]";
+    char block[64 * 1024];
+    in.read(block, sizeof(block));
+    if (in.bad() || (in.fail() && !in.eof())) return fail("cannot read token file");
+    if (in.eof()) {
+        const size_t n = static_cast<size_t>(in.gcount());
+        if (n >= 64) out.reserve(n / 5);
+        if (append_i64_range(block, n, out, err)) return true;
+        out.clear();
+        return false;
+    }
+    uint32_t value = 0;
+    bool negative = false, have_digit = false;
+    for (;;) {
+        const auto* p = block;
+        const auto* end = block + in.gcount();
+        for (; p != end; ++p) {
+            const unsigned char c = static_cast<unsigned char>(*p);
+            const unsigned digit = static_cast<unsigned>(c) - static_cast<unsigned>('0');
+            if (digit < 10) {
+                if (value > static_cast<uint32_t>(INT32_MAX) / 10 ||
+                    (value == static_cast<uint32_t>(INT32_MAX) / 10 &&
+                     digit > static_cast<uint32_t>(INT32_MAX) % 10) ||
+                    (negative && digit != 0)) return fail(invalid);
+                value = value * 10 + digit;
+                have_digit = true;
+            } else if (prompt_id_delimiter(c)) {
+                if (have_digit) {
+                    out.push_back(value);
+                    value = 0;
+                    have_digit = negative = false;
+                } else if (negative) {
+                    return fail(invalid);
+                }
+            } else if (c == '-' && !negative && !have_digit) {
+                negative = true;
+            } else {
+                return fail(invalid);
+            }
+        }
+        if (in.eof()) break;
+        in.read(block, sizeof(block));
+        if (in.bad() || (in.fail() && !in.eof())) return fail("cannot read token file");
+    }
+    if (have_digit) out.push_back(value);
+    else if (negative) return fail(invalid);
+    if (out.empty()) return fail("token list was empty");
+    return true;
 }
 
 // After validation the verifier callbacks and the request can share one

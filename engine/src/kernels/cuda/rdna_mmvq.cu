@@ -9,6 +9,7 @@
 // Enabled via STRATA_RDNA_Q6K=1 or STRATA_HIP_FAST_DEC=1 on gfx1100..gfx1151 (zero rocWMMA dependency).
 #include "strata/common/rdna3_wave32_primitives.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
+#include "strata/core/dispatch_stats.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
@@ -16,6 +17,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "strata/kernels/q6_head_dpp.hpp"
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -48,6 +50,7 @@ constexpr uint32_t kEnvNtMmvqVal   = 1u << 9;
 constexpr uint32_t kEnvKqAll       = 1u << 10;
 constexpr uint32_t kEnvQ6kV2       = 1u << 11;
 constexpr uint32_t kEnvQ80Wmma     = 1u << 12;
+constexpr uint32_t kEnvHeadDpp     = 1u << 13;
 
 inline int env_tristate_cold(const char* name) noexcept {
     const int tri = strata::common::detail::env_flag_tristate(name);
@@ -85,6 +88,10 @@ uint32_t load_rdna_mmvq_env_bits() noexcept {
     }
     if (env_tristate_cold("STRATA_RDNA_Q80_WMMA") != 0) {
         v |= kEnvQ80Wmma;
+    }
+
+    if (env_tristate_cold("STRATA_RDNA3_Q6K_HEAD_DPP") == 1) {
+        v |= kEnvHeadDpp;
     }
 
     s_bits.store(v, std::memory_order_release);
@@ -363,17 +370,54 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_v2_ke
     }
 }
 
+// Reuse raw QH dwords across paired lanes and the QL alignment carry across
+// neighboring lanes. All loads in this body are at least DWORD-aligned.
+// The only QH overfetch is the carry dword of each 8-B half, at most
+// reaching the first scale dword. There is no access outside the GGUF row.
+#if defined(__gfx1101__)
+__device__ __forceinline__ void q6_head_dpp_load(const uint8_t* row, int sb, int lane, uint4& ql, uint4& qh) {
+    namespace q = q6_head_dpp;
+    using Aligned128 = uint32_t __attribute__((ext_vector_type(4), aligned(4)));
+    using Aligned64 = uint32_t __attribute__((ext_vector_type(2), aligned(4)));
+    const uint8_t* base = row + q::aligned_block(sb);
+    const auto ql_raw = __builtin_nontemporal_load(reinterpret_cast<const Aligned128*>(base + q::ql_offset(lane)));
+    const uint8_t* hp = base + q::qh_pair_offset(lane);
+    const auto qh_raw = __builtin_nontemporal_load(reinterpret_cast<const Aligned64*>(hp));
+    const uint32_t qh_carry = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(hp + 8));
+
+    // The wave stays full during both fixed passes, irrespective of the
+    // partially occupied last workgroup. Keep exchanges convergent.
+    const uint32_t peer0 = __builtin_amdgcn_mov_dpp8(qh_raw[0], q::kPair);
+    const uint32_t peer1 = __builtin_amdgcn_mov_dpp8(qh_raw[1], q::kPair);
+    const uint32_t peer_carry = __builtin_amdgcn_mov_dpp8(qh_carry, q::kPair);
+    const uint32_t ql_ahead = __builtin_amdgcn_mov_dpp8(ql_raw[0], q::kAhead);
+    const uint32_t qh_first = __builtin_amdgcn_mov_dpp8(qh_raw[0], q::kFirst);
+    const uint32_t end = (lane & 7) != 7 ? ql_ahead : qh_first;
+    const bool hi = q::pair_hi(lane);
+    const uint32_t h0 = hi ? peer0 : qh_raw[0];
+    const uint32_t h1 = hi ? peer1 : qh_raw[1];
+    const uint32_t h2 = hi ? qh_raw[0] : peer0;
+    const uint32_t h3 = hi ? qh_raw[1] : peer1;
+    const uint32_t h4 = hi ? qh_carry : peer_carry;
+    const bool shift = q::half_aligned(sb);
+    ql = make_uint4(q::align_word(ql_raw[0], ql_raw[1], shift), q::align_word(ql_raw[1], ql_raw[2], shift),
+                    q::align_word(ql_raw[2], ql_raw[3], shift), q::align_word(ql_raw[3], end, shift));
+    qh = make_uint4(q::align_word(h0, h1, shift), q::align_word(h1, h2, shift),
+                    q::align_word(h2, h3, shift), q::align_word(h3, h4, shift));
+}
+#endif
+
 // Opt-in (STRATA_RDNA3_Q6K_HEAD_W32=1, default OFF) RDNA3 gfx1101 Wave32 Q6_K output-head GEMV:
 //   - 1 Wave32 (32 lanes) per output row; 8 lanes cooperatively cover 1 Q6_K superblock (4 superblocks/iter)
 //   - 128-bit coalesced loads (uint4) for ql[128], qh[64], and Q8_1 qs[32] (exact 16-elem Q6_K scale alignment)
 //   - Explicit Wave32 DPP reduction (zero Wave64 assumptions), FP32-equivalent math
-template <int NC, bool NT = false, int UNR = (NC <= 2 ? 2 : 1)>
+template <int NC, bool NT = false, int UNR = (NC <= 2 ? 2 : 1), bool DppFetch = false>
 __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_head_w32_kernel(
     const uint8_t* __restrict__ w, const Q81* __restrict__ x, float* __restrict__ y, int n_in, int n_out) {
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
     if (row >= n_out) return;
-    const int nsb = n_in / QK, xs = n_in / 32;
+    const int nsb = DppFetch ? 8 : n_in / QK, xs = DppFetch ? 64 : n_in / 32;
     const int sb0 = lane >> 3;
     const int t8 = lane & 7;
     const int n = t8 >> 2;
@@ -392,8 +436,16 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_head_
 #pragma unroll UNR
     for (int sb = sb0; sb < nsb; sb += 4) {
         const uint8_t* b = wr + (size_t) sb * BB_Q6K;
-        const uint4 l128 = ld128w<NT>(b + ql_off);
-        const uint4 h128 = ld128w<NT>(b + qh_off);
+        uint4 l128, h128;
+#if defined(__gfx1101__)
+        if constexpr (DppFetch) {
+            q6_head_dpp_load(wr, sb, lane, l128, h128);
+        } else
+#endif
+        {
+            l128 = ld128w<NT>(b + ql_off);
+            h128 = ld128w<NT>(b + qh_off);
+        }
         // Keep shared superblock scales cached across the 8-lane group.
         const float d = __half2float(__ushort_as_half(ld16w<false>(b + 208)));
         const float ds0 = d * (float) (int8_t) ld8w<false>(b + sc_off0);
@@ -673,6 +725,7 @@ uint8_t query_arch_flags() {
         if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
             if (gfx_arch_is_gfx11_wmma(p.gcnArchName)) flags |= 2u;
             if (gfx_arch_is_gfx12(p.gcnArchName)) flags |= 4u;
+            if (gfx_arch_is(p.gcnArchName, "gfx1101") && p.warpSize == 32) flags |= 8u;
         }
         cache[dev].store(flags, std::memory_order_release);
     }
@@ -788,6 +841,10 @@ bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out,
     const int xs = n_in / 32;
     const bool use_v2 = (env_bits & kEnvQ6kV2) != 0u;
     const bool use_nt = rdna3_use_nt_weights((size_t) n_out * (size_t) (n_in / QK) * BB_Q6K, env_bits);
+    if (use_head_w32 && use_nt && (env_bits & kEnvHeadDpp) != 0 &&
+        rdna_q6_head_dpp_mmvq(w, xq, y, n_in, n_out, ncols, stream)) {
+        return true;
+    }
     for (int c0 = 0; c0 < ncols; c0 += 8) {
         const int nc = (ncols - c0) < 8 ? (ncols - c0) : 8;
         const Q81* xc = x + (size_t) c0 * xs;
@@ -795,6 +852,20 @@ bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out,
         if (use_nt) q6k_launch_slice_nt<true>(use_head_w32, use_v2, blocks, nc, s, wb, xc, yc, n_in, n_out);
         else q6k_launch_slice_nt<false>(use_head_w32, use_v2, blocks, nc, s, wb, xc, yc, n_in, n_out);
     }
+    return true;
+}
+
+bool rdna_q6_head_dpp_mmvq(const void* w, const void* xq, float* y,
+                          int n_in, int n_out, int ncols, void* stream) {
+    if (!q6_head_dpp::shape_ok(n_in, n_out, ncols) || !w || !xq || !y ||
+        ((reinterpret_cast<uintptr_t>(w) | reinterpret_cast<uintptr_t>(xq) |
+          reinterpret_cast<uintptr_t>(y)) & 3u) != 0 || (query_arch_flags() & 8u) == 0) {
+        return false;
+    }
+    const auto blocks = (static_cast<unsigned>(n_out) + 7) / 8;
+    strata::dispatch::kernel(strata::dispatch::kHead, 43, 14, n_in, n_out, 1);
+    rdna_q6k_head_w32_kernel<1, true, 1, true><<<blocks, 256, 0, (cudaStream_t) stream>>>(
+        static_cast<const uint8_t*>(w), static_cast<const Q81*>(xq), y, n_in, n_out);
     return true;
 }
 
@@ -823,6 +894,7 @@ bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n
 
 bool rdna_q6k_enabled() { return false; }
 bool rdna_q6k_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
+bool rdna_q6_head_dpp_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
 bool rdna_kq_mmvq(int, const void*, const void*, float*, int, int, int, void*) { return false; }
 bool rdna_q80_wmma_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
 

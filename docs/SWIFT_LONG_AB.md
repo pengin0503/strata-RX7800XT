@@ -122,8 +122,17 @@ IDs with an accordingly shorter input (1,015,808 or 917,504 IDs). The
 Prepare long documents with content appropriate to the workload; the
 harness will not pad, recycle cached prefixes, or validate accuracy from
 the token count. Keep full output parity and the existing short KLD and
-spill gates. Prefer a tmpfs or appropriate scratch output directory if
-retaining repeated full prompt/output text and traces is expensive.
+spill gates. For the long-context cases in `--long-at-cap`, engine stdout
+is captured in private `/dev/shm` scratch rather than the results filesystem.
+Each prompt echo is still compared **ID for ID** before the retained log
+replaces it with a count and SHA-256 receipt; a mismatch still fails the run.
+Output IDs, traces, stderr, and raw-captured vs retained stdout byte counters
+are kept. The shorter JA/code/8K control logs are unchanged. Ensure tmpfs
+space for one engine stdout and the existing short verification dumps.
+A synthetic 1M-boundary replay (1,040,384 input + 8,192 output IDs, 32 long
+child launches, including separate quality runs) captured 218,479,481 stdout
+bytes and retained 333,049. This is a log-volume check, not a GPU result or
+a physical disk-write measurement.
 
 The actual trunk must identify qwen4exp and declare at least the requested
 `qwen4exp.context_length`. An active GGUF or runtime RoPE extension, or

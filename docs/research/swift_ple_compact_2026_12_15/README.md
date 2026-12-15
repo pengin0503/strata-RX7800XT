@@ -319,3 +319,80 @@ wall, especially under a fixed slab budget. It is not a general rejection
 of clustered workloads or coalescing over gaps with measured storage
 headroom. It also does not bound deliberate RAM placement. Do not reuse it
 as a measured property of the user's prompts, filesystem, or SSD.
+
+## Reuse a demand extent while its original read is still in flight
+
+STRATA_PLE_JOIN_INFLIGHT=1 enables bounded, read-only cross-ticket joining.
+Previously an already-submitted page could only serve the ticket that
+submitted it. The retired-page cache helps after completion, and
+partial-prefetch already matches **identical whole n-gram keys**, but neither
+covers a different key which needs bytes in a still outstanding read. A
+typical exact overlap is a speculative path that disagrees on the older
+history token but has the same current/previous tokens: Swift has eight
+bigram and eight trigram heads, so the eight bigram rows are shared even
+though the sixteen-row key differs.
+
+Only producers of at most 256 logical rows publish their accepted demand
+extents; the ordinary cold long-prefill path does not build this index for
+its own reads. Already-queued, unrelated, uncached, not wholly contained,
+short-sector boundary and exhausted cases use independent reads. A direct-map
+collision can miss a reuse opportunity, not select the wrong bytes. The slot's
+entire offset/length are checked. Keepalive is not a producer, and a source
+completed but not yet reaped is still usable. There is no new SSD, GPU or
+row-cache payload; x86-64 index and dependency arrays at depth 256 total
+71,680 bytes (up to 188,416 at depth 1,024), with a fixed limit of eight
+dependency records per configured slot in aggregate, capped at 4,096.
+
+Dependency records are first staged in an unpublished list under the
+submission/completion lock. If a later planning allocation fails, the new
+unsubmitted jobs and ticket roll back; the staged list is returned to its
+free pool. Only after planning succeeded, and after a potentially
+allocating wake or initial pump, attach those records to accepted reads.
+In caller mode an exceptional backend submit (no accepted-count result)
+closes the backend before discarding its slab so kernel/pool writes cannot
+outlive it. These checks prevent a worker from writing a caller destination
+for which no ticket was returned.
+On successful reaping, copy bytes to each dependent destination before
+retiring its independent pending count. Source failures/truncation remain
+sticky; no dependent can report successful bytes from a short extent.
+Unrelated submission errors and slot reuse cannot release another read's
+outstanding dependencies early.
+
+The following probe runs the actual n-gram hash, the production
+partial-prefetch slot matcher and DirectFile, with a sparse temporary
+file on **tmpfs only** (large logical length but writes only sentinel
+rows; unlinks at exit). Use the same build for both AIO and pread fallback:
+
+    SRC=docs/research/swift_ple_compact_2026_12_15
+    g++ -std=c++20 -O2 -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections \
+        -Iengine/include "$SRC/flight_join_probe.cpp" engine/src/ngram/ple_reader.cpp \
+        engine/src/platform/direct_file.cpp engine/src/kernels/ngram.cpp -o /tmp/ple-flight
+    /tmp/ple-flight
+    STRATA_AIO_DISABLE=1 /tmp/ple-flight
+
+Both Linux backends, ABBA, fully exact independent POSIX pread oracle:
+64 → 56 DirectFile requests, and 270,336 → 233,472 returned bytes, with
+eight actual joined logical rows and no change to the original n-gram
+keys, values, or output order. This is a constructed overlapping
+speculative window where the original pages are accepted but not reaped;
+it is not a hit-rate claim on natural text, a physical IOPS result, or
+a benefit for single-ticket cold 8K prefill. Mis-predicted speculative
+branches may have no common rows or the older read may already have
+finished before the new request gets submitted. Report those cases
+separately. Hardware-free regressions include allocator failure after a
+join and a queued foreground job, owner windows of 1/80/256 rows,
+dependency budget expiry, subrange rejection, short and failed source read,
+unrelated partial-submit failure, throwing wake/submit, reload and slab
+reuse. An unpublished-state mutation also demonstrates the allocator
+rollback test actually catches a premature write.
+
+Use --arm ple-flight-join in the Swift A/B tool to keep batch prefetch,
+partial-prefetch and retired-page reuse on in **both** arms and toggle only
+the in-flight join. The timed B arm must log positive in-flight joined rows
+or the trial is not a reachable comparison. Quality pair still uses exact
+generated IDs and logits; because dumps change execution and only cover a
+few tokens, reachability is not required there. This arm is standalone
+because the long suite's cold/short controls may legitimately not reach
+the path. Collect actual overlap frequency, real decode/TTFT, swap,
+unintended spill and independent quality gates on the target before any
+promotion. This does not solve the cold-new-8K IOPS bound.

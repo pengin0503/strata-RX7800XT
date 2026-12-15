@@ -2,6 +2,7 @@
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/ngram/ple_job_order.hpp"
 #include "strata/ngram/ple_retired_pages.hpp"
+#include "strata/ngram/ple_flight_join.hpp"
 #include "strata/ngram/ple_keepalive.hpp"
 #include "strata/ngram/ple_cp2.hpp"
 #include "strata/platform/aux_cpus.hpp"
@@ -456,6 +457,7 @@ struct Job {
     double issued_us = 0;
     bool has_inline_use = false;
     bool compact = false;
+    bool joinable = false;
     bool keepalive = false;// no rows and no ticket: it only keeps the SSD awake (`set_keepalive`)
 
     void reserve_uses(size_t count) {
@@ -628,6 +630,7 @@ struct PleReader::Impl {
     uint32_t next_ticket = 1;
     RowCache cache;
     std::unique_ptr<PleRetiredPages> retired_pages;  // indexes only free, completed I/O slots
+    std::unique_ptr<PleFlightJoin> flight_join;
     ReaderStats stats;
     size_t ring_pos = 0;
     double delay_us = 0;
@@ -692,6 +695,24 @@ struct PleReader::Impl {
         for (size_t i = queue_head; i < queue.size(); ++i) dec_ticket_pending(queue[i].ticket);
         queue.clear();
         queue_head = 0;
+    }
+
+    bool join_row(PleFlightJoin::Stage& pending, uint32_t row, uint64_t at,
+                  uint8_t* dst, uint32_t& joined_count) {
+        if (!flight_join->stage(pending, at, row_bytes, dst, row)) return false;
+        ++joined_count;
+        return true;
+    }
+
+    void retire_joined(uint32_t slot, const uint8_t* data) {
+        if (!flight_join) return;
+        flight_join->retire(slot, [&](const PleFlightJoin::Use& u) {
+            if (data) {
+                std::memcpy(u.dst, data + u.offset, row_bytes);
+                cache.insert(u.row, data + u.offset);
+            }
+            dec_ticket_pending(u.ticket);
+        });
     }
 
     void record_latency(double us) {
@@ -759,6 +780,8 @@ struct PleReader::Impl {
                     const uint32_t s = slots[i];
                     if (!stream_compact) inflight[s] = std::move(queue[queue_head++]);
                     inflight[s].issued_us = t0;
+                    if (inflight[s].joinable)
+                        flight_join->publish(s, inflight[s].offset, inflight[s].length);
                 }
             }
             if (submitted < n) {
@@ -934,7 +957,9 @@ struct PleReader::Impl {
     // Only large cold/mixed gathers use this path. Pack row and original
     // output index into 8 bytes instead of a per-page vector of 16-byte Uses.
     uint32_t plan_compact(uint32_t id, const uint32_t* rows, size_t n, uint8_t* out,
-                          const uint32_t* next_rows, size_t next_n) {
+                          const uint32_t* next_rows, size_t next_n,
+                          PleFlightJoin::Stage& joined, uint32_t& joined_count) {
+        const bool can_join = !lookahead_ready && flight_join && flight_join->active();
         const uint32_t rb = row_bytes;
         auto& keys = compact_keys;
         for (size_t i = 0; i < n; ++i) {
@@ -953,6 +978,7 @@ struct PleReader::Impl {
                 cache.insert(row, dst);
                 continue;
             }
+            if (can_join && join_row(joined, row, at, dst, joined_count)) continue;
             // Keep array capacities within the same per-ticket ceiling
             // even when an earlier (mostly warm) prompt grew only partway.
             if (keys.size() == keys.capacity())
@@ -1059,6 +1085,7 @@ struct PleReader::Impl {
         if (!c.ok) {
             error = "PleReader: a table read failed";
             cancel_queued();
+            if (j.joinable) retire_joined(s, nullptr);
             j.clear_uses();
             dec_ticket_pending(j.ticket);
             free_slots.push_back(s);
@@ -1076,9 +1103,10 @@ struct PleReader::Impl {
                 if (u.in_page + row_bytes > c.bytes) { short_read = true; break; }
             }
         }
-        if (short_read) {
+        if (short_read || (j.joinable && flight_join->short_read(s, c.bytes))) {
             error = "PleReader: short read inside the table";
             cancel_queued();
+            if (j.joinable) retire_joined(s, nullptr);
             j.clear_uses();
             dec_ticket_pending(j.ticket);
             free_slots.push_back(s);
@@ -1117,6 +1145,7 @@ struct PleReader::Impl {
             if (u.row != last_cached) cache.insert(u.row, buf + u.in_page);
             last_cached = u.row;
         }
+        if (j.joinable) retire_joined(s, buf);
         dec_ticket_pending(j.ticket);
         j.clear_uses();
         free_slots.push_back(s);
@@ -1526,6 +1555,10 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
 #if defined(__linux__)
     if (env_flag_eq1("STRATA_PLE_RETIRED_PAGES"))
         impl_->retired_pages.reset(new (std::nothrow) PleRetiredPages);
+    if (env_flag_eq1("STRATA_PLE_JOIN_INFLIGHT")) {
+        try { impl_->flight_join = std::make_unique<PleFlightJoin>(max_inflight); }
+        catch (const std::bad_alloc&) { /* Optional: keep ordinary independent reads. */ }
+    }
 #endif
     impl_->error.clear();
     impl_->keep_us = 0;
@@ -1580,6 +1613,7 @@ void PleReader::close() {
     m.subpage_align = 0;
     m.compact_in_queue = false;
     m.compact_cursor = 0;
+    m.flight_join.reset();    // only after all submitted reads have stopped using the slab
     m.retired_pages.reset();  // discard borrowed pointers before releasing their backing slab
     DirectFile::free_aligned(m.slab);
     m.slab = nullptr;
@@ -1746,7 +1780,39 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     // kept to the size it wins at.  Nothing here outlives the call, so concurrent issuers (they hold m.mu when threaded)
     // share no scratch.
     constexpr size_t kStackMisses = 64;
-    uint32_t n_jobs = 0;
+    struct PendingUses {
+        PleFlightJoin* flight;
+        PleFlightJoin::Stage stage{};
+        ~PendingUses() { if (flight) flight->rollback(stage); }
+    } joined{m.flight_join.get()};
+
+    struct Unsubmitted {
+        Impl& m;
+        size_t old_queue;
+        bool owned_compact;
+        bool published = false;
+        ~Unsubmitted() {
+            if (published) return;
+            // No pump has run under this issue's lock. Only appended
+            // jobs (or a swapped-in formerly empty queue) can be new.
+            while (m.queue.size() > old_queue) m.queue.pop_back();
+            m.scratch_jobs.clear();
+            if (!owned_compact) {
+                m.compact_ticket = 0;
+                m.compact_out = nullptr;
+                m.compact_keys.clear();
+                m.compact_in_queue = false;
+                m.compact_cursor = 0;
+                m.clear_lookahead();
+            }
+            m.tickets.pop_back();
+        }
+    } plan{m, m.queue.size(), m.compact_ticket != 0};
+    uint32_t n_jobs = 0, n_joined = 0;
+    const bool can_join = m.flight_join && m.flight_join->active();
+    // Limit producers to bounded decode/prefetch windows, not cold
+    // prefills. Assign at creation (the sort-and-swap path skips queue_page).
+    const bool joinable = m.flight_join && n <= 256;
     // Both planners emit one sorted job per distinct starting page. Only
     // inspect the last job appended by THIS issue, never a previous ticket
     // or keepalive. Page 1 may already be covered by a straddling row.
@@ -1791,6 +1857,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
                 m.cache.insert(rows[i], dst);
                 continue;
             }
+            if (can_join && m.join_row(joined.stage, rows[i], at, dst, n_joined)) continue;
             const uint64_t first = at / PAGE * PAGE;
             const uint32_t length = (uint32_t) ((at + rb - 1) / PAGE * PAGE - first + PAGE);
             misses[n_miss++] = Miss{first, length, rows[i], (uint32_t) (at - first), (uint32_t) i, dst};
@@ -1814,12 +1881,13 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             j.offset = first;
             j.length = length;
             j.ticket = id;
+            j.joinable = joinable;
             j.reserve_uses(end - k);
             for (; k < end; ++k) j.add_use(Use{misses[k].row, misses[k].in_page, misses[k].dst});
             queue_page(std::move(j));
         }
     } else if (m.compact_plan && n >= 4096 && n <= COMPACT_MAX_ROWS && !m.compact_ticket) {
-        n_jobs = m.plan_compact(id, rows, n, out_raw, next_rows, next_n);
+        n_jobs = m.plan_compact(id, rows, n, out_raw, next_rows, next_n, joined.stage, n_joined);
     } else {
         auto& by_page = m.scratch_by_page;                // aligned offset -> index in `jobs`
         // Reuse a drained queue's larger allocation on the next prompt.
@@ -1848,6 +1916,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
                 m.cache.insert(rows[i], dst);
                 continue;
             }
+            if (can_join && m.join_row(joined.stage, rows[i], at, dst, n_joined)) continue;
             const uint64_t first = at / PAGE * PAGE;
             const uint32_t length = (uint32_t) ((at + rb - 1) / PAGE * PAGE - first + PAGE);
             if (jobs.empty()) {
@@ -1869,6 +1938,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             j.offset = first;
             j.length = length;
             j.ticket = id;
+            j.joinable = joinable;
             j.add_use(Use{rows[i], (uint32_t) (at - first), dst});
             jobs.push_back(std::move(j));
         }
@@ -1881,20 +1951,55 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             emit_sorted_ple_jobs(jobs, m.scratch_order, m.indexed_job_order, queue_page);
         }
     }
-    m.tickets.back().pending = n_jobs;
+    // Every nonresident in-bounds row contributes at most one dependent
+    // use or one primary job, so this fits in the validated row count.
+    m.tickets.back().pending = n_jobs + n_joined;
+    const auto publish_joins = [&]() noexcept {
+        if (n_joined) {
+            m.flight_join->commit(joined.stage, id, m.row_bytes);
+            m.stats.joined_rows += n_joined;
+        }
+        joined.flight = nullptr;  // nothing for the guard to access after unlocking
+    };
     const bool has_jobs = n_jobs > 0;
     if (has_jobs) m.keep_activity.demand(now);
     const bool wake_io = has_jobs && m.worker_waiting_io;
     if (m.threaded) {
+        const bool precommit_wake = wake_io && joined.flight;
+        // The POSIX fallback queues a wake packet and can allocate. Do it
+        // before publishing joins or dropping rollback, under the same
+        // lock. Worker wait releases the backend lock before taking m.mu.
+        if (precommit_wake) m.file.wake();
+        plan.published = true;
+        publish_joins();
         lk.unlock();
         if (has_jobs) {
-            if (wake_io) m.file.wake();            // worker is blocked in the I/O port
-            else m.cv_work.notify_one();           // worker is idle on cv_work (skip wake syscall)
+            if (wake_io) {
+                if (!precommit_wake) m.file.wake();  // unchanged non-join mode
+            } else m.cv_work.notify_one();
         } else if (rearm) {
-            m.cv_work.notify_one();                // the keep-alive had lapsed: start it again
+            m.cv_work.notify_one();
         }
-    } else if (!m.pump() && m.error.empty()) {
-        m.error = "PleReader: submit failed";
+    } else {
+        plan.published = true;
+        if (joined.flight) {
+            try {
+                if (!m.pump() && m.error.empty()) m.error = "PleReader: submit failed";
+            } catch (...) {
+                // A backend that throws instead of returning an accepted
+                // count might already own DMA destination slots. Stop it
+                // before freeing the slab; never copy to this call's raw
+                // outputs or publish the attached destinations.
+                joined.flight->rollback(joined.stage);
+                joined.flight = nullptr;
+                m.file.close();
+                close();
+                throw;
+            }
+        } else if (!m.pump() && m.error.empty()) {
+            m.error = "PleReader: submit failed";
+        }
+        publish_joins();
     }
     return Ticket{id};
 }

@@ -35,7 +35,8 @@ inline bool paged_kv_supported(int64_t slots, int64_t cap, int64_t page_size, in
            slots >= paged_kv_pages_per_sparse_row(cap, page_size);
 }
 
-inline PagedKvSpan paged_kv_span(const int32_t* steps, int64_t rows, int64_t slots, int64_t cap, int64_t page_size) {
+inline PagedKvSpan paged_kv_span(const int32_t* steps, int64_t rows, int64_t slots, int64_t cap, int64_t page_size,
+                                  bool causal_domain = false) {
     using namespace strata::kernels;
     if (steps == nullptr || rows <= 0 || rows > INT32_MAX || !paged_kv_supported(slots, cap, page_size, page_size))
         return {};
@@ -58,11 +59,31 @@ inline PagedKvSpan paged_kv_span(const int32_t* steps, int64_t rows, int64_t slo
         if ((live - 1) / page_size + 1 > slots) return {};
         return {take, take - 1, 1};
     }
-    // Never overbook the resident pool, even if consecutive queries select
-    // disjoint pages. Tighter grouping would need the IDs, not the positions.
-    const int64_t take = std::min(rows, slots / paged_kv_pages_per_sparse_row(cap, page_size));
+    // The disjoint proof applies even beyond the resident causal domain.
+    int64_t take = std::min(rows, slots / paged_kv_pages_per_sparse_row(cap, page_size));
     for (int64_t i = 1; i < take; ++i)
         if (!valid(steps + i * kStepCount)) return {};
+    // Where even the whole candidate domain fits, adjacent sparse rows can
+    // share one resolve. Still resolve only the pages actually selected.
+    // Bound the in-CTA walk; don't turn a whole chunk into one serial scan.
+    constexpr int64_t kMaxCausalRows = 32;
+    if (causal_domain && take < std::min(rows, kMaxCausalRows)) {
+        int64_t live = steps[kStepNKv];
+        bool contiguous = true;
+        for (int64_t i = 1; i < take; ++i) {
+            const auto* row = steps + i * kStepCount;
+            if (row[kStepNKv] != live + 1) { contiguous = false; break; }
+            live = row[kStepNKv];
+        }
+        if (contiguous) {
+            for (; take < std::min(rows, kMaxCausalRows); ++take) {
+                const auto* row = steps + take * kStepCount;
+                if (!valid(row) || row[kStepNKv] != live + 1 || (row[kStepNKv] - 1) / page_size + 1 > slots)
+                    break;
+                live = row[kStepNKv];
+            }
+        }
+    }
     return {take, 0, take};
 }
 

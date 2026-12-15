@@ -90,9 +90,11 @@ void kv_stream_reset(const KvStreamMap& m, void* stream);
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
 /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call
 /// (n_q x (cap / page_size + 2)); a call that cannot sets ctl[3] (see `kv_stream_counters`).
+// strict_qsa_pages is only for the chronological width-limited block top-k
+// when page_size == idx_block == 4. Arbitrary selectors use the default.
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
-                       void* stream);
+                       void* stream, bool strict_qsa_pages = false);
 
 /// Multi-slot grouped KV resolve: resolves up to kKvResolveMaxGroups distinct streamed slots in
 /// one resolve launch (`grid = ng`) and one copy launch (`grid = (copy_x, ng)`). Every group in `g` MUST name a

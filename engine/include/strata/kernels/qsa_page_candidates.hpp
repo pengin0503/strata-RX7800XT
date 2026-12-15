@@ -1,0 +1,34 @@
+// Exact page candidates for the stricter output contract of QSA block top-k.
+#pragma once
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define STRATA_QSA_PAGE_INLINE __host__ __device__ __forceinline__
+#else
+#define STRATA_QSA_PAGE_INLINE inline
+#endif
+
+namespace strata::kernels {
+
+STRATA_QSA_PAGE_INLINE int qsa_dense_page_count(int width, int n_kv) {
+    return width > 0 && width == n_kv ? (width - 1) / 4 + 1 : 0;
+}
+
+// Segment starts at output rank 4*i (not an arbitrary subrange); len is
+// 1..4. With page_size == idx_block == 4, the chronological block selector
+// emits whole pages, at most one truncated complete block at the weighted
+// tie boundary, and an optional incomplete final page. All start at offset 0.
+// Before the truncation, every complete page starts on a segment boundary.
+// The segment containing it can only meet one next page. Afterwards two
+// distinct starts are always >=4 ranks apart, and the tail is last. Thus a
+// segment has at most two pages, both named by its endpoints. If its first
+// cell isn't offset 0 that page was already emitted by the previous segment.
+template <class Read, class Visit>
+STRATA_QSA_PAGE_INLINE void qsa_page_candidates(int len, Read read, Visit visit) {
+    const int first = read(0), last = len > 1 ? read(len - 1) : first;
+    if (first >= 0 && (first & 3) == 0) visit(first >> 2);
+    if (last >= 0 && (last >> 2) != (first >> 2)) visit(last >> 2);
+}
+
+}  // namespace strata::kernels
+
+#undef STRATA_QSA_PAGE_INLINE

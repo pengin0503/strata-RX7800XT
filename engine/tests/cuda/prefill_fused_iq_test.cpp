@@ -70,6 +70,7 @@ struct Dev {
 struct Pair {
     ggml_type gu, d;
     const char* name;
+    bool explicit_only = false;
 };
 // MMQ covers this pair (the HIP build has no Q4_K / Q5_K / Q5_1 MMQ: those pairs are checked against the reference only)
 // (the NVFP4 pair is judged against the reference alone: MMQ's NVFP4 products have no per-expert scales - the engine applies the blob's tail around them - and run_mmq below does not)
@@ -1146,7 +1147,14 @@ int main(int argc, char** argv) {
             // instances; the ids are agentionai's (the pinned ggml.h has no enumerators for them)
             {(ggml_type) 145, (ggml_type) 146, "TQK6 + TQK7"},       {(ggml_type) 144, (ggml_type) 144, "TQ2_T + TQ2_T"},
             // NVFP4 (ModelOpt packs: gate/up and down NVFP4, the blob's tail = the per-expert scales); STRATA_PF_FUSED=1 as the test sets it; CUDA sm_80+; against the reference alone
-            {GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, "NVFP4 / NVFP4"}};
+            {GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, "NVFP4 / NVFP4"},
+            // h11p Swift-shaped products; use --only on gfx1101 with
+            // STRATA_PF_MOE_FUSED_DEQUANT=1. Not enabled in the other suites.
+            {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XXS, "IQ2_XXS / IQ2_XXS", true},
+            {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, "IQ2_XXS / IQ2_XS", true},
+            {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, "IQ2_XS / IQ2_S", true},
+            {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS, "IQ3_XXS / IQ3_XXS", true},
+            {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S, "IQ3_S / IQ3_S", true}};
         const char* only = nullptr;   // --only=NAME: the pairs whose name contains NAME
         for (int i = 1; i < argc; ++i)
             if (std::strncmp(argv[i], "--only=", 7) == 0) only = argv[i] + 7;
@@ -1195,7 +1203,7 @@ int main(int argc, char** argv) {
             if (only ? std::string(p.name).find(only) == std::string::npos : p.gu == GGML_TYPE_Q4_K || p.gu == GGML_TYPE_Q5_K) continue;
             // the i-quant / Q8_0 and Q8_0 / Q8_0 pairs run only when --only names them (ctest prefill_fused_iq_test_q8d / _q8gu), so every
             // other entry runs what it ran
-            if (!only && ((p.d == GGML_TYPE_Q8_0 && !kq_gu(p)) || tq_type(p.gu) || nvfp4_pair(p))) continue;   // (and the trellis pairs: _tq; the NVFP4 pair: _nvfp4)
+            if (!only && (p.explicit_only || (p.d == GGML_TYPE_Q8_0 && !kq_gu(p)) || tq_type(p.gu) || nvfp4_pair(p))) continue;   // (and the trellis pairs: _tq; the NVFP4 pair: _nvfp4)
             if (!fused::native_supported((int) p.gu, (int) p.d)) {
                 // the Q2_0 / Q2_0 pair is the Turing opt-in's (STRATA_PF_FUSED_SM75=1; the only pair set up there) or, on sm_80+,
                 // STRATA_PF_FUSED_Q2N=1's: skip what this device does not take (--only=NAME still insists)

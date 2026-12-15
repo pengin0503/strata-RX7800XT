@@ -173,3 +173,69 @@ Verification:
   Collect physical PCIe/VRAM/RAM and separate prefill/TTFT/decode; compare
   exact IDs, logits/KLD and independent needles. No RX 7800 XT runtime
   result is claimed by this change.
+
+### Exact page-candidate resolve on the paged path
+
+`STRATA_PF_KV_PAGE_CANDIDATES=1` is a separate, default-off experiment
+inside the existing Linux/gfx1101 INT8 paged prompt route. Unstreamed,
+hybrid/cold KV, layer-split, and decode callers still use their existing
+paths. No new VRAM/RAM allocation, host-device copy, approximation or
+shortened context. Indexer scores, the emitted chronological cell IDs,
+and the cell order used by attention do not change.
+
+The chronological block top-k emits aligned groups of four cells, except
+for at most one truncated complete block at the weighted tie boundary
+and an optional truncation/short page at the end. Starting at output
+rank a multiple of four, a four-ID segment can therefore meet at most
+two pages. Before the truncation, boundaries are aligned; afterwards,
+successive complete block starts remain four ranks apart. The segment
+endpoints name both pages. Emit the first only if its cell is at offset
+zero, and emit the last's page if it differs from the first. Dense
+identity selection resolves the exact page range from the live step
+without reading any IDs. The regular CLOCK/copy implementations still
+resolve and copy only pages requested by the selector. Physical slot
+assignment and cache replacement order are not part of the parity
+promise.
+
+The planner also permits up to 32 adjacent sparse rows in one resolve
+when even their entire causal page domain fits. It otherwise retains the
+original disjoint-union bound, including in the deep-context tail; it
+does not prefetch unselected pages just because they fit. WMMA's
+precision/eligibility policy still sees the original logical chunk size,
+not the shorter group size; fallback FP32/PAttn and gating process the
+same per-row reductions. The dynamic `STRATA_UNIVERSAL_KV_MALL_HINT`
+selects cached vs non-temporal attention code from batch size, so that
+combination keeps the original group boundaries and only changes the
+resolver's ID probes.
+
+| Work count at Swift width 2051 | Original paged | Exact page candidates |
+|---|---:|---:|
+| Sparse logical ID/predecessor probes per full selection | 4,101 | 1,026 |
+| Dense resolve's logical probes at the same width | 4,101 | 0 |
+| Resolver rounds/layer, first 8K prompt chunk and 8K resident cells | 2,048 | 193 |
+| Resolver rounds/layer, second 8K chunk with the same 8K resident cells | 2,731 | 2,731 |
+
+Each round launches the same resolve+copy kernel pair; these are planner
+counts and logical GPU ID accesses, not physical memory traffic, cache
+hit rates, or GPU timing. The reduction in per-round ID probes also
+applies past the causal-domain frontier. The optional default-off
+resolver costs 25 VGPR vs 21 (with hot window) / 22 (without); gfx1101
+LLVM 19.1.7 reports 57/52 SGPR, 140 B LDS, Wave32 and zero static scratch
+on both arms. The original stock cell walk stays inline. All nine
+pre-existing gfx1101 kernel text sections in `kv_stream.cu` match
+the baseline byte for byte, including standalone/grouped and hot/cold
+resolvers (renamed template symbols accounted for).
+
+The host fixture verifies 2,402 rows, exact page order/deduplication,
+16,839 capacity/coverage spans and both 8K schedules. The gfx1101
+`STRATA_PF_KV_PARITY=1` fixture above now uses the real block top-k on
+synthetic scores (dense identity, weighted ties, optional tails) and
+compares both resolver arms with fully resident FP32/WMMA/padded gate
+output, including around the cache frontier. It was compiled, **not run**
+without a physical RX 7800 XT. For real Swift comparisons, use
+`--arm kv-page-candidates --kv-resident 8192 --expert-cache-slots N` in
+the same [standalone Swift runner](../SWIFT_Q4LITE_AB.md). Both sides
+use paged INT8 and append DMA; the candidate must exhibit its real
+resolver and an expanded causal group, in addition to the existing
+placement, IDs, KLD/needle and SSD gates. Measure short, 32K and deeper
+cases separately before considering a default or speed claim.

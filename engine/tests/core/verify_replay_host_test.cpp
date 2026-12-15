@@ -3,6 +3,9 @@
 #include "strata/core/host_graph_launch.hpp"
 #include "strata/core/alesha_v3_loop.hpp"
 #include "strata/core/verify_replay.hpp"
+#include "strata/core/verify_proposal_inputs.hpp"
+#include "strata/core/verify_sample_tail.hpp"
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -12,6 +15,87 @@
 namespace {
 void check(bool ok, const char* what) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); std::exit(1); }
+}
+
+void sample_tail_order() {
+    using strata::kernels::SampleTailSubmit;
+    using strata::core::join_verify_sample_tail;
+    using strata::core::VerifySampleTailIn;
+    VerifySampleTailIn eligible{};
+    eligible.solo_native = eligible.materialized = eligible.plain_sample = eligible.service_done = true;
+    check(eligible.admit(), "normal sampled window can enqueue");
+    auto input = eligible; input.plain_sample = false; check(!input.admit(), "proposal/greedy keep the old route");
+    input = eligible; input.solo_native = false; check(!input.admit(), "split/slot keep the old route");
+    input = eligible; input.materialized = false; check(!input.admit(), "bitplane/LoRA keep the old route");
+    input = eligible; input.service_done = false; check(!input.admit(), "wait-dependent and diagnostic paths stay separate");
+    for (bool on : {false, true})
+        for (auto r : {SampleTailSubmit::Deferred, SampleTailSubmit::Queued, SampleTailSubmit::Failed})
+            for (bool fence_ok : {false, true}) {
+                std::vector<char> events{'V'};
+                auto tail = join_verify_sample_tail(on, [&] {
+                    events.push_back('S');
+                    return r;
+                }, [&] {
+                    events.push_back('W');
+                    return fence_ok;
+                });
+                check(tail.fence == fence_ok, "return verify fence result");
+                check(tail.sample == (on ? r : SampleTailSubmit::Deferred), "return submission outcome");
+                check(events == (on ? std::vector<char>{'V', 'S', 'W'} : std::vector<char>{'V', 'W'}),
+                      "same stream FIFO and exactly one mandatory drain, even on launch failure");
+            }
+}
+void proposal_device_inputs() {
+    using namespace strata::core;
+    constexpr int MaxT = 16;
+    std::array<int32_t, MaxT> host{}, device{};
+    std::array<int32_t, MaxT * kSpecQStride> q{};
+    std::array<int32_t, MaxT * (1 + kSpecQStride)> staging{};
+    for (int i = 0; i < MaxT; ++i) host[i] = 1007 + 31 * i;
+    std::copy(host.begin(), host.end(), device.begin());
+    for (size_t i = 0; i < q.size(); ++i) q[i] = -12 + 17 * (int32_t) i;
+    for (int T : {1, 2, 5, MaxT}) for (int nq = 0; nq <= T; ++nq)
+        for (bool reuse : {false, true}) for (int fail : {0, 1, 2, 3}) {
+            int allocs = 0, ids = 0, qs = 0;
+            staging.fill(-1234);
+            const auto got = stage_verify_proposal_inputs<MaxT>(T, nq, host.data(),
+                reuse ? device.data() : nullptr, nq > 0 ? q.data() : nullptr,
+                [&]() -> int32_t* { ++allocs; return fail == 1 ? nullptr : staging.data(); },
+                [&](int32_t* dst, const int32_t* src, size_t entries) {
+                    if (src == host.data() + 1) {
+                        ++ids;
+                        check(entries == (size_t) T - 1, "exclude root from draft upload");
+                        if (fail == 2) return false;
+                    } else {
+                        ++qs;
+                        check(src == q.data() && entries == (size_t) nq * kSpecQStride,
+                              "q rows are neither truncated nor extended");
+                        if (fail == 3) return false;
+                    }
+                    std::copy_n(src, entries, dst);
+                    return true;
+                });
+            const bool need_buffer = !reuse || nq > 0;
+            const bool alloc_ok = !need_buffer || fail != 1;
+            const bool ids_attempted = alloc_ok && !reuse && T > 1;
+            const bool ids_ok = !ids_attempted || fail != 2;
+            const bool q_attempted = alloc_ok && ids_ok && nq > 0;
+            const bool q_ok = !q_attempted || fail != 3;
+            check(allocs == (int) need_buffer && ids == (int) ids_attempted && qs == (int) q_attempted,
+                  "one fewer draft upload (and zero q allocation for point-only reuse)");
+            check(got.ready == (alloc_ok && ids_ok && q_ok), "no sampler on staging error");
+            if (!got.ready) continue;
+            if (T > 1) {
+                check(got.drafts == (reuse ? device.data() + 1 : staging.data()), "use exactly the draft slice");
+                check(std::equal(got.drafts, got.drafts + T - 1, host.data() + 1), "identical device draft IDs");
+            }
+            if (nq > 0) {
+                check(got.q == staging.data() + MaxT, "q and drafts never alias");
+                check(std::equal(got.q, got.q + nq * kSpecQStride, q.data()), "identical q bits");
+            } else {
+                check(!got.q, "nq==0 uses NULL q data, not a q row of zero values");
+            }
+        }
 }
 
 void launch_guard() {
@@ -212,6 +296,8 @@ void replay() {
 }
 
 int main() {
+    sample_tail_order();
+    proposal_device_inputs();
     launch_guard();
     launch_worker_reuse();
     prelaunch();

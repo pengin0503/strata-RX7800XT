@@ -1,5 +1,6 @@
 // Host oracle for the residency batches used by the prompt path.
 #include "strata/prefill/paged_kv.hpp"
+#include "strata/kernels/qsa_page_candidates.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -20,7 +21,114 @@ static void check(bool ok, int line) {
 }
 #define CHECK(x) check((x), __LINE__)
 
+// Input has the strict selector's layout: whole 4-cell blocks, at most
+// one truncated complete block, and a possibly selected incomplete tail.
+static void check_candidates(const std::vector<int32_t>& ids, uint64_t& reads, uint64_t& rows) {
+    std::vector<int> pages, expected;
+    for (int c : ids)
+        if (expected.empty() || expected.back() != c / 4) expected.push_back(c / 4);
+    uint64_t nread = 0;
+    for (int at = 0; at < (int) ids.size(); at += 4) {
+        const int end = std::min(at + 4, (int) ids.size());
+        qsa_page_candidates(end - at, [&](int i) {
+            CHECK(i >= 0 && at + i < end);
+            ++nread;
+            return ids[at + i];
+        }, [&](int page) { pages.push_back(page); });
+    }
+    CHECK(pages == expected);
+    CHECK(nread == (ids.size() / 4) * 2 + std::min(ids.size() % 4, size_t(2)));
+    reads += nread;
+    ++rows;
+}
+
+static void page_candidate_checks() {
+    CHECK(qsa_dense_page_count(2051, 2051) == 513);
+    CHECK(qsa_dense_page_count(2051, 2052) == 0);
+    CHECK(qsa_dense_page_count(0, 0) == 0);
+    CHECK(qsa_dense_page_count(2048, 2048) == 512);
+    uint64_t reads = 0, rows = 0;
+    // The first partial complete block changes alignment for the rest
+    // of the row. Page starts crossing subsequent 4-cell segments survive.
+    check_candidates({0,1,2,3, 8, 12,13,14,15, 16,17,18,19, 24}, reads, rows);
+    check_candidates({0,1,2,3, 8,9,10,11, 24,25,26}, reads, rows);
+    for (int partial = -1; partial < 24; ++partial)
+        for (int keep = 1; keep <= 4; ++keep)
+            for (int tail = 0; tail < 4; ++tail) {
+                std::vector<int32_t> ids;
+                for (int j = 0; j < 24; ++j)
+                    for (int x = 0; x < (j == partial ? keep : 4); ++x)
+                        ids.push_back((3*j + 1) * 4 + x);
+                for (int x = 0; x < tail; ++x) ids.push_back(100 * 4 + x);
+                check_candidates(ids, reads, rows);
+            }
+    std::mt19937 rng(1259001);
+    for (int it = 0; it < 2000; ++it) {
+        int32_t b = int(rng() % 13);
+        const int n_blocks = 512 + int(rng() % 2);
+        const int cut = int(rng() % n_blocks);
+        const int keep = 1 + int(rng() % 4), tail = int(rng() % 4);
+        std::vector<int32_t> ids;
+        for (int i = 0; i < n_blocks; ++i) {
+            for (int x = 0; x < (i == cut ? keep : 4); ++x) ids.push_back(b * 4 + x);
+            b += 1 + int(rng() % 63);
+        }
+        for (int x = 0; x < tail; ++x) ids.push_back(b * 4 + x);
+        check_candidates(ids, reads, rows);
+    }
+    std::printf("%llu exact ID-to-page rows, %llu endpoint reads\n",
+                (unsigned long long) rows, (unsigned long long) reads);
+}
+
+static void joint_plan_checks() {
+    constexpr int slots = 4096, cap = 2051, page = 4;
+    int32_t steps[96 * kStepCount] = {};
+    const auto setup = [&](int first_live) {
+        for (int i = 0; i < 96; ++i) {
+            const int n = first_live + i;
+            auto* s = steps + i * kStepCount;
+            s[kStepPos] = n - 1; s[kStepNKv] = n; s[kStepNBid] = n / page; s[kStepWidth] = std::min(n, cap);
+        }
+    };
+    setup(8192);
+    CHECK(paged_kv_span(steps, 96, slots, cap, page).rows == 7);
+    const PagedKvSpan within = paged_kv_span(steps, 96, slots, cap, page, true);
+    CHECK(within.rows == 32 && within.resolve_first == 0 && within.resolve_rows == 32);
+    setup(16372);
+    CHECK(paged_kv_span(steps, 96, slots, cap, page, true).rows == 13);
+    CHECK(paged_kv_span(steps + 13 * kStepCount, 83, slots, cap, page, true).rows == 7);
+    setup(16382);
+    CHECK(paged_kv_span(steps, 96, slots, cap, page, true).rows == 7);
+    setup(10000);
+    steps[9 * kStepCount + kStepWidth] = 0;
+    CHECK(paged_kv_span(steps, 96, slots, cap, page, true).rows == 9);
+    for (const int first : {1, 8193}) {
+        constexpr int n = 8192;
+        std::vector<int32_t> chunk(n * kStepCount);
+        for (int i = 0; i < n; ++i) {
+            const int live = first + i;
+            auto* row = chunk.data() + i * kStepCount;
+            row[kStepPos] = live - 1; row[kStepNKv] = live;
+            row[kStepNBid] = live / 4; row[kStepWidth] = std::min(live, cap);
+        }
+        auto calls = [&](bool strict) {
+            int count = 0;
+            for (int64_t at = 0; at < n; ++count) {
+                const auto span = paged_kv_span(chunk.data() + at * kStepCount, n - at, 2048, cap, page, strict);
+                CHECK(span.rows > 0);
+                at += span.rows;
+            }
+            return count;
+        };
+        CHECK(calls(false) == (first == 1 ? 2048 : 2731));
+        CHECK(calls(true) == (first == 1 ? 193 : 2731));
+    }
+
+}
+
 int main() {
+    page_candidate_checks();
+    joint_plan_checks();
     CHECK(paged_kv_supported(1024, 2051, 4, 4));
     CHECK(!paged_kv_supported(1023, 2051, 4, 4));
     CHECK(!paged_kv_supported(4096, 2051, 2, 4));
@@ -53,20 +161,22 @@ int main() {
                         for (int j = 0; j < blocks + (tail != 0); ++j) actual[i].insert(j);
                     }
                 }
-                for (int64_t at = 0; at < total;) {
-                    const PagedKvSpan p = paged_kv_span(steps.data() + at * kStepCount, total - at, slots, cap, page);
-                    CHECK(p.rows > 0 && p.rows <= total - at);
-                    CHECK(p.resolve_first >= 0 && p.resolve_rows > 0 && p.resolve_first + p.resolve_rows <= p.rows);
-                    std::set<int32_t> held;
-                    for (int64_t j = p.resolve_first; j < p.resolve_first + p.resolve_rows; ++j)
-                        held.insert(actual[at + j].begin(), actual[at + j].end());
-                    CHECK(held.size() <= (uint64_t) slots);
-                    for (int64_t j = 0; j < p.rows; ++j)
-                        CHECK(std::includes(held.begin(), held.end(), actual[at + j].begin(), actual[at + j].end()));
-                    if (begin == 0) CHECK(p.rows == total && p.resolve_rows == 1 && p.resolve_first == total - 1);
-                    if (begin >= 32765 && slots == 1024) CHECK(p.rows == 1);
-                    at += p.rows;
-                    ++cases;
+                for (const bool strict : {false, true}) {
+                    for (int64_t at = 0; at < total;) {
+                        const PagedKvSpan p = paged_kv_span(steps.data() + at * kStepCount, total - at, slots, cap, page, strict);
+                        CHECK(p.rows > 0 && p.rows <= total - at);
+                        CHECK(p.resolve_first >= 0 && p.resolve_rows > 0 && p.resolve_first + p.resolve_rows <= p.rows);
+                        std::set<int32_t> held;
+                        for (int64_t j = p.resolve_first; j < p.resolve_first + p.resolve_rows; ++j)
+                            held.insert(actual[at + j].begin(), actual[at + j].end());
+                        CHECK(held.size() <= (uint64_t) slots);
+                        for (int64_t j = 0; j < p.rows; ++j)
+                            CHECK(std::includes(held.begin(), held.end(), actual[at + j].begin(), actual[at + j].end()));
+                        if (begin == 0) CHECK(p.rows == total && p.resolve_rows == 1 && p.resolve_first == total - 1);
+                        if (begin >= 32765 && slots == 1024) CHECK(p.rows == 1);
+                        at += p.rows;
+                        ++cases;
+                    }
                 }
             }
         }

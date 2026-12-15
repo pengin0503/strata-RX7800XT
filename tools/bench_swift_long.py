@@ -37,7 +37,7 @@ DEVICE_FILTERS = ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_D
 # minimum-prompt dispatches, or branches that require a witnessed copy hit.
 STANDALONE_ARMS = bench.STREAMED_KV_ARMS | bench.PREFILL_LAYOUT_ARMS | {
     "ple-copy", "ple-q8-transfer", "ple-q8-image", "lt-warm", "nibble-layer", "shelf-qsa-dense",
-    "qsa-pair-reload", "ple-compact-plan", "mtp-lookup-handoff",
+    "qsa-pair-reload", "ple-compact-plan", "ple-flight-join", "mtp-lookup-handoff",
 }
 ARMS = sorted(k for k, (flag, *_) in bench.ARMS.items() if flag and k not in STANDALONE_ARMS)
 
@@ -262,6 +262,7 @@ def prepare(a, cache):
         "device_filters": {key: os.environ.get(key) for key in DEVICE_FILTERS},
         "launch_scope": {"process": "fresh exec per sample after separate quality pair",
                          **({"prompt_state": "fresh; no prompt or session reuse"} if modes else {}),
+                         **({"long_stdout": "tmpfs; prompt IDs verified before elision"} if a.long_at_cap else {}),
                          "cpu_page_cache": "uncontrolled after input hashing and quality launches",
                          "storage_cold_measured": False, "warm_process_measured": False},
         "quality_scope": "8 generated positions only; full greedy IDs checked separately, no corpus KLD or Needle",
@@ -388,7 +389,7 @@ def run(a):
         # Private Linux tmpfs; never persist synchronized multi-MiB LOGS.
         with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="swift-long-") as tmp:
             report, ids = bench.run(case, hash_cache=cache, dump_dir=Path(tmp), check_run=check_run,
-                                    pinned_inputs=stamps)
+                                    pinned_inputs=stamps, compact_stdout=a.long_at_cap and long)
         unchanged()
         require(report["status"] == "measured; not a promotion gate"
                 and report["vram"] == result["vram"] and report["env"] == result["env"]

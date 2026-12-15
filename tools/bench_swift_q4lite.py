@@ -88,6 +88,8 @@ ARMS = {
     # The Q8_0 PLE uses the generic upload branch, not the IQ4_NL compact layout.
     "ple-copy": ("PLE_COPY_STREAM_GENERIC", "0", "1", {"PLE_COMPACT": "0"}),
     "ple-compact-plan": ("PLE_COMPACT_PLAN", "0", "1", {"PLE_PAIR_PAGES": "1", "PLE_INDEXED_JOB_ORDER": "1"}),
+    "ple-flight-join": ("PLE_JOIN_INFLIGHT", "0", "1", {"PLE_BATCH_PREFETCH": "1",
+                                                        "PLE_PARTIAL_PREFETCH": "1", "PLE_RETIRED_PAGES": "1"}),
     "mtp-lookup-handoff": ("MTP_LOOKUP_HANDOFF", "0", "1", {}),
     "ple-q8-transfer": ("PLE_Q8_TRANSFER", "0", "1", {"PLE_TRANSFER_PROBE": "1", "PLE_BATCH": "1",
                                                       "PLE_COPY_STREAM_GENERIC": "1", "PLE_COMPACT": "0"}),
@@ -101,6 +103,8 @@ ARMS = {
     "resident-router": ("SWIFT_RESIDENT_MARGIN", None, "0.125", {"VERIFY_DEVICE_HITS": "1"}),
     "nibble-layer": ("HIP_NIBBLE_LAYER", None, "0", {}),
     "kv-paged-prefill": ("PF_KV_PAGED", "0", "1", {"KV_HOST_DMA": "1", "PF_KV_AB_PROBE": "1"}),
+    "kv-page-candidates": ("PF_KV_PAGE_CANDIDATES", "0", "1",
+                           {"PF_KV_PAGED": "1", "KV_HOST_DMA": "1", "PF_KV_AB_PROBE": "1"}),
     "qsa-score-slab": ("PF_QSA_SCORE_COMPACT", "0", "1", {"PF_KV_AB_PROBE": "1"}),
     "qsa-pair-reload": ("PF_QSA_PAIR_RELOAD", "0", "1", {"QSA_FUSE_NR": "1"}),
     "kv-hot": ("KV_HOT_RECENT", None, "8192", {"KV_HOT_SINK": "16"}),
@@ -117,8 +121,9 @@ ARMS = {
     "profile": (None, None, None, {}),
 }
 PARTIAL_DEVICE_HITS_ARMS = {"topk-mid", "topk-mass", "resident-router", "mall-cold"}
-STREAMED_KV_ARMS = {"kv-hot", "kv-cold-q4", "kv-paged-prefill"}
-PREFILL_LAYOUT_ARMS = {"kv-paged-prefill", "qsa-score-slab"}
+PAGED_KV_ARMS = {"kv-paged-prefill", "kv-page-candidates"}
+STREAMED_KV_ARMS = {"kv-hot", "kv-cold-q4"} | PAGED_KV_ARMS
+PREFILL_LAYOUT_ARMS = {"qsa-score-slab"} | PAGED_KV_ARMS
 COMPUTE_WRAPPER = Path(__file__).with_name("RUN-WITH-GFX1101-COMPUTE-PROFILE.sh")
 LIMIT = 0.006
 
@@ -469,9 +474,10 @@ def kv_evidence(text, arm, side, resident, context, prompt_tokens):
     else:
         require(not cold, "unexpected cold Q4_64 host storage")
     result = {"resident": rounded, "context": context, "cold_bytes_per_layer": saved}
-    if arm == "kv-paged-prefill":
+    if arm in PAGED_KV_ARMS:
         rows = [line for line in text.splitlines() if line.startswith("strata prefill: paged KV ")]
-        require(len(rows) == int(side == "B"), "missing or unexpected paged KV prefill evidence")
+        require(len(rows) == int(side == "B" or arm == "kv-page-candidates"),
+                "missing or unexpected paged KV prefill evidence")
         result["paged_prefill"] = None
         if rows:
             stats = re.fullmatch(r"strata prefill: paged KV \(no full-prefix staging\), "
@@ -480,6 +486,21 @@ def kv_evidence(text, arm, side, resident, context, prompt_tokens):
             misses, lookups, calls = map(int, stats.groups())
             require(0 < calls <= lookups and 0 < misses <= lookups, "paged KV prefill did not resolve pages")
             result["paged_prefill"] = dict(misses=misses, lookups=lookups, calls=calls)
+    if arm == "kv-page-candidates":
+        prefix = "strata prefill: exact QSA page candidates "
+        lines = [line[len(prefix):] for line in text.splitlines() if line.startswith(prefix)]
+        result["page_candidates"] = None
+        if side == "B":
+            require(len(lines) == 2 and lines[0] == "(paged resolve)",
+                    "the exact QSA page-candidate resolve or expanded group was not observed")
+            expanded = re.fullmatch(r"expanded causal group (\d+)->(\d+)", lines[1])
+            require(expanded, "malformed expanded QSA group evidence")
+            before, after = map(int, expanded.groups())
+            require(before == rounded // 4 // 514 and 0 < before < after <= 32,
+                    "invalid expanded QSA group size")
+            result["page_candidates"] = before, after
+        else:
+            require(not lines, "unexpected exact QSA page-candidate resolve")
     return result
 
 
@@ -490,6 +511,20 @@ def ple_compact_evidence(text, side):
     require(len(plans) == int(side == "B") and rows[0].count("compact plans=") == len(plans),
             "unexpected or inactive compact Direct PLE plan")
     return int(plans[0]) if plans else 0
+
+
+def ple_flight_join_evidence(text, side, timed):
+    rows = [row for row in text.splitlines() if row.startswith("  ple io: ")]
+    require(len(rows) == 1, "missing or duplicate Direct PLE report")
+    total = re.match(r"  ple io: ([0-9]+) rows,", rows[0])
+    hits = re.findall(r", in-flight joined rows=([1-9][0-9]*)(?=,|$)", rows[0])
+    require(total and len(hits) <= 1 and rows[0].count("in-flight joined rows=") == len(hits),
+            "unexpected in-flight PLE evidence")
+    count = int(hits[0]) if hits else 0
+    require(count <= int(total.group(1)), "joined PLE rows exceed total requests")
+    require(count == 0 if side == "A" else not timed or count > 0,
+            "unexpected or inactive in-flight PLE reuse")
+    return count
 
 
 def mtp_handoff_evidence(text, side, timed):
@@ -585,6 +620,8 @@ def validate(a, *, hash_cache=None):
     prompt = read_prompt(a.tokens, vocab, a.max_new, a.max_context)
     require(a.arm not in STREAMED_KV_ARMS or (a.kv_resident >= 8192 and len(prompt) > a.kv_resident + 16),
             "streamed KV arm needs --kv-resident >=8192 and a longer prompt")
+    require(a.arm != "kv-page-candidates" or (a.kv_resident + 3) // 4 < 32 * 514,
+            "page-candidate prefill arm needs a resident window where groups can expand")
     require(a.arm != "kv-cold-q4" or _cold_bytes_per_layer(len(prompt)) > 0,
             "cold KV needs a whole page between the sink and recent window")
     require(a.arm != "ple-copy" or len(prompt) - 1 > 16384, "PLE overlap needs multiple prefill chunks")
@@ -628,7 +665,7 @@ def command(a, side):
         extra += ["--mtp-q4", "head"]
     if a.arm in PARTIAL_DEVICE_HITS_ARMS:
         extra += ["--pcie-frac", 0]
-    if a.arm == "ple-compact-plan":
+    if a.arm in {"ple-compact-plan", "ple-flight-join"}:
         extra += ["--stats"]
     if a.arm in PREFILL_LAYOUT_ARMS:
         extra += ["--no-prefill-borrow"]
@@ -930,11 +967,13 @@ def quality_kl(x, y, exact):
     return compute_row_kl(x, y)
 
 
-def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None):
+def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None, compact_stdout=False):
     """Return the report and verified output IDs. Suite-only scratch is caller-owned."""
     stamps, prompt, vocab, draft, digests = validate(a, hash_cache=hash_cache)
     if pinned_inputs is not None:
         require(stamps.items() <= pinned_inputs.items(), "input changed during suite preflight")
+    require(not compact_stdout or (dump_dir and dump_dir.resolve().is_relative_to(Path("/dev/shm"))),
+            "compact stdout requires a private tmpfs directory")
     vram = detect_vram() if a.vram_profile == "auto" else {"cap_mib": DISPLAY_CAP_MIB, "reason": "display default"}
     require(vram["cap_mib"] in VALID_CAP_MIBS, f"invalid detected VRAM cap: {vram['cap_mib']}")
     headless = vram["cap_mib"] == HEADLESS_CAP_MIB
@@ -957,6 +996,8 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
         },
         "status": "dry-run" if a.dry_run else "incomplete",
     }
+    if compact_stdout:
+        report["stdout_capture"] = "tmpfs; prompt IDs verified before elision"
     if a.lt_tuning:
         for env in report["env"].values():
             env["STRATA_HIPBLASLT_TUNING"] = str(a.lt_tuning.resolve())
@@ -1003,14 +1044,33 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
             require(compute_profile_plan(a.compute_card) == power, "starting power profile changed")
         before = swap()
         swap_used_before = swap_used_kib()
-        with log.open("w") as stdout, err.open("w") as stderr:
+        stdout_file = (tempfile.TemporaryFile(mode="w+", dir=dump_dir, encoding="utf-8")
+                       if compact_stdout else log.open("w"))
+        proc = parsed = None
+        with stdout_file as stdout, err.open("w") as stderr:
             started = time.perf_counter()
-            proc = subprocess.run(report["commands"][side][:-1] + [str(count)],
-                                  stdout=stdout, stderr=stderr, env=env,
-                                  timeout=None if power and side == "B" else 1800)
-        elapsed = time.perf_counter() - started
-        after = swap()
-        swap_used_after = swap_used_kib()
+            try:
+                proc = subprocess.run(report["commands"][side][:-1] + [str(count)],
+                                      stdout=stdout, stderr=stderr, env=env,
+                                      timeout=None if power and side == "B" else 1800)
+            finally:
+                elapsed = time.perf_counter() - started
+                after = swap()
+                swap_used_after = swap_used_kib()
+                if compact_stdout:
+                    captured_bytes = os.fstat(stdout.fileno()).st_size
+                    stdout.seek(0)
+                    output = stdout.read()
+                    # Keep failure logs useful without dumping a second copy
+                    # of the immutable input to the results disk.
+                    receipt = "prompt echo omitted (not yet verified)"
+                    try:
+                        if proc is not None and proc.returncode == 0:
+                            parsed = parse(output, prompt, count)
+                            receipt = f"prompt receipt: {len(prompt)} IDs sha256={report['prompt_ids_sha256']}"
+                    finally:
+                        condensed = re.sub(r"^prompt +:[^\n]*", receipt, output, flags=re.M)
+                        log.write_text(condensed, encoding="utf-8")
         if power:
             require(compute_profile_plan(a.compute_card) == power, "GPU power profile was not restored")
         require(proc.returncode == 0, f"{label}: engine exited {proc.returncode}; see {err}")
@@ -1057,10 +1117,16 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
                     "no successful cold-wait MALL prefetch evidence")
         require("upload stream could not be created" not in diagnostic, "PLE stream unavailable")
         check_inputs()
-        output = log.read_text()
-        ids, metrics = parse(output, prompt, count)
+        if compact_stdout:
+            ids, metrics = parsed
+            metrics.update(captured_stdout_bytes=captured_bytes, retained_stdout_bytes=log.stat().st_size)
+        else:
+            output = log.read_text()
+            ids, metrics = parse(output, prompt, count)
         if a.arm == "ple-compact-plan":
             metrics["compact_ple_plans"] = ple_compact_evidence(output, side)
+        if a.arm == "ple-flight-join":
+            metrics["joined_ple_rows"] = ple_flight_join_evidence(output, side, timed=dump is None)
         if a.arm in SPEC_ARMS:
             metrics["speculation"] = read_speculation(output, spec_settings(a.arm, side)[0], count=count)
         else:
@@ -1167,7 +1233,8 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
         rows.append(committed(dump, len(prompt) - 1, n, vocab, q_metrics["speculation"]))
     report["quality_runs"] = quality_runs
     exact = a.arm in {"lt-warm", "ple-q8-transfer", "ple-q8-image", "shelf-qsa-dense", "shelf-qsa-wave",
-                      "ple-compact-plan", "kv-paged-prefill", "qsa-score-slab", "qsa-pair-reload", "gdn-commit-factors"}
+                      "ple-compact-plan", "ple-flight-join", "kv-paged-prefill", "kv-page-candidates",
+                      "qsa-score-slab", "qsa-pair-reload", "gdn-commit-factors"}
     report["quality_kl"] = [quality_kl(x, y, exact) for x, y in zip(*rows, strict=True)]
     if dump_dir is not None:
         # Reclaim suite tmpfs pages before the measured runs.
@@ -1234,7 +1301,7 @@ def parse_args(argv):
     parser.add_argument("--max-new", type=int, default=256)
     parser.add_argument("--max-context", type=int, default=32768)
     parser.add_argument("--kv-resident", type=int, default=0, help="explicit K/V streaming window, in cells")
-    parser.add_argument("--expert-cache-slots", type=int, help="verify identical per-layer allocation; required for kv-paged-prefill")
+    parser.add_argument("--expert-cache-slots", type=int, help="verify identical per-layer allocation; required for fixed-layout prefill arms")
     parser.add_argument("--lt-tuning", type=Path, help="gfx1101 calibration shared by both lt-warm runs")
     parser.add_argument("--compute-card", help="explicit cardN for the compute-profile arm only (may require privileges)")
     parser.add_argument("--nibble-layer", type=int, help="explicit 0..39 for the optional Swift HIP nibble build")

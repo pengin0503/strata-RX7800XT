@@ -5,6 +5,7 @@
 // These finite per-token checks do not claim arbitrary-logit bitwise equality.
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/spec_proposal.hpp"
+#include "strata/core/verify_proposal_inputs.hpp"
 #include "strata/kernels/sampler.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -78,13 +79,17 @@ Result reference(const Case& c,int row,uint64_t seed,const Mass* alternate=nullp
 }
 struct Device {
     float* logits=nullptr;int* out=nullptr;int32_t* draft=nullptr;int32_t* mu=nullptr;
+    int32_t* window_=nullptr;int32_t* staged_=nullptr;
     Device() {
         cu(cudaMalloc((void**)&logits,MaxT*V*sizeof(float)),"logits");
         cu(cudaMalloc((void**)&out,MaxT*sizeof(int)),"out");
         cu(cudaMalloc((void**)&draft,(MaxT-1)*sizeof(int32_t)),"draft");
         cu(cudaMalloc((void**)&mu,MaxT*Stride*sizeof(int32_t)),"mu");
+        cu(cudaMalloc((void**)&window_,MaxT*sizeof(int32_t)),"verify window IDs");
+        cu(cudaMalloc((void**)&staged_,MaxT*(1+Stride)*sizeof(int32_t)),"verify proposal staging");
     }
-    ~Device(){cudaDeviceSynchronize();cudaFree(logits);cudaFree(out);cudaFree(draft);cudaFree(mu);}
+    ~Device(){cudaDeviceSynchronize();cudaFree(logits);cudaFree(out);cudaFree(draft);cudaFree(mu);
+        cudaFree(window_);cudaFree(staged_);}
 };
 std::vector<Case> cases() {
     const Mass raw{{.625f,.25f,.125f}},m{{.625f,0,0}},root{{.625f,.25f,0}};
@@ -121,6 +126,17 @@ int run() {
         }
         cu(cudaMemcpy(d.mu,packed.data(),packed.size()*sizeof(int32_t),cudaMemcpyHostToDevice),"copy mu");
         if(!c.drafts.empty())cu(cudaMemcpy(d.draft,c.drafts.data(),c.drafts.size()*sizeof(int32_t),cudaMemcpyHostToDevice),"copy drafts");
+        int32_t window[MaxT]{0,0,0};  // anchor cannot be in these test distributions
+        std::copy(c.drafts.begin(),c.drafts.end(),window+1);
+        cu(cudaMemcpy(d.window_,window,c.T*sizeof(int32_t),cudaMemcpyHostToDevice),"stage verify window");
+        int copies=0, reserves=0;
+        const auto reused=strata::core::stage_verify_proposal_inputs<MaxT>(c.T,c.nq,window,
+            d.window_,c.nq?packed.data():nullptr,[&] {++reserves;return d.staged_;},
+            [&](int32_t* dst,const int32_t* src,size_t entries) {
+                ++copies;
+                return cudaMemcpy(dst,src,entries*sizeof(int32_t),cudaMemcpyHostToDevice)==cudaSuccess;
+            });
+        require(reused.ready && reserves==(c.nq>0) && copies==(c.nq>0),"graph draft IDs must not be reuploaded");
         for(uint64_t seed:seeds) {
             strata::kernels::SamplerParams p;p.top_k=c.error?1:3;p.top_p=1;p.min_p=0;p.temperature=1;p.seed=seed;p.counter=365;
             const int32_t* drafts=c.drafts.empty()?nullptr:d.draft;
@@ -128,6 +144,12 @@ int run() {
             require(strata::kernels::sample_tokens_proposal(d.logits,c.T,V,nullptr,0,p,drafts,d.mu,c.nq,d.out,nullptr),"proposal Split refused");
             cu(cudaDeviceSynchronize(),"proposal sync");std::vector<int> out(c.T);
             cu(cudaMemcpy(out.data(),d.out,c.T*sizeof(int),cudaMemcpyDeviceToHost),"copy out");
+            require(strata::kernels::sample_tokens_proposal(d.logits,c.T,V,nullptr,0,p,reused.drafts,reused.q,c.nq,d.out,nullptr),
+                    "graph-resident proposal Split refused");
+            cu(cudaDeviceSynchronize(),"graph-resident proposal sync");
+            std::vector<int> resident(c.T);
+            cu(cudaMemcpy(resident.data(),d.out,c.T*sizeof(int),cudaMemcpyDeviceToHost),"copy graph-resident outputs");
+            require(out==resident,"graph-resident proposal changed target IDs");
             for(int t=0;t<c.T;++t) {
                 const auto ref=reference(c,t,seed);++rows;
                 if(out[t]!=ref.token){++mismatches;std::fprintf(stderr,"%s seed=%llu row=%d: got=%d expected=%d\n",c.name,(unsigned long long)seed,t,out[t],ref.token);}
@@ -163,5 +185,10 @@ int run() {
 }
 } // namespace
 int main() {
+    int devices=0;
+    if(cudaGetDeviceCount(&devices)!=cudaSuccess || devices==0) {
+        std::fprintf(stderr,"spec_proposal_parity: UNMEASURED (no accelerator)\n");
+        return 2;
+    }
     try{return run();}catch(const std::exception& e){std::fprintf(stderr,"spec_proposal_parity: %s\n",e.what());return 1;}
 }

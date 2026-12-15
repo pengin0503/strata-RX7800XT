@@ -7,6 +7,7 @@
 #include "strata/core/hip_wave32_primitives.cuh"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/qsa_page_candidates.hpp"
 
 #include <cuda_runtime.h>
 
@@ -194,7 +195,7 @@ __device__ __forceinline__ int block_scan(int v, int* warp_sums, int& total) {
     return excl;
 }
 
-template <bool Hot>
+template <bool Hot, bool StrictQsaPages = false>
 __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __restrict__ ids,
                                              const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
     __shared__ int s_nmiss, s_lookups, s_cut;
@@ -217,28 +218,59 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
         const int raw_width = steps[q * kStepCount + kStepWidth];
         const int width = raw_width < 0 ? 0 : (raw_width > cap ? cap : raw_width);
         const int32_t* qi = ids + (long long) q * cap;
-        const bool ps4 = (page_size == 4);
-        for (int i = threadIdx.x; i < width; i += RT) {
-            const int cell = qi[i];
-            if (cell < 0) continue;
-            const int b = ps4 ? (cell >> 2) : (cell / page_size);
-            if (b >= m.n_blocks) continue;
-            if (i > 0) {
-                const int prev = qi[i - 1];
-                if (prev >= 0 && (ps4 ? (prev >> 2) : (prev / page_size)) == b) continue;   // ids are ascending: one lookup per block
+        if constexpr (StrictQsaPages) {
+            const auto visit_page = [&](int b) {
+                if (b >= m.n_blocks) return;
+                ++lookups;
+                const int sl = m.page_table[b];
+                if (sl >= 0 && sl < n_slots) {
+                    m.slot_stamp[sl] = epoch;
+                    m.slot_ref[sl] = 1;
+                } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
+                    const int idx = atomicAdd(&s_nmiss, 1);
+                    if (idx < n_slots) {
+                        m.miss_block[idx] = b;
+                    } else {
+                        // Miss list overflow: release the -2 reservation immediately so the block is not stuck.
+                        m.page_table[b] = -1;
+                    }
+                }
+            };
+            const int dense = qsa_dense_page_count(width, steps[q * kStepCount + kStepNKv]);
+            if (dense) {
+                for (int b = threadIdx.x; b < dense; b += RT) visit_page(b);
+            } else {
+                for (int i = threadIdx.x * 4; i < width; i += RT * 4) {
+                    const int left = width - i;
+                    qsa_page_candidates(left < 4 ? left : 4, [&](int x) { return qi[i + x]; }, visit_page);
+                }
             }
-            ++lookups;
-            const int sl = m.page_table[b];
-            if (sl >= 0 && sl < n_slots) {
-                m.slot_stamp[sl] = epoch;
-                m.slot_ref[sl] = 1;
-            } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
-                const int idx = atomicAdd(&s_nmiss, 1);
-                if (idx < n_slots) {
-                    m.miss_block[idx] = b;
-                } else {
-                    // Miss list overflow: release the -2 reservation immediately so the block is not stuck.
-                    m.page_table[b] = -1;
+        } else {
+            // Keep the generic cell walk untouched for decode and other
+            // callers: the strict producer's shortcut is prefill-only.
+            const bool ps4 = (page_size == 4);
+            for (int i = threadIdx.x; i < width; i += RT) {
+                const int cell = qi[i];
+                if (cell < 0) continue;
+                const int b = ps4 ? (cell >> 2) : (cell / page_size);
+                if (b >= m.n_blocks) continue;
+                if (i > 0) {
+                    const int prev = qi[i - 1];
+                    if (prev >= 0 && (ps4 ? (prev >> 2) : (prev / page_size)) == b) continue;   // ids are ascending: one lookup per block
+                }
+                ++lookups;
+                const int sl = m.page_table[b];
+                if (sl >= 0 && sl < n_slots) {
+                    m.slot_stamp[sl] = epoch;
+                    m.slot_ref[sl] = 1;
+                } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
+                    const int idx = atomicAdd(&s_nmiss, 1);
+                    if (idx < n_slots) {
+                        m.miss_block[idx] = b;
+                    } else {
+                        // Miss list overflow: release the -2 reservation immediately so the block is not stuck.
+                        m.page_table[b] = -1;
+                    }
                 }
             }
         }
@@ -311,11 +343,11 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     }
 }
 
-template <bool Hot>
+template <bool Hot, bool StrictQsaPages = false>
 __global__ void STRATA_KVS_LB(RT, 1) resolve_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
                                                      const int32_t* __restrict__ steps, int n_q, int cap,
                                                      int page_size) {
-    resolve_body<Hot>(m, ids, steps, n_q, cap, page_size);
+    resolve_body<Hot, StrictQsaPages>(m, ids, steps, n_q, cap, page_size);
 }
 
 // Lean per-kernel parameter structs to stay well within CUDA/HIP 4 KB pass-by-value kernel argument limit.
@@ -530,7 +562,7 @@ void kv_stream_reset(const KvStreamMap& m, void* stream) {
 
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
-                       void* stream) {
+                       void* stream, bool strict_qsa_pages) {
     if (n_q <= 0) return;
     validate_map_ptrs(m, "resolve");
     if (s.n_head_kv <= 0 || s.page_size <= 0 || s.head_dim <= 0 || (s.head_dim % KV_Q8_GROUP) != 0 || cap <= 0) {
@@ -549,7 +581,18 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
                              "slot twice\n", (long long) m.n_slots, RT);
         std::exit(1);
     }
-    if (fmt == kKvInt8 && m.hot.enabled())
+    const bool hot = fmt == kKvInt8 && m.hot.enabled();
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    if (strict_qsa_pages && s.page_size == 4 && s.idx_block == 4) {
+        if (hot)
+            resolve_kernel<true, true><<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, 4);
+        else
+            resolve_kernel<false, true><<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, 4);
+    } else
+#else
+    (void) strict_qsa_pages;
+#endif
+    if (hot)
         resolve_kernel<true><<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
     else
         resolve_kernel<false><<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);

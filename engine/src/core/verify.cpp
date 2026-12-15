@@ -20,6 +20,8 @@
 #include "verify_logprob_rows.hpp"
 #include "strata/core/verify_roctx.hpp"
 #include "strata/core/verify_mapped.hpp"
+#include "strata/core/verify_sample_tail.hpp"
+#include "strata/core/verify_proposal_inputs.hpp"
 #include "strata/core/verify_commit_words.hpp"
 #include "strata/core/ple_window_copy.hpp"
 #include "strata/core/split_handoff_copy.hpp"
@@ -182,7 +184,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
-    if (!pre && !staged_) stage_inputs(T, tokens, pos0);
+    const bool own_window_inputs = !pre && !staged_;
+    if (own_window_inputs) stage_inputs(T, tokens, pos0);
     staged_ = false;
     const bool do_ple = ss.ple.ready() && ple_stage();
     if (do_ple && T > kVerifyLongT) { err = "verify: PLE window exceeds kVerifyLongT"; return false; }
@@ -522,8 +525,40 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // spin kernel outlives the process - the case that left Windows GPUs "lost" until a power cycle.  The wait
     // itself stays a blocking sync: a cudaStreamQuery poll here cost IQ3_S ~3% decode (a core calling the driver
     // beside the expert workers).
+    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    auto tail_submit = SampleTailSubmit::Deferred;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    // The greedy and proposal paths do not inspect the sampler cache or
+    // resolve any tail knob. Only the plain host-sampled path has a fence
+    // to remove, and only if its graph already writes the actual logits.
+    const bool enqueue_tail = [&] {
+        if (!sampled || !head_sampling_ || measure || spec_q_ != nullptr || spec_nq_ != 0) return false;
+        static const bool enabled = [] {
+            const char* s = std::getenv("STRATA_VERIFY_SAMPLE_TAIL");
+            return s != nullptr && std::strcmp(s, "1") == 0;
+        }();
+        return enabled && VerifySampleTailIn{
+            lb_ == 0 && le_ == g.n_layers && next_ == nullptr && !pre && !batch_rec_ &&
+                head_ && head_->loaded() && !head_->is_split(),
+            head_logits_ != nullptr && !replay_heads_.pending() && !lm_head_lora_runtime().ready,
+            true,
+            !copy_used_ && !test_stall && !prof_on_ && !g_megakernel(),
+        }.admit();
+    }();
+    const auto joined = join_verify_sample_tail(enqueue_tail, [&] {
+        SamplerParams sp = sampling_;
+        sp.counter = (uint64_t) pos0;
+        return try_enqueue_sample_tail(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+    }, [&] {
+        trace_ev("SYNC", -1, -1, 0);
+        return cudaStreamSynchronize(cs_);
+    });
+    const cudaError_t se = joined.fence;
+    tail_submit = joined.sample;
+#else
     trace_ev("SYNC", -1, -1, 0);
     const cudaError_t se = cudaStreamSynchronize(cs_);
+#endif
     trace_ev("SYNCED", -1, -1, (int64_t) se);
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
     if (handoff_failed(err)) return false;   // a stale hand-off: nothing of this window is used
@@ -551,7 +586,19 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (tap_split_ && !batch_rec_) tap_write(T, tokens, pos0);
         return true;
     }
-    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    if (tail_submit == SampleTailSubmit::Failed) {
+        err = "verify: queued head sampling failed";
+        return false;
+    }
+    if (tail_submit == SampleTailSubmit::Queued) {
+        static const bool trace = [] {
+            const char* s = std::getenv("STRATA_VERIFY_SAMPLE_TAIL_TRACE");
+            return s && std::strcmp(s, "1") == 0;
+        }();
+        static std::atomic<bool> reported{false};
+        if (trace && !reported.exchange(true, std::memory_order_relaxed))
+            std::fprintf(stderr, "strata verify: same-stream sampled tail joined in one fence\n");
+    }
     bool lora_applied = false;
     if (lm_head_lora_runtime().ready) {
         ensure_full_logits(T, false);
@@ -559,32 +606,44 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                                        g.n_embd, n_vocab_, cs_, lora_applied, err))
             return false;
     }
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr || lora_applied)) {
+    if (tail_submit == SampleTailSubmit::Deferred && head_sampling_ &&
+        (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr || lora_applied)) {
         ensure_full_logits(T, false);
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
         // STRATA_SPEC_PROB: the drafter's q lists for this window, judged by rejection sampling (spec_prob.hpp)
         bool judged = false;
+        bool reused_drafts = false;
         if (sampled && (measure || (spec_q_ != nullptr && spec_nq_ > 0 && T > 1)) && T <= kVerifyMaxT) {
-            if (d_spec_ == nullptr &&
-                cudaMalloc((void**) &d_spec_, (size_t) kVerifyMaxT * (1 + strata::core::kSpecQStride) * sizeof(int32_t)) !=
-                    cudaSuccess) {
-                (void) cudaGetLastError();
-                d_spec_ = nullptr;
-            }
-            if (d_spec_ != nullptr) {
-                const int nq = measure ? spec_nq_ : std::min(spec_nq_, T - 1);
-                int32_t* d_q = d_spec_ + kVerifyMaxT;
-                if ((T == 1 || cudaMemcpyAsync(d_spec_, tokens + 1, (size_t) (T - 1) * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) ==
-                        cudaSuccess) &&
-                    (nq == 0 || cudaMemcpyAsync(d_q, spec_q_, (size_t) nq * strata::core::kSpecQStride * sizeof(int32_t),
-                                               cudaMemcpyHostToDevice, cs_) == cudaSuccess))
-                    judged = measure
-                        ? sample_tokens_proposal(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp,
-                                                 d_spec_, d_q, nq, m_out_, cs_)
-                        : sample_tokens_spec(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp,
-                                             d_spec_, d_q, nq, m_out_, cs_);
-            }
+            // record_window copied this call's m_tok_ into tok_ before the
+            // embedding gather. That buffer has no writers until the next
+            // verify window, and the sampler's draft slice excludes the root.
+            // Do not borrow a split/prelaunched/batch window's token staging.
+            static const bool reuse_ids = [] {
+                const char* s = std::getenv("STRATA_VERIFY_PROPOSAL_REUSE_IDS");
+                return s != nullptr && std::strcmp(s, "1") == 0;
+            }();
+            const int32_t* device_window =
+                reuse_ids && own_window_inputs && lb_ == 0 && le_ == g.n_layers && next_ == nullptr && !batch_rec_
+                    ? tok_ : nullptr;
+            const int nq = measure ? spec_nq_ : std::min(spec_nq_, T - 1);
+            const auto inputs = stage_verify_proposal_inputs<kVerifyMaxT>(T, nq, tokens, device_window, spec_q_, [&] {
+                if (d_spec_ == nullptr &&
+                    cudaMalloc((void**) &d_spec_, (size_t) kVerifyMaxT * (1 + kSpecQStride) * sizeof(int32_t)) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    d_spec_ = nullptr;
+                }
+                return d_spec_;
+            }, [&](int32_t* dst, const int32_t* src, size_t entries) {
+                return cudaMemcpyAsync(dst, src, entries * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) == cudaSuccess;
+            });
+            if (inputs.ready)
+                judged = measure
+                    ? sample_tokens_proposal(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp,
+                                             inputs.drafts, inputs.q, nq, m_out_, cs_)
+                    : sample_tokens_spec(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp,
+                                         inputs.drafts, inputs.q, nq, m_out_, cs_);
+            reused_drafts = judged && device_window && T > 1;
         }
         spec_q_ = nullptr;
         spec_nq_ = 0;
@@ -598,6 +657,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
             err = "verify: the head sampling failed";
             return false;
+        }
+        if (reused_drafts) {
+            static const bool trace = [] {
+                const char* s = std::getenv("STRATA_VERIFY_PROPOSAL_REUSE_IDS_TRACE");
+                return s != nullptr && std::strcmp(s, "1") == 0;
+            }();
+            static std::atomic<bool> reported{false};
+            if (trace && !reported.exchange(true, std::memory_order_relaxed))
+                std::fprintf(stderr, "strata verify: proposal reused staged draft IDs without reupload\n");
         }
     }
     if (measure) {

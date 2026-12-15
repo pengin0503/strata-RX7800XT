@@ -550,6 +550,9 @@ struct Prefill::Impl {
     float* attn_scratch = nullptr;
     int64_t attn_batch = 32, cap = 0;
     bool kv_paged = false; // do not materialize a full per-layer KV prefix in the prompt arena
+    bool kv_strict_pages = false;
+    bool kv_strict_pages_reported = false;
+    bool kv_causal_group_reported = false;
     // MoE
     float *logits = nullptr, *w = nullptr, *GU = nullptr, *Dm = nullptr, *sgate = nullptr, *sup = nullptr,
           *shared = nullptr, *sg = nullptr;

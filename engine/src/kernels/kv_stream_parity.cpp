@@ -18,6 +18,7 @@
 #if defined(STRATA_USE_HIP)
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
+#include "strata/kernels/qsa_select.hpp"
 #include "strata/prefill/paged_kv.hpp"
 #include "strata/prefill/kernels.hpp"
 #endif
@@ -267,6 +268,8 @@ bool paged_prompt_parity(k::KvStreamMap m, const Pools& ref, const Pools& slots,
     ck(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "paged stream");
     auto* ids = dalloc<int32_t>(queries * cap);
     auto* steps = dalloc<int32_t>(queries * k::kStepCount);
+    const int64_t pitch = m.n_blocks + 1;
+    auto* scores = dalloc<float>(queries * pitch);
     auto* q = dalloc<float>(queries * qw);
     auto* qf = dalloc<float>(queries * 2 * qw);
     auto* expected = dalloc<float>(queries * qw);
@@ -274,8 +277,8 @@ bool paged_prompt_parity(k::KvStreamMap m, const Pools& ref, const Pools& slots,
     auto* expected16 = dalloc<uint16_t>(queries * (qw + 16));
     auto* obtained16 = dalloc<uint16_t>(queries * (qw + 16));
     auto* scratch = dalloc<float>(queries * k::qsa_decode_attn_scratch_floats(cap, s));
-    std::vector<int32_t> hids(queries * cap), hsteps(queries * k::kStepCount);
-    std::vector<float> hq(queries * qw), hqf(queries * 2 * qw);
+    std::vector<int32_t> hsteps(queries * k::kStepCount);
+    std::vector<float> hscore(queries * pitch), hq(queries * qw), hqf(queries * 2 * qw);
     std::vector<uint8_t> a(queries * qw * sizeof(float)), b(a.size());
     std::mt19937 rng(46831);
     for (auto& x : hq) x = float(int(rng() % 707) - 353) / 613.f;
@@ -314,15 +317,18 @@ bool paged_prompt_parity(k::KvStreamMap m, const Pools& ref, const Pools& slots,
     }
     for (const int64_t nslot : {1024, 1026, 2048}) {
         m.n_slots = nslot;
-        for (const int64_t start : {242, 2045, 32991, 32000, 32991}) {  // re-read different prefix lengths
+        for (const int64_t start : {242, 2045, 4034, 8151, 32991, 32000, 32991}) {  // shorter replay, frontier and distant spans
             for (int64_t i = 0; i < queries; ++i) {
                 k::qsa_step_fill(hsteps.data() + i * k::kStepCount, start + i, s);
-                const int64_t width = hsteps[i * k::kStepCount + k::kStepWidth];
-                const auto sel = selection(start + i + 1, width, rng);
-                std::copy(sel.begin(), sel.end(), hids.begin() + i * cap);
+                // Run the real producer, including weighted ties and both
+                // selected/unselected tails. This also checks dense identity.
+                for (int64_t j = 0; j < pitch; ++j)
+                    hscore[i * pitch + j] = float(int(rng() % 9) - 4);
+                hscore[i * pitch + hsteps[i * k::kStepCount + k::kStepNBid]] = i % 2 ? 6.F : -6.F;
             }
-            ck(cudaMemcpy(ids, hids.data(), hids.size() * 4, cudaMemcpyHostToDevice), "paged ids");
+            ck(cudaMemcpy(scores, hscore.data(), hscore.size() * sizeof(float), cudaMemcpyHostToDevice), "paged scores");
             ck(cudaMemcpy(steps, hsteps.data(), hsteps.size() * 4, cudaMemcpyHostToDevice), "paged steps");
+            k::qsa_block_topk(scores, steps, queries, pitch, cap, s, ids, cs, (start + queries) / s.idx_block + 1);
             for (int mode = 0; mode < 3; ++mode) {  // FP32, WMMA, WMMA + padded gate
                 auto read = [&](const k::QsaAttnPools& pool, int64_t lo, int64_t count, bool reference) {
                     auto* qi = q + lo * qw;
@@ -337,42 +343,44 @@ bool paged_prompt_parity(k::KvStreamMap m, const Pools& ref, const Pools& slots,
                     k::qsa_decode_attn_batch(qi, pool, id, step, cap, s, scratch, dst, count, cs);
                     return true;
                 };
-                k::kv_stream_reset(m, cs);
-                if (mode == 2) {
-                    ck(cudaMemsetAsync(expected16, 0x5a, queries * (qw + 16) * 2, cs), "gated padding");
-                    ck(cudaMemsetAsync(obtained16, 0x5a, queries * (qw + 16) * 2, cs), "gated padding");
+                for (const bool strict_pages : {false, true}) {
+                    k::kv_stream_reset(m, cs);
+                    if (mode == 2) {
+                        ck(cudaMemsetAsync(expected16, 0x5a, queries * (qw + 16) * 2, cs), "gated padding");
+                        ck(cudaMemsetAsync(obtained16, 0x5a, queries * (qw + 16) * 2, cs), "gated padding");
+                    }
+                    if (!read(ref_pool, 0, queries, true)) {
+                        std::fprintf(stderr, "  paged prompt: expected attention mode %d unavailable\n", mode);
+                        good = false; continue;
+                    }
+                    for (int64_t at = 0; at < queries;) {
+                        const auto span = strata::prefill::paged_kv_span(hsteps.data() + at * k::kStepCount,
+                            queries - at, m.n_slots, cap, s.page_size, strict_pages);
+                        if (span.rows <= 0) { good = false; break; }
+                        const int64_t begin = at + span.resolve_first;
+                        k::kv_stream_resolve(m, cache_pool, host.p, k::kKvInt8, ids + begin * cap,
+                            steps + begin * k::kStepCount, span.resolve_rows, cap, s, cs, strict_pages);
+                        if (!read(cache_pool, at, span.rows, false)) { good = false; break; }
+                        at += span.rows;
+                    }
+                    ck(cudaStreamSynchronize(cs), "paged attention");
+                    const size_t len = mode == 2 ? queries * (qw + 16) * 2 : a.size();
+                    const void* ar = mode == 2 ? (void*) expected16 : (void*) expected;
+                    const void* br = mode == 2 ? (void*) obtained16 : (void*) obtained;
+                    ck(cudaMemcpy(a.data(), ar, len, cudaMemcpyDeviceToHost), "paged a");
+                    ck(cudaMemcpy(b.data(), br, len, cudaMemcpyDeviceToHost), "paged b");
+                    const auto c = k::kv_stream_counters(m);
+                    if (std::memcmp(a.data(), b.data(), len) || c.overflow || c.calls == 0 || c.misses == 0) good = false;
                 }
-                if (!read(ref_pool, 0, queries, true)) {
-                    std::fprintf(stderr, "  paged prompt: expected attention mode %d unavailable\n", mode);
-                    good = false; continue;
-                }
-                for (int64_t at = 0; at < queries;) {
-                    const auto span = strata::prefill::paged_kv_span(hsteps.data() + at * k::kStepCount,
-                        queries - at, m.n_slots, cap, s.page_size);
-                    if (span.rows <= 0) { good = false; break; }
-                    const int64_t begin = at + span.resolve_first;
-                    k::kv_stream_resolve(m, cache_pool, host.p, k::kKvInt8, ids + begin * cap,
-                        steps + begin * k::kStepCount, span.resolve_rows, cap, s, cs);
-                    if (!read(cache_pool, at, span.rows, false)) { good = false; break; }
-                    at += span.rows;
-                }
-                ck(cudaStreamSynchronize(cs), "paged attention");
-                const size_t len = mode == 2 ? queries * (qw + 16) * 2 : a.size();
-                const void* ar = mode == 2 ? (void*) expected16 : (void*) expected;
-                const void* br = mode == 2 ? (void*) obtained16 : (void*) obtained;
-                ck(cudaMemcpy(a.data(), ar, len, cudaMemcpyDeviceToHost), "paged a");
-                ck(cudaMemcpy(b.data(), br, len, cudaMemcpyDeviceToHost), "paged b");
-                const auto c = k::kv_stream_counters(m);
-                if (std::memcmp(a.data(), b.data(), len) || c.overflow || c.calls == 0 || c.misses == 0) good = false;
             }
         }
     }
     ck(cudaStreamDestroy(cs), "paged stream free");
-    for (void* p : {static_cast<void*>(ids), static_cast<void*>(steps), static_cast<void*>(q),
+    for (void* p : {static_cast<void*>(ids), static_cast<void*>(steps), static_cast<void*>(scores), static_cast<void*>(q),
                     static_cast<void*>(qf), static_cast<void*>(expected), static_cast<void*>(obtained),
                     static_cast<void*>(expected16), static_cast<void*>(obtained16), static_cast<void*>(scratch)})
         ck(cudaFree(p), "paged free");
-    std::printf("  paged prompt attention (FP32, WMMA, padded fused gate): %s\n", good ? "identical" : "DIFFERS");
+    std::printf("  paged prompt reference + strict page candidates (FP32, WMMA, padded fused gate): %s\n", good ? "identical" : "DIFFERS");
     return good;
 }
 #endif

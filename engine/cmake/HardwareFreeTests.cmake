@@ -90,6 +90,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     prefill_paged_kv_test
     prefill_qsa_score_slab_test
     prefill_route_tiles_test
+    prefill_h11p_act_stage_test
     memory_plan_test
     slot_sample_runs_test
     verify_mapped_test
@@ -99,6 +100,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     device_hits_plan_test
     batch_layout_fast_test
     guarded_head_test
+    q6_head_dpp_layout_test
     greedy_split_test
     split_pool_index_test
     mtp_q4_packed_test
@@ -231,7 +233,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     add_custom_target(strata_gdn_host_checks DEPENDS gdn_rolling_test gdn_rolling_grouped_test)
   endif()
 
-  set(_head_tests guarded_head_test greedy_split_test sampler_penalty_count_test sampler_scratch_cache_test slot_sample_runs_test)
+  set(_head_tests guarded_head_test q6_head_dpp_layout_test greedy_split_test sampler_penalty_count_test sampler_scratch_cache_test slot_sample_runs_test)
   add_custom_target(strata_head_host_checks)
   foreach(_head_test IN LISTS _head_tests)
     if(TEST ${_head_test})

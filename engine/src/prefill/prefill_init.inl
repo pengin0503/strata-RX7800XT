@@ -194,6 +194,10 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         }
     }
     m.kv_paged = paged_kv_on(g, ss, core::qsa_shapes(g));
+    const char* strict_pages = std::getenv("STRATA_PF_KV_PAGE_CANDIDATES");
+    m.kv_strict_pages = m.kv_paged && strict_pages && std::strcmp(strict_pages, "1") == 0;
+    m.kv_strict_pages_reported = false;
+    m.kv_causal_group_reported = false;
     if (!m.kv_paged && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {   // KV streaming: async identity page table upload on m.cs
         const int64_t pages = ss.qsa_states[ss.qsa_primary()].n_pages;
         std::vector<int32_t> ident((size_t) pages);

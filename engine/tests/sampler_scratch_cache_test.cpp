@@ -53,6 +53,15 @@ int main() {
     std::printf("4096 alternating sampler lookups: %d locks, %d allocations, %d device checks\n",
                 locks.load(), allocations.load(), queries.load());
     CHECK(locks == 4 && allocations == 4 && queries == 4096);
+    const int hot_locks = locks.load(), hot_allocations = allocations.load();
+    current = 0;
+    CHECK(split_scratch<CountingMutex>(nullptr, 64, false) == original[0]);
+    CHECK(!split_scratch<CountingMutex>(nullptr, 65, false)); // growth would allocate
+    CHECK(!split_scratch<CountingMutex>(streams + 7, 64, false)); // cold
+    current = 7;
+    CHECK(!split_scratch<CountingMutex>(nullptr, 64, false)); // other device
+    CHECK(locks == hot_locks && allocations == hot_allocations);
+
     current = -1;
     CHECK(!lookup(nullptr, 64));
     current = 0;

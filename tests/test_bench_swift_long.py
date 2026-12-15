@@ -354,6 +354,18 @@ class SwiftLong(fixtures.SwiftFiles):
         self.assertEqual(result["cases"]["long_8192"]["committed_output_tokens"], n)
         self.assertEqual(result["cases"]["long_8192"]["input_plus_output"], cap)
         self.assertEqual(len(result["cases"]["long_8192"]["trace"]["bins"]), 8)
+        directory = p["out"] / "long_8192"
+        report = json.loads((directory / "report.json").read_text())
+        self.assertEqual(report["stdout_capture"], "tmpfs; prompt IDs verified before elision")
+        logs = list(directory.glob("*.log"))
+        self.assertEqual(len(logs), 2 + 2 * report["repeats"])
+        for log in logs:
+            with self.subTest(log=log.name):
+                text = log.read_text()
+                self.assertIn(f"prompt receipt: {cap - n} IDs sha256={report['prompt_ids_sha256']}", text)
+                self.assertNotIn("prompt  :", text)
+                self.assertIn("output  :", text)
+                self.assertLess(log.stat().st_size, p["long"].stat().st_size)
         p["binary"].write_text(MODE_ENGINE +
             "\nprint('strata generate: rope scaling yarn, factor 4', file=sys.stderr)\n")
         alternate = trial.copy()
@@ -362,6 +374,18 @@ class SwiftLong(fixtures.SwiftFiles):
         self.assertEqual(suite.main(alternate), 1)
         self.assertIn("engine reported RoPE extension", self.stderr.getvalue())
         self.assertFalse((blocked / "suite.json").exists())
+        # Even with compact evidence, the native echoed IDs are not trusted
+        # from the input plan. One forged long ID must still block the run.
+        p["binary"].write_text(MODE_ENGINE.replace(
+            "print('prompt  :', *prompt)", "print('prompt  :', *(prompt if len(prompt) < 32768 else ['17', *prompt[1:]]))"))
+        blocked = p["out"].with_name("wrong-prompt-echo")
+        alternate[alternate.index("--out") + 1] = str(blocked)
+        self.assertEqual(suite.main(alternate), 1)
+        self.assertIn("prompt changed", self.stderr.getvalue())
+        self.assertFalse((blocked / "suite.json").exists())
+        stdout = (blocked / "long_2048" / "quality-A.log").read_text()
+        self.assertIn("prompt echo omitted (not yet verified)", stdout)
+        self.assertNotIn("prompt  :", stdout)
 
     def binary_pair(self):
         a = self.paths["binary"]

@@ -1,10 +1,10 @@
-# Next Action — RX 7800 XT (`gfx1101`) Dual-OS Authoritative Runbook
+# Next Action — RX 7800 XT (`gfx1101`) Linux Runbook
 
-**Last Updated**: `2026-12-13`
+**Last Updated**: `2026-12-15`
 **Target Hardware**: AMD Radeon RX 7800 XT (`gfx1101`, 16 GiB VRAM) + AMD Ryzen 7 9700X (with iGPU) on **ASUS TUF GAMING B650-PLUS WIFI**
 **Preferred Ubuntu Target**: Permanent Ryzen 7 9700X iGPU display (board DP 1.4) + **headless RX 7800 XT (`15872 MiB` / `15.50 GiB`)** in `~/Strata`
-**Working branch**: use the current experiment branch based on `rx7800xt-opt`; PR #24 is historical.
-**CI Status**: `RX 7800 XT Hardware-Free Invariants CI` **100% PASS**
+**Working branch**: `rx7800xt-opt` is the integration mainline; isolate local experiments and recheck the head before publishing.
+**CI Status**: check both [hardware-free workflows for the exact revision](https://github.com/pengin0503/strata-RX7800XT/actions); green host checks do not imply a physical GPU run.
 **Active inference configuration**: The `strata` native GGUF (`q4_lite`) executable with packed **Swift Qwen4 Heretic GSQ-RCO IQ3_XXS**, `Qwen4-35B-A3B-PLE-Q8_0.gguf` using `--ple-io direct`, `mtp-rt-q4`, and the 95K JA+Code draft vocabulary. Use this pair for current optimization and quality runs. `strata-mix` / `mix-s.mix` remains a historical reference and source of candidate implementations, not a substitute for the Swift baseline. Keep kernel and scheduling logic independent of the model name where practical.
 
 > **Cold-Start Entry Point**: Starting a fresh coding-agent session on Ubuntu (`~/Strata`) with zero prior chat history? Start with [`AGENTS.md`](../AGENTS.md), run `python3 tools/agy_context_pack.py --compact` (or `bash tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh`), and follow this runbook. For copy-paste Japanese prompts, see [`AGY_LINUX_COLDSTART_PLAYBOOK.md`](AGY_LINUX_COLDSTART_PLAYBOOK.md). For **ASUS TUF GAMING B650-PLUS WIFI** BIOS & permanent DP 1.4 swap steps, see [`ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md`](ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md). For Wave 5 `~/Strata` bring-up & Priority 1→5 auto-pipeline, see [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md). For 5-pillar Zero-Config Auto-Tuner ("おまかせ / Auto" mode), see [`STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md`](STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md).
@@ -41,9 +41,9 @@ The [measured ledger](RX7800XT_MEASURED_LEDGER.md) records the Swift baseline at
   - **Out-of-the-Box Prefill**: Default `prefill_chunk = -1` + `STRATA_QSA_PREFILL_FUSE_GFX11=1` + `STRATA_MIX_PF_WMMA_ROUTER=1` + `STRATA_MIX_PF_HC_FUSE=1` + GPU bit-bucket compaction & low-VGPR `bm64` WMMA (`mix_mad1_bm64_split.cuh`) jumps 16K prefill from **`1,064.0 → 2,878.6–2,881.3 tok/s` (+171% vs 1,064 / +36.2% vs 2,115)** and 32K Needle to **`2,672.3 tok/s`** (**+32.5% vs 2,017.5**, post-32K decode **`90.17 tok/s`**, Needle **`3/3` PASS**: `AMBER-7419` / `Morimoto` / `418.75`, `0-SSD PASS`).
   - **Opt-in Accelerators**: `STRATA_MIX_SHORT_BATCH_PF=1` (opt-in; faster 29-tok TTFT but lowers JA MTP accept `30.1% → 24.5%`, keep default OFF), `--spec 2` (`103.92 tok/s` JA), `--spec auto` (tuned `k2`/`k3` hysteresis).
 
-## 1. Strictly Separated OS VRAM Profiles (Never Mix Across OSes)
+## 1. Linux VRAM Profiles (Keep Historical Windows Comparisons Separate)
 
-Every benchmark, build, and runtime check MUST declare its OS profile explicitly. Never reuse a Linux VRAM cap on Windows WDDM, and never benchmark Linux under the conservative Windows WDDM cap unless running a controlled A/B comparison.
+Every benchmark, build and runtime check must declare its profile. The supported target is Linux; Windows/WDDM rows below are historical comparison records only. Do not reuse their caps, driver settings or throughput as a Linux baseline.
 
 | OS Profile | Driver / Runtime | Display Output | `STRATA_HIP_SAFE_CAP_MIB` | Effective Cap | `STRATA_HIP_GRAPH` | Status |
 | :--- | :--- | :--- | :---: | :---: | :---: | :--- |
@@ -53,7 +53,7 @@ Every benchmark, build, and runtime check MUST declare its OS profile explicitly
 
 ## 2. Historical Windows 11 measurements (`2026-12-07` — Authoritative Win11 Baseline)
 
-All Windows 11 numbers below remain the authoritative WDDM reference for Linux A/B delta evaluation. Do not overwrite or discard these records when adding Linux measurements.
+These are the recorded WDDM results, not a baseline for Linux A/B. Preserve them without using them to infer a Linux speedup.
 
 ### Local Windows Paths (Preserved)
 - **Repository Root**: `K:\Strata`
@@ -83,11 +83,11 @@ Full historical detail: [`RX7800XT_2026-12-07_SUMMARY.md`](RX7800XT_2026-12-07_S
 ## 3. Ubuntu 24.04.5 LTS + apt ROCm 10.2 Environment (`2026-12-09`)
 
 ### Verified Stack
-- **OS**: Ubuntu 24.04.5 LTS (Dual-boot alongside Windows 11, default repo path `~/Strata`)
+- **OS**: Ubuntu 24.04.5 LTS (native Linux only, default repo path `~/Strata`)
 - **ROCm Distribution**: apt ROCm 10.2 packages (`amdrocm10.2-gfx1101`, `amdrocm-core-sdk10.2-gfx1101`; never run `amdgpu-install`)
 - **GPU Detection**: `rocminfo` confirms **`Agent 2 = gfx1101`** (AMD Radeon RX 7800 XT)
 - **Preferred Display Topology**: Monitor permanently connected to **ASUS TUF GAMING B650-PLUS WIFI** rear DisplayPort 1.4 (Ryzen 7 9700X iGPU, `UMA Frame Buffer Size = 512M`) so RX 7800 XT runs **headless** at `15872 MiB` (`15.50 GiB`, `+512 MiB` over dGPU display / `+1,024 MiB` over Win11 WDDM)
-- **Shared Model Storage (Read-Only NTFS)**:
+- **Legacy archives only (not required for active Swift)**:
   - Windows `K:\Models` (`nvme1n1`) mounted **read-only** at `/mnt/win-k-models`
   - Mount script: `tools/MOUNT-WIN-K-MODELS-RO-LINUX.sh`
   - **Safety Rule**: Never mount the Windows NTFS volume read-write while Windows Fast Startup / hibernation could exist; always use the read-only helper script.
@@ -123,6 +123,8 @@ Detailed Linux setup guides: [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_
 **2026-12-15 architecture implementation:** use the [matched Swift and true context-ceiling runner](SWIFT_LONG_AB.md) for the unchanged binary first. For the new paths, isolate [single-row shared Q8 fusion](research/RX7800XT_SHARED_Q8_DIRECT_SWIGLU_2026_12_15.md), [MTP lookup handoff](research/SWIFT_MTP_LOOKUP_HANDOFF_2026_12_15.md), [selected-page KV prefill](research/SWIFT_KV_HOT_WINDOW.md#selected-page-prompt-attention-on-gfx1101), and [compact Direct PLE](research/swift_ple_compact_2026_12_15/README.md). The switches remain off without physical evidence. Test [same-size Q8_0 precision recovery](research/swift_ple_q8_fit_2026_12_15.md) as an intentional target change, not execution parity against different bytes. Run [matched held-out task quality](TASK_QUALITY_PAIRED.md) separately from sampled numerical fidelity. Use firmware/driver/cap-consistent same-artifact controls; no new rates, context-capacity result or 24h stability result has been assumed.
 
 **Further structural cuts from c502110:** isolate [recorded GDN commit](research/SWIFT_GDN_RECORDED_COMMIT_2026_12_15.md) and [exact HC Up FP16](research/RX7800XT_HC_UP_EXACT_FP16_2026_12_15.md) separately, including short and late long-decode bins. Test the [QSA score slab and pair-local RoPE](research/RX7800XT_QSA_PREFILL_SCORE_SLAB_2026_12_15.md), [MTP KV-only arena](research/RX7800XT_MTP_KV_ONLY_ARENA_2026_12_15.md), [prefill route grouping](research/SWIFT_GFX1101_PREFILL_ROUTE_LOCAL.md) and [Direct PLE range/queue experiments](research/swift_ple_compact_2026_12_15/README.md) without changing the original performance and quality objectives. Use the [projection-guarded PLE fit](research/swift_ple_projection_fit_2026_12_15.md) as a separate matched-quality target, not an execution parity gate against different weight bytes. Measure real drift, speed and placement before promotion; no target-device scores have been inferred from CPU or compiler results.
+
+**Follow-through from 30e5bd8:** test the [Q6_K single-row DPP head](research/RX7800XT_Q6_HEAD_DPP_2026_12_15.md) against the same W32 NT control and [sampled/proposal verifier changes](research/SWIFT_VERIFY_SAMPLE_TAIL_2026_12_15.md) with verified dispatch before looking at speed. Separate [QSA page candidates](research/SWIFT_KV_HOT_WINDOW.md#exact-page-candidate-resolve-on-the-paged-path), [short B staging](research/SWIFT_GFX1101_H11P_SHORT_B.md) and [in-flight Direct PLE joins](research/swift_ple_compact_2026_12_15/README.md). Neither compiler resources, synthetic full-length log receipts nor the [host prompt parser measurements](research/native_prompt_stream_2026_12_15/README.md) certify target inference. The [six-guard PLE refinement](research/swift_ple_projection_refine_2026_12_15/README.md) missed the frozen holdout gate and is not an alternate production encoder.
 
 The [2026-12-14 Swift review follow-up](research/STRATA_SWIFT_POST_REVIEW_FIXES_2026_12_14.md) records the host-verified fixes and the remaining hardware run order. First compare the unchanged Q8_0 Direct default against the prior binary, then isolate streamed KV and PLE cases. Do not reuse historical throughput as a result for this revision.
 

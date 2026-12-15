@@ -5,23 +5,56 @@
 #include "strata/ngram/ple_stream_gather.hpp"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <new>
 #include <random>
 #include <string>
 #include <vector>
 
+// Test-only, complete unaligned replacement family: do not mix the
+// malloc-backed injected allocator with ASan's nothrow new/delete.
+namespace alloc_fault {
+thread_local bool next = false;
+}
+[[gnu::noinline]] void* operator new(size_t n) {
+    if (alloc_fault::next) {
+        alloc_fault::next = false;
+        throw std::bad_alloc();
+    }
+    if (void* ptr = std::malloc(n ? n : 1)) return ptr;
+    throw std::bad_alloc();
+}
+[[gnu::noinline]] void operator delete(void* ptr) noexcept { std::free(ptr); }
+[[gnu::noinline]] void operator delete(void* ptr, size_t) noexcept { std::free(ptr); }
+[[gnu::noinline]] void* operator new(size_t n, const std::nothrow_t&) noexcept {
+    try { return ::operator new(n); } catch (...) { return nullptr; }
+}
+[[gnu::noinline]] void operator delete(void* ptr, const std::nothrow_t&) noexcept { std::free(ptr); }
+[[gnu::noinline]] void* operator new[](size_t n) { return ::operator new(n); }
+[[gnu::noinline]] void operator delete[](void* ptr) noexcept { std::free(ptr); }
+[[gnu::noinline]] void operator delete[](void* ptr, size_t) noexcept { std::free(ptr); }
+[[gnu::noinline]] void* operator new[](size_t n, const std::nothrow_t&) noexcept {
+    try { return ::operator new(n); } catch (...) { return nullptr; }
+}
+[[gnu::noinline]] void operator delete[](void* ptr, const std::nothrow_t&) noexcept { std::free(ptr); }
+
 namespace {
 constexpr unsigned kDepth = 256, kRow = 136, kOffset = 192;
 constexpr unsigned kCount = kDepth * 16 + 13;  // final submit is short, not padded
-enum class Mode { Normal, Delayed, ReadFailure, SubmitFailure, ShortRead, ShortHint };
+enum class Mode { Normal, Delayed, ReadFailure, SubmitFailure, ShortRead, ShortHint, SharedShort, SharedReadFailure };
 Mode mode;
 unsigned calls, accepted, peak, max_batch;
 unsigned mock_subpage = 0;
 std::vector<uint64_t> submission_order;
 bool track_order;
+std::atomic<bool> hold_reads{false};
+std::atomic<unsigned> ready_reads{0};
+thread_local bool throw_at_wake = false, throw_at_submit = false;
 std::atomic<uint64_t> clock_us{1};
 uint8_t pattern(uint64_t address) { return static_cast<uint8_t>((address / 4096 + address) % 251); }
 }
@@ -34,12 +67,13 @@ struct DirectFile::Impl {
 DirectFile::DirectFile() : impl_(new Impl) {}
 DirectFile::~DirectFile() { delete impl_; }
 bool DirectFile::open(const std::string&, std::string&) { impl_->opened = true; return true; }
-void DirectFile::close() { impl_->opened = false; }
+void DirectFile::close() { impl_->opened = false; impl_->pending.clear(); }
 bool DirectFile::is_open() const { return impl_->opened; }
 uint64_t DirectFile::size() const { return 64000000000ull; }
 uint32_t DirectFile::sector_alignment() const { return 4096; }
 uint32_t DirectFile::enable_subpage_reads() { return mock_subpage; }
 int DirectFile::submit_batch(const ReadReq* req, int count, std::string& err) {
+    if (throw_at_submit) { throw_at_submit = false; throw std::bad_alloc(); }
     ++calls;
     max_batch = std::max(max_batch, static_cast<unsigned>(count));
     if (mode == Mode::SubmitFailure && accepted == kDepth) {
@@ -51,16 +85,23 @@ int DirectFile::submit_batch(const ReadReq* req, int count, std::string& err) {
         if (track_order) submission_order.push_back(r.offset);
         auto* p = static_cast<uint8_t*>(r.buffer);
         for (unsigned j = 0; j < r.length; ++j) p[j] = pattern(r.offset + j);
-        const bool ok = mode != Mode::ReadFailure || accepted != 16;
+        const bool ok = !(mode == Mode::ReadFailure && accepted == 16) &&
+                        !(mode == Mode::SharedReadFailure && accepted == 0);
         const unsigned bytes = accepted == 0 && mode == Mode::ShortRead ? 4096 :
-                               accepted == 0 && mode == Mode::ShortHint ? kOffset + kRow : r.length;
+                               accepted == 0 && mode == Mode::ShortHint ? kOffset + kRow :
+                               accepted == 0 && mode == Mode::SharedShort ? 512 : r.length;
         impl_->pending.push_back({r.tag, bytes, ok});
         ++accepted;
     }
     peak = std::max(peak, static_cast<unsigned>(impl_->pending.size()));
+    if (hold_reads.load()) ready_reads.fetch_add((unsigned)count);
     return count;
 }
 int DirectFile::wait(Completion* out, int max, int) {
+    if (hold_reads.load()) {
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+        return 0;
+    }
     const int n = std::min(max, static_cast<int>(impl_->pending.size()));
     for (int i = n; i-- > 0;) {   // out of submission order
         out[i] = impl_->pending.front();
@@ -70,7 +111,7 @@ int DirectFile::wait(Completion* out, int max, int) {
     if (!n) clock_us.fetch_add(100);
     return n;
 }
-void DirectFile::wake() {}
+void DirectFile::wake() { if (throw_at_wake) { throw_at_wake = false; throw std::bad_alloc(); } }
 void* DirectFile::alloc_aligned(size_t sz) { return std::aligned_alloc(4096, sz); }
 void DirectFile::free_aligned(void* p) { std::free(p); }
 double now_us() { return static_cast<double>(clock_us.load()); }
@@ -580,6 +621,238 @@ int main() {
         reader.close();
         unsetenv("STRATA_PLE_LAZY_COMPACT");
         unsetenv("STRATA_PLE_COMPACT_PLAN");
+    }
+    // A later ticket can consume an already submitted page, even when the
+    // row was not part of the original ticket. Hold completions until both
+    // requests are queued so this is not a timing-sensitive cache test.
+    for (bool worker : {false, true}) for (bool share : {false, true}) {
+        setenv("STRATA_PLE_JOIN_INFLIGHT", share ? "1" : "0", 1);
+        setenv("STRATA_PLE_PAIR_PAGES", "1", 1);
+        mode = Mode::Normal;
+        calls = accepted = peak = max_batch = 0;
+        std::string err;
+        strata::ngram::PleReader reader;
+        CHECK(reader.open("mock", kOffset, 160001536, kDepth, 0, err, worker, kRow));
+        const uint32_t owner[] = {28, 1000};
+        const uint32_t next[] = {29, 28, 1, 9000};
+        std::vector<uint8_t> first(2 * kRow, 0xcd), later(4 * kRow, 0xcd);
+        ready_reads.store(0);
+        hold_reads.store(true);
+        const auto a = reader.issue(owner, 2, first.data());
+        for (unsigned k = 0; ready_reads.load() < 2 && k < 1000; ++k)
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        if (ready_reads.load() < 2) { hold_reads.store(false); CHECK(false); }
+        const auto b = reader.issue(next, 4, later.data());
+        hold_reads.store(false);
+        CHECK(reader.collect(b, err));
+        CHECK(reader.collect(a, err));
+        CHECK(accepted == (share ? 3u : 4u));
+        for (size_t i = 0; i < later.size(); ++i)
+            CHECK(later[i] == pattern(kOffset + (uint64_t)next[i/kRow] * kRow + i%kRow));
+        reader.close();
+        unsetenv("STRATA_PLE_JOIN_INFLIGHT");
+        unsetenv("STRATA_PLE_PAIR_PAGES");
+    }
+    // Same production partial-prefetch slots: the older and changed
+    // window have different row IDs but one of their physical pages agrees.
+    for (bool share : {false, true}) {
+        setenv("STRATA_PLE_JOIN_INFLIGHT", share ? "1" : "0", 1);
+        setenv("STRATA_PLE_RETIRED_PAGES", "1", 1);
+        mode = Mode::Normal;
+        calls = accepted = peak = max_batch = 0;
+        std::string err;
+        strata::ngram::PleReader reader;
+        CHECK(reader.open("mock", kOffset, 160001536, kDepth, 1u << 20, err, false, kRow));
+        using Slots = strata::ngram::PlePrefetchSlots<16,16,320,strata::ngram::PleReader::Ticket>;
+        Slots slots;
+        uint32_t old[32], want[64];
+        std::fill_n(old, 16, 0u);
+        std::fill_n(old + 16, 16, 100u);
+        std::fill_n(want, 16, 100u);      // exact whole-window reuse already possible
+        std::fill_n(want + 16, 16, 1u);   // different row, same unfinished page as old[0]
+        std::fill_n(want + 32, 16, 200u);
+        std::fill_n(want + 48, 16, 1u);
+        CHECK(slots.append(reader, old, 2, kRow));
+        size_t matched[16];
+        bool used[16] = {};
+        CHECK(slots.match_window(reader, want, 4, kRow, true, matched, used) == 0);
+        CHECK(accepted == (share ? 3u : 4u));
+        for (size_t i = slots.size(); i-- > 0;) CHECK(slots.collect(reader, i, err));
+        CHECK(reader.snapshot().joined_rows == (share ? 16u : 0u));
+        for (size_t t = 0; t < 4; ++t)
+            for (size_t j = 0; j < 16 * kRow; ++j)
+                CHECK(slots.raw(matched[t], kRow)[j] == pattern(kOffset + (uint64_t)want[16*t + j/kRow] * kRow + j%kRow));
+        slots.clear();
+        reader.close();
+        unsetenv("STRATA_PLE_JOIN_INFLIGHT");
+        unsetenv("STRATA_PLE_RETIRED_PAGES");
+    }
+    {
+        // 1-deep reader has only eight dependency records. The ninth
+        // row queues a normal read, with no dropped writes or waiter.
+        setenv("STRATA_PLE_JOIN_INFLIGHT", "1", 1);
+        mode = Mode::Normal;
+        calls = accepted = peak = max_batch = 0;
+        std::string err;
+        strata::ngram::PleReader reader;
+        CHECK(reader.open("mock", kOffset, 160001536, 1, 0, err, false, kRow));
+        uint32_t base_row = 1;
+        uint8_t owner[kRow];
+        const auto a = reader.issue(&base_row, 1, owner);
+        uint32_t kids[9] = {2,3,4,5,6,7,8,9,10};
+        uint8_t raw[9*kRow];
+        const auto b = reader.issue(kids, 9, raw);
+        CHECK(reader.collect(b, err));
+        CHECK(reader.collect(a, err));
+        CHECK(accepted == 2 && reader.snapshot().joined_rows == 8);
+        for (size_t j = 0; j < sizeof(raw); ++j)
+            CHECK(raw[j] == pattern(kOffset + (uint64_t)kids[j/kRow] * kRow + j%kRow));
+
+        // Reuse the same slab for a different page; the old offset must
+        // not join it. Also do not join a row crossing an extent tail.
+        base_row = 100;
+        const auto far = reader.issue(&base_row, 1, owner);
+        const uint32_t near = 1, straddle = 28;
+        const auto c = reader.issue(&near, 1, raw);
+        const auto d = reader.issue(&straddle, 1, raw+kRow);
+        CHECK(reader.collect(d, err));
+        CHECK(reader.collect(c, err));
+        CHECK(reader.collect(far, err));
+        CHECK(accepted == 5 && reader.snapshot().joined_rows == 8);
+        for (size_t j = 0; j < kRow; ++j) {
+            CHECK(raw[j] == pattern(kOffset + near*kRow + j));
+            CHECK(raw[kRow+j] == pattern(kOffset + straddle*kRow + j));
+        }
+        reader.close();
+
+        for (auto fault : {Mode::SharedShort, Mode::SharedReadFailure}) {
+            mode = fault;
+            calls = accepted = peak = max_batch = 0;
+            CHECK(reader.open("mock", kOffset, 160001536, 1, 0, err, false, kRow));
+            base_row = 1;
+            const uint32_t late = 2;
+            const auto lead = reader.issue(&base_row, 1, owner);
+            std::fill_n(raw, kRow, 0x91);
+            const auto dependent = reader.issue(&late, 1, raw);
+            CHECK(!reader.collect(dependent, err));  // must not release the destination early
+            CHECK(err.find(fault == Mode::SharedShort ? "short read" : "read failed") != std::string::npos);
+            CHECK(!reader.collect(lead, err));
+            CHECK(accepted == 1 && reader.snapshot().joined_rows == 1);
+            CHECK(std::all_of(raw, raw+kRow, [](uint8_t x) { return x == 0x91; }));
+            reader.close();
+        }
+        mode = Mode::Normal;
+        CHECK(reader.open("mock", kOffset, 160001536, 1, 0, err, false, kRow));
+        CHECK(reader.collect(reader.issue(&base_row, 1, owner), err));
+        CHECK(reader.snapshot().joined_rows == 0);
+        reader.close();
+        unsetenv("STRATA_PLE_JOIN_INFLIGHT");
+    }
+    {
+        // A late owner's read can be outstanding when a separate partial
+        // submit fails. Cancel the unsent jobs, but not that dependent
+        // use's obligation, even when its collector is called first.
+        setenv("STRATA_PLE_JOIN_INFLIGHT", "1", 1);
+        mode = Mode::SubmitFailure;
+        calls = accepted = peak = max_batch = 0;
+        std::string err;
+        strata::ngram::PleReader reader;
+        CHECK(reader.open("mock", kOffset, 160001536, kDepth, 0, err, false, kRow));
+        std::vector<uint32_t> owners(kDepth);
+        for (size_t i = 0; i < owners.size(); ++i)
+            owners[i] = (uint32_t)((4 * i * 4096 + 1024 - kOffset) / kRow);
+        std::vector<uint8_t> raw(owners.size() * kRow);
+        const auto a = reader.issue(owners.data(), owners.size(), raw.data());
+        CHECK(accepted == kDepth);
+        const uint32_t kids[] = {owners.back() + 1, 800000, 801000};
+        uint8_t dep[3*kRow];
+        std::fill_n(dep, sizeof dep, 0xcc);
+        const auto b = reader.issue(kids, 3, dep);
+        CHECK(!reader.collect(b, err));
+        CHECK(err.find("partial batch") != std::string::npos);
+        CHECK(accepted == kDepth + 1 && reader.snapshot().joined_rows == 1);
+        for (size_t j = 0; j < kRow; ++j)
+            CHECK(dep[j] == pattern(kOffset + (uint64_t)kids[0] * kRow + j));
+        CHECK(!reader.collect(a, err));
+        reader.close();
+        unsetenv("STRATA_PLE_JOIN_INFLIGHT");
+    }
+    for (size_t owner_count : {1u, 80u, 256u}) {
+        // Force a real allocator failure after a row would join an old
+        // read and one independent job was built, but before the second
+        // independent job's fan-out is allocated. No issued ticket
+        // should retain the aborted request's buffer on return to caller.
+        setenv("STRATA_PLE_JOIN_INFLIGHT", "1", 1);
+        unsetenv("STRATA_PLE_INDEXED_JOB_ORDER");
+        unsetenv("STRATA_PLE_PAIR_PAGES");
+        mode = Mode::Normal;
+        calls = accepted = peak = max_batch = 0;
+        std::string err;
+        strata::ngram::PleReader reader;
+        CHECK(reader.open("mock", kOffset, 160001536, 64, 0, err, false, kRow));
+        uint32_t owner[256];
+        std::fill_n(owner, owner_count, 1u);
+        uint8_t src[256*kRow];
+        const auto first = reader.issue(owner, owner_count, src); // sort+queue swap, not queue_page
+        uint32_t bad[4] = {2,200,900,901};
+        uint8_t dead[4*kRow];
+        std::fill_n(dead, sizeof dead, 0xad);
+        bool thrown = false;
+        alloc_fault::next = true;
+        try { (void)reader.issue(bad, 4, dead); }
+        catch (const std::bad_alloc&) { thrown = true; }
+        alloc_fault::next = false;
+        CHECK(thrown);
+        uint32_t fresh = 3;
+        uint8_t good[kRow];
+        const auto again = reader.issue(&fresh, 1, good);
+        CHECK(reader.collect(again, err));
+        CHECK(reader.collect(first, err));
+        CHECK(std::all_of(dead, dead+sizeof dead, [](uint8_t x) { return x == 0xad; }));
+        CHECK(reader.snapshot().joined_rows == 1 && accepted == 1);
+        for (size_t j=0; j<kRow; ++j) CHECK(good[j] == pattern(kOffset+fresh*kRow+j));
+        reader.close();
+        unsetenv("STRATA_PLE_JOIN_INFLIGHT");
+    }
+    // Final notification and caller-mode submission are also potentially
+    // allocating backend operations. Their exceptions cannot publish a
+    // borrowed pointer for a request whose ticket will not be returned.
+    for (bool worker : {false, true}) {
+        setenv("STRATA_PLE_JOIN_INFLIGHT", "1", 1);
+        mode = Mode::Normal;
+        calls = accepted = peak = max_batch = 0;
+        std::string err;
+        strata::ngram::PleReader reader;
+        CHECK(reader.open("mock", kOffset, 160001536, 64, 0, err, worker, kRow));
+        const uint32_t old = 0;
+        uint8_t src[kRow], bad_raw[2*kRow];
+        ready_reads.store(0);
+        hold_reads.store(worker);
+        const auto a = reader.issue(&old, 1, src);
+        if (worker) {
+            for (unsigned k=0; ready_reads.load()<1 && k<1000; ++k)
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            if (ready_reads.load()<1) { hold_reads.store(false); CHECK(false); }
+        }
+        const uint32_t bad[] = {1, 801000};
+        std::fill_n(bad_raw, sizeof bad_raw, 0xaf);
+        bool thrown = false;
+        throw_at_wake = worker;
+        throw_at_submit = !worker;
+        try { (void)reader.issue(bad, 2, bad_raw); }
+        catch (const std::bad_alloc&) { thrown = true; }
+        hold_reads.store(false);
+        throw_at_wake = throw_at_submit = false;
+        CHECK(thrown);
+        if (worker) {
+            CHECK(reader.collect(a, err));
+            CHECK(reader.snapshot().joined_rows == 0 && accepted == 1);
+        } else {
+            CHECK(!reader.is_open() && !reader.collect(a, err));
+        }
+        CHECK(std::all_of(bad_raw, bad_raw + sizeof bad_raw, [](uint8_t x) { return x == 0xaf; }));
+        reader.close();
+        unsetenv("STRATA_PLE_JOIN_INFLIGHT");
     }
     // Real reader against mocked DirectFile, bounded chunks with a short tail.
     for (bool indexed : {false, true}) for (bool worker : {false, true}) {

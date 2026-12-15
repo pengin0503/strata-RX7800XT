@@ -468,7 +468,47 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             _Float16* h16 = (_Float16*) ha;
             const bool d16_h = g_dm16_want;
             g_dm16_used = d16_h;
-#define STRATA_NH_GU(T) native_h11p_kernel<T, true, false><<<(unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nh_blocks_wgp<T, true, false>()), NW_THREADS, 0, s>>>(b, g, tb, x16, src, h16, nullptr)
+#if !defined(STRATA_FUSED_GEO_N_EMBD)  // the Q36 copy never supplies h11p inputs
+            static const bool short_b = [] {
+                const char* v = std::getenv("STRATA_PF_H11P_B_SHORT");
+                return v && v[0] == '1' && v[1] == '\0';
+            }();
+            const bool b_try = short_b && d.g1101 && !d16_h && n >= 32768;
+            bool b_short_used = false;
+#endif
+            auto launch_h11p = [&](auto qtype, auto is_gu) {
+                constexpr int T = decltype(qtype)::value;
+                constexpr bool GU = decltype(is_gu)::value;
+                const int64_t items = GU ? gp_gu_items : gp_d_items;
+#if !defined(STRATA_FUSED_GEO_N_EMBD)
+                // Constrain the experiment to the i-quant formats for
+                // which the direct B stage removes or avoids private scratch.
+                if constexpr (T == T_IQ2_XXS || T == T_IQ2_XS || T == T_IQ2_S ||
+                              T == T_IQ3_XXS || T == T_IQ3_S) {
+                    if (b_try) {
+                        const unsigned grid = (unsigned) std::min<int64_t>(
+                            items, (int64_t) d.sms * nh_blocks_wgp<T, GU, false, true>());
+                        native_h11p_kernel<T, GU, false, true><<<grid, NW_THREADS, 0, s>>>(
+                            b, g, tb, GU ? x16 : h16, src, GU ? h16 : nullptr, GU ? nullptr : dm);
+                        b_short_used = true;
+                        return;
+                    }
+                }
+#endif
+                if constexpr (!GU) {
+                    if (d16_h) {
+                        const unsigned grid = (unsigned) std::min<int64_t>(
+                            items, (int64_t) d.sms * nh_blocks_wgp<T, false, true>());
+                        native_h11p_kernel<T, false, true><<<grid, NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm);
+                        return;
+                    }
+                }
+                const unsigned grid = (unsigned) std::min<int64_t>(
+                    items, (int64_t) d.sms * nh_blocks_wgp<T, GU, false>());
+                native_h11p_kernel<T, GU, false><<<grid, NW_THREADS, 0, s>>>(
+                    b, g, tb, GU ? x16 : h16, src, GU ? h16 : nullptr, GU ? nullptr : dm);
+            };
+#define STRATA_NH_GU(T) launch_h11p(std::integral_constant<int, T>{}, std::true_type{})
             switch (g.gu_type) {
                 case T_IQ2_XXS: STRATA_NH_GU(T_IQ2_XXS); break;
                 case T_IQ2_XS: STRATA_NH_GU(T_IQ2_XS); break;
@@ -482,10 +522,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                 default: STRATA_NH_GU(T_IQ4_XS); break;
             }
 #undef STRATA_NH_GU
-#define STRATA_NH_D(T) do { \
-    if (d16_h) native_h11p_kernel<T, false, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
-    else native_h11p_kernel<T, false, false><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
-} while (0)
+#define STRATA_NH_D(T) launch_h11p(std::integral_constant<int, T>{}, std::false_type{})
             if (g.d_type == T_Q2_0) STRATA_NH_D(T_Q2_0);
             else if (g.d_type == T_Q5_0) STRATA_NH_D(T_Q5_0);
             else if (g.d_type == T_Q5_1) STRATA_NH_D(T_Q5_1);
@@ -504,6 +541,12 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             } else STRATA_NH_D(T_IQ4_NL);
 #undef STRATA_NH_D
             ck(cudaGetLastError(), "experts_native (h11p)");
+#if !defined(STRATA_FUSED_GEO_N_EMBD)
+            static std::atomic<bool> told_short_b{false};
+            if (b_short_used && !told_short_b.exchange(true, std::memory_order_relaxed))
+                std::fprintf(stderr, "strata prefill: h11p short B staging (%lld routed rows, gate/up %d, down %d)\n",
+                             (long long) n, g.gu_type, g.d_type);
+#endif
             return;
         }
         // W (X1): LDS alias of the H tile + waves_per_eu(8) (192 VGPRs) + 4 blocks per WGP, only for the types whose

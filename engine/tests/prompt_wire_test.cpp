@@ -2,6 +2,7 @@
 #include "strata/program/serve_commands.hpp"
 
 #include <iostream>
+#include <sstream>
 
 #define CHECK(x) do { if (!(x)) { std::cerr << "failed line " << __LINE__ << ": " #x "\n"; return 1; } } while (0)
 
@@ -16,6 +17,49 @@ int main() {
     }
     CHECK(parse_i64_list(",\t-0,,1 2\v3\r4\n5\f2147483647, ", ids, err));
     CHECK(ids == std::vector<int64_t>({0, 1, 2, 3, 4, 5, 2147483647}));
+    {
+        auto stream = [&](std::string s) {
+            std::istringstream input(std::move(s));
+            return parse_i64_stream(input, ids, err);
+        };
+        // Cross every position of a signed-zero and INT32_MAX at a 64 KiB read boundary.
+        constexpr size_t block = 64 * 1024;
+        const std::string seq = "-000001,2147483647";
+        for (size_t i = 0; i <= seq.size(); ++i) {
+            const std::string pad(block - i, ' ');
+            CHECK(!stream(pad + seq) && ids.empty());   // negative nonzero
+            CHECK(stream(pad + "-000000,2147483647"));
+            CHECK(ids == std::vector<int64_t>({0, 2147483647}));
+            CHECK(!stream(pad + "-000000,2147483648") && ids.empty());
+        }
+        CHECK(stream("7, -" + std::string(2 * block, '0') + ",8") &&
+              ids == std::vector<int64_t>({7, 0, 8}));
+        CHECK(!stream("7, -" + std::string(2 * block, '0') + "1,8") && ids.empty());
+        CHECK(stream("1" + std::string(block - 1, ' ') + "2") &&
+              ids == std::vector<int64_t>({1, 2}));
+        CHECK(stream(std::string(block - 1, ' ') + "7") && ids == std::vector<int64_t>({7}));
+        CHECK(!stream(std::string(block, ',') + "-") && ids.empty());
+        CHECK(!stream(std::string(block, ',') + "+0") && ids.empty());
+        CHECK(!stream(std::string(block, ',') + std::string("7\0,8", 4)) && ids.empty());
+        CHECK(!stream(std::string(block, ',') + "1\t3.bad") && ids.empty());
+        CHECK(!stream(std::string(block, ',')) && ids.empty());
+        const std::string forms[] = {"-00", "0", "999", "2147483647", "2147483648", "-5",
+                                     "000002", "2z", "+5", "-00000000000000000000", "0--0", "-"};
+        const char* separators[] = {",", " ", "\t\n", "\r\v\f", " , "};
+        for (size_t i = 0; i < 120; ++i) {
+            const auto& lhs = forms[i % 12];
+            const auto& rhs = forms[(i / 12 + 7 * i) % 12];
+            const auto* sep = separators[i % 5];
+            const std::string payload = std::string(block - (i % 11), ' ') + lhs + sep + rhs;
+            std::vector<int64_t> reference;
+            std::string reference_error;
+            const bool expected_ok = parse_i64_list(payload.c_str(), reference, reference_error);
+            CHECK(stream(payload) == expected_ok && ids == reference);
+        }
+        std::istringstream failed("17");
+        failed.setstate(std::ios::badbit);
+        CHECK(!parse_i64_stream(failed, ids, err) && ids.empty());
+    }
     std::string line = "  a=b=c  temp=0   0";
     for (int i = 1; i < 262144; ++i) line += "," + std::to_string((static_cast<int64_t>(i) * 104729LL) % 248320);
     char* p = line.data();

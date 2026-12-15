@@ -59,7 +59,13 @@ class TestQwen435BSwiftGgufR25R26(unittest.TestCase):
         self.assertLess(work.index("if (w != (int) blockIdx.x) STRATA_HIP_LDS_BARRIER();"),
                         work.index("put(raw);"))
         self.assertIn("for (int s = 0; s < NS; ++s) { STRATA_HIP_LDS_BARRIER(); if (on)", work)
-        self.assertIn("if (s + 1 < NS) { STRATA_HIP_LDS_BARRIER(); put(raw);", work)
+        # Both activation schedules need the same workgroup barrier
+        # after the current WMMA readers and before either LDS writer.
+        self.assertRegex(work, r"nh_wmma\(.*?if \(s \+ 1 < NS\) \{ STRATA_HIP_LDS_BARRIER\(\); "
+                              r"if constexpr \(BSHORT\) \{ if \(b_on\) "
+                              r"h11p_copy_b_stage\(bdst, bsrc, s \+ 1\); put\(raw\); "
+                              r"if \(s \+ 2 < NS\) nh_load_unit<WT>\(unit\(s \+ 2\), sub\(s \+ 2\), raw\); "
+                              r"\} else \{ put\(raw\); if \(b_on\) \{ bdst\[0\] = b0;")
         wave = self._read("engine/include/strata/core/hip_wave32_primitives.cuh")
         self.assertIn("#define STRATA_HIP_LDS_BARRIER() (::strata::core::hip_lds_barrier())", wave)
         gfx11 = wave.split("void hip_lds_barrier() {", 1)[1].split("#elif", 1)[0]

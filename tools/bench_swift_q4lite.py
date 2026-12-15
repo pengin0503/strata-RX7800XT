@@ -704,6 +704,7 @@ def committed(path, pos, count, vocab, totals):
     # ahead by seeking over speculative rows instead of keeping all windows
     # in RAM. Even the discarded suffix must be complete on disk.
     end, record, drafts, accepted = pos + count, 0, 0, 0
+    offered = totals["drafts"] if "drafts" in totals else totals["offered"]
     with path.open("rb") as stream:
         size = os.fstat(stream.fileno()).st_size
         header = stream.read(24)
@@ -728,7 +729,7 @@ def committed(path, pos, count, vocab, totals):
                 # a later dump vanished, its rows may appear to fit inside
                 # this window's *rejected* suffix. Require independent totals.
                 final_accepted = totals["accepted"] - accepted
-                require(record + 1 == totals["rounds"] and drafts == totals["drafts"]
+                require(record + 1 == totals["rounds"] and drafts == offered
                         and end - p - 1 <= final_accepted < t, "LOGS window totals disagree with engine")
             stream.seek(offset)
             for _ in range(next_pos - p):

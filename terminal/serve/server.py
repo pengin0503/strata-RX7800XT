@@ -2066,6 +2066,8 @@ class StrataEngine:
             self.waiting += 1
             self.wait_lens.append(entry)
             self.arrivals.append(entry[1])
+            if COALESCE_PREFILL > 1:
+                self.slot_cv.notify_all()
         beat = time.monotonic()
         try:
             while True:
@@ -2125,7 +2127,7 @@ class StrataEngine:
                 self.waiting = max(0, self.waiting - 1)
                 if entry in self.wait_lens:
                     self.wait_lens.remove(entry)
-                if (previous_waiting > 1 and self.waiting <= 1) or (new and ADMIT_SHORT_FIRST > 0):
+                if (previous_waiting > 1 and self.waiting <= 1) or (new and ADMIT_SHORT_FIRST > 0) or COALESCE_PREFILL > 1:
                     # a waiter that leaves (cancelled, closed) can make another one the next in turn: tell it
                     self.slot_cv.notify_all()
         with self.slot_cv:
@@ -2153,18 +2155,53 @@ class StrataEngine:
         same layer-major pass as the BGEN's prompt.  Each follower finds its slot in cancel._strata_preslot."""
         picked = []
         total = len(lead_prompt)
-        def seen() -> int:
+
+        def seen_locked() -> int:
             now = time.monotonic()
-            with self.slot_cv:
-                return max(sum(1 for t in self.arrivals if now - t <= COALESCE_BURST_MS / 1000.0), 1 + len(self.wait_lens))
-        recent = seen()
-        if recent < COALESCE_MIN_REQS and COALESCE_WAIT_MS > 0:
-            time.sleep(0.010)                        # (the first request of a burst holds the lines before its neighbours have arrived)
-            recent = seen()
-        if recent < COALESCE_MIN_REQS:
-            return                                   # one or two requests on this engine: a plain read, at most 10 ms lost
-        if COALESCE_WAIT_MS > 0:
-            time.sleep(COALESCE_WAIT_MS / 1000.0)    # the requests of a burst reach the server a few ms apart
+            return max(sum(1 for t in self.arrivals if now - t <= COALESCE_BURST_MS / 1000.0), 1 + len(self.wait_lens))
+
+        def followers_locked():
+            out = []
+            for e in list(self.wait_lens):
+                if len(out) >= COALESCE_PREFILL - 1:
+                    break
+                prompt = e[3] if len(e) > 4 else None
+                rq = e[4] if len(e) > 4 else None
+                if prompt is None or rq is None or rq is cancel or rq.is_set() or getattr(rq, "_strata_preslot", None) is not None:
+                    continue
+                if getattr(rq, "_strata_co", False) or len(prompt) < 32 or total + len(prompt) > COALESCE_TOKENS:
+                    continue
+                out.append((e, prompt))
+            return out
+
+        with self.slot_cv:
+            recent = seen_locked()
+            if recent < COALESCE_MIN_REQS and COALESCE_WAIT_MS > 0:
+                # Wait for a neighbour's arrival, up to the same 10 ms deadline as before.
+                deadline = time.monotonic() + 0.010
+                while recent < COALESCE_MIN_REQS and not cancel.is_set():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self.slot_cv.wait(min(remaining, 0.010))
+                    recent = seen_locked()
+            if cancel.is_set() or recent < COALESCE_MIN_REQS:
+                return                               # one or two requests on this engine: a plain read, at most 10 ms lost
+            if COALESCE_WAIT_MS > 0:
+                deadline = time.monotonic() + COALESCE_WAIT_MS / 1000.0
+                while not cancel.is_set():
+                    followers = followers_locked()
+                    free = sum(1 for b in range(self.batch) if not self.slot_busy[b])
+                    room = COALESCE_TOKENS - total
+                    if (free <= 0 or len(followers) >= COALESCE_PREFILL - 1 or len(followers) >= free
+                            or room < 32 or (followers and sum(len(p) for _, p in followers) >= room)):
+                        break                        # capacity or token room is full: no reason to wait
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self.slot_cv.wait(min(remaining, 0.010))
+            if cancel.is_set():
+                return
         with self.slot_cv:
             for e in list(self.wait_lens):
                 if len(picked) >= COALESCE_PREFILL - 1:

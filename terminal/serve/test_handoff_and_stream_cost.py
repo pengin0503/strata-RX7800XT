@@ -1,11 +1,13 @@
 """GPU-free, real protocol and stream tests, including slot/solo transitions."""
 import json
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from serve import server
 from serve.server import (ByteTokenizer, ChatTemplate, MockEngine, Service, StopMatcher, StrataEngine, ToolMarkupHold,
                           add_carry, answer_speed, carry_leg, prompt_tokens_seen, request_stats, request_timings)
 
@@ -240,3 +242,80 @@ class StreamCost(unittest.TestCase):
             self.assertEqual((sent, matcher.hit), ("aaba", "bc"))
         matcher = StopMatcher(["<stop>", "あい"])
         self.assertEqual("".join(matcher.push(t) for t in "abc<stxあ") + matcher.flush(), "abc<stxあ")
+
+
+class CoalesceWait(unittest.TestCase):
+    """S08: coalesce waits wake on arrivals, full capacity and cancellation."""
+
+    def engine(self):
+        e = StrataEngine("strata", [], lazy=True)
+        e.gen, e.batch = 5, 3
+        e.slot_busy, e.slot_claims = [True, False, False], {0}       # the leader owns slot 0
+        e.slot_held, e.sent = [[], [], []], []
+        e.slot_cv, e.arrivals, e.wait_lens, e.waiting = threading.Condition(), [], [], 0
+        e._send = e.sent.append
+        e.pick_slot = lambda prompt: next((b for b in range(e.batch) if not e.slot_busy[b]), None)
+        return e
+
+    @staticmethod
+    def waiter(prompt, cancel, at):
+        return [len(prompt), at, True, prompt, cancel]
+
+    def test_full_follower_capacity_ends_the_wait_before_its_deadline(self):
+        e = self.engine()
+        now = time.monotonic()
+        e.arrivals = [now, now]
+        e.wait_lens = [self.waiter([2] * 64, threading.Event(), now),
+                       self.waiter([3] * 64, threading.Event(), now)]
+        with mock.patch.multiple(server, COALESCE_PREFILL=3, COALESCE_MIN_REQS=2, COALESCE_WAIT_MS=500,
+                                 COALESCE_BURST_MS=1000, COALESCE_TOKENS=16384):
+            started = time.monotonic()
+            e._coalesce(threading.Event(), [1] * 40)
+            elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 0.10)
+        self.assertEqual(len(e.sent), 2)
+
+    def test_arrival_wakes_the_wait_early(self):
+        e = self.engine()
+        now = time.monotonic()
+        e.arrivals = [now]
+        e.wait_lens = [self.waiter([2] * 64, threading.Event(), now)]
+
+        def arrive():
+            with e.slot_cv:
+                e.arrivals.append(time.monotonic())
+                e.wait_lens.append(self.waiter([3] * 64, threading.Event(), time.monotonic()))
+                e.slot_cv.notify_all()
+
+        timer = threading.Timer(0.02, arrive)
+        timer.start()
+        try:
+            with mock.patch.multiple(server, COALESCE_PREFILL=3, COALESCE_MIN_REQS=2, COALESCE_WAIT_MS=500,
+                                     COALESCE_BURST_MS=1000, COALESCE_TOKENS=16384):
+                started = time.monotonic()
+                e._coalesce(threading.Event(), [1] * 40)
+                elapsed = time.monotonic() - started
+        finally:
+            timer.join()
+        self.assertLess(elapsed, 0.15)
+        self.assertEqual(len(e.sent), 2)
+
+    def test_cancellation_ends_the_wait_without_reserving_slots(self):
+        e = self.engine()
+        now = time.monotonic()
+        e.arrivals = [now]
+        e.wait_lens = [self.waiter([2] * 64, threading.Event(), now)]
+        cancel = threading.Event()
+        timer = threading.Timer(0.02, cancel.set)
+        timer.start()
+        try:
+            with mock.patch.multiple(server, COALESCE_PREFILL=3, COALESCE_MIN_REQS=2, COALESCE_WAIT_MS=500,
+                                     COALESCE_BURST_MS=1000, COALESCE_TOKENS=16384):
+                started = time.monotonic()
+                e._coalesce(cancel, [1] * 40)
+                elapsed = time.monotonic() - started
+        finally:
+            timer.join()
+        self.assertLess(elapsed, 0.12)
+        self.assertEqual(e.sent, [])
+        self.assertEqual(e.slot_busy, [True, False, False])

@@ -9260,10 +9260,28 @@ def make_handler(svc: Service):
                     pass
 
         def _sse_data(self, payload):
-            self.wfile.write(f"data: {_json_dumps_safe(payload, ensure_ascii=False, separators=(',', ':'))}\n\n".encode())
+            text = _json_dumps_safe(payload, ensure_ascii=False, separators=(",", ":"))
+            buf = getattr(self, "_sse_buf", None)
+            if buf is None:
+                buf = self._sse_buf = bytearray()
+            buf.clear()
+            buf.extend(b"data: ")
+            buf.extend(text.encode())
+            buf.extend(b"\n\n")
+            self.wfile.write(buf)
 
         def _sse_event(self, event_name: str, payload):
-            self.wfile.write(f"event: {event_name}\ndata: {_json_dumps_safe(payload, ensure_ascii=False, separators=(',', ':'))}\n\n".encode())
+            text = _json_dumps_safe(payload, ensure_ascii=False, separators=(",", ":"))
+            buf = getattr(self, "_sse_buf", None)
+            if buf is None:
+                buf = self._sse_buf = bytearray()
+            buf.clear()
+            buf.extend(b"event: ")
+            buf.extend(event_name.encode())
+            buf.extend(b"\ndata: ")
+            buf.extend(text.encode())
+            buf.extend(b"\n\n")
+            self.wfile.write(buf)
 
         def _capture(self, items, api):
             """Retain bounded input/output for the monitor without changing the API response (the items as they

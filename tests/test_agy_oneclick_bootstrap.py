@@ -99,13 +99,18 @@ class TestAgyOneclickBootstrap(unittest.TestCase):
             fake_home.mkdir()
             handoff_path = tmp_path / "handoff.md"
 
-            first = self._run_bootstrap(
-                "--apply",
-                "--home-dir",
-                str(fake_home),
-                "--handoff-path",
-                str(handoff_path),
-            )
+            # --apply chmods *all* matching scripts. Isolate the repo too,
+            # not just HOME and the handoff, and exercise that side effect.
+            repo = tmp_path / "isolated clone"
+            tools = repo / "tools"
+            tools.mkdir(parents=True)
+            for filename in ("SETUP-AGY-LINUX.sh", "agy_context_pack.py"):
+                shutil.copyfile(REPO_ROOT / "tools" / filename, tools / filename)
+            probe = tools / "AGY-VERIFY-RX7800XT-LINUX.sh"
+            probe.touch(mode=0o644)
+            args = ("--apply", "--repo-dir", str(repo), "--home-dir", str(fake_home),
+                    "--handoff-path", str(handoff_path))
+            first = self._run_bootstrap(*args)
             self.assertEqual(
                 first.returncode,
                 0,
@@ -119,20 +124,15 @@ class TestAgyOneclickBootstrap(unittest.TestCase):
             agents_text_1 = agents_md.read_text(encoding="utf-8")
             self.assertIn(POINTER_START, agents_text_1)
             self.assertIn(POINTER_END, agents_text_1)
-            self.assertIn(str(REPO_ROOT.resolve()), agents_text_1)
+            self.assertIn(str(repo.resolve()), agents_text_1)
+            self.assertTrue(probe.stat().st_mode & stat.S_IXUSR)
             self.assertEqual(agents_text_1.count(POINTER_START), 1)
             self.assertEqual(agents_text_1.count(POINTER_END), 1)
 
             handoff_text_1 = handoff_path.read_text(encoding="utf-8")
             self.assertIn("# AGY Last Handoff", handoff_text_1)
 
-            second = self._run_bootstrap(
-                "--apply",
-                "--home-dir",
-                str(fake_home),
-                "--handoff-path",
-                str(handoff_path),
-            )
+            second = self._run_bootstrap(*args)
             self.assertEqual(
                 second.returncode,
                 0,

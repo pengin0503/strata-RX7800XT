@@ -95,7 +95,7 @@ constexpr int8_t kHostFp4[16] = {
     0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
 };
 
-#if defined(__AMDGCN_WAVEFRONT_SIZE)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "hip_unsloth_verify requires RDNA3 Wave32 (gfx1101)");
 #endif
 

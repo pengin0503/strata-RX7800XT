@@ -16,7 +16,7 @@ __device__ __forceinline__ void block_scores_multi_body(const float* __restrict_
                                                         const float* __restrict__ q_idx,
                                                         const int32_t* __restrict__ steps, int nq, int64_t max_blocks,
                                                         float* __restrict__ out, bool early_exit,
-                                                        const QsaScoreRows& srow) {
+                                                        const QsaScoreRows* rows = nullptr) {
     __shared__ __align__(16) float qs[MQ * IDX_HEADS * IDX_DIM];
     __shared__ int64_t s_nkv[MQ], s_nbid[MQ];
     if (!early_exit)
@@ -38,10 +38,13 @@ __device__ __forceinline__ void block_scores_multi_body(const float* __restrict_
     }
     const int lane = threadIdx.x & 31;
     const int64_t wstride = (int64_t) gridDim.x * SCORE_WARPS;
-    const bool own = srow.n > 0;
+    // Each caller has exactly one layout. Passing an empty QsaScoreRows by
+    // reference here previously materialized the entire table in private
+    // memory for the grouped launch on gfx1101 (144 bytes per work-item).
+    const bool own = rows != nullptr;
     const float4 kd = own ? float4{} : *reinterpret_cast<const float4*>(dead + lane * 4);
     for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= top && b < max_blocks; b += wstride) {
-        // srow.n > 0: each query reads its own sequence's keys; else one set of keys for every query
+        // rows != nullptr: each query reads its own sequence's keys; else one set of keys for every query
         const float4 kp = own ? float4{} : *reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4);
         for (int qi = 0; qi < nq; ++qi) {
             const int64_t n_bid = s_nbid[qi];
@@ -49,8 +52,8 @@ __device__ __forceinline__ void block_scores_multi_body(const float* __restrict_
             // Select values, not lvalues: HIP Clang can otherwise take the addresses of kd/kp,
             // materializing both in scratch and reloading through a generic pointer per query.
             const float4 k4 = !own ? ((b == n_bid) ? float4(kd) : float4(kp))
-                            : (b == n_bid) ? *reinterpret_cast<const float4*>(srow.dead[qi] + lane * 4)
-                                           : *reinterpret_cast<const float4*>(srow.pooled[qi] + b * IDX_DIM + lane * 4);
+                            : (b == n_bid) ? *reinterpret_cast<const float4*>(rows->dead[qi] + lane * 4)
+                                           : *reinterpret_cast<const float4*>(rows->pooled[qi] + b * IDX_DIM + lane * 4);
             const float* q = qs + qi * IDX_HEADS * IDX_DIM + lane * 4;
             float score = 0.0f;
 #pragma unroll
@@ -73,8 +76,16 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32, 2) block_scores_multi_kernel
                                                                               const float* __restrict__ q_idx,
                                                                               const int32_t* __restrict__ steps, int nq,
                                                                               int64_t max_blocks, float* __restrict__ out,
-                                                                              bool early_exit, QsaScoreRows srow = {}) {
-    block_scores_multi_body(pooled, dead, q_idx, steps, nq, max_blocks, out, early_exit, srow);
+                                                                              bool early_exit) {
+    block_scores_multi_body(pooled, dead, q_idx, steps, nq, max_blocks, out, early_exit);
+}
+
+// Only the independent-row launch needs the table. Its host wrapper checks
+// rows.n against the requested count before launching.
+__global__ void __launch_bounds__(SCORE_WARPS * 32, 2) block_scores_distinct_kernel(
+    QsaScoreRows rows, const float* __restrict__ q_idx, const int32_t* __restrict__ steps,
+    int64_t max_blocks, float* __restrict__ out, bool early_exit) {
+    block_scores_multi_body(nullptr, nullptr, q_idx, steps, rows.n, max_blocks, out, early_exit, &rows);
 }
 
 // Queries of different slots, each with its own indexer keys: blockIdx.y is the query, and its CTAs run exactly the
@@ -96,8 +107,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32, 2) block_scores_slots_kernel
     for (unsigned i = 1; i < MQ; ++i)
         if (z == i) { pooled = keys.pooled[i]; dead = keys.dead[i]; }
     block_scores_multi_body(pooled, dead, q_idx + (size_t) z * IDX_HEADS * IDX_DIM,
-                            steps + (size_t) z * kStepCount, 1, max_blocks, out + (size_t) z * max_blocks, early_exit,
-                            QsaScoreRows{});
+                            steps + (size_t) z * kStepCount, 1, max_blocks, out + (size_t) z * max_blocks, early_exit);
 }
 
 // QSAROWS (docs/QSAROWS.md, STRATA_QSA_ROWS=1): block_scores_multi_kernel's work for NQ <= 4 queries with less issue
@@ -236,7 +246,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32, 2) block_scores_slot_groups_
     }
     block_scores_multi_body(pooled, dead, q_idx + (size_t) first * IDX_HEADS * IDX_DIM,
                             steps + (size_t) first * kStepCount, ntok, max_blocks, out + (size_t) first * max_blocks,
-                            early_exit, QsaScoreRows{});
+                            early_exit);
 }
 
 #if defined(__HIPCC__)

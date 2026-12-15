@@ -28,7 +28,7 @@ namespace strata::kernels {
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "mix_mad1_bm64_split.cuh requires gfx1101 Wave32");
 #endif
 

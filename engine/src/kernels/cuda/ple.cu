@@ -35,7 +35,7 @@ constexpr unsigned long long kPleWarpFullMask = 0xffffffffull;
 constexpr unsigned int kPleWarpFullMask = 0xffffffffu;
 #endif
 
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "ple.cu gfx1101 path requires Wave32");
 #endif
 

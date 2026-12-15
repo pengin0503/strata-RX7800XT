@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -18,6 +19,8 @@ constexpr unsigned kCount = kDepth * 16 + 13;  // final submit is short, not pad
 enum class Mode { Normal, Delayed, ReadFailure, SubmitFailure };
 Mode mode;
 unsigned calls, accepted, peak, max_batch;
+std::vector<uint64_t> submission_order;
+bool track_order;
 std::atomic<uint64_t> clock_us{1};
 uint8_t pattern(uint64_t address) { return static_cast<uint8_t>((address / 4096 + address) % 251); }
 }
@@ -43,6 +46,7 @@ int DirectFile::submit_batch(const ReadReq* req, int count, std::string& err) {
     }
     for (int i = 0; i < count; ++i) {
         const auto& r = req[i];
+        if (track_order) submission_order.push_back(r.offset);
         auto* p = static_cast<uint8_t*>(r.buffer);
         for (unsigned j = 0; j < r.length; ++j) p[j] = pattern(r.offset + j);
         const bool ok = mode != Mode::ReadFailure || accepted != 16;
@@ -118,6 +122,65 @@ int main() {
         }
     }
     unsetenv("STRATA_PLE_WIDE_SUBMIT");
+    // Distinct pages, straddlers and duplicates on both sides of the
+    // 4096-index cutoff. Two simultaneous tickets force an append after a
+    // partially drained queue (depth 1). Repeat after drain to exercise reuse.
+    mode = Mode::Normal;
+    track_order = true;
+    std::mt19937 rng(87);
+    for (bool indexed : {false, true}) for (bool pair : {false, true}) {
+        setenv("STRATA_PLE_INDEXED_JOB_ORDER", indexed ? "1" : "0", 1);
+        setenv("STRATA_PLE_PAIR_PAGES", pair ? "1" : "0", 1);
+        std::string err;
+        strata::ngram::PleReader reader;
+        CHECK(reader.open("mock", kOffset, 160001536, 1, 0, err, false, kRow));
+        for (unsigned count : {8193u, 65u, 4096u, 4097u, 8193u}) {
+            std::vector<uint32_t> keys;
+            std::vector<uint64_t> expected;
+            for (unsigned i = 0; i < count; ++i) {
+                // Each pair shares a page above the 32-bit offset range.
+                const uint32_t row = 64000000 + i * 512 + (i % 2 ? 27 : 0);
+                keys.push_back(row);
+                keys.push_back(row + 1);
+                expected.push_back((kOffset + uint64_t(row) * kRow) / 4096 * 4096);
+            }
+            std::shuffle(keys.begin(), keys.end(), rng);
+            submission_order.clear();
+            std::vector<uint8_t> a(keys.size() * kRow), b(a.size());
+            auto first = reader.issue(keys.data(), keys.size(), a.data());
+            auto next = reader.issue(keys.data(), keys.size(), b.data());
+            CHECK(reader.collect(next, err) && reader.collect(first, err));
+            CHECK(a == b && submission_order.size() == count * 2);
+            CHECK(std::equal(expected.begin(), expected.end(), submission_order.begin()));
+            CHECK(std::equal(expected.begin(), expected.end(), submission_order.begin() + count));
+            for (size_t i = 0; i < keys.size(); ++i)
+                for (unsigned j = 0; j < kRow; ++j)
+                    CHECK(a[i * kRow + j] == pattern(kOffset + uint64_t(keys[i]) * kRow + j));
+        }
+    }
+    // Also exercise the top row bit and the final representable row. The
+    // EMPTY value belongs to the index, never to the byte-sort keys.
+    setenv("STRATA_PLE_INDEXED_JOB_ORDER", "1", 1);
+    unsetenv("STRATA_PLE_PAIR_PAGES");
+    {
+        std::string err;
+        strata::ngram::PleReader reader;
+        CHECK(reader.open("mock", kOffset, 1ull << 32, 8, 0, err, true, 8));
+        std::vector<uint32_t> keys(8192);
+        for (unsigned i = 0; i < keys.size(); ++i) keys[i] = UINT32_MAX - (i << 19);
+        std::vector<uint8_t> data(8 * keys.size());
+        submission_order.clear();
+        CHECK(reader.collect(reader.issue(keys.data(), keys.size(), data.data()), err));
+        reader.close();
+        CHECK(submission_order.size() == keys.size() &&
+              std::is_sorted(submission_order.begin(), submission_order.end()));
+        for (size_t i = 0; i < keys.size(); ++i)
+            for (unsigned j = 0; j < 8; ++j)
+                CHECK(data[8 * i + j] == pattern(kOffset + uint64_t(keys[i]) * 8 + j));
+    }
+    track_order = false;
+    unsetenv("STRATA_PLE_INDEXED_JOB_ORDER");
+    unsetenv("STRATA_PLE_PAIR_PAGES");
     // Real PleReader planning against the same mocked DirectFile boundary:
     // multiple token keys in one page are deduplicated before I/O submission.
     for (bool grouped : {false, true}) {

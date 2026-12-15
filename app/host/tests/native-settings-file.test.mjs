@@ -99,3 +99,62 @@ test('a mistake in the file holds the start back with its line; a typo’d key o
     assert.equal(done.state, 'done', done.error);
   } finally { await f.cleanup(); }
 });
+
+test('a bad sampling alias is refused by Load before spawning the model server', async () => {
+  const f = nativeFixture();
+  try {
+    await f.control.refresh(true);
+    const path = configOf(f), cfg = JSON.parse(readFileSync(path, 'utf8'));
+    cfg.sampling = { repeat_penalty: 1.1, repetition_penalty: 1.2 };
+    writeFileSync(path, JSON.stringify(cfg));
+    assert.equal(f.control.settingsFile('iq2_xs').ok, false);
+    const done = await finishJob(f.control, f.control.operation('load', { model: 'iq2_xs' }).id);
+    assert.equal(done.state, 'error');
+    assert.match(done.error, /repeat_penalty.*repetition_penalty/);
+    assert.equal(f.calls.some(c => c.args.some(a => /serve[/\\]server\.py$/.test(String(a)))), false);
+  } finally { await f.cleanup(); }
+});
+
+test('Load validates joined GGUF arguments once per resolved file, without caching across loads', async t => {
+  const f = nativeFixture();
+  try {
+    await f.control.refresh(true);
+    const path = configOf(f), cfg = JSON.parse(readFileSync(path, 'utf8'));
+    const shard = join(f.repo, 'Swift shard.gguf');
+    writeFileSync(shard, 'fixture');
+    cfg.args.unshift('--native=' + shard, '--ple-gguf ./Swift shard.gguf');
+    writeFileSync(path, JSON.stringify(cfg));
+    const realExists = fs.existsSync;
+    let checks = 0, missing = false;
+    t.mock.method(fs, 'existsSync', file => {
+      if (file === shard) {
+        ++checks;
+        if (missing) return false;
+      }
+      return realExists(file);
+    });
+    syncBuiltinESMExports();
+    const load = () => finishJob(f.control, f.control.operation('load', { model: 'iq2_xs' }).id);
+    const ok = await load();
+    assert.equal(ok.state, 'done', ok.error);
+    assert.equal(checks, 1);
+    await f.control.unload(ok.result.instanceId);
+    missing = true;
+    const failed = await load();
+    assert.equal(failed.state, 'error');
+    assert.match(failed.error, /missing GGUF/);
+    assert.equal(checks, 2);
+    // Here the flag-like spelling is a literal filename, not a joined flag.
+    missing = false;
+    cfg.args = ['--native', '--native=Swift shard.gguf'];
+    writeFileSync(path, JSON.stringify(cfg));
+    const literal = await load();
+    assert.equal(literal.state, 'error');
+    assert.match(literal.error, /missing GGUF/);
+    assert.equal(checks, 2);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await f.cleanup();
+  }
+});

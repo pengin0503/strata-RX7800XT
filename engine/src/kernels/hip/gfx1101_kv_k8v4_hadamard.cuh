@@ -30,7 +30,7 @@ inline constexpr unsigned long long kWave32Mask = 0xffffffffull;
 #define STRATA_GFX11_DPP 0
 #endif
 
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "gfx1101_kv_k8v4_hadamard.cuh requires Wave32");
 #endif
 

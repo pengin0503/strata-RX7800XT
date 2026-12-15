@@ -14,6 +14,7 @@
 #pragma once
 
 #include "q4_draft.hpp"
+#include "q4_sampling.hpp"
 #include "q4_engine.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
@@ -98,18 +99,6 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
 // Speculative SAMPLING (also greedy with penalties): the same cycle with the greedy drafts as point-mass proposals and the acceptance decided on the host from the window logits:
 // draft d of row j is kept with probability p_j(d), p_j = the filtered / penalised distribution of the serve's sampler; a rejection draws from p_j without d, a fully accepted window
 // draws a bonus token from the last row.  The output distribution equals plain sampling from p (lossless); temperature <= 0 and no penalties gives the greedy ids.
-struct SpecSampling {
-    float temperature = 0.0f, top_p = 1.0f, min_p = 0.0f;
-    int top_k = 64;
-    uint64_t seed = 0;
-    float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
-    int pen_last_n = 64, pen_from = -1;
-    float think_temp = -1.0f, answer_temp = -1.0f;
-    int think_start_id = 248068, think_end_id = 248069;
-    constexpr bool has_penalty() const noexcept { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
-    constexpr bool phase_enabled() const noexcept { return think_temp >= 0.0f || answer_temp >= 0.0f; }
-    constexpr bool needs_host_sampling() const noexcept { return temperature > 0.0f || think_temp > 0.0f || answer_temp > 0.0f || has_penalty(); }
-};
 bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err);
 
 

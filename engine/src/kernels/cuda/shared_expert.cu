@@ -46,7 +46,7 @@ constexpr int kScalarGateThreads = 256;
 constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
 static_assert((kScalarGateThreads / 32u) * sizeof(double) <= kGfx1101MaxLdsBytes,
               "scalar_gate_kernel LDS exceeds gfx1101 65536 B/CU budget");
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "shared_expert.cu gfx1101 path requires Wave32");
 #endif
 

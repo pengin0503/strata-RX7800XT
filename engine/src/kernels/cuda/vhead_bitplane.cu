@@ -23,7 +23,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#if defined(__AMDGCN_WAVEFRONT_SIZE)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "vhead_bitplane requires Wave32 on RX 7800 XT (gfx1101)");
 #endif
 
@@ -678,7 +678,7 @@ __global__ void STRATA_VHEAD_STAGE1_LB vhead_stage1_wave32_kernel(
     const int tile = (int) blockIdx.x * WARPS + warp;
     const bool tile_valid = tile < n_tiles;
 
-    __shared__ alignas(16) int8_t s_xq[MAX_T * 256];
+    __shared__ __align__(16) int8_t s_xq[MAX_T * 256];
     __shared__ __align__(16) float s_dx[MAX_T * 8];
     __shared__ __align__(16) float s_xsum[MAX_T * (IS_Q6K ? 16 : 8)];
     __shared__ __align__(16) float s_xnorm[MAX_T];
@@ -932,7 +932,7 @@ int current_cc() {
     int cached = hip_w32_cache[dev].load(std::memory_order_relaxed);
     if (cached == 0) {
         int ws = 0;
-        if (cudaDeviceGetAttribute(&ws, cudaDevAttrWarpSize, dev) != cudaSuccess) {
+        if (cudaDeviceGetAttribute(&ws, hipDeviceAttributeWarpSize, dev) != cudaSuccess) {
             (void) cudaGetLastError();
             return 0;
         }

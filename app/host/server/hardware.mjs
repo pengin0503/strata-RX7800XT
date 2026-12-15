@@ -12,7 +12,8 @@ import { CONTEXT_TOKENS, VARIANTS, footprint } from './catalog.mjs';
 import { MODELS_DIR, diskFreeGb, diskTotalGb } from './store.mjs';
 import { probe, round } from './util.mjs';
 import { utf8Script } from './powershell-utf8.mjs';
-import { DX_ADAPTERS_SCRIPT, RX_7800_XT_SAFE_HIP_CAP_GB, RX_7800_XT_SAFE_HIP_CAP_MIB, isRx7800Xt, parseDxAdapters, windowsOtherGpus } from './windows-gpu.mjs';
+import { reportingOsRuntimeProfile } from './rx7800xt/os-runtime-profile.mjs';
+import { DX_ADAPTERS_SCRIPT, isRx7800Xt, parseDxAdapters, windowsOtherGpus } from './windows-gpu.mjs';
 
 const GIB = 1024 ** 3;
 const KIB_PER_GIB = 1024 ** 2;
@@ -355,6 +356,7 @@ function pickAccelerator(gpus, cpu, totalGb) {
     if (!best || finiteVram(g) > finiteVram(best)) best = g;
   }
   if (best) {
+    const profile = isRx7800Xt(best) ? reportingOsRuntimeProfile() : null;
     const secondary = discreteGpus.filter((g) => g !== best);
     const multiGpu = secondary.length > 0;
     const multiGpuMeta = multiGpu
@@ -380,7 +382,7 @@ function pickAccelerator(gpus, cpu, totalGb) {
       label: best.name,
       usableVramGb: finiteVram(best),
       unified: Boolean(best.unified),
-      ...(isRx7800Xt(best) ? { safeHipCapMib: RX_7800_XT_SAFE_HIP_CAP_MIB, safeHipCapGb: RX_7800_XT_SAFE_HIP_CAP_GB } : {}),
+      ...(profile ? { safeHipCapMib: profile.vramCapMiB, safeHipCapGb: profile.vramCapGiB } : {}),
       ...(isRtx3060(best) ? { safeCudaCapMib: RTX_3060_SAFE_CUDA_CAP_MIB, safeCudaCapGb: RTX_3060_SAFE_CUDA_CAP_GB } : {}),
       ...multiGpuMeta,
     };

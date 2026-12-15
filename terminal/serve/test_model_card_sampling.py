@@ -68,6 +68,15 @@ class ModelCardSampling(unittest.TestCase):
         urllib.request.urlopen(req, timeout=10).read()
         return StrataEngine.sampling_keys(self.engine.sampling)
 
+    def test_json_number_too_large_for_sampling_is_a_client_error(self):
+        import urllib.error
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self.keys(temperature=10**400)
+        with error.exception as response:
+            self.assertEqual(response.code, 400)
+            self.assertIn("temperature", response.read().decode())
+        self.assertFalse(self.engine.sampling)
+
     def test_tables(self):
         self.assertEqual(model_card_sampling("qwen4exp", True), {"temperature": 1.0, "top_p": 0.95, "top_k": 20})
         self.assertEqual(model_card_sampling("qwen4exp", False),
@@ -196,6 +205,44 @@ class ModelCardSampling(unittest.TestCase):
         self.assertTrue(request_asks_sampling({"temperature": 0.7}))
         self.assertTrue(request_asks_sampling({"presence_penalty": 1.5}))
         self.assertTrue(request_asks_sampling({}, {"top_k": 20}))
+
+
+class StartupSampling(unittest.TestCase):
+    def test_bad_objects_fail_cleanly_before_engine_launch(self):
+        import os
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "settings.json"
+            for file, text in (("vocab.json", '{"a": 0, "b": 1, "ab": 2}'), ("merges.txt", "a b"), ("token_type.json", "[1,1,1]")):
+                (Path(folder) / file).write_text(text, encoding="utf-8")
+            for config, message in [([], "JSON object"),
+                                    ({"sampling": "temperature"}, "config sampling"),
+                                    ({"sampling": {"temperature": 10**400}}, "config sampling.temperature")]:
+                with self.subTest(message=message):
+                    path.write_text(json.dumps(config), encoding="utf-8")
+                    result = subprocess.run([sys.executable, "-m", "serve.server", "--engine", "strata",
+                                             "--config", str(path), "--tokenizer", folder, "--port", "0"],
+                                            cwd=ROOT, text=True, capture_output=True,
+                                            env={**os.environ, "STRATA_NO_PRESET": "1"},
+                                            timeout=15)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertIn(message, result.stderr)
+
+    def test_aliases_and_names_are_identical_for_both_import_paths(self):
+        from serve import server
+        from serve.server_parts import http_sampling
+        for module in (server, http_sampling):
+            self.assertEqual(module.model_card_sampling("qwen4exp_mix1", True),
+                             {"temperature": 1.0, "top_p": 0.95, "top_k": 20})
+            self.assertNotIn("presence_penalty", module.model_card_sampling("Qwen4-Exp", False, greedy=True))
+            self.assertEqual(module.default_model_name({"mix_model": "/models/local.mix"}), "local")
+            with self.assertRaisesRegex(ValueError, "reasoning_effort"):
+                module.clean_shared_defaults({"reasoning_effort": []})
+            req = {"seed": "9007199254740993"}
+            module.check_request_sampling(req)
+            self.assertEqual(req["seed"], 9007199254740993)
 
 
 if __name__ == "__main__":

@@ -32,7 +32,9 @@ jobs:
           python3 -m unittest discover -s tests -p 'test_rocm_timeline_summary.py' -v
           python3 -m unittest discover -s tests -p 'test_rocm_measured_roofline.py' -v
       - name: Swift A/B runner integration tests
-        run: python3 tools/test_bench_swift_q4lite.py
+        run: |
+          python3 -m unittest -v tools.test_bench_swift_q4lite tools.test_capture_swift_profile \
+            tools.test_swift_compute_profile tools.test_swift_vram_profile tools.test_verify_kld_gate
 
   hardware-free-tests:
     name: Shell, Python, C++ ASan/UBSan & Schema Checks
@@ -61,7 +63,7 @@ jobs:
           cmake -S engine -B "$RUNNER_TEMP/strata-swift-host" -DSTRATA_CHECKS_ONLY=HOST \
             -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_KV_FP8=OFF -DCMAKE_BUILD_TYPE=Release
           cmake --build "$RUNNER_TEMP/strata-swift-host" --parallel 2
-          ctest --test-dir "$RUNNER_TEMP/strata-swift-host" --output-on-failure
+          ctest --test-dir "$RUNNER_TEMP/strata-swift-host" --no-tests=error --output-on-failure
 
       - name: Compile and run C++ unit tests (ASan + UBSan)
         run: |

@@ -36,7 +36,7 @@ import struct
 import sys
 import tempfile
 import time
-from typing import Any, BinaryIO, Dict, List, Optional, Sequence, Tuple
+from typing import Any, BinaryIO, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 try:
     import numpy as np  # type: ignore[import-not-found]
@@ -2101,16 +2101,22 @@ def _atomic_replace(src, dst, *, patience: float = 5.0) -> None:
             step = min(step * 1.5, 0.25)
 
 
+class _TensorStream(NamedTuple):
+    nbytes: int
+    chunks: Iterator[bytes]
+
+
 def write_gguf_v3(
     output_path: str,
     kv_entries: Sequence[Tuple[str, int, Any]],
-    tensors: Sequence[Tuple[str, Sequence[int], int, bytes]],
+    tensors: Sequence[Tuple[str, Sequence[int], int, Union[bytes, _TensorStream]]],
     *,
     alignment: int = GGUF_DEFAULT_ALIGNMENT,
 ) -> int:
     """Write a GGUF v3 file with 32-byte aligned tensor payloads.
 
-    Each item in ``tensors`` is ``(name, dims, ggml_type, raw_bytes)``.
+    Each item in ``tensors`` is ``(name, dims, ggml_type, payload)``.
+    A payload is bytes or a sized, single-use stream of encoded chunks.
     Returns total bytes written.
     """
     if alignment <= 0 or alignment > _MAX_GGUF_ALIGNMENT or (alignment & (alignment - 1)) != 0:
@@ -2124,15 +2130,16 @@ def write_gguf_v3(
         header += _pack_gguf_kv(key, vtype, val)
 
     rel_offset = 0
-    tensor_offsets: List[int] = []
-    for name, dims, ttype, raw_bytes in tensors:
-        tensor_offsets.append(rel_offset)
+    tensor_ranges: List[Tuple[int, int]] = []
+    for name, dims, ttype, payload in tensors:
+        size = payload.nbytes if isinstance(payload, _TensorStream) else len(payload)
+        tensor_ranges.append((rel_offset, size))
         header += _pack_gguf_str(name)
         header += struct.pack("<I", len(dims))
         for d in dims:
             header += struct.pack("<Q", int(d))
         header += struct.pack("<IQ", int(ttype), rel_offset)
-        rel_offset = _align_up(rel_offset + len(raw_bytes), alignment)
+        rel_offset = _align_up(rel_offset + size, alignment)
 
     data_base = _align_up(len(header), alignment)
     pad_header = data_base - len(header)
@@ -2152,14 +2159,18 @@ def write_gguf_v3(
             fd_owned = False
             fp.write(header)
             total_written += len(header)
-            for idx, (_name, _dims, _ttype, raw_bytes) in enumerate(tensors):
-                expected_pos = data_base + tensor_offsets[idx]
+            for (offset, size), (name, _, _, payload) in zip(tensor_ranges, tensors):
+                expected_pos = data_base + offset
                 if total_written < expected_pos:
                     pad = b"\x00" * (expected_pos - total_written)
                     fp.write(pad)
                     total_written += len(pad)
-                fp.write(raw_bytes)
-                total_written += len(raw_bytes)
+                chunks = payload.chunks if isinstance(payload, _TensorStream) else (payload,)
+                for chunk in chunks:
+                    total_written += fp.write(chunk)
+                    del chunk  # release before requesting the next encoded block
+                if total_written != expected_pos + size:
+                    raise ValueError(f"Encoded byte count mismatch for tensor {name!r}")
             fp.flush()
             os.fsync(fp.fileno())
         _atomic_replace(tmp_path, out_path)
@@ -3303,6 +3314,32 @@ def _safetensors_raw_to_f16_bytes(raw: bytes, dtype: str, n_elems: int) -> bytes
     raise ValueError(f"Unsupported safetensors dtype {dtype!r} (expected F16, BF16, or F32)")
 
 
+# At most 1 MiB of source data per read; never split a Q8_0 block.
+_CONVERT_CHUNK_ELEMS = 8192 * Q8_0_BLOCK_ELEMS
+_SAFETENSOR_WIDTH = {"F16": 2, "BF16": 2, "F32": 4}
+
+
+def _safetensors_chunks(
+    fp: BinaryIO, offset: int, dtype: str, n_elems: int, out_ttype: int, *,
+    explicit_f16: bool, force_pure_python: bool,
+) -> Iterator[bytes]:
+    fp.seek(offset)
+    # Q8 fallback keeps the old float32 round-trip (including NaN/inf
+    # clamping), unlike explicit f16 output which preserves raw F16 bits.
+    for start in range(0, n_elems, _CONVERT_CHUNK_ELEMS):
+        count = min(n_elems - start, _CONVERT_CHUNK_ELEMS)
+        raw = _read_exact(fp, count * _SAFETENSOR_WIDTH[dtype])
+        if explicit_f16:
+            yield _safetensors_raw_to_f16_bytes(raw, dtype, count)
+        elif out_ttype == GGML_TYPE_Q8_0:
+            yield f32_to_q8_0_bytes(
+                _safetensors_raw_to_f32_array(raw, dtype, count), force_pure_python=force_pure_python
+            )
+        else:
+            yield f32_to_f16_bytes(_safetensors_raw_to_f32_array(raw, dtype, count))
+        del raw
+
+
 def convert_safetensors_to_gguf(
     *,
     output_path: str,
@@ -3371,8 +3408,10 @@ def convert_safetensors_to_gguf(
     source_dtypes: Dict[str, int] = {}
     f16_fallback_tensors: List[str] = []
 
-    st_file_size = os.path.getsize(safetensors_path)
+    # Validate metadata first. Emit directly into the writer's atomic
+    # staging file from this same input descriptor, in GGUF output order.
     with open(safetensors_path, "rb") as fp:
+        st_file_size = os.fstat(fp.fileno()).st_size
         data_base, header = read_safetensors_header(fp)
         for key in sorted(header.keys()):
             if key == "__metadata__":
@@ -3391,32 +3430,38 @@ def convert_safetensors_to_gguf(
             dtype = str(meta["dtype"]).upper()
             raw_shape = meta.get("shape")
             raw_offsets = meta.get("data_offsets")
-            if not isinstance(raw_shape, list) or not isinstance(raw_offsets, list) or len(raw_offsets) != 2:
+            if (not isinstance(raw_shape, list) or not isinstance(raw_offsets, list)
+                    or len(raw_offsets) != 2 or any(type(d) is not int for d in raw_shape)
+                    or any(type(d) is not int for d in raw_offsets)):
                 raise ValueError(f"Malformed safetensors shape/data_offsets for {key!r}")
-            shape = [int(d) for d in raw_shape]
-            start, end = int(raw_offsets[0]), int(raw_offsets[1])
+            shape = raw_shape
+            start, end = raw_offsets
             if start < 0 or end < start or data_base + end > st_file_size:
                 raise ValueError(
                     f"Invalid safetensors data_offsets [{start}, {end}) for {key!r} (file size {st_file_size})"
                 )
             if len(shape) not in (2, 3) or any(d <= 0 for d in shape):
                 raise ValueError(f"Unsupported or non-positive tensor shape {shape} for {key!r}")
-            n_elems = 1
-            for d in shape:
-                n_elems *= d
+            if dtype not in _SAFETENSOR_WIDTH:
+                raise ValueError(f"Unsupported safetensors dtype {dtype!r} for {key!r}")
+            n_elems = math.prod(shape)
+            if end - start != n_elems * _SAFETENSOR_WIDTH[dtype]:
+                raise ValueError(f"Safetensors {dtype} byte length mismatch for {key!r}")
 
-            fp.seek(data_base + start)
-            raw = _read_exact(fp, end - start)
-            if out_dtype == "f16":
-                out_ttype = GGML_TYPE_F16
-                out_bytes = _safetensors_raw_to_f16_bytes(raw, dtype, n_elems)
-            else:
-                vals_f32 = _safetensors_raw_to_f32_array(raw, dtype, n_elems)
-                out_ttype, out_bytes, fb = _encode_output_tensor(
-                    vals_f32, out_dtype, force_pure_python=force_pure_python
-                )
-                if fb:
+            # Q8 eligibility belongs to the entire tensor, not to each slice.
+            out_ttype = GGML_TYPE_F16
+            if out_dtype == "q8_0":
+                if n_elems % Q8_0_BLOCK_ELEMS == 0:
+                    out_ttype = GGML_TYPE_Q8_0
+                else:
                     f16_fallback_tensors.append(gguf_name)
+            payload = _TensorStream(
+                ggml_tensor_byte_size(out_ttype, n_elems),
+                _safetensors_chunks(
+                    fp, data_base + start, dtype, n_elems, out_ttype,
+                    explicit_f16=out_dtype == "f16", force_pure_python=force_pure_python,
+                ),
+            )
             source_dtypes[dtype] = source_dtypes.get(dtype, 0) + 1
 
             # PyTorch row-major [rank, in_dim] -> GGUF dims [in_dim, rank]
@@ -3425,50 +3470,53 @@ def convert_safetensors_to_gguf(
             gguf_dims = list(reversed(shape))
 
             slot = mapped_pairs.setdefault(base, {"a": None, "b": None})
-            slot["a" if role == "lora_a" else "b"] = (gguf_name, gguf_dims, out_ttype, out_bytes)
+            side = "a" if role == "lora_a" else "b"
+            if slot[side] is not None:
+                raise ValueError(f"Multiple PEFT keys map to {gguf_name!r}")
+            slot[side] = (gguf_name, gguf_dims, out_ttype, payload)
 
-    if not mapped_pairs:
-        raise ValueError(f"No supported Qwen3.5/Qwen4 LoRA tensors found in {safetensors_path!r}")
+        if not mapped_pairs:
+            raise ValueError(f"No supported Qwen3.5/Qwen4 LoRA tensors found in {safetensors_path!r}")
 
-    output_tensors: List[Tuple[str, List[int], int, bytes]] = []
-    ranks_seen: set[int] = set()
-    for base in sorted(mapped_pairs.keys()):
-        slot = mapped_pairs[base]
-        if slot["a"] is None or slot["b"] is None:
-            raise ValueError(
-                f"Incomplete LoRA pair for {base!r} (missing {'lora_a' if slot['a'] is None else 'lora_b'})"
-            )
-        name_a, dims_a, ttype_a, bytes_a = slot["a"]
-        name_b, dims_b, ttype_b, bytes_b = slot["b"]
-        if len(dims_a) != len(dims_b):
-            raise ValueError(f"Dimension count mismatch for {base!r}: A dims={dims_a}, B dims={dims_b}")
-        if dims_a[1] != dims_b[0] or dims_a[1] <= 0:
-            raise ValueError(f"Rank mismatch for {base!r}: A dims={dims_a}, B dims={dims_b}")
-        if len(dims_a) == 3 and (dims_a[2] != dims_b[2] or dims_a[2] <= 0):
-            raise ValueError(f"3D expert count mismatch for {base!r}: A dims={dims_a}, B dims={dims_b}")
-        ranks_seen.add(dims_a[1])
-        output_tensors.append((name_a, dims_a, ttype_a, bytes_a))
-        output_tensors.append((name_b, dims_b, ttype_b, bytes_b))
+        output_tensors: List[Tuple[str, List[int], int, _TensorStream]] = []
+        ranks_seen: set[int] = set()
+        for base in sorted(mapped_pairs.keys()):
+            slot = mapped_pairs[base]
+            if slot["a"] is None or slot["b"] is None:
+                raise ValueError(
+                    f"Incomplete LoRA pair for {base!r} (missing {'lora_a' if slot['a'] is None else 'lora_b'})"
+                )
+            name_a, dims_a, ttype_a, stream_a = slot["a"]
+            name_b, dims_b, ttype_b, stream_b = slot["b"]
+            if len(dims_a) != len(dims_b):
+                raise ValueError(f"Dimension count mismatch for {base!r}: A dims={dims_a}, B dims={dims_b}")
+            if dims_a[1] != dims_b[0] or dims_a[1] <= 0:
+                raise ValueError(f"Rank mismatch for {base!r}: A dims={dims_a}, B dims={dims_b}")
+            if len(dims_a) == 3 and (dims_a[2] != dims_b[2] or dims_a[2] <= 0):
+                raise ValueError(f"3D expert count mismatch for {base!r}: A dims={dims_a}, B dims={dims_b}")
+            ranks_seen.add(dims_a[1])
+            output_tensors.append((name_a, dims_a, ttype_a, stream_a))
+            output_tensors.append((name_b, dims_b, ttype_b, stream_b))
 
-    kv_entries: List[Tuple[str, int, Any]] = [
-        ("general.type", GGUF_TYPE_STRING, "adapter"),
-        ("general.architecture", GGUF_TYPE_STRING, architecture),
-        ("general.alignment", GGUF_TYPE_UINT32, GGUF_DEFAULT_ALIGNMENT),
-        ("adapter.type", GGUF_TYPE_STRING, "lora"),
-        ("adapter.lora.alpha", GGUF_TYPE_FLOAT32, lora_alpha),
-    ]
+        kv_entries: List[Tuple[str, int, Any]] = [
+            ("general.type", GGUF_TYPE_STRING, "adapter"),
+            ("general.architecture", GGUF_TYPE_STRING, architecture),
+            ("general.alignment", GGUF_TYPE_UINT32, GGUF_DEFAULT_ALIGNMENT),
+            ("adapter.type", GGUF_TYPE_STRING, "lora"),
+            ("adapter.lora.alpha", GGUF_TYPE_FLOAT32, lora_alpha),
+        ]
 
-    # Optional per-module alpha_pattern from PEFT adapter_config.json
-    alpha_pattern = config.get("alpha_pattern")
-    if isinstance(alpha_pattern, dict):
-        for pat_key, pat_val in sorted(alpha_pattern.items()):
-            if not isinstance(pat_val, (int, float)) or isinstance(pat_val, bool) or not math.isfinite(float(pat_val)):
-                continue
-            for base in sorted(mapped_pairs.keys()):
-                if pat_key in base:
-                    kv_entries.append((f"{base}.alpha", GGUF_TYPE_FLOAT32, float(pat_val)))
+        # Optional per-module alpha_pattern from PEFT adapter_config.json
+        alpha_pattern = config.get("alpha_pattern")
+        if isinstance(alpha_pattern, dict):
+            for pat_key, pat_val in sorted(alpha_pattern.items()):
+                if not isinstance(pat_val, (int, float)) or isinstance(pat_val, bool) or not math.isfinite(float(pat_val)):
+                    continue
+                for base in sorted(mapped_pairs.keys()):
+                    if pat_key in base:
+                        kv_entries.append((f"{base}.alpha", GGUF_TYPE_FLOAT32, float(pat_val)))
 
-    bytes_written = write_gguf_v3(output_path, kv_entries, output_tensors, alignment=GGUF_DEFAULT_ALIGNMENT)
+        bytes_written = write_gguf_v3(output_path, kv_entries, output_tensors, alignment=GGUF_DEFAULT_ALIGNMENT)
 
     return {
         "command": "from-safetensors",

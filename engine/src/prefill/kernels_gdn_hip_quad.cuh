@@ -3,7 +3,7 @@
 #pragma once
 
 #if defined(__HIPCC__)
-#if defined(__AMDGCN_WAVEFRONT_SIZE)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "kernels_gdn_hip_quad.cuh requires Wave32 (gfx1101)");
 #endif
 

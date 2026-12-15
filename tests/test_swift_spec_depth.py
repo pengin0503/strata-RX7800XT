@@ -29,4 +29,18 @@ class SpecDepthTest(unittest.TestCase):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 read_speculation(text, 3)
 
+    def test_first_window_and_emission_accounting(self):
+        # Dispatch text can be internally consistent yet impossible: the first
+        # verification window is a single TTFT row, with no drafts.
+        bad = 'speculation 2 rounds of 3, drafts accepted 2 of 3 (0.667), 2.00 tokens per round'
+        with self.assertRaises(ValueError):
+            read_speculation(bad, 3)
+        line = 'speculation 2 rounds of 3, drafts accepted 2 of 2 (1.000), 2.00 tokens per round'
+        self.assertEqual(read_speculation(line, 3, count=2)['accepted'], 2)  # accepted tail cropped
+        for count in (1, 5, 256):
+            with self.subTest(count=count), self.assertRaises(ValueError):
+                read_speculation(line, 3, count=count)
+        with self.assertRaises(ValueError):
+            read_speculation(line + '\nspeculation  malformed', 3)
+
 if __name__ == '__main__': unittest.main()

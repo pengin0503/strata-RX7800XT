@@ -58,7 +58,8 @@ public:
     /// `table_offset` is the byte offset of row 0 in the file and `n_rows` the row count; both come from a
     /// validated GGUF parse (PleTable::open checks the table exactly fills the file from there).
     /// `io_thread` (default): a worker thread submits and reaps reads, so `issue` costs the caller no ReadFile
-    /// calls. false: the caller's thread does it (A/B arm).
+    /// calls. True also permits concurrent issue/collect/snapshot, including RAM loads that need
+    /// no worker. False is caller-thread only. Open/close require quiescent clients in either case.
     /// `row_bytes`: one row's size in the file (136 Swift Q8_0), at most one page.
     /// Standalone CP2 retains FP32 output. Only PleTable passes a nonzero packed_cp2_dim,
     /// requesting verified raw CP2 rows for decoding directly into its final FP32 output.

@@ -6,7 +6,7 @@
 // 1. native_gr_post_multi against n native_gr_post calls (the hyper-connection write before the PLE block).
 // 2. native_ple_postops_batch_snap (STRATA_DF_PLE) against the per-token loop of the verify window: per token
 //    native_ple_postops, ple_history_advance and a copy of the history (the commit's snapshot); the results, the final
-//    history and every snapshot, for windows of 2..8 tokens.
+//    history and every snapshot, including windows on both sides of the nine-token history.
 //    Skipped where the engine switches the batched PLE post-ops off itself (an engine built with CUDA 12.8 on a compute
 //    capability 12.0 card: sm120_series.hpp ple_batch_resolve, the rule the prompt path uses; STRATA_PLE_BATCH=1 runs it anyway).
 // GPU, synthetic, no model.
@@ -61,6 +61,11 @@ std::vector<T> read(const T* d, size_t n) {
     return h;
 }
 
+bool equal_bits(const float* a, const float* b, size_t n) {
+    const auto left = read(a, n), right = read(b, n);
+    return std::memcmp(left.data(), right.data(), n * sizeof(float)) == 0;
+}
+
 template <typename T>
 T* upload(const std::vector<T>& h) {
     T* d = dalloc<T>(h.size());
@@ -95,7 +100,7 @@ void gr_post(cudaStream_t s) {
         ck(cudaStreamSynchronize(s), "gr post");
         char what[128];
         std::snprintf(what, sizeof what, "native_gr_post_multi, %d tokens (in place)", n);
-        report(what, read(r0, r.size()) == read(r1, r.size()));
+        report(what, equal_bits(r0, r1, r.size()));
         cudaFree(r0); cudaFree(r1); cudaFree(d_bo); cudaFree(d_inj);
     }
 }
@@ -117,7 +122,9 @@ void ple(cudaStream_t s) {
     w.conv1d_f16 = upload(conv);
     std::vector<float> hist0((size_t) HS);
     for (auto& x : hist0) x = nd(rng);
-    for (int n : {2, 3, 4, 8}) {
+    // The history is copied, not recomputed: a signed zero must survive.
+    hist0[1] = -0.0f;
+    for (int n : {1, 2, 3, 4, 8, 9, 10, 16}) {
         std::vector<float> key((size_t) n * D), hid((size_t) n * D), val((size_t) n * N);
         for (auto& x : key) x = 4.f * nd(rng);
         for (auto& x : hid) x = nd(rng);
@@ -148,11 +155,11 @@ void ple(cudaStream_t s) {
         ck(cudaStreamSynchronize(s), "ple");
         char what[128];
         std::snprintf(what, sizeof what, "native_ple_postops_batch_snap, %d tokens: results", n);
-        report(what, read(hid0, hid.size()) == read(hid1, hid.size()));
+        report(what, equal_bits(hid0, hid1, hid.size()));
         std::snprintf(what, sizeof what, "native_ple_postops_batch_snap, %d tokens: history", n);
-        report(what, read(hist_a, (size_t) HS) == read(hist_b, (size_t) HS));
+        report(what, equal_bits(hist_a, hist_b, (size_t) HS));
         std::snprintf(what, sizeof what, "native_ple_postops_batch_snap, %d tokens: snapshots", n);
-        report(what, read(snap_a, (size_t) n * HS) == read(snap_b, (size_t) n * HS));
+        report(what, equal_bits(snap_a, snap_b, (size_t) n * HS));
         for (float* p : {key0, hid0, val0, hist_a, snap_a, q, nrm, g, gd, cv, key1, hid1, val1, hist_b, snap_b, qn, gated,
                          gate})
             cudaFree(p);

@@ -8,10 +8,19 @@
 #pragma once
 
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <algorithm>
 
 namespace strata::spec {
+
+/// Rows whose KV cells exist, including the pending input. Some fused
+/// drafters issue more rows after a full accept, before the host can stop
+/// them. Subtract those first, without adding to a near-limit position.
+inline constexpr int verify_room(int cap, int64_t pos, int64_t cells, int followup = 0) noexcept {
+    if (cap <= 0 || pos < 0 || pos >= cells || followup < 0 || cells - pos <= followup) return 0;
+    return static_cast<int>(std::min<int64_t>(cap, cells - pos - followup));
+}
 
 struct WindowRuleIn {
     bool use_mtp = false;        ///< the MTP layer is loaded (a fallback beside DFlash2 counts)

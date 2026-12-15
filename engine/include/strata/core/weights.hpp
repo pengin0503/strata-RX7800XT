@@ -149,6 +149,8 @@ public:
                                 std::string& err);
 
     /// Load every tensor in `<pack_dir>/index.txt` into `arena_base`.
+    /// A new attempt invalidates old references. On failure, lookups and
+    /// report() are empty; caller-owned arena bytes may have been written.
     ///
     /// `arena_bytes` MUST be at least `pool_bytes`; the loader checks rather than trusting the caller,
     /// because the failure mode otherwise is a device write past the end of the arena.

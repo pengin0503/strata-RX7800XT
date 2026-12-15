@@ -437,6 +437,12 @@ private:
             MetaType t = (MetaType)c.read<uint32_t>();
             h.meta.emplace(std::move(key), read_value(c, t));
         }
+        // Even an empty-name, one-dimensional record needs a name length,
+        // rank, extent, type and offset. Reject impossible counts before
+        // reserving a tensor vector and hash table from a truncated header.
+        constexpr uint64_t min_entry = 3 * sizeof(uint64_t) + 2 * sizeof(uint32_t);
+        if (n_tensors > (size_ - c.pos()) / min_entry)
+            throw std::runtime_error("GGUF: unexpected end of file in header");
         h.tensors.reserve((size_t)n_tensors);
         h.tensor_index.reserve((size_t)n_tensors);
         // GGUF has no index to arbitrate between two tensors of one name: find() is first-match, so a

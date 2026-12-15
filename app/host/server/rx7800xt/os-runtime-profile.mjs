@@ -205,6 +205,17 @@ export function detectOsRuntimeProfile(options = {}) {
     : OS_RUNTIME_PROFILES.linux_rocm_headless;
 }
 
+/** For advisory displays only: never substitute another OS's limits when
+ * the profile cannot be resolved. Runtime selection itself stays strict. */
+export function reportingOsRuntimeProfile(options) {
+  try {
+    return detectOsRuntimeProfile(options);
+  } catch (error) {
+    if (error instanceof RangeError) return null;
+    throw error;
+  }
+}
+
 /**
  * Validate runtime environment variables against global and OS-specific forbidden flags.
  *

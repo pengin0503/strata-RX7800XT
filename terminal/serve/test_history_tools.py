@@ -40,6 +40,29 @@ class HistoryTools(unittest.TestCase):
         self.assertEqual(server.with_history_tools([], history("Bash")), [])
         self.assertIsNone(server.with_history_tools(None, history("Bash")))
 
+    def test_long_history_dedup_does_not_rescan_prior_names(self):
+        class Name(str):
+            comparisons = 0
+            __hash__ = str.__hash__
+
+            def __eq__(self, other):
+                Name.comparisons += 1
+                return super().__eq__(other)
+
+        names = [Name(f"t{i}") for i in range(512)]
+        result = server.with_history_tools([TODO], history(*names, *reversed(names)))
+        self.assertLess(Name.comparisons, 10 * len(names))
+        self.assertEqual([str(t["name"]) for t in result], ["TodoWrite", *map(str, names)])
+
+    def test_mixed_history_keeps_first_order_and_filters_refusals(self):
+        req = history("First", "Refused", "First")
+        req["messages"][1]["content"] = [{"type": "tool_use", "id": "b", "name": "Block"}]
+        req["messages"].extend([{"role": "tool", "tool_call_id": c, "content": "Unknown tool"}
+                                for c in ("c0", "c1")])
+        req["input"] = [{"type": "custom_tool_call", "call_id": "r", "name": "fn", "namespace": "ns"}]
+        result = server.with_history_tools([TODO], req)
+        self.assertEqual([t["name"] for t in result], ["TodoWrite", "First", "Block", "ns.fn"])
+
     def test_anthropic_tool_use_blocks_count(self):
         req = {"messages": [{"role": "user", "content": "go"},
                             {"role": "assistant", "content": [{"type": "text", "text": "ok"},

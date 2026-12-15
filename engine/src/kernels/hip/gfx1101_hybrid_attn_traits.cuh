@@ -134,7 +134,7 @@ inline constexpr int         kLdsPadHalfs    = 8;       // 16 B padding avoids L
 
 #if defined(__HIPCC__) && defined(__HIP_PLATFORM_AMD__)
 
-#if defined(__AMDGCN_WAVEFRONT_SIZE)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32,
               "gfx1101_hybrid_attn_traits.cuh requires Wave32 compilation");
 #endif

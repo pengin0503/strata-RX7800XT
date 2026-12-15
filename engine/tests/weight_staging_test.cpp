@@ -95,6 +95,7 @@ int main() {
     fail_record = true;
     CHECK(!load(mixed, src, expected.size()) && copies == 1 && queue.empty());
     fail_record = false;
+    CHECK(table.all().empty() && !table.report().tensors);
     const std::set<std::string> skip{"bf", "fp", "wide"};
     CHECK(load(mixed, src, 256, &skip));
     CHECK(copies == 1 && arena[0] == 1 && arena[1] == 2 && !table.find("wide")->resident);
@@ -109,5 +110,27 @@ int main() {
     CHECK(!load("first 0 0 0 4 0 4 1 1 0 0 0 0 0 0 0 0 0 0\n"
                 "second 1 0 0 4 4 4 1 1 0 0 0 0 0 0 0 0 0 0\n", src, 8));
     CHECK(copies == 1 && queue.empty() && err.find("cannot open") != std::string::npos);
+    CHECK(table.all().empty() && table.report().tensors == 0 && !table.find("first"));
+    // The arena is large enough for these reads, but a Copy segment is
+    // not a conversion: the recorded row span must equal the source span.
+    for (const auto* bad : {
+             "over 0 0 0 4 0 2 1 1 0 0 0 0 0 0 0 0 0 0\n",
+             "under 0 4 0 2 0 4 2 1 0 0 0 0 0 0 0 0 0 0\n",
+             "scale 0 0 0 3 0 4 1 1 0 0 0 0 0 2 2 0 1 0\n",
+             "overflow 0 0 18446744073709551614 4 0 4 1 1 0 0 0 0 0 0 0 0 0 0\n",
+             "both 0 0 0 4 0 4 1 1 0 0 0 0 0 0 0 0 0 0\n"
+             "both 0 0 4 4 4 4 1 1 0 0 0 0 0 0 0 0 0 0\n",
+             "x 0 0 0 4 2 4 1 1 0 0 0 0 0 0 0 0 0 0\n"
+             "y 0 0 4 4 0 4 1 1 0 0 0 0 0 0 0 0 0 0\n"}) {
+        CHECK(load(mixed, src, expected.size()));
+        err.clear();
+        CHECK(!load(bad, src, 8) && !err.empty());
+        CHECK(!copies && !pinned && arena == Bytes(8, 0xcd));
+        CHECK(table.all().empty() && !table.report().arena_bytes && !table.report().tensors);
+    }
+    // Nonmonotonic destination offsets are legal if the spans do not overlap.
+    CHECK(load("x 0 0 0 4 4 4 1 1 0 0 0 0 0 0 0 0 0 0\n"
+               "y 0 0 4 4 0 4 1 1 0 0 0 0 0 0 0 0 0 0\n", src, 8));
+    CHECK(arena == Bytes({0,0,0,64, 0,0,128,63}));
     std::puts("weight_staging_test: PASS");
 }

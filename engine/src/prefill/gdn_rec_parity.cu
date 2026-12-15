@@ -43,7 +43,7 @@ namespace {
 
 #include "gdn_rec_parity_kernels.cuh"
 
-#if defined(__AMDGCN_WAVEFRONT_SIZE)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "gdn_rec_parity requires Wave32 (gfx1101)");
 #endif
 

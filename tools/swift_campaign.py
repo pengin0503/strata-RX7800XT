@@ -9,6 +9,12 @@ import math
 import statistics
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+
+if __package__:
+    from . import bench_swift_q4lite as bench
+else:
+    import bench_swift_q4lite as bench
 
 CASES = ('ja', 'code', 'needle')
 METRICS = ('prefill_ms', 'decode_ms', 'ttft_ms')
@@ -37,61 +43,126 @@ def digest_ok(digest):
             all(c in '0123456789abcdef' for c in digest))
 
 
-def inspect(report, case, *, require_needle=True):
-    require(report['status'] == 'measured; not a promotion gate', 'incomplete report')
+FIELDS = ('arm', 'repeats', 'vram', 'profile', 'decode_bin_tokens', 'draft_tokens',
+          'prompt_tokens', 'prompt_ids_sha256', 'target_vocab', 'inputs', 'commands', 'env')
+
+
+def snapshot(report):
+    return {k: report[k] for k in FIELDS} | {'gpu_power_profile': report.get('gpu_power_profile')}
+
+
+def option(cmd, flag):
+    require(isinstance(cmd, list) and cmd.count(flag) == 1, f'missing or ambiguous {flag}')
+    return cmd[cmd.index(flag) + 1]
+
+
+def identity(report, case):
+    """One contract for plans and measurements, including the actual A/B contrast."""
+    normalized = snapshot(report)
     repeats = report['repeats']
     require(type(repeats) is int and repeats >= 3, 'need at least three pairs')
-    prompt = report['prompt_tokens']
+    prompt = normalized.pop('prompt_tokens')
     require(type(prompt) is int and (prompt >= NEEDLE_MIN_TOKENS if case == 'needle' else 1 < prompt <= SHORT_MAX_TOKENS),
             'wrong prompt length for case')
-    require(report['draft_tokens'] == DRAFT_VOCAB_TOKENS, 'wrong draft vocabulary')
+    require(type(report['draft_tokens']) is int and report['draft_tokens'] == DRAFT_VOCAB_TOKENS and type(report['target_vocab']) is int and
+            report['target_vocab'] >= DRAFT_VOCAB_TOKENS, 'wrong vocabulary')
     cap = report['vram']['cap_mib']
-    require(cap in VALID_VRAM_CAPS, 'invalid VRAM cap')
+    require(type(cap) is int and cap in VALID_VRAM_CAPS, 'invalid VRAM cap')
+    require(type(report['decode_bin_tokens']) is int and report['decode_bin_tokens'] == 0, 'campaign needs untraced measurements')
+    arm = report['arm']
+    require(arm in bench.ARMS, 'unknown campaign arm')
+    env = dict(zip('AB', bench.arm_env(arm, cap)))
+    if arm == 'lt-warm':
+        for side in 'AB':
+            env[side]['STRATA_HIPBLASLT_TUNING'] = report['env']['A']['STRATA_HIPBLASLT_TUNING']
+    if arm == 'nibble-layer':
+        layer = report['env']['B']['STRATA_HIP_NIBBLE_LAYER']
+        require(0 <= int(layer) < 40, 'invalid nibble layer')
+        env['B']['STRATA_HIP_NIBBLE_LAYER'] = layer
+    require(report['env'] == env, 'wrong treatment or environment')
+
+    # Reconstruct commands using the runner, rather than accepting a different
+    # B binary, prefill/context budget or spec/suffix width on every case.
+    a, b = (report['commands'][side] for side in 'AB')
+    require(all(isinstance(cmd, list) and all(isinstance(t, str) and t for t in cmd) for cmd in (a, b)),
+            'invalid command')
+    inputs = normalized['inputs'] = dict(report['inputs'])
+    args = SimpleNamespace(
+        arm=arm, binary=a[0], tokens=option(a, '--tokens-file'), max_new=OUTPUT_TOKENS,
+        max_context=int(option(a, '--max-context')), profile=option(a, '--expert-profile'),
+        candidate_profile=option(b, '--expert-profile') if arm == 'profile' else None,
+        compute_card=report['gpu_power_profile']['card'] if arm == 'compute-profile' else None,
+        lt_tuning=env['A'].get('STRATA_HIPBLASLT_TUNING'),
+        kv_resident=int(option(a, '--kv-resident')) if '--kv-resident' in a else 0,
+        pack=option(a, '--pack'), native=option(a, '--native'), ple=option(a, '--ple-gguf'),
+        mtp=option(a, '--mtp'), vocab=option(a, '--mtp-draft-vocab'))
+    require(prompt + OUTPUT_TOKENS <= args.max_context <= 1048576, 'insufficient context')
+    for path in bench.input_files(args, [args.tokens], args.candidate_profile):
+        entry = inputs[str(path)]
+        require(type(entry['bytes']) is int and entry['bytes'] > 0 and type(entry['mtime_ns']) is int,
+                'invalid input provenance')
+        if entry['bytes'] < 128 << 20 or str(path) in (
+                args.binary, args.native, str(Path(args.pack) / 'dense.bin'), str(Path(args.pack) / 'experts.bin')):
+            require(digest_ok(entry['sha256']), 'missing input digest')
+    require(report['commands'] == {s: bench.command(args, s) for s in 'AB'}, 'unexpected campaign commands')
+    require(a != b or env['A'] != env['B'], 'identical treatment')
+    raw = inputs.pop(args.tokens)['sha256']
+    ids = normalized.pop('prompt_ids_sha256')
+    require(digest_ok(raw) and digest_ok(ids), 'missing prompt digest')
+    args.tokens = '<prompt>'
+    normalized['commands'] = {s: bench.command(args, s) for s in 'AB'}
+    return normalized, (raw, ids)
+
+
+def validate_run(run, arm, prompt, count, label):
+    require(run['label'] == label, 'wrong sample label')
+    require(run['zero_ssd_pass'] is True and all(number(run[k]) == 0 for k in (
+        'swap_used_kib_before', 'swap_used_kib_after', 'expert_prefill_file_bytes',
+        'expert_file_reads', 'expert_decode_file_reads', 'expert_decode_file_mb')), 'run spill or swap')
+    before, after = run['swap_before'], run['swap_after']
+    require(len(before) == len(after) == 2 and before == after and
+            all(type(v) is int and v >= 0 for v in (*before, *after)), 'swap counters changed')
+    prefill, decode, ttft = (number(run[k]) for k in METRICS)
+    wall = number(run['process_seconds']) * 1000
+    require(0 < prefill <= ttft <= wall + 0.05 and 0 < decode and prefill + decode <= wall + 0.1,
+            'inconsistent run times')
+    bench.check_rate('prefill', prompt-1, prefill, number(run['prefill']))
+    bench.check_rate('decode', count, decode, number(run['decode']))
+    require('decode_bins' not in run, 'traced measurement')
+    spec = run['speculation']
+    rounds, width, accepted = spec['rounds'], spec['width'], spec['accepted']
+    native = arm in bench.SPEC_ARMS
+    offered = spec['offered' if native else 'drafts']
+    bench.validate_counts(rounds, width, accepted, offered, count)
+    require(width == (bench.spec_settings(arm, run['side'])[0] if native else 5), 'wrong dispatch width')
+    if native:
+        require(offered > 0 and number(spec['acceptance']) == accepted / offered and
+                number(spec['tokens_per_round']) == 1 + accepted / rounds, 'inconsistent dispatch ratios')
+
+
+def inspect(report, case, *, require_needle=True):
+    require(report['status'] == 'measured; not a promotion gate', 'incomplete report')
+    normalized, hashes = identity(report, case)
+    repeats = report['repeats']
     gates = report['gates']
     kld = gates['kld']
     values = report['quality_kl']
     require(kld['pass'] is True and len(values) == QUALITY_TOKENS and
             max(number(x) for x in values) == number(kld['max']) <=
             number(kld['limit']) <= KLD_LIMIT, 'KLD gate failed')
-    require(gates['zero_ssd']['pass'] is True and
+    require(gates['zero_ssd']['pass'] is True and gates['zero_ssd']['prefill_measured'] is True and
             number(gates['zero_ssd']['max_swap_used_kib']) == 0, 'swap gate failed')
     needle = gates['needle']
     require(not require_needle or case != 'needle' or (needle['pass'] is True and needle['passed'] == needle['total'] == 3),
             'independent needle 3/3 not supplied')
-    require(needle['pass'] is not False, 'needle failed')
+    require(needle['pass'] is None or needle['pass'] is True, 'needle failed')
     runs, quality = report['runs'], report['quality_runs']
     require(len(runs) == 2 * repeats and [r['side'] for r in quality] == ['A', 'B'],
             'incomplete runs')
-    for run in runs + quality:
-        require(run['zero_ssd_pass'] is True and number(run['swap_used_kib_before']) ==
-                number(run['swap_used_kib_after']) == 0, 'run swap gate failed')
-        for metric in METRICS:
-            require(number(run[metric]) > 0, 'nonpositive timing')
-    inputs = dict(report['inputs'])
-    require(digest_ok(inputs[report['commands']['A'][0]]['sha256']),
-            'missing binary digest')
-    normalized = {}
-    hashes = []
-    for side in 'AB':
-        cmd = list(report['commands'][side])
-        require(cmd.count('--tokens-file') == 1 and cmd.count('--max-new') == 1, 'ambiguous command')
-        i = cmd.index('--tokens-file') + 1
-        path = cmd[i]
-        digest = inputs[path]['sha256']
-        require(digest_ok(digest), 'missing prompt digest')
-        hashes.append((path, digest))
-        cmd[i] = '<prompt>'
-        require(cmd[cmd.index('--max-new') + 1] == str(OUTPUT_TOKENS), 'unexpected output token count')
-        normalized[side] = cmd
-        require(report['env'][side]['STRATA_HIP_SAFE_CAP_MIB'] == str(cap), 'cap/env mismatch')
-    require(hashes[0] == hashes[1], 'A/B prompt mismatch')
-    del inputs[hashes[0][0]]
-    # The existing runner hashes the binary and small files, but only records
-    # size/mtime for large weights. This is screening, not cryptographic provenance.
-    identity = {k: report[k] for k in ('arm', 'vram', 'profile', 'env', 'draft_tokens', 'target_vocab')}
-    identity.update(inputs=inputs, commands=normalized,
-                    gpu_power_profile=report.get('gpu_power_profile'),
-                    decode_bin_tokens=report.get('decode_bin_tokens'))
+    for run in quality:
+        validate_run(run, report['arm'], report['prompt_tokens'], QUALITY_TOKENS, 'quality-' + run['side'])
+    for i, run in enumerate(runs):
+        validate_run(run, report['arm'], report['prompt_tokens'], OUTPUT_TOKENS, f"{i // 2 + 1}-{run['side']}")
     ratios = {m: [] for m in (*METRICS, 'total_ms')}
     for i in range(0, len(runs), 2):
         pair_runs = runs[i:i+2]
@@ -104,7 +175,7 @@ def inspect(report, case, *, require_needle=True):
             number(pair['B']['prefill_ms'] + pair['B']['decode_ms']) /
             number(pair['A']['prefill_ms'] + pair['A']['decode_ms'])))
     stats = {m: {'median_ratio': statistics.median(v), 'worst_ratio': max(v)} for m, v in ratios.items()}
-    return identity, hashes[0][1], stats
+    return normalized, hashes, stats
 
 
 def evaluate(reports, min_gain=0.05, max_regression=0.03):
@@ -115,19 +186,19 @@ def evaluate(reports, min_gain=0.05, max_regression=0.03):
         stats, digests = {}, set()
         reference = None
         for case in CASES:
-            identity, digest, stats[case] = inspect(reports[case], case)
-            require(digest not in digests, 'duplicate prompt')
-            digests.add(digest)
+            normalized, hashes, stats[case] = inspect(reports[case], case)
+            require(digests.isdisjoint(hashes), 'duplicate prompt')
+            digests.update(hashes)
             if reference is None:
-                reference = identity
-            require(reference == identity, 'arm, assets or configuration changed across cases')
+                reference = normalized
+            require(reference == normalized, 'arm, assets or configuration changed across cases')
         gain = 1 - statistics.mean(s['total_ms']['median_ratio'] for s in stats.values())
         regression = any(m['median_ratio'] > 1 + max_regression for s in stats.values() for m in s.values())
         noisy = any(s['total_ms']['worst_ratio'] >= 1 for s in stats.values())
         verdict = 'reject' if regression else 'candidate' if gain >= min_gain and not noisy else 'hold'
         return dict(verdict=verdict, arm=reference['arm'], mean_latency_gain=gain,
                     cases=stats, min_gain=min_gain, max_regression=max_regression,
-                    note='Relative to this arm A only; not a default-promotion gate.')
+                    note='256-token screening only; not a long-generation result, significance test or default-promotion gate.')
     except (ValueError, KeyError, TypeError, IndexError, OverflowError, ZeroDivisionError) as exc:
         return dict(verdict='blocked', reason=str(exc))
 

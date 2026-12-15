@@ -9,7 +9,7 @@
 
 using cudaGraphExec_t = void*;
 using cudaStream_t = void*;
-enum cudaError_t { cudaSuccess, cudaErrorInvalidValue, cudaErrorLaunchFailure, cudaErrorNotReady };
+enum cudaError_t { cudaSuccess, cudaErrorInvalidValue, verify_mock_launch_failure, cudaErrorNotReady };
 inline std::atomic<unsigned> verify_mock_launch_threads{0};
 inline std::atomic<cudaGraphExec_t> verify_mock_blocked_exec{nullptr};
 inline std::atomic<bool> verify_mock_entered{false}, verify_mock_release{true};

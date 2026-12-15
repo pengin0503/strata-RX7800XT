@@ -19,7 +19,7 @@
 namespace strata::kernels {
 namespace {
 constexpr int N = strata::core::kCompiledGeometry.n_embd, H = strata::core::kCompiledGeometry.hc, D = N * H, HISTORY = 9;
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_ple_postops requires gfx1101 Wave32");
 #endif
 
@@ -367,22 +367,23 @@ __global__ void __launch_bounds__(256, 4) history_batch_kernel(float* __restrict
 __global__ void __launch_bounds__(256, 4) history_batch_snap_kernel(float* __restrict__ history, const float* __restrict__ normalized, int T, float* __restrict__ snap) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= D) return;
-    float h0[HISTORY];
+    // Each thread owns one channel. Shift in registers instead of
+    // dynamically indexing old history (9 KiB of LDS on gfx1101) and
+    // reloading previous normalized tokens for each subsequent snapshot.
+    float h[HISTORY]{};
+    float* channel = history + size_t(c) * HISTORY;
 #pragma unroll
-    for (int r = 0; r < HISTORY; ++r) h0[r] = history[size_t(c) * HISTORY + r];
+    for (int r = 1; r < HISTORY; ++r) h[r] = channel[r];
     for (int t = 0; t < T; ++t) {
-        float* out = snap + size_t(t) * HISTORY * D + size_t(c) * HISTORY;
 #pragma unroll
-        for (int r = 0; r < HISTORY; ++r) {
-            const int p = r + t + 1 - HISTORY;
-            out[r] = p >= 0 ? normalized[size_t(p) * D + c] : h0[r + t + 1];
-        }
+        for (int r = 0; r + 1 < HISTORY; ++r) h[r] = h[r + 1];
+        h[HISTORY - 1] = normalized[size_t(t) * D + c];
+        float* out = snap + (size_t(t) * D + c) * HISTORY;
+#pragma unroll
+        for (int r = 0; r < HISTORY; ++r) out[r] = h[r];
     }
 #pragma unroll
-    for (int r = 0; r < HISTORY; ++r) {
-        const int p = r + T - HISTORY;
-        history[size_t(c) * HISTORY + r] = p >= 0 ? normalized[size_t(p) * D + c] : h0[r + T];
-    }
+    for (int r = 0; r < HISTORY; ++r) channel[r] = h[r];
 }
 
 struct Span { const void* p; size_t bytes; size_t alignment; };

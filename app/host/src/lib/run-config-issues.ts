@@ -17,6 +17,10 @@ export function issueText(issue: RunConfigIssue): string {
       case 'args-managed': return tr('Strata manages the network address, port and API key itself, so --host, --port and --api-key in "args" are not honoured.');
       case 'env-type': return tr('"env" must be an object of STRATA_ names with quoted text values.');
       case 'env-value': return tr('"env" entry {0} must be quoted text, for example "1".', [p.name]);
+      case 'sampling-alias': return tr('"{0}" and "{1}" are the same setting. Keep only one.', [p.alias, p.canonical]);
+      case 'object': return tr('"{0}" must be an object.', [p.key]);
+      case 'positive-range': return tr('"{0}" must be greater than 0 and at most {1}, not {2}.', [p.key, p.max, p.value]);
+      case 'requires': return tr('"{0}" requires "{1}".', [p.key, p.needs]);
       case 'sampling-type': return tr('"sampling" must be an object such as { "temperature": 0.7 }.');
       case 'bool': return tr('"{0}" must be true or false, not {1}.', [p.key, p.value ?? '']);
       case 'number-range': return tr('"{0}" must be a number from {1} to {2}, not {3}.', [p.key, p.min, p.max, p.value]);

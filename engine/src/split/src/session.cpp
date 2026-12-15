@@ -149,8 +149,8 @@ const char* finish_name(Finish f) {
 Session::Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn, std::shared_ptr<ConvCache> cache, int lane)
     : e_(e), K_(K), LK_(lookup_k), eos_(std::move(eos)), turn_(turn), lane_(lane), cache_(std::move(cache)) {
     speculate = env_int("FNX_SPECULATE", 1) != 0;   // 0: one row a window, no drafts (the reference a speculative run must equal; tests)
-    if (K_ < 1 || K_ + 1 > MAXT) throw std::runtime_error("session: K must be 1.." + std::to_string(MAXT - 1));
-    if (LK_ < 0 || LK_ + 1 > MAXT) throw std::runtime_error("session: lookup drafts must be 0.." + std::to_string(MAXT - 1));
+    if (K_ < 1 || K_ >= MAXT) throw std::runtime_error("session: K must be 1.." + std::to_string(MAXT - 1));
+    if (LK_ < 0 || LK_ >= MAXT) throw std::runtime_error("session: lookup drafts must be 0.." + std::to_string(MAXT - 1));
     if (!cache_) throw std::runtime_error("session: no cache");
 }
 
@@ -164,7 +164,7 @@ bool Session::is_eos(int t) const { return std::find(eos_.begin(), eos_.end(), t
 void Session::read(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints) {
     if (prompt.empty()) throw std::runtime_error("session: an empty prompt");
     e_.use_lane(lane_);
-    if ((int) prompt.size() + 1 > e_.max_ctx()) throw Refused("session: the prompt does not fit the context");
+    if (prompt.size() >= (size_t) e_.max_ctx()) throw Refused("session: the prompt does not fit the context");
     const auto t0 = std::chrono::steady_clock::now();
     const int n = (int) prompt.size();
     const size_t body = (size_t) n - 1;   // the tokens the engine is to hold before generate()
@@ -204,16 +204,19 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
         if (caching) park_live_();
     };
     if (from_parked > from_live) {
+        const size_t parked_before = cache_->parked.size();
         park_live();
-        Conv c = std::move(cache_->parked[(size_t) best_parked]);
-        cache_->parked.erase(cache_->parked.begin() + best_parked);
         const auto t_load = std::chrono::steady_clock::now();
         try {
-            e_.load_state(*c.kv);
-        } catch (const Refused&) {   // no pages for it: the lane holds what it held, and the conversation stays parked
-            cache_->parked.push_back(std::move(c));
+            e_.load_state(*cache_->parked[(size_t) best_parked].kv);
+        } catch (const Refused&) {
+            // The old lane is still live. Undo only a snapshot just
+            // appended for it; leave the requested state parked for retry.
+            if (cache_->parked.size() > parked_before) cache_->parked.pop_back();
             throw;
         }
+        Conv c = std::move(cache_->parked[(size_t) best_parked]);
+        cache_->parked.erase(cache_->parked.begin() + best_parked);
         if (ck_parked >= 0) e_.load_state(*c.ckpts[(size_t) ck_parked]);
         c.kv.reset();
         live_ = std::move(c);
@@ -271,6 +274,9 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
                 e_.prefill(seg, prompt[end]);
             } catch (...) {
                 e_.on_prefill_chunk = nullptr;
+                // Earlier chunks may have parked a conversation or saved
+                // checkpoints. A cancelled read also owes the cache budget.
+                evict(0);
                 throw;
             }
             e_.on_prefill_chunk = nullptr;
@@ -439,11 +445,6 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     std::mt19937_64 rng(s.seed ? *s.seed : std::random_device{}());
     std::uniform_real_distribution<double> unif(0.0, 1.0);
     const auto t0 = std::chrono::steady_clock::now();
-    struct TimingGuard {
-        Stats*& slot;
-        ~TimingGuard() { slot = nullptr; }
-    } timing_guard{timing_};
-    timing_ = &st;
     std::vector<int> ctx(prompt_);   // every token so far, the next window's first row last
     int x = prompt_.back();
     std::vector<int> drafts;
@@ -628,7 +629,11 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         // the MTP chain: each draft from the draft layer's own row for the one before
         // every 4th chain one draft longer, so the position past the chosen length stays measured (the full K every 4th
         // chain cost prose ~0.9 ms a round)
-        const int k = !adapt ? K_ : std::min(K_, chain_len(DRAFT_CALL_MS) + (++mtp_chains % 4 ? 0 : 1));   // every 16th: code stuck at ~3
+        const int plan = !adapt ? K_ : std::min(K_, chain_len(DRAFT_CALL_MS) + (++mtp_chains % 4 ? 0 : 1));   // every 16th: code stuck at ~3
+        // d1 used the last committed cell. Each later draft writes one
+        // more cell now, before the next verify truncates the offer. Keep
+        // all in-bounds calls (also preserves sampled RNG progression).
+        const int k = std::min(plan, e_.max_ctx() - e_.pos() + 1);
         mtp_round = true;
         drafts = {d1}, qs = {std::move(q1)};
         for (int j = 1; j < k; ++j) {
@@ -640,7 +645,6 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         }
     }
     prompt_.clear();
-    timing_ = nullptr;
     st.decode_ms = ms_since(t0);
     return fin;
 }

@@ -91,22 +91,19 @@ public:
         }
         if (threaded) {
             pending_.store(true, std::memory_order_release);
-            try {
-                if (reuse && reuse->submit(graph, stream_, device, pending_, error_)) {
-                    reused_ = reuse;
-                    return;
-                }
-                worker_ = std::thread([this, graph, device] {
-                    auto error = cudaSetDevice(device);
-                    if (error == cudaSuccess) error = cudaGraphLaunch(graph, stream_);
-                    error_ = error;
-                    pending_.store(false, std::memory_order_release);
-                });
-            } catch (...) {
-                error_ = cudaErrorLaunchFailure;
-                pending_.store(false, std::memory_order_release);
-                throw;
+            // Nothing points at this launch until submission succeeds.
+            // Thread creation failure propagates to the caller; there is
+            // no constructed object on which to publish a launch status.
+            if (reuse && reuse->submit(graph, stream_, device, pending_, error_)) {
+                reused_ = reuse;
+                return;
             }
+            worker_ = std::thread([this, graph, device] {
+                auto error = cudaSetDevice(device);
+                if (error == cudaSuccess) error = cudaGraphLaunch(graph, stream_);
+                error_ = error;
+                pending_.store(false, std::memory_order_release);
+            });
         } else {
             error_ = cudaGraphLaunch(graph, stream_);
         }

@@ -41,6 +41,7 @@
 #include <cstring>
 #include <deque>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -210,32 +211,18 @@ public:
     }
 };
 
-struct GenReq {
+struct GenReq : SpecSampling {
     int max_new = 0;
-    float temperature = 0.0f, top_p = 1.0f, min_p = 0.0f;
-    int top_k = 64;
-    uint64_t seed = 0;
-    float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
-    int pen_last_n = 64, pen_from = -1;
     bool has_image = false;
     std::vector<std::string> images;   // image=<path> keys (percent-decoded), in prompt order
     int loop_passes = 0;       // GEN loop_passes=N (0: not given)
-    float think_temp = -1.0f, answer_temp = -1.0f;
-    int think_start_id = 248068, think_end_id = 248069;
     std::vector<int> ids;
-    bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
     void reset() {
+        static_cast<SpecSampling&>(*this) = SpecSampling{};
         max_new = 0;
-        temperature = 0.0f; top_p = 1.0f; min_p = 0.0f;
-        top_k = 64;
-        seed = 0;
-        pen_repeat = 1.0f; pen_freq = 0.0f; pen_present = 0.0f;
-        pen_last_n = 64; pen_from = -1;
         has_image = false;
         images.clear();
         loop_passes = 0;
-        think_temp = -1.0f; answer_temp = -1.0f;
-        think_start_id = 248068; think_end_id = 248069;
         ids.clear();
     }
 };
@@ -346,7 +333,7 @@ inline bool parse_gen_sv(std::string_view sv, bool expect_gen, bool has_max_new,
             char* fe = nullptr;
             errno = 0;
             const double d = std::strtod(buf, &fe);
-            if (errno == ERANGE || fe == buf || *fe != '\0' || !std::isfinite(d)) {
+            if (errno == ERANGE || fe == buf || *fe != '\0' || !std::isfinite(d) || std::abs(d) > std::numeric_limits<float>::max()) {
                 err = "invalid or non-finite value for " + std::string(key);
                 return false;
             }
@@ -444,14 +431,6 @@ inline int prefix_match_len(const std::vector<int>& resident, const std::vector<
     return common;
 }
 
-inline SpecSampling make_spec_sampling(const GenReq& q) noexcept {
-    SpecSampling sp;
-    sp.temperature = q.temperature; sp.top_p = q.top_p; sp.min_p = q.min_p; sp.top_k = q.top_k; sp.seed = q.seed;
-    sp.pen_repeat = q.pen_repeat; sp.pen_freq = q.pen_freq; sp.pen_present = q.pen_present; sp.pen_last_n = q.pen_last_n; sp.pen_from = q.pen_from;
-    sp.think_temp = q.think_temp; sp.answer_temp = q.answer_temp; sp.think_start_id = q.think_start_id; sp.think_end_id = q.think_end_id;
-    return sp;
-}
-
 // Full-vocab NaN/Inf guard: bitmask exponent check (0x7F800000) catches every NaN and +/-Inf without stride blind spots.
 inline bool finite_row(const float* lg, int V) {
     if (!lg || V <= 0) return false;
@@ -477,25 +456,6 @@ inline bool finite_row(const float* lg, int V) {
         bad |= static_cast<uint32_t>((u & kExpMask) == kExpMask);
     }
     return bad == 0;
-}
-
-// llama-style penalties over the window of the sequence so far (repeat: divide a positive / multiply a negative logit; then minus freq * count and minus present once)
-inline void apply_penalties(float* lg, int V, const GenReq& q, const std::vector<int>& seq, std::vector<int>& cnt_scratch) {
-    if (!lg || V <= 0 || !q.has_penalty() || q.pen_last_n == 0) return;
-    const int n = static_cast<int>(seq.size());
-    int lo = q.pen_last_n < 0 ? 0 : std::max(0, n - q.pen_last_n);
-    if (q.pen_from >= 0) lo = std::max(lo, std::min(q.pen_from, n));
-    cnt_scratch.clear();
-    for (int i = lo; i < n; ++i) if (seq[i] >= 0 && seq[i] < V) cnt_scratch.push_back(seq[i]);
-    std::sort(cnt_scratch.begin(), cnt_scratch.end());
-    for (size_t a = 0; a < cnt_scratch.size();) {
-        size_t b = a;
-        while (b < cnt_scratch.size() && cnt_scratch[b] == cnt_scratch[a]) ++b;
-        float& x = lg[cnt_scratch[a]];
-        if (q.pen_repeat > 0.0f && q.pen_repeat != 1.0f) x = x > 0 ? x / q.pen_repeat : x * q.pen_repeat;
-        x -= q.pen_freq * static_cast<float>(b - a) + q.pen_present;
-        a = b;
-    }
 }
 
 // greedy: the first index of the maximum.  Sampling: the top-k (<= 64, sorted by logit, ties by index), softmax(/T), the min_p and top-p cuts (the token that crosses is kept), renormalise, draw.
@@ -750,10 +710,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         long spec_offered = 0, spec_accepted = 0;
         SpecStats sstats;   // this request's rounds: DONE reports offered / accepted drafts, SPEC the window statistics
         bool have_stats = false;
-        strata::core::PhaseSamplingState phase = (q.think_temp >= 0.0f || q.answer_temp >= 0.0f)
-            ? strata::core::PhaseSamplingState::from_params(q.think_temp, q.answer_temp, q.temperature, q.think_start_id, q.think_end_id)
-            : serve_env_phase;
-        if (phase.enabled) phase.init_from_prompt(tok);
+        auto phase = q.phase_for(tok, serve_env_phase);
         const bool dev_greedy = serve_dev_argmax &&
                                 !q.has_penalty() && !phase.may_sample_stochastic(q.temperature);
         int dev_next = -1;
@@ -779,12 +736,13 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             if (made >= limit) break;
             if (spec && !mm_req && made == 1) {
                 // speculative rounds for the rest of the request (the first token above came from the prefill logits through the normal sampler)
-                const SpecSampling sp = make_spec_sampling(q);
                 SpecDecoder::DecodeEnd end = SpecDecoder::DecodeEnd::Done;
                 have_stats = true;
                 if (!spec->start(q.ids.data() + last_off, last_n, last_off, next, err) ||
-                    !spec->decode(tok, made, limit, sp, rng,
+                    !spec->decode(tok, made, limit, q, rng,
                                   [&](int t) {
+                                      // NeedPlain resumes this sampler after accepted drafts.
+                                      phase.observe_token(t);
                                       proto_tok(t, /*flush=*/false);
                                       if (is_eos(t)) { finish = "stop"; return false; }
                                       // PR #8500: a STOP ends the request after this window so kept tokens already in engine state are sent and the next request reuses the KV prefix
@@ -808,6 +766,8 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 fed = E.pos();
                 continue;
             }
+            // A failed/invalid device argmax must not reuse prefill logits.
+            if (dev_greedy) lg.clear();
             int nxt_am = -1;
             if (!E.forward(&next, 1, 1, dev_greedy ? nullptr : &lg, err, dev_greedy ? &nxt_am : nullptr)) {
                 proto("ERR forward: %s", err.c_str());

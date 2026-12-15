@@ -483,8 +483,62 @@ struct PageIndex {
     }
     void reset(size_t estimate) {
         size_t n = 128;
-        while (n / 2 < estimate) n *= 2;  // estimate <= 4096
+        // Never speculate on a huge, possibly hot ticket. A second cold chunk
+        // can start with the previous table instead of rehashing from 4K.
+        estimate = std::min(estimate, std::max<size_t>(4096, slots.size() / 2));
+        while (n / 2 < estimate) n *= 2;
         slots.assign(n, EMPTY);
+    }
+    // After deduplication the hash table is dead and already has room
+    // for two index arrays. Stable byte passes on one representative row
+    // per distinct starting page give the exact 64-bit page order (positive
+    // row stride). Permute jobs once after ordering, not per pass.
+    void order(std::vector<Job>& jobs, bool indexed) {
+        const size_t n = jobs.size();
+        const auto less = [](const Job& a, const Job& b) { return a.offset < b.offset; };
+        if (!indexed || n <= 4096 || slots.size() / 2 < n) {
+            std::sort(jobs.begin(), jobs.end(), less);
+            return;
+        }
+        if (std::is_sorted(jobs.begin(), jobs.end(), less)) return;
+        uint32_t* source = slots.data();
+        uint32_t* target = source + n;
+        uint32_t counts[4][256]{};
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t row = jobs[i].inline_use.row;
+            source[i] = static_cast<uint32_t>(i);
+            for (unsigned pass = 0; pass < 4; ++pass) ++counts[pass][(row >> (8 * pass)) & 255u];
+        }
+        for (unsigned pass = 0; pass < 4; ++pass) {
+            auto* count = counts[pass];
+            uint32_t next = 0;
+            for (unsigned b = 0; b < 256; ++b) {
+                const uint32_t size = count[b];
+                count[b] = next;
+                next += size;
+            }
+            for (size_t i = 0; i < n; ++i) {
+                const uint32_t index = source[i];
+                const uint32_t row = jobs[index].inline_use.row;
+                target[count[(row >> (8 * pass)) & 255u]++] = index;
+            }
+            std::swap(source, target);
+        }
+        // source[dst] = original index. Close one cycle at a time, marking
+        // each completed destination as a fixed point in the same buffer.
+        for (size_t at = 0; at < n; ++at) {
+            if (source[at] == at) continue;
+            Job first = std::move(jobs[at]);
+            size_t dst = at;
+            while (source[dst] != at) {
+                const size_t src = source[dst];
+                jobs[dst] = std::move(jobs[src]);
+                source[dst] = static_cast<uint32_t>(dst);
+                dst = src;
+            }
+            jobs[dst] = std::move(first);
+            source[dst] = static_cast<uint32_t>(dst);
+        }
     }
     // Returns jobs.size() when the caller must append the new job.
     size_t index(uint64_t page, const std::vector<Job>& jobs) {
@@ -565,6 +619,7 @@ struct PleReader::Impl {
 
     unsigned submit_batch_limit = 32; // direct I/O, fixed at open; 128 is opt-in on Linux
     bool pair_pages = false;  // direct reads only; existing slab already holds two pages per slot
+    bool shared = false;    // protect tickets and counters even if a RAM table needs no I/O thread
     bool threaded = false;
     bool stop = false;
     bool worker_waiting_io = false;
@@ -860,6 +915,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     impl_->table_offset = table_offset;
     impl_->n_rows = n_rows;
     impl_->max_inflight = max_inflight;
+    impl_->shared = io_thread;
     if (impl_->tickets.capacity() < 64) impl_->tickets.reserve(64);
     if (impl_->queue.capacity() < 64) impl_->queue.reserve(64);
     impl_->queue_head = 0;
@@ -1215,6 +1271,7 @@ void PleReader::close() {
     m.inflight.clear();
     m.free_slots.clear();
     m.cache.clear();
+    m.shared = false;
     m.threaded = false;
     m.stop = false;
     m.worker_waiting_io = false;
@@ -1237,7 +1294,7 @@ uint32_t PleReader::row_bytes() const { return impl_->row_bytes; }
 PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw) {
     Impl& m = *impl_;
     std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
-    if (m.threaded) lk.lock();
+    if (m.shared) lk.lock();
     const uint32_t id = m.next_ticket++;
     if (m.next_ticket == 0) m.next_ticket = 1;
     const double now = now_us();
@@ -1267,6 +1324,10 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         const uint32_t rb = m.row_bytes;
         const uint32_t cp2_rb = m.cp2_row_bytes;
         const uint32_t cp2_dim = m.cp2_dim;
+        // Only immutable rows and the caller's private output below; publish
+        // the statistics under the same lock as the ticket (as for raw RAM).
+        const bool was_locked = lk.owns_lock();
+        if (was_locked) lk.unlock();
         constexpr size_t kCp2AheadL1 = 8u;
         constexpr size_t kCp2AheadL2 = 16u;
         const size_t pre = std::min(n, kCp2AheadL1);
@@ -1292,6 +1353,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
                 ++hits;
             }
         }
+        if (was_locked) lk.lock();
         m.stats.requests += static_cast<uint64_t>(n);
         m.stats.cache_hits += hits;
         return Ticket{id};
@@ -1416,8 +1478,13 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         }
     } else {
         auto& by_page = m.scratch_by_page;                // aligned offset -> index in `jobs`
+        // Reuse a drained queue's larger allocation on the next prompt.
+        // In-flight reads already own their Jobs. Keep a live queue or a
+        // paired transform separate until the new plan is complete.
         auto& jobs = m.scratch_jobs;
         jobs.clear();
+        const bool empty_queue = m.queue.empty() && !m.pair_pages;
+        if (empty_queue && jobs.capacity() < m.queue.capacity()) jobs.swap(m.queue);
         const uint32_t rb = m.row_bytes;
         for (size_t i = 0; i < n; ++i) {
             uint8_t* dst = out_raw + i * rb;
@@ -1443,7 +1510,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
                 // A warm prefill may need no I/O at all. Only build/clear
                 // the page index on the first miss, sizing for rows left.
                 const size_t est = std::min<size_t>(n - i, 4096u);
-                by_page.reset(est);
+                by_page.reset(n - i);
                 if (jobs.capacity() < est) jobs.reserve(est);
             }
             const size_t index = by_page.index(first, jobs);
@@ -1462,7 +1529,13 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             jobs.push_back(std::move(j));
         }
         // Sorted by offset: prefill chunks then read the SSD in near-sequential order.
-        emit_sorted_ple_jobs(jobs, m.scratch_order, m.indexed_job_order, queue_page);
+        if (empty_queue && (!m.indexed_job_order || jobs.size() > 4096)) {
+            by_page.order(jobs, m.indexed_job_order);
+            n_jobs = static_cast<uint32_t>(jobs.size());
+            m.queue.swap(jobs);  // transfer all uses in O(1), without a second full-size buffer
+        } else {
+            emit_sorted_ple_jobs(jobs, m.scratch_order, m.indexed_job_order, queue_page);
+        }
     }
     m.tickets.back().pending = n_jobs;
     const bool has_jobs = n_jobs > 0;
@@ -1486,7 +1559,7 @@ bool PleReader::collect(Ticket t, std::string& err) {
     Impl& m = *impl_;
     const double start = now_us();
     std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
-    if (m.threaded) lk.lock();
+    if (m.shared) lk.lock();
     TicketSlot* ts = m.find_ticket(t.id);
     if (ts == nullptr) { err = "PleReader: unknown ticket"; return false; }
     if (m.threaded) {
@@ -1533,13 +1606,13 @@ const ReaderStats& PleReader::stats() const { return impl_->stats; }
 ReaderStats PleReader::snapshot() const {
     Impl& m = *impl_;
     std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
-    if (m.threaded) lk.lock();
+    if (m.shared) lk.lock();
     return m.stats;
 }
 void PleReader::reset_stats() {
     Impl& m = *impl_;
     std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
-    if (m.threaded) lk.lock();                     // the worker may be counting a keep-alive read
+    if (m.shared) lk.lock();                     // the worker may be counting a keep-alive read
     ReaderStats cleared;
     cleared.read_us.swap(m.stats.read_us);
     cleared.read_us.clear();   // keep bounded ring storage across requests
@@ -1550,7 +1623,7 @@ uint64_t PleReader::cache_capacity() const { return impl_->cache.sets * WAYS; }
 uint64_t PleReader::cache_size() const {
     Impl& m = *impl_;
     std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
-    if (m.threaded) lk.lock();   // insert() updates used in the completion worker
+    if (m.shared) lk.lock();   // insert() updates used in the completion worker
     return m.cache.used;
 }
 

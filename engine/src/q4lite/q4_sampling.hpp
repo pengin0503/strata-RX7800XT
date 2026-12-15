@@ -1,0 +1,75 @@
+#pragma once
+// Device-independent Q4 request sampling, shared by GEN, batch slots and MTP.
+#include "strata/core/phase_sampling.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <vector>
+
+namespace strata::q4lite {
+
+struct SpecSampling {
+    float temperature = 0.0f, top_p = 1.0f, min_p = 0.0f;
+    int top_k = 64;
+    uint64_t seed = 0;
+    float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
+    int pen_last_n = 64, pen_from = -1;
+    float think_temp = -1.0f, answer_temp = -1.0f;
+    int think_start_id = core::kQwen4ThinkStartId, think_end_id = core::kQwen4ThinkEndId;
+    constexpr bool has_penalty() const noexcept { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
+    constexpr bool phase_enabled() const noexcept { return think_temp >= 0.0f || answer_temp >= 0.0f; }
+    constexpr bool needs_host_sampling() const noexcept { return temperature > 0.0f || think_temp > 0.0f || answer_temp > 0.0f || has_penalty(); }
+
+    // Initialize each request from its entire prompt (including any reused
+    // prefix). An explicit temperature wins over env; custom boundary IDs
+    // also apply when the temperatures themselves come from the env.
+    core::PhaseSamplingState phase_for(const std::vector<int>& ids, core::PhaseSamplingState defaults) const noexcept {
+        auto phase = phase_enabled()
+            ? core::PhaseSamplingState::from_params(think_temp, answer_temp, temperature, think_start_id, think_end_id)
+            : defaults;
+        phase.think_start_id = think_start_id;
+        phase.think_end_id = think_end_id;
+        if (phase.enabled) phase.init_from_prompt(ids);
+        return phase;
+    }
+
+    // A batched step emits one token per slot. Re-evaluate after each
+    // emission, not just at admission or for the batch as a whole.
+    bool needs_row_logits(const core::PhaseSamplingState& phase) const noexcept {
+        return phase.effective_temp(temperature) > 0.0f || has_penalty();
+    }
+};
+
+// The speculative suffix belongs to this row's history for penalties but
+// must not enter the caller's committed sequence before verification.
+inline void apply_pen_window(float* lg, int V, const SpecSampling& q, const int* seq_data, int seq_n, const int* extra_data, int extra_n, std::vector<int>& scratch) {
+    if (!lg || V <= 0 || q.pen_last_n == 0 || !q.has_penalty()) return;
+    const int total_n = seq_n + extra_n;
+    int lo = q.pen_last_n < 0 ? 0 : std::max(0, total_n - q.pen_last_n);
+    if (q.pen_from >= 0) lo = std::max(lo, std::min(q.pen_from, total_n));
+    scratch.clear();
+    for (int i = lo; i < seq_n; ++i) {
+        const int tok = seq_data[i];
+        if (tok >= 0 && tok < V) scratch.push_back(tok);
+    }
+    const int extra_lo = std::max(lo, seq_n) - seq_n;
+    for (int i = extra_lo; i < extra_n; ++i) {
+        const int tok = extra_data[i];
+        if (tok >= 0 && tok < V) scratch.push_back(tok);
+    }
+    std::sort(scratch.begin(), scratch.end());
+    for (size_t a = 0; a < scratch.size();) {
+        size_t b = a;
+        while (b < scratch.size() && scratch[b] == scratch[a]) ++b;
+        float& x = lg[scratch[a]];
+        if (q.pen_repeat != 1.0f) x = x > 0 ? x / q.pen_repeat : x * q.pen_repeat;
+        x -= q.pen_freq * static_cast<float>(b - a) + q.pen_present;
+        a = b;
+    }
+}
+
+inline void apply_penalties(float* lg, int V, const SpecSampling& q, const std::vector<int>& seq, std::vector<int>& scratch) {
+    apply_pen_window(lg, V, q, seq.data(), static_cast<int>(seq.size()), nullptr, 0, scratch);
+}
+
+}  // namespace strata::q4lite

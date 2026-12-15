@@ -76,7 +76,7 @@ namespace {
 #include "moe_fused_iq_cuda_ws.cuh"
 
 #if defined(__HIPCC__)
-#if defined(__AMDGCN_WAVEFRONT_SIZE)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "moe_fused_iq requires Wave32 (gfx1101)");
 #endif
 // ---- Aurora (S23): the native packs' fused experts on gfx11 (RDNA3 / RDNA3.5) matrix cores, v_wmma_i32_16x16x16_iu8

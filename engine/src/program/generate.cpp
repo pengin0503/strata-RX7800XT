@@ -4507,6 +4507,13 @@ int main(int argc, char** argv) {
     // (--lookup-max-t: a prompt-lookup window may be longer, up to kVerifyLongT; the MTP drafts stay at mtp_max_t)
     const int spec_cap = o.lookup_max_t > 0 && o.suffix_draft > 0 ? (int) strata::kernels::kVerifyLongT
                                                                   : (int) strata::kernels::kVerifyNarrowT;
+    // Widening the verifier for lookup does not widen the MTP graphs,
+    // their probability storage, or the layer-split handoff buffers.
+    if (o.spec < 0 || std::min(o.mtp_max_t, o.spec) > strata::kernels::kVerifyNarrowT) {
+        std::fprintf(stderr, "strata generate: invalid draft width: --spec must be nonnegative, MTP windows hold at most %d rows (use --lookup-max-t for wider lookups)\n",
+                     strata::kernels::kVerifyNarrowT);
+        return 1;
+    }
     if (o.spec > spec_cap) {
         std::fprintf(stderr, "strata generate: --spec %d: a speculative window holds 2..%d tokens\n", o.spec, spec_cap);
         return 1;
@@ -22312,6 +22319,10 @@ int main(int argc, char** argv) {
 #endif
             if (df2_trace != nullptr) std::fprintf(df2_trace, "# request prompt %lld df2 %d spec %d\n", (long long) n, req_df2 ? 1 : 0, S_mtp);
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
+                // Admission leaves eight spare cells, not necessarily the
+                // full 12/16 of a wide lookup. Limit the proposal, learning
+                // padding and chains before selecting/capturing a graph.
+                const int look_room = strata::spec::verify_room(S_look, p, o.max_context);
                 int T = 1;
                 policy.set_context(p);
                 const bool merged = first_window && merge_T > 0;   // the prompt's last tokens and the first token
@@ -22323,7 +22334,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
                 if (df2_deferred) {   // the draft skipped for a long lookup match: the lookup if the policy takes it, else the draft now (same taps and rows)
                     df2_deferred = false;
-                    const int kd = sfx.propose(S_look - 1, sbuf.data());
+                    const int kd = sfx.propose(look_room - 1, sbuf.data());
                     const int md = sfx.last_match();
                     const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
                     if (kd > 0 && pk.lookup) {
@@ -22364,7 +22375,7 @@ int main(int argc, char** argv) {
                     // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
                     // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
                     if (o.suffix_draft > 0 && !first_window) {
-                        const int k = sfx.propose(S_look - 1, sbuf.data());
+                        const int k = sfx.propose(look_room - 1, sbuf.data());
                         sfx_match = sfx.last_match();
                         if (df2_trace != nullptr) {
                             tr_k = std::min(k, 16);
@@ -22378,7 +22389,7 @@ int main(int argc, char** argv) {
                             // a learning stretch may run a longer window than the proposal to time that size: the extra rows repeat the proposal's last
                             // token, which the verifier rejects (a deterministic proposal only: a probabilistic window keeps its own draws)
                             const strata::spec::DraftPolicy::Pick pk = probabilistic
-                                ? source_policy.choose(S_mtp, k, sfx_match) : policy.choose(T, k, sfx_match, dc_learning ? S_look - 1 : 0);
+                                ? source_policy.choose(S_mtp, k, sfx_match) : policy.choose(T, k, sfx_match, dc_learning ? look_room - 1 : 0);
                             if (pk.lookup && !trace_nopick && pk.t - 1 <= (int) sbuf.size()) {
                                 T = pk.t; from_sfx = true;
                                 if (pk.pad > 0) {
@@ -22394,7 +22405,7 @@ int main(int argc, char** argv) {
                         } else if (k == 0 && dc_learning && draft_on && !probabilistic && !trace_nopick) {
                             // no proposal at all: a learning stretch may still time a lookup-type window size (every row after the first is filler,
                             // the MTP's own first guess repeated; the verifier rejects them), so that sizes only lookups reach get measured
-                            const int s = policy.explore_lookup(std::min<int>(S_look, (int) sbuf.size() + 1));
+                            const int s = policy.explore_lookup(std::min<int>(look_room, (int) sbuf.size() + 1));
                             if (s > 0) {
                                 T = s; from_sfx = true; sfx_pad = s - 1; sfx_match = 0;
                                 for (int i = 0; i < s - 1; ++i) sbuf[(size_t) i] = drafts[0];
@@ -22408,7 +22419,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (dfr_lookup) {   // the lookup window chosen before the draft (the draft was skipped)
-                    sfx.propose(S_look - 1, sbuf.data());
+                    sfx.propose(look_room - 1, sbuf.data());
                     T = dfr_T; from_sfx = true; sfx_match = dfr_match;
                     if (o.lookup_max_t > 0) {
                         const int t = graph_fits(T);
@@ -22420,11 +22431,11 @@ int main(int argc, char** argv) {
                 if (df2_trace != nullptr) std::copy(drafts.begin(), drafts.begin() + (std::ptrdiff_t) std::min<size_t>(drafts.size(), 8), tr_d.begin());
                 // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
                 int chain_n = 0, cm = 0;
-                if (o.lookup_chain > 0 && !first_window && !from_sfx && T < S) {
+                if (o.lookup_chain > 0 && !first_window && !from_sfx && T < look_room) {
                     int csrc = -1;
                     const int nt = chain_tail(sfx, drafts.data(), T - 1, ctail);
                     chain_n = strata::spec::propose_from_sources(lookup_src, ctail.data(), nt, T - 1,
-                                                                 std::min(o.lookup_chain, S_look - T), o.lookup_chain_min,
+                                                                 std::min(o.lookup_chain, look_room - T), o.lookup_chain_min,
                                                                  cbuf.data(), &cm, &csrc);
                     // the policy keeps the chained tokens that pay at this machine's measured window costs
                     if (chain_n > 0 && !chain_fixed) {
@@ -22450,7 +22461,10 @@ int main(int argc, char** argv) {
                 T += chain_n;
                 const bool timed_round = !first_window;
                 const Clock::time_point round0 = Clock::now();
-                if (p + T > o.max_context) break;
+                if (p + T > o.max_context) {
+                    std::printf("ERR verify window exceeds context at position %lld\n", (long long) p);
+                    return 1;
+                }
                 window[0] = x;
                 for (int i = 1; i < T_mtp; ++i)
                     window[(size_t) i] = merged     ? (int32_t) ids[(size_t) (p + i)]
@@ -24716,7 +24730,7 @@ int main(int argc, char** argv) {
             // The window's rows sit at p .. p + T - 1, and past the context there is no cell to verify them in: near
             // its end the window takes only the rows that fit (the admission checked the prompt and max_new, which a
             // full window can overrun)
-            const int room = (int) std::min<int64_t>(win_cap, o.max_context - p);
+            const int room = strata::spec::verify_room(win_cap, p, o.max_context);
             T = std::min(T, room);
             // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
             int chain_n = 0, cm = 0;
@@ -24736,7 +24750,7 @@ int main(int argc, char** argv) {
             T += chain_n;
             const bool timed_round = !first_window;
             ++window_hist[(size_t) T];
-            if (p + T > o.max_context) {
+            if (T <= 0 || p + T > o.max_context) {
                 std::fprintf(stderr, "strata generate: ran out of context at position %lld\n", (long long) p);
                 return 2;
             }

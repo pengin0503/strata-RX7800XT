@@ -5,6 +5,7 @@
 #include "strata/core/format_agnostic_opt.hpp"
 #include "strata/core/phase_sampling.hpp"
 #include "strata/spec/mtp_cum_window.hpp"
+#include "strata/spec/window_rule.hpp"
 
 #include "q4_attn.hpp"
 #include "q4_elastic.hpp"
@@ -229,36 +230,6 @@ struct Dist {
 
 inline bool spec_sample_legacy_enabled() { return env_is_one("STRATA_Q4_SPEC_SAMPLE_LEGACY"); }
 
-void apply_pen_window(float* lg, int V, const SpecSampling& q, const int* seq_data, int seq_n, const int* extra_data, int extra_n, std::vector<int>& scratch) {
-    if (q.pen_last_n == 0 || (q.pen_repeat == 1.0f && q.pen_freq == 0.0f && q.pen_present == 0.0f)) return;
-    const int total_n = seq_n + extra_n;
-    int lo = q.pen_last_n < 0 ? 0 : std::max(0, total_n - q.pen_last_n);
-    if (q.pen_from >= 0) lo = std::max(lo, std::min(q.pen_from, total_n));
-    scratch.clear();
-    for (int i = lo; i < seq_n; ++i) {
-        const int tok = seq_data[i];
-        if (tok >= 0 && tok < V) scratch.push_back(tok);
-    }
-    const int extra_lo = std::max(lo, seq_n) - seq_n;
-    for (int i = extra_lo; i < extra_n; ++i) {
-        const int tok = extra_data[i];
-        if (tok >= 0 && tok < V) scratch.push_back(tok);
-    }
-    std::sort(scratch.begin(), scratch.end());
-    for (size_t a = 0; a < scratch.size();) {
-        size_t b = a;
-        while (b < scratch.size() && scratch[b] == scratch[a]) ++b;
-        float& x = lg[scratch[a]];
-        if (q.pen_repeat != 1.0f) x = x > 0 ? x / q.pen_repeat : x * q.pen_repeat;
-        x -= q.pen_freq * static_cast<float>(b - a) + q.pen_present;
-        a = b;
-    }
-}
-
-void apply_pen(float* lg, int V, const SpecSampling& q, const std::vector<int>& seq, std::vector<int>& scratch) {
-    apply_pen_window(lg, V, q, seq.data(), static_cast<int>(seq.size()), nullptr, 0, scratch);
-}
-
 void finalize_dist(const float* val, int n, const SpecSampling& q, Dist& d, float eff_temp) {
     if (n <= 0) { d.n = 1; d.idx[0] = 0; d.pr[0] = 1.0; return; }
     double z = 0;
@@ -321,7 +292,7 @@ void make_dist(const float* lg_in, int V, const SpecSampling& q, const std::vect
     const float* lg = lg_in;
     if (q.has_penalty() && q.pen_last_n != 0) {
         copy.assign(lg_in, lg_in + V);
-        apply_pen(copy.data(), V, q, seq, scratch);
+        apply_penalties(copy.data(), V, q, seq, scratch);
         lg = copy.data();
     }
     make_dist_from_logits(lg, V, q, d, eff_temp);
@@ -432,7 +403,8 @@ bool SpecDecoder::warm(std::string& err) {
         int am0 = -1;
         if (!eng_.forward(tmp, 2, 1, nullptr, err, &am0)) return false;
         for (int n = 2; n <= lk_.max_t; ++n) {
-            if (!eng_.window_ok(n)) continue;
+            if (!eng_.window_ok(n) || strata::spec::verify_room(n, eng_.pos(), eng_.opt.max_ctx, K_ - 1) < n) continue;
+            if (mtp_.elastic_kv_enabled() && !mtp_.ensure_kv(eng_.pos() + n + (K_ - 1), err)) return false;
             if (!eng_.spec_launch(tmp, n, err)) return false;
             if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), n, rep, err)) return false;
             eng_.spec_finish(std::max(1, std::min(rep[0], n)));
@@ -448,9 +420,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                          const std::function<bool()>& cancelled, SpecStats* st, DecodeEnd& end, std::string& err) {
     using clk = std::chrono::steady_clock;
     const int K = K_, V = eng_.vocab();
-    strata::core::PhaseSamplingState phase = sp.phase_enabled()
-        ? strata::core::PhaseSamplingState::from_params(sp.think_temp, sp.answer_temp, sp.temperature, sp.think_start_id, sp.think_end_id)
-        : strata::core::PhaseSamplingState::from_env();
+    auto phase = sp.phase_for(seq, strata::core::PhaseSamplingState::from_env());
     const bool sampled = force_host || sp.needs_host_sampling() || phase.may_sample_stochastic(sp.temperature);
     end = DecodeEnd::Done;
     if (!eng_.window_ok(K + 1)) { end = DecodeEnd::NeedPlain; return true; }
@@ -460,7 +430,9 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     std::vector<float> win_lg, copy;
     std::vector<int> scratch, hist;
     if (sp.has_penalty() && sp.pen_last_n != 0) {
-        scratch.reserve(static_cast<size_t>(sp.pen_last_n > 0 ? sp.pen_last_n : 256));
+        // A wire value like INT_MAX does not imply that many live tokens.
+        scratch.reserve(std::min(seq.size() + static_cast<size_t>(maxN),
+                                 static_cast<size_t>(sp.pen_last_n > 0 ? sp.pen_last_n : 256)));
     }
     const bool lf_env_on = env_is_one("STRATA_Q4_LOGITS_FILTER_GPU");
     const bool use_gpu_filter = sampled && lf_env_on && !(sp.has_penalty() && sp.pen_last_n != 0);
@@ -476,9 +448,6 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     if (host_src) hd_->rebuild(seq);
     auto adapt_w = strata::spec::AdaptiveDraftWidth::from_env(1, K);
     auto vocab_guard = strata::spec::AdaptiveDraftVocabGuard::from_env();
-    if (phase.enabled && !legacy_spec_sample) {
-        phase.init_from_prompt(seq);
-    }
     if (vocab_guard.enabled) {
         for (int tok : seq) vocab_guard.observe_token(tok);
         mtp_.set_subset_active(vocab_guard.use_subset_vocab());
@@ -486,13 +455,16 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     if (seq.empty()) { err = "spec: empty sequence"; return false; }
     while (made < limit) {
         if (cancelled && cancelled()) { end = DecodeEnd::Cancel; return true; }
-        if (eng_.pos() + K + 1 > eng_.opt.max_ctx || limit - made < K + 1) { end = DecodeEnd::NeedPlain; return true; }   // no room, or a window could produce tokens beyond the limit (they would be fed for nothing)
+        // spec_enqueue_wait refreshes N rows and immediately drafts K-1
+        // more after the kept prefix. Bound both static and elastic KV on
+        // a full accept, including a host lookup wider than K+1.
+        const int room = std::min(limit - made, strata::spec::verify_room(maxN, eng_.pos(), eng_.opt.max_ctx, K - 1));
+        if (room < K + 1) { end = DecodeEnd::NeedPlain; return true; }
         const auto t0 = clk::now();
         win[0] = seq.back();   // the pending token: emitted and counted, not yet fed
         int N = K + 1, src = kSrcMtp;
         if (host_src) {
             hd_->sync(seq);
-            const int room = std::min(std::min(maxN, limit - made), eng_.opt.max_ctx - eng_.pos());   // the widest window that cannot overrun the token limit or the context
             int tmp[16], match = 0, s2 = kSrcMtp;
             const int nd = room >= 2 ? hd_->propose(room - 1, tmp, &s2, &match) : 0;
             if (nd >= 1 && (nd >= 2 || !lk_.prefer_mtp_first) && eng_.window_ok(nd + 1)) {
@@ -518,8 +490,8 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
         }
         const int nd = N - 1;
         int keep = 1, next_tok = -1;
+        if (mtp_.elastic_kv_enabled() && !mtp_.ensure_kv(eng_.pos() + N + (K - 1), err)) return false;
         if (!sampled) {
-            if (mtp_.elastic_kv_enabled() && !mtp_.ensure_kv(eng_.pos() + N + std::max(0, K - 1), err)) return false;
             if (!eng_.spec_launch(win, N, err)) return false;
             if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), N, rep, err)) return false;
             keep = rep[0];
@@ -582,7 +554,6 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 next_tok = dist.draw(rng);
             }
             if (phase.enabled && !legacy_spec_sample) phase.observe_token(next_tok);
-            if (mtp_.elastic_kv_enabled() && !mtp_.ensure_kv(eng_.pos() + N + std::max(0, K - 1), err)) return false;
             if (!eng_.spec_commit_keep(keep, next_tok, err)) return false;
             if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), N, rep, err)) return false;
         }
@@ -654,7 +625,11 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
         int made = 1;
         std::mt19937_64 rng(1);
         SpecDecoder::DecodeEnd end;
-        if (!dec.decode(seq, made, gen, SpecSampling(), rng, [&](int t) { out.push_back(t); return true; }, nullptr, &st, end, err)) return false;
+        // This is the CLI's greedy reference, even if the serving env
+        // has a phase schedule. Do not sample only its middle windows.
+        SpecSampling greedy;
+        greedy.think_temp = greedy.answer_temp = 0.0f;
+        if (!dec.decode(seq, made, gen, greedy, rng, [&](int t) { out.push_back(t); return true; }, nullptr, &st, end, err)) return false;
         while (end == SpecDecoder::DecodeEnd::NeedPlain && made < gen) {   // the last tokens one at a time
             int nxt = -1;
             if (eng.pos() + 1 > eng.opt.max_ctx) { err = "spec: context full"; return false; }
@@ -733,6 +708,7 @@ bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, 
     const int V = eng.vocab();
     std::mt19937_64 rng(sp.seed ? sp.seed : std::random_device{}());
     std::vector<int> seq(prompt, prompt + P), scratch;
+    auto phase = sp.phase_for(seq, strata::core::PhaseSamplingState::from_env());
     std::vector<float> lg, copy;
     const int maxt = eng.opt.max_tokens;
     SpecDecoder dec(eng, mtp, K);
@@ -745,8 +721,8 @@ bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, 
         const bool last = done + n == P;
         if (!eng.forward(prompt + done, n, last ? 1 : 0, last ? &lg : nullptr, err)) return false;
         if (last) {
-            if (legacy_sample) make_dist(lg.data(), V, sp, seq, copy, scratch, dist);
-            else make_dist_inplace(lg.data(), V, sp, seq.data(), static_cast<int>(seq.size()), nullptr, 0, scratch, dist);
+            if (legacy_sample) make_dist(lg.data(), V, sp, seq, copy, scratch, dist, phase.effective_temp(sp.temperature));
+            else make_dist_inplace(lg.data(), V, sp, seq.data(), static_cast<int>(seq.size()), nullptr, 0, scratch, dist, phase.effective_temp(sp.temperature));
             cur = dist.draw(rng);
             if (!dec.start(prompt + done, n, done, cur, err)) return false;
         } else if (!dec.chunk(prompt + done, n, done, prompt[done + n], err)) {
@@ -755,17 +731,19 @@ bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, 
         done += n;
     }
     const auto t_start = clk::now();
+    phase.observe_token(cur);
     seq.push_back(cur);
     out.push_back(cur);
     int made = 1;
     SpecDecoder::DecodeEnd end;
-    if (!dec.decode(seq, made, gen, sp, rng, [&](int t) { out.push_back(t); return true; }, nullptr, &st, end, err)) return false;
+    if (!dec.decode(seq, made, gen, sp, rng, [&](int t) { phase.observe_token(t); out.push_back(t); return true; }, nullptr, &st, end, err)) return false;
     while (end == SpecDecoder::DecodeEnd::NeedPlain && made < gen) {   // the last tokens one at a time
         if (eng.pos() + 1 > eng.opt.max_ctx) { err = "spec: context full"; return false; }
         if (!eng.forward(&seq.back(), 1, 1, &lg, err)) return false;
-        if (legacy_sample) make_dist(lg.data(), V, sp, seq, copy, scratch, dist);
-        else make_dist_inplace(lg.data(), V, sp, seq.data(), static_cast<int>(seq.size()), nullptr, 0, scratch, dist);
+        if (legacy_sample) make_dist(lg.data(), V, sp, seq, copy, scratch, dist, phase.effective_temp(sp.temperature));
+        else make_dist_inplace(lg.data(), V, sp, seq.data(), static_cast<int>(seq.size()), nullptr, 0, scratch, dist, phase.effective_temp(sp.temperature));
         const int nxt = dist.draw(rng);
+        phase.observe_token(nxt);
         seq.push_back(nxt);
         out.push_back(nxt);
         ++made;

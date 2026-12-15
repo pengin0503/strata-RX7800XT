@@ -18,7 +18,12 @@ _EFFORT_HY4 = _EFFORT_STD | {"max"}
 
 
 def _is_finite_number(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # JSON integers can exceed the floating point range of the engine.
+        return False
 
 
 def _is_finite_int(value) -> bool:
@@ -72,7 +77,7 @@ def clean_shared_defaults(d, hy4: bool = False) -> dict:
                 value = "max"
             elif hy4 and value == "no_think":
                 value = "none"
-            if value not in (_EFFORT_HY4 if hy4 else _EFFORT_STD):    # Hy4's template also has max
+            if not isinstance(value, str) or value not in (_EFFORT_HY4 if hy4 else _EFFORT_STD):    # Hy4's template also has max
                 raise ValueError("reasoning_effort: none, low, medium, high or max" if hy4
                                  else "reasoning_effort: none, low, medium or high")
         elif key == "temperature":
@@ -292,7 +297,7 @@ SPLIT_KEYS = ("split_fallback", "split_engine_note")
 
 
 def check_request_sampling(req) -> None:
-    """A request's sampling field of the wrong JSON type ("temperature": "0.7", "top_k": 40.0, "seed": true) is a 400
+    """A request's invalid sampling field ("temperature": "bad", "top_k": 40.0, "seed": true) is a 400
     that names the field, as the same value is through POST /settings or the run config.  Unchecked, the value
     replaced the configured default in run()'s merge and sampling_keys dropped it, so the reply was greedy.  Only
     types are checked: a number (int or float, never bool) for temperature, top_p, min_p and the three penalties; an
@@ -314,21 +319,19 @@ def check_request_sampling(req) -> None:
             continue
         if isinstance(value, str) and value.strip():      # some clients send numbers as strings: read and used
             try:
-                num = float(value)
-                if not math.isfinite(num):
-                    raise ValueError
-                if integer:
-                    if num != int(num):
-                        raise ValueError
-                    num = int(num)
-                elif _INT_STR_RE.fullmatch(value):
+                # Preserve exact decimal seed strings instead of rounding through a double.
+                if _INT_STR_RE.fullmatch(value):
                     num = int(value)
+                else:
+                    num = float(value)
+                    if integer:
+                        if not num.is_integer():
+                            raise ValueError
+                        num = int(num)
             except (ValueError, OverflowError):
                 raise ValueError(f"{key}: {'an integer' if integer else 'a number'}") from None
             req[key] = value = num
-        if isinstance(value, bool) or not isinstance(value, int if integer else (int, float)):
-            raise ValueError(f"{key}: {'an integer' if integer else 'a number'}")
-        if isinstance(value, float) and not math.isfinite(value):
+        if not _is_finite_number(value) or (integer and not isinstance(value, int)):
             raise ValueError(f"{key}: {'an integer' if integer else 'a number'}")
 
 
@@ -393,6 +396,13 @@ def model_card_sampling(arch, thinking, greedy=False) -> dict:
     A penalty makes the engine sample from its logits: the answer is no longer the greedy one, and the MTP drafts
     (greedy requests only) never run - with Qwen3.6's presence_penalty 1.5, 0 drafts on every temperature-0 request."""
     sets = MODEL_CARD_SAMPLING.get(arch) if arch else None
+    if sets is None and isinstance(arch, str) and arch:
+        norm = arch.strip().lower()
+        if norm.endswith("_mix1"):
+            sets = MODEL_CARD_SAMPLING.get(norm[:-5])
+        if sets is None:
+            compact = norm.replace("-", "").replace("_", "")
+            sets = MODEL_CARD_SAMPLING.get(compact)
     card = dict(sets["thinking" if thinking else "instruct"]) if sets else {}
     if greedy:
         for k in CARD_PENALTIES:
@@ -411,9 +421,18 @@ def asks_greedy(*layers) -> bool:
 
 
 def default_model_name(cfg: dict) -> str:
-    """The config's "model_name", else its family's name ("arch": qwen4exp, qwen35moe), else Flash-Next's."""
-    return cfg.get("model_name") or FAMILY_MODEL_NAMES.get(cfg.get("arch") or "qwen4exp", "qwen3.8-flash-next")
-
+    """The config's "model_name", else its family's name ("arch"), else the local model file stem when present, else Flash-Next's."""
+    if cfg.get("model_name"):
+        return cfg["model_name"]
+    arch = cfg.get("arch")
+    if arch in FAMILY_MODEL_NAMES:
+        return FAMILY_MODEL_NAMES[arch]
+    model_path = cfg.get("model") or cfg.get("mix_model")
+    if isinstance(model_path, str) and model_path.strip():
+        stem = Path(model_path.strip()).stem
+        if stem:
+            return stem
+    return FAMILY_MODEL_NAMES.get(arch or "qwen4exp", "qwen3.8-flash-next")
 
 
 def _history_call_names(req) -> list:
@@ -421,50 +440,44 @@ def _history_call_names(req) -> list:
     message's tool_calls), Anthropic (an assistant message's tool_use blocks) and Responses (function_call / custom_tool_call
     input items, a namespace in front as `namespace.name`).  #6120: a name every call of which the client REFUSED (its result says the tool does not
     exist: `AI_NoSuchToolError: Model tried to call unavailable tool 'edit'`) is not a tool the client has and is left out."""
-    names = []
     calls = []          # (name, call id)
-    results = {}        # call id -> the text of its result
+    results = {}        # Keep references; extract result text only for names still in doubt.
     for message in req.get("messages") or []:
         if not isinstance(message, dict):
             continue
-        if message.get("role") == "tool":
-            results[message.get("tool_call_id")] = _result_text(message.get("content"))
-        role = message.get("role")
-        content = message.get("content")
+        role, content = message.get("role"), message.get("content")
+        if role == "tool":
+            results[message.get("tool_call_id")] = content
+        elif role == "assistant":
+            # Preserve Chat call order ahead of content blocks even for a mixed transcript.
+            for call in message.get("tool_calls") or []:
+                if isinstance(call, dict) and isinstance(call.get("function"), dict):
+                    calls.append((call["function"].get("name"), call.get("id")))
         if isinstance(content, list):
             for block in content:
                 if not isinstance(block, dict):
                     continue
-                btype = block.get("type")
-                if btype == "tool_result":
-                    results[block.get("tool_use_id")] = _result_text(block.get("content"))
-                elif role == "assistant" and btype == "tool_use":
+                if block.get("type") == "tool_result":
+                    results[block.get("tool_use_id")] = block.get("content")
+                elif role == "assistant" and block.get("type") == "tool_use":
                     calls.append((block.get("name"), block.get("id")))
-        if role != "assistant":
-            continue
-        for call in message.get("tool_calls") or []:
-            fn = call.get("function") if isinstance(call, dict) else None
-            calls.append((fn.get("name") if isinstance(fn, dict) else None,
-                          call.get("id") if isinstance(call, dict) else None))
     items = req.get("input")
     for item in items if isinstance(items, list) else []:
         if isinstance(item, dict) and item.get("type") in ("function_call_output", "custom_tool_call_output"):
-            results[item.get("call_id")] = _result_text(item.get("output"))
+            results[item.get("call_id")] = item.get("output")
         if isinstance(item, dict) and item.get("type") in ("function_call", "custom_tool_call"):
             name = item.get("name")
             if isinstance(name, str) and name and isinstance(item.get("namespace"), str) and item["namespace"]:
                 name = f"{item['namespace']}.{name}"
             calls.append((name, item.get("call_id")))
+    # Dict insertion order is first mention, even if that first call was refused.
+    # A single accepted call is enough; do not re-scan prior names or later tool outputs.
     kept = {}
     for name, call_id in calls:
-        refused = call_id is not None and call_id in results and _refusal(results[call_id])
-        kept[name] = kept.get(name, False) or not refused
-    seen: set[str] = set()
-    for name, _ in calls:
-        if isinstance(name, str) and name and kept.get(name) and name not in seen:
-            seen.add(name)
-            names.append(name)
-    return names
+        if not isinstance(name, str) or not name or kept.get(name):
+            continue
+        kept[name] = not (call_id is not None and call_id in results and _refusal(_result_text(results[call_id])))
+    return [name for name, accepted in kept.items() if accepted]
 
 
 def _result_text(content) -> str:

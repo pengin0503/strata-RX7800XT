@@ -359,7 +359,7 @@ export function createModelConfigManager({
 
   function settingsFile(model) {
     const { path } = recordFile(model);
-    return { model, path, name: basename(path), ...checkRunConfig(readFileSync(path, 'utf8')), note: 'Changes you make in the file apply the next time the model starts.' };
+    return { model, path, name: basename(path), ...checkRunConfig(readFileSync(path, 'utf8'), { hardware: getSnapshot().hardware }), note: 'Changes you make in the file apply the next time the model starts.' };
   }
 
   async function openSettingsFile(model, options = {}) {
@@ -369,7 +369,7 @@ export function createModelConfigManager({
   }
 
   function checkedSettingsConfig(text) {
-    const check = checkAndParseRunConfig(text);
+    const check = checkAndParseRunConfig(text, { hardware: getSnapshot().hardware });
     if (!check.ok) throw new Error(`The settings file for this model has a mistake, so the model was not started. ${describeIssues(check.issues, 'error').join(' ')}`);
     return check.config;
   }
@@ -768,13 +768,21 @@ export function finalizeLaunchConfig({
     ...(cfg.mcp_max_rounds != null ? { max_rounds: cfg.mcp_max_rounds } : {}),
     ...(cfg.mcp_max_result_chars != null ? { max_result_chars: cfg.mcp_max_result_chars } : {}),
   };
+  // Mirror serve.split_joined_args for path checks without rewriting the saved
+  // argv. A flag-looking value following a standalone flag is a literal.
+  const checkedFiles = new Set();
+  let root, previous;
   for (const arg of cfg.args ?? []) {
-    if (typeof arg === 'string' && arg.endsWith('.gguf') && !existsSync(resolve(repo(), arg))) {
-      throw new Error('An engine argument names a missing GGUF. Restore the saved arguments or repair the files.');
-    }
-  }
-  for (const arg of cfg.args ?? []) {
-    if (typeof arg === 'string' && nativeEp && arg.endsWith('.strata') && !existsSync(resolve(repo(), arg))) {
+    const joined = typeof arg === 'string' && arg.startsWith('--') && !/^--[A-Za-z0-9][A-Za-z0-9-]*$/.test(previous)
+      ? /^--[A-Za-z0-9][A-Za-z0-9-]*(?:\s+|=)(\S.*)$/.exec(arg) : null;
+    const file = joined ? joined[1].trim() : arg;
+    previous = file;
+    if (typeof file !== 'string' || !(file.endsWith('.gguf') || (nativeEp && file.endsWith('.strata')))) continue;
+    const path = resolve(root ??= repo(), file);
+    if (checkedFiles.has(path)) continue;
+    checkedFiles.add(path);
+    if (!existsSync(path)) {
+      if (file.endsWith('.gguf')) throw new Error('An engine argument names a missing GGUF. Restore the saved arguments or repair the files.');
       throw new Error(isInkling(cfg) ? 'An Inkling-2-Mini file is missing. Restore the saved arguments or download the model again.' : 'A Hy4-Flash file is missing. Restore the saved arguments or download the model again.');
     }
   }

@@ -65,8 +65,8 @@ void BatchLane::cut(int rows) {
 BatchDecoder::BatchDecoder(Engine& e, int K, int lookup_k, std::vector<int> eos, BatchDrafts mode)
     : e_(e), K_(K), LK_(lookup_k), eos_(std::move(eos)), mode_(mode) {
     if (mode_ == BatchDrafts::off) throw std::runtime_error("batch decoder: FNX_BATCH_DRAFTS is off");
-    if (K_ < 1 || K_ + 1 > MAXT) throw std::runtime_error("batch decoder: K must be 1.." + std::to_string(MAXT - 1));
-    if (LK_ < 0 || LK_ + 1 > MAXT) throw std::runtime_error("batch decoder: lookup drafts must be 0.." + std::to_string(MAXT - 1));
+    if (K_ < 1 || K_ >= MAXT) throw std::runtime_error("batch decoder: K must be 1.." + std::to_string(MAXT - 1));
+    if (LK_ < 0 || LK_ >= MAXT) throw std::runtime_error("batch decoder: lookup drafts must be 0.." + std::to_string(MAXT - 1));
     // as Session::generate reads them: whole numbers, a bad value an error here (at start) rather than read as on
     pen_drafts_ = env_int("FNX_DRAFT_PEN", 1) != 0;
 #if FNX_HIP
@@ -77,7 +77,7 @@ BatchDecoder::BatchDecoder(Engine& e, int K, int lookup_k, std::vector<int> eos,
     samp_drafts_ = env_int("FNX_DRAFT_SAMPLE", 1) != 0;
     // FNX_BATCH_FIXED=k (sweeps): every lane gets min(k, what it has on offer) drafts, no plan and no exploring
     const long long fixed = env_int("FNX_BATCH_FIXED", -1);
-    if (fixed < -1 || fixed + 1 > MAXT) throw std::runtime_error("FNX_BATCH_FIXED: -1 (the plan) or 0.." + std::to_string(MAXT - 1));
+    if (fixed < -1 || fixed >= MAXT) throw std::runtime_error("FNX_BATCH_FIXED: -1 (the plan) or 0.." + std::to_string(MAXT - 1));
     fixed_ = (int) fixed;
     const long long horizon = env_int("FNX_BATCH_HORIZON", 4);
     if (horizon < 1 || horizon > 1000) throw std::runtime_error("FNX_BATCH_HORIZON: 1 to 1000 windows");

@@ -27,7 +27,7 @@ void launch_guard() {
             check(releases == (aborted ? 1 : 0), "abandoned graph must release device waits exactly once");
         }
     }
-    submit = cudaErrorLaunchFailure;
+    submit = verify_mock_launch_failure;
     int releases = 0;
     {
         HostGraphLaunch invalid(nullptr, nullptr, 0, false, [&] { ++releases; });
@@ -80,9 +80,9 @@ void launch_worker_reuse() {
         check(bad.finish() == cudaErrorInvalidValue, "reused worker propagates device error");
     }
     {
-        cudaError_t fail = cudaErrorLaunchFailure;
+        cudaError_t fail = verify_mock_launch_failure;
         HostGraphLaunch bad(&fail, nullptr, 0, true, [] {}, &worker);
-        check(bad.finish() == cudaErrorLaunchFailure, "reused worker propagates launch error");
+        check(bad.finish() == verify_mock_launch_failure, "reused worker propagates launch error");
     }
     {
         HostGraphLaunch launch(&ok, nullptr, 0, true, [] {}, &worker);

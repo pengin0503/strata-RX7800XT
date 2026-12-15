@@ -139,12 +139,16 @@ test('every issue sentence exists in all nine languages and keeps its slots', as
     { code: 'env-value', params: { name: 'STRATA_X' } }, { code: 'sampling-type', params: {} }, { code: 'bool', params: { key: 'lazy_load', value: '"yes"' } },
     { code: 'number-range', params: { key: 'port', min: 1, max: 65535, value: '0' } }, { code: 'whole-range', params: { key: 'parallel', min: 1, max: 8, value: '12' } },
     { code: 'choice', params: { key: 'gpu_order', choices: 'auto, as_given', value: '"x"' } }, { code: 'text', params: { key: 'aliases' } },
+    { code: 'sampling-alias', params: { alias: 'repeat_last_n', canonical: 'penalty_last_n' } },
+    { code: 'object', params: { key: 'sampling.strata_tune' } },
+    { code: 'positive-range', params: { key: 'sampling.top_p', max: 1, value: 0 } },
+    { code: 'requires', params: { key: 'queue_timeout', needs: 'max_queue' } },
     { code: 'layer-split', params: {} }, { code: 'gpu', params: {} },
   ].map(s => ({ level: 'error', key: 'k', message: 'ENGLISH FALLBACK', line: s.line === undefined ? 5 : s.line, ...s }));
   const english = {};
   setTranslationLanguage('en');
   for (const s of samples) english[`${s.code}:${s.line}`] = issueText(s);
-  for (const s of samples) assert.notEqual(english[`${s.code}:${s.line}`], 'ENGLISH FALLBACK', s.code);
+  for (const s of samples) assert.doesNotMatch(english[`${s.code}:${s.line}`], /ENGLISH FALLBACK/, s.code);
   for (const language of languages.filter(l => l !== 'en')) {
     setTranslationLanguage(language);
     for (const s of samples) {
@@ -176,4 +180,29 @@ test('inkling_budget_cap (#7133: false keeps a client\'s full thinking budget) i
   assert.equal(ok.issues.filter(i => i.key === 'inkling_budget_cap').length, 0, JSON.stringify(ok.issues));
   const bad = checkRunConfig(JSON.stringify({ exe: 'x', args: [], inkling_budget_cap: 'no' }));
   assert.ok(bad.issues.some(i => i.key === 'inkling_budget_cap'), 'a string is reported');
+});
+
+test('the start check matches serve limits and rejects conflicting sampling aliases', () => {
+  for (const sampling of [
+    { top_p: 0 }, { seed: 0 }, { presence_penalty: -1 }, { frequency_penalty: -1 },
+    { repeat_penalty: 0 }, { repetition_penalty: 0 },
+    { repeat_penalty: 1.1, repetition_penalty: 1.2 }, { repeat_last_n: 0, penalty_last_n: 4 },
+    { strata_tune: 'preset' },
+  ]) {
+    const check = checkAndParseRunConfig(JSON.stringify({ sampling }));
+    assert.equal(check.ok, false, JSON.stringify(sampling));
+    assert.equal(check.config, null);
+    assert.equal(check.issues[0].key, 'sampling');
+  }
+  for (const cfg of [{ max_queue: 1.5 }, { max_queue: 4097 }, { queue_timeout: 12 },
+                     { max_queue: 3, queue_timeout: 0 }, { max_queue: 3, queue_timeout: 601 }]) {
+    assert.equal(checkRunConfig(JSON.stringify(cfg)).ok, false, JSON.stringify(cfg));
+  }
+  const cfg = {
+    max_queue: 0, queue_timeout: 0.1,
+    sampling: { top_p: 0.1, seed: 4294967295, temperature: 0, repeat_last_n: 0,
+                repeat_penalty: 1.1, repetition_penalty: null, strata_tune: { aux_cpus: 4 } },
+  };
+  assert.deepEqual(checkAndParseRunConfig(JSON.stringify(cfg)), { ok: true, issues: [], config: cfg });
+  assert.equal(checkRunConfig('{"max_queue":4096,"queue_timeout":600}').ok, true);
 });

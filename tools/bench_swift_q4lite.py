@@ -16,6 +16,7 @@ import statistics
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 if __package__:
@@ -26,7 +27,7 @@ if __package__:
         detect as detect_vram,
     )
     from .verify_kld_gate import compute_row_kl
-    from .swift_spec_depth import SPEC_ARMS, spec_settings, read_speculation
+    from .swift_spec_depth import SPEC_ARMS, spec_settings, read_speculation, validate_counts
 else:
     from swift_vram_profile import (
         DISPLAY_CAP_MIB,
@@ -35,7 +36,7 @@ else:
         detect as detect_vram,
     )
     from verify_kld_gate import compute_row_kl
-    from swift_spec_depth import SPEC_ARMS, spec_settings, read_speculation
+    from swift_spec_depth import SPEC_ARMS, spec_settings, read_speculation, validate_counts
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "terminal" / "tools"))
 from gguf_reader import GGUFFile  # noqa: E402
 
@@ -281,6 +282,21 @@ def input_hash(path, stamp, cache):
     return digest
 
 
+def input_files(a, prompts, candidate=None):
+    """Declared assets for the runner and read-only campaign inspector."""
+    files = [a.binary, a.native, a.ple, a.profile, *prompts, a.vocab,
+             *(Path(a.pack) / f for f in ("index.txt", "dense.bin", "native_experts.txt",
+                                   "experts.bin", "experts.bin.src.json", "conversions.json")),
+             *(Path(a.mtp) / f for f in ("dense.txt", "dense.bin", "experts.txt", "experts.bin"))]
+    if getattr(a, "candidate_binary", None):
+        files.append(a.candidate_binary)
+    if candidate:
+        files.append(candidate)
+    if getattr(a, "lt_tuning", None):
+        files.append(a.lt_tuning)
+    return files
+
+
 def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None):
     if arm in {"qsa-prefix", "shelf-qsa-wave"}:
         require(8192 <= a.max_context // 4 + 2 <= 11264, f"{arm} needs register<11> stride 8192..11264")
@@ -288,15 +304,8 @@ def validate_assets(a, prompts, arm=None, candidate=None, *, hash_cache=None):
     candidate_binary = getattr(a, "candidate_binary", None)
     require((arm == "binary") == bool(candidate_binary), "binary comparison requires exactly two executables")
     binaries = [a.binary, candidate_binary] if candidate_binary else [a.binary]
-    files = [*binaries, a.native, a.ple, a.profile, *prompts, a.vocab,
-             *(pack / f for f in ("index.txt", "dense.bin", "native_experts.txt",
-                                   "experts.bin", "experts.bin.src.json", "conversions.json")),
-             *(mtp / f for f in ("dense.txt", "dense.bin", "experts.txt", "experts.bin"))]
-    if candidate:
-        files.append(candidate)
+    files = input_files(a, prompts, candidate)
     lt_tuning = getattr(a, "lt_tuning", None)
-    if lt_tuning:
-        files.append(lt_tuning)
     for f in files:
         require(f.is_file() and f.stat().st_size, f"missing or empty: {f}")
         require(all(not _MIX_S_RE.search(str(p)) for p in (f, f.resolve())),
@@ -600,6 +609,14 @@ def counter(text, pattern):
     return matches[0]
 
 
+def check_rate(name, n, duration, speed):
+    # The generator rounds milliseconds to 0.1 and rates to 0.01.
+    require(math.isfinite(speed) and speed > 0, f"invalid {name} rate")
+    require(math.isfinite(duration), f"invalid {name} duration")
+    require((duration - 0.05) * (speed - 0.005) <= n * 1000 <=
+            (duration + 0.05) * (speed + 0.005), f"inconsistent {name} duration and rate")
+
+
 def parse(text, prompt, count):
     require(list(map(int, counter(text, r"prompt +: (.+)").split())) == prompt, "prompt changed")
     ids = list(map(int, counter(text, r"output +: (.+)").split()))
@@ -622,14 +639,10 @@ def parse(text, prompt, count):
             pattern += r" +\(time to first token ([\d.]+) ms\)"
         tokens, ms, rate, *ttft = counter(text, pattern + "$")
         require(int(tokens) == n, f"wrong {name} token count")
-        require(math.isfinite(float(rate)) and float(rate) > 0, f"invalid {name} rate")
-        require(math.isfinite(float(ms)), f"invalid {name} duration")
-        # The generator rounds milliseconds to 0.1 and rates to 0.01.
         duration, speed = float(ms), float(rate)
-        require((duration - 0.05) * (speed - 0.005) <= n * 1000 <=
-                (duration + 0.05) * (speed + 0.005), f"inconsistent {name} duration and rate")
-        metrics[name] = float(rate)
-        metrics[name + "_ms"] = float(ms)
+        check_rate(name, n, duration, speed)
+        metrics[name] = speed
+        metrics[name + "_ms"] = duration
         if ttft:
             require(math.isfinite(float(ttft[0])) and float(ttft[0]) >= duration, "invalid time to first token")
             metrics["ttft_ms"] = float(ttft[0])
@@ -642,8 +655,8 @@ def spec_totals(text, count):
     # drafts. The last one may accept more rows than --max-new emits.
     fields = counter(text, r"speculation +(\d+) rounds of (\d+), drafts accepted (\d+) of (\d+) ")
     rounds, width, accepted, drafts = map(int, fields)
-    require(width in (3, 5) and 1 < rounds <= count and 0 <= accepted <= drafts <= (rounds - 1) * (width - 1)
-            and count <= rounds + accepted < count + width, "inconsistent speculation counters")
+    require(width in (3, 5), "inconsistent speculation counters")
+    validate_counts(rounds, width, accepted, drafts, count)
     return dict(rounds=rounds, width=width, accepted=accepted, drafts=drafts)
 
 
@@ -763,6 +776,8 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
         "arm": a.arm, "repeats": a.repeats, "vram": vram,
         "profile": "Linux-ROCm10.2-headless" if headless else "Linux-ROCm10.2-display",
         "decode_bin_tokens": a.decode_bin_tokens,
+        # The same IDs can be encoded with different commas and whitespace.
+        "prompt_ids_sha256": hashlib.sha256(" ".join(map(str, prompt)).encode("ascii")).hexdigest(),
         "draft_tokens": draft, "prompt_tokens": len(prompt), "target_vocab": vocab,
         "inputs": {str(f): {"bytes": n, "mtime_ns": m, "sha256": digests.get(f)
                            or (input_hash(f, stamps[f], hash_cache) if f == a.binary or n < 128 << 20 else None)}
@@ -874,7 +889,7 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
         output = log.read_text()
         ids, metrics = parse(output, prompt, count)
         if a.arm in SPEC_ARMS:
-            metrics["speculation"] = read_speculation(output, spec_settings(a.arm, side)[0])
+            metrics["speculation"] = read_speculation(output, spec_settings(a.arm, side)[0], count=count)
         else:
             totals = spec_totals(output, count)
             require(totals["width"] == 5, "expected --spec 3 with two suffix rows")
@@ -1004,7 +1019,7 @@ def run(a, *, hash_cache=None, dump_dir=None, check_run=None, pinned_inputs=None
     return report, expected
 
 
-def main(argv=None):
+def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("binary", "pack", "native", "ple", "profile", "mtp", "vocab", "tokens", "out"):
         parser.add_argument("--" + arg, type=Path, required=True)
@@ -1025,9 +1040,19 @@ def main(argv=None):
     parser.add_argument("--needle-passed", type=int, help="optional Needle gate passed count (requires --needle-total)")
     parser.add_argument("--needle-total", type=int, help="optional Needle gate total count (requires --needle-passed)")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--scratch-dir", type=Path,
+                        help="use temporary quality LOGS under this directory; retain logs by default")
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
     try:
-        args = parser.parse_args(argv)
-        report, _ = run(args)
+        args = parse_args(argv)
+        if args.scratch_dir and not args.dry_run:
+            with tempfile.TemporaryDirectory(dir=args.scratch_dir, prefix="swift-logs-") as tmp:
+                report, _ = run(args, dump_dir=Path(tmp))
+        else:
+            report, _ = run(args)
         print(json.dumps(report if args.dry_run else report["summary"], indent=2))
     except (OSError, ValueError, KeyError, IndexError, TypeError, EOFError,
             struct.error, subprocess.TimeoutExpired) as exc:

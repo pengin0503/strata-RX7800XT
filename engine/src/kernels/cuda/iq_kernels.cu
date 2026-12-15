@@ -28,7 +28,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#if defined(__AMDGCN_WAVEFRONT_SIZE)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "iq_kernels requires Wave32 on RX 7800 XT (gfx1101)");
 #endif
 

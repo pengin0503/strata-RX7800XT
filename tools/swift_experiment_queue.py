@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Serial, resumable Swift experiment queue. No defaults are modified."""
+"""Serial, resumable Swift campaign (256-token outputs, not sustained decode).
+
+Dry runs reuse hashes only while every input is pinned in this invocation.
+Live cases independently validate their assets and use private /dev/shm for
+temporary quality LOGS. The paired reports and engine text logs are retained.
+"""
 import argparse
 from contextlib import contextmanager
 import fcntl
@@ -8,17 +13,21 @@ import json
 import os
 from pathlib import Path
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 
 if __package__:
-    from .swift_campaign import (CASES, DRAFT_VOCAB_TOKENS, OUTPUT_TOKENS, VALID_VRAM_CAPS,
-                                 NEEDLE_MIN_TOKENS, SHORT_MAX_TOKENS, digest_ok, evaluate, inspect, require)
+    from . import bench_swift_q4lite as bench
+    from .swift_campaign import CASES, OUTPUT_TOKENS, digest_ok, evaluate, identity, inspect, require, snapshot
 else:
-    from swift_campaign import (CASES, DRAFT_VOCAB_TOKENS, OUTPUT_TOKENS, VALID_VRAM_CAPS,
-                                NEEDLE_MIN_TOKENS, SHORT_MAX_TOKENS, digest_ok, evaluate, inspect, require)
+    import bench_swift_q4lite as bench
+    from swift_campaign import CASES, OUTPUT_TOKENS, digest_ok, evaluate, identity, inspect, require, snapshot
 
+RUN_ERRORS = (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError, EOFError,
+              struct.error, subprocess.SubprocessError)
 RUNNER = Path(__file__).with_name('bench_swift_q4lite.py').resolve()
 ASSETS = ('binary', 'pack', 'native', 'ple', 'profile', 'mtp', 'vocab')
 # Explicit, single-contrast arms without extra files, privileged power changes,
@@ -27,8 +36,6 @@ ARMS = frozenset(('commit-split', 'gdn-rolling', 'gdn-history', 'guard', 'commit
                   'mtp-copy', 'wait', 'hits', 'one-token', 'early-ple', 'shared', 'mixer',
                   'hc', 'q6k', 'q6k-v2', 'kquant-all', 'swiglu', 'dpp', 'swizzle',
                   'dense-fusion', 'autosam', 'spec-2', 'spec-4'))
-FIELDS = ('arm', 'repeats', 'vram', 'profile', 'decode_bin_tokens', 'draft_tokens',
-          'prompt_tokens', 'target_vocab', 'inputs', 'commands', 'env')
 
 
 def read_json(path):
@@ -43,44 +50,16 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def snapshot(report):
-    return {k: report[k] for k in FIELDS if k != 'decode_bin_tokens'} | {
-        'decode_bin_tokens': report.get('decode_bin_tokens'),
-        'gpu_power_profile': report.get('gpu_power_profile')}
-
-
 def check_plans(plans):
     require(set(plans) == set(CASES), 'require three cases')
     reference, digests = None, set()
     for case in CASES:
         r = plans[case]
         require(r['status'] == 'dry-run', 'expected dry-run plan')
-        require(type(r['repeats']) is int and 3 <= r['repeats'] <= 9, 'invalid repeats')
-        n = r['prompt_tokens']
-        require(type(n) is int and (n >= NEEDLE_MIN_TOKENS if case == 'needle' else 1 < n <= SHORT_MAX_TOKENS),
-                'wrong case prompt length')
-        require(r['draft_tokens'] == DRAFT_VOCAB_TOKENS and r['vram']['cap_mib'] in VALID_VRAM_CAPS,
-                'wrong draft vocabulary or VRAM cap')
-        normalized = snapshot(r)
-        normalized.pop('prompt_tokens')
-        normalized['inputs'] = dict(r['inputs'])
-        commands, paths = {}, []
-        for side in 'AB':
-            cmd = list(r['commands'][side])
-            require(cmd.count('--tokens-file') == cmd.count('--max-new') == 1,
-                    'ambiguous command')
-            i = cmd.index('--tokens-file') + 1
-            paths.append(cmd[i]); cmd[i] = '<prompt>'
-            require(cmd[cmd.index('--max-new')+1] == str(OUTPUT_TOKENS), 'unexpected output token count')
-            require(r['env'][side]['STRATA_HIP_SAFE_CAP_MIB'] == str(r['vram']['cap_mib']),
-                    'VRAM cap mismatch')
-            commands[side] = cmd
-        require(paths[0] == paths[1], 'A/B prompt mismatch')
-        digest = normalized['inputs'].pop(paths[0])['sha256']
-        require(digest_ok(digest) and digest not in digests, 'missing or duplicate prompt digest')
-        require(digest_ok(normalized['inputs'][commands['A'][0]]['sha256']), 'missing binary digest')
-        digests.add(digest)
-        normalized['commands'] = commands
+        normalized, hashes = identity(r, case)
+        require(r['arm'] in ARMS and r['repeats'] <= 9, 'unsupported queue arm or repeats')
+        require(digests.isdisjoint(hashes), 'duplicate prompt')
+        digests.update(hashes)
         if reference is None:
             reference = normalized
         require(normalized == reference, 'configuration changed across cases')
@@ -147,7 +126,7 @@ def execute_one(root, key, plans, launch):
             state['reports'][case] = sha(raw)
             write_state(state_path, state)
         state['state'] = 'pending-needle'
-    except (OSError, ValueError, TypeError, KeyError, IndexError, subprocess.SubprocessError) as exc:
+    except RUN_ERRORS as exc:
         state.update(state='blocked', reason=str(exc))
     except KeyboardInterrupt:
         state.update(state='interrupted', reason='operator interrupted')
@@ -208,12 +187,22 @@ def command(m, arm, case, out):
             '--vram-profile', m['vram_profile']]
 
 
-def child(argv, capture=False):
-    # Own process group: on interruption clean up the runner and its engine.
-    with subprocess.Popen(argv, stdout=subprocess.PIPE if capture else sys.stderr,
-                          text=True, start_new_session=True) as proc:
+def runner_digest():
+    # Dispatch parsing and asset validation affect eligibility just as much
+    # as changes to the runner itself. Do not resume across mixed revisions.
+    paths = [RUNNER, RUNNER.parents[1] / 'terminal/tools/gguf_reader.py',
+             *(RUNNER.with_name(n) for n in ('swift_campaign.py', 'swift_spec_depth.py',
+                                             'swift_vram_profile.py', 'verify_kld_gate.py'))]
+    return sha(canonical({p.name: sha(p.read_bytes()) for p in paths}))
+
+
+def child(argv):
+    # The parent owns the scratch root even if it must kill the entire group.
+    # Each live runner independently validates and rehashes its own inputs.
+    with tempfile.TemporaryDirectory(dir='/dev/shm', prefix='swift-queue-') as tmp, \
+            subprocess.Popen([*argv, '--scratch-dir', tmp], stdout=sys.stderr, start_new_session=True) as proc:
         try:
-            stdout, _ = proc.communicate(timeout=120 if capture else None)
+            proc.wait()
         except BaseException:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -222,7 +211,6 @@ def child(argv, capture=False):
             proc.wait()
             raise
         require(proc.returncode == 0, f'runner exit {proc.returncode}')
-        return stdout
 
 
 def check_no_unresolved_run(root):
@@ -269,12 +257,31 @@ def main(argv=None):
             print(json.dumps({'key':a.key, 'state':state['state'], 'evaluation':state['evaluation']}, indent=2))
             return 0 if state['state'] != 'blocked' else 4
         m = manifest(a.manifest.resolve())
-        runner_sha = sha(RUNNER.read_bytes())
+        runner_sha = runner_digest()
+
         def work():
             remaining = getattr(a, 'max_arms', 0)
             require(a.mode == 'plan' or 1 <= remaining <= len(ARMS), 'invalid max-arms')
+            # One invocation-local hash cache across dry runs only. Pin even
+            # metadata-only assets and all prompts, including other cases.
+            assets = SimpleNamespace(**{k: Path(v) for k, v in m['assets'].items()})
+            files = bench.input_files(assets, map(Path, m['prompts'].values()))
+            stamps = {p: bench.input_stamp(p) for p in files}
+            cache = {}
+
+            def unchanged():
+                require(runner_digest() == runner_sha, 'runner changed')
+                for path, stamp in stamps.items():
+                    require(bench.input_stamp(path) == stamp, f'input changed: {path}')
+
+            def preflight(argv):
+                args = bench.parse_args(argv[2:] + ['--dry-run'])
+                plan, _ = bench.run(args, hash_cache=cache, pinned_inputs=stamps)
+                unchanged()
+                return plan
+
             for arm in m['arms']:
-                plans = {c:json.loads(child(command(m, arm, c, root/'unused'/c)+['--dry-run'], True)) for c in CASES}
+                plans = {c: preflight(command(m, arm, c, root/'unused'/c)) for c in CASES}
                 key = fingerprint(plans, runner_sha, a.machine)
                 dest = key_path(root, key)
                 attempted = False
@@ -284,11 +291,11 @@ def main(argv=None):
                     state = 'ready'
                 elif remaining:
                     def launch(case, output):
-                        require(sha(RUNNER.read_bytes()) == runner_sha, 'runner changed')
                         cmd = command(m, arm, case, output)
-                        require(snapshot(json.loads(child(cmd+['--dry-run'], True))) == snapshot(plans[case]),
+                        require(snapshot(preflight(cmd)) == snapshot(plans[case]),
                                 'preflight changed before launch')
                         child(cmd)
+                        unchanged()
                     attempted = True
                     state = execute_one(root, key, plans, launch)['state']
                     remaining -= 1
@@ -304,7 +311,7 @@ def main(argv=None):
                 check_no_unresolved_run(root)
                 return work()
         return work()
-    except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError) as exc:
+    except RUN_ERRORS as exc:
         print(f'queue stopped: {exc}', file=sys.stderr)
         return 4
     except KeyboardInterrupt:

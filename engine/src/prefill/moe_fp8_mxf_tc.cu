@@ -19,7 +19,7 @@
 namespace strata::prefill::fp8_mxf_tc {
 namespace {
 
-#if defined(__AMDGCN_WAVEFRONT_SIZE)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "moe_fp8_mxf_tc requires Wave32 (gfx1101)");
 #endif
 

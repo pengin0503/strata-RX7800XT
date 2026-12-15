@@ -15,6 +15,32 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
   get_filename_component(_strata_hf_repo_root "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
   set(_strata_hf_tests_dir "${_strata_hf_repo_root}/tests")
 
+  function(_strata_hf_defaults target)
+    _strata_hardware_free_enable_assertions(${target})
+    target_include_directories(${target} PRIVATE
+      "${_strata_hf_repo_root}"
+      "${_strata_hf_repo_root}/engine/include"
+    )
+    target_compile_features(${target} PRIVATE cxx_std_17)
+    set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
+    target_compile_definitions(${target} PRIVATE
+      $<$<BOOL:${WIN32}>:_CRT_SECURE_NO_WARNINGS>
+      $<$<BOOL:${WIN32}>:NOMINMAX>
+    )
+    target_compile_options(${target} PRIVATE
+      $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/W4;/utf-8;/permissive->
+      $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:Clang>,$<BOOL:${MSVC}>>:/W4;/utf-8>
+      $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<BOOL:${MSVC}>>>:-Wall;-Wextra>
+    )
+    if(STRATA_WERROR)
+      target_compile_options(${target} PRIVATE
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<BOOL:${MSVC}>>:/WX>
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<BOOL:${MSVC}>>>:-Werror>
+      )
+    endif()
+    target_link_libraries(${target} PRIVATE Threads::Threads)
+  endfunction()
+
   set(_strata_hardware_free_tests
     test_mix_composite_drafter
     test_mix_longctx_yarn_leansparse
@@ -87,16 +113,28 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     if(NOT EXISTS "${_strata_hf_src}" AND _strata_hf_test STREQUAL "device_hits_plan_test")
       set(_strata_hf_src "${_strata_hf_repo_root}/engine/src/core/device_hits_plan_test.cpp")
     endif()
+    if(STRATA_CHECKS_ONLY STREQUAL "HOST" AND NOT EXISTS "${_strata_hf_src}")
+      message(FATAL_ERROR "Missing declared HOST test source: ${_strata_hf_test}")
+    endif()
     if(EXISTS "${_strata_hf_src}" AND NOT TARGET ${_strata_hf_test})
       add_executable(${_strata_hf_test} "${_strata_hf_src}")
-      _strata_hardware_free_enable_assertions(${_strata_hf_test})
-      if(_strata_hf_test STREQUAL "weight_staging_test" OR _strata_hf_test STREQUAL "native_dense_staging_test")
-        target_include_directories(${_strata_hf_test} BEFORE PRIVATE
-          "${_strata_hf_repo_root}/engine/tests/weight_staging_mock")
-        target_sources(${_strata_hf_test} PRIVATE "${_strata_hf_repo_root}/engine/src/core/weights.cpp")
+      _strata_hf_defaults(${_strata_hf_test})
+      if(_strata_hf_test MATCHES "^(weight_staging|native_dense_staging|split_pool_index)_test$")
+        set(_mock_dir "${_strata_hf_repo_root}/engine/tests/weight_staging_mock")
+        target_include_directories(${_strata_hf_test} BEFORE PRIVATE "${_mock_dir}")
         if(_strata_hf_test STREQUAL "native_dense_staging_test")
-          target_sources(native_dense_staging_test PRIVATE "${_strata_hf_repo_root}/engine/src/core/native_dense.cpp")
+          # This fixture needs its own C++20 build of the loader.
+          target_sources(native_dense_staging_test PRIVATE
+            "${_strata_hf_repo_root}/engine/src/core/weights.cpp"
+            "${_strata_hf_repo_root}/engine/src/core/native_dense.cpp")
           target_compile_features(native_dense_staging_test PRIVATE cxx_std_20)
+        else()
+          if(NOT TARGET strata_hf_mock_weights)
+            add_library(strata_hf_mock_weights OBJECT "${_strata_hf_repo_root}/engine/src/core/weights.cpp")
+            _strata_hf_defaults(strata_hf_mock_weights)
+            target_include_directories(strata_hf_mock_weights BEFORE PRIVATE "${_mock_dir}")
+          endif()
+          target_link_libraries(${_strata_hf_test} PRIVATE strata_hf_mock_weights)
         endif()
       elseif(_strata_hf_test STREQUAL "pinned_ring_test")
         target_include_directories(pinned_ring_test BEFORE PRIVATE
@@ -109,33 +147,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
           "${_strata_hf_repo_root}/engine/tests/flag_order_mock")
       elseif(_strata_hf_test STREQUAL "layer_lookup_test")
         target_sources(layer_lookup_test PRIVATE "${_strata_hf_repo_root}/engine/src/core/layout.cpp")
-      elseif(_strata_hf_test STREQUAL "split_pool_index_test")
-        target_include_directories(split_pool_index_test BEFORE PRIVATE
-          "${_strata_hf_repo_root}/engine/tests/weight_staging_mock")
-        target_sources(split_pool_index_test PRIVATE "${_strata_hf_repo_root}/engine/src/core/weights.cpp")
       endif()
-      target_include_directories(${_strata_hf_test} PRIVATE
-        "${_strata_hf_repo_root}"
-        "${_strata_hf_repo_root}/engine/include"
-      )
-      target_compile_features(${_strata_hf_test} PRIVATE cxx_std_17)
-      set_target_properties(${_strata_hf_test} PROPERTIES CXX_EXTENSIONS OFF)
-      target_compile_definitions(${_strata_hf_test} PRIVATE
-        $<$<BOOL:${WIN32}>:_CRT_SECURE_NO_WARNINGS>
-        $<$<BOOL:${WIN32}>:NOMINMAX>
-      )
-      target_compile_options(${_strata_hf_test} PRIVATE
-        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/W4;/utf-8;/permissive->
-        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:Clang>,$<BOOL:${MSVC}>>:/W4;/utf-8>
-        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<BOOL:${MSVC}>>>:-Wall;-Wextra>
-      )
-      if(STRATA_WERROR)
-        target_compile_options(${_strata_hf_test} PRIVATE
-          $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<BOOL:${MSVC}>>:/WX>
-          $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<BOOL:${MSVC}>>>:-Werror>
-        )
-      endif()
-      target_link_libraries(${_strata_hf_test} PRIVATE Threads::Threads)
       add_test(
         NAME ${_strata_hf_test}
         COMMAND ${_strata_hf_test}
@@ -159,29 +171,27 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     set_tests_properties(suffix_drafter_test PROPERTIES LABELS hardware_free TIMEOUT 30)
   endif()
 
-  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EXISTS "${_strata_hf_repo_root}/engine/tests/ple_lifecycle_test.cpp")
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # One reader object, separate DirectFile implementations (real vs mock).
+    add_library(strata_hf_ple_reader OBJECT "${_strata_hf_repo_root}/engine/src/ngram/ple_reader.cpp")
+    target_compile_features(strata_hf_ple_reader PUBLIC cxx_std_17)
+    _strata_hardware_free_enable_assertions(strata_hf_ple_reader)
+    target_include_directories(strata_hf_ple_reader PUBLIC "${_strata_hf_repo_root}/engine/include")
+    target_link_libraries(strata_hf_ple_reader PUBLIC Threads::Threads)
+
     add_executable(ple_lifecycle_test
       "${_strata_hf_repo_root}/engine/tests/ple_lifecycle_test.cpp"
-      "${_strata_hf_repo_root}/engine/src/ngram/ple_reader.cpp"
       "${_strata_hf_repo_root}/engine/src/platform/direct_file.cpp")
-    target_compile_features(ple_lifecycle_test PRIVATE cxx_std_17)
     _strata_hardware_free_enable_assertions(ple_lifecycle_test)
-    target_include_directories(ple_lifecycle_test PRIVATE "${_strata_hf_repo_root}/engine/include")
-    target_link_libraries(ple_lifecycle_test PRIVATE Threads::Threads)
+    target_link_libraries(ple_lifecycle_test PRIVATE strata_hf_ple_reader)
     foreach(_case short closed caller worker)
       add_test(NAME ple_lifecycle_${_case} COMMAND ple_lifecycle_test ${_case})
       set_tests_properties(ple_lifecycle_${_case} PROPERTIES LABELS hardware_free TIMEOUT 15)
     endforeach()
-  endif()
 
-  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EXISTS "${_strata_hf_repo_root}/engine/tests/ple_submit_batch_test.cpp")
-    add_executable(ple_submit_batch_test
-      "${_strata_hf_repo_root}/engine/tests/ple_submit_batch_test.cpp"
-      "${_strata_hf_repo_root}/engine/src/ngram/ple_reader.cpp")
-    target_compile_features(ple_submit_batch_test PRIVATE cxx_std_17)
+    add_executable(ple_submit_batch_test "${_strata_hf_repo_root}/engine/tests/ple_submit_batch_test.cpp")
     _strata_hardware_free_enable_assertions(ple_submit_batch_test)
-    target_include_directories(ple_submit_batch_test PRIVATE "${_strata_hf_repo_root}/engine/include")
-    target_link_libraries(ple_submit_batch_test PRIVATE Threads::Threads)
+    target_link_libraries(ple_submit_batch_test PRIVATE strata_hf_ple_reader)
     add_test(NAME ple_submit_batch_test COMMAND ple_submit_batch_test)
     set_tests_properties(ple_submit_batch_test PROPERTIES LABELS hardware_free TIMEOUT 15)
   endif()

@@ -1,7 +1,10 @@
 """The terminal archive's pins: the interpreter digests, the hash-pinned wheel locks, and the launchers that prefer the
 bundled runtime. Offline: nothing is downloaded (the build and the smoke test do that)."""
 
+import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -120,6 +123,37 @@ class Launchers(unittest.TestCase):
         self.assertLess(sh.index("python/bin/python3"), sh.index("command -v python3"))
         for text in (cmd, ps1, sh):
             self.assertIn("PYTHONNOUSERSITE", text)
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("sh"), "POSIX shell launcher")
+    def test_private_runtime_is_isolated_even_during_the_serve_probe(self):
+        with tempfile.TemporaryDirectory(prefix="strata package 設定 ") as folder:
+            root = Path(folder).resolve()
+            (root / "bin").mkdir()
+            launcher = root / "bin" / "strata"
+            shutil.copy2(ROOT / "bin" / "strata", launcher)
+            (root / "strata.py").touch()
+            (root / "launch").symlink_to("bin/strata")
+            runtime = root / "python" / "bin" / "python3"
+            runtime.parent.mkdir(parents=True)
+            runtime.write_text("""#!/bin/sh
+test "$PYTHONNOUSERSITE" = 1 && test -z "$PYTHONHOME$PYTHONPATH" || exit 77
+if [ "$1" = "-" ]; then echo probe; exit 0; fi
+printf '%s\\n' "$@"
+""", encoding="utf-8")
+            override = root / "python3"
+            override.write_text('#!/bin/sh\necho "override:$PYTHONPATH"\n', encoding="utf-8")
+            runtime.chmod(0o755)
+            override.chmod(0o755)
+            env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", PYTHONPATH="outside",
+                       PYTHONHOME="wrong", PYTHONNOUSERSITE="", STRATA_PYTHON="")
+            run = subprocess.run([root / "launch", "serve", "--config", "設定 file.json"], env=env,
+                                 capture_output=True, text=True, encoding="utf-8", timeout=10)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(run.stdout.splitlines(), ["probe", str(root / "strata.py"), "serve",
+                                                       "--config", "設定 file.json"])
+            env["STRATA_PYTHON"] = str(override)
+            self.assertEqual(subprocess.check_output([launcher, "--help"], env=env, text=True, timeout=10),
+                             "override:outside\n")
 
     def test_start_here_setup_and_update_use_it(self):
         bat = (ROOT.parent / "START-HERE.bat").read_text(encoding="utf-8")

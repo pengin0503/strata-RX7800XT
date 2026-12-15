@@ -38,7 +38,7 @@ constexpr std::size_t kRouter512DynLdsBytes =
     ((512u + 15u) & ~15u) + 512u * sizeof(double) + 512u * sizeof(float);
 static_assert(kRouterStaticLdsBytes + kRouter512DynLdsBytes <= kGfx1101MaxLdsBytes,
               "router_top10 512-expert LDS exceeds gfx1101 65536 B/CU budget");
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "router_top10 gfx1101 path requires Wave32");
 #endif
 

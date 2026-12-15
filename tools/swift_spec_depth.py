@@ -15,13 +15,22 @@ def spec_settings(arm, side):
     return 3, (4 if arm == 'autosam' else 3)
 
 
-def read_speculation(text, expected_width):
+def validate_counts(rounds, width, accepted, offered, count):
+    # The first verification window has just one TTFT row. Only the final
+    # window can accept more tokens than were actually emitted at --max-new.
+    if not (all(type(v) is int for v in (rounds, width, accepted, offered)) and
+            width >= 2 and rounds > 1 and 0 <= accepted <= offered <= (rounds - 1) * (width - 1)
+            and (count is None or rounds <= count <= rounds + accepted < count + width)):
+        raise ValueError('inconsistent speculation counters')
+
+
+def read_speculation(text, expected_width, *, count=None):
     rows = _SPEC_LINE.findall(text)
-    if len(rows) != 1:
+    if len(rows) != 1 or len(re.findall(r'^speculation\b', text, re.M)) != 1:
         raise ValueError('missing or ambiguous speculative dispatch summary')
     rounds, width, accepted, offered = map(int, rows[0][:4])
-    if not (width == expected_width and width >= 2 and rounds >= 1 and 0 <= accepted <= offered
-            and 0 < offered <= rounds * (width - 1)):
+    validate_counts(rounds, width, accepted, offered, count)
+    if width != expected_width or not offered:
         raise ValueError('invalid speculative dispatch width or counts')
     acceptance = accepted / offered
     tokens_per_round = 1 + accepted / rounds

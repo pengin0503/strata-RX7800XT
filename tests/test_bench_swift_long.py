@@ -96,6 +96,50 @@ class SwiftLong(fixtures.SwiftFiles):
         self.args = [arg for k, v in p.items() for arg in ("--" + k, str(v))]
         self.args += ["--arm", "guard"]
 
+    def test_queue_pins_shared_inputs_and_validates_real_child_reports(self):
+        # Same Swift fixtures, but the campaign is a fixed 256-token screen,
+        # not a long-thinking result. Exercise the real runner and subprocess.
+        from tools import swift_experiment_queue as queue
+        p = self.paths
+        p['binary'].write_text(ENGINE.replace("'--stop-eos' in sys.argv", "'--stop-eos' not in sys.argv"))
+        manifest = p['out'].with_name('campaign.json')
+        manifest.write_text(json.dumps({
+            'arms': ['guard', 'gdn-rolling'], 'max_context': 40960,
+            'assets': {k: str(p[k]) for k in queue.ASSETS},
+            'prompts': {'ja': str(p['ja']), 'code': str(p['code']), 'needle': str(p['long'])},
+        }))
+        args = ['--root', str(p['out']), 'plan', '--manifest', str(manifest), '--machine', 'synthetic']
+        with patch.object(suite.bench, 'sha', wraps=suite.bench.sha) as digest:
+            self.assertEqual(queue.main(args), 0, self.stderr.getvalue())
+            self.assertEqual(sum(c.args[0] == p['native'] for c in digest.call_args_list), 1)
+        self.assertFalse(p['out'].exists())
+        p['code'].write_text('1 2 3')
+        self.assertEqual(queue.main(args), 4)  # same IDs as 1,2,3 despite a different raw file hash
+        p['code'].write_text('3 2 1')
+        # Replacing an asset after preflight, even with the same size and
+        # mtime, must stop the plan; no live child can follow a stale stamp.
+        original = suite.bench.run
+        def replace(*args, **kwargs):
+            result = original(*args, **kwargs)
+            old = p['ple'].stat()
+            other = p['ple'].with_name('replacement')
+            other.write_bytes(p['ple'].read_bytes())
+            os.utime(other, ns=(old.st_atime_ns, old.st_mtime_ns))
+            other.replace(p['ple'])
+            return result
+        with patch.object(suite.bench, 'run', side_effect=replace):
+            self.assertEqual(queue.main(args), 4)
+        args[2] = 'run'
+        result = subprocess.run([sys.executable, '-B', queue.__file__, *args, '--max-arms', '1'],
+                                text=True, capture_output=True, timeout=90)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        states = list(p['out'].glob('*/state.json'))
+        self.assertEqual(len(states), 1)
+        state = queue.read_json(states[0])
+        self.assertEqual(state['state'], 'pending-needle')
+        self.assertEqual(set(state['reports']), set(queue.CASES))
+        self.assertFalse(list(p['out'].rglob('*.logs.bin')))
+
     def binary_pair(self):
         a = self.paths["binary"]
         b = a.with_name("candidate strata")

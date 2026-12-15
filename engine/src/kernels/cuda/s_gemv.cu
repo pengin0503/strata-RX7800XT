@@ -19,7 +19,7 @@ __device__ __forceinline__ float decode_tbl(int code, int bias, int codebook, co
     return (codebook == (int) Codebook::Iq4Nl) ? (float) tbl[code & 0x0F] : (float) (code + bias);
 }
 
-#if defined(__AMDGCN_WAVEFRONT_SIZE)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "s_gemv requires RDNA3 Wave32 (gfx1101)");
 #endif
 

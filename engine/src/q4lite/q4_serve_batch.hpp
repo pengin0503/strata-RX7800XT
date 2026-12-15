@@ -31,11 +31,13 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
           cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.mtp ? "mtp" : "off", cfg.vision && E.mm_enabled() ? 1 : 0, S, cfg.extra_info.c_str());
     proto("READY %d stop", max_ctx);
 
+    const auto serve_env_phase = env_phase_sampling();
     bool mm_dirty = false;   // the engine's M-RoPE table holds a picture request's positions (picture requests run alone, as the single request)
     enum class St { Idle, Prefill, Decode };
     struct Sl {
         St st = St::Idle;
         GenReq q;
+        strata::core::PhaseSamplingState phase;
         std::vector<int> tok;       // the slot's conversation: the prompt and what it generated (the last token is pending: not fed yet while decoding)
         int fed = 0;                // positions of tok that are resident (== E.slot_pos(k) when valid)
         int T0 = 0, start = 0, done = 0, made = 0, limit = 0, pending = -1, goal = 0;   // goal: where the read of the prompt ends (T0)
@@ -128,7 +130,8 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             return 0;
         }
         int made = 0;
-        const bool dev_greedy = dev_argmax_enabled() && !q.has_penalty() && q.temperature <= 0.0f;
+        auto phase = q.phase_for(s.tok, serve_env_phase);
+        const bool dev_greedy = dev_argmax_enabled() && !q.has_penalty() && !phase.may_sample_stochastic(q.temperature);
         int dev_next = -1;
         const char* finish = "length";
         const double t1 = now_s();
@@ -140,20 +143,22 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             } else {
                 if (lg.size() < static_cast<size_t>(V) || !finite_row(lg.data(), V)) { finish = "nonfinite"; break; }
                 apply_penalties(lg.data(), V, q, s.tok, cnt);
-                next = pick(lg.data(), V, q, rng);
+                next = pick(lg.data(), V, q, rng, phase.effective_temp(q.temperature));
             }
             s.tok.push_back(next);
+            phase.observe_token(next);
             ++made;
             proto("T %d", next);
             if (is_eos(next)) { finish = "stop"; break; }
             if (in.stop.load()) { finish = "cancel"; break; }
             if (made >= limit) break;
             if (spec && !mm_req && made == 1) {
-                const SpecSampling sp = make_spec_sampling(q);
                 SpecDecoder::DecodeEnd end = SpecDecoder::DecodeEnd::Done;
                 if (!spec->start(q.ids.data() + last_off, last_n, last_off, next, err) ||
-                    !spec->decode(s.tok, made, limit, sp, rng,
+                    !spec->decode(s.tok, made, limit, q, rng,
                                   [&](int t) {
+                                      // NeedPlain resumes this sampler after accepted drafts.
+                                      phase.observe_token(t);
                                       proto_buf("T %d", t);
                                       if (is_eos(t)) { finish = "stop"; return false; }
                                       // PR #8500: a STOP ends the request after this window so kept tokens already in engine state are sent and the next request reuses the KV prefix
@@ -214,6 +219,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         const bool same = s.colg_ok && s.fed == T0 && static_cast<int>(s.tok.size()) == T0 && common == T0 && E.slot_pos(k) == T0 && s.colg.size() >= static_cast<size_t>(V);
         if (co && same) { proto("BCOK %d %d", k, T0); return; }
         s.q = std::move(q);
+        if (!co) s.phase = s.q.phase_for(s.q.ids, serve_env_phase);
         s.rng.seed(s.q.seed ? s.q.seed : std::random_device{}());
         s.T0 = T0;
         s.limit = std::min(s.q.max_new, std::max(0, max_ctx - T0 - 1));
@@ -273,7 +279,8 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             finish = "nonfinite";
         } else {
             apply_penalties(lg_ptr, V, s.q, s.tok, cnt);
-            const int next = pick(lg_ptr, V, s.q, s.rng);
+            const int next = pick(lg_ptr, V, s.q, s.rng, s.phase.effective_temp(s.q.temperature));
+            s.phase.observe_token(next);
             s.tok.push_back(next);
             made = 1;
             s.made = 1;
@@ -430,7 +437,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             if (s.stop_req) { end_slot(k, "cancel"); continue; }
             rows.push_back(k);
             ids.push_back(s.pending);
-            need_lg = need_lg || s.q.temperature > 0.0f || s.q.has_penalty();
+            need_lg = need_lg || s.q.needs_row_logits(s.phase);
         }
         if (rows.empty()) continue;
         const int B = static_cast<int>(rows.size());
@@ -441,18 +448,19 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             Sl& s = sl[k];
             s.fed = E.slot_pos(k);
             int next = am[r];
-            if (need_lg && (s.q.temperature > 0.0f || s.q.has_penalty())) {
+            if (s.q.needs_row_logits(s.phase)) {
                 const size_t off = static_cast<size_t>(r) * V;
                 if (off + static_cast<size_t>(V) > lgall.size()) { end_slot(k, "nonfinite"); continue; }
                 float* row = lgall.data() + off;
                 if (!finite_row(row, V)) { end_slot(k, "nonfinite"); continue; }
                 apply_penalties(row, V, s.q, s.tok, cnt);
-                next = pick(row, V, s.q, s.rng);
+                next = pick(row, V, s.q, s.rng, s.phase.effective_temp(s.q.temperature));
             } else if (next < 0 || next >= V) {
                 end_slot(k, "nonfinite");
                 continue;
             }
             s.tok.push_back(next);
+            s.phase.observe_token(next);
             ++s.made;
             proto_buf("BT %d %d", k, next);
             if (is_eos(next)) end_slot(k, "stop");

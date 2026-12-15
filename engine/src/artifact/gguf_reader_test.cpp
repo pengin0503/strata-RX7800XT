@@ -128,6 +128,27 @@ int main() {
               "one tensor, ends before the aligned data start: refused at open");
     }
     {
+        // 63 bytes remain after the metadata. Even two empty-name 1-D
+        // entries need 64: reject the count before reserving or decoding.
+        std::vector<uint8_t> b;
+        put<uint32_t>(b, 0x46554747u);
+        put<uint32_t>(b, 3);
+        put<uint64_t>(b, 2);
+        put<uint64_t>(b, 1);
+        put_str(b, "flag");
+        put<uint32_t>(b, (uint32_t)strata::MetaType::U8);
+        put<uint8_t>(b, 1);
+        b.resize(b.size() + 63, 0);
+        const auto path = std::filesystem::temp_directory_path() / "strata_gguf_reader_test.gguf";
+        std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), (std::streamsize)b.size());
+        std::string err;
+        try { strata::GgufFile g(path.string()); }
+        catch (const std::exception& e) { err = e.what(); }
+        std::filesystem::remove(path);
+        check(err.find("unexpected end of file in header") != std::string::npos,
+              "impossible directory count rejected before reading the first tensor");
+    }
+    {
         std::vector<uint8_t> b;
         put<uint32_t>(b, 0x46554747u);
         put<uint32_t>(b, 3);

@@ -37,7 +37,7 @@ constexpr int Q8K = 32;
 constexpr int QUANT_THREADS = 256;
 constexpr int kGfx1101CUs = 60;
 
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "megakernel_gdn.cu gfx1101 path requires Wave32");
 #endif
 

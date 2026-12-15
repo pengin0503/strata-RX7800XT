@@ -6,24 +6,49 @@
 cd "$(dirname "$0")" || exit 1
 # the Terminal's sources and everything setup writes live in terminal/ (0.2.16 layout); an older clone's .venv moves there once
 if [ -f terminal/setup.py ]; then
-  [ -e terminal/.venv ] || { [ -x .venv/bin/python ] && mv .venv terminal/.venv; }
+  if [ ! -e terminal/.venv ] && [ ! -L terminal/.venv ] && [ -x .venv/bin/python ]; then
+    mv .venv terminal/.venv || exit 1
+  fi
   cd terminal || exit 1
 fi
+if [ ! -f setup.py ]; then
+  echo "Missing setup.py: run setup.sh from a complete Strata checkout or Terminal archive." >&2
+  exit 1
+fi
+# Do not let an unrelated Python installation shadow the private environment.
+PYTHONNOUSERSITE=1; export PYTHONNOUSERSITE
+unset PYTHONHOME PYTHONPATH
 # A bundled Python runtime (the python/ folder of the terminal archive) is used when it is there: nothing to find,
 # install or download. (./setup.sh --setup, --update)
 if [ -x python/bin/python3 ]; then
-  PYTHONNOUSERSITE=1; export PYTHONNOUSERSITE
-  unset PYTHONHOME PYTHONPATH
   exec python/bin/python3 setup.py "$@"
 fi
 # Python 3.10+ that can make a venv WITH pip: Debian/Ubuntu ship `venv` without `ensurepip` (that is the separate
 # python3-venv package), and a venv made without it has no pip
 ok_py() { "$1" -c 'import sys, venv, ensurepip; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; }
-# a .venv from an earlier run that failed half-way has a python but no pip: start it again
-if [ -x .venv/bin/python ] && ! .venv/bin/python -m pip --version >/dev/null 2>&1; then
-  rm -rf .venv
+# A half-installed venv may lack pip. Repair only that case with the interpreter's
+# bundled wheels. Do not load the pip CLI on every launch, or delete a populated
+# (possibly multi-GB ROCm) environment on an unrelated interpreter failure.
+if [ -x .venv/bin/python ]; then
+  .venv/bin/python -I -c '
+import importlib.util, sys
+if sys.prefix == sys.base_prefix or sys.version_info < (3, 10):
+    sys.exit("Expected a private Python 3.10+ virtual environment.")
+if importlib.util.find_spec("pip") is None:
+    import ensurepip
+    ensurepip.bootstrap(upgrade=True, default_pip=True)
+if importlib.util.find_spec("pip.__main__") is None:
+    sys.exit("Incomplete pip installation.")
+' || {
+    echo "Could not start .venv. Repair it or move it aside and retry (Ubuntu/Debian: install python3-venv)." >&2
+    exit 1
+  }
 fi
 if [ ! -x .venv/bin/python ]; then
+  if [ -L .venv ] || [ -e .venv ]; then
+    echo "Existing .venv has no usable Python. Repair it or move it aside and retry." >&2
+    exit 1
+  fi
   # uv's own Python only on NixOS (its Python cannot load pip wheels' libraries), or when asked: STRATA_UV=1.
   # Everywhere else the standard venv stays the default (#662: a silent toolchain change was not wanted).
   UV=""
@@ -75,7 +100,7 @@ if [ ! -x .venv/bin/python ]; then
     "$UV" venv --managed-python --seed --python "$PY" .venv || { echo "Could not create the uv environment in .venv."; exit 1; }
   else
     # a private environment inside this folder (system Python stays untouched; newer distros refuse global pip)
-    $PY -m venv .venv || { rm -rf .venv; echo "could not create .venv: sudo apt install python3-venv"; exit 1; }
+    "$PY" -m venv .venv || { echo "could not create .venv: sudo apt install python3-venv" >&2; exit 1; }
   fi
 fi
 exec .venv/bin/python setup.py "$@"

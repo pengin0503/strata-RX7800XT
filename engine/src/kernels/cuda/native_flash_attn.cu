@@ -41,7 +41,7 @@ constexpr unsigned int kWarpFullMask = 0xffffffffu;
 
 constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
 
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_flash_attn RDNA3/RDNA4 path requires Wave32");
 #endif
 

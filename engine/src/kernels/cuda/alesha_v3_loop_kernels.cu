@@ -16,7 +16,7 @@ constexpr int kBlockThreads = 256;
 constexpr int kNumWarps = kBlockThreads / 32;
 static_assert(kBlockThreads == 256 && kNumWarps == 8, "alesha_v3_loop_kernels assumes 256 threads (8 Wave32 warps)");
 
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "alesha_v3_loop_kernels requires gfx1101 Wave32");
 #endif
 
@@ -210,7 +210,7 @@ __global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_proj_a(const float*
 __global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_proj_b(const float* __restrict__ h_mid,
                                 const float* __restrict__ w_b,
                                 float* __restrict__ delta) {
-    __shared__ alignas(16) float s_mid[kRank];
+    __shared__ __align__(16) float s_mid[kRank];
     const int tid = threadIdx.x;
     for (int r = tid; r < kRank; r += kBlockThreads) s_mid[r] = h_mid[r];
     __syncthreads();

@@ -48,7 +48,7 @@ constexpr unsigned long long kWarpFullMask = 0xffffffffull;
 constexpr unsigned int kWarpFullMask = 0xffffffffu;
 #endif
 
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_gdn_preprocess RDNA3/RDNA4 path requires Wave32");
 #endif
 

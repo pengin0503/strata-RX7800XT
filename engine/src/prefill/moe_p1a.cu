@@ -45,7 +45,7 @@
 namespace strata::prefill::fused::p1a {
 namespace {
 
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "moe_p1a.cu requires RDNA3 Wave32");
 #endif
 

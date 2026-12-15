@@ -10,10 +10,11 @@
  * Each issue is { level, code, key, line, params, message }: `code` and `params` are what the screen translates (src/lib/run-config-issues.ts),
  * `message` is the same sentence in English for logs and the Details of a refused start.
  */
-import { NATIVE_FIELDS } from './native-settings.mjs';
+import { NATIVE_FIELDS, NATIVE_SAMPLING_LIMITS, wholeSamplingField } from './native-settings.mjs';
 import { isHy4 } from './hy4.mjs';
 import { isInkling } from './inkling.mjs';
-import { RX_7800_XT_SAFE_HIP_CAP_MIB, isRx7800Xt } from './windows-gpu.mjs';
+import { reportingOsRuntimeProfile, validateRuntimeEnvForProfile } from './rx7800xt/os-runtime-profile.mjs';
+import { isRx7800Xt } from './windows-gpu.mjs';
 
 /** Every top-level key a run config may carry: what setup writes, what serve/server.py reads, the app's own fields. */
 export const KNOWN_KEYS = new Set([
@@ -32,11 +33,12 @@ const NATIVE_FIELD_MAP = new Map(NATIVE_FIELDS.map(f => [f.id, f]));
 const MANAGED_ARGS = new Set(['--host', '--port', '--api-key']);
 const MANAGED_ARG_PREFIXES = [...MANAGED_ARGS].map(f => `${f}=`);
 const BOOLS = new Set(['open_browser', 'prevent_sleep', 'elastic', 'env_to_user', 'gpus_asked', 'batch_telemetry', 'tool_call_recovery', 'reasoning_loop_recovery', 'inkling_budget_cap']);
-const NUMBERS = { port: [1, 65535], max_queue: [0, 1e6], queue_timeout: [0, 1e6], threads: [1, 4096], elastic_idle_s: [0, 1e7], min_free_vram_mib: [0, 1e7], inkling_thinking_budget: [0, 1e7] };
+const NUMBERS = { port: [1, 65535], max_queue: [0, 4096], queue_timeout: [0.1, 600], threads: [1, 4096], elastic_idle_s: [0, 1e7], min_free_vram_mib: [0, 1e7], inkling_thinking_budget: [0, 1e7] };
 const REASONING = ['low', 'medium', 'high', 'none', 'off'];
 const HY4_REASONING = ['none', 'off', 'high', 'max'];
-const SAMPLING = { temperature: [0, 10], top_p: [0, 1], top_k: [1, 64], min_p: [0, 1], presence_penalty: [-10, 10], repetition_penalty: [0, 10], repeat_penalty: [0, 10], frequency_penalty: [-10, 10], penalty_last_n: [0, 1048576], repeat_last_n: [0, 1048576], seed: [0, 4294967295] };
-const WHOLE = new Set(['top_k', 'penalty_last_n', 'repeat_last_n', 'seed']);
+// The hand-edited file additionally accepts llama.cpp aliases and unsigned 32-bit seeds.
+const SAMPLING = { ...NATIVE_SAMPLING_LIMITS, seed: [1, 4294967295] };
+const SAMPLING_ALIASES = { repeat_penalty: 'repetition_penalty', repeat_last_n: 'penalty_last_n' };
 const TRUTHY_ENV_RE = /^(?:1|true|on|yes)$/i;
 const SAFE_CAP_KEYS = new Set(['elastic_mib', 'vram_segment_mib']);
 
@@ -117,6 +119,16 @@ function validateRunConfig(text, opts) {
   const clean = stripBom(String(text ?? ''));
   const issues = [];
   const add = (level, code, key, params, message) => issues.push({ level, code, key, line: key ? lineOf(clean, key) : null, params, message });
+  const checkNumber = (key, field, n, [min, max], whole = false) => {
+    if (Number.isFinite(n) && n >= min && n <= max && (!whole || Number.isInteger(n))) return;
+    const value = show(n);
+    if (min === Number.MIN_VALUE) {
+      add('error', 'positive-range', key, { key: field, max, value }, `"${field}" must be greater than 0 and at most ${max}, not ${value}.`);
+    } else {
+      add('error', whole ? 'whole-range' : 'number-range', key, { key: field, min, max, value },
+          `"${field}" must be a ${whole ? 'whole ' : ''}number from ${min} to ${max}, not ${value}.`);
+    }
+  };
   let config;
   try { config = JSON.parse(clean); }
   catch (e) {
@@ -133,6 +145,7 @@ function validateRunConfig(text, opts) {
     return { ok: false, issues, config: null };
   }
   const hasRx7800Xt = Boolean((Array.isArray(hardware?.gpus) && hardware.gpus.some(g => g && isRx7800Xt(g))) || isRx7800Xt(hardware));
+  const profile = hasRx7800Xt ? reportingOsRuntimeProfile(opts) : null;
   for (const [key, value] of Object.entries(config)) {
     if (!known.has(key) && !key.startsWith('ui_')) {   // ui_* are the app's own notes in the file (resource profile, picture device)
       const near = nearestKey(key, known);
@@ -149,17 +162,32 @@ function validateRunConfig(text, opts) {
         for (const [name, v] of Object.entries(value)) {
           if (typeof v !== 'string' || name.includes('\0') || v.includes('\0')) add('error', 'env-value', key, { name }, `"env" entry ${name} must be quoted text, for example "1", not ${show(v)}.`);
         }
-        for (const w of checkRx7800XtWin11Env(value)) add(w.level, w.code, w.key, w.params, w.message);
+        if (profile?.platform === 'win32') {
+          for (const w of checkRx7800XtWin11Env(value)) add(w.level, w.code, w.key, w.params, w.message);
+        } else if (profile && typeof value.GPU_MAX_HW_QUEUES === 'string') {
+          // Queue overrides are discouraged on both profiles; Linux does allow HIP graphs.
+          const queue = { GPU_MAX_HW_QUEUES: value.GPU_MAX_HW_QUEUES };
+          for (const v of validateRuntimeEnvForProfile(profile, queue).violations) {
+            add('warning', 'rx7800xt-hip-hw-queues', key, { name: v.key, value: show(v.value) }, v.reasonEn);
+          }
+        }
       }
     } else if (key === 'sampling') {
       if (!value || typeof value !== 'object' || Array.isArray(value)) add('error', 'sampling-type', key, {}, '"sampling" must be an object such as { "temperature": 0.7 }.');
       else for (const [name, n] of Object.entries(value)) {
         if (n === null) continue;
         if (name === 'experimental_speed_projection') { if (typeof n !== 'boolean') add('error', 'bool', key, { key: `sampling.${name}` }, `"sampling.${name}" must be true or false.`); continue; }
-        if (!Object.hasOwn(SAMPLING, name)) { add('warning', 'unknown-key', key, { key: `sampling.${name}`, near: '' }, `"sampling.${name}" is not a setting Strata reads, so it is ignored.`); continue; }
-        const [lo, hi] = SAMPLING[name];
-        const whole = WHOLE.has(name);
-        if (typeof n !== 'number' || !Number.isFinite(n) || n < lo || n > hi || (whole && !Number.isInteger(n))) add('error', whole ? 'whole-range' : 'number-range', key, { key: `sampling.${name}`, min: lo, max: hi, value: show(n) }, `"sampling.${name}" must be ${whole ? 'a whole ' : 'a '}number from ${lo} to ${hi}, not ${show(n)}.`);
+        if (name === 'strata_tune') {
+          if (typeof n !== 'object' || Array.isArray(n)) add('error', 'object', key, { key: 'sampling.strata_tune' }, '"sampling.strata_tune" must be an object.');
+          continue;
+        }
+        const canonical = Object.hasOwn(SAMPLING_ALIASES, name) ? SAMPLING_ALIASES[name] : name;
+        if (name !== canonical && value[canonical] != null) {
+          add('error', 'sampling-alias', key, { alias: name, canonical }, `"${name}" and "${canonical}" are the same setting. Keep only one.`);
+          continue;
+        }
+        if (!Object.hasOwn(SAMPLING, canonical)) { add('warning', 'unknown-key', key, { key: `sampling.${name}`, near: '' }, `"sampling.${name}" is not a setting Strata reads, so it is ignored.`); continue; }
+        checkNumber(key, `sampling.${name}`, n, SAMPLING[canonical], wholeSamplingField(canonical));
       }
     } else if (NATIVE_FIELD_MAP.has(key)) {
       const f = NATIVE_FIELD_MAP.get(key);
@@ -180,16 +208,18 @@ function validateRunConfig(text, opts) {
     } else if (BOOLS.has(key)) {
       if (typeof value !== 'boolean') add('error', 'bool', key, { key, value: show(value) }, `"${key}" must be true or false, not ${show(value)}.`);
     } else if (Object.hasOwn(NUMBERS, key)) {
-      const [lo, hi] = NUMBERS[key];
-      if (typeof value !== 'number' || !Number.isFinite(value) || value < lo || value > hi) add('error', 'number-range', key, { key, min: lo, max: hi, value: show(value) }, `"${key}" must be a number from ${lo} to ${hi}, not ${show(value)}.`);
+      if (key === 'queue_timeout' && config.max_queue == null) add('error', 'requires', key, { key, needs: 'max_queue' }, '"queue_timeout" requires "max_queue".');
+      checkNumber(key, key, value, NUMBERS[key], key === 'max_queue');
     } else if (key === 'reasoning_effort') {
       const allowed = !isInkling(config) && isHy4(config) ? HY4_REASONING : REASONING;
       if (!allowed.includes(value)) add('error', 'choice', key, { key, choices: allowed.join(', '), value: show(value) }, `"reasoning_effort" must be one of ${allowed.join(', ')}, not ${show(value)}.`);
     } else if (key === 'gpu') {
       const ok = Number.isInteger(value) && value >= 0 || Array.isArray(value) && value.length > 0 && value.every(n => Number.isInteger(n) && n >= 0);
       if (!ok) add('error', 'gpu', key, {}, '"gpu" must be a graphics card number such as 0, or a list such as [0, 1].');
-    } else if (hasRx7800Xt && SAFE_CAP_KEYS.has(key) && typeof value === 'number' && Number.isFinite(value) && value > RX_7800_XT_SAFE_HIP_CAP_MIB) {
-      add('warning', 'rx7800xt-safe-hip-cap', key, { key, capMib: RX_7800_XT_SAFE_HIP_CAP_MIB, value: show(value) }, `"${key}" (${value} MiB) exceeds the RX 7800 XT (gfx1101) Windows 11 safe HIP cap of ${RX_7800_XT_SAFE_HIP_CAP_MIB} MiB.`);
+    } else if (profile && SAFE_CAP_KEYS.has(key) && Number.isFinite(value) && value > profile.vramCapMiB) {
+      const capMib = profile.vramCapMiB;
+      add('warning', 'rx7800xt-safe-hip-cap', key, { key, capMib, profile: profile.id, value: show(value) },
+          `"${key}" (${value} MiB) exceeds the RX 7800 XT (gfx1101) safe HIP cap of ${capMib} MiB for ${profile.id}.`);
     }
   }
   const ok = !issues.some(i => i.level === 'error');

@@ -1,6 +1,11 @@
 // Linux, real DirectFile. Bound every case with CTest's timeout: the
 // regressions were waits for completions which could never arrive.
 #include "strata/ngram/ple_reader.hpp"
+#include "strata/ngram/ple_cp2.hpp"
+#include <atomic>
+#include <array>
+#include <cstring>
+#include <thread>
 #include <cstdlib>
 #include <limits>
 #include <algorithm>
@@ -74,5 +79,64 @@ int main(int argc, char** argv) {
             REQUIRE(std::equal(src.begin() + page, src.begin() + 2 * page, dst.begin() + i * page));
         REQUIRE(std::all_of(dst.end() - page, dst.end(), [](uint8_t b) { return b == 0; }));
         rd.close();
+    }
+    if (mode == "worker") {
+        // A RAM-backed open may elide the I/O worker, not the requested
+        // multi-client ticket / statistics contract. Include Swift-width raw
+        // and unaligned CP2-to-FP32 reads, OOB zeroing and reverse collects.
+        constexpr unsigned clients = 6, reps = 256, batch = 16, dim = 128;
+        for (bool cp2 : {false, true}) {
+            const unsigned rb = cp2 ? dim * sizeof(float) : 136u;
+            if (cp2) {
+                unsetenv("STRATA_PLE_RAM_NOPIN");
+                setenv("STRATA_PLE_CP2_PATH", path, 1);
+                constexpr unsigned packed = strata::ngram::ple_cp2_row_bytes(dim);
+                const strata::ngram::PleCp2FileHeader hdr{{'P','L','C','P'}, 1, 4, dim, packed};
+                FILE* f = std::fopen(path, "wb");
+                REQUIRE(f && std::fwrite(&hdr, sizeof hdr, 1, f) == 1);
+                for (unsigned row = 0; row < 4; ++row) {
+                    std::array<uint8_t, packed> raw{};
+                    const float value = static_cast<float>(row + 10);
+                    std::memcpy(raw.data(), &value, sizeof value);
+                    REQUIRE(std::fwrite(raw.data(), raw.size(), 1, f) == 1);
+                    for (unsigned j = 0; j < dim; ++j)
+                        std::memcpy(src.data() + row * rb + j * sizeof value, &value, sizeof value);
+                }
+                REQUIRE(std::fclose(f) == 0);
+            } else {
+                setenv("STRATA_PLE_RAM_NOPIN", "1", 1);
+                setenv("STRATA_PLE_RAM_NOPIN_HEADROOM_MIB", "0", 1);
+            }
+            REQUIRE(rd.open(path, 0, 4, 1, 0, err, true, rb));
+            std::atomic<unsigned> ready{0}, errors{0};
+            std::vector<std::thread> pool;
+            for (unsigned c = 0; c < clients; ++c) pool.emplace_back([&,c]() {
+                std::array<uint8_t, dim * sizeof(float) + 1> out[batch];
+                std::array<PleReader::Ticket, batch> tickets;
+                std::string msg;
+                ++ready;
+                while (ready < clients) std::this_thread::yield();
+                for (unsigned r = 0; r < reps; ++r) {
+                    for (unsigned j = 0; j < batch; ++j) {
+                        const uint32_t row = (c + r + j) % 5;
+                        tickets[j] = rd.issue(&row, 1, out[j].data() + 1);
+                    }
+                    for (unsigned j = batch; j--;) {
+                        const unsigned row = (c + r + j) % 5;
+                        const auto* got = out[j].data() + 1;
+                        if (!rd.collect(tickets[j], msg) ||
+                            (row == 4 ? !std::all_of(got, got + rb, [](uint8_t x) { return x == 0; })
+                                      : std::memcmp(got, src.data() + row * rb, rb) != 0)) ++errors;
+                    }
+                }
+            });
+            for (auto& t : pool) t.join();
+            REQUIRE(errors == 0);
+            auto stats = rd.snapshot();
+            REQUIRE(stats.requests == clients * reps * batch && stats.reads == 0);
+            REQUIRE(!rd.collect(rd.issue(nullptr, 1, dst.data()), err));
+            REQUIRE(!rd.collect(rd.issue(rows, 1, dst.data()), err));
+            rd.close();
+        }
     }
 }

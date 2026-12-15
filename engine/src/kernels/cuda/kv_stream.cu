@@ -390,7 +390,8 @@ __device__ __forceinline__ void copy_page(const Runs& r, long long b, long long 
                         v.w = kv_q4_expand4_u32(w.y >> 16);
                         dst[i] = v;
                     }
-                } else {
+                } else if ((len & 7u) == 0 && (reinterpret_cast<uintptr_t>(src_p) & 3u) == 0 &&
+                           (reinterpret_cast<uintptr_t>(out) & 7u) == 0) {
                     const auto* src = reinterpret_cast<const uint32_t*>(src_p);
                     auto* dst = reinterpret_cast<uint64_t*>(out);
                     for (unsigned i = threadIdx.x; i < len / 8; i += blockDim.x) {
@@ -398,6 +399,14 @@ __device__ __forceinline__ void copy_page(const Runs& r, long long b, long long 
                         const uint32_t lo = kv_q4_expand4_u32(word);
                         const uint32_t hi = kv_q4_expand4_u32(word >> 16);
                         dst[i] = uint64_t(lo) | (uint64_t(hi) << 32);
+                    }
+                } else {
+                    // The x2 append path permits two-byte-aligned subpools.
+                    // Neither a 32-bit load nor a 64-bit store is safe there.
+                    for (unsigned i = threadIdx.x; i < len / 2; i += blockDim.x) {
+                        const uint8_t pair = kvs_nt_load_u8(src_p + i);
+                        out[2 * i] = uint8_t(kv_q4_expand(pair & 15));
+                        out[2 * i + 1] = uint8_t(kv_q4_expand(pair >> 4));
                     }
                 }
                 continue;
@@ -440,7 +449,9 @@ __global__ void STRATA_KVS_LB(128, 4) copy_groups_kernel(KvCopyGroups cg) {
     if (need <= 0) return;
     const int32_t* miss_block = cg.miss_block[g];
     const int32_t* miss_slot = cg.miss_slot[g];
-    const Runs r = cg.runs[g];
+    // Read this immutable group in place. Copying Runs per work-item
+    // causes a 112-byte scratch frame on gfx1101 when indexed by run.
+    const Runs& r = cg.runs[g];
     for (int k = blockIdx.x; k < need; k += gridDim.x) {
         const long long b = miss_block[k], sl = miss_slot[k];
         if (b < 0 || sl < 0) continue;

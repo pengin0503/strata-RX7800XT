@@ -2219,6 +2219,9 @@ def format_scorecard_markdown(sc: Dict[str, Any]) -> str:
 # Download & Optional Q8_0 Quantization
 # ---------------------------------------------------------------------------
 
+_HF_HOST = "huggingface.co"
+
+
 def resolve_hf_download_url(adapter_id: str, *, revision: str = "main") -> str:
     """Resolve the exact HuggingFace resolve URL for a catalog adapter, preserving subpaths."""
     meta = LORA_ALPHA_CATALOG.get(adapter_id)
@@ -2230,7 +2233,7 @@ def resolve_hf_download_url(adapter_id: str, *, revision: str = "main") -> str:
     rev = str(revision or "main").strip("/")
     if not rev or ".." in rev or any(c in rev for c in ("/", "\\", "?", "#", "\x00")) or any(c.isspace() for c in rev):
         raise ValueError(f"Unsafe HuggingFace revision identifier: {revision!r}")
-    return f"https://huggingface.co/{repo}/resolve/{rev}/{hf_file_path}"
+    return f"https://{_HF_HOST}/{repo}/resolve/{rev}/{hf_file_path}"
 
 
 def q8_0_output_path(path: str) -> str:
@@ -2352,25 +2355,48 @@ def _atomic_replace(src, dst, *, patience: float = 5.0) -> None:
             step = min(step * 1.5, 0.25)
 
 
+def _download_origin(url: str) -> Tuple[str, int]:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None:
+        raise ValueError("Refusing non-HTTPS or malformed adapter download URL")
+    return parsed.hostname, 443 if parsed.port is None else parsed.port
+
+
+class _AdapterRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Allow signed CDN links, but keep credentials on the original HTTPS origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        try:
+            target = _download_origin(newurl)
+        except ValueError:
+            fp.close()
+            raise
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None:
+            redirected.remove_header("Authorization")
+            auth = req.get_header("Authorization")
+            if auth and target == _download_origin(req.full_url):
+                redirected.add_unredirected_header("Authorization", auth)
+        return redirected
+
+
 def _download_file_streaming(url: str, dest_path: str) -> int:
     """Download ``url`` to ``dest_path`` atomically via a unique ``.part`` temporary file."""
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme.lower() != "https" or not parsed.hostname:
-        raise ValueError(f"Refusing non-HTTPS or malformed download URL: {url!r}")
+    origin = _download_origin(url)
     parent = os.path.dirname(os.path.abspath(dest_path))
     if parent:
         os.makedirs(parent, exist_ok=True)
     headers = {"User-Agent": "strata-mix-lora-tool/1.0"}
-    host = parsed.hostname.lower()
-    hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_HUB_TOKEN")
-    if hf_token and (host == "huggingface.co" or host.endswith(".huggingface.co")):
-        headers["Authorization"] = f"Bearer {hf_token.strip()}"
     req = urllib.request.Request(url, headers=headers)
+    hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_HUB_TOKEN")
+    if hf_token and origin == (_HF_HOST, 443):
+        req.add_unredirected_header("Authorization", f"Bearer {hf_token.strip()}")
+    opener = urllib.request.build_opener(_AdapterRedirectHandler())
     fd, tmp_path = tempfile.mkstemp(prefix=f".{os.path.basename(dest_path)}.", suffix=".part", dir=parent or ".")
     fd_owned = True
     total = 0
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp, os.fdopen(fd, "wb") as fp:
+        with opener.open(req, timeout=120) as resp, os.fdopen(fd, "wb") as fp:
             fd_owned = False
             expected_len: Optional[int] = None
             raw_cl = resp.headers.get("Content-Length") if getattr(resp, "headers", None) is not None else None

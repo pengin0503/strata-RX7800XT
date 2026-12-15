@@ -105,7 +105,7 @@ constexpr int QK = 256;
 constexpr int BB_Q6K = 210;
 constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
 
-#if defined(__AMDGCN_WAVEFRONT_SIZE)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "rdna_mmvq requires Wave32 on RDNA3/RDNA4");
 #endif
 

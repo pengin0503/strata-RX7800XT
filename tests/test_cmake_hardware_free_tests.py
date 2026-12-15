@@ -82,6 +82,15 @@ class TestCMakeHardwareFreeTests(unittest.TestCase):
             test_rows = [row for row in rows if pathlib.Path(row["file"]).name in
                          {"test_mix_composite_drafter.cpp", "gdn_rolling_test.cpp", "swift_nibble_mirror_test.cpp"}]
             self.assertEqual(len(test_rows), 4)
+            # The mock loader is used by two C++17 tests and a distinct C++20
+            # fixture. Share only builds with the same flags and mock headers.
+            weights = [row for row in rows if row["file"].endswith("/core/weights.cpp")]
+            readers = [row for row in rows if row["file"].endswith("/ngram/ple_reader.cpp")]
+            self.assertEqual(len(weights), 2)
+            self.assertEqual(len(readers), 1)
+            for row in weights:
+                self.assertIn("weight_staging_mock", row["command"])
+            test_rows += weights + readers
             for row in test_rows:
                 self.assertRegex(row["command"], r"-DNDEBUG\b.* -UNDEBUG\b")
 

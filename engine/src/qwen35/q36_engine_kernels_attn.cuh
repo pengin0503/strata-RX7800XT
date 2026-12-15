@@ -1,6 +1,6 @@
 // Included by q36_engine.cu inside anonymous namespace.
 // Dual-backend attention & elementwise kernels: RX 7800 XT (gfx1101, Wave32, ROCm 10.2 / HIP) + CUDA (sm_86+).
-#if defined(__AMDGCN_WAVEFRONT_SIZE)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "q36_engine_kernels_attn requires Wave32 (gfx1101)");
 #endif
 

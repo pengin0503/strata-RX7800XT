@@ -103,10 +103,16 @@ struct StreamGuard {
             s = nullptr;
         }
     }
+    // An exception (e.g. allocating the next file name) can skip the
+    // explicit error exits. Drain before the pinned slots are destroyed,
+    // including the default-stream fallback.
+    bool pending = false;
     ~StreamGuard() {
+        if (pending) (void) sync();
         if (s != nullptr) (void) cudaStreamDestroy(s);
     }
-    cudaError_t sync() const {
+    cudaError_t sync() {
+        pending = false;
         return cudaStreamSynchronize(s);
     }
 };
@@ -485,6 +491,11 @@ bool WeightTable::read_bf16_host(const std::string& name, std::vector<uint16_t>&
 
 bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t arena_bytes, std::string& err,
                        const std::set<std::string>* skip) {
+    // A retry may target the very same arena: exposing the old table
+    // after a failed partial upload would be just as unsafe as the new one.
+    table_.clear();
+    report_ = {};
+    pack_dir_.clear();
     if (arena_base == nullptr && arena_bytes > 0) {
         err = "arena_base is null";
         return false;
@@ -541,6 +552,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         r.kind = (WeightKind) kind;
         rows.push_back(std::move(r));
     }
+    if (std::ferror(idx.f)) { err = "cannot read " + path; return false; }
     idx.close();
 
     if (pool == 0 || rows.empty()) { err = "index.txt has no header or no rows"; return false; }
@@ -570,15 +582,34 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         return false;
     }
     // Validate and plan the kept rows before allocating pinned storage.
-    uint64_t slot_bytes = 0, scratch_bytes = 0;
+    WeightTable next;
+    next.pack_dir_ = pack_dir;
+    uint8_t* dst_base = static_cast<uint8_t*>(arena_base);
+    uint64_t slot_bytes = 0, scratch_bytes = 0, previous_end = 0;
+    bool ordered = true;
     for (size_t row_i = 0; row_i < rows.size(); ++row_i) {
-        if (skipped[row_i]) continue;
         IndexRow& r = rows[row_i];
+        auto entry = next.table_.emplace(r.name, make_weight_ref(r, nullptr, false));
+        if (!entry.second) { err = "index.txt: duplicate tensor " + r.name; return false; }
+        if (skipped[row_i]) continue;
+        if (!file_name(r.file)) { err = r.name + ": unknown pack file id " + std::to_string(r.file); return false; }
         uint64_t end_off = 0;
-        if (add_overflow_u64(r.dst_off, r.dst_bytes, end_off) || end_off > arena_bytes) {
+        if (add_overflow_u64(r.src_off, r.src_bytes, end_off) ||
+            end_off > static_cast<uint64_t>((std::numeric_limits<int64_t>::max)())) {
+            err = r.name + ": source read offset overflow";
+            return false;
+        }
+        if (add_overflow_u64(r.dst_off, r.dst_bytes, end_off) || end_off > pool) {
             err = r.name + ": destination span exceeds arena bounds";
             return false;
         }
+
+        if (r.dst_bytes) {
+            if (r.dst_off < previous_end) ordered = false;
+            previous_end = end_off;
+        }
+        entry.first->second.data = dst_base ? dst_base + r.dst_off : nullptr;
+        entry.first->second.resident = true;
 
         if (r.code_bits != 0 && r.dst_bytes == 0) {
             // plan v0.3 P6: a native pack's row that carries a shape only - the GGUF form must serve it
@@ -658,6 +689,16 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             bad = true;
         }
         if (bad) return false;
+        for (int i = 0; i < n_segs; ++i) {
+            const Seg& seg = segs[i];
+            // A Copy row used to validate its recorded sizes against
+            // themselves. Check the bytes the DMA will actually write.
+            if ((seg.conv == Conv::WidenF16 && seg.src_bytes % sizeof(uint16_t)) ||
+                output_span(seg.conv, seg.src_bytes) != seg.dst_bytes) {
+                err = r.name + ": invalid staging segment width";
+                return false;
+            }
+        }
 
         // Consecutive verbatim planes within one validated tensor are one
         // byte range on both sides. Keep conversion boundaries and row gaps.
@@ -672,6 +713,21 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             slot_bytes = std::max(slot_bytes, output);
             if (seg.conv != Conv::Copy) scratch_bytes = std::max(scratch_bytes, input);
         }
+    }
+
+    // Pack writers emit monotone offsets. Validate other layouts without
+    // changing read order or allocating another index for ordinary packs.
+    if (!ordered) {
+        std::vector<std::pair<uint64_t, uint64_t>> ranges;
+        for (size_t i = 0; i < rows.size(); ++i)
+            if (!skipped[i] && rows[i].dst_bytes)
+                ranges.emplace_back(rows[i].dst_off, rows[i].dst_off + rows[i].dst_bytes);
+        std::sort(ranges.begin(), ranges.end());
+        for (size_t i = 1; i < ranges.size(); ++i)
+            if (ranges[i].first < ranges[i - 1].second) {
+                err = "index.txt: overlapping destination spans";
+                return false;
+            }
     }
 
     // Each in-flight transfer owns its output until its event completes. The
@@ -692,12 +748,8 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     bool slot_busy[2] = {false, false};
     int cur_slot = 0;
 
-    uint8_t* dst_base = (uint8_t*) arena_base;
     FileGuard cur;
     int cur_file = -1;
-    table_.clear();
-    report_ = LoadReport{};
-    pack_dir_ = pack_dir;
 #if !defined(_WIN32)
     const uint64_t prefault_budget = prefault_window_bytes();
 #endif
@@ -720,6 +772,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             return false;
         }
         upload_ms += now_ms() - u0;
+        upload_stream.pending = true;
         slot_busy[cur_slot] = true;
         cur_slot ^= 1;
         batch_bytes = 0;
@@ -727,19 +780,10 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     };
     for (size_t row_i = 0; row_i < rows.size(); ++row_i) {
         const IndexRow& r = rows[row_i];
-        if (skipped[row_i]) {
-            table_[r.name] = make_weight_ref(r, nullptr, false);
-            ++report_.tensors;
-            continue;
-        }
+        if (skipped[row_i]) continue;
         if (r.file != cur_file) {
             if (!flush()) return false;
             const char* fn = file_name(r.file);
-            if (fn == nullptr) {
-                (void) upload_stream.sync();
-                err = r.name + ": unknown pack file id " + std::to_string(r.file);
-                return false;
-            }
             const std::string p = pack_dir + "/" + fn;
             cur.reset(std::fopen(p.c_str(), "rb"));
             if (!cur.f) {
@@ -766,11 +810,6 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         for (int si = 0; si < r.n_segs; ++si) {
             const Seg& s = r.segs[si];
             const bool widening = (s.conv == Conv::WidenF16);
-            if (widening && (s.src_bytes & 1ull)) {
-                (void) upload_stream.sync();
-                err = r.name + ": an fp16 plane with an odd source byte count";
-                return false;
-            }
             uint64_t done = 0;
             while (done < s.src_bytes) {
                 const uint64_t n = std::min(CHUNK, s.src_bytes - done);
@@ -869,12 +908,9 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             }
         }
 
-        table_[r.name] = make_weight_ref(r, dst_base + r.dst_off, true);
-
-        ++report_.tensors;
         if ((r.kind == WeightKind::Bf16InF32 || r.kind == WeightKind::F16InF32) && !r.raw16) {
-            ++report_.re_rounded;
-            report_.bytes_saved += r.src_bytes - r.dst_bytes;
+            ++next.report_.re_rounded;
+            next.report_.bytes_saved += r.src_bytes - r.dst_bytes;
         }
     }
     if (!flush()) return false;
@@ -888,9 +924,11 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     }
     upload_ms += now_ms() - u_tail;
 
-    report_.arena_bytes = pool;
-    report_.read_ms = std::max(0.0, now_ms() - t_read0 - upload_ms);
-    report_.upload_ms = upload_ms;
+    next.report_.tensors = next.table_.size();
+    next.report_.arena_bytes = pool;
+    next.report_.read_ms = std::max(0.0, now_ms() - t_read0 - upload_ms);
+    next.report_.upload_ms = upload_ms;
+    *this = std::move(next);
     return true;
 }
 

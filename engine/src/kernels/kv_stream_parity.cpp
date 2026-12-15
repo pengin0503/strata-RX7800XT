@@ -316,7 +316,16 @@ bool run(int fmt) {
         // Alternate both dispatches on the same live INT8 map. The policy may change placement,
         // but never what attention reads, including partial pages and repeated hits across queries.
         if (fmt == k::kKvInt8) m.hot = batches % 2 ? k::KvHotConfig{8192, 16} : k::KvHotConfig{};
-        k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, fmt, ids, steps, n_q, cap, s, nullptr);
+        // Cover all four pool layouts on both launchers, independently of
+        // the INT8 hot policy above, without doubling the number of windows.
+        if (batches & 2) {
+            k::KvResolveGroups g{};
+            g.ng = 1; g.map[0] = m; g.slots[0] = slots.attn(m.page_table);
+            g.host[0] = host.p; g.fmt[0] = fmt; g.ntok[0] = n_q;
+            k::kv_stream_resolve_groups(g, ids, steps, cap, s, nullptr);
+        } else {
+            k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, fmt, ids, steps, n_q, cap, s, nullptr);
+        }
         k::qsa_decode_attn_batch(q, slots.attn(m.page_table), ids, steps, cap, s, scratch, out_str, n_q, nullptr);
         ck(cudaDeviceSynchronize(), "batch");
         ck(cudaMemcpy(a.data(), out_ref, (size_t) n_q * NH * D * 4, cudaMemcpyDeviceToHost), "a");
@@ -371,9 +380,16 @@ bool run(int fmt) {
         std::fprintf(stderr, "  INT8 hot CLOCK failed a residency, rollback or pressure probe\n");
         ++bad;
     }
-    if (fmt == k::kKvInt8 && !cold_roundtrip(m, ref, slots, host.p, ident, s)) {
-        std::fprintf(stderr, "  INT8/Q4_64 append, restage or refetch mismatch\n");
-        ++bad;
+    if (fmt == k::kKvInt8) {
+        // Match the two-byte alignment accepted by the x2 append kernel.
+        // Keep one aligned pass as well to exercise both copy paths.
+        auto shifted = host.p;
+        shifted.k_q += 2;
+        shifted.v_q += 4;
+        if (!cold_roundtrip(m, ref, slots, host.p, ident, s) || !cold_roundtrip(m, ref, slots, shifted, ident, s)) {
+            std::fprintf(stderr, "  INT8/Q4_64 append, restage or refetch mismatch\n");
+            ++bad;
+        }
     }
     return bad == 0;
 }

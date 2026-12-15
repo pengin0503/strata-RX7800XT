@@ -5,7 +5,7 @@
 
 using namespace dev;
 
-#if defined(__AMDGCN_WAVEFRONT_SIZE)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "ling32_layers_part1 requires Wave32 (gfx1101)");
 #endif
 

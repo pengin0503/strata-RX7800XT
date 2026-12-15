@@ -16,6 +16,8 @@ import {
 import { originalDashboard, mergeOwnReading, rx7800XtHeadroom } from '../server/monitor-dashboard.mjs';
 import { detect, invalidate } from '../server/hardware.mjs';
 import { checkRunConfig, checkAndParseRunConfig, checkRx7800XtWin11Env } from '../server/run-config-check.mjs';
+import { detectOsRuntimeProfile } from '../server/rx7800xt/os-runtime-profile.mjs';
+import { nativeFixture } from './helpers/native-fixture.mjs';
 import { createAutoTune } from '../server/native-autotune.mjs';
 
 test('RX 7800 XT (gfx1101) safe HIP cap constants and device detection', () => {
@@ -98,7 +100,9 @@ test('createWindowsGpuReader expires stale readings after 6 * intervalSec', () =
   reader.stop();
 });
 
-test('monitor-dashboard reports 14848 MiB safeHipCap headroom for RX 7800 XT and omits it for other cards', () => {
+const activeProfile = ['linux', 'win32'].includes(process.platform) ? detectOsRuntimeProfile() : null;
+
+test('monitor-dashboard reports profile-specific safeHipCap headroom for RX 7800 XT and omits it for other cards', () => {
   const rx = { id: 'amd:0', index: 0, vendor: 'amd', name: 'AMD Radeon RX 7800 XT', vramGb: 16, unified: false, backend: 'vulkan' };
   const fallback = { context: { maxTokens: 32768 }, hardware: { gpus: [], vramTotalGb: 16 }, history: [], totals: {}, telemetry: {} };
   const raw = {
@@ -109,11 +113,13 @@ test('monitor-dashboard reports 14848 MiB safeHipCap headroom for RX 7800 XT and
     requests: [],
   };
   const mapped = originalDashboard(raw, { gpus: [rx] }, fallback);
-  assert.equal(mapped.hardware.safeHipCap.capMib, 14848);
-  assert.equal(mapped.hardware.safeHipCap.usedMib, 12288);
-  assert.equal(mapped.hardware.safeHipCap.headroomMib, 2560);
-  assert.equal(mapped.hardware.safeHipCap.headroomGb, 2.5);
-  assert.equal(mapped.hardware.safeHipCap.overCap, false);
+  if (activeProfile) {
+    assert.equal(mapped.hardware.safeHipCap.capMib, activeProfile.vramCapMiB);
+    assert.equal(mapped.hardware.safeHipCap.usedMib, 12288);
+    assert.equal(mapped.hardware.safeHipCap.headroomMib, activeProfile.vramCapMiB - 12288);
+    assert.equal(mapped.hardware.safeHipCap.headroomGb, activeProfile.vramCapGiB - 12);
+    assert.equal(mapped.hardware.safeHipCap.overCap, false);
+  } else assert.equal(mapped.hardware.safeHipCap, undefined);
 
   const other = { id: 'nvidia:0', index: 0, vendor: 'nvidia', name: 'NVIDIA GeForce RTX 4090', vramGb: 24, unified: false, backend: 'cuda' };
   const mappedOther = originalDashboard(raw, { gpus: [other] }, fallback);
@@ -127,7 +133,7 @@ test('monitor-dashboard reports 14848 MiB safeHipCap headroom for RX 7800 XT and
   assert.equal(merged.utilizationPct, 80);
 });
 
-test('hardware.detect annotates RX 7800 XT accelerator with 14848 MiB safe HIP cap', async () => {
+test('hardware.detect annotates RX 7800 XT accelerator with the active profile’s safe HIP cap', async () => {
   const prev = process.env.STRATA_TEST_HARDWARE;
   try {
     invalidate();
@@ -137,8 +143,8 @@ test('hardware.detect annotates RX 7800 XT accelerator with 14848 MiB safe HIP c
       gpus: [{ id: 'amd:0', index: 0, vendor: 'amd', name: 'AMD Radeon RX 7800 XT', vramGb: 16, unified: false, backend: 'vulkan' }],
     });
     const hw = await detect({ force: true });
-    assert.equal(hw.accelerator.safeHipCapMib, 14848);
-    assert.equal(hw.accelerator.safeHipCapGb, 14.5);
+    assert.equal(hw.accelerator.safeHipCapMib, activeProfile?.vramCapMiB);
+    assert.equal(hw.accelerator.safeHipCapGb, activeProfile?.vramCapGiB);
     assert.equal(hw.memory.totalGb, 32);
     assert.equal(hw.verdict.ok, true);
 
@@ -159,13 +165,13 @@ test('hardware.detect annotates RX 7800 XT accelerator with 14848 MiB safe HIP c
 test('run-config-check emits non-blocking Windows 11 RX 7800 XT warnings for GPU_MAX_HW_QUEUES, STRATA_HIP_GRAPH=1, and >14848 MiB caps', () => {
   const safeCfg = JSON.stringify({ env: { STRATA_HIP_GRAPH: '0' }, elastic_mib: 14848 }, null, 2);
   const rxHw = { gpus: [{ name: 'AMD Radeon RX 7800 XT', vendor: 'amd' }] };
-  assert.deepEqual(checkRunConfig(safeCfg, { hardware: rxHw }), { ok: true, issues: [] });
+  assert.deepEqual(checkRunConfig(safeCfg, { hardware: rxHw, platform: 'win32', env: {} }), { ok: true, issues: [] });
 
   const unsafeEnvCfg = JSON.stringify({
     env: { GPU_MAX_HW_QUEUES: '4', STRATA_HIP_GRAPH: '1' },
     elastic_mib: 15360,
   }, null, 2);
-  const checked = checkAndParseRunConfig(unsafeEnvCfg, { hardware: rxHw });
+  const checked = checkAndParseRunConfig(unsafeEnvCfg, { hardware: rxHw, platform: 'win32', env: {} });
   assert.equal(checked.ok, true, 'safety warnings must remain non-blocking');
   assert.ok(checked.config);
   assert.deepEqual(checked.issues.map(i => [i.level, i.code]), [
@@ -180,6 +186,42 @@ test('run-config-check emits non-blocking Windows 11 RX 7800 XT warnings for GPU
 
   assert.equal(checkRx7800XtWin11Env({ STRATA_HIP_GRAPH: '0' }).length, 0);
   assert.equal(checkRx7800XtWin11Env({ GPU_MAX_HW_QUEUES: '2', STRATA_HIP_GRAPH: 'true' }).length, 2);
+});
+
+test('GPU headroom and config warnings follow the same display, headless and WDDM profile', () => {
+  const hardware = { gpus: [{ name: 'AMD Radeon RX 7800 XT' }] };
+  for (const [platform, display, cap] of [['linux', '1', 15360], ['linux', '0', 15872], ['win32', '1', 14848]]) {
+    const opts = { hardware, platform, env: { STRATA_DGPU_DISPLAY: display } };
+    const report = rx7800XtHeadroom(hardware.gpus, 12, opts);
+    assert.equal(report.capMib, cap);
+    assert.equal(report.headroomMib, cap - 12288);
+    const cfg = { env: { STRATA_HIP_GRAPH: '1' }, elastic_mib: cap, vram_segment_mib: cap + 1 };
+    const check = checkRunConfig(JSON.stringify(cfg), opts);
+    assert.equal(check.ok, true);
+    assert.deepEqual(check.issues.map(i => i.code), platform === 'win32'
+      ? ['win11-hip-graph', 'rx7800xt-safe-hip-cap'] : ['rx7800xt-safe-hip-cap']);
+    assert.equal(check.issues.at(-1).params.capMib, cap);
+    assert.equal(check.issues.at(-1).key, 'vram_segment_mib');
+  }
+  const linux = { hardware, platform: 'linux', env: {} };
+  const queue = checkRunConfig('{"env":{"GPU_MAX_HW_QUEUES":"2","STRATA_HIP_GRAPH":"1"}}', linux);
+  assert.equal(queue.ok, true);
+  assert.deepEqual(queue.issues.map(i => i.code), ['rx7800xt-hip-hw-queues']);
+  const bad = { hardware, platform: 'linux', env: { STRATA_OS_PROFILE: 'win11_wddm' } };
+  assert.equal(rx7800XtHeadroom(hardware.gpus, 12, bad), null);
+  assert.deepEqual(checkRunConfig('{"elastic_mib":20000}', bad), { ok: true, issues: [] });
+});
+
+test('native settings file uses the discovered graphics card for non-blocking cap advice', async () => {
+  const f = nativeFixture();
+  try {
+    f.setHardware({ ram_gb: 32, gpus: [{ index: 0, name: 'AMD Radeon RX 7800 XT', vram_gb: 16 }] });
+    await f.control.refresh(true);
+    writeFileSync(join(f.repo, 'strata-iq2_xs.json'), '{"elastic_mib":16000}');
+    const result = f.control.settingsFile('iq2_xs');
+    assert.equal(result.ok, true);
+    assert.equal(result.issues[0]?.params.capMib, activeProfile?.vramCapMiB);
+  } finally { await f.cleanup(); }
 });
 
 test('native-autotune skips duplicate status parses and rejects non-JSON stdout ending in digits', async () => {

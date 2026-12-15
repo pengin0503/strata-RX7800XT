@@ -28,7 +28,7 @@ constexpr int kGdnLdsStride = S + 1;  // +1 float padding (129 dwords, gcd(129, 
 constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
 constexpr float kGdnSubnormalFloor = 1.17549435e-38f;  // FLT_MIN
 
-#if defined(__AMDGCN_WAVEFRONT_SIZE)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "fused_gdn requires Wave32 on RX 7800 XT (gfx1101)");
 #endif
 

@@ -50,7 +50,7 @@ constexpr unsigned int kWarpFullMask = 0xffffffffu;
 constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
 static_assert(0u <= kGfx1101MaxLdsBytes, "native_router LDS exceeds gfx1101 64 KB/CU");
 
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_router RDNA3/RDNA4 path requires Wave32");
 #endif
 

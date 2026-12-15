@@ -26,7 +26,7 @@ constexpr int kLdsNt = 4;     // entries staged simultaneously in LDS
 constexpr int kLdsRb = 64;    // down rows per block
 constexpr int kMaxGridY = 65535;
 
-#if defined(__AMDGCN_WAVEFRONT_SIZE)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "hip_unsloth_dp4a requires RDNA3 Wave32 (gfx1101)");
 #endif
 

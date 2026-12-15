@@ -24,10 +24,11 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -420,7 +421,7 @@ _RE_SPEC_ACCEPT_ONLY = re.compile(
     re.IGNORECASE,
 )
 _RE_VRAM_USED = re.compile(
-    r"(?:PRE-LOAD VRAM|POST-INIT VRAM|dynamic ubatch|Peak VRAM|PEAK VRAM)[^:\n]*?[:=]?\s*(?:used=)?([\d.]+)\s*MiB",
+    r"(?:POST-INIT VRAM|dynamic ubatch|Peak VRAM)[^:\n]*?[:=]?\s*(?:used=)?([\d.]+)\s*MiB",
     re.IGNORECASE,
 )
 _RE_PEAK_VRAM_KV = re.compile(
@@ -746,7 +747,21 @@ def build_super_lora_comparison_cases(
 
 def extract_strata_env_overrides(env: Mapping[str, str]) -> Dict[str, str]:
     """Return sorted ``STRATA_*`` environment variables for display/reporting."""
-    return {k: env[k] for k in sorted(env) if k.startswith("STRATA_")}
+    # Inherited serve credentials are not benchmark parameters.
+    return {
+        k: env[k] for k in sorted(env)
+        if k.startswith("STRATA_") and not k.endswith(("_KEY", "_TOKEN", "_PASSWORD", "_SECRET"))
+    }
+
+
+def _prompt_args(prompt: str) -> Tuple[str, str]:
+    # mix_main.cpp has no text tokenizer: it only consumes --ids / --ids-file.
+    value = (prompt or DEFAULT_PROMPT_IDS).strip()
+    if _CSV_INT_RE.fullmatch(value):
+        return "--ids", ",".join(tok.strip() for tok in value.split(","))
+    if os.path.isfile(value):
+        return "--ids-file", value
+    raise ValueError("--prompt requires comma-separated token IDs or an existing IDs file; raw text is unsupported")
 
 
 def build_bench_command(
@@ -816,14 +831,7 @@ def build_bench_command(
         if idx + 1 < len(serve_plan.argv):
             argv.extend(["--mtp", serve_plan.argv[idx + 1], "--spec", spec_mode])
 
-    prompt_str = (prompt or DEFAULT_PROMPT_IDS).strip()
-    if _CSV_INT_RE.match(prompt_str):
-        normalized_ids = ",".join(tok.strip() for tok in prompt_str.split(",") if tok.strip())
-        argv.extend(["--ids", normalized_ids])
-    elif os.path.isfile(prompt_str):
-        argv.extend(["--ids-file", prompt_str])
-    else:
-        argv.extend(["--prompt", prompt_str])
+    argv.extend(_prompt_args(prompt))
 
     for spec in serve_plan.loras:
         if abs(spec.scale - 1.0) < 1e-6:
@@ -834,16 +842,16 @@ def build_bench_command(
     if dump_logits_path:
         argv.extend(["--dump-logits", dump_logits_path])
 
-    _PROTECTED_INVARIANT_KEYS = frozenset(
-        {"STRATA_DRIVE_TEMP", "STRATA_HC_Q8", "STRATA_KV_FP8", "STRATA_HIP_SAFE_CAP_MIB"}
-    )
     env = dict(serve_plan.env)
     for key, val in case.extra_env:
-        if key in _PROTECTED_INVARIANT_KEYS:
-            continue
         env[str(key)] = str(val)
-    # Re-assert RX 7800 XT hard invariants after any profile env overrides.
-    env.pop("STRATA_DRIVE_TEMP", None)
+    # A profile must not undo the budget step-down or override device identity.
+    unset_env = tuple(dict.fromkeys((*serve_plan.unset_env, "STRATA_DRIVE_TEMP",
+                                     "GPU_MAX_HW_QUEUES", "HSA_OVERRIDE_GFX_VERSION")))
+    for key in unset_env:
+        env.pop(key, None)
+    env["STRATA_MIX_PREFILL_CHUNK"] = str(serve_plan.budget.prefill_chunk)
+    env["STRATA_HIP_SAFE_CAP_MIB"] = str(serve_plan.budget.safe_cap_mib)
     env["STRATA_HC_Q8"] = "0"
     env["STRATA_KV_FP8"] = "0"
 
@@ -851,7 +859,7 @@ def build_bench_command(
         case_name=case.name,
         argv=argv,
         env=env,
-        unset_env=serve_plan.unset_env,
+        unset_env=unset_env,
         budget=serve_plan.budget,
         loras=serve_plan.loras,
         logits_path=dump_logits_path,
@@ -860,15 +868,16 @@ def build_bench_command(
 
 def load_fp32_logits(path: str) -> array.array:
     """Load raw little-endian FP32 logits dumped by ``strata-mix --dump-logits``."""
-    raw = Path(path).read_bytes()
-    if not raw:
-        raise ValueError(f"Logits file is empty: {path}")
-    if len(raw) % 4 != 0:
-        raise ValueError(
-            f"Logits file size ({len(raw)} bytes) is not a multiple of 4 (FP32): {path}"
-        )
-    vals = array.array("f")
-    vals.frombytes(raw)
+    with open(path, "rb") as fp:
+        size = os.fstat(fp.fileno()).st_size
+        if not size:
+            raise ValueError(f"Logits file is empty: {path}")
+        if size % 4:
+            raise ValueError(f"Logits file size ({size} bytes) is not a multiple of 4 (FP32): {path}")
+        # Read straight into the final array: no second vocabulary-sized bytes object.
+        vals = array.array("f", [0]) * (size // 4)
+        if fp.readinto(vals) != size or fp.read(1):
+            raise ValueError(f"Logits file size changed during read: {path}")
     if sys.byteorder != "little":
         vals.byteswap()
     return vals
@@ -933,15 +942,17 @@ def compute_logits_kld(
     exp = math.exp
     sum_exp_b = math.fsum(exp(float(b) - max_b) for b in base_logits)
     sum_exp_c = math.fsum(exp(float(c) - max_c) for c in cand_logits)
-    lse_b = max_b + math.log(sum_exp_b)
-    lse_c = max_c + math.log(sum_exp_c)
+    # Keep the log normalizers shifted. Adding the maximum back first loses
+    # log(n) for tied large FP32 logits, even when both distributions agree.
+    lse_b = math.log(sum_exp_b)
+    lse_c = math.log(sum_exp_c)
 
     def _kld_gen():
         for rb, rc in zip(base_logits, cand_logits):
-            log_p = float(rb) - lse_b
+            log_p = (float(rb) - max_b) - lse_b
             p = exp(log_p)
             if p > 0.0:
-                yield p * (log_p - (float(rc) - lse_c))
+                yield p * (log_p - ((float(rc) - max_c) - lse_c))
 
     kld = math.fsum(_kld_gen())
     if kld < 0.0 and kld > -1e-12:
@@ -2377,7 +2388,7 @@ def build_auto_tune_super_lora_plan(
         "n_gen": n_gen,
         "invariants": {
             "zero_ssd": True,
-            "unset_env": ["STRATA_DRIVE_TEMP"],
+            "unset_env": base_plan["unset_env"],
             "STRATA_HC_Q8": "0",
             "STRATA_KV_FP8": "0",
             "STRATA_HIP_SAFE_CAP_MIB": str(safe_cap),
@@ -3004,6 +3015,83 @@ def render_markdown_report(report: Mapping[str, object]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+@contextmanager
+def _fresh_dump(output: Optional[str], keep: bool) -> Iterator[Tuple[Optional[str], Tuple[int, ...]]]:
+    """A fresh destination for this process only; never read an older run's file."""
+    if not output:
+        yield None, ()
+        return
+    if not keep and hasattr(os, "memfd_create") and os.path.isdir("/proc/self/fd"):
+        # mix_main writes one row and closes the file. Keep that row anonymous
+        # on Linux instead of accumulating a file per sweep point on disk.
+        try:
+            fd = os.memfd_create("strata-mix-logits")
+        except OSError:
+            pass  # restricted runner; use an isolated per-case file instead
+        else:
+            try:
+                yield f"/proc/self/fd/{fd}", (fd,)
+            finally:
+                os.close(fd)
+            return
+    # Same filesystem as a requested output, so publishing is atomic.
+    parent = Path(output).parent if keep else None
+    with tempfile.TemporaryDirectory(prefix=".strata-lora-", dir=parent) as folder:
+        yield str(Path(folder) / Path(output).name), ()
+
+
+def _run_case(
+    plan: BenchCommandPlan,
+    result: BenchCaseResult,
+    baseline: Optional[array.array],
+    *,
+    keep: bool,
+    timeout_s: int,
+) -> Optional[array.array]:
+    """Populate a real case and retain only a validated no-LoRA baseline."""
+    start = time.monotonic()
+    try:
+        with _fresh_dump(plan.logits_path, keep) as (dump, fds):
+            # The report retains the logical output name, not an inherited fd.
+            argv = list(plan.argv)
+            if dump:
+                argv[argv.index("--dump-logits") + 1] = dump
+            start = time.monotonic()
+            proc = subprocess.run(
+                argv, env=plan.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, errors="replace", timeout=timeout_s, check=False, pass_fds=fds,
+            )
+            result.wall_time_s = round(time.monotonic() - start, 3)
+            result.returncode = proc.returncode
+            result.metrics = parse_strata_mix_stdout(proc.stdout or "")
+            if proc.returncode:
+                tail = (proc.stdout or "").strip().splitlines()[-5:]
+                result.error = f"strata-mix exited with code {proc.returncode}: {' | '.join(tail)}"
+            elif dump:
+                if plan.case_name != "base" and baseline is None:
+                    raise ValueError("No valid base logits for this run")
+                values = load_fp32_logits(dump)
+                reference = values if plan.case_name == "base" else baseline
+                comparison = compute_logits_kld(reference, values)
+                if keep:
+                    os.replace(dump, plan.logits_path)
+                result.logits_comparison = comparison
+                if plan.case_name == "base":
+                    return values
+    except subprocess.TimeoutExpired as exc:
+        partial = exc.stdout or ""
+        if isinstance(partial, bytes):
+            partial = partial.decode(errors="replace")
+        result.metrics = parse_strata_mix_stdout(partial)
+        result.error = f"strata-mix timed out after {timeout_s}s"
+    except (OSError, ValueError) as exc:
+        result.error = f"strata-mix benchmark failed: {exc}"
+    if result.returncode is None:
+        result.returncode = -1
+        result.wall_time_s = round(time.monotonic() - start, 3)
+    return None if plan.case_name == "base" else baseline
+
+
 def run_benchmark_suite(
     cases: Sequence[BenchCase],
     *,
@@ -3031,134 +3119,83 @@ def run_benchmark_suite(
     resolved_kv = select_kv_format(n_ctx, kv_format)
     safe_cap = get_safe_cap_mib(canonical_profile)
 
-    temp_ctx: Optional[tempfile.TemporaryDirectory[str]] = None
-    active_logits_dir: Optional[Path] = None
-    if dump_logits:
-        if logits_dir:
-            active_logits_dir = Path(logits_dir)
-            if not dry_run:
-                active_logits_dir.mkdir(parents=True, exist_ok=True)
-        elif dry_run:
-            active_logits_dir = Path("<logits_dir>")
-        else:
-            temp_ctx = tempfile.TemporaryDirectory(prefix="strata_lora_bench_")
-            active_logits_dir = Path(temp_ctx.name)
+    active_logits_dir = Path(logits_dir or "<logits_dir>") if dump_logits else None
+    if active_logits_dir is not None and logits_dir:
+        names = {_RE_SAFE_FILENAME.sub("_", case.name) for case in cases}
+        if len(names) != len(cases):
+            raise ValueError("Benchmark case names collide in --logits-dir after sanitization")
+        if not dry_run:
+            active_logits_dir.mkdir(parents=True, exist_ok=True)
 
     results: List[BenchCaseResult] = []
-    base_logits_file: Optional[str] = None
     base_logits_cache: Optional[array.array] = None
+    for case in cases:
+        logits_path: Optional[str] = None
+        if dump_logits and active_logits_dir is not None:
+            safe_name = _RE_SAFE_FILENAME.sub("_", case.name)
+            logits_path = str(active_logits_dir / f"{safe_name}.logits.bin")
 
-    try:
-        for case in cases:
-            logits_path: Optional[str] = None
-            if dump_logits and active_logits_dir is not None:
-                safe_name = _RE_SAFE_FILENAME.sub("_", case.name)
-                logits_path = str(active_logits_dir / f"{safe_name}.logits.bin")
+        plan = build_bench_command(
+            case,
+            binary_path=binary_path,
+            model_path=model_path,
+            ple_path=ple_path,
+            mtp_path=mtp_path,
+            spec_mode=spec_mode,
+            n_ctx=n_ctx,
+            kv_format=resolved_kv,
+            os_profile=canonical_profile,
+            n_gen=n_gen,
+            prompt=prompt,
+            requested_prefill_chunk=requested_prefill_chunk,
+            use_hip_graph=use_hip_graph,
+            dump_logits_path=logits_path,
+            base_env=base_env if base_env is not None else os.environ,
+        )
 
-            plan = build_bench_command(
-                case,
-                binary_path=binary_path,
-                model_path=model_path,
-                ple_path=ple_path,
-                mtp_path=mtp_path,
-                spec_mode=spec_mode,
-                n_ctx=n_ctx,
-                kv_format=resolved_kv,
-                os_profile=canonical_profile,
-                n_gen=n_gen,
-                prompt=prompt,
-                requested_prefill_chunk=requested_prefill_chunk,
-                use_hip_graph=use_hip_graph,
-                dump_logits_path=logits_path,
-                base_env=base_env if base_env is not None else os.environ,
-            )
+        ps_dict = dict(case.profile_settings)
+        env_ov = extract_strata_env_overrides(plan.env)
+        is_q8_active = (
+            str(ps_dict.get("quantization", "")).upper() == "Q8_0"
+            or str(env_ov.get("STRATA_LORA_Q8_0", "")) == "1"
+        )
+        vram_q8_info = compute_fp16_vs_q8_0_vram(
+            plan.budget.lora_vram_mib,
+            q8_active=is_q8_active,
+        )
+        entry = BenchCaseResult(
+            name=case.name,
+            loras=[
+                {"path": sp.path, "scale": sp.scale, "vram_mib": sp.vram_mib}
+                for sp in plan.loras
+            ],
+            budget=asdict(plan.budget),
+            argv=plan.argv,
+            env_overrides=env_ov,
+            unset_env=list(plan.unset_env),
+            dry_run=dry_run,
+            vram_fp16_vs_q8_0=vram_q8_info,
+            profile_settings=ps_dict,
+        )
 
-            ps_dict = dict(case.profile_settings)
-            env_ov = extract_strata_env_overrides(plan.env)
-            is_q8_active = (
-                str(ps_dict.get("quantization", "")).upper() == "Q8_0"
-                or str(env_ov.get("STRATA_LORA_Q8_0", "")) == "1"
-            )
-            vram_q8_info = compute_fp16_vs_q8_0_vram(
-                plan.budget.lora_vram_mib,
-                q8_active=is_q8_active,
-            )
-            entry = BenchCaseResult(
-                name=case.name,
-                loras=[
-                    {"path": sp.path, "scale": sp.scale, "vram_mib": sp.vram_mib}
-                    for sp in plan.loras
-                ],
-                budget=asdict(plan.budget),
-                argv=plan.argv,
-                env_overrides=env_ov,
-                unset_env=list(plan.unset_env),
-                dry_run=dry_run,
-                vram_fp16_vs_q8_0=vram_q8_info,
-                profile_settings=ps_dict,
-            )
-
-            if dry_run:
-                if case.name == "base":
-                    entry.logits_comparison = LogitsComparison(
-                        vocab_size=0,
-                        kld=0.0,
-                        base_top1=0,
-                        cand_top1=0,
-                        top1_match=True,
-                        max_logit_diff=0.0,
-                        mean_abs_logit_diff=0.0,
-                    )
-                results.append(entry)
-                continue
-
-            t0 = time.monotonic()
-            try:
-                proc = subprocess.run(
-                    plan.argv,
-                    env=plan.env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    timeout=timeout_s,
-                    check=False,
+        if dry_run:
+            if case.name == "base":
+                entry.logits_comparison = LogitsComparison(
+                    vocab_size=0,
+                    kld=0.0,
+                    base_top1=0,
+                    cand_top1=0,
+                    top1_match=True,
+                    max_logit_diff=0.0,
+                    mean_abs_logit_diff=0.0,
                 )
-            except subprocess.TimeoutExpired as exc:
-                entry.wall_time_s = round(time.monotonic() - t0, 3)
-                entry.returncode = -1
-                partial = exc.stdout if isinstance(exc.stdout, str) else ""
-                entry.metrics = parse_strata_mix_stdout(partial)
-                entry.error = f"strata-mix timed out after {timeout_s}s"
-                results.append(entry)
-                continue
-            except OSError as exc:
-                entry.wall_time_s = round(time.monotonic() - t0, 3)
-                entry.returncode = -1
-                entry.error = f"failed to launch strata-mix: {exc}"
-                results.append(entry)
-                continue
-
-            entry.wall_time_s = round(time.monotonic() - t0, 3)
-            entry.returncode = proc.returncode
-            entry.metrics = parse_strata_mix_stdout(proc.stdout or "")
-            if proc.returncode != 0:
-                tail = (proc.stdout or "").strip().splitlines()[-5:]
-                entry.error = f"strata-mix exited with code {proc.returncode}: {' | '.join(tail)}"
-            elif logits_path and os.path.isfile(logits_path):
-                if case.name == "base":
-                    base_logits_file = logits_path
-                    base_logits_cache = load_fp32_logits(base_logits_file)
-                    entry.logits_comparison = compute_logits_kld(base_logits_cache, base_logits_cache)
-                elif base_logits_cache is not None:
-                    cand_arr = load_fp32_logits(logits_path)
-                    entry.logits_comparison = compute_logits_kld(base_logits_cache, cand_arr)
-                elif base_logits_file and os.path.isfile(base_logits_file):
-                    entry.logits_comparison = compare_logits_files(base_logits_file, logits_path)
-
             results.append(entry)
-    finally:
-        if temp_ctx is not None:
-            temp_ctx.cleanup()
+            continue
+
+        base_logits_cache = _run_case(
+            plan, entry, base_logits_cache, keep=bool(logits_dir), timeout_s=timeout_s
+        )
+        results.append(entry)
 
     if results:
         base_res = results[0]
@@ -3208,6 +3245,35 @@ def run_benchmark_suite(
     if super_comp is not None:
         report_dict["super_lora_comparison"] = super_comp
     return report_dict
+
+
+def _case_errors(report: Mapping[str, object], *, rank: bool) -> List[str]:
+    """Never turn missing evidence into zero KLD, a 100% match or a VRAM estimate."""
+    errors: List[str] = []
+    for case in report["cases"]:
+        if case["dry_run"]:
+            continue
+        reason = case["error"]
+        metrics, logits = case["metrics"], case["logits_comparison"]
+        if not reason and case["returncode"] != 0:
+            reason = "engine did not complete"
+        if rank and not reason:
+            if not logits or not logits["vocab_size"] or not _is_finite_number(logits["kld"]):
+                reason = "missing valid logits comparison"
+            elif any(not _is_finite_number(metrics[k]) or metrics[k] <= 0
+                     for k in ("tg_tok_s", "peak_vram_mib")):
+                reason = "missing positive decode speed or observed VRAM"
+            elif metrics["pswpin_delta"] != 0 or metrics["pswpout_delta"] != 0:
+                reason = "missing or nonzero swap counters"
+        if reason:
+            errors.append(f"{case['name']}: {reason}")
+    return errors
+
+
+def _error_summary(errors: Sequence[str]) -> str:
+    if not errors:
+        return ""
+    return "## Benchmark incomplete (no ranking)\n\n" + "".join(f"- {reason}\n" for reason in errors) + "\n"
 
 
 def _write_text_file(path_str: str, content: str) -> None:
@@ -3381,7 +3447,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--prompt",
         default=DEFAULT_PROMPT_IDS,
-        help="Comma-separated token IDs, path to an IDs file, or prompt text.",
+        help="Comma-separated token IDs or a path to an IDs file. Raw text is not tokenized.",
     )
     parser.add_argument(
         "--prefill-chunk",
@@ -3402,7 +3468,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--logits-dir",
         default="",
-        help="Optional directory to keep raw FP32 logit dumps instead of a temp dir.",
+        help="Keep validated FP32 dumps. Default: anonymous Linux memory or a temporary file per case.",
     )
     parser.add_argument(
         "--compare-logits",
@@ -3475,6 +3541,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             _write_text_file(args.md_out, md_text)
         print(md_text, end="")
         return 0
+
+    try:
+        _prompt_args(args.prompt)  # fail before building candidate adapters
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    if not args.dry_run and args.no_dump_logits and (args.auto_tune_super_lora or args.sweep_scales):
+        parser.error("Pareto comparison requires logits; remove --no-dump-logits")
 
     if args.auto_tune_super_lora:
         plan = build_auto_tune_super_lora_plan(
@@ -3550,29 +3624,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if isinstance(c, Mapping)
             }
 
-            def _to_measured(entry: Mapping[str, object]) -> Dict[str, object]:
-                m = entry.get("metrics") if isinstance(entry.get("metrics"), Mapping) else {}
-                b = entry.get("budget") if isinstance(entry.get("budget"), Mapping) else {}
-                lc = entry.get("logits_comparison") if isinstance(entry.get("logits_comparison"), Mapping) else {}
-                vram = m.get("peak_vram_mib")
-                if vram is None:
-                    vram = b.get("estimated_peak_mib", 0.0)
-                vram_f = float(vram)  # type: ignore[arg-type]
+            def _to_measured(entry):
+                m, lc = entry["metrics"], entry["logits_comparison"]
+                vram = m["peak_vram_mib"]
                 return {
-                    "name": str(entry.get("name", "")),
-                    "decode_tok_s": float(m.get("tg_tok_s") or 0.0),  # type: ignore[arg-type]
-                    "vram_mib": vram_f,
-                    "delta_kld": float(lc.get("kld") or 0.0),  # type: ignore[arg-type]
-                    "top1_match_pct": 100.0 if lc.get("top1_match", True) else 0.0,
-                    "vram_headroom_mib": round(safe_cap - vram_f, 2),
+                    "name": entry["name"],
+                    "decode_tok_s": m["tg_tok_s"],
+                    "vram_mib": vram,
+                    "delta_kld": lc["kld"],
+                    "top1_match_pct": 100.0 if lc["top1_match"] else 0.0,
+                    "vram_headroom_mib": safe_cap - vram,
                 }
 
-            if args.auto_tune_preset in by_name:
+            errors = _case_errors(bench_report, rank=True)
+            errors.extend(f"{case.name}: no benchmark result" for case in tune_cases if case.name not in by_name)
+            if errors:
+                payload["errors"] = errors
+            else:
                 unmerged_measured = _to_measured(by_name[args.auto_tune_preset])
                 cand_measured = [
                     _to_measured(by_name[str(c["name"])])
                     for c in plan["candidates"]  # type: ignore[index]
-                    if str(c["name"]) in by_name
                 ]
                 pareto_res = select_super_lora_pareto_winner(
                     unmerged_measured,
@@ -3581,7 +3653,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
                 payload["pareto"] = pareto_res
 
-        md_text = render_auto_tune_report(payload, pareto_res)
+        md_text = _error_summary(payload.get("errors", [])) + render_auto_tune_report(payload, pareto_res)
         json_text = json.dumps(payload, indent=2) + "\n"
         if args.json_out:
             _write_text_file(args.json_out, json_text)
@@ -3591,7 +3663,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(json_text, end="")
         else:
             print(md_text, end="")
-        return 0
+        return int(bool(payload.get("errors")))
 
     cases = build_case_list(
         args.case,
@@ -3654,7 +3726,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     pareto_result: Optional[ParetoFrontierResult] = None
-    if sweep_scale_vectors is not None:
+    errors = _case_errors(report, rank=sweep_scale_vectors is not None)
+    if errors:
+        report["errors"] = errors
+    elif sweep_scale_vectors is not None:
         report_cases = report.get("cases", [])
         assert isinstance(report_cases, Sequence)
         base_entry = report_cases[0] if report_cases else None
@@ -3669,10 +3744,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     entry, base_entry=base_entry if isinstance(base_entry, Mapping) else None
                 )
                 metrics = entry.get("metrics") if isinstance(entry.get("metrics"), Mapping) else {}
-                budget = entry.get("budget") if isinstance(entry.get("budget"), Mapping) else {}
                 vram_val = metrics.get("peak_vram_mib") if isinstance(metrics, Mapping) else None
-                if vram_val is None and isinstance(budget, Mapping):
-                    vram_val = budget.get("estimated_peak_mib")
                 tg_val = metrics.get("tg_tok_s") if isinstance(metrics, Mapping) else None
                 sweep_points.append(
                     ScaleSweepPoint(
@@ -3695,6 +3767,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         md_text = render_compounding_report(report, pareto=pareto_result)
     else:
         md_text = render_markdown_report(report)
+    md_text = _error_summary(errors) + md_text
     json_text = json.dumps(report, indent=2) + "\n"
     if args.json_out:
         _write_text_file(args.json_out, json_text)
@@ -3705,7 +3778,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json_text, end="")
     else:
         print(md_text, end="")
-    return 0
+    return int(bool(errors))
 
 
 if __name__ == "__main__":

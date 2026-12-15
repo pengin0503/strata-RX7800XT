@@ -1,9 +1,8 @@
-#include <cstring>
 // src/kernels/qsa_select_bench.cpp - the prompt path's QSA selection (qsa_select.hpp) timed per stage, block scores
 // (the warp kernel and the fast one: tensor cores, or the FP32 tiled kernel on CUDA below sm_80) and top-k, for a batch of consecutive queries at a given context, and
 // the two scorers compared: score difference and how many selections differ (GPU, synthetic, no model).
 // Usage: qsa_select_bench [context=131072] [queries=256] [reps=10] [capacity_cells]
-// QSA_BENCH_DECODE=check: verify 1..8 decode queries (both key layouts) without timing.
+// QSA_BENCH_DECODE=check: verify 1..8 decode queries (shared, row, slot and grouped keys) without timing.
 // capacity_cells (the engine's --max-context): the score buffers and the top-k dispatch follow the CAPACITY
 // (max_blocks = capacity / 4 + 2), the work follows the context. Default: capacity = context (max_blocks = ctx / 4 + 1).
 #include "strata/kernels/qsa.hpp"
@@ -79,7 +78,7 @@ int main(int argc, char** argv) {
     ck(cudaMalloc(&ids_new, (size_t) (nq * cap) * 4), "malloc");
     const int64_t active = steps[(size_t) ((nq - 1) * k::kStepCount + k::kStepNBid)] + 1;
     if (check_decode) {
-        // Compare both ways the multi kernel sees keys to the independent active-count warp scorer.
+        // Compare all layouts to the independent active-count warp scorer.
         // Different rows use different slices (including a distinct dead key), not aliases of row 0.
         pooled.insert(pooled.end(), q.begin(), q.end());
         const float* shifted = up(pooled);
@@ -91,14 +90,41 @@ int main(int argc, char** argv) {
         }
         std::vector<uint32_t> a(nq * max_blocks), b(a.size());
         std::vector<int32_t> ia(nq * cap), ib(ia.size());
-        for (bool own : {false, true}) {
+        // The distinct/slot variants have one key pair per row. Exercise a
+        // grouped second slot with a nonzero base row and up to seven drafts.
+        enum Layout { Shared, Distinct, Slots, Grouped };
+        for (Layout layout : {Shared, Distinct, Slots, Grouped}) {
             for (auto sc : {sc_old, sc_new}) ck(cudaMemset(sc, 0xff, a.size() * 4), "score sentinel");
             for (auto ids : {ids_old, ids_new}) ck(cudaMemset(ids, 0xff, ia.size() * 4), "id sentinel");
-            if (own) k::qsa_block_scores_rows(rows, d_q, d_steps, nq, max_blocks, s, sc_new, nullptr);
-            else k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, nq, max_blocks, s, sc_new, nullptr);
-            for (int64_t i = 0; i < nq; ++i)
-                k::qsa_block_scores(own ? rows.pooled[i] : d_pooled, own ? rows.dead[i] : d_dead, d_q + i * 512,
+            if (layout == Shared) {
+                k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, nq, max_blocks, s, sc_new, nullptr);
+            } else if (layout == Distinct) {
+                k::qsa_block_scores_rows(rows, d_q, d_steps, nq, max_blocks, s, sc_new, nullptr);
+            } else if (layout == Slots) {
+                if (!k::qsa_block_scores_slots(rows.pooled, rows.dead, d_q, d_steps, nq, max_blocks, s, sc_new, nullptr)) {
+                    std::fprintf(stderr, "decode check requires slot scoring (STRATA_SCORES_MULTI=1)\n");
+                    return 2;
+                }
+            } else {
+                k::QsaScoreGroups groups{};
+                groups.ng = nq > 1 ? 2 : 1;
+                for (int g = 0; g < groups.ng; ++g) {
+                    groups.pooled[g] = rows.pooled[g];
+                    groups.dead[g] = rows.dead[g];
+                    groups.first[g] = g;
+                    groups.ntok[g] = g == 0 ? 1 : int(nq - 1);
+                }
+                if (!k::qsa_block_scores_slot_groups(groups, d_q, d_steps, max_blocks, s, sc_new, nullptr)) {
+                    std::fprintf(stderr, "grouped scorer declined\n");
+                    return 2;
+                }
+            }
+            for (int64_t i = 0; i < nq; ++i) {
+                const int64_t key = layout == Grouped && i > 0 ? 1 : i;
+                k::qsa_block_scores(layout == Shared ? d_pooled : rows.pooled[key],
+                                    layout == Shared ? d_dead : rows.dead[key], d_q + i * 512,
                                     d_steps + i * k::kStepCount, 1, max_blocks, s, sc_old + i * max_blocks, nullptr, active);
+            }
             k::qsa_block_topk_ref(sc_old, d_steps, nq, max_blocks, cap, s, ids_old, nullptr);
             k::qsa_block_topk(sc_new, d_steps, nq, max_blocks, cap, s, ids_new, nullptr);
             ck(cudaMemcpy(a.data(), sc_old, a.size() * 4, cudaMemcpyDeviceToHost), "warp scores");
@@ -110,7 +136,7 @@ int main(int argc, char** argv) {
                 for (int64_t j = 0; j < max_blocks; ++j) {
                     const auto at = i * max_blocks + j;
                     if (a[at] != b[at] || (a[at] == UINT32_MAX) != (j > st[k::kStepNBid])) {
-                        std::fprintf(stderr, "FAIL own=%d row=%d block=%d: %08x vs %08x\n", own, (int)i, (int)j, a[at], b[at]);
+                        std::fprintf(stderr, "FAIL layout=%d row=%d block=%d: %08x vs %08x\n", int(layout), (int)i, (int)j, a[at], b[at]);
                         return 1;
                     }
                 }
@@ -119,13 +145,13 @@ int main(int argc, char** argv) {
                     const int id = ib[at];
                     if (ia[at] != id || (j >= st[k::kStepWidth] ? id != -1 :
                                          id < 0 || id >= st[k::kStepNKv] || (j && id <= ib[at - 1]))) {
-                        std::fprintf(stderr, "FAIL own=%d row=%d id[%d]: %d vs %d\n", own, (int)i, (int)j, ia[at], id);
+                        std::fprintf(stderr, "FAIL layout=%d row=%d id[%d]: %d vs %d\n", int(layout), (int)i, (int)j, ia[at], id);
                         return 1;
                     }
                 }
             }
         }
-        std::puts("PASS: decode scores, chronological ids and padding match for shared and per-row keys");
+        std::puts("PASS: decode scores, chronological ids and padding match for shared, row, slot and grouped keys");
         return 0;
     }
     if (decode) {   // a decode window's call: no block count (block_scores_multi_kernel)

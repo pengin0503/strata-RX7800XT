@@ -1,3 +1,4 @@
+import { reportingOsRuntimeProfile } from './rx7800xt/os-runtime-profile.mjs';
 import { isRx7800Xt, safeHipCapHeadroom } from './windows-gpu.mjs';
 
 const GIB = 1024 ** 3;
@@ -31,10 +32,11 @@ export function mergeOwnReading(engine, own) {
   return merged;
 }
 
-/** Return 14848 MiB safe HIP cap headroom when an RX 7800 XT (gfx1101) is present, otherwise null. */
-export function rx7800XtHeadroom(devices, vramUsedGb) {
+/** Report the active profile’s HIP headroom when an RX 7800 XT (gfx1101) is present, otherwise null. */
+export function rx7800XtHeadroom(devices, vramUsedGb, options) {
   if (!Array.isArray(devices) || !devices.some(isRx7800Xt)) return null;
-  return safeHipCapHeadroom(vramUsedGb);
+  const profile = reportingOsRuntimeProfile(options);
+  return profile ? safeHipCapHeadroom(vramUsedGb, { capMib: profile.vramCapMiB }) : null;
 }
 
 /** Translate the original Strata /metrics dashboard without inventing missing sensors. */

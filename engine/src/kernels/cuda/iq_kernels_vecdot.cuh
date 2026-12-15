@@ -65,6 +65,46 @@ __device__ __forceinline__ uint8_t get_u8_nt_t(const uint8_t* p) {
 #endif
     return *p;
 }
+// 64-bit alignment-safe nontemporal load for 8-byte cold quantized weight payloads (e.g. IQ3_XXS / IQ3_S / IQ4_NL qs).
+template<bool NT = true>
+__device__ __forceinline__ uint64_t get_u64_nt_t(const void* x) {
+    const uint8_t* p = static_cast<const uint8_t*>(x);
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) &&     (defined(__GFX11__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) ||      defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+    if constexpr (NT) {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+        if ((addr & 7u) == 0u) {
+            return __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(p));
+        }
+        if ((addr & 3u) == 0u) {
+            const uint32_t* p32 = reinterpret_cast<const uint32_t*>(p);
+            const uint64_t lo = __builtin_nontemporal_load(p32 + 0);
+            const uint64_t hi = __builtin_nontemporal_load(p32 + 1);
+            return lo | (hi << 32);
+        }
+        const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p);
+        const uint64_t w0 = __builtin_nontemporal_load(p16 + 0);
+        const uint64_t w1 = __builtin_nontemporal_load(p16 + 1);
+        const uint64_t w2 = __builtin_nontemporal_load(p16 + 2);
+        const uint64_t w3 = __builtin_nontemporal_load(p16 + 3);
+        return w0 | (w1 << 16) | (w2 << 32) | (w3 << 48);
+    }
+#endif
+    uint64_t out;
+    __builtin_memcpy(&out, p, sizeof(out));
+    return out;
+}
+// 128-bit nontemporal load for 16-byte aligned cold weight payloads (uses ext_vector_type for Clang NT load compatibility).
+template<bool NT = true>
+__device__ __forceinline__ uint4 get_uint4_nt_t(const uint4* p) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) &&     (defined(__GFX11__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) ||      defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+    if constexpr (NT) {
+        typedef uint32_t iq_u32x4 __attribute__((ext_vector_type(4)));
+        const iq_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const iq_u32x4*>(p));
+        return make_uint4(v[0], v[1], v[2], v[3]);
+    }
+#endif
+    return *p;
+}
 __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     const uint32_t p = __popc(v) & 1;
     const uint32_t s = v ^ p << 7;
@@ -186,13 +226,12 @@ __device__ __forceinline__ float vec_dot_q2_0_q8_1(const void* __restrict__ vbq,
 __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                       const int& kbx, const int& iqs) {
     const block_iq2_xxs* bq2 = (const block_iq2_xxs*) vbq + kbx;
-    const int q2 = get_int_b2_nt_t<true>(bq2->qs, iqs);
-    const uint8_t* aux8 = (const uint8_t*) &q2;
+    const uint32_t q2_u32 = static_cast<uint32_t>(get_int_b2_nt_t<true>(bq2->qs, iqs));
     const uint32_t aux32 = static_cast<uint32_t>(get_int_b2_nt_t<true>(bq2->qs, iqs + 1));
     int sumi = 0;
 #pragma unroll
     for (int k0 = 0; k0 < 8; k0 += 2) {
-        const uint2 grid_pos = ((const uint2*) iq2xxs_grid)[aux8[k0 / 2]];
+        const uint2 grid_pos = ((const uint2*) iq2xxs_grid)[(q2_u32 >> (4 * k0)) & 0xFFu];
 #if defined(__HIP_PLATFORM_AMD__)
         const uint32_t v7 = (aux32 >> (7 * (k0 >> 1))) & 0x7Fu;
         const uint32_t s8 = v7 | ((static_cast<uint32_t>(__popc(v7)) & 1u) << 7);
@@ -223,23 +262,25 @@ __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(const void* __restrict__ v
 __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                      const int& kbx, const int& iqs) {
     const block_iq2_xs* bq2 = (const block_iq2_xs*) vbq + kbx;
-    const int2 q2_packed = make_int2(get_int_b2_nt_t<true>(bq2->qs, iqs + 0), get_int_b2_nt_t<true>(bq2->qs, iqs + 1));
-    const uint16_t* q2 = (const uint16_t*) &q2_packed;
+    const uint64_t q2_64 = get_u64_nt_t<true>(reinterpret_cast<const uint8_t*>(bq2->qs) + 4 * iqs);
+    const uint32_t q2_0 = static_cast<uint32_t>(q2_64);
+    const uint32_t q2_1 = static_cast<uint32_t>(q2_64 >> 32);
     const int ls0 = bq2->scales[iqs / 2] & 0x0F;
     const int ls1 = bq2->scales[iqs / 2] >> 4;
     int sumi0 = 0, sumi1 = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
-        const uint2 grid_pos = ((const uint2*) iq2xs_grid)[q2[l0 / 2] & 0x1FF];
+        const uint32_t q2_w = (((l0 < 4) ? q2_0 : q2_1) >> ((l0 & 2) * 8)) & 0xFFFFu;
+        const uint2 grid_pos = ((const uint2*) iq2xs_grid)[q2_w & 0x1FFu];
 #if defined(__HIP_PLATFORM_AMD__)
-        const uint32_t v7 = static_cast<uint32_t>(q2[l0 / 2] >> 9) & 0x7Fu;
+        const uint32_t v7 = (q2_w >> 9) & 0x7Fu;
         const uint32_t s8 = v7 | ((static_cast<uint32_t>(__popc(v7)) & 1u) << 7);
         const int grid_l = iq_sign_negate_4_any(grid_pos.x, s8 & 0xFu);
         const int grid_h = iq_sign_negate_4_any(grid_pos.y, s8 >> 4);
         const int u0 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 0);
         const int u1 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 1);
 #else
-        const uint32_t signs = unpack_ksigns(q2[l0 / 2] >> 9);
+        const uint32_t signs = unpack_ksigns(q2_w >> 9);
         const int signs0 = __vcmpne4(signs & 0x08040201, 0);
         const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
         const int u0 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 0);
@@ -263,24 +304,23 @@ __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(const void* __restrict__ vb
 __device__ __forceinline__ float vec_dot_iq2_s_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                     const int& kbx, const int& iqs) {
     const block_iq2_s* bq2 = (const block_iq2_s*) vbq + kbx;
-    const int qs_packed = get_int_b2_nt_t<true>(bq2->qs, iqs / 2);
-    const uint8_t* qs = (const uint8_t*) &qs_packed;
+    const uint32_t qs_u32 = static_cast<uint32_t>(get_int_b2_nt_t<true>(bq2->qs, iqs / 2));
     const int qh = get_u8_nt_t<true>(bq2->qh + iqs / 2);
-    const int signs_packed_32 = get_int_b2_nt_t<true>(bq2->qs, QK_K / 32 + iqs / 2);
-    const uint8_t* signs_packed_8 = (const uint8_t*) &signs_packed_32;
+    const uint32_t signs_u32 = static_cast<uint32_t>(get_int_b2_nt_t<true>(bq2->qs, QK_K / 32 + iqs / 2));
     const int ls0 = bq2->scales[iqs / 2] & 0x0F;
     const int ls1 = bq2->scales[iqs / 2] >> 4;
     int sumi0 = 0, sumi1 = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
-        const int* grid_pos = (const int*) (iq2s_grid + (qs[l0 / 2] | ((qh << (8 - l0)) & 0x300)));
+        const uint32_t qs_b = (qs_u32 >> (4 * l0)) & 0xFFu;
+        const int* grid_pos = (const int*) (iq2s_grid + (qs_b | ((qh << (8 - l0)) & 0x300)));
+        const uint32_t s8 = (signs_u32 >> (4 * l0)) & 0xFFu;
 #if defined(__HIP_PLATFORM_AMD__)
-        const uint32_t s8 = signs_packed_8[l0 / 2];
         const int grid_l = iq_sign_negate_4_any(static_cast<uint32_t>(grid_pos[0]), s8 & 0xFu);
         const int grid_h = iq_sign_negate_4_any(static_cast<uint32_t>(grid_pos[1]), s8 >> 4);
 #else
-        const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0x00000000);
-        const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17), 0x00000000);
+        const int signs0 = __vcmpne4(((s8 & 0x03) << 7) | ((s8 & 0x0C) << 21), 0x00000000);
+        const int signs1 = __vcmpne4(((s8 & 0x30) << 3) | ((s8 & 0xC0) << 17), 0x00000000);
         const int grid_l = __vsub4(grid_pos[0] ^ signs0, signs0);
         const int grid_h = __vsub4(grid_pos[1] ^ signs1, signs1);
 #endif
@@ -302,13 +342,17 @@ __device__ __forceinline__ float vec_dot_iq2_s_q8_1(const void* __restrict__ vbq
 __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                       const int& kbx, const int& iqs) {
     const block_iq3_xxs* bq3 = (const block_iq3_xxs*) vbq + kbx;
-    const int2 q3_packed = make_int2(get_int_b2_nt_t<true>(bq3->qs, iqs), get_int_b2_nt_t<true>(bq3->qs, iqs + 1));
-    const uint8_t* q3 = (const uint8_t*) &q3_packed;
+    const uint64_t q3_64 = get_u64_nt_t<true>(bq3->qs + 4 * iqs);
+    const uint32_t q3_0 = static_cast<uint32_t>(q3_64);
+    const uint32_t q3_1 = static_cast<uint32_t>(q3_64 >> 32);
     const uint32_t aux32 = static_cast<uint32_t>(get_int_b2_nt_t<true>(bq3->qs, QK_K / 16 + iqs / 2));
     int sumi = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
-        const int2 grid_pos = make_int2(iq3xxs_grid[q3[l0 + 0]], iq3xxs_grid[q3[l0 + 1]]);
+        const uint32_t qword = (l0 < 4) ? q3_0 : q3_1;
+        const int bshift = (l0 & 2) * 8;
+        const int2 grid_pos = make_int2(iq3xxs_grid[(qword >> bshift) & 0xFFu],
+                                        iq3xxs_grid[(qword >> (bshift + 8)) & 0xFFu]);
 #if defined(__HIP_PLATFORM_AMD__)
         const uint32_t v7 = (aux32 >> (7 * (l0 >> 1))) & 0x7Fu;
         const uint32_t s8 = v7 | ((static_cast<uint32_t>(__popc(v7)) & 1u) << 7);
@@ -337,23 +381,25 @@ __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(const void* __restrict__ v
 __device__ __forceinline__ float vec_dot_iq3_s_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                     const int& kbx, const int& iqs) {
     const block_iq3_s* bq3 = (const block_iq3_s*) vbq + kbx;
-    const int2 qs_packed = make_int2(get_int_b2_nt_t<true>(bq3->qs, iqs + 0), get_int_b2_nt_t<true>(bq3->qs, iqs + 1));
-    const uint8_t* qs = (const uint8_t*) &qs_packed;
+    const uint64_t qs_64 = get_u64_nt_t<true>(bq3->qs + 4 * iqs);
+    const uint32_t qs_0 = static_cast<uint32_t>(qs_64);
+    const uint32_t qs_1 = static_cast<uint32_t>(qs_64 >> 32);
     const int qh = get_u8_nt_t<true>(bq3->qh + iqs / 2);
-    const int signs_packed_32 = get_int_b2_nt_t<true>(bq3->signs, iqs / 2);
-    const uint8_t* signs_packed_8 = (const uint8_t*) &signs_packed_32;
+    const uint32_t signs_u32 = static_cast<uint32_t>(get_int_b2_nt_t<true>(bq3->signs, iqs / 2));
     int sumi = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
-        const int2 grid_pos = make_int2(iq3s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
-                                        iq3s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
+        const uint32_t qw = (l0 < 4) ? qs_0 : qs_1;
+        const int bshift = (l0 & 2) * 8;
+        const int2 grid_pos = make_int2(iq3s_grid[((qw >> bshift) & 0xFFu) | ((qh << (8 - l0)) & 0x100)],
+                                        iq3s_grid[((qw >> (bshift + 8)) & 0xFFu) | ((qh << (7 - l0)) & 0x100)]);
+        const uint32_t s8 = (signs_u32 >> (4 * l0)) & 0xFFu;
 #if defined(__HIP_PLATFORM_AMD__)
-        const uint32_t s8 = signs_packed_8[l0 / 2];
         const int grid_l = iq_sign_negate_4_odd(static_cast<uint32_t>(grid_pos.x), s8 & 0xFu);
         const int grid_h = iq_sign_negate_4_odd(static_cast<uint32_t>(grid_pos.y), s8 >> 4);
 #else
-        const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0x00000000);
-        const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17), 0x00000000);
+        const int signs0 = __vcmpne4(((s8 & 0x03) << 7) | ((s8 & 0x0C) << 21), 0x00000000);
+        const int signs1 = __vcmpne4(((s8 & 0x30) << 3) | ((s8 & 0xC0) << 17), 0x00000000);
         const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
         const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
 #endif
@@ -370,14 +416,15 @@ __device__ __forceinline__ float vec_dot_iq3_s_q8_1(const void* __restrict__ vbq
 __device__ __forceinline__ float vec_dot_iq1_m_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                     const int& kbx, const int& iqs) {
     const block_iq1_m* bq1 = (const block_iq1_m*) vbq + kbx;
-    const int qs_packed = get_int_b4_nt_t<true>(bq1->qs, iqs);
-    const uint8_t* qs = (const uint8_t*) &qs_packed;
+    const uint32_t qs_u32 = static_cast<uint32_t>(get_int_b4_nt_t<true>(bq1->qs, iqs));
+    const uint32_t qh0 = get_u8_nt_t<true>(bq1->qh + 2 * iqs + 0);
+    const uint32_t qh1 = get_u8_nt_t<true>(bq1->qh + 2 * iqs + 1);
     int sumi[2] = {0, 0};
     float sumf[2] = {0.0f, 0.0f};
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
-        const int qhl = get_u8_nt_t<true>(bq1->qh + 2 * iqs + l0 / 4) >> (4 * ((l0 / 2) % 2));
-        const int grid = iq1s_grid_gpu[qs[l0 / 2] | ((qhl & 0x07) << 8)];
+        const int qhl = static_cast<int>(((l0 < 4) ? qh0 : qh1) >> (4 * ((l0 / 2) % 2)));
+        const int grid = iq1s_grid_gpu[((qs_u32 >> (4 * l0)) & 0xFFu) | ((qhl & 0x07) << 8)];
         const int grid0 = (grid >> 0) & 0x0F0F0F0F;
         const int grid1 = (grid >> 4) & 0x0F0F0F0F;
         const int u0 = get_int_b4(bq8_1[iqs].qs, l0 + 0);
@@ -960,10 +1007,10 @@ __device__ __forceinline__ void tqp_states8(const uint8_t* __restrict__ qs, int 
 #pragma unroll
     for (int j = 0; j < NW; ++j) {
         const int idx0 = pidx + j;
-        w |= (uint64_t) qs[idx0 < NB ? idx0 : idx0 - NB] << (8 * j);
+        w |= (uint64_t) get_u8_nt_t<true>(qs + (idx0 < NB ? idx0 : idx0 - NB)) << (8 * j);
     }
     const int i8 = pidx + 8;
-    const uint32_t hi = K == 7 ? (uint32_t) qs[i8 < NB ? i8 : i8 - NB] : 0u;   // the 65th bit
+    const uint32_t hi = K == 7 ? (uint32_t) get_u8_nt_t<true>(qs + (i8 < NB ? i8 : i8 - NB)) : 0u;   // the 65th bit
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int sh = (7 - i) * K;                               // 0 .. 7K (<= 49)
@@ -983,7 +1030,7 @@ __device__ __forceinline__ void tqp_states8_cheap(const uint8_t* __restrict__ qs
         const uint32_t i0 = off >> 3;
         const uint32_t i1 = i0 + 1 < (uint32_t) NB ? i0 + 1 : 0;
         const uint32_t i2 = i1 + 1 < (uint32_t) NB ? i1 + 1 : 0;
-        const uint32_t w = (uint32_t) qs[i0] | ((uint32_t) qs[i1] << 8) | ((uint32_t) qs[i2] << 16);
+        const uint32_t w = (uint32_t) get_u8_nt_t<true>(qs + i0) | ((uint32_t) get_u8_nt_t<true>(qs + i1) << 8) | ((uint32_t) get_u8_nt_t<true>(qs + i2) << 16);
         s[i] = (w >> (off & 7)) & 0xFFFFu;
     }
 }

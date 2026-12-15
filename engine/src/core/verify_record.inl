@@ -129,6 +129,40 @@ inline bool vr_env_df_ple() noexcept {
     return v != 0;
 }
 
+inline bool vr_device_is_gfx1101() noexcept {
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    static strata::core::PerDeviceFlag<> gfx1101_dev;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return gfx1101_dev.get(dev, [](int d) {
+        cudaDeviceProp p;
+        return cudaGetDeviceProperties(&p, d) == cudaSuccess &&
+               strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101");
+    });
+#else
+    return false;
+#endif
+}
+
+// Unified gfx1101 Wave 2 super-fusion dispatch gate (default ON on gfx1101, OFF elsewhere).
+// Parsed lock-free via std::atomic + std::strtol (never static const getenv or atoi).
+inline bool vr_env_gfx11_verify_superfuse_wire() noexcept {
+    static std::atomic<int> cache{-1};
+    int v = cache.load(std::memory_order_relaxed);
+    if (v >= 0) return v != 0;
+    const char* e = std::getenv("STRATA_GFX11_VERIFY_SUPERFUSE_WIRE");
+    if (e == nullptr || *e == '\0') {
+        v = vr_device_is_gfx1101() ? 1 : 0;
+    } else {
+        v = (vr_parse_long(e, 0L) != 0L) ? 1 : 0;
+    }
+    cache.store(v, std::memory_order_relaxed);
+    return v != 0;
+}
+
 #if !defined(STRATA_USE_HIP)
 // -1 => unset or negative (use device_is_sm75()), 0 => off, 1 => on
 inline int vr_env_qil() noexcept {
@@ -451,6 +485,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
     const auto& rscale = rope_scaling();
     const bool fuse_nr_hd = nat_qsa && nat_rope && native_norm_rope_usable((int) HD, (int) s.n_rot);
     const bool fuse_nr_id = nat_qsa && nat_rope && native_norm_rope_usable((int) ID, (int) s.n_rot);
+    const bool gfx11_superfuse_wire = vr_env_gfx11_verify_superfuse_wire();
+    const bool gfx11_hc_superfuse = gfx11_superfuse_wire && strata::kernels::hc_gfx11_superfuse_enabled();
+    const bool gfx11_mmvq_superfuse = gfx11_superfuse_wire && strata::kernels::native_mmvq_superfuse_enabled();
+    const bool gfx11_router_superfuse = gfx11_superfuse_wire && strata::kernels::gfx11_fused_router_gemv_enabled();
+    const bool gfx11_moe_dedup_wave = gfx11_superfuse_wire && strata::kernels::gfx11_moe_dedup_wave_enabled();
+    strata::dispatch::notef("win gfx11_superfuse=%ld hc=%ld mmvq=%ld router=%ld moe_dedup=%ld",
+                            (long) gfx11_superfuse_wire, (long) gfx11_hc_superfuse, (long) gfx11_mmvq_superfuse,
+                            (long) gfx11_router_superfuse, (long) gfx11_moe_dedup_wave);
 
     // ---------------------------------------------------------------- pre(l, group): up to the ring
     auto pre = [&](int64_t l, int grp, int64_t step_idx, bool clear_pending = false) -> bool {
@@ -574,7 +616,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
             pending = false;
         }
         auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
-            strata::dispatch::notef("hc read: weights Q8_0 copies=%ld (0 = bf16 rows), half=%ld, qfuse=%ld", (long) (wd[half]->hc_q8 != nullptr), (long) half, (long) (qcnt_ != nullptr));
+            strata::dispatch::notef("hc read: weights Q8_0 copies=%ld (0 = bf16 rows), half=%ld, qfuse=%ld, hc_superfuse=%ld",
+                                    (long) (wd[half]->hc_q8 != nullptr), (long) half, (long) (qcnt_ != nullptr), (long) gfx11_hc_superfuse);
             FusedGrArgs fa[kFusedGrWideT];
             const auto* w_norm_p = (const float*) wn[half]->data;
             const auto* w_down_p = (const uint16_t*) wd[half]->data;
@@ -599,7 +642,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
                 a.s_down = s_down_v; a.s_up = s_up_v;
                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
                 a.inject_out = inj_out + t * HC; a.mixed = mixed_ + t * N;
-                if (write_q8) {   // S26 STRATA_QFUSE: the consumer's q8_1 image written by the read itself
+                a.wave32_layout = nullptr;
+                // Keep FP32 mixed_ live for BF16 GDN/QSA/router consumers while emitting q8_1 directly when write_q8 is active.
+                a.skip_fp32_mixed_write = false;
+                if (write_q8) {   // S26 STRATA_QFUSE / gfx1101 HC superfuse: consumer's q8_1 written by the read itself
                     a.q8_cnt = qcnt_;
                     if (half == 0) a.q8_mixed = xq_ + (size_t) (t - tb) * q8_row_bytes;
                     else if (write_q8_nat) a.q8_mixed = nat_xq_ + (size_t) t * q8_row_bytes;
@@ -694,7 +740,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
                     note_prio_tail(side_, 1);
                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the GDN gates' branch could not join"; return false; }
                 }
-                if (!q8_attn) quant_in(xm, (int) N);
+                bool qkv_z_fused = false;
+                bool gdn_xm_quantized = q8_attn;
+                if (!side_proj && !br && gfx11_mmvq_superfuse && wqkv->native_type == wg->native_type) {
+                    strata::kernels::NativeMmvqSuperfuseDesc gdn_sf{};
+                    gdn_sf.proj[0] = {wqkv->native_type, (int) C, wqkv->native_data, qkv + (size_t) tb * C};
+                    gdn_sf.proj[1] = {wg->native_type, (int) ZV, wg->native_data, z_ + (size_t) tb * ZV};
+                    gdn_sf.count = 2;
+                    gdn_sf.x_q8_1 = q8_attn ? (const void*) xq_ : nullptr;
+                    gdn_sf.x_f32 = q8_attn ? nullptr : xm;
+                    gdn_sf.epilogue = strata::kernels::MmvqSuperfuseEpilogue::kStoreFp32;
+                    qkv_z_fused = strata::kernels::native_mmvq_superfuse(gdn_sf, (int) N, n, cs) == 3u;
+                }
+                if (!qkv_z_fused && !gdn_xm_quantized) {
+                    quant_in(xm, (int) N);
+                    gdn_xm_quantized = true;
+                }
                 if (side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
                     // the branch reads F4's interleaved copy too (written on cs before the fork; bitwise native_mmvq's
                     // output), and qkv is recorded before the branch's launch, so its grid is dispatched first and the
@@ -725,8 +786,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
                 strata::dispatch::notef("gdn layer: conv+ab fused=%ld batch_rows=%ld", (long) fuse_ab, (long) batch_rec_);
                 // The serial path owns both outputs until the recurrence. Neither conv nor
                 // the alpha/beta projection touches z. Never move a side-stream producer.
-                bool qkv_z_fused = false;
-                if (!side_proj && !br && wqkv->native_type == wg->native_type) {
+                if (!qkv_z_fused && !side_proj && !br && wqkv->native_type == wg->native_type) {
                     const strata::kernels::NativeMmvqProjection p[] = {
                         {wqkv->native_type, (int) C, wqkv->native_data, qkv + (size_t) tb * C},
                         {wg->native_type, (int) ZV, wg->native_data, z_ + (size_t) tb * ZV}};

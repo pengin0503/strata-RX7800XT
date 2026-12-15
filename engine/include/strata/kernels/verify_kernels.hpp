@@ -297,4 +297,63 @@ void lm_head_lora_apply_gpu(const float* d_mixed, float* d_logits, const void* d
                             float* d_z, int T, int rank, int n_embd, int n_vocab, float eff_scale,
                             bool is_f16, void* stream);
 
+
+/// Maximum verified tokens carried in a single DeviceVerifyCommitMailbox round.
+inline constexpr int kVerifyMailboxMaxTokens = 16;
+static_assert(kVerifyLongT <= kVerifyMailboxMaxTokens,
+              "DeviceVerifyCommitMailbox must hold at least kVerifyLongT tokens");
+
+/// Bitmask flags for DeviceVerifyCommitMailbox::flags.
+enum VerifyCommitMailboxFlags : uint32_t {
+    kMailboxFlagNone = 0u,
+    /// Explicit host-visible commit epoch: kernel issues __threadfence_system()
+    /// before publishing host_visible_epoch.
+    kMailboxFlagHostVisibleEpoch = 1u << 0,
+    /// Mailbox reset / re-capture barrier marker.
+    kMailboxFlagReset = 1u << 1,
+    /// Executed through non-graph fallback stream path.
+    kMailboxFlagFallbackHostSync = 1u << 2,
+};
+
+/// Priority A (gfx1101 GPU Execution Substrate Overhaul):
+/// Cache-line-aligned (64B) device-resident verify -> accept/commit -> MTP draft-seed
+/// mailbox & control block. Keeps verified tokens, accepted count, next-step position/slot
+/// offset, MTP draft seed token, and monotonic epoch counter GPU-resident without blocking
+/// host syncs per decode round.
+struct alignas(64) DeviceVerifyCommitMailbox {
+    // Cache line 0 (64 bytes): verified token IDs for up to 16 tokens in the verify window.
+    int32_t verified_tokens[kVerifyMailboxMaxTokens];
+
+    // Cache line 1 (64 bytes): commit metadata, next-step position/slot offset,
+    // MTP draft seed token, and monotonic epoch counters.
+    int32_t accepted_count;          ///< number of accepted tokens in this round (1..T)
+    int32_t next_slot_offset;        ///< next-step KV/GDN/slot offset
+    int32_t mtp_draft_seed_token;    ///< verified_tokens[accepted_count - 1] seeded into MTP draft step 0
+    uint32_t flags;                  ///< VerifyCommitMailboxFlags bitmask
+    int64_t next_pos;                ///< next-step sequence position (pos0 + accepted_count)
+    uint64_t epoch;                  ///< monotonic device-side commit epoch counter
+    uint64_t host_visible_epoch;     ///< monotonic epoch published with __threadfence_system() on explicit host sync
+    int32_t commit_words[2];         ///< mirrored [n_keep, n_keep - 1] for device-resident commit consumers
+    uint32_t reserved[4];            ///< explicit padding to 128-byte (2 x 64B cache-line) boundary
+};
+static_assert(alignof(DeviceVerifyCommitMailbox) == 64,
+              "DeviceVerifyCommitMailbox must be 64-byte cache-line aligned");
+static_assert(sizeof(DeviceVerifyCommitMailbox) == 128,
+              "DeviceVerifyCommitMailbox must span exactly two 64-byte cache lines");
+
+/// Strictly single-workgroup Wave32 fused verify -> commit -> MTP draft-seed mailbox kernel.
+/// Zero cross-workgroup global barrier deadlock risk; issues __threadfence_system() ONLY when
+/// `host_visible_commit` is true. Safe for HIP Graph / CUDA Graph capture.
+void verify_commit_seed_mailbox(DeviceVerifyCommitMailbox* mailbox,
+                                const int32_t* verified_tokens,
+                                const int32_t* n_keep_dev,
+                                int n_keep_host,
+                                int n_tok,
+                                int64_t pos0,
+                                int32_t slot_offset_base,
+                                int32_t* commit_words_dst,
+                                int32_t* mtp_seed_tok_dst,
+                                bool host_visible_commit,
+                                void* stream);
+
 }  // namespace strata::kernels

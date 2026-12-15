@@ -22,6 +22,7 @@
 // (Written when nothing consumed the slots yet and `--expert-cache` defaulted to 0; setup's configs use `auto`.)
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -82,6 +83,189 @@ size_t device_free_bytes();
 
 /// One piece of an expert blob that lives contiguously in a source's own memory: `n` bytes at `p`, to land `at` bytes into the blob.
 struct BlobPart { const uint8_t* p; uint64_t n; uint64_t at; };
+
+/// Priority A (Lane 5): Reclaimable prefill-scratch VMM accounting hooks (defined in vmm.cpp).
+uint64_t vmm_live_bytes() noexcept;
+uint64_t vmm_prefill_scratch_live_bytes() noexcept;
+bool vmm_prefill_scratch_reserve_bytes(uint64_t bytes) noexcept;
+void vmm_prefill_scratch_reclaim_bytes(uint64_t bytes) noexcept;
+
+/// Priority A (Lane 5): Explicit expert hit/miss PCIe exposure telemetry.
+/// Tracks miss count, exposed PCIe transfer bytes, and overlapped vs. stalled miss breakdown.
+struct ExpertMissExposureStats {
+    uint64_t hit_count = 0ull;
+    uint64_t miss_count = 0ull;
+    uint64_t overlapped_miss_count = 0ull;
+    uint64_t stalled_miss_count = 0ull;
+    uint64_t exposed_pcie_bytes = 0ull;
+    uint64_t overlapped_pcie_bytes = 0ull;
+    uint64_t stalled_pcie_bytes = 0ull;
+    uint64_t total_hit_bytes = 0ull;
+
+    double hit_rate() const noexcept {
+        const uint64_t total = hit_count + miss_count;
+        return total > 0ull ? static_cast<double>(hit_count) / static_cast<double>(total) : 0.0;
+    }
+
+    double stalled_miss_ratio() const noexcept {
+        return miss_count > 0ull ? static_cast<double>(stalled_miss_count) / static_cast<double>(miss_count) : 0.0;
+    }
+};
+
+/// Lock-free atomic tracker for expert hit/miss PCIe exposure counters.
+class ExpertMissExposureTracker {
+public:
+    void record_hit(uint64_t bytes = 0ull) noexcept {
+        hit_count_.fetch_add(1ull, std::memory_order_relaxed);
+        if (bytes > 0ull) total_hit_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+    }
+
+    void record_miss(uint64_t pcie_bytes, bool overlapped) noexcept {
+        miss_count_.fetch_add(1ull, std::memory_order_relaxed);
+        if (pcie_bytes > 0ull) exposed_pcie_bytes_.fetch_add(pcie_bytes, std::memory_order_relaxed);
+        if (overlapped) {
+            overlapped_miss_count_.fetch_add(1ull, std::memory_order_relaxed);
+            if (pcie_bytes > 0ull) overlapped_pcie_bytes_.fetch_add(pcie_bytes, std::memory_order_relaxed);
+        } else {
+            stalled_miss_count_.fetch_add(1ull, std::memory_order_relaxed);
+            if (pcie_bytes > 0ull) stalled_pcie_bytes_.fetch_add(pcie_bytes, std::memory_order_relaxed);
+        }
+    }
+
+    ExpertMissExposureStats snapshot() const noexcept {
+        ExpertMissExposureStats s{};
+        s.hit_count = hit_count_.load(std::memory_order_relaxed);
+        s.miss_count = miss_count_.load(std::memory_order_relaxed);
+        s.overlapped_miss_count = overlapped_miss_count_.load(std::memory_order_relaxed);
+        s.stalled_miss_count = stalled_miss_count_.load(std::memory_order_relaxed);
+        s.exposed_pcie_bytes = exposed_pcie_bytes_.load(std::memory_order_relaxed);
+        s.overlapped_pcie_bytes = overlapped_pcie_bytes_.load(std::memory_order_relaxed);
+        s.stalled_pcie_bytes = stalled_pcie_bytes_.load(std::memory_order_relaxed);
+        s.total_hit_bytes = total_hit_bytes_.load(std::memory_order_relaxed);
+        return s;
+    }
+
+    void reset() noexcept {
+        hit_count_.store(0ull, std::memory_order_relaxed);
+        miss_count_.store(0ull, std::memory_order_relaxed);
+        overlapped_miss_count_.store(0ull, std::memory_order_relaxed);
+        stalled_miss_count_.store(0ull, std::memory_order_relaxed);
+        exposed_pcie_bytes_.store(0ull, std::memory_order_relaxed);
+        overlapped_pcie_bytes_.store(0ull, std::memory_order_relaxed);
+        stalled_pcie_bytes_.store(0ull, std::memory_order_relaxed);
+        total_hit_bytes_.store(0ull, std::memory_order_relaxed);
+    }
+
+private:
+    std::atomic<uint64_t> hit_count_{0ull};
+    std::atomic<uint64_t> miss_count_{0ull};
+    std::atomic<uint64_t> overlapped_miss_count_{0ull};
+    std::atomic<uint64_t> stalled_miss_count_{0ull};
+    std::atomic<uint64_t> exposed_pcie_bytes_{0ull};
+    std::atomic<uint64_t> overlapped_pcie_bytes_{0ull};
+    std::atomic<uint64_t> stalled_pcie_bytes_{0ull};
+    std::atomic<uint64_t> total_hit_bytes_{0ull};
+};
+
+/// Priority A (Lane 5): Reclaimable transient prefill scratch arena tier stats.
+struct PrefillScratchStats {
+    uint64_t budget_bytes = 0ull;
+    uint64_t active_bytes = 0ull;
+    uint64_t peak_bytes = 0ull;
+    uint64_t reclaim_count = 0ull;
+    uint64_t rejected_over_budget = 0ull;
+    uint64_t decode_evictions_prevented = 0ull;
+    int64_t pinned_decode_slots = 0;
+    bool active = false;
+};
+
+/// Lock-free state controller for the reclaimable prefill scratch tier.
+/// Decouples transient prefill bursts from pinned decode-resident expert slots so prefill NEVER evicts hot decode experts.
+class PrefillScratchTierController {
+public:
+    void set_budget_bytes(uint64_t bytes) noexcept {
+        budget_bytes_.store(bytes, std::memory_order_release);
+    }
+
+    uint64_t budget_bytes() const noexcept {
+        return budget_bytes_.load(std::memory_order_acquire);
+    }
+
+    void set_pinned_decode_slots(int64_t slots) noexcept {
+        pinned_decode_slots_.store(slots > 0 ? slots : 0, std::memory_order_release);
+    }
+
+    int64_t pinned_decode_slots() const noexcept {
+        return pinned_decode_slots_.load(std::memory_order_acquire);
+    }
+
+    /// Reserve transient prefill scratch within the dedicated reclaimable tier.
+    /// Over-budget bursts are cleanly rejected rather than borrowing or evicting decode-resident expert slots.
+    bool try_acquire(uint64_t bytes) noexcept {
+        if (bytes == 0ull) return false;
+        const uint64_t cap = budget_bytes_.load(std::memory_order_acquire);
+        if (bytes > cap) {
+            rejected_over_budget_.fetch_add(1ull, std::memory_order_relaxed);
+            decode_evictions_prevented_.fetch_add(1ull, std::memory_order_relaxed);
+            return false;
+        }
+        uint64_t cur = active_bytes_.load(std::memory_order_acquire);
+        for (;;) {
+            if (cur > cap || bytes > cap - cur) {
+                rejected_over_budget_.fetch_add(1ull, std::memory_order_relaxed);
+                decode_evictions_prevented_.fetch_add(1ull, std::memory_order_relaxed);
+                return false;
+            }
+            const uint64_t next = cur + bytes;
+            if (active_bytes_.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                uint64_t pk = peak_bytes_.load(std::memory_order_relaxed);
+                while (next > pk && !peak_bytes_.compare_exchange_weak(pk, next, std::memory_order_relaxed)) {}
+                decode_evictions_prevented_.fetch_add(1ull, std::memory_order_relaxed);
+                return true;
+            }
+        }
+    }
+
+    /// Reclaim all active transient prefill scratch bytes without disturbing pinned decode-resident experts.
+    uint64_t reclaim() noexcept {
+        const uint64_t prev = active_bytes_.exchange(0ull, std::memory_order_acq_rel);
+        if (prev > 0ull) {
+            reclaim_count_.fetch_add(1ull, std::memory_order_relaxed);
+        }
+        return prev;
+    }
+
+    PrefillScratchStats stats() const noexcept {
+        PrefillScratchStats s{};
+        s.budget_bytes = budget_bytes_.load(std::memory_order_acquire);
+        s.active_bytes = active_bytes_.load(std::memory_order_acquire);
+        s.peak_bytes = peak_bytes_.load(std::memory_order_relaxed);
+        s.reclaim_count = reclaim_count_.load(std::memory_order_relaxed);
+        s.rejected_over_budget = rejected_over_budget_.load(std::memory_order_relaxed);
+        s.decode_evictions_prevented = decode_evictions_prevented_.load(std::memory_order_relaxed);
+        s.pinned_decode_slots = pinned_decode_slots_.load(std::memory_order_acquire);
+        s.active = s.active_bytes > 0ull;
+        return s;
+    }
+
+    void reset() noexcept {
+        active_bytes_.store(0ull, std::memory_order_release);
+        peak_bytes_.store(0ull, std::memory_order_relaxed);
+        reclaim_count_.store(0ull, std::memory_order_relaxed);
+        rejected_over_budget_.store(0ull, std::memory_order_relaxed);
+        decode_evictions_prevented_.store(0ull, std::memory_order_relaxed);
+        pinned_decode_slots_.store(0, std::memory_order_release);
+    }
+
+private:
+    std::atomic<uint64_t> budget_bytes_{0ull};
+    std::atomic<uint64_t> active_bytes_{0ull};
+    std::atomic<uint64_t> peak_bytes_{0ull};
+    std::atomic<uint64_t> reclaim_count_{0ull};
+    std::atomic<uint64_t> rejected_over_budget_{0ull};
+    std::atomic<uint64_t> decode_evictions_prevented_{0ull};
+    std::atomic<int64_t> pinned_decode_slots_{0};
+};
 
 class ExpertCache {
 public:
@@ -248,6 +432,22 @@ public:
         return slot_room(s) >= blob + need ? base_ + slot_offset(s) + blob : nullptr;
     }
 
+    /// Priority A (Lane 5): Reclaimable prefill scratch tier decoupled from decode-resident expert slots.
+    /// Prefill bursts allocate from this dedicated arena and reclaim cleanly without evicting hot decode experts.
+    void set_prefill_scratch_budget(uint64_t bytes) { prefill_tier_.set_budget_bytes(bytes); }
+    uint64_t prefill_scratch_budget() const { return prefill_tier_.budget_bytes(); }
+    bool acquire_prefill_scratch(uint64_t bytes, uint8_t** out_ptr, std::string& err);
+    bool reclaim_prefill_scratch(std::string& err);
+    PrefillScratchStats prefill_scratch_stats() const { return prefill_tier_.stats(); }
+
+    /// Priority A (Lane 5): Explicit expert hit/miss PCIe exposure counters.
+    void record_expert_hit(uint64_t bytes = 0ull) noexcept { miss_exposure_.record_hit(bytes); }
+    void record_expert_miss(uint64_t pcie_bytes, bool overlapped) noexcept {
+        miss_exposure_.record_miss(pcie_bytes, overlapped);
+    }
+    ExpertMissExposureStats miss_exposure_stats() const noexcept { return miss_exposure_.snapshot(); }
+    void reset_miss_exposure_stats() noexcept { miss_exposure_.reset(); }
+
 private:
 #if defined(STRATA_USE_HIP)
     bool ensure_blocking_staging(std::size_t bytes, std::string& err);
@@ -282,6 +482,11 @@ private:
     std::vector<uint64_t> off_;         ///< plan v0.3 P6: slot offsets (slots + 1 entries) when sized
     int64_t admitted_ = 0;
     bool sealed_ = false;               ///< STRATA_EXPERT_NIBBLE: `seal` was called (no slot is written after it)
+    PrefillScratchTierController prefill_tier_;
+    ExpertMissExposureTracker miss_exposure_;
+    std::unique_ptr<VmmRange> prefill_vmm_;
+    uint8_t* prefill_scratch_base_ = nullptr;
+    uint64_t prefill_scratch_capacity_ = 0ull;
 };
 
 }  // namespace strata::core

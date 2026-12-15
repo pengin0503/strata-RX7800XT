@@ -15,6 +15,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -158,20 +159,40 @@ inline bool use_zmm() noexcept {
 
 // Per-dispatch mutable snapshot (zero static env cache, zero AVX-512 static constructors).
 // Evaluated once per public entry point and threaded through inner loops.
-struct ExpertDispatchCfg {
+// Wave 2 Lane 9: Zen 5 (Ryzen 7 9700X) AVX-512 DDR5 roofline prefetch & cache-line optimization.
+// Default ON via lock-free std::atomic + std::strtol (zero static constructors, Delta-KLD = 0.0).
+alignas(64) std::atomic<int> g_expert_zen5_roofline_opt{-1};
+inline bool expert_zen5_roofline_opt_enabled() noexcept {
+    const int cached = g_expert_zen5_roofline_opt.load(std::memory_order_relaxed);
+    if (cached >= 0) return cached != 0;
+    const char* v = std::getenv("STRATA_ZEN5_ROOFLINE_OPT");
+    int resolved = 1;
+    if (v != nullptr && v[0] != '\0') {
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        if (end != v && *end == '\0') resolved = parsed != 0 ? 1 : 0;
+    }
+    g_expert_zen5_roofline_opt.store(resolved, std::memory_order_relaxed);
+    return resolved != 0;
+}
+
+struct alignas(64) ExpertDispatchCfg {
     bool zmm;
     int pf_mode;
     bool l2_tile;
     bool vbmi;
+    bool roofline_opt;
 };
 inline ExpertDispatchCfg expert_dispatch_cfg() noexcept {
     const bool nta = strata::kernels::zen5_nta_prefetch_enabled();
     const bool l2_tile = strata::kernels::zen5_l2_tile_blocking_enabled();
+    const bool roof = expert_zen5_roofline_opt_enabled();
     return ExpertDispatchCfg{
         use_zmm(),
-        nta ? 1 : (l2_tile ? 2 : 0),
+        nta ? 1 : ((l2_tile || roof) ? 2 : 0),
         l2_tile,
         cpu_vbmi_ok(),
+        roof,
     };
 }
 inline void zen5_prefetch_line(const void* p, int pf_mode) noexcept {
@@ -180,6 +201,9 @@ inline void zen5_prefetch_line(const void* p, int pf_mode) noexcept {
     } else if (pf_mode == 2) {
         strata::kernels::prefetch_t0(p);
     }
+}
+inline void zen5_prefetch_l2_line(const void* p) noexcept {
+    _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T1);
 }
 
 inline __m512i unpack64_q2_0_ms(const uint8_t* codes, const __m512i ctrl, const __m512i mask3) {
@@ -259,6 +283,11 @@ inline void row_dot_multi_z_impl(const uint8_t* codes, const uint8_t* scales, co
             if (b0 + 20 < nblocks) zen5_prefetch_line(codes + (size_t) (b0 + 16) * 16 + 64, pf_mode);
             zen5_prefetch_line(scales + (size_t) (b0 + 16) * 2, pf_mode);
         }
+        if (pf_mode == 2 && b0 + 32 < nblocks) {
+            zen5_prefetch_l2_line(codes + (size_t) (b0 + 32) * 16);
+            if (b0 + 36 < nblocks) zen5_prefetch_l2_line(codes + (size_t) (b0 + 32) * 16 + 64);
+            zen5_prefetch_l2_line(scales + (size_t) (b0 + 32) * 2);
+        }
         const int nb = nblocks - b0 < 8 ? nblocks - b0 : 8;
         const __mmask16 m16 = nb >= 8 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << (2 * nb)) - 1u);
         const __m512 dd = decode_wscales8(scales, b0, nb, m16);
@@ -325,6 +354,10 @@ inline void row_dot_multi(const uint8_t* codes, const uint8_t* scales, const Act
     float corr[NT];
     for (int t = 0; t < NT; ++t) { acc[t] = _mm256_setzero_ps(); corr[t] = 0.f; }
     for (int b = 0; b < nblocks; ++b) {
+        if (cfg.roofline_opt && b + 8 < nblocks) {
+            _mm_prefetch(reinterpret_cast<const char*>(codes + (size_t) (b + 8) * 16), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(scales + (size_t) (b + 8) * 2), _MM_HINT_T0);
+        }
         const float d = h2f(scales + 2 * b);
         const __m256i lo = unpack_q2_0(codes + (size_t) b * 16);
         const __m256i hi = unpack_q2_0(codes + (size_t) b * 16 + 8);
@@ -638,6 +671,12 @@ inline void q2g_row_multi_impl(const uint8_t* row, const ActQ* const* a, int nbl
             zen5_prefetch_line(row + pfoff, pf_mode);
             if (pfoff + 64 < row_len) zen5_prefetch_line(row + pfoff + 64, pf_mode);
             if (pfoff + 128 < row_len) zen5_prefetch_line(row + pfoff + 128, pf_mode);
+        }
+        if (pf_mode == 2 && b0 + 32 < nblocks) {
+            const size_t pfoff_l2 = (size_t) (b0 + 32) * 18;
+            zen5_prefetch_l2_line(row + pfoff_l2);
+            if (pfoff_l2 + 64 < row_len) zen5_prefetch_l2_line(row + pfoff_l2 + 64);
+            if (pfoff_l2 + 128 < row_len) zen5_prefetch_l2_line(row + pfoff_l2 + 128);
         }
         const int nb = nblocks - b0 < 8 ? nblocks - b0 : 8;
         const __mmask16 m16 = nb >= 8 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << (2 * nb)) - 1u);

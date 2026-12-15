@@ -856,6 +856,10 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
     } else gr_down_q8_kernel<T><<<dim3(Q8_RG + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
 #if !STRATA_GR_FAST_BUILD
+    if (m.a[0].q8_mixed != nullptr && hc_gfx11_superfuse_env_enabled()) {   // gfx1101 Wave32 superfuse: 256T direct block_q8_1
+        gr_up_q8_gfx11_superfuse_kernel<T><<<N / 32, THREADS, 0, st>>>(m, part, ssg);
+        return;
+    }
     if (m.a[0].q8_mixed != nullptr && qfuse_hc_local()) {   // HIP (not gfx906): the block owns a q8_1 group
         const int upg_raw = fgr_env_int("STRATA_GR_Q32_G", 1);
         const int upg = (upg_raw == 2 || upg_raw == 4 || upg_raw == 8) ? upg_raw : 1;

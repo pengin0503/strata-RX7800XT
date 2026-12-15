@@ -94,7 +94,7 @@ __device__ __forceinline__ float row_dot(const uint8_t* row, const block_q8_1* x
 }
 
 template<int TY>
-#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__GFX11__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
 __global__ void __launch_bounds__(128, 4) mmvq_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
 #else
 __global__ void __launch_bounds__(128) mmvq_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
@@ -163,8 +163,7 @@ template<> struct Split<16> {   // IQ2_XXS
     template<bool STAGE_GRID = false>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
         const block_iq2_xxs* bq2 = (const block_iq2_xxs*) vbq + kbx;
-        const int q2 = get_int_b2_nt_t<true>(bq2->qs, iqs);
-        const uint8_t* aux8 = (const uint8_t*) &q2;
+        const uint32_t q2_u32 = static_cast<uint32_t>(get_int_b2_nt_t<true>(bq2->qs, iqs));
         const uint32_t aux32 = static_cast<uint32_t>(get_int_b2_nt_t<true>(bq2->qs, iqs + 1));
         const uint2* grid_lut;
         if constexpr (STAGE_GRID) grid_lut = (const uint2*) s_grid;
@@ -172,7 +171,7 @@ template<> struct Split<16> {   // IQ2_XXS
         W r;
 #pragma unroll
         for (int k0 = 0; k0 < 8; k0 += 2) {
-            const uint2 grid_pos = grid_lut[aux8[k0 / 2]];
+            const uint2 grid_pos = grid_lut[(q2_u32 >> (4 * k0)) & 0xFFu];
 #if defined(__HIP_PLATFORM_AMD__)
             const uint32_t v7 = (aux32 >> (7 * (k0 >> 1))) & 0x7Fu;
             const uint32_t s8 = v7 | ((static_cast<uint32_t>(__popc(v7)) & 1u) << 7);
@@ -238,8 +237,9 @@ template<> struct Split<17> : SplitLs2 {   // IQ2_XS
     template<bool STAGE_GRID = false>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
         const block_iq2_xs* bq2 = (const block_iq2_xs*) vbq + kbx;
-        const int2 q2_packed = make_int2(get_int_b2_nt_t<true>(bq2->qs, iqs + 0), get_int_b2_nt_t<true>(bq2->qs, iqs + 1));
-        const uint16_t* q2 = (const uint16_t*) &q2_packed;
+        const uint64_t q2_64 = get_u64_nt_t<true>(reinterpret_cast<const uint8_t*>(bq2->qs) + 4 * iqs);
+        const uint32_t q2_0 = static_cast<uint32_t>(q2_64);
+        const uint32_t q2_1 = static_cast<uint32_t>(q2_64 >> 32);
         const uint2* grid_lut;
         if constexpr (STAGE_GRID) grid_lut = (const uint2*) s_grid;
         else grid_lut = (const uint2*) iq2xs_grid;
@@ -248,14 +248,15 @@ template<> struct Split<17> : SplitLs2 {   // IQ2_XS
         r.ls1 = bq2->scales[iqs / 2] >> 4;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
-            const uint2 grid_pos = grid_lut[q2[l0 / 2] & 0x1FF];
+            const uint32_t q2_w = (((l0 < 4) ? q2_0 : q2_1) >> ((l0 & 2) * 8)) & 0xFFFFu;
+            const uint2 grid_pos = grid_lut[q2_w & 0x1FFu];
 #if defined(__HIP_PLATFORM_AMD__)
-            const uint32_t v7 = static_cast<uint32_t>(q2[l0 / 2] >> 9) & 0x7Fu;
+            const uint32_t v7 = (q2_w >> 9) & 0x7Fu;
             const uint32_t s8 = v7 | ((static_cast<uint32_t>(__popc(v7)) & 1u) << 7);
             r.g[l0 + 0] = iq_sign_negate_4_any(grid_pos.x, s8 & 0xFu);
             r.g[l0 + 1] = iq_sign_negate_4_any(grid_pos.y, s8 >> 4);
 #else
-            const uint32_t signs = unpack_ksigns(q2[l0 / 2] >> 9);
+            const uint32_t signs = unpack_ksigns(q2_w >> 9);
             const int signs0 = __vcmpne4(signs & 0x08040201, 0);
             r.g[l0 + 0] = __vsub4(grid_pos.x ^ signs0, signs0);
             const int signs1 = __vcmpne4(signs & 0x80402010, 0);
@@ -271,11 +272,9 @@ template<> struct Split<22> : SplitLs2 {   // IQ2_S
     template<bool STAGE_GRID = false>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
         const block_iq2_s* bq2 = (const block_iq2_s*) vbq + kbx;
-        const int qs_packed = get_int_b2_nt_t<true>(bq2->qs, iqs / 2);
-        const uint8_t* qs = (const uint8_t*) &qs_packed;
+        const uint32_t qs_u32 = static_cast<uint32_t>(get_int_b2_nt_t<true>(bq2->qs, iqs / 2));
         const int qh = get_u8_nt_t<true>(bq2->qh + iqs / 2);
-        const int signs_packed_32 = get_int_b2_nt_t<true>(bq2->qs, QK_K / 32 + iqs / 2);
-        const uint8_t* signs_packed_8 = (const uint8_t*) &signs_packed_32;
+        const uint32_t signs_u32 = static_cast<uint32_t>(get_int_b2_nt_t<true>(bq2->qs, QK_K / 32 + iqs / 2));
         const uint64_t* grid_lut;
         if constexpr (STAGE_GRID) grid_lut = (const uint64_t*) s_grid;
         else grid_lut = iq2s_grid;
@@ -284,14 +283,15 @@ template<> struct Split<22> : SplitLs2 {   // IQ2_S
         r.ls1 = bq2->scales[iqs / 2] >> 4;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
-            const int* grid_pos = (const int*) (grid_lut + (qs[l0 / 2] | ((qh << (8 - l0)) & 0x300)));
+            const uint32_t qs_b = (qs_u32 >> (4 * l0)) & 0xFFu;
+            const int* grid_pos = (const int*) (grid_lut + (qs_b | ((qh << (8 - l0)) & 0x300)));
+            const uint32_t s8 = (signs_u32 >> (4 * l0)) & 0xFFu;
 #if defined(__HIP_PLATFORM_AMD__)
-            const uint32_t s8 = signs_packed_8[l0 / 2];
             r.g[l0 + 0] = iq_sign_negate_4_any(static_cast<uint32_t>(grid_pos[0]), s8 & 0xFu);
             r.g[l0 + 1] = iq_sign_negate_4_any(static_cast<uint32_t>(grid_pos[1]), s8 >> 4);
 #else
-            const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0x00000000);
-            const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17), 0x00000000);
+            const int signs0 = __vcmpne4(((s8 & 0x03) << 7) | ((s8 & 0x0C) << 21), 0x00000000);
+            const int signs1 = __vcmpne4(((s8 & 0x30) << 3) | ((s8 & 0xC0) << 17), 0x00000000);
             r.g[l0 + 0] = __vsub4(grid_pos[0] ^ signs0, signs0);
             r.g[l0 + 1] = __vsub4(grid_pos[1] ^ signs1, signs1);
 #endif
@@ -306,8 +306,9 @@ template<> struct Split<18> {   // IQ3_XXS
     template<bool STAGE_GRID = false, bool SWAR_NEG = (STRATA_IQ3_SWAR_NEG != 0), bool NT_LOAD = (STRATA_RDNA3_NT_MOE_LOAD != 0)>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
         const block_iq3_xxs* bq3 = (const block_iq3_xxs*) vbq + kbx;
-        const uint32_t q3_0 = static_cast<uint32_t>(get_int_b2_nt_t<NT_LOAD>(bq3->qs, iqs));
-        const uint32_t q3_1 = static_cast<uint32_t>(get_int_b2_nt_t<NT_LOAD>(bq3->qs, iqs + 1));
+        const uint64_t q3_64 = get_u64_nt_t<NT_LOAD>(bq3->qs + 4 * iqs);
+        const uint32_t q3_0 = static_cast<uint32_t>(q3_64);
+        const uint32_t q3_1 = static_cast<uint32_t>(q3_64 >> 32);
         const uint32_t aux32 = static_cast<uint32_t>(get_int_b2_nt_t<NT_LOAD>(bq3->qs, QK_K / 16 + iqs / 2));
         const uint32_t* grid = STAGE_GRID ? s_grid : iq3xxs_grid;
         W r;
@@ -378,9 +379,7 @@ template<> struct Split<21> {   // IQ3_S
         uint32_t signs_u32;
 #if defined(__HIP_DEVICE_COMPILE__) && STRATA_HIP_DEVICE_GFX11
         if constexpr (NT_LOAD) {
-            const uint32_t q0 = static_cast<uint32_t>(get_int_b2_nt_t<true>(bq3->qs, iqs + 0));
-            const uint32_t q1 = static_cast<uint32_t>(get_int_b2_nt_t<true>(bq3->qs, iqs + 1));
-            qs64 = static_cast<uint64_t>(q0) | (static_cast<uint64_t>(q1) << 32);
+            qs64 = get_u64_nt_t<true>(bq3->qs + 4 * iqs);
             signs_u32 = static_cast<uint32_t>(get_int_b2_nt_t<true>(bq3->signs, iqs / 2));
         } else {
             __builtin_memcpy(&qs64, bq3->qs + 4 * iqs, 8);
@@ -462,16 +461,17 @@ template<> struct Split<29> {   // IQ1_M
     template<bool STAGE_GRID = false>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
         const block_iq1_m* bq1 = (const block_iq1_m*) vbq + kbx;
-        const int qs_packed = get_int_b4_nt_t<true>(bq1->qs, iqs);
-        const uint8_t* qs = (const uint8_t*) &qs_packed;
+        const uint32_t qs_u32 = static_cast<uint32_t>(get_int_b4_nt_t<true>(bq1->qs, iqs));
+        const uint32_t qh0 = get_u8_nt_t<true>(bq1->qh + 2 * iqs + 0);
+        const uint32_t qh1 = get_u8_nt_t<true>(bq1->qh + 2 * iqs + 1);
         const uint32_t* grid_lut;
         if constexpr (STAGE_GRID) grid_lut = s_grid;
         else grid_lut = iq1s_grid_gpu;
         W r;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
-            const int qhl = get_u8_nt_t<true>(bq1->qh + 2 * iqs + l0 / 4) >> (4 * ((l0 / 2) % 2));
-            const int grid = grid_lut[qs[l0 / 2] | ((qhl & 0x07) << 8)];
+            const int qhl = static_cast<int>(((l0 < 4) ? qh0 : qh1) >> (4 * ((l0 / 2) % 2)));
+            const int grid = grid_lut[((qs_u32 >> (4 * l0)) & 0xFFu) | ((qhl & 0x07) << 8)];
             r.g[l0 + 0] = (grid >> 0) & 0x0F0F0F0F;
             r.g[l0 + 1] = (grid >> 4) & 0x0F0F0F0F;
             r.delta[l0 / 2] = -1.0f + IQ1M_DELTA - (qhl & 0x08) * (2.0f * IQ1M_DELTA / 0x08);
@@ -509,9 +509,10 @@ template<> struct Split<20> {   // IQ4_NL
     template<bool STAGE_GRID = false>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
         const block_iq4_nl* bq4 = (const block_iq4_nl*) vbq + kbx;
+        const uint64_t qs64 = get_u64_nt_t<true>(bq4->qs + 4 * iqs);
         W r;
-#pragma unroll
-        for (int l = 0; l < 2; ++l) r.v[l] = get_int_from_table_16(get_int_b2_nt_t<true>(bq4->qs, iqs + l), kvalues_iq4nl);
+        r.v[0] = get_int_from_table_16(static_cast<int>(static_cast<uint32_t>(qs64)), kvalues_iq4nl);
+        r.v[1] = get_int_from_table_16(static_cast<int>(static_cast<uint32_t>(qs64 >> 32)), kvalues_iq4nl);
         r.dw = __half2float(bq4->d);
         return r;
     }

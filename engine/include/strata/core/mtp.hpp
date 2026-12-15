@@ -28,7 +28,9 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <string>
@@ -37,6 +39,111 @@
 namespace strata::core {
 
 class NativeHead;
+
+/// Lock-free atomic override for `STRATA_MTP_REUSE_INTERMEDIATES` (-1 = env / default ON, 0 = OFF, 1 = ON).
+inline std::atomic<int>& mtp_accepted_reuse_override_atomic() noexcept {
+    static std::atomic<int> state{-1};
+    return state;
+}
+
+inline void set_mtp_accepted_reuse_override(int mode) noexcept {
+    mtp_accepted_reuse_override_atomic().store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+/// Dynamic toggle for accepted hidden/norm intermediate reuse (`STRATA_MTP_REUSE_INTERMEDIATES`, default ON).
+/// Evaluated lock-free via `std::atomic` + `std::strtol` (never `static const ... std::getenv` or `std::atoi`).
+inline bool mtp_accepted_reuse_enabled() noexcept {
+    const int ov = mtp_accepted_reuse_override_atomic().load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    const char* v = std::getenv("STRATA_MTP_REUSE_INTERMEDIATES");
+    if (v == nullptr || *v == '\0') return true;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v) return true;
+    return parsed != 0;
+}
+
+/// Explicit accepted-hidden-state reuse metadata for consecutive accepted MTP draft rounds.
+/// Allows skipping redundant hidden/norm re-projections when the committed token strictly matches
+/// the speculative prefix, while strictly resetting on ANY rejection, mismatch, or rollback.
+/// Draft-only optimization: target verifier distribution and rejection sampling are untouched (Delta-KLD = 0.0).
+struct MtpAcceptedReuseState {
+    bool valid = false;
+    bool norm_hidden_cached = false;   ///< validated hidden norm + fc_hidden intermediate cached
+    bool emb_proj_cached = false;      ///< validated embedding norm + fc_embedding intermediate cached
+    int64_t committed_cell = -1;       ///< last committed cell whose intermediates were validated
+    int64_t expected_next_cell = -1;   ///< committed_cell + 1 expected on consecutive accepted round
+    int32_t committed_token = -1;      ///< committed anchor token at committed_cell + 1
+    int32_t expected_next_token = -1;  ///< speculative prefix head (draft[0]) expected at expected_next_cell
+    int last_proposed = 0;             ///< number of draft tokens proposed in the previous round
+    int consecutive_reuses = 0;        ///< consecutive rounds with validated prefix match
+    uint64_t reuse_hits = 0;           ///< cumulative fast-path reuse hits
+    uint64_t reuse_resets = 0;         ///< cumulative resets due to rejection, mismatch, or rollback
+
+    void reset() noexcept {
+        const bool was_active = valid || norm_hidden_cached || emb_proj_cached;
+        valid = false;
+        norm_hidden_cached = false;
+        emb_proj_cached = false;
+        committed_cell = -1;
+        expected_next_cell = -1;
+        committed_token = -1;
+        expected_next_token = -1;
+        last_proposed = 0;
+        consecutive_reuses = 0;
+        if (was_active) ++reuse_resets;
+    }
+
+    /// Evaluate whether the current round (starting at `p`, accepting row `accepted_row`, tokens `[0..T)`)
+    /// can safely reuse validated intermediates from the previous round.
+    /// Strictly resets on ANY rejection (`accepted_row < last_proposed` or `accepted_row == 0`),
+    /// rollback (`p <= committed_cell` or `p != expected_next_cell`), prefix mismatch, or coupled sampling.
+    bool evaluate_round(int64_t p, int accepted_row, const int32_t* tokens, int T, bool coupled_mode) noexcept {
+        if (coupled_mode || tokens == nullptr || T < 1 || accepted_row < 0 || accepted_row >= T) {
+            reset();
+            return false;
+        }
+        if (!valid || !norm_hidden_cached || !emb_proj_cached) {
+            reset();
+            return false;
+        }
+        // Strict rollback guard: cell index must advance monotonically to expected_next_cell.
+        if (p <= committed_cell || p != expected_next_cell) {
+            reset();
+            return false;
+        }
+        // Strict rejection guard: any rejected draft in the previous speculative prefix invalidates reuse.
+        if (last_proposed > 0 && accepted_row < last_proposed) {
+            reset();
+            return false;
+        }
+        // Strict speculative prefix match guard.
+        if (expected_next_token < 0 || tokens[0] != expected_next_token) {
+            reset();
+            return false;
+        }
+        ++consecutive_reuses;
+        ++reuse_hits;
+        return true;
+    }
+
+    /// Record validated hidden/norm intermediates after a successful draft round.
+    void record_round(int64_t p, int accepted_row, int32_t anchor_token,
+                      int n_drafts, int32_t draft0_token) noexcept {
+        if (n_drafts <= 0 || accepted_row < 0 || anchor_token < 0 || draft0_token < 0) {
+            reset();
+            return;
+        }
+        valid = true;
+        norm_hidden_cached = true;
+        emb_proj_cached = true;
+        committed_cell = p + accepted_row;
+        committed_token = anchor_token;
+        expected_next_cell = p + accepted_row + 1;
+        expected_next_token = draft0_token;
+        last_proposed = n_drafts;
+    }
+};
 
 class MtpDrafter {
 public:
@@ -257,6 +364,9 @@ public:
     }
     int64_t cell_floor() const { return cell_floor_; }
     int device() const { return device_; }
+    /// Accepted-hidden-state reuse metadata (strictly reset on rejection/rollback/prefill).
+    const MtpAcceptedReuseState& accepted_reuse_state() const noexcept { return reuse_state_; }
+    void reset_accepted_reuse() noexcept { reuse_state_.reset(); reuse_front_row0_ = false; }
     bool idle(std::string& err) {
         if (cs_ && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "mtp: its stream failed"; return false; }
         return true;
@@ -441,6 +551,10 @@ private:
     std::map<std::vector<uintptr_t>, cudaGraphExec_t> bm_graphs_;
     std::map<std::vector<uintptr_t>, uint64_t> bm_used_;
     uint64_t bm_tick_ = 0;
+
+    // Priority S: accepted intermediate reuse metadata & eager fast-path guard
+    MtpAcceptedReuseState reuse_state_{};
+    bool reuse_front_row0_ = false;
 };
 
 }  // namespace strata::core

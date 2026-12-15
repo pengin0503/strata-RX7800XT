@@ -1,4 +1,122 @@
 // Split from verify.cpp: graph capture, commit capture, staging, profiling, and prelaunch.
+namespace verify_commit_dag {
+
+inline bool is_gfx1101_device(int dev) noexcept {
+#if defined(STRATA_USE_HIP)
+    static std::atomic<int> arch_cache[64]{};   // 0 unknown, 1 gfx1101, 2 other
+    if (dev < 0 || dev >= 64) return false;
+    int st = arch_cache[dev].load(std::memory_order_acquire);
+    if (st == 0) {
+        cudaDeviceProp p{};
+        const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                        strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101");
+        if (!ok) (void) cudaGetLastError();
+        st = ok ? 1 : 2;
+        arch_cache[dev].store(st, std::memory_order_release);
+    }
+    return st == 1;
+#else
+    (void) dev;
+    return false;
+#endif
+}
+
+inline bool device_commit_dag_active(int dev) noexcept {
+    return strata::core::gfx11_device_commit_dag_enabled(is_gfx1101_device(dev));
+}
+
+inline bool graph_capture_disabled() noexcept {
+    return strata::core::parse_env_tristate_strtol("STRATA_VERIFY_DISABLE_GRAPH") == 1;
+}
+
+struct Slot {
+    DeviceVerifyCommitMailbox* h_mailbox = nullptr;
+    DeviceVerifyCommitMailbox* d_mailbox = nullptr;
+    int device = -1;
+    void* aliased_commit_ptr = nullptr;
+    void* aliased_out_ptr = nullptr;
+    void* aliased_tok_ptr = nullptr;
+    VerifyCommitDagLifecycle lifecycle;
+
+    bool alias_matches(void* commit_ptr, void* out_ptr, void* tok_ptr) const noexcept {
+        return aliased_commit_ptr == commit_ptr &&
+               aliased_out_ptr == out_ptr &&
+               aliased_tok_ptr == tok_ptr;
+    }
+
+    ~Slot() {
+        if (h_mailbox != nullptr) {
+            (void) cudaFreeHost(h_mailbox);
+            h_mailbox = nullptr;
+            d_mailbox = nullptr;
+        }
+    }
+};
+
+class Registry {
+public:
+    Slot* ensure(const Verifier* owner, int dev, void* commit_ptr, void* out_ptr, void* tok_ptr) {
+        if (owner == nullptr) return nullptr;
+        std::lock_guard<std::mutex> lk(mu_);
+        auto& ptr = slots_[owner];
+        if (!ptr) {
+            auto s = std::make_unique<Slot>();
+            s->device = dev;
+            void* hp = nullptr;
+            void* dp = nullptr;
+            if (cudaHostAlloc(&hp, sizeof(DeviceVerifyCommitMailbox), cudaHostAllocMapped) == cudaSuccess &&
+                cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess) {
+                std::memset(hp, 0, sizeof(DeviceVerifyCommitMailbox));
+                s->h_mailbox = static_cast<DeviceVerifyCommitMailbox*>(hp);
+                s->d_mailbox = static_cast<DeviceVerifyCommitMailbox*>(dp);
+                s->aliased_commit_ptr = commit_ptr;
+                s->aliased_out_ptr = out_ptr;
+                s->aliased_tok_ptr = tok_ptr;
+                ptr = std::move(s);
+            } else {
+                if (hp != nullptr) (void) cudaFreeHost(hp);
+                (void) cudaGetLastError();
+                return nullptr;
+            }
+        } else if (!ptr->alias_matches(commit_ptr, out_ptr, tok_ptr)) {
+            // Buffer-lifetime aliasing guard: invalidate stale graph epoch when backing buffers move.
+            ptr->aliased_commit_ptr = commit_ptr;
+            ptr->aliased_out_ptr = out_ptr;
+            ptr->aliased_tok_ptr = tok_ptr;
+            ptr->lifecycle.reset();
+            if (ptr->h_mailbox != nullptr) {
+                ptr->h_mailbox->flags = strata::kernels::kMailboxFlagReset;
+            }
+        }
+        return ptr.get();
+    }
+
+    Slot* find(const Verifier* owner) {
+        if (owner == nullptr) return nullptr;
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto it = slots_.find(owner);
+        return it != slots_.end() ? it->second.get() : nullptr;
+    }
+
+private:
+    std::mutex mu_;
+    std::map<const Verifier*, std::unique_ptr<Slot>> slots_;
+};
+
+inline Registry& registry() {
+    static Registry reg;
+    return reg;
+}
+
+inline Slot* ensure_slot(const Verifier* owner, int dev, void* commit_ptr, void* out_ptr, void* tok_ptr) {
+    return registry().ensure(owner, dev, commit_ptr, out_ptr, tok_ptr);
+}
+
+inline Slot* find_slot(const Verifier* owner) {
+    return registry().find(owner);
+}
+
+}  // namespace verify_commit_dag
 void Verifier::refresh_ar() {
     if (!all_resident_ || h_res_ == nullptr || g_ == nullptr) return;
     const int64_t ne = g_->n_expert;
@@ -70,7 +188,8 @@ bool Verifier::capture(int T, std::string& err) {
     }
 #if defined(STRATA_USE_HIP)
     if (const char* vn = std::getenv("STRATA_VERIFY_NODES"); vn != nullptr) {
-        const int verify_nodes_mode = std::atoi(vn) >= 2 ? 2 : 1;
+        char* vn_end = nullptr;
+        const int verify_nodes_mode = (std::strtol(vn, &vn_end, 10) >= 2 && vn_end != vn) ? 2 : 1;
         size_t nn = 0;
         hipGraphGetNodes(graph, nullptr, &nn);
         std::vector<hipGraphNode_t> nodes(nn);
@@ -211,6 +330,13 @@ bool Verifier::capture(int T, std::string& err) {
 bool Verifier::capture_commit(std::string& err) {
     if (commit_exec_ != nullptr) return true;
     using namespace strata::kernels;
+    const bool use_device_commit_dag = verify_commit_dag::device_commit_dag_active(device_);
+    verify_commit_dag::Slot* dag_slot =
+        use_device_commit_dag ? verify_commit_dag::ensure_slot(this, device_, commit_, m_out_, tok_) : nullptr;
+    if (verify_commit_dag::graph_capture_disabled()) {
+        // Safe fallback when graph capture is explicitly disabled: commit() executes direct stream path.
+        return true;
+    }
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
     const QsaShapes s = shapes_of(g);
@@ -334,6 +460,20 @@ bool Verifier::capture_commit(std::string& err) {
             }
         }
         if (ok && ss.ple.ready() && ple_stage()) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cs_);
+        if (ok && dag_slot != nullptr && dag_slot->d_mailbox != nullptr) {
+            verify_commit_seed_mailbox(
+                dag_slot->d_mailbox,
+                m_out_,
+                commit_,
+                0,
+                (int) MT,
+                0,
+                0,
+                nullptr,
+                tok_,
+                /*host_visible_commit=*/false,
+                cs_);
+        }
     } catch (const std::exception& e) {
         err = std::string("verify commit: ") + e.what();
         ok = false;
@@ -353,6 +493,9 @@ bool Verifier::capture_commit(std::string& err) {
     // it reports is the instantiate's own)
     const bool made = instantiate_evicting(commit_exec_, graph, {}, "verify: commit instantiate: ", err, 0);
     cudaGraphDestroy(graph);
+    if (made && dag_slot != nullptr) {
+        dag_slot->lifecycle.mark_captured(dag_slot->lifecycle.alias_generation());
+    }
     return made;
 }
 

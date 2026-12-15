@@ -25,6 +25,8 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -32,6 +34,8 @@
 #include <mutex>
 #include <string>
 #include <vector>
+
+#include "strata/core/ple_residency.hpp"
 
 namespace strata::core {
 
@@ -279,6 +283,97 @@ inline std::string pin_exhausted_hint() {
     std::string t = "[pinned-memory-exhausted] the OS gave no more page-locked memory";
     if (gib > 2) t += "; start again with STRATA_ARENA_PIN_GIB=" + std::to_string(gib - 2) + " (pin less of the expert arena) or with the low-RAM option";
     return t;
+}
+
+// ============================================================================
+// Priority A (Lane 5): UnifiedMemoryBudget <-> Pinned DDR5 Staging Binding
+// ============================================================================
+
+namespace pin_detail {
+
+inline std::atomic<uint64_t>& unified_pinned_limit_bytes_slot() noexcept {
+    static std::atomic<uint64_t> limit{0ull};
+    return limit;
+}
+
+inline std::atomic<uint64_t>& unified_vram_cap_bytes_slot() noexcept {
+    static std::atomic<uint64_t> cap{0ull};
+    return cap;
+}
+
+inline std::atomic<uint64_t>& unified_pinned_live_bytes_slot() noexcept {
+    static std::atomic<uint64_t> live{0ull};
+    return live;
+}
+
+inline std::atomic<bool>& unified_plan_active_slot() noexcept {
+    static std::atomic<bool> active{false};
+    return active;
+}
+
+}  // namespace pin_detail
+
+/// Bind a solved UnifiedMemoryBudget to the pinned DDR5 allocator (lock-free atomic state).
+/// Returns false if the plan is invalid or violates the 0-SSD unintended spill invariant.
+inline bool pin_budget_apply_unified_plan(const UnifiedMemoryBudget& plan) noexcept {
+    if (!plan.valid || !plan.zero_ssd_spill_ok) return false;
+    pin_detail::unified_pinned_limit_bytes_slot().store(plan.total_pinned_ram_budget_bytes(), std::memory_order_release);
+    pin_detail::unified_vram_cap_bytes_slot().store(plan.vram_safe_cap_bytes, std::memory_order_release);
+    pin_detail::unified_plan_active_slot().store(true, std::memory_order_release);
+    return true;
+}
+
+inline void pin_budget_clear_unified_plan() noexcept {
+    pin_detail::unified_plan_active_slot().store(false, std::memory_order_release);
+    pin_detail::unified_pinned_limit_bytes_slot().store(0ull, std::memory_order_release);
+    pin_detail::unified_vram_cap_bytes_slot().store(0ull, std::memory_order_release);
+    pin_detail::unified_pinned_live_bytes_slot().store(0ull, std::memory_order_release);
+}
+
+inline bool pin_budget_unified_plan_active() noexcept {
+    return pin_detail::unified_plan_active_slot().load(std::memory_order_acquire);
+}
+
+inline uint64_t pin_budget_unified_pinned_limit_bytes() noexcept {
+    return pin_detail::unified_pinned_limit_bytes_slot().load(std::memory_order_acquire);
+}
+
+inline uint64_t pin_budget_unified_vram_cap_bytes() noexcept {
+    return pin_detail::unified_vram_cap_bytes_slot().load(std::memory_order_acquire);
+}
+
+inline uint64_t pin_budget_unified_pinned_live_bytes() noexcept {
+    return pin_detail::unified_pinned_live_bytes_slot().load(std::memory_order_acquire);
+}
+
+/// Lock-free atomic reservation against the active UnifiedMemoryBudget pinned DDR5 ceiling.
+/// Returns true if no unified plan is active or if `bytes` fits without exceeding the DDR5 staging budget.
+inline bool pin_budget_try_charge_unified(uint64_t bytes) noexcept {
+    if (!pin_detail::unified_plan_active_slot().load(std::memory_order_acquire)) return true;
+    const uint64_t limit = pin_detail::unified_pinned_limit_bytes_slot().load(std::memory_order_acquire);
+    if (limit == 0ull) return bytes == 0ull;
+    auto& live = pin_detail::unified_pinned_live_bytes_slot();
+    uint64_t cur = live.load(std::memory_order_relaxed);
+    for (;;) {
+        if (cur > limit || bytes > limit - cur) return false;
+        if (live.compare_exchange_weak(cur, cur + bytes, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+}
+
+inline void pin_budget_release_unified(uint64_t bytes) noexcept {
+    auto& live = pin_detail::unified_pinned_live_bytes_slot();
+    uint64_t cur = live.load(std::memory_order_relaxed);
+    for (;;) {
+        const uint64_t next = cur >= bytes ? cur - bytes : 0ull;
+        if (live.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) break;
+    }
+}
+
+/// Dynamic lock-free RX 7800 XT HIP safe VRAM cap in bytes (respects STRATA_HIP_SAFE_CAP_MIB via std::atomic + std::strtol).
+inline uint64_t pin_budget_hip_safe_cap_bytes() noexcept {
+    return unified_hip_safe_cap_bytes(kRx7800XtHeadlessVramCapMib);
 }
 
 }  // namespace strata::core

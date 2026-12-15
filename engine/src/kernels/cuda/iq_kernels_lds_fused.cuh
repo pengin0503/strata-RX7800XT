@@ -4,7 +4,7 @@
 // the same per-(row, entry) sums in the same order: bitwise the mode-2 output.
 #if defined(__HIP_PLATFORM_AMD__)
 #define STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_B) __launch_bounds__(256, (MIN_B))
-#define STRATA_LDS_DEFAULT_NT(T) ((STRATA_RDNA3_NT_MOE_LOAD != 0) || ((T) == 18) || ((T) == 21))
+#define STRATA_LDS_DEFAULT_NT(T) ((STRATA_RDNA3_NT_MOE_LOAD != 0) || ((T) == 18) || ((T) == 21) || ((T) == 20) || ((T) == 23))
 #else
 #define STRATA_LDS_LAUNCH_BOUNDS_OCC(MIN_B) __launch_bounds__(256)
 #define STRATA_LDS_DEFAULT_NT(T) (STRATA_RDNA3_NT_MOE_LOAD != 0)
@@ -550,11 +550,16 @@ bool gfx1151_exp8(int dev) {
     return false;
 #endif
 }
+inline int lds_parse_env_int(const char* s, int fallback) {
+    if (s == nullptr || s[0] == '\0') return fallback;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    return (end != s) ? static_cast<int>(v) : fallback;
+}
 int g_exp_mode = -1;   // native_expert_set_mode (the bench); -1 = STRATA_EXP_MODE, else the card's default
 int exp_mode() {
     if (g_exp_mode >= 0) return g_exp_mode;
-    const char* v_em = std::getenv("STRATA_EXP_MODE");
-    const int m = v_em ? std::atoi(v_em) : -1;
+    const int m = lds_parse_env_int(std::getenv("STRATA_EXP_MODE"), -1);
     if (m >= 0) return m;
     // RX 7800 XT (gfx1101): Mode 8 keeps the grid and group activations in LDS with SwiGLU + q8_1 fused
     // when hip_exp8_auto_enabled(dev) is active (STRATA_GFX11_EXP8 / STRATA_GFX11_DEFAULTS).
@@ -569,14 +574,10 @@ int exp_mode() {
 #if !defined(__HIPCC__)
             const IqDevProps* dp = iq_dev_props(dev);
             const int major = dp ? dp->major : 0, minor = dp ? dp->minor : 0;
-            const char* v70 = std::getenv("STRATA_SM70_TABLE");
-            const char* v60 = std::getenv("STRATA_SM60_TABLE");
-            const char* v61 = std::getenv("STRATA_SM61_TABLE");
-            const char* v121 = std::getenv("STRATA_SM121_PERF");
-            const bool sm70_on = v70 != nullptr && std::atoi(v70) != 0;
-            const bool sm60_on = v60 == nullptr || std::atoi(v60) != 0;
-            const bool sm61_on = v61 == nullptr || std::atoi(v61) != 0;
-            const bool sm121_on = v121 == nullptr || std::atoi(v121) != 0;
+            const bool sm70_on = lds_parse_env_int(std::getenv("STRATA_SM70_TABLE"), 0) != 0;
+            const bool sm60_on = lds_parse_env_int(std::getenv("STRATA_SM60_TABLE"), 1) != 0;
+            const bool sm61_on = lds_parse_env_int(std::getenv("STRATA_SM61_TABLE"), 1) != 0;
+            const bool sm121_on = lds_parse_env_int(std::getenv("STRATA_SM121_PERF"), 1) != 0;
             const bool p100 = major == 6 && minor == 0 && sm60_on;
             const bool p40 = major == 6 && minor == 1 && sm61_on;
             const bool gb10 = major == 12 && minor == 1 && !strata::qwen_defaults_026() && sm121_on;

@@ -66,7 +66,7 @@ void Verifier::pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_
     SessionState& ss = *ss_;
     fl_ple_ = ss.ple.ready() && ple_stage();
     if (fl_ple_) {
-        const bool batch_prefetch = env_on("STRATA_PLE_BATCH_PREFETCH");
+        const bool batch_prefetch = ple_batch_prefetch_on();
         int32_t prev[2] = {ple_prev[0], ple_prev[1]};
         for (int t = 0; t < T; ++t) {
             ngram_rows(&tokens[t], prev, 1, ss.ple.consts, pl_ple_rows_.data() + t * PLE_N_HEADS);
@@ -139,6 +139,9 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     if (cudaEventRecord(ev_done_, cs_) != cudaSuccess) {
         err = "verify: event record failed" + released_note(release_gpu_waits(5000));
         return false;
+    }
+    if (zero_bubble_pipe_enabled(device_)) {
+        (void) verify_commit_dag::ensure_slot(this, device_, commit_, m_out_, tok_);
     }
     fl_active_ = true;
     fl_since_ms_ = fl_flush_ms_ = fl_launch_ms_ = now_ms();
@@ -296,7 +299,25 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) last_pos0_;
         sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+        if (zero_bubble_pipe_enabled(device_)) {
+            verify_commit_dag::Slot* dag_slot = verify_commit_dag::find_slot(this);
+            uint64_t wait_epoch = 0;
+            if (dag_slot != nullptr && dag_slot->d_mailbox != nullptr && dag_slot->h_mailbox != nullptr) {
+                wait_epoch = dag_slot->lifecycle.next_commit_epoch();
+                strata::kernels::verify_commit_seed_mailbox(
+                    dag_slot->d_mailbox, m_out_, nullptr, T, T, last_pos0_,
+                    (int32_t) last_pos0_, nullptr, tok_, /*host_visible_commit=*/true, cs_);
+            }
+            if (cudaEventRecord(ev_done_, cs_) != cudaSuccess) {
+                err = "verify: the head sampling event record failed";
+                return false;
+            }
+            if (!poll_verify_mailbox_epoch_async(
+                    (dag_slot != nullptr) ? dag_slot->h_mailbox : nullptr,
+                    wait_epoch, ev_done_, 20000.0, err, "verify: head sampling")) {
+                return false;
+            }
+        } else if (cudaStreamSynchronize(cs_) != cudaSuccess) {
             err = "verify: the head sampling failed";
             return false;
         }
@@ -316,10 +337,22 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
         return false;
     }
     const Clock::time_point t0 = Clock::now();
+    const bool zero_bubble_on = zero_bubble_pipe_enabled(device_);
+    verify_commit_dag::Slot* dag_slot =
+        zero_bubble_on ? verify_commit_dag::ensure_slot(this, device_, commit_, m_out_, tok_) : nullptr;
     if (commit_live_) {   // its graph reads the words below when it starts: the previous one has (a window ago)
-        cudaError_t q;
-        while ((q = cudaEventQuery(ev_commit_)) == cudaErrorNotReady) strata_cpu_pause();
-        if (q != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(q); return false; }
+        if (zero_bubble_on) {
+            const uint64_t wait_epoch = (dag_slot != nullptr) ? dag_slot->lifecycle.committed_epoch() : 0ull;
+            if (!poll_verify_mailbox_epoch_async(
+                    (dag_slot != nullptr) ? dag_slot->h_mailbox : nullptr,
+                    wait_epoch, ev_commit_, 20000.0, err, "verify: commit")) {
+                return false;
+            }
+        } else {
+            cudaError_t q;
+            while ((q = cudaEventQuery(ev_commit_)) == cudaErrorNotReady) strata_cpu_pause();
+            if (q != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(q); return false; }
+        }
     }
     prepare_verify_commit_words(h_commit_, max_t_, n_keep, last_pos0_, false);
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -328,10 +361,24 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
 #endif
     const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
     if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
+    if (zero_bubble_on && dag_slot != nullptr && dag_slot->d_mailbox != nullptr && dag_slot->h_mailbox != nullptr) {
+        dag_slot->h_mailbox->next_pos = last_pos0_ + (int64_t) n_keep;
+        dag_slot->h_mailbox->next_slot_offset = (int32_t) (last_pos0_ + n_keep);
+        (void) dag_slot->lifecycle.next_commit_epoch();
+        strata::kernels::verify_commit_seed_mailbox(
+            dag_slot->d_mailbox, m_out_, commit_, n_keep, last_t_, last_pos0_,
+            (int32_t) last_pos0_, nullptr, tok_, /*host_visible_commit=*/true, cs_);
+    }
     if (cudaEventRecord(ev_commit_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }
     commit_live_ = true;
     if (ple_stage())
         advance_verify_ple_history(ss_->ple_prev, last_tokens_, n_keep);
+    // Feed live per-round accepted_tokens and round_ms into SpecDepthCostController for dynamic k selection.
+    const int proposed_k = std::max(1, last_t_ - 1);
+    const int accepted_tokens = std::clamp(n_keep - 1, 0, proposed_k);
+    const double round_ms = std::max(0.0, now_ms() - fl_launch_ms_);
+    const int max_spec = std::clamp(max_t_ - 1, 1, strata::spec::SpecDepthCostController::kMaxSpec);
+    (void) zero_bubble_spec_registry().observe_and_choose(this, proposed_k, accepted_tokens, round_ms, max_spec);
     ms_commit += ms_since(t0);
     return true;
 }

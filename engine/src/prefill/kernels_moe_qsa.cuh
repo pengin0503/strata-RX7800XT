@@ -1,5 +1,5 @@
 // Split module from engine/src/prefill/kernels.cu: MoE, QSA, KV-append, cast, and GR-upmix kernels.
-// Supports AMD RX 7800 XT (gfx1101, 60 CUs, Wave32, ROCm 10.2 / HIP) and NVIDIA CUDA (sm_86 / sm_80+).
+// Supports AMD RX 7800 XT (gfx1101, 60 CUs, Wave32, 64 MiB MALL, ROCm 10.2 / HIP) and NVIDIA CUDA (sm_86 / sm_80+).
 #pragma once
 
 __device__ __forceinline__ void qsa_lds_barrier() {
@@ -54,7 +54,7 @@ __global__ void __launch_bounds__(256) route_kernel(const float* __restrict__ lo
 // (E = N, F = FFC: the compiled geometry's; Flash-Next 2560 and 640: [1280][640 B], [2560][160 B], [1280][40], [2560][10])
 constexpr int BLOB_GU_ROWS = 2 * (int) FFC, BLOB_ROW_GU = N / 4, BLOB_ROW_D = (int) FFC / 4, BLOB_SC_GU = N / 64, BLOB_SC_D = (int) FFC / 64;
 static_assert(N % 64 == 0 && FFC % 64 == 0, "the Strata Q2 blob holds whole 64-weight blocks");
-template <bool HALF>
+template <bool HALF, bool NtStream = false>
 __global__ void __launch_bounds__(256, 4) blob_dequant_kernel(const uint8_t* __restrict__ blob, uint16_t* __restrict__ gu16,
                                     uint16_t* __restrict__ d16) {
     constexpr size_t O_D_CODES = (size_t) BLOB_GU_ROWS * BLOB_ROW_GU, O_GU_SC = O_D_CODES + (size_t) N * BLOB_ROW_D,
@@ -62,16 +62,28 @@ __global__ void __launch_bounds__(256, 4) blob_dequant_kernel(const uint8_t* __r
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // one thread per 4 weights (one code byte)
     const int64_t n_gu = (int64_t) BLOB_GU_ROWS * BLOB_ROW_GU, n_d = (int64_t) N * BLOB_ROW_D;
     auto dequant4 = [](uint8_t c, const uint8_t* sp, uint16_t* o) {
-        const float d = __half2float(__ushort_as_half((uint16_t) (sp[0] | (sp[1] << 8))));
+        const uint16_t sb = (uint16_t) ((uint32_t) pf_nt_load_u8<NtStream>(sp) |
+                                        ((uint32_t) pf_nt_load_u8<NtStream>(sp + 1) << 8));
+        const float d = __half2float(__ushort_as_half(sb));
+        uint16_t q[4];
 #pragma unroll
-        for (int k = 0; k < 4; ++k) { const float v = (float) (((c >> (2 * k)) & 3) - 1) * d; o[k] = HALF ? hf(v) : bf(v); }
+        for (int k = 0; k < 4; ++k) { const float v = (float) (((c >> (2 * k)) & 3) - 1) * d; q[k] = HALF ? hf(v) : bf(v); }
+        if ((((uintptr_t) o) & 7u) == 0) {
+            *reinterpret_cast<uint2*>(o) = make_uint2((uint32_t) q[0] | ((uint32_t) q[1] << 16),
+                                                      (uint32_t) q[2] | ((uint32_t) q[3] << 16));
+        } else {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) o[k] = q[k];
+        }
     };
     if (i < n_gu) {
         const int64_t row = i / BLOB_ROW_GU, byte = i - row * BLOB_ROW_GU;
-        dequant4(blob[i], blob + O_GU_SC + (size_t) (row * BLOB_SC_GU + (byte >> 4)) * 2, gu16 + row * N + (byte << 2));
+        dequant4(pf_nt_load_u8<NtStream>(blob + i), blob + O_GU_SC + (size_t) (row * BLOB_SC_GU + (byte >> 4)) * 2,
+                 gu16 + row * N + (byte << 2));
     } else if (i < n_gu + n_d) {
         const int64_t j = i - n_gu, row = j / BLOB_ROW_D, byte = j - row * BLOB_ROW_D;
-        dequant4(blob[O_D_CODES + j], blob + O_D_SC + (size_t) (row * BLOB_SC_D + (byte >> 4)) * 2, d16 + row * FFC + (byte << 2));
+        dequant4(pf_nt_load_u8<NtStream>(blob + O_D_CODES + j), blob + O_D_SC + (size_t) (row * BLOB_SC_D + (byte >> 4)) * 2,
+                 d16 + row * FFC + (byte << 2));
     }
 }
 __global__ void __launch_bounds__(256, 4) swiglu_il_kernel(const float* __restrict__ gu, uint16_t* __restrict__ h16, int64_t n) {
@@ -80,6 +92,18 @@ __global__ void __launch_bounds__(256, 4) swiglu_il_kernel(const float* __restri
     const int64_t r = i / FFC, k = i - r * FFC;
     const float g = gu[r * (2 * FFC) + 2 * k], u = gu[r * (2 * FFC) + 2 * k + 1];
     h16[i] = hf_sat(g / (1.0f + __expf(-g)) * u);
+}
+__global__ void __launch_bounds__(256, 4) swiglu_il_vec4_kernel(const float4* __restrict__ gu4, uint2* __restrict__ h16_4, int64_t n) {
+    constexpr int64_t FFC4 = FFC >> 2;
+    const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i4 >= n * FFC4) return;
+    const float4 p0 = gu4[2 * i4 + 0];
+    const float4 p1 = gu4[2 * i4 + 1];
+    const uint16_t h0 = hf_sat(p0.x / (1.0f + __expf(-p0.x)) * p0.y);
+    const uint16_t h1 = hf_sat(p0.z / (1.0f + __expf(-p0.z)) * p0.w);
+    const uint16_t h2 = hf_sat(p1.x / (1.0f + __expf(-p1.x)) * p1.y);
+    const uint16_t h3 = hf_sat(p1.z / (1.0f + __expf(-p1.z)) * p1.w);
+    h16_4[i4] = make_uint2((uint32_t) h0 | ((uint32_t) h1 << 16), (uint32_t) h2 | ((uint32_t) h3 << 16));
 }
 // The Volta prompt experts (gemm_iq_f16_grouped): SwiGLU of the gate/up product's rows (gate 0..n_ff, up n_ff..2 n_ff,
 // or interleaved) to the FP16 input of the down product, saturated as swiglu_il_kernel
@@ -98,6 +122,18 @@ __global__ void __launch_bounds__(256, 4) swiglu_pair_kernel(const float* __rest
     if (i >= n * FFC) return;
     const float a = g[i];
     h16[i] = hf_sat(a / (1.0f + __expf(-a)) * u[i]);
+}
+__global__ void __launch_bounds__(256, 4) swiglu_pair_vec4_kernel(const float4* __restrict__ g4, const float4* __restrict__ u4,
+                                                                  uint2* __restrict__ h16_4, int64_t n) {
+    constexpr int64_t FFC4 = FFC >> 2;
+    const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i4 >= n * FFC4) return;
+    const float4 gv = g4[i4], uv = u4[i4];
+    const uint16_t h0 = hf_sat(gv.x / (1.0f + __expf(-gv.x)) * uv.x);
+    const uint16_t h1 = hf_sat(gv.y / (1.0f + __expf(-gv.y)) * uv.y);
+    const uint16_t h2 = hf_sat(gv.z / (1.0f + __expf(-gv.z)) * uv.z);
+    const uint16_t h3 = hf_sat(gv.w / (1.0f + __expf(-gv.w)) * uv.w);
+    h16_4[i4] = make_uint2((uint32_t) h0 | ((uint32_t) h1 << 16), (uint32_t) h2 | ((uint32_t) h3 << 16));
 }
 __global__ void __launch_bounds__(256, 4) gather_rows16_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ src,
                                      uint16_t* __restrict__ dst, int64_t n, int64_t width) {
@@ -193,6 +229,16 @@ __global__ void __launch_bounds__(256, 4) moe_shared_init_kernel(const float* __
     if (i >= T * N) return;
     acc[i] = shared[i] * sigm(sg[i / N]);
 }
+__global__ void __launch_bounds__(256, 4) moe_shared_init_vec4_kernel(const float4* __restrict__ shared4,
+                                                                      const float* __restrict__ sg,
+                                                                      float4* __restrict__ acc4, int64_t T) {
+    constexpr int64_t N4 = N >> 2;
+    const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i4 >= T * N4) return;
+    const float g = sigm(sg[i4 / N4]);
+    const float4 sh = shared4[i4];
+    acc4[i4] = make_float4(sh.x * g, sh.y * g, sh.z * g, sh.w * g);
+}
 // grid (n_u, ceil(N / 256)): one token of the group per block row, its rows summed in order
 __global__ void __launch_bounds__(256, 4) moe_scatter_add_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ u_tok,
                                        const int32_t* __restrict__ u_off, const int32_t* __restrict__ u_rows,
@@ -203,6 +249,29 @@ __global__ void __launch_bounds__(256, 4) moe_scatter_add_kernel(const float* __
     float s = 0.0f;
     for (int32_t j = u_off[u]; j < u_off[u + 1]; ++j) s = fmaf(u_w[j], Dm[(int64_t) u_rows[j] * N + d], s);
     acc[(int64_t) u_tok[u] * N + d] += s;
+}
+__global__ void __launch_bounds__(256, 4) moe_scatter_add_vec4_kernel(const float4* __restrict__ Dm4,
+                                                                      const int32_t* __restrict__ u_tok,
+                                                                      const int32_t* __restrict__ u_off,
+                                                                      const int32_t* __restrict__ u_rows,
+                                                                      const float* __restrict__ u_w,
+                                                                      float4* __restrict__ acc4) {
+    constexpr int64_t N4 = N >> 2;
+    const int64_t u = blockIdx.x;
+    const int64_t d4 = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
+    if (d4 >= N4) return;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int32_t j = u_off[u]; j < u_off[u + 1]; ++j) {
+        const float w = u_w[j];
+        const float4 dm = Dm4[(int64_t) u_rows[j] * N4 + d4];
+        s0 = fmaf(w, dm.x, s0);
+        s1 = fmaf(w, dm.y, s1);
+        s2 = fmaf(w, dm.z, s2);
+        s3 = fmaf(w, dm.w, s3);
+    }
+    const int64_t idx = (int64_t) u_tok[u] * N4 + d4;
+    const float4 cur = acc4[idx];
+    acc4[idx] = make_float4(cur.x + s0, cur.y + s1, cur.z + s2, cur.w + s3);
 }
 
 // ---------------------------------------------------------------- QSA helpers
@@ -253,7 +322,7 @@ __global__ void __launch_bounds__(32, 8) rope_kernel(float* __restrict__ x, int6
 // Idea: halo-box/strix-llama.cpp #213 ("fused RMS norm + multi-section RoPE", MIT, The ggml authors); the kernel is ours.
 // in[t * in_ts + h * in_hs + d] -> out[t * out_ts + h * dim + d]; in and out may be the same buffer (a block reads its whole
 // row before it writes).  dim <= 256 and >= 64; the first 64 dims are rotated (pair, pair + 32).
-template <bool TAB>
+template <bool TAB, bool NtW = false>
 __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int64_t in_ts, int64_t in_hs, float* out,
                                                             int64_t out_ts, const float* __restrict__ w, int64_t heads,
                                                             int64_t dim, float eps, int64_t pos0, float theta_scale,
@@ -275,7 +344,7 @@ __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int
     asm volatile("" : "+v"(ss));
 #endif
     const float sc = rsqrtf(block_sum(ss, sh) / (float) dim + eps);
-    if (tid < dim) sv[tid] = sc * x * w[tid];
+    if (tid < dim) sv[tid] = sc * x * pf_nt_load_f32<NtW>(w + tid);
     qsa_lds_barrier();
     float* o = out + t * out_ts + h * dim;
     if (tid < 32) {                             // rope_kernel: one thread a (pair, pair + 32)
@@ -295,12 +364,33 @@ __global__ void __launch_bounds__(256, 4) split_q_kernel(const float* __restrict
     const int64_t qh = i >> 8, d = i & 255, t = qh / 24, h = qh - t * 24;
     q[i] = qf[t * 24 * 512 + h * 512 + d];
 }
+__global__ void __launch_bounds__(256, 4) split_q_vec4_kernel(const float4* __restrict__ qf4, float4* __restrict__ q4, int64_t T) {
+    const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i4 >= T * 24 * 64) return;
+    const int64_t qh = i4 >> 6, d4 = i4 & 63, t = qh / 24, h = qh - t * 24;
+    q4[i4] = qf4[t * 24 * 128 + h * 128 + d4];
+}
 __global__ void __launch_bounds__(256, 4) gate_attn_kernel(const float* __restrict__ a, const float* __restrict__ qf, uint16_t* __restrict__ o16,
                                  int64_t T, int64_t ld16) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * 24 * 256) return;
     const int64_t qh = i >> 8, d = i & 255, t = qh / 24, h = qh - t * 24;
     o16[t * ld16 + h * 256 + d] = hf(a[i] * (1.0f / (1.0f + expf(-qf[t * 24 * 512 + h * 512 + 256 + d]))));
+}
+// Fused QSA gated-attention epilogue: float4 loads of attn & gate -> coalesced uint2 FP16 store (bit-exact Delta-KLD = 0.0).
+__global__ void __launch_bounds__(256, 4) gate_attn_vec4_kernel(const float4* __restrict__ a4, const float4* __restrict__ qf4,
+                                                                uint2* __restrict__ o16_4, int64_t T, int64_t ld16_4) {
+    const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i4 >= T * 24 * 64) return;
+    const int64_t qh = i4 >> 6, d4 = i4 & 63, t = qh / 24, h = qh - t * 24;
+    const float4 av = a4[i4];
+    const float4 gv = qf4[t * 24 * 128 + h * 128 + 64 + d4];
+    const uint16_t o0 = hf(av.x * (1.0f / (1.0f + expf(-gv.x))));
+    const uint16_t o1 = hf(av.y * (1.0f / (1.0f + expf(-gv.y))));
+    const uint16_t o2 = hf(av.z * (1.0f / (1.0f + expf(-gv.z))));
+    const uint16_t o3 = hf(av.w * (1.0f / (1.0f + expf(-gv.w))));
+    o16_4[t * ld16_4 + h * 64 + d4] = make_uint2((uint32_t) o0 | ((uint32_t) o1 << 16),
+                                                 (uint32_t) o2 | ((uint32_t) o3 << 16));
 }
 
 // one block per (token, kv head, 64-value group); 64 threads. KV streaming: the pool page only if the block is
@@ -360,6 +450,17 @@ __global__ void __launch_bounds__(256, 4) to_f16_kernel(const float* __restrict_
         y[i] = hf(x[i]);       // CUDA: as it was
 #endif
 }
+__global__ void __launch_bounds__(256, 4) to_f16_vec4_kernel(const float4* __restrict__ x4, uint2* __restrict__ y4, int64_t n4) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x) {
+        const float4 v = x4[i];
+#if defined(__HIPCC__)
+        const uint16_t h0 = hf_sat(v.x), h1 = hf_sat(v.y), h2 = hf_sat(v.z), h3 = hf_sat(v.w);
+#else
+        const uint16_t h0 = hf(v.x), h1 = hf(v.y), h2 = hf(v.z), h3 = hf(v.w);
+#endif
+        y4[i] = make_uint2((uint32_t) h0 | ((uint32_t) h1 << 16), (uint32_t) h2 | ((uint32_t) h3 << 16));
+    }
+}
 __global__ void __launch_bounds__(256, 4) round_f16_kernel(const float* __restrict__ x, float* __restrict__ y, int64_t n) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
         y[i] = __half2float(__float2half_rn(x[i]));
@@ -370,6 +471,18 @@ __global__ void __launch_bounds__(256, 4) to_bf16_kernel(const float* __restrict
         const uint16_t h = act16(x[i]);
         y[i] = h;
         if (ylo) ylo[i] = bf_lo(x[i], h);
+    }
+}
+__global__ void __launch_bounds__(256, 4) to_bf16_vec4_kernel(const float4* __restrict__ x4, uint2* __restrict__ y4,
+                                                              uint2* __restrict__ ylo4, int64_t n4) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x) {
+        const float4 v = x4[i];
+        const uint16_t h0 = act16(v.x), h1 = act16(v.y), h2 = act16(v.z), h3 = act16(v.w);
+        y4[i] = make_uint2((uint32_t) h0 | ((uint32_t) h1 << 16), (uint32_t) h2 | ((uint32_t) h3 << 16));
+        if (ylo4) {
+            const uint16_t l0 = bf_lo(v.x, h0), l1 = bf_lo(v.y, h1), l2 = bf_lo(v.z, h2), l3 = bf_lo(v.w, h3);
+            ylo4[i] = make_uint2((uint32_t) l0 | ((uint32_t) l1 << 16), (uint32_t) l2 | ((uint32_t) l3 << 16));
+        }
     }
 }
 
@@ -411,7 +524,9 @@ __device__ __forceinline__ um_f8 um_wmma_h(um_h16 a, um_h16 b, um_f8 c) {
 __device__ __forceinline__ um_h16 um_frag_h(const uint16_t* p) { return um_frag_t<um_h16>(p); }
 // The block's w_up rows (16 columns x 4 streams x all 320 k) are staged in LDS once; each wave streams its own 16
 // tokens' lo16 rows from global memory (every A fragment feeds the 4 streams' WMMAs) - one barrier per block.
-template <bool Swizzle = false>
+// Under STRATA_GFX11_PREFILL_ROOFLINE (NtStream=true), streaming w_up weight tiles use __builtin_nontemporal_load
+// so prefill weight tiles bypass the 64 MiB MALL on gfx1101.
+template <bool Swizzle = false, bool NtStream = false>
 __global__ void __launch_bounds__(512) gr_upmix_kernel(const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ wu,
                                                        const float* __restrict__ R, const float* __restrict__ rs,
                                                        const float* __restrict__ w, float* __restrict__ mixed,
@@ -432,7 +547,7 @@ __global__ void __launch_bounds__(512) gr_upmix_kernel(const uint16_t* __restric
     for (int i = tid; i < HC * UM_D * LR8; i += 512) {
         const int rr = i / LR8, q = i - rr * LR8;
         const int c = rr >> 4, dd = rr & 15;
-        uint4 v = *reinterpret_cast<const uint4*>(wu + (size_t) (c * N + d0 + dd) * LR + 8 * q);
+        uint4 v = pf_nt_load_u4<NtStream>(reinterpret_cast<const uint4*>(wu + (size_t) (c * N + d0 + dd) * LR + 8 * q));
         if (f16) {
             uint32_t* w32 = reinterpret_cast<uint32_t*>(&v);
 #pragma unroll
@@ -473,10 +588,10 @@ __global__ void __launch_bounds__(512) gr_upmix_kernel(const uint16_t* __restric
         float s = 0.0f;
 #pragma unroll
         for (int c = 0; c < HC; ++c) {
-            const float x = R[t * D + c * N + d] * rs[t * HC + c] * w[c * N + d];   // gr_mix_r_kernel's order
+            const float x = R[t * D + c * N + d] * rs[t * HC + c] * pf_nt_load_f32<NtStream>(w + c * N + d);   // gr_mix_r_kernel's order
             s = fmaf(x, sigm(acc[c][i]), s);
         }
-        s /= (float) HC;
+        s = gr_div_hc(s);
         mixed[t * N + d] = s;
         if (mixed16) mixed16[t * N + d] = act16(s);
         if (mixed_h) mixed_h[t * N + d] = hf(s);
@@ -552,7 +667,7 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
         } else {
             asm volatile("cp.async.wait_group 0;\n" ::);
         }
-        __syncthreads();
+        qsa_lds_barrier();
 #pragma unroll
         for (int ks = 0; ks < UC_KC / 16; ++ks) {
             unsigned a[2][4];
@@ -569,7 +684,7 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
                 }
             }
         }
-        __syncthreads();
+        qsa_lds_barrier();
     }
 #pragma unroll
     for (int mt = 0; mt < 2; ++mt)

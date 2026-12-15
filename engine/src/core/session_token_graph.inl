@@ -213,6 +213,40 @@ inline TokenGraphMetaStore& token_graph_meta_store() {
     return store;
 }
 
+// Lock-free atomic env caches hoisted out of session_run_token() hot path (std::strtol, never std::atoi).
+inline int token_graph_flush_us() noexcept {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_acquire);
+    if (v < 0) {
+        const char* e = std::getenv("STRATA_TG_FLUSH_US");
+        int parsed = 2000;
+        if (e != nullptr && e[0] != '\0') {
+            char* end = nullptr;
+            errno = 0;
+            const long raw = std::strtol(e, &end, 10);
+            if (end != e && errno != ERANGE) {
+                parsed = raw < 0 ? 0 : (raw > 60000000L ? 60000000 : static_cast<int>(raw));
+            }
+        }
+        v = parsed;
+        cached.store(v, std::memory_order_release);
+    }
+    return v;
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+inline bool token_graph_strict_fence() noexcept {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_acquire);
+    if (v < 0) {
+        const int parsed = strata::core::parse_env_tristate_strtol("STRATA_VERIFY_STRICT_FENCE");
+        v = (parsed == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_release);
+    }
+    return v != 0;
+}
+#endif
+
 }  // namespace
 
 bool session_replay_stages_per_layer(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
@@ -524,21 +558,15 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
     const cudaError_t le = cudaGraphLaunch(tg.exec, cs);
     if (le != cudaSuccess) { err = std::string("session_run_token: launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs);                     // one flush, so WDDM submits the graph now
-    const int flush_us = [] {
-        const char* e = std::getenv("STRATA_TG_FLUSH_US");
-        if (e == nullptr || e[0] == '\0') return 2000;   // 24 Sep: 0 flushes run as fast as 5 us ones; this only notices faults
-        const int v = std::atoi(e);
-        return v < 0 ? 0 : v;
-    }();
+    const int flush_us = token_graph_flush_us();
+    const bool zero_bubble_on = session_zero_bubble_pipe_enabled();
     volatile uint32_t* const seq = s.db->h_seq;
     volatile uint32_t* const flag = s.db->h_flag;
 #if defined(__x86_64__) || defined(_M_X64)
-    const bool strict_fence = [] {
-        const char* e = std::getenv("STRATA_VERIFY_STRICT_FENCE");
-        return e != nullptr && e[0] != '\0' && e[0] != '0';
-    }();
+    const bool strict_fence = token_graph_strict_fence();
 #endif
     using Clock = std::chrono::steady_clock;
+    const auto t_round_start = Clock::now();
     for (int64_t l = 0; l < g.n_layers; ++l) {
         const uint32_t want = (uint32_t) (l + 1);
         const auto t0 = Clock::now();
@@ -546,7 +574,8 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
         uint32_t spins = 0;
         progress_at("token: waiting for the GPU to reach layer", l);
         while (*seq < want) {
-            STRATA_SPIN_PAUSE();
+            if (zero_bubble_on) session_adaptive_pause(spins);
+            else STRATA_SPIN_PAUSE();
             if ((++spins & 1023u) != 0) continue;
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(flush_us)) {
@@ -586,8 +615,30 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
         tg.ms_pool += std::chrono::duration<double, std::milli>(t2 - t1).count();
     }
     progress_at("token: waiting for the GPU to finish the token");
-    const cudaError_t se = cudaStreamSynchronize(cs);
-    if (se != cudaSuccess) { err = std::string("session_run_token: ") + cudaGetErrorString(se); return false; }
+    if (zero_bubble_on) {
+        cudaEvent_t done_ev = nullptr;
+        if (cudaEventCreateWithFlags(&done_ev, cudaEventDisableTiming) != cudaSuccess) {
+            err = "session_run_token: async done event create failed";
+            return false;
+        }
+        struct DoneEvGuard {
+            cudaEvent_t ev = nullptr;
+            ~DoneEvGuard() { if (ev != nullptr) (void) cudaEventDestroy(ev); }
+        } done_guard{done_ev};
+        if (cudaEventRecord(done_ev, cs) != cudaSuccess) {
+            err = "session_run_token: async done event record failed";
+            return false;
+        }
+        if (!session_poll_mailbox_epoch_async(nullptr, 0, done_ev, 20000.0, err, "session_run_token: final async wait")) {
+            return false;
+        }
+    } else {
+        const cudaError_t se = cudaStreamSynchronize(cs);
+        if (se != cudaSuccess) { err = std::string("session_run_token: ") + cudaGetErrorString(se); return false; }
+    }
+    const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_round_start).count();
+    (void) session_spec_depth_registry().observe_and_choose(
+        &s, 1, 1, round_ms, strata::spec::SpecDepthCostController::Config{}.max_spec);
     progress_at("decode");
     progress_beat();
     return true;

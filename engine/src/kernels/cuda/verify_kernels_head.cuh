@@ -794,8 +794,7 @@ bool argmax_rows_wanted() {
     }
     bool want = (major == 8);
     if (major == 7) {   // STRATA_ARGMAX_ROWS_SM70=1: opt-in on Volta (measured on sm_70 only)
-        const char* e = std::getenv("STRATA_ARGMAX_ROWS_SM70");
-        want = e != nullptr && std::atoi(e) != 0;
+        want = env_strtol("STRATA_ARGMAX_ROWS_SM70", 0L) != 0L;
     }
     return want && multi_block_head_ops();
 #endif
@@ -894,3 +893,91 @@ void lm_head_lora_apply_gpu(const float* d_mixed, float* d_logits, const void* d
     }
 }
 
+
+namespace {
+
+// Priority A (gfx1101 GPU Execution Substrate Overhaul):
+// Strictly single-workgroup (1 x 32) Wave32 fused verify -> commit -> MTP draft-seed mailbox kernel.
+// Zero cross-workgroup global barrier deadlock risk; issues __threadfence_system() ONLY when
+// host_visible_commit is explicitly requested. Graph-capturable on HIP (gfx1101) and CUDA.
+__global__ void STRATA_VK_LAUNCH_BOUNDS(32, 4)
+verify_commit_seed_mailbox_kernel(DeviceVerifyCommitMailbox* __restrict__ mailbox,
+                                  const int32_t* __restrict__ verified_tokens,
+                                  const int32_t* __restrict__ n_keep_dev,
+                                  int n_keep_host,
+                                  int n_tok,
+                                  int64_t pos0,
+                                  int32_t slot_offset_base,
+                                  int32_t* __restrict__ commit_words_dst,
+                                  int32_t* __restrict__ mtp_seed_tok_dst,
+                                  int host_visible_commit) {
+    __shared__ __align__(16) int32_t s_tok[kVerifyMailboxMaxTokens];
+    const int lane = (int) threadIdx.x;
+
+    const int max_tok = (n_tok > 0) ? (n_tok < kVerifyMailboxMaxTokens ? n_tok : kVerifyMailboxMaxTokens) : 0;
+    int keep = (n_keep_dev != nullptr) ? *n_keep_dev : n_keep_host;
+    if (keep < 0) keep = 0;
+    if (keep > max_tok) keep = max_tok;
+
+    if (lane < kVerifyMailboxMaxTokens) {
+        int32_t tok = -1;
+        if (lane < max_tok && verified_tokens != nullptr) {
+            tok = verified_tokens[lane];
+        }
+        s_tok[lane] = tok;
+        mailbox->verified_tokens[lane] = tok;
+        if (commit_words_dst != nullptr && lane < max_tok) {
+            commit_words_dst[2 + lane] = (lane < keep) ? (int32_t) (pos0 + (int64_t) lane) : -1;
+        }
+    }
+    STRATA_HIP_LDS_BARRIER();
+
+    if (lane == 0) {
+        const int32_t seed_tok = (keep > 0) ? s_tok[keep - 1] : -1;
+        const int32_t keep_m1 = (keep > 0) ? (keep - 1) : 0;
+        mailbox->accepted_count = keep;
+        mailbox->next_pos = pos0 + (int64_t) keep;
+        mailbox->next_slot_offset = slot_offset_base + keep;
+        mailbox->mtp_draft_seed_token = seed_tok;
+        mailbox->commit_words[0] = keep;
+        mailbox->commit_words[1] = keep_m1;
+        mailbox->flags = host_visible_commit ? kMailboxFlagHostVisibleEpoch : kMailboxFlagNone;
+
+        if (commit_words_dst != nullptr) {
+            commit_words_dst[0] = keep;
+            commit_words_dst[1] = keep_m1;
+        }
+        if (mtp_seed_tok_dst != nullptr && seed_tok >= 0) {
+            *mtp_seed_tok_dst = seed_tok;
+        }
+
+        __threadfence();
+        const uint64_t next_epoch = mailbox->epoch + 1ull;
+        mailbox->epoch = next_epoch;
+
+        if (host_visible_commit) {
+            __threadfence_system();
+            *(volatile uint64_t*) &mailbox->host_visible_epoch = next_epoch;
+        }
+    }
+}
+
+}  // namespace
+
+void verify_commit_seed_mailbox(DeviceVerifyCommitMailbox* mailbox,
+                                const int32_t* verified_tokens,
+                                const int32_t* n_keep_dev,
+                                int n_keep_host,
+                                int n_tok,
+                                int64_t pos0,
+                                int32_t slot_offset_base,
+                                int32_t* commit_words_dst,
+                                int32_t* mtp_seed_tok_dst,
+                                bool host_visible_commit,
+                                void* stream) {
+    if (mailbox == nullptr) return;
+    verify_commit_seed_mailbox_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
+        mailbox, verified_tokens, n_keep_dev, n_keep_host, n_tok, pos0, slot_offset_base,
+        commit_words_dst, mtp_seed_tok_dst, host_visible_commit ? 1 : 0);
+    check("verify_commit_seed_mailbox");
+}

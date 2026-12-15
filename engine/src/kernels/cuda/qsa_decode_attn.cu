@@ -24,7 +24,44 @@
 #include <type_traits>
 
 namespace strata::kernels {
+
+namespace gfx11_qsa_pipe {
+
+inline constexpr int32_t kQsaHandoffFlagValid = 1 << 0;
+inline constexpr int32_t kQsaHandoffFlagIdentity = 1 << 1;
+inline constexpr int32_t kQsaHandoffFlagWave32Gfx11 = 1 << 2;
+
+// ABI-matched 32-byte, 16-byte-aligned device metadata populated by qsa_select.cu.
+struct alignas(16) QsaWave32HandoffMeta {
+    int32_t selected_count;
+    int32_t active_blocks;
+    int32_t total_blocks;
+    int32_t n_kv;
+    int32_t width;
+    uint32_t thr_key;
+    int32_t eq_budget;
+    int32_t flags;
+};
+static_assert(sizeof(QsaWave32HandoffMeta) == 32 && alignof(QsaWave32HandoffMeta) == 16,
+              "QsaWave32HandoffMeta ABI mismatch with qsa_select_topk_kernels.cuh");
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((weak))
+#endif
+extern const QsaWave32HandoffMeta* lookup_handoff_meta_for_attn(
+    void* stream, const int32_t* ids, int64_t cap, int64_t nq) noexcept;
+
+}  // namespace gfx11_qsa_pipe
+
 namespace {
+
+inline long attn_strtol_env(const char* name, long fallback) noexcept {
+    const char* v = std::getenv(name);
+    if (v == nullptr || *v == '\0') return fallback;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    return (end != v && *end == '\0') ? parsed : fallback;
+}
 
 inline bool env_eq1(const char* name) {
     const char* v = std::getenv(name);
@@ -139,13 +176,20 @@ attn_merge_v2_kernel(const float* __restrict__ part_acc,
                      const float* __restrict__ part_m,
                      const float* __restrict__ part_l, int n_chunks,
                      const int32_t* __restrict__ steps,
-                     float* __restrict__ attn, long long scratch_stride = 0) {
+                     float* __restrict__ attn, long long scratch_stride = 0,
+                     const gfx11_qsa_pipe::QsaWave32HandoffMeta* __restrict__ handoff_meta = nullptr) {
     part_acc += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_m   += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_l   += (size_t) blockIdx.y * (size_t) scratch_stride;
     attn     += (size_t) blockIdx.y * (size_t) gridDim.x * HD;
 
-    const int width = __ldg(steps + (size_t) blockIdx.y * kStepCount + kStepWidth);
+    int width = __ldg(steps + (size_t) blockIdx.y * kStepCount + kStepWidth);
+    if (handoff_meta != nullptr) {
+        const gfx11_qsa_pipe::QsaWave32HandoffMeta hm = handoff_meta[blockIdx.y];
+        if ((hm.flags & gfx11_qsa_pipe::kQsaHandoffFlagValid) != 0) {
+            width = (hm.active_blocks > 0) ? hm.selected_count : 0;
+        }
+    }
     const int n_act = (width > 0 && n_chunks > 0) ? min(n_chunks, (width - 1) / CHUNK + 1) : 0;
     const int h = blockIdx.x;
     const int kvh = h / G, hl = h % G;
@@ -306,6 +350,7 @@ static inline uint32_t qsa_hip_dev_caps() {
         if (prop.warpSize == 32 &&
             (std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 || std::strncmp(prop.gcnArchName, "gfx12", 5) == 0)) {
             v |= 4u;
+            if (std::strncmp(prop.gcnArchName, "gfx1101", 7) == 0) v |= 16u;
         }
 #if !defined(STRATA_HIP_GFX906)
         const photon_hip::QsaPhotonHipConfig probe = photon_hip::resolve_qsa_photon_hip_config(
@@ -324,6 +369,25 @@ static inline uint32_t qsa_hip_dev_caps() {
     return v;
 }
 #endif
+
+// STRATA_GFX11_QSA_FUSED_PIPE: default ON on gfx1101 Wave32, parsed via std::strtol + lock-free std::atomic cache.
+inline bool attn_gfx11_fused_pipe_enabled() noexcept {
+    const long env = attn_strtol_env("STRATA_GFX11_QSA_FUSED_PIPE", -1L);
+    if (env == 0L) return false;
+    if (env > 0L) return true;
+#if defined(__HIPCC__)
+    return (qsa_hip_dev_caps() & 16u) != 0u;
+#else
+    return false;
+#endif
+}
+
+inline const gfx11_qsa_pipe::QsaWave32HandoffMeta* resolve_gfx11_handoff_meta(
+    void* stream, const int32_t* ids, int64_t cap, int64_t n_q) noexcept {
+    if (!attn_gfx11_fused_pipe_enabled()) return nullptr;
+    if (&gfx11_qsa_pipe::lookup_handoff_meta_for_attn == nullptr) return nullptr;
+    return gfx11_qsa_pipe::lookup_handoff_meta_for_attn(stream, ids, cap, n_q);
+}
 
 #if defined(STRATA_ATTN_PRE75_BUILT)
 // CUDA: the current device is below sm_75 (experimental build) or STRATA_ATTN_DAILY=1 (any card); HIP: it is gfx103x
@@ -385,10 +449,9 @@ static inline bool rdna3_dpp_attn() { return false; }
 // Opt-in (default OFF): unlock batched multi-slot / multi-row pre75 attention when STRATA_ATTN_DAILY=1 / pre75_attn()
 // is active. Explicit STRATA_ATTN_PRE75_SLOTS=0/1 wins; otherwise follows STRATA_BATCH_QSA_STREAM_OPT.
 bool pre75_slots_on() {
-    const char* v = std::getenv("STRATA_ATTN_PRE75_SLOTS");
-    if (v != nullptr) return std::atoi(v) != 0;
-    const char* b = std::getenv("STRATA_BATCH_QSA_STREAM_OPT");
-    return b != nullptr && std::atoi(b) != 0;
+    const long v = attn_strtol_env("STRATA_ATTN_PRE75_SLOTS", -1L);
+    if (v >= 0L) return v != 0L;
+    return attn_strtol_env("STRATA_BATCH_QSA_STREAM_OPT", 0L) != 0L;
 }
 #endif
 
@@ -435,8 +498,8 @@ inline bool attn_nt_kv_stream(int kv_mode, int64_t n_q, int64_t cap, const QsaSh
 // STRATA_ATTN_MERGE_V2: 1 merges with attn_merge_v2_kernel, 0 with attn_merge_kernel.  Unset it follows
 // STRATA_ATTN_DAILY (the Daily had it on by default on NVIDIA), so upstream's merger stays the default.
 int attn_merge_v2() {
-    const char* v = std::getenv("STRATA_ATTN_MERGE_V2");
-    const int env = (v != nullptr && *v != '\0') ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+    const long raw_v = attn_strtol_env("STRATA_ATTN_MERGE_V2", -1L);
+    const int env = (raw_v < 0L) ? -1 : (raw_v != 0L ? 1 : 0);
     if (env >= 0) return env;
 #if defined(__HIPCC__)
     return (qsa_hip_dev_caps() & 4u) != 0u ? 1 : 0;   // default ON for RDNA3/4 Wave32 (gfx11/gfx12)
@@ -549,14 +612,15 @@ void dispatch_kv_mode(int kv_mode, Fn&& fn) {
 // the merge of `n_q` queries' partials: v2 = 0 attn_merge_kernel, 1 attn_merge_v2_kernel (bitwise the same output)
 void launch_merge(int v2, const float* part_acc, const float* part_m, const float* part_l, int n_chunks,
                   const int32_t* steps, float* attn, long long stride, unsigned n_head, unsigned n_q, cudaStream_t st,
-                  bool allow_photon = true) {
+                  bool allow_photon = true,
+                  const gfx11_qsa_pipe::QsaWave32HandoffMeta* handoff_meta = nullptr) {
     if (allow_photon && maybe_launch_photon_hip_wave32_merge(part_acc, part_m, part_l, n_chunks, stride, nullptr,
                                                              nullptr, nullptr, 0, attn, n_head, n_q, st)) {
         return;
     }
     if (v2)
-        attn_merge_v2_kernel<kMergeU><<<dim3(n_head, n_q), kMergeThreads, 0, st>>>(part_acc, part_m, part_l, n_chunks,
-                                                                                   steps, attn, stride);
+        attn_merge_v2_kernel<kMergeU><<<dim3(n_head, n_q), kMergeThreads, 0, st>>>(
+            part_acc, part_m, part_l, n_chunks, steps, attn, stride, handoff_meta);
     else
         attn_merge_kernel<<<dim3(n_head, n_q), HD, 0, st>>>(part_acc, part_m, part_l, n_chunks, attn, stride);
 }
@@ -565,7 +629,8 @@ void launch_merge(int v2, const float* part_acc, const float* part_m, const floa
 // environment's choice (lane cell, gfx906 swizzle, STRATA_ATTN_DAILY / PR #540); 0 is attn_chunk_kernel and 1 PR #540's
 // kernel where it is built (the parity harness: never the environment).
 void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
-                         int64_t cap, const QsaShapes& s, float* scratch, int64_t n_q, cudaStream_t st, int kernel) {
+                         int64_t cap, const QsaShapes& s, float* scratch, int64_t n_q, cudaStream_t st, int kernel,
+                         const gfx11_qsa_pipe::QsaWave32HandoffMeta* handoff_meta = nullptr) {
     const int kv_mode = attn_kv_mode(pools);
     const AttnScratchLayout L = make_scratch_layout(cap, s, scratch, /*batched=*/true);
     const dim3 grid((unsigned) L.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
@@ -592,7 +657,7 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
             constexpr int M = decltype(m_tag)::value;
             STRATA_ATTN_LANE_SEL(M, nt_kv)<<<grid, THREADS, 0, st>>>(
                 q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, L.scale,
-                L.part_acc, L.part_m, L.part_l, L.n_chunks, (int) cap, L.stride);
+                L.part_acc, L.part_m, L.part_l, L.n_chunks, (int) cap, L.stride, handoff_meta);
         });
         return;
     }
@@ -632,15 +697,16 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
         constexpr int M = decltype(m_tag)::value;
         STRATA_ATTN_CHUNK_SEL(M, pre, nt_kv, use_rdna3_dpp)<<<grid, THREADS, 0, st>>>(
             q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, L.scale,
-            L.part_acc, L.part_m, L.part_l, L.n_chunks, (int) cap, L.stride);
+            L.part_acc, L.part_m, L.part_l, L.n_chunks, (int) cap, L.stride, handoff_meta);
     });
 }
 
 void launch_merge_batch(const int32_t* steps, int64_t cap, const QsaShapes& s, const float* scratch, float* attn,
-                        int64_t n_q, int v2, cudaStream_t st, bool allow_photon = true) {
+                        int64_t n_q, int v2, cudaStream_t st, bool allow_photon = true,
+                        const gfx11_qsa_pipe::QsaWave32HandoffMeta* handoff_meta = nullptr) {
     const AttnScratchLayout L = make_scratch_layout(cap, s, const_cast<float*>(scratch), /*batched=*/true);
     launch_merge(v2, L.part_acc, L.part_m, L.part_l, L.n_chunks, steps, attn, L.stride,
-                 (unsigned) s.n_head, (unsigned) n_q, st, allow_photon);
+                 (unsigned) s.n_head, (unsigned) n_q, st, allow_photon, handoff_meta);
 }
 
 bool valid_attn_geom(const QsaShapes& s, int64_t cap, const float* q, const float* attn,
@@ -659,8 +725,10 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         std::exit(1);
     }
     cudaStream_t st = (cudaStream_t) stream;
-    launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, st, -1);
-    launch_merge_batch(steps, cap, s, scratch, attn, n_q, attn_merge_v2(), st);
+    const gfx11_qsa_pipe::QsaWave32HandoffMeta* const handoff_meta =
+        resolve_gfx11_handoff_meta(stream, ids, cap, n_q);
+    launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, st, -1, handoff_meta);
+    launch_merge_batch(steps, cap, s, scratch, attn, n_q, attn_merge_v2(), st, /*allow_photon=*/true, handoff_meta);
     check_attn_cuda("qsa_decode_attn_batch");
 }
 
@@ -699,11 +767,14 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     const dim3 grid((unsigned) L.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     const bool nt_kv = attn_nt_kv_stream(kv_mode, n_q, cap, s);
     cudaStream_t st = (cudaStream_t) stream;
+    const gfx11_qsa_pipe::QsaWave32HandoffMeta* const handoff_meta =
+        resolve_gfx11_handoff_meta(stream, ids, cap, n_q);
     dispatch_kv_mode(kv_mode, [&](auto m_tag) {
         constexpr int M = decltype(m_tag)::value;
         auto run = [&](auto kernel_fn) {
             kernel_fn<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, L.scale,
-                                                L.part_acc, L.part_m, L.part_l, L.n_chunks, (int) cap, L.stride);
+                                                L.part_acc, L.part_m, L.part_l, L.n_chunks, (int) cap, L.stride,
+                                                handoff_meta);
         };
 #if defined(STRATA_ATTN_PRE75_BUILT)
         if (use_pre75) {
@@ -723,7 +794,7 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
         else           run(nt_kv ? attn_chunk_slots_kernel<M, false, true> : attn_chunk_slots_kernel<M, false, false>);
     });
     launch_merge(attn_merge_v2(), L.part_acc, L.part_m, L.part_l, L.n_chunks, steps, attn, L.stride,
-                 (unsigned) s.n_head, (unsigned) n_q, st);
+                 (unsigned) s.n_head, (unsigned) n_q, st, /*allow_photon=*/true, handoff_meta);
     check_attn_cuda("qsa_decode_attn_slots");
     return true;
 }
@@ -766,11 +837,14 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
         return;
     }
     const bool nt_kv = attn_nt_kv_stream(kv_mode, n_q, cap, s);
+    const gfx11_qsa_pipe::QsaWave32HandoffMeta* const handoff_meta =
+        resolve_gfx11_handoff_meta(stream, ids, cap, n_q);
     dispatch_kv_mode(kv_mode, [&](auto m_tag) {
         constexpr int M = decltype(m_tag)::value;
         auto run = [&](auto kernel_fn) {
             kernel_fn<<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, L.scale,
-                                                L.part_acc, L.part_m, L.part_l, L.n_chunks, (int) cap, L.stride);
+                                                L.part_acc, L.part_m, L.part_l, L.n_chunks, (int) cap, L.stride,
+                                                handoff_meta);
         };
 #if defined(STRATA_ATTN_PRE75_BUILT)
         if (use_pre75) {
@@ -789,7 +863,7 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
         run(nt_kv ? attn_chunk_rows_kernel<M, true> : attn_chunk_rows_kernel<M, false>);
     });
     launch_merge(attn_merge_v2(), L.part_acc, L.part_m, L.part_l, L.n_chunks, steps, attn, L.stride,
-                 (unsigned) s.n_head, (unsigned) n_q, st);
+                 (unsigned) s.n_head, (unsigned) n_q, st, /*allow_photon=*/true, handoff_meta);
     check_attn_cuda("qsa_decode_attn_batch_rows");
 }
 
@@ -817,6 +891,8 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     const dim3 grid((unsigned) L.n_chunks, (unsigned) s.n_head_kv);
     const bool nt_kv = attn_nt_kv_stream(kv_mode, 1, cap, s);
     cudaStream_t st = (cudaStream_t) stream;
+    const gfx11_qsa_pipe::QsaWave32HandoffMeta* const handoff_meta =
+        resolve_gfx11_handoff_meta(stream, ids, cap, 1);
 #if !defined(__HIPCC__)
     if (kv_mode == 1 && attn_v3_on()) {
         attn_chunk_q8_v3_kernel<<<grid, THREADS, 0, st>>>(
@@ -838,16 +914,16 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
                 (nt_kv ? attn_chunk_kernel<M, true, false, false, true>
                        : attn_chunk_kernel<M, true, false, false, false>)<<<grid, THREADS, 0, st>>>(
                     q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size, L.scale,
-                    L.part_acc, L.part_m, L.part_l, L.n_chunks, 0, 0);
+                    L.part_acc, L.part_m, L.part_l, L.n_chunks, 0, 0, handoff_meta);
             } else {
                 STRATA_ATTN_CHUNK_SEL(M, pre, nt_kv, use_rdna3_dpp)<<<grid, THREADS, 0, st>>>(
                     q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size, L.scale,
-                    L.part_acc, L.part_m, L.part_l, L.n_chunks, 0, 0);
+                    L.part_acc, L.part_m, L.part_l, L.n_chunks, 0, 0, handoff_meta);
             }
         });
     }
     launch_merge(attn_merge_v2(), L.part_acc, L.part_m, L.part_l, L.n_chunks, step, attn, 0,
-                 (unsigned) s.n_head, 1u, st);
+                 (unsigned) s.n_head, 1u, st, /*allow_photon=*/true, handoff_meta);
     check_attn_cuda("qsa_decode_attn");
 }
 

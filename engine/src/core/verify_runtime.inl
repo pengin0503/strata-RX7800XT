@@ -79,11 +79,14 @@ void Verifier::raise_flag_b_ordered(uint32_t want, bool new_upload) {
     FlagSet& fs = flag_sets_[(want - 1) % (sizeof flag_sets_ / sizeof flag_sets_[0])];
 #if defined(__linux__) && defined(STRATA_USE_HIP)
     // Process lifetime setting: never mix tracked and untracked submissions.
-    static const bool fast = [] {
-        const char* v = std::getenv("STRATA_FLAG_B_COMPLETION");
-        return v && v[0] == '1' && v[1] == '\0';
-    }();
-    auto* completion = fast ? &flag_completion_ : nullptr;
+    static std::atomic<int> fast_cached{-1};
+    int fast_val = fast_cached.load(std::memory_order_acquire);
+    if (fast_val < 0) {
+        const int parsed = strata::core::parse_env_tristate_strtol("STRATA_FLAG_B_COMPLETION");
+        fast_val = (parsed == 1) ? 1 : 0;
+        fast_cached.store(fast_val, std::memory_order_release);
+    }
+    auto* completion = (fast_val != 0) ? &flag_completion_ : nullptr;
 #else
     auto* completion = static_cast<strata::core::FlagCompletion*>(nullptr);
 #endif
@@ -185,20 +188,23 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
     // STRATA_FORCE_FAULT=<m>:<bias> (test only, off by default, no output): adds <bias> to the logit of every token id divisible by <m>
     // before the rows are scored, so the token-forcing checker (tools/force_check.py) can be shown to reject a faulty build
     {
-        static const std::pair<int64_t, float> fault = [] {
-            const char* v = std::getenv("STRATA_FORCE_FAULT");
-            long long m = 0;
-            float b = 0.0f;
-            if (v != nullptr && std::sscanf(v, "%lld:%f", &m, &b) == 2 && m > 0) return std::make_pair((int64_t) m, b);
-            return std::make_pair((int64_t) 0, 0.0f);
-        }();
-        if (fault.first > 0)
+        const char* v = std::getenv("STRATA_FORCE_FAULT");
+        long long m = 0;
+        float b = 0.0f;
+        if (v != nullptr && std::sscanf(v, "%lld:%f", &m, &b) == 2 && m > 0) {
+            const int64_t stride = (int64_t) m;
             for (int t = 0; t < T; ++t)
-                for (int64_t v = 0; v < n_vocab_; v += fault.first) h[(size_t) t * (size_t) n_vocab_ + (size_t) v] += fault.second;
+                for (int64_t vi = 0; vi < n_vocab_; vi += stride) h[(size_t) t * (size_t) n_vocab_ + (size_t) vi] += b;
+        }
     }
     // Read once per window. K=1 can reuse the argmax without a vocabulary sort.
     const char* setting = std::getenv("STRATA_LOGPOS_TOPK");
-    const int topk = setting ? std::clamp(std::atoi(setting), 0, 256) : 0;
+    int topk = 0;
+    if (setting != nullptr && setting[0] != '\0') {
+        char* end = nullptr;
+        const long parsed = std::strtol(setting, &end, 10);
+        if (end != setting) topk = (int) std::clamp(parsed, 0L, 256L);
+    }
     return detail::write_logprob_rows(h.data(), n_vocab_, targets, T, pos0, extra_id, topk, out, err);
 }
 
@@ -241,24 +247,54 @@ bool Verifier::commit(int n_keep, std::string& err) {
                 std::fprintf(stderr, "strata verify: commit graph %.3f ms GPU on average over %lld commits\n", ct.ms / (double) ct.n,
                              (long long) ct.n);
         }
-        if (commit_exec_ == nullptr) { err = "verify: commit graph not captured"; return false; }
-        if (ct.on) cudaEventRecord(ct.b, cs_);
-        const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
-        if (ct.on) { cudaEventRecord(ct.e, cs_); ct.pending = true; }
-        if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
-        // set_commit_async: no wait here - the next window runs on the same stream after it, and the drafter (its own
-        // stream) reads only this window's final rows and its own K/V. h_commit_ is next written after the next window's
-        // results are read, i.e. after this graph has run.  Everything else waits on commit_done_ (wait_commit).
-        if (!g_commit_async || next_ != nullptr) {
-            const cudaError_t se = cudaStreamSynchronize(cs_);
-            if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
+        const bool use_dag = verify_commit_dag::device_commit_dag_active(device_);
+        verify_commit_dag::Slot* dag_slot =
+            use_dag ? verify_commit_dag::ensure_slot(this, device_, commit_, m_out_, tok_) : nullptr;
+        if (dag_slot != nullptr && dag_slot->h_mailbox != nullptr) {
+            dag_slot->h_mailbox->next_pos = last_pos0_ + (int64_t) n_keep;
+            dag_slot->h_mailbox->next_slot_offset = (int32_t) (last_pos0_ + n_keep);
+            (void) dag_slot->lifecycle.next_commit_epoch();
+        }
+        if (commit_exec_ == nullptr) {
+            if (verify_commit_dag::graph_capture_disabled()) {
+                // Safe non-graph fallback: update commit words and mailbox directly on cs_ with explicit host-visible fence.
+                strata::kernels::copy_i32_from_mapped(commit_, m_commit_, 2 + max_t_, cs_);
+                if (dag_slot != nullptr && dag_slot->d_mailbox != nullptr) {
+                    strata::kernels::verify_commit_seed_mailbox(
+                        dag_slot->d_mailbox, m_out_, commit_, n_keep, last_t_, last_pos0_,
+                        (int32_t) last_pos0_, nullptr, tok_, /*host_visible_commit=*/true, cs_);
+                }
+                const cudaError_t se = cudaStreamSynchronize(cs_);
+                if (se != cudaSuccess) { err = std::string("verify: commit fallback: ") + cudaGetErrorString(se); return false; }
+            } else {
+                err = "verify: commit graph not captured";
+                return false;
+            }
         } else {
-            const cudaError_t re = cudaEventRecord(commit_done_, cs_);
-            if (re != cudaSuccess) { err = std::string("verify: commit event: ") + cudaGetErrorString(re); return false; }
+            if (ct.on) cudaEventRecord(ct.b, cs_);
+            const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
+            if (ct.on) { cudaEventRecord(ct.e, cs_); ct.pending = true; }
+            if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
+            // set_commit_async: no wait here - the next window runs on the same stream after it, and the drafter (its own
+            // stream) reads only this window's final rows and its own K/V. h_commit_ is next written after the next window's
+            // results are read, i.e. after this graph has run.  Everything else waits on commit_done_ (wait_commit).
+            if (!g_commit_async || next_ != nullptr) {
+                if (dag_slot != nullptr && dag_slot->d_mailbox != nullptr) {
+                    // Explicit host-visible commit epoch: publish with __threadfence_system() before host sync.
+                    strata::kernels::verify_commit_seed_mailbox(
+                        dag_slot->d_mailbox, m_out_, commit_, n_keep, last_t_, last_pos0_,
+                        (int32_t) last_pos0_, nullptr, tok_, /*host_visible_commit=*/true, cs_);
+                }
+                const cudaError_t se = cudaStreamSynchronize(cs_);
+                if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
+            } else {
+                const cudaError_t re = cudaEventRecord(commit_done_, cs_);
+                if (re != cudaSuccess) { err = std::string("verify: commit event: ") + cudaGetErrorString(re); return false; }
 #if defined(_WIN32)
-            (void) cudaStreamQuery(cs_);
+                (void) cudaStreamQuery(cs_);
 #endif
-            commit_pending_ = true;
+                commit_pending_ = true;
+            }
         }
     }
     if (ple_stage())   // stages that share one session must advance it once

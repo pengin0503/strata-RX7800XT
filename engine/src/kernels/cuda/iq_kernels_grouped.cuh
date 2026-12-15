@@ -686,4 +686,242 @@ __global__ void STRATA_IQ_GRP_LB(256, 2) native_down_multi_kernel(const unsigned
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Arch Redesign Priority B: gfx1101 Persistent Wave32 Deduplicated Grouped Path
+// (`STRATA_GFX11_MOE_DEDUP_WAVE`, default ON on gfx1101 via lock-free atomic + strtol).
+// Streams each deduplicated active expert's quantized weights ONCE across the full
+// speculative verify window (T = 1..5) with bounded VGPRs for 60-CU occupancy.
+// ---------------------------------------------------------------------------
+#if defined(__HIP_PLATFORM_AMD__)
+#define STRATA_IQ_DEDUP_LB(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
+#else
+#define STRATA_IQ_DEDUP_LB(MAX_T, MIN_B) __launch_bounds__((MAX_T))
+#endif
+
+constexpr int kGfx11DedupMaxNC = 5;         // full speculative verify window T = 1..5 in one weight pass
+constexpr int kGfx11DedupThreads = 128;     // 4 Wave32 warps per block
+constexpr int kGfx11DedupRows = 4;          // 4 rows per block (1 Wave32 warp per row)
+constexpr int kGfx11DedupCuCount = 60;      // RX 7800 XT (gfx1101) CU count
+constexpr int kGfx11DedupBlocksPerCu = 4;   // 4 blocks/CU x 4 Wave32/block = 16 Wave32/CU (<= 64 VGPRs/lane)
+
+std::atomic<int> g_gfx11_moe_dedup_wave_grp{-1};
+
+inline bool gfx11_moe_dedup_wave_grp_enabled() noexcept {
+    int v = g_gfx11_moe_dedup_wave_grp.load(std::memory_order_acquire);
+    if (v < 0) {
+#if defined(__HIP_PLATFORM_AMD__)
+        constexpr int kDefault = 1;
+#else
+        constexpr int kDefault = 0;
+#endif
+        const char* env = std::getenv("STRATA_GFX11_MOE_DEDUP_WAVE");
+        if (env == nullptr || env[0] == '\0') {
+            v = kDefault;
+        } else {
+            char* end = nullptr;
+            const long parsed = std::strtol(env, &end, 10);
+            v = (end == env) ? kDefault : (parsed != 0 ? 1 : 0);
+        }
+        g_gfx11_moe_dedup_wave_grp.store(v, std::memory_order_release);
+    }
+    return v != 0;
+}
+
+inline dim3 gfx11_moe_dedup_persistent_grid(int64_t row_chunks, int64_t cap_groups) noexcept {
+    const int64_t gy = std::max<int64_t>(1, std::min<int64_t>(cap_groups, kGfx11DedupCuCount));
+    const int64_t max_gx = std::max<int64_t>(1, (kGfx11DedupCuCount * kGfx11DedupBlocksPerCu) / gy);
+    const int64_t gx = std::max<int64_t>(1, std::min<int64_t>(row_chunks, max_gx));
+    return dim3(static_cast<unsigned>(gx), static_cast<unsigned>(gy));
+}
+
+template<int TG, bool STAGE_GRID = kStageIqGrid<TG>>
+__global__ void STRATA_IQ_DEDUP_LB(kGfx11DedupThreads, kGfx11DedupBlocksPerCu)
+native_gu_dedup_wave32_kernel(const unsigned long long* __restrict__ grp_ptr,
+                              const int32_t* __restrict__ grp_start,
+                              const int32_t* __restrict__ n_groups,
+                              const int32_t* __restrict__ ent_tok,
+                              const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+                              float* __restrict__ gate, float* __restrict__ up) {
+    const int ng = *n_groups;
+    if (blockIdx.y >= ng) return;
+    STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TG, STAGE_GRID>::value);
+    static_assert(sizeof(s_grid_buf) <= 65536u, "native_gu_dedup_wave32_kernel LDS exceeds gfx1101 64 KiB/CU");
+    const uint32_t* s_grid = stage_iq_grid<TG, STAGE_GRID>(s_grid_buf, threadIdx.x, kGfx11DedupThreads);
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int nb = static_cast<int>(L.n_embd / Fmt<TG>::qk);
+    const int xb = static_cast<int>(L.n_embd / 32);
+    const int total_rows = 2 * static_cast<int>(L.n_ff);
+
+    for (int g = static_cast<int>(blockIdx.y); g < ng; g += static_cast<int>(gridDim.y)) {
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        if (e0 >= e1) continue;
+        const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
+
+        for (int rc = static_cast<int>(blockIdx.x); rc * kGfx11DedupRows < total_rows; rc += static_cast<int>(gridDim.x)) {
+            const int row = rc * kGfx11DedupRows + warp;
+            if (row >= total_rows) continue;
+            const bool is_up = row >= L.n_ff;
+            const int r = is_up ? (row - static_cast<int>(L.n_ff)) : row;
+            const uint8_t* wr = blob + (is_up ? L.up_off : 0) + static_cast<size_t>(r) * L.gu_row;
+            float* dst = is_up ? up : gate;
+            const float sc = (TG == 40 && L.tail_off) ? ld_tail_f32(blob, L.tail_off, is_up ? 1 : 0) : 1.0f;
+
+            for (int e = e0; e < e1; e += kGfx11DedupMaxNC) {
+                const int n = min(kGfx11DedupMaxNC, e1 - e);
+                if (n == 1) {
+                    const int off1[1] = { ent_tok[e] * xb };
+                    float s1[1];
+                    row_dot_multi_nt<TG, 1, true, STAGE_GRID, kGrpNtLoad<TG>>(wr, xq, off1, 1, nb, lane, s1, s_grid);
+                    if (lane == 0) dst[static_cast<size_t>(e) * L.n_ff + r] = s1[0] * sc;
+                } else if (n == 2) {
+                    const int off2[2] = { ent_tok[e] * xb, ent_tok[e + 1] * xb };
+                    float s2[2];
+                    row_dot_multi_nt<TG, 2, true, STAGE_GRID, kGrpNtLoad<TG>>(wr, xq, off2, 2, nb, lane, s2, s_grid);
+                    if (lane < 2) dst[static_cast<size_t>(e + lane) * L.n_ff + r] = s2[lane] * sc;
+                } else if (n == 3) {
+                    const int off3[3] = { ent_tok[e] * xb, ent_tok[e + 1] * xb, ent_tok[e + 2] * xb };
+                    float s3[3];
+                    row_dot_multi_nt<TG, 3, true, STAGE_GRID, kGrpNtLoad<TG>>(wr, xq, off3, 3, nb, lane, s3, s_grid);
+                    if (lane < 3) dst[static_cast<size_t>(e + lane) * L.n_ff + r] = s3[lane] * sc;
+                } else if (n == 4) {
+                    const int off4[4] = { ent_tok[e] * xb, ent_tok[e + 1] * xb, ent_tok[e + 2] * xb, ent_tok[e + 3] * xb };
+                    float s4[4];
+                    row_dot_multi_nt<TG, 4, true, STAGE_GRID, kGrpNtLoad<TG>>(wr, xq, off4, 4, nb, lane, s4, s_grid);
+                    if (lane < 4) dst[static_cast<size_t>(e + lane) * L.n_ff + r] = s4[lane] * sc;
+                } else {
+                    const int off5[5] = {
+                        ent_tok[e] * xb, ent_tok[e + 1] * xb, ent_tok[e + 2] * xb,
+                        ent_tok[e + 3] * xb, ent_tok[e + 4] * xb
+                    };
+                    float s5[5];
+                    row_dot_multi_nt<TG, 5, true, STAGE_GRID, kGrpNtLoad<TG>>(wr, xq, off5, 5, nb, lane, s5, s_grid);
+                    if (lane < 5) dst[static_cast<size_t>(e + lane) * L.n_ff + r] = s5[lane] * sc;
+                }
+            }
+        }
+    }
+}
+
+template<int TD, bool STAGE_TQ = false>
+__global__ void STRATA_IQ_DEDUP_LB(kGfx11DedupThreads, kGfx11DedupBlocksPerCu)
+native_down_dedup_wave32_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                const int32_t* __restrict__ grp_start,
+                                const int32_t* __restrict__ n_groups,
+                                const int32_t* __restrict__ ent_dst,
+                                const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+                                float* __restrict__ out) {
+    const int ng = *n_groups;
+    if (blockIdx.y >= ng) return;
+    STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TD, STAGE_TQ>::value);
+    const uint32_t* s_grid = stage_iq_grid<TD, STAGE_TQ>(s_grid_buf, threadIdx.x, kGfx11DedupThreads);
+    STRATA_SHARED_ALIGN16_U32(s_hq_dedup, kGfx11DedupMaxNC * 20 * 9);
+    static_assert(sizeof(s_grid_buf) + sizeof(s_hq_dedup) <= 65536u,
+                  "native_down_dedup_wave32_kernel LDS exceeds gfx1101 64 KiB/CU");
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int nb = static_cast<int>(L.n_ff / Fmt<TD>::qk);
+    const int hb = static_cast<int>(L.n_ff / 32);
+    const int total_rows = static_cast<int>(L.n_embd);
+
+    for (int g = static_cast<int>(blockIdx.y); g < ng; g += static_cast<int>(gridDim.y)) {
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        if (e0 >= e1) continue;
+        const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
+        const float sd = (TD == 40 && L.tail_off) ? ld_tail_f32(blob, L.tail_off, 2) : 1.0f;
+
+        if (hb <= 20) {
+            const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_dedup);
+            for (int e = e0; e < e1; e += kGfx11DedupMaxNC) {
+                const int n = min(kGfx11DedupMaxNC, e1 - e);
+                const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + static_cast<size_t>(e) * hb);
+                const int words = n * hb * 9;
+                if (g > static_cast<int>(blockIdx.y) || e > e0) STRATA_HIP_LDS_BARRIER();
+                stage_u32_vec128(s_hq_dedup, src, words, threadIdx.x, kGfx11DedupThreads);
+                STRATA_HIP_LDS_BARRIER();
+
+                for (int rc = static_cast<int>(blockIdx.x); rc * kGfx11DedupRows < total_rows; rc += static_cast<int>(gridDim.x)) {
+                    const int r = rc * kGfx11DedupRows + warp;
+                    if (r >= total_rows) continue;
+                    const uint8_t* wr = blob + L.down_off + static_cast<size_t>(r) * L.d_row;
+                    if (n == 1) {
+                        const int off1[1] = { 0 };
+                        float s1[1];
+                        row_dot_multi_nt<TD, 1, true, STAGE_TQ, kGrpNtLoad<TD>>(wr, s_hq, off1, 1, nb, lane, s1, s_grid);
+                        if (lane == 0) out[static_cast<size_t>(ent_dst[e]) * L.n_embd + r] = s1[0] * sd;
+                    } else if (n == 2) {
+                        const int off2[2] = { 0, hb };
+                        float s2[2];
+                        row_dot_multi_nt<TD, 2, true, STAGE_TQ, kGrpNtLoad<TD>>(wr, s_hq, off2, 2, nb, lane, s2, s_grid);
+                        if (lane < 2) out[static_cast<size_t>(ent_dst[e + lane]) * L.n_embd + r] = s2[lane] * sd;
+                    } else if (n == 3) {
+                        const int off3[3] = { 0, hb, 2 * hb };
+                        float s3[3];
+                        row_dot_multi_nt<TD, 3, true, STAGE_TQ, kGrpNtLoad<TD>>(wr, s_hq, off3, 3, nb, lane, s3, s_grid);
+                        if (lane < 3) out[static_cast<size_t>(ent_dst[e + lane]) * L.n_embd + r] = s3[lane] * sd;
+                    } else if (n == 4) {
+                        const int off4[4] = { 0, hb, 2 * hb, 3 * hb };
+                        float s4[4];
+                        row_dot_multi_nt<TD, 4, true, STAGE_TQ, kGrpNtLoad<TD>>(wr, s_hq, off4, 4, nb, lane, s4, s_grid);
+                        if (lane < 4) out[static_cast<size_t>(ent_dst[e + lane]) * L.n_embd + r] = s4[lane] * sd;
+                    } else {
+                        const int off5[5] = { 0, hb, 2 * hb, 3 * hb, 4 * hb };
+                        float s5[5];
+                        row_dot_multi_nt<TD, 5, true, STAGE_TQ, kGrpNtLoad<TD>>(wr, s_hq, off5, 5, nb, lane, s5, s_grid);
+                        if (lane < 5) out[static_cast<size_t>(ent_dst[e + lane]) * L.n_embd + r] = s5[lane] * sd;
+                    }
+                }
+            }
+        } else {
+            for (int rc = static_cast<int>(blockIdx.x); rc * kGfx11DedupRows < total_rows; rc += static_cast<int>(gridDim.x)) {
+                const int r = rc * kGfx11DedupRows + warp;
+                if (r >= total_rows) continue;
+                const uint8_t* wr = blob + L.down_off + static_cast<size_t>(r) * L.d_row;
+                for (int e = e0; e < e1; e += kGfx11DedupMaxNC) {
+                    const int n = min(kGfx11DedupMaxNC, e1 - e);
+                    int off[kGfx11DedupMaxNC];
+#pragma unroll
+                    for (int c = 0; c < kGfx11DedupMaxNC; ++c) off[c] = (e + min(c, n - 1)) * hb;
+                    float s[kGfx11DedupMaxNC];
+                    row_dot_multi_nt<TD, kGfx11DedupMaxNC, false, STAGE_TQ, kGrpNtLoad<TD>>(wr, hq, off, n, nb, lane, s, s_grid);
+#pragma unroll
+                    for (int c = 0; c < kGfx11DedupMaxNC; ++c)
+                        if (c < n && lane == c) out[static_cast<size_t>(ent_dst[e + c]) * L.n_embd + r] = s[c] * sd;
+                }
+            }
+        }
+    }
+}
+
+template<int TG>
+inline bool launch_gu_dedup_wave32(int64_t cap_groups, cudaStream_t s,
+                                   const unsigned long long* grp_ptr, const int32_t* grp_start,
+                                   const int32_t* n_groups, const int32_t* ent_tok,
+                                   const block_q8_1* xq, NativeExpertLayout L,
+                                   float* gate, float* up) {
+    if (!gfx11_moe_dedup_wave_grp_enabled() || cap_groups <= 0 || L.n_ff <= 0) return false;
+    const int64_t row_chunks = (2 * L.n_ff + kGfx11DedupRows - 1) / kGfx11DedupRows;
+    const dim3 grid = gfx11_moe_dedup_persistent_grid(row_chunks, cap_groups);
+    native_gu_dedup_wave32_kernel<TG><<<grid, kGfx11DedupThreads, 0, s>>>(
+        grp_ptr, grp_start, n_groups, ent_tok, xq, L, gate, up);
+    return true;
+}
+
+template<int TD>
+inline bool launch_down_dedup_wave32(int64_t cap_groups, cudaStream_t s,
+                                     const unsigned long long* grp_ptr, const int32_t* grp_start,
+                                     const int32_t* n_groups, const int32_t* ent_dst,
+                                     const block_q8_1* hq, NativeExpertLayout L,
+                                     float* out) {
+    if (!gfx11_moe_dedup_wave_grp_enabled() || cap_groups <= 0 || L.n_embd <= 0) return false;
+    const int64_t row_chunks = (L.n_embd + kGfx11DedupRows - 1) / kGfx11DedupRows;
+    const dim3 grid = gfx11_moe_dedup_persistent_grid(row_chunks, cap_groups);
+    native_down_dedup_wave32_kernel<TD><<<grid, kGfx11DedupThreads, 0, s>>>(
+        grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    return true;
+}
+
 }  // namespace

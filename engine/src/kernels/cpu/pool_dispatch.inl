@@ -1,6 +1,14 @@
 // Split from engine/src/kernels/cpu/pool.cpp (Wave 19 modular split, <=55 KB per file).
 // Zen 5 progressive PAUSE backoff for short spin-waits (preserves low-latency 1x pause for hot waits,
 // lowers L2/CCX coherency traffic on Ryzen 7 9700X during longer waits; portable fallback via strata_cpu_pause()).
+// Cache-line-aligned per-worker drain accumulators (eliminates false sharing on worker stack frames).
+struct alignas(64) DrainLocalStats {
+    uint32_t local_done = 0;
+    uint32_t local_sliced = 0;
+    int64_t dg_busy_local = 0;
+    int64_t dg_tasks_local = 0;
+};
+
 static inline void pool_dispatch_spin_pause(uint32_t& spins) noexcept {
     strata_cpu_pause();
     if (spins >= 64u) {
@@ -8,10 +16,10 @@ static inline void pool_dispatch_spin_pause(uint32_t& spins) noexcept {
         strata_cpu_pause();
         strata_cpu_pause();
         if (spins >= 256u) {
-            strata_cpu_pause();
-            strata_cpu_pause();
-            strata_cpu_pause();
-            strata_cpu_pause();
+            for (uint32_t p = 0; p < 12u; ++p) strata_cpu_pause();
+            if (spins >= 1024u && (spins & 63u) == 0u && zen5_roofline_opt_on()) {
+                pool_thread_yield();
+            }
         }
     }
     ++spins;
@@ -84,10 +92,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
     }
     const int s = numa_n_ == 0 ? 0 : id >= 0 ? wslice_[(size_t) id] : hslice_;
     const bool dg = diag_pool_on();
-    uint32_t local_done = 0;
-    uint32_t local_sliced = 0;
-    int64_t dg_busy_local = 0;
-    int64_t dg_tasks_local = 0;
+    DrainLocalStats dstats{};
     for (;;) {
         // STRATA_NUMA_SPLIT: a mode-5/6 batch lives on the slice heads, any other on `head_`; the epoch tag makes the
         // other family's claim fail, so `mode_` is never read before a claim has succeeded (pool.hpp)
@@ -147,11 +152,11 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 const int r1 = (int) std::min<int64_t>(per, r0 + (g1 - r));
                 SplitBufMulti& sb = split_multi_[(size_t) e];
                 if (mode_ == 3) {
-                    float* ff[MAXT];
+                    alignas(64) float* ff[MAXT];
                     for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
                     s2_expert_gu_rows_multi(mjobs_[e].blob, mjobs_[e].act, mjobs_[e].nt, ff, r0, r1);
                 } else {
-                    const ActQ* a2[MAXT];
+                    alignas(64) const ActQ* a2[MAXT];
                     for (int t = 0; t < mjobs_[e].nt; ++t) a2[t] = &sb.a2[t];
                     s2_expert_down_rows_multi(mjobs_[e].blob, a2, mjobs_[e].nt, mjobs_[e].out, r0, r1);
                 }
@@ -159,26 +164,26 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             }
         }
         if (dg_task) {
-            dg_busy_local += now_ns() - dg_t0;
-            ++dg_tasks_local;
+            dstats.dg_busy_local += now_ns() - dg_t0;
+            ++dstats.dg_tasks_local;
         }
-        if (sliced) ++local_sliced;
-        else ++local_done;
+        if (sliced) ++dstats.local_sliced;
+        else ++dstats.local_done;
     }
-    if (dg_tasks_local > 0) {
+    if (dstats.dg_tasks_local > 0) {
         DiagW& w = dg_w_[(size_t) (id >= 0 ? id : n_)];
-        w.busy.fetch_add(dg_busy_local, std::memory_order_relaxed);
-        w.tasks.fetch_add(dg_tasks_local, std::memory_order_relaxed);
+        w.busy.fetch_add(dstats.dg_busy_local, std::memory_order_relaxed);
+        w.tasks.fetch_add(dstats.dg_tasks_local, std::memory_order_relaxed);
     }
-    if (local_sliced > 0) {
+    if (dstats.local_sliced > 0) {
         NodeSync& ns = nsync_[(size_t) s];
         const uint32_t t = (uint32_t) ns.tasks;
         // the slice's last task stamps its drain time; read by the host once this thread has parked again
-        if (ns.done.fetch_add(local_sliced, std::memory_order_release) + local_sliced == t)
+        if (ns.done.fetch_add(dstats.local_sliced, std::memory_order_release) + dstats.local_sliced == t)
             ns.drained_ns.store(now_ns(), std::memory_order_relaxed);
     }
-    if (local_done > 0) {
-        done_.fetch_add(local_done, std::memory_order_release);
+    if (dstats.local_done > 0) {
+        done_.fetch_add(dstats.local_done, std::memory_order_release);
     }
 }
 
@@ -540,7 +545,7 @@ void ExpertPool::prefetch_task(int j) {
     const int64_t g0 = (int64_t) f.n_ff * j / W, g1 = (int64_t) f.n_ff * (j + 1) / W;
     const int64_t d0 = (int64_t) f.n_embd * j / W, d1 = (int64_t) f.n_embd * (j + 1) / W;
     uint64_t acc = 0;
-    const bool l2_pf = zen5_l2_tile_blocking_on();
+    const bool l2_pf = zen5_l2_tile_blocking_on() || zen5_roofline_opt_on();
     auto touch = [&](const uint8_t* a, size_t n) -> bool {
         for (size_t i = 0; i < n; i += 64) {
             if (l2_pf) {

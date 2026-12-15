@@ -1,6 +1,8 @@
 #include "strata/core/vmm.hpp"
 
 #include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <limits>
 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -26,23 +28,34 @@ struct Api {
 };
 
 std::atomic<uint64_t> g_vmm_live_bytes{0};
+std::atomic<uint64_t> g_vmm_prefill_scratch_bytes{0};
+std::atomic<uint64_t> g_vmm_last_cap_bytes{0};
 
-uint64_t parse_mib_env_bytes(const char* name) {
+uint64_t parse_mib_env_bytes(const char* name) noexcept {
     const char* cap_env = std::getenv(name);
-    if (cap_env == nullptr || cap_env[0] == '\0') return 0;
+    if (cap_env == nullptr || cap_env[0] == '\0' || std::isspace(static_cast<unsigned char>(cap_env[0]))) return 0;
+    errno = 0;
     char* endp = nullptr;
-    const unsigned long long mib = std::strtoull(cap_env, &endp, 10);
-    if (endp != cap_env && *endp == '\0' && mib > 0 && mib <= ((std::numeric_limits<uint64_t>::max)() >> 20)) {
-        return (uint64_t) mib << 20;
+    const long mib = std::strtol(cap_env, &endp, 10);
+    if (errno == 0 && endp != cap_env && *endp == '\0' && mib > 0 && mib <= 1048576L) {
+        return static_cast<uint64_t>(mib) << 20;
     }
     return 0;
 }
 
-uint64_t vmm_opt_in_max_bytes() {
+uint64_t vmm_opt_in_max_bytes() noexcept {
     const uint64_t vmm_max = parse_mib_env_bytes("STRATA_VMM_MAX_MIB");
     const uint64_t vram_cap = parse_mib_env_bytes("STRATA_VRAM_CAP_MIB");
-    if (vmm_max > 0 && vram_cap > 0) return vmm_max < vram_cap ? vmm_max : vram_cap;
-    return vmm_max > 0 ? vmm_max : vram_cap;
+    const uint64_t hip_cap = parse_mib_env_bytes("STRATA_HIP_SAFE_CAP_MIB");
+    uint64_t cap = 0;
+    auto take_min = [&](uint64_t v) noexcept {
+        if (v > 0 && (cap == 0 || v < cap)) cap = v;
+    };
+    take_min(vmm_max);
+    take_min(vram_cap);
+    take_min(hip_cap);
+    g_vmm_last_cap_bytes.store(cap, std::memory_order_release);
+    return cap;
 }
 
 void release_live_bytes(uint64_t gran) {
@@ -241,6 +254,45 @@ VmmChunk VmmRange::unmap(int64_t i) {
     return h;
 }
 
+uint64_t vmm_live_bytes() noexcept {
+    return g_vmm_live_bytes.load(std::memory_order_acquire);
+}
+
+uint64_t vmm_prefill_scratch_live_bytes() noexcept {
+    return g_vmm_prefill_scratch_bytes.load(std::memory_order_acquire);
+}
+
+bool vmm_prefill_scratch_reserve_bytes(uint64_t bytes) noexcept {
+    if (bytes == 0ull) return true;
+    const uint64_t max_bytes = vmm_opt_in_max_bytes();
+    uint64_t cur_scratch = g_vmm_prefill_scratch_bytes.load(std::memory_order_acquire);
+    for (;;) {
+        const uint64_t live = g_vmm_live_bytes.load(std::memory_order_acquire);
+        if (bytes > (std::numeric_limits<uint64_t>::max)() - cur_scratch) return false;
+        if (max_bytes > 0ull) {
+            if (live > max_bytes || cur_scratch > max_bytes - live || bytes > max_bytes - live - cur_scratch) {
+                return false;
+            }
+        }
+        if (g_vmm_prefill_scratch_bytes.compare_exchange_weak(
+                cur_scratch, cur_scratch + bytes, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return true;
+        }
+    }
+}
+
+void vmm_prefill_scratch_reclaim_bytes(uint64_t bytes) noexcept {
+    if (bytes == 0ull) return;
+    uint64_t cur = g_vmm_prefill_scratch_bytes.load(std::memory_order_acquire);
+    while (cur > 0ull) {
+        const uint64_t next = cur >= bytes ? cur - bytes : 0ull;
+        if (g_vmm_prefill_scratch_bytes.compare_exchange_weak(
+                cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            break;
+        }
+    }
+}
+
 }  // namespace strata::core
 
 #else  // not CUDA
@@ -262,28 +314,39 @@ struct Api {
 };
 
 std::atomic<uint64_t> g_vmm_live_bytes{0};
+std::atomic<uint64_t> g_vmm_prefill_scratch_bytes{0};
+std::atomic<uint64_t> g_vmm_last_cap_bytes{0};
 
-bool vmm_env_disabled() {
+bool vmm_env_disabled() noexcept {
     const char* off = std::getenv("STRATA_HIP_VMM");
     return off != nullptr && off[0] == '0';
 }
 
-uint64_t parse_mib_env_bytes(const char* name) {
+uint64_t parse_mib_env_bytes(const char* name) noexcept {
     const char* cap_env = std::getenv(name);
-    if (cap_env == nullptr || cap_env[0] == '\0') return 0;
+    if (cap_env == nullptr || cap_env[0] == '\0' || std::isspace(static_cast<unsigned char>(cap_env[0]))) return 0;
+    errno = 0;
     char* endp = nullptr;
-    const unsigned long long mib = std::strtoull(cap_env, &endp, 10);
-    if (endp != cap_env && *endp == '\0' && mib > 0 && mib <= ((std::numeric_limits<uint64_t>::max)() >> 20)) {
-        return (uint64_t) mib << 20;
+    const long mib = std::strtol(cap_env, &endp, 10);
+    if (errno == 0 && endp != cap_env && *endp == '\0' && mib > 0 && mib <= 1048576L) {
+        return static_cast<uint64_t>(mib) << 20;
     }
     return 0;
 }
 
-uint64_t vmm_opt_in_max_bytes() {
+uint64_t vmm_opt_in_max_bytes() noexcept {
     const uint64_t vmm_max = parse_mib_env_bytes("STRATA_VMM_MAX_MIB");
     const uint64_t vram_cap = parse_mib_env_bytes("STRATA_VRAM_CAP_MIB");
-    if (vmm_max > 0 && vram_cap > 0) return vmm_max < vram_cap ? vmm_max : vram_cap;
-    return vmm_max > 0 ? vmm_max : vram_cap;
+    const uint64_t hip_cap = parse_mib_env_bytes("STRATA_HIP_SAFE_CAP_MIB");
+    uint64_t cap = 0;
+    auto take_min = [&](uint64_t v) noexcept {
+        if (v > 0 && (cap == 0 || v < cap)) cap = v;
+    };
+    take_min(vmm_max);
+    take_min(vram_cap);
+    take_min(hip_cap);
+    g_vmm_last_cap_bytes.store(cap, std::memory_order_release);
+    return cap;
 }
 
 void fail(const char* what, hipError_t e) {
@@ -496,6 +559,44 @@ VmmChunk VmmRange::unmap(int64_t i) {
     h_[(size_t) i] = 0;
     return h;
 }
+uint64_t vmm_live_bytes() noexcept {
+    return g_vmm_live_bytes.load(std::memory_order_acquire);
+}
+
+uint64_t vmm_prefill_scratch_live_bytes() noexcept {
+    return g_vmm_prefill_scratch_bytes.load(std::memory_order_acquire);
+}
+
+bool vmm_prefill_scratch_reserve_bytes(uint64_t bytes) noexcept {
+    if (bytes == 0ull) return true;
+    const uint64_t max_bytes = vmm_opt_in_max_bytes();
+    uint64_t cur_scratch = g_vmm_prefill_scratch_bytes.load(std::memory_order_acquire);
+    for (;;) {
+        const uint64_t live = g_vmm_live_bytes.load(std::memory_order_acquire);
+        if (bytes > (std::numeric_limits<uint64_t>::max)() - cur_scratch) return false;
+        if (max_bytes > 0ull) {
+            if (live > max_bytes || cur_scratch > max_bytes - live || bytes > max_bytes - live - cur_scratch) {
+                return false;
+            }
+        }
+        if (g_vmm_prefill_scratch_bytes.compare_exchange_weak(
+                cur_scratch, cur_scratch + bytes, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return true;
+        }
+    }
+}
+
+void vmm_prefill_scratch_reclaim_bytes(uint64_t bytes) noexcept {
+    if (bytes == 0ull) return;
+    uint64_t cur = g_vmm_prefill_scratch_bytes.load(std::memory_order_acquire);
+    while (cur > 0ull) {
+        const uint64_t next = cur >= bytes ? cur - bytes : 0ull;
+        if (g_vmm_prefill_scratch_bytes.compare_exchange_weak(
+                cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            break;
+        }
+    }
+}
 }  // namespace strata::core
 #else
 namespace strata::core {
@@ -513,6 +614,35 @@ bool VmmRange::map_one(int64_t, VmmChunk) { return false; }
 bool VmmRange::set_access(int64_t, int64_t) { return false; }
 bool VmmRange::commit_run(int64_t, int64_t) { return false; }
 VmmChunk VmmRange::unmap(int64_t) { return 0; }
+namespace {
+std::atomic<uint64_t> g_fallback_prefill_scratch_bytes{0};
+}  // namespace
+uint64_t vmm_live_bytes() noexcept { return 0ull; }
+uint64_t vmm_prefill_scratch_live_bytes() noexcept {
+    return g_fallback_prefill_scratch_bytes.load(std::memory_order_acquire);
+}
+bool vmm_prefill_scratch_reserve_bytes(uint64_t bytes) noexcept {
+    if (bytes == 0ull) return true;
+    uint64_t cur = g_fallback_prefill_scratch_bytes.load(std::memory_order_acquire);
+    for (;;) {
+        if (bytes > (std::numeric_limits<uint64_t>::max)() - cur) return false;
+        if (g_fallback_prefill_scratch_bytes.compare_exchange_weak(
+                cur, cur + bytes, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return true;
+        }
+    }
+}
+void vmm_prefill_scratch_reclaim_bytes(uint64_t bytes) noexcept {
+    if (bytes == 0ull) return;
+    uint64_t cur = g_fallback_prefill_scratch_bytes.load(std::memory_order_acquire);
+    while (cur > 0ull) {
+        const uint64_t next = cur >= bytes ? cur - bytes : 0ull;
+        if (g_fallback_prefill_scratch_bytes.compare_exchange_weak(
+                cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            break;
+        }
+    }
+}
 }  // namespace strata::core
 #endif
 #endif

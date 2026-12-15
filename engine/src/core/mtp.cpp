@@ -1,5 +1,6 @@
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
 #include "strata/core/mtp.hpp"
+#include "strata/spec/controller.hpp"
 #include "strata/core/zero_sync_decode.hpp"
 #include "strata/core/format_agnostic_opt.hpp"
 #include "strata/core/mtp_head_rule.hpp"
@@ -118,6 +119,14 @@ constexpr float EPS = 1e-6f;
 bool env_flag_1(const char* name) {
     const char* v = std::getenv(name);
     return v != nullptr && v[0] == '1';
+}
+bool env_flag_strtol(const char* name, bool default_on) noexcept {
+    const char* v = std::getenv(name);
+    if (v == nullptr || *v == '\0') return default_on;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v) return default_on;
+    return parsed != 0;
 }
 // #783 PR-i: STRATA_MTP_CATCHUP_ALL=1 catches the drafter's K/V up for the whole verified window, rejected rows included
 bool mtp_catchup_all() {
@@ -305,35 +314,19 @@ void mtp_tail_destroy(const MtpDrafter* self) {
 
 #if defined(STRATA_USE_HIP)
 bool mtp_q4_fused_argmax_on() {
-    if (const char* v = std::getenv("STRATA_MTP_Q4_FUSED_ARGMAX"); v != nullptr && *v != '\0') {
-        return std::atoi(v) != 0;
-    }
-    return true;
+    return env_flag_strtol("STRATA_MTP_Q4_FUSED_ARGMAX", true);
 }
 #endif
 
-// Opt-in adaptive draft length with hysteresis (STRATA_MTP_ADAPTIVE_SPEC=1, Delta-KLD=0.0).
-// Tuned for JA (38-40% accept -> cap=1) vs Code/Needle (78% accept -> full max_steps).
-bool mtp_adaptive_spec_enabled() {
-    const char* v = std::getenv("STRATA_MTP_ADAPTIVE_SPEC");
-    return v != nullptr && v[0] == '1' && v[1] == '\0';
-}
-float mtp_adaptive_env_f(const char* name, float def, float lo, float hi) {
-    const char* v = std::getenv(name);
-    if (!v || !*v) return def;
-    char* end = nullptr;
-    const float x = std::strtof(v, &end);
-    return (end != v && *end == '\0' && std::isfinite(x) && x >= lo && x <= hi) ? x : def;
-}
+// Priority S: Cost-aware dynamic speculative depth control via SpecDepthCostController
+// (`STRATA_SPEC_ADAPTIVE_COST`, default ON, Delta-KLD = 0.0). Replaces static/heuristic width rules.
 struct MtpAdaptiveSpec {
-    float ema_acc = 0.0f;
-    float ema_prop = 0.0f;
-    int samples = 0;
-    int cur_cap = 0;
+    strata::spec::SpecDepthCostController ctrl{};
     int prev_prop = 0;
-    int cooldown = 0;
-    int full_streak = 0;
+    double prev_round_ms = 0.0;
+    float prev_top1_conf = -1.0f;
     int64_t last_p = -1;
+    bool initialized = false;
 };
 std::mutex& mtp_adaptive_mu() { static std::mutex m; return m; }
 std::unordered_map<const MtpDrafter*, MtpAdaptiveSpec>& mtp_adaptive_map() {
@@ -349,57 +342,35 @@ void mtp_adaptive_spec_destroy(const MtpDrafter* self) {
     mtp_adaptive_map().erase(self);
 }
 int mtp_adaptive_spec_cap(const MtpDrafter* self, int64_t p, int a, int max_steps) {
-    if (max_steps <= 1 || !mtp_adaptive_spec_enabled()) return max_steps;
-    const float lo = mtp_adaptive_env_f("STRATA_MTP_ADAPTIVE_LO", 0.45f, 0.05f, 0.90f);
-    const float hi = mtp_adaptive_env_f("STRATA_MTP_ADAPTIVE_HI", 0.62f, lo + 0.05f, 0.98f);
+    if (max_steps <= 1 || !strata::spec::spec_adaptive_cost_enabled()) return max_steps;
     std::lock_guard<std::mutex> lk(mtp_adaptive_mu());
     auto& st = mtp_adaptive_map()[self];
-    if (st.cur_cap <= 0 || p <= st.last_p) {
+    if (!st.initialized || p <= st.last_p) {
         st = MtpAdaptiveSpec{};
-        st.cur_cap = max_steps;
+        st.ctrl.reset(max_steps);
+        st.initialized = true;
         return max_steps;
     }
     if (st.prev_prop > 0) {
-        const int acc = std::max(0, std::min(a, st.prev_prop));
-        constexpr float kAlpha = 0.25f;
-        if (st.samples == 0) {
-            st.ema_acc = (float) acc;
-            st.ema_prop = (float) st.prev_prop;
-        } else {
-            st.ema_acc = (1.0f - kAlpha) * st.ema_acc + kAlpha * (float) acc;
-            st.ema_prop = (1.0f - kAlpha) * st.ema_prop + kAlpha * (float) st.prev_prop;
-        }
-        if (st.samples < 1000000) ++st.samples;
-        if (acc == st.prev_prop && st.prev_prop == st.cur_cap) {
-            ++st.full_streak;
-        } else {
-            st.full_streak = 0;
-        }
-        if (st.cooldown > 0) --st.cooldown;
-        if (st.full_streak >= 2 && st.cur_cap < max_steps) {
-            ++st.cur_cap;
-            st.full_streak = 0;
-            st.cooldown = 2;
-        } else if (st.cooldown == 0 && st.samples >= 2 && st.ema_prop > 0.0f) {
-            const float rate = st.ema_acc / st.ema_prop;
-            if (rate < lo && st.cur_cap > 1) {
-                --st.cur_cap;
-                st.cooldown = 3;
-            } else if (rate > hi && st.cur_cap < max_steps) {
-                ++st.cur_cap;
-                st.cooldown = 3;
-            }
-        }
+        strata::spec::SpecDepthCostController::Observation obs{};
+        obs.proposed_k = st.prev_prop;
+        obs.accepted_tokens = std::max(0, std::min(a, st.prev_prop));
+        obs.round_ms = st.prev_round_ms;
+        obs.mtp_top1_conf = (st.prev_top1_conf >= 0.0f) ? static_cast<double>(st.prev_top1_conf) : -1.0;
+        obs.suffix_hit_conf = -1.0;
+        st.ctrl.observe(obs);
     }
-    st.cur_cap = std::max(1, std::min(st.cur_cap, max_steps));
-    return st.cur_cap;
+    return std::max(1, std::min(st.ctrl.choose_k(max_steps), max_steps));
 }
-void mtp_adaptive_spec_record(const MtpDrafter* self, int64_t p, int n_proposed) {
-    if (!mtp_adaptive_spec_enabled()) return;
+void mtp_adaptive_spec_record(const MtpDrafter* self, int64_t p, int n_proposed,
+                              double round_ms = 0.0, float top1_conf = -1.0f) {
+    if (!strata::spec::spec_adaptive_cost_enabled()) return;
     std::lock_guard<std::mutex> lk(mtp_adaptive_mu());
     auto& st = mtp_adaptive_map()[self];
     st.last_p = p;
     st.prev_prop = std::max(0, n_proposed);
+    st.prev_round_ms = (std::isfinite(round_ms) && round_ms > 0.0) ? round_ms : 0.0;
+    st.prev_top1_conf = (std::isfinite(top1_conf) && top1_conf >= 0.0f) ? top1_conf : -1.0f;
 }
 }  // namespace
 

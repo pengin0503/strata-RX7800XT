@@ -13,6 +13,32 @@ inline bool gdn_commit_split_env() {
 inline bool gdn_dbg_env() {
     return env_eq1("STRATA_DBG_GDN");
 }
+inline int gdn_env_tristate_strtol(const char* name) {
+    const char* e = std::getenv(name);
+    if (e == nullptr || e[0] == '\0') return -1;
+    char* end = nullptr;
+    const long parsed = std::strtol(e, &end, 10);
+    if (end == e) return -1;
+    return parsed != 0L ? 1 : 0;
+}
+inline bool gdn_zero_copy_env() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v == -1) {
+        const int parsed = gdn_env_tristate_strtol("STRATA_GFX11_GDN_ZERO_COPY");
+        if (parsed != -1) {
+            v = parsed;
+        } else {
+#if defined(__gfx1101__) || (defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906))
+            v = 1;
+#else
+            v = 0;
+#endif
+        }
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
 
 constexpr int S = 128;          // GDN state size
 static_assert(S == strata::core::kCompiledGeometry.ssm_state_size, "verify_kernels is compiled for core/geometry.hpp");
@@ -344,8 +370,9 @@ gdn_fused_commit_kernel(float* __restrict__ state, long long state_stride, long 
 
 template<bool Fuse = false>
 inline bool gdn_rolling_env() {
-    const char* e = std::getenv(Fuse ? "STRATA_GDN_FUSE_HISTORY" : "STRATA_GDN_ROLLING_COMMIT");
-    return e != nullptr && e[0] == '1' && e[1] == '\0';
+    const int parsed = gdn_env_tristate_strtol(Fuse ? "STRATA_GDN_FUSE_HISTORY" : "STRATA_GDN_ROLLING_COMMIT");
+    if (parsed != -1) return parsed != 0;
+    return gdn_zero_copy_env();
 }
 #endif
 
@@ -825,6 +852,166 @@ __global__ void __launch_bounds__(S, 4) gdn_out_norm_128_kernel(const float* __r
     }
 }
 
+// ---------------------------------------------------------------------------
+// Zero-Copy Ring-Indexed Speculative GDN Verify / Commit / Rollback (gfx1101)
+// ---------------------------------------------------------------------------
+// Replaces full GDN state snapshot copies across 30 layers with a ring-indexed
+// slot descriptor (GdnSpecRingSlot + GdnSpecRingLayout).
+//   - Verify writes step t+1 into `slot->slot_for_step(t + 1)` without mutating
+//     `slot->active_slot()`.
+//   - Commit advances `slot->slot_index` in O(1) via `commit_accept_count(n_keep)`
+//     with zero state copy.
+//   - Rollback resets `pending_depth` in O(1) via `rollback()` with zero copy,
+//     preserving bit-exact state equivalence.
+__device__ __forceinline__ float gdn_spec_ring_readlane(float val, int r) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(val), r));
+#else
+    return __shfl_sync(0xffffffffu, val, r, 32);
+#endif
+}
+
+__global__ void __launch_bounds__(32 * RG, 2)
+gdn_spec_ring_step_layers_kernel(float* __restrict__ ring_base,
+                                 gdn_rolling::GdnSpecRingLayout layout,
+                                 const gdn_rolling::GdnSpecRingSlot* __restrict__ dev_slot,
+                                 const float* __restrict__ qkv, long long qkv_stride,
+                                 const float* __restrict__ hbuf, long long h_stride, int C,
+                                 const float* __restrict__ gate, const float* __restrict__ beta,
+                                 long long gb_stride, float* __restrict__ y, long long y_stride,
+                                 int h_k, int h_v, int n_tok, int t_out_begin) {
+    static_assert(RG == 4 && RPG == 32);
+    if (!dev_slot || !dev_slot->valid() || !layout.valid() || n_tok <= 0) return;
+    if (static_cast<uint32_t>(n_tok) >= dev_slot->capacity) return;
+
+    __shared__ __align__(16) float red_kv[2][RG][32];
+    __shared__ __align__(16) float red_o[RG][32];
+    static_assert(sizeof(red_kv) + sizeof(red_o) <= 65536u,
+                  "gdn_spec_ring_step_layers_kernel LDS exceeds 64 KiB");
+
+    const uint32_t z = blockIdx.z;
+    const int head = blockIdx.x;
+    const int lane = threadIdx.x;  // 0..31 (one Wave32 per row group)
+    const int rg = threadIdx.y;    // 0..3
+    const int tid = rg * 32 + lane;
+    const auto loc = gdn_rolling::locate(head, blockIdx.y, rg, lane, h_k, h_v);
+    const int col = loc.col;
+    const int qh = STRATA_GDN_QH(head, h_k, h_v);
+    const int qk = S * h_k;
+    const int value_dim = S * h_v;
+    const float inv_sqrt_s = rsqrtf((float) S);
+
+    const uint32_t base_slot = dev_slot->active_slot();
+    const float* const state_in = layout.const_state_ptr(ring_base, z, base_slot) + loc.base;
+    const size_t stride = loc.stride;
+
+    const float* hbuf_k = hbuf + (long long) z * h_stride + loc.k;
+    const float* hbuf_q = hbuf + (long long) z * h_stride + qh * S + tid;
+    const float* hbuf_v = hbuf + (long long) z * h_stride + loc.v;
+    const float* gate_h = gate + (long long) z * gb_stride + head;
+    const float* beta_h = beta + (long long) z * gb_stride + head;
+    float* y_col = y ? (y + (long long) z * y_stride + head * S + col) : nullptr;
+
+    float kn = __ldg(hbuf_k);
+    float qn = (y_col != nullptr && 0 >= t_out_begin) ? __ldg(hbuf_q) : 0.0f;
+    float vn = __ldg(hbuf_v);
+    float gn = __ldg(gate_h);
+    float bn = __ldg(beta_h);
+
+    float s[RPG];
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = __ldg(state_in + r * stride + col);
+
+    const std::size_t ch = gdn_rolling::channel(head, blockIdx.y, rg, lane);
+    const float* const conv_in_base = (qkv != nullptr && C > 0) ? layout.const_conv_ptr(ring_base, z, base_slot) : nullptr;
+    const float* const qkv_layer = (qkv != nullptr) ? (qkv + (long long) z * qkv_stride) : nullptr;
+    float conv_win[3] = {0.0f, 0.0f, 0.0f};
+    if (conv_in_base != nullptr && ch < static_cast<std::size_t>(C)) {
+        conv_win[0] = conv_in_base[ch * 3u];
+        conv_win[1] = conv_in_base[ch * 3u + 1u];
+        conv_win[2] = conv_in_base[ch * 3u + 2u];
+    }
+
+#pragma unroll 1
+    for (int t = 0; t < n_tok; ++t) {
+        const float key = kn, qry = qn, val = vn, g = __expf(gn), b = bn;
+        if (t + 1 < n_tok) {
+            hbuf_k += C;
+            hbuf_q += C;
+            hbuf_v += C;
+            gate_h += h_v;
+            beta_h += h_v;
+            kn = __ldg(hbuf_k);
+            if (y_col != nullptr && t + 1 >= t_out_begin) qn = __ldg(hbuf_q);
+            vn = __ldg(hbuf_v);
+            gn = __ldg(gate_h);
+            bn = __ldg(beta_h);
+        }
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], gdn_spec_ring_readlane(key, r), kv);
+        const int buf = t & 1;
+        red_kv[buf][rg][lane] = kv;
+        gdn_lds_barrier();
+        const float kv_col = red_kv[buf][0][lane] + red_kv[buf][1][lane] + red_kv[buf][2][lane] + red_kv[buf][3][lane];
+        const float delta = (val - g * kv_col) * b;
+
+        const uint32_t next_slot = dev_slot->slot_for_step(static_cast<uint32_t>(t + 1));
+        float* const state_out = layout.state_ptr(ring_base, z, next_slot) + loc.base;
+        if (y_col != nullptr && t >= t_out_begin) {
+            float o = 0.0f;
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) {
+                s[r] = fmaf(g, s[r], gdn_spec_ring_readlane(key, r) * delta);
+                o = fmaf(s[r], gdn_spec_ring_readlane(qry, r), o);
+                state_out[r * stride + col] = s[r];
+            }
+            red_o[rg][lane] = o;
+            gdn_lds_barrier();
+            if (rg == 0) {
+                y_col[(size_t) t * value_dim] = (red_o[0][lane] + red_o[1][lane] + red_o[2][lane] + red_o[3][lane]) * inv_sqrt_s;
+            }
+        } else {
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) {
+                s[r] = fmaf(g, s[r], gdn_spec_ring_readlane(key, r) * delta);
+                state_out[r * stride + col] = s[r];
+            }
+        }
+
+        if (conv_in_base != nullptr && ch < static_cast<std::size_t>(C)) {
+            const float x_new = __ldg(qkv_layer + (size_t) t * C + ch);
+            conv_win[0] = conv_win[1];
+            conv_win[1] = conv_win[2];
+            conv_win[2] = x_new;
+            float* const conv_out = layout.conv_ptr(ring_base, z, next_slot);
+            conv_out[ch * 3u] = conv_win[0];
+            conv_out[ch * 3u + 1u] = conv_win[1];
+            conv_out[ch * 3u + 2u] = conv_win[2];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(32, 1)
+gdn_spec_ring_commit_kernel(gdn_rolling::GdnSpecRingSlot* __restrict__ dev_slot,
+                            const int32_t* __restrict__ n_keep, int n_max) {
+    if (blockIdx.x != 0 || threadIdx.x != 0 || dev_slot == nullptr || !dev_slot->valid()) return;
+    const int n = n_keep != nullptr ? *n_keep : 0;
+    if (n <= 0) {
+        dev_slot->rollback();
+        return;
+    }
+    const uint32_t max_step = dev_slot->capacity - 1u;
+    const uint32_t clamped = static_cast<uint32_t>(n > n_max ? n_max : n);
+    dev_slot->commit_accept_count(clamped > max_step ? max_step : clamped);
+}
+
+__global__ void __launch_bounds__(32, 1)
+gdn_spec_ring_rollback_kernel(gdn_rolling::GdnSpecRingSlot* __restrict__ dev_slot) {
+    if (blockIdx.x != 0 || threadIdx.x != 0 || dev_slot == nullptr || !dev_slot->valid()) return;
+    dev_slot->rollback();
+}
+
 }  // namespace
 
 void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
@@ -855,7 +1042,8 @@ static bool gdn_verify_rdna3_env() {
     static std::atomic<int> cached{-1};
     int v = cached.load(std::memory_order_relaxed);
     if (v == -1) {
-        v = env_eq1("STRATA_GDN_VERIFY_RDNA3") ? 1 : 0;
+        const int parsed = gdn_env_tristate_strtol("STRATA_GDN_VERIFY_RDNA3");
+        v = (parsed != -1) ? parsed : (gdn_zero_copy_env() ? 1 : 0);
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0;
@@ -1063,4 +1251,36 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
             state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin, nullptr);
     }
     check("gdn_step_norm_multi");
+}
+
+// Zero-copy ring-indexed speculative GDN verify/commit/rollback host entrypoints.
+void gdn_spec_ring_verify_layers(float* ring_base, const gdn_rolling::GdnSpecRingLayout& layout,
+                                 const gdn_rolling::GdnSpecRingSlot* dev_slot,
+                                 const float* qkv, int64_t qkv_stride,
+                                 const float* h, int64_t h_stride, int conv_channels,
+                                 const float* gate, const float* beta, int64_t gb_stride,
+                                 float* y, int64_t y_stride, int h_k, int h_v,
+                                 int n_tok, int t_out_begin, void* stream) {
+    if (!ring_base || !dev_slot || !layout.valid() || !h || !gate || !beta ||
+        h_k <= 0 || h_v <= 0 || h_v % h_k != 0 || n_tok <= 0 ||
+        static_cast<uint32_t>(n_tok) >= layout.capacity) {
+        std::fprintf(stderr, "gdn_spec_ring_verify_layers: invalid arguments\n");
+        std::exit(1);
+    }
+    gdn_spec_ring_step_layers_kernel<<<dim3((unsigned) h_v, 4u, layout.n_layers), dim3(32, RG), 0, (cudaStream_t) stream>>>(
+        ring_base, layout, dev_slot, qkv, (long long) qkv_stride, h, (long long) h_stride, conv_channels,
+        gate, beta, (long long) gb_stride, y, (long long) y_stride, h_k, h_v, n_tok, t_out_begin);
+    check("gdn_spec_ring_verify_layers");
+}
+
+void gdn_spec_ring_commit(gdn_rolling::GdnSpecRingSlot* dev_slot, const int32_t* n_keep, int n_max, void* stream) {
+    if (!dev_slot || n_max < 0) return;
+    gdn_spec_ring_commit_kernel<<<1u, 32u, 0, (cudaStream_t) stream>>>(dev_slot, n_keep, n_max);
+    check("gdn_spec_ring_commit");
+}
+
+void gdn_spec_ring_rollback(gdn_rolling::GdnSpecRingSlot* dev_slot, void* stream) {
+    if (!dev_slot) return;
+    gdn_spec_ring_rollback_kernel<<<1u, 32u, 0, (cudaStream_t) stream>>>(dev_slot);
+    check("gdn_spec_ring_rollback");
 }

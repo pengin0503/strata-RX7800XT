@@ -35,6 +35,150 @@ namespace strata::kernels {
 #include "qsa_select_int8_hip.cuh"
 #include "qsa_select_topk_split_sample.cuh"
 
+namespace {
+
+inline long qsa_strtol_env(const char* name, long fallback) noexcept {
+    const char* v = std::getenv(name);
+    if (v == nullptr || *v == '\0') return fallback;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    return (end != v && *end == '\0') ? parsed : fallback;
+}
+
+}  // namespace
+
+namespace gfx11_qsa_pipe {
+
+inline constexpr int kHandoffMaxSlots = 16;
+inline constexpr int64_t kHandoffMaxQueries = 64;
+
+// Lock-free per-device gfx1101 Wave32 detection cache (0=unknown, 1=other, 2=gfx1101 Wave32).
+inline bool is_gfx1101_wave32_device(int* out_dev = nullptr) noexcept {
+    static std::atomic<int> dev_state[64]{};
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        cudaGetLastError();
+        return false;
+    }
+    if (out_dev != nullptr) *out_dev = dev;
+    int st = dev_state[dev].load(std::memory_order_acquire);
+    if (st == 0) {
+        const auto* p = qsa_device_props_for(dev);
+        bool ok = false;
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+        ok = (p != nullptr && p->warp_size == 32 && gfx_arch_is(p->gcn_arch_name, "gfx1101"));
+#else
+        (void) p;
+#endif
+        st = ok ? 2 : 1;
+        dev_state[dev].store(st, std::memory_order_release);
+    }
+    return st == 2;
+}
+
+// STRATA_GFX11_QSA_FUSED_PIPE: default ON on gfx1101 Wave32, OFF elsewhere unless explicitly set to 1.
+// Parsed dynamically via std::strtol with lock-free std::atomic device cache (never static const getenv / atoi).
+inline bool qsa_gfx11_fused_pipe_enabled(int* out_dev = nullptr) noexcept {
+    const bool gfx11 = is_gfx1101_wave32_device(out_dev);
+    const long env = qsa_strtol_env("STRATA_GFX11_QSA_FUSED_PIPE", -1L);
+    if (env == 0L) return false;
+    if (env > 0L) return true;
+    return gfx11;
+}
+
+struct HandoffSlot {
+    std::atomic<uint64_t> seq{0};         // even = stable, odd = writer active
+    std::atomic<int> alloc_state{0};      // 0 = uninit, 1 = allocating, 2 = ready, 3 = failed
+    QsaWave32HandoffMeta* d_meta = nullptr;
+    int dev = -1;
+    void* stream = nullptr;
+    const int32_t* ids = nullptr;
+    int64_t cap = 0;
+    int64_t nq = 0;
+};
+
+inline HandoffSlot* handoff_slots() noexcept {
+    static HandoffSlot slots[kHandoffMaxSlots];
+    return slots;
+}
+
+inline int slot_index_for(int dev, void* stream) noexcept {
+    const uintptr_t h = (reinterpret_cast<uintptr_t>(stream) >> 4) ^ (static_cast<uintptr_t>(dev) * 2654435761u);
+    return static_cast<int>(h % static_cast<uintptr_t>(kHandoffMaxSlots));
+}
+
+inline QsaWave32HandoffMeta* acquire_handoff_meta_for_select(
+    void* stream, const int32_t* ids, int64_t cap, int64_t nq) noexcept {
+    int dev = -1;
+    if (!qsa_gfx11_fused_pipe_enabled(&dev) || dev < 0 || ids == nullptr || cap <= 0 ||
+        nq <= 0 || nq > kHandoffMaxQueries) {
+        return nullptr;
+    }
+    HandoffSlot& slot = handoff_slots()[slot_index_for(dev, stream)];
+    int st = slot.alloc_state.load(std::memory_order_acquire);
+    if (st == 0) {
+        // Avoid cudaMalloc while a HIP/CUDA graph is actively capturing on this stream.
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(static_cast<cudaStream_t>(stream), &cap_st) == cudaSuccess &&
+            cap_st != cudaStreamCaptureStatusNone) {
+            return nullptr;
+        }
+        cudaGetLastError();
+        int expected = 0;
+        if (slot.alloc_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel,
+                                                     std::memory_order_acquire)) {
+            QsaWave32HandoffMeta* ptr = nullptr;
+            const cudaError_t e = cudaMalloc(&ptr, static_cast<size_t>(kHandoffMaxQueries) * sizeof(QsaWave32HandoffMeta));
+            if (e == cudaSuccess && ptr != nullptr) {
+                slot.d_meta = ptr;
+                slot.alloc_state.store(2, std::memory_order_release);
+                st = 2;
+            } else {
+                cudaGetLastError();
+                slot.alloc_state.store(3, std::memory_order_release);
+                return nullptr;
+            }
+        } else {
+            while ((st = slot.alloc_state.load(std::memory_order_acquire)) == 1) {}
+        }
+    }
+    if (st != 2 || slot.d_meta == nullptr) return nullptr;
+
+    // Publish binding lock-free (zero host-device sync).
+    const uint64_t s0 = slot.seq.load(std::memory_order_relaxed);
+    slot.seq.store((s0 + 1u) | 1u, std::memory_order_release);
+    slot.dev = dev;
+    slot.stream = stream;
+    slot.ids = ids;
+    slot.cap = cap;
+    slot.nq = nq;
+    slot.seq.store(((s0 + 1u) | 1u) + 1u, std::memory_order_release);
+    return slot.d_meta;
+}
+
+const QsaWave32HandoffMeta* lookup_handoff_meta_for_attn(
+    void* stream, const int32_t* ids, int64_t cap, int64_t nq) noexcept {
+    int dev = -1;
+    if (!qsa_gfx11_fused_pipe_enabled(&dev) || dev < 0 || ids == nullptr || cap <= 0 ||
+        nq <= 0 || nq > kHandoffMaxQueries) {
+        return nullptr;
+    }
+    const HandoffSlot& slot = handoff_slots()[slot_index_for(dev, stream)];
+    if (slot.alloc_state.load(std::memory_order_acquire) != 2) return nullptr;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const uint64_t s1 = slot.seq.load(std::memory_order_acquire);
+        if ((s1 & 1u) != 0u) continue;
+        const bool match = (slot.dev == dev && slot.stream == stream &&
+                            slot.ids == ids && slot.cap == cap && slot.nq == nq);
+        const QsaWave32HandoffMeta* ptr = slot.d_meta;
+        const uint64_t s2 = slot.seq.load(std::memory_order_acquire);
+        if (s1 == s2) return match ? ptr : nullptr;
+    }
+    return nullptr;
+}
+
+}  // namespace gfx11_qsa_pipe
+
 bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead, const float* q_idx,
                             const int32_t* steps, int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores,
                             void* stream) {
@@ -137,10 +281,8 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
     // STRATA_SCORES_THREAD: 1 = on (gfx1100, gfx12), 0 = off, unset = on for gfx12 only (gfx1100: off, nothing measured here)
     // The bound is the ACTUAL live extent. A reserved 256K context never enables this by itself.
     if (active_blocks >= 16385 && active_blocks <= max_blocks && nq >= 64) {
-        const int thread_env = [] {
-            const char* value = std::getenv("STRATA_SCORES_THREAD");
-            return value == nullptr ? -1 : (std::atoi(value) == 1 ? 1 : 0);
-        }();
+        const long raw_thread_env = qsa_strtol_env("STRATA_SCORES_THREAD", -1L);
+        const int thread_env = raw_thread_env < 0L ? -1 : (raw_thread_env == 1L ? 1 : 0);
         const int arch = (thread_env != 0) ? scores_thread_arch() : 0;
         if (arch == 2 || (thread_env == 1 && arch == 1)) {
             static thread_local bool logged = false;
@@ -309,7 +451,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
             const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
             if (simt == 2) {
                 // STRATA_SIMT2_TILE=2: 64 x 64 tiles (measured slower: 400K 3.00 vs 2.82 ms)
-                const int tile = [] { const char* v = std::getenv("STRATA_SIMT2_TILE"); return v ? std::atoi(v) : 1; }();
+                const int tile = static_cast<int>(qsa_strtol_env("STRATA_SIMT2_TILE", 1L));
                 if (tile != 2) {
                     const dim3 grid((unsigned) ((reach + 127) / 128), (unsigned) ((nq + 31) / 32));
                     if (grid.y > 65535) return false;
@@ -524,14 +666,18 @@ static void qsa_block_topk_impl(const float* scores, const int32_t* steps, int64
         const char* v = std::getenv("STRATA_TOPK_STREAM");
         return v == nullptr || v[0] != '0';
     }());
+    gfx11_qsa_pipe::QsaWave32HandoffMeta* const handoff_meta =
+        gfx11_qsa_pipe::acquire_handoff_meta_for_select(stream, ids, cap, nq);
     if (use_wide) {   // past the register kernel's reach, or Turing's band
 #if !defined(__HIPCC__)
         if (counted && nq <= TS_MAXQ && reach > 28672 && topk_sample_on()) {   // one read of the scores (below ~115K cells the wide kernel is as fast)
             block_topk_sample_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
-            block_topk_wide_kernel<true><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+            block_topk_wide_kernel<true><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(
+                scores, steps, max_blocks, cap, ids, handoff_meta);
         } else
 #endif
-        block_topk_wide_kernel<false><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        block_topk_wide_kernel<false><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(
+            scores, steps, max_blocks, cap, ids, handoff_meta);
     } else if (reach <= (int64_t) TK_T * 11) {
 #if defined(__HIPCC__) && defined(STRATA_USE_HIP)
         // Gate on the graph's fixed capacity, never its live length. The device
@@ -542,10 +688,10 @@ static void qsa_block_topk_impl(const float* scores, const int32_t* steps, int64
             const bool wave = env_is_1("STRATA_SHELF_QSA_WAVE");
             if (wave)
                 block_topk_shelf_wave_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(
-                    scores, steps, max_blocks, cap, ids);
+                    scores, steps, max_blocks, cap, ids, handoff_meta);
             else
                 block_topk_reg_kernel<11, true><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(
-                    scores, steps, max_blocks, cap, ids);
+                    scores, steps, max_blocks, cap, ids, handoff_meta);
             static thread_local bool reported = false;
             if (!reported) {
                 std::fprintf(stderr, "qsa topk: gfx1101 %s register<11> selected stride=%lld\n",
@@ -555,14 +701,18 @@ static void qsa_block_topk_impl(const float* scores, const int32_t* steps, int64
         } else
 #endif
         {
-            block_topk_reg_kernel<11><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+            block_topk_reg_kernel<11><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(
+                scores, steps, max_blocks, cap, ids, handoff_meta);
         }
     } else if (reach <= (int64_t) TK_T * 19) {
-        block_topk_reg_kernel<19><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        block_topk_reg_kernel<19><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(
+            scores, steps, max_blocks, cap, ids, handoff_meta);
     } else if (reach <= (int64_t) TK_T * TK_PER) {
-        block_topk_reg_kernel<TK_PER><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        block_topk_reg_kernel<TK_PER><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(
+            scores, steps, max_blocks, cap, ids, handoff_meta);
     } else {
-        block_topk_reg_kernel<TK_PER_MAX><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        block_topk_reg_kernel<TK_PER_MAX><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(
+            scores, steps, max_blocks, cap, ids, handoff_meta);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk: %s\n", cudaGetErrorString(e)); std::exit(1); }
@@ -578,10 +728,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
 // default-OFF on ROCm/HIP (__HIP_PLATFORM_AMD__ / gfx1101) so default ΔKLD=0.0.
 // `sms`: the device's multiprocessors / CUs (the grid: as many CTAs as fit on each).
 static bool scores_dx_device(int& sms) {
-    const int env = [] {
-        const char* v = std::getenv("STRATA_SCORES_DX");
-        return v == nullptr || *v == '\0' ? -1 : std::atoi(v);
-    }();
+    const int env = static_cast<int>(qsa_strtol_env("STRATA_SCORES_DX", -1L));
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
     if (env <= 0) return false;
     const auto* p = qsa_current_device_props();
@@ -689,10 +836,7 @@ static bool qsa_block_scores_dx(const float* pooled, const float* dead, const fl
 // STRATA_TOPK_MULTI: 0 off, 1 on for any CUDA or ROCm/HIP Wave32 card and capacity; unset: on for CUDA cc 6.x/7.0
 // past the register kernel's reach, default-OFF on ROCm/HIP (__HIP_PLATFORM_AMD__ / gfx1101) so default ΔKLD=0.0.
 static int topk_multi_mode() {
-    const int env = [] {
-        const char* v = std::getenv("STRATA_TOPK_MULTI");
-        return v == nullptr || *v == '\0' ? -1 : std::atoi(v);
-    }();
+    const int env = static_cast<int>(qsa_strtol_env("STRATA_TOPK_MULTI", -1L));
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
     if (env <= 0) return 0;
     const auto* p = qsa_current_device_props();
@@ -719,7 +863,7 @@ static bool qsa_block_topk_multi(const float* scores, const int32_t* steps, int6
                                  int32_t* ids, void* stream, int32_t* scratch) {
     // CTAs per query from the capacity (the grid is fixed in a captured graph; each CTA's share follows n_bid): one per
     // 2,048 blocks, at most MT_NMAX. STRATA_TOPK_MULTI_N: a fixed count (tests)
-    const int n_env = [] { const char* v = std::getenv("STRATA_TOPK_MULTI_N"); return v ? std::atoi(v) : 0; }();
+    const int n_env = static_cast<int>(qsa_strtol_env("STRATA_TOPK_MULTI_N", 0L));
     int64_t n = n_env > 0 ? n_env : (max_blocks + 2047) / 2048;
     n = n < 1 ? 1 : n > MT_NMAX ? MT_NMAX : n;
     const dim3 grid((unsigned) n, (unsigned) nq);

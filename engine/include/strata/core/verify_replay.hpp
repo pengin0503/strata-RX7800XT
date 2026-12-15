@@ -4,7 +4,12 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cerrno>
+#include <cstdlib>
+#include <memory>
 #include <set>
+
+#include "strata/kernels/verify_kernels.hpp"
 
 namespace strata::core {
 
@@ -94,5 +99,84 @@ inline uint32_t verify_nonfinite_mask(const volatile uint32_t* flags, int rows, 
             if (flags[t * blocks + b] != 0) { mask |= 1u << t; break; }
     return mask;
 }
+
+
+// Priority A (gfx1101 GPU Execution Substrate Overhaul):
+// Re-export the cache-line-aligned (64B) device-resident verify -> commit -> draft mailbox
+// and provide lock-free env control + HIP Graph DAG lifecycle / buffer-aliasing tracking.
+using strata::kernels::DeviceVerifyCommitMailbox;
+using strata::kernels::VerifyCommitMailboxFlags;
+using strata::kernels::kVerifyMailboxMaxTokens;
+
+static_assert(alignof(DeviceVerifyCommitMailbox) == 64,
+              "DeviceVerifyCommitMailbox must be 64-byte cache-line aligned");
+static_assert(sizeof(DeviceVerifyCommitMailbox) == 128,
+              "DeviceVerifyCommitMailbox must span two 64-byte cache lines");
+
+// Parse a tri-state integer env var using std::strtol (never std::atoi or static const getenv).
+// Returns -1 if unset/invalid, 0 if zero, 1 if non-zero.
+inline int parse_env_tristate_strtol(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return -1;
+    char* end = nullptr;
+    errno = 0;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v || errno == ERANGE) return -1;
+    return parsed != 0 ? 1 : 0;
+}
+
+// STRATA_GFX11_DEVICE_COMMIT_DAG: default ON on gfx1101, lock-free std::atomic + std::strtol.
+inline bool gfx11_device_commit_dag_enabled(bool is_gfx1101) noexcept {
+    static std::atomic<int> cached_override{-2};  // -2 uninitialized, -1 unset, 0 off, 1 on
+    const int env = parse_env_tristate_strtol("STRATA_GFX11_DEVICE_COMMIT_DAG");
+    if (env >= 0) {
+        cached_override.store(env, std::memory_order_release);
+        return env != 0;
+    }
+    if (cached_override.load(std::memory_order_acquire) == -2) {
+        cached_override.store(-1, std::memory_order_release);
+    }
+    return is_gfx1101;
+}
+
+// Tracks unified Verify->Commit->Draft HIP Graph DAG lifecycle, buffer-lifetime aliasing
+// generation, and monotonic commit epochs for DeviceVerifyCommitMailbox.
+class VerifyCommitDagLifecycle {
+public:
+    void reset() noexcept {
+        captured_epoch_.store(0, std::memory_order_release);
+        committed_epoch_.store(0, std::memory_order_release);
+        graph_captured_.store(false, std::memory_order_release);
+        buffer_alias_gen_.fetch_add(1, std::memory_order_acq_rel);
+    }
+    void mark_captured(uint64_t alias_gen) noexcept {
+        buffer_alias_gen_.store(alias_gen, std::memory_order_release);
+        captured_epoch_.store(committed_epoch_.load(std::memory_order_acquire), std::memory_order_release);
+        graph_captured_.store(true, std::memory_order_release);
+    }
+    uint64_t next_commit_epoch() noexcept {
+        return committed_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1ull;
+    }
+    uint64_t committed_epoch() const noexcept {
+        return committed_epoch_.load(std::memory_order_acquire);
+    }
+    uint64_t captured_epoch() const noexcept {
+        return captured_epoch_.load(std::memory_order_acquire);
+    }
+    uint64_t alias_generation() const noexcept {
+        return buffer_alias_gen_.load(std::memory_order_acquire);
+    }
+    bool is_captured() const noexcept {
+        return graph_captured_.load(std::memory_order_acquire);
+    }
+    bool validate_mailbox_epoch(const DeviceVerifyCommitMailbox& mb) const noexcept {
+        return mb.epoch >= committed_epoch_.load(std::memory_order_acquire);
+    }
+private:
+    std::atomic<uint64_t> captured_epoch_{0};
+    std::atomic<uint64_t> committed_epoch_{0};
+    std::atomic<uint64_t> buffer_alias_gen_{0};
+    std::atomic<bool> graph_captured_{false};
+};
 
 } // namespace strata::core

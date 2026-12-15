@@ -2,6 +2,7 @@
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/run_manifest.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -54,14 +55,25 @@ void ck_cuda(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
+std::atomic<int> g_lm_head_split_topk_override{-1};
+std::atomic<int> g_lm_head_split_topk_last{-1};
+
+int parse_env_tristate_strtol(const char* name, int default_val) noexcept {
+    const char* s = std::getenv(name);
+    if (s == nullptr || s[0] == '\0') return default_val;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (end == s) return default_val;
+    return v != 0 ? 1 : 0;
+}
+
 bool env_nonzero(const char* name) noexcept {
     const char* s = std::getenv(name);
     return s != nullptr && s[0] != '\0' && s[0] != '0';
 }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
-bool env_atoi_nonzero(const char* name) noexcept {
-    const char* s = std::getenv(name);
-    return s != nullptr && std::atoi(s) != 0;
+bool env_strtol_nonzero(const char* name) noexcept {
+    return parse_env_tristate_strtol(name, 0) != 0;
 }
 #endif
 bool env_head_host()     { return env_nonzero("STRATA_HEAD_HOST"); }
@@ -102,6 +114,71 @@ bool lm_head_nt_stream_enabled() noexcept   { return strata::kernels::lm_head_nt
 bool lm_head_wave32_opt_enabled() noexcept  { return strata::kernels::lm_head_wave32_opt_enabled(); }
 bool vhead_bitplane_fast_enabled() noexcept { return strata::kernels::vhead_bitplane_fast_enabled(); }
 
+bool lm_head_split_topk_enabled() noexcept {
+    const int ov = g_lm_head_split_topk_override.load(std::memory_order_acquire);
+    if (ov >= 0) return ov != 0;
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    constexpr int kDefaultOn = 1;
+#else
+    constexpr int kDefaultOn = 0;
+#endif
+    const int resolved = parse_env_tristate_strtol("STRATA_GFX11_LMHEAD_SPLIT_TOPK", kDefaultOn);
+    g_lm_head_split_topk_last.store(resolved, std::memory_order_relaxed);
+    return resolved != 0;
+}
+
+void set_lm_head_split_topk_override(int mode) noexcept {
+    const int clamped = (mode < 0) ? -1 : (mode != 0 ? 1 : 0);
+    g_lm_head_split_topk_override.store(clamped, std::memory_order_release);
+}
+
+LmHeadSplitTopKPlan compute_lm_head_split_topk_plan(int n_vocab, int n_tok, int top_k, bool needs_full_logits,
+                                                    bool split_topk_enabled, bool is_peer_split,
+                                                    bool is_repacked) noexcept {
+    LmHeadSplitTopKPlan plan{};
+    plan.n_vocab = n_vocab;
+    plan.n_tok = n_tok;
+    plan.top_k = top_k;
+    const int eff_tok = n_tok > 0 ? std::min(n_tok, NativeHead::kBatchScratchCols) : 0;
+    plan.full_logits_bytes = (n_vocab > 0 && n_tok > 0)
+                                 ? (size_t) n_vocab * (size_t) n_tok * sizeof(float)
+                                 : 0u;
+    const bool eligible = split_topk_enabled && !needs_full_logits && !is_peer_split && !is_repacked &&
+                          n_vocab >= NativeHead::kSplitTopKMinVocab && n_tok > 0 && top_k == 1;
+    if (!eligible) {
+        plan.split_slices = 1;
+        plan.rows_per_slice = n_vocab > 0 ? n_vocab : 0;
+        plan.tile_logits_bytes = plan.full_logits_bytes;
+        plan.use_split_topk = false;
+        plan.fallback_full_vocab = true;
+        return plan;
+    }
+
+    int target_rows = NativeHead::kSplitTopKTargetSliceRows;
+    int slices = (n_vocab + target_rows - 1) / target_rows;
+    if (slices < 2) slices = 2;
+    if (slices > NativeHead::kMaxSplitTopKSlices) {
+        slices = NativeHead::kMaxSplitTopKSlices;
+        target_rows = ((n_vocab + slices - 1) / slices + 255) & ~255;
+    }
+    plan.split_slices = slices;
+    plan.rows_per_slice = target_rows;
+    plan.tile_logits_bytes = (size_t) target_rows * (size_t) eff_tok * sizeof(float);
+    plan.use_split_topk = true;
+    plan.fallback_full_vocab = false;
+    return plan;
+}
+
+LmHeadSplitTopKPlan NativeHead::plan_split_topk(int n_tok, int top_k, bool needs_full_logits) const noexcept {
+    const bool repacked = (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) ||
+                          (type_ == 8 && env_q8_sm60());
+    if (!loaded() || host_ != nullptr) {
+        return compute_lm_head_split_topk_plan(n_out_, n_tok, top_k, true, false, is_split(), repacked);
+    }
+    return compute_lm_head_split_topk_plan(n_out_, n_tok, top_k, needs_full_logits,
+                                           lm_head_split_topk_enabled(), is_split(), repacked);
+}
+
 bool NativeHead::should_stream_nt() const noexcept {
     return loaded() && lm_head_nt_stream_enabled() && bytes_ >= kNtStreamThresholdBytes;
 }
@@ -134,6 +211,10 @@ void NativeHead::unload() {
         if (max_val1_) cudaFree(max_val1_);
         if (max_idx1_) cudaFree(max_idx1_);
         if (nf1_) cudaFree(nf1_);
+        if (split_slice_ids_) cudaFree(split_slice_ids_);
+        if (split_slice_vals_) cudaFree(split_slice_vals_);
+        if (split_arg_scratch_) cudaFree(split_arg_scratch_);
+        if (split_tile_logits_) cudaFree(split_tile_logits_);
         if (weights_) {
             strata::kernels::native_q6_k_unpack(weights_);
             strata::kernels::native_q8_0_sm60_release(weights_);
@@ -144,6 +225,11 @@ void NativeHead::unload() {
         else if (weights_) cudaFree(weights_);
         if (device_ >= 0) (void) cudaGetLastError();
     }
+    split_tile_logits_ = nullptr;
+    split_arg_scratch_ = nullptr;
+    split_slice_vals_ = nullptr;
+    split_slice_ids_ = nullptr;
+    split_tile_rows_ = 0;
     scratch_il_ = nullptr;
     scratch_ = nullptr;
     weights_ = nullptr;
@@ -197,9 +283,9 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         if (cudaGetDevice(&dev0) != cudaSuccess) { (void) cudaGetLastError(); dev0 = -1; }
         const bool ask_host = env_head_host();
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
-        if (env_atoi_nonzero("STRATA_PEER_HEAD_SPLIT") && peer_device >= 0 && peer_device != dev0 && dev0 >= 0 && !ask_host &&
+        if (env_strtol_nonzero("STRATA_PEER_HEAD_SPLIT") && peer_device >= 0 && peer_device != dev0 && dev0 >= 0 && !ask_host &&
             !strata::kernels::native_q6_k_packed_enabled() && !(tensor->type == 8 && env_q8_sm60()) &&
-            n_out >= 2 && !env_atoi_nonzero("STRATA_PEER_NO_P2P")) {
+            n_out >= 2 && !env_strtol_nonzero("STRATA_PEER_NO_P2P")) {
             int p01 = 0, p10 = 0;
             cudaDeviceCanAccessPeer(&p01, dev0, peer_device);
             cudaDeviceCanAccessPeer(&p10, peer_device, dev0);
@@ -338,6 +424,36 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix
             strata::kernels::native_q8_0_sm60_pack(weights_, n_in_, n_out_, "output head");
+        // Pre-allocate graph-capturable L2/MALL-sized split-K tile scratch (~512 KiB) when eligible.
+        const auto split_plan = plan_split_topk(kBatchScratchCols, 1, false);
+        if (split_plan.use_split_topk && host_ == nullptr) {
+            const size_t tile_bytes = (size_t) split_plan.rows_per_slice * (size_t) kBatchScratchCols * sizeof(float);
+            const size_t arg_bytes = (size_t) strata::kernels::argmax_rows_scratch_bytes(kBatchScratchCols);
+            const size_t slice_cnt = (size_t) kMaxSplitTopKSlices * (size_t) kBatchScratchCols;
+            float* tile_buf = nullptr;
+            void* arg_buf = nullptr;
+            float* vals_buf = nullptr;
+            int32_t* ids_buf = nullptr;
+            const bool ok_split =
+                cudaMalloc((void**) &tile_buf, tile_bytes) == cudaSuccess &&
+                cudaMalloc(&arg_buf, arg_bytes) == cudaSuccess &&
+                cudaMemset(arg_buf, 0, arg_bytes) == cudaSuccess &&
+                cudaMalloc((void**) &vals_buf, slice_cnt * sizeof(float)) == cudaSuccess &&
+                cudaMalloc((void**) &ids_buf, slice_cnt * sizeof(int32_t)) == cudaSuccess;
+            if (ok_split) {
+                split_tile_logits_ = tile_buf;
+                split_arg_scratch_ = arg_buf;
+                split_slice_vals_ = vals_buf;
+                split_slice_ids_ = ids_buf;
+                split_tile_rows_ = split_plan.rows_per_slice;
+            } else {
+                if (ids_buf) cudaFree(ids_buf);
+                if (vals_buf) cudaFree(vals_buf);
+                if (arg_buf) cudaFree(arg_buf);
+                if (tile_buf) cudaFree(tile_buf);
+                (void) cudaGetLastError();
+            }
+        }
         if (host_ == nullptr && (type_ == 8 || type_ == 14) && strata::kernels::vhead_bitplane_enabled() &&
             !(type_ == 14 && strata::kernels::native_q6_k_packed_enabled())) {
             size_t free_b = 0, total_b = 0;
@@ -363,7 +479,8 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                                     (type_ == 8 && env_q8_sm60() ? ", repacked (STRATA_Q8_SM60)" : "") +
                                     (bitplane_ != nullptr ? ", bitplane" : "") +
                                     (should_stream_nt() ? ", nt_stream" : "") +
-                                    (lm_head_wave32_opt_enabled() ? ", wave32_opt" : ""));
+                                    (lm_head_wave32_opt_enabled() ? ", wave32_opt" : "") +
+                                    (split_tile_logits_ != nullptr ? ", split_topk" : ""));
         }
         return true;
     } catch (const std::exception& error) {
@@ -375,6 +492,11 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
 bool NativeHead::to_host(std::string& err) {
     if (is_split() || weights_ == nullptr || host_ != nullptr || (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && env_q8_sm60())) return false;   // (repacked/split stays in VRAM)
     if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; }
+    if (split_slice_ids_) { cudaFree(split_slice_ids_); split_slice_ids_ = nullptr; }
+    if (split_slice_vals_) { cudaFree(split_slice_vals_); split_slice_vals_ = nullptr; }
+    if (split_arg_scratch_) { cudaFree(split_arg_scratch_); split_arg_scratch_ = nullptr; }
+    if (split_tile_logits_) { cudaFree(split_tile_logits_); split_tile_logits_ = nullptr; }
+    split_tile_rows_ = 0;
     if (!current_device_spill_allowed()) return false;   // (Q6_K / Q8_0 may be repacked in place: those stay)
     void* hp = nullptr;
     void* dp = nullptr;
@@ -489,6 +611,79 @@ bool NativeHead::run_batch(const float* mixed, float* logits, int n_tok, void* s
     const cudaError_t status = cudaPeekAtLastError();
     if (status != cudaSuccess) {
         err = std::string("native head run_batch: ") + cudaGetErrorString(status);
+        return false;
+    }
+    return true;
+}
+
+bool NativeHead::run_split_topk(const float* mixed, int n_tok, int32_t* out_ids, float* out_vals, void* stream,
+                                std::string& err, bool needs_full_logits, float* fallback_logits) const {
+    if (!loaded() || !mixed || !stream || n_tok <= 0) {
+        err = "native head run_split_topk requires loaded weights, positive n_tok, device buffers and an explicit stream";
+        return false;
+    }
+    const auto plan = plan_split_topk(n_tok, 1, needs_full_logits);
+    if (!plan.use_split_topk || !out_ids || split_tile_logits_ == nullptr || split_arg_scratch_ == nullptr ||
+        split_slice_vals_ == nullptr || split_slice_ids_ == nullptr || plan.rows_per_slice > split_tile_rows_) {
+        if (fallback_logits != nullptr) {
+            return run_batch(mixed, fallback_logits, n_tok, stream, err);
+        }
+        return false;
+    }
+    try {
+        const size_t rb = row_bytes();
+        const auto* w_base = static_cast<const uint8_t*>(weights_);
+        const bool wave32_opt = lm_head_wave32_opt_enabled();
+        for (int off = 0; off < n_tok; off += kBatchScratchCols) {
+            const int chunk = std::min(kBatchScratchCols, n_tok - off);
+            const float* const x_ptr = mixed + (size_t) off * (size_t) n_in_;
+            bool quantized_il = false;
+            if (type_ != 13) {
+                const bool want_il = wave32_opt && chunk >= 2 && scratch_il_ != nullptr &&
+                                     strata::kernels::native_mmvq_il_supported(type_, chunk, plan.rows_per_slice);
+                if (want_il) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+                    strata::kernels::native_quantize_q8_1_il(x_ptr, scratch_, scratch_il_, n_in_, chunk, stream);
+#else
+                    strata::kernels::native_quantize_q8_1(x_ptr, scratch_, n_in_, chunk, stream);
+                    strata::kernels::native_q8_1_interleave(scratch_, scratch_il_, n_in_, chunk, stream);
+#endif
+                    quantized_il = true;
+                } else {
+                    strata::kernels::native_quantize_q8_1(x_ptr, scratch_, n_in_, chunk, stream);
+                }
+            }
+            for (int s = 0; s < plan.split_slices; ++s) {
+                const int row_start = s * plan.rows_per_slice;
+                const int slice_rows = std::min(plan.rows_per_slice, n_out_ - row_start);
+                if (slice_rows <= 0) break;
+                const void* const w_slice = w_base + (size_t) row_start * rb;
+                if (type_ == 13) {
+                    strata::kernels::native_q5_k_f32(w_slice, x_ptr, scratch_, split_tile_logits_,
+                                                     n_in_, slice_rows, chunk, stream);
+                } else if (quantized_il && strata::kernels::native_mmvq_il_supported(type_, chunk, slice_rows)) {
+                    strata::kernels::native_mmvq_il(type_, w_slice, scratch_, scratch_il_, split_tile_logits_,
+                                                    n_in_, slice_rows, chunk, stream);
+                } else {
+                    strata::kernels::native_mmvq(type_, w_slice, scratch_, split_tile_logits_,
+                                                 n_in_, slice_rows, chunk, stream);
+                }
+                strata::kernels::argmax_rows_val_idx(split_tile_logits_, chunk, slice_rows, row_start,
+                                                     split_arg_scratch_,
+                                                     split_slice_vals_ + (size_t) s * (size_t) chunk,
+                                                     split_slice_ids_ + (size_t) s * (size_t) chunk, stream);
+            }
+            strata::kernels::reduce_partial_argmax_slices(
+                split_slice_vals_, split_slice_ids_, chunk, plan.split_slices,
+                out_ids + off, out_vals != nullptr ? (out_vals + off) : nullptr, stream);
+        }
+    } catch (const std::exception& error) {
+        err = std::string("native head run_split_topk: ") + error.what();
+        return false;
+    }
+    const cudaError_t status = cudaPeekAtLastError();
+    if (status != cudaSuccess) {
+        err = std::string("native head run_split_topk: ") + cudaGetErrorString(status);
         return false;
     }
     return true;

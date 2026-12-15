@@ -8,6 +8,7 @@
 #include "strata/kernels/ngram.hpp"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -46,17 +47,51 @@ __device__ __forceinline__ void ple_lds_barrier() {
     STRATA_HIP_LDS_BARRIER();
 }
 
-inline bool universal_fused_act_enabled() {
-    const char* e = std::getenv("STRATA_UNIVERSAL_FUSED_ACT");
-    if (!e || !e[0]) return false;
-    auto eq_ci = [](const char* a, const char* b) {
+// Lock-free tri-state env parser via std::strtol (never static const getenv, never atoi(getenv)).
+inline int ple_postops_parse_env_value(const char* e) noexcept {
+    if (!e || !e[0]) return -1;
+    auto eq_ci = [](const char* a, const char* b) noexcept {
         for (; *a && *b; ++a, ++b) {
             const char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a + ('a' - 'A')) : *a;
             if (ca != *b) return false;
         }
         return *a == '\0' && *b == '\0';
     };
-    return eq_ci(e, "1") || eq_ci(e, "true") || eq_ci(e, "yes") || eq_ci(e, "on");
+    if (eq_ci(e, "true") || eq_ci(e, "yes") || eq_ci(e, "on")) return 1;
+    if (eq_ci(e, "false") || eq_ci(e, "no") || eq_ci(e, "off")) return 0;
+    char* end = nullptr;
+    const long v = std::strtol(e, &end, 10);
+    if (end != e && *end == '\0') return (v != 0) ? 1 : 0;
+    return -1;
+}
+
+inline int ple_postops_cached_env_tristate(std::atomic<int>& slot, const char* name) noexcept {
+    int v = slot.load(std::memory_order_relaxed);
+    if (v == -2) {
+        v = ple_postops_parse_env_value(std::getenv(name));
+        slot.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+
+// Default ON on gfx1101 / HIP; override with STRATA_GFX11_SAMPLER_PLE_ROOFLINE=0|1.
+inline bool ple_postops_roofline_enabled() noexcept {
+    static std::atomic<int> cache{-2};
+    const int st = ple_postops_cached_env_tristate(cache, "STRATA_GFX11_SAMPLER_PLE_ROOFLINE");
+    if (st >= 0) return st == 1;
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(STRATA_USE_HIP)
+    return true;
+#else
+    return false;
+#endif
+}
+
+inline bool ple_postops_aligned16(const void* ptr) noexcept {
+    return (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u;
+}
+
+inline bool universal_fused_act_enabled() {
+    return ple_postops_parse_env_value(std::getenv("STRATA_UNIVERSAL_FUSED_ACT")) == 1;
 }
 
 template<bool FastAct>
@@ -149,6 +184,44 @@ __global__ void __launch_bounds__(256, 4) conv_residual_kernel(const float* __re
     const float activation = silu_ple_op<FastAct>(sum);
     conv[c] = activation;
     result[c] = __fadd_rn(hidden[c], __fadd_rn(gated[c], activation));
+}
+
+// Vectorized 128-bit Wave32 conv+residual kernel (4 channels/thread, zero redundant BF16 casts, Delta-KLD = 0.0).
+template<bool FastAct>
+__global__ void __launch_bounds__(256, 4) conv_residual_vec4_wave32_kernel(
+    const float* __restrict__ history, const float4* __restrict__ normalized4,
+    const uint16_t* __restrict__ weights, const float4* hidden4,
+    const float4* __restrict__ gated4, float4* __restrict__ conv4, float4* result4) {
+    constexpr int D4 = (D >= 4) ? (D / 4) : 1;
+    const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c4 >= D4) return;
+    const int c0 = c4 << 2;
+    const float4 norm_v = __ldg(normalized4 + c4);
+    const float4 hid_v = hidden4[c4];
+    const float4 gat_v = __ldg(gated4 + c4);
+    const float norm_arr[4] = {norm_v.x, norm_v.y, norm_v.z, norm_v.w};
+    const float hid_arr[4] = {hid_v.x, hid_v.y, hid_v.z, hid_v.w};
+    const float gat_arr[4] = {gat_v.x, gat_v.y, gat_v.z, gat_v.w};
+    float act_arr[4];
+    float res_arr[4];
+#pragma unroll
+    for (int lane_c = 0; lane_c < 4; ++lane_c) {
+        const int c = c0 + lane_c;
+        uint16_t w_taps[4];
+        load_conv_taps(weights, c, w_taps);
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float x = (k == 3) ? norm_arr[lane_c] : __ldg(history + size_t(c) * HISTORY + 3 * k);
+            const float term = __fmul_rn(x, __half2float(__ushort_as_half(w_taps[k])));
+            sum = (k == 0) ? term : __fadd_rn(sum, term);
+        }
+        const float activation = silu_ple_op<FastAct>(sum);
+        act_arr[lane_c] = activation;
+        res_arr[lane_c] = __fadd_rn(hid_arr[lane_c], __fadd_rn(gat_arr[lane_c], activation));
+    }
+    conv4[c4] = make_float4(act_arr[0], act_arr[1], act_arr[2], act_arr[3]);
+    result4[c4] = make_float4(res_arr[0], res_arr[1], res_arr[2], res_arr[3]);
 }
 
 // ---- Batch kernels (T tokens)
@@ -351,6 +424,41 @@ __global__ void __launch_bounds__(256, 4) conv_residual_batch_kernel(const float
     hidden[i] = __fadd_rn(hidden[i], __fadd_rn(gated[i], activation));
 }
 
+template<bool FastAct>
+__global__ void __launch_bounds__(256, 4) conv_residual_batch_vec4_wave32_kernel(
+    const float* __restrict__ history, const float* __restrict__ normalized,
+    const uint16_t* __restrict__ weights, float4* __restrict__ hidden4,
+    const float4* __restrict__ gated4, int T) {
+    constexpr int D4 = (D >= 4) ? (D / 4) : 1;
+    const size_t i4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i4 >= size_t(T) * D4) return;
+    const int t = int(i4 / D4);
+    const int c0 = int(i4 - size_t(t) * D4) << 2;
+    const float4 hid_v = hidden4[i4];
+    const float4 gat_v = __ldg(gated4 + i4);
+    const float hid_arr[4] = {hid_v.x, hid_v.y, hid_v.z, hid_v.w};
+    const float gat_arr[4] = {gat_v.x, gat_v.y, gat_v.z, gat_v.w};
+    float res_arr[4];
+#pragma unroll
+    for (int lane_c = 0; lane_c < 4; ++lane_c) {
+        const int c = c0 + lane_c;
+        uint16_t w_taps[4];
+        load_conv_taps(weights, c, w_taps);
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int p = t - 9 + 3 * k;
+            const float x = p >= 0 ? __ldg(normalized + size_t(p) * D + c)
+                                   : __ldg(history + size_t(c) * HISTORY + (9 + p));
+            const float term = __fmul_rn(x, __half2float(__ushort_as_half(w_taps[k])));
+            sum = (k == 0) ? term : __fadd_rn(sum, term);
+        }
+        const float activation = silu_ple_op<FastAct>(sum);
+        res_arr[lane_c] = __fadd_rn(hid_arr[lane_c], __fadd_rn(gat_arr[lane_c], activation));
+    }
+    hidden4[i4] = make_float4(res_arr[0], res_arr[1], res_arr[2], res_arr[3]);
+}
+
 __global__ void __launch_bounds__(256, 4) history_batch_kernel(float* __restrict__ history, const float* __restrict__ normalized, int T) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= D) return;
@@ -419,10 +527,23 @@ void native_ple_postops_batch_impl(float* key, float* hidden, const float* value
     gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
     broadcast_rms_kernel<Snap><<<rows, 1024, 0, st>>>(
         value, gate, w.norm_conv, gated, query_norm, N, NG_RMS_EPS);
-    if (universal_fused_act_enabled())
+    const bool use_vec4_conv = ple_postops_roofline_enabled() && ((D & 3) == 0) &&
+                               ple_postops_aligned16(hidden) && ple_postops_aligned16(gated);
+    if (use_vec4_conv) {
+        const unsigned blocks4 = unsigned((size_t(T) * (D >> 2) + 255) / 256);
+        if (universal_fused_act_enabled())
+            conv_residual_batch_vec4_wave32_kernel<true><<<blocks4, 256, 0, st>>>(
+                history, query_norm, w.conv1d_f16, reinterpret_cast<float4*>(hidden),
+                reinterpret_cast<const float4*>(gated), T);
+        else
+            conv_residual_batch_vec4_wave32_kernel<false><<<blocks4, 256, 0, st>>>(
+                history, query_norm, w.conv1d_f16, reinterpret_cast<float4*>(hidden),
+                reinterpret_cast<const float4*>(gated), T);
+    } else if (universal_fused_act_enabled()) {
         conv_residual_batch_kernel<true><<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
-    else
+    } else {
         conv_residual_batch_kernel<false><<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
+    }
     if constexpr (Snap)
         history_batch_snap_kernel<<<unsigned((D + 255) / 256), 256, 0, st>>>(history, query_norm, T, snap);
     else
@@ -457,10 +578,27 @@ void native_ple_postops(const float* projected_key, const float* hidden,
     broadcast_rms_kernel<true><<<H, 1024, 0, st>>>(
         value, b.gate, w.norm_conv, b.gated, b.normalized, N, NG_RMS_EPS);
     launch_check();
-    if (universal_fused_act_enabled())
+    const bool use_vec4_conv = ple_postops_roofline_enabled() && ((D & 3) == 0) &&
+                               ple_postops_aligned16(b.normalized) && ple_postops_aligned16(hidden) &&
+                               ple_postops_aligned16(b.gated) && ple_postops_aligned16(b.conv) &&
+                               ple_postops_aligned16(b.result);
+    if (use_vec4_conv) {
+        const unsigned blocks4 = unsigned(((D >> 2) + 255) / 256);
+        if (universal_fused_act_enabled())
+            conv_residual_vec4_wave32_kernel<true><<<blocks4, 256, 0, st>>>(
+                history, reinterpret_cast<const float4*>(b.normalized), w.conv1d_f16,
+                reinterpret_cast<const float4*>(hidden), reinterpret_cast<const float4*>(b.gated),
+                reinterpret_cast<float4*>(b.conv), reinterpret_cast<float4*>(b.result));
+        else
+            conv_residual_vec4_wave32_kernel<false><<<blocks4, 256, 0, st>>>(
+                history, reinterpret_cast<const float4*>(b.normalized), w.conv1d_f16,
+                reinterpret_cast<const float4*>(hidden), reinterpret_cast<const float4*>(b.gated),
+                reinterpret_cast<float4*>(b.conv), reinterpret_cast<float4*>(b.result));
+    } else if (universal_fused_act_enabled()) {
         conv_residual_kernel<true><<<unsigned((D + 255) / 256), 256, 0, st>>>(history, b.normalized, w.conv1d_f16, hidden, b.gated, b.conv, b.result);
-    else
+    } else {
         conv_residual_kernel<false><<<unsigned((D + 255) / 256), 256, 0, st>>>(history, b.normalized, w.conv1d_f16, hidden, b.gated, b.conv, b.result);
+    }
     launch_check();
 }
 

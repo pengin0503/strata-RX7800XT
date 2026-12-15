@@ -1,4 +1,6 @@
 // Included by engine/src/core/layer.cpp inside namespace strata::core.
+// Wave 2 Lane 6: persistent reusable non-blocking KV growth stream (eliminates per-grow stream create/destroy stalls),
+// unified RX 7800 XT VRAM cap & 0-SSD spill preflight, MALL-aligned default hot window under STRATA_GFX11_KV_BANDWIDTH_OPT.
 // ================================ the QSA mixer ================================
 namespace {
 using strata::kernels::QsaIndexerBuffers;
@@ -26,6 +28,78 @@ struct Cursor {
 }  // namespace
 
 namespace {
+
+inline long kv_strtol_env(const char* name, long fallback) noexcept {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return fallback;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    return (end != v && *end == '\0') ? parsed : fallback;
+}
+
+inline long long kv_strtoll_env(const char* name, long long fallback) noexcept {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return fallback;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    return (end != v && *end == '\0') ? parsed : fallback;
+}
+
+// Lock-free per-device gfx1101 Wave32 detection cache (0=unknown, 1=other, 2=gfx1101 Wave32).
+inline bool kv_is_gfx1101_wave32_device() noexcept {
+    static std::atomic<int> dev_state[64]{};
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int st = dev_state[dev].load(std::memory_order_acquire);
+    if (st == 0) {
+        bool ok = false;
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+            ok = (prop.warpSize == 32 && std::strstr(prop.gcnArchName, "gfx1101") != nullptr);
+        } else {
+            (void) cudaGetLastError();
+        }
+#endif
+        st = ok ? 2 : 1;
+        dev_state[dev].store(st, std::memory_order_release);
+    }
+    return st == 2;
+}
+
+// STRATA_GFX11_KV_BANDWIDTH_OPT: default ON on gfx1101 Wave32, OFF elsewhere unless explicitly > 0.
+// Lock-free std::atomic device cache + dynamic std::strtol parsing (never static const getenv / atoi).
+inline bool kv_gfx11_bandwidth_opt_enabled() noexcept {
+    const long env = kv_strtol_env("STRATA_GFX11_KV_BANDWIDTH_OPT", -1L);
+    if (env == 0L) return false;
+    if (env > 0L) return true;
+    return kv_is_gfx1101_wave32_device();
+}
+
+// Unified RX 7800 XT VRAM cap in bytes (enforces 0-SSD unintended spill invariant).
+// Precedence: min of active UnifiedMemoryBudget vram_safe_cap_bytes, HIP headless cap (15,872 MiB or
+// STRATA_HIP_SAFE_CAP_MIB), and explicit STRATA_VRAM_CAP_MIB if set.
+inline uint64_t kv_effective_vram_cap_bytes() noexcept {
+    uint64_t cap = 0ull;
+    auto take_min = [&](uint64_t v) noexcept {
+        if (v > 0ull && (cap == 0ull || v < cap)) cap = v;
+    };
+    if (strata::core::pin_budget_unified_plan_active()) {
+        take_min(strata::core::pin_budget_unified_vram_cap_bytes());
+    }
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+    take_min(strata::core::pin_budget_hip_safe_cap_bytes());
+#endif
+    const long explicit_mib = kv_strtol_env("STRATA_VRAM_CAP_MIB", 0L);
+    if (explicit_mib > 0L && explicit_mib <= 1048576L) {
+        take_min(static_cast<uint64_t>(explicit_mib) << 20);
+    }
+    return cap;
+}
+
 struct KvInitStream {
     cudaStream_t s = nullptr;
     KvInitStream() {
@@ -43,6 +117,51 @@ struct KvInitStream {
     }
 };
 
+// Persistent non-blocking stream reused across qsa_kv_elastic_grow() calls so elastic KV growth
+// never pays driver-level stream create/destroy serialization stalls on each context step.
+struct KvGrowStreamCache {
+    std::mutex mu;
+    cudaStream_t stream = nullptr;
+    int device = -1;
+
+    cudaStream_t acquire_locked() noexcept {
+        int cur_dev = -1;
+        if (cudaGetDevice(&cur_dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return nullptr;
+        }
+        if (stream != nullptr && device != cur_dev) {
+            (void) cudaStreamDestroy(stream);
+            (void) cudaGetLastError();
+            stream = nullptr;
+            device = -1;
+        }
+        if (stream == nullptr) {
+            if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess) {
+                device = cur_dev;
+            } else {
+                (void) cudaGetLastError();
+                stream = nullptr;
+                device = -1;
+            }
+        }
+        return stream;
+    }
+
+    ~KvGrowStreamCache() {
+        if (stream != nullptr) {
+            (void) cudaStreamDestroy(stream);
+            (void) cudaGetLastError();
+            stream = nullptr;
+        }
+    }
+};
+
+inline KvGrowStreamCache& kv_grow_stream_cache() {
+    static KvGrowStreamCache cache;
+    return cache;
+}
+
 // KV streaming (docs/kv-streaming-design.md): 0 keeps every cell in VRAM.
 int64_t g_kv_resident = 0;
 int64_t g_kv_cold_prompt = 0;
@@ -50,9 +169,16 @@ uint64_t g_kv_host_bytes = 0;
 
 // The KV host copy: pinned and device-mapped. cudaHostAlloc is the default, with mmap + cudaHostRegister
 // as fallback (or first when STRATA_KV_HOST_REGISTER=1 or /dev/dxg is present).
+// Enforces UnifiedMemoryBudget pinned DDR5 ceiling when active (0-SSD unintended spill invariant).
 uint8_t* kv_host_alloc(uint64_t bytes, bool* via_register_out = nullptr) {
     if (via_register_out) *via_register_out = false;
     if (bytes == 0 || bytes > (uint64_t) std::numeric_limits<size_t>::max()) return nullptr;
+    if (!strata::core::pin_budget_try_charge_unified(bytes)) {
+        std::fprintf(stderr, "strata: KV streaming: host pin request (%.2f MiB) refused by unified DDR5 budget "
+                             "(0-SSD unintended spill invariant)\n",
+                     (double) bytes / 1048576.0);
+        return nullptr;
+    }
     auto host_alloc = [](uint64_t n) -> uint8_t* {
         uint8_t* h = nullptr;
         if (strata::core::host_alloc_guarded((void**) &h, n, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) return h;
@@ -63,10 +189,8 @@ uint8_t* kv_host_alloc(uint64_t bytes, bool* via_register_out = nullptr) {
         std::error_code ec;
         return std::filesystem::exists("/dev/dxg", ec);
     }();
-    const char* reg_env = std::getenv("STRATA_KV_HOST_REGISTER");
-    const bool register_first = (reg_env != nullptr && (reg_env[0] == '0' || reg_env[0] == '1'))
-                                    ? (reg_env[0] == '1')
-                                    : has_dxg;
+    const long reg_env = kv_strtol_env("STRATA_KV_HOST_REGISTER", -1L);
+    const bool register_first = (reg_env == 0L || reg_env == 1L) ? (reg_env == 1L) : has_dxg;
     auto register_anon = [](uint64_t n) -> uint8_t* {
 #ifndef _WIN32
         void* m = mmap(nullptr, (size_t) n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -92,10 +216,13 @@ uint8_t* kv_host_alloc(uint64_t bytes, bool* via_register_out = nullptr) {
     };
     if (register_first) {
         if (uint8_t* m = register_anon(bytes)) { if (via_register_out) *via_register_out = true; return m; }
-        return host_alloc(bytes);
+        if (uint8_t* h = host_alloc(bytes)) return h;
+        strata::core::pin_budget_release_unified(bytes);
+        return nullptr;
     }
     if (uint8_t* h = host_alloc(bytes)) return h;
     if (uint8_t* m = register_anon(bytes)) { if (via_register_out) *via_register_out = true; return m; }
+    strata::core::pin_budget_release_unified(bytes);
     return nullptr;
 }
 
@@ -113,6 +240,7 @@ void kv_host_free(uint8_t* h, uint64_t bytes, bool via_register) {
         (void) cudaFreeHost(h);
         (void) cudaGetLastError();
     }
+    strata::core::pin_budget_release_unified(bytes);
 }
 
 // ---- the elastic K/V (--kv-grow): one VMM range per state, each pool array at a chunk boundary in it
@@ -140,22 +268,41 @@ int64_t qsa_kv_elastic_need(int64_t cells) {
     if (G == 0) return 0;
     int64_t n = 0;
     for (const auto& p : g_pools) {
-        const int64_t slots = pool_slots(*p, cells);
-        for (size_t a = 0; a < p->off.size(); ++a) {
-            const int64_t c0 = (int64_t) (p->off[a] / G), c1 = c0 + pool_chunks(*p, a, slots);
-            for (int64_t c = c0; c < c1; ++c) n += !p->range.mapped(c);
-        }
+        n += pool_need_chunks(*p, cells);
     }
     return n;
 }
 bool qsa_kv_elastic_grow(int64_t cells, const std::function<strata::core::VmmChunk()>& take) {
     if (g_pools.empty()) return true;
-    if (strata::core::vmm_granularity() == 0) return false;
-    if (qsa_kv_elastic_need(cells) == 0) return true;
-    KvInitStream st_stream;
-    for (auto& p : g_pools)
-        if (!pool_grow(*p, cells, take, st_stream.s)) return false;
-    return st_stream.sync();
+    const uint64_t G = strata::core::vmm_granularity();
+    if (G == 0) return false;
+    // Fast-path: zero stream acquisition, zero VMM map, and zero sync when target cells are already resident.
+    const int64_t need = qsa_kv_elastic_need(cells);
+    if (need <= 0) return true;
+    // Unified RX 7800 XT VRAM cap preflight (0-SSD unintended spill invariant):
+    // Fail closed BEFORE mapping any chunk across g_pools to avoid partial-map churn or spill.
+    const uint64_t vram_cap = kv_effective_vram_cap_bytes();
+    uint64_t cur_mapped = qsa_kv_elastic_mapped_bytes();
+    if (vram_cap > 0ull) {
+        const uint64_t u_need = static_cast<uint64_t>(need);
+        if (cur_mapped > vram_cap || u_need > (vram_cap - cur_mapped) / G) {
+            std::fprintf(stderr, "strata: elastic K/V grow (%lld cells, +%lld chunks) refused: would exceed unified "
+                                 "VRAM cap (%.2f MiB mapped / %.2f MiB cap, 0-SSD invariant)\n",
+                         (long long) cells, (long long) need,
+                         (double) cur_mapped / 1048576.0, (double) vram_cap / 1048576.0);
+            return false;
+        }
+    }
+    auto& cache = kv_grow_stream_cache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    const cudaStream_t s = cache.acquire_locked();
+    for (auto& p : g_pools) {
+        const int64_t p_need = pool_need_chunks(*p, cells);
+        if (p_need <= 0) continue;
+        if (!pool_grow_capped(*p, cells, take, s, cur_mapped, vram_cap)) return false;
+        cur_mapped += static_cast<uint64_t>(p_need) * G;
+    }
+    return cudaStreamSynchronize(s) == cudaSuccess;
 }
 int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(strata::core::VmmChunk)>& give) {
     const uint64_t G = strata::core::vmm_granularity();
@@ -228,9 +375,8 @@ void qsa_set_kv_cold_prompt(int64_t cells) { g_kv_cold_prompt = cells; }
 int64_t qsa_kv_resident() { return g_kv_resident; }
 // The least KV window a streamed session keeps in VRAM (cells): 4096. STRATA_KV_RESIDENT_MIN=N overrides.
 int64_t qsa_kv_resident_min() {
-    const char* e = std::getenv("STRATA_KV_RESIDENT_MIN");
-    const long long n = e != nullptr ? std::atoll(e) : 0;
-    return n >= 1024 ? (int64_t) n : (int64_t) 4096;
+    const long long n = kv_strtoll_env("STRATA_KV_RESIDENT_MIN", 0LL);
+    return n >= 1024LL ? (int64_t) n : (int64_t) 4096;
 }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
@@ -315,8 +461,12 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         }
         pool->n_slots = p.slots;
         pool->page_size = s.page_size;
-        if (!pool->range.reserve(at) || !pool_grow(*pool, g_kv_elastic_init, [] { return (strata::core::VmmChunk) 0; }, init_stream.s)) {
-            std::fprintf(stderr, "strata: the elastic K/V could not reserve or map its pools\n");
+        const uint64_t vram_cap = kv_effective_vram_cap_bytes();
+        const uint64_t cur_mapped = qsa_kv_elastic_mapped_bytes();
+        if (!pool->range.reserve(at) ||
+            !pool_grow_capped(*pool, g_kv_elastic_init, [] { return (strata::core::VmmChunk) 0; }, init_stream.s,
+                              cur_mapped, vram_cap)) {
+            std::fprintf(stderr, "strata: the elastic K/V could not reserve or map its pools within VRAM cap\n");
             return 0;
         }
         uint8_t* b = pool->range.base();
@@ -356,9 +506,19 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.map.n_blocks = pages;
     st.map.n_slots = p.slots;
     if (p.mode == 1) {
-        if (st.kv_int8)
-            st.map.hot = strata::kernels::kv_hot_config(std::getenv("STRATA_KV_HOT_RECENT"),
-                                                        std::getenv("STRATA_KV_HOT_SINK"));
+        if (st.kv_int8) {
+            const char* env_recent = std::getenv("STRATA_KV_HOT_RECENT");
+            const char* env_sink = std::getenv("STRATA_KV_HOT_SINK");
+            if (env_recent != nullptr && env_recent[0] != '\0') {
+                st.map.hot = strata::kernels::kv_hot_config(env_recent, env_sink);
+            } else if (kv_gfx11_bandwidth_opt_enabled()) {
+                // MALL-aligned Hot INT8 + Cold Q4_64 window (<= 52 MiB safe budget of 64 MiB MALL).
+                const auto plan = strata::kernels::plan_mall_tiered_kv_placement(
+                    max_cells, strata::kernels::kQsaDefaultLayers,
+                    (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
+                st.map.hot = plan.hot_cfg;
+            }
+        }
         st.map.slot_block = c.take<int32_t>((uint64_t) p.slots);
         st.map.slot_stamp = c.take<int32_t>((uint64_t) p.slots);
         st.map.slot_ref = c.take<int32_t>((uint64_t) p.slots);

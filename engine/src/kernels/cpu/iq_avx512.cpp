@@ -53,9 +53,27 @@ inline bool iq_gather_env() noexcept {
     if (v != nullptr && v[0] != '\0') {
         if (v[0] == '0' && v[1] == '\0') return false;
         if (v[0] == '1' && v[1] == '\0') return true;
-        return std::atoi(v) != 0;
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        return (end != v && *end == '\0') ? (parsed != 0) : cpu_gather_fast();
     }
     return cpu_gather_fast();
+}
+// Wave 2 Lane 9: Zen 5 (Ryzen 7 9700X) AVX-512 DDR5 roofline prefetch & cache-line optimization.
+// Default ON via lock-free std::atomic + std::strtol (zero static constructors, Delta-KLD = 0.0).
+alignas(64) std::atomic<int> g_iq_zen5_roofline_opt{-1};
+inline bool iq_zen5_roofline_opt_enabled() noexcept {
+    const int cached = g_iq_zen5_roofline_opt.load(std::memory_order_relaxed);
+    if (cached >= 0) return cached != 0;
+    const char* v = std::getenv("STRATA_ZEN5_ROOFLINE_OPT");
+    int resolved = 1;
+    if (v != nullptr && v[0] != '\0') {
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        if (end != v && *end == '\0') resolved = parsed != 0 ? 1 : 0;
+    }
+    g_iq_zen5_roofline_opt.store(resolved, std::memory_order_relaxed);
+    return resolved != 0;
 }
 inline int iq_prefetch_env() noexcept {
     const char* v = std::getenv("STRATA_IQ_PREFETCH");
@@ -65,18 +83,19 @@ inline int iq_prefetch_env() noexcept {
     if (end == v || *end != '\0') return 2048;
     return val < 0 ? 0 : (val > 65536 ? 65536 : (int) val);
 }
-struct IqRuntimeCfg {
+struct alignas(64) IqRuntimeCfg {
     bool gather;
     int prefetch_ahead;
     bool zen5_nta_pf;
     bool zen5_l2_tile;
+    bool zen5_roofline_opt;
 };
 // Trivial constant-initialized atomics + TLS (zero namespace-scope runtime constructors in AVX-512 TU; #391 safe).
 // Refreshes once per batch epoch when inside NativeEnvBatchScope, or on every standalone call when epoch == 0.
 alignas(64) std::atomic<uint64_t> g_iq_batch_epoch{0};
 alignas(64) std::atomic<uint64_t> g_iq_batch_seq{0};
-IqRuntimeCfg g_iq_batch_cfg{false, 2048, false, false};
-inline thread_local IqRuntimeCfg tl_iq_cfg{false, 2048, false, false};
+alignas(64) IqRuntimeCfg g_iq_batch_cfg{false, 2048, false, false, true};
+inline thread_local IqRuntimeCfg tl_iq_cfg{false, 2048, false, false, true};
 inline thread_local uint64_t tl_iq_epoch{0};
 
 inline void iq_refresh_cfg_uncached(IqRuntimeCfg& dst) noexcept {
@@ -84,6 +103,7 @@ inline void iq_refresh_cfg_uncached(IqRuntimeCfg& dst) noexcept {
     dst.prefetch_ahead = iq_prefetch_env();
     dst.zen5_nta_pf = strata::kernels::zen5_nta_prefetch_enabled();
     dst.zen5_l2_tile = strata::kernels::zen5_l2_tile_blocking_enabled();
+    dst.zen5_roofline_opt = iq_zen5_roofline_opt_enabled();
 }
 inline void iq_refresh_cfg() noexcept {
     const uint64_t ep = g_iq_batch_epoch.load(std::memory_order_acquire);
@@ -183,6 +203,25 @@ inline void iq_prefetch_1line(const uint8_t* addr, bool nta) noexcept {
 }
 inline void iq_prefetch_1line(const uint8_t* addr) noexcept {
     iq_prefetch_1line(addr, tl_iq_cfg.zen5_nta_pf);
+}
+
+// Zen 5 two-tier L1/L2 DDR5 roofline prefetch: stage upcoming cache lines into 1 MiB private L2 (_MM_HINT_T1)
+// at +2048B beyond the L1 distance so DDR5 row-miss latency (~80 ns) is hidden without thrashing 48 KiB L1D.
+inline constexpr size_t kZen5IqL2ExtraBytes = 2048u;
+inline void iq_prefetch_l2_2lines(const uint8_t* addr) noexcept {
+    _mm_prefetch(reinterpret_cast<const char*>(addr), _MM_HINT_T1);
+    _mm_prefetch(reinterpret_cast<const char*>(addr + 64), _MM_HINT_T1);
+}
+inline void iq_prefetch_l2_1line(const uint8_t* addr) noexcept {
+    _mm_prefetch(reinterpret_cast<const char*>(addr), _MM_HINT_T1);
+}
+inline void iq_prefetch_q8k_block(const int8_t* qs, bool roofline_opt) noexcept {
+    _mm_prefetch(reinterpret_cast<const char*>(qs), _MM_HINT_T0);
+    _mm_prefetch(reinterpret_cast<const char*>(qs + 128), _MM_HINT_T0);
+    if (roofline_opt) {
+        _mm_prefetch(reinterpret_cast<const char*>(qs + 64), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char*>(qs + 192), _MM_HINT_T0);
+    }
 }
 
 inline int iq_tile_rows(size_t row_bytes, int nrows, int nt, size_t act_bytes, bool l2_tile) noexcept {
@@ -408,6 +447,8 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
     const int pf = cfg.prefetch_ahead;
     const bool nta = cfg.zen5_nta_pf;
     const bool use_gather = cfg.gather;
+    const bool roof = cfg.zen5_roofline_opt;
+    const size_t pf_l2 = (size_t) pf + kZen5IqL2ExtraBytes;
     const size_t row_len = (size_t) nblocks * Dec::bytes;
     for (int i = 0; i < nblocks; ++i) {
         const size_t boff = (size_t) i * Dec::bytes;
@@ -417,10 +458,12 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
         } else if (pf > 0 && boff + (size_t) pf < row_len) {
             iq_prefetch_1line(blk + (size_t) pf, nta);
         }
+        if (roof && !nta && pf > 0 && boff + pf_l2 + 64 < row_len) {
+            iq_prefetch_l2_2lines(blk + pf_l2);
+        }
         if (i + 1 < nblocks) {
             for (int t = 0; t < NT; ++t) {
-                _mm_prefetch((const char*) (y[t][i + 1].qs), _MM_HINT_T0);
-                _mm_prefetch((const char*) (y[t][i + 1].qs + 128), _MM_HINT_T0);
+                iq_prefetch_q8k_block(y[t][i + 1].qs, roof);
             }
         }
         __m512i acci[NT];
@@ -459,14 +502,19 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     const int nb = n / QK_K;
-    float g[NT], u[NT];
+    alignas(64) float g[NT], u[NT];
     const int tile = iq_tile_rows(gu_row * 2u, r1 - r0, NT, (size_t) nb * sizeof(block_q8_K), cfg.zen5_l2_tile);
     for (int rt = r0; rt < r1; rt += tile) {
         const int rt1 = rt + tile < r1 ? rt + tile : r1;
         for (int r = rt; r < rt1; ++r) {
-            if (cfg.zen5_l2_tile && r + 1 < rt1) {
-                iq_prefetch_2lines(blob + (size_t) (r + 1) * gu_row, cfg.zen5_nta_pf);
-                iq_prefetch_2lines(blob + up_off + (size_t) (r + 1) * gu_row, cfg.zen5_nta_pf);
+            if (r + 1 < rt1) {
+                if (cfg.zen5_l2_tile) {
+                    iq_prefetch_2lines(blob + (size_t) (r + 1) * gu_row, cfg.zen5_nta_pf);
+                    iq_prefetch_2lines(blob + up_off + (size_t) (r + 1) * gu_row, cfg.zen5_nta_pf);
+                } else if (cfg.zen5_roofline_opt) {
+                    iq_prefetch_l2_2lines(blob + (size_t) (r + 1) * gu_row);
+                    iq_prefetch_l2_2lines(blob + up_off + (size_t) (r + 1) * gu_row);
+                }
             }
             row_dot<TY, NT, Singleton, Dec>(blob + (size_t) r * gu_row, nb, y, g, cfg);
             row_dot<TY, NT, Singleton, Dec>(blob + up_off + (size_t) r * gu_row, nb, y, u, cfg);
@@ -480,13 +528,16 @@ void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act,
     const IqRuntimeCfg cfg = tl_iq_cfg;
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
-    float res[NT];
+    alignas(64) float res[NT];
     const int nb = n / QK_K;
     const int tile = iq_tile_rows(row_bytes, r1 - r0, NT, (size_t) nb * sizeof(block_q8_K), cfg.zen5_l2_tile);
     for (int rt = r0; rt < r1; rt += tile) {
         const int rt1 = rt + tile < r1 ? rt + tile : r1;
         for (int r = rt; r < rt1; ++r) {
-            if (cfg.zen5_l2_tile && r + 1 < rt1) iq_prefetch_2lines(w + (size_t) (r + 1) * row_bytes, cfg.zen5_nta_pf);
+            if (r + 1 < rt1) {
+                if (cfg.zen5_l2_tile) iq_prefetch_2lines(w + (size_t) (r + 1) * row_bytes, cfg.zen5_nta_pf);
+                else if (cfg.zen5_roofline_opt) iq_prefetch_l2_2lines(w + (size_t) (r + 1) * row_bytes);
+            }
             row_dot<TY, NT, false, Dec>(w + (size_t) r * row_bytes, nb, y, res, cfg);
             for (int t = 0; t < NT; ++t) out[t][r] = res[t];
         }
@@ -534,6 +585,8 @@ inline void row_dot_x2(const uint8_t* row0, const uint8_t* row1, int nblocks, co
     const int pf = cfg.prefetch_ahead;
     const bool nta = cfg.zen5_nta_pf;
     const bool use_gather = cfg.gather;
+    const bool roof = cfg.zen5_roofline_opt;
+    const size_t pf_l2 = (size_t) pf + kZen5IqL2ExtraBytes;
     const size_t row_len = (size_t) nblocks * FmtX<TY>::bytes;
     for (int i = 0; i < nblocks; ++i) {
         const size_t boff = (size_t) i * FmtX<TY>::bytes;
@@ -543,10 +596,13 @@ inline void row_dot_x2(const uint8_t* row0, const uint8_t* row1, int nblocks, co
             iq_prefetch_1line(blk0 + (size_t) pf, nta);
             iq_prefetch_1line(blk1 + (size_t) pf, nta);
         }
+        if (roof && !nta && pf > 0 && boff + pf_l2 < row_len) {
+            iq_prefetch_l2_1line(blk0 + pf_l2);
+            iq_prefetch_l2_1line(blk1 + pf_l2);
+        }
         if (i + 1 < nblocks) {
             for (int t = 0; t < NT; ++t) {
-                _mm_prefetch((const char*) (y[t][i + 1].qs), _MM_HINT_T0);
-                _mm_prefetch((const char*) (y[t][i + 1].qs + 128), _MM_HINT_T0);
+                iq_prefetch_q8k_block(y[t][i + 1].qs, roof);
             }
         }
         __m512i acci0[NT], acci1[NT];
@@ -589,6 +645,8 @@ inline void row_dot_x4(const uint8_t* row0, const uint8_t* row1, const uint8_t* 
     const int pf = cfg.prefetch_ahead;
     const bool nta = cfg.zen5_nta_pf;
     const bool use_gather = cfg.gather;
+    const bool roof = cfg.zen5_roofline_opt;
+    const size_t pf_l2 = (size_t) pf + kZen5IqL2ExtraBytes;
     const size_t row_len = (size_t) nblocks * FmtX<TY>::bytes;
     for (int i = 0; i < nblocks; ++i) {
         const size_t boff = (size_t) i * FmtX<TY>::bytes;
@@ -602,10 +660,15 @@ inline void row_dot_x4(const uint8_t* row0, const uint8_t* row1, const uint8_t* 
             iq_prefetch_1line(blk2 + (size_t) pf, nta);
             iq_prefetch_1line(blk3 + (size_t) pf, nta);
         }
+        if (roof && !nta && pf > 0 && boff + pf_l2 < row_len) {
+            iq_prefetch_l2_1line(blk0 + pf_l2);
+            iq_prefetch_l2_1line(blk1 + pf_l2);
+            iq_prefetch_l2_1line(blk2 + pf_l2);
+            iq_prefetch_l2_1line(blk3 + pf_l2);
+        }
         if (i + 1 < nblocks) {
             for (int t = 0; t < NT; ++t) {
-                _mm_prefetch((const char*) (y[t][i + 1].qs), _MM_HINT_T0);
-                _mm_prefetch((const char*) (y[t][i + 1].qs + 128), _MM_HINT_T0);
+                iq_prefetch_q8k_block(y[t][i + 1].qs, roof);
             }
         }
         __m512i a0[NT], a1[NT], a2[NT], a3[NT];
@@ -687,6 +750,8 @@ void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const*
     const int pf = cfg.prefetch_ahead;
     const bool nta = cfg.zen5_nta_pf;
     const bool use_gather = cfg.gather;
+    const bool roof = cfg.zen5_roofline_opt;
+    const size_t pf_l2 = (size_t) pf + kZen5IqL2ExtraBytes;
     constexpr int kTile = 16, kRows = 8;
     const int nb = n / QK_K;
     const size_t row_len = (size_t) nb * FmtX<TY>::bytes;
@@ -716,6 +781,9 @@ void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const*
                     if (pf > 0 && boff + (size_t) pf + 64 < row_len) {
                         iq_prefetch_2lines(blk + (size_t) pf, nta);
                     }
+                    if (roof && !nta && pf > 0 && boff + pf_l2 + 64 < row_len) {
+                        iq_prefetch_l2_2lines(blk + pf_l2);
+                    }
                     __m512i w8[4], sc[4];
                     __m512i corr = zero;
                     for (int j = 0; j < 4; ++j) {
@@ -731,7 +799,14 @@ void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const*
                     float* accq = &accb[(size_t) q * tt * 8];
                     for (int t = 0; t < tt; ++t) {
                         const uint8_t* u = uptr + (size_t) t * u_stride + (size_t) i * 256;
-                        if (t + 1 < tt) _mm_prefetch((const char*) (u + u_stride), _MM_HINT_T0);
+                        if (t + 1 < tt) {
+                            _mm_prefetch((const char*) (u + u_stride), _MM_HINT_T0);
+                            if (roof) {
+                                _mm_prefetch((const char*) (u + u_stride + 64), _MM_HINT_T0);
+                                _mm_prefetch((const char*) (u + u_stride + 128), _MM_HINT_T0);
+                                _mm_prefetch((const char*) (u + u_stride + 192), _MM_HINT_T0);
+                            }
+                        }
                         __m512i a = zero;
                         for (int j = 0; j < 4; ++j)
                             a = _mm512_dpwssd_epi32(a, _mm512_maddubs_epi16(_mm512_load_si512((const void*) (u + 64 * j)), w8[j]), sc[j]);
@@ -874,7 +949,7 @@ void gu_fused(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const vo
         const int rt1 = rt + tile < r1 ? rt + tile : r1;
         int r = rt;
         if constexpr (NT <= 2) {
-            float g0[NT], u0[NT], g1[NT], u1[NT];
+            alignas(64) float g0[NT], u0[NT], g1[NT], u1[NT];
             for (; r + 1 < rt1; r += 2) {
                 if (cfg.zen5_l2_tile && r + 2 < rt1) {
                     iq_prefetch_2lines(blob + (size_t) (r + 2) * gu_row, cfg.zen5_nta_pf);

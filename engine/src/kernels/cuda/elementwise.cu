@@ -1,13 +1,18 @@
-// src/kernels/cuda/elementwise.cu - P2.S5 + PR #19 W2-04: Wave32-tuned glue kernels.
+// src/kernels/cuda/elementwise.cu - P2.S5 + PR #19 W2-04 + Wave 2 Lane 4: Wave32 roofline glue & superfusion.
 #include "strata/kernels/elementwise.hpp"
+#include "strata/common/rdna3_wave32_primitives.hpp"
+#include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/mapped_copy_grid.hpp"
 #include "strata/kernels/dp4a.hpp"
+#include "strata/kernels/q8_1_finite.hpp"
 
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -42,6 +47,63 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "elementwise.cu requires Wave32 (gf
 #define STRATA_EW_DPP_WAVE32 0
 #endif
 
+inline int ew_strtol_env(const char* name, int default_val) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return default_val;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    return (end != v) ? static_cast<int>(parsed) : default_val;
+}
+
+inline bool ew_is_gfx1101(int dev) {
+#if defined(__HIP_PLATFORM_AMD__)
+    static std::atomic<int8_t> per_dev[64]{};  // 0 unknown, 1 no, 2 yes
+    if (dev < 0 || dev >= 64) return false;
+    int8_t v = per_dev[dev].load(std::memory_order_acquire);
+    if (!v) {
+        cudaDeviceProp p{};
+        const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess;
+        if (!ok) (void) cudaGetLastError();
+        v = (ok && strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101")) ? 2 : 1;
+        per_dev[dev].store(v, std::memory_order_release);
+    }
+    return v == 2;
+#else
+    (void) dev;
+    return false;
+#endif
+}
+
+// STRATA_GFX11_ACT_SUPERFUSE: default ON on gfx1101 via lock-free std::atomic + std::strtol parser.
+inline bool ew_act_superfuse_enabled() {
+    static std::atomic<int> env_cache{-2};  // -2 uninitialized, -1 unset, 0 off, 1 on
+    int env = env_cache.load(std::memory_order_relaxed);
+    if (env == -2) {
+        const int tri = strata::common::detail::env_flag_tristate("STRATA_GFX11_ACT_SUPERFUSE");
+        if (tri >= 0) {
+            env = tri;
+        } else {
+            const char* raw = std::getenv("STRATA_GFX11_ACT_SUPERFUSE");
+            env = (raw != nullptr && raw[0] != '\0')
+                      ? (ew_strtol_env("STRATA_GFX11_ACT_SUPERFUSE", 1) != 0 ? 1 : 0)
+                      : -1;
+        }
+        env_cache.store(env, std::memory_order_relaxed);
+    }
+    if (env >= 0) return env != 0;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return ew_is_gfx1101(dev);
+}
+
+struct alignas(4) EwBlockQ81 {
+    half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(EwBlockQ81) == 36, "EwBlockQ81 must match 36-byte block_q8_1 layout");
 
 __device__ __forceinline__ float wave32_sum(float v) {
 #if STRATA_EW_DPP_WAVE32
@@ -56,6 +118,30 @@ __device__ __forceinline__ float wave32_sum(float v) {
     for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(kWarpFullMask, v, off);
     return v;
 #endif
+}
+
+template <int O>
+__device__ __forceinline__ float ew_wave32_xor_zero(float v) {
+#if STRATA_EW_DPP_WAVE32
+    static_assert(O == 1 || O == 2 || O == 4 || O == 8, "invalid DPP row_xmask");
+    return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x160 | O, 0xF, 0xF, true));
+#else
+    return __shfl_xor_sync(kWarpFullMask, v, O, 32);
+#endif
+}
+
+__device__ __forceinline__ float ew_wave32_max_sub8(float v) {
+    v = fmaxf(v, ew_wave32_xor_zero<4>(v));
+    v = fmaxf(v, ew_wave32_xor_zero<2>(v));
+    v = fmaxf(v, ew_wave32_xor_zero<1>(v));
+    return v;
+}
+
+__device__ __forceinline__ float ew_wave32_sum_sub8(float v) {
+    v += ew_wave32_xor_zero<4>(v);
+    v += ew_wave32_xor_zero<2>(v);
+    v += ew_wave32_xor_zero<1>(v);
+    return v;
 }
 
 __device__ __forceinline__ void doorbell_signal_seq(uint32_t* seq) {
@@ -217,6 +303,21 @@ to_half16_f4_kernel(const float4* __restrict__ x, uint2* __restrict__ y, int64_t
     }
 }
 
+// Wave 2 Lane 4: 16B uint4 store (8 half16 elements per thread from two float4 loads).
+template <bool Bf16>
+__global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 4)
+to_half16_f4x2_kernel(const float4* __restrict__ x, uint4* __restrict__ y, int64_t n8) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n8) {
+        const float4 a = x[i * 2];
+        const float4 b = x[i * 2 + 1];
+        y[i] = make_uint4((uint32_t) convert_half16<Bf16>(a.x) | ((uint32_t) convert_half16<Bf16>(a.y) << 16),
+                          (uint32_t) convert_half16<Bf16>(a.z) | ((uint32_t) convert_half16<Bf16>(a.w) << 16),
+                          (uint32_t) convert_half16<Bf16>(b.x) | ((uint32_t) convert_half16<Bf16>(b.y) << 16),
+                          (uint32_t) convert_half16<Bf16>(b.z) | ((uint32_t) convert_half16<Bf16>(b.w) << 16));
+    }
+}
+
 template <bool Fast>
 __device__ __forceinline__ float silu_op(float v) {
     if constexpr (Fast) {
@@ -245,6 +346,39 @@ silu_f4_kernel(float4* __restrict__ x, int64_t n4) {
     if (i >= n4) return;
     const float4 v = x[i];
     x[i] = make_float4(silu_op<Fast>(v.x), silu_op<Fast>(v.y), silu_op<Fast>(v.z), silu_op<Fast>(v.w));
+}
+
+// Wave 2 Lane 4: 1-read/1-write fused silu(gate) * up -> block_q8_1 (8 lanes/block, safe Wave32 DPP).
+template <bool Fast>
+__global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 4)
+silu_mul_q8_1_superfuse_kernel(const float4* __restrict__ gate, const float4* __restrict__ up,
+                               float4* __restrict__ out, EwBlockQ81* __restrict__ q8_1_out, int64_t n4) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if ((i & ~31LL) >= n4) return;  // warp-uniform exit for safe DPP/shuffle
+    const bool active = i < n4;
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (active) {
+        const float4 g = gate[i];
+        const float4 u = up[i];
+        v = make_float4(silu_op<Fast>(g.x) * u.x, silu_op<Fast>(g.y) * u.y,
+                        silu_op<Fast>(g.z) * u.z, silu_op<Fast>(g.w) * u.w);
+        if (out != nullptr) out[i] = v;
+    }
+    const float lmax = fmaxf(fmaxf(0.0f, fabsf(v.x)), fmaxf(fabsf(v.y), fmaxf(fabsf(v.z), fabsf(v.w))));
+    const float lsum = (v.x + v.y) + (v.z + v.w);
+    const float amax = ew_wave32_max_sub8(lmax);
+    const float sum = ew_wave32_sum_sub8(lsum);
+    if (!active) return;
+    const int sub = (int) (i & 7);
+    EwBlockQ81* blk = q8_1_out + (i >> 3);
+    const float d = q8_1_finite(amax / 127.0f);
+    if (sub == 0) blk->ds = q8_1_ds(d, sum);
+    const uint32_t packed =
+        (uint32_t) (uint8_t) q8_1_quant(v.x, d, amax) |
+        ((uint32_t) (uint8_t) q8_1_quant(v.y, d, amax) << 8) |
+        ((uint32_t) (uint8_t) q8_1_quant(v.z, d, amax) << 16) |
+        ((uint32_t) (uint8_t) q8_1_quant(v.w, d, amax) << 24);
+    __builtin_memcpy(blk->qs + sub * 4, &packed, 4);
 }
 
 __device__ __forceinline__ float rms_inv_from_acc(float acc, float cols_f, float eps, int lane) {
@@ -349,6 +483,78 @@ rms_norm_weighted_f4_kernel(float4* __restrict__ x, const float4* __restrict__ w
     }
 }
 
+// Wave 2 Lane 4: 1-read/1-write fused rms_norm_weighted -> block_q8_1 (1 Wave32/row, zero LDS).
+__global__ void STRATA_EW_LAUNCH_BOUNDS(128, 4)
+rms_norm_weighted_q8_1_superfuse_kernel(const float4* __restrict__ x, const float4* __restrict__ w,
+                                        float4* __restrict__ x_out, EwBlockQ81* __restrict__ q8_1_out,
+                                        int64_t rows, int64_t cols4, float eps) {
+    const int lane = (int) (threadIdx.x & (kWarpSize - 1));
+    const int sub = lane & 7;
+    const int64_t row = ((int64_t) blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    const float4* r_in = x + row * cols4;
+    float4* r_out = (x_out != nullptr) ? (x_out + row * cols4) : nullptr;
+    EwBlockQ81* q8_row = q8_1_out + row * (cols4 >> 3);
+
+    constexpr int kRegF4 = 4;
+    float4 reg[kRegF4];
+    float acc = 0.0f;
+    const bool cached = (cols4 <= (int64_t) (kRegF4 * kWarpSize));
+    if (cached) {
+#pragma unroll
+        for (int k = 0; k < kRegF4; ++k) {
+            if ((int64_t) k * kWarpSize >= cols4) break;
+            const int64_t c = (int64_t) lane + (int64_t) k * kWarpSize;
+            const float4 v = (c < cols4) ? r_in[c] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            reg[k] = v;
+            acc += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+    } else {
+        for (int64_t c = lane; c < cols4; c += kWarpSize) {
+            const float4 v = r_in[c];
+            acc += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+    }
+    const float inv = rms_inv_from_acc(acc, (float) (cols4 << 2), eps, lane);
+
+    auto emit_q8_1 = [&](int64_t c, float4 v) {
+        const bool active = c < cols4;
+        float4 y = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (active) {
+            y = rms_scale_f4(v, w, c, inv);
+            if (r_out != nullptr) r_out[c] = y;
+        }
+        const float lmax = fmaxf(fmaxf(0.0f, fabsf(y.x)), fmaxf(fabsf(y.y), fmaxf(fabsf(y.z), fabsf(y.w))));
+        const float lsum = (y.x + y.y) + (y.z + y.w);
+        const float amax = ew_wave32_max_sub8(lmax);
+        const float sum = ew_wave32_sum_sub8(lsum);
+        if (!active) return;
+        EwBlockQ81* blk = q8_row + (c >> 3);
+        const float d = q8_1_finite(amax / 127.0f);
+        if (sub == 0) blk->ds = q8_1_ds(d, sum);
+        const uint32_t packed =
+            (uint32_t) (uint8_t) q8_1_quant(y.x, d, amax) |
+            ((uint32_t) (uint8_t) q8_1_quant(y.y, d, amax) << 8) |
+            ((uint32_t) (uint8_t) q8_1_quant(y.z, d, amax) << 16) |
+            ((uint32_t) (uint8_t) q8_1_quant(y.w, d, amax) << 24);
+        __builtin_memcpy(blk->qs + sub * 4, &packed, 4);
+    };
+
+    if (cached) {
+#pragma unroll
+        for (int k = 0; k < kRegF4; ++k) {
+            if ((int64_t) k * kWarpSize >= cols4) break;
+            emit_q8_1((int64_t) lane + (int64_t) k * kWarpSize, reg[k]);
+        }
+    } else {
+        for (int64_t base = 0; base < cols4; base += kWarpSize) {
+            const int64_t c = base + lane;
+            const float4 v = (c < cols4) ? r_in[c] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            emit_q8_1(c, v);
+        }
+    }
+}
+
 __global__ void STRATA_EW_LAUNCH_BOUNDS(128, 4)
 scatter_rows_kernel(const float4* __restrict__ src, float4* dst, const int32_t* __restrict__ rows, int64_t w4) {
     const int64_t r = blockIdx.x;
@@ -381,7 +587,7 @@ copy_rows_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* sr
                              const int32_t* __restrict__ hit_rows, const int32_t* __restrict__ count,
                              const volatile uint32_t* wait_flag = nullptr, uint32_t wait_value = 0) {
     const int row = blockIdx.x;
-    __shared__ int hit;
+    __shared__ __align__(16) int hit;
     if (threadIdx.x == 0) {
         if (wait_flag != nullptr) {
 #if defined(__HIPCC__) && defined(_WIN32)
@@ -460,6 +666,13 @@ copy_i32_from_mapped_kernel(int32_t* __restrict__ dst, const volatile int32_t* s
         dst[i] = src[i];
 }
 
+// Wave 2 Lane 4: 16B uint4 vectorized mapped int32 copy.
+__global__ void STRATA_EW_LAUNCH_BOUNDS(128, 4)
+copy_i32_from_mapped_u4_kernel(uint4* __restrict__ dst, const volatile uint4* src, int64_t n4) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x)
+        dst[i] = const_cast<const uint4*>(src)[i];
+}
+
 struct MappedCopies { MappedCopy c[8]; };
 
 __device__ __forceinline__ void copy_mapped_range(MappedCopy c, int64_t i0, int64_t st) {
@@ -495,7 +708,10 @@ copy_from_mapped_multi_kernel(MappedCopies a, MappedGrid grid) {
 template <bool Bf16>
 void f32_to_half16_bulk_impl(const char* what, const float* x, uint16_t* y, int64_t n, void* stream) {
     if (n <= 0) return;
-    if ((n & 3) == 0 && ((uintptr_t) x & 15u) == 0u && ((uintptr_t) y & 7u) == 0u) {
+    if (ew_act_superfuse_enabled() && (n & 7) == 0 && ((uintptr_t) x & 15u) == 0u && ((uintptr_t) y & 15u) == 0u) {
+        const int64_t n8 = n >> 3;
+        to_half16_f4x2_kernel<Bf16><<<grid_for(n8), THREADS, 0, (cudaStream_t) stream>>>((const float4*) x, (uint4*) y, n8);
+    } else if ((n & 3) == 0 && ((uintptr_t) x & 15u) == 0u && ((uintptr_t) y & 7u) == 0u) {
         const int64_t n4 = n >> 2;
         to_half16_f4_kernel<Bf16><<<grid_for(n4), THREADS, 0, (cudaStream_t) stream>>>((const float4*) x, (uint2*) y, n4);
     } else {
@@ -571,6 +787,26 @@ void silu_inplace(float* x, int64_t n, void* stream) {
         else silu_kernel<false><<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(x, n);
     }
     finish_launch("silu_inplace", stream);
+}
+
+void silu_mul_q8_1_superfuse(const float* gate, const float* up, float* out, uint8_t* q8_1_blocks,
+                             int64_t n, void* stream) {
+    if (n <= 0 || q8_1_blocks == nullptr) return;
+    if ((n & 31) != 0 || !is_aligned_f4(gate, up, n) || (out != nullptr && !is_aligned_f4(out, gate, n)) ||
+        ((uintptr_t) q8_1_blocks & 3u) != 0u || !ew_act_superfuse_enabled()) {
+        std::fprintf(stderr, "silu_mul_q8_1_superfuse: requires 16B alignment, n%%32==0, and superfuse enabled\n");
+        std::exit(1);
+    }
+    const int64_t n4 = n >> 2;
+    const bool fast_act = universal_fused_act_enabled();
+    if (fast_act) {
+        silu_mul_q8_1_superfuse_kernel<true><<<grid_for(n4), THREADS, 0, (cudaStream_t) stream>>>(
+            (const float4*) gate, (const float4*) up, (float4*) out, (EwBlockQ81*) q8_1_blocks, n4);
+    } else {
+        silu_mul_q8_1_superfuse_kernel<false><<<grid_for(n4), THREADS, 0, (cudaStream_t) stream>>>(
+            (const float4*) gate, (const float4*) up, (float4*) out, (EwBlockQ81*) q8_1_blocks, n4);
+    }
+    finish_launch("silu_mul_q8_1_superfuse", stream);
 }
 
 void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream) {
@@ -651,9 +887,16 @@ void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_r
 
 void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* stream) {
     if (n <= 0) return;
-    const unsigned bx = (unsigned) ((n + 127) / 128 < kRx7800XtMaxGrid ? (n + 127) / 128 : kRx7800XtMaxGrid);
-    copy_i32_from_mapped_kernel<<<bx < 1 ? 1 : bx, 128, 0, (cudaStream_t) stream>>>(
-        dst, (const volatile int32_t*) src, n);
+    if (ew_act_superfuse_enabled() && is_aligned_f4(dst, src, n)) {
+        const int64_t n4 = n >> 2;
+        const unsigned bx = (unsigned) ((n4 + 127) / 128 < kRx7800XtMaxGrid ? (n4 + 127) / 128 : kRx7800XtMaxGrid);
+        copy_i32_from_mapped_u4_kernel<<<bx < 1 ? 1 : bx, 128, 0, (cudaStream_t) stream>>>(
+            (uint4*) dst, (const volatile uint4*) src, n4);
+    } else {
+        const unsigned bx = (unsigned) ((n + 127) / 128 < kRx7800XtMaxGrid ? (n + 127) / 128 : kRx7800XtMaxGrid);
+        copy_i32_from_mapped_kernel<<<bx < 1 ? 1 : bx, 128, 0, (cudaStream_t) stream>>>(
+            dst, (const volatile int32_t*) src, n);
+    }
     check_launch("copy_i32_from_mapped");
 }
 
@@ -714,7 +957,8 @@ void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, flo
     if (rows <= 0 || cols <= 0) return;
     constexpr unsigned warps_per_block = 4;
     const unsigned grid = (unsigned) ((rows + warps_per_block - 1) / warps_per_block);
-    if (cols > 256 && universal_fused_act_enabled() && is_aligned_f4(x, w ? w : x, cols)) {
+    if (cols > 256 && (ew_act_superfuse_enabled() || universal_fused_act_enabled()) &&
+        is_aligned_f4(x, w ? w : x, cols)) {
         rms_norm_weighted_f4_kernel<<<grid, warps_per_block * kWarpSize, 0, (cudaStream_t) stream>>>(
             (float4*) x, (const float4*) w, rows, cols >> 2, eps);
     } else {
@@ -722,6 +966,23 @@ void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, flo
             x, w, rows, cols, eps);
     }
     finish_launch("rms_norm_weighted", stream);
+}
+
+void rms_norm_weighted_q8_1_superfuse(const float* x, const float* w, float* x_out, uint8_t* q8_1_blocks,
+                                      int64_t rows, int64_t cols, float eps, void* stream) {
+    if (rows <= 0 || cols <= 0 || q8_1_blocks == nullptr) return;
+    if ((cols & 31) != 0 || !is_aligned_f4(x, w ? w : x, cols) ||
+        (x_out != nullptr && !is_aligned_f4(x_out, x, cols)) ||
+        ((uintptr_t) q8_1_blocks & 3u) != 0u || !ew_act_superfuse_enabled()) {
+        std::fprintf(stderr, "rms_norm_weighted_q8_1_superfuse: requires 16B alignment, cols%%32==0, and superfuse enabled\n");
+        std::exit(1);
+    }
+    constexpr unsigned warps_per_block = 4;
+    const unsigned grid = (unsigned) ((rows + warps_per_block - 1) / warps_per_block);
+    rms_norm_weighted_q8_1_superfuse_kernel<<<grid, warps_per_block * kWarpSize, 0, (cudaStream_t) stream>>>(
+        (const float4*) x, (const float4*) w, (float4*) x_out, (EwBlockQ81*) q8_1_blocks,
+        rows, cols >> 2, eps);
+    finish_launch("rms_norm_weighted_q8_1_superfuse", stream);
 }
 
 }  // namespace strata::kernels

@@ -26,6 +26,8 @@
 // between requests of one run; whole-run means of three runs agreed within 0.3-1.8 %, phaseA-tests/par/RESULTS-REPEAT.md).
 #pragma once
 
+#include "strata/spec/controller.hpp"
+
 #include <array>
 #include <cstdint>
 #include <string>
@@ -168,6 +170,29 @@ public:
     /// Falls back verbatim to `choose(...)` when disabled; when enabled, allows high-confidence SAM matches to
     /// bypass MTP drafting while respecting `allowed()` and `max_t_` (exact target verification, KLD = 0).
     Pick choose_hybrid(int t_mtp, int lookup_k, int match, bool is_sam, int pad_cap = 0) const;
+
+    /// Arch Redesign (Priority S): Cost-aware dynamic speculative depth selection (`STRATA_SPEC_ADAPTIVE_COST`, default ON).
+    /// Replaces static/heuristic spec-width rules by maximizing `E[accepted(k)] / E[round_ms(k)]` over `k in [1, cap]`
+    /// with hysteresis while respecting `allowed()` and `max_t_`. Never alters verifier distribution (Delta-KLD = 0.0).
+    int choose_adaptive_depth(int max_spec) noexcept {
+        const int cap = std::min(max_spec, std::max(1, max_t_ - 1));
+        if (cap <= 0) return 0;
+        const int k = depth_ctrl_.choose_k(cap);
+        const int fitted = fit(k + 1) - 1;
+        return std::clamp(fitted >= 1 ? fitted : k, 1, cap);
+    }
+    void observe_adaptive_round(int proposed_k, int accepted_tokens, double round_ms,
+                                double mtp_top1_conf = -1.0, double suffix_hit_conf = -1.0) noexcept {
+        SpecDepthCostController::Observation obs{};
+        obs.proposed_k = proposed_k;
+        obs.accepted_tokens = accepted_tokens;
+        obs.round_ms = round_ms;
+        obs.mtp_top1_conf = mtp_top1_conf;
+        obs.suffix_hit_conf = suffix_hit_conf;
+        depth_ctrl_.observe(obs);
+    }
+    SpecDepthCostController& adaptive_depth_controller() noexcept { return depth_ctrl_; }
+    const SpecDepthCostController& adaptive_depth_controller() const noexcept { return depth_ctrl_; }
     /// Optional cold-start MTP draft-head cost scale for task-specific compact draft vocabularies (default 1.0).
     void set_task_vocab_scale(double scale) noexcept {
         task_vocab_scale_ = (scale >= 0.25 && scale <= 2.0) ? scale : 1.0;
@@ -361,6 +386,7 @@ private:
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> delayed_n_{};  // of cost_n_: times applied by apply_costs (not new probes)
     struct HeldCost { int64_t end; int bucket; int t; double ms; double age; };
     std::vector<HeldCost> held_;                                          // defer_cost, oldest first
+    SpecDepthCostController depth_ctrl_{};                                // Priority S: cost-aware dynamic depth controller
 };
 
 }  // namespace strata::spec

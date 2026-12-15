@@ -19,6 +19,31 @@ bool lm_head_nt_stream_enabled() noexcept;
 bool lm_head_wave32_opt_enabled() noexcept;
 bool vhead_bitplane_fast_enabled() noexcept;
 
+/// Architecture redesign (gfx1101 Wave32): split-K vocab head planning & fast greedy/speculative
+/// argmax candidate reduction switch (`STRATA_GFX11_LMHEAD_SPLIT_TOPK`, default ON on gfx1101/HIP,
+/// OFF elsewhere). Uses lock-free std::atomic + std::strtol (never static-cached getenv or std::atoi).
+bool lm_head_split_topk_enabled() noexcept;
+/// Test/benchmark override for STRATA_GFX11_LMHEAD_SPLIT_TOPK (-1: env, 0: force off, 1: force on).
+void set_lm_head_split_topk_override(int mode) noexcept;
+
+/// Planning descriptor for the gfx1101 Wave32 split-K target LM head partial argmax/top-K path.
+struct LmHeadSplitTopKPlan {
+    int n_vocab = 0;               ///< Total vocabulary rows (e.g. 248,320 for Swift)
+    int n_tok = 0;                 ///< Batch/verify token count
+    int top_k = 1;                 ///< Requested candidate count (1 = greedy/speculative argmax)
+    int split_slices = 1;          ///< Number of Wave32-aligned vocabulary slices
+    int rows_per_slice = 0;        ///< Rows per slice (256-row aligned)
+    size_t tile_logits_bytes = 0;  ///< Reusable L2/MALL-resident slice logits buffer bytes
+    size_t full_logits_bytes = 0;  ///< Equivalent full-vocab GDDR6 logits write bytes
+    bool use_split_topk = false;   ///< True when split-K partial argmax reduction is active
+    bool fallback_full_vocab = true;  ///< True when temperature/logprobs or config requires full logits
+};
+
+/// Pure split-K vocab head planner (hardware-free; usable before load or in unit tests).
+LmHeadSplitTopKPlan compute_lm_head_split_topk_plan(int n_vocab, int n_tok, int top_k, bool needs_full_logits,
+                                                    bool split_topk_enabled, bool is_peer_split = false,
+                                                    bool is_repacked = false) noexcept;
+
 /// Opt-in native output projection. Uploads unchanged GGUF blocks once at startup and owns its
 /// activation scratch. The normal canonical head remains available for numerical A/B comparisons.
 /// Plan v0.3 P6: any type the native MMVQ takes (Q5_K in the Q2_0 / IQ3_XXS files, IQ4_XS in IQ2_XS).
@@ -31,6 +56,11 @@ public:
     static constexpr uint64_t kNtStreamThresholdBytes = 32ULL * 1024ULL * 1024ULL;
     /// Multi-token batch scratch width (n_tok = 1..4) pre-allocated once at load (~24 KiB for n_in=2560).
     static constexpr int kBatchScratchCols = 4;
+    /// Target vocabulary slice width for gfx1101 split-K partial argmax (32,768 rows x 4 tok x 4B = 512 KiB,
+    /// keeping slice logits writes hot inside L2/MALL instead of saturating GDDR6 write bandwidth).
+    static constexpr int kSplitTopKTargetSliceRows = 32768;
+    static constexpr int kMaxSplitTopKSlices = 16;
+    static constexpr int kSplitTopKMinVocab = 65536;
 
     NativeHead() = default;
     ~NativeHead();
@@ -49,6 +79,18 @@ public:
     /// Preserves bitwise-exact KLD = 0 target logits across all tokens; uses interleaved Wave32 MMVQ when
     /// STRATA_LM_HEAD_WAVE32_OPT=1 and supported.
     bool run_batch(const float* mixed, float* logits, int n_tok, void* stream, std::string& err) const;
+    /// Computes the gfx1101 split-K vocab head plan for this loaded head.
+    LmHeadSplitTopKPlan plan_split_topk(int n_tok, int top_k = 1, bool needs_full_logits = false) const noexcept;
+    /// Executes the gfx1101 split-K vocab head + on-device partial argmax candidate reduction path,
+    /// avoiding full-vocab GDDR6 logits writes when only greedy/speculative argmax is needed.
+    /// When `needs_full_logits` is true (e.g. temperature > 0 or logprobs requested) or split-K is
+    /// disabled/unavailable, falls back cleanly to `run_batch(..., fallback_logits, ...)` if
+    /// `fallback_logits != nullptr`, or returns false without error so the caller runs full logits.
+    bool run_split_topk(const float* mixed, int n_tok, int32_t* out_ids, float* out_vals, void* stream,
+                        std::string& err, bool needs_full_logits = false,
+                        float* fallback_logits = nullptr) const;
+    /// True when split-K partial argmax scratch is resident and ready for graph-capturable execution.
+    bool split_topk_ready() const noexcept { return split_tile_logits_ != nullptr; }
     /// True when STRATA_LM_HEAD_NT_STREAM=1 and weight_bytes() >= 32 MiB (MALL-safe streaming policy).
     bool should_stream_nt() const noexcept;
     uint64_t weight_bytes() const { return bytes_; }
@@ -83,6 +125,11 @@ private:
     void* host_ = nullptr;   // the pinned host buffer weights_ aliases when the head did not fit in VRAM
     void* scratch_ = nullptr;
     void* scratch_il_ = nullptr;
+    float* split_tile_logits_ = nullptr;
+    void* split_arg_scratch_ = nullptr;
+    float* split_slice_vals_ = nullptr;
+    int32_t* split_slice_ids_ = nullptr;
+    int split_tile_rows_ = 0;
     strata::kernels::BitplaneHeadHandle* bitplane_ = nullptr;
     uint64_t bytes_ = 0;
     int n_in_ = 0, n_out_ = 0;

@@ -91,6 +91,7 @@ struct alignas(64) PoolEnvCache {
     std::atomic<int> zen5_fast_pool{-1};
     std::atomic<int> zen5_phys_cap{-1};
     std::atomic<int> zen5_l2_tile_blocking{-1};
+    std::atomic<int> zen5_roofline_opt{-1};
     std::atomic<int> umwait_state_val{-1};
     std::atomic<int64_t> umwait_cycles_val{-1};
     std::atomic<int64_t> umwait_escalate_val{-1};
@@ -145,6 +146,20 @@ inline void pool_thread_yield() noexcept {
 #endif
 }
 
+// Wave 2 Lane 9: Cache-line-aligned Zen 5 adaptive short-spin -> yield -> park policy.
+// Eliminates false sharing and idle CPU spin power waste on Ryzen 7 9700X (8C/16T Linux futex).
+struct alignas(64) Zen5BackoffPolicy {
+    uint32_t hot_iters;
+    uint32_t warm_iters;
+    uint32_t cool_iters;
+    uint32_t warm_burst;
+    uint32_t cool_burst;
+    uint32_t park_burst;
+    uint32_t poll_mask_fast;
+    uint32_t poll_mask_warm;
+    bool roofline_opt;
+};
+
 inline void pool_backoff_pause(uint32_t spins, uint32_t hot_iters, uint32_t warm_iters, uint32_t warm_burst) noexcept {
     if (spins < hot_iters) {
         strata_cpu_pause();
@@ -152,6 +167,18 @@ inline void pool_backoff_pause(uint32_t spins, uint32_t hot_iters, uint32_t warm
         for (uint32_t p = 0; p < warm_burst; ++p) strata_cpu_pause();
     } else {
         for (uint32_t p = 0; p < 16u; ++p) strata_cpu_pause();
+    }
+}
+
+inline void pool_adaptive_backoff_pause(uint32_t spins, const Zen5BackoffPolicy& pol) noexcept {
+    if (spins < pol.hot_iters) {
+        strata_cpu_pause();
+    } else if (spins < pol.warm_iters) {
+        for (uint32_t p = 0; p < pol.warm_burst; ++p) strata_cpu_pause();
+    } else if (pol.roofline_opt && spins >= pol.cool_iters) {
+        for (uint32_t p = 0; p < pol.park_burst; ++p) strata_cpu_pause();
+    } else {
+        for (uint32_t p = 0; p < pol.cool_burst; ++p) strata_cpu_pause();
     }
 }
 
@@ -232,6 +259,21 @@ bool zen5_l2_tile_blocking_on() noexcept {
     g_env_cache.zen5_l2_tile_blocking.store(resolved, std::memory_order_relaxed);
     return resolved != 0;
 }
+// Wave 2 Lane 9: STRATA_ZEN5_ROOFLINE_OPT (default ON via lock-free std::atomic + std::strtol).
+// Controls adaptive short-spin->park backoff and Zen 5 L2 prefetch tuning without static constructors.
+bool zen5_roofline_opt_on() noexcept {
+    const int cached = g_env_cache.zen5_roofline_opt.load(std::memory_order_relaxed);
+    if (cached >= 0) return cached != 0;
+    const char* v = std::getenv("STRATA_ZEN5_ROOFLINE_OPT");
+    int resolved = 1;
+    if (v != nullptr && v[0] != '\0') {
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        if (end != v && *end == '\0') resolved = parsed != 0 ? 1 : 0;
+    }
+    g_env_cache.zen5_roofline_opt.store(resolved, std::memory_order_relaxed);
+    return resolved != 0;
+}
 
 }  // namespace
 
@@ -248,8 +290,13 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     layout_ = logical_cpu_layout();   // now, before anything pins the caller (Linux reads the calling thread's allowed CPUs)
 #if defined(__linux__)
     if (detail::is_zen5_single_ccd_8c16t()) {
-        // Brief adaptive spin bridges 0.30-0.76 ms expert-miss bursts without holding cores during idle gaps.
-        spin_before_sleep_ = std::chrono::microseconds(1500);
+        // Wave 2 Lane 9: adaptive short-spin->park budget bridges consecutive layer bursts (<0.4 ms)
+        // at sub-us wake latency while parking rapidly via FUTEX_WAIT_PRIVATE to eliminate idle spin waste.
+        spin_before_sleep_ = zen5_roofline_opt_on()
+                                 ? std::chrono::microseconds(400)
+                                 : std::chrono::microseconds(1500);
+    } else if (zen5_roofline_opt_on() && zen5_fast_pool_on()) {
+        spin_before_sleep_ = std::chrono::microseconds(600);
     }
 #endif
     // Resolve STRATA_CPU_POOL_SPIN_US / STRATA_POOL_SPIN_US once per pool construction so worker() never
@@ -559,13 +606,25 @@ void ExpertPool::worker(int id) {
         strata::kernels::plan_zen5_adaptive_spin(n_ + (host_works_ ? 1 : 0), kIsWin);
     const auto spin_budget = spin_before_sleep_;
     const bool park_adaptive = zen5_adaptive_spin_on();
-    const uint32_t hot_iters = park_adaptive ? (std::min)(spin_cfg.hot_spin_iters, 512u) : 256u;
-    const uint32_t warm_iters = hot_iters + 768u;
+    const bool roof_opt = zen5_roofline_opt_on();
+    const uint32_t hot_iters = roof_opt ? 128u : (park_adaptive ? (std::min)(spin_cfg.hot_spin_iters, 512u) : 256u);
+    const uint32_t warm_iters = hot_iters + (roof_opt ? 384u : 768u);
     const uint32_t warm_burst = spin_cfg.warm_pause_burst >= 2u ? spin_cfg.warm_pause_burst : 4u;
-    const uint32_t poll_mask_fast = spin_budget.count() < 500 ? 63u : 255u;
+    const uint32_t poll_mask_fast = (roof_opt || spin_budget.count() < 500) ? 63u : 255u;
+    const Zen5BackoffPolicy backoff_pol{
+        hot_iters,
+        warm_iters,
+        warm_iters + 512u,
+        warm_burst,
+        16u,
+        32u,
+        poll_mask_fast,
+        31u,
+        roof_opt,
+    };
     const auto yield_after =
         spin_budget >= std::chrono::microseconds(200)
-            ? (std::min)(std::chrono::microseconds(spin_cfg.yield_after_us), spin_budget / 2)
+            ? (std::min)(std::chrono::microseconds(roof_opt ? 150u : spin_cfg.yield_after_us), spin_budget / 2)
             : spin_budget;
 #if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)   // MSVC proper: clang-cl (the Windows HIP build) has no WAITPKG intrinsics by default
     const uint64_t um_cur = umwait_cycles();
@@ -609,10 +668,10 @@ void ExpertPool::worker(int id) {
                 } else
 #endif
                 {
-                    // Progressive 3-stage PAUSE backoff (1x -> 4x -> 16x) cuts core power and L1/L2 snoop
-                    // traffic across GPU/idle gaps while keeping <1 us wake latency for active decode bursts.
-                    pool_backoff_pause(spins, hot_iters, warm_iters, warm_burst);
-                    const uint32_t poll_mask = spins >= warm_iters ? 63u : poll_mask_fast;
+                    // Progressive 4-stage PAUSE backoff (1x -> 4x -> 16x -> 32x) -> yield -> futex park
+                    // cuts idle core power and L1/L2 snoop traffic while keeping <1 us active-burst wake latency.
+                    pool_adaptive_backoff_pause(spins, backoff_pol);
+                    const uint32_t poll_mask = spins >= backoff_pol.warm_iters ? backoff_pol.poll_mask_warm : backoff_pol.poll_mask_fast;
                     if ((++spins & poll_mask) != 0) continue;
                 }
                 const auto now_t = std::chrono::steady_clock::now();
@@ -824,7 +883,7 @@ void ExpertPool::wait_parked(const char* what) {
             strata::core::release_gpu_waits(stderr);   // #267: the GPU may be spinning on this layer's flag
             std::fflush(stderr);
             std::abort();
-        } else if (now - t0 >= std::chrono::milliseconds(2)) {
+        } else if (now - t0 >= (zen5_roofline_opt_on() ? std::chrono::microseconds(500) : std::chrono::microseconds(2000))) {
             pool_thread_yield();
         }
     }
@@ -859,7 +918,7 @@ void ExpertPool::wait_done(int n) {
             strata::core::release_gpu_waits(stderr);   // #267
             std::fflush(stderr);
             std::abort();
-        } else if (now - t0 >= std::chrono::milliseconds(2)) {
+        } else if (now - t0 >= (zen5_roofline_opt_on() ? std::chrono::microseconds(500) : std::chrono::microseconds(2000))) {
             pool_thread_yield();
         }
     }

@@ -1,5 +1,6 @@
 // Adapted from llama.cpp 3cf03257f219afbe7334045ff7c6a06ac68c627d:
 // ggml/src/ggml-cuda/{dsv4-hc.cu,scale.cu,unary.cu,unary.cuh}.
+// Wave 2 Lane 4: gfx1101 Wave32 1-read/1-write float4 postops + fused silu/pre_gated -> block_q8_1.
 //
 // MIT License
 // Copyright (c) 2023-2026 The ggml authors
@@ -24,7 +25,11 @@
 
 #include "strata/kernels/native_gr_postops.hpp"
 #include "strata/common/rdna3_wave32_primitives.hpp"
+#include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/q8_1_finite.hpp"
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -36,7 +41,23 @@
 namespace strata::kernels {
 namespace {
 constexpr int THREADS = 256;
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+constexpr unsigned long long kPostopsWarpFullMask = 0xffffffffull;
+#else
+constexpr unsigned int kPostopsWarpFullMask = 0xffffffffu;
+#endif
+
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_gr_postops RDNA3/RDNA4 path requires Wave32");
+#endif
+
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#define STRATA_GR_POSTOPS_DPP_WAVE32 1
+#else
+#define STRATA_GR_POSTOPS_DPP_WAVE32 0
+#endif
+
+#if defined(__HIP_PLATFORM_AMD__) || defined(__gfx1101__)
 #define STRATA_GR_POSTOPS_LAUNCH_BOUNDS(BS, MIN_B) __launch_bounds__((BS), (MIN_B))
 #else
 #define STRATA_GR_POSTOPS_LAUNCH_BOUNDS(BS, MIN_B) __launch_bounds__((BS))
@@ -45,9 +66,96 @@ constexpr int THREADS = 256;
 inline bool universal_fused_act_enabled() {
     return strata::common::env_flag_enabled("STRATA_UNIVERSAL_FUSED_ACT");
 }
+
+inline int postops_strtol_env(const char* name, int default_val) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return default_val;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    return (end != v) ? static_cast<int>(parsed) : default_val;
+}
+
+inline bool postops_is_gfx1101(int dev) {
+#if defined(__HIP_PLATFORM_AMD__)
+    static std::atomic<int8_t> per_dev[64]{};  // 0 unknown, 1 no, 2 yes
+    if (dev < 0 || dev >= 64) return false;
+    int8_t v = per_dev[dev].load(std::memory_order_acquire);
+    if (!v) {
+        cudaDeviceProp p{};
+        const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess;
+        if (!ok) (void) cudaGetLastError();
+        v = (ok && strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101")) ? 2 : 1;
+        per_dev[dev].store(v, std::memory_order_release);
+    }
+    return v == 2;
+#else
+    (void) dev;
+    return false;
+#endif
+}
+
+// STRATA_GFX11_ACT_SUPERFUSE: default ON on gfx1101 via lock-free std::atomic + std::strtol parser.
+inline bool postops_act_superfuse_enabled() {
+    static std::atomic<int> env_cache{-2};  // -2 uninitialized, -1 unset, 0 off, 1 on
+    int env = env_cache.load(std::memory_order_relaxed);
+    if (env == -2) {
+        const int tri = strata::common::detail::env_flag_tristate("STRATA_GFX11_ACT_SUPERFUSE");
+        if (tri >= 0) {
+            env = tri;
+        } else {
+            const char* raw = std::getenv("STRATA_GFX11_ACT_SUPERFUSE");
+            env = (raw != nullptr && raw[0] != '\0')
+                      ? (postops_strtol_env("STRATA_GFX11_ACT_SUPERFUSE", 1) != 0 ? 1 : 0)
+                      : -1;
+        }
+        env_cache.store(env, std::memory_order_relaxed);
+    }
+    if (env >= 0) return env != 0;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return postops_is_gfx1101(dev);
+}
+
 inline bool is_aligned_16_host(const void* p) {
     return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
 }
+inline bool is_aligned_4_host(const void* p) {
+    return (reinterpret_cast<std::uintptr_t>(p) & 3u) == 0u;
+}
+
+template <int O>
+__device__ __forceinline__ float postops_wave32_xor_zero(float value) {
+#if STRATA_GR_POSTOPS_DPP_WAVE32
+    static_assert(O == 1 || O == 2 || O == 4 || O == 8, "invalid DPP row_xmask");
+    return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(value), 0x160 | O, 0xF, 0xF, true));
+#else
+    return __shfl_xor_sync(kPostopsWarpFullMask, value, O, 32);
+#endif
+}
+
+__device__ __forceinline__ float postops_wave32_max_sub8(float value) {
+    value = fmaxf(value, postops_wave32_xor_zero<4>(value));
+    value = fmaxf(value, postops_wave32_xor_zero<2>(value));
+    value = fmaxf(value, postops_wave32_xor_zero<1>(value));
+    return value;
+}
+
+__device__ __forceinline__ float postops_wave32_sum_sub8(float value) {
+    value += postops_wave32_xor_zero<4>(value);
+    value += postops_wave32_xor_zero<2>(value);
+    value += postops_wave32_xor_zero<1>(value);
+    return value;
+}
+
+struct alignas(4) PostopsBlockQ81 {
+    half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(PostopsBlockQ81) == 36, "PostopsBlockQ81 must match 36-byte block_q8_1 layout");
+
 template<bool FastAct>
 __device__ __forceinline__ float sigmoid_op(float x) {
     if constexpr (FastAct) {
@@ -131,6 +239,40 @@ __global__ void STRATA_GR_POSTOPS_LAUNCH_BOUNDS(THREADS, 4) down_silu_f4(float4*
     lo[i] = v;
 }
 
+// Wave 2 Lane 4: 1-read/1-write fused down_silu -> block_q8_1 (8 lanes/block, safe Wave32 DPP).
+template<bool FastAct>
+__global__ void STRATA_GR_POSTOPS_LAUNCH_BOUNDS(THREADS, 4) down_silu_f4_q8_1_superfuse_kernel(
+    const float4* __restrict__ lo_in, float4* __restrict__ lo_out,
+    PostopsBlockQ81* __restrict__ q8_1_out, int count4, float scale) {
+    const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (((i & ~std::size_t(31)) >= std::size_t(count4))) return;  // warp-uniform exit
+    const bool active = i < std::size_t(count4);
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (active) {
+        const float4 raw = lo_in[i];
+        v = make_float4(silu_op<FastAct>(scale_zero_bias(raw.x, scale)),
+                        silu_op<FastAct>(scale_zero_bias(raw.y, scale)),
+                        silu_op<FastAct>(scale_zero_bias(raw.z, scale)),
+                        silu_op<FastAct>(scale_zero_bias(raw.w, scale)));
+        if (lo_out != nullptr) lo_out[i] = v;
+    }
+    const float lmax = fmaxf(fmaxf(0.0f, fabsf(v.x)), fmaxf(fabsf(v.y), fmaxf(fabsf(v.z), fabsf(v.w))));
+    const float lsum = (v.x + v.y) + (v.z + v.w);
+    const float amax = postops_wave32_max_sub8(lmax);
+    const float sum = postops_wave32_sum_sub8(lsum);
+    if (!active) return;
+    const int sub = int(i & 7);
+    PostopsBlockQ81* blk = q8_1_out + (i >> 3);
+    const float d = q8_1_finite(amax / 127.0f);
+    if (sub == 0) blk->ds = q8_1_ds(d, sum);
+    const uint32_t packed =
+        (uint32_t) (uint8_t) q8_1_quant(v.x, d, amax) |
+        ((uint32_t) (uint8_t) q8_1_quant(v.y, d, amax) << 8) |
+        ((uint32_t) (uint8_t) q8_1_quant(v.z, d, amax) << 16) |
+        ((uint32_t) (uint8_t) q8_1_quant(v.w, d, amax) << 24);
+    __builtin_memcpy(blk->qs + sub * 4, &packed, 4);
+}
+
 template<bool Fused, bool FastAct>
 __global__ void STRATA_GR_POSTOPS_LAUNCH_BOUNDS(THREADS, 4) pre_gated_f4(const float4* __restrict__ xn, float4* __restrict__ gate,
                              float4* __restrict__ mixed, int n_embd4, int hc, float scale) {
@@ -168,6 +310,68 @@ __global__ void STRATA_GR_POSTOPS_LAUNCH_BOUNDS(THREADS, 4) pre_gated_f4(const f
         mixed[d] = make_float4(scale_zero_bias(s0, scale), scale_zero_bias(s1, scale),
                                scale_zero_bias(s2, scale), scale_zero_bias(s3, scale));
     }
+}
+
+// Wave 2 Lane 4: 1-read/1-write fused pre_gated -> block_q8_1 (8 lanes/block, safe Wave32 DPP, optional FP32 mixed).
+template<bool Fused, bool FastAct>
+__global__ void STRATA_GR_POSTOPS_LAUNCH_BOUNDS(THREADS, 4) pre_gated_f4_q8_1_superfuse_kernel(
+    const float4* __restrict__ xn, float4* __restrict__ gate, float4* __restrict__ mixed,
+    PostopsBlockQ81* __restrict__ q8_1_out, int n_embd4, int hc, float scale) {
+    const std::size_t d = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if ((d & ~std::size_t(31)) >= std::size_t(n_embd4)) return;  // warp-uniform exit
+    const std::size_t t = blockIdx.y;
+    const bool active = d < std::size_t(n_embd4);
+    float4 mv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (active) {
+        xn += t * std::size_t(n_embd4) * hc;
+        gate += t * std::size_t(n_embd4) * hc;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        for (int c = 0; c < hc; ++c) {
+            const std::size_t i = std::size_t(c) * n_embd4 + d;
+            const float4 xv = xn[i];
+            const float4 gv = gate[i];
+            const float w0 = sigmoid_op<FastAct>(gv.x), w1 = sigmoid_op<FastAct>(gv.y);
+            const float w2 = sigmoid_op<FastAct>(gv.z), w3 = sigmoid_op<FastAct>(gv.w);
+            const float p0 = __fmul_rn(xv.x, w0), p1 = __fmul_rn(xv.y, w1);
+            const float p2 = __fmul_rn(xv.z, w2), p3 = __fmul_rn(xv.w, w3);
+            gate[i] = make_float4(p0, p1, p2, p3);
+            if constexpr (Fused) {
+                s0 = __fmaf_rn(xv.x, w0, s0);
+                s1 = __fmaf_rn(xv.y, w1, s1);
+                s2 = __fmaf_rn(xv.z, w2, s2);
+                s3 = __fmaf_rn(xv.w, w3, s3);
+            } else {
+                s0 = c == 0 ? p0 : __fadd_rn(s0, p0);
+                s1 = c == 0 ? p1 : __fadd_rn(s1, p1);
+                s2 = c == 0 ? p2 : __fadd_rn(s2, p2);
+                s3 = c == 0 ? p3 : __fadd_rn(s3, p3);
+            }
+        }
+        if constexpr (Fused) {
+            mv = make_float4(scale * s0, scale * s1, scale * s2, scale * s3);
+        } else {
+            mv = make_float4(scale_zero_bias(s0, scale), scale_zero_bias(s1, scale),
+                             scale_zero_bias(s2, scale), scale_zero_bias(s3, scale));
+        }
+        if (mixed != nullptr) {
+            mixed[t * std::size_t(n_embd4) + d] = mv;
+        }
+    }
+    const float lmax = fmaxf(fmaxf(0.0f, fabsf(mv.x)), fmaxf(fabsf(mv.y), fmaxf(fabsf(mv.z), fabsf(mv.w))));
+    const float lsum = (mv.x + mv.y) + (mv.z + mv.w);
+    const float amax = postops_wave32_max_sub8(lmax);
+    const float sum = postops_wave32_sum_sub8(lsum);
+    if (!active) return;
+    const int sub = int(d & 7);
+    PostopsBlockQ81* blk = q8_1_out + t * std::size_t(n_embd4 >> 3) + (d >> 3);
+    const float df = q8_1_finite(amax / 127.0f);
+    if (sub == 0) blk->ds = q8_1_ds(df, sum);
+    const uint32_t packed =
+        (uint32_t) (uint8_t) q8_1_quant(mv.x, df, amax) |
+        ((uint32_t) (uint8_t) q8_1_quant(mv.y, df, amax) << 8) |
+        ((uint32_t) (uint8_t) q8_1_quant(mv.z, df, amax) << 16) |
+        ((uint32_t) (uint8_t) q8_1_quant(mv.w, df, amax) << 24);
+    __builtin_memcpy(blk->qs + sub * 4, &packed, 4);
 }
 
 // Vectorized 128-bit float4 post/post_multi: loops over c in 0..hc-1 so block_out[d] is read once
@@ -276,6 +480,29 @@ void native_gr_down_silu(float* lo, int hc_lr, int hc, void* stream) {
     if (universal_fused_act_enabled()) launch_down_silu<true>(lo, hc_lr, 1.0f / float(hc), st);
     else launch_down_silu<false>(lo, hc_lr, 1.0f / float(hc), st);
 }
+
+void native_gr_down_silu_q8_1_superfuse(const float* lo_in, float* lo_out, uint8_t* q8_1_blocks,
+                                        int hc_lr, int hc, void* stream) {
+    check_shape(hc_lr, hc);
+    if ((hc_lr & 31) != 0 || !is_aligned_16_host(lo_in) ||
+        (lo_out != nullptr && !is_aligned_16_host(lo_out)) ||
+        q8_1_blocks == nullptr || !is_aligned_4_host(q8_1_blocks) || !postops_act_superfuse_enabled())
+        throw std::invalid_argument("native_gr_down_silu_q8_1_superfuse requires 16B alignment, hc_lr%32==0, and superfuse");
+    auto st = static_cast<cudaStream_t>(stream);
+    const int count4 = hc_lr >> 2;
+    const float scale = 1.0f / float(hc);
+    if (universal_fused_act_enabled()) {
+        down_silu_f4_q8_1_superfuse_kernel<true><<<blocks(count4), THREADS, 0, st>>>(
+            reinterpret_cast<const float4*>(lo_in), reinterpret_cast<float4*>(lo_out),
+            reinterpret_cast<PostopsBlockQ81*>(q8_1_blocks), count4, scale);
+    } else {
+        down_silu_f4_q8_1_superfuse_kernel<false><<<blocks(count4), THREADS, 0, st>>>(
+            reinterpret_cast<const float4*>(lo_in), reinterpret_cast<float4*>(lo_out),
+            reinterpret_cast<PostopsBlockQ81*>(q8_1_blocks), count4, scale);
+    }
+    check_launch();
+}
+
 void native_gr_pre_gated(const float* xn, float* gate, float* mixed,
                          int n_embd, int hc, bool fused_layer, void* stream) {
     native_gr_pre_gated_multi(xn, gate, mixed, n_embd, hc, 1, fused_layer, stream);
@@ -305,6 +532,48 @@ void native_gr_pre_gated_multi(const float* xn, float* gate, float* mixed,
         check_launch();
     }
 }
+
+void native_gr_pre_gated_q8_1_superfuse(const float* xn, float* gate, float* mixed, uint8_t* q8_1_blocks,
+                                        int n_embd, int hc, int n_tok, bool fused_layer, void* stream) {
+    if (n_tok <= 0 || (n_embd & 31) != 0)
+        throw std::invalid_argument("native_gr_pre_gated_q8_1_superfuse requires positive n_tok and n_embd%32==0");
+    check_shape(n_embd, hc);
+    check_pointer(xn); check_pointer(gate);
+    if (mixed != nullptr) check_pointer(mixed);
+    if (q8_1_blocks == nullptr || !is_aligned_4_host(q8_1_blocks) || !is_aligned_16_host(xn) ||
+        !is_aligned_16_host(gate) || (mixed != nullptr && !is_aligned_16_host(mixed)) ||
+        !postops_act_superfuse_enabled())
+        throw std::invalid_argument("native_gr_pre_gated_q8_1_superfuse requires 16B alignment and superfuse enabled");
+    const bool fast_act = universal_fused_act_enabled();
+    auto st = static_cast<cudaStream_t>(stream);
+    constexpr int kMaxGridY = 65535;
+    const float scale = 1.0f / float(hc);
+    const int n_embd4 = n_embd >> 2;
+    auto* q8_base = reinterpret_cast<PostopsBlockQ81*>(q8_1_blocks);
+    for (int t0 = 0; t0 < n_tok; t0 += kMaxGridY) {
+        const unsigned chunk = unsigned((n_tok - t0 < kMaxGridY) ? (n_tok - t0) : kMaxGridY);
+        const std::size_t xg_off = std::size_t(t0) * std::size_t(n_embd) * std::size_t(hc);
+        const std::size_t m_off = std::size_t(t0) * std::size_t(n_embd);
+        const std::size_t q8_off = std::size_t(t0) * std::size_t(n_embd >> 5);
+        const dim3 grid{blocks(n_embd4), chunk, 1u};
+        const auto* xn4 = reinterpret_cast<const float4*>(xn + xg_off);
+        auto* gate4 = reinterpret_cast<float4*>(gate + xg_off);
+        auto* mixed4 = (mixed != nullptr) ? reinterpret_cast<float4*>(mixed + m_off) : nullptr;
+        if (fused_layer) {
+            if (fast_act)
+                pre_gated_f4_q8_1_superfuse_kernel<true, true><<<grid, THREADS, 0, st>>>(xn4, gate4, mixed4, q8_base + q8_off, n_embd4, hc, scale);
+            else
+                pre_gated_f4_q8_1_superfuse_kernel<true, false><<<grid, THREADS, 0, st>>>(xn4, gate4, mixed4, q8_base + q8_off, n_embd4, hc, scale);
+        } else {
+            if (fast_act)
+                pre_gated_f4_q8_1_superfuse_kernel<false, true><<<grid, THREADS, 0, st>>>(xn4, gate4, mixed4, q8_base + q8_off, n_embd4, hc, scale);
+            else
+                pre_gated_f4_q8_1_superfuse_kernel<false, false><<<grid, THREADS, 0, st>>>(xn4, gate4, mixed4, q8_base + q8_off, n_embd4, hc, scale);
+        }
+        check_launch();
+    }
+}
+
 void native_gr_post(const float* residual, const float* block_out, const float* inject,
                     float* output, int n_embd, int hc, void* stream) {
     native_gr_post_multi(residual, block_out, inject, output, n_embd, hc, 1, stream);

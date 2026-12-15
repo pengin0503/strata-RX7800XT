@@ -16,7 +16,10 @@
 #include <mma.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -24,7 +27,9 @@
 #include <mutex>
 
 #include "strata/core/geometry.hpp"
+#include "strata/core/pin_budget.hpp"
 #include "strata/kernels/gdn_pairing.hpp"
+#include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/kv_mall_hint.hpp"
 
 #include "strata/core/hip_wave32_primitives.cuh"
@@ -456,7 +461,7 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
         Ug[i] = state[(size_t) r * HV * S + (size_t) hh * S + j0 + j];
         W16[i] = __float2half_rn(Ug[i]);
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> wF[2][2];
 #pragma unroll
     for (int mi = 0; mi < 2; ++mi)
@@ -487,9 +492,9 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
             for (int nj = 0; nj < 2; ++nj)
                 wmma::store_matrix_sync(Ug + (size_t) (w * 32 + 16 * mi) * NS + 16 * nj, wF[mi][nj], NS,
                                         wmma::mem_row_major);
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         for (int i = threadIdx.x; i < S * NS; i += blockDim.x) W16[i] = __float2half_rn(Ug[i]);
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> aF;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> bF;
@@ -506,7 +511,7 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
                 }
                 for (int nj = 0; nj < 4; ++nj)
                     wmma::store_matrix_sync(Ug + (size_t) (w * 16) * CH + 16 * nj, gF[nj], CH, wmma::mem_row_major);
-                __syncthreads();
+                STRATA_HIP_LDS_BARRIER();
                 for (int p = threadIdx.x; p < CH * CH; p += blockDim.x) {
                     const int t = p / CH, s = p % CH;
                     const float dec = gdn_safe_exp(gcum[(base + t) * HV + hh] - gcum[(base + s) * HV + hh]);
@@ -515,7 +520,7 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
                     else if (s < t)
                         As[t * CH + s] = __float2half_rn(Ug[t * CH + s] * dec * beta[(base + t) * HV + hh]);
                 }
-                __syncthreads();
+                STRATA_HIP_LDS_BARRIER();
             }
         }
         {
@@ -543,7 +548,7 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
                 for (int nj = 0; nj < 2; ++nj)
                     wmma::store_matrix_sync(Ug + (size_t) (w * 32 + 16 * mi) * NS + 16 * nj, uF[mi][nj], NS,
                                             wmma::mem_row_major);
-            __syncthreads();
+            STRATA_HIP_LDS_BARRIER();
         }
         for (int t = 0; t < CH; ++t) {
             if (w == 0) {
@@ -567,9 +572,9 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
                 dlt[t * NS + c] = gdn_sanitize_finite((d[0] + d[1] + d[2] + d[3]) + (d[4] + d[5] + d[6] + d[7]));
             }
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         for (int i = threadIdx.x; i < CH * NS; i += blockDim.x) dlt16[i] = __float2half_rn(dlt[i]);
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> aF;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> bF[2];
@@ -585,19 +590,19 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
                 wmma::store_matrix_sync(Ug + S * NS + (size_t) (w * 16) * NS + 16 * nj, oF[nj], NS,
                                         wmma::mem_row_major);
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         for (int i = threadIdx.x; i < CH * NS; i += blockDim.x) {
             const int t = i / NS;
             oc[((base + t) * HV + hh) * S + j0 + (i % NS)] = gdn_sanitize_finite(
                 (Ug[S * NS + i] + gdn_safe_exp(gcum[(base + t) * HV + hh]) * Ug[(64 + t) * NS + (i % NS)]) * rsqrt_S);
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         for (int i = threadIdx.x; i < CH * NS; i += blockDim.x) {
             const int s = i / NS;
             dlt16[i] = __float2half_rn(__half2float(dlt16[i]) * gdn_safe_exp(sg - gcum[(base + s) * HV + hh]));
         }
         const float sg_exp = gdn_safe_exp(sg);
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
 #pragma unroll
         for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
@@ -617,7 +622,7 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
                 }
             }
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
     }
 #pragma unroll
     for (int mi = 0; mi < 2; ++mi)
@@ -625,7 +630,7 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
         for (int nj = 0; nj < 2; ++nj)
             wmma::store_matrix_sync(Ug + (size_t) (w * 32 + 16 * mi) * NS + 16 * nj, wF[mi][nj], NS,
                                     wmma::mem_row_major);
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     for (int i = threadIdx.x; i < S * NS; i += blockDim.x) {
         const int r = i / NS, j = i % NS;
         state[(size_t) r * HV * S + (size_t) hh * S + j0 + j] = gdn_sanitize_finite(Ug[i]);
@@ -634,33 +639,146 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
 }
 #endif  // !HIPCC
 
+// Lock-free env parsers using std::atomic + std::strtol (NEVER static const std::getenv or atoi(getenv)).
+inline long gdn_parse_env_long(const char* v, long def) noexcept {
+    if (v == nullptr || v[0] == '\0') return def;
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v || errno == ERANGE) return def;
+    return parsed;
+}
+
+inline int gdn_env_int_cached(std::atomic<int>& slot, const char* name, int def) noexcept {
+    int c = slot.load(std::memory_order_relaxed);
+    if (c == INT_MIN) {
+        const char* v = std::getenv(name);
+        const long parsed = v != nullptr ? gdn_parse_env_long(v, (long) def) : (long) def;
+        c = parsed > (long) INT_MAX ? INT_MAX : (parsed < (long) (INT_MIN + 1) ? (INT_MIN + 1) : (int) parsed);
+        slot.store(c, std::memory_order_relaxed);
+    }
+    return c;
+}
+
+inline bool gdn_is_gfx1101(int dev) noexcept {
+#if defined(__HIPCC__)
+    static std::atomic<int8_t> per_dev[64]{};   // 0 unknown, 1 no, 2 yes
+    if (dev < 0 || dev >= 64) return false;
+    int8_t v = per_dev[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        hipDeviceProp_t p{};
+        const bool ok = hipGetDeviceProperties(&p, dev) == hipSuccess;
+        if (!ok) (void) hipGetLastError();
+        v = (ok && strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101")) ? 2 : 1;
+        per_dev[dev].store(v, std::memory_order_release);
+    }
+    return v == 2;
+#else
+    (void) dev;
+    return false;
+#endif
+}
+
+// STRATA_GFX11_PREFILL_ROOFLINE: default ON on gfx1101 via lock-free std::atomic + std::strtol.
+inline bool gdn_gfx11_prefill_roofline_enabled() noexcept {
+    static std::atomic<int> env_cache{-2};   // -2 uninitialized, -1 unset, 0 off, 1 on
+    int env = env_cache.load(std::memory_order_relaxed);
+    if (env == -2) {
+        const char* v = std::getenv("STRATA_GFX11_PREFILL_ROOFLINE");
+        env = (v != nullptr && v[0] != '\0') ? (gdn_parse_env_long(v, 1L) != 0L ? 1 : 0) : -1;
+        env_cache.store(env, std::memory_order_relaxed);
+    }
+    if (env >= 0) return env != 0;
+#if defined(__HIPCC__)
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) { (void) hipGetLastError(); return false; }
+    return gdn_is_gfx1101(dev);
+#else
+    return false;
+#endif
+}
+
+// Wave 1 reclaimable prefill scratch budget integration:
+// Caps GDN chunk workspace strictly within the reclaimable prefill scratch tier so 16K/32K/128K
+// prefill runs in O(1) bounded scratch segments and NEVER evicts decode-resident experts.
+constexpr uint64_t kGdnReclaimableScratchDefaultBytes = 32ULL << 20;   // 32 MiB default ceiling (< 52 MiB MALL safe cap)
+constexpr uint64_t kGdnReclaimableScratchMinBytes = 4ULL << 20;        // 4 MiB floor (>= 2 chunks)
+constexpr uint64_t kGdnReclaimableScratchMaxBytes = strata::kernels::kUniversalKvMallSafeCapBytes;  // 52 MiB hard ceiling
+constexpr int64_t kGdnLongPrefillStreamMinT = 16384;                   // 16K/32K/128K streaming threshold
+
+inline uint64_t gdn_workspace_bytes_for_chunks(size_t chunks) noexcept {
+    const uint64_t mat_bytes = 2ULL * static_cast<uint64_t>(chunks) * static_cast<uint64_t>(HV) *
+                               static_cast<uint64_t>(CH) * static_cast<uint64_t>(CH) * sizeof(float);
+    const uint64_t gcum_bytes = static_cast<uint64_t>(chunks) * static_cast<uint64_t>(CH) *
+                                static_cast<uint64_t>(HV) * sizeof(float);
+    return strata::kernels::saturating_add_u64(mat_bytes, gcum_bytes);
+}
+
+inline uint64_t gdn_reclaimable_scratch_budget_bytes() noexcept {
+    static std::atomic<int> cap_mib_cache{INT_MIN};
+    const int cap_mib = gdn_env_int_cached(cap_mib_cache, "STRATA_PREFILL_SCRATCH_CAP_MIB", 0);
+    uint64_t budget = kGdnReclaimableScratchDefaultBytes;
+    if (cap_mib > 0) {
+        const uint64_t req = static_cast<uint64_t>(cap_mib) << 20;
+        budget = std::clamp<uint64_t>(req, kGdnReclaimableScratchMinBytes, kGdnReclaimableScratchMaxBytes);
+    }
+    // Honor Wave 1 UnifiedMemoryBudget / HIP safe cap: never exceed 1/128th of the active VRAM safe cap.
+    const uint64_t vram_cap = strata::core::pin_budget_unified_plan_active()
+                                  ? strata::core::pin_budget_unified_vram_cap_bytes()
+                                  : strata::core::pin_budget_hip_safe_cap_bytes();
+    if (vram_cap > 0ull) {
+        const uint64_t vram_share = std::max<uint64_t>(kGdnReclaimableScratchMinBytes, vram_cap / 128ull);
+        budget = std::min<uint64_t>(budget, vram_share);
+    }
+    return std::clamp<uint64_t>(budget, kGdnReclaimableScratchMinBytes, kGdnReclaimableScratchMaxBytes);
+}
+
+inline size_t gdn_budget_max_chunks() noexcept {
+    const uint64_t per_chunk = gdn_workspace_bytes_for_chunks(1u);
+    if (per_chunk == 0ull) return (size_t) SEG;
+    const uint64_t budget = gdn_reclaimable_scratch_budget_bytes();
+    const size_t by_budget = static_cast<size_t>(budget / per_chunk);
+    return std::clamp<size_t>(by_budget, 1u, static_cast<size_t>(SEG));
+}
+
+inline bool gdn_scratch_reclaim_after_prefill() noexcept {
+    static std::atomic<int> reclaim_cache{INT_MIN};
+    return gdn_env_int_cached(reclaim_cache, "STRATA_GDN_SCRATCH_RECLAIM", 0) != 0;
+}
+
 struct Ws {
-    float* A = nullptr;      // [SEG][HV][CH][CH]
-    float* P = nullptr;      // [SEG][HV][CH][CH]
-    float* gcum = nullptr;   // [SEG*CH][HV]
-    size_t cap = 0;          // in chunks
-    void ensure(size_t chunks, cudaStream_t cs) {
-        if (chunks <= cap) return;
+    float* A = nullptr;      // [seg_cap][HV][CH][CH]
+    float* P = nullptr;      // [seg_cap][HV][CH][CH]
+    float* gcum = nullptr;   // [seg_cap*CH][HV]
+    size_t cap = 0;          // in chunks (strictly <= gdn_budget_max_chunks())
+    void release(cudaStream_t cs) {
         if (A || P || gcum) (void) cudaStreamSynchronize(cs);
         if (A) { cudaFree(A); A = nullptr; }
         if (P) { cudaFree(P); P = nullptr; }
         if (gcum) { cudaFree(gcum); gcum = nullptr; }
         cap = 0;
+    }
+    void ensure(size_t chunks, size_t budget_max_chunks, cudaStream_t cs) {
+        const size_t max_c = budget_max_chunks > 0u ? budget_max_chunks : 1u;
+        const size_t target = std::clamp<size_t>(chunks, 1u, max_c);
+        if (target <= cap && cap <= max_c) return;
+        release(cs);
         cudaGetLastError();
-        const size_t mat = chunks * HV * CH * CH;
+        const size_t mat = target * HV * CH * CH;
         if (cudaMalloc((void**) &A, mat * sizeof(float)) != cudaSuccess ||
             cudaMalloc((void**) &P, mat * sizeof(float)) != cudaSuccess ||
-            cudaMalloc((void**) &gcum, (size_t) chunks * CH * HV * sizeof(float)) != cudaSuccess) {
+            cudaMalloc((void**) &gcum, (size_t) target * CH * HV * sizeof(float)) != cudaSuccess) {
+            release(cs);
             int dev = 0;
             cudaGetDevice(&dev);
             size_t fb = 0, tb = 0;
             cudaMemGetInfo(&fb, &tb);
             std::fprintf(stderr, "gdn_chunk: workspace alloc failed (%zu chunks, device %d, %.1f of %.1f MiB free): %s\n",
-                         chunks, dev, (double) fb / 1048576.0, (double) tb / 1048576.0,
+                         target, dev, (double) fb / 1048576.0, (double) tb / 1048576.0,
                          cudaGetErrorString(cudaGetLastError()));
             std::exit(1);
         }
-        cap = chunks;
+        cap = target;
     }
     ~Ws() {
         if (A) cudaFree(A);
@@ -677,17 +795,19 @@ Ws& ws(int dev) {
 
 #if !defined(__HIPCC__)
 int gdn_chunk_cc_of(int dev) {
-    static int cc[64] = {};
+    static std::atomic<int> cc[64]{};
     if (dev < 0 || dev >= 64) return 0;
-    if (cc[dev] == 0) {
+    int v = cc[dev].load(std::memory_order_acquire);
+    if (v == 0) {
         cudaDeviceProp p{};
         if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
             cudaGetLastError();
             return 0;
         }
-        cc[dev] = p.major * 10 + p.minor;
+        v = p.major * 10 + p.minor;
+        cc[dev].store(v, std::memory_order_release);
     }
-    return cc[dev];
+    return v;
 }
 
 #if defined(STRATA_EXPERIMENTAL_SM60)
@@ -706,8 +826,8 @@ int gdn_chunk_cc() {
 
 bool gdn_chunk_available() {
 #if defined(__HIPCC__)
-    const char* v = std::getenv("STRATA_GDN_CHUNK");
-    const int mode = (v && *v) ? std::atoi(v) : 2;
+    static std::atomic<int> mode_cache{INT_MIN};
+    const int mode = gdn_env_int_cached(mode_cache, "STRATA_GDN_CHUNK", 2);
     return mode == 1 || mode == 2;
 #elif !defined(STRATA_EXPERIMENTAL_SM60)
     return false;
@@ -729,8 +849,8 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
     }
 #if !defined(__HIPCC__)
     const bool wmma_ok = gdn_chunk_cc_of(dev) == 70;
-    const char* forced_v = wmma_ok ? std::getenv("STRATA_GDN_CHUNK") : nullptr;
-    const int forced = forced_v && *forced_v ? std::atoi(forced_v) : -1;
+    static std::atomic<int> forced_cache{INT_MIN};
+    const int forced = wmma_ok ? gdn_env_int_cached(forced_cache, "STRATA_GDN_CHUNK", -1) : -1;
 #else
     const bool wmma_ok = false;
     const int forced = -1;
@@ -764,8 +884,11 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
                           wmma_attr[dev].load(std::memory_order_relaxed);
     Ws& w = ws(dev);
     const size_t chunks_total = (size_t) (T64 / CH);
-    w.ensure(chunks_total < SEG ? (chunks_total ? chunks_total : 1) : SEG, cs);
-    const char* prof_env = std::getenv("STRATA_GDN_CHUNK_PROF"); bool prof = prof_env != nullptr && prof_env[0] != '\0' && prof_env[0] != '0';
+    const size_t seg_cap = gdn_budget_max_chunks();
+    const size_t seg_chunks = chunks_total < seg_cap ? (chunks_total ? chunks_total : 1u) : seg_cap;
+    w.ensure(seg_chunks, seg_cap, cs);
+    static std::atomic<int> prof_cache{INT_MIN};
+    bool prof = gdn_env_int_cached(prof_cache, "STRATA_GDN_CHUNK_PROF", 0) != 0;
     cudaEvent_t pe0{}, pe1{};
     float ms[3] = {0, 0, 0};
     if (prof) {
@@ -785,8 +908,8 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
         ms[idx] += dt;
         if (restart) cudaEventRecord(pe0, cs);
     };
-    // One dynamic hint per invocation, not one getenv per 2048-token
-    // segment. A short final segment still uses its own byte threshold.
+    // One dynamic hint per invocation, not one getenv per segment.
+    // A short final segment still uses its own byte threshold.
     auto segment_bytes = [](uint64_t nch) {
         const uint64_t seg_h_bytes = nch * CH * C * sizeof(float);
         const uint64_t seg_ap_bytes = 2ULL * nch * HV * CH * CH * sizeof(float);
@@ -794,13 +917,17 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
         return strata::kernels::saturating_add_u64(
             strata::kernels::saturating_add_u64(seg_h_bytes, seg_ap_bytes), state_bytes);
     };
-    const bool stream_cold = !use_wmma && strata::kernels::kv_mall_stream_nt(
-        segment_bytes(chunks_total < SEG ? chunks_total : SEG));
-    for (int64_t t0 = 0; t0 < T64; t0 += (int64_t) SEG * CH) {
+    const bool roofline_on = gdn_gfx11_prefill_roofline_enabled();
+    const bool stream_cold = !use_wmma &&
+        (strata::kernels::kv_mall_stream_nt(segment_bytes(seg_chunks)) ||
+         (roofline_on && (T64 >= kGdnLongPrefillStreamMinT || segment_bytes(seg_chunks) > strata::kernels::kUniversalKvMallSafeCapBytes)));
+    const int64_t seg_tokens = (int64_t) seg_cap * CH;
+    for (int64_t t0 = 0; t0 < T64; t0 += seg_tokens) {
         const int64_t left = (T64 - t0) / CH;
-        const int nch = (int) (left < SEG ? left : SEG);
+        const int nch = (int) (left < (int64_t) seg_cap ? left : (int64_t) seg_cap);
         const int ntok = nch * CH;
-        const bool nt_stream = stream_cold && segment_bytes(nch) > strata::kernels::kUniversalKvMallSafeCapBytes;
+        const bool nt_stream = stream_cold &&
+            (roofline_on || segment_bytes((uint64_t) nch) > strata::kernels::kUniversalKvMallSafeCapBytes);
         if (prof) cudaEventRecord(pe0, cs);
         gdn_chunk_cumsum_kernel<<<dim3((unsigned) nch, HV), CH, 0, cs>>>(w.gcum, gate + t0 * HV, ntok);
         check("cumsum");
@@ -835,6 +962,17 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
         }
         prof_end(2, false);
     }
+    // Reclaim transient scratch when explicitly requested or when free VRAM dips below Wave 1 headroom
+    // so decode-resident experts are never evicted after 16K/32K/128K prefill.
+    bool reclaim_now = gdn_scratch_reclaim_after_prefill();
+    if (!reclaim_now && T64 >= kGdnLongPrefillStreamMinT) {
+        size_t fb = 0, tb = 0;
+        if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb < strata::core::kRx7800XtDefaultVramHeadroomBytes) {
+            reclaim_now = true;
+        }
+        (void) cudaGetLastError();
+    }
+    if (reclaim_now) w.release(cs);
     if (prof) {
         std::printf("gdn_chunk prof T=%lld: cumsum %.3fms stage2 %.3fms stage3 %.3fms\n", (long long) T, ms[0],
                     ms[1], ms[2]);

@@ -13,6 +13,7 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -50,6 +51,54 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "ple.cu gfx1101 path requires Wave3
 #endif
 
 inline bool is_aligned16(const void* p) { return ((uintptr_t) p & 15u) == 0; }
+
+// Lock-free tri-state env parser via std::strtol (never static const getenv, never atoi(getenv)).
+inline int ple_parse_env_tristate(const char* name) noexcept {
+    const char* s = std::getenv(name);
+    if (s == nullptr || s[0] == '\0') return -1;
+    auto eq_ci = [](const char* a, const char* b) noexcept {
+        for (; *a && *b; ++a, ++b) {
+            const char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a - 'A' + 'a') : *a;
+            if (ca != *b) return false;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    if (eq_ci(s, "true") || eq_ci(s, "yes") || eq_ci(s, "on")) return 1;
+    if (eq_ci(s, "false") || eq_ci(s, "no") || eq_ci(s, "off")) return 0;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (end != s && *end == '\0') return (v != 0) ? 1 : 0;
+    return -1;
+}
+
+inline int ple_cached_env_tristate(std::atomic<int>& slot, const char* name) noexcept {
+    int v = slot.load(std::memory_order_relaxed);
+    if (v == -2) {
+        v = ple_parse_env_tristate(name);
+        slot.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+
+// Default ON on gfx1101 / HIP; override with STRATA_GFX11_SAMPLER_PLE_ROOFLINE=0|1.
+inline bool ple_roofline_enabled() noexcept {
+    static std::atomic<int> cache{-2};
+    const int st = ple_cached_env_tristate(cache, "STRATA_GFX11_SAMPLER_PLE_ROOFLINE");
+    if (st >= 0) return st == 1;
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(STRATA_USE_HIP)
+    return true;
+#else
+    return false;
+#endif
+}
+
+__device__ __forceinline__ float ple_bcast_lane0_f32(float v) {
+#if STRATA_PLE_DPP_W32
+    return __int_as_float(__builtin_amdgcn_readfirstlane(__float_as_int(v)));
+#else
+    return __shfl_sync(kPleWarpFullMask, v, 0);
+#endif
+}
 
 template <int O>
 __device__ __forceinline__ int ple_shfl_xor_i32(int v) {
@@ -284,7 +333,95 @@ __global__ void to_bf16_vec4_kernel(const float4* __restrict__ x4, uint2* __rest
                        (uint32_t) bf16_from_f32(v.z) | ((uint32_t) bf16_from_f32(v.w) << 16));
 }
 
+// Direct Wave32 BF16 GEMV consuming FP32 `x` without redundant global `to_bf16` cast/round-trip.
+// 1 Wave32 per output row (8 rows per 256-thread block), coalesced 128-bit float4/uint4 loads.
+STRATA_PLE_LAUNCH_BOUNDS(THREADS, 4)
+__global__ void bf16_gemv_f32_direct_wave32_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
+                                                   float* __restrict__ y, int n_in, int n_out) {
+    const int warp = (int) (threadIdx.x >> 5);
+    const int lane = (int) (threadIdx.x & 31);
+    const int o = (int) blockIdx.x * (THREADS >> 5) + warp;
+    if (o >= n_out) return;
+    const uint16_t* row = w + (size_t) o * n_in;
+    double acc = 0.0;
+    if (((n_in & 7) == 0) && ((((uintptr_t) x | (uintptr_t) row) & 15u) == 0)) {
+        const int n8 = n_in >> 3;
+        const float4* __restrict__ x4 = reinterpret_cast<const float4*>(x);
+        const uint4* __restrict__ r4 = reinterpret_cast<const uint4*>(row);
+        for (int i = lane; i < n8; i += 32) {
+            const float4 xa = __ldg(x4 + 2 * i);
+            const float4 xb = __ldg(x4 + 2 * i + 1);
+            const uint4 rv = __ldg(r4 + i);
+            const uint32_t x0 = (uint32_t) bf16_from_f32(xa.x) | ((uint32_t) bf16_from_f32(xa.y) << 16);
+            const uint32_t x1 = (uint32_t) bf16_from_f32(xa.z) | ((uint32_t) bf16_from_f32(xa.w) << 16);
+            const uint32_t x2 = (uint32_t) bf16_from_f32(xb.x) | ((uint32_t) bf16_from_f32(xb.y) << 16);
+            const uint32_t x3 = (uint32_t) bf16_from_f32(xb.z) | ((uint32_t) bf16_from_f32(xb.w) << 16);
+            acc += bf16_pair_dot(x0, rv.x) + bf16_pair_dot(x1, rv.y) +
+                   bf16_pair_dot(x2, rv.z) + bf16_pair_dot(x3, rv.w);
+        }
+    } else {
+        for (int i = lane; i < n_in; i += 32) {
+            acc += (double) f32_from_bf16(bf16_from_f32(__ldg(x + i))) * (double) f32_from_bf16(__ldg(row + i));
+        }
+    }
+    acc = ple_warp_sum_f64(acc);
+    if (lane == 0) y[o] = (float) acc;
+}
+
+// Unique packed Q8_0 PLE row gather/dequant directly to FP32 (zero redundant BF16 cast).
+// Each Wave32 processes one 32-element Q8_0 block (34 bytes: 2B fp16 scale + 32 int8 quants).
+STRATA_PLE_LAUNCH_BOUNDS(THREADS, 4)
+__global__ void ple_q8_0_unique_row_gather_wave32_kernel(const uint8_t* __restrict__ table_q8_0,
+                                                         const int32_t* __restrict__ unique_row_ids,
+                                                         int64_t n_unique_rows, int row_elems,
+                                                         float* __restrict__ out) {
+    const int blks_per_row = row_elems >> 5;
+    const int64_t total_blks = n_unique_rows * (int64_t) blks_per_row;
+    const int64_t g_warp = (int64_t) blockIdx.x * (THREADS >> 5) + (int64_t) (threadIdx.x >> 5);
+    if (g_warp >= total_blks) return;
+    const int lane = (int) (threadIdx.x & 31);
+    const int64_t u_idx = g_warp / blks_per_row;
+    const int b = (int) (g_warp - u_idx * blks_per_row);
+    const int32_t src_row = __ldg(unique_row_ids + u_idx);
+    if (src_row < 0) {
+        out[u_idx * (int64_t) row_elems + (int64_t) (b << 5) + lane] = 0.0f;
+        return;
+    }
+    const size_t row_bytes = (size_t) blks_per_row * 34u;
+    const uint8_t* blk = table_q8_0 + (size_t) src_row * row_bytes + (size_t) b * 34u;
+    float d = 0.0f;
+    if (lane == 0) {
+        const uint16_t d_bits = (uint16_t) __ldg(blk) | ((uint16_t) __ldg(blk + 1) << 8);
+        d = __half2float(__ushort_as_half(d_bits));
+    }
+    d = ple_bcast_lane0_f32(d);
+    const int8_t q = reinterpret_cast<const int8_t*>(blk + 2)[lane];
+    out[u_idx * (int64_t) row_elems + (int64_t) (b << 5) + lane] = d * (float) q;
+}
+
 __constant__ int8_t kPleIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+STRATA_PLE_LAUNCH_BOUNDS(256, 4)
+__global__ void ple_iq4nl_dequant_wave32_kernel(const uint8_t* __restrict__ raw, int64_t rows, float* __restrict__ out) {
+    __shared__ __align__(16) int8_t s_iq4nl[16];
+    if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kPleIq4Nl[threadIdx.x];
+    STRATA_HIP_LDS_BARRIER();
+    constexpr int kBlksPerRow = PLE_HEAD_DIM >> 5;
+    const int64_t total_blks = rows * (int64_t) kBlksPerRow;
+    const int64_t g_warp = (int64_t) blockIdx.x * (blockDim.x >> 5) + (int64_t) (threadIdx.x >> 5);
+    if (g_warp >= total_blks) return;
+    const int lane = (int) (threadIdx.x & 31);
+    const int64_t r = g_warp / kBlksPerRow;
+    const int b = (int) (g_warp - r * kBlksPerRow);
+    const uint8_t* blk = raw + r * PLE_ROW_BYTES + b * 18;
+    float d = 0.0f;
+    if (lane == 0) {
+        d = __half2float(__ushort_as_half((unsigned short) (__ldg(blk) | (__ldg(blk + 1) << 8))));
+    }
+    d = ple_bcast_lane0_f32(d);
+    const uint8_t q = __ldg(blk + 2 + (lane & 15));
+    out[r * PLE_HEAD_DIM + (b << 5) + lane] = d * (float) s_iq4nl[lane < 16 ? (q & 15) : (q >> 4)];
+}
+
 STRATA_PLE_LAUNCH_BOUNDS(256, 4)
 __global__ void ple_iq4nl_dequant_kernel(const uint8_t* __restrict__ raw, int64_t n, float* __restrict__ out) {
     __shared__ __align__(16) int8_t s_iq4nl[16];
@@ -417,6 +554,10 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
         cudaMemcpyAsync(d_value, w.pre_value, (size_t) n_embd * sizeof(float), cudaMemcpyDeviceToDevice, st);
     } else if (native_bf16) {
         bf16_gemv_fp32_mmvf(emb, w.value_bf16, d_value, n_embd, n_embd, stream);
+    } else if (ple_roofline_enabled()) {
+        constexpr int kWarpsPerBlock = THREADS >> 5;
+        bf16_gemv_f32_direct_wave32_kernel<<<(n_embd + kWarpsPerBlock - 1) / kWarpsPerBlock, THREADS, 0, st>>>(
+            emb, w.value_bf16, d_value, n_embd, n_embd);
     } else {
         if ((n_embd & 3) == 0 && is_aligned16(emb) && (((uintptr_t) d_emb16 & 7u) == 0)) {
             const int n4 = n_embd >> 2;
@@ -484,7 +625,13 @@ void ple_block_projected(const float* projected_key, const float* projected_valu
 void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream) {
     const int64_t n = rows * PLE_HEAD_DIM;
     if (n <= 0) return;
-    ple_iq4nl_dequant_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(raw, n, out);
+    if (ple_roofline_enabled() && ((PLE_HEAD_DIM & 31) == 0)) {
+        const int64_t total_blks = rows * (int64_t) (PLE_HEAD_DIM >> 5);
+        const unsigned grid = (unsigned) ((total_blks + 7) / 8);
+        ple_iq4nl_dequant_wave32_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(raw, rows, out);
+    } else {
+        ple_iq4nl_dequant_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(raw, n, out);
+    }
 }
 
 }  // namespace strata::kernels

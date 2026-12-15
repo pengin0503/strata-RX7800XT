@@ -163,10 +163,152 @@ inline bool cached_fetch_pvm_enabled() noexcept {
     return val != 0;
 }
 
+// Wave 2 Lane 7: lock-free std::atomic + std::strtol parser for STRATA_GFX11_ASYNC_DMA_OVERLAP.
+// Default ON on gfx1101 (RX 7800 XT); never caches std::getenv in a static const and never uses legacy atoi.
+inline int parse_env_tristate_strtol(const char* name, int default_val) noexcept {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0' || v[0] == ' ' || v[0] == '\t') return default_val;
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (errno != 0 || end == v || *end != '\0') return default_val;
+    return parsed != 0L ? 1 : 0;
+}
+
+inline bool is_gfx1101_runtime_device() noexcept {
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    static std::atomic<int8_t> s_arch_cache[64]{};   // 0 = unknown, 1 = other, 2 = gfx1101
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (dev < 64) {
+        const int8_t c = s_arch_cache[dev].load(std::memory_order_acquire);
+        if (c != 0) return c == 2;
+    }
+    cudaDeviceProp props{};
+    if (cudaGetDeviceProperties(&props, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const bool match = std::strstr(props.gcnArchName, "gfx1101") != nullptr;
+    if (dev < 64) {
+        s_arch_cache[dev].store(match ? int8_t(2) : int8_t(1), std::memory_order_release);
+    }
+    return match;
+#else
+    return false;
+#endif
+}
+
+inline std::atomic<int>& gfx11_async_dma_overlap_override_slot() noexcept {
+    static std::atomic<int> ov{-1};   // -1 = env/auto, 0 = force off, 1 = force on
+    return ov;
+}
+
+inline std::atomic<int>& gfx11_async_dma_overlap_last_slot() noexcept {
+    static std::atomic<int> last{-1};
+    return last;
+}
+
+inline void set_gfx11_async_dma_overlap_override(int mode) noexcept {
+    const int clamped = (mode < 0) ? -1 : (mode != 0 ? 1 : 0);
+    gfx11_async_dma_overlap_override_slot().store(clamped, std::memory_order_release);
+}
+
+inline bool gfx11_async_dma_overlap_enabled() noexcept {
+    const int ov = gfx11_async_dma_overlap_override_slot().load(std::memory_order_acquire);
+    if (ov >= 0) {
+        gfx11_async_dma_overlap_last_slot().store(ov, std::memory_order_relaxed);
+        return ov != 0;
+    }
+    const int default_on = is_gfx1101_runtime_device() ? 1 : 0;
+    const int resolved = parse_env_tristate_strtol("STRATA_GFX11_ASYNC_DMA_OVERLAP", default_on);
+    gfx11_async_dma_overlap_last_slot().store(resolved, std::memory_order_relaxed);
+    return resolved != 0;
+}
+
+// Batched async PCIe/DMA overlap tracker for layer L+1 non-resident pinned experts.
+// Overlaps layer L+1 host/PCIe prefetching with layer L GPU compute while enforcing 0-SSD unintended spill.
+class AsyncExpertDmaBatcher {
+public:
+    static constexpr size_t kMaxBatch = 16u;
+    static constexpr size_t kCacheLineAlign = 64u;
+
+    struct Stats {
+        uint64_t batches_submitted = 0ull;
+        uint64_t experts_batched = 0ull;
+        uint64_t bytes_batched = 0ull;
+        uint64_t skipped_unpinned = 0ull;
+    };
+
+    size_t prefetch_next_layer_pinned(const FileExpertSource* src, int64_t next_layer,
+                                      const int64_t* experts, int64_t n) noexcept {
+        if (!gfx11_async_dma_overlap_enabled() || src == nullptr || experts == nullptr || n <= 0 || next_layer < 0) {
+            return 0u;
+        }
+        const uint64_t bbytes = src->blob_bytes(next_layer);
+        if (bbytes == 0ull) return 0u;
+        size_t queued = 0u;
+        size_t skipped = 0u;
+        const size_t limit = std::min<size_t>(static_cast<size_t>(n), kMaxBatch);
+        for (size_t i = 0u; i < limit; ++i) {
+            const int64_t e = experts[i];
+            if (e < 0) continue;
+            // 0-SSD unintended spill guard: async DMA overlap only touches experts already pinned in DDR5 RAM.
+            if (!src->pinned(next_layer, e)) {
+                ++skipped;
+                continue;
+            }
+            const uint8_t* ptr = src->resident_blob(next_layer, e);
+            if (ptr == nullptr) continue;
+#if defined(__GNUC__) || defined(__clang__)
+            __builtin_prefetch(ptr, 0, 3);
+            if (bbytes >= kCacheLineAlign) {
+                __builtin_prefetch(ptr + kCacheLineAlign, 0, 2);
+            }
+#endif
+            ++queued;
+        }
+        if (skipped > 0u) skipped_unpinned_.fetch_add(skipped, std::memory_order_relaxed);
+        if (queued > 0u) {
+            batches_submitted_.fetch_add(1ull, std::memory_order_relaxed);
+            experts_batched_.fetch_add(queued, std::memory_order_relaxed);
+            bytes_batched_.fetch_add(static_cast<uint64_t>(queued) * bbytes, std::memory_order_relaxed);
+        }
+        return queued;
+    }
+
+    Stats stats() const noexcept {
+        Stats s{};
+        s.batches_submitted = batches_submitted_.load(std::memory_order_relaxed);
+        s.experts_batched = experts_batched_.load(std::memory_order_relaxed);
+        s.bytes_batched = bytes_batched_.load(std::memory_order_relaxed);
+        s.skipped_unpinned = skipped_unpinned_.load(std::memory_order_relaxed);
+        return s;
+    }
+
+private:
+    alignas(64) std::atomic<uint64_t> batches_submitted_{0ull};
+    alignas(64) std::atomic<uint64_t> experts_batched_{0ull};
+    alignas(64) std::atomic<uint64_t> bytes_batched_{0ull};
+    alignas(64) std::atomic<uint64_t> skipped_unpinned_{0ull};
+};
+
+inline AsyncExpertDmaBatcher& async_expert_dma_batcher() noexcept {
+    static AsyncExpertDmaBatcher batcher;
+    return batcher;
+}
+
 }  // namespace
 
 void FileExpertSource::prefetch(int64_t layer, const int64_t* experts, int64_t n) {
-    if (!staged() || n <= 0 || layer < 0 || layer >= n_layers_) return;
+    if (n <= 0 || layer < 0 || layer >= n_layers_) return;
+    if (gfx11_async_dma_overlap_enabled() && complement_ready_ && layer + 1 < n_layers_) {
+        (void) async_expert_dma_batcher().prefetch_next_layer_pinned(this, layer + 1, experts, n);
+    }
+    if (!staged()) return;
     if (io_fill_ && io_pf_ && direct_.empty()) {   // hand the layer's uncached blobs to the workers and go on: the kernels
         for (int64_t i = 0; i < n; ++i) {          // that reach one before it lands wait on its pages, the rest compute
             const int64_t e = experts[i];
@@ -284,7 +426,11 @@ int64_t FileExpertSource::prefetch_begin(int64_t layer, const int64_t* experts, 
     const int mode_env = cached_cold_overlap_env();
     const int mode = mode_env >= 0 ? mode_env : (linux_file_defaults() ? 4 : 0);
     claim_todo(layer, experts, n, async_todo_, pending, mode >= 3);
-    if (mode == 4) {   // zero-copy only: the blobs that must be read are read here, as `prefetch` reads them
+    const bool async_dma_overlap = gfx11_async_dma_overlap_enabled();
+    if (async_dma_overlap && complement_ready_ && layer + 1 < n_layers_) {
+        (void) async_expert_dma_batcher().prefetch_next_layer_pinned(this, layer + 1, experts, n);
+    }
+    if (mode == 4 && !(async_dma_overlap && pending != nullptr && !async_todo_.empty())) {   // zero-copy only: the blobs that must be read are read here, as `prefetch` reads them
         if (!async_todo_.empty()) {
             const auto t0 = io_pf_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             fill_many(async_todo_);

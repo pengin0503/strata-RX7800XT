@@ -24,6 +24,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "strata/kernels/native_router.hpp"
+#include "strata/kernels/bf16_bits.hpp"
+#include "strata/kernels/bf16_gemv.hpp"
 #include <cuda_runtime.h>
 #if defined(STRATA_USE_HIP)
 #include "strata/core/swift_resident.hpp"
@@ -48,7 +50,7 @@ constexpr unsigned int kWarpFullMask = 0xffffffffu;
 #endif
 
 constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
-static_assert(0u <= kGfx1101MaxLdsBytes, "native_router LDS exceeds gfx1101 64 KB/CU");
+static_assert(512u * sizeof(float) <= kGfx1101MaxLdsBytes, "native_router LDS exceeds gfx1101 64 KB/CU");
 
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_router RDNA3/RDNA4 path requires Wave32");
@@ -66,13 +68,38 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_router RDNA3/RDNA4 path req
 
 constexpr float kNormMinSum = 6.103515625e-5f; // 2^-14
 
+inline int parse_env_int_strtol(const char* name, int default_val) noexcept {
+    const char* raw = std::getenv(name);
+    if (raw == nullptr || raw[0] == '\0') return default_val;
+    char* end = nullptr;
+    const long parsed = std::strtol(raw, &end, 10);
+    if (end == raw) return default_val;
+    return static_cast<int>(parsed);
+}
+
+__device__ __forceinline__ bool nr_is_aligned_16(const void* p) {
+    return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
+}
+
+__device__ __forceinline__ float dot_f32_bf16_u4(float4 x_lo, float4 x_hi, uint4 wv, float acc) {
+    acc += x_lo.x * __uint_as_float(wv.x << 16);
+    acc += x_lo.y * __uint_as_float(wv.x & 0xFFFF0000u);
+    acc += x_lo.z * __uint_as_float(wv.y << 16);
+    acc += x_lo.w * __uint_as_float(wv.y & 0xFFFF0000u);
+    acc += x_hi.x * __uint_as_float(wv.z << 16);
+    acc += x_hi.y * __uint_as_float(wv.z & 0xFFFF0000u);
+    acc += x_hi.z * __uint_as_float(wv.w << 16);
+    acc += x_hi.w * __uint_as_float(wv.w & 0xFFFF0000u);
+    return acc;
+}
+
 template <int O>
 __device__ __forceinline__ int nr_shfl_xor_i32(int v) {
 #if STRATA_NATIVE_ROUTER_DPP_W32
     if constexpr (O == 16) {
         return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
     } else {
-        return __builtin_amdgcn_update_dpp(v, v, 0x160 | O, 0xf, 0xf, false);
+        return __builtin_amdgcn_update_dpp(0, v, 0x160 | O, 0xf, 0xf, true);
     }
 #else
     return __shfl_xor_sync(kWarpFullMask, v, O, 32);
@@ -209,6 +236,84 @@ __device__ __forceinline__ void route_warp_impl(const float* __restrict__ logits
     }
 }
 
+// Fused gfx1101 Wave32 FP32-activation x BF16-weight dwordx4 (8xBF16) multi-row GEMV + direct
+// router softmax/Top-K. Uses 8 Wave32s per token CTA (32x8 layout so threadIdx.x == lane for
+// route_warp_impl) and keeps logits in 16B-aligned LDS to eliminate global write/read traffic.
+template <int NE, int K, bool Decoupled>
+STRATA_ROUTER_LAUNCH_BOUNDS(256, 2)
+__global__ void bf16_gemv_fp32_router_topk_fused_k(const float* __restrict__ x, long long ldx,
+                                                   const uint16_t* __restrict__ w_router,
+                                                   int32_t* __restrict__ ids, float* __restrict__ weights,
+                                                   long long n_in, int n_tok, int k1, int k2,
+                                                   float* __restrict__ optional_logits) {
+    static_assert(NE % 32 == 0 && K <= 32, "experts in whole warps, at most 32 picks");
+    __shared__ __align__(16) float smem_logits[NE];
+
+    const int tok = int(blockIdx.x);
+    if (tok >= n_tok) return;
+    const int lane = int(threadIdx.x);
+    const int wid = int(threadIdx.y);
+    constexpr int kWarps = 8;
+    constexpr int kRowsPerPass = 4;
+
+    const float* xt = x + (long long) tok * ldx;
+    const bool can_u4 = ((n_in & 7) == 0) && nr_is_aligned_16(xt) && nr_is_aligned_16(w_router);
+
+    for (int base = wid * kRowsPerPass; base < NE; base += kWarps * kRowsPerPass) {
+        const uint16_t* r0 = w_router + (long long) (base + 0) * n_in;
+        const uint16_t* r1 = w_router + (long long) (base + 1) * n_in;
+        const uint16_t* r2 = w_router + (long long) (base + 2) * n_in;
+        const uint16_t* r3 = w_router + (long long) (base + 3) * n_in;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        if (can_u4) {
+            const long long n8 = n_in >> 3;
+            const float4* x4 = reinterpret_cast<const float4*>(xt);
+            const uint4* w0 = reinterpret_cast<const uint4*>(r0);
+            const uint4* w1 = reinterpret_cast<const uint4*>(r1);
+            const uint4* w2 = reinterpret_cast<const uint4*>(r2);
+            const uint4* w3 = reinterpret_cast<const uint4*>(r3);
+            for (long long i = lane; i < n8; i += 32) {
+                const float4 x_lo = x4[i * 2 + 0];
+                const float4 x_hi = x4[i * 2 + 1];
+                a0 = dot_f32_bf16_u4(x_lo, x_hi, w0[i], a0);
+                a1 = dot_f32_bf16_u4(x_lo, x_hi, w1[i], a1);
+                a2 = dot_f32_bf16_u4(x_lo, x_hi, w2[i], a2);
+                a3 = dot_f32_bf16_u4(x_lo, x_hi, w3[i], a3);
+            }
+        } else {
+            for (long long i = lane; i < n_in; i += 32) {
+                const float xv = xt[i];
+                a0 += xv * f32_from_bf16(r0[i]);
+                a1 += xv * f32_from_bf16(r1[i]);
+                a2 += xv * f32_from_bf16(r2[i]);
+                a3 += xv * f32_from_bf16(r3[i]);
+            }
+        }
+        a0 = warp_sum(a0);
+        a1 = warp_sum(a1);
+        a2 = warp_sum(a2);
+        a3 = warp_sum(a3);
+        if (lane == 0) {
+            smem_logits[base + 0] = a0;
+            smem_logits[base + 1] = a1;
+            smem_logits[base + 2] = a2;
+            smem_logits[base + 3] = a3;
+        }
+    }
+
+    __syncthreads();
+
+    if (optional_logits != nullptr) {
+        const int tid = wid * 32 + lane;
+        float* dst_l = optional_logits + std::size_t(tok) * std::size_t(NE);
+        for (int e = tid; e < NE; e += 256) dst_l[e] = smem_logits[e];
+    }
+
+    if (wid != 0) return;
+    route_warp_impl<NE, K, Decoupled>(smem_logits, ids + std::size_t(tok) * K,
+                                      weights + std::size_t(tok) * K, k1, k2);
+}
+
 STRATA_ROUTER_LAUNCH_BOUNDS(256, 2)
 __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ ids,
                       float* __restrict__ weights) {
@@ -239,10 +344,8 @@ __global__ void route_decode_k(const float* __restrict__ logits, int32_t* __rest
 }
 
 inline void decoupled_env_params(int n_expert, int k, bool& active, int& k1, int& k2) {
-    const char* v1 = std::getenv("STRATA_MOE_DECOUPLED_K1");
-    const char* v2 = std::getenv("STRATA_MOE_DECOUPLED_K2");
-    const int env_k1 = v1 ? std::atoi(v1) : 0;
-    const int env_k2 = v2 ? std::atoi(v2) : 0;
+    const int env_k1 = parse_env_int_strtol("STRATA_MOE_DECOUPLED_K1", 0);
+    const int env_k2 = parse_env_int_strtol("STRATA_MOE_DECOUPLED_K2", 0);
     active = (env_k1 > 0 || env_k2 > 0);
     if (!active) return;
     k1 = (env_k1 > 0 && env_k1 <= k) ? env_k1 : k;
@@ -389,6 +492,48 @@ __global__ void route_resident_k(const float* __restrict__ logits, int32_t* __re
 
 void native_router_set_enabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
 bool native_router_enabled() { return enabled.load(std::memory_order_relaxed); }
+
+bool bf16_gemv_fp32_router_topk_fused(const float* x, int64_t ldx, const uint16_t* w_router,
+                                      int32_t* ids, float* weights, int64_t n_in, int n_expert, int k,
+                                      int n_tok, void* stream, float* optional_logits) {
+    const auto plan = plan_gfx11_fused_router_gemv(n_in, n_expert, k, n_tok);
+    if (!plan.enabled || !stream || ldx < n_in ||
+        !valid(x, std::size_t(n_tok) * std::size_t(ldx) * sizeof(float)) ||
+        !valid(w_router, std::size_t(n_expert) * std::size_t(n_in) * sizeof(uint16_t)) ||
+        !valid(ids, std::size_t(n_tok) * std::size_t(k) * sizeof(int32_t)) ||
+        !valid(weights, std::size_t(n_tok) * std::size_t(k) * sizeof(float)) ||
+        overlap(ids, std::size_t(n_tok) * std::size_t(k) * sizeof(int32_t),
+                weights, std::size_t(n_tok) * std::size_t(k) * sizeof(float))) {
+        return false;
+    }
+    if (optional_logits != nullptr &&
+        !valid(optional_logits, std::size_t(n_tok) * std::size_t(n_expert) * sizeof(float))) {
+        return false;
+    }
+    bool dec_active = false;
+    int k1 = k, k2 = k;
+    decoupled_env_params(n_expert, k, dec_active, k1, k2);
+    const auto st = static_cast<cudaStream_t>(stream);
+    if (n_expert == 256 && k == 8) {
+        if (dec_active)
+            bf16_gemv_fp32_router_topk_fused_k<256, 8, true><<<unsigned(n_tok), dim3(32, 8), 0, st>>>(
+                x, ldx, w_router, ids, weights, n_in, n_tok, k1, k2, optional_logits);
+        else
+            bf16_gemv_fp32_router_topk_fused_k<256, 8, false><<<unsigned(n_tok), dim3(32, 8), 0, st>>>(
+                x, ldx, w_router, ids, weights, n_in, n_tok, 8, 8, optional_logits);
+    } else if (n_expert == 512 && k == 10) {
+        if (dec_active)
+            bf16_gemv_fp32_router_topk_fused_k<512, 10, true><<<unsigned(n_tok), dim3(32, 8), 0, st>>>(
+                x, ldx, w_router, ids, weights, n_in, n_tok, k1, k2, optional_logits);
+        else
+            bf16_gemv_fp32_router_topk_fused_k<512, 10, false><<<unsigned(n_tok), dim3(32, 8), 0, st>>>(
+                x, ldx, w_router, ids, weights, n_in, n_tok, 10, 10, optional_logits);
+    } else {
+        return false;
+    }
+    check_cuda_launch();
+    return true;
+}
 
 void native_router_top10(const float* logits, int32_t* ids, float* weights, void* stream) {
     if (!stream || !valid(logits, 512 * 4) || !valid(ids, 10 * 4) || !valid(weights, 10 * 4)

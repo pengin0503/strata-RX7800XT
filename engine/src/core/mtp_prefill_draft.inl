@@ -180,6 +180,7 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
 }
 
 void MtpDrafter::kv_restore(int64_t upto) {
+    reset_accepted_reuse();
     const OnDevice on_device(device_);
     (void) mtp_tail_wait(this, nullptr);
     if (st_.kv_mode != 2 || upto <= 0) return;
@@ -201,11 +202,10 @@ bool MtpDrafter::prepare_prefill(std::string& err) {
 
 // STRATA_MTP_PREFILL_SYNC: the prompt pass's per-group loop (see MtpDrafter::prefill); HIP default is 1, CUDA default is 0 (E-4).
 static bool prefill_per_group_sync() {
-    if (const char* e = std::getenv("STRATA_MTP_PREFILL_SYNC")) return std::atoi(e) != 0;
 #if defined(STRATA_USE_HIP)
-    return true;
+    return env_flag_strtol("STRATA_MTP_PREFILL_SYNC", true);
 #else
-    return false;
+    return env_flag_strtol("STRATA_MTP_PREFILL_SYNC", false);
 #endif
 }
 
@@ -229,6 +229,7 @@ bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
 
 bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err,
                          bool sync) {
+    reset_accepted_reuse();
     if (n <= 0) return true;
     if (g_ == nullptr || R_rows == nullptr || next_tokens == nullptr || max_t_ < 1) {
         err = "mtp prefill: invalid arguments";
@@ -435,6 +436,20 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     const bool zero_sync = strata::core::zero_sync_decode_enabled();
     const bool eager_mode = mtp_hip_graph_disabled();
     const uint32_t poll_mask = zero_sync ? 4095u : 1023u;
+    const bool reuse_hit = mtp_accepted_reuse_enabled() && !distill_cap &&
+                           reuse_state_.evaluate_round(p, a, tokens, T, cp);
+    struct ScopedReuseFront {
+        bool& flag;
+        MtpAcceptedReuseState& st;
+        bool committed = false;
+        ScopedReuseFront(bool& f, MtpAcceptedReuseState& s, bool enable) noexcept : flag(f), st(s) {
+            flag = enable;
+        }
+        ~ScopedReuseFront() noexcept {
+            flag = false;
+            if (!committed) st.reset();
+        }
+    } reuse_guard{reuse_front_row0_, reuse_state_, reuse_hit && eager_mode && T == 1};
     int n = 0;
     auto launch_round = [&]() -> bool {
         if (eager_mode) {
@@ -576,11 +591,19 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         c.position = p + a + 1;
         c.anchor = tokens[a];
     }
-    if (!distill_cap) mtp_adaptive_spec_record(this, p, n);
+    const double round_ms = ms_since(t0);
+    const float top1_conf = (n > 0) ? (probs != nullptr ? probs[0] : ((volatile float*) h_prob_)[0]) : -1.0f;
+    if (!distill_cap) mtp_adaptive_spec_record(this, p, n, round_ms, top1_conf);
+    if (n > 0 && !distill_cap && !cp) {
+        reuse_state_.record_round(p, a, tokens[a], n, drafts[0]);
+        reuse_guard.committed = true;
+    } else {
+        reuse_state_.reset();
+    }
     for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
     if (n_drafts) *n_drafts = n;
     if (result) *result = {n, max_steps};
-    ms_draft += ms_since(t0);
+    ms_draft += round_ms;
     ++rounds;
     return true;
 }
@@ -643,6 +666,7 @@ bool MtpDrafter::prepare_chain(std::string& err) {
 
 bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, const int32_t* force, int n_force,
                               int n_out, int n_early, std::string& err) {
+    reset_accepted_reuse();
     const OnDevice on_device(device_);
     if (!decode_ready(err)) return false;   // the chain's step graphs read the 512 experts
     if (chain_live_) { err = "mtp: a chain is already in flight"; return false; }
@@ -793,6 +817,7 @@ bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t c
         heap_toks.assign((size_t) T, token);
         tok_ptr = heap_toks.data();
     }
+    reset_accepted_reuse();
     mtp_adaptive_spec_reset(this);
     return draft(T, tok_ptr, cell, 0, drafts, err, probs, min_p, n_drafts, result);
 }

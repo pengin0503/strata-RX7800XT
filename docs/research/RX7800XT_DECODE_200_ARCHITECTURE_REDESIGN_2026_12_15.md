@@ -83,3 +83,52 @@ API/tokenizer/startup/prefill の改善には独立した価値があるが、�
 関連: [次期ロードマップ](SWIFT_NEXT_OPTIMIZATION_ROADMAP_2026_12_13.md)、[Astra 137案レビュー](SWIFT_ASTRA_137_CANDIDATE_REVIEW_2026_12_14.md)。本資料はこれらの追加候補集ではなく、局所最適化から構造改革へ移行するための優先順位と判定原則を定める。
 
 今回の保存作業は文書のみ。新規 GPU 測定、コード実装、性能向上の実証は行っていない。
+
+## 6. 10並列アーキテクチャ刷新バッチ（UNMEASURED・実機A/B待ち）
+
+- 状態: **UNMEASURED（未実測）**。本バッチはハードウェア不要の実装・静的監査・単体テストまでを完了した段階であり、RX 7800 XT 実機での新規 GPU 測定・速度実証・デフォルト昇格は未実施である。
+- ベースコミット: `8ad6c729907bcc7907af9526c41ec6d029624b41`（`rx7800xt-opt`）。
+- 昇格条件: 下記 10 レーンの各変更は、同一条件・3回以上交互 A/B（JA / Code / 32K Needle / 128K を分離報告）で `KLD <= 0.006`、`needle == 3/3`、`unintended_spill_bytes == 0`、`swap_delta_bytes == 0` を満たす実機証拠が揃うまで UNMEASURED 扱いとする。
+
+| Lane | 領域 / 対象カーネル群 | ランタイムトグル | 役割 | 実測状態 |
+|---:|---|---|---|---|
+| 1 | HC BF16 up/down | `STRATA_GFX11_HC_SUPERFUSE` | Up/Down 超融合・Wave32 レイアウト/再読出し削減 | UNMEASURED |
+| 2 | 密行列 MMVQ | `STRATA_GFX11_MMVQ_SUPERFUSE` | 複数射影の activation 量子化共有・launch 統合 | UNMEASURED |
+| 3 | 投機 decode | `STRATA_SPEC_ADAPTIVE_COST` | 採択長と検証コストの動的・適応的同時最適化 | UNMEASURED |
+| 4 | 同期・commit 周辺 / GPU実行基盤 | `STRATA_GFX11_DEVICE_COMMIT_DAG` | verify→commit→draft のデバイス常駐 DAG 実行 | UNMEASURED |
+| 5 | Router/QSA 射影・長文 QSA | `STRATA_GFX11_QSA_FUSED_PIPE` | QSA 選択→attention→出力の統合パイプライン | UNMEASURED |
+| 6 | GDN | `STRATA_GFX11_GDN_ZERO_COPY` | GDN のゼロコピー rollback/commit 状態管理 | UNMEASURED |
+| 7 | Routed MoE expert | `STRATA_GFX11_MOE_DEDUP_WAVE` | Wave32 向け重複排除 MoE expert ディスパッチ | UNMEASURED |
+| 8 | MoE routing / Router | `STRATA_GFX11_FUSED_ROUTER_GEMV` | Router GEMV + top-k ゲーティング融合 | UNMEASURED |
+| 9 | Target lm_head / MTP lm_head | `STRATA_GFX11_LMHEAD_SPLIT_TOPK` | lm_head split-K と融合 top-k 縮約 | UNMEASURED |
+| 10 | 実行・受入・自動検証ハーネス | （トグルなし） | 交互 A/B 評価器・静的監査ゲート・ハードウェア不要単体テスト | 静的テストのみ PASS（GPU 未実測） |
+
+### 検証コマンド（静的監査・単体テスト・実機交互 A/B）
+
+```bash
+# 1. ハードウェア不要の単体テスト（Lane 10）
+env -u BASH_ENV python3 -m unittest tests.test_decode200_redesign_campaign
+
+# 2. 変更エンジンファイルの静的・不変条件監査（P0=0 P1=0 P2=0 必須）
+python3 tools/audit_decode200_redesign.py --git-diff 8ad6c729907bcc7907af9526c41ec6d029624b41
+python3 tools/audit_decode200_redesign.py --tier0
+
+# 3. 交互 A/B 実行計画の確認（ドライラン・UNMEASURED）
+python3 tools/decode200_redesign_campaign.py --dry-run --repeats 3 --all-toggles \
+  --workloads ja code needle_32k ctx_128k
+
+# 4. 単一レーンのトグル分離実機 A/B（例: Lane 1 HC Super-Fusion）
+python3 tools/decode200_redesign_campaign.py --live --repeats 3 \
+  --isolate-toggle STRATA_GFX11_HC_SUPERFUSE \
+  --workloads ja code needle_32k ctx_128k \
+  --binary ./build/strata-cli --model <SWIFT_GGUF_PATH> \
+  --out-json artifacts/decode200_lane1_ab.json
+
+# 5. 全9トグル統合の実機交互 A/B および受入ゲート評価
+python3 tools/decode200_redesign_campaign.py --live --repeats 3 --all-toggles \
+  --workloads ja code needle_32k ctx_128k \
+  --binary ./build/strata-cli --model <SWIFT_GGUF_PATH> \
+  --out-json artifacts/decode200_all_ab.json
+python3 tools/decode200_redesign_campaign.py --evaluate-json artifacts/decode200_all_ab.json \
+  --require-all-workloads
+```

@@ -1,8 +1,13 @@
 #pragma once
 
+#include "strata/spec/controller.hpp"
+
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <utility>
 #include <vector>
 
@@ -58,6 +63,97 @@ inline bool track_cli(int every, int limit, int64_t slots, const std::vector<int
     return every > 0 && limit > 0 && slots > 0 &&
            std::any_of(resident.begin(), resident.end(), [](int32_t slot) { return slot < 0; });
 }
+
+// Scale the adaptive expert tier cadence cleanly with effective accepted_tok/round so
+// higher speculative acceptance keeps expert residency fresh per committed token
+// without triggering excessive swap storms.
+inline int effective_adapt_interval(int base_every, double accepted_tok_per_round) noexcept {
+    if (base_every <= 1) return std::max(1, base_every);
+    if (!std::isfinite(accepted_tok_per_round) || accepted_tok_per_round <= 1.0) return base_every;
+    const double clamped = std::clamp(accepted_tok_per_round, 1.0, 4.0);
+    const int scaled = static_cast<int>(std::llround(static_cast<double>(base_every) / clamped));
+    return std::clamp(scaled, 1, base_every);
+}
+
+// Lock-free adaptive speculation bridge connecting `strata::spec::SpecDepthCostController`
+// with generate.cpp's decode loop and adaptive expert tier.
+class AdaptiveSpecBridge {
+public:
+    AdaptiveSpecBridge() noexcept = default;
+
+    void configure(int max_spec, double base_round_ms = 8.0, double per_draft_ms = 1.6) noexcept {
+        const int clamped = std::clamp(max_spec, 1, strata::spec::SpecDepthCostController::kMaxSpec);
+        strata::spec::SpecDepthCostController::Config cfg{};
+        cfg.max_spec = clamped;
+        if (std::isfinite(base_round_ms) && base_round_ms > 0.1) cfg.base_round_ms = base_round_ms;
+        if (std::isfinite(per_draft_ms) && per_draft_ms > 0.05) cfg.per_draft_ms = per_draft_ms;
+        controller_ = strata::spec::SpecDepthCostController(cfg);
+        controller_.reset(clamped);
+        max_spec_ = clamped;
+        current_k_.store(clamped, std::memory_order_relaxed);
+        rounds_.store(0, std::memory_order_relaxed);
+        committed_tokens_.store(0, std::memory_order_relaxed);
+        switches_.store(0, std::memory_order_relaxed);
+    }
+
+    bool enabled() const noexcept {
+        return strata::spec::spec_adaptive_cost_enabled();
+    }
+
+    /// Observe one completed verify round and select next draft depth k in [1, max_spec].
+    /// Target distribution & rejection sampling are untouched (Delta-KLD = 0.0).
+    int observe_and_select(int proposed_k,
+                           int accepted_drafts,
+                           double round_ms,
+                           double mtp_top1_conf = -1.0,
+                           double suffix_hit_conf = -1.0) noexcept {
+        const int k_prop = std::clamp(proposed_k, 1, max_spec_);
+        const int acc = std::clamp(accepted_drafts, 0, k_prop);
+        rounds_.fetch_add(1, std::memory_order_relaxed);
+        committed_tokens_.fetch_add(static_cast<int64_t>(acc + 1), std::memory_order_relaxed);
+
+        if (!enabled()) {
+            current_k_.store(max_spec_, std::memory_order_relaxed);
+            return max_spec_;
+        }
+
+        strata::spec::SpecDepthCostController::Observation obs{};
+        obs.proposed_k = k_prop;
+        obs.accepted_tokens = acc;
+        obs.round_ms = round_ms;
+        obs.mtp_top1_conf = mtp_top1_conf;
+        obs.suffix_hit_conf = suffix_hit_conf;
+        controller_.observe(obs);
+
+        const auto dec = controller_.choose_depth(max_spec_);
+        if (dec.switched) switches_.fetch_add(1, std::memory_order_relaxed);
+        current_k_.store(dec.k, std::memory_order_relaxed);
+        return dec.k;
+    }
+
+    int current_k() const noexcept { return current_k_.load(std::memory_order_relaxed); }
+    int max_spec() const noexcept { return max_spec_; }
+    int64_t rounds() const noexcept { return rounds_.load(std::memory_order_relaxed); }
+    int64_t committed_tokens() const noexcept { return committed_tokens_.load(std::memory_order_relaxed); }
+    int64_t switches() const noexcept { return switches_.load(std::memory_order_relaxed); }
+
+    double effective_accepted_per_round() const noexcept {
+        const int64_t r = rounds();
+        return r > 0 ? static_cast<double>(committed_tokens()) / static_cast<double>(r) : 0.0;
+    }
+
+    int adapt_interval(int base_every) const noexcept {
+        return effective_adapt_interval(base_every, effective_accepted_per_round());
+    }
+
+private:
+    strata::spec::SpecDepthCostController controller_{};
+    int max_spec_ = 4;
+    std::atomic<int> current_k_{4};
+    std::atomic<int64_t> rounds_{0};
+    std::atomic<int64_t> committed_tokens_{0};
+    std::atomic<int64_t> switches_{0};
+};
 
 // Private to a single adaptation worker. Keep capacity over rounds, retaining
 // the same ordering and tie behaviour in all three copies of the old ranking.

@@ -1,4 +1,8 @@
 // Split from verify.cpp: anonymous-namespace helpers, env flags, and stream policies.
+}  // namespace strata::core
+#include "strata/spec/controller.hpp"
+namespace strata::core {
+
 namespace {
 
 constexpr float EPS = 1e-6f;
@@ -7,16 +11,208 @@ double ms_since(Clock::time_point t) { return std::chrono::duration<double, std:
 const bool g_dbg = std::getenv("STRATA_VERIFY_DEBUG") != nullptr;
 inline bool env_is_one(const char* name) { const char* v = std::getenv(name); return v != nullptr && v[0] == '1'; }
 inline bool env_default_on(const char* name) { const char* v = std::getenv(name); return v == nullptr || v[0] != '0'; }
-inline int env_opt_bool(const char* name) { const char* v = std::getenv(name); return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1; }
+inline long parse_long_strtol(const char* s, long fallback) noexcept {
+    if (s == nullptr || s[0] == '\0') return fallback;
+    char* end = nullptr;
+    errno = 0;
+    const long v = std::strtol(s, &end, 10);
+    return (end != s && errno != ERANGE) ? v : fallback;
+}
+inline int64_t parse_i64_strtoll(const char* s, int64_t fallback) noexcept {
+    if (s == nullptr || s[0] == '\0') return fallback;
+    char* end = nullptr;
+    errno = 0;
+    const long long v = std::strtoll(s, &end, 10);
+    return (end != s && errno != ERANGE) ? static_cast<int64_t>(v) : fallback;
+}
+inline int env_opt_bool(const char* name) {
+    return strata::core::parse_env_tristate_strtol(name);
+}
 inline std::chrono::seconds verify_timeout_s() {
     constexpr int kDefSec = 30;   // #5718: ROCm/Linux memory-pressure reclaim can delay a layer past 20 s
-    const char* e = std::getenv("STRATA_VERIFY_TIMEOUT_S");
-    const int s = (e != nullptr && e[0] != '\0') ? std::atoi(e) : kDefSec;
-    return std::chrono::seconds(s > 0 ? s : kDefSec);
+    static std::atomic<int> cached{0};
+    int s = cached.load(std::memory_order_acquire);
+    if (s <= 0) {
+        const long parsed = parse_long_strtol(std::getenv("STRATA_VERIFY_TIMEOUT_S"), kDefSec);
+        s = (parsed > 0 && parsed <= 86400) ? static_cast<int>(parsed) : kDefSec;
+        cached.store(s, std::memory_order_release);
+    }
+    return std::chrono::seconds(s);
 }
 inline bool verify_strict_fence() {
-    const char* e = std::getenv("STRATA_VERIFY_STRICT_FENCE");
-    return e != nullptr && e[0] != '\0' && e[0] != '0';
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_acquire);
+    if (v < 0) {
+        const int parsed = strata::core::parse_env_tristate_strtol("STRATA_VERIFY_STRICT_FENCE");
+        v = (parsed == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_release);
+    }
+    return v != 0;
+}
+inline bool ple_batch_prefetch_on() noexcept {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_acquire);
+    if (v < 0) {
+        const int parsed = strata::core::parse_env_tristate_strtol("STRATA_PLE_BATCH_PREFETCH");
+        v = (parsed == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_release);
+    }
+    return v != 0;
+}
+
+// Wave 2 Lane 2: Zero-Bubble Host Runtime & Pipelined Decode Session Overhaul.
+// STRATA_GFX11_ZERO_BUBBLE_PIPE: default ON on gfx1101 via lock-free std::atomic + std::strtol.
+inline bool zero_bubble_is_gfx1101_device(int dev) noexcept {
+#if defined(STRATA_USE_HIP)
+    static std::atomic<int> arch_cache[64]{};  // 0 unknown, 1 gfx1101, 2 other
+    if (dev < 0) {
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+    if (dev < 0 || dev >= 64) return false;
+    int st = arch_cache[dev].load(std::memory_order_acquire);
+    if (st == 0) {
+        cudaDeviceProp props{};
+        const bool ok = cudaGetDeviceProperties(&props, dev) == cudaSuccess &&
+                        strata::kernels::gfx_arch_is(props.gcnArchName, "gfx1101");
+        if (!ok) (void) cudaGetLastError();
+        st = ok ? 1 : 2;
+        arch_cache[dev].store(st, std::memory_order_release);
+    }
+    return st == 1;
+#else
+    (void) dev;
+    return false;
+#endif
+}
+
+inline bool zero_bubble_pipe_enabled(int dev = -1) noexcept {
+    static std::atomic<int> cached_override{-2};  // -2 uninit, -1 unset, 0 off, 1 on
+    int ov = cached_override.load(std::memory_order_acquire);
+    if (ov == -2) {
+        ov = strata::core::parse_env_tristate_strtol("STRATA_GFX11_ZERO_BUBBLE_PIPE");
+        cached_override.store(ov, std::memory_order_release);
+    }
+    if (ov >= 0) return ov != 0;
+    return zero_bubble_is_gfx1101_device(dev);
+}
+
+// Adaptive short-pause backoff to eliminate busy-spin power waste while keeping sub-us wake latency.
+inline void zero_bubble_adaptive_pause(uint32_t spins) noexcept {
+    if (spins < 64u) {
+        strata_cpu_pause();
+    } else if (spins < 512u) {
+        strata_cpu_pause();
+        strata_cpu_pause();
+        strata_cpu_pause();
+        strata_cpu_pause();
+    } else if (spins < 2048u) {
+        std::this_thread::yield();
+    } else {
+        std::this_thread::sleep_for(std::chrono::microseconds(10));
+    }
+}
+
+// Asynchronous poll of DeviceVerifyCommitMailbox epoch counters with adaptive short-pause backoff.
+inline bool poll_verify_mailbox_epoch_async(const strata::core::DeviceVerifyCommitMailbox* h_mailbox,
+                                            uint64_t target_epoch,
+                                            cudaEvent_t fallback_event,
+                                            double timeout_ms,
+                                            std::string& err,
+                                            const char* tag) {
+    const Clock::time_point t0 = Clock::now();
+    uint32_t spins = 0;
+    for (;;) {
+        if (h_mailbox != nullptr && target_epoch > 0) {
+            const uint64_t seen_host =
+                *reinterpret_cast<const volatile uint64_t*>(&h_mailbox->host_visible_epoch);
+            const uint64_t seen_dev =
+                *reinterpret_cast<const volatile uint64_t*>(&h_mailbox->epoch);
+            if (seen_host >= target_epoch || seen_dev >= target_epoch) {
+                strata_load_fence();
+                return true;
+            }
+        }
+        if (fallback_event != nullptr && (h_mailbox == nullptr || target_epoch == 0 || (spins & 15u) == 15u)) {
+            const cudaError_t q = cudaEventQuery(fallback_event);
+            if (q == cudaSuccess) {
+                strata_load_fence();
+                return true;
+            }
+            if (q != cudaErrorNotReady) {
+                err = std::string(tag) + ": " + cudaGetErrorString(q);
+                return false;
+            }
+        }
+        if ((spins & 255u) == 255u && ms_since(t0) > timeout_ms) {
+            err = std::string(tag) + ": mailbox epoch poll timed out";
+            return false;
+        }
+        zero_bubble_adaptive_pause(spins++);
+    }
+}
+
+// Per-Verifier SpecDepthCostController registry fed by live accepted_tokens and round_ms.
+class ZeroBubbleSpecRegistry {
+public:
+    void init(const Verifier* owner, int max_spec) {
+        if (owner == nullptr) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        strata::spec::SpecDepthCostController::Config cfg{};
+        cfg.max_spec = std::clamp(max_spec, 1, strata::spec::SpecDepthCostController::kMaxSpec);
+        auto& entry = entries_[owner];
+        entry.ctrl = strata::spec::SpecDepthCostController(cfg);
+        entry.last_k = entry.ctrl.current_k();
+    }
+
+    int observe_and_choose(const Verifier* owner, int proposed_k, int accepted_tokens,
+                           double round_ms, int max_spec) {
+        const int cap = std::clamp(max_spec, 1, strata::spec::SpecDepthCostController::kMaxSpec);
+        if (owner == nullptr) return cap;
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = entries_.find(owner);
+        if (it == entries_.end()) {
+            strata::spec::SpecDepthCostController::Config cfg{};
+            cfg.max_spec = cap;
+            it = entries_.emplace(owner, Entry{strata::spec::SpecDepthCostController(cfg), cap}).first;
+        }
+        strata::spec::SpecDepthCostController::Observation obs{};
+        obs.proposed_k = std::clamp(proposed_k, 1, cap);
+        obs.accepted_tokens = std::clamp(accepted_tokens, 0, obs.proposed_k);
+        obs.round_ms = round_ms;
+        it->second.ctrl.observe(obs);
+        const auto dec = it->second.ctrl.choose_depth(cap);
+        it->second.last_k = dec.k;
+        return dec.k;
+    }
+
+    int current_k(const Verifier* owner, int fallback_k) {
+        if (owner == nullptr) return fallback_k;
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto it = entries_.find(owner);
+        return it != entries_.end() ? it->second.last_k : fallback_k;
+    }
+
+    void erase(const Verifier* owner) {
+        if (owner == nullptr) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        entries_.erase(owner);
+    }
+
+private:
+    struct Entry {
+        strata::spec::SpecDepthCostController ctrl{};
+        int last_k = 1;
+    };
+    std::mutex mu_;
+    std::map<const Verifier*, Entry> entries_;
+};
+
+inline ZeroBubbleSpecRegistry& zero_bubble_spec_registry() {
+    static ZeroBubbleSpecRegistry reg;
+    return reg;
 }
 inline void verify_publish_store_fence(bool strict_fence) {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -155,17 +351,20 @@ inline bool select_long_on() {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return false;
 #else
-    const bool on = [] {
-        const char* v = std::getenv("STRATA_SELECT_LONG");
-        if (v == nullptr || v[0] != '1') return false;
-        if (strata::kernels::qsa_topk_multi_scratch_ints(1) <= 0) {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_acquire);
+    if (v < 0) {
+        const int parsed = strata::core::parse_env_tristate_strtol("STRATA_SELECT_LONG");
+        bool on = (parsed == 1);
+        if (on && strata::kernels::qsa_topk_multi_scratch_ints(1) <= 0) {
             std::fprintf(stderr, "strata verify: STRATA_SELECT_LONG=1 needs the CUDA build with STRATA_EXPERIMENTAL_SM60; "
                                  "ignored\n");
-            return false;
+            on = false;
         }
-        return true;
-    }();
-    return on;
+        v = on ? 1 : 0;
+        cached.store(v, std::memory_order_release);
+    }
+    return v != 0;
 #endif
 }
 // STRATA_SELECT_LONG_AT: the threshold in cells (default 65536; 0: always)
@@ -173,10 +372,13 @@ inline int64_t select_long_at() {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return (int64_t) 65536;
 #else
-    const int64_t at = [] {
-        const char* v = std::getenv("STRATA_SELECT_LONG_AT");
-        return v != nullptr && v[0] != 0 ? (int64_t) std::atoll(v) : (int64_t) 65536;
-    }();
+    static std::atomic<int64_t> cached{-1};
+    int64_t at = cached.load(std::memory_order_acquire);
+    if (at < 0) {
+        const int64_t parsed = parse_i64_strtoll(std::getenv("STRATA_SELECT_LONG_AT"), 65536);
+        at = parsed >= 0 ? parsed : 65536;
+        cached.store(at, std::memory_order_release);
+    }
     return at;
 #endif
 }
@@ -195,8 +397,13 @@ inline bool g_qfuse_hc() {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return false;
 #else
-    const bool on = [] { const char* v = std::getenv("STRATA_GRAPH_PRIO"); return v != nullptr && std::atoi(v) != 0; }();
-    return on;
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_acquire);
+    if (v < 0) {
+        v = (strata::core::parse_env_tristate_strtol("STRATA_GRAPH_PRIO") == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_release);
+    }
+    return v != 0;
 #endif
 }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -221,7 +428,13 @@ inline cudaError_t prio_node_deps(cudaGraphNode_t node, cudaGraphNode_t* deps, s
 #endif
 // STRATA_SIDE_MIXER=1 / =2: mixer branch streams (default 0 on HIP/Metal; 2 on CUDA sm_120 unless STRATA_SM120_PERF=0).
 inline int g_side_mixer() {
-    const int env = [] { const char* v = std::getenv("STRATA_SIDE_MIXER"); return v ? std::max(0, std::min(2, std::atoi(v))) : -1; }();
+    static std::atomic<int> cached_env{-2};
+    int env = cached_env.load(std::memory_order_acquire);
+    if (env == -2) {
+        const char* v = std::getenv("STRATA_SIDE_MIXER");
+        env = v != nullptr ? static_cast<int>(std::clamp(parse_long_strtol(v, 0), 0L, 2L)) : -1;
+        cached_env.store(env, std::memory_order_release);
+    }
     if (env >= 0) return env;
 #if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
     return 0;
@@ -258,15 +471,18 @@ inline bool route_window_on() {
 // (bf16_gemv_fp32_mmvf_multi + native_router_topk) in verify.cpp.
 // Default ON on HIP (gfx1101: -1.2 ms/round, +8.7% to +21.9% decode); opt-out via =0.
 inline bool native_router_256_on() {
-    const bool on = [] {
-        const char* v = std::getenv("STRATA_NATIVE_ROUTER_256");
+    static std::atomic<int> cached{-1};
+    int st = cached.load(std::memory_order_acquire);
+    if (st < 0) {
+        const int parsed = strata::core::parse_env_tristate_strtol("STRATA_NATIVE_ROUTER_256");
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-        return v == nullptr || v[0] != '0';
+        st = (parsed != 0) ? 1 : 0;
 #else
-        return v != nullptr && v[0] == '1' && v[1] == '\0';
+        st = (parsed == 1) ? 1 : 0;
 #endif
-    }();
-    return on;
+        cached.store(st, std::memory_order_release);
+    }
+    return st != 0;
 }
 inline bool g_qfuse() { const bool on = strata::core::resolve_fusion_flag("STRATA_QFUSE", /*fallback_mega_fuse=*/true); return on; }
 
@@ -459,8 +675,7 @@ bool batch_side_mixer_on() { return env_on("STRATA_BATCH_SIDE_MIXER"); }
 // STRATA_BATCH_ATTN_ROWS=1 / STRATA_BATCH_GDN_GROUPS=1 (opt-in, #2234): see record_window and capture_commit_batch.  Read at the
 // first use, like the switches above (main() sets platform defaults after the namespace-scope constants are initialised).
 bool env_nonzero(const char* name) {
-    const char* v = std::getenv(name);
-    return v != nullptr && std::atoi(v) != 0;
+    return strata::core::parse_env_tristate_strtol(name) == 1;
 }
 std::atomic<bool> g_mk_off{false};
 bool g_megakernel() {
@@ -506,15 +721,22 @@ bool sh_stream_on() {
 // first costs about 1.4% decode on gfx1151).  Mode 0: never, 1: every launch, 2: the first launch of each graph.  Default:
 // 2 on HIP, 0 elsewhere (the CUDA path is unchanged).  STRATA_VERIFY_EARLY_PLE_FLAG=0 / 1 / 2 forces a mode.
 int early_ple_flag_mode() {
-    if (const char* v = std::getenv("STRATA_VERIFY_EARLY_PLE_FLAG")) {
-        const int x = std::atoi(v);
-        return x < 0 ? 0 : std::min(2, x);
-    }
+    static std::atomic<int> cached{-1};
+    int mode = cached.load(std::memory_order_acquire);
+    if (mode < 0) {
+        if (const char* v = std::getenv("STRATA_VERIFY_EARLY_PLE_FLAG")) {
+            const long x = parse_long_strtol(v, 0);
+            mode = static_cast<int>(std::clamp(x, 0L, 2L));
+        } else {
 #if defined(STRATA_USE_HIP)
-    return 2;
+            mode = 2;
 #else
-    return 0;
+            mode = 0;
 #endif
+        }
+        cached.store(mode, std::memory_order_release);
+    }
+    return mode;
 }
 
 // Head hyper-connection read for the window's tokens in one launch set (CUDA default on; HIP opt-in STRATA_HEAD_MIX_MULTI=1).
@@ -556,7 +778,7 @@ bool fuse_wait_on() {
     return strata::core::decode_mega_fuse_enabled() || strata::core::is_zero_copy_moe_mailbox_enabled() || device_is_gfx12();
 #else
     if (const char* v = std::getenv("STRATA_FUSE_WAIT")) {
-        const int env = std::atoi(v);
+        const long env = parse_long_strtol(v, 0);
         return env == 1 || env == 2;
     }
     return device_is_sm75();
@@ -568,7 +790,7 @@ bool fuse_rows_on() {
     return fuse_wait_on();
 #else
     const char* v = std::getenv("STRATA_FUSE_WAIT");
-    return v != nullptr && std::atoi(v) == 1;
+    return v != nullptr && parse_long_strtol(v, 0) == 1;
 #endif
 }
 
@@ -701,8 +923,7 @@ std::string released_note(bool drained) {
 // #267 test hook: STRATA_TEST_VERIFY_STALL=N withholds the last layer's flag in the N-th window (1-based), so the
 // GPU spins on a flag nobody raises - the bounded window wait and the release are then what ends it.  Unset: never.
 const int64_t g_test_stall = [] {
-    const char* e = std::getenv("STRATA_TEST_VERIFY_STALL");
-    return e != nullptr ? (int64_t) std::atoll(e) : (int64_t) 0;
+    return parse_i64_strtoll(std::getenv("STRATA_TEST_VERIFY_STALL"), 0);
 }();
 // The overlapped split's hand-off wait on the GPU is bounded: STRATA_SPLIT_WAIT_MS (default 30000, 0 = no bound).
 // The host's own per-layer wait (20 s, #267) normally ends a stalled window first; this bound is the backstop for
@@ -723,8 +944,7 @@ const unsigned long long g_split_wait_ns = [] {
 // test hook: STRATA_TEST_HANDOFF_DROP=N - the writing stage's N-th window (1-based) leaves its hand-off flag down, as
 // if the publish were lost; the reading stage's bounded wait (or the host's) must then end the window cleanly.
 const int64_t g_test_drop = [] {
-    const char* e = std::getenv("STRATA_TEST_HANDOFF_DROP");
-    return e != nullptr ? (int64_t) std::atoll(e) : (int64_t) 0;
+    return parse_i64_strtoll(std::getenv("STRATA_TEST_HANDOFF_DROP"), 0);
 }();
 }  // namespace
 

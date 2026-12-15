@@ -16,6 +16,10 @@
 
 namespace strata::kernels {
 
+/// Returns true when the gfx1101 Wave32 zero-copy fused GDN path (`STRATA_GFX11_GDN_ZERO_COPY`) is active.
+/// Defaults to ON (1) on gfx1101 / RDNA3 HIP builds and OFF (0) elsewhere; parsed lock-free via std::atomic + std::strtol.
+bool fused_gdn_gfx11_zero_copy_enabled();
+
 /// The 4-tap causal conv + SiLU over all `channels` (history is `[channel][3]`, updated), then the L2 norm of
 /// each of the first `qk_heads` 128-channel heads (q then k), eps as the native `l2_norm` (x / sqrt(sum + eps)).
 /// One block per 128-channel head; replaces conv_silu + two l2_norm launches.
@@ -37,5 +41,20 @@ void fused_gdn_step_norm(float* state, const float* q, const float* k, const flo
 void fused_gdn_step_norm_silu(float* state, const float* q, const float* k, const float* v, const float* gate,
                               const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k,
                               int h_v, void* stream);
+
+/// gfx1101 Wave32 fused single-token GDN decode: 4-tap causal Conv1D + SiLU + Q/K L2 Norm + Gate/Beta Recurrence +
+/// Output RMSNorm + Sigmoid(z) gate in ONE kernel launch.
+/// Supports zero-copy ring-indexed `state_in -> state_out` and `history_in -> history_out` slots (no snapshot copies).
+/// `history_out` must be disjoint from `history_in` whenever `h_v != h_k` to avoid cross-head races on shared Q/K history.
+void fused_gdn_decode_wave32(const float* state_in, float* state_out, const float* history_in, float* history_out,
+                             const float* qkv, const float* conv_w, const float* gate, const float* beta,
+                             const float* z, const float* gamma, float conv_eps, float norm_eps, float* y,
+                             int h_k, int h_v, void* stream);
+
+/// Same fused Wave32 single-token GDN decode with SiLU(z) output gate (Qwen3.6 / qwen35moe).
+void fused_gdn_decode_wave32_silu(const float* state_in, float* state_out, const float* history_in, float* history_out,
+                                  const float* qkv, const float* conv_w, const float* gate, const float* beta,
+                                  const float* z, const float* gamma, float conv_eps, float norm_eps, float* y,
+                                  int h_k, int h_v, void* stream);
 
 }  // namespace strata::kernels

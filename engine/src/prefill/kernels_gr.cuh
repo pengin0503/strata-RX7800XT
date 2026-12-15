@@ -1,4 +1,6 @@
 // Split module from engine/src/prefill/kernels.cu: hyper-connection (GR) kernels.
+// gfx1101 (60 CUs, Wave32, 64 MiB MALL) roofline overhaul: pure-LDS STRATA_HIP_LDS_BARRIER(),
+// vectorized float4/uint2 loads & stores, and nontemporal streaming weight loads (Delta-KLD = 0.0).
 #pragma once
 
 constexpr int GRW_PER = (N + 255) / 256;
@@ -126,9 +128,52 @@ __global__ void __launch_bounds__(256) gr_mix_r_kernel(const float* __restrict__
     }
     if (mixed_h) mixed_h[i] = hf(s);
 }
+// Vectorized float4/uint2 HC mix+epilogue (bit-exact vs gr_mix_r_kernel: identical per-element FMA order).
+template <bool NtW = false>
+__global__ void __launch_bounds__(256, 4) gr_mix_r_vec4_kernel(
+    const float4* __restrict__ R4, const float* __restrict__ rs, const float4* __restrict__ w4,
+    const float4* __restrict__ g4, float4* __restrict__ mixed4, uint2* __restrict__ mixed16_4,
+    int64_t T, uint2* __restrict__ mixed_h_4, uint2* __restrict__ mixed16_lo_4) {
+    constexpr int64_t N4 = N >> 2;
+    constexpr int64_t D4 = D >> 2;
+    const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i4 >= T * N4) return;
+    const int64_t t = i4 / N4, d4 = i4 - t * N4;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        const int64_t j4 = t * D4 + (int64_t) c * N4 + d4;
+        const float4 rv = R4[j4];
+        const float4 gv = pf_nt_load_f4<NtW>(g4 + j4);
+        const float4 wv = pf_nt_load_f4<NtW>(w4 + (int64_t) c * N4 + d4);
+        const float rsc = rs[t * HC + c];
+        s0 = fmaf(rv.x * rsc * wv.x, sigm(gv.x), s0);
+        s1 = fmaf(rv.y * rsc * wv.y, sigm(gv.y), s1);
+        s2 = fmaf(rv.z * rsc * wv.z, sigm(gv.z), s2);
+        s3 = fmaf(rv.w * rsc * wv.w, sigm(gv.w), s3);
+    }
+    s0 = gr_div_hc(s0);
+    s1 = gr_div_hc(s1);
+    s2 = gr_div_hc(s2);
+    s3 = gr_div_hc(s3);
+    mixed4[i4] = make_float4(s0, s1, s2, s3);
+    if (mixed16_4) {
+        const uint16_t h0 = act16(s0), h1 = act16(s1), h2 = act16(s2), h3 = act16(s3);
+        mixed16_4[i4] = make_uint2((uint32_t) h0 | ((uint32_t) h1 << 16), (uint32_t) h2 | ((uint32_t) h3 << 16));
+        if (mixed16_lo_4) {
+            const uint16_t l0 = bf_lo(s0, h0), l1 = bf_lo(s1, h1), l2 = bf_lo(s2, h2), l3 = bf_lo(s3, h3);
+            mixed16_lo_4[i4] = make_uint2((uint32_t) l0 | ((uint32_t) l1 << 16), (uint32_t) l2 | ((uint32_t) l3 << 16));
+        }
+    }
+    if (mixed_h_4) {
+        const uint16_t f0 = hf(s0), f1 = hf(s1), f2 = hf(s2), f3 = hf(s3);
+        mixed_h_4[i4] = make_uint2((uint32_t) f0 | ((uint32_t) f1 << 16), (uint32_t) f2 | ((uint32_t) f3 << 16));
+    }
+}
 // F-2: gr_write_kernel for one row (t, c), then gr_norm_rs_kernel's reduction over it with the next half's norm
 // weights - the same thread-to-element mapping (256 threads, stride 256) and block_sum, so rs and the BF16 image are
 // the same bits, and R is not read back
+template <bool NtW = false>
 __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict__ R, const float* __restrict__ bo,
                                                                const float* __restrict__ inj, int64_t inj_ld,
                                                                const float* __restrict__ w, float eps,
@@ -171,7 +216,7 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
                 v[k] = xv;
                 reinterpret_cast<float4*>(xs)[d4] = xv;
             }
-            __syncthreads();
+            STRATA_HIP_LDS_BARRIER();
             float ss = 0.0f;
 #pragma unroll
             for (int d = threadIdx.x; d < N; d += 256) ss += xs[d] * xs[d];
@@ -180,7 +225,7 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
             k = 0;
 #pragma unroll
             for (int d4 = threadIdx.x; d4 < N4; d4 += 256, ++k) {
-                const float4 wv = w4[d4];
+                const float4 wv = pf_nt_load_f4<NtW>(w4 + d4);
                 const float y0 = v[k].x * rs * wv.x, y1 = v[k].y * rs * wv.y;
                 const float y2 = v[k].z * rs * wv.z, y3 = v[k].w * rs * wv.w;
                 const uint16_t h0 = act16(y0), h1 = act16(y1), h2 = act16(y2), h3 = act16(y3);
@@ -255,13 +300,13 @@ __global__ void __launch_bounds__(256) gr_write_cvec_norm_rs_kernel(
 #else
         dot = warp_sum(dot);
         if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = dot;
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         if (threadIdx.x < 32) {
             float p = threadIdx.x < 8 ? part[threadIdx.x] : 0.0f;
             p = warp_sum(p);
             if (threadIdx.x == 0) part[0] = p;
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         dot = part[0] * s;
 #endif
     }
@@ -296,6 +341,21 @@ __global__ void __launch_bounds__(256) gr_silu_kernel(const float* __restrict__ 
     lo16[i] = h;
     if (lo16_lo) lo16_lo[i] = bf_lo(v, h);
 }
+__global__ void __launch_bounds__(256, 4) gr_silu_vec4_kernel(const float4* __restrict__ lo4, uint2* __restrict__ lo16_4,
+                                                              uint2* __restrict__ lo16_lo_4, int64_t n4) {
+    const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i4 >= n4) return;
+    const float4 lv = lo4[i4];
+    const float x0 = gr_div_hc(lv.x), x1 = gr_div_hc(lv.y), x2 = gr_div_hc(lv.z), x3 = gr_div_hc(lv.w);
+    const float v0 = x0 / (1.0f + __expf(-x0)), v1 = x1 / (1.0f + __expf(-x1));
+    const float v2 = x2 / (1.0f + __expf(-x2)), v3 = x3 / (1.0f + __expf(-x3));
+    const uint16_t h0 = act16(v0), h1 = act16(v1), h2 = act16(v2), h3 = act16(v3);
+    lo16_4[i4] = make_uint2((uint32_t) h0 | ((uint32_t) h1 << 16), (uint32_t) h2 | ((uint32_t) h3 << 16));
+    if (lo16_lo_4) {
+        const uint16_t l0 = bf_lo(v0, h0), l1 = bf_lo(v1, h1), l2 = bf_lo(v2, h2), l3 = bf_lo(v3, h3);
+        lo16_lo_4[i4] = make_uint2((uint32_t) l0 | ((uint32_t) l1 << 16), (uint32_t) l2 | ((uint32_t) l3 << 16));
+    }
+}
 __global__ void __launch_bounds__(256) gr_mix_kernel(const float* __restrict__ xn, const float* __restrict__ g, float* __restrict__ mixed,
                               uint16_t* __restrict__ mixed16, int64_t T, uint16_t* __restrict__ mixed_h,
                               uint16_t* __restrict__ mixed16_lo) {
@@ -317,6 +377,44 @@ __global__ void __launch_bounds__(256) gr_mix_kernel(const float* __restrict__ x
     }
     if (mixed_h) mixed_h[i] = hf(s);
 }
+template <bool NtStream = false>
+__global__ void __launch_bounds__(256, 4) gr_mix_vec4_kernel(
+    const float4* __restrict__ xn4, const float4* __restrict__ g4, float4* __restrict__ mixed4,
+    uint2* __restrict__ mixed16_4, int64_t T, uint2* __restrict__ mixed_h_4, uint2* __restrict__ mixed16_lo_4) {
+    constexpr int64_t N4 = N >> 2;
+    constexpr int64_t D4 = D >> 2;
+    const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i4 >= T * N4) return;
+    const int64_t t = i4 / N4, d4 = i4 - t * N4;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        const int64_t j4 = t * D4 + (int64_t) c * N4 + d4;
+        const float4 xv = pf_nt_load_f4<NtStream>(xn4 + j4);
+        const float4 gv = pf_nt_load_f4<NtStream>(g4 + j4);
+        s0 = fmaf(xv.x, sigm(gv.x), s0);
+        s1 = fmaf(xv.y, sigm(gv.y), s1);
+        s2 = fmaf(xv.z, sigm(gv.z), s2);
+        s3 = fmaf(xv.w, sigm(gv.w), s3);
+    }
+    s0 = gr_div_hc(s0);
+    s1 = gr_div_hc(s1);
+    s2 = gr_div_hc(s2);
+    s3 = gr_div_hc(s3);
+    mixed4[i4] = make_float4(s0, s1, s2, s3);
+    if (mixed16_4) {
+        const uint16_t h0 = act16(s0), h1 = act16(s1), h2 = act16(s2), h3 = act16(s3);
+        mixed16_4[i4] = make_uint2((uint32_t) h0 | ((uint32_t) h1 << 16), (uint32_t) h2 | ((uint32_t) h3 << 16));
+        if (mixed16_lo_4) {
+            const uint16_t l0 = bf_lo(s0, h0), l1 = bf_lo(s1, h1), l2 = bf_lo(s2, h2), l3 = bf_lo(s3, h3);
+            mixed16_lo_4[i4] = make_uint2((uint32_t) l0 | ((uint32_t) l1 << 16), (uint32_t) l2 | ((uint32_t) l3 << 16));
+        }
+    }
+    if (mixed_h_4) {
+        const uint16_t f0 = hf(s0), f1 = hf(s1), f2 = hf(s2), f3 = hf(s3);
+        mixed_h_4[i4] = make_uint2((uint32_t) f0 | ((uint32_t) f1 << 16), (uint32_t) f2 | ((uint32_t) f3 << 16));
+    }
+}
 __global__ void __launch_bounds__(256) gr_write_kernel(float* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ inj,
                                 int64_t inj_ld, int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -324,9 +422,29 @@ __global__ void __launch_bounds__(256) gr_write_kernel(float* __restrict__ R, co
     const int64_t t = i / D, c = (i % D) / N, d = i % N;
     R[i] = fmaf(bo[t * N + d], 2.0f * sigm(gr_div_hc(inj[t * inj_ld + c])), R[i]);
 }
+__global__ void __launch_bounds__(256, 4) gr_write_vec4_kernel(float4* __restrict__ R4, const float4* __restrict__ bo4,
+                                                               const float* __restrict__ inj, int64_t inj_ld, int64_t T) {
+    constexpr int64_t N4 = N >> 2;
+    constexpr int64_t D4 = D >> 2;
+    const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i4 >= T * D4) return;
+    const int64_t t = i4 / D4, rem = i4 - t * D4, c = rem / N4, d4 = rem - c * N4;
+    const float sc = 2.0f * sigm(gr_div_hc(inj[t * inj_ld + c]));
+    const float4 bv = bo4[t * N4 + d4];
+    const float4 rv = R4[i4];
+    R4[i4] = make_float4(fmaf(bv.x, sc, rv.x), fmaf(bv.y, sc, rv.y), fmaf(bv.z, sc, rv.z), fmaf(bv.w, sc, rv.w));
+}
 __global__ void __launch_bounds__(256) gr_broadcast_kernel(const float* __restrict__ e, float* __restrict__ R, int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * D) return;
     const int64_t t = i / D, d = i % N;
     R[i] = e[t * N + d];
+}
+__global__ void __launch_bounds__(256, 4) gr_broadcast_vec4_kernel(const float4* __restrict__ e4, float4* __restrict__ R4, int64_t T) {
+    constexpr int64_t N4 = N >> 2;
+    constexpr int64_t D4 = D >> 2;
+    const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i4 >= T * D4) return;
+    const int64_t t = i4 / D4, d4 = (i4 - t * D4) % N4;
+    R4[i4] = e4[t * N4 + d4];
 }

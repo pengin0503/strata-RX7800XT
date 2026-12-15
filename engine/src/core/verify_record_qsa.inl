@@ -89,10 +89,14 @@
                     }
                     return true;
                 };
-                if (!q8_attn) quant_in(xm, (int) N);
                 // STRATA_DF_BRANCH: the query side (q and its norm/RoPE/rotation on side 0, the indexer query on side 1)
                 // beside the K/V side; the indexer query joins before the block scores, the query before attention
                 const bool qbr = br && qb;
+                bool qsa_xm_quantized = q8_attn;
+                if (!qsa_xm_quantized && (qbr || side_proj || !gfx11_mmvq_superfuse)) {
+                    quant_in(xm, (int) N);
+                    qsa_xm_quantized = true;
+                }
                 if (qbr) {
                     if (!fork(0)) return false;
                     native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
@@ -350,7 +354,26 @@
                     {wk->native_type, (int) (NKV * HD), wk->native_data, kcur_ + tb * NKV * HD},
                     {wv->native_type, (int) (NKV * HD), wv->native_data, vcur_ + tb * NKV * HD},
                     {wq->native_type, (int) (NH * 2 * HD), wq->native_data, qfull_ + tb * NH * 2 * HD}};
-                fused_kvq = strata::kernels::native_mmvq_fused(kvq, (qbr || side_proj) ? 2 : 3, xq_, (int) N, n, cs);
+                const int kvq_count = (qbr || side_proj) ? 2 : 3;
+                const unsigned kvq_all_mask = (kvq_count == 3) ? 7u : 3u;
+                if (gfx11_mmvq_superfuse) {
+                    strata::kernels::NativeMmvqSuperfuseDesc kvq_sf{};
+                    for (int i = 0; i < kvq_count; ++i) kvq_sf.proj[i] = kvq[i];
+                    kvq_sf.count = kvq_count;
+                    kvq_sf.x_q8_1 = qsa_xm_quantized ? (const void*) xq_ : nullptr;
+                    kvq_sf.x_f32 = qsa_xm_quantized ? nullptr : xm;
+                    kvq_sf.epilogue = strata::kernels::MmvqSuperfuseEpilogue::kStoreFp32;
+                    fused_kvq = strata::kernels::native_mmvq_superfuse(kvq_sf, (int) N, n, cs);
+                }
+                if ((fused_kvq & kvq_all_mask) != kvq_all_mask) {
+                    if (!qsa_xm_quantized) {
+                        quant_in(xm, (int) N);
+                        qsa_xm_quantized = true;
+                    }
+                    if (fused_kvq == 0u) {
+                        fused_kvq = strata::kernels::native_mmvq_fused(kvq, kvq_count, xq_, (int) N, n, cs);
+                    }
+                }
                 if (!(fused_kvq & 1)) mm(wk, kvq[0].y, (int) N, kvq[0].rows);
                 if (!(fused_kvq & 2)) mm(wv, kvq[1].y, (int) N, kvq[1].rows);
                 if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
@@ -594,6 +617,12 @@
                 // Consume a bounded union on cs before the next resolve may evict it.
                 const int run = verify_kv_rows(n, st.kv_mode, st.n_slots, cap_, s.page_size, s.idx_block);
                 if (run < 1) { err = "verify: insufficient streamed KV slots for one row"; return false; }
+                // gfx1101 QSA direct-handoff metadata: qsa_block_topk publishes QsaWave32HandoffMeta keyed by
+                // (cs, sel_ + tb * cap_, cap_, n), consumed directly by qsa_decode_attn_batch when the full [tb, te)
+                // span runs on cs without split-attention or long-select.
+                const bool qsa_direct_handoff_ready =
+                    gfx11_superfuse_wire && !batch_rec_ && !sidem && !sel_long_ && !split_attn &&
+                    (run == n) && (n >= 1 && n <= 16);
                 const QsaAttnPools pools = qsa_attn_pools(st);
                 for (int first = tb; first < te; first += run) {
                     const int m = std::min(run, te - first);
@@ -607,10 +636,12 @@
                         stamp(l, 12, grp);
                         if (qbr && !join(0)) return false;   // all queries
                     }
-                    if (split_attn && qsa_decode_attn_split(q, pools, ids, steps, cap_, s, scratch,
-                                                             (uint64_t) m * attn_scratch_floats_, dst, m, cs))
+                    if (!qsa_direct_handoff_ready && split_attn &&
+                        qsa_decode_attn_split(q, pools, ids, steps, cap_, s, scratch,
+                                              (uint64_t) m * attn_scratch_floats_, dst, m, cs))
                         continue;
-                    strata::dispatch::notef("qsa layer: decode attention batch kernels (split tensor-core attention off or declined) kv_rot=%ld", (long) st.kv_rot);
+                    strata::dispatch::notef("qsa layer: decode attention batch kernels direct_handoff=%ld run=%ld n=%ld kv_rot=%ld",
+                                            (long) qsa_direct_handoff_ready, (long) run, (long) n, (long) st.kv_rot);
                     qsa_decode_attn_batch(q, pools, ids, steps, cap_, s, scratch, dst, m, cs);
                 }
                 }

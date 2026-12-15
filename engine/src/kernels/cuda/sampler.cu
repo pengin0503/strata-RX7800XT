@@ -46,6 +46,75 @@ constexpr int kNegInfBits = (int) 0xff800000u;
 #define STRATA_SAMPLER_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T))
 #endif
 
+// Lock-free tri-state env parser using std::strtol (never static const getenv, never atoi(getenv)).
+inline int sampler_parse_env_tristate(const char* name) noexcept {
+    const char* s = std::getenv(name);
+    if (s == nullptr || s[0] == '\0') return -1;
+    auto eq_ci = [](const char* a, const char* b) noexcept {
+        for (; *a && *b; ++a, ++b) {
+            const char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a - 'A' + 'a') : *a;
+            if (ca != *b) return false;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    if (eq_ci(s, "true") || eq_ci(s, "yes") || eq_ci(s, "on")) return 1;
+    if (eq_ci(s, "false") || eq_ci(s, "no") || eq_ci(s, "off")) return 0;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (end != s && *end == '\0') return (v != 0) ? 1 : 0;
+    return -1;
+}
+
+inline int sampler_cached_env_tristate(std::atomic<int>& slot, const char* name) noexcept {
+    int v = slot.load(std::memory_order_relaxed);
+    if (v == -2) {
+        v = sampler_parse_env_tristate(name);
+        slot.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+
+// Default ON on gfx1101 / HIP; override with STRATA_GFX11_SAMPLER_PLE_ROOFLINE=0|1.
+inline bool sampler_ple_roofline_enabled() noexcept {
+    static std::atomic<int> cache{-2};
+    const int st = sampler_cached_env_tristate(cache, "STRATA_GFX11_SAMPLER_PLE_ROOFLINE");
+    if (st >= 0) return st == 1;
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(STRATA_USE_HIP)
+    return true;
+#else
+    return false;
+#endif
+}
+
+template <bool NT>
+__device__ __forceinline__ float4 sampler_ld_f4(const float4* ptr) {
+    if constexpr (NT) {
+#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_nontemporal_load)
+        const uint64_t* p64 = reinterpret_cast<const uint64_t*>(ptr);
+        const uint64_t lo = __builtin_nontemporal_load(p64);
+        const uint64_t hi = __builtin_nontemporal_load(p64 + 1);
+        float4 out;
+        uint64_t tmp[2] = {lo, hi};
+        __builtin_memcpy(&out, tmp, sizeof(float4));
+        return out;
+#else
+        return __ldg(ptr);
+#endif
+#else
+        return __ldg(ptr);
+#endif
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
+        return __ldcs(ptr);
+#else
+        return *ptr;
+#endif
+    } else {
+        return __ldg(ptr);
+    }
+}
+
 __device__ __forceinline__ float neg_inf_f32() { return __int_as_float(kNegInfBits); }
 __device__ __forceinline__ float pos_inf_f32() { return __int_as_float(0x7f800000); }
 
@@ -736,6 +805,168 @@ __device__ __forceinline__ void split_part_body(const float* __restrict__ logits
     }
 }
 
+// Single-pass Wave32 DPP top-K candidate reduction in LDS (Delta-KLD = 0.0).
+// Cuts global memory passes from O(k) to 1 pass over n_vocab (critical for graph-captured
+// streams and single-block fallback), maintaining exact (logit, -token_id) total order.
+constexpr int kSpWarps = 8;
+constexpr int kSpThreads = kSpWarps * kWarpSize;
+
+__device__ __forceinline__ bool better_cand(float av, int ai, float bv, int bi) {
+    return (av > bv) || (av == bv && ai < bi);
+}
+
+__device__ __forceinline__ void insert_sorted_warp_topk(int2* list, int k, float v, int id,
+                                                        float& kth_v, int& kth_i, int lane) {
+    if (lane == 0) {
+        int pos = k - 1;
+        while (pos > 0) {
+            const int2 prev = list[pos - 1];
+            const float pv = __int_as_float(prev.y);
+            const int pi = prev.x;
+            if (better_cand(v, id, pv, pi)) {
+                list[pos] = prev;
+                --pos;
+            } else {
+                break;
+            }
+        }
+        list[pos] = make_int2(id, __float_as_int(v));
+        const int2 tail = list[k - 1];
+        kth_i = tail.x;
+        kth_v = __int_as_float(tail.y);
+    }
+    strata::core::hip_lds_wait();
+    kth_i = shfl_bcast0_i32(kth_i);
+    kth_v = __int_as_float(shfl_bcast0_i32(__float_as_int(kth_v)));
+}
+
+__device__ __forceinline__ void flush_warp_candidates4(float (&sv_lane)[4], int (&si_lane)[4],
+                                                       int2* warp_list, int k, int n_vocab,
+                                                       float& kth_v, int& kth_i, int lane) {
+    while (true) {
+        float bv = neg_inf_f32();
+        int bi = n_vocab;
+        int best_slot = -1;
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            if (si_lane[s] < n_vocab && better_cand(sv_lane[s], si_lane[s], kth_v, kth_i) &&
+                better_cand(sv_lane[s], si_lane[s], bv, bi)) {
+                bv = sv_lane[s];
+                bi = si_lane[s];
+                best_slot = s;
+            }
+        }
+        if (!warp_any_nonzero(best_slot >= 0 ? 1u : 0u)) break;
+        warp_reduce_first_xor(bv, bi);
+        if (bi >= n_vocab || !better_cand(bv, bi, kth_v, kth_i)) break;
+        insert_sorted_warp_topk(warp_list, k, bv, bi, kth_v, kth_i, lane);
+        if (best_slot >= 0 && si_lane[best_slot] == bi) {
+            si_lane[best_slot] = n_vocab;
+            sv_lane[best_slot] = neg_inf_f32();
+        }
+    }
+}
+
+template <bool NT>
+__global__ void STRATA_SAMPLER_LAUNCH_BOUNDS(kSpThreads, 4)
+sampler_wave32_singlepass_topk_kernel(const float* __restrict__ logits, int n_vocab,
+                                      const int* __restrict__ history, int history_len,
+                                      const SamplerParams p, int* __restrict__ out) {
+    const int t = (int) blockIdx.x;
+    const int warp = (int) (threadIdx.x >> 5);
+    const int lane = (int) (threadIdx.x & (kWarpSize - 1));
+    const float* l = logits + (size_t) t * n_vocab;
+
+    int hlen = 0;
+    const int* hrow = penalty_window_row(history, history_len, t, p.penalty_last_n, hlen);
+    extern __shared__ __align__(16) unsigned int penal_bits[];
+    const bool use_bits = init_vocab_penalty_bitmap(penal_bits, n_vocab, hrow, hlen);
+
+    const int k = sampled_k(p.top_k, n_vocab);
+    __shared__ __align__(16) int2 s_warp_topk[kSpWarps][kSelMax];
+    __shared__ __align__(16) int sel_ids[kSelMax];
+    __shared__ __align__(16) float sel_logit[kSelMax];
+    __shared__ __align__(16) double ex[kSelMax];
+
+    for (int i = lane; i < k; i += kWarpSize) {
+        s_warp_topk[warp][i] = make_int2(n_vocab, kNegInfBits);
+    }
+    strata::core::hip_lds_wait();
+
+    float kth_v = neg_inf_f32();
+    int kth_i = n_vocab;
+    const bool vec4_ok = (p.logit_bias == nullptr) && (((uintptr_t) l & 15u) == 0u) && (n_vocab >= 4);
+
+    if (vec4_ok) {
+        const float4* l4 = reinterpret_cast<const float4*>(l);
+        const int n4 = n_vocab >> 2;
+        for (int idx_base = warp * kWarpSize; idx_base < n4; idx_base += kSpThreads) {
+            const int idx = idx_base + lane;
+            float sv_lane[4] = {neg_inf_f32(), neg_inf_f32(), neg_inf_f32(), neg_inf_f32()};
+            int si_lane[4] = {n_vocab, n_vocab, n_vocab, n_vocab};
+            unsigned has_cand = 0u;
+            if (idx < n4) {
+                const float4 q = sampler_ld_f4<NT>(l4 + idx);
+                const int v = idx << 2;
+                sv_lane[0] = q.x; sv_lane[1] = q.y; sv_lane[2] = q.z; sv_lane[3] = q.w;
+                si_lane[0] = v;   si_lane[1] = v + 1; si_lane[2] = v + 2; si_lane[3] = v + 3;
+                if (use_bits) {
+                    const unsigned nib = (penal_bits[v >> 5] >> (v & 31)) & 0xFu;
+                    if (warp_any_nonzero(nib)) {
+                        if (nib & 1u) sv_lane[0] = apply_penalties(sv_lane[0], known_hit_count(hrow, hlen, v, p.penalty_freq), p);
+                        if (nib & 2u) sv_lane[1] = apply_penalties(sv_lane[1], known_hit_count(hrow, hlen, v + 1, p.penalty_freq), p);
+                        if (nib & 4u) sv_lane[2] = apply_penalties(sv_lane[2], known_hit_count(hrow, hlen, v + 2, p.penalty_freq), p);
+                        if (nib & 8u) sv_lane[3] = apply_penalties(sv_lane[3], known_hit_count(hrow, hlen, v + 3, p.penalty_freq), p);
+                    }
+                }
+                has_cand = (better_cand(sv_lane[0], si_lane[0], kth_v, kth_i) ||
+                            better_cand(sv_lane[1], si_lane[1], kth_v, kth_i) ||
+                            better_cand(sv_lane[2], si_lane[2], kth_v, kth_i) ||
+                            better_cand(sv_lane[3], si_lane[3], kth_v, kth_i)) ? 1u : 0u;
+            }
+            if (warp_any_nonzero(has_cand)) {
+                flush_warp_candidates4(sv_lane, si_lane, &s_warp_topk[warp][0], k, n_vocab, kth_v, kth_i, lane);
+            }
+        }
+        const int tail_start = n4 << 2;
+        if (tail_start < n_vocab && warp == 0) {
+            const int v = tail_start + lane;
+            float sv_lane[4] = {neg_inf_f32(), neg_inf_f32(), neg_inf_f32(), neg_inf_f32()};
+            int si_lane[4] = {n_vocab, n_vocab, n_vocab, n_vocab};
+            unsigned has_cand = 0u;
+            if (v < n_vocab) {
+                sv_lane[0] = apply_penalties(l[v], bitmap_hit_count(use_bits, penal_bits, hrow, hlen, v, p.penalty_freq), p);
+                si_lane[0] = v;
+                has_cand = better_cand(sv_lane[0], si_lane[0], kth_v, kth_i) ? 1u : 0u;
+            }
+            if (warp_any_nonzero(has_cand)) {
+                flush_warp_candidates4(sv_lane, si_lane, &s_warp_topk[0][0], k, n_vocab, kth_v, kth_i, lane);
+            }
+        }
+    } else {
+        for (int v_base = warp * kWarpSize; v_base < n_vocab; v_base += kSpThreads) {
+            const int v = v_base + lane;
+            float sv_lane[4] = {neg_inf_f32(), neg_inf_f32(), neg_inf_f32(), neg_inf_f32()};
+            int si_lane[4] = {n_vocab, n_vocab, n_vocab, n_vocab};
+            unsigned has_cand = 0u;
+            if (v < n_vocab) {
+                const float raw = p.logit_bias ? l[v] + p.logit_bias[v] : l[v];
+                sv_lane[0] = apply_penalties(raw, bitmap_hit_count(use_bits, penal_bits, hrow, hlen, v, p.penalty_freq), p);
+                si_lane[0] = v;
+                has_cand = better_cand(sv_lane[0], si_lane[0], kth_v, kth_i) ? 1u : 0u;
+            }
+            if (warp_any_nonzero(has_cand)) {
+                flush_warp_candidates4(sv_lane, si_lane, &s_warp_topk[warp][0], k, n_vocab, kth_v, kth_i, lane);
+            }
+        }
+    }
+
+    STRATA_HIP_LDS_BARRIER();
+    if (warp != 0) return;
+    warp_merge_direct(&s_warp_topk[0][0], kSpWarps, kSelMax, k, n_vocab, sel_ids, sel_logit);
+    sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex);
+}
+
 __global__ void STRATA_SAMPLER_LAUNCH_BOUNDS(kSplitWarps * kWarpSize, 4)
 sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history,
                           int history_len, const SamplerParams p, int k, int n_blocks, int2* __restrict__ cand) {
@@ -752,6 +983,7 @@ sampler_split_part_kernel_plain(const float* __restrict__ logits, int n_vocab, i
 
 // Dedicated Wave32 greedy part kernel: float4 vectorized scan, 32 B LDS (vs 2.6 KiB in split_part_body),
 // zero register array staging, bit-exact NaN/+inf/-inf/lowest-ID tie-breaking.
+template <bool NT = false>
 __global__ void STRATA_SAMPLER_LAUNCH_BOUNDS(kSplitWarps * kWarpSize, 4)
 sampler_greedy_part_kernel(const float* __restrict__ logits, int n_vocab, int n_blocks, int2* __restrict__ cand) {
     const int t = (int) blockIdx.y;
@@ -766,7 +998,7 @@ sampler_greedy_part_kernel(const float* __restrict__ logits, int n_vocab, int n_
             const int hi4 = hi & ~3;
             const float4* l4 = reinterpret_cast<const float4*>(l);
             for (int v4 = (lo >> 2) + lane; v4 < (hi4 >> 2); v4 += kWarpSize) {
-                const float4 q = __ldg(l4 + v4);
+                const float4 q = sampler_ld_f4<NT>(l4 + v4);
                 const int base = v4 << 2;
                 if (q.x > bv) { bv = q.x; bi = base; }
                 if (q.y > bv) { bv = q.y; bi = base + 1; }
@@ -1057,8 +1289,7 @@ spec_verify_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_voca
 enum class SampledPath { Split, OneBlock, Old };
 
 bool env_flag(const char* name) {
-    const char* e = std::getenv(name);
-    return e != nullptr && *e != '\0' && std::strcmp(e, "0") != 0;
+    return sampler_parse_env_tristate(name) == 1;
 }
 
 bool gumbel_env() {
@@ -1124,13 +1355,23 @@ bool try_greedy_split(const float* logits, int rows, int vocab, const SamplerPar
                   greedy_split::max_rows == kSplitMaxRows && kSplitMaxBlocks == 2 * kWarpSize);
     if (!stream) return false;
     const int blocks = greedy_split::blocks(rows, vocab, p.penalty_last_n, p.logit_bias != nullptr);
-    if (!blocks || !greedy_split::requested(std::getenv("STRATA_ARGMAX_MULTI")) ||
+    const int multi_env = sampler_parse_env_tristate("STRATA_ARGMAX_MULTI");
+    const bool multi_req = (multi_env >= 0) ? (multi_env == 1)
+                                            : (sampler_ple_roofline_enabled() ||
+                                               greedy_split::requested(std::getenv("STRATA_ARGMAX_MULTI")));
+    if (!blocks || !multi_req ||
         stream_capturing(stream) || !greedy_split_device() || !multi_block_head_ops()) return false;
     int2* scratch = split_scratch(stream, (size_t) rows * blocks);
     if (!scratch) return false;
 
-    sampler_greedy_part_kernel<<<dim3(blocks, rows), kSplitWarps * kWarpSize, 0, (cudaStream_t) stream>>>(
-        logits, vocab, blocks, scratch);
+    const bool use_nt = sampler_ple_roofline_enabled() && ((size_t) vocab * sizeof(float) >= 262144u);
+    if (use_nt) {
+        sampler_greedy_part_kernel<true><<<dim3(blocks, rows), kSplitWarps * kWarpSize, 0, (cudaStream_t) stream>>>(
+            logits, vocab, blocks, scratch);
+    } else {
+        sampler_greedy_part_kernel<false><<<dim3(blocks, rows), kSplitWarps * kWarpSize, 0, (cudaStream_t) stream>>>(
+            logits, vocab, blocks, scratch);
+    }
     check_launch("sample_tokens greedy split");
     sampler_greedy_merge_kernel<<<rows, kWarpSize, 0, (cudaStream_t) stream>>>(scratch, blocks, vocab, out);
     check_launch("sample_tokens greedy merge");
@@ -1249,8 +1490,8 @@ static bool launch_split(const float* logits, int n_tokens, int n_vocab, const i
 #if defined(STRATA_USE_HIP)
     bool plain_enabled = false;
     if (p.penalty_last_n <= 0 && !p.logit_bias) {
-        const char* plain_val = std::getenv("STRATA_SAMPLER_PLAIN");
-        plain_enabled = plain_val != nullptr && std::strcmp(plain_val, "1") == 0;
+        const int plain_st = sampler_parse_env_tristate("STRATA_SAMPLER_PLAIN");
+        plain_enabled = (plain_st >= 0) ? (plain_st == 1) : sampler_ple_roofline_enabled();
     }
     if (plain_enabled) {
         sampler_split_part_kernel_plain<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * kWarpSize, 0,
@@ -1295,8 +1536,8 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
 #if !defined(__HIPCC__)
         bool used_cluster = false;
         if (shmem == 0 && !p.logit_bias) {
-            const char* v_multi = std::getenv("STRATA_ARGMAX_MULTI");
-            const bool multi = !v_multi || std::atoi(v_multi) != 0;
+            const int multi_st = sampler_parse_env_tristate("STRATA_ARGMAX_MULTI");
+            const bool multi = (multi_st != 0);
             used_cluster = multi && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream);
         }
         if (!used_cluster) {
@@ -1319,12 +1560,26 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
             sampler_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
                 logits, n_vocab, n_tokens, history, history_len, p, out);
         } else if (!launch_split(logits, n_tokens, n_vocab, history, history_len, p, out, stream, path)) {
-            sampler_one_block_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
-                logits, n_vocab, history, history_len, p, out);
+            if (sampler_ple_roofline_enabled() && path != SampledPath::OneBlock) {
+                const bool use_nt = ((size_t) n_vocab * sizeof(float) >= 262144u);
+                if (use_nt) {
+                    sampler_wave32_singlepass_topk_kernel<true><<<(unsigned) n_tokens, kSpThreads, shmem, (cudaStream_t) stream>>>(
+                        logits, n_vocab, history, history_len, p, out);
+                } else {
+                    sampler_wave32_singlepass_topk_kernel<false><<<(unsigned) n_tokens, kSpThreads, shmem, (cudaStream_t) stream>>>(
+                        logits, n_vocab, history, history_len, p, out);
+                }
+            } else {
+                sampler_one_block_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
+                    logits, n_vocab, history, history_len, p, out);
+            }
         }
     }
     check_launch("sample_tokens");
-    if (stream == nullptr) cudaDeviceSynchronize();
+    if (stream == nullptr) {
+        if (sampler_ple_roofline_enabled()) (void) cudaStreamSynchronize(nullptr);
+        else (void) cudaDeviceSynchronize();
+    }
 }
 
 size_t coupled_draft_scratch_bytes(int nv) {
@@ -1378,7 +1633,9 @@ static bool sample_tokens_spec_impl(const float* logits, int n_tokens, int n_voc
         std::exit(1);
     }
     if (stream == nullptr) {
-        const cudaError_t sync = cudaDeviceSynchronize();
+        const cudaError_t sync = sampler_ple_roofline_enabled()
+                                     ? cudaStreamSynchronize(nullptr)
+                                     : cudaDeviceSynchronize();
         if constexpr (Augmented) { if (sync != cudaSuccess) return false; }
     }
     return true;

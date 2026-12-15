@@ -3,6 +3,8 @@
 // ROCm 10.2 (gfx1101) 64-bit warp-mask portability without HIP Graphs.
 // R37 Lane 08: vectorized float4/uint4 loads/stores, 2-groups-per-Wave32 DPP append, 16-wide & 8-wide
 // gather on gfx1101, non-temporal cold KV loads & host-mirror NT stores, lock-free atomic env cache.
+// Wave 2 Lane 6: STRATA_GFX11_KV_BANDWIDTH_OPT (default ON on gfx1101 via lock-free std::atomic + std::strtol),
+// safe bound_ctrl=true half-wave DPP max reduction, MALL-aware hot temporal vs cold NT streaming.
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_mall_hint.hpp"
@@ -17,6 +19,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #if defined(STRATA_KV_FP8) && STRATA_KV_FP8
 #error "STRATA_KV_FP8=1 is forbidden: KV FP8 is permanently disabled by Round 3 invariant."
@@ -97,6 +100,29 @@ __device__ __forceinline__ void kvq8_nt_store(T* ptr, T val) {
 #endif
 }
 
+// Safe 16-lane half-wave non-negative max reduction (lanes 0..15 and 16..31 independently).
+// Uses bound_ctrl=true with old=0 (+0.0f identity for fmaxf over fabsf inputs) so inactive
+// lanes can never corrupt the group scale.
+__device__ __forceinline__ float kvq8_dpp_halfwave_max_f32(float amax) {
+#if STRATA_HIP_DEVICE_WAVE32 && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)
+    int bits = __float_as_int(amax);
+    amax = fmaxf(amax, __int_as_float(__builtin_amdgcn_update_dpp(0, bits, 0x168, 0xF, 0xF, true)));
+    bits = __float_as_int(amax);
+    amax = fmaxf(amax, __int_as_float(__builtin_amdgcn_update_dpp(0, bits, 0x164, 0xF, 0xF, true)));
+    bits = __float_as_int(amax);
+    amax = fmaxf(amax, __int_as_float(__builtin_amdgcn_update_dpp(0, bits, 0x162, 0xF, 0xF, true)));
+    bits = __float_as_int(amax);
+    amax = fmaxf(amax, __int_as_float(__builtin_amdgcn_update_dpp(0, bits, 0x161, 0xF, 0xF, true)));
+    return amax;
+#else
+    amax = fmaxf(amax, strata::core::wave32_shfl_xor_f32<8>(amax));
+    amax = fmaxf(amax, strata::core::wave32_shfl_xor_f32<4>(amax));
+    amax = fmaxf(amax, strata::core::wave32_shfl_xor_f32<2>(amax));
+    amax = fmaxf(amax, strata::core::wave32_shfl_xor_f32<1>(amax));
+    return amax;
+#endif
+}
+
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -129,19 +155,55 @@ __device__ __forceinline__ int8_t quantize_q8_elem(float x, float sf, bool valid
     return static_cast<int8_t>(q);
 }
 
+inline long kvq8_strtol_env(const char* name, long fallback) noexcept {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return fallback;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    return (end != v && *end == '\0') ? parsed : fallback;
+}
+
+// Lock-free per-device gfx1101 Wave32 detection cache (0=unknown, 1=other, 2=gfx1101 Wave32).
+inline bool kvq8_is_gfx1101_wave32_device() noexcept {
+    static std::atomic<int> dev_state[64]{};
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int st = dev_state[dev].load(std::memory_order_acquire);
+    if (st == 0) {
+        bool ok = false;
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+            ok = (prop.warpSize == 32 && std::strstr(prop.gcnArchName, "gfx1101") != nullptr);
+        } else {
+            (void) cudaGetLastError();
+        }
+#endif
+        st = ok ? 2 : 1;
+        dev_state[dev].store(st, std::memory_order_release);
+    }
+    return st == 2;
+}
+
+// STRATA_GFX11_KV_BANDWIDTH_OPT: default ON on gfx1101 Wave32, OFF elsewhere unless explicitly > 0.
+// Lock-free std::atomic device cache + dynamic std::strtol parsing (never static const getenv / atoi).
+inline bool kvq8_gfx11_bandwidth_opt_enabled() noexcept {
+    const long env = kvq8_strtol_env("STRATA_GFX11_KV_BANDWIDTH_OPT", -1L);
+    if (env == 0L) return false;
+    if (env > 0L) return true;
+    return kvq8_is_gfx1101_wave32_device();
+}
+
 // Lock-free atomic env parser for STRATA_Q8_GATHER_WIDE (default ON = 1; =0 disables wide/x16 gather for A/B).
 bool q8_gather_wide_enabled() noexcept {
     static std::atomic<int> cached{-1};
     int v = cached.load(std::memory_order_acquire);
     if (v < 0) {
-        const char* e = std::getenv("STRATA_Q8_GATHER_WIDE");
-        if (e == nullptr || e[0] == '\0') {
-            v = 1;
-        } else {
-            char* end = nullptr;
-            const long parsed = std::strtol(e, &end, 10);
-            v = (end != e && parsed == 0) ? 0 : 1;
-        }
+        const long parsed = kvq8_strtol_env("STRATA_Q8_GATHER_WIDE", 1L);
+        v = (parsed == 0L) ? 0 : 1;
         cached.store(v, std::memory_order_release);
     }
     return v != 0;
@@ -149,15 +211,21 @@ bool q8_gather_wide_enabled() noexcept {
 
 // Cold-KV MALL policy for kv_gather_q8_step:
 // - Hot sets (<= 52 MiB safe cap): always cached (__ldg) so active KV stays in 64 MiB MALL.
-// - Cold sets (> 52 MiB): on gfx1101 (__HIP_PLATFORM_AMD__), default ON to prevent long-context
-//   KV gathers from evicting hot weights from 64 MiB MALL unless STRATA_UNIVERSAL_KV_MALL_HINT=0;
-//   on CUDA, follows kv_mall_stream_nt(kv_bytes).
+// - Cold sets (> 52 MiB): on gfx1101 (__HIP_PLATFORM_AMD__) when STRATA_GFX11_KV_BANDWIDTH_OPT is on,
+//   default ON to prevent long-context KV gathers from evicting hot weights from 64 MiB MALL unless
+//   STRATA_UNIVERSAL_KV_MALL_HINT=0; otherwise follows kv_mall_stream_nt(kv_bytes).
 bool kv_q8_nt_stream_on(uint64_t kv_bytes) noexcept {
     if (kv_bytes <= kUniversalKvMallSafeCapBytes) return false;
 #if defined(__HIP_PLATFORM_AMD__)
-    const char* e = std::getenv(kEnvUniversalKvMallHint);
-    if (e == nullptr || e[0] == '\0') return true;
-    return !(e[0] == '0' || e[0] == 'f' || e[0] == 'F' || e[0] == 'n' || e[0] == 'N');
+    if (kvq8_gfx11_bandwidth_opt_enabled()) {
+        const long hint = kvq8_strtol_env(kEnvUniversalKvMallHint, -1L);
+        if (hint == 0L) return false;
+        if (hint > 0L) return true;
+        const char* e = std::getenv(kEnvUniversalKvMallHint);
+        if (e == nullptr || e[0] == '\0') return true;
+        return !(e[0] == '0' || e[0] == 'f' || e[0] == 'F' || e[0] == 'n' || e[0] == 'N');
+    }
+    return kv_mall_stream_nt(kv_bytes);
 #else
     return kv_mall_stream_nt(kv_bytes);
 #endif
@@ -235,9 +303,9 @@ kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
     }
 }
 
-// R37 Lane 08: Vectorized 2-groups-per-Wave32 (32 threads) append kernel for head_dim % 128 == 0.
-// Each thread loads float4 (16B, global_load_b128), runs a 4-step 16-lane Wave32 DPP max reduction
-// (zero LDS, zero barrier, zero permlanex16), and stores packed uint32_t (128B coalesced per Wave32).
+// R37 Lane 08 + Wave 2 Lane 6: Vectorized 2-groups-per-Wave32 (32 threads) append kernel for head_dim % 128 == 0.
+// Each thread loads float4 (16B, global_load_b128), runs a safe 4-step 16-lane Wave32 DPP max reduction
+// (bound_ctrl=true, zero LDS, zero barrier, zero permlanex16), and stores packed uint32_t (128B coalesced per Wave32).
 // Halves launched grid blocks vs 2-wide and is bit-exact (fmaxf over finite non-negative values is associative).
 template <bool MULTI = false>
 __global__ void __launch_bounds__(32, 8)
@@ -269,11 +337,7 @@ kv_append_q8_x4_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
     const float x2 = sanitize_finite(v4.z);
     const float x3 = sanitize_finite(v4.w);
     // 16-lane half-wave DPP max reduction (XOR 8 -> 4 -> 2 -> 1 stays strictly inside lanes 0..15 / 16..31).
-    float amax = fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3)));
-    amax = fmaxf(amax, strata::core::wave32_shfl_xor_f32<8>(amax));
-    amax = fmaxf(amax, strata::core::wave32_shfl_xor_f32<4>(amax));
-    amax = fmaxf(amax, strata::core::wave32_shfl_xor_f32<2>(amax));
-    amax = fmaxf(amax, strata::core::wave32_shfl_xor_f32<1>(amax));
+    const float amax = kvq8_dpp_halfwave_max_f32(fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3))));
     const uint16_t sbits = f16_from_f32(clamp_q8_scale(amax / 127.0f));
     const float sf = f32_from_f16(sbits);
     const bool valid_sf = (sf > 0.0f && isfinite(sf));
@@ -417,7 +481,7 @@ kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const int8_t* __restric
     reinterpret_cast<uint4*>(v_scratch)[dst] = vo;
 }
 
-// R37 Lane 08: One thread = 16 consecutive values of one cell and head:
+// R37 Lane 08 + Wave 2 Lane 6: One thread = 16 consecutive values of one cell and head:
 // single 16-byte uint4 load (global_load_b128, NT on cold KV) + two 16-byte uint4 stores (global_store_b128).
 // Cuts ids/table/scale loads and launched blocks by 4x vs 4-wide (2x vs 8-wide); bit-exact Delta-KLD = 0.0.
 template <bool NT_STREAM = false>
@@ -512,7 +576,7 @@ void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_
                        const int32_t* step, const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
                        const KvHostPools* host) {
     validate(s, "kv_append_q8");
-    if (can_append_x4(k_q, v_q, kcur, vcur, s, host)) {
+    if (kvq8_gfx11_bandwidth_opt_enabled() && can_append_x4(k_q, v_q, kcur, vcur, s, host)) {
         const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / (2 * KV_Q8_GROUP)), 2);
         kv_append_q8_x4_kernel<<<grid, 32, 0, (cudaStream_t) stream>>>(
             k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
@@ -536,7 +600,7 @@ void kv_append_q8_steps(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v
         std::fprintf(stderr, "kv_q8: kv_append_q8 (steps): n_tok %d exceeds max gridDim.z/2 (32767)\n", n_tok);
         std::exit(1);
     }
-    if ((cur_stride & 3) == 0 && can_append_x4(k_q, v_q, kcur, vcur, s, host)) {
+    if (kvq8_gfx11_bandwidth_opt_enabled() && (cur_stride & 3) == 0 && can_append_x4(k_q, v_q, kcur, vcur, s, host)) {
         const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / (2 * KV_Q8_GROUP)), (unsigned) (2 * n_tok));
         kv_append_q8_x4_kernel<true><<<grid, 32, 0, (cudaStream_t) stream>>>(
             k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
@@ -569,13 +633,13 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
         return (unsigned) blocks_ll;
     };
 #if defined(__HIP_PLATFORM_AMD__)
-    if (q8_gather_wide_enabled()) {
+    if (q8_gather_wide_enabled() && kvq8_gfx11_bandwidth_opt_enabled()) {
         const bool align16 =
             (((reinterpret_cast<uintptr_t>(k_q) | reinterpret_cast<uintptr_t>(v_q) |
                reinterpret_cast<uintptr_t>(k_scratch) | reinterpret_cast<uintptr_t>(v_scratch)) & 15u) == 0u);
         const long long total_x16 = max_ids * s.n_head_kv * (s.head_dim / 16);
-        // Prefer 16-wide (uint4 load -> 2x uint4 store) once there are enough threads to saturate 60 CUs.
-        if (align16 && total_x16 >= 60LL * 128LL) {
+        // Prefer 16-wide (uint4 load -> 2x uint4 store) once there are >= 2 waves/CU across 60 CUs.
+        if (align16 && total_x16 >= 60LL * 64LL) {
             const unsigned blocks = calc_blocks(16, "kv_gather_q8 x16");
             (nt_stream ? kv_gather_q8_x16_kernel<true> : kv_gather_q8_x16_kernel<false>)<<<blocks, 256, 0, (cudaStream_t) stream>>>(
                 k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,

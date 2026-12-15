@@ -143,7 +143,7 @@ void mtp_list_nodes(cudaGraph_t graph, const char* what) {
 
 bool mtp_qfuse_hc_on() {
     // Only STRATA_QFUSE_HC (evaluated dynamically): gfx1101 keeps separate quantize unless explicitly enabled.
-    if (const char* v = std::getenv("STRATA_QFUSE_HC")) return std::atoi(v) != 0;
+    if (std::getenv("STRATA_QFUSE_HC") != nullptr) return env_flag_strtol("STRATA_QFUSE_HC", false);
 #if defined(STRATA_USE_HIP)
     static std::atomic<int> per_dev[64]{};
     int dev = 0;
@@ -192,34 +192,43 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
     const void* wp_fc_hidden = wq("fc_hidden.weight", wt_fc_hidden);
     try {
         // ---- the two input branches
-        const WeightRef* we = wt_->find("token_embd.weight");
-        if (!we) { err = "mtp: token_embd.weight is missing"; return false; }
+        // Priority S fast-path: when consecutive accepted round matches the speculative prefix and
+        // validated hidden/norm intermediates (`e2_`, `h2_`) are cached in eager fast-path, skip
+        // redundant embedding + hidden norm/re-projections (draft-only; target verifier untouched).
+        const bool reuse_row0 = reuse_front_row0_ && T == 1 && row0 == 0 &&
+                                reuse_state_.valid && reuse_state_.norm_hidden_cached && reuse_state_.emb_proj_cached;
         g_mp.stamp(0, cs);
-        if (const NativeEmbed* ne = native_embed()) {   // plan v0.3 P6: the GGUF-form table
-            ne->gather_dev(tok_, T, emb_, cs);
-        } else {
-            if (we->code_bits <= 0 || we->code_bits > 8 || (8 / we->code_bits) == 0 || we->group_elems <= 0) {
-                err = "mtp: invalid token_embd quantization parameters";
-                return false;
+        if (!reuse_row0) {
+            const WeightRef* we = wt_->find("token_embd.weight");
+            if (!we) { err = "mtp: token_embd.weight is missing"; return false; }
+            if (const NativeEmbed* ne = native_embed()) {   // plan v0.3 P6: the GGUF-form table
+                ne->gather_dev(tok_, T, emb_, cs);
+            } else {
+                if (we->code_bits <= 0 || we->code_bits > 8 || (8 / we->code_bits) == 0 || we->group_elems <= 0) {
+                    err = "mtp: invalid token_embd quantization parameters";
+                    return false;
+                }
+                const auto* codes = (const uint8_t*) we->data;
+                const auto* scales = (const float*) (codes + we->codes_bytes);
+                const auto* offsets = we->has_offset ? (const float*) (codes + we->codes_bytes + we->scales_bytes) : nullptr;
+                embedding_gather_dev(codes, scales, offsets, tok_, T, we->ne0, we->code_bits, we->code_bias, we->group_elems,
+                                     (uint64_t) (we->ne0 / (8 / we->code_bits)), (uint64_t) (we->ne0 / we->group_elems), emb_, cs);
             }
-            const auto* codes = (const uint8_t*) we->data;
-            const auto* scales = (const float*) (codes + we->codes_bytes);
-            const auto* offsets = we->has_offset ? (const float*) (codes + we->codes_bytes + we->scales_bytes) : nullptr;
-            embedding_gather_dev(codes, scales, offsets, tok_, T, we->ne0, we->code_bits, we->code_bias, we->group_elems,
-                                 (uint64_t) (we->ne0 / (8 / we->code_bits)), (uint64_t) (we->ne0 / we->group_elems), emb_, cs);
-        }
-        native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
-        native_quantize_q8_1(en_, xq_, (int) N, T, cs);
-        native_mmvq(wt_fc_embedding, wp_fc_embedding, xq_, e2_, (int) N, (int) N, T, cs);
-        g_mp.stamp(1, cs);
-        if (hnorm_stream_)   // --mtp-hnorm stream: one RMS per stream, each scaled by its slice of the weight
-            native_qsa_rms_norm_grouped(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, (int) HC, (int) (T * HC), EPS, cs);
-        else
-            native_qsa_rms_norm_weighted(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
-        for (int c0 = 0; c0 < T * HC; c0 += 8) {
-            const int nc = (int) std::min<int64_t>(8, T * HC - c0);
-            native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
-            native_mmvq(wt_fc_hidden, wp_fc_hidden, xq_, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
+            native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
+            native_quantize_q8_1(en_, xq_, (int) N, T, cs);
+            native_mmvq(wt_fc_embedding, wp_fc_embedding, xq_, e2_, (int) N, (int) N, T, cs);
+            g_mp.stamp(1, cs);
+            if (hnorm_stream_)   // --mtp-hnorm stream: one RMS per stream, each scaled by its slice of the weight
+                native_qsa_rms_norm_grouped(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, (int) HC, (int) (T * HC), EPS, cs);
+            else
+                native_qsa_rms_norm_weighted(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
+            for (int c0 = 0; c0 < T * HC; c0 += 8) {
+                const int nc = (int) std::min<int64_t>(8, T * HC - c0);
+                native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
+                native_mmvq(wt_fc_hidden, wp_fc_hidden, xq_, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
+            }
+        } else {
+            g_mp.stamp(1, cs);
         }
         add_streams_broadcast(h2_, e2_, R_, N, (int) HC, T, cs);
         g_mp.stamp(2, cs);
@@ -414,15 +423,13 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         if (q8_mlp && T == 1) nsw.x_q8_1 = native_experts_ ? hit_xq_ : xq_;
         const SForm none{};
         const bool need_bf16_x = !shared_expert_native_bf16_enabled();
-        const char* fuse_head_gr_env = std::getenv("STRATA_FUSE_HEAD_GR");
-        const bool fuse_head_gr = fuse_head_gr_env != nullptr && std::atoi(fuse_head_gr_env) != 0;
+        const bool fuse_head_gr = env_flag_strtol("STRATA_FUSE_HEAD_GR", false);
         const bool head_mix_multi_on = mtp_head_mix_multi_on();
         // the shared expert only reads mixed_ / xq_ and writes shared_: a branch beside the router and the routed
         // experts, joined before the combine (CUDA; HIP keeps one stream: STRATA_MTP_SHARED_BRANCH=0 does too)
         const bool branch_on = [&]() -> bool {
             if (side_ == nullptr || sh_fork_ == nullptr || sh_join_ == nullptr) return false;
-            const char* v = std::getenv("STRATA_MTP_SHARED_BRANCH");
-            return v != nullptr && std::atoi(v) != 0;
+            return env_flag_strtol("STRATA_MTP_SHARED_BRANCH", false);
         }();
         cudaStream_t sh_cs = cs;
         if (branch_on) {

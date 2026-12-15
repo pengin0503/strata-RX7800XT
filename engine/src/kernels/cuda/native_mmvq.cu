@@ -52,6 +52,9 @@ namespace strata::kernels {
 bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+bool rdna_mmvq_superfuse_enabled();
+unsigned rdna_superfuse_mmvq(const NativeMmvqProjection* p, int count, const void* xq,
+                             int n_in, int ncols, void* stream);
 
 #include "native_mmvq_quant_single.cuh"
 #include "native_mmvq_multi.cuh"
@@ -569,8 +572,20 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
 }
 
 static int dense_i8_tc_min_t() {
-    const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
-    return (e != nullptr && e[0] != '\0' && !mmvq_env_disabled(e)) ? std::max(1, std::atoi(e)) : 9;
+    static std::atomic<int> cached{-1};
+    int val = cached.load(std::memory_order_acquire);
+    if (val < 0) {
+        const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
+        if (e != nullptr && e[0] != '\0' && !mmvq_env_disabled(e)) {
+            char* end = nullptr;
+            const long parsed = std::strtol(e, &end, 10);
+            val = (end != e && parsed >= 1) ? static_cast<int>(parsed) : 9;
+        } else {
+            val = 9;
+        }
+        cached.store(val, std::memory_order_release);
+    }
+    return val;
 }
 
 #include "native_mmvq_fused.cuh"

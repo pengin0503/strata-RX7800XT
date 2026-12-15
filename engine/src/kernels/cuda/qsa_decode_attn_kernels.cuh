@@ -353,7 +353,8 @@ template <bool SWIZZLE>
 __device__ __forceinline__ void stage_q_and_srow(const float* __restrict__ q, const QsaAttnPools& p,
                                                  const int32_t* __restrict__ ids, int kvh, int n_kv_heads,
                                                  int page_size, int c0, int n_here, int t,
-                                                 float (&sq)[G][HD], long long (&srow)[CHUNK]) {
+                                                 float (&sq)[G][HD], long long (&srow)[CHUNK],
+                                                 bool identity_ids = false) {
     const float* q_kvh = q + (size_t) (kvh * G) * HD;
     if ((HD % 4 == 0) && ((reinterpret_cast<uintptr_t>(q_kvh) & 15u) == 0u)) {
         const float4* q4 = reinterpret_cast<const float4*>(q_kvh);
@@ -374,7 +375,7 @@ __device__ __forceinline__ void stage_q_and_srow(const float* __restrict__ q, co
     if (t < CHUNK) {
         long long r = -1;
         if (t < n_here) {
-            const int cell = __ldg(ids + c0 + t);
+            const int cell = identity_ids ? (c0 + t) : __ldg(ids + c0 + t);
             if (cell >= 0) {
                 const bool ps4 = (page_size == 4);
                 const int blk = ps4 ? (cell >> 2) : (cell / page_size);
@@ -391,12 +392,14 @@ __device__ __forceinline__ void stage_q_and_srow(const float* __restrict__ q, co
 // (the body is a device function so the batch window's rows kernel below can run it over each query's own pools without
 // the default kernel's signature, or the function-pointer types the pre-sm_75 / HIP selections build, changing)
 template <int KV_MODE, bool LANE_CELL, bool QUERY_SWIZZLE, bool REDUCE12, bool NT_KV = false>
-__device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, QsaAttnPools p,
-                                                const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
-                                                int n_kv_heads, int page_size, float scale,
-                                                float* __restrict__ part_acc, float* __restrict__ part_m,
-                                                float* __restrict__ part_l, int n_chunks, int cap,
-                                                long long scratch_stride) {
+__device__ __forceinline__ void attn_chunk_body(
+    const float* __restrict__ q, QsaAttnPools p,
+    const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
+    int n_kv_heads, int page_size, float scale,
+    float* __restrict__ part_acc, float* __restrict__ part_m,
+    float* __restrict__ part_l, int n_chunks, int cap,
+    long long scratch_stride,
+    const gfx11_qsa_pipe::QsaWave32HandoffMeta* __restrict__ handoff_meta = nullptr) {
     // batched form: query blockIdx.z, with its own q row, selection, step and scratch
     q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
     ids += (size_t) blockIdx.z * (size_t) cap;
@@ -409,7 +412,15 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
     __shared__ __align__(16) long long srow[CHUNK];             // pool row of each cell (page, kv head, slot)
     static_assert(sizeof(sq) + sizeof(sp) + sizeof(srow) <= kGfx1101MaxLdsBytes,
                   "qsa_decode_attn chunk LDS exceeds gfx1101 64 KB/CU");
-    const int n_ids = __ldg(step + kStepWidth);
+    int n_ids = __ldg(step + kStepWidth);
+    bool identity_ids = false;
+    if (handoff_meta != nullptr) {
+        const gfx11_qsa_pipe::QsaWave32HandoffMeta hm = handoff_meta[blockIdx.z];
+        if ((hm.flags & gfx11_qsa_pipe::kQsaHandoffFlagValid) != 0) {
+            n_ids = (hm.active_blocks > 0) ? hm.selected_count : 0;
+            identity_ids = (hm.flags & gfx11_qsa_pipe::kQsaHandoffFlagIdentity) != 0;
+        }
+    }
     const int chunk = blockIdx.x, kvh = blockIdx.y;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int c0 = chunk * CHUNK;
@@ -429,7 +440,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
 #else
     constexpr bool kSqSwizzle = QUERY_SWIZZLE;
 #endif
-    stage_q_and_srow<kSqSwizzle>(q, p, ids, kvh, n_kv_heads, page_size, c0, n_here, t, sq, srow);
+    stage_q_and_srow<kSqSwizzle>(q, p, ids, kvh, n_kv_heads, page_size, c0, n_here, t, sq, srow, identity_ids);
     STRATA_HIP_LDS_BARRIER();
     if constexpr (LANE_CELL) {
         // S25 (STRATA_ATTN_LANECELL=1): thread t scores cell t % 64 for heads 3 (t / 64) .. +2 by itself - the same
@@ -587,46 +598,52 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
 }
 
 template <int KV_MODE, bool LANE_CELL = false, bool QUERY_SWIZZLE = false, bool REDUCE12 = false, bool NT_KV = false>
-__global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_kernel(const float* __restrict__ q, QsaAttnPools p,
-                                                             const int32_t* __restrict__ ids,
-                                                             const int32_t* __restrict__ step, int n_kv_heads,
-                                                             int page_size, float scale, float* __restrict__ part_acc,
-                                                             float* __restrict__ part_m, float* __restrict__ part_l,
-                                                             int n_chunks, int cap = 0, long long scratch_stride = 0) {
-    attn_chunk_body<KV_MODE, LANE_CELL, QUERY_SWIZZLE, REDUCE12, NT_KV>(q, p, ids, step, n_kv_heads, page_size,
-                                                                                  scale, part_acc, part_m, part_l, n_chunks,
-                                                                                  cap, scratch_stride);
+__global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_kernel(
+    const float* __restrict__ q, QsaAttnPools p,
+    const int32_t* __restrict__ ids,
+    const int32_t* __restrict__ step, int n_kv_heads,
+    int page_size, float scale, float* __restrict__ part_acc,
+    float* __restrict__ part_m, float* __restrict__ part_l,
+    int n_chunks, int cap = 0, long long scratch_stride = 0,
+    const gfx11_qsa_pipe::QsaWave32HandoffMeta* __restrict__ handoff_meta = nullptr) {
+    attn_chunk_body<KV_MODE, LANE_CELL, QUERY_SWIZZLE, REDUCE12, NT_KV>(
+        q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
+        n_chunks, cap, scratch_stride, handoff_meta);
 }
 
 // The same blocks for queries of different slots: query blockIdx.z reads its own slot's pools, everything else is
 // attn_chunk_kernel's batched form (qsa_decode_attn_slots).
 template <int KV_MODE, bool LANE_CELL, bool NT_KV = false>
-__global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_slots_kernel(const float* __restrict__ q, QsaAttnSlotPools ps,
-                                                                   const int32_t* __restrict__ ids,
-                                                                   const int32_t* __restrict__ step, int n_kv_heads,
-                                                                   int page_size, float scale,
-                                                                   float* __restrict__ part_acc,
-                                                                   float* __restrict__ part_m,
-                                                                   float* __restrict__ part_l, int n_chunks, int cap,
-                                                                   long long scratch_stride) {
-    attn_chunk_body<KV_MODE, LANE_CELL, false, false, NT_KV>(q, ps.p[blockIdx.z], ids, step, n_kv_heads, page_size,
-                                                                       scale, part_acc, part_m, part_l, n_chunks, cap,
-                                                                       scratch_stride);
+__global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_slots_kernel(
+    const float* __restrict__ q, QsaAttnSlotPools ps,
+    const int32_t* __restrict__ ids,
+    const int32_t* __restrict__ step, int n_kv_heads,
+    int page_size, float scale,
+    float* __restrict__ part_acc,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l, int n_chunks, int cap,
+    long long scratch_stride,
+    const gfx11_qsa_pipe::QsaWave32HandoffMeta* __restrict__ handoff_meta = nullptr) {
+    attn_chunk_body<KV_MODE, LANE_CELL, false, false, NT_KV>(
+        q, ps.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
+        n_chunks, cap, scratch_stride, handoff_meta);
 }
 
 // Batch windows: query blockIdx.z attends over its own slot's pools (rows.p[z]); the default kernel otherwise.
 template <int KV_MODE, bool NT_KV = false>
-__global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_rows_kernel(const float* __restrict__ q, QsaAttnPoolsRows rows,
-                                                                  const int32_t* __restrict__ ids,
-                                                                  const int32_t* __restrict__ step, int n_kv_heads,
-                                                                  int page_size, float scale,
-                                                                  float* __restrict__ part_acc,
-                                                                  float* __restrict__ part_m,
-                                                                  float* __restrict__ part_l, int n_chunks, int cap,
-                                                                  long long scratch_stride) {
-    attn_chunk_body<KV_MODE, false, false, false, NT_KV>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size,
-                                                                   scale, part_acc, part_m, part_l, n_chunks, cap,
-                                                                   scratch_stride);
+__global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_rows_kernel(
+    const float* __restrict__ q, QsaAttnPoolsRows rows,
+    const int32_t* __restrict__ ids,
+    const int32_t* __restrict__ step, int n_kv_heads,
+    int page_size, float scale,
+    float* __restrict__ part_acc,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l, int n_chunks, int cap,
+    long long scratch_stride,
+    const gfx11_qsa_pipe::QsaWave32HandoffMeta* __restrict__ handoff_meta = nullptr) {
+    attn_chunk_body<KV_MODE, false, false, false, NT_KV>(
+        q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
+        n_chunks, cap, scratch_stride, handoff_meta);
 }
 
 #if !defined(__HIPCC__)
@@ -738,12 +755,14 @@ __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_q8_v3_kerne
 #endif
 #if defined(STRATA_ATTN_PRE75_BUILT)
 template <int KV_MODE, int NC_ = 2, bool DPP_ = false, bool NT_KV = false>
-__device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ q, const QsaAttnPools& p,
-                                                      const int32_t* __restrict__ ids,
-                                                      const int32_t* __restrict__ step, int n_kv_heads,
-                                                      int page_size, float scale, float* __restrict__ part_acc,
-                                                      float* __restrict__ part_m, float* __restrict__ part_l,
-                                                      int n_chunks, int cap, long long scratch_stride) {
+__device__ __forceinline__ void attn_chunk_pre75_body(
+    const float* __restrict__ q, const QsaAttnPools& p,
+    const int32_t* __restrict__ ids,
+    const int32_t* __restrict__ step, int n_kv_heads,
+    int page_size, float scale, float* __restrict__ part_acc,
+    float* __restrict__ part_m, float* __restrict__ part_l,
+    int n_chunks, int cap, long long scratch_stride,
+    const gfx11_qsa_pipe::QsaWave32HandoffMeta* __restrict__ handoff_meta = nullptr) {
     // batched form: query blockIdx.z, with its own q row, selection, step and scratch
     q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
     ids += (size_t) blockIdx.z * (size_t) cap;
@@ -761,7 +780,15 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
     // floats) and the block's shared memory stays what it was before the cell-major layout.
     float (*const spt)[G] = reinterpret_cast<float (*)[G]>(&sq[0][0]);
     static_assert(CHUNK * G <= G * HD, "spt must fit in sq");
-    const int n_ids = __ldg(step + kStepWidth);
+    int n_ids = __ldg(step + kStepWidth);
+    bool identity_ids = false;
+    if (handoff_meta != nullptr) {
+        const gfx11_qsa_pipe::QsaWave32HandoffMeta hm = handoff_meta[blockIdx.z];
+        if ((hm.flags & gfx11_qsa_pipe::kQsaHandoffFlagValid) != 0) {
+            n_ids = (hm.active_blocks > 0) ? hm.selected_count : 0;
+            identity_ids = (hm.flags & gfx11_qsa_pipe::kQsaHandoffFlagIdentity) != 0;
+        }
+    }
     const int chunk = blockIdx.x, kvh = blockIdx.y;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int c0 = chunk * CHUNK;
@@ -771,7 +798,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
         if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
         return;
     }
-    stage_q_and_srow<true>(q, p, ids, kvh, n_kv_heads, page_size, c0, n_here, t, sq, srow);
+    stage_q_and_srow<true>(q, p, ids, kvh, n_kv_heads, page_size, c0, n_here, t, sq, srow, identity_ids);
     STRATA_HIP_LDS_BARRIER();
     // scores: each warp takes cells warp, warp+8, ...; each lane holds 8 of the 256 dimensions.  NC cells per step
     // (warp + 8 * (i + j)): a lane's q slice comes out of shared memory once for all of them, which cuts the traffic
@@ -894,16 +921,19 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
 }
 
 template <int KV_MODE, int NC_ = 2, bool DPP_ = false, bool NT_KV = false>
-__global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_kernel_pre75(const float* __restrict__ q, QsaAttnPools p,
-                                                                   const int32_t* __restrict__ ids,
-                                                                   const int32_t* __restrict__ step, int n_kv_heads,
-                                                                   int page_size, float scale,
-                                                                   float* __restrict__ part_acc,
-                                                                   float* __restrict__ part_m,
-                                                                   float* __restrict__ part_l, int n_chunks,
-                                                                   int cap = 0, long long scratch_stride = 0) {
-    attn_chunk_pre75_body<KV_MODE, NC_, DPP_, NT_KV>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
-                                                     n_chunks, cap, scratch_stride);
+__global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_kernel_pre75(
+    const float* __restrict__ q, QsaAttnPools p,
+    const int32_t* __restrict__ ids,
+    const int32_t* __restrict__ step, int n_kv_heads,
+    int page_size, float scale,
+    float* __restrict__ part_acc,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l, int n_chunks,
+    int cap = 0, long long scratch_stride = 0,
+    const gfx11_qsa_pipe::QsaWave32HandoffMeta* __restrict__ handoff_meta = nullptr) {
+    attn_chunk_pre75_body<KV_MODE, NC_, DPP_, NT_KV>(
+        q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
+        n_chunks, cap, scratch_stride, handoff_meta);
 }
 
 // Multi-slot batched form of attn_chunk_kernel_pre75: query blockIdx.z attends over ps.p[blockIdx.z]
@@ -912,9 +942,11 @@ template <int KV_MODE, int NC_ = 2, bool DPP_ = false, bool NT_KV = false>
 __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_slots_pre75_kernel(
     const float* __restrict__ q, QsaAttnSlotPools ps, const int32_t* __restrict__ ids,
     const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc,
-    float* __restrict__ part_m, float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride) {
-    attn_chunk_pre75_body<KV_MODE, NC_, DPP_, NT_KV>(q, ps.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc,
-                                                     part_m, part_l, n_chunks, cap, scratch_stride);
+    float* __restrict__ part_m, float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride,
+    const gfx11_qsa_pipe::QsaWave32HandoffMeta* __restrict__ handoff_meta = nullptr) {
+    attn_chunk_pre75_body<KV_MODE, NC_, DPP_, NT_KV>(
+        q, ps.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc,
+        part_m, part_l, n_chunks, cap, scratch_stride, handoff_meta);
 }
 
 // Per-row batched form of attn_chunk_kernel_pre75 (STRATA_BATCH_ATTN_ROWS=1 with STRATA_ATTN_DAILY=1).
@@ -922,8 +954,10 @@ template <int KV_MODE, int NC_ = 2, bool DPP_ = false, bool NT_KV = false>
 __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(THREADS, 2) attn_chunk_rows_pre75_kernel(
     const float* __restrict__ q, QsaAttnPoolsRows rows, const int32_t* __restrict__ ids,
     const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc,
-    float* __restrict__ part_m, float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride) {
-    attn_chunk_pre75_body<KV_MODE, NC_, DPP_, NT_KV>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc,
-                                                     part_m, part_l, n_chunks, cap, scratch_stride);
+    float* __restrict__ part_m, float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride,
+    const gfx11_qsa_pipe::QsaWave32HandoffMeta* __restrict__ handoff_meta = nullptr) {
+    attn_chunk_pre75_body<KV_MODE, NC_, DPP_, NT_KV>(
+        q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc,
+        part_m, part_l, n_chunks, cap, scratch_stride, handoff_meta);
 }
 #endif  // STRATA_ATTN_PRE75_BUILT

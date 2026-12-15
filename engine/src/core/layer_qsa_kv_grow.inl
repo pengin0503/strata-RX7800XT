@@ -1,4 +1,6 @@
 // Included inside strata::core (layer_qsa_kv.inl and the host VMM test).
+// Wave 2 Lane 6: zero-stall fast path, tight unmapped sub-range mapping (skips already-mapped
+// prefix chunks), and unified RX 7800 XT VRAM cap preflight (0-SSD unintended spill invariant).
 struct ElasticPool {
     strata::core::VmmRange range;
     std::vector<uint64_t> off, per_slot;   // each array's offset in the range (whole chunks) and bytes per page slot
@@ -28,6 +30,33 @@ int64_t pool_slots_mapped(const ElasticPool& p) {
         slots = std::min<int64_t>(slots, (int64_t) ((uint64_t) c * G / p.per_slot[a]));
     }
     return slots;
+}
+/// Incremental unmapped VMM chunks required to cover `cells` in this pool.
+int64_t pool_need_chunks(const ElasticPool& p, int64_t cells) {
+    const uint64_t G = strata::core::vmm_granularity();
+    if (G == 0) return 0;
+    const int64_t slots = pool_slots(p, cells);
+    int64_t need = 0;
+    for (size_t a = 0; a < p.off.size(); ++a) {
+        const int64_t c0 = (int64_t) (p.off[a] / G);
+        const int64_t c1 = c0 + pool_chunks(p, a, slots);
+        for (int64_t c = c0; c < c1; ++c) need += !p.range.mapped(c);
+    }
+    return need;
+}
+/// Overflow-safe VRAM cap preflight for zero-spill (0-SSD) elastic KV growth.
+/// Returns true if `vram_cap_bytes == 0` (uncapped) or if `current_mapped_bytes + need * G <= vram_cap_bytes`.
+bool pool_growth_fits_vram_cap(const ElasticPool& p, int64_t cells,
+                               uint64_t current_mapped_bytes, uint64_t vram_cap_bytes) {
+    if (vram_cap_bytes == 0u) return true;
+    const uint64_t G = strata::core::vmm_granularity();
+    if (G == 0) return false;
+    const int64_t need = pool_need_chunks(p, cells);
+    if (need <= 0) return current_mapped_bytes <= vram_cap_bytes;
+    const uint64_t u_need = static_cast<uint64_t>(need);
+    if (current_mapped_bytes > vram_cap_bytes) return false;
+    const uint64_t headroom = vram_cap_bytes - current_mapped_bytes;
+    return u_need <= headroom / G;
 }
 bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::VmmChunk()>& take, cudaStream_t stream) {
     const uint64_t G = strata::core::vmm_granularity();
@@ -64,10 +93,17 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
         const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots);
         const size_t had = fresh.size();
         if (c1 > c0) fresh.reserve(had + (size_t) (c1 - c0));
-        for (int64_t c = c0; c < c1; ++c)
-            if (!p.range.mapped(c)) fresh.push_back(c);
+        int64_t lo_fresh = -1, hi_fresh = -1;
+        for (int64_t c = c0; c < c1; ++c) {
+            if (!p.range.mapped(c)) {
+                if (lo_fresh < 0) lo_fresh = c;
+                hi_fresh = c + 1;
+                fresh.push_back(c);
+            }
+        }
         if (fresh.size() == had) continue;
-        if (!p.range.map_range(c0, c1, take)) {
+        // Map only the tight unmapped sub-range [lo_fresh, hi_fresh) to skip already-mapped prefix chunks.
+        if (!p.range.map_range(lo_fresh, hi_fresh, take)) {
             std::fprintf(stderr, "strata: the elastic K/V could not map %zu chunks (the driver has no VRAM left)\n",
                          fresh.size() - had);
 #if defined(STRATA_USE_HIP)
@@ -84,9 +120,18 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
         fresh.clear();
 #endif
     }
+    if (fresh.empty()) return true;  // zero-stall no-op when all required chunks are already resident
 #if defined(STRATA_USE_HIP)
     return zero_fresh();  // the caller synchronizes after the last pool
 #else
     return true;
 #endif
+}
+/// Cap-enforced elastic KV growth: fails closed before mapping any chunk if growth would exceed `vram_cap_bytes`.
+bool pool_grow_capped(ElasticPool& p, int64_t cells, const std::function<strata::core::VmmChunk()>& take,
+                      cudaStream_t stream, uint64_t current_mapped_bytes, uint64_t vram_cap_bytes) {
+    if (!pool_growth_fits_vram_cap(p, cells, current_mapped_bytes, vram_cap_bytes)) {
+        return false;
+    }
+    return pool_grow(p, cells, take, stream);
 }

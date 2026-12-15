@@ -44,6 +44,93 @@ using GpuStream = cudaStream_t;
 #endif
 
 #include "kernels_common.cuh"
+
+// Non-temporal streaming weight/tile load helpers for gfx1101 (64 MiB MALL) roofline.
+// Uses __builtin_nontemporal_load on AMD HIP (scalar/64-bit chunks for Clang compatibility) and __ldcs on CUDA.
+template <bool NT>
+__device__ __forceinline__ uint8_t pf_nt_load_u8(const uint8_t* ptr) {
+    if constexpr (NT) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        return __builtin_nontemporal_load(ptr);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
+        return __ldcs(ptr);
+#else
+        return *ptr;
+#endif
+    } else {
+        return *ptr;
+    }
+}
+
+template <bool NT>
+__device__ __forceinline__ uint16_t pf_nt_load_u16(const uint16_t* ptr) {
+    if constexpr (NT) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        return __builtin_nontemporal_load(ptr);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
+        return __ldcs(ptr);
+#else
+        return *ptr;
+#endif
+    } else {
+        return *ptr;
+    }
+}
+
+template <bool NT>
+__device__ __forceinline__ float pf_nt_load_f32(const float* ptr) {
+    if constexpr (NT) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        return __builtin_nontemporal_load(ptr);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
+        return __ldcs(ptr);
+#else
+        return *ptr;
+#endif
+    } else {
+        return *ptr;
+    }
+}
+
+template <bool NT>
+__device__ __forceinline__ uint4 pf_nt_load_u4(const uint4* ptr) {
+    if constexpr (NT) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const uint64_t* p64 = reinterpret_cast<const uint64_t*>(ptr);
+        const uint64_t lo = __builtin_nontemporal_load(p64 + 0);
+        const uint64_t hi = __builtin_nontemporal_load(p64 + 1);
+        return make_uint4((uint32_t) (lo & 0xFFFFFFFFull), (uint32_t) (lo >> 32),
+                          (uint32_t) (hi & 0xFFFFFFFFull), (uint32_t) (hi >> 32));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
+        return __ldcs(ptr);
+#else
+        return *ptr;
+#endif
+    } else {
+        return *ptr;
+    }
+}
+
+template <bool NT>
+__device__ __forceinline__ float4 pf_nt_load_f4(const float4* ptr) {
+    if constexpr (NT) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const uint64_t* p64 = reinterpret_cast<const uint64_t*>(ptr);
+        const uint64_t lo = __builtin_nontemporal_load(p64 + 0);
+        const uint64_t hi = __builtin_nontemporal_load(p64 + 1);
+        return make_float4(__uint_as_float((uint32_t) (lo & 0xFFFFFFFFull)),
+                           __uint_as_float((uint32_t) (lo >> 32)),
+                           __uint_as_float((uint32_t) (hi & 0xFFFFFFFFull)),
+                           __uint_as_float((uint32_t) (hi >> 32)));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
+        return __ldcs(ptr);
+#else
+        return *ptr;
+#endif
+    } else {
+        return *ptr;
+    }
+}
 #if defined(__HIPCC__)
 #include "kernels_ple_q8.cuh"
 #endif
@@ -94,6 +181,42 @@ inline int pf_env_int_cached(std::atomic<int>& slot, const char* name, int def) 
         slot.store(c, std::memory_order_relaxed);
     }
     return c;
+}
+inline bool pf_is_gfx1101(int dev) {
+#if defined(__HIPCC__)
+    static std::atomic<int8_t> per_dev[64]{};   // 0 unknown, 1 no, 2 yes
+    if (dev < 0 || dev >= 64) return false;
+    int8_t v = per_dev[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        hipDeviceProp_t p{};
+        const bool ok = hipGetDeviceProperties(&p, dev) == hipSuccess;
+        if (!ok) (void) hipGetLastError();
+        v = (ok && strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101")) ? 2 : 1;
+        per_dev[dev].store(v, std::memory_order_release);
+    }
+    return v == 2;
+#else
+    (void) dev;
+    return false;
+#endif
+}
+// STRATA_GFX11_PREFILL_ROOFLINE: default ON on gfx1101 via lock-free std::atomic + std::strtol.
+inline bool pf_gfx11_prefill_roofline_enabled() {
+    static std::atomic<int> env_cache{-2};   // -2 uninitialized, -1 unset, 0 off, 1 on
+    int env = env_cache.load(std::memory_order_relaxed);
+    if (env == -2) {
+        const char* v = std::getenv("STRATA_GFX11_PREFILL_ROOFLINE");
+        env = (v != nullptr && v[0] != '\0') ? (pf_parse_env_int(v, 1) != 0 ? 1 : 0) : -1;
+        env_cache.store(env, std::memory_order_relaxed);
+    }
+    if (env >= 0) return env != 0;
+#if defined(__HIPCC__)
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) { (void) hipGetLastError(); return false; }
+    return pf_is_gfx1101(dev);
+#else
+    return false;
+#endif
 }
 inline bool pf_env_gdn_conv_serial() { static std::atomic<int> c{-1}; return pf_env_present_cached(c, "STRATA_GDN_CONV_SERIAL"); }
 inline int pf_env_gdn_convl2() { static std::atomic<int> c{INT_MIN}; return pf_env_int_cached(c, "STRATA_GDN_CONVL2", 0); }
@@ -196,15 +319,36 @@ bool enqueue_ple_q8_image(const uint8_t* raw, uint16_t* hi, uint16_t* lo, uint16
     const auto r = uintptr_t(raw), packed = uintptr_t(n / 32) * 34, plane = uintptr_t(n) * 2;
     if (((h | l | k) & 7u) || overlap(h, l, plane) || overlap(h, k, plane) || overlap(l, k, plane) ||
         overlap(r, h, packed) || overlap(r, l, packed) || overlap(r, k, packed)) return false;
+    const bool roofline = pf_gfx11_prefill_roofline_enabled() && ((r & 1u) == 0);
+    if (roofline && (n % 64) == 0 && ((h | l | k) & 15u) == 0) {
+        const unsigned groups8 = unsigned(n / 8);
+        const unsigned blocks8 = (groups8 + 255) / 256;
+        if (key) {
+            if (lo) ple_q8_image_vec8_kernel<true, true, true><<<blocks8, 256, 0, (GpuStream) stream>>>(raw, hi, lo, key, groups8);
+            else ple_q8_image_vec8_kernel<true, false, true><<<blocks8, 256, 0, (GpuStream) stream>>>(raw, hi, lo, key, groups8);
+        } else {
+            if (lo) ple_q8_image_vec8_kernel<false, true, true><<<blocks8, 256, 0, (GpuStream) stream>>>(raw, hi, lo, key, groups8);
+            else ple_q8_image_vec8_kernel<false, false, true><<<blocks8, 256, 0, (GpuStream) stream>>>(raw, hi, lo, key, groups8);
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
     const unsigned groups = unsigned(n / 4);
     const unsigned blocks = (groups + 255) / 256;
     // Keep the exact act16 / hf_sat conversion and diagnostics. All selected planes share one read.
-    if (key) {
-        if (lo) ple_q8_image_kernel<true, true><<<blocks, 256, 0, (GpuStream) stream>>>(raw, hi, lo, key, groups);
-        else ple_q8_image_kernel<true, false><<<blocks, 256, 0, (GpuStream) stream>>>(raw, hi, lo, key, groups);
+    if (roofline) {
+        if (key) {
+            if (lo) ple_q8_image_kernel<true, true, true><<<blocks, 256, 0, (GpuStream) stream>>>(raw, hi, lo, key, groups);
+            else ple_q8_image_kernel<true, false, true><<<blocks, 256, 0, (GpuStream) stream>>>(raw, hi, lo, key, groups);
+        } else {
+            if (lo) ple_q8_image_kernel<false, true, true><<<blocks, 256, 0, (GpuStream) stream>>>(raw, hi, lo, key, groups);
+            else ple_q8_image_kernel<false, false, true><<<blocks, 256, 0, (GpuStream) stream>>>(raw, hi, lo, key, groups);
+        }
+    } else if (key) {
+        if (lo) ple_q8_image_kernel<true, true, false><<<blocks, 256, 0, (GpuStream) stream>>>(raw, hi, lo, key, groups);
+        else ple_q8_image_kernel<true, false, false><<<blocks, 256, 0, (GpuStream) stream>>>(raw, hi, lo, key, groups);
     } else {
-        if (lo) ple_q8_image_kernel<false, true><<<blocks, 256, 0, (GpuStream) stream>>>(raw, hi, lo, key, groups);
-        else ple_q8_image_kernel<false, false><<<blocks, 256, 0, (GpuStream) stream>>>(raw, hi, lo, key, groups);
+        if (lo) ple_q8_image_kernel<false, true, false><<<blocks, 256, 0, (GpuStream) stream>>>(raw, hi, lo, key, groups);
+        else ple_q8_image_kernel<false, false, false><<<blocks, 256, 0, (GpuStream) stream>>>(raw, hi, lo, key, groups);
     }
     return cudaGetLastError() == cudaSuccess;
 }
@@ -212,6 +356,15 @@ bool enqueue_ple_q8_image(const uint8_t* raw, uint16_t* hi, uint16_t* lo, uint16
 
 void to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
     if (n <= 0) return;
+    const int64_t n4 = n >> 2;
+    if (pf_gfx11_prefill_roofline_enabled() && n4 > 0 &&
+        (reinterpret_cast<uintptr_t>(x) & 15u) == 0 && (reinterpret_cast<uintptr_t>(y) & 7u) == 0) {
+        to_f16_vec4_kernel<<<blocks_capped(n4, 4096), 256, 0, (GpuStream) stream>>>(
+            reinterpret_cast<const float4*>(x), reinterpret_cast<uint2*>(y), n4);
+        if (n & 3) to_f16_kernel<<<1, 32, 0, (GpuStream) stream>>>(x + (n4 << 2), y + (n4 << 2), n & 3);
+        check("to_f16");
+        return;
+    }
     to_f16_kernel<<<blocks_capped(n, 4096), 256, 0, (GpuStream) stream>>>(x, y, n);
     check("to_f16");
 }
@@ -224,6 +377,17 @@ void round_f16(const float* x, float* y, int64_t n, void* stream) {
 
 void to_bf16(const float* x, uint16_t* y, int64_t n, void* stream, uint16_t* ylo) {
     if (n <= 0) return;
+    const int64_t n4 = n >> 2;
+    if (pf_gfx11_prefill_roofline_enabled() && n4 > 0 &&
+        (reinterpret_cast<uintptr_t>(x) & 15u) == 0 && (reinterpret_cast<uintptr_t>(y) & 7u) == 0 &&
+        (ylo == nullptr || (reinterpret_cast<uintptr_t>(ylo) & 7u) == 0)) {
+        to_bf16_vec4_kernel<<<blocks_capped(n4, 4096), 256, 0, (GpuStream) stream>>>(
+            reinterpret_cast<const float4*>(x), reinterpret_cast<uint2*>(y),
+            ylo ? reinterpret_cast<uint2*>(ylo) : nullptr, n4);
+        if (n & 3) to_bf16_kernel<<<1, 32, 0, (GpuStream) stream>>>(x + (n4 << 2), y + (n4 << 2), ylo ? ylo + (n4 << 2) : nullptr, n & 3);
+        check("to_bf16");
+        return;
+    }
     to_bf16_kernel<<<blocks_capped(n, 4096), 256, 0, (GpuStream) stream>>>(x, y, ylo, n);
     check("to_bf16");
 }
@@ -246,6 +410,22 @@ void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint1
 void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
               int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
     if (T <= 0) return;
+    if constexpr ((N & 3) == 0) {
+        if (pf_gfx11_prefill_roofline_enabled() &&
+            (((uintptr_t) R | (uintptr_t) w_norm | (uintptr_t) gated | (uintptr_t) mixed) & 15u) == 0 &&
+            (mixed16 == nullptr || ((uintptr_t) mixed16 & 7u) == 0) &&
+            (mixed_h == nullptr || ((uintptr_t) mixed_h & 7u) == 0) &&
+            (mixed16_lo == nullptr || ((uintptr_t) mixed16_lo & 7u) == 0)) {
+            gr_mix_r_vec4_kernel<true><<<blocks_for(T * (N >> 2)), 256, 0, (GpuStream) stream>>>(
+                reinterpret_cast<const float4*>(R), rs, reinterpret_cast<const float4*>(w_norm),
+                reinterpret_cast<const float4*>(gated), reinterpret_cast<float4*>(mixed),
+                mixed16 ? reinterpret_cast<uint2*>(mixed16) : nullptr, T,
+                mixed_h ? reinterpret_cast<uint2*>(mixed_h) : nullptr,
+                mixed16_lo ? reinterpret_cast<uint2*>(mixed16_lo) : nullptr);
+            check("gr_mix_r");
+            return;
+        }
+    }
     gr_mix_r_kernel<<<blocks_for(T * N), 256, 0, (GpuStream) stream>>>(R, rs, w_norm, gated, mixed, mixed16, T,
                                                                          mixed_h, mixed16_lo);
     check("gr_mix_r");
@@ -262,11 +442,20 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
         return hipGetDeviceProperties(&p, d) == hipSuccess && strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
     });
     if (!gfx11 || T <= 0) return false;
-    if (rdna3_wmma_swizzle_enabled()) {
-        gr_upmix_kernel<true><<<dim3(N / UM_D, (unsigned) ((T + UM_T - 1) / UM_T)), 512, 0, (GpuStream) stream>>>(
+    const bool swz = rdna3_wmma_swizzle_enabled();
+    const bool nt_stream = pf_gfx11_prefill_roofline_enabled();
+    const dim3 grid(N / UM_D, (unsigned) ((T + UM_T - 1) / UM_T));
+    if (swz && nt_stream) {
+        gr_upmix_kernel<true, true><<<grid, 512, 0, (GpuStream) stream>>>(
+            lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+    } else if (swz) {
+        gr_upmix_kernel<true, false><<<grid, 512, 0, (GpuStream) stream>>>(
+            lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+    } else if (nt_stream) {
+        gr_upmix_kernel<false, true><<<grid, 512, 0, (GpuStream) stream>>>(
             lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
     } else {
-        gr_upmix_kernel<false><<<dim3(N / UM_D, (unsigned) ((T + UM_T - 1) / UM_T)), 512, 0, (GpuStream) stream>>>(
+        gr_upmix_kernel<false, false><<<grid, 512, 0, (GpuStream) stream>>>(
             lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
     }
     check("gr_upmix");
@@ -294,9 +483,13 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img) {
     if (T <= 0) return;
-    gr_write_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (GpuStream) stream>>>(R, bo, inj, inj_ld, w_norm_next, eps,
-                                                                                    rs, xn16, xn16_lo,
-                                                                                    ldx > 0 ? ldx : D, f16img ? 1 : 0);
+    if (pf_gfx11_prefill_roofline_enabled()) {
+        gr_write_norm_rs_kernel<true><<<(unsigned) (T * HC), 256, 0, (GpuStream) stream>>>(
+            R, bo, inj, inj_ld, w_norm_next, eps, rs, xn16, xn16_lo, ldx > 0 ? ldx : D, f16img ? 1 : 0);
+    } else {
+        gr_write_norm_rs_kernel<false><<<(unsigned) (T * HC), 256, 0, (GpuStream) stream>>>(
+            R, bo, inj, inj_ld, w_norm_next, eps, rs, xn16, xn16_lo, ldx > 0 ? ldx : D, f16img ? 1 : 0);
+    }
     check("gr_write_norm_rs");
 }
 
@@ -311,25 +504,66 @@ void gr_write_cvec_norm_rs(float* R, const float* bo, const float* inj, int64_t 
 
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo) {
     if (T <= 0) return;
-    gr_silu_kernel<<<blocks_for(T * LR), 256, 0, (GpuStream) stream>>>(lo, lo16, lo16_lo, T * LR);
+    const int64_t n = T * LR;
+    if (pf_gfx11_prefill_roofline_enabled() && (n & 3) == 0 &&
+        ((uintptr_t) lo & 15u) == 0 && ((uintptr_t) lo16 & 7u) == 0 &&
+        (lo16_lo == nullptr || ((uintptr_t) lo16_lo & 7u) == 0)) {
+        gr_silu_vec4_kernel<<<blocks_for(n >> 2), 256, 0, (GpuStream) stream>>>(
+            reinterpret_cast<const float4*>(lo), reinterpret_cast<uint2*>(lo16),
+            lo16_lo ? reinterpret_cast<uint2*>(lo16_lo) : nullptr, n >> 2);
+        check("gr_silu");
+        return;
+    }
+    gr_silu_kernel<<<blocks_for(n), 256, 0, (GpuStream) stream>>>(lo, lo16, lo16_lo, n);
     check("gr_silu");
 }
 
 void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream,
             uint16_t* mixed_h, uint16_t* mixed16_lo) {
     if (T <= 0) return;
+    if constexpr ((N & 3) == 0) {
+        if (pf_gfx11_prefill_roofline_enabled() &&
+            (((uintptr_t) xn | (uintptr_t) gated | (uintptr_t) mixed) & 15u) == 0 &&
+            (mixed16 == nullptr || ((uintptr_t) mixed16 & 7u) == 0) &&
+            (mixed_h == nullptr || ((uintptr_t) mixed_h & 7u) == 0) &&
+            (mixed16_lo == nullptr || ((uintptr_t) mixed16_lo & 7u) == 0)) {
+            gr_mix_vec4_kernel<true><<<blocks_for(T * (N >> 2)), 256, 0, (GpuStream) stream>>>(
+                reinterpret_cast<const float4*>(xn), reinterpret_cast<const float4*>(gated),
+                reinterpret_cast<float4*>(mixed), mixed16 ? reinterpret_cast<uint2*>(mixed16) : nullptr, T,
+                mixed_h ? reinterpret_cast<uint2*>(mixed_h) : nullptr,
+                mixed16_lo ? reinterpret_cast<uint2*>(mixed16_lo) : nullptr);
+            check("gr_mix");
+            return;
+        }
+    }
     gr_mix_kernel<<<blocks_for(T * N), 256, 0, (GpuStream) stream>>>(xn, gated, mixed, mixed16, T, mixed_h, mixed16_lo);
     check("gr_mix");
 }
 
 void gr_write(float* R, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream) {
     if (T <= 0) return;
+    if constexpr ((N & 3) == 0) {
+        if (pf_gfx11_prefill_roofline_enabled() && (((uintptr_t) R | (uintptr_t) bo) & 15u) == 0) {
+            gr_write_vec4_kernel<<<blocks_for(T * (D >> 2)), 256, 0, (GpuStream) stream>>>(
+                reinterpret_cast<float4*>(R), reinterpret_cast<const float4*>(bo), inj, inj_ld, T);
+            check("gr_write");
+            return;
+        }
+    }
     gr_write_kernel<<<blocks_for(T * D), 256, 0, (GpuStream) stream>>>(R, bo, inj, inj_ld, T);
     check("gr_write");
 }
 
 void gr_broadcast(const float* e, float* R, int64_t T, void* stream) {
     if (T <= 0) return;
+    if constexpr ((N & 3) == 0) {
+        if (pf_gfx11_prefill_roofline_enabled() && (((uintptr_t) e | (uintptr_t) R) & 15u) == 0) {
+            gr_broadcast_vec4_kernel<<<blocks_for(T * (D >> 2)), 256, 0, (GpuStream) stream>>>(
+                reinterpret_cast<const float4*>(e), reinterpret_cast<float4*>(R), T);
+            check("gr_broadcast");
+            return;
+        }
+    }
     gr_broadcast_kernel<<<blocks_for(T * D), 256, 0, (GpuStream) stream>>>(e, R, T);
     check("gr_broadcast");
 }
@@ -594,12 +828,22 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t
 }
 
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream) {
-    blob_dequant_kernel<false><<<blocks_for((int64_t) BLOB_GU_ROWS * BLOB_ROW_GU + (int64_t) N * BLOB_ROW_D), 256, 0, (GpuStream) stream>>>(blob, gu16, down16);
+    const unsigned blocks = blocks_for((int64_t) BLOB_GU_ROWS * BLOB_ROW_GU + (int64_t) N * BLOB_ROW_D);
+    if (pf_gfx11_prefill_roofline_enabled()) {
+        blob_dequant_kernel<false, true><<<blocks, 256, 0, (GpuStream) stream>>>(blob, gu16, down16);
+    } else {
+        blob_dequant_kernel<false, false><<<blocks, 256, 0, (GpuStream) stream>>>(blob, gu16, down16);
+    }
     check("blob_dequant");
 }
 
 void blob_dequant_f16(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream) {
-    blob_dequant_kernel<true><<<blocks_for((int64_t) BLOB_GU_ROWS * BLOB_ROW_GU + (int64_t) N * BLOB_ROW_D), 256, 0, (GpuStream) stream>>>(blob, gu16, down16);
+    const unsigned blocks = blocks_for((int64_t) BLOB_GU_ROWS * BLOB_ROW_GU + (int64_t) N * BLOB_ROW_D);
+    if (pf_gfx11_prefill_roofline_enabled()) {
+        blob_dequant_kernel<true, true><<<blocks, 256, 0, (GpuStream) stream>>>(blob, gu16, down16);
+    } else {
+        blob_dequant_kernel<true, false><<<blocks, 256, 0, (GpuStream) stream>>>(blob, gu16, down16);
+    }
     check("blob_dequant_f16");
 }
 
@@ -623,6 +867,14 @@ void fewrows_record(void* rec, const void* blob, int ne, int o0, void* stream) {
 
 void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream) {
     if (n <= 0) return;
+    if constexpr ((FFC & 3) == 0) {
+        if (pf_gfx11_prefill_roofline_enabled() && ((uintptr_t) gu & 15u) == 0 && ((uintptr_t) h16 & 7u) == 0) {
+            swiglu_il_vec4_kernel<<<blocks_for(n * (FFC >> 2)), 256, 0, (GpuStream) stream>>>(
+                reinterpret_cast<const float4*>(gu), reinterpret_cast<uint2*>(h16), n);
+            check("swiglu_interleaved");
+            return;
+        }
+    }
     swiglu_il_kernel<<<blocks_for(n * FFC), 256, 0, (GpuStream) stream>>>(gu, h16, n);
     check("swiglu_interleaved");
 }
@@ -635,6 +887,14 @@ void swiglu_split_f16(const float* gu, uint16_t* h16, int64_t rows, int n_ff, bo
 
 void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream) {
     if (n <= 0) return;
+    if constexpr ((FFC & 3) == 0) {
+        if (pf_gfx11_prefill_roofline_enabled() && (((uintptr_t) g | (uintptr_t) u) & 15u) == 0 && ((uintptr_t) h16 & 7u) == 0) {
+            swiglu_pair_vec4_kernel<<<blocks_for(n * (FFC >> 2)), 256, 0, (GpuStream) stream>>>(
+                reinterpret_cast<const float4*>(g), reinterpret_cast<const float4*>(u), reinterpret_cast<uint2*>(h16), n);
+            check("swiglu_pair");
+            return;
+        }
+    }
     swiglu_pair_kernel<<<blocks_for(n * FFC), 256, 0, (GpuStream) stream>>>(g, u, h16, n);
     check("swiglu_pair");
 }
@@ -929,6 +1189,14 @@ void moe_combine16(const uint16_t* Dm16, const int32_t* slot, const float* w, co
 
 void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T, void* stream) {
     if (T <= 0) return;
+    if constexpr ((N & 3) == 0) {
+        if (pf_gfx11_prefill_roofline_enabled() && (((uintptr_t) shared | (uintptr_t) acc) & 15u) == 0) {
+            moe_shared_init_vec4_kernel<<<blocks_for(T * (N >> 2)), 256, 0, (GpuStream) stream>>>(
+                reinterpret_cast<const float4*>(shared), sg, reinterpret_cast<float4*>(acc), T);
+            check("moe_shared_init");
+            return;
+        }
+    }
     moe_shared_init_kernel<<<blocks_for(T * N), 256, 0, (GpuStream) stream>>>(shared, sg, acc, T);
     check("moe_shared_init");
 }
@@ -936,6 +1204,15 @@ void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T
 void moe_scatter_add(const float* Dm, const int32_t* u_tok, const int32_t* u_off, const int32_t* u_rows,
                      const float* u_w, int64_t n_u, float* acc, void* stream) {
     if (n_u <= 0) return;
+    if constexpr ((N & 3) == 0) {
+        if (pf_gfx11_prefill_roofline_enabled() && (((uintptr_t) Dm | (uintptr_t) acc) & 15u) == 0) {
+            const dim3 grid((unsigned) n_u, (unsigned) (((N >> 2) + 255) / 256));
+            moe_scatter_add_vec4_kernel<<<grid, 256, 0, (GpuStream) stream>>>(
+                reinterpret_cast<const float4*>(Dm), u_tok, u_off, u_rows, u_w, reinterpret_cast<float4*>(acc));
+            check("moe_scatter_add");
+            return;
+        }
+    }
     const dim3 grid((unsigned) n_u, (unsigned) ((N + 255) / 256));
     moe_scatter_add_kernel<<<grid, 256, 0, (GpuStream) stream>>>(Dm, u_tok, u_off, u_rows, u_w, acc);
     check("moe_scatter_add");
@@ -983,27 +1260,53 @@ void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, in
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / 64.0f);
     const strata::kernels::RopeKernelArgs k = scaling.kernel_args(64);
     const strata::kernels::RopeTab rt = strata::kernels::rope_table_for(scaling);
-    if (rt.cos != nullptr)
-        rms_rope_rows_kernel<true><<<(unsigned) (T * heads), 256, 0, (GpuStream) stream>>>(
-            in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
-            k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
-    else
-        rms_rope_rows_kernel<false><<<(unsigned) (T * heads), 256, 0, (GpuStream) stream>>>(
-            in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
-            k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
+    const bool nt_w = pf_gfx11_prefill_roofline_enabled();
+    if (rt.cos != nullptr) {
+        if (nt_w)
+            rms_rope_rows_kernel<true, true><<<(unsigned) (T * heads), 256, 0, (GpuStream) stream>>>(
+                in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
+                k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
+        else
+            rms_rope_rows_kernel<true, false><<<(unsigned) (T * heads), 256, 0, (GpuStream) stream>>>(
+                in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
+                k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
+    } else {
+        if (nt_w)
+            rms_rope_rows_kernel<false, true><<<(unsigned) (T * heads), 256, 0, (GpuStream) stream>>>(
+                in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
+                k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
+        else
+            rms_rope_rows_kernel<false, false><<<(unsigned) (T * heads), 256, 0, (GpuStream) stream>>>(
+                in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
+                k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
+    }
     check("rms_rope_rows");
 }
 
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {
     if (T <= 0) return;
+    if (pf_gfx11_prefill_roofline_enabled() && (((uintptr_t) q_full | (uintptr_t) q) & 15u) == 0) {
+        split_q_vec4_kernel<<<blocks_for(T * 24 * 64), 256, 0, (GpuStream) stream>>>(
+            reinterpret_cast<const float4*>(q_full), reinterpret_cast<float4*>(q), T);
+        check("split_q");
+        return;
+    }
     split_q_kernel<<<blocks_for(T * 24 * 256), 256, 0, (GpuStream) stream>>>(q_full, q, T);
     check("split_q");
 }
 
 void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t ld16) {
     if (T <= 0) return;
-    gate_attn_kernel<<<blocks_for(T * 24 * 256), 256, 0, (GpuStream) stream>>>(attn, q_full, out16, T,
-                                                                                 ld16 > 0 ? ld16 : 24 * 256);
+    const int64_t eff_ld = ld16 > 0 ? ld16 : 24 * 256;
+    if (pf_gfx11_prefill_roofline_enabled() && (eff_ld & 3) == 0 &&
+        (((uintptr_t) attn | (uintptr_t) q_full) & 15u) == 0 && ((uintptr_t) out16 & 7u) == 0) {
+        gate_attn_vec4_kernel<<<blocks_for(T * 24 * 64), 256, 0, (GpuStream) stream>>>(
+            reinterpret_cast<const float4*>(attn), reinterpret_cast<const float4*>(q_full),
+            reinterpret_cast<uint2*>(out16), T, eff_ld >> 2);
+        check("gate_attn");
+        return;
+    }
+    gate_attn_kernel<<<blocks_for(T * 24 * 256), 256, 0, (GpuStream) stream>>>(attn, q_full, out16, T, eff_ld);
     check("gate_attn");
 }
 

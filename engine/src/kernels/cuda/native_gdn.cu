@@ -29,7 +29,9 @@
 // SOFTWARE.
 #include "strata/kernels/native_gdn.hpp"
 #include "strata/kernels/gdn_pairing.hpp"
+#include "strata/kernels/gdn_rolling_layout.hpp"
 #include "strata/core/geometry.hpp"
+#include "strata/core/hip_wave32_primitives.cuh"
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cmath>
@@ -54,6 +56,35 @@ constexpr unsigned int kWarpFullMask = 0xffffffffu;
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_gdn RDNA3/RDNA4 path requires Wave32");
 #endif
+
+inline int native_gdn_env_tristate(const char* name) {
+    const char* e = std::getenv(name);
+    if (e == nullptr || e[0] == '\0') return -1;
+    char* end = nullptr;
+    const long parsed = std::strtol(e, &end, 10);
+    if (end == e) return -1;
+    return parsed != 0L ? 1 : 0;
+}
+
+// Lock-free atomic env parser for STRATA_GFX11_GDN_ZERO_COPY (default ON on gfx1101, OFF elsewhere).
+inline bool native_gdn_zero_copy_env() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v == -1) {
+        const int parsed = native_gdn_env_tristate("STRATA_GFX11_GDN_ZERO_COPY");
+        if (parsed != -1) {
+            v = parsed;
+        } else {
+#if defined(__gfx1101__) || (defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906))
+            v = 1;
+#else
+            v = 0;
+#endif
+        }
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
 
 constexpr int kGdnTileCols = 32;
 constexpr int kGdnBlockWarps = 8;
@@ -89,33 +120,43 @@ __device__ __forceinline__ float warp_sum(float value) {
 // Unified GDN recurrence kernel:
 //   - NAN_GUARD: guards NaN/Inf/subnormals on decay, state, delta, and output (Delta-KLD = 0 on finite normals).
 //   - READONLY: computes output without mutating global recurrent state (for Looped K=2 pass-1 stash).
+//   - ZERO_COPY_LDS_BARRIER: uses WGP-safe STRATA_HIP_LDS_BARRIER() on gfx1101 Wave32 (avoids vmcnt drain).
 // R29: Coalesced 32-column LDS-transposed state I/O (100% coalesced 128B global loads/stores, 8x fewer Q/K loads,
 // zero LDS bank conflicts via stride 33, bit-exact per-lane arithmetic & warp_sum order).
-template <bool NAN_GUARD, bool READONLY>
+template <bool NAN_GUARD, bool READONLY, bool USE_LDS_BARRIER = false>
 __global__ void __launch_bounds__(kGdnBlockThreads, 2)
-step_opt(float* __restrict__ state, const float* __restrict__ q, const float* __restrict__ k,
+step_opt(const float* __restrict__ state_in, float* __restrict__ state_out,
+         const float* __restrict__ q, const float* __restrict__ k,
          const float* __restrict__ v, const float* __restrict__ gate, const float* __restrict__ beta,
          float* __restrict__ output, int h_k, int h_v, float scale) {
     __shared__ __align__(16) float s_tile[S][kGdnTileCols + 1];
-    __shared__ __align__(16) float sk[S], sq[S];
+    __shared__ __align__(16) float sk[S];
+    __shared__ __align__(16) float sq[S];
+    static_assert(sizeof(s_tile) + sizeof(sk) + sizeof(sq) <= kGfx1101MaxLdsBytes,
+                  "native_gdn step_opt LDS exceeds gfx1101 64 KB/CU");
     const int head = blockIdx.x;
     const int lane = threadIdx.x;
     const int warp = threadIdx.y;
     const int col_base = blockIdx.z * kGdnTileCols;
     const int q_head = STRATA_GDN_QH(head, h_k, h_v);
     const size_t row_stride = size_t(h_v) * S;
-    float* const state_base = state + size_t(head) * S + col_base;
+    const float* const state_in_base = state_in + size_t(head) * S + col_base;
+    float* const state_out_base = state_out + size_t(head) * S + col_base;
 
 #pragma unroll
     for (int row = warp; row < S; row += kGdnBlockWarps) {
-        s_tile[row][lane] = state_base[size_t(row) * row_stride + lane];
+        s_tile[row][lane] = state_in_base[size_t(row) * row_stride + lane];
     }
     if (warp < 4) {
         const int i = warp * 32 + lane;
         sk[i] = k[q_head * S + i];
         sq[i] = q[q_head * S + i];
     }
-    __syncthreads();
+    if constexpr (USE_LDS_BARRIER) {
+        STRATA_HIP_LDS_BARRIER();
+    } else {
+        __syncthreads();
+    }
 
     float k_reg[4], q_reg[4];
 #pragma unroll
@@ -165,10 +206,14 @@ step_opt(float* __restrict__ state, const float* __restrict__ q, const float* __
     }
 
     if constexpr (!READONLY) {
-        __syncthreads();
+        if constexpr (USE_LDS_BARRIER) {
+            STRATA_HIP_LDS_BARRIER();
+        } else {
+            __syncthreads();
+        }
 #pragma unroll
         for (int row = warp; row < S; row += kGdnBlockWarps) {
-            state_base[size_t(row) * row_stride + lane] = s_tile[row][lane];
+            state_out_base[size_t(row) * row_stride + lane] = s_tile[row][lane];
         }
     }
 }
@@ -207,21 +252,32 @@ void native_gdn_step(float* state, const float* q, const float* k, const float* 
             throw std::invalid_argument("native GDN requires aligned input spans disjoint from state and output");
     }
     const float scale = 1.0f / sqrtf(float(S));
-    const char* ng_env = std::getenv("STRATA_GDN_NAN_GUARD");
-    const bool nan_guard = (ng_env == nullptr || ng_env[0] != '0' || ng_env[1] != '\0');
-    const char* ro_env = std::getenv("STRATA_GDN_READONLY");
-    const bool readonly = (ro_env != nullptr && ro_env[0] == '1' && ro_env[1] == '\0');
+    const int ng_override = native_gdn_env_tristate("STRATA_GDN_NAN_GUARD");
+    const bool nan_guard = (ng_override != 0);
+    const int ro_override = native_gdn_env_tristate("STRATA_GDN_READONLY");
+    const bool readonly = (ro_override == 1);
+    const bool use_gfx11_wave32 = native_gdn_zero_copy_env();
     const dim3 grid(unsigned(shape.h_v), 1, S / kGdnTileCols);
     const dim3 block(32, kGdnBlockWarps);
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
-    if (nan_guard && readonly) {
-        step_opt<true, true><<<grid, block, 0, cs>>>(state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
+    if (use_gfx11_wave32) {
+        if (nan_guard && readonly) {
+            step_opt<true, true, true><<<grid, block, 0, cs>>>(state, state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
+        } else if (nan_guard) {
+            step_opt<true, false, true><<<grid, block, 0, cs>>>(state, state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
+        } else if (readonly) {
+            step_opt<false, true, true><<<grid, block, 0, cs>>>(state, state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
+        } else {
+            step_opt<false, false, true><<<grid, block, 0, cs>>>(state, state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
+        }
+    } else if (nan_guard && readonly) {
+        step_opt<true, true, false><<<grid, block, 0, cs>>>(state, state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
     } else if (nan_guard) {
-        step_opt<true, false><<<grid, block, 0, cs>>>(state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
+        step_opt<true, false, false><<<grid, block, 0, cs>>>(state, state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
     } else if (readonly) {
-        step_opt<false, true><<<grid, block, 0, cs>>>(state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
+        step_opt<false, true, false><<<grid, block, 0, cs>>>(state, state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
     } else {
-        step_opt<false, false><<<grid, block, 0, cs>>>(state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
+        step_opt<false, false, false><<<grid, block, 0, cs>>>(state, state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
     }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));

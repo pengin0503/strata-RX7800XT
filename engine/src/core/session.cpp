@@ -6,7 +6,10 @@
 #include "strata/kernels/mrope.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/sota_session_hook.hpp"
+#include "strata/core/verify_replay.hpp"
+#include "strata/spec/controller.hpp"
 
+#include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/quantize_act.hpp"
@@ -19,9 +22,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 // The doorbell spin.  x86 pauses, aarch64 yields (include/strata/platform/cpu_relax.hpp).
@@ -74,11 +81,163 @@ uint64_t gdn_state_floats(const ModelGeometry& g) {
            (uint64_t) g.ssm_conv_channels * conv_hist;
 }
 
+// Wave 2 Lane 2: Zero-Bubble Host Runtime & Pipelined Decode Session helpers.
+// STRATA_GFX11_ZERO_BUBBLE_PIPE: default ON on gfx1101 via lock-free std::atomic + std::strtol.
+inline bool session_is_gfx1101_device() noexcept {
+#if defined(STRATA_USE_HIP)
+    static std::atomic<int> arch_cache[64]{};  // 0 unknown, 1 gfx1101, 2 other
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int st = arch_cache[dev].load(std::memory_order_acquire);
+    if (st == 0) {
+        cudaDeviceProp props{};
+        const bool ok = cudaGetDeviceProperties(&props, dev) == cudaSuccess &&
+                        strata::kernels::gfx_arch_is(props.gcnArchName, "gfx1101");
+        if (!ok) (void) cudaGetLastError();
+        st = ok ? 1 : 2;
+        arch_cache[dev].store(st, std::memory_order_release);
+    }
+    return st == 1;
+#else
+    return false;
+#endif
+}
+
+inline bool session_zero_bubble_pipe_enabled() noexcept {
+    static std::atomic<int> cached_override{-2};  // -2 uninit, -1 unset, 0 off, 1 on
+    int ov = cached_override.load(std::memory_order_acquire);
+    if (ov == -2) {
+        ov = strata::core::parse_env_tristate_strtol("STRATA_GFX11_ZERO_BUBBLE_PIPE");
+        cached_override.store(ov, std::memory_order_release);
+    }
+    if (ov >= 0) return ov != 0;
+    return session_is_gfx1101_device();
+}
+
+// Adaptive short-pause backoff: avoids busy-spin power waste without adding wakeup bubbles.
+inline void session_adaptive_pause(uint32_t spins) noexcept {
+    if (spins < 64u) {
+        STRATA_SPIN_PAUSE();
+    } else if (spins < 512u) {
+        STRATA_SPIN_PAUSE();
+        STRATA_SPIN_PAUSE();
+        STRATA_SPIN_PAUSE();
+        STRATA_SPIN_PAUSE();
+    } else if (spins < 2048u) {
+        std::this_thread::yield();
+    } else {
+        std::this_thread::sleep_for(std::chrono::microseconds(10));
+    }
+}
+
+// Asynchronous DeviceVerifyCommitMailbox epoch / event poller replacing blocking full-stream sync.
+inline bool session_poll_mailbox_epoch_async(const DeviceVerifyCommitMailbox* h_mailbox,
+                                             uint64_t target_epoch,
+                                             cudaEvent_t fallback_event,
+                                             double timeout_ms,
+                                             std::string& err,
+                                             const char* tag) {
+    using PollClock = std::chrono::steady_clock;
+    const auto t0 = PollClock::now();
+    uint32_t spins = 0;
+    for (;;) {
+        if (h_mailbox != nullptr && target_epoch > 0) {
+            const uint64_t seen_host =
+                *reinterpret_cast<const volatile uint64_t*>(&h_mailbox->host_visible_epoch);
+            const uint64_t seen_dev =
+                *reinterpret_cast<const volatile uint64_t*>(&h_mailbox->epoch);
+            if (seen_host >= target_epoch || seen_dev >= target_epoch) {
+                strata_load_fence();
+                return true;
+            }
+        }
+        if (fallback_event != nullptr && (h_mailbox == nullptr || target_epoch == 0 || (spins & 15u) == 15u)) {
+            const cudaError_t q = cudaEventQuery(fallback_event);
+            if (q == cudaSuccess) {
+                strata_load_fence();
+                return true;
+            }
+            if (q != cudaErrorNotReady) {
+                err = std::string(tag) + ": " + cudaGetErrorString(q);
+                return false;
+            }
+        }
+        if ((spins & 255u) == 255u) {
+            const double elapsed =
+                std::chrono::duration<double, std::milli>(PollClock::now() - t0).count();
+            if (elapsed > timeout_ms) {
+                err = std::string(tag) + ": async mailbox/event poll timed out";
+                return false;
+            }
+        }
+        session_adaptive_pause(spins++);
+    }
+}
+
+// Per-session SpecDepthCostController registry fed by live accepted_tokens and round_ms.
+class SessionSpecDepthRegistry {
+public:
+    void reset(const SessionState* owner, int max_spec) {
+        if (owner == nullptr) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        strata::spec::SpecDepthCostController::Config cfg{};
+        cfg.max_spec = std::clamp(max_spec, 1, strata::spec::SpecDepthCostController::kMaxSpec);
+        auto& entry = entries_[owner];
+        entry.ctrl = strata::spec::SpecDepthCostController(cfg);
+        entry.last_k = entry.ctrl.current_k();
+    }
+
+    int observe_and_choose(const SessionState* owner, int proposed_k, int accepted_tokens,
+                           double round_ms, int max_spec) {
+        const int cap = std::clamp(max_spec, 1, strata::spec::SpecDepthCostController::kMaxSpec);
+        if (owner == nullptr) return cap;
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = entries_.find(owner);
+        if (it == entries_.end()) {
+            strata::spec::SpecDepthCostController::Config cfg{};
+            cfg.max_spec = cap;
+            it = entries_.emplace(owner, Entry{strata::spec::SpecDepthCostController(cfg), cap}).first;
+        }
+        strata::spec::SpecDepthCostController::Observation obs{};
+        obs.proposed_k = std::clamp(proposed_k, 1, cap);
+        obs.accepted_tokens = std::clamp(accepted_tokens, 0, obs.proposed_k);
+        obs.round_ms = round_ms;
+        it->second.ctrl.observe(obs);
+        const auto dec = it->second.ctrl.choose_depth(cap);
+        it->second.last_k = dec.k;
+        return dec.k;
+    }
+
+    void erase(const SessionState* owner) {
+        if (owner == nullptr) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        entries_.erase(owner);
+    }
+
+private:
+    struct Entry {
+        strata::spec::SpecDepthCostController ctrl{};
+        int last_k = 1;
+    };
+    std::mutex mu_;
+    std::map<const SessionState*, Entry> entries_;
+};
+
+inline SessionSpecDepthRegistry& session_spec_depth_registry() {
+    static SessionSpecDepthRegistry reg;
+    return reg;
+}
+
 bool poll_doorbell(const Doorbell* db, cudaEvent_t probe, uint32_t want, int64_t layer,
                    const char* tag, std::string& err, bool* mid_graph_out) {
     bool rang = false;
     bool mid_graph = false;
+    const bool zero_bubble_on = session_zero_bubble_pipe_enabled();
     volatile uint32_t* const seq = db->h_seq;
+    uint32_t spins = 0;
     for (;;) {
         // Per-iteration driver query is required so mapped pinned doorbell writes become host-visible.
         const cudaError_t q = cudaEventQuery(probe);
@@ -92,7 +251,8 @@ bool poll_doorbell(const Doorbell* db, cudaEvent_t probe, uint32_t want, int64_t
             return false;
         }
         if (rang) break;
-        STRATA_SPIN_PAUSE();
+        if (zero_bubble_on) session_adaptive_pause(spins++);
+        else STRATA_SPIN_PAUSE();
     }
     strata_load_fence();
     if (mid_graph_out != nullptr) *mid_graph_out = mid_graph;
@@ -207,6 +367,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // `session_zero`; it survives every token, which is the whole point of a conv history.
     s.ple_hist = (float*) take(ple_hist_bytes());
     s.R = s.block.R;
+    session_spec_depth_registry().reset(&s, strata::spec::SpecDepthCostController::Config{}.max_spec);
 #if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
     strata::core::sota_session_emit_startup_banner_if_active("session");
 #endif
@@ -214,6 +375,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 }
 
 void session_release(SessionState& s) {
+    session_spec_depth_registry().erase(&s);
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
         QsaState& q = s.qsa_states[s.qsa_ord0 + j];
         if (q.owns_rope) {
@@ -265,6 +427,7 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     s.ple_prev[0] = -1;
     s.ple_prev[1] = -1;
     s.ple_token = -1;
+    session_spec_depth_registry().reset(&s, strata::spec::SpecDepthCostController::Config{}.max_spec);
 }
 
 /// Sets `s.gdn.state`/`conv_state` for `layer`, which is what makes one layer's GDN state its own.  Shared by
@@ -643,7 +806,9 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
     constexpr const char* kLoopTag = "session_loop: ";
     if (!launch_pre(0, kLoopTag, err)) return false;
 
-    auto t_launch = std::chrono::steady_clock::now();
+    const bool zero_bubble_on = session_zero_bubble_pipe_enabled();
+    const auto t_round_start = std::chrono::steady_clock::now();
+    auto t_launch = t_round_start;
     for (int64_t l = 0; l < g.n_layers; ++l) {
         bool mid_graph = false;
         if (!poll_doorbell(s.db, probe, ++expected, l, kLoopTag, err, &mid_graph)) return false;
@@ -672,10 +837,24 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
         gr.ms_host += std::chrono::duration<double, std::milli>(t_end - t_ring).count();
         t_launch = t_end;
     }
-    if ((!overlap || dump_layers != nullptr) && cudaStreamSynchronize(cs) != cudaSuccess) {
-        err = "session_loop: final sync";
-        return false;
+    if (!overlap || dump_layers != nullptr) {
+        if (zero_bubble_on) {
+            if (cudaEventRecord(probe, cs) != cudaSuccess) {
+                err = "session_loop: final event record";
+                return false;
+            }
+            if (!session_poll_mailbox_epoch_async(nullptr, 0, probe, 20000.0, err, "session_loop: final async wait")) {
+                return false;
+            }
+        } else if (cudaStreamSynchronize(cs) != cudaSuccess) {
+            err = "session_loop: final sync";
+            return false;
+        }
     }
+    const double round_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_round_start).count();
+    (void) session_spec_depth_registry().observe_and_choose(
+        &s, 1, 1, round_ms, strata::spec::SpecDepthCostController::Config{}.max_spec);
     return true;
 }
 

@@ -23,6 +23,48 @@
 
 namespace strata::kernels {
 
+/// Wave32-coalesced HC weight layout kind for RX 7800 XT (gfx1101) Decode 200 overhaul.
+enum class HcWeightLayoutKind : uint8_t {
+    RowMajorBf16 = 0,          ///< Legacy row-major BF16 [row][col]
+    Wave32CoalescedBf16 = 1,   ///< Packed [row][tile_256][lane_32][elem_8] for 128-bit Wave32 coalesced loads
+    SelectiveQ8_0 = 2,         ///< Parity-gated selective Q8_0 (KLD <= 0.006 gate)
+};
+
+/// MALL (64 MiB Infinity Cache) residency hint for gfx1101 HC weight streams.
+enum class HcMallResidencyHint : uint8_t {
+    NonTemporalCold = 0,       ///< Streaming non-temporal loads (preserve MALL for activations/KV)
+    MallResidentHot = 1,       ///< Cached L1/L2/MALL loads for hot HC projections
+    AdaptiveL2 = 2,            ///< Let hardware L2/MALL policy decide based on working set
+};
+
+/// Wave32-coalesced HC weight layout & MALL residency descriptor (gfx1101).
+/// Carries optional pre-packed Wave32 BF16 weights and optional parity-gated selective Q8_0 weights.
+struct HcWave32LayoutDesc {
+    HcWeightLayoutKind kind = HcWeightLayoutKind::RowMajorBf16;
+    HcMallResidencyHint mall_hint = HcMallResidencyHint::NonTemporalCold;
+    int32_t n_embd = 0;
+    int32_t hc = 4;
+    int32_t hc_lr = 320;
+    int32_t wave_size = 32;
+    int32_t k_tile = 256;                  ///< 32 lanes x 8 BF16 elements = 256 elements (512B/tile)
+    bool selective_q8_parity_gated = false;
+    float max_parity_kld = 0.006f;         ///< Architecture redesign KLD gate (<= 0.006)
+    const uint16_t* packed_down = nullptr; ///< Wave32-coalesced BF16 down weights [hc_lr][hc*n_embd]
+    const uint16_t* packed_up = nullptr;   ///< Wave32-coalesced BF16 up weights [hc*n_embd][hc_lr]
+    const uint8_t* selective_q8_down = nullptr; ///< Optional parity-gated Q8_0 down weights
+    const uint8_t* selective_q8_up = nullptr;   ///< Optional parity-gated Q8_0 up weights
+
+    constexpr bool is_wave32_coalesced() const noexcept {
+        return kind == HcWeightLayoutKind::Wave32CoalescedBf16 && wave_size == 32 && k_tile == 256 &&
+               packed_down != nullptr && packed_up != nullptr;
+    }
+
+    constexpr bool is_selective_q8_ready() const noexcept {
+        return kind == HcWeightLayoutKind::SelectiveQ8_0 && selective_q8_parity_gated &&
+               selective_q8_down != nullptr && selective_q8_up != nullptr;
+    }
+};
+
 struct FusedGrArgs {
     const float* R = nullptr;          ///< (hc, n_embd), read by `down`; `up` updates it in place when apply
     float* R_out = nullptr;            ///< == R for the in-place update
@@ -51,9 +93,25 @@ struct FusedGrArgs {
     /// 32 contiguous values here ([row][col / 32]).  w_inject stays bf16.
     const float* s_down = nullptr;
     const float* s_up = nullptr;
+    /// gfx1101 Wave32 HC overhaul: optional Wave32-coalesced weight layout & MALL residency descriptor.
+    const HcWave32LayoutDesc* wave32_layout = nullptr;
+    /// gfx1101 Wave32 HC overhaul: when true and q8_mixed != nullptr, emit block_q8_1 directly from LDS/registers
+    /// without writing intermediate FP32 `mixed` to global memory.
+    bool skip_fp32_mixed_write = false;
 };
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);
+/// gfx1101 Wave32 HC superfuse gate (STRATA_GFX11_HC_SUPERFUSE, default ON on gfx1101).
+bool hc_gfx11_superfuse_enabled();
+/// Pack row-major BF16 HC weights [rows, cols] into Wave32-coalesced [rows][tile_256][lane_32][elem_8] layout.
+void hc_wave32_pack_bf16(const uint16_t* src_row_major, uint16_t* dst_wave32, int64_t rows, int64_t cols, void* stream);
+/// Build a Wave32-coalesced HC layout & MALL residency descriptor.
+HcWave32LayoutDesc hc_make_wave32_layout_desc(int32_t n_embd, int32_t hc, int32_t hc_lr,
+                                              const uint16_t* packed_down, const uint16_t* packed_up,
+                                              HcMallResidencyHint mall_hint = HcMallResidencyHint::MallResidentHot,
+                                              bool selective_q8_parity_gated = false,
+                                              const uint8_t* selective_q8_down = nullptr,
+                                              const uint8_t* selective_q8_up = nullptr);
 /// STRATA_HC_Q8: n int8 codes with one fp32 scale per 32 -> bf16 (the prompt path's GEMMs take bf16).
 void hc_q8_to_bf16(const void* codes, const float* scales, uint16_t* out, long long n, void* stream);
 void fused_gr_read(const FusedGrArgs& a, void* stream);

@@ -16,9 +16,31 @@
         const bool native_router_256 = use_router_256 &&
                                        w_router != nullptr && w_router->kind == WeightKind::Bf16InF32 &&
                                        native_router_topk_supported((int) NE, (int) K);
-        const bool native_router_batched = dec_batch && n > 1 && w_router != nullptr && native_router_enabled() &&
-                                           ((NE == 512 && K == 10) || native_router_256);
-        if (native_router_batched) {
+        const bool router_needs_logits =
+            (route_prior > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr) ||
+            (route_resident_cfg().margin > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr)
+#if defined(STRATA_USE_HIP)
+            || (dev_hits && swift_resident_margin_ > 0.f)
+#endif
+            ;
+        bool router_superfused = false;
+        if (gfx11_router_superfuse && dec_batch && w_router != nullptr &&
+            w_router->kind == WeightKind::Bf16InF32 && w_sgi == nullptr) {
+            try {
+                router_superfused = bf16_gemv_fp32_router_topk_fused(
+                    mixed_ + tb * N, N, (const uint16_t*) w_router->data,
+                    ids_ + tb * K, w_ + tb * K, N, (int) NE, (int) K, n, cs,
+                    router_needs_logits ? (logits_ + tb * NE) : nullptr);
+            } catch (const std::exception& e) {
+                err = "verify fused router: " + std::string(e.what());
+                return false;
+            }
+        }
+        const bool native_router_batched = !router_superfused && dec_batch && n > 1 && w_router != nullptr &&
+                                           native_router_enabled() && ((NE == 512 && K == 10) || native_router_256);
+        if (router_superfused) {
+            // Fused Wave32 BF16 router GEMV + Top-K already populated ids_ and w_ (and optional logits_).
+        } else if (native_router_batched) {
             try {
                 if (w_sgi != nullptr)
                     sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
@@ -48,7 +70,8 @@
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
         }
         stamp(l, 33, grp);   // the routing (projection + top-k) done; what follows in 17 is the plan / doorbell
-        strata::dispatch::notef("router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld", (long) native_router_batched, (long) sg_ready, (long) (route_prior > 0.0f));
+        strata::dispatch::notef("router layer: superfused=%ld, batched native router=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld",
+                                (long) router_superfused, (long) native_router_batched, (long) sg_ready, (long) (route_prior > 0.0f));
         // STRATA_ROUTE_PRIOR=lambda (changes the output): the top-10 picked again with a logit bonus for the resident
         // experts; the weights stay the router's (route_prior.cu).  g_route_prior() above: off unless STRATA_ROUTE_PRIOR is set
         // (measured on an RTX 3060 12 GB at 2.0: story +37.6%, code +35.2%; on an RTX PRO 5000 72 GB -1.9% / -0.5%, on 2x RTX A4000
@@ -158,18 +181,37 @@
             qdedup = qdedup_enabled && !sh_fork && exp_lay.native;
             // When STRATA_SH_STREAM=1 and STRATA_QFUSE_HC=1 both fire on a non-Hadamard layer, nat_xq_ already
             // holds xm's q8_1 image before ev_fork_ and is read-only for the rest of the layer.
-            const bool sh_q8_reuse = sh_reuse_enabled && q8_ffn && exp_lay.native && !exp_lay.fmt[(size_t) l].had_gu;
-            if (qdedup && !q8_ffn) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
+            const bool sh_q8_reuse = (sh_reuse_enabled || (gfx11_superfuse_wire && !sh_fork)) &&
+                                     q8_ffn && exp_lay.native && !exp_lay.fmt[(size_t) l].had_gu;
+            if (qdedup && !q8_ffn) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * q8_row_bytes, cs);
             if (!shared_expert_native_bf16_enabled()) {
                 // Rows [tb, te) are contiguous in mixed_ and sh_bf16_; one bulk launch avoids n-1 extra launches
                 f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, sh_stream);
             }
+            const void* const sh_x_q8 = (qdedup || sh_q8_reuse)
+                                            ? (const void*) (nat_xq_ + (size_t) tb * q8_row_bytes)
+                                            : nullptr;
             try {
-                shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
-                                    sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
-                                    (qdedup || sh_q8_reuse) ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
-                                    (sg_ready ? 1 : 0) | (lfuse_pair && n > 1 && n <= 8 ? 2 : 0));
-                sg_gated_[grp] = sg_ready;
+                bool sh_superfused = false;
+                if (gfx11_mmvq_superfuse && sg_ready && shared_expert_native_bf16_enabled() &&
+                    wsg->native_type == wsu->native_type) {
+                    sh_superfused = strata::kernels::native_mmvq_swiglu_q8_1(
+                        wsg->native_type, wsg->native_data, wsu->native_type, wsu->native_data,
+                        sh_x_q8 != nullptr ? nullptr : xm, sh_x_q8,
+                        nullptr, nsw.q8_1, (int) N, (int) g.n_ff, n, sh_stream);
+                    if (sh_superfused) {
+                        native_mmvq(wsd->native_type, wsd->native_data, nsw.q8_1, shared_ + tb * N,
+                                    (int) g.n_ff, (int) N, n, sh_stream);
+                        sg_gated_[grp] = true;
+                    }
+                }
+                if (!sh_superfused) {
+                    shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
+                                        sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
+                                        sh_x_q8,
+                                        (sg_ready ? 1 : 0) | (lfuse_pair && n > 1 && n <= 8 ? 2 : 0));
+                    sg_gated_[grp] = sg_ready;
+                }
             } catch (const std::exception& e) {
                 err = std::string("verify shared expert: ") + e.what();
                 return false;

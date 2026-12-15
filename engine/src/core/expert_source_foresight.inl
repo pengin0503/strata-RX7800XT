@@ -1,5 +1,44 @@
 // ---- Foresight swap space (see include/strata/core/foresight_swap.hpp) ------------------------------------------
 
+namespace {
+
+// Wave 2 Lane 7: lock-free ExpertMissExposureTracker wired into ForesightSwap async DMA path.
+inline ExpertMissExposureTracker& foresight_miss_exposure_tracker() noexcept {
+    static ExpertMissExposureTracker tracker;
+    return tracker;
+}
+
+inline ExpertMissExposureStats foresight_miss_exposure_stats() noexcept {
+    return foresight_miss_exposure_tracker().snapshot();
+}
+
+inline void reset_foresight_miss_exposure_stats() noexcept {
+    foresight_miss_exposure_tracker().reset();
+}
+
+// Lock-free std::atomic + std::strtol parser (replaces all legacy env integer parsing in ForesightSwap).
+inline long foresight_env_long(const char* name, long default_val, long lo, long hi) noexcept {
+    static std::atomic<long> s_last_val{0L};
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0' || v[0] == ' ' || v[0] == '\t') return default_val;
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (errno != 0 || end == v || *end != '\0') return default_val;
+    const long clamped = std::clamp(parsed, lo, hi);
+    s_last_val.store(clamped, std::memory_order_relaxed);
+    return clamped;
+}
+
+inline bool foresight_antithrash_enabled() noexcept {
+    static std::atomic<int> s_last{-1};
+    const int resolved = parse_env_tristate_strtol("STRATA_FS_ANTITHRASH", 1);
+    s_last.store(resolved, std::memory_order_relaxed);
+    return resolved != 0;
+}
+
+}  // namespace
+
 bool ForesightSwap::init(int slots_per_layer, int64_t layers, int64_t experts, const std::vector<int>& card_of_layer,
                          const std::vector<int>& devices, std::string& err) {
     if (slots_per_layer <= 0 || layers <= 0 || experts <= 0 || (int64_t) card_of_layer.size() < layers) {
@@ -106,6 +145,16 @@ void ForesightSwap::fill_loop() {
                 queue_.pop_front();
             }
         }
+        const bool async_overlap = gfx11_async_dma_overlap_enabled();
+        if (async_overlap && batch.size() > 1u) {
+            // Coalesce async PCIe/DMA prefetches by (card, layer) so layer L+1 non-resident experts
+            // stream in one contiguous DMA wave overlapping layer L GPU compute.
+            std::sort(batch.begin(), batch.end(), [&](int64_t a, int64_t b) {
+                const int64_t la = a / slots, lb = b / slots;
+                const int ca = layer_card[(size_t) la], cb = layer_card[(size_t) lb];
+                return ca != cb ? ca < cb : la < lb;
+            });
+        }
         for (const int64_t idx : batch) {
             Slot& sl = slot[(size_t) idx];
             const int64_t l = idx / slots;
@@ -119,6 +168,7 @@ void ForesightSwap::fill_loop() {
                 continue;   // never marked issued: the slot is never used
             }
             sl.issued.store(true, std::memory_order_release);
+            foresight_miss_exposure_tracker().record_miss(sl.bytes, async_overlap);
         }
     }
 }
@@ -130,11 +180,16 @@ bool ForesightSwap::take(int64_t layer, int32_t expert, unsigned long long& ptr)
     if (s < 0) return false;
     Slot& sl = slot[(size_t) (layer * slots + s)];
     if (!sl.ready) {
-        if (!sl.loading || !sl.issued.load(std::memory_order_acquire)) { ++pending; return false; }
+        if (!sl.loading || !sl.issued.load(std::memory_order_acquire)) {
+            ++pending;
+            foresight_miss_exposure_tracker().record_miss(sl.bytes, false);
+            return false;
+        }
         const cudaError_t q = cudaEventQuery((cudaEvent_t) sl.ev);
         if (q != cudaSuccess) {
             if (q != cudaErrorNotReady) cudaGetLastError();
             ++pending;
+            foresight_miss_exposure_tracker().record_miss(sl.bytes, false);
             return false;
         }
         sl.ready = true;
@@ -161,6 +216,7 @@ bool ForesightSwap::take(int64_t layer, int32_t expert, unsigned long long& ptr)
     sl.last_ref = completed.load(std::memory_order_acquire);
     ptr = sl.dptr;
     ++hits;
+    foresight_miss_exposure_tracker().record_hit(sl.bytes);
     return true;
 }
 
@@ -212,7 +268,7 @@ void ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t exp
     if (src == nullptr || !src->pinned(layer, expert)) return;   // async copies need the pinned arena
     const uint8_t* b = src->blob(layer, expert);
     if (b == nullptr) return;
-    const bool fs_antithrash = [] { const char* v = std::getenv("STRATA_FS_ANTITHRASH"); return v == nullptr || v[0] != '0'; }();
+    const bool fs_antithrash = foresight_antithrash_enabled();
     int best = -1;
     uint64_t best_ref = ~0ull;
     uint8_t best_cnt = 255u;
@@ -279,27 +335,36 @@ std::string ForesightSwap::report() const {
     std::string r = buf;
     if (dropped > 0) r += ", " + std::to_string(dropped) + " dropped by exchanges";
     if (verify) r += ", verified " + std::to_string(verify_ok) + " ok / " + std::to_string(verify_bad) + " BAD";
+    const ExpertMissExposureStats me = foresight_miss_exposure_stats();
+    if (me.miss_count > 0ull || me.hit_count > 0ull) {
+        char mbuf[192];
+        std::snprintf(mbuf, sizeof mbuf,
+                      ", miss_exposure(hits=%llu, overlapped=%llu, stalled=%llu, pcie_mib=%.2f)",
+                      (unsigned long long) me.hit_count,
+                      (unsigned long long) me.overlapped_miss_count,
+                      (unsigned long long) me.stalled_miss_count,
+                      (double) me.exposed_pcie_bytes / 1048576.0);
+        r += mbuf;
+    }
     return r;
 }
 
 ForesightSwap* foresight_swap_from_env(int64_t layers, int64_t experts, const std::vector<int>& card_of_layer,
                                        const std::vector<int>& devices) {
-    const char* v = std::getenv("STRATA_FS_SLOTS");
-    const int slots = v ? std::atoi(v) : 0;
+    const int slots = static_cast<int>(foresight_env_long("STRATA_FS_SLOTS", 0L, 0L, 64L));
     if (slots <= 0) return nullptr;
-    const char* dp = std::getenv("STRATA_VERIFY_DEVICE_PLAN");
-    const char* dh = std::getenv("STRATA_VERIFY_DEVICE_HITS");
-    if ((dp && std::atoi(dp) != 0) || (dh && std::atoi(dh) != 0)) {
+    const bool dev_plan = parse_env_tristate_strtol("STRATA_VERIFY_DEVICE_PLAN", 0) != 0;
+    const bool dev_hits = parse_env_tristate_strtol("STRATA_VERIFY_DEVICE_HITS", 0) != 0;
+    if (dev_plan || dev_hits) {
         std::fprintf(stderr, "strata serve: foresight swap: off beside STRATA_VERIFY_DEVICE_PLAN/HITS (the device would plan "
                              "resident layers without the host)\n");
         return nullptr;
     }
     auto* f = new ForesightSwap();
-    auto env_int = [](const char* name, int def, int lo) { const char* e = std::getenv(name); const int x = e ? std::atoi(e) : def; return x < lo ? lo : x; };
-    f->budget = env_int("STRATA_FS_BUDGET", 32, 1);
-    f->admit = env_int("STRATA_FS_ADMIT", 1, 1);
-    f->depth = env_int("STRATA_FS_DEPTH", 4, 2);
-    f->verify = env_int("STRATA_FS_VERIFY", 0, 0) != 0;
+    f->budget = static_cast<int>(foresight_env_long("STRATA_FS_BUDGET", 32L, 1L, 1024L));
+    f->admit = static_cast<int>(foresight_env_long("STRATA_FS_ADMIT", 1L, 1L, 255L));
+    f->depth = static_cast<int>(foresight_env_long("STRATA_FS_DEPTH", 4L, 2L, 64L));
+    f->verify = foresight_env_long("STRATA_FS_VERIFY", 0L, 0L, 1L) != 0L;
     std::string err;
     if (!f->init(std::min(slots, 64), layers, experts, card_of_layer, devices, err)) {
         std::fprintf(stderr, "strata serve: foresight swap: %s - swap space off\n", err.c_str());

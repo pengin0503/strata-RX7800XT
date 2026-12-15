@@ -1,13 +1,15 @@
 // Numerical contract: pinned ggml/src/ggml-cuda/rope.cu, rope_multi/rope_yarn.
-// PR #19 Wave 3 (W3-03): ROCm 10.2 64-bit kWarpFullMask, gfx1101 Wave32 __launch_bounds__,
-// 64-bit 1M-context row/pair indexing, deduplicated warp_sum, rope_cs & dispatch helpers (Delta-KLD = 0).
+// PR #19 Wave 3 (W3-03) + Wave 2 Lane 4: ROCm 10.2 64-bit kWarpFullMask, gfx1101 Wave32 __launch_bounds__,
+// 1-read/1-write float4 RoPE + fused rope+scale under STRATA_GFX11_ACT_SUPERFUSE (Delta-KLD = 0).
 // MIT License - Copyright (c) 2023-2026 The ggml authors
 // Permission is hereby granted, free of charge, to any person obtaining a copy of this software.
 // THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED.
 
 #include "strata/kernels/native_rope.hpp"
+#include "strata/common/rdna3_wave32_primitives.hpp"
 #include "strata/core/format_agnostic_opt.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
+#include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/mrope.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
@@ -30,11 +32,67 @@ constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_rope RDNA3/RDNA4 path requires Wave32");
 #endif
-#if defined(__gfx1101__)
+#if defined(__gfx1101__) || defined(__HIP_PLATFORM_AMD__)
 #define STRATA_ROPE_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
 #else
-#define STRATA_ROPE_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), 1)
+#define STRATA_ROPE_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T))
 #endif
+
+inline int rope_strtol_env(const char* name, int default_val) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return default_val;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    return (end != v) ? static_cast<int>(parsed) : default_val;
+}
+
+inline bool rope_is_gfx1101(int dev) {
+#if defined(__HIP_PLATFORM_AMD__)
+    static std::atomic<int8_t> per_dev[64]{};  // 0 unknown, 1 no, 2 yes
+    if (dev < 0 || dev >= 64) return false;
+    int8_t v = per_dev[dev].load(std::memory_order_acquire);
+    if (!v) {
+        cudaDeviceProp p{};
+        const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess;
+        if (!ok) (void) cudaGetLastError();
+        v = (ok && strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101")) ? 2 : 1;
+        per_dev[dev].store(v, std::memory_order_release);
+    }
+    return v == 2;
+#else
+    (void) dev;
+    return false;
+#endif
+}
+
+// STRATA_GFX11_ACT_SUPERFUSE: default ON on gfx1101 via lock-free std::atomic + std::strtol parser.
+inline bool rope_act_superfuse_enabled() {
+    static std::atomic<int> env_cache{-2};  // -2 uninitialized, -1 unset, 0 off, 1 on
+    int env = env_cache.load(std::memory_order_relaxed);
+    if (env == -2) {
+        const int tri = strata::common::detail::env_flag_tristate("STRATA_GFX11_ACT_SUPERFUSE");
+        if (tri >= 0) {
+            env = tri;
+        } else {
+            const char* raw = std::getenv("STRATA_GFX11_ACT_SUPERFUSE");
+            env = (raw != nullptr && raw[0] != '\0')
+                      ? (rope_strtol_env("STRATA_GFX11_ACT_SUPERFUSE", 1) != 0 ? 1 : 0)
+                      : -1;
+        }
+        env_cache.store(env, std::memory_order_relaxed);
+    }
+    if (env >= 0) return env != 0;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return rope_is_gfx1101(dev);
+}
+
+inline bool rope_aligned16(const void* p) {
+    return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
+}
 
 __device__ __forceinline__ float warp_sum(float v) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
@@ -108,6 +166,66 @@ __global__ void apply(const float* x, float* out, int rows, int width,
     out[start + p + half] = a * s + b * c;
 }
 
+// Wave 2 Lane 4: 1-Wave32-per-row 16B float4 vectorized RoPE (n_rot == 64, 16B-aligned x/out, bit-exact).
+template <bool TAB>
+STRATA_ROPE_LAUNCH_BOUNDS(128, 4)
+__global__ void apply_vec4(const float* x, float* out, int rows, int width,
+                           int n_rot, float theta_scale, float freq_scale, float corr_low, float corr_high,
+                           float ext_factor, float mscale, const int* positions, const int32_t* mtab, RopeTab rt) {
+    const int lane = int(threadIdx.x & 31);
+    const int64_t row = int64_t(blockIdx.x) * int64_t(blockDim.x >> 5) + int64_t(threadIdx.x >> 5);
+    if (row >= rows) return;
+    const std::size_t start = std::size_t(row) * std::size_t(width);
+    const int half = n_rot >> 1;  // 32
+    float c, s;
+    rope_cs<TAB>(positions[row], lane, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt, c, s);
+    const float a = x[start + std::size_t(lane)];
+    const float b = x[start + std::size_t(lane + half)];
+    out[start + std::size_t(lane)] = a * c - b * s;
+    out[start + std::size_t(lane + half)] = a * s + b * c;
+    if (x != out && width > n_rot) {
+        const float4* src4 = reinterpret_cast<const float4*>(x + start + std::size_t(n_rot));
+        float4* dst4 = reinterpret_cast<float4*>(out + start + std::size_t(n_rot));
+        const int tail4 = (width - n_rot) >> 2;
+        for (int i = lane; i < tail4; i += 32) {
+            dst4[i] = src4[i];
+        }
+    }
+}
+
+// Wave 2 Lane 4: 1-read/1-write fused RoPE + post-scale (eliminates standalone scale_inplace launch & VRAM roundtrip).
+template <bool TAB>
+STRATA_ROPE_LAUNCH_BOUNDS(128, 4)
+__global__ void apply_rope_scale_vec4(const float* x, float* out, int rows, int width,
+                                      int n_rot, float out_scale, float theta_scale, float freq_scale,
+                                      float corr_low, float corr_high, float ext_factor, float mscale,
+                                      const int* positions, const int32_t* mtab, RopeTab rt) {
+    const int lane = int(threadIdx.x & 31);
+    const int64_t row = int64_t(blockIdx.x) * int64_t(blockDim.x >> 5) + int64_t(threadIdx.x >> 5);
+    if (row >= rows) return;
+    const std::size_t start = std::size_t(row) * std::size_t(width);
+    const int half = n_rot >> 1;  // 32
+    float c, s;
+    rope_cs<TAB>(positions[row], lane, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt, c, s);
+    const float a = x[start + std::size_t(lane)];
+    const float b = x[start + std::size_t(lane + half)];
+    out[start + std::size_t(lane)] = (a * c - b * s) * out_scale;
+    out[start + std::size_t(lane + half)] = (a * s + b * c) * out_scale;
+    if (width > n_rot) {
+        const float4* src4 = reinterpret_cast<const float4*>(x + start + std::size_t(n_rot));
+        float4* dst4 = reinterpret_cast<float4*>(out + start + std::size_t(n_rot));
+        const int tail4 = (width - n_rot) >> 2;
+        for (int i = lane; i < tail4; i += 32) {
+            float4 v = src4[i];
+            v.x *= out_scale;
+            v.y *= out_scale;
+            v.z *= out_scale;
+            v.w *= out_scale;
+            dst4[i] = v;
+        }
+    }
+}
+
 template <bool TAB, int BlockSize>
 STRATA_ROPE_LAUNCH_BOUNDS(BlockSize, BlockSize == 128 ? 4 : 2)
 __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __restrict__ gamma, float* out,
@@ -177,8 +295,7 @@ bool same_scaling(const RopeScaling& a, const RopeScaling& b) {
            a.beta_fast == b.beta_fast && a.beta_slow == b.beta_slow;
 }
 bool rope_table_enabled() {
-    const char* e = std::getenv("STRATA_ROPE_TABLE");
-    return e != nullptr && e[0] == '1';
+    return rope_strtol_env("STRATA_ROPE_TABLE", 0) == 1;
 }
 struct RopeLaunchCtx { float theta_scale; RopeKernelArgs k; RopeTab rt; const int32_t* mtab; cudaStream_t st; };
 RopeLaunchCtx make_rope_ctx(const RopeScaling& scaling, int n_rot, void* stream) {
@@ -204,8 +321,7 @@ RopeTab rope_table_for(const RopeScaling& scaling) {
 void native_rope_set_enabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
 bool native_rope_enabled() { return enabled.load(std::memory_order_relaxed); }
 bool native_norm_rope_usable(int head_dim, int n_rot) {
-    const char* off = std::getenv("STRATA_NO_NORM_ROPE");
-    if (off != nullptr && off[0] != '\0' && off[0] != '0') return false;
+    if (rope_strtol_env("STRATA_NO_NORM_ROPE", 0) != 0) return false;
 #if defined(__HIPCC__)
     const bool on = strata::core::resolve_fusion_flag("STRATA_NORM_ROPE", /*fallback_mega_fuse=*/true);
 #else
@@ -227,11 +343,41 @@ void native_rope_apply(const float* x, float* out, int rows, int head_dim,
         overlaps(positions, pos_bytes, out, bytes) || overlaps(positions, pos_bytes, x, bytes))
         throw std::invalid_argument("native RoPE buffers partially overlap");
     const auto ctx = make_rope_ctx(scaling, n_rot, stream);
-    const unsigned threads = (x == out && n_rot == 64 && native_norm_rope_usable(head_dim, n_rot)) ? 32u : 128u;
-    const dim3 grid(threads == 32u ? 1u : unsigned((head_dim / 2 + 127) / 128), unsigned(rows));
-    STRATA_DISPATCH_TAB(ctx.rt.cos != nullptr, apply, grid, threads, ctx.st, x, out, rows, head_dim, n_rot, ctx.theta_scale,
-        ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor,
-        positions, ctx.mtab, ctx.rt);
+    if (rope_act_superfuse_enabled() && rope_aligned16(x) && rope_aligned16(out)) {
+        constexpr unsigned kThreads = 128u;  // 4 Wave32s = 4 rows/CTA
+        const dim3 grid(unsigned((rows + 3) / 4));
+        STRATA_DISPATCH_TAB(ctx.rt.cos != nullptr, apply_vec4, grid, kThreads, ctx.st, x, out, rows, head_dim, n_rot,
+            ctx.theta_scale, ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor,
+            positions, ctx.mtab, ctx.rt);
+    } else {
+        const unsigned threads = (x == out && n_rot == 64 && native_norm_rope_usable(head_dim, n_rot)) ? 32u : 128u;
+        const dim3 grid(threads == 32u ? 1u : unsigned((head_dim / 2 + 127) / 128), unsigned(rows));
+        STRATA_DISPATCH_TAB(ctx.rt.cos != nullptr, apply, grid, threads, ctx.st, x, out, rows, head_dim, n_rot, ctx.theta_scale,
+            ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor,
+            positions, ctx.mtab, ctx.rt);
+    }
+    check_cuda_launch();
+}
+
+void native_rope_apply_scale(const float* x, float* out, int rows, int head_dim,
+                             int n_rot, float out_scale, const RopeScaling& scaling,
+                             const int* positions, void* stream) {
+    if (!x || !out || !positions || !stream || rows < 1 || rows > 65535 ||
+        (head_dim != 128 && head_dim != 256) || n_rot != 64 || !std::isfinite(out_scale) ||
+        rope_scaling_invalid(scaling) != nullptr ||
+        !rope_aligned16(x) || !rope_aligned16(out) || reinterpret_cast<std::uintptr_t>(positions) % 4)
+        throw std::invalid_argument("native_rope_apply_scale requires 16B-aligned F32 rows, width 128/256, rotation 64, finite scale");
+    const std::size_t bytes = std::size_t(rows) * std::size_t(head_dim) * sizeof(float);
+    const std::size_t pos_bytes = std::size_t(rows) * sizeof(int);
+    if ((x != out && overlaps(x, bytes, out, bytes)) ||
+        overlaps(positions, pos_bytes, out, bytes) || overlaps(positions, pos_bytes, x, bytes))
+        throw std::invalid_argument("native_rope_apply_scale buffers partially overlap");
+    const auto ctx = make_rope_ctx(scaling, n_rot, stream);
+    constexpr unsigned kThreads = 128u;  // 4 Wave32s = 4 rows/CTA
+    const dim3 grid(unsigned((rows + 3) / 4));
+    STRATA_DISPATCH_TAB(ctx.rt.cos != nullptr, apply_rope_scale_vec4, grid, kThreads, ctx.st, x, out, rows, head_dim,
+        n_rot, out_scale, ctx.theta_scale, ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high,
+        ctx.k.ext_factor, ctx.k.attn_factor, positions, ctx.mtab, ctx.rt);
     check_cuda_launch();
 }
 

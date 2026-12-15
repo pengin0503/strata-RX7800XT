@@ -3711,6 +3711,14 @@ int main(int argc, char** argv) {
 #endif
             }
             strata::core::apply_arch_defaults(ad.gcnArchName, all_igpu, o.batch, kMmqBuilt);
+            env_cfg::set_detected_gfx1101(env_cfg::detail::is_gfx1101_arch_name(ad.gcnArchName));
+            {
+                const auto d200_snap = env_cfg::snapshot_decode200(ad.gcnArchName);
+                if (d200_snap.is_gfx1101 || env_cfg::trace_on()) {
+                    const std::string d200_line = env_cfg::format_decode200_startup_line(ad.gcnArchName, d200_snap);
+                    std::fprintf(stderr, "%s\n", d200_line.c_str());
+                }
+            }
 #if defined(_WIN32)
             const bool win_host = true;
 #else
@@ -24525,6 +24533,8 @@ int main(int argc, char** argv) {
         const double mtp_cum_thresh = configure_mtp_chain_rule(policy, mtp, use_mtp, spec_cost, S_mtp, chain_st, chain_rows);
         policy.set_sizes(lookup_size_mask(o));
         std::vector<int32_t> sbuf((size_t) o.spec, 0);
+        tier::AdaptiveSpecBridge adapt_spec;
+        adapt_spec.configure(std::max(1, o.spec - 1));
         int64_t sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
         int64_t chain_windows = 0, chain_drafts = 0, chain_ok = 0;   // --lookup-chain's own counts
         std::vector<int32_t> cbuf((size_t) o.spec, 0), ctail;
@@ -24856,8 +24866,9 @@ int main(int argc, char** argv) {
             // GPU commits and drafts; it touches only the residency tables, which nothing reads until the next window
             std::thread adapt_thr;
             bool adapt_ok = true;
+            const int adapt_iv_eff = adapt_spec.enabled() ? adapt_spec.adapt_interval(o.adapt_iv(rounds)) : o.adapt_iv(rounds);
             if (!drive.d.usage.empty() && pending.empty() && (int64_t) produced.size() + a + 1 < max_new &&
-                ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
+                ((rounds + 1) % adapt_iv_eff) == 0) {
                 // The worker always joins before the next window overwrites its snapshot.
                 cli_usage = drive.d.usage;
                 for (float& v : drive.d.usage) v *= o.adapt_decay;
@@ -24932,6 +24943,11 @@ int main(int argc, char** argv) {
             if (spec_cost && use_mtp && timed_round && !from_sfx) policy.observe_probs(dwin.data(), T_mtp - 1, a);
             if (timed_round && chain_n == 0) policy.observe(from_sfx, T, a, sfx_match, round_ms);
             else if (timed_round) policy.observe_chain(T_mtp, chain_n, a, cm, round_ms);
+            if (!initial_round && timed_round) {
+                const double mtp_c = (!from_sfx && T > 1) ? static_cast<double>(dwin[0]) : -1.0;
+                const double sfx_c = from_sfx ? std::min(1.0, static_cast<double>(sfx_match) / 8.0) : -1.0;
+                (void) adapt_spec.observe_and_select(std::max(1, T - 1), a, round_ms, mtp_c, sfx_c);
+            }
             if (rounds % 64 == 0)
                 std::fprintf(stderr, "strata generate: position %lld, %lld tokens, %lld rounds\n", (long long) p,
                              (long long) produced.size(), (long long) rounds);
@@ -24949,6 +24965,14 @@ int main(int argc, char** argv) {
                     "speculation", (long long) rounds, o.spec, (long long) drafts_ok, (long long) drafts_total,
                     drafts_total > 0 ? (double) drafts_ok / (double) drafts_total : 0.0,
                     rounds > 0 ? (double) (drafts_ok + rounds) / (double) rounds : 0.0);
+        {
+            const auto d200_sum = env_cfg::snapshot_decode200();
+            const double eff_acc = rounds > 0 ? (double) (drafts_ok + rounds) / (double) rounds : 0.0;
+            const std::string d200_line = env_cfg::format_decode200_summary_line(
+                d200_sum, rounds, (int64_t) produced.size(), total_ms, eff_acc,
+                adapt_spec.current_k(), adapt_spec.switches());
+            std::printf("%-24s %s\n", "decode200", d200_line.c_str());
+        }
         if (!follow.empty())
             std::printf("%-24s %lld of %lld emitted tokens differ from the argmax\n", "follow",
                         (long long) follow_differ, (long long) follow_emitted);

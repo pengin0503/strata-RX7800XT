@@ -328,7 +328,9 @@ __global__ void __launch_bounds__(Q32_THREADS, 1) gr_up_q8_q32_kernel(GrMulti m,
 #pragma unroll
         for (int c = 0; c < HC; ++c) sum += g[k][c][col];
         const float v = sum / (float) HC;
-        m.a[k].mixed[d0 + col] = v;
+        if (!(m.a[k].skip_fp32_mixed_write && m.a[k].q8_mixed != nullptr)) {
+            m.a[k].mixed[d0 + col] = v;
+        }
         mixed_s[k][col] = v;
     }
     gr_lds_barrier();
@@ -340,6 +342,85 @@ __global__ void __launch_bounds__(Q32_THREADS, 1) gr_up_q8_q32_kernel(GrMulti m,
         const int8_t q = q8_1_quant(xi, d, amax);
         GrQ81* y = reinterpret_cast<GrQ81*>(m.a[warp].q8_mixed) + d0 / 32;
         y->qs[lane] = q;
+        if (lane == 0) y->ds = q8_1_ds(d, sum);
+    }
+}
+
+// gfx1101 Wave32 selective Q8_0 superfuse up + direct block_q8_1 producer (STRATA_GFX11_HC_SUPERFUSE).
+// Uses 256 threads (8 Wave32 waves, 2 blocks/CU) owning a full 32-column block_q8_1 group directly in LDS/registers.
+template <int T>
+__global__ void __launch_bounds__(THREADS, (T <= 4) ? 2 : 1) gr_up_q8_gfx11_superfuse_kernel(
+    GrMulti m, const float* __restrict__ part, const float* __restrict__ ssg) {
+    constexpr int SF_COLS = 32;
+    __shared__ __align__(16) float lo[T][LR];
+    __shared__ __align__(16) float rsS[T][HC];
+    __shared__ __align__(16) float g[T][HC][SF_COLS + 1];
+    __shared__ __align__(16) float mixed_s[T][SF_COLS + 1];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int d0 = blockIdx.x * SF_COLS;
+    q8_up_reduce_rs_lo<T, THREADS>(m, part, ssg, rsS, lo, t);
+    constexpr int RPW_SF = (HC * SF_COLS) / WARPS;   // 16 rows per warp
+#pragma unroll 1
+    for (int qq = 0; qq < RPW_SF; ++qq) {
+        const int r = warp + qq * WARPS;
+        const int c = r / SF_COLS, dd = r - c * SF_COLS, i = c * N + d0 + dd;
+        const uint8_t* row = m.a[0].q8_up + (size_t) i * (LR / 32) * Q8B;
+        float4 w[Q8_UPS];
+        q8_load_up_row(row, lane, w);
+        float rv = 0.0f, wn = 0.0f, bo = 0.0f, ip = 0.0f;
+        bool apply = false;
+        if (lane < T) {
+            const FusedGrArgs& a = m.a[lane];
+            rv = a.R[i];
+            wn = a.w_norm[i];
+            apply = a.apply;
+            if (apply) { bo = a.bo_prev[d0 + dd]; ip = a.inj_prev[c]; }
+        }
+        float mine = 0.0f;
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            float acc = 0.0f;
+#pragma unroll
+            for (int s = 0; s < Q8_UPS; ++s) {
+                const int v = 4 * lane + 128 * s;
+                if (v < LR) {
+                    const float4 x = *reinterpret_cast<const float4*>(&lo[k][v]);
+                    acc = fmaf(w[s].x, x.x, acc); acc = fmaf(w[s].y, x.y, acc);
+                    acc = fmaf(w[s].z, x.z, acc); acc = fmaf(w[s].w, x.w, acc);
+                }
+            }
+            acc = warp_sum(acc);
+            if (lane == k) mine = acc;
+        }
+        if (lane < T) {
+            if (apply) {
+                rv = fmaf(bo, 2.0f * sigmoidf_(ip / (float) HC), rv);
+                m.a[lane].R_out[i] = rv;
+            }
+            const float x = rv * wn * rsS[lane][c];
+            g[lane][c][dd] = x * sigmoidf_(mine);
+        }
+    }
+    gr_lds_barrier();
+    for (int i = t; i < T * SF_COLS; i += THREADS) {
+        const int k = i / SF_COLS, col = i - k * SF_COLS;
+        float sum = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) sum += g[k][c][col];
+        const float v = sum / (float) HC;
+        mixed_s[k][col] = v;
+        if (!(m.a[k].skip_fp32_mixed_write && m.a[k].q8_mixed != nullptr)) {
+            m.a[k].mixed[d0 + col] = v;
+        }
+    }
+    gr_lds_barrier();
+    if (m.a[0].q8_mixed != nullptr && warp < T) {
+        const float xi = mixed_s[warp][lane];
+        const float amax = warp_max(fabsf(xi)), sum = warp_sum(xi);
+        const float d = q8_1_finite(q81_div(amax, 127.0f));
+        const int8_t qv = q8_1_quant(xi, d, amax);
+        GrQ81* y = reinterpret_cast<GrQ81*>(m.a[warp].q8_mixed) + d0 / 32;
+        y->qs[lane] = qv;
         if (lane == 0) y->ds = q8_1_ds(d, sum);
     }
 }

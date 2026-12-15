@@ -125,6 +125,18 @@ int lm_head_nt_stream_tristate() noexcept {
     return cached_env_tristate(cache, "STRATA_LM_HEAD_NT_STREAM");
 }
 
+// Default ON on gfx1101 / HIP; override with STRATA_GFX11_SAMPLER_PLE_ROOFLINE=0|1.
+bool vhead_sampler_ple_roofline_enabled() noexcept {
+    static std::atomic<int> cache{-2};
+    const int st = cached_env_tristate(cache, "STRATA_GFX11_SAMPLER_PLE_ROOFLINE");
+    if (st >= 0) return st == 1;
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(STRATA_USE_HIP)
+    return true;
+#else
+    return false;
+#endif
+}
+
 template <typename T>
 __device__ __forceinline__ T vhead_load_scalar_nt(const T* ptr) {
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -157,6 +169,44 @@ __device__ __forceinline__ uint2 vhead_ld_u2(const uint2* ptr) {
         // Load as 64-bit integer for Clang __builtin_nontemporal_load compatibility (struct types are rejected).
         const uint64_t bits = vhead_load_scalar_nt(reinterpret_cast<const uint64_t*>(ptr));
         return make_uint2(static_cast<uint32_t>(bits & 0xFFFFFFFFull), static_cast<uint32_t>(bits >> 32));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
+        return __ldcs(ptr);
+#else
+        return *ptr;
+#endif
+    } else {
+        return __ldg(ptr);
+    }
+}
+
+template <bool NT>
+__device__ __forceinline__ uint4 vhead_ld_u4(const uint4* ptr) {
+    if constexpr (NT) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const uint64_t* p64 = reinterpret_cast<const uint64_t*>(ptr);
+        const uint64_t lo = vhead_load_scalar_nt(p64);
+        const uint64_t hi = vhead_load_scalar_nt(p64 + 1);
+        return make_uint4(static_cast<uint32_t>(lo & 0xFFFFFFFFull), static_cast<uint32_t>(lo >> 32),
+                          static_cast<uint32_t>(hi & 0xFFFFFFFFull), static_cast<uint32_t>(hi >> 32));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
+        return __ldcs(ptr);
+#else
+        return *ptr;
+#endif
+    } else {
+        return __ldg(ptr);
+    }
+}
+
+template <bool NT>
+__device__ __forceinline__ float4 vhead_ld_f4(const float4* ptr) {
+    if constexpr (NT) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const uint64_t* p64 = reinterpret_cast<const uint64_t*>(ptr);
+        uint64_t tmp[2] = {vhead_load_scalar_nt(p64), vhead_load_scalar_nt(p64 + 1)};
+        float4 out;
+        __builtin_memcpy(&out, tmp, sizeof(float4));
+        return out;
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
         return __ldcs(ptr);
 #else
@@ -520,7 +570,7 @@ __device__ __forceinline__ void vhead_cta_reduce_max_lo(
 
 // ---- Stage 1 Screen (CUDA sm_80+): High-occupancy K-chunked INT8 TC streaming over hi_tiled ----
 #if defined(__HIP_PLATFORM_AMD__)
-#define STRATA_VHEAD_STAGE1_LB __launch_bounds__(128, 2)
+#define STRATA_VHEAD_STAGE1_LB __launch_bounds__(128, 4)
 #else
 #define STRATA_VHEAD_STAGE1_LB __launch_bounds__(128)
 #endif
@@ -806,13 +856,32 @@ __device__ __forceinline__ float exact_dot_q8_0_warp(const uint8_t* __restrict__
         const float dw = __half2float(__ushort_as_half(vhead_ld<NT>(blk16)));
         const float dx = __low2float(xt[b].ds);
         const int* x4 = reinterpret_cast<const int*>(xt[b].qs);
-        int dot = 0;
+        int xv[8];
+        if ((reinterpret_cast<uintptr_t>(x4) & 15u) == 0u) {
+            const uint4* xq4 = reinterpret_cast<const uint4*>(x4);
+            const uint4 q0 = vhead_ld_u4<false>(xq4);
+            const uint4 q1 = vhead_ld_u4<false>(xq4 + 1);
+            xv[0] = (int) q0.x; xv[1] = (int) q0.y; xv[2] = (int) q0.z; xv[3] = (int) q0.w;
+            xv[4] = (int) q1.x; xv[5] = (int) q1.y; xv[6] = (int) q1.z; xv[7] = (int) q1.w;
+        } else {
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const uint32_t lo16 = vhead_ld<NT>(blk16 + 1 + j * 2);
-            const uint32_t hi16 = vhead_ld<NT>(blk16 + 2 + j * 2);
-            const int wv = (int) (lo16 | (hi16 << 16));
-            dot = STRATA_DP4A(wv, __ldg(x4 + j), dot);
+            for (int j = 0; j < 8; ++j) xv[j] = __ldg(x4 + j);
+        }
+        int dot = 0;
+        if ((reinterpret_cast<uintptr_t>(blk + 2) & 3u) == 0u) {
+            const uint32_t* w32 = reinterpret_cast<const uint32_t*>(blk + 2);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                dot = STRATA_DP4A((int) vhead_ld<NT>(w32 + j), xv[j], dot);
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t lo16 = vhead_ld<NT>(blk16 + 1 + j * 2);
+                const uint32_t hi16 = vhead_ld<NT>(blk16 + 2 + j * 2);
+                const int wv = (int) (lo16 | (hi16 << 16));
+                dot = STRATA_DP4A(wv, xv[j], dot);
+            }
         }
         sum = fmaf(dw * dx, (float) dot, sum);
     }
@@ -877,9 +946,7 @@ __global__ void __launch_bounds__(128, 4) vhead_stage2_tiles_kernel(
     unsigned long long best = 0ull;
     uint32_t saw_nonfinite = 0u;
 
-    for (int tile = global_warp; tile < n_tiles; tile += total_warps) {
-        const float tile_hi_v = __ldg(th + tile);
-        if (!isnan(tile_hi_v) && tile_hi_v < final_lo) continue;
+    auto eval_tile = [&](int tile) {
         const int r0 = tile << 4;
         const int r_end = min(r0 + 16, n_out);
         for (int row = r0; row < r_end; ++row) {
@@ -893,6 +960,32 @@ __global__ void __launch_bounds__(128, 4) vhead_stage2_tiles_kernel(
                     if (cand > best) best = cand;
                 }
             }
+        }
+    };
+
+    const int n_tiles4 = n_tiles >> 2;
+    if ((reinterpret_cast<uintptr_t>(th) & 15u) == 0u && n_tiles4 > 0) {
+        const float4* th4_ptr = reinterpret_cast<const float4*>(th);
+        for (int q = global_warp; q < n_tiles4; q += total_warps) {
+            const float4 th4 = vhead_ld_f4<false>(th4_ptr + q);
+            const float vals[4] = {th4.x, th4.y, th4.z, th4.w};
+            const int base_tile = q << 2;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if (isnan(vals[k]) || !(vals[k] < final_lo)) eval_tile(base_tile + k);
+            }
+        }
+        const int tail_start = n_tiles4 << 2;
+        for (int tile = tail_start + global_warp; tile < n_tiles; tile += total_warps) {
+            const float tile_hi_v = __ldg(th + tile);
+            if (!isnan(tile_hi_v) && tile_hi_v < final_lo) continue;
+            eval_tile(tile);
+        }
+    } else {
+        for (int tile = global_warp; tile < n_tiles; tile += total_warps) {
+            const float tile_hi_v = __ldg(th + tile);
+            if (!isnan(tile_hi_v) && tile_hi_v < final_lo) continue;
+            eval_tile(tile);
         }
     }
     if (lane == 0) {
@@ -1120,9 +1213,10 @@ bool vhead_bitplane_argmax(BitplaneHeadHandle* h, const void* x_q8_1, int T, int
     const bool is_q6k = (h->type == kTypeQ6_K);
     const int nt_env = lm_head_nt_stream_tristate();
     const bool fast_mode = vhead_bitplane_fast_enabled();
+    const bool roofline_mode = vhead_sampler_ple_roofline_enabled();
     // On HIP Wave32 (gfx1101 / 64 MiB MALL), default to non-temporal streaming for large (>= 32 MiB) cold
     // bitplane weights unless explicitly disabled via STRATA_LM_HEAD_NT_STREAM=0; preserve CUDA __ldg default.
-    const bool nt_policy = (nt_env == 1) || fast_mode || (STRATA_VHEAD_HIP_WAVE32 && nt_env != 0);
+    const bool nt_policy = (nt_env == 1) || fast_mode || ((STRATA_VHEAD_HIP_WAVE32 || roofline_mode) && nt_env != 0);
     const bool use_nt = (h->stream_bytes >= kLmHeadNtStreamThresholdBytes) && nt_policy;
 
     auto run_pipeline = [&](auto is_q6k_tag) {
@@ -1131,7 +1225,7 @@ bool vhead_bitplane_argmax(BitplaneHeadHandle* h, const void* x_q8_1, int T, int
                                                             h->d_max_lo, h->d_best, h->d_nonfinite);
         const unsigned grid_s1 = (unsigned) ((h->n_tiles + 3) / 4);
         // Use 60 CTAs on gfx1101 / fast mode for small T (1..4) to saturate all 60 CUs on RX 7800 XT.
-        const unsigned s2_ctas = (fast_mode || (STRATA_VHEAD_HIP_WAVE32 && T <= 4)) ? 60u : 32u;
+        const unsigned s2_ctas = (fast_mode || roofline_mode || (STRATA_VHEAD_HIP_WAVE32 && T <= 4)) ? 60u : 32u;
         if (use_nt) {
             launch_stage1_dispatch<Q6K, true>(h, xq, T, grid_s1, s);
             vhead_stage2_tiles_kernel<Q6K, true><<<dim3(s2_ctas, (unsigned) T), 128, 0, s>>>(

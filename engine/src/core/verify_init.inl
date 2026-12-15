@@ -157,6 +157,7 @@ Verifier::~Verifier() {
         Verifier* me = this;
         slot.compare_exchange_strong(me, nullptr);
     }
+    zero_bubble_spec_registry().erase(this);
     const bool main_ok = !cs_ || cudaStreamSynchronize(cs_) == cudaSuccess;
     const bool side_ok = !sh_cs_ || cudaStreamSynchronize(sh_cs_) == cudaSuccess;
     if (mall_stats_) {
@@ -720,14 +721,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     bool mall_trace = false;
 #if defined(STRATA_USE_HIP)
-    int gfx1101_cached = -1;
     auto is_gfx1101 = [&]() -> bool {
-        if (gfx1101_cached < 0) {
-            cudaDeviceProp props{};
-            gfx1101_cached = (cudaGetDeviceProperties(&props, device_) == cudaSuccess &&
-                              strata::kernels::gfx_arch_is(props.gcnArchName, "gfx1101")) ? 1 : 0;
-        }
-        return gfx1101_cached != 0;
+        return zero_bubble_is_gfx1101_device(device_);
     };
 #endif
 #if defined(STRATA_USE_HIP) && defined(__linux__)
@@ -891,6 +886,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     sink_.staging = (unsigned long long) staging_;
     sink_.staging_cap = kStagingBlobs;
     (void) TS;
+    // Wave 2 Lane 2: wire STRATA_GFX11_ZERO_BUBBLE_PIPE (default ON on gfx1101) and seed SpecDepthCostController.
+    const bool zero_bubble_on = zero_bubble_pipe_enabled(device_);
+    const int init_max_spec = std::clamp(max_t - 1, 1, strata::spec::SpecDepthCostController::kMaxSpec);
+    zero_bubble_spec_registry().init(this, init_max_spec);
+    if (zero_bubble_on) {
+        VDBG("STRATA_GFX11_ZERO_BUBBLE_PIPE active on dev=%d (max_spec=%d)\n", device_, init_max_spec);
+    }
     std::fprintf(stderr, "strata verify: window up to %d tokens, %.1f MiB of device buffers%s\n", max_t,
                  (double) count.used / 1048576.0,
                  all_resident_ ? " (100% VRAM resident: zero-doorbell graph)" : "");

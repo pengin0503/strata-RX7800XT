@@ -36,13 +36,24 @@
 namespace strata::kernels {
 namespace {
 
+inline long env_strtol(const char* name, long fallback) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return fallback;
+    char* end = nullptr;
+    const long val = std::strtol(v, &end, 10);
+    return (end != v) ? val : fallback;
+}
 inline bool env_eq1(const char* name) {
     const char* v = std::getenv(name);
     return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
 inline int env_tristate(const char* name) {
     const char* v = std::getenv(name);
-    return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+    if (v == nullptr || v[0] == '\0') return -1;
+    char* end = nullptr;
+    const long val = std::strtol(v, &end, 10);
+    if (end == v) return -1;
+    return val != 0 ? 1 : 0;
 }
 
 void check(const char* what) {
@@ -963,8 +974,8 @@ __global__ void __launch_bounds__(128, 4) swift_mall_cold_kernel(
 
 namespace {
 inline int env_l2_pf_blocks() {
-    const char* s = std::getenv("STRATA_L2_PF_BLOCKS");
-    return s != nullptr ? std::max(1, std::min(std::atoi(s), 64)) : 8;
+    const long val = env_strtol("STRATA_L2_PF_BLOCKS", 8L);
+    return (int) std::max(1L, std::min(val, 64L));
 }
 }  // namespace
 
@@ -989,8 +1000,7 @@ void l2_prefetch_ranges(const L2PrefetchSet& set, void* stream) {
     if (total == 0) return;
     const unsigned blocks = (unsigned) env_l2_pf_blocks();
 #if defined(__HIPCC__)
-    const char* l2_pf_str = std::getenv("STRATA_L2_PF");
-    const int l2_pf_mode = l2_pf_str != nullptr ? std::atoi(l2_pf_str) : 0;
+    const int l2_pf_mode = (int) env_strtol("STRATA_L2_PF", 0L);
     if (l2_pf_mode == 2) {
         l2_prefetch_coalesced_kernel<<<blocks, 128, 0, (cudaStream_t) stream>>>(s);
         check("l2_prefetch_ranges");
@@ -1169,8 +1179,7 @@ bool pdl_launch_ok(const void* kernel, cudaStream_t stream) {
     // every node the next captured node will depend on is a kernel (CUDA allows a programmatic edge only between two
     // kernel nodes): never after a memcpy, memset, host or event node.  A join of branches gives several kernels, a
     // programmatic edge from each; STRATA_DF_PDL=2 allows a single predecessor only.
-    const char* pdl_env = std::getenv("STRATA_DF_PDL");
-    const int mode = pdl_env ? std::atoi(pdl_env) : 1;
+    const int mode = (int) env_strtol("STRATA_DF_PDL", 1L);
     cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
     const cudaGraphNode_t* deps = nullptr;
     const cudaGraphEdgeData* edges = nullptr;

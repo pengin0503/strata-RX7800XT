@@ -5,6 +5,10 @@
 // static checks, and unified single/multi-token combine dispatch
 // (Delta-KLD = 0, STRATA_HIP_GRAPH=0 safe).
 //
+// Arch Redesign Priority B: gfx1101 Wave32 verify-window expert-ID deduplicated
+// combine (`STRATA_GFX11_MOE_DEDUP_WAVE`, default ON on gfx1101 via lock-free
+// std::atomic + std::strtol) with bounded VGPRs for 60-CU occupancy.
+//
 // MIT License
 // Copyright (c) 2023-2026 The ggml authors
 //
@@ -43,6 +47,8 @@ namespace {
 constexpr int KU = strata::core::kCompiledGeometry.n_expert_used;   // 10 for Flash-Next: the combine kernels below are written for exactly this many ranks (<= 16: the hit mask is an int)
 static_assert(KU >= 1 && KU <= 16, "native_moe: top-k must be 1..16");
 std::atomic<bool> enabled{false};
+std::atomic<int> g_moe_decoupled_k1{-1};
+std::atomic<int> g_gfx11_moe_dedup_wave{-1};
 
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_moe RDNA3/RDNA4 path requires Wave32");
@@ -50,10 +56,13 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_moe RDNA3/RDNA4 path requir
 
 constexpr int kMoeScalarThreads = 256;  // 8 Wave32 warps per block
 constexpr int kMoeVec4Threads = 128;    // 4 Wave32 warps per block
+constexpr int kMoeDedupThreads = 128;   // 4 Wave32 warps per block (16 waves/CU @ 4 blocks/CU)
 #if defined(__HIP_PLATFORM_AMD__)
 constexpr int kMoeVec4MinBlocks = 4;
+constexpr int kMoeDedupMinBlocks = 4;
 #else
 constexpr int kMoeVec4MinBlocks = 2;
+constexpr int kMoeDedupMinBlocks = 2;
 #endif
 constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
 
@@ -61,9 +70,22 @@ __device__ __forceinline__ void moe_sync_lds() {
     STRATA_HIP_LDS_BARRIER();
 }
 
-inline bool decoupled_skip_zero_enabled() {
-    const char* v = std::getenv("STRATA_MOE_DECOUPLED_K1");
-    return v != nullptr && std::atoi(v) > 0;
+inline int parse_env_flag_strtol(const char* name, int default_val) noexcept {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return default_val;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v) return default_val;
+    return parsed > 0 ? 1 : 0;
+}
+
+inline bool decoupled_skip_zero_enabled() noexcept {
+    int v = g_moe_decoupled_k1.load(std::memory_order_acquire);
+    if (v < 0) {
+        v = parse_env_flag_strtol("STRATA_MOE_DECOUPLED_K1", 0);
+        g_moe_decoupled_k1.store(v, std::memory_order_release);
+    }
+    return v != 0;
 }
 
 inline bool is_vec4_combine_eligible(const float* parts, const float* shared, const float* output,
@@ -274,6 +296,174 @@ combine_k10_vec4_hits(const float4* __restrict__ parts4, const float4* __restric
     output4[c4] = sum;
 }
 
+// Low-VGPR gfx1101 Wave32 deduplicated verify-window combine (vec4 path).
+// Gathers compact per-entry outputs ordered by deduplicated expert ID and accumulates
+// each token's routed outputs in exact rank order 0..k-1 to preserve bitwise parity.
+template<bool GATED = false, bool SKIP_ZERO = false>
+__global__ void __launch_bounds__(kMoeDedupThreads, kMoeDedupMinBlocks)
+combine_dedup_wave32_vec4(const float4* __restrict__ dedup4,
+                          const int32_t* __restrict__ grp_start,
+                          const int32_t* __restrict__ n_groups,
+                          const int32_t* __restrict__ ent_dst,
+                          const float* __restrict__ weights,
+                          const float4* __restrict__ shared4,
+                          float4* __restrict__ output4,
+                          int64_t n4, int k,
+                          const float* __restrict__ sg = nullptr) {
+    __shared__ __align__(16) int32_t s_rank_entry[16];
+    static_assert(sizeof(s_rank_entry) <= kGfx1101MaxLdsBytes,
+                  "combine_dedup_wave32_vec4 LDS exceeds gfx1101 65536 B/CU budget");
+
+    const int tk = static_cast<int>(blockIdx.y);
+    if (threadIdx.x < 16) s_rank_entry[threadIdx.x] = -1;
+    moe_sync_lds();
+
+    const int ng = *n_groups;
+    const int total_entries = (ng > 0) ? grp_start[ng] : 0;
+    for (int e = threadIdx.x; e < total_entries; e += blockDim.x) {
+        const int d = ent_dst[e];
+        if (d >= 0) {
+            const int tok = d / k;
+            if (tok == tk) {
+                const int rk = d - tok * k;
+                if (rk >= 0 && rk < 16) s_rank_entry[rk] = e;
+            }
+        }
+    }
+    moe_sync_lds();
+
+    const int64_t c4 = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (c4 >= n4) return;
+
+    weights += int64_t(tk) * k;
+    if (shared4) shared4 += int64_t(tk) * n4;
+    output4 += int64_t(tk) * n4;
+
+    float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    bool first_term = true;
+    for (int rank = 0; rank < k; ++rank) {
+        const int entry = s_rank_entry[rank];
+        if (entry < 0) continue;
+        const float w = __ldg(weights + rank);
+        if constexpr (SKIP_ZERO) {
+            if (w == 0.0f) continue;
+        }
+        const float4 p = dedup4[int64_t(entry) * n4 + c4];
+        if (first_term) {
+            sum = make_float4(p.x * w, p.y * w, p.z * w, p.w * w);
+            first_term = false;
+        } else {
+            sum.x = fmaf(p.x, w, sum.x);
+            sum.y = fmaf(p.y, w, sum.y);
+            sum.z = fmaf(p.z, w, sum.z);
+            sum.w = fmaf(p.w, w, sum.w);
+        }
+    }
+
+    if (shared4) {
+        const float4 sh = shared4[c4];
+        if constexpr (GATED) {
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)
+#endif
+            const float g = __fdividef(1.0f, 1.0f + __expf(-sg[tk]));
+#if defined(__HIPCC__)
+            sum.x += sh.x * g;
+            sum.y += sh.y * g;
+            sum.z += sh.z * g;
+            sum.w += sh.w * g;
+#else
+            sum.x += __fmul_rn(sh.x, g);
+            sum.y += __fmul_rn(sh.y, g);
+            sum.z += __fmul_rn(sh.z, g);
+            sum.w += __fmul_rn(sh.w, g);
+#endif
+        } else {
+            sum.x += sh.x;
+            sum.y += sh.y;
+            sum.z += sh.z;
+            sum.w += sh.w;
+        }
+    }
+    output4[c4] = sum;
+}
+
+template<bool GATED = false, bool SKIP_ZERO = false>
+__global__ void __launch_bounds__(kMoeDedupThreads, kMoeDedupMinBlocks)
+combine_dedup_wave32_scalar(const float* __restrict__ dedup,
+                            const int32_t* __restrict__ grp_start,
+                            const int32_t* __restrict__ n_groups,
+                            const int32_t* __restrict__ ent_dst,
+                            const float* __restrict__ weights,
+                            const float* __restrict__ shared,
+                            float* __restrict__ output,
+                            int64_t n_embd, int k,
+                            const float* __restrict__ sg = nullptr) {
+    __shared__ __align__(16) int32_t s_rank_entry[16];
+    static_assert(sizeof(s_rank_entry) <= kGfx1101MaxLdsBytes,
+                  "combine_dedup_wave32_scalar LDS exceeds gfx1101 65536 B/CU budget");
+
+    const int tk = static_cast<int>(blockIdx.y);
+    if (threadIdx.x < 16) s_rank_entry[threadIdx.x] = -1;
+    moe_sync_lds();
+
+    const int ng = *n_groups;
+    const int total_entries = (ng > 0) ? grp_start[ng] : 0;
+    for (int e = threadIdx.x; e < total_entries; e += blockDim.x) {
+        const int d = ent_dst[e];
+        if (d >= 0) {
+            const int tok = d / k;
+            if (tok == tk) {
+                const int rk = d - tok * k;
+                if (rk >= 0 && rk < 16) s_rank_entry[rk] = e;
+            }
+        }
+    }
+    moe_sync_lds();
+
+    const int64_t col = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (col >= n_embd) return;
+
+    weights += int64_t(tk) * k;
+    if (shared) shared += int64_t(tk) * n_embd;
+    output += int64_t(tk) * n_embd;
+
+    float sum = 0.0f;
+    bool first_term = true;
+    for (int rank = 0; rank < k; ++rank) {
+        const int entry = s_rank_entry[rank];
+        if (entry < 0) continue;
+        const float w = weights[rank];
+        if constexpr (SKIP_ZERO) {
+            if (w == 0.0f) continue;
+        }
+        const float p = dedup[int64_t(entry) * n_embd + col];
+        if (first_term) {
+            sum = p * w;
+            first_term = false;
+        } else {
+            sum = fmaf(p, w, sum);
+        }
+    }
+
+    if (shared) {
+        if constexpr (GATED) {
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)
+#endif
+            const float g = __fdividef(1.0f, 1.0f + __expf(-sg[tk]));
+#if defined(__HIPCC__)
+            sum += shared[col] * g;
+#else
+            sum += __fmul_rn(shared[col], g);
+#endif
+        } else {
+            sum += shared[col];
+        }
+    }
+    output[col] = sum;
+}
+
 bool valid_span(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
     return p && address % alignof(float) == 0 && bytes <= UINTPTR_MAX - address;
@@ -334,6 +524,25 @@ void launch_moe_combine_impl(const float* parts, const float* weights, const flo
 
 void native_moe_combine_set_enabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
 bool native_moe_combine_enabled() { return enabled.load(std::memory_order_relaxed); }
+
+bool gfx11_moe_dedup_wave_enabled() noexcept {
+    int v = g_gfx11_moe_dedup_wave.load(std::memory_order_acquire);
+    if (v < 0) {
+#if defined(__HIP_PLATFORM_AMD__)
+        constexpr int kDefault = 1;
+#else
+        constexpr int kDefault = 0;
+#endif
+        v = parse_env_flag_strtol("STRATA_GFX11_MOE_DEDUP_WAVE", kDefault);
+        g_gfx11_moe_dedup_wave.store(v, std::memory_order_release);
+    }
+    return v != 0;
+}
+
+void gfx11_moe_dedup_wave_set_enabled(int mode) noexcept {
+    const int normalized = (mode < 0) ? -1 : (mode != 0 ? 1 : 0);
+    g_gfx11_moe_dedup_wave.store(normalized, std::memory_order_release);
+}
 
 void native_moe_combine(const float* parts, const float* weights, const float* shared,
                         float* output, int64_t n_embd, int64_t k, void* stream) {
@@ -401,5 +610,73 @@ void native_moe_combine_multi_hits(const float* hits, const float* weights, cons
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
         throw std::invalid_argument("native MoE combine (hits) requires a stream, width, 1..15 experts, tokens");
     launch_moe_combine_impl<true, false>(hits, weights, shared, output, n_embd, k, n_tok, stream);
+}
+
+void native_moe_combine_dedup_wave32(const float* dedup_outputs, const Gfx11MoeDedupDispatchView& view,
+                                     const float* weights, const float* shared, float* output,
+                                     int64_t n_embd, void* stream, const float* shared_gate) {
+    if (!stream || !dedup_outputs || !view.grp_start || !view.n_groups || !view.ent_dst ||
+        !weights || !output || n_embd <= 0 || view.n_tokens < 1 || view.top_k < 1 || view.top_k > 16) {
+        throw std::invalid_argument("native MoE dedup Wave32 combine requires valid dispatch view, spans, and 1..16 experts");
+    }
+    const bool skip_zero = decoupled_skip_zero_enabled();
+    const bool gated = (shared != nullptr && shared_gate != nullptr);
+    const bool aligned_vec4 = ((n_embd & 3) == 0) &&
+                              ((((uintptr_t) dedup_outputs | (uintptr_t) output |
+                                 (shared ? (uintptr_t) shared : 0u)) & 15u) == 0);
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    if (aligned_vec4) {
+        const int64_t n4 = n_embd >> 2;
+        const dim3 grid(unsigned((n4 + kMoeDedupThreads - 1) / kMoeDedupThreads), unsigned(view.n_tokens));
+        if (gated) {
+            if (skip_zero) {
+                combine_dedup_wave32_vec4<true, true><<<grid, kMoeDedupThreads, 0, cs>>>(
+                    reinterpret_cast<const float4*>(dedup_outputs), view.grp_start, view.n_groups, view.ent_dst,
+                    weights, reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output),
+                    n4, view.top_k, shared_gate);
+            } else {
+                combine_dedup_wave32_vec4<true, false><<<grid, kMoeDedupThreads, 0, cs>>>(
+                    reinterpret_cast<const float4*>(dedup_outputs), view.grp_start, view.n_groups, view.ent_dst,
+                    weights, reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output),
+                    n4, view.top_k, shared_gate);
+            }
+        } else {
+            if (skip_zero) {
+                combine_dedup_wave32_vec4<false, true><<<grid, kMoeDedupThreads, 0, cs>>>(
+                    reinterpret_cast<const float4*>(dedup_outputs), view.grp_start, view.n_groups, view.ent_dst,
+                    weights, reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output),
+                    n4, view.top_k, nullptr);
+            } else {
+                combine_dedup_wave32_vec4<false, false><<<grid, kMoeDedupThreads, 0, cs>>>(
+                    reinterpret_cast<const float4*>(dedup_outputs), view.grp_start, view.n_groups, view.ent_dst,
+                    weights, reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output),
+                    n4, view.top_k, nullptr);
+            }
+        }
+    } else {
+        const dim3 grid(unsigned((n_embd + kMoeDedupThreads - 1) / kMoeDedupThreads), unsigned(view.n_tokens));
+        if (gated) {
+            if (skip_zero) {
+                combine_dedup_wave32_scalar<true, true><<<grid, kMoeDedupThreads, 0, cs>>>(
+                    dedup_outputs, view.grp_start, view.n_groups, view.ent_dst,
+                    weights, shared, output, n_embd, view.top_k, shared_gate);
+            } else {
+                combine_dedup_wave32_scalar<true, false><<<grid, kMoeDedupThreads, 0, cs>>>(
+                    dedup_outputs, view.grp_start, view.n_groups, view.ent_dst,
+                    weights, shared, output, n_embd, view.top_k, shared_gate);
+            }
+        } else {
+            if (skip_zero) {
+                combine_dedup_wave32_scalar<false, true><<<grid, kMoeDedupThreads, 0, cs>>>(
+                    dedup_outputs, view.grp_start, view.n_groups, view.ent_dst,
+                    weights, shared, output, n_embd, view.top_k, nullptr);
+            } else {
+                combine_dedup_wave32_scalar<false, false><<<grid, kMoeDedupThreads, 0, cs>>>(
+                    dedup_outputs, view.grp_start, view.n_groups, view.ent_dst,
+                    weights, shared, output, n_embd, view.top_k, nullptr);
+            }
+        }
+    }
+    check_moe_launch();
 }
 }  // namespace strata::kernels

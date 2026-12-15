@@ -138,10 +138,12 @@ bool native_mmvq_supported(int ggml_type) noexcept;
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream);
-/// STRATA_FUSE_DENSE_PROJ=1: combine two or three independent dense projections on gfx1101.
-/// Same no-alias / contiguous-column contract as native_mmvq. The caller supplies 2..3
-/// descriptors (host memory), and runs the ordinary path for each *unset* bit of the
-/// returned mask. Zero means nothing was submitted. No weights or x_q8_1 are repacked.
+/// STRATA_GFX11_MMVQ_SUPERFUSE (default ON on gfx1101) / STRATA_FUSE_DENSE_PROJ:
+/// Combine 2..4 sibling dense projections sharing the same input activation in a
+/// single Wave32 super-dispatch on gfx1101. Same no-alias / contiguous-column
+/// contract as native_mmvq. The caller supplies 2..4 descriptors (host memory),
+/// and runs the ordinary path for each *unset* bit of the returned mask. Zero
+/// means nothing was submitted. No weights or x_q8_1 are repacked.
 struct NativeMmvqProjection {
     int type;
     int rows;
@@ -150,6 +152,52 @@ struct NativeMmvqProjection {
 };
 unsigned native_mmvq_fused(const NativeMmvqProjection* p, int count, const void* x_q8_1,
                            int n_in, int ncols, void* stream);
+
+/// Maximum sibling projections fused into a single gfx1101 Wave32 super-dispatch
+/// (e.g., Q+K+V, GDN in_proj_qkvz+in_proj_ba, shared expert gate+up, QSA projections).
+constexpr int kMmvqSuperfuseMaxProjections = 4;
+
+/// Direct consumer handoff epilogue for super-fused Wave32 dense MMVQ.
+enum class MmvqSuperfuseEpilogue : std::uint8_t {
+    /// Standard FP32 output store to each sibling projection's `y` buffer.
+    kStoreFp32 = 0,
+    /// Fused `gate + up -> silu(gate) * up` written directly to `swiglu_fp32_out`
+    /// (eliminating intermediate gate/up FP32 buffers).
+    kSwiGluFp32 = 1,
+    /// Fused `gate + up -> silu(gate) * up -> block_q8_1` written directly to
+    /// `swiglu_q8_1_out` for downstream `down_proj` (eliminating intermediate FP32
+    /// buffers and the separate SwiGLU+Q8_1 quantization launch).
+    kSwiGluQ8_1 = 2,
+};
+
+/// Descriptor for a single Wave32 super-fused dense MMVQ dispatch on gfx1101.
+/// Supply either `x_q8_1` (pre-quantized) or `x_f32` (quantized once on the fly
+/// into aligned LDS/registers and reused across up to 4 sibling weight matrices).
+struct NativeMmvqSuperfuseDesc {
+    NativeMmvqProjection proj[kMmvqSuperfuseMaxProjections] = {};
+    int count = 0;
+    const float* x_f32 = nullptr;
+    const void* x_q8_1 = nullptr;
+    float* swiglu_fp32_out = nullptr;
+    void* swiglu_q8_1_out = nullptr;
+    MmvqSuperfuseEpilogue epilogue = MmvqSuperfuseEpilogue::kStoreFp32;
+};
+
+/// True when STRATA_GFX11_MMVQ_SUPERFUSE is enabled (default ON on gfx1101).
+bool native_mmvq_superfuse_enabled();
+
+/// Execute up to 4 sibling dense projections sharing the same activation in a
+/// single Wave32 super-dispatch with shared LDS activation staging / on-the-fly
+/// Q8_1 quantization and optional SwiGLU + Q8_1 direct consumer epilogue.
+/// Returns a bitmask of completed projections (0 if ineligible or disabled).
+unsigned native_mmvq_superfuse(const NativeMmvqSuperfuseDesc& desc, int n_in, int ncols, void* stream);
+
+/// Convenience direct-consumer handoff for `gate + up -> SwiGLU` (FP32 and/or
+/// direct `block_q8_1` output for downstream `down_proj`) in a single Wave32 launch.
+bool native_mmvq_swiglu_q8_1(int gate_type, const void* w_gate, int up_type, const void* w_up,
+                             const float* x_f32, const void* x_q8_1,
+                             float* swiglu_fp32_out, void* swiglu_q8_1_out,
+                             int n_in, int n_ff, int ncols, void* stream);
 
 /// S26 STRATA_LFUSE: native_mmvq(w1 -> y1) and native_mmvq(w2 -> y2), same type / shape / input, in ONE launch,
 /// bitwise the two calls. Returns false (nothing launched) where that is not the case (Q8_0, 2-8 columns only).

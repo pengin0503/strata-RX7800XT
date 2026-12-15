@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <cstddef>
@@ -41,8 +42,17 @@ inline bool ple_resident_admit(std::optional<uint64_t> available, uint64_t table
 
 /// May the residency policy run at all?  STRATA_PLE_AUTO_RAM when it is set (0 off, anything else on: an explicit value wins), otherwise on
 /// except under STRATA_DEFAULTS=026 (`v026`: v0.2.6 had no such policy, the direct reads stayed).
+inline long ple_parse_env_long(const char* env_value, long fallback = 0L) noexcept {
+    if (env_value == nullptr || env_value[0] == '\0') return fallback;
+    errno = 0;
+    char* end = nullptr;
+    const long v = std::strtol(env_value, &end, 10);
+    if (end == env_value || errno == ERANGE) return fallback;
+    return v;
+}
+
 inline bool ple_auto_ram_allowed(const char* env_value, bool v026) {
-    if (env_value != nullptr) return std::atoi(env_value) != 0;
+    if (env_value != nullptr) return ple_parse_env_long(env_value, 0L) != 0L;
     return !v026;
 }
 
@@ -79,7 +89,7 @@ inline ArenaRamVerdict arena_ram_verdict(uint64_t need, uint64_t available, uint
 /// (--shared-expert-arena) was named.  STRATA_ARENA_RAM_FALLBACK=0 turns it off (testers: the old behaviour, to compare).
 inline bool arena_ram_fallback_allowed(const char* env_value, bool ple_ram_by_hand, bool shared_arena) {
     if (ple_ram_by_hand || shared_arena) return false;
-    if (env_value != nullptr && env_value[0] != '\0') return std::atoi(env_value) != 0;
+    if (env_value != nullptr && env_value[0] != '\0') return ple_parse_env_long(env_value, 0L) != 0L;
     return true;
 }
 
@@ -751,5 +761,261 @@ private:
     uint64_t dispatched_ = 0ull;
     uint64_t completed_ = 0ull;
 };
+
+// ============================================================================
+// Priority A (Lane 5): Unified Single-Budget VRAM/RAM/PLE Planner (RX 7800 XT)
+// ============================================================================
+
+inline constexpr const char* kEnvHipSafeCapMib = "STRATA_HIP_SAFE_CAP_MIB";
+inline constexpr uint64_t kRx7800XtHeadlessVramCapMib = 15872ull;
+inline constexpr uint64_t kRx7800XtHeadlessVramCapBytes = kRx7800XtHeadlessVramCapMib * kPleMiB;
+inline constexpr uint64_t kRx7800XtDefaultHostRamBytes = 32ull * kGiB;
+inline constexpr uint64_t kRx7800XtDefaultOsRamHeadroomBytes = 4ull * kGiB;
+inline constexpr uint64_t kRx7800XtDefaultVramHeadroomBytes = 256ull * kPleMiB;
+inline constexpr uint64_t kRx7800XtDefaultPinnedStagingBytes = 256ull * kPleMiB;
+inline constexpr long kHipSafeCapMinMib = 256L;
+inline constexpr long kHipSafeCapMaxMib = 1048576L;
+
+namespace unified_budget_detail {
+
+inline std::atomic<uint64_t>& hip_safe_cap_override_mib() noexcept {
+    static std::atomic<uint64_t> val{0ull};
+    return val;
+}
+
+inline std::atomic<uint64_t>& hip_safe_cap_last_observed_mib() noexcept {
+    static std::atomic<uint64_t> val{kRx7800XtHeadlessVramCapMib};
+    return val;
+}
+
+inline uint64_t sat_add_u64(uint64_t a, uint64_t b) noexcept {
+    return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+}
+
+}  // namespace unified_budget_detail
+
+/// Lock-free programmatic override for STRATA_HIP_SAFE_CAP_MIB (0 clears override).
+inline void set_unified_hip_safe_cap_override_mib(uint64_t cap_mib) noexcept {
+    unified_budget_detail::hip_safe_cap_override_mib().store(cap_mib, std::memory_order_release);
+}
+
+/// Last resolved HIP safe VRAM cap in MiB (lock-free atomic telemetry).
+inline uint64_t unified_hip_safe_cap_last_observed_mib() noexcept {
+    return unified_budget_detail::hip_safe_cap_last_observed_mib().load(std::memory_order_acquire);
+}
+
+/// Dynamic lock-free resolver for STRATA_HIP_SAFE_CAP_MIB using std::atomic + std::strtol.
+/// Never caches std::getenv in a static const; respects live updates and rejects malformed input.
+inline uint64_t unified_hip_safe_cap_mib(uint64_t default_mib = kRx7800XtHeadlessVramCapMib) noexcept {
+    const uint64_t ov = unified_budget_detail::hip_safe_cap_override_mib().load(std::memory_order_acquire);
+    if (ov > 0ull) {
+        const uint64_t clamped = std::clamp<uint64_t>(ov, static_cast<uint64_t>(kHipSafeCapMinMib),
+                                                      static_cast<uint64_t>(kHipSafeCapMaxMib));
+        unified_budget_detail::hip_safe_cap_last_observed_mib().store(clamped, std::memory_order_release);
+        return clamped;
+    }
+    const uint64_t fallback = default_mib > 0ull ? default_mib : kRx7800XtHeadlessVramCapMib;
+    const char* raw = std::getenv(kEnvHipSafeCapMib);
+    if (raw != nullptr && raw[0] != '\0' && !std::isspace(static_cast<unsigned char>(raw[0]))) {
+        errno = 0;
+        char* end = nullptr;
+        const long parsed = std::strtol(raw, &end, 10);
+        if (errno == 0 && end != raw && *end == '\0' && parsed >= kHipSafeCapMinMib && parsed <= kHipSafeCapMaxMib) {
+            const uint64_t resolved = static_cast<uint64_t>(parsed);
+            unified_budget_detail::hip_safe_cap_last_observed_mib().store(resolved, std::memory_order_release);
+            return resolved;
+        }
+    }
+    unified_budget_detail::hip_safe_cap_last_observed_mib().store(fallback, std::memory_order_release);
+    return fallback;
+}
+
+inline uint64_t unified_hip_safe_cap_bytes(uint64_t default_mib = kRx7800XtHeadlessVramCapMib) noexcept {
+    const uint64_t mib = unified_hip_safe_cap_mib(default_mib);
+    return mib > UINT64_MAX / kPleMiB ? UINT64_MAX : mib * kPleMiB;
+}
+
+struct UnifiedMemoryRequest {
+    uint64_t vram_total_bytes = kRx7800XtHeadlessVramCapBytes;
+    uint64_t host_ram_total_bytes = kRx7800XtDefaultHostRamBytes;
+    uint64_t host_ram_available_bytes = 0ull;   // 0 => use host_ram_total_bytes
+    uint64_t vram_fixed_weights_bytes = 0ull;   // dense trunk, lm_head, GDN, routers
+    uint64_t vram_kv_cache_bytes = 0ull;        // hot/active KV cache in VRAM
+    uint64_t vram_decode_scratch_bytes = 0ull;  // persistent decode activation workspace
+    uint64_t vram_prefill_scratch_bytes = 0ull; // reclaimable transient prefill scratch arena tier
+    uint64_t vram_headroom_bytes = kRx7800XtDefaultVramHeadroomBytes;
+    uint64_t total_experts_bytes = 0ull;        // all routed experts across all layers
+    uint64_t expert_blob_bytes = 0ull;          // optional uniform/representative blob size for slot count
+    uint64_t ram_kv_overflow_bytes = 0ull;      // host DDR5 KV pool (e.g., NOSI/cold KV)
+    uint64_t ram_ple_table_bytes = 0ull;        // requested PLE Q8_0 residency bytes in DDR5
+    uint64_t ram_pinned_staging_bytes = kRx7800XtDefaultPinnedStagingBytes;
+    uint64_t ram_os_headroom_bytes = kRx7800XtDefaultOsRamHeadroomBytes;
+    bool allow_intentional_ple_direct_io = true;
+};
+
+struct UnifiedMemoryBudget {
+    // Effective hardware / env ceilings
+    uint64_t vram_safe_cap_bytes = 0ull;
+    uint64_t host_ram_effective_bytes = 0ull;
+
+    // VRAM partition (byte-exact; sum <= vram_safe_cap_bytes)
+    uint64_t vram_fixed_weights_bytes = 0ull;
+    uint64_t vram_kv_cache_bytes = 0ull;
+    uint64_t vram_decode_scratch_bytes = 0ull;
+    uint64_t vram_prefill_scratch_bytes = 0ull;
+    uint64_t vram_headroom_bytes = 0ull;
+    uint64_t vram_expert_residency_bytes = 0ull;
+    uint64_t vram_expert_slots = 0ull;
+    uint64_t vram_total_allocated_bytes = 0ull;
+    uint64_t vram_unallocated_slack_bytes = 0ull;
+
+    // DDR5 RAM partition (byte-exact; sum <= host_ram_effective_bytes)
+    uint64_t ram_os_headroom_bytes = 0ull;
+    uint64_t ram_kv_cache_bytes = 0ull;
+    uint64_t ram_pinned_staging_bytes = 0ull;
+    uint64_t ram_expert_staging_bytes = 0ull;
+    uint64_t ram_ple_residency_bytes = 0ull;
+    uint64_t ram_total_allocated_bytes = 0ull;
+    uint64_t ram_unallocated_slack_bytes = 0ull;
+
+    // Spill & invariant flags
+    uint64_t unintended_ssd_spill_bytes = 0ull;
+    uint64_t intentional_ple_direct_io_bytes = 0ull;
+    bool vram_overcommit = false;
+    bool ram_overcommit = false;
+    bool zero_ssd_spill_ok = false;
+    bool valid = false;
+
+    uint64_t total_pinned_ram_budget_bytes() const noexcept {
+        return unified_budget_detail::sat_add_u64(ram_pinned_staging_bytes, ram_expert_staging_bytes);
+    }
+};
+
+/// Deterministic byte-exact single-budget planner for headless RX 7800 XT (15872 MiB VRAM + 32 GiB DDR5 RAM).
+/// Unifies VRAM expert residency, reclaimable prefill scratch, KV cache, pinned DDR5 staging, and PLE Q8_0 residency
+/// while enforcing STRATA_HIP_SAFE_CAP_MIB and the 0-SSD unintended spill invariant.
+inline UnifiedMemoryBudget compute_unified_rx7800xt_budget(const UnifiedMemoryRequest& req) noexcept {
+    UnifiedMemoryBudget b{};
+    const uint64_t hip_cap_b = unified_hip_safe_cap_bytes(kRx7800XtHeadlessVramCapMib);
+    b.vram_safe_cap_bytes = (req.vram_total_bytes > 0ull && req.vram_total_bytes < hip_cap_b)
+                                ? req.vram_total_bytes
+                                : hip_cap_b;
+
+    if (req.host_ram_available_bytes > 0ull && req.host_ram_total_bytes > 0ull) {
+        b.host_ram_effective_bytes = std::min(req.host_ram_total_bytes, req.host_ram_available_bytes);
+    } else if (req.host_ram_available_bytes > 0ull) {
+        b.host_ram_effective_bytes = req.host_ram_available_bytes;
+    } else {
+        b.host_ram_effective_bytes = req.host_ram_total_bytes;
+    }
+
+    // ---- 1. Solve VRAM partition (strictly <= vram_safe_cap_bytes) ----
+    const uint64_t vram_mandatory_a = unified_budget_detail::sat_add_u64(req.vram_fixed_weights_bytes, req.vram_kv_cache_bytes);
+    const uint64_t vram_mandatory = unified_budget_detail::sat_add_u64(vram_mandatory_a, req.vram_decode_scratch_bytes);
+    uint64_t vram_headroom = std::min(req.vram_headroom_bytes, b.vram_safe_cap_bytes);
+    uint64_t vram_usable = b.vram_safe_cap_bytes - vram_headroom;
+
+    if (vram_mandatory > vram_usable) {
+        if (vram_mandatory <= b.vram_safe_cap_bytes) {
+            vram_headroom = b.vram_safe_cap_bytes - vram_mandatory;
+            vram_usable = vram_mandatory;
+        } else {
+            b.vram_overcommit = true;
+            vram_headroom = 0ull;
+            vram_usable = b.vram_safe_cap_bytes;
+        }
+    }
+    b.vram_headroom_bytes = vram_headroom;
+
+    if (b.vram_overcommit) {
+        uint64_t rem = b.vram_safe_cap_bytes;
+        b.vram_fixed_weights_bytes = std::min(req.vram_fixed_weights_bytes, rem);
+        rem -= b.vram_fixed_weights_bytes;
+        b.vram_kv_cache_bytes = std::min(req.vram_kv_cache_bytes, rem);
+        rem -= b.vram_kv_cache_bytes;
+        b.vram_decode_scratch_bytes = std::min(req.vram_decode_scratch_bytes, rem);
+        rem -= b.vram_decode_scratch_bytes;
+        b.vram_prefill_scratch_bytes = 0ull;
+        b.vram_expert_residency_bytes = 0ull;
+        b.vram_expert_slots = 0ull;
+    } else {
+        b.vram_fixed_weights_bytes = req.vram_fixed_weights_bytes;
+        b.vram_kv_cache_bytes = req.vram_kv_cache_bytes;
+        b.vram_decode_scratch_bytes = req.vram_decode_scratch_bytes;
+        uint64_t rem = vram_usable - vram_mandatory;
+
+        // Dedicated reclaimable prefill scratch tier (decoupled from decode-resident experts)
+        b.vram_prefill_scratch_bytes = std::min(req.vram_prefill_scratch_bytes, rem);
+        rem -= b.vram_prefill_scratch_bytes;
+
+        // Decode-resident expert tier takes remaining VRAM up to total_experts_bytes
+        uint64_t expert_vram = (req.total_experts_bytes > 0ull) ? std::min(req.total_experts_bytes, rem) : rem;
+        if (req.expert_blob_bytes > 0ull) {
+            b.vram_expert_slots = expert_vram / req.expert_blob_bytes;
+            expert_vram = b.vram_expert_slots * req.expert_blob_bytes;
+        } else {
+            b.vram_expert_slots = 0ull;
+        }
+        b.vram_expert_residency_bytes = expert_vram;
+    }
+
+    b.vram_total_allocated_bytes = b.vram_fixed_weights_bytes + b.vram_kv_cache_bytes +
+                                   b.vram_decode_scratch_bytes + b.vram_prefill_scratch_bytes +
+                                   b.vram_expert_residency_bytes;
+    b.vram_unallocated_slack_bytes = (b.vram_safe_cap_bytes >= b.vram_total_allocated_bytes)
+                                         ? (b.vram_safe_cap_bytes - b.vram_total_allocated_bytes)
+                                         : 0ull;
+
+    // ---- 2. Solve DDR5 RAM partition (strictly <= host_ram_effective_bytes - os_headroom) ----
+    b.ram_os_headroom_bytes = std::min(req.ram_os_headroom_bytes, b.host_ram_effective_bytes);
+    const uint64_t ram_usable = b.host_ram_effective_bytes - b.ram_os_headroom_bytes;
+    const uint64_t ram_mandatory = unified_budget_detail::sat_add_u64(req.ram_kv_overflow_bytes, req.ram_pinned_staging_bytes);
+
+    uint64_t ram_rem = 0ull;
+    if (ram_mandatory > ram_usable) {
+        b.ram_overcommit = true;
+        uint64_t r = ram_usable;
+        b.ram_kv_cache_bytes = std::min(req.ram_kv_overflow_bytes, r);
+        r -= b.ram_kv_cache_bytes;
+        b.ram_pinned_staging_bytes = std::min(req.ram_pinned_staging_bytes, r);
+        ram_rem = 0ull;
+    } else {
+        b.ram_kv_cache_bytes = req.ram_kv_overflow_bytes;
+        b.ram_pinned_staging_bytes = req.ram_pinned_staging_bytes;
+        ram_rem = ram_usable - ram_mandatory;
+    }
+
+    // Non-VRAM experts must stay in DDR5 RAM to guarantee 0-SSD unintended spill.
+    const uint64_t cold_experts_needed = (req.total_experts_bytes > b.vram_expert_residency_bytes)
+                                             ? (req.total_experts_bytes - b.vram_expert_residency_bytes)
+                                             : 0ull;
+    b.ram_expert_staging_bytes = std::min(cold_experts_needed, ram_rem);
+    ram_rem -= b.ram_expert_staging_bytes;
+    b.unintended_ssd_spill_bytes = cold_experts_needed - b.ram_expert_staging_bytes;
+
+    // PLE Q8_0 residency in remaining DDR5 RAM; overflow is intentional direct-IO when allowed.
+    b.ram_ple_residency_bytes = std::min(req.ram_ple_table_bytes, ram_rem);
+    ram_rem -= b.ram_ple_residency_bytes;
+    const uint64_t ple_shortfall = req.ram_ple_table_bytes - b.ram_ple_residency_bytes;
+    if (ple_shortfall > 0ull) {
+        if (req.allow_intentional_ple_direct_io) {
+            b.intentional_ple_direct_io_bytes = ple_shortfall;
+        } else {
+            b.unintended_ssd_spill_bytes = unified_budget_detail::sat_add_u64(b.unintended_ssd_spill_bytes, ple_shortfall);
+        }
+    }
+
+    b.ram_total_allocated_bytes = b.ram_kv_cache_bytes + b.ram_pinned_staging_bytes +
+                                  b.ram_expert_staging_bytes + b.ram_ple_residency_bytes;
+    b.ram_unallocated_slack_bytes = (b.host_ram_effective_bytes >= b.ram_total_allocated_bytes)
+                                        ? (b.host_ram_effective_bytes - b.ram_total_allocated_bytes)
+                                        : 0ull;
+
+    b.zero_ssd_spill_ok = !b.vram_overcommit && !b.ram_overcommit && (b.unintended_ssd_spill_bytes == 0ull);
+    b.valid = b.zero_ssd_spill_ok &&
+              (b.vram_total_allocated_bytes <= b.vram_safe_cap_bytes) &&
+              (b.ram_total_allocated_bytes <= b.host_ram_effective_bytes);
+    return b;
+}
 
 } // namespace strata::core

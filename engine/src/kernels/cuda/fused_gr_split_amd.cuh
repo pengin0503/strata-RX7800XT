@@ -417,6 +417,113 @@ bool qfuse_hc_local() {
     }
     return v != 0;
 }
+
+// STRATA_GFX11_HC_SUPERFUSE: unified gfx1101 Wave32 fused HC + direct block_q8_1 producer.
+// Default ON on gfx1101 via lock-free std::atomic + std::strtol parser (fgr_env_bool_tri).
+bool hc_gfx11_superfuse_env_enabled(GrReadDevice device = {}) {
+    static std::atomic<int> env_cache{-2};
+    int env = env_cache.load(std::memory_order_relaxed);
+    if (env == -2) {
+        env = fgr_env_bool_tri("STRATA_GFX11_HC_SUPERFUSE");
+        env_cache.store(env, std::memory_order_relaxed);
+    }
+    if (env >= 0) return env != 0;
+#if defined(__HIPCC__)
+    static std::atomic<int8_t> per_dev[64]{};   // 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (!device.get(dev) || dev < 0 || dev >= 64) return false;
+    int8_t v = per_dev[dev].load(std::memory_order_acquire);
+    if (!v) {
+        cudaDeviceProp p;
+        const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess;
+        if (!ok) (void) cudaGetLastError();
+        v = (ok && strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101")) ? 2 : 1;
+        per_dev[dev].store(v, std::memory_order_release);
+    }
+    return v == 2;
+#else
+    (void) device;
+    return false;
+#endif
+}
+
+// gfx1101 Wave32 fused HC up + direct block_q8_1 producer (32 columns per CTA = 1 full block_q8_1 per token).
+// Emits block_q8_1 directly from LDS/registers without q8_cnt atomics or FP32 global memory roundtrip.
+template <int MAX_T = kFusedGrMaxT, bool EXACT_T = false>
+__global__ void __launch_bounds__(THREADS, 2) gr_up_gfx11_wave32_q81_kernel(GrMulti m, bool use_packed, bool mall_hot) {
+    constexpr int SF_COLS = 32;
+    __shared__ __align__(16) float lo[MAX_T][LR];
+    __shared__ __align__(16) float g[MAX_T][HC][SF_COLS + 1];
+    __shared__ __align__(16) float mixed_s[MAX_T][SF_COLS + 1];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int T = EXACT_T ? MAX_T : m.T;
+    const int d0 = blockIdx.x * SF_COLS;
+    const uint16_t* up_base = (use_packed && m.a[0].wave32_layout != nullptr && m.a[0].wave32_layout->packed_up != nullptr)
+                                  ? m.a[0].wave32_layout->packed_up
+                                  : m.a[0].w_up;
+    gr_stage_lo_vec4<THREADS>(m, lo, T, t);
+    gr_lds_barrier();
+    constexpr int RPW_SF = (HC * SF_COLS) / WARPS;   // 16 rows per warp
+#pragma unroll 1
+    for (int qq = 0; qq < RPW_SF; ++qq) {
+        const int r = warp + qq * WARPS;
+        const int c = r / SF_COLS, dd = r - c * SF_COLS, i = c * N + d0 + dd;
+        const uint4* w4 = reinterpret_cast<const uint4*>(up_base + (size_t) i * LR);
+        constexpr int NQ_UP = LR / 8;
+        float acc[MAX_T];
+#pragma unroll
+        for (int k = 0; k < MAX_T; ++k) acc[k] = 0.0f;
+#pragma unroll
+        for (int q = lane; q < NQ_UP; q += 32) {
+            const uint4 wv = mall_hot ? __ldg(w4 + q) : gr_ldw_nt_u4(w4 + q);
+            const Bf16x8 wu = unpack8(wv);
+#pragma unroll
+            for (int k = 0; k < MAX_T; ++k) {
+                if (EXACT_T || k < T) acc[k] += dot8u_ptr(wu, &lo[k][q * 8]);
+            }
+        }
+        float mine = 0.0f;
+#pragma unroll
+        for (int k = 0; k < MAX_T; ++k) {
+            if (EXACT_T || k < T) {
+                const float s = warp_sum(acc[k]);
+                if (lane == k) mine = s;
+            }
+        }
+        if (lane < T) {
+            const FusedGrArgs& a = m.a[lane];
+            float rv = a.R[i];
+            if (a.apply) {
+                rv = fmaf(a.bo_prev[d0 + dd], 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC), rv);
+                a.R_out[i] = rv;
+            }
+            const float x = rv * a.w_norm[i] * a.rs[c];
+            g[lane][c][dd] = x * sigmoidf_(mine);
+        }
+    }
+    gr_lds_barrier();
+    for (int i = t; i < T * SF_COLS; i += THREADS) {
+        const int k = i / SF_COLS, col = i - k * SF_COLS;
+        float sum = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) sum += g[k][c][col];
+        const float v = sum / (float) HC;
+        mixed_s[k][col] = v;
+        if (!(m.a[k].skip_fp32_mixed_write && m.a[k].q8_mixed != nullptr)) {
+            m.a[k].mixed[d0 + col] = v;
+        }
+    }
+    gr_lds_barrier();
+    if (m.a[0].q8_mixed != nullptr && warp < T) {
+        const float xi = mixed_s[warp][lane];
+        const float amax = warp_max(fabsf(xi)), sum = warp_sum(xi);
+        const float d = q8_1_finite(q81_div(amax, 127.0f));
+        const int8_t qv = q8_1_quant(xi, d, amax);
+        GrQ81* y = reinterpret_cast<GrQ81*>(m.a[warp].q8_mixed) + d0 / 32;
+        y->qs[lane] = qv;
+        if (lane == 0) y->ds = q8_1_ds(d, sum);
+    }
+}
 // Turing: gr_up75_kernel for 3+ tokens (bitwise gr_up_multi_kernel; fused_gr_bench cold on an RTX 2080 Ti, up incl. a
 // stamp: T 3 27.3 -> 24.6 us, T 4 33.2 -> 28.7, T 6 46.6 -> 36.6); STRATA_GR_UP75=0 / 1 forces it off / on
 bool up75_on() {
@@ -772,6 +879,15 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
     else
 #endif
 #if !STRATA_GR_FAST_BUILD
+    if (!q8w && m.a[0].q8_mixed != nullptr && hc_gfx11_superfuse_env_enabled(device)) {
+        const HcWave32LayoutDesc* desc = m.a[0].wave32_layout;
+        const bool use_packed = desc != nullptr && desc->is_wave32_coalesced();
+        const bool mall_hot = desc != nullptr && desc->mall_hint == HcMallResidencyHint::MallResidentHot;
+        dispatch_exact_t6(n_tok, exact_t, [&](auto tk, auto ex) {
+            gr_up_gfx11_wave32_q81_kernel<decltype(tk)::value, decltype(ex)::value><<<N / 32, THREADS, 0, st>>>(m, use_packed, mall_hot);
+        });
+        return;
+    }
     if (!q8w && m.a[0].q8_mixed != nullptr && qfuse_hc_local()) {
         dispatch_exact_t6(n_tok, exact_t, [&](auto tk, auto ex) {
             gr_up_q32_kernel<decltype(tk)::value, decltype(ex)::value><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m);

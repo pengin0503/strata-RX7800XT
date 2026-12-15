@@ -53,8 +53,11 @@
                 }
 #endif
                 if (f.had_d) { L.had_block = f.had_block; L.d_signs = had_sh_; }   // APR: h is rotated in there
+                const int64_t eff_gy = (gfx11_moe_dedup_wave && vram && gy == 0)
+                                           ? std::min<int64_t>(cap, 60)
+                                           : gy;
                 native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
-                                      nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);
+                                      nat_xq_ + (size_t) tb * q8_row_bytes, hit_scratch_, dst_buf, cs, eff_gy);
             } else {
                 moe_grouped_s2_window(gp, gs, gn, p_dst, p_tok, cap, cap, hit_xq_ + (size_t) tb * (N / 32) * 34,
                                       hit_xs_ + (size_t) tb * (N / 32), hit_scratch_, dst_buf, cs, n);   // (a group holds <= n entries)
@@ -407,6 +410,15 @@
         const bool logits_dump = std::getenv("STRATA_LOGITS_DUMP") != nullptr;
         const bool use_bitplane = head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
                                   T <= 16 && (head_->type() == 8 || T >= 4) && !logits_dump && !lm_head_lora_runtime().ready;
+        const bool needs_full_logits =
+            logits_dump || lm_head_lora_runtime().ready || !argmax_rows_wanted() ||
+            (nan_guard_on() && m_nf_ != nullptr);
+        const strata::core::LmHeadSplitTopKPlan split_topk_plan =
+            (gfx11_superfuse_wire && head_ != nullptr && head_->loaded() && head_->split_topk_ready() &&
+             !head_->is_split() && !use_bitplane)
+                ? head_->plan_split_topk(T, 1, needs_full_logits)
+                : strata::core::LmHeadSplitTopKPlan{};
+        const bool use_split_topk = split_topk_plan.use_split_topk;
         // Only materialized, unsplit logits reach this path. Direct
         // bitplane and sharded heads own their picks and guards as before.
         auto pick_head = [&](const float* logits, int count, int32_t* picks, uint32_t* flags) {
@@ -503,31 +515,50 @@
         if (head_ != nullptr && head_->loaded()) {
             try {
                 float* const hl = head_logits_ + (size_t) h0 * (size_t) n_vocab_;
-                if (!q8_head) native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, cs);   // (else the fused read wrote this chunk's image at xq_)
                 uint32_t* const nf_dst = nan_guard_on() && m_nf_ != nullptr
                                              ? m_nf_ + (size_t) h0 * strata::kernels::kNonfiniteBlocks
                                              : nullptr;
-                if (head_->is_split() && T <= head_->max_split_t()) {
-                    head_->run_verify_split(xq_, xil_, head_logits_, h0, HT, mmvq_il, arg_scratch_, m_out_ + h0,
-                                            nf_dst, cs);
-                } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
-                                                                           nf_dst, strata::kernels::kNonfiniteBlocks)) {
-                    if (!bitplane && h0 > 0) {
-                        pick_head(head_logits_, h0, m_out_, nan_guard_on() ? m_nf_ : nullptr);
+                bool split_topk_ran = false;
+                if (use_split_topk) {
+                    std::string sk_err;
+                    if (head_->run_split_topk(head_mixed_ + (size_t) h0 * N, HT, m_out_ + h0, nullptr, cs,
+                                              sk_err, /*needs_full_logits=*/false, /*fallback_logits=*/nullptr)) {
+                        if (!bitplane && h0 > 0) {
+                            pick_head(head_logits_, h0, m_out_, nan_guard_on() ? m_nf_ : nullptr);
+                        }
+                        bitplane = true;
+                        split_topk_ran = true;
+                        strata::dispatch::notef("head: gfx11 split-K topk active slices=%ld rows_per_slice=%ld",
+                                                (long) split_topk_plan.split_slices, (long) split_topk_plan.rows_per_slice);
+                    } else if (!sk_err.empty()) {
+                        err = sk_err;
+                        return false;
                     }
-                    bitplane = true;
-                } else {
-                    if (mmvq_il && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
-                        if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs);
-                        strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl, (int) N,
-                                                        (int) n_vocab_, (int) HT, cs);
+                }
+                if (!split_topk_ran) {
+                    if (!q8_head) native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, cs);   // (else the fused read wrote this chunk's image at xq_)
+                    if (head_->is_split() && T <= head_->max_split_t()) {
+                        head_->run_verify_split(xq_, xil_, head_logits_, h0, HT, mmvq_il, arg_scratch_, m_out_ + h0,
+                                                nf_dst, cs);
+                    } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
+                                                                               nf_dst, strata::kernels::kNonfiniteBlocks)) {
+                        if (!bitplane && h0 > 0) {
+                            pick_head(head_logits_, h0, m_out_, nan_guard_on() ? m_nf_ : nullptr);
+                        }
+                        bitplane = true;
                     } else {
-                        native_mmvq(head_->type(), head_->weights(), xq_, hl, (int) N, (int) n_vocab_, HT, cs);
-                    }
-                    // If an earlier chunk used bitplane argmax directly into m_out_ and this chunk fell back to logits,
-                    // finalize argmax/nan-guard for this chunk so m_out_ + h0 is never left unpopulated.
-                    if (bitplane) {
-                        pick_head(hl, HT, m_out_ + h0, nf_dst);
+                        if (mmvq_il && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
+                            if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs);
+                            strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl, (int) N,
+                                                            (int) n_vocab_, (int) HT, cs);
+                        } else {
+                            native_mmvq(head_->type(), head_->weights(), xq_, hl, (int) N, (int) n_vocab_, HT, cs);
+                        }
+                        // If an earlier chunk used direct argmax (bitplane or split-K) into m_out_ and this chunk fell back to logits,
+                        // finalize argmax/nan-guard for this chunk so m_out_ + h0 is never left unpopulated.
+                        if (bitplane) {
+                            pick_head(hl, HT, m_out_ + h0, nf_dst);
+                        }
                     }
                 }
             } catch (const std::exception& e) {

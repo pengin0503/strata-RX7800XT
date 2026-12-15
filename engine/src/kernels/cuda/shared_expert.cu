@@ -19,6 +19,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstddef>
@@ -42,8 +43,76 @@ constexpr unsigned int kWarpFullMask = 0xffffffffu;
 #endif
 
 constexpr int THREADS = 128;
+constexpr int kSeWave32Threads = 256;
 constexpr int kScalarGateThreads = 256;
+constexpr int kSeGfx1101Cus = 60;
 constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
+
+#if defined(__gfx1101__) || (defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32)
+#define STRATA_SE_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
+#else
+#define STRATA_SE_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T))
+#endif
+
+// Lock-free tri-state env parser via std::strtol (never static const getenv, never atoi(getenv)).
+inline int se_parse_env_tristate(const char* name) noexcept {
+    const int st = strata::common::detail::env_flag_tristate(name);
+    if (st >= 0) return st;
+    const char* raw = std::getenv(name);
+    if (raw == nullptr || raw[0] == '\0') return -1;
+    char* end = nullptr;
+    const long val = std::strtol(raw, &end, 10);
+    if (end != raw && *end == '\0') return (val != 0) ? 1 : 0;
+    return -1;
+}
+
+inline int se_cached_env_tristate(std::atomic<int>& slot, const char* name) noexcept {
+    int v = slot.load(std::memory_order_relaxed);
+    if (v == -2) {
+        v = se_parse_env_tristate(name);
+        slot.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+
+// Default ON on gfx1101 / HIP; override with STRATA_GFX11_SAMPLER_PLE_ROOFLINE=0|1.
+inline bool se_roofline_enabled() noexcept {
+    static std::atomic<int> cache{-2};
+    const int st = se_cached_env_tristate(cache, "STRATA_GFX11_SAMPLER_PLE_ROOFLINE");
+    if (st >= 0) return st == 1;
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(STRATA_USE_HIP)
+    return true;
+#else
+    return false;
+#endif
+}
+
+template <bool NT>
+__device__ __forceinline__ uint4 se_ld_u4(const uint4* ptr) {
+    if constexpr (NT) {
+#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_nontemporal_load)
+        const uint64_t* p64 = reinterpret_cast<const uint64_t*>(ptr);
+        const uint64_t lo = __builtin_nontemporal_load(p64);
+        const uint64_t hi = __builtin_nontemporal_load(p64 + 1);
+        return make_uint4(static_cast<uint32_t>(lo & 0xFFFFFFFFull), static_cast<uint32_t>(lo >> 32),
+                          static_cast<uint32_t>(hi & 0xFFFFFFFFull), static_cast<uint32_t>(hi >> 32));
+#else
+        return __ldg(ptr);
+#endif
+#else
+        return __ldg(ptr);
+#endif
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
+        return __ldcs(ptr);
+#else
+        return *ptr;
+#endif
+    } else {
+        return __ldg(ptr);
+    }
+}
 static_assert((kScalarGateThreads / 32u) * sizeof(double) <= kGfx1101MaxLdsBytes,
               "scalar_gate_kernel LDS exceeds gfx1101 65536 B/CU budget");
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
@@ -94,13 +163,41 @@ swiglu_vec4_kernel(const float4* __restrict__ gate4, const float4* __restrict__ 
                           swiglu_op<NATIVE>(g.z, u.z), swiglu_op<NATIVE>(g.w, u.w));
 }
 
+// Vectorized gfx1101 Wave32 fused gate+up+SwiGLU with optional direct accumulation (60-CU tuned).
+template <bool NATIVE, bool ACCUM>
+__global__ void STRATA_SE_LAUNCH_BOUNDS(kSeWave32Threads, 4)
+se_fused_gate_up_swiglu_accum_vec4_kernel(const float4* __restrict__ gate4, const float4* __restrict__ up4,
+                                          float4* __restrict__ out4, int n4) {
+    const int stride = (int) (gridDim.x * blockDim.x);
+    for (int i = (int) (blockIdx.x * blockDim.x + threadIdx.x); i < n4; i += stride) {
+        const float4 g = __ldg(gate4 + i);
+        const float4 u = __ldg(up4 + i);
+        float4 r = make_float4(swiglu_op<NATIVE>(g.x, u.x), swiglu_op<NATIVE>(g.y, u.y),
+                               swiglu_op<NATIVE>(g.z, u.z), swiglu_op<NATIVE>(g.w, u.w));
+        if constexpr (ACCUM) {
+            const float4 cur = out4[i];
+            r.x += cur.x; r.y += cur.y; r.z += cur.z; r.w += cur.w;
+        }
+        out4[i] = r;
+    }
+}
+
 template <bool NATIVE>
 void launch_swiglu_impl(const float* gate, const float* up, float* out, int n, cudaStream_t cs) {
     if ((n & 3) == 0 && is_aligned16(gate) && is_aligned16(up) && is_aligned16(out)) {
         const int n4 = n >> 2;
-        swiglu_vec4_kernel<NATIVE><<<(unsigned) ((n4 + THREADS - 1) / THREADS), THREADS, 0, cs>>>(
-            reinterpret_cast<const float4*>(gate), reinterpret_cast<const float4*>(up),
-            reinterpret_cast<float4*>(out), n4);
+        if (se_roofline_enabled()) {
+            const unsigned raw_blocks = (unsigned) ((n4 + kSeWave32Threads - 1) / kSeWave32Threads);
+            const unsigned cap_blocks = (unsigned) (kSeGfx1101Cus * 4);
+            const unsigned grid = raw_blocks < cap_blocks ? raw_blocks : cap_blocks;
+            se_fused_gate_up_swiglu_accum_vec4_kernel<NATIVE, false><<<grid, kSeWave32Threads, 0, cs>>>(
+                reinterpret_cast<const float4*>(gate), reinterpret_cast<const float4*>(up),
+                reinterpret_cast<float4*>(out), n4);
+        } else {
+            swiglu_vec4_kernel<NATIVE><<<(unsigned) ((n4 + THREADS - 1) / THREADS), THREADS, 0, cs>>>(
+                reinterpret_cast<const float4*>(gate), reinterpret_cast<const float4*>(up),
+                reinterpret_cast<float4*>(out), n4);
+        }
     } else {
         swiglu_kernel<NATIVE><<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, out, n);
     }
@@ -120,7 +217,8 @@ __device__ __forceinline__ double bf16_pair_dot(uint32_t xb, uint32_t wb) {
 }
 
 // Per-token scalar gate: sigmoid(dot(x_bf16, w_bf16)) in FP64 with 128-bit uint4 coalesced loads when aligned.
-__global__ void __launch_bounds__(kScalarGateThreads, 2)
+template <bool NT_WEIGHTS = false>
+__global__ void STRATA_SE_LAUNCH_BOUNDS(kScalarGateThreads, 4)
 scalar_gate_kernel(const uint16_t* __restrict__ x_bf16, const uint16_t* __restrict__ w_bf16,
                    float* __restrict__ out, int n_embd) {
     __shared__ __align__(16) double scratch[kScalarGateThreads / 32];  // 8 warps: launch is <<<1, 256>>>
@@ -131,7 +229,7 @@ scalar_gate_kernel(const uint16_t* __restrict__ x_bf16, const uint16_t* __restri
         const uint4* __restrict__ w4 = reinterpret_cast<const uint4*>(w_bf16);
         for (int i = threadIdx.x; i < n8; i += blockDim.x) {
             const uint4 xv = __ldg(x4 + i);
-            const uint4 wv = __ldg(w4 + i);
+            const uint4 wv = se_ld_u4<NT_WEIGHTS>(w4 + i);
             acc += bf16_pair_dot(xv.x, wv.x) + bf16_pair_dot(xv.y, wv.y) +
                    bf16_pair_dot(xv.z, wv.z) + bf16_pair_dot(xv.w, wv.w);
         }
@@ -165,7 +263,7 @@ moe_combine_kernel(const float* __restrict__ parts, const float* __restrict__ we
     y[j] = (float) acc;
 }
 
-__global__ void __launch_bounds__(THREADS, 4)
+__global__ void STRATA_SE_LAUNCH_BOUNDS(kSeWave32Threads, 4)
 moe_combine_vec4_kernel(const float4* __restrict__ parts4, const float* __restrict__ weights,
                         const float4* __restrict__ shared4, float4* __restrict__ y4, int n4,
                         int k, int has_shared) {
@@ -232,15 +330,14 @@ void launch_scale_rows(float* out, const float* g, int n_embd, int n_tok, cudaSt
 }
 
 inline bool se_env_flag_enabled(const char* name, bool default_val) {
-    const int state = strata::common::detail::env_flag_tristate(name);
-    if (state >= 0) return state == 1;
-    const char* v = std::getenv(name);
-    return (v != nullptr && v[0] != '\0') ? (std::atoi(v) != 0) : default_val;
+    const int state = se_parse_env_tristate(name);
+    return (state >= 0) ? (state == 1) : default_val;
 }
 
 // Fuses native BF16 scalar gate dot(x_f32, gate_inp_bf16) + sigmoid + row scale of `out` into a single launch
 // per call (1 block per token, 256 threads = 8 Wave32s, 128-bit float4/uint4 loads). Saves 1 kernel launch + global g round-trip.
-__global__ void __launch_bounds__(kScalarGateThreads, 4)
+template <bool NT_WEIGHTS = true>
+__global__ void STRATA_SE_LAUNCH_BOUNDS(kScalarGateThreads, 4)
 fused_native_gate_scale_vec4_kernel(const float* __restrict__ x, const uint16_t* __restrict__ gate_inp_bf16,
                                     float* __restrict__ g_out, float* __restrict__ out, int n_embd) {
     __shared__ __align__(16) float scratch[kScalarGateThreads / 32];
@@ -252,7 +349,7 @@ fused_native_gate_scale_vec4_kernel(const float* __restrict__ x, const uint16_t*
     const uint4* w4 = reinterpret_cast<const uint4*>(gate_inp_bf16);
     float acc = 0.0f;
     for (int i = threadIdx.x; i < n8; i += blockDim.x) {
-        const uint4 wv = __ldg(w4 + i);
+        const uint4 wv = se_ld_u4<NT_WEIGHTS>(w4 + i);
         const float4 a0 = __ldg(x4 + 2 * i);
         const float4 a1 = __ldg(x4 + 2 * i + 1);
         acc = fmaf(__uint_as_float(wv.x << 16), a0.x, acc);
@@ -295,7 +392,7 @@ bool fused_swiglu_q81_enabled() {
 }
 
 bool fused_native_gate_scale_enabled() {
-    return se_env_flag_enabled("STRATA_SE_FUSED_GATE_SCALE", false);
+    return se_env_flag_enabled("STRATA_SE_FUSED_GATE_SCALE", se_roofline_enabled());
 }
 
 void require_q8k_divisible(int64_t n_ff) {
@@ -382,8 +479,13 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     const bool can_fuse_gs = native_bf16 && fused_native_gate_scale_enabled() &&
                              (n_embd & 7) == 0 && is_aligned16(x) && is_aligned16(gate_inp_bf16) && is_aligned16(out);
     if (can_fuse_gs && (batch || n_tok == 1)) {
-        fused_native_gate_scale_vec4_kernel<<<(unsigned) n_tok, kScalarGateThreads, 0, cs>>>(
-            x, gate_inp_bf16, g, out, (int) n_embd);
+        if (se_roofline_enabled()) {
+            fused_native_gate_scale_vec4_kernel<true><<<(unsigned) n_tok, kScalarGateThreads, 0, cs>>>(
+                x, gate_inp_bf16, g, out, (int) n_embd);
+        } else {
+            fused_native_gate_scale_vec4_kernel<false><<<(unsigned) n_tok, kScalarGateThreads, 0, cs>>>(
+                x, gate_inp_bf16, g, out, (int) n_embd);
+        }
     } else if (native_bf16 && batch && n_tok > 1) {
         bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
         launch_scale_rows<true>(out, g, (int) n_embd, n_tok, cs);
@@ -395,9 +497,14 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
             bf16_gemv_fp32_mmvf(x + (size_t) t * n_embd, gate_inp_bf16, g + t, n_embd, 1, stream);
         launch_scale_rows<true>(out, g, (int) n_embd, n_tok, cs);
     } else {
-        for (int t = 0; t < n_tok; ++t)
-            scalar_gate_kernel<<<1, kScalarGateThreads, 0, cs>>>(x_bf16 + (size_t) t * n_embd, gate_inp_bf16, g + t,
-                                                                 (int) n_embd);
+        for (int t = 0; t < n_tok; ++t) {
+            if (se_roofline_enabled())
+                scalar_gate_kernel<true><<<1, kScalarGateThreads, 0, cs>>>(x_bf16 + (size_t) t * n_embd, gate_inp_bf16, g + t,
+                                                                           (int) n_embd);
+            else
+                scalar_gate_kernel<false><<<1, kScalarGateThreads, 0, cs>>>(x_bf16 + (size_t) t * n_embd, gate_inp_bf16, g + t,
+                                                                            (int) n_embd);
+        }
         launch_scale_rows<false>(out, g, (int) n_embd, n_tok, cs);
     }
     const cudaError_t e = cudaGetLastError();
@@ -526,10 +633,21 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
     }
 
     if (use_native) {
-        bf16_gemv_fp32_mmvf(x_f32, gate_inp_bf16, g, n_embd, 1, stream);
-        launch_scale_rows<true>(out, g, (int) n_embd, 1, cs);
+        const bool can_fuse_gs = fused_native_gate_scale_enabled() &&
+                                 (n_embd & 7) == 0 && is_aligned16(x_f32) &&
+                                 is_aligned16(gate_inp_bf16) && is_aligned16(out);
+        if (can_fuse_gs) {
+            fused_native_gate_scale_vec4_kernel<true><<<1u, kScalarGateThreads, 0, cs>>>(
+                x_f32, gate_inp_bf16, g, out, (int) n_embd);
+        } else {
+            bf16_gemv_fp32_mmvf(x_f32, gate_inp_bf16, g, n_embd, 1, stream);
+            launch_scale_rows<true>(out, g, (int) n_embd, 1, cs);
+        }
     } else {
-        scalar_gate_kernel<<<1, kScalarGateThreads, 0, cs>>>(x_bf16, gate_inp_bf16, g, (int) n_embd);
+        if (se_roofline_enabled())
+            scalar_gate_kernel<true><<<1, kScalarGateThreads, 0, cs>>>(x_bf16, gate_inp_bf16, g, (int) n_embd);
+        else
+            scalar_gate_kernel<false><<<1, kScalarGateThreads, 0, cs>>>(x_bf16, gate_inp_bf16, g, (int) n_embd);
         launch_scale_rows<false>(out, g, (int) n_embd, 1, cs);
     }
 
@@ -546,8 +664,9 @@ void moe_combine(const float* parts, const float* weights, const float* shared, 
     cudaStream_t cs = (cudaStream_t) stream;
     if ((n_embd & 3) == 0 && is_aligned16(parts) && is_aligned16(y) && (shared == nullptr || is_aligned16(shared))) {
         const int n4 = (int) (n_embd >> 2);
-        const unsigned grid = (unsigned) ((n4 + THREADS - 1) / THREADS);
-        moe_combine_vec4_kernel<<<grid, THREADS, 0, cs>>>(
+        const int mc_threads = se_roofline_enabled() ? kSeWave32Threads : THREADS;
+        const unsigned grid = (unsigned) ((n4 + mc_threads - 1) / mc_threads);
+        moe_combine_vec4_kernel<<<grid, mc_threads, 0, cs>>>(
             reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
             reinterpret_cast<float4*>(y), n4, (int) k, shared != nullptr);
     } else {

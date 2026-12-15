@@ -1,4 +1,4 @@
-// src/kernels/cuda/quantize_act.cu - P2.S2: quantize an activation the way ggml converts src1.
+// src/kernels/cuda/quantize_act.cu - P2.S2 + Wave 2 Lane 4: gfx1101 Wave32 roofline activation quantization & superfusion.
 //
 // WHY THIS EXISTS AT ALL.  `ggml_mul_mat` converts the ACTIVATION (src1) to the weight's `vec_dot_type`
 // before the dot product - the rule established over rounds 119-136 and written into `ref/quant.py` as
@@ -24,13 +24,17 @@
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/common/rdna3_wave32_primitives.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
+#include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/quantize_act_dev.cuh"
 #include "strata/kernels/swiglu.cuh"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -73,15 +77,79 @@ constexpr unsigned kWarpFullMask = 0xFFFFFFFFu;
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "quantize_act RDNA3/RDNA4 path requires Wave32");
 #endif
 
+inline int qa_strtol_env(const char* name, int default_val) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return default_val;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    return (end != v) ? static_cast<int>(parsed) : default_val;
+}
+
 inline bool qa_env_flag(const char* name, bool default_val = false) {
     const int state = strata::common::detail::env_flag_tristate(name);
-    return state >= 0 ? (state == 1) : default_val;
+    if (state >= 0) return state == 1;
+    const char* raw = std::getenv(name);
+    if (raw == nullptr || raw[0] == '\0') return default_val;
+    return qa_strtol_env(name, default_val ? 1 : 0) != 0;
+}
+
+inline bool qa_is_gfx1101(int dev) {
+#if defined(__HIP_PLATFORM_AMD__)
+    static std::atomic<int8_t> per_dev[64]{};  // 0 unknown, 1 no, 2 yes
+    if (dev < 0 || dev >= 64) return false;
+    int8_t v = per_dev[dev].load(std::memory_order_acquire);
+    if (!v) {
+        cudaDeviceProp p{};
+        const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess;
+        if (!ok) (void) cudaGetLastError();
+        v = (ok && strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101")) ? 2 : 1;
+        per_dev[dev].store(v, std::memory_order_release);
+    }
+    return v == 2;
+#else
+    (void) dev;
+    return false;
+#endif
+}
+
+// STRATA_GFX11_ACT_SUPERFUSE: default ON on gfx1101 via lock-free std::atomic + std::strtol parser.
+inline bool qa_act_superfuse_enabled() {
+    static std::atomic<int> env_cache{-2};  // -2 uninitialized, -1 unset, 0 off, 1 on
+    int env = env_cache.load(std::memory_order_relaxed);
+    if (env == -2) {
+        const int tri = strata::common::detail::env_flag_tristate("STRATA_GFX11_ACT_SUPERFUSE");
+        if (tri >= 0) {
+            env = tri;
+        } else {
+            const char* raw = std::getenv("STRATA_GFX11_ACT_SUPERFUSE");
+            env = (raw != nullptr && raw[0] != '\0')
+                      ? (qa_strtol_env("STRATA_GFX11_ACT_SUPERFUSE", 1) != 0 ? 1 : 0)
+                      : -1;
+        }
+        env_cache.store(env, std::memory_order_relaxed);
+    }
+    if (env >= 0) return env != 0;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return qa_is_gfx1101(dev);
+}
+
+inline bool qa_aligned16(const void* p) {
+    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
+}
+
+inline bool qa_aligned4(const void* p) {
+    return (reinterpret_cast<uintptr_t>(p) & 3u) == 0u;
 }
 
 __device__ __forceinline__ void qa_lds_barrier() {
     STRATA_HIP_LDS_BARRIER();
 }
 
+// Safe Wave32 butterfly XOR exchange: bound_ctrl=true (never bound_ctrl=false) on GFX11/12 DPP.
 template <int O>
 __device__ __forceinline__ int wave32_xor_i32(int x) {
 #if STRATA_QA_DPP_WAVE32
@@ -89,7 +157,7 @@ __device__ __forceinline__ int wave32_xor_i32(int x) {
         return __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false);
     } else {
         static_assert(O == 1 || O == 2 || O == 4 || O == 8, "invalid DPP row_xmask");
-        return __builtin_amdgcn_update_dpp(x, x, 0x160 | O, 0xF, 0xF, false);
+        return __builtin_amdgcn_update_dpp(x, x, 0x160 | O, 0xF, 0xF, true);
     }
 #else
     return __shfl_xor_sync(kWarpFullMask, x, O);
@@ -101,21 +169,55 @@ __device__ __forceinline__ float wave32_xor_f32(float v) {
     return __int_as_float(wave32_xor_i32<O>(__float_as_int(v)));
 }
 
+template <int O>
+__device__ __forceinline__ float wave32_xor_f32_zero(float v) {
+#if STRATA_QA_DPP_WAVE32
+    if constexpr (O == 16) {
+        return __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v),
+                                                           0x76543210u, 0xfedcba98u, false, false));
+    } else {
+        static_assert(O == 1 || O == 2 || O == 4 || O == 8, "invalid DPP row_xmask");
+        return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x160 | O, 0xF, 0xF, true));
+    }
+#else
+    return __shfl_xor_sync(kWarpFullMask, v, O);
+#endif
+}
+
 __device__ __forceinline__ float wave32_max(float v) {
-    v = fmaxf(v, wave32_xor_f32<16>(v));
-    v = fmaxf(v, wave32_xor_f32<8>(v));
-    v = fmaxf(v, wave32_xor_f32<4>(v));
-    v = fmaxf(v, wave32_xor_f32<2>(v));
-    v = fmaxf(v, wave32_xor_f32<1>(v));
+    v = fmaxf(v, wave32_xor_f32_zero<16>(v));
+    v = fmaxf(v, wave32_xor_f32_zero<8>(v));
+    v = fmaxf(v, wave32_xor_f32_zero<4>(v));
+    v = fmaxf(v, wave32_xor_f32_zero<2>(v));
+    v = fmaxf(v, wave32_xor_f32_zero<1>(v));
     return v;
 }
 
 __device__ __forceinline__ float wave32_max_sub8(float v) {
-    v = fmaxf(v, wave32_xor_f32<4>(v));
-    v = fmaxf(v, wave32_xor_f32<2>(v));
-    v = fmaxf(v, wave32_xor_f32<1>(v));
+    v = fmaxf(v, wave32_xor_f32_zero<4>(v));
+    v = fmaxf(v, wave32_xor_f32_zero<2>(v));
+    v = fmaxf(v, wave32_xor_f32_zero<1>(v));
     return v;
 }
+
+__device__ __forceinline__ float wave32_max_sub4(float v) {
+    v = fmaxf(v, wave32_xor_f32_zero<2>(v));
+    v = fmaxf(v, wave32_xor_f32_zero<1>(v));
+    return v;
+}
+
+__device__ __forceinline__ float wave32_sum_sub8(float v) {
+    v += wave32_xor_f32_zero<4>(v);
+    v += wave32_xor_f32_zero<2>(v);
+    v += wave32_xor_f32_zero<1>(v);
+    return v;
+}
+
+struct alignas(4) QaBlockQ81 {
+    half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(QaBlockQ81) == 36, "QaBlockQ81 must match 36-byte block_q8_1 layout");
 
 // THE fp16 CONVERSION LIVES IN `strata/kernels/f16_bits.hpp`, and this file used to carry its own copy.
 //
@@ -453,7 +555,7 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) swilu_quantize_q8_0_kernel(const
     if (b >= n_blocks) return;
     const long long i0 = b * Q8_0_BLOCK;
     const float v = swilu_apply<KIND>(gate[i0 + lane], up[i0 + lane]);
-    gate_out[i0 + lane] = v;
+    if (gate_out != nullptr) gate_out[i0 + lane] = v;
     uint8_t* out = blocks + b * 34;
     const float amax = wave32_max(fmaxf(0.0f, fabsf(v)));
     if constexpr (SCALED) {
@@ -496,7 +598,7 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) swilu_quantize_q8_0_kernel(const
     if (b >= n_blocks) return;
     const long long i0 = b * Q8_0_BLOCK;
     const float v = swilu_apply<KIND>(gate[i0 + lane], up[i0 + lane]);
-    gate_out[i0 + lane] = v;
+    if (gate_out != nullptr) gate_out[i0 + lane] = v;
     p[warp][lane] = v;
     __syncwarp();
     if (lane == 0) {
@@ -504,6 +606,112 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) swilu_quantize_q8_0_kernel(const
         else quantize_q8_0_block(p[warp], blocks + b * 34);
     }
 #endif
+}
+
+// Wave 2 Lane 4: 1-read/1-write float4-vectorized silu(gate)*up -> block_q8_0 (8 lanes/block, 4 blocks/Wave32, zero LDS).
+template <int KIND, bool SCALED>
+__global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) swilu_quantize_q8_0_vec4_kernel(
+    const float* __restrict__ gate, const float* __restrict__ up,
+    float* __restrict__ gate_out, uint8_t* __restrict__ blocks,
+    float* __restrict__ scales, long long n_blocks) {
+    const long long tid = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (((tid & ~31LL) >> 3) >= n_blocks) return;  // warp-uniform exit for safe DPP/shuffle
+    const long long b = tid >> 3;
+    const int sub = (int) (tid & 7);
+    const bool active = b < n_blocks;
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (active) {
+        const float4 g = reinterpret_cast<const float4*>(gate + b * Q8_0_BLOCK)[sub];
+        const float4 u = reinterpret_cast<const float4*>(up + b * Q8_0_BLOCK)[sub];
+        v = make_float4(swilu_apply<KIND>(g.x, u.x), swilu_apply<KIND>(g.y, u.y),
+                        swilu_apply<KIND>(g.z, u.z), swilu_apply<KIND>(g.w, u.w));
+        if (gate_out != nullptr) {
+            reinterpret_cast<float4*>(gate_out + b * Q8_0_BLOCK)[sub] = v;
+        }
+    }
+    const float local_max = fmaxf(fmaxf(0.0f, fabsf(v.x)), fmaxf(fabsf(v.y), fmaxf(fabsf(v.z), fabsf(v.w))));
+    const float amax = wave32_max_sub8(local_max);
+    if (!active) return;
+    uint8_t* out = blocks + b * 34;
+    if constexpr (SCALED) {
+        const float s = amax > 0.f ? amax / 127.f : 0.f;
+        const float inv = s > 0.f ? 1.f / s : 0.f;
+        if (sub == 0) {
+            scales[b] = s;
+            const uint16_t d16bits = f16_from_f32(s);
+            out[0] = (uint8_t) (d16bits & 0xFF);
+            out[1] = (uint8_t) (d16bits >> 8);
+        }
+        auto qbyte = [inv](float xi) -> uint32_t {
+            const float t = xi * inv;
+            const float r = isfinite(t) ? (t + (t >= 0.f ? 0.5f : -0.5f)) : 0.f;
+            int q = (int) r;
+            q = q < -127 ? -127 : (q > 127 ? 127 : q);
+            return (uint32_t) (uint8_t) (int8_t) q;
+        };
+        const uint32_t packed = qbyte(v.x) | (qbyte(v.y) << 8) | (qbyte(v.z) << 16) | (qbyte(v.w) << 24);
+        __builtin_memcpy(out + 2 + sub * 4, &packed, 4);
+    } else {
+        if (amax == 0.0f) {
+            if (sub == 0) { out[0] = 0; out[1] = 0; }
+            const uint32_t zero4 = 0u;
+            __builtin_memcpy(out + 2 + sub * 4, &zero4, 4);
+            return;
+        }
+        const float d32 = amax / 127.0f;
+        if (sub == 0) {
+            const uint16_t d16bits = f16_from_f32(d32);
+            out[0] = (uint8_t) (d16bits & 0xFF);
+            out[1] = (uint8_t) (d16bits >> 8);
+        }
+        auto qbyte = [d32](float xi) -> uint32_t {
+            double q = rint((double) xi / (double) d32);
+            if (q > 127.0) q = 127.0;
+            if (q < -128.0) q = -128.0;
+            return (uint32_t) (uint8_t) (int8_t) (isfinite(q) ? q : 0.0);
+        };
+        const uint32_t packed = qbyte(v.x) | (qbyte(v.y) << 8) | (qbyte(v.z) << 16) | (qbyte(v.w) << 24);
+        __builtin_memcpy(out + 2 + sub * 4, &packed, 4);
+    }
+}
+
+// Wave 2 Lane 4: 1-read/1-write fused silu(gate) * up -> block_q8_1 (36-byte {half2 ds; int8_t qs[32]}).
+// When gate_out == nullptr, skips FP32 intermediate write entirely for true 1-read/1-write roofline fusion.
+template <int KIND>
+__global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) swilu_quantize_q8_1_vec4_kernel(
+    const float* __restrict__ gate, const float* __restrict__ up,
+    float* __restrict__ gate_out, uint8_t* __restrict__ q8_1_blocks, long long n_blocks) {
+    const long long tid = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (((tid & ~31LL) >> 3) >= n_blocks) return;  // warp-uniform exit for safe DPP/shuffle
+    const long long b = tid >> 3;
+    const int sub = (int) (tid & 7);
+    const bool active = b < n_blocks;
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (active) {
+        const float4 g = reinterpret_cast<const float4*>(gate + b * Q8_0_BLOCK)[sub];
+        const float4 u = reinterpret_cast<const float4*>(up + b * Q8_0_BLOCK)[sub];
+        v = make_float4(swilu_apply<KIND>(g.x, u.x), swilu_apply<KIND>(g.y, u.y),
+                        swilu_apply<KIND>(g.z, u.z), swilu_apply<KIND>(g.w, u.w));
+        if (gate_out != nullptr) {
+            reinterpret_cast<float4*>(gate_out + b * Q8_0_BLOCK)[sub] = v;
+        }
+    }
+    const float local_max = fmaxf(fmaxf(0.0f, fabsf(v.x)), fmaxf(fabsf(v.y), fmaxf(fabsf(v.z), fabsf(v.w))));
+    const float local_sum = (v.x + v.y) + (v.z + v.w);
+    const float amax = wave32_max_sub8(local_max);
+    const float sum = wave32_sum_sub8(local_sum);
+    if (!active) return;
+    QaBlockQ81* blk = reinterpret_cast<QaBlockQ81*>(q8_1_blocks) + b;
+    const float d = q8_1_finite(amax / 127.0f);
+    if (sub == 0) {
+        blk->ds = q8_1_ds(d, sum);
+    }
+    const uint32_t packed =
+        (uint32_t) (uint8_t) q8_1_quant(v.x, d, amax) |
+        ((uint32_t) (uint8_t) q8_1_quant(v.y, d, amax) << 8) |
+        ((uint32_t) (uint8_t) q8_1_quant(v.z, d, amax) << 16) |
+        ((uint32_t) (uint8_t) q8_1_quant(v.w, d, amax) << 24);
+    __builtin_memcpy(blk->qs + sub * 4, &packed, 4);
 }
 
 // The same for the Q8_K contract (the shared expert's down projection): one warp per 256-element block,
@@ -547,6 +755,84 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(64, 4) swilu_quantize_q8_K_kernel(const 
 #endif
 }
 
+// Wave 2 Lane 4: Zero-LDS Wave32-per-block float4 silu(gate)*up -> block_q8_K (bit-exact tie-preserving DPP).
+template <int KIND>
+__global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) swilu_quantize_q8_K_vec4_kernel(
+    const float* __restrict__ gate, const float* __restrict__ up,
+    float* __restrict__ gate_out, uint8_t* __restrict__ blocks, long long n_blocks) {
+    const long long b = ((long long) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = (int) (threadIdx.x & 31);
+    if (b >= n_blocks) return;
+    const float4* g4 = reinterpret_cast<const float4*>(gate + b * QK_K);
+    const float4* u4 = reinterpret_cast<const float4*>(up + b * QK_K);
+    const float4 gv0 = g4[lane * 2];
+    const float4 gv1 = g4[lane * 2 + 1];
+    const float4 uv0 = u4[lane * 2];
+    const float4 uv1 = u4[lane * 2 + 1];
+    const float4 v0 = make_float4(swilu_apply<KIND>(gv0.x, uv0.x), swilu_apply<KIND>(gv0.y, uv0.y),
+                                  swilu_apply<KIND>(gv0.z, uv0.z), swilu_apply<KIND>(gv0.w, uv0.w));
+    const float4 v1 = make_float4(swilu_apply<KIND>(gv1.x, uv1.x), swilu_apply<KIND>(gv1.y, uv1.y),
+                                  swilu_apply<KIND>(gv1.z, uv1.z), swilu_apply<KIND>(gv1.w, uv1.w));
+    if (gate_out != nullptr) {
+        float4* o4 = reinterpret_cast<float4*>(gate_out + b * QK_K);
+        o4[lane * 2] = v0;
+        o4[lane * 2 + 1] = v1;
+    }
+    const float vals[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+    float amax = 0.0f;
+    float maxv = 0.0f;
+    int best_idx = QK_K;
+    const int base = lane * 8;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float ax = fabsf(vals[i]);
+        if (ax > amax) {
+            amax = ax;
+            maxv = vals[i];
+            best_idx = base + i;
+        }
+    }
+    auto merge_dpp = [&](float o_amax, float o_maxv, int o_idx) {
+        if (o_amax > amax || (o_amax == amax && o_idx < best_idx)) {
+            amax = o_amax;
+            maxv = o_maxv;
+            best_idx = o_idx;
+        }
+    };
+    merge_dpp(wave32_xor_f32<16>(amax), wave32_xor_f32<16>(maxv), wave32_xor_i32<16>(best_idx));
+    merge_dpp(wave32_xor_f32<8>(amax), wave32_xor_f32<8>(maxv), wave32_xor_i32<8>(best_idx));
+    merge_dpp(wave32_xor_f32<4>(amax), wave32_xor_f32<4>(maxv), wave32_xor_i32<4>(best_idx));
+    merge_dpp(wave32_xor_f32<2>(amax), wave32_xor_f32<2>(maxv), wave32_xor_i32<2>(best_idx));
+    merge_dpp(wave32_xor_f32<1>(amax), wave32_xor_f32<1>(maxv), wave32_xor_i32<1>(best_idx));
+
+    uint8_t* out = blocks + b * Q8K_BYTES;
+    uint32_t* qs32 = reinterpret_cast<uint32_t*>(out + 4);
+    int16_t* bsums = reinterpret_cast<int16_t*>(out + 4 + QK_K);
+    if (amax == 0.0f) {
+        if (lane == 0) *reinterpret_cast<float*>(out) = 0.0f;
+        qs32[lane * 2] = 0u;
+        qs32[lane * 2 + 1] = 0u;
+        if ((lane & 1) == 0) bsums[lane >> 1] = 0;
+        return;
+    }
+    const float iscale = -127.0f / maxv;
+    int8_t q[8];
+    int sum8 = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int qi = nearest_int_dev(__fmul_rn(iscale, vals[i]));
+        q[i] = (int8_t) min(127, qi);
+        sum8 += (int) q[i];
+    }
+    qs32[lane * 2] = (uint32_t) (uint8_t) q[0] | ((uint32_t) (uint8_t) q[1] << 8) |
+                     ((uint32_t) (uint8_t) q[2] << 16) | ((uint32_t) (uint8_t) q[3] << 24);
+    qs32[lane * 2 + 1] = (uint32_t) (uint8_t) q[4] | ((uint32_t) (uint8_t) q[5] << 8) |
+                         ((uint32_t) (uint8_t) q[6] << 16) | ((uint32_t) (uint8_t) q[7] << 24);
+    const int sum16 = sum8 + wave32_xor_i32<1>(sum8);
+    if ((lane & 1) == 0) bsums[lane >> 1] = (int16_t) sum16;
+    if (lane == 0) *reinterpret_cast<float*>(out) = 1.0f / iscale;
+}
+
 void require_multiple(const char* what, int64_t n, int mult) {
     if (n % mult != 0) {
         std::fprintf(stderr, "%s: n %lld is not a multiple of %d\n", what, (long long) n, mult);
@@ -574,13 +860,24 @@ void swilu_quantize_q8_0_launch(const float* gate, const float* up, float* gate_
                                 float* scales, void* stream) {
     const long long nb = n / QK8_0;
     const int threads = 128;                                 // 4 warps = 4 blocks of 32 pairs
-    const unsigned grid = (unsigned) ((nb + 3) / 4);
-    if (scales != nullptr)
-        swilu_quantize_q8_0_kernel<KIND, true><<<grid, threads, 0, (cudaStream_t) stream>>>(
-            gate, up, gate_out, blocks, scales, nb);
-    else
-        swilu_quantize_q8_0_kernel<KIND, false><<<grid, threads, 0, (cudaStream_t) stream>>>(
-            gate, up, gate_out, blocks, nullptr, nb);
+    if (qa_act_superfuse_enabled() && qa_aligned16(gate) && qa_aligned16(up) &&
+        (gate_out == nullptr || qa_aligned16(gate_out))) {
+        const unsigned grid = (unsigned) ((nb * 8 + threads - 1) / threads);
+        if (scales != nullptr)
+            swilu_quantize_q8_0_vec4_kernel<KIND, true><<<grid, threads, 0, (cudaStream_t) stream>>>(
+                gate, up, gate_out, blocks, scales, nb);
+        else
+            swilu_quantize_q8_0_vec4_kernel<KIND, false><<<grid, threads, 0, (cudaStream_t) stream>>>(
+                gate, up, gate_out, blocks, nullptr, nb);
+    } else {
+        const unsigned grid = (unsigned) ((nb + 3) / 4);
+        if (scales != nullptr)
+            swilu_quantize_q8_0_kernel<KIND, true><<<grid, threads, 0, (cudaStream_t) stream>>>(
+                gate, up, gate_out, blocks, scales, nb);
+        else
+            swilu_quantize_q8_0_kernel<KIND, false><<<grid, threads, 0, (cudaStream_t) stream>>>(
+                gate, up, gate_out, blocks, nullptr, nb);
+    }
     check_launch("swilu_quantize_q8_0", stream);
 }
 
@@ -616,6 +913,118 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 2) quantize_images_kernel(const flo
     }
 }
 
+// Wave 2 Lane 4: 1-read Wave32-per-256-elem float4/uint4 vectorized multi-image quantizer (Q8_0 + Q8_K + BF16).
+__global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) quantize_images_vec4_kernel(
+    const float* __restrict__ x, uint8_t* __restrict__ b80,
+    uint8_t* __restrict__ bK, uint16_t* __restrict__ b16, long long n_kblocks) {
+    const long long k = ((long long) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = (int) (threadIdx.x & 31);
+    if (k >= n_kblocks) return;
+
+    const float4* x4 = reinterpret_cast<const float4*>(x + k * QK_K);
+    const float4 v0 = x4[lane * 2];
+    const float4 v1 = x4[lane * 2 + 1];
+    const float vals[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+
+    if (b16 != nullptr) {
+        uint4* b16_u4 = reinterpret_cast<uint4*>(b16 + k * QK_K);
+        const uint32_t w0 = (uint32_t) bf16_from_f32(v0.x) | ((uint32_t) bf16_from_f32(v0.y) << 16);
+        const uint32_t w1 = (uint32_t) bf16_from_f32(v0.z) | ((uint32_t) bf16_from_f32(v0.w) << 16);
+        const uint32_t w2 = (uint32_t) bf16_from_f32(v1.x) | ((uint32_t) bf16_from_f32(v1.y) << 16);
+        const uint32_t w3 = (uint32_t) bf16_from_f32(v1.z) | ((uint32_t) bf16_from_f32(v1.w) << 16);
+        b16_u4[lane] = make_uint4(w0, w1, w2, w3);
+    }
+
+    if (b80 != nullptr) {
+        // 4 consecutive lanes x 8 elems = 32-element block_q8_0 (8 blocks per Wave32).
+        const long long b = k * 8 + (lane >> 2);
+        const int sub4 = lane & 3;
+        float lmax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) lmax = fmaxf(lmax, fabsf(vals[i]));
+        const float amax80 = wave32_max_sub4(lmax);
+        uint8_t* out80 = b80 + b * Q8_0_BLOCK_BYTES;
+        if (amax80 == 0.0f) {
+            if (sub4 == 0) { out80[0] = 0; out80[1] = 0; }
+            const uint32_t z = 0u;
+            __builtin_memcpy(out80 + 2 + sub4 * 8, &z, 4);
+            __builtin_memcpy(out80 + 2 + sub4 * 8 + 4, &z, 4);
+        } else {
+            const float d32 = amax80 / 127.0f;
+            if (sub4 == 0) {
+                const uint16_t d16bits = f16_from_f32(d32);
+                out80[0] = (uint8_t) (d16bits & 0xFF);
+                out80[1] = (uint8_t) (d16bits >> 8);
+            }
+            auto qbyte = [d32](float xi) -> uint32_t {
+                double q = rint((double) xi / (double) d32);
+                if (q > 127.0) q = 127.0;
+                if (q < -128.0) q = -128.0;
+                return (uint32_t) (uint8_t) (int8_t) (isfinite(q) ? q : 0.0);
+            };
+            const uint32_t p0 = qbyte(v0.x) | (qbyte(v0.y) << 8) | (qbyte(v0.z) << 16) | (qbyte(v0.w) << 24);
+            const uint32_t p1 = qbyte(v1.x) | (qbyte(v1.y) << 8) | (qbyte(v1.z) << 16) | (qbyte(v1.w) << 24);
+            __builtin_memcpy(out80 + 2 + sub4 * 8, &p0, 4);
+            __builtin_memcpy(out80 + 2 + sub4 * 8 + 4, &p1, 4);
+        }
+    }
+
+    if (bK != nullptr) {
+        float amax = 0.0f;
+        float maxv = 0.0f;
+        int best_idx = QK_K;
+        const int base = lane * 8;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float ax = fabsf(vals[i]);
+            if (ax > amax) {
+                amax = ax;
+                maxv = vals[i];
+                best_idx = base + i;
+            }
+        }
+        auto merge_dpp = [&](float o_amax, float o_maxv, int o_idx) {
+            if (o_amax > amax || (o_amax == amax && o_idx < best_idx)) {
+                amax = o_amax;
+                maxv = o_maxv;
+                best_idx = o_idx;
+            }
+        };
+        merge_dpp(wave32_xor_f32<16>(amax), wave32_xor_f32<16>(maxv), wave32_xor_i32<16>(best_idx));
+        merge_dpp(wave32_xor_f32<8>(amax), wave32_xor_f32<8>(maxv), wave32_xor_i32<8>(best_idx));
+        merge_dpp(wave32_xor_f32<4>(amax), wave32_xor_f32<4>(maxv), wave32_xor_i32<4>(best_idx));
+        merge_dpp(wave32_xor_f32<2>(amax), wave32_xor_f32<2>(maxv), wave32_xor_i32<2>(best_idx));
+        merge_dpp(wave32_xor_f32<1>(amax), wave32_xor_f32<1>(maxv), wave32_xor_i32<1>(best_idx));
+
+        uint8_t* outK = bK + k * Q8K_BYTES;
+        uint32_t* qs32 = reinterpret_cast<uint32_t*>(outK + 4);
+        int16_t* bsums = reinterpret_cast<int16_t*>(outK + 4 + QK_K);
+        if (amax == 0.0f) {
+            if (lane == 0) *reinterpret_cast<float*>(outK) = 0.0f;
+            qs32[lane * 2] = 0u;
+            qs32[lane * 2 + 1] = 0u;
+            if ((lane & 1) == 0) bsums[lane >> 1] = 0;
+        } else {
+            const float iscale = -127.0f / maxv;
+            int8_t q[8];
+            int sum8 = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int qi = nearest_int_dev(__fmul_rn(iscale, vals[i]));
+                q[i] = (int8_t) min(127, qi);
+                sum8 += (int) q[i];
+            }
+            qs32[lane * 2] = (uint32_t) (uint8_t) q[0] | ((uint32_t) (uint8_t) q[1] << 8) |
+                             ((uint32_t) (uint8_t) q[2] << 16) | ((uint32_t) (uint8_t) q[3] << 24);
+            qs32[lane * 2 + 1] = (uint32_t) (uint8_t) q[4] | ((uint32_t) (uint8_t) q[5] << 8) |
+                                 ((uint32_t) (uint8_t) q[6] << 16) | ((uint32_t) (uint8_t) q[7] << 24);
+            const int sum16 = sum8 + wave32_xor_i32<1>(sum8);
+            if ((lane & 1) == 0) bsums[lane >> 1] = (int16_t) sum16;
+            if (lane == 0) *reinterpret_cast<float*>(outK) = 1.0f / iscale;
+        }
+    }
+}
+
 }  // namespace
 
 void swilu_quantize_q8_0(const float* gate, const float* up, float* gate_out, int64_t n, int swilu_kind,
@@ -636,17 +1045,48 @@ void swilu_quantize_q8_0_scaled(const float* gate, const float* up, float* gate_
     swilu_quantize_q8_0_dispatch(gate, up, gate_out, n, swilu_kind, blocks, scales, stream);
 }
 
+void swilu_quantize_q8_1_superfuse(const float* gate, const float* up, float* gate_out, int64_t n, int swilu_kind,
+                                   uint8_t* q8_1_blocks, void* stream) {
+    if (n <= 0 || q8_1_blocks == nullptr) return;
+    require_multiple("swilu_quantize_q8_1_superfuse", n, QK8_0);
+    if (!qa_act_superfuse_enabled() || !qa_aligned16(gate) || !qa_aligned16(up) ||
+        (gate_out != nullptr && !qa_aligned16(gate_out)) || !qa_aligned4(q8_1_blocks)) {
+        std::fprintf(stderr, "swilu_quantize_q8_1_superfuse: requires 16B-aligned gate/up and 4B-aligned q8_1_blocks\n");
+        std::exit(1);
+    }
+    const long long nb = n / QK8_0;
+    const int threads = 128;
+    const unsigned grid = (unsigned) ((nb * 8 + threads - 1) / threads);
+    switch (swilu_kind) {
+        case 0: swilu_quantize_q8_1_vec4_kernel<0><<<grid, threads, 0, (cudaStream_t) stream>>>(gate, up, gate_out, q8_1_blocks, nb); break;
+        case 1: swilu_quantize_q8_1_vec4_kernel<1><<<grid, threads, 0, (cudaStream_t) stream>>>(gate, up, gate_out, q8_1_blocks, nb); break;
+        default: swilu_quantize_q8_1_vec4_kernel<2><<<grid, threads, 0, (cudaStream_t) stream>>>(gate, up, gate_out, q8_1_blocks, nb); break;
+    }
+    check_launch("swilu_quantize_q8_1_superfuse", stream);
+}
+
 void swilu_quantize_q8_K(const float* gate, const float* up, float* gate_out, int64_t n, int swilu_kind,
                          uint8_t* blocks, void* stream) {
     if (n <= 0) return;
     require_multiple("swilu_quantize_q8_K", n, QK_K);
     const long long nb = n / QK_K;
-    const int threads = 64;                                  // 2 warps = 2 blocks of 256 pairs
-    const unsigned grid = (unsigned) ((nb + 1) / 2);
-    switch (swilu_kind) {
-        case 0: swilu_quantize_q8_K_kernel<0><<<grid, threads, 0, (cudaStream_t) stream>>>(gate, up, gate_out, blocks, nb); break;
-        case 1: swilu_quantize_q8_K_kernel<1><<<grid, threads, 0, (cudaStream_t) stream>>>(gate, up, gate_out, blocks, nb); break;
-        default: swilu_quantize_q8_K_kernel<2><<<grid, threads, 0, (cudaStream_t) stream>>>(gate, up, gate_out, blocks, nb); break;
+    if (qa_act_superfuse_enabled() && qa_aligned16(gate) && qa_aligned16(up) &&
+        (gate_out == nullptr || qa_aligned16(gate_out)) && qa_aligned4(blocks)) {
+        const int threads = 128;                                 // 4 Wave32s = 4 Q8_K blocks per CTA
+        const unsigned grid = (unsigned) ((nb + 3) / 4);
+        switch (swilu_kind) {
+            case 0: swilu_quantize_q8_K_vec4_kernel<0><<<grid, threads, 0, (cudaStream_t) stream>>>(gate, up, gate_out, blocks, nb); break;
+            case 1: swilu_quantize_q8_K_vec4_kernel<1><<<grid, threads, 0, (cudaStream_t) stream>>>(gate, up, gate_out, blocks, nb); break;
+            default: swilu_quantize_q8_K_vec4_kernel<2><<<grid, threads, 0, (cudaStream_t) stream>>>(gate, up, gate_out, blocks, nb); break;
+        }
+    } else {
+        const int threads = 64;                                  // 2 warps = 2 blocks of 256 pairs
+        const unsigned grid = (unsigned) ((nb + 1) / 2);
+        switch (swilu_kind) {
+            case 0: swilu_quantize_q8_K_kernel<0><<<grid, threads, 0, (cudaStream_t) stream>>>(gate, up, gate_out, blocks, nb); break;
+            case 1: swilu_quantize_q8_K_kernel<1><<<grid, threads, 0, (cudaStream_t) stream>>>(gate, up, gate_out, blocks, nb); break;
+            default: swilu_quantize_q8_K_kernel<2><<<grid, threads, 0, (cudaStream_t) stream>>>(gate, up, gate_out, blocks, nb); break;
+        }
     }
     check_launch("swilu_quantize_q8_K", stream);
 }
@@ -657,7 +1097,7 @@ void quantize_q8_0(const float* x, uint8_t* blocks, int64_t n, void* stream) {
     const long long nb = n / QK8_0;
     const int threads = 128;
 #if STRATA_QA_WARP_Q8_0
-    if ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u && qa_env_flag("STRATA_QA_VEC4", true)) {
+    if (qa_aligned16(x) && (qa_act_superfuse_enabled() || qa_env_flag("STRATA_QA_VEC4", true))) {
         const unsigned grid = (unsigned) ((nb * 8 + threads - 1) / threads);
         quantize_q8_0_vec4_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, nb);
     } else {
@@ -687,8 +1127,8 @@ void quantize_q8_0_scaled(const float* x, uint8_t* blocks, float* scales, int64_
     if (old_q80) {
         const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
         quantize_q8_0_scaled_thread_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, scales, nb);
-    } else if (STRATA_QA_WARP_Q8_0 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u &&
-               qa_env_flag("STRATA_QA_VEC4", true)) {
+    } else if (STRATA_QA_WARP_Q8_0 && qa_aligned16(x) &&
+               (qa_act_superfuse_enabled() || qa_env_flag("STRATA_QA_VEC4", true))) {
         const unsigned grid = (unsigned) ((nb * 8 + threads - 1) / threads);
         quantize_q8_0_scaled_vec4_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, scales, nb);
     } else {
@@ -722,8 +1162,8 @@ void quantize_q8_K(const float* x, uint8_t* blocks, int64_t n, void* stream) {
     if (n <= 0) return;
     require_multiple("quantize_q8_K", n, QK_K);
     const long long nb = n / QK_K;
-    if (STRATA_QA_WARP_Q8_0 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u &&
-        (reinterpret_cast<uintptr_t>(blocks) & 3u) == 0u && qa_env_flag("STRATA_Q8K_WAVE32", true)) {
+    if (STRATA_QA_WARP_Q8_0 && qa_aligned16(x) && qa_aligned4(blocks) &&
+        (qa_act_superfuse_enabled() || qa_env_flag("STRATA_Q8K_WAVE32", true))) {
         const int threads = 128;                  // 4 Wave32s = 4 Q8_K blocks per CTA
         const unsigned grid = (unsigned) ((nb + 3) / 4);
         quantize_q8_K_w32_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, nb);
@@ -754,10 +1194,18 @@ void quantize_act_images(const float* x, int64_t n, uint8_t* q8_0_blocks, uint8_
                      (long long) n, Q8_0_BLOCK, QK_K);
         std::exit(1);
     }
-    const long long nb = n / Q8_0_BLOCK;
-    const int threads = 128;
-    const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
-    quantize_images_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, q8_0_blocks, q8_K_blocks, bf16, n);
+    if (qa_act_superfuse_enabled() && (n % QK_K == 0) && qa_aligned16(x) &&
+        (bf16 == nullptr || qa_aligned16(bf16)) && (q8_K_blocks == nullptr || qa_aligned4(q8_K_blocks))) {
+        const long long nbK = n / QK_K;
+        const int threads = 128;                                 // 4 Wave32s = 4 superblocks per CTA
+        const unsigned grid = (unsigned) ((nbK + 3) / 4);
+        quantize_images_vec4_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, q8_0_blocks, q8_K_blocks, bf16, nbK);
+    } else {
+        const long long nb = n / Q8_0_BLOCK;
+        const int threads = 128;
+        const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
+        quantize_images_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, q8_0_blocks, q8_K_blocks, bf16, n);
+    }
     check_launch("quantize_act_images", stream);
 }
 

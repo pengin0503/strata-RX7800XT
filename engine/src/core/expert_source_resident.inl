@@ -1,3 +1,50 @@
+namespace {
+
+// Wave 2 Lane 7: lock-free ExpertMissExposureTracker wired into FileExpertSource resident/miss paths.
+inline ExpertMissExposureTracker& resident_miss_exposure_tracker() noexcept {
+    static ExpertMissExposureTracker tracker;
+    return tracker;
+}
+
+inline ExpertMissExposureStats resident_miss_exposure_stats() noexcept {
+    return resident_miss_exposure_tracker().snapshot();
+}
+
+inline void reset_resident_miss_exposure_stats() noexcept {
+    resident_miss_exposure_tracker().reset();
+}
+
+// Lock-free std::atomic + std::strtol parser (never static const std::getenv, never atoi).
+inline long resident_parse_env_long(const char* name, long default_val, long min_val, long max_val) noexcept {
+    static std::atomic<long> s_last_parsed{0L};
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0' || v[0] == ' ' || v[0] == '\t') return default_val;
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (errno != 0 || end == v || *end != '\0') return default_val;
+    const long clamped = std::clamp(parsed, min_val, max_val);
+    s_last_parsed.store(clamped, std::memory_order_relaxed);
+    return clamped;
+}
+
+// Enforce 0-SSD unintended spill under the 32 GiB DDR5 RAM envelope via Wave 1's compute_unified_rx7800xt_budget.
+inline bool resident_zero_spill_budget_ok(uint64_t requested_ram_bytes, uint64_t host_ram_avail_bytes = 0ull) noexcept {
+    UnifiedMemoryRequest req{};
+    req.vram_total_bytes = kRx7800XtHeadlessVramCapBytes;
+    req.vram_headroom_bytes = kRx7800XtDefaultVramHeadroomBytes;
+    // Host-RAM complement is already the non-VRAM tier; account VRAM as occupied so DDR5 envelope is checked directly.
+    req.vram_fixed_weights_bytes = kRx7800XtHeadlessVramCapBytes - kRx7800XtDefaultVramHeadroomBytes;
+    req.host_ram_total_bytes = std::max(kRx7800XtDefaultHostRamBytes, host_ram_avail_bytes);
+    req.host_ram_available_bytes = host_ram_avail_bytes;
+    req.total_experts_bytes = requested_ram_bytes;
+    req.ram_os_headroom_bytes = kRx7800XtDefaultOsRamHeadroomBytes;
+    const UnifiedMemoryBudget plan = compute_unified_rx7800xt_budget(req);
+    return plan.zero_ssd_spill_ok && plan.unintended_ssd_spill_bytes == 0ull;
+}
+
+}  // namespace
+
 const uint8_t* FileExpertSource::resident_blob(size_t index) const {
     if (exchange_storage_.active()) return exchange_storage_.resident(index).host;
     if (complement_host_ == nullptr || index >= complement_offsets_.size()) return nullptr;
@@ -58,15 +105,21 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
     if ((uint64_t)n > std::numeric_limits<size_t>::max() / blob) {
         err = "FileExpertSource: exchange allocation size overflow"; return false;
     }
-    const char* rotate_env = std::getenv("STRATA_EXCHANGE_ROTATE");
-    const bool requested = rotate_env && std::strcmp(rotate_env, "1") == 0;
+    const bool requested = resident_parse_env_long("STRATA_EXCHANGE_ROTATE", 0L, 0L, 1L) != 0L;
     // layers of several block sizes (a GGUF's mixed i-quants): spares of every size, see ExchangeStorage
     bounce = std::max<int64_t>(0, std::min(bounce, n));
     const uint64_t rotate_total = detail::ExchangeStorage::exchange_bytes_needed(layer_blob_bytes_, (size_t) n, (size_t) bounce);
     const bool eligible = requested && rotate_total != 0 && rotate_total <= std::numeric_limits<size_t>::max() &&
                           complement_pinned_ && !complement_partial_ &&
                           complement_host_ && complement_device_ && complement_bytes_ > 0;
-    const size_t total = eligible ? (size_t) rotate_total : (size_t) n * (size_t) blob;
+    const size_t raw_total = eligible ? (size_t) rotate_total : (size_t) n * (size_t) blob;
+    const size_t total = (raw_total + 63u) & ~size_t(63u);   // 64-byte cache-line aligned exchange staging
+    detail::HostMemory hm{};
+    const uint64_t host_avail = detail::host_available_memory(hm) ? hm.available : 0ull;
+    if (complement_bytes_ > 0 && !resident_zero_spill_budget_ok(complement_bytes_ + (uint64_t) total, host_avail)) {
+        err = "FileExpertSource: exchange buffer allocation would violate 0-SSD unintended spill under 32 GiB DDR5 RAM envelope";
+        return false;
+    }
     void* p = nullptr;
     // Always map pinned exchange buffers when the complement is pinned so soft_commit_exchanges() gets a device pointer on ROCm HIP.
     if (cudaHostAlloc(&p, total, (eligible || complement_pinned_) ? cudaHostAllocMapped : cudaHostAllocDefault) == cudaSuccess && p != nullptr) {
@@ -274,8 +327,7 @@ bool FileExpertSource::ram_stage(int64_t layer, int64_t in, int64_t out) {
         return false;
     {
         std::lock_guard<std::mutex> lk(ram_mu_);
-        const char* cap_env = std::getenv("STRATA_RAM_ADAPT_QUEUE");
-        const size_t cap = cap_env != nullptr ? (size_t) std::max(1, std::atoi(cap_env)) : (size_t) 64;
+        const size_t cap = static_cast<size_t>(resident_parse_env_long("STRATA_RAM_ADAPT_QUEUE", 64L, 1L, 1024L));
         if (ram_jobs_.size() >= cap) return false;
         for (const auto& j : ram_jobs_)
             if (j->layer == layer && (j->in == in || j->out == out || j->in == out || j->out == in)) return false;
@@ -515,7 +567,16 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
         }
         if (complement_ready_ && result != nullptr) file_reads_.fetch_add(1, std::memory_order_relaxed);
     }
-    if (result != nullptr) reads_.fetch_add(1, std::memory_order_relaxed);
+    if (result != nullptr) {
+        reads_.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t lbytes = (size_t) layer < layer_blob_bytes_.size() ? layer_blob_bytes_[(size_t) layer] : 0ull;
+        if (!from_files) {
+            resident_miss_exposure_tracker().record_hit(lbytes);
+        } else {
+            const bool overlapped = (io_pf_ && role_ptr_.empty() && direct_.empty()) || staged() || gfx11_async_dma_overlap_enabled();
+            resident_miss_exposure_tracker().record_miss(lbytes, overlapped);
+        }
+    }
     return result;
 }
 

@@ -34,6 +34,7 @@
 
 namespace strata::kernels {
 bool rdna_gr_enabled();
+bool rdna_gr_superfuse_active();
 void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,
                         unsigned long long* sb = nullptr, int si = 0);
 void rdna_gr_init();
@@ -239,12 +240,22 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
             std::exit(1);
         }
     }
-    // S26 STRATA_QFUSE: every token needs its q8_1 destination; gr_up_q32_kernel / gr_up_q8_q32_kernel own whole 32-col
-    // groups and need no atomic counter buffer (q8_cnt is only used when STRATA_QFUSE_HC_LOCAL=0 or STRATA_HC_REQ8)
+    // Optional parity-gated selective Q8_0 binding via HcWave32LayoutDesc.
+    if (m.a[0].q8_down == nullptr && m.a[0].q8_up == nullptr && m.a[0].wave32_layout != nullptr &&
+        m.a[0].wave32_layout->is_selective_q8_ready()) {
+        for (int t = 0; t < n_tok; ++t) {
+            m.a[t].q8_down = m.a[0].wave32_layout->selective_q8_down;
+            m.a[t].q8_up = m.a[0].wave32_layout->selective_q8_up;
+        }
+    }
+    // S26 STRATA_QFUSE + gfx1101 Wave32 HC superfuse: every token needs its q8_1 destination;
+    // rdna_gr_up_superfuse_q81 / gr_up_gfx11_wave32_q81_kernel / gr_up_q32_kernel / gr_up_q8_q32_kernel own whole
+    // 32-col groups and emit block_q8_1 directly from LDS/registers without q8_cnt atomics.
 #if !STRATA_GR_FAST_BUILD
-    const bool q32_no_cnt = qfuse_hc_local() && a[0].s_down == nullptr;
+    const bool q32_no_cnt = (qfuse_hc_local() || hc_gfx11_superfuse_env_enabled() || rdna_gr_superfuse_active()) &&
+                            a[0].s_down == nullptr;
 #else
-    const bool q32_no_cnt = false;
+    const bool q32_no_cnt = rdna_gr_superfuse_active() && a[0].s_down == nullptr;
 #endif
     bool q8 = a[0].q8_cnt != nullptr || q32_no_cnt;
     for (int t = 0; t < n_tok; ++t) q8 = q8 && a[t].q8_mixed != nullptr;
@@ -253,7 +264,7 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     m.xn = xn_scratch;
     m.T = n_tok;
     cudaStream_t st = (cudaStream_t) stream;
-    if (a[0].q8_down != nullptr && a[0].q8_up != nullptr) {   // inject: Q8_0 copy, or the BF16 rows
+    if (m.a[0].q8_down != nullptr && m.a[0].q8_up != nullptr) {   // inject: Q8_0 copy, or the BF16 rows
         launch_q8(m, xn_scratch, st, stamp_buf, stamp_i0);   // S23 experiment: STRATA_HC_Q8=1
         check_fgr_launch("fused_gr_read_multi q8");
         return q8;
@@ -782,6 +793,62 @@ __global__ void __launch_bounds__(256, 4) hc_q8_bf16_kernel(const int8_t* __rest
 void hc_q8_to_bf16(const void* codes, const float* scales, uint16_t* out, long long n, void* stream) {
     if (n <= 0 || !codes || !scales || !out) return;
     hc_q8_bf16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>((const int8_t*) codes, scales, out, n);
+}
+
+namespace {
+// Pack row-major BF16 [rows, cols] into Wave32-coalesced 128-bit lane tiles (32 lanes x 8 BF16 = 256 cols/tile).
+__global__ void __launch_bounds__(256, 4) hc_wave32_pack_bf16_kernel(
+    const uint16_t* __restrict__ src, uint16_t* __restrict__ dst, int64_t rows, int64_t cols) {
+    const int64_t total_u4 = (rows * cols) / 8;
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_u4) return;
+    const int64_t u4_per_row = cols / 8;
+    const int64_t row = idx / u4_per_row;
+    const int64_t col_u4 = idx - row * u4_per_row;
+    const uint4 v = reinterpret_cast<const uint4*>(src + row * cols)[col_u4];
+    reinterpret_cast<uint4*>(dst + row * cols)[col_u4] = v;
+}
+}  // namespace
+
+bool hc_gfx11_superfuse_enabled() {
+    return rdna_gr_superfuse_active() || hc_gfx11_superfuse_env_enabled();
+}
+
+void hc_wave32_pack_bf16(const uint16_t* src_row_major, uint16_t* dst_wave32, int64_t rows, int64_t cols, void* stream) {
+    if (!src_row_major || !dst_wave32 || rows <= 0 || cols <= 0 || (cols % 8) != 0) return;
+    const int64_t total_u4 = (rows * cols) / 8;
+    const unsigned blocks = (unsigned) ((total_u4 + 255) / 256);
+    hc_wave32_pack_bf16_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(src_row_major, dst_wave32, rows, cols);
+    check_fgr_launch("hc_wave32_pack_bf16");
+}
+
+HcWave32LayoutDesc hc_make_wave32_layout_desc(int32_t n_embd, int32_t hc, int32_t hc_lr,
+                                              const uint16_t* packed_down, const uint16_t* packed_up,
+                                              HcMallResidencyHint mall_hint,
+                                              bool selective_q8_parity_gated,
+                                              const uint8_t* selective_q8_down,
+                                              const uint8_t* selective_q8_up) {
+    HcWave32LayoutDesc d{};
+    d.n_embd = n_embd;
+    d.hc = hc;
+    d.hc_lr = hc_lr;
+    d.wave_size = 32;
+    d.k_tile = 256;
+    d.mall_hint = mall_hint;
+    d.selective_q8_parity_gated = selective_q8_parity_gated;
+    d.max_parity_kld = 0.006f;
+    d.packed_down = packed_down;
+    d.packed_up = packed_up;
+    d.selective_q8_down = selective_q8_down;
+    d.selective_q8_up = selective_q8_up;
+    if (selective_q8_parity_gated && selective_q8_down != nullptr && selective_q8_up != nullptr) {
+        d.kind = HcWeightLayoutKind::SelectiveQ8_0;
+    } else if (packed_down != nullptr && packed_up != nullptr) {
+        d.kind = HcWeightLayoutKind::Wave32CoalescedBf16;
+    } else {
+        d.kind = HcWeightLayoutKind::RowMajorBf16;
+    }
+    return d;
 }
 
 #include "fused_gr_persist.cuh"

@@ -3,7 +3,52 @@
 // Included by qsa_select.cu inside namespace strata::kernels.
 #pragma once
 
+namespace gfx11_qsa_pipe {
+
+inline constexpr int32_t kQsaHandoffFlagValid = 1 << 0;
+inline constexpr int32_t kQsaHandoffFlagIdentity = 1 << 1;
+inline constexpr int32_t kQsaHandoffFlagWave32Gfx11 = 1 << 2;
+
+// 32-byte, 16-byte-aligned device metadata written directly by Wave32 QSA selection
+// and consumed directly by qsa_decode_attn with zero host roundtrips (Delta-KLD = 0.0).
+struct alignas(16) QsaWave32HandoffMeta {
+    int32_t selected_count;   // exact selected cell count: min(n_kv, width)
+    int32_t active_blocks;    // active selected block count: ceil(selected_count / R)
+    int32_t total_blocks;     // total candidate blocks scanned: n_bid + 1
+    int32_t n_kv;             // live KV cells for this query
+    int32_t width;            // target selection width from step[kStepWidth]
+    uint32_t thr_key;         // exact radix threshold key (order_key; NaN -> 0u)
+    int32_t eq_budget;        // exact tie-break budget at threshold (lowest ID first)
+    int32_t flags;            // kQsaHandoffFlag* bitmask
+};
+static_assert(sizeof(QsaWave32HandoffMeta) == 32 && alignof(QsaWave32HandoffMeta) == 16,
+              "QsaWave32HandoffMeta must be 32B / 16B-aligned for coalesced Wave32 handoff");
+
+}  // namespace gfx11_qsa_pipe
+
 namespace {
+
+__device__ __forceinline__ void qsa_store_handoff_meta(
+    gfx11_qsa_pipe::QsaWave32HandoffMeta* __restrict__ handoff_meta,
+    int64_t qi, int32_t selected_count, int32_t total_blocks, int32_t n_kv,
+    int32_t width, uint32_t thr_key, int32_t eq_budget, bool identity) {
+    if (handoff_meta == nullptr || threadIdx.x != 0) return;
+    gfx11_qsa_pipe::QsaWave32HandoffMeta m{};
+    m.selected_count = selected_count > 0 ? selected_count : 0;
+    m.active_blocks = (m.selected_count > 0) ? ((m.selected_count + R - 1) / R) : 0;
+    m.total_blocks = total_blocks > 0 ? total_blocks : 0;
+    m.n_kv = n_kv;
+    m.width = width;
+    m.thr_key = thr_key;
+    m.eq_budget = eq_budget;
+    int32_t flags = gfx11_qsa_pipe::kQsaHandoffFlagValid;
+    if (identity) flags |= gfx11_qsa_pipe::kQsaHandoffFlagIdentity;
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)
+    flags |= gfx11_qsa_pipe::kQsaHandoffFlagWave32Gfx11;
+#endif
+    m.flags = flags;
+    handoff_meta[qi] = m;
+}
 
 // ---- top-k with each query's keys read once: 1,024 threads hold up to TK_PER / TK_PER_MAX consecutive blocks' keys in
 // registers (contexts up to 4 * 1024 * 66 = 270,336 cells on gfx1101 Wave32), per-warp histograms, block-wide scans.
@@ -93,9 +138,11 @@ __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
 }
 
 template <int PER, bool Early, bool Wave>
-__device__ __forceinline__ void block_topk_reg_body(const float* __restrict__ scores,
-                                                    const int32_t* __restrict__ steps, int64_t max_blocks,
-                                                    int64_t cap, int32_t* __restrict__ ids) {
+__device__ __forceinline__ void block_topk_reg_body(
+    const float* __restrict__ scores,
+    const int32_t* __restrict__ steps, int64_t max_blocks,
+    int64_t cap, int32_t* __restrict__ ids,
+    gfx11_qsa_pipe::QsaWave32HandoffMeta* __restrict__ handoff_meta = nullptr) {
     __shared__ __align__(16) int hist[TK_T / 32][256];
     __shared__ __align__(16) int s_warp[33];
     __shared__ int s_digit, s_above;
@@ -107,9 +154,13 @@ __device__ __forceinline__ void block_topk_reg_body(const float* __restrict__ sc
     const Local n_kv = __ldg(st + kStepNKv), n_bid = __ldg(st + kStepNBid), width = __ldg(st + kStepWidth);
     int32_t* out = ids + qi * cap;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    if (width <= 0) return;
+    if (width <= 0) {
+        qsa_store_handoff_meta(handoff_meta, qi, 0, (int32_t) (n_bid + 1), (int32_t) n_kv, (int32_t) width, 0u, 0, true);
+        return;
+    }
     if (n_kv <= width) {
         for (Local j = t; j < n_kv; j += TK_T) out[j] = (int32_t) j;
+        qsa_store_handoff_meta(handoff_meta, qi, (int32_t) n_kv, (int32_t) (n_bid + 1), (int32_t) n_kv, (int32_t) width, 0u, 0, true);
         return;
     }
     const float* sc = scores + qi * max_blocks;
@@ -246,20 +297,26 @@ __device__ __forceinline__ void block_topk_reg_body(const float* __restrict__ sc
             for (int c = 0; c < w && eq_left > 0; ++c, --eq_left) out[wpos++] = (int32_t) (b * R + c);
         }
     }
+    qsa_store_handoff_meta(handoff_meta, qi, (int32_t) width, (int32_t) nb, (int32_t) n_kv, (int32_t) width,
+                           thr, (int32_t) eq_budget, false);
 }
 
 template <int PER, bool Early = false>
-__global__ void __launch_bounds__(TK_T, 1) block_topk_reg_kernel(const float* __restrict__ scores,
-                                                                 const int32_t* __restrict__ steps, int64_t max_blocks,
-                                                                 int64_t cap, int32_t* __restrict__ ids) {
-    block_topk_reg_body<PER, Early, false>(scores, steps, max_blocks, cap, ids);
+__global__ void __launch_bounds__(TK_T, 1) block_topk_reg_kernel(
+    const float* __restrict__ scores,
+    const int32_t* __restrict__ steps, int64_t max_blocks,
+    int64_t cap, int32_t* __restrict__ ids,
+    gfx11_qsa_pipe::QsaWave32HandoffMeta* __restrict__ handoff_meta = nullptr) {
+    block_topk_reg_body<PER, Early, false>(scores, steps, max_blocks, cap, ids, handoff_meta);
 }
 
 #if defined(__HIPCC__) && defined(STRATA_USE_HIP)
-__global__ void __launch_bounds__(TK_T, 1) block_topk_shelf_wave_kernel(const float* __restrict__ scores,
-                                                                       const int32_t* __restrict__ steps, int64_t max_blocks,
-                                                                       int64_t cap, int32_t* __restrict__ ids) {
-    block_topk_reg_body<11, true, true>(scores, steps, max_blocks, cap, ids);
+__global__ void __launch_bounds__(TK_T, 1) block_topk_shelf_wave_kernel(
+    const float* __restrict__ scores,
+    const int32_t* __restrict__ steps, int64_t max_blocks,
+    int64_t cap, int32_t* __restrict__ ids,
+    gfx11_qsa_pipe::QsaWave32HandoffMeta* __restrict__ handoff_meta = nullptr) {
+    block_topk_reg_body<11, true, true>(scores, steps, max_blocks, cap, ids, handoff_meta);
 }
 #endif
 
@@ -269,21 +326,29 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_shelf_wave_kernel(const fl
 constexpr int TS_MAXQ = 4096;
 __device__ int g_tk_fail[TS_MAXQ];   // block_topk_sample_kernel: 1 = the query is block_topk_wide_kernel<true>'s
 template <bool ONLY_FAILED = false>
-__global__ void __launch_bounds__(TK_T, 1) block_topk_wide_kernel(const float* __restrict__ scores,
-                                                                  const int32_t* __restrict__ steps, int64_t max_blocks,
-                                                                  int64_t cap, int32_t* __restrict__ ids) {
+__global__ void __launch_bounds__(TK_T, 1) block_topk_wide_kernel(
+    const float* __restrict__ scores,
+    const int32_t* __restrict__ steps, int64_t max_blocks,
+    int64_t cap, int32_t* __restrict__ ids,
+    gfx11_qsa_pipe::QsaWave32HandoffMeta* __restrict__ handoff_meta = nullptr) {
     if (ONLY_FAILED && !g_tk_fail[blockIdx.x]) return;
     __shared__ __align__(16) int hist[TK_T / 32][256];
-    __shared__ int s_gt[TK_T / 32], s_eq[TK_T / 32], s_warp[8];
+    __shared__ __align__(16) int s_gt[TK_T / 32];
+    __shared__ __align__(16) int s_eq[TK_T / 32];
+    __shared__ __align__(16) int s_warp[8];
     __shared__ int s_digit, s_above;
     const int64_t qi = blockIdx.x;
     const int32_t* st = steps + qi * kStepCount;
     const int64_t n_kv = __ldg(st + kStepNKv), n_bid = __ldg(st + kStepNBid), width = __ldg(st + kStepWidth);
     int32_t* out = ids + qi * cap;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    if (width <= 0) return;
+    if (width <= 0) {
+        qsa_store_handoff_meta(handoff_meta, qi, 0, (int32_t) (n_bid + 1), (int32_t) n_kv, (int32_t) width, 0u, 0, true);
+        return;
+    }
     if (n_kv <= width) {
         for (int64_t j = t; j < n_kv; j += TK_T) out[j] = (int32_t) j;
+        qsa_store_handoff_meta(handoff_meta, qi, (int32_t) n_kv, (int32_t) (n_bid + 1), (int32_t) n_kv, (int32_t) width, 0u, 0, true);
         return;
     }
     const float* sc = scores + qi * max_blocks;
@@ -394,6 +459,8 @@ __global__ void __launch_bounds__(TK_T, 1) block_topk_wide_kernel(const float* _
         run_eq += qsa_readlane(pe, 31);
         run_sel += qsa_readlane(ps, 31);
     }
+    qsa_store_handoff_meta(handoff_meta, qi, (int32_t) width, (int32_t) nb, (int32_t) n_kv, (int32_t) width,
+                           thr, eq_budget, false);
 }
 
 #if !defined(__HIPCC__)
@@ -700,7 +767,9 @@ __global__ void __launch_bounds__(MT_T, 4) block_topk_multi_hist_kernel(const fl
                                                                         const int32_t* __restrict__ steps,
                                                                         int64_t max_blocks, int32_t* __restrict__ scratch) {
     __shared__ __align__(16) int h[MT_W][256];
-    __shared__ int s_w[MT_W], s_ex[256], s_i;
+    __shared__ __align__(16) int s_w[MT_W];
+    __shared__ __align__(16) int s_ex[256];
+    __shared__ int s_i;
     const MtQuery m = mt_query(steps);
     if (m.all) return;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -791,7 +860,9 @@ __global__ void __launch_bounds__(MT_T, 4) block_topk_multi_hist_kernel(const fl
 __global__ void __launch_bounds__(MT_T, 4) block_topk_multi_count_kernel(const float* __restrict__ scores,
                                                                          const int32_t* __restrict__ steps,
                                                                          int64_t max_blocks, int32_t* __restrict__ scratch) {
-    __shared__ int s_w[MT_W], s_ex[256], s_i;
+    __shared__ __align__(16) int s_w[MT_W];
+    __shared__ __align__(16) int s_ex[256];
+    __shared__ int s_i;
     const MtQuery m = mt_query(steps);
     if (m.all) return;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;

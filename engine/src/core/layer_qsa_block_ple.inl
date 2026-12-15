@@ -521,22 +521,96 @@ st_begin(layer, 3, stream);
 }
 namespace {
 
+// Wave 2 Lane 7: lock-free std::atomic + std::strtol resolver for STRATA_GFX11_ASYNC_DMA_OVERLAP (PLE path).
+// Default ON on gfx1101 (RX 7800 XT); never caches std::getenv in a static const and never uses legacy atoi.
+inline int ple_parse_env_tristate_strtol(const char* name, int default_val) noexcept {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0' || v[0] == ' ' || v[0] == '\t') return default_val;
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (errno != 0 || end == v || *end != '\0') return default_val;
+    return parsed != 0L ? 1 : 0;
+}
+
+inline bool ple_is_gfx1101_runtime_device() noexcept {
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    static std::atomic<int8_t> s_arch_cache[64]{};   // 0 = unknown, 1 = other, 2 = gfx1101
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (dev < 64) {
+        const int8_t c = s_arch_cache[dev].load(std::memory_order_acquire);
+        if (c != 0) return c == 2;
+    }
+    cudaDeviceProp props{};
+    if (cudaGetDeviceProperties(&props, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const bool match = std::strstr(props.gcnArchName, "gfx1101") != nullptr;
+    if (dev < 64) {
+        s_arch_cache[dev].store(match ? int8_t(2) : int8_t(1), std::memory_order_release);
+    }
+    return match;
+#else
+    return false;
+#endif
+}
+
+inline std::atomic<int>& ple_gfx11_async_dma_overlap_override_slot() noexcept {
+    static std::atomic<int> ov{-1};
+    return ov;
+}
+
+inline std::atomic<int>& ple_gfx11_async_dma_overlap_last_slot() noexcept {
+    static std::atomic<int> last{-1};
+    return last;
+}
+
+inline bool ple_gfx11_async_dma_overlap_enabled() noexcept {
+    const int ov = ple_gfx11_async_dma_overlap_override_slot().load(std::memory_order_acquire);
+    if (ov >= 0) {
+        ple_gfx11_async_dma_overlap_last_slot().store(ov, std::memory_order_relaxed);
+        return ov != 0;
+    }
+    const int default_on = ple_is_gfx1101_runtime_device() ? 1 : 0;
+    const int resolved = ple_parse_env_tristate_strtol("STRATA_GFX11_ASYNC_DMA_OVERLAP", default_on);
+    ple_gfx11_async_dma_overlap_last_slot().store(resolved, std::memory_order_relaxed);
+    return resolved != 0;
+}
+
 inline bool ple_layer_predictive_prefetch_enabled() noexcept {
-    const char* v = std::getenv("STRATA_PLE_PREDICTIVE_PREFETCH");
-    return v != nullptr && v[0] == '1' && v[1] == '\0';
+    static std::atomic<int> s_last{0};
+    const int resolved = ple_parse_env_tristate_strtol("STRATA_PLE_PREDICTIVE_PREFETCH", 0);
+    s_last.store(resolved, std::memory_order_relaxed);
+    return resolved != 0;
 }
 
 inline uint64_t ple_layer_ram_cache_mib() noexcept {
+    static std::atomic<uint64_t> s_last_mib{512ull};
     constexpr uint64_t kDefaultMib = 512ull;
     constexpr uint64_t kMaxMib = 8192ull;
     const char* v = std::getenv("STRATA_PLE_RAM_CACHE_MIB");
-    if (v == nullptr || v[0] == '\0') return kDefaultMib;
-    char* end = nullptr;
-    const long long parsed = std::strtoll(v, &end, 10);
-    if (end == v || *end != '\0' || parsed < 0) return kDefaultMib;
-    if (parsed == 0) return 0ull;
-    const uint64_t u = static_cast<uint64_t>(parsed);
-    return u > kMaxMib ? kMaxMib : u;
+    uint64_t resolved = kDefaultMib;
+    if (v != nullptr && v[0] != '\0' && v[0] != ' ' && v[0] != '\t') {
+        errno = 0;
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        if (errno == 0 && end != v && *end == '\0' && parsed >= 0L) {
+            resolved = std::min<uint64_t>(static_cast<uint64_t>(parsed), kMaxMib);
+        }
+    }
+    // Enforce 0-SSD unintended spill under the 32 GiB DDR5 RAM envelope when unified plan is active.
+    if (resolved > 0ull && strata::core::pin_budget_unified_plan_active()) {
+        const uint64_t limit_b = strata::core::pin_budget_unified_pinned_limit_bytes();
+        const uint64_t max_safe_mib = limit_b / 1048576ull;
+        if (max_safe_mib < resolved) resolved = max_safe_mib;
+    }
+    s_last_mib.store(resolved, std::memory_order_relaxed);
+    return resolved;
 }
 
 struct PleLayerTokenKey {
@@ -788,6 +862,7 @@ inline PleLayerTokenKey make_ple_layer_key(const PleRun& p, int32_t tok, int32_t
 // using non-timing events to recycle slots asynchronously without touching CUDA/HIP during static teardown.
 bool ple_upload_pinned_async(float* emb_dev, const float* emb_host, void* stream, std::string& err) {
     constexpr size_t kBytes = static_cast<size_t>(strata::kernels::NG_N_EMBD) * sizeof(float);
+    constexpr size_t kSlotStrideBytes = (kBytes + 63u) & ~size_t(63u);   // 64-byte cache-line aligned slots
     cudaStream_t cs = (cudaStream_t) stream;
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(cs, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
@@ -813,6 +888,8 @@ bool ple_upload_pinned_async(float* emb_dev, const float* emb_host, void* stream
             enum : size_t { kSlots = 8u };
             std::mutex mu;
             PlePinSlot slots[kSlots];
+            cudaStream_t dma_stream = nullptr;
+            int dma_dev = -1;
             size_t next = 0u;
             bool init_attempted = false;
             bool available = false;
@@ -822,12 +899,12 @@ bool ple_upload_pinned_async(float* emb_dev, const float* emb_host, void* stream
         if (!ring->init_attempted) {
             ring->init_attempted = true;
             void* base = nullptr;
-            if (strata::core::host_alloc_guarded(&base, kBytes * PlePinRing::kSlots,
+            if (strata::core::host_alloc_guarded(&base, kSlotStrideBytes * PlePinRing::kSlots,
                                                  cudaHostAllocPortable) == cudaSuccess &&
                 base != nullptr) {
-                auto* fbase = static_cast<float*>(base);
+                auto* bbase = static_cast<uint8_t*>(base);
                 for (size_t i = 0u; i < PlePinRing::kSlots; ++i) {
-                    ring->slots[i].buf = fbase + i * static_cast<size_t>(strata::kernels::NG_N_EMBD);
+                    ring->slots[i].buf = reinterpret_cast<float*>(bbase + i * kSlotStrideBytes);
                 }
                 ring->available = true;
             } else {
@@ -876,17 +953,49 @@ bool ple_upload_pinned_async(float* emb_dev, const float* emb_host, void* stream
                     s.ev_dev = -1;
                 }
             }
+            const bool use_async_dma = ple_gfx11_async_dma_overlap_enabled();
+            cudaStream_t copy_stream = cs;
+            if (use_async_dma) {
+                if (ring->dma_stream != nullptr && ring->dma_dev != cur_dev) {
+                    if (cudaSetDevice(ring->dma_dev) == cudaSuccess) {
+                        (void) cudaStreamSynchronize(ring->dma_stream);
+                        (void) cudaStreamDestroy(ring->dma_stream);
+                    }
+                    ring->dma_stream = nullptr;
+                    ring->dma_dev = -1;
+                    (void) cudaSetDevice(cur_dev);
+                    (void) cudaGetLastError();
+                }
+                if (ring->dma_stream == nullptr) {
+                    if (cudaStreamCreateWithFlags(&ring->dma_stream, cudaStreamNonBlocking) == cudaSuccess) {
+                        ring->dma_dev = cur_dev;
+                    } else {
+                        (void) cudaGetLastError();
+                        ring->dma_stream = nullptr;
+                        ring->dma_dev = -1;
+                    }
+                }
+                if (ring->dma_stream != nullptr) copy_stream = ring->dma_stream;
+            }
             if (s.ev != nullptr) {
                 std::memcpy(s.buf, emb_host, kBytes);
-                if (cudaMemcpyAsync(emb_dev, s.buf, kBytes, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+                if (cudaMemcpyAsync(emb_dev, s.buf, kBytes, cudaMemcpyHostToDevice, copy_stream) != cudaSuccess) {
                     err = "ple_finish_token: the row upload failed";
                     return false;
                 }
-                if (cudaEventRecord(s.ev, cs) == cudaSuccess) {
+                if (cudaEventRecord(s.ev, copy_stream) == cudaSuccess) {
                     s.in_flight = true;
+                    if (copy_stream != cs) {
+                        // Overlap PLE H2D DMA with layer L GPU compute; compute stream waits only on the DMA event.
+                        if (cudaStreamWaitEvent(cs, s.ev, 0) != cudaSuccess) {
+                            (void) cudaGetLastError();
+                            (void) cudaEventSynchronize(s.ev);
+                            s.in_flight = false;
+                        }
+                    }
                 } else {
                     (void) cudaGetLastError();
-                    (void) cudaStreamSynchronize(cs);
+                    (void) cudaStreamSynchronize(copy_stream);
                 }
                 return true;
             }
@@ -895,6 +1004,100 @@ bool ple_upload_pinned_async(float* emb_dev, const float* emb_host, void* stream
     if (cudaMemcpyAsync(emb_dev, emb_host, kBytes, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
         err = "ple_finish_token: the row upload failed";
         return false;
+    }
+    return true;
+}
+
+// Batched async PCIe/DMA prefetch for PLE Q8_0 rows (up to PLE_N_HEADS = 16 rows x 170 B = 2720 B per token)
+// coalesced into a 64-byte-aligned pinned staging buffer to overlap with layer L GPU compute.
+bool ple_prefetch_q8_rows_async(const uint8_t* const* row_ptrs, size_t n_rows, void* dst_dev,
+                                void* compute_stream, std::string& err) {
+    if (!ple_gfx11_async_dma_overlap_enabled() || row_ptrs == nullptr || dst_dev == nullptr || n_rows == 0u) {
+        return false;
+    }
+    constexpr size_t kRowBytes = strata::core::kPleQ8_0HeadRowBytes;
+    constexpr size_t kMaxRows = static_cast<size_t>(strata::kernels::PLE_N_HEADS);
+    constexpr size_t kStageBytes = ((kMaxRows * kRowBytes) + 63u) & ~size_t(63u);
+    const size_t count = std::min(n_rows, kMaxRows);
+    const size_t total_bytes = count * kRowBytes;
+    cudaStream_t cs = (cudaStream_t) compute_stream;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(cs, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+        return false;
+    }
+    struct PleQ8BatchRing {
+        std::mutex mu;
+        uint8_t* stage = nullptr;
+        cudaStream_t dma_stream = nullptr;
+        cudaEvent_t ev = nullptr;
+        int dev = -1;
+        bool init_attempted = false;
+        bool in_flight = false;
+    };
+    static PleQ8BatchRing* batch = new PleQ8BatchRing();
+    int cur_dev = 0;
+    if (cudaGetDevice(&cur_dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(batch->mu);
+    if (!batch->init_attempted) {
+        batch->init_attempted = true;
+        void* p = nullptr;
+        if (strata::core::host_alloc_guarded(&p, kStageBytes, cudaHostAllocPortable) == cudaSuccess && p != nullptr) {
+            batch->stage = static_cast<uint8_t*>(p);
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    if (batch->stage == nullptr) return false;
+    if (batch->in_flight && batch->ev != nullptr) {
+        if (batch->dev == cur_dev) {
+            if (cudaEventQuery(batch->ev) == cudaErrorNotReady) (void) cudaEventSynchronize(batch->ev);
+        } else if (cudaSetDevice(batch->dev) == cudaSuccess) {
+            (void) cudaEventSynchronize(batch->ev);
+            (void) cudaEventDestroy(batch->ev);
+            if (batch->dma_stream != nullptr) (void) cudaStreamDestroy(batch->dma_stream);
+            batch->ev = nullptr;
+            batch->dma_stream = nullptr;
+            (void) cudaSetDevice(cur_dev);
+        }
+        batch->in_flight = false;
+    }
+    if (batch->dma_stream == nullptr) {
+        if (cudaStreamCreateWithFlags(&batch->dma_stream, cudaStreamNonBlocking) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        batch->dev = cur_dev;
+    }
+    if (batch->ev == nullptr) {
+        if (cudaEventCreateWithFlags(&batch->ev, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        if (row_ptrs[i] != nullptr) {
+            std::memcpy(batch->stage + i * kRowBytes, row_ptrs[i], kRowBytes);
+        } else {
+            std::memset(batch->stage + i * kRowBytes, 0, kRowBytes);
+        }
+    }
+    if (cudaMemcpyAsync(dst_dev, batch->stage, total_bytes, cudaMemcpyHostToDevice, batch->dma_stream) != cudaSuccess) {
+        err = "ple_prefetch_q8_rows_async: batched Q8_0 H2D upload failed";
+        return false;
+    }
+    if (cudaEventRecord(batch->ev, batch->dma_stream) == cudaSuccess) {
+        batch->in_flight = true;
+        if (cs != nullptr && cudaStreamWaitEvent(cs, batch->ev, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            (void) cudaEventSynchronize(batch->ev);
+            batch->in_flight = false;
+        }
+    } else {
+        (void) cudaGetLastError();
+        (void) cudaStreamSynchronize(batch->dma_stream);
     }
     return true;
 }

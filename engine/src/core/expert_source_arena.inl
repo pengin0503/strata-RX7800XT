@@ -1,3 +1,61 @@
+namespace {
+
+// Wave 2 Lane 7: 64-byte cache-line & 2 MiB hugepage alignment + 0-SSD unintended spill enforcement.
+inline constexpr uint64_t kArenaCacheLineAlign = 64ull;
+inline constexpr uint64_t kArenaHugePageAlign = 2ull << 20;
+
+inline constexpr uint64_t arena_align_up_64(uint64_t n) noexcept {
+    return (n > UINT64_MAX - (kArenaCacheLineAlign - 1ull))
+               ? n
+               : ((n + (kArenaCacheLineAlign - 1ull)) & ~(kArenaCacheLineAlign - 1ull));
+}
+
+inline constexpr uint64_t arena_align_up_2mib(uint64_t n) noexcept {
+    return (n > UINT64_MAX - (kArenaHugePageAlign - 1ull))
+               ? n
+               : ((n + (kArenaHugePageAlign - 1ull)) & ~(kArenaHugePageAlign - 1ull));
+}
+
+inline bool arena_is_aligned_64(const void* p) noexcept {
+    return p != nullptr && ((reinterpret_cast<uintptr_t>(p) & (kArenaCacheLineAlign - 1ull)) == 0u);
+}
+
+inline void arena_hint_hugepage_aligned(void* ptr, uint64_t bytes) noexcept {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (ptr == nullptr || bytes < kArenaHugePageAlign) return;
+    const uintptr_t raw = reinterpret_cast<uintptr_t>(ptr);
+    const uintptr_t mask = static_cast<uintptr_t>(kArenaHugePageAlign - 1ull);
+    const uintptr_t a0 = (raw + mask) & ~mask;
+    const uintptr_t end = raw + static_cast<uintptr_t>(bytes);
+    const uintptr_t a1 = end & ~mask;
+    if (a1 > a0) {
+        (void) madvise(reinterpret_cast<void*>(a0), static_cast<size_t>(a1 - a0), MADV_HUGEPAGE);
+    } else {
+        (void) madvise(ptr, static_cast<size_t>(bytes), MADV_HUGEPAGE);
+    }
+#else
+    (void) ptr;
+    (void) bytes;
+#endif
+}
+
+// Validate 0-SSD unintended spill under the 32 GiB DDR5 RAM envelope via Wave 1's compute_unified_rx7800xt_budget.
+inline UnifiedMemoryBudget arena_evaluate_unified_zero_spill(uint64_t arena_need_bytes,
+                                                             uint64_t available_ram_bytes,
+                                                             uint64_t keep_bytes) noexcept {
+    UnifiedMemoryRequest req{};
+    req.vram_total_bytes = kRx7800XtHeadlessVramCapBytes;
+    req.vram_headroom_bytes = kRx7800XtDefaultVramHeadroomBytes;
+    req.vram_fixed_weights_bytes = kRx7800XtHeadlessVramCapBytes - kRx7800XtDefaultVramHeadroomBytes;
+    req.host_ram_total_bytes = std::max(kRx7800XtDefaultHostRamBytes, available_ram_bytes);
+    req.host_ram_available_bytes = available_ram_bytes;
+    req.total_experts_bytes = arena_need_bytes;
+    req.ram_os_headroom_bytes = std::max(keep_bytes, kRx7800XtDefaultOsRamHeadroomBytes);
+    return compute_unified_rx7800xt_budget(req);
+}
+
+}  // namespace
+
 ArenaExpertSource::~ArenaExpertSource() { close(); }
 
 bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, int threads,
@@ -50,7 +108,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
 #if defined(_WIN32)
     const bool arena_mmap = false;   // POSIX mmap/madvise: Linux only for now
 #else
-    const bool arena_mmap = [] { const char* v = std::getenv("STRATA_ARENA_MMAP"); return v != nullptr && std::strcmp(v, "1") == 0; }();
+    const bool arena_mmap = parse_env_tristate_strtol("STRATA_ARENA_MMAP", 0) != 0;
     if (arena_mmap && want <= std::numeric_limits<uint64_t>::max() - (uint64_t) blob) {
         const uint64_t file_bytes = want + (uint64_t) blob;
         uint64_t have = 0;
@@ -63,17 +121,15 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
 #if defined(__linux__) && defined(POSIX_FADV_SEQUENTIAL)
             if (fd >= 0) {
-                const char* seq = std::getenv("STRATA_EXPERTS_SEQ_READAHEAD");
-                if (seq != nullptr && seq[0] == '1') (void) posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+                if (parse_env_tristate_strtol("STRATA_EXPERTS_SEQ_READAHEAD", 0) != 0)
+                    (void) posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
             }
 #endif
             void* v = fd >= 0 ? mmap(nullptr, (size_t) file_bytes, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
             if (fd >= 0) ::close(fd);
             if (v == MAP_FAILED) { err = "ArenaExpertSource: mmap of " + path + " failed"; return false; }
-#if defined(__linux__) && defined(MADV_HUGEPAGE)
-            // Hint 2 MiB THP on non-NUMA-split Linux read-only arena mapping to reduce TLB pressure on 32 GiB DDR5-5600.
-            if (file_bytes >= (2ull << 20)) (void) madvise(v, (size_t) file_bytes, MADV_HUGEPAGE);
-#endif
+            // Hint 2 MiB THP on 2 MiB-aligned Linux read-only arena mapping to reduce TLB pressure on 32 GiB DDR5-5600.
+            arena_hint_hugepage_aligned(v, file_bytes);
             map_ = v;
             map_bytes_ = file_bytes;
             base_ = (const uint8_t*) v;
@@ -186,7 +242,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             // refuses as since 0.1.56.  Not under a cgroup limit (the host's cache is not the container's to drop)
             // and not on Windows: the proceed path was never trusted there ("buffered (not Windows)", the mapped
             // view's trim needs the headroom the refusal keeps).
-            const bool file_cache_off = [] { const char* v = std::getenv("STRATA_ARENA_FILE_CACHE"); return v != nullptr && v[0] == '0'; }();
+            const bool file_cache_off = parse_env_tristate_strtol("STRATA_ARENA_FILE_CACHE", 1) == 0;
             bool file_cache_arena = false;
             uint64_t memfree_b = 0, droppable_b = 0, huge_free_b = 0;
             if (verdict == ArenaRamVerdict::FallBack && hm.cgroup_limit == ~uint64_t{0} && !file_cache_off) {
@@ -229,7 +285,11 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
                 }
             } else
 #endif
-            if (verdict == ArenaRamVerdict::FallBack) {
+            const UnifiedMemoryBudget unified_zero_spill =
+                arena_evaluate_unified_zero_spill(want + (uint64_t) blob, hm.available, ram_keep_bytes);
+            if (verdict == ArenaRamVerdict::FallBack ||
+                (fall_back_when_ram_short && !unified_zero_spill.zero_ssd_spill_ok &&
+                 unified_zero_spill.unintended_ssd_spill_bytes > 0ull && hm.available < need)) {
                 // #4846 (owner 11-01): still short after the wait and the give-back.  Registering anyway can stall the whole host in
                 // reclaim until it is power-cycled: nothing is allocated, the caller takes the --mmap-experts source for this run.
                 std::snprintf(buf, sizeof buf,
@@ -285,13 +345,14 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         pad_.stride.reserve((size_t) n_layers);
         uint64_t at = 0;
         for (int64_t l = 0; l < n_layers; ++l) {
-            const uint64_t b = lay.blob_bytes(l), s = (b + 4095) & ~(uint64_t) 4095;
+            const uint64_t b = lay.blob_bytes(l);
+            const uint64_t s = (arena_align_up_64(b) + 4095ull) & ~4095ull;   // 64B & 4KiB page-aligned stride
             pad_.dst_off.push_back(at);
             pad_.blob.push_back(b);
             pad_.stride.push_back(s);
             at += s * (uint64_t) n_expert;
         }
-        pad_.total = at;
+        pad_.total = arena_align_up_64(at);
     }
     const uint64_t arena_bytes = padded_ ? pad_.total : want;   // the spare blob below comes on top, as before
     // Pin by need: the pairs set_pin_priority gave, as byte ranges in priority order.  Neighbours (adjacent blobs) merge
@@ -386,6 +447,10 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
               std::to_string(want + (uint64_t) blob) + " B)" +
               (why.empty() ? std::string{} : ": " + why);
         return false;
+    }
+    // Enforce 64-byte alignment check & 2 MiB hugepage THP hint on the resident DDR5 expert arena.
+    if (arena_is_aligned_64(a->data())) {
+        arena_hint_hugepage_aligned(a->data(), arena_bytes + (uint64_t) blob);
     }
     // #285: unbuffered when the drive is read anyway and the file cache could not keep the experts for the next
     // start either (a 64 GB PC); otherwise the buffered readers, which a warm restart serves from the cache
@@ -488,10 +553,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     // and 2 GiB more (a full drive fails other writes too); otherwise this start says so and runs pinned as before.
     // On Linux Read-Only NVMe (0 B SSD write guarantee), skip writing experts.bin unless STRATA_ALLOW_ARENA_MMAP_WRITE=1.
 #if defined(__linux__)
-    const bool allow_mmap_write = [] {
-        const char* v = std::getenv("STRATA_ALLOW_ARENA_MMAP_WRITE");
-        return v != nullptr && std::strcmp(v, "1") == 0;
-    }();
+    const bool allow_mmap_write = parse_env_tristate_strtol("STRATA_ALLOW_ARENA_MMAP_WRITE", 0) != 0;
     if (arena_mmap && from_gguf && !allow_mmap_write)
         std::fprintf(stderr, "strata generate: STRATA_ARENA_MMAP: skipping write of %s (read-only NVMe 0 B write guard; "
                              "set STRATA_ALLOW_ARENA_MMAP_WRITE=1 to opt in)\n", path.c_str());

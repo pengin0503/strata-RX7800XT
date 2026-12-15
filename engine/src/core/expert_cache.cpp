@@ -157,29 +157,36 @@ bool pr18_pack_active_env() noexcept {
 // Opt-in Safe HIP VRAM cap guard (default OFF => returns 0, zero behavior change).
 // Activates when STRATA_VRAM_CAP_MIB / STRATA_HIP_SAFE_CAP_MIB / STRATA_SAFE_HIP_CAP_MIB is set,
 // or (on HIP: Win32 WDDM and Linux ROCm) when PR18 / elastic VRAM rebalance is opted in.
+std::atomic<uint64_t> g_last_safe_hip_cap_bytes{0ULL};
+
 uint64_t safe_hip_cap_bytes_if_enabled() noexcept {
-    const char* cap_env = std::getenv("STRATA_VRAM_CAP_MIB");
-    if (cap_env == nullptr || cap_env[0] == '\0') cap_env = std::getenv("STRATA_HIP_SAFE_CAP_MIB");
+    const char* cap_env = std::getenv("STRATA_HIP_SAFE_CAP_MIB");
+    if (cap_env == nullptr || cap_env[0] == '\0') cap_env = std::getenv("STRATA_VRAM_CAP_MIB");
     if (cap_env == nullptr || cap_env[0] == '\0') cap_env = std::getenv("STRATA_SAFE_HIP_CAP_MIB");
-    if (cap_env != nullptr && cap_env[0] != '\0' && cap_env[0] != '-') {
+    if (cap_env != nullptr && cap_env[0] != '\0' && !std::isspace(static_cast<unsigned char>(cap_env[0]))) {
         char* end = nullptr;
         errno = 0;
-        const unsigned long long mib = std::strtoull(cap_env, &end, 10);
-        if (errno == 0 && end != cap_env && *end == '\0' && mib > 0 && mib <= 1048576ULL) {
-            const uint64_t req = mib * 1024ULL * 1024ULL;
+        const long mib = std::strtol(cap_env, &end, 10);
+        if (errno == 0 && end != cap_env && *end == '\0' && mib > 0 && mib <= 1048576L) {
+            const uint64_t req = static_cast<uint64_t>(mib) * 1024ULL * 1024ULL;
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
-            return req < kRx7800XtWin32SafeHipCapBytes ? req : kRx7800XtWin32SafeHipCapBytes;
+            const uint64_t resolved = req < kRx7800XtWin32SafeHipCapBytes ? req : kRx7800XtWin32SafeHipCapBytes;
 #else
-            return req;
+            const uint64_t resolved = req;
 #endif
+            g_last_safe_hip_cap_bytes.store(resolved, std::memory_order_release);
+            return resolved;
         }
     }
 #if defined(STRATA_USE_HIP)
     const char* elastic = std::getenv("STRATA_ELASTIC_VRAM_REBALANCE");
     if ((elastic != nullptr && std::strcmp(elastic, "1") == 0) || pr18_pack_active_env()) {
-        return rx7800xt_default_safe_hip_cap_bytes();
+        const uint64_t resolved = rx7800xt_default_safe_hip_cap_bytes();
+        g_last_safe_hip_cap_bytes.store(resolved, std::memory_order_release);
+        return resolved;
     }
 #endif
+    g_last_safe_hip_cap_bytes.store(0ULL, std::memory_order_release);
     return 0ULL;
 }
 
@@ -484,6 +491,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     next_free_ = 0;
     fills_ = 0;
     admitted_ = 0;
+    prefill_tier_.set_pinned_decode_slots(live_slots_);
     // R4.2g: each layer starts at the bottom of its own range.  Built here rather than lazily so `admit`
     // stays allocation-free on the token path.
     layer_next_.assign((size_t) (n_layers > 0 ? n_layers : 0), 0);
@@ -559,6 +567,7 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
     if (!open((int64_t) off.back(), n_layers, n_expert, 1, err)) return false;
     slots_ = (int64_t) slot_bytes.size();
     live_slots_ = slots_;
+    prefill_tier_.set_pinned_decode_slots(live_slots_);
     blob_ = mx;
     off_ = std::move(off);
     guard_ = guard_req_;
@@ -649,6 +658,12 @@ void ExpertCache::close() {
     admitted_ = 0;
     sealed_ = false;
     layer_next_.clear();
+    {
+        std::string scratch_err;
+        (void) reclaim_prefill_scratch(scratch_err);
+    }
+    prefill_tier_.reset();
+    miss_exposure_.reset();
 }
 
 /// R4.2g.  Layer `l` owns `[l*q, (l+1)*q)` with `q = slots_ / n_layers_`; the LAST layer takes whatever is
@@ -731,6 +746,86 @@ bool ExpertCache::scrub_loan_boundary(int32_t first_lent_slot, std::string& err,
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::scrub_loan_boundary: ") + cudaGetErrorString(e);
         return false;
+    }
+    return true;
+}
+
+bool ExpertCache::acquire_prefill_scratch(uint64_t bytes, uint8_t** out_ptr, std::string& err) {
+    if (out_ptr != nullptr) *out_ptr = nullptr;
+    if (bytes == 0ull) {
+        err = "ExpertCache::acquire_prefill_scratch: byte count must be positive";
+        return false;
+    }
+    if (prefill_tier_.budget_bytes() == 0ull) {
+        err = "ExpertCache::acquire_prefill_scratch: prefill scratch budget is 0 (decode-resident experts protected)";
+        return false;
+    }
+    if (!prefill_tier_.try_acquire(bytes)) {
+        err = "ExpertCache::acquire_prefill_scratch: burst exceeds reclaimable prefill scratch tier (refused to protect decode-resident experts)";
+        return false;
+    }
+    if (!vmm_prefill_scratch_reserve_bytes(bytes)) {
+        (void) prefill_tier_.reclaim();
+        err = "ExpertCache::acquire_prefill_scratch: VMM prefill scratch reservation exceeded safe cap";
+        return false;
+    }
+    // Allocate or reuse the dedicated reclaimable prefill scratch backing arena (strictly decoupled from base_ / live_slots_).
+    if (prefill_scratch_base_ == nullptr || prefill_scratch_capacity_ < bytes) {
+        if (prefill_vmm_) {
+            prefill_vmm_.reset();
+            prefill_scratch_base_ = nullptr;
+            prefill_scratch_capacity_ = 0ull;
+        } else if (prefill_scratch_base_ != nullptr) {
+            (void) cudaFree(prefill_scratch_base_);
+            prefill_scratch_base_ = nullptr;
+            prefill_scratch_capacity_ = 0ull;
+        }
+        if (g_cache_vmm && vmm_available()) {
+            auto r = std::make_unique<VmmRange>();
+            if (!r->reserve(bytes) || !r->map_range(0, r->chunks(), [] { return (VmmChunk) 0; })) {
+                vmm_prefill_scratch_reclaim_bytes(bytes);
+                (void) prefill_tier_.reclaim();
+                err = "ExpertCache::acquire_prefill_scratch: VMM prefill scratch mapping failed";
+                return false;
+            }
+            prefill_scratch_base_ = r->base();
+            prefill_scratch_capacity_ = r->mapped_bytes();
+            prefill_vmm_ = std::move(r);
+        } else {
+            void* ptr = nullptr;
+            const cudaError_t e = cudaMalloc(&ptr, static_cast<size_t>(bytes));
+            if (e != cudaSuccess || ptr == nullptr) {
+                vmm_prefill_scratch_reclaim_bytes(bytes);
+                (void) prefill_tier_.reclaim();
+                err = std::string("ExpertCache::acquire_prefill_scratch: cudaMalloc failed: ") +
+                      cudaGetErrorString(e != cudaSuccess ? e : cudaGetLastError());
+                return false;
+            }
+            prefill_scratch_base_ = static_cast<uint8_t*>(ptr);
+            prefill_scratch_capacity_ = bytes;
+        }
+    }
+    if (out_ptr != nullptr) *out_ptr = prefill_scratch_base_;
+    return true;
+}
+
+bool ExpertCache::reclaim_prefill_scratch(std::string& err) {
+    const uint64_t reclaimed = prefill_tier_.reclaim();
+    if (reclaimed > 0ull) {
+        vmm_prefill_scratch_reclaim_bytes(reclaimed);
+    }
+    if (prefill_vmm_) {
+        prefill_vmm_.reset();
+        prefill_scratch_base_ = nullptr;
+        prefill_scratch_capacity_ = 0ull;
+    } else if (prefill_scratch_base_ != nullptr) {
+        const cudaError_t e = cudaFree(prefill_scratch_base_);
+        prefill_scratch_base_ = nullptr;
+        prefill_scratch_capacity_ = 0ull;
+        if (e != cudaSuccess) {
+            err = std::string("ExpertCache::reclaim_prefill_scratch: cudaFree failed: ") + cudaGetErrorString(e);
+            return false;
+        }
     }
     return true;
 }

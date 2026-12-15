@@ -28,6 +28,42 @@ namespace nibk = strata::core::nibble;
 #define STRATA_NIB_LB(MAX_T, MIN_B) __launch_bounds__((MAX_T))
 #endif
 
+// Safe Wave32 sub-warp sum reduction (old=0, bound_ctrl=true DPP via wave32_shfl_xor_f32_sum on GFX11/12).
+template<int START_OFF>
+__device__ __forceinline__ float nib_wave32_sum_f32(float v) {
+    if constexpr (START_OFF >= 16) v += ::strata::core::wave32_shfl_xor_f32_sum<16>(v);
+    if constexpr (START_OFF >= 8)  v += ::strata::core::wave32_shfl_xor_f32_sum<8>(v);
+    if constexpr (START_OFF >= 4)  v += ::strata::core::wave32_shfl_xor_f32_sum<4>(v);
+    if constexpr (START_OFF >= 2)  v += ::strata::core::wave32_shfl_xor_f32_sum<2>(v);
+    if constexpr (START_OFF >= 1)  v += ::strata::core::wave32_shfl_xor_f32_sum<1>(v);
+    return v;
+}
+template<int O>
+__device__ __forceinline__ uint32_t nib_shfl_xor_u32_sum(uint32_t v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    if constexpr (O == 16)
+        return static_cast<uint32_t>(__builtin_amdgcn_permlanex16(static_cast<int>(v), static_cast<int>(v), 0x76543210u, 0xfedcba98u, false, false));
+    else
+        return static_cast<uint32_t>(__builtin_amdgcn_update_dpp(0, static_cast<int>(v), 0x160 | O, 0xF, 0xF, true));
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O);
+#endif
+}
+template<int O>
+__device__ __forceinline__ uint64_t nib_wave32_sum_u64_step(uint64_t h) {
+    const uint32_t lo = nib_shfl_xor_u32_sum<O>(static_cast<uint32_t>(h));
+    const uint32_t hi = nib_shfl_xor_u32_sum<O>(static_cast<uint32_t>(h >> 32));
+    return h + ((static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo));
+}
+__device__ __forceinline__ uint64_t nib_wave32_sum_u64(uint64_t h) {
+    h = nib_wave32_sum_u64_step<16>(h);
+    h = nib_wave32_sum_u64_step<8>(h);
+    h = nib_wave32_sum_u64_step<4>(h);
+    h = nib_wave32_sum_u64_step<2>(h);
+    h = nib_wave32_sum_u64_step<1>(h);
+    return h;
+}
+
 // Native RDNA3 byte-permute (v_perm_b32) on HIP, CUDA PTX prmt.b32 on NVIDIA.
 __device__ __forceinline__ uint32_t nib_prmt(uint32_t a, uint32_t b, uint32_t sel) {
 #if defined(__HIP_PLATFORM_AMD__)
@@ -111,7 +147,7 @@ __device__ __forceinline__ void nib_row_dot_s(const uint4* __restrict__ crow, co
     for (int c = 0; c < NC; ++c) { s[c] = 0.0f; xb[c] = x + off[c] + kb * 8; }
 #pragma unroll
     for (int i = 0; i < (nibk::kItems + 31) / 32; ++i) {
-        const typename Q::W w = Q::load(crow[t + 32 * i], srow[t + 32 * i], drow[kb + 4 * i]);
+        const typename Q::W w = Q::load(get_uint4_nt_t<true>(crow + t + 32 * i), srow[t + 32 * i], drow[kb + 4 * i]);
 #pragma unroll
         for (int c = 0; c < NC; ++c) s[c] += Split<TG>::apply(w, xb[c] + 32 * i, iqs);
     }
@@ -120,14 +156,14 @@ __device__ __forceinline__ void nib_row_dot_s(const uint4* __restrict__ crow, co
     for (int c = 0; c < NC; ++c) s16[c] = 0.0f;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-        const typename Q::W w = Q::load(crow[t + 16 + 32 * i], srow[t + 16 + 32 * i], drow[kb + 2 + 4 * i]);
+        const typename Q::W w = Q::load(get_uint4_nt_t<true>(crow + t + 16 + 32 * i), srow[t + 16 + 32 * i], drow[kb + 2 + 4 * i]);
 #pragma unroll
         for (int c = 0; c < NC; ++c) s16[c] += Split<TG>::apply(w, xb[c] + 16 + 32 * i, iqs);
     }
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
         s[c] = __fadd_rn(s[c], s16[c]);
-        s[c] = iq_dpp_sum_f32<8>(s[c]);
+        s[c] = nib_wave32_sum_f32<8>(s[c]);
     }
 }
 
@@ -319,7 +355,7 @@ __device__ __forceinline__ void nib_row_dot_p(const uint4 (&q)[5], const uint32_
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
         s[c] = __fadd_rn(s[c], s16[c]);
-        s[c] = iq_dpp_sum_f32<8>(s[c]);
+        s[c] = nib_wave32_sum_f32<8>(s[c]);
     }
 }
 
@@ -330,7 +366,11 @@ __device__ __forceinline__ void nib_group_p(NibXQ* s_x, float* s_d, int* s_xs, c
                                             const block_q8_1* __restrict__ xq, int e0, int e1, int t, float* dst, int r) {
     const int kb = t >> 3;
     uint4 q[5]; uint32_t sc[5]; __half dh[5];
-    q[0] = crow[t]; q[1] = crow[t + 32]; q[2] = crow[t + 64]; q[3] = crow[t + 16]; q[4] = crow[t + 48];
+    q[0] = get_uint4_nt_t<true>(crow + t);
+    q[1] = get_uint4_nt_t<true>(crow + t + 32);
+    q[2] = get_uint4_nt_t<true>(crow + t + 64);
+    q[3] = get_uint4_nt_t<true>(crow + t + 16);
+    q[4] = get_uint4_nt_t<true>(crow + t + 48);
     sc[0] = srow[t]; sc[1] = srow[t + 32]; sc[2] = srow[t + 64]; sc[3] = srow[t + 16]; sc[4] = srow[t + 48];
     dh[0] = drow[kb]; dh[1] = drow[kb + 4]; dh[2] = drow[kb + 8]; dh[3] = drow[kb + 2]; dh[4] = drow[kb + 6];
     for (int e = e0; e < e1; e += GRP_NC) {
@@ -438,15 +478,23 @@ int g_nib_variant = -1;   // native_expert_nib_set_variant (the bench / parity);
 // STRATA_NIB_GU_PROTO: unset / 0 = off (the S / P skeleton per format); 1 (or 31) = gu-proto 31 (the activations staged
 // once per two row blocks with 16-byte loads, the production row dot).  Read once.
 int nib_gu_proto_env() {
-    static const int v = [] {
+    static std::atomic<int> cache{-1};
+    int val = cache.load(std::memory_order_relaxed);
+    if (val < 0) {
         const char* e = std::getenv("STRATA_NIB_GU_PROTO");
-        int id = e != nullptr ? std::atoi(e) : 0;
+        int id = 0;
+        if (e != nullptr && e[0] != '\0') {
+            char* end = nullptr;
+            const long parsed = std::strtol(e, &end, 10);
+            if (end != e) id = static_cast<int>(parsed);
+        }
         if (id == 1) id = 31;
         if (id != 31) id = 0;
         if (id != 0) std::fprintf(stderr, "native_expert_grouped: STRATA_NIB_GU_PROTO: 4-bit gate/up kernel gu-proto %d\n", id);
-        return id;
-    }();
-    return v;
+        val = id;
+        cache.store(val, std::memory_order_relaxed);
+    }
+    return val;
 }
 
 #endif
@@ -669,7 +717,7 @@ __global__ void STRATA_NIB_LB(256, 4) nib_rev_fill_kernel() {
 // byte); item 0 writes d.
 template<int TG>
 __device__ __forceinline__ void nib_gguf_item(uint8_t* blk, int ib, const uint8_t* __restrict__ slot, int row, int k) {
-    const uint4 q4 = *(const uint4*) (slot + nibk::code_off(row, k));
+    const uint4 q4 = get_uint4_nt_t<true>(reinterpret_cast<const uint4*>(slot + nibk::code_off(row, k)));
     const uint32_t w[4] = { q4.x, q4.y, q4.z, q4.w };
     const uint32_t sc = slot[nibk::scale_off(row, k)];
     if (ib == 0) {
@@ -819,7 +867,7 @@ __global__ void STRATA_NIB_LB(256, 4) nib_hash_kernel(const unsigned long long* 
     const uint64_t n16 = bytes / 16, nw = (bytes + 3) / 4;
     uint64_t h = 0;
     for (uint64_t q = (uint64_t) blockIdx.x * blockDim.x + threadIdx.x; q < n16; q += (uint64_t) gridDim.x * blockDim.x) {
-        const uint4 v = ((const uint4*) p)[q];
+        const uint4 v = get_uint4_nt_t<true>(reinterpret_cast<const uint4*>(p) + q);
         const uint32_t i = (uint32_t) (4 * q);
         h += (uint64_t) (v.x ^ i) * nibk::kHashMul + (uint64_t) (v.y ^ (i + 1)) * nibk::kHashMul +
              (uint64_t) (v.z ^ (i + 2)) * nibk::kHashMul + (uint64_t) (v.w ^ (i + 3)) * nibk::kHashMul;
@@ -830,13 +878,13 @@ __global__ void STRATA_NIB_LB(256, 4) nib_hash_kernel(const unsigned long long* 
             for (uint64_t b = 4 * i; b < 4 * i + 4 && b < bytes; ++b) w |= (uint32_t) p[b] << (8 * (b - 4 * i));
             h += (uint64_t) (w ^ (uint32_t) i) * nibk::kHashMul;
         }
-    h = iq_dpp_sum_u64(h);
+    h = nib_wave32_sum_u64(h);
     __shared__ __align__(16) uint64_t s_h[8];
     if ((threadIdx.x & 31) == 0) s_h[threadIdx.x >> 5] = h;
     iq_sync_lds();
     if (threadIdx.x < 32) {
         uint64_t t = (threadIdx.x < (blockDim.x >> 5)) ? s_h[threadIdx.x] : 0ull;
-        t = iq_dpp_sum_u64(t);
+        t = nib_wave32_sum_u64(t);
         if (threadIdx.x == 0) atomicAdd(out + blockIdx.y, (unsigned long long) t);
     }
 }

@@ -42,13 +42,13 @@ static void compare(hipStream_t s, int cols, std::array<int, 3> type, std::array
     NativeMmvqProjection p[3]{};
     for (int i = 0; i < count; ++i) {
         const size_t bytes = native_mmvq_weight_bytes(type[i], n_in, rows[i]);
-        const int block = type[i] == 8 ? 34 : type[i] == 12 ? 144 : 176;
+        const size_t block = native_mmvq_weight_bytes(type[i], type[i] <= 8 ? 32 : 256, 1);
         std::vector<unsigned char> data(bytes);
         for (auto& b : data) b = static_cast<unsigned char>(rng());
         // Finite FP16 d (also dmin in Q4_K and Q5_K), not random NaN/Inf patterns.
         for (size_t j = 0; j < bytes; j += block) {
-            data[j + 1] = 0x20;
-            if (type[i] != 8) data[j + 3] = 0x1c;
+            data[j + (type[i] == 14 ? block - 1 : 1)] = 0x20;
+            if (type[i] == 12 || type[i] == 13) data[j + 3] = 0x1c;
         }
         w[i].alloc(bytes);
         check(hipMemcpy(w[i].ptr, data.data(), bytes, hipMemcpyHostToDevice));
@@ -105,12 +105,15 @@ int main(int argc, char** argv) {
         check(hipStreamDestroy(s));
         return 0;
     }
-    for (int c : {2,3,4}) {
+    for (int c = 2; c <= 8; ++c) {
+        for (int t : {2,6,8,12,13,14}) {
+            compare(s, c, {t,t,t}, {5,1,129}, 7);
+            compare(s, c, {t,t,t}, {512,512,0}, 3);
+        }
+        if (c > 4) continue;
         for (int t : {8,12,13}) {
             compare(s, c, {t,t,t}, {8192,4096,0}, 3);
             compare(s, c, {t,t,t}, {512,512,8192}, 7);
-            compare(s, c, {t,t,t}, {512,512,0}, 3);
-            compare(s, c, {t,t,t}, {5,1,129}, 7);
         }
         compare(s, c, {13,8,13}, {5,7,9}, 5);
         compare(s, c, {13,8,8}, {5,7,9}, 6);

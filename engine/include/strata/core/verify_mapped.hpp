@@ -45,6 +45,29 @@ inline void copy_commit_ranges(const int* rows, int S, int64_t stride, int32_t* 
     flush();
 }
 
+// Capture each active slot's tail before the index append on the same
+// stream. batch_rows_error guarantees disjoint runs within the group.
+template <typename Source>
+inline void copy_tail_snapshots(const int* rows, int first, int end, int64_t layers, int64_t layer,
+                                int64_t width, float* dst, Source source, void* stream) {
+    using namespace strata::kernels;
+    if (width <= 0) return;
+    MappedCopy batch[8];
+    int n = 0;
+    auto flush = [&] {
+        if (n == 1)
+            copy_from_mapped(static_cast<float*>(batch[0].dst), static_cast<const float*>(batch[0].src), width, stream);
+        else if (n) copy_from_mapped_multi(batch, n, stream);
+        n = 0;
+    };
+    for (int t = first; t < end; ++t) {
+        if (t != first && rows[t] == rows[t - 1]) continue;
+        batch[n++] = {dst + (static_cast<size_t>(rows[t]) * layers + layer) * width, source(t), width};
+        if (n == 8) flush();
+    }
+    flush();
+}
+
 // Launch once on the original input stream. On branched graphs the token
 // transfer stays before the fork and is deliberately absent here.
 inline void copy_window_inputs(int T, int64_t mt, int64_t nh, int64_t nkv, int64_t iq, int64_t step_count,

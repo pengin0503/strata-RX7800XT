@@ -380,9 +380,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
         const float* hin = hand_in_ + (size_t) hrow0 * HB;   // the group's rows: [R][bo][inj] contiguous
         // the overlapped split: this graph was launched before the previous stage finished - wait for its hand-off
         if (hflag_in_d_ != nullptr && !batch_rec_) wait_handoff(hflag_in_d_, 1u, herr_d_, g_split_wait_ns, cs);
-        copy_from_mapped(R_, hin, (int64_t) T * HC * N, cs);
-        copy_from_mapped(bo_, hin + (size_t) T * HC * N, (int64_t) T * N, cs);
-        copy_from_mapped(inj2_, hin + (size_t) T * (HC + 1) * N, (int64_t) T * HC, cs);
+        const MappedCopy handoff[] = {
+            {R_, hin, T * HC * N},
+            {bo_, hin + T * HC * N, T * N},
+            {inj2_, hin + T * (HC + 1) * N, T * HC},
+        };
+        copy_from_mapped_multi(handoff, 3, cs);
     } else if (const NativeEmbed* ne = native_embed()) {       // plan v0.3 P6: the GGUF-form table
         ne->gather_dev(tok_, T, emb_, cs);
         broadcast_streams(emb_, R_, N, (int) HC, T, cs);
@@ -425,7 +428,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
     }
 
     // Window-invariant flags, strides, and device/env queries hoisted out of per-layer recording loops.
-    const bool native_expert_layout = strata::kernels::cpu::expert_layout().native;
+    const bool native_experts_active = strata::kernels::cpu::expert_layout().native;
     const size_t q8_row_bytes = (size_t) (N / 32) * 36;
     const int ple_batch_mode = vr_env_ple_batch_mode();
     const bool ple_batch_env = (ple_batch_mode != 0);
@@ -566,10 +569,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
             const auto* q8_down_p = (const uint8_t*) wd[half]->hc_q8;
             const auto* q8_up_p = (const uint8_t*) wu[half]->hc_q8;
             const auto* q8_inj_p = (const uint8_t*) wi[half]->hc_q8;
-            const float s_down_v = wd[half]->q8_scale;
-            const float s_up_v = wu[half]->q8_scale;
+            const float* s_down_v = wd[half]->q8_scale;
+            const float* s_up_v = wu[half]->q8_scale;
             const bool write_q8 = qcnt_ != nullptr;
-            const bool write_q8_nat = write_q8 && half != 0 && native_expert_layout;
+            const bool write_q8_nat = write_q8 && half != 0 && native_experts_active;
             for (int t = tb; t < te; ++t) {
                 FusedGrArgs& a = fa[t - tb];
                 float* r_ptr = Rt(t);
@@ -608,27 +611,29 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
             strata::kernels::df2_tap_rows(xm, tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N, nt * N, N, 1, n, cs);
         }
 #endif
-        bool il_ready = false;   // xil_ holds xq_'s interleaved copy (reset whenever xq_ is rewritten)
+        // Group-local scratch starts at row zero. Only persistent inputs/outputs use tb.
+        auto* const group_q8 = xq_;
+        bool il_ready = false;   // xil_ holds group_q8's interleaved copy (reset whenever group_q8 is rewritten)
         auto quant_in = [&](const float* x, int n_in) {
 #if !defined(STRATA_USE_HIP)
             if (qil_enabled && n >= 2 && n <= 4) {
-                strata::kernels::native_quantize_q8_1_il(x, xq_, xil_, n_in, n, cs);
+                strata::kernels::native_quantize_q8_1_il(x, group_q8, xil_, n_in, n, cs);
                 il_ready = true;
                 return;
             }
 #endif
-            native_quantize_q8_1(x, xq_, n_in, n, cs);
+            native_quantize_q8_1(x, group_q8, n_in, n, cs);
             il_ready = false;
         };
         auto mm = [&](const WeightRef* w, float* out, int n_in, int n_out) {
             if (mmvq_il && strata::kernels::native_mmvq_il_supported(w->native_type, n, n_out)) {
                 if (!il_ready && n >= 2) {   // one column reads the plain q8_1 blocks
-                    strata::kernels::native_q8_1_interleave(xq_, xil_, n_in, n, cs);
+                    strata::kernels::native_q8_1_interleave(group_q8, xil_, n_in, n, cs);
                     il_ready = true;
                 }
-                strata::kernels::native_mmvq_il(w->native_type, w->native_data, xq_, xil_, out, n_in, n_out, n, cs);
+                strata::kernels::native_mmvq_il(w->native_type, w->native_data, group_q8, xil_, out, n_in, n_out, n, cs);
             } else {
-                native_mmvq(w->native_type, w->native_data, xq_, out, n_in, n_out, n, cs);
+                native_mmvq(w->native_type, w->native_data, group_q8, out, n_in, n_out, n, cs);
             }
         };
         try {

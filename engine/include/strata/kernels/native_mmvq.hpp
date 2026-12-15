@@ -44,6 +44,12 @@ void native_mmvq_set_b6_rows(int mode);
 void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols,
                           void* stream);
 
+/// Try the gfx1101 vector Q8_1 path for disjoint attention, Q|gate and packed
+/// output buffers. The staging pointer is checked for the original quantizer's
+/// alignment but is never written. False means no launch and no output.
+bool try_qsa_gate_q8_1(const float* attn, const float* q_full, const float* staging, void* packed,
+                       int heads, int head_dim, int rows, void* stream);
+
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
                                  int n_in, int ncols, void* stream);
 

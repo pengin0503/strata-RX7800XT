@@ -8,8 +8,25 @@ bool qsa_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
 const bool nat_qsa = native_qsa_enabled();
 const bool nat_rope = native_rope_enabled();
 const auto rscale = rope_scaling();
-const auto normalize_rotate = [&](float* data, const WeightRef* norm, int rows, int cols) {
+const auto normalize_rotate = [&](float* data, const WeightRef* norm, int rows, int cols,
+                                  const float* q_gate = nullptr) {
     try {
+        if (nat_qsa && nat_rope && native_norm_rope_usable(cols, (int) s.n_rot)) {
+            // Read the query half of each Q|gate row directly. The gate stays
+            // intact for the output projection. K and index queries run in place.
+            native_qsa_rms_norm_rope(q_gate ? q_gate : data, q_gate ? 2 * cols : cols,
+                                     (const float*) norm->data, data, rows, cols, (int) s.n_rot,
+                                     RMS_EPS, rscale, st.pos_dev, stream);
+            return true;
+        }
+        if (q_gate) {
+            const size_t bytes = (size_t) cols * sizeof(float);
+            if (cudaMemcpy2DAsync(data, bytes, q_gate, 2 * bytes, bytes, rows, cudaMemcpyDeviceToDevice,
+                                  (cudaStream_t) stream) != cudaSuccess) {
+                err = "qsa_layer: the q/gate split failed";
+                return false;
+            }
+        }
         if (nat_qsa) native_qsa_rms_norm_weighted(data, (const float*) norm->data, data, cols, rows, RMS_EPS, stream);
         else rms_norm_weighted(data, (const float*) norm->data, rows, cols, RMS_EPS, stream);
         if (nat_rope) native_rope_apply(data, data, rows, cols, (int) s.n_rot, rscale, st.pos_dev, stream);
@@ -45,16 +62,22 @@ if (!native_bf16_projections) f32_to_bf16_bulk(x, b.x_bf16, g.n_embd, stream);
 // local vector here would be captured as a dangling POINTER and replayed as garbage - see the note in
 // `layer.hpp`.  That is a silent failure, not a fault: the copy succeeds, the counts are wrong, and the
 // token that comes out is plausible.
-{        qsa_step_fill(st.host_step, pos, s);        for (int64_t h = 0; h < g.n_head; ++h) st.host_pos[h] = (int32_t) (pos_base + pos);
-        int32_t* m_step = nullptr;
-        int32_t* m_pos = nullptr;
-        if (g_publish_kernel && cudaHostGetDevicePointer((void**) &m_step, st.host_step, 0) == cudaSuccess &&
-            cudaHostGetDevicePointer((void**) &m_pos, st.host_pos, 0) == cudaSuccess) {
-            strata::kernels::copy_i32_from_mapped(st.step, m_step, strata::kernels::kStepCount, stream);
-            strata::kernels::copy_i32_from_mapped(st.pos_dev, m_pos, g.n_head, stream);
-        } else {
+{
+    const strata::kernels::QsaTokenLayout token(g.n_head);
+    qsa_step_fill(st.host_step, pos, s);
+    for (int64_t h = 0; h < g.n_head; ++h) st.host_pos[h] = (int32_t) (pos_base + pos);
+    int32_t* mapped = nullptr;
+    if (g_publish_kernel && cudaHostGetDevicePointer((void**) &mapped, st.host_pos, 0) == cudaSuccess) {
+        strata::kernels::copy_i32_from_mapped(st.pos_dev, mapped, token.words, stream);
+    } else {
         if (g_publish_kernel) (void) cudaGetLastError();
-        if (cudaMemcpyAsync(st.step, st.host_step, qsa_step_bytes(), cudaMemcpyHostToDevice,                            (cudaStream_t) stream) != cudaSuccess ||            cudaMemcpyAsync(st.pos_dev, st.host_pos, (size_t) g.n_head * 4, cudaMemcpyHostToDevice,                            (cudaStream_t) stream) != cudaSuccess) {            err = "qsa_layer: the step-state upload failed";            return false;        }        }    }
+        if (cudaMemcpyAsync(st.pos_dev, st.host_pos, token.words * sizeof(int32_t), cudaMemcpyHostToDevice,
+                            (cudaStream_t) stream) != cudaSuccess) {
+            err = "qsa_layer: the step-state upload failed";
+            return false;
+        }
+    }
+}
 // ---- 3. the indexer's RAW key
 project_bf16(x, b.x_bf16, (const uint16_t*) w_idxk->data, b.idx_raw, g.n_embd, g.idx_key_dim, false, stream);
 // ---- 4. K and V, in Q8_K, then norm and rotate K only
@@ -106,10 +129,7 @@ if (st.kv_q4) {
 // S4 code plane with a Q8_0 activation.  Both are "a quantized activation", both produce a plausible
 // vector, and the difference is 0.6-1.4%.
 if (!gemv_quantized(*w_attnq, p_q, f_q, b.x_q8_0, b.x_q8k, b.q_full, g.n_embd, g.n_head * 2 * g.head_dim,                        {v, "attn_q.weight"}, stream, err, x, w_attnv->native_data && w_attnq->native_data)) return false;
-// `per_head[:, :head_dim]` - the FIRST half of each head's 2*head_dim block, copied out contiguously so
-// the norm and the rotation see whole rows.  A 2-D copy is a memcpy node, which captures (`pinned_capture`
-// case A) and needs no kernel.
-if (cudaMemcpy2DAsync(b.qcur, (size_t) g.head_dim * 4, b.q_full, (size_t) g.head_dim * 2 * 4,                          (size_t) g.head_dim * 4, (size_t) g.n_head, cudaMemcpyDeviceToDevice,                          (cudaStream_t) stream) != cudaSuccess) {        err = "qsa_layer: the q/gate split failed";        return false;    }    if (!normalize_rotate(b.qcur, w_qn, (int) g.n_head, (int) g.head_dim)) return false;
+if (!normalize_rotate(b.qcur, w_qn, (int) g.n_head, (int) g.head_dim, b.q_full)) return false;
 // ---- 7. the indexer's query, then norm and rotate it
 project_bf16(x, b.x_bf16, (const uint16_t*) w_idxq->data, b.q_idx, g.n_embd, g.idx_q_heads * g.idx_key_dim,
              false, stream);
@@ -158,21 +178,30 @@ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
     }
     if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(b.attn, g.n_head, stream);   // the output back: H is self-inverse
     dump_slot(dump, g, layer, b.attn, (uint64_t) 2 * g.n_embd + 2 * g.hc,                            (uint64_t) g.n_head * g.head_dim, stream);    {        const uint64_t vs = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim +                            (uint64_t) 2 * g.n_head_kv * g.head_dim;        dump_slot(dump, g, layer, (const float*) b.v_scratch, vs,                            (uint64_t) g.n_head_kv * g.head_dim / 2, stream);        dump_slot(dump, g, layer, (const float*) b.ids, vs + (uint64_t) g.n_head_kv * g.head_dim / 2, 4, stream);        dump_slot(dump, g, layer, (const float*) st.step,                            vs + (uint64_t) g.n_head_kv * g.head_dim / 2 + 4, 4, stream);    }
-// ---- 9. Gate the attention output before its projection. Native CUDA keeps F32
-// sigmoid/multiply arithmetic and uses Q8_1 for the native quantized projection.
-// The canonical fallback retains its prior FP64 gate and Q8_K projection.
+// ---- 9. Native output projection consumes the gate directly in Q8_1.
+bool packed_gate = false;
 try {
-    if (nat_qsa) native_qsa_gate_apply(b.attn, b.q_full, b.attn32, (int) g.n_head, (int) g.head_dim, stream);
-    else qsa_gate_apply_f32(b.attn, b.q_full, s, b.attn32, stream);
+    if (nat_qsa) {
+        if (w_attno->native_data && w_attno->ne0 == g.n_head * g.head_dim && w_attno->ne1 == g.n_embd)
+            packed_gate = try_qsa_gate_q8_1(b.attn, b.q_full, b.attn32, w_attno->native_q8_1,
+                                            (int) g.n_head, (int) g.head_dim, 1, stream);
+        if (!packed_gate)
+            native_qsa_gate_apply(b.attn, b.q_full, b.attn32, (int) g.n_head, (int) g.head_dim, stream);
+    } else {
+        qsa_gate_apply_f32(b.attn, b.q_full, s, b.attn32, stream);
+    }
 } catch (const std::exception& error) { err = v.name("qsa_gate") + ": " + error.what(); return false; }
-    if (!w_attno->native_data) quantize_q8_K(b.attn32, b.attn_q8k, g.n_head * g.head_dim, stream);
-    if (w_attno->native_data) {
+if (w_attno->native_data) {
     if (!gemv_quantized(*w_attno, p_o, f_o, nullptr, b.attn_q8k, out,
-        g.n_head * g.head_dim, g.n_embd, {v, "attn_output.weight"}, stream, err, b.attn32)) return false;
+                        g.n_head * g.head_dim, g.n_embd, {v, "attn_output.weight"}, stream, err,
+                        b.attn32, packed_gate)) return false;
 } else {
+    quantize_q8_K(b.attn32, b.attn_q8k, g.n_head * g.head_dim, stream);
     s_gemv_q8k_split(b.attn_q8k, p_o.codes, p_o.scales, p_o.offset, out,
                     g.n_head * g.head_dim, g.n_embd, f_o, stream);
-}    return true;}
+}
+return true;
+}
 // ================================ THE DOORBELL ================================
 namespace {}
 // namespace

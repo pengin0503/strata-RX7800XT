@@ -21,6 +21,8 @@
 #include <stdexcept>
 #include <string>
 
+#include "native_qsa_gate.cuh"
+
 namespace strata::kernels {
 namespace {
 std::atomic<bool> enabled{false};
@@ -94,8 +96,7 @@ __global__ void gate(const float* attn, const float* __restrict__ q_full, float*
     if (i >= total) return;
     const std::size_t head = i / dim, channel = i % dim;
     const float raw = q_full[head * 2 * dim + dim + channel];
-    const float sigmoid = isfinite(raw) ? (1.0f / (1.0f + expf(-raw))) : (raw > 0.0f ? 1.0f : 0.0f);
-    output[i] = attn[i] * sigmoid;
+    output[i] = qsa_gate_value(attn[i], raw);
 }
 
 std::size_t elements(int cols, int rows) {

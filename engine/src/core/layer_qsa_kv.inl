@@ -248,8 +248,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     n += (uint64_t) p.pooled_rows * s.idx_dim * 4;                             // pooled
     n += 16;                                                                   // block_pos
     if (with_rope) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;          // cos + sin tables
-    n += strata::kernels::qsa_step_bytes() + 16;                               // counts and aligned attention status
-    n += (uint64_t) s.n_head * 4;                                              // pos_dev
+    n += strata::kernels::QsaTokenLayout(s.n_head).words * sizeof(int32_t) + 16; // token input + status
     return align_up16(n) + 256;
 }
 
@@ -279,7 +278,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     bool host_via_register = false;
     uint64_t host_bytes_added = 0;
     auto rollback_init = [&]() {
-        if (st.host_step != nullptr) { (void) cudaFreeHost(st.host_step); st.host_step = nullptr; }
+        st.host_step = nullptr;  // interior pointer into host_pos
         if (st.host_pos != nullptr) { (void) cudaFreeHost(st.host_pos); st.host_pos = nullptr; }
         if (st.host_cpu_base != nullptr) {
             kv_host_free(st.host_cpu_base, host_bytes_added, host_via_register);
@@ -382,20 +381,20 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.cos_tab = c.take<float>((uint64_t) max_cells * (s.n_rot / 2));
         st.sin_tab = c.take<float>((uint64_t) max_cells * (s.n_rot / 2));
     }
-    st.step = c.take<int32_t>((uint64_t) strata::kernels::kStepCount);
+    const strata::kernels::QsaTokenLayout token(s.n_head);
+    st.pos_dev = c.take<int32_t>(token.words);
+    st.step = st.pos_dev + token.step_offset;
     st.attention_status = c.take<int32_t>(1);
-    st.pos_dev = c.take<int32_t>((uint64_t) s.n_head);
-    // the pinned staging the uploads copy FROM - see the note on `host_step` in the header
     st.host_step = nullptr;
     st.host_pos = nullptr;
-    if (strata::core::host_alloc_guarded((void**) &st.host_step, strata::kernels::qsa_step_bytes() + sizeof(int32_t),
-                      cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-        strata::core::host_alloc_guarded((void**) &st.host_pos, (size_t) s.n_head * 4, cudaHostAllocMapped | cudaHostAllocPortable) !=
-            cudaSuccess) {
+    if (strata::core::host_alloc_guarded((void**) &st.host_pos, (token.words + 1) * sizeof(int32_t),
+                                         cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         rollback_init();
-        return 0;   // the caller sees a zero byte count; a half-built state is worse than none
+        return 0;
     }
-    st.host_step[strata::kernels::kStepCount] = 0;
+    // Initialize padding once. Replays update only the active fields.
+    std::memset(st.host_pos, 0, (token.words + 1) * sizeof(int32_t));
+    st.host_step = st.host_pos + token.step_offset;
     // KV streaming: the authoritative K/V of every cell, pinned and device-mapped, in the identity layout
     st.host = strata::kernels::KvHostPools{};
     st.host_cpu_base = nullptr;

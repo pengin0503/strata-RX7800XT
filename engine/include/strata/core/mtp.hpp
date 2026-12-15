@@ -275,7 +275,7 @@ private:
     /// hyper-connection read (R_, inj_, mixed_) and the K/V appended.
     bool record_front(int T, int row0, cudaStream_t cs, std::string& err);
     /// The rest for row 0 at step row `step_row`: the attention from the q projection, the MLP, the final mixer,
-    /// the head, the draft and its probability.  Needs row 0's R_, inj_ and mixed_ (its q8_1 rows in xq_).
+    /// the head, the draft and its probability.  Needs row 0 of R_, inj_ and the packed attention input xq_.
     bool record_rest(int step_row, cudaStream_t cs, std::string& err);
     // STRATA_BATCH_MTP_FUSED=1: lazy staging, multi-slot front/rest recording, and LRU graph cache
     bool ensure_batch_mtp_buffers(std::string& err);
@@ -285,7 +285,10 @@ private:
                            std::string& err);
     bool capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu, QsaState* const* states_cu, int n_acc,
                              QsaState* const* states_acc, cudaGraphExec_t& out_exec, std::string& err);
-    void norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs);
+    enum class HeadKind { Key, Query };
+    void project_kv(int tokens, cudaStream_t cs);
+    void prepare_heads(HeadKind kind, int tokens, const int32_t* positions, QsaState* const* states, cudaStream_t cs);
+    void project_attention_output(int tokens, cudaStream_t cs);
     bool capture_prefill(int T, std::string& err);
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
     bool capture_round(int T, bool coupled, std::string& err);

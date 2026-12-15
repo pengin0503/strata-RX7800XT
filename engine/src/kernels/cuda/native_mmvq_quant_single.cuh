@@ -245,6 +245,38 @@ __global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gat
     if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
 }
 
+__device__ __forceinline__ void store_q81_vec4(float4 v, Q81Block* y, int blk, int sub, bool active) {
+    const float local_max = fmaxf(fmaxf(0.0f, fabsf(v.x)), fmaxf(fabsf(v.y), fmaxf(fabsf(v.z), fabsf(v.w))));
+    const float local_sum = (v.x + v.y) + (v.z + v.w);
+    const float amax = warp_max_sub8(local_max);
+    const float sum = warp_sum_sub8(local_sum);
+    if (!active) return;
+    const float d = q8_1_finite(amax / 127.0f);
+    const uint32_t q0 = static_cast<uint8_t>(q8_1_quant(v.x, d, amax));
+    const uint32_t q1 = static_cast<uint8_t>(q8_1_quant(v.y, d, amax));
+    const uint32_t q2 = static_cast<uint8_t>(q8_1_quant(v.z, d, amax));
+    const uint32_t q3 = static_cast<uint8_t>(q8_1_quant(v.w, d, amax));
+    reinterpret_cast<uint32_t*>(y[blk].qs)[sub] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+    if (sub == 0) y[blk].ds = q8_1_ds(d, sum);
+}
+
+template <int HD>
+__launch_bounds__(QUANT_THREADS, STRATA_MMVQ_MIN_BLOCKS_HIP4)
+__global__ void qsa_gate_vec4_kernel(const float* __restrict__ attn, const float* __restrict__ q_full,
+                                     Q81Block* __restrict__ y, int n_blocks) {
+    // Each head fills an integral number of Wave32 groups (128 floats).
+    // No lane exits while a neighbour still needs its shuffle.
+    const int tid = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
+    if ((tid >> 3) >= n_blocks) return;
+    const int head = tid / (HD / 4);
+    const size_t gate_index = size_t(tid) + size_t(head + 1) * (HD / 4);
+    const float4 a = reinterpret_cast<const float4*>(attn)[tid];
+    const float4 g = reinterpret_cast<const float4*>(q_full)[gate_index];
+    const float4 v = make_float4(qsa_gate_value(a.x, g.x), qsa_gate_value(a.y, g.y),
+                                 qsa_gate_value(a.z, g.z), qsa_gate_value(a.w, g.w));
+    store_q81_vec4(v, y, tid >> 3, tid & 7, true);
+}
+
 // RDNA3 Wave32 float4-vectorized Q8_1 quantization: 8 lanes per 32-element block (4 blocks/Wave32),
 // 128-bit coalesced float4 loads, 3-op DPP row_xmask(4/2/1) absmax+sum (zero permlanex16), packed uint32_t qs store.
 __launch_bounds__(QUANT_THREADS, STRATA_MMVQ_MIN_BLOCKS_HIP4)
@@ -259,18 +291,7 @@ __global__ void native_quantize_q8_1_vec4_kernel(const float* x_, Q81Block* y_, 
     const int sub = tid & 7;
     const bool active = blk < n_blocks;
     const float4 v = active ? reinterpret_cast<const float4*>(x + std::size_t(blk) * Q8K)[sub] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    const float local_max = fmaxf(fmaxf(0.0f, fabsf(v.x)), fmaxf(fabsf(v.y), fmaxf(fabsf(v.z), fabsf(v.w))));
-    const float local_sum = (v.x + v.y) + (v.z + v.w);
-    const float amax = warp_max_sub8(local_max);
-    const float sum = warp_sum_sub8(local_sum);
-    if (!active) return;
-    const float d = q8_1_finite(amax / 127.0f);
-    const uint32_t q0 = static_cast<uint8_t>(q8_1_quant(v.x, d, amax));
-    const uint32_t q1 = static_cast<uint8_t>(q8_1_quant(v.y, d, amax));
-    const uint32_t q2 = static_cast<uint8_t>(q8_1_quant(v.z, d, amax));
-    const uint32_t q3 = static_cast<uint8_t>(q8_1_quant(v.w, d, amax));
-    reinterpret_cast<uint32_t*>(y[blk].qs)[sub] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
-    if (sub == 0) y[blk].ds = q8_1_ds(d, sum);
+    store_q81_vec4(v, y, blk, sub, active);
 }
 
 __launch_bounds__(QUANT_THREADS, STRATA_MMVQ_MIN_BLOCKS_HIP4)

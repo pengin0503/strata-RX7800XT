@@ -187,11 +187,9 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
     const int32_t* step = step_ + row0 * 4;
     const int32_t* pos = pos_ + row0 * NH;
     // --mtp-q4: each projection's format and weights for this pass (Q8_0 unless the Q4_0 copies exist)
-    int wt_fc_embedding, wt_fc_hidden, wt_k_proj, wt_v_proj;
+    int wt_fc_embedding, wt_fc_hidden;
     const void* wp_fc_embedding = wq("fc_embedding.weight", wt_fc_embedding);
     const void* wp_fc_hidden = wq("fc_hidden.weight", wt_fc_hidden);
-    const void* wp_k_proj = wq("self_attn.k_proj.weight", wt_k_proj);
-    const void* wp_v_proj = wq("self_attn.v_proj.weight", wt_v_proj);
     try {
         // ---- the two input branches
         const WeightRef* we = wt_->find("token_embd.weight");
@@ -249,31 +247,12 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         g_mp.stamp(3, cs);
         // ---- attention: K/V into the layer's own cache
         if (!q8_attn) native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
-        native_mmvq(wt_k_proj, wp_k_proj, xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
-        native_mmvq(wt_v_proj, wp_v_proj, xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
+        project_kv(T, cs);
         // #783 PR-d (stuchapin909): the T tokens' K norm, K/V rotation and K/V append each run once over all T rows
         // (every row is independent; the rope keeps its per-token positions). STRATA_NO_BATCH_KV_STEP=1 appends per token.
         const char* no_batch_kv_env = std::getenv("STRATA_NO_BATCH_KV_STEP");
         const bool no_batch_kv = no_batch_kv_env != nullptr && no_batch_kv_env[0] != '\0' && no_batch_kv_env[0] != '0';
-        // #783 PR-f (stuchapin909): the per-head RMSNorm and the rope fused (bit-identical to the pair, rope_parity
-        // check 6; STRATA_NO_NORM_ROPE=1 keeps the two; off on HIP until its parity check passes). K rows of one token
-        // are consecutive in `pos`, tokens are NH apart, so a one-token window is the fusable case.
-        const bool fuse_nr = native_rope_enabled() && native_norm_rope_usable((int) HD, (int) s.n_rot);
-        if (T == 1 && fuse_nr) {
-            native_qsa_rms_norm_rope(kcur_, (int) HD, f32("self_attn.k_norm.weight"), kcur_, (int) NKV, (int) HD,
-                                     (int) s.n_rot, EPS, rope_scaling(), pos, cs);
-        } else {
-            native_qsa_rms_norm_weighted(kcur_, f32("self_attn.k_norm.weight"), kcur_, (int) HD, (int) (T * NKV), EPS, cs);
-            for (int t = 0; t < T; ++t) {
-                float* kc = kcur_ + (size_t) t * (size_t) NKV * (size_t) HD;
-                if (native_rope_enabled()) native_rope_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, rope_scaling(), pos + t * NH, cs);
-                else rope_neox_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, st_.cos_tab, st_.sin_tab, pos + t * NH, cs);
-            }
-        }
-        if (st_.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0, and INT8 with STRATA_KV_ROT=1
-            fwht256_inplace_cuda(kcur_, (int64_t) T * NKV, cs);
-            fwht256_inplace_cuda(vcur_, (int64_t) T * NKV, cs);
-        }
+        prepare_heads(HeadKind::Key, T, pos, nullptr, cs);
         // stored in the state's own format (#293 appended rotated INT8 K/V as Q4_0, into pools INT8 never has)
         if (!no_batch_kv && st_.kv_q4)
             kv_append_q4_steps(st_.k_q4, st_.v_q4, st_.page_table, step, 4, T, kcur_, vcur_, s, cs, &st_.host);
@@ -300,12 +279,75 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
     return true;
 }
 
-void MtpDrafter::norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs) {
+void MtpDrafter::project_kv(int tokens, cudaStream_t cs) {
     using namespace strata::kernels;
-    const QsaShapes s = shapes_of(*g_);
-    native_qsa_rms_norm_weighted(data, gamma, data, cols, rows, EPS, cs);
-    if (native_rope_enabled()) native_rope_apply(data, data, rows, cols, (int) s.n_rot, rope_scaling(), p, cs);
-    else rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st_.cos_tab, st_.sin_tab, p, cs);
+    const int width = (int) g_->n_embd;
+    const int rows = (int) (g_->n_head_kv * g_->head_dim);
+    NativeMmvqProjection kv[] = {{0, rows, nullptr, kcur_}, {0, rows, nullptr, vcur_}};
+    kv[0].weights = wq("self_attn.k_proj.weight", kv[0].type);
+    kv[1].weights = wq("self_attn.v_proj.weight", kv[1].type);
+    const unsigned done = tokens > 1 && kv[0].type == kv[1].type
+        ? native_mmvq_fused(kv, 2, xq_, width, tokens, cs) : 0;
+    for (int i = 0; i < 2; ++i)
+        if (!(done & (1u << i)))
+            native_mmvq(kv[i].type, kv[i].weights, xq_, kv[i].y, width, rows, tokens, cs);
+}
+
+// Single-session and slot batches have the same projection layout. Only the
+// fallback RoPE tables and the subsequent KV append depend on slot ownership.
+void MtpDrafter::prepare_heads(HeadKind kind, int tokens, const int32_t* positions,
+                                QsaState* const* states, cudaStream_t cs) {
+    using namespace strata::kernels;
+    const bool query = kind == HeadKind::Query;
+    const int pitch = (int) g_->n_head;
+    const int heads = query ? pitch : (int) g_->n_head_kv;
+    const int dim = (int) g_->head_dim, rot = (int) shapes_of(*g_).n_rot;
+    const int rows = tokens * heads;
+    float* dst = query ? qcur_ : kcur_;
+    const float* gamma = f32(query ? "self_attn.q_norm.weight" : "self_attn.k_norm.weight");
+    const bool native = native_rope_enabled();
+    if (native && native_norm_rope_usable(dim, rot)) {
+        const RopePositionLayout layout = tokens > 1 && heads != pitch
+            ? RopePositionLayout{heads, pitch} : RopePositionLayout{};
+        native_qsa_rms_norm_rope(query ? qfull_ : dst, query ? 2 * dim : dim, gamma, dst,
+                                 rows, dim, rot, EPS, rope_scaling(), positions, cs, layout);
+    } else {
+        if (query) {
+            const size_t bytes = (size_t) dim * sizeof(float);
+            if (cudaMemcpy2DAsync(dst, bytes, qfull_, 2 * bytes, bytes, rows, cudaMemcpyDeviceToDevice, cs) != cudaSuccess)
+                throw std::runtime_error("Q/gate split failed");
+        }
+        native_qsa_rms_norm_weighted(dst, gamma, dst, dim, rows, EPS, cs);
+        if (native && heads == pitch) {
+            native_rope_apply(dst, dst, rows, dim, rot, rope_scaling(), positions, cs);
+        } else {
+            for (int t = 0; t < tokens; ++t) {
+                float* row = dst + (size_t) t * heads * dim;
+                const int32_t* pos = positions + (size_t) t * pitch;
+                if (native) native_rope_apply(row, row, heads, dim, rot, rope_scaling(), pos, cs);
+                else {
+                    const auto& state = states ? *states[t] : st_;
+                    rope_neox_apply(row, row, heads, dim, rot, state.cos_tab, state.sin_tab, pos, cs);
+                }
+            }
+        }
+    }
+    if (st_.kv_rot) {
+        fwht256_inplace_cuda(dst, rows, cs);
+        if (!query) fwht256_inplace_cuda(vcur_, rows, cs);
+    }
+}
+
+void MtpDrafter::project_attention_output(int tokens, cudaStream_t cs) {
+    using namespace strata::kernels;
+    const int heads = (int) g_->n_head, dim = (int) g_->head_dim;
+    int type;
+    const void* weights = wq("self_attn.o_proj.weight", type);
+    if (!try_qsa_gate_q8_1(attn_, qfull_, attn32_, xq_, heads, dim, tokens, cs)) {
+        native_qsa_gate_apply(attn_, qfull_, attn32_, tokens * heads, dim, cs);
+        native_quantize_q8_1(attn32_, xq_, heads * dim, tokens, cs);
+    }
+    native_mmvq(type, weights, xq_, bo_, heads * dim, (int) g_->n_embd, tokens, cs);
 }
 
 bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
@@ -324,26 +366,12 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     const int32_t* step = step_ + step_row * 4;
     const int32_t* pos = pos_ + step_row * NH;
     // --mtp-q4: the q and o projections' format and weights (Q8_0 unless the Q4_0 copies exist)
-    int wt_q_proj, wt_o_proj;
+    int wt_q_proj;
     const void* wp_q_proj = wq("self_attn.q_proj.weight", wt_q_proj);
-    const void* wp_o_proj = wq("self_attn.o_proj.weight", wt_o_proj);
-    const bool fuse_nr = native_rope_enabled() && native_norm_rope_usable((int) HD, (int) s.n_rot);   // #783 PR-f
     try {
         // ---- dense attention over every cell
         native_mmvq(wt_q_proj, wp_q_proj, xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
-        // all T tokens' q rows at once (the rows of token t sit at pos[t * NH ..], so row r reads pos[r])
-        if (fuse_nr) {
-            native_qsa_rms_norm_rope(qfull_, (int) (2 * HD), f32("self_attn.q_norm.weight"), qcur_, (int) (T * NH),
-                                     (int) HD, (int) s.n_rot, EPS, rope_scaling(), pos, cs);
-        } else {
-            if (cudaMemcpy2DAsync(qcur_, (size_t) HD * 4, qfull_, (size_t) HD * 2 * 4, (size_t) HD * 4,
-                                  (size_t) (T * NH), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
-                err = "mtp: q split failed";
-                return false;
-            }
-            norm_rope(qcur_, f32("self_attn.q_norm.weight"), (int) (T * NH), (int) HD, pos, cs);
-        }
-        if (st_.kv_rot) fwht256_inplace_cuda(qcur_, (int64_t) T * NH, cs);
+        prepare_heads(HeadKind::Query, T, pos, nullptr, cs);
         g_mp.stamp(5, cs);
         const QsaAttnPools pools = qsa_attn_pools(st_);
         if (floor_on_ && m_floor_ != nullptr)   // KVA: the window (or every cell) from the first real draft cell on
@@ -355,9 +383,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
         if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
         g_mp.stamp(6, cs);
-        native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
-        native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
-        native_mmvq(wt_o_proj, wp_o_proj, xq_, bo_, (int) (NH * HD), (int) N, T, cs);
+        project_attention_output(T, cs);
         g_mp.stamp(7, cs);
         // ---- the MLP hyper-connection (the attention write folded in)
         const bool qfuse_hc = mtp_qfuse_hc_on();

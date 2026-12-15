@@ -9,6 +9,20 @@
 
 > **Cold-Start Entry Point**: Starting a fresh coding-agent session on Ubuntu (`~/Strata`) with zero prior chat history? Start with [`AGENTS.md`](../AGENTS.md), run `python3 tools/agy_context_pack.py --compact` (or `bash tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh`), and follow this runbook. For copy-paste Japanese prompts, see [`AGY_LINUX_COLDSTART_PLAYBOOK.md`](AGY_LINUX_COLDSTART_PLAYBOOK.md). For **ASUS TUF GAMING B650-PLUS WIFI** BIOS & permanent DP 1.4 swap steps, see [`ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md`](ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md). For Wave 5 `~/Strata` bring-up & Priority 1→5 auto-pipeline, see [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md). For 5-pillar Zero-Config Auto-Tuner ("おまかせ / Auto" mode), see [`STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md`](STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md).
 
+## Pending gfx1101 validation for QSA and MTP
+
+Use the full HIP build directory in `$BUILD`. These changes have no RX 7800 XT measurements yet.
+
+```bash
+cmake --build "$BUILD" --target verify_parity gr_parity rope_parity mmvq_fused_parity
+STRATA_Q81_VEC4=1 STRATA_QSA_GATE_Q8=1 "$BUILD/verify_parity" --selftest --require-gate --bench
+STRATA_QSA_GATE_Q8=0 "$BUILD/verify_parity" --selftest
+STRATA_Q81_VEC4=0 "$BUILD/verify_parity" --selftest
+STRATA_NORM_ROPE=1 ctest --test-dir "$BUILD" -R '^(gr_parity|rope_parity|mmvq_fused_off|mmvq_fused_parity_ts[01])$' --output-on-failure
+```
+
+The required gate check compares all six packed Q8_1 outputs with two separate launches. The benchmark times both orders for 24 heads. `STRATA_QSA_GATE_Q8=0` restores the two-stage gate on gfx1101. The single-token norm/RoPE path respects `STRATA_NO_NORM_ROPE=1`. Neither switch reverts the staging layout or MTP row reuse. Compare the complete branch against its base with the same Swift weights, 95K draft vocabulary, context, seed and power limits. Compare generated IDs and acceptance counts with graph replay both on and off before interpreting throughput. Include short JA, code and the 32K needle workload.
+
 ## Current Records — Swift, Linux display, 2026-12-13
 
 The [measured ledger](RX7800XT_MEASURED_LEDGER.md) records the Swift baseline at `ee5cd1799`: stock `auto` power, `15360 MiB` display cap, `--spec 3 --kv int8 --resident-experts`, direct PLE Q8_0, no OS swap or unintended spill. Use the same model artifacts, prompts and settings in both arms.

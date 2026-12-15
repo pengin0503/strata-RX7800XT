@@ -458,11 +458,14 @@ copy_i32_from_mapped_kernel(int32_t* __restrict__ dst, const volatile int32_t* s
 
 struct MappedCopies { MappedCopy c[8]; };
 
+template <bool Compact>
 __global__ void STRATA_EW_LAUNCH_BOUNDS(THREADS, 4)
-copy_from_mapped_multi_kernel(MappedCopies a) {
-    const MappedCopy c = a.c[blockIdx.y];
-    const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t st = (int64_t) gridDim.x * blockDim.x;
+copy_from_mapped_multi_kernel(MappedCopies a, MappedGrid grid) {
+    MappedGrid::Slice slice{(int) blockIdx.y, (int) blockIdx.x, (int) gridDim.x};
+    if constexpr (Compact) slice = grid.locate((int) blockIdx.x);
+    const MappedCopy c = a.c[slice.copy];
+    const int64_t i0 = (int64_t) slice.local * blockDim.x + threadIdx.x;
+    const int64_t st = (int64_t) slice.width * blockDim.x;
     if ((c.words & 3) == 0 && ((uintptr_t) c.dst & 15u) == 0u && ((uintptr_t) c.src & 15u) == 0u) {
         const volatile float4* s = (const volatile float4*) c.src;
         for (int64_t i = i0; i < (c.words >> 2); i += st) ((float4*) c.dst)[i] = const_cast<const float4*>(s)[i];
@@ -642,14 +645,20 @@ void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
         return;
     }
     MappedCopies a{};
-    int64_t most = 0;
+    MappedGrid grid{};
+    int widest = 0;
     for (int i = 0; i < n; ++i) {
         a.c[i] = copies[i];
-        if (copies[i].words > most) most = copies[i].words;
+        const int start = grid.total;
+        grid.add(i, copies[i].words);
+        if (grid.total - start > widest) widest = grid.total - start;
     }
-    const int64_t units = (most + 3) / 4;
-    const unsigned bx = (unsigned) ((units + 255) / 256 < 32 ? (units + 255) / 256 : 32);
-    copy_from_mapped_multi_kernel<<<dim3(bx < 1 ? 1 : bx, (unsigned) n), THREADS, 0, (cudaStream_t) stream>>>(a);
+    if (!grid.total) return;
+    // Keep the direct 2-D dispatch for equal sizes, especially tiny inputs.
+    if (grid.total == widest * n)
+        copy_from_mapped_multi_kernel<false><<<dim3(widest, n), THREADS, 0, (cudaStream_t) stream>>>(a, grid);
+    else
+        copy_from_mapped_multi_kernel<true><<<grid.total, THREADS, 0, (cudaStream_t) stream>>>(a, grid);
     check_launch("copy_from_mapped_multi");
 }
 

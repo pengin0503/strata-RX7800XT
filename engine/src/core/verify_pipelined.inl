@@ -322,6 +322,7 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
         if (q != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(q); return false; }
     }
     prepare_verify_commit_words(h_commit_, max_t_, n_keep, last_pos0_, false);
+    h_commit_[2 + max_t_] = last_t_;   // window token count for the PLE history reconstruction
     std::atomic_thread_fence(std::memory_order_seq_cst);
 #if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
     strata_store_fence();
@@ -346,4 +347,3 @@ void Verifier::absorb_stats(Verifier& o) {
     prof_windows_ += o.prof_windows_;
     o.prof_windows_ = 0;
 }
-

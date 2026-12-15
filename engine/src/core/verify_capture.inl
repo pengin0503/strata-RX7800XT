@@ -218,7 +218,6 @@ bool Verifier::capture_commit(std::string& err) {
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
-    const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
     if (ss_ != nullptr && ss_->alesha_loop != nullptr && ss_->alesha_loop->is_active() &&
         (alesha_a_prelude_ == nullptr || alesha_s_prev_ == nullptr)) {
         const size_t buf_bytes = static_cast<size_t>(max_t_) *
@@ -239,7 +238,7 @@ bool Verifier::capture_commit(std::string& err) {
     }
     bool ok = true;
     try {
-        copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cs_);
+        copy_i32_from_mapped(commit_, m_commit_, 3 + MT, cs_);
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
         // engine-latency (STRATA_COMMIT_BATCH, default on; =0 keeps the per-layer loop): every GDN layer's conv history and
@@ -333,7 +332,8 @@ bool Verifier::capture_commit(std::string& err) {
                 ++qsa_index;
             }
         }
-        if (ok && ss.ple.ready() && ple_stage()) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cs_);
+        if (ok && ss.ple.ready() && ple_stage())
+            ple_history_restore(ss.ple.hist, hist_snap_, commit_, commit_ + 2 + MT, cs_);
     } catch (const std::exception& e) {
         err = std::string("verify commit: ") + e.what();
         ok = false;
@@ -538,6 +538,4 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, VerifyPrela
     prelaunched_ = T;
     return true;
 }
-
-
 

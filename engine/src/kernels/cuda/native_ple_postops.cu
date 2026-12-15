@@ -385,6 +385,33 @@ __global__ void __launch_bounds__(256, 4) history_batch_snap_kernel(float* __res
     }
 }
 
+// Keep only the row each step discards. The final window history stays in `history`, so the commit side can
+// rebuild any accepted prefix from these rows and the final state. `base` is the window-global index of this
+// token group's first row; global row 0 has no discarded predecessor to record.
+__global__ void __launch_bounds__(256, 4) history_batch_evict_kernel(float* __restrict__ history,
+                                                                     const float* __restrict__ normalized, int T,
+                                                                     float* __restrict__ evicted, int base) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= D) return;
+    float h0[HISTORY];
+#pragma unroll
+    for (int r = 0; r < HISTORY; ++r) h0[r] = history[size_t(c) * HISTORY + r];
+    if (evicted != nullptr) {
+        for (int t = 0; t < T; ++t) {
+            const int global = base + t;
+            if (global <= 0) continue;
+            const int p = t - HISTORY;
+            const float v = p >= 0 ? normalized[size_t(p) * D + c] : h0[t];
+            evicted[size_t(global - 1) * D + c] = v;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < HISTORY; ++r) {
+        const int p = r + T - HISTORY;
+        history[size_t(c) * HISTORY + r] = p >= 0 ? normalized[size_t(p) * D + c] : h0[r + T];
+    }
+}
+
 struct Span { const void* p; size_t bytes; size_t alignment; };
 bool overlaps(Span a, Span b) {
     const auto x = reinterpret_cast<uintptr_t>(a.p), y = reinterpret_cast<uintptr_t>(b.p);
@@ -472,5 +499,30 @@ void native_ple_postops_batch(float* key, float* hidden, const float* value, flo
 void native_ple_postops_batch_snap(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
                                    float* query_norm, float* gated, float* gate, int T, float* snap, void* stream) {
     native_ple_postops_batch_impl<true>(key, hidden, value, history, w, query_norm, gated, gate, T, snap, stream);
+}
+
+void native_ple_postops_batch_evict(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
+                                    float* query_norm, float* gated, float* gate, int T, float* evicted,
+                                    int base, void* stream) {
+    if (!stream || T <= 0 || base < 0 || !key || !hidden || !value || !history || !query_norm || !gated || !gate ||
+        ((T > 1 || base > 0) && !evicted) || !w.norm_key || !w.norm_query || !w.norm_conv || !w.conv1d_f16)
+        throw std::invalid_argument("native PLE postops batch (eviction log): null input, empty batch, or bad base");
+    if (size_t(T) * H > std::numeric_limits<unsigned>::max() ||
+        (size_t(T) * D + 255) / 256 > std::numeric_limits<unsigned>::max())
+        throw std::invalid_argument("native PLE postops batch (eviction log): batch size overflows grid dimensions");
+    auto st = static_cast<cudaStream_t>(stream);
+    const unsigned rows = unsigned(size_t(T) * H);
+    const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
+    rms_rep_pair_kernel<true><<<dim3(rows, 2), 1024, 0, st>>>(
+        key, w.norm_key, key, hidden, w.norm_query, query_norm, N, NG_RMS_EPS);
+    gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
+    broadcast_rms_kernel<true><<<rows, 1024, 0, st>>>(
+        value, gate, w.norm_conv, gated, query_norm, N, NG_RMS_EPS);
+    if (universal_fused_act_enabled())
+        conv_residual_batch_kernel<true><<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
+    else
+        conv_residual_batch_kernel<false><<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
+    history_batch_evict_kernel<<<unsigned((D + 255) / 256), 256, 0, st>>>(history, query_norm, T, evicted, base);
+    launch_check();
 }
 } // namespace strata::kernels

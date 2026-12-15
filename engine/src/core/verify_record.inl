@@ -526,7 +526,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
             }
             // STRATA_DF_PLE (opt-in: STRATA_DF_PLE=1): the window's post-projection steps in one pass, bitwise the per-token loop
             // below (the norms divide at run time as its norms do; the history advances token by token), which also
-            // writes the commit's history snapshots.  Scratch: layer 0's expert rows, combined by now, and the
+            // writes the commit's compact eviction log.  Scratch: layer 0's expert rows, combined by now, and the
             // hyper-connection read's `lo_`, which the read below rewrites.
             // ple_post_env is hoisted to window scope via vr_env_df_ple().
             const bool ple_post = ple_batch_kv && ple_post_env && !batch_rec_;
@@ -543,8 +543,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
                                              N, HC, cs);
                     else
                         for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
-                    native_ple_postops_batch_snap(xn_ + (size_t) tb * HC * N, Rt(tb), z_ + (size_t) tb * N, ss.ple.hist,
-                                                  ss.ple.w, qn, gated, pgate, n, hist_snap_ + (size_t) tb * HS, cs);
+                    native_ple_postops_batch_evict(xn_ + (size_t) tb * HC * N, Rt(tb), z_ + (size_t) tb * N, ss.ple.hist,
+                                                   ss.ple.w, qn, gated, pgate, n, hist_snap_, tb, cs);
                 } catch (const std::exception& e) {
                     err = std::string("verify PLE (window): ") + e.what();
                     return false;
@@ -564,12 +564,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
                     } else {
                         ple_block(ple_ + t * N, Rt(t), hist, pw, po, ss.ple.scratch, cs);
                     }
-                    ple_history_advance(hist, normalized, cs);
+                    if (batch_rec_) {
+                        ple_history_advance(hist, normalized, cs);   // batch commits use the full per-row snapshots
+                    } else {
+                        ple_history_advance_evict(hist, normalized,
+                                                  t > 0 ? hist_snap_ + (size_t) (t - 1) * NG_HC_DIM : nullptr, cs);
+                    }
                 } catch (const std::exception& e) {
                     err = std::string("verify PLE: ") + e.what();
                     return false;
                 }
-                if (!keep_rows) copy_from_mapped(hist_snap_ + (size_t) t * HS, hist, HS, cs);
+                if (!keep_rows && batch_rec_)
+                    copy_from_mapped(hist_snap_ + (size_t) t * HS, hist, HS, cs);
             }
             pending = false;
         }

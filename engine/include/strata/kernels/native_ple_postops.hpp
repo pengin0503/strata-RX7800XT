@@ -42,4 +42,12 @@ void native_ple_postops_batch(float* key, float* hidden, const float* value, flo
 void native_ple_postops_batch_snap(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
                                    float* query_norm, float* gated, float* gate, int T, float* snap, void* stream);
 
+/// The verify window's compact history log variant: same arithmetic as native_ple_postops_batch_snap, but
+/// instead of T full snapshots it writes only the evicted row for each global token position t in [base, base+T),
+/// skipping t=0, to `evicted` at (t-1)*NG_HC_DIM. The final window history remains in `history` and is
+/// reconstructed at commit with ple_history_restore from ple.hpp.
+void native_ple_postops_batch_evict(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
+                                    float* query_norm, float* gated, float* gate, int T, float* evicted,
+                                    int base, void* stream);
+
 } // namespace strata::kernels

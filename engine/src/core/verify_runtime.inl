@@ -217,6 +217,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
         // a one-token window has advanced the state itself (record_window): no commit graph. (Not with STRATA_QFUSE: its windows
         // do not self-commit, see `self_commit` there - skipping the commit here left the GDN state and the indexer tail one token behind.)
     } else {
+        h_commit_[2 + max_t_] = last_t_;   // window token count for the PLE history reconstruction
 #if defined(__linux__) && defined(STRATA_USE_HIP)
         std::atomic_thread_fence(std::memory_order_release);
 #else
@@ -290,5 +291,4 @@ bool Verifier::wait_commit(std::string& err) {
     }
     return next_ == nullptr || next_->wait_commit(err);
 }
-
 

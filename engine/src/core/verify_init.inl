@@ -445,7 +445,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             mb.take(T * 4, h_tok_, m_tok_);
             mb.take(T * strata::kernels::kStepCount * 4, h_step_, m_step_);
             mb.take(T * (NH + NKV + IQ) * 4, h_pos_, m_pos_);
-            mb.take((2 + T) * 4 + 16, h_commit_, m_commit_);
+            mb.take((3 + T) * 4 + 16, h_commit_, m_commit_);
             mb.take(T * N * 4, h_ple_, m_ple_);
             mb.take(T * 4 + 16, h_out_, m_out_);
             mb.take((size_t) strata::kernels::kVerifyLongT * strata::kernels::kNonfiniteBlocks * 4, h_nf_, m_nf_);
@@ -756,7 +756,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // ---- the device arena: the same sequence counted, then carved (coalescing all small scratch cudaMallocs)
     auto carve = [&](Bump& b) {
         tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(T * strata::kernels::kStepCount);
-        pos_ = b.take<int32_t>(T * (NH + NKV + IQ)); commit_ = b.take<int32_t>(2 + T);
+        pos_ = b.take<int32_t>(T * (NH + NKV + IQ)); commit_ = b.take<int32_t>(3 + T);
         ple_ = b.take<float>(T * N); emb_ = b.take<float>(T * N); R_ = b.take<float>(T * HC * N);
         mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
         inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
@@ -898,4 +898,3 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 }
 
 const float* Verifier::final_R(int t) const { return R_ + (size_t) t * (size_t) (g_->hc * g_->n_embd); }
-

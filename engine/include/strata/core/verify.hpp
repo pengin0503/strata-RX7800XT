@@ -14,7 +14,8 @@
 // `commit(n_keep)` then makes the first `n_keep` tokens permanent: the GDN conv history and recurrent state are
 // advanced by replaying those tokens from inputs the window stored, the indexer's key tail is restored from a
 // snapshot and the accepted keys re-appended (a rejected key can land in a slot the current block still needs),
-// and the PLE history is set to its snapshot after token n_keep-1.  K/V cells past the accepted prefix are simply
+// and the PLE history is reconstructed as of token n_keep-1 from the window's final history and compact eviction
+// log (batch windows retain their full per-row snapshots).  K/V cells past the accepted prefix are simply
 // overwritten when those positions are processed again, before any query can read them.
 //
 // Requires the default native decode configuration (native projections, fused GR, fused GDN, fast attention and
@@ -712,7 +713,8 @@ private:
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T
     int32_t* h_step_ = nullptr;  int32_t* m_step_ = nullptr;    // T * kStepCount
     int32_t* h_pos_ = nullptr;   int32_t* m_pos_ = nullptr;     // T * n_head
-    int32_t* h_commit_ = nullptr; int32_t* m_commit_ = nullptr; // [n_keep, n_keep-1, pos_0 .. pos_{T-1}]
+    // [0]=n_keep, [1]=n_keep-1, [2..2+max_t-1]=positions, [2+max_t]=this window's token count
+    int32_t* h_commit_ = nullptr; int32_t* m_commit_ = nullptr;
     float* h_ple_ = nullptr;     float* m_ple_ = nullptr;       // T * n_embd
     int32_t* h_out_ = nullptr;   int32_t* m_out_ = nullptr;     // T argmax ids
     // STRATA_TAP_FILE (off by default; nothing is allocated or captured without it): the DFlash2 experiment's hook.
@@ -822,6 +824,8 @@ private:
     uint8_t* arg_scratch_ = nullptr;   ///< argmax_rows' partials and counters
     int32_t* one_ = nullptr;           ///< device {1}: the n_keep of a one-token window, which commits itself
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
+    // Batch windows store T full NG_HIST-row snapshots; single-slot windows store the compact (T-1)-row eviction
+    // log at the front of the same allocation (see ple_history_restore).
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
 };

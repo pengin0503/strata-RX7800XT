@@ -18,6 +18,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate  # noqa: E402
@@ -212,11 +213,12 @@ SWIFT_EFFORT_TEMPLATE = """{%- set effort = 'off' if enable_thinking is defined 
 class SwiftQwen4Effort(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        from strata_tokenizer import BYTE_TO_UNICODE, Tokenizer
+
         p = os.environ.get("STRATA_TEST_SWIFT_QWEN4_HEADER")
         if p:
             sys.path.insert(0, str(ROOT / "tools"))
             from gguf_reader import GGUFFile
-            from strata_tokenizer import Tokenizer
             with open(p, "rb") as source:
                 digest = hashlib.sha256(source.read(11_006_688)).hexdigest()
             if digest != "d2c4988b56c1358e503a79285542a9aec42cccf75aac7ea907590e14b0bf7d61":
@@ -225,8 +227,11 @@ class SwiftQwen4Effort(unittest.TestCase):
             cls.tok = Tokenizer._from_gguf_metadata(md)
             template = md["tokenizer.chat_template"]
         else:
-            cls.tok = ByteTokenizer()
-            cls.tok.pre = "qwen4"
+            # Keep the native count-only tokenizer and its prompt cache in this
+            # test even when the original vocab/template is not available.
+            tokens = [BYTE_TO_UNICODE[b] for b in range(256)]
+            tokens.extend(("<|im_start|>", "<|im_end|>", "<think>", "</think>"))
+            cls.tok = Tokenizer(tokens, [], [1] * 256 + [3, 3, 4, 4], pre="qwen4")
             template = SWIFT_EFFORT_TEMPLATE
         work = tempfile.TemporaryDirectory()
         cls.addClassCleanup(work.cleanup)
@@ -259,6 +264,42 @@ class SwiftQwen4Effort(unittest.TestCase):
                 self.assertIn(f"Reasoning effort is set to {want}.", prompt)
                 self.assertEqual(prompt.rstrip().endswith("</think>"), want == "off")
         self.assertEqual(self.post("/v1/chat/completions", {"messages": MSG, "reasoning_effort": "huge"}), 400)
+
+    def test_anthropic_count_matches_swift_messages_without_storing_a_prompt(self):
+        def post_json(path, body):
+            req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as reply:
+                self.assertEqual(reply.status, 200)
+                return json.load(reply)
+
+        def count(body):
+            entries = self.svc.prompts.entries
+            before = entries.copy()
+            previous_prompt = self.engine.last_prompt
+            # Full encoding and then taking len() would still count correctly,
+            # but defeats the point of the endpoint's count-only fast path.
+            with patch.object(self.svc.prompts, "encode", side_effect=AssertionError("unexpected full prompt encode")):
+                result = post_json("/v1/messages/count_tokens", body)["input_tokens"]
+            self.assertIs(self.svc.prompts.entries, entries)
+            self.assertEqual(entries, before)
+            self.assertIs(self.engine.last_prompt, previous_prompt)
+            return result
+
+        self.assertTrue(self.svc.qwen4_effort)
+        for effort, expected in (("medium", "high"), ("high", "high"), ("xhigh", "xhigh")):
+            with self.subTest(effort=effort):
+                body = {"model": "swift", "max_tokens": 50, "output_config": {"effort": effort},
+                        "messages": [{"role": "user", "content": f"日本語で `<think>` を説明して: {effort}"}]}
+                n = count(body)
+                usage = post_json("/v1/messages", body)["usage"]
+                engine_count = len(self.engine.last_prompt)
+                self.assertEqual(n, engine_count)
+                self.assertEqual(n, sum(usage.get(k, 0) for k in
+                                        ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")))
+                self.assertIn(f"Reasoning effort is set to {expected}.", self.tok.decode(self.engine.last_prompt))
+                self.assertGreater(len(self.svc.prompts.entries), 0)
+                self.assertEqual(count(body), n)  # warm, exact prompt hit, still no store or engine call
 
     def test_qwen4_vocabulary_alone_does_not_change_a_legacy_template(self):
         tok = ByteTokenizer()

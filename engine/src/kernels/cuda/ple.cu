@@ -81,14 +81,52 @@ bool overlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
     return aa < bb ? bb - aa < a_bytes : aa - bb < b_bytes;
 }
 
+__device__ __forceinline__ void history_shift_column(float* column, const float* normalized, int channel) {
+#pragma unroll
+    for (int row = 0; row + 1 < NG_HIST; ++row) column[row] = column[row + 1];
+    column[NG_HIST - 1] = __ldg(normalized + channel);
+}
+
+// Ordinary decode and prefill keep their two-argument launch and never test an eviction pointer.
 STRATA_PLE_LAUNCH_BOUNDS(THREADS, 4)
 __global__ void history_advance_kernel(float* __restrict__ history, const float* __restrict__ normalized) {
     const int channel = blockIdx.x * blockDim.x + threadIdx.x;
     if (channel >= NG_HC_DIM) return;
+    history_shift_column(history + (size_t) channel * NG_HIST, normalized, channel);
+}
+
+STRATA_PLE_LAUNCH_BOUNDS(THREADS, 4)
+__global__ void history_advance_evict_kernel(float* __restrict__ history, const float* __restrict__ normalized,
+                                             float* __restrict__ evicted) {
+    const int channel = blockIdx.x * blockDim.x + threadIdx.x;
+    if (channel >= NG_HC_DIM) return;
+    float* column = history + (size_t) channel * NG_HIST;
+    evicted[channel] = column[0];
+    history_shift_column(column, normalized, channel);
+}
+
+// Rebuild the history of the accepted prefix from the window's final history and compact eviction log.
+// One thread owns all rows of a channel; loading before storing keeps the in-place rewrite well-defined.
+STRATA_PLE_LAUNCH_BOUNDS(THREADS, 4)
+__global__ void history_restore_kernel(float* __restrict__ history, const float* __restrict__ evicted,
+                                       const int32_t* __restrict__ keep_dev,
+                                       const int32_t* __restrict__ window_tokens_dev) {
+    const int channel = blockIdx.x * blockDim.x + threadIdx.x;
+    if (channel >= NG_HC_DIM) return;
+    const int keep = *keep_dev;
+    const int window_tokens = *window_tokens_dev;
+    if (keep < 1 || window_tokens < 1 || keep > window_tokens) return;
+    float rows[NG_HIST];
+#pragma unroll
+    for (int row = 0; row < NG_HIST; ++row) {
+        int index = 0;
+        const bool from_evicted = ple_history_restore_source(keep, row, window_tokens, index);
+        rows[row] = from_evicted ? evicted[(size_t) index * NG_HC_DIM + channel]
+                                 : history[(size_t) channel * NG_HIST + index];
+    }
     float* column = history + (size_t) channel * NG_HIST;
 #pragma unroll
-    for (int row = 0; row + 1 < NG_HIST; ++row) column[row] = column[row + 1];
-    column[NG_HIST - 1] = __ldg(normalized + channel);
+    for (int row = 0; row < NG_HIST; ++row) column[row] = rows[row];
 }
 
 __device__ __forceinline__ double bf16_pair_dot(uint32_t xb, uint32_t wb) {
@@ -322,6 +360,36 @@ void ple_history_advance(float* hist, const float* normalized, void* stream) {
         throw std::invalid_argument("ple_history_advance: history and normalized input overlap");
     history_advance_kernel<<<(NG_HC_DIM + THREADS - 1) / THREADS, THREADS, 0, (cudaStream_t) stream>>>(hist, normalized);
     ck(cudaGetLastError(), "history advance launch");
+}
+
+void ple_history_advance_evict(float* hist, const float* normalized, float* evicted, void* stream) {
+    if (hist == nullptr || normalized == nullptr)
+        throw std::invalid_argument("ple_history_advance_evict: null history or normalized input");
+    if (!stream) throw std::invalid_argument("ple_history_advance_evict: explicit stream required");
+    if (overlap(hist, (size_t) NG_HIST * NG_HC_DIM * sizeof(float),
+                normalized, (size_t) NG_HC_DIM * sizeof(float)) ||
+        overlap(hist, (size_t) NG_HIST * NG_HC_DIM * sizeof(float), evicted, (size_t) NG_HC_DIM * sizeof(float)))
+        throw std::invalid_argument("ple_history_advance_evict: history overlaps normalized input or eviction log");
+    const auto cs = (cudaStream_t) stream;
+    const unsigned blocks = (NG_HC_DIM + THREADS - 1) / THREADS;
+    if (evicted)
+        history_advance_evict_kernel<<<blocks, THREADS, 0, cs>>>(hist, normalized, evicted);
+    else
+        history_advance_kernel<<<blocks, THREADS, 0, cs>>>(hist, normalized);  // first token has nothing to log
+    ck(cudaGetLastError(), "history advance with eviction launch");
+}
+
+void ple_history_restore(float* history, const float* evicted, const int32_t* keep,
+                         const int32_t* window_tokens, void* stream) {
+    if (history == nullptr || evicted == nullptr || keep == nullptr || window_tokens == nullptr)
+        throw std::invalid_argument("ple_history_restore: null history, eviction log, or selector");
+    if (!stream) throw std::invalid_argument("ple_history_restore: explicit stream required");
+    if (overlap(history, (size_t) NG_HIST * NG_HC_DIM * sizeof(float),
+                evicted, (size_t) NG_HIST * NG_HC_DIM * sizeof(float)))
+        throw std::invalid_argument("ple_history_restore: history and eviction log overlap");
+    history_restore_kernel<<<(NG_HC_DIM + THREADS - 1) / THREADS, THREADS, 0, (cudaStream_t) stream>>>(
+        history, evicted, keep, window_tokens);
+    ck(cudaGetLastError(), "history restore launch");
 }
 
 bool ple_block_available() {

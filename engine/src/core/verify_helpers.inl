@@ -190,6 +190,28 @@ inline int64_t select_long_at() {
     return at;
 #endif
 }
+// QSA select variant for a single-slot window with contiguous positions: 2 when every visible cell is below the
+// selection width (the identity path needs no indexer query or block scores), 1 for the long-context select,
+// else 0. `cap` is qsa_selection_width(kTopkMaxCells, shapes).
+inline bool verify_dense_qsa_candidate() {
+#if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
+    static const bool enabled = env_opt_bool("STRATA_VERIFY_QSA_DENSE") == 1;
+    if (!enabled) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    static strata::core::PerDeviceFlag<> gfx1101;
+    return gfx1101.get(dev, [](int d) {
+        cudaDeviceProp p{};
+        return cudaGetDeviceProperties(&p, d) == cudaSuccess && strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101");
+    });
+#else
+    return false;
+#endif
+}
+inline int verify_select_variant(int64_t pos0, int T, int64_t cap, bool dense_on) {
+    if (dense_on && strata::kernels::qsa_dense_contiguous_window(pos0, T, cap)) return 2;
+    return (select_long_on() && pos0 + T >= select_long_at()) ? 1 : 0;
+}
 // STRATA_QFUSE_HC: hyper-connection read writes consumer q8_1 image (opt-in or via STRATA_DECODE_MEGA_FUSE on gfx1101; gfx12 default).
 inline bool g_qfuse_hc() {
 #if defined(STRATA_USE_HIP)
@@ -737,4 +759,3 @@ const int64_t g_test_drop = [] {
     return e != nullptr ? (int64_t) std::atoll(e) : (int64_t) 0;
 }();
 }  // namespace
-

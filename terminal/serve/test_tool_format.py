@@ -155,6 +155,19 @@ class UnknownPreTokenizerAtStart(unittest.TestCase):
             self.assertIn("the model's tokenizer (", err.getvalue())
             self.assertNotIn("Traceback", err.getvalue())
 
+    def test_pack_load_returns_the_pre_tokenizer_and_a_working_tokenizer(self):
+        from serve import server
+        with tempfile.TemporaryDirectory() as d:
+            t = Path(d) / "tokenizer"
+            t.mkdir()
+            (t / "vocab.json").write_text(json.dumps({"a": 0, "b": 1, "ab": 2}), encoding="utf-8")
+            (t / "merges.txt").write_text("a b", encoding="utf-8")
+            (t / "token_type.json").write_text(json.dumps([1, 1, 1]), encoding="utf-8")
+            (t / "tokenizer.json").write_text(json.dumps({"pre": "qwen35", "special_ids": {}}), encoding="utf-8")
+            tok, pre = server._load_tokenizer_files(t)
+            self.assertEqual(pre, "qwen35")
+            self.assertEqual(tok.encode("ab"), [2])
+
 
 class Golden(unittest.TestCase):
     def check(self, cls_for_case, cases):
@@ -183,6 +196,65 @@ class Golden(unittest.TestCase):
 
     def test_xml_form_is_not_changed_by_the_json_parser_existing(self):
         self.check(OutputParser, GOLDEN["xml"])
+
+
+class LongRawToolArgument(unittest.TestCase):
+    TOOLS = [{"name": "write_config",
+              "parameters": {"type": "object", "properties": {"config": {"type": "object"}}}}]
+
+    def events(self, raw, chunk, recover=False):
+        p = OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True, recover=recover)
+        events = []
+        for i in range(0, len(raw), chunk):
+            events += p.feed(raw[i:i + chunk])
+        events += p.finish()
+        return [(e.kind, e.text, e.call.name if e.call else None, e.call.arguments if e.call else None)
+                for e in events]
+
+    def test_raw_scan_does_not_copy_held_value_before_finding_a_closer(self):
+        p = OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True, recover=False)
+        p.feed('<tool_call>\n<function=write_config>\n<parameter=config>\n{"rows":[')
+        self.assertEqual(p.ss, "raw")
+
+        class CountingBuffer(str):
+            sliced = 0
+
+            def __getitem__(self, key):
+                found = super().__getitem__(key)
+                if isinstance(key, slice):
+                    self.sliced += len(found)
+                return found
+
+        # Watch the real raw scan in a paused streaming call. The append is
+        # untouched; only the unnecessary copy of its entire pending value
+        # should disappear before any possible closer has arrived.
+        pending = p.buf = CountingBuffer(p.buf + " " * 8192)
+        self.assertEqual(p._scan(), [])
+        self.assertEqual(pending.sliced, 0)
+        events = p.feed("]}\n</parameter>\n</function>\n</tool_call>") + p.finish()
+        calls = [e.call.arguments for e in events if e.kind == "tool_call"]
+        self.assertEqual(calls, [{"config": {"rows": []}}])
+
+    def test_long_non_string_argument_is_independent_of_chunking(self):
+        payload = json.dumps({"rows": [{"n": i, "text": "abcdefghij" * 4} for i in range(200)]})
+        raw = ("<tool_call>\n<function=write_config>\n<parameter=config>\n" + payload +
+               "\n</parameter>\n</function>\n</tool_call>")
+        whole = self.events(raw, len(raw))
+        for chunk in (4, 7, 64):
+            with self.subTest(chunk=chunk):
+                self.assertEqual(self.events(raw, chunk), whole)
+        calls = [e for e in whole if e[0] == "tool_call"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][2], "write_config")
+        self.assertEqual(calls[0][3], {"config": json.loads(payload)})
+
+    def test_unclosed_raw_argument_finishes_like_the_whole_feed(self):
+        raw = ("<tool_call>\n<function=write_config>\n<parameter=config>\n"
+               '{"rows": [' + ",".join('{"n": %d}' % i for i in range(200)))
+        whole = self.events(raw, len(raw))
+        for chunk in (4, 13):
+            with self.subTest(chunk=chunk):
+                self.assertEqual(self.events(raw, chunk), whole)
 
 
 if __name__ == "__main__":

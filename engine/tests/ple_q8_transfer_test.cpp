@@ -27,7 +27,7 @@ struct Audit {
     float* residual;
     float* loan;
     int consumed, keys, values, calls, fail;
-    bool packed, native, lo, image;
+    bool packed, native, lo, image, recompute;
     uint16_t* key_image = nullptr;
 } a;
 
@@ -95,9 +95,12 @@ bool enqueue_dequant_q8_0(const uint8_t* raw, float* dst, int64_t n, void* cs) {
     std::copy_n(a.reference + a.consumed * N, n, dst);
     return true;
 }
-void native_ple_postops_batch(float*, float* r, const float* val, float*, const PleWeights&,
-                              float* qn, float*, float*, int nb, void* cs) {
+static void check_postops(float* key, float* r, const float* val, float* qn, float* gated,
+                          float* gate, int nb, void* cs, bool recompute) {
     assert(cs == &a && r == a.residual + a.consumed * D && a.values == 1 + int(a.lo));
+    assert(recompute == a.recompute && qn == key + nb * D && gate == val + nb * N);
+    if (recompute) assert(gated == nullptr && val == qn + nb * D);
+    else assert(gated == qn + nb * D && val == gated + nb * D);
     assert(val[0] == -100.0f && val[nb * N - 1] == -100.0f);
     if (a.image && a.native) {
         assert(reinterpret_cast<uint16_t*>(qn) == a.key_image);
@@ -106,20 +109,36 @@ void native_ple_postops_batch(float*, float* r, const float* val, float*, const 
     a.consumed += nb;
     a.keys = a.values = 0;
 }
+void native_ple_postops_batch(float* key, float* r, const float* val, float*, const PleWeights&,
+                              float* qn, float* gated, float* gate, int nb, void* cs) {
+    check_postops(key, r, val, qn, gated, gate, nb, cs, false);
+}
+void native_ple_postops_batch_recompute(float* key, float* r, const float* val, float*, const PleWeights&,
+                                        float* qn, float* gate, int nb, void* cs) {
+    check_postops(key, r, val, qn, nullptr, gate, nb, cs, true);
+}
 void ple_block(const float*, const float*, const float*, const PleWeights&, PleOut&, void*, void*) { assert(false); }
 void ple_history_advance(float*, const float*, void*) { assert(false); }
 }
 
 int main() {
+    for (bool recompute : {false, true}) {
+        assert(ple_batch_token_bytes(true, recompute) - ple_batch_token_bytes(false, recompute) == uint64_t(N) * 2);
+        const uint64_t hi_only = 64 * ple_batch_token_bytes(false, recompute);
+        assert(ple_batch_budget_ok(hi_only, false, recompute));
+        assert(ple_batch_budget_ok(hi_only, true, recompute) == !recompute);
+    }
+    assert(ple_batch_token_bytes(false, false) - ple_batch_token_bytes(false, true) == uint64_t(D) * sizeof(float));
     std::vector<float> emb(T * N), raw(T * N, -1), residual(T * D);
     for (size_t i = 0; i < emb.size(); ++i) emb[i] = float(i % 251);
-    for (bool lo : {false, true}) for (bool native : {false, true}) for (int trial : {0, 1, 2, 3, 4}) {
+    for (bool recompute : {false, true}) for (bool lo : {false, true}) for (bool native : {false, true}) for (int trial : {0, 1, 2, 3, 4}) {
         const bool packed = trial != 0, image = trial >= 3, fail = trial == 2 || trial == 4;
-        const size_t bytes = 3 * ((3 * D + N + 4) * 4 + N * (lo ? 4 : 2) + 4096);
-        std::vector<float> scratch(bytes / 4);
+        const size_t bytes = 3 * (((recompute ? 2 : 3) * D + N + 4) * 4 + N * (lo ? 4 : 2) + 4096);
+        assert(bytes == 3 * ple_batch_token_bytes(lo, recompute));
+        std::vector<float> scratch(bytes / 4 + 4, -123.0f);
         Model m{reinterpret_cast<uint8_t*>(scratch.data()), bytes, packed ? raw.data() : emb.data(), residual.data(), lo};
         a = {reinterpret_cast<const uint8_t*>(raw.data()), emb.data(), residual.data(), nullptr,
-             0, 0, 0, 0, fail ? 2 : 0, packed, native, lo, image};
+             0, 0, 0, 0, fail ? 2 : 0, packed, native, lo, image, recompute};
         k::PleWeights pw{};
         pw.value_bf16 = &wv;
         if (native) pw.key_native_data = &wk;
@@ -128,7 +147,7 @@ int main() {
         double ms = 0;
         std::string err;
         PleImageStats stats;
-        bool ok = run_ple_block(m, nullptr, pw, nullptr, T, true, &a, pt, ms, err, packed, image || !packed, &stats);
+        bool ok = run_ple_block(m, nullptr, pw, nullptr, T, true, recompute, &a, pt, ms, err, packed, image || !packed, &stats);
         assert(ok == !fail && ok == err.empty());
         assert(a.calls == (!packed ? 0 : fail ? 2 : 3));
         assert(stats.expanded == (packed && !image ? (fail ? 1 : 3) : 0));
@@ -136,5 +155,6 @@ int main() {
         assert(stats.tokens == (!packed ? 0 : fail ? 3 : T));
         assert(a.consumed == (ok ? T : 3) && a.keys == 0 && a.values == 0);
         assert(std::all_of(raw.begin(), raw.end(), [](float f) { return f == -1; }));
+        assert(std::all_of(scratch.end() - 4, scratch.end(), [](float f) { return f == -123.0f; }));
     }
 }

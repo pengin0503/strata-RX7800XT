@@ -1,11 +1,13 @@
 """GPU-free, real protocol and stream tests, including slot/solo transitions."""
 import json
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from serve import server
 from serve.server import (ByteTokenizer, ChatTemplate, MockEngine, Service, StopMatcher, StrataEngine, ToolMarkupHold,
                           add_carry, answer_speed, carry_leg, prompt_tokens_seen, request_stats, request_timings)
 
@@ -240,3 +242,134 @@ class StreamCost(unittest.TestCase):
             self.assertEqual((sent, matcher.hit), ("aaba", "bc"))
         matcher = StopMatcher(["<stop>", "あい"])
         self.assertEqual("".join(matcher.push(t) for t in "abc<stxあ") + matcher.flush(), "abc<stxあ")
+
+
+class CoalesceWait(unittest.TestCase):
+    """S08: coalesce waits wake on arrivals, full capacity and cancellation."""
+
+    def engine(self):
+        e = StrataEngine("strata", [], lazy=True)
+        e.gen, e.batch = 5, 3
+        e.slot_busy, e.slot_claims = [True, False, False], {0}       # the leader owns slot 0
+        e.slot_held, e.sent = [[], [], []], []
+        e.slot_cv, e.arrivals, e.wait_lens, e.waiting = threading.Condition(), [], [], 0
+        e._send = e.sent.append
+        e.pick_slot = lambda prompt: next((b for b in range(e.batch) if not e.slot_busy[b]), None)
+        return e
+
+    @staticmethod
+    def waiter(prompt, cancel, at):
+        return [len(prompt), at, True, prompt, cancel]
+
+    def test_full_follower_capacity_ends_the_wait_before_its_deadline(self):
+        e = self.engine()
+        now = time.monotonic()
+        e.arrivals = [now, now]
+        e.wait_lens = [self.waiter([2] * 64, threading.Event(), now),
+                       self.waiter([3] * 64, threading.Event(), now)]
+        with mock.patch.multiple(server, COALESCE_PREFILL=3, COALESCE_MIN_REQS=2, COALESCE_WAIT_MS=500,
+                                 COALESCE_BURST_MS=1000, COALESCE_TOKENS=16384):
+            started = time.monotonic()
+            e._coalesce(threading.Event(), [1] * 40)
+            elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 0.10)
+        self.assertEqual(len(e.sent), 2)
+
+    def test_arrival_wakes_the_wait_early(self):
+        e = self.engine()
+        now = time.monotonic()
+        e.arrivals = [now]
+        e.wait_lens = [self.waiter([2] * 64, threading.Event(), now)]
+
+        def arrive():
+            with e.slot_cv:
+                e.arrivals.append(time.monotonic())
+                e.wait_lens.append(self.waiter([3] * 64, threading.Event(), time.monotonic()))
+                e.slot_cv.notify_all()
+
+        timer = threading.Timer(0.02, arrive)
+        timer.start()
+        try:
+            with mock.patch.multiple(server, COALESCE_PREFILL=3, COALESCE_MIN_REQS=2, COALESCE_WAIT_MS=500,
+                                     COALESCE_BURST_MS=1000, COALESCE_TOKENS=16384):
+                started = time.monotonic()
+                e._coalesce(threading.Event(), [1] * 40)
+                elapsed = time.monotonic() - started
+        finally:
+            timer.join()
+        self.assertLess(elapsed, 0.15)
+        self.assertEqual(len(e.sent), 2)
+
+    def test_cancellation_ends_the_wait_without_reserving_slots(self):
+        e = self.engine()
+        now = time.monotonic()
+        e.arrivals = [now]
+        e.wait_lens = [self.waiter([2] * 64, threading.Event(), now)]
+        cancel = threading.Event()
+        timer = threading.Timer(0.02, cancel.set)
+        timer.start()
+        try:
+            with mock.patch.multiple(server, COALESCE_PREFILL=3, COALESCE_MIN_REQS=2, COALESCE_WAIT_MS=500,
+                                     COALESCE_BURST_MS=1000, COALESCE_TOKENS=16384):
+                started = time.monotonic()
+                e._coalesce(cancel, [1] * 40)
+                elapsed = time.monotonic() - started
+        finally:
+            timer.join()
+        self.assertLess(elapsed, 0.12)
+        self.assertEqual(e.sent, [])
+        self.assertEqual(e.slot_busy, [True, False, False])
+
+
+class LongStopList(unittest.TestCase):
+    def test_regex_search_matches_the_ordered_reference_at_every_split(self):
+        stops = ["</think>", "</think", "<stop>", "終", "abc", "bc", "<stop> end", "x"]
+        unique = tuple(dict.fromkeys(stops))
+        self.assertIsNotNone(StopMatcher(stops)._search)
+
+        def reference(parts):
+            held, hit, out = "", None, ""
+            for text in parts:
+                if hit is not None:
+                    continue
+                buf = held + text
+                first = None
+                for s in unique:
+                    i = buf.find(s)
+                    if i >= 0 and (first is None or i < first[0]):
+                        first = (i, s)
+                if first is not None:
+                    out += buf[:first[0]]
+                    held, hit = "", first[1]
+                    continue
+                keep = 0
+                for s in unique:
+                    for k in range(min(len(s) - 1, len(buf)), keep, -1):
+                        if buf.endswith(s[:k]):
+                            keep = k
+                            break
+                held = buf[len(buf) - keep:] if keep else ""
+                out += buf[:len(buf) - keep]
+            return out, held, hit
+
+        for text in ("hello </think", "x abc bc 終 <stop> end", "a <stop> b", "</think"):
+            expected = reference([text])
+            for cut in range(len(text) + 1):
+                matcher = StopMatcher(stops)
+                out = matcher.push(text[:cut]) + matcher.push(text[cut:])
+                self.assertEqual((out, matcher.held, matcher.hit), expected, cut)
+            matcher = StopMatcher(stops)
+            out = "".join(matcher.push(ch) for ch in text)
+            self.assertEqual((out, matcher.held, matcher.hit), expected, "one character at a time")
+
+    def test_oversized_stop_lists_skip_regex_without_changing_matches(self):
+        shared = ["終了", "abc", "ab"]
+        for stops in (shared + [f"never-{i}" for i in range(62)],
+                      shared + ["never", "z" * 4096]):
+            with self.subTest(count=len(stops), chars=sum(map(len, stops))):
+                for parts in (("ok a", "bc trailing"), ("ok 終", "了abc"), ("ok x",)):
+                    matcher = StopMatcher(stops)
+                    self.assertIsNone(matcher._search)
+                    control = StopMatcher(shared)  # same effective stops in this output
+                    self.assertEqual([matcher.push(p) for p in parts], [control.push(p) for p in parts])
+                    self.assertEqual((matcher.held, matcher.hit), (control.held, control.hit))

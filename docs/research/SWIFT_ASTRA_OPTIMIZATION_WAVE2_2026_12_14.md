@@ -135,3 +135,42 @@ for arm in base pr39; do
   "$tmp/$arm" "$tmp/$arm-2048" 2048 256
 done
 ```
+
+### 第39 PRからの狭い再採用：pageable scratch と厳密な連続 Copy
+
+[30abbd0](https://github.com/pengin0503/strata-RX7800XT/commit/30abbd0e7) と同じく、
+GPUが読まない変換入力をpageableに分離した。最大幅の合成面ではpinが20→16 MiB、
+DMA 3回と出力バイトは同一。CPU scratchを追加で全量ゼロ書きせず、完全に読めた面だけ変換する。
+
+R09の無条件preadは引き続き不採用。同一ファイル、同一送信スロットで
+入力・出力の両方が厳密に隣接するCopyだけをまとめる。変換、現スロットでのHC変換、
+入力/出力の穴、ファイル境界で止める。小さいrunや分離した範囲は従来のstdioを維持し、
+Linuxの結合済み64 KiB以上だけpreadを使う。合成packの出力・転送回数・要求バイトは
+一致。先の4形状ではread系syscall不変（90 / 315 / 317 / 2,113）。うち32 B連続では
+freadとfseekoの呼び出しがそれぞれ4,096→512。
+
+| 128 KiBの独立行で通常の送信用スロットを確保した合成pack | read系syscall |
+| --- | ---: |
+| 256行 × 32 KiB、穴なし | 264→72 |
+| 256行 × 48 KiB、穴なし | 264→136 |
+| 4,096行 × 256 B、穴なし | 319→71 |
+
+新しい任意引数は行数と先頭の独立行のバイト数。Linux/GCCで、十分な空きのあるtmpfsを使う。
+
+```bash
+tmp=$(mktemp -d)
+git show 15e2f3157:engine/src/core/weights.cpp > "$tmp/base.cpp"
+for arm in base current; do
+  src="$tmp/base.cpp"
+  test "$arm" = base || src=engine/src/core/weights.cpp
+  g++ -std=c++20 -O2 -Iengine/tests/weight_staging_mock -Iengine/include \
+    -Wl,--wrap=fseeko -Wl,--wrap=fread -Wl,--wrap=pread \
+    docs/research/pr39_runtime_io/pack_read_probe.cpp "$src" -o "$tmp/$arm"
+  "$tmp/$arm" "$tmp/$arm-32k" 32768 256 256 131072
+  "$tmp/$arm" "$tmp/$arm-48k" 49152 256 256 131072
+  "$tmp/$arm" "$tmp/$arm-256large" 256 256 4096 131072
+done
+```
+
+これらはCPUでの入出力境界と回数の測定で、物理SSD動作・GPU起動時間の測定ではない。
+R06は前段で既に同一FDの厳密な検証とopt-inの窓転送を採用済みのため、既定は変更しない。

@@ -287,3 +287,28 @@ do not enable learning. A changed ranking is not evidence of improved performanc
 
 CPU-only tests: `python3 -m unittest tools.test_bench_swift_q4lite tools.test_capture_swift_profile`.
 They exercise synthetic child processes and binary records, not a GPU or real model.
+
+### PR #39 PLE experiments (Linux gfx1101, default off)
+
+Enable one flag at a time in fresh engine runs. Keep the model, prompt,
+Q8 transfer/image flags, decode width and other settings fixed.
+
+* **Verify history:** Set STRATA_PLE_HISTORY_LOG=1 before creating the
+  verifier. The single-slot path writes the evicted normalized row at each
+  token after the first; commit reconstructs its accepted prefix using the
+  actual window width. Ordinary multi-slot and deferred commits keep
+  full per-row snapshots. The allocation remains large enough for those
+  batch layouts; this experiment targets write traffic, not VRAM capacity.
+  Test repeated windows at distinct widths and accepted lengths, including
+  rejection, one-token commit, split groups and asynchronous commit.
+* **Prefill:** Set STRATA_PLE_PREFILL_RECOMPUTE=1. Batched PLE on gfx1101
+  computes value × gate again inside the residual epilogue rather than
+  carving or storing its FP32 gated image. Both Q8 image choices still
+  use the same supported packed input path. Test ordinary and long
+  prefill on both key formats where available, comparing exact logits
+  and output IDs; record actual batch width because the smaller scratch
+  may change it. STRATA_PLE_BATCH=0 keeps the per-token fallback.
+
+Unset flags retain the established snapshot and materialized-gated paths.
+The host fixtures check both workspace/commit layouts and restoration
+indices. Actual device numerical parity and speed need a physical GPU.

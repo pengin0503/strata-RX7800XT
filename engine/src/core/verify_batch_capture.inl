@@ -78,6 +78,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     for (int t = 0; t < S; ++t) brow_[t] = rows[t];
     std::string rerr;
     sel_long_ = 0;   // batch rows: the one-CTA select
+    sel_dense_ = false;
     bool bitplane = false;
     const bool ok = record_window(S, cs_, bitplane, rerr);
     batch_rec_ = false;
@@ -532,7 +533,7 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
         err = "verify: synchronizing before dropping the window graphs failed";
         return false;
     }
-    for (int s = 0; s < 2; ++s)
+    for (int s = 0; s < 3; ++s)
         for (int t = 0; t <= strata::kernels::kVerifyLongT; ++t) {
             for (cudaGraphExec_t* e : {&exec_[s][t], &exec_nr_[s][t]})
                 if (*e != nullptr) {
@@ -551,18 +552,18 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     if (no_window_eviction_ || keep_t < 1) return true;
     bool have[strata::kernels::kWindowMaxT + 1] = {};
     const int top = std::min<int>(max_t_, strata::kernels::kWindowMaxT);
-    for (int t = 1; t <= top; ++t) have[t] = (ar_off_ ? exec_nr_[sel_long_][t] : exec_[sel_long_][t]) != nullptr;
+    for (int t = 1; t <= top; ++t) have[t] = (ar_off_ ? exec_nr_[sel_variant()][t] : exec_[sel_variant()][t]) != nullptr;
     const int victim = strata::core::pick_window_victim(have, top, keep_t, prelaunched_);
     if (victim == 0) return true;
     if (cudaStreamSynchronize(cs_) != cudaSuccess) {
         err = "verify: synchronizing before window graph eviction failed";
         return false;
     }
-    cudaGraphExec_t& e = ar_off_ ? exec_nr_[sel_long_][victim] : exec_[sel_long_][victim];
+    cudaGraphExec_t& e = ar_off_ ? exec_nr_[sel_variant()][victim] : exec_[sel_variant()][victim];
     replay_heads_.forget(e);
     cudaGraphExecDestroy(e);
     e = nullptr;
-    (ar_off_ ? launched_nr_ : launched_)[sel_long_][victim] = false;   // the next graph of that size is a cold first launch again
+    (ar_off_ ? launched_nr_ : launched_)[sel_variant()][victim] = false;   // the next graph of that size is a cold first launch again
     evicted = true;
     return true;
 }
@@ -715,10 +716,9 @@ bool Verifier::prepare(int T, bool& no_vram, std::string& err) {
     if (next_ != nullptr || lb_ > 0) return true;
     const OnDevice on_device(device_);
     refresh_ar();
-    if ((ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]) != nullptr) return true;
+    if ((ar_off_ ? exec_nr_[sel_variant()][T] : exec_[sel_variant()][T]) != nullptr) return true;
     capture_oom_ = false;
     if (capture(T, err)) return true;
     no_vram = capture_oom_;
     return false;
 }
-

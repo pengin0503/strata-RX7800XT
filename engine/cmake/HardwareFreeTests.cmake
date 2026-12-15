@@ -98,6 +98,7 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     slot_sample_runs_test
     verify_mapped_test
     verify_commit_words_test
+    ple_history_restore_test
     ple_window_copy_test
     split_handoff_copy_test
     device_hits_plan_test

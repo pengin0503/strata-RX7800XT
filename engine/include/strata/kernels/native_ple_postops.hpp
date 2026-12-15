@@ -35,11 +35,24 @@ void native_ple_postops(const float* projected_key, const float* hidden,
 void native_ple_postops_batch(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
                               float* query_norm, float* gated, float* gate, int T, void* stream);
 
+/// Same arithmetic as native_ple_postops_batch, but reconstructs gated = value * gate in the conv epilogue
+/// instead of writing and re-reading a full T x hc*n_embd `gated` buffer. `gated` is not needed at all.
+void native_ple_postops_batch_recompute(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
+                                        float* query_norm, float* gate, int T, void* stream);
+
 /// The verify window: native_ple_postops_batch whose norms divide by the column count at run time, exactly as
 /// native_gr_rms_norm_weighted (the per-token path's) does, so every value is bitwise that of T native_ple_postops
 /// calls with the history advanced after each; it also writes `snap` (T x 9 x 10240): the history after each token,
 /// as the per-token path's copies leave it for the commit.
 void native_ple_postops_batch_snap(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
                                    float* query_norm, float* gated, float* gate, int T, float* snap, void* stream);
+
+/// The verify window's compact history log variant: same arithmetic as native_ple_postops_batch_snap, but
+/// instead of T full snapshots it writes only the evicted row for each global token position t in [base, base+T),
+/// skipping t=0, to `evicted` at (t-1)*NG_HC_DIM. The final window history remains in `history` and is
+/// reconstructed at commit with ple_history_restore from ple.hpp.
+void native_ple_postops_batch_evict(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
+                                    float* query_norm, float* gated, float* gate, int T, float* evicted,
+                                    int base, void* stream);
 
 } // namespace strata::kernels

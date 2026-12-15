@@ -258,6 +258,11 @@ class Tokenizer:
         # Initialize once, rather than allocating a default dict and looking it up
         # through __dict__.setdefault on each encoded segment or decoded token.
         self._piece_ids: dict[str, list[int]] = {}
+        # New pieces enter the trial zone; a repeated lookup promotes them to hot,
+        # and a full cache evicts trial entries before hot ones.
+        self._piece_trial: dict[str, None] = {}
+        self._piece_hot: dict[str, None] = {}
+        self._piece_lock = threading.Lock()  # mutations spanning the three cache dictionaries
         self._bytes_cache: dict[int, bytes] = {}
         # How far a special-token match can look ahead of where it starts (PromptEncoder's margin).
         self.max_special_len = max((len(t) for t in self.special_tokens), default=1)
@@ -409,7 +414,46 @@ class Tokenizer:
 
     def clear_caches(self) -> None:
         """Drop cached piece encodings when a model unloads."""
-        self._piece_ids.clear()
+        with self._piece_lock:
+            self._piece_ids.clear()
+            self._piece_trial.clear()
+            self._piece_hot.clear()
+
+    def _remember_piece(self, piece: str, got: list[int]) -> None:
+        max_cache = self.PIECE_CACHE_MAX
+        if max_cache <= 0 or len(piece) > self.PIECE_CACHE_MAX_LEN:
+            return
+        ids = self._piece_ids
+        trial = self._piece_trial
+        hot = self._piece_hot
+        with self._piece_lock:
+            # Two threads may merge the same cold piece outside the lock.
+            # Recheck before evicting, so the later insertion cannot waste a slot.
+            if piece in ids:
+                return
+            while len(ids) >= max_cache:
+                zone = trial if trial else hot
+                old = next(iter(zone))
+                del zone[old]
+                del ids[old]
+            ids[piece] = got
+            trial[piece] = None
+
+    def _piece_ids_miss(self, piece: str) -> list[int]:
+        mapped = charmap_decode(piece.encode("utf-8"), "strict", _BYTE_ALPHABET)[0]
+        direct = self.ids.get(mapped) if self.ignore_merges else None
+        if direct is not None:
+            got = [direct]
+        else:
+            got = []
+            ids_get = self.ids.get
+            for tok in self._bpe(mapped):
+                i = ids_get(tok)
+                if i is None:
+                    raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
+                got.append(i)
+        self._remember_piece(piece, got)
+        return got
 
     def _encode_plain(self, text: str, out: list[int] | None = None) -> list[int]:
         # Special-delimited runs append directly; never make a full temporary ID list.
@@ -419,30 +463,35 @@ class Tokenizer:
         # instead of merged again.  The ids are the ones _bpe gives: this only skips the work.
         cache = self._piece_ids
         cache_get = cache.get
-        ids_get = self.ids.get
-        bpe = self._bpe
-        ignore_merges = self.ignore_merges
-        max_len = self.PIECE_CACHE_MAX_LEN
-        max_cache = self.PIECE_CACHE_MAX
+        trial = self._piece_trial
+        hot = self._piece_hot
+        cache_lock = self._piece_lock
         out_extend = out.extend
+        miss = self._piece_ids_miss
         for piece in self._split(text):
             got = cache_get(piece)
             if got is None:
-                mapped = charmap_decode(piece.encode("utf-8"), "strict", _BYTE_ALPHABET)[0]
-                direct = ids_get(mapped) if ignore_merges else None
-                if direct is not None:
-                    got = [direct]
-                else:
-                    got = []
-                    for tok in bpe(mapped):
-                        i = ids_get(tok)
-                        if i is None:
-                            raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
-                        got.append(i)
-                if len(piece) <= max_len and len(cache) < max_cache:
-                    cache[piece] = got
+                got = miss(piece)
+            elif piece in trial:
+                # A cache hit retains an immutable ID list even if another
+                # thread evicts it. Recheck membership before moving zones.
+                with cache_lock:
+                    if piece in trial:
+                        del trial[piece]
+                        hot[piece] = None
             out_extend(got)
         return out
+
+    def _count_plain(self, text: str) -> int:
+        cache_get = self._piece_ids.get
+        miss = self._piece_ids_miss
+        total = 0
+        for piece in self._split(text):
+            got = cache_get(piece)
+            if got is None:
+                got = miss(piece)
+            total += len(got)
+        return total
 
     def _encode_matching(self, text: str, pat, plain=(), marks: list | None = None) -> list[int]:
         """Encode `text`, emitting any literal `pat` matches as single tokens and BPE-ing the rest.
@@ -502,6 +551,39 @@ class Tokenizer:
         """encode() and its resume points: (end offset in `text`, ids so far) after every special-token match."""
         marks: list[tuple[int, int]] = []
         return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain, marks), marks
+
+    def _encode_count_matching(self, text: str, pat, plain=()) -> int:
+        if pat is None:
+            return self._count_plain(text)
+        total = 0
+        pos = 0
+        span_sequence = isinstance(plain, (list, tuple)) and bool(plain)
+        if span_sequence:
+            spans = iter(sorted(plain))
+            upcoming = next(spans, None)
+            plain_end = 0
+        for m in pat.finditer(text):
+            start = m.start()
+            if span_sequence:
+                while upcoming is not None and upcoming[0] <= start:
+                    plain_end = max(plain_end, upcoming[1])
+                    upcoming = next(spans, None)
+                if start < plain_end:
+                    continue
+            elif plain and any(a <= start < b for a, b in plain):
+                continue
+            if start > pos:
+                total += self._count_plain(text[pos:start])
+            total += 1
+            pos = m.end()
+        if pos < len(text):
+            total += self._count_plain(text[pos:])
+        return total
+
+    def encode_count(self, text: str, parse_special: bool = False, plain=()) -> int:
+        """len(encode(...)) without materializing the id list."""
+        return self._encode_count_matching(
+            text, self._special_re if parse_special else self._always_re, plain)
 
     def token_bytes(self, i: int) -> bytes:
         """The raw bytes of one token (a multi-byte character can be split across tokens)."""
@@ -662,6 +744,36 @@ class PromptEncoder:
         with self.lock:
             self.entries = [(text, plain, ids, ends, counts)] + [e for e in self.entries if e is not old][:self.keep - 1]
         return list(ids)
+
+    def count(self, text: str, plain=()) -> int:
+        """Token count of `text` with the same prefix reuse as encode(..., store=False), without copying the
+        prefix's ids or storing an entry."""
+        plain = tuple(sorted(plain))
+        with self.lock:
+            entries = self.entries
+        margin = max(0, self.tok.max_special_len - 1)
+        src, cut_k = None, -1
+        for e in entries:
+            if e[0] == text and e[1] == plain:
+                self.last_reused = len(text)
+                return len(e[2])
+            same = plain_agree_until(e[1], plain, common_prefix_len(e[0], text))
+            k = bisect.bisect_right(e[3], same - margin) - 1
+            if k >= 0 and (src is None or e[3][k] > src[3][cut_k]):
+                src, cut_k = e, k
+        if src is None:
+            c = n = 0
+            rest = plain
+        else:
+            c, n = src[3][cut_k], src[4][cut_k]
+            rest = tuple((max(x - c, 0), y - c) for x, y in plain if y > c)
+        encode_count = getattr(self.tok, "encode_count", None)
+        if encode_count is not None:
+            tail = encode_count(text[c:], parse_special=True, plain=rest)
+        else:
+            tail = len(self.tok.encode_marked(text[c:], parse_special=True, plain=rest)[0])
+        self.last_reused = c
+        return n + tail
 
     def forget(self, ids: list[int]) -> None:
         """The prompt with these ids was refused: it is not kept."""

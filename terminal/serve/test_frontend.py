@@ -3,7 +3,8 @@ import copy
 from pathlib import Path
 import unittest
 
-from serve.frontend import ChatTemplate, anthropic_to_messages, openai_to_messages, require_messages
+from serve.frontend import (ChatTemplate, _has_tag, _mark, _mark_deep, anthropic_to_messages, literal_tags,
+                            mark_think_literals, openai_to_messages, require_messages, unmark_think_literals)
 from serve.server import ByteTokenizer, MockEngine, Service
 
 
@@ -349,3 +350,41 @@ class EmptyConversation(unittest.TestCase):
         with self.assertRaises(ValueError):
             require_messages(openai_to_messages({})[0])
         require_messages(openai_to_messages({"messages": [{"role": "user", "content": "hi"}]})[0])
+
+
+class LiteralTagFastPath(unittest.TestCase):
+    def test_dynamic_first_characters_are_not_assumed_to_be_angle_brackets(self):
+        tags = literal_tags(["BEGIN", "END", "<|im_start|>"])
+        plain = "日本語の長文 with <broken brackets and code <div>"
+        self.assertFalse(_has_tag(plain, tags))
+        self.assertFalse(_has_tag({"content": ["a", {"text": plain}]}, tags))
+        self.assertIs(_mark(plain, tags), plain)
+        self.assertEqual(_mark_deep({"a": [plain, {"b": 3}]}, tags), {"a": [plain, {"b": 3}]})
+
+        tagged = "prefix BEGIN and <|im_start|> and END suffix"
+        self.assertTrue(_has_tag({"content": ["plain", {"text": tagged}]}, tags))
+        marked = _mark_deep({"content": [plain, {"text": tagged}]}, tags)
+        self.assertNotIn("BEGIN", marked["content"][1]["text"])
+        self.assertNotIn("<|im_start|>", marked["content"][1]["text"])
+        prompt, spans = unmark_think_literals(marked["content"][1]["text"], tags)
+        self.assertEqual(prompt, tagged)
+        self.assertEqual(len(spans), 3)
+
+    def test_a_first_character_without_a_complete_tag_does_not_match(self):
+        tags = {"BEGIN": "\U000F0E10", "BETA": "\U000F0E11"}
+        self.assertFalse(_has_tag("BEGI B B", tags))
+        self.assertFalse(_has_tag("", tags))
+        self.assertFalse(_has_tag({"a": ["B", {"b": "EGI"}]}, tags))
+        self.assertEqual(_mark("BEGI < B", tags), "BEGI < B")
+
+    def test_longest_first_tag_order_and_tool_wrap_are_unchanged(self):
+        tags = {"<tool_response>": "\U000F0E09", "<tool>": "\U000F0E20", "<": "\U000F0E21"}
+        self.assertEqual(_mark("<tool_response> <tool> <", tags),
+                         "\U000F0E09 \U000F0E20 \U000F0E21")
+        # The outer tool-result pair stays as written; only the text inside is marked.
+        msg = [{"role": "user", "content": "<tool_response>BEGIN <tool></tool_response>"}]
+        marked, _, changed = mark_think_literals(msg, None, {**literal_tags([]), "BEGIN": "\U000F0E30"})
+        self.assertTrue(changed)
+        self.assertTrue(marked[0]["content"].startswith("<tool_response>"))
+        self.assertTrue(marked[0]["content"].endswith("</tool_response>"))
+        self.assertIn("\U000F0E30", marked[0]["content"])

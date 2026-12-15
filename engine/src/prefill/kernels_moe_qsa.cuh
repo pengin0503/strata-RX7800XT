@@ -492,7 +492,7 @@ __global__ void __launch_bounds__(512) gr_upmix_kernel(const uint16_t* __restric
             s = fmaf(x, sigm(acc[c][i]), s);
         }
         s /= (float) HC;
-        mixed[t * N + d] = s;
+        if (mixed) mixed[t * N + d] = s;
         if (mixed16) mixed16[t * N + d] = act16(s);
         if (mixed_h) mixed_h[t * N + d] = hf(s);
     }
@@ -607,7 +607,7 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
                 }
                 sm[0] /= (float) HC;
                 sm[1] /= (float) HC;
-                *reinterpret_cast<float2*>(mixed + t * N + d) = make_float2(sm[0], sm[1]);
+                if (mixed) *reinterpret_cast<float2*>(mixed + t * N + d) = make_float2(sm[0], sm[1]);
                 if (mixed16)
                     *reinterpret_cast<uint32_t*>(mixed16 + t * N + d) =
                         (uint32_t) act16(sm[0]) | ((uint32_t) act16(sm[1]) << 16);

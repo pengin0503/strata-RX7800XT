@@ -9,15 +9,20 @@ using namespace strata::core;
 int main() {
     for (int cap : {1, 4, 16, 128, 512}) {
         for (int keep = 1; keep <= cap; ++keep) {
-            for (int64_t pos : {int64_t(0), int64_t(12345), int64_t(2147483000)}) {
-                std::vector<int32_t> actual(cap+4, 123), expected(actual);
+            for (bool log : {false, true}) for (int64_t pos : {int64_t(0), int64_t(12345), int64_t(2147483000)}) {
+                std::vector<int32_t> actual(cap + 5, 123), expected(actual);
+                assert(verify_commit_word_count(cap, log) == cap + 2 + int(log) && verify_commit_window_index(cap) == cap + 2);
                 expected[1]=keep; expected[2]=keep-1;
                 for (int i=0; i<cap; ++i) expected[3+i]=i<keep?static_cast<int32_t>(pos+i):-1;
-                assert(prepare_verify_commit_words(actual.data()+1, cap, keep, pos, false));
-                assert(actual==expected);
+                for (int window : {keep, std::min(cap, keep + 1), cap}) {
+                    std::fill(actual.begin(), actual.end(), 123);
+                    if (log) expected[cap + 3] = window;
+                    assert(prepare_verify_commit_words(actual.data() + 1, cap, keep, window, pos, false, log));
+                    assert(actual == expected);
+                }
                 if (keep==1) {
                     std::fill(actual.begin(),actual.end(),123);
-                    assert(!prepare_verify_commit_words(actual.data()+1,cap,keep,pos,true));
+                    assert(!prepare_verify_commit_words(actual.data() + 1, cap, keep, 1, pos, true, log));
                     assert(std::all_of(actual.begin(),actual.end(),[](int32_t v){return v==123;}));
                 }
             }

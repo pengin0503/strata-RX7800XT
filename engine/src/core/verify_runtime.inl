@@ -213,7 +213,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
     const Clock::time_point t0 = Clock::now();
     const bool self = last_t_ == 1 && !always_publish_ && one_token_self_commit() && !g_qfuse();
-    if (!prepare_verify_commit_words(h_commit_, max_t_, n_keep, last_pos0_, self)) {
+    if (!prepare_verify_commit_words(h_commit_, max_t_, n_keep, last_t_, last_pos0_, self, ple_history_log_)) {
         // a one-token window has advanced the state itself (record_window): no commit graph. (Not with STRATA_QFUSE: its windows
         // do not self-commit, see `self_commit` there - skipping the commit here left the GDN state and the indexer tail one token behind.)
     } else {
@@ -291,5 +291,4 @@ bool Verifier::wait_commit(std::string& err) {
     }
     return next_ == nullptr || next_->wait_commit(err);
 }
-
 

@@ -135,6 +135,10 @@ export function ChatScreen() {
     () => new Map(allTimeSkipRuns.map(r => [r.id, r])),
     [allTimeSkipRuns],
   );
+  const timeSkipTabById = useMemo(
+    () => new Map(timeSkipRuns.map(r => [timeSkipTabId(r.id), r])),
+    [timeSkipRuns],
+  );
   const planShown = planTab.length > 0 && selectedPreview === planTabId;
   const planRunId = plan?.state === 'running' ? plan.id : '';
   useEffect(() => {
@@ -145,7 +149,7 @@ export function ChatScreen() {
   useBrowserStepAutoOpen(session?.id, liveBrowserId, browserView, setSelectedPreview);
 
   const resolvedPreview = selectedPreview && (previews.some(p => p.id === selectedPreview) || extraTabs.some(t => t.id === selectedPreview)) ? selectedPreview : null;
-  const selectedRun = timeSkipRuns.find(run => timeSkipTabId(run.id) === resolvedPreview);
+  const selectedRun = resolvedPreview ? timeSkipTabById.get(resolvedPreview) : undefined;
   const inlinePreview = splitWidth >= (selectedRun || planShown || browserShown ? 760 : 840);
   const paneWidth = previewWidth(splitWidth, previewFraction);
   const splitStyle = inlinePreview && resolvedPreview && !expanded ? { gridTemplateColumns: `minmax(0,1fr) ${paneWidth}px` } : undefined;
@@ -161,7 +165,7 @@ export function ChatScreen() {
     const visible = collectSessionPreviews(session).filter(a => !session?.closedPreviews?.includes(a.id));
     blobUrls.retainOnly(new Set(visible.map(a => a.url).filter((u): u is string => !!u?.startsWith('blob:'))));
     setPreviews(visible);
-    setSelectedPreview(session && previewsDeferred(session.id) || session?.closedPreviews?.includes(session.previewOpen ?? '') ? null : session?.previewOpen?.startsWith('time-skip:') && !timeSkipRuns.some(r => timeSkipTabId(r.id) === session.previewOpen) ? null : session?.previewOpen ?? null);
+    setSelectedPreview(session && previewsDeferred(session.id) || session?.closedPreviews?.includes(session.previewOpen ?? '') ? null : session?.previewOpen?.startsWith('time-skip:') && !timeSkipTabById.has(session.previewOpen) ? null : session?.previewOpen ?? null);
   }, [session?.id]);
 
   useEffect(() => {
@@ -171,7 +175,7 @@ export function ChatScreen() {
 
   useEffect(() => {
     const id = session?.previewOpen;
-    if (id?.startsWith('time-skip:') && timeSkipRuns.some(r => timeSkipTabId(r.id) === id) && !session?.closedPreviews?.includes(id) && !(session && previewsDeferred(session.id)))
+    if (id?.startsWith('time-skip:') && timeSkipTabById.has(id) && !session?.closedPreviews?.includes(id) && !(session && previewsDeferred(session.id)))
       setSelectedPreview(id);
   }, [session?.id, runCount]);
 

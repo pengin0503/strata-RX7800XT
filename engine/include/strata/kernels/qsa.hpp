@@ -173,6 +173,13 @@ struct QsaTokenLayout {
         : step_offset((heads + 3) & ~int64_t{3}), words(step_offset + kStepCount) {}
 };
 
+/// With contiguous unmasked verify positions and the standard QSA shape,
+/// every row fits its selection width iff the last row does. Keep the bound
+/// subtraction-based (absolute positions may be untrusted).
+inline constexpr bool qsa_dense_contiguous_window(int64_t pos0, int rows, int64_t cap) {
+    return rows > 0 && pos0 >= 0 && cap >= rows && pos0 <= cap - rows;
+}
+
 /// Whole scorer batches inside this prefix need no scores, because the
 /// reference selector emits [0,n_kv) without reading them. The per-row
 /// guard also excludes malformed widths and never writes beyond the stride.

@@ -1413,6 +1413,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(q8_wave_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(q8_wave_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME q8_wave_parity COMMAND q8_wave_parity)
+  set_tests_properties(q8_wave_parity PROPERTIES SKIP_RETURN_CODE 77)
 
   # The rewritten per-hit and grouped expert kernels vs the previous ones, bitwise (GPU, synthetic, no model).
   # `--bench` adds previous/new timings on engine-like shapes.

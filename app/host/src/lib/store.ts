@@ -702,11 +702,18 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
   // Local native chat has a tokenizer and reports an explicit context overflow.
   // A fixed message count silently discarded even very short earlier turns.
   // Keep the remote provider's existing history policy and skip reattach work.
-  const eligible = reattach ? [] : currentMsgs.filter(m =>
-    !m.timeSkipId && !m.local && (m.role === 'user' || m.role === 'assistant') && m.content.trim()
-  );
   const localNative = !state.remoteModel && native?.instances?.some(i => i.status === 'ready');
-  const prior = localNative ? eligible : eligible.slice(-40);
+  const eligible = (m: ChatMessage) =>
+    !m.timeSkipId && !m.local && (m.role === 'user' || m.role === 'assistant') && m.content.trim();
+  const prior = reattach ? [] : localNative ? currentMsgs.filter(eligible) : (() => {
+    // A remote model only receives the last 40 eligible turns; stop scanning once
+    // they are found instead of filtering a thousand-message history first.
+    const recent: ChatMessage[] = [];
+    for (let i = currentMsgs.length - 1; i >= 0 && recent.length < 40; --i) {
+      if (eligible(currentMsgs[i])) recent.push(currentMsgs[i]);
+    }
+    return recent.reverse();
+  })();
   const provisionalTitle = shortTitle(body);
   const shouldAutoTitle = !reattach && !resume && !planStart && !options.title && prior.length === 0 && currentMsgs.length === 0;
   let turnFinished = false;

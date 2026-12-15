@@ -17,16 +17,19 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <new>
 #include <utility>
 
 #if !defined(_WIN32)
 #include <fcntl.h>
+#include <unistd.h>
 #endif
 
 namespace strata::core {
 namespace {
 
-// Two pinned DMA slots and one shared CPU conversion input (20 MiB worst case).
+// Two pinned DMA slots and one shared pageable CPU conversion input (never passed to DMA).
 // Overlaps NVMe/page-cache fread + Zen 5 conversion with async PCIe H2D DMA to RX 7800 XT VRAM.
 constexpr uint64_t CHUNK = 4ull << 20;
 constexpr uint64_t kDefaultPrefaultWindow = 64ull << 20;  // 64 MiB bounded lookahead to prevent page-cache/SSD thrash
@@ -277,6 +280,37 @@ bool read_at(std::FILE* f, uint64_t off, void* dst, size_t n, std::string& err, 
         return false;
     }
     return true;
+}
+
+// Use a positional syscall only for already-coalesced large spans.
+// Unconditional pread loses stdio readahead for short or disjoint ranges.
+bool read_copy_run(std::FILE* f, uint64_t off, uint8_t* dst, size_t bytes,
+                   bool grouped, std::string& err, const char* what) {
+#if defined(__linux__)
+    constexpr size_t kPositionalMin = 64u << 10;
+    if (grouped && bytes >= kPositionalMin) {
+        constexpr auto limit = uint64_t((std::numeric_limits<off_t>::max)());
+        if (off > limit || bytes > limit - off) {
+            err = std::string(what) + ": positional read offset overflow";
+            return false;
+        }
+        const int fd = ::fileno(f);
+        size_t done = 0;
+        while (done < bytes) {
+            const ssize_t got = ::pread(fd, dst + done, bytes - done, (off_t)(off + done));
+            if (got > 0) done += (size_t)got;
+            else if (got < 0 && errno == EINTR) continue;
+            else {
+                err = std::string(what) + ": short read in coalesced copy";
+                return false;
+            }
+        }
+        return true;
+    }
+#else
+    (void)grouped;
+#endif
+    return read_at(f, off, dst, bytes, err, what);
 }
 
 // The price walk needs only the first seven fields. Keep its permissive parser
@@ -735,7 +769,16 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     // CPU finishes each conversion before enqueueing, so its input can be
     // reused immediately. Verbatim reads land directly in the upload slot.
     const uint64_t stride = (slot_bytes + 255) & ~uint64_t{255};
-    const uint64_t stage_bytes = 2 * stride + scratch_bytes;
+    const uint64_t stage_bytes = 2 * stride;
+    std::unique_ptr<uint8_t[]> cpu_scratch;
+    if (scratch_bytes) {
+        // A complete read initializes every byte consumed by conversion.
+        cpu_scratch.reset(new (std::nothrow) uint8_t[(size_t)scratch_bytes]);
+        if (!cpu_scratch) {
+            err = "cannot allocate CPU weight conversion scratch";
+            return false;
+        }
+    }
     PinnedGuard stage_arena;
     StreamGuard upload_stream;
     EventPairGuard slot_ev;
@@ -761,7 +804,23 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     // boundaries. No CPU repack, extra pinned memory or writes to arena padding.
     uint64_t batch_off = 0, batch_bytes = 0;
     const IndexRow* batch_first = nullptr;
+    struct CopyRun {
+        const IndexRow* first = nullptr;
+        uint64_t src_off = 0, stage_off = 0, bytes = 0;
+        bool grouped = false;
+    } copy;
+    auto flush_source = [&]() {
+        if (!copy.first) return true;
+        if (!read_copy_run(cur.f, copy.src_off, stage + cur_slot * stride + copy.stage_off,
+                           (size_t)copy.bytes, copy.grouped, err, copy.first->name.c_str())) {
+            (void)upload_stream.sync();
+            return false;
+        }
+        copy = {};
+        return true;
+    };
     auto flush = [&]() {
+        if (!flush_source()) return false;
         if (!batch_bytes) return true;
         const double u0 = now_ms();
         if (cudaMemcpyAsync(dst_base + batch_off, stage + cur_slot * stride, (size_t) batch_bytes,
@@ -850,7 +909,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                     slot_busy[cur_slot] = false;
                 }
                 uint8_t* const sout = stage + cur_slot * stride + batch_bytes;
-                uint8_t* const sin = s.conv == Conv::Copy ? sout : stage + 2 * stride;
+                uint8_t* const sin = s.conv == Conv::Copy ? sout : cpu_scratch.get();
                 uint64_t read_off = 0, read_off2 = 0;
                 if (add_overflow_u64(r.src_off, s.src_off, read_off) ||
                     add_overflow_u64(read_off, done, read_off2)) {
@@ -858,9 +917,32 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                     err = r.name + ": source read offset overflow";
                     return false;
                 }
-                if (!read_at(cur.f, read_off2, sin, (size_t) n, err, r.name.c_str())) {
-                    (void) upload_stream.sync();
-                    return false;
+                // Raw HC copies may be consumed in place before DMA. They
+                // must not enter the lazy Copy run, even if later rejected
+                // as nonrepresentable by the value-level conversion check.
+                const bool hc_read_now = exact_hc_fp16 && r.raw16 && r.kind == WeightKind::Bf16InF32 &&
+                    r.n_segs == 1 && s.conv == Conv::Copy && done == 0 && n == r.src_bytes &&
+                    n == r.dst_bytes && r.ne0 > 0 && r.ne0 % 8 == 0 && r.ne1 > 0 &&
+                    (reinterpret_cast<uintptr_t>(dst_base + write_off) & 15u) == 0 &&
+                    kernels::hc_fp16::matrix_name(r.name);
+                if (s.conv == Conv::Copy && !hc_read_now) {
+                    // Both address spaces must be adjacent in the same
+                    // open file and upload slot. Never fill an index gap
+                    // just to make one wider read.
+                    if (copy.first && read_off2 == copy.src_off + copy.bytes &&
+                        batch_bytes == copy.stage_off + copy.bytes) {
+                        copy.bytes += n;
+                        copy.grouped = true;
+                    } else {
+                        if (!flush_source()) return false;
+                        copy = CopyRun{&r, read_off2, batch_bytes, n, false};
+                    }
+                } else {
+                    if (!flush_source()) return false;
+                    if (!read_at(cur.f, read_off2, sin, (size_t) n, err, r.name.c_str())) {
+                        (void) upload_stream.sync();
+                        return false;
+                    }
                 }
                 const uint8_t* src = sin;
 
@@ -905,11 +987,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                 // Operate inside the already populated pinned slot, before
                 // exposing it to asynchronous DMA. Oversized / partial or
                 // promoted-F32 matrices are not part of this path.
-                if (exact_hc_fp16 && r.raw16 && r.kind == WeightKind::Bf16InF32 &&
-                    r.n_segs == 1 && s.conv == Conv::Copy && done == 0 && n == r.src_bytes &&
-                    n == r.dst_bytes && r.ne0 > 0 && r.ne0 % 8 == 0 && r.ne1 > 0 &&
-                    (reinterpret_cast<uintptr_t>(dst_base + write_off) & 15u) == 0 &&
-                    kernels::hc_fp16::matrix_name(r.name)) {
+                if (hc_read_now) {
                     auto& ref = next.table_.at(r.name);
                     if (ref.resident && ref.elements > 0 && uint64_t(ref.elements) == n / 2 && (n & 1u) == 0 &&
                         kernels::hc_fp16::convert_matrix(sout, size_t(ref.elements))) {

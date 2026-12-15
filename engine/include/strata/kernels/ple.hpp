@@ -28,6 +28,12 @@
 
 #include <cstdint>
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define STRATA_PLE_HD __host__ __device__
+#else
+#define STRATA_PLE_HD
+#endif
+
 namespace strata::kernels {
 
 /// Opt in to pinned CUDA BF16/F32 MMVF for the PLE value projection only (default false).
@@ -121,6 +127,32 @@ void ple_block_projected(const float* projected_key, const float* projected_valu
 /// hist and normalized must be nonnull, disjoint device regions of NG_HIST*NG_HC_DIM and NG_HC_DIM floats.
 /// Async on stream, allocation-free and capture-safe. Throws on null or overlapping regions.
 void ple_history_advance(float* hist, const float* normalized, void* stream);
+
+/// The same advance, also writing the row about to be evicted (the oldest history row, before the shift)
+/// to `evicted` when it is nonnull. `evicted` receives NG_HC_DIM floats in channel order, matching the
+/// compact eviction log consumed by ple_history_restore. Async on stream and capture-safe.
+void ple_history_advance_evict(float* hist, const float* normalized, float* evicted, void* stream);
+
+/// Reconstruct a speculative window's accepted-prefix history. The window has advanced `history` to H_T
+/// (its final state) and written evicted rows for tokens 1..T-1 into `evicted` at (t-1)*NG_HC_DIM.
+/// `keep` and `window_tokens` are device pointers so this can run inside the captured commit graph.
+/// Each thread loads all rows of its channel before writing, so H_keep may be reconstructed in place.
+void ple_history_restore(float* history, const float* evicted, const int32_t* keep,
+                         const int32_t* window_tokens, void* stream);
+
+/// Source row for row `row` (0..NG_HIST-1) of the history after `keep` accepted tokens, when the window's
+/// final history is H_window_tokens and its eviction log contains rows for t=1..window_tokens-1.
+/// Returns true with `index` selecting evicted[t-1] (t = keep + row < window_tokens); false selects the
+/// final history's row `index` (t - window_tokens). Shared by the restore kernel and host reference tests.
+STRATA_PLE_HD inline bool ple_history_restore_source(int keep, int row, int window_tokens, int& index) {
+    const int t = keep + row;
+    if (t < window_tokens) {
+        index = t - 1;
+        return true;
+    }
+    index = t - window_tokens;
+    return false;
+}
 
 /// Whether the CUDA path is available.  The host hash and the table read work without it; the block does not.
 bool ple_block_available();

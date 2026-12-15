@@ -30,9 +30,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     if (m.ids_identity) mmq::iota(m.ids_identity, (int64_t) mmq_ids_rows((size_t) m.T), m.cs);
     const bool ple_on = m.ss->ple.ready();
     const bool ple_batch_env = ple_batch_enabled();
+    const bool ple_recompute = ple_on && ple_batch_env && ple_prefill_recompute_enabled(m.device);
     const bool ple_batch = ple_on && ple_batch_env && strata::kernels::ple_native_postops_enabled() &&
                            (m.ss->ple.w.key_bf16 != nullptr || m.ss->ple.w.key_native_data != nullptr) &&
-                           m.region_bytes / ((uint64_t) (3 * strata::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
+                           ple_batch_budget_ok(m.region_bytes, ple_recompute && bf16x2(m.f16_io), ple_recompute);
     const int64_t S = m.lm.S;
     int64_t tsub = m.T;
     if (lm_force_)
@@ -329,7 +330,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 const core::LayerView v(*m.wt, l);
                 if (l == 1 && ple_on && !ple_land(gi, T)) return false;
                 if (l == 1 && ple_on) {
-                    if (!run_ple_block(m, ssp->ple_hist, m.ss->ple.w, m.ss->ple.scratch, T, ple_batch, cs, pt, stats_.ms_ple, err))
+                    if (!run_ple_block(m, ssp->ple_hist, m.ss->ple.w, m.ss->ple.scratch, T, ple_batch, ple_recompute, cs, pt, stats_.ms_ple, err))
                         return false;
                 }
                 if (core::is_qsa_layer(g, l)) {
@@ -416,7 +417,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             pt.mark(kPfQsa, cs);
                         }
                         run_qsa_kv_append(m, st, s, T, p0, staged, cs);
-                        if (!run_qsa_q_and_indexer_prep(m, st, s, wqn, wiqn, wikn, T, p0, cs, pt, err)) return false;
+                        if (!run_qsa_q_and_indexer_prep(m, st, s, wqn, wiqn, wikn, T, p0, cs, true, pt, err)) return false;
                         pt.mark(kPfQsaSel, cs);
                         for (int64_t next = 0; next < T;) {
                             const int64_t q0 = next;

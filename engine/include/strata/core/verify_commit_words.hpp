@@ -3,14 +3,22 @@
 #include <cstdint>
 
 namespace strata::core {
+// Single-slot commit ABI; batched per-slot descriptors retain their original layout.
+constexpr int verify_commit_window_index(int cap) { return 2 + cap; }
+constexpr int verify_commit_word_count(int cap, bool history_log) {
+    return verify_commit_window_index(cap) + int(history_log);
+}
+
 // A self-committing window has no commit graph and no consumer of these
 // mapped words. All other windows retain the full captured buffer layout.
-inline bool prepare_verify_commit_words(int32_t* dst, int cap, int keep, int64_t pos, bool self) {
+inline bool prepare_verify_commit_words(int32_t* dst, int cap, int keep, int window, int64_t pos, bool self, bool history_log) {
     if (self) return false;
     dst[0] = keep;
     dst[1] = keep - 1;
     for (int i = 0; i < keep; ++i) dst[2 + i] = static_cast<int32_t>(pos + i);
-    std::fill(dst + 2 + keep, dst + 2 + cap, -1);
+    const int window_index = verify_commit_window_index(cap);
+    std::fill(dst + 2 + keep, dst + window_index, -1);
+    if (history_log) dst[window_index] = window;
     return true;
 }
 

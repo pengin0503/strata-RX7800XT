@@ -340,6 +340,34 @@ _RAM_OOM_RE = re.compile(r"bad_alloc|cannot allocate memory|not enough memory|ou
 _PATH_SEP_RE = re.compile(r"[/\\]")
 _LOCAL_HOST_RE = re.compile(r"[A-Za-z]:|localhost", re.I)
 _SAFE_MODEL_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+_CAPTURE_TEXT_LIMIT = 262144
+_CAPTURE_CHUNK_SIZE = 4096
+
+
+def _capture_append(record, field, text):
+    """Append monitor output without re-copying the whole bounded text under status_lock."""
+    chunks_key, len_key = "_" + field + "_chunks", "_" + field + "_len"
+    have = record[len_key]
+    if have >= _CAPTURE_TEXT_LIMIT:
+        record[field + "_truncated"] = True
+        return
+    room = _CAPTURE_TEXT_LIMIT - have
+    if len(text) > room:
+        text = text[:room]
+        record[field + "_truncated"] = True
+    chunks = record[chunks_key]
+    pos, n = 0, len(text)
+    while pos < n:
+        if chunks and len(chunks[-1]) < _CAPTURE_CHUNK_SIZE:
+            take = min(_CAPTURE_CHUNK_SIZE - len(chunks[-1]), n - pos)
+            chunks[-1] += text[pos:pos + take]
+        else:
+            take = min(_CAPTURE_CHUNK_SIZE, n - pos)
+            chunks.append(text[pos:pos + take])
+        pos += take
+    record[len_key] = have + n
 _TOOL_MEDIA_NAME_RE = re.compile(r"[0-9a-f]{64}\.(png|jpg|webp)")
 _EXE_SEP_RE = re.compile(r"[\\/:]")
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
@@ -2038,6 +2066,8 @@ class StrataEngine:
             self.waiting += 1
             self.wait_lens.append(entry)
             self.arrivals.append(entry[1])
+            if COALESCE_PREFILL > 1:
+                self.slot_cv.notify_all()
         beat = time.monotonic()
         try:
             while True:
@@ -2097,7 +2127,7 @@ class StrataEngine:
                 self.waiting = max(0, self.waiting - 1)
                 if entry in self.wait_lens:
                     self.wait_lens.remove(entry)
-                if (previous_waiting > 1 and self.waiting <= 1) or (new and ADMIT_SHORT_FIRST > 0):
+                if (previous_waiting > 1 and self.waiting <= 1) or (new and ADMIT_SHORT_FIRST > 0) or COALESCE_PREFILL > 1:
                     # a waiter that leaves (cancelled, closed) can make another one the next in turn: tell it
                     self.slot_cv.notify_all()
         with self.slot_cv:
@@ -2125,18 +2155,53 @@ class StrataEngine:
         same layer-major pass as the BGEN's prompt.  Each follower finds its slot in cancel._strata_preslot."""
         picked = []
         total = len(lead_prompt)
-        def seen() -> int:
+
+        def seen_locked() -> int:
             now = time.monotonic()
-            with self.slot_cv:
-                return max(sum(1 for t in self.arrivals if now - t <= COALESCE_BURST_MS / 1000.0), 1 + len(self.wait_lens))
-        recent = seen()
-        if recent < COALESCE_MIN_REQS and COALESCE_WAIT_MS > 0:
-            time.sleep(0.010)                        # (the first request of a burst holds the lines before its neighbours have arrived)
-            recent = seen()
-        if recent < COALESCE_MIN_REQS:
-            return                                   # one or two requests on this engine: a plain read, at most 10 ms lost
-        if COALESCE_WAIT_MS > 0:
-            time.sleep(COALESCE_WAIT_MS / 1000.0)    # the requests of a burst reach the server a few ms apart
+            return max(sum(1 for t in self.arrivals if now - t <= COALESCE_BURST_MS / 1000.0), 1 + len(self.wait_lens))
+
+        def followers_locked():
+            out = []
+            for e in list(self.wait_lens):
+                if len(out) >= COALESCE_PREFILL - 1:
+                    break
+                prompt = e[3] if len(e) > 4 else None
+                rq = e[4] if len(e) > 4 else None
+                if prompt is None or rq is None or rq is cancel or rq.is_set() or getattr(rq, "_strata_preslot", None) is not None:
+                    continue
+                if getattr(rq, "_strata_co", False) or len(prompt) < 32 or total + len(prompt) > COALESCE_TOKENS:
+                    continue
+                out.append((e, prompt))
+            return out
+
+        with self.slot_cv:
+            recent = seen_locked()
+            if recent < COALESCE_MIN_REQS and COALESCE_WAIT_MS > 0:
+                # Wait for a neighbour's arrival, up to the same 10 ms deadline as before.
+                deadline = time.monotonic() + 0.010
+                while recent < COALESCE_MIN_REQS and not cancel.is_set():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self.slot_cv.wait(min(remaining, 0.010))
+                    recent = seen_locked()
+            if cancel.is_set() or recent < COALESCE_MIN_REQS:
+                return                               # one or two requests on this engine: a plain read, at most 10 ms lost
+            if COALESCE_WAIT_MS > 0:
+                deadline = time.monotonic() + COALESCE_WAIT_MS / 1000.0
+                while not cancel.is_set():
+                    followers = followers_locked()
+                    free = sum(1 for b in range(self.batch) if not self.slot_busy[b])
+                    room = COALESCE_TOKENS - total
+                    if (free <= 0 or len(followers) >= COALESCE_PREFILL - 1 or len(followers) >= free
+                            or room < 32 or (followers and sum(len(p) for _, p in followers) >= room)):
+                        break                        # capacity or token room is full: no reason to wait
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self.slot_cv.wait(min(remaining, 0.010))
+            if cancel.is_set():
+                return
         with self.slot_cv:
             for e in list(self.wait_lens):
                 if len(picked) >= COALESCE_PREFILL - 1:
@@ -5960,6 +6025,22 @@ class Service:
         raw = "".join(parts)
         return (raw[:limit], True) if total > limit else (raw, False)
 
+    def _finish_capture(self, record):
+        """Join the chunk lists once when a stream ends; readers may still see chunks mid-stream."""
+        with self.status_lock:
+            snapshots = {field: list(record.get("_" + field + "_chunks") or ())
+                         for field in ("output", "reasoning")}
+            lengths = {field: record.get("_" + field + "_len") for field in snapshots}
+        if not any(snapshots.values()):
+            return
+        joined = {field: "".join(parts) for field, parts in snapshots.items()}
+        with self.status_lock:
+            for field, text in joined.items():
+                if (snapshots[field] and record.get("_" + field + "_len") == lengths[field] and
+                        len(record.get("_" + field + "_chunks") or ()) == len(snapshots[field])):
+                    record[field] = text
+                    record["_" + field + "_chunks"] = []
+
     def begin_request(self, path, req):
         """#332: a monitor record for this request, or None when the monitor is off (nothing is kept then)."""
         if not self.api_monitor:
@@ -5971,6 +6052,8 @@ class Service:
                   if isinstance(req.get("response_format"), dict) else None,
                   "input": inp, "input_truncated": inp_truncated,
                   "output": "", "reasoning": "", "output_truncated": False, "reasoning_truncated": False,
+                  "_output_chunks": [], "_output_len": 0,
+                  "_reasoning_chunks": [], "_reasoning_len": 0,
                   "queue_s": 0.0, "load_s": 0.0, "first_token_s": None,
                   "_clock": time.perf_counter()}
         with self.status_lock:
@@ -5985,11 +6068,18 @@ class Service:
                 record = next((r for r in records if r["id"] == request_id), None)
                 if record is None:
                     return None
-                return {k: v for k, v in record.items() if not k.startswith("_")}
-            return [{k: v for k, v in r.items()
-                     if k not in ("input", "output", "reasoning", "response") and not k.startswith("_")}
-                    | {"wallclock_s": r.get("wallclock_s", round(time.perf_counter() - r["_clock"], 3))}
-                    for r in reversed(records)]
+                snapshot = {k: v for k, v in record.items() if not k.startswith("_")}
+                chunks = {field: list(record.get("_" + field + "_chunks") or ())
+                          for field in ("output", "reasoning")}
+            else:
+                return [{k: v for k, v in r.items()
+                         if k not in ("input", "output", "reasoning", "response") and not k.startswith("_")}
+                        | {"wallclock_s": r.get("wallclock_s", round(time.perf_counter() - r["_clock"], 3))}
+                        for r in reversed(records)]
+        for field, parts in chunks.items():
+            if parts:
+                snapshot[field] = "".join(parts)
+        return snapshot
 
     def metrics(self, all_requests=False) -> dict:
         """GET /metrics: what the Monitor tab shows - the engine's facts, what it is doing, the last requests, and
@@ -6211,6 +6301,25 @@ class Service:
             return self.prompts.encode(prompt, plain, store)
         return self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
             self.tok.encode(prompt, parse_special=True)
+
+    def count_prompt_tokens(self, messages, tools, kwargs) -> int:
+        """Token count of the prompt encode_prompt() would return, without building its id list."""
+        marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
+        prompt = self.render_prompt(marked, marked_tools, kwargs)
+        plain = ()
+        if changed:
+            prompt, plain = unmark_think_literals(prompt, self.literals)
+        if self.prompts is not None:
+            count = getattr(self.prompts, "count", None)
+            if count is not None:
+                return count(prompt, plain)
+            return len(self.prompts.encode(prompt, plain, store=False))
+        encode_count = getattr(self.tok, "encode_count", None)
+        if encode_count is not None:
+            return encode_count(prompt, parse_special=True, plain=plain) if plain else \
+                encode_count(prompt, parse_special=True)
+        return len(self.tok.encode(prompt, parse_special=True, plain=plain) if plain else
+                   self.tok.encode(prompt, parse_special=True))
 
     @contextlib.contextmanager
     def _turn(self, cancel=None):
@@ -9187,30 +9296,21 @@ def make_handler(svc: Service):
                             rec = self.record
                             with svc.status_lock:
                                 if content:
-                                    cur = rec["output"]
-                                    if len(cur) >= 262144:
-                                        rec["output_truncated"] = True
-                                    elif len(cur) + len(content) > 262144:
-                                        rec["output"] = cur + content[:262144 - len(cur)]
-                                        rec["output_truncated"] = True
-                                    else:
-                                        rec["output"] = cur + content
+                                    _capture_append(rec, "output", content)
                                 if reasoning:
-                                    cur = rec["reasoning"]
-                                    if len(cur) >= 262144:
-                                        rec["reasoning_truncated"] = True
-                                    elif len(cur) + len(reasoning) > 262144:
-                                        rec["reasoning"] = cur + reasoning[:262144 - len(cur)]
-                                        rec["reasoning_truncated"] = True
-                                    else:
-                                        rec["reasoning"] = cur + reasoning
+                                    _capture_append(rec, "reasoning", reasoning)
                                 if usage:
                                     rec["usage"] = usage
                                 if timings:
                                     rec["timings"] = timings
                     yield item
             finally:
-                items.close()
+                try:
+                    items.close()
+                finally:
+                    rec = self.record
+                    if rec is not None:
+                        svc._finish_capture(rec)
 
         def _hy4_flash_completion(self, req):
             """Greedy, non-streaming raw hy4-flash completion with native timing counters."""
@@ -9603,7 +9703,7 @@ def make_handler(svc: Service):
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, qwen4_effort=svc.qwen4_effort)
             stop_strings(req)                                 # the same 400 as the request itself would get
             check_request_sampling(req)                       # ... likewise a sampling field of the wrong type
-            self._json(200, {"input_tokens": len(svc.encode_prompt(messages, tools, kw, store=False))})
+            self._json(200, {"input_tokens": svc.count_prompt_tokens(messages, tools, kw)})
 
         def _anthropic(self, req):
             svc.load()
@@ -10247,6 +10347,25 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     return (tpath / "vocab.json").exists()
 
 
+def _load_tokenizer_files(tpath: Path):
+    """Build the pack tokenizer; the source vocab dict and merge list die with this frame."""
+    import strata_tokenizer as ST
+    vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
+    tokens = [None] * len(vocab)
+    for t, i in vocab.items():
+        tokens[i] = t
+    merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
+    types = json.loads((tpath / "token_type.json").read_text(encoding="utf-8"))
+    tcfg = {}
+    try:                                                # the pack's pre-tokenizer name and special ids
+        tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    pre = tcfg.get("pre")
+    tok = ST.Tokenizer(tokens, merges, types, pre or "qwen35", tcfg.get("special_ids") or None)
+    return tok, pre
+
+
 def thinking_level_line(config_effort: str | None, inkling: bool) -> str | None:
     """The start-up line about the thinking level of requests that name none, or None when nothing is set.  It names only a
     level that is used (#7035): the config's `reasoning_effort` (every model), else, for Inkling-2-Mini, the level it falls
@@ -10479,22 +10598,14 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
     if (tpath / "vocab.json").exists():
         import strata_tokenizer as ST
-        vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
-        tokens = [None] * len(vocab)
-        for t, i in vocab.items():
-            tokens[i] = t
-        merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
-        types = json.loads((tpath / "token_type.json").read_text(encoding="utf-8"))
-        try:                                            # the pack's pre-tokenizer name and special ids
-            tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pass
         try:
-            tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None)
+            tok, pre = _load_tokenizer_files(tpath)
         except ST.UnknownPreTokenizer as e:             # a model with its own splitting rule: stop here, never split with another's
             ap.error(f"the model's tokenizer ({tpath}): {e}")
-    if a.engine == "strata" and not cfg.get("arch") and arch_from_tokenizer(None, tcfg.get("pre")):
-        cfg["arch"] = arch_from_tokenizer(None, tcfg.get("pre"))
+    else:
+        pre = None
+    if a.engine == "strata" and not cfg.get("arch") and arch_from_tokenizer(None, pre):
+        cfg["arch"] = arch_from_tokenizer(None, pre)
         print(f"[strata] inferred model family {cfg['arch']} from the tokenizer; "
               f"add \"arch\": \"{cfg['arch']}\" to the config to say it outright", flush=True)
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here

@@ -258,6 +258,10 @@ class Tokenizer:
         # Initialize once, rather than allocating a default dict and looking it up
         # through __dict__.setdefault on each encoded segment or decoded token.
         self._piece_ids: dict[str, list[int]] = {}
+        # New pieces enter the trial zone; a repeated lookup promotes them to hot,
+        # and a full cache evicts trial entries before hot ones.
+        self._piece_trial: dict[str, None] = {}
+        self._piece_hot: dict[str, None] = {}
         self._bytes_cache: dict[int, bytes] = {}
         # How far a special-token match can look ahead of where it starts (PromptEncoder's margin).
         self.max_special_len = max((len(t) for t in self.special_tokens), default=1)
@@ -410,6 +414,29 @@ class Tokenizer:
     def clear_caches(self) -> None:
         """Drop cached piece encodings when a model unloads."""
         self._piece_ids.clear()
+        self._piece_trial.clear()
+        self._piece_hot.clear()
+
+    def _remember_piece(self, piece: str, got: list[int]) -> None:
+        max_cache = self.PIECE_CACHE_MAX
+        if max_cache <= 0 or len(piece) > self.PIECE_CACHE_MAX_LEN:
+            return
+        ids = self._piece_ids
+        trial = self._piece_trial
+        hot = self._piece_hot
+        while len(ids) >= max_cache:
+            if trial:
+                old = next(iter(trial))
+                trial.pop(old, None)
+            elif hot:
+                old = next(iter(hot))
+                hot.pop(old, None)
+            else:
+                break
+            ids.pop(old, None)
+        if piece not in ids:
+            ids[piece] = got
+            trial[piece] = None
 
     def _encode_plain(self, text: str, out: list[int] | None = None) -> list[int]:
         # Special-delimited runs append directly; never make a full temporary ID list.
@@ -419,11 +446,12 @@ class Tokenizer:
         # instead of merged again.  The ids are the ones _bpe gives: this only skips the work.
         cache = self._piece_ids
         cache_get = cache.get
+        trial = self._piece_trial
+        hot = self._piece_hot
         ids_get = self.ids.get
         bpe = self._bpe
         ignore_merges = self.ignore_merges
         max_len = self.PIECE_CACHE_MAX_LEN
-        max_cache = self.PIECE_CACHE_MAX
         out_extend = out.extend
         for piece in self._split(text):
             got = cache_get(piece)
@@ -439,8 +467,11 @@ class Tokenizer:
                         if i is None:
                             raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
                         got.append(i)
-                if len(piece) <= max_len and len(cache) < max_cache:
-                    cache[piece] = got
+                if len(piece) <= max_len:
+                    self._remember_piece(piece, got)
+            elif piece in trial:
+                trial.pop(piece, None)
+                hot[piece] = None
             out_extend(got)
         return out
 

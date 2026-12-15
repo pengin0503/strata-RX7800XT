@@ -376,6 +376,35 @@ class PieceCache(unittest.TestCase):
         t.encode(" ".join("w%d" % i for i in range(100)))
         self.assertLessEqual(len(t._piece_ids), 5)
 
+    def test_two_zone_cache_promotes_on_reference_and_evicts_trial_first(self):
+        t = toy()
+        t.PIECE_CACHE_MAX = 4
+        t.encode("alpha beta gamma delta")
+        self.assertEqual(len(t._piece_ids), 4)
+        t.encode("alpha")
+        self.assertIn("alpha", t._piece_hot)
+        self.assertNotIn("alpha", t._piece_trial)
+        t.encode("epsilon")
+        self.assertEqual(len(t._piece_ids), 4)
+        self.assertIn("alpha", t._piece_ids)
+        self.assertIn("epsilon", t._piece_ids)
+        self.assertNotIn(" beta", t._piece_ids)
+        t.clear_caches()
+        self.assertEqual(len(t._piece_ids), 0)
+        self.assertEqual(len(t._piece_trial), 0)
+        self.assertEqual(len(t._piece_hot), 0)
+
+    def test_hot_entries_evict_when_no_trial_entries_remain(self):
+        t = toy()
+        t.PIECE_CACHE_MAX = 1
+        t.encode("alpha")
+        t.encode("alpha")
+        self.assertEqual(set(t._piece_hot), {"alpha"})
+        t.encode("beta")
+        self.assertEqual(set(t._piece_ids), {"beta"})
+        self.assertEqual(set(t._piece_trial), {"beta"})
+        self.assertEqual(len(t._piece_hot), 0)
+
 
 class ByteCache(unittest.TestCase):
     def test_decode_before_encode_cold_and_warm(self):

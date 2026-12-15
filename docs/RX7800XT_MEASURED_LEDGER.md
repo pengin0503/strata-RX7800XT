@@ -704,3 +704,81 @@ against the strongest matching controls, not all switches at once.
 | [Native Swift chat effort](research/swift_chat_effort_2026_12_15.md) | Actual public Swift headers reproduce a request-preparation failure for `medium` and a mistaken `high` alias. All three API paths now recognize the template's actual contract, with old families unchanged. This is not a generated answer quality score. |
 | Native ROCm/GNU build | Two route scratch arrays keep their 64-byte `thread_local` alignment with valid GCC declaration order; the DFlash validator takes dimensions/bytes rather than naming a private nested type; Q36 capture failure uses the HIP error enum on HIP and retains the CUDA value otherwise. ROCm 10.2/GNU object compilation passes the three formerly blocking translation units without changing quantization or failure-policy guards. |
 | [24-hour resource/parity runner](SWIFT_NATIVE_STABILITY.md) | Native single-process protocol, exact known-answer token streams, fresh-input receipts, bounded I/O, and sampled RAM/VRAM, thermal and storage gates. Synthetic child validated failure and success instrumentation only; physical duration/performance/quality remain unmeasured. |
+
+### 2026-12-15 — gfx1101 QSA gate scheduling and GR/RoPE parity
+
+Local candidate on 25ef78e4a, Ubuntu display, RX 7800 XT, ROCm core 10.2, Release HIP, cap 15360 MiB. Synthetic kernel tests only. Swap configured 8 GiB, used 0 B, pswpin/out both 0 throughout sampled checks. No GGUF, PLE or spill-path exercise.
+
+- Fused RMSNorm/RoPE had 4,584 + 4,560 differences. Rounding squares before wave reduction gave 0/221,184 differences with STRATA_NORM_ROPE=1. Changing rotation FMA order alone did not fix it.
+- GR initially reported eight failures. Rounding the single-token gated product before accumulation matched the multi-token LDS boundary (5,040/20,480 mixed differences to zero). Fused Q8_1 now mirrors the aligned vec4 sum tree. Counter ownership follows the current local flag between captures. Final six selected CTests pass, including GR direct/graph. GR also passes with Q81_VEC4=0 and separately QFUSE_HC_LOCAL=0 (STRATA_ prefix).
+- QSA gate, 24 heads, verify_parity --selftest --require-gate --bench, STRATA_Q81_VEC4=1 STRATA_QSA_GATE_Q8=1, STRATA_QSA_GATE_WAVE32=0/1 in ABBA order four times. All 16 runs passed six packed-output checks each. Times below are median [min,max] microseconds per invocation, 200 iterations in each order. Separate uses both arms pooled. Measurements preceded final shared flag parser extraction, both final schedules passed required parity again.
+
+| HD / rows | Separate | Fused 256 threads | Fused 32 threads |
+|---|---|---|---|
+|128 / 1|6.567 [6.397,6.702]|3.651 [3.645,3.856]|3.616 [3.613,3.820]|
+|128 / 4|6.701 [6.518,6.930]|3.786 [3.702,3.900]|3.734 [3.663,3.826]|
+|128 / 8|6.748 [6.684,7.265]|3.848 [3.752,3.908]|3.783 [3.730,3.931]|
+|256 / 1|6.445 [6.426,6.911]|3.673 [3.666,3.817]|3.651 [3.637,3.871]|
+|256 / 4|6.868 [6.672,7.095]|3.720 [3.716,4.048]|3.751 [3.714,3.880]|
+|256 / 8|7.276 [7.041,7.631]|3.911 [3.881,4.012]|3.918 [3.875,3.979]|
+
+Wave32 scheduling is neutral with overlapping ranges and mixed signs. Keep opt-in. Existing fusion saved time against separate launches. No model throughput, KLD, Needle, quality or stability verdict. Single-token GR rounding changes require comparison to the original target. Quick CI 8 pass, 2 skipped. Four historical Wave25 source assertions also fail on unmodified 25ef78e4a.
+
+### 2026-12-15 — Swift per-layer expert cache under the Linux display cap
+
+[Individual runs, binary hashes and input hashes](bench-results/swift-cap-20261215.json). Stock auto power, Ubuntu 24.04.5, ROCm core 10.2, RX 7800 XT display, 15,360 MiB. Release HIP q4_lite. A is clean 25ef78e4a. B has the local parity changes with stock cache sizing. C runs the same build as B with only `STRATA_VRAM_FIT_MODE=cap` added. The screen build predates the empty-quota and single-device checks. The quality-only pre-fit build has the parity changes before cache work.
+
+**Finding.** A requested 10,040 per-layer slots (11,322.45 MiB) at 4,110 MiB used. The 15,360 MiB guard rejected it and the 75% retry left 7,520. An initial HIP-only estimate reached 9,600 slots but card-wide usage sampled at 15,839 MiB. Rejected and stopped the queued repetitions. C uses the larger of sysfs and HIP usage and keeps the operator reserve plus outstanding allocations inside the cap before rounding to whole layers. Existing allocation checks and fallback retries remain.
+
+**Short Japanese.** 256 generated tokens, B/C, C/B, B/C with default CPU sharing. Median [range] decode 113.42 [110.78,120.23] → 122.84 [115.66,124.61] tok/s, TTFT 6642.6 [5999.5,7152.9] → 6239.7 [5569.8,6441.6] ms, RAM expert blobs 3454 → 1619, slots 7520 → 8440. IDs varied even within B. Accepted drafts changed from median 124 to 136. Background test compilation overlapped this screen. Do not attribute the 8.3% difference solely to cache sizing.
+
+**Quality screen.** A vs C, eight committed rows per short prompt, same greedy IDs. Mean/max forward KLD on Japanese 0.000359/0.001722 and code 0.001104/0.004843. The original A vs pre-fit B Japanese maximum was 0.0000338. Distinct logits, no bitwise model parity claim. Single 32,768-token retrieval per A/C returned TQ-81736, OX-49215, SZ-63084 in order before the first end marker. The benchmark continued to 64 tokens, with different post-EOS IDs. Prefill 2453.00 → 2445.44 tok/s, decode 89.13 → 89.21 tok/s, TTFT 18967.1 → 18262.3 ms, RAM expert blobs 2634 → 1554. Guard WARN_PASS on worst short KLD, 3/3 retrieval and zero swap deltas. No long-context KLD or independent reasoning-quality result.
+
+**Reproduction.** Use the local Swift GGUF-in-place pack (no experts.bin for the trunk). The standalone packed-expert benchmark requires a different manifest, so these runs used the native CLI with `bench_swift_q4lite.py` clean environment, parser, swap checks and committed-row comparison. Use the paths in the JSON relative to the model root. Set `STRATA_HIP_SAFE_CAP_MIB=15360 STRATA_NATIVE_ROUTER_256=1 STRATA_HC_Q8=0 STRATA_KV_FP8=0 STRATA_HIP_GRAPH=0`, leave STRATA_DRIVE_TEMP unset. Run each arm in a fresh process. The engine reports capturing verify windows even with the HIP graph variable set.
+
+```bash
+"$BUILD/strata" --pack "$PACK" --native "$TRUNK" --ple-gguf "$PLE" --ple-io direct \
+  --expert-profile "$PROFILE" --expert-cache auto --expert-cache-per-layer --resident-experts \
+  --kv int8 --mtp "$MTP" --mtp-draft-vocab "$VOCAB" --spec 3 --suffix-draft 3 \
+  --prefill 16384 --max-context "$CTX" --greedy --tokens-file "$IDS" --max-new "$N"
+```
+
+CTX=32768 for short and 33792 for retrieval. N=8 for quality only with STRATA_LOGITS_DUMP to tmpfs. Generate the inputs with terminal/tools on PYTHONPATH, from a scratch directory, replacing the local model path as needed.
+
+```python
+from strata_tokenizer import Tokenizer
+from pathlib import Path
+t=Tokenizer.from_gguf(Path.home()/'models/heretic-iq3xxs/heretic-iq3xxs-trunk40.gguf')
+def enc(s):return t.encode(s,parse_special=True)
+start='<|im_start|>user\n'
+end='<|im_end|>\n<|im_start|>assistant\n<think></think>'
+for key,val in [('ja','大規模言語モデルの推論で、プリフィルとデコードのボトルネックが異なる理由を、具体例を交えて日本語で詳しく解説してください。'),('code','Implement a thread-safe LRU cache in Python using OrderedDict, with type hints and tests for eviction and concurrent reads. Return only code.')]:
+ ids=enc(start+val+end)
+ print(key,len(ids),ids[:4],ids[-6:])
+ Path(key+'.ids').write_text(' '.join(map(str,ids)))
+suffix=enc('\n以上の記録から、東京、大阪、札幌の保管コードをこの順で正確に3個だけ書いてください。'+end)
+ids=enc(start+'記録を読み、最後の質問に答えてください。\n')
+for i in range(3000):
+ ids+=enc(f'記録{i}。本日の在庫確認は完了し、倉庫の温度は{15+i%9}度でした。\n')
+ if len(ids)>=32768:break
+for at,s in [(3150,'東京の保管コードはTQ-81736です。'),(15980,'大阪の保管コードはOX-49215です。'),(29000,'札幌の保管コードはSZ-63084です。')]:
+ ids[at:at]=enc('\n'+s+'\n')
+ids=ids[:32768-len(suffix)]+suffix
+Path('needle.ids').write_text(' '.join(map(str,ids)))
+
+```
+
+**Code, final build.** Add `STRATA_PREFILL_CPU_SHARE=0` and `--pcie-frac 1` to both B and C. The six timing runs (gb1, gc1, gc2, gb2, gb3, gc3) reported zero CPU experts and the same 256 output IDs. The first pair overlapped test compilation. B won two more draft acceptances than C (146 vs 144), with 111 vs 113 rounds. Separate eight-token runs klgb/klgc gave forward KLD mean 0.000202, max 0.001198, matching greedy IDs but no byte-identical logits rows. The quality C run had 8440 slots. These comparisons isolate cache policy under the selected compute split. A single original default-routing code sample was faster at 135.20 tok/s and cannot establish a ranking across routing policies.
+
+| Metric | Stock sizing B, median [range] | Cap sizing C, median [range] |
+|---|---|---|
+| Committed tok/s | 125.41 [124.97,125.51] | 130.35 [129.99,130.49] |
+| TTFT ms | 6258.1 [6252.7,6777.6] | 5548.6 [5510.5,5549.7] |
+| GPU slots | 7520 | 8480 |
+| Resident expert RAM GiB | 7.47 | 6.42 |
+| RAM blobs during decode | 3487 | 1665 |
+| Peak card MiB sampled every 100 ms | 13764.0 [13761.2,13765.2] | 14839.8 [14835.2,14848.5] |
+
+**Decision.** Experimental. 3.94% higher code median under matched routing, 11.34% lower TTFT and 52.25% fewer host blobs. All retained runs had zero expert file reads for prefill/decode, zero used swap and zero pswpin/out deltas. Swap remained configured. Direct PLE and startup reads are intentional. Card samples can miss brief peaks. Further idle-host runs, longer quality comparisons and sustained validation remain open.
+
+**Verification.** 18/18 selected q4_lite CTests passed, including GR at 2048/4/256 with both Q8_1 trees, both MTP live graph cases, two HC paired modes, three HC FP16 modes, shared prefill fusion, QSA gate Wave32, fused RoPE and 17 cache assertions. Swift benchmark harness 50/50. The four historical Wave25 assertions described above remain separate.

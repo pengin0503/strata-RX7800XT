@@ -1,19 +1,19 @@
 # AGY Last Handoff
 
-- **Timestamp (UTC)**: `2026-12-09T08:05:11+00:00`
+- **Timestamp (UTC)**: `2026-12-15T10:48:21+00:00`
 - **Repository**: `/home/pengin0503/Strata`
 
 ## Git State
 - **Available**: `True`
-- **Branch**: `docs/reorganize-rx7800xt-blueprint`
-- **HEAD**: `cf89d56bc`
-- **Dirty Files**: `7`
+- **Branch**: `rx7800xt-opt`
+- **HEAD**: `cd08711db`
+- **Dirty Files**: `11`
 - **Recent Commits**:
-  - `cf89d56bc perf(rx7800xt): RDNA3 v_mad_u32_u24+v_sad_u8, coalesced u5/u3, deferred shuffles (lm_head 548 GB/s), dual-stream MoE -> 63.09 tok/s 1-tok`
-  - `43f8df4c5 perf(rx7800xt): fused BF16 HC + 32-bit u5 loads + 40L HIP Graph in strata-mix (42.5 -> 50.4 tok/s, 1-tok)`
-  - `7362254f7 feat(rx7800xt): end-to-end native strata-mix text generation for Qwen4-35B-A3B-mix-s (100% VRAM, 1.5s load, 0-SSD)`
-  - `9ac2f8efb feat(rx7800xt): add batched top-8 MIX1 MoE, i8 lm_head, and 40-layer elastic VRAM Mix1GpuModel`
-  - `1d47af073 feat(rx7800xt): resolve PR #24 Gates 1-3 and add native gfx1101 MIX1 (mix-s) reader & Wave32 HIP kernel`
+  - `cd08711db Linux HIP: size native per-layer expert cache within card-wide VRAM headroom on opt-in`
+  - `95f523ab4 gfx1101: align GR and RoPE rounding, test compiled geometry and screen Wave32 QSA`
+  - `25ef78e4a Merge 7f0c44c7038c80528365b804bfc61bccd5c69151 into 15e2f3157474abb15ba6cae2ebe7a5e1407f6ded`
+  - `7f0c44c70 Resolve PR #39 on current RX 7800 XT mainline`
+  - `15e2f3157 Advance Swift gfx1101 decode, prefill and native stability`
 
 ## OS Profile
 - **Profile ID**: `linux-display` (simulated: `False`)
@@ -29,38 +29,43 @@
 - **Swap (0-SSD Check)**: ok=`False`, swappiness=`0`, active_swaps=`['/swap.img']`
 
 ## Hard Invariants
-- **0-SSD**: Zero SSD swap, zero pagefile spill, zero disk-backed KV/weight offload.
+- **0-SSD**: Zero unintended SSD spill and OS swap; deliberate PLE SSD placement is allowed.
 - **GPU_MAX_HW_QUEUES**: Must remain UNSET (do not export or override in launch scripts).
-- **STRATA_HC_Q8=0**: Keep disabled (0); do not re-enable without fresh quality sign-off.
-- **STRATA_KV_FP8=0**: Keep disabled (0); do not re-enable without fresh quality sign-off.
-- **Protected Paths**: engine/src/split/ and engine/src/inkling2/ must remain untouched.
-- **Opt-in + KLD Gate**: New optimizations default OFF (opt-in) and must pass the KLD gate.
+- **STRATA_HC_Q8=0**: Reference baseline 0; controlled experiments may vary it, adoption requires quality gates.
+- **STRATA_KV_FP8=0**: Reference baseline 0; controlled experiments may vary it, adoption requires quality gates.
+- **Protected Evidence**: All engine paths are editable; preserve historical benchmark, research and progress evidence. Inkling is frozen, not forbidden.
+- **Adoption Gates**: Experimental branches may replace implementations; adoption requires measured gains, KLD <= 0.006, Needle 3/3, stability and zero unintended spill.
 
 ## Current Records
-- **Repository Root**: `K:\Strata`
-- **Qwen 4 PR20 Model Directory**: `D:\Models\Qwen4-35B-A3B-PR20`
-- **Qwen 4 Strata IQ3_S Directory**: `K:\Qwen4-35B-A3B\strata-iq3s`
-- **`IQ3_XXS` 32K decode**: `ja 126.42 tok/s` (no LoRA) / `109.73 tok/s` (GPU LoRA) | `code 161.03 tok/s` (GPU LoRA)
-- **`IQ3_XXS` + GPU LoRA 16K prefill**: `3,904.19 tok/s` (chunk `4,092.4`), post-prefill decode `87.21 tok/s`
-- **`UD-IQ3_S` 32K/96K/192K**: `ja 118.00 / code 143.47`, `p16k 4,152`, `96K 3,732 (needle 3/3)`, `192K 3,271 (needle 3/3)`
-- **40-layer verify window anchor (Win11)**: `~11.86–12.01 ms/round` (GDN / QSA / MoE / `lm_head` / MTP `3.0 ms/round`)
+- **16K prefill**: 4,278.3 tok/s for the prefill chunk; 4,046.9 tok/s including overhead.
+- **32K Needle**: 4,211.6 tok/s prefill chunk, 150.97 tok/s after prefill, 3/3 needles.
+- **Short JA / Code**: 113.13 / 154.77 tok/s with the 95K draft vocabulary. Code 156.20 tok/s used a separate 64K vocabulary; don't compare it as if the vocabulary were unchanged.
+- **Historical pair**: `~/models/qwen4-mix-s/Qwen4-35B-A3B-mix-s.mix` with `Qwen4-35B-A3B-PLE-Q8_0.gguf` in the same directory.
+- **Historical executable**: `build-mix-router/strata-mix`.
+- **32K Determinism Fixed + Zero-`ds_bpermute` Decode + Bucketed WMMA Prefill Gains** (`rx7800xt-opt`, stock `auto` profile, MTP e45bb952, spec 3, int8 KV, no LoRA, `0-SSD PASS`):
+- **Priority 1 RESOLVED**: Making `STRATA_MIX_PF_HIPBLASLT_AUTOTUNE` opt-in (default OFF) restored **100% byte-exact 32K Needle repeatability (`KLD = 0.000000`, `max_abs_diff = 0.0`)**. Fixed double-sigmoid bug in `mix_router_topk_sg_kernel`. Merged `dot/correctness-pass` (PLE lifecycle wait fix) and `dot/inference-review` (PLE spec-mismatch prefetch reuse + QSA MALL fix).
+- **Decode (3-run median, 100% bit-exact `KLD = 0.000000`)**: JA **`91.09 → 96.88 tok/s` (+6.36%; `--spec 2` = `103.92 tok/s`, +14.1%)**, Code **`149.66 → 158.87 tok/s` (+6.15%, peak `160.03`)** via zero-`ds_bpermute` direct unaligned `load_raw_word<3>/<5>`, reduced-VGPR `moe_dedup` (`cnt==2` split + `__launch_bounds__`), fused `router+dedup_plan`, fused PLE `key+value`, and balanced dual-stream HIP-Graph overlap.
 
 ## Next Action Queue
-- **Priority 1 — 9700X iGPU Headless Bring-Up (`15872 MiB`) + `SETUP-LINUX-ZERO-SSD-SYSCTL.sh` + `BUILD-STRATA-LINUX-ROCM102.sh`**: Route DP 1.4 permanently through the **ASUS TUF GAMING B650-PLUS WIFI** rear port (`Integrated Graphics = Force`, `UMA = 512M`), check `amd-smi`/`sensors`/`rocprofv3` via `tools/CHECK-TELEMETRY-DEPS-LINUX.sh`, apply `0-SSD` `sysctl`/HugePages/`mlock`, build `gfx1101`, confirm headless `15872 MiB`, and run `tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh`.
-- **Priority 2 — First-Boot Linux Headless Baseline vs. Win11 A/B (`15872 MiB`, `0-SSD`)**: Run `tools/BENCH-GSQ-RCO-IQ3XXS-LINUX.sh`, `tools/BENCH-MULTITURN-20T-LINUX.sh`, and `tools/linux_vs_win11_ab_reporter.py` under `STRATA_HIP_SAFE_CAP_MIB=15872`, `STRATA_HIP_GRAPH=0` against preserved Win11 `2026-12-07` baselines (`ja 126.42 / 109.73`, `code 161.03`, `p16k 3,904.19`, decode `87.21`).
-- **Priority 3 — `ROCM-HIPGRAPH-AB-LINUX.sh` (`STRATA_HIP_GRAPH=0` vs `1`) + `TUNE-HIPBLASLT-SAFE-LINUX.sh`**: Unlock native KFD HIP Graph capture/replay and safe `hipBLASLt` tuning under headless `15872 MiB` with `tools/agy_kld_regression_guard.py` (`KLD <= 0.006`, Needle `3/3`, `0-SSD`).
-- **Priority 4 — `agy_bottleneck_hunter.py` + `rocm_verify_window_profiler.py` + `rocm_power_thermal_cost.py`**: Profile the 40-layer verify window (`GDN` / `QSA` / `MoE` / `lm_head` / `MTP`; Win11 anchor `~11.86–12.01 ms/round`), run `/linux-bottleneck-hunt` to rank optimization keys, verify 10-minute stability via `tools/BENCH-SUSTAINED-10M-RX7800XT-LINUX.sh`, and record `amd-smi` + `sensors -j` thermals and `31 JPY/kWh` electricity cost.
-- **Priority 5 — `LINUX-LONGCTX-NEEDLE-BENCH.sh` (`96K / 192K / 256K` VRAM-Fast + Needle `3/3`)**: Validate `IQ3_XXS + PLE Q5_1 + GPU LoRA` and `UD-IQ3_S` across `96K`, `192K`, and `256K` under headless `15872 MiB` with `/proc/vmstat` `0-SSD` and Needle `3/3`.
+- **Reachable Swift paths, first**: A/B the existing GDN commit, verify/sampler guard, mapped commit/PLE wait and stream overlap options individually. Run the native GGUF executable, not `strata-mix`; reject an arm that produces a flag banner but does not take the expected kernel on the Swift workload.
+- **Swift-only ports**: Prioritize exact dense projection fusion and draft head execution, then measure suffix-assisted speculation separately. Verify target logits/accepted tokens and measure accepted tokens per second, not just launch or acceptance counts. Keep experiments off by default.
+- **Quality-sensitive and long-context paths**: Gate adaptive routing and cold KV changes separately against baseline hashes, 32K Needle, memory pressure, and longer contexts before considering adoption. Existing single-format host/GPU paging alone does not prove mixed-format cold KV.
+- **Model assets**: Build a Swift expert-frequency profile from Swift JA and code runs; do not reuse the older `UD-IQ3_S` frequency table as a candidate. Keep training and hardware changes separate from code A/B.
 
-## Confirmed Dead Ends
+## Historical Failures (Reassess Changed Mechanisms)
 - **`STRATA_QSA_SEL_BATCH=64`** | `ja` decode **-8.04%**, `code` **-3.19%** | **REJECTED** (Wave 15 followup). Keep default OFF.
 - **`STRATA_L2_PF=2`** | `+0.26 tok/s` (noise), `KLD = 0.006608` (> 0.004) | **REJECTED** (Wave 15). Also `const volatile` bypasses RDNA3 MALL (`glc=1 dlc=1`); test `STRATA_L2_PF=3` instead.
 - PR #10 Wave 3–4 kernels: **Measured & rejected/reverted in Steps 11–12** (see Section 6).
 - **CONFIRMED REJECTED / DO-NOT-RETRY (measured slower on RX 7800 XT):**
 - **Rejected**: `mix_mad1_gemv_batch_kernel` `CHUNK_ROWS=16` for `T=2,3` regressed Code `--spec 2` `96.47 → 86.91 tok/s` (occupancy drop); reverted to `CHUNK_ROWS=8`.
+- **Stage 1-1 (`--kv int8` / `--kv k8v4`, `--kv fp8` strictly rejected)**: Wired `attn_set_kv_format()` + dynamic `kv_res_mib` (`int8=11`, `k8v4=8 MiB/1K`). **96K `--kv int8`**: **`1,559.3 tok/s`** (**+42.2%** vs `fp16` `1,096.6`, **`10,240/10,240 = 100.0%` experts in VRAM**, `0-SSD=(0,0,0)`). Exact single-token KLD: `int8` `JA-26=0.000084` (Gold) / `Code-21=0.005257` (mean `0.00267 <= 0.005`, `top1=100%`); `k8v4` `JA-26=0.009627` / `Code-21=0.030694` (`top1=100%`, opt-in for 192K/256K).
+- Enabling `STRATA_QSA_PREFILL_FUSE_GFX11=1 + STRATA_PA_FAST=1 + STRATA_QSA_PATTN_W32=1 + STRATA_QSA_ROWS=1 + STRATA_GDN_FUSE_GFX11=1 + STRATA_GDN_CHUNKED=1` cut 10L QSA attention `2,051 ms → 498.7 ms` (**4.1×**, `1,876.2 → 2,288.3 tok/s`, **`EXACT` parity**). Confirmed `STRATA_RDNA3_BF16_FA=1` (`2,051.8`) slower and `STRATA_QSA_INDEXER_INT8=1` (`757.4`, DIFF) dead end on `gfx1101`. Custom `mix_f16_wmma_gemm_128x128_v2` microbenchmarked **`28.0 TFLOPS`** vs `hipblasGemmEx` `7.8 TFLOPS` (`3.59×`).
+- **CONFIRMED DEAD ENDS (Do Not Retry on `mix-s`)**:
+- **Cap Limit Recorded**: `--expert-cache 9000` (`4,110 + 11,548 = 15,658 MiB`) cleanly rejected by `15360 MiB` guard (`rc=1`); max safe `linux-display` value is `8700` (`9,949 slots`).
+- **Tested & Rejected (Do Not Adopt Default-ON)**:
 
 ## Available Skills
-- `dead-end-audit` (`.agents/skills/dead-end-audit`): Mandatory pre-flight audit BEFORE implementing, toggling, or benchmarking any new Strata RX 7800 XT optimization hypothesis. Checks historical ledgers, permanent dead ends, and OS-specific failure boundaries so zero-history agy sessions never waste GPU time retrying confirmed regressions.
+- `dead-end-audit` (`.agents/skills/dead-end-audit`): Mandatory pre-flight audit BEFORE implementing, toggling, or benchmarking any new Strata RX 7800 XT optimization hypothesis. Checks historical ledgers, historical failures, and OS-specific failure boundaries so zero-history agy sessions avoid unchanged retries.
 - `linux-bench` (`.agents/skills/linux-bench`): Run reproducible RX 7800 XT A/B benchmarks, long-context needle tests, and fixed-baseline KLD verification on Ubuntu 24.04.5 LTS + ROCm 10.2 (gfx1101) for Qwen4-35B-A3B (IQ3_XXS + PLE Q5_1 + GPU LoRA) with zero prior chat history.
 - `linux-bottleneck-hunt` (`.agents/skills/linux-bottleneck-hunt`): Hunt RX 7800 XT (gfx1101) kernel bottlenecks and optimization keys on Ubuntu 24.04.5 LTS + ROCm 10.2 by combining rocprofv3 traces, agy_bottleneck_hunter.py, agy_dead_end_checker.py, and Strata's 98 cross-platform Python analysis tools.
 - `linux-build` (`.agents/skills/linux-build`): Configure, build, and smoke-test `strata` and `strata-q4-lite` on Ubuntu 24.04.5 LTS with apt-installed ROCm 10.2 (`amdrocm10.2-gfx1101`, `amdrocm-core-sdk10.2-gfx1101`) targeting AMD Radeon RX 7800 XT (`gfx1101`).
@@ -71,7 +76,5 @@
 - `linux-profile` (`.agents/skills/linux-profile`): Profile AMD Radeon RX 7800 XT (gfx1101) HIP kernels on Ubuntu 24.04.5 LTS with ROCm 10.2 using Linux-native rocprofv3 kernel traces, llvm-objdump/readelf VGPR and flat-scratch spill audits, amd-smi and sysfs hwmon telemetry, and 31 JPY/kWh power-efficiency analysis.
 - `log-result` (`.agents/skills/log-result`): Record every measured Strata RX 7800 XT benchmark win, neutral result, regression, or dead end across Dual-OS (Ubuntu 24.04.5 LTS and Windows 11), refresh zero-history handoff state, run hardware-free CI, and push safely.
 - `rx7800xt-real-hw-autofix` (`.agents/skills/rx7800xt-real-hw-autofix`): Autonomous agy runbook to resolve the remaining real-hardware and upstream-CI gates (LGPL v3 sync, ComposerControls ring wiring, upstream terminal/tools & cpu CMake triage, and mix-s A/B real-hardware verification) on pengin0503/strata-RX7800XT.
-- `session-resume` (`.agents/skills/session-resume`): Zero-history cold-start workflow for continuing RX 7800 XT (gfx1101) optimization in pengin0503/Strata across Ubuntu 24.04.5 LTS (ROCm 10.2) and Windows 11. Automatically activates on fresh chats or when the user says "resume", "continue optimization", "pick up where we left off", "cold start", "続きから", "最適化を再開", "チャット履歴なし", or "Linux移行".
-- `win11-bench` (`.agents/skills/win11-bench`): Run reproducible A/B benchmarks on RX 7800 XT (Windows 11, ROCm 10.2) for Qwen4-35B-A3B IQ3_XXS and verify speed, VRAM cap, and accuracy gates.
-- `win11-build` (`.agents/skills/win11-build`): Build strata.exe or strata-q4-lite.exe on Windows 11 with TheRock ROCm 10.2 (K:\Strata\.rocm-win) and Ninja without DLL or mt.exe errors.
+- `session-resume` (`.agents/skills/session-resume`): Zero-history cold-start workflow for continuing RX 7800 XT (gfx1101) optimization in pengin0503/strata-RX7800XT across Ubuntu 24.04.5 LTS (ROCm 10.2) and Windows 11. Automatically activates on fresh chats or when the user says "resume", "continue optimization", "pick up where we left off", "cold start", "続きから", "最適化を再開", "チャット履歴なし", or "Linux移行".
 - `zero-config-autotune` (`.agents/skills/zero-config-autotune`): Automatically tune temperature, dynamic 0-SSD context size, prompt-length-adaptive batch size, acceptance-rate-adaptive MTP drafter n, and min-p/top-p/repeat-penalty via tools/strata_zero_config_autotuner.py.

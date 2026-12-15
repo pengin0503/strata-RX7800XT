@@ -9,9 +9,17 @@
 
 > **Cold-Start Entry Point**: Starting a fresh coding-agent session on Ubuntu (`~/Strata`) with zero prior chat history? Start with [`AGENTS.md`](../AGENTS.md), run `python3 tools/agy_context_pack.py --compact` (or `bash tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh`), and follow this runbook. For copy-paste Japanese prompts, see [`AGY_LINUX_COLDSTART_PLAYBOOK.md`](AGY_LINUX_COLDSTART_PLAYBOOK.md). For **ASUS TUF GAMING B650-PLUS WIFI** BIOS & permanent DP 1.4 swap steps, see [`ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md`](ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md). For Wave 5 `~/Strata` bring-up & Priority 1→5 auto-pipeline, see [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md). For 5-pillar Zero-Config Auto-Tuner ("おまかせ / Auto" mode), see [`STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md`](STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md).
 
-## Pending gfx1101 validation for QSA and MTP
+## Swift cache and kernel validation — 2026-12-15
 
-Use the full HIP build directory in `$BUILD`. These changes have no RX 7800 XT measurements yet.
+See the [per-layer cache screen](RX7800XT_MEASURED_LEDGER.md#2026-12-15--swift-per-layer-expert-cache-under-the-linux-display-cap) and [run data](bench-results/swift-cap-20261215.json). On native q4_lite Linux HIP with auto per-layer slots, compare unset vs `STRATA_VRAM_FIT_MODE=cap`. Leave it opt-in. Retain the existing allocation guard. The HIP-only prototype exceeded the card-wide limit and is rejected. Keep `STRATA_QSA_GATE_WAVE32` off by default.
+
+1. Repeat clean, idle-host code and Japanese pairs at stock power with swap disabled. Record card-wide peak, TTFT, CPU/GPU expert routing, output IDs, verify windows and KLD. Test default CPU sharing separately from `STRATA_PREFILL_CPU_SHARE=0 --pcie-frac 1`. The latter gave stable code IDs in six runs. The default-placement code KLD screen reached the warning zone.
+2. Extend the single 32K retrieval pair to at least three alternating pairs. Check sustained operation and held-out quality before any default changes. Reprofile the exposed verify wait after reducing host expert reads.
+3. Repeat the passing q4_lite tests with `ctest --test-dir "$BUILD" -R '^(gr_parity.*|rope_parity.*|verify_parity.*|hc_down_pair_parity_mode.*|qsa_mtp_live_chunks_parity_.*|hip_prefill_shared_pfg_parity|auto_cache_test)$' --output-on-failure`. Measure MTP live chunks and paired HC independently in full-model runs.
+
+## Additional gfx1101 validation for QSA and MTP
+
+Use the full HIP build directory in `$BUILD`. Full-model measurements remain pending.
 
 ```bash
 cmake --build "$BUILD" --target verify_parity gr_parity rope_parity mmvq_fused_parity

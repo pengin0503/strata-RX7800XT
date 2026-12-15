@@ -132,6 +132,8 @@ class StopMatcher:
     def __init__(self, stops: list[str]):
         self.stops, self.held, self.hit = tuple(dict.fromkeys(stops)), "", None
         self._initials = frozenset(s[0] for s in self.stops if s)
+        self._search = (re.compile("|".join(re.escape(s) for s in self.stops))
+                        if len(self.stops) > 4 and all(self.stops) else None)
 
     def push(self, text: str) -> str:
         """-> the text that is safe to send now; after a match, self.hit is the stop string and nothing more comes."""
@@ -140,14 +142,20 @@ class StopMatcher:
         if not self.held and len(text) == 1 and text not in self._initials:
             return text                             # frequent single-character output, no search or prefix slices
         buf = self.held + text
-        first = None
-        for s in self.stops:
-            i = buf.find(s)
-            if i >= 0 and (first is None or i < first[0]):
-                first = (i, s)
-        if first is not None:
-            self.held, self.hit = "", first[1]
-            return buf[:first[0]]
+        if self._search is not None:
+            m = self._search.search(buf)
+            if m is not None:
+                self.held, self.hit = "", m.group(0)
+                return buf[:m.start()]
+        else:
+            first = None
+            for s in self.stops:
+                i = buf.find(s)
+                if i >= 0 and (first is None or i < first[0]):
+                    first = (i, s)
+            if first is not None:
+                self.held, self.hit = "", first[1]
+                return buf[:first[0]]
         keep = 0                                      # the longest end of buf that a stop string starts with
         for s in self.stops:
             for k in range(min(len(s) - 1, len(buf)), keep, -1):

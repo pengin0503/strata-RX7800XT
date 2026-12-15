@@ -319,3 +319,44 @@ class CoalesceWait(unittest.TestCase):
         self.assertLess(elapsed, 0.12)
         self.assertEqual(e.sent, [])
         self.assertEqual(e.slot_busy, [True, False, False])
+
+
+class LongStopList(unittest.TestCase):
+    def test_regex_search_matches_the_ordered_reference_at_every_split(self):
+        stops = ["</think>", "</think", "<stop>", "終", "abc", "bc", "<stop> end", "x"]
+        unique = tuple(dict.fromkeys(stops))
+
+        def reference(parts):
+            held, hit, out = "", None, ""
+            for text in parts:
+                if hit is not None:
+                    continue
+                buf = held + text
+                first = None
+                for s in unique:
+                    i = buf.find(s)
+                    if i >= 0 and (first is None or i < first[0]):
+                        first = (i, s)
+                if first is not None:
+                    out += buf[:first[0]]
+                    held, hit = "", first[1]
+                    continue
+                keep = 0
+                for s in unique:
+                    for k in range(min(len(s) - 1, len(buf)), keep, -1):
+                        if buf.endswith(s[:k]):
+                            keep = k
+                            break
+                held = buf[len(buf) - keep:] if keep else ""
+                out += buf[:len(buf) - keep]
+            return out, held, hit
+
+        for text in ("hello </think", "x abc bc 終 <stop> end", "a <stop> b", "</think"):
+            expected = reference([text])
+            for cut in range(len(text) + 1):
+                matcher = StopMatcher(stops)
+                out = matcher.push(text[:cut]) + matcher.push(text[cut:])
+                self.assertEqual((out, matcher.held, matcher.hit), expected, cut)
+            matcher = StopMatcher(stops)
+            out = "".join(matcher.push(ch) for ch in text)
+            self.assertEqual((out, matcher.held, matcher.hit), expected, "one character at a time")

@@ -176,6 +176,25 @@ if wave or {mode!r} != 'silent':
         self.assertIn("direct", report["commands"]["A"])
         self.assertNotEqual(self.run_bench(), 0)  # no clobber
 
+    def test_spec_depth_real_subprocess_requires_matching_dispatch(self):
+        path = self.paths["binary"]
+        original = path.read_text()
+        # Existing fake engine provides exact greedy output and KLD fixtures.
+        self.assertNotEqual(self.run_bench("--arm", "spec-2", "--dry-run", "--decode-bin-tokens", "8"), 0)
+        self.assertNotEqual(self.run_bench("--arm", "spec-2", "--out", str(path.parent / "missing-spec")), 0)
+        path.write_text(original + '\nimport sys\nwidth = sys.argv[sys.argv.index("--spec") + 1]\n'
+                        'print(f"speculation  2 rounds of {width}, drafts accepted 1 of 1 (1.000), 1.50 tokens per round")\n')
+        self.assertEqual(self.run_bench("--arm", "spec-2"), 0, self.stderr.getvalue())
+        report = json.loads((self.paths["out"] / "report.json").read_text())
+        for side in "AB":
+            argv = report["commands"][side]
+            self.assertEqual(argv[argv.index("--suffix-draft") + 1], "0")
+            self.assertEqual(argv[argv.index("--spec") + 1], "3" if side == "A" else "2")
+            self.assertEqual(report["summary"][side]["spec_acceptance"]["median"], 1.0)
+        self.assertEqual(report["env"]["A"], report["env"]["B"])
+        self.assertTrue(all(r["speculation"]["width"] == (3 if r["side"] == "A" else 2)
+                            for r in report["runs"]))
+
     def test_time_evidence_and_duplicate_or_contradictory_counters(self):
         text = "\n".join(line[7:-2] for line in self.paths["binary"].read_text().splitlines()
                          if line.startswith("print('") and line.endswith("')"))
@@ -692,8 +711,8 @@ print(f"strata PLE image: offset=0 tokens=4096 native=1 f16=0 low=0 expanded={3*
             a, b = (plan["commands"][side] for side in "AB")
             self.assertEqual("--mtp-q4" in a, arm == "q4-packed")
             self.assertEqual("--mtp-q4" in b, arm in ("q4-packed", "q4-head"))
-            self.assertEqual(a == b, arm not in ("profile", "q4-head", "compute-profile"))
-            self.assertEqual(plan["env"]["A"] == plan["env"]["B"], arm in ("profile", "q4-head", "compute-profile"))
+            self.assertEqual(a == b, arm not in ("profile", "q4-head", "compute-profile", "spec-2", "spec-4"))
+            self.assertEqual(plan["env"]["A"] == plan["env"]["B"], arm in ("profile", "q4-head", "compute-profile", "spec-2", "spec-4"))
             self.assertNotIn("STRATA_MTP_ROOM_MIN", plan["env"]["A"])
             self.assertNotIn("--kv-grow", a)
 

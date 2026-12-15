@@ -241,24 +241,70 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             if (!is) { err = "mtp: malformed dense.txt line: " + line; return false; }
             tensors_.push_back(std::move(t));
         }
+        const std::string dense_path = rt_dir + "/dense.bin";
         std::vector<uint8_t> blob;
-        if (!read_file(rt_dir + "/dense.bin", blob)) { err = "mtp: cannot read dense.bin"; return false; }
-        const cudaError_t alloc = cudaMalloc((void**) &dense_, blob.size());
+        uint64_t dense_bytes = 0;
+        if (q4_) {
+            // Q4 conversion reads every source projection, so it still needs the whole file on the host.
+            if (!read_file(dense_path, blob)) { err = "mtp: cannot read dense.bin"; return false; }
+            dense_bytes = blob.size();
+        } else {
+            if (!file_size_bytes(dense_path, dense_bytes)) { err = "mtp: cannot read dense.bin"; return false; }
+        }
+        for (size_t i = 0; i < tensors_.size(); ++i) {
+            const Tensor& t = tensors_[i];
+            if (t.off > dense_bytes || t.bytes > dense_bytes - t.off) {
+                err = "mtp: " + t.name + " lies outside dense.bin";
+                return false;
+            }
+            for (size_t j = 0; j < i; ++j) {
+                const Tensor& u = tensors_[j];
+                if (t.bytes && u.bytes && t.off < u.off + u.bytes && u.off < t.off + t.bytes) {
+                    err = "mtp: dense.txt tensors overlap (" + u.name + ", " + t.name + ")";
+                    return false;
+                }
+            }
+        }
+        const cudaError_t alloc = cudaMalloc((void**) &dense_, (size_t) dense_bytes);
         if (alloc != cudaSuccess) {
             size_t free_bytes = 0, total_bytes = 0;
             const cudaError_t info = cudaMemGetInfo(&free_bytes, &total_bytes);
             err = "mtp: dense weights allocation failed (" + std::string(cudaGetErrorString(alloc)) +
-                  "), requested " + std::to_string(blob.size() >> 20) + " MiB, GPU free " +
+                  "), requested " + std::to_string(dense_bytes >> 20) + " MiB, GPU free " +
                   (info == cudaSuccess ? std::to_string(free_bytes >> 20) + " MiB" : "unknown");
             return false;
         }
-        if (cudaMemcpyAsync(dense_, blob.data(), blob.size(), cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
-            cudaStreamSynchronize(cs_) != cudaSuccess) {
-            (void) cudaGetLastError();
-            err = "mtp: dense weights upload failed";
-            return false;
+        if (q4_) {
+            if (cudaMemcpyAsync(dense_, blob.data(), blob.size(), cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
+                cudaStreamSynchronize(cs_) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "mtp: dense weights upload failed";
+                return false;
+            }
+        } else {
+            // Stream dense.bin through a bounded pageable window instead of holding a second full copy
+            // on the host; each window is synchronized before the buffer is reused.
+            FILE* in = std::fopen(dense_path.c_str(), "rb");
+            if (in == nullptr) { err = "mtp: cannot read dense.bin"; return false; }
+            FileCloser closer{in};
+            constexpr uint64_t kDenseChunk = 16ull << 20;
+            std::vector<uint8_t> chunk((size_t) std::min<uint64_t>(kDenseChunk, dense_bytes));
+            for (uint64_t off = 0; off < dense_bytes;) {
+                const uint64_t n = std::min<uint64_t>(chunk.size(), dense_bytes - off);
+                if (std::fread(chunk.data(), 1, (size_t) n, in) != (size_t) n) {
+                    err = "mtp: dense.bin is truncated";
+                    return false;
+                }
+                if (cudaMemcpyAsync(dense_ + off, chunk.data(), (size_t) n, cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
+                    cudaStreamSynchronize(cs_) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    err = "mtp: dense weights upload failed";
+                    return false;
+                }
+                off += n;
+            }
         }
-        vram_ += blob.size();
+        vram_ += dense_bytes;
         if (q4_ && !make_q4_dense(blob, err)) return false;
     }
     // ---- the 512 routed experts, one blob each (legacy S2 Q2_0 unless rt_dir/experts.txt declares native GGUF)

@@ -428,7 +428,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
     }
 
     // Window-invariant flags, strides, and device/env queries hoisted out of per-layer recording loops.
-    const bool native_expert_layout = strata::kernels::cpu::expert_layout().native;
+    const bool native_experts_active = strata::kernels::cpu::expert_layout().native;
     const size_t q8_row_bytes = (size_t) (N / 32) * 36;
     const int ple_batch_mode = vr_env_ple_batch_mode();
     const bool ple_batch_env = (ple_batch_mode != 0);
@@ -569,10 +569,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool& bitplane, std::string
             const auto* q8_down_p = (const uint8_t*) wd[half]->hc_q8;
             const auto* q8_up_p = (const uint8_t*) wu[half]->hc_q8;
             const auto* q8_inj_p = (const uint8_t*) wi[half]->hc_q8;
-            const float s_down_v = wd[half]->q8_scale;
-            const float s_up_v = wu[half]->q8_scale;
+            const float* s_down_v = wd[half]->q8_scale;
+            const float* s_up_v = wu[half]->q8_scale;
             const bool write_q8 = qcnt_ != nullptr;
-            const bool write_q8_nat = write_q8 && half != 0 && native_expert_layout;
+            const bool write_q8_nat = write_q8 && half != 0 && native_experts_active;
             for (int t = tb; t < te; ++t) {
                 FusedGrArgs& a = fa[t - tb];
                 float* r_ptr = Rt(t);

@@ -138,5 +138,5 @@ int main() {
             offset += mt * width;
         }
     }
-    std::cout << "3000 commit layouts + 864 input shapes OK\n";
+    std::cout << "257 QSA layouts, 4096 grids, 3000 commit/snapshot layouts and 864 input shapes OK\n";
 }

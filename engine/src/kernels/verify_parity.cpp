@@ -6,6 +6,7 @@
 // follow eddoursul's fork (MIT; verify_parity.cpp), ported to this tree's kernels.
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/sampler.hpp"
@@ -163,6 +164,47 @@ int test_mapped_multi(std::mt19937& rng, cudaStream_t s) {
     return bad;
 }
 
+int test_gate_q8(std::mt19937& rng, cudaStream_t s, bool required) {
+    using namespace strata::kernels;
+    int bad = 0, ran = 0;
+    for (int hd : {128, 256}) for (int rows : {1, 3, 8}) {
+        constexpr int heads = 17;
+        const int n = heads * hd, count = rows * n;
+        std::vector<float> a(count), q(2 * count);
+        for (float& x : a) x = (int(rng() % 4097) - 2048) / 513.0f;
+        for (float& x : q) x = (int(rng() % 4097) - 2048) / 256.0f;
+        for (int h = 0; h < rows * heads; ++h) {
+            float* gate = q.data() + (2 * h + 1) * hd;
+            gate[0] = NAN; gate[1] = INFINITY; gate[2] = -INFINITY;
+            gate[hd - 1] = -100.0f;
+        }
+        std::fill_n(a.begin(), 32, 0.0f);
+        const auto bytes = native_q8_1_bytes(n, rows);
+        auto* attn = dev<float>(count);
+        auto* full = dev<float>(2 * count);
+        auto* tmp = dev<float>(count);
+        auto* ref = dev<uint8_t>(bytes);
+        auto* out = dev<uint8_t>(bytes);
+        up(attn, a); up(full, q);
+        native_qsa_gate_apply(attn, full, tmp, rows * heads, hd, s);
+        native_quantize_q8_1(tmp, ref, n, rows, s);
+        check(cudaMemsetAsync(out, 0xa5, bytes, s), "gate poison");
+        const bool fused = try_qsa_gate_q8_1(attn, full, tmp, out, heads, hd, rows, s);
+        check(cudaStreamSynchronize(s), "gate parity");
+        if (fused) {
+            ++ran;
+            if (down(ref, bytes) != down(out, bytes)) {
+                std::printf("gate Q8_1 mismatch head_dim=%d rows=%d\n", hd, rows);
+                ++bad;
+            }
+        }
+        (void) cudaFree(attn); (void) cudaFree(full); (void) cudaFree(tmp);
+        (void) cudaFree(ref); (void) cudaFree(out);
+    }
+    std::printf("gate Q8_1: %d/6 fused cases exercised\n", ran);
+    return bad + (required && ran != 6);
+}
+
 // Compare the catch-up row with the original single-row quantization.
 // Include non-vector-aligned Q8_1 row strides and a residual larger than one grid pass.
 int test_mtp_catchup(std::mt19937& rng, cudaStream_t s) {
@@ -273,6 +315,28 @@ void bench_head_ops(cudaStream_t s) {
         check(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
         return ms * 1000.0 / ITERS;
     };
+    for (int hd : {128, 256}) for (int rows : {1, 4, 8}) {
+        constexpr int heads = 24;
+        const int n = heads * hd;
+        auto* a = dev<float>(rows * n);
+        auto* q = dev<float>(2 * rows * n);
+        auto* tmp = dev<float>(rows * n);
+        auto* packed = dev<uint8_t>(native_q8_1_bytes(n, rows));
+        up(a, std::vector<float>(rows * n, 0.375f));
+        up(q, std::vector<float>(2 * rows * n, -0.75f));
+        auto fused = [&] { return try_qsa_gate_q8_1(a, q, tmp, packed, heads, hd, rows, s); };
+        auto separate = [&] {
+            native_qsa_gate_apply(a, q, tmp, rows * heads, hd, s);
+            native_quantize_q8_1(tmp, packed, n, rows, s);
+        };
+        if (fused()) {
+            const double a1 = time_fn(separate), b1 = time_fn(fused);
+            const double b2 = time_fn(fused), a2 = time_fn(separate);
+            std::printf("  QSA HD=%d rows=%d: gate + Q8_1 %.3f us, fused %.3f us\n",
+                        hd, rows, (a1 + a2) / 2, (b1 + b2) / 2);
+        }
+        (void) cudaFree(a); (void) cudaFree(q); (void) cudaFree(tmp); (void) cudaFree(packed);
+    }
     for (const int n : {106299, 248320}) {
         for (const int rows : {1, 4, 5}) {
             if (n == 106299 && rows > 1) continue;
@@ -303,11 +367,12 @@ void bench_head_ops(cudaStream_t s) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool do_bench = false;
+    bool do_bench = false, require_gate = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--bench") do_bench = true;
+        else if (std::string(argv[i]) == "--require-gate") require_gate = true;
         else if (std::string(argv[i]) != "--selftest") {
-            std::fprintf(stderr, "usage: verify_parity [--selftest] [--bench]\n");
+            std::fprintf(stderr, "usage: verify_parity [--selftest] [--bench] [--require-gate]\n");
             return 2;
         }
     }
@@ -319,6 +384,7 @@ int main(int argc, char** argv) {
     bad += test_mapped_multi(rng, s);
     bad += test_quantize_q8_0_scaled(rng, s);
     bad += test_mtp_catchup(rng, s);
+    bad += test_gate_q8(rng, s, require_gate);
     if (do_bench && bad == 0) bench_head_ops(s);
     (void) cudaStreamDestroy(s);
     std::printf("verify_parity: %s\n", bad ? "FAIL" : "PASS");

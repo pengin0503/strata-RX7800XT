@@ -115,7 +115,7 @@ void Verifier::trace_dump(std::FILE* f) const {
                 if (trace_h_[(size_t) ((l * kProfPer + i) * 2 + grp)] != 0) last_l = l;
     std::fprintf(f, "strata verify trace: GPU breadcrumbs (us after the window's first), the GPU got as far as layer "
                     "%lld:\n", (long long) last_l);
-    for (int64_t l = std::max<int64_t>(0, last_l - 2); l <= std::min<int64_t>(g_->n_layers, last_l + 1); ++l)
+    for (int64_t l = std::max<int64_t>(0, last_l - 2); l <= std::min<int64_t>(g_->n_layers, last_l + 1); ++l) {
         std::string line;
         line.reserve(256);
         for (int grp = 0; grp < 2; ++grp) {
@@ -130,6 +130,7 @@ void Verifier::trace_dump(std::FILE* f) const {
             if (!line.empty())
                 std::fprintf(f, "  layer %lld group %d:%s\n", (long long) l, grp, line.c_str());
         }
+    }
     std::fflush(f);
 }
 

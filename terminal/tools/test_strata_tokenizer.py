@@ -376,6 +376,31 @@ class PieceCache(unittest.TestCase):
         t.encode(" ".join("w%d" % i for i in range(100)))
         self.assertLessEqual(len(t._piece_ids), 5)
 
+    def test_encode_count_matches_encode_with_specials_and_plain(self):
+        rng = random.Random(9)
+        for tk, specials in ((byte_tokenizer(["<a>", "<ab>"]), ["<a>", "<ab>"]), (toy(), [])):
+            for _ in range(100):
+                text = random_text(rng, 25, specials)
+                self.assertEqual(tk.encode_count(text, parse_special=False),
+                                 len(tk.encode(text, parse_special=False)))
+                self.assertEqual(tk.encode_count(text, parse_special=True),
+                                 len(tk.encode(text, parse_special=True)))
+                plain = tuple((m.start(), m.end()) for m in __import__("re").finditer("<a>", text))
+                for parse_special in (False, True):
+                    self.assertEqual(tk.encode_count(text, parse_special=parse_special, plain=plain),
+                                     len(tk.encode(text, parse_special=parse_special, plain=plain)))
+
+    def test_prompt_encoder_count_with_native_tokenizer(self):
+        tk = toy()
+        enc = ST.PromptEncoder(tk)
+        text = "the strategy of the tokenizer " * 20
+        self.assertEqual(enc.count(text), len(tk.encode(text, parse_special=True)))
+        self.assertEqual(enc.entries, [])
+        ids = enc.encode(text)
+        longer = text + " and more tokens"
+        self.assertEqual(enc.count(longer), len(tk.encode(longer, parse_special=True)))
+        self.assertEqual(enc.entries[0][2], ids)
+
 
 class ByteCache(unittest.TestCase):
     def test_decode_before_encode_cold_and_warm(self):

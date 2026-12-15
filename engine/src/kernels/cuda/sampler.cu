@@ -860,7 +860,7 @@ coupled_penalize_kernel(float* __restrict__ logits, int nv, const int* __restric
         if (s < 0 || s >= nv) continue;
         const unsigned bit = 1u << (s & 31);
         if (atomicOr(&seen[s >> 5], bit) & bit) continue;
-        logits[s] = apply_penalties(logits[s], history_count(hrow, h, v), p);
+        logits[s] = apply_penalties(logits[s], known_hit_count(hrow, h, v, p.penalty_freq), p);
     }
 }
 
